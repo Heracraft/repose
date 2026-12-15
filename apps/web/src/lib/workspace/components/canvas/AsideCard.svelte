@@ -284,10 +284,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.aside-dismiss:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
-	}
 
 	.aside-question {
 		padding: 8px 12px;
@@ -333,9 +329,6 @@
 		text-underline-offset: 3px;
 		text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
 	}
-	.aside-md :global(.ws-md-file-link:hover) {
-		text-decoration-color: currentColor;
-	}
 
 	.aside-loading,
 	.aside-error {
@@ -373,10 +366,6 @@
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.aside-inline-btn:hover {
-		background: var(--hk-hover);
-		border-color: var(--ws-border-strong);
 	}
 
 	.aside-foot {
@@ -419,14 +408,28 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.aside-action:hover:not(:disabled) {
-		background: var(--hk-hover);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
-	}
 	.aside-action:disabled {
 		opacity: 0.55;
 		cursor: default;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.aside-dismiss:hover {
+			background: var(--hk-hover);
+			color: var(--ws-ink);
+		}
+		.aside-md :global(.ws-md-file-link:hover) {
+			text-decoration-color: currentColor;
+		}
+		.aside-inline-btn:hover {
+			background: var(--hk-hover);
+			border-color: var(--ws-border-strong);
+		}
+		.aside-action:hover:not(:disabled) {
+			background: var(--hk-hover);
+			border-color: var(--ws-border-soft);
+			color: var(--ws-ink);
+		}
 	}
 
 	@media (max-width: 767.98px) {

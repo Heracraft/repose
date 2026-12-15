@@ -155,7 +155,8 @@
 				</button>
 			</header>
 
-			<form class="nm-form ws-scroll" onsubmit={(e) => void handleSubmit(e)}>
+			<form class="nm-form" onsubmit={(e) => void handleSubmit(e)}>
+				<div class="nm-body ws-scroll">
 				{#if errorMsg}
 					<div class="nm-error" role="alert">{errorMsg}</div>
 				{/if}
@@ -173,7 +174,7 @@
 						id="nm-name"
 						bind:this={nameInputEl}
 						type="text"
-						class="nm-input ws-mono"
+						class="nm-input"
 						bind:value={name}
 						oninput={() => {
 							nameTouched = name.trim().length > 0;
@@ -243,6 +244,7 @@
 						<a href={resolve('/hosts')} class="nm-notice-link">Add a host</a>
 					</div>
 				{/if}
+				</div>
 
 				<footer class="nm-foot">
 					<button
@@ -301,7 +303,7 @@
 		justify-content: space-between;
 		flex: none;
 		height: 48px;
-		padding: 0 10px 0 16px;
+		padding: 0 8px 0 16px;
 		border-bottom: 1px solid var(--ws-border-soft);
 	}
 
@@ -324,18 +326,30 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.nm-close:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.nm-close:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.nm-form {
 		display: flex;
 		flex-direction: column;
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow: hidden;
+	}
+
+	.nm-body {
+		display: flex;
+		flex-direction: column;
 		gap: 14px;
+		flex: 1 1 auto;
+		min-height: 0;
 		padding: 16px;
 		overflow-y: auto;
-		min-height: 0;
+		overscroll-behavior: contain;
 	}
 
 	.nm-error {
@@ -365,9 +379,6 @@
 		text-decoration: none;
 		white-space: nowrap;
 	}
-	.nm-notice-link:hover {
-		text-decoration: underline;
-	}
 
 	.nm-field {
 		display: flex;
@@ -386,17 +397,19 @@
 
 	.nm-input,
 	.nm-select {
-		height: 36px;
+		height: var(--ws-input-h, 36px);
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-canvas-bg);
 		color: var(--ws-ink);
+		font-family: var(--hk-font-sans);
 		font-size: var(--ws-text-md);
 		outline: none;
+		box-sizing: border-box;
 	}
 	.nm-input::placeholder {
-		color: var(--ws-ink-muted);
+		color: var(--ws-ink-3);
 	}
 	.nm-input:focus,
 	.nm-select:focus {
@@ -418,45 +431,25 @@
 		gap: 3px;
 		padding: 10px 12px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-canvas-bg);
 		color: var(--ws-ink-2);
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
 	}
-	.nm-size-btn:hover:not(.is-selected) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.nm-size-btn:hover:not(.is-selected) {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 	.nm-size-btn.is-selected {
-		border-color: var(--ws-ink);
-		background: var(--ws-surface-muted);
+		border-color: var(--ws-accent);
+		background: color-mix(in srgb, var(--ws-accent) 6%, var(--ws-canvas-bg));
 		color: var(--ws-ink);
-		box-shadow: inset 0 0 0 0.5px var(--ws-ink);
-	}
-
-	@media (prefers-color-scheme: dark) {
-		:global(:root:not(.light):not([data-theme='light'])) .nm-size-btn {
-			background: rgba(255, 255, 255, 0.02);
-		}
-		:global(:root:not(.light):not([data-theme='light'])) .nm-size-btn.is-selected {
-			border-color: rgba(244, 244, 245, 0.72);
-			background: rgba(255, 255, 255, 0.065);
-			box-shadow: inset 0 0 0 0.5px rgba(244, 244, 245, 0.45);
-		}
-	}
-
-	:global(:root[data-theme='dark']) .nm-size-btn,
-	:global(:root.dark) .nm-size-btn {
-		background: rgba(255, 255, 255, 0.02);
-	}
-	:global(:root[data-theme='dark']) .nm-size-btn.is-selected,
-	:global(:root.dark) .nm-size-btn.is-selected {
-		border-color: rgba(244, 244, 245, 0.72);
-		background: rgba(255, 255, 255, 0.065);
-		box-shadow: inset 0 0 0 0.5px rgba(244, 244, 245, 0.45);
+		box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ws-accent) 24%, transparent);
 	}
 
 	.nm-size-top {
@@ -484,7 +477,7 @@
 	.nm-size-hint {
 		font-size: var(--ws-text-sm);
 		line-height: 16px;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.nm-foot {
@@ -492,20 +485,24 @@
 		align-items: center;
 		justify-content: flex-end;
 		gap: 8px;
-		padding-top: 4px;
+		flex: none;
+		padding: 12px 16px;
+		border-top: 1px solid var(--ws-border-soft);
+		background: var(--ws-pop-bg);
 	}
 
 	.nm-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 34px;
+		height: var(--ws-btn-md-h, 34px);
 		padding: 0 14px;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		font: inherit;
 		font-size: var(--ws-text-md);
 		font-weight: 500;
 		cursor: pointer;
+		box-sizing: border-box;
 	}
 	.nm-btn:disabled {
 		cursor: default;
@@ -516,9 +513,17 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 	}
-	.nm-btn--secondary:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.nm-btn--secondary:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.nm-btn--primary:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+		.nm-notice-link:hover {
+			text-decoration: underline;
+		}
 	}
 	.nm-btn--secondary:disabled {
 		opacity: 0.5;
@@ -528,15 +533,23 @@
 		border: 1px solid transparent;
 		background: var(--ws-invert-bg);
 		color: var(--ws-invert-ink);
-	}
-	.nm-btn--primary:hover:not(:disabled) {
-		opacity: 0.9;
+		font-weight: 600;
 	}
 	.nm-btn--primary:disabled {
-		border-color: var(--ws-border-soft);
-		background: var(--ws-btn-disabled-bg);
-		color: var(--ws-btn-disabled-ink);
+		border-color: var(--ws-primary-disabled-border, transparent);
+		background: var(--ws-primary-disabled-bg);
+		color: var(--ws-primary-disabled-ink);
 		opacity: 1;
+		cursor: not-allowed;
+	}
+
+	@media (pointer: coarse) {
+		.nm-input,
+		.nm-select {
+			height: 40px;
+			font-size: 16px;
+			line-height: 1.25;
+		}
 	}
 
 	@media (max-width: 767.98px) {
@@ -547,28 +560,27 @@
 		}
 		.nm-dialog {
 			max-width: none;
-			max-height: calc(100dvh - 64px);
+			max-height: calc(100dvh - 56px);
 			border: 0;
 			border-top: 1px solid var(--ws-border-soft);
 			border-radius: 16px 16px 0 0;
-			padding-bottom: max(12px, env(safe-area-inset-bottom));
 		}
 		.nm-handle {
 			display: block;
 			width: 36px;
 			height: 4px;
 			min-height: 4px;
-			margin: 10px auto 2px;
+			margin: 10px auto 12px;
 			border-radius: var(--ws-radius-pill);
-			background: var(--ws-border-hover);
+			background: var(--ws-sheet-handle-bg, var(--ws-border-hover));
 			flex: none;
 			flex-shrink: 0;
 		}
 		.nm-head {
-			height: 46px;
-			padding: 0 6px 0 16px;
+			height: 44px;
+			padding: 0 16px;
 		}
-		.nm-form {
+		.nm-body {
 			gap: 14px;
 			padding: 14px 16px 16px;
 		}
@@ -577,12 +589,13 @@
 			min-height: 44px;
 			width: 44px;
 			height: 44px;
+			margin-right: -14px;
 		}
 		.nm-input,
 		.nm-select {
-			min-height: 44px;
-			height: 44px;
+			height: 40px;
 			font-size: 16px;
+			line-height: 1.25;
 		}
 		.nm-size-btn {
 			min-height: 54px;
@@ -592,14 +605,14 @@
 			display: grid;
 			grid-template-columns: 1fr 1fr;
 			gap: 10px;
-			padding-top: 6px;
+			padding: 12px 16px max(12px, env(safe-area-inset-bottom, 0px));
+			border-top: 1px solid var(--ws-border-soft);
+			background: var(--ws-pop-bg);
 		}
 		.nm-btn {
 			width: 100%;
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 16px;
+			height: 40px;
+			padding: 0 14px;
 		}
 	}
 </style>

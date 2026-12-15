@@ -5,6 +5,7 @@
 	import * as api from '$lib/workspace/api';
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import type { Machine, MachineInspectorTab } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
 	type PaletteGroup = 'Needs you' | 'Files' | 'Machines' | 'Threads' | 'Previews' | 'Actions' | 'Access';
@@ -19,6 +20,8 @@
 		shortcut?: string;
 		tone?: 'warn' | 'ice' | 'on' | 'paused' | 'stopped' | 'busy' | 'idle' | 'err' | 'none';
 		icon?: IconName;
+		searchOnly?: boolean;
+		isMachineWake?: boolean;
 		run: () => void | Promise<void>;
 	}
 
@@ -37,15 +40,34 @@
 		return `${days}d`;
 	}
 
-	const GROUP_ORDER: readonly PaletteGroup[] = [
+	const DEFAULT_GROUP_ORDER: readonly PaletteGroup[] = [
 		'Needs you',
-		'Files',
+		'Actions',
+		'Machines',
+		'Threads'
+	];
+
+	const SEARCH_GROUP_ORDER: readonly PaletteGroup[] = [
+		'Needs you',
 		'Machines',
 		'Threads',
-		'Previews',
+		'Files',
 		'Actions',
+		'Previews',
 		'Access'
 	];
+
+	function machineRank(m: Machine, activeSlug: string): number {
+		const isStopped = m.state === 'stopped' || m.state === 'destroyed';
+		const isFrozen = m.state === 'running' && m.resting?.tier === 'frozen';
+		const isPaused = m.state === 'running' && m.resting?.tier === 'paused';
+		if (m.state === 'running' && !m.resting) return m.slug === activeSlug ? 0 : 1;
+		if (m.state === 'error') return 2;
+		if (!isStopped && !isPaused && !isFrozen) return 3;
+		if (isPaused) return 4;
+		if (isFrozen) return 5;
+		return 6;
+	}
 
 	const INTERNAL_SUBAGENT_RE =
 		/^\s*(?:you are (?:a |an )?(?:dedicated|staff|autonomous|ui council|specialist)|<system[_-]?message>)/i;
@@ -83,12 +105,20 @@
 		hasBottomOverflow = el.scrollHeight - el.clientHeight - el.scrollTop > 4;
 	}
 
+	function openMachineTab(tab: MachineInspectorTab): void {
+		workspaceStore.machineInspectorTab = tab;
+		workspaceStore.openInspector('machine');
+		if (isMobile) {
+			workspaceStore.mobileTab = 'project';
+		}
+	}
+
 	const allItems = $derived.by<PaletteItem[]>(() => {
 		const items: PaletteItem[] = [];
 		const activeSlug = workspaceStore.activeMachineSlug;
 		const seenApprovalThreads: Record<string, boolean> = {};
 
-		// 1. Needs you
+		// 1. Needs you (only shown when pending approvals / needs-you items exist)
 		const govPending = workspaceStore.allPendingApprovals;
 		for (const apr of govPending) {
 			if (apr.thread_id) {
@@ -139,10 +169,14 @@
 			});
 		}
 
-		// 2. Machines
-		for (const m of workspaceStore.machines) {
+		// 2. Machines (active first; stopped machines are search-only so empty state stays scannable)
+		const rankedMachines = [...workspaceStore.machines].sort(
+			(a, b) => machineRank(a, activeSlug) - machineRank(b, activeSlug)
+		);
+		for (const m of rankedMachines) {
 			const isFrozen = m.state === 'running' && m.resting?.tier === 'frozen';
 			const isPaused = m.state === 'running' && m.resting?.tier === 'paused';
+			const isStopped = m.state === 'stopped' || m.state === 'destroyed';
 			const stateLabel = isFrozen
 				? 'Frozen'
 				: isPaused
@@ -162,13 +196,14 @@
 					? 'ice'
 					: isPaused
 						? 'paused'
-						: m.state === 'stopped' || m.state === 'destroyed'
+						: isStopped
 							? 'stopped'
 							: m.state === 'error'
 								? 'err'
 								: m.state === 'running'
 									? 'on'
 									: 'paused',
+				searchOnly: isStopped,
 				run: () => workspaceStore.selectMachine(m.slug)
 			});
 
@@ -181,6 +216,8 @@
 					keywords: `wake start thaw resume ${m.slug} ${m.name}`,
 					tone: isFrozen ? 'ice' : 'none',
 					icon: isFrozen ? undefined : 'play',
+					searchOnly: true,
+					isMachineWake: true,
 					run: async () => {
 						await workspaceStore.selectMachine(m.slug);
 						await workspaceStore.runLifecycle(
@@ -192,9 +229,18 @@
 			}
 		}
 
-		// 3. Threads
-		for (const th of workspaceStore.threads) {
-			if (isInternalSubagentThread(th.title)) continue;
+		// 3. Threads (non-internal, sorted most recent first with open threads prioritized)
+		const recentThreads = workspaceStore.threads
+			.filter((th) => !isInternalSubagentThread(th.title))
+			.sort((a, b) => {
+				if (a.settled !== b.settled) return a.settled ? 1 : -1;
+				const aTs = Date.parse(a.updated_at);
+				const bTs = Date.parse(b.updated_at);
+				if (Number.isFinite(aTs) && Number.isFinite(bTs) && aTs !== bTs) return bTs - aTs;
+				return b.updated_at.localeCompare(a.updated_at);
+			});
+
+		for (const th of recentThreads) {
 			const title = cleanThreadTitle(th.title);
 			const m = workspaceStore.machines.find((item) => item.slug === th.machine);
 			const restTag =
@@ -232,7 +278,7 @@
 			});
 		}
 
-		// 4. Previews (Open HTTP Ports — port-first, excluding non-HTTP database/broker/platform ports)
+		// 4. Previews (search-only — avoids dumping ports in default palette)
 		const selfPort =
 			typeof window !== 'undefined' && window.location.port
 				? Number(window.location.port)
@@ -249,6 +295,7 @@
 				keywords: `port preview localhost ${p.port} ${p.title ?? ''} ${p.framework ?? ''} ${p.process}`,
 				tone: 'none',
 				icon: 'globe',
+				searchOnly: true,
 				run: () => {
 					workspaceStore.openPortPreview(p.port);
 					if (isMobile) {
@@ -258,7 +305,7 @@
 			});
 		}
 
-		// 5. Actions
+		// 5. Actions (concise daily + tucked power tools)
 		const nextTheme = theme.resolved === 'dark' ? 'light' : 'dark';
 		items.push(
 			{
@@ -268,7 +315,7 @@
 				subtitle: activeSlug ? `On ${activeSlug}` : undefined,
 				keywords: 'create start conversation chat task thread',
 				shortcut: '⌥⇧N',
-				icon: 'plus',
+				icon: 'square-pen',
 				run: () => workspaceStore.startDraftThread()
 			},
 			{
@@ -283,20 +330,11 @@
 				}
 			},
 			{
-				id: 'act:browse-files',
-				group: 'Actions',
-				title: 'Browse files',
-				subtitle: activeSlug ? `Explore files on ${activeSlug}` : 'Explore machine files',
-				keywords: 'files folder explorer viewer browse open tree directory',
-				icon: 'folder',
-				run: () => workspaceStore.openFile('', { pin: true })
-			},
-			{
 				id: 'act:preview',
 				group: 'Actions',
-				title: 'Open Preview',
+				title: 'Open preview',
 				subtitle: 'View running apps on this machine',
-				keywords: 'preview ports iframe app',
+				keywords: 'preview ports iframe app web',
 				shortcut: '⌘⇧B',
 				icon: 'globe',
 				run: () => workspaceStore.toggleInspector('preview')
@@ -304,8 +342,8 @@
 			{
 				id: 'act:browser',
 				group: 'Actions',
-				title: 'Open Browser',
-				subtitle: 'View and control the machine browser',
+				title: 'Open browser',
+				subtitle: 'Shared machine browser',
 				keywords: 'chromium novnc vnc browser shared desktop login',
 				icon: 'compass',
 				run: () => {
@@ -317,14 +355,70 @@
 				}
 			},
 			{
-				id: 'act:machine',
+				id: 'act:machine-overview',
 				group: 'Actions',
-				title: 'Open Machine',
-				subtitle: 'Power, access, automations, and snapshots',
-				keywords: 'machine inspector lifecycle grants webhooks triggers snapshots',
+				title: 'Machine overview',
+				subtitle: 'Power, resources, and machine status',
+				keywords: 'machine inspector overview lifecycle power size',
 				shortcut: '⌘⇧I',
 				icon: 'cpu',
-				run: () => workspaceStore.toggleInspector('machine')
+				run: () => openMachineTab('overview')
+			},
+			{
+				id: 'act:machine-access',
+				group: 'Actions',
+				title: 'Machine access',
+				subtitle: 'Connectors, grants, and MCP servers',
+				keywords: 'access grants connectors permissions mcp secrets',
+				icon: 'shield',
+				run: () => openMachineTab('access')
+			},
+			{
+				id: 'act:snapshots',
+				group: 'Actions',
+				title: 'Snapshots',
+				subtitle: 'Disk checkpoints and restore points',
+				keywords: 'snapshots backup checkpoint disk restore',
+				icon: 'layers',
+				run: () => openMachineTab('snapshots')
+			},
+			{
+				id: 'act:automations',
+				group: 'Actions',
+				title: 'Automations',
+				subtitle: 'Webhooks and scheduled triggers',
+				keywords: 'automations webhooks triggers schedules cron',
+				icon: 'bolt',
+				run: () => openMachineTab('automations')
+			},
+			{
+				id: 'act:agents',
+				group: 'Actions',
+				title: 'Agents',
+				subtitle: 'Installed agents and defaults',
+				keywords: 'agents claude codex gemini models settings',
+				icon: 'sliders',
+				run: () => openMachineTab('agents')
+			},
+			{
+				id: 'act:theme',
+				group: 'Actions',
+				title: 'Toggle theme',
+				subtitle: `Switch to ${nextTheme === 'dark' ? 'Dark' : 'Light'}`,
+				keywords: 'theme dark light color scheme appearance switch',
+				icon: nextTheme === 'dark' ? 'moon' : 'sun',
+				run: () => setTheme(nextTheme)
+			},
+			// Secondary actions available when searching
+			{
+				id: 'act:browse-files',
+				group: 'Actions',
+				title: 'Browse files',
+				subtitle: activeSlug ? `Explore files on ${activeSlug}` : 'Explore machine files',
+				keywords: 'files folder explorer viewer browse open tree directory',
+				icon: 'folder',
+				searchOnly: true,
+				run: () => workspaceStore.openFile('', { pin: true })
 			},
 			{
 				id: 'act:sidebar',
@@ -334,6 +428,7 @@
 				keywords: 'sidebar rail navigation panel toggle',
 				shortcut: '⌘\\',
 				icon: 'sidebar',
+				searchOnly: true,
 				run: () => {
 					workspaceStore.railOpen = !workspaceStore.railOpen;
 				}
@@ -345,7 +440,22 @@
 				subtitle: 'Reload machines, threads, and status',
 				keywords: 'refresh reload sync update',
 				icon: 'refresh',
+				searchOnly: true,
 				run: () => workspaceStore.refreshAll(true)
+			},
+			{
+				id: 'act:snapshot-save',
+				group: 'Actions',
+				title: 'Save snapshot',
+				subtitle: activeSlug ? `Save disk state of ${activeSlug}` : undefined,
+				keywords: 'save create snapshot backup checkpoint disk',
+				icon: 'layers',
+				searchOnly: true,
+				run: async () => {
+					if (!activeSlug) return;
+					openMachineTab('snapshots');
+					await workspaceStore.createSnapshot(activeSlug);
+				}
 			}
 		);
 
@@ -358,6 +468,7 @@
 				keywords: 'find search filter transcript text',
 				shortcut: '⌘F',
 				icon: 'search',
+				searchOnly: true,
 				run: () => workspaceStore.openFindInThread()
 			});
 		}
@@ -370,37 +481,12 @@
 				subtitle: cleanThreadTitle(workspaceStore.activeThread.title),
 				keywords: 'settle archive close finish complete done thread',
 				icon: 'check',
+				searchOnly: true,
 				run: () => workspaceStore.settleThread()
 			});
 		}
 
-		items.push(
-			{
-				id: 'act:theme',
-				group: 'Actions',
-				title: nextTheme === 'dark' ? 'Switch to Dark theme' : 'Switch to Light theme',
-				subtitle: `Currently ${theme.resolved}`,
-				keywords: 'theme dark light color scheme appearance',
-				icon: nextTheme === 'dark' ? 'moon' : 'sun',
-				run: () => setTheme(nextTheme)
-			},
-			{
-				id: 'act:snapshot',
-				group: 'Actions',
-				title: 'Save snapshot',
-				subtitle: activeSlug ? `Save disk state of ${activeSlug}` : undefined,
-				keywords: 'snapshot backup checkpoint disk',
-				icon: 'layers',
-				run: async () => {
-					if (!activeSlug) return;
-					workspaceStore.machineInspectorTab = 'snapshots';
-					workspaceStore.openInspector('machine');
-					await workspaceStore.createSnapshot(activeSlug);
-				}
-			}
-		);
-
-		// 6. Access (Connectors)
+		// 6. Access (Connectors — search-only so default palette stays concise)
 		for (const c of workspaceStore.governance?.connectors ?? []) {
 			const ttl =
 				c.status === 'live' && !c.standing
@@ -431,13 +517,8 @@
 						: c.status === 'pending'
 							? 'warn'
 							: 'idle',
-				run: () => {
-					workspaceStore.machineInspectorTab = 'access';
-					workspaceStore.openInspector('machine');
-					if (isMobile) {
-						workspaceStore.mobileTab = 'project';
-					}
-				}
+				searchOnly: true,
+				run: () => openMachineTab('access')
 			});
 		}
 
@@ -485,7 +566,7 @@
 			Access: []
 		};
 
-		if (fileResults.length > 0 && (isAtFileQuery || trimmed.length >= 2)) {
+		if (trimmed && fileResults.length > 0 && (isAtFileQuery || trimmed.length >= 2)) {
 			for (const fp of fileResults) {
 				const base = fileBaseName(fp);
 				const item: PaletteItem = {
@@ -505,6 +586,7 @@
 		if (!isAtFileQuery) {
 			for (const item of allItems) {
 				if (!trimmed) {
+					if (item.searchOnly) continue;
 					byGroup[item.group].push({ item, score: 1 });
 					continue;
 				}
@@ -518,24 +600,63 @@
 			}
 		}
 
-		const sections: { group: PaletteGroup; items: PaletteItem[] }[] = [];
-		for (const group of GROUP_ORDER) {
+		const order = !trimmed
+			? DEFAULT_GROUP_ORDER
+			: isAtFileQuery
+				? (['Files'] as const)
+				: SEARCH_GROUP_ORDER;
+
+		const sections: { group: PaletteGroup; label: string; items: PaletteItem[] }[] = [];
+		for (const group of order) {
 			const bucket = byGroup[group];
 			if (bucket.length === 0) continue;
 			if (trimmed) {
 				bucket.sort((a, b) => b.score - a.score);
 			}
-			let cap = 20;
+
+			let picked: PaletteItem[];
 			if (!trimmed) {
-				if (group === 'Threads') cap = 3;
-				else if (group === 'Previews') cap = 3;
-			} else if (group === 'Files') {
-				cap = isAtFileQuery ? 20 : 6;
+				const cap =
+					group === 'Needs you'
+						? 3
+						: group === 'Machines'
+							? 4
+							: group === 'Threads'
+								? 5
+								: bucket.length;
+				picked = bucket.slice(0, cap).map((entry) => entry.item);
+			} else if (group === 'Actions') {
+				let wakeCount = 0;
+				picked = [];
+				for (const entry of bucket) {
+					if (entry.item.isMachineWake) {
+						if (wakeCount >= 4) continue;
+						wakeCount += 1;
+					}
+					picked.push(entry.item);
+				}
+			} else {
+				const cap =
+					group === 'Needs you'
+						? 5
+						: group === 'Machines'
+							? 6
+							: group === 'Threads'
+								? 8
+								: group === 'Files'
+									? 6
+									: 4;
+				picked = bucket.slice(0, cap).map((entry) => entry.item);
 			}
-			sections.push({
-				group,
-				items: bucket.slice(0, cap).map((entry) => entry.item)
-			});
+
+			if (picked.length === 0) continue;
+			const label =
+				!trimmed && group === 'Machines'
+					? 'Active machines'
+					: !trimmed && group === 'Threads'
+						? 'Recent threads'
+						: group;
+			sections.push({ group, label, items: picked });
 		}
 
 		return sections;
@@ -680,7 +801,12 @@
 		}}
 		onkeydown={onKeydown}
 	>
-		<div class="ws-palette-modal" role="dialog" aria-modal="true" aria-label="Search workspace">
+		<div
+			class="ws-palette-modal palette-card"
+			role="dialog"
+			aria-modal="true"
+			aria-label="Search workspace"
+		>
 			<div class="ws-palette-input-row">
 				<svg
 					viewBox="0 0 16 16"
@@ -701,7 +827,7 @@
 					type="text"
 					class="ws-palette-input"
 					bind:value={query}
-					placeholder="Search threads, machines, @files, ports…"
+					placeholder="Search machines, threads, actions, or @files…"
 					aria-label="Search workspace"
 					autocomplete="off"
 					spellcheck="false"
@@ -750,7 +876,7 @@
 					{:else}
 						{#each groupedResults as section (section.group)}
 							<div class="ws-palette-group">
-								<div class="ws-palette-group-title">{section.group}</div>
+								<div class="ws-palette-group-title">{section.label}</div>
 								{#each section.items as item (item.id)}
 									{@const flatIdx = flatItems.indexOf(item)}
 									{@const isSelected = flatIdx === selectedIndex}
@@ -842,19 +968,26 @@
 		justify-content: center;
 		padding: min(10vh, 72px) 12px 24px;
 		background: var(--ws-modal-scrim);
+		animation: none;
+		transition: none;
 	}
 
-	.ws-palette-modal {
+	.ws-palette-modal,
+	.palette-card {
 		display: flex;
 		flex-direction: column;
 		width: 100%;
 		max-width: 560px;
-		max-height: min(580px, 76dvh);
+		max-height: min(560px, 76dvh);
 		background: var(--ws-pop-bg);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
+		backdrop-filter: var(--ws-glass-blur);
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-lg);
 		box-shadow: var(--ws-pop-shadow);
 		overflow: hidden;
+		animation: none;
+		transition: none;
 	}
 
 	.ws-palette-input-row {
@@ -906,9 +1039,11 @@
 		cursor: pointer;
 	}
 
-	.ws-palette-close:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	@media (hover: hover) and (pointer: fine) {
+		.ws-palette-close:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
 	}
 
 	.ws-palette-list-wrap {
@@ -924,6 +1059,7 @@
 		flex: 1 1 auto;
 		min-height: 0;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: 6px 6px 14px;
 		scroll-padding-top: 8px;
 		scroll-padding-bottom: 18px;
@@ -1004,9 +1140,11 @@
 		flex: none;
 		cursor: pointer;
 	}
-	.ws-palette-esc:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.ws-palette-esc:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
 	}
 
 	.ws-palette-meta {
@@ -1054,7 +1192,7 @@
 
 	.ws-ice-icon {
 		display: inline-flex;
-		color: var(--ws-ink-2);
+		color: var(--hk-ice-ink);
 	}
 
 	.ws-palette-text {
@@ -1085,6 +1223,12 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	@media (pointer: coarse) {
+		.ws-palette-input {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {

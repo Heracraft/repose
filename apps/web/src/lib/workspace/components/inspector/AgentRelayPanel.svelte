@@ -641,10 +641,6 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.ar-refresh-btn:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 	.ar-refresh-btn:disabled {
 		opacity: 0.55;
 		cursor: default;
@@ -719,8 +715,8 @@
 		background: var(--ws-ink-muted);
 	}
 	.ar-dot.is-working {
-		background: var(--ws-active-dot);
-		box-shadow: 0 0 0 2px var(--ws-hover-canvas);
+		background: var(--ws-accent);
+		box-shadow: 0 0 0 2px var(--ws-status-working-wash);
 	}
 	.ar-dot.is-needs-input {
 		background: var(--hk-warn-dot);
@@ -838,10 +834,6 @@
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.ar-mini-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 	.ar-mini-btn.is-active {
 		background: var(--ws-invert-bg);
@@ -1018,9 +1010,6 @@
 		font: inherit;
 		cursor: pointer;
 	}
-	.ar-msg-toggle:hover {
-		color: var(--ws-ink);
-	}
 
 	.ar-msg-body {
 		margin: 0;
@@ -1066,9 +1055,6 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 		cursor: pointer;
-	}
-	.ar-link-btn:hover {
-		text-decoration: underline;
 	}
 
 	/* Direct steer composer */
@@ -1168,8 +1154,9 @@
 		cursor: pointer;
 	}
 	.ar-send-btn:disabled {
-		background: var(--ws-btn-disabled-bg);
-		color: var(--ws-btn-disabled-ink);
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, transparent);
 		cursor: not-allowed;
 	}
 
@@ -1183,6 +1170,27 @@
 		clip: rect(0, 0, 0, 0);
 		white-space: nowrap;
 		border: 0;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.ar-refresh-btn:hover:not(:disabled),
+		.ar-mini-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ar-msg-toggle:hover {
+			color: var(--ws-ink);
+		}
+		.ar-link-btn:hover {
+			text-decoration: underline;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.ar-select,
+		.ar-textarea {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {

@@ -803,10 +803,6 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.mcp-add-btn:hover {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-canvas);
-	}
 
 	.mcp-muted-line {
 		margin: 0;
@@ -1017,10 +1013,6 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.mcp-kind-btn:hover {
-		color: var(--ws-ink);
-		border-color: var(--ws-border-hover);
-	}
 
 	.mcp-inline-add,
 	.mcp-ghost-add {
@@ -1046,10 +1038,6 @@
 		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
-	.mcp-icon-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.mcp-form-actions {
 		display: flex;
@@ -1074,8 +1062,9 @@
 		cursor: pointer;
 	}
 	.mcp-primary-btn:disabled {
-		background: var(--ws-btn-disabled-bg);
-		color: var(--ws-btn-disabled-ink);
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, transparent);
 		cursor: not-allowed;
 	}
 
@@ -1092,10 +1081,6 @@
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.mcp-subtle-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 
 	/* Flat hairline server list */
@@ -1206,14 +1191,6 @@
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.mcp-ghost-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
-	.mcp-ghost-btn--danger:hover {
-		background: var(--hk-err-wash);
-		color: var(--hk-err);
 	}
 
 	/* Compact switch using workspace.css switch tokens */
@@ -1343,8 +1320,35 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.mcp-disclosure:hover {
-		color: var(--ws-ink);
+
+	@media (hover: hover) and (pointer: fine) {
+		.mcp-add-btn:hover {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-hover-canvas);
+		}
+		.mcp-kind-btn:hover {
+			color: var(--ws-ink);
+			border-color: var(--ws-border-hover);
+		}
+		.mcp-icon-btn:hover,
+		.mcp-subtle-btn:hover,
+		.mcp-ghost-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.mcp-ghost-btn--danger:hover {
+			background: var(--hk-err-wash);
+			color: var(--hk-err);
+		}
+		.mcp-disclosure:hover {
+			color: var(--ws-ink);
+		}
+	}
+
+	@media (pointer: coarse) {
+		.mcp-input {
+			font-size: 16px;
+		}
 	}
 
 	/* 44px touch targets on mobile */

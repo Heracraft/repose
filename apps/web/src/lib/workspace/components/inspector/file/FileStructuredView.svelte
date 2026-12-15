@@ -624,11 +624,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.fsv-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-		border-color: var(--ws-border-strong);
-	}
 
 	.fsv-meta {
 		font-size: var(--ws-text-xs);
@@ -672,6 +667,7 @@
 		min-height: 0;
 		min-width: 0;
 		overflow: auto;
+		overscroll-behavior: contain;
 	}
 
 	/* CSV/TSV Hairline Sticky Table */
@@ -722,7 +718,6 @@
 		justify-content: flex-end;
 		text-align: right;
 	}
-	.fsv-th-btn:hover,
 	.fsv-th-btn.is-sorted {
 		color: var(--ws-ink);
 	}
@@ -733,9 +728,6 @@
 		color: var(--ws-ink-3);
 		opacity: 0.45;
 		flex: none;
-	}
-	.fsv-th-btn:hover .fsv-sort-ico {
-		opacity: 0.85;
 	}
 	.fsv-th-btn.is-sorted .fsv-sort-ico {
 		opacity: 1;
@@ -767,10 +759,6 @@
 		white-space: nowrap;
 	}
 
-	.fsv-table tbody tr:hover td {
-		background: var(--ws-hover-canvas);
-	}
-
 	/* JSON Tree */
 	.fsv-json-tree {
 		padding: 12px 14px 36px;
@@ -795,9 +783,6 @@
 		padding: 1px 4px 1px 0;
 		border-radius: 4px;
 		min-width: 0;
-	}
-	.fsv-jn-row:hover {
-		background: var(--ws-hover-canvas);
 	}
 	.fsv-jn-row.is-active {
 		background: var(--ws-selected-row-bg);
@@ -824,9 +809,6 @@
 		cursor: pointer;
 		flex: none;
 		transform: translateY(1px);
-	}
-	.fsv-jn-chev:hover {
-		color: var(--ws-ink);
 	}
 
 	.fsv-jn-spacer {
@@ -858,9 +840,6 @@
 		color: var(--ws-syn-key);
 		font-weight: 500;
 		flex: none;
-	}
-	.fsv-jn-key:hover {
-		text-decoration: underline;
 	}
 
 	.fsv-jn-colon {
@@ -906,14 +885,42 @@
 		opacity: 0;
 		align-self: center;
 	}
-	.fsv-jn-row:hover .fsv-jn-copy,
 	.fsv-jn-copy.is-visible,
 	.fsv-jn-copy:focus-visible {
 		opacity: 1;
 	}
-	.fsv-jn-copy:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+
+	@media (hover: hover) and (pointer: fine) {
+		.fsv-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-strong);
+		}
+		.fsv-th-btn:hover {
+			color: var(--ws-ink);
+		}
+		.fsv-th-btn:hover .fsv-sort-ico {
+			opacity: 0.85;
+		}
+		.fsv-table tbody tr:hover td {
+			background: var(--ws-hover-canvas);
+		}
+		.fsv-jn-row:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.fsv-jn-chev:hover {
+			color: var(--ws-ink);
+		}
+		.fsv-jn-key:hover {
+			text-decoration: underline;
+		}
+		.fsv-jn-row:hover .fsv-jn-copy {
+			opacity: 1;
+		}
+		.fsv-jn-copy:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.fsv-empty {
@@ -921,6 +928,12 @@
 		text-align: center;
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-md);
+	}
+
+	@media (pointer: coarse) {
+		.fsv-filter-input {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {

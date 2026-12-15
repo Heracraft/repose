@@ -14,6 +14,7 @@ body:has(.ws-root) {
 	height: 100dvh;
 	width: 100vw;
 	overflow: hidden;
+	overscroll-behavior: none;
 	scrollbar-gutter: auto;
 	background: #f7f8fa;
 }
@@ -21,7 +22,7 @@ body:has(.ws-root) {
 @media (prefers-color-scheme: dark) {
 	html:not(.light):not([data-theme='light']):has(.ws-root),
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) {
-		background: #0b0b0e;
+		background: #08080b;
 	}
 }
 
@@ -29,7 +30,7 @@ html[data-theme='dark']:has(.ws-root),
 html.dark:has(.ws-root),
 html[data-theme='dark'] body:has(.ws-root),
 html.dark body:has(.ws-root) {
-	background: #0b0b0e;
+	background: #08080b;
 }
 
 /* Compact, centered toasts for workspace feedback */
@@ -52,10 +53,31 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 	/* Layout geometry */
 	--ws-header-h: 48px;
-	--ws-mobile-header-h: 52px;
+	--ws-mobile-header-h: 48px;
 	--ws-mobile-nav-h: 56px;
+	--ws-mobile-nav-indicator-w: 28px;
+	--ws-mobile-nav-indicator-h: 2px;
+	--ws-tab-active-underline: var(--ws-ink);
+	--ws-scroll-fade-b: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
 	--ws-rail-w: 264px;
 	--ws-prose-max: 720px;
+
+	/* 4px/8px Spacing rhythm (matches Dashboard --hk-s* grid) */
+	--ws-space-1: 4px;
+	--ws-space-2: 8px;
+	--ws-space-3: 12px;
+	--ws-space-4: 16px;
+	--ws-space-5: 20px;
+	--ws-space-6: 24px;
+	--ws-space-8: 32px;
+
+	/* Strict 3-size button & uniform input height tokens (Desktop default) */
+	--ws-btn-sm-h: 28px;
+	--ws-btn-md-h: 34px;
+	--ws-btn-icon-size: 32px;
+	--ws-input-h: 36px;
+	--ws-radius-btn-sm: 6px;
+	--ws-radius-btn-md: 7px;
 
 	/* 5-step Type Scale (rem so workspace matches the dashboard's root scale) */
 	--ws-text-xs: 0.6875rem;
@@ -104,30 +126,51 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-seg-shadow:
 		0 0 0 1px rgba(17, 17, 19, 0.06),
 		0 1px 2px rgba(17, 17, 19, 0.04);
+	--ws-composer-bg: #ffffff;
+	--ws-composer-border: rgba(17, 17, 19, 0.11);
 	--ws-composer-shadow:
-		0 2px 10px rgba(17, 17, 19, 0.04),
+		0 4px 18px rgba(17, 17, 19, 0.05),
 		0 1px 2px rgba(17, 17, 19, 0.03);
+	--ws-composer-focus-border: rgba(17, 17, 19, 0.2);
+	--ws-composer-focus-shadow:
+		0 0 0 1px rgba(29, 78, 216, 0.16),
+		0 10px 28px rgba(17, 17, 19, 0.08);
 	--ws-pop-shadow:
 		0 4px 16px rgba(17, 17, 19, 0.08),
 		0 0 0 1px rgba(17, 17, 19, 0.07);
 	--ws-border-soft: rgba(17, 17, 19, 0.07);
+	--ws-hairline: rgba(17, 17, 19, 0.07);
 	--ws-border-strong: rgba(17, 17, 19, 0.12);
 	--ws-border-hover: rgba(17, 17, 19, 0.22);
-	--ws-composer-border: rgba(17, 17, 19, 0.13);
 	--ws-accent: #1d4ed8;
+	--ws-accent-wash: rgba(29, 78, 216, 0.08);
 	--ws-focus-ring: 0 0 0 2px rgba(29, 78, 216, 0.18);
+	--ws-meter-fill: var(--ws-accent);
+	--ws-meter-track: color-mix(in srgb, var(--ws-accent) 16%, transparent);
 
-	/* Verified WCAG Light Ink Ladder */
+	/* Verified WCAG AA Light Ink Ladder (all >= 4.5:1 on white/#F7F8FA) */
 	--ws-ink: #111113;
 	--ws-ink-2: #52555e;
 	--ws-ink-3: #646873;
-	--ws-ink-muted: #8a8f98;
-	--ws-inline-code-bg: #f2f4f7;
+	--ws-ink-muted: #646873;
+	--ws-inline-code-bg: #f1f3f6;
 	--ws-inline-code-ink: #111113;
 
 	/* Explicit Disabled CTA & Verified Attention Badge Tokens (Light) */
-	--ws-btn-disabled-bg: #e5e7eb;
-	--ws-btn-disabled-ink: #4b5563;
+	--ws-btn-disabled-bg: #f2f4f7;
+	--ws-btn-disabled-ink: #646873;
+	--ws-btn-disabled-border: rgba(17, 17, 19, 0.12);
+	/* Inverted primary disabled CTA: unmistakable muted primary pill (>= 5.3:1 AA ink) */
+	--ws-primary-disabled-bg: #686b75;
+	--ws-primary-disabled-ink: #ffffff;
+	--ws-primary-disabled-border: transparent;
+	--ws-badge-count-bg: #f2f4f7;
+	--ws-toggle-active-bg: rgba(29, 78, 216, 0.08);
+	--ws-toggle-active-border: rgba(29, 78, 216, 0.32);
+	--ws-toggle-active-ink: #1d4ed8;
+	--ws-sheet-handle-bg: rgba(17, 17, 19, 0.26);
+	--ws-sheet-selected-bg: #f2f4f7;
+	--ws-sheet-selected-border: rgba(17, 17, 19, 0.08);
 	--ws-badge-warn-bg: #fef3c7;
 	--ws-badge-warn-ink: #92400e;
 	--ws-badge-warn-border: rgba(146, 64, 14, 0.2);
@@ -161,9 +204,14 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-switch-thumb-shadow: 0 1px 2px rgba(17, 17, 19, 0.22);
 
 	/* Harmonize inherited Herakraft tokens inside .ws-root (Light) */
-	--hk-bg: #f7f8fa;
+	--hk-rail-bg: #f7f8fa;
+	--hk-bg: #ffffff;
 	--hk-surface: #ffffff;
 	--hk-surface-2: #f2f4f7;
+	--hk-seg-track: #f2f4f7;
+	--hk-disabled-bg: #f2f4f7;
+	--hk-disabled-text: #646873;
+	--hk-disabled-border: rgba(17, 17, 19, 0.12);
 	--hk-hover: rgba(17, 17, 19, 0.04);
 	--hk-active: rgba(17, 17, 19, 0.075);
 	--hk-hairline: rgba(17, 17, 19, 0.07);
@@ -172,7 +220,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-text: #111113;
 	--hk-text-2: #52555e;
 	--hk-text-3: #646873;
-	--hk-text-4: #8a8f98;
+	--hk-text-4: #676b77;
 	--hk-accent: #1d4ed8;
 	--hk-invert-bg: #111113;
 	--hk-invert-bg-hover: #27272a;
@@ -180,15 +228,15 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-shadow-pop:
 		0 4px 16px rgba(17, 17, 19, 0.08),
 		0 0 0 1px rgba(17, 17, 19, 0.07);
-	--hk-busy: #111113;
+	--hk-busy: var(--ws-accent);
 
-	/* Strict 2-Signal Color Discipline (Light):
-	   Pure neutrals everywhere; Repose Blue (#1D4ED8) strictly for links/focus;
-	   Honey-Amber ONLY for pending approvals; muted red ONLY for errors & destructive confirm. */
+	/* Unified Semantic Color Discipline (Light):
+	   Brand Blue (#1D4ED8) for working/links/focus; Amber ONLY for attention/approvals;
+	   Red ONLY for errors/destructive/diff deletions; Green strictly for diff additions. */
 	--hk-ok: var(--ws-ink);
 	--hk-ok-dot: var(--ws-ink);
 	--hk-ok-wash: rgba(17, 17, 19, 0.05);
-	--hk-ice-ink: var(--ws-ink-2);
+	--hk-ice-ink: #456b86;
 	--ws-active-dot: var(--ws-ink);
 	--ws-webhook: var(--ws-ink-2);
 	--ws-webhook-wash: #f2f4f7;
@@ -202,34 +250,39 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-err-wash: #fef2f2;
 	--hk-on-err: #ffffff;
 
-	/* Sidebar status priority, glass hover card & tree connectors (Light) */
-	--ws-status-approval: #d97706;
-	--ws-status-approval-wash: rgba(217, 119, 6, 0.12);
-	--ws-status-input: #4f46e5;
-	--ws-status-input-wash: rgba(79, 70, 229, 0.12);
-	--ws-status-failed: #dc2626;
-	--ws-status-failed-wash: rgba(220, 38, 38, 0.1);
-	--ws-status-working: #2563eb;
-	--ws-status-working-wash: rgba(37, 99, 235, 0.1);
-	--ws-status-done: #059669;
-	--ws-status-done-wash: rgba(5, 150, 105, 0.12);
+	/* Sidebar status tokens — disciplined palette (no competing indigo/emerald) */
+	--ws-status-approval: #92400e;
+	--ws-status-approval-wash: #fffbeb;
+	--ws-status-input: #92400e;
+	--ws-status-input-wash: #fffbeb;
+	--ws-status-failed: #b91c1c;
+	--ws-status-failed-wash: #fef2f2;
+	--ws-status-working: var(--ws-accent);
+	--ws-status-working-wash: rgba(29, 78, 216, 0.08);
+	--ws-status-done: #52555e;
+	--ws-status-done-wash: #f2f4f7;
 	--ws-tree-rail: rgba(17, 17, 19, 0.11);
 	--ws-rail-action-bg: #eef0f3;
 	--ws-rail-action-active-bg: #ffffff;
 	--ws-glass-bg: rgba(255, 255, 255, 0.92);
+	--ws-glass-blur: blur(18px) saturate(140%);
+	--ws-header-glass-bg: rgba(255, 255, 255, 0.86);
+	--ws-nav-glass-bg: rgba(247, 248, 250, 0.88);
 	--ws-glass-border: rgba(17, 17, 19, 0.09);
 	--ws-glass-shadow:
 		0 10px 28px rgba(17, 17, 19, 0.11),
 		0 2px 6px rgba(17, 17, 19, 0.05),
 		0 0 0 1px rgba(17, 17, 19, 0.04);
 
-	/* Inline code-diff washes (strict monochrome + muted red — zero green) */
-	--ws-diff-add-bg: rgba(17, 17, 19, 0.05);
-	--ws-diff-add-word: rgba(17, 17, 19, 0.12);
-	--ws-diff-add-ink: var(--ws-ink-2);
-	--ws-diff-del-bg: rgb(220 38 38 / 0.08);
-	--ws-diff-del-word: rgb(220 38 38 / 0.16);
-	--ws-diff-del-ink: var(--ws-ink-3);
+	/* Syntax-legible semantic code-diff tokens (Light — >= 6.4:1 AA on wash & chips) */
+	--ws-diff-add-bg: rgba(22, 163, 74, 0.1);
+	--ws-diff-add-word: rgba(22, 163, 74, 0.22);
+	--ws-diff-add-ink: #166534;
+	--ws-diff-del-bg: rgba(220, 38, 38, 0.09);
+	--ws-diff-del-word: rgba(220, 38, 38, 0.2);
+	--ws-diff-del-ink: #b91c1c;
+	--ws-diff-pill-active-bg: rgba(22, 163, 74, 0.1);
+	--ws-diff-pill-active-border: rgba(21, 128, 61, 0.3);
 
 	/* Light-surface syntax tokens for inline diffs */
 	--ws-syn-text: #111113;
@@ -240,7 +293,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-syn-punct: #646873;
 	--ws-syn-string: #1d4ed8;
 	--ws-syn-number: #92400e;
-	--ws-syn-add: var(--ws-ink-2);
+	--ws-syn-add: #166534;
 	--ws-syn-del: #b91c1c;
 
 	/* Custom thin scrollbars */
@@ -249,11 +302,16 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-scroll-code-thumb: rgb(244 244 245 / 0.16);
 	--ws-scroll-code-thumb-hover: rgb(244 244 245 / 0.28);
 
-	/* Motion budget */
-	--ws-ease: cubic-bezier(0.2, 0, 0, 1);
-	--ws-dur-hover: 80ms;
-	--ws-dur-pop: 120ms;
-	--ws-dur-pane: 160ms;
+	/* Emil Kowalski motion tokens */
+	--ws-ease: cubic-bezier(0.23, 1, 0.32, 1);
+	--ws-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+	--ws-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+	--ws-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+	--ws-dur-press: 140ms;
+	--ws-dur-hover: 120ms;
+	--ws-dur-pop: 160ms;
+	--ws-dur-pane: 200ms;
+	--ws-dur-sheet: 280ms;
 
 	position: relative;
 	height: 100dvh;
@@ -265,174 +323,241 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	font-size: var(--ws-text-base);
 	line-height: 1.5;
 	font-variant-ligatures: no-contextual;
+	-webkit-tap-highlight-color: transparent;
 }
 
-/* ---------- Dark Tokens (Preserved Neutral Surfaces + 2-Signal Discipline) ---------- */
+@media (pointer: coarse), (max-width: 767.98px) {
+	.ws-root {
+		--ws-btn-sm-h: 36px;
+		--ws-btn-md-h: 40px;
+		--ws-btn-icon-size: 36px;
+		--ws-input-h: 40px;
+	}
+	.ws-root :is(.ws-btn-sm, .ws-btn-md, .ws-btn-icon) {
+		position: relative;
+	}
+	.ws-root :is(.ws-btn-sm, .ws-btn-md, .ws-btn-icon)::before {
+		content: '';
+		position: absolute;
+		left: min(0px, calc((100% - 44px) / 2));
+		right: min(0px, calc((100% - 44px) / 2));
+		top: min(0px, calc((100% - 44px) / 2));
+		bottom: min(0px, calc((100% - 44px) / 2));
+	}
+}
+
+/* ---------- Dark Tokens (Sleek Modern Obsidian Glass + Repose Blue DNA) ---------- */
 
 @media (prefers-color-scheme: dark) {
 	:root:not(.light):not([data-theme='light']) .ws-root {
 		color-scheme: dark;
 
-		--ws-bg: #09090b;
-		--ws-rail-bg: #0b0b0e;
-		--ws-chrome-bg: #0b0b0e;
-		--ws-canvas-bg: #111115;
-		--ws-elevated-bg: #18181d;
-		--ws-invert-bg: #f4f4f5;
-		--ws-invert-ink: #09090b;
-		--ws-surface-subtle: #18181d;
-		--ws-surface-muted: #16161b;
-		--ws-panel-card-bg: #111115;
-		--ws-track-bg: rgb(0 0 0 / 0.34);
-		--ws-seg-track-bg: rgb(0 0 0 / 0.34);
-		--ws-seg-thumb-bg: #272730;
-		--ws-seg-thumb-border: rgba(255, 255, 255, 0.1);
-		--ws-selected-row-bg: rgba(255, 255, 255, 0.08);
-		--ws-user-bg: #1c1c23;
-		--ws-pop-bg: #1c1c22;
-		--ws-term-bg: #0e0e11;
-		--ws-term-fg: #e8e8e4;
+		--ws-bg: #0d0d11;
+		--ws-rail-bg: #08080b;
+		--ws-chrome-bg: #08080b;
+		--ws-canvas-bg: #0d0d11;
+		--ws-elevated-bg: #131318;
+		--ws-invert-bg: #f4f4f6;
+		--ws-invert-ink: #08080b;
+		--ws-surface-subtle: #191920;
+		--ws-surface-muted: #191920;
+		--ws-panel-card-bg: #131318;
+		--ws-track-bg: #191920;
+		--ws-seg-track-bg: #191920;
+		--ws-seg-thumb-bg: #22222b;
+		--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
+		--ws-selected-row-bg: #1e1e26;
+		--ws-user-bg: #191920;
+		--ws-pop-bg: rgba(18, 18, 24, 0.94);
+		--ws-term-bg: #0b0b0f;
+		--ws-term-fg: #e8e8ec;
 
-		--ws-hover-canvas: rgba(255, 255, 255, 0.04);
-		--ws-hover-rail: rgba(255, 255, 255, 0.05);
-		--ws-selected-rail-bg: rgba(255, 255, 255, 0.08);
-		--ws-selected-rail-shadow: none;
+		--ws-hover-canvas: rgba(255, 255, 255, 0.038);
+		--ws-hover-rail: rgba(255, 255, 255, 0.045);
+		--ws-selected-rail-bg: rgba(255, 255, 255, 0.065);
+		--ws-selected-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
-		--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+		--ws-elevated-shadow:
+			0 4px 18px rgba(0, 0, 0, 0.34),
+			inset 0 1px 0 rgba(255, 255, 255, 0.04);
 		--ws-seg-shadow:
-			inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-			0 1px 2px rgb(0 0 0 / 0.42);
-		--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+			inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+			inset 0 1px 0 rgba(255, 255, 255, 0.06),
+			0 1px 3px rgba(0, 0, 0, 0.44);
+		--ws-composer-bg:
+			linear-gradient(180deg, rgba(255, 255, 255, 0.032) 0%, rgba(255, 255, 255, 0.008) 100%),
+			#131318;
+		--ws-composer-border: rgba(255, 255, 255, 0.095);
+		--ws-composer-shadow:
+			0 8px 28px rgba(0, 0, 0, 0.36),
+			inset 0 1px 0 rgba(255, 255, 255, 0.055);
+		--ws-composer-focus-border: rgba(255, 255, 255, 0.16);
+		--ws-composer-focus-shadow:
+			0 0 0 1px rgba(91, 155, 255, 0.24),
+			0 12px 34px rgba(0, 0, 0, 0.5),
+			inset 0 1px 0 rgba(255, 255, 255, 0.07);
 		--ws-pop-shadow:
-			0 10px 32px rgb(0 0 0 / 0.45),
-			0 1px 3px rgb(0 0 0 / 0.28);
-		--ws-border-soft: rgb(255 255 255 / 0.07);
-		--ws-border-strong: rgb(255 255 255 / 0.14);
-		--ws-border-hover: rgb(255 255 255 / 0.22);
-		--ws-composer-border: rgb(255 255 255 / 0.09);
-		--ws-accent: #60a5fa;
-		--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.24);
+			0 22px 60px rgba(0, 0, 0, 0.7),
+			0 4px 16px rgba(0, 0, 0, 0.38),
+			0 0 0 1px rgba(255, 255, 255, 0.09),
+			inset 0 1px 0 rgba(255, 255, 255, 0.06);
+		--ws-border-soft: rgba(255, 255, 255, 0.065);
+		--ws-hairline: rgba(255, 255, 255, 0.065);
+		--ws-border-strong: rgba(255, 255, 255, 0.105);
+		--ws-border-hover: rgba(255, 255, 255, 0.18);
+		--ws-accent: #5b9bff;
+		--ws-accent-wash: rgba(91, 155, 255, 0.12);
+		--ws-focus-ring: 0 0 0 2px rgba(91, 155, 255, 0.24);
+		--ws-meter-fill: var(--ws-accent);
+		--ws-meter-track: color-mix(in srgb, var(--ws-accent) 16%, transparent);
 
-		--ws-ink: #f4f4f5;
-		--ws-ink-2: #a1a1aa;
-		--ws-ink-3: #8b8b94;
-		--ws-ink-muted: #5f636e;
-		--ws-inline-code-bg: rgb(255 255 255 / 0.08);
-		--ws-inline-code-ink: #f4f4f5;
+		--ws-ink: #f4f4f6;
+		--ws-ink-2: #a0a0ac;
+		--ws-ink-3: #7e7e8c;
+		--ws-ink-muted: #565664;
+		--ws-inline-code-bg: rgba(255, 255, 255, 0.055);
+		--ws-inline-code-ink: #f4f4f6;
 
-		--ws-btn-disabled-bg: #27272e;
-		--ws-btn-disabled-ink: #a1a1aa;
-		--ws-badge-warn-bg: #f59e0b;
-		--ws-badge-warn-ink: #09090b;
-		--ws-badge-warn-border: transparent;
-		--ws-approval-bg: #15151a;
-		--ws-approval-border: rgba(255, 255, 255, 0.09);
-		--ws-approval-chip-bg: rgba(255, 255, 255, 0.045);
-		--ws-approval-chip-border: rgba(255, 255, 255, 0.08);
-		--ws-approval-chip-ink: #d4d4d8;
-		--ws-approval-primary-bg: #2c2c35;
-		--ws-approval-primary-bg-hover: #373742;
-		--ws-approval-primary-border: rgba(255, 255, 255, 0.18);
-		--ws-approval-primary-ink: #f4f4f5;
-		--ws-approval-primary-shadow:
-			inset 0 1px 0 rgba(255, 255, 255, 0.09),
-			0 1px 2px rgba(0, 0, 0, 0.35);
+		--ws-btn-disabled-bg: #1e1e26;
+		--ws-btn-disabled-ink: #a0a0ac;
+		--ws-btn-disabled-border: rgba(255, 255, 255, 0.12);
+		--ws-primary-disabled-bg: #888896;
+		--ws-primary-disabled-ink: #08080b;
+		--ws-primary-disabled-border: transparent;
+		--ws-badge-count-bg: #1e1e26;
+		--ws-toggle-active-bg: rgba(91, 155, 255, 0.14);
+		--ws-toggle-active-border: rgba(91, 155, 255, 0.42);
+		--ws-toggle-active-ink: #93c5fd;
+		--ws-sheet-handle-bg: rgba(255, 255, 255, 0.28);
+		--ws-sheet-selected-bg: #22222b;
+		--ws-sheet-selected-border: rgba(255, 255, 255, 0.1);
+		--ws-badge-warn-bg: rgba(245, 158, 11, 0.14);
+		--ws-badge-warn-ink: #fbbf24;
+		--ws-badge-warn-border: rgba(245, 158, 11, 0.28);
+		--ws-approval-bg: #131318;
+		--ws-approval-border: rgba(255, 255, 255, 0.095);
+		--ws-approval-chip-bg: rgba(255, 255, 255, 0.05);
+		--ws-approval-chip-border: rgba(255, 255, 255, 0.085);
+		--ws-approval-chip-ink: #d4d4dc;
+		--ws-approval-primary-bg: #f4f4f6;
+		--ws-approval-primary-bg-hover: #dcdce2;
+		--ws-approval-primary-border: transparent;
+		--ws-approval-primary-ink: #08080b;
+		--ws-approval-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 		--ws-approval-secondary-bg: transparent;
 		--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
-		--ws-approval-secondary-border: rgba(255, 255, 255, 0.1);
-		--ws-approval-secondary-ink: #a1a1aa;
-		--ws-approval-kbd-bg: rgba(255, 255, 255, 0.1);
-		--ws-approval-kbd-ink: #d4d4d8;
-		--ws-approval-seg-bg: #121216;
-		--ws-approval-seg-border: rgba(255, 255, 255, 0.07);
-		--ws-modal-scrim: rgba(0, 0, 0, 0.62);
-		--ws-modal-track-bg: #111115;
-		--ws-modal-thumb-bg: #26262e;
+		--ws-approval-secondary-border: rgba(255, 255, 255, 0.11);
+		--ws-approval-secondary-ink: #d4d4dc;
+		--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
+		--ws-approval-kbd-ink: #08080b;
+		--ws-approval-seg-bg: #0d0d11;
+		--ws-approval-seg-border: rgba(255, 255, 255, 0.065);
+		--ws-modal-scrim: rgba(0, 0, 0, 0.66);
+		--ws-modal-track-bg: #0d0d11;
+		--ws-modal-thumb-bg: #22222b;
 		--ws-modal-thumb-border: var(--ws-border-strong);
-		--ws-switch-off-bg: rgba(255, 255, 255, 0.12);
-		--ws-switch-off-border: rgba(255, 255, 255, 0.08);
-		--ws-switch-on-bg: rgba(255, 255, 255, 0.28);
-		--ws-switch-thumb-off: #a1a1aa;
+		--ws-switch-off-bg: #262630;
+		--ws-switch-off-border: rgba(255, 255, 255, 0.24);
+		--ws-switch-on-bg: #52525e;
+		--ws-switch-thumb-off: #d4d4dc;
 		--ws-switch-thumb-on: #ffffff;
-		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
+		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
-		--hk-bg: #0b0b0e;
-		--hk-surface: #18181d;
-		--hk-surface-2: #1c1c23;
-		--hk-hover: rgb(250 250 250 / 0.05);
-		--hk-active: rgb(250 250 250 / 0.09);
-		--hk-hairline: rgb(255 255 255 / 0.07);
-		--hk-border: rgb(255 255 255 / 0.1);
-		--hk-border-strong: rgb(255 255 255 / 0.16);
-		--hk-text: #f4f4f5;
-		--hk-text-2: #a1a1aa;
-		--hk-text-3: #8b8b94;
-		--hk-text-4: #5f5f68;
-		--hk-accent: #60a5fa;
-		--hk-invert-bg: #f4f4f5;
-		--hk-invert-bg-hover: #d4d4d8;
-		--hk-invert-text: #09090b;
+		--hk-rail-bg: #08080b;
+		--hk-bg: #0d0d11;
+		--hk-surface: #131318;
+		--hk-surface-2: #191920;
+		--hk-seg-track: #191920;
+		--hk-disabled-bg: #191920;
+		--hk-disabled-text: #7e7e8c;
+		--hk-disabled-border: rgba(255, 255, 255, 0.1);
+		--hk-hover: rgba(255, 255, 255, 0.045);
+		--hk-active: rgba(255, 255, 255, 0.085);
+		--hk-hairline: rgba(255, 255, 255, 0.065);
+		--hk-border: rgba(255, 255, 255, 0.105);
+		--hk-border-strong: rgba(255, 255, 255, 0.18);
+		--hk-text: #f4f4f6;
+		--hk-text-2: #a0a0ac;
+		--hk-text-3: #7e7e8c;
+		--hk-text-4: #565664;
+		--hk-accent: #5b9bff;
+		--hk-accent-wash: rgba(91, 155, 255, 0.12);
+		--hk-invert-bg: #f4f4f6;
+		--hk-invert-bg-hover: #dcdce2;
+		--hk-invert-text: #08080b;
+		--hk-code-bg: #0a0a0e;
+		--hk-code-bar: #111116;
+		--hk-code-border: rgba(255, 255, 255, 0.08);
 		--hk-shadow-pop:
-			0 0 0 1px rgb(255 255 255 / 0.08),
-			0 12px 32px -8px rgb(0 0 0 / 0.6);
-		--hk-busy: #e4e4e7;
+			0 22px 60px rgba(0, 0, 0, 0.7),
+			0 4px 16px rgba(0, 0, 0, 0.38),
+			0 0 0 1px rgba(255, 255, 255, 0.09),
+			inset 0 1px 0 rgba(255, 255, 255, 0.06);
+		--hk-busy: var(--ws-accent);
 
 		--hk-ok: var(--ws-ink);
 		--hk-ok-dot: var(--ws-ink);
-		--hk-ok-wash: rgb(255 255 255 / 0.08);
-		--hk-ice-ink: var(--ws-ink-2);
+		--hk-ok-wash: rgb(255 255 255 / 0.075);
+		--hk-ice-ink: #a1c1de;
 		--ws-active-dot: var(--ws-ink);
 		--ws-webhook: var(--ws-ink-2);
-		--ws-webhook-wash: rgb(255 255 255 / 0.07);
-		--ws-warn-bg: rgba(245, 158, 11, 0.08);
+		--ws-webhook-wash: rgb(255 255 255 / 0.065);
+		--ws-warn-bg: rgba(245, 158, 11, 0.1);
 		--ws-warn-border: rgba(245, 158, 11, 0.24);
 		--hk-warn-dot: #f59e0b;
 		--hk-warn: #fbbf24;
-		--hk-warn-wash: rgb(245 158 11 / 0.12);
+		--hk-warn-wash: rgba(245, 158, 11, 0.12);
 		--hk-err: #f87171;
 		--hk-err-dot: #f87171;
-		--hk-err-wash: rgb(248 113 113 / 0.12);
-		--hk-on-err: #09090b;
+		--hk-err-wash: rgba(239, 68, 68, 0.12);
+		--hk-on-err: #08080b;
 
-		/* Sidebar status priority, glass hover card & tree connectors (Dark) */
-		--ws-status-approval: #f59e0b;
-		--ws-status-approval-wash: rgba(245, 158, 11, 0.15);
-		--ws-status-input: #818cf8;
-		--ws-status-input-wash: rgba(129, 140, 248, 0.16);
+		/* Sidebar status tokens — disciplined palette (Dark) */
+		--ws-status-approval: #fbbf24;
+		--ws-status-approval-wash: rgba(245, 158, 11, 0.12);
+		--ws-status-input: #fbbf24;
+		--ws-status-input-wash: rgba(245, 158, 11, 0.12);
 		--ws-status-failed: #f87171;
-		--ws-status-failed-wash: rgba(248, 113, 113, 0.14);
-		--ws-status-working: #60a5fa;
-		--ws-status-working-wash: rgba(96, 165, 250, 0.14);
-		--ws-status-done: #34d399;
-		--ws-status-done-wash: rgba(52, 211, 153, 0.14);
-		--ws-tree-rail: rgba(255, 255, 255, 0.12);
-		--ws-rail-action-bg: #17171c;
-		--ws-rail-action-active-bg: #1e1e25;
-		--ws-glass-bg: rgba(18, 18, 23, 0.88);
-		--ws-glass-border: rgba(255, 255, 255, 0.11);
+		--ws-status-failed-wash: rgba(239, 68, 68, 0.12);
+		--ws-status-working: var(--ws-accent);
+		--ws-status-working-wash: rgba(91, 155, 255, 0.12);
+		--ws-status-done: #a0a0ac;
+		--ws-status-done-wash: rgba(255, 255, 255, 0.065);
+		--ws-tree-rail: rgba(255, 255, 255, 0.105);
+		--ws-rail-action-bg: #131318;
+		--ws-rail-action-active-bg: #1e1e26;
+		--ws-glass-bg: rgba(17, 17, 23, 0.9);
+		--ws-glass-blur: blur(20px) saturate(150%);
+		--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
+		--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
+		--ws-glass-border: rgba(255, 255, 255, 0.09);
 		--ws-glass-shadow:
-			0 14px 36px rgba(0, 0, 0, 0.56),
-			0 2px 8px rgba(0, 0, 0, 0.34),
+			0 22px 60px rgba(0, 0, 0, 0.7),
+			0 4px 16px rgba(0, 0, 0, 0.38),
+			0 0 0 1px rgba(255, 255, 255, 0.09),
 			inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
-		--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
-		--ws-diff-add-word: rgba(255, 255, 255, 0.14);
-		--ws-diff-add-ink: var(--ws-ink-2);
-		--ws-diff-del-bg: rgb(239 68 68 / 0.12);
-		--ws-diff-del-word: rgb(239 68 68 / 0.24);
-		--ws-diff-del-ink: var(--ws-ink-3);
+		/* Syntax-legible semantic code-diff tokens (Dark — >= 7.2:1 AA on cards/chips) */
+		--ws-diff-add-bg: rgba(34, 197, 94, 0.13);
+		--ws-diff-add-word: rgba(34, 197, 94, 0.26);
+		--ws-diff-add-ink: #4ade80;
+		--ws-diff-del-bg: rgba(248, 113, 113, 0.13);
+		--ws-diff-del-word: rgba(248, 113, 113, 0.26);
+		--ws-diff-del-ink: #ff8080;
+		--ws-diff-pill-active-bg: rgba(34, 197, 94, 0.14);
+		--ws-diff-pill-active-border: rgba(74, 222, 128, 0.35);
 		--ws-syn-text: var(--hk-code-text, #e4e4e7);
-		--ws-syn-comment: var(--hk-code-comment, #8b8b94);
-		--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
-		--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
-		--ws-syn-key: var(--hk-code-key, #d4d4d8);
-		--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
+		--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
+		--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
+		--ws-syn-fn: var(--hk-code-fn, #f4f4f6);
+		--ws-syn-key: var(--hk-code-key, #d4d4dc);
+		--ws-syn-punct: var(--hk-code-punct, #a0a0ac);
 		--ws-syn-string: var(--hk-code-string, #93c5fd);
 		--ws-syn-number: var(--hk-code-number, #fcd34d);
-		--ws-syn-add: var(--ws-ink-2);
-		--ws-syn-del: #f87171;
-		--ws-scroll-thumb: rgb(244 244 245 / 0.14);
-		--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
+		--ws-syn-add: #4ade80;
+		--ws-syn-del: #ff8080;
+		--ws-scroll-thumb: rgb(244 244 246 / 0.13);
+		--ws-scroll-thumb-hover: rgb(244 244 246 / 0.25);
 	}
 }
 
@@ -440,166 +565,212 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 :root.dark .ws-root {
 	color-scheme: dark;
 
-	--ws-bg: #09090b;
-	--ws-rail-bg: #0b0b0e;
-	--ws-chrome-bg: #0b0b0e;
-	--ws-canvas-bg: #111115;
-	--ws-elevated-bg: #18181d;
-	--ws-invert-bg: #f4f4f5;
-	--ws-invert-ink: #09090b;
-	--ws-surface-subtle: #18181d;
-	--ws-surface-muted: #16161b;
-	--ws-panel-card-bg: #111115;
-	--ws-track-bg: rgb(0 0 0 / 0.34);
-	--ws-seg-track-bg: rgb(0 0 0 / 0.34);
-	--ws-seg-thumb-bg: #272730;
-	--ws-seg-thumb-border: rgba(255, 255, 255, 0.1);
-	--ws-selected-row-bg: rgba(255, 255, 255, 0.08);
-	--ws-user-bg: #1c1c23;
-	--ws-pop-bg: #1c1c22;
-	--ws-term-bg: #0e0e11;
-	--ws-term-fg: #e8e8e4;
+	--ws-bg: #0d0d11;
+	--ws-rail-bg: #08080b;
+	--ws-chrome-bg: #08080b;
+	--ws-canvas-bg: #0d0d11;
+	--ws-elevated-bg: #131318;
+	--ws-invert-bg: #f4f4f6;
+	--ws-invert-ink: #08080b;
+	--ws-surface-subtle: #191920;
+	--ws-surface-muted: #191920;
+	--ws-panel-card-bg: #131318;
+	--ws-track-bg: #191920;
+	--ws-seg-track-bg: #191920;
+	--ws-seg-thumb-bg: #22222b;
+	--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
+	--ws-selected-row-bg: #1e1e26;
+	--ws-user-bg: #191920;
+	--ws-pop-bg: rgba(18, 18, 24, 0.94);
+	--ws-term-bg: #0b0b0f;
+	--ws-term-fg: #e8e8ec;
 
-	--ws-hover-canvas: rgba(255, 255, 255, 0.04);
-	--ws-hover-rail: rgba(255, 255, 255, 0.05);
-	--ws-selected-rail-bg: rgba(255, 255, 255, 0.08);
-	--ws-selected-rail-shadow: none;
+	--ws-hover-canvas: rgba(255, 255, 255, 0.038);
+	--ws-hover-rail: rgba(255, 255, 255, 0.045);
+	--ws-selected-rail-bg: rgba(255, 255, 255, 0.065);
+	--ws-selected-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
-	--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+	--ws-elevated-shadow:
+		0 4px 18px rgba(0, 0, 0, 0.34),
+		inset 0 1px 0 rgba(255, 255, 255, 0.04);
 	--ws-seg-shadow:
-		inset 0 0 0 1px rgba(255, 255, 255, 0.1),
-		0 1px 2px rgb(0 0 0 / 0.42);
-	--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+		inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06),
+		0 1px 3px rgba(0, 0, 0, 0.44);
+	--ws-composer-bg:
+		linear-gradient(180deg, rgba(255, 255, 255, 0.032) 0%, rgba(255, 255, 255, 0.008) 100%),
+		#131318;
+	--ws-composer-border: rgba(255, 255, 255, 0.095);
+	--ws-composer-shadow:
+		0 8px 28px rgba(0, 0, 0, 0.36),
+		inset 0 1px 0 rgba(255, 255, 255, 0.055);
+	--ws-composer-focus-border: rgba(255, 255, 255, 0.16);
+	--ws-composer-focus-shadow:
+		0 0 0 1px rgba(91, 155, 255, 0.24),
+		0 12px 34px rgba(0, 0, 0, 0.5),
+		inset 0 1px 0 rgba(255, 255, 255, 0.07);
 	--ws-pop-shadow:
-		0 10px 32px rgb(0 0 0 / 0.45),
-		0 1px 3px rgb(0 0 0 / 0.28);
-	--ws-border-soft: rgb(255 255 255 / 0.07);
-	--ws-border-strong: rgb(255 255 255 / 0.14);
-	--ws-border-hover: rgb(255 255 255 / 0.22);
-	--ws-composer-border: rgb(255 255 255 / 0.09);
-	--ws-accent: #60a5fa;
-	--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.24);
+		0 22px 60px rgba(0, 0, 0, 0.7),
+		0 4px 16px rgba(0, 0, 0, 0.38),
+		0 0 0 1px rgba(255, 255, 255, 0.09),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	--ws-border-soft: rgba(255, 255, 255, 0.065);
+	--ws-hairline: rgba(255, 255, 255, 0.065);
+	--ws-border-strong: rgba(255, 255, 255, 0.105);
+	--ws-border-hover: rgba(255, 255, 255, 0.18);
+	--ws-accent: #5b9bff;
+	--ws-accent-wash: rgba(91, 155, 255, 0.12);
+	--ws-focus-ring: 0 0 0 2px rgba(91, 155, 255, 0.24);
+	--ws-meter-fill: var(--ws-accent);
+	--ws-meter-track: color-mix(in srgb, var(--ws-accent) 16%, transparent);
 
-	--ws-ink: #f4f4f5;
-	--ws-ink-2: #a1a1aa;
-	--ws-ink-3: #8b8b94;
-	--ws-ink-muted: #5f636e;
-	--ws-inline-code-bg: rgb(255 255 255 / 0.08);
-	--ws-inline-code-ink: #f4f4f5;
+	--ws-ink: #f4f4f6;
+	--ws-ink-2: #a0a0ac;
+	--ws-ink-3: #7e7e8c;
+	--ws-ink-muted: #565664;
+	--ws-inline-code-bg: rgba(255, 255, 255, 0.055);
+	--ws-inline-code-ink: #f4f4f6;
 
-	--ws-btn-disabled-bg: #27272e;
-	--ws-btn-disabled-ink: #a1a1aa;
-	--ws-badge-warn-bg: #f59e0b;
-	--ws-badge-warn-ink: #09090b;
-	--ws-badge-warn-border: transparent;
-	--ws-approval-bg: #15151a;
-	--ws-approval-border: rgba(255, 255, 255, 0.09);
-	--ws-approval-chip-bg: rgba(255, 255, 255, 0.045);
-	--ws-approval-chip-border: rgba(255, 255, 255, 0.08);
-	--ws-approval-chip-ink: #d4d4d8;
-	--ws-approval-primary-bg: #2c2c35;
-	--ws-approval-primary-bg-hover: #373742;
-	--ws-approval-primary-border: rgba(255, 255, 255, 0.18);
-	--ws-approval-primary-ink: #f4f4f5;
-	--ws-approval-primary-shadow:
-		inset 0 1px 0 rgba(255, 255, 255, 0.09),
-		0 1px 2px rgba(0, 0, 0, 0.35);
+	--ws-btn-disabled-bg: #1e1e26;
+	--ws-btn-disabled-ink: #a0a0ac;
+	--ws-btn-disabled-border: rgba(255, 255, 255, 0.12);
+	--ws-primary-disabled-bg: #888896;
+	--ws-primary-disabled-ink: #08080b;
+	--ws-primary-disabled-border: transparent;
+	--ws-badge-count-bg: #1e1e26;
+	--ws-toggle-active-bg: rgba(91, 155, 255, 0.14);
+	--ws-toggle-active-border: rgba(91, 155, 255, 0.42);
+	--ws-toggle-active-ink: #93c5fd;
+	--ws-sheet-handle-bg: rgba(255, 255, 255, 0.28);
+	--ws-sheet-selected-bg: #22222b;
+	--ws-sheet-selected-border: rgba(255, 255, 255, 0.1);
+	--ws-badge-warn-bg: rgba(245, 158, 11, 0.14);
+	--ws-badge-warn-ink: #fbbf24;
+	--ws-badge-warn-border: rgba(245, 158, 11, 0.28);
+	--ws-approval-bg: #131318;
+	--ws-approval-border: rgba(255, 255, 255, 0.095);
+	--ws-approval-chip-bg: rgba(255, 255, 255, 0.05);
+	--ws-approval-chip-border: rgba(255, 255, 255, 0.085);
+	--ws-approval-chip-ink: #d4d4dc;
+	--ws-approval-primary-bg: #f4f4f6;
+	--ws-approval-primary-bg-hover: #dcdce2;
+	--ws-approval-primary-border: transparent;
+	--ws-approval-primary-ink: #08080b;
+	--ws-approval-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 	--ws-approval-secondary-bg: transparent;
 	--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
-	--ws-approval-secondary-border: rgba(255, 255, 255, 0.1);
-	--ws-approval-secondary-ink: #a1a1aa;
-	--ws-approval-kbd-bg: rgba(255, 255, 255, 0.1);
-	--ws-approval-kbd-ink: #d4d4d8;
-	--ws-approval-seg-bg: #121216;
-	--ws-approval-seg-border: rgba(255, 255, 255, 0.07);
-	--ws-modal-scrim: rgba(0, 0, 0, 0.62);
-	--ws-modal-track-bg: #111115;
-	--ws-modal-thumb-bg: #26262e;
+	--ws-approval-secondary-border: rgba(255, 255, 255, 0.11);
+	--ws-approval-secondary-ink: #d4d4dc;
+	--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
+	--ws-approval-kbd-ink: #08080b;
+	--ws-approval-seg-bg: #0d0d11;
+	--ws-approval-seg-border: rgba(255, 255, 255, 0.065);
+	--ws-modal-scrim: rgba(0, 0, 0, 0.66);
+	--ws-modal-track-bg: #0d0d11;
+	--ws-modal-thumb-bg: #22222b;
 	--ws-modal-thumb-border: var(--ws-border-strong);
-	--ws-switch-off-bg: rgba(255, 255, 255, 0.12);
-	--ws-switch-off-border: rgba(255, 255, 255, 0.08);
-	--ws-switch-on-bg: rgba(255, 255, 255, 0.28);
-	--ws-switch-thumb-off: #a1a1aa;
+	--ws-switch-off-bg: #262630;
+	--ws-switch-off-border: rgba(255, 255, 255, 0.24);
+	--ws-switch-on-bg: #52525e;
+	--ws-switch-thumb-off: #d4d4dc;
 	--ws-switch-thumb-on: #ffffff;
-	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
+	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
-	--hk-bg: #0b0b0e;
-	--hk-surface: #18181d;
-	--hk-surface-2: #1c1c23;
-	--hk-hover: rgb(250 250 250 / 0.05);
-	--hk-active: rgb(250 250 250 / 0.09);
-	--hk-hairline: rgb(255 255 255 / 0.07);
-	--hk-border: rgb(255 255 255 / 0.1);
-	--hk-border-strong: rgb(255 255 255 / 0.16);
-	--hk-text: #f4f4f5;
-	--hk-text-2: #a1a1aa;
-	--hk-text-3: #8b8b94;
-	--hk-text-4: #5f5f68;
-	--hk-accent: #60a5fa;
-	--hk-invert-bg: #f4f4f5;
-	--hk-invert-bg-hover: #d4d4d8;
-	--hk-invert-text: #09090b;
+	--hk-rail-bg: #08080b;
+	--hk-bg: #0d0d11;
+	--hk-surface: #131318;
+	--hk-surface-2: #191920;
+	--hk-seg-track: #191920;
+	--hk-disabled-bg: #191920;
+	--hk-disabled-text: #7e7e8c;
+	--hk-disabled-border: rgba(255, 255, 255, 0.1);
+	--hk-hover: rgba(255, 255, 255, 0.045);
+	--hk-active: rgba(255, 255, 255, 0.085);
+	--hk-hairline: rgba(255, 255, 255, 0.065);
+	--hk-border: rgba(255, 255, 255, 0.105);
+	--hk-border-strong: rgba(255, 255, 255, 0.18);
+	--hk-text: #f4f4f6;
+	--hk-text-2: #a0a0ac;
+	--hk-text-3: #7e7e8c;
+	--hk-text-4: #565664;
+	--hk-accent: #5b9bff;
+	--hk-accent-wash: rgba(91, 155, 255, 0.12);
+	--hk-invert-bg: #f4f4f6;
+	--hk-invert-bg-hover: #dcdce2;
+	--hk-invert-text: #08080b;
+	--hk-code-bg: #0a0a0e;
+	--hk-code-bar: #111116;
+	--hk-code-border: rgba(255, 255, 255, 0.08);
 	--hk-shadow-pop:
-		0 0 0 1px rgb(255 255 255 / 0.08),
-		0 12px 32px -8px rgb(0 0 0 / 0.6);
-	--hk-busy: #e4e4e7;
+		0 22px 60px rgba(0, 0, 0, 0.7),
+		0 4px 16px rgba(0, 0, 0, 0.38),
+		0 0 0 1px rgba(255, 255, 255, 0.09),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	--hk-busy: var(--ws-accent);
 
 	--hk-ok: var(--ws-ink);
 	--hk-ok-dot: var(--ws-ink);
-	--hk-ok-wash: rgb(255 255 255 / 0.08);
-	--hk-ice-ink: var(--ws-ink-2);
+	--hk-ok-wash: rgb(255 255 255 / 0.075);
+	--hk-ice-ink: #a1c1de;
 	--ws-active-dot: var(--ws-ink);
 	--ws-webhook: var(--ws-ink-2);
-	--ws-webhook-wash: rgb(255 255 255 / 0.07);
-	--ws-warn-bg: rgba(245, 158, 11, 0.08);
+	--ws-webhook-wash: rgb(255 255 255 / 0.065);
+	--ws-warn-bg: rgba(245, 158, 11, 0.1);
 	--ws-warn-border: rgba(245, 158, 11, 0.24);
 	--hk-warn-dot: #f59e0b;
 	--hk-warn: #fbbf24;
-	--hk-warn-wash: rgb(245 158 11 / 0.12);
+	--hk-warn-wash: rgba(245, 158, 11, 0.12);
 	--hk-err: #f87171;
 	--hk-err-dot: #f87171;
-	--hk-err-wash: rgb(248 113 113 / 0.12);
-	--hk-on-err: #09090b;
+	--hk-err-wash: rgba(239, 68, 68, 0.12);
+	--hk-on-err: #08080b;
 
-	/* Sidebar status priority, glass hover card & tree connectors (Dark) */
-	--ws-status-approval: #f59e0b;
-	--ws-status-approval-wash: rgba(245, 158, 11, 0.15);
-	--ws-status-input: #818cf8;
-	--ws-status-input-wash: rgba(129, 140, 248, 0.16);
+	/* Sidebar status tokens — disciplined palette (Dark) */
+	--ws-status-approval: #fbbf24;
+	--ws-status-approval-wash: rgba(245, 158, 11, 0.12);
+	--ws-status-input: #fbbf24;
+	--ws-status-input-wash: rgba(245, 158, 11, 0.12);
 	--ws-status-failed: #f87171;
-	--ws-status-failed-wash: rgba(248, 113, 113, 0.14);
-	--ws-status-working: #60a5fa;
-	--ws-status-working-wash: rgba(96, 165, 250, 0.14);
-	--ws-status-done: #34d399;
-	--ws-status-done-wash: rgba(52, 211, 153, 0.14);
-	--ws-tree-rail: rgba(255, 255, 255, 0.12);
-	--ws-rail-action-bg: #17171c;
-	--ws-rail-action-active-bg: #1e1e25;
-	--ws-glass-bg: rgba(18, 18, 23, 0.88);
-	--ws-glass-border: rgba(255, 255, 255, 0.11);
+	--ws-status-failed-wash: rgba(239, 68, 68, 0.12);
+	--ws-status-working: var(--ws-accent);
+	--ws-status-working-wash: rgba(91, 155, 255, 0.12);
+	--ws-status-done: #a0a0ac;
+	--ws-status-done-wash: rgba(255, 255, 255, 0.065);
+	--ws-tree-rail: rgba(255, 255, 255, 0.105);
+	--ws-rail-action-bg: #131318;
+	--ws-rail-action-active-bg: #1e1e26;
+	--ws-glass-bg: rgba(17, 17, 23, 0.9);
+	--ws-glass-blur: blur(20px) saturate(150%);
+	--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
+	--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
+	--ws-glass-border: rgba(255, 255, 255, 0.09);
 	--ws-glass-shadow:
-		0 14px 36px rgba(0, 0, 0, 0.56),
-		0 2px 8px rgba(0, 0, 0, 0.34),
+		0 22px 60px rgba(0, 0, 0, 0.7),
+		0 4px 16px rgba(0, 0, 0, 0.38),
+		0 0 0 1px rgba(255, 255, 255, 0.09),
 		inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
-	--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
-	--ws-diff-add-word: rgba(255, 255, 255, 0.14);
-	--ws-diff-add-ink: var(--ws-ink-2);
-	--ws-diff-del-bg: rgb(239 68 68 / 0.12);
-	--ws-diff-del-word: rgb(239 68 68 / 0.24);
-	--ws-diff-del-ink: var(--ws-ink-3);
+	/* Syntax-legible semantic code-diff tokens (Dark — >= 7.2:1 AA on cards/chips) */
+	--ws-diff-add-bg: rgba(34, 197, 94, 0.13);
+	--ws-diff-add-word: rgba(34, 197, 94, 0.26);
+	--ws-diff-add-ink: #4ade80;
+	--ws-diff-del-bg: rgba(248, 113, 113, 0.13);
+	--ws-diff-del-word: rgba(248, 113, 113, 0.26);
+	--ws-diff-del-ink: #ff8080;
+	--ws-diff-pill-active-bg: rgba(34, 197, 94, 0.14);
+	--ws-diff-pill-active-border: rgba(74, 222, 128, 0.35);
 	--ws-syn-text: var(--hk-code-text, #e4e4e7);
-	--ws-syn-comment: var(--hk-code-comment, #8b8b94);
-	--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
-	--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
-	--ws-syn-key: var(--hk-code-key, #d4d4d8);
-	--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
+	--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
+	--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
+	--ws-syn-fn: var(--hk-code-fn, #f4f4f6);
+	--ws-syn-key: var(--hk-code-key, #d4d4dc);
+	--ws-syn-punct: var(--hk-code-punct, #a0a0ac);
 	--ws-syn-string: var(--hk-code-string, #93c5fd);
 	--ws-syn-number: var(--hk-code-number, #fcd34d);
-	--ws-syn-add: var(--ws-ink-2);
-	--ws-syn-del: #f87171;
-	--ws-scroll-thumb: rgb(244 244 245 / 0.14);
-	--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
+	--ws-syn-add: #4ade80;
+	--ws-syn-del: #ff8080;
+	--ws-scroll-thumb: rgb(244 244 246 / 0.13);
+	--ws-scroll-thumb-hover: rgb(244 244 246 / 0.25);
 }
 
 /* ---------- Workspace Typography Restraint ---------- */
@@ -691,12 +862,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 .ws-root .ws-md .ws-inline-code {
 	display: inline;
 	margin: 0;
-	padding: 0.5px 3px;
-	border: 0;
+	padding: 1px 5px;
+	border: 1px solid var(--ws-border-soft);
 	border-radius: 4px;
 	background: var(--ws-inline-code-bg);
 	font-family: var(--hk-font-mono);
-	font-size: 12px;
+	font-size: 0.75rem;
 	line-height: 1.45;
 	color: var(--ws-inline-code-ink);
 	white-space: nowrap;
@@ -706,12 +877,38 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	box-decoration-break: clone;
 }
 
+.ws-root .ws-md .ws-md-file-link .ws-inline-code {
+	border: 0;
+	padding: 0;
+	background: transparent;
+}
+
+.ws-root .user-text .user-inline-code {
+	padding: 1px 5px;
+	border: 1px solid var(--ws-border-soft);
+	border-radius: 4px;
+	font-size: 0.75rem;
+	line-height: 1.45;
+}
+
 .ws-root .ws-md .ws-inline-code.ws-inline-code--wrap {
 	white-space: normal;
 	overflow-wrap: anywhere;
 }
 
-/* ---------- Global Custom 6px Thin Scrollbars ---------- */
+@media (max-width: 639.98px) {
+	.ws-root .ws-md .ws-inline-code {
+		max-width: 100%;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+}
+
+/* ---------- Global Custom 6px Thin Scrollbars & Overscroll Containment ---------- */
+
+.ws-scroll {
+	overscroll-behavior: contain;
+}
 
 .ws-scroll,
 .ws-root * {
@@ -736,9 +933,11 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	border-radius: 999px;
 }
 
-.ws-scroll::-webkit-scrollbar-thumb:hover,
-.ws-root *::-webkit-scrollbar-thumb:hover {
-	background-color: var(--ws-scroll-thumb-hover);
+@media (hover: hover) and (pointer: fine) {
+	.ws-scroll::-webkit-scrollbar-thumb:hover,
+	.ws-root *::-webkit-scrollbar-thumb:hover {
+		background-color: var(--ws-scroll-thumb-hover);
+	}
 }
 
 .ws-scroll::-webkit-scrollbar-corner,
@@ -757,9 +956,11 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	background-color: var(--ws-scroll-code-thumb);
 }
 
-.ws-root .ws-code-scroll::-webkit-scrollbar-thumb:hover,
-.ws-root .ws-code-block pre::-webkit-scrollbar-thumb:hover {
-	background-color: var(--ws-scroll-code-thumb-hover);
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-code-scroll::-webkit-scrollbar-thumb:hover,
+	.ws-root .ws-code-block pre::-webkit-scrollbar-thumb:hover {
+		background-color: var(--ws-scroll-code-thumb-hover);
+	}
 }
 
 /* ---------- Herakraft highlight.js Theme (Code Blocks: Dark in Both Themes) ---------- */
@@ -780,8 +981,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	background: var(--hk-code-bg);
 	color: var(--hk-code-text);
 	font-family: var(--hk-font-mono);
-	font-size: 12px;
-	line-height: 18px;
+	font-size: 0.765rem;
+	line-height: 1.55;
 	font-variant-ligatures: no-contextual;
 }
 
@@ -869,13 +1070,13 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 .ws-root .ws-code-block .hljs-addition,
 .ws-root pre.hljs .hljs-addition {
-	color: var(--hk-code-text);
+	color: var(--ws-diff-add-ink);
 	background: var(--ws-diff-add-bg);
 }
 
 .ws-root .ws-code-block .hljs-deletion,
 .ws-root pre.hljs .hljs-deletion {
-	color: var(--hk-code-5xx);
+	color: var(--ws-diff-del-ink);
 	background: var(--ws-diff-del-bg);
 }
 
@@ -994,14 +1195,79 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	font-variant-ligatures: no-contextual;
 }
 
-/* ---------- Shared Interactive Controls & Resize Handles ---------- */
+/* ---------- Shared Interactive Controls, Unified Buttons & Resize Handles ---------- */
 
 .ws-root .ws-interactive {
+	touch-action: manipulation;
+	-webkit-tap-highlight-color: transparent;
 	transition:
-		background-color var(--ws-dur-hover) var(--ws-ease),
-		border-color var(--ws-dur-hover) var(--ws-ease),
-		color var(--ws-dur-hover) var(--ws-ease),
-		opacity var(--ws-dur-hover) var(--ws-ease);
+		transform var(--ws-dur-press) var(--ws-ease-out),
+		background-color var(--ws-dur-hover) var(--ws-ease-out),
+		border-color var(--ws-dur-hover) var(--ws-ease-out),
+		color var(--ws-dur-hover) var(--ws-ease-out),
+		opacity var(--ws-dur-hover) var(--ws-ease-out);
+}
+
+.ws-root .ws-interactive:active:not(:disabled, [aria-disabled='true']) {
+	transform: scale(0.97);
+}
+
+/* Full-width list rows use a subtler tactile press so edges stay composed. */
+.ws-root :is(.rail-thread, .rail-machine-head, .ps-row, .ghp-row, .rail-pop-item).ws-interactive:active:not(
+	:disabled,
+	[aria-disabled='true']
+) {
+	transform: scale(0.985);
+}
+
+/* Unified 3-size button primitives matching Dashboard --hk-btn* scale */
+.ws-root .ws-btn-sm,
+.ws-root .ws-btn-md,
+.ws-root .ws-btn-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	font-family: var(--hk-font-sans);
+	font-weight: 500;
+	line-height: 1;
+	white-space: nowrap;
+	cursor: pointer;
+	touch-action: manipulation;
+	-webkit-tap-highlight-color: transparent;
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+	transition:
+		transform var(--ws-dur-press) var(--ws-ease-out),
+		background-color var(--ws-dur-hover) var(--ws-ease-out),
+		border-color var(--ws-dur-hover) var(--ws-ease-out),
+		color var(--ws-dur-hover) var(--ws-ease-out);
+}
+
+.ws-root .ws-btn-sm {
+	height: var(--ws-btn-sm-h);
+	padding: 0 10px;
+	border-radius: var(--ws-radius-btn-sm);
+	font-size: var(--ws-text-sm);
+}
+
+.ws-root .ws-btn-md {
+	height: var(--ws-btn-md-h);
+	padding: 0 14px;
+	border-radius: var(--ws-radius-btn-md);
+	font-size: var(--ws-text-md);
+}
+
+.ws-root .ws-btn-icon {
+	width: var(--ws-btn-icon-size);
+	height: var(--ws-btn-icon-size);
+	padding: 0;
+	border-radius: var(--ws-radius-btn-md);
+}
+
+.ws-root :is(.ws-btn-sm, .ws-btn-md, .ws-btn-icon):active:not(:disabled, [aria-disabled='true']) {
+	transform: scale(0.97);
 }
 
 .ws-root .ws-resize-x {
@@ -1021,7 +1287,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	z-index: 10;
 }
 
-.ws-root .ws-resize-x:hover,
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-resize-x:hover {
+		background: var(--ws-border-strong);
+	}
+}
+
 .ws-root .ws-resize-x[data-dragging='true'] {
 	background: var(--ws-border-strong);
 }
@@ -1043,7 +1314,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	z-index: 10;
 }
 
-.ws-root .ws-resize-y:hover,
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-resize-y:hover {
+		background: var(--ws-border-strong);
+	}
+}
+
 .ws-root .ws-resize-y[data-dragging='true'] {
 	background: var(--ws-border-strong);
 }
@@ -1073,16 +1349,20 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	animation: ws-spin 0.8s linear infinite;
 }
 
-/* 1b. Blue dashed spinner for working sidebar thread rows. */
+/* 1b. Brand-accent blue dashed spinner for working sidebar thread rows. */
 .ws-root .ws-working-spinner {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	width: 12px;
 	height: 12px;
-	color: var(--ws-status-working);
+	color: var(--ws-accent);
 	flex: none;
 	animation: ws-spin 1.4s linear infinite;
+}
+.ws-root .ws-working-spinner svg circle {
+	stroke: currentColor;
+	stroke-width: 1.85;
 }
 
 .ws-root .ws-status-dot {
@@ -1094,15 +1374,15 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 }
 
 .ws-root .ws-status-dot--approval {
-	background: var(--ws-status-approval);
+	background: var(--hk-warn-dot);
 }
 
 .ws-root .ws-status-dot--input {
-	background: var(--ws-status-input);
+	background: var(--hk-warn-dot);
 }
 
 .ws-root .ws-status-dot--failed {
-	background: var(--ws-status-failed);
+	background: var(--hk-err-dot);
 }
 
 .ws-root .ws-status-dot--working {
@@ -1358,10 +1638,10 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	flex: none;
 }
 
-/* Reusable scroll-fade masks: 14px bottom (preserves full AA contrast on visible rows), 28px right */
+/* Reusable scroll-fade masks: 20px bottom (fades overflowing rows without hard mid-line cuts), 28px right */
 .ws-root .ws-scroll-fade-b {
-	-webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
-	mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+	-webkit-mask-image: var(--ws-scroll-fade-b);
+	mask-image: var(--ws-scroll-fade-b);
 }
 
 .ws-root .ws-scroll-fade-r {
@@ -1369,18 +1649,16 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 
-/* Standardized mobile bottom-sheet grab handle (never squashed by flex-shrink) */
-.ws-root .ws-sheet-handle,
-.ws-root div.mob-sheet-handle,
-.ws-root div.ps-sheet-handle {
+/* Standardized mobile bottom-sheet grab handle (>= 3.1:1 UI contrast, never squashed) */
+.hk .ws-root :is(.ws-sheet-handle, div.mob-sheet-handle, div.ps-sheet-handle) {
 	flex: none;
 	flex-shrink: 0;
 	width: 36px;
 	height: 4px;
 	min-height: 4px;
-	margin: 10px auto 2px;
+	margin: 10px auto 12px;
 	border-radius: var(--ws-radius-pill);
-	background: var(--ws-border-hover);
+	background: var(--ws-sheet-handle-bg);
 }
 
 /* Dark-mode elevated segmented thumbs & selected rows on dark sheets (never sink darker than tracks) */
@@ -1395,10 +1673,9 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		background: var(--ws-seg-thumb-bg);
 		box-shadow: var(--ws-seg-shadow);
 	}
-	:root:not(.light):not([data-theme='light']) .ws-root .mob-opt-row.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .mp-row--mob.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .mp-row.is-selected {
-		background: var(--ws-selected-row-bg);
+	:root:not(.light):not([data-theme='light']) .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected {
+		background: var(--ws-sheet-selected-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-sheet-selected-border);
 	}
 }
 
@@ -1420,20 +1697,153 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	box-shadow: var(--ws-seg-shadow);
 }
 
-:root[data-theme='dark'] .ws-root .mob-opt-row.is-selected,
-:root.dark .ws-root .mob-opt-row.is-selected,
-:root[data-theme='dark'] .ws-root .mp-row--mob.is-selected,
-:root.dark .ws-root .mp-row--mob.is-selected,
-:root[data-theme='dark'] .ws-root .mp-row.is-selected,
-:root.dark .ws-root .mp-row.is-selected {
-	background: var(--ws-selected-row-bg);
+:root[data-theme='dark'] .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected,
+:root.dark .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected {
+	background: var(--ws-sheet-selected-bg);
+	box-shadow: inset 0 0 0 1px var(--ws-sheet-selected-border);
 }
 
-/* Keep .hk-dot--ok and .hk-dot--live strictly monochrome inside workspace */
+/* Harmonize status dots with Dashboard: running/ok = calm ink, live/working = Brand Accent Blue */
 .ws-root .hk-dot--ok,
-.ws-root .hk-dot--live,
 .ws-root .hk-dot--on {
 	background: var(--ws-ink);
+}
+.ws-root .hk-dot--live,
+.ws-root .hk-dot--busy {
+	background: var(--ws-accent);
+}
+
+/* Harmonize frozen machine snowflake icons with Dashboard frost-blue (--hk-ice-ink). */
+.hk .ws-root :is(.rail-ice, .mob-m-ice, .pill-ice, .ps-ice, .ws-ice-icon) {
+	color: var(--hk-ice-ink);
+}
+
+/* Harmonized disabled primary buttons across Workspace: preserve unmistakable
+   inverted primary CTA hierarchy next to secondary Cancel buttons while meeting
+   >= 5.3:1 WCAG AA ink contrast in both Light and Dark themes. */
+.hk .ws-root :is(.ws-commit-btn, .nm-btn--primary, .ws-comment-btn--primary, .mi-primary-btn):disabled {
+	background: var(--ws-primary-disabled-bg);
+	color: var(--ws-primary-disabled-ink);
+	border-color: var(--ws-primary-disabled-border);
+	opacity: 1;
+	cursor: not-allowed;
+}
+
+/* Harmonize Workspace topbar count badges (e.g. Preview 2) onto cool #F2F4F7
+   light / #202026 dark inset tokens instead of warm #ECECEC color-mix. */
+.hk .ws-root .seg-badge {
+	background: var(--ws-badge-count-bg);
+}
+
+/* Unmistakable toggled-on state for toolbar toggle buttons (e.g. Diff Wrap). */
+.hk .ws-root .ws-wrap-btn[aria-pressed='true'] {
+	background: var(--ws-toggle-active-bg);
+	border-color: var(--ws-toggle-active-border);
+	color: var(--ws-toggle-active-ink);
+}
+
+/* Semantic active state & uniform 28px height for topbar diff stat pill and git split button. */
+.hk .ws-root .gsc-diff-pill,
+.hk .ws-root .gsc-split {
+	height: 28px;
+	box-sizing: border-box;
+}
+.hk .ws-root .gsc-diff-pill.is-active {
+	background: var(--ws-diff-pill-active-bg);
+	border-color: var(--ws-diff-pill-active-border);
+}
+
+/* Sleek composer surface & refined focus elevation (no harsh raw HTML blue outline). */
+.hk .ws-root .composer-box {
+	background: var(--ws-composer-bg);
+	border-color: var(--ws-composer-border);
+	box-shadow: var(--ws-composer-shadow);
+}
+.hk .ws-root .composer-box:focus-within,
+.hk .ws-root .composer-box.is-drop-active {
+	border-color: var(--ws-composer-focus-border);
+	box-shadow: var(--ws-composer-focus-shadow);
+}
+
+/* Translucent glass backdrop on floating popovers, pickers, palettes, mobile headers & sheets. */
+.hk .ws-root :is(
+		.composer-pop,
+		.picker-menu,
+		.mp-popover,
+		.overflow-menu,
+		.rail-pop,
+		.turn-info-pop,
+		.ps-pop,
+		.gsc-menu,
+		.ccs-pop,
+		.mi-overflow-menu,
+		.fi-toc-pop,
+		.ws-popover,
+		.ws-port-pop,
+		.ws-palette-modal,
+		.mob-settings-sheet,
+		.mob-action-sheet,
+		.ps-sheet,
+		.ws-diff-sheet
+	) {
+	-webkit-backdrop-filter: var(--ws-glass-blur);
+	backdrop-filter: var(--ws-glass-blur);
+}
+.hk .ws-root :is(.mob-header--inbox, .mob-detail-chrome) {
+	background: var(--ws-header-glass-bg);
+	-webkit-backdrop-filter: var(--ws-glass-blur);
+	backdrop-filter: var(--ws-glass-blur);
+}
+.hk .ws-root .mob-detail-chrome .mob-header--detail {
+	background: transparent;
+}
+
+/* Unify Workspace Inbox bottom tab bar with Dashboard DashRail (pixel-identical
+   56px bar, 28px x 2px active top indicator tucked 1px inside border-top,
+   500 label weight, crisp top hairline + translucent glass surface). */
+.hk .ws-root .mobile-nav {
+	background: var(--ws-nav-glass-bg);
+	-webkit-backdrop-filter: var(--ws-glass-blur);
+	backdrop-filter: var(--ws-glass-blur);
+	border-top-color: var(--ws-border-strong);
+}
+.hk .ws-root .mobile-nav-link[aria-current='page']::before {
+	top: 1px;
+	left: 50%;
+	right: auto;
+	transform: translateX(-50%);
+	width: var(--ws-mobile-nav-indicator-w, 28px);
+	height: var(--ws-mobile-nav-indicator-h, 2px);
+	border-radius: 0 0 2px 2px;
+}
+.hk .ws-root .mobile-nav-link[aria-current='page'] .nav-label {
+	font-weight: 500;
+}
+
+/* Unify Workspace sub-tab active underlines (Machine inspector, Preview/Browser)
+   with Dashboard .hk-tabs (2px primary ink bar; brand blue stays for bottom nav & focus). */
+.hk .ws-root :is(.ws-mob-subbtn, .ws-mob-tab).is-active::after {
+	background: var(--ws-tab-active-underline);
+}
+
+/* Actively running threads stay at primary ink (never dimmer than idle threads);
+   selected rail row metadata stays >= 5.5:1 AA; timestamps use uniform secondary ink. */
+.hk .ws-root .rail-thread.is-recede-subtle,
+.hk .ws-root .mob-row-wrap.is-recede-subtle {
+	opacity: 1;
+}
+.hk .ws-root .rail-thread.is-recede-subtle .rail-thread-title,
+.hk .ws-root .mob-row-wrap.is-recede-subtle .mob-card-title {
+	color: var(--ws-ink);
+}
+.hk .ws-root .rail-thread.is-active .rail-time,
+.hk .ws-root .rail-thread.is-active .rail-pin-mark {
+	color: var(--ws-ink-2);
+	opacity: 1;
+}
+.hk .ws-root :is(.rail-elapsed, .mob-card-elapsed) {
+	color: var(--ws-ink-2);
+	font-variant-numeric: tabular-nums;
 }
 
 .ws-root .ws-webhook-pill {
@@ -1457,9 +1867,16 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	.ws-root *,
 	.ws-root *::before,
 	.ws-root *::after {
-		transition-duration: 0.01ms !important;
-		animation-duration: 0.01ms !important;
 		animation-iteration-count: 1 !important;
 		scroll-behavior: auto !important;
+	}
+	.ws-root .ws-interactive:active,
+	.ws-root :is(.ws-btn-sm, .ws-btn-md, .ws-btn-icon):active {
+		transform: none !important;
+	}
+	.ws-root .ws-interactive,
+	.ws-root :is(.ws-btn-sm, .ws-btn-md, .ws-btn-icon) {
+		transition-property: opacity, color, background-color, border-color;
+		transition-duration: 150ms;
 	}
 }

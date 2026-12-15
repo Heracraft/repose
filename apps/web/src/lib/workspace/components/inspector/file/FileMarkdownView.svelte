@@ -295,10 +295,6 @@
 		text-underline-offset: 3px;
 		text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
 	}
-	.fmv-md :global(.ws-md-link:hover),
-	.fmv-md :global(.ws-md-file-link:hover) {
-		text-decoration-color: currentColor;
-	}
 
 	/* Theme-adaptive fenced code blocks (light #F7F8FA/#F2F4F7 in light mode; dark in dark mode) */
 	.fmv-md :global(.ws-code-block) {
@@ -322,9 +318,6 @@
 	}
 	.fmv-md :global(.ws-code-block pre::-webkit-scrollbar-thumb) {
 		background-color: var(--ws-scroll-thumb);
-	}
-	.fmv-md :global(.ws-code-block pre::-webkit-scrollbar-thumb:hover) {
-		background-color: var(--ws-scroll-thumb-hover);
 	}
 	.fmv-md :global(.ws-code-head) {
 		display: flex;
@@ -362,13 +355,22 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.fmv-md :global(.ws-code-copy:hover) {
-		color: var(--ws-ink);
-		border-color: var(--ws-border-strong);
-	}
 	.fmv-md :global(.ws-code-copy[data-copied='true']) {
 		color: var(--ws-ink);
 		border-color: var(--ws-border-strong);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.fmv-md :global(.ws-md-link:hover),
+		.fmv-md :global(.ws-md-file-link:hover) {
+			text-decoration-color: currentColor;
+		}
+		.fmv-md :global(.ws-code-block pre::-webkit-scrollbar-thumb:hover) {
+			background-color: var(--ws-scroll-thumb-hover);
+		}
+		.fmv-md :global(.ws-code-copy:hover) {
+			color: var(--ws-ink);
+			border-color: var(--ws-border-strong);
+		}
 	}
 
 	/* Match FileCodeView syntax palette (blue strings, amber numbers) in both Light and Dark themes */

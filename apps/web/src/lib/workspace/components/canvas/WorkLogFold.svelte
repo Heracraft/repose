@@ -322,6 +322,7 @@
 		meta: string;
 		fullTitle?: string;
 		isCodePrimary?: boolean;
+		isFilePrimary?: boolean;
 	}
 
 	function stepRowTitle(step: ToolStep, duplicateBasenames: Set<string>): RowTitleParts {
@@ -339,7 +340,8 @@
 					verb: isRunning || isErr ? 'Reading' : 'Read',
 					primary: base,
 					meta: metaParts.join(' '),
-					fullTitle: step.file_path || step.label
+					fullTitle: step.file_path || step.label,
+					isFilePrimary: true
 				};
 			}
 			case 'write': {
@@ -350,7 +352,8 @@
 					verb: isRunning ? 'Creating' : 'Created',
 					primary: base,
 					meta: dupDir,
-					fullTitle: step.file_path || step.label
+					fullTitle: step.file_path || step.label,
+					isFilePrimary: true
 				};
 			}
 			case 'edit': {
@@ -361,7 +364,8 @@
 					verb: isRunning ? 'Editing' : 'Edited',
 					primary: base,
 					meta: dupDir,
-					fullTitle: step.file_path || step.label
+					fullTitle: step.file_path || step.label,
+					isFilePrimary: true
 				};
 			}
 			case 'bash': {
@@ -391,7 +395,8 @@
 						verb: isRunning ? 'Listing' : 'Listed',
 						primary: basename(target) || target,
 						meta: parentHint(target),
-						fullTitle: target
+						fullTitle: target,
+						isFilePrimary: true
 					};
 				}
 				if (step.label.startsWith('Fetch ')) {
@@ -456,6 +461,7 @@
 		deltaDel: number;
 		hasError: boolean;
 		shimmer: boolean;
+		isFilePrimary?: boolean;
 	}
 
 	function capitalize(s: string): string {
@@ -541,7 +547,8 @@
 					deltaAdd,
 					deltaDel,
 					hasError: failCount > 0,
-					shimmer: false
+					shimmer: false,
+					isFilePrimary: true
 				};
 			}
 			return {
@@ -954,14 +961,15 @@
 					{#if titleParts.primary}
 						<span
 							class="step-primary"
-							class:ws-mono={titleParts.isCodePrimary}
+							class:ws-mono={titleParts.isCodePrimary || titleParts.isFilePrimary}
+							class:is-file={titleParts.isFilePrimary}
 							class:ws-text-shimmer={isRunning && !titleParts.verb}
 						>
 							{titleParts.primary}
 						</span>
 					{/if}
 					{#if titleParts.meta}
-						<span class="step-meta">{titleParts.meta}</span>
+						<span class="step-meta ws-tabular">{titleParts.meta}</span>
 					{/if}
 				{/if}
 
@@ -994,7 +1002,7 @@
 			{#each ports as port (port)}
 				<button
 					type="button"
-					class="chip-btn chip-btn--port ws-mono ws-interactive"
+					class="chip-btn chip-btn--port ws-mono ws-tabular ws-interactive"
 					title={`Preview port ${port}`}
 					onclick={() => workspaceStore.openPortPreview(port)}
 				>
@@ -1025,7 +1033,13 @@
 					{groupSummary.verb}
 				</span>
 				{#if groupSummary.primary}
-					<span class="worklog-primary">{groupSummary.primary}</span>
+					<span
+						class="worklog-primary"
+						class:ws-mono={groupSummary.isFilePrimary}
+						class:is-file={groupSummary.isFilePrimary}
+					>
+						{groupSummary.primary}
+					</span>
 				{/if}
 				<span class="worklog-meta">
 					{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
@@ -1083,24 +1097,20 @@
 		align-items: center;
 		flex-wrap: nowrap;
 		gap: 5px;
-		height: 28px;
+		height: 26px;
 		min-width: 0;
 		max-width: 100%;
-		padding: 2px 6px 2px 4px;
+		padding: 1px 6px 1px 4px;
 		margin-left: -4px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-3);
 		font: inherit;
-		font-size: var(--ws-text-md);
-		line-height: 1.4;
+		font-size: var(--ws-text-sm);
+		line-height: 1.35;
 		cursor: pointer;
 		text-align: left;
-	}
-	.worklog-head:hover {
-		color: var(--ws-ink-2);
-		background: var(--ws-hover-canvas);
 	}
 	/* While streaming, span the card width and pin step count + chevron to the right edge
 	   so changing active tool labels never shift the step counter horizontally. */
@@ -1130,9 +1140,6 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.worklog-head:hover .worklog-verb {
-		color: var(--ws-ink-2);
-	}
 
 	.worklog-primary {
 		font-weight: 500;
@@ -1142,6 +1149,15 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	.worklog-primary.is-file {
+		font-size: var(--ws-text-sm);
+		font-weight: 450;
+		line-height: 1.35;
+		padding: 1px 5px;
+		border-radius: 4px;
+		background: var(--ws-inline-code-bg);
+		color: var(--ws-ink);
 	}
 
 	.worklog-tail {
@@ -1159,9 +1175,6 @@
 		color: var(--ws-ink-muted);
 		flex: none;
 		margin-left: 1px;
-	}
-	.worklog-head:hover .worklog-chev {
-		color: var(--ws-ink-2);
 	}
 
 	/* Layer 1 expanded stacked list — ONE hairline-divided rounded card, zero nested boxes */
@@ -1213,13 +1226,13 @@
 		gap: 6px;
 		flex: 1;
 		min-width: 0;
-		min-height: 34px;
-		padding: 6px 12px;
+		min-height: 30px;
+		padding: 4px 10px;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: var(--ws-text-sm);
 		line-height: 1.35;
 		cursor: pointer;
 		text-align: left;
@@ -1228,8 +1241,8 @@
 	/* Standalone (1-step group): borderless inline disclosure like Claude Code */
 	.step-item.is-standalone > .step-row > .step-trigger {
 		flex: 0 1 auto;
-		min-height: 28px;
-		padding: 2px 6px 2px 4px;
+		min-height: 26px;
+		padding: 1px 6px 1px 4px;
 		margin-left: -4px;
 		border-radius: var(--ws-radius-sm);
 		max-width: 100%;
@@ -1237,10 +1250,6 @@
 
 	.step-trigger:disabled {
 		cursor: default;
-	}
-	.step-trigger:not(:disabled):hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 
 	.step-icon {
@@ -1280,17 +1289,24 @@
 		font-size: var(--ws-text-sm);
 		font-weight: 450;
 	}
+	.step-primary.is-file {
+		padding: 1px 5px;
+		border-radius: 4px;
+		background: var(--ws-inline-code-bg);
+		color: var(--ws-ink);
+		line-height: 1.35;
+	}
 
 	.step-meta {
 		flex: none;
 		color: var(--ws-ink-3);
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-xs);
 		white-space: nowrap;
 	}
 
 	.step-failed {
 		flex: none;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		color: var(--hk-err);
 		white-space: nowrap;
@@ -1302,7 +1318,9 @@
 		gap: 4px;
 		flex: none;
 		white-space: nowrap;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-xs);
+		font-variant-numeric: tabular-nums;
+		font-weight: 500;
 	}
 	.delta-add {
 		color: var(--ws-diff-add-ink);
@@ -1332,9 +1350,6 @@
 	}
 	.step-dur + .step-chev {
 		margin-left: 2px;
-	}
-	.step-trigger:not(:disabled):hover .step-chev {
-		color: var(--ws-ink-2);
 	}
 
 	/* Thought row & calm italic expanded prose */
@@ -1495,20 +1510,16 @@
 	.chip-btn {
 		display: inline-flex;
 		align-items: center;
-		height: 22px;
-		padding: 0 7px;
+		height: 20px;
+		padding: 1px 5px;
 		margin-right: 6px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
+		border-radius: 4px;
 		background: var(--ws-elevated-bg);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-xs);
 		cursor: pointer;
 		flex: none;
-	}
-	.chip-btn:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
 	}
 	.chip-btn--port {
 		color: var(--ws-ink);
@@ -1521,7 +1532,7 @@
 		flex-direction: column;
 		gap: 8px;
 		min-width: 0;
-		padding: 4px 10px 12px 10px;
+		padding: 4px 10px 10px 10px;
 	}
 
 	.step-item.is-standalone > .layer2 {
@@ -1539,6 +1550,8 @@
 	.l2-path {
 		min-width: 0;
 		flex: 1;
+		padding: 1px 5px;
+		border-radius: 4px;
 		font-size: var(--ws-text-sm);
 		color: var(--ws-ink-3);
 		overflow-wrap: anywhere;
@@ -1548,7 +1561,7 @@
 
 	.l2-path--link {
 		border: 0;
-		padding: 0;
+		margin-left: -5px;
 		background: transparent;
 		text-align: left;
 		color: var(--hk-accent);
@@ -1556,9 +1569,6 @@
 		text-decoration: underline;
 		text-underline-offset: 3px;
 		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
-	}
-	.l2-path--link:hover {
-		text-decoration-color: currentColor;
 	}
 
 	.l2-copy {
@@ -1577,18 +1587,48 @@
 		flex: none;
 		white-space: nowrap;
 	}
-	.l2-copy:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
-	}
 	.l2-copy--dark {
 		border-color: rgb(255 255 255 / 0.12);
 		background: rgb(255 255 255 / 0.05);
 		color: var(--hk-code-comment, #a1a1aa);
 	}
-	.l2-copy--dark:hover {
-		border-color: rgb(255 255 255 / 0.24);
-		color: var(--hk-code-text, #f4f4f5);
+
+	.worklog-head:active,
+	.step-trigger:not(:disabled):active,
+	.chip-btn:active,
+	.l2-copy:active {
+		transform: scale(0.97);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.worklog-head:hover {
+			color: var(--ws-ink-2);
+			background: var(--ws-hover-canvas);
+		}
+		.worklog-head:hover .worklog-verb,
+		.worklog-head:hover .worklog-chev,
+		.step-trigger:not(:disabled):hover .step-chev {
+			color: var(--ws-ink-2);
+		}
+		.step-trigger:not(:disabled):hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.chip-btn:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+		.l2-path--link:hover {
+			text-decoration-color: currentColor;
+		}
+		.l2-copy:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+		.l2-copy--dark:hover {
+			border-color: rgb(255 255 255 / 0.24);
+			color: var(--hk-code-text, #f4f4f5);
+		}
 	}
 
 	.l2-err {

@@ -23,6 +23,7 @@
 		resolveMachinePath,
 		resolveThreadStatus,
 		saveSidebarOrgState,
+		setGroupCollapsed,
 		SETTLED_INITIAL_PAGE,
 		SETTLED_PAGE_STEP,
 		sortThreadsForMode,
@@ -48,6 +49,9 @@
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
 	let searchQuery = $state('');
+	let searchOpen = $state(false);
+	let searchInputEl = $state<HTMLInputElement | null>(null);
+	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
 	let creatingGroup = $state(false);
 	let newGroupDraft = $state('');
 	let busyApproval = $state<{ id: string; decision: 'grant' | 'deny' } | null>(null);
@@ -289,6 +293,18 @@
 		commitOrg({ ...orgState, sortMode: nextMode });
 	}
 
+	function toggleSearch(): void {
+		if (showSearchBar) {
+			searchQuery = '';
+			searchOpen = false;
+		} else {
+			searchOpen = true;
+			requestAnimationFrame(() => {
+				searchInputEl?.focus();
+			});
+		}
+	}
+
 	function commitCreateGroup(): void {
 		const trimmed = newGroupDraft.trim();
 		creatingGroup = false;
@@ -377,6 +393,24 @@
 		}
 	}
 
+	function handleSheetMoveThreadToGroup(threadKey: string, targetGroupId: string | null): void {
+		const currentGroup = findGroupForThread(orgState.groups, threadKey);
+		const next = assignThreadToGroup(orgState, threadKey, targetGroupId);
+		closeActionSheet();
+		if (next === orgState) return;
+		if (targetGroupId === null) {
+			commitOrg(next);
+			if (currentGroup) toast('Removed from group');
+			return;
+		}
+		const targetGroup = orgState.groups.find((g) => g.id === targetGroupId);
+		const finalState = targetGroup?.collapsed
+			? setGroupCollapsed(next, targetGroupId, false)
+			: next;
+		commitOrg(finalState);
+		if (targetGroup) toast(`Moved to ${targetGroup.name}`);
+	}
+
 	function handleSheetCreateGroupWithThread(thread: ThreadSummary): void {
 		const baseName =
 			thread.branch && thread.branch !== 'main' && thread.branch !== 'master'
@@ -425,13 +459,6 @@
 		});
 	}
 
-	function startNewTaskForMachine(e: MouseEvent, slug: string): void {
-		e.stopPropagation();
-		workspaceStore.setMachineCollapsed(slug, false);
-		workspaceStore.startDraftThread(slug);
-		workspaceStore.mobileTab = 'chat';
-	}
-
 	function handleMachineHeaderTap(m: Machine, threadCount: number): void {
 		if (threadCount === 0) {
 			openMachine(m.slug);
@@ -460,6 +487,9 @@
 
 	function openThread(thread: ThreadSummary): void {
 		closeActionSheet();
+		if (workspaceStore.inspectorMode === 'diff') {
+			workspaceStore.inspectorMode = null;
+		}
 		commitOrg(
 			markThreadVisited(orgState, threadKeyOf(thread), Date.now(), thread.updated_at)
 		);
@@ -469,12 +499,18 @@
 
 	function openMachine(slug: string): void {
 		closeActionSheet();
+		if (workspaceStore.inspectorMode === 'diff') {
+			workspaceStore.inspectorMode = null;
+		}
 		void workspaceStore.selectMachine(slug);
 		workspaceStore.mobileTab = 'chat';
 	}
 
 	function startNewTask(): void {
 		closeActionSheet();
+		if (workspaceStore.inspectorMode === 'diff') {
+			workspaceStore.inspectorMode = null;
+		}
 		workspaceStore.startDraftThread();
 		workspaceStore.mobileTab = 'chat';
 	}
@@ -540,7 +576,7 @@
 				cy="7"
 				r="5"
 				stroke="currentColor"
-				stroke-width="1.6"
+				stroke-width="1.85"
 				stroke-dasharray="4 3"
 				stroke-linecap="round"
 			/>
@@ -608,7 +644,9 @@
 		>
 			{#if opts.compact}
 				<span class="mob-row-title-wrap">
-					{@render threadStatusGlyph(thread)}
+					<span class="mob-status-slot" aria-hidden="true">
+						{@render threadStatusGlyph(thread)}
+					</span>
 					<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
 				</span>
 				<span class="mob-row-trail">
@@ -624,7 +662,9 @@
 			{:else}
 				<div class="mob-card-row">
 					<span class="mob-row-title-wrap">
-						{@render threadStatusGlyph(thread)}
+						<span class="mob-status-slot" aria-hidden="true">
+							{@render threadStatusGlyph(thread)}
+						</span>
 						<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
 					</span>
 					<span class="mob-row-trail">
@@ -642,7 +682,7 @@
 					<div class="mob-card-sub">
 						<span class="mob-machine-tag">
 							{@render machineGlyph(m)}
-							<span class="ws-mono">{thread.machine}</span>
+							<span>{thread.machine}</span>
 						</span>
 						{#if isFrozen(m)}
 							<span aria-hidden="true">·</span>
@@ -676,76 +716,40 @@
 		bind:this={scrollEl}
 		onscroll={syncOverflow}
 	>
+		{#if workspaceStore.railGroupMode !== 'machine' || showSearchBar}
 		<div class="mob-controls">
-			<div class="mob-inbox-bar">
-				<div class="mob-search-wrap">
-					<span class="mob-search-icon" aria-hidden="true">
-						<Icons name="search" size={14} />
-					</span>
-					<input
-						type="search"
-						class="mob-search-input"
-						placeholder="Filter threads…"
-						aria-label="Filter threads"
-						bind:value={searchQuery}
-					/>
-					{#if searchQuery}
-						<button
-							type="button"
-							class="mob-search-clear ws-interactive"
-							aria-label="Clear filter"
-							onclick={() => {
-								searchQuery = '';
-							}}
-						>
-							<Icons name="x" size={13} />
-						</button>
-					{/if}
-				</div>
-
-				<button
-					type="button"
-					class="mob-icon-btn ws-interactive"
-					aria-label="New thread"
-					title="New thread"
-					onclick={startNewTask}
-				>
-					<Icons name="plus" size={17} />
-				</button>
-
-				<button
-					type="button"
-					class="mob-icon-btn ws-interactive"
-					aria-label="Refresh machines and threads"
-					title="Refresh"
-					disabled={workspaceStore.refreshing}
-					onclick={() => void workspaceStore.refreshAll(true)}
-				>
-					<span class:ws-spin={workspaceStore.refreshing} class="mob-refresh-icon">
-						<Icons name="refresh" size={16} />
-					</span>
-				</button>
-			</div>
-
 			<div class="mob-mode-bar">
+				<button
+					type="button"
+					class="mob-search-toggle ws-interactive"
+					class:is-active={showSearchBar}
+					aria-label={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
+					aria-pressed={showSearchBar}
+					onclick={toggleSearch}
+				>
+					<Icons name="search" size={14} />
+				</button>
+
 				<div class="mob-group-seg" role="group" aria-label="Organize threads">
 					<button
 						type="button"
 						class="mob-seg-hit"
 						aria-pressed={workspaceStore.railGroupMode === 'machine'}
+						title="Organize by machine"
 						onclick={() => setOrgMode('machine')}
 					>
 						<span
 							class="mob-seg-pill ws-interactive"
 							class:is-selected={workspaceStore.railGroupMode === 'machine'}
 						>
-							By machine
+							Machine
 						</span>
 					</button>
 					<button
 						type="button"
 						class="mob-seg-hit"
 						aria-pressed={workspaceStore.railGroupMode === 'groups'}
+						title="Organize by custom groups"
 						onclick={() => setOrgMode('groups')}
 					>
 						<span
@@ -759,13 +763,14 @@
 						type="button"
 						class="mob-seg-hit"
 						aria-pressed={workspaceStore.railGroupMode === 'recent'}
+						title="Organize by most recent"
 						onclick={() => setOrgMode('recent')}
 					>
 						<span
 							class="mob-seg-pill ws-interactive"
 							class:is-selected={workspaceStore.railGroupMode === 'recent'}
 						>
-							Most recent
+							Recent
 						</span>
 					</button>
 				</div>
@@ -780,11 +785,70 @@
 				>
 					<span class="mob-sort-pill">
 						<Icons name="chevrons-up-down" size={12} />
-						<span>{orgState.sortMode === 'updated_at' ? 'Latest' : 'Created'}</span>
+						<span class="mob-sort-label-stack">
+							<span
+								class="mob-sort-label"
+								class:is-hidden={orgState.sortMode !== 'updated_at'}
+								aria-hidden={orgState.sortMode !== 'updated_at' || undefined}
+							>
+								Latest
+							</span>
+							<span
+								class="mob-sort-label"
+								class:is-hidden={orgState.sortMode !== 'created_at'}
+								aria-hidden={orgState.sortMode !== 'created_at' || undefined}
+							>
+								Created
+							</span>
+						</span>
 					</span>
 				</button>
 			</div>
+
+			{#if showSearchBar}
+				<div class="mob-inbox-bar">
+					<div class="mob-search-wrap">
+						<span class="mob-search-icon" aria-hidden="true">
+							<Icons name="search" size={13} />
+						</span>
+						<input
+							bind:this={searchInputEl}
+							type="search"
+							class="mob-search-input"
+							placeholder="Filter threads…"
+							aria-label="Filter threads"
+							bind:value={searchQuery}
+							onkeydown={(e) => {
+								if (e.key === 'Escape') {
+									e.preventDefault();
+									if (searchQuery) {
+										searchQuery = '';
+									} else {
+										searchOpen = false;
+									}
+								}
+							}}
+						/>
+						<button
+							type="button"
+							class="mob-search-clear ws-interactive"
+							aria-label={searchQuery ? 'Clear filter' : 'Close filter'}
+							onclick={() => {
+								if (searchQuery) {
+									searchQuery = '';
+									searchInputEl?.focus();
+								} else {
+									searchOpen = false;
+								}
+							}}
+						>
+							<Icons name="x" size={13} />
+						</button>
+					</div>
+				</div>
+			{/if}
 		</div>
+		{/if}
 
 		<div class="mob-inbox-body">
 			{#if needsYouThreads.length > 0 || orphanApprovals.length > 0}
@@ -821,7 +885,7 @@
 									</span>
 								</div>
 								<div class="mob-card-sub">
-									<span class="ws-mono mob-needs-slug">{thread.machine}</span>
+									<span class="mob-needs-slug">{thread.machine}</span>
 									{#if apr && apr.kind !== 'question' && apr.kind !== 'secret'}
 										<span aria-hidden="true">·</span>
 										<span class="mob-card-reason">
@@ -961,15 +1025,10 @@
 										title={repoPath ? `${m.slug} · ${repoPath}` : m.slug}
 										onclick={() => handleMachineHeaderTap(m, mSlice.totalCount)}
 									>
-										<span class="mob-m-chev" aria-hidden="true">
-											{#if mSlice.totalCount > 0}
-												<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-											{/if}
-										</span>
 										{@render machineGlyph(m)}
 										<span class="mob-machine-name-stack">
-											<span class="mob-machine-slug ws-mono" class:is-muted={muted}>{m.slug}</span>
-											{#if repoPath}
+											<span class="mob-machine-slug" class:is-muted={muted}>{m.slug}</span>
+											{#if repoPath && repoPath.toLowerCase() !== m.slug.toLowerCase()}
 												<span class="mob-machine-path ws-mono">{repoPath}</span>
 											{/if}
 										</span>
@@ -988,18 +1047,16 @@
 												{stateLabel}
 											</span>
 										{/if}
-										{#if collapsed && mSlice.totalCount > 0}
-											<span class="mob-sec-count ws-tabular">{mSlice.totalCount}</span>
+										{#if mSlice.totalCount > 0}
+											<span class="mob-head-trail">
+												{#if collapsed}
+													<span class="mob-sec-count ws-tabular">{mSlice.totalCount}</span>
+												{/if}
+												<span class="mob-m-chev" aria-hidden="true">
+													<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+												</span>
+											</span>
 										{/if}
-									</button>
-									<button
-										type="button"
-										class="mob-machine-add ws-interactive"
-										aria-label={`New thread in ${m.slug}`}
-										title={`New thread in ${m.slug}`}
-										onclick={(e) => startNewTaskForMachine(e, m.slug)}
-									>
-										<Icons name="plus" size={15} />
 									</button>
 								</div>
 
@@ -1092,11 +1149,6 @@
 										aria-expanded={sec.threads.length > 0 ? !collapsed : undefined}
 										onclick={() => commitOrg(toggleGroupCollapsed(orgState, sec.group.id))}
 									>
-										<span class="mob-m-chev" aria-hidden="true">
-											{#if sec.threads.length > 0}
-												<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-											{/if}
-										</span>
 										<span class="mob-m-glyph" aria-hidden="true">
 											<Icons name="layers" size={13} />
 										</span>
@@ -1112,7 +1164,14 @@
 												aria-label={sec.attention.label}
 											></span>
 										{/if}
-										<span class="mob-sec-count ws-tabular">{sec.threads.length}</span>
+										<span class="mob-head-trail">
+											<span class="mob-sec-count ws-tabular">{sec.threads.length}</span>
+											{#if sec.threads.length > 0}
+												<span class="mob-m-chev" aria-hidden="true">
+													<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+												</span>
+											{/if}
+										</span>
 									</button>
 									<button
 										type="button"
@@ -1256,7 +1315,7 @@
 									<div class="mob-machine-left">
 										<div class="mob-machine-head-row">
 											{@render machineGlyph(m)}
-											<span class="mob-card-title ws-mono">{m.slug}</span>
+											<span class="mob-card-title">{m.slug}</span>
 										</div>
 										<div class="mob-card-sub">
 											<span>Stopped</span>
@@ -1423,6 +1482,41 @@
 							<Icons name="play" size={15} />
 							<span>Wake &amp; open</span>
 						</button>
+
+						<div class="mob-sheet-div"></div>
+						<div class="mob-sheet-sec">Move to group</div>
+						{#each orgState.groups as grp (grp.id)}
+							{@const inGroup = currentGroup?.id === grp.id}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
+							>
+								<Icons name="layers" size={15} />
+								<span class="mob-sheet-ellipsis">{grp.name}</span>
+								{#if inGroup}
+									<span class="mob-sheet-check"><Icons name="check" size={15} /></span>
+								{/if}
+							</button>
+						{/each}
+						{#if currentGroup}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
+							>
+								<Icons name="x" size={15} />
+								<span>Remove from group</span>
+							</button>
+						{/if}
+						<button
+							type="button"
+							class="mob-sheet-item ws-interactive"
+							onclick={() => handleSheetCreateGroupWithThread(actionThread)}
+						>
+							<Icons name="plus" size={15} />
+							<span>New group…</span>
+						</button>
 					</div>
 				{:else}
 					<div class="mob-sheet-list">
@@ -1455,16 +1549,13 @@
 						</button>
 
 						<div class="mob-sheet-div"></div>
-						<div class="mob-sheet-sec">Group</div>
+						<div class="mob-sheet-sec">Move to group</div>
 						{#each orgState.groups as grp (grp.id)}
 							{@const inGroup = currentGroup?.id === grp.id}
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"
-								onclick={() => {
-									commitOrg(assignThreadToGroup(orgState, tKey, inGroup ? null : grp.id));
-									closeActionSheet();
-								}}
+								onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
 							>
 								<Icons name="layers" size={15} />
 								<span class="mob-sheet-ellipsis">{grp.name}</span>
@@ -1477,10 +1568,7 @@
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"
-								onclick={() => {
-									commitOrg(assignThreadToGroup(orgState, tKey, null));
-									closeActionSheet();
-								}}
+								onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
 							>
 								<Icons name="x" size={15} />
 								<span>Remove from group</span>
@@ -1492,7 +1580,7 @@
 							onclick={() => handleSheetCreateGroupWithThread(actionThread)}
 						>
 							<Icons name="plus" size={15} />
-							<span>New group with thread</span>
+							<span>New group…</span>
 						</button>
 
 						<div class="mob-sheet-div"></div>
@@ -1628,22 +1716,64 @@
 		min-height: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
+		overscroll-behavior: contain;
 		background: var(--ws-canvas-bg);
 	}
 
 	.mob-controls {
 		display: flex;
 		flex-direction: column;
-		border-bottom: 1px solid var(--ws-border-soft);
+		gap: 8px;
+		padding: 8px 16px;
+		border-bottom: 1px solid var(--ws-hairline, var(--ws-border-soft));
 		background: var(--ws-canvas-bg);
 	}
 
 	.mob-inbox-bar {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		min-height: 48px;
-		padding: 4px 4px 0 12px;
+		gap: 8px;
+	}
+
+	.mob-search-toggle {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 34px;
+		height: 34px;
+		box-sizing: border-box;
+		padding: 0;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-2);
+		cursor: pointer;
+		flex: 0 0 34px;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-search-toggle::after {
+		content: '';
+		position: absolute;
+		inset: -5px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-search-toggle:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+	}
+	.mob-search-toggle:active {
+		transform: scale(0.97);
+	}
+	.mob-search-toggle.is-active {
+		background: var(--ws-surface-muted);
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
 	}
 
 	.mob-search-wrap {
@@ -1652,10 +1782,11 @@
 		align-items: center;
 		flex: 1;
 		min-width: 0;
-		height: 36px;
+		height: 34px;
+		box-sizing: border-box;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
 	}
 	.mob-search-wrap:focus-within {
 		border-color: var(--ws-accent);
@@ -1665,7 +1796,7 @@
 	.mob-search-icon {
 		display: inline-flex;
 		align-items: center;
-		padding-left: 9px;
+		padding-left: 10px;
 		color: var(--ws-ink-3);
 		pointer-events: none;
 		flex: none;
@@ -1685,6 +1816,7 @@
 	}
 	.mob-search-input::placeholder {
 		color: var(--ws-ink-3);
+		font-size: 13px;
 	}
 	.mob-search-input::-webkit-search-cancel-button {
 		display: none;
@@ -1694,8 +1826,8 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 36px;
-		height: 36px;
+		width: 32px;
+		height: 32px;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink-3);
@@ -1703,66 +1835,28 @@
 		flex: none;
 	}
 
-	.mob-icon-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 44px;
-		height: 44px;
-		min-width: 44px;
-		min-height: 44px;
-		padding: 0;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-		flex: none;
-	}
-	.mob-icon-btn:hover:not(:disabled),
-	.mob-icon-btn:active:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
-	.mob-icon-btn:disabled {
-		opacity: 0.55;
-		cursor: default;
-	}
-
-	.mob-refresh-icon {
-		display: inline-flex;
-	}
-
 	.mob-mode-bar {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 6px;
-		min-height: 44px;
-		padding: 0 10px 2px 12px;
 	}
 
-	/* 3-way segmented control with 44px touch targets */
+	/* 3-way segmented control: 34px visual track matching search & sort controls, 44px touch targets */
 	.mob-group-seg {
 		position: relative;
-		display: inline-flex;
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
 		align-items: center;
-		flex: 1;
+		gap: 2px;
+		flex: 1 1 auto;
 		min-width: 0;
-		height: 44px;
-		padding: 0 2px;
-	}
-	.mob-group-seg::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		top: 7px;
-		bottom: 7px;
-		border-radius: 7px;
+		height: 34px;
+		box-sizing: border-box;
+		padding: 2px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-		pointer-events: none;
 	}
 
 	.mob-seg-hit {
@@ -1771,15 +1865,18 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		flex: 1;
 		min-width: 0;
-		min-height: 44px;
-		height: 44px;
+		height: 100%;
 		padding: 0;
 		border: 0;
 		background: transparent;
 		font: inherit;
 		cursor: pointer;
+	}
+	.mob-seg-hit::after {
+		content: '';
+		position: absolute;
+		inset: -5px 0;
 	}
 
 	.mob-seg-pill {
@@ -1787,15 +1884,22 @@
 		align-items: center;
 		justify-content: center;
 		width: 100%;
-		height: 26px;
+		height: 100%;
 		padding: 0 6px;
 		border-radius: 5px;
 		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
+		font-size: 11.5px;
 		font-weight: 500;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-seg-hit:active .mob-seg-pill {
+		transform: scale(0.97);
 	}
 	.mob-seg-pill.is-selected {
 		background: var(--ws-seg-thumb-bg);
@@ -1804,33 +1908,71 @@
 		box-shadow: var(--ws-seg-shadow);
 	}
 
+	/* Fixed-width + CSS grid-stacked sort button: guaranteed 0.00px layout shift on Latest <-> Created */
 	.mob-sort-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-height: 44px;
-		height: 44px;
+		width: 84px;
+		min-width: 84px;
+		max-width: 84px;
+		height: 34px;
 		padding: 0;
 		border: 0;
 		background: transparent;
 		font: inherit;
 		cursor: pointer;
-		flex: none;
+		flex: 0 0 84px;
+		transition: transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-sort-btn::after {
+		content: '';
+		position: absolute;
+		inset: -5px 0;
+	}
+	.mob-sort-btn:active {
+		transform: scale(0.97);
 	}
 
 	.mob-sort-pill {
 		display: inline-flex;
 		align-items: center;
-		gap: 3px;
-		height: 30px;
+		justify-content: center;
+		gap: 4px;
+		width: 100%;
+		height: 34px;
+		box-sizing: border-box;
 		padding: 0 8px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
 		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
+		font-size: 11.5px;
 		font-weight: 500;
 		white-space: nowrap;
+		transition:
+			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-sort-btn:hover .mob-sort-pill {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+	}
+
+	.mob-sort-label-stack {
+		display: inline-grid;
+		align-items: center;
+		justify-items: start;
+	}
+
+	.mob-sort-label {
+		grid-area: 1 / 1;
+	}
+	.mob-sort-label.is-hidden {
+		visibility: hidden;
 	}
 
 	.mob-inbox-body {
@@ -1847,7 +1989,7 @@
 	}
 
 	.mob-section--inset {
-		padding: 0 14px;
+		padding: 0 16px;
 	}
 
 	.mob-section--machines {
@@ -1868,19 +2010,20 @@
 	.mob-machine-head {
 		display: flex;
 		align-items: center;
-		min-height: 44px;
-		padding: 0 4px 0 12px;
+		min-height: 46px;
+		padding: 3px 10px 3px 16px;
+		box-sizing: border-box;
 		background: var(--ws-canvas-bg);
 	}
 
 	.mob-machine-head-btn {
 		display: flex;
 		align-items: center;
-		gap: 7px;
+		gap: 8px;
 		flex: 1 1 auto;
 		min-width: 0;
 		min-height: 44px;
-		padding: 4px 4px;
+		padding: 4px 4px 4px 0;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink);
@@ -1892,12 +2035,15 @@
 	.mob-machine-name-stack {
 		display: flex;
 		flex-direction: column;
+		justify-content: center;
+		gap: 1px;
 		min-width: 0;
 		flex: 1;
 	}
 
 	.mob-machine-path {
-		font-size: var(--ws-text-xs);
+		font-size: 11.5px;
+		line-height: 15px;
 		color: var(--ws-ink-3);
 		white-space: nowrap;
 		overflow: hidden;
@@ -1908,17 +2054,30 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 12px;
-		min-width: 12px;
+		width: 16px;
+		min-width: 16px;
 		color: var(--ws-ink-muted);
 		flex: none;
 	}
 
+	.mob-head-trail {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		margin-left: auto;
+		flex: none;
+	}
+	.mob-machine-state + .mob-head-trail {
+		margin-left: 0;
+	}
+
 	.mob-machine-slug {
-		flex: 1 1 auto;
+		flex: 0 1 auto;
 		min-width: 0;
-		font-size: var(--ws-text-md);
+		font-size: 13.5px;
+		line-height: 18px;
 		font-weight: 600;
+		letter-spacing: -0.01em;
 		color: var(--ws-ink);
 		white-space: nowrap;
 		overflow: hidden;
@@ -1931,21 +2090,24 @@
 
 	.mob-machine-state {
 		flex: none;
-		font-size: var(--ws-text-xs);
+		margin-left: auto;
+		font-size: 11.5px;
 		font-weight: 500;
 		color: var(--ws-ink-3);
+		white-space: nowrap;
 	}
 	.mob-machine-state.is-err {
 		color: var(--hk-err);
 	}
 
 	.mob-machine-add {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 44px;
+		width: 32px;
 		height: 44px;
-		min-width: 44px;
+		min-width: 32px;
 		min-height: 44px;
 		padding: 0;
 		border: 0;
@@ -1954,17 +2116,36 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mob-machine-add:hover,
+	.mob-machine-add::after {
+		content: '';
+		position: absolute;
+		inset: 0 -6px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-machine-add:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
 	.mob-machine-add:active {
 		background: var(--ws-hover-canvas);
 		color: var(--ws-ink);
+		transform: scale(0.97);
 	}
 
 	.mob-machine-threads {
 		display: flex;
 		flex-direction: column;
-		border-top: 1px solid var(--ws-border-soft);
+		gap: 1px;
+		padding-bottom: 6px;
+	}
+	.mob-machine-threads .mob-row-wrap {
+		border-bottom: 0;
 	}
 
 	/* 1px tree connector rail + elbow on mobile Groups */
@@ -2115,6 +2296,8 @@
 		display: flex;
 		align-items: center;
 		width: 100%;
+		padding-right: 10px;
+		box-sizing: border-box;
 		border-bottom: 1px solid var(--ws-border-soft);
 	}
 	.mob-row-wrap:last-child,
@@ -2122,10 +2305,10 @@
 		border-bottom: 0;
 	}
 	.mob-row-wrap.is-selected {
-		background: var(--ws-hover-canvas);
+		background: var(--ws-selected-row-bg);
 	}
 	.mob-row-wrap.is-recede-subtle {
-		opacity: 0.78;
+		opacity: 1;
 	}
 	.mob-row-wrap--done {
 		opacity: 0.72;
@@ -2154,7 +2337,7 @@
 		justify-content: space-between;
 		gap: 10px;
 		min-height: 44px;
-		padding: 0 4px 0 34px;
+		padding: 0 4px 0 28px;
 	}
 	.mob-row.is-recede-muted .mob-card-title {
 		font-weight: 400;
@@ -2165,28 +2348,44 @@
 		color: var(--ws-ink);
 		font-weight: 500;
 	}
-	.mob-row:active,
-	.mob-row:hover {
+	@media (hover: hover) and (pointer: fine) {
+		.mob-row:hover {
+			background: var(--ws-hover-canvas);
+		}
+	}
+	.mob-row:active {
 		background: var(--ws-hover-canvas);
 	}
 
 	.mob-row-more {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 44px;
+		width: 32px;
 		height: 44px;
-		min-width: 44px;
+		min-width: 32px;
 		min-height: 44px;
 		padding: 0;
 		border: 0;
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 		flex: none;
 	}
-	.mob-row-more:active,
-	.mob-row-more:hover {
+	.mob-row-more::after {
+		content: '';
+		position: absolute;
+		inset: 0 -6px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-row-more:hover {
+			color: var(--ws-ink);
+			background: var(--ws-hover-canvas);
+		}
+	}
+	.mob-row-more:active {
 		color: var(--ws-ink);
 		background: var(--ws-hover-canvas);
 	}
@@ -2260,9 +2459,18 @@
 	.mob-row-title-wrap {
 		display: inline-flex;
 		align-items: center;
-		gap: 7px;
+		gap: 8px;
 		min-width: 0;
 		flex: 1;
+	}
+
+	.mob-status-slot {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 14px;
+		height: 14px;
+		flex: none;
 	}
 
 	.mob-row-trail {
@@ -2284,7 +2492,7 @@
 	}
 
 	.mob-card-title {
-		font-size: var(--ws-text-md);
+		font-size: 13.5px;
 		line-height: 1.35;
 		font-weight: 500;
 		color: var(--ws-ink);
@@ -2293,24 +2501,25 @@
 		text-overflow: ellipsis;
 	}
 
-	.mob-card-age {
-		font-size: var(--ws-text-xs);
+	.mob-card-age,
+	.mob-card-elapsed {
+		font-size: 11.5px;
+		font-weight: 400;
+		font-variant-numeric: tabular-nums;
 		color: var(--ws-ink-3);
 		flex: none;
 	}
-
-	.mob-card-elapsed {
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-status-working);
-		flex: none;
+	.mob-row-wrap.is-selected .mob-card-age,
+	.mob-row-wrap.is-selected .mob-card-elapsed,
+	.mob-row-wrap.is-selected .mob-pin-mark {
+		color: var(--ws-ink-2);
 	}
 
 	.mob-card-sub {
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		font-size: var(--ws-text-sm);
+		font-size: 12px;
 		color: var(--ws-ink-3);
 		min-width: 0;
 	}
@@ -2326,14 +2535,14 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 12px;
-		height: 12px;
+		width: 16px;
+		height: 16px;
 		flex: none;
 	}
 
 	.mob-m-ice {
 		display: inline-flex;
-		color: var(--ws-ink-2);
+		color: var(--hk-ice-ink);
 	}
 
 	.mob-branch {
@@ -2428,7 +2637,16 @@
 		color: var(--ws-approval-secondary-ink);
 		font-weight: 500;
 	}
-	.mob-act-btn--ghost:hover:not(:disabled),
+	@media (hover: hover) and (pointer: fine) {
+		.mob-act-btn--ghost:hover:not(:disabled) {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-approval-secondary-bg-hover);
+			color: var(--ws-ink);
+		}
+		.mob-act-btn--primary:hover:not(:disabled) {
+			background: var(--ws-approval-primary-bg-hover);
+		}
+	}
 	.mob-act-btn--ghost:active:not(:disabled) {
 		border-color: var(--ws-border-hover);
 		background: var(--ws-approval-secondary-bg-hover);
@@ -2441,7 +2659,6 @@
 		color: var(--ws-approval-primary-ink);
 		box-shadow: var(--ws-approval-primary-shadow);
 	}
-	.mob-act-btn--primary:hover:not(:disabled),
 	.mob-act-btn--primary:active:not(:disabled) {
 		background: var(--ws-approval-primary-bg-hover);
 	}
@@ -2454,7 +2671,7 @@
 	.mob-done-toggle {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: 8px;
 		width: 100%;
 		min-height: 44px;
 		height: 44px;
@@ -2470,8 +2687,8 @@
 		text-align: left;
 	}
 	.mob-more--indented {
-		padding-left: 34px;
-		border-top: 1px solid var(--ws-border-soft);
+		padding-left: 50px;
+		border-top: 0;
 		font-size: var(--ws-text-sm);
 	}
 	.mob-done-toggle .mob-sec-count {
@@ -2480,12 +2697,13 @@
 
 	.mob-footer-action {
 		display: flex;
-		padding: 4px 14px 0;
+		padding: 4px 16px 0;
 	}
 
 	.mob-new-machine {
-		display: inline-flex;
+		display: flex;
 		align-items: center;
+		width: 100%;
 		min-height: 44px;
 		height: 44px;
 		padding: 0;
@@ -2499,14 +2717,17 @@
 	.mob-new-machine-pill {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
-		height: 34px;
-		padding: 0 12px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
+		justify-content: center;
+		gap: 6px;
+		width: 100%;
+		height: var(--ws-btn-md-h, 40px);
+		padding: 0 14px;
+		box-sizing: border-box;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
 		color: var(--ws-ink);
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
 		font-weight: 500;
 		white-space: nowrap;
 	}
@@ -2566,6 +2787,7 @@
 		background: var(--ws-pop-bg);
 		box-shadow: var(--ws-pop-shadow);
 		overflow-y: auto;
+		overscroll-behavior: contain;
 	}
 
 	.mob-sheet-head {
@@ -2618,14 +2840,20 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.mob-sheet-item:hover,
+	@media (hover: hover) and (pointer: fine) {
+		.mob-sheet-item:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.mob-sheet-item--danger:hover {
+			background: var(--hk-err-wash);
+		}
+	}
 	.mob-sheet-item:active {
 		background: var(--ws-hover-canvas);
 	}
 	.mob-sheet-item--danger {
 		color: var(--hk-err);
 	}
-	.mob-sheet-item--danger:hover,
 	.mob-sheet-item--danger:active {
 		background: var(--hk-err-wash);
 	}

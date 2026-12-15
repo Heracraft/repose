@@ -343,10 +343,10 @@
 		gap: 4px;
 	}
 	.hc-diff-add {
-		color: var(--ws-ink-2);
+		color: var(--ws-diff-add-ink);
 	}
 	.hc-diff-del {
-		color: var(--ws-status-failed);
+		color: var(--ws-diff-del-ink);
 	}
 
 	.hc-age {

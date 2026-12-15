@@ -427,3 +427,42 @@ export function renderDiffLineHtml(line: DiffLine, langOrPath?: string): string 
 	}
 	return highlightLine(line.content, langOrPath);
 }
+
+/**
+ * Splits a repository-relative path into its directory prefix (always retaining
+ * leading dots on hidden folders and the trailing '/') and basename.
+ */
+export function splitDiffPath(path: string): { dir: string; name: string } {
+	const idx = path.lastIndexOf('/');
+	if (idx < 0) return { dir: '', name: path };
+	return { dir: path.slice(0, idx + 1), name: path.slice(idx + 1) };
+}
+
+/**
+ * Shortens a directory prefix at clean path-segment boundaries ('…/anatomy/')
+ * instead of mid-word or CSS RTL BiDi reordering (which scrambles leading dots
+ * and trailing slashes into '..gitattributes').
+ */
+export function formatDiffDirPrefix(dir: string, maxChars?: number): string {
+	if (!dir || maxChars === undefined || dir.length <= maxChars) return dir;
+	const hasTrailingSlash = dir.endsWith('/');
+	const trimmed = hasTrailingSlash ? dir.slice(0, -1) : dir;
+	const segments = trimmed.split('/').filter((seg) => seg.length > 0);
+	if (segments.length <= 1) return dir;
+
+	const suffix = hasTrailingSlash ? '/' : '';
+	const kept: string[] = [segments[segments.length - 1]];
+	for (let i = segments.length - 2; i >= 0; i -= 1) {
+		const next = [segments[i], ...kept];
+		const candidate = `…/${next.join('/')}${suffix}`;
+		if (candidate.length <= maxChars) {
+			kept.unshift(segments[i]);
+		} else {
+			break;
+		}
+	}
+
+	if (kept.length === segments.length) return dir;
+	const shortened = `…/${kept.join('/')}${suffix}`;
+	return shortened.length < dir.length ? shortened : dir;
+}

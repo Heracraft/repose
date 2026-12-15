@@ -280,15 +280,22 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.ftd-row:hover:not(.is-blocked) {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
-	}
 	.ftd-row.is-active {
 		background: var(--ws-selected-rail-bg);
 		box-shadow: var(--ws-selected-rail-shadow);
 		color: var(--ws-ink);
 		font-weight: 500;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.ftd-row:hover:not(.is-blocked) {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+	}
+	@media (pointer: coarse) {
+		.ftd-input {
+			font-size: 16px;
+		}
 	}
 	.ftd-row.is-blocked {
 		color: var(--ws-ink-muted);

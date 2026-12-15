@@ -389,9 +389,6 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.fcv-notice-btn:hover {
-		border-color: var(--ws-border-hover);
-	}
 
 	/* Quiet inline sticky selection action strip */
 	.fcv-sel-bar {
@@ -451,18 +448,10 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.fcv-action-btn:hover {
-		background: var(--ws-hover-canvas);
-		border-color: var(--ws-border-strong);
-	}
 	.fcv-action-btn--primary {
 		border-color: transparent;
 		background: var(--ws-invert-bg);
 		color: var(--ws-invert-ink);
-	}
-	.fcv-action-btn--primary:hover {
-		background: var(--ws-invert-bg);
-		opacity: 0.9;
 	}
 
 	.fcv-action-close {
@@ -477,16 +466,13 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.fcv-action-close:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.fcv-scroll {
 		flex: 1 1 auto;
 		min-height: 0;
 		min-width: 0;
 		overflow: auto;
+		overscroll-behavior: contain;
 	}
 
 	.fcv-code-table {
@@ -533,8 +519,25 @@
 		white-space: nowrap;
 	}
 
-	.fcv-ln:hover {
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.fcv-notice-btn:hover {
+			border-color: var(--ws-border-hover);
+		}
+		.fcv-action-btn:hover {
+			background: var(--ws-hover-canvas);
+			border-color: var(--ws-border-strong);
+		}
+		.fcv-action-btn--primary:hover {
+			background: var(--ws-invert-bg);
+			opacity: 0.9;
+		}
+		.fcv-action-close:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.fcv-ln:hover {
+			color: var(--ws-ink);
+		}
 	}
 
 	.fcv-row.is-selected .fcv-ln {
@@ -575,7 +578,7 @@
 	}
 
 	.fcv-stat-add {
-		color: var(--hk-accent);
+		color: var(--ws-diff-add-ink);
 	}
 
 	.fcv-stat-sep {
@@ -583,7 +586,7 @@
 	}
 
 	.fcv-stat-del {
-		color: var(--hk-err);
+		color: var(--ws-diff-del-ink);
 	}
 
 	.fcv-diff-rel {

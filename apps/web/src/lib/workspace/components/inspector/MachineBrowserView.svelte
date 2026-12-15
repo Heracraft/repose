@@ -371,37 +371,33 @@
 <svelte:document onfullscreenchange={() => (full = document.fullscreenElement === frameEl)} />
 
 <div class="ws-browser-root" bind:this={frameEl}>
-	{#if isMobile && showMobileSwitcher}
-		<nav class="ws-mobile-seg-bar" aria-label="Preview mode">
-			<div class="ws-mobile-seg" role="tablist">
-				<button
-					type="button"
-					role="tab"
-					class="ws-mobile-seg-btn ws-interactive"
-					aria-selected="false"
-					onclick={switchToPreview}
-				>
-					<span>App Preview</span>
-					{#if nonSelfPortCount > 0}
-						<span class="ws-mobile-seg-count ws-tabular">{nonSelfPortCount}</span>
-					{/if}
-				</button>
-				<button
-					type="button"
-					role="tab"
-					class="ws-mobile-seg-btn ws-interactive"
-					aria-selected="true"
-				>
-					<span>Browser</span>
-				</button>
-			</div>
-		</nav>
-	{/if}
-
 	<header class="ws-browser-header">
 		<div class="ws-browser-head-left">
 			{#if !isMobile}
 				<h2 class="ws-browser-title">Browser</h2>
+			{:else if showMobileSwitcher}
+				<div class="ws-mobile-seg-inline" role="tablist" aria-label="Preview mode">
+					<button
+						type="button"
+						role="tab"
+						class="ws-mobile-seg-btn ws-interactive"
+						aria-selected="false"
+						onclick={switchToPreview}
+					>
+						<span>App</span>
+						{#if nonSelfPortCount > 0}
+							<span class="ws-mobile-seg-count ws-tabular">{nonSelfPortCount}</span>
+						{/if}
+					</button>
+					<button
+						type="button"
+						role="tab"
+						class="ws-mobile-seg-btn ws-interactive"
+						aria-selected="true"
+					>
+						<span>Browser</span>
+					</button>
+				</div>
 			{:else if !isUnavailable && browserAvailable !== false}
 				<button
 					type="button"
@@ -427,7 +423,7 @@
 
 		<div class="ws-browser-actions">
 			{#if !isUnavailable && browserAvailable !== false}
-				{#if !isMobile}
+				{#if !isMobile || showMobileSwitcher}
 					<button
 						type="button"
 						class="ws-control-pill ws-interactive"
@@ -439,7 +435,7 @@
 						onclick={toggleControl}
 					>
 						<span class="ws-control-dot" aria-hidden="true"></span>
-						<span>{viewOnly ? 'Take control' : "You're controlling"}</span>
+						<span>{isMobile ? (viewOnly ? 'Control' : 'Active') : viewOnly ? 'Take control' : "You're controlling"}</span>
 					</button>
 				{/if}
 
@@ -715,39 +711,40 @@
 		background: var(--ws-canvas-bg);
 	}
 
-	.ws-mobile-seg-bar {
-		flex: none;
-		padding: 6px 10px;
-		background: var(--ws-canvas-bg);
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.ws-mobile-seg {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 4px;
-		padding: 4px;
-		border-radius: var(--ws-radius-md);
+	.ws-mobile-seg-inline {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		padding: 2px;
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-seg-track-bg);
 		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
+		flex: none;
 	}
 
 	.ws-mobile-seg-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 6px;
-		min-height: 44px;
+		gap: 5px;
+		height: 28px;
 		padding: 0 10px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 5px;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: 13px;
+		font-size: 12px;
 		font-weight: 500;
 		white-space: nowrap;
 		cursor: pointer;
+	}
+
+	.ws-mobile-seg-btn::after {
+		content: '';
+		position: absolute;
+		inset: -8px 0;
 	}
 
 	.ws-mobile-seg-btn[aria-selected='true'] {
@@ -760,13 +757,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-width: 18px;
-		height: 18px;
-		padding: 0 5px;
+		min-width: 16px;
+		height: 16px;
+		padding: 0 4px;
 		border-radius: 999px;
 		background: var(--ws-surface-subtle);
 		color: var(--ws-ink-2);
-		font-size: 11px;
+		font-size: var(--ws-text-xs);
 		font-weight: 600;
 	}
 
@@ -782,8 +779,8 @@
 		box-sizing: border-box;
 		flex: none;
 		padding: 0 12px;
-		background: var(--ws-canvas-bg);
-		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-chrome-bg);
+		border-bottom: 1px solid var(--ws-border-strong);
 	}
 
 	.ws-browser-head-left {
@@ -840,12 +837,6 @@
 		cursor: pointer;
 	}
 
-	.ws-control-pill:hover {
-		background: var(--ws-hover-canvas);
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
-	}
-
 	.ws-control-pill.is-controlling {
 		border-color: transparent;
 		background: var(--ws-surface-subtle);
@@ -887,10 +878,6 @@
 		white-space: nowrap;
 		cursor: pointer;
 	}
-	.ws-ask-btn:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-canvas);
-	}
 	.ws-ask-btn:disabled {
 		opacity: 0.7;
 		cursor: progress;
@@ -901,10 +888,10 @@
 		align-items: center;
 		justify-content: center;
 		gap: 6px;
-		height: 30px;
+		height: var(--ws-btn-sm-h, 28px);
 		padding: 0 10px;
 		border: 1px solid transparent;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
@@ -914,7 +901,6 @@
 		cursor: pointer;
 	}
 
-	.ws-btext-btn:hover,
 	.ws-btext-btn.is-open {
 		color: var(--ws-ink);
 		background: var(--hk-hover);
@@ -932,13 +918,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
+		width: var(--ws-btn-icon-size, 32px);
+		height: var(--ws-btn-icon-size, 32px);
 		flex: none;
 		border: 1px solid transparent;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
 
@@ -946,11 +932,6 @@
 		background: var(--ws-elevated-bg);
 		border-color: var(--ws-border-soft);
 		color: var(--ws-ink);
-	}
-
-	.ws-bicon:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
 	}
 
 	.ws-popover {
@@ -1008,11 +989,6 @@
 		color: var(--hk-text-3);
 		font-size: 16px;
 		cursor: pointer;
-	}
-
-	.ws-clip-close:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
 	}
 
 	.ws-clip-ta {
@@ -1169,10 +1145,10 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
+		height: var(--ws-btn-md-h, 34px);
 		padding: 0 14px;
 		border: 1px solid var(--hk-invert-bg);
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--hk-invert-bg);
 		color: var(--hk-invert-text);
 		font: inherit;
@@ -1181,12 +1157,11 @@
 		cursor: pointer;
 	}
 
-	.ws-state-btn:hover:not(:disabled) {
-		opacity: 0.9;
-	}
-
 	.ws-state-btn:disabled {
-		opacity: 0.45;
+		opacity: 1;
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, var(--ws-btn-disabled-border));
 		cursor: not-allowed;
 	}
 
@@ -1213,28 +1188,55 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
+		height: var(--ws-btn-md-h, 34px);
 		padding: 0 14px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
 		font-weight: 500;
 		cursor: pointer;
 	}
 
-	.ws-dark-btn:hover {
-		background: var(--ws-hover-canvas);
-		border-color: var(--ws-border-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.ws-control-pill:hover {
+			background: var(--ws-hover-canvas);
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+		.ws-ask-btn:hover:not(:disabled),
+		.ws-dark-btn:hover {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-hover-canvas);
+		}
+		.ws-btext-btn:hover {
+			color: var(--ws-ink);
+			background: var(--hk-hover);
+			border-color: var(--ws-border-soft);
+		}
+		.ws-bicon:hover,
+		.ws-clip-close:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+		.ws-state-btn:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.ws-clip-ta {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {
 		.ws-browser-header {
-			min-height: 54px;
-			height: 54px;
-			padding: 0 6px 0 10px;
+			min-height: 44px;
+			height: 44px;
+			padding: 0 16px;
 			gap: 6px;
 		}
 
@@ -1243,56 +1245,79 @@
 		}
 
 		.ws-browser-actions {
-			gap: 4px;
+			gap: 6px;
 		}
 
 		.ws-control-pill {
 			position: relative;
 			box-sizing: border-box;
-			min-width: 44px;
-			min-height: 44px;
-			height: 44px;
-			padding: 0 12px;
-			border: 0;
-			background: var(--ws-surface-subtle);
-			font-size: 13px;
+			min-width: 32px;
+			min-height: 32px;
+			height: 32px;
+			padding: 0 10px;
+			border: 1px solid var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
+			font-size: 12px;
+		}
+		.ws-control-pill::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
 		}
 
 		.ws-btext-btn {
+			position: relative;
 			box-sizing: border-box;
-			min-width: 44px;
-			min-height: 44px;
-			height: 44px;
-			padding: 0 10px;
-			border: 0;
-			background: transparent;
+			min-width: 32px;
+			min-height: 32px;
+			height: 32px;
+			padding: 0 8px;
+			border: 1px solid var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
 			color: var(--ws-ink-2);
-			font-size: 13px;
+			font-size: 12px;
+		}
+		.ws-btext-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
 		}
 
 		.ws-ask-btn {
 			position: relative;
 			box-sizing: border-box;
-			min-width: 44px;
-			min-height: 44px;
-			height: 44px;
-			padding: 0 12px;
-			border: 0;
-			background: var(--ws-surface-subtle);
+			min-width: 32px;
+			min-height: 32px;
+			height: 32px;
+			padding: 0 10px;
+			border: 1px solid var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
 			color: var(--ws-ink);
-			font-size: 13px;
+			font-size: 12px;
+		}
+		.ws-ask-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
 		}
 
 		.ws-bicon,
 		.ws-clip-close {
+			position: relative;
 			box-sizing: border-box;
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
-			border: 0;
-			background: transparent;
+			min-width: 32px;
+			min-height: 32px;
+			width: 32px;
+			height: 32px;
+			border: 1px solid var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
 			color: var(--ws-ink-2);
+		}
+		.ws-bicon::after,
+		.ws-clip-close::after {
+			content: '';
+			position: absolute;
+			inset: -6px;
 		}
 
 		.ws-browser-canvas :global(> div) {

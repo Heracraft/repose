@@ -824,9 +824,6 @@
 		text-decoration: none;
 		overflow-wrap: anywhere;
 	}
-	.approval-link:hover {
-		text-decoration: underline;
-	}
 
 	.question-compose {
 		display: flex;
@@ -909,11 +906,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.secret-toggle-btn:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-approval-secondary-bg-hover);
-		color: var(--ws-ink);
-	}
 
 	.question-compose-btns {
 		display: inline-flex;
@@ -965,9 +957,6 @@
 		white-space: nowrap;
 		cursor: pointer;
 	}
-	.dur-btn:hover {
-		color: var(--ws-ink);
-	}
 	.dur-btn.is-selected {
 		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
@@ -987,9 +976,9 @@
 		align-items: center;
 		justify-content: center;
 		gap: 6px;
-		height: 28px;
+		height: var(--ws-btn-sm-h, 28px);
 		padding: 0 11px;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		font: inherit;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
@@ -1009,11 +998,6 @@
 		background: var(--ws-approval-secondary-bg);
 		color: var(--ws-approval-secondary-ink);
 	}
-	.act-btn--secondary:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-approval-secondary-bg-hover);
-		color: var(--ws-ink);
-	}
 
 	.act-btn--primary {
 		border: 1px solid var(--ws-approval-primary-border);
@@ -1021,18 +1005,39 @@
 		color: var(--ws-approval-primary-ink);
 		box-shadow: var(--ws-approval-primary-shadow);
 	}
-	.act-btn--primary:hover:not(:disabled) {
-		background: var(--ws-approval-primary-bg-hover);
-	}
 
 	.act-btn--outline {
 		border: 1px solid var(--ws-approval-secondary-border);
 		background: var(--ws-approval-secondary-bg);
 		color: var(--ws-ink);
 	}
-	.act-btn--outline:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-approval-secondary-bg-hover);
+
+	@media (hover: hover) and (pointer: fine) {
+		.approval-link:hover {
+			text-decoration: underline;
+		}
+		.secret-toggle-btn:hover:not(:disabled),
+		.act-btn--secondary:hover:not(:disabled) {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-approval-secondary-bg-hover);
+			color: var(--ws-ink);
+		}
+		.dur-btn:hover {
+			color: var(--ws-ink);
+		}
+		.act-btn--primary:hover:not(:disabled) {
+			background: var(--ws-approval-primary-bg-hover);
+		}
+		.act-btn--outline:hover:not(:disabled) {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-approval-secondary-bg-hover);
+		}
+	}
+
+	@media (pointer: coarse) {
+		.question-input {
+			font-size: 16px;
+		}
 	}
 
 	.settled-cmd {

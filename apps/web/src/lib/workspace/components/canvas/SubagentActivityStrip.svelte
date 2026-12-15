@@ -195,9 +195,6 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.sa-pill:hover {
-		background: var(--ws-hover-canvas);
-	}
 
 	.sa-pill-left {
 		display: inline-flex;
@@ -297,8 +294,12 @@
 	.sa-row-btn {
 		cursor: pointer;
 	}
-	.sa-row-btn:hover {
-		background: var(--ws-hover-canvas);
+
+	@media (hover: hover) and (pointer: fine) {
+		.sa-pill:hover,
+		.sa-row-btn:hover {
+			background: var(--ws-hover-canvas);
+		}
 	}
 
 	.sa-status {

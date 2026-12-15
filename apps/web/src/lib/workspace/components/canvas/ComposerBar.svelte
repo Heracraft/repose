@@ -39,6 +39,7 @@
 		EffortLevel,
 		SlashCommandOption
 	} from '$lib/workspace/types';
+	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import ComposerContextStrip from './ComposerContextStrip.svelte';
 
@@ -59,21 +60,30 @@
 
 	const MAX_VISIBLE_MODELS = 40;
 	const MODEL_SEARCH_THRESHOLD = 8;
+	const MOB_INITIAL_MODELS = 5;
 
-	const ACCESS_MODES: readonly { id: AccessMode; label: string; desc: string }[] = [
+	const ACCESS_MODES: readonly {
+		id: AccessMode;
+		label: string;
+		shortLabel: string;
+		desc: string;
+	}[] = [
 		{
 			id: 'full',
 			label: 'YOLO',
+			shortLabel: 'YOLO',
 			desc: 'Skip tool and command approvals; connector grants still ask'
 		},
 		{
 			id: 'supervised',
 			label: 'Ask first',
+			shortLabel: 'Ask',
 			desc: 'Prompt before edits and shell commands'
 		},
 		{
 			id: 'plan',
 			label: 'Plan only',
+			shortLabel: 'Plan',
 			desc: 'Read and propose edits without modifying files'
 		}
 	];
@@ -140,6 +150,7 @@
 	let openMenu = $state<'actions' | 'agent' | 'worktree' | 'access' | 'mobile_settings' | null>(
 		null
 	);
+	let contextPopup = $state<'branch' | 'worktree' | null>(null);
 	let submitStrategy = $state<'queue' | 'steer'>('queue');
 	let mentionedFiles = $state<string[]>([]);
 
@@ -179,8 +190,7 @@
 	let mobAgentsEl = $state<HTMLDivElement | null>(null);
 	let mobAgentsFadeLeft = $state(false);
 	let mobAgentsFadeRight = $state(false);
-	let mobModelListEl = $state<HTMLDivElement | null>(null);
-	let mobModelFadeBottom = $state(false);
+	let mobModelsExpanded = $state(false);
 	let mobSheetBodyEl = $state<HTMLDivElement | null>(null);
 	let mobSheetFadeBottom = $state(false);
 	let agentPickerBtnEl = $state<HTMLButtonElement | null>(null);
@@ -541,12 +551,54 @@
 		return raw || formatModelName(g.defaultModel.id);
 	}
 
-	function groupRowMeta(g: ModelVariantGroup): string {
-		const prov = g.provider?.trim() ?? '';
-		if (prov && g.isDefault) return `${prov} · default`;
-		if (prov) return prov;
-		if (g.isDefault) return 'default';
-		return '';
+	function resolveBrandKind(
+		modelId?: string,
+		provider?: string,
+		label?: string,
+		fallbackAgent?: AgentKind
+	): string {
+		const hay = `${modelId ?? ''} ${label ?? ''}`.toLowerCase();
+		if (hay.includes('claude')) return 'claude';
+		if (hay.includes('gemini')) return 'gemini';
+		if (
+			hay.includes('gpt') ||
+			hay.includes('codex') ||
+			/(?:^|[\s/_-])o[134](?:[\s._-]|$)/.test(hay)
+		) {
+			return 'openai';
+		}
+		if (hay.includes('orchestrator') || hay.includes('antigravity')) return 'antigravity';
+		if (hay.includes('deepseek')) return 'deepseek';
+		const prov = (provider ?? '').trim().toLowerCase();
+		if (prov.includes('anthropic')) return 'claude';
+		if (prov.includes('google') || prov.includes('gemini')) return 'gemini';
+		if (prov.includes('openai')) return 'openai';
+		if (prov.includes('deepseek')) return 'deepseek';
+		if (prov.includes('ollama')) return 'ollama';
+		return fallbackAgent ?? '';
+	}
+
+	function rowBrandKind(g: ModelVariantGroup, agent?: AgentOption): string {
+		return resolveBrandKind(g.defaultModel.id, g.provider, g.label, agent?.kind);
+	}
+
+	function shortAgentLabel(ag: AgentOption): string {
+		switch (ag.kind) {
+			case 'claude':
+				return 'Claude';
+			case 'codex':
+				return 'Codex';
+			case 'agy':
+				return 'Antigravity';
+			case 'gemini':
+				return 'Gemini';
+			case 'opencode':
+				return 'opencode';
+			case 'pi':
+				return 'pi';
+			default:
+				return ag.label;
+		}
 	}
 
 	let filteredModels = $derived.by(() => {
@@ -612,6 +664,12 @@
 		const visible = ranked.slice(0, MAX_VISIBLE_MODELS).map((r) => r.group);
 		return { visible, total, hasMore: total > MAX_VISIBLE_MODELS };
 	});
+
+	let mobileVisibleModels = $derived(
+		trimmedModelQuery || mobModelsExpanded || filteredModels.visible.length <= MOB_INITIAL_MODELS
+			? filteredModels.visible
+			: filteredModels.visible.slice(0, MOB_INITIAL_MODELS)
+	);
 
 	let currentWorktree = $derived.by(() => {
 		const wtPath = activeThread?.worktree ?? workspaceStore.gitState?.active_worktree;
@@ -1165,7 +1223,7 @@
 	function syncHeight(): void {
 		if (!textareaEl) return;
 		textareaEl.style.height = 'auto';
-		const minH = hero ? 56 : 44;
+		const minH = hero ? 54 : 38;
 		const next = Math.min(200, Math.max(minH, textareaEl.scrollHeight));
 		textareaEl.style.height = `${next}px`;
 	}
@@ -1305,16 +1363,6 @@
 		desktopModelFadeBottom = maxScroll > 2 && el.scrollTop < maxScroll - 2;
 	}
 
-	function updateMobModelFade(): void {
-		const el = mobModelListEl;
-		if (!el) {
-			mobModelFadeBottom = false;
-			return;
-		}
-		const maxScroll = el.scrollHeight - el.clientHeight;
-		mobModelFadeBottom = maxScroll > 2 && el.scrollTop < maxScroll - 2;
-	}
-
 	function updateMobSheetFade(): void {
 		const el = mobSheetBodyEl;
 		if (!el) {
@@ -1386,15 +1434,17 @@
 		if (openMenu !== 'mobile_settings') {
 			mobAgentsFadeLeft = false;
 			mobAgentsFadeRight = false;
-			mobModelFadeBottom = false;
 			mobSheetFadeBottom = false;
 			return;
 		}
 		void availableAgents.length;
 		void filteredModels.visible.length;
+		void mobModelsExpanded;
+		void sortedWorktrees.length;
+		updateMobAgentsFade();
+		updateMobSheetFade();
 		const raf = requestAnimationFrame(() => {
 			updateMobAgentsFade();
-			updateMobModelFade();
 			updateMobSheetFade();
 		});
 		if (typeof ResizeObserver === 'undefined') {
@@ -1402,11 +1452,9 @@
 		}
 		const ro = new ResizeObserver(() => {
 			updateMobAgentsFade();
-			updateMobModelFade();
 			updateMobSheetFade();
 		});
 		if (mobAgentsEl) ro.observe(mobAgentsEl);
-		if (mobModelListEl) ro.observe(mobModelListEl);
 		if (mobSheetBodyEl) ro.observe(mobSheetBodyEl);
 		return () => {
 			cancelAnimationFrame(raf);
@@ -1436,8 +1484,10 @@
 
 	function closeAllPopovers(): void {
 		openMenu = null;
+		contextPopup = null;
 		mentionActive = false;
 		modelQuery = '';
+		mobModelsExpanded = false;
 		modelListNavActive = false;
 	}
 
@@ -1470,6 +1520,7 @@
 
 	function toggleAgentPicker(): void {
 		mentionActive = false;
+		contextPopup = null;
 		if (openMenu === 'agent') {
 			openMenu = null;
 			modelQuery = '';
@@ -1486,14 +1537,17 @@
 
 	function toggleMobileSettings(): void {
 		mentionActive = false;
+		contextPopup = null;
 		if (openMenu === 'mobile_settings') {
 			openMenu = null;
 			modelQuery = '';
+			mobModelsExpanded = false;
 			modelListNavActive = false;
 			return;
 		}
 		pickerAgentKind = initialPickerAgent();
 		modelQuery = '';
+		mobModelsExpanded = false;
 		modelHighlightIdx = 0;
 		modelListNavActive = false;
 		openMenu = 'mobile_settings';
@@ -1503,6 +1557,7 @@
 		if (!ag.installed) return;
 		pickerAgentKind = ag.kind;
 		modelQuery = '';
+		mobModelsExpanded = false;
 		modelHighlightIdx = 0;
 		modelListNavActive = false;
 		if (modelListEl) {
@@ -1997,29 +2052,75 @@
 		return eff !== def ? formatEffortLabel(eff) : '';
 	});
 
-	let agentDisplay = $derived.by(() => {
+	let modelBaseDisplay = $derived.by(() => {
 		const opt = availableAgents.find((a) => a.kind === currentAgent);
-		const agentLabel = opt?.label ?? currentAgent;
-		const modelLabel = currentVariantHit?.group.variants
-			? currentVariantHit.group.label
-			: formatModelName(currentModel, opt ? [opt] : undefined);
-		const base = modelLabel ? `${agentLabel} · ${modelLabel}` : agentLabel;
-		return nonDefaultEffortLabel ? `${base} · ${nonDefaultEffortLabel}` : base;
-	});
-
-	let modelShortDisplay = $derived.by(() => {
-		const opt = availableAgents.find((a) => a.kind === currentAgent);
-		const base =
+		return (
 			(currentVariantHit?.group.variants
 				? currentVariantHit.group.label
 				: formatModelName(currentModel, opt ? [opt] : undefined)) ||
-			opt?.label ||
-			currentAgent;
-		return nonDefaultEffortLabel ? `${base} (${nonDefaultEffortLabel})` : base;
+			(opt ? shortAgentLabel(opt) : currentAgent)
+		);
 	});
+
+	let activeModelBrandKind = $derived.by(() => {
+		const hit = currentVariantHit;
+		if (hit) {
+			return resolveBrandKind(
+				hit.group.defaultModel.id,
+				hit.group.provider,
+				hit.group.label,
+				currentAgent
+			);
+		}
+		const opt = currentModelOption;
+		return resolveBrandKind(currentModel, opt?.provider, opt?.label, currentAgent);
+	});
+
+	let agentDisplay = $derived.by(() => {
+		const opt = availableAgents.find((a) => a.kind === currentAgent);
+		const agentLabel = opt?.label ?? currentAgent;
+		const base = modelBaseDisplay ? `${agentLabel} · ${modelBaseDisplay}` : agentLabel;
+		return nonDefaultEffortLabel ? `${base} · ${nonDefaultEffortLabel}` : base;
+	});
+
+	let modelShortDisplay = $derived(
+		nonDefaultEffortLabel ? `${modelBaseDisplay} (${nonDefaultEffortLabel})` : modelBaseDisplay
+	);
 
 	let accessLabel = $derived(
 		ACCESS_MODES.find((m) => m.id === currentAccess)?.label ?? 'YOLO'
+	);
+
+	let mobileCompactModel = $derived.by(() => {
+		const raw = modelBaseDisplay;
+		const trimmed = raw
+			.replace(/^(?:Gemini\s+\d+(?:\.\d+)?\s+|Claude\s+|OpenAI\s+)/i, '')
+			.trim();
+		return trimmed || raw;
+	});
+
+	let mobileCompactAccess = $derived(
+		currentAccess === 'full' ? 'YOLO' : currentAccess === 'plan' ? 'Plan' : 'Ask'
+	);
+
+	let mobileChipSuffix = $derived.by(() => {
+		if (isStreaming) return '';
+		if (currentAccess !== 'full') return mobileCompactAccess;
+		if (nonDefaultEffortLabel) return nonDefaultEffortLabel;
+		return '';
+	});
+
+	let currentBranchName = $derived(
+		workspaceStore.gitBranches?.current_branch ||
+			currentWorktree?.branch ||
+			activeThread?.branch ||
+			''
+	);
+
+	let isGitRepo = $derived(
+		workspaceStore.gitBranches
+			? workspaceStore.gitBranches.is_git_repo
+			: (workspaceStore.gitState?.worktrees?.length ?? 0) > 0
 	);
 
 	let activeMachine = $derived(workspaceStore.activeMachine);
@@ -2069,10 +2170,6 @@
 
 	let hasDraft = $derived(
 		workspaceStore.composerDraft.trim().length > 0 || attachments.length > 0
-	);
-
-	let activeAccessMode = $derived(
-		ACCESS_MODES.find((m) => m.id === currentAccess) ?? ACCESS_MODES[0]
 	);
 
 	let canSubmit = $derived.by(() => {
@@ -2323,7 +2420,7 @@
 						{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
 					</div>
 				{:else}
-					<!-- Zone 1: Horizontal agent switcher strip -->
+					<!-- Zone 1: Compact pill agent switcher strip with tiny brand logos -->
 					<div
 						bind:this={desktopAgentsEl}
 						class="mp-agents"
@@ -2349,7 +2446,8 @@
 								}}
 								onclick={() => selectPickerAgent(ag)}
 							>
-								<span>{ag.label}</span>
+								<AgentBrandIcon kind={ag.kind} size={13} class="mp-brand-ico" />
+								<span>{shortAgentLabel(ag)}</span>
 							</button>
 						{/each}
 					</div>
@@ -2391,7 +2489,7 @@
 						</div>
 					{/if}
 
-					<!-- Zone 2b: Fast capped model list -->
+					<!-- Zone 2b: Airy model list with tiny provider logos -->
 					<div
 						bind:this={modelListEl}
 						tabindex="-1"
@@ -2409,7 +2507,6 @@
 							{#each filteredModels.visible as g, idx (g.key)}
 								{@const isSelected = isGroupSelected(g, pickerAgent)}
 								{@const isHighlighted = idx === modelHighlightIdx}
-								{@const meta = groupRowMeta(g)}
 								{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierGroup(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierGroup(g, pickerAgent)}
 									<div class="mp-section-div" role="separator"></div>
 								{/if}
@@ -2434,14 +2531,19 @@
 										}
 									}}
 								>
-									<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
+									<span class="mp-row-lead">
+										<span class="mp-row-brand" aria-hidden="true">
+											<AgentBrandIcon kind={rowBrandKind(g, pickerAgent)} size={14} />
+										</span>
+										<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
+									</span>
 									<span class="mp-trail">
-										{#if meta}
-											<span class="mp-meta">{meta}</span>
+										{#if g.isDefault}
+											<span class="mp-default-pill">Default</span>
 										{/if}
 										{#if isSelected}
 											<span class="mp-check" aria-hidden="true">
-												<Icons name="check" size={12} />
+												<Icons name="check" size={13} />
 											</span>
 										{/if}
 									</span>
@@ -2575,6 +2677,7 @@
 			value={workspaceStore.composerDraft}
 			onfocus={() => {
 				openMenu = null;
+				contextPopup = null;
 				syncCaret();
 			}}
 			oninput={(e) => {
@@ -2614,10 +2717,11 @@
 						title="Add file or quick action"
 						onclick={() => {
 							mentionActive = false;
+							contextPopup = null;
 							openMenu = openMenu === 'actions' ? null : 'actions';
 						}}
 					>
-						<Icons name="plus" size={isMobile ? 17 : 15} />
+						<Icons name="plus" size={isMobile ? 16 : 15} strokeWidth={isMobile ? 1.7 : 1.6} />
 					</button>
 
 					{#if openMenu === 'actions'}
@@ -2666,6 +2770,25 @@
 										<span class="slash-menu-glyph ws-mono" aria-hidden="true">$</span>
 										<span>Skills ($)</span>
 									</span>
+								</button>
+							{/if}
+							{#if !isMobile && isGitRepo}
+								<button
+									type="button"
+									role="menuitem"
+									class="picker-item ws-interactive"
+									onclick={() => {
+										openMenu = null;
+										contextPopup = 'branch';
+									}}
+								>
+									<span class="picker-item-lead">
+										<Icons name="git-branch" size={13} />
+										<span>Branch &amp; worktree</span>
+									</span>
+									{#if currentBranchName}
+										<span class="picker-item-trail ws-mono">{currentBranchName}</span>
+									{/if}
 								</button>
 							{/if}
 							<button
@@ -2735,81 +2858,67 @@
 				</div>
 
 				{#if isMobile}
-					<!-- Mobile: borderless / and $ triggers (idle + idle-streaming for mid-run /btw) + stable settings trigger -->
-					{#if !(isStreaming && hasDraft)}
-						<button
-							type="button"
-							class="slash-btn ws-mono ws-interactive"
-							class:is-active={slashOpen}
-							aria-label="Slash commands"
-							aria-expanded={slashOpen}
-							title="Slash commands (/)"
-							onpointerdown={(e) => e.preventDefault()}
-							onclick={triggerSlashFromButton}
-						>
-							/
-						</button>
-						{#if availableSkills.length > 0}
-							<button
-								type="button"
-								class="slash-btn ws-mono ws-interactive"
-								class:is-active={skillOpen}
-								aria-label="Skills"
-								aria-expanded={skillOpen}
-								title="Skills ($)"
-								onpointerdown={(e) => e.preventDefault()}
-								onclick={triggerSkillFromButton}
-							>
-								$
-							</button>
-						{/if}
-					{/if}
+					<!-- Mobile: ultra-sleek bottom bar (+ menu, compact tonal model pill, send) -->
 					<button
 						type="button"
 						class="mob-settings-chip ws-interactive"
-						aria-label={`Assistant settings (${modelShortDisplay}, ${accessLabel})`}
+						aria-label={`Switch model (${modelShortDisplay}, ${accessLabel})`}
 						aria-expanded={openMenu === 'mobile_settings'}
 						onclick={toggleMobileSettings}
 					>
-						{#if isStreaming}
-							<Icons name="shield" size={12} />
-							<span class="ctrl-trunc">{modelShortDisplay}</span>
-						{:else}
-							<span class="ctrl-trunc">{`${modelShortDisplay} · ${accessLabel}`}</span>
+						<span class="mob-chip-brand" aria-hidden="true">
+							<AgentBrandIcon kind={activeModelBrandKind} size={13} />
+						</span>
+						<span class="mob-chip-model">{mobileCompactModel}</span>
+						{#if mobileChipSuffix}
+							<span class="mob-chip-sep" aria-hidden="true">·</span>
+							<span class="mob-chip-mode">{mobileChipSuffix}</span>
 						{/if}
-						<Icons name="chevron-down" size={12} />
+						<span class="mob-chip-chev" aria-hidden="true">
+							<Icons name="chevron-down" size={11} />
+						</span>
 					</button>
 				{:else}
-					<!-- Desktop: cleanly anchored individual pills with container-query short model fallback -->
+					<!-- Desktop: borderless whisper-tonal model pill with tiny brand logo -->
 					<div class="ctrl-anchor ctrl-anchor--agent">
 						<button
 							bind:this={agentPickerBtnEl}
 							type="button"
-							class="ctrl-pill ws-interactive"
+							class="ctrl-pill ctrl-pill--model ws-interactive"
 							aria-haspopup="dialog"
 							aria-expanded={openMenu === 'agent'}
 							title={agentDisplay}
 							onclick={toggleAgentPicker}
 						>
-							<span class="ctrl-trunc ctrl-agent-full">{agentDisplay}</span>
-							<span class="ctrl-trunc ctrl-agent-short">{modelShortDisplay}</span>
-							<Icons name="chevron-down" size={11} />
+							<span class="ctrl-brand" aria-hidden="true">
+								<AgentBrandIcon kind={activeModelBrandKind} size={13} />
+							</span>
+							<span class="ctrl-trunc ctrl-model-name">{modelBaseDisplay}</span>
+							{#if nonDefaultEffortLabel}
+								<span class="ctrl-effort-suffix">{nonDefaultEffortLabel}</span>
+							{/if}
+							<span class="ctrl-chev" aria-hidden="true">
+								<Icons name="chevron-down" size={11} />
+							</span>
 						</button>
 					</div>
 
 					<div class="ctrl-anchor ctrl-anchor--access">
 						<button
 							type="button"
-							class="ctrl-pill ws-interactive"
+							class="ctrl-pill ctrl-pill--access ws-interactive"
+							class:is-nondefault={currentAccess !== 'full'}
 							aria-expanded={openMenu === 'access'}
 							onclick={() => {
 								mentionActive = false;
+								contextPopup = null;
 								openMenu = openMenu === 'access' ? null : 'access';
 							}}
 						>
-							<Icons name="shield" size={12} />
 							<span>{accessLabel}</span>
-							<Icons name="chevron-down" size={11} />
+							<span class="ctrl-chev" aria-hidden="true">
+								<Icons name="chevron-down" size={11} />
+							</span>
 						</button>
 
 						{#if openMenu === 'access'}
@@ -2946,20 +3055,27 @@
 			</div>
 		</div>
 	</div>
-	<ComposerContextStrip />
+	{#if !isMobile}
+		<ComposerContextStrip
+			externalPopup={contextPopup}
+			onCloseExternal={() => {
+				contextPopup = null;
+			}}
+		/>
+	{/if}
 </div>
 
 {#if isMobile && openMenu === 'mobile_settings'}
 	<button
 		type="button"
 		class="mob-sheet-scrim"
-		aria-label="Close composer settings"
+		aria-label="Close model picker"
 		onclick={closeAllPopovers}
 	></button>
-	<div class="mob-settings-sheet" role="dialog" aria-label="Assistant settings">
+	<div class="mob-settings-sheet" role="dialog" aria-label="Switch model">
 		<div class="mob-sheet-handle" aria-hidden="true"></div>
 		<div class="mob-sheet-head">
-			<span>Assistant settings</span>
+			<span class="mob-sheet-title">Switch model</span>
 			<button
 				type="button"
 				class="mob-sheet-done ws-interactive"
@@ -2968,205 +3084,220 @@
 				Done
 			</button>
 		</div>
+
+		{#if availableAgents.length > 0}
+			<div
+				bind:this={mobAgentsEl}
+				class="mp-agents mp-agents--mob"
+				class:has-fade-left={mobAgentsFadeLeft}
+				class:has-fade-right={mobAgentsFadeRight}
+				role="tablist"
+				aria-label="Agents"
+				onscroll={updateMobAgentsFade}
+			>
+				{#each availableAgents as ag (ag.kind)}
+					{@const isTabActive = pickerAgent?.kind === ag.kind}
+					<button
+						type="button"
+						role="tab"
+						aria-selected={isTabActive}
+						aria-disabled={!ag.installed}
+						disabled={!ag.installed}
+						class="mp-agent-tab mp-agent-tab--mob ws-interactive"
+						class:is-active={isTabActive}
+						onclick={() => selectPickerAgent(ag)}
+					>
+						<AgentBrandIcon kind={ag.kind} size={13} class="mp-brand-ico" />
+						<span>{shortAgentLabel(ag)}</span>
+					</button>
+				{/each}
+			</div>
+
+			{#if showModelSearch}
+				<div class="mp-search-wrap mp-search-wrap--mob">
+					<span class="mp-search-ico" aria-hidden="true">
+						<Icons name="search" size={14} />
+					</span>
+					<input
+						type="search"
+						class="mp-search-input mp-search-input--mob"
+						placeholder={`Filter ${groupedPickerModels.length} models…`}
+						aria-label={`Filter ${pickerAgent?.label ?? 'agent'} models`}
+						autocomplete="off"
+						spellcheck="false"
+						bind:value={modelQuery}
+					/>
+					{#if modelQuery.length > 0}
+						<button
+							type="button"
+							class="mp-search-clear mp-search-clear--mob ws-interactive"
+							aria-label="Clear filter"
+							onclick={() => {
+								modelQuery = '';
+							}}
+						>
+							<Icons name="x" size={14} />
+						</button>
+					{/if}
+				</div>
+			{/if}
+		{/if}
+
 		<div
 			bind:this={mobSheetBodyEl}
 			class="mob-sheet-body ws-scroll"
 			class:ws-scroll-fade-b={mobSheetFadeBottom}
 			onscroll={updateMobSheetFade}
 		>
-			<div class="mob-sheet-sec mob-sheet-sec--perm">
-				<div class="picker-group-label">Permissions</div>
-				<div class="mob-perm-seg" role="group" aria-label="Permissions">
+			{#if availableAgents.length === 0}
+				<div class="mp-empty">
+					{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
+				</div>
+			{:else}
+				<div
+					class="mp-mob-list"
+					role="listbox"
+					aria-label={`${pickerAgent?.label ?? 'Agent'} models`}
+				>
+					{#if mobileVisibleModels.length === 0}
+						<div class="mp-empty">
+							{trimmedModelQuery ? 'No matching models' : 'No models available'}
+						</div>
+					{:else}
+						{#each mobileVisibleModels as g, idx (g.key)}
+							{@const isSelected = isGroupSelected(g, pickerAgent)}
+							{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierGroup(mobileVisibleModels[idx - 1], pickerAgent) && !isMainTierGroup(g, pickerAgent)}
+								<div class="mp-section-div" role="separator"></div>
+							{/if}
+							<button
+								type="button"
+								role="option"
+								aria-selected={isSelected}
+								class="mp-row mp-row--mob ws-interactive"
+								class:is-selected={isSelected}
+								onclick={() => {
+									if (pickerAgent) {
+										void pickModelGroup(pickerAgent.kind, g);
+									}
+								}}
+							>
+								<span class="mp-row-lead">
+									<span class="mp-row-brand" aria-hidden="true">
+										<AgentBrandIcon kind={rowBrandKind(g, pickerAgent)} size={15} />
+									</span>
+									<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
+								</span>
+								<span class="mp-trail">
+									{#if g.isDefault}
+										<span class="mp-default-pill">Default</span>
+									{/if}
+									{#if isSelected}
+										<span class="mp-check" aria-hidden="true">
+											<Icons name="check" size={15} />
+										</span>
+									{/if}
+								</span>
+							</button>
+						{/each}
+					{/if}
+				</div>
+
+				{#if !trimmedModelQuery && filteredModels.visible.length > MOB_INITIAL_MODELS}
+					<button
+						type="button"
+						class="mp-mob-more-btn ws-interactive ws-tabular"
+						aria-expanded={mobModelsExpanded}
+						onclick={() => {
+							mobModelsExpanded = !mobModelsExpanded;
+						}}
+					>
+						<span>
+							{mobModelsExpanded
+								? 'Show fewer models'
+								: `Show all ${filteredModels.visible.length} models`}
+						</span>
+						<span class="mp-mob-more-chev" class:is-open={mobModelsExpanded} aria-hidden="true">
+							<Icons name="chevron-down" size={13} />
+						</span>
+					</button>
+				{/if}
+
+				{#if filteredModels.hasMore}
+					<div class="mp-footer ws-tabular">
+						Showing {filteredModels.visible.length} of {filteredModels.total}. Type to filter.
+					</div>
+				{/if}
+			{/if}
+		</div>
+
+		<div class="mob-sheet-footer">
+			{#if pickerEffortLevels.length > 0}
+				{@const activeEff =
+					pickerAgent?.kind === currentAgent &&
+					pickerEffortGroup &&
+					isGroupSelected(pickerEffortGroup, pickerAgent)
+						? (currentEffort ?? pickerEffortGroup.defaultEffort ?? pickerEffortLevels[0])
+						: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
+				<div class="mob-ctrl-row">
+					<span class="mob-ctrl-label">Effort</span>
+					<div class="mob-seg-track" role="group" aria-label="Reasoning effort">
+						{#each pickerEffortLevels as lvl (lvl)}
+							<button
+								type="button"
+								class="mob-seg-btn ws-interactive"
+								class:is-selected={activeEff === lvl}
+								aria-pressed={activeEff === lvl}
+								onclick={() => void pickEffort(lvl)}
+							>
+								{formatPickerEffortLabel(lvl, pickerEffortGroup)}
+							</button>
+						{/each}
+					</div>
+				</div>
+			{/if}
+
+			<div class="mob-ctrl-row">
+				<span class="mob-ctrl-label">Mode</span>
+				<div class="mob-seg-track" role="group" aria-label="Permissions mode">
 					{#each ACCESS_MODES as mode (mode.id)}
 						<button
 							type="button"
-							class="mob-perm-btn ws-interactive"
+							class="mob-seg-btn ws-interactive"
 							class:is-selected={mode.id === currentAccess}
 							aria-pressed={mode.id === currentAccess}
 							onclick={() => void pickAccess(mode.id)}
 						>
-							{mode.label}
+							{mode.shortLabel}
 						</button>
 					{/each}
 				</div>
-				<p class="mob-perm-desc">{activeAccessMode.desc}</p>
 			</div>
 
-			<div class="mob-sheet-sec">
-				<div class="picker-group-label">
-					<span>Agent & model</span>
-					{#if groupedPickerModels.length > 4}
-						<span class="mob-sec-count ws-tabular">{groupedPickerModels.length} models</span>
-					{/if}
-				</div>
-				{#if availableAgents.length === 0}
-					<div class="mp-empty">
-						{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
-					</div>
-				{:else}
-					<div class="mp-mob-card">
-						<div
-							bind:this={mobAgentsEl}
-							class="mp-agents mp-agents--mob"
-							class:has-fade-left={mobAgentsFadeLeft}
-							class:has-fade-right={mobAgentsFadeRight}
-							role="tablist"
-							aria-label="Agents"
-							onscroll={updateMobAgentsFade}
+			{#if sortedWorktrees.length > 1}
+				<div class="mob-ctrl-row">
+					<label class="mob-ctrl-label" for="mob-branch-select">Branch</label>
+					<div class="mob-branch-select-wrap">
+						<span class="mob-branch-ico" aria-hidden="true">
+							<Icons name="git-branch" size={12} />
+						</span>
+						<select
+							id="mob-branch-select"
+							class="mob-branch-select ws-mono ws-interactive"
+							aria-label="Switch branch"
+							value={currentWorktree?.path ?? ''}
+							onchange={(e) => {
+								const nextPath = (e.currentTarget as HTMLSelectElement).value;
+								if (nextPath) void pickWorktree(nextPath);
+							}}
 						>
-							{#each availableAgents as ag (ag.kind)}
-								{@const isTabActive = pickerAgent?.kind === ag.kind}
-								<button
-									type="button"
-									role="tab"
-									aria-selected={isTabActive}
-									aria-disabled={!ag.installed}
-									disabled={!ag.installed}
-									class="mp-agent-tab mp-agent-tab--mob ws-interactive"
-									class:is-active={isTabActive}
-									onclick={() => selectPickerAgent(ag)}
-								>
-									<span>{ag.label}</span>
-								</button>
+							{#each sortedWorktrees as wt (wt.path)}
+								<option value={wt.path}>{wt.branch}</option>
 							{/each}
-						</div>
-
-						{#if showModelSearch}
-							<div class="mp-search-wrap mp-search-wrap--mob">
-								<span class="mp-search-ico" aria-hidden="true">
-									<Icons name="search" size={14} />
-								</span>
-								<input
-									type="search"
-									class="mp-search-input mp-search-input--mob"
-									placeholder={`Filter ${groupedPickerModels.length} models…`}
-									aria-label={`Filter ${pickerAgent?.label ?? 'agent'} models`}
-									autocomplete="off"
-									spellcheck="false"
-									bind:value={modelQuery}
-								/>
-								{#if modelQuery.length > 0}
-									<button
-										type="button"
-										class="mp-search-clear mp-search-clear--mob ws-interactive"
-										aria-label="Clear filter"
-										onclick={() => {
-											modelQuery = '';
-										}}
-									>
-										<Icons name="x" size={14} />
-									</button>
-								{/if}
-							</div>
-						{/if}
-
-						<div
-							bind:this={mobModelListEl}
-							class="mp-mob-list ws-scroll"
-							class:ws-scroll-fade-b={mobModelFadeBottom}
-							role="listbox"
-							aria-label={`${pickerAgent?.label ?? 'Agent'} models`}
-							onscroll={updateMobModelFade}
-						>
-							{#if filteredModels.visible.length === 0}
-								<div class="mp-empty">
-									{trimmedModelQuery ? 'No matching models' : 'No models available'}
-								</div>
-							{:else}
-								{#each filteredModels.visible as g, idx (g.key)}
-									{@const isSelected = isGroupSelected(g, pickerAgent)}
-									{@const meta = groupRowMeta(g)}
-									{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierGroup(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierGroup(g, pickerAgent)}
-										<div class="mp-section-div" role="separator"></div>
-									{/if}
-									<button
-										type="button"
-										role="option"
-										aria-selected={isSelected}
-										class="mp-row mp-row--mob ws-interactive"
-										class:is-selected={isSelected}
-										onclick={() => {
-											if (pickerAgent) {
-												void pickModelGroup(pickerAgent.kind, g);
-											}
-										}}
-									>
-										<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
-										<span class="mp-trail">
-											{#if meta}
-												<span class="mp-meta">{meta}</span>
-											{/if}
-											{#if isSelected}
-												<span class="mp-check" aria-hidden="true">
-													<Icons name="check" size={15} />
-												</span>
-											{/if}
-										</span>
-									</button>
-								{/each}
-							{/if}
-						</div>
-
-						{#if filteredModels.hasMore}
-							<div class="mp-footer ws-tabular">
-								Showing {filteredModels.visible.length} of {filteredModels.total}. Type to filter.
-							</div>
-						{/if}
-
-						{#if pickerEffortLevels.length > 0}
-							{@const activeEff =
-								pickerAgent?.kind === currentAgent &&
-								pickerEffortGroup &&
-								isGroupSelected(pickerEffortGroup, pickerAgent)
-									? (currentEffort ?? pickerEffortGroup.defaultEffort ?? pickerEffortLevels[0])
-									: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
-							<div class="mp-effort-mob">
-								<span class="mp-effort-label">Effort</span>
-								<div
-									class="mp-effort-seg mp-effort-seg--mob"
-									style:grid-template-columns={`repeat(${pickerEffortLevels.length}, minmax(0, 1fr))`}
-									role="group"
-									aria-label="Reasoning effort"
-								>
-									{#each pickerEffortLevels as lvl (lvl)}
-										<button
-											type="button"
-											class="mp-effort-btn mp-effort-btn--mob ws-interactive"
-											class:is-selected={activeEff === lvl}
-											aria-pressed={activeEff === lvl}
-											onclick={() => void pickEffort(lvl)}
-										>
-											{formatPickerEffortLabel(lvl, pickerEffortGroup)}
-										</button>
-									{/each}
-								</div>
-							</div>
-						{/if}
+						</select>
+						<span class="mob-branch-chev" aria-hidden="true">
+							<Icons name="chevron-down" size={12} />
+						</span>
 					</div>
-				{/if}
-			</div>
-
-			{#if sortedWorktrees.length > 0}
-				<div class="mob-sheet-sec">
-					<div class="picker-group-label">Branch</div>
-					{#each sortedWorktrees as wt (wt.path)}
-						<button
-							type="button"
-							class="mob-opt-row ws-interactive"
-							class:is-selected={wt.path === currentWorktree?.path}
-							onclick={() => void pickWorktree(wt.path)}
-						>
-							<span class="mob-opt-text">
-								<span class="mob-opt-title ws-mono">{wt.branch}</span>
-								<span class="mob-opt-desc ws-mono">{wt.name}</span>
-							</span>
-							{#if wt.path === currentWorktree?.path}
-								<span class="picker-check" aria-hidden="true">
-									<Icons name="check" size={16} />
-								</span>
-							{/if}
-						</button>
-					{/each}
 				</div>
 			{/if}
 		</div>
@@ -3177,6 +3308,8 @@
 	.composer-wrap {
 		position: relative;
 		width: 100%;
+		max-width: calc(var(--ws-prose-max, 720px) - 20px);
+		margin-inline: auto;
 	}
 
 	.sr-file-input {
@@ -3267,9 +3400,13 @@
 	.pop-row--skill {
 		grid-template-columns: minmax(180px, 224px) minmax(0, 1fr) auto;
 	}
-	.pop-row:hover,
 	.pop-row.is-active {
 		background: var(--hk-hover);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.pop-row:hover {
+			background: var(--hk-hover);
+		}
 	}
 
 	.pop-path {
@@ -3305,10 +3442,12 @@
 		line-height: 15px;
 		cursor: pointer;
 	}
-	.pop-head-switch:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
-		border-color: var(--ws-border-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.pop-head-switch:hover {
+			background: var(--hk-hover);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-hover);
+		}
 	}
 
 	.pop-group-label {
@@ -3414,9 +3553,11 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.composer-skill-remove:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.composer-skill-remove:hover {
+			background: var(--hk-hover);
+			color: var(--ws-ink);
+		}
 	}
 
 	.composer-aside-armed {
@@ -3473,9 +3614,11 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.composer-aside-cancel:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.composer-aside-cancel:hover {
+			background: var(--hk-hover);
+			color: var(--ws-ink);
+		}
 	}
 
 	.slash-menu-glyph {
@@ -3487,34 +3630,6 @@
 		font-weight: 600;
 		line-height: 1;
 		color: var(--ws-ink-2);
-	}
-
-	.slash-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 38px;
-		height: 44px;
-		min-width: 38px;
-		min-height: 44px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font-size: 16px;
-		font-weight: 600;
-		line-height: 1;
-		cursor: pointer;
-		flex: none;
-		box-sizing: border-box;
-	}
-	.slash-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
-	.slash-btn.is-active {
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink);
 	}
 
 	.composer-fresh {
@@ -3551,8 +3666,10 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.composer-fresh-undo:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.composer-fresh-undo:hover {
+			background: var(--hk-hover);
+		}
 	}
 
 	.composer-alert {
@@ -3590,8 +3707,10 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.composer-alert-dismiss:hover {
-		background: color-mix(in srgb, var(--hk-err) 12%, transparent);
+	@media (hover: hover) and (pointer: fine) {
+		.composer-alert-dismiss:hover {
+			background: color-mix(in srgb, var(--hk-err) 12%, transparent);
+		}
 	}
 
 	.composer-box {
@@ -3601,8 +3720,8 @@
 		display: flex;
 		flex-direction: column;
 		border: 1px solid var(--ws-composer-border);
-		border-radius: var(--ws-radius-lg);
-		background: var(--ws-elevated-bg);
+		border-radius: 16px;
+		background: var(--ws-composer-bg);
 		box-shadow: var(--ws-composer-shadow);
 		transition:
 			border-color var(--ws-dur-hover) var(--ws-ease),
@@ -3610,8 +3729,8 @@
 	}
 	.composer-box:focus-within,
 	.composer-box.is-drop-active {
-		border-color: var(--ws-accent);
-		box-shadow: var(--ws-focus-ring), var(--ws-composer-shadow);
+		border-color: var(--ws-composer-focus-border);
+		box-shadow: var(--ws-composer-focus-shadow);
 	}
 
 	.drop-bar {
@@ -3621,7 +3740,7 @@
 		height: 32px;
 		padding: 0 12px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		border-radius: calc(var(--ws-radius-lg) - 1px) calc(var(--ws-radius-lg) - 1px) 0 0;
+		border-radius: 15px 15px 0 0;
 		background: var(--ws-surface-muted);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-sm);
@@ -3757,9 +3876,11 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.att-remove:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.att-remove:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.att-progress {
@@ -3788,9 +3909,9 @@
 
 	.composer-input {
 		width: 100%;
-		min-height: 44px;
+		min-height: 38px;
 		max-height: 200px;
-		padding: 12px 14px 6px;
+		padding: 13px 15px 6px;
 		border: 0;
 		background: transparent;
 		color: var(--hk-text);
@@ -3799,10 +3920,16 @@
 		line-height: 1.5;
 		resize: none;
 		outline: none;
+		box-shadow: none;
+	}
+	.composer-input:focus,
+	.composer-input:focus-visible {
+		outline: none;
+		box-shadow: none;
 	}
 	.composer-wrap.is-hero .composer-input {
-		min-height: 56px;
-		padding: 14px 16px 8px;
+		min-height: 54px;
+		padding: 15px 16px 8px;
 	}
 	.composer-input::placeholder {
 		color: var(--hk-text-3);
@@ -3813,14 +3940,14 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
-		padding: 6px 6px 6px;
+		padding: 5px 8px 8px;
 		flex-wrap: nowrap;
 	}
 
 	.bar-left {
 		display: flex;
 		align-items: center;
-		gap: 4px;
+		gap: 3px;
 		min-width: 0;
 		flex: 1 1 auto;
 	}
@@ -3843,27 +3970,12 @@
 	}
 
 	.ctrl-anchor--agent {
-		flex: 0 0 auto;
-		min-width: 82px;
-	}
-
-	.composer-bar.is-streaming .ctrl-agent-full {
-		display: none;
-	}
-	.composer-bar.is-streaming .ctrl-agent-short {
-		display: inline;
-	}
-	.composer-bar.is-streaming .ctrl-anchor--agent {
-		flex: 0 0 auto;
+		flex: 0 1 auto;
 		min-width: 64px;
 	}
 
 	.ctrl-anchor--access {
 		flex: none;
-	}
-
-	.ctrl-agent-short {
-		display: none;
 	}
 
 	.picker-check {
@@ -3877,40 +3989,115 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
+		width: 28px;
+		height: 28px;
+		border: 0;
+		border-radius: 8px;
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-3);
 		cursor: pointer;
 		flex: none;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.plus-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	@media (hover: hover) and (pointer: fine) {
+		.plus-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.plus-btn:active {
+		transform: scale(0.94);
+	}
+	.plus-btn[aria-expanded='true'] {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
 	}
 
 	.ctrl-pill {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		height: 30px;
+		height: 28px;
 		max-width: 100%;
-		padding: 0 9px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
+		padding: 0 8px;
+		border: 0;
+		border-radius: 8px;
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 		font-weight: 500;
+		letter-spacing: -0.005em;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.ctrl-pill:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	.ctrl-pill--model {
+		color: var(--ws-ink);
+	}
+	.ctrl-pill--access {
+		color: var(--ws-ink-3);
+		font-size: 12px;
+	}
+	.ctrl-pill--access.is-nondefault {
+		color: var(--ws-ink-2);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.ctrl-pill:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.ctrl-pill:active {
+		transform: scale(0.97);
+	}
+	.ctrl-pill[aria-expanded='true'] {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
+	.ctrl-brand {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: none;
+		color: var(--ws-ink-2);
+		opacity: 0.9;
+	}
+	.ctrl-pill:hover .ctrl-brand,
+	.ctrl-pill[aria-expanded='true'] .ctrl-brand {
+		color: var(--ws-ink);
+		opacity: 1;
+	}
+
+	.ctrl-model-name {
+		min-width: 0;
+	}
+
+	.ctrl-effort-suffix {
+		flex: none;
+		font-size: 11.5px;
+		font-weight: 500;
+		color: var(--ws-ink-3);
+	}
+
+	.ctrl-chev {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		color: var(--ws-ink-3);
+		opacity: 0.78;
+		transition: transform 150ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.ctrl-pill[aria-expanded='true'] .ctrl-chev {
+		transform: rotate(180deg);
+		opacity: 1;
 	}
 
 	.ctrl-trunc {
@@ -3978,18 +4165,8 @@
 	}
 
 	@container composer (max-width: 559.98px) {
-		.ctrl-agent-full {
-			display: none;
-		}
-		.ctrl-agent-short {
-			display: inline;
-		}
-		.ctrl-anchor--agent {
-			flex: 0 1 auto;
-			min-width: 64px;
-		}
 		.ctrl-pill {
-			padding: 0 7px;
+			padding: 0 6px;
 			gap: 4px;
 		}
 	}
@@ -4003,69 +4180,93 @@
 	/* Anchored strictly to its own .ctrl-anchor button — zero collision! */
 	.picker-menu {
 		position: absolute;
-		bottom: calc(100% + 6px);
+		bottom: calc(100% + 8px);
 		left: 0;
-		min-width: 236px;
+		min-width: 232px;
 		max-width: 300px;
-		max-height: 290px;
+		max-height: 310px;
 		overflow-y: auto;
-		padding: 4px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
+		padding: 5px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: 12px;
 		background: var(--ws-pop-bg);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
+		backdrop-filter: var(--ws-glass-blur);
 		box-shadow: var(--ws-pop-shadow);
+		transform-origin: bottom left;
+		animation: mp-pop-in 150ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
 		z-index: 55;
 	}
 	.composer-wrap.is-hero .picker-menu {
-		top: calc(100% + 6px);
+		top: calc(100% + 8px);
 		bottom: auto;
+		transform-origin: top left;
+		animation-name: mp-pop-in-down;
 	}
 
 	.picker-menu--actions {
-		min-width: 210px;
+		min-width: 224px;
 	}
 
 	.picker-menu--access {
 		min-width: 256px;
 	}
 
-	.picker-group-label {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: 6px 8px 4px;
-		font-size: var(--ws-text-sm);
-		font-weight: 600;
-		color: var(--ws-ink-2);
-	}
-
-	/* 2-zone Agent & Model Picker (Anchored above outer .composer-frame, flips down on .is-hero) */
+	/* Sleek floating glass Model Picker (Desktop — Cursor / Raycast / Linear calibre) */
 	.mp-popover {
 		position: absolute;
 		bottom: calc(100% + 8px);
 		left: 0;
-		width: min(456px, calc(100vw - 24px));
-		max-height: min(400px, calc(100dvh - 120px));
+		width: min(324px, calc(100vw - 24px));
+		max-height: min(416px, calc(100dvh - 120px));
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: 14px;
 		background: var(--ws-pop-bg);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
+		backdrop-filter: var(--ws-glass-blur);
 		box-shadow: var(--ws-pop-shadow);
+		transform-origin: bottom left;
+		animation: mp-pop-in 150ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
 		z-index: 55;
 	}
 	.composer-wrap.is-hero .mp-popover {
 		top: calc(100% + 8px);
 		bottom: auto;
-		max-height: min(400px, calc(100dvh - 280px));
+		max-height: min(416px, calc(100dvh - 280px));
+		transform-origin: top left;
+		animation-name: mp-pop-in-down;
+	}
+
+	@keyframes mp-pop-in {
+		from {
+			opacity: 0;
+			transform: scale(0.96) translateY(4px);
+		}
+		to {
+			opacity: 1;
+			transform: scale(1) translateY(0);
+		}
+	}
+
+	@keyframes mp-pop-in-down {
+		from {
+			opacity: 0;
+			transform: scale(0.96) translateY(-4px);
+		}
+		to {
+			opacity: 1;
+			transform: scale(1) translateY(0);
+		}
 	}
 
 	.mp-agents {
 		display: flex;
 		align-items: center;
-		gap: 2px;
-		padding: 6px 6px 5px;
+		gap: 3px;
+		padding: 8px 8px 7px;
 		border-bottom: 1px solid var(--ws-border-soft);
 		overflow-x: auto;
 		flex: none;
@@ -4100,33 +4301,58 @@
 	}
 
 	.mp-agent-tab {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 28px;
+		gap: 5px;
+		height: 26px;
 		padding: 0 8px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 7px;
 		background: transparent;
-		color: var(--ws-ink-2);
+		color: var(--ws-ink-3);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 12px;
 		font-weight: 500;
+		letter-spacing: -0.005em;
 		white-space: nowrap;
 		flex: none;
 		cursor: pointer;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			box-shadow var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mp-agent-tab:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	.mp-agent-tab :global(.mp-brand-ico) {
+		opacity: 0.78;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mp-agent-tab:hover:not(:disabled):not(.is-active) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.mp-agent-tab:hover:not(:disabled) :global(.mp-brand-ico) {
+			opacity: 1;
+		}
+	}
+	.mp-agent-tab:active:not(:disabled) {
+		transform: scale(0.97);
 	}
 	.mp-agent-tab.is-active {
-		background: color-mix(in srgb, var(--ws-ink) 8%, transparent);
+		background: #ffffff;
 		color: var(--ws-ink);
-		font-weight: 600;
+		font-weight: 550;
+		box-shadow:
+			0 0 0 1px rgba(17, 17, 19, 0.08),
+			0 1px 2px rgba(17, 17, 19, 0.06);
+	}
+	.mp-agent-tab.is-active :global(.mp-brand-ico) {
+		opacity: 1;
 	}
 	.mp-agent-tab:disabled {
-		opacity: 0.4;
+		opacity: 0.38;
 		cursor: not-allowed;
 	}
 
@@ -4150,13 +4376,13 @@
 		flex: 1 1 auto;
 		min-width: 0;
 		width: 100%;
-		height: 26px;
+		height: 24px;
 		padding: 0;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: 12.5px;
 		outline: none;
 	}
 	.mp-search-input::placeholder {
@@ -4175,23 +4401,29 @@
 		height: 22px;
 		padding: 0;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 6px;
 		background: transparent;
 		color: var(--ws-ink-3);
 		cursor: pointer;
 		flex: none;
 	}
-	.mp-search-clear:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.mp-search-clear:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.mp-list {
 		flex: 1 1 auto;
 		min-height: 0;
-		max-height: min(268px, calc(100vh - 300px));
+		max-height: min(272px, calc(100dvh - 300px));
 		overflow-y: auto;
-		padding: 4px 4px 14px;
+		overscroll-behavior: contain;
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		padding: 5px 6px 8px;
 	}
 	.mp-list:focus {
 		outline: none;
@@ -4201,20 +4433,29 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 10px;
+		gap: 8px;
 		width: 100%;
-		min-height: 32px;
-		padding: 5px 8px;
+		min-height: 34px;
+		height: 34px;
+		padding: 0 10px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 8px;
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: 13px;
+		letter-spacing: -0.005em;
 		text-align: left;
 		cursor: pointer;
+		flex: none;
+		box-sizing: border-box;
+		transition: background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mp-row:hover,
+	@media (hover: hover) and (pointer: fine) {
+		.mp-row:hover {
+			background: var(--ws-hover-canvas);
+		}
+	}
 	.mp-row.is-highlighted {
 		background: var(--ws-hover-canvas);
 	}
@@ -4224,6 +4465,36 @@
 	}
 	.mp-row.is-selected.is-highlighted {
 		background: color-mix(in srgb, var(--ws-ink) 8%, transparent);
+	}
+
+	.mp-row-lead {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+
+	.mp-row-brand {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 16px;
+		height: 16px;
+		flex: none;
+		color: var(--ws-ink-2);
+		opacity: 0.82;
+	}
+	.mp-row.is-selected .mp-row-brand,
+	.mp-row.is-highlighted .mp-row-brand {
+		color: var(--ws-ink);
+		opacity: 1;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mp-row:hover .mp-row-brand {
+			color: var(--ws-ink);
+			opacity: 1;
+		}
 	}
 
 	.mp-label {
@@ -4239,16 +4510,20 @@
 		align-items: center;
 		gap: 6px;
 		flex: none;
-		max-width: 46%;
 		min-width: 0;
 	}
 
-	.mp-meta {
-		font-size: var(--ws-text-xs);
-		font-weight: 400;
+	.mp-default-pill {
+		display: inline-flex;
+		align-items: center;
+		height: 18px;
+		padding: 0 6px;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--ws-ink) 6%, transparent);
 		color: var(--ws-ink-3);
-		overflow: hidden;
-		text-overflow: ellipsis;
+		font-size: 10.5px;
+		font-weight: 500;
+		line-height: 1;
 		white-space: nowrap;
 	}
 
@@ -4261,8 +4536,9 @@
 
 	.mp-section-div {
 		height: 1px;
-		margin: 4px 6px;
+		margin: 4px 8px;
 		background: var(--ws-border-soft);
+		flex: none;
 	}
 
 	.mp-footer {
@@ -4278,26 +4554,17 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 10px;
-		padding: 8px 10px;
+		padding: 7px 10px;
 		border-top: 1px solid var(--ws-border-soft);
-		background: var(--ws-pop-bg);
+		background: transparent;
 		flex: none;
 	}
 
-	.mp-effort-mob {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		padding: 10px 0 2px;
-		border-top: 1px solid var(--ws-border-soft);
-		background: transparent;
-	}
-
 	.mp-effort-label {
-		font-size: var(--ws-text-sm);
+		font-size: 12px;
 		line-height: 16px;
-		font-weight: 600;
-		color: var(--ws-ink-2);
+		font-weight: 500;
+		color: var(--ws-ink-3);
 	}
 
 	.mp-effort-seg {
@@ -4305,35 +4572,33 @@
 		align-items: center;
 		gap: 2px;
 		padding: 2px;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 7px;
 		background: var(--ws-seg-track-bg);
-	}
-
-	.mp-effort-seg--mob {
-		display: grid;
-		width: 100%;
-		padding: 3px;
-		border-radius: var(--ws-radius-md);
 	}
 
 	.mp-effort-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 26px;
-		padding: 0 9px;
+		height: 24px;
+		padding: 0 8px;
 		border: 0;
 		border-radius: 5px;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 11.5px;
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mp-effort-btn:hover {
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.mp-effort-btn:hover {
+			color: var(--ws-ink);
+		}
 	}
 	.mp-effort-btn.is-selected {
 		background: var(--ws-seg-thumb-bg);
@@ -4341,80 +4606,134 @@
 		box-shadow: var(--ws-seg-shadow);
 	}
 
-	.mp-effort-btn--mob {
-		min-height: 38px;
-		height: 38px;
-		padding: 0 8px;
-		border-radius: var(--ws-radius-sm);
-		font-size: var(--ws-text-sm);
-	}
-
 	.mp-empty {
-		padding: 14px 10px;
+		padding: 16px 12px;
 		font-size: var(--ws-text-sm);
 		color: var(--ws-ink-3);
 		text-align: center;
 	}
 
-	.mp-mob-card {
-		display: flex;
-		flex-direction: column;
-		border: 0;
-		border-radius: 0;
-		background: transparent;
-		overflow: visible;
-	}
-
+	/* Mobile Model Picker Sheet — Single-row scrollable pill rail & clean 42px rows */
 	.mp-agents--mob {
-		padding: 2px 24px 6px 0;
-		gap: 2px;
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 2px 16px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);
+		overflow-x: auto;
+		flex-wrap: nowrap;
+		flex: none;
 		-webkit-overflow-scrolling: touch;
 	}
 
 	.mp-agent-tab--mob {
-		min-width: 36px;
-		min-height: 36px;
-		height: 36px;
-		padding: 0 7px;
-		font-size: var(--ws-text-sm);
+		position: relative;
+		height: 32px;
+		padding: 0 11px;
+		gap: 6px;
+		border: 0;
+		border-radius: 999px;
+		background: color-mix(in srgb, var(--ws-ink) 5%, transparent);
+		color: var(--ws-ink-2);
+		font-size: 13px;
+		font-weight: 500;
+		flex: none;
+		box-sizing: border-box;
+	}
+	.mp-agent-tab--mob::after {
+		content: '';
+		position: absolute;
+		inset: -6px -2px;
+	}
+	.mp-agent-tab--mob.is-active {
+		font-weight: 600;
 	}
 
 	.mp-search-wrap--mob {
 		min-height: 40px;
-		padding: 2px 2px 2px 4px;
+		padding: 4px 16px;
 	}
 
 	.mp-search-input--mob {
 		font-size: 16px;
-		height: 36px;
+		height: 34px;
 	}
 
 	.mp-search-clear--mob {
-		min-width: 40px;
-		min-height: 40px;
-		width: 40px;
-		height: 40px;
+		min-width: 36px;
+		min-height: 36px;
+		width: 36px;
+		height: 36px;
 	}
 
 	.mp-mob-list {
-		padding: 4px 0 12px;
-		max-height: 174px;
-		overflow-y: auto;
-		overscroll-behavior: contain;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		padding: 6px 10px 4px;
+	}
+
+	.mp-mob-more-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 5px;
+		width: 100%;
+		height: 38px;
+		margin-top: 2px;
+		padding: 0 12px;
+		border: 0;
+		border-radius: 10px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 13px;
+		font-weight: 500;
+		cursor: pointer;
+		box-sizing: border-box;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mp-mob-more-btn::after {
+		content: '';
+		position: absolute;
+		inset: -4px 0;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mp-mob-more-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.mp-mob-more-btn:active {
+		transform: scale(0.98);
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.mp-mob-more-chev {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		transition: transform 160ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mp-mob-more-chev.is-open {
+		transform: rotate(180deg);
 	}
 
 	.mp-row--mob {
-		min-height: 38px;
-		padding: 5px 10px;
-		font-size: var(--ws-text-md);
-		background: transparent;
-	}
-	.mp-row--mob:hover {
+		min-height: 42px;
+		height: 42px;
+		padding: 0 10px;
+		gap: 10px;
+		border-radius: 10px;
+		font-size: 14px;
 		background: transparent;
 	}
 	.mp-row--mob.is-selected {
-		background: var(--ws-selected-row-bg);
+		background: var(--ws-sheet-selected-bg, var(--ws-selected-row-bg));
 	}
 
 	.picker-item {
@@ -4434,8 +4753,10 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.picker-item:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.picker-item:hover {
+			background: var(--hk-hover);
+		}
 	}
 	.picker-item.is-selected {
 		background: color-mix(in srgb, var(--hk-text) 6%, transparent);
@@ -4446,6 +4767,17 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
+		min-width: 0;
+	}
+
+	.picker-item-trail {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		max-width: 96px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		flex: none;
 	}
 
 	.picker-item--col {
@@ -4496,8 +4828,10 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.steer-btn:hover {
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.steer-btn:hover {
+			color: var(--ws-ink);
+		}
 	}
 	.steer-btn.is-selected {
 		background: var(--ws-seg-thumb-bg);
@@ -4509,20 +4843,31 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 32px;
-		height: 32px;
+		width: 30px;
+		height: 30px;
 		padding: 0;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
+		border: 1px solid transparent;
+		border-radius: 999px;
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
+		box-sizing: border-box;
 		cursor: pointer;
 		flex: none;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			opacity var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.send-btn:hover:not(:disabled) {
-		opacity: 0.9;
+	@media (hover: hover) and (pointer: fine) {
+		.send-btn:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+	}
+	.send-btn:active:not(:disabled) {
+		transform: scale(0.94);
 	}
 	.send-btn:disabled {
+		border-color: var(--ws-btn-disabled-border);
 		background: var(--ws-btn-disabled-bg);
 		color: var(--ws-btn-disabled-ink);
 		opacity: 1;
@@ -4533,26 +4878,40 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 32px;
-		height: 32px;
+		width: 30px;
+		height: 30px;
 		padding: 0;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 999px;
 		background: var(--ws-surface-muted);
 		color: var(--ws-ink);
 		cursor: pointer;
 		flex: none;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			opacity var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.stop-btn:hover {
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.stop-btn:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.stop-btn--primary:hover {
+			background: var(--ws-invert-bg);
+			opacity: 0.9;
+		}
+		.stop-btn--quiet:hover {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.stop-btn:active {
+		transform: scale(0.94);
 	}
 	.stop-btn--primary {
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
-	}
-	.stop-btn--primary:hover {
-		background: var(--hk-invert-bg);
-		opacity: 0.9;
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 	.stop-btn--quiet {
 		width: 30px;
@@ -4562,38 +4921,86 @@
 		color: var(--ws-ink);
 		box-sizing: border-box;
 	}
-	.stop-btn--quiet:hover {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
-	/* ---------- Mobile Composer (<768px, borderless interior & >=44px touch targets) ---------- */
+	/* ---------- Mobile Composer (<768px, sleek Apple/Claude native feel & 44px touch targets) ---------- */
 
 	.mob-settings-chip {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
-		min-height: 44px;
-		min-width: 44px;
-		height: 44px;
+		gap: 5px;
+		height: 32px;
 		max-width: 100%;
-		padding: 0 8px;
+		padding: 0 10px 0 9px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
+		border-radius: 999px;
+		background: rgba(17, 17, 19, 0.045);
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 		font-weight: 500;
+		letter-spacing: -0.005em;
 		cursor: pointer;
 		box-sizing: border-box;
 		min-width: 0;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mob-settings-chip:hover,
+	.mob-settings-chip::after {
+		content: '';
+		position: absolute;
+		inset: -6px -4px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-settings-chip:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
 	.mob-settings-chip:active {
 		background: var(--ws-hover-canvas);
 		color: var(--ws-ink);
+		transform: scale(0.97);
+	}
+
+	.mob-chip-brand {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: none;
+		color: var(--ws-ink);
+		opacity: 0.9;
+	}
+
+	.mob-chip-model {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--ws-ink);
+		font-weight: 500;
+	}
+
+	.mob-chip-sep {
+		flex: none;
+		color: var(--ws-ink-3);
+	}
+
+	.mob-chip-mode {
+		flex: none;
+		white-space: nowrap;
+		font-size: 12px;
+		color: var(--ws-ink-3);
+	}
+
+	.mob-chip-chev {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		color: var(--ws-ink-3);
+		opacity: 0.78;
 	}
 
 	.mob-sheet-scrim {
@@ -4603,6 +5010,7 @@
 		border: 0;
 		background: var(--ws-modal-scrim, rgba(0, 0, 0, 0.5));
 		cursor: default;
+		animation: mob-scrim-in 180ms ease-out both;
 	}
 
 	.mob-settings-sheet {
@@ -4613,12 +5021,33 @@
 		z-index: 120;
 		display: flex;
 		flex-direction: column;
-		max-height: 82dvh;
-		padding-bottom: calc(14px + env(safe-area-inset-bottom));
-		border-top: 1px solid var(--ws-border-soft);
-		border-radius: 16px 16px 0 0;
+		max-height: 84dvh;
+		overflow: hidden;
+		border-top: 1px solid var(--ws-border-strong);
+		border-radius: 20px 20px 0 0;
 		background: var(--ws-pop-bg);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
+		backdrop-filter: var(--ws-glass-blur);
 		box-shadow: var(--ws-pop-shadow);
+		animation: mob-sheet-in 260ms var(--ws-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)) both;
+	}
+
+	@keyframes mob-scrim-in {
+		from {
+			opacity: 0;
+		}
+		to {
+			opacity: 1;
+		}
+	}
+
+	@keyframes mob-sheet-in {
+		from {
+			transform: translateY(100%);
+		}
+		to {
+			transform: translateY(0);
+		}
 	}
 
 	.mob-sheet-handle {
@@ -4627,182 +5056,278 @@
 		width: 36px;
 		height: 4px;
 		min-height: 4px;
-		margin: 10px auto 2px;
+		margin: 9px auto 5px;
 		border-radius: var(--ws-radius-pill);
-		background: var(--ws-border-hover);
-	}
-
-	.mob-sec-count {
-		font-size: var(--ws-text-xs);
-		font-weight: 400;
-		color: var(--ws-ink-3);
+		background: var(--ws-sheet-handle-bg, var(--ws-border-hover));
 	}
 
 	.mob-sheet-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 2px 10px 6px 16px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		font-size: var(--ws-text-base);
+		padding: 2px 16px 10px;
+		flex: none;
+	}
+
+	.mob-sheet-title {
+		font-size: 15px;
 		font-weight: 600;
-		color: var(--hk-text);
+		letter-spacing: -0.01em;
+		color: var(--ws-ink);
 	}
 
 	.mob-sheet-done {
-		min-height: 44px;
-		padding: 0 12px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-base);
-		font-weight: 600;
-		cursor: pointer;
-	}
-
-	.mob-sheet-body {
-		overflow-y: auto;
-		padding: 6px 14px 24px;
-		display: flex;
-		flex-direction: column;
-		gap: 0;
-	}
-
-	.mob-sheet-sec {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-		padding: 8px 0;
-	}
-	.mob-sheet-sec:first-child {
-		padding-top: 2px;
-	}
-	.mob-sheet-sec + .mob-sheet-sec {
-		border-top: 1px solid var(--ws-border-soft);
-	}
-	.mob-sheet-sec .picker-group-label {
-		padding: 2px 0 4px;
-	}
-
-	.mob-perm-seg {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 2px;
-		padding: 3px;
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-seg-track-bg);
-	}
-
-	.mob-perm-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-height: 38px;
-		height: 38px;
-		padding: 0 8px;
+		height: 30px;
+		padding: 0 4px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 8px;
+		background: transparent;
+		color: var(--ws-accent);
+		font: inherit;
+		font-size: 14px;
+		font-weight: 600;
+		cursor: pointer;
+		transition: opacity var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-sheet-done::after {
+		content: '';
+		position: absolute;
+		inset: -7px -10px;
+	}
+	.mob-sheet-done:active {
+		opacity: 0.65;
+	}
+
+	.mob-sheet-body {
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		padding: 2px 0 8px;
+		display: flex;
+		flex-direction: column;
+	}
+	.mob-sheet-body.ws-scroll-fade-b {
+		-webkit-mask-image: linear-gradient(
+			to bottom,
+			#000 calc(100% - 32px),
+			rgba(0, 0, 0, 0.4) calc(100% - 12px),
+			transparent 100%
+		);
+		mask-image: linear-gradient(
+			to bottom,
+			#000 calc(100% - 32px),
+			rgba(0, 0, 0, 0.4) calc(100% - 12px),
+			transparent 100%
+		);
+	}
+
+	.mob-sheet-footer {
+		flex: none;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px 16px max(14px, env(safe-area-inset-bottom, 0px));
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.mob-ctrl-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		min-height: 34px;
+	}
+
+	.mob-ctrl-label {
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--ws-ink-2);
+		flex: none;
+	}
+
+	.mob-seg-track {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		padding: 2px;
+		border-radius: 8px;
+		background: var(--ws-seg-track-bg);
+		flex: none;
+	}
+
+	.mob-branch-select-wrap {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		max-width: 220px;
+		min-width: 0;
+	}
+	.mob-branch-ico {
+		position: absolute;
+		left: 10px;
+		display: inline-flex;
+		align-items: center;
+		color: var(--ws-ink-3);
+		pointer-events: none;
+	}
+	.mob-branch-chev {
+		position: absolute;
+		right: 9px;
+		display: inline-flex;
+		align-items: center;
+		color: var(--ws-ink-3);
+		pointer-events: none;
+	}
+	.mob-branch-select {
+		appearance: none;
+		-webkit-appearance: none;
+		height: 34px;
+		max-width: 100%;
+		padding: 0 28px 0 28px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: 8px;
+		background: var(--ws-seg-track-bg);
+		color: var(--ws-ink);
+		font-size: 13px;
+		font-weight: 500;
+		line-height: 1;
+		text-overflow: ellipsis;
+		overflow: hidden;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	@media (pointer: coarse) {
+		.mob-branch-select {
+			font-size: 16px;
+			height: 36px;
+		}
+	}
+	.mob-branch-select:focus-visible {
+		outline: none;
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+
+	.mob-seg-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		padding: 0 10px;
+		border: 0;
+		border-radius: 6px;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.mob-perm-btn.is-selected {
+	.mob-seg-btn::after {
+		content: '';
+		position: absolute;
+		inset: -6px -1px;
+	}
+	.mob-seg-btn.is-selected {
 		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		font-weight: 600;
 		box-shadow: var(--ws-seg-shadow);
 	}
 
-	.mob-perm-desc {
-		margin: 4px 0 0;
-		font-size: var(--ws-text-sm);
-		line-height: 16px;
-		color: var(--ws-ink-3);
+	/* Dark theme elevated active pills & whisper-tonal mobile model chip */
+	@media (prefers-color-scheme: dark) {
+		:global(:root:not(.light):not([data-theme='light'])) .mp-agent-tab.is-active {
+			background: rgba(255, 255, 255, 0.09);
+			color: var(--ws-ink);
+			box-shadow:
+				inset 0 1px 0 rgba(255, 255, 255, 0.06),
+				0 1px 2px rgba(0, 0, 0, 0.24);
+		}
+		:global(:root:not(.light):not([data-theme='light'])) .mob-settings-chip {
+			background: rgba(255, 255, 255, 0.045);
+		}
 	}
 
-	.mob-opt-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		width: 100%;
-		min-height: 44px;
-		padding: 8px 10px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-text);
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
+	:global(:root[data-theme='dark']) .mp-agent-tab.is-active,
+	:global(:root.dark) .mp-agent-tab.is-active {
+		background: rgba(255, 255, 255, 0.09);
+		color: var(--ws-ink);
+		box-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.06),
+			0 1px 2px rgba(0, 0, 0, 0.24);
 	}
-	.mob-opt-row.is-selected {
-		background: var(--ws-selected-row-bg);
+	:global(:root[data-theme='dark']) .mob-settings-chip,
+	:global(:root.dark) .mob-settings-chip {
+		background: rgba(255, 255, 255, 0.045);
 	}
 
-	.mob-opt-text {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-		min-width: 0;
-	}
-
-	.mob-opt-title {
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		color: var(--hk-text);
-	}
-
-	.mob-opt-desc {
-		font-size: var(--ws-text-xs);
-		color: var(--hk-text-3);
+	@media (pointer: coarse) {
+		.composer-input,
+		.mp-search-input {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {
+		.composer-wrap {
+			max-width: none;
+			padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+		}
+		.composer-box {
+			border-radius: 18px;
+		}
+		.drop-bar {
+			border-radius: 17px 17px 0 0;
+		}
 		.composer-input {
 			font-size: 16px;
+			padding: 12px 14px 6px;
 		}
 		.composer-bar {
-			padding: 2px 6px 6px;
-			gap: 4px;
+			padding: 4px 8px 8px;
+			gap: 6px;
 		}
 		.bar-left {
-			gap: 2px;
+			gap: 5px;
 		}
 		.bar-right {
 			gap: 6px;
 		}
 		.plus-btn {
+			position: relative;
 			display: inline-flex;
 			align-items: center;
 			justify-content: center;
-			min-width: 34px;
-			min-height: 44px;
-			width: 34px;
-			height: 44px;
+			width: 32px;
+			height: 32px;
+			border-radius: 999px;
+			color: var(--ws-ink-2);
 			box-sizing: border-box;
 		}
-		.slash-btn {
-			width: 34px;
-			min-width: 34px;
-			height: 44px;
-			min-height: 44px;
+		.plus-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px;
+		}
+		.plus-btn:active {
+			transform: scale(0.94);
+			background: var(--ws-hover-canvas);
 		}
 		.pop-head-switch {
 			min-width: 28px;
 			padding: 3px 8px;
-		}
-		.mob-settings-chip {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 5px;
-			gap: 3px;
 		}
 		.send-btn,
 		.stop-btn {
@@ -4810,33 +5335,33 @@
 			display: inline-flex;
 			align-items: center;
 			justify-content: center;
-			min-width: 36px;
-			min-height: 36px;
-			width: 36px;
-			height: 36px;
-			border-radius: var(--ws-radius-sm);
+			width: 32px;
+			height: 32px;
+			min-width: 32px;
+			min-height: 32px;
+			border-radius: 999px;
 			box-sizing: border-box;
 		}
 		.send-btn::after,
 		.stop-btn::after {
 			content: '';
 			position: absolute;
-			inset: -4px;
+			inset: -6px;
 		}
 		.steer-seg {
 			padding: 2px;
 		}
 		.steer-btn {
 			position: relative;
-			min-height: 32px;
-			height: 32px;
+			min-height: 30px;
+			height: 30px;
 			padding: 0 7px;
 			font-size: var(--ws-text-xs);
 		}
 		.steer-btn::after {
 			content: '';
 			position: absolute;
-			inset: -6px 0;
+			inset: -7px 0;
 		}
 		.picker-item,
 		.pop-row {
@@ -4899,6 +5424,24 @@
 			width: 44px;
 			height: 44px;
 			margin: -6px -8px -6px 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.mp-popover,
+		.picker-menu,
+		.mob-sheet-scrim,
+		.mob-settings-sheet {
+			animation: none;
+		}
+		.send-btn:active:not(:disabled),
+		.stop-btn:active,
+		.plus-btn:active,
+		.ctrl-pill:active,
+		.mp-agent-tab:active:not(:disabled),
+		.mob-settings-chip:active,
+		.mp-mob-more-btn:active {
+			transform: none;
 		}
 	}
 </style>

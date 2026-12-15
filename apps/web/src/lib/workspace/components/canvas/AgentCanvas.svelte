@@ -5,12 +5,7 @@
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import * as api from '$lib/workspace/api';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
-	import { computeInlineEditDiff } from '$lib/workspace/diff';
-	import {
-		canonicalizeEditedFileKey,
-		disambiguateFileLabels,
-		formatFileAnchor
-	} from '$lib/workspace/fs';
+	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
 	import {
 		handleMarkdownClick,
@@ -125,11 +120,6 @@
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Rewind failed');
 		}
-	}
-
-	function inspectTurnDiffFromRewind(ordinal: number): void {
-		rewindTarget = null;
-		workspaceStore.openChanges({ turnOrdinal: ordinal });
 	}
 
 	// Image attachment lightbox state
@@ -399,124 +389,9 @@
 		return segments;
 	}
 
-	interface TurnFileChange {
-		filePath: string;
-		basename: string;
-		displayName: string;
-		additions: number;
-		deletions: number;
-		firstStepId?: string;
-	}
-
 	const MAX_RENDER_CACHE = 200;
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain memo cache, never rendered directly
 	const mdRenderCache = new Map<string, string>();
-	const turnFileChangesCache = new WeakMap<
-		Turn,
-		{ stepsLen: number; editedLen: number; worktree: string; changes: TurnFileChange[] }
-	>();
-
-	function buildTurnFileChanges(turn: Turn): TurnFileChange[] {
-		const steps = Array.isArray(turn.steps) ? turn.steps : [];
-		const edited = Array.isArray(turn.edited_files) ? turn.edited_files : [];
-		const worktree = workspaceStore.activeWorktreePath ?? '';
-		const cached = turnFileChangesCache.get(turn);
-		if (
-			cached &&
-			cached.stepsLen === steps.length &&
-			cached.editedLen === edited.length &&
-			cached.worktree === worktree &&
-			!turn.streaming
-		) {
-			return cached.changes;
-		}
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
-		const byKey = new Map<string, TurnFileChange>();
-		const order: string[] = [];
-
-		const ensure = (fp: string): TurnFileChange => {
-			const cleanFp = fp.trim().replace(/\/+$/, '');
-			const key = canonicalizeEditedFileKey(cleanFp, worktree);
-			let matchedKey: string | undefined = byKey.has(key) ? key : undefined;
-
-			// Also collapse absolute vs relative representations of the same file (e.g. /repo/src/a.go vs src/a.go).
-			if (!matchedKey && key) {
-				if (key.startsWith('/')) {
-					for (const existingKey of order) {
-						if (!existingKey.startsWith('/') && key.endsWith(`/${existingKey}`)) {
-							matchedKey = existingKey;
-							break;
-						}
-					}
-				} else {
-					for (const existingKey of order) {
-						if (existingKey.startsWith('/') && existingKey.endsWith(`/${key}`)) {
-							matchedKey = existingKey;
-							break;
-						}
-					}
-				}
-			}
-
-			if (matchedKey) {
-				const existing = byKey.get(matchedKey)!;
-				// Prefer absolute path when available so openFile resolves reliably.
-				if (cleanFp.startsWith('/') && !existing.filePath.startsWith('/')) {
-					existing.filePath = cleanFp;
-				}
-				return existing;
-			}
-
-			const slash = cleanFp.lastIndexOf('/');
-			const basename = slash >= 0 && slash < cleanFp.length - 1 ? cleanFp.slice(slash + 1) : cleanFp;
-			const entry: TurnFileChange = {
-				filePath: cleanFp,
-				basename,
-				displayName: basename,
-				additions: 0,
-				deletions: 0
-			};
-			byKey.set(key, entry);
-			order.push(key);
-			return entry;
-		};
-
-		for (const s of steps) {
-			if ((s.kind === 'edit' || s.kind === 'write') && s.file_path) {
-				const entry = ensure(s.file_path);
-				if (!entry.firstStepId) {
-					entry.firstStepId = s.id;
-				}
-				if (s.old_string || s.new_string) {
-					const d = computeInlineEditDiff(s.old_string ?? '', s.new_string ?? '', {
-						context: 0,
-						filePath: s.file_path
-					});
-					entry.additions += d.additions;
-					entry.deletions += d.deletions;
-				}
-			}
-		}
-
-		for (const fp of edited) {
-			if (fp && fp.trim()) ensure(fp);
-		}
-
-		const changes = order.map((k) => byKey.get(k)!);
-		const labels = disambiguateFileLabels(changes.map((c) => c.filePath));
-		for (let i = 0; i < changes.length; i += 1) {
-			changes[i].displayName = labels[i] || changes[i].basename;
-		}
-		if (!turn.streaming) {
-			turnFileChangesCache.set(turn, {
-				stepsLen: steps.length,
-				editedLen: edited.length,
-				worktree,
-				changes
-			});
-		}
-		return changes;
-	}
 
 	function handleScroll(): void {
 		if (!scrollEl || syncingScroll) return;
@@ -1051,15 +926,6 @@
 			}
 		};
 	}
-
-	function copyFilePath(e: MouseEvent, filePath: string): void {
-		e.stopPropagation();
-		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(filePath).then(() => {
-				toast(`Copied ${filePath}`);
-			});
-		}
-	}
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
@@ -1428,7 +1294,6 @@
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
 					)}
 					{@const turnSegments = buildTurnSegments(turn)}
-					{@const turnFileChanges = isTurnActive ? [] : buildTurnFileChanges(turn)}
 					{@const showReply = hasRealAssistantReply(turn)}
 					{@const turnPausedForApproval = Boolean(
 						turn.approval?.status === 'pending' ||
@@ -1577,7 +1442,7 @@
 															download={att.name}
 															onclick={(e) => handleFileAttachmentClick(e, att)}
 														>
-															<Icons name="file" size={13} />
+															<Icons name="file" size={12} />
 															<span class="ws-mono user-att-fname">{att.name}</span>
 															{#if sizeText}
 																<span class="user-att-fsize ws-tabular">{sizeText}</span>
@@ -1591,7 +1456,7 @@
 															title={`Open ${att.path}`}
 															onclick={() => workspaceStore.openFile(att.path!)}
 														>
-															<Icons name="file" size={13} />
+															<Icons name="file" size={12} />
 															<span class="ws-mono user-att-fname">{att.name}</span>
 															{#if sizeText}
 																<span class="user-att-fsize ws-tabular">{sizeText}</span>
@@ -1599,7 +1464,7 @@
 														</button>
 													{:else}
 														<span class="user-att-file">
-															<Icons name="file" size={13} />
+															<Icons name="file" size={12} />
 															<span class="ws-mono user-att-fname">{att.name}</span>
 															{#if sizeText}
 																<span class="user-att-fsize ws-tabular">{sizeText}</span>
@@ -1712,48 +1577,6 @@
 							</div>
 						{/if}
 
-						{#if turnFileChanges.length > 0 && !isTurnActive}
-							<div class="edited-bar" role="region" aria-label="Modified files">
-								<span class="edited-label ws-tabular">
-									{turnFileChanges.length}
-									{turnFileChanges.length === 1 ? 'file' : 'files'} changed
-								</span>
-								<div class="edited-chips">
-									{#each turnFileChanges as ch (ch.filePath)}
-										<span class="edited-chip-group">
-											<button
-												type="button"
-												class="edited-chip ws-interactive"
-												title={`Open ${ch.filePath} in viewer`}
-												onclick={() => workspaceStore.openFile(ch.filePath)}
-											>
-												<span class="edited-chip-name ws-mono">{ch.displayName}</span>
-												{#if ch.additions > 0 || ch.deletions > 0}
-													<span class="edited-chip-delta ws-mono ws-tabular">
-														{#if ch.additions > 0}
-															<span class="delta-add">+{ch.additions}</span>
-														{/if}
-														{#if ch.deletions > 0}
-															<span class="delta-del">-{ch.deletions}</span>
-														{/if}
-													</span>
-												{/if}
-											</button>
-											<button
-												type="button"
-												class="edited-chip-copy ws-interactive"
-												title={`Copy path ${ch.filePath}`}
-												aria-label={`Copy path ${ch.filePath}`}
-												onclick={(e) => copyFilePath(e, ch.filePath)}
-											>
-												<Icons name="copy" size={11} />
-											</button>
-										</span>
-									{/each}
-								</div>
-							</div>
-						{/if}
-
 						{#if !isTurnActive && showReply}
 							<footer class="turn-foot">
 								{#if showReply}
@@ -1763,7 +1586,7 @@
 										title="Copy response"
 										onclick={() => copyTurnResponse(turn)}
 									>
-										<Icons name={copiedTurnId === turn.id ? 'check' : 'copy'} size={13} />
+										<Icons name={copiedTurnId === turn.id ? 'check' : 'copy'} size={12} />
 										<span>{copiedTurnId === turn.id ? 'Copied' : 'Copy'}</span>
 									</button>
 								{/if}
@@ -1775,7 +1598,7 @@
 										disabled={forkingTurnId !== null}
 										onclick={() => void branchTurn(turn, turnIdx)}
 									>
-										<Icons name="fork" size={13} />
+										<Icons name="fork" size={12} />
 										<span>{forkingTurnId === turn.id ? 'Branching…' : 'Branch'}</span>
 									</button>
 								{/if}
@@ -1791,7 +1614,7 @@
 												infoTurnId = infoTurnId === turn.id ? null : turn.id;
 											}}
 										>
-											<Icons name="info" size={13} />
+											<Icons name="info" size={12} />
 										</button>
 										{#if infoTurnId === turn.id}
 											<div class="turn-info-pop" role="dialog" aria-label="Turn details">
@@ -2114,7 +1937,6 @@
 	busy={workspaceStore.rewinding}
 	onCancel={closeRewindDialog}
 	onConfirm={(revertFiles) => void confirmRewind(revertFiles)}
-	onInspectDiff={inspectTurnDiffFromRewind}
 />
 
 <style>
@@ -2134,6 +1956,7 @@
 		flex: 1;
 		min-height: 0;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		display: flex;
 		flex-direction: column;
 		padding: 24px 20px;
@@ -2202,10 +2025,6 @@
 		cursor: pointer;
 	}
 
-	.unavailable-btn:hover:not(:disabled) {
-		opacity: 0.9;
-	}
-
 	.unavailable-btn:disabled {
 		opacity: 0.6;
 		cursor: progress;
@@ -2254,11 +2073,6 @@
 		line-height: 1.35;
 		text-align: left;
 		cursor: pointer;
-	}
-	.starter-card:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
-		background: var(--ws-hover-canvas);
 	}
 
 	.starter-label {
@@ -2315,17 +2129,13 @@
 		.starter-card:last-child {
 			border-bottom: 1px solid var(--ws-border-soft);
 		}
-		.starter-card:hover {
-			border-color: var(--ws-border-soft);
-			background: var(--ws-hover-canvas);
-		}
 		.start-center > .rest-banner {
 			order: 3;
-			margin: 0 10px 6px;
+			margin: 0 16px 6px;
 		}
 		.start-composer {
 			order: 4;
-			padding: 6px 10px 10px;
+			padding: 6px 16px max(10px, env(safe-area-inset-bottom, 0px));
 			background: var(--ws-canvas-bg);
 		}
 	}
@@ -2385,10 +2195,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.find-btn:hover:not(:disabled) {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
-	}
 	.find-btn:disabled {
 		opacity: 0.35;
 		cursor: default;
@@ -2437,10 +2243,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.sticky-trigger-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
 
 	/* ---------- Timeline ---------- */
 
@@ -2458,8 +2260,8 @@
 		top: 0;
 		left: 0;
 		right: 0;
-		height: 10px;
-		background: linear-gradient(to bottom, var(--ws-canvas-bg), transparent);
+		height: 12px;
+		background: linear-gradient(to bottom, var(--ws-canvas-bg) 18%, transparent);
 		pointer-events: none;
 		z-index: 12;
 	}
@@ -2469,6 +2271,7 @@
 		min-height: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
+		overscroll-behavior: contain;
 		scroll-padding-bottom: 48px;
 	}
 
@@ -2485,12 +2288,16 @@
 	}
 
 	@media (max-width: 767.98px) {
+		.timeline-top-fade {
+			height: 18px;
+			background: linear-gradient(to bottom, var(--ws-canvas-bg) 28%, transparent);
+		}
 		.timeline-scroll {
-			scroll-padding-top: 12px;
+			scroll-padding-top: 16px;
 			scroll-padding-bottom: 56px;
 		}
 		.timeline-inner {
-			padding: 12px 14px 56px;
+			padding: 16px 16px 56px;
 			gap: 20px;
 		}
 		.timeline-inner.has-rest-banner {
@@ -2629,10 +2436,6 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.prompt-toggle:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
 
 	.user-att-strip {
 		display: flex;
@@ -2653,9 +2456,6 @@
 		background: var(--ws-canvas-bg);
 		overflow: hidden;
 		cursor: zoom-in;
-	}
-	.user-att-img-btn:hover {
-		border-color: var(--ws-border-hover);
 	}
 	.user-att-img-btn.is-single-img {
 		width: auto;
@@ -2691,9 +2491,6 @@
 		color: var(--ws-ink);
 		text-decoration: none;
 		font-size: var(--ws-text-sm);
-	}
-	a.user-att-file:hover {
-		border-color: var(--ws-border-hover);
 	}
 
 	.user-att-fname {
@@ -2735,18 +2532,12 @@
 			background var(--ws-dur-hover) var(--ws-ease),
 			color var(--ws-dur-hover) var(--ws-ease);
 	}
-	.user-turn:hover .prompt-edit-btn,
 	.user-turn:focus-within .prompt-edit-btn {
 		opacity: 1;
-	}
-	.prompt-edit-btn:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 	.prompt-edit-btn:disabled {
 		cursor: not-allowed;
 	}
-	.user-turn:hover .prompt-edit-btn:disabled,
 	.user-turn:focus-within .prompt-edit-btn:disabled {
 		opacity: 0.45;
 	}
@@ -2812,10 +2603,6 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.edit-att-rm:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.user-edit-ta {
 		width: 100%;
@@ -2876,17 +2663,16 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 	}
-	.edit-btn--ghost:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 	.edit-btn--primary {
 		border: 1px solid transparent;
 		background: var(--hk-invert-bg);
 		color: var(--hk-invert-text);
 	}
-	.edit-btn--primary:hover:not(:disabled) {
-		opacity: 0.9;
+	.edit-btn--primary:disabled {
+		opacity: 1;
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, var(--ws-btn-disabled-border));
 	}
 	.edit-kbd-inv {
 		border: 0;
@@ -2946,17 +2732,10 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 	}
-	.plan-btn--ghost:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 	.plan-btn--primary {
 		border: 1px solid transparent;
 		background: var(--hk-invert-bg);
 		color: var(--hk-invert-text);
-	}
-	.plan-btn--primary:hover:not(:disabled) {
-		opacity: 0.9;
 	}
 
 	.stream-wait {
@@ -3015,9 +2794,6 @@
 		text-underline-offset: 3px;
 		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
 	}
-	.ws-md :global(.ws-md-link:hover) {
-		text-decoration-color: currentColor;
-	}
 	.ws-md :global(.ws-md-file-link) {
 		display: inline;
 		padding: 0;
@@ -3032,15 +2808,13 @@
 		-webkit-box-decoration-break: clone;
 		box-decoration-break: clone;
 	}
-	.ws-md :global(.ws-md-file-link:hover) {
-		text-decoration-color: currentColor;
-	}
 	.ws-md :global(.ws-md-file-link .ws-inline-code) {
 		background: transparent;
+		border: 0;
 		padding: 0;
 		color: inherit;
-		font-family: inherit;
-		font-size: inherit;
+		font-family: var(--hk-font-mono);
+		font-size: 0.875em;
 	}
 	.ws-md :global(.ws-code-block) {
 		position: relative;
@@ -3075,27 +2849,10 @@
 	.ws-md {
 		font-size: var(--ws-chat-font-size, var(--ws-text-base));
 	}
-	.edited-chip-group {
-		display: inline-flex;
-		align-items: center;
-		border-radius: var(--ws-radius-sm);
-	}
-	.edited-chip-copy {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 22px;
-		height: 22px;
-		margin-left: 2px;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-3);
-		cursor: pointer;
-	}
-	.edited-chip-copy:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.ws-md :global(.ws-code-copy:hover) {
+			background: rgb(255 255 255 / 0.06);
+		}
 	}
 	.ws-md :global(.ws-code-lang) {
 		font-family: var(--hk-font-mono);
@@ -3114,9 +2871,6 @@
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.ws-md :global(.ws-code-copy:hover) {
-		background: rgb(255 255 255 / 0.06);
 	}
 	.ws-md :global(.ws-code-copy[data-copied='true']) {
 		color: #f4f4f5;
@@ -3149,122 +2903,59 @@
 		border-bottom: 0;
 	}
 
-	/* Turn-level modified files bar (interactive — jumps directly to inline diff) */
-	.edited-bar {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px;
-		padding: 6px 10px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-elevated-bg);
-	}
-
-	.edited-label {
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-3);
-		flex: none;
-	}
-
-	.edited-chips {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 6px;
-		min-width: 0;
-	}
-
-	.edited-chip {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		height: 24px;
-		padding: 0 8px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		cursor: pointer;
-		max-width: 100%;
-	}
-	.edited-chip:hover {
-		border-color: var(--ws-border-strong);
-		background: var(--ws-hover-canvas);
-	}
-	.edited-chip-name {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.edited-chip-delta {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		flex: none;
-	}
-	.edited-chip-delta .delta-add {
-		color: var(--ws-diff-add-ink);
-	}
-	.edited-chip-delta .delta-del {
-		color: var(--ws-diff-del-ink);
-	}
-
 	/* Calm Turn Footer (no permanent token/model telemetry wall) */
 	.turn-foot {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		padding-top: 2px;
+		gap: 2px;
+		margin-top: -2px;
+		margin-left: -6px;
+		padding-top: 0;
 	}
 
 	.turn-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
-		height: 28px;
-		padding: 0 8px;
+		gap: 4px;
+		height: 26px;
+		padding: 0 7px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-3);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.turn-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 
 	.turn-info-wrap {
 		position: relative;
 		display: inline-flex;
+		margin-left: auto;
 	}
 
 	.turn-icon-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
-		height: 28px;
+		width: 26px;
+		height: 26px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.turn-icon-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.turn-info-pop {
 		position: absolute;
 		top: calc(100% + 6px);
-		left: 0;
+		right: 0;
+		left: auto;
+		transform-origin: top right;
 		min-width: 220px;
 		padding: 8px 10px;
 		border: 1px solid var(--ws-border-soft);
@@ -3304,7 +2995,7 @@
 
 	@media (max-width: 767.98px) {
 		.dock-outer {
-			padding: 6px 10px 10px;
+			padding: 6px 16px max(10px, env(safe-area-inset-bottom, 0px));
 		}
 		.dock-fade {
 			height: 16px;
@@ -3345,10 +3036,6 @@
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
-	}
-	.jump-pill:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
 	}
 
 	.dock-inner {
@@ -3421,19 +3108,11 @@
 		background: var(--ws-approval-secondary-bg);
 		color: var(--ws-approval-secondary-ink);
 	}
-	.dock-btn--secondary:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-approval-secondary-bg-hover);
-		color: var(--ws-ink);
-	}
 	.dock-btn--primary {
 		border: 1px solid var(--ws-approval-primary-border);
 		background: var(--ws-approval-primary-bg);
 		color: var(--ws-approval-primary-ink);
 		box-shadow: var(--ws-approval-primary-shadow);
-	}
-	.dock-btn--primary:hover:not(:disabled) {
-		background: var(--ws-approval-primary-bg-hover);
 	}
 
 	.dock-kbd-inv {
@@ -3500,9 +3179,6 @@
 		text-overflow: ellipsis;
 		cursor: pointer;
 	}
-	.queue-text:hover {
-		color: var(--ws-ink);
-	}
 
 	.queue-actions {
 		display: inline-flex;
@@ -3526,10 +3202,6 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.queue-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 	.queue-btn-ico {
 		display: none;
 		align-items: center;
@@ -3550,10 +3222,6 @@
 		background: transparent;
 		color: var(--hk-text-3);
 		cursor: pointer;
-	}
-	.queue-icon-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
 	}
 
 	/* Frozen / Paused banner */
@@ -3713,19 +3381,11 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.rest-wake:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-	}
 	.rest-wake--primary {
 		border-color: transparent;
 		background: var(--hk-invert-bg);
 		box-shadow: none;
 		color: var(--hk-invert-text);
-	}
-	.rest-wake--primary:hover:not(:disabled) {
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
-		opacity: 0.9;
 	}
 	.rest-wake:disabled {
 		opacity: 0.6;
@@ -3767,15 +3427,24 @@
 			display: inline-flex;
 			align-items: center;
 			justify-content: center;
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
+			height: 28px;
 		}
 		.turn-btn {
-			padding: 0 12px;
+			padding: 0 8px;
+			font-size: var(--ws-text-xs);
+		}
+		.turn-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px -4px;
 		}
 		.turn-icon-btn {
-			width: 44px;
+			width: 28px;
+		}
+		.turn-icon-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px;
 		}
 		.prompt-toggle {
 			min-height: 44px;
@@ -3940,14 +3609,112 @@
 		}
 	}
 
-	@media (max-width: 639.98px) {
-		.edited-chip {
-			min-height: 40px;
-			height: auto;
-			padding: 6px 10px;
+	@media (hover: hover) and (pointer: fine) {
+		.unavailable-btn:hover:not(:disabled) {
+			opacity: 0.9;
 		}
-		.edited-chip-copy {
-			display: none;
+		.starter-card:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+			background: var(--ws-hover-canvas);
+		}
+		.find-btn:hover:not(:disabled) {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+		.sticky-trigger-btn:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+		.prompt-toggle:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+		.user-att-img-btn:hover {
+			border-color: var(--ws-border-hover);
+		}
+		a.user-att-file:hover {
+			border-color: var(--ws-border-hover);
+		}
+		.user-turn:hover .prompt-edit-btn {
+			opacity: 1;
+		}
+		.prompt-edit-btn:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.user-turn:hover .prompt-edit-btn:disabled {
+			opacity: 0.45;
+		}
+		.edit-att-rm:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.edit-btn--ghost:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.edit-btn--primary:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+		.plan-btn--ghost:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.plan-btn--primary:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+		.ws-md :global(.ws-md-link:hover) {
+			text-decoration-color: currentColor;
+		}
+		.ws-md :global(.ws-md-file-link:hover) {
+			text-decoration-color: currentColor;
+		}
+		.turn-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.turn-icon-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.jump-pill:hover {
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+		.dock-btn--secondary:hover:not(:disabled) {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-approval-secondary-bg-hover);
+			color: var(--ws-ink);
+		}
+		.dock-btn--primary:hover:not(:disabled) {
+			background: var(--ws-approval-primary-bg-hover);
+		}
+		.queue-text:hover {
+			color: var(--ws-ink);
+		}
+		.queue-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.queue-icon-btn:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+		.rest-wake:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
+		.rest-wake--primary:hover:not(:disabled) {
+			background: var(--hk-invert-bg);
+			color: var(--hk-invert-text);
+			opacity: 0.9;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.find-input,
+		.user-edit-ta {
+			font-size: 16px;
 		}
 	}
 </style>

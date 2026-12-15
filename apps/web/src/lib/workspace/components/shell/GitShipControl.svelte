@@ -14,7 +14,7 @@
 	import type { GitShipAction, GitShipResponse } from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
 
-	let { compact = false }: { compact?: boolean } = $props();
+	let { compact = false, iconOnly = false }: { compact?: boolean; iconOnly?: boolean } = $props();
 
 	let rootEl = $state<HTMLDivElement | null>(null);
 	let menuOpen = $state(false);
@@ -257,8 +257,12 @@
 				aria-label={`Inspect ${changes.fileCount} changed files`}
 				onclick={() => workspaceStore.openChanges()}
 			>
-				<span class="gsc-add">+{changes.additions}</span>
-				<span class="gsc-del">-{changes.deletions}</span>
+				{#if changes.additions > 0 || changes.deletions === 0}
+					<span class="gsc-add" class:is-zero={changes.additions === 0}>+{changes.additions}</span>
+				{/if}
+				{#if changes.deletions > 0}
+					<span class="gsc-del">-{changes.deletions}</span>
+				{/if}
 			</button>
 		{/if}
 
@@ -307,12 +311,16 @@
 				<button
 					type="button"
 					class="gsc-primary ws-interactive"
+					class:is-icon-only={iconOnly}
 					disabled={cta.disabled}
 					title={cta.disabledReason ?? cta.label}
+					aria-label={cta.label}
 					onclick={() => triggerAction(cta.action, cta.opensCommitDialog)}
 				>
 					<Icons name="git-branch" size={12} />
-					<span>{compact ? cta.shortLabel : cta.label}</span>
+					{#if !iconOnly}
+						<span>{compact ? cta.shortLabel : cta.label}</span>
+					{/if}
 				</button>
 				<button
 					type="button"
@@ -445,7 +453,12 @@
 							<span class="gsc-file-st ws-mono">{f.status}</span>
 							<span class="gsc-file-path ws-mono" title={f.path}>{f.path}</span>
 							<span class="gsc-file-num ws-tabular">
-								+{f.additions} -{f.deletions}
+								{#if f.additions > 0 || f.deletions === 0}
+									<span class="gsc-add" class:is-zero={f.additions === 0}>+{f.additions}</span>
+								{/if}
+								{#if f.deletions > 0}
+									<span class="gsc-del">-{f.deletions}</span>
+								{/if}
 							</span>
 						</label>
 					{/each}
@@ -604,6 +617,7 @@
 
 	.gsc-diff-pill {
 		height: 28px;
+		box-sizing: border-box;
 		padding: 0 8px;
 		border-radius: var(--ws-radius-sm);
 		border: 1px solid var(--ws-border-soft);
@@ -616,24 +630,39 @@
 		cursor: pointer;
 	}
 
-	.gsc-diff-pill:hover,
 	.gsc-diff-pill.is-active {
-		border-color: var(--ws-border-strong);
-		background: var(--ws-elevated-bg);
+		border-color: var(--ws-diff-pill-active-border);
+		background: var(--ws-diff-pill-active-bg);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-diff-pill:hover {
+			border-color: var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
+		}
+		.gsc-diff-pill.is-active:hover {
+			border-color: var(--ws-diff-pill-active-border);
+			background: var(--ws-diff-pill-active-bg);
+		}
 	}
 
 	.gsc-add {
-		color: var(--ws-ink);
+		color: var(--ws-diff-add-ink);
+	}
+
+	.gsc-add.is-zero {
+		color: var(--ws-ink-3);
 	}
 
 	.gsc-del {
-		color: var(--hk-err);
+		color: var(--ws-diff-del-ink);
 	}
 
 	.gsc-split {
 		display: inline-flex;
 		align-items: stretch;
 		height: 28px;
+		box-sizing: border-box;
 		border-radius: var(--ws-radius-sm);
 		border: 1px solid var(--ws-border-strong);
 		background: var(--ws-elevated-bg);
@@ -654,8 +683,14 @@
 		white-space: nowrap;
 	}
 
-	.gsc-primary:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+	.gsc-primary.is-icon-only {
+		padding: 0 7px;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-primary:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
 	}
 
 	.gsc-primary:disabled {
@@ -675,14 +710,17 @@
 		cursor: pointer;
 	}
 
-	.gsc-chev:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-chev:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.gsc-status-pill,
 	.gsc-success-pill {
 		height: 28px;
+		box-sizing: border-box;
 		padding: 0 10px;
 		border-radius: var(--ws-radius-sm);
 		border: 1px solid var(--ws-border-strong);
@@ -735,8 +773,10 @@
 		text-align: left;
 	}
 
-	.gsc-menu-item:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-menu-item:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
 	}
 
 	.gsc-menu-item:disabled {
@@ -806,9 +846,11 @@
 		cursor: pointer;
 	}
 
-	.gsc-close:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-close:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.gsc-branch-row {
@@ -873,6 +915,7 @@
 	.gsc-files-list {
 		max-height: 170px;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		display: flex;
 		flex-direction: column;
 	}
@@ -909,7 +952,11 @@
 	}
 
 	.gsc-file-num {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
 		font-size: var(--ws-text-xs);
+		font-weight: 600;
 		color: var(--ws-ink-3);
 		flex-shrink: 0;
 	}
@@ -995,8 +1042,24 @@
 		border: 1px solid transparent;
 		color: var(--ws-invert-ink);
 	}
-	.gsc-btn--primary:hover:not(:disabled) {
-		opacity: 0.9;
+	.gsc-btn--primary:disabled {
+		background: var(--ws-primary-disabled-bg);
+		color: var(--ws-primary-disabled-ink);
+		border-color: var(--ws-primary-disabled-border, transparent);
+		opacity: 1;
+		cursor: not-allowed;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.gsc-btn--primary:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.gsc-input {
+			font-size: 16px;
+			height: 40px;
+		}
 	}
 
 	@media (max-width: 767.98px) {

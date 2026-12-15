@@ -3,9 +3,11 @@
 	import * as api from '$lib/workspace/api';
 	import {
 		computeFileHunks,
+		formatDiffDirPrefix,
 		parseMultiFileUnifiedDiff,
 		parseUnifiedDiff,
 		renderDiffLineHtml,
+		splitDiffPath,
 		toSplitRows,
 		type ComputedDiff,
 		type DiffHunk,
@@ -58,12 +60,20 @@
 	const effectiveViewMode = $derived<'unified' | 'split'>(canSplit ? viewMode : 'unified');
 
 	let wrapOverride = $state<boolean | null>(null);
+	let treeOpenOverride = $state<boolean | null>(null);
+	let mobilePicker = $state<'branch' | 'scope' | null>(null);
+	const treeOpen = $derived(treeOpenOverride !== null ? treeOpenOverride : !isMobile);
+	const desktopTreeWidth = $derived(containerWidth >= 680 ? 244 : 232);
+	const effectiveCodeWidth = $derived(
+		containerWidth > 0 ? containerWidth - (treeOpen && containerWidth >= 600 ? desktopTreeWidth : 0) : 0
+	);
 	const wrapLines = $derived(
-		wrapOverride !== null ? wrapOverride : containerWidth > 0 ? containerWidth < 620 : isMobile
+		wrapOverride !== null
+			? wrapOverride
+			: isMobile || (effectiveCodeWidth > 0 ? effectiveCodeWidth < 520 : false)
 	);
 
-	let treeOpen = $state<boolean>(true);
-	let untrackedExpanded = $state<boolean>(false);
+	let untrackedExpandedOverride = $state<boolean | null>(null);
 	let collapsedDirs = $state<Record<string, boolean>>({});
 	let selectedStaged = $state<boolean>(false);
 
@@ -177,13 +187,18 @@
 		return () => ac.abort();
 	});
 
+	function selectDiffScope(ordinal: number | null): void {
+		workspaceStore.selectedCheckpointOrdinal = ordinal;
+		mobilePicker = null;
+	}
+
 	function onDiffScopeChange(e: Event): void {
 		const val = (e.currentTarget as HTMLSelectElement).value;
 		if (!val || val === 'uncommitted') {
-			workspaceStore.selectedCheckpointOrdinal = null;
+			selectDiffScope(null);
 		} else {
 			const parsed = Number(val);
-			workspaceStore.selectedCheckpointOrdinal = Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+			selectDiffScope(Number.isFinite(parsed) && parsed >= 1 ? parsed : null);
 		}
 	}
 
@@ -192,11 +207,36 @@
 	const worktrees = $derived(gitState?.worktrees ?? []);
 	const activeWorktree = $derived(gitState?.active_worktree ?? '');
 	const allFiles = $derived(gitState?.files ?? []);
+	const activeBranchLabel = $derived.by(() => {
+		const wt = worktrees.find((w) => w.path === activeWorktree) ?? worktrees[0];
+		return wt?.branch || wt?.name || 'main';
+	});
+	const activeScopeLabel = $derived(
+		selectedOrdinal === null ? 'Uncommitted' : `Turn ${selectedOrdinal}`
+	);
 
 	const stagedFiles = $derived(allFiles.filter((f) => f.staged));
 	const changedFiles = $derived(allFiles.filter((f) => !f.staged && f.status !== 'U'));
 	const untrackedFiles = $derived(allFiles.filter((f) => !f.staged && f.status === 'U'));
 	const trackedCount = $derived(stagedFiles.length + changedFiles.length);
+	const untrackedExpanded = $derived(
+		untrackedExpandedOverride !== null
+			? untrackedExpandedOverride
+			: trackedCount === 0 && untrackedFiles.length > 0
+	);
+
+	$effect(() => {
+		void machine;
+		void activeWorktree;
+		untrackedExpandedOverride = null;
+		mobilePicker = null;
+	});
+
+	$effect(() => {
+		if (!isMobile && mobilePicker !== null) {
+			mobilePicker = null;
+		}
+	});
 
 	const branchSyncTooltip = $derived.by(() => {
 		if (!gitState) return '';
@@ -215,6 +255,19 @@
 			if (anyMatch) return anyMatch;
 		}
 		return changedFiles[0] ?? stagedFiles[0] ?? untrackedFiles[0];
+	});
+
+	const orderedFiles = $derived<GitFileChange[]>([
+		...stagedFiles,
+		...changedFiles,
+		...untrackedFiles
+	]);
+
+	const selectedFileIndex = $derived.by(() => {
+		if (!selectedFile) return -1;
+		return orderedFiles.findIndex(
+			(f) => f.path === selectedFile.path && f.staged === selectedFile.staged
+		);
 	});
 
 	const stagedTree = $derived(buildFileTree(stagedFiles, 'staged'));
@@ -236,6 +289,25 @@
 		}
 		return { hunks: [], additions: 0, deletions: 0 };
 	});
+
+	const hasOldLines = $derived(
+		computedDiff.hunks.some((h) =>
+			h.lines.some((l) => l.oldLine !== null && l.oldLine !== undefined)
+		)
+	);
+	const hasNewLines = $derived(
+		computedDiff.hunks.some((h) =>
+			h.lines.some((l) => l.newLine !== null && l.newLine !== undefined)
+		)
+	);
+	const singleGutter = $derived(isMobile || !hasOldLines || !hasNewLines);
+	const maxDirChars = $derived(
+		isMobile
+			? 20
+			: effectiveCodeWidth > 0
+				? Math.max(18, Math.floor((effectiveCodeWidth - 240) / 7.5))
+				: 48
+	);
 
 	function buildFileTree(files: GitFileChange[], prefix: string): TreeNode[] {
 		interface MutableDir {
@@ -330,6 +402,14 @@
 		return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
 	}
 
+	function splitFileStemExt(name: string): { stem: string; ext: string } {
+		const dot = name.lastIndexOf('.');
+		if (dot <= 0 || dot === name.length - 1 || name.length - dot > 8) {
+			return { stem: name, ext: '' };
+		}
+		return { stem: name.slice(0, dot), ext: name.slice(dot) };
+	}
+
 	function toggleDir(key: string): void {
 		collapsedDirs = {
 			...collapsedDirs,
@@ -342,14 +422,22 @@
 		workspaceStore.selectedDiffPath = file.path;
 		confirmDiscardKey = null;
 		commentTarget = null;
+		if (isMobile) {
+			treeOpenOverride = false;
+		}
+	}
+
+	async function selectWorktreePath(path: string): Promise<void> {
+		confirmDiscardKey = null;
+		commentTarget = null;
+		mobilePicker = null;
+		await workspaceStore.refreshGit(path);
+		refreshNonce += 1;
 	}
 
 	async function onWorktreeChange(e: Event): Promise<void> {
 		const target = e.currentTarget as HTMLSelectElement;
-		confirmDiscardKey = null;
-		commentTarget = null;
-		await workspaceStore.refreshGit(target.value);
-		refreshNonce += 1;
+		await selectWorktreePath(target.value);
 	}
 
 	async function refreshAll(): Promise<void> {
@@ -620,7 +708,7 @@
 				<button
 					type="button"
 					class="ws-tree-dir ws-interactive"
-					style:padding-left={`${10 + depth * 12}px`}
+					style:padding-left={`${10 + depth * 10}px`}
 					onclick={() => toggleDir(node.key)}
 					aria-expanded={!isCollapsed}
 					title={node.key.split(':').slice(1).join(':')}
@@ -650,9 +738,10 @@
 		{:else}
 			{@const f = node.file}
 			{@const key = node.key}
+			{@const nameParts = splitFileStemExt(node.name)}
 			{@const isActive = selectedFile?.path === f.path && selectedFile?.staged === f.staged}
 			<div class="ws-tree-file-wrap" class:is-active={isActive}>
-				<div class="ws-tree-file-row" style:padding-left={`${10 + depth * 12}px`}>
+				<div class="ws-tree-file-row" style:padding-left={`${10 + depth * 10}px`}>
 					<button
 						type="button"
 						class="ws-tree-file-btn"
@@ -662,7 +751,9 @@
 						<span class="ws-git-status ws-git-status--{f.status.toLowerCase()} ws-mono">
 							{f.status}
 						</span>
-						<span class="ws-tree-file-name ws-mono">{node.name}</span>
+						<span class="ws-tree-file-name ws-mono">
+							<span class="ws-tree-file-stem">{nameParts.stem}</span>{#if nameParts.ext}<span class="ws-tree-file-ext">{nameParts.ext}</span>{/if}
+						</span>
 						{#if f.additions > 0 || f.deletions > 0}
 							<span class="ws-tree-file-stats ws-mono">
 								{#if f.additions > 0}<span class="ws-stat-add">+{f.additions}</span>{/if}
@@ -818,80 +909,205 @@
 <section class="ws-diff-root" aria-label="Changes" bind:this={rootEl}>
 	<header class="ws-diff-toolbar">
 		<div class="ws-diff-toolbar-left">
-			<button
-				type="button"
-				class="ws-tool-icon ws-interactive"
-				class:is-active={treeOpen}
-				onclick={() => (treeOpen = !treeOpen)}
-				title={treeOpen ? 'Hide file list' : 'Show file list'}
-				aria-label={treeOpen ? 'Hide file list' : 'Show file list'}
-			>
-				<svg
-					viewBox="0 0 16 16"
-					width="14"
-					height="14"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.4"
-					stroke-linecap="round"
+			{#if isMobile && selectedOrdinal === null && allFiles.length > 0}
+				<button
+					type="button"
+					class="ws-files-trigger ws-interactive"
+					class:is-active={treeOpen}
+					onclick={() => (treeOpenOverride = !treeOpen)}
+					aria-expanded={treeOpen}
+					title={treeOpen ? 'Hide file list' : `Browse ${allFiles.length} changed files`}
+					aria-label={treeOpen ? 'Hide file list' : `Files, ${allFiles.length} changed`}
 				>
-					<rect x="2" y="2.5" width="12" height="11" rx="1.5" />
-					<path d="M6 2.5v11" />
-				</svg>
-			</button>
+					<svg
+						viewBox="0 0 16 16"
+						width="13"
+						height="13"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.4"
+						stroke-linecap="round"
+						aria-hidden="true"
+					>
+						<rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+						<path d="M6 2.5v11" />
+					</svg>
+					<span class="ws-files-trigger-label">Files</span>
+					<span class="ws-files-trigger-count ws-tabular">
+						{selectedFileIndex >= 0 && allFiles.length > 1
+							? `${selectedFileIndex + 1}/${allFiles.length}`
+							: allFiles.length}
+					</span>
+				</button>
+			{:else if !isMobile || selectedOrdinal === null}
+				<button
+					type="button"
+					class="ws-tool-icon ws-interactive"
+					class:is-active={treeOpen}
+					onclick={() => (treeOpenOverride = !treeOpen)}
+					title={treeOpen ? 'Hide file list' : 'Show file list'}
+					aria-label={treeOpen ? 'Hide file list' : 'Show file list'}
+				>
+					<svg
+						viewBox="0 0 16 16"
+						width="14"
+						height="14"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.4"
+						stroke-linecap="round"
+						aria-hidden="true"
+					>
+						<rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+						<path d="M6 2.5v11" />
+					</svg>
+				</button>
+			{/if}
 
 			{#if worktrees.length > 0}
-				<select
-					class="ws-wt-select ws-mono"
-					value={activeWorktree}
-					onchange={onWorktreeChange}
-					title={branchSyncTooltip || 'Switch branch'}
-					aria-label="Branch"
-				>
-					{#each worktrees as wt (wt.path)}
-						<option value={wt.path}>
-							{wt.branch || wt.name}
-						</option>
-					{/each}
-				</select>
+				{#if isMobile}
+					<button
+						type="button"
+						class="ws-diff-picker-btn ws-diff-picker-btn--branch ws-mono ws-interactive"
+						class:is-open={mobilePicker === 'branch'}
+						onclick={() => (mobilePicker = mobilePicker === 'branch' ? null : 'branch')}
+						aria-haspopup="dialog"
+						aria-expanded={mobilePicker === 'branch'}
+						aria-label="Branch"
+						title={branchSyncTooltip || 'Switch branch'}
+					>
+						<span class="ws-diff-picker-text">{activeBranchLabel}</span>
+						<svg
+							class="ws-diff-picker-chev"
+							viewBox="0 0 16 16"
+							width="12"
+							height="12"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M4.5 6.5 8 10l3.5-3.5" />
+						</svg>
+					</button>
+				{:else}
+					<span class="ws-select-wrap ws-select-wrap--branch">
+						<select
+							class="ws-wt-select ws-mono"
+							value={activeWorktree}
+							onchange={onWorktreeChange}
+							title={branchSyncTooltip || 'Switch branch'}
+							aria-label="Branch"
+						>
+							{#each worktrees as wt (wt.path)}
+								<option value={wt.path}>
+									{wt.branch || wt.name}
+								</option>
+							{/each}
+						</select>
+						<svg
+							class="ws-select-chev"
+							viewBox="0 0 16 16"
+							width="12"
+							height="12"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M4.5 6.5 8 10l3.5-3.5" />
+						</svg>
+					</span>
+				{/if}
 			{:else}
 				<span class="ws-wt-empty">No repository</span>
 			{/if}
 
-			{#if gitState && gitState.ahead > 0}
+			{#if gitState && gitState.ahead > 0 && !(isMobile && readyTurnCheckpoints.length > 0)}
 				<span class="ws-ahead-pill ws-tabular" title={branchSyncTooltip}>
 					{gitState.ahead} ahead
 				</span>
 			{/if}
 
 			{#if readyTurnCheckpoints.length > 0}
-				<select
-					class="ws-wt-select ws-cp-select"
-					value={selectedOrdinal === null ? 'uncommitted' : String(selectedOrdinal)}
-					onchange={onDiffScopeChange}
-					aria-label="Diff scope"
-					title="Compare uncommitted changes or a turn checkpoint"
-				>
-					<option value="uncommitted">Uncommitted</option>
-					{#each [...readyTurnCheckpoints].reverse() as cp, idx (cp.ordinal)}
-						<option value={String(cp.ordinal)}>
-							{idx === 0 ? `Latest turn (Turn ${cp.ordinal})` : `Turn ${cp.ordinal}`}
-						</option>
-					{/each}
-				</select>
+				{#if isMobile}
+					<button
+						type="button"
+						class="ws-diff-picker-btn ws-diff-picker-btn--scope ws-interactive"
+						class:is-open={mobilePicker === 'scope'}
+						onclick={() => (mobilePicker = mobilePicker === 'scope' ? null : 'scope')}
+						aria-haspopup="dialog"
+						aria-expanded={mobilePicker === 'scope'}
+						aria-label="Diff scope"
+						title="Compare uncommitted changes or a turn checkpoint"
+					>
+						<span class="ws-diff-picker-text">{activeScopeLabel}</span>
+						<svg
+							class="ws-diff-picker-chev"
+							viewBox="0 0 16 16"
+							width="12"
+							height="12"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M4.5 6.5 8 10l3.5-3.5" />
+						</svg>
+					</button>
+				{:else}
+					<span class="ws-select-wrap ws-select-wrap--scope">
+						<select
+							class="ws-wt-select ws-cp-select"
+							value={selectedOrdinal === null ? 'uncommitted' : String(selectedOrdinal)}
+							onchange={onDiffScopeChange}
+							aria-label="Diff scope"
+							title="Compare uncommitted changes or a turn checkpoint"
+						>
+							<option value="uncommitted">Uncommitted</option>
+							{#each [...readyTurnCheckpoints].reverse() as cp, idx (cp.ordinal)}
+								<option value={String(cp.ordinal)}>
+									{idx === 0 ? `Latest turn (Turn ${cp.ordinal})` : `Turn ${cp.ordinal}`}
+								</option>
+							{/each}
+						</select>
+						<svg
+							class="ws-select-chev"
+							viewBox="0 0 16 16"
+							width="12"
+							height="12"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<path d="M4.5 6.5 8 10l3.5-3.5" />
+						</svg>
+					</span>
+				{/if}
 			{/if}
 		</div>
 
 		<div class="ws-diff-toolbar-right">
-			<button
-				type="button"
-				class="ws-wrap-btn ws-interactive"
-				aria-pressed={wrapLines}
-				onclick={() => (wrapOverride = !wrapLines)}
-				title={wrapLines ? 'Disable line wrap' : 'Wrap long lines'}
-			>
-				Wrap
-			</button>
+			{#if !isMobile || selectedOrdinal !== null || !selectedFile}
+				<button
+					type="button"
+					class="ws-wrap-btn ws-interactive"
+					aria-pressed={wrapLines}
+					onclick={() => (wrapOverride = !wrapLines)}
+					title={wrapLines ? 'Disable line wrap' : 'Wrap long lines'}
+				>
+					Wrap
+				</button>
+			{/if}
 
 			{#if canSplit}
 				<div class="ws-seg-mini" role="group" aria-label="Diff layout">
@@ -986,7 +1202,10 @@
 					</span>
 					<span class="ws-cp-summary-stats ws-tabular">
 						{checkpointDiff.files.length} {checkpointDiff.files.length === 1 ? 'file' : 'files'}
-						· +{checkpointDiff.additions} -{checkpointDiff.deletions}
+						·
+						{#if checkpointDiff.additions > 0}<span class="ws-stat-add">+{checkpointDiff.additions}</span>{/if}
+						{#if checkpointDiff.deletions > 0}<span class="ws-stat-del">-{checkpointDiff.deletions}</span>{/if}
+						{#if checkpointDiff.additions === 0 && checkpointDiff.deletions === 0}<span>0</span>{/if}
 					</span>
 				</div>
 				<div class="ws-cp-files">
@@ -998,7 +1217,8 @@
 								{#if f.binary}
 									binary
 								{:else}
-									+{f.additions} -{f.deletions}
+									{#if f.additions > 0}<span class="ws-stat-add">+{f.additions}</span>{/if}
+									{#if f.deletions > 0}<span class="ws-stat-del">-{f.deletions}</span>{/if}
 								{/if}
 							</span>
 						</div>
@@ -1014,7 +1234,8 @@
 								{section.oldPath ? `${section.oldPath} → ${section.path}` : section.path}
 							</span>
 							<span class="ws-cp-file-stat ws-tabular">
-								+{section.additions} -{section.deletions}
+								{#if section.additions > 0}<span class="ws-stat-add">+{section.additions}</span>{/if}
+								{#if section.deletions > 0}<span class="ws-stat-del">-{section.deletions}</span>{/if}
 							</span>
 						</div>
 						{#each section.hunks as hunk, hIdx (hunk.header + ':' + hIdx)}
@@ -1053,7 +1274,7 @@
 					{#if stagedFiles.length > 0}
 						<div class="ws-tree-section">
 							<div class="ws-tree-section-head">
-								<span>Staged <span class="ws-tabular">({stagedFiles.length})</span></span>
+								<span class="ws-tree-sec-label">Staged · <span class="ws-tabular">{stagedFiles.length}</span></span>
 								<button
 									type="button"
 									class="ws-tree-sec-act ws-interactive"
@@ -1071,31 +1292,25 @@
 						</div>
 					{/if}
 
-					{#if changedFiles.length > 0 || (stagedFiles.length === 0 && trackedCount === 0)}
+					{#if changedFiles.length > 0}
 						<div class="ws-tree-section">
 							<div class="ws-tree-section-head">
-								<span>Changes <span class="ws-tabular">({changedFiles.length})</span></span>
-								{#if changedFiles.length > 0}
-									<button
-										type="button"
-										class="ws-tree-sec-act ws-interactive"
-										disabled={mutatingPath !== null}
-										onclick={() =>
-											void runStageAction(
-												changedFiles.map((f) => f.path),
-												'stage',
-												'stage-changes'
-											)}
-									>
-										Stage all
-									</button>
-								{/if}
+								<span class="ws-tree-sec-label">Changes · <span class="ws-tabular">{changedFiles.length}</span></span>
+								<button
+									type="button"
+									class="ws-tree-sec-act ws-interactive"
+									disabled={mutatingPath !== null}
+									onclick={() =>
+										void runStageAction(
+											changedFiles.map((f) => f.path),
+											'stage',
+											'stage-changes'
+										)}
+								>
+									Stage all
+								</button>
 							</div>
-							{#if changedFiles.length > 0}
-								{@render renderTreeNodes(changedTree, 0)}
-							{:else if stagedFiles.length === 0}
-								<p class="ws-tree-none">No tracked file changes.</p>
-							{/if}
+							{@render renderTreeNodes(changedTree, 0)}
 						</div>
 					{/if}
 
@@ -1105,7 +1320,7 @@
 								<button
 									type="button"
 									class="ws-tree-collapse-btn"
-									onclick={() => (untrackedExpanded = !untrackedExpanded)}
+									onclick={() => (untrackedExpandedOverride = !untrackedExpanded)}
 									aria-expanded={untrackedExpanded}
 								>
 									<svg
@@ -1123,8 +1338,8 @@
 									>
 										<path d="M6 4l4 4-4 4" />
 									</svg>
-									<span>
-										Other new files <span class="ws-tabular">({untrackedFiles.length})</span>
+									<span class="ws-tree-sec-label">
+										Untracked · <span class="ws-tabular">{untrackedFiles.length}</span>
 									</span>
 								</button>
 								{#if untrackedExpanded}
@@ -1152,18 +1367,40 @@
 
 			<div class="ws-diff-viewer-col">
 				{#if selectedFile}
+					{@const fp = splitDiffPath(selectedFile.path)}
+					{@const displayDir = formatDiffDirPrefix(fp.dir, maxDirChars)}
 					<div class="ws-diff-filebar">
-						<div class="ws-diff-filebar-left">
-							<span class="ws-git-status ws-git-status--{selectedFile.status.toLowerCase()} ws-mono">
-								{selectedFile.status}
-							</span>
-							<span class="ws-diff-filepath ws-mono" title={selectedFile.path}>
-								{middleElide(selectedFile.path, 48)}
-							</span>
-							{#if selectedFile.staged}
-								<span class="ws-staged-pill">Staged</span>
-							{/if}
-						</div>
+						{#if isMobile && allFiles.length > 1}
+							<button
+								type="button"
+								class="ws-diff-filebar-left ws-diff-filebar-picker ws-interactive"
+								onclick={() => (treeOpenOverride = !treeOpen)}
+								aria-expanded={treeOpen}
+								title={selectedFile.path}
+							>
+								<span class="ws-git-status ws-git-status--{selectedFile.status.toLowerCase()} ws-mono">
+									{selectedFile.status}
+								</span>
+								<span class="ws-diff-filepath ws-mono">
+									{#if displayDir}<span class="ws-diff-filedir">{displayDir}</span>{/if}<span class="ws-diff-filename">{fp.name}</span>
+								</span>
+								{#if selectedFile.staged}
+									<span class="ws-staged-pill">Staged</span>
+								{/if}
+							</button>
+						{:else}
+							<div class="ws-diff-filebar-left">
+								<span class="ws-git-status ws-git-status--{selectedFile.status.toLowerCase()} ws-mono">
+									{selectedFile.status}
+								</span>
+								<span class="ws-diff-filepath ws-mono" title={selectedFile.path}>
+									{#if displayDir}<span class="ws-diff-filedir">{displayDir}</span>{/if}<span class="ws-diff-filename">{fp.name}</span>
+								</span>
+								{#if selectedFile.staged}
+									<span class="ws-staged-pill">Staged</span>
+								{/if}
+							</div>
+						{/if}
 						<div class="ws-diff-filebar-right">
 							{#if commentFeedback}
 								<span class="ws-comment-toast">{commentFeedback}</span>
@@ -1173,6 +1410,17 @@
 									{#if diffData.additions > 0}<span class="ws-stat-add">+{diffData.additions}</span>{/if}
 									{#if diffData.deletions > 0}<span class="ws-stat-del">-{diffData.deletions}</span>{/if}
 								</span>
+							{/if}
+							{#if isMobile}
+								<button
+									type="button"
+									class="ws-wrap-btn ws-wrap-btn--filebar ws-interactive"
+									aria-pressed={wrapLines}
+									onclick={() => (wrapOverride = !wrapLines)}
+									title={wrapLines ? 'Disable line wrap' : 'Wrap long lines'}
+								>
+									Wrap
+								</button>
 							{/if}
 							<button
 								type="button"
@@ -1231,13 +1479,18 @@
 												{@const rowKey = `${hunk.header}:${idx}:${line.kind}:${lineNo}`}
 												<div
 													class="ws-u-row"
+													class:is-single-gutter={singleGutter}
 													class:is-touch-tappable={isMobile}
 													class:is-comment-open={commentTarget?.key === rowKey}
 													class:ws-diff-line-add={line.kind === 'add'}
 													class:ws-diff-line-del={line.kind === 'del'}
 												>
-													<span class="ws-ln ws-tabular">{line.oldLine ?? ''}</span>
-													<span class="ws-ln ws-tabular">{line.newLine ?? ''}</span>
+													{#if singleGutter}
+														<span class="ws-ln ws-tabular">{line.newLine ?? line.oldLine ?? ''}</span>
+													{:else}
+														<span class="ws-ln ws-tabular">{line.oldLine ?? ''}</span>
+														<span class="ws-ln ws-tabular">{line.newLine ?? ''}</span>
+													{/if}
 													<button
 														type="button"
 														class="ws-comment-trigger ws-interactive"
@@ -1379,6 +1632,141 @@
 			</div>
 		</footer>
 	{/if}
+
+	{#if isMobile && mobilePicker !== null}
+		<div
+			class="ws-diff-sheet-backdrop"
+			role="dialog"
+			aria-modal="true"
+			aria-label={mobilePicker === 'branch' ? 'Select branch' : 'Select diff scope'}
+			tabindex="-1"
+			onclick={(e) => {
+				if (e.target === e.currentTarget) mobilePicker = null;
+			}}
+			onkeydown={(e) => {
+				if (e.key === 'Escape') {
+					e.preventDefault();
+					mobilePicker = null;
+				}
+			}}
+		>
+			<div class="ws-diff-sheet">
+				<div class="ws-diff-sheet-handle" aria-hidden="true"></div>
+				<div class="ws-diff-sheet-head">
+					<span class="ws-diff-sheet-title">
+						{mobilePicker === 'branch' ? 'Branch' : 'Diff scope'}
+					</span>
+					<button
+						type="button"
+						class="ws-diff-sheet-close ws-interactive"
+						aria-label="Close"
+						onclick={() => (mobilePicker = null)}
+					>
+						<svg
+							viewBox="0 0 16 16"
+							width="14"
+							height="14"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+							stroke-linecap="round"
+							aria-hidden="true"
+						>
+							<path d="M4 4l8 8M12 4l-8 8" />
+						</svg>
+					</button>
+				</div>
+				<div class="ws-diff-sheet-list ws-scroll">
+					{#if mobilePicker === 'branch'}
+						{#each worktrees as wt (wt.path)}
+							{@const selected = wt.path === activeWorktree}
+							<button
+								type="button"
+								class="ws-diff-sheet-opt ws-interactive"
+								class:is-selected={selected}
+								aria-pressed={selected}
+								onclick={() => void selectWorktreePath(wt.path)}
+							>
+								<span class="ws-diff-sheet-opt-label ws-mono">{wt.branch || wt.name}</span>
+								{#if selected}
+									<svg
+										class="ws-diff-sheet-check"
+										viewBox="0 0 16 16"
+										width="14"
+										height="14"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="1.8"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+									>
+										<path d="M3.5 8.5 6.5 11.5 12.5 5" />
+									</svg>
+								{/if}
+							</button>
+						{/each}
+					{:else}
+						<button
+							type="button"
+							class="ws-diff-sheet-opt ws-interactive"
+							class:is-selected={selectedOrdinal === null}
+							aria-pressed={selectedOrdinal === null}
+							onclick={() => selectDiffScope(null)}
+						>
+							<span class="ws-diff-sheet-opt-label">Uncommitted</span>
+							{#if selectedOrdinal === null}
+								<svg
+									class="ws-diff-sheet-check"
+									viewBox="0 0 16 16"
+									width="14"
+									height="14"
+									fill="none"
+									stroke="currentColor"
+									stroke-width="1.8"
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									aria-hidden="true"
+								>
+									<path d="M3.5 8.5 6.5 11.5 12.5 5" />
+								</svg>
+							{/if}
+						</button>
+						{#each [...readyTurnCheckpoints].reverse() as cp, idx (cp.ordinal)}
+							{@const selected = selectedOrdinal === cp.ordinal}
+							<button
+								type="button"
+								class="ws-diff-sheet-opt ws-interactive"
+								class:is-selected={selected}
+								aria-pressed={selected}
+								onclick={() => selectDiffScope(cp.ordinal)}
+							>
+								<span class="ws-diff-sheet-opt-label">
+									{idx === 0 ? `Latest turn (Turn ${cp.ordinal})` : `Turn ${cp.ordinal}`}
+								</span>
+								{#if selected}
+									<svg
+										class="ws-diff-sheet-check"
+										viewBox="0 0 16 16"
+										width="14"
+										height="14"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="1.8"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+									>
+										<path d="M3.5 8.5 6.5 11.5 12.5 5" />
+									</svg>
+								{/if}
+							</button>
+						{/each}
+					{/if}
+				</div>
+			</div>
+		</div>
+	{/if}
 </section>
 
 <style>
@@ -1394,17 +1782,18 @@
 		background: var(--ws-canvas-bg);
 	}
 
-	/* Shared 44px drawer header */
+	/* Aligned 48px desktop header rail matching LeftRail and TopHeader */
 	.ws-diff-toolbar {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
-		height: 44px;
+		height: var(--ws-header-h, 48px);
+		box-sizing: border-box;
 		flex: none;
-		padding: 0 10px;
+		padding: 0 12px;
 		background: var(--ws-chrome-bg);
-		border-bottom: 1px solid var(--hk-hairline);
+		border-bottom: 1px solid var(--ws-border-strong);
 	}
 
 	.ws-diff-toolbar-left,
@@ -1427,48 +1816,170 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
+		width: var(--ws-btn-sm-h, 28px);
+		height: var(--ws-btn-sm-h, 28px);
+		box-sizing: border-box;
 		flex: none;
 		border: 1px solid transparent;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
 
-	.ws-tool-icon:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	.ws-tool-icon.is-active {
+		background: var(--ws-surface-subtle);
+		border-color: var(--ws-hairline);
+		color: var(--ws-ink);
 	}
 
-	.ws-tool-icon.is-active {
-		background: var(--hk-surface-2);
-		border-color: var(--hk-hairline);
-		color: var(--hk-text);
+	.ws-files-trigger {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 4px;
+		height: var(--ws-btn-sm-h, 28px);
+		box-sizing: border-box;
+		padding: 0 8px;
+		flex: none;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		line-height: 1;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.ws-files-trigger.is-active {
+		background: var(--ws-surface-subtle);
+		border-color: var(--ws-border-hover);
+		color: var(--ws-ink);
+	}
+
+	.ws-files-trigger-count {
+		font-size: 11px;
+		font-weight: 500;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-diff-picker-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
+		height: 36px;
+		box-sizing: border-box;
+		padding: 0 9px 0 10px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 13px;
+		font-weight: 500;
+		line-height: 1;
+		min-width: 0;
+		cursor: pointer;
+	}
+
+	.ws-diff-picker-btn::after {
+		content: '';
+		position: absolute;
+		inset: -4px 0;
+	}
+
+	.ws-diff-picker-btn.is-open {
+		background: var(--ws-surface-subtle);
+		border-color: var(--ws-border-hover);
+	}
+
+	.ws-diff-picker-btn--branch {
+		flex: 0 1 auto;
+		min-width: 60px;
+		max-width: 112px;
+	}
+
+	.ws-diff-picker-btn--scope {
+		flex: 1 1 auto;
+		min-width: 100px;
+	}
+
+	.ws-diff-picker-text {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		text-align: left;
+	}
+
+	.ws-diff-picker-chev {
+		flex: none;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-select-wrap {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		min-width: 0;
+	}
+
+	.ws-select-wrap--branch {
+		flex: 0 1 168px;
+		min-width: 72px;
+		max-width: 200px;
+	}
+
+	.ws-select-wrap--scope {
+		flex: 0 1 148px;
+		min-width: 112px;
+		max-width: 176px;
+	}
+
+	.ws-select-chev {
+		position: absolute;
+		right: 7px;
+		color: var(--ws-ink-2);
+		pointer-events: none;
+		flex: none;
 	}
 
 	.ws-wt-select {
-		flex: 0 1 200px;
+		appearance: none;
+		-webkit-appearance: none;
+		width: 100%;
 		min-width: 0;
-		max-width: 200px;
-		height: 30px;
-		padding: 0 24px 0 8px;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
-		background-color: var(--hk-surface);
-		color: var(--hk-text);
+		height: var(--ws-btn-sm-h, 28px);
+		box-sizing: border-box;
+		padding: 0 24px 0 9px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background-color: var(--ws-elevated-bg);
+		color: var(--ws-ink);
 		font-size: 12px;
-		line-height: 1;
+		line-height: normal;
 		cursor: pointer;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 
+	.ws-wt-select:focus-visible {
+		outline: none;
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+
 	.ws-wt-empty {
 		font-size: 12px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 	}
 
 	.ws-ahead-pill {
@@ -1477,11 +1988,11 @@
 		align-items: center;
 		height: 22px;
 		padding: 0 7px;
-		border-radius: 6px;
-		background: var(--hk-surface-2);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-surface-subtle);
 		font-size: 11px;
 		font-weight: 500;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		white-space: nowrap;
 	}
 
@@ -1489,13 +2000,14 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
-		padding: 0 9px;
+		height: var(--ws-btn-sm-h, 28px);
+		box-sizing: border-box;
+		padding: 0 10px;
 		flex: none;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: 12px;
 		font-weight: 500;
@@ -1503,62 +2015,63 @@
 		cursor: pointer;
 	}
 
-	.ws-wrap-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
-
 	.ws-wrap-btn[aria-pressed='true'] {
-		background: var(--hk-surface-2);
-		border-color: var(--hk-border-strong);
-		color: var(--hk-text);
+		background: var(--ws-toggle-active-bg, var(--ws-surface-subtle));
+		border-color: var(--ws-toggle-active-border, var(--ws-border-hover));
+		color: var(--ws-toggle-active-ink, var(--ws-ink));
 	}
 
 	.ws-seg-mini {
 		display: inline-flex;
 		align-items: center;
-		padding: 0;
-		border-radius: 6px;
-		background: var(--hk-surface-2);
-		box-shadow: inset 0 0 0 1px var(--hk-hairline);
+		height: var(--ws-btn-sm-h, 28px);
+		box-sizing: border-box;
+		padding: 2px;
+		gap: 2px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-seg-track-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-hairline);
 	}
 
 	.ws-seg-mini-btn {
-		height: 30px;
-		padding: 0 9px;
+		height: calc(var(--ws-btn-sm-h, 28px) - 4px);
+		padding: 0 8px;
 		border: 0;
-		border-radius: 6px;
+		border-radius: 4px;
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: 12px;
 		font-weight: 500;
 		cursor: pointer;
 	}
 
-	.ws-seg-mini-btn:hover {
-		color: var(--hk-text);
-	}
-
 	.ws-seg-mini-btn[aria-pressed='true'] {
-		background: var(--hk-surface);
-		color: var(--hk-text);
-		box-shadow: 0 0 0 1px var(--hk-border);
+		background: var(--ws-seg-thumb-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
 	}
 
-	:global(:root[data-theme='dark']) .ws-seg-mini-btn[aria-pressed='true'],
-	:global(:root.dark) .ws-seg-mini-btn[aria-pressed='true'] {
-		background: #27272a;
-		color: #fafafa;
-		box-shadow: inset 0 0 0 1px #3f3f46;
-	}
-
-	@media (prefers-color-scheme: dark) {
-		:global(:root:not(.light):not([data-theme='light']))
-			.ws-seg-mini-btn[aria-pressed='true'] {
-			background: #27272a;
-			color: #fafafa;
-			box-shadow: inset 0 0 0 1px #3f3f46;
+	@media (hover: hover) and (pointer: fine) {
+		.ws-tool-icon:hover,
+		.ws-files-trigger:hover,
+		.ws-diff-picker-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-hover);
+		}
+		.ws-wt-select:hover {
+			border-color: var(--ws-border-hover);
+		}
+		.ws-wrap-btn:not([aria-pressed='true']):hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ws-wrap-btn[aria-pressed='true']:hover {
+			border-color: var(--ws-accent);
+		}
+		.ws-seg-mini-btn:hover {
+			color: var(--ws-ink);
 		}
 	}
 
@@ -1599,9 +2112,10 @@
 		flex: none;
 		max-height: 176px;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		background: var(--ws-chrome-bg);
-		border-bottom: 1px solid var(--hk-hairline);
-		padding: 6px 0;
+		border-bottom: 1px solid var(--ws-hairline);
+		padding: 0 0 8px;
 	}
 
 	@container (min-width: 600px) {
@@ -1609,104 +2123,117 @@
 			flex-direction: row;
 		}
 		.ws-diff-tree {
-			width: 224px;
+			width: 232px;
 			max-height: none;
 			height: 100%;
 			border-bottom: 0;
-			border-right: 1px solid var(--hk-hairline);
+			border-right: 1px solid var(--ws-hairline);
+		}
+	}
+
+	@container (min-width: 680px) {
+		.ws-diff-tree {
+			width: 244px;
 		}
 	}
 
 	.ws-tree-section {
-		margin-bottom: 6px;
+		padding-bottom: 6px;
+	}
+
+	.ws-tree-section + .ws-tree-section {
+		border-top: 1px solid var(--ws-hairline);
 	}
 
 	.ws-tree-section-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		flex-wrap: nowrap;
 		gap: 6px;
-		padding: 4px 10px;
+		height: 40px;
+		min-height: 40px;
+		margin-bottom: 4px;
+		padding: 0 10px 0 12px;
+		box-sizing: border-box;
+		border-bottom: 1px solid var(--ws-hairline);
 		font-size: 11px;
 		font-weight: 600;
 		letter-spacing: 0.04em;
 		text-transform: uppercase;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 	}
 
-	.ws-tree-none {
-		margin: 0;
-		padding: 4px 12px 6px;
-		font-size: 12px;
-		color: var(--hk-text-3);
+	.ws-tree-sec-label {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.ws-tree-collapse-btn {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		min-height: 30px;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: var(--ws-btn-sm-h, 28px);
 		padding: 0 4px 0 0;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
 		color: inherit;
 		font: inherit;
 		letter-spacing: inherit;
 		text-transform: inherit;
+		white-space: nowrap;
+		overflow: hidden;
 		cursor: pointer;
-	}
-
-	.ws-tree-collapse-btn:hover {
-		color: var(--hk-text);
 	}
 
 	.ws-tree-sec-act {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
-		padding: 0 9px;
+		flex: none;
+		flex-shrink: 0;
+		height: var(--ws-btn-sm-h, 28px);
+		padding: 0 6px;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font-family: var(--hk-font-sans);
 		font-size: 12px;
 		font-weight: 500;
 		letter-spacing: 0;
 		text-transform: none;
+		white-space: nowrap;
 		cursor: pointer;
-	}
-
-	.ws-tree-sec-act:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
 	}
 
 	.ws-tree-dir {
 		display: flex;
 		align-items: center;
-		gap: 5px;
+		gap: 6px;
 		width: 100%;
+		min-width: 0;
+		box-sizing: border-box;
 		height: 30px;
-		padding-right: 10px;
+		padding-right: 14px;
 		border: 0;
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		text-align: left;
 		cursor: pointer;
 	}
 
-	.ws-tree-dir:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
-
 	.ws-tree-chev {
 		flex: none;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		transform: rotate(0deg);
+		transition: transform 140ms var(--ws-ease-out);
 	}
 
 	.ws-tree-chev.is-open {
@@ -1724,37 +2251,43 @@
 
 	.ws-tree-dir-count {
 		flex: none;
+		padding-left: 4px;
 		font-size: 11px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
+	}
+
+	.ws-tree-file-wrap {
+		min-width: 0;
+		width: 100%;
+		box-sizing: border-box;
 	}
 
 	.ws-tree-file-wrap.is-active > .ws-tree-file-row {
-		background: var(--hk-surface-2);
+		background: var(--ws-selected-row-bg);
 	}
 
 	.ws-tree-file-row {
 		display: flex;
 		align-items: center;
 		gap: 6px;
+		width: 100%;
+		min-width: 0;
+		box-sizing: border-box;
 		min-height: 32px;
-		padding-right: 6px;
-	}
-
-	.ws-tree-file-row:hover {
-		background: var(--hk-hover);
+		padding-right: 14px;
 	}
 
 	.ws-tree-file-btn {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 8px;
 		flex: 1 1 auto;
 		min-width: 0;
 		min-height: 32px;
 		padding: 0;
 		border: 0;
 		background: transparent;
-		color: var(--hk-text);
+		color: var(--ws-ink);
 		text-align: left;
 		cursor: pointer;
 	}
@@ -1781,71 +2314,108 @@
 	}
 
 	.ws-git-status--r {
-		color: var(--hk-accent);
+		color: var(--ws-accent);
 	}
 
 	.ws-tree-file-name {
+		display: flex;
+		align-items: baseline;
 		flex: 1 1 auto;
+		min-width: 0;
+		font-size: 12px;
+	}
+
+	.ws-tree-file-stem {
+		flex: 0 1 auto;
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-		font-size: 12px;
+	}
+
+	.ws-tree-file-ext {
+		flex: 0 0 auto;
+		white-space: nowrap;
 	}
 
 	.ws-tree-file-stats {
 		display: inline-flex;
 		gap: 4px;
 		flex: none;
+		flex-shrink: 0;
+		margin-left: auto;
+		padding-left: 4px;
+		white-space: nowrap;
 		font-size: 11px;
+		font-variant-numeric: tabular-nums;
 	}
 
 	.ws-stat-add {
 		color: var(--ws-diff-add-ink);
+		font-variant-numeric: tabular-nums;
+		font-weight: 500;
 	}
 
 	.ws-stat-del {
 		color: var(--ws-diff-del-ink);
+		font-variant-numeric: tabular-nums;
+		font-weight: 500;
 	}
 
 	.ws-tree-file-actions {
 		display: none;
 		align-items: center;
-		gap: 6px;
+		gap: 4px;
 		flex: none;
 	}
 
-	.ws-tree-file-row:hover .ws-tree-file-actions,
 	.ws-tree-file-wrap.is-active .ws-tree-file-actions,
 	.ws-tree-file-row:focus-within .ws-tree-file-actions {
 		display: inline-flex;
-	}
-
-	.ws-tree-file-row:hover .ws-tree-file-stats {
-		display: none;
 	}
 
 	.ws-file-act {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
+		width: var(--ws-btn-sm-h, 28px);
+		height: var(--ws-btn-sm-h, 28px);
 		border: 1px solid transparent;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
 
-	.ws-file-act:hover {
-		background: var(--hk-active);
-		color: var(--hk-text);
-	}
-
-	.ws-file-act--danger:hover {
-		background: var(--hk-err-wash);
-		color: var(--hk-err);
+	@media (hover: hover) and (pointer: fine) {
+		.ws-tree-collapse-btn:hover {
+			color: var(--ws-ink);
+		}
+		.ws-tree-sec-act:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ws-tree-dir:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ws-tree-file-row:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.ws-tree-file-row:hover .ws-tree-file-actions {
+			display: inline-flex;
+		}
+		.ws-tree-file-row:hover .ws-tree-file-stats {
+			display: none;
+		}
+		.ws-file-act:hover {
+			background: var(--hk-active);
+			color: var(--ws-ink);
+		}
+		.ws-file-act--danger:hover {
+			background: var(--hk-err-wash);
+			color: var(--hk-err);
+		}
 	}
 
 	.ws-discard-confirm {
@@ -1875,12 +2445,12 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
+		height: var(--ws-btn-sm-h, 28px);
 		padding: 0 10px;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
-		background: var(--hk-surface);
-		color: var(--hk-text);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
 		font: inherit;
 		font-size: 12px;
 		font-weight: 500;
@@ -1888,22 +2458,23 @@
 		white-space: nowrap;
 	}
 
-	.ws-confirm-btn:hover,
-	.ws-mini-btn:hover {
-		background: var(--hk-surface-2);
-		border-color: var(--hk-border-strong);
-	}
-
 	.ws-confirm-btn--danger {
 		border-color: var(--hk-err);
 		background: var(--hk-err);
-		color: #ffffff;
+		color: var(--hk-on-err, #ffffff);
 	}
 
-	.ws-confirm-btn--danger:hover {
-		background: var(--hk-err);
-		border-color: var(--hk-err);
-		opacity: 0.92;
+	@media (hover: hover) and (pointer: fine) {
+		.ws-confirm-btn:hover,
+		.ws-mini-btn:hover {
+			background: var(--ws-surface-subtle);
+			border-color: var(--ws-border-hover);
+		}
+		.ws-confirm-btn--danger:hover {
+			background: var(--hk-err);
+			border-color: var(--hk-err);
+			opacity: 0.92;
+		}
 	}
 
 	.ws-diff-viewer-col {
@@ -1920,11 +2491,13 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
-		min-height: 38px;
+		height: 40px;
+		min-height: 40px;
+		box-sizing: border-box;
 		flex: none;
-		padding: 4px 10px;
+		padding: 0 12px;
 		background: var(--ws-canvas-bg);
-		border-bottom: 1px solid var(--hk-hairline);
+		border-bottom: 1px solid var(--ws-hairline);
 	}
 
 	.ws-diff-filebar-left,
@@ -1939,16 +2512,45 @@
 		flex: 1 1 auto;
 	}
 
+	.ws-diff-filebar-picker {
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		color: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+
 	.ws-diff-filebar-right {
 		flex: none;
 	}
 
 	.ws-diff-filepath {
+		display: flex;
+		align-items: baseline;
+		min-width: 0;
 		font-size: 12px;
-		color: var(--hk-text);
+		color: var(--ws-ink);
+		overflow: hidden;
+		white-space: nowrap;
+	}
+
+	.ws-diff-filedir {
+		flex: 0 1 auto;
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
-		white-space: nowrap;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-diff-filename {
+		flex: 0 0 auto;
+		color: var(--ws-ink);
+		font-weight: 500;
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.ws-staged-pill {
@@ -2003,6 +2605,7 @@
 		flex: 1 1 auto;
 		min-height: 0;
 		overflow: auto;
+		overscroll-behavior: contain;
 		background: var(--ws-canvas-bg);
 	}
 
@@ -2014,7 +2617,7 @@
 		gap: 8px;
 		padding: 28px 16px;
 		font-size: 13px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 		text-align: center;
 	}
 
@@ -2032,11 +2635,11 @@
 
 	.ws-hunk-head {
 		padding: 4px 10px;
-		background: var(--hk-surface-2);
-		border-top: 1px solid var(--hk-hairline);
-		border-bottom: 1px solid var(--hk-hairline);
+		background: var(--ws-surface-subtle);
+		border-top: 1px solid var(--ws-hairline);
+		border-bottom: 1px solid var(--ws-hairline);
 		font-size: 11px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		user-select: none;
 	}
 
@@ -2050,67 +2653,111 @@
 	}
 
 	.ws-u-row {
+		position: relative;
 		display: grid;
-		grid-template-columns: 38px 38px 28px 14px minmax(0, 1fr);
-		align-items: center;
-		min-height: 26px;
+		grid-template-columns: 36px 36px 16px minmax(0, 1fr);
+		align-items: start;
+		min-height: 24px;
+	}
+
+	.ws-u-row.is-single-gutter {
+		grid-template-columns: 36px 16px minmax(0, 1fr);
 	}
 
 	.ws-u-row.is-touch-tappable {
-		min-height: 34px;
+		min-height: 22px;
 		cursor: pointer;
 	}
 
-	.ws-u-row:hover,
 	.ws-u-row.is-comment-open {
-		box-shadow: inset 0 0 0 999px var(--hk-hover);
+		box-shadow: inset 0 0 0 999px var(--ws-hover-canvas);
 	}
 
 	.ws-ln {
-		padding: 2px 6px 2px 4px;
+		padding: 2px 8px 2px 4px;
 		text-align: right;
 		font-size: 11px;
 		line-height: 18px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		user-select: none;
+	}
+
+	.ws-diff-line-add .ws-ln,
+	.ws-diff-line-del .ws-ln {
+		color: var(--ws-ink-2);
 	}
 
 	.ws-sign {
+		padding: 2px 0;
 		text-align: center;
+		font-size: 12px;
 		line-height: 18px;
+		font-weight: 600;
 		user-select: none;
 	}
 
+	.ws-u-row.is-touch-tappable .ws-ln,
+	.ws-u-row.is-touch-tappable .ws-sign {
+		padding-top: 2px;
+		padding-bottom: 2px;
+	}
+
 	.ws-comment-trigger {
+		position: absolute;
+		left: 4px;
+		top: 1px;
+		z-index: 2;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 24px;
-		height: 24px;
-		margin: 0 auto;
-		border: 1px solid transparent;
-		border-radius: 6px;
-		background: transparent;
-		color: var(--hk-accent);
+		width: 20px;
+		height: 20px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: 5px;
+		background: var(--ws-elevated-bg);
+		color: var(--ws-accent);
 		font-family: var(--hk-font-mono);
-		font-size: 14px;
+		font-size: 13px;
 		font-weight: 600;
 		line-height: 1;
 		opacity: 0;
+		pointer-events: none;
 		cursor: pointer;
+		box-shadow: var(--ws-elevated-shadow);
 	}
 
-	.ws-u-row:hover .ws-comment-trigger,
-	.ws-s-row:hover .ws-comment-trigger,
 	.ws-comment-trigger:focus-visible,
 	.ws-comment-trigger.is-open {
 		opacity: 1;
+		pointer-events: auto;
 	}
 
-	.ws-comment-trigger:hover,
 	.ws-comment-trigger.is-open {
-		background: var(--hk-accent-wash);
-		border-color: color-mix(in srgb, var(--hk-accent) 35%, transparent);
+		background: var(--ws-status-working-wash);
+		border-color: color-mix(in srgb, var(--ws-accent) 35%, transparent);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.ws-u-row:hover {
+			box-shadow: inset 0 0 0 999px var(--ws-hover-canvas);
+		}
+		.ws-u-row:hover .ws-comment-trigger,
+		.ws-s-row:hover .ws-comment-trigger {
+			opacity: 1;
+			pointer-events: auto;
+		}
+		.ws-comment-trigger:hover {
+			background: var(--ws-status-working-wash);
+			border-color: color-mix(in srgb, var(--ws-accent) 35%, transparent);
+		}
+	}
+
+	.ws-s-right .ws-comment-trigger {
+		position: static;
+		width: 22px;
+		height: 22px;
+		margin: 0 auto;
+		box-shadow: none;
 	}
 
 	.ws-comment-spacer {
@@ -2127,12 +2774,13 @@
 	.ws-code-cell--btn {
 		display: block;
 		width: 100%;
-		min-height: 34px;
-		padding: 8px 12px 8px 4px;
+		min-height: 22px;
+		padding: 2px 12px 2px 4px;
 		border: 0;
 		background: transparent;
 		color: inherit;
 		font: inherit;
+		line-height: 18px;
 		text-align: left;
 		cursor: pointer;
 	}
@@ -2224,31 +2872,26 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
+		width: var(--ws-btn-sm-h, 28px);
+		height: var(--ws-btn-sm-h, 28px);
 		flex: none;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
 		font-size: 16px;
 		line-height: 1;
 		cursor: pointer;
-	}
-
-	.ws-inline-comment-close:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
 	}
 
 	.ws-inline-comment-input {
 		box-sizing: border-box;
 		width: 100%;
 		padding: 8px 10px;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
-		background: var(--hk-surface);
-		color: var(--hk-text);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
 		font-family: var(--hk-font-sans);
 		font-size: 13px;
 		line-height: 1.5;
@@ -2266,7 +2909,7 @@
 
 	.ws-inline-comment-hint {
 		font-size: 11px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 	}
 
 	.ws-inline-comment-actions {
@@ -2280,31 +2923,22 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
+		height: var(--ws-btn-sm-h, 28px);
 		padding: 0 12px;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
-		background: var(--hk-surface);
-		color: var(--hk-text);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
 		font: inherit;
 		font-size: 12px;
 		font-weight: 500;
 		cursor: pointer;
 	}
 
-	.ws-comment-btn:hover:not(:disabled) {
-		background: var(--hk-surface-2);
-	}
-
 	.ws-comment-btn--primary {
-		border-color: var(--hk-invert-bg);
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
-	}
-
-	.ws-comment-btn--primary:hover:not(:disabled) {
-		background: var(--hk-invert-bg);
-		opacity: 0.9;
+		border-color: var(--ws-invert-bg);
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 
 	.ws-comment-btn:disabled {
@@ -2312,18 +2946,25 @@
 		cursor: not-allowed;
 	}
 
+	.ws-comment-btn--primary:disabled {
+		opacity: 1;
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, var(--ws-btn-disabled-border));
+	}
+
 	.ws-commit-bar {
 		flex: none;
 		flex-shrink: 0;
-		padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+		padding: 10px 12px max(10px, env(safe-area-inset-bottom, 0px));
 		background: var(--ws-chrome-bg);
-		border-top: 1px solid var(--hk-hairline);
+		border-top: 1px solid var(--ws-hairline);
 	}
 
 	.ws-commit-msg {
 		margin-bottom: 6px;
 		font-size: 12px;
-		color: var(--hk-ok);
+		color: var(--ws-diff-add-ink);
 	}
 
 	.ws-commit-msg.is-err {
@@ -2339,44 +2980,68 @@
 	.ws-commit-input {
 		flex: 1 1 auto;
 		min-width: 0;
-		height: 30px;
+		height: var(--ws-btn-md-h, 34px);
 		padding: 0 10px;
-		border: 1px solid var(--hk-border);
-		border-radius: 6px;
-		background: var(--hk-surface);
-		color: var(--hk-text);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
 		font: inherit;
 		font-size: 13px;
 	}
 
 	.ws-commit-input::placeholder {
-		color: var(--hk-text-4);
+		color: var(--ws-ink-3);
 	}
 
 	.ws-commit-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 30px;
+		height: var(--ws-btn-md-h, 34px);
 		padding: 0 14px;
 		flex: none;
-		border: 1px solid var(--hk-invert-bg);
-		border-radius: 6px;
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
+		border: 1px solid var(--ws-invert-bg);
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 		font: inherit;
-		font-size: 12px;
+		font-size: 13px;
 		font-weight: 500;
 		cursor: pointer;
 	}
 
-	.ws-commit-btn:hover:not(:disabled) {
-		opacity: 0.9;
+	.ws-commit-btn:disabled {
+		opacity: 1;
+		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
+		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
+		border-color: var(--ws-primary-disabled-border, var(--ws-btn-disabled-border));
+		cursor: not-allowed;
 	}
 
-	.ws-commit-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
+	@media (hover: hover) and (pointer: fine) {
+		.ws-inline-comment-close:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ws-comment-btn:hover:not(:disabled) {
+			background: var(--ws-surface-subtle);
+		}
+		.ws-comment-btn--primary:hover:not(:disabled) {
+			background: var(--ws-invert-bg);
+			opacity: 0.9;
+		}
+		.ws-commit-btn:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.ws-wt-select,
+		.ws-commit-input,
+		.ws-inline-comment-input {
+			font-size: 16px;
+		}
 	}
 
 	/* Mobile & touch refinements */
@@ -2388,78 +3053,173 @@
 
 	@media (max-width: 767.98px) {
 		.ws-diff-toolbar {
-			height: 52px;
-			padding: 0 8px;
+			height: 48px;
+			padding: 0 16px;
+			gap: 6px;
+			background: var(--ws-canvas-bg);
+			border-bottom: 1px solid var(--ws-hairline);
+		}
+
+		.ws-diff-toolbar-left,
+		.ws-diff-toolbar-right {
+			gap: 6px;
+		}
+
+		.ws-diff-filebar {
+			height: 42px;
+			min-height: 42px;
+			padding: 0 16px;
+			gap: 8px;
+		}
+
+		.ws-diff-filebar-right {
+			gap: 6px;
+		}
+
+		.ws-files-trigger {
+			height: 36px;
+			padding: 0 9px;
+			gap: 5px;
+			font-size: 12px;
+		}
+
+		.ws-files-trigger::after {
+			content: '';
+			position: absolute;
+			inset: -4px 0;
 		}
 
 		.ws-tool-icon {
-			width: 44px;
-			height: 44px;
+			position: relative;
+			width: 36px;
+			height: 36px;
+			border-color: var(--ws-border-strong);
+			background: var(--ws-elevated-bg);
+			color: var(--ws-ink-2);
 		}
 
-		.ws-wt-select {
-			height: 44px;
-			max-width: 170px;
-			font-size: 13px;
+		.ws-tool-icon::after {
+			content: '';
+			position: absolute;
+			inset: -4px;
+		}
+
+		.ws-tool-icon.is-active {
+			background: var(--ws-surface-subtle);
+			border-color: var(--ws-border-hover);
+			color: var(--ws-ink);
 		}
 
 		.ws-wrap-btn {
-			height: 44px;
+			position: relative;
+			height: 36px;
 			padding: 0 10px;
-			font-size: 13px;
+			font-size: 12px;
+		}
+
+		.ws-wrap-btn::after {
+			content: '';
+			position: absolute;
+			inset: -4px 0;
+		}
+
+		.ws-wrap-btn--filebar,
+		.ws-mini-btn {
+			position: relative;
+			min-height: 30px;
+			height: 30px;
+			min-width: 0;
+			padding: 0 9px;
+			border-radius: var(--ws-radius-btn-sm, 6px);
+			font-size: 12px;
+			font-weight: 500;
+		}
+
+		.ws-wrap-btn--filebar::after,
+		.ws-mini-btn::after {
+			content: '';
+			position: absolute;
+			inset: -7px -2px;
+		}
+
+		.ws-hunk-head {
+			padding: 6px 16px;
+		}
+
+		.ws-diff-truncated {
+			padding: 8px 16px;
+		}
+
+		.ws-cp-summary,
+		.ws-cp-file-row,
+		.ws-cp-trunc,
+		.ws-cp-patch-file-head,
+		.ws-cp-hunk-head,
+		.ws-cp-line {
+			padding-left: 16px;
+			padding-right: 16px;
 		}
 
 		.ws-diff-tree {
-			max-height: 176px;
+			max-height: min(44dvh, 280px);
+			padding: 0 0 8px;
+		}
+
+		.ws-tree-section-head {
+			padding: 0 16px;
 		}
 
 		.ws-tree-collapse-btn,
 		.ws-tree-sec-act {
-			min-height: 44px;
-			height: 44px;
-			font-size: 13px;
+			min-height: 36px;
+			height: 36px;
+			font-size: 12px;
 		}
 
 		.ws-tree-file-row {
-			min-height: 44px;
+			min-height: 40px;
 		}
 
 		.ws-tree-file-btn {
-			min-height: 44px;
+			min-height: 40px;
 		}
 
 		.ws-tree-file-actions {
 			display: inline-flex;
-			gap: 6px;
-		}
-
-		.ws-tree-file-row:hover .ws-tree-file-stats {
-			display: inline-flex;
+			gap: 4px;
 		}
 
 		.ws-file-act {
-			width: 44px;
-			height: 44px;
+			width: 36px;
+			height: 36px;
 		}
 
 		.ws-confirm-btn,
-		.ws-mini-btn,
-		.ws-comment-btn,
+		.ws-comment-btn {
+			min-height: 36px;
+			height: 36px;
+			font-size: 12px;
+		}
+
+		.ws-commit-bar {
+			padding: 10px 16px max(10px, env(safe-area-inset-bottom, 0px));
+		}
+
 		.ws-commit-input,
 		.ws-commit-btn {
-			min-height: 44px;
-			height: 44px;
-			font-size: 13px;
+			min-height: 40px;
+			height: 40px;
 		}
 
 		.ws-inline-comment-close {
-			width: 44px;
-			height: 44px;
+			width: 36px;
+			height: 36px;
 		}
 
-		/* Hide narrow + gutter button on phones because tapping any line opens comment */
-		.ws-u-row {
-			grid-template-columns: 32px 32px 14px minmax(0, 1fr);
+		/* Collapse diff gutter to single 32px line-number + 16px sign column on mobile */
+		.ws-u-row,
+		.ws-u-row.is-single-gutter {
+			grid-template-columns: 32px 16px minmax(0, 1fr);
 		}
 
 		.ws-comment-trigger {
@@ -2467,14 +3227,11 @@
 		}
 	}
 
-	.ws-cp-select {
-		max-width: 170px;
-	}
-
 	.ws-cp-view {
 		flex: 1 1 auto;
 		min-height: 0;
 		overflow: auto;
+		overscroll-behavior: contain;
 		display: flex;
 		flex-direction: column;
 	}
@@ -2578,7 +3335,7 @@
 	.ws-cp-hunk-head {
 		padding: 4px 14px;
 		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 		border-bottom: 1px solid var(--ws-border-soft);
 		font-size: var(--ws-text-xs);
 	}
@@ -2603,11 +3360,167 @@
 		width: 12px;
 		flex-shrink: 0;
 		color: var(--ws-ink-3);
+		font-weight: 600;
 		user-select: none;
+	}
+
+	.ws-cp-line.is-add .ws-cp-sigil {
+		color: var(--ws-diff-add-ink);
+	}
+
+	.ws-cp-line.is-del .ws-cp-sigil {
+		color: var(--ws-diff-del-ink);
 	}
 
 	.ws-cp-code {
 		flex: 1 1 auto;
 		min-width: 0;
+	}
+
+	.ws-diff-sheet-backdrop {
+		position: fixed;
+		inset: 0;
+		z-index: 60;
+		display: flex;
+		align-items: flex-end;
+		justify-content: center;
+		background: var(--ws-modal-scrim);
+		animation: wsDiffFadeIn 180ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+
+	.ws-diff-sheet {
+		width: 100%;
+		max-height: min(68dvh, 420px);
+		display: flex;
+		flex-direction: column;
+		border-radius: 16px 16px 0 0;
+		background: var(--ws-pop-bg);
+		border-top: 1px solid var(--ws-border-strong);
+		box-shadow: var(--ws-pop-shadow);
+		overflow: hidden;
+		animation: wsDiffSheetUp 260ms var(--ws-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+	}
+
+	.ws-diff-sheet-handle {
+		width: 36px;
+		height: 4px;
+		border-radius: 999px;
+		background: var(--ws-sheet-handle-bg);
+		margin: 10px auto 4px;
+		flex: none;
+	}
+
+	.ws-diff-sheet-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 6px 16px 10px;
+		border-bottom: 1px solid var(--ws-hairline);
+		flex: none;
+	}
+
+	.ws-diff-sheet-title {
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+
+	.ws-diff-sheet-close {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 36px;
+		height: 36px;
+		margin-right: -6px;
+		border: 0;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		color: var(--ws-ink-2);
+		cursor: pointer;
+	}
+
+	.ws-diff-sheet-list {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 10px 16px max(16px, env(safe-area-inset-bottom, 0px));
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+
+	.ws-diff-sheet-opt {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		width: 100%;
+		min-height: 44px;
+		padding: 8px 12px;
+		box-sizing: border-box;
+		border: 1px solid transparent;
+		border-radius: 10px;
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 14px;
+		font-weight: 500;
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.ws-diff-sheet-opt.is-selected {
+		background: var(--ws-sheet-selected-bg);
+		border-color: var(--ws-sheet-selected-border);
+	}
+
+	.ws-diff-sheet-opt-label {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.ws-diff-sheet-check {
+		flex: none;
+		color: var(--ws-accent);
+	}
+
+	@keyframes wsDiffFadeIn {
+		from {
+			opacity: 0;
+		}
+		to {
+			opacity: 1;
+		}
+	}
+
+	@keyframes wsDiffSheetUp {
+		from {
+			opacity: 0;
+			transform: translateY(20px);
+		}
+		to {
+			opacity: 1;
+			transform: translateY(0);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.ws-diff-sheet-backdrop,
+		.ws-diff-sheet {
+			animation-duration: 140ms;
+		}
+		@keyframes wsDiffSheetUp {
+			from {
+				opacity: 0;
+				transform: none;
+			}
+			to {
+				opacity: 1;
+				transform: none;
+			}
+		}
 	}
 </style>

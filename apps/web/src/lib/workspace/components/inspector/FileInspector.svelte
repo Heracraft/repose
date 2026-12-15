@@ -1314,8 +1314,8 @@
 		height: var(--ws-header-h, 48px);
 		box-sizing: border-box;
 		padding: 0 8px 0 6px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-strong);
+		background: var(--ws-chrome-bg);
 		flex: none;
 		min-width: 0;
 	}
@@ -1344,10 +1344,6 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 		flex: none;
-	}
-	.fi-tab:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 	.fi-tab.is-active {
 		background: var(--ws-surface-muted);
@@ -1408,13 +1404,8 @@
 		opacity: 0;
 	}
 	.fi-tab.is-active .fi-tab-close,
-	.fi-tab:hover .fi-tab-close,
 	.fi-tab-close:focus-visible {
 		opacity: 1;
-	}
-	.fi-tab-close:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 
 	.fi-head-actions {
@@ -1436,17 +1427,13 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
-		height: 28px;
+		width: var(--ws-btn-icon-size, 32px);
+		height: var(--ws-btn-icon-size, 32px);
 		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
-	}
-	.fi-icon-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 	.fi-icon-btn.is-active {
 		background: var(--ws-surface-muted);
@@ -1485,9 +1472,6 @@
 		font-weight: 500;
 		cursor: pointer;
 		flex: none;
-	}
-	.fi-mob-back:hover {
-		color: var(--ws-ink);
 	}
 
 	.fi-mob-title-group {
@@ -1544,10 +1528,6 @@
 		background: transparent;
 		font-family: inherit;
 		cursor: pointer;
-	}
-	.fi-mob-sub--btn:hover {
-		color: var(--ws-ink);
-		background: var(--ws-hover-canvas);
 	}
 
 	.fi-mob-actions {
@@ -1637,10 +1617,6 @@
 		flex: 0 1 auto;
 		min-width: 24px;
 	}
-	.fi-crumb-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.fi-crumb-cur {
 		color: var(--ws-ink);
@@ -1672,10 +1648,6 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 		flex: none;
-	}
-	.fi-crumb-copy:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 
 	.fi-controls {
@@ -1720,7 +1692,6 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.fi-toc-btn:hover,
 	.fi-toc-btn.is-active {
 		background: var(--ws-surface-muted);
 		border-color: var(--ws-border-strong);
@@ -1765,10 +1736,6 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.fi-toc-item:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.fi-seg {
 		display: inline-flex;
@@ -1793,9 +1760,6 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.fi-seg-btn:hover {
-		color: var(--ws-ink);
-	}
 	.fi-seg-btn.is-active {
 		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
@@ -1813,10 +1777,6 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
-	}
-	.fi-tool-icon:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
 	}
 	.fi-tool-icon.is-active {
 		background: var(--ws-surface-muted);
@@ -1920,11 +1880,11 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 32px;
-		padding: 0 12px;
-		border-radius: var(--ws-radius-sm);
+		height: var(--ws-btn-md-h, 34px);
+		padding: 0 14px;
+		border-radius: var(--ws-radius-btn-md, 7px);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
 		font-weight: 500;
 		cursor: pointer;
 	}
@@ -1933,16 +1893,42 @@
 		background: var(--ws-invert-bg);
 		color: var(--ws-invert-ink);
 	}
-	.fi-primary-btn:hover:not(:disabled) {
-		opacity: 0.9;
-	}
 	.fi-secondary-btn {
 		border: 1px solid var(--ws-border-strong);
 		background: var(--ws-elevated-bg);
 		color: var(--ws-ink);
 	}
-	.fi-secondary-btn:hover {
-		border-color: var(--ws-border-hover);
+
+	@media (hover: hover) and (pointer: fine) {
+		.fi-tab:hover,
+		.fi-tab-close:hover,
+		.fi-icon-btn:hover,
+		.fi-mob-sub--btn:hover,
+		.fi-crumb-btn:hover,
+		.fi-crumb-copy:hover,
+		.fi-toc-item:hover,
+		.fi-tool-icon:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.fi-tab:hover .fi-tab-close {
+			opacity: 1;
+		}
+		.fi-mob-back:hover,
+		.fi-seg-btn:hover {
+			color: var(--ws-ink);
+		}
+		.fi-toc-btn:hover {
+			background: var(--ws-surface-muted);
+			border-color: var(--ws-border-strong);
+			color: var(--ws-ink);
+		}
+		.fi-primary-btn:hover:not(:disabled) {
+			opacity: 0.9;
+		}
+		.fi-secondary-btn:hover {
+			border-color: var(--ws-border-hover);
+		}
 	}
 
 	@media (max-width: 767.98px) {

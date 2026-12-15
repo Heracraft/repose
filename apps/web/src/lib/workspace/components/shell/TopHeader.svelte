@@ -6,7 +6,6 @@
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import GitShipControl from './GitShipControl.svelte';
 	import Icons from './Icons.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 
@@ -39,9 +38,33 @@
 			workspaceStore.inspectorMode !== null &&
 			(headerWidth === 0 || headerWidth < 680)
 	);
-	let previewCompact = $derived(collapseInactivePills && workspaceStore.inspectorMode !== 'preview');
-	let browserCompact = $derived(collapseInactivePills && workspaceStore.inspectorMode !== 'browser');
-	let machineCompact = $derived(collapseInactivePills && workspaceStore.inspectorMode !== 'machine');
+	let hideThreadTitle = $derived(!compact && !renaming && headerWidth > 0 && headerWidth < 460);
+	let previewCompact = $derived(collapseInactivePills);
+	let browserCompact = $derived(collapseInactivePills);
+	let machineCompact = $derived(collapseInactivePills);
+
+	let mobileView = $derived<'inbox' | 'chat' | 'preview' | 'project'>(
+		workspaceStore.mobileTab === 'inbox'
+			? 'inbox'
+			: workspaceStore.mobileTab === 'preview'
+				? 'preview'
+				: workspaceStore.mobileTab === 'project'
+					? 'project'
+					: 'chat'
+	);
+
+	function setMobileView(view: 'inbox' | 'chat' | 'preview' | 'project'): void {
+		menuOpen = false;
+		workspaceStore.projectSwitcherOpen = false;
+		if (view === 'inbox' || view === 'chat') {
+			if (workspaceStore.inspectorMode === 'diff') {
+				workspaceStore.inspectorMode = null;
+			}
+			workspaceStore.mobileTab = view;
+		} else {
+			workspaceStore.mobileTab = view;
+		}
+	}
 
 	let isFrozen = $derived(
 		Boolean(machine && machine.state === 'running' && machine.resting?.tier === 'frozen')
@@ -81,14 +104,6 @@
 	let hasBrokenConnector = $derived(workspaceStore.brokenConnectorsCount > 0);
 
 	let headerTitle = $derived.by(() => {
-		if (compact) {
-			if (workspaceStore.mobileTab === 'inbox') return 'Inbox';
-			if (workspaceStore.mobileTab === 'preview') {
-				return workspaceStore.inspectorMode === 'browser' ? 'Browser' : 'Preview';
-			}
-			if (workspaceStore.mobileTab === 'project') return 'Machine';
-			if (isPreUpdate) return '';
-		}
 		if (isPreUpdate) return '';
 		if (!workspaceStore.initialized && !hasThreadTarget) return '';
 		if (isDraft) return 'New thread';
@@ -239,6 +254,32 @@
 		});
 	}
 
+	let mobileDetailTitle = $derived(
+		mobileView === 'preview'
+			? 'Preview'
+			: mobileView === 'project'
+				? 'Machine'
+				: headerTitle || machine?.slug || 'Workspace'
+	);
+
+	let activeCheckoutPath = $derived(
+		thread?.worktree ||
+			workspaceStore.activeWorktreePath ||
+			workspaceStore.gitBranches?.worktree ||
+			workspaceStore.gitState?.active_worktree ||
+			''
+	);
+
+	function copyCheckoutPath(): void {
+		const path = activeCheckoutPath;
+		closeMenu();
+		if (!path || typeof navigator === 'undefined' || !navigator.clipboard) return;
+		void navigator.clipboard.writeText(path).then(
+			() => toast.success('Checkout path copied'),
+			() => toast.error('Could not copy path')
+		);
+	}
+
 	function toggleBrowserSurface(): void {
 		if (workspaceStore.inspectorMode === 'browser') {
 			workspaceStore.inspectorMode = null;
@@ -268,72 +309,156 @@
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
 
 {#if compact}
-	<header class="mob-header">
-		<div class="mob-left">
-			<button
-				type="button"
-				class="mob-project-btn ws-interactive"
-				class:is-frozen={isFrozen}
-				aria-haspopup="menu"
-				aria-expanded={workspaceStore.projectSwitcherOpen}
-				aria-label="Switch machine"
-				onclick={() => {
-					menuOpen = false;
-					workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
-				}}
-			>
-				<span class="mob-project-pill">
-					{#if isFrozen}
-						<span class="pill-ice"><Snowflake size={12} /></span>
-					{:else if isPaused}
-						<span class="ws-dot-paused"></span>
-					{:else if isStopped}
-						<span class="ws-dot-stopped"></span>
-					{:else if isError}
-						<span class="ws-dot-err"></span>
-					{:else if machine?.state === 'running'}
-						<span class="ws-dot-ok"></span>
-					{/if}
-					<span class="machine-slug ws-mono">{machine?.slug || 'Machine'}</span>
-					<Icons name="chevron-down" size={12} />
-				</span>
-			</button>
-		</div>
+	{#if mobileView === 'inbox'}
+		<header class="mob-header mob-header--inbox">
+			<div class="mob-inbox-brand">
+				<h1 class="mob-inbox-title">Workspace</h1>
+				<span class="mob-beta-pill" aria-hidden="true">Beta</span>
+			</div>
 
-		<h1 class="mob-title" title={headerTitle}>{headerTitle}</h1>
-
-		<div class="mob-right">
-			{#if !isPreUpdate}
+			<div class="mob-right">
 				<button
 					type="button"
 					class="mob-icon-btn ws-interactive"
-					aria-label="New thread"
-					disabled={isUntouchedDraft}
+					aria-label="Search workspace"
+					title="Search"
+					onclick={openSearch}
+				>
+					<Icons name="search" size={16} />
+				</button>
+
+				{#if !isPreUpdate}
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
+						aria-label="New thread"
+						onclick={() => {
+							menuOpen = false;
+							workspaceStore.projectSwitcherOpen = false;
+							if (workspaceStore.inspectorMode === 'diff') {
+								workspaceStore.inspectorMode = null;
+							}
+							workspaceStore.startDraftThread();
+							workspaceStore.mobileTab = 'chat';
+						}}
+					>
+						<Icons name="square-pen" size={16} />
+					</button>
+				{/if}
+
+				<button
+					type="button"
+					class="mob-icon-btn ws-interactive"
+					aria-label="More actions"
+					aria-haspopup="menu"
+					aria-expanded={menuOpen}
 					onclick={() => {
-						menuOpen = false;
 						workspaceStore.projectSwitcherOpen = false;
-						workspaceStore.startDraftThread();
+						menuOpen = !menuOpen;
 					}}
 				>
-					<span class="mob-icon-inner"><Icons name="plus" size={18} /></span>
+					<Icons name="more" size={16} />
 				</button>
-			{/if}
-
+			</div>
+		</header>
+	{:else}
+		<header class="mob-header mob-header--detail">
 			<button
 				type="button"
-				class="mob-icon-btn ws-interactive"
-				aria-label="More actions"
-				aria-haspopup="menu"
-				aria-expanded={menuOpen}
-				onclick={() => {
-					workspaceStore.projectSwitcherOpen = false;
-					menuOpen = !menuOpen;
-				}}
+				class="mob-back-btn ws-interactive"
+				aria-label={mobileView === 'chat' ? 'Back to Workspace inbox' : 'Back to chat'}
+				onclick={() => setMobileView(mobileView === 'chat' ? 'inbox' : 'chat')}
 			>
-				<span class="mob-icon-inner"><Icons name="more" size={18} /></span>
+				<Icons name="chevron-left" size={18} />
 			</button>
-		</div>
-	</header>
+
+			<div class="mob-detail-center">
+				<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
+				{#if machine}
+					<button
+						type="button"
+						class="mob-machine-trigger ws-interactive"
+						class:is-frozen={isFrozen}
+						aria-haspopup="menu"
+						aria-expanded={workspaceStore.projectSwitcherOpen}
+						aria-label={`Switch machine (${machine.slug})`}
+						onclick={() => {
+							menuOpen = false;
+							workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
+						}}
+					>
+						{#if isFrozen}
+							<span class="pill-ice"><Snowflake size={10} /></span>
+						{:else if isPaused}
+							<span class="ws-dot-paused"></span>
+						{:else if isStopped}
+							<span class="ws-dot-stopped"></span>
+						{:else if isError}
+							<span class="ws-dot-err"></span>
+						{:else if machine.state === 'running'}
+							<span class="ws-dot-ok"></span>
+						{:else if isMachineTransitional(machine)}
+							<span class="ws-arc-spinner"></span>
+						{/if}
+						<span class="mob-machine-slug ws-mono">{machine.slug}</span>
+						<span class="mob-machine-chev" aria-hidden="true">
+							<Icons name="chevron-down" size={10} />
+						</span>
+					</button>
+				{/if}
+			</div>
+
+			<div class="mob-right">
+				{#if mobileView === 'chat' || mobileView === 'project'}
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
+						aria-label={portsCount > 0 ? `Open preview (${portsCount})` : 'Open preview'}
+						title="Preview"
+						onclick={() => setMobileView('preview')}
+					>
+						<Icons name="globe" size={16} />
+						{#if portsCount > 0}
+							<span class="mob-icon-dot mob-icon-dot--ok" aria-hidden="true"></span>
+						{/if}
+					</button>
+				{/if}
+
+				{#if mobileView === 'chat' || mobileView === 'preview'}
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
+						aria-label={pendingMachineCount > 0
+							? `Open machine (${pendingMachineCount} pending)`
+							: 'Open machine'}
+						title="Machine"
+						onclick={() => setMobileView('project')}
+					>
+						<Icons name="cpu" size={16} />
+						{#if pendingMachineCount > 0}
+							<span class="mob-icon-dot mob-icon-dot--warn" aria-hidden="true"></span>
+						{:else if hasBrokenConnector || isError}
+							<span class="mob-icon-dot mob-icon-dot--err" aria-hidden="true"></span>
+						{/if}
+					</button>
+				{/if}
+
+				<button
+					type="button"
+					class="mob-icon-btn ws-interactive"
+					aria-label="More actions"
+					aria-haspopup="menu"
+					aria-expanded={menuOpen}
+					onclick={() => {
+						workspaceStore.projectSwitcherOpen = false;
+						menuOpen = !menuOpen;
+					}}
+				>
+					<Icons name="more" size={16} />
+				</button>
+			</div>
+		</header>
+	{/if}
 
 	{#if menuOpen}
 		<button
@@ -384,10 +509,64 @@
 					</div>
 				</div>
 			{:else}
-				<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={openSearch}>
-					<Icons name="search" size={16} />
-					<span>Search workspace</span>
-				</button>
+				{#if !isPreUpdate && mobileView !== 'inbox'}
+					<button
+						type="button"
+						role="menuitem"
+						class="mob-sheet-item ws-interactive"
+						disabled={isUntouchedDraft}
+						onclick={() => {
+							closeMenu();
+							if (workspaceStore.inspectorMode === 'diff') {
+								workspaceStore.inspectorMode = null;
+							}
+							workspaceStore.startDraftThread();
+							workspaceStore.mobileTab = 'chat';
+						}}
+					>
+						<Icons name="plus" size={16} />
+						<span>New thread</span>
+					</button>
+				{/if}
+				{#if mobileView === 'inbox'}
+					<div class="mob-sheet-section-label">Organize</div>
+					<div class="mob-sheet-seg" role="group" aria-label="Organize threads">
+						<button
+							type="button"
+							class="mob-sheet-seg-btn ws-interactive"
+							class:is-active={workspaceStore.railGroupMode === 'machine'}
+							onclick={() => {
+								workspaceStore.railGroupMode = 'machine';
+								closeMenu();
+							}}
+						>
+							Machine
+						</button>
+						<button
+							type="button"
+							class="mob-sheet-seg-btn ws-interactive"
+							class:is-active={workspaceStore.railGroupMode === 'groups'}
+							onclick={() => {
+								workspaceStore.railGroupMode = 'groups';
+								closeMenu();
+							}}
+						>
+							Groups
+						</button>
+						<button
+							type="button"
+							class="mob-sheet-seg-btn ws-interactive"
+							class:is-active={workspaceStore.railGroupMode === 'recent'}
+							onclick={() => {
+								workspaceStore.railGroupMode = 'recent';
+								closeMenu();
+							}}
+						>
+							Recent
+						</button>
+					</div>
+					<div class="mob-sheet-div"></div>
+				{/if}
 				<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={handleRefresh}>
 					<Icons name="refresh" size={16} />
 					<span>Refresh</span>
@@ -432,6 +611,12 @@
 						<Icons name="link" size={16} />
 						<span>Copy link</span>
 					</button>
+					{#if activeCheckoutPath}
+						<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={copyCheckoutPath}>
+							<Icons name="copy" size={16} />
+							<span>Copy checkout path</span>
+						</button>
+					{/if}
 					<button
 						type="button"
 						role="menuitem"
@@ -459,7 +644,7 @@
 					class="mob-sheet-item ws-interactive"
 					onclick={closeMenu}
 				>
-					<Icons name="external" size={16} />
+					<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={16} />
 					<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
 				</a>
 			{/if}
@@ -526,7 +711,7 @@
 				</div>
 			{/if}
 
-			{#if !isPreUpdate}
+			{#if !isPreUpdate && (renaming || (!hideThreadTitle && headerTitle))}
 				<span class="slash" aria-hidden="true">/</span>
 
 				{#if renaming && thread}
@@ -569,10 +754,6 @@
 					<span class="needs-sep" aria-hidden="true">·</span>
 					<span class="needs-count ws-tabular">{workspaceStore.needsYouCount}</span>
 				</button>
-			{/if}
-
-			{#if !isPreUpdate}
-				<GitShipControl compact={collapseInactivePills} />
 			{/if}
 
 			<div class="inspector-seg" role="group" aria-label="Workspace panels">
@@ -748,7 +929,7 @@
 								<div class="menu-divider"></div>
 							{/if}
 							<a href={resolve('/projects')} role="menuitem" class="menu-item ws-interactive">
-								<Icons name="external" size={13} />
+								<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={13} />
 								<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
 							</a>
 						{/if}
@@ -760,7 +941,7 @@
 {/if}
 
 <style>
-	/* ---------- Desktop Top Header (48px, 30px controls) ---------- */
+	/* ---------- Desktop Top Header (48px, uniform 28px controls) ---------- */
 
 	.top-header {
 		display: flex;
@@ -770,7 +951,7 @@
 		height: var(--ws-header-h, 48px);
 		box-sizing: border-box;
 		padding: 0 12px;
-		border-bottom: 1px solid var(--ws-border-soft);
+		border-bottom: 1px solid var(--ws-hairline, var(--ws-border-soft));
 		background: var(--ws-canvas-bg);
 		flex: none;
 		min-width: 0;
@@ -778,22 +959,18 @@
 	}
 	.top-header.is-narrow {
 		gap: 6px;
-		padding: 0 12px 0 10px;
+		padding: 0 12px;
 	}
 	.top-header.is-narrow .top-left {
 		gap: 4px;
 	}
 	.top-header.is-narrow .top-right {
-		gap: 4px;
-	}
-	.top-header.is-narrow .icon-btn {
-		width: 28px;
-		height: 28px;
+		gap: 6px;
 	}
 	.top-header.is-narrow .machine-pill {
-		padding: 0 5px;
+		padding: 0 6px;
 		gap: 5px;
-		max-width: 116px;
+		max-width: 140px;
 	}
 	.top-header.is-narrow .seg-item {
 		padding: 0 7px;
@@ -814,15 +991,16 @@
 	.top-left {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		min-width: 0;
-		flex: 1 1 0;
+		gap: 6px;
+		min-width: 112px;
+		flex: 1 1 auto;
+		overflow: hidden;
 	}
 
 	.top-right {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 6px;
 		flex-shrink: 0;
 	}
 
@@ -835,38 +1013,58 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 30px;
-		height: 30px;
+		width: 28px;
+		height: 28px;
+		box-sizing: border-box;
 		padding: 0;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.icon-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	@media (hover: hover) and (pointer: fine) {
+		.icon-btn:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+	}
+	.icon-btn:active {
+		transform: scale(0.97);
 	}
 
 	.machine-pill {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 30px;
+		height: 28px;
+		box-sizing: border-box;
 		padding: 0 8px;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: 13px;
 		cursor: pointer;
-		max-width: 190px;
+		max-width: 180px;
+		flex-shrink: 0;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.machine-pill:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.machine-pill:hover {
+			background: var(--hk-hover);
+		}
+	}
+	.machine-pill:active {
+		transform: scale(0.97);
 	}
 	.machine-pill.is-frozen {
 		color: var(--ws-ink-2);
@@ -875,7 +1073,7 @@
 	.pill-ice {
 		display: inline-flex;
 		flex: none;
-		color: var(--ws-ink-2);
+		color: var(--hk-ice-ink);
 	}
 
 	.pill-chev {
@@ -886,7 +1084,7 @@
 
 	.machine-slug {
 		font-weight: 500;
-		font-size: var(--ws-text-md);
+		font-size: 13px;
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -894,17 +1092,17 @@
 	}
 
 	.slash {
-		color: var(--hk-text-4);
-		font-size: var(--ws-text-md);
+		color: var(--ws-ink-3);
+		font-size: 13px;
 		flex: none;
 	}
 
 	.thread-title {
 		margin: 0;
-		min-width: 0;
-		flex: 1 1 0;
-		font-size: var(--ws-text-base);
-		line-height: 20px;
+		min-width: 40px;
+		flex: 1 1 40px;
+		font-size: 13.5px;
+		line-height: 19px;
 		font-weight: 600;
 		letter-spacing: -0.015em;
 		color: var(--ws-ink);
@@ -934,7 +1132,8 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 26px;
+		height: 28px;
+		box-sizing: border-box;
 		padding: 0 9px;
 		border: 1px solid var(--ws-warn-border);
 		border-radius: var(--ws-radius-sm);
@@ -946,8 +1145,10 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.needs-pill:hover {
-		border-color: var(--hk-warn-dot);
+	@media (hover: hover) and (pointer: fine) {
+		.needs-pill:hover {
+			border-color: var(--hk-warn-dot);
+		}
 	}
 
 	.needs-sep {
@@ -968,7 +1169,8 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		height: 30px;
+		height: 28px;
+		box-sizing: border-box;
 		padding: 0 9px;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
@@ -979,10 +1181,20 @@
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
-	.seg-item:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	@media (hover: hover) and (pointer: fine) {
+		.seg-item:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+	}
+	.seg-item:active {
+		transform: scale(0.97);
 	}
 	.seg-item.is-active {
 		background: var(--ws-surface-muted);
@@ -990,7 +1202,7 @@
 		color: var(--ws-ink);
 	}
 	.seg-item.is-compact {
-		min-width: 30px;
+		min-width: 28px;
 		justify-content: center;
 		padding: 0 7px;
 	}
@@ -1003,7 +1215,7 @@
 		height: 18px;
 		padding: 0 5px;
 		border-radius: var(--ws-radius-sm);
-		background: color-mix(in srgb, var(--hk-text) 8%, transparent);
+		background: var(--ws-badge-count-bg, var(--ws-surface-muted));
 		color: var(--hk-text-2);
 		font-size: var(--ws-text-xs);
 		font-weight: 600;
@@ -1043,14 +1255,16 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.menu-item:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.menu-item:hover {
+			background: var(--hk-hover);
+		}
+		.menu-item--danger:hover {
+			background: var(--hk-err-wash);
+		}
 	}
 	.menu-item--danger {
 		color: var(--hk-err);
-	}
-	.menu-item--danger:hover {
-		background: var(--hk-err-wash);
 	}
 
 	.menu-confirm {
@@ -1070,7 +1284,7 @@
 		gap: 6px;
 	}
 	.menu-confirm-btn {
-		height: 26px;
+		height: 28px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
@@ -1105,10 +1319,10 @@
 	}
 	.mob-rename-input {
 		flex: 1;
-		height: 44px;
+		height: 40px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-accent);
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-canvas-bg);
 		color: var(--ws-ink);
 		font: inherit;
@@ -1116,11 +1330,11 @@
 		outline: none;
 	}
 	.mob-rename-save {
-		height: 44px;
+		height: 40px;
 		min-width: 44px;
 		padding: 0 14px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--hk-invert-bg);
 		color: var(--hk-invert-text);
 		font: inherit;
@@ -1147,10 +1361,10 @@
 		gap: 8px;
 	}
 	.mob-confirm-btn {
-		height: 44px;
+		height: 40px;
 		min-width: 44px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
@@ -1164,117 +1378,228 @@
 		color: var(--hk-on-err);
 	}
 
-	/* ---------- Mobile Top Header (52px, >=44x44px touch targets) ---------- */
+	/* ---------- Mobile Top Header (Single-row 48px Translucent Glass) ---------- */
 
 	.mob-header {
-		display: grid;
-		grid-template-columns: auto minmax(0, 1fr) auto;
+		display: flex;
 		align-items: center;
+		justify-content: space-between;
 		gap: 6px;
-		height: var(--ws-mobile-header-h, 52px);
-		padding: 0 6px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
+		height: var(--ws-mobile-header-h, 48px);
+		box-sizing: border-box;
+		padding: 0 10px 0 16px;
+		padding-top: env(safe-area-inset-top, 0px);
+		background: var(--ws-header-glass-bg, var(--ws-glass-bg));
+		backdrop-filter: var(--ws-glass-blur, blur(16px) saturate(160%));
+		-webkit-backdrop-filter: var(--ws-glass-blur, blur(16px) saturate(160%));
+		border-bottom: 1px solid var(--ws-hairline, var(--ws-border-soft));
 		flex: none;
 		z-index: 25;
 	}
 
-	.mob-left {
-		display: flex;
+	.mob-header--inbox {
+		padding: 0 10px 0 16px;
+	}
+
+	.mob-inbox-brand {
+		display: inline-flex;
 		align-items: center;
+		gap: 7px;
 		min-width: 0;
 	}
 
-	.mob-project-btn {
-		display: inline-flex;
-		align-items: center;
-		min-height: 44px;
-		min-width: 44px;
-		padding: 0 2px;
-		border: 0;
-		background: transparent;
-		color: var(--hk-text);
-		font: inherit;
-		cursor: pointer;
-	}
-
-	.mob-project-pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		min-height: 44px;
-		height: 44px;
-		max-width: 152px;
-		padding: 0 10px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink);
-		box-sizing: border-box;
-	}
-
-	.mob-project-btn.is-frozen .mob-project-pill {
-		color: var(--ws-ink-2);
-	}
-
-	.mob-title {
+	.mob-inbox-title {
 		margin: 0;
-		text-align: center;
-		font-size: var(--ws-text-base);
+		font-size: 15px;
 		line-height: 20px;
 		font-weight: 600;
-		color: var(--hk-text);
+		letter-spacing: -0.015em;
+		color: var(--ws-ink);
+	}
+
+	.mob-beta-pill {
+		display: inline-flex;
+		align-items: center;
+		padding: 2px 6px;
+		border-radius: 9999px;
+		border: 1px solid var(--ws-border-soft);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: 10.5px;
+		font-weight: 500;
+		line-height: 1;
+		letter-spacing: 0.01em;
+	}
+
+	.mob-header--detail {
+		gap: 4px;
+		padding: 0 10px 0 6px;
+	}
+
+	.mob-back-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 34px;
+		height: 34px;
+		padding: 0;
+		border: 0;
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: transparent;
+		color: var(--ws-ink);
+		cursor: pointer;
+		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-back-btn::after {
+		content: '';
+		position: absolute;
+		inset: -5px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-back-btn:hover {
+			background: var(--hk-hover);
+		}
+	}
+	.mob-back-btn:active {
+		background: var(--hk-hover);
+		transform: scale(0.97);
+	}
+
+	.mob-detail-center {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		justify-content: center;
+		flex: 1 1 auto;
+		min-width: 0;
+		padding-left: 2px;
+		gap: 1px;
+	}
+
+	.mob-detail-title {
+		margin: 0;
+		max-width: 100%;
+		font-size: 14px;
+		line-height: 17px;
+		font-weight: 600;
+		letter-spacing: -0.015em;
+		color: var(--ws-ink);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
-		padding: 0 2px;
+	}
+
+	.mob-machine-trigger {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		max-width: 100%;
+		min-width: 0;
+		padding: 0;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 11.5px;
+		line-height: 14px;
+		cursor: pointer;
+		overflow: hidden;
+		transition:
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-machine-trigger:active {
+		transform: scale(0.97);
+	}
+	.mob-machine-trigger.is-frozen {
+		color: var(--ws-ink-3);
+	}
+	.mob-machine-slug {
+		flex: 0 1 auto;
+		min-width: 0;
+		font-size: 11.5px;
+		font-weight: 500;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mob-machine-chev {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		color: var(--ws-ink-3);
 	}
 
 	.mob-right {
 		display: inline-flex;
 		align-items: center;
+		gap: 4px;
+		flex: none;
 	}
 
 	.mob-icon-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 44px;
-		height: 44px;
-		min-width: 44px;
-		min-height: 44px;
+		width: 34px;
+		height: 34px;
 		padding: 0;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		cursor: pointer;
 		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.mob-icon-btn::after {
+		content: '';
+		position: absolute;
+		inset: -5px;
 	}
 	.mob-icon-btn:disabled {
 		opacity: 0.35;
 		cursor: default;
 	}
-	.mob-icon-inner {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 44px;
-		height: 44px;
-		border-radius: var(--ws-radius-sm);
-		transition:
-			background-color var(--ws-dur-hover) var(--ws-ease),
-			color var(--ws-dur-hover) var(--ws-ease);
-	}
-	@media (hover: hover) {
-		.mob-icon-btn:hover:not(:disabled) .mob-icon-inner {
+	@media (hover: hover) and (pointer: fine) {
+		.mob-icon-btn:hover:not(:disabled) {
 			background: var(--hk-hover);
-			color: var(--hk-text);
+			color: var(--ws-ink);
 		}
 	}
-	.mob-icon-btn:active:not(:disabled) .mob-icon-inner {
+	.mob-icon-btn:active:not(:disabled) {
 		background: var(--hk-hover);
-		color: var(--hk-text);
+		color: var(--ws-ink);
+		transform: scale(0.97);
+	}
+
+	.mob-icon-dot {
+		position: absolute;
+		top: 6px;
+		right: 6px;
+		width: 5px;
+		height: 5px;
+		border-radius: 999px;
+		pointer-events: none;
+	}
+	.mob-icon-dot--ok {
+		background: var(--ws-accent);
+	}
+	.mob-icon-dot--warn {
+		background: var(--hk-warn-dot);
+	}
+	.mob-icon-dot--err {
+		background: var(--hk-err-dot);
 	}
 
 	.mob-sheet-scrim {
@@ -1299,6 +1624,7 @@
 		border-radius: var(--ws-radius-lg) var(--ws-radius-lg) 0 0;
 		background: var(--ws-pop-bg);
 		box-shadow: var(--ws-pop-shadow);
+		overscroll-behavior: contain;
 	}
 
 	.mob-sheet-handle {
@@ -1306,7 +1632,7 @@
 		height: 4px;
 		margin: 4px auto 8px;
 		border-radius: var(--ws-radius-pill);
-		background: var(--hk-border-strong);
+		background: var(--ws-sheet-handle-bg, var(--hk-border-strong));
 	}
 
 	.mob-sheet-item {
@@ -1326,13 +1652,50 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.mob-sheet-item:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.mob-sheet-item:hover {
+			background: var(--hk-hover);
+		}
 	}
 
 	.mob-sheet-div {
 		height: 1px;
 		margin: 6px 4px;
 		background: var(--ws-border-soft);
+	}
+
+	.mob-sheet-section-label {
+		padding: 4px 12px 6px;
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+		color: var(--ws-ink-3);
+	}
+
+	.mob-sheet-seg {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 2px;
+		margin: 0 8px 4px;
+		padding: 3px;
+		border-radius: 9px;
+		background: var(--ws-seg-track-bg);
+	}
+
+	.mob-sheet-seg-btn {
+		height: 34px;
+		border: 0;
+		border-radius: 7px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.mob-sheet-seg-btn.is-active {
+		background: var(--ws-seg-thumb-bg);
+		color: var(--ws-ink);
+		font-weight: 600;
+		box-shadow: var(--ws-seg-shadow);
 	}
 </style>

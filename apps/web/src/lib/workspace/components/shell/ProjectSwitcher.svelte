@@ -19,6 +19,13 @@
 	} = $props();
 
 	let wakingSlug = $state<string | null>(null);
+	let showStopped = $state(false);
+
+	$effect(() => {
+		if (!open) {
+			showStopped = false;
+		}
+	});
 
 	function isFrozen(m: Machine): boolean {
 		return m.state === 'running' && m.resting?.tier === 'frozen';
@@ -28,16 +35,35 @@
 		return m.state === 'running' && m.resting?.tier === 'paused';
 	}
 
+	function isStoppedMachine(m: Machine): boolean {
+		return m.state === 'stopped' || m.state === 'destroyed';
+	}
+
 	function machineRank(m: Machine): number {
 		if (m.state === 'running' && !m.resting) return 0;
 		if (m.state === 'error') return 1;
-		if (m.state !== 'stopped' && m.state !== 'destroyed' && !isPaused(m) && !isFrozen(m)) return 2;
+		if (!isStoppedMachine(m) && !isPaused(m) && !isFrozen(m)) return 2;
 		if (isPaused(m) || isFrozen(m)) return 3;
 		return 4;
 	}
 
 	let sortedMachines = $derived(
 		[...workspaceStore.machines].sort((a, b) => machineRank(a) - machineRank(b))
+	);
+	let primaryMachines = $derived(
+		sortedMachines.filter(
+			(m) => !isStoppedMachine(m) || m.slug === workspaceStore.activeMachineSlug
+		)
+	);
+	let stoppedMachines = $derived(
+		sortedMachines.filter(
+			(m) => isStoppedMachine(m) && m.slug !== workspaceStore.activeMachineSlug
+		)
+	);
+	let visibleMachines = $derived(
+		showStopped || primaryMachines.length === 0
+			? sortedMachines
+			: primaryMachines
 	);
 
 	function stateLabel(m: Machine): string {
@@ -105,7 +131,7 @@
 				</button>
 			</div>
 			<div class="ps-list ws-scroll" role="menu">
-				{#each sortedMachines as m (m.slug)}
+				{#each visibleMachines as m (m.slug)}
 					{@const active = m.slug === workspaceStore.activeMachineSlug}
 					{@const frozen = isFrozen(m)}
 					{@const paused = isPaused(m)}
@@ -176,6 +202,19 @@
 						{/if}
 					</div>
 				{/each}
+				{#if stoppedMachines.length > 0 && primaryMachines.length > 0}
+					<button
+						type="button"
+						class="ps-stopped-toggle ps-stopped-toggle--sheet ws-interactive ws-tabular"
+						aria-expanded={showStopped}
+						onclick={() => {
+							showStopped = !showStopped;
+						}}
+					>
+						<Icons name={showStopped ? 'chevron-down' : 'chevron-right'} size={13} />
+						<span>{showStopped ? 'Hide stopped' : `Stopped (${stoppedMachines.length})`}</span>
+					</button>
+				{/if}
 			</div>
 			<div class="ps-sheet-foot">
 				<button
@@ -194,7 +233,7 @@
 	{:else}
 		<div class="ps-pop ws-scroll" role="menu" aria-label="Switch machine">
 			<div class="ps-pop-head">Machines</div>
-			{#each sortedMachines as m (m.slug)}
+			{#each visibleMachines as m (m.slug)}
 				{@const active = m.slug === workspaceStore.activeMachineSlug}
 				{@const frozen = isFrozen(m)}
 				{@const paused = isPaused(m)}
@@ -261,6 +300,19 @@
 					{/if}
 				</div>
 			{/each}
+			{#if stoppedMachines.length > 0 && primaryMachines.length > 0}
+				<button
+					type="button"
+					class="ps-stopped-toggle ws-interactive ws-tabular"
+					aria-expanded={showStopped}
+					onclick={() => {
+						showStopped = !showStopped;
+					}}
+				>
+					<Icons name={showStopped ? 'chevron-down' : 'chevron-right'} size={12} />
+					<span>{showStopped ? 'Hide stopped' : `Stopped (${stoppedMachines.length})`}</span>
+				</button>
+			{/if}
 			<div class="ps-pop-div"></div>
 			<button
 				type="button"
@@ -283,16 +335,46 @@
 		position: absolute;
 		top: calc(100% + 6px);
 		left: 0;
-		min-width: 344px;
-		max-width: 384px;
+		min-width: 320px;
+		max-width: 368px;
 		max-height: 340px;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: 4px;
-		border: 1px solid var(--ws-border-soft);
+		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-md);
 		background: var(--ws-pop-bg);
+		backdrop-filter: var(--ws-glass-blur);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
 		box-shadow: var(--ws-pop-shadow);
 		z-index: 65;
+	}
+	.ps-stopped-toggle {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		width: 100%;
+		min-height: 30px;
+		padding: 4px 10px;
+		margin-top: 2px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.ps-stopped-toggle--sheet {
+		min-height: 40px;
+		padding: 8px 12px;
+		font-size: var(--ws-text-md);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.ps-stopped-toggle:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink-2);
+		}
 	}
 
 	.ps-pop-head {
@@ -330,9 +412,11 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.ps-new-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.ps-new-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 	.ps-new-btn--sheet {
 		height: 44px;
@@ -370,7 +454,7 @@
 		height: 4px;
 		margin: 8px auto 2px;
 		border-radius: var(--ws-radius-pill);
-		background: var(--hk-border-strong);
+		background: var(--ws-sheet-handle-bg, var(--hk-border-strong));
 	}
 
 	.ps-sheet-head {
@@ -399,13 +483,16 @@
 		color: var(--hk-text-2);
 		cursor: pointer;
 	}
-	.ps-close:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+	@media (hover: hover) and (pointer: fine) {
+		.ps-close:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
 	}
 
 	.ps-list {
 		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: 6px 8px;
 	}
 
@@ -419,11 +506,14 @@
 		color: var(--hk-text);
 		cursor: pointer;
 	}
-	.ps-row:hover {
-		background: var(--hk-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.ps-row:hover {
+			background: var(--hk-hover);
+		}
 	}
 	.ps-row.is-active {
-		background: var(--ws-selected-row-bg);
+		background: var(--ws-sheet-selected-bg, var(--ws-selected-row-bg));
+		box-shadow: inset 0 0 0 1px var(--ws-sheet-selected-border, transparent);
 	}
 
 	.ps-row--sheet {
@@ -442,7 +532,7 @@
 
 	.ps-ice {
 		display: inline-flex;
-		color: var(--ws-ink-2);
+		color: var(--hk-ice-ink);
 	}
 
 	.ps-info {
@@ -521,9 +611,11 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.ps-wake:hover:not(:disabled) {
-		border-color: var(--ws-border-strong);
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.ps-wake:hover:not(:disabled) {
+			border-color: var(--ws-border-strong);
+			background: var(--ws-hover-canvas);
+		}
 	}
 	.ps-wake:disabled {
 		opacity: 0.6;
@@ -565,7 +657,12 @@
 			background-color var(--ws-dur-hover) var(--ws-ease),
 			border-color var(--ws-dur-hover) var(--ws-ease);
 	}
-	.ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
+	@media (hover: hover) and (pointer: fine) {
+		.ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
+			border-color: var(--ws-border-strong);
+			background: var(--ws-hover-canvas);
+		}
+	}
 	.ps-wake-hit:active:not(:disabled) .ps-wake-pill {
 		border-color: var(--ws-border-strong);
 		background: var(--ws-hover-canvas);
@@ -576,12 +673,6 @@
 		:global(:root:not(.light):not([data-theme='light'])) .ps-wake-pill {
 			background: rgba(255, 255, 255, 0.08);
 		}
-		:global(:root:not(.light):not([data-theme='light'])) .ps-wake:hover:not(:disabled),
-		:global(:root:not(.light):not([data-theme='light']))
-			.ps-wake-hit:hover:not(:disabled)
-			.ps-wake-pill {
-			background: rgba(255, 255, 255, 0.13);
-		}
 	}
 
 	:global(:root[data-theme='dark']) .ps-wake,
@@ -590,11 +681,22 @@
 	:global(:root.dark) .ps-wake-pill {
 		background: rgba(255, 255, 255, 0.08);
 	}
-	:global(:root[data-theme='dark']) .ps-wake:hover:not(:disabled),
-	:global(:root.dark) .ps-wake:hover:not(:disabled),
-	:global(:root[data-theme='dark']) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
-	:global(:root.dark) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
-		background: rgba(255, 255, 255, 0.13);
+
+	@media (hover: hover) and (pointer: fine) {
+		@media (prefers-color-scheme: dark) {
+			:global(:root:not(.light):not([data-theme='light'])) .ps-wake:hover:not(:disabled),
+			:global(:root:not(.light):not([data-theme='light']))
+				.ps-wake-hit:hover:not(:disabled)
+				.ps-wake-pill {
+				background: rgba(255, 255, 255, 0.13);
+			}
+		}
+		:global(:root[data-theme='dark']) .ps-wake:hover:not(:disabled),
+		:global(:root.dark) .ps-wake:hover:not(:disabled),
+		:global(:root[data-theme='dark']) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
+		:global(:root.dark) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
+			background: rgba(255, 255, 255, 0.13);
+		}
 	}
 
 	.ps-check {

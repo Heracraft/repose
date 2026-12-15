@@ -225,7 +225,7 @@
 			<input
 				id="nm-repo"
 				type="text"
-				class="ghp-input ws-mono"
+				class="ghp-input"
 				value={query}
 				placeholder={hosted && connected === true
 					? 'Search or paste owner/repo'
@@ -300,10 +300,8 @@
 								{disabled}
 								onclick={() => pickRepo(item)}
 							>
-								<span class="ghp-row-left">
-									<span class="ghp-owner ws-mono">{item.owner}/</span><span
-										class="ghp-repo ws-mono">{item.repo}</span
-									>
+								<span class="ghp-row-left ws-mono">
+									<span class="ghp-owner">{item.owner}/</span><span class="ghp-repo">{item.repo}</span>
 								</span>
 								<span class="ghp-row-right">
 									{#if !item.push}
@@ -357,7 +355,7 @@
 	.ghp-label {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 8px;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		color: var(--ws-ink-2);
@@ -366,28 +364,31 @@
 	.ghp-opt {
 		font-size: var(--ws-text-xs);
 		font-weight: 400;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.ghp-refresh {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		height: 24px;
-		padding: 0 7px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
+		height: var(--ws-btn-sm-h, 28px);
+		padding: 0 9px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-btn-sm, 6px);
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-xs);
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.ghp-refresh:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-		border-color: var(--ws-border-strong);
+	@media (hover: hover) and (pointer: fine) {
+		.ghp-refresh:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-hover);
+		}
 	}
 	.ghp-refresh:disabled {
 		opacity: 0.6;
@@ -422,17 +423,19 @@
 
 	.ghp-input {
 		width: 100%;
-		height: 36px;
+		height: var(--ws-input-h, 36px);
 		padding: 0 10px 0 30px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: var(--ws-canvas-bg);
 		color: var(--ws-ink);
+		font-family: var(--hk-font-sans);
 		font-size: var(--ws-text-md);
 		outline: none;
+		box-sizing: border-box;
 	}
 	.ghp-input::placeholder {
-		color: var(--ws-ink-muted);
+		color: var(--ws-ink-3);
 	}
 	.ghp-input:focus {
 		border-color: var(--ws-accent);
@@ -498,10 +501,6 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.ghp-clear:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.ghp-cta-bar {
 		display: flex;
@@ -536,9 +535,6 @@
 		text-decoration: none;
 		white-space: nowrap;
 	}
-	.ghp-cta-link:hover {
-		text-decoration: underline;
-	}
 
 	.ghp-note {
 		margin: 0;
@@ -566,10 +562,6 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.ghp-custom-row:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
-		border-color: var(--ws-border-hover);
-	}
 
 	.ghp-list-box {
 		border: 1px solid var(--ws-border-strong);
@@ -581,6 +573,7 @@
 	.ghp-list {
 		max-height: 168px;
 		overflow-y: auto;
+		overscroll-behavior: contain;
 	}
 
 	.ghp-row {
@@ -589,39 +582,58 @@
 		justify-content: space-between;
 		gap: 8px;
 		width: 100%;
-		min-height: 34px;
-		padding: 6px 10px;
+		min-height: 36px;
+		padding: 6px 12px;
 		border: 0;
 		border-bottom: 1px solid var(--ws-border-soft);
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
 		text-align: left;
 		cursor: pointer;
 	}
 	.ghp-row:last-child {
 		border-bottom: 0;
 	}
-	.ghp-row:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.ghp-row:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
+		.ghp-custom-row:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			border-color: var(--ws-border-hover);
+		}
+		.ghp-clear:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.ghp-cta-link:hover {
+			text-decoration: underline;
+		}
+		.ghp-more:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
 	}
 
 	.ghp-row-left {
 		display: inline-flex;
-		align-items: center;
+		align-items: baseline;
 		gap: 0;
 		min-width: 0;
+		font-size: var(--ws-text-md);
+		line-height: 1.4;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
 	.ghp-custom-row .ghp-row-left {
+		align-items: center;
 		gap: 6px;
 	}
 
 	.ghp-owner {
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.ghp-repo {
@@ -639,7 +651,7 @@
 	.ghp-row-meta,
 	.ghp-ro {
 		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 		flex: none;
 	}
 
@@ -649,9 +661,9 @@
 	}
 
 	.ghp-empty {
-		padding: 12px 10px;
+		padding: 12px 12px;
 		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.ghp-list-foot {
@@ -659,19 +671,19 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
-		padding: 6px 10px;
+		padding: 10px 12px;
 		border-top: 1px solid var(--ws-border-soft);
 		background: var(--ws-surface-subtle);
 	}
 
 	.ghp-count {
 		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.ghp-more {
 		border: 0;
-		padding: 2px 6px;
+		padding: 3px 8px;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-accent);
@@ -680,23 +692,33 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.ghp-more:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+
+	@media (pointer: coarse) {
+		.ghp-input {
+			height: 40px;
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {
 		.ghp-input {
-			min-height: 44px;
-			height: 44px;
+			height: 40px;
 			font-size: 16px;
+			line-height: 1.25;
 		}
 		.ghp-row,
 		.ghp-custom-row {
 			min-height: 44px;
 		}
 		.ghp-refresh {
-			min-height: 32px;
-			padding: 0 10px;
+			height: 28px;
+			padding: 0 9px;
+			font-size: 12px;
+		}
+		.ghp-refresh::after {
+			content: '';
+			position: absolute;
+			inset: -8px -4px;
 		}
 		.ghp-clear {
 			width: 36px;

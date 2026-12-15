@@ -164,10 +164,6 @@
 		flex: none;
 		white-space: nowrap;
 	}
-	.origin-toggle:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
 
 	.origin-details {
 		display: flex;
@@ -214,9 +210,13 @@
 		font-size: var(--ws-text-sm);
 		cursor: pointer;
 	}
-	.origin-copy:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+
+	@media (hover: hover) and (pointer: fine) {
+		.origin-toggle:hover,
+		.origin-copy:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
 	}
 
 	.origin-payload {

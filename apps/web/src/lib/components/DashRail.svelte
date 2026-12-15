@@ -277,7 +277,9 @@
 								{/if}
 							</span>
 							<span class="label">{place.label}</span>
-							{#if place.id === 'questions' && waiting > 0}
+							{#if place.id === 'workspace'}
+								<span class="beta-tag" aria-hidden="true">Beta</span>
+							{:else if place.id === 'questions' && waiting > 0}
 								<span class="qcount" aria-hidden="true">
 									<span class="hk-dot hk-dot--warn"></span>
 									<span class="hk-num" data-testid="pending-questions">{waiting}</span>
@@ -464,7 +466,8 @@
 	.rail-brand,
 	.group,
 	.rail-foot,
-	.qcount {
+	.qcount,
+	.beta-tag {
 		display: none;
 	}
 	.rail-scroll {
@@ -673,6 +676,21 @@
 			font-size: 0.75rem;
 			font-weight: 500;
 			color: var(--hk-text);
+		}
+		.beta-tag {
+			display: inline-flex;
+			align-items: center;
+			height: 1.125rem;
+			margin-left: auto;
+			padding: 0 0.375rem;
+			border-radius: 999px;
+			border: 1px solid var(--hk-border);
+			background: var(--hk-surface-2);
+			color: var(--hk-text-2);
+			font-size: 0.65rem;
+			font-weight: 500;
+			letter-spacing: 0.01em;
+			line-height: 1;
 		}
 		.qcount .hk-dot {
 			width: 6px;

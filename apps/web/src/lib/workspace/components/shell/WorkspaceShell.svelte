@@ -22,6 +22,9 @@
 	let isDrawerRail = $derived(!mobileQuery.current && tabletQuery.current);
 
 	let workspaceAreaEl = $state<HTMLDivElement | null>(null);
+	let mobTabsEl = $state<HTMLDivElement | null>(null);
+	let mobTabsFadeLeft = $state(false);
+	let mobTabsFadeRight = $state(false);
 	let draggingRail = $state(false);
 	let draggingInspector = $state(false);
 
@@ -29,6 +32,48 @@
 		!isMobile && workspaceStore.inspectorMode !== null && workspaceStore.inspectorFullWidth
 	);
 	let isMachineInspector = $derived(workspaceStore.inspectorMode === 'machine');
+
+	let mobileView = $derived<'inbox' | 'chat' | 'preview' | 'project'>(
+		workspaceStore.mobileTab === 'inbox'
+			? 'inbox'
+			: workspaceStore.mobileTab === 'preview'
+				? 'preview'
+				: workspaceStore.mobileTab === 'project'
+					? 'project'
+					: 'chat'
+	);
+
+	function updateMobTabsFade(): void {
+		const el = mobTabsEl;
+		if (!el) {
+			mobTabsFadeLeft = false;
+			mobTabsFadeRight = false;
+			return;
+		}
+		const maxScroll = el.scrollWidth - el.clientWidth;
+		mobTabsFadeLeft = maxScroll > 2 && el.scrollLeft > 2;
+		mobTabsFadeRight = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+	}
+
+	$effect(() => {
+		if (!isMobile || mobileView !== 'project') {
+			mobTabsFadeLeft = false;
+			mobTabsFadeRight = false;
+			return;
+		}
+		const el = mobTabsEl;
+		if (!el) return;
+		const raf = requestAnimationFrame(updateMobTabsFade);
+		if (typeof ResizeObserver === 'undefined') {
+			return () => cancelAnimationFrame(raf);
+		}
+		const ro = new ResizeObserver(updateMobTabsFade);
+		ro.observe(el);
+		return () => {
+			cancelAnimationFrame(raf);
+			ro.disconnect();
+		};
+	});
 
 	let inspectorWidthStyle = $derived.by(() => {
 		if (isInspectorFull) return undefined;
@@ -60,11 +105,13 @@
 
 	const MACHINE_TABS: readonly { id: MachineInspectorTab; label: string }[] = [
 		{ id: 'overview', label: 'Overview' },
-		{ id: 'agents', label: 'Agents' },
-		{ id: 'access', label: 'Access' },
-		{ id: 'automations', label: 'Automations' },
-		{ id: 'snapshots', label: 'Snapshots' }
+		{ id: 'access', label: 'Access' }
 	];
+	let isSecondaryMachineTab = $derived(
+		workspaceStore.machineInspectorTab === 'snapshots' ||
+			workspaceStore.machineInspectorTab === 'automations' ||
+			workspaceStore.machineInspectorTab === 'agents'
+	);
 
 	function setMobilePreview(kind: 'preview' | 'browser'): void {
 		if (kind === 'browser') {
@@ -175,13 +222,13 @@
 								onClose={() => workspaceStore.closeFileViewer()}
 							/>
 						</div>
-					{:else if workspaceStore.mobileTab === 'inbox'}
+					{:else if mobileView === 'inbox'}
 						<MobileInboxView />
-					{:else if workspaceStore.mobileTab === 'chat'}
+					{:else if mobileView === 'chat'}
 						<section class="ws-canvas-slot" aria-label="Agent conversation">
 							<AgentCanvas />
 						</section>
-					{:else if workspaceStore.mobileTab === 'preview'}
+					{:else if mobileView === 'preview'}
 						<div class="ws-mob-pane">
 							<div class="ws-mob-subbar-wrap">
 								<div class="ws-mob-subbar" role="tablist" aria-label="Preview mode">
@@ -214,26 +261,36 @@
 								<RightInspector showClose={false} />
 							</div>
 						</div>
-					{:else if workspaceStore.mobileTab === 'project'}
+					{:else if mobileView === 'project'}
 						<div class="ws-mob-pane">
-							<div class="ws-mob-tabs" role="tablist" aria-label="Machine sections">
-								{#each MACHINE_TABS as tab (tab.id)}
-									{@const active = workspaceStore.machineInspectorTab === tab.id}
-									<button
-										type="button"
-										role="tab"
-										aria-selected={active}
-										class="ws-mob-tab ws-interactive"
-										class:is-active={active}
-										onclick={() => setMobileMachineTab(tab.id)}
-									>
-										<span>{tab.label}</span>
-										{#if tab.id === 'access' && pendingAccessCount > 0}
-											<span class="ws-mob-tab-badge ws-tabular">{pendingAccessCount}</span>
-										{/if}
-									</button>
-								{/each}
-							</div>
+							{#if !isSecondaryMachineTab}
+								<div
+									bind:this={mobTabsEl}
+									class="ws-mob-tabs"
+									class:has-fade-left={mobTabsFadeLeft}
+									class:has-fade-right={mobTabsFadeRight}
+									role="tablist"
+									aria-label="Machine sections"
+									onscroll={updateMobTabsFade}
+								>
+									{#each MACHINE_TABS as tab (tab.id)}
+										{@const active = workspaceStore.machineInspectorTab === tab.id}
+										<button
+											type="button"
+											role="tab"
+											aria-selected={active}
+											class="ws-mob-tab ws-interactive"
+											class:is-active={active}
+											onclick={() => setMobileMachineTab(tab.id)}
+										>
+											<span>{tab.label}</span>
+											{#if tab.id === 'access' && pendingAccessCount > 0}
+												<span class="ws-mob-tab-badge ws-tabular">{pendingAccessCount}</span>
+											{/if}
+										</button>
+									{/each}
+								</div>
+							{/if}
 							<div class="ws-slot-fill">
 								<RightInspector showClose={false} />
 							</div>
@@ -241,7 +298,9 @@
 					{/if}
 				</div>
 
-				<MobileNav />
+				{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox'}
+					<MobileNav />
+				{/if}
 			{:else}
 				<section class="ws-canvas-slot" aria-label="Agent conversation">
 					<AgentCanvas />
@@ -302,6 +361,7 @@
 		width: 100%;
 		height: 100%;
 		overflow: hidden;
+		overscroll-behavior: none;
 		background: var(--ws-rail-bg);
 	}
 
@@ -335,6 +395,7 @@
 		width: var(--ws-rail-w, 264px);
 		max-width: 86vw;
 		z-index: 50;
+		overscroll-behavior: contain;
 		border-right: 1px solid var(--ws-border-soft);
 		box-shadow: var(--ws-pop-shadow);
 	}
@@ -377,7 +438,11 @@
 		background: transparent;
 		z-index: 30;
 	}
-	.ws-resize-x--inspector:hover,
+	@media (hover: hover) and (pointer: fine) {
+		.ws-resize-x--inspector:hover {
+			background: transparent;
+		}
+	}
 	.ws-resize-x--inspector[data-dragging='true'] {
 		background: transparent;
 	}
@@ -428,53 +493,68 @@
 	}
 
 	.ws-mob-subbar-wrap {
-		padding: 6px 10px;
+		padding: 0 16px;
 		border-bottom: 1px solid var(--ws-border-soft);
 		background: var(--ws-canvas-bg);
 		flex: none;
 	}
 
 	.ws-mob-subbar {
-		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 4px;
-		padding: 4px;
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
+		display: flex;
+		align-items: stretch;
+		gap: 18px;
 	}
 
 	.ws-mob-subbtn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		gap: 5px;
-		min-height: 44px;
-		padding: 0 8px;
+		height: 36px;
+		padding: 0 2px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 13px;
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.ws-mob-subbtn:active {
+		transform: scale(0.97);
+	}
+	.ws-mob-subbtn::before {
+		content: '';
+		position: absolute;
+		inset: -4px -6px;
 	}
 
 	.ws-mob-subbtn.is-active {
-		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		font-weight: 600;
-		box-shadow: var(--ws-seg-shadow);
+	}
+	.ws-mob-subbtn.is-active::after {
+		content: '';
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: 2px;
+		border-radius: 2px 2px 0 0;
+		background: var(--ws-tab-active-underline, var(--ws-ink));
 	}
 
 	.ws-mob-subbadge {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		min-width: 18px;
-		height: 18px;
+		min-width: 17px;
+		height: 17px;
 		padding: 0 5px;
 		border-radius: var(--ws-radius-pill);
 		background: color-mix(in srgb, var(--hk-text) 10%, transparent);
@@ -483,15 +563,47 @@
 		font-weight: 600;
 	}
 
-	/* Mobile 4-Tab Underline Bar for Machine Inspector */
+	/* Mobile 2-Tab Underline Bar for Machine Inspector (Overview | Access) */
 	.ws-mob-tabs {
 		display: flex;
 		align-items: stretch;
-		justify-content: space-between;
-		padding: 0 6px;
+		justify-content: flex-start;
+		gap: 20px;
+		padding: 0 16px;
 		border-bottom: 1px solid var(--ws-border-soft);
 		background: var(--ws-canvas-bg);
+		overflow-x: auto;
+		overscroll-behavior-x: contain;
+		scrollbar-width: none;
+		-webkit-overflow-scrolling: touch;
 		flex: none;
+	}
+	.ws-mob-tabs::-webkit-scrollbar {
+		display: none;
+	}
+	.ws-mob-tabs.has-fade-right {
+		mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+		-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+	}
+	.ws-mob-tabs.has-fade-left {
+		mask-image: linear-gradient(to right, transparent 0, #000 28px);
+		-webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px);
+	}
+	.ws-mob-tabs.has-fade-left.has-fade-right {
+		mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 28px,
+			#000 calc(100% - 28px),
+			transparent 100%
+		);
+		-webkit-mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 28px,
+			#000 calc(100% - 28px),
+			transparent 100%
+		);
 	}
 
 	.ws-mob-tab {
@@ -499,19 +611,25 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 5px;
-		flex: 1 1 auto;
+		gap: 4px;
+		flex: none;
 		min-height: 44px;
-		min-width: 44px;
-		padding: 0 6px;
+		min-width: 0;
+		padding: 0 2px;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: 13px;
 		font-weight: 500;
 		cursor: pointer;
 		white-space: nowrap;
+		transition:
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.ws-mob-tab:active {
+		transform: scale(0.97);
 	}
 
 	.ws-mob-tab.is-active {
@@ -522,12 +640,12 @@
 	.ws-mob-tab.is-active::after {
 		content: '';
 		position: absolute;
-		left: 6px;
-		right: 6px;
+		left: 0;
+		right: 0;
 		bottom: 0;
 		height: 2px;
 		border-radius: 2px 2px 0 0;
-		background: var(--ws-ink);
+		background: var(--ws-tab-active-underline, var(--ws-ink));
 	}
 
 	.ws-mob-tab-badge {

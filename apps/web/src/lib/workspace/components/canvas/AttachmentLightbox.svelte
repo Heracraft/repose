@@ -294,10 +294,6 @@
 		text-decoration: none;
 		cursor: pointer;
 	}
-	.lb-icon-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 
 	.lb-stage {
 		position: relative;
@@ -347,8 +343,14 @@
 		cursor: pointer;
 		z-index: 2;
 	}
-	.lb-nav:hover {
-		border-color: var(--ws-border-hover);
+	@media (hover: hover) and (pointer: fine) {
+		.lb-icon-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.lb-nav:hover {
+			border-color: var(--ws-border-hover);
+		}
 	}
 	.lb-nav--prev {
 		left: 12px;

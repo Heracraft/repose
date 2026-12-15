@@ -10,6 +10,16 @@
 	import type { GitBranchInfo, Worktree } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 
+	let {
+		embedded = false,
+		externalPopup = null,
+		onCloseExternal
+	}: {
+		embedded?: boolean;
+		externalPopup?: 'worktree' | 'branch' | null;
+		onCloseExternal?: () => void;
+	} = $props();
+
 	let rootEl = $state<HTMLDivElement | null>(null);
 	let stripWidth = $state(600);
 	let isCompactStrip = $state(false);
@@ -24,6 +34,8 @@
 	});
 
 	let openPopup = $state<'worktree' | 'branch' | null>(null);
+	let activePopup = $derived<'worktree' | 'branch' | null>(externalPopup ?? openPopup);
+
 	let creatingWorktree = $state(false);
 	let newWtBranch = $state('');
 	let newWtFromRemote = $state(false);
@@ -43,9 +55,7 @@
 	const gitBranches = $derived(workspaceStore.gitBranches);
 
 	const worktrees = $derived<Worktree[]>(
-		gitBranches?.worktrees?.length
-			? gitBranches.worktrees
-			: (gitState?.worktrees ?? [])
+		gitBranches?.worktrees?.length ? gitBranches.worktrees : (gitState?.worktrees ?? [])
 	);
 
 	const activeWorktreePath = $derived(
@@ -66,29 +76,22 @@
 	});
 
 	const currentBranch = $derived(
-		gitBranches?.current_branch ||
-			currentWorktree?.branch ||
-			activeThread?.branch ||
-			''
+		gitBranches?.current_branch || currentWorktree?.branch || activeThread?.branch || ''
 	);
 
 	const openPR = $derived(gitBranches?.pr);
 	const safePrUrl = $derived(safeHttpUrl(openPR?.url));
 	const isGitRepo = $derived(gitBranches ? gitBranches.is_git_repo : worktrees.length > 0);
+	const isNonDefaultWorktree = $derived(Boolean(currentWorktree && currentWorktree.is_primary === false));
+
+	// Only show the whisper-minimal inline footer strip when the user is actively on a
+	// non-default worktree or has an open PR. Default checkout (single worktree / main)
+	// stays clean and quiet; branch/worktree switching remains reachable via the + menu.
+	const showInlineStrip = $derived(Boolean(machine && (isNonDefaultWorktree || openPR)));
 
 	const branchDisplay = $derived(
-		currentBranch
-			? middleTruncateBranch(currentBranch, isCompactStrip ? 16 : 26)
-			: 'No branch'
+		currentBranch ? middleTruncateBranch(currentBranch, isCompactStrip ? 18 : 28) : 'No branch'
 	);
-
-	const worktreeLabel = $derived.by(() => {
-		if (!currentWorktree) return 'Current checkout';
-		if (currentWorktree.is_primary) {
-			return isCompactStrip ? currentWorktree.name : 'Current checkout';
-		}
-		return currentWorktree.name;
-	});
 
 	const filteredBranches = $derived.by<GitBranchInfo[]>(() => {
 		const list = gitBranches?.branches ?? [];
@@ -106,35 +109,61 @@
 		);
 	});
 
-	function handleWindowClick(e: MouseEvent): void {
-		if (!openPopup || !(e.target instanceof Node)) return;
-		if (rootEl && !rootEl.contains(e.target)) {
-			openPopup = null;
+	$effect(() => {
+		if (externalPopup === 'branch') {
+			branchQuery = '';
 			creatingWorktree = false;
+			void workspaceStore.refreshGitBranches(activeWorktreePath || undefined);
+			requestAnimationFrame(() => branchSearchEl?.focus());
+		} else if (externalPopup === 'worktree') {
+			creatingWorktree = false;
+		}
+	});
+
+	function closeAll(): void {
+		openPopup = null;
+		creatingWorktree = false;
+		onCloseExternal?.();
+	}
+
+	function handleWindowClick(e: MouseEvent): void {
+		if (!activePopup || !(e.target instanceof Node)) return;
+		if (rootEl && !rootEl.contains(e.target)) {
+			closeAll();
 		}
 	}
 
 	function handleWindowKey(e: KeyboardEvent): void {
-		if (e.key === 'Escape' && openPopup) {
+		if (e.key === 'Escape' && activePopup) {
 			e.preventDefault();
-			openPopup = null;
-			creatingWorktree = false;
+			closeAll();
 		}
-	}
-
-	function toggleWorktreeMenu(): void {
-		if (isLocked) {
-			void copyCheckoutPath();
-			return;
-		}
-		creatingWorktree = false;
-		openPopup = openPopup === 'worktree' ? null : 'worktree';
 	}
 
 	function toggleBranchMenu(): void {
 		if (!isGitRepo) return;
-		openPopup = openPopup === 'branch' ? null : 'branch';
-		if (openPopup === 'branch') {
+		if (activePopup === 'branch') {
+			closeAll();
+			return;
+		}
+		onCloseExternal?.();
+		creatingWorktree = false;
+		openPopup = 'branch';
+		branchQuery = '';
+		void workspaceStore.refreshGitBranches(activeWorktreePath || undefined);
+		requestAnimationFrame(() => branchSearchEl?.focus());
+	}
+
+	function switchPopupTab(tab: 'branch' | 'worktree'): void {
+		creatingWorktree = false;
+		if (externalPopup) {
+			// Local override once switched inside the open popover
+			openPopup = tab;
+			onCloseExternal?.();
+		} else {
+			openPopup = tab;
+		}
+		if (tab === 'branch') {
 			branchQuery = '';
 			void workspaceStore.refreshGitBranches(activeWorktreePath || undefined);
 			requestAnimationFrame(() => branchSearchEl?.focus());
@@ -153,8 +182,7 @@
 	}
 
 	async function selectExistingWorktree(path: string): Promise<void> {
-		openPopup = null;
-		creatingWorktree = false;
+		closeAll();
 		try {
 			if (activeThread && !workspaceStore.draftNewThread) {
 				await workspaceStore.updateThreadSettings({ worktree: path });
@@ -181,7 +209,7 @@
 			});
 			newWtBranch = '';
 			creatingWorktree = false;
-			openPopup = null;
+			closeAll();
 			await selectExistingWorktree(res.worktree.path);
 			toast.success(`Created worktree on ${res.worktree.branch}`);
 		} catch (err) {
@@ -194,14 +222,13 @@
 	async function pickBranch(branch: GitBranchInfo): Promise<void> {
 		if (!machine || branchBusy) return;
 		if (branch.is_current) {
-			openPopup = null;
+			closeAll();
 			return;
 		}
 		if (isWorking) {
 			toast.error('Cannot switch branches while a turn is running');
 			return;
 		}
-		// If checked out in another worktree, switch to that worktree when unlocked.
 		if (branch.worktree_path && branch.worktree_path !== activeWorktreePath) {
 			if (isLocked) {
 				toast.error(`Branch ${branch.name} is checked out in another worktree`);
@@ -217,7 +244,7 @@
 				branch: branch.name,
 				create: false
 			});
-			openPopup = null;
+			closeAll();
 			await workspaceStore.refreshGit(activeWorktreePath || undefined);
 			toast.success(`Switched to ${branch.name}`);
 		} catch (err) {
@@ -240,8 +267,8 @@
 				branch: sanitizedNewBranch,
 				create: true
 			});
-			openPopup = null;
 			branchQuery = '';
+			closeAll();
 			await workspaceStore.refreshGit(activeWorktreePath || undefined);
 			toast.success(`Created branch ${res.branch}`);
 		} catch (err) {
@@ -254,46 +281,59 @@
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
 
-{#if machine && (isGitRepo || activeWorktreePath)}
+{#if machine && (showInlineStrip || activePopup)}
 	<div
-		class="ccs-strip"
-		class:is-compact={isCompactStrip}
+		class="ccs-root"
+		class:ccs-root--pop-only={!showInlineStrip}
 		bind:this={rootEl}
 		bind:clientWidth={stripWidth}
-		role="region"
-		aria-label="Checkout and branch context"
 	>
-		<!-- Left: Workspace / Worktree selector (or locked path pill after turn 1) -->
-		<div class="ccs-anchor">
-			{#if isLocked}
-				<button
-					type="button"
-					class="ccs-pill ccs-pill--locked ws-interactive"
-					title={activeWorktreePath ? `${activeWorktreePath} (click to copy)` : 'Copy checkout path'}
-					onclick={() => void copyCheckoutPath()}
-				>
-					<Icons name={currentWorktree?.is_primary === false ? 'layers' : 'folder'} size={12} />
-					<span class="ccs-trunc">{worktreeLabel}</span>
-					<Icons name="copy" size={11} />
-				</button>
-			{:else}
-				<button
-					type="button"
-					class="ccs-pill ws-interactive"
-					aria-haspopup="menu"
-					aria-expanded={openPopup === 'worktree'}
-					title={activeWorktreePath || 'Choose checkout or create a worktree'}
-					onclick={toggleWorktreeMenu}
-				>
-					<Icons name={currentWorktree?.is_primary === false ? 'layers' : 'folder'} size={12} />
-					<span class="ccs-trunc">{worktreeLabel}</span>
-					<Icons name="chevron-down" size={11} />
-				</button>
-			{/if}
+		{#if activePopup}
+			<div
+				class="ccs-pop"
+				class:ccs-pop--anchored={!showInlineStrip}
+				role="dialog"
+				aria-label={activePopup === 'worktree' ? 'Switch worktree' : 'Switch or create branch'}
+			>
+				<div class="ccs-pop-tabs" role="tablist" aria-label="Git context">
+					{#if isGitRepo}
+						<button
+							type="button"
+							role="tab"
+							aria-selected={activePopup === 'branch'}
+							class="ccs-pop-tab ws-interactive"
+							class:is-active={activePopup === 'branch'}
+							onclick={() => switchPopupTab('branch')}
+						>
+							<Icons name="git-branch" size={12} />
+							<span>Branches</span>
+						</button>
+					{/if}
+					<button
+						type="button"
+						role="tab"
+						aria-selected={activePopup === 'worktree'}
+						class="ccs-pop-tab ws-interactive"
+						class:is-active={activePopup === 'worktree'}
+						onclick={() => switchPopupTab('worktree')}
+					>
+						<Icons name="layers" size={12} />
+						<span>Worktrees</span>
+					</button>
+					{#if activeWorktreePath}
+						<button
+							type="button"
+							class="ccs-copy-path ws-interactive"
+							title={`Copy path: ${activeWorktreePath}`}
+							aria-label="Copy checkout path"
+							onclick={() => void copyCheckoutPath()}
+						>
+							<Icons name="copy" size={12} />
+						</button>
+					{/if}
+				</div>
 
-			{#if openPopup === 'worktree' && !isLocked}
-				<div class="ccs-pop ccs-pop--left" role="menu" aria-label="Checkout mode">
-					<div class="ccs-pop-head">Checkout</div>
+				{#if activePopup === 'worktree'}
 					{#if creatingWorktree}
 						<form
 							class="ccs-new-wt-form"
@@ -330,219 +370,229 @@
 									class="ccs-mini-btn ccs-mini-btn--primary ws-interactive"
 									disabled={wtBusy}
 								>
-									{wtBusy ? 'Creating…' : 'Create worktree'}
+									{wtBusy ? 'Creating…' : 'Create'}
 								</button>
 							</div>
 						</form>
 					{:else}
-						{#each worktrees as wt (wt.path)}
-							<button
-								type="button"
-								role="menuitem"
-								class="ccs-item ws-interactive"
-								class:is-selected={wt.path === activeWorktreePath}
-								onclick={() => void selectExistingWorktree(wt.path)}
-							>
-								<span class="ccs-item-main">
-									<Icons name={wt.is_primary ? 'folder' : 'layers'} size={12} />
-									<span class="ccs-item-title">
-										{wt.is_primary ? 'Current checkout' : wt.name}
-									</span>
-								</span>
-								<span class="ccs-item-right">
-									<span class="ccs-micro-badge ws-mono">{middleTruncateBranch(wt.branch, 16)}</span>
-									{#if wt.path === activeWorktreePath}
-										<Icons name="check" size={12} />
-									{/if}
-								</span>
-							</button>
-						{/each}
-						{#if isGitRepo}
-							<div class="ccs-div"></div>
-							<button
-								type="button"
-								role="menuitem"
-								class="ccs-item ccs-item--create ws-interactive"
-								onclick={() => {
-									creatingWorktree = true;
-								}}
-							>
-								<span class="ccs-item-main">
-									<Icons name="plus" size={12} />
-									<span>New worktree…</span>
-								</span>
-							</button>
-						{/if}
-					{/if}
-				</div>
-			{/if}
-		</div>
-
-		<!-- Right: Open PR status pill + searchable Branch Combobox -->
-		<div class="ccs-right">
-			{#if openPR}
-				{#if safePrUrl}
-					<!-- eslint-disable svelte/no-navigation-without-resolve -- external PR URL -->
-					<a
-						class="ccs-pr-pill ws-interactive ws-tabular"
-						href={safePrUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						title={`${openPR.title} (${openPR.head_ref_name || currentBranch} → ${openPR.base_ref_name || gitBranches?.default_branch || 'main'})`}
-					>
-						<span class="ccs-pr-dot" class:is-draft={openPR.is_draft} aria-hidden="true"></span>
-						<span class="ws-mono">#{openPR.number}</span>
-						{#if !isCompactStrip}
-							<span class="ccs-pr-state">{openPR.is_draft ? 'Draft' : 'PR'}</span>
-						{/if}
-						<Icons name="external" size={10} />
-					</a>
-					<!-- eslint-enable svelte/no-navigation-without-resolve -->
-				{:else}
-					<span
-						class="ccs-pr-pill ws-tabular"
-						title={`${openPR.title} (${openPR.head_ref_name || currentBranch} → ${openPR.base_ref_name || gitBranches?.default_branch || 'main'})`}
-					>
-						<span class="ccs-pr-dot" class:is-draft={openPR.is_draft} aria-hidden="true"></span>
-						<span class="ws-mono">#{openPR.number}</span>
-						{#if !isCompactStrip}
-							<span class="ccs-pr-state">{openPR.is_draft ? 'Draft' : 'PR'}</span>
-						{/if}
-					</span>
-				{/if}
-			{/if}
-
-			{#if isGitRepo}
-				<div class="ccs-anchor">
-					<button
-						type="button"
-						class="ccs-pill ccs-pill--branch ws-mono ws-interactive"
-						aria-haspopup="listbox"
-						aria-expanded={openPopup === 'branch'}
-						title={currentBranch || 'Switch branch'}
-						onclick={toggleBranchMenu}
-					>
-						<Icons name="git-branch" size={12} />
-						<span class="ccs-trunc">{branchDisplay}</span>
-						<Icons name="chevron-down" size={11} />
-					</button>
-
-					{#if openPopup === 'branch'}
-						<div class="ccs-pop ccs-pop--right" role="dialog" aria-label="Switch or create branch">
-							<div class="ccs-search-wrap">
-								<Icons name="search" size={12} />
-								<input
-									bind:this={branchSearchEl}
-									type="text"
-									class="ccs-search-input ws-mono"
-									bind:value={branchQuery}
-									placeholder="Filter or create branch…"
-									aria-label="Filter or create branch"
-									onkeydown={(e) => {
-										if (e.key === 'Enter' && sanitizedNewBranch && !exactBranchExists) {
-											e.preventDefault();
-											void createAndCheckoutBranch();
+						<div class="ccs-list ws-scroll">
+							{#each worktrees as wt (wt.path)}
+								<button
+									type="button"
+									class="ccs-item ws-interactive"
+									class:is-selected={wt.path === activeWorktreePath}
+									disabled={isLocked && wt.path !== activeWorktreePath}
+									onclick={() => {
+										if (isLocked) {
+											void copyCheckoutPath();
+										} else {
+											void selectExistingWorktree(wt.path);
 										}
 									}}
-								/>
-							</div>
-
-							<div class="ccs-branch-list ws-scroll" role="listbox">
-								{#if sanitizedNewBranch && !exactBranchExists}
-									<button
-										type="button"
-										class="ccs-item ccs-item--create ws-interactive"
-										disabled={branchBusy}
-										onclick={() => void createAndCheckoutBranch()}
-									>
-										<span class="ccs-item-main">
-											<Icons name="plus" size={12} />
-											<span>
-												Create new branch <strong class="ws-mono">"{sanitizedNewBranch}"</strong>
+								>
+									<span class="ccs-item-main">
+										<Icons name={wt.is_primary ? 'folder' : 'layers'} size={13} />
+										<span class="ccs-item-title">
+											{wt.is_primary ? 'Main checkout' : wt.name}
+										</span>
+									</span>
+									<span class="ccs-item-right">
+										<span class="ccs-micro-badge ws-mono">
+											{middleTruncateBranch(wt.branch, 16)}
+										</span>
+										{#if wt.path === activeWorktreePath}
+											<span class="ccs-check" aria-hidden="true">
+												<Icons name="check" size={13} />
 											</span>
-										</span>
-									</button>
-								{/if}
-
-								{#each filteredBranches as b (b.name + (b.is_remote ? ':r' : ':l'))}
-									<button
-										type="button"
-										role="option"
-										aria-selected={b.is_current}
-										class="ccs-item ws-interactive"
-										class:is-selected={b.is_current}
-										disabled={branchBusy}
-										onclick={() => void pickBranch(b)}
-									>
-										<span class="ccs-item-main">
-											<Icons name="git-branch" size={12} />
-											<span class="ccs-branch-name ws-mono" title={b.name}>
-												{middleTruncateBranch(b.name, 26)}
-											</span>
-										</span>
-										<span class="ccs-badges">
-											{#if b.is_current}
-												<span class="ccs-micro-badge ccs-micro-badge--strong">current</span>
-											{/if}
-											{#if b.worktree_path && !b.is_current}
-												<span class="ccs-micro-badge">worktree</span>
-											{/if}
-											{#if b.is_remote}
-												<span class="ccs-micro-badge">remote</span>
-											{/if}
-											{#if b.is_default}
-												<span class="ccs-micro-badge">default</span>
-											{/if}
-										</span>
-									</button>
-								{:else}
-									{#if !sanitizedNewBranch}
-										<div class="ccs-empty">No branches found</div>
-									{/if}
-								{/each}
-							</div>
+										{/if}
+									</span>
+								</button>
+							{/each}
+							{#if isGitRepo && !isLocked}
+								<div class="ccs-div"></div>
+								<button
+									type="button"
+									class="ccs-item ccs-item--create ws-interactive"
+									onclick={() => {
+										creatingWorktree = true;
+									}}
+								>
+									<span class="ccs-item-main">
+										<Icons name="plus" size={13} />
+										<span>New worktree…</span>
+									</span>
+								</button>
+							{/if}
 						</div>
 					{/if}
-				</div>
-			{/if}
-		</div>
+				{:else if activePopup === 'branch'}
+					<div class="ccs-search-wrap">
+						<Icons name="search" size={12} />
+						<input
+							bind:this={branchSearchEl}
+							type="text"
+							class="ccs-search-input ws-mono"
+							bind:value={branchQuery}
+							placeholder="Filter or create branch…"
+							aria-label="Filter or create branch"
+							onkeydown={(e) => {
+								if (e.key === 'Enter' && sanitizedNewBranch && !exactBranchExists) {
+									e.preventDefault();
+									void createAndCheckoutBranch();
+								}
+							}}
+						/>
+					</div>
+
+					<div class="ccs-list ws-scroll" role="listbox">
+						{#if sanitizedNewBranch && !exactBranchExists}
+							<button
+								type="button"
+								class="ccs-item ccs-item--create ws-interactive"
+								disabled={branchBusy}
+								onclick={() => void createAndCheckoutBranch()}
+							>
+								<span class="ccs-item-main">
+									<Icons name="plus" size={13} />
+									<span>
+										Create <strong class="ws-mono">"{sanitizedNewBranch}"</strong>
+									</span>
+								</span>
+							</button>
+						{/if}
+
+						{#each filteredBranches as b (b.name + (b.is_remote ? ':r' : ':l'))}
+							<button
+								type="button"
+								role="option"
+								aria-selected={b.is_current}
+								class="ccs-item ws-interactive"
+								class:is-selected={b.is_current}
+								disabled={branchBusy}
+								onclick={() => void pickBranch(b)}
+							>
+								<span class="ccs-item-main">
+									<Icons name="git-branch" size={12} />
+									<span class="ccs-branch-name ws-mono" title={b.name}>
+										{middleTruncateBranch(b.name, 26)}
+									</span>
+								</span>
+								<span class="ccs-badges">
+									{#if b.worktree_path && !b.is_current}
+										<span class="ccs-micro-badge">worktree</span>
+									{/if}
+									{#if b.is_remote}
+										<span class="ccs-micro-badge">remote</span>
+									{/if}
+									{#if b.is_current}
+										<span class="ccs-check" aria-hidden="true">
+											<Icons name="check" size={13} />
+										</span>
+									{/if}
+								</span>
+							</button>
+						{:else}
+							{#if !sanitizedNewBranch}
+								<div class="ccs-empty">No branches found</div>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		{#if showInlineStrip}
+			<div
+				class="ccs-strip"
+				class:is-compact={isCompactStrip}
+				class:is-embedded={embedded}
+				role="region"
+				aria-label="Active worktree and pull request"
+			>
+				{#if isNonDefaultWorktree}
+					<button
+						type="button"
+						class="ccs-pill ws-mono ws-interactive"
+						aria-haspopup="dialog"
+						aria-expanded={activePopup !== null}
+						title={`${currentWorktree?.name ?? ''} · ${currentBranch || activeWorktreePath}`}
+						onclick={toggleBranchMenu}
+					>
+						<Icons name="layers" size={11} />
+						<span class="ccs-trunc">{branchDisplay}</span>
+						<Icons name="chevron-down" size={10} />
+					</button>
+				{/if}
+
+				{#if openPR}
+					{#if safePrUrl}
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- external PR URL -->
+						<a
+							class="ccs-pr-pill ws-interactive ws-tabular"
+							href={safePrUrl}
+							target="_blank"
+							rel="noopener noreferrer"
+							title={`${openPR.title} (${openPR.head_ref_name || currentBranch} → ${openPR.base_ref_name || gitBranches?.default_branch || 'main'})`}
+						>
+							<span class="ccs-pr-dot" class:is-draft={openPR.is_draft} aria-hidden="true"></span>
+							<span class="ws-mono">#{openPR.number}</span>
+							{#if !isCompactStrip}
+								<span class="ccs-pr-state">{openPR.is_draft ? 'Draft' : 'PR'}</span>
+							{/if}
+							<Icons name="external" size={10} />
+						</a>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{:else}
+						<span
+							class="ccs-pr-pill ws-tabular"
+							title={`${openPR.title} (${openPR.head_ref_name || currentBranch} → ${openPR.base_ref_name || gitBranches?.default_branch || 'main'})`}
+						>
+							<span class="ccs-pr-dot" class:is-draft={openPR.is_draft} aria-hidden="true"></span>
+							<span class="ws-mono">#{openPR.number}</span>
+							{#if !isCompactStrip}
+								<span class="ccs-pr-state">{openPR.is_draft ? 'Draft' : 'PR'}</span>
+							{/if}
+						</span>
+					{/if}
+				{/if}
+			</div>
+		{/if}
 	</div>
 {/if}
 
 <style>
+	.ccs-root {
+		position: relative;
+		width: 100%;
+	}
+
+	.ccs-root--pop-only {
+		height: 0;
+	}
+
 	.ccs-strip {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 4px 4px 0;
-		min-height: 26px;
+		justify-content: flex-start;
+		gap: 6px;
+		padding: 5px 6px 0;
+		min-height: 22px;
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
 	}
 
-	.ccs-right {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-	}
-
-	.ccs-anchor {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		min-width: 0;
+	.ccs-strip.is-embedded {
+		padding: 2px 8px 4px;
 	}
 
 	.ccs-pill {
-		height: 24px;
+		height: 22px;
 		padding: 0 7px;
-		border-radius: var(--ws-radius-sm);
-		border: 1px solid transparent;
+		border-radius: 999px;
+		border: 0;
 		background: transparent;
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		font-size: 11px;
 		font-weight: 500;
 		display: inline-flex;
 		align-items: center;
@@ -550,16 +600,16 @@
 		cursor: pointer;
 		max-width: 240px;
 		min-width: 0;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1));
 	}
 
-	.ccs-pill:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-		border-color: var(--ws-border-soft);
-	}
-
-	.ccs-pill--locked {
-		color: var(--ws-ink-3);
+	@media (hover: hover) and (pointer: fine) {
+		.ccs-pill:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
 	}
 
 	.ccs-trunc {
@@ -569,30 +619,34 @@
 	}
 
 	.ccs-pr-pill {
-		height: 22px;
+		height: 20px;
 		padding: 0 7px;
-		border-radius: var(--ws-radius-sm);
-		border: 1px solid var(--ws-border-soft);
-		background: var(--ws-surface-subtle);
+		border-radius: 999px;
+		border: 0;
+		background: var(--ws-hover-canvas);
 		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
+		font-size: 11px;
 		font-weight: 500;
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
 		text-decoration: none;
 		white-space: nowrap;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1));
 	}
 
-	.ccs-pr-pill:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.ccs-pr-pill:hover {
+			color: var(--ws-ink);
+		}
 	}
 
 	.ccs-pr-dot {
 		width: 6px;
 		height: 6px;
-		border-radius: var(--ws-radius-pill);
+		border-radius: 999px;
 		background: var(--ws-accent);
 	}
 
@@ -602,58 +656,149 @@
 
 	.ccs-pop {
 		position: absolute;
-		bottom: calc(100% + 6px);
+		bottom: calc(100% + 8px);
+		left: 0;
 		z-index: 60;
-		width: min(300px, calc(100vw - 32px));
+		width: min(312px, calc(100vw - 24px));
 		background: var(--ws-pop-bg);
+		backdrop-filter: var(--ws-glass-blur, blur(20px) saturate(160%));
+		-webkit-backdrop-filter: var(--ws-glass-blur, blur(20px) saturate(160%));
 		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-md);
+		border-radius: 14px;
 		box-shadow: var(--ws-pop-shadow);
+		overflow: hidden;
+		display: flex;
+		flex-direction: column;
+		transform-origin: bottom left;
+		animation: ccs-pop-in 160ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1)) both;
+	}
+
+	.ccs-pop--anchored {
+		bottom: 46px;
+	}
+
+	@keyframes ccs-pop-in {
+		from {
+			opacity: 0;
+			transform: scale(0.96) translateY(4px);
+		}
+		to {
+			opacity: 1;
+			transform: scale(1) translateY(0);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.ccs-pop {
+			animation: none;
+		}
+	}
+
+	.ccs-pop-tabs {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		padding: 7px 8px 6px;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.ccs-pop-tab {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 26px;
+		padding: 0 9px;
+		border: 0;
+		border-radius: 7px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		cursor: pointer;
+		transition:
+			background-color 120ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1)),
+			color 120ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.ccs-pop-tab:hover {
+			color: var(--ws-ink);
+			background: var(--ws-hover-canvas);
+		}
+	}
+
+	.ccs-pop-tab.is-active {
+		background: var(--ws-seg-thumb-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
+	}
+
+	.ccs-copy-path {
+		margin-left: auto;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: 7px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.ccs-copy-path:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+
+	.ccs-list {
+		max-height: 224px;
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		padding: 6px;
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
 	}
 
-	.ccs-pop--left {
-		left: 0;
-	}
-
-	.ccs-pop--right {
-		right: 0;
-	}
-
-	.ccs-pop-head {
-		padding: 4px 8px;
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-		color: var(--ws-ink-3);
-	}
-
 	.ccs-item {
 		width: 100%;
-		min-height: 30px;
-		padding: 5px 8px;
+		min-height: 32px;
+		padding: 0 9px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 8px;
 		background: transparent;
 		color: var(--ws-ink);
-		font-size: var(--ws-text-sm);
+		font: inherit;
+		font-size: 13px;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
 		cursor: pointer;
 		text-align: left;
+		transition: background-color 110ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1));
 	}
 
-	.ccs-item:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.ccs-item:hover:not(:disabled) {
+			background: var(--ws-hover-canvas);
+		}
 	}
 
 	.ccs-item.is-selected {
-		background: var(--ws-selected-row-bg);
+		background: var(--ws-hover-canvas);
+		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
 		font-weight: 500;
+	}
+
+	.ccs-item:disabled {
+		opacity: 0.48;
+		cursor: default;
 	}
 
 	.ccs-item--create {
@@ -663,7 +808,7 @@
 	.ccs-item-main {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: 7px;
 		min-width: 0;
 		overflow: hidden;
 	}
@@ -679,39 +824,38 @@
 	.ccs-badges {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: 6px;
 		flex-shrink: 0;
 	}
 
-	.ccs-micro-badge {
-		padding: 1px 5px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
-		border: 1px solid var(--ws-border-soft);
-		color: var(--ws-ink-3);
-		font-size: 10px;
-		line-height: 1.4;
-		white-space: nowrap;
+	.ccs-check {
+		display: inline-flex;
+		align-items: center;
+		color: var(--ws-accent);
 	}
 
-	.ccs-micro-badge--strong {
-		color: var(--ws-ink);
-		border-color: var(--ws-border-strong);
+	.ccs-micro-badge {
+		padding: 1px 6px;
+		border-radius: 999px;
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink-3);
+		font-size: 10.5px;
+		line-height: 1.4;
+		white-space: nowrap;
 	}
 
 	.ccs-div {
 		height: 1px;
 		background: var(--ws-border-soft);
-		margin: 4px 0;
+		margin: 4px 6px;
 	}
 
 	.ccs-search-wrap {
 		display: flex;
 		align-items: center;
-		gap: 6px;
-		padding: 5px 8px;
+		gap: 7px;
+		padding: 7px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		margin-bottom: 4px;
 		color: var(--ws-ink-3);
 	}
 
@@ -721,27 +865,23 @@
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink);
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 		outline: none;
 	}
 
-	.ccs-branch-list {
-		max-height: 220px;
-		overflow-y: auto;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+	.ccs-search-input::placeholder {
+		color: var(--ws-ink-3);
 	}
 
 	.ccs-empty {
-		padding: 10px 8px;
-		font-size: var(--ws-text-sm);
+		padding: 14px 8px;
+		font-size: 12.5px;
 		color: var(--ws-ink-3);
 		text-align: center;
 	}
 
 	.ccs-new-wt-form {
-		padding: 6px 6px 4px;
+		padding: 10px;
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
@@ -750,20 +890,20 @@
 	.ccs-input {
 		width: 100%;
 		box-sizing: border-box;
-		height: 30px;
-		padding: 0 8px;
-		border-radius: var(--ws-radius-sm);
+		height: 32px;
+		padding: 0 9px;
+		border-radius: 8px;
 		border: 1px solid var(--ws-border-strong);
 		background: var(--ws-canvas-bg);
 		color: var(--ws-ink);
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 	}
 
 	.ccs-check-row {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		font-size: var(--ws-text-sm);
+		font-size: 12.5px;
 		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
@@ -778,28 +918,52 @@
 	.ccs-mini-btn {
 		height: 28px;
 		padding: 0 10px;
-		border-radius: var(--ws-radius-sm);
+		border-radius: 7px;
 		border: 1px solid var(--ws-border-strong);
 		background: transparent;
 		color: var(--ws-ink-2);
-		font-size: var(--ws-text-sm);
+		font: inherit;
+		font-size: 12px;
 		font-weight: 500;
 		cursor: pointer;
 	}
 
 	.ccs-mini-btn--primary {
-		background: var(--ws-approval-primary-bg);
-		border-color: var(--ws-approval-primary-border);
-		color: var(--ws-approval-primary-ink);
+		background: var(--ws-invert-bg);
+		border-color: transparent;
+		color: var(--ws-invert-ink);
 	}
 
 	@media (max-width: 767.98px) {
+		.ccs-strip {
+			min-height: 20px;
+			padding: 4px 4px 0;
+		}
 		.ccs-pill,
-		.ccs-pr-pill,
+		.ccs-pr-pill {
+			position: relative;
+		}
+		.ccs-pill::after,
+		.ccs-pr-pill::after {
+			content: '';
+			position: absolute;
+			inset: -10px -4px;
+		}
 		.ccs-item,
 		.ccs-mini-btn,
 		.ccs-input {
-			min-height: 44px;
+			min-height: 40px;
+		}
+		.ccs-search-input,
+		.ccs-input {
+			font-size: 16px;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.ccs-search-input,
+		.ccs-input {
+			font-size: 16px;
 		}
 	}
 </style>

@@ -671,9 +671,6 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.ffv-filter-clear:hover {
-		color: var(--ws-ink);
-	}
 
 	.ffv-btn {
 		display: inline-flex;
@@ -692,11 +689,6 @@
 		cursor: pointer;
 		flex: none;
 		white-space: nowrap;
-	}
-	.ffv-btn:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-		border-color: var(--ws-border-strong);
 	}
 	.ffv-btn.is-active {
 		background: var(--ws-selected-row-bg);
@@ -718,6 +710,7 @@
 		min-width: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
+		overscroll-behavior: contain;
 	}
 
 	/* Gallery Grid */
@@ -766,9 +759,6 @@
 		text-align: left;
 		cursor: pointer;
 		overflow: hidden;
-	}
-	.ffv-thumb-main:hover {
-		border-color: var(--ws-border-strong);
 	}
 
 	.ffv-thumb-stage {
@@ -865,7 +855,6 @@
 		cursor: pointer;
 		opacity: 0;
 	}
-	.ffv-thumb-card:hover .ffv-thumb-lb,
 	.ffv-thumb-lb:focus-visible {
 		opacity: 1;
 		color: var(--ws-ink);
@@ -911,9 +900,6 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.ffv-th:hover {
-		color: var(--ws-ink);
-	}
 	.ffv-th--size,
 	.ffv-th--mtime {
 		justify-content: flex-end;
@@ -948,9 +934,6 @@
 		font-size: var(--ws-text-md);
 		text-align: left;
 		cursor: pointer;
-	}
-	.ffv-row:hover:not(.is-blocked) {
-		background: var(--ws-hover-canvas);
 	}
 	.ffv-row.is-blocked {
 		color: var(--ws-ink-3);
@@ -1029,8 +1012,32 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.ffv-more-btn:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
+
+	@media (hover: hover) and (pointer: fine) {
+		.ffv-filter-clear:hover {
+			color: var(--ws-ink);
+		}
+		.ffv-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-strong);
+		}
+		.ffv-thumb-main:hover {
+			border-color: var(--ws-border-strong);
+		}
+		.ffv-thumb-card:hover .ffv-thumb-lb {
+			opacity: 1;
+			color: var(--ws-ink);
+		}
+		.ffv-th:hover {
+			color: var(--ws-ink);
+		}
+		.ffv-row:hover:not(.is-blocked) {
+			background: var(--ws-hover-canvas);
+		}
+		.ffv-more-btn:hover:not(:disabled) {
+			border-color: var(--ws-border-hover);
+		}
 	}
 
 	.ffv-empty {
@@ -1038,6 +1045,12 @@
 		text-align: center;
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-md);
+	}
+
+	@media (pointer: coarse) {
+		.ffv-filter-input {
+			font-size: 16px;
+		}
 	}
 
 	@media (max-width: 767.98px) {

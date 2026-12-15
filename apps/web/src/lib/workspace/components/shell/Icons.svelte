@@ -78,17 +78,22 @@
 		| 'chevrons-up-down'
 		| 'sidebar-right'
 		| 'align-left'
-		| 'git-pr';
+		| 'git-pr'
+		| 'slash-cmd'
+		| 'dollar-skill'
+		| 'square-pen';
 </script>
 
 <script lang="ts">
 	let {
 		name,
 		size = 16,
+		strokeWidth = 1.5,
 		class: className = ''
 	}: {
 		name: IconName;
 		size?: number;
+		strokeWidth?: number;
 		class?: string;
 	} = $props();
 </script>
@@ -99,7 +104,7 @@
 	height={size}
 	fill="none"
 	stroke="currentColor"
-	stroke-width="1.5"
+	stroke-width={strokeWidth}
 	stroke-linecap="round"
 	stroke-linejoin="round"
 	aria-hidden="true"
@@ -218,9 +223,9 @@
 	{:else if name === 'menu'}
 		<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
 	{:else if name === 'more'}
-		<circle cx="3.5" cy="8" r="0.9" fill="currentColor" stroke="none" />
-		<circle cx="8" cy="8" r="0.9" fill="currentColor" stroke="none" />
-		<circle cx="12.5" cy="8" r="0.9" fill="currentColor" stroke="none" />
+		<circle cx="3.5" cy="8" r="1.15" fill="currentColor" stroke="none" />
+		<circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none" />
+		<circle cx="12.5" cy="8" r="1.15" fill="currentColor" stroke="none" />
 	{:else if name === 'arrow-up'}
 		<path d="M8 12.75v-9.5M4.5 6.75 8 3.25l3.5 3.5" />
 	{:else if name === 'arrow-down'}
@@ -354,6 +359,14 @@
 		<path d="M4.5 5.25v5.5" />
 		<path d="M8.5 3.75h1.5a1.5 1.5 0 0 1 1.5 1.5v5.5" />
 		<path d="M9.75 2.5 8.25 3.75 9.75 5" />
+	{:else if name === 'slash-cmd'}
+		<path d="M10.25 3.25 5.75 12.75" />
+	{:else if name === 'dollar-skill'}
+		<path d="M8 2.5v1.35M8 12.15v1.35" />
+		<path d="M10.5 5.35c0-.9-.95-1.5-2.5-1.5s-2.5.6-2.5 1.5c0 1.25 1.15 1.6 2.5 1.95 1.35.35 2.5.7 2.5 1.95 0 .95-1 1.6-2.5 1.6s-2.5-.65-2.5-1.6" />
+	{:else if name === 'square-pen'}
+		<path d="M8.5 2.75H4A1.5 1.5 0 0 0 2.5 4.25v7.75A1.5 1.5 0 0 0 4 13.5h7.75a1.5 1.5 0 0 0 1.5-1.5V7.5" />
+		<path d="M11.6 2.55a1.25 1.25 0 0 1 1.85 1.7L8 9.75l-2.35.6.6-2.35 5.35-5.45Z" />
 	{/if}
 </svg>
 

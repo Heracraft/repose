@@ -213,7 +213,7 @@ export interface WorkspaceStoreAPI {
 	machineInspectorWidthPx: number;
 	inspectorFullWidth: boolean;
 	machineInspectorTab: MachineInspectorTab;
-	mobileTab: MobileTab;
+	mobileTab: MobileTab | 'diff';
 	draftNewThread: boolean;
 	previewTarget: PreviewTarget;
 	selectedDiffPath: string | null;
@@ -269,7 +269,7 @@ export interface WorkspaceStoreAPI {
 	resetChatFontSize(): number;
 	rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void>;
 	rewindThread(turnIndex: number, revertFiles: boolean): Promise<RewindThreadResponse | undefined>;
-	openChanges(opts?: { turnOrdinal?: number | null }): void;
+	openChanges(opts?: { turnOrdinal?: number | null; path?: string }): void;
 	setDraftWorktree(worktree?: string): Promise<void>;
 	refreshGitBranches(worktree?: string): Promise<void>;
 	recallLatestQueued(): Promise<boolean>;
@@ -1002,7 +1002,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#machineInspectorWidthPx = $state<number>(360);
 	#inspectorFullWidth = $state<boolean>(false);
 	#machineInspectorTab = $state<MachineInspectorTab>('overview');
-	#mobileTab = $state<MobileTab>('chat');
+	#mobileTab = $state<MobileTab | 'diff'>('chat');
 	#draftNewThread = $state<boolean>(false);
 	#previewTarget = $state<PreviewTarget>({ kind: 'browser' });
 	#previewPortUserPicked = false;
@@ -1043,6 +1043,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#activeLifecycleCount = 0;
 	#gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	#activeWorktreeOverride: string | undefined = undefined;
+	#gitRefreshSeq = 0;
+	#gitInFlightKey = '';
 	#machineLoadSeq = 0;
 	#commandsLoadSeq = 0;
 	#threadLoadSeq = 0;
@@ -1786,13 +1788,18 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#machineInspectorTab = v;
 	}
 
-	get mobileTab(): MobileTab {
+	get mobileTab(): MobileTab | 'diff' {
 		return this.#mobileTab;
 	}
-	set mobileTab(v: MobileTab) {
+	set mobileTab(v: MobileTab | 'diff') {
 		this.#mobileTab = v;
 		this.#mobileFileOpen = false;
-		if (v === 'preview') {
+		if (v === 'diff') {
+			if (this.#inspectorMode !== 'diff') {
+				this.inspectorMode = 'diff';
+			}
+			void this.refreshGit(this.#activeWorktreeOverride);
+		} else if (v === 'preview') {
 			if (this.#inspectorMode !== 'preview' && this.#inspectorMode !== 'browser') {
 				const selfPort = isBrowser() && window.location.port ? Number(window.location.port) : 0;
 				const hasPreviewPorts = filterPreviewablePorts(this.#ports, selfPort).length > 0;
@@ -2335,8 +2342,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			// Start resource loading in parallel with thread selection so slow endpoints
 			// (e.g. GET /agents) never block rendering the active conversation.
+			const initialWorktree = targetThread?.worktree?.trim() || undefined;
+			this.#activeWorktreeOverride = initialWorktree;
 			const resourcesPromise = targetMachine
-				? this.#loadMachineResources(targetMachine, targetThread?.worktree)
+				? this.#loadMachineResources(targetMachine, initialWorktree)
 				: Promise.resolve();
 
 			const activeObj = this.#machines.find((m) => m.slug === targetMachine);
@@ -2372,7 +2381,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			// On phone viewports, honor requested inspector/thread deep links cleanly.
 			if (isMobileViewport()) {
-				if (initial?.inspector === 'preview' || initial?.inspector === 'browser') {
+				if (initial?.inspector === 'diff') {
+					this.#mobileTab = 'diff';
+				} else if (initial?.inspector === 'preview' || initial?.inspector === 'browser') {
 					this.#mobileTab = 'preview';
 				} else if (initial?.inspector === 'machine') {
 					const pending =
@@ -2405,10 +2416,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return;
 		}
 
-		if (params.inspector !== undefined && params.inspector !== this.#inspectorMode) {
-			this.inspectorMode = params.inspector;
-		}
-
 		if (params.threadId) {
 			const targetMachine = params.machine || this.#activeMachineSlug;
 			if (
@@ -2416,6 +2423,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				(targetMachine !== this.#activeMachineSlug || params.threadId !== this.#activeThreadId)
 			) {
 				await this.selectThread(targetMachine, params.threadId);
+				if (params.inspector !== undefined) {
+					if (params.inspector === null) {
+						this.inspectorMode = null;
+					} else {
+						this.openInspector(params.inspector);
+					}
+				}
 				return;
 			}
 		}
@@ -2424,6 +2438,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const exists = this.#machines.some((m) => m.slug === params.machine);
 			if (exists) {
 				await this.selectMachine(params.machine);
+			}
+		}
+
+		if (params.inspector !== undefined) {
+			if (params.inspector === null) {
+				if (this.#inspectorMode !== null) this.inspectorMode = null;
+			} else if (params.inspector !== this.#inspectorMode || isMobileViewport()) {
+				this.openInspector(params.inspector);
 			}
 		}
 	}
@@ -3771,11 +3793,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			})
 			.catch(() => ({ commands: [] as SlashCommandOption[] }));
 
+		const gitSeq = ++this.#gitRefreshSeq;
 		const gitP = api
 			.getGitState(machine, worktree)
 			.then((res) => {
 				this.#patchResourceCache(machine, { gitState: res, worktree });
-				if (isCurrent()) {
+				if (isCurrent() && gitSeq === this.#gitRefreshSeq) {
 					this.#gitState = res;
 					this.#applyGitSelection(res);
 					void this.refreshGitBranches(worktree ?? res.active_worktree);
@@ -4186,9 +4209,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 
 		const summary = this.#threads.find((t) => t.machine === machine && t.id === threadId);
+		const initialWorktree = (cached?.detail.worktree ?? summary?.worktree)?.trim() || undefined;
+		if (machineChanged) {
+			this.#activeWorktreeOverride = initialWorktree;
+			this.#selectedDiffPath = null;
+		} else if (cached || summary) {
+			this.#syncThreadWorktree(initialWorktree);
+		}
 		const resourcesPromise =
 			machineChanged && !opts?.skipMachineResources
-				? this.#loadMachineResources(machine, cached?.detail.worktree ?? summary?.worktree)
+				? this.#loadMachineResources(machine, initialWorktree)
 				: Promise.resolve();
 
 		const seq = ++this.#threadLoadSeq;
@@ -4213,14 +4243,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#upsertThreadSummary(extractSummary(mergedThread));
 
-			if (
-				!machineChanged &&
-				res.thread.worktree &&
-				this.#gitState &&
-				this.#gitState.active_worktree !== res.thread.worktree
-			) {
-				this.#activeWorktreeOverride = res.thread.worktree;
-				void this.refreshGit(res.thread.worktree);
+			// Always sync effective worktree override and git state on thread switch,
+			// including switching from a feature worktree back to the default main checkout.
+			const resolvedWorktree = mergedThread.worktree?.trim() || undefined;
+			if (!machineChanged) {
+				this.#syncThreadWorktree(resolvedWorktree);
+			} else if (resolvedWorktree !== initialWorktree) {
+				this.#syncThreadWorktree(resolvedWorktree, { forceRefresh: true });
 			}
 		} catch (err) {
 			if (seq === this.#threadLoadSeq && navSeq === this.#navSeq) {
@@ -4302,6 +4331,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#connectEventStream(target);
 			}
 			void this.#loadMachineResources(target);
+		} else {
+			this.#syncThreadWorktree(undefined);
 		}
 		this.#composerFocusNonce += 1;
 	}
@@ -4785,14 +4816,23 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
-	openChanges(opts?: { turnOrdinal?: number | null }): void {
+	openChanges(opts?: { turnOrdinal?: number | null; path?: string }): void {
 		if (opts && opts.turnOrdinal !== undefined) {
 			this.#selectedCheckpointOrdinal = opts.turnOrdinal;
 		} else {
 			this.#selectedCheckpointOrdinal = null;
 		}
-		if (this.#inspectorMode === 'diff' && opts?.turnOrdinal === undefined) {
-			this.#inspectorMode = null;
+		if (opts?.path) {
+			this.#selectedDiffPath = opts.path;
+		}
+		const alreadyShowingDiff =
+			this.#inspectorMode === 'diff' && (!isMobileViewport() || this.#mobileTab === 'diff');
+		if (alreadyShowingDiff && opts?.turnOrdinal === undefined && !opts?.path) {
+			if (!isMobileViewport()) {
+				this.#inspectorMode = null;
+			} else {
+				this.#mobileTab = 'chat';
+			}
 			return;
 		}
 		this.openInspector('diff');
@@ -4800,8 +4840,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async setDraftWorktree(worktree?: string): Promise<void> {
-		this.#activeWorktreeOverride = worktree;
-		await this.refreshGit(worktree);
+		const next = worktree?.trim() || undefined;
+		this.#activeWorktreeOverride = next;
+		this.#selectedDiffPath = null;
+		await this.refreshGit(next);
 	}
 
 	async recallLatestQueued(): Promise<boolean> {
@@ -4942,9 +4984,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#activeThread && this.#activeThread.id === targetId) {
 			this.#setActiveThreadDetail({ ...this.#activeThread, ...thread }, false);
 		}
-		if (patch.worktree && targetMachine === this.#activeMachineSlug) {
-			this.#activeWorktreeOverride = patch.worktree;
-			void this.refreshGit(patch.worktree);
+		if (patch.worktree !== undefined && targetMachine === this.#activeMachineSlug) {
+			this.#syncThreadWorktree(patch.worktree, { forceRefresh: true });
 		}
 	}
 
@@ -5274,7 +5315,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 
 		if (isMobileViewport()) {
-			if (normalized === 'preview' || normalized === 'browser') {
+			if (normalized === 'diff') {
+				this.#mobileTab = 'diff';
+			} else if (normalized === 'preview' || normalized === 'browser') {
 				this.#mobileTab = 'preview';
 			} else if (normalized === 'machine') {
 				this.#mobileTab = 'project';
@@ -6224,30 +6267,62 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	#syncThreadWorktree(rawWorktree: string | undefined, opts?: { forceRefresh?: boolean }): void {
+		const nextWorktree = rawWorktree?.trim() || undefined;
+		const prevOverride = this.#activeWorktreeOverride?.trim() || undefined;
+		const currentGitWorktree = this.#gitState?.active_worktree?.trim() || undefined;
+		const defaultRepo = this.activeMachine?.default_repo?.trim() || undefined;
+		const primaryWorktree =
+			defaultRepo || this.#gitState?.worktrees?.[0]?.path?.trim() || undefined;
+
+		this.#activeWorktreeOverride = nextWorktree;
+
+		const changed =
+			prevOverride !== nextWorktree ||
+			(nextWorktree !== undefined &&
+				currentGitWorktree !== undefined &&
+				currentGitWorktree !== nextWorktree) ||
+			(nextWorktree === undefined &&
+				currentGitWorktree !== undefined &&
+				((primaryWorktree !== undefined && currentGitWorktree !== primaryWorktree) ||
+					prevOverride !== undefined));
+
+		if (!changed && !opts?.forceRefresh) return;
+
+		const inFlightKey = `${this.#activeMachineSlug}\0${nextWorktree ?? ''}`;
+		if (changed) {
+			this.#selectedDiffPath = null;
+		}
+		if (!opts?.forceRefresh && this.#gitInFlightKey === inFlightKey) return;
+		void this.refreshGit(nextWorktree);
+	}
+
 	async refreshGit(worktree?: string): Promise<void> {
-		if (!this.#activeMachineSlug) return;
+		const slug = this.#activeMachineSlug;
+		if (!slug) return;
 		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
-		const target = worktree ?? this.#activeWorktreeOverride;
+		const seq = ++this.#gitRefreshSeq;
+		const target =
+			worktree !== undefined ? worktree.trim() || undefined : this.#activeWorktreeOverride;
+		const inFlightKey = `${slug}\0${target ?? ''}`;
+		this.#gitInFlightKey = inFlightKey;
 		try {
-			const state = await api.getGitState(this.#activeMachineSlug, target);
+			const state = await api.getGitState(slug, target);
+			if (seq !== this.#gitRefreshSeq || slug !== this.#activeMachineSlug) return;
 			this.#gitState = state;
 			if (worktree !== undefined) {
-				this.#activeWorktreeOverride = worktree;
+				this.#activeWorktreeOverride = worktree.trim() || undefined;
 			}
-			if (state.files.length > 0) {
-				if (
-					!this.#selectedDiffPath ||
-					!state.files.some((f) => f.path === this.#selectedDiffPath)
-				) {
-					const firstTracked = state.files.find((f) => f.status !== 'U');
-					this.#selectedDiffPath = (firstTracked ?? state.files[0]).path;
-				}
-			} else {
-				this.#selectedDiffPath = null;
-			}
+			this.#applyGitSelection(state);
 			void this.refreshGitBranches(target ?? state.active_worktree);
 		} catch (err) {
-			this.#noteGuestError(this.#activeMachineSlug, err);
+			if (seq === this.#gitRefreshSeq && slug === this.#activeMachineSlug) {
+				this.#noteGuestError(slug, err);
+			}
+		} finally {
+			if (this.#gitInFlightKey === inFlightKey && seq === this.#gitRefreshSeq) {
+				this.#gitInFlightKey = '';
+			}
 		}
 	}
 

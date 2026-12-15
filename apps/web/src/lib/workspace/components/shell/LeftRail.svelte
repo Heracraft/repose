@@ -61,9 +61,14 @@
 
 	const MACHINE_THREAD_CAP = 6;
 	const HOVER_OPEN_DELAY_MS = 320;
+	const UNGROUPED_DROP_ID = '__ungrouped__';
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
 	let searchQuery = $state('');
+	let searchOpen = $state(false);
+	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
+	let draggingThreadKey = $state<string | null>(null);
+	let dragOverGroupId = $state<string | null>(null);
 	let settledExpanded = $state(false);
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let workingShelfExpanded = $state(true);
@@ -211,20 +216,9 @@
 		theme.choice === 'light' ? 'Light' : theme.choice === 'dark' ? 'Dark' : 'System'
 	);
 
-	let activeMachineIntentionallyOffline = $derived.by(() => {
-		const m = workspaceStore.activeMachine;
-		if (!m) return false;
-		if (isMachineStopped(m) || isMachinePaused(m) || isMachineFrozen(m)) return true;
-		if (m.state !== 'running') return true;
-		if (workspaceStore.workspaceUnavailable?.slug === m.slug) return true;
-		return false;
-	});
+	let browserOffline = $state(typeof navigator !== 'undefined' && navigator.onLine === false);
 
-	let showSseStatusDot = $derived(
-		workspaceStore.initialized &&
-			workspaceStore.sseStatus !== 'connected' &&
-			!activeMachineIntentionallyOffline
-	);
+	let showOfflineBadge = $derived(browserOffline);
 
 	function isMachineFrozen(m?: Machine): boolean {
 		return Boolean(m && m.state === 'running' && m.resting?.tier === 'frozen');
@@ -671,6 +665,20 @@
 		}
 	}
 
+	function toggleSearch(): void {
+		closeMenus();
+		clearHoverCard();
+		if (showSearchBar) {
+			searchQuery = '';
+			searchOpen = false;
+		} else {
+			searchOpen = true;
+			requestAnimationFrame(() => {
+				searchInputEl?.focus();
+			});
+		}
+	}
+
 	function handleSearchKeyDown(e: KeyboardEvent): void {
 		if (e.key === 'ArrowDown' && navNodes.length > 0) {
 			e.preventDefault();
@@ -680,9 +688,101 @@
 			if (searchQuery) {
 				searchQuery = '';
 			} else {
+				searchOpen = false;
 				searchInputEl?.blur();
 			}
 		}
+	}
+
+	function handleThreadDragStart(e: DragEvent, key: string): void {
+		clearHoverCard();
+		closeMenus();
+		draggingThreadKey = key;
+		dragOverGroupId = null;
+		if (e.dataTransfer) {
+			e.dataTransfer.effectAllowed = 'move';
+			e.dataTransfer.setData('text/plain', key);
+		}
+	}
+
+	function handleThreadDragEnd(): void {
+		draggingThreadKey = null;
+		dragOverGroupId = null;
+	}
+
+	function handleGroupDragOver(e: DragEvent, targetId: string): void {
+		if (!draggingThreadKey && !e.dataTransfer?.types.includes('text/plain')) return;
+		e.preventDefault();
+		if (e.dataTransfer) {
+			e.dataTransfer.dropEffect = 'move';
+		}
+		if (dragOverGroupId !== targetId) {
+			dragOverGroupId = targetId;
+		}
+	}
+
+	function handleGroupDragLeave(e: DragEvent, targetId: string): void {
+		const related = e.relatedTarget;
+		if (
+			related instanceof Node &&
+			e.currentTarget instanceof Node &&
+			e.currentTarget.contains(related)
+		) {
+			return;
+		}
+		if (dragOverGroupId === targetId) {
+			dragOverGroupId = null;
+		}
+	}
+
+	function handleGroupDrop(e: DragEvent, targetId: string): void {
+		e.preventDefault();
+		const droppedKey =
+			draggingThreadKey || e.dataTransfer?.getData('text/plain')?.trim() || '';
+		draggingThreadKey = null;
+		dragOverGroupId = null;
+		if (!droppedKey || !droppedKey.includes(':')) return;
+
+		const currentGroup = findGroupForThread(orgState.groups, droppedKey);
+		if (targetId === UNGROUPED_DROP_ID) {
+			if (!currentGroup) return;
+			const next = assignThreadToGroup(orgState, droppedKey, null);
+			if (next !== orgState) {
+				commitOrg(next);
+				toast('Removed from group');
+			}
+			return;
+		}
+
+		if (currentGroup?.id === targetId) return;
+		const targetGroup = orgState.groups.find((g) => g.id === targetId);
+		if (!targetGroup) return;
+		let next = assignThreadToGroup(orgState, droppedKey, targetId);
+		if (next !== orgState) {
+			if (targetGroup.collapsed) {
+				next = setGroupCollapsed(next, targetId, false);
+			}
+			commitOrg(next);
+			toast(`Moved to ${targetGroup.name}`);
+		}
+	}
+
+	function handleMoveThreadToGroup(threadKey: string, targetGroupId: string | null): void {
+		const currentGroup = findGroupForThread(orgState.groups, threadKey);
+		const next = assignThreadToGroup(orgState, threadKey, targetGroupId);
+		closeMenus();
+		if (next === orgState) return;
+		if (targetGroupId === null) {
+			commitOrg(next);
+			if (currentGroup) toast('Removed from group');
+			return;
+		}
+		const targetGroup = orgState.groups.find((g) => g.id === targetGroupId);
+		const finalState = targetGroup?.collapsed
+			? setGroupCollapsed(next, targetGroupId, false)
+			: next;
+		commitOrg(finalState);
+		if (targetGroup) toast(`Moved to ${targetGroup.name}`);
 	}
 
 	function clearHoverCard(): void {
@@ -1040,6 +1140,12 @@
 	onpointerdown={handleWindowPointerDown}
 	onclick={handleWindowClick}
 	onkeydown={handleWindowKey}
+	ononline={() => {
+		browserOffline = false;
+	}}
+	onoffline={() => {
+		browserOffline = true;
+	}}
 />
 
 {#snippet workingSpinner()}
@@ -1050,7 +1156,7 @@
 				cy="7"
 				r="5"
 				stroke="currentColor"
-				stroke-width="1.6"
+				stroke-width="1.85"
 				stroke-dasharray="4 3"
 				stroke-linecap="round"
 			/>
@@ -1086,12 +1192,14 @@
 		class:is-active={active}
 		class:is-settled={thread.settled}
 		class:is-resting={isRestingThread}
+		class:is-dragging={draggingThreadKey === key}
 		class:is-recede-subtle={status.recede === 'subtle' && !active}
 		class:is-recede-muted={status.recede === 'muted' && !active}
 		class:is-attention={status.recede === 'none'}
 		class:has-menu-open={isMenuOpen}
 		data-nav-id={navId}
 		data-status={status.kind}
+		draggable={!isRenaming}
 		role="button"
 		tabindex="0"
 		onfocus={() => {
@@ -1099,36 +1207,35 @@
 			lastFocusedNavId = navId;
 		}}
 		onmouseenter={(e) => {
-			if (!isRenaming) scheduleHoverCard(thread, e.currentTarget);
+			if (!isRenaming && !draggingThreadKey) scheduleHoverCard(thread, e.currentTarget);
 		}}
 		onmouseleave={clearHoverCard}
+		ondragstart={(e) => {
+			if (!isRenaming) handleThreadDragStart(e, key);
+		}}
+		ondragend={handleThreadDragEnd}
 		onclick={() => handleSelectThread(thread)}
 	>
-		{#if status.kind === 'approval'}
-			<span class="rail-glyph" title={status.label} aria-hidden="true">
+		<span
+			class="rail-glyph"
+			class:rail-trig={status.kind === 'idle' && Boolean(thread.trigger_origin)}
+			title={status.kind !== 'idle' ? status.label : undefined}
+			aria-hidden="true"
+		>
+			{#if status.kind === 'approval'}
 				<span class="ws-status-dot ws-status-dot--approval"></span>
-			</span>
-		{:else if status.kind === 'input'}
-			<span class="rail-glyph" title={status.label} aria-hidden="true">
+			{:else if status.kind === 'input'}
 				<span class="ws-status-dot ws-status-dot--input"></span>
-			</span>
-		{:else if status.kind === 'failed'}
-			<span class="rail-glyph" title={status.label} aria-hidden="true">
+			{:else if status.kind === 'failed'}
 				<span class="ws-status-dot ws-status-dot--failed"></span>
-			</span>
-		{:else if status.kind === 'working'}
-			<span class="rail-glyph" title={status.label} aria-hidden="true">
+			{:else if status.kind === 'working'}
 				{@render workingSpinner()}
-			</span>
-		{:else if status.kind === 'unread_done'}
-			<span class="rail-glyph" title={status.label} aria-hidden="true">
+			{:else if status.kind === 'unread_done'}
 				<span class="ws-status-check"><Icons name="check" size={11} /></span>
-			</span>
-		{:else if thread.trigger_origin}
-			<span class="rail-glyph rail-trig" aria-hidden="true">
+			{:else if thread.trigger_origin}
 				<Icons name={thread.trigger_origin.kind === 'webhook' ? 'bolt' : 'clock'} size={12} />
-			</span>
-		{/if}
+			{/if}
+		</span>
 
 		{#if isRenaming}
 			<input
@@ -1173,7 +1280,7 @@
 				{/if}
 			</span>
 
-			<span class="rail-row-actions rail-menu-anchor">
+			<span class="rail-row-actions">
 				{#if !isRestingThread}
 					<button
 						type="button"
@@ -1261,6 +1368,44 @@
 								<Icons name="play" size={12} />
 								<span>Wake &amp; open</span>
 							</button>
+							<div class="rail-pop-div"></div>
+							<div class="rail-pop-heading">Move to group</div>
+							{#each orgState.groups as grp (grp.id)}
+								{@const inGroup = currentGroup?.id === grp.id}
+								<button
+									type="button"
+									role="menuitemradio"
+									aria-checked={inGroup}
+									class="rail-pop-item ws-interactive"
+									onclick={() => handleMoveThreadToGroup(key, inGroup ? null : grp.id)}
+								>
+									<Icons name="layers" size={12} />
+									<span class="rail-pop-ellipsis">{grp.name}</span>
+									{#if inGroup}
+										<span class="rail-pop-check"><Icons name="check" size={12} /></span>
+									{/if}
+								</button>
+							{/each}
+							{#if currentGroup}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => handleMoveThreadToGroup(key, null)}
+								>
+									<Icons name="x" size={12} />
+									<span>Remove from group</span>
+								</button>
+							{/if}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => handleCreateGroupWithThread(thread)}
+							>
+								<Icons name="plus" size={12} />
+								<span>New group…</span>
+							</button>
 						{:else}
 							<button
 								type="button"
@@ -1304,7 +1449,7 @@
 							</button>
 
 							<div class="rail-pop-div"></div>
-							<div class="rail-pop-heading">Group</div>
+							<div class="rail-pop-heading">Move to group</div>
 							{#each orgState.groups as grp (grp.id)}
 								{@const inGroup = currentGroup?.id === grp.id}
 								<button
@@ -1312,10 +1457,7 @@
 									role="menuitemradio"
 									aria-checked={inGroup}
 									class="rail-pop-item ws-interactive"
-									onclick={() => {
-										commitOrg(assignThreadToGroup(orgState, key, inGroup ? null : grp.id));
-										closeMenus();
-									}}
+									onclick={() => handleMoveThreadToGroup(key, inGroup ? null : grp.id)}
 								>
 									<Icons name="layers" size={12} />
 									<span class="rail-pop-ellipsis">{grp.name}</span>
@@ -1329,10 +1471,7 @@
 									type="button"
 									role="menuitem"
 									class="rail-pop-item ws-interactive"
-									onclick={() => {
-										commitOrg(assignThreadToGroup(orgState, key, null));
-										closeMenus();
-									}}
+									onclick={() => handleMoveThreadToGroup(key, null)}
 								>
 									<Icons name="x" size={12} />
 									<span>Remove from group</span>
@@ -1345,7 +1484,7 @@
 								onclick={() => handleCreateGroupWithThread(thread)}
 							>
 								<Icons name="plus" size={12} />
-								<span>New group with thread</span>
+								<span>New group…</span>
 							</button>
 
 							<div class="rail-pop-div"></div>
@@ -1440,155 +1579,153 @@
 				</span>
 			{/if}
 
-			<span class="rail-header-trail">
-				<span class="rail-header-slot">
-					{#if collapsed && mSlice.totalCount > 0}
+			{#if mSlice.totalCount > 0}
+				<span class="rail-header-trail">
+					{#if collapsed}
 						<span class="rail-machine-count ws-tabular">{mSlice.totalCount}</span>
 					{/if}
-					<span class="rail-machine-actions rail-menu-anchor">
-						<button
-							type="button"
-							class="rail-micro-btn ws-interactive"
-							title={`New thread in ${machine.slug}`}
-							aria-label={`New thread in ${machine.slug}`}
-							onclick={(e) => {
-								e.stopPropagation();
-								handleNewThread(machine.slug);
-							}}
-						>
-							<Icons name="plus" size={12} />
-						</button>
-						<button
-							type="button"
-							class="rail-micro-btn ws-interactive"
-							title={`${machine.slug} actions`}
-							aria-label={`${machine.slug} actions`}
-							aria-haspopup="menu"
-							aria-expanded={isMenuOpen}
-							onclick={(e) => {
-								e.stopPropagation();
-								clearHoverCard();
-								optionsMenuOpen = false;
-								openThreadMenu = null;
-								openGroupMenu = null;
-								openMachineMenu = isMenuOpen ? null : machine.slug;
-							}}
-						>
-							<Icons name="more" size={13} />
-						</button>
-
-						{#if isMenuOpen}
-							<div
-								class="rail-pop"
-								role="menu"
-								tabindex="-1"
-								onclick={(e) => e.stopPropagation()}
-								onkeydown={(e) => e.stopPropagation()}
-							>
-								{#if repoPath}
-									<div class="rail-pop-path ws-mono" title={repoPath}>{repoPath}</div>
-									<div class="rail-pop-div"></div>
-								{/if}
-								<button
-									type="button"
-									role="menuitem"
-									class="rail-pop-item ws-interactive"
-									onclick={() => handleNewThread(machine.slug)}
-								>
-									<Icons name="plus" size={12} />
-									<span>New thread</span>
-								</button>
-								{#if isAwakeRunning}
-									<button
-										type="button"
-										role="menuitem"
-										class="rail-pop-item ws-interactive"
-										onclick={() => handleOpenPreview(machine.slug)}
-									>
-										<Icons name="globe" size={12} />
-										<span>Open preview</span>
-									</button>
-								{/if}
-								<button
-									type="button"
-									role="menuitem"
-									class="rail-pop-item ws-interactive"
-									onclick={() => handleInspectMachine(machine.slug)}
-								>
-									<Icons name="cpu" size={12} />
-									<span>Inspect machine</span>
-								</button>
-								<button
-									type="button"
-									role="menuitem"
-									class="rail-pop-item ws-interactive"
-									onclick={() => handleCopySsh(machine.slug)}
-								>
-									<Icons name="copy" size={12} />
-									<span>Copy SSH command</span>
-								</button>
-								{#if hasLifecycleMenu}
-									<div class="rail-pop-div"></div>
-									{#if frozen || paused}
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item ws-interactive"
-											onclick={() => void handleMachineLifecycle(machine, 'wake')}
-										>
-											<Icons name="play" size={12} />
-											<span>Wake</span>
-										</button>
-									{:else if stopped}
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item ws-interactive"
-											onclick={() => void handleMachineLifecycle(machine, 'start')}
-										>
-											<Icons name="play" size={12} />
-											<span>Start</span>
-										</button>
-									{:else if isAwakeRunning && !machine.is_local}
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item ws-interactive"
-											onclick={() => void handleMachineLifecycle(machine, 'pause')}
-										>
-											<Icons name="pause" size={12} />
-											<span>Pause</span>
-										</button>
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item ws-interactive"
-											onclick={() => void handleMachineLifecycle(machine, 'freeze')}
-										>
-											<Icons name="snowflake" size={12} />
-											<span>Freeze</span>
-										</button>
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item rail-pop-item--danger ws-interactive"
-											onclick={() => void handleMachineLifecycle(machine, 'stop')}
-										>
-											<Icons name="power" size={12} />
-											<span>Shut down</span>
-										</button>
-									{/if}
-								{/if}
-							</div>
-						{/if}
+					<span class="rail-chev" aria-hidden="true">
+						<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
 					</span>
 				</span>
+			{/if}
 
-				<span class="rail-chev" aria-hidden="true">
-					{#if mSlice.totalCount > 0}
-						<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
-					{/if}
-				</span>
+			<span class="rail-machine-actions">
+				<button
+					type="button"
+					class="rail-micro-btn ws-interactive"
+					title={`New thread in ${machine.slug}`}
+					aria-label={`New thread in ${machine.slug}`}
+					onclick={(e) => {
+						e.stopPropagation();
+						handleNewThread(machine.slug);
+					}}
+				>
+					<Icons name="plus" size={12} />
+				</button>
+				<button
+					type="button"
+					class="rail-micro-btn ws-interactive"
+					title={`${machine.slug} actions`}
+					aria-label={`${machine.slug} actions`}
+					aria-haspopup="menu"
+					aria-expanded={isMenuOpen}
+					onclick={(e) => {
+						e.stopPropagation();
+						clearHoverCard();
+						optionsMenuOpen = false;
+						openThreadMenu = null;
+						openGroupMenu = null;
+						openMachineMenu = isMenuOpen ? null : machine.slug;
+					}}
+				>
+					<Icons name="more" size={13} />
+				</button>
+
+				{#if isMenuOpen}
+					<div
+						class="rail-pop"
+						role="menu"
+						tabindex="-1"
+						onclick={(e) => e.stopPropagation()}
+						onkeydown={(e) => e.stopPropagation()}
+					>
+						{#if repoPath}
+							<div class="rail-pop-path ws-mono" title={repoPath}>{repoPath}</div>
+							<div class="rail-pop-div"></div>
+						{/if}
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => handleNewThread(machine.slug)}
+						>
+							<Icons name="plus" size={12} />
+							<span>New thread</span>
+						</button>
+						{#if isAwakeRunning}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => handleOpenPreview(machine.slug)}
+							>
+								<Icons name="globe" size={12} />
+								<span>Open preview</span>
+							</button>
+						{/if}
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => handleInspectMachine(machine.slug)}
+						>
+							<Icons name="cpu" size={12} />
+							<span>Inspect machine</span>
+						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => handleCopySsh(machine.slug)}
+						>
+							<Icons name="copy" size={12} />
+							<span>Copy SSH command</span>
+						</button>
+						{#if hasLifecycleMenu}
+							<div class="rail-pop-div"></div>
+							{#if frozen || paused}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'wake')}
+								>
+									<Icons name="play" size={12} />
+									<span>Wake</span>
+								</button>
+							{:else if stopped}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'start')}
+								>
+									<Icons name="play" size={12} />
+									<span>Start</span>
+								</button>
+							{:else if isAwakeRunning && !machine.is_local}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'pause')}
+								>
+									<Icons name="pause" size={12} />
+									<span>Pause</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'freeze')}
+								>
+									<Icons name="snowflake" size={12} />
+									<span>Freeze</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item rail-pop-item--danger ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'stop')}
+								>
+									<Icons name="power" size={12} />
+									<span>Shut down</span>
+								</button>
+							{/if}
+						{/if}
+					</div>
+				{/if}
 			</span>
 		</div>
 
@@ -1621,118 +1758,39 @@
 			aria-label="Repose workspace home"
 		>
 			<Logo size="sm" mark word={false} />
-			<span class="rail-beta" aria-hidden="true">beta</span>
+			<span class="rail-brand-title">Workspace</span>
+			<span class="rail-beta" aria-hidden="true">Beta</span>
 		</a>
 		<div class="rail-brand-actions">
 			<button
 				type="button"
 				class="rail-hdr-btn ws-interactive"
-				title="Refresh machines and threads"
-				aria-label="Refresh machines and threads"
-				disabled={workspaceStore.refreshing}
-				onclick={() => void workspaceStore.refreshAll(true)}
+				class:is-active={showSearchBar}
+				title={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
+				aria-label={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
+				aria-pressed={showSearchBar}
+				onclick={toggleSearch}
 			>
-				<span class:ws-spin={workspaceStore.refreshing} class="rail-hdr-icon">
-					<Icons name="refresh" size={14} />
-				</span>
+				<Icons name="search" size={14} />
 			</button>
 			<button
 				type="button"
-				class="rail-search-pill ws-interactive"
-				title="Command palette (⌘K)"
-				aria-label="Command palette"
-				onclick={() => {
-					workspaceStore.paletteOpen = true;
-				}}
-			>
-				<Icons name="search" size={13} />
-				<span class="rail-search-kbd">⌘K</span>
-			</button>
-		</div>
-	</div>
-
-	<div class="rail-controls">
-		<div class="rail-search-row">
-			<div class="rail-filter-wrap">
-				<span class="rail-filter-icon" aria-hidden="true">
-					<Icons name="search" size={12} />
-				</span>
-				<input
-					bind:this={searchInputEl}
-					type="search"
-					class="rail-filter-input"
-					placeholder="Filter threads…"
-					aria-label="Filter threads"
-					bind:value={searchQuery}
-					onkeydown={handleSearchKeyDown}
-				/>
-				{#if searchQuery}
-					<button
-						type="button"
-						class="rail-filter-clear ws-interactive"
-						aria-label="Clear filter"
-						title="Clear filter"
-						onclick={() => {
-							searchQuery = '';
-							searchInputEl?.focus();
-						}}
-					>
-						<Icons name="x" size={11} />
-					</button>
-				{/if}
-			</div>
-
-			<button
-				type="button"
-				class="rail-new-btn ws-interactive"
+				class="rail-hdr-btn ws-interactive"
 				title="New thread (⌥⇧N)"
 				aria-label="New thread"
 				onclick={() => handleNewThread()}
 			>
-				<Icons name="plus" size={14} />
+				<Icons name="square-pen" size={14} />
 			</button>
-		</div>
-
-		<div class="rail-org-row">
-			<div class="rail-mode-seg" role="group" aria-label="Organize threads">
-				<button
-					type="button"
-					class="rail-mode-btn ws-interactive"
-					class:is-active={workspaceStore.railGroupMode === 'machine'}
-					aria-pressed={workspaceStore.railGroupMode === 'machine'}
-					onclick={() => setOrgMode('machine')}
-				>
-					By machine
-				</button>
-				<button
-					type="button"
-					class="rail-mode-btn ws-interactive"
-					class:is-active={workspaceStore.railGroupMode === 'groups'}
-					aria-pressed={workspaceStore.railGroupMode === 'groups'}
-					onclick={() => setOrgMode('groups')}
-				>
-					Groups
-				</button>
-				<button
-					type="button"
-					class="rail-mode-btn ws-interactive"
-					class:is-active={workspaceStore.railGroupMode === 'recent'}
-					aria-pressed={workspaceStore.railGroupMode === 'recent'}
-					onclick={() => setOrgMode('recent')}
-				>
-					Most recent
-				</button>
-			</div>
-
 			<div class="rail-options-anchor">
 				<button
 					type="button"
-					class="rail-sort-btn ws-interactive"
-					class:is-open={optionsMenuOpen}
+					class="rail-hdr-btn ws-interactive"
+					class:is-active={optionsMenuOpen}
 					aria-haspopup="menu"
 					aria-expanded={optionsMenuOpen}
-					aria-label="Sort and view options"
-					title="Sort and view options"
+					aria-label="View and sort options"
+					title="View and sort options"
 					onclick={() => {
 						clearHoverCard();
 						openMachineMenu = null;
@@ -1741,11 +1799,50 @@
 						optionsMenuOpen = !optionsMenuOpen;
 					}}
 				>
-					<Icons name="sliders" size={12} />
+					<Icons name="more" size={14} />
 				</button>
 
 				{#if optionsMenuOpen}
-					<div class="rail-pop rail-pop--right" role="menu" aria-label="Sort and view options">
+					<div class="rail-pop rail-pop--right" role="menu" aria-label="View and sort options">
+						<div class="rail-pop-heading">Group by</div>
+						<button
+							type="button"
+							role="menuitemradio"
+							aria-checked={workspaceStore.railGroupMode === 'machine'}
+							class="rail-pop-item ws-interactive"
+							onclick={() => setOrgMode('machine')}
+						>
+							<span>Machine</span>
+							{#if workspaceStore.railGroupMode === 'machine'}
+								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
+							{/if}
+						</button>
+						<button
+							type="button"
+							role="menuitemradio"
+							aria-checked={workspaceStore.railGroupMode === 'groups'}
+							class="rail-pop-item ws-interactive"
+							onclick={() => setOrgMode('groups')}
+						>
+							<span>Groups</span>
+							{#if workspaceStore.railGroupMode === 'groups'}
+								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
+							{/if}
+						</button>
+						<button
+							type="button"
+							role="menuitemradio"
+							aria-checked={workspaceStore.railGroupMode === 'recent'}
+							class="rail-pop-item ws-interactive"
+							onclick={() => setOrgMode('recent')}
+						>
+							<span>Recent</span>
+							{#if workspaceStore.railGroupMode === 'recent'}
+								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
+							{/if}
+						</button>
+
+						<div class="rail-pop-div"></div>
 						<div class="rail-pop-heading">Sort by</div>
 						<button
 							type="button"
@@ -1754,7 +1851,7 @@
 							class="rail-pop-item ws-interactive"
 							onclick={() => setSortMode('updated_at')}
 						>
-							<span>Latest activity</span>
+							<span>Latest</span>
 							{#if orgState.sortMode === 'updated_at'}
 								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
 							{/if}
@@ -1766,11 +1863,12 @@
 							class="rail-pop-item ws-interactive"
 							onclick={() => setSortMode('created_at')}
 						>
-							<span>Date created</span>
+							<span>Created</span>
 							{#if orgState.sortMode === 'created_at'}
 								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
 							{/if}
 						</button>
+
 						<div class="rail-pop-div"></div>
 						<button
 							type="button"
@@ -1793,11 +1891,74 @@
 							<Icons name="plus" size={12} />
 							<span>New group</span>
 						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							disabled={workspaceStore.refreshing}
+							onclick={() => {
+								closeMenus();
+								void workspaceStore.refreshAll(true);
+							}}
+						>
+							<span class:ws-spin={workspaceStore.refreshing} class="rail-hdr-icon">
+								<Icons name="refresh" size={12} />
+							</span>
+							<span>Refresh</span>
+						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => {
+								closeMenus();
+								workspaceStore.paletteOpen = true;
+							}}
+						>
+							<Icons name="search" size={12} />
+							<span>Command palette</span>
+							<kbd class="rail-pop-kbd">⌘K</kbd>
+						</button>
 					</div>
 				{/if}
 			</div>
 		</div>
 	</div>
+
+	{#if showSearchBar}
+		<div class="rail-search-bar">
+			<div class="rail-filter-wrap">
+				<span class="rail-filter-icon" aria-hidden="true">
+					<Icons name="search" size={12} />
+				</span>
+				<input
+					bind:this={searchInputEl}
+					type="search"
+					class="rail-filter-input"
+					placeholder="Filter threads…"
+					aria-label="Filter threads"
+					bind:value={searchQuery}
+					onkeydown={handleSearchKeyDown}
+				/>
+				<button
+					type="button"
+					class="rail-filter-clear ws-interactive"
+					aria-label={searchQuery ? 'Clear filter' : 'Close filter'}
+					title={searchQuery ? 'Clear filter' : 'Close filter'}
+					onclick={() => {
+						if (searchQuery) {
+							searchQuery = '';
+							searchInputEl?.focus();
+						} else {
+							searchOpen = false;
+						}
+					}}
+				>
+					<Icons name="x" size={11} />
+				</button>
+			</div>
+		</div>
+	{/if}
 
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<div
@@ -1948,7 +2109,14 @@
 						{@const isMenuOpen = openGroupMenu === sec.group.id}
 						{@const isRenaming = renamingGroupId === sec.group.id}
 						{@const navId = `group:${sec.group.id}`}
-						<section class="rail-group-block">
+						<!-- svelte-ignore a11y_no_static_element_interactions -->
+						<section
+							class="rail-group-block"
+							class:is-drop-target={dragOverGroupId === sec.group.id}
+							ondragover={(e) => handleGroupDragOver(e, sec.group.id)}
+							ondragleave={(e) => handleGroupDragLeave(e, sec.group.id)}
+							ondrop={(e) => handleGroupDrop(e, sec.group.id)}
+						>
 							<!-- svelte-ignore a11y_click_events_have_key_events -->
 							<div
 								class="rail-group-head ws-interactive"
@@ -2008,88 +2176,86 @@
 									{/if}
 
 									<span class="rail-header-trail">
-										<span class="rail-header-slot">
-											<span class="rail-machine-count ws-tabular">{sec.threads.length}</span>
-											<span class="rail-machine-actions rail-menu-anchor">
+										<span class="rail-machine-count ws-tabular">{sec.threads.length}</span>
+										{#if sec.threads.length > 0}
+											<span class="rail-chev" aria-hidden="true">
+												<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
+											</span>
+										{/if}
+									</span>
+
+									<span class="rail-machine-actions">
+										<button
+											type="button"
+											class="rail-micro-btn ws-interactive"
+											title={`${sec.group.name} actions`}
+											aria-label={`${sec.group.name} actions`}
+											aria-haspopup="menu"
+											aria-expanded={isMenuOpen}
+											onclick={(e) => {
+												e.stopPropagation();
+												clearHoverCard();
+												optionsMenuOpen = false;
+												openMachineMenu = null;
+												openThreadMenu = null;
+												openGroupMenu = isMenuOpen ? null : sec.group.id;
+											}}
+										>
+											<Icons name="more" size={13} />
+										</button>
+
+										{#if isMenuOpen}
+											<div
+												class="rail-pop"
+												role="menu"
+												tabindex="-1"
+												onclick={(e) => e.stopPropagation()}
+												onkeydown={(e) => e.stopPropagation()}
+											>
 												<button
 													type="button"
-													class="rail-micro-btn ws-interactive"
-													title={`${sec.group.name} actions`}
-													aria-label={`${sec.group.name} actions`}
-													aria-haspopup="menu"
-													aria-expanded={isMenuOpen}
-													onclick={(e) => {
-														e.stopPropagation();
-														clearHoverCard();
-														optionsMenuOpen = false;
-														openMachineMenu = null;
-														openThreadMenu = null;
-														openGroupMenu = isMenuOpen ? null : sec.group.id;
+													role="menuitem"
+													class="rail-pop-item ws-interactive"
+													onclick={() => beginRenameGroup(sec.group)}
+												>
+													<Icons name="edit" size={12} />
+													<span>Rename group</span>
+												</button>
+												<button
+													type="button"
+													role="menuitem"
+													class="rail-pop-item ws-interactive"
+													onclick={() => {
+														commitOrg(toggleGroupPinned(orgState, sec.group.id));
+														closeMenus();
 													}}
 												>
-													<Icons name="more" size={13} />
+													<Icons name="pin" size={12} />
+													<span>{sec.group.pinned ? 'Unpin group' : 'Pin group'}</span>
 												</button>
-
-												{#if isMenuOpen}
-													<div
-														class="rail-pop"
-														role="menu"
-														tabindex="-1"
-														onclick={(e) => e.stopPropagation()}
-														onkeydown={(e) => e.stopPropagation()}
+												{#if sec.threads.length > 0}
+													<button
+														type="button"
+														role="menuitem"
+														class="rail-pop-item ws-interactive"
+														onclick={() => void settleGroupThreads(sec.group)}
 													>
-														<button
-															type="button"
-															role="menuitem"
-															class="rail-pop-item ws-interactive"
-															onclick={() => beginRenameGroup(sec.group)}
-														>
-															<Icons name="edit" size={12} />
-															<span>Rename group</span>
-														</button>
-														<button
-															type="button"
-															role="menuitem"
-															class="rail-pop-item ws-interactive"
-															onclick={() => {
-																commitOrg(toggleGroupPinned(orgState, sec.group.id));
-																closeMenus();
-															}}
-														>
-															<Icons name="pin" size={12} />
-															<span>{sec.group.pinned ? 'Unpin group' : 'Pin group'}</span>
-														</button>
-														{#if sec.threads.length > 0}
-															<button
-																type="button"
-																role="menuitem"
-																class="rail-pop-item ws-interactive"
-																onclick={() => void settleGroupThreads(sec.group)}
-															>
-																<Icons name="check" size={12} />
-																<span>Mark all settled</span>
-															</button>
-														{/if}
-														<div class="rail-pop-div"></div>
-														<button
-															type="button"
-															role="menuitem"
-															class="rail-pop-item rail-pop-item--danger ws-interactive"
-															onclick={() => handleUngroup(sec.group)}
-														>
-															<Icons name="trash" size={12} />
-															<span>Ungroup</span>
-														</button>
-													</div>
+														<Icons name="check" size={12} />
+														<span>Mark all settled</span>
+													</button>
 												{/if}
-											</span>
-										</span>
-
-										<span class="rail-chev" aria-hidden="true">
-											{#if sec.threads.length > 0}
-												<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
-											{/if}
-										</span>
+												<div class="rail-pop-div"></div>
+												<button
+													type="button"
+													role="menuitem"
+													class="rail-pop-item rail-pop-item--danger ws-interactive"
+													onclick={() => handleUngroup(sec.group)}
+												>
+													<Icons name="trash" size={12} />
+													<span>Ungroup</span>
+												</button>
+											</div>
+										{/if}
 									</span>
 								{/if}
 							</div>
@@ -2107,22 +2273,35 @@
 									{/each}
 								</div>
 							{:else if !collapsed && sec.threads.length === 0}
-								<div class="rail-group-empty">No open threads</div>
+								<div class="rail-group-empty">
+									{draggingThreadKey ? 'Drop thread here' : 'No open threads'}
+								</div>
 							{/if}
 						</section>
 					{/each}
 				</div>
 			{/if}
 
-			{#if groupsView.ungrouped.length > 0}
-				<section class="rail-section rail-section--ungrouped">
+			{#if groupsView.ungrouped.length > 0 || (draggingThreadKey && Boolean(findGroupForThread(orgState.groups, draggingThreadKey)))}
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
+				<section
+					class="rail-section rail-section--ungrouped"
+					class:is-drop-target={dragOverGroupId === UNGROUPED_DROP_ID}
+					ondragover={(e) => handleGroupDragOver(e, UNGROUPED_DROP_ID)}
+					ondragleave={(e) => handleGroupDragLeave(e, UNGROUPED_DROP_ID)}
+					ondrop={(e) => handleGroupDrop(e, UNGROUPED_DROP_ID)}
+				>
 					<div class="rail-sec-head">
 						<span class="rail-sec-label">Ungrouped</span>
 						<span class="rail-sec-count ws-tabular">{groupsView.ungrouped.length}</span>
 					</div>
-					{#each groupsView.ungrouped as thread (threadKeyOf(thread))}
-						{@render threadRow(thread, { indented: false, showMachineTag: true })}
-					{/each}
+					{#if groupsView.ungrouped.length > 0}
+						{#each groupsView.ungrouped as thread (threadKeyOf(thread))}
+							{@render threadRow(thread, { indented: false, showMachineTag: true })}
+						{/each}
+					{:else}
+						<div class="rail-group-empty">Drop to remove from group</div>
+					{/if}
 				</section>
 			{:else if groupsView.sections.length === 0}
 				<div class="rail-empty">
@@ -2253,15 +2432,14 @@
 		</button>
 
 		<div class="rail-foot-right">
-			{#if showSseStatusDot}
+			{#if showOfflineBadge}
 				<span
 					class="rail-offline"
-					title={`Connection: ${workspaceStore.sseStatus}`}
-					aria-label={`Connection ${workspaceStore.sseStatus}`}
+					role="status"
+					title="Offline — waiting for network connection"
 				>
-					<span
-						class={workspaceStore.sseStatus === 'offline' ? 'ws-dot-err' : 'ws-arc-spinner'}
-					></span>
+					<span class="ws-dot-err" aria-hidden="true"></span>
+					<span>Offline</span>
 				</span>
 			{/if}
 
@@ -2283,8 +2461,13 @@
 				class="rail-account-link ws-interactive"
 				title={workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}
 			>
-				<span>{workspaceMode.isHosted ? 'Projects' : 'Account'}</span>
-				<Icons name="external" size={11} />
+				{#if workspaceMode.isHosted}
+					<Icons name="grid" size={13} />
+					<span>Projects</span>
+				{:else}
+					<span>Account</span>
+					<Icons name="external" size={11} />
+				{/if}
 			</a>
 		</div>
 	</div>
@@ -2314,31 +2497,51 @@
 
 	/* 48px aligned header */
 	.rail-brand {
+		position: relative;
+		z-index: 40;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		gap: 6px;
 		height: var(--ws-header-h, 48px);
 		box-sizing: border-box;
-		padding: 0 10px 0 14px;
-		border-bottom: 1px solid var(--ws-border-soft);
+		padding: 0 8px 0 12px;
+		border-bottom: 1px solid var(--ws-border-strong);
 		flex: none;
 	}
 
 	.rail-logo-link {
 		display: inline-flex;
 		align-items: center;
-		gap: 7px;
+		gap: 6px;
+		min-width: 0;
 		text-decoration: none;
 		color: var(--ws-ink);
 	}
 
+	.rail-brand-title {
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		line-height: 18px;
+		letter-spacing: -0.01em;
+		color: var(--ws-ink);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
 	.rail-beta {
-		font-size: 10px;
+		display: inline-flex;
+		align-items: center;
+		padding: 2px 6px;
+		border-radius: 9999px;
+		border: 1px solid var(--ws-border-strong);
+		background: var(--ws-surface-muted);
+		font-size: 11px;
 		font-weight: 500;
 		line-height: 1;
-		letter-spacing: 0.04em;
-		color: var(--ws-ink-3);
-		opacity: 0.65;
+		letter-spacing: 0.01em;
+		color: var(--ws-ink-2);
 		user-select: none;
 		pointer-events: none;
 	}
@@ -2352,7 +2555,8 @@
 	.rail-brand-actions {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: 2px;
+		flex: none;
 	}
 
 	.rail-hdr-btn {
@@ -2367,7 +2571,13 @@
 		color: var(--ws-ink-2);
 		cursor: pointer;
 	}
-	.rail-hdr-btn:hover:not(:disabled) {
+	@media (hover: hover) and (pointer: fine) {
+		.rail-hdr-btn:hover:not(:disabled) {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+	}
+	.rail-hdr-btn.is-active {
 		background: var(--ws-hover-rail);
 		color: var(--ws-ink);
 	}
@@ -2376,51 +2586,24 @@
 		cursor: default;
 	}
 
-	.rail-search-pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		height: 28px;
-		padding: 0 7px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink-2);
-		font: inherit;
-		cursor: pointer;
-	}
-	.rail-search-pill:hover {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
-	}
-
-	.rail-search-kbd {
-		font-family: var(--hk-font-mono);
-		font-size: var(--ws-text-xs);
-		line-height: 14px;
-		color: var(--ws-ink-3);
-	}
-
 	.rail-hdr-icon {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 	}
 
-	/* Compact search, action & organization header */
-	.rail-controls {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		padding: 8px 8px 6px;
-		border-bottom: 1px solid var(--ws-border-soft);
+	.rail-options-anchor {
+		position: relative;
 		flex: none;
 	}
 
-	.rail-search-row {
+	/* On-demand inline filter bar (shown only when Search is toggled or query is non-empty) */
+	.rail-search-bar {
 		display: flex;
 		align-items: center;
-		gap: 5px;
+		padding: 8px 8px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		flex: none;
 	}
 
 	.rail-filter-wrap {
@@ -2430,6 +2613,7 @@
 		flex: 1;
 		min-width: 0;
 		height: 30px;
+		box-sizing: border-box;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
 		background: var(--ws-elevated-bg);
@@ -2482,96 +2666,11 @@
 		cursor: pointer;
 		flex: none;
 	}
-	.rail-filter-clear:hover {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
-	}
-
-	.rail-new-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 30px;
-		height: 30px;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
-		box-shadow: var(--ws-elevated-shadow);
-		color: var(--ws-ink);
-		cursor: pointer;
-		flex: none;
-	}
-	.rail-new-btn:hover {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-surface-subtle);
-	}
-
-	.rail-org-row {
-		display: flex;
-		align-items: center;
-		gap: 5px;
-	}
-
-	.rail-mode-seg {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 2px;
-		flex: 1;
-		min-width: 0;
-		padding: 2px;
-		border-radius: 7px;
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-	}
-
-	.rail-mode-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 24px;
-		padding: 0 4px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-3);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.rail-mode-btn:hover:not(.is-active) {
-		color: var(--ws-ink);
-	}
-	.rail-mode-btn.is-active {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
-	.rail-options-anchor {
-		position: relative;
-		flex: none;
-	}
-
-	.rail-sort-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 28px;
-		height: 28px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-	}
-	.rail-sort-btn:hover,
-	.rail-sort-btn.is-open {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-filter-clear:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
 	}
 
 	/* Scroll body */
@@ -2580,7 +2679,8 @@
 		min-height: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
-		padding: 6px 8px 16px;
+		overscroll-behavior: contain;
+		padding: 8px 8px 16px;
 	}
 
 	.rail-section {
@@ -2639,8 +2739,10 @@
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
 	}
-	.rail-needs-row:hover {
-		background: var(--ws-hover-rail);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-needs-row:hover {
+			background: var(--ws-hover-rail);
+		}
 	}
 	.rail-needs-row.is-active {
 		background: var(--ws-selected-rail-bg);
@@ -2719,20 +2821,23 @@
 		display: flex;
 		align-items: center;
 		gap: 7px;
+		width: 100%;
+		box-sizing: border-box;
 		height: 32px;
-		padding: 0 6px 0 8px;
+		padding: 0 10px 0 8px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
 	}
-	.rail-machine-head:hover,
 	.rail-machine-head.has-menu-open,
-	.rail-group-head:hover,
 	.rail-group-head.has-menu-open {
 		background: var(--ws-hover-rail);
-	}
-	.rail-machine-head.has-menu-open,
-	.rail-group-head.has-menu-open {
 		z-index: 50;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-machine-head:hover,
+		.rail-group-head:hover {
+			background: var(--ws-hover-rail);
+		}
 	}
 
 	.rail-machine-head:focus-visible,
@@ -2750,8 +2855,8 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 13px;
-		height: 13px;
+		width: 14px;
+		height: 14px;
 		flex: none;
 	}
 
@@ -2761,7 +2866,7 @@
 
 	.rail-ice {
 		display: inline-flex;
-		color: var(--ws-ink-2);
+		color: var(--hk-ice-ink);
 	}
 
 	.rail-trig {
@@ -2785,9 +2890,11 @@
 		font-weight: 400;
 		color: var(--ws-ink-2);
 	}
-	.rail-machine-head:hover .rail-machine-name.is-muted,
-	.rail-machine-head.is-stopped:hover .rail-machine-name {
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-machine-head:hover .rail-machine-name.is-muted,
+		.rail-machine-head.is-stopped:hover .rail-machine-name {
+			color: var(--ws-ink);
+		}
 	}
 
 	.rail-hidden-attn {
@@ -2796,78 +2903,88 @@
 
 	.rail-machine-state {
 		flex: none;
+		margin-left: auto;
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		color: var(--ws-ink-3);
+		white-space: nowrap;
+		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
 	.rail-machine-state.is-err {
 		color: var(--hk-err);
 	}
 
-	/* Fixed-geometry trailing slot so titles never jump on hover/focus/touch */
+	/* Flush-right trailing indicators; hover actions overlay cleanly with zero idle space reserved */
 	.rail-header-trail {
 		display: inline-flex;
 		align-items: center;
-		gap: 3px;
+		gap: 4px;
 		flex: none;
+		margin-left: auto;
+		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
-
-	.rail-header-slot {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: flex-end;
-		min-width: 18px;
-		height: 22px;
+	.rail-machine-state + .rail-header-trail {
+		margin-left: 0;
 	}
 
 	.rail-machine-count {
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
-		padding: 0 2px;
-		transition: opacity var(--ws-dur-hover) var(--ws-ease);
+		white-space: nowrap;
 	}
 
 	.rail-machine-actions {
 		position: absolute;
-		right: 0;
+		right: 6px;
 		top: 50%;
 		transform: translateY(-50%);
 		display: inline-flex;
 		align-items: center;
 		gap: 1px;
-		padding-left: 6px;
+		padding-left: 10px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-rail-action-bg);
+		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-bg) 20%);
 		opacity: 0;
 		pointer-events: none;
 		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
 
-	.rail-machine-head:hover .rail-machine-count,
-	.rail-machine-head:focus-visible .rail-machine-count,
-	.rail-machine-head:has(:focus-visible) .rail-machine-count,
-	.rail-machine-head.has-menu-open .rail-machine-count,
-	.rail-group-head:hover .rail-machine-count,
-	.rail-group-head:focus-visible .rail-machine-count,
-	.rail-group-head:has(:focus-visible) .rail-machine-count,
-	.rail-group-head.has-menu-open .rail-machine-count {
+	.rail-machine-head:focus-visible .rail-machine-state,
+	.rail-machine-head:has(:focus-visible) .rail-machine-state,
+	.rail-machine-head.has-menu-open .rail-machine-state,
+	.rail-machine-head:focus-visible .rail-header-trail,
+	.rail-machine-head:has(:focus-visible) .rail-header-trail,
+	.rail-machine-head.has-menu-open .rail-header-trail,
+	.rail-group-head:focus-visible .rail-header-trail,
+	.rail-group-head:has(:focus-visible) .rail-header-trail,
+	.rail-group-head.has-menu-open .rail-header-trail {
 		opacity: 0;
 	}
 
-	.rail-machine-head:hover .rail-machine-actions,
 	.rail-machine-head:focus-visible .rail-machine-actions,
 	.rail-machine-head:has(:focus-visible) .rail-machine-actions,
 	.rail-machine-head.has-menu-open .rail-machine-actions,
-	.rail-group-head:hover .rail-machine-actions,
 	.rail-group-head:focus-visible .rail-machine-actions,
 	.rail-group-head:has(:focus-visible) .rail-machine-actions,
 	.rail-group-head.has-menu-open .rail-machine-actions {
 		opacity: 1;
 		pointer-events: auto;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.rail-machine-head:hover .rail-machine-state,
+		.rail-machine-head:hover .rail-header-trail,
+		.rail-group-head:hover .rail-header-trail {
+			opacity: 0;
+		}
+		.rail-machine-head:hover .rail-machine-actions,
+		.rail-group-head:hover .rail-machine-actions {
+			opacity: 1;
+			pointer-events: auto;
+		}
 	}
 
 	.rail-machine-head.has-menu-open .rail-machine-actions,
@@ -2876,16 +2993,8 @@
 	}
 
 	@media (hover: none) {
-		.rail-machine-count {
-			display: none;
-		}
 		.rail-machine-actions {
-			position: static;
-			transform: none;
-			opacity: 1;
-			pointer-events: auto;
-			padding-left: 0;
-			background: transparent;
+			display: none;
 		}
 	}
 
@@ -2978,10 +3087,12 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.rail-group-add-btn:hover {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-group-add-btn:hover {
+			border-color: var(--ws-border-hover);
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
 	}
 
 	.rail-group-empty {
@@ -2990,51 +3101,65 @@
 		color: var(--ws-ink-3);
 	}
 
-	/* Single-line 30px Thread Rows with visual receding & zero-shift hover swap */
+	/* Single-line 30px Thread Rows: 100% width with fixed status gutter, flush-right timestamp & zero-shift hover overlay */
 	.rail-thread {
 		position: relative;
 		display: flex;
 		align-items: center;
-		gap: 7px;
+		gap: 6px;
+		width: 100%;
+		box-sizing: border-box;
 		height: 30px;
-		padding: 0 8px;
+		padding: 0 10px 0 8px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
 	}
 	.rail-thread.is-indented {
-		padding-left: 22px;
+		padding-left: 14px;
+		padding-right: 10px;
 	}
 	.rail-thread.is-tree-child {
-		padding-left: 7px;
+		padding-left: 6px;
+		padding-right: 10px;
 	}
-	.rail-thread:hover,
 	.rail-thread.has-menu-open {
 		background: var(--ws-hover-rail);
-	}
-	.rail-thread.has-menu-open {
 		z-index: 50;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread:hover {
+			background: var(--ws-hover-rail);
+		}
 	}
 	.rail-thread.is-active {
 		background: var(--ws-selected-rail-bg);
 		box-shadow: var(--ws-selected-rail-shadow);
 	}
 	.rail-thread.is-settled {
-		opacity: 0.68;
+		opacity: 0.72;
 	}
-	.rail-thread.is-settled:hover,
 	.rail-thread.is-settled.has-menu-open {
 		opacity: 1;
 	}
-
-	/* Working subtle recede (0.75, full on hover/focus-visible/active) */
-	.rail-thread.is-recede-subtle {
-		opacity: 0.75;
+	.rail-thread.is-dragging {
+		opacity: 0.45;
 	}
-	.rail-thread.is-recede-subtle:hover,
-	.rail-thread.is-recede-subtle:focus-visible,
-	.rail-thread.is-recede-subtle:has(:focus-visible),
-	.rail-thread.is-recede-subtle.has-menu-open {
+
+	.rail-group-block.is-drop-target,
+	.rail-section--ungrouped.is-drop-target {
+		box-shadow: inset 0 0 0 1.5px var(--ws-accent);
+		background: var(--ws-accent-wash);
+		border-radius: 8px;
+	}
+
+	/* Keep actively working threads at primary ink and full WCAG AA contrast */
+	.rail-thread.is-recede-subtle {
 		opacity: 1;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread.is-settled:hover {
+			opacity: 1;
+		}
 	}
 
 	.rail-thread-title {
@@ -3057,9 +3182,13 @@
 	.rail-thread.is-resting .rail-thread-title {
 		color: var(--ws-ink-2);
 	}
-	.rail-thread:hover .rail-thread-title,
 	.rail-thread.is-active .rail-thread-title {
 		color: var(--ws-ink);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread:hover .rail-thread-title {
+			color: var(--ws-ink);
+		}
 	}
 	.rail-thread.is-active .rail-thread-title,
 	.rail-thread.is-attention .rail-thread-title {
@@ -3070,7 +3199,9 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
+		padding-left: 6px;
 		flex: none;
+		margin-left: auto;
 		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
 
@@ -3094,80 +3225,74 @@
 	}
 	.rail-thread.is-active .rail-pin-mark {
 		color: var(--ws-ink-2);
-		opacity: 0.92;
+		opacity: 1;
 	}
 
-	.rail-time {
-		flex: none;
-		font-size: var(--ws-text-xs);
-		line-height: 14px;
-		color: var(--ws-ink-3);
-	}
-
+	.rail-time,
 	.rail-elapsed {
 		flex: none;
 		font-size: var(--ws-text-xs);
 		line-height: 14px;
-		font-weight: 500;
-		color: var(--ws-status-working);
+		font-weight: 400;
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+	}
+	.rail-thread.is-active .rail-time,
+	.rail-thread.is-active .rail-elapsed {
+		color: var(--ws-ink-2);
 	}
 
-	/* Zero-shift overlay action slot: NEVER triggers on mouse-click :focus-within */
+	/* Zero-shift overlay action slot: never reserves idle width */
 	.rail-row-actions {
 		position: absolute;
-		right: 4px;
+		right: 6px;
 		top: 50%;
 		transform: translateY(-50%);
 		display: inline-flex;
 		align-items: center;
 		gap: 1px;
-		padding-left: 10px;
+		padding-left: 12px;
 		border-radius: var(--ws-radius-sm);
-		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-bg) 16%);
+		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-bg) 20%);
 		opacity: 0;
 		pointer-events: none;
 		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
 
 	.rail-thread.is-active .rail-row-actions {
-		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-active-bg) 16%);
+		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-active-bg) 20%);
 	}
 
-	.rail-thread:hover .rail-meta-slot,
 	.rail-thread:focus-visible .rail-meta-slot,
 	.rail-thread:has(:focus-visible) .rail-meta-slot,
 	.rail-thread.has-menu-open .rail-meta-slot {
 		opacity: 0;
 	}
 
-	.rail-thread:hover .rail-row-actions,
 	.rail-thread:focus-visible .rail-row-actions,
 	.rail-thread:has(:focus-visible) .rail-row-actions,
 	.rail-thread.has-menu-open .rail-row-actions {
 		opacity: 1;
 		pointer-events: auto;
 	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread:hover .rail-meta-slot {
+			opacity: 0;
+		}
+		.rail-thread:hover .rail-row-actions {
+			opacity: 1;
+			pointer-events: auto;
+		}
+	}
+
 	.rail-thread.has-menu-open .rail-row-actions {
 		z-index: 50;
 	}
 
 	@media (hover: none) {
 		.rail-row-actions {
-			position: static;
-			transform: none;
-			opacity: 1;
-			pointer-events: auto;
-			padding-left: 0;
-			background: transparent;
-		}
-		.rail-thread.is-active .rail-row-actions {
-			background: transparent;
-		}
-		.rail-row-actions > .rail-micro-btn:not([aria-haspopup='menu']) {
 			display: none;
-		}
-		.rail-thread:hover .rail-meta-slot {
-			opacity: 1;
 		}
 	}
 
@@ -3199,16 +3324,14 @@
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.rail-micro-btn:hover {
-		background: var(--hk-active);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-micro-btn:hover {
+			background: var(--hk-active);
+			color: var(--ws-ink);
+		}
 	}
 	.rail-micro-btn.is-pinned {
 		color: var(--ws-accent);
-	}
-
-	.rail-menu-anchor {
-		position: relative;
 	}
 
 	.rail-pop {
@@ -3227,7 +3350,15 @@
 	}
 
 	.rail-pop--right {
-		min-width: 170px;
+		min-width: 184px;
+		max-height: 400px;
+	}
+
+	.rail-pop-kbd {
+		margin-left: auto;
+		font-family: var(--hk-font-mono);
+		font-size: 11px;
+		color: var(--ws-ink-3);
 	}
 
 	.rail-pop-heading {
@@ -3265,14 +3396,16 @@
 		text-align: left;
 		white-space: nowrap;
 	}
-	.rail-pop-item:hover {
-		background: var(--ws-hover-canvas);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-pop-item:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.rail-pop-item--danger:hover {
+			background: var(--hk-err-wash);
+		}
 	}
 	.rail-pop-item--danger {
 		color: var(--hk-err);
-	}
-	.rail-pop-item--danger:hover {
-		background: var(--hk-err-wash);
 	}
 
 	.rail-pop-ellipsis {
@@ -3323,19 +3456,21 @@
 		font-weight: 500;
 		cursor: pointer;
 	}
-	.rail-pop-small:hover {
-		background: var(--ws-hover-canvas);
-		color: var(--ws-ink);
-	}
 	.rail-pop-small--danger {
 		border-color: transparent;
 		background: var(--hk-err);
 		color: var(--hk-on-err);
 	}
-	.rail-pop-small--danger:hover {
-		opacity: 0.9;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-pop-small:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.rail-pop-small--danger:hover {
+			opacity: 0.9;
+			background: var(--hk-err);
+			color: var(--hk-on-err);
+		}
 	}
 
 	.rail-show-more {
@@ -3354,11 +3489,13 @@
 		cursor: pointer;
 	}
 	.rail-show-more--indented {
-		padding-left: 22px;
+		padding-left: 34px;
 	}
-	.rail-show-more:hover {
-		color: var(--ws-ink);
-		background: var(--ws-hover-rail);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-show-more:hover {
+			color: var(--ws-ink);
+			background: var(--ws-hover-rail);
+		}
 	}
 
 	.rail-done-toggle {
@@ -3366,8 +3503,9 @@
 		align-items: center;
 		gap: 6px;
 		width: 100%;
+		box-sizing: border-box;
 		height: 28px;
-		padding: 0 6px;
+		padding: 0 10px 0 8px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -3378,9 +3516,11 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.rail-done-toggle:hover {
-		color: var(--ws-ink-2);
-		background: var(--ws-hover-rail);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-done-toggle:hover {
+			color: var(--ws-ink-2);
+			background: var(--ws-hover-rail);
+		}
 	}
 	.rail-done-toggle .rail-sec-count {
 		margin-left: auto;
@@ -3424,39 +3564,54 @@
 		cursor: pointer;
 		white-space: nowrap;
 	}
-	.rail-new-machine:hover {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
-	}
 
 	.rail-foot-right {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: 6px;
 		flex: none;
 	}
 
 	.rail-offline {
 		display: inline-flex;
 		align-items: center;
-		padding: 0 2px;
+		gap: 5px;
+		height: 22px;
+		padding: 0 7px;
+		border-radius: 9999px;
+		background: var(--hk-err-wash);
+		color: var(--hk-err);
+		font-size: 11px;
+		font-weight: 500;
+		line-height: 1;
 	}
 
 	.rail-foot-icon {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 26px;
+		width: 28px;
 		height: 28px;
+		box-sizing: border-box;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-3);
 		cursor: pointer;
 	}
-	.rail-foot-icon:hover {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
+	@media (hover: hover) and (pointer: fine) {
+		.rail-new-machine:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+		.rail-foot-icon:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+		.rail-account-link:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
 	}
 
 	.rail-account-link {
@@ -3464,16 +3619,12 @@
 		align-items: center;
 		gap: 4px;
 		height: 28px;
-		padding: 0 5px;
+		padding: 0 6px;
 		border-radius: var(--ws-radius-sm);
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		text-decoration: none;
 		white-space: nowrap;
-	}
-	.rail-account-link:hover {
-		background: var(--ws-hover-rail);
-		color: var(--ws-ink);
 	}
 </style>
