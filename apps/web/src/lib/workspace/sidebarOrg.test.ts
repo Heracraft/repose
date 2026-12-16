@@ -15,9 +15,12 @@ import {
 	MAX_GROUPS,
 	MAX_MEMBERS_PER_GROUP,
 	MAX_VISITED_ENTRIES,
+	moveGroupByStep,
+	orderedGroups,
 	paginateThreads,
 	pruneStaleThreadKeys,
 	renameGroup,
+	reorderGroup,
 	resolveCollapsedAttention,
 	resolveFocusRecovery,
 	resolveSidebarKeyAction,
@@ -396,6 +399,138 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 		const filtered = buildGroupsView(state.groups, threads, 'updated_at', 'payments', statusCtx);
 		expect(filtered.sections.map((s) => s.group.name)).toEqual(['Payments']);
 		expect(filtered.ungrouped).toEqual([]);
+	});
+
+	it('keeps groups in creation order and never reorders on thread activity, assignment, or rename', () => {
+		let state = defaultSidebarOrgState();
+		const gA = createGroup(state, 'Alpha', ['kanali:t1'], 1000);
+		state = gA.state;
+		const gB = createGroup(state, 'Beta', ['kanali:t2'], 2000);
+		state = gB.state;
+		const gC = createGroup(state, 'Gamma', [], 3000);
+		state = gC.state;
+
+		expect(state.groups.map((g) => g.name)).toEqual(['Alpha', 'Beta', 'Gamma']);
+
+		// Assign a thread to Gamma, remove from Alpha, rename Beta, and give Gamma's thread the newest updated_at.
+		state = assignThreadToGroup(state, 'kanali:t3', gC.group!.id, 9000);
+		state = assignThreadToGroup(state, 'kanali:t1', null, 9500);
+		state = renameGroup(state, gB.group!.id, 'Beta Renamed', 10_000);
+		state = toggleGroupCollapsed(state, gC.group!.id);
+		state = toggleGroupCollapsed(state, gC.group!.id);
+
+		const threads = [
+			makeThread({ id: 't1', updated_at: '2026-12-14T06:00:00Z' }),
+			makeThread({ id: 't2', updated_at: '2026-12-14T06:05:00Z' }),
+			makeThread({ id: 't3', updated_at: '2026-12-14T06:59:59Z' })
+		];
+
+		const view = buildGroupsView(state.groups, threads, 'updated_at', '', statusCtx);
+		expect(view.sections.map((s) => s.group.name)).toEqual(['Alpha', 'Beta Renamed', 'Gamma']);
+		expect(orderedGroups(state.groups).map((g) => g.name)).toEqual([
+			'Alpha',
+			'Beta Renamed',
+			'Gamma'
+		]);
+	});
+
+	it('reorders groups manually with reorderGroup (same section and cross-pin boundary) without bumping unrelated updatedAt', () => {
+		let state = defaultSidebarOrgState();
+		const gA = createGroup(state, 'Alpha', [], 1000);
+		state = gA.state;
+		const gB = createGroup(state, 'Beta', [], 2000);
+		state = gB.state;
+		const gC = createGroup(state, 'Gamma', [], 3000);
+		state = gC.state;
+
+		const aUpdatedBefore = state.groups[0].updatedAt;
+		const bUpdatedBefore = state.groups[1].updatedAt;
+		const cUpdatedBefore = state.groups[2].updatedAt;
+
+		// No-ops return exact state reference.
+		expect(reorderGroup(state, gA.group!.id, gA.group!.id, 'before')).toBe(state);
+		expect(reorderGroup(state, 'missing', gA.group!.id, 'before')).toBe(state);
+		expect(reorderGroup(state, gA.group!.id, gB.group!.id, 'before')).toBe(state);
+
+		// Move Gamma before Alpha.
+		state = reorderGroup(state, gC.group!.id, gA.group!.id, 'before');
+		expect(state.groups.map((g) => g.name)).toEqual(['Gamma', 'Alpha', 'Beta']);
+		expect(state.groups.find((g) => g.id === gA.group!.id)?.updatedAt).toBe(aUpdatedBefore);
+		expect(state.groups.find((g) => g.id === gB.group!.id)?.updatedAt).toBe(bUpdatedBefore);
+		expect(state.groups.find((g) => g.id === gC.group!.id)?.updatedAt).toBe(cUpdatedBefore);
+
+		// Move Gamma after Beta.
+		state = reorderGroup(state, gC.group!.id, gB.group!.id, 'after');
+		expect(state.groups.map((g) => g.name)).toEqual(['Alpha', 'Beta', 'Gamma']);
+
+		// Pin Alpha; drag unpinned Gamma before pinned Alpha -> Gamma adopts pinned=true and lands before Alpha.
+		state = toggleGroupPinned(state, gA.group!.id, 4000);
+		state = reorderGroup(state, gC.group!.id, gA.group!.id, 'before');
+		expect(state.groups.map((g) => `${g.name}:${g.pinned}`)).toEqual([
+			'Gamma:true',
+			'Alpha:true',
+			'Beta:false'
+		]);
+		expect(buildGroupsView(state.groups, [], 'updated_at', '', statusCtx).sections.map((s) => s.group.name)).toEqual([
+			'Gamma',
+			'Alpha',
+			'Beta'
+		]);
+
+		// Drag pinned Gamma after unpinned Beta -> Gamma adopts pinned=false and stays after Beta.
+		state = reorderGroup(state, gC.group!.id, gB.group!.id, 'after');
+		expect(state.groups.map((g) => `${g.name}:${g.pinned}`)).toEqual([
+			'Alpha:true',
+			'Beta:false',
+			'Gamma:false'
+		]);
+	});
+
+	it('moves groups step-by-step within their pinned/unpinned section with moveGroupByStep', () => {
+		let state = defaultSidebarOrgState();
+		const gP1 = createGroup(state, 'Pin 1', [], 1000);
+		state = gP1.state;
+		const gU1 = createGroup(state, 'Unpin 1', [], 2000);
+		state = gU1.state;
+		const gP2 = createGroup(state, 'Pin 2', [], 3000);
+		state = gP2.state;
+		const gU2 = createGroup(state, 'Unpin 2', [], 4000);
+		state = gU2.state;
+		state = toggleGroupPinned(state, gP1.group!.id, 5000);
+		state = toggleGroupPinned(state, gP2.group!.id, 6000);
+
+		// Visible order: Pin 1, Pin 2, Unpin 1, Unpin 2
+		expect(orderedGroups(state.groups).map((g) => g.name)).toEqual([
+			'Pin 1',
+			'Pin 2',
+			'Unpin 1',
+			'Unpin 2'
+		]);
+
+		// Boundaries do not cross pinned/unpinned or list ends.
+		expect(moveGroupByStep(state, gP1.group!.id, -1)).toBe(state);
+		expect(moveGroupByStep(state, gP2.group!.id, 1)).toBe(state);
+		expect(moveGroupByStep(state, gU1.group!.id, -1)).toBe(state);
+		expect(moveGroupByStep(state, gU2.group!.id, 1)).toBe(state);
+		expect(moveGroupByStep(state, 'missing', 1)).toBe(state);
+
+		// Swap within pinned section.
+		state = moveGroupByStep(state, gP2.group!.id, -1);
+		expect(orderedGroups(state.groups).map((g) => g.name)).toEqual([
+			'Pin 2',
+			'Pin 1',
+			'Unpin 1',
+			'Unpin 2'
+		]);
+
+		// Swap within unpinned section.
+		state = moveGroupByStep(state, gU1.group!.id, 1);
+		expect(orderedGroups(state.groups).map((g) => g.name)).toEqual([
+			'Pin 2',
+			'Pin 1',
+			'Unpin 2',
+			'Unpin 1'
+		]);
 	});
 
 	it('builds Most recent shelves (Pinned, Active, optional Working, Settled)', () => {

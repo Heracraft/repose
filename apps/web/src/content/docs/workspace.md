@@ -19,7 +19,7 @@ Click **New machine** to clone from connected [GitHub](/docs/connectors-github) 
 
 `repose-workspace` starts on demand over a Unix socket and exits after 30 minutes idle, using zero RAM and no TCP ports. Running machines update without a restart once turns, terminals and browser views finish; resting machines update on wake.
 
-Switch the rail or mobile inbox between **By machine**, **Groups** and **Most recent**, filter inline, or sort by activity or creation date. Create custom groups, pin threads, hover rows for summaries, or rename with `F2`.
+Switch the rail or mobile inbox between **By machine**, **Groups** and **Most recent**, filter inline, or sort threads by activity or creation date. Custom groups stay in creation order unless you drag or move them by hand; pin threads, hover rows for summaries, or rename with `F2`.
 
 Custom groups, sidebar view and sort modes, collapsed machines, read status, thinking expansion, chat font size and default model preferences sync across your browsers and devices. On first sync, your existing browser seeds the account so local groups carry over; prompt drafts and panel widths stay local to each device.
 

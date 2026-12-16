@@ -609,6 +609,14 @@ export function mergeFirstSyncState(
 	});
 }
 
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i += 1) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
 function mergeGroupThreeWay(
 	base: SyncedThreadGroup,
 	local: SyncedThreadGroup,
@@ -735,57 +743,70 @@ export function threeWayMergeWorkspaceState(
 	const mergedGroups: SyncedThreadGroup[] = [];
 	const handled = new Set<string>();
 
-	// 1. Groups newly created locally go at the top (matching createGroup order).
-	for (const lg of local.groups) {
-		if (!baseGroups.has(lg.id) && !serverGroups.has(lg.id)) {
-			handled.add(lg.id);
-			mergedGroups.push({ ...lg, thread_keys: [...lg.thread_keys] });
-		}
-	}
+	const baseCommonOrder = base.groups
+		.filter((g) => localGroups.has(g.id) && serverGroups.has(g.id))
+		.map((g) => g.id);
+	const localCommonOrder = local.groups
+		.filter((g) => baseGroups.has(g.id) && serverGroups.has(g.id))
+		.map((g) => g.id);
+	const serverCommonOrder = server.groups
+		.filter((g) => baseGroups.has(g.id) && localGroups.has(g.id))
+		.map((g) => g.id);
 
-	// 2. Walk server groups in server order.
-	for (const sg of server.groups) {
-		if (handled.has(sg.id)) continue;
-		handled.add(sg.id);
-		const bg = baseGroups.get(sg.id);
-		const lg = localGroups.get(sg.id);
+	const localReordered = !stringArraysEqual(baseCommonOrder, localCommonOrder);
+	const serverReordered = !stringArraysEqual(baseCommonOrder, serverCommonOrder);
+	const preferLocalOrder = localReordered && !serverReordered;
+
+	const resolveGroup = (id: string): SyncedThreadGroup | null => {
+		const bg = baseGroups.get(id);
+		const lg = localGroups.get(id);
+		const sg = serverGroups.get(id);
 
 		if (!bg) {
-			// Created on server (or concurrently with same id).
-			if (lg) {
-				mergedGroups.push(mergeGroupThreeWay(sg, lg, sg));
-			} else {
-				mergedGroups.push({ ...sg, thread_keys: [...sg.thread_keys] });
-			}
-			continue;
+			if (lg && sg) return mergeGroupThreeWay(sg, lg, sg);
+			if (sg) return { ...sg, thread_keys: [...sg.thread_keys] };
+			if (lg) return { ...lg, thread_keys: [...lg.thread_keys] };
+			return null;
 		}
+		if (!lg && !sg) return null;
 		if (!lg) {
 			// Deleted locally. Keep deleted unless server actively modified it.
-			if (!groupsEqual(bg, sg)) {
-				mergedGroups.push({ ...sg, thread_keys: [...sg.thread_keys] });
-			}
-			continue;
+			return sg && !groupsEqual(bg, sg) ? { ...sg, thread_keys: [...sg.thread_keys] } : null;
+		}
+		if (!sg) {
+			// Deleted on server. Keep deleted unless local actively modified it.
+			return !groupsEqual(bg, lg) ? { ...lg, thread_keys: [...lg.thread_keys] } : null;
 		}
 		const localChanged = !groupsEqual(bg, lg);
 		const serverChanged = !groupsEqual(bg, sg);
 		if (localChanged && !serverChanged) {
-			mergedGroups.push({ ...lg, thread_keys: [...lg.thread_keys] });
-		} else if (!localChanged) {
-			mergedGroups.push({ ...sg, thread_keys: [...sg.thread_keys] });
-		} else {
-			mergedGroups.push(mergeGroupThreeWay(bg, lg, sg));
+			return { ...lg, thread_keys: [...lg.thread_keys] };
 		}
+		if (!localChanged) {
+			return { ...sg, thread_keys: [...sg.thread_keys] };
+		}
+		return mergeGroupThreeWay(bg, lg, sg);
+	};
+
+	const primaryList = preferLocalOrder ? local.groups : server.groups;
+	const secondaryList = preferLocalOrder ? server.groups : local.groups;
+
+	// 1. Walk existing groups in the winning side's order.
+	for (const g of primaryList) {
+		if (handled.has(g.id)) continue;
+		handled.add(g.id);
+		const resolved = resolveGroup(g.id);
+		if (resolved) mergedGroups.push(resolved);
 	}
 
-	// 3. Any group present in base & local but deleted on server:
-	// honor server's deletion unless local actively modified it.
-	for (const lg of local.groups) {
-		if (handled.has(lg.id)) continue;
-		handled.add(lg.id);
-		const bg = baseGroups.get(lg.id);
-		if (bg && !groupsEqual(bg, lg)) {
-			mergedGroups.push({ ...lg, thread_keys: [...lg.thread_keys] });
-		}
+	// 2. Append remaining groups from the other side (newly created groups in
+	// creation order, or modified groups whose deletion on the winning side was
+	// superseded by an active edit).
+	for (const g of secondaryList) {
+		if (handled.has(g.id)) continue;
+		handled.add(g.id);
+		const resolved = resolveGroup(g.id);
+		if (resolved) mergedGroups.push(resolved);
 	}
 
 	// 3-way merge collapsed_machines.

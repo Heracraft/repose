@@ -20,9 +20,12 @@
 		loadSidebarOrgState,
 		makeThreadKey,
 		markThreadVisited,
+		moveGroupByStep,
+		orderedGroups,
 		paginateThreads,
 		pruneStaleThreadKeys,
 		renameGroup,
+		reorderGroup,
 		resolveCollapsedAttention,
 		resolveFocusRecovery,
 		resolveMachinePath,
@@ -61,6 +64,7 @@
 	const MACHINE_THREAD_CAP = 6;
 	const HOVER_OPEN_DELAY_MS = 320;
 	const UNGROUPED_DROP_ID = '__ungrouped__';
+	const GROUP_DRAG_MIME = 'application/x-repose-group-id';
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
 	let searchQuery = $state('');
@@ -68,6 +72,8 @@
 	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
 	let draggingThreadKey = $state<string | null>(null);
 	let dragOverGroupId = $state<string | null>(null);
+	let draggingGroupId = $state<string | null>(null);
+	let dragOverGroupDrop = $state<{ id: string; position: 'before' | 'after' } | null>(null);
 	let settledExpanded = $state(false);
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let workingShelfExpanded = $state(true);
@@ -382,6 +388,16 @@
 	let groupsView = $derived(
 		buildGroupsView(orgState.groups, allOpenThreads, orgState.sortMode, searchQuery, statusCtx)
 	);
+
+	let menuGroups = $derived(orderedGroups(orgState.groups));
+
+	function canMoveGroup(groupId: string, delta: -1 | 1): boolean {
+		const idx = menuGroups.findIndex((g) => g.id === groupId);
+		if (idx < 0) return false;
+		const targetIdx = idx + delta;
+		if (targetIdx < 0 || targetIdx >= menuGroups.length) return false;
+		return menuGroups[targetIdx].pinned === menuGroups[idx].pinned;
+	}
 
 	// Shelves for Most recent mode (also provides filtered Settled list across modes)
 	let recentShelves = $derived(
@@ -717,8 +733,11 @@
 	}
 
 	function handleThreadDragStart(e: DragEvent, key: string): void {
+		e.stopPropagation();
 		clearHoverCard();
 		closeMenus();
+		draggingGroupId = null;
+		dragOverGroupDrop = null;
 		draggingThreadKey = key;
 		dragOverGroupId = null;
 		if (e.dataTransfer) {
@@ -732,7 +751,75 @@
 		dragOverGroupId = null;
 	}
 
+	function isGroupDragEvent(e: DragEvent): boolean {
+		return Boolean(draggingGroupId || e.dataTransfer?.types.includes(GROUP_DRAG_MIME));
+	}
+
+	function computeGroupDropPosition(e: DragEvent, target: EventTarget | null): 'before' | 'after' {
+		if (!(target instanceof Element)) return 'after';
+		const rect = target.getBoundingClientRect();
+		return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+	}
+
+	function handleGroupHeaderDragStart(e: DragEvent, groupId: string): void {
+		if (e.target instanceof HTMLElement && e.target.closest('button, input, [role="menu"]')) {
+			e.preventDefault();
+			return;
+		}
+		e.stopPropagation();
+		clearHoverCard();
+		closeMenus();
+		draggingThreadKey = null;
+		dragOverGroupId = null;
+		draggingGroupId = groupId;
+		dragOverGroupDrop = null;
+		if (e.dataTransfer) {
+			e.dataTransfer.effectAllowed = 'move';
+			e.dataTransfer.setData(GROUP_DRAG_MIME, groupId);
+		}
+	}
+
+	function handleGroupHeaderDragEnd(): void {
+		draggingGroupId = null;
+		dragOverGroupDrop = null;
+	}
+
+	function handleGroupHeaderDrop(e: DragEvent, targetId: string): void {
+		e.preventDefault();
+		const sourceId =
+			draggingGroupId || e.dataTransfer?.getData(GROUP_DRAG_MIME)?.trim() || '';
+		const position =
+			dragOverGroupDrop?.id === targetId
+				? dragOverGroupDrop.position
+				: computeGroupDropPosition(e, e.currentTarget);
+		draggingGroupId = null;
+		dragOverGroupDrop = null;
+		dragOverGroupId = null;
+		if (!sourceId || sourceId === targetId || targetId === UNGROUPED_DROP_ID) return;
+		const next = reorderGroup(orgState, sourceId, targetId, position);
+		if (next !== orgState) {
+			commitOrg(next);
+		}
+	}
+
 	function handleGroupDragOver(e: DragEvent, targetId: string): void {
+		if (isGroupDragEvent(e)) {
+			if (targetId === UNGROUPED_DROP_ID) return;
+			if (draggingGroupId === targetId) {
+				if (dragOverGroupDrop) dragOverGroupDrop = null;
+				return;
+			}
+			e.preventDefault();
+			if (e.dataTransfer) {
+				e.dataTransfer.dropEffect = 'move';
+			}
+			if (dragOverGroupId) dragOverGroupId = null;
+			const position = computeGroupDropPosition(e, e.currentTarget);
+			if (dragOverGroupDrop?.id !== targetId || dragOverGroupDrop.position !== position) {
+				dragOverGroupDrop = { id: targetId, position };
+			}
+			return;
+		}
 		if (!draggingThreadKey && !e.dataTransfer?.types.includes('text/plain')) return;
 		e.preventDefault();
 		if (e.dataTransfer) {
@@ -755,9 +842,18 @@
 		if (dragOverGroupId === targetId) {
 			dragOverGroupId = null;
 		}
+		if (dragOverGroupDrop?.id === targetId) {
+			dragOverGroupDrop = null;
+		}
 	}
 
 	function handleGroupDrop(e: DragEvent, targetId: string): void {
+		if (isGroupDragEvent(e)) {
+			if (targetId !== UNGROUPED_DROP_ID) {
+				handleGroupHeaderDrop(e, targetId);
+			}
+			return;
+		}
 		e.preventDefault();
 		const droppedKey =
 			draggingThreadKey || e.dataTransfer?.getData('text/plain')?.trim() || '';
@@ -1246,7 +1342,8 @@
 			lastFocusedNavId = navId;
 		}}
 		onmouseenter={(e) => {
-			if (!isRenaming && !draggingThreadKey) scheduleHoverCard(thread, e.currentTarget);
+			if (!isRenaming && !draggingThreadKey && !draggingGroupId)
+				scheduleHoverCard(thread, e.currentTarget);
 		}}
 		onmouseleave={clearHoverCard}
 		ondragstart={(e) => {
@@ -1409,7 +1506,7 @@
 							</button>
 							<div class="rail-pop-div"></div>
 							<div class="rail-pop-heading">Move to group</div>
-							{#each orgState.groups as grp (grp.id)}
+							{#each menuGroups as grp (grp.id)}
 								{@const inGroup = currentGroup?.id === grp.id}
 								<button
 									type="button"
@@ -1489,7 +1586,7 @@
 
 							<div class="rail-pop-div"></div>
 							<div class="rail-pop-heading">Move to group</div>
-							{#each orgState.groups as grp (grp.id)}
+							{#each menuGroups as grp (grp.id)}
 								{@const inGroup = currentGroup?.id === grp.id}
 								<button
 									type="button"
@@ -2148,10 +2245,18 @@
 						{@const isMenuOpen = openGroupMenu === sec.group.id}
 						{@const isRenaming = renamingGroupId === sec.group.id}
 						{@const navId = `group:${sec.group.id}`}
+						{@const canMoveUp = canMoveGroup(sec.group.id, -1)}
+						{@const canMoveDown = canMoveGroup(sec.group.id, 1)}
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
 						<section
 							class="rail-group-block"
 							class:is-drop-target={dragOverGroupId === sec.group.id}
+							class:is-dragging={draggingGroupId === sec.group.id}
+							class:is-group-drop-before={dragOverGroupDrop?.id === sec.group.id &&
+								dragOverGroupDrop.position === 'before'}
+							class:is-group-drop-after={dragOverGroupDrop?.id === sec.group.id &&
+								dragOverGroupDrop.position === 'after'}
+							data-group-id={sec.group.id}
 							ondragover={(e) => handleGroupDragOver(e, sec.group.id)}
 							ondragleave={(e) => handleGroupDragLeave(e, sec.group.id)}
 							ondrop={(e) => handleGroupDrop(e, sec.group.id)}
@@ -2161,6 +2266,7 @@
 								class="rail-group-head ws-interactive"
 								class:has-menu-open={isMenuOpen}
 								data-nav-id={navId}
+								draggable={!isRenaming && !isMenuOpen}
 								role="button"
 								tabindex="0"
 								aria-expanded={sec.threads.length > 0 ? !collapsed : undefined}
@@ -2168,6 +2274,10 @@
 									railHasFocus = true;
 									lastFocusedNavId = navId;
 								}}
+								ondragstart={(e) => {
+									if (!isRenaming && !isMenuOpen) handleGroupHeaderDragStart(e, sec.group.id);
+								}}
+								ondragend={handleGroupHeaderDragEnd}
 								onclick={() => {
 									if (isRenaming) return;
 									commitOrg(toggleGroupCollapsed(orgState, sec.group.id));
@@ -2293,6 +2403,34 @@
 													<Icons name="pin" size={12} />
 													<span>{sec.group.pinned ? 'Unpin group' : 'Pin group'}</span>
 												</button>
+												{#if canMoveUp}
+													<button
+														type="button"
+														role="menuitem"
+														class="rail-pop-item ws-interactive"
+														onclick={() => {
+															commitOrg(moveGroupByStep(orgState, sec.group.id, -1));
+															closeMenus();
+														}}
+													>
+														<Icons name="arrow-up" size={12} />
+														<span>Move up</span>
+													</button>
+												{/if}
+												{#if canMoveDown}
+													<button
+														type="button"
+														role="menuitem"
+														class="rail-pop-item ws-interactive"
+														onclick={() => {
+															commitOrg(moveGroupByStep(orgState, sec.group.id, 1));
+															closeMenus();
+														}}
+													>
+														<Icons name="arrow-down" size={12} />
+														<span>Move down</span>
+													</button>
+												{/if}
 												{#if sec.threads.length > 0}
 													<button
 														type="button"
@@ -3210,6 +3348,31 @@
 		box-shadow: inset 0 0 0 1.5px var(--ws-accent);
 		background: var(--ws-accent-wash);
 		border-radius: 8px;
+	}
+
+	.rail-group-block.is-dragging {
+		opacity: 0.45;
+	}
+
+	.rail-group-block.is-group-drop-before::before,
+	.rail-group-block.is-group-drop-after::after {
+		content: '';
+		position: absolute;
+		left: 4px;
+		right: 4px;
+		height: 2px;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-ink);
+		pointer-events: none;
+		z-index: 20;
+	}
+
+	.rail-group-block.is-group-drop-before::before {
+		top: -3px;
+	}
+
+	.rail-group-block.is-group-drop-after::after {
+		bottom: -3px;
 	}
 
 	/* Keep actively working threads at primary ink and full WCAG AA contrast */

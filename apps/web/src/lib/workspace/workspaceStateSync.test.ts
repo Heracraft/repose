@@ -357,4 +357,82 @@ describe('workspaceStateSync', () => {
 		expect(merged.groups.find((g) => g.id === 'g-local')?.thread_keys).toEqual(['m1:t1', 'm1:t2']);
 		expect(merged.groups.find((g) => g.id === 'g-server')?.thread_keys).toEqual(['m1:t3']);
 	});
+
+	it('treats group reordering as unequal so manual reorder triggers a sync push', () => {
+		const a: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [makeGroup('grp-1', 'Alpha'), makeGroup('grp-2', 'Beta')]
+		};
+		const b: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [makeGroup('grp-2', 'Beta'), makeGroup('grp-1', 'Alpha')]
+		};
+		expect(syncedStatesEqual(a, b)).toBe(false);
+
+		const res = reconcileRemoteWorkspaceState(
+			b,
+			{ ...defaultWorkspaceSyncMeta(), userId: 'u1', revision: 2, dirty: false, baseState: a },
+			{ user_id: 'u1', revision: 2, updated_at: '2026-12-15T12:00:00Z', state: a }
+		);
+		expect(res.needsPush).toBe(true);
+		expect(res.nextMeta.dirty).toBe(true);
+		expect(res.state.groups.map((g) => g.id)).toEqual(['grp-2', 'grp-1']);
+	});
+
+	it('three-way merge preserves local manual group reorder when server did not reorder and appends new groups', () => {
+		const base: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [
+				makeGroup('grp-a', 'Alpha', ['m1:t1']),
+				makeGroup('grp-b', 'Beta', ['m1:t2']),
+				makeGroup('grp-c', 'Gamma', ['m1:t3'])
+			]
+		};
+		// Server renames Beta and creates Delta at the end without reordering Alpha/Beta/Gamma.
+		const server: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-a', 'Alpha', ['m1:t1']),
+				makeGroup('grp-b', 'Beta Server', ['m1:t2'], { updated_at: '2026-12-15T11:00:00.000Z' }),
+				makeGroup('grp-c', 'Gamma', ['m1:t3']),
+				makeGroup('grp-d', 'Delta', ['m1:t4'], {
+					created_at: '2026-12-15T11:05:00.000Z',
+					updated_at: '2026-12-15T11:05:00.000Z'
+				})
+			]
+		};
+		// Local manually reorders Gamma before Alpha.
+		const local: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-c', 'Gamma', ['m1:t3']),
+				makeGroup('grp-a', 'Alpha', ['m1:t1']),
+				makeGroup('grp-b', 'Beta', ['m1:t2'])
+			]
+		};
+
+		const merged = threeWayMergeWorkspaceState(base, local, server);
+		expect(merged.groups.map((g) => g.id)).toEqual(['grp-c', 'grp-a', 'grp-b', 'grp-d']);
+		expect(merged.groups.find((g) => g.id === 'grp-b')?.name).toBe('Beta Server');
+
+		// When neither side reorders, newly created local groups append at the end (matching creation order).
+		const localNewOnly: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				...base.groups,
+				makeGroup('grp-e', 'Echo', ['m1:t5'], {
+					created_at: '2026-12-15T11:10:00.000Z',
+					updated_at: '2026-12-15T11:10:00.000Z'
+				})
+			]
+		};
+		const mergedAppend = threeWayMergeWorkspaceState(base, localNewOnly, server);
+		expect(mergedAppend.groups.map((g) => g.id)).toEqual([
+			'grp-a',
+			'grp-b',
+			'grp-c',
+			'grp-d',
+			'grp-e'
+		]);
+	});
 });

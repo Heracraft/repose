@@ -151,7 +151,7 @@ describe('WorkspaceStore cross-device state sync', () => {
 		await vi.advanceTimersByTimeAsync(400);
 
 		expect(server.snapshot().revision).toBe(2);
-		expect(server.snapshot().state?.groups.map((g) => g.name)).toEqual(['On The Go', 'Frontend']);
+		expect(server.snapshot().state?.groups.map((g) => g.name)).toEqual(['Frontend', 'On The Go']);
 
 		// 4. Phone also deletes "On The Go" later -> rev 3, while desktop was still on rev 1.
 		const afterDelete = ungroupGroup(loadSidebarOrgState(), phoneOrg.group!.id);

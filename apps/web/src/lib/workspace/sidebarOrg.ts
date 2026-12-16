@@ -265,7 +265,7 @@ export function createGroup(
 	return {
 		state: {
 			...state,
-			groups: [group, ...updatedExisting]
+			groups: [...updatedExisting, group]
 		},
 		group
 	};
@@ -373,6 +373,61 @@ export function ungroupGroup(state: SidebarOrgState, groupId: string): SidebarOr
 	const groups = state.groups.filter((g) => g.id !== groupId);
 	if (groups.length === state.groups.length) return state;
 	return { ...state, groups };
+}
+
+export function orderedGroups(groups: readonly ThreadGroup[]): ThreadGroup[] {
+	return [...groups.filter((g) => g.pinned), ...groups.filter((g) => !g.pinned)];
+}
+
+export function reorderGroup(
+	state: SidebarOrgState,
+	sourceGroupId: string,
+	targetGroupId: string,
+	position: 'before' | 'after'
+): SidebarOrgState {
+	if (sourceGroupId === targetGroupId) return state;
+	const visible = orderedGroups(state.groups);
+	const source = visible.find((g) => g.id === sourceGroupId);
+	const target = visible.find((g) => g.id === targetGroupId);
+	if (!source || !target) return state;
+
+	const movedSource =
+		source.pinned === target.pinned ? source : { ...source, pinned: target.pinned };
+	const withoutSource = visible.filter((g) => g.id !== sourceGroupId);
+	const targetIdx = withoutSource.findIndex((g) => g.id === targetGroupId);
+	if (targetIdx < 0) return state;
+
+	const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+	const next = [
+		...withoutSource.slice(0, insertIdx),
+		movedSource,
+		...withoutSource.slice(insertIdx)
+	];
+
+	const unchanged =
+		next.length === visible.length &&
+		next.every((g, i) => g.id === visible[i].id && g.pinned === visible[i].pinned);
+	if (unchanged) return state;
+	return { ...state, groups: next };
+}
+
+export function moveGroupByStep(
+	state: SidebarOrgState,
+	groupId: string,
+	delta: -1 | 1
+): SidebarOrgState {
+	const visible = orderedGroups(state.groups);
+	const idx = visible.findIndex((g) => g.id === groupId);
+	if (idx < 0) return state;
+	const targetIdx = idx + delta;
+	if (targetIdx < 0 || targetIdx >= visible.length) return state;
+	if (visible[targetIdx].pinned !== visible[idx].pinned) return state;
+
+	const next = [...visible];
+	const tmp = next[idx];
+	next[idx] = next[targetIdx];
+	next[targetIdx] = tmp;
+	return { ...state, groups: next };
 }
 
 export function findGroupForThread(
@@ -871,10 +926,7 @@ export function buildGroupsView(
 	}
 
 	const assigned = new Set<string>();
-	const sortedGroups = [...groups].sort((a, b) => {
-		if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-		return b.updatedAt.localeCompare(a.updatedAt);
-	});
+	const sortedGroups = orderedGroups(groups);
 
 	const trimmedQuery = query.trim().toLowerCase();
 	const sections: GroupSection[] = [];

@@ -17,6 +17,8 @@
 		loadSidebarOrgState,
 		makeThreadKey,
 		markThreadVisited,
+		moveGroupByStep,
+		orderedGroups,
 		paginateThreads,
 		renameGroup,
 		resolveCollapsedAttention,
@@ -277,6 +279,15 @@
 	let groupsView = $derived(
 		buildGroupsView(orgState.groups, allOpenThreads, orgState.sortMode, searchQuery, statusCtx)
 	);
+	let menuGroups = $derived(orderedGroups(orgState.groups));
+
+	function canMoveGroup(groupId: string, delta: -1 | 1): boolean {
+		const idx = menuGroups.findIndex((g) => g.id === groupId);
+		if (idx < 0) return false;
+		const targetIdx = idx + delta;
+		if (targetIdx < 0 || targetIdx >= menuGroups.length) return false;
+		return menuGroups[targetIdx].pinned === menuGroups[idx].pinned;
+	}
 	let recentShelves = $derived(
 		buildRecentShelves(
 			workspaceStore.threads,
@@ -1495,7 +1506,7 @@
 
 						<div class="mob-sheet-div"></div>
 						<div class="mob-sheet-sec">Move to group</div>
-						{#each orgState.groups as grp (grp.id)}
+						{#each menuGroups as grp (grp.id)}
 							{@const inGroup = currentGroup?.id === grp.id}
 							<button
 								type="button"
@@ -1560,7 +1571,7 @@
 
 						<div class="mob-sheet-div"></div>
 						<div class="mob-sheet-sec">Move to group</div>
-						{#each orgState.groups as grp (grp.id)}
+						{#each menuGroups as grp (grp.id)}
 							{@const inGroup = currentGroup?.id === grp.id}
 							<button
 								type="button"
@@ -1669,6 +1680,32 @@
 							<Icons name="pin" size={15} />
 							<span>{actionGroup.pinned ? 'Unpin group' : 'Pin group'}</span>
 						</button>
+						{#if canMoveGroup(actionGroup.id, -1)}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => {
+									commitOrg(moveGroupByStep(orgState, actionGroup.id, -1));
+									closeActionSheet();
+								}}
+							>
+								<Icons name="arrow-up" size={15} />
+								<span>Move up</span>
+							</button>
+						{/if}
+						{#if canMoveGroup(actionGroup.id, 1)}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => {
+									commitOrg(moveGroupByStep(orgState, actionGroup.id, 1));
+									closeActionSheet();
+								}}
+							>
+								<Icons name="arrow-down" size={15} />
+								<span>Move down</span>
+							</button>
+						{/if}
 						{#if actionGroup.threadKeys.length > 0}
 							<button
 								type="button"
