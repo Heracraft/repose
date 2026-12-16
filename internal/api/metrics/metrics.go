@@ -273,6 +273,7 @@ func New(reg prometheus.Registerer) *M {
 	// The alert on stops reads increase(); a series that exists from start
 	// is what lets the first stop register as one.
 	m.AbuseStopsTotal.WithLabelValues("miner")
+	m.AbuseStopsTotal.WithLabelValues("trial_cpu")
 	for _, r := range []string{"past_due", "ended", "egress"} {
 		m.BillingStopsTotal.WithLabelValues(r)
 	}

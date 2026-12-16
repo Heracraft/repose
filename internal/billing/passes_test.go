@@ -68,12 +68,12 @@ func TestPassesEnforceTierLimitsAndEgress(t *testing.T) {
 	} else if ref, ok := err.(*billing.Refusal); !ok || ref.Reason != billing.ReasonDiskLimit {
 		t.Fatalf("solo pass disk refusal: %v", err)
 	}
-	// 1x Egress hard stop on passes (250 GB on Solo, NOT 4x = 1000 GB).
+	// 1x Egress hard stop on passes (1000 GB on Solo, NOT 4x = 4000 GB).
 	pSolo := addProject(t, pool, soloAcct, "solo-eg", "tiny", "stopped", 10<<30)
-	usageHour(t, pool, pSolo, now.Add(time.Hour), "tiny", 3600, int64(250)<<30, upSolo.Period())
+	usageHour(t, pool, pSolo, now.Add(time.Hour), "tiny", 3600, int64(1000)<<30, upSolo.Period())
 	if err := g.Check(ctx, uSolo, billing.Request{Class: "tiny"}); err == nil {
-		t.Fatal("solo pass at 250 GB egress should hard-stop at 1x")
-	} else if ref, ok := err.(*billing.Refusal); !ok || ref.Reason != billing.ReasonEgressLimit || !strings.Contains(ref.Message, "250 GB") {
+		t.Fatal("solo pass at 1000 GB egress should hard-stop at 1x")
+	} else if ref, ok := err.(*billing.Refusal); !ok || ref.Reason != billing.ReasonEgressLimit || !strings.Contains(ref.Message, "1000 GB") {
 		t.Fatalf("solo pass egress refusal: %v", err)
 	}
 
@@ -152,7 +152,7 @@ func TestPassSeatsConversionAndCheckoutCarryover(t *testing.T) {
 	}
 
 	// Alice converts early on day 5 (9 days remaining) even though fleet Free == 0!
-	// She keeps her own 2 seats, keeps founding intro eligibility, and Polar gets TrialDays=9.
+	// She keeps her own 2 seats, and Polar gets TrialDays=9.
 	day5 := now.Add(5 * 24 * time.Hour)
 	svc.Now = func() time.Time { return day5 }
 	seats.Now = func() time.Time { return day5 }
@@ -163,8 +163,8 @@ func TestPassSeatsConversionAndCheckoutCarryover(t *testing.T) {
 	if len(bodies) != 1 {
 		t.Fatalf("expected 1 Polar checkout, got %d", len(bodies))
 	}
-	if bodies[0]["discount_id"] != "dsc_intro_test" {
-		t.Fatalf("pass holder lost founding intro discount: %v", bodies[0])
+	if _, has := bodies[0]["discount_id"]; has {
+		t.Fatalf("launch pricing carries no intro discount: %v", bodies[0])
 	}
 	if bodies[0]["trial_interval"] != "day" || bodies[0]["trial_interval_count"] != float64(9) {
 		t.Fatalf("early conversion trial carryover: %v, want 9 days", bodies[0])

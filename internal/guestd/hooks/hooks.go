@@ -112,6 +112,10 @@ type AgentSink func(AgentHook)
 // pane no agent is in) and the caller is not in a tmux pane.
 type Sink func(agent, window, kind, summary string)
 
+// HookSink receives a validated hook event with its optional session_id
+// (DECISIONS I-2584) and reports whether the hook transitioned state.
+type HookSink func(agent, window, kind, summary, sessionID string) bool
+
 // WindowResolver maps a tmux pane id to a window name.
 type WindowResolver func(ctx context.Context, pane string) (string, error)
 
@@ -124,6 +128,7 @@ type HerdrResolver func(ctx context.Context, paneID string) (key string, ok bool
 type Server struct {
 	path     string
 	sink     Sink
+	hookSink HookSink
 	resolve  WindowResolver
 	herdr    HerdrResolver
 	log      *slog.Logger
@@ -166,6 +171,20 @@ type Server struct {
 	// kernel-verified PID (SO_PEERCRED) so the relay verifies caller ownership
 	// before resetting hop budgets or emitting turn_ended (ENG-318).
 	relayObs func(pid int, window, kind, summary string)
+}
+
+// SetHookSink routes validated windowed hooks to f with their optional
+// session_id (DECISIONS I-2584), superseding the legacy Sink when set.
+func (s *Server) SetHookSink(f HookSink) { s.hookSink = f }
+
+func (s *Server) callSink(agent, window, kind, summary, sessionID string) bool {
+	if s.hookSink != nil {
+		return s.hookSink(agent, window, kind, summary, sessionID)
+	}
+	if s.sink != nil {
+		s.sink(agent, window, kind, summary)
+	}
+	return true
 }
 
 // SetAgentSink routes the hooks of agents with no terminal to f.
@@ -334,22 +353,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if p.SessionID != "" && s.sessionSink != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
-		// The window's conversation id, kept by guestd for the restart
-		// reopen (ENG-259); herdr resumes its own agents. With Claude's
-		// process, so a new claude in a window of that name resumes
-		// nothing; Codex's hooks run in its app-server, never the
-		// window's own process, so its id is kept with the window alone
-		// (cr-registry F2).
-		proc := ""
-		if p.Agent == "claude" {
-			pid, _ := r.Context().Value(peerKey{}).(int)
-			proc = agentProc(s.procRoot, pid, p.Agent)
-		}
-		s.sessionSink(p.Window, proc, p.SessionID)
-	}
 	if p.Kind == KindSessionEnd {
-		// A window's agent is its window; its end changes nothing.
+		// A window's agent is its window, so SessionEnd never reaches the
+		// legacy sink or leaves the guest; when a HookSink is set (I-2584),
+		// forward it so the watcher removes that session from ActiveSessions.
+		if s.hookSink != nil {
+			window := s.windowOf(r, p.Window)
+			s.hookSink(p.Agent, window, KindSessionEnd, "", p.SessionID)
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -359,8 +370,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		// before (cr-say P2-2, DECISIONS I-1764). It marks the window
 		// and never leaves the guest.
 		window := s.windowOf(r, p.Window)
-		s.sink(p.Agent, window, KindSessionStart, "")
-		s.observeRelay(r, window, KindSessionStart, "")
+		if s.callSink(p.Agent, window, KindSessionStart, "", p.SessionID) {
+			s.observeRelay(r, window, KindSessionStart, "")
+		}
+		s.recordWindowSession(r, p)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -370,8 +383,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Kind == KindResume {
 		window := s.windowOf(r, p.Window)
-		s.sink(p.Agent, window, KindResume, "")
-		s.observeRelay(r, window, KindResume, "")
+		if s.callSink(p.Agent, window, KindResume, "", p.SessionID) {
+			s.observeRelay(r, window, KindResume, "")
+		}
+		s.recordWindowSession(r, p)
 		s.log.Info("agent resumed", "event", "agent_event", "agent", p.Agent, "kind", KindResume)
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -384,11 +399,31 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	// named after the agent may be another agent entirely.
 	window := s.windowOf(r, p.Window)
 
-	s.sink(p.Agent, window, p.Kind, summary)
-	s.observeRelay(r, window, p.Kind, summary)
+	if s.callSink(p.Agent, window, p.Kind, summary, p.SessionID) {
+		s.observeRelay(r, window, p.Kind, summary)
+	}
+	s.recordWindowSession(r, p)
 	s.log.Info("agent hook received",
 		"event", "agent_event", "agent", p.Agent, "kind", p.Kind, "summary_bytes", len(summary))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) recordWindowSession(r *http.Request, p Payload) {
+	if p.SessionID == "" || s.sessionSink == nil || p.Window == "" || strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		return
+	}
+	// The window's conversation id, kept by guestd for the restart
+	// reopen (ENG-259); herdr resumes its own agents. With Claude's
+	// process, so a new claude in a window of that name resumes
+	// nothing; Codex's hooks run in its app-server, never the
+	// window's own process, so its id is kept with the window alone
+	// (cr-registry F2).
+	proc := ""
+	if p.Agent == "claude" {
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		proc = agentProc(s.procRoot, pid, p.Agent)
+	}
+	s.sessionSink(p.Window, proc, p.SessionID)
 }
 
 func (s *Server) observeRelay(r *http.Request, window, kind, summary string) {
@@ -407,8 +442,10 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 		match := promptCloses(s.agentProcOf(r, p.Agent), window)
 		closed = s.questions.CloseWhere(match, questions.ReasonTerminal)
 	}
-	s.sink(p.Agent, window, KindPrompt, "")
-	s.observeRelay(r, window, KindPrompt, "")
+	if s.callSink(p.Agent, window, KindPrompt, "", p.SessionID) {
+		s.observeRelay(r, window, KindPrompt, "")
+	}
+	s.recordWindowSession(r, p)
 	s.log.Info("agent prompt received", "event", "agent_event", "agent", p.Agent, "kind", KindPrompt, "questions_closed", closed)
 	w.WriteHeader(http.StatusNoContent)
 }

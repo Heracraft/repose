@@ -824,6 +824,43 @@ func TestAgentEventKeepsAWindowlessAgentsID(t *testing.T) {
 	}
 }
 
+// TestSameSecondWindowlessAndTmuxEventsDoNotCollide verifies Pass 2 P1-1
+// (migration 0090_events_dedupe_agent_id + events.go dedupe): a windowless
+// agy completed event (agent_id="a...") and a same-named tmux window "agy"
+// completed event (agent_id="") firing in the exact same second are BOTH
+// inserted without colliding on events_dedupe.
+func TestSameSecondWindowlessAndTmuxEventsDoNotCollide(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pid, _, _ := seedOn(t, pool)
+
+	ts := time.Now().UTC().Truncate(time.Second)
+	id1, ins1, err := ing.Insert(ctx, events.Incoming{
+		ProjectID: pid, TS: ts, Kind: "completed",
+		Agent: "agy", Window: "agy", AgentID: "a0000000000000001",
+		Summary: "windowless done", Source: "hook",
+	})
+	if err != nil || !ins1 || id1 == uuid.Nil {
+		t.Fatalf("insert windowless: id=%v ins=%v err=%v", id1, ins1, err)
+	}
+	id2, ins2, err := ing.Insert(ctx, events.Incoming{
+		ProjectID: pid, TS: ts, Kind: "completed",
+		Agent: "agy", Window: "agy", AgentID: "",
+		Summary: "tmux done", Source: "hook",
+	})
+	if err != nil || !ins2 || id2 == uuid.Nil || id2 == id1 {
+		t.Fatalf("insert same-second tmux: id=%v ins=%v err=%v (windowless id=%v)", id2, ins2, err, id1)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, "select count(*) from events where project_id = $1 and kind = 'completed' and ts_second = $2", pid, ts.Unix()).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("same-second events count = %d, want 2", count)
+	}
+}
+
 // oomWarn sends hostd's HostWarning for an OOM kill at the ingest's clock.
 func oomWarn(t *testing.T, ing *events.Ingest, host uuid.UUID, id string, w *hostdv1.HostWarning) {
 	t.Helper()

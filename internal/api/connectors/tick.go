@@ -279,8 +279,12 @@ func (s *Service) reap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if eg.RowsAffected()+se.RowsAffected() > 0 {
-		s.log().Info("connector rows past retention dropped", "event", "connector_reap", "egress_rows", eg.RowsAffected(), "seal_rows", se.RowsAffected())
+	st, err := s.Pool.Exec(ctx, "delete from connector_setup_tokens where expires_at < $1 or used_at is not null", now)
+	if err != nil {
+		return err
+	}
+	if eg.RowsAffected()+se.RowsAffected()+st.RowsAffected() > 0 {
+		s.log().Info("connector rows past retention dropped", "event", "connector_reap", "egress_rows", eg.RowsAffected(), "seal_rows", se.RowsAffected(), "setup_token_rows", st.RowsAffected())
 	}
 	return nil
 }

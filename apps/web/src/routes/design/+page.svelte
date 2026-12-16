@@ -93,7 +93,7 @@
 	<section class="hk-section">
 		<div class="hk-section-head"><h2 class="hk-h2-app">Banners</h2></div>
 		<div class="hk-banner" role="status">
-			Over by 50 GB: $2.50 on the next invoice at $0.05 a GB.
+			Over by 50 GB: $1.00 on the next invoice at $0.02 a GB.
 		</div>
 		<div class="hk-banner hk-banner--err" role="alert">
 			The last payment failed. <button type="button" class="hk-banner-action">Update card</button>

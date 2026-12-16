@@ -7,6 +7,7 @@ import {
 	hasNonDefaultWorkspaceState,
 	loadWorkspaceSyncMeta,
 	mergeFirstSyncState,
+	mergeWorkspaceSyncMeta,
 	normalizeSyncedWorkspaceState,
 	reconcileRemoteWorkspaceState,
 	saveWorkspaceSyncMeta,
@@ -434,5 +435,105 @@ describe('workspaceStateSync', () => {
 			'grp-d',
 			'grp-e'
 		]);
+	});
+
+	it('ignores stale GET responses with remoteRev < meta.revision instead of overwriting newer local state', () => {
+		const newerLocal: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [
+				makeGroup('grp-1', 'Existing', ['m1:t1']),
+				makeGroup('grp-2', 'Newly Created', [])
+			]
+		};
+		const olderServer: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [makeGroup('grp-1', 'Existing', ['m1:t1'])]
+		};
+		const meta = {
+			...defaultWorkspaceSyncMeta(),
+			userId: 'user-a',
+			revision: 6,
+			etag: '"ws-rev-6"',
+			dirty: false,
+			baseState: newerLocal
+		};
+
+		const res = reconcileRemoteWorkspaceState(
+			newerLocal,
+			meta,
+			{
+				user_id: 'user-a',
+				revision: 5,
+				updated_at: '2026-12-16T01:00:00Z',
+				state: olderServer
+			},
+			'"ws-rev-5"'
+		);
+
+		expect(res.changedLocal).toBe(false);
+		expect(res.needsPush).toBe(false);
+		expect(res.nextMeta.revision).toBe(6);
+		expect(res.nextMeta.etag).toBe('"ws-rev-6"');
+		expect(res.state.groups.map((g) => g.id)).toEqual(['grp-1', 'grp-2']);
+	});
+
+	it('preserves local groups via union merge when dirty and baseState is absent', () => {
+		const local: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [makeGroup('grp-local', 'Created Offline', ['m1:t1'])]
+		};
+		const server: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [makeGroup('grp-remote', 'From Phone', ['m2:t2'])]
+		};
+		const meta = {
+			...defaultWorkspaceSyncMeta(),
+			userId: 'user-a',
+			revision: 3,
+			dirty: true
+		};
+
+		const res = reconcileRemoteWorkspaceState(
+			local,
+			meta,
+			{
+				user_id: 'user-a',
+				revision: 4,
+				updated_at: '2026-12-16T01:05:00Z',
+				state: server
+			},
+			'"ws-rev-4"'
+		);
+
+		expect(res.needsPush).toBe(true);
+		expect(res.nextMeta.revision).toBe(4);
+		expect(res.state.groups.map((g) => g.id)).toEqual(['grp-remote', 'grp-local']);
+	});
+
+	it('mergeWorkspaceSyncMeta preserves higher revision and dirty flag across tabs', () => {
+		const baseA = defaultSyncedWorkspaceState();
+		const mergedHigher = mergeWorkspaceSyncMeta(
+			{ version: 1, userId: 'u1', revision: 4, etag: '"ws-rev-4"', dirty: false, baseState: baseA },
+			{ version: 1, userId: 'u1', revision: 5, etag: '"ws-rev-5"', dirty: false, baseState: baseA }
+		);
+		expect(mergedHigher.revision).toBe(5);
+		expect(mergedHigher.dirty).toBe(false);
+
+		const mergedSameRevDirty = mergeWorkspaceSyncMeta(
+			{ version: 1, userId: 'u1', revision: 5, etag: '"ws-rev-5"', dirty: false, baseState: baseA },
+			{ version: 1, userId: 'u1', revision: 5, etag: '"ws-rev-5"', dirty: true, baseState: baseA }
+		);
+		expect(mergedSameRevDirty.revision).toBe(5);
+		expect(mergedSameRevDirty.dirty).toBe(true);
+
+		const mergedNoDowngrade = mergeWorkspaceSyncMeta(
+			{ version: 1, userId: 'u1', revision: 6, etag: '"ws-rev-6"', dirty: false, baseState: baseA },
+			{ version: 1, userId: 'u1', revision: 5, etag: '"ws-rev-5"', dirty: true, baseState: baseA }
+		);
+		expect(mergedNoDowngrade.revision).toBe(6);
 	});
 });

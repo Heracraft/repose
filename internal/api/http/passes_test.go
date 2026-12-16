@@ -27,7 +27,7 @@ func TestPublicPassPreviewAndRedeemWorkflow(t *testing.T) {
 	// Unauthenticated preview returns plan figures and status, never operator note.
 	r := e.do(t, "", "GET", "/public/passes/"+p.Code, nil)
 	if r.status != 200 || r.body["status"] != "available" || r.body["plan"] != "plus" ||
-		r.body["memory_gb"] != float64(16) || r.body["disk_gb"] != float64(250) || r.body["egress_gb"] != float64(500) {
+		r.body["memory_gb"] != float64(16) || r.body["disk_gb"] != float64(250) || r.body["egress_gb"] != float64(2000) {
 		t.Fatalf("public pass preview: %d %s", r.status, r.raw)
 	}
 	if _, leaked := r.body["note"]; leaked {
@@ -63,13 +63,13 @@ func TestPublicPassPreviewAndRedeemWorkflow(t *testing.T) {
 		t.Fatalf("redeem response: %s", r.raw)
 	}
 
-	// /me now reports billing.pass and Plus limits (16 GB RAM, 250 GB disk, 500 GB egress, xl=1).
+	// /me now reports billing.pass and Plus limits (16 GB RAM, 250 GB disk, 2000 GB egress, xl=1).
 	me := e.do(t, tok, "GET", "/me", nil)
 	if me.status != 200 {
 		t.Fatalf("GET /me: %d %s", me.status, me.raw)
 	}
 	lim, _ := me.body["limits"].(map[string]any)
-	if lim["memory_gb"] != float64(16) || lim["disk_gb"] != float64(250) || lim["egress_gb"] != float64(500) || lim["xl"] != float64(1) {
+	if lim["memory_gb"] != float64(16) || lim["disk_gb"] != float64(250) || lim["egress_gb"] != float64(2000) || lim["xl"] != float64(1) {
 		t.Fatalf("/me limits under Plus pass: %v", lim)
 	}
 

@@ -83,6 +83,8 @@ describe('isOutage', () => {
 		expect(isOutage(503, 'waitlisted')).toBe(false);
 		// Start refused for want of a host is the capacity banner's answer.
 		expect(isOutage(503, 'capacity')).toBe(false);
+		expect(isOutage(503, 'host_busy')).toBe(false);
+		expect(isOutage(500, 'host_busy')).toBe(true);
 		// A bare 503 from a proxy, with no envelope, is an outage.
 		expect(isOutage(503, undefined)).toBe(true);
 		// Only a 503 is an answer: the same code on a 500 means trouble.

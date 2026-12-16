@@ -52,13 +52,19 @@ func (c *Client) ProjectState(ctx context.Context, projectID string) (*webhook.P
 	return &out, nil
 }
 
-// WebhookWake resumes a frozen machine for a delivery. The reason word
-// is `webhook`, so a host's log line says which kind of traffic woke it
-// (amends I-818).
+// WebhookWake resumes a resting or frozen machine for a delivery. The
+// reason word is `webhook`, so a host's log line says which kind of
+// traffic woke it (amends I-818). The caller's context carries its own
+// wake budget (WakeBudget for synchronous app routes, HeldWakeBudget for
+// held trigger deliveries, I-2352); a context without a deadline gets
+// HeldWakeBudget so the call is always bounded.
 func (c *Client) WebhookWake(ctx context.Context, projectID string) error {
-	wctx, cancel := context.WithTimeout(ctx, webhook.WakeBudget)
-	defer cancel()
-	_, err := c.Wake(wctx, projectID, "webhook")
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, webhook.HeldWakeBudget)
+		defer cancel()
+	}
+	_, err := c.Wake(ctx, projectID, "webhook")
 	return err
 }
 

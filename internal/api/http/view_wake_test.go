@@ -139,11 +139,15 @@ func TestViewWakeTheHostRefusesSaysWhy(t *testing.T) {
 	}
 }
 
-// Turning keep_awake on for a frozen machine, through the http process,
-// wakes it (I-820, I-1642): the same route fault as the view's.
+// Turning keep_awake on for an own-hardware frozen machine, through the http
+// process, wakes it (I-820, I-1642, I-2354).
 func TestKeepAwakeWakesFromTheHTTPProcess(t *testing.T) {
 	e := newHTTPProcessEnv(t, &fakeRelay{})
 	tok, pid := newViewProject(t, e, "sub-keep-http", "kahttp")
+	p := e.h.Project(uuid.MustParse(pid))
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set owner_account_id = $1 where id = $2", p.UserID, e.h.HostID); err != nil {
+		t.Fatal(err)
+	}
 	gid := restOnFake(t, e, pid)
 
 	r := e.do(t, tok, "PATCH", "/projects/"+pid, map[string]any{"keep_awake": true})

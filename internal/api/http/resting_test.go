@@ -347,13 +347,29 @@ func TestStartOnAFrozenMachineDoesNotRebootIt(t *testing.T) {
 	}
 }
 
-// TestKeepAwakeTakesEffectAtOnce: the switch is stored, reported, and a
-// machine already frozen when it goes on is woken by the request itself
-// (DECISIONS I-820).
+// TestKeepAwakeHostedRefusedAndOwnHostAllowed: hosted fleet machines cannot be
+// pinned awake via PATCH /projects/:id {keep_awake: true} (400 invalid), while
+// keep_awake: false stays allowed everywhere and own-hardware projects keep the
+// switch and wake immediately (DECISIONS I-820, I-2354).
 func TestKeepAwakeTakesEffectAtOnce(t *testing.T) {
 	r := newRestingEnv(t, "keepa")
 	if v := r.project(t)["keep_awake"]; v != false {
 		t.Fatalf("keep_awake %v, want false by default", v)
+	}
+	// Hosted fleet project: keep_awake: true is refused.
+	if res := r.e.do(t, r.tok, "PATCH", "/projects/"+r.p.ID.String(), map[string]any{"keep_awake": true}); res.status != 400 {
+		t.Fatalf("hosted keep_awake=true: %d %s, want 400", res.status, res.raw)
+	}
+	if r.e.h.Project(r.p.ID).KeepAwake {
+		t.Fatal("refused hosted patch wrote keep_awake")
+	}
+	// Turning keep_awake off remains accepted on hosted projects.
+	if res := r.e.do(t, r.tok, "PATCH", "/projects/"+r.p.ID.String(), map[string]any{"keep_awake": false}); res.status != 200 {
+		t.Fatalf("hosted keep_awake=false: %d %s, want 200", res.status, res.raw)
+	}
+	// Own-hardware project: keep_awake: true is stored and wakes a resting guest.
+	if _, err := r.e.h.Pool.Exec(r.e.h.Ctx, "update hosts set owner_account_id = $1 where id = $2", r.u.ID, r.e.h.HostID); err != nil {
+		t.Fatal(err)
 	}
 	r.e.h.Fake.SetResting(r.p.GuestID.String(), true)
 	if _, err := r.e.h.Pool.Exec(r.e.h.Ctx, "update projects set resting_since = now() where id = $1", r.p.ID); err != nil {
@@ -361,7 +377,7 @@ func TestKeepAwakeTakesEffectAtOnce(t *testing.T) {
 	}
 	res := r.e.do(t, r.tok, "PATCH", "/projects/"+r.p.ID.String(), map[string]any{"keep_awake": true})
 	if res.status != 200 {
-		t.Fatalf("patch: %d %s", res.status, res.raw)
+		t.Fatalf("own-host patch: %d %s", res.status, res.raw)
 	}
 	p := r.e.h.Project(r.p.ID)
 	if !p.KeepAwake {
@@ -703,10 +719,10 @@ func TestRestingSaysItsTier(t *testing.T) {
 	}
 }
 
-// cr-idle P1-3: a machine with a webhook URL rests paused and is never
-// frozen (DECISIONS I-1818): the rule says stay_paused for it, because a
-// sender waits a few seconds for an answer and a thaw can take longer.
-func TestRestRuleKeepsAMachineWithAWebhookPaused(t *testing.T) {
+// I-2352: a machine with a webhook URL is no longer banned from freezing:
+// Candidates returns StayPaused=false whether or not the project has routes,
+// and incoming webhook deliveries wake frozen machines on demand.
+func TestRestRuleAllowsMachineWithAWebhookToFreeze(t *testing.T) {
 	r := newRestingEnv(t, "hooked")
 	ctx := r.e.h.Ctx
 	r.upFor(t, time.Hour)
@@ -726,8 +742,8 @@ func TestRestRuleKeepsAMachineWithAWebhookPaused(t *testing.T) {
 		store.NewID(), r.p.ID, []byte("0123456789abcdef0123456789abcdef")); err != nil {
 		t.Fatal(err)
 	}
-	if !stay() {
-		t.Fatal("a machine with a webhook URL may be frozen")
+	if stay() {
+		t.Fatal("a machine with a webhook URL was still marked stay_paused")
 	}
 }
 
@@ -815,6 +831,85 @@ func TestAgentStateFollowsHookEventsSinceTheSample(t *testing.T) {
 	insert(now.Add(-2*time.Second), "agent_prompted")
 	if got := state(); got != "working" {
 		t.Fatalf("state %v after a prompt since the sample, want working", got)
+	}
+}
+
+// TestWindowlessAgentEventDoesNotClobberSameNamedTmuxWindow verifies DECISIONS
+// I-2584: a windowless agent event (which carries a non-empty agent_id and
+// tmux_window set to the agent name, e.g. "agy") must never overwrite the live
+// state of a real tmux window literally named "agy".
+func TestWindowlessAgentEventDoesNotClobberSameNamedTmuxWindow(t *testing.T) {
+	r := newRestingEnv(t, "hooks-agy")
+	ctx := r.e.h.Ctx
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sampleTS := now.Add(-40 * time.Second)
+	if err := db.EnsurePartitions(ctx, r.e.h.Pool, sampleTS); err != nil {
+		t.Fatal(err)
+	}
+	agentsJSON := `[{"agent":"agy","window":"agy","state":"working","agent_id":"tmux:agy","terminal":"tmux:agy"}]`
+	if _, err := r.e.h.Pool.Exec(ctx, `insert into meter_samples
+		(ts, project_id, host_id, state, class, cpu_ns, net_rx, net_tx, ssh_sessions, tmux_clients, agents, guestd_ok, resting)
+		values ($1, $2, $3, 'running', 'large', 0, 0, 0, 0, 0, $4::jsonb, true, false)`,
+		sampleTS, r.p.ID, r.p.HostID, agentsJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	windowState := func() any {
+		t.Helper()
+		sig, _ := r.project(t)["signals"].(map[string]any)
+		agents, _ := sig["agents"].([]any)
+		if len(agents) != 1 {
+			t.Fatalf("agents = %v", sig["agents"])
+		}
+		return agents[0].(map[string]any)["state"]
+	}
+
+	// Windowless agy completed event (non-empty agent_id, tmux_window="agy"):
+	// must NOT overwrite tmux window "agy".
+	if _, _, err := r.e.h.Events.Insert(ctx, events.Incoming{
+		ProjectID: r.p.ID, TS: now.Add(-10 * time.Second), Kind: "completed",
+		Agent: "agy", Window: "agy", AgentID: "a0000000000000001", Summary: "subagent done", Source: "hook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowState(); got != "working" {
+		t.Fatalf("windowless agy event clobbered tmux window agy: state = %v, want working", got)
+	}
+
+	// Real windowed agy completed event (empty agent_id): DOES update tmux window "agy" to idle.
+	if _, _, err := r.e.h.Events.Insert(ctx, events.Incoming{
+		ProjectID: r.p.ID, TS: now.Add(-5 * time.Second), Kind: "completed",
+		Agent: "agy", Window: "agy", Summary: "window done", Source: "hook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowState(); got != "idle" {
+		t.Fatalf("windowed agy event state = %v, want idle", got)
+	}
+
+	// Pass 2 P1-2: Workspace/windowless agent_prompted (non-empty agent_id)
+	// must NOT flip the idle tmux window "agy" to working.
+	if _, _, err := r.e.h.Events.Insert(ctx, events.Incoming{
+		ProjectID: r.p.ID, TS: now.Add(-3 * time.Second), Kind: "agent_prompted",
+		Agent: "agy", Window: "agy", AgentID: "a0000000000000002", Summary: "claude", Source: "hook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowState(); got != "idle" {
+		t.Fatalf("Workspace agent_prompted clobbered idle tmux window agy: state = %v, want idle", got)
+	}
+
+	// Real tmux agent_prompted (empty agent_id, matching relay.emit for windowed
+	// targets) DOES update tmux window "agy" to working (I-2026).
+	if _, _, err := r.e.h.Events.Insert(ctx, events.Incoming{
+		ProjectID: r.p.ID, TS: now.Add(-1 * time.Second), Kind: "agent_prompted",
+		Agent: "agy", Window: "agy", Summary: "claude", Source: "hook",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := windowState(); got != "working" {
+		t.Fatalf("tmux agent_prompted state = %v, want working", got)
 	}
 }
 

@@ -20,6 +20,7 @@ var accountCommands = map[string]bool{
 	"repose ls":             true,
 	"repose login":          true,
 	"repose logout":         true,
+	"repose account":        true,
 	"repose version":        true,
 	"repose version update": true,
 	"repose completion":     true,

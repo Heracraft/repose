@@ -40,6 +40,8 @@ type harness struct {
 	herdrSock string
 	// menuKeepalive, when a setup sets it, is Config.MenuKeepalive.
 	menuKeepalive time.Duration
+	// verifyWorkspaceCaller, when set, is Config.VerifyWorkspaceCaller.
+	verifyWorkspaceCaller func(pid int) bool
 
 	mu       sync.Mutex
 	notifies []*guestdv1.Notify
@@ -114,9 +116,10 @@ func newHarness(t *testing.T, setup ...func(*harness)) *harness {
 		Docker:         h.docker,
 		FreezeTimeout:  200 * time.Millisecond,
 		SkipReadyProbe: true,
-		HerdrSocket:    h.herdrSock,
-		HerdrUID:       os.Getuid(),
-		MenuKeepalive:  h.menuKeepalive,
+		HerdrSocket:           h.herdrSock,
+		HerdrUID:              os.Getuid(),
+		MenuKeepalive:         h.menuKeepalive,
+		VerifyWorkspaceCaller: h.verifyWorkspaceCaller,
 	})
 	if err != nil {
 		t.Fatalf("new: %v", err)
@@ -497,7 +500,7 @@ func TestHookOutsideTmuxLeavesTmuxWindowsAlone(t *testing.T) {
 		t.Fatalf("state before any hook = %q", got)
 	}
 
-	h.srv.onHook("claude", "", "needs_input", "Allow Bash?")
+	h.srv.onHook("claude", "", "needs_input", "Allow Bash?", "")
 	n := h.waitForNotify(t, "AgentEvent", func(n *guestdv1.Notify) bool { return n.GetAgentEvent() != nil })
 	if ev := n.GetAgentEvent(); ev.GetTmuxWindow() != "claude" || ev.GetKind() != "needs_input" {
 		t.Fatalf("event = %+v, want it relayed under the agent's name", ev)
@@ -506,7 +509,7 @@ func TestHookOutsideTmuxLeavesTmuxWindowsAlone(t *testing.T) {
 		t.Fatalf("a hook with no tmux window set the tmux window claude to %q", got)
 	}
 
-	h.srv.onHook("claude", "claude", "needs_input", "Allow Bash?")
+	h.srv.onHook("claude", "claude", "needs_input", "Allow Bash?", "")
 	if got := state(); got != sample.StateNeedsInput {
 		t.Fatalf("a hook from the claude window left it %q, want needs_input", got)
 	}

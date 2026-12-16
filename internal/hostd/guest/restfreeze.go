@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/state"
@@ -33,6 +36,29 @@ import (
 // A host with no key to wrap the save's key with (an x86 host of the
 // account's own: no Key Vault and no launcher) never freezes: a guest's
 // memory is never written to disk unencrypted.
+
+// FeatureFreeze is the Hello feature that says this hostd accepts
+// FreezeGuest and can save a machine's memory to disk on demand
+// (DECISIONS I-2581).
+const FeatureFreeze = "freeze"
+
+// ErrThawHostBusy is returned by thawRest when host RAM cannot admit the
+// thawed guest even after auto-freezing eligible paused neighbors
+// (DECISIONS I-2582). The save is kept intact and the caller may retry.
+var ErrThawHostBusy = errors.New("not enough free memory on host to thaw guest; try again shortly")
+
+// canFreeze reports whether this host can freeze a running guest on demand
+// (Linux with an encrypted rest save sealer and image volume, or Mac with
+// VZ rest saves). Own x86 hosts with no key return false.
+func (m *Manager) canFreeze() bool {
+	if _, ok := m.d.CH.(ch.Parker); !ok {
+		return false
+	}
+	if m.encryptedRests() {
+		return m.d.Park.Sealer != nil && m.d.Park.Image != nil && m.restRecordDir() != ""
+	}
+	return m.d.RestBySave != nil
+}
 
 // ErrRestSaveLost is a thaw that found the save unusable for good: its
 // key is gone or does not match, its volume is gone, the guest changed
@@ -135,47 +161,79 @@ func (m *Manager) tryLockPark() bool {
 // restart that lands during a freeze parks every other guest (the park
 // leaves this one to its freeze: restSaveUnderway).
 func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) bool {
+	ok, _, _ := m.freezeRestWith(ctx, g, sock, false)
+	return ok
+}
+
+// freezeRestWith performs an encrypted rest save. When explicit is true
+// (FreezeGuest command), StayPaused (webhook auto-freeze hold) is bypassed
+// because the owner explicitly requested freezing this machine (DECISIONS
+// I-2581). Returns (frozen, whyNot, lost) where lost is true only if the
+// snapshot was taken and completeRest failed (stopping the guest per I-652).
+func (m *Manager) freezeRestWith(ctx context.Context, g *state.Guest, sock string, explicit bool) (bool, string, bool) {
 	fz, ok := m.d.CH.(ch.Parker)
 	id := g.GuestID
 	if !ok || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
-		return m.hold(id, HeldNoKey)
+		m.hold(id, HeldNoKey)
+		return false, HeldNoKey, false
 	}
 	if m.Stopping(ctx) {
-		return false
+		return false, whyHostStopping, false
 	}
-	if g.Resting != nil && g.Resting.StayPaused {
-		return m.hold(id, HeldWebhook)
+	if !explicit && g.Resting != nil && g.Resting.StayPaused {
+		m.hold(id, HeldWebhook)
+		return false, HeldWebhook, false
 	}
 	if m.cfg.Park.RecordDir != "" {
 		if r, _ := m.records().Get(id); r != nil {
-			return false // a park owns it
+			return false, whyParked, false // a park owns it
 		}
+	}
+	// Wait for any previous async post-thaw volume removal for this guest so
+	// we neither miscount pool space nor race lvremove with lvcreate (I-2353).
+	if !m.waitDiscardRest(ctx, id) {
+		if m.Stopping(ctx) {
+			return false, whyHostStopping, false
+		}
+		return false, HeldFailed, false
 	}
 	fc := m.fcfg()
 	need := m.memoryBytes(ctx, g)
 	if atRate(need, fc.WriteRate) > maxFreezeSnapshot {
 		m.log(g).Info("not frozen: its save would take too long to write; it rests paused", "event", "guest_resting", "need_bytes", need)
 		m.countFreeze("too_large")
-		return m.hold(id, HeldTooLarge)
+		m.hold(id, HeldTooLarge)
+		return false, HeldTooLarge, false
 	}
 	if room := m.freezeRoom(ctx, id); room < 0 || need > uint64(room) {
 		m.log(g).Info("not frozen: the host's disk has no room for the save; it rests paused", "event", "guest_resting",
 			"need_bytes", need, "room_bytes", room)
 		m.countFreeze("no_room")
-		return m.hold(id, HeldNoRoom)
+		m.hold(id, HeldNoRoom)
+		return false, HeldNoRoom, false
 	}
+	m.admitMu.Lock()
+	m.freezing[id] = true
+	m.admitMu.Unlock()
+	defer func() {
+		m.admitMu.Lock()
+		delete(m.freezing, id)
+		m.admitMu.Unlock()
+	}()
 	t0 := m.d.Now()
 	key, err := park.NewKey()
 	if err != nil {
 		m.countFreeze("failed")
-		return m.hold(id, HeldFailed)
+		m.hold(id, HeldFailed)
+		return false, HeldFailed, false
 	}
 	defer park.Wipe(key)
 	wrapped, keyID, err := m.d.Park.Sealer.Wrap(key)
 	if err != nil {
 		m.log(g).Warn("not frozen: the save's key could not be wrapped; it rests paused", "event", "guest_resting", "err", err.Error())
 		m.countFreeze("failed")
-		return m.hold(id, HeldFailed)
+		m.hold(id, HeldFailed)
+		return false, HeldFailed, false
 	}
 	lookup := m.cfg.Lookup
 	if lookup == nil {
@@ -184,7 +242,8 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 	uid, gid, err := lookup(m.cfg.GuestUser)
 	if err != nil {
 		m.countFreeze("failed")
-		return m.hold(id, HeldFailed)
+		m.hold(id, HeldFailed)
+		return false, HeldFailed, false
 	}
 	chv, _ := m.d.CH.Version(ctx)
 	rec := &park.Record{
@@ -193,7 +252,7 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 		FS: m.d.Park.Image.FS(), AuthShare: m.argsHaveAuthShare(id), KeyID: keyID, WrappedKey: wrapped, KeyCheck: park.KeyCheck(key),
 	}
 	recs := m.restRecords()
-	fail := func(why string, err error) bool {
+	fail := func(why string, err error) (bool, string, bool) {
 		m.discardRest(context.WithoutCancel(ctx), id)
 		attrs := []any{"event", "guest_resting", "reason", why}
 		if err != nil {
@@ -201,11 +260,12 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 		}
 		m.log(g).Warn("not frozen; it rests paused", attrs...)
 		m.countFreeze("failed")
-		return m.hold(id, HeldFailed)
+		m.hold(id, HeldFailed)
+		return false, HeldFailed, false
 	}
 	// The volume and the record, under the park lock.
 	if !m.tryLockPark() {
-		return false
+		return false, whyParked, false
 	}
 	setup := func() (string, error) {
 		defer m.unlockPark()
@@ -248,13 +308,13 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 		m.discardRest(context.WithoutCancel(ctx), id)
 		m.loseRestWith(context.WithoutCancel(ctx), g, ReasonFreezeFailed)
 		m.countFreeze("failed")
-		return false
+		return false, HeldFailed, true
 	}
 	m.countFreeze("frozen")
 	m.log(g).Info("guest frozen", "event", "guest_resting", "save_ms", saved.Sub(t0).Milliseconds(),
 		"total_ms", m.d.Now().Sub(t0).Milliseconds(), "image_bytes", rec.ImageBytes)
 	m.emitRestTier(g, TierFrozen, "frozen")
-	return true
+	return true, "", false
 }
 
 // completeRest finishes a save whose snapshot is written: synced, the
@@ -312,12 +372,17 @@ func (m *Manager) endFrozenHypervisor(ctx context.Context, g *state.Guest, sock 
 // wake tries again; ErrRestSaveLost removes it.
 func (m *Manager) thawRest(ctx context.Context, g *state.Guest, sock string) (time.Duration, error) {
 	id := g.GuestID
+	if !m.waitDiscardRest(ctx, id) {
+		return 0, ctx.Err()
+	}
 	rec, err := m.restRecords().Get(id)
 	if err != nil || rec == nil || rec.State != park.StateComplete {
 		return 0, errors.New("no rest save to thaw")
 	}
 	lost := func(why string, err error) (time.Duration, error) {
-		m.discardRest(context.WithoutCancel(ctx), id)
+		// Leave discardRest to loseRestWith after teardown stops the unit
+		// monitor, so the monitor cannot observe restSaved()==false on an
+		// inactive unit and race loseRestWith into StateError.
 		attrs := []any{"event", "guest_resting", "reason", why}
 		if err != nil {
 			attrs = append(attrs, "err", err.Error())
@@ -338,44 +403,103 @@ func (m *Manager) thawRest(ctx context.Context, g *state.Guest, sock string) (ti
 	if m.d.Park.Sealer == nil {
 		return 0, errNoKey
 	}
+	releaseThaw, err := m.admitThaw(ctx, g)
+	if err != nil {
+		return 0, err
+	}
+	defer releaseThaw()
 	fc := m.fcfg()
 	t0 := m.d.Now()
-	uctx, ucancel := context.WithTimeout(ctx, fc.UnwrapTimeout)
-	key, err := m.d.Park.Sealer.Unwrap(uctx, rec.WrappedKey, rec.KeyID)
-	ucancel()
-	if err != nil {
-		if park.KeyGone(err) {
-			return lost("the save's key is gone", err)
+	dir := m.guestDir(id)
+	if err := m.prepareGuestDir(dir); err != nil {
+		return 0, err
+	}
+	// Run independent thaw setup concurrently (DECISIONS I-2353):
+	//  - Sealer.Unwrap + Image.Open (Key Vault + lvchange + cryptsetup + mount)
+	//  - restoreSurroundingsPrepared (tap + nftables + tc + virtiofsd + auth share)
+	subCtx, subCancel := context.WithCancel(ctx)
+	var (
+		wg           sync.WaitGroup
+		imgAttempted bool
+		imgLostWhy   string
+		imgErr       error
+		surrErr      error
+		imgMs        int64
+		surrMs       int64
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		st := m.d.Now()
+		uctx, ucancel := context.WithTimeout(subCtx, fc.UnwrapTimeout)
+		key, uerr := m.d.Park.Sealer.Unwrap(uctx, rec.WrappedKey, rec.KeyID)
+		ucancel()
+		if uerr != nil {
+			if park.KeyGone(uerr) {
+				imgLostWhy, imgErr = "the save's key is gone", uerr
+			} else {
+				// Kept for the next wake: Key Vault not answering, or refusing
+				// this host's identity (403), which an operator can fix. The
+				// user reads the plain line; the log has the vault's answer.
+				m.log(g).Warn("the save's key was not unwrapped; the save is kept", "event", "guest_resting", "err", uerr.Error())
+				imgErr = fmt.Errorf("%w: %v", errNoKey, uerr)
+			}
+			subCancel()
+			return
 		}
-		// Kept for the next wake: Key Vault not answering, or refusing
-		// this host's identity (403), which an operator can fix. The
-		// user reads the plain line; the log has the vault's answer.
-		m.log(g).Warn("the save's key was not unwrapped; the save is kept", "event", "guest_resting", "err", err.Error())
-		return 0, fmt.Errorf("%w: %v", errNoKey, err)
-	}
-	defer park.Wipe(key)
-	if park.KeyCheck(key) != rec.KeyCheck {
-		return lost("key does not match the record", nil)
-	}
-	// A mount a failed close left behind would make the open fail busy.
-	_ = m.d.Park.Image.Close(ctx, restImageName(id), m.restDir(id))
-	if err := m.d.Park.Image.Open(ctx, restImageName(id), key, m.restDir(id), rec.FS); err != nil {
-		if ok, verr := m.d.LVM.VolumeExists(ctx, park.LVName(restImageName(id))); verr == nil && !ok {
-			return lost("save volume missing", err)
+		defer park.Wipe(key)
+		if park.KeyCheck(key) != rec.KeyCheck {
+			imgLostWhy = "key does not match the record"
+			subCancel()
+			return
 		}
-		return 0, fmt.Errorf("save volume not opened: %w", err)
-	}
+		// A mount a failed close left behind would make the open fail busy.
+		_ = m.d.Park.Image.Close(subCtx, restImageName(id), m.restDir(id))
+		imgAttempted = true
+		if oerr := m.d.Park.Image.Open(subCtx, restImageName(id), key, m.restDir(id), rec.FS); oerr != nil {
+			if ok, verr := m.d.LVM.VolumeExists(context.WithoutCancel(ctx), park.LVName(restImageName(id))); verr == nil && !ok {
+				imgLostWhy, imgErr = "save volume missing", oerr
+			} else {
+				imgErr = fmt.Errorf("save volume not opened: %w", oerr)
+			}
+			subCancel()
+			return
+		}
+		imgMs = m.d.Now().Sub(st).Milliseconds()
+	}()
+	go func() {
+		defer wg.Done()
+		st := m.d.Now()
+		if err := m.restoreSurroundingsPrepared(subCtx, g, rec.AuthShare, func(string) {}); err != nil {
+			surrErr = err
+			subCancel()
+			return
+		}
+		surrMs = m.d.Now().Sub(st).Milliseconds()
+	}()
+	wg.Wait()
+	subCancel()
+
 	unmount := func() {
 		if err := m.d.Park.Image.Close(context.WithoutCancel(ctx), restImageName(id), m.restDir(id)); err != nil {
 			m.log(g).Warn("save volume not closed", "event", "guest_resting", "err", err.Error())
 		}
 	}
-	dir := m.guestDir(id)
-	if err := m.restoreSurroundings(ctx, g, rec.AuthShare, func(string) {}); err != nil {
+	if imgLostWhy != "" || imgErr != nil || surrErr != nil {
 		m.teardownHypervisor(context.WithoutCancel(ctx), g, false)
-		unmount()
-		return 0, err
+		if imgAttempted {
+			unmount()
+		}
+		if imgLostWhy != "" {
+			return lost(imgLostWhy, imgErr)
+		}
+		if imgErr != nil {
+			return 0, imgErr
+		}
+		return 0, surrErr
 	}
+
+	tRestore := m.d.Now()
 	props := GuestUnitProps(m.classOf(g.Class), m.cfg.GuestUser, m.cfg.GuestsDir, dir, m.d.LVM.DevPath(VolumeName(id)), m.unitBundle(g))
 	if err := m.d.Systemd.Run(ctx, GuestUnit(id), props, ch.RestoreArgs(dir, m.restSnapDir(id))); err != nil {
 		m.teardownHypervisor(context.WithoutCancel(ctx), g, false)
@@ -400,16 +524,162 @@ func (m *Manager) thawRest(ctx context.Context, g *state.Guest, sock string) (ti
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	took := m.d.Now().Sub(t0)
-	// Read into the VM. The record goes first, so a save whose volume is
-	// not removed now is an orphan the next settle removes, never a
-	// "frozen" mark on a guest that runs.
+	now := m.d.Now()
+	took := now.Sub(t0)
+	chRestoreMs := now.Sub(tRestore).Milliseconds()
+	// Read into the VM. Delete the record synchronously so a crash leaves
+	// only an orphan volume settleRestSaves reaps, then unmount/close/lvremove
+	// asynchronously off the wake critical path (DECISIONS I-2353).
 	if err := m.restRecords().Delete(id); err != nil {
 		m.log(g).Warn("rest save record not removed after the thaw", "event", "guest_resting", "err", err.Error())
 	}
-	m.discardRest(ctx, id)
+	m.startAsyncDiscardRest(id)
 	m.rebindDue.Store(id, true)
+	m.log(g).Info("thaw phases", "event", "guest_resting",
+		"unwrap_open_ms", imgMs, "surroundings_ms", surrMs,
+		"ch_restore_ms", chRestoreMs, "total_ms", took.Milliseconds(),
+		"image_bytes", rec.ImageBytes)
 	return took, nil
+}
+
+// startAsyncDiscardRest removes a thawed guest's rest image volume in the
+// background after its record was already deleted synchronously (I-2353).
+// Never touches restRecords() so it cannot race a subsequent freeze record.
+// Retries transiently busy unmount/lvremove calls and queues any persistent
+// failure in retryDiscard so SaveRests reaps it without waiting for a restart.
+func (m *Manager) startAsyncDiscardRest(id string) {
+	m.startAsyncRestCleanup(id, func(ctx context.Context) {
+		if m.d.Park.Image == nil {
+			_ = os.Remove(m.restDir(id))
+			return
+		}
+		backoffs := []time.Duration{250 * time.Millisecond, time.Second, 3 * time.Second}
+		var err error
+		for attempt := 0; attempt <= len(backoffs); attempt++ {
+			if err = m.d.Park.Image.Remove(ctx, restImageName(id), m.restDir(id)); err == nil {
+				_ = os.Remove(m.restDir(id))
+				m.restMu.Lock()
+				delete(m.retryDiscard, id)
+				m.restMu.Unlock()
+				return
+			}
+			if attempt == len(backoffs) {
+				break
+			}
+			select {
+			case <-time.After(backoffs[attempt]):
+			case <-ctx.Done():
+				return
+			}
+		}
+		m.d.Log.Warn("rest save volume not removed; will retry", "event", "guest_resting", "guest_id", id, "err", err.Error())
+		m.restMu.Lock()
+		if m.retryDiscard == nil {
+			m.retryDiscard = map[string]bool{}
+		}
+		m.retryDiscard[id] = true
+		m.restMu.Unlock()
+	})
+}
+
+// retryFailedRestDiscards reaps any frz-rst-* volumes whose async post-thaw
+// removal failed all immediate retries, skipping any guest that now has a live
+// rest record or an active discard in flight (DECISIONS I-2353).
+func (m *Manager) retryFailedRestDiscards(ctx context.Context) {
+	if !m.encryptedRests() || m.d.Park.Image == nil {
+		return
+	}
+	m.restMu.Lock()
+	if len(m.retryDiscard) == 0 {
+		m.restMu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(m.retryDiscard))
+	for id := range m.retryDiscard {
+		if m.restDiscard[id] == nil {
+			ids = append(ids, id)
+		}
+	}
+	m.restMu.Unlock()
+	for _, id := range ids {
+		l := m.wakeLock(id)
+		l.Lock()
+		if m.restRecordDir() != "" {
+			if r, err := m.restRecords().Get(id); err == nil && r != nil {
+				m.restMu.Lock()
+				delete(m.retryDiscard, id)
+				m.restMu.Unlock()
+				l.Unlock()
+				continue
+			}
+		}
+		if err := m.d.Park.Image.Remove(ctx, restImageName(id), m.restDir(id)); err == nil {
+			_ = os.Remove(m.restDir(id))
+			m.restMu.Lock()
+			delete(m.retryDiscard, id)
+			m.restMu.Unlock()
+		}
+		l.Unlock()
+	}
+}
+
+// startAsyncRemoveDir deletes a renamed save directory in the background on
+// non-encrypted hosts (Mac) off the wake critical path (DECISIONS I-2353).
+func (m *Manager) startAsyncRemoveDir(id, dir string) {
+	m.startAsyncRestCleanup(id, func(context.Context) {
+		_ = os.RemoveAll(dir)
+	})
+}
+
+func (m *Manager) startAsyncRestCleanup(id string, fn func(context.Context)) {
+	done := make(chan struct{})
+	m.restMu.Lock()
+	if m.restDiscard == nil {
+		m.restDiscard = map[string]chan struct{}{}
+	}
+	prev := m.restDiscard[id]
+	m.restDiscard[id] = done
+	m.restMu.Unlock()
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		defer func() {
+			m.restMu.Lock()
+			if m.restDiscard[id] == done {
+				delete(m.restDiscard, id)
+			}
+			m.restMu.Unlock()
+			close(done)
+		}()
+		if prev != nil {
+			<-prev
+		}
+		base := m.ctx
+		if base == nil {
+			base = context.Background()
+		}
+		dctx, cancel := context.WithTimeout(base, 60*time.Second)
+		defer cancel()
+		fn(dctx)
+	}()
+}
+
+// waitDiscardRest waits for any in-flight async rest-save cleanup of guest id
+// to finish before a new freeze, thaw or destroy touches the same volume or
+// directory (DECISIONS I-2353). Returns false only if ctx ends first.
+func (m *Manager) waitDiscardRest(ctx context.Context, id string) bool {
+	m.restMu.Lock()
+	done := m.restDiscard[id]
+	m.restMu.Unlock()
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // discardRest removes a guest's rest save: its image volume, its mount
@@ -437,13 +707,20 @@ func (m *Manager) discardRest(ctx context.Context, id string) {
 // dropRestSave ends a frozen guest's rest without a thaw, before its
 // destroy: the save is removed and the resting mark cleared, so the stop
 // that follows finds a guest with no hypervisor and nothing to wake.
+// Waits for any in-flight async post-thaw cleanup first so a destroy right
+// after a thaw never hits EBUSY removing guestDir (DECISIONS I-2353).
 func (m *Manager) dropRestSave(ctx context.Context, g *state.Guest) {
+	m.dropRestSaveWith(ctx, g, "destroy")
+}
+
+func (m *Manager) dropRestSaveWith(ctx context.Context, g *state.Guest, reason string) {
+	m.waitDiscardRest(ctx, g.GuestID)
 	if !m.restSaved(g) {
 		return
 	}
 	m.discardRest(ctx, g.GuestID)
-	if err := m.setResting(g, nil, "destroy"); err != nil {
-		m.log(g).Warn("resting mark not cleared before the destroy", "event", "guest_resting", "err", err.Error())
+	if err := m.setResting(g, nil, reason); err != nil {
+		m.log(g).Warn("resting mark not cleared before "+reason, "event", "guest_resting", "err", err.Error())
 	}
 }
 
@@ -456,6 +733,7 @@ func (m *Manager) loseRest(ctx context.Context, g *state.Guest) {
 // loseRestWith is loseRest with the stop's reason.
 func (m *Manager) loseRestWith(ctx context.Context, g *state.Guest, reason string) {
 	m.teardown(ctx, g)
+	m.discardRest(context.WithoutCancel(ctx), g.GuestID)
 	g.Resting = nil
 	m.noteResting(g.GuestID, nil)
 	if err := m.setState(g, StateStopped, reason); err != nil {
@@ -477,6 +755,12 @@ func (m *Manager) loseRestWith(ctx context.Context, g *state.Guest, reason strin
 //     the hypervisor is ended and the guest rests frozen;
 //   - a frz-rst- volume no record claims goes.
 func (m *Manager) settleRestSaves(ctx context.Context) {
+	// Reap any renamed save dirs left by a crash during async post-thaw removal.
+	if matches, err := filepath.Glob(filepath.Join(m.cfg.GuestsDir, "*", "rest.removing-*")); err == nil {
+		for _, p := range matches {
+			_ = os.RemoveAll(p)
+		}
+	}
 	if !m.encryptedRests() || m.restRecordDir() == "" {
 		return
 	}
@@ -675,6 +959,19 @@ func (m *Manager) freezeDue(id string) bool {
 // FreezeLine where the freeze is off (no key), so a host of the user's
 // own says so once its machines have rested as long as a frozen one
 // would have.
+// guestFreezeAfter returns the effective freeze line for g: the shorter of
+// hostLine and g.Resting.FreezeAfterS (when positive, DECISIONS I-2362).
+func (m *Manager) guestFreezeAfter(g *state.Guest, hostLine time.Duration) time.Duration {
+	line := hostLine
+	if g != nil && g.Resting != nil && g.Resting.FreezeAfterS > 0 {
+		override := time.Duration(g.Resting.FreezeAfterS) * time.Second
+		if line <= 0 || override < line {
+			line = override
+		}
+	}
+	return line
+}
+
 func (m *Manager) freezeHeld(g *state.Guest) string {
 	if !m.encryptedRests() || g.Resting == nil || m.restSaved(g) {
 		return ""
@@ -683,6 +980,7 @@ func (m *Manager) freezeHeld(g *state.Guest) string {
 	if line <= 0 {
 		line = m.d.FreezeLine
 	}
+	line = m.guestFreezeAfter(g, line)
 	if line <= 0 || m.d.Now().Sub(g.Resting.Since) < line {
 		return ""
 	}
@@ -703,4 +1001,371 @@ func (m *Manager) countFreeze(result string) {
 	if m.d.Metrics != nil {
 		m.d.Metrics.GuestFreeze.WithLabelValues(result).Inc()
 	}
+}
+
+// isThawing reports whether id currently holds an in-flight thaw memory
+// admission (DECISIONS I-2582).
+func (m *Manager) isThawing(id string) bool {
+	m.admitMu.Lock()
+	_, ok := m.thawing[id]
+	m.admitMu.Unlock()
+	return ok
+}
+
+// admitThaw checks that this host has physical and logical RAM headroom
+// to restore a frozen guest without risking host OOM (DECISIONS I-2582).
+// On a fleet host whose RAM is tight, it auto-freezes eligible paused
+// neighbors (oldest paused first, respecting StayPaused) until the guest
+// fits, or returns ErrThawHostBusy with the save left intact.
+func (m *Manager) admitThaw(ctx context.Context, g *state.Guest) (func(), error) {
+	if m.cfg.Owned {
+		return func() {}, nil
+	}
+	need := (m.classOf(g.Class).MemMiB + OverheadMiB) << 20
+	if m.tryAdmitThaw(g.GuestID, need) {
+		return func() { m.releaseThaw(g.GuestID) }, nil
+	}
+	// Host RAM is tight: serialise eviction across concurrent thaws so
+	// two thaws never double-evict more neighbors than necessary.
+	m.evictMu.Lock()
+	defer m.evictMu.Unlock()
+	if m.tryAdmitThaw(g.GuestID, need) {
+		return func() { m.releaseThaw(g.GuestID) }, nil
+	}
+	m.evictPausedForThaw(ctx, g.GuestID, need)
+	if m.tryAdmitThaw(g.GuestID, need) {
+		return func() { m.releaseThaw(g.GuestID) }, nil
+	}
+	return nil, ErrThawHostBusy
+}
+
+// tryAdmitThaw atomically verifies logical active RAM and kernel
+// MemAvailable bounds under admitMu, reserving need in m.thawing[id].
+func (m *Manager) tryAdmitThaw(id string, need uint64) bool {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+	if _, already := m.thawing[id]; already {
+		return true
+	}
+	total := m.cfg.TotalMemBytes
+	var avail uint64
+	if m.d.MemInfo != nil {
+		if t, a, err := m.d.MemInfo(); err == nil {
+			if t > 0 {
+				total = t
+			}
+			avail = a
+		}
+	}
+	// Logical bound: total - hostReserve - activeReserved (including other
+	// in-flight thaws) must accommodate need.
+	activeReserved := m.reservedBytesWithThawing(m.thawing, m.freezing)
+	if total < m.cfg.HostReserveBytes+activeReserved+need {
+		return false
+	}
+	// Kernel reality bound: when MemAvailable is known, never let concurrent
+	// thaws drive kernel MemAvailable below kernelFloor (at most 2 GiB or
+	// half of HostReserveBytes).
+	if avail > 0 {
+		var inFlight uint64
+		for _, b := range m.thawing {
+			inFlight += b
+		}
+		kernelFloor := min(uint64(2<<30), m.cfg.HostReserveBytes/2)
+		if avail < inFlight+need+kernelFloor {
+			return false
+		}
+	}
+	m.thawing[id] = need
+	return true
+}
+
+func (m *Manager) releaseThaw(id string) {
+	m.admitMu.Lock()
+	delete(m.thawing, id)
+	m.admitMu.Unlock()
+}
+
+// evictPausedForThaw freezes eligible paused neighbors on this host
+// (oldest paused first, respecting StayPaused and FreezeRetry) until
+// tryAdmitThaw would succeed or no eligible neighbors remain. Called with
+// m.evictMu held and m.admitMu NOT held.
+func (m *Manager) evictPausedForThaw(ctx context.Context, thawingID string, need uint64) {
+	if !m.canFreeze() {
+		return
+	}
+	gs, err := m.d.State.ListGuests()
+	if err != nil {
+		return
+	}
+	var cands []*state.Guest
+	for _, other := range gs {
+		if other.GuestID == thawingID || other.State != StateRunning || other.Resting == nil {
+			continue
+		}
+		if other.Resting.StayPaused || m.restSaved(other) || m.isThawing(other.GuestID) {
+			continue
+		}
+		if m.commandInFlight(other.GuestID, "") || !m.freezeDue(other.GuestID) {
+			continue
+		}
+		cands = append(cands, other)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].Resting.Since.Before(cands[j].Resting.Since)
+	})
+	for _, other := range cands {
+		if ctx.Err() != nil {
+			return
+		}
+		id := other.GuestID
+		l := m.wakeLock(id)
+		// Non-blocking TryLock prevents any AB-BA cycle with a concurrent
+		// wakeByID(id) that already holds wakeLock(id) and waits on evictMu.
+		if !l.TryLock() {
+			continue
+		}
+		cur, gerr := m.getGuest(id)
+		var froze bool
+		if gerr == nil && cur.State == StateRunning && cur.Resting != nil && !cur.Resting.StayPaused && !m.restSaved(cur) && m.unitRunning(ctx, cur) {
+			m.log(cur).Info("auto-freezing paused neighbor to make RAM room for thaw", "event", "guest_resting", "for_guest_id", thawingID)
+			froze = m.saveRest(ctx, cur, ch.APISocket(m.guestDir(id)))
+		}
+		l.Unlock()
+		if froze {
+			// Check whether enough room is now available without reserving yet
+			// (the caller immediately calls tryAdmitThaw after we return).
+			if m.thawRoomAvailable(thawingID, need) {
+				return
+			}
+		}
+	}
+}
+
+// thawRoomAvailable checks the same bounds as tryAdmitThaw without
+// mutating m.thawing.
+func (m *Manager) thawRoomAvailable(id string, need uint64) bool {
+	m.admitMu.Lock()
+	defer m.admitMu.Unlock()
+	total := m.cfg.TotalMemBytes
+	var avail uint64
+	if m.d.MemInfo != nil {
+		if t, a, err := m.d.MemInfo(); err == nil {
+			if t > 0 {
+				total = t
+			}
+			avail = a
+		}
+	}
+	activeReserved := m.reservedBytesWithThawing(m.thawing, m.freezing)
+	if total < m.cfg.HostReserveBytes+activeReserved+need {
+		return false
+	}
+	if avail > 0 {
+		var inFlight uint64
+		for _, b := range m.thawing {
+			inFlight += b
+		}
+		kernelFloor := min(uint64(2<<30), m.cfg.HostReserveBytes/2)
+		if avail < inFlight+need+kernelFloor {
+			return false
+		}
+	}
+	return true
+}
+
+// freezeCmd handles FreezeGuest: pauses an awake guest (if needed) and
+// saves its memory to disk encrypted so its RAM is freed immediately
+// (DECISIONS I-2581). Pre-flight checks run before pausing so a refusal
+// leaves an awake guest completely intact; if the save fails before
+// vm.snapshot, an awake guest is resumed cleanly.
+func (m *Manager) freezeCmd(ctx context.Context, commandID string, c *hostdv1.FreezeGuest) (*hostdv1.FreezeResult, *Error) {
+	if c.GuestId == "" {
+		return nil, errf(CodeInvalidArgument, "guest_id required")
+	}
+	reason := c.Reason
+	if reason == "" {
+		reason = "freeze"
+	}
+	id := c.GuestId
+	l := m.wakeLock(id)
+	l.Lock()
+	defer l.Unlock()
+
+	g, gerr := m.getGuest(id)
+	if gerr != nil {
+		return nil, gerr
+	}
+	refuse := func(why string) (*hostdv1.FreezeResult, *Error) {
+		m.log(g).Info("explicit freeze refused", "event", "guest_resting", "reason", reason, "why_not", why)
+		return &hostdv1.FreezeResult{Frozen: false, WhyNot: why}, nil
+	}
+	if m.Stopping(ctx) {
+		return refuse(whyHostStopping)
+	}
+	if g.State != StateRunning {
+		return refuse(whyNotRunning)
+	}
+	if m.restSaved(g) {
+		at := m.d.Now().Unix()
+		if g.Resting != nil && !g.Resting.Since.IsZero() {
+			at = g.Resting.Since.Unix()
+		}
+		return &hostdv1.FreezeResult{Frozen: true, AlreadyFrozen: true, At: at}, nil
+	}
+	if m.commandInFlight(id, commandID) {
+		return refuse(whyCommandInFlight)
+	}
+	if m.fcfg().RecordDir != "" {
+		if r, _ := m.records().Get(id); r != nil {
+			return refuse(whyParked)
+		}
+	}
+	// Pre-flight freeze capability checks BEFORE pausing an awake guest so
+	// a refusal leaves the running machine untouched.
+	if m.encryptedRests() {
+		if _, ok := m.d.CH.(ch.Parker); !ok || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
+			return refuse(HeldNoKey)
+		}
+		need := m.memoryBytes(ctx, g)
+		if atRate(need, m.fcfg().WriteRate) > maxFreezeSnapshot {
+			return refuse(HeldTooLarge)
+		}
+		if room := m.freezeRoom(ctx, id); room < 0 || need > uint64(room) {
+			return refuse(HeldNoRoom)
+		}
+	} else {
+		if _, ok := m.d.CH.(ch.Parker); !ok || m.d.RestBySave == nil {
+			return refuse(HeldNoKey)
+		}
+		if !m.d.RestBySave(ctx, id) {
+			return refuse("screen_locked")
+		}
+	}
+
+	sock := ch.APISocket(m.guestDir(id))
+	wasAwake := g.Resting == nil
+	if wasAwake {
+		sess, serr := m.session(id)
+		if serr != nil {
+			return refuse(whyGuestUnreachable)
+		}
+		script := "sync"
+		if m.argsHaveBalloon(id) {
+			script = "sync; echo 3 > /proc/sys/vm/drop_caches"
+		}
+		dctx, dcancel := context.WithTimeout(ctx, PrepareTimeout)
+		r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
+		dcancel()
+		if err != nil || r.GetExitCode() != 0 {
+			m.log(g).Warn("guest cache write-back failed before explicit freeze", "event", "guest_resting")
+		}
+		// Never arm a local timer wake for an explicit/swap freeze: the guest
+		// must stay frozen until explicitly woken through the API billing gate.
+		at := m.d.Now()
+		mark := &state.Resting{Since: at, Reason: reason}
+		if err := m.setResting(g, mark, reason); err != nil {
+			return nil, errf(CodeInternal, "state write: %v", err)
+		}
+		if err := m.d.CH.Pause(ctx, sock); err != nil {
+			if cerr := m.setResting(g, nil, "freeze_failed"); cerr != nil {
+				m.log(g).Error("resting mark not cleared after failed pause in freeze", "event", "guest_resting", "err", cerr.Error())
+			}
+			return nil, errf(CodeInternal, "cloud-hypervisor vm.pause: %v", err)
+		}
+	} else {
+		// Also cancel any previously armed idle timer wake so an explicitly
+		// frozen paused machine cannot locally self-thaw past plan memory.
+		m.restMu.Lock()
+		if t := m.timerWakes[id]; t != nil {
+			t.Stop()
+			delete(m.timerWakes, id)
+		}
+		m.restMu.Unlock()
+	}
+
+	var frozen bool
+	var whyNot string
+	var lost bool
+	if m.encryptedRests() {
+		frozen, whyNot, lost = m.freezeRestWith(ctx, g, sock, true)
+	} else {
+		frozen = m.saveRest(ctx, g, sock)
+		if !frozen {
+			whyNot = HeldFailed
+		}
+	}
+	if frozen {
+		return &hostdv1.FreezeResult{Frozen: true, At: m.d.Now().Unix()}, nil
+	}
+	if lost {
+		return nil, errf(CodeInternal, "%s", ReasonFreezeFailed)
+	}
+	// Pre-snapshot failure: if the guest was awake before this command,
+	// resume it with an uncancelled context so it stays intact and running
+	// even if the caller's request context expired (DECISIONS I-2581).
+	if wasAwake {
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), m.fcfg().ResumeWait)
+		rerr := m.resumeVM(rctx, g, sock)
+		rcancel()
+		if rerr != nil {
+			m.log(g).Warn("could not resume guest after failed explicit freeze; guest stays paused", "event", "guest_resting", "err", rerr.Error())
+		} else {
+			if cerr := m.setResting(g, nil, "freeze_failed"); cerr != nil {
+				m.log(g).Warn("resting mark not cleared after resuming guest", "event", "guest_resting", "err", cerr.Error())
+			}
+			m.pokeMonitor(id)
+		}
+	}
+	if whyNot == "" {
+		whyNot = HeldFailed
+	}
+	return refuse(whyNot)
+}
+
+// SweepOrphanRestSaves removes any frz-rst-* LV that has no matching
+// record on disk and is not currently being frozen or thawed. Prevents
+// Day-2 orphan volume accumulation on long-running hosts that never
+// restart (DECISIONS I-2582).
+func (m *Manager) SweepOrphanRestSaves(ctx context.Context) int {
+	if !m.encryptedRests() || m.restRecordDir() == "" || m.d.Park.Image == nil || m.d.LVM == nil {
+		return 0
+	}
+	ids, err := m.restRecords().List()
+	if err != nil {
+		return 0
+	}
+	have := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		have[id] = true
+	}
+	vols, err := m.d.LVM.ListVolumes(ctx)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, v := range vols {
+		id, ok := strings.CutPrefix(v, "frz-"+restImagePrefix)
+		if !ok || have[id] {
+			continue
+		}
+		// Acquire wakeLock(id) non-blockingly so we never race with an active
+		// freeze, thaw, or stop discarding the same guest's rest save.
+		l := m.wakeLock(id)
+		if !l.TryLock() {
+			continue
+		}
+		m.admitMu.Lock()
+		busy := m.freezing[id] || m.thawing[id] > 0
+		m.admitMu.Unlock()
+		if !busy {
+			if r, _ := m.restRecords().Get(id); r == nil {
+				m.d.Log.Info("sweeping orphan rest save volume", "event", "guest_resting", "guest_id", id)
+				m.discardRest(ctx, id)
+				removed++
+			}
+		}
+		l.Unlock()
+	}
+	return removed
 }

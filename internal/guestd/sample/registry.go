@@ -93,6 +93,11 @@ type agentRecord struct {
 	At        time.Time `json:"at"`
 	// InWindow: a session under a window's own agent (I-1772).
 	InWindow bool `json:"in_window,omitempty"`
+	// ActiveSessions tracks concurrent active conversation or subagent IDs
+	// on this standalone agent process (bounded at MaxActiveSessions), and
+	// RootSession is the root turn's session ID (DECISIONS I-2584).
+	ActiveSessions map[string]time.Time `json:"active_sessions,omitempty"`
+	RootSession    string               `json:"root_session,omitempty"`
 
 	pid        int
 	start      string
@@ -181,6 +186,7 @@ func (w *Watcher) loadAgents() {
 			continue
 		}
 		r.pid, r.start = pid, start
+		trimActiveSessions(r.ActiveSessions, r.RootSession)
 		r.state, r.stateSince, r.lastActive = recordState(r.Kind), now, now
 		w.agents[r.ID] = r
 	}
@@ -216,10 +222,12 @@ func recordState(kind string) string {
 // registry: SessionStart, or the first hook of any kind from a machine
 // whose settings have no SessionStart, makes the record; every hook
 // moves its state as a window's hook does; SessionEnd removes it.
-func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
+// Returns false when a non-root subagent completed while another session on
+// the same process is still active (DECISIONS I-2584).
+func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) bool {
 	pid, start, ok := splitProcKey(h.Proc)
 	if !ok || !agentNames[h.Agent] {
-		return
+		return false
 	}
 	// A prompt typed in Claude Desktop is the owner at the machine, as
 	// typing in tmux is (DECISIONS I-1774), unless repose delivered it:
@@ -246,21 +254,35 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 		if gone != nil && gone.announced != "" && gone.announced != StateUnknown {
 			w.announce(gone.Agent, gone.ID, StateUnknown)
 		}
-		return
+		return true
 	case r == nil:
 		if len(w.agents) >= MaxAgentRecords {
 			w.mu.Unlock()
 			w.log.Warn("too many agents with no terminal; this one is not listed", "event", "agent_state", "agent", h.Agent)
-			return
+			return true
 		}
 		r = &agentRecord{ID: h.Proc, Agent: h.Agent, InWindow: h.InWindow, pid: pid, start: start, stateSince: at, lastActive: at}
 		w.agents[h.Proc] = r
 	}
-	if sessionShape.MatchString(h.SessionID) {
-		r.SessionID = h.SessionID
-	}
 	if validInbox(h.Inbox) {
 		r.Inbox = h.Inbox
+	}
+	transition := applySessionHook(&r.ActiveSessions, &r.RootSession, h.Kind, h.SessionID, at)
+	if sessionShape.MatchString(h.SessionID) && (r.RootSession == "" || h.SessionID == r.RootSession) {
+		r.SessionID = h.SessionID
+	}
+	if !transition {
+		if r.Kind == KindNeedsInput && (h.Kind == KindCompleted || h.Kind == KindError) {
+			// A subagent that asked for input finished without firing a
+			// resume hook; restore working while the remaining session runs.
+			r.Kind, r.At = KindPrompt, at
+			if r.state != StateWorking {
+				r.state, r.stateSince = StateWorking, at
+			}
+		}
+		w.saveAgents()
+		w.mu.Unlock()
+		return false
 	}
 	if h.Kind == KindCompleted && r.Said > 0 && at.Sub(r.SaidAt) > DeliveredSettle {
 		// A turn ended and the delivery's own prompt never came (a
@@ -274,6 +296,7 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	}
 	w.saveAgents()
 	w.mu.Unlock()
+	return true
 }
 
 // validInbox accepts an absolute socket path of a sane length with no
@@ -302,6 +325,8 @@ func (w *Watcher) announce(agent, id, state string) {
 // (I-1772); a working record whose process tree has been
 // still for WindowlessQuietAfter goes idle. It reads stat files only.
 func (w *Watcher) refreshAgents() {
+	_, ownedPIDs := w.workspaceSignals()
+
 	w.mu.Lock()
 	if len(w.agents) == 0 {
 		w.mu.Unlock()
@@ -336,8 +361,8 @@ func (w *Watcher) refreshAgents() {
 			}
 			continue
 		}
-		if windowAgents[id] || (!r.InWindow && w.inAgentPane(r.pid, panes)) {
-			// The window lists it, under its window name.
+		if windowAgents[id] || (!r.InWindow && w.inAgentPane(r.pid, panes)) || (len(ownedPIDs) > 0 && w.inOwnedPIDs(r.pid, ownedPIDs)) {
+			// The window or Workspace lists it authoritatively.
 			delete(w.agents, id)
 			changed = true
 			continue
@@ -355,6 +380,8 @@ func (w *Watcher) refreshAgents() {
 			}
 			if now.Sub(last) >= WindowlessQuietAfter {
 				r.Kind, r.At = kindQuiet, now
+				r.ActiveSessions = nil
+				r.RootSession = ""
 				changed = true
 			}
 		}
@@ -452,14 +479,38 @@ func (w *Watcher) windowProc(name string, ws *windowState) *hostdv1.AgentProc {
 	return &hostdv1.AgentProc{Agent: ws.agent, TmuxWindow: name, State: ws.state, AgentId: id, Terminal: terminal}
 }
 
+// inOwnedPIDs reports whether pid or any of its /proc ancestors (reading only
+// /proc/<pid>/stat, never cmdline or environ) is in owned (DECISIONS I-2584).
+func (w *Watcher) inOwnedPIDs(pid int, owned map[int]bool) bool {
+	if len(owned) == 0 || pid <= 1 {
+		return false
+	}
+	for i := 0; i < 40 && pid > 1; i++ {
+		if owned[pid] {
+			return true
+		}
+		ppid, _, ok := w.statParentStart(pid)
+		if !ok || ppid == pid {
+			return false
+		}
+		pid = ppid
+	}
+	return false
+}
+
 // registryProcs is the registry's part of Signals; called with mu held.
 // Each record carries when its process started and whether guestd holds
 // its inbox socket (DECISIONS I-1784): two Claude Desktop sessions are
-// otherwise the same "claude" to the person picking one.
-func (w *Watcher) registryProcs() []*hostdv1.AgentProc {
+// otherwise the same "claude" to the person picking one. Records owned by
+// repose-workspace are skipped because live Workspace peers are authoritative
+// (DECISIONS I-2584).
+func (w *Watcher) registryProcs(ownedPIDs map[int]bool) []*hostdv1.AgentProc {
 	out := make([]*hostdv1.AgentProc, 0, len(w.agents))
 	boot := w.bootTime()
 	for id, r := range w.agents {
+		if len(ownedPIDs) > 0 && w.inOwnedPIDs(r.pid, ownedPIDs) {
+			continue
+		}
 		out = append(out, &hostdv1.AgentProc{Agent: r.Agent, State: r.state, AgentId: w.WireID(id),
 			StartedUnix: startedUnix(boot, r.start), Inbox: r.Inbox != ""})
 	}

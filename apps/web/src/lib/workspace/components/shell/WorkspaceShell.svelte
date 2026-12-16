@@ -1,6 +1,9 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
+	import { resolve } from '$app/paths';
+	import { billingStore } from '$lib/billing.svelte';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
@@ -30,6 +33,42 @@
 		!isMobile && workspaceStore.inspectorMode !== null && workspaceStore.inspectorFullWidth
 	);
 	let isMachineInspector = $derived(workspaceStore.inspectorMode === 'machine');
+
+	onMount(() => {
+		if (workspaceMode.isHosted) {
+			void billingStore.refresh({ maxAge: 30_000 }).catch(() => {});
+		}
+	});
+
+	const trialBanner = $derived.by(() => {
+		if (!workspaceMode.isHosted) return null;
+		if (billingStore.info?.subscription || billingStore.me?.billing?.plan) return null;
+		const pass = billingStore.info?.pass ?? billingStore.me?.billing?.pass;
+		if (!pass || pass.kind !== 'cloud_trial') return null;
+		const endMs = new Date(pass.ends_at).getTime();
+		const day = new Date(pass.ends_at).toLocaleDateString('en-GB', {
+			day: 'numeric',
+			month: 'long',
+			timeZone: 'UTC'
+		});
+		const remMs = endMs - Date.now();
+		if (!pass.active || remMs <= 0) {
+			return {
+				tone: 'ended' as const,
+				text: `Your Solo free trial ended on ${day}. Snapshots stay 30 days.`,
+				action: 'Choose a plan'
+			};
+		}
+		if (remMs <= 48 * 3_600_000) {
+			const hours = Math.max(1, Math.floor(remMs / 3_600_000));
+			return {
+				tone: 'warn' as const,
+				text: `Solo free trial ends on ${day} (${hours}h left). Choose Solo to keep running.`,
+				action: 'Billing'
+			};
+		}
+		return null;
+	});
 
 	let mobileView = $derived<'inbox' | 'chat' | 'preview' | 'project'>(
 		workspaceStore.mobileTab === 'inbox'
@@ -134,6 +173,17 @@
 		>
 			{#if !(isMobile && workspaceStore.mobileFileOpen)}
 				<TopHeader compact={isMobile} />
+				{#if trialBanner}
+					<div
+						class="ws-trial-strip"
+						class:is-ended={trialBanner.tone === 'ended'}
+						role="status"
+						data-testid="ws-trial-banner"
+					>
+						<span class="ws-trial-strip-text">{trialBanner.text}</span>
+						<a href={resolve('/billing')} class="ws-trial-strip-link">{trialBanner.action}</a>
+					</div>
+				{/if}
 			{/if}
 
 			{#if isMobile}
@@ -290,6 +340,36 @@
 
 	.ws-main-col.is-hidden {
 		display: none;
+	}
+
+	.ws-trial-strip {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 7px 14px;
+		font-size: 12.5px;
+		line-height: 1.35;
+		color: var(--ws-status-approval);
+		background: var(--ws-status-approval-wash);
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-trial-strip.is-ended {
+		color: var(--hk-err);
+		background: var(--ws-surface);
+	}
+
+	.ws-trial-strip-text {
+		min-width: 0;
+	}
+
+	.ws-trial-strip-link {
+		flex: none;
+		font-weight: 500;
+		color: inherit;
+		text-decoration: underline;
+		text-underline-offset: 2px;
 	}
 
 	.ws-canvas-slot {

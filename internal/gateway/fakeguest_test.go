@@ -191,6 +191,28 @@ func (g *fakeGuest) handle(c net.Conn) {
 			}
 			go ssh.DiscardRequests(creqs)
 			go pipeConn(ch, target)
+		case "direct-streamlocal@openssh.com":
+			var d struct {
+				SocketPath string
+				Reserved0  string
+				Reserved1  uint32
+			}
+			if err := ssh.Unmarshal(nc.ExtraData(), &d); err != nil {
+				_ = nc.Reject(ssh.ConnectionFailed, "bad direct-streamlocal payload")
+				continue
+			}
+			target, err := net.Dial("unix", d.SocketPath)
+			if err != nil {
+				_ = nc.Reject(ssh.ConnectionFailed, "connect failed: "+err.Error())
+				continue
+			}
+			ch, creqs, err := nc.Accept()
+			if err != nil {
+				_ = target.Close()
+				continue
+			}
+			go ssh.DiscardRequests(creqs)
+			go pipeConn(ch, target)
 		default:
 			_ = nc.Reject(ssh.UnknownChannelType, "unknown channel type")
 		}
@@ -201,7 +223,13 @@ func pipeConn(ch ssh.Channel, c net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); _, _ = io.Copy(ch, c); _ = ch.CloseWrite() }()
-	go func() { defer wg.Done(); _, _ = io.Copy(c, ch); _ = c.(*net.TCPConn).CloseWrite() }()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(c, ch)
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
 	wg.Wait()
 	_ = ch.Close()
 	_ = c.Close()
@@ -502,6 +530,19 @@ func (g *fakeGuest) exec(sconn *ssh.ServerConn, ch ssh.Channel, command string, 
 			return 1
 		}
 		_, _ = fmt.Fprintf(ch, "keys=%d\n", len(keys))
+		return 0
+	case "guest-open-channel":
+		// Attempts to open an arbitrary channel type from the guest to the
+		// client so tests can assert gateway rejection of disallowed guest
+		// channels (forwarded-streamlocal@openssh.com, auth-agent@openssh.com).
+		och, oreqs, err := sconn.OpenChannel(rest, nil)
+		if err != nil {
+			_, _ = fmt.Fprintf(ch.Stderr(), "rejected: %v\n", err)
+			return 1
+		}
+		go ssh.DiscardRequests(oreqs)
+		_ = och.Close()
+		_, _ = fmt.Fprintf(ch, "accepted\n")
 		return 0
 	}
 	_, _ = fmt.Fprintf(ch.Stderr(), "unknown command %q\n", command)

@@ -63,6 +63,56 @@ func workspaceProjectStreamCookie(id uuid.UUID) string {
 	return workspaceStreamCookiePrefix + strings.ReplaceAll(id.String(), "-", "")
 }
 
+// touchWorkspaceActive records interactive Workspace activity on the project
+// at most once per minute so the unattended cloud trial CPU guard knows a
+// human is present without writing on every request or blocking idle resting
+// (DECISIONS I-2362).
+func (s *Server) touchWorkspaceActive(ctx context.Context, p *store.Project) {
+	if s.d.Pool == nil || p == nil {
+		return
+	}
+	now := s.now().UTC()
+	if p.WorkspaceActiveAt != nil && now.Sub(*p.WorkspaceActiveAt) < time.Minute {
+		return
+	}
+	if _, err := s.d.Pool.Exec(ctx, "update projects set workspace_active_at = $2 where id = $1", p.ID, now); err == nil {
+		t := now
+		p.WorkspaceActiveAt = &t
+	}
+}
+
+// startWorkspaceHeartbeat refreshes workspace_active_at every 10 minutes while
+// an authenticated SSE or PTY stream to a live guest remains open, so attended
+// Workspace viewers watching long builds are never falsely frozen by
+// CheckTrialCPU (DECISIONS I-2362).
+func (s *Server) startWorkspaceHeartbeat(ctx context.Context, projectID uuid.UUID) func() {
+	if s.d.Pool == nil {
+		return func() {}
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(10 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				_, _ = s.d.Pool.Exec(hbCtx, "update projects set workspace_active_at = $2 where id = $1", projectID, s.now().UTC())
+			}
+		}
+	}()
+	return cancel
+}
+
+func isWorkspaceMutatingMethod(m string) bool {
+	switch m {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
 // proxyWorkspace handles GET|POST|PUT|PATCH|DELETE /v1/projects/{id}/workspace/{path...}.
 func (s *Server) proxyWorkspace(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
@@ -127,6 +177,12 @@ func (s *Server) proxyWorkspace(w http.ResponseWriter, r *http.Request) error {
 		},
 		ModifyResponse: func(res *http.Response) error {
 			stripWorkspaceResponseHeaders(res.Header)
+			// Only count verified, non-error mutating Workspace actions as
+			// interactive presence so GET polling or 404 pings cannot spoof
+			// workspace_active_at to evade CheckTrialCPU (DECISIONS I-2362).
+			if cleanPath != "health" && isWorkspaceMutatingMethod(r.Method) && res.StatusCode >= 200 && res.StatusCode < 400 {
+				s.touchWorkspaceActive(ctx, p)
+			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -230,6 +286,8 @@ func (s *Server) workspaceStreamEvents(w http.ResponseWriter, r *http.Request) e
 	}
 	streamCtx, cancelStream := context.WithTimeout(r.Context(), workspaceSSESessionCap)
 	defer cancelStream()
+	stopHeartbeat := func() {}
+	defer func() { stopHeartbeat() }()
 
 	conn, err := s.d.WorkspaceRelay.DialWorkspace(streamCtx, p.ID.String(), p.Slug+"."+u.Handle, p.GuestIP.String())
 	if err != nil {
@@ -284,6 +342,8 @@ func (s *Server) workspaceStreamEvents(w http.ResponseWriter, r *http.Request) e
 			res.Header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 			res.Header.Set("Cache-Control", "no-cache")
 			res.Header.Set("X-Accel-Buffering", "no")
+			s.touchWorkspaceActive(streamCtx, p)
+			stopHeartbeat = s.startWorkspaceHeartbeat(streamCtx, p.ID)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -367,6 +427,9 @@ func (s *Server) workspaceStreamPTY(w http.ResponseWriter, r *http.Request) erro
 	}
 	proto := sanitizeWorkspaceHeaderValue(resp.Header.Get("Sec-WebSocket-Protocol"))
 	_ = guestConn.SetDeadline(time.Time{})
+	s.touchWorkspaceActive(ctx, p)
+	stopPTYHeartbeat := s.startWorkspaceHeartbeat(ctx, p.ID)
+	defer stopPTYHeartbeat()
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {

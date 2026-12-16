@@ -66,8 +66,19 @@ const (
 	// IdleReuse is how long a project's SSH connection is kept for the
 	// next delivery.
 	IdleReuse = 30 * time.Second
-	// WakeBudget is how long a delivery waits for a frozen machine.
-	WakeBudget = 8 * time.Second
+	// WakeBudget is how long a synchronous app-route delivery waits for a
+	// resting or frozen machine to wake, bounded by the sender's request
+	// context (DECISIONS I-2352).
+	WakeBudget = 25 * time.Second
+	// HeldWakeBudget bounds a background wake for a held trigger delivery
+	// so a slow thaw is never clamped to the synchronous app-route budget
+	// (DECISIONS I-2352). Matches resting.WakeTimeout.
+	HeldWakeBudget = 120 * time.Second
+	// TriggerWakeRaceDefault is how long a trigger delivery waits inline
+	// for a resting machine to wake (covering fast pauses and immediate
+	// plan_limit refusals) before answering 202 and holding the delivery
+	// for the thaw to finish in the background (DECISIONS I-2352).
+	TriggerWakeRaceDefault = 2 * time.Second
 )
 
 // Route is one row of the edge's table. It carries the token's hash,

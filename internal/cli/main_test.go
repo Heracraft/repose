@@ -32,6 +32,12 @@ func TestMain(m *testing.M) {
 	}
 	_ = os.Setenv("HOME", home)
 	_ = os.Setenv("XDG_CONFIG_HOME", home+"/.config")
+	_ = os.Setenv("XDG_CACHE_HOME", home+"/.cache")
+	// A test run inside a repose guest inherits REPOSE=1 and REPOSE_PROJECT
+	// from the guest shell; unset both so tests default to a clean laptop
+	// environment and guest-mode tests set them explicitly (DECISIONS I-2583).
+	_ = os.Unsetenv(envInGuest)
+	_ = os.Unsetenv(envProject)
 	// A developer who moved their Claude config would otherwise have the
 	// carry tests read it instead of the test home's ~/.claude.
 	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")

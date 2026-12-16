@@ -201,7 +201,7 @@ var UnparkDiscardedReasons = []string{"incomplete", "too_old", "changed", "no_ke
 // and `answer` are most of the wakes there are: without them the label
 // would read `other` for nearly every wake.
 // docs/workstreams/10-observability.md §5 carries the same list.
-var PauseReasons = []string{"idle", "keep_awake", "connect", "op", "answer", "operator", "timer", "command", "other"}
+var PauseReasons = []string{"idle", "keep_awake", "connect", "op", "answer", "operator", "timer", "command", "abuse_cpu", "other"}
 
 // PauseResults is the `result` enum of repose_host_guest_pause_total:
 // `paused`, `refused` (a why_not the api reads, not a failure) and

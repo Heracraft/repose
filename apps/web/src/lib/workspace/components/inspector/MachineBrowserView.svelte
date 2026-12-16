@@ -5,6 +5,7 @@
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import CopyButton from '$lib/hk/CopyButton.svelte';
 	import * as api from '$lib/workspace/api';
+	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons from '../shell/Icons.svelte';
 
@@ -22,6 +23,9 @@
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
 	const isMobile = $derived(mobileQuery.current);
+	const canPopOutBrowser = $derived(
+		workspaceHost.capabilities.browserPopout && !workspaceHost.getPopoutTarget()
+	);
 
 	const machine = $derived(workspaceStore.activeMachineSlug);
 	const activeMachine = $derived(workspaceStore.activeMachine);
@@ -84,8 +88,7 @@
 		if (
 			activeMachine &&
 			activeMachine.slug === targetMachine &&
-			!activeMachine.is_local &&
-			workspaceStore.health?.mode === 'local'
+			!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
 		) {
 			bridgeActive = false;
 			browserAvailable = false;
@@ -519,6 +522,18 @@
 						<path d="M13.2 2.8v2.7h-2.7" />
 					</svg>
 				</button>
+
+				{#if canPopOutBrowser && machine}
+					<button
+						type="button"
+						class="ws-bicon ws-interactive"
+						title="Pop out browser window"
+						aria-label="Pop out browser window"
+						onclick={() => void workspaceHost.popOutBrowser(machine)}
+					>
+						<Icons name="external" size={14} />
+					</button>
+				{/if}
 
 				{#if !isMobile}
 					<button

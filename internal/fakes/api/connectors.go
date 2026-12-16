@@ -96,7 +96,14 @@ type connectorState struct {
 	notHere  map[string]bool // project id -> its host has no connector forward (an owned Mac)
 	// tokensLive are the minted token names a connector's provider would
 	// not revoke (its parent deleted there), by connector id.
-	tokensLive map[string][]string
+	tokensLive  map[string][]string
+	setupTokens map[string]*fakeSetupToken
+}
+
+type fakeSetupToken struct {
+	connectorID string
+	purpose     string
+	used        bool
 }
 
 // SetConnectorTokensLive makes the account's connector name hold minted
@@ -128,7 +135,10 @@ func (f *Fake) SetNotOnThisHost(projectID string, on bool) {
 
 func (f *Fake) cstate() *connectorState {
 	if f.conns == nil {
-		f.conns = &connectorState{byUser: map[string][]*FakeConnector{}, disabled: map[string]bool{}, checkOK: map[string]bool{}}
+		f.conns = &connectorState{byUser: map[string][]*FakeConnector{}, disabled: map[string]bool{}, checkOK: map[string]bool{}, setupTokens: map[string]*fakeSetupToken{}}
+	}
+	if f.conns.setupTokens == nil {
+		f.conns.setupTokens = map[string]*fakeSetupToken{}
 	}
 	return f.conns
 }
@@ -196,6 +206,7 @@ func init() {
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
 	statusOf["connector_tokens_live"] = http.StatusConflict
+	statusOf["already_configured"] = http.StatusConflict
 }
 
 func (f *Fake) registerConnectors() {
@@ -217,6 +228,9 @@ func (f *Fake) registerConnectors() {
 	f.handle("GET /v1/connectors/github/install-url", f.githubInstallURL)
 	f.handle("POST /v1/connectors/github/setup", f.githubSetup)
 	f.handle("GET /v1/connectors/github/repos", f.githubRepos)
+	f.handle("GET /v1/public/azure-template/{token}", f.publicAzureTemplate)
+	f.handle("GET /v1/public/azure-template/{token}/ui", f.publicAzureTemplateUI)
+	f.handle("POST /v1/public/azure-setup/{token}", f.publicAzureCallback)
 }
 
 type fakeKind struct {
@@ -748,7 +762,7 @@ func (f *Fake) getConnectorSetup(w http.ResponseWriter, r *http.Request) *apiErr
 	}
 	aud := c.Inputs["audience"]
 	if d.Kind != cn.KindAWS {
-		writeJSON(w, http.StatusOK, federatedSetup(c, d))
+		writeJSON(w, http.StatusOK, f.federatedSetup(r, c, d))
 		return nil
 	}
 	scopes, tpl := cn.AWSSetup("https://id.repose.run", aud, c.ID, c.Name)

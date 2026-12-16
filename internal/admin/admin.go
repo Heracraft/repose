@@ -70,6 +70,7 @@ const Usage = `repose-admin <command> [args]
   secrets   rewrap
   billing   show HANDLE | rollup [--hour 2026-09-17T14] | explain PROJECT 2026-09-17T14 | suspend HANDLE | unsuspend HANDLE
             overage-now HANDLE (send this period's egress line to Polar now)
+            sync-prices (backfill subscriptions.price_cents and billing_interval from Polar for live rows where price_cents is null)
             polar-bootstrap [--webhook-url URL] [--no-webhook] [--production]  (POLAR_ACCESS_TOKEN and POLAR_ENVIRONMENT in the environment)
   passes    create [--plan solo|plus|pro] [--days 14] [--uses 1] [--expires 30d] [--code CODE] [--note TEXT]
             list [--all] | active [--all] | show CODE | revoke CODE

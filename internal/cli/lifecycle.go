@@ -59,9 +59,12 @@ func StartCmd(ctx context.Context, e *Env, projectArg string) error {
 		_, _ = fmt.Fprintf(e.Out, "%s is %s\n", project.Slug, l)
 		return nil
 	}
-	if project.State == "running" && !guestdDead(project) && !project.HostUnreachable {
+	if project.State == "running" && !guestdDead(project) && !project.HostUnreachable && !frozenTier(project) {
 		_, _ = fmt.Fprintf(e.Out, "%s is already running.\n", project.Slug)
 		return nil
+	}
+	if err := refuseSelfTarget(e, []*Project{project}, "restart"); err != nil {
+		return err
 	}
 	// The time is the command's own: with --json there is no progress
 	// line, so its clock read 0.0s (review-cli, 2026-11-27).
@@ -83,6 +86,39 @@ func StartCmd(ctx context.Context, e *Env, projectArg string) error {
 		// Started smaller than it would be on its own (I-1680).
 		_, _ = fmt.Fprintf(e.Out, "It %s\n", l)
 	}
+	return nil
+}
+
+// FreezeCmd implements `repose freeze [PROJECT]` (DECISIONS I-2581):
+// saves a running machine's memory to encrypted disk so its plan and
+// host RAM are freed without killing tmux, dev servers, or open files.
+func FreezeCmd(ctx context.Context, e *Env, projectArg string) error {
+	project, err := requireProject(ctx, e, projectArg)
+	if err != nil {
+		return err
+	}
+	if err := refuseSelfTarget(e, []*Project{project}, "freeze"); err != nil {
+		return err
+	}
+	if frozenTier(project) {
+		_, _ = fmt.Fprintf(e.Out, "%s is already frozen.\n", project.Slug)
+		return nil
+	}
+	started := time.Now()
+	pr := e.newProgress()
+	defer pr.Fail()
+	pr.Phase("Freezing "+project.Slug, "Frozen "+project.Slug)
+	res, err := e.Client.FreezeProject(ctx, project.ID)
+	if err != nil {
+		pr.Fail()
+		return err
+	}
+	pr.Fail()
+	if res.AlreadyFrozen {
+		_, _ = fmt.Fprintf(e.Out, "%s is already frozen.\n", project.Slug)
+		return nil
+	}
+	_, _ = fmt.Fprintf(e.Out, "Frozen %s in %s.\n", project.Slug, fmtElapsed(time.Since(started)))
 	return nil
 }
 
@@ -143,6 +179,9 @@ type RestartOptions struct {
 func RestartCmd(ctx context.Context, e *Env, o RestartOptions) error {
 	project, err := requireProject(ctx, e, o.Project)
 	if err != nil {
+		return err
+	}
+	if err := refuseSelfTarget(e, []*Project{project}, "restart"); err != nil {
 		return err
 	}
 	if l := parkedLine(project); l != "" {
@@ -222,8 +261,12 @@ func StopProjectsCmd(ctx context.Context, e *Env, o StopOptions) error {
 	var err error
 	resolved := timeSpan("stop: resolve")
 	if o.Idle {
-		projects, err = idleProjects(ctx, e)
+		var skippedSelf string
+		projects, skippedSelf, err = idleProjects(ctx, e)
 		if err == nil && len(projects) == 0 {
+			if skippedSelf != "" {
+				_, _ = fmt.Fprintf(e.ErrOut, "Skipped %s because this command runs inside it.\n", skippedSelf)
+			}
 			_, _ = fmt.Fprintln(e.Out, "No machine is unused.")
 			return nil
 		}
@@ -232,6 +275,9 @@ func StopProjectsCmd(ctx context.Context, e *Env, o StopOptions) error {
 	}
 	resolved()
 	if err != nil {
+		return err
+	}
+	if err := refuseSelfTarget(e, projects, "stop"); err != nil {
 		return err
 	}
 	if o.Acted != nil {
@@ -671,19 +717,24 @@ func resolveProjects(ctx context.Context, e *Env, args []string) ([]*Project, er
 
 // idleProjects is every running project the api reports idle: running a
 // day with no SSH session and no agent working (DECISIONS I-262), the
-// projects `repose ls` prints the idle line for.
-func idleProjects(ctx context.Context, e *Env) ([]*Project, error) {
+// projects `repose ls` prints the idle line for. When run inside a guest,
+// that guest is skipped and its slug returned as skippedSelf (DECISIONS I-2583).
+func idleProjects(ctx context.Context, e *Env) (out []*Project, skippedSelf string, err error) {
 	all, err := e.Client.ListProjects(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	var out []*Project
+	selfID, selfSlug := e.selfGuestIdentity()
 	for i := range all {
 		if all[i].State == "running" && all[i].Idle != nil {
+			if isSelfGuest(selfID, selfSlug, &all[i]) {
+				skippedSelf = all[i].Slug
+				continue
+			}
 			out = append(out, &all[i])
 		}
 	}
-	return out, nil
+	return out, skippedSelf, nil
 }
 
 func slugsOf(projects []*Project) []string {
@@ -860,6 +911,9 @@ func DestroyProjectsCmd(ctx context.Context, e *Env, args []string, yes, wait bo
 	}
 	projects, err := resolveProjects(ctx, e, args)
 	if err != nil {
+		return err
+	}
+	if err := refuseSelfTarget(e, projects, "remove"); err != nil {
 		return err
 	}
 	if !yes {

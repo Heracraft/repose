@@ -96,6 +96,7 @@ func (g *Gate) thawRefusal(ctx context.Context, q store.Querier, u *store.User, 
 	url := g.cfg.BillingURL()
 	var plan Plan
 	isPass := false
+	isTrial := false
 	sub, err := LiveSubscription(ctx, q, u.ID)
 	if err != nil {
 		return nil, err
@@ -118,8 +119,9 @@ func (g *Gate) thawRefusal(ctx context.Context, q store.Querier, u *store.User, 
 			}
 			return nil, nil
 		}
-		plan = pass.PlanInfo()
+		plan = pass.EffectivePlan()
 		isPass = true
+		isTrial = pass.IsCloudTrial()
 	}
 	if !plan.SellsFleetMemory() {
 		if fleet, err := OnFleetHost(ctx, q, projectID); err != nil {
@@ -129,5 +131,5 @@ func (g *Gate) thawRefusal(ctx context.Context, q store.Querier, u *store.User, 
 		}
 		return nil, nil
 	}
-	return memoryRefusal(ctx, q, u.ID, plan, class, projectID, isPass, url)
+	return memoryRefusal(ctx, q, u.ID, plan, class, projectID, isPass, isTrial, url)
 }

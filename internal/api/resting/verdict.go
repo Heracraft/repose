@@ -100,12 +100,14 @@ const agentWorkingSQL = `exists (select 1 from jsonb_array_elements(coalesce(age
 // quietSQL's last term reads meter_samples' own `resting` column
 // unqualified, and a cand column of that name would make it ambiguous.
 const verdictSQL = `with cand as (
-	select p.id, p.host_id, p.keep_awake,
+	select p.id, p.host_id,
+	       (p.keep_awake and not ` + cloudTrialFleetSQL + `) as keep_awake,
+	       ` + cloudTrialFleetSQL + ` as cloud_trial,
 	       p.resting_since is not null as already_resting,
 	       coalesce($3 = any(h.features), false) as pauses,
 	       p.host_unreachable,
 	       coalesce(h.state = 'ready', false) as host_ready,
-	       coalesce(p.started_at <= $2, false) as up_for,
+	       coalesce(p.started_at <= case when ` + cloudTrialFleetSQL + ` then $9::timestamptz else $2::timestamptz end, false) as up_for,
 	       (select count(*) from ops o where o.project_id = p.id and o.state in ('pending','running')) as ops_open,
 	       (select count(*) from gateway_sessions gs where gs.project_id = p.id and gs.opened_at > $4) as sessions_open,
 	       (select count(*) from questions q where q.project_id = p.id and q.state = 'pending'
@@ -120,7 +122,7 @@ const verdictSQL = `with cand as (
 	       row_number() over (partition by c.id order by m.ts desc) as rn
 	  from cand c join meter_samples m on m.project_id = c.id and m.ts >= $7 and m.ts <= $1
 )
-select c.id, c.host_id, c.keep_awake, c.already_resting, c.pauses, c.host_unreachable, c.host_ready, c.up_for,
+select c.id, c.host_id, c.keep_awake, c.cloud_trial, c.already_resting, c.pauses, c.host_unreachable, c.host_ready, c.up_for,
        c.ops_open, c.sessions_open, c.questions_open,
        count(l.ts)                             as samples_seen,
        max(l.ts)                               as sample_ts,
@@ -131,8 +133,8 @@ select c.id, c.host_id, c.keep_awake, c.already_resting, c.pauses, c.host_unreac
        count(*) filter (where not l.guestd_ok) as guestd_down,
        coalesce(max(l.cpu_ns), 0)              as cpu_ns_max,
        coalesce(max(l.net), 0)                 as net_bytes_max
-  from cand c left join last l on l.id = c.id and l.rn <= $8::bigint
- group by c.id, c.host_id, c.keep_awake, c.already_resting, c.pauses, c.host_unreachable, c.host_ready,
+  from cand c left join last l on l.id = c.id and l.rn <= case when c.cloud_trial then $10::bigint else $8::bigint end
+ group by c.id, c.host_id, c.keep_awake, c.cloud_trial, c.already_resting, c.pauses, c.host_unreachable, c.host_ready,
           c.up_for, c.ops_open, c.sessions_open, c.questions_open`
 
 // Verdict is one running machine at one tick: every term of the rule as
@@ -166,16 +168,16 @@ type Verdict struct {
 	// row does not keep: `resting`, `host_unreachable`, `host_not_ready`
 	// and `too_young` as blocked_by say all of them, and the project and
 	// host rows are where the state itself lives.
-	alreadyResting, hostUnreachable, hostReady, upFor bool
-	oldestTS                                          *time.Time
+	alreadyResting, hostUnreachable, hostReady, upFor, cloudTrial bool
+	oldestTS                                                      *time.Time
 }
 
-// decide names the one condition that kept the machine awake, in the
+// decideWith names the one condition that kept the machine awake, in the
 // order the terms are written in the migration: what the user asked for
 // first (a switch, an op, a question, a session), then what the machine
 // was doing. Several can be true at once; the counts on the row say what
 // else was.
-func (v *Verdict) decide(now time.Time, whyNot string) {
+func (v *Verdict) decideWith(now time.Time, whyNot string, needSamples int, win time.Duration) {
 	v.WhyNot = whyNot
 	switch {
 	case v.alreadyResting:
@@ -202,8 +204,8 @@ func (v *Verdict) decide(now time.Time, whyNot string) {
 	case !v.upFor:
 		v.BlockedBy = BlockedTooYoung
 		return
-	case v.SamplesSeen < Samples,
-		v.oldestTS == nil || v.oldestTS.Before(now.Add(-Window)),
+	case v.SamplesSeen < needSamples,
+		v.oldestTS == nil || v.oldestTS.Before(now.Add(-win)),
 		v.SampleTS == nil || v.SampleTS.Before(now.Add(-idle.Fresh)):
 		// The sampler, not the machine: too few samples, or evidence
 		// older than the rule will read. Every way this is wrong delays
@@ -225,7 +227,7 @@ func (v *Verdict) decide(now time.Time, whyNot string) {
 	case v.NetBytesMax >= NetBytesPerSample:
 		v.BlockedBy = BlockedNet
 		return
-	case v.SamplesQuiet < Samples:
+	case v.SamplesQuiet < needSamples:
 		v.BlockedBy = BlockedNotQuiet
 		return
 	}
@@ -243,10 +245,14 @@ func (v *Verdict) decide(now time.Time, whyNot string) {
 
 // Verdicts reads the rule term by term for every running machine.
 func (s *Service) Verdicts(ctx context.Context, now time.Time) ([]Verdict, error) {
+	trialSamples := s.trialPauseSamples()
+	trialUpFor := time.Duration(trialSamples) * time.Minute
+	trialWindow := time.Duration(trialSamples+4) * time.Minute
+	lookback := max(2*Window, 2*trialWindow)
 	rows, err := s.pool.Query(ctx, verdictSQL,
 		now, now.Add(-UpFor), Feature, now.Add(-SessionWindow),
 		int64(CPUNsPerSample), int64(NetBytesPerSample),
-		now.Add(-2*Window), Samples)
+		now.Add(-lookback), Samples, now.Add(-trialUpFor), trialSamples)
 	if err != nil {
 		return nil, fmt.Errorf("read the rest rule term by term: %w", err)
 	}
@@ -254,14 +260,18 @@ func (s *Service) Verdicts(ctx context.Context, now time.Time) ([]Verdict, error
 	var out []Verdict
 	for rows.Next() {
 		v := Verdict{TS: now.UTC().Truncate(VerdictEvery)}
-		if err := rows.Scan(&v.ProjectID, &v.HostID, &v.KeepAwake, &v.alreadyResting, &v.HostPauses,
+		if err := rows.Scan(&v.ProjectID, &v.HostID, &v.KeepAwake, &v.cloudTrial, &v.alreadyResting, &v.HostPauses,
 			&v.hostUnreachable, &v.hostReady, &v.upFor,
 			&v.OpsOpen, &v.SessionsOpen, &v.QuestionsOpen,
 			&v.SamplesSeen, &v.SampleTS, &v.oldestTS, &v.SamplesQuiet,
 			&v.AttachedMax, &v.AgentsWorking, &v.GuestdDown, &v.CPUNsMax, &v.NetBytesMax); err != nil {
 			return nil, err
 		}
-		v.decide(now, s.whyNot(v.ProjectID, now))
+		need, win := Samples, Window
+		if v.cloudTrial {
+			need, win = trialSamples, trialWindow
+		}
+		v.decideWith(now, s.whyNot(v.ProjectID, now), need, win)
 		out = append(out, v)
 	}
 	return out, rows.Err()

@@ -25,8 +25,8 @@ var commandGroups = []struct {
 }{
 	{"work", "Work on a machine:", []string{"run", "attach", "sync", "sessions", "exec", "ssh", "code", "cp", "paste", "open", "browser"}},
 	{"agents", "Follow the agents:", []string{"ps", "events", "questions", "reply", "say", "relay", "mcp", "triggers"}},
-	{"projects", "Manage projects:", []string{"ls", "status", "start", "stop", "restart", "resize", "keep", "rm", "restore", "snapshots", "logs"}},
-	{"setup", "Set up:", []string{"login", "logout", "config", "secrets", "connectors", "webhooks", "tokens", "github", "host", "notify"}},
+	{"projects", "Manage projects:", []string{"ls", "status", "start", "freeze", "stop", "restart", "resize", "keep", "rm", "restore", "snapshots", "logs"}},
+	{"setup", "Set up:", []string{"login", "logout", "account", "config", "secrets", "connectors", "webhooks", "tokens", "github", "host", "notify"}},
 }
 
 func init() {

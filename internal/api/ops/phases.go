@@ -56,6 +56,10 @@ const (
 	// (DECISIONS I-1860), to a running machine only, and wakes nothing: a
 	// resting machine gets the set at its next push after the wake.
 	PhaseUpdateConnectors = "update_connectors"
+	// PhaseFreezeGuest pauses (if awake) and saves a running machine's
+	// memory to encrypted disk so its RAM is freed immediately
+	// (DECISIONS I-2581).
+	PhaseFreezeGuest = "freeze_guest"
 )
 
 // Op kinds.
@@ -81,6 +85,9 @@ const (
 	// `repose start` asks for a start, and the process that holds the
 	// stream sends it.
 	KindWake = "wake"
+	// KindFreeze freezes a running machine on demand (DECISIONS I-2581),
+	// standalone or before a freeze-on-swap start/wake.
+	KindFreeze = "freeze"
 	// KindAgent starts an agent on a running machine (DECISIONS I-1702):
 	// the dashboard's Start agent, POST /projects/{id}/agents.
 	KindAgent = "agent"
@@ -122,6 +129,14 @@ func PlanStart(pendingRevision bool) []string {
 // endsTheGuest), because hostd escalates past a guest that cannot
 // answer.
 func PlanStop() []string { return []string{PhaseWake, PhaseStopGuest} }
+
+// PlanStopFrozen stops a frozen machine without waking/thawing it first:
+// hostd snapshots the already-synced volume and discards the rest save
+// (14-day frozen retention, DECISIONS I-2582).
+func PlanStopFrozen() []string { return []string{PhaseStopGuest} }
+
+// PlanFreeze freezes a running machine on demand (DECISIONS I-2581).
+func PlanFreeze() []string { return []string{PhaseFreezeGuest} }
 
 // endsTheGuest reports whether this op's whole purpose is to take the
 // guest down, which is what makes a failed PhaseWake survivable: every
@@ -613,6 +628,30 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 			reason = r
 		}
 		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_WakeGuest{WakeGuest: &hostdv1.WakeGuest{GuestId: p.GuestID.String(), Reason: reason}}}, *p.HostID, false, nil
+	case PhaseFreezeGuest:
+		if p.GuestID == nil || p.HostID == nil || p.State != "running" {
+			return nil, uuid.Nil, false, &opError{code: "freeze_refused", msg: "not_running"}
+		}
+		if gone, err := e.hostGone(ctx, *p.HostID); err != nil {
+			return nil, uuid.Nil, false, err
+		} else if gone {
+			return nil, uuid.Nil, false, &opError{code: "host_unreachable", msg: "host is gone"}
+		}
+		freezes, err := e.hostFreezes(ctx, *p.HostID)
+		if err != nil {
+			return nil, uuid.Nil, false, err
+		}
+		if !freezes {
+			return nil, uuid.Nil, false, &opError{code: "freeze_refused", msg: "no_key"}
+		}
+		if !e.send.Connected(*p.HostID) {
+			return nil, uuid.Nil, false, &opError{code: "host_unreachable", msg: "host is not connected"}
+		}
+		reason := "freeze"
+		if r, ok := op.Params["reason"].(string); ok && r != "" {
+			reason = r
+		}
+		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_FreezeGuest{FreezeGuest: &hostdv1.FreezeGuest{GuestId: p.GuestID.String(), Reason: reason}}}, *p.HostID, false, nil
 	case PhaseBuild:
 		return e.buildBuild(ctx, op, p)
 	case PhaseCreateGuest:
@@ -643,7 +682,8 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 		if err := e.setState(ctx, p, state); err != nil {
 			return nil, uuid.Nil, false, err
 		}
-		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_StopGuest{StopGuest: &hostdv1.StopGuest{GuestId: p.GuestID.String(), SnapshotFirst: snap, TimeoutS: 60}}}, *p.HostID, false, nil
+		discardSave, _ := op.Params["discard_rest_save"].(bool)
+		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_StopGuest{StopGuest: &hostdv1.StopGuest{GuestId: p.GuestID.String(), SnapshotFirst: snap, TimeoutS: 60, DiscardRestSave: discardSave}}}, *p.HostID, false, nil
 	case PhaseSnapshot:
 		if p.GuestID == nil || p.HostID == nil {
 			return nil, uuid.Nil, true, nil
@@ -1709,6 +1749,33 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 			return e.setResult(ctx, op, map[string]any{"was_resting": res.GetWake().GetWasResting(), "wake_ms": res.GetWake().GetWakeMs(), "waits_for": res.GetWake().GetWaitsFor()})
 		}
 		return nil
+	case PhaseFreezeGuest:
+		fr := res.GetFreeze()
+		if fr == nil || !fr.GetFrozen() {
+			why := fr.GetWhyNot()
+			if why == "" {
+				why = "failed"
+			}
+			return &resultRefusal{code: "freeze_refused", msg: why}
+		}
+		// Synchronously mark the project frozen in Postgres BEFORE the op
+		// finishes, so a swap caller taking LockPlanMemory right after
+		// Engine.Freeze returns immediately sees the freed memory without
+		// racing hostd's asynchronous GuestResting event (DECISIONS I-2581).
+		at := e.now().UTC()
+		if fr.GetAt() > 0 {
+			if t := time.Unix(fr.GetAt(), 0).UTC(); !t.IsZero() && t.Before(at) {
+				at = t
+			}
+		}
+		if _, err := e.pool.Exec(ctx, `update projects
+			set resting_since = coalesce(resting_since, $2),
+			    resting_tier = 'frozen',
+			    resting_tier_at = greatest(coalesce(resting_tier_at, $2), coalesce(resting_since, $2), now())
+			where id = $1 and state = 'running'`, p.ID, at); err != nil {
+			return err
+		}
+		return e.setResult(ctx, op, map[string]any{"frozen": true, "already_frozen": fr.GetAlreadyFrozen(), "at": at.Unix()})
 	case PhaseStartAgent:
 		a := res.GetStartAgent()
 		return e.setResult(ctx, op, map[string]any{"agent": startAgentCommand(op, p).Agent, "window": a.GetWindow(), "existed": a.GetExisted()})
@@ -1886,10 +1953,10 @@ func (e *Engine) onFail(ctx context.Context, op *store.Op, code, msg string, lin
 			_, _ = e.pool.Exec(ctx, "update projects set host_id = null where id = $1", p.ID) // free the placement
 		}
 		_, _ = e.pool.Exec(ctx, "update projects set state = 'error', last_error = $2 where id = $1 and state <> 'destroyed'", p.ID, code+": "+short)
-	case op.Kind == KindWake:
+	case op.Kind == KindWake, op.Kind == KindFreeze:
 		// The route that asked is still waiting and tells the user; the
 		// machine is as it was, so there is nothing to record on it
-		// (I-1642).
+		// (I-1642, I-2581).
 	case op.Kind == KindSnapshot:
 		_, _ = e.pool.Exec(ctx, "update projects set last_error = $2 where id = $1", p.ID, code+": "+short)
 		e.notifyPlatform(ctx, p.ID, "snapshot_failed", "snapshot failed: "+short)

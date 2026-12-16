@@ -43,7 +43,9 @@ func newFakePolar(t *testing.T) *fakePolar {
 	t.Cleanup(f.srv.Close)
 	f.cfg = billing.Config{AccessToken: "polar_oat_route_test", Env: billing.EnvSandbox, WebhookSecret: f.secret,
 		ProductSolo: "prod_solo_test", ProductPlus: "prod_plus_test", ProductPro: "prod_pro_test",
-		DashboardURL: "https://repose.run", BaseURL: f.srv.URL, Enforce: true}
+		ProductSoloAnnual: "prod_solo_annual_test", ProductPlusAnnual: "prod_plus_annual_test", ProductProAnnual: "prod_pro_annual_test",
+		ProductLegacy: map[string]string{"prod_solo_legacy_49": "solo"},
+		DashboardURL:  "https://repose.run", BaseURL: f.srv.URL, Enforce: true}
 	return f
 }
 
@@ -168,6 +170,26 @@ func (f *fakePolar) handle(w http.ResponseWriter, r *http.Request) {
 					s["pending_update"] = map[string]any{"product_id": pid}
 				} else {
 					s["product_id"] = pid
+					if strings.Contains(pid, "_annual_") {
+						s["recurring_interval"] = "year"
+						s["current_period_end"] = "2027-10-01T00:00:00Z"
+					} else {
+						s["recurring_interval"] = "month"
+					}
+					switch pid {
+					case "prod_solo_test":
+						s["amount"] = 2900
+					case "prod_plus_test":
+						s["amount"] = 5500
+					case "prod_pro_test":
+						s["amount"] = 10900
+					case "prod_solo_annual_test":
+						s["amount"] = 27600
+					case "prod_plus_annual_test":
+						s["amount"] = 52800
+					case "prod_pro_annual_test":
+						s["amount"] = 104400
+					}
 				}
 			}
 			if c, ok := body["cancel_at_period_end"].(bool); ok {

@@ -279,16 +279,34 @@ func subscriptionStatus(polar string) string {
 // at its period's end. It names no end for the introductory discount
 // either; Polar counts its months from the first charged period (the
 // trial's end), which is what IntroUntil derives (DECISIONS I-604).
-func (w *Webhooks) subscriptionRow(ps *Subscription, userID uuid.UUID, status string, plan Plan) Sub {
+func (w *Webhooks) subscriptionRow(ps *Subscription, userID uuid.UUID, status string, plan Plan, cfgInterval string) Sub {
+	interval := ps.Interval()
+	if interval == "" {
+		interval = cfgInterval
+	}
+	if !ValidInterval(interval) {
+		interval = IntervalMonth
+	}
+	var priceCents *int64
+	if ps.Amount > 0 {
+		amt := ps.Amount
+		priceCents = &amt
+	}
 	row := Sub{ID: ps.ID, UserID: userID, CustomerID: ps.CustomerID, Plan: plan.ID, Status: status, Seats: plan.Seats,
+		PriceCents: priceCents, BillingInterval: interval,
 		PeriodStart: polarTime(ps.CurrentPeriodStart), PeriodEnd: polarTime(ps.CurrentPeriodEnd), TrialEnd: polarTime(ps.TrialEnd), CancelAt: ps.CancelAt(),
 		SourceModifiedAt: polarTime(ps.ModifiedAt)}
 	if IsLive(status) && row.CancelAt == nil {
 		row.NextBilledAt = row.PeriodEnd
 	}
 	if ps.PendingUpdate != nil {
-		if sp := w.cfg.PlanForProduct(ps.PendingUpdate.ProductID); sp != "" && sp != plan.ID {
+		sp, si := w.cfg.PlanAndIntervalForProduct(ps.PendingUpdate.ProductID)
+		if si == "" {
+			si = interval
+		}
+		if sp != "" && (sp != plan.ID || si != interval) {
 			row.ScheduledPlan = &sp
+			row.ScheduledInterval = &si
 		}
 	}
 	if w.cfg.DiscountIntro != "" && ps.DiscountID == w.cfg.DiscountIntro {
@@ -331,13 +349,13 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 	if err != nil {
 		return err
 	}
-	planID := w.cfg.PlanForProduct(ps.ProductID)
+	planID, cfgInterval := w.cfg.PlanAndIntervalForProduct(ps.ProductID)
 	if planID == "" {
 		return fmt.Errorf("%w: subscription %s has no repose plan product (product %q)", ErrForeign, ps.ID, ps.ProductID)
 	}
 	plan, _ := PlanByID(planID)
 	now := w.Now().UTC()
-	row := w.subscriptionRow(&ps, u.ID, status, plan)
+	row := w.subscriptionRow(&ps, u.ID, status, plan, cfgInterval)
 	var prev *Sub
 	stale := false
 	err = db.InTx(ctx, w.pool, func(tx db.Tx) error {
@@ -356,6 +374,15 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		prev, err = upsertSubscription(ctx, tx, row)
 		if err != nil {
 			return err
+		}
+		// Keep in-memory row aligned with the COALESCE rules in upsertSubscription
+		// so emails (payment_failed, subscriptionEvents) never quote list price
+		// when Polar omits amount on an unchanged plan+interval (DECISIONS I-2358).
+		if row.PriceCents == nil && prev != nil && prev.Plan == row.Plan && prev.BillingInterval == row.BillingInterval {
+			row.PriceCents = prev.PriceCents
+		}
+		if row.Intro && row.IntroUntil == nil && prev != nil && prev.Intro {
+			row.IntroUntil = prev.IntroUntil
 		}
 		if ps.CustomerID != "" {
 			if _, err := tx.Exec(ctx, "update users set billing_customer_id = $2 where id = $1 and billing_customer_id is null", u.ID, ps.CustomerID); err != nil {

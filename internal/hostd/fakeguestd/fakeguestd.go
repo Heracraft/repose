@@ -52,6 +52,12 @@ type Options struct {
 	Delay map[string]time.Duration
 	// Sample is the canned Sample reply; nil gives a small default.
 	Sample *guestdv1.SampleResult
+	// OnSample, when set, overrides Sample dynamically per call.
+	OnSample func() *guestdv1.SampleResult
+	// ClockStep, when true, makes Ping apply clock_unix_ns and return
+	// ClockSet=true (DECISIONS I-2353).
+	ClockStep   bool
+	OnClockStep func(unixNs int64)
 	// Version and BootID for Ping.
 	Version string
 	BootID  string
@@ -658,9 +664,17 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		if s.opts.Erofs && !s.opts.NoWorkspaceSwap {
 			feats = []string{workspaceupdate.FeatureWorkspaceSwap}
 		}
+		clockSet := false
+		if s.opts.ClockStep && r.Ping.GetClockUnixNs() > 0 {
+			clockSet = true
+			if s.opts.OnClockStep != nil {
+				s.opts.OnClockStep(r.Ping.GetClockUnixNs())
+			}
+		}
 		ok.Result = &guestdv1.Response_Ping{Ping: &guestdv1.PingResult{
 			Version: s.opts.Version, UptimeS: 1, BootId: s.opts.BootID,
 			Features: feats, WorkspaceVersion: wsVer, WorkspaceSha256: wsSHA,
+			ClockSet: clockSet,
 		}}
 	case *guestdv1.Request_Freeze:
 		if s.opts.OnFreeze != nil {
@@ -744,7 +758,13 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 			return fail("invalid_argument", "project_slug required")
 		}
 	case *guestdv1.Request_Sample:
-		sm := s.opts.Sample
+		var sm *guestdv1.SampleResult
+		if s.opts.OnSample != nil {
+			sm = s.opts.OnSample()
+		}
+		if sm == nil {
+			sm = s.opts.Sample
+		}
 		if sm == nil {
 			sm = &guestdv1.SampleResult{
 				Signals: &hostdv1.GuestSignals{SshSessions: 1, TmuxClients: 1, DockerContainers: 0, GuestdOk: true,

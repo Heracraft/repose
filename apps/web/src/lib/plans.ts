@@ -40,6 +40,8 @@ export interface PlanFigures {
 	name: string;
 	/** A month, after any introductory price. */
 	priceCents: number;
+	/** Annual price billed yearly (20% off monthly); undefined when monthly-only. */
+	annualPriceCents?: number;
 	trialDays: number;
 	/** Seats the plan holds on the fleet: 8 GB each (I-290). */
 	seats: number;
@@ -59,8 +61,7 @@ export interface PlanFigures {
 	hosts?: number;
 	/**
 	 * The introductory offer, for an account's first subscription (I-497).
-	 * `limit` is how many subscriptions may hold it at once (plans.go's
-	 * IntroLimit, Solo's first 30, I-672); the api's plans do not carry it.
+	 * `limit` is how many subscriptions may hold it at once; undefined when none.
 	 */
 	intro?: { priceCents: number; months: number; egressGB: number; limit?: number };
 }
@@ -73,42 +74,43 @@ export interface PlanFigures {
  */
 export const UNLIMITED_HOSTS = 2147483647;
 
-/** internal/billing/plans.go's Solo, Plus and Pro, in that order. Each
- *  includes any number of hosts of the user's own (I-1704). */
+/** internal/billing/plans.go's Solo, Plus and Pro, in that order (DECISIONS I-2359, I-2360).
+ *  Each includes any number of hosts of the user's own (I-1704). */
 export const PLANS: PlanFigures[] = [
 	{
 		id: 'solo',
 		name: 'Solo',
-		priceCents: 4900,
+		priceCents: 2900,
+		annualPriceCents: 27600,
 		trialDays: 7,
 		seats: 1,
 		memoryGB: 8,
 		diskGB: 100,
-		egressGB: 250,
-		hosts: UNLIMITED_HOSTS,
-		// The founding price, for the first 30 Solo subscribers (I-672).
-		intro: { priceCents: 3900, months: 12, egressGB: 250, limit: 30 }
+		egressGB: 1000,
+		hosts: UNLIMITED_HOSTS
 	},
 	{
 		id: 'plus',
 		name: 'Plus',
-		priceCents: 8900,
+		priceCents: 5500,
+		annualPriceCents: 52800,
 		trialDays: 7,
 		seats: 2,
 		memoryGB: 16,
 		diskGB: 250,
-		egressGB: 500,
+		egressGB: 2000,
 		hosts: UNLIMITED_HOSTS
 	},
 	{
 		id: 'pro',
 		name: 'Pro',
-		priceCents: 16900,
+		priceCents: 10900,
+		annualPriceCents: 104400,
 		trialDays: 7,
 		seats: 4,
 		memoryGB: 32,
 		diskGB: 500,
-		egressGB: 1000,
+		egressGB: 4000,
 		hosts: UNLIMITED_HOSTS
 	}
 ];
@@ -164,6 +166,9 @@ export function fromApi(p: ApiPlan): PlanFigures {
 		id: p.id,
 		name: p.name,
 		priceCents: p.price_cents,
+		...(p.annual_price_cents && p.annual_price_cents > 0
+			? { annualPriceCents: p.annual_price_cents }
+			: {}),
 		trialDays: p.trial_days,
 		seats: p.seats,
 		memoryGB: p.memory_gb,

@@ -115,6 +115,19 @@ type Config struct {
 	// it (DECISIONS I-290); 0 derives the count from the ready hosts. There
 	// is no off switch: a fleet that must never waitlist sets it very high.
 	SeatsTotal int
+	// SeatMuxPct is SEAT_MUX_PCT: freeze-multiplexing factor for derived
+	// host seats (default 100 for Azure, tunable to 150-180 on NVMe bare
+	// metal; DECISIONS I-2582).
+	SeatMuxPct int
+	// HostThawHeadroomPct is HOST_THAW_HEADROOM_PCT: percentage of each
+	// fleet host's usable RAM kept free from new placements whenever frozen
+	// guests live on it (default 15, valid 0..100; 100 restores 1:1 legacy
+	// reservation, DECISIONS I-2582).
+	HostThawHeadroomPct int
+	// FrozenRetentionDays is FROZEN_RETENTION_DAYS: days a fleet machine
+	// may remain frozen before auto-stop with disk snapshot reclaims its
+	// frz-rst-* volume (default 14, 0 disables; DECISIONS I-2582).
+	FrozenRetentionDays int
 	// WaitlistPercentSet says WAITLIST_PERCENT was in the environment; it
 	// is ignored since I-290 and logged once so the operator removes it.
 	WaitlistPercentSet bool
@@ -211,6 +224,21 @@ func FromEnv() (Config, error) {
 		return c, errors.New("SEATS_TOTAL must be a whole number, 0 to derive the seats from the hosts")
 	}
 	c.SeatsTotal = seats
+	muxPct, err := strconv.Atoi(env("SEAT_MUX_PCT", "100"))
+	if err != nil || muxPct < 100 || muxPct > 300 {
+		return c, errors.New("SEAT_MUX_PCT must be between 100 and 300")
+	}
+	c.SeatMuxPct = muxPct
+	headroomPct, err := strconv.Atoi(env("HOST_THAW_HEADROOM_PCT", "15"))
+	if err != nil || headroomPct < 0 || headroomPct > 100 {
+		return c, errors.New("HOST_THAW_HEADROOM_PCT must be between 0 and 100")
+	}
+	c.HostThawHeadroomPct = headroomPct
+	retentionDays, err := strconv.Atoi(env("FROZEN_RETENTION_DAYS", "14"))
+	if err != nil || retentionDays < 0 {
+		return c, errors.New("FROZEN_RETENTION_DAYS must be a whole number (0 disables)")
+	}
+	c.FrozenRetentionDays = retentionDays
 	c.WaitlistPercentSet = os.Getenv("WAITLIST_PERCENT") != ""
 	// A bad line never stops the api (cr-sec P1-1): it is left out and
 	// its number logged and counted at start.

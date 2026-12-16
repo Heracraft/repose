@@ -10,10 +10,12 @@ import type {
 	ApiErrorBody,
 	ApiWorkspaceStateEnvelope,
 	Billing,
+	BillingInterval,
 	Checkout,
 	Config,
 	DestroyedProject,
 	EventsPage,
+	FreezeResult,
 	GetWorkspaceStateResult,
 	Invoice,
 	GitHubMode,
@@ -51,6 +53,7 @@ import type {
 	Say,
 	SlackChannel,
 	Snapshot,
+	SwapFreezeOptions,
 	Trigger,
 	TriggerRun,
 	UsageRow,
@@ -336,12 +339,24 @@ export const restoreProject = (body: {
 	snapshot_id?: string;
 	name?: string;
 }) => request<RestoreResult>('/projects/restore', { method: 'POST', body });
-export const startProject = (id: string) =>
-	request<{ op_id: string }>(`/projects/${id}/start`, { method: 'POST' });
+export const startProject = (id: string, opts?: SwapFreezeOptions) =>
+	request<{ op_id: string; swapped_project_ids?: string[] }>(`/projects/${id}/start`, {
+		method: 'POST',
+		...(opts?.swapFreezeProjectIds?.length
+			? { body: { swap_freeze_project_ids: opts.swapFreezeProjectIds } }
+			: {})
+	});
 export const stopProject = (id: string, snapshot = true) =>
 	request<{ op_id: string }>(`/projects/${id}/stop`, { method: 'POST', body: { snapshot } });
-export const wakeProject = (id: string) =>
-	request<WakeResult>(`/projects/${id}/wake`, { method: 'POST' });
+export const wakeProject = (id: string, opts?: SwapFreezeOptions) =>
+	request<WakeResult>(`/projects/${id}/wake`, {
+		method: 'POST',
+		...(opts?.swapFreezeProjectIds?.length
+			? { body: { swap_freeze_project_ids: opts.swapFreezeProjectIds } }
+			: {})
+	});
+export const freezeProject = (id: string) =>
+	request<FreezeResult>(`/projects/${id}/freeze`, { method: 'POST' });
 export const getOp = (projectId: string, opId: string) =>
 	request<OpStatus>(`/projects/${projectId}/ops/${opId}`);
 export const resizeProject = (id: string, volumeBytes: number) =>
@@ -723,15 +738,24 @@ export const getUsage = (from: string, to: string) =>
 	);
 export const getBilling = (opts: { passive?: boolean } = {}) =>
 	request<Billing>('/billing', { passive: opts.passive });
-/** Opens a Polar checkout for the plan (I-604) and answers its URL; `waitlisted` when its seats are not free. */
-export const billingCheckout = (plan: PlanId) =>
-	request<Checkout>('/billing/checkout', { method: 'POST', body: { plan } });
+/** Opens a Polar checkout for the plan (I-604, I-2360) and answers its URL; `waitlisted` when its seats are not free. */
+export const billingCheckout = (plan: PlanId, interval?: BillingInterval) =>
+	request<Checkout>('/billing/checkout', {
+		method: 'POST',
+		body: interval ? { plan, interval } : { plan }
+	});
 export const billingJoinWaitlist = () =>
 	request<{ position: number; joined_at: string }>('/billing/waitlist', { method: 'POST' });
-export const billingChangePlan = (plan: PlanId) =>
-	request<{ plan: PlanId; scheduled_plan: PlanId | null; effective_at: string }>('/billing/plan', {
+export const billingChangePlan = (plan: PlanId, interval?: BillingInterval) =>
+	request<{
+		plan: PlanId;
+		billing_interval?: BillingInterval;
+		scheduled_plan: PlanId | null;
+		scheduled_interval?: BillingInterval | null;
+		effective_at: string;
+	}>('/billing/plan', {
 		method: 'POST',
-		body: { plan }
+		body: interval ? { plan, interval } : { plan }
 	});
 export const billingCancel = () =>
 	request<{ cancel_at: string }>('/billing/cancel', { method: 'POST' });
@@ -746,6 +770,8 @@ export const billingPortal = (what?: 'payment_method') =>
 export const billingInvoices = () => request<Invoice[]>('/billing/invoices');
 export const billingRedeemPass = (code: string) =>
 	request<{ pass: PassGrant }>('/billing/passes/redeem', { method: 'POST', body: { code } });
+export const billingActivateCloudTrial = () =>
+	request<{ pass: PassGrant }>('/billing/cloud-trial', { method: 'POST' });
 
 /** GET /public/passes/{code}, without a token: preview for /try/{code} (I-2111). */
 export async function publicPass(code: string): Promise<PublicPass> {

@@ -1,5 +1,5 @@
 {{define "preheader"}}Ends {{.P.DateShort "ends_at"}}. Choose a plan to keep your machines running.{{end}}
-{{define "heading"}}Your {{.P.Plan "plan"}} pass ends {{.P.DateShort "ends_at"}}{{end}}
+{{define "heading"}}Your {{.P.Plan "plan"}} {{if .P.Has "trial"}}free trial{{else}}pass{{end}} ends {{.P.DateShort "ends_at"}}{{end}}
 {{define "body"}}Running machines stop then with a snapshot. We keep snapshots for 30 days and charge nothing.
 
 Choose {{.P.Plan "plan"}}{{if .P.Has "amount_cents"}} ({{.P.Price "amount_cents"}}/month){{end}} to keep them running; billing waits until {{.P.DateShort "ends_at"}}.{{end}}

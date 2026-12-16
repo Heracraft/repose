@@ -76,7 +76,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | Route | Body |
 | ----- | ---- |
 | `POST /projects` | `{name, class, tz?, agent_default?, multiplexer?, placement?, host?, remote_url?, clone?}`. `class` is `tiny`, `small`, `large` or `xl`. With `clone: true` and `remote_url` `github.com/OWNER/REPO`, the machine clones that repository when it starts; the project's `clone_repository` names it. |
-| `PATCH /projects/:id` | Any of `{class, hold_base_updates, agent_default, multiplexer, tz, keep_awake}`. Change `class` only while the project is stopped. |
+| `PATCH /projects/:id` | Any of `{class, hold_base_updates, agent_default, multiplexer, tz}`. Change `class` only while the project is stopped. |
 | `PUT /projects/:id/relay` | `{on}` |
 | `POST /projects/:id/stop` | `{snapshot?}`, default `true` |
 | `POST /projects/:id/agents` | `{agent?, remote_control?}`. `agent` is `claude`, `codex`, `opencode`, `gemini`, `agy` or `pi`; the default is the project's. |

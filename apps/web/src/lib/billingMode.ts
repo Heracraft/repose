@@ -127,9 +127,10 @@ export function footerLines(
 		case 'pass': {
 			const pass = billing.pass;
 			const pName = planName(billing, pass?.plan);
+			const isTrial = pass?.kind === 'cloud_trial';
 			return {
-				label: 'Pass',
-				name: pName || 'Pass',
+				label: isTrial ? 'Free trial' : 'Pass',
+				name: pName || (isTrial ? 'Solo' : 'Pass'),
 				state: pass?.ends_at ? `Ends ${utcShortDay(pass.ends_at)}` : 'Active',
 				link: false
 			};

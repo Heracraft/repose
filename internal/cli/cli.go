@@ -233,11 +233,13 @@ func newRootCmd(version string) *cobra.Command {
 	root.AddCommand(
 		newLoginCmd(env),
 		newLogoutCmd(env),
+		newAccountCmd(env),
 		newRunCmd(env, g),
 		newAttachCmd(env, g),
 		newSyncCmd(env, g),
 		newStartCmd(env, g),
 		newStopCmd(env, g),
+		newFreezeCmd(env, g),
 		newRestartCmd(env, g),
 		newStatusCmd(envJSON, env, g),
 		newOpenCmd(env, g),
@@ -825,6 +827,30 @@ func newStartCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				return err
 			}
 			return withProjectJSON(cmd.Context(), e, project, func() error { return StartCmd(cmd.Context(), e, project) }, nil)
+		},
+	}
+	addProjectJSONFlag(cmd, g)
+	return cmd
+}
+
+func newFreezeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "freeze [PROJECT]",
+		Short: "Freeze a running machine to free plan memory",
+		Long: "Save a running machine's memory to encrypted disk and release its plan and\n" +
+			"host memory without stopping tmux, dev servers, or running processes.",
+		Args:              projectArgs,
+		ValidArgsFunction: completeProject(env),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			project, err := projectFrom(args, g)
+			if err != nil {
+				return err
+			}
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return withProjectJSON(cmd.Context(), e, project, func() error { return FreezeCmd(cmd.Context(), e, project) }, nil)
 		},
 	}
 	addProjectJSONFlag(cmd, g)
@@ -1963,6 +1989,17 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				return err
 			}
 			return withProjectJSON(cmd.Context(), e, project, func() error {
+				if bytes > 0 && size != "" {
+					if selfID, selfSlug := e.selfGuestIdentity(); selfID != "" || selfSlug != "" {
+						p, err := requireProject(cmd.Context(), e, project)
+						if err != nil {
+							return err
+						}
+						if err := refuseSelfTarget(e, []*Project{p}, "resize"); err != nil {
+							return err
+						}
+					}
+				}
 				if bytes > 0 {
 					if err := ResizeCmd(cmd.Context(), e, project, bytes); err != nil {
 						return err

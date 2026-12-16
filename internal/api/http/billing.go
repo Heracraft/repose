@@ -78,7 +78,8 @@ func (s *Server) billingOverview(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	out, err := svc.Overview(r.Context(), userFrom(r.Context()))
+	u := s.refreshGitHubForTrial(r.Context(), userFrom(r.Context()), false)
+	out, err := svc.Overview(r.Context(), u)
 	if err != nil {
 		return err
 	}
@@ -93,18 +94,23 @@ func (s *Server) billingCheckout(w http.ResponseWriter, r *http.Request) error {
 	}
 	u := userFrom(r.Context())
 	var body struct {
-		Plan string `json:"plan"`
+		Plan     string `json:"plan"`
+		Interval string `json:"interval"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
 	}
-	url, err := svc.Checkout(r.Context(), u, body.Plan, customerIP(r))
+	url, err := svc.CheckoutInterval(r.Context(), u, body.Plan, body.Interval, customerIP(r))
 	var wl *billing.WaitlistedError
 	switch {
 	// A plan this deployment does not sell (no Polar product id) reads as
 	// an unknown plan, because to the client it is one (I-1364).
 	case errors.Is(err, billing.ErrUnknownPlan), errors.Is(err, billing.ErrNotForSale):
 		return errf("invalid", "plan must be %s", billing.PlanChoices(svc.PlansForSale()))
+	case errors.Is(err, billing.ErrInvalidInterval):
+		return errf("invalid", "interval must be month or year")
+	case errors.Is(err, billing.ErrIntervalNotForSale):
+		return errf("invalid", "annual billing is not available for that plan")
 	case errors.Is(err, billing.ErrSubscribed):
 		return withDetail(errf("conflict", "you already have a plan; change it from the billing page"), map[string]any{"reason": "subscribed"})
 	case errors.Is(err, billing.ErrExempt):
@@ -156,18 +162,25 @@ func (s *Server) billingPlan(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	var body struct {
-		Plan string `json:"plan"`
+		Plan     string `json:"plan"`
+		Interval string `json:"interval"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
 	}
-	ch, err := svc.ChangePlan(r.Context(), userFrom(r.Context()), body.Plan)
+	ch, err := svc.ChangePlanInterval(r.Context(), userFrom(r.Context()), body.Plan, body.Interval)
 	var over *billing.OverPlanError
 	switch {
 	case errors.Is(err, billing.ErrUnknownPlan), errors.Is(err, billing.ErrNotForSale):
 		return errf("invalid", "plan must be %s", billing.PlanChoices(svc.PlansForSale()))
+	case errors.Is(err, billing.ErrInvalidInterval):
+		return errf("invalid", "interval must be month or year")
+	case errors.Is(err, billing.ErrIntervalNotForSale):
+		return errf("invalid", "annual billing is not available for that plan")
 	case errors.Is(err, billing.ErrPlanKind):
 		return withDetail(errf("conflict", "%s", billing.MsgPlanKind), map[string]any{"reason": "plan_kind"})
+	case errors.Is(err, billing.ErrAnnualToMonthlyUpgrade):
+		return withDetail(errf("conflict", "%s", billing.MsgAnnualToMonthlyUpgrade), map[string]any{"reason": "annual_upgrade_interval"})
 	case errors.Is(err, billing.ErrNoSubscription):
 		return withDetail(errf("conflict", "you have no plan yet; choose one with a checkout"), map[string]any{"reason": "no_subscription"})
 	case errors.Is(err, billing.ErrSamePlan):
@@ -182,7 +195,13 @@ func (s *Server) billingPlan(w http.ResponseWriter, r *http.Request) error {
 	case err != nil:
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"plan": ch.Plan, "scheduled_plan": ch.ScheduledPlan, "effective_at": ch.EffectiveAt})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plan":               ch.Plan,
+		"billing_interval":   ch.BillingInterval,
+		"scheduled_plan":     ch.ScheduledPlan,
+		"scheduled_interval": ch.ScheduledInterval,
+		"effective_at":       ch.EffectiveAt,
+	})
 	return nil
 }
 

@@ -50,6 +50,12 @@ func (s *Server) registerUserRoutes() {
 	// (https://id.repose.run, DECISIONS I-1854).
 	m.HandleFunc("GET /.well-known/openid-configuration", s.issuerDoc)
 	m.HandleFunc("GET /jwks.json", s.issuerDoc)
+	// Public Azure UAMI onboarding routes (DECISIONS I-2357): short-lived
+	// connector-scoped tokens serving compiled ARM templates to portal.azure.com
+	// and accepting single-use Cloud Shell setup callbacks.
+	s.route(m, "GET /v1/public/azure-template/{token}", s.publicAzureTemplate)
+	s.route(m, "GET /v1/public/azure-template/{token}/ui", s.publicAzureTemplateUI)
+	s.route(m, "POST /v1/public/azure-setup/{token}", s.publicAzureCallback)
 	// API tokens (DECISIONS I-1314): a login's routes, never a token's.
 	s.route(m, "GET /v1/me/tokens", a(s.listTokens))
 	s.route(m, "POST /v1/me/tokens", a(s.createToken))
@@ -75,6 +81,7 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "POST /v1/projects/{id}/start", a(s.startProject))
 	s.route(m, "POST /v1/projects/{id}/stop", a(s.stopProject))
 	s.route(m, "POST /v1/projects/{id}/wake", a(s.wakeProject))
+	s.route(m, "POST /v1/projects/{id}/freeze", a(s.freezeProject))
 	s.route(m, "POST /v1/projects/{id}/agents", a(s.startAgent))
 	s.route(m, "GET /v1/projects/{id}/ops/{op_id}", a(s.getOp))
 	s.route(m, "GET /v1/projects/{id}/ops/{op_id}/log", s.authed(s.opLog, true))
@@ -162,10 +169,11 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "POST /v1/billing/resume", a(s.billingResume))
 	s.route(m, "POST /v1/billing/portal", a(s.billingPortal))
 	s.route(m, "GET /v1/billing/invoices", a(s.billingInvoices))
-	// Hosted trial passes (DECISIONS I-2111, I-2112): public preview and
-	// authenticated redemption.
+	// Hosted trial passes (DECISIONS I-2111, I-2112) and cardless Cloud Solo
+	// trials (DECISIONS I-2361, I-2362).
 	s.route(m, "GET /v1/public/passes/{code}", s.publicPass)
 	s.route(m, "POST /v1/billing/passes/redeem", a(s.limited(s.passRedeem, s.billingRedeemPass)))
+	s.route(m, "POST /v1/billing/cloud-trial", a(s.limited(s.passRedeem, s.billingActivateCloudTrial)))
 	// The seats waitlist (DECISIONS I-290); /public/seats is the landing
 	// page's count and needs no token.
 	s.route(m, "POST /v1/billing/waitlist", a(s.billingWaitlist))

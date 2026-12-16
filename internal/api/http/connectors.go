@@ -2,11 +2,14 @@ package httpapi
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
+	"strconv"
 
 	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/api/connectors"
+	"github.com/heracraft/repose/internal/api/ratelimit"
 	cpc "github.com/heracraft/repose/internal/connproxyclient"
 )
 
@@ -334,4 +337,80 @@ func (s *Server) issuerDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.d.Connectors.Issuer.Handler().ServeHTTP(w, r)
+}
+
+func (s *Server) allowPublicIP(w http.ResponseWriter, r *http.Request, lim *ratelimit.Limiter) error {
+	key := customerIP(r)
+	if key == "" {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			key = host
+		} else {
+			key = r.RemoteAddr
+		}
+	}
+	if ok, retry := lim.Allow(key); !ok {
+		secs := max(1, int(retry.Seconds()))
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		return errf("rate_limited", "Too many requests. Try again in a minute.")
+	}
+	return nil
+}
+
+// publicAzureTemplate serves GET /v1/public/azure-template/{token} for Azure
+// Portal custom deployments (DECISIONS I-2357). Contains zero secrets.
+func (s *Server) publicAzureTemplate(w http.ResponseWriter, r *http.Request) error {
+	return s.serveAzureTemplate(w, r, false)
+}
+
+// publicAzureTemplateUI serves GET /v1/public/azure-template/{token}/ui
+// (createUiDefinition.json) for Azure Portal custom deployments.
+func (s *Server) publicAzureTemplateUI(w http.ResponseWriter, r *http.Request) error {
+	return s.serveAzureTemplate(w, r, true)
+}
+
+func (s *Server) serveAzureTemplate(w http.ResponseWriter, r *http.Request, ui bool) error {
+	if err := s.allowPublicIP(w, r, s.azureTemplate); err != nil {
+		return err
+	}
+	c, err := s.connectorsSvc()
+	if err != nil {
+		return err
+	}
+	raw, err := c.AzureTemplateByToken(r.Context(), r.PathValue("token"), r.URL.Query().Get("scope"), ui)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+	return nil
+}
+
+// publicAzureCallback serves POST /v1/public/azure-setup/{token} for the
+// single-use Cloud Shell setup script callback (DECISIONS I-2357).
+func (s *Server) publicAzureCallback(w http.ResponseWriter, r *http.Request) error {
+	if err := s.allowPublicIP(w, r, s.azureCallback); err != nil {
+		return err
+	}
+	c, err := s.connectorsSvc()
+	if err != nil {
+		return err
+	}
+	var in connectors.AzureCallbackInput
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		return errf("invalid", "Malformed Azure setup payload.")
+	}
+	res, err := c.CompleteAzureSetupCallback(r.Context(), r.PathValue("token"), in)
+	if err != nil {
+		return err
+	}
+	status := http.StatusOK
+	if res.Status == "propagating" {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
+	return nil
 }

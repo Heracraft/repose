@@ -124,6 +124,23 @@ func (c *Client) GetConnector(ctx context.Context, name string) (*Connector, err
 	return &out, c.get(ctx, "/me/connectors/"+url.PathEscape(name), &out)
 }
 
+// ConnectorSetup is the setup payload from GET /v1/me/connectors/{name}/setup.
+type ConnectorSetup struct {
+	Issuer           string `json:"issuer"`
+	Audience         string `json:"audience"`
+	DeployURL        string `json:"deploy_url,omitempty"`
+	DeployRGURL      string `json:"deploy_rg_url,omitempty"`
+	CloudShellURL    string `json:"cloud_shell_url,omitempty"`
+	CloudShellScript string `json:"cloud_shell_script,omitempty"`
+	CallbackURL      string `json:"callback_url,omitempty"`
+	CLICommand       string `json:"cli_command,omitempty"`
+}
+
+func (c *Client) GetConnectorSetup(ctx context.Context, name string) (*ConnectorSetup, error) {
+	var out ConnectorSetup
+	return &out, c.get(ctx, "/me/connectors/"+url.PathEscape(name)+"/setup", &out)
+}
+
 func (c *Client) ConnectorGrants(ctx context.Context, name string) ([]ConnectorGrant, error) {
 	out := []ConnectorGrant{}
 	return out, c.get(ctx, "/me/connectors/"+url.PathEscape(name)+"/grants", &out)
@@ -248,34 +265,79 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	var addURL string
 	var addInputs []string
 	var addAutoRead bool
+	var addSetup bool
+	var addAzureOpts AzureSetupOptions
 	add := &cobra.Command{
 		Use:   "add KIND [NAME]",
 		Short: "Connect a provider",
 		Long: "Connect a provider of KIND as NAME, the kind unless given. A kind with a\n" +
 			"token asks for it, or reads it from a pipe; it is never an argument. --url is\n" +
-			"the provider's address; --input KEY=VALUE sets any other value. What each\n" +
-			"kind takes:\n" + kindHelp(),
+			"the provider's address; --input KEY=VALUE sets any other value. For azure,\n" +
+			"--setup creates the viewer and editor managed identities and RBAC roles using\n" +
+			"your local az login. What each kind takes:\n" + kindHelp(),
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
 			"      --url https://grafana.example.com\n" +
-			"  repose connectors add azure --input tenant_id=\"$AZURE_TENANT_ID\" --auto-read",
+			"  repose connectors add azure --setup --auto-read",
 		Args: connArgs(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
 			if len(args) == 2 {
 				name = args[1]
 			}
+			if !addSetup && (addAzureOpts.Subscription != "" || addAzureOpts.ResourceGroup != "" || addAzureOpts.Location != "" || addAzureOpts.NoDataPlanes) {
+				return cobraUsageError{errors.New("--subscription, --resource-group, --location and --no-data-planes require --setup")}
+			}
 			e, err := env()
 			if err != nil {
 				return err
 			}
-			return ConnectorsAddWithOptions(cmd.Context(), e, args[0], name, addURL, addInputs, ConnectorsAddOptions{AutoRead: addAutoRead}, readConnectorToken(e))
+			return ConnectorsAddWithOptions(cmd.Context(), e, args[0], name, addURL, addInputs, ConnectorsAddOptions{
+				AutoRead:   addAutoRead,
+				Setup:      addSetup,
+				AzureSetup: addAzureOpts,
+			}, readConnectorToken(e))
 		},
 	}
 	add.Flags().StringVar(&addURL, "url", "", "the provider's address (`URL`), https")
 	add.Flags().StringArrayVar(&addInputs, "input", nil, "another value the kind takes (`KEY=VALUE`, repeatable)")
 	add.Flags().BoolVar(&addAutoRead, "auto-read", false, "approve safe read-only narrow scopes without asking")
+	add.Flags().BoolVar(&addSetup, "setup", false, "azure only: create viewer and editor managed identities and RBAC roles with local az")
+	add.Flags().StringVar(&addAzureOpts.Subscription, "subscription", "", "azure --setup: target subscription id or name (`SUB`)")
+	add.Flags().StringVar(&addAzureOpts.ResourceGroup, "resource-group", "", "azure --setup: scope RBAC to one existing resource group (`RG`)")
+	add.Flags().StringVar(&addAzureOpts.Location, "location", "", "azure --setup: region for the new resource group and identities (`LOC`)")
+	add.Flags().BoolVar(&addAzureOpts.NoDataPlanes, "no-data-planes", false, "azure --setup: assign ARM Reader and Contributor only (skip data-plane roles)")
 	add.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
+
+	var setupOpts AzureSetupOptions
+	setupCmd := &cobra.Command{
+		Use:   "setup NAME",
+		Short: "Set up an Azure connector with local az",
+		Long: "Create viewer and editor User-Assigned Managed Identities, attach repose's\n" +
+			"OIDC federated credentials, assign ARM and data-plane RBAC roles using your\n" +
+			"local az login, and verify the connector NAME.\n\n" +
+			"By default, roles are assigned at subscription scope with all five data\n" +
+			"planes enabled (Storage, ACR, Key Vault, OpenAI, Log Analytics). Pass\n" +
+			"--resource-group to scope RBAC to one existing resource group, or\n" +
+			"--no-data-planes for ARM Reader and Contributor only.",
+		Example: "  repose connectors setup azure\n" +
+			"  repose connectors setup azure --resource-group dev-rg --no-data-planes\n" +
+			"  repose connectors setup azure --dry-run",
+		Args: connArgs(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return ConnectorsSetupAzureCmd(cmd.Context(), e, args[0], setupOpts)
+		},
+	}
+	setupCmd.Flags().StringVar(&setupOpts.Subscription, "subscription", "", "target Azure subscription id or name (`SUB`)")
+	setupCmd.Flags().StringVar(&setupOpts.ResourceGroup, "resource-group", "", "scope RBAC to one existing resource group (`RG`)")
+	setupCmd.Flags().StringVar(&setupOpts.Location, "location", "", "region for the new resource group and identities (`LOC`, default eastus)")
+	setupCmd.Flags().BoolVar(&setupOpts.NoDataPlanes, "no-data-planes", false, "assign ARM Reader and Contributor only (skip data-plane roles)")
+	setupCmd.Flags().BoolVar(&setupOpts.DryRun, "dry-run", false, "print the az commands without running them")
+	setupCmd.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
 
 	var rmYes, rmAnyway bool
 	rm := &cobra.Command{
@@ -463,7 +525,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	grants.Flags().BoolVar(&grantsAll, "all", false, "include ended grants")
 	grants.Flags().BoolVar(&g.json, "json", false, "print every field of every grant as JSON")
 
-	root.AddCommand(list, add, rm, rename, check, replace, setDefault, set, grant, revoke, grants)
+	root.AddCommand(list, add, setupCmd, rm, rename, check, replace, setDefault, set, grant, revoke, grants)
 	bareRuns(root, list)
 	return root
 }
@@ -576,7 +638,9 @@ func inputFlag(key string) string {
 
 // ConnectorsAddOptions are optional settings passed to `repose connectors add`.
 type ConnectorsAddOptions struct {
-	AutoRead bool
+	AutoRead   bool
+	Setup      bool
+	AzureSetup AzureSetupOptions
 }
 
 // ConnectorsAddCmd implements `repose connectors add KIND [NAME]`.
@@ -595,6 +659,9 @@ func ConnectorsAddWithOptions(ctx context.Context, e *Env, kind, name, rawURL st
 	}
 	if opts.AutoRead && !def.HasNarrow() {
 		return exitf(ExitUsage, "%s does not support narrow scopes.", def.Title)
+	}
+	if opts.Setup && def.Kind != connectors.KindAzure {
+		return exitf(ExitUsage, "--setup is only supported for azure connectors.")
 	}
 	if name == "" {
 		name = kind
@@ -671,6 +738,9 @@ func ConnectorsAddWithOptions(ctx context.Context, e *Env, kind, name, rawURL st
 			_, _ = fmt.Fprintln(e.ErrOut, "The token was not saved; run the command again.")
 		}
 		return connectorErr(err, "")
+	}
+	if opts.Setup {
+		return ConnectorsSetupAzureCmd(ctx, e, c.Name, opts.AzureSetup)
 	}
 	if e.JSON {
 		return writeJSONOut(e.Out, c)

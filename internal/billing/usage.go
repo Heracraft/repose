@@ -24,10 +24,13 @@ const FrozenSQL = "coalesce(p.resting_since is not null and p.resting_tier = 'fr
 
 // RunningProject is one machine using the plan's memory.
 type RunningProject struct {
-	ID    uuid.UUID
-	Slug  string
-	Class string
-	State string
+	ID           uuid.UUID
+	Slug         string
+	Class        string
+	State        string
+	RestingTier  string
+	CanFreeze    bool
+	FreezeReason string
 }
 
 // RunningMemory lists the user's machines that hold the plan's memory,
@@ -39,7 +42,7 @@ type RunningProject struct {
 // machine (FrozenSQL, I-1934): its memory is on disk until a thaw, which
 // passes the gate as a start does (Gate.Thaw).
 func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID) ([]RunningProject, int, error) {
-	out, err := fleetMachines(ctx, q, userID, except, "(state in ("+memoryStates+") and not "+FrozenSQL+" or "+startingSQL+")")
+	out, err := fleetMachines(ctx, q, userID, except, "(p.state in ("+memoryStates+") and not "+FrozenSQL+" or "+startingSQL+")")
 	gb := 0
 	for _, p := range out {
 		gb += ClassMemoryGB(p.Class)
@@ -52,7 +55,7 @@ func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, excep
 // plan's (I-1934). Billing lists them beside the memory figure, so the
 // figure matches what the gate counts.
 func FrozenMachines(ctx context.Context, q store.Querier, userID uuid.UUID) ([]RunningProject, error) {
-	return fleetMachines(ctx, q, userID, uuid.Nil, "state in ("+memoryStates+") and "+FrozenSQL)
+	return fleetMachines(ctx, q, userID, uuid.Nil, "p.state in ("+memoryStates+") and "+FrozenSQL)
 }
 
 // startingSQL is a stopped or failed machine whose start is queued: the
@@ -64,9 +67,16 @@ const startingSQL = "(p.state in ('stopped','error') and exists (select 1 from o
 // fleetMachines is the user's live machines on repose's servers that
 // match cond, except one.
 func fleetMachines(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID, cond string) ([]RunningProject, error) {
-	rows, err := q.Query(ctx, `select id, slug, class, state from projects p where user_id = $1 and destroyed_at is null and id <> $2
-		  and not `+ownHostSQL+` and `+cond+`
-		order by created_at, slug`, userID, except)
+	rows, err := q.Query(ctx, `select p.id, p.slug, p.class, p.state,
+		       case when p.resting_since is null then ''
+		            when `+FrozenSQL+` then 'frozen'
+		            else 'paused' end as resting_tier,
+		       coalesce('freeze' = any(h.features), false) as host_freezes
+		  from projects p
+		  left join hosts h on h.id = p.host_id
+		 where p.user_id = $1 and p.destroyed_at is null and p.id <> $2
+		   and not `+ownHostSQL+` and `+cond+`
+		 order by p.created_at, p.slug`, userID, except)
 	if err != nil {
 		return nil, err
 	}
@@ -74,8 +84,17 @@ func fleetMachines(ctx context.Context, q store.Querier, userID uuid.UUID, excep
 	var out []RunningProject
 	for rows.Next() {
 		var p RunningProject
-		if err := rows.Scan(&p.ID, &p.Slug, &p.Class, &p.State); err != nil {
+		var hostFreezes bool
+		if err := rows.Scan(&p.ID, &p.Slug, &p.Class, &p.State, &p.RestingTier, &hostFreezes); err != nil {
 			return nil, err
+		}
+		switch {
+		case p.State != "running":
+			p.FreezeReason = p.State
+		case !hostFreezes:
+			p.FreezeReason = "no_freeze_support"
+		default:
+			p.CanFreeze = true
 		}
 		out = append(out, p)
 	}
@@ -126,6 +145,44 @@ func PeriodEgress(ctx context.Context, q store.Querier, userID uuid.UUID, p Peri
 	var bytes int64
 	err := q.QueryRow(ctx, `select coalesce(sum(u.egress_bytes), 0) from usage_hours u join projects p on p.id = u.project_id
 		where p.user_id = $1 and u.hour >= $2 and u.hour < $3`, userID, p.Start, p.End).Scan(&bytes)
+	return bytes, err
+}
+
+// PeriodEgressLive sums rolled-up usage_hours plus any unrolled current-hour
+// fleet internet egress (coalesce(m.net_egress, m.net_tx), matching Rollup.Hour
+// and excluding SSH/SCP/Workspace tap traffic per I-1063) and unrolled
+// webhook_egress without double-counting, so tight cardless trial egress caps
+// (25 GB) stop within minutes rather than waiting for the hourly rollup
+// (DECISIONS I-2362).
+func PeriodEgressLive(ctx context.Context, q store.Querier, userID uuid.UUID, p Period) (int64, error) {
+	var bytes int64
+	err := q.QueryRow(ctx, `with rolled as (
+		select u.project_id, max(u.hour) + interval '1 hour' as next_hour, sum(u.egress_bytes) as bytes
+		from usage_hours u join projects p on p.id = u.project_id
+		where p.user_id = $1 and u.hour >= $2 and u.hour < $3
+		group by u.project_id
+	)
+	select coalesce((select sum(bytes) from rolled), 0)::bigint
+	  + coalesce((
+		select sum(coalesce(m.net_egress, m.net_tx))
+		from meter_samples m
+		join projects p on p.id = m.project_id
+		left join hosts h on h.id = m.host_id
+		left join rolled r on r.project_id = p.id
+		where p.user_id = $1
+		  and (h.owner_account_id is null)
+		  and m.ts >= coalesce(r.next_hour, $2)
+		  and m.ts < $3
+	), 0)::bigint
+	  + coalesce((
+		select sum(w.bytes)
+		from webhook_egress w
+		join projects p on p.id = w.project_id
+		left join rolled r on r.project_id = p.id
+		where p.user_id = $1
+		  and w.hour >= coalesce(r.next_hour, $2)
+		  and w.hour < $3
+	), 0)::bigint`, userID, p.Start, p.End).Scan(&bytes)
 	return bytes, err
 }
 

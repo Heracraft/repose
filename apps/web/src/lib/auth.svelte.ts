@@ -13,6 +13,7 @@ import { resolve } from '$app/paths';
 import { toast } from 'svelte-sonner';
 import LogtoClient, { BrowserStorage, PersistKey } from '@logto/browser';
 import { apiResource } from '$lib/api/resource';
+import { workspaceHost } from '$lib/workspace/host';
 import {
 	RETURN_PATHS,
 	canAutoSignIn,
@@ -57,6 +58,18 @@ export const authState = new AuthState();
 
 export async function initAuth(): Promise<void> {
 	if (!browser) return;
+	const hostAuth = workspaceHost.transport?.auth;
+	if (hostAuth) {
+		try {
+			authState.authenticated = await hostAuth.initAuth();
+		} catch {
+			authState.authenticated = false;
+		}
+		if (authState.authenticated) {
+			authState.autoSignInSuppressed = false;
+		}
+		return;
+	}
 	authState.authenticated = await getClient().isAuthenticated();
 	if (authState.authenticated) {
 		authState.autoSignInSuppressed = false;
@@ -71,6 +84,10 @@ export async function initAuth(): Promise<void> {
  */
 export async function signedInEmail(): Promise<string | undefined> {
 	if (!browser) return undefined;
+	const hostAuth = workspaceHost.transport?.auth;
+	if (hostAuth) {
+		return hostAuth.signedInEmail();
+	}
 	try {
 		const claims = await getClient().getIdTokenClaims();
 		return typeof claims.email === 'string' && claims.email ? claims.email : undefined;
@@ -87,6 +104,12 @@ export function callbackUrl(): string {
 const RETURN_KEY = 'repose-return-to';
 
 export async function signIn(returnTo?: ReturnPath | AnswerReturn | TryReturn): Promise<void> {
+	const hostAuth = workspaceHost.transport?.auth;
+	if (hostAuth) {
+		await hostAuth.signIn();
+		authState.authenticated = await hostAuth.initAuth();
+		return;
+	}
 	try {
 		if (returnTo && (isAnswerReturn(returnTo) || isTryReturn(returnTo) || RETURN_PATHS.includes(returnTo)))
 			sessionStorage.setItem(RETURN_KEY, returnTo);
@@ -245,6 +268,12 @@ export async function handleSignInCallback(url: string): Promise<void> {
  * the redirect cannot start does the page sign out locally.
  */
 export async function signOut(): Promise<void> {
+	const hostAuth = workspaceHost.transport?.auth;
+	if (hostAuth) {
+		await hostAuth.signOut();
+		authState.authenticated = false;
+		return;
+	}
 	authState.autoSignInSuppressed = true;
 	clearAutoSignIn(safeSessionStorage());
 	try {

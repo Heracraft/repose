@@ -169,14 +169,16 @@ func TestConcurrentPlacementsReserveExactly(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	if placed != 30 || capacity != 70 {
+	// 256.5 GiB total - 16 GiB reserve = 240.5 GiB usable; each large takes
+	// 8 GiB + 512 MiB GuestOverheadBytes = 8.5 GiB (I-2582), so 28 fit.
+	if placed != 28 || capacity != 72 {
 		t.Fatalf("placed=%d capacity=%d", placed, capacity)
 	}
 	var reserved int64
 	if err := pool.QueryRow(ctx, "select reserved_bytes from host_reservations where host_id = $1", hid).Scan(&reserved); err != nil {
 		t.Fatal(err)
 	}
-	if reserved != 30*(8<<30) {
+	if reserved != 28*(8<<30) {
 		t.Fatalf("reserved %d", reserved)
 	}
 }
@@ -924,11 +926,12 @@ func TestFleetPlacementIsUnchangedBySharing(t *testing.T) {
 	for i := range 3 {
 		commit(t, pool, fleet, "xl", fmt.Sprintf("f%d", i))
 	}
-	// A small, not a large: a host repose runs is asked for the class and
-	// hostd's 512 MiB (ENG-191), and 8 GiB of room is not 8.5.
+	// A small, not a large: each of the 3 committed xl guests takes
+	// 16 GiB + 512 MiB overhead (I-2582), leaving 6.5 GiB of class room.
+	wantFree := int64(8<<30) - 3*scheduler.GuestOverheadBytes
 	p, err := pick(t, pool, "small", 1<<30, 40<<30)
-	if err != nil || p.Name != "fleet-01" || p.FreeBytes != 8<<30 {
-		t.Fatalf("a small into the fleet's last 8 GiB: %+v %v, want fleet-01 with 8 GiB", p, err)
+	if err != nil || p.Name != "fleet-01" || p.FreeBytes != wantFree {
+		t.Fatalf("a small into the fleet's last 6.5 GiB: %+v %v, want fleet-01 with %d", p, err, wantFree)
 	}
 	if p, err := pick(t, pool, "xl", 1<<30, 40<<30); !errors.Is(err, scheduler.ErrNoCapacity) || errors.Is(err, scheduler.ErrNoOwnHost) {
 		t.Fatalf("an xl past the fleet's class room with 60 GiB reported free: %+v %v, want ErrNoCapacity", p, err)
@@ -1010,5 +1013,82 @@ func TestFleetAsksForWhatHostdAdmits(t *testing.T) {
 func TestGuestOverheadIsHostds(t *testing.T) {
 	if scheduler.GuestOverheadBytes != int64(guest.OverheadMiB)<<20 {
 		t.Fatalf("scheduler.GuestOverheadBytes %d, hostd's guest.OverheadMiB is %d MiB", scheduler.GuestOverheadBytes, guest.OverheadMiB)
+	}
+}
+
+// I-2582: frozen guests release physical RAM and vCPUs back to the host while
+// retaining a configurable thaw headroom buffer (default 15%, capped at the
+// frozen footprint, 0 when no frozen guests live on the host, 100 = 1:1).
+func TestFrozenGuestsReclaimRAMAndRespectThawHeadroom(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	now := time.Now()
+	// 64 GiB host -> 8 GiB reserve -> 56 GiB usable; 16 cores -> 24000 milli-vCPU budget.
+	h := addHost(t, pool, host{"mux-01", "ready", false, 64 << 30, 56 << 30, 1 << 40, now})
+	if _, err := pool.Exec(ctx, "update hosts set cores = 16 where id = $1", h); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place 6 frozen xl guests (96 GiB nominal, 24 vCPUs nominal): none hold
+	// active RAM or active vCPUs once frozen.
+	for i := range 6 {
+		slug := fmt.Sprintf("frz-%d", i)
+		commit(t, pool, h, "xl", slug)
+		if _, err := pool.Exec(ctx,
+			"update projects set resting_tier = 'frozen', resting_since = now(), resting_tier_at = now() where slug = $1", slug); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var activeBytes, activeGuests, activeVCPU, frozenBytes, frozenGuests int64
+	if err := pool.QueryRow(ctx,
+		"select reserved_bytes, guests, vcpu_milli, frozen_bytes, frozen_guests from host_reservations where host_id = $1", h,
+	).Scan(&activeBytes, &activeGuests, &activeVCPU, &frozenBytes, &frozenGuests); err != nil {
+		t.Fatal(err)
+	}
+	if activeBytes != 0 || activeGuests != 0 || activeVCPU != 0 || frozenBytes != 6*(16<<30) || frozenGuests != 6 {
+		t.Fatalf("host_reservations = active(%d,%d,%d) frozen(%d,%d)", activeBytes, activeGuests, activeVCPU, frozenBytes, frozenGuests)
+	}
+
+	// Default 15% thaw headroom on 56 GiB usable = 8.4 GiB (floor integer math: 56GiB * 15 / 100).
+	// Free bytes = 56 GiB - 8.4 GiB = 47.6 GiB, plenty for a new large guest.
+	usable := int64(56 << 30)
+	wantDefaultFree := usable - (usable * scheduler.DefaultThawHeadroomPct / 100)
+	p, err := pick(t, pool, "large", 1<<30, 40<<30)
+	if err != nil || p.FreeBytes != wantDefaultFree {
+		t.Fatalf("default 15%% headroom: %+v %v, want FreeBytes=%d", p, err, wantDefaultFree)
+	}
+
+	// ThawHeadroomPct = 0 disables headroom -> full 56 GiB available.
+	zero := 0
+	p0, err := pickFor(t, pool, scheduler.Target{Fleet: true, ThawHeadroomPct: &zero}, "large", 1<<30, 40<<30)
+	if err != nil || p0.FreeBytes != usable {
+		t.Fatalf("0%% headroom: %+v %v, want FreeBytes=%d", p0, err, usable)
+	}
+
+	// ThawHeadroomPct = 100 restores legacy 1:1 behavior -> 56 GiB - min(99 GiB, 56 GiB) = 0 -> ErrNoCapacity.
+	hundred := 100
+	if p100, err := pickFor(t, pool, scheduler.Target{Fleet: true, ThawHeadroomPct: &hundred}, "tiny", 1<<30, 40<<30); !errors.Is(err, scheduler.ErrNoCapacity) {
+		t.Fatalf("100%% headroom: %+v %v, want ErrNoCapacity", p100, err)
+	}
+
+	// Stopping a frozen guest frees no physical RAM, so Freeing must stay false
+	// on an otherwise full host.
+	for i := range 3 {
+		commit(t, pool, h, "xl", fmt.Sprintf("act-%d", i))
+	}
+	// Active now holds 3 * 16.5 GiB = 49.5 GiB; usable 56 GiB - 49.5 GiB - 8.4 GiB headroom < 0.
+	if _, err := pool.Exec(ctx, "update projects set state = 'stopping' where slug = 'frz-0'"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := scheduler.Freeing(ctx, pool, fleetTarget(), "large", 1<<30, 40<<30, now); err != nil || ok {
+		t.Fatalf("stopping frozen guest reported Freeing=%v %v, want false", ok, err)
+	}
+	// Stopping an active xl guest DOES free 16.5 GiB, enough for a large.
+	if _, err := pool.Exec(ctx, "update projects set state = 'stopping' where slug = 'act-0'"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := scheduler.Freeing(ctx, pool, fleetTarget(), "large", 1<<30, 40<<30, now); err != nil || !ok {
+		t.Fatalf("stopping active xl guest reported Freeing=%v %v, want true", ok, err)
 	}
 }

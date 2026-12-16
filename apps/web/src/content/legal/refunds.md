@@ -6,7 +6,7 @@ effective: 2026-12-08
 
 # Refund policy
 
-repose is sold as a monthly plan through Polar, our merchant of record.
+repose is sold as a monthly or annual plan through Polar, our merchant of record.
 This page says when a charge is refunded and how.
 
 ## The trial and the first charge
@@ -22,13 +22,13 @@ first charge of a plan only.
 
 ## Renewals
 
-A renewal is not refunded for a part of a month. Cancelling stops the next
+A renewal is not refunded for a part period. Cancelling stops the next
 renewal: the plan runs to the end of the period you paid for, your
 machines stop then, and their snapshots are kept for 30 days.
 
 ## Egress overage
 
-Egress past your plan's allowance is added to the next invoice at $0.05 a
+Egress past your plan's allowance is added to the next invoice at $0.02 a
 GB. It is a record of traffic your machines sent and is not refunded,
 unless a fault on our side caused the traffic.
 

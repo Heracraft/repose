@@ -216,6 +216,28 @@ export interface BillingState {
 	payments_down?: boolean;
 	/** The Own hardware trial's end (I-1814), RFC 3339; '' for none started. */
 	own_trial_ends_at?: string;
+	/** Hosted pass or cardless cloud trial grant (I-2111, I-2361). */
+	pass?: {
+		plan: 'solo' | 'plus' | 'pro' | '';
+		kind?: 'pass' | 'cloud_trial';
+		days?: number;
+		disk_gb?: number;
+		egress_gb?: number;
+		ends_in_hours?: number;
+		ended?: boolean;
+	};
+	/** Cardless 7-day Cloud Solo trial eligibility (I-2361). */
+	cloud_trial?: {
+		eligible: boolean;
+		reason: string;
+		plan?: 'solo' | 'plus' | 'pro';
+		days?: number;
+		memory_gb?: number;
+		disk_gb?: number;
+		egress_gb?: number;
+		seats_available?: boolean;
+		card_available?: boolean;
+	};
 }
 
 function adminURL(): string {
@@ -247,7 +269,8 @@ export async function resetBilling(): Promise<void> {
 		intro_used: false,
 		founding_left: 30,
 		own_for_sale: false,
-		payments_down: false
+		payments_down: false,
+		pass: { plan: '' }
 	});
 }
 

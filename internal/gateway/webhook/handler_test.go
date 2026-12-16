@@ -962,3 +962,159 @@ func TestARotatedTokenStopsAtOnceAgainstAWaitingAPI(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// I-2352: a trigger delivery on a resting machine that wakes within
+// TriggerWakeRace (e.g. a paused machine) delivers inline without holding.
+func TestTriggerFastWakeDeliversInline(t *testing.T) {
+	hp := triggerHarness(t)
+	hp.h.cfg.TriggerWakeRace = 500 * time.Millisecond
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	var sawDeadline time.Time
+	hp.api.wakeHook = func(ctx context.Context, pid string) error {
+		sawDeadline, _ = ctx.Deadline()
+		hp.api.setState(pid, ProjectState{ProjectID: pid, GuestIP: "10.42.0.2", State: "running", Resting: false})
+		return nil
+	}
+	w := hp.do(hp.post([]byte(`{"fast":true}`), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("fast trigger wake: %d, want 200", w.Code)
+	}
+	if hp.h.Held() != 0 {
+		t.Fatalf("fast wake held %d deliveries, want 0", hp.h.Held())
+	}
+	if len(hp.app.requests()) != 1 {
+		t.Fatalf("receiver got %d deliveries, want 1", len(hp.app.requests()))
+	}
+	if d := hp.flushed(); len(d) != 1 || d[0].Outcome != "woke" {
+		t.Fatalf("recorded: %+v", d)
+	}
+	if rem := time.Until(sawDeadline); rem < 90*time.Second {
+		t.Fatalf("trigger wake deadline %s, want thaw-sized (~120s)", rem)
+	}
+}
+
+// I-2352: a trigger delivery on a frozen machine whose plan memory is full
+// gets 503 plan_limit synchronously, never a false 202.
+func TestTriggerFrozenPlanLimitReturns503Never202(t *testing.T) {
+	hp := triggerHarness(t)
+	hp.h.cfg.TriggerWakeRace = 500 * time.Millisecond
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	hp.api.wakeErr = paymentRequired{}
+	w := hp.do(hp.post([]byte(`{"ev":1}`), nil))
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "300" {
+		t.Fatalf("plan_limit trigger: %d Retry-After %q, want 503 / 300", w.Code, w.Header().Get("Retry-After"))
+	}
+	if hp.h.Held() != 0 {
+		t.Fatalf("plan_limit held %d deliveries, want 0", hp.h.Held())
+	}
+	if d := hp.flushed(); len(d) != 1 || d[0].Outcome != "plan_limit" {
+		t.Fatalf("recorded: %+v", d)
+	}
+}
+
+// I-2352: a trigger delivery on a frozen machine whose thaw outlasts
+// TriggerWakeRace answers 202 and delivers once the in-flight thaw completes,
+// without firing a second wake.
+func TestTriggerSlowThawPromotesToHoldAndDelivers(t *testing.T) {
+	hp := triggerHarness(t)
+	hp.h.cfg.TriggerWakeRace = 40 * time.Millisecond
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	release := make(chan struct{})
+	hp.api.wakeHook = func(ctx context.Context, pid string) error {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		hp.api.setState(pid, ProjectState{ProjectID: pid, GuestIP: "10.42.0.2", State: "running", Resting: false})
+		return nil
+	}
+	w := hp.do(hp.post([]byte(`{"slow":true}`), map[string]string{"X-Event": "push"}))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("slow thaw trigger: %d, want 202", w.Code)
+	}
+	if len(hp.app.requests()) != 0 {
+		t.Fatalf("delivered before thaw finished")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(hp.app.requests()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := hp.app.requests()
+	if len(got) != 1 || string(got[0].body) != `{"slow":true}` || got[0].header.Get("X-Event") != "push" {
+		t.Fatalf("held delivery: %+v", got)
+	}
+	if n := hp.api.wakes.Load(); n != 1 {
+		t.Fatalf("wakes %d, want 1 (shared in-flight thaw)", n)
+	}
+}
+
+// I-2352: a late plan_limit refusal after promotion to hold() fails
+// immediately with held outcome plan_limit instead of polling for HoldFor.
+func TestTriggerHeldLatePlanLimitFailsImmediately(t *testing.T) {
+	hp := triggerHarness(t)
+	hp.h.cfg.TriggerWakeRace = 30 * time.Millisecond
+	hp.h.cfg.HoldFor = 10 * time.Second
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	release := make(chan struct{})
+	hp.api.wakeHook = func(ctx context.Context, _ string) error {
+		select {
+		case <-release:
+			return paymentRequired{}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	w := hp.do(hp.post([]byte(`{}`), nil))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("%d, want 202", w.Code)
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	var held []Delivery
+	for time.Now().Before(deadline) {
+		hp.flushed()
+		if held = hp.api.heldReported(); len(held) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(held) != 1 || held[0].Outcome != "plan_limit" {
+		t.Fatalf("held reported: %+v, want [plan_limit]", held)
+	}
+}
+
+// I-2352: an app webhook route uses WakeBudget (25 s), bounded by the sender's
+// request context.
+func TestAppRouteWakeBudgetBoundedByRequestContext(t *testing.T) {
+	hp := newHarness(t)
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	var sawDeadline time.Time
+	hp.api.wakeHook = func(ctx context.Context, pid string) error {
+		sawDeadline, _ = ctx.Deadline()
+		hp.api.setState(pid, ProjectState{ProjectID: pid, GuestIP: "10.42.0.2", State: "running", Resting: false})
+		return nil
+	}
+	// Default request: deadline is ~WakeBudget (25 s).
+	w := hp.do(hp.post([]byte(`{}`), nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d, want 200", w.Code)
+	}
+	if rem := time.Until(sawDeadline); rem < 20*time.Second || rem > 26*time.Second {
+		t.Fatalf("app route wake budget %s, want ~25s", rem)
+	}
+	// Shorter sender context wins over WakeBudget.
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	hp.now = hp.now.Add(StateTTL + time.Second)
+	rctx, rcancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer rcancel()
+	req := hp.post([]byte(`{}`), nil).WithContext(rctx)
+	w2 := hp.do(req)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("%d, want 200", w2.Code)
+	}
+	if rem := time.Until(sawDeadline); rem > 4*time.Second {
+		t.Fatalf("sender context did not bound wake budget: %s", rem)
+	}
+}

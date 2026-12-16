@@ -138,12 +138,20 @@ func (a Account) WriteTo(w io.Writer) (int64, error) {
 	if a.Sub == nil {
 		row("subscription", "- (no plan chosen)")
 	} else {
-		row("subscription", fmt.Sprintf("%s %s %s (%d seat(s))", a.Sub.ID, a.Sub.Plan, a.Sub.Status, a.Sub.Seats))
+		row("subscription", fmt.Sprintf("%s %s %s (%s, %d cents, %d seat(s))", a.Sub.ID, a.Sub.Plan, a.Sub.Status, a.Sub.Interval(), a.Sub.CurrentPriceCents(), a.Sub.Seats))
 		row("  next billed", fmtT(a.Sub.NextBilledAt))
 		row("  trial ends", fmtT(a.Sub.TrialEnd))
 		row("  cancels at", fmtT(a.Sub.CancelAt))
-		if a.Sub.ScheduledPlan != nil {
-			row("  scheduled plan", *a.Sub.ScheduledPlan)
+		if a.Sub.ScheduledPlan != nil || a.Sub.ScheduledInterval != nil {
+			sp := a.Sub.Plan
+			if a.Sub.ScheduledPlan != nil {
+				sp = *a.Sub.ScheduledPlan
+			}
+			si := a.Sub.Interval()
+			if a.Sub.ScheduledInterval != nil {
+				si = *a.Sub.ScheduledInterval
+			}
+			row("  scheduled plan", fmt.Sprintf("%s (%s)", sp, si))
 		}
 		row("  overage charged for", fmtT(a.Sub.OverageChargedFor))
 	}

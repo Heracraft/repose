@@ -57,6 +57,10 @@ type Fake struct {
 	// error_code (menu_failed, invalid_argument, unimplemented), and the
 	// Response is not ok.
 	MenuErrorCode string
+	// ClockStep, when true, makes Ping honor clock_unix_ns and report
+	// clock_set=true (DECISIONS I-2353). False simulates an older guestd.
+	ClockStep   bool
+	LastClockNs int64
 }
 
 // New builds a fake with harmless defaults.
@@ -210,10 +214,15 @@ func (f *Fake) answer(req *guestdv1.Request) *guestdv1.Response {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	switch req.GetReq().(type) {
+	switch r := req.GetReq().(type) {
 	case *guestdv1.Request_Ping:
+		clockSet := false
+		if f.ClockStep && r.Ping.GetClockUnixNs() > 0 {
+			f.LastClockNs = r.Ping.GetClockUnixNs()
+			clockSet = true
+		}
 		return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_Ping{Ping: &guestdv1.PingResult{
-			Version: f.Version, UptimeS: f.Uptime, BootId: f.BootID,
+			Version: f.Version, UptimeS: f.Uptime, BootId: f.BootID, ClockSet: clockSet,
 		}}}
 	case *guestdv1.Request_Freeze:
 		f.Frozen = true

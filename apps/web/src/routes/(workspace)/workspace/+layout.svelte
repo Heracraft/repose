@@ -5,6 +5,7 @@
 	import { afterNavigate, pushState, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
+	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { bindWorkspaceShortcuts } from '$lib/workspace/shortcuts';
 	import {
@@ -19,11 +20,22 @@
 	} from '$lib/workspace/shallowRouter';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import { normalizeInspectorMode } from '$lib/workspace/types';
+	import MachineBrowserView from '$lib/workspace/components/inspector/MachineBrowserView.svelte';
 	import WorkspaceShell from '$lib/workspace/components/shell/WorkspaceShell.svelte';
 
 	let { children } = $props();
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
+
+	let hostTick = $state(0);
+	const popoutTarget = $derived.by(() => {
+		void hostTick;
+		return workspaceHost.getPopoutTarget();
+	});
+	const macTitlebar = $derived.by(() => {
+		void hostTick;
+		return workspaceHost.capabilities.macTitlebar;
+	});
 
 	let routerReady = $state(false);
 	const historyStack = new ShallowHistoryStack();
@@ -34,28 +46,36 @@
 	let backTimeout: ReturnType<typeof setTimeout> | null = null;
 	let pendingSnapAfterBack: WorkspaceHistorySnapshot | null = null;
 
-	function currentOverlay(): { overlay: WorkspaceOverlayKind; transientId: number | null } {
+	function currentOverlay(): {
+		overlay: WorkspaceOverlayKind;
+		transientId: number | null;
+		transientDepth: number;
+	} {
 		const topTransient = transientOverlayRegistry.topId;
 		if (topTransient !== null) {
-			return { overlay: 'transient', transientId: topTransient };
+			return {
+				overlay: 'transient',
+				transientId: topTransient,
+				transientDepth: transientOverlayRegistry.depth
+			};
 		}
 		if (workspaceStore.newMachineModalOpen) {
-			return { overlay: 'new_machine', transientId: null };
+			return { overlay: 'new_machine', transientId: null, transientDepth: 0 };
 		}
 		if (workspaceStore.projectSwitcherOpen) {
-			return { overlay: 'switcher', transientId: null };
+			return { overlay: 'switcher', transientId: null, transientDepth: 0 };
 		}
 		if (workspaceStore.paletteOpen) {
-			return { overlay: 'palette', transientId: null };
+			return { overlay: 'palette', transientId: null, transientDepth: 0 };
 		}
 		if (workspaceStore.findInThreadOpen) {
-			return { overlay: 'find', transientId: null };
+			return { overlay: 'find', transientId: null, transientDepth: 0 };
 		}
-		return { overlay: null, transientId: null };
+		return { overlay: null, transientId: null, transientDepth: 0 };
 	}
 
 	function captureSnapshot(): WorkspaceHistorySnapshot {
-		const { overlay, transientId } = currentOverlay();
+		const { overlay, transientId, transientDepth } = currentOverlay();
 		return canonicalizeSnapshot(
 			{
 				machine: workspaceStore.activeMachineSlug,
@@ -68,7 +88,8 @@
 				fileTabId: workspaceStore.activeFileTabId,
 				inspectorFullWidth: workspaceStore.inspectorFullWidth,
 				overlay,
-				transientId
+				transientId,
+				transientDepth
 			},
 			mobileQuery.current
 		);
@@ -173,9 +194,12 @@
 	}
 
 	onMount(() => {
-		const initialMachine = page.params.machine || undefined;
-		const initialThread = page.url.searchParams.get('thread') || undefined;
-		const initialInspector = normalizeInspectorMode(page.url.searchParams.get('inspector'));
+		const initialPopout = workspaceHost.getPopoutTarget();
+		const initialMachine = initialPopout?.machine || page.params.machine || undefined;
+		const initialThread = initialPopout ? undefined : page.url.searchParams.get('thread') || undefined;
+		const initialInspector = initialPopout
+			? undefined
+			: normalizeInspectorMode(page.url.searchParams.get('inspector'));
 
 		lastWrittenUrl = `${window.location.pathname}${window.location.search}`;
 		routerReady = true;
@@ -200,12 +224,37 @@
 			inspector: initialInspector
 		});
 
-		const unbindShortcuts = bindWorkspaceShortcuts();
+		const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts();
+		const unsubHost = subscribeWorkspaceHost(() => {
+			hostTick += 1;
+		});
+		const unbindHostLifecycle =
+			!initialPopout && workspaceHost.bindLifecycle
+				? workspaceHost.bindLifecycle({
+						startDraftThread: () => workspaceStore.startDraftThread(),
+						toggleRail: () => {
+							workspaceStore.railOpen = !workspaceStore.railOpen;
+						},
+						togglePalette: () => {
+							workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
+						},
+						toggleInspector: (mode) => workspaceStore.toggleInspector(mode),
+						openInspector: (mode) => workspaceStore.openInspector(mode),
+						selectMachine: (slug) => workspaceStore.selectMachine(slug),
+						selectThread: (machine, threadId) => workspaceStore.selectThread(machine, threadId),
+						openMachineAccess: (slug) => workspaceStore.openMachineAccess(slug),
+						openPortPreview: (port, opts) => workspaceStore.openPortPreview(port, opts),
+						getMachines: () => workspaceStore.machines,
+						getActiveMachineSlug: () => workspaceStore.activeMachineSlug
+					})
+				: () => {};
 
 		return () => {
 			clearBackTimer();
 			window.removeEventListener('popstate', handlePopState);
 			unbindShortcuts();
+			unsubHost();
+			unbindHostLifecycle();
 			workspaceStore.dispose();
 		};
 	});
@@ -271,7 +320,7 @@
 
 	// Reflect Workspace surface & thread transitions into SvelteKit shallow history.
 	$effect(() => {
-		if (!routerReady || !workspaceStore.initialized || typeof window === 'undefined') return;
+		if (popoutTarget || !routerReady || !workspaceStore.initialized || typeof window === 'undefined') return;
 		// Track every reactive routing ingredient explicitly.
 		const slug = workspaceStore.activeMachineSlug;
 		void workspaceStore.activeThreadId;
@@ -287,6 +336,7 @@
 		void workspaceStore.newMachineModalOpen;
 		void workspaceStore.findInThreadOpen;
 		void transientOverlayRegistry.topId;
+		void transientOverlayRegistry.depth;
 		void mobileQuery.current;
 		if (!slug) return;
 
@@ -296,11 +346,15 @@
 	});
 </script>
 
-<div class="hk ws-root">
+<div class="hk ws-root" class:ws-host-mac-titlebar={macTitlebar}>
 	<main id="main" tabindex="-1" class="ws-app-main">
-		<WorkspaceShell>
-			{@render children()}
-		</WorkspaceShell>
+		{#if popoutTarget?.kind === 'browser'}
+			<MachineBrowserView />
+		{:else}
+			<WorkspaceShell>
+				{@render children()}
+			</WorkspaceShell>
+		{/if}
 	</main>
 </div>
 

@@ -2,9 +2,14 @@
 	import { tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import * as api from '$lib/workspace/api';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
+	import {
+		countActiveThreadsForMachine,
+		restartMachineDescription
+	} from '$lib/workspace/confirmCopy';
 	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
@@ -22,8 +27,10 @@
 	} from '$lib/workspace/relayUi';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import { splitStableMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AttachmentRef,
+		Machine,
 		QueuedMessage,
 		ThreadCheckpointsResponse,
 		ToolStep,
@@ -69,6 +76,7 @@
 	let infoTurnId = $state<string | null>(null);
 
 	let waking = $state(false);
+	let pendingRestartMachine = $state<Machine | null>(null);
 	let forkingTurnId = $state<string | null>(null);
 	let dockedBusy = $state<'grant' | 'deny' | null>(null);
 	let visibleInlineApprovals = $state<Record<string, boolean>>({});
@@ -187,6 +195,26 @@
 			: null
 	);
 	let restarting = $derived(workspaceStore.restartingMachine);
+
+	$effect(() => {
+		if (!pendingRestartMachine) return;
+		return transientOverlayRegistry.register(() => {
+			if (!restarting) pendingRestartMachine = null;
+		});
+	});
+
+	$effect(() => {
+		const target = pendingRestartMachine;
+		if (!target || restarting) return;
+		if (
+			!unavailable ||
+			!machine ||
+			machine.slug !== target.slug ||
+			machine.state !== 'running'
+		) {
+			pendingRestartMachine = null;
+		}
+	});
 
 	let findMatches = $derived.by<string[]>(() => {
 		const q = findQuery.trim().toLowerCase();
@@ -687,24 +715,47 @@
 		try {
 			await workspaceStore.runLifecycle(machine.slug, isStopped ? 'start' : 'wake');
 		} catch (err) {
-			toast.error(
-				err instanceof Error
-					? err.message
-					: isStopped
-						? 'Failed to start machine'
-						: 'Failed to wake machine'
-			);
+			// If store surfaced an inline wakeError banner (e.g. plan_limit with Freeze-on-Swap),
+			// avoid a duplicate error toast.
+			if (workspaceStore.wakeError?.slug !== machine.slug) {
+				toast.error(
+					err instanceof Error
+						? err.message
+						: isStopped
+							? 'Failed to start machine'
+							: 'Failed to wake machine'
+				);
+			}
 		} finally {
 			waking = false;
 		}
 	}
 
-	async function handleRestartMachine(): Promise<void> {
-		if (!machine || restarting) return;
+	async function executeRestartMachine(targetSlug: string): Promise<void> {
+		if (!targetSlug || restarting) return;
 		try {
-			await workspaceStore.restartMachine(machine.slug);
+			await workspaceStore.restartMachine(targetSlug);
 		} catch {
 			// Store already reports the failure toast.
+		}
+	}
+
+	function handleRestartMachine(): void {
+		if (!machine || restarting) return;
+		if (machine.state === 'running') {
+			pendingRestartMachine = machine;
+			return;
+		}
+		void executeRestartMachine(machine.slug);
+	}
+
+	async function confirmRestartMachine(): Promise<void> {
+		const target = pendingRestartMachine;
+		if (!target || restarting) return;
+		try {
+			await executeRestartMachine(target.slug);
+		} finally {
+			pendingRestartMachine = null;
 		}
 	}
 
@@ -984,7 +1035,7 @@
 						class="unavailable-btn ws-interactive"
 						disabled={restarting}
 						aria-busy={restarting}
-						onclick={() => void handleRestartMachine()}
+						onclick={handleRestartMachine}
 					>
 						{restarting ? 'Restarting…' : 'Restart machine'}
 					</button>
@@ -1020,13 +1071,32 @@
 					{/if}
 					<p class="wake-card-body">{wakeError.message}</p>
 					<div class="wake-card-actions">
-						<button
-							type="button"
-							class="rest-wake rest-wake--primary ws-interactive"
-							onclick={() => void workspaceStore.retryWake()}
-						>
-							Retry
-						</button>
+						{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
+							{#each wakeError.swapOptions as opt (opt.key)}
+								<button
+									type="button"
+									class="rest-wake rest-wake--primary ws-interactive"
+									onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
+								>
+									{opt.label}
+								</button>
+							{/each}
+							<button
+								type="button"
+								class="rest-wake ws-interactive"
+								onclick={() => void workspaceStore.retryWake()}
+							>
+								Retry
+							</button>
+						{:else}
+							<button
+								type="button"
+								class="rest-wake rest-wake--primary ws-interactive"
+								onclick={() => void workspaceStore.retryWake()}
+							>
+								Retry
+							</button>
+						{/if}
 						{#if wakeError.isMemoryFull}
 							<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
 								Manage machines
@@ -1104,6 +1174,17 @@
 							<span>{wakeError.message}</span>
 						</span>
 						<div class="rest-banner-actions">
+							{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
+								{#each wakeError.swapOptions as opt (opt.key)}
+									<button
+										type="button"
+										class="rest-wake rest-wake--primary ws-interactive"
+										onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
+									>
+										{opt.label}
+									</button>
+								{/each}
+							{/if}
 							{#if wakeError.isMemoryFull}
 								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
 									Manage machines
@@ -1111,7 +1192,9 @@
 							{/if}
 							<button
 								type="button"
-								class="rest-wake rest-wake--primary ws-interactive"
+								class="rest-wake {wakeError.isMemoryFull && wakeError.swapOptions?.length
+									? ''
+									: 'rest-wake--primary'} ws-interactive"
 								onclick={() => void workspaceStore.retryWake()}
 							>
 								Retry
@@ -1860,6 +1943,17 @@
 							<span>{wakeError.message}</span>
 						</span>
 						<div class="rest-banner-actions">
+							{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
+								{#each wakeError.swapOptions as opt (opt.key)}
+									<button
+										type="button"
+										class="rest-wake rest-wake--primary ws-interactive"
+										onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
+									>
+										{opt.label}
+									</button>
+								{/each}
+							{/if}
 							{#if wakeError.isMemoryFull}
 								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
 									Manage machines
@@ -1867,7 +1961,9 @@
 							{/if}
 							<button
 								type="button"
-								class="rest-wake rest-wake--primary ws-interactive"
+								class="rest-wake {wakeError.isMemoryFull && wakeError.swapOptions?.length
+									? ''
+									: 'rest-wake--primary'} ws-interactive"
 								onclick={() => void workspaceStore.retryWake()}
 							>
 								Retry
@@ -1978,6 +2074,28 @@
 	onCancel={closeRewindDialog}
 	onConfirm={(revertFiles) => void confirmRewind(revertFiles)}
 	onInspectDiff={(ordinal) => workspaceStore.openChanges({ turnOrdinal: ordinal })}
+/>
+
+<ConfirmDialog
+	open={pendingRestartMachine !== null}
+	title={pendingRestartMachine
+		? `Restart ${pendingRestartMachine.name || pendingRestartMachine.slug}?`
+		: 'Restart machine?'}
+	description={pendingRestartMachine
+		? restartMachineDescription(
+				pendingRestartMachine.name || pendingRestartMachine.slug,
+				countActiveThreadsForMachine(workspaceStore.threads, pendingRestartMachine.slug)
+			)
+		: undefined}
+	confirmLabel="Restart"
+	busyLabel="Restarting…"
+	tone="danger"
+	busy={restarting}
+	testid="ws-confirm-restart-machine"
+	onconfirm={() => void confirmRestartMachine()}
+	onclose={() => {
+		if (!restarting) pendingRestartMachine = null;
+	}}
 />
 
 <style>

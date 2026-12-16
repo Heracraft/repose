@@ -90,6 +90,12 @@ const (
 	Feature = "pause"
 	// TickInterval is how often the rule runs.
 	TickInterval = time.Minute
+	// TrialSamples is the tighter idle pause cadence for unpaid cardless cloud
+	// trials (DECISIONS I-2362): 10 quiet one-minute samples instead of 15.
+	TrialSamples = 10
+	// TrialFreezeAfterDefault is the default total idle time before freezing
+	// an unpaid cloud trial (20m total = 10m pause + 10m paused).
+	TrialFreezeAfterDefault = 20 * time.Minute
 	// WakeTimeout is the api's own deadline for a wake. A pause wakes in
 	// milliseconds, but a Mac's rest by save is a restore that took 9 to
 	// 31 s after builds (d2-lab, 2026-11-27 09:15Z), and at 8 s every
@@ -129,6 +135,17 @@ var ErrNoHost = errors.New("resting: the project's host is not connected")
 // ErrTimeout is a wake the host did not answer within WakeTimeout.
 var ErrTimeout = errors.New("resting: the host did not answer the wake")
 
+// ErrHostBusy is a thaw refused because the host currently has no free
+// RAM (DECISIONS I-2582). The save stays intact and the caller may retry.
+var ErrHostBusy = hostBusyError{}
+
+type hostBusyError struct{}
+
+func (hostBusyError) Error() string {
+	return "the host is temporarily busy and cannot thaw this machine right now; try again shortly"
+}
+func (hostBusyError) HostBusy() bool { return true }
+
 // Service runs the rule and serves wakes.
 type Service struct {
 	pool *db.Pool
@@ -140,6 +157,11 @@ type Service struct {
 	// came from a host the command was not sent to (DECISIONS I-1368,
 	// repose_api_host_reports_refused_total{reason="foreign_command"}).
 	Metrics *metrics.M
+	// TrialPauseAfter and TrialFreezeAfter configure the tighter idle
+	// rest/freeze cadence for unpaid cardless cloud trials (DECISIONS I-2362).
+	// Zero uses the defaults (10m pause, 20m total idle-to-freeze).
+	TrialPauseAfter  time.Duration
+	TrialFreezeAfter time.Duration
 
 	mu sync.Mutex
 	// waiting maps a wake's command_id to the channel its result lands
@@ -182,6 +204,10 @@ type Service struct {
 	refusals    map[uuid.UUID]refusal
 	months      map[string]bool
 	lastVerdict time.Time
+	// runCtx is Run's context when Run is active; wakeShared uses it so a
+	// single caller cancelling early (such as a webhook sender timing out)
+	// does not abort a shared thaw for other callers (DECISIONS I-2352).
+	runCtx context.Context
 }
 
 // refusal is the word hostd refused a pause with, and when.
@@ -224,6 +250,14 @@ func New(pool *db.Pool, send Sender, log *slog.Logger) *Service {
 // hourly jobs' lock is gated on the first five minutes of the hour, which
 // would run this rule twelve times a day.
 func (s *Service) Run(ctx context.Context) {
+	s.mu.Lock()
+	s.runCtx = ctx
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.runCtx = nil
+		s.mu.Unlock()
+	}()
 	for ctx.Err() == nil {
 		release, ok, err := db.TryLock(ctx, s.pool, db.LockResting)
 		if err != nil {
@@ -264,11 +298,49 @@ type Candidate struct {
 	// it is counted, and that count is the only way to know what the rule
 	// would do to a fleet before it does it (DECISIONS I-844).
 	HostPauses bool
-	// StayPaused is whether the machine has a webhook URL: its rest
-	// stays paused and is never frozen, because a sender waits at most a
-	// few seconds for an answer and a thaw can take longer (DECISIONS
-	// I-1818).
+	// StayPaused is kept on the struct for compatibility with PauseGuest's
+	// wire field; webhook machines now freeze to disk and wake on delivery
+	// (DECISIONS I-2352), and unpaid cloud trials never set StayPaused
+	// (I-2362), so Candidates always leaves it false.
 	StayPaused bool
+	// CloudTrial is whether this fleet machine belongs to an unpaid cardless
+	// Cloud Solo trial, which gets the tighter pause/freeze cadence (I-2362).
+	CloudTrial bool
+}
+
+// cloudTrialFleetSQL is true when a project runs on repose's fleet and its
+// owner is currently on an active unpaid cardless Cloud Solo trial with no
+// live paid subscription (DECISIONS I-2362). $1 is now.
+const cloudTrialFleetSQL = `(h.owner_account_id is null and exists (
+	select 1 from user_passes up join users u on u.id = up.user_id
+	where up.user_id = p.user_id and up.kind = 'cloud_trial'
+	  and up.closed_at is null and up.ends_at > $1
+	  and u.billing_status <> 'exempt' and u.deleted_at is null
+	  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))
+))`
+
+func (s *Service) trialPauseSamples() int {
+	if s.TrialPauseAfter > 0 {
+		n := int(s.TrialPauseAfter / time.Minute)
+		if n < 1 {
+			n = 1
+		}
+		return n
+	}
+	return TrialSamples
+}
+
+func (s *Service) trialFreezeAfterPause() time.Duration {
+	pause := time.Duration(s.trialPauseSamples()) * time.Minute
+	total := s.TrialFreezeAfter
+	if total <= 0 {
+		total = TrialFreezeAfterDefault
+	}
+	after := total - pause
+	if after < time.Minute {
+		after = time.Minute
+	}
+	return after
 }
 
 // quietSQL is one sample that counts toward a rest: nobody and no agent
@@ -278,25 +350,14 @@ const quietSQL = `(not ` + idle.UsedSQL + ` and cpu_ns < $5 and net_rx + net_tx 
 
 // candidatesSQL is the whole rule in one read: the row's own terms, the
 // op, session and question terms that exist only here, and the last
-// Samples samples of each candidate.
-//
-// An open `repose-ask` question holds a machine awake (DECISIONS I-822).
-// A question is stored with a wall-clock expiry inside the guest
-// (internal/guestd/questions), and the guest's clock keeps running while
-// it rests -- measured on host-stg-01 across a 35 minute pause -- while
-// the sweep that expires questions cannot, because the vCPUs are
-// stopped. So a machine that rested an hour comes back with every open
-// question already past its expiry, and the first sweep after the wake
-// closes them: the agent waiting on one is told nobody answered. The
-// agent is in `needs_input`, which the rule otherwise lets rest, so this
-// term is what makes that safe.
+// Samples (or TrialSamples for unpaid cloud trials) samples of each candidate.
 const candidatesSQL = `with cand as (
 	select p.id, p.host_id, p.guest_id, coalesce($3 = any(h.features), false) as pauses,
-	       exists (select 1 from webhook_routes w where w.project_id = p.id) as stay_paused
+	       ` + cloudTrialFleetSQL + ` as cloud_trial
 	  from projects p join hosts h on h.id = p.host_id
 	 where p.state = 'running' and p.destroyed_at is null and not p.host_unreachable
-	   and not p.keep_awake and p.resting_since is null and p.guest_id is not null
-	   and p.started_at is not null and p.started_at <= $2
+	   and (not p.keep_awake or ` + cloudTrialFleetSQL + `) and p.resting_since is null and p.guest_id is not null
+	   and p.started_at is not null and p.started_at <= case when ` + cloudTrialFleetSQL + ` then $11::timestamptz else $2::timestamptz end
 	   and h.state = 'ready'
 	   and not exists (select 1 from ops o where o.project_id = p.id and o.state in ('pending','running'))
 	   and not exists (select 1 from gateway_sessions gs where gs.project_id = p.id and gs.opened_at > $4)
@@ -307,34 +368,26 @@ const candidatesSQL = `with cand as (
 	       row_number() over (partition by c.id order by m.ts desc) as rn
 	  from cand c join meter_samples m on m.project_id = c.id and m.ts >= $7 and m.ts <= $1
 )
-select c.id, c.host_id, c.guest_id, c.pauses, c.stay_paused from cand c join last l on l.id = c.id and l.rn <= $8::bigint
- group by c.id, c.host_id, c.guest_id, c.pauses, c.stay_paused
-having count(*) = $8::bigint and min(l.ts) >= $9 and max(l.ts) >= $10
-   and count(*) filter (where l.quiet) = $8::bigint`
+select c.id, c.host_id, c.guest_id, c.pauses, c.cloud_trial
+  from cand c join last l on l.id = c.id and l.rn <= case when c.cloud_trial then $12::bigint else $8::bigint end
+ group by c.id, c.host_id, c.guest_id, c.pauses, c.cloud_trial
+having count(*) = case when c.cloud_trial then $12::bigint else $8::bigint end
+   and min(l.ts) >= case when c.cloud_trial then $13::timestamptz else $9::timestamptz end
+   and max(l.ts) >= $10
+   and count(*) filter (where l.quiet) = case when c.cloud_trial then $12::bigint else $8::bigint end`
 
 // Candidates reads the rule for EVERY running project, and says of each
-// whether its host takes pauses (DECISIONS I-844). The feature gates the
-// pause, not the rule: a host with `pauseIdle` off yields candidates that
-// are counted and sent nowhere, which is the only way to learn what this
-// rule would do to a fleet before it does it. The gate used to sit in the
-// WHERE clause, so a host with the switch off produced no rows and the
-// days before a release said nothing at all.
-//
-// Two terms bound how old the evidence may be, and the tighter one is
-// the oldest-sample term, not the freshness one: with samples a minute
-// apart the 15th is 14 minutes behind the newest, so `min(ts) >= now -
-// Window` already requires the NEWEST to be within Window - 14m. That is
-// the real freshness budget, and it is what the slack in Window buys.
-// The `max(ts) >= now - idle.Fresh` term is kept as the floor it is named
-// for -- a host that stopped reporting says nothing about who is attached
-// -- and it binds only if Window ever grows past idle.Fresh + 14m.
-// Every way this arithmetic can be wrong returns FEWER candidates: a
-// rest delayed, never a pause on a machine somebody is using.
+// whether its host takes pauses (DECISIONS I-844).
 func (s *Service) Candidates(ctx context.Context, now time.Time) ([]Candidate, error) {
+	trialSamples := s.trialPauseSamples()
+	trialUpFor := time.Duration(trialSamples) * time.Minute
+	trialWindow := time.Duration(trialSamples+4) * time.Minute
+	lookback := max(2*Window, 2*trialWindow)
 	rows, err := s.pool.Query(ctx, candidatesSQL,
 		now, now.Add(-UpFor), Feature, now.Add(-SessionWindow),
 		int64(CPUNsPerSample), int64(NetBytesPerSample),
-		now.Add(-2*Window), Samples, now.Add(-Window), now.Add(-idle.Fresh))
+		now.Add(-lookback), Samples, now.Add(-Window), now.Add(-idle.Fresh),
+		now.Add(-trialUpFor), trialSamples, now.Add(-trialWindow))
 	if err != nil {
 		return nil, fmt.Errorf("read the rest rule: %w", err)
 	}
@@ -342,7 +395,7 @@ func (s *Service) Candidates(ctx context.Context, now time.Time) ([]Candidate, e
 	var out []Candidate
 	for rows.Next() {
 		var c Candidate
-		if err := rows.Scan(&c.ProjectID, &c.HostID, &c.GuestID, &c.HostPauses, &c.StayPaused); err != nil {
+		if err := rows.Scan(&c.ProjectID, &c.HostID, &c.GuestID, &c.HostPauses, &c.CloudTrial); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -411,8 +464,12 @@ func (s *Service) sendPause(ctx context.Context, c Candidate, now time.Time) err
 	s.mu.Lock()
 	s.pauses[cmdID] = pauseRec{project: c.ProjectID, at: now, host: c.HostID}
 	s.mu.Unlock()
-	cmd := &hostdv1.Command{CommandId: cmdID.String(), Cmd: &hostdv1.Command_PauseGuest{
-		PauseGuest: &hostdv1.PauseGuest{GuestId: c.GuestID.String(), Reason: ReasonIdle, StayPaused: c.StayPaused}}}
+	pg := &hostdv1.PauseGuest{GuestId: c.GuestID.String(), Reason: ReasonIdle, StayPaused: c.StayPaused}
+	if c.CloudTrial {
+		pg.StayPaused = false
+		pg.FreezeAfterS = uint32(s.trialFreezeAfterPause().Seconds())
+	}
+	cmd := &hostdv1.Command{CommandId: cmdID.String(), Cmd: &hostdv1.Command_PauseGuest{PauseGuest: pg}}
 	if err := s.send.Send(ctx, c.HostID, cmd); err != nil {
 		s.mu.Lock()
 		delete(s.pauses, cmdID)
@@ -420,6 +477,62 @@ func (s *Service) sendPause(ctx context.Context, c Candidate, now time.Time) err
 		return err
 	}
 	return nil
+}
+
+// PauseNow sends a PauseGuest command and waits for the host's PauseResult
+// (up to WakeTimeout or ctx deadline), updating resting_since when accepted.
+// Used by abuse.Guard.CheckTrialCPU so a host refusal triggers the
+// snapshot-stop fallback rather than falsely marking the machine frozen
+// (DECISIONS I-2362).
+func (s *Service) PauseNow(ctx context.Context, projectID, hostID, guestID uuid.UUID, reason string, freezeAfterS uint32) (bool, string, error) {
+	cmdID := store.NewID()
+	ch := make(chan *hostdv1.Result, 1)
+	s.mu.Lock()
+	s.waiting[cmdID] = wakeWait{ch: ch, host: hostID}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.waiting, cmdID)
+		s.mu.Unlock()
+	}()
+	cmd := &hostdv1.Command{
+		CommandId: cmdID.String(),
+		Cmd: &hostdv1.Command_PauseGuest{
+			PauseGuest: &hostdv1.PauseGuest{
+				GuestId:      guestID.String(),
+				Reason:       reason,
+				StayPaused:   false,
+				FreezeAfterS: freezeAfterS,
+			},
+		},
+	}
+	if err := s.send.Send(ctx, hostID, cmd); err != nil {
+		return false, "", err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, WakeTimeout)
+	defer cancel()
+	select {
+	case r := <-ch:
+		if !r.Ok {
+			return false, r.GetError().GetCode(), nil
+		}
+		p := r.GetPause()
+		if p == nil || !p.Paused {
+			why := "unknown"
+			if p != nil && p.WhyNot != "" {
+				why = p.WhyNot
+			}
+			return false, why, nil
+		}
+		at := time.Unix(p.At, 0).UTC()
+		if p.At == 0 {
+			at = s.Now().UTC()
+		}
+		_, _ = s.pool.Exec(ctx, "update projects set resting_since = coalesce(resting_since, $2) where id = $1 and state = 'running'", projectID, at)
+		return true, "", nil
+	case <-waitCtx.Done():
+		return false, "timeout", waitCtx.Err()
+	}
 }
 
 // prune drops the records of pauses whose result never came, and the
@@ -510,25 +623,44 @@ func (s *Service) wakeShared(ctx context.Context, projectID uuid.UUID, reason st
 	}
 	w := &wake{done: make(chan struct{})}
 	s.flight[projectID] = w
+	runCtx := s.runCtx
 	s.mu.Unlock()
-	w.res, w.err = s.wake(ctx, projectID, reason)
-	close(w.done)
-	s.mu.Lock()
-	delete(s.flight, projectID)
-	// A wake that reached the guest clears the mark; ErrNoHost does not
-	// set one, since the host coming back is exactly the retry that
-	// should go straight through.
-	// Nor does a refusal of the plan's memory (I-1934): the user stops
-	// another machine and tries again at once.
-	var refused interface{ PaymentRequired() string }
-	switch {
-	case w.err == nil:
-		delete(s.lastFail, projectID)
-	case errors.As(w.err, &refused):
-	case !errors.Is(w.err, ErrNoHost):
-		s.lastFail[projectID] = failedWake{at: s.Now(), err: w.err}
+	finish := func(res *hostdv1.WakeResult, err error) {
+		w.res, w.err = res, err
+		close(w.done)
+		s.mu.Lock()
+		delete(s.flight, projectID)
+		// A wake that reached the guest clears the mark; ErrNoHost does not
+		// set one, since the host coming back is exactly the retry that
+		// should go straight through.
+		// Nor does a refusal of the plan's memory (I-1934): the user stops
+		// another machine and tries again at once.
+		var refused interface{ PaymentRequired() string }
+		switch {
+		case w.err == nil:
+			delete(s.lastFail, projectID)
+		case errors.As(w.err, &refused):
+		case !errors.Is(w.err, ErrNoHost):
+			s.lastFail[projectID] = failedWake{at: s.Now(), err: w.err}
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
+	if runCtx != nil {
+		go func() {
+			wctx, cancel := context.WithTimeout(runCtx, WakeTimeout)
+			defer cancel()
+			res, err := s.wake(wctx, projectID, reason)
+			finish(res, err)
+		}()
+		select {
+		case <-w.done:
+			return w.res, w.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	res, err := s.wake(ctx, projectID, reason)
+	finish(res, err)
 	return w.res, w.err
 }
 
@@ -560,9 +692,24 @@ func (s *Service) wake(ctx context.Context, projectID uuid.UUID, reason string) 
 	if !pauses && since == nil {
 		return &hostdv1.WakeResult{}, nil
 	}
+	var wasFrozen bool
+	if since != nil {
+		_ = s.pool.QueryRow(ctx, `select resting_tier = 'frozen' and resting_tier_at >= resting_since from projects where id = $1`, projectID).Scan(&wasFrozen)
+	}
 	if since != nil && s.Thaw != nil {
 		if err := s.Thaw(ctx, projectID); err != nil {
 			return nil, err
+		}
+	}
+	restoreFrozen := func() {
+		if !wasFrozen {
+			return
+		}
+		if _, rerr := s.pool.Exec(context.WithoutCancel(ctx), `update projects
+			set resting_tier = 'frozen',
+			    resting_tier_at = greatest(coalesce(resting_tier_at, now()), resting_since)
+			where id = $1 and resting_since is not null and resting_tier is null`, projectID); rerr != nil {
+			s.log.Warn("failed to restore resting_tier=frozen after unsuccessful wake", "event", "guest_wake_fail", "project_id", projectID.String(), "err", rerr.Error())
 		}
 	}
 	cmdID := store.NewID()
@@ -579,6 +726,7 @@ func (s *Service) wake(ctx context.Context, projectID uuid.UUID, reason string) 
 		WakeGuest: &hostdv1.WakeGuest{GuestId: guestID.String(), Reason: reason}}}
 	started := s.Now()
 	if err := s.send.Send(ctx, *hostID, cmd); err != nil {
+		restoreFrozen()
 		s.log.Warn("wake not sent", "event", "guest_wake_fail", "project_id", projectID.String(), "reason", reason, "cause", "host_not_connected")
 		return nil, ErrNoHost
 	}
@@ -595,6 +743,18 @@ func (s *Service) wake(ctx context.Context, projectID uuid.UUID, reason string) 
 	if !res.Ok {
 		code := res.GetError().GetCode()
 		s.log.Warn("wake refused", "event", "guest_wake_fail", "project_id", projectID.String(), "reason", reason, "cause", code)
+		if code == "insufficient_capacity" {
+			// Host RAM was full during thaw; hostd kept the save intact
+			// (DECISIONS I-2582). Immediately restore resting_tier='frozen'
+			// so plan memory is not falsely pinned until the next sample.
+			if _, rerr := s.pool.Exec(ctx, `update projects
+				set resting_tier = 'frozen',
+				    resting_tier_at = greatest(coalesce(resting_tier_at, now()), resting_since)
+				where id = $1 and state = 'running' and resting_since is not null`, projectID); rerr != nil {
+				s.log.Warn("frozen tier not restored after host_busy thaw", "event", "guest_wake_fail", "project_id", projectID.String(), "err", rerr.Error())
+			}
+			return nil, ErrHostBusy
+		}
 		return nil, fmt.Errorf("resting: wake refused: %s", code)
 	}
 	wr := res.GetWake()

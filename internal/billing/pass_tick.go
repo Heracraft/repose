@@ -34,15 +34,18 @@ func (d *Dunning) passes(ctx context.Context, now time.Time) PassTickResult {
 	noPlan := `u.billing_status <> 'exempt' and u.deleted_at is null
 		and not exists (select 1 from subscriptions s where s.user_id = u.id and s.status in ('trialing', 'active', 'past_due'))`
 
-	// Warn: 3 days and 1 day before ends_at, at most two emails per pass.
+	// Warn: 3 days and 1 day before ends_at for invite passes (I-2112), and
+	// 2 days (Day 5) and 1 day (Day 6) before ends_at for 7-day cardless cloud
+	// trials (I-2362), at most two emails per pass.
 	type warnRow struct {
 		passID uuid.UUID
 		userID uuid.UUID
 		plan   string
+		kind   string
 		starts time.Time
 		ends   time.Time
 	}
-	rows, err := d.pool.Query(ctx, `select up.id, up.user_id, up.plan, up.starts_at, up.ends_at
+	rows, err := d.pool.Query(ctx, `select up.id, up.user_id, up.plan, up.kind, up.starts_at, up.ends_at
 		from user_passes up join users u on u.id = up.user_id
 		where up.closed_at is null and up.ends_at > $1 and up.ends_at <= $2 and `+noPlan+`
 		order by up.ends_at`, now, now.Add(PassWarnWindow))
@@ -52,13 +55,17 @@ func (d *Dunning) passes(ctx context.Context, now time.Time) PassTickResult {
 	} else {
 		warns, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (warnRow, error) {
 			var x warnRow
-			return x, r.Scan(&x.passID, &x.userID, &x.plan, &x.starts, &x.ends)
+			return x, r.Scan(&x.passID, &x.userID, &x.plan, &x.kind, &x.starts, &x.ends)
 		})
 		if err != nil {
 			fail("warn", uuid.Nil, err)
 		}
 	}
 	for _, w := range warns {
+		isTrial := w.kind == PassKindCloudTrial
+		if isTrial && w.ends.Sub(now) > CloudTrialWarnWindow {
+			continue
+		}
 		want := 1
 		if w.ends.Sub(now) <= 24*time.Hour {
 			want = 2
@@ -75,6 +82,7 @@ func (d *Dunning) passes(ctx context.Context, now time.Time) PassTickResult {
 		amount := d.passRenewalPrice(ctx, w.userID, plan)
 		if _, err := events.InsertAccount(ctx, d.pool, w.userID, now, KindPassEnding, PassEndingPayload{
 			Plan:        plan.ID,
+			Trial:       isTrial,
 			AmountCents: amount,
 			EndsAt:      w.ends.UTC(),
 		}); err != nil {
@@ -91,10 +99,11 @@ func (d *Dunning) passes(ctx context.Context, now time.Time) PassTickResult {
 		userID uuid.UUID
 		handle string
 		plan   string
+		kind   string
 		starts time.Time
 		ends   time.Time
 	}
-	rows, err = d.pool.Query(ctx, `select up.id, up.user_id, u.handle, up.plan, up.starts_at, up.ends_at
+	rows, err = d.pool.Query(ctx, `select up.id, up.user_id, u.handle, up.plan, up.kind, up.starts_at, up.ends_at
 		from user_passes up join users u on u.id = up.user_id
 		where up.closed_at is null and up.ends_at <= $1 and u.billing_status <> 'exempt' and u.deleted_at is null
 		order by up.ends_at`, now)
@@ -104,14 +113,14 @@ func (d *Dunning) passes(ctx context.Context, now time.Time) PassTickResult {
 	} else {
 		ended, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (endRow, error) {
 			var x endRow
-			return x, r.Scan(&x.passID, &x.userID, &x.handle, &x.plan, &x.starts, &x.ends)
+			return x, r.Scan(&x.passID, &x.userID, &x.handle, &x.plan, &x.kind, &x.starts, &x.ends)
 		})
 		if err != nil {
 			fail("end", uuid.Nil, err)
 		}
 	}
 	for _, a := range ended {
-		st, done, err := d.endPass(ctx, a.passID, a.userID, a.handle, a.plan, a.starts, a.ends, now)
+		st, done, err := d.endPass(ctx, a.passID, a.userID, a.handle, a.plan, a.kind == PassKindCloudTrial, a.starts, a.ends, now)
 		if err != nil {
 			fail("end", a.userID, err)
 			continue
@@ -136,7 +145,7 @@ func (d *Dunning) passRenewalPrice(ctx context.Context, userID uuid.UUID, plan P
 	return plan.PriceCents
 }
 
-func (d *Dunning) endPass(ctx context.Context, passID, userID uuid.UUID, handle, planID string, starts, ends, now time.Time) (*Stopped, bool, error) {
+func (d *Dunning) endPass(ctx context.Context, passID, userID uuid.UUID, handle, planID string, isTrial bool, starts, ends, now time.Time) (*Stopped, bool, error) {
 	sub, err := LiveSubscription(ctx, d.pool, userID)
 	if err != nil {
 		return nil, false, err
@@ -178,6 +187,7 @@ func (d *Dunning) endPass(ctx context.Context, passID, userID uuid.UUID, handle,
 			ret := ends.UTC().Add(RetentionDays * 24 * time.Hour)
 			if _, err := events.InsertAccount(ctx, d.pool, userID, now, KindPassEnded, PassEndingPayload{
 				Plan:           plan.ID,
+				Trial:          isTrial,
 				AmountCents:    d.passRenewalPrice(ctx, userID, plan),
 				EndsAt:         ends.UTC(),
 				RetentionUntil: &ret,

@@ -118,6 +118,7 @@ type stageFileInfo struct {
 
 func uploadStageDir() (string, error) {
 	if uploadStageDirOverride != "" {
+		guardTestPath(uploadStageDirOverride, "uploadStageDir")
 		if err := os.MkdirAll(uploadStageDirOverride, 0o700); err != nil {
 			return "", err
 		}
@@ -128,6 +129,7 @@ func uploadStageDir() (string, error) {
 		base = os.TempDir()
 	}
 	dir := filepath.Join(base, "repose", "upload-stage")
+	guardTestPath(dir, "uploadStageDir")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

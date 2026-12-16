@@ -1,5 +1,7 @@
 import { toast } from 'svelte-sonner';
 import { ApiError } from '$lib/api/errors';
+import type { PlanLimitHolder } from '$lib/api/types';
+import { parsePlanLimitHolders, pickFreezeSwapOptions, type FreezeSwapOption } from '$lib/refusal';
 import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
 import { mergeRewoundPrompt } from './checkpoints';
@@ -15,6 +17,11 @@ import {
 	pickDefaultHostedSlug
 } from './hosted';
 import { isMachineTransitional } from './machineState';
+import {
+	normalizePreviewPath,
+	setWorkspacePortPreviewOpener,
+	workspaceHost
+} from './host';
 import { workspaceMode } from './mode.svelte';
 import { filterPreviewablePorts, pickPreferredPreviewPort } from './ports';
 import { applyRelayDeliveryUpdate, upsertRelayMessage } from './relayUi';
@@ -22,8 +29,11 @@ import type { WorkspaceHistorySnapshot } from './shallowRouter';
 import { transientOverlayRegistry } from './transientOverlay.svelte';
 import {
 	assignThreadToGroup,
+	defaultSidebarOrgState,
 	loadSidebarOrgState,
 	makeThreadKey,
+	mergeLegacySidebarOrgWrite,
+	readSidebarOrgWriterRev,
 	saveSidebarOrgState,
 	SIDEBAR_ORG_STORAGE_KEY,
 	type SidebarOrgState
@@ -34,6 +44,7 @@ import {
 	defaultWorkspaceSyncMeta,
 	hasNonDefaultWorkspaceState,
 	loadWorkspaceSyncMeta,
+	mergeWorkspaceSyncMeta,
 	normalizeSyncedWorkspaceState,
 	reconcileRemoteWorkspaceState,
 	saveWorkspaceSyncMeta,
@@ -104,11 +115,11 @@ const FLEET_POLL_STEADY_MS = 20_000;
 const RESUME_FOCUS_STALE_MS = 15_000;
 const HIDDEN_RECONNECT_SSE_MS = 15_000;
 // Coalesces rapid structural UI edits (groups, sort/view mode, preferences) before PUT /v1/me/workspace-state.
-const WORKSPACE_STATE_PUSH_FAST_MS = 350;
-// Coalesces passive read/visited timestamp updates before PUT /v1/me/workspace-state.
-const WORKSPACE_STATE_PUSH_PASSIVE_MS = 2_000;
+const WORKSPACE_STATE_PUSH_FAST_MS = 400;
+// Coalesces passive read/visited timestamp updates before PUT /v1/me/workspace-state (flushes immediately on hide/pagehide).
+const WORKSPACE_STATE_PUSH_PASSIVE_MS = 30_000;
 // Minimum interval between conditional GET /v1/me/workspace-state checks during steady fleet polling.
-const WORKSPACE_STATE_POLL_MIN_MS = 15_000;
+const WORKSPACE_STATE_POLL_MIN_MS = 30_000;
 // Bounds 409 optimistic-concurrency merge retries per push attempt.
 const WORKSPACE_STATE_MAX_CONFLICT_RETRIES = 3;
 
@@ -123,11 +134,40 @@ export interface WakingState {
 export interface WakeErrorState {
 	slug: string;
 	tier: 'paused' | 'frozen' | 'stopped';
+	action?: 'wake' | 'start';
 	threadId?: string;
 	threadTitle?: string;
 	message: string;
 	code?: string;
 	isMemoryFull: boolean;
+	isHostBusy?: boolean;
+	holders?: PlanLimitHolder[];
+	swapOptions?: FreezeSwapOption[];
+}
+
+function isHostBusyError(err: unknown): boolean {
+	if (err instanceof ApiError) {
+		return err.code === 'host_busy' || err.detail?.reason === 'host_busy';
+	}
+	if (err instanceof api.WorkspaceApiError) {
+		return err.code === 'host_busy';
+	}
+	return false;
+}
+
+function extractPlanLimitSwap(
+	err: unknown,
+	targetSlug: string,
+	targetClass?: string
+): { holders: PlanLimitHolder[]; swapOptions: FreezeSwapOption[] } {
+	if (err instanceof ApiError) {
+		const holders = parsePlanLimitHolders(err.detail);
+		return {
+			holders,
+			swapOptions: pickFreezeSwapOptions(holders, targetSlug, err.detail, targetClass)
+		};
+	}
+	return { holders: [], swapOptions: [] };
 }
 
 interface CachedMachineResources {
@@ -254,12 +294,15 @@ export interface WorkspaceStoreAPI {
 	draftNewThread: boolean;
 	readonly draftTargetGroupId: string | null;
 	readonly sidebarOrgNonce: number;
+	readSidebarOrg(fallback?: SidebarOrgState): SidebarOrgState;
 	commitSidebarOrg(
 		next: SidebarOrgState,
 		urgency?: 'structural' | 'passive' | 'local_only'
 	): void;
 	syncWorkspaceState(opts?: { passive?: boolean; force?: boolean }): Promise<void>;
 	previewTarget: PreviewTarget;
+	readonly previewPortUserPicked: boolean;
+	isRemoteMachineReachable(machine?: Machine): boolean;
 	selectedDiffPath: string | null;
 	paletteOpen: boolean;
 	projectSwitcherOpen: boolean;
@@ -336,7 +379,7 @@ export interface WorkspaceStoreAPI {
 	toggleInspector(mode: InspectorMode): void;
 	toggleInspectorFullWidth(): void;
 	openBrowser(): void;
-	openPortPreview(port: number, opts?: { userPicked?: boolean }): void;
+	openPortPreview(port: number, opts?: { userPicked?: boolean; path?: string }): void;
 	openSharedBrowser(): void;
 	openFile(
 		path: string,
@@ -1067,7 +1110,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#draftTargetGroupId = $state<string | null>(null);
 	#sidebarOrgNonce = $state<number>(0);
 	#previewTarget = $state<PreviewTarget>({ kind: 'browser' });
-	#previewPortUserPicked = false;
+	#previewPortUserPicked = $state<boolean>(false);
 	#selectedDiffPath = $state<string | null>(null);
 	#activeTerminalId = $state<string | null>(null);
 	#openFileTabs = $state<OpenFileTab[]>([]);
@@ -1095,6 +1138,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#focusHandler: (() => void) | null = null;
 	#storageHandler: ((ev: StorageEvent) => void) | null = null;
 	#syncMeta: WorkspaceSyncMeta = defaultWorkspaceSyncMeta();
+	#sidebarOrgWriterRev = 0;
+	#lastTrustedSidebarOrg: SidebarOrgState = defaultSidebarOrgState();
 	#workspaceStatePushTimer: ReturnType<typeof setTimeout> | null = null;
 	#workspaceStatePushDelayMs = 0;
 	#workspaceStatePushInFlight: Promise<void> | null = null;
@@ -1157,6 +1202,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#draftTimestamps = restored.timestamps;
 			this.#persistedDefaultModels = loadPersistedDefaultModels();
 			this.#syncMeta = loadWorkspaceSyncMeta();
+			this.#sidebarOrgWriterRev = readSidebarOrgWriterRev();
+			this.#lastTrustedSidebarOrg = loadSidebarOrgState();
 			if (this.#persistedDefaultModels.global) {
 				this.#draftAgent = this.#persistedDefaultModels.global.agent;
 				this.#draftModel = this.#persistedDefaultModels.global.model;
@@ -1191,16 +1238,51 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#queriedMachines;
 	}
 
-	#recordQueriedMachines(slugs: Iterable<string>): void {
-		const missing: string[] = [];
+	#isMachineAwakeForPrune(slug: string): boolean {
+		if (!slug) return false;
+		const machine = this.#machines.find((m) => m.slug === slug);
+		return isMachineReachable(machine);
+	}
+
+	#setQueriedMachines(next: string[]): void {
+		if (
+			next.length === this.#queriedMachines.length &&
+			next.every((slug, i) => slug === this.#queriedMachines[i])
+		) {
+			return;
+		}
+		this.#queriedMachines = next;
+	}
+
+	#replaceQueriedMachines(slugs: Iterable<string>): void {
+		const next: string[] = [];
 		for (const slug of slugs) {
-			if (slug && !this.#queriedMachines.includes(slug) && !missing.includes(slug)) {
-				missing.push(slug);
+			if (slug && this.#isMachineAwakeForPrune(slug) && !next.includes(slug)) {
+				next.push(slug);
 			}
 		}
-		if (missing.length > 0) {
-			this.#queriedMachines = [...this.#queriedMachines, ...missing];
+		this.#setQueriedMachines(next);
+	}
+
+	#markMachineQueried(slug: string): void {
+		if (!slug || !this.#isMachineAwakeForPrune(slug)) {
+			this.#dropQueriedMachine(slug);
+			return;
 		}
+		if (!this.#queriedMachines.includes(slug)) {
+			this.#queriedMachines = [...this.#queriedMachines, slug];
+		}
+	}
+
+	#dropQueriedMachine(slug: string): void {
+		if (!slug || !this.#queriedMachines.includes(slug)) return;
+		this.#queriedMachines = this.#queriedMachines.filter((s) => s !== slug);
+	}
+
+	#pruneQueriedMachinesToAwake(): void {
+		if (this.#queriedMachines.length === 0) return;
+		const next = this.#queriedMachines.filter((slug) => this.#isMachineAwakeForPrune(slug));
+		this.#setQueriedMachines(next);
 	}
 
 	get activeThreadId(): string | undefined {
@@ -1241,9 +1323,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	isThreadCachedResting(thread: ThreadSummary): boolean {
-		if (!workspaceMode.isHosted) return false;
+		if (!this.#usesCloudMachineSemantics()) return false;
 		const m = this.#machines.find((item) => item.slug === thread.machine);
 		return Boolean(m && m.state === 'running' && m.resting);
+	}
+
+	isRemoteMachineReachable(machine?: Machine): boolean {
+		return workspaceHost.isRemoteMachineReachable(
+			machine ?? this.activeMachine,
+			this.#health?.mode
+		);
+	}
+
+	#isWorkspaceStateSyncEnabled(): boolean {
+		const hostSync = workspaceHost.transport?.workspaceStateSyncEnabled;
+		if (hostSync) return hostSync();
+		return workspaceMode.isHosted;
+	}
+
+	#usesCloudMachineSemantics(): boolean {
+		if (workspaceMode.isHosted) return true;
+		return Boolean(workspaceHost.transport?.usesCloudMachineReachability?.());
 	}
 
 	get agents(): AgentOption[] {
@@ -1421,7 +1521,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		if (!slug) return;
 		const machineObj = this.#machines.find((m) => m.slug === slug);
-		if (workspaceMode.isHosted && !isMachineReachable(machineObj)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) return;
 		if (this.#workspaceUnavailable?.slug === slug) return;
 
 		const optimisticPrefs: MachinePreferences = {
@@ -1966,11 +2066,41 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#sidebarOrgNonce;
 	}
 
+	readSidebarOrg(fallback?: SidebarOrgState): SidebarOrgState {
+		try {
+			if (typeof window !== 'undefined' && window.localStorage) {
+				const raw = window.localStorage.getItem(SIDEBAR_ORG_STORAGE_KEY);
+				if (raw === null) {
+					return fallback ?? defaultSidebarOrgState();
+				}
+				const loaded = loadSidebarOrgState();
+				const rev = readSidebarOrgWriterRev(raw);
+				if (
+					(rev === 0 && this.#sidebarOrgWriterRev > 0) ||
+					(rev > 0 && rev < this.#sidebarOrgWriterRev)
+				) {
+					return mergeLegacySidebarOrgWrite(this.#lastTrustedSidebarOrg, loaded);
+				}
+				if (rev > this.#sidebarOrgWriterRev) {
+					this.#sidebarOrgWriterRev = rev;
+				}
+				this.#lastTrustedSidebarOrg = loaded;
+				return loaded;
+			}
+		} catch {
+			// Fall back to in-memory state when localStorage is unavailable.
+		}
+		return fallback ?? this.#lastTrustedSidebarOrg;
+	}
+
 	commitSidebarOrg(
 		next: SidebarOrgState,
 		urgency: 'structural' | 'passive' | 'local_only' = 'structural'
 	): void {
-		saveSidebarOrgState(next);
+		saveSidebarOrgState(next, undefined, this.#sidebarOrgWriterRev);
+		const rev = readSidebarOrgWriterRev();
+		if (rev > 0) this.#sidebarOrgWriterRev = rev;
+		this.#lastTrustedSidebarOrg = next;
 		this.#sidebarOrgNonce += 1;
 		if (urgency !== 'local_only') {
 			this.#markWorkspaceStateDirty(urgency);
@@ -1979,7 +2109,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	#snapshotSyncedState(): SyncedWorkspaceState {
 		return buildSyncedWorkspaceState({
-			org: loadSidebarOrgState(),
+			org: this.readSidebarOrg(),
 			railGroupMode: this.#railGroupMode,
 			collapsedMachines: this.#collapsedMachines,
 			alwaysExpandThinking: this.#alwaysExpandThinking,
@@ -1989,9 +2119,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	#applySyncedState(synced: SyncedWorkspaceState): void {
-		const currentOrg = loadSidebarOrgState();
+		const currentOrg = this.readSidebarOrg();
 		const nextOrg = applySyncedStateToSidebarOrg(synced, currentOrg.workingSince);
-		saveSidebarOrgState(nextOrg);
+		saveSidebarOrgState(nextOrg, undefined, this.#sidebarOrgWriterRev);
+		const rev = readSidebarOrgWriterRev();
+		if (rev > 0) this.#sidebarOrgWriterRev = rev;
+		this.#lastTrustedSidebarOrg = nextOrg;
 		this.#sidebarOrgNonce += 1;
 
 		if (this.#railGroupMode !== synced.rail_group_mode) {
@@ -2036,8 +2169,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	#markWorkspaceStateDirty(urgency: 'structural' | 'passive'): void {
-		if (!workspaceMode.isHosted) return;
-		this.#syncMeta = { ...this.#syncMeta, dirty: true };
+		if (!this.#isWorkspaceStateSyncEnabled()) return;
+		this.#syncMeta = {
+			...mergeWorkspaceSyncMeta(this.#syncMeta, loadWorkspaceSyncMeta()),
+			dirty: true
+		};
 		saveWorkspaceSyncMeta(this.#syncMeta);
 
 		const delayMs =
@@ -2060,9 +2196,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async syncWorkspaceState(opts?: { passive?: boolean; force?: boolean }): Promise<void> {
-		if (!workspaceMode.isHosted) return;
+		if (!this.#isWorkspaceStateSyncEnabled()) return;
 		if (this.#workspaceStatePullInFlight) {
 			return this.#workspaceStatePullInFlight;
+		}
+		// Never race a GET against an in-flight PUT; the PUT already reconciles
+		// against the server via 200 or 409.
+		if (this.#workspaceStatePushInFlight) {
+			if (!opts?.force) return;
+			await this.#workspaceStatePushInFlight;
 		}
 		const now = Date.now();
 		if (
@@ -2075,18 +2217,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		const run = (async () => {
 			try {
+				this.#syncMeta = mergeWorkspaceSyncMeta(this.#syncMeta, loadWorkspaceSyncMeta());
 				const res = await api.getWorkspaceState<SyncedWorkspaceState>({
 					ifNoneMatch: this.#syncMeta.etag,
 					passive: opts?.passive
 				});
 				this.#lastWorkspaceStatePullAt = Date.now();
 				if (!res) return;
+				// If a push started while GET was in flight, let the push own reconciliation.
+				if (this.#workspaceStatePushInFlight) {
+					return;
+				}
+				this.#syncMeta = mergeWorkspaceSyncMeta(this.#syncMeta, loadWorkspaceSyncMeta());
 				if (res.status === 'not_modified') {
 					if (res.etag && res.etag !== this.#syncMeta.etag) {
 						this.#syncMeta = { ...this.#syncMeta, etag: res.etag };
 						saveWorkspaceSyncMeta(this.#syncMeta);
 					}
-					if (this.#syncMeta.dirty) {
+					if (this.#syncMeta.dirty && this.#workspaceStatePushTimer === null) {
 						await this.#flushWorkspaceStatePush();
 					}
 					return;
@@ -2126,7 +2274,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#workspaceStatePushTimer = null;
 			this.#workspaceStatePushDelayMs = 0;
 		}
-		if (!workspaceMode.isHosted) return;
+		if (!this.#isWorkspaceStateSyncEnabled()) return;
 		if (this.#workspaceStatePushInFlight) {
 			this.#workspaceStatePushQueued = true;
 			return this.#workspaceStatePushInFlight;
@@ -2135,6 +2283,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			try {
 				do {
 					this.#workspaceStatePushQueued = false;
+					this.#syncMeta = mergeWorkspaceSyncMeta(this.#syncMeta, loadWorkspaceSyncMeta());
 					let candidate = this.#snapshotSyncedState();
 					if (this.#syncMeta.revision === 0 && !hasNonDefaultWorkspaceState(candidate)) {
 						if (this.#syncMeta.dirty) {
@@ -2223,11 +2372,46 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#handleCrossTabStorage(ev: StorageEvent): void {
 		if (!ev.key) return;
 		if (ev.key === SIDEBAR_ORG_STORAGE_KEY) {
+			if (ev.newValue === null) {
+				this.#sidebarOrgWriterRev = 0;
+				this.#lastTrustedSidebarOrg = defaultSidebarOrgState();
+				this.#sidebarOrgNonce += 1;
+				return;
+			}
+			const incomingRev = readSidebarOrgWriterRev(ev.newValue);
+			if (
+				(incomingRev === 0 && this.#sidebarOrgWriterRev > 0) ||
+				(incomingRev > 0 && incomingRev < this.#sidebarOrgWriterRev)
+			) {
+				// A legacy/older browser window overwrote SIDEBAR_ORG_STORAGE_KEY
+				// without a newer writer revision. Keep our trusted structural state
+				// (groups, sort/shelf modes) and merge only monotonic timestamps.
+				const repaired = mergeLegacySidebarOrgWrite(
+					this.#lastTrustedSidebarOrg,
+					loadSidebarOrgState()
+				);
+				saveSidebarOrgState(repaired, undefined, this.#sidebarOrgWriterRev);
+				const nextRev = readSidebarOrgWriterRev();
+				if (nextRev > 0) this.#sidebarOrgWriterRev = nextRev;
+				this.#lastTrustedSidebarOrg = repaired;
+				this.#sidebarOrgNonce += 1;
+				return;
+			}
+			if (incomingRev > this.#sidebarOrgWriterRev) {
+				this.#sidebarOrgWriterRev = incomingRev;
+			}
+			this.#lastTrustedSidebarOrg = loadSidebarOrgState();
 			this.#sidebarOrgNonce += 1;
 			return;
 		}
 		if (ev.key === WORKSPACE_SYNC_META_KEY) {
-			this.#syncMeta = loadWorkspaceSyncMeta();
+			const stored = loadWorkspaceSyncMeta();
+			this.#syncMeta = mergeWorkspaceSyncMeta(this.#syncMeta, stored);
+			if (!this.#syncMeta.dirty && this.#workspaceStatePushTimer !== null) {
+				clearTimeout(this.#workspaceStatePushTimer);
+				this.#workspaceStatePushTimer = null;
+				this.#workspaceStatePushDelayMs = 0;
+			}
 			return;
 		}
 		if (!ev.key.startsWith(STORAGE_PREFIX)) return;
@@ -2260,6 +2444,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 	set previewTarget(v: PreviewTarget) {
 		this.#previewTarget = v;
+	}
+
+	get previewPortUserPicked(): boolean {
+		return this.#previewPortUserPicked;
 	}
 
 	get selectedDiffPath(): string | null {
@@ -2525,14 +2713,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#mergeThreadsWithCache(
 		liveThreads: readonly ThreadSummary[],
 		queriedMachines?: readonly string[]
-	): ThreadSummary[] {
-		if (!workspaceMode.isHosted) {
-			if (queriedMachines && queriedMachines.length > 0) {
-				this.#recordQueriedMachines(queriedMachines);
-			} else if (liveThreads.length > 0) {
-				this.#recordQueriedMachines(liveThreads.map((t) => t.machine));
-			}
-			return sortThreads([...liveThreads], this.#activeThreadId);
+	): { threads: ThreadSummary[]; queried: string[] } {
+		if (!this.#usesCloudMachineSemantics()) {
+			const queried =
+				queriedMachines !== undefined
+					? [...queriedMachines]
+					: this.#machines.filter((m) => isMachineReachable(m)).map((m) => m.slug);
+			return {
+				threads: sortThreads([...liveThreads], this.#activeThreadId),
+				queried
+			};
 		}
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral merge bucket
 		const liveByMachine = new Map<string, ThreadSummary[]>();
@@ -2552,7 +2742,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				workspaceThreadCache.replaceMachineSummaries(slug, []);
 			}
 		}
-		this.#recordQueriedMachines(queriedSet);
 
 		const merged: ThreadSummary[] = [...liveThreads];
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral dedupe set
@@ -2571,7 +2760,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 			}
 		}
-		return sortThreads(merged, this.#activeThreadId);
+		return {
+			threads: sortThreads(merged, this.#activeThreadId),
+			queried: Array.from(queriedSet)
+		};
+	}
+
+	#applyMergedThreads(
+		liveThreads: readonly ThreadSummary[],
+		queriedMachines?: readonly string[]
+	): void {
+		const merged = this.#mergeThreadsWithCache(liveThreads, queriedMachines);
+		this.#threads = merged.threads;
+		this.#replaceQueriedMachines(merged.queried);
 	}
 
 	#setActiveThreadDetail(detail: ThreadDetail, fromCache = false): void {
@@ -2592,7 +2793,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!this.#mounted) {
 			this.#mounted = true;
 			this.#startTimers();
-			if (mode === 'local') {
+			if (mode === 'local' && !this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream();
 			}
 		}
@@ -2609,16 +2810,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const [healthRes, fleetRes] = await Promise.all([
 				api.getHealth().catch(() => undefined),
 				api.getFleet(),
-				mode === 'hosted' ? this.syncWorkspaceState({ force: true }) : Promise.resolve()
+				this.#isWorkspaceStateSyncEnabled()
+					? this.syncWorkspaceState({ force: true })
+					: Promise.resolve()
 			]);
 
 			if (healthRes) this.#health = healthRes;
 			this.#machines = fleetRes.machines;
+			this.#pruneQueriedMachinesToAwake();
 			this.#lastFleetSyncAt = Date.now();
 			this.#fleetPendingApprovals = fleetRes.pending_approvals ?? [];
 			this.#syncFleetPollTimer();
 
-			if (mode === 'hosted') {
+			const usesCloud = this.#usesCloudMachineSemantics();
+
+			if (usesCloud) {
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
 				workspaceThreadCache.pruneMachines(new Set(this.#machines.map((m) => m.slug)));
 				// Hydrate cached summaries immediately so paused/frozen & recent threads paint without waiting.
@@ -2642,7 +2848,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				(requestedMachine &&
 					this.#machines.find((m) => m.slug === requestedMachine)?.slug) ||
 				this.#activeMachineSlug ||
-				(mode === 'hosted'
+				(usesCloud
 					? pickDefaultHostedSlug(this.#machines)
 					: this.#machines.find((m) => m.is_local)?.slug ||
 						this.#machines[0]?.slug ||
@@ -2656,7 +2862,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			// Deep-link fast path: explicit /workspace/<resting-machine>?thread=<id>
 			// Preserves ?thread=<id> in URL and immediately auto-wakes that machine into the thread.
 			if (
-				mode === 'hosted' &&
+				usesCloud &&
 				requestedMachineObj &&
 				requestedThreadId &&
 				requestedMachineObj.state === 'running' &&
@@ -2673,20 +2879,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				void api
 					.listThreads()
 					.then((res) => {
-						this.#threads = this.#mergeThreadsWithCache(res.threads, res.queried_machines);
+						this.#applyMergedThreads(res.threads, res.queried_machines);
 					})
-					.catch(() => {});
+					.catch(() => {
+						this.#replaceQueriedMachines([]);
+					});
 				await this.#wakeAndOpenThread(requestedMachineObj.slug, requestedThreadId, navSeq);
 				return;
 			}
 
-			const threadsRes =
-				mode === 'hosted'
-					? await api
-							.listThreads()
-							.catch(() => ({ threads: [] as ThreadSummary[], queried_machines: [] as string[] }))
-					: await api.listThreads();
-			this.#threads = this.#mergeThreadsWithCache(threadsRes.threads, threadsRes.queried_machines);
+			const threadsRes = usesCloud
+				? await api
+						.listThreads()
+						.catch(() => ({ threads: [] as ThreadSummary[], queried_machines: [] as string[] }))
+				: await api.listThreads();
+			this.#applyMergedThreads(threadsRes.threads, threadsRes.queried_machines);
 
 			let targetThread: ThreadSummary | undefined;
 			if (requestedThreadId) {
@@ -2701,7 +2908,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 
 			const targetObj = this.#machines.find((m) => m.slug === targetMachine);
-			const targetReachable = !workspaceMode.isHosted || isMachineReachable(targetObj);
+			const targetReachable = !this.#usesCloudMachineSemantics() || isMachineReachable(targetObj);
 
 			if (!targetThread) {
 				if (requestedMachine) {
@@ -2714,7 +2921,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				} else {
 					// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
 					const reachableSlugs = new Set(
-						this.#machines.filter((m) => !workspaceMode.isHosted || isMachineReachable(m)).map((m) => m.slug)
+						this.#machines
+							.filter((m) => !this.#usesCloudMachineSemantics() || isMachineReachable(m))
+							.map((m) => m.slug)
 					);
 					const machineThreads = this.#threads.filter(
 						(t) => t.machine === targetMachine && !t.settled && reachableSlugs.has(t.machine)
@@ -2731,7 +2940,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			if (targetMachine) {
 				this.#activeMachineSlug = targetMachine;
-				if (mode === 'hosted') {
+				if (this.#usesCloudMachineSemantics()) {
 					this.#connectEventStream(targetMachine);
 				}
 			}
@@ -2745,7 +2954,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				: Promise.resolve();
 
 			const activeObj = this.#machines.find((m) => m.slug === targetMachine);
-			const activeReachable = !workspaceMode.isHosted || isMachineReachable(activeObj);
+			const activeReachable = !this.#usesCloudMachineSemantics() || isMachineReachable(activeObj);
 
 			if (
 				targetMachine &&
@@ -3087,7 +3296,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				const active = this.activeMachine;
 				if (
 					active &&
-					(!workspaceMode.isHosted || isMachineReachable(active)) &&
+					(!this.#usesCloudMachineSemantics() || isMachineReachable(active)) &&
 					this.#workspaceUnavailable?.slug !== active.slug
 				) {
 					this.#sseStatus = 'offline';
@@ -3129,8 +3338,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#inFlightWakes.size > 0 ||
 			this.#restartingMachine ||
 			this.#machines.some((m) => isMachineTransitional(m));
+		const usesCloud = this.#usesCloudMachineSemantics();
 		const hasActiveWorkOrGrant =
-			workspaceMode.isHosted &&
+			usesCloud &&
 			(this.#threads.some((t) => !t.settled && t.status === 'working') ||
 				this.#activeThread?.status === 'working' ||
 				this.#fleetPendingApprovals.length > 0);
@@ -3138,7 +3348,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			? FLEET_POLL_TRANSITIONAL_MS
 			: hasActiveWorkOrGrant
 				? FLEET_POLL_ACTIVE_MS
-				: workspaceMode.isHosted
+				: usesCloud
 					? FLEET_POLL_STEADY_MS
 					: 0;
 		if (desiredMs === 0) {
@@ -3171,7 +3381,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const active = this.activeMachine;
 			if (
 				active &&
-				(!workspaceMode.isHosted || isMachineReachable(active)) &&
+				(!this.#usesCloudMachineSemantics() || isMachineReachable(active)) &&
 				this.#workspaceUnavailable?.slug !== active.slug
 			) {
 				this.#sseStatus = 'offline';
@@ -3186,13 +3396,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			// Control-plane fleet read + account workspace state sync; strictly read-only, never wakes resting/stopped machines.
 			await Promise.all([
 				this.refreshFleet({ passive: true }),
-				workspaceMode.isHosted
+				this.#isWorkspaceStateSyncEnabled()
 					? this.syncWorkspaceState({ passive: true, force: true })
 					: Promise.resolve()
 			]);
 			const activeSlug = this.#activeMachineSlug;
 			const active = this.activeMachine;
-			const activeReachable = Boolean(active) && (!workspaceMode.isHosted || isMachineReachable(active));
+			const activeReachable =
+				Boolean(active) && (!this.#usesCloudMachineSemantics() || isMachineReachable(active));
 
 			if (active && activeReachable) {
 				if (this.#workspaceUnavailable?.slug !== active.slug) {
@@ -3212,7 +3423,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#activeThreadId ? this.refreshActiveThread() : Promise.resolve()
 				]);
 			} else {
-				if (workspaceMode.isHosted && this.#sseHandle) {
+				if (this.#usesCloudMachineSemantics() && this.#sseHandle) {
 					this.#closeEventStream();
 					this.#sseStatus = 'offline';
 				}
@@ -3249,7 +3460,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (
 					this.#mounted &&
 					active &&
-					(!workspaceMode.isHosted || isMachineReachable(active)) &&
+					(!this.#usesCloudMachineSemantics() || isMachineReachable(active)) &&
 					this.#workspaceUnavailable?.slug !== active.slug &&
 					this.#sseStatus !== 'connected'
 				) {
@@ -3274,7 +3485,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				: (workspaceMode.projectForSlug(machine)?.pending_base_version ?? null);
 		this.#workspaceUnavailable = { slug: machine, pendingBaseVersion: pending };
 		this.#error = null;
-		if (workspaceMode.isHosted && this.#sseMachineSlug === machine) {
+		this.#dropQueriedMachine(machine);
+		if (this.#usesCloudMachineSemantics() && this.#sseMachineSlug === machine) {
 			this.#closeEventStream();
 		}
 		return true;
@@ -3290,7 +3502,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	#connectEventStream(machine?: string, opts?: { force?: boolean }): void {
-		if (workspaceMode.isHosted) {
+		if (this.#usesCloudMachineSemantics()) {
 			const target = machine ?? this.#activeMachineSlug;
 			const mObj = this.#machines.find((m) => m.slug === target);
 			if (!target || !isMachineReachable(mObj) || this.#workspaceUnavailable?.slug === target) {
@@ -3325,6 +3537,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						if (err.code === 'workspace_unavailable') {
 							this.#noteGuestError(target, err);
 						} else if (err.code === 'machine_not_running') {
+							this.#dropQueriedMachine(target);
 							this.#closeEventStream();
 							this.#sseStatus = 'offline';
 							void this.refreshFleet({ passive: true });
@@ -3493,15 +3706,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#handleEvent(event: WorkspaceEvent): void {
 		switch (event.type) {
 			case 'fleet.updated': {
-				if (workspaceMode.isHosted) {
-					// In hosted mode SSE connects to one guest daemon; never overwrite the
+				if (this.#usesCloudMachineSemantics()) {
+					// In hosted/cloud mode SSE connects to one guest daemon; never overwrite the
 					// account's full fleet with a single-machine local payload.
 					void this.refreshFleet({ passive: true });
 				} else if (isObject(event.payload) && Array.isArray(event.payload.machines)) {
 					this.#machines = event.payload.machines as Machine[];
+					this.#pruneQueriedMachinesToAwake();
 					this.#syncFleetPollTimer();
 				} else if (Array.isArray(event.payload)) {
 					this.#machines = event.payload as Machine[];
+					this.#pruneQueriedMachinesToAwake();
 					this.#syncFleetPollTimer();
 				} else {
 					void this.refreshFleet({ passive: true });
@@ -3674,7 +3889,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			case 'git.updated': {
 				const hostedStreamMatch =
-					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				this.#scheduleGitRefresh();
 				this.#fsGitRefreshNonce += 1;
@@ -3683,7 +3898,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			case 'ports.updated': {
 				const hostedStreamMatch =
-					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				if (isObject(event.payload) && Array.isArray(event.payload.ports)) {
 					this.#applyPorts(event.payload.ports as ListeningPort[]);
@@ -3697,7 +3912,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			case 'relay.message': {
 				const hostedStreamMatch =
-					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				if (isObject(event.payload) && typeof event.payload.id === 'string') {
 					const incoming = event.payload as unknown as RelayMessage;
@@ -3717,7 +3932,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			case 'relay.delivery': {
 				const hostedStreamMatch =
-					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				if (isObject(event.payload) && typeof event.payload.id === 'string') {
 					if (this.#relayData) {
@@ -3751,7 +3966,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			case 'relay.peers':
 			case 'relay.updated': {
 				const hostedStreamMatch =
-					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				void this.refreshRelay();
 				break;
@@ -4189,6 +4404,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else {
 			this.#machines = [...this.#machines, machine];
 		}
+		if (!isMachineReachable(machine)) {
+			this.#dropQueriedMachine(machine.slug);
+		}
 	}
 
 	#pickDefaultPort(ports: ListeningPort[]): ListeningPort | undefined {
@@ -4204,7 +4422,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		const selfPort = isBrowser() && window.location.port ? Number(window.location.port) : 0;
 		const previewableCount = filterPreviewablePorts(safePorts, selfPort).length;
-		if (workspaceMode.isHosted && this.#activeMachineSlug) {
+		if (this.#usesCloudMachineSemantics() && this.#activeMachineSlug) {
 			const idx = this.#machines.findIndex((m) => m.slug === this.#activeMachineSlug);
 			if (idx >= 0 && this.#machines[idx].active_ports !== previewableCount) {
 				const next = [...this.#machines];
@@ -4300,8 +4518,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		this.#applyLocalDefaultModel(machine);
 
-		// In hosted mode, never fire failing guest requests against stopped/paused/frozen machines.
-		if (workspaceMode.isHosted && !isMachineReachable(machineObj)) {
+		// In hosted/cloud mode, never fire failing guest requests against stopped/paused/frozen machines.
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) {
 			if (this.#workspaceUnavailable?.slug === machine) {
 				this.#workspaceUnavailable = null;
 			}
@@ -4527,21 +4745,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#wakeMachineSingleFlight(
 		machine: string,
 		action: 'wake' | 'start',
-		tier: 'paused' | 'frozen' | 'stopped'
+		tier: 'paused' | 'frozen' | 'stopped',
+		opts?: { swapFreezeProjectIds?: string[] }
 	): Promise<Machine> {
 		const existing = this.#inFlightWakes.get(machine);
-		if (existing) return existing;
+		if (existing && !opts?.swapFreezeProjectIds?.length) return existing;
 
 		this.#setWakingSlug(machine, tier);
 		const promise = api
-			.runLifecycle(machine, action)
+			.runLifecycle(machine, action, undefined, opts)
 			.then(({ machine: updated }) => {
 				this.#upsertMachine(updated);
 				return updated;
 			})
 			.finally(() => {
-				this.#inFlightWakes.delete(machine);
-				this.#setWakingSlug(machine, null);
+				if (this.#inFlightWakes.get(machine) === promise) {
+					this.#inFlightWakes.delete(machine);
+					this.#setWakingSlug(machine, null);
+				}
 			});
 
 		this.#inFlightWakes.set(machine, promise);
@@ -4607,13 +4828,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const listPromise = api
 				.listThreads({ machine })
 				.then((res) => {
+					const authoritative =
+						res.queried_machines !== undefined
+							? res.queried_machines.includes(machine)
+							: !workspaceMode.isHosted;
+					if (!authoritative) {
+						this.#dropQueriedMachine(machine);
+						return this.#threads.filter((t) => t.machine === machine);
+					}
 					const others = this.#threads.filter((t) => t.machine !== machine);
 					workspaceThreadCache.replaceMachineSummaries(machine, res.threads);
-					this.#recordQueriedMachines([machine]);
 					this.#threads = sortThreads([...others, ...res.threads], this.#activeThreadId);
+					this.#markMachineQueried(machine);
 					return res.threads;
 				})
-				.catch(() => undefined);
+				.catch(() => {
+					this.#dropQueriedMachine(machine);
+					return undefined;
+				});
 
 			// If user switched to a different machine or thread mid-wake, do not hijack their screen.
 			if (navSeq !== this.#navSeq) {
@@ -4621,7 +4853,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				return;
 			}
 
-			if (workspaceMode.isHosted) {
+			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(machine);
 			}
 
@@ -4667,14 +4899,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const message = err instanceof Error ? err.message : `Failed to wake ${machine}`;
 			const code =
 				err instanceof ApiError || err instanceof api.WorkspaceApiError ? err.code : undefined;
+			const { holders, swapOptions } = extractPlanLimitSwap(err, machine, machineObj?.size);
 			this.#wakeError = {
 				slug: machine,
 				tier,
+				action: tier === 'stopped' ? 'start' : 'wake',
 				threadId,
 				threadTitle: summary?.title || cached?.detail.title,
 				message,
 				code,
-				isMemoryFull: isMemoryLimitError(err)
+				isMemoryFull: isMemoryLimitError(err),
+				isHostBusy: isHostBusyError(err),
+				holders,
+				swapOptions
 			};
 		}
 	}
@@ -4687,7 +4924,60 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (failed.threadId) {
 			await this.#wakeAndOpenThread(failed.slug, failed.threadId, navSeq);
 		} else {
-			await this.runLifecycle(failed.slug, failed.tier === 'stopped' ? 'start' : 'wake');
+			await this.runLifecycle(failed.slug, failed.action ?? (failed.tier === 'stopped' ? 'start' : 'wake'));
+		}
+	}
+
+	/**
+	 * Freezes one or more running machines holding plan memory and opens
+	 * the target machine (or thread) in a single atomic swap (DECISIONS I-2581).
+	 */
+	async swapFreezeAndOpen(victimIds: string[], victimSlugs: string[]): Promise<void> {
+		const failed = this.#wakeError;
+		if (!failed || victimIds.length === 0) return;
+		const action = failed.action ?? (failed.tier === 'stopped' ? 'start' : 'wake');
+		const navSeq = ++this.#navSeq;
+		this.#wakeError = null;
+		this.#wakingState = {
+			slug: failed.slug,
+			tier: failed.tier,
+			threadId: failed.threadId,
+			threadTitle:
+				victimSlugs.length > 0
+					? `Freezing ${victimSlugs.join(', ')} & opening ${failed.slug}…`
+					: failed.threadTitle,
+			startedAt: Date.now()
+		};
+		try {
+			await this.runLifecycle(failed.slug, action, undefined, {
+				swapFreezeProjectIds: victimIds
+			});
+			if (navSeq !== this.#navSeq) return;
+			this.#wakingState = null;
+			void this.refreshFleet({ passive: true });
+			if (victimSlugs.length > 0) {
+				toast.success(`Froze ${victimSlugs.join(', ')} and opened ${failed.slug}.`);
+			}
+			if (failed.threadId) {
+				await this.selectThread(failed.slug, failed.threadId, { skipMachineResources: true });
+			}
+		} catch (err) {
+			if (navSeq !== this.#navSeq) return;
+			this.#wakingState = null;
+			const message = err instanceof Error ? err.message : `Failed to swap to ${failed.slug}`;
+			const code =
+				err instanceof ApiError || err instanceof api.WorkspaceApiError ? err.code : undefined;
+			const targetMachine = this.#machines.find((m) => m.slug === failed.slug);
+			const { holders, swapOptions } = extractPlanLimitSwap(err, failed.slug, targetMachine?.size);
+			this.#wakeError = {
+				...failed,
+				message,
+				code,
+				isMemoryFull: isMemoryLimitError(err),
+				isHostBusy: isHostBusyError(err),
+				holders,
+				swapOptions
+			};
 		}
 	}
 
@@ -4725,13 +5015,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== slug) {
 				this.#workspaceUnavailable = null;
 			}
-			if (workspaceMode.isHosted) {
+			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(slug);
 			}
 		}
 
 		const targetObj = this.#machines.find((m) => m.slug === slug);
-		const reachable = !workspaceMode.isHosted || isMachineReachable(targetObj);
+		const reachable = !this.#usesCloudMachineSemantics() || isMachineReachable(targetObj);
 
 		if (opts?.preserveDraft || !reachable) {
 			this.#draftNewThread = true;
@@ -4774,7 +5064,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		// Explicit intent on a paused/frozen machine: wake smoothly and land directly in this thread.
 		if (
-			workspaceMode.isHosted &&
+			this.#usesCloudMachineSemantics() &&
 			targetMachineObj &&
 			targetMachineObj.state === 'running' &&
 			Boolean(targetMachineObj.resting)
@@ -4802,7 +5092,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== machine) {
 				this.#workspaceUnavailable = null;
 			}
-			if (workspaceMode.isHosted) {
+			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(machine);
 			}
 		}
@@ -4949,7 +5239,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== target) {
 				this.#workspaceUnavailable = null;
 			}
-			if (workspaceMode.isHosted) {
+			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(target);
 			}
 			void this.#loadMachineResources(target);
@@ -4960,7 +5250,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async #ensureHostedMachineAwake(machine: string): Promise<void> {
-		if (!workspaceMode.isHosted) return;
+		if (!this.#usesCloudMachineSemantics()) return;
 		const mObj = this.#machines.find((m) => m.slug === machine);
 		if (!mObj) return;
 		if (mObj.state === 'stopped' || mObj.state === 'destroyed') {
@@ -5005,7 +5295,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const machine = opts?.machine || this.#activeMachineSlug || this.#machines[0]?.slug;
 		if (!machine) return;
 
-		if (workspaceMode.isHosted) {
+		if (this.#usesCloudMachineSemantics()) {
 			const mObj = this.#machines.find((m) => m.slug === machine);
 			if (mObj && (mObj.state === 'stopped' || mObj.state === 'destroyed')) {
 				throw new Error('Start the machine before sending a message.');
@@ -5105,7 +5395,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeThread = optimisticDetail;
 		this.#activeThreadFromCache = false;
 		if (targetGroupId) {
-			const org = loadSidebarOrgState();
+			const org = this.readSidebarOrg();
 			const nextOrg = assignThreadToGroup(org, tempThreadKey, targetGroupId);
 			if (nextOrg !== org) {
 				// Keep temporary optimistic key local-only; real thread key syncs once created.
@@ -5137,7 +5427,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			revokeAttachmentObjectUrls(prevOriginAtts);
 			revokeAttachmentObjectUrls(prevMachineAtts);
 			if (targetGroupId) {
-				let org = loadSidebarOrgState();
+				let org = this.readSidebarOrg();
 				org = assignThreadToGroup(org, tempThreadKey, null);
 				org = assignThreadToGroup(org, makeThreadKey(machine, thread.id), targetGroupId);
 				this.commitSidebarOrg(org, 'structural');
@@ -5154,7 +5444,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#upsertThreadSummary(extractSummary(thread));
 		} catch (err) {
 			if (targetGroupId) {
-				const org = loadSidebarOrgState();
+				const org = this.readSidebarOrg();
 				const cleaned = assignThreadToGroup(org, tempThreadKey, null);
 				if (cleaned !== org) {
 					this.commitSidebarOrg(cleaned, 'local_only');
@@ -5214,7 +5504,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const active = this.#activeThread;
 		const machine = active.machine;
 		const threadId = active.id;
-		if (workspaceMode.isHosted) {
+		if (this.#usesCloudMachineSemantics()) {
 			const mObj = this.#machines.find((m) => m.slug === machine);
 			if (mObj && (mObj.state === 'stopped' || mObj.state === 'destroyed')) {
 				throw new Error('Start the machine before sending a message.');
@@ -5996,11 +6286,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.openInspector('browser');
 	}
 
-	openPortPreview(port: number, opts?: { userPicked?: boolean }): void {
+	openPortPreview(port: number, opts?: { userPicked?: boolean; path?: string }): void {
 		if (opts?.userPicked !== undefined) {
 			this.#previewPortUserPicked = opts.userPicked;
 		}
-		this.#previewTarget = { kind: 'port', port };
+		const normalizedPath = normalizePreviewPath(opts?.path) || undefined;
+		this.#previewTarget = normalizedPath
+			? { kind: 'port', port, path: normalizedPath }
+			: { kind: 'port', port };
 		this.openInspector('preview');
 	}
 
@@ -6434,16 +6727,20 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async runLifecycle(
 		machine: string,
 		action: LifecycleAction,
-		keepAwake?: boolean
+		keepAwake?: boolean,
+		opts?: { swapFreezeProjectIds?: string[] }
 	): Promise<void> {
 		this.#activeLifecycleCount += 1;
 		this.#syncFleetPollTimer();
+		if (action === 'stop' || action === 'freeze' || action === 'pause') {
+			this.#dropQueriedMachine(machine);
+		}
 		let updated: Machine;
 		try {
 			if (action === 'wake' || action === 'start') {
 				const cur = this.#machines.find((m) => m.slug === machine);
 				const tier = restingTierOf(cur) ?? (action === 'start' ? 'stopped' : 'paused');
-				updated = await this.#wakeMachineSingleFlight(machine, action, tier);
+				updated = await this.#wakeMachineSingleFlight(machine, action, tier, opts);
 			} else {
 				if (action === 'stop') {
 					const cur = this.#machines.find((m) => m.slug === machine);
@@ -6451,11 +6748,36 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						this.#upsertMachine({ ...cur, state: 'stopping', resting: undefined });
 					}
 				}
-				const res = await api.runLifecycle(machine, action, keepAwake);
+				const res = await api.runLifecycle(machine, action, keepAwake, opts);
 				updated = res.machine;
 				this.#upsertMachine(updated);
 			}
 		} catch (err) {
+			// Surface plan_limit / host_busy refusals from manual Wake/Start clicks
+			// inline via #wakeError so Workspace offers Freeze-on-Swap (DECISIONS I-2581).
+			if (
+				(action === 'wake' || action === 'start') &&
+				(isMemoryLimitError(err) || isHostBusyError(err))
+			) {
+				const cur = this.#machines.find((m) => m.slug === machine);
+				const tier = restingTierOf(cur) ?? (action === 'start' ? 'stopped' : 'paused');
+				const message = err instanceof Error ? err.message : `Failed to ${action} ${machine}`;
+				const code =
+					err instanceof ApiError || err instanceof api.WorkspaceApiError ? err.code : undefined;
+				const { holders, swapOptions } = extractPlanLimitSwap(err, machine, cur?.size);
+				this.#activeMachineSlug = machine;
+				this.#wakeError = {
+					slug: machine,
+					tier,
+					action,
+					message,
+					code,
+					isMemoryFull: isMemoryLimitError(err),
+					isHostBusy: isHostBusyError(err),
+					holders,
+					swapOptions
+				};
+			}
 			// Reconcile control-plane state even on timeout/failure (e.g. long stop snapshot).
 			void this.refreshFleet({ passive: true });
 			throw err;
@@ -6471,23 +6793,33 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 				this.#wakeError = null;
 			}
-			if (workspaceMode.isHosted) {
+			const usesCloud = this.#usesCloudMachineSemantics();
+			if (usesCloud) {
 				this.#connectEventStream(machine);
 			}
-			if (!workspaceMode.isHosted || isMachineReachable(updated)) {
+			if (!usesCloud || isMachineReachable(updated)) {
 				const resPromise = this.#loadMachineResources(machine, this.#activeWorktreeOverride, {
 					force: true
 				});
 				const machineThreads = await api
 					.listThreads({ machine })
 					.then((res) => {
+						const authoritative =
+							res.queried_machines !== undefined
+								? res.queried_machines.includes(machine)
+								: !workspaceMode.isHosted;
+						if (!authoritative) {
+							this.#dropQueriedMachine(machine);
+							return this.#threads.filter((t) => t.machine === machine);
+						}
 						const others = this.#threads.filter((t) => t.machine !== machine);
 						workspaceThreadCache.replaceMachineSummaries(machine, res.threads);
-						this.#recordQueriedMachines([machine]);
 						this.#threads = sortThreads([...others, ...res.threads], this.#activeThreadId);
+						this.#markMachineQueried(machine);
 						return res.threads;
 					})
 					.catch(async () => {
+						this.#dropQueriedMachine(machine);
 						await this.refreshThreads();
 						return this.#threads.filter((t) => t.machine === machine);
 					});
@@ -6518,6 +6850,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async restartMachine(slug: string): Promise<void> {
 		if (!slug || this.#restartingMachine) return;
 		this.#restartingMachine = true;
+		this.#dropQueriedMachine(slug);
 		try {
 			const { machine: updated } = await api.restartMachine(slug);
 			this.#upsertMachine(updated);
@@ -6526,7 +6859,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			await this.refreshFleet();
 			if (slug === this.#activeMachineSlug) {
-				if (workspaceMode.isHosted) {
+				if (this.#usesCloudMachineSemantics()) {
 					this.#connectEventStream(slug);
 				}
 				await Promise.all([
@@ -6787,7 +7120,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const machine = this.#activeMachineSlug;
 		if (!machine) return;
 		const machineObj = this.#machines.find((m) => m.slug === machine);
-		if (workspaceMode.isHosted && !isMachineReachable(machineObj)) {
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) {
 			return;
 		}
 		const key = `${machine}\0${worktree ?? ''}\0${agent}`;
@@ -6825,12 +7158,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			await Promise.all([
 				this.#reconcileAll(true),
-				workspaceMode.isHosted ? this.syncWorkspaceState({ force: true }) : Promise.resolve()
+				this.#isWorkspaceStateSyncEnabled()
+					? this.syncWorkspaceState({ force: true })
+					: Promise.resolve()
 			]);
 			const active = this.activeMachine;
 			if (
 				active &&
-				(!workspaceMode.isHosted || isMachineReachable(active)) &&
+				(!this.#usesCloudMachineSemantics() || isMachineReachable(active)) &&
 				this.#workspaceUnavailable?.slug !== active.slug &&
 				this.#sseStatus !== 'connected'
 			) {
@@ -6855,9 +7190,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				const res = await api.getFleet(undefined, opts);
 				this.#lastFleetSyncAt = Date.now();
 				this.#machines = res.machines;
-				if (workspaceMode.isHosted) {
+				const usesCloud = this.#usesCloudMachineSemantics();
+				this.#pruneQueriedMachinesToAwake();
+				if (usesCloud) {
 					// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
 					workspaceThreadCache.pruneMachines(new Set(res.machines.map((m) => m.slug)));
+				}
+				if (this.#isWorkspaceStateSyncEnabled()) {
 					void this.syncWorkspaceState({ passive: true });
 				}
 				if (res.pending_approvals !== undefined) {
@@ -6870,16 +7209,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					? res.machines.find((m) => m.slug === activeSlug)
 					: undefined;
 				const activeWasReachable =
-					Boolean(prevActive) && (!workspaceMode.isHosted || isMachineReachable(prevActive));
+					Boolean(prevActive) && (!usesCloud || isMachineReachable(prevActive));
 				const activeIsReachable =
-					Boolean(nextActive) && (!workspaceMode.isHosted || isMachineReachable(nextActive));
+					Boolean(nextActive) && (!usesCloud || isMachineReachable(nextActive));
 
 				let otherBecameReachable = false;
 				for (const m of res.machines) {
 					if (m.slug === activeSlug) continue;
 					const prev = prevBySlug.get(m.slug);
-					const prevReach = Boolean(prev) && (!workspaceMode.isHosted || isMachineReachable(prev));
-					const nextReach = !workspaceMode.isHosted || isMachineReachable(m);
+					const prevReach = Boolean(prev) && (!usesCloud || isMachineReachable(prev));
+					const nextReach = !usesCloud || isMachineReachable(m);
 					if (!prevReach && nextReach) {
 						otherBecameReachable = true;
 						break;
@@ -6893,7 +7232,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					if (this.#wakeError?.slug === nextActive.slug) {
 						this.#wakeError = null;
 					}
-					if (workspaceMode.isHosted) {
+					if (usesCloud) {
 						this.#connectEventStream(nextActive.slug, { force: true });
 					}
 					void this.#loadMachineResources(nextActive.slug, this.#activeWorktreeOverride, {
@@ -6903,11 +7242,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					if (this.#activeThreadId) {
 						void this.refreshActiveThread();
 					}
-				} else if (workspaceMode.isHosted && nextActive && activeWasReachable && !activeIsReachable) {
+				} else if (usesCloud && nextActive && activeWasReachable && !activeIsReachable) {
 					this.#closeEventStream();
 					this.#sseStatus = 'offline';
 				} else if (
-					workspaceMode.isHosted &&
+					usesCloud &&
 					nextActive &&
 					activeIsReachable &&
 					!this.#sseHandle &&
@@ -6938,15 +7277,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async refreshThreads(): Promise<void> {
 		try {
 			const res = await api.listThreads();
-			this.#threads = this.#mergeThreadsWithCache(res.threads, res.queried_machines);
+			this.#applyMergedThreads(res.threads, res.queried_machines);
 		} catch {
-			// Handled by SSE status banner.
+			// A failed /threads fetch cannot confirm any machine's live thread list.
+			this.#replaceQueriedMachines([]);
 		}
 	}
 
 	async refreshActiveThread(): Promise<void> {
 		if (!this.#activeMachineSlug || !this.#activeThreadId) return;
-		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
 			const res = await api.getThread(this.#activeMachineSlug, this.#activeThreadId);
 			if (res.thread.id === this.#activeThreadId && res.thread.machine === this.#activeMachineSlug) {
@@ -6998,7 +7338,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async refreshGit(worktree?: string): Promise<void> {
 		const slug = this.#activeMachineSlug;
 		if (!slug) return;
-		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		const seq = ++this.#gitRefreshSeq;
 		const target =
 			worktree !== undefined ? worktree.trim() || undefined : this.#activeWorktreeOverride;
@@ -7027,7 +7367,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async refreshGitBranches(worktree?: string): Promise<void> {
 		const slug = this.#activeMachineSlug;
 		if (!slug) return;
-		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		const target = worktree ?? this.#activeWorktreeOverride ?? this.#gitState?.active_worktree;
 		try {
 			const res = await api.getGitBranches(slug, target);
@@ -7042,7 +7382,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async refreshPorts(opts?: { fresh?: boolean }): Promise<void> {
 		const slug = this.#activeMachineSlug;
 		if (!slug) return;
-		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
 			const res = await api.getPorts(slug, { fresh: opts?.fresh });
 			if (slug !== this.#activeMachineSlug) return;
@@ -7068,7 +7408,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	async refreshTerminals(): Promise<void> {
 		if (!this.#activeMachineSlug) return;
-		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
 			const res = await api.getTerminals(this.#activeMachineSlug);
 			this.#terminals = res.windows;
@@ -7107,3 +7447,4 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 }
 
 export const workspaceStore = new WorkspaceStore();
+setWorkspacePortPreviewOpener((port, opts) => workspaceStore.openPortPreview(port, opts));

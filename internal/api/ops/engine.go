@@ -82,6 +82,10 @@ type Config struct {
 	// builder pool and leaving its 20-slot queue as headroom; DECISIONS
 	// I-1454).
 	MaxHostBuilds int
+	// ThawHeadroomPct overrides scheduler.DefaultThawHeadroomPct (0..100)
+	// for fleet hosts holding frozen guests (HOST_THAW_HEADROOM_PCT,
+	// DECISIONS I-2582).
+	ThawHeadroomPct *int
 }
 
 // DefaultMaxHostBuilds is the default per-host in-flight Build command
@@ -458,22 +462,26 @@ func phaseTimeout(phase string) time.Duration {
 	case "stop_guest", "snapshot":
 		return 30 * time.Minute
 	case PhaseWake:
-		// A wake is a resume, a clock step and guestd's ping, so a wake
-		// that FAILS answers in seconds with an error and fails this
-		// phase at once. This timeout therefore only fires when the host
-		// never answers at all -- it is being restarted for an upgrade,
-		// or its stream dropped -- which is the one case the engine is
-		// built to ride out: it re-sends an unfinished command after the
-		// next Hello. Thirty seconds was short enough to turn a hostd
-		// restart into a failed `repose stop` on a frozen machine, where
-		// every other guest-bound phase waits out the same restart
-		// (stop_guest and snapshot wait 30 minutes). Five minutes rides
-		// out a restart and still does not hide a host that is gone,
-		// which HostUnreachable reports in 90 seconds anyway.
 		return 5 * time.Minute
+	case PhaseFreezeGuest:
+		// Explicit freeze snapshots up to 16 GiB to encrypted disk (bounded
+		// by hostd's 60 s estimate plus Key Vault wrap / fsync); 3 minutes
+		// rides out a slow write while failing promptly if the host vanishes.
+		return 3 * time.Minute
 	default:
 		return 10 * time.Minute
 	}
+}
+
+// hostFreezes reports whether a host's Hello named the freeze feature
+// (DECISIONS I-2581).
+func (e *Engine) hostFreezes(ctx context.Context, hostID uuid.UUID) (bool, error) {
+	var ok bool
+	err := e.pool.QueryRow(ctx, "select 'freeze' = any(features) from hosts where id = $1", hostID).Scan(&ok)
+	if db.IsNoRows(err) {
+		return false, nil
+	}
+	return ok, err
 }
 
 // hostPauses reports whether a host's Hello named the pause feature
@@ -838,6 +846,22 @@ func (e *Engine) advance(ctx context.Context, op *store.Op) {
 				return
 			}
 			if e.skipFailedAgentStart(ctx, op, code, msg) {
+				return
+			}
+			if currentPhase(op) == PhaseWake && code == "insufficient_capacity" {
+				// Host RAM was full during thaw; hostd kept the save intact
+				// (DECISIONS I-2582). Immediately restore resting_tier='frozen'
+				// (which billing.Gate.Thaw had cleared) so plan memory is not
+				// falsely pinned until the next minute sample.
+				if op.ProjectID != nil {
+					if _, rerr := e.pool.Exec(ctx, `update projects
+						set resting_tier = 'frozen',
+						    resting_tier_at = greatest(coalesce(resting_tier_at, now()), resting_since)
+						where id = $1 and state = 'running' and resting_since is not null`, *op.ProjectID); rerr != nil {
+						log.Warn("frozen tier not restored after host_busy thaw", "event", "guest_wake_fail", "err", rerr.Error())
+					}
+				}
+				e.failWithLines(ctx, op, CodeHostBusy, msg, line, pline)
 				return
 			}
 			e.failWithLines(ctx, op, code, msg, line, pline)
@@ -1490,7 +1514,13 @@ func (e *Engine) SetThawer(t Thawer) { e.thaw = t }
 // project asked for, and whether its plan sells fleet memory
 // (DECISIONS I-1366).
 func (e *Engine) target(ctx context.Context, q store.Querier, p *store.Project) (scheduler.Target, error) {
-	t := scheduler.Target{Account: p.UserID, Hosted: p.Placement == "hosted", Fleet: true, Runtime: store.NormalizeRuntime(p.GuestRuntime)}
+	t := scheduler.Target{
+		Account:         p.UserID,
+		Hosted:          p.Placement == "hosted",
+		Fleet:           true,
+		Runtime:         store.NormalizeRuntime(p.GuestRuntime),
+		ThawHeadroomPct: e.cfg.ThawHeadroomPct,
+	}
 	if t.Runtime == store.RuntimeErofs {
 		arches, err := ErofsHostArches(ctx, q)
 		if err != nil {

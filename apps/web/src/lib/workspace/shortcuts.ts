@@ -5,6 +5,12 @@ function isTerminalTarget(target: EventTarget | null): boolean {
 	return Boolean(target.closest('.xterm, .ws-xterm-host'));
 }
 
+function hasOpenModalDialog(target: EventTarget | null): boolean {
+	if (target instanceof Element && target.closest('dialog[open]')) return true;
+	if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return true;
+	return false;
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
 	if (!(target instanceof HTMLElement)) return false;
 	if (target.isContentEditable) return true;
@@ -54,6 +60,7 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 	let lastEscapeAt = 0;
 
 	const onKeyDown = (e: KeyboardEvent) => {
+		if (hasOpenModalDialog(e.target)) return;
 		const mod = e.metaKey || e.ctrlKey;
 		const key = e.key.toLowerCase();
 		const code = e.code;

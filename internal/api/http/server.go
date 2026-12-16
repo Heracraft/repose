@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -214,12 +215,31 @@ func (s *Server) userWake() Waker {
 	return nil
 }
 
+// hostBusyErr matches ops.ErrHostBusy and resting.ErrHostBusy.
+type hostBusyErr interface {
+	error
+	HostBusy() bool
+}
+
+// hostBusyRetryAfterS is the Retry-After hint returned on 503 host_busy.
+const hostBusyRetryAfterS = 30
+
+func isHostBusy(err error) bool {
+	var hb hostBusyErr
+	return errors.As(err, &hb) && hb.HostBusy()
+}
+
 // wakeFailed is a user route's answer to a wake that failed, in words the
 // user can act on (I-1642): `503 unavailable` with detail.reason
-// wake_failed. An error the wake did not produce stays a 500.
+// wake_failed, or `503 host_busy` when host RAM is temporarily full
+// (I-2582). An error the wake did not produce stays a 500.
 func wakeFailed(slug string, err error) error {
 	if r := thawRefused(err); r != nil {
 		return r
+	}
+	if isHostBusy(err) {
+		return withDetail(errf("host_busy", "%s could not thaw right now because its host is busy; try again shortly", slug),
+			map[string]any{"reason": "host_busy", "retry_after_s": hostBusyRetryAfterS})
 	}
 	var we *ops.WakeError
 	switch {
@@ -267,25 +287,35 @@ const ReplyLinkRate = 20
 // sends a real email and push (DECISIONS I-691).
 const NotifyTestRate = 6
 
+// AzureTemplateRate and AzureCallbackRate cap unauthenticated Azure onboarding
+// fetches and single-use Cloud Shell callbacks per client IP per minute
+// (DECISIONS I-2357).
+const (
+	AzureTemplateRate = 60
+	AzureCallbackRate = 10
+)
+
 // DefaultRateLimits are 60/min for writes, 600/min for reads, 10/min POST
 // /certs, 5/min PUT /config (api.md "Rate limits", DECISIONS I-187).
 var DefaultRateLimits = RateLimits{General: 60, Reads: 600, Certs: 10, Config: 5}
 
 // Server holds the routers.
 type Server struct {
-	d        Deps
-	user     *http.ServeMux
-	internal *http.ServeMux
-	routes   []string
-	general  *ratelimit.Limiter
-	reads    *ratelimit.Limiter
-	certs    *ratelimit.Limiter
-	cfg      *ratelimit.Limiter
-	replies    *ratelimit.Limiter // per question, on the public reply links
-	passes     *ratelimit.Limiter // per IP, on GET /v1/public/passes/{code}
-	passRedeem *ratelimit.Limiter // per user, on POST /v1/billing/passes/redeem
-	tests      *ratelimit.Limiter // POST /me/notify-test, per user
-	views    *ratelimit.Limiter // POST /projects/{id}/browser/view, per user per hour
+	d             Deps
+	user          *http.ServeMux
+	internal      *http.ServeMux
+	routes        []string
+	general       *ratelimit.Limiter
+	reads         *ratelimit.Limiter
+	certs         *ratelimit.Limiter
+	cfg           *ratelimit.Limiter
+	replies       *ratelimit.Limiter // per question, on the public reply links
+	passes        *ratelimit.Limiter // per IP, on GET /v1/public/passes/{code}
+	passRedeem    *ratelimit.Limiter // per user, on POST /v1/billing/passes/redeem
+	azureTemplate *ratelimit.Limiter // per IP, on GET /v1/public/azure-template/{token}
+	azureCallback *ratelimit.Limiter // per IP, on POST /v1/public/azure-setup/{token}
+	tests         *ratelimit.Limiter // POST /me/notify-test, per user
+	views         *ratelimit.Limiter // POST /projects/{id}/browser/view, per user per hour
 	// viewConns bounds the stream route, which is the one route a cookie
 	// authenticates: `authed`'s per-user buckets never run there
 	// (viewlimit.go).
@@ -315,7 +345,7 @@ func New(d Deps) *Server {
 		lim.Reads = 10 * lim.General
 	}
 	s := &Server{d: d, user: http.NewServeMux(), internal: http.NewServeMux(),
-		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), passes: ratelimit.New(PassLookupRate), passRedeem: ratelimit.New(PassRedeemRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
+		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), passes: ratelimit.New(PassLookupRate), passRedeem: ratelimit.New(PassRedeemRate), azureTemplate: ratelimit.New(AzureTemplateRate), azureCallback: ratelimit.New(AzureCallbackRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
 		viewConns:     newViewLimiter(viewMaxPerSource, viewMaxStreams, nil),
 		wsStreamFails: newWorkspaceFailLimiter(workspaceFailMaxPerMin, workspaceFailWindow, workspaceFailMaxEntries, nil),
 		sessions:      newSessionTracker(d.Pool)}
@@ -423,7 +453,7 @@ func statusOf(code string) int {
 		return http.StatusUnauthorized
 	case "view_busy", "view_budget", "nix_config_retired", "menu_stale", "github_not_connected", "machine_not_running", "workspace_busy":
 		return http.StatusConflict
-	case "view_capacity", "unavailable", "workspace_unavailable", "workspace_capacity", "preview_unconfigured":
+	case "view_capacity", "unavailable", "host_busy", "workspace_unavailable", "workspace_capacity", "preview_unconfigured":
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests
@@ -467,7 +497,29 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		obs.Logger(r.Context(), s.d.Log).Error("request failed", "event", "request_error", "err", err.Error())
 		e = errf("internal", "internal error")
 	}
+	if e.Code == "host_busy" {
+		w.Header().Set("Retry-After", strconv.Itoa(hostBusyRetryAfterS))
+	}
 	writeJSON(w, statusOf(e.Code), map[string]any{"error": e})
+}
+
+func decodeOptional(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return errf("invalid", "request body too large")
+		}
+		return errf("invalid", "invalid json")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -787,6 +839,8 @@ func (s *Server) SweepLimiters() {
 	s.replies.Sweep(10 * time.Minute)
 	s.passes.Sweep(10 * time.Minute)
 	s.passRedeem.Sweep(10 * time.Minute)
+	s.azureTemplate.Sweep(10 * time.Minute)
+	s.azureCallback.Sweep(10 * time.Minute)
 	s.tests.Sweep(10 * time.Minute)
 	s.views.Sweep(2 * time.Hour) // the bucket refills over an hour
 	s.viewConns.sweep()

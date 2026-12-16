@@ -281,3 +281,54 @@ func TestOutboxPassesTheUsersZone(t *testing.T) {
 		t.Fatalf("sent %+v", h.sent.sent)
 	}
 }
+
+func TestCloudTrialEmailCopy(t *testing.T) {
+	cases := []struct {
+		name        string
+		kind        string
+		payload     map[string]any
+		wantSubject string
+		wantInText  string
+	}{
+		{
+			name:        "trial_ending",
+			kind:        "pass_ending",
+			payload:     map[string]any{"plan": "solo", "amount_cents": 2900, "ends_at": "2026-12-27T14:00:00Z", "trial": true},
+			wantSubject: "Your repose free trial ends soon",
+			wantInText:  "Your Solo free trial ends 27 December 2026",
+		},
+		{
+			name:        "trial_ended",
+			kind:        "pass_ended",
+			payload:     map[string]any{"plan": "solo", "amount_cents": 2900, "ends_at": "2026-12-27T14:00:00Z", "retention_until": "2027-01-26T14:00:00Z", "stopped": 1, "trial": true},
+			wantSubject: "Your repose free trial ended",
+			wantInText:  "Your Solo free trial ended",
+		},
+		{
+			name:        "trial_egress_stopped",
+			kind:        "egress_stopped",
+			payload:     map[string]any{"plan": "solo", "egress_gb": 25.4, "limit_gb": 25, "until": "2026-12-27T14:00:00Z", "pass": true, "trial": true},
+			wantSubject: "Your machines were stopped: egress limit",
+			wantInText:  "your Solo free trial's 25 GB cap",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := json.Marshal(tc.payload)
+			m := notify.Message{Kind: tc.kind, Summary: string(b), Email: "u@example.com", Dashboard: dash}
+			if got := notify.Subject(m); got != tc.wantSubject {
+				t.Fatalf("Subject = %q, want %q", got, tc.wantSubject)
+			}
+			r, err := notify.Render(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(r.Text, tc.wantInText) || !strings.Contains(strings.ReplaceAll(r.HTML, "&#39;", "'"), tc.wantInText) {
+				t.Fatalf("missing %q in text/html:\n%s", tc.wantInText, r.Text)
+			}
+			if strings.ContainsAny(r.Text, "!—–") || strings.ContainsAny(strings.TrimPrefix(r.HTML, "<!doctype html>"), "!—–") {
+				t.Fatalf("copy contains forbidden punctuation:\n%s", r.Text)
+			}
+		})
+	}
+}

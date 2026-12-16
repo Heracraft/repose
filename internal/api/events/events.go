@@ -347,13 +347,21 @@ func (i *Ingest) Insert(ctx context.Context, n Incoming) (id uuid.UUID, inserted
 			return uuid.Nil, false, err
 		}
 	}
+	var agentID *string
+	agentIDVal := ""
+	if agentIDShape.MatchString(n.AgentID) {
+		agentID = &n.AgentID
+		agentIDVal = n.AgentID
+	}
 	err = db.InTx(ctx, i.pool, func(tx db.Tx) error {
 		if dedupes(n.Kind) {
 			// Collapse a repeat within the window, appending a new summary.
+			// Include agent_id so windowless agents never dedupe with each
+			// other or swallow a same-named tmux window's event (DECISIONS I-2584).
 			var prevID uuid.UUID
 			var prevSummary string
-			err := tx.QueryRow(ctx, `select id, summary from events where project_id = $1 and coalesce(agent,'') = $2 and kind = $3 and ts > $4 and coalesce(tmux_window,'') = $5 order by ts desc limit 1 for update`,
-				n.ProjectID, n.Agent, n.Kind, ts.Add(-DedupeWindow), n.Window).Scan(&prevID, &prevSummary)
+			err := tx.QueryRow(ctx, `select id, summary from events where project_id = $1 and coalesce(agent,'') = $2 and kind = $3 and ts > $4 and coalesce(tmux_window,'') = $5 and coalesce(agent_id,'') = $6 order by ts desc limit 1 for update`,
+				n.ProjectID, n.Agent, n.Kind, ts.Add(-DedupeWindow), n.Window, agentIDVal).Scan(&prevID, &prevSummary)
 			if err == nil {
 				if n.Summary != "" && !strings.Contains(prevSummary, n.Summary) {
 					merged := store.CleanText(prevSummary+"\n"+n.Summary, MaxSummary)
@@ -372,10 +380,6 @@ func (i *Ingest) Insert(ctx context.Context, n Incoming) (id uuid.UUID, inserted
 		id = n.ID
 		if id == uuid.Nil {
 			id = store.NewID()
-		}
-		var agentID *string
-		if agentIDShape.MatchString(n.AgentID) {
-			agentID = &n.AgentID
 		}
 		tag, err := tx.Exec(ctx, `insert into events (id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, link_url, link_label, agent_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) on conflict do nothing`,
 			id, n.ProjectID, ts, ts.Unix(), n.Kind, agent, window, n.Summary, n.Source, skew, hostEventID, linkURL, linkLabel, agentID)

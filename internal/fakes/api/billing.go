@@ -39,24 +39,23 @@ var billingModes = map[string]bool{
 
 // PlanDef is one row of GET /billing's plans (docs/PRICING.md).
 type PlanDef struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	PriceCents int64  `json:"price_cents"`
-	Currency   string `json:"currency"`
-	TrialDays  int    `json:"trial_days"`
-	Seats      int    `json:"seats"`
-	MemoryGB   int    `json:"memory_gb"`
-	DiskGB     int    `json:"disk_gb"`
-	EgressGB   int    `json:"egress_gb"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	PriceCents       int64  `json:"price_cents"`
+	AnnualPriceCents int64  `json:"annual_price_cents"`
+	Currency         string `json:"currency"`
+	TrialDays        int    `json:"trial_days"`
+	Seats            int    `json:"seats"`
+	MemoryGB         int    `json:"memory_gb"`
+	DiskGB           int    `json:"disk_gb"`
+	EgressGB         int    `json:"egress_gb"`
 	// Hosts is how many hosts of their own the account may register:
 	// any number on every plan since I-1704 (billing.Plan.Hosts).
 	Hosts int `json:"hosts"`
 	// ProjectLimit is ProjectCap on every plan; the api keeps sending it
 	// for one release after I-569.
 	ProjectLimit int `json:"project_limit"`
-	// IntroPriceCents and IntroMonths are the introductory price, Solo's
-	// founding price; 0 for none (DECISIONS I-497, I-672). IntroEgressGB
-	// is the egress allowance while it runs; 0 keeps EgressGB.
+	// IntroPriceCents and IntroMonths are the introductory price; 0 for none.
 	IntroPriceCents int64 `json:"intro_price_cents"`
 	IntroMonths     int   `json:"intro_months"`
 	IntroEgressGB   int   `json:"intro_egress_gb"`
@@ -68,9 +67,9 @@ type PlanDef struct {
 // (SetBillingState's own_for_sale, the fake's stand-in for the api's
 // POLAR_PRODUCT_OWN; DECISIONS I-1364).
 var Plans = []PlanDef{
-	{ID: "solo", Name: "Solo", PriceCents: 4900, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 250, Hosts: unlimitedHosts, ProjectLimit: ProjectCap, IntroPriceCents: 3900, IntroMonths: 12},
-	{ID: "plus", Name: "Plus", PriceCents: 8900, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 500, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
-	{ID: "pro", Name: "Pro", PriceCents: 16900, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 1000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
+	{ID: "solo", Name: "Solo", PriceCents: 2900, AnnualPriceCents: 27600, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 1000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
+	{ID: "plus", Name: "Plus", PriceCents: 5500, AnnualPriceCents: 52800, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 2000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
+	{ID: "pro", Name: "Pro", PriceCents: 10900, AnnualPriceCents: 104400, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 4000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
 }
 
 // OwnPlan is the Own hardware plan (billing.Own, DECISIONS I-1364): $10 a
@@ -137,7 +136,7 @@ func planLimitMessage(plan PlanDef, class string, slugs []string) string {
 }
 
 // overageCentsPerGB is the egress price past the allowance.
-const overageCentsPerGB = 5
+const overageCentsPerGB = 2
 
 // egressStopFactor is the multiple of the allowance at which machines stop.
 const egressStopFactor = 4
@@ -181,10 +180,12 @@ type WaitlistPlace struct {
 
 // Seats is GET /public/seats plus held, as GET /billing shows it.
 type Seats struct {
-	Total   int `json:"total"`
-	Held    int `json:"held"`
-	Free    int `json:"free"`
-	Waiting int `json:"waiting"`
+	Total      int `json:"total"`
+	Held       int `json:"held"`
+	Free       int `json:"free"`
+	Waiting    int `json:"waiting"`
+	TrialHeld  int `json:"trial_held,omitempty"`
+	TrialTotal int `json:"trial_total,omitempty"`
 }
 
 // BillingState is every knob a test turns, in one struct: cmd/fakeapi's
@@ -196,6 +197,10 @@ type BillingState struct {
 	// Plan is solo, plus, pro or own; ignored unless the mode has a
 	// subscription.
 	Plan *string `json:"plan,omitempty"`
+	// Interval is month or year (DECISIONS I-2360).
+	Interval *string `json:"interval,omitempty"`
+	// PriceCents overrides the subscription's stored recurring price (legacy prices, I-2358).
+	PriceCents *int64 `json:"price_cents,omitempty"`
 	// OwnForSale is whether this deployment sells the Own hardware plan,
 	// the fake's stand-in for POLAR_PRODUCT_OWN being set (I-1364). It is
 	// false by default, as production is: the plan is listed and
@@ -206,13 +211,17 @@ type BillingState struct {
 	PaymentsDown *bool `json:"payments_down,omitempty"`
 	// ScheduledPlan is a downgrade waiting for the renewal; "" clears it.
 	ScheduledPlan *string `json:"scheduled_plan,omitempty"`
+	// ScheduledInterval is the interval of a scheduled change; "" clears it.
+	ScheduledInterval *string `json:"scheduled_interval,omitempty"`
 	// Cancelled sets or clears cancel_at (the period's end).
 	Cancelled *bool `json:"cancelled,omitempty"`
 	// Seats sets total, held and waiting; free is total minus held.
 	Seats *struct {
-		Total   int `json:"total"`
-		Held    int `json:"held"`
-		Waiting int `json:"waiting"`
+		Total      int `json:"total"`
+		Held       int `json:"held"`
+		Waiting    int `json:"waiting"`
+		TrialHeld  int `json:"trial_held,omitempty"`
+		TrialTotal int `json:"trial_total,omitempty"`
 	} `json:"seats,omitempty"`
 	// Waitlist puts the user on the list (or, with Position 0, takes them
 	// off). Invited adds invited_at now and hold_until now + HoldHours
@@ -240,56 +249,73 @@ type BillingState struct {
 	// OwnTrialEndsAt sets when the account's Own hardware trial ends
 	// (I-1814); RFC 3339, or "" for a trial not started.
 	OwnTrialEndsAt *string `json:"own_trial_ends_at,omitempty"`
-	// Pass sets or clears the account's hosted pass (I-2111).
+	// Pass sets or clears the account's hosted pass (I-2111, I-2361).
 	Pass *struct {
-		Plan   string `json:"plan"` // "" clears
-		Days   int    `json:"days"`
-		Ended  bool   `json:"ended"`
+		Plan        string `json:"plan"` // "" clears
+		Kind        string `json:"kind,omitempty"`
+		Days        int    `json:"days"`
+		DiskGB      int    `json:"disk_gb,omitempty"`
+		EgressGB    int    `json:"egress_gb,omitempty"`
+		EndsInHours *int   `json:"ends_in_hours,omitempty"`
+		Ended       bool   `json:"ended"`
 	} `json:"pass,omitempty"`
+	// CloudTrial sets or clears the account's cardless cloud trial eligibility (I-2361).
+	CloudTrial *CloudTrialStatusView `json:"cloud_trial,omitempty"`
 }
 
 type billingState struct {
-	ownTrialEnds  *time.Time // the Own hardware trial's end, nil until a host starts it (I-1814)
-	pass          *PassGrantView
-	mode          string
-	plan          string
-	scheduledPlan string
-	cancelAt      *time.Time
-	periodStart   time.Time
-	periodEnd     time.Time
-	trialEnd      *time.Time
-	seatsTotal    int
-	seatsHeld     int
-	waiting       int
-	waitlist      *WaitlistPlace
-	egressGB      float64
-	diskHeldGB    *float64
-	invoices      *[]Invoice
-	introUsed     bool
-	ownForSale    bool                // the deployment sells the Own hardware plan (I-1364)
-	paymentsDown  bool                // checkout answers 502 payments_down (I-1928)
-	foundingLeft  int                 // negative: no offer, founding_left null
-	checkouts     map[string]checkout // checkout id -> plan and return origin
-	checkoutSeq   int
-	checkoutBase  string
+	ownTrialEnds      *time.Time // the Own hardware trial's end, nil until a host starts it (I-1814)
+	pass              *PassGrantView
+	cloudTrial        *CloudTrialStatusView
+	trialSeatsHeld    int
+	trialSeatsTotal   int
+	mode              string
+	plan              string
+	interval          string
+	priceCents        *int64
+	scheduledPlan     string
+	scheduledInterval string
+	cancelAt          *time.Time
+	periodStart       time.Time
+	periodEnd         time.Time
+	trialEnd          *time.Time
+	seatsTotal        int
+	seatsHeld         int
+	waiting           int
+	waitlist          *WaitlistPlace
+	egressGB          float64
+	diskHeldGB        *float64
+	invoices          *[]Invoice
+	introUsed         bool
+	ownForSale        bool                // the deployment sells the Own hardware plan (I-1364)
+	paymentsDown      bool                // checkout answers 502 payments_down (I-1928)
+	foundingLeft      int                 // negative: no offer, founding_left null
+	checkouts         map[string]checkout // checkout id -> plan and return origin
+	checkoutSeq       int
+	checkoutBase      string
 }
 
 func (f *Fake) initBilling() {
 	f.bill = billingState{
 		mode:         BillingOff,
+		interval:     "month",
 		seatsTotal:   30,
 		seatsHeld:    12,
-		foundingLeft: 30,
+		foundingLeft: -1,
 		checkouts:    map[string]checkout{},
 	}
 	f.startPeriod()
 }
 
-// startPeriod dates a subscription from now: a week's trial, a month's period.
+// startPeriod dates a subscription from now: a week's trial, a month's (or year's) period.
 func (f *Fake) startPeriod() {
 	now := f.now()
 	f.bill.periodStart = now
-	f.bill.periodEnd = now.AddDate(0, 1, 0)
+	if f.bill.interval == "year" {
+		f.bill.periodEnd = now.AddDate(1, 0, 0)
+	} else {
+		f.bill.periodEnd = now.AddDate(0, 1, 0)
+	}
 	te := now.AddDate(0, 0, 7)
 	f.bill.trialEnd = &te
 }
@@ -319,7 +345,10 @@ func (f *Fake) setMode(mode string) {
 		f.bill.waitlist = nil
 	} else {
 		f.bill.plan = ""
+		f.bill.interval = "month"
+		f.bill.priceCents = nil
 		f.bill.scheduledPlan = ""
+		f.bill.scheduledInterval = ""
 		f.bill.cancelAt = nil
 	}
 	switch mode {
@@ -425,11 +454,35 @@ func (f *Fake) SetBillingState(s BillingState) error {
 		}
 		f.bill.plan = *s.Plan
 	}
+	if s.Interval != nil {
+		if *s.Interval != "month" && *s.Interval != "year" {
+			return fmt.Errorf("interval: month or year")
+		}
+		f.bill.interval = *s.Interval
+		f.startPeriod()
+		if f.bill.mode != BillingTrial {
+			f.bill.trialEnd = nil
+		}
+	}
+	if s.PriceCents != nil {
+		if *s.PriceCents <= 0 {
+			f.bill.priceCents = nil
+		} else {
+			v := *s.PriceCents
+			f.bill.priceCents = &v
+		}
+	}
 	if s.ScheduledPlan != nil {
 		if *s.ScheduledPlan != "" && planByID(*s.ScheduledPlan) == nil {
 			return fmt.Errorf("scheduled_plan: solo, plus, pro, own or empty")
 		}
 		f.bill.scheduledPlan = *s.ScheduledPlan
+	}
+	if s.ScheduledInterval != nil {
+		if *s.ScheduledInterval != "" && *s.ScheduledInterval != "month" && *s.ScheduledInterval != "year" {
+			return fmt.Errorf("scheduled_interval: month, year or empty")
+		}
+		f.bill.scheduledInterval = *s.ScheduledInterval
 	}
 	if s.Cancelled != nil {
 		if *s.Cancelled {
@@ -441,6 +494,7 @@ func (f *Fake) SetBillingState(s BillingState) error {
 	}
 	if s.Seats != nil {
 		f.bill.seatsTotal, f.bill.seatsHeld, f.bill.waiting = s.Seats.Total, s.Seats.Held, s.Seats.Waiting
+		f.bill.trialSeatsHeld, f.bill.trialSeatsTotal = s.Seats.TrialHeld, s.Seats.TrialTotal
 	}
 	if s.Waitlist != nil {
 		var hold time.Time
@@ -491,34 +545,68 @@ func (f *Fake) SetBillingState(s BillingState) error {
 		} else if p := planByID(s.Pass.Plan); p != nil {
 			days := s.Pass.Days
 			if days <= 0 {
-				days = 14
+				if s.Pass.Kind == "cloud_trial" {
+					days = 7
+				} else {
+					days = 14
+				}
+			}
+			kind := s.Pass.Kind
+			if kind == "" {
+				kind = "pass"
+			}
+			var diskPtr, egressPtr *int
+			if s.Pass.DiskGB > 0 {
+				v := s.Pass.DiskGB
+				diskPtr = &v
+			} else if kind == "cloud_trial" {
+				v := 50
+				diskPtr = &v
+			}
+			if s.Pass.EgressGB > 0 {
+				v := s.Pass.EgressGB
+				egressPtr = &v
+			} else if kind == "cloud_trial" {
+				v := 25
+				egressPtr = &v
 			}
 			now := f.now().UTC()
 			if s.Pass.Ended {
 				f.bill.pass = &PassGrantView{
-					Plan: p.ID, Seats: p.Seats,
+					Plan: p.ID, Kind: kind, Seats: p.Seats, DiskGB: diskPtr, EgressGB: egressPtr,
 					StartsAt: now.Add(-time.Duration(days+2) * 24 * time.Hour),
 					EndsAt:   now.Add(-2 * 24 * time.Hour),
 					Active:   false,
 				}
 			} else {
+				endsAt := now.Add(time.Duration(days) * 24 * time.Hour)
+				startsAt := now
+				if s.Pass.EndsInHours != nil {
+					endsAt = now.Add(time.Duration(*s.Pass.EndsInHours) * time.Hour)
+					startsAt = endsAt.Add(-time.Duration(days) * 24 * time.Hour)
+				}
 				f.bill.pass = &PassGrantView{
-					Plan: p.ID, Seats: p.Seats,
-					StartsAt: now,
-					EndsAt:   now.Add(time.Duration(days) * 24 * time.Hour),
+					Plan: p.ID, Kind: kind, Seats: p.Seats, DiskGB: diskPtr, EgressGB: egressPtr,
+					StartsAt: startsAt,
+					EndsAt:   endsAt,
 					Active:   true,
 				}
 			}
 		}
 	}
+	if s.CloudTrial != nil {
+		cp := *s.CloudTrial
+		f.bill.cloudTrial = &cp
+	}
 	return nil
 }
 
-// checkout is an open checkout: the plan, and the origin of the page that
-// asked for it, where the hosted checkout sends the browser back.
+// checkout is an open checkout: the plan, billing interval, and the origin of
+// the page that asked for it, where the hosted checkout sends the browser back.
 type checkout struct {
-	plan   string
-	origin string
+	plan     string
+	interval string
+	origin   string
 }
 
 // SetCheckoutBase moves the URL a checkout answers with; cmd/fakeapi
@@ -553,8 +641,13 @@ func (f *Fake) CompleteCheckout(checkoutID string) (string, error) {
 	if f.bill.waitlist != nil && f.bill.waiting > 0 {
 		f.bill.waiting--
 	}
+	f.bill.interval = co.interval
+	if f.bill.interval == "" {
+		f.bill.interval = "month"
+	}
 	f.setMode(BillingTrial)
 	f.bill.plan = plan
+	f.bill.priceCents = nil
 	f.bill.seatsHeld += held
 	f.bill.waitlist = nil
 	if co.origin == "" {
@@ -768,15 +861,46 @@ func (f *Fake) diskHeldGB(u *userRec) float64 {
 // billing.NewProjectHeldBytes.
 const newProjectHeldGB = 1.0
 
-func (f *Fake) runningSlugs(u *userRec, exclude *project) []string {
-	var out []string
+func (f *Fake) runningHolders(u *userRec, exclude *project) ([]string, []map[string]any) {
+	var ps []*project
 	for _, p := range f.userProjects(u) {
 		if p != exclude && f.holdsPlanMemory(p) {
-			out = append(out, p.Slug)
+			ps = append(ps, p)
 		}
 	}
-	sort.Strings(out)
-	return out
+	sort.Slice(ps, func(i, j int) bool { return ps[i].Slug < ps[j].Slug })
+	slugs := make([]string, 0, len(ps))
+	holders := make([]map[string]any, 0, len(ps))
+	for _, p := range ps {
+		slugs = append(slugs, p.Slug)
+		canFreeze := p.State == "running" && !f.noFreeze
+		freezeReason := ""
+		if p.State != "running" {
+			freezeReason = p.State
+		} else if f.noFreeze {
+			freezeReason = "no_freeze_support"
+		}
+		h := map[string]any{
+			"id":         p.ID,
+			"slug":       p.Slug,
+			"class":      p.Class,
+			"memory_gb":  classGB[p.Class],
+			"state":      p.State,
+			"can_freeze": canFreeze,
+		}
+		if p.Resting != nil {
+			tier := p.Resting.Tier
+			if tier == "" {
+				tier = "paused"
+			}
+			h["resting_tier"] = tier
+		}
+		if freezeReason != "" {
+			h["freeze_reason"] = freezeReason
+		}
+		holders = append(holders, h)
+	}
+	return slugs, holders
 }
 
 func (f *Fake) overageCents(plan *PlanDef) int64 {
@@ -934,9 +1058,9 @@ func (f *Fake) resourceGate(u *userRec, class string, disk *diskAsk, exclude *pr
 	if class != "" {
 		used := f.runningGB(u, exclude)
 		if used+classGB[class] > plan.MemoryGB {
-			slugs := f.runningSlugs(u, exclude)
+			slugs, holders := f.runningHolders(u, exclude)
 			return errf("payment_required", "%s", planLimitMessage(*plan, class, slugs)).
-				withDetail(map[string]any{"reason": "plan_limit", "plan": plan.ID, "limit_gb": plan.MemoryGB, "used_gb": used, "projects": slugs})
+				withDetail(map[string]any{"reason": "plan_limit", "plan": plan.ID, "limit_gb": plan.MemoryGB, "used_gb": used, "projects": slugs, "holders": holders})
 		}
 	}
 	if disk != nil {
@@ -964,33 +1088,38 @@ func (f *Fake) resourceGate(u *userRec, class string, disk *diskAsk, exclude *pr
 // Views.
 
 type subscriptionView struct {
-	Plan          string     `json:"plan"`
-	Status        string     `json:"status"`
-	Seats         int        `json:"seats"`
-	PeriodStart   time.Time  `json:"period_start"`
-	PeriodEnd     time.Time  `json:"period_end"`
-	NextBilledAt  *time.Time `json:"next_billed_at"`
-	TrialEnd      *time.Time `json:"trial_end"`
-	CancelAt      *time.Time `json:"cancel_at"`
-	ScheduledPlan *string    `json:"scheduled_plan"`
+	Plan              string     `json:"plan"`
+	Status            string     `json:"status"`
+	Seats             int        `json:"seats"`
+	PriceCents        int64      `json:"price_cents"`
+	BillingInterval   string     `json:"billing_interval"`
+	PeriodStart       time.Time  `json:"period_start"`
+	PeriodEnd         time.Time  `json:"period_end"`
+	NextBilledAt      *time.Time `json:"next_billed_at"`
+	TrialEnd          *time.Time `json:"trial_end"`
+	CancelAt          *time.Time `json:"cancel_at"`
+	ScheduledPlan     *string    `json:"scheduled_plan"`
+	ScheduledInterval *string    `json:"scheduled_interval"`
 	// NextChargeCents and IntroUntil as the api answers them (I-497).
 	NextChargeCents *int64     `json:"next_charge_cents"`
 	IntroUntil      *time.Time `json:"intro_until"`
 }
 
 type usageView struct {
-	RunningGB        int     `json:"running_gb"`
-	MemoryGB         int     `json:"memory_gb"`
-	DiskHeldGB       float64 `json:"disk_held_gb"`
-	DiskAllocatedGB  float64 `json:"disk_allocated_gb"`
-	DiskGB           int     `json:"disk_gb"`
-	EgressGB         float64 `json:"egress_gb"`
-	EgressIncludedGB int     `json:"egress_included_gb"`
-	OverageCents     int64   `json:"overage_cents"`
-	Projects         int     `json:"projects"`
-	ProjectLimit     int     `json:"project_limit"`
+	RunningGB        int       `json:"running_gb"`
+	MemoryGB         int       `json:"memory_gb"`
+	DiskHeldGB       float64   `json:"disk_held_gb"`
+	DiskAllocatedGB  float64   `json:"disk_allocated_gb"`
+	DiskGB           int       `json:"disk_gb"`
+	EgressGB         float64   `json:"egress_gb"`
+	EgressIncludedGB int       `json:"egress_included_gb"`
+	OverageCents     int64     `json:"overage_cents"`
+	Projects         int       `json:"projects"`
+	ProjectLimit     int       `json:"project_limit"`
 	// Frozen is the frozen machines, which RunningGB leaves out (I-1934).
-	Frozen []string `json:"frozen"`
+	Frozen      []string  `json:"frozen"`
+	PeriodStart time.Time `json:"period_start"`
+	PeriodEnd   time.Time `json:"period_end"`
 }
 
 type planView struct {
@@ -1007,8 +1136,24 @@ type billingResp struct {
 	Waitlist      *WaitlistPlace    `json:"waitlist"`
 	// OwnTrial is the Own hardware trial (I-1814).
 	OwnTrial map[string]any `json:"own_trial"`
-	// Pass is a hosted trial pass (I-2111), active or recently ended.
+	// Pass is a hosted trial pass or cardless cloud trial (I-2111, I-2361).
 	Pass *PassGrantView `json:"pass"`
+	// CloudTrial is cardless 7-day Cloud Solo trial eligibility (I-2361).
+	CloudTrial *CloudTrialStatusView `json:"cloud_trial,omitempty"`
+}
+
+func planPriceForInterval(p *PlanDef, interval string) int64 {
+	if interval == "year" && p.AnnualPriceCents > 0 {
+		return p.AnnualPriceCents
+	}
+	return p.PriceCents
+}
+
+func (f *Fake) currentInterval() string {
+	if f.bill.interval == "year" {
+		return "year"
+	}
+	return "month"
 }
 
 func (f *Fake) subscriptionOf() *subscriptionView {
@@ -1016,8 +1161,13 @@ func (f *Fake) subscriptionOf() *subscriptionView {
 	if plan == nil {
 		return nil
 	}
+	iv := f.currentInterval()
+	curPrice := planPriceForInterval(plan, iv)
+	if f.bill.priceCents != nil && *f.bill.priceCents > 0 {
+		curPrice = *f.bill.priceCents
+	}
 	status := map[string]string{BillingTrial: "trialing", BillingActive: "active", BillingPastDue: "past_due", BillingSuspended: "past_due"}[f.bill.mode]
-	v := &subscriptionView{Plan: plan.ID, Status: status, Seats: plan.Seats,
+	v := &subscriptionView{Plan: plan.ID, Status: status, Seats: plan.Seats, PriceCents: curPrice, BillingInterval: iv,
 		PeriodStart: f.bill.periodStart, PeriodEnd: f.bill.periodEnd, CancelAt: f.bill.cancelAt}
 	if f.bill.cancelAt == nil {
 		next := f.subscriptionEnd()
@@ -1030,10 +1180,12 @@ func (f *Fake) subscriptionOf() *subscriptionView {
 		s := f.bill.scheduledPlan
 		v.ScheduledPlan = &s
 	}
-	// A Solo subscription on an account that had none before carries the
-	// introductory price for IntroMonths charges after the trial.
+	if f.bill.scheduledInterval != "" {
+		si := f.bill.scheduledInterval
+		v.ScheduledInterval = &si
+	}
 	if v.NextBilledAt != nil {
-		cents := plan.PriceCents
+		cents := curPrice
 		if f.introRuns(plan) {
 			start := f.bill.periodStart
 			if f.bill.trialEnd != nil {
@@ -1045,10 +1197,16 @@ func (f *Fake) subscriptionOf() *subscriptionView {
 				cents = plan.IntroPriceCents
 			}
 		}
-		// A scheduled change applies at the period end, which is the next
-		// charge, and never carries the introductory price.
-		if sp := planByID(f.bill.scheduledPlan); sp != nil && !v.NextBilledAt.Before(f.bill.periodEnd) {
-			cents = sp.PriceCents
+		if (f.bill.scheduledPlan != "" || f.bill.scheduledInterval != "") && !v.NextBilledAt.Before(f.bill.periodEnd) {
+			sp := plan
+			if p := planByID(f.bill.scheduledPlan); p != nil {
+				sp = p
+			}
+			si := iv
+			if f.bill.scheduledInterval != "" {
+				si = f.bill.scheduledInterval
+			}
+			cents = planPriceForInterval(sp, si)
 		}
 		v.NextChargeCents = &cents
 	}
@@ -1057,8 +1215,15 @@ func (f *Fake) subscriptionOf() *subscriptionView {
 
 func (f *Fake) usageOf(u *userRec) usageView {
 	held := f.diskHeldGB(u)
+	ps, pe := f.bill.periodStart, f.bill.periodEnd
+	if f.currentInterval() == "year" {
+		pe = ps.AddDate(0, 1, 0)
+		if pe.After(f.bill.periodEnd) {
+			pe = f.bill.periodEnd
+		}
+	}
 	// disk_allocated_gb carries the held figure for one release, as the api's.
-	v := usageView{RunningGB: f.runningGB(u, nil), DiskHeldGB: held, DiskAllocatedGB: math.Ceil(held), EgressGB: f.bill.egressGB, Projects: len(f.userProjects(u)), Frozen: f.frozenSlugs(u)}
+	v := usageView{RunningGB: f.runningGB(u, nil), DiskHeldGB: held, DiskAllocatedGB: math.Ceil(held), EgressGB: f.bill.egressGB, Projects: len(f.userProjects(u)), Frozen: f.frozenSlugs(u), PeriodStart: ps, PeriodEnd: pe}
 	if plan := f.currentPlan(); plan != nil {
 		v.MemoryGB, v.DiskGB, v.EgressIncludedGB, v.ProjectLimit = plan.MemoryGB, plan.DiskGB, plan.EgressGB, plan.ProjectLimit
 		v.OverageCents = f.overageCents(plan)
@@ -1069,7 +1234,14 @@ func (f *Fake) usageOf(u *userRec) usageView {
 }
 
 func (f *Fake) seatsOf() Seats {
-	return Seats{Total: f.bill.seatsTotal, Held: f.bill.seatsHeld, Free: f.seatsFree(), Waiting: f.bill.waiting}
+	return Seats{
+		Total:      f.bill.seatsTotal,
+		Held:       f.bill.seatsHeld,
+		Free:       f.seatsFree(),
+		Waiting:    f.bill.waiting,
+		TrialHeld:  f.bill.trialSeatsHeld,
+		TrialTotal: f.bill.trialSeatsTotal,
+	}
 }
 
 // billingStatus is GET /me's billing.status, a projection of the mode.
@@ -1081,10 +1253,12 @@ func (f *Fake) billingStatus() string {
 }
 
 func (f *Fake) meBilling() billingView {
-	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription(), OwnTrial: f.ownTrialJSON(), Pass: f.passJSON()}
+	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription(), OwnTrial: f.ownTrialJSON(), Pass: f.passJSON(), CloudTrial: f.cloudTrialJSON()}
 	if sub := f.subscriptionOf(); sub != nil {
 		plan := sub.Plan
 		v.Plan = &plan
+		iv := sub.BillingInterval
+		v.BillingInterval = &iv
 		v.Seats = sub.Seats
 		pe := sub.PeriodEnd
 		v.PeriodEnd = &pe
@@ -1150,7 +1324,14 @@ func (f *Fake) getBilling(w http.ResponseWriter, r *http.Request) *apiError {
 	out.Waitlist = f.bill.waitlist
 	out.OwnTrial = f.ownTrialJSON()
 	out.Pass = f.passJSON()
-	out.IntroEligible = !f.hasSubscription() && !f.bill.introUsed
+	out.CloudTrial = f.cloudTrialJSON()
+	out.IntroEligible = false
+	for _, p := range Plans {
+		if p.IntroMonths > 0 {
+			out.IntroEligible = !f.hasSubscription() && !f.bill.introUsed
+			break
+		}
+	}
 	for _, p := range f.plansForSale() {
 		available := f.seatsFor() >= p.Seats
 		if cur := f.currentPlan(); cur != nil {
@@ -1183,16 +1364,26 @@ func (f *Fake) billingCheckout(w http.ResponseWriter, r *http.Request) *apiError
 		return e
 	}
 	var body struct {
-		Plan string `json:"plan"`
+		Plan     string `json:"plan"`
+		Interval string `json:"interval"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
+	}
+	if body.Interval == "" {
+		body.Interval = "month"
+	}
+	if body.Interval != "month" && body.Interval != "year" {
+		return invalid("interval must be month or year")
 	}
 	plan := planByID(body.Plan)
 	if plan == nil || (!hostedPlan(plan) && !f.bill.ownForSale) {
 		// A plan this deployment does not sell reads as an unknown plan,
 		// as the api answers it (I-1364).
 		return invalid("plan must be %s", f.planChoices())
+	}
+	if body.Interval == "year" && plan.AnnualPriceCents == 0 {
+		return invalid("annual billing is not available for that plan")
 	}
 	if f.hasSubscription() {
 		return errf("conflict", "you already have a plan; change it instead").withDetail(map[string]any{"reason": "subscribed"})
@@ -1208,7 +1399,7 @@ func (f *Fake) billingCheckout(w http.ResponseWriter, r *http.Request) *apiError
 	}
 	f.bill.checkoutSeq++
 	id := fmt.Sprintf("chk_fake_%06d", f.bill.checkoutSeq)
-	f.bill.checkouts[id] = checkout{plan: plan.ID, origin: r.Header.Get("Origin")}
+	f.bill.checkouts[id] = checkout{plan: plan.ID, interval: body.Interval, origin: r.Header.Get("Origin")}
 	base := f.bill.checkoutBase
 	if base == "" {
 		base = CheckoutBase
@@ -1234,10 +1425,14 @@ func (f *Fake) billingPlan(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	var body struct {
-		Plan string `json:"plan"`
+		Plan     string `json:"plan"`
+		Interval string `json:"interval"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
+	}
+	if body.Interval != "" && body.Interval != "month" && body.Interval != "year" {
+		return invalid("interval must be month or year")
 	}
 	to := planByID(body.Plan)
 	if to == nil || (!hostedPlan(to) && !f.bill.ownForSale) {
@@ -1247,35 +1442,60 @@ func (f *Fake) billingPlan(w http.ResponseWriter, r *http.Request) *apiError {
 	if cur == nil {
 		return errf("conflict", "no plan to change; choose one first").withDetail(map[string]any{"reason": "no_subscription"})
 	}
+	curInterval := f.currentInterval()
+	targetInterval := body.Interval
+	if targetInterval == "" {
+		targetInterval = curInterval
+	}
 	if hostedPlan(to) != hostedPlan(cur) {
 		// The api's sentence, word for word (I-1364).
 		return errf("conflict", "%s", MsgPlanKind).withDetail(map[string]any{"reason": "plan_kind"})
 	}
+	if targetInterval == "year" && to.AnnualPriceCents == 0 {
+		return invalid("annual billing is not available for that plan")
+	}
 	u := userFrom(r)
 	now := f.now()
+	if curInterval == "year" && targetInterval == "month" && to.Seats > cur.Seats {
+		return errf("conflict", "upgrade on annual billing now, or switch your current plan to monthly at renewal").withDetail(map[string]any{"reason": "annual_upgrade_interval"})
+	}
+	immediate := to.Seats > cur.Seats || (to.Seats == cur.Seats && curInterval == "month" && targetInterval == "year")
 	switch {
-	case to.ID == cur.ID:
-		// Choosing the current plan again cancels a scheduled downgrade.
+	case to.ID == cur.ID && targetInterval == curInterval:
+		// Choosing the current plan and interval again cancels a scheduled change.
 		f.bill.scheduledPlan = ""
-		writeJSON(w, http.StatusOK, map[string]any{"plan": cur.ID, "scheduled_plan": nil, "effective_at": now})
-	case to.Seats > cur.Seats:
-		if f.seatsFree() < to.Seats-cur.Seats {
+		f.bill.scheduledInterval = ""
+		writeJSON(w, http.StatusOK, map[string]any{"plan": cur.ID, "billing_interval": curInterval, "scheduled_plan": nil, "scheduled_interval": nil, "effective_at": now})
+	case immediate:
+		if to.Seats > cur.Seats && f.seatsFree() < to.Seats-cur.Seats {
 			// The real api's sentence, with the plan named (I-756).
 			return errf("conflict", "no seat is free for the upgrade to %s; each seat that frees goes to the oldest account on the waitlist", to.Name).withDetail(map[string]any{"reason": "no_seat"})
 		}
 		f.bill.seatsHeld += to.Seats - cur.Seats
 		f.bill.plan = to.ID
+		f.bill.interval = targetInterval
+		f.bill.priceCents = nil
 		f.bill.scheduledPlan = ""
-		writeJSON(w, http.StatusOK, map[string]any{"plan": to.ID, "scheduled_plan": nil, "effective_at": now})
+		f.bill.scheduledInterval = ""
+		if curInterval != targetInterval {
+			f.startPeriod()
+			if f.bill.mode != BillingTrial {
+				f.bill.trialEnd = nil
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"plan": to.ID, "billing_interval": targetInterval, "scheduled_plan": nil, "scheduled_interval": nil, "effective_at": now})
 	default:
-		running, disk := f.runningGB(u, nil), f.diskHeldGB(u)
-		if running > to.MemoryGB || disk > float64(to.DiskGB) {
-			return errf("conflict", "your account does not fit the %s plan yet: %d GB running (it allows %d) and %s GB of disk held by your projects (it allows %d); stop machines, or destroy projects or delete files in them, first",
-				to.Name, running, to.MemoryGB, fmtGB(disk), to.DiskGB).
-				withDetail(map[string]any{"reason": "over_plan", "running_gb": running, "disk_held_gb": disk, "disk_allocated_gb": math.Ceil(disk)})
+		if to.Seats < cur.Seats {
+			running, disk := f.runningGB(u, nil), f.diskHeldGB(u)
+			if running > to.MemoryGB || disk > float64(to.DiskGB) {
+				return errf("conflict", "your account does not fit the %s plan yet: %d GB running (it allows %d) and %s GB of disk held by your projects (it allows %d); stop machines, or destroy projects or delete files in them, first",
+					to.Name, running, to.MemoryGB, fmtGB(disk), to.DiskGB).
+					withDetail(map[string]any{"reason": "over_plan", "running_gb": running, "disk_held_gb": disk, "disk_allocated_gb": math.Ceil(disk)})
+			}
 		}
 		f.bill.scheduledPlan = to.ID
-		writeJSON(w, http.StatusOK, map[string]any{"plan": cur.ID, "scheduled_plan": to.ID, "effective_at": f.bill.periodEnd})
+		f.bill.scheduledInterval = targetInterval
+		writeJSON(w, http.StatusOK, map[string]any{"plan": cur.ID, "billing_interval": curInterval, "scheduled_plan": to.ID, "scheduled_interval": targetInterval, "effective_at": f.bill.periodEnd})
 	}
 	return nil
 }
@@ -1342,10 +1562,14 @@ func (f *Fake) billingInvoices(w http.ResponseWriter, r *http.Request) *apiError
 		return nil
 	}
 	plan := f.currentPlan()
+	amt := planPriceForInterval(plan, f.currentInterval())
+	if f.bill.priceCents != nil && *f.bill.priceCents > 0 {
+		amt = *f.bill.priceCents
+	}
 	pdf := "https://sandbox-api.polar.sh/v1/orders/ord_fake_000001/invoice.pdf"
 	writeJSON(w, http.StatusOK, []Invoice{{
 		ID: "ord_fake_000001", Number: "REPOSE-0001", Status: "paid", Currency: "USD",
-		AmountCents: plan.PriceCents, SubtotalCents: plan.PriceCents, TaxCents: 0,
+		AmountCents: amt, SubtotalCents: amt, TaxCents: 0,
 		CreatedAt: f.bill.periodStart, PeriodStart: f.bill.periodStart, PeriodEnd: f.bill.periodEnd,
 		HostedURL: &pdf, PDFURL: &pdf,
 	}})

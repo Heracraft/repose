@@ -15,14 +15,17 @@ import {
 	MAX_GROUPS,
 	MAX_MEMBERS_PER_GROUP,
 	MAX_VISITED_ENTRIES,
+	mergeLegacySidebarOrgWrite,
 	moveGroupByStep,
 	orderedGroups,
 	paginateThreads,
 	pruneStaleThreadKeys,
+	readSidebarOrgWriterRev,
 	renameGroup,
 	reorderGroup,
 	resolveCollapsedAttention,
 	resolveFocusRecovery,
+	resolvePrunableMachines,
 	resolveSidebarKeyAction,
 	resolveThreadStatus,
 	saveSidebarOrgState,
@@ -789,5 +792,70 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		const expanded1 = setGroupCollapsed(collapsed1, gid, false);
 		expect(expanded1.groups[0].collapsed).toBe(false);
 		expect(setGroupCollapsed(expanded1, gid, false)).toBe(expanded1);
+	});
+
+	it('stamps monotonic _writerRev on saveSidebarOrgState and merges legacy writes without wiping groups', () => {
+		const storage = makeMemoryStorage();
+		const g1 = createGroup(defaultSidebarOrgState(), 'Primary', ['m1:t1'], 1000);
+		saveSidebarOrgState(g1.state, storage);
+		const rev1 = readSidebarOrgWriterRev(storage);
+		expect(rev1).toBe(1);
+
+		const g2 = createGroup(g1.state, 'Secondary', [], 2000);
+		saveSidebarOrgState(g2.state, storage);
+		const rev2 = readSidebarOrgWriterRev(storage);
+		expect(rev2).toBe(2);
+
+		// loadSidebarOrgState returns clean SidebarOrgState without leaking _writerRev.
+		const loaded = loadSidebarOrgState(storage);
+		expect('_writerRev' in loaded).toBe(false);
+		expect(loaded.groups.map((g) => g.name)).toEqual(['Primary', 'Secondary']);
+
+		// Legacy write lacking _writerRev reports rev 0 and cannot wipe trusted groups when merged.
+		const legacyRaw = JSON.stringify({
+			version: 1,
+			sortMode: 'created_at',
+			showWorkingShelf: false,
+			groups: g1.state.groups,
+			visitedAt: { 'm1:t1': 5000 },
+			workingSince: { 'm1:t2': 6000 },
+			completedUnseenAt: {}
+		});
+		expect(readSidebarOrgWriterRev(legacyRaw)).toBe(0);
+		storage.setItem(SIDEBAR_ORG_STORAGE_KEY, legacyRaw);
+		const merged = mergeLegacySidebarOrgWrite(
+			{
+				...g2.state,
+				completedUnseenAt: { 'm1:t1': 4000, 'm1:t3': 7000 }
+			},
+			loadSidebarOrgState(storage)
+		);
+		expect(merged.groups.map((g) => g.name)).toEqual(['Primary', 'Secondary']);
+		expect(merged.sortMode).toBe('updated_at');
+		expect(merged.visitedAt['m1:t1']).toBe(5000);
+		expect(merged.workingSince['m1:t2']).toBe(6000);
+		expect(merged.completedUnseenAt['m1:t1']).toBeUndefined();
+		expect(merged.completedUnseenAt['m1:t3']).toBe(7000);
+	});
+
+	it('resolvePrunableMachines keeps only queried machines whose fleet entry is running and not resting', () => {
+		const prunable = resolvePrunableMachines(
+			['awake', 'stopped', 'frozen', 'paused', 'stopping', 'error', 'unknown'],
+			[
+				{ slug: 'awake', state: 'running' },
+				{ slug: 'unqueried-awake', state: 'running' },
+				{ slug: 'stopped', state: 'stopped' },
+				{ slug: 'frozen', state: 'running', resting: { since: '2026-12-16T00:00:00Z', tier: 'frozen' } },
+				{ slug: 'paused', state: 'running', resting: { since: '2026-12-16T00:00:00Z', tier: 'paused' } },
+				{ slug: 'stopping', state: 'stopping' },
+				{ slug: 'error', state: 'error' }
+			]
+		);
+		expect(Array.from(prunable)).toEqual(['awake']);
+
+		// Passing an empty loadedMachines set to pruneStaleThreadKeys preserves all keys untouched.
+		let state = defaultSidebarOrgState();
+		state = createGroup(state, 'Saved', ['stopped:t1', 'frozen:t2'], 1000).state;
+		expect(pruneStaleThreadKeys(state, new Set(), new Set())).toBe(state);
 	});
 });

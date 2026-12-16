@@ -34,14 +34,11 @@ type Me struct {
 			Days   int        `json:"days"`
 			EndsAt *time.Time `json:"ends_at"`
 		} `json:"own_trial"`
-		// Pass is a hosted trial pass (I-2111), active or recently ended.
-		Pass *struct {
-			Plan     string    `json:"plan"`
-			Seats    int       `json:"seats"`
-			StartsAt time.Time `json:"starts_at"`
-			EndsAt   time.Time `json:"ends_at"`
-			Active   bool      `json:"active"`
-		} `json:"pass"`
+		// Pass is a hosted trial pass or cardless cloud trial (I-2111, I-2361),
+		// active or recently ended.
+		Pass *PassGrant `json:"pass"`
+		// CloudTrial is cardless 7-day Cloud Solo trial eligibility (I-2361).
+		CloudTrial *CloudTrialStatus `json:"cloud_trial,omitempty"`
 	} `json:"billing"`
 	Limits struct {
 		Projects int `json:"projects"`
@@ -75,6 +72,37 @@ type Me struct {
 	// before I-1340 sends no `github` at all, which must read as "copy
 	// as before" and not as the zero value's refusal.
 	GitHub *GitHubState `json:"github"`
+}
+
+// PassGrant is a hosted trial pass or cardless Cloud Solo trial (I-2111, I-2361).
+type PassGrant struct {
+	Plan     string    `json:"plan"`
+	Kind     string    `json:"kind,omitempty"`
+	Seats    int       `json:"seats"`
+	DiskGB   *int      `json:"disk_gb,omitempty"`
+	EgressGB *int      `json:"egress_gb,omitempty"`
+	StartsAt time.Time `json:"starts_at"`
+	EndsAt   time.Time `json:"ends_at"`
+	Active   bool      `json:"active"`
+}
+
+// IsCloudTrial reports whether this grant is a cardless GitHub-gated cloud trial.
+func (p *PassGrant) IsCloudTrial() bool {
+	return p != nil && p.Kind == "cloud_trial"
+}
+
+// CloudTrialStatus is GET /me (`billing.cloud_trial`) and GET /billing
+// (`cloud_trial`) cardless Cloud Solo trial eligibility (I-2361).
+type CloudTrialStatus struct {
+	Eligible       bool   `json:"eligible"`
+	Reason         string `json:"reason"`
+	Plan           string `json:"plan"`
+	Days           int    `json:"days"`
+	MemoryGB       int    `json:"memory_gb"`
+	DiskGB         int    `json:"disk_gb"`
+	EgressGB       int    `json:"egress_gb"`
+	SeatsAvailable bool   `json:"seats_available"`
+	CardAvailable  bool   `json:"card_available"`
 }
 
 // GitHubState is GET /me's github.

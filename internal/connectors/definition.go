@@ -365,6 +365,9 @@ func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
 			return true
 		}
 	}
+	if d.Kind == KindAzure && inputs["tenant_id"] == "" {
+		return false
+	}
 	for _, inp := range d.Inputs {
 		if inp.Scope == target && !inp.Auto && inputs[inp.Name] == "" {
 			return false

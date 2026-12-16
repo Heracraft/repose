@@ -31,10 +31,17 @@ const (
 	PassDefaultDays = 14
 	// PassMaxDays bounds the length of a single pass.
 	PassMaxDays = 365
-	// PassWarnWindow is when the first pass_ending email goes out.
+	// PassWarnWindow is when the first pass_ending email goes out for invite passes.
 	PassWarnWindow = 3 * 24 * time.Hour
+	// CloudTrialWarnWindow is when the first reminder goes out for 7-day
+	// cardless cloud trials: Day 5 (48h left) and Day 6 (24h left) (I-2362).
+	CloudTrialWarnWindow = 2 * 24 * time.Hour
 	// StopReasonPass is the stop metric/log reason when a pass ends.
 	StopReasonPass = "pass"
+	// PassKindInvite is an invite-only or operator-granted hosted pass (I-2111).
+	PassKindInvite = "pass"
+	// PassKindCloudTrial is a GitHub-gated cardless 7-day Cloud Solo trial (I-2361).
+	PassKindCloudTrial = "cloud_trial"
 )
 
 // Pass statuses reported by GET /v1/public/passes/{code}.
@@ -145,13 +152,17 @@ func (p *Pass) PlanInfo() Plan {
 	return Solo
 }
 
-// UserPass is one row of user_passes: a user's redeemed or granted pass.
+// UserPass is one row of user_passes: a user's redeemed, granted, or
+// GitHub-gated cardless cloud trial pass.
 type UserPass struct {
 	ID        uuid.UUID  `db:"id"`
 	UserID    uuid.UUID  `db:"user_id"`
 	PassID    *uuid.UUID `db:"pass_id"`
 	Plan      string     `db:"plan"`
+	Kind      string     `db:"kind"`
 	Seats     int        `db:"seats"`
+	DiskGB    *int       `db:"disk_gb"`
+	EgressGB  *int       `db:"egress_gb"`
 	StartsAt  time.Time  `db:"starts_at"`
 	EndsAt    time.Time  `db:"ends_at"`
 	ClosedAt  *time.Time `db:"closed_at"`
@@ -160,7 +171,13 @@ type UserPass struct {
 	CreatedAt time.Time  `db:"created_at"`
 }
 
-const userPassCols = `id, user_id, pass_id, plan, seats, starts_at, ends_at, closed_at, granted_by, note, created_at`
+const userPassCols = `id, user_id, pass_id, plan, kind, seats, disk_gb, egress_gb, starts_at, ends_at, closed_at, granted_by, note, created_at`
+
+// IsCloudTrial reports whether this pass is an unpaid cardless Cloud Solo trial
+// (DECISIONS I-2361).
+func (up *UserPass) IsCloudTrial() bool {
+	return up != nil && up.Kind == PassKindCloudTrial
+}
 
 // Active reports whether the pass is open and has not ended at now.
 func (up *UserPass) Active(now time.Time) bool {
@@ -172,7 +189,7 @@ func (up *UserPass) Ended(now time.Time) bool {
 	return up != nil && !up.Active(now)
 }
 
-// PlanInfo returns the hosted Plan struct for this grant.
+// PlanInfo returns the base hosted Plan struct for this grant.
 func (up *UserPass) PlanInfo() Plan {
 	if up != nil {
 		if pl, ok := PlanByID(up.Plan); ok && pl.SellsFleetMemory() {
@@ -180,6 +197,22 @@ func (up *UserPass) PlanInfo() Plan {
 		}
 	}
 	return Solo
+}
+
+// EffectivePlan returns PlanInfo with any per-grant disk/egress caps applied
+// (e.g. 50 GB disk and 25 GB hard egress cap for cardless Cloud Solo trials,
+// DECISIONS I-2362).
+func (up *UserPass) EffectivePlan() Plan {
+	p := up.PlanInfo()
+	if up != nil {
+		if up.DiskGB != nil && *up.DiskGB > 0 {
+			p.DiskGB = *up.DiskGB
+		}
+		if up.EgressGB != nil && *up.EgressGB > 0 {
+			p.EgressGB = *up.EgressGB
+		}
+	}
+	return p
 }
 
 // Period returns the pass's usage window. Start is truncated down to the UTC
@@ -202,9 +235,18 @@ func (up *UserPass) JSON(now time.Time) any {
 	if up == nil {
 		return nil
 	}
+	kind := up.Kind
+	if kind == "" {
+		kind = PassKindInvite
+	}
+	eff := up.EffectivePlan()
 	return map[string]any{
 		"plan":      up.Plan,
+		"kind":      kind,
 		"seats":     up.Seats,
+		"memory_gb": eff.MemoryGB,
+		"disk_gb":   eff.DiskGB,
+		"egress_gb": eff.EgressGB,
 		"starts_at": up.StartsAt.UTC(),
 		"ends_at":   up.EndsAt.UTC(),
 		"active":    up.Active(now),
@@ -212,41 +254,58 @@ func (up *UserPass) JSON(now time.Time) any {
 }
 
 // PassEgressStops reports whether a pass has reached its 1x egress ceiling
-// (DECISIONS I-2112). Passes carry no card for metered overage, so machines
-// stop at the plan's included egress instead of 4x.
+// (DECISIONS I-2112, I-2362). Passes carry no card for metered overage, so
+// machines stop at the effective egress cap instead of 4x.
 func PassEgressStops(plan Plan, egressBytes int64) bool {
 	return plan.EgressMetered() && egressBytes >= int64(plan.EgressGB)<<30
 }
 
 // PassEgressRefusal is the gate refusal when a pass hits its egress cap.
 func PassEgressRefusal(plan Plan, egressBytes int64, url string) *Refusal {
+	return passEgressRefusal(plan, egressBytes, url, false)
+}
+
+func passEgressRefusal(plan Plan, egressBytes int64, url string, isTrial bool) *Refusal {
+	noun := "pass"
+	if isTrial {
+		noun = "free trial"
+	}
+	d := map[string]any{
+		"reason":   ReasonEgressLimit,
+		"plan":     plan.ID,
+		"limit_gb": plan.EgressGB,
+		"used_gb":  GBCeil(egressBytes),
+		"pass":     true,
+	}
+	if isTrial {
+		d["trial"] = true
+	}
 	return &Refusal{
 		Reason: ReasonEgressLimit,
-		Message: fmt.Sprintf("Your %s pass hit its %d GB egress limit, so your machines stopped. Choose a plan at %s.",
-			plan.Name, plan.EgressGB, url),
-		Detail: map[string]any{
-			"reason":   ReasonEgressLimit,
-			"plan":     plan.ID,
-			"limit_gb": plan.EgressGB,
-			"used_gb":  GBCeil(egressBytes),
-			"pass":     true,
-		},
+		Message: fmt.Sprintf("Your %s %s hit its %d GB egress limit, so your machines stopped. Choose a plan at %s.",
+			plan.Name, noun, plan.EgressGB, url),
+		Detail: d,
 	}
 }
 
-// PassNeedsPlanMessage is the refusal when a hosted pass has ended and no
-// paid plan took its place.
+// PassNeedsPlanMessage is the refusal when a hosted pass or cardless cloud
+// trial has ended and no paid plan took its place.
 func PassNeedsPlanMessage(p *UserPass, url string) string {
 	if p == nil {
 		return fmt.Sprintf("Choose a plan at %s first.", url)
 	}
-	return fmt.Sprintf("Your %s pass ended on %s. Choose a plan at %s to start your machines again.",
-		p.PlanInfo().Name, TrialDay(p.EndsAt), url)
+	noun := "pass"
+	if p.IsCloudTrial() {
+		noun = "free trial"
+	}
+	return fmt.Sprintf("Your %s %s ended on %s. Choose a plan at %s to start your machines again.",
+		p.PlanInfo().Name, noun, TrialDay(p.EndsAt), url)
 }
 
 // PassEndingPayload is pass_ending's and pass_ended's summary.
 type PassEndingPayload struct {
 	Plan           string     `json:"plan"`
+	Trial          bool       `json:"trial,omitempty"`
 	AmountCents    int64      `json:"amount_cents,omitempty"`
 	EndsAt         time.Time  `json:"ends_at"`
 	RetentionUntil *time.Time `json:"retention_until,omitempty"`

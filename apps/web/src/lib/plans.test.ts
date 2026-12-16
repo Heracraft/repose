@@ -62,6 +62,7 @@ describe('plans', () => {
 			const go = goPlan(p.name);
 			expect(p.id, p.name).toBe(go.ID);
 			expect(p.priceCents, `${p.name} price`).toBe(Number(go.PriceCents));
+			expect(p.annualPriceCents, `${p.name} annual price`).toBe(Number(go.AnnualPriceCents));
 			expect(p.trialDays, `${p.name} trial`).toBe(Number(go.TrialDays));
 			expect(p.seats, `${p.name} seats`).toBe(Number(go.Seats));
 			expect(p.memoryGB, `${p.name} memory`).toBe(Number(go.MemoryGB));
@@ -156,30 +157,32 @@ describe('plans', () => {
 		const solo = fromApi({
 			id: 'solo',
 			name: 'Solo',
-			price_cents: 4900,
+			price_cents: 2900,
+			annual_price_cents: 27600,
 			currency: 'USD',
 			trial_days: 7,
 			seats: 1,
 			memory_gb: 8,
 			disk_gb: 100,
-			egress_gb: 250,
+			egress_gb: 1000,
 			hosts: UNLIMITED_HOSTS,
 			available: true,
-			intro_price_cents: 3900,
-			intro_months: 12,
+			intro_price_cents: 0,
+			intro_months: 0,
 			intro_egress_gb: 0
 		});
 		expect(solo).toEqual(PLANS[0]);
 		const pro = fromApi({
 			id: 'pro',
 			name: 'Pro',
-			price_cents: 16900,
+			price_cents: 10900,
+			annual_price_cents: 104400,
 			currency: 'USD',
 			trial_days: 7,
 			seats: 4,
 			memory_gb: 32,
 			disk_gb: 500,
-			egress_gb: 1000,
+			egress_gb: 4000,
 			hosts: UNLIMITED_HOSTS,
 			available: true,
 			intro_price_cents: 0,

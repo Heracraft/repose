@@ -9,7 +9,7 @@
 	import { planRoom } from '$lib/planRoom';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { title } from '$lib/title';
-	import { withoutBillingURL } from '$lib/refusal';
+	import { parsePlanLimitHolders, pickFreezeSwapOptions, withoutBillingURL, type FreezeSwapOption } from '$lib/refusal';
 	import { PollFailure } from '$lib/api/toast';
 	import { isTransitionalState, pollWhileVisible } from '$lib/poll';
 	import {
@@ -278,6 +278,7 @@
 			projects = [...projects, p];
 			projectsStore.set(projects);
 		}
+		void billingStore.refresh({ maxAge: 0 }).catch(() => {});
 		await goto(resolve('/projects/[id]', { id: p.id }));
 	}
 
@@ -286,6 +287,7 @@
 	function actionFor(p: Project): RowAction | undefined {
 		if (pending[p.id]) return pending[p.id];
 		if (p.state === 'running' && notAnsweringSince(p)) return 'start';
+		if (p.state === 'running' && p.resting?.tier === 'frozen') return 'wake';
 		if (p.state === 'running') return 'stop';
 		if (p.state === 'stopped' || p.state === 'error') return 'start';
 		return undefined;
@@ -305,20 +307,61 @@
 	}
 
 	let refusal = $state<
-		{ message: string; reason?: string; projects: { slug: string; id: string }[] } | undefined
+		| {
+				message: string;
+				reason?: string;
+				target?: Project;
+				targetAction?: RowAction;
+				projects: { slug: string; id: string; can_freeze?: boolean }[];
+				swapOptions: FreezeSwapOption[];
+		  }
+		| undefined
 	>(undefined);
 
-	function explainRefusal(err: ApiError) {
+	function explainRefusal(err: ApiError, target?: Project, targetAction?: RowAction) {
 		const detail = err.detail ?? {};
 		const reason = typeof detail.reason === 'string' ? detail.reason : undefined;
-		const slugs = Array.isArray(detail.projects)
-			? detail.projects.filter((x): x is string => typeof x === 'string')
+		const holders = parsePlanLimitHolders(detail);
+		let named: { slug: string; id: string; can_freeze?: boolean }[];
+		if (holders.length > 0) {
+			named = holders.map((h) => ({ id: h.id, slug: h.slug, can_freeze: h.can_freeze }));
+		} else {
+			const slugs = Array.isArray(detail.projects)
+				? detail.projects.filter((x): x is string => typeof x === 'string')
+				: [];
+			named = slugs.flatMap((slug) => {
+				const q = (projects ?? []).find((x) => x.slug === slug);
+				return q ? [{ slug, id: q.id, can_freeze: false }] : [];
+			});
+		}
+		const swapOptions = target
+			? pickFreezeSwapOptions(holders, target.slug, detail, target.class)
 			: [];
-		const named = slugs.flatMap((slug) => {
-			const q = (projects ?? []).find((x) => x.slug === slug);
-			return q ? [{ slug, id: q.id }] : [];
-		});
-		refusal = { message: err.message, reason, projects: named };
+		refusal = { message: err.message, reason, target, targetAction, projects: named, swapOptions };
+	}
+
+	async function swapFreezeNow(target: Project, action: RowAction, victimIds: string[]) {
+		if (pending[target.id] || victimIds.length === 0) return;
+		pending = { ...pending, [target.id]: action };
+		try {
+			const ok = await runRowAction(action, target, victimIds);
+			if (ok) refusal = undefined;
+		} catch (err) {
+			if (err instanceof ApiError && err.code === 'payment_required')
+				explainRefusal(err, target, action);
+			else if (err instanceof ApiError && (err.code === 'capacity' || err.code === 'host_busy'))
+				refusal = {
+					message: err.code === 'host_busy' ? err.message : capacityRefusalText(err),
+					projects: [],
+					swapOptions: []
+				};
+			else throw err;
+		} finally {
+			await refresh();
+			const rest = { ...pending };
+			delete rest[target.id];
+			pending = rest;
+		}
 	}
 
 	async function act(p: Project, action: RowAction) {
@@ -329,15 +372,20 @@
 			refusal = undefined;
 			await runRowAction(action, p);
 		} catch (err) {
-			if (err instanceof ApiError && err.code === 'payment_required') explainRefusal(err);
-			else if (err instanceof ApiError && err.code === 'capacity')
-				refusal = { message: capacityRefusalText(err), projects: [] };
+			if (err instanceof ApiError && err.code === 'payment_required') explainRefusal(err, p, action);
+			else if (err instanceof ApiError && (err.code === 'capacity' || err.code === 'host_busy'))
+				refusal = {
+					message: err.code === 'host_busy' ? err.message : capacityRefusalText(err),
+					projects: [],
+					swapOptions: []
+				};
 			else throw err;
+		} finally {
+			await refresh();
+			const rest = { ...pending };
+			delete rest[p.id];
+			pending = rest;
 		}
-		await refresh();
-		const rest = { ...pending };
-		delete rest[p.id];
-		pending = rest;
 	}
 
 	function disk(p: Project): { pct: number; used: string; title: string } | undefined {
@@ -466,8 +514,10 @@
 
 	function actionWord(p: Project, a: RowAction): string {
 		if (pending[p.id] === 'stop') return 'Stopping…';
+		if (pending[p.id] === 'wake') return 'Waking…';
 		if (pending[p.id] === 'start') return p.state === 'running' ? 'Restarting…' : 'Starting…';
 		if (a === 'stop') return 'Stop';
+		if (a === 'wake') return 'Wake';
 		return p.state === 'running' ? 'Restart' : 'Start';
 	}
 
@@ -711,8 +761,8 @@
 					{@const passTitle = endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)}
 					<div class="hk-empty-row" data-testid="pass-ended-projects">
 						<span
-							>Your {passTitle} pass ended on {passDay}. Snapshots stay 30 days; choose a plan to
-							start machines again.</span
+							>Your {passTitle} {endedPass.kind === 'cloud_trial' ? 'free trial' : 'pass'} ended on
+							{passDay}. Snapshots stay 30 days; choose a plan to start machines again.</span
 						>
 						<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm">Choose a plan</a>
 					</div>
@@ -721,13 +771,19 @@
 					{@const trialDays = me?.billing.own_trial?.ends_at
 						? 0
 						: (me?.billing.own_trial?.days ?? 0)}
+					{@const cardless = me?.billing.cloud_trial?.eligible ? me.billing.cloud_trial : undefined}
 					{@const cloudTrial = billingStore.info?.plans.find((p) => p.id !== 'own')?.trial_days}
 					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
-							>{#if freeHosts > 0}Your first machine runs on repose's servers, {cloudTrial
-									? `${cloudTrial} days free`
-									: 'free at first'}, or on a Linux box or Mac mini you leave on, {trialDays
+							>{#if cardless}Your first cloud machine starts a {cardless.days}-day Solo free trial
+								with no card ({cardless.memory_gb} GB RAM, {cardless.disk_gb} GB disk,
+								{cardless.egress_gb} GB egress){#if freeHosts > 0}, or run on a Linux box or Mac mini
+									you leave on, {trialDays
+										? `${trialDays} days free`
+										: 'in your trial'}{/if}.{:else if freeHosts > 0}Your first machine runs on
+								repose's servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or on
+								a Linux box or Mac mini you leave on, {trialDays
 									? `${trialDays} days free`
 									: 'in your trial'}.{:else if own}Your first machine needs a plan: repose's
 								servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or Own hardware
@@ -736,7 +792,11 @@
 						>
 						<span class="no-plan-actions">
 							<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm"
-								>{freeHosts > 0 ? 'Start a cloud trial' : 'Choose a plan'}</a
+								>{cardless
+									? 'Start free trial'
+									: freeHosts > 0
+										? 'Start a cloud trial'
+										: 'Choose a plan'}</a
 							>
 							{#if freeHosts > 0}
 								<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
@@ -789,8 +849,24 @@
 							<a href={resolve('/billing')}>See your plan</a>
 						{/if}
 					</p>
-					{#if refusal.projects.length > 0}
+					{#if refusal.swapOptions.length > 0 || refusal.projects.length > 0}
 						<div class="refusal-stops">
+							{#if refusal.target}
+								{@const target = refusal.target}
+								{#each refusal.swapOptions as opt (opt.key)}
+									<button
+										type="button"
+										class="hk-btn hk-btn-sm"
+										disabled={!!pending[target.id]}
+										onclick={() =>
+											void swapFreezeNow(
+												target,
+												refusal?.targetAction ?? 'start',
+												opt.ids
+											)}>{opt.label}</button
+									>
+								{/each}
+							{/if}
 							{#each refusal.projects as named (named.id)}
 								<button
 									type="button"

@@ -1,7 +1,10 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { SvelteSet } from 'svelte/reactivity';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { deleteMachineMCP, getMachineMCPs, upsertMachineMCP } from '$lib/workspace/api';
+	import { removeMcpServerDescription } from '$lib/workspace/confirmCopy';
 	import {
 		ALL_MCP_AGENTS,
 		buildMcpUpsertRequest,
@@ -16,6 +19,7 @@
 		validateSecretName,
 		type McpFormDraft
 	} from '$lib/workspace/mcpForm';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { MCPServerItem } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
@@ -42,7 +46,17 @@
 	let formError = $state<string | null>(null);
 	let submitting = $state<boolean>(false);
 	let busyName = $state<string | null>(null);
+	let pendingRemove = $state<MCPServerItem | null>(null);
 	let showManaged = $state<boolean>(false);
+
+	const busyRemove = $derived(pendingRemove !== null && busyName === pendingRemove.name);
+
+	$effect(() => {
+		if (!pendingRemove) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyRemove) pendingRemove = null;
+		});
+	});
 
 	let rowCounter = 0;
 
@@ -95,11 +109,25 @@
 		formOpen = false;
 		editingName = null;
 		formError = null;
+		if (!untrack(() => busyRemove)) {
+			pendingRemove = null;
+		}
 		if (!slug || !awake) {
 			servers = [];
 			availableSecrets = [];
 			loadError = null;
 			loading = false;
+		}
+	});
+
+	$effect(() => {
+		const target = pendingRemove;
+		if (!target || busyRemove) return;
+		const stillExists = servers.some(
+			(s) => s.editable && s.name === target.name && s.source === target.source
+		);
+		if (!stillExists) {
+			pendingRemove = null;
 		}
 	});
 
@@ -235,6 +263,16 @@
 			loadError = err instanceof Error ? err.message : 'Could not remove MCP server';
 		} finally {
 			busyName = null;
+		}
+	}
+
+	async function executeRemoveServer(): Promise<void> {
+		const target = pendingRemove;
+		if (!target || busyRemove) return;
+		try {
+			await removeServer(target);
+		} finally {
+			pendingRemove = null;
 		}
 	}
 
@@ -612,7 +650,7 @@
 											type="button"
 											class="mcp-ghost-btn mcp-ghost-btn--danger ws-interactive"
 											disabled={isBusy}
-											onclick={() => void removeServer(srv)}
+											onclick={() => (pendingRemove = srv)}
 										>
 											{isBusy ? '…' : 'Remove'}
 										</button>
@@ -728,6 +766,21 @@
 			{/if}
 		{/if}
 	{/if}
+
+	<ConfirmDialog
+		open={pendingRemove !== null}
+		title={pendingRemove ? `Remove ${pendingRemove.name}?` : 'Remove MCP server?'}
+		description={pendingRemove ? removeMcpServerDescription(pendingRemove.name) : undefined}
+		confirmLabel="Remove"
+		busyLabel="Removing…"
+		tone="danger"
+		busy={busyRemove}
+		testid="ws-confirm-remove-mcp"
+		onconfirm={() => void executeRemoveServer()}
+		onclose={() => {
+			if (!busyRemove) pendingRemove = null;
+		}}
+	/>
 </section>
 
 <style>

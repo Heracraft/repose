@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,12 +22,19 @@ type Sub struct {
 	Plan              string     `db:"plan"`
 	Status            string     `db:"status"`
 	Seats             int        `db:"seats"`
+	// PriceCents is the subscription's recurring list price in cents as
+	// reported by Polar (DECISIONS I-2358). Null on rows written before
+	// migration 0088 until their next webhook populates it.
+	PriceCents *int64 `db:"price_cents"`
+	// BillingInterval is "month" or "year" (DECISIONS I-2360).
+	BillingInterval   string     `db:"billing_interval"`
 	PeriodStart       *time.Time `db:"period_start"`
 	PeriodEnd         *time.Time `db:"period_end"`
 	NextBilledAt      *time.Time `db:"next_billed_at"`
 	TrialEnd          *time.Time `db:"trial_end"`
 	CancelAt          *time.Time `db:"cancel_at"`
 	ScheduledPlan     *string    `db:"scheduled_plan"`
+	ScheduledInterval *string    `db:"scheduled_interval"`
 	OverageChargedFor *time.Time `db:"overage_charged_for"`
 	// Intro is whether the subscription carries the introductory discount
 	// (DECISIONS I-497), and IntroUntil when it ends: the first charged
@@ -40,7 +48,7 @@ type Sub struct {
 	UpdatedAt        time.Time  `db:"updated_at"`
 }
 
-const subCols = `id, user_id, customer_id, plan, status, seats, period_start, period_end, next_billed_at, trial_end, cancel_at, scheduled_plan, overage_charged_for, intro, intro_until, source_modified_at, created_at, updated_at`
+const subCols = `id, user_id, customer_id, plan, status, seats, price_cents, billing_interval, period_start, period_end, next_billed_at, trial_end, cancel_at, scheduled_plan, scheduled_interval, overage_charged_for, intro, intro_until, source_modified_at, created_at, updated_at`
 
 // Subscription statuses, Polar's words (unpaid is stored as canceled).
 const (
@@ -74,10 +82,17 @@ func (s *Sub) PlanOrSolo() Plan {
 	return Solo
 }
 
-// Period is the subscription's current billing period, or the calendar
-// month around at when Polar has not set one (a subscription just
-// created has period_start; a test row may not).
-func (s *Sub) Period(at time.Time) Period {
+// Interval returns the subscription's billing interval: "year" or "month".
+func (s *Sub) Interval() string {
+	if s != nil && s.BillingInterval == IntervalYear {
+		return IntervalYear
+	}
+	return IntervalMonth
+}
+
+// BillingPeriod returns the subscription's full Polar billing cycle (one month
+// on monthly plans, one year on annual plans), or the calendar month fallback.
+func (s *Sub) BillingPeriod(at time.Time) Period {
 	if s != nil && s.PeriodStart != nil && s.PeriodEnd != nil && s.PeriodEnd.After(*s.PeriodStart) {
 		return Period{Start: s.PeriodStart.UTC(), End: s.PeriodEnd.UTC()}
 	}
@@ -85,6 +100,52 @@ func (s *Sub) Period(at time.Time) Period {
 		return PeriodFor(*s.PeriodStart, at)
 	}
 	return PeriodFor(time.Time{}, at)
+}
+
+// Period is the subscription's current monthly usage period (for egress
+// allowances, hard stops, overage lines, and burst). On a monthly subscription
+// this is Polar's [period_start, period_end); on an annual subscription it is
+// the monthly sub-window anchored at period_start and clamped to
+// [period_start, period_end] (DECISIONS I-2360).
+func (s *Sub) Period(at time.Time) Period {
+	if s != nil && s.PeriodStart != nil && s.PeriodEnd != nil && s.PeriodEnd.After(*s.PeriodStart) {
+		ps, pe := s.PeriodStart.UTC(), s.PeriodEnd.UTC()
+		if s.Interval() != IntervalYear {
+			return Period{Start: ps, End: pe}
+		}
+		at = at.UTC()
+		if at.Before(ps) {
+			at = ps
+		} else if !at.Before(pe) {
+			at = pe.Add(-time.Nanosecond)
+		}
+		p := PeriodFor(ps, at)
+		if p.Start.Before(ps) {
+			p.Start = ps
+		}
+		if p.End.After(pe) {
+			p.End = pe
+		}
+		return p
+	}
+	if s != nil && s.PeriodStart != nil {
+		return PeriodFor(*s.PeriodStart, at)
+	}
+	return PeriodFor(time.Time{}, at)
+}
+
+// PrevUsagePeriod returns the immediately preceding monthly usage window inside
+// the current annual billing cycle, if one exists.
+func (s *Sub) PrevUsagePeriod(at time.Time) (Period, bool) {
+	if s == nil || s.Interval() != IntervalYear || s.PeriodStart == nil || s.PeriodEnd == nil || !s.PeriodEnd.After(*s.PeriodStart) {
+		return Period{}, false
+	}
+	cur := s.Period(at)
+	ps := s.PeriodStart.UTC()
+	if !cur.Start.After(ps) {
+		return Period{}, false
+	}
+	return s.Period(cur.Start.Add(-time.Nanosecond)), true
 }
 
 // LiveSubscription returns the user's live subscription, or nil.
@@ -129,22 +190,40 @@ func (s *Sub) IntroAt(at time.Time) bool {
 	return s != nil && s.Intro && s.PlanOrSolo().HasIntro() && (s.IntroUntil == nil || at.Before(*s.IntroUntil))
 }
 
-// ChargeCents is what Polar charges for the subscription at at: the
-// scheduled plan's price from the period end on, when a change is
-// scheduled; else the introductory price while the offer runs, else the
-// plan's price. Leaving Solo clears Intro, so a scheduled plan never
-// carries the introductory price.
+// CurrentPriceCents returns the subscription's recurring list price in cents:
+// the price Polar reported for this subscription (honoring legacy prices,
+// DECISIONS I-2358), falling back to the current catalog price for the plan
+// and interval when unknown.
+func (s *Sub) CurrentPriceCents() int64 {
+	if s != nil && s.PriceCents != nil && *s.PriceCents > 0 {
+		return *s.PriceCents
+	}
+	return s.PlanOrSolo().PriceForInterval(s.Interval())
+}
+
+// ChargeCents is what Polar charges for the subscription at at: the scheduled
+// plan and interval's price from the period end on, when a change is scheduled;
+// else the introductory price while the offer runs; else the subscription's
+// stored price from Polar (or the current list price for its plan and interval).
 func (s *Sub) ChargeCents(at time.Time) int64 {
-	if s != nil && s.ScheduledPlan != nil && s.PeriodEnd != nil && !at.Before(*s.PeriodEnd) {
-		if p, ok := PlanByID(*s.ScheduledPlan); ok {
-			return p.PriceCents
+	if s != nil && (s.ScheduledPlan != nil || s.ScheduledInterval != nil) && s.PeriodEnd != nil && !at.Before(*s.PeriodEnd) {
+		targetPlan := s.PlanOrSolo()
+		if s.ScheduledPlan != nil {
+			if p, ok := PlanByID(*s.ScheduledPlan); ok {
+				targetPlan = p
+			}
 		}
+		targetInterval := s.Interval()
+		if s.ScheduledInterval != nil && ValidInterval(*s.ScheduledInterval) {
+			targetInterval = *s.ScheduledInterval
+		}
+		return targetPlan.PriceForInterval(targetInterval)
 	}
 	plan := s.PlanOrSolo()
 	if s.IntroAt(at) {
 		return plan.IntroCents
 	}
-	return plan.PriceCents
+	return s.CurrentPriceCents()
 }
 
 // PlanFor is the plan as it applies to the period starting at start: the
@@ -201,14 +280,22 @@ func upsertSubscription(ctx context.Context, q store.Querier, s Sub) (*Sub, erro
 	if errors.Is(err, db.ErrNotFound) {
 		prev = nil
 	}
-	_, err = q.Exec(ctx, `insert into subscriptions (id, user_id, customer_id, plan, status, seats, period_start, period_end, next_billed_at, trial_end, cancel_at, scheduled_plan, intro, intro_until, source_modified_at)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+	interval := s.BillingInterval
+	if !ValidInterval(interval) {
+		interval = IntervalMonth
+	}
+	_, err = q.Exec(ctx, `insert into subscriptions (id, user_id, customer_id, plan, status, seats, price_cents, billing_interval, period_start, period_end, next_billed_at, trial_end, cancel_at, scheduled_plan, scheduled_interval, intro, intro_until, source_modified_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		on conflict (id) do update set customer_id = excluded.customer_id, plan = excluded.plan, status = excluded.status,
-		seats = excluded.seats, period_start = excluded.period_start, period_end = excluded.period_end, next_billed_at = excluded.next_billed_at,
+		seats = excluded.seats,
+		price_cents = coalesce(excluded.price_cents, case when subscriptions.plan = excluded.plan and subscriptions.billing_interval = excluded.billing_interval then subscriptions.price_cents else null end),
+		billing_interval = excluded.billing_interval,
+		period_start = excluded.period_start, period_end = excluded.period_end, next_billed_at = excluded.next_billed_at,
 		trial_end = excluded.trial_end, cancel_at = excluded.cancel_at, scheduled_plan = excluded.scheduled_plan,
-		intro = excluded.intro, intro_until = excluded.intro_until,
+		scheduled_interval = excluded.scheduled_interval,
+		intro = excluded.intro, intro_until = coalesce(excluded.intro_until, case when excluded.intro and subscriptions.intro then subscriptions.intro_until else null end),
 		source_modified_at = coalesce(excluded.source_modified_at, subscriptions.source_modified_at)`,
-		s.ID, s.UserID, s.CustomerID, s.Plan, s.Status, s.Seats, s.PeriodStart, s.PeriodEnd, s.NextBilledAt, s.TrialEnd, s.CancelAt, s.ScheduledPlan, s.Intro, s.IntroUntil, s.SourceModifiedAt)
+		s.ID, s.UserID, s.CustomerID, s.Plan, s.Status, s.Seats, s.PriceCents, interval, s.PeriodStart, s.PeriodEnd, s.NextBilledAt, s.TrialEnd, s.CancelAt, s.ScheduledPlan, s.ScheduledInterval, s.Intro, s.IntroUntil, s.SourceModifiedAt)
 	if err != nil {
 		return prev, err
 	}
@@ -246,4 +333,43 @@ func projectStatus(ctx context.Context, q store.Querier, userID uuid.UUID, statu
 	_, err = q.Exec(ctx, `update users set billing_status = 'none', past_due_since = null, suspended_at = null, suspended_reason = null
 		where id = $1 and billing_status = 'suspended' and suspended_reason = 'billing'`, userID)
 	return err
+}
+
+// SyncSubscriptionPrices backfills price_cents and billing_interval from Polar
+// for every live subscription whose price_cents is still NULL (for example,
+// rows created before migration 0088; DECISIONS I-2358). Returns the count of
+// rows updated and skipped (when Polar returned no amount or 404).
+func SyncSubscriptionPrices(ctx context.Context, pool *db.Pool, polar *Polar) (updated, skipped int, err error) {
+	rows, err := pool.Query(ctx, "select id from subscriptions where status in ('trialing','active','past_due') and price_cents is null order by created_at")
+	if err != nil {
+		return 0, 0, err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, id := range ids {
+		ps, err := polar.GetSubscription(ctx, id)
+		if err != nil {
+			var pe *PolarError
+			if errors.As(err, &pe) && pe.Status == 404 {
+				skipped++
+				continue
+			}
+			return updated, skipped, fmt.Errorf("fetch polar subscription %s: %w", id, err)
+		}
+		if ps == nil || ps.Amount <= 0 {
+			skipped++
+			continue
+		}
+		iv := ps.Interval()
+		if !ValidInterval(iv) {
+			iv = IntervalMonth
+		}
+		if _, err := pool.Exec(ctx, `update subscriptions set price_cents = $2, billing_interval = $3 where id = $1 and price_cents is null`, id, ps.Amount, iv); err != nil {
+			return updated, skipped, err
+		}
+		updated++
+	}
+	return updated, skipped, nil
 }

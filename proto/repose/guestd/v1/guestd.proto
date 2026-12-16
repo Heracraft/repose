@@ -26,7 +26,14 @@ message Secret { string name = 1; bytes value = 2; }
 // owner answers in text. "connectors" (DECISIONS I-1852): this hostd
 // relays AgentQuestion.grant_* and WriteConnectors; guestd refuses
 // `repose-ask --grant` until a hostd has said so.
-message Ping { repeated string features = 1; }
+message Ping {
+  repeated string features = 1;
+  // clock_unix_ns, when > 0, steps the guest's CLOCK_REALTIME in-process and
+  // refreshes /run/repose/desktop/{last-client,last-cdp} if present
+  // (DECISIONS I-2353). Older guestd ignores this field and returns
+  // clock_set=false so hostd falls back to Exec date.
+  int64 clock_unix_ns = 2;
+}
 message Freeze {}
 message Thaw {}
 // registration: `nix-store --dump-db` of the closure, loaded into the guest's
@@ -218,6 +225,7 @@ message PingResult {
   repeated string features = 4;       // includes "workspace_swap" on erofs (I-2096)
   string workspace_version = 5;       // installed repose-workspace version
   string workspace_sha256 = 6;        // hex SHA-256 of /usr/local/bin/repose-workspace
+  bool clock_set = 7;                 // true when Ping.clock_unix_ns was applied (I-2353)
 }
 message SwitchResult { bool rebooted = 1; bool needs_reboot = 2; bytes output = 3; }
 message GrowFsResult { uint64 new_bytes = 1; }

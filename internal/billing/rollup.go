@@ -208,9 +208,9 @@ func (r *Rollup) Hour(ctx context.Context, hour time.Time) ([]Row, error) {
 // the billing period the hour falls in: the owner's live subscription's
 // current period when the hour is inside it, else the calendar month.
 func (r *Rollup) projectsFor(ctx context.Context, start, end time.Time) ([]rollupProject, error) {
-	rows, err := r.pool.Query(ctx, `select p.id, p.user_id, p.class, p.state, p.volume_bytes, s.period_start, s.period_end
+	rows, err := r.pool.Query(ctx, `select p.id, p.user_id, p.class, p.state, p.volume_bytes, s.billing_interval, s.period_start, s.period_end
 		from projects p
-		left join lateral (select period_start, period_end from subscriptions s where s.user_id = p.user_id
+		left join lateral (select billing_interval, period_start, period_end from subscriptions s where s.user_id = p.user_id
 			and s.status in ('trialing','active','past_due') order by created_at desc limit 1) s on true
 		where p.created_at < $1 and (p.destroyed_at is null or p.destroyed_at > $2)
 		and p.user_id <> '00000000-0000-7000-8000-000000000000' order by p.id`, end, start)
@@ -221,13 +221,19 @@ func (r *Rollup) projectsFor(ctx context.Context, start, end time.Time) ([]rollu
 	var out []rollupProject
 	for rows.Next() {
 		var p rollupProject
+		var interval *string
 		var ps, pe *time.Time
-		if err := rows.Scan(&p.id, &p.user, &p.class, &p.state, &p.volume, &ps, &pe); err != nil {
+		if err := rows.Scan(&p.id, &p.user, &p.class, &p.state, &p.volume, &interval, &ps, &pe); err != nil {
 			return nil, err
 		}
 		switch {
 		case ps != nil && pe != nil && !start.Before(ps.UTC()) && start.Before(pe.UTC()):
-			p.period = Period{Start: ps.UTC(), End: pe.UTC()}
+			iv := IntervalMonth
+			if interval != nil && *interval == IntervalYear {
+				iv = IntervalYear
+			}
+			sub := &Sub{BillingInterval: iv, PeriodStart: ps, PeriodEnd: pe}
+			p.period = sub.Period(start)
 		case ps != nil:
 			p.period = PeriodFor(*ps, start)
 		default:

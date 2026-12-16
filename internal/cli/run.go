@@ -1606,7 +1606,7 @@ func renewFor(e *Env, project *Project) func(context.Context) error {
 // then started, and a machine whose server is restarting is waited for
 // (I-709). A machine stopped for abuse, or being destroyed, cannot.
 func startToWork(ctx context.Context, e *Env, project *Project, pr *progress) error {
-	if project.State == "running" && !project.HostUnreachable {
+	if project.State == "running" && !project.HostUnreachable && !frozenTier(project) {
 		return nil
 	}
 	switch project.State {
@@ -1729,6 +1729,39 @@ func ensureRunningFrom(ctx context.Context, e *Env, project *Project, pr *progre
 		return err
 	}
 	if project.State == "running" && !guestdDead(project) {
+		if !frozenTier(project) {
+			return nil
+		}
+		// A frozen machine holds no plan memory (I-1934): thaw via the API
+		// here so plan_limit offers Freeze-on-Swap (I-2581) and host_busy
+		// reports cleanly instead of hanging in SSH connect retries.
+		pr.Phase("Thawing "+project.Slug, "Thawed "+project.Slug)
+		err := e.Client.WakeProject(ctx, project.ID)
+		if err != nil {
+			res, serr := swapOrStopToFit(ctx, e, err, project.Slug, project.Class, pr)
+			if serr != nil {
+				return serr
+			}
+			switch {
+			case len(res.SwapFreezeIDs) > 0:
+				pr.Phase(fmt.Sprintf("Freezing %s & opening %s", joinNames(res.SwapFreezeSlugs), project.Slug), "Opened "+project.Slug)
+				err = e.Client.WakeProjectWithSwap(ctx, project.ID, res.SwapFreezeIDs)
+			case res.Stopped:
+				pr.Phase("Thawing "+project.Slug, "Thawed "+project.Slug)
+				err = e.Client.WakeProject(ctx, project.ID)
+			}
+		}
+		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.Code == "payment_required" {
+				return exitf(ExitPaymentRequired, "%s", paymentRequiredMessage(apiErr))
+			}
+			if errors.As(err, &apiErr) && (apiErr.Code == "host_busy" || apiErr.Code == "capacity") {
+				return exitf(ExitCapacity, "%s", apiErr.Message)
+			}
+			return err
+		}
+		project.Resting = nil
 		return nil
 	}
 	// Whatever follows boots the machine, or waits for a boot: its first
@@ -1835,11 +1868,18 @@ func ensureRunningFrom(ctx context.Context, e *Env, project *Project, pr *progre
 				})
 			}
 		}
-		// The plan's memory is in use: stop what is in the way, on a
-		// yes (I-637).
-		if ok, serr := stopToFit(ctx, e, err, project.Slug, project.Class, pr); serr != nil {
+		// The plan's memory is in use: freeze or stop what is in the way, on a
+		// yes (I-637, I-2581).
+		if res, serr := swapOrStopToFit(ctx, e, err, project.Slug, project.Class, pr); serr != nil {
 			return serr
-		} else if ok {
+		} else if len(res.SwapFreezeIDs) > 0 {
+			pr.Phase(fmt.Sprintf("Freezing %s & opening %s", joinNames(res.SwapFreezeSlugs), project.Slug), "Started "+project.Slug)
+			err = retryOnOpConflict(ctx, func() error {
+				var err error
+				sr, err = e.Client.StartProjectWithSwap(ctx, project.ID, res.SwapFreezeIDs)
+				return err
+			})
+		} else if res.Stopped {
 			err = retryOnOpConflict(ctx, func() error {
 				var err error
 				sr, err = e.Client.StartProject(ctx, project.ID)
@@ -2447,11 +2487,19 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			}
 		}
 		if !stoppedForPlan && len(planLimitSlugs(err)) > 0 {
-			// The plan's memory is in use (I-637).
+			// The plan's memory is in use (I-637, I-2581).
 			stoppedForPlan = true
-			if ok, serr := stopToFit(ctx, e, err, req.Name, class, pr); serr != nil {
+			res, serr := swapOrStopToFit(ctx, e, err, req.Name, class, pr)
+			if serr != nil {
 				return nil, serr
-			} else if ok {
+			}
+			if len(res.SwapFreezeIDs) > 0 {
+				pr.Phase(fmt.Sprintf("Freezing %s & opening %s", joinNames(res.SwapFreezeSlugs), req.Name), "Created "+req.Name)
+				req.SwapFreezeProjectIDs = res.SwapFreezeIDs
+				attempt--
+				continue
+			}
+			if res.Stopped {
 				attempt--
 				continue
 			}

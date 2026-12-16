@@ -185,7 +185,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.hostMgr = hostmgr.New(a.pool, a.ca.X509(), cfg.ReplicaID, a.m, log)
 	a.hostMgr.SetHostCAPub(a.ca.HostCAPub)
 	abuse.TermsURL = strings.TrimSuffix(cfg.DashboardURL, "/") + "/terms"
-	a.engine = ops.New(a.pool, a.hostMgr, a.ca, a.sec, a.logs, a.events, a.m, log, ops.Config{BaseRef: cfg.BaseRef})
+	headroomPct := cfg.HostThawHeadroomPct
+	a.engine = ops.New(a.pool, a.hostMgr, a.ca, a.sec, a.logs, a.events, a.m, log, ops.Config{BaseRef: cfg.BaseRef, ThawHeadroomPct: &headroomPct})
 	a.abuse = abuse.New(a.pool, a.engine, a.events, a.m, log)
 	if cfg.AbuseList != nil {
 		// The operator's names reach no log, only their counts and the
@@ -361,6 +362,13 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		return nil, fmt.Errorf("billing: %w", err)
 	}
 	a.bcfg = bcfg
+	ctPolicy := bcfg.CloudTrialPolicy()
+	a.resting.TrialPauseAfter = ctPolicy.PauseAfter
+	a.resting.TrialFreezeAfter = ctPolicy.FreezeAfter
+	a.abuse.PauseSync = a.resting
+	a.abuse.Pause = a.hostMgr
+	a.abuse.TrialCPUPct = ctPolicy.CPUPct
+	a.abuse.TrialCPUWindow = ctPolicy.CPUWindow
 	a.gate = billing.NewGate(a.pool, bcfg, a.m, log)
 	a.resume = resume.New(a.pool, a.engine, a.gate, a.m, log)
 	// Placement asks the plan one question (DECISIONS I-1366): may this
@@ -372,12 +380,15 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	// (DECISIONS I-1934), whichever process sends it.
 	a.engine.SetThawer(a.gate)
 	a.resting.Thaw = a.gate.Thaw
-	// The seat count (I-290, I-739): live subscriptions and unexpired
-	// invitations against what the ready hosts deliver -- the smaller of
-	// their memory in 8 GB blocks and what their physical cores can serve
-	// -- or SEATS_TOTAL; checkout asks it, the webhook tells it,
-	// /public/seats reads it.
-	a.seats = &waitlist.Service{Pool: a.pool, Total: cfg.SeatsTotal, M: a.m, Log: log}
+	// The seat count (I-290, I-739, I-2362, I-2582): live subscriptions, active
+	// passes/trials, and unexpired invitations against what the ready hosts
+	// deliver, with unpaid cloud trials capped at TrialSeatPct (default 20%)
+	// and freeze multiplexing scaled by MuxPct (SEAT_MUX_PCT).
+	trialPct := ctPolicy.SeatPct
+	if trialPct == 0 {
+		trialPct = -1 // explicit 0% disables unpaid cloud trial seats
+	}
+	a.seats = &waitlist.Service{Pool: a.pool, Total: cfg.SeatsTotal, TrialSeatPct: trialPct, MuxPct: cfg.SeatMuxPct, M: a.m, Log: log}
 	seats := a.seats
 	if polarOn {
 		a.polar = billing.NewPolar(bcfg, log)
@@ -737,8 +748,15 @@ func (a *App) loops(ctx context.Context) {
 	// A rest held paused past the freeze line (DECISIONS I-2022): one
 	// event per rest, saying why.
 	heldWarn := &resting.HeldWarner{Pool: a.pool, Events: a.events}
+	frozenExpire := &resting.FrozenExpirer{
+		Pool:      a.pool,
+		Engine:    a.engine,
+		Events:    a.events,
+		Log:       a.log,
+		Retention: time.Duration(a.cfg.FrozenRetentionDays) * 24 * time.Hour,
+	}
 	reaper := &temp.Reaper{Pool: a.pool, Engine: a.engine, Events: a.events, Log: a.log}
-	inviter := &waitlist.Inviter{Pool: a.pool, Total: a.cfg.SeatsTotal, M: a.m, Log: a.log}
+	inviter := &waitlist.Inviter{Pool: a.pool, Total: a.cfg.SeatsTotal, MuxPct: a.cfg.SeatMuxPct, M: a.m, Log: a.log}
 	a.engine.SetOnFinished(func(ctx context.Context, op *store.Op) {
 		bump.OnOpFinished(ctx, op)
 		a.resume.OnOpFinished(ctx, op)
@@ -854,6 +872,24 @@ func (a *App) loops(ctx context.Context) {
 					a.log.Error("not frozen", "event", "not_frozen_fail", "err", err.Error())
 				} else if n > 0 {
 					a.log.Info("machines kept paused past the freeze line", "event", "not_frozen", "count", n)
+				}
+				// Fast cardless cloud trial anti-abuse guardrails (DECISIONS I-2362):
+				// enforce the 25 GB hard egress cap from live samples and auto-freeze
+				// sustained unattended >90% CPU guests every minute.
+				if a.overage != nil {
+					if _, err := a.overage.HardStopCloudTrials(ctx); err != nil && ctx.Err() == nil {
+						a.log.Error("cloud trial egress guard", "event", "overage_fail", "err", err.Error())
+					}
+				}
+				if n, err := a.abuse.CheckTrialCPU(ctx); err != nil && ctx.Err() == nil {
+					a.log.Error("cloud trial cpu guard", "event", "abuse_stop_fail", "err", err.Error())
+				} else if n > 0 {
+					a.log.Warn("cloud trial unattended cpu guarded", "event", "abuse_stop", "kind", abuse.KindTrialCPU, "count", n)
+				}
+				if n, err := frozenExpire.Run(ctx, now); err != nil && ctx.Err() == nil {
+					a.log.Error("frozen retention", "event", "frozen_expire_fail", "err", err.Error())
+				} else if n > 0 {
+					a.log.Info("expired frozen machines stopped with snapshot", "event", "frozen_expired", "count", n)
 				}
 				release()
 			}

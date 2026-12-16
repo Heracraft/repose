@@ -86,10 +86,24 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 	case *guestdv1.Request_Ping:
 		s.relaysSecret.Store(slices.Contains(r.Ping.GetFeatures(), FeatureQuestionSecret))
 		s.relaysConnectors.Store(slices.Contains(r.Ping.GetFeatures(), FeatureConnectors))
+		clockSet := false
+		if ns := r.Ping.GetClockUnixNs(); ns > 0 {
+			step := s.cfg.StepClock
+			if step == nil {
+				step = setSystemClock
+			}
+			if err := step(ns); err != nil {
+				s.log.Warn("guest clock step failed", "event", "guest_resting", "err", err.Error())
+			} else {
+				clockSet = true
+				s.touchDesktopStamps(time.Unix(0, ns))
+			}
+		}
 		res := &guestdv1.PingResult{
-			Version: ProtocolVersion,
-			UptimeS: s.uptimeSeconds(),
-			BootId:  s.bootID,
+			Version:  ProtocolVersion,
+			UptimeS:  s.uptimeSeconds(),
+			BootId:   s.bootID,
+			ClockSet: clockSet,
 		}
 		if s.paths.Erofs {
 			res.Features = []string{workspaceupdate.FeatureWorkspaceSwap}

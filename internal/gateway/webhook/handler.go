@@ -40,6 +40,12 @@ type Config struct {
 	// HoldForDefault. Tests shorten them.
 	HoldPoll time.Duration
 	HoldFor  time.Duration
+	// TriggerWakeRace bounds the inline wait on a resting trigger machine
+	// before promoting to hold() (I-2352); zero is TriggerWakeRaceDefault.
+	TriggerWakeRace time.Duration
+	// WakeBudget overrides the synchronous app-route wake budget (I-2352);
+	// zero is package WakeBudget.
+	WakeBudget time.Duration
 }
 
 // Handler serves the webhook hostname on the edge's :443.
@@ -287,24 +293,23 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case state.Resting:
 		woke := h.clock()
-		if err := h.cfg.API.WebhookWake(r.Context(), route.ProjectID); err != nil {
-			// Frozen, and the plan's memory is in use (DECISIONS I-1934):
-			// the machine stays frozen until its owner makes room. The
-			// sender reads no slug or plan, only that it waits.
-			var pr interface{ PaymentRequired() string }
-			if errors.As(err, &pr) && pr.PaymentRequired() != "" {
-				h.refuse(w, d, http.StatusServiceUnavailable, "plan_limit", "repose: the machine is frozen and its plan's memory is in use", 300)
+		if route.Trigger != "" {
+			if !h.wakeTrigger(w, r, d, route, rest, woke) {
 				return
 			}
-			h.cfg.Log.Warn("machine did not wake for a delivery", "event", "guest_wake_fail",
-				"project_id", route.ProjectID, "route_id", route.RouteID, "err", err.Error())
-			h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine did not wake", 30)
-			return
+		} else {
+			wctx, wcancel := context.WithTimeout(r.Context(), h.wakeBudget())
+			err := h.cfg.API.WebhookWake(wctx, route.ProjectID)
+			wcancel()
+			if err != nil {
+				h.refuseWake(w, d, route, err)
+				return
+			}
+			if h.cfg.Metric != nil {
+				h.cfg.Metric.WebhookWakeSeconds.Observe(h.clock().Sub(woke).Seconds())
+			}
 		}
 		h.states.invalidate(route.ProjectID)
-		if h.cfg.Metric != nil {
-			h.cfg.Metric.WebhookWakeSeconds.Observe(h.clock().Sub(woke).Seconds())
-		}
 		outcome = "woke"
 		if s2, err := h.states.lookup(r.Context(), h.cfg.API, route.ProjectID); err == nil {
 			state = s2
@@ -315,6 +320,77 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.forward(w, r, d, route, state, rest, outcome)
+}
+
+func (h *Handler) wakeBudget() time.Duration {
+	if h.cfg.WakeBudget > 0 {
+		return h.cfg.WakeBudget
+	}
+	return WakeBudget
+}
+
+func (h *Handler) triggerWakeRace() time.Duration {
+	if h.cfg.TriggerWakeRace > 0 {
+		return h.cfg.TriggerWakeRace
+	}
+	return TriggerWakeRaceDefault
+}
+
+func isPlanLimit(err error) bool {
+	var pr interface{ PaymentRequired() string }
+	return errors.As(err, &pr) && pr.PaymentRequired() != ""
+}
+
+func (h *Handler) refuseWake(w http.ResponseWriter, d *delivery, route Route, err error) {
+	if isPlanLimit(err) {
+		// Frozen, and the plan's memory is in use (DECISIONS I-1934):
+		// the machine stays frozen until its owner makes room. The
+		// sender reads no slug or plan, only that it waits.
+		h.refuse(w, d, http.StatusServiceUnavailable, "plan_limit", "repose: the machine is frozen and its plan's memory is in use", 300)
+		return
+	}
+	h.cfg.Log.Warn("machine did not wake for a delivery", "event", "guest_wake_fail",
+		"project_id", route.ProjectID, "route_id", route.RouteID, "err", err.Error())
+	h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine did not wake", 30)
+}
+
+// wakeTrigger starts a thaw-budgeted wake for a resting trigger machine and
+// races it against TriggerWakeRace (~2 s). Fast wakes (paused machines or
+// instant thaws) return true so the caller delivers inline; immediate
+// plan_limit or wake errors return 503 synchronously without a false 202;
+// slow thaws promote to hold() (202 Accepted + background delivery once awake)
+// sharing the in-flight wake (DECISIONS I-2352).
+func (h *Handler) wakeTrigger(w http.ResponseWriter, r *http.Request, d *delivery, route Route, rest string, woke time.Time) bool {
+	wakeCh := make(chan error, 1)
+	wctx, wcancel := context.WithTimeout(h.baseCtx(), HeldWakeBudget)
+	go func() {
+		defer wcancel()
+		wakeCh <- h.cfg.API.WebhookWake(wctx, route.ProjectID)
+	}()
+	race := time.NewTimer(h.triggerWakeRace())
+	defer race.Stop()
+	select {
+	case err := <-wakeCh:
+		if err != nil {
+			h.refuseWake(w, d, route, err)
+			return false
+		}
+		if h.cfg.Metric != nil {
+			h.cfg.Metric.WebhookWakeSeconds.Observe(h.clock().Sub(woke).Seconds())
+		}
+		return true
+	case <-race.C:
+		if h.holdWaking(w, r, d, route, rest, wakeCh, woke) {
+			return false
+		}
+		wcancel()
+		h.refuse(w, d, http.StatusServiceUnavailable, "unavailable", "repose: the machine is waking", 30)
+		return false
+	case <-r.Context().Done():
+		wcancel()
+		h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine did not wake", 30)
+		return false
+	}
 }
 
 // stopped answers a delivery to a machine that is not running, and asks

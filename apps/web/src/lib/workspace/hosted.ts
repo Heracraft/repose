@@ -727,7 +727,8 @@ export async function waitForOp(
 export async function runHostedLifecycle(
 	machineSlug: string,
 	action: LifecycleAction,
-	keepAwake?: boolean
+	keepAwake?: boolean,
+	opts?: { swapFreezeProjectIds?: string[] }
 ): Promise<{ machine: Machine }> {
 	const projectId = workspaceMode.projectIdForSlug(machineSlug);
 	if (!projectId) {
@@ -737,13 +738,18 @@ export async function runHostedLifecycle(
 	let project: Project;
 	switch (action) {
 		case 'wake': {
-			await apiClient.wakeProject(projectId);
+			await apiClient.wakeProject(projectId, opts);
 			project = await apiClient.getProject(projectId);
 			break;
 		}
 		case 'start': {
-			const { op_id } = await apiClient.startProject(projectId);
+			const { op_id } = await apiClient.startProject(projectId, opts);
 			if (op_id) await waitForOp(projectId, op_id, 180_000);
+			project = await apiClient.getProject(projectId);
+			break;
+		}
+		case 'freeze': {
+			await apiClient.freezeProject(projectId);
 			project = await apiClient.getProject(projectId);
 			break;
 		}

@@ -61,8 +61,8 @@ func TestCheckout(t *testing.T) {
 		body["success_url"] != "https://repose.run/billing?checkout=done" || body["return_url"] != "https://repose.run/billing" {
 		t.Fatalf("checkout body: %v", body)
 	}
-	if body["discount_id"] != "dsc_intro_test" {
-		t.Fatalf("a first Solo checkout carries the introductory discount: %v", body)
+	if _, ok := body["discount_id"]; ok {
+		t.Fatalf("launch pricing carries no introductory discount: %v", body)
 	}
 	// Plus has no introductory price.
 	if _, err := s.Checkout(ctx, user(t, pool, a), "plus", ""); err != nil {
@@ -107,10 +107,10 @@ func TestCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	plans := ov["plans"].([]map[string]any)
-	if plans[0]["intro_price_cents"] != int64(3900) || plans[0]["intro_months"] != 12 || plans[0]["intro_egress_gb"] != 0 || plans[1]["intro_months"] != 0 || ov["intro_eligible"] != true {
+	if plans[0]["intro_price_cents"] != int64(0) || plans[0]["intro_months"] != 0 || plans[0]["intro_egress_gb"] != 0 || plans[1]["intro_months"] != 0 || ov["intro_eligible"] != false {
 		t.Fatalf("introductory price in the overview: %v %v", plans, ov["intro_eligible"])
 	}
-	if len(plans) != 3 || plans[0]["available"] != false || plans[0]["price_cents"] != int64(4900) || plans[1]["id"] != "plus" || plans[2]["id"] != "pro" || plans[2]["seats"] != 4 {
+	if len(plans) != 3 || plans[0]["available"] != false || plans[0]["price_cents"] != int64(2900) || plans[0]["annual_price_cents"] != int64(27600) || plans[1]["id"] != "plus" || plans[1]["price_cents"] != int64(5500) || plans[2]["id"] != "pro" || plans[2]["price_cents"] != int64(10900) || plans[2]["seats"] != 4 {
 		t.Fatalf("plans: %v", plans)
 	}
 	seats := ov["seats"].(map[string]any)
@@ -127,9 +127,9 @@ func TestCheckout(t *testing.T) {
 	}
 }
 
-// The founding price goes to the first 30 subscriptions that carry it, in
-// any status; a 31st first checkout pays the list price, and a
-// subscription that leaves Solo gives its place back (DECISIONS I-672).
+// With launch pricing (DECISIONS I-2359), Solo carries no founding intro offer:
+// IntroLeft reports no active offer, Overview sets intro_eligible=false, and
+// checkouts attach no discount_id.
 func TestFoundingLimit(t *testing.T) {
 	pool := testdb.Open(t)
 	f := newFakePolar()
@@ -137,60 +137,31 @@ func TestFoundingLimit(t *testing.T) {
 	s, _ := newService(t, pool, f, nil)
 	ctx := context.Background()
 
-	if left, ok, err := s.IntroLeft(ctx); err != nil || !ok || left != 30 {
-		t.Fatalf("an empty fleet has %d places (%v %v), want 30", left, ok, err)
+	if left, ok, err := s.IntroLeft(ctx); err != nil || ok || left != 0 {
+		t.Fatalf("IntroLeft with no intro offer: left=%d ok=%v err=%v", left, ok, err)
 	}
-	var subs []string
-	for i := range billing.Solo.IntroLimit {
-		a := seedAccount(t, pool, "solo", "active", "", "")
-		status := "active"
-		if i%3 == 0 {
-			status = "canceled"
-		}
-		if _, err := pool.Exec(ctx, "update subscriptions set intro = true, status = $2 where id = $1", a.SubID, status); err != nil {
-			t.Fatal(err)
-		}
-		subs = append(subs, a.SubID)
+	fresh := seedAccount(t, pool, "", "none", "", "")
+	if ov, err := s.Overview(ctx, user(t, pool, fresh)); err != nil || ov["intro_eligible"] != false {
+		t.Fatalf("overview intro_eligible: %v %v", ov["intro_eligible"], err)
 	}
-	if left, _, err := s.IntroLeft(ctx); err != nil || left != 0 {
-		t.Fatalf("after 30 founding subscriptions, %d places left (%v)", left, err)
-	}
-	late := seedAccount(t, pool, "", "none", "", "")
-	if ov, err := s.Overview(ctx, user(t, pool, late)); err != nil || ov["intro_eligible"] != false {
-		t.Fatalf("the 31st account's overview: %v %v", ov["intro_eligible"], err)
-	}
-	if _, err := s.Checkout(ctx, user(t, pool, late), "solo", ""); err != nil {
+	if _, err := s.Checkout(ctx, user(t, pool, fresh), "solo", ""); err != nil {
 		t.Fatal(err)
 	}
 	bodies := f.Bodies["POST /checkouts/"]
 	if _, ok := bodies[len(bodies)-1]["discount_id"]; ok {
-		t.Fatal("the 31st first checkout carried the founding discount")
-	}
-	// An upgrade from Solo clears the flag and frees a place.
-	if _, err := pool.Exec(ctx, "update subscriptions set intro = false where id = $1", subs[1]); err != nil {
-		t.Fatal(err)
-	}
-	if left, _, err := s.IntroLeft(ctx); err != nil || left != 1 {
-		t.Fatalf("after an upgrade, %d places left (%v), want 1", left, err)
-	}
-	next := seedAccount(t, pool, "", "none", "", "")
-	if _, err := s.Checkout(ctx, user(t, pool, next), "solo", ""); err != nil {
-		t.Fatal(err)
-	}
-	bodies = f.Bodies["POST /checkouts/"]
-	if bodies[len(bodies)-1]["discount_id"] != "dsc_intro_test" {
-		t.Fatal("a first checkout with a place left did not carry the founding discount")
+		t.Fatal("Solo checkout carried an intro discount after I-2359")
 	}
 }
 
-// ChargeCents and PlanFor follow the founding offer: $39 while it runs,
-// before its end is known too, and the plan's own price after it,
-// without it and on another plan. The offer keeps the plan's egress
-// (DECISIONS I-672; I-497's smaller allowance is gone).
+// ChargeCents and PlanFor honor the subscription's stored price_cents (legacy
+// prices, I-2358), the billing interval (annual vs monthly, I-2360), and
+// scheduled plan/interval changes at period_end.
 func TestIntroOffer(t *testing.T) {
 	ends := time.Date(2027, 10, 8, 0, 0, 0, 0, time.UTC)
 	before, after := ends.Add(-time.Hour), ends
 	plus := "plus"
+	month := billing.IntervalMonth
+	legacy49 := int64(4900)
 	for _, c := range []struct {
 		name   string
 		sub    *billing.Sub
@@ -198,15 +169,15 @@ func TestIntroOffer(t *testing.T) {
 		cents  int64
 		egress int
 	}{
-		{"no subscription", nil, before, 4900, 250},
-		{"no offer", &billing.Sub{Plan: "solo"}, before, 4900, 250},
-		{"offer, end not fixed", &billing.Sub{Plan: "solo", Intro: true}, before, 3900, 250},
-		{"offer, before its end", &billing.Sub{Plan: "solo", Intro: true, IntroUntil: &ends}, before, 3900, 250},
-		{"offer, at its end", &billing.Sub{Plan: "solo", Intro: true, IntroUntil: &ends}, after, 4900, 250},
-		{"plus", &billing.Sub{Plan: "plus", Intro: true}, before, 8900, 500},
-		{"pro scheduled to plus, before the period end", &billing.Sub{Plan: "pro", ScheduledPlan: &plus, PeriodEnd: &ends}, before, 16900, 1000},
-		{"pro scheduled to plus, at the period end", &billing.Sub{Plan: "pro", ScheduledPlan: &plus, PeriodEnd: &ends}, after, 8900, 1000},
-		{"solo offer scheduled to plus, at the period end", &billing.Sub{Plan: "solo", Intro: true, IntroUntil: &ends, ScheduledPlan: &plus, PeriodEnd: &before}, before, 8900, 250},
+		{"no subscription", nil, before, 2900, 1000},
+		{"solo monthly list", &billing.Sub{Plan: "solo"}, before, 2900, 1000},
+		{"solo legacy stored price", &billing.Sub{Plan: "solo", PriceCents: &legacy49}, before, 4900, 1000},
+		{"solo annual list", &billing.Sub{Plan: "solo", BillingInterval: billing.IntervalYear}, before, 27600, 1000},
+		{"plus monthly list", &billing.Sub{Plan: "plus"}, before, 5500, 2000},
+		{"pro scheduled to plus, before the period end", &billing.Sub{Plan: "pro", ScheduledPlan: &plus, PeriodEnd: &ends}, before, 10900, 4000},
+		{"pro scheduled to plus, at the period end", &billing.Sub{Plan: "pro", ScheduledPlan: &plus, PeriodEnd: &ends}, after, 5500, 4000},
+		{"solo annual scheduled to monthly, at period end", &billing.Sub{Plan: "solo", BillingInterval: billing.IntervalYear, ScheduledPlan: strPtr("solo"), ScheduledInterval: &month, PeriodEnd: &ends}, after, 2900, 1000},
+		{"solo legacy scheduled to plus, at the period end", &billing.Sub{Plan: "solo", PriceCents: &legacy49, ScheduledPlan: &plus, PeriodEnd: &before}, before, 5500, 1000},
 	} {
 		if got := c.sub.ChargeCents(c.at); got != c.cents {
 			t.Errorf("%s: %d cents, want %d", c.name, got, c.cents)
@@ -215,17 +186,19 @@ func TestIntroOffer(t *testing.T) {
 			t.Errorf("%s: %d GB egress, want %d", c.name, got, c.egress)
 		}
 	}
-	sub := &billing.Sub{Plan: "solo", Intro: true, IntroUntil: &ends}
+	sub := &billing.Sub{Plan: "solo"}
 	gb := int64(1) << 30
-	if stop := sub.PlanFor(before).EgressHardStopBytes(); stop != 1000*gb {
-		t.Errorf("hard stop during the offer: %d GB", stop/gb)
+	if stop := sub.PlanFor(before).EgressHardStopBytes(); stop != 4000*gb {
+		t.Errorf("hard stop on Solo: %d GB", stop/gb)
 	}
 	next := before
-	j := billing.SubJSON(&billing.Sub{Plan: "solo", Intro: true, IntroUntil: &ends, NextBilledAt: &next}).(map[string]any)
-	if j["next_charge_cents"] != int64(3900) || j["intro_until"] != &ends {
+	j := billing.SubJSON(&billing.Sub{Plan: "solo", PriceCents: &legacy49, BillingInterval: billing.IntervalMonth, NextBilledAt: &next}).(map[string]any)
+	if j["next_charge_cents"] != int64(4900) || j["price_cents"] != int64(4900) || j["billing_interval"] != "month" {
 		t.Errorf("SubJSON: %v", j)
 	}
 }
+
+func strPtr(s string) *string { return &s }
 
 func TestPlanChangesCancelResume(t *testing.T) {
 	pool := testdb.Open(t)
@@ -476,7 +449,7 @@ func TestCloseAccount(t *testing.T) {
 	ctx := context.Background()
 	a := seedAccount(t, pool, "solo", "active", "large", "running")
 	f.AddSubscription(a.SubID, "ctm_"+a.Handle, "prod_solo_test", "active")
-	usageHour(t, pool, a.ProjectID, a.Period.Start, "large", 3600, 270<<30, a.Period)
+	usageHour(t, pool, a.ProjectID, a.Period.Start, "large", 3600, 1020<<30, a.Period)
 
 	if err := s.CloseAccount(ctx, a.UserID); err != nil {
 		t.Fatal(err)
@@ -495,7 +468,7 @@ func TestCloseAccount(t *testing.T) {
 	}
 	var cents int64
 	var ref *string
-	if err := pool.QueryRow(ctx, "select cents, sent_ref from overage_charges where subscription_id = $1", a.SubID).Scan(&cents, &ref); err != nil || cents != 100 || ref == nil {
+	if err := pool.QueryRow(ctx, "select cents, sent_ref from overage_charges where subscription_id = $1", a.SubID).Scan(&cents, &ref); err != nil || cents != 40 || ref == nil {
 		t.Fatalf("overage line: %d %v %v", cents, ref, err)
 	}
 	sub, _ := billing.GetSubscription(ctx, pool, a.SubID)

@@ -65,15 +65,34 @@ func Message(position int, email string) string {
 }
 
 // Service implements Seats on Postgres. Total is SEATS_TOTAL; 0 derives
-// the count from the hosts. Now is the clock (tests).
+// the count from the hosts. TrialSeatPct caps unpaid cardless cloud trial
+// seats (0 uses DefaultTrialSeatPct; negative disables trial seats). Now is
+// the clock (tests).
 type Service struct {
 	Pool *db.Pool
 	// Total is SEATS_TOTAL when the operator set it; 0 derives the count
 	// from the ready, undrained hosts.
 	Total int
-	M     *metrics.M
-	Log   *slog.Logger
-	Now   func() time.Time
+	// TrialSeatPct is the percentage of fleet seats unpaid cloud trials may
+	// occupy (DECISIONS I-2362). Zero defaults to DefaultTrialSeatPct (20);
+	// a negative value sets the trial budget to 0.
+	TrialSeatPct int
+	// MuxPct is SEAT_MUX_PCT (100 = 1:1 physical RAM, 150-180 on NVMe
+	// bare metal; 0 defaults to 100, DECISIONS I-2582).
+	MuxPct int
+	M      *metrics.M
+	Log    *slog.Logger
+	Now    func() time.Time
+}
+
+func (s *Service) effectiveTrialPct() int {
+	if s.TrialSeatPct < 0 {
+		return 0
+	}
+	if s.TrialSeatPct == 0 {
+		return DefaultTrialSeatPct
+	}
+	return s.TrialSeatPct
 }
 
 var _ Seats = (*Service)(nil)
@@ -103,6 +122,8 @@ type Derivation struct {
 	Hosts  int
 	Memory int
 	CPU    int
+	// MuxPct is the freeze-multiplexing percentage applied (100..300).
+	MuxPct int
 	// NoCores counts the hosts among them that reported no physical
 	// cores, whose CPU ceiling is therefore unknown and counted at their
 	// memory ceiling. After migration 0027 and I-735's write path that is
@@ -113,7 +134,7 @@ type Derivation struct {
 // CountSource is Count with where Total came from and, when it came from
 // the hosts, how, for repose-admin seats.
 func (s *Service) CountSource(ctx context.Context) (Count, Source, Derivation, error) {
-	c, d, err := count(ctx, s.Pool, s.Total, s.now())
+	c, d, err := count(ctx, s.Pool, s.Total, s.effectiveTrialPct(), s.MuxPct, s.now())
 	src := SourceHosts
 	if s.Total > 0 {
 		src = SourceConfig
@@ -123,21 +144,31 @@ func (s *Service) CountSource(ctx context.Context) (Count, Source, Derivation, e
 
 // Count implements Seats.
 func (s *Service) Count(ctx context.Context) (Count, error) {
-	c, _, err := count(ctx, s.Pool, s.Total, s.now())
+	c, _, err := count(ctx, s.Pool, s.Total, s.effectiveTrialPct(), s.MuxPct, s.now())
 	if err == nil {
 		s.gauges(c)
 	}
 	return c, err
 }
 
-// count is the seat arithmetic of I-290 at now, on q (a pool or the
-// locked transaction). The Derivation is empty when Total is SEATS_TOTAL.
-func count(ctx context.Context, q store.Querier, total int, now time.Time) (Count, Derivation, error) {
+// CountIn reads the seat count on an existing query/transaction (e.g. inside
+// an advisory-locked activation transaction) without taking a second pool
+// connection.
+func (s *Service) CountIn(ctx context.Context, q store.Querier, now time.Time) (Count, error) {
+	c, _, err := count(ctx, q, s.Total, s.effectiveTrialPct(), s.MuxPct, now)
+	return c, err
+}
+
+// count is the seat arithmetic of I-290 / I-2362 / I-2582 at now, on q (a pool
+// or the locked transaction). The Derivation is empty when Total is SEATS_TOTAL.
+func count(ctx context.Context, q store.Querier, total, trialPct, muxPct int, now time.Time) (Count, Derivation, error) {
 	var c Count
 	var d Derivation
+	mux := NormalizeMuxPct(muxPct)
 	if total > 0 {
 		c.Total = total
 	} else {
+		d.MuxPct = mux
 		// The seats each ready, undrained host delivers, per host and
 		// then summed, never the fleet's memory and cores summed first:
 		// a project is pinned to its host for life (DESIGN §4), so a
@@ -165,7 +196,7 @@ func count(ctx context.Context, q store.Querier, total int, now time.Time) (Coun
 				rows.Close()
 				return c, d, err
 			}
-			mem, cpu := HostCeilings(memBytes, cores)
+			mem, cpu := HostCeilingsWithMux(memBytes, cores, mux)
 			d.Hosts++
 			if cores <= 0 {
 				d.NoCores++
@@ -189,11 +220,16 @@ func count(ctx context.Context, q store.Querier, total int, now time.Time) (Coun
 		(select count(*) from waitlist w join users u on u.id = w.user_id
 		  where w.invited_at is null and w.converted_at is null and w.lapsed_at is null and (w.cooldown_until is null or w.cooldown_until <= $1)
 		    and u.suspended_at is null and u.cancelled_at is null and u.deleted_at is null
-		    and u.billing_status <> 'exempt')::integer`, now).Scan(&c.Held, &c.Waiting)
+		    and u.billing_status <> 'exempt')::integer,
+		(select coalesce(sum(up.seats), 0) from user_passes up join users u on u.id = up.user_id
+		  where up.kind = 'cloud_trial' and up.closed_at is null and up.ends_at > $1
+		    and u.billing_status <> 'exempt' and u.deleted_at is null and u.cancelled_at is null and u.suspended_at is null
+		    and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due')))::integer`, now).Scan(&c.Held, &c.Waiting, &c.TrialHeld)
 	if err != nil {
 		return c, d, err
 	}
 	c.Free = max(0, c.Total-c.Held)
+	c.TrialTotal = TrialSeatBudget(c.Total, trialPct)
 	return c, d, nil
 }
 
@@ -221,7 +257,7 @@ func (s *Service) fits(ctx context.Context, q store.Querier, uid uuid.UUID, seat
 	if seats < 1 {
 		seats = 1
 	}
-	c, _, err := count(ctx, q, s.Total, now)
+	c, _, err := count(ctx, q, s.Total, s.effectiveTrialPct(), s.MuxPct, now)
 	if err != nil {
 		return false, c, err
 	}
@@ -435,10 +471,11 @@ func inviteTx(ctx context.Context, tx db.Tx, userID uuid.UUID, by string, now ti
 // session lock blocks these transactions, which run on other
 // connections, for good (I-357).
 type Inviter struct {
-	Pool  *db.Pool
-	Total int
-	M     *metrics.M
-	Log   *slog.Logger
+	Pool   *db.Pool
+	Total  int
+	MuxPct int
+	M      *metrics.M
+	Log    *slog.Logger
 }
 
 // Run expires the holds that ran out, then invites the oldest waiting
@@ -455,7 +492,7 @@ func (a *Inviter) Run(ctx context.Context, now time.Time) (invited, expired int,
 			if err := lock(ctx, tx); err != nil {
 				return err
 			}
-			c, _, err := count(ctx, tx, a.Total, now)
+			c, _, err := count(ctx, tx, a.Total, DefaultTrialSeatPct, a.MuxPct, now)
 			if err != nil {
 				return err
 			}

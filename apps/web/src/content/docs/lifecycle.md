@@ -99,20 +99,23 @@ A machine never rests while an agent is working. Once nobody is using it for abo
 - **Paused**: its cores stop and its memory stays.
 - **Frozen**: after an hour paused, its memory is saved to disk, encrypted.
 
-These machines stay paused and never freeze:
-
-- A machine with a webhook URL, so a delivery gets its answer in time.
-- A machine on a Linux host of your own. The host has no key to encrypt saved memory with.
+A machine on a Linux host of your own stays paused and does not freeze, because that host has no key to encrypt saved memory with.
 
 repose also keeps a machine paused when its host's disk has no room for the save, or when the save would take over a minute to write. After a failed save, it tries again 10 minutes later.
 
-`repose status` tells you why a paused machine has not frozen. `repose events` lists a webhook URL or a missing key once, and any other reason once per rest.
+`repose status` tells you why a paused machine has not frozen. `repose events` lists a missing key once, and any other reason once per rest.
 
-Nothing ends. Every process is there when it wakes. A paused machine counts against your plan's memory; a frozen one does not. To wake a frozen machine, you need room in your plan, as for a start: if other machines use it all, the wake is refused with the message a start gets, and the machine stays frozen.
+Nothing ends. Every process is there when it wakes. A paused machine counts against your plan's memory; a frozen one does not. Freeze a running machine on demand with `repose freeze` or from Workspace.
 
-Anything that reaches the machine wakes it: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest. To keep a machine out of this, [keep it awake](/docs/machine#keeping-a-machine-awake).
+To wake a frozen machine or start a stopped one, you need room in your plan. When other machines fill your plan, `repose run`, `repose start`, the dashboard, and Workspace offer to freeze one and open the target. If freezing fails, that machine stays intact and you can stop it instead.
 
-<a id="unused-machines"></a>repose never stops a machine for you. After 24 hours with no SSH session, no attached terminal and no agent working, `repose ls`, the dashboard and one notification say it is unused. Until you stop it, it counts against your plan's memory while it runs or is paused.
+Anything that reaches the machine wakes it: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest.
+
+If a host is short on free memory during a thaw, repose freezes eligible paused neighbors first or asks you to retry shortly (`host_busy`) with your saved memory intact.
+
+<a id="unused-machines"></a>repose never stops an active or paused machine for you. After 24 hours with no SSH session, no attached terminal and no agent working, `repose ls`, the dashboard and one notification say it is unused. Until you freeze or stop it, it counts against your plan's memory.
+
+On repose's servers, a machine frozen for 14 days is snapshotted and stopped so its saved memory volume does not fill the host disk. Start it anytime to boot from that snapshot.
 
 ## When a machine's server restarts
 

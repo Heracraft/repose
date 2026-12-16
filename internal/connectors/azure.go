@@ -28,7 +28,7 @@ func init() {
 		Transport: TransportLocal,
 		Relayed:   true,
 		Inputs: []Input{
-			{Name: "tenant_id", Label: "Tenant id", Required: true, Kind: "id", Clean: azureGUID("The tenant id")},
+			{Name: "tenant_id", Label: "Tenant id", Required: false, Kind: "id", Clean: azureGUID("The tenant id")},
 			{Name: "viewer_client_id", Label: "Viewer client id", Kind: "id", Scope: "viewer", Clean: azureGUID("The viewer client id")},
 			{Name: "editor_client_id", Label: "Editor client id", Kind: "id", Scope: "editor", Clean: azureGUID("The editor client id")},
 			{Name: "audience", Label: "Audience", Kind: "text", Default: AzureAudience},
@@ -71,9 +71,9 @@ func init() {
 			},
 		},
 		Steps: []string{
-			"Connect with your tenant id.",
-			"On the next page, add the credentials shown to an app registration or managed identity, and give it roles.",
-			"Paste its client id.",
+			"Connect here first.",
+			"On the next page, deploy the Azure template, run the Cloud Shell command, or run the CLI.",
+			"Verify the connection.",
 		},
 	})
 }

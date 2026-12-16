@@ -1,5 +1,27 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import adapter from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+
+/**
+ * Static SPA adapter used only when building a desktop renderer bundle
+ * (`REPOSE_DESKTOP_BUILD=1`). Web production builds keep `@sveltejs/adapter-node`.
+ */
+function desktopStaticAdapter(outDir) {
+	return {
+		name: 'repose-desktop-static',
+		async adapt(builder) {
+			builder.rimraf(outDir);
+			builder.writeClient(outDir);
+			await builder.generateFallback(path.join(outDir, 'index.html'));
+			fs.mkdirSync(path.join(outDir, '_app'), { recursive: true });
+			fs.writeFileSync(path.join(outDir, '_app', 'env.js'), 'export const env = {};\n', 'utf8');
+		}
+	};
+}
+
+const isDesktopBuild = process.env.REPOSE_DESKTOP_BUILD === '1';
+const desktopOutDir = process.env.REPOSE_DESKTOP_OUT_DIR || '../desktop/dist/renderer';
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
@@ -7,7 +29,7 @@ const config = {
 	kit: {
 		// adapter-node, not adapter-auto: the Dockerfile (5.6) runs `node
 		// build` directly, which adapter-auto cannot target ahead of time.
-		adapter: adapter(),
+		adapter: isDesktopBuild ? desktopStaticAdapter(desktopOutDir) : adapter(),
 		// The one Content-Security-Policy the app has, set here because no
 		// layer in front of it (Coolify's Traefik, the edge) sets one. Its
 		// point is script-src: the only scripts are the app's own and the

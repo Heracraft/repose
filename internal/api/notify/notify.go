@@ -884,6 +884,18 @@ func Subject(m Message) string {
 	if m.Kind == events.KindChannelBroken && strings.Contains(m.Summary, `"channel":"slack"`) {
 		return "Slack notifications stopped" // I-1800; the payload names the channel
 	}
+	if m.Kind == "pass_ending" && strings.Contains(m.Summary, `"trial":true`) {
+		return "Your repose free trial ends soon"
+	}
+	if m.Kind == "pass_ended" && strings.Contains(m.Summary, `"trial":true`) {
+		return "Your repose free trial ended"
+	}
+	if m.Kind == "abuse_stopped" && strings.Contains(m.Summary, "free cloud trial") {
+		if strings.HasPrefix(m.Summary, "stopped:") {
+			return "Your machine was stopped: sustained unattended CPU"
+		}
+		return "Your machine was frozen: sustained unattended CPU"
+	}
 	// A host notice that names several hosts says so (I-2058).
 	if plural, ok := hostPlurals[m.Kind]; ok && !strings.HasPrefix(m.Summary, "Your host ") {
 		return plural

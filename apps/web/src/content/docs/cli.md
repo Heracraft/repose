@@ -229,11 +229,15 @@ todo-app  running 2h14m  large
 
 ### `repose start [PROJECT]`
 
-Start a stopped machine, or restart one in `error`. Doesn't sync. `--json` prints the project.
+Start a stopped machine, thaw a frozen machine, or restart one in `error`. Doesn't sync. When your plan's memory is full, asks to freeze a running machine and open the target. `--json` prints the project.
+
+### `repose freeze [PROJECT]`
+
+Save a running machine's memory to encrypted disk and release its plan and host memory without stopping tmux, dev servers, or running processes. `--json` prints the project.
 
 ### `repose stop [PROJECT...]`
 
-Stop the machine and snapshot its disk ([Stop and start](/docs/lifecycle#stop-and-start)).
+Stop the machine and snapshot its disk ([Stop and start](/docs/lifecycle#stop-and-start)). Run inside a machine, `stop` refuses to target that machine and `--unused` skips it.
 
 | Flag                    | What it does |
 | ----------------------- | ------------ |
@@ -246,7 +250,7 @@ Stop the machine and snapshot its disk ([Stop and start](/docs/lifecycle#stop-an
 
 ### `repose restart [PROJECT]`
 
-Stop a running machine and start it again, booting any pending [base update](/docs/machine#base-updates). Doesn't take a snapshot unless `--snapshot` is set.
+Stop a running machine and start it again, booting any pending [base update](/docs/machine#base-updates). Doesn't take a snapshot unless `--snapshot` is set. Refuses to target the machine it runs inside.
 
 | Flag          | What it does |
 | ------------- | ------------ |
@@ -256,7 +260,7 @@ Stop a running machine and start it again, booting any pending [base update](/do
 
 ### `repose rm [PROJECT...]`
 
-Delete the machine and its disk. A final snapshot is kept 30 days, except for a temporary machine. On a [host of your own](/docs/own-hardware#snapshots-stay-on-its-disk) the snapshot is on that host, and removing the host deletes it.
+Delete the machine and its disk. A final snapshot is kept 30 days, except for a temporary machine. On a [host of your own](/docs/own-hardware#snapshots-stay-on-its-disk) the snapshot is on that host, and removing the host deletes it. Refuses to target the machine it runs inside.
 
 Nothing is fetched first: run `git fetch repose` before `rm` if the machine has commits your laptop lacks. `-y`/`--yes` skips the question; `--wait` waits for the delete and shows each step. On a host of your own whose disk is nearly full, `rm` may keep no final snapshot, and says so before it asks.
 
@@ -281,7 +285,7 @@ Grow the project's disk: `repose resize 80G`, up to 2 TB. Disks can't shrink. On
 
 | Flag                         | What it does |
 | ---------------------------- | ------------ |
-| `--size tiny\|small\|large\|xl` | [Change the size](/docs/machine#changing-the-size). A running machine restarts, which ends every process on it. |
+| `--size tiny\|small\|large\|xl` | [Change the size](/docs/machine#changing-the-size). A running machine restarts, which ends every process on it. Refuses to target the machine it runs inside. |
 | `-y`, `--yes`                | Don't ask first. Needed without a terminal. |
 | `--json`                     | Print the project as JSON. |
 
@@ -360,7 +364,7 @@ $ repose say todo-app "run the tests before you commit"
 | ------------------------------------------------ | ------------ |
 | `repose snapshots list [PROJECT]`                | The project's snapshots, or every snapshot outside a project. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for whole ids. |
 | `repose snapshots create [PROJECT]`              | Take one now. `--json` for JSON. |
-| `repose snapshots restore [PROJECT] SNAPSHOT_ID` | Replace a stopped project's disk and start it. Asks first; `-y`/`--yes` doesn't. `--as NAME` restores into a new project instead. |
+| `repose snapshots restore [PROJECT] SNAPSHOT_ID` | Replace a stopped project's disk and start it. Asks first; `-y`/`--yes` doesn't. `--as NAME` restores into a new project instead. Without `--as`, refuses to target the machine it runs inside. |
 
 SNAPSHOT_ID is the 8 characters `repose snapshots list` shows, 4 or more of their start, or the whole id from `repose snapshots list -q`. When what you type matches several snapshots, repose lists them and restores none.
 
@@ -401,7 +405,8 @@ An account holds 20 live tokens. These commands need a login, not `REPOSE_TOKEN`
 | ---------------------------------------- | ------------ |
 | `repose connectors`                      | `repose connectors list`, with `--json` and `-q`/`--quiet`. |
 | `repose connectors list`                 | Your [connectors](/docs/connectors), their status and live grants. Alias `ls`, and `repose connectors` alone. `--json` for JSON, `-q`/`--quiet` for names. |
-| `repose connectors add KIND [NAME]`      | Connect a provider, such as `coolify`, `grafana`, `aws` or `cloudflare`. Asks for a token; never pass it as an argument. `--url URL` is the provider's address; `--input KEY=VALUE` sets other values; `--auto-read` turns on auto-approval of safe read-only narrow scopes. `--json` for JSON. |
+| `repose connectors add KIND [NAME]`      | Connect a provider, such as `coolify`, `grafana`, `aws`, `azure` or `cloudflare`. Asks for a token; never pass it as an argument. `--url URL` is the provider's address; `--input KEY=VALUE` sets other values; `--auto-read` turns on auto-approval of safe read-only narrow scopes. For `azure`, `--setup` runs local `az` provisioning in one command (with optional `--subscription SUB`, `--resource-group RG`, `--location LOC`, `--no-data-planes`). `--json` for JSON. |
+| `repose connectors setup NAME`           | Set up an Azure connector using your local `az` login: creates viewer and editor User-Assigned Managed Identities, attaches OIDC federated credentials, assigns ARM and optional data-plane RBAC roles, and verifies the connector. `--subscription SUB` targets a subscription; `--resource-group RG` scopes RBAC to one existing resource group; `--location LOC` sets the region (default `eastus`); `--no-data-planes` skips data-plane roles; `--dry-run` prints the `az` commands without running them; `--json` for JSON. |
 | `repose connectors check NAME`           | Check it again. `--json` for JSON. |
 | `repose connectors replace NAME`         | Replace its token. |
 | `repose connectors default NAME`         | Make it the one whose environment variables machines get, when you have two of a kind. |
@@ -501,6 +506,7 @@ The CLI's own settings are keys in [config.toml](#config-toml).
 | ------- | ------------ |
 | `repose login`                                  | Log in with a code, in a browser. `--no-browser` only prints the link. `--status` prints your account, server and plan, and exits 3 when you aren't logged in. `--browser` is for [other servers](#other-servers). |
 | `repose logout`                                 | Log out on this laptop and revoke its SSH certificate; connections it opened close within 30 seconds. `--purge` removes [the CLI's files](#files-on-your-laptop) on this laptop. `--all-devices` revokes your SSH certificates on every device; asks first, `-y`/`--yes` skips the prompt. |
+| `repose account`                                | Show your account, plan or free trial status, limits, and current usage. `--json` for JSON. |
 | `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken, with the browsers you turned on in the dashboard. `--json` for JSON. |
 | `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`, and `--hold off\|DURATION`: how long a report waits while you're at the machine, an hour at most. |
 | `repose notify test`                            | Send a test on every channel that's on, and print the result for each. |

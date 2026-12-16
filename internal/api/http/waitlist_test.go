@@ -55,7 +55,7 @@ func TestSeatsWaitlistAndInvitations(t *testing.T) {
 	exec("insert into subscriptions (id, user_id, customer_id, plan, status, seats) values ('sub_filler', $1, 'ctm_filler', 'plus', 'active', 2)", filler.ID)
 
 	c, err := svc.Count(ctx)
-	if err != nil || c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 0}) {
+	if err != nil || c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 0, TrialTotal: 1}) {
 		t.Fatalf("count %+v %v", c, err)
 	}
 
@@ -153,7 +153,7 @@ func TestSeatsWaitlistAndInvitations(t *testing.T) {
 		t.Fatalf("C: %+v %v", cEntry, err)
 	}
 	c, _ = svc.Count(ctx)
-	if c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 1}) {
+	if c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 1, TrialTotal: 1}) {
 		t.Fatalf("count after invite %+v", c)
 	}
 	me = e.do(t, tokB, "GET", "/me", nil)
@@ -201,7 +201,7 @@ func TestSeatsWaitlistAndInvitations(t *testing.T) {
 		t.Fatalf("B after conversion: %+v", b)
 	}
 	c, _ = svc.Count(ctx)
-	if c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 1}) {
+	if c != (waitlist.Count{Total: 2, Held: 2, Free: 0, Waiting: 1, TrialTotal: 1}) {
 		t.Fatalf("count after conversion %+v", c)
 	}
 	if err := svc.Converted(ctx, filler.ID.String()); err != nil {
@@ -294,19 +294,19 @@ func TestSeatsWaitlistAndInvitations(t *testing.T) {
 	c, src, der, err := (&waitlist.Service{Pool: e.h.Pool, Total: 10, Now: func() time.Time { return clock.Add(time.Minute) }}).CountSource(ctx)
 	// Held: B's subscription and D's hold. A total that came from
 	// SEATS_TOTAL was derived from nothing, so it carries no ceilings.
-	if err != nil || src != waitlist.SourceConfig || c != (waitlist.Count{Total: 10, Held: 2, Free: 8, Waiting: 0}) || der != (waitlist.Derivation{}) {
+	if err != nil || src != waitlist.SourceConfig || c != (waitlist.Count{Total: 10, Held: 2, Free: 8, Waiting: 0, TrialTotal: 2}) || der != (waitlist.Derivation{}) {
 		t.Fatalf("count from config %+v %s %+v %v", c, src, der, err)
 	}
-	// The CPU ceiling binds below the memory ceiling (I-739): 64 GB is
-	// seven 8 GB blocks, but eight physical cores serve four busy seats
-	// at two vCPUs each (I-784), so the fleet is four seats and
-	// `repose-admin seats` has both figures.
+	// The CPU ceiling binds below the memory ceiling (I-739): 64 GB minus
+	// 8 GB reserve is six 8.5 GiB seats (I-2582), and eight physical cores
+	// serve four busy seats at two vCPUs each (I-784), so the fleet is four
+	// seats and `repose-admin seats` has both figures.
 	exec("update hosts set mem_bytes = 64::bigint<<30, cores = 8 where name = 'host-wl'")
 	c, src, der, err = svc.CountSource(ctx)
 	// Both hosts are counted: the harness host's 32 cores could serve 24
 	// seats and its memory none, which is why one enum could not say
 	// which ceiling bound the fleet.
-	if err != nil || src != waitlist.SourceHosts || c.Total != 4 || der != (waitlist.Derivation{Hosts: 2, Memory: 7, CPU: 28}) {
+	if err != nil || src != waitlist.SourceHosts || c.Total != 4 || der != (waitlist.Derivation{Hosts: 2, Memory: 6, CPU: 28, MuxPct: 100}) {
 		t.Fatalf("CPU-bound host: %+v %s %+v %v", c, src, der, err)
 	}
 	// A seat count with no ready host at all is zero, not an error.

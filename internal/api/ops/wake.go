@@ -35,6 +35,20 @@ func (e *ThawRefused) Error() string { return "payment_required: " + e.Message }
 // PaymentRequired is the sentence the user reads.
 func (e *ThawRefused) PaymentRequired() string { return e.Message }
 
+// CodeHostBusy is the op error code when hostd refuses to thaw a frozen
+// guest because host RAM is temporarily full (DECISIONS I-2582).
+const CodeHostBusy = "host_busy"
+
+// ErrHostBusy is returned by Engine.Wake when the host has no free RAM
+// to thaw a frozen machine right now. The save is intact and the caller
+// may retry shortly.
+var ErrHostBusy = hostBusyError{}
+
+type hostBusyError struct{}
+
+func (hostBusyError) Error() string  { return "the host is temporarily busy and cannot thaw this machine right now; try again shortly" }
+func (hostBusyError) HostBusy() bool { return true }
+
 // WakeError is a wake the host answered with an error.
 type WakeError struct{ Message string }
 
@@ -103,6 +117,9 @@ func (e *Engine) wake(ctx context.Context, projectID uuid.UUID, reason string) (
 		if code, _ := op.Error["code"].(string); code == CodePaymentRequired {
 			msg, _ := op.Error["message"].(string)
 			return nil, &ThawRefused{Message: msg}
+		}
+		if code, _ := op.Error["code"].(string); code == CodeHostBusy {
+			return nil, ErrHostBusy
 		}
 		msg, _ := op.Error["message"].(string)
 		if msg == "" {

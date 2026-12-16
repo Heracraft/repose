@@ -85,7 +85,10 @@ export const ANSWER_503: readonly ErrorCode[] = [
 	// guest or unconfigured preview never means the control-plane api is down.
 	'workspace_unavailable',
 	'preview_unconfigured',
-	'workspace_capacity'
+	'workspace_capacity',
+	// Transient host RAM pressure during thaw (DECISIONS I-2582): retryable,
+	// never a control-plane outage.
+	'host_busy'
 ];
 
 /**

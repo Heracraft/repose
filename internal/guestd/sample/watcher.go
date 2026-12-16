@@ -130,6 +130,19 @@ type SetupSource interface {
 	SetupDone() bool
 }
 
+// MaxActiveSessions caps per-window and per-process tracked active session IDs
+// (DECISIONS I-2584). Past the cap, the oldest non-root entry is evicted.
+const MaxActiveSessions = 32
+
+// WorkspaceSignal is one live Workspace thread's minimal state for guest
+// samples (DECISIONS I-2584). Thread titles and names stay local to the guest
+// and never enter GuestSignals.
+type WorkspaceSignal struct {
+	ThreadID string
+	Agent    string
+	State    string
+}
+
 type hookRecord struct {
 	Kind string    `json:"kind"`
 	At   time.Time `json:"at"`
@@ -144,6 +157,11 @@ type hookRecord struct {
 	// sessionsFile instead of tmux's pane option.
 	Session     string `json:"session,omitempty"`
 	SessionProc string `json:"session_proc,omitempty"`
+	// ActiveSessions tracks concurrent active conversation or subagent IDs
+	// in this window (bounded at MaxActiveSessions), and RootSession is the
+	// root turn's session ID (DECISIONS I-2584).
+	ActiveSessions map[string]time.Time `json:"active_sessions,omitempty"`
+	RootSession    string               `json:"root_session,omitempty"`
 }
 
 type windowState struct {
@@ -278,6 +296,10 @@ type Watcher struct {
 	// only when it changes; sessionsWritten is whether it was written.
 	sessionsBody    string
 	sessionsWritten bool
+	// wsSource returns live Workspace thread signals and Workspace-owned PIDs
+	// from the agent relay (SetWorkspaceSource, DECISIONS I-2584). Never called
+	// under mu.
+	wsSource func() (peers []WorkspaceSignal, ownedPIDs map[int]bool)
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.
@@ -322,9 +344,30 @@ func (w *Watcher) loadHooks() {
 		return
 	}
 	for k, r := range recs {
+		trimActiveSessions(r.ActiveSessions, r.RootSession)
 		w.hooks[k] = r
 	}
 	w.pruneLoaded = len(recs) > 0
+}
+
+// SetWorkspaceSource registers the Workspace peers snapshot provider
+// (wired to relay.Relay.WorkspaceSignals in guestd, DECISIONS I-2584).
+func (w *Watcher) SetWorkspaceSource(fn func() (peers []WorkspaceSignal, ownedPIDs map[int]bool)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.wsSource = fn
+}
+
+// workspaceSignals reads the live Workspace peers snapshot outside w.mu so
+// there is never a lock ordering dependency between Watcher and Relay.
+func (w *Watcher) workspaceSignals() ([]WorkspaceSignal, map[int]bool) {
+	w.mu.Lock()
+	fn := w.wsSource
+	w.mu.Unlock()
+	if fn == nil {
+		return nil, nil
+	}
+	return fn()
 }
 
 // saveHooks keeps the hook states for the next guestd; called with mu
@@ -817,6 +860,8 @@ func (w *Watcher) quieten(ws *windowState, now time.Time) bool {
 		return false
 	}
 	rec.Kind, rec.At = kindQuiet, now
+	rec.ActiveSessions = nil
+	rec.RootSession = ""
 	w.hooks[keyFor(ws)] = rec
 	return true
 }
@@ -939,19 +984,142 @@ func (w *Watcher) oneShot(kind string, bad bool, detail string) {
 	}
 }
 
-// RecordHook folds an agent hook into the state machine: a prompt or a
-// resume makes the window working, a needs_input hook needs_input, a completion or an
-// error idle (I-694). A prompt or a completion changes the state at once
-// rather than at the next refresh.
+// applySessionHook updates activeSessions and rootSession for an incoming hook
+// and reports whether the record's Kind should transition to kind (DECISIONS
+// I-2584). Non-terminal hooks or hooks without a valid session_id preserve
+// legacy single-slot transitions. For prompt/resume with a valid session_id:
+//   - *root is set iff activeSessions is empty, so a subagent prompt after a
+//     parent resume can never hijack RootSession.
+// For completed/error/session_end with a valid session_id:
+//   - If session_id matches rootSession, all active sessions clear and the
+//     record transitions to idle.
+//   - Otherwise session_id is removed from activeSessions, and the record
+//     transitions to idle only when activeSessions becomes empty.
+// For session_start:
+//   - Clears activeSessions and rootSession and transitions to idle so
+//     switching sessions (/clear, /resume, restart after Esc) never pins a
+//     dead RootSession.
+func applySessionHook(active *map[string]time.Time, root *string, kind, sessionID string, at time.Time) bool {
+	if !sessionShape.MatchString(sessionID) {
+		sessionID = ""
+	}
+	switch kind {
+	case KindPrompt, KindResume:
+		if sessionID != "" {
+			if *active == nil {
+				*active = make(map[string]time.Time)
+			}
+			if len(*active) == 0 {
+				*root = sessionID
+			}
+			addActiveSession(*active, *root, sessionID, at)
+		}
+		return true
+	case KindCompleted, KindError, KindSessionEnd:
+		if sessionID == "" {
+			*active = nil
+			*root = ""
+			return true
+		}
+		if *root != "" && sessionID == *root {
+			*active = nil
+			*root = ""
+			return true
+		}
+		delete(*active, sessionID)
+		if len(*active) == 0 {
+			*active = nil
+			*root = ""
+			return true
+		}
+		return false
+	case KindSessionStart:
+		*active = nil
+		*root = ""
+		return true
+	default:
+		return true
+	}
+}
+
+func addActiveSession(m map[string]time.Time, root, sid string, at time.Time) {
+	if _, exists := m[sid]; !exists {
+		trimActiveSessionsTo(m, root, MaxActiveSessions-1)
+	}
+	m[sid] = at
+}
+
+func trimActiveSessions(m map[string]time.Time, root string) {
+	trimActiveSessionsTo(m, root, MaxActiveSessions)
+}
+
+func trimActiveSessionsTo(m map[string]time.Time, root string, limit int) {
+	for len(m) > limit {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, t := range m {
+			if k == root {
+				continue
+			}
+			if first || t.Before(oldestAt) || (t.Equal(oldestAt) && k < oldestKey) {
+				oldestKey, oldestAt, first = k, t, false
+			}
+		}
+		if oldestKey == "" {
+			// Only root remains (unreachable unless limit == 0).
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
+// RecordHook folds an agent hook without a session id into the state machine:
+// a prompt or a resume makes the window working, a needs_input hook
+// needs_input, a completion or an error idle (I-694). A prompt or a completion
+// changes the state at once rather than at the next refresh.
 func (w *Watcher) RecordHook(window, kind string, at time.Time) {
+	w.RecordHookSession(window, kind, "", at)
+}
+
+// RecordHookSession folds an agent hook with its optional session_id into the
+// state machine (I-694, I-2584). It returns false when a non-root subagent
+// completed while another session in the same window is still active.
+func (w *Watcher) RecordHookSession(window, kind, sessionID string, at time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if window == "" {
-		return
+		return false
 	}
 	old := w.hooks[window]
+	active := old.ActiveSessions
+	root := old.RootSession
+	if !applySessionHook(&active, &root, kind, sessionID, at) {
+		old.ActiveSessions = active
+		old.RootSession = root
+		if old.Kind == KindNeedsInput && (kind == KindCompleted || kind == KindError || kind == KindSessionEnd) {
+			// A subagent that asked for input finished without firing a
+			// resume hook; restore working while the remaining session runs.
+			old.Kind, old.At = KindPrompt, at
+			if ws, ok := w.windows[window]; ok && ws.state != StateWorking {
+				ws.state = StateWorking
+				ws.stateSince = at
+			}
+		}
+		w.hooks[window] = old
+		w.saveHooks()
+		return false
+	}
 	prompted := old.Prompted || kind == KindPrompt || kind == KindResume
-	w.hooks[window] = hookRecord{Kind: kind, At: at, Prompted: prompted, Session: old.Session, SessionProc: old.SessionProc}
+	w.hooks[window] = hookRecord{
+		Kind:           kind,
+		At:             at,
+		Prompted:       prompted,
+		Session:        old.Session,
+		SessionProc:    old.SessionProc,
+		ActiveSessions: active,
+		RootSession:    root,
+	}
 	w.saveHooks()
 	if ws, ok := w.windows[window]; ok && kind != KindNeedsInput {
 		if st := hookState(kind); ws.state != st {
@@ -959,6 +1127,7 @@ func (w *Watcher) RecordHook(window, kind string, at time.Time) {
 			ws.stateSince = at
 		}
 	}
+	return true
 }
 
 // WindowAgent is the agent state in a window and whether an agent is
@@ -1000,8 +1169,25 @@ func (w *Watcher) lastInputUnix() uint64 {
 	return uint64(w.started.Unix())
 }
 
+func signalStatePriority(state string) int {
+	switch state {
+	case StateWorking:
+		return 0
+	case StateNeedsInput:
+		return 1
+	case StateRunning:
+		return 2
+	case StateIdle:
+		return 3
+	default:
+		return 4
+	}
+}
+
 // Signals returns the cached guest signals and whether the cache is fresh.
 func (w *Watcher) Signals() (*hostdv1.GuestSignals, bool) {
+	wsPeers, ownedPIDs := w.workspaceSignals()
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	sig := &hostdv1.GuestSignals{
@@ -1013,10 +1199,36 @@ func (w *Watcher) Signals() (*hostdv1.GuestSignals, bool) {
 	for name, ws := range w.windows {
 		sig.Agents = append(sig.Agents, w.windowProc(name, ws))
 	}
-	sig.Agents = append(sig.Agents, w.registryProcs()...)
-	// Windows by name, then the agents with no terminal by id.
+	sig.Agents = append(sig.Agents, w.registryProcs(ownedPIDs)...)
+	if len(wsPeers) > 0 {
+		seenWS := make(map[string]bool, len(wsPeers))
+		for _, p := range wsPeers {
+			if p.ThreadID == "" || seenWS[p.ThreadID] || !agentNames[p.Agent] {
+				continue
+			}
+			seenWS[p.ThreadID] = true
+			st := p.State
+			switch st {
+			case StateWorking, StateNeedsInput, StateIdle, StateRunning, StateUnknown:
+			default:
+				st = StateIdle
+			}
+			sig.Agents = append(sig.Agents, &hostdv1.AgentProc{
+				Agent:   p.Agent,
+				State:   st,
+				AgentId: w.WireID("ws:" + p.ThreadID),
+			})
+		}
+	}
+	// Active entries (working, needs_input, running) sort ahead of idle so
+	// hostd's 32-entry capAgentProcs truncation never drops active threads
+	// behind idle ones (DECISIONS I-2584). Within a priority tier, windows sort
+	// by name before terminal-less agents by id.
 	sort.Slice(sig.Agents, func(i, j int) bool {
 		a, b := sig.Agents[i], sig.Agents[j]
+		if pa, pb := signalStatePriority(a.GetState()), signalStatePriority(b.GetState()); pa != pb {
+			return pa < pb
+		}
 		if (a.GetTmuxWindow() == "") != (b.GetTmuxWindow() == "") {
 			return a.GetTmuxWindow() != ""
 		}

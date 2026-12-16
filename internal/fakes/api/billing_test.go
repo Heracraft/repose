@@ -164,7 +164,7 @@ func TestBillingWaitlist(t *testing.T) {
 		t.Fatalf("second join: %s", r.body)
 	}
 	r = call(t, f, "GET", "/v1/public/seats", "", nil)
-	if !strings.Contains(string(r.body), `"free":0,"waiting":41,"founding_left":30`) {
+	if !strings.Contains(string(r.body), `"free":0,"waiting":41,"founding_left":null`) {
 		t.Fatalf("public seats: %s", r.body)
 	}
 	r = call(t, f, "GET", "/v1/me", tok, nil)
@@ -174,7 +174,7 @@ func TestBillingWaitlist(t *testing.T) {
 	// Invited: the hold is the user's seat.
 	f.SetWaitlist(1, time.Now().Add(70*time.Hour))
 	r = call(t, f, "GET", "/v1/billing", tok, nil)
-	if !strings.Contains(string(r.body), `"invited_at":"`) || !strings.Contains(string(r.body), `"hold_until":"`) || !strings.Contains(string(r.body), `"id":"solo","name":"Solo","price_cents":4900,"currency":"USD","trial_days":7,"seats":1,"memory_gb":8,"disk_gb":100,"egress_gb":250,"hosts":2147483647,"project_limit":100,"intro_price_cents":3900,"intro_months":12,"intro_egress_gb":0,"available":true`) || !strings.Contains(string(r.body), `"intro_eligible":true`) {
+	if !strings.Contains(string(r.body), `"invited_at":"`) || !strings.Contains(string(r.body), `"hold_until":"`) || !strings.Contains(string(r.body), `"id":"solo","name":"Solo","price_cents":2900,"annual_price_cents":27600,"currency":"USD","trial_days":7,"seats":1,"memory_gb":8,"disk_gb":100,"egress_gb":1000,"hosts":2147483647,"project_limit":100,"intro_price_cents":0,"intro_months":0,"intro_egress_gb":0,"available":true`) || !strings.Contains(string(r.body), `"intro_eligible":false`) {
 		t.Fatalf("invited billing: %s", r.body)
 	}
 	r = call(t, f, "POST", "/v1/billing/checkout", tok, map[string]string{"plan": "solo"})
@@ -243,7 +243,7 @@ func TestBillingPlanChange(t *testing.T) {
 		t.Fatalf("billing after downgrade: %s", r.body)
 	}
 	// The next charge is the renewal, on the scheduled plan's price.
-	if !strings.Contains(string(r.body), `"next_charge_cents":4900`) {
+	if !strings.Contains(string(r.body), `"next_charge_cents":2900`) {
 		t.Fatalf("next charge after downgrade: %s", r.body)
 	}
 	// Choosing the current plan again undoes the schedule.
@@ -284,7 +284,7 @@ func TestBillingCheckoutPro(t *testing.T) {
 		t.Fatalf("after a Pro checkout: %s", r.body)
 	}
 	r = call(t, f, "GET", "/v1/me", tok, nil)
-	if !strings.Contains(string(r.body), `"limits":{"projects":100,"xl":1,"memory_gb":32,"disk_gb":500,"egress_gb":1000,"hosts":2147483647}`) {
+	if !strings.Contains(string(r.body), `"limits":{"projects":100,"xl":1,"memory_gb":32,"disk_gb":500,"egress_gb":4000,"hosts":2147483647}`) {
 		t.Fatalf("me: %s", r.body)
 	}
 }
@@ -474,20 +474,18 @@ func TestBillingGates(t *testing.T) {
 	}
 	held(-1)
 
-	// egress_limit: four times the allowance stops everything. Solo's
-	// founding price keeps the plan's 250 GB (I-672), so the account,
-	// still inside the offer, stops at 1000 GB.
-	f.SetEgress(1000)
+	// egress_limit: four times the allowance stops everything (4000 GB on Solo).
+	f.SetEgress(4000)
 	r = call(t, f, "POST", "/v1/projects/"+id+"/start", tok, nil)
 	wantErr(t, r, 402, "payment_required")
 	d = detailOf(t, r)
-	if d["reason"] != "egress_limit" || d["limit_gb"] != float64(1000) || d["used_gb"] != float64(1000) || d["until"] == nil {
+	if d["reason"] != "egress_limit" || d["limit_gb"] != float64(4000) || d["used_gb"] != float64(4000) || d["until"] == nil {
 		t.Fatalf("egress_limit detail: %s", r.body)
 	}
-	// Under it, the overage is a line in usage: 300 GB on Solo is $2.50.
-	f.SetEgress(300)
+	// Under it, the overage is a line in usage: 1050 GB on Solo is $1.00 (50 GB x $0.02).
+	f.SetEgress(1050)
 	r = call(t, f, "GET", "/v1/billing", tok, nil)
-	if !strings.Contains(string(r.body), `"egress_gb":300,"egress_included_gb":250,"overage_cents":250,"projects":2,"project_limit":100`) {
+	if !strings.Contains(string(r.body), `"egress_gb":1050,"egress_included_gb":1000,"overage_cents":100,"projects":2,"project_limit":100`) {
 		t.Fatalf("usage: %s", r.body)
 	}
 	// Exempt: no gate at all.

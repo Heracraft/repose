@@ -461,6 +461,104 @@ func workspacePeerToRelayAgent(p WorkspacePeer) sample.RelayAgent {
 	}
 }
 
+// reapDeadWorkspaceLocked drops stale Workspace registration state when
+// repose-workspace has exited or its PID was reused. Caller holds r.mu.
+func (r *Relay) reapDeadWorkspaceLocked() {
+	if r.wsPID <= 1 {
+		return
+	}
+	if r.cfg.VerifyWorkspaceCaller != nil && r.wsStart == "" {
+		return
+	}
+	_, _, start, alive := procStat(r.cfg.ProcRoot, r.wsPID)
+	if !alive || (r.wsStart != "" && start != r.wsStart) {
+		r.wsPeers = map[string]WorkspacePeer{}
+		r.wsTokens = map[string]string{}
+		r.wsDaemonPIDs = map[int]string{}
+		r.wsCallbackSock = ""
+		r.wsPID = 0
+		r.wsStart = ""
+		r.wsPeersDigest = ""
+	}
+}
+
+// ownedWorkspacePIDsLocked returns all live PIDs owned by repose-workspace
+// (the daemon itself, shared harness daemons, and per-thread active PIDs).
+// Caller holds r.mu.
+func (r *Relay) ownedWorkspacePIDsLocked() map[int]bool {
+	owned := make(map[int]bool, len(r.wsDaemonPIDs)+len(r.wsPeers)+1)
+	if r.wsPID > 1 {
+		owned[r.wsPID] = true
+	}
+	for pid := range r.wsDaemonPIDs {
+		if pid > 1 {
+			owned[pid] = true
+		}
+	}
+	for _, p := range r.wsPeers {
+		for _, pid := range p.ActivePIDs {
+			if pid > 1 {
+				owned[pid] = true
+			}
+		}
+	}
+	return owned
+}
+
+// WorkspaceSignals returns a point-in-time snapshot of live Workspace threads
+// and all Workspace-owned PIDs for sample.Watcher.Signals (DECISIONS I-2584).
+// Stale Workspace peers are reaped immediately when repose-workspace has exited
+// or its PID was reused. Never reads /proc/*/cmdline or /proc/*/environ.
+func (r *Relay) WorkspaceSignals() ([]sample.WorkspaceSignal, map[int]bool) {
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	owned := r.ownedWorkspacePIDsLocked()
+	peers := make([]sample.WorkspaceSignal, 0, len(r.wsPeers))
+	for _, p := range r.wsPeers {
+		peers = append(peers, sample.WorkspaceSignal{
+			ThreadID: p.ThreadID,
+			Agent:    p.Agent,
+			State:    p.State,
+		})
+	}
+	r.mu.Unlock()
+	return peers, owned
+}
+
+// IsWorkspaceOwnedProc reports whether a "pid:starttime" process key belongs
+// to repose-workspace or any tracked Workspace daemon or thread subprocess.
+func (r *Relay) IsWorkspaceOwnedProc(procKey string) bool {
+	if procKey == "" {
+		return false
+	}
+	pidS, _, ok := strings.Cut(procKey, ":")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidS)
+	if err != nil || pid <= 1 {
+		return false
+	}
+	return r.IsWorkspaceOwnedPID(pid)
+}
+
+// IsWorkspaceOwnedPID reports whether pid or any of its /proc ancestors
+// (reading only /proc/<pid>/stat) belongs to repose-workspace or any tracked
+// Workspace daemon or thread subprocess.
+func (r *Relay) IsWorkspaceOwnedPID(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	owned := r.ownedWorkspacePIDsLocked()
+	r.mu.Unlock()
+	if len(owned) == 0 {
+		return false
+	}
+	return r.isPIDOwnedByWorkspace(pid, owned)
+}
+
 // allAgents merges the watcher's live tmux/registry agents with registered
 // Workspace threads and deduplicates any raw windowless OS processes that
 // belong to repose-workspace or its managed harnesses (DECISIONS I-2340).
@@ -468,35 +566,10 @@ func (r *Relay) allAgents() []sample.RelayAgent {
 	raw := r.cfg.Source.RelayAgents()
 
 	r.mu.Lock()
-	wsPID := r.wsPID
-	if wsPID > 1 && r.cfg.VerifyWorkspaceCaller == nil {
-		// Reap stale registration automatically if repose-workspace exited or its PID was reused.
-		_, _, start, alive := procStat(r.cfg.ProcRoot, wsPID)
-		if !alive || (r.wsStart != "" && start != r.wsStart) {
-			r.wsPeers = map[string]WorkspacePeer{}
-			r.wsTokens = map[string]string{}
-			r.wsDaemonPIDs = map[int]string{}
-			r.wsCallbackSock = ""
-			r.wsPID = 0
-			r.wsStart = ""
-			r.wsPeersDigest = ""
-			wsPID = 0
-		}
-	}
-	ownedPIDs := make(map[int]bool, len(r.wsDaemonPIDs)+len(r.wsPeers)+1)
-	if wsPID > 1 {
-		ownedPIDs[wsPID] = true
-	}
-	for pid := range r.wsDaemonPIDs {
-		ownedPIDs[pid] = true
-	}
+	r.reapDeadWorkspaceLocked()
+	ownedPIDs := r.ownedWorkspacePIDsLocked()
 	wsList := make([]WorkspacePeer, 0, len(r.wsPeers))
 	for _, p := range r.wsPeers {
-		for _, pid := range p.ActivePIDs {
-			if pid > 1 {
-				ownedPIDs[pid] = true
-			}
-		}
 		wsList = append(wsList, p)
 	}
 	r.mu.Unlock()
@@ -534,6 +607,13 @@ func (r *Relay) isOwnedByWorkspace(proc string, ownedPIDs map[int]bool) bool {
 	if err != nil || pid <= 1 {
 		return false
 	}
+	return r.isPIDOwnedByWorkspace(pid, ownedPIDs)
+}
+
+func (r *Relay) isPIDOwnedByWorkspace(pid int, ownedPIDs map[int]bool) bool {
+	if pid <= 1 || len(ownedPIDs) == 0 {
+		return false
+	}
 	if ownedPIDs[pid] {
 		return true
 	}
@@ -543,7 +623,7 @@ func (r *Relay) isOwnedByWorkspace(proc string, ownedPIDs map[int]bool) bool {
 			return true
 		}
 		comm, ppid, _, ok := procStat(r.cfg.ProcRoot, cur)
-		if !ok || stopAt[comm] {
+		if !ok || stopAt[comm] || ppid == cur {
 			break
 		}
 		cur = ppid

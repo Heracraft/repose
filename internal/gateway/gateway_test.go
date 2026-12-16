@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -922,5 +923,130 @@ func TestOneConnectionCarriesAPoolOfForwards(t *testing.T) {
 			t.Fatalf("channel %d on one connection: %v", i, err)
 		}
 		held = append(held, conn)
+	}
+}
+
+func TestRelayDirectStreamLocalAndRejectsGuestStreamLocal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain sockets unsupported on windows")
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "ws.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+
+	h := newHarness(t, harnessOpts{maxChannels: 2})
+	_, key := genKey(t)
+	c, _, err := h.dial(h.login, h.userCert(t, key, []string{h.project.ID}, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	openStreamLocal := func(path string) (ssh.Channel, error) {
+		payload := ssh.Marshal(struct {
+			SocketPath string
+			Reserved0  string
+			Reserved1  uint32
+		}{SocketPath: path})
+		ch, reqs, err := c.OpenChannel("direct-streamlocal@openssh.com", payload)
+		if err != nil {
+			return nil, err
+		}
+		go ssh.DiscardRequests(reqs)
+		return ch, nil
+	}
+
+	// 1. Authenticated client relays bidirectional bytes + half-close to guest Unix socket.
+	ch1, err := openStreamLocal(sockPath)
+	if err != nil {
+		t.Fatalf("direct-streamlocal #1: %v", err)
+	}
+	msg := bytes.Repeat([]byte("streamlocal-ok-"), 4096)
+	go func() {
+		_, _ = ch1.Write(msg)
+		_ = ch1.CloseWrite()
+	}()
+	got, err := io.ReadAll(ch1)
+	if err != nil {
+		t.Fatalf("read direct-streamlocal #1: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("direct-streamlocal echo mismatch: got %d bytes, want %d", len(got), len(msg))
+	}
+	_ = ch1.Close()
+
+	// 2. Respects MaxChannelsPerUser (budget = 2): 2 open channels succeed, 3rd gets ResourceShortage.
+	h1, err := openStreamLocal(sockPath)
+	if err != nil {
+		t.Fatalf("hold #1: %v", err)
+	}
+	defer func() { _ = h1.Close() }()
+	h2, err := openStreamLocal(sockPath)
+	if err != nil {
+		t.Fatalf("hold #2: %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+
+	_, err = openStreamLocal(sockPath)
+	var oe *ssh.OpenChannelError
+	if !errors.As(err, &oe) || oe.Reason != ssh.ResourceShortage {
+		t.Fatalf("3rd direct-streamlocal past maxChannels=2: err = %v, want ResourceShortage", err)
+	}
+
+	// Releasing one slot allows opening another direct-streamlocal channel.
+	_ = h1.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h3, err := openStreamLocal(sockPath)
+		if err == nil {
+			_ = h3.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("released direct-streamlocal slot never became available: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = h2.Close()
+
+	// Wait for closed channel slots to drain before opening session channels.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		sess, err := c.NewSession()
+		if err == nil {
+			_ = sess.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("channel slots did not drain after close: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 3. Guest-initiated forwarded-streamlocal@openssh.com and auth-agent@openssh.com remain rejected.
+	out, errb, status := run(t, c, "guest-open-channel forwarded-streamlocal@openssh.com")
+	if status != 1 || !strings.Contains(errb, "prohibited") {
+		t.Fatalf("guest forwarded-streamlocal@openssh.com not rejected as prohibited: out=%q err=%q status=%d", out, errb, status)
+	}
+
+	out, errb, status = run(t, c, "guest-open-channel auth-agent@openssh.com")
+	if status != 1 || !strings.Contains(errb, "prohibited") {
+		t.Fatalf("guest auth-agent@openssh.com not rejected as prohibited: out=%q err=%q status=%d", out, errb, status)
 	}
 }

@@ -145,7 +145,7 @@ export function remoteForApi(repo: string): string {
 
 /** "$29" for a whole-dollar price, "$2.50" otherwise: a plan's price a month. */
 export function price(cents: number): string {
-	return cents % 100 === 0 ? `$${cents / 100}` : money(cents);
+	return cents % 100 === 0 ? `$${(cents / 100).toLocaleString('en-US')}` : money(cents);
 }
 
 /** "40 GB" or "1.5 GB" from a GB figure the api already computed. */

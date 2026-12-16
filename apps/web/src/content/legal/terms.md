@@ -92,23 +92,25 @@ waitlist and are offered in order as seats free.
 
 ## Billing
 
-repose is sold as a monthly plan, Solo, Plus or Pro, through Polar, which is
+repose is sold as a monthly or annual plan (Solo, Plus or Pro), or as a monthly Own hardware plan, through Polar, which is
 the merchant of record: Polar takes the payment, adds and remits the tax
 for your country, and issues the receipt, under its
 [buyer terms](https://polar.sh/legal/checkout-buyer-terms). Prices are published on the site
-in US dollars before tax. A plan sets how much memory may run at once,
+in US dollars before tax. A hosted plan sets how much memory may run at once,
 how much disk may be allocated and how much traffic may leave your
 environments in a month; egress past the allowance is added to the next
 invoice at the published rate, and at four times the allowance your
-environments are stopped for the rest of the period.
+environments are stopped for the rest of the monthly window.
 
-Every plan starts with seven days free. You provide a payment card at
+Every hosted plan starts with seven days free. You provide a payment card at
 checkout and the first charge is made on the eighth day unless you cancel
-before then. The plan renews monthly on the same card until you cancel.
+before then. The plan renews at the billing interval you chose (monthly or
+yearly) on the same card until you cancel.
 Cancelling ends the plan at the end of the period you have paid for; your
 environments run until then, stop at that point, and their snapshots are
-kept for 30 days. Upgrading takes effect at once, prorated; downgrading
-takes effect at the next renewal.
+kept for 30 days. Upgrading (or switching your current plan from monthly to
+annual) takes effect at once, prorated; downgrading (or switching from annual
+to monthly) takes effect at the next renewal.
 
 If a payment fails we tell you the same day and stop starting new
 environments; the ones running keep running. Polar retries the card. If

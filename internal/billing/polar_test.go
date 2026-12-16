@@ -27,12 +27,7 @@ func TestPolarConfig(t *testing.T) {
 	if err := (billing.Config{}).Validate(); err != nil {
 		t.Fatalf("no token is a valid (disabled) configuration: %v", err)
 	}
-	full := billing.Config{AccessToken: "k", Env: billing.EnvProduction, WebhookSecret: "s", ProductSolo: "a", ProductPlus: "c", ProductPro: "b", DiscountIntro: "d"}
-	noIntro := full
-	noIntro.DiscountIntro = ""
-	if err := noIntro.Validate(); err == nil || !strings.Contains(err.Error(), "POLAR_DISCOUNT_INTRO") {
-		t.Fatalf("no introductory discount is refused: %v", err)
-	}
+	full := billing.Config{AccessToken: "k", Env: billing.EnvProduction, WebhookSecret: "s", ProductSolo: "a", ProductPlus: "c", ProductPro: "b"}
 	if err := full.Validate(); err != nil {
 		t.Fatal(err)
 	}

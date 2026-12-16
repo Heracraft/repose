@@ -25,6 +25,9 @@ export type BillingStatus = 'none' | 'trial' | 'active' | 'past_due' | 'suspende
  *  none of repose's memory, disk or egress (I-1364). */
 export type PlanId = 'solo' | 'plus' | 'pro' | 'own';
 
+/** Billing interval for hosted plans (I-2360). */
+export type BillingInterval = 'month' | 'year';
+
 /** The subscription's own status, Polar's words (docs/interfaces/api.md GET /billing). */
 export type SubscriptionStatus = 'trialing' | 'active' | 'past_due' | 'paused' | 'canceled';
 
@@ -79,7 +82,11 @@ export type ErrorCode =
 	| 'workspace_capacity'
 	| 'workspace_expired'
 	| 'machine_not_running'
-	| 'preview_unconfigured';
+	| 'preview_unconfigured'
+	// Freeze-on-swap and thaw admission refusals (DECISIONS I-2581, I-2582).
+	| 'host_busy'
+	| 'freeze_refused'
+	| 'swap_freeze_failed';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -103,6 +110,7 @@ export interface Me {
 	billing: {
 		status: BillingStatus;
 		plan: PlanId | null;
+		billing_interval?: BillingInterval | null;
 		seats: number;
 		period_end: string | null;
 		trial_end: string | null;
@@ -113,8 +121,10 @@ export interface Me {
 		trial_credit_cents: number;
 		/** The Own hardware trial (I-1814); absent from an older api. */
 		own_trial?: OwnTrial;
-		/** Hosted trial pass (I-2111); active or most recently ended, or null. */
+		/** Hosted trial pass or cardless cloud trial (I-2111, I-2361); active or most recently ended, or null. */
 		pass?: PassGrant | null;
+		/** Cardless 7-day Cloud Solo trial eligibility (I-2361); absent from an older api. */
+		cloud_trial?: CloudTrialStatus | null;
 	};
 	limits: {
 		projects: number;
@@ -189,19 +199,25 @@ export interface Subscription {
 	plan: PlanId;
 	status: SubscriptionStatus;
 	seats: number;
+	/** Recurring price Polar charges for this subscription in cents, honoring legacy prices (I-2358). */
+	price_cents?: number;
+	/** Billing interval for this subscription: month or year (I-2360). */
+	billing_interval?: BillingInterval;
 	period_start: string;
 	period_end: string;
 	next_billed_at: string | null;
 	trial_end: string | null;
 	cancel_at: string | null;
 	scheduled_plan: PlanId | null;
-	/** What Polar charges at next_billed_at, in cents (I-497). */
+	/** Scheduled billing interval at period_end, when changing interval (I-2360). */
+	scheduled_interval?: BillingInterval | null;
+	/** What Polar charges at next_billed_at, in cents (I-497, I-2358). */
 	next_charge_cents?: number | null;
 	/** When the introductory price ends; null for none or not yet fixed (I-497). */
 	intro_until?: string | null;
 }
 
-/** GET /billing's usage: this period's, or the last 30 days without a plan. */
+/** GET /billing's usage: this monthly usage window's, or the last 30 days without a plan. */
 export interface Usage {
 	running_gb: number;
 	memory_gb: number;
@@ -218,6 +234,9 @@ export interface Usage {
 	/** The frozen machines' slugs, which running_gb leaves out (I-1934);
 	 *  absent from an older api. */
 	frozen?: string[];
+	/** Monthly usage window start/end (monthly sub-window on annual plans, I-2360). */
+	period_start?: string;
+	period_end?: string;
 }
 
 /** One of GET /billing's plans (docs/PRICING.md). */
@@ -225,6 +244,8 @@ export interface Plan {
 	id: PlanId;
 	name: string;
 	price_cents: number;
+	/** Annual price billed yearly in cents (20% off monthly); 0 when monthly-only or unconfigured (I-2360). */
+	annual_price_cents?: number;
 	currency: string;
 	trial_days: number;
 	seats: number;
@@ -238,12 +259,11 @@ export interface Plan {
 	hosts?: number;
 	/** Whether this plan's seats are free for this user right now. */
 	available: boolean;
-	/** The introductory price a month and for how many months, Solo's founding
-	 *  price; 0 for none (I-497, I-672). */
+	/** The introductory price a month and for how many months; 0 for none. */
 	intro_price_cents?: number;
 	intro_months?: number;
 	/** The egress allowance a month while the introductory offer runs; 0 keeps
-	 *  egress_gb, as Solo's founding price does (I-497, I-672). */
+	 *  egress_gb. */
 	intro_egress_gb?: number;
 }
 
@@ -252,6 +272,8 @@ export interface Seats {
 	held: number;
 	free: number;
 	waiting: number;
+	trial_held?: number;
+	trial_total?: number;
 }
 
 /** GET /public/seats, no auth: the landing page's count. */
@@ -274,17 +296,36 @@ export interface Billing {
 	waitlist: WaitlistPlace | null;
 	/** The Own hardware trial (I-1814); absent from an older api. */
 	own_trial?: OwnTrial;
-	/** Hosted trial pass (I-2111); active or most recently ended, or null. */
+	/** Hosted trial pass or cardless cloud trial (I-2111, I-2361); active or most recently ended, or null. */
 	pass?: PassGrant | null;
+	/** Cardless 7-day Cloud Solo trial eligibility (I-2361); absent from an older api. */
+	cloud_trial?: CloudTrialStatus | null;
 }
 
-/** A hosted trial pass on the account (I-2111): Solo, Plus or Pro with no card. */
+/** A hosted trial pass or cardless Cloud Solo trial on the account (I-2111, I-2361). */
 export interface PassGrant {
 	plan: 'solo' | 'plus' | 'pro';
+	kind?: 'pass' | 'cloud_trial';
 	seats: number;
+	memory_gb?: number;
+	disk_gb?: number;
+	egress_gb?: number;
 	starts_at: string;
 	ends_at: string;
 	active: boolean;
+}
+
+/** Cardless 7-day Cloud Solo trial eligibility and seat availability (DECISIONS I-2361). */
+export interface CloudTrialStatus {
+	eligible: boolean;
+	reason: string;
+	plan: 'solo' | 'plus' | 'pro';
+	days: number;
+	memory_gb: number;
+	disk_gb: number;
+	egress_gb: number;
+	seats_available: boolean;
+	card_available: boolean;
 }
 
 /** GET /public/passes/{code}, without a token: public preview for /try/{code}. */
@@ -1117,6 +1158,14 @@ export interface ConnectorSetup {
 	/** Azure, GCP: the setup as CLI commands, titled `commands_title`. */
 	commands?: string;
 	commands_title?: string;
+	/** Azure UAMI onboarding (DECISIONS I-2357). */
+	deploy_url?: string;
+	deploy_rg_url?: string;
+	template_rg?: string;
+	cloud_shell_url?: string;
+	cloud_shell_script?: string;
+	callback_url?: string;
+	cli_command?: string;
 }
 
 /**
@@ -1185,6 +1234,30 @@ export interface Route {
 export interface WakeResult {
 	was_resting: boolean;
 	wake_ms: number;
+	swapped_project_ids?: string[];
+}
+
+/** POST /projects/:id/freeze response (DECISIONS I-2581). */
+export interface FreezeResult {
+	frozen: boolean;
+	already_frozen: boolean;
+}
+
+/** Optional swap-freeze body accepted by start, wake, and create (DECISIONS I-2581). */
+export interface SwapFreezeOptions {
+	swapFreezeProjectIds?: string[];
+}
+
+/** One machine holding plan memory inside a plan_limit refusal's detail.holders (DECISIONS I-2581). */
+export interface PlanLimitHolder {
+	id: string;
+	slug: string;
+	class: string;
+	memory_gb: number;
+	state: string;
+	resting_tier?: string;
+	can_freeze: boolean;
+	freeze_reason?: string;
 }
 
 /** POST /projects/:id/workspace/stream-ticket response (DECISIONS I-2083). */

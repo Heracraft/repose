@@ -95,19 +95,19 @@ func TestAccountAndExplain(t *testing.T) {
 	ctx := context.Background()
 	a := seedAccount(t, pool, "solo", "active", "large", "running")
 	hour := a.Period.Start.Add(3 * time.Hour)
-	usageHour(t, pool, a.ProjectID, hour, "large", 3600, 260<<30, a.Period)
+	usageHour(t, pool, a.ProjectID, hour, "large", 3600, 1010<<30, a.Period)
 	acct, err := billing.LoadAccount(ctx, pool, a.UserID, hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if acct.Plan.ID != "solo" || acct.Usage.RunningGB != 8 || acct.Usage.OverageGB != 10 || acct.Usage.OverageCents != 50 || acct.Hours["large"] != 3600 {
+	if acct.Plan.ID != "solo" || acct.Usage.RunningGB != 8 || acct.Usage.OverageGB != 10 || acct.Usage.OverageCents != 20 || acct.Hours["large"] != 3600 {
 		t.Fatalf("account: %+v", acct.Usage)
 	}
 	var out bytes.Buffer
 	if _, err := acct.WriteTo(&out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{a.SubID + " solo active (1 seat(s))", "ceil(260.00 - 250) = 10 GB x 5 cents = 50 cents", "running memory", "8 of 8 GB"} {
+	for _, want := range []string{a.SubID + " solo active (month, 2900 cents, 1 seat(s))", "ceil(1010.00 - 1000) = 10 GB x 2 cents = 20 cents", "running memory", "8 of 8 GB"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("billing show lacks %q:\n%s", want, out.String())
 		}
@@ -116,14 +116,14 @@ func TestAccountAndExplain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ex.Found || ex.RunningSeconds != 3600 || ex.OverageCents != 50 || ex.Charged != nil {
+	if !ex.Found || ex.RunningSeconds != 3600 || ex.OverageCents != 20 || ex.Charged != nil {
 		t.Fatalf("explain: %+v", ex)
 	}
 	out.Reset()
 	if _, err := ex.WriteTo(&out); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"no hourly price", "ceil(260.000 - 250) = 10 GB x 5 cents = 50 cents", "not yet (sent within three hours"} {
+	for _, want := range []string{"no hourly price", "ceil(1010.000 - 1000) = 10 GB x 2 cents = 20 cents", "not yet (sent within three hours"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("explain lacks %q:\n%s", want, out.String())
 		}

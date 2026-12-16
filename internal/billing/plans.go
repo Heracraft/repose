@@ -15,20 +15,32 @@ import (
 	"math"
 )
 
+// Billing intervals supported by Polar products (DECISIONS I-2360).
+const (
+	IntervalMonth = "month"
+	IntervalYear  = "year"
+)
+
+// ValidInterval reports whether s is a supported billing interval.
+func ValidInterval(s string) bool {
+	return s == IntervalMonth || s == IntervalYear
+}
+
 // Plan is one row of the table in docs/PRICING.md. The numbers live here
 // and in that doc and nowhere else (PRICING.md "Changing prices");
 // TestPlansMatchPricingDoc parses the doc's table and fails when they
 // disagree.
 type Plan struct {
-	ID         string // solo | plus | pro | own
-	Name       string
-	PriceCents int64
-	Currency   string
-	TrialDays  int
-	Seats      int
-	MemoryGB   int // may run at once; 0 on an own-hardware plan
-	DiskGB     int // may be allocated; 0 on an own-hardware plan
-	EgressGB   int // a period; 0 on an own-hardware plan
+	ID               string // solo | plus | pro | own
+	Name             string
+	PriceCents       int64
+	AnnualPriceCents int64 // billed yearly (20% off monthly); 0 when monthly-only
+	Currency         string
+	TrialDays        int
+	Seats            int
+	MemoryGB         int // may run at once; 0 on an own-hardware plan
+	DiskGB           int // may be allocated; 0 on an own-hardware plan
+	EgressGB         int // a month; 0 on an own-hardware plan
 	// Hosts is how many hosts of their own the plan lets the account add
 	// (DECISIONS I-1364, I-1366): UnlimitedHosts on every plan since
 	// I-1704, which included hardware of the user's own in the hosted
@@ -61,20 +73,19 @@ type Plan struct {
 	IntroMonths   int
 	IntroEgressGB int
 	// IntroLimit is how many subscriptions may carry the introductory
-	// price at once: the founding offer's first 30 (DECISIONS I-672). Zero
-	// is no limit.
+	// price at once. Zero is no limit (or no offer when IntroCents is 0).
 	IntroLimit int
 }
 
-// The three hosted plans (DECISIONS I-362) at ladder C's prices, Solo's
-// founding price for the first 30 subscribers (DECISIONS I-672), and the
+// The three hosted plans at launch pricing (DECISIONS I-2359, I-2360,
+// superseding I-672's $49/$89/$169 and founding-30 intro discount) and the
 // plan for a host the user owns (DECISIONS I-1364). The hosted plans
 // include any number of hosts of the user's own at no extra price
 // (DECISIONS I-1704).
 var (
-	Solo = Plan{ID: "solo", Name: "Solo", PriceCents: 4900, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 250, Hosts: UnlimitedHosts, BurstCoreHours: 20, IntroCents: 3900, IntroMonths: 12, IntroLimit: 30}
-	Plus = Plan{ID: "plus", Name: "Plus", PriceCents: 8900, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 500, Hosts: UnlimitedHosts, BurstCoreHours: 50}
-	Pro  = Plan{ID: "pro", Name: "Pro", PriceCents: 16900, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 1000, Hosts: UnlimitedHosts, BurstCoreHours: 120}
+	Solo = Plan{ID: "solo", Name: "Solo", PriceCents: 2900, AnnualPriceCents: 27600, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 1000, Hosts: UnlimitedHosts, BurstCoreHours: 20}
+	Plus = Plan{ID: "plus", Name: "Plus", PriceCents: 5500, AnnualPriceCents: 52800, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 2000, Hosts: UnlimitedHosts, BurstCoreHours: 50}
+	Pro  = Plan{ID: "pro", Name: "Pro", PriceCents: 10900, AnnualPriceCents: 104400, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 4000, Hosts: UnlimitedHosts, BurstCoreHours: 120}
 	// Own is the Linux x86 boxes or Mac minis the user owns: as many hosts as
 	// they add (DECISIONS I-1594), no seat on the fleet, and no memory,
 	// disk or egress of ours to sell, because the machines are theirs.
@@ -187,8 +198,8 @@ const (
 	// (PRICING.md "Egress": the stolen-card ceiling, not a price).
 	EgressHardStopMultiplier = 4
 	// OveragePerGBCents is the price of a GB of egress past the allowance,
-	// added to the next invoice as one line.
-	OveragePerGBCents int64 = 5
+	// added to the next invoice as one line (DECISIONS I-2359).
+	OveragePerGBCents int64 = 2
 	// SeatGB is the memory a seat stands for (DECISIONS I-290).
 	SeatGB = 8
 	// DefaultPeriodHours is a period's length when nothing better is known.
@@ -210,6 +221,18 @@ func PlanByID(id string) (Plan, bool) {
 		}
 	}
 	return Plan{}, false
+}
+
+// HasAnnual reports whether the plan offers an annual billing interval.
+func (p Plan) HasAnnual() bool { return p.AnnualPriceCents > 0 }
+
+// PriceForInterval returns the list price in cents for the billing interval
+// (month or year).
+func (p Plan) PriceForInterval(interval string) int64 {
+	if interval == IntervalYear && p.AnnualPriceCents > 0 {
+		return p.AnnualPriceCents
+	}
+	return p.PriceCents
 }
 
 // HasIntro reports whether the plan has an introductory price.

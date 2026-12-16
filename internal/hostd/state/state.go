@@ -177,6 +177,9 @@ type Resting struct {
 	// StayPaused keeps this rest paused: it is never frozen (a machine
 	// with a webhook URL, DECISIONS I-1818).
 	StayPaused bool `json:"stay_paused,omitempty"`
+	// FreezeAfterS optionally overrides the host's --freeze-after with a
+	// shorter per-rest freeze line in seconds (DECISIONS I-2362).
+	FreezeAfterS uint32 `json:"freeze_after_s,omitempty"`
 }
 
 // BaseImage is one erofs base bundle in the host's image cache

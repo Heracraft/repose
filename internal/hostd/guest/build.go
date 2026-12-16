@@ -222,7 +222,7 @@ func (m *Manager) apply(ctx context.Context, commandID string, c *hostdv1.ApplyC
 		if _, err := m.snapshotGuest(ctx, g, "stop"); err != nil {
 			return nil, err
 		}
-		if err := m.stopGuest(ctx, g, 0); err != nil {
+		if err := m.stopGuest(ctx, g, 0, false); err != nil {
 			return nil, err
 		}
 		if err := m.adoptClosure(g, c.SystemClosure); err != nil {

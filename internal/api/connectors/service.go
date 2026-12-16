@@ -101,6 +101,14 @@ type Service struct {
 	Entra     Entra
 	GoogleSTS GoogleSTS
 	Provider  *http.Client
+	// APIBase is the api's own public HTTPS origin (e.g. https://api.repose.run)
+	// used to build public Azure ARM template and Cloud Shell callback URLs
+	// (DECISIONS I-2357). Empty defaults to https://api.repose.run.
+	APIBase string
+	// EntraRetryDelays bounds propagation retries on AADSTS70021 / AADSTS700213
+	// during Azure Cloud Shell callback verification (DECISIONS I-2357). Nil uses
+	// defaultAzurePropagationDelays; an empty non-nil slice disables waiting in tests.
+	EntraRetryDelays []time.Duration
 
 	// GitHubRefreshCooldown bounds live refresh=1 frequency per connector
 	// (defaults to 15s when zero; negative disables cooldown for tests).
@@ -289,7 +297,11 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 			}
 		}
 		if !ready {
-			return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Make the roles with the template, then paste a role ARN for at least one scope.", Detail: map[string]any{"reason": "no_role"}}
+			msg := "Make the roles with the template, then paste a role ARN for at least one scope."
+			if kind == cn.KindAzure {
+				msg = "Deploy the Azure template or run the setup command, then save your tenant and identity ids."
+			}
+			return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: msg, Detail: map[string]any{"reason": "no_role"}}
 		}
 		if kind != cn.KindAWS {
 			return nil, s.checkFederated(ctx, id, kind, inputs)

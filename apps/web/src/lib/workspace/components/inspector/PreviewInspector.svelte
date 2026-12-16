@@ -2,6 +2,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { workspaceHost } from '$lib/workspace/host';
 	import {
 		NON_HTTP_PREVIEW_PORTS,
 		filterPreviewablePorts,
@@ -34,8 +35,7 @@
 	const isRemoteUnavailable = $derived(
 		Boolean(
 			activeMachine &&
-				!activeMachine.is_local &&
-				workspaceStore.health?.mode === 'local'
+				!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
 		)
 	);
 	const ports = $derived(workspaceStore.ports);
@@ -55,6 +55,7 @@
 	const effectiveViewport = $derived<ViewportPreset>(isMobile ? 'fill' : viewport);
 
 	let previewUrl = $state<string | null>(null);
+	let previewExpires = false;
 	let previewExpiresAt = 0;
 	let lastPortSnap: PortSnapshot | null = null;
 	let mintLoading = $state<boolean>(false);
@@ -68,12 +69,16 @@
 	let stageWidth = $state<number>(0);
 	let stageHeight = $state<number>(0);
 
+	const isExplicitPortSelection = $derived(
+		userPickedPort || workspaceStore.previewPortUserPicked
+	);
+
 	const activePortNum = $derived.by<number | null>(() => {
 		if (target.kind === 'port') {
 			if (orderedPorts.some((p) => p.port === target.port)) {
 				return target.port;
 			}
-			if (userPickedPort && target.port > 0) {
+			if (isExplicitPortSelection && target.port > 0) {
 				return target.port;
 			}
 		}
@@ -81,6 +86,10 @@
 			orderedPorts.find((p) => p.http_ok) ?? orderedPorts[0];
 		return preferred?.port ?? null;
 	});
+
+	const activePortPath = $derived<string | undefined>(
+		target.kind === 'port' && target.port === activePortNum ? target.path : undefined
+	);
 
 	const activePortObj = $derived<ListeningPort | undefined>(
 		activePortNum !== null ? ports.find((p) => p.port === activePortNum) : undefined
@@ -128,6 +137,7 @@
 		customPortError = '';
 		userPickedPort = false;
 		forceLoadPort = null;
+		previewExpires = false;
 		previewExpiresAt = 0;
 		lastPortSnap = null;
 	});
@@ -238,7 +248,7 @@
 
 	// Ensure default port selection never auto-mirrors the workspace's own port or a DB port.
 	$effect(() => {
-		if (userPickedPort) return;
+		if (isExplicitPortSelection) return;
 		if (
 			target.kind === 'port' &&
 			((selfPort && target.port === selfPort) || NON_HTTP_PREVIEW_PORTS.has(target.port))
@@ -254,6 +264,17 @@
 	function reloadPreview(): void {
 		reloadNonce += 1;
 		iframeKey += 1;
+	}
+
+	function handleOpenExternalPreview(e: MouseEvent): void {
+		if (!previewUrl) return;
+		if (
+			workspaceHost.capabilities.externalLinks ||
+			(e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey)
+		) {
+			e.preventDefault();
+			void workspaceHost.openExternal(previewUrl);
+		}
 	}
 
 	let refreshingPorts = $state<boolean>(false);
@@ -280,7 +301,7 @@
 			orderedPorts.length === 0 ||
 			sseDisconnected ||
 			activePortObj?.http_ok === false ||
-			(userPickedPort && activePortNum !== null && !activePortObj);
+			(isExplicitPortSelection && activePortNum !== null && !activePortObj);
 		if (!currentMachine || resting || stopped || remoteUnavail || !needsPoll) return;
 		const timer = setInterval(() => {
 			void workspaceStore.refreshPorts({ fresh: true });
@@ -295,7 +316,7 @@
 		const shouldReload = shouldAutoReloadPreview(lastPortSnap, cur);
 		lastPortSnap = cur ? { port: cur.port, pid: cur.pid, httpOk: cur.http_ok } : null;
 		if (shouldReload) {
-			if (previewExpiresAt > 0 && Date.now() >= previewExpiresAt - 30_000) {
+			if (previewExpires && previewExpiresAt > 0 && Date.now() >= previewExpiresAt - 30_000) {
 				reloadNonce += 1;
 			}
 			iframeKey += 1;
@@ -309,6 +330,7 @@
 			if (
 				document.visibilityState === 'visible' &&
 				previewUrl &&
+				previewExpires &&
 				previewExpiresAt > 0 &&
 				Date.now() >= previewExpiresAt - 30_000
 			) {
@@ -355,6 +377,7 @@
 	$effect(() => {
 		const currentMachine = machine;
 		const portNum = activePortNum;
+		const portPath = activePortPath;
 		const resting = isResting;
 		const stopped = isStopped;
 		const remoteUnavail = isRemoteUnavailable;
@@ -364,6 +387,8 @@
 
 		if (!currentMachine || portNum === null || resting || stopped || remoteUnavail || nonHttp) {
 			previewUrl = null;
+			previewExpires = false;
+			previewExpiresAt = 0;
 			mintError = null;
 			mintLoading = false;
 			return;
@@ -373,18 +398,20 @@
 		mintLoading = true;
 		mintError = null;
 
-		api
-			.mintPreview(currentMachine, portNum)
+		workspaceHost
+			.resolvePreview(currentMachine, portNum, portPath)
 			.then((res) => {
 				if (cancelled) return;
 				previewUrl = res.url;
-				const parsedExp = res.expires_at ? Date.parse(res.expires_at) : NaN;
+				previewExpires = res.expires;
+				const parsedExp = res.expires && res.expiresAt ? Date.parse(res.expiresAt) : NaN;
 				previewExpiresAt = Number.isFinite(parsedExp) ? parsedExp : 0;
 				mintLoading = false;
 			})
 			.catch((err) => {
 				if (cancelled) return;
 				previewUrl = null;
+				previewExpires = false;
 				previewExpiresAt = 0;
 				mintError = err instanceof Error ? err.message : 'Preview unavailable';
 				mintLoading = false;
@@ -409,7 +436,11 @@
 				aria-expanded={portMenuOpen}
 				aria-haspopup="dialog"
 				aria-label={activePortNum !== null ? `Preview port ${activePortNum}, switch or open port` : 'Open port'}
-				title={activePortObj ? formatPortLabel(activePortObj) : activePortNum !== null ? `:${activePortNum}` : 'Open port'}
+				title={activePortObj
+					? `${formatPortLabel(activePortObj)}${activePortPath ?? ''}`
+					: activePortNum !== null
+						? `:${activePortNum}${activePortPath ?? ''}`
+						: 'Open port'}
 				onclick={() => {
 					portMenuOpen = !portMenuOpen;
 					customPortError = '';
@@ -423,7 +454,9 @@
 						<span class="ws-source-port ws-mono ws-tabular">
 							:{activePortObj?.port ?? activePortNum}
 						</span>
-						{#if activePortName && !compact}
+						{#if activePortPath && !compact}
+							<span class="ws-source-name ws-mono">{activePortPath}</span>
+						{:else if activePortName && !compact}
 							<span class="ws-source-sep" aria-hidden="true">·</span>
 							<span class="ws-source-name">{activePortName}</span>
 						{/if}
@@ -656,6 +689,7 @@
 					rel="noopener noreferrer"
 					title="Open in new tab"
 					aria-label="Open preview in new tab"
+					onclick={handleOpenExternalPreview}
 				>
 					<svg
 						viewBox="0 0 16 16"

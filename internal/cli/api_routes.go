@@ -130,6 +130,9 @@ type CreateProjectRequest struct {
 	// (repose run --host NAME, DECISIONS I-1584): that host or a refusal
 	// that names it; empty lets the api pick among them.
 	Host string `json:"host,omitempty"`
+	// SwapFreezeProjectIDs freezes running machines on the same plan
+	// before admitting this create (DECISIONS I-2581).
+	SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids,omitempty"`
 }
 
 func (c *Client) CreateProject(ctx context.Context, req CreateProjectRequest) (*Project, error) {
@@ -254,9 +257,23 @@ type StartResult struct {
 	Create bool `json:"create"`
 }
 
+// FreezeResult is POST /projects/:id/freeze's answer (DECISIONS I-2581).
+type FreezeResult struct {
+	Frozen        bool `json:"frozen"`
+	AlreadyFrozen bool `json:"already_frozen"`
+}
+
 func (c *Client) StartProject(ctx context.Context, id string) (*StartResult, error) {
+	return c.StartProjectWithSwap(ctx, id, nil)
+}
+
+func (c *Client) StartProjectWithSwap(ctx context.Context, id string, swapFreezeIDs []string) (*StartResult, error) {
+	var body any
+	if len(swapFreezeIDs) > 0 {
+		body = map[string]any{"swap_freeze_project_ids": swapFreezeIDs}
+	}
 	var r StartResult
-	if err := c.post(ctx, "/projects/"+url.PathEscape(id)+"/start", nil, &r); err != nil {
+	if err := c.post(ctx, "/projects/"+url.PathEscape(id)+"/start", body, &r); err != nil {
 		return nil, err
 	}
 	return &r, nil
@@ -265,7 +282,26 @@ func (c *Client) StartProject(ctx context.Context, id string) (*StartResult, err
 // WakeProject wakes a resting machine now (POST /projects/:id/wake,
 // DECISIONS I-1682); a machine that is not resting answers at once.
 func (c *Client) WakeProject(ctx context.Context, id string) error {
-	return c.post(ctx, "/projects/"+url.PathEscape(id)+"/wake", nil, nil)
+	return c.WakeProjectWithSwap(ctx, id, nil)
+}
+
+func (c *Client) WakeProjectWithSwap(ctx context.Context, id string, swapFreezeIDs []string) error {
+	var body any
+	if len(swapFreezeIDs) > 0 {
+		body = map[string]any{"swap_freeze_project_ids": swapFreezeIDs}
+	}
+	return c.post(ctx, "/projects/"+url.PathEscape(id)+"/wake", body, nil)
+}
+
+// FreezeProject freezes a running machine now (POST /projects/:id/freeze,
+// DECISIONS I-2581) so its memory is saved to encrypted disk and its plan
+// and host RAM are freed without stopping processes.
+func (c *Client) FreezeProject(ctx context.Context, id string) (*FreezeResult, error) {
+	var r FreezeResult
+	if err := c.post(ctx, "/projects/"+url.PathEscape(id)+"/freeze", nil, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 func (c *Client) StopProject(ctx context.Context, id string, snapshot bool) (string, error) {
@@ -587,7 +623,17 @@ type Billing struct {
 		EgressGB         float64  `json:"egress_gb"`
 		EgressIncludedGB int      `json:"egress_included_gb"`
 	} `json:"usage"`
-	Plans []BillingPlan `json:"plans"`
+	Plans      []BillingPlan     `json:"plans"`
+	Pass       *PassGrant        `json:"pass"`
+	CloudTrial *CloudTrialStatus `json:"cloud_trial,omitempty"`
+	Seats      *struct {
+		Total      int `json:"total"`
+		Held       int `json:"held"`
+		Free       int `json:"free"`
+		Waiting    int `json:"waiting"`
+		TrialHeld  int `json:"trial_held,omitempty"`
+		TrialTotal int `json:"trial_total,omitempty"`
+	} `json:"seats,omitempty"`
 }
 
 // BillingPlan is one of GET /billing's plans, as the CLI reads it: the
@@ -620,6 +666,18 @@ func (c *Client) GetBilling(ctx context.Context) (*Billing, error) {
 		return nil, err
 	}
 	return &b, nil
+}
+
+// ActivateCloudTrial calls POST /v1/billing/cloud-trial to start the account's
+// cardless 7-day Cloud Solo trial (DECISIONS I-2361).
+func (c *Client) ActivateCloudTrial(ctx context.Context) (*PassGrant, error) {
+	var r struct {
+		Pass *PassGrant `json:"pass"`
+	}
+	if err := c.post(ctx, "/billing/cloud-trial", nil, &r); err != nil {
+		return nil, err
+	}
+	return r.Pass, nil
 }
 
 func (c *Client) BillingPortal(ctx context.Context) (string, error) {

@@ -55,7 +55,17 @@ func TestAPITokensWithTheRealCLI(t *testing.T) {
 	}
 	run := func(token string, args ...string) (stdout, stderr string, code int) {
 		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(), "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+		env := make([]string, 0, len(os.Environ())+9)
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			switch k {
+			case "HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "REPOSE", "REPOSE_PROJECT", "REPOSE_API_URL", "REPOSE_TOKEN", "REPOSE_NO_SPINNER", "REPOSE_NO_BROWSER", "TERM":
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = append(env, "HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
+			"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
 			"REPOSE_API_URL="+e.api.URL+"/v1", "REPOSE_NO_SPINNER=1", "REPOSE_NO_BROWSER=1", "TERM=dumb")
 		if token != "" {
 			cmd.Env = append(cmd.Env, "REPOSE_TOKEN="+token)

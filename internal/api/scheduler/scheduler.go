@@ -207,24 +207,53 @@ const SharedFeature = "shared"
 // sharesSQL is true for a host h that is owned and shares (I-1630).
 const sharesSQL = `(h.owner_account_id is not null and '` + SharedFeature + `' = any(h.features))`
 
+// DefaultThawHeadroomPct is the default share of a fleet host's usable
+// RAM kept free from new placements whenever the host holds frozen guests,
+// so thaws fit without immediately evicting neighbors (DECISIONS I-2582).
+// Configurable via HOST_THAW_HEADROOM_PCT (0..100; 100 restores legacy
+// 1:1 reservation of frozen guests).
+const DefaultThawHeadroomPct = 15
+
+// fleetOverheadSQL is the per-active-guest hypervisor overhead on fleet
+// hosts (GuestOverheadBytes = 512 MiB per active guest, matching hostd).
+const fleetOverheadSQL = `(case when h.owner_account_id is null then coalesce(r.guests, 0)::bigint * 536870912 else 0 end)`
+
+// frozenHeadroomSQL is the physical RAM cushion held back from NEW
+// placements for frozen guests on a fleet host: min(frozen RAM + overhead,
+// usable RAM * headroomPct / 100). Zero when a host has no frozen guests.
+func frozenHeadroomSQL(headroomParam string) string {
+	return `(case when h.owner_account_id is null and coalesce(r.frozen_guests, 0) > 0
+		then least(coalesce(r.frozen_bytes, 0) + coalesce(r.frozen_guests, 0)::bigint * 536870912,
+		           greatest(h.mem_bytes - ` + hostReserveSQL + `, 0) * ` + headroomParam + `::bigint / 100)
+		else 0 end)`
+}
+
 // fleetFreeSQL is the memory a host repose runs has for one more guest:
-// what it reports free, and what is left below its reserve after the
-// class reservations of the guests placed on it (DECISIONS I-724, R3-2).
-const fleetFreeSQL = `least(h.free_mem_bytes, h.mem_bytes - ` + hostReserveSQL + ` - coalesce(r.reserved_bytes, 0))`
+// what it reports free, and what is left below its reserve after active
+// guest reservations (including GuestOverheadBytes) and the frozen thaw
+// headroom buffer (DECISIONS I-724, I-2582).
+func fleetFreeSQL(headroomParam string) string {
+	hr := frozenHeadroomSQL(headroomParam)
+	return `least(h.free_mem_bytes - ` + hr + `, h.mem_bytes - ` + hostReserveSQL + ` - coalesce(r.reserved_bytes, 0) - ` + fleetOverheadSQL + ` - ` + hr + `)`
+}
 
 // freeSQL is the free memory placement orders by and reports: what an
 // owned host that shares reports (I-1630), and fleetFreeSQL for any other
 // host, an owned one whose hostd does not share included.
-const freeSQL = `(case when ` + sharesSQL + ` then h.free_mem_bytes else ` + fleetFreeSQL + ` end)`
+func freeSQL(headroomParam string) string {
+	return `(case when ` + sharesSQL + ` then h.free_mem_bytes else ` + fleetFreeSQL(headroomParam) + ` end)`
+}
 
 // memSQL is the memory condition for hosts h, with $3 the class memory:
 // an owned host that shares takes a machine while it reports
 // OwnedStartFreeBytes free and no class is asked of it (I-1630); any other
 // host, an owned one whose hostd does not share included, takes the
 // class's memory under its reserve, as it always has.
-var memSQL = `(case when ` + sharesSQL + `
+func memSQL(headroomParam string) string {
+	return `(case when ` + sharesSQL + `
 		        then h.free_mem_bytes >= ` + strconv.FormatInt(OwnedStartFreeBytes, 10) + `
-		        else ` + fleetFreeSQL + ` >= ` + classAskSQL + ` end)`
+		        else ` + fleetFreeSQL(headroomParam) + ` >= ` + classAskSQL + ` end)`
+}
 
 // Target is who a placement is for (DECISIONS I-1366). A host a user
 // owns takes only that user's projects, and a user whose plan sells no
@@ -259,21 +288,39 @@ type Target struct {
 	// it; ownedSQL still holds, so a host of another account's is never
 	// chosen whatever this says. uuid.Nil is no pin.
 	Host uuid.UUID
+	// ThawHeadroomPct overrides DefaultThawHeadroomPct (0..100) for fleet
+	// hosts holding frozen guests (DECISIONS I-2582). Nil uses
+	// DefaultThawHeadroomPct.
+	ThawHeadroomPct *int
 }
 
 // pinSQL is the pin term for hosts h, with $12 the pinned host or null
 // (DECISIONS I-1584).
 const pinSQL = `($12::uuid is null or h.id = $12::uuid)`
 
-// args is the parameters every placement query reads, $1 to $12.
+// args is the parameters every placement query reads, $1 to $13.
 func (t Target) args(now time.Time, class string, holdBytes, volumeBytes int64) []any {
 	var pin *uuid.UUID
 	if t.Host != uuid.Nil {
 		h := t.Host
 		pin = &h
 	}
+	headroom := DefaultThawHeadroomPct
+	if t.ThawHeadroomPct != nil {
+		headroom = clampHeadroomPct(*t.ThawHeadroomPct)
+	}
 	a := []any{now.Add(-HeartbeatWindow), holdBytes, ClassRAM(class), volumeBytes, HostGuestSlots, ClassMilliVCPU(class), t.Account, t.Hosted, t.Fleet}
-	return append(append(a, t.runtimeArgs()...), pin)
+	return append(append(a, t.runtimeArgs()...), pin, headroom)
+}
+
+func clampHeadroomPct(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }
 
 // runtimeSQL is the runtime term for hosts h, with $10 the project's
@@ -440,7 +487,7 @@ func pickSQL(cpuRoom, owned string) string { return pickSQLWith(cpuRoom, owned, 
 func pickSQLWith(cpuRoom, owned, runtime string) string {
 	return `
 		select h.id, h.name,
-		       ` + freeSQL + ` as free
+		       ` + freeSQL("$13") + ` as free
 		  from hosts h
 		  left join host_reservations r on r.host_id = h.id
 		 where h.state = 'ready'
@@ -454,7 +501,7 @@ func pickSQLWith(cpuRoom, owned, runtime string) string {
 		   and ` + owned + `
 		   and ` + runtime + `
 		   and ` + pinSQL + `
-		   and ` + memSQL + `
+		   and ` + memSQL("$13") + `
 		 order by free desc, h.name
 		 limit 1`
 }
@@ -483,11 +530,12 @@ func Freeing(ctx context.Context, q interface {
 		  from hosts h
 		  left join host_reservations r on r.host_id = h.id
 		  join lateral (
-		        select coalesce(sum(case when p.state = 'stopping' then `+classRAMSQL+` else 0 end), 0)::bigint as stopping,
-		               coalesce(sum(`+classRAMSQL+`), 0)::bigint as going,
+		        select coalesce(sum(case when p.state = 'stopping' then `+classRAMSQL+` + case when h.owner_account_id is null then 536870912 else 0 end else 0 end), 0)::bigint as stopping,
+		               coalesce(sum(`+classRAMSQL+` + case when h.owner_account_id is null then 536870912 else 0 end), 0)::bigint as going,
 		               coalesce(sum(case when p.state = 'stopping' then `+ClassMilliVCPUSQL("p.class")+` else 0 end), 0)::integer as stopping_vcpu_milli
 		          from projects p
-		         where p.host_id = h.id and p.state in ('stopping', 'destroying')) g on true
+		         where p.host_id = h.id and p.state in ('stopping', 'destroying')
+		           and not coalesce(p.resting_since is not null and p.resting_tier = 'frozen' and p.resting_tier_at >= p.resting_since, false)) g on true
 		 where h.state = 'ready'
 		   and not h.draining
 		   and not h.pool_unavailable
@@ -501,7 +549,7 @@ func Freeing(ctx context.Context, q interface {
 		   and `+runtimeSQL+`
 		   and `+pinSQL+`
 		   and (`+sharesSQL+`
-		        or least(h.free_mem_bytes + g.going, h.mem_bytes - `+hostReserveSQL+` - coalesce(r.reserved_bytes, 0) + g.stopping) >= `+classAskSQL+`))`,
+		        or least(h.free_mem_bytes - `+frozenHeadroomSQL("$13")+` + g.going, h.mem_bytes - `+hostReserveSQL+` - coalesce(r.reserved_bytes, 0) - `+fleetOverheadSQL+` - `+frozenHeadroomSQL("$13")+` + g.stopping) >= `+classAskSQL+`))`,
 		t.args(now, class, holdBytes, volumeBytes)...).Scan(&ok)
 	return ok, err
 }
@@ -542,7 +590,7 @@ func OwnedRooms(ctx context.Context, q interface {
 }, account uuid.UUID, holdBytes, volumeBytes int64) (map[uuid.UUID]Room, error) {
 	rows, err := q.Query(ctx, `
 		select h.id,
-		       greatest(`+freeSQL+`, 0),
+		       greatest(`+freeSQL("0")+`, 0),
 		       h.pool_free_bytes,
 		       case when h.pool_bytes > 0
 		            then h.pool_bytes / 100 * (100 - `+strconv.Itoa(PlacementPoolPct)+`) + $2

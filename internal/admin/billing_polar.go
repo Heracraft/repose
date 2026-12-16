@@ -96,6 +96,24 @@ func (e *Env) billingShow(ctx context.Context, args []string) error {
 	return err
 }
 
+// billingSyncPrices backfills subscriptions.price_cents and billing_interval
+// from Polar for live subscriptions created before migration 0088 (I-2358).
+func (e *Env) billingSyncPrices(ctx context.Context, args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("%w: billing sync-prices takes no arguments", ErrUsage)
+	}
+	p, _, err := e.polar()
+	if err != nil {
+		return err
+	}
+	updated, skipped, err := billing.SyncSubscriptionPrices(ctx, e.pool, p)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(e.Stdout, "synced %d subscription(s) from Polar (%d skipped)\n", updated, skipped)
+	return nil
+}
+
 // billingOverageNow sends this period's egress overage line for one
 // account now rather than within three hours of the period's end: the gate
 // proof of docs/ops/M4-GATE.md §4. A period already sent is not sent twice.

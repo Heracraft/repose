@@ -26,11 +26,13 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// meter, four products, the discount, the webhook endpoint.
-	if len(res.Created) != 7 || len(res.Found) != 0 {
+	// meter, four monthly products, three annual products, the webhook endpoint (no intro discount since I-2359).
+	if len(res.Created) != 9 || len(res.Found) != 0 {
 		t.Fatalf("first run: created %v found %v", res.Created, res.Found)
 	}
-	if res.ProductSolo == "" || res.ProductPlus == "" || res.ProductPro == "" || res.ProductOwn == "" || res.MeterOverage == "" || res.WebhookSecret != f.Secret() || res.Environment != "sandbox" || res.Organization != "repose-fake" {
+	if res.ProductSolo == "" || res.ProductPlus == "" || res.ProductPro == "" || res.ProductOwn == "" ||
+		res.ProductSoloAnnual == "" || res.ProductPlusAnnual == "" || res.ProductProAnnual == "" ||
+		res.DiscountIntro != "" || res.MeterOverage == "" || res.WebhookSecret != f.Secret() || res.Environment != "sandbox" || res.Organization != "repose-fake" {
 		t.Fatalf("result: %+v", res)
 	}
 	org := f.Bodies["PATCH /organizations/org_fake"]
@@ -59,13 +61,30 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 		t.Fatalf("meter body: %v", m)
 	}
 	products := f.Bodies["POST /products/"]
-	if len(products) != len(billing.Plans) {
-		t.Fatalf("%d products created for %d plans", len(products), len(billing.Plans))
+	// 4 monthly + 3 annual (Solo, Plus, Pro) = 7 products.
+	if len(products) != 7 {
+		t.Fatalf("%d products created, want 7", len(products))
+	}
+	type wantProd struct {
+		plan     billing.Plan
+		interval string
+		key      string
+		amount   int64
+	}
+	wantProds := []wantProd{
+		{billing.Solo, "month", "plan-solo-" + itoa(billing.Solo.PriceCents), billing.Solo.PriceCents},
+		{billing.Solo, "year", "plan-solo-annual-" + itoa(billing.Solo.AnnualPriceCents), billing.Solo.AnnualPriceCents},
+		{billing.Plus, "month", "plan-plus-" + itoa(billing.Plus.PriceCents), billing.Plus.PriceCents},
+		{billing.Plus, "year", "plan-plus-annual-" + itoa(billing.Plus.AnnualPriceCents), billing.Plus.AnnualPriceCents},
+		{billing.Pro, "month", "plan-pro-" + itoa(billing.Pro.PriceCents), billing.Pro.PriceCents},
+		{billing.Pro, "year", "plan-pro-annual-" + itoa(billing.Pro.AnnualPriceCents), billing.Pro.AnnualPriceCents},
+		{billing.Own, "month", "plan-own-" + itoa(billing.Own.PriceCents), billing.Own.PriceCents},
 	}
 	for i, pr := range products {
-		plan := billing.Plans[i]
-		if pr["recurring_interval"] != "month" || pr["metadata"].(map[string]any)["repose"] != "plan-"+plan.ID+"-"+itoa(plan.PriceCents) {
-			t.Fatalf("product body: %v", pr)
+		w := wantProds[i]
+		plan := w.plan
+		if pr["recurring_interval"] != w.interval || pr["metadata"].(map[string]any)["repose"] != w.key {
+			t.Fatalf("product %d body: %v (want interval %s key %s)", i, pr, w.interval, w.key)
 		}
 		// The hosted plans' seven-day trial; Own hardware has none since
 		// I-1814, and its product carries no trial field at all.
@@ -77,7 +96,7 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 		}
 		prices := pr["prices"].([]any)
 		fixed := prices[0].(map[string]any)
-		if fixed["amount_type"] != "fixed" || fixed["price_amount"] != float64(plan.PriceCents) || fixed["price_currency"] != "usd" || fixed["tax_behavior"] != "exclusive" {
+		if fixed["amount_type"] != "fixed" || fixed["price_amount"] != float64(w.amount) || fixed["price_currency"] != "usd" || fixed["tax_behavior"] != "exclusive" {
 			t.Fatalf("fixed price: %v", fixed)
 		}
 		// A plan that meters no egress has the fixed price alone: a
@@ -93,26 +112,30 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 			t.Fatalf("%s has %d prices; a metered plan has two", plan.ID, len(prices))
 		}
 		metered := prices[1].(map[string]any)
-		if metered["amount_type"] != "metered_unit" || metered["meter_id"] != res.MeterOverage || metered["unit_amount"] != "5" || metered["tax_behavior"] != "exclusive" {
+		if metered["amount_type"] != "metered_unit" || metered["meter_id"] != res.MeterOverage || metered["unit_amount"] != itoa(billing.OveragePerGBCents) || metered["tax_behavior"] != "exclusive" {
 			t.Fatalf("metered price: %v", metered)
 		}
 	}
-	// The founding discount: $10 off Solo for twelve months.
-	ds := f.Bodies["POST /discounts/"]
-	if len(ds) != 1 || res.DiscountIntro == "" {
-		t.Fatalf("discounts created: %v (%q)", ds, res.DiscountIntro)
-	}
-	d := ds[0]
-	if d["type"] != "fixed" || d["amount"] != float64(1000) || d["currency"] != "usd" || d["duration"] != "repeating" || d["duration_in_months"] != float64(12) ||
-		len(d["products"].([]any)) != 1 || d["products"].([]any)[0] != res.ProductSolo || d["metadata"].(map[string]any)["repose"] != "intro-solo-3900-12" || d["code"] != nil {
-		t.Fatalf("discount body: %v", d)
+	// No introductory discount is created since I-2359 dropped the founding offer.
+	if ds := f.Bodies["POST /discounts/"]; len(ds) != 0 {
+		t.Fatalf("discounts created unexpectedly: %v", ds)
 	}
 	we := f.Bodies["POST /webhooks/endpoints"][0]
 	if we["url"] != hook || we["format"] != "raw" || we["api_version"] != billing.APIVersion || len(we["events"].([]any)) != len(billing.WebhookEvents) {
 		t.Fatalf("webhook endpoint: %v", we)
 	}
 	block := res.EnvBlock()
-	for _, want := range []string{"POLAR_ENVIRONMENT=sandbox", "POLAR_PRODUCT_SOLO=" + res.ProductSolo, "POLAR_PRODUCT_PLUS=" + res.ProductPlus, "POLAR_PRODUCT_PRO=" + res.ProductPro, "POLAR_PRODUCT_OWN=" + res.ProductOwn, "POLAR_DISCOUNT_INTRO=" + res.DiscountIntro, "POLAR_WEBHOOK_SECRET=" + f.Secret()} {
+	for _, want := range []string{
+		"POLAR_ENVIRONMENT=sandbox",
+		"POLAR_PRODUCT_SOLO=" + res.ProductSolo,
+		"POLAR_PRODUCT_PLUS=" + res.ProductPlus,
+		"POLAR_PRODUCT_PRO=" + res.ProductPro,
+		"POLAR_PRODUCT_SOLO_ANNUAL=" + res.ProductSoloAnnual,
+		"POLAR_PRODUCT_PLUS_ANNUAL=" + res.ProductPlusAnnual,
+		"POLAR_PRODUCT_PRO_ANNUAL=" + res.ProductProAnnual,
+		"POLAR_PRODUCT_OWN=" + res.ProductOwn,
+		"POLAR_WEBHOOK_SECRET=" + f.Secret(),
+	} {
 		if !strings.Contains(block, want) {
 			t.Errorf("block lacks %q:\n%s", want, block)
 		}
@@ -129,22 +152,13 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again.Created) != 0 || len(again.Found) != 8 || again.DiscountIntro != res.DiscountIntro || again.ProductSolo != res.ProductSolo || again.ProductPlus != res.ProductPlus || again.ProductPro != res.ProductPro || again.ProductOwn != res.ProductOwn || again.WebhookSecret != f.Secret() {
+	if len(again.Created) != 0 || len(again.Found) != 10 || again.ProductSolo != res.ProductSolo || again.ProductSoloAnnual != res.ProductSoloAnnual || again.ProductPlus != res.ProductPlus || again.ProductPro != res.ProductPro || again.ProductOwn != res.ProductOwn || again.WebhookSecret != f.Secret() {
 		t.Fatalf("rerun: created %v found %v", again.Created, again.Found)
 	}
 	for _, r := range f.Requests[before:] {
 		if strings.HasPrefix(r, "POST ") || strings.HasPrefix(r, "PATCH ") {
 			t.Fatalf("rerun made %s", r)
 		}
-	}
-	// The discount reads as the founding price at Polar; an older name is
-	// corrected on a rerun without making a new discount.
-	if d := f.Bodies["POST /discounts/"][0]; d["name"] != "Solo founding price" {
-		t.Fatalf("discount name %v", d["name"])
-	}
-	f.discounts[res.DiscountIntro]["name"] = "Solo introductory price"
-	if renamed, err := billing.Bootstrap(ctx, p, billing.BootstrapOptions{WebhookURL: hook}); err != nil || len(renamed.Created) != 0 || f.discounts[res.DiscountIntro]["name"] != "Solo founding price" {
-		t.Fatalf("rename: %v %v %v", renamed, err, f.discounts[res.DiscountIntro]["name"])
 	}
 	// An endpoint missing an event is brought up to date.
 	f.endpoints[again.WebhookID]["events"] = []any{"order.paid"}
@@ -155,18 +169,22 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 		t.Fatalf("endpoint updated %d times", n)
 	}
 	// A product with another price is not reused: a changed price makes a
-	// new product, and the introductory discount follows it.
+	// new product, and the old one surfaces in POLAR_PRODUCT_LEGACY (I-2358).
+	oldSoloID := res.ProductSolo
 	for id, pr := range f.products {
-		if pr["metadata"].(map[string]any)["repose"] == "plan-solo-4900" {
-			pr["prices"].([]any)[0].(map[string]any)["price_amount"] = float64(1900)
+		if pr["metadata"].(map[string]any)["repose"] == "plan-solo-"+itoa(billing.Solo.PriceCents) {
+			pr["prices"].([]any)[0].(map[string]any)["price_amount"] = float64(4900)
 			delete(f.products, id)
-			pr["metadata"] = map[string]any{"repose": "plan-solo-1900"}
+			pr["metadata"] = map[string]any{"repose": "plan-solo-4900"}
 			f.products[id] = pr
 		}
 	}
 	third, err := billing.Bootstrap(ctx, p, billing.BootstrapOptions{})
-	if err != nil || len(third.Created) != 2 || third.ProductSolo == res.ProductSolo || third.DiscountIntro == res.DiscountIntro {
+	if err != nil || len(third.Created) != 1 || third.ProductSolo == oldSoloID {
 		t.Fatalf("changed price: created %v, %v", third.Created, err)
+	}
+	if third.LegacyProducts[oldSoloID] != "solo" || !strings.Contains(third.EnvBlock(), "POLAR_PRODUCT_LEGACY="+oldSoloID+"=solo") {
+		t.Fatalf("legacy product not surfaced: %+v\n%s", third.LegacyProducts, third.EnvBlock())
 	}
 	// Production is refused without --production, before any call.
 	prod := billing.NewPolar(billing.Config{AccessToken: "polar_oat_prod", Env: billing.EnvProduction, BaseURL: f.URL()}, quiet())

@@ -45,7 +45,7 @@
 	import ErrorView from '$lib/components/ErrorView.svelte';
 	import LoadState from '$lib/components/LoadState.svelte';
 	import RestoreNameForm from '$lib/components/RestoreNameForm.svelte';
-	import { frozenSince } from '$lib/frozen';
+	import { frozenSince, restTier } from '$lib/frozen';
 	import { notAnsweringText } from '$lib/answering';
 	import { notFound } from '$lib/notFound.svelte';
 	import { ProjectState, provideProject } from './context.svelte';
@@ -358,6 +358,16 @@
 				{ctx.opBusy === 'start' || ctx.opBusy === 'stop' ? 'Restarting…' : 'Restart'}
 			</button>
 		{:else if project?.state === 'running'}
+			{#if restTier(project) === 'frozen'}
+				<button
+					type="button"
+					class="{headClass} hk-btn-sm"
+					aria-disabled={ctx.opBusy ? 'true' : undefined}
+					onclick={() => void ctx.wake()}
+				>
+					{ctx.opBusy === 'wake' || ctx.opBusy === 'swap' ? 'Thawing…' : 'Wake'}
+				</button>
+			{/if}
 			<button
 				type="button"
 				class="hk-btn-secondary hk-btn-sm"
@@ -423,8 +433,19 @@
 								: 'A plan is needed before a machine can start.'}
 							<a href={resolve('/billing')}>{refusalLink(ctx.refusal?.reason)}</a>
 						</p>
-						{#if ctx.refusal && ctx.refusal.projects.length > 0}
+						{#if ctx.refusal && (ctx.refusal.swapOptions.length > 0 || ctx.refusal.projects.length > 0)}
 							<div class="refusal-stops">
+								{#each ctx.refusal.swapOptions as opt (opt.key)}
+									<button
+										type="button"
+										class="hk-btn hk-btn-sm"
+										aria-disabled={ctx.opBusy ? 'true' : undefined}
+										onclick={() => void ctx.swapFreezeAndOpen(opt)}
+										>{ctx.opBusy === 'swap' && ctx.opBusyKey === opt.key
+											? `Freezing ${opt.slugs.join(', ')}…`
+											: opt.label}</button
+									>
+								{/each}
 								{#each ctx.refusal.projects as named (named.id)}
 									<button
 										type="button"

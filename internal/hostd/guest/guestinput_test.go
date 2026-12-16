@@ -3,6 +3,10 @@ package guest
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +17,9 @@ import (
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/guestd/relay"
+	"github.com/heracraft/repose/internal/guestd/sample"
+	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
 // waitEvents polls the recorder until want events pass or the deadline.
@@ -534,3 +541,133 @@ func TestATriggerRunsDuplicateLinkIsARunIDOrNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestCleanSignalsWorkspaceMultithreadAnd32Cap verifies DECISIONS I-2584
+// directly against hostd's cleanSignals() / cleanAgentID / capAgentProcs=32:
+//  1. 4 working Workspace agy threads + 2 subagent completed hooks on shared
+//     agy daemon PID -> cleanSignals preserves all 4 working with valid
+//     ^a[0-9a-f]{16}$ IDs and zero thread title/ID leaks.
+//  2. 40 idle Workspace threads + 2 working Workspace threads -> working
+//     threads sort first and survive capAgentProcs=32 truncation.
+//  3. SIGKILL / dead wsPID -> cleanSignals immediately sees 0 Workspace peers.
+func TestCleanSignalsWorkspaceMultithreadAnd32Cap(t *testing.T) {
+	root := t.TempDir()
+	paths := sysdep.Paths{Root: root}
+	writeProc := func(pid, ppid int, comm, start string) {
+		t.Helper()
+		dir := paths.ProcPID(fmt.Sprint(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%d (%s) S %d 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %s 0 0\n", pid, comm, ppid, start)
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProc(400, 1, "repose-workspace", "1000")
+	writeProc(500, 400, "agy", "1100")
+
+	now := time.Unix(1764500000, 0)
+	nop := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	w := sample.NewWatcher(paths, &sysdep.FakeRunner{}, &sysdep.FakeDocker{Up: true}, fixedSlug("demo"), nopEmitter{}, nop, func() time.Time { return now })
+	rl := relay.New(relay.Config{
+		Source:                w,
+		ProcRoot:              paths.Proc(),
+		Now:                   func() time.Time { return now },
+		Log:                   nop,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 400 },
+	})
+	w.SetWorkspaceSource(rl.WorkspaceSignals)
+
+	// 1. 4 working Workspace agy threads + 2 subagent completed hooks on shared agy daemon PID 500.
+	if err := rl.SyncWorkspace(400, relay.WorkspaceSyncRequest{
+		DaemonPIDs: []relay.WorkspaceDaemonPID{{PID: 500, Agent: "agy"}},
+		Peers: []relay.WorkspacePeer{
+			{ID: "ws-1", ThreadID: "secret-thr-1", Name: "secret-1", Title: "Secret Title 1", Agent: "agy", State: sample.StateWorking},
+			{ID: "ws-2", ThreadID: "secret-thr-2", Name: "secret-2", Title: "Secret Title 2", Agent: "agy", State: sample.StateWorking},
+			{ID: "ws-3", ThreadID: "secret-thr-3", Name: "secret-3", Title: "Secret Title 3", Agent: "agy", State: sample.StateWorking},
+			{ID: "ws-4", ThreadID: "secret-thr-4", Name: "secret-4", Title: "Secret Title 4", Agent: "agy", State: sample.StateWorking},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+	// Even if raw daemon hooks had entered w.agents, Signals() deduplicates them
+	// immediately and Refresh() prunes them from w.agents.
+	w.RecordAgentHook(sample.AgentHook{Agent: "agy", Kind: sample.KindCompleted, Proc: "500:1100", SessionID: "sub-a"}, now)
+	w.RecordAgentHook(sample.AgentHook{Agent: "agy", Kind: sample.KindCompleted, Proc: "500:1100", SessionID: "sub-b"}, now)
+
+	sig, _ := w.Signals()
+	cleaned := cleanSignals(sig, now)
+	if len(cleaned.GetAgents()) != 4 {
+		t.Fatalf("case 1: cleaned agents = %d (%+v), want 4 working", len(cleaned.GetAgents()), cleaned.GetAgents())
+	}
+	w.Refresh(context.Background())
+	for _, a := range cleaned.GetAgents() {
+		if a.GetAgent() != "agy" || a.GetState() != "working" || a.GetTmuxWindow() != "" || a.GetTerminal() != "" {
+			t.Fatalf("case 1: unexpected agent = %+v", a)
+		}
+		if !opaqueAgentID.MatchString(a.GetAgentId()) {
+			t.Fatalf("case 1: agent_id %q failed cleanAgentID regex", a.GetAgentId())
+		}
+		if strings.Contains(a.GetAgentId(), "secret") || strings.Contains(a.GetTmuxWindow(), "secret") {
+			t.Fatalf("case 1: leaked secret thread metadata in %+v", a)
+		}
+	}
+
+	// 2. 40 idle Workspace threads + 2 working Workspace threads -> both working survive capAgentProcs=32.
+	peers := make([]relay.WorkspacePeer, 0, 42)
+	for i := 0; i < 40; i++ {
+		peers = append(peers, relay.WorkspacePeer{
+			ID: fmt.Sprintf("ws-i-%02d", i), ThreadID: fmt.Sprintf("thr-i-%02d", i),
+			Name: fmt.Sprintf("idle-%02d", i), Agent: "agy", State: sample.StateIdle,
+		})
+	}
+	peers = append(peers,
+		relay.WorkspacePeer{ID: "ws-w-1", ThreadID: "thr-w-1", Name: "work-1", Agent: "agy", State: sample.StateWorking},
+		relay.WorkspacePeer{ID: "ws-w-2", ThreadID: "thr-w-2", Name: "work-2", Agent: "claude", State: sample.StateWorking},
+	)
+	if err := rl.SyncWorkspace(400, relay.WorkspaceSyncRequest{
+		DaemonPIDs: []relay.WorkspaceDaemonPID{{PID: 500, Agent: "agy"}},
+		Peers:      peers,
+	}); err != nil {
+		t.Fatalf("SyncWorkspace 42: %v", err)
+	}
+	sig, _ = w.Signals()
+	cleaned = cleanSignals(sig, now)
+	if len(cleaned.GetAgents()) != capAgentProcs {
+		t.Fatalf("case 2: cleaned len = %d, want %d", len(cleaned.GetAgents()), capAgentProcs)
+	}
+	workingAfterCap := 0
+	for i, a := range cleaned.GetAgents() {
+		if !opaqueAgentID.MatchString(a.GetAgentId()) {
+			t.Fatalf("case 2: agent[%d] invalid id %q", i, a.GetAgentId())
+		}
+		if a.GetState() == "working" {
+			workingAfterCap++
+		}
+	}
+	if workingAfterCap != 2 || cleaned.GetAgents()[0].GetState() != "working" || cleaned.GetAgents()[1].GetState() != "working" {
+		t.Fatalf("case 2: workingAfterCap = %d, first two = %s,%s; want 2 working at front",
+			workingAfterCap, cleaned.GetAgents()[0].GetState(), cleaned.GetAgents()[1].GetState())
+	}
+
+	// 3. SIGKILL repose-workspace (remove /proc/400) -> immediately reaps stale Workspace peers.
+	if err := os.RemoveAll(paths.ProcPID("400")); err != nil {
+		t.Fatal(err)
+	}
+	sig, _ = w.Signals()
+	cleaned = cleanSignals(sig, now)
+	if len(cleaned.GetAgents()) != 0 {
+		t.Fatalf("case 3: stale Workspace peers survived SIGKILL: %+v", cleaned.GetAgents())
+	}
+}
+
+type nopEmitter struct{}
+
+func (nopEmitter) AgentState(string, string, string)         {}
+func (nopEmitter) AgentEvent(string, string, string, string) {}
+func (nopEmitter) Warn(string, string)                       {}
+
+type fixedSlug string
+
+func (s fixedSlug) Slug() string { return string(s) }

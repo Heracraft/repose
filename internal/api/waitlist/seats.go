@@ -15,14 +15,41 @@ type Place struct {
 	HoldUntil *time.Time
 }
 
+// DefaultTrialSeatPct is the default share of fleet seats that unpaid cardless
+// cloud trials may occupy at once (DECISIONS I-2362).
+const DefaultTrialSeatPct = 20
+
+// TrialSeatBudget returns the maximum number of fleet seats unpaid cardless
+// cloud trials may occupy simultaneously, ensuring paying subscribers are never
+// starved when total >= 1 (DECISIONS I-2362).
+func TrialSeatBudget(total, pct int) int {
+	if pct <= 0 || total <= 1 {
+		return 0
+	}
+	if pct >= 100 {
+		return total
+	}
+	b := (total * pct) / 100
+	if b < 1 {
+		b = 1
+	}
+	if b >= total {
+		b = total - 1
+	}
+	return b
+}
+
 // Count is the fleet's seats: Total from the ready, undrained hosts or
-// SEATS_TOTAL, Held by live subscriptions and unexpired invitations, Free
-// their difference (never negative), Waiting the users on the list.
+// SEATS_TOTAL, Held by live subscriptions, active passes, and unexpired
+// invitations, Free their difference (never negative), Waiting the users on
+// the list, plus TrialHeld and TrialTotal for the unpaid cloud trial budget.
 type Count struct {
-	Total   int
-	Held    int
-	Free    int
-	Waiting int
+	Total      int
+	Held       int
+	Free       int
+	Waiting    int
+	TrialHeld  int
+	TrialTotal int
 }
 
 // Seats is what checkout asks before it creates a Polar checkout, and

@@ -240,11 +240,20 @@ type freezer interface {
 	SaveRests(ctx context.Context) int
 }
 
+// orphanRestSweeper is implemented by guest.Manager to reap orphan
+// frz-rst-* volumes on long-running hosts without waiting for a restart
+// (DECISIONS I-2582).
+type orphanRestSweeper interface {
+	SweepOrphanRestSaves(ctx context.Context) int
+}
+
 // freezeLoop freezes, every 30 s, the guests that have rested by pause
-// past the freeze line (DECISIONS I-1818).
+// past the freeze line (DECISIONS I-1818), and sweeps orphan frz-rst-*
+// volumes once an hour (DECISIONS I-2582).
 func freezeLoop(ctx context.Context, m freezer, log *slog.Logger) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
+	lastSweep := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -253,6 +262,12 @@ func freezeLoop(ctx context.Context, m freezer, log *slog.Logger) {
 		}
 		if n := m.SaveRests(ctx); n > 0 {
 			log.Info("resting machines frozen", "event", "guest_resting", "guests", n)
+		}
+		if sw, ok := m.(orphanRestSweeper); ok && time.Since(lastSweep) >= time.Hour {
+			lastSweep = time.Now()
+			if n := sw.SweepOrphanRestSaves(ctx); n > 0 {
+				log.Info("orphan rest save volumes swept", "event", "guest_resting", "volumes", n)
+			}
 		}
 	}
 }

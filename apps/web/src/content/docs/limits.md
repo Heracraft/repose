@@ -9,17 +9,18 @@ order: 31
 
 | Plan | Running at once | Disk   | Egress a month |
 | ---- | --------------- | ------ | -------------- |
-| Solo | 8 GB            | 100 GB | 250 GB         |
-| Plus | 16 GB           | 250 GB | 500 GB         |
-| Pro  | 32 GB           | 500 GB | 1000 GB        |
+| Solo | 8 GB            | 100 GB | 1 TB           |
+| Plus | 16 GB           | 250 GB | 2 TB           |
+| Pro  | 32 GB           | 500 GB | 4 TB           |
 
-- A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start past the total is refused, and `repose run` offers to stop a machine. Waking a frozen machine past it is refused too.
+- A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start or wake past the total is refused, and `repose run`, `repose start`, the dashboard, and Workspace offer to freeze a running machine and open the target (or stop one when freezing is unavailable).
 - Disk counts every project, running or stopped. Past it, you can't add a project or grow a disk, and your machines keep running.
 - Machines on [hardware you own](/docs/billing#your-own-hardware) are limited by that host, not by the plan.
+- Unpaid [cardless Solo trials](/docs/billing#cardless-solo-trial) use 8 GB running memory, 50 GB disk, and a 25 GB hard egress cap. Free trials share up to 20% of fleet seats so paying subscribers keep capacity.
 
 ## Egress
 
-Data your machines on repose's servers send to the internet counts against the month's allowance. At four times the allowance those machines stop, and they can't start again until the period ends or you upgrade.
+Data your machines on repose's servers send to the internet counts against the month's allowance. At four times the allowance those machines stop, and they can't start again until the month resets or you upgrade. Unpaid cardless trials stop at 25 GB with no overage charge.
 
 ## Projects
 
@@ -96,4 +97,6 @@ A machine is for development work. Don't use one to:
 
 The [terms](/terms) have the full list.
 
-A machine running a known miner is stopped, with a snapshot first. The third stop in 24 hours puts the project on hold until we review it. Anything else is decided by a person.
+A machine running a known miner is stopped, with a snapshot first. The third stop in 24 hours puts the project on hold until we review it.
+
+On unpaid cardless trials, a machine that holds above 90% CPU for 30 minutes with no SSH or Workspace session is frozen, and the third incident in 24 hours stops and holds it. Anything else is decided by a person.

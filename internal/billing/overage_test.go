@@ -24,10 +24,10 @@ func TestOverageChargeOnce(t *testing.T) {
 	o := billing.NewOverage(pool, p, cfg, stop, nop(), quiet())
 	ctx := context.Background()
 
-	// Solo, 300 GB this period (50 over), the period ends in two hours.
+	// Solo, 1050 GB this period (50 over), the period ends in two hours.
 	a := seedAccount(t, pool, "solo", "active", "large", "stopped")
 	for h := 0; h < 30; h++ {
-		usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Duration(h)*time.Hour), "large", 3600, 10<<30, a.Period)
+		usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Duration(h)*time.Hour), "large", 3600, 35<<30, a.Period)
 	}
 	o.Now = at(a.Period.End.Add(-2 * time.Hour))
 	charges, stopped, err := o.Run(ctx)
@@ -35,7 +35,7 @@ func TestOverageChargeOnce(t *testing.T) {
 		t.Fatalf("run: %v %v", err, stopped)
 	}
 	ref := billing.OverageExternalID(a.SubID, a.Period.Start)
-	if len(charges) != 1 || !charges[0].Sent || charges[0].Cents != 250 || charges[0].EgressGB != 50 || charges[0].Ref != ref {
+	if len(charges) != 1 || !charges[0].Sent || charges[0].Cents != 100 || charges[0].EgressGB != 50 || charges[0].Ref != ref {
 		t.Fatalf("charges: %+v", charges)
 	}
 	ev := f.Events()[ref]
@@ -44,7 +44,7 @@ func TestOverageChargeOnce(t *testing.T) {
 		t.Fatalf("event: %v", ev)
 	}
 	var n int
-	if err := pool.QueryRow(ctx, "select count(*) from overage_charges where subscription_id = $1 and cents = 250 and sent_ref = $2", a.SubID, ref).Scan(&n); err != nil || n != 1 {
+	if err := pool.QueryRow(ctx, "select count(*) from overage_charges where subscription_id = $1 and cents = 100 and sent_ref = $2", a.SubID, ref).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("overage_charges rows: %d %v", n, err)
 	}
 	sub, _ := billing.GetSubscription(ctx, pool, a.SubID)
@@ -80,7 +80,7 @@ func TestOverageChargeOnce(t *testing.T) {
 
 	// Not yet within the window: nothing.
 	c2 := seedAccount(t, pool, "solo", "active", "large", "stopped")
-	usageHour(t, pool, c2.ProjectID, c2.Period.Start, "large", 3600, 400<<30, c2.Period)
+	usageHour(t, pool, c2.ProjectID, c2.Period.Start, "large", 3600, 1150<<30, c2.Period)
 	o.Now = at(c2.Period.End.Add(-5 * time.Hour))
 	if charges, _, err = o.Run(ctx); err != nil || len(charges) != 0 {
 		t.Fatalf("outside the window: %+v %v", charges, err)
@@ -107,7 +107,7 @@ func TestOverageChargeOnce(t *testing.T) {
 	usageHour(t, pool, c2.ProjectID, c2.Period.Start.Add(time.Hour), "large", 3600, 10<<30, c2.Period)
 	charges, _, err = o.Run(ctx)
 	ref2 := billing.OverageExternalID(c2.SubID, c2.Period.Start)
-	if err != nil || len(charges) != 1 || !charges[0].Sent || charges[0].EgressGB != 160 || charges[0].Cents != 800 || charges[0].Ref != ref2 {
+	if err != nil || len(charges) != 1 || !charges[0].Sent || charges[0].EgressGB != 160 || charges[0].Cents != 320 || charges[0].Ref != ref2 {
 		t.Fatalf("the resend: %+v %v", charges, err)
 	}
 	if md := f.Events()[ref2]["metadata"].(map[string]any); md["gb"] != float64(160) {
@@ -121,7 +121,7 @@ func TestOverageChargeOnce(t *testing.T) {
 	// Every send failed until the renewal: the line of the old period is
 	// sent as recorded once Polar answers, under its own external id.
 	e := seedAccount(t, pool, "solo", "active", "large", "stopped")
-	usageHour(t, pool, e.ProjectID, e.Period.Start, "large", 3600, 270<<30, e.Period)
+	usageHour(t, pool, e.ProjectID, e.Period.Start, "large", 3600, 1020<<30, e.Period)
 	o.Now = at(e.Period.End.Add(-time.Hour))
 	f.Fail["POST /events/ingest"] = 3
 	if charges, _, err = o.Run(ctx); err != nil || len(charges) != 0 {
@@ -134,7 +134,7 @@ func TestOverageChargeOnce(t *testing.T) {
 	o.Now = at(e.Period.End.Add(time.Hour))
 	charges, _, err = o.Run(ctx)
 	ref3 := billing.OverageExternalID(e.SubID, e.Period.Start)
-	if err != nil || len(charges) != 1 || !charges[0].Sent || charges[0].Ref != ref3 || charges[0].Cents != 100 {
+	if err != nil || len(charges) != 1 || !charges[0].Sent || charges[0].Ref != ref3 || charges[0].Cents != 40 {
 		t.Fatalf("late resend: %+v %v", charges, err)
 	}
 	if md := f.Events()[ref3]["metadata"].(map[string]any); md["gb"] != float64(20) {
@@ -159,7 +159,7 @@ func TestEgressHardStop(t *testing.T) {
 	other := addProject(t, pool, a, "sleeping", "small", "stopped", 20<<30)
 	o.Now = at(a.Period.Start.Add(10 * 24 * time.Hour))
 
-	usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Hour), "large", 3600, 999<<30, a.Period)
+	usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Hour), "large", 3600, 3999<<30, a.Period)
 	_, stopped, err := o.Run(ctx)
 	if err != nil || len(stopped) != 0 || len(stop.calls) != 0 {
 		t.Fatalf("under the ceiling: %v %v", stopped, err)
@@ -175,7 +175,7 @@ func TestEgressHardStop(t *testing.T) {
 	if k := eventKinds(t, pool, a); len(k) != 1 || k[0] != "egress_stopped" {
 		t.Fatalf("events %v", k)
 	}
-	if p := accountEmail(t, pool, a, "egress_stopped", "Solo", "1000 GB", "250 GB", "1 November 2026 at 00:00 UTC"); p["plan"] != "solo" || p["limit_gb"] != float64(250) || p["egress_gb"] != float64(1000) {
+	if p := accountEmail(t, pool, a, "egress_stopped", "Solo", "4000 GB", "1000 GB", "1 November 2026 at 00:00 UTC"); p["plan"] != "solo" || p["limit_gb"] != float64(1000) || p["egress_gb"] != float64(4000) {
 		t.Fatalf("payload %v", p)
 	}
 	if outboxEmails(t, pool, a) != 1 {
@@ -196,7 +196,7 @@ func TestEgressHardStop(t *testing.T) {
 	}
 	// BILLING_ENFORCE=false: the ceiling is logged, nothing stops.
 	b := seedAccount(t, pool, "plus", "active", "large", "running")
-	usageHour(t, pool, b.ProjectID, b.Period.Start.Add(time.Hour), "large", 3600, 2000<<30, b.Period)
+	usageHour(t, pool, b.ProjectID, b.Period.Start.Add(time.Hour), "large", 3600, 8000<<30, b.Period)
 	o.Enforce = false
 	_, stopped, err = o.Run(ctx)
 	if err != nil || len(stopped) != 0 || len(stop.calls) != 1 || len(eventKinds(t, pool, b)) != 0 {
@@ -263,7 +263,7 @@ func TestEgressHardStopLeavesOwnHosts(t *testing.T) {
 	making := projectOn(t, pool, a, "making", "creating", nil)
 	o.Now = at(a.Period.Start.Add(10 * 24 * time.Hour))
 	g.Now = o.Now
-	usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Hour), "large", 3600, 1000<<30, a.Period)
+	usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Hour), "large", 3600, 4000<<30, a.Period)
 
 	_, stopped, err := o.Run(ctx)
 	if err != nil || len(stopped) != 1 || stopped[0] != a.UserID {
@@ -305,7 +305,7 @@ func TestEgressHardStopLeavesOwnHosts(t *testing.T) {
 	// A billing-exempt account is never refused by the gate, so nothing
 	// of it is stopped either.
 	x := seedAccount(t, pool, "solo", "exempt", "large", "running")
-	usageHour(t, pool, x.ProjectID, x.Period.Start.Add(time.Hour), "large", 3600, 1000<<30, x.Period)
+	usageHour(t, pool, x.ProjectID, x.Period.Start.Add(time.Hour), "large", 3600, 4000<<30, x.Period)
 	if err := g.Check(ctx, user(t, pool, x), billing.Request{Class: "large", Project: x.ProjectID}); err != nil {
 		t.Fatalf("exempt start: %v", err)
 	}

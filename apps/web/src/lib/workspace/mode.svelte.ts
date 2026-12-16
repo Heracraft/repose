@@ -1,6 +1,7 @@
 import { env } from '$env/dynamic/public';
 import { SvelteMap } from 'svelte/reactivity';
 import type { Project } from '$lib/api/types';
+import { workspaceHost } from './host';
 
 export type WorkspaceMode = 'local' | 'hosted';
 export type WorkspaceModeState = WorkspaceMode | 'detecting';
@@ -63,6 +64,8 @@ export async function resolveWorkspaceMode(
 }
 
 function initialMode(): WorkspaceModeState {
+	const hostMode = workspaceHost.transport?.initialMode?.();
+	if (hostMode === 'local' || hostMode === 'hosted') return hostMode;
 	if (env.PUBLIC_WORKSPACE_MODE === 'local') return 'local';
 	if (env.PUBLIC_WORKSPACE_MODE === 'hosted') return 'hosted';
 	if (env.PUBLIC_API_URL && typeof window !== 'undefined' && !isLocalOrigin()) {
@@ -95,6 +98,11 @@ class WorkspaceModeStore {
 	}
 
 	async detect(fetchFn?: typeof fetch): Promise<WorkspaceMode> {
+		const hostMode = workspaceHost.transport?.initialMode?.();
+		if (hostMode === 'local' || hostMode === 'hosted') {
+			this.#mode = hostMode;
+			return hostMode;
+		}
 		if (this.#mode === 'local' || this.#mode === 'hosted') {
 			return this.#mode;
 		}

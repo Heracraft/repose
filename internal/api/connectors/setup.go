@@ -23,6 +23,18 @@ type Setup struct {
 	// provider's CLI (az, gcloud; slice D), titled CommandsTitle.
 	Commands      string `json:"commands,omitempty"`
 	CommandsTitle string `json:"commands_title,omitempty"`
+	// Azure UAMI onboarding fields (DECISIONS I-2357): DeployURL and DeployRGURL
+	// open Azure Portal directly on a connector-specific ARM template and wizard;
+	// TemplateRG holds the resource-group-scoped ARM JSON; CloudShellURL and
+	// CloudShellScript run in browser Cloud Shell with a single-use CallbackURL
+	// while the connector is in setup state; CLICommand runs locally with `az`.
+	DeployURL        string `json:"deploy_url,omitempty"`
+	DeployRGURL      string `json:"deploy_rg_url,omitempty"`
+	TemplateRG       string `json:"template_rg,omitempty"`
+	CloudShellURL    string `json:"cloud_shell_url,omitempty"`
+	CloudShellScript string `json:"cloud_shell_script,omitempty"`
+	CallbackURL      string `json:"callback_url,omitempty"`
+	CLICommand       string `json:"cli_command,omitempty"`
 }
 
 // SetupScope is one scope's subject, the role AWS's template names, and
@@ -72,7 +84,7 @@ func (s *Service) SetupFor(ctx context.Context, userID uuid.UUID, name string) (
 	}
 	switch r.Kind {
 	case cn.KindAzure:
-		azureSetup(r, out)
+		s.azureSetup(ctx, r, out)
 	case cn.KindGCP:
 		gcpSetup(r, out)
 	}

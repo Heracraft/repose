@@ -109,9 +109,36 @@ func (f *fakePolar) Sub(id string) map[string]any {
 func (f *fakePolar) AddSubscription(id, customerID, productID, status string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	interval := "month"
+	end := "2026-11-01T00:00:00Z"
+	if strings.Contains(productID, "_annual_") {
+		interval = "year"
+		end = "2027-10-01T00:00:00Z"
+	}
 	f.subs[id] = map[string]any{"id": id, "status": status, "customer_id": customerID, "product_id": productID, "currency": "usd",
-		"current_period_start": "2026-10-01T00:00:00Z", "current_period_end": "2026-11-01T00:00:00Z", "cancel_at_period_end": false,
+		"amount": fakePolarAmount(productID), "recurring_interval": interval,
+		"current_period_start": "2026-10-01T00:00:00Z", "current_period_end": end, "cancel_at_period_end": false,
 		"ends_at": nil, "pending_update": nil, "metadata": map[string]any{}}
+}
+
+func fakePolarAmount(productID string) int64 {
+	switch productID {
+	case "prod_solo_test":
+		return 2900
+	case "prod_plus_test":
+		return 5500
+	case "prod_pro_test":
+		return 10900
+	case "prod_solo_annual_test":
+		return 27600
+	case "prod_plus_annual_test":
+		return 52800
+	case "prod_pro_annual_test":
+		return 104400
+	case "prod_own_test":
+		return 1000
+	}
+	return 0
 }
 
 // AddCustomer makes a customer known by external id, as a completed
@@ -229,8 +256,25 @@ func (f *fakePolar) handle(w http.ResponseWriter, r *http.Request) {
 				if body["proration_behavior"] == "next_period" {
 					s["pending_update"] = map[string]any{"product_id": pid, "applies_at": s["current_period_end"]}
 				} else {
+					oldInterval, _ := s["recurring_interval"].(string)
+					newInterval := "month"
+					if strings.Contains(pid, "_annual_") {
+						newInterval = "year"
+					}
 					s["product_id"] = pid
 					s["pending_update"] = nil
+					if amt := fakePolarAmount(pid); amt > 0 {
+						s["amount"] = amt
+					}
+					s["recurring_interval"] = newInterval
+					if oldInterval != newInterval {
+						start, _ := time.Parse(time.RFC3339, s["current_period_start"].(string))
+						if newInterval == "year" {
+							s["current_period_end"] = start.AddDate(1, 0, 0).Format(time.RFC3339)
+						} else {
+							s["current_period_end"] = start.AddDate(0, 1, 0).Format(time.RFC3339)
+						}
+					}
 				}
 			}
 			if d, present := body["discount_id"]; present && d == nil {

@@ -24,7 +24,7 @@ func federatedRefusal(kind cn.Kind) string {
 }
 
 // federatedSetup is GET /v1/me/connectors/{name}/setup for Azure and GCP.
-func federatedSetup(c *FakeConnector, d *cn.Definition) map[string]any {
+func (f *Fake) federatedSetup(r *http.Request, c *FakeConnector, d *cn.Definition) map[string]any {
 	const iss = "https://id.repose.run"
 	var facts map[string]cn.ScopeFacts
 	out := map[string]any{"issuer": iss, "audience": c.Inputs["audience"]}
@@ -32,7 +32,30 @@ func federatedSetup(c *FakeConnector, d *cn.Definition) map[string]any {
 	case cn.KindAzure:
 		var cmds string
 		facts, cmds = cn.AzureSetup(iss, c.ID, c.Name, c.Inputs)
+		aud := c.Inputs["audience"]
+		if aud == "" {
+			aud = cn.AzureAudience
+		}
+		base := fakePublicBase(r)
+		tmplTok := "azt-" + f.nextUUID()
+		f.cstate().setupTokens[tmplTok] = &fakeSetupToken{connectorID: c.ID, purpose: "azure_template"}
+		subTmplURL := base + "/v1/public/azure-template/" + tmplTok
+		subUIURL := subTmplURL + "/ui"
+		cbURL := ""
+		if c.StatusReason == "setup" {
+			cbTok := "azc-" + f.nextUUID()
+			f.cstate().setupTokens[cbTok] = &fakeSetupToken{connectorID: c.ID, purpose: "azure_callback"}
+			cbURL = base + "/v1/public/azure-setup/" + cbTok
+			out["callback_url"] = cbURL
+		}
 		out["commands"], out["commands_title"], out["console_url"] = cmds, "Azure CLI", cn.AzureConsoleURL
+		out["template"] = cn.AzureARMTemplate(iss, aud, c.ID, c.Name, "subscription", true)
+		out["template_rg"] = cn.AzureARMTemplate(iss, aud, c.ID, c.Name, "rg", true)
+		out["deploy_url"] = cn.AzurePortalDeployURL(subTmplURL, subUIURL)
+		out["deploy_rg_url"] = cn.AzurePortalDeployURL(subTmplURL+"?scope=rg", subUIURL+"?scope=rg")
+		out["cloud_shell_url"] = cn.AzureCloudShellURL
+		out["cloud_shell_script"] = cn.AzureCloudShellScript(iss, aud, c.ID, c.Name, cbURL, true, "")
+		out["cli_command"] = "repose connectors setup " + c.Name
 	case cn.KindGCP:
 		var cmds, console string
 		facts, cmds, console, _ = cn.GCPSetup(iss, c.ID, c.Inputs)
@@ -55,6 +78,121 @@ func federatedSetup(c *FakeConnector, d *cn.Definition) map[string]any {
 	}
 	out["scopes"] = scopes
 	return out
+}
+
+func fakePublicBase(r *http.Request) string {
+	if r == nil || r.Host == "" {
+		return "https://api.repose.run"
+	}
+	scheme := "http"
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func (f *Fake) connectorByID(id string) *FakeConnector {
+	for _, list := range f.cstate().byUser {
+		for _, c := range list {
+			if c.ID == id {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+func (f *Fake) publicAzureTemplate(w http.ResponseWriter, r *http.Request) *apiError {
+	return f.serveFakeAzureTemplate(w, r, false)
+}
+
+func (f *Fake) publicAzureTemplateUI(w http.ResponseWriter, r *http.Request) *apiError {
+	return f.serveFakeAzureTemplate(w, r, true)
+}
+
+func (f *Fake) serveFakeAzureTemplate(w http.ResponseWriter, r *http.Request, ui bool) *apiError {
+	tok := f.cstate().setupTokens[r.PathValue("token")]
+	if tok == nil || tok.purpose != "azure_template" {
+		return errf("not_found", "Setup link not found or expired.")
+	}
+	c := f.connectorByID(tok.connectorID)
+	if c == nil || c.Kind != string(cn.KindAzure) {
+		return errf("not_found", "Setup link not found or expired.")
+	}
+	scope := r.URL.Query().Get("scope")
+	if scope != "rg" {
+		scope = "subscription"
+	}
+	var body string
+	if ui {
+		body = cn.AzureCreateUIDefinition(scope, c.Name, true)
+	} else {
+		aud := c.Inputs["audience"]
+		if aud == "" {
+			aud = cn.AzureAudience
+		}
+		body = cn.AzureARMTemplate("https://id.repose.run", aud, c.ID, c.Name, scope, true)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(body))
+	return nil
+}
+
+func (f *Fake) publicAzureCallback(w http.ResponseWriter, r *http.Request) *apiError {
+	tok := f.cstate().setupTokens[r.PathValue("token")]
+	if tok == nil || tok.purpose != "azure_callback" || tok.used {
+		return errf("not_found", "Setup token not found, expired, or already used.")
+	}
+	c := f.connectorByID(tok.connectorID)
+	if c == nil || c.Kind != string(cn.KindAzure) {
+		return errf("not_found", "Setup token not found, expired, or already used.")
+	}
+	if c.StatusReason != "setup" {
+		return errf("already_configured", "This Azure connector is already configured.")
+	}
+	var body struct {
+		TenantID       string `json:"tenant_id"`
+		ViewerClientID string `json:"viewer_client_id"`
+		EditorClientID string `json:"editor_client_id"`
+	}
+	if e := decodeBody(r, &body, true); e != nil {
+		return e
+	}
+	if strings.TrimSpace(body.TenantID) == "" {
+		return invalid("Tenant id (tenant_id) is required.")
+	}
+	if strings.TrimSpace(body.ViewerClientID) == "" && strings.TrimSpace(body.EditorClientID) == "" {
+		return invalid("Provide at least one of viewer_client_id or editor_client_id.")
+	}
+	d := cn.Lookup(cn.KindAzure)
+	cur := map[string]string{}
+	for k, v := range c.Inputs {
+		cur[k] = v
+	}
+	cur["tenant_id"] = body.TenantID
+	if strings.TrimSpace(body.ViewerClientID) != "" {
+		cur["viewer_client_id"] = body.ViewerClientID
+	}
+	if strings.TrimSpace(body.EditorClientID) != "" {
+		cur["editor_client_id"] = body.EditorClientID
+	}
+	norm, err := d.Normalize(cur)
+	if err != nil {
+		return invalid("%s", err.Error())
+	}
+	for _, t := range f.cstate().setupTokens {
+		if t.connectorID == c.ID && t.purpose == "azure_callback" {
+			t.used = true
+		}
+	}
+	now := time.Now().UTC()
+	c.Inputs, c.Scopes, c.UpstreamMCP = norm, scopesFor(d, c.ID, norm), d.UpstreamMCP(norm)
+	c.Status, c.StatusReason, c.StatusAt, c.CheckedAt = cn.StatusOK, "", now, &now
+	f.cstate().checkOK[c.ID] = true
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "name": c.Name})
+	return nil
 }
 
 // githubInstallURL answers the App's install URL with the dashboard's

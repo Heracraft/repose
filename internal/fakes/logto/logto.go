@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,17 @@ type User struct {
 	// LegacyShape emits the flat details.login of older GitHub connectors
 	// instead of rawData.userInfo.login (DECISIONS I-105).
 	LegacyShape bool
+	// Optional GitHub eligibility fields (DECISIONS I-2361). When zero/nil
+	// on a non-legacy user, defaults to userId 42 with no created_at/repos
+	// unless explicitly set so existing tests remain unaffected.
+	GithubUserID      int64
+	GithubCreatedAt   *time.Time
+	GithubPublicRepos *int
+	GithubPublicGists *int
+	GithubType        string
+	// OverrideUserInfoID, when non-zero, emits a mismatched rawData.userInfo.id
+	// to test fail-closed handling.
+	OverrideUserInfoID int64
 }
 
 // Fake is the server.
@@ -167,13 +179,43 @@ func githubIdentity(u User) map[string]any {
 	if u.GithubLogin == "" {
 		return map[string]any{}
 	}
-	if u.LegacyShape {
-		return map[string]any{"github": map[string]any{"userId": "42", "details": map[string]any{"login": u.GithubLogin, "email": u.Email}}}
+	uid := u.GithubUserID
+	if uid == 0 {
+		uid = 42
 	}
-	return map[string]any{"github": map[string]any{"userId": "42", "details": map[string]any{
-		"id": "42", "name": "Octo Cat", "avatar": "https://avatars.githubusercontent.com/u/42", "email": u.Email,
+	uidStr := strconv.FormatInt(uid, 10)
+	if u.LegacyShape {
+		return map[string]any{"github": map[string]any{"userId": uidStr, "details": map[string]any{"login": u.GithubLogin, "email": u.Email}}}
+	}
+	infoID := uid
+	if u.OverrideUserInfoID != 0 {
+		infoID = u.OverrideUserInfoID
+	}
+	userInfo := map[string]any{
+		"login":      u.GithubLogin,
+		"id":         infoID,
+		"name":       "Octo Cat",
+		"email":      u.Email,
+		"avatar_url": "https://avatars.githubusercontent.com/u/" + uidStr,
+	}
+	if u.GithubType != "" {
+		userInfo["type"] = u.GithubType
+	} else {
+		userInfo["type"] = "User"
+	}
+	if u.GithubCreatedAt != nil {
+		userInfo["created_at"] = u.GithubCreatedAt.UTC().Format(time.RFC3339)
+	}
+	if u.GithubPublicRepos != nil {
+		userInfo["public_repos"] = *u.GithubPublicRepos
+	}
+	if u.GithubPublicGists != nil {
+		userInfo["public_gists"] = *u.GithubPublicGists
+	}
+	return map[string]any{"github": map[string]any{"userId": uidStr, "details": map[string]any{
+		"id": uidStr, "name": "Octo Cat", "avatar": "https://avatars.githubusercontent.com/u/" + uidStr, "email": u.Email,
 		"rawData": map[string]any{
-			"userInfo":   map[string]any{"login": u.GithubLogin, "id": 42, "name": "Octo Cat", "email": u.Email, "avatar_url": "https://avatars.githubusercontent.com/u/42"},
+			"userInfo":   userInfo,
 			"userEmails": []map[string]any{{"email": u.Email, "primary": true, "verified": true}},
 		},
 	}}}

@@ -414,7 +414,15 @@ message StartGuest {
   // connector proxy (I-1844).
   repeated ConnectorDelivery connectors = 14;
 }
-message StopGuest { string guest_id = 1; bool snapshot_first = 2; uint32 timeout_s = 3; }
+message StopGuest {
+  string guest_id = 1;
+  bool snapshot_first = 2;
+  uint32 timeout_s = 3;
+  // discard_rest_save (DECISIONS I-2582): when true and the guest is
+  // frozen, stop snapshots the already-synced volume and discards the
+  // encrypted rest save without thawing the VM first.
+  bool discard_rest_save = 4;
+}
 message DestroyGuest { string guest_id = 1; bool keep_volume = 2; }
 message ResizeVolume { string guest_id = 1; uint64 new_bytes = 2; }
 // PauseGuest stops a guest's vCPUs and leaves its memory resident on the
@@ -427,12 +435,21 @@ message ResizeVolume { string guest_id = 1; uint64 new_bytes = 2; }
 // frozen, for a machine with a webhook URL, whose sender waits at most
 // a few seconds for an answer. False from an api older than I-1818,
 // whose hostd freezes nothing.
-message PauseGuest { string guest_id = 1; string reason = 2; bool stay_paused = 3; }
+// freeze_after_s (DECISIONS I-2362): optional per-rest freeze override in
+// seconds after pausing; when positive and shorter than the host's
+// --freeze-after, hostd freezes this rest once freeze_after_s has elapsed.
+// Zero uses the host default. Older hostd ignores field 4 safely.
+message PauseGuest { string guest_id = 1; string reason = 2; bool stay_paused = 3; uint32 freeze_after_s = 4; }
 // WakeGuest resumes a paused guest and sets its clock. It is idempotent:
 // a guest that is already running is answered `ok` with was_resting
 // false, so the api may ask for a wake it does not know it needs
 // (DECISIONS I-818).
 message WakeGuest { string guest_id = 1; string reason = 2; }
+// FreezeGuest pauses (if awake) and saves a guest's memory to its encrypted
+// rest volume so its RAM is freed immediately on the host (DECISIONS I-2581).
+// Idempotent: a guest already frozen answers `ok` with frozen=true and
+// already_frozen=true. Only sent to hosts advertising "freeze" in Hello.features.
+message FreezeGuest { string guest_id = 1; string reason = 2; }
 // SetBurst says whether one guest may use cores above the base its class
 // sells (DECISIONS I-1128). It is a state the api owns, not an event: the
 // api sends allowed=false when the account has used its period's burst
@@ -652,6 +669,7 @@ message Command {
     SetUpdateHold set_update_hold = 35; // DECISIONS I-2066
     SetWorkspaceBinary set_workspace_binary = 36; // DECISIONS I-2096
     PrefetchBase prefetch_base = 37; // DECISIONS I-2108
+    FreezeGuest freeze_guest = 38; // DECISIONS I-2581
   }
 }
 
@@ -726,6 +744,7 @@ message Result {
     TriggerRunResult trigger_run = 20; // DECISIONS I-1256
     RestartResult restart = 21;        // DECISIONS I-1690
     StartAgentResult start_agent = 22; // DECISIONS I-1702
+    FreezeResult freeze = 23;          // DECISIONS I-2581
   }
 }
 // RestartResult is RestartHost's answer, sent before the machine goes
@@ -802,6 +821,13 @@ message PauseResult { bool paused = 1; string why_not = 2; int64 at = 3; }
 // rests as a save file its Mac cannot read now: "unlock" or "login", as
 // GuestSample.waits_for. The guest wakes once its user unlocks or logs in.
 message WakeResult { bool was_resting = 1; uint32 wake_ms = 2; string waits_for = 3; }
+// FreezeResult answers a FreezeGuest (DECISIONS I-2581): frozen is true
+// when the guest now rests frozen (already_frozen when it was already
+// frozen before this call), or false with why_not set when freezing was
+// refused without losing the guest (no_key, no_room, too_large,
+// command_in_flight, host_stopping, not_running, guest_unreachable,
+// parked, screen_locked, failed). at is Unix seconds of the freeze.
+message FreezeResult { bool frozen = 1; bool already_frozen = 2; string why_not = 3; int64 at = 4; }
 message ExecResult { int32 exit_code = 1; bytes stdout = 2; bytes stderr = 3; }
 // SayResult is guestd's answer to a SayToAgent (DECISIONS I-1144): state
 // delivered or waiting, the window it went to, and whether it replaced a

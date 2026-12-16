@@ -106,6 +106,9 @@ type Options struct {
 	// I-818 does: the api then sends it no PauseGuest and no WakeGuest,
 	// and this fake answers either invalid_argument, as that hostd would.
 	NoPause bool
+	// NoFreeze leaves freeze out of Hello's features, as a host with no
+	// rest-save encryption key (e.g. own x86 host) does (DECISIONS I-2581).
+	NoFreeze bool
 	// Burst puts `burst` in Hello's features and makes this fake take
 	// SetBurst, as a host with `repose.host.burst.enable` does
 	// (DECISIONS I-1126). Off by default, which is every host: without
@@ -198,6 +201,26 @@ type Fake struct {
 	// stopSnapErr is the snapshot_error every stop that snapshots
 	// answers instead of a blob (SetStopSnapshotError, DECISIONS I-1636).
 	stopSnapErr string
+	// freezeRefuse is the why_not FreezeGuest answers (SetFreezeRefuse, I-2581).
+	freezeRefuse string
+	// wakeHostBusy makes WakeGuest of a frozen guest fail with
+	// insufficient_capacity while keeping the guest frozen (I-2582).
+	wakeHostBusy bool
+}
+
+// SetFreezeRefuse makes later FreezeGuest commands refuse with why_not.
+func (f *Fake) SetFreezeRefuse(why string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.freezeRefuse = why
+}
+
+// SetWakeHostBusy makes WakeGuest of a frozen guest fail with
+// insufficient_capacity while leaving it frozen.
+func (f *Fake) SetWakeHostBusy(busy bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wakeHostBusy = busy
 }
 
 // SetStopSnapshotError makes every stop that would snapshot stop the
@@ -566,6 +589,9 @@ func (f *Fake) Hello() *hostdv1.Hello {
 	}
 	if !f.opts.NoPause {
 		h.Features = append(h.Features, "pause")
+		if !f.opts.NoFreeze {
+			h.Features = append(h.Features, "freeze")
+		}
 	}
 	if f.opts.Burst {
 		h.Features = append(h.Features, "burst")
@@ -780,6 +806,8 @@ func kind(cmd *hostdv1.Command) string {
 		return "PauseGuest"
 	case *hostdv1.Command_WakeGuest:
 		return "WakeGuest"
+	case *hostdv1.Command_FreezeGuest:
+		return "FreezeGuest"
 	case *hostdv1.Command_SetBurst:
 		return "SetBurst"
 	case *hostdv1.Command_DeleteSnapshot:
@@ -1256,6 +1284,9 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 				r.Payload = &hostdv1.Result_Wake{Wake: &hostdv1.WakeResult{WasResting: false}}
 			})
 		}
+		if f.wakeHostBusy && g.RestingTier == "frozen" {
+			return errResult(id, "insufficient_capacity", "not enough free memory on host to thaw guest; try again shortly")
+		}
 		if f.wakeWaits != "" {
 			// Resting as a save its locked Mac cannot read (I-1712):
 			// nothing wakes, and the answer says what it waits for.
@@ -1269,6 +1300,46 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		go f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: gid, Resting: false, Reason: c.WakeGuest.Reason}}})
 		return ok(func(r *hostdv1.Result) {
 			r.Payload = &hostdv1.Result_Wake{Wake: &hostdv1.WakeResult{WasResting: true, WakeMs: 40}}
+		})
+	case *hostdv1.Command_FreezeGuest:
+		if f.opts.NoPause || f.opts.NoFreeze {
+			return errResult(id, "invalid_argument", "unknown command")
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		g, e := get(c.FreezeGuest.GuestId)
+		if e != nil {
+			return e
+		}
+		if g.State != "running" {
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: false, WhyNot: "not_running"}}
+			})
+		}
+		if g.Resting && g.RestingTier == "frozen" {
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: true, AlreadyFrozen: true, At: g.RestingAt.Unix()}}
+			})
+		}
+		if f.freezeRefuse != "" {
+			why := f.freezeRefuse
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: false, WhyNot: why}}
+			})
+		}
+		if !g.Resting {
+			g.Resting, g.RestingAt = true, time.Now()
+		}
+		g.RestingTier = "frozen"
+		at := time.Now().Unix()
+		gid := g.GuestID
+		reason := c.FreezeGuest.Reason
+		if reason == "" {
+			reason = "freeze"
+		}
+		go f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: gid, Resting: true, At: g.RestingAt.Unix(), Reason: reason, RestingTier: "frozen"}}})
+		return ok(func(r *hostdv1.Result) {
+			r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: true, At: at}}
 		})
 	case *hostdv1.Command_SetBurst:
 		// A state the api owns, not an event: the same value twice

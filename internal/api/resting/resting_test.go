@@ -255,3 +255,65 @@ func TestAFailedWakeIsNotSentAgainStraightAway(t *testing.T) {
 		t.Fatalf("after a success: %v", err)
 	}
 }
+
+func TestCloudTrialRestingCadenceAndNoKeepAwake(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	ctx := h.Ctx
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Trial project with keep_awake=true AND active webhook (neither may exempt a cloud_trial).
+	uTrial := h.NewUser("trial-rest")
+	pTrial := h.CreateRunning(uTrial, "trial-box")
+	if _, err := h.Pool.Exec(ctx, `
+		insert into user_passes (user_id, plan, kind, seats, disk_gb, egress_gb, starts_at, ends_at)
+		values ($1, 'solo', 'cloud_trial', 1, 50, 25, $2, $3)`,
+		uTrial.ID, now.Add(-time.Hour), now.Add(6*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(ctx, `update projects set keep_awake = true, started_at = $1, updated_at = $1 where id = $2`, now.Add(-20*time.Minute), pTrial.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Paid project with 12m quiet samples must NOT pause yet (normal cadence is 30m).
+	uPaid := h.NewUser("paid-rest")
+	pPaid := h.CreateRunning(uPaid, "paid-box")
+	if _, err := h.Pool.Exec(ctx, `update projects set started_at = $1, updated_at = $1 where id = $2`, now.Add(-20*time.Minute), pPaid.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert 12 minutes of quiet samples (low CPU, 0 SSH/tmux) for both projects.
+	for _, pid := range []uuid.UUID{pTrial.ID, pPaid.ID} {
+		for m := 0; m < 12; m++ {
+			ts := now.Add(-time.Duration(m) * time.Minute)
+			if _, err := h.Pool.Exec(ctx, `
+				insert into meter_samples (project_id, host_id, ts, class, state, cpu_ns, ssh_sessions, tmux_clients, guestd_ok, resting)
+				values ($1, $2, $3, 'large', 'running', 100000000, 0, 0, true, false)`,
+				pid, *pTrial.HostID, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	snd := &sender{}
+	svc := resting.New(h.Pool, snd, h.Log)
+	svc.Now = func() time.Time { return now }
+	svc.TrialPauseAfter = 10 * time.Minute
+	svc.TrialFreezeAfter = 20 * time.Minute
+
+	if _, err := svc.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if snd.count() != 1 {
+		t.Fatalf("sent %d pause commands, want 1 (trial only)", snd.count())
+	}
+	pg := snd.sent[0].GetPauseGuest()
+	if pg == nil || pg.GuestId != pTrial.GuestID.String() {
+		t.Fatalf("wrong guest paused: %+v", pg)
+	}
+	if pg.StayPaused {
+		t.Fatalf("cloud trial must not set StayPaused=true")
+	}
+	if pg.FreezeAfterS != 600 {
+		t.Fatalf("FreezeAfterS = %d, want 600", pg.FreezeAfterS)
+	}
+}

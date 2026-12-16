@@ -421,7 +421,7 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 			defer dcancel()
 			script := "sync"
 			if drop {
-				script = "sync; echo 3 > /proc/sys/vm/drop_caches"
+				script = "sync; echo 3 > /proc/sys/vm/drop_caches; [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
 			}
 			if r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, 10, ""); err != nil || r.ExitCode != 0 {
 				m.log(g).Warn("guest cache write-back failed before park", "event", "guest_park")
@@ -2039,6 +2039,15 @@ func (m *Manager) restoreSurroundings(ctx context.Context, g *state.Guest, authS
 	if err := m.prepareGuestDir(dir); err != nil {
 		return err
 	}
+	return m.restoreSurroundingsPrepared(ctx, g, authShare, phase)
+}
+
+// restoreSurroundingsPrepared brings back everything around the hypervisor
+// assuming prepareGuestDir(m.guestDir(g.GuestID)) has already run, so thawRest
+// can run it concurrently with Sealer.Unwrap + Image.Open without racing on
+// guestDir creation or permissions (DECISIONS I-2353).
+func (m *Manager) restoreSurroundingsPrepared(ctx context.Context, g *state.Guest, authShare bool, phase func(string)) error {
+	dir := m.guestDir(g.GuestID)
 	if err := m.d.Net.AddTap(ctx, g.Tap); err != nil {
 		return fmt.Errorf("tap: %w", err)
 	}

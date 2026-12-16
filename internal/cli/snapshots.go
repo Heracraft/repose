@@ -238,6 +238,9 @@ func SnapshotsRestoreCmd(ctx context.Context, e *Env, projectArg, snapshotID, as
 		return err
 	}
 	if asNew == "" {
+		if err := refuseSelfTarget(e, []*Project{project}, "restore"); err != nil {
+			return err
+		}
 		if project.State == "stopping" {
 			pr := e.newProgress()
 			err := waitOutStop(ctx, e, project, pr)

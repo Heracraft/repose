@@ -12,9 +12,14 @@ class TransientOverlayRegistry {
 	#stack: TransientEntry[] = [];
 	#seq = 1;
 	#topId = $state<number | null>(null);
+	#depth = $state<number>(0);
 
 	get topId(): number | null {
 		return this.#topId;
+	}
+
+	get depth(): number {
+		return this.#depth;
 	}
 
 	register(onDismiss: () => void): () => void {
@@ -24,6 +29,7 @@ class TransientOverlayRegistry {
 			this.#stack.shift();
 		}
 		this.#topId = id;
+		this.#depth = this.#stack.length;
 
 		let removed = false;
 		return () => {
@@ -34,6 +40,7 @@ class TransientOverlayRegistry {
 				this.#stack.splice(idx, 1);
 			}
 			this.#topId = this.#stack.length > 0 ? this.#stack[this.#stack.length - 1].id : null;
+			this.#depth = this.#stack.length;
 		};
 	}
 
@@ -51,6 +58,7 @@ class TransientOverlayRegistry {
 		if (toDismiss.length === 0) return;
 		this.#stack = this.#stack.filter((e) => targetId !== null && e.id <= targetId);
 		this.#topId = this.#stack.length > 0 ? this.#stack[this.#stack.length - 1].id : null;
+		this.#depth = this.#stack.length;
 		for (const entry of toDismiss) {
 			try {
 				entry.onDismiss();
@@ -63,6 +71,7 @@ class TransientOverlayRegistry {
 	reset(): void {
 		this.#stack = [];
 		this.#topId = null;
+		this.#depth = 0;
 	}
 }
 

@@ -90,6 +90,11 @@ type firstRun struct {
 	// the api did not say.
 	cloudOpen      bool
 	cloudTrialDays int
+	// cloudCardless is true when the account qualifies for an instant
+	// cardless Cloud Solo trial (DECISIONS I-2361).
+	cloudCardless      bool
+	cloudTrialReason   string
+	cloudCardAvailable bool
 	// ownCents and ownTrialDays are the Own hardware plan's price and
 	// Polar trial (0 since I-1814; an older api's 7); ownCents 0 when the
 	// deployment does not sell it.
@@ -127,6 +132,15 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 	if t := me.Billing.OwnTrial; t != nil && t.EndsAt == nil && me.Limits.Hosts > 0 {
 		f.trialDays = t.Days
 	}
+	if ct := me.Billing.CloudTrial; ct != nil {
+		f.cloudTrialReason = ct.Reason
+		f.cloudCardAvailable = ct.CardAvailable
+		if ct.Eligible {
+			f.cloudCardless = true
+			f.cloudOpen = true
+			f.cloudTrialDays = ct.Days
+		}
+	}
 	if b, err := e.Client.GetBilling(ctx); err == nil {
 		for _, p := range b.Plans {
 			switch {
@@ -137,7 +151,7 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 			}
 		}
 	}
-	if f.hostsNow == 0 && f.ownCents == 0 {
+	if f.hostsNow == 0 && f.ownCents == 0 && !f.cloudCardless {
 		return firstRun{}, false
 	}
 	return f, true
@@ -147,6 +161,12 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 // and the waitlist while none is.
 func (f firstRun) cloudTerms() string {
 	switch {
+	case f.cloudCardless && f.cloudTrialDays > 0:
+		return fmt.Sprintf("%d-day free trial (no card); runs while your laptop is closed", f.cloudTrialDays)
+	case f.cloudCardless:
+		return "free trial (no card); runs while your laptop is closed"
+	case f.cloudTrialReason == "trial_seats_full" && f.cloudCardAvailable:
+		return "free spots full; card-backed 7-day trial open at " + billingURL
 	case !f.cloudOpen:
 		return "full now; the billing page has the waitlist"
 	case f.cloudTrialDays > 0:
@@ -231,6 +251,13 @@ func firstRunPlace(ctx context.Context, e *Env, slug string, pr *progress) (bool
 		}
 		switch strings.TrimSpace(answer) {
 		case "1":
+			if f.cloudCardless {
+				if p, err := e.Client.ActivateCloudTrial(ctx); err == nil && p != nil {
+					_, _ = fmt.Fprintf(e.ErrOut, "Started your %d-day %s free trial (until %s, no card).\n",
+						f.cloudTrialDays, planTitle(p.Plan), p.EndsAt.UTC().Format("2 January"))
+					return true, nil
+				}
+			}
 			ok, err := waitForPlan(ctx, e, pr)
 			if err != nil {
 				return false, err

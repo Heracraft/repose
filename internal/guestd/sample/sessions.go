@@ -24,6 +24,10 @@ func (w *Watcher) RecordSession(window, proc, id string) {
 	}
 	w.mu.Lock()
 	rec := w.hooks[window]
+	if rec.RootSession != "" && len(rec.ActiveSessions) > 0 && id != rec.RootSession {
+		w.mu.Unlock()
+		return
+	}
 	if rec.Session == id && rec.SessionProc == proc {
 		w.mu.Unlock()
 		return

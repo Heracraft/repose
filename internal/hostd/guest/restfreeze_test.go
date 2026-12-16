@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -936,5 +937,247 @@ func TestFrozenGuestReconcileSkipsTapShapeRulesAndBurstCap(t *testing.T) {
 	wantBase := uint64(Classes[fh.guest(gid1).Class].MilliVCPUs)
 	if wroteMilli != wantBase {
 		t.Fatalf("after thaw, burst cap = %d, want base %d (from SetBurst received while frozen)", wroteMilli, wantBase)
+	}
+}
+
+// I-2581: explicit FreezeGuest works on awake guests, bypasses StayPaused on
+// paused guests, is idempotent on already-frozen guests, frees physical host
+// RAM, refuses cleanly without disturbing awake guests on pre-flight failure,
+// and resumes an awake guest if snapshot fails mid-way.
+func TestExplicitFreezeCommand(t *testing.T) {
+	fh := newFreezeHarness(t)
+	if !slices.Contains(fh.m.Features(), FeatureFreeze) {
+		t.Fatalf("Features() = %v, want %q", fh.m.Features(), FeatureFreeze)
+	}
+	freeEmpty := fh.m.FreeMemBytes()
+	fh.create(gid1)
+	freeOne := fh.m.FreeMemBytes()
+	if freeOne >= freeEmpty {
+		t.Fatalf("FreeMemBytes did not drop after create: empty=%d one=%d", freeEmpty, freeOne)
+	}
+
+	// Pause with StayPaused=true: explicit FreezeGuest must still freeze it.
+	fh.pauseOK(gid1)
+	g := fh.guest(gid1)
+	g.Resting.StayPaused = true
+	if err := fh.m.d.State.PutGuest(g); err != nil {
+		t.Fatal(err)
+	}
+	res := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+	if !res.GetFreeze().GetFrozen() || res.GetFreeze().GetAlreadyFrozen() {
+		t.Fatalf("first freeze result = %+v, want frozen=true already_frozen=false", res.GetFreeze())
+	}
+	if !fh.m.restSaved(fh.guest(gid1)) || fh.unitActive(gid1) {
+		t.Fatalf("guest not frozen after FreezeGuest: saved=%v unitActive=%v", fh.m.restSaved(fh.guest(gid1)), fh.unitActive(gid1))
+	}
+	if got := fh.m.FreeMemBytes(); got != freeEmpty {
+		t.Fatalf("FreeMemBytes after freeze = %d, want %d (full physical RAM reclaimed)", got, freeEmpty)
+	}
+
+	// Second FreezeGuest on an already-frozen guest is idempotent.
+	res2 := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+	if !res2.GetFreeze().GetFrozen() || !res2.GetFreeze().GetAlreadyFrozen() {
+		t.Fatalf("second freeze did not report already_frozen=true: %+v", res2.GetFreeze())
+	}
+
+	// Pre-flight failure (no sealer key): refuses cleanly and leaves awake guest running.
+	fh.create(gid2)
+	oldSealer := fh.m.d.Park.Sealer
+	fh.m.d.Park.Sealer = nil
+	ref := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid2, Reason: "swap"}))
+	fh.m.d.Park.Sealer = oldSealer
+	if ref.GetFreeze().GetFrozen() || ref.GetFreeze().GetWhyNot() != HeldNoKey {
+		t.Fatalf("freeze without key: %+v, want frozen=false why_not=%s", ref.GetFreeze(), HeldNoKey)
+	}
+	if !fh.unitActive(gid2) || fh.guest(gid2).Resting != nil {
+		t.Fatalf("awake guest was disturbed by pre-flight refusal: active=%v resting=%+v", fh.unitActive(gid2), fh.guest(gid2).Resting)
+	}
+
+	// Pre-snapshot failure (save volume create fails) mid-freeze on an awake
+	// guest resumes it back to running cleanly without losing memory.
+	fh.img.failOn["create"] = errors.New("simulated volume create failure")
+	refSnap := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid2, Reason: "swap"}))
+	delete(fh.img.failOn, "create")
+	if refSnap.GetFreeze().GetFrozen() {
+		t.Fatalf("freeze succeeded despite pre-snapshot volume failure: %+v", refSnap.GetFreeze())
+	}
+	if !fh.unitActive(gid2) || fh.guest(gid2).Resting != nil || fh.m.restSaved(fh.guest(gid2)) {
+		t.Fatalf("awake guest not cleanly resumed after pre-snapshot failure: active=%v resting=%+v saved=%v",
+			fh.unitActive(gid2), fh.guest(gid2).Resting, fh.m.restSaved(fh.guest(gid2)))
+	}
+
+	// Awake guest freezes cleanly when snapshot succeeds.
+	resAwake := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid2, Reason: "swap"}))
+	if !resAwake.GetFreeze().GetFrozen() || fh.unitActive(gid2) || !fh.m.restSaved(fh.guest(gid2)) {
+		t.Fatalf("awake guest did not freeze cleanly: %+v active=%v saved=%v", resAwake.GetFreeze(), fh.unitActive(gid2), fh.m.restSaved(fh.guest(gid2)))
+	}
+}
+
+// I-2582: StopGuest with discard_rest_save=true snapshots a frozen machine's
+// already-synced disk volume and drops its frz-rst-* save without thawing it.
+func TestStopFrozenWithDiscardRestSave(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+	if fh.unitActive(gid1) || !fh.img.has(restImageName(gid1)) {
+		t.Fatalf("expected frozen guest with save on disk")
+	}
+
+	// Disable sealer key to prove stop+discard never attempts to unwrap/thaw.
+	fh.m.d.Park.Sealer = nil
+	res := fh.mustOK(cmd(&hostdv1.StopGuest{
+		GuestId:         gid1,
+		TimeoutS:        1,
+		SnapshotFirst:   true,
+		DiscardRestSave: true,
+	}))
+	if res.GetStop().GetBlobPath() == "" {
+		t.Fatalf("expected blob_path on StopGuest with SnapshotFirst+DiscardRestSave, got %+v", res.GetStop())
+	}
+	if g := fh.guest(gid1); g.State != StateStopped || g.Resting != nil {
+		t.Fatalf("after discard stop: state=%s resting=%+v", g.State, g.Resting)
+	}
+	if fh.img.has(restImageName(gid1)) || fh.restRecord(gid1) != nil {
+		t.Fatalf("rest save survived DiscardRestSave stop")
+	}
+}
+
+// I-2582: concurrent thaws on a host with room for 2 active large guests admit
+// at most 2, refuse the rest with insufficient_capacity while keeping their
+// saves intact, leak no thawing reservations, and allow a refused guest to thaw
+// as soon as an active guest freezes.
+func TestConcurrentThawAdmissionPreventsOvercommit(t *testing.T) {
+	fh := newFreezeHarness(t)
+	// 24 GiB total - 4 GiB reserve = 20 GiB usable -> 2 large (8.5 GiB each = 17 GiB) fit; 3rd (25.5 GiB) does not.
+	fh.m.cfg.TotalMemBytes = 24 << 30
+	fh.m.cfg.HostReserveBytes = 4 << 30
+	fh.m.d.MemInfo = func() (uint64, uint64, error) { return 24 << 30, 20 << 30, nil }
+
+	gids := []string{
+		"11111111-1111-4111-8111-111111111101",
+		"11111111-1111-4111-8111-111111111102",
+		"11111111-1111-4111-8111-111111111103",
+		"11111111-1111-4111-8111-111111111104",
+		"11111111-1111-4111-8111-111111111105",
+		"11111111-1111-4111-8111-111111111106",
+	}
+	for _, id := range gids {
+		fh.create(id)
+		fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: id, Reason: "swap"}))
+	}
+	if got := fh.m.FreeMemBytes(); got != 20<<30 {
+		t.Fatalf("FreeMemBytes with 6 frozen guests = %d, want %d", got, uint64(20<<30))
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var succeeded, busy []string
+	for _, id := range gids {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			res := fh.run(&hostdv1.Command{
+				CommandId: "wake-concurrent-" + id,
+				Cmd:       &hostdv1.Command_WakeGuest{WakeGuest: &hostdv1.WakeGuest{GuestId: id, Reason: "connect"}},
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if res.GetOk() {
+				succeeded = append(succeeded, id)
+				return
+			}
+			if res.GetError().GetCode() == CodeInsufficientCapacity {
+				busy = append(busy, id)
+				return
+			}
+			t.Errorf("wake %s unexpected error: %+v", id, res.GetError())
+		}(id)
+	}
+	wg.Wait()
+
+	if len(succeeded) != 2 || len(busy) != 4 {
+		t.Fatalf("concurrent thaws: succeeded=%d busy=%d, want 2 and 4", len(succeeded), len(busy))
+	}
+	for _, id := range busy {
+		if !fh.m.restSaved(fh.guest(id)) || fh.unitActive(id) {
+			t.Fatalf("refused guest %s lost its save or started unit", id)
+		}
+	}
+	fh.m.admitMu.Lock()
+	leaked := len(fh.m.thawing)
+	fh.m.admitMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked %d thawing reservations", leaked)
+	}
+
+	// Freezing one active guest frees room for a previously refused guest to thaw.
+	fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: succeeded[0], Reason: "swap"}))
+	fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: busy[0], Reason: "connect"}))
+	if !fh.unitActive(busy[0]) || fh.m.restSaved(fh.guest(busy[0])) {
+		t.Fatalf("guest %s did not thaw after neighbor froze", busy[0])
+	}
+}
+
+// I-2582: when a host is tight on RAM during a thaw, admitThaw auto-freezes the
+// oldest eligible paused neighbor (leaving StayPaused neighbors untouched) and
+// completes the thaw cleanly.
+func TestThawAutoFreezesEligiblePausedNeighbor(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.m.cfg.TotalMemBytes = 24 << 30
+	fh.m.cfg.HostReserveBytes = 4 << 30
+	fh.m.d.MemInfo = func() (uint64, uint64, error) { return 24 << 30, 20 << 30, nil }
+
+	// Create and freeze gid1 first.
+	fh.create(gid1)
+	fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+
+	// Create gid2 (StayPaused, must NOT be evicted) and gidC3 (eligible paused).
+	fh.create(gid2)
+	fh.create(gidC3)
+	fh.pauseOK(gid2)
+	fh.pauseOK(gidC3)
+	g2 := fh.guest(gid2)
+	g2.Resting.StayPaused = true
+	if err := fh.m.d.State.PutGuest(g2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host now has 2 active paused large guests (17 GiB of 20 GiB usable).
+	// Thawing gid1 needs 8.5 GiB -> must auto-freeze gidC3, keep gid2 paused, and thaw gid1.
+	res := fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+	if !res.GetWake().GetWasResting() || !fh.unitActive(gid1) {
+		t.Fatalf("gid1 did not thaw after evicting paused neighbor: %+v", res)
+	}
+	if !fh.m.restSaved(fh.guest(gidC3)) || fh.unitActive(gidC3) {
+		t.Fatalf("eligible paused neighbor gidC3 was not auto-frozen")
+	}
+	if fh.m.restSaved(fh.guest(gid2)) || !fh.unitActive(gid2) {
+		t.Fatalf("StayPaused neighbor gid2 was improperly evicted")
+	}
+}
+
+// I-2582: SweepOrphanRestSaves removes stale frz-rst-* LVs with no matching
+// rest record while leaving legitimate frozen guests' saves untouched.
+func TestSweepOrphanRestSaves(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+	if err := fh.lvm.CreateVolume(context.Background(), "frz-"+restImageName(gid1), 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	orphan := "frz-" + restImageName(gidC3)
+	if err := fh.lvm.CreateVolume(context.Background(), orphan, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+
+	removed := fh.m.SweepOrphanRestSaves(context.Background())
+	if removed != 1 {
+		t.Fatalf("SweepOrphanRestSaves removed %d, want 1", removed)
+	}
+	if !fh.img.has(restImageName(gid1)) {
+		t.Fatalf("sweep removed legitimate frozen guest save")
+	}
+	if !strings.Contains(strings.Join(fh.img.ops, "\n"), "remove "+restImageName(gidC3)) {
+		t.Fatalf("sweep did not remove orphan %s: %v", orphan, fh.img.ops)
 	}
 }

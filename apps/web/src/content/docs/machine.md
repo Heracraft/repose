@@ -68,8 +68,6 @@ cloudflared tunnel --url http://localhost:3000
 
 A [rest](/docs/lifecycle#paused-and-frozen-machines) can end the tunnel.
 
-<a id="keeping-a-machine-awake"></a>To keep a machine awake, so it never rests: **Projects** → your project → **Config** → **Never pause this machine**.
-
 ### Your laptop's ports on the machine
 
 To let the machine reach a port on your laptop while you're attached, such as adb or Ollama, list it in `~/.config/repose/config.toml`:

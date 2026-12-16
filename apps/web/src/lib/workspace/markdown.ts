@@ -15,6 +15,11 @@ import {
 	slugifyHeading
 } from './fs';
 import { escapeHtml, highlightCode, normalizeLanguage } from './highlight';
+import {
+	getWorkspacePortPreviewOpener,
+	workspaceHost,
+	type PortPreviewOpener
+} from './host';
 
 export interface MarkdownFileClick {
 	path: string;
@@ -680,7 +685,8 @@ export function renderUserPromptHtml(text: string): string {
  */
 export function handleMarkdownClick(
 	event: MouseEvent,
-	onFilePathClick?: (click: MarkdownFileClick) => void
+	onFilePathClick?: (click: MarkdownFileClick) => void,
+	onPortPreview?: PortPreviewOpener
 ): void {
 	const target = event.target as HTMLElement | null;
 	if (!target) return;
@@ -716,6 +722,20 @@ export function handleMarkdownClick(
 			if (heading) {
 				event.preventDefault();
 				heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+				return;
+			}
+		}
+	}
+
+	const externalLink = target.closest<HTMLAnchorElement>('a[href]:not([data-ws-anchor-slug])');
+	if (externalLink) {
+		const href = externalLink.getAttribute('href')?.trim() ?? '';
+		if (href && /^https?:\/\//i.test(href)) {
+			const handled = workspaceHost.handleMarkdownLink(href, event, {
+				openPortPreview: onPortPreview ?? getWorkspacePortPreviewOpener()
+			});
+			if (handled) {
+				event.preventDefault();
 				return;
 			}
 		}

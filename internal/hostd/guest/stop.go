@@ -35,7 +35,7 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		return nil, errf(CodeInvalidArgument, "guest is %s; stop needs running", g.State)
 	}
 	if !c.SnapshotFirst || g.State != StateRunning {
-		if err := m.stopGuest(ctx, g, c.TimeoutS); err != nil {
+		if err := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave); err != nil {
 			return nil, err
 		}
 		return res, nil
@@ -53,12 +53,13 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		sr  *hostdv1.SnapshotResult
 		err *Error
 	}
+	gSnap := *g
 	up := make(chan upload, 1)
 	go func() {
-		sr, err := m.uploadSnapshot(ctx, g, t)
+		sr, err := m.uploadSnapshot(ctx, &gSnap, t)
 		up <- upload{sr, err}
 	}()
-	stopErr := m.stopGuest(ctx, g, c.TimeoutS)
+	stopErr := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave)
 	down := m.d.Now().Sub(start)
 	u := <-up
 	// What the stop waited for: the shutdown and the snapshot overlap, so
@@ -97,26 +98,43 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 // (I-950).
 var errNotAsked = errors.New("no shutdown request was delivered")
 
-func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32) *Error {
+func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32, discardRestSave bool) *Error {
 	if timeoutS == 0 {
 		timeoutS = m.cfg.StopTimeoutS
 	}
-	// A resting guest cannot process a shutdown request (I-818), so the
-	// stop would wait out its whole timeout before escalating to the
-	// hypervisor. A wake that fails changes nothing here: the escalation
-	// below stops the guest either way.
-	if err := m.wakeIfResting(ctx, g, WakeReasonCommand); err != nil {
-		m.log(g).Warn("guest not woken before the stop", "event", "guest_resting", "code", err.Code)
-		if cur, gerr := m.getGuest(g.GuestID); gerr == nil && cur.State == StateStopped {
-			// A frozen machine whose save could not be read back was
-			// stopped by the wake (ReasonRestSaveLost): the stop is done.
-			*g = *cur
-			return nil
+	// When StopGuest asks to discard a frozen save (e.g. 14-day frozen
+	// retention expiry, DECISIONS I-2582), acquire wakeLock(id) so we never
+	// race with an in-flight freeze/thaw/sweep, and drop the rest save
+	// without thawing: the disk was already synced at pause and snapshotted above.
+	discarded := false
+	if discardRestSave {
+		l := m.wakeLock(g.GuestID)
+		l.Lock()
+		cur, gerr := m.getGuest(g.GuestID)
+		if gerr == nil && m.restSaved(cur) {
+			m.dropRestSaveWith(ctx, cur, "stop")
+			g.Resting = nil
+			discarded = true
 		}
-		if m.restSaved(g) {
-			// Frozen, and the thaw failed: the stop goes on without its
-			// memory, as a stop of a machine that does not answer does.
-			m.dropRestSave(ctx, g)
+		l.Unlock()
+	}
+	if !discarded {
+		if err := m.wakeIfResting(ctx, g, WakeReasonCommand); err != nil {
+			m.log(g).Warn("guest not woken before the stop", "event", "guest_resting", "code", err.Code)
+			if cur, gerr := m.getGuest(g.GuestID); gerr == nil && cur.State == StateStopped {
+				// A frozen machine whose save could not be read back was
+				// stopped by the wake (ReasonRestSaveLost): the stop is done.
+				*g = *cur
+				return nil
+			}
+			if m.restSaved(g) {
+				// Frozen, and the thaw failed: the stop goes on without its
+				// memory, as a stop of a machine that does not answer does.
+				l := m.wakeLock(g.GuestID)
+				l.Lock()
+				m.dropRestSaveWith(ctx, g, "stop")
+				l.Unlock()
+			}
 		}
 	}
 	if err := m.setState(g, StateStopping, ""); err != nil {
@@ -220,7 +238,7 @@ func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
 	// first, and the stop below finds no hypervisor (DECISIONS I-1818).
 	m.dropRestSave(ctx, g)
 	if g.State == StateRunning || g.State == StateStarting || g.State == StateStopping {
-		if err := m.stopGuest(ctx, g, 0); err != nil {
+		if err := m.stopGuest(ctx, g, 0, false); err != nil {
 			return err
 		}
 	}

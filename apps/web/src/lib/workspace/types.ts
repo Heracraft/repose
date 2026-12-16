@@ -40,7 +40,7 @@ export function normalizeInspectorMode(raw: string | null | undefined): Inspecto
 }
 export type GitStageAction = 'stage' | 'unstage' | 'discard';
 export type SseStatus = 'connected' | 'reconnecting' | 'offline';
-export type PreviewTarget = { kind: 'port'; port: number } | { kind: 'browser' };
+export type PreviewTarget = { kind: 'port'; port: number; path?: string } | { kind: 'browser' };
 
 export interface Machine {
 	slug: string;

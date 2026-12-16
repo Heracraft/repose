@@ -17,13 +17,29 @@ type FakePass struct {
 	UsesCount int    `json:"uses_count,omitempty"`
 }
 
-// PassGrantView mirrors GET /me and GET /billing's pass object (I-2111).
+// PassGrantView mirrors GET /me and GET /billing's pass object (I-2111, I-2361).
 type PassGrantView struct {
 	Plan     string    `json:"plan"`
+	Kind     string    `json:"kind,omitempty"`
 	Seats    int       `json:"seats"`
+	DiskGB   *int      `json:"disk_gb,omitempty"`
+	EgressGB *int      `json:"egress_gb,omitempty"`
 	StartsAt time.Time `json:"starts_at"`
 	EndsAt   time.Time `json:"ends_at"`
 	Active   bool      `json:"active"`
+}
+
+// CloudTrialStatusView mirrors billing.CloudTrialStatus (DECISIONS I-2361).
+type CloudTrialStatusView struct {
+	Eligible       bool   `json:"eligible"`
+	Reason         string `json:"reason"`
+	Plan           string `json:"plan"`
+	Days           int    `json:"days"`
+	MemoryGB       int    `json:"memory_gb"`
+	DiskGB         int    `json:"disk_gb"`
+	EgressGB       int    `json:"egress_gb"`
+	SeatsAvailable bool   `json:"seats_available"`
+	CardAvailable  bool   `json:"card_available"`
 }
 
 // AddPass seeds a pass code in the fake API.
@@ -52,7 +68,18 @@ func (f *Fake) activePassPlan() *PlanDef {
 	if f.bill.mode != BillingNone || f.bill.pass == nil || !f.bill.pass.Active || !f.now().Before(f.bill.pass.EndsAt) {
 		return nil
 	}
-	return planByID(f.bill.pass.Plan)
+	base := planByID(f.bill.pass.Plan)
+	if base == nil {
+		return nil
+	}
+	cp := *base
+	if f.bill.pass.DiskGB != nil && *f.bill.pass.DiskGB > 0 {
+		cp.DiskGB = *f.bill.pass.DiskGB
+	}
+	if f.bill.pass.EgressGB != nil && *f.bill.pass.EgressGB > 0 {
+		cp.EgressGB = *f.bill.pass.EgressGB
+	}
+	return &cp
 }
 
 func (f *Fake) passJSON() *PassGrantView {
@@ -60,8 +87,111 @@ func (f *Fake) passJSON() *PassGrantView {
 		return nil
 	}
 	cp := *f.bill.pass
+	if cp.Kind == "" {
+		cp.Kind = "pass"
+	}
 	cp.Active = cp.Active && f.now().Before(cp.EndsAt)
 	return &cp
+}
+
+func (f *Fake) cloudTrialJSON() *CloudTrialStatusView {
+	if f.bill.cloudTrial == nil {
+		return nil
+	}
+	st := *f.bill.cloudTrial
+	if st.Plan == "" {
+		st.Plan = "solo"
+	}
+	if st.Days <= 0 {
+		st.Days = 7
+	}
+	if st.MemoryGB <= 0 {
+		st.MemoryGB = 8
+	}
+	if st.DiskGB <= 0 {
+		st.DiskGB = 50
+	}
+	if st.EgressGB <= 0 {
+		st.EgressGB = 25
+	}
+	switch {
+	case f.bill.mode == BillingExempt || f.bill.mode == BillingOff:
+		st.Eligible = false
+		st.Reason = "exempt"
+	case f.bill.mode == BillingSuspended:
+		st.Eligible = false
+		st.Reason = "suspended"
+	case f.hasSubscription():
+		st.Eligible = false
+		st.Reason = "subscribed"
+	case f.bill.pass != nil:
+		st.Eligible = false
+		if f.bill.pass.Active && f.now().Before(f.bill.pass.EndsAt) {
+			if f.bill.pass.Kind == "cloud_trial" {
+				st.Reason = "active"
+			} else {
+				st.Reason = "pass_active"
+			}
+		} else if f.bill.pass.Kind == "cloud_trial" {
+			st.Reason = "already_used"
+		} else {
+			st.Reason = "had_pass"
+		}
+	}
+	return &st
+}
+
+func (f *Fake) activateCloudTrialLocked() (*PassGrantView, *apiError) {
+	st := f.cloudTrialJSON()
+	if st == nil || !st.Eligible {
+		reason := "disabled"
+		if st != nil && st.Reason != "" {
+			reason = st.Reason
+		}
+		switch reason {
+		case "trial_seats_full":
+			return nil, errf("capacity", "Free cloud trial spots are full right now. Start a card-backed trial at %s/billing or join the waitlist.", FakeDashboard).
+				withDetail(map[string]any{"reason": reason, "card_available": st != nil && st.CardAvailable})
+		case "fleet_full":
+			return nil, errf("capacity", "repose is full; no seats are free.").withDetail(map[string]any{"reason": reason})
+		case "suspended":
+			return nil, errf("payment_required", "Your account is suspended.").withDetail(map[string]any{"reason": reason})
+		case "github_too_new", "github_no_activity", "no_github", "github_unverified":
+			return nil, errf("forbidden", "This GitHub account is not eligible for a cardless cloud trial. Choose a plan at %s/billing.", FakeDashboard).
+				withDetail(map[string]any{"reason": reason, "card_available": st != nil && st.CardAvailable})
+		default:
+			return nil, errf("conflict", "Cardless cloud trial is not available on this account.").withDetail(map[string]any{"reason": reason})
+		}
+	}
+	now := f.now().UTC()
+	disk := st.DiskGB
+	egress := st.EgressGB
+	f.bill.pass = &PassGrantView{
+		Plan:     "solo",
+		Kind:     "cloud_trial",
+		Seats:    1,
+		DiskGB:   &disk,
+		EgressGB: &egress,
+		StartsAt: now,
+		EndsAt:   now.Add(time.Duration(st.Days) * 24 * time.Hour),
+		Active:   true,
+	}
+	f.bill.seatsHeld++
+	f.bill.trialSeatsHeld++
+	f.bill.waitlist = nil
+	return f.passJSON(), nil
+}
+
+func (f *Fake) billingActivateCloudTrial(w http.ResponseWriter, r *http.Request) *apiError {
+	if e := f.billingDisabled(); e != nil {
+		return e
+	}
+	p, e := f.activateCloudTrialLocked()
+	if e != nil {
+		return e
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"pass": p, "cloud_trial": f.cloudTrialJSON()})
+	return nil
 }
 
 func (f *Fake) publicPass(w http.ResponseWriter, r *http.Request) *apiError {

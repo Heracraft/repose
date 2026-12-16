@@ -92,11 +92,11 @@ func TestBillingGateBlocksCompute(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := e.h.Pool.Exec(ctx, `insert into usage_hours (project_id, hour, class, running_seconds, gb_alloc, egress_bytes, cost_cents, period_start, period_end, price_version)
-		values ($1, $2, 'large', 3600, 40, $3, 0, $2, $4, 'plan-v1')`, pid, periodStart, int64(1000)<<30, periodEnd); err != nil {
+		values ($1, $2, 'large', 3600, 40, $3, 0, $2, $4, 'plan-v1')`, pid, periodStart, int64(4000)<<30, periodEnd); err != nil {
 		t.Fatal(err)
 	}
 	r = e.do(t, tok, "POST", "/projects/"+pid+"/start", nil)
-	if r.status != 402 || errDetail(r, "reason") != "egress_limit" || !strings.Contains(errMessage(r), "four times the Solo plan's 250 GB allowance") {
+	if r.status != 402 || errDetail(r, "reason") != "egress_limit" || !strings.Contains(errMessage(r), "four times the Solo plan's 1000 GB allowance") {
 		t.Fatalf("egress_limit: %d %s", r.status, r.raw)
 	}
 	if _, err := e.h.Pool.Exec(ctx, "delete from usage_hours where project_id = $1", pid); err != nil {
@@ -281,7 +281,7 @@ func TestBillingRoutes(t *testing.T) {
 		t.Fatalf("usage disk: %v", u)
 	}
 	plans := r.body["plans"].([]any)
-	if len(plans) != 3 || plans[0].(map[string]any)["available"] != true || plans[1].(map[string]any)["price_cents"] != float64(8900) || plans[2].(map[string]any)["price_cents"] != float64(16900) {
+	if len(plans) != 3 || plans[0].(map[string]any)["available"] != true || plans[0].(map[string]any)["price_cents"] != float64(2900) || plans[0].(map[string]any)["annual_price_cents"] != float64(27600) || plans[1].(map[string]any)["price_cents"] != float64(5500) || plans[2].(map[string]any)["price_cents"] != float64(10900) {
 		t.Fatalf("plans: %v", plans)
 	}
 	// Checkout: unknown plan, then the hosted checkout's URL, with the
@@ -387,7 +387,7 @@ func TestBillingRoutes(t *testing.T) {
 		t.Fatalf("overview subscription: %v", sub)
 	}
 	usage := r.body["usage"].(map[string]any)
-	if usage["memory_gb"] != float64(8) || usage["egress_included_gb"] != float64(250) || usage["project_limit"] != float64(billing.ProjectCap) {
+	if usage["memory_gb"] != float64(8) || usage["egress_included_gb"] != float64(1000) || usage["project_limit"] != float64(billing.ProjectCap) {
 		t.Fatalf("usage: %v", usage)
 	}
 	// Upgrade to plus, then cancel and resume, then the portal and invoices.
@@ -495,5 +495,72 @@ func TestProjectCarriesRunningSeconds(t *testing.T) {
 		if _, ok := raw[k]; !ok {
 			t.Errorf("Project lacks %s", k)
 		}
+	}
+}
+
+func TestBillingAnnualAndLegacyHTTP(t *testing.T) {
+	f := newFakePolar(t)
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		cfg := f.cfg
+		p := billing.NewPolar(cfg, d.Log)
+		seats := &billing.SubscriptionSeats{Pool: d.Pool, Total: 30}
+		overage := billing.NewOverage(d.Pool, p, cfg, d.Engine, d.Metrics, d.Log)
+		d.Billing = billing.NewService(d.Pool, p, cfg, seats, overage, d.Log)
+		d.Webhooks = billing.NewWebhooks(d.Pool, cfg, d.Metrics, d.Log)
+		d.Webhooks.Stop = d.Engine
+		d.Gate = billing.NewGate(d.Pool, cfg, d.Metrics, d.Log)
+	})
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-ann", "ann-dev")
+	e.subscribe(t, "sub-ann", "")
+
+	// Invalid interval -> 400 invalid.
+	if r := e.do(t, tok, "POST", "/billing/checkout", map[string]any{"plan": "solo", "interval": "week"}); r.status != 400 || errCode(r) != "invalid" {
+		t.Fatalf("bad interval checkout: %d %s", r.status, r.raw)
+	}
+	// Annual checkout picks prod_plus_annual_test.
+	r := e.do(t, tok, "POST", "/billing/checkout", map[string]any{"plan": "plus", "interval": "year"})
+	if r.status != 200 || f.body("POST /checkouts/")["products"].([]any)[0] != "prod_plus_annual_test" {
+		t.Fatalf("annual checkout: %d %s body=%v", r.status, r.raw, f.body("POST /checkouts/"))
+	}
+
+	// Deliver legacy $49 Solo subscription via webhook and verify GET /billing + GET /me.
+	var uid string
+	if err := e.h.Pool.QueryRow(ctx, "select id from users where logto_sub = 'sub-ann'").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	subID := f.addSubscription(uid, "cus_ann", "prod_solo_legacy_49", "active")
+	sd := f.subData(subID, uid, "cus_ann", "prod_solo_legacy_49", "active")
+	sd["amount"] = 4900
+	sd["recurring_interval"] = "month"
+	evID, body := f.event("subscription.active", sd)
+	if r := e.doRaw(t, "POST", "/billing/webhook", body, f.sign(evID, body)); r.status != 200 {
+		t.Fatalf("legacy webhook: %d %s", r.status, r.raw)
+	}
+	ov := e.do(t, tok, "GET", "/billing", nil)
+	sub := ov.body["subscription"].(map[string]any)
+	if sub["plan"] != "solo" || sub["billing_interval"] != "month" || sub["price_cents"] != float64(4900) || sub["next_charge_cents"] != float64(4900) {
+		t.Fatalf("legacy GET /billing: %v", sub)
+	}
+
+	// Switch Solo/month -> Solo/year immediately via POST /billing/plan.
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "solo", "interval": "year"})
+	if r.status != 200 || r.body["plan"] != "solo" || r.body["billing_interval"] != "year" || r.body["scheduled_plan"] != nil {
+		t.Fatalf("switch to annual: %d %s", r.status, r.raw)
+	}
+	me := e.do(t, tok, "GET", "/me", nil)
+	if me.body["billing"].(map[string]any)["billing_interval"] != "year" {
+		t.Fatalf("GET /me billing_interval: %v", me.body["billing"])
+	}
+
+	// Upgrading tier while switching annual -> monthly is refused (I-2360).
+	if r := e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "plus", "interval": "month"}); r.status != 409 || errDetail(r, "reason") != "annual_upgrade_interval" {
+		t.Fatalf("annual->monthly tier upgrade should be refused: %d %s", r.status, r.raw)
+	}
+
+	// Switch Solo/year -> Solo/month schedules at renewal.
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "solo", "interval": "month"})
+	if r.status != 200 || r.body["billing_interval"] != "year" || r.body["scheduled_plan"] != "solo" || r.body["scheduled_interval"] != "month" {
+		t.Fatalf("schedule annual->monthly: %d %s", r.status, r.raw)
 	}
 }

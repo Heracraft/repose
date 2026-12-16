@@ -99,6 +99,11 @@ type Dialer interface {
 // Session is one live connection to a guest's guestd.
 type Session interface {
 	Ping(ctx context.Context) (*guestdv1.PingResult, error)
+	// PingClock sends Ping with clock_unix_ns set so guestd steps the guest
+	// clock and touches desktop idle stamps in-process without forking a
+	// shell (DECISIONS I-2353). Older guestd ignores the field and returns
+	// ClockSet=false.
+	PingClock(ctx context.Context, unixNs int64) (*guestdv1.PingResult, error)
 	Freeze(ctx context.Context) error
 	Thaw(ctx context.Context) error
 	Switch(ctx context.Context, closure string, forceReboot bool, registration []byte) (*guestdv1.SwitchResult, error)
@@ -242,7 +247,11 @@ func (s *session) call(ctx context.Context, timeout time.Duration, req *guestdv1
 var Features = []string{"question_secret", "connectors"}
 
 func (s *session) Ping(ctx context.Context) (*guestdv1.PingResult, error) {
-	r, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_Ping{Ping: &guestdv1.Ping{Features: Features}}})
+	return s.PingClock(ctx, 0)
+}
+
+func (s *session) PingClock(ctx context.Context, unixNs int64) (*guestdv1.PingResult, error) {
+	r, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_Ping{Ping: &guestdv1.Ping{Features: Features, ClockUnixNs: unixNs}}})
 	if err != nil {
 		return nil, err
 	}

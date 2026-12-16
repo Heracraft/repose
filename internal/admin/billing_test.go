@@ -36,7 +36,7 @@ func TestBillingSubcommands(t *testing.T) {
 	t.Setenv("POLAR_PRODUCT_PRO", "prod_pro_test")
 	t.Setenv("POLAR_DISCOUNT_INTRO", "dsc_intro_test")
 
-	// A Solo account with a project, an hour of usage and 260 GB egress.
+	// A Solo account with a project, an hour of usage and 1010 GB egress.
 	uid, pid, gid := store.NewID(), store.NewID(), store.NewID()
 	hour := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Hour)
 	periodStart := hour.AddDate(0, 0, -10)
@@ -58,7 +58,7 @@ func TestBillingSubcommands(t *testing.T) {
 	}
 	for m := 0; m < 60; m++ {
 		if _, err := h.Pool.Exec(ctx, `insert into meter_samples (ts, project_id, host_id, state, class, disk_alloc, net_tx, guestd_ok)
-			values ($1, $2, $3, 'running', 'large', $4, $5, true)`, hour.Add(time.Duration(m)*time.Minute), pid, store.NewID(), int64(40)<<30, (int64(260)<<30)/60); err != nil {
+			values ($1, $2, $3, 'running', 'large', $4, $5, true)`, hour.Add(time.Duration(m)*time.Minute), pid, store.NewID(), int64(40)<<30, (int64(1010)<<30)/60); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -70,17 +70,17 @@ func TestBillingSubcommands(t *testing.T) {
 	}
 	// show prints the subscription, the period and the overage arithmetic.
 	out, err = run(t, e, "billing", "show", "payer")
-	if err != nil || !strings.Contains(out, "sub_payer solo active") || !strings.Contains(out, "8 of 8 GB: ledger (large)") || !strings.Contains(out, "= 10 GB x 5 cents = 50 cents") {
+	if err != nil || !strings.Contains(out, "sub_payer solo active") || !strings.Contains(out, "8 of 8 GB: ledger (large)") || !strings.Contains(out, "= 10 GB x 2 cents = 20 cents") {
 		t.Fatalf("show: %s %v", out, err)
 	}
 	// explain prints the row's inputs and the period's overage.
 	out, err = run(t, e, "billing", "explain", "ledger", hour.Format("2006-01-02T15"))
-	if err != nil || !strings.Contains(out, "60 running samples x 60") || !strings.Contains(out, "no hourly price") || !strings.Contains(out, "= 10 GB x 5 cents = 50 cents") {
+	if err != nil || !strings.Contains(out, "60 running samples x 60") || !strings.Contains(out, "no hourly price") || !strings.Contains(out, "= 10 GB x 2 cents = 20 cents") {
 		t.Fatalf("explain: %s %v", out, err)
 	}
 	// overage-now sends the line once.
 	out, err = run(t, e, "billing", "overage-now", "payer")
-	if err != nil || !strings.Contains(out, "sent 10 GB over = 50 cents to Polar") || !strings.Contains(out, "(event overage:sub_payer:") {
+	if err != nil || !strings.Contains(out, "sent 10 GB over = 20 cents to Polar") || !strings.Contains(out, "(event overage:sub_payer:") {
 		t.Fatalf("overage-now: %s %v", out, err)
 	}
 	if fake.events != 1 || fake.lastGB != 10 || fake.lastCustomer != uid.String() {
@@ -105,15 +105,23 @@ func TestBillingSubcommands(t *testing.T) {
 	// the same; production is refused without --production; a missing
 	// environment is a usage error.
 	out, err = run(t, e, "billing", "polar-bootstrap", "--webhook-url", "https://api.test/v1/billing/webhook")
-	if err != nil || !strings.Contains(out, "POLAR_PRODUCT_SOLO=prod_") || !strings.Contains(out, "POLAR_DISCOUNT_INTRO=dsc_") || !strings.Contains(out, "POLAR_WEBHOOK_SECRET=whsec_made") || strings.Contains(out, "polar_oat_admin_test") {
+	if err != nil || !strings.Contains(out, "POLAR_PRODUCT_SOLO=prod_") || !strings.Contains(out, "POLAR_PRODUCT_SOLO_ANNUAL=prod_") || !strings.Contains(out, "POLAR_WEBHOOK_SECRET=whsec_made") || strings.Contains(out, "polar_oat_admin_test") {
 		t.Fatalf("bootstrap: %s %v", out, err)
 	}
-	// The catalog is one product per plan plus four: the organization,
-	// the overage meter, the introductory discount and the webhook
-	// endpoint. Derived from the plan table, so adding a plan moves this
-	// count with it rather than failing a literal here (the Own hardware
-	// plan did, I-1364).
-	wantFound := fmt.Sprintf("created 0 object(s), found %d", len(billing.Plans)+4)
+	// The catalog is one monthly product per plan, one annual product per
+	// plan with AnnualPriceCents > 0, plus three: organization, overage meter,
+	// and webhook endpoint (plus intro discount when any plan has IntroMonths > 0).
+	annualCount := 0
+	introCount := 0
+	for _, p := range billing.Plans {
+		if p.HasAnnual() {
+			annualCount++
+		}
+		if p.IntroMonths > 0 {
+			introCount = 1
+		}
+	}
+	wantFound := fmt.Sprintf("created 0 object(s), found %d", len(billing.Plans)+annualCount+3+introCount)
 	again, err := run(t, e, "billing", "polar-bootstrap", "--webhook-url", "https://api.test/v1/billing/webhook")
 	if err != nil || !strings.Contains(again, wantFound) {
 		t.Fatalf("bootstrap rerun: want %q in\n%s\n%v", wantFound, again, err)

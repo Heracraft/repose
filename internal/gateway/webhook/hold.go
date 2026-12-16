@@ -97,6 +97,17 @@ func (h *Handler) baseCtx() context.Context {
 // hold (a cap, or a body it could not read), which the caller answers as
 // before.
 func (h *Handler) hold(w http.ResponseWriter, r *http.Request, d *delivery, route Route, rest string) bool {
+	return h.holdWithWake(w, r, d, route, rest, "repose: the machine is starting; this event runs when it is up", nil, time.Time{})
+}
+
+// holdWaking holds a trigger delivery whose frozen machine is still thawing
+// past TriggerWakeRace, waiting on the already in-flight wakeCh before
+// delivering (DECISIONS I-2352).
+func (h *Handler) holdWaking(w http.ResponseWriter, r *http.Request, d *delivery, route Route, rest string, wakeCh <-chan error, wakeStarted time.Time) bool {
+	return h.holdWithWake(w, r, d, route, rest, "repose: the machine is waking; this event runs when it is up", wakeCh, wakeStarted)
+}
+
+func (h *Handler) holdWithWake(w http.ResponseWriter, r *http.Request, d *delivery, route Route, rest, msg string, wakeCh <-chan error, wakeStarted time.Time) bool {
 	if !h.holds.acquire(route.ProjectID) {
 		return false
 	}
@@ -119,10 +130,10 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, d *delivery, rout
 	d.bytesIn = n
 	// `started` is the word the api already knows for "the machine is
 	// coming up for this delivery"; it writes no skipped run.
-	h.refuse(w, d, http.StatusAccepted, "started", "repose: the machine is starting; this event runs when it is up", 0)
-	h.cfg.Log.Info("webhook delivery held for a starting machine", "event", "webhook_held",
+	h.refuse(w, d, http.StatusAccepted, "started", msg, 0)
+	h.cfg.Log.Info("webhook delivery held for a waking or starting machine", "event", "webhook_held",
 		"project_id", route.ProjectID, "route_id", route.RouteID)
-	go h.deliverHeld(held, route, rest, d.prefix)
+	go h.deliverHeld(held, route, rest, d.prefix, wakeCh, wakeStarted)
 	return true
 }
 
@@ -130,13 +141,40 @@ func (h *Handler) hold(w http.ResponseWriter, r *http.Request, d *delivery, rout
 // Its record is a second delivery on the route: the receiver's own
 // answer once it ran, or what kept it from running, which for a trigger
 // becomes the skipped run its owner reads.
-func (h *Handler) deliverHeld(r *http.Request, route Route, rest, prefix string) {
+func (h *Handler) deliverHeld(r *http.Request, route Route, rest, prefix string, wakeCh <-chan error, wakeStarted time.Time) {
 	defer h.holds.release(route.ProjectID)
 	ctx, cancel := context.WithTimeout(h.baseCtx(), h.holdFor())
 	defer cancel()
 	d := &delivery{routeID: route.RouteID, project: route.ProjectID, prefix: prefix, bytesIn: r.ContentLength, held: true}
 	status, outcome := http.StatusServiceUnavailable, "stopped"
-	tick := time.NewTimer(h.holdPoll())
+	deliveryOutcome := "delivered"
+	initialWait := h.holdPoll()
+	if wakeCh != nil {
+		status, outcome = http.StatusServiceUnavailable, "wake_failed"
+		select {
+		case <-ctx.Done():
+			d.started, d.status, d.outcome = h.clock(), status, outcome
+			h.finish(d)
+			return
+		case err := <-wakeCh:
+			if err == nil {
+				h.states.invalidate(route.ProjectID)
+				if h.cfg.Metric != nil && !wakeStarted.IsZero() {
+					h.cfg.Metric.WebhookWakeSeconds.Observe(h.clock().Sub(wakeStarted).Seconds())
+				}
+				deliveryOutcome = "woke"
+				initialWait = 0
+			} else if isPlanLimit(err) {
+				d.started, d.status, d.outcome = h.clock(), http.StatusServiceUnavailable, "plan_limit"
+				h.finish(d)
+				return
+			} else {
+				h.cfg.Log.Warn("held machine did not wake for a delivery", "event", "guest_wake_fail",
+					"project_id", route.ProjectID, "route_id", route.RouteID, "err", err.Error())
+			}
+		}
+	}
+	tick := time.NewTimer(initialWait)
 	defer tick.Stop()
 	for {
 		select {
@@ -171,9 +209,26 @@ func (h *Handler) deliverHeld(r *http.Request, route Route, rest, prefix string)
 			continue
 		}
 		if st.Resting {
-			if err := h.cfg.API.WebhookWake(ctx, route.ProjectID); err != nil {
+			woke := h.clock()
+			wctx, wcancel := context.WithTimeout(ctx, HeldWakeBudget)
+			err := h.cfg.API.WebhookWake(wctx, route.ProjectID)
+			wcancel()
+			if err != nil {
+				if isPlanLimit(err) {
+					d.started, d.status, d.outcome = h.clock(), http.StatusServiceUnavailable, "plan_limit"
+					h.finish(d)
+					return
+				}
 				status, outcome = http.StatusServiceUnavailable, "wake_failed"
 				continue
+			}
+			h.states.invalidate(route.ProjectID)
+			if h.cfg.Metric != nil {
+				h.cfg.Metric.WebhookWakeSeconds.Observe(h.clock().Sub(woke).Seconds())
+			}
+			deliveryOutcome = "woke"
+			if s2, err := h.states.lookup(ctx, h.cfg.API, route.ProjectID); err == nil && s2.GuestIP != "" {
+				st = s2
 			}
 		}
 		conn, err := h.cfg.Dial.DialGuestPort(ctx, route.ProjectID, st.Login, st.GuestIP, route.Port)
@@ -183,7 +238,7 @@ func (h *Handler) deliverHeld(r *http.Request, route Route, rest, prefix string)
 			continue
 		}
 		d.started = h.clock()
-		h.exchange(discardWriter{h: http.Header{}}, r.WithContext(ctx), d, route, conn, rest, "delivered")
+		h.exchange(discardWriter{h: http.Header{}}, r.WithContext(ctx), d, route, conn, rest, deliveryOutcome)
 		return
 	}
 }

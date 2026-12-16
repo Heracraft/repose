@@ -209,6 +209,9 @@ func ResizeClassCmd(ctx context.Context, e *Env, projectArg, class string, confi
 	if err != nil {
 		return err
 	}
+	if err := refuseSelfTarget(e, []*Project{project}, "resize"); err != nil {
+		return err
+	}
 	s := project.Slug
 	if unsized(project) {
 		// A machine on a host of the account's own has no size (I-1632):

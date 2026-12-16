@@ -877,6 +877,45 @@ export function threeWayMergeWorkspaceState(
 }
 
 /**
+ * Reconciles an in-memory `WorkspaceSyncMeta` against a freshly loaded
+ * `localStorage` copy (e.g. written by a sibling browser window/tab). Never
+ * downgrades `revision` for the same account, and preserves `dirty: true` when
+ * either copy recorded pending edits at the same revision.
+ */
+export function mergeWorkspaceSyncMeta(
+	current: WorkspaceSyncMeta,
+	stored: WorkspaceSyncMeta
+): WorkspaceSyncMeta {
+	// Account switched in a sibling tab: adopt the stored account metadata.
+	if (current.userId && stored.userId && current.userId !== stored.userId) {
+		return stored;
+	}
+	if (stored.revision > current.revision) {
+		return {
+			...stored,
+			userId: stored.userId ?? current.userId,
+			baseState: stored.baseState ?? current.baseState
+		};
+	}
+	if (current.revision > stored.revision) {
+		return {
+			...current,
+			userId: current.userId ?? stored.userId,
+			baseState: current.baseState ?? stored.baseState
+		};
+	}
+	return {
+		version: 1,
+		userId: stored.userId ?? current.userId,
+		revision: current.revision,
+		etag: stored.etag ?? current.etag,
+		syncedAt: stored.syncedAt ?? current.syncedAt,
+		dirty: Boolean(current.dirty || stored.dirty),
+		baseState: stored.baseState ?? current.baseState
+	};
+}
+
+/**
  * Reconciles current local state + sync metadata with a remote GET response
  * from `/v1/me/workspace-state`.
  */
@@ -989,7 +1028,23 @@ export function reconcileRemoteWorkspaceState(
 		};
 	}
 
-	// Server moved ahead (or was reset).
+	// Stale GET response from an older revision (e.g., an in-flight GET that
+	// resolved after a local PUT already advanced revision): never downgrade
+	// revision or overwrite newer local state with an older server snapshot.
+	if (remoteRev < meta.revision) {
+		return {
+			state: local,
+			nextMeta: {
+				...meta,
+				userId: remote.user_id || meta.userId
+			},
+			changedLocal: false,
+			needsPush: meta.dirty,
+			baseRevision: meta.revision
+		};
+	}
+
+	// Server moved ahead.
 	if (!meta.dirty) {
 		return {
 			state: remoteState,
@@ -1009,8 +1064,11 @@ export function reconcileRemoteWorkspaceState(
 	}
 
 	// Local has unpushed edits AND server moved ahead -> 3-way merge.
-	const base = meta.baseState ?? local;
-	const merged = threeWayMergeWorkspaceState(base, local, remoteState);
+	// If baseState is absent, fall back to a union merge instead of treating
+	// local as base (which would discard all local groups and edits).
+	const merged = meta.baseState
+		? threeWayMergeWorkspaceState(meta.baseState, local, remoteState)
+		: mergeFirstSyncState(local, remoteState);
 	const needsPush = !syncedStatesEqual(merged, remoteState);
 	return {
 		state: merged,

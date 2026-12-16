@@ -194,3 +194,106 @@ func TestFirstSignInCreatesUserAndCollisionsSuffix(t *testing.T) {
 		t.Fatal("a user row was created despite the provider failure")
 	}
 }
+
+func TestGitHubIdentityParsingAndRefresh(t *testing.T) {
+	pool := testdb.Open(t)
+	f := logto.New(aud)
+	defer f.Close()
+	created := time.Now().UTC().AddDate(0, 0, -180).Truncate(time.Second)
+	intPtr := func(v int) *int { return &v }
+	f.AddUser("sub-gh-ok", logto.User{
+		Email:             "ok@example.com",
+		GithubLogin:       "dev-ok",
+		GithubUserID:      9876543,
+		GithubCreatedAt:   &created,
+		GithubPublicRepos: intPtr(4),
+		GithubPublicGists: intPtr(2),
+		GithubType:        "User",
+	})
+	f.AddUser("sub-gh-mismatch", logto.User{
+		Email:              "mm@example.com",
+		GithubLogin:        "dev-mm",
+		GithubUserID:       1111,
+		OverrideUserInfoID: 2222,
+		GithubCreatedAt:    &created,
+		GithubPublicRepos:  intPtr(5),
+	})
+	f.AddUser("sub-gh-bot", logto.User{
+		Email:             "bot@example.com",
+		GithubLogin:       "dev-bot",
+		GithubUserID:      3333,
+		GithubCreatedAt:   &created,
+		GithubPublicRepos: intPtr(5),
+		GithubType:        "Bot",
+	})
+	p := auth.NewProvisioner(pool, auth.NewLogtoManagement(f.Issuer(), "m2m", "secret", nil))
+	ctx := context.Background()
+
+	u, err := p.EnsureUser(ctx, "sub-gh-ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.GithubUserID == nil || *u.GithubUserID != 9876543 {
+		t.Fatalf("GithubUserID = %v, want 9876543", u.GithubUserID)
+	}
+	if u.GithubCreatedAt == nil || !u.GithubCreatedAt.Equal(created) {
+		t.Fatalf("GithubCreatedAt = %v, want %v", u.GithubCreatedAt, created)
+	}
+	if u.GithubPublicRepos == nil || *u.GithubPublicRepos != 4 || u.GithubPublicActivity == nil || *u.GithubPublicActivity != 6 {
+		t.Fatalf("repos=%v activity=%v, want 4 and 6", u.GithubPublicRepos, u.GithubPublicActivity)
+	}
+
+	// Mismatched userId vs userInfo.id fails closed (no GithubUserID persisted).
+	mm, err := p.EnsureUser(ctx, "sub-gh-mismatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mm.GithubUserID != nil {
+		t.Fatalf("mismatched identity persisted GithubUserID=%d", *mm.GithubUserID)
+	}
+
+	// Bot account fails closed (no GithubUserID persisted).
+	bot, err := p.EnsureUser(ctx, "sub-gh-bot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bot.GithubUserID != nil {
+		t.Fatalf("bot identity persisted GithubUserID=%d", *bot.GithubUserID)
+	}
+
+	// RefreshGitHub respects cooldown, updates activity after cooldown, and never overwrites GithubUserID.
+	f.AddUser("sub-gh-ok", logto.User{
+		Email:             "ok@example.com",
+		GithubLogin:       "dev-ok-renamed",
+		GithubUserID:      5555555, // attempted ID change must be ignored by coalesce
+		GithubCreatedAt:   &created,
+		GithubPublicRepos: intPtr(9),
+		GithubPublicGists: intPtr(1),
+		GithubType:        "User",
+	})
+	now := time.Now().UTC()
+	refreshed, err := p.RefreshGitHub(ctx, u, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *refreshed.GithubPublicRepos != 4 {
+		t.Fatalf("cooldown bypassed: repos=%d want 4", *refreshed.GithubPublicRepos)
+	}
+	// Backdate github_checked_at past cooldown.
+	if _, err := pool.Exec(ctx, "update users set github_checked_at = now() - interval '20 minutes' where id = $1", u.ID); err != nil {
+		t.Fatal(err)
+	}
+	u.GithubCheckedAt = ptrTime(now.Add(-20 * time.Minute))
+	refreshed, err = p.RefreshGitHub(ctx, u, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.GithubUserID == nil || *refreshed.GithubUserID != 9876543 {
+		t.Fatalf("GithubUserID overwritten on refresh: %v", refreshed.GithubUserID)
+	}
+	if refreshed.GithubPublicRepos == nil || *refreshed.GithubPublicRepos != 9 || refreshed.GithubPublicActivity == nil || *refreshed.GithubPublicActivity != 10 {
+		t.Fatalf("refresh did not update repos/activity: repos=%v activity=%v", refreshed.GithubPublicRepos, refreshed.GithubPublicActivity)
+	}
+}
+
+func ptrTime(t time.Time) *time.Time { return &t }

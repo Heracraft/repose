@@ -20,6 +20,7 @@ export interface WorkspaceHistorySnapshot {
 	inspectorFullWidth: boolean;
 	overlay: WorkspaceOverlayKind;
 	transientId: number | null;
+	transientDepth?: number;
 }
 
 export interface WorkspaceHistoryEntry extends WorkspaceHistorySnapshot {
@@ -77,6 +78,7 @@ export function isWorkspaceHistoryEntry(raw: unknown): raw is WorkspaceHistoryEn
 		return false;
 	}
 	if (o.transientId !== null && typeof o.transientId !== 'number') return false;
+	if (o.transientDepth !== undefined && typeof o.transientDepth !== 'number') return false;
 	return true;
 }
 
@@ -92,7 +94,9 @@ export function snapshotsEqual(a: WorkspaceHistorySnapshot, b: WorkspaceHistoryS
 		a.fileTabId === b.fileTabId &&
 		a.inspectorFullWidth === b.inspectorFullWidth &&
 		a.overlay === b.overlay &&
-		a.transientId === b.transientId
+		a.transientId === b.transientId &&
+		(a.transientDepth ?? (a.overlay === 'transient' ? 1 : 0)) ===
+			(b.transientDepth ?? (b.overlay === 'transient' ? 1 : 0))
 	);
 }
 
@@ -132,7 +136,8 @@ export function canonicalizeSnapshot(
 		fileTabId: fileOpen ? s.fileTabId : null,
 		inspectorFullWidth: !isMobile && inspectorMode !== null ? s.inspectorFullWidth : false,
 		overlay: s.overlay,
-		transientId: s.overlay === 'transient' ? s.transientId : null
+		transientId: s.overlay === 'transient' ? s.transientId : null,
+		transientDepth: s.overlay === 'transient' ? (s.transientDepth ?? 1) : 0
 	};
 }
 
@@ -169,7 +174,11 @@ export function classifyHistoryTransition(
 	}
 
 	// Overlay transitions (command palette, machine switcher, new machine modal, find, lightboxes).
-	if (prev.overlay !== next.overlay || prev.transientId !== next.transientId) {
+	if (
+		prev.overlay !== next.overlay ||
+		prev.transientId !== next.transientId ||
+		(prev.transientDepth ?? 0) !== (next.transientDepth ?? 0)
+	) {
 		if (prev.overlay === null && next.overlay !== null) {
 			return 'push';
 		}
@@ -178,10 +187,12 @@ export function classifyHistoryTransition(
 			// Command Palette): replace the ephemeral overlay entry so Back skips the palette.
 			return 'replace';
 		}
-		// Nested transient overlay (e.g. lightbox opened on top of another overlay) pushes.
+		// Nested transient overlay (stack depth increased) pushes; swapping one transient
+		// overlay for another at the same depth (e.g. mobile action sheet -> ConfirmDialog) replaces.
 		if (
 			prev.overlay === 'transient' &&
 			next.overlay === 'transient' &&
+			(next.transientDepth ?? 1) > (prev.transientDepth ?? 1) &&
 			(next.transientId ?? 0) > (prev.transientId ?? 0)
 		) {
 			return 'push';

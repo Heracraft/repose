@@ -62,13 +62,18 @@ func (s *session) end(reason string) {
 	s.cancel()
 }
 
-// Channel types relayed in each direction (06-gateway-edge.md §5.4).
-// auth-agent@openssh.com is not among them: agent forwarding is refused
-// outright (I-247), so nothing in a guest can ask the laptop's agent to
-// sign, even behind a client that still sends ForwardAgent.
+// Channel types relayed in each direction (06-gateway-edge.md §5.4, I-2355).
+// Clients may open sessions, TCP local forwards (direct-tcpip), and Unix-socket
+// local forwards (direct-streamlocal@openssh.com). Guest-initiated channels stay
+// limited to forwarded-tcpip: auth-agent@openssh.com (I-247) and
+// forwarded-streamlocal@openssh.com are rejected outright.
 var (
-	clientChannelTypes = map[string]bool{"session": true, "direct-tcpip": true}
-	guestChannelTypes  = map[string]bool{"forwarded-tcpip": true}
+	clientChannelTypes = map[string]bool{
+		"session":                        true,
+		"direct-tcpip":                   true,
+		"direct-streamlocal@openssh.com": true,
+	}
+	guestChannelTypes = map[string]bool{"forwarded-tcpip": true}
 )
 
 // run dials the guest and relays until either side closes, the session

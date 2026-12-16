@@ -104,6 +104,7 @@ type strayStopped struct {
 // is what a stray is the cause of). A herdr client arrives over SSH and is
 // in the SSH count, so "no multiplexer client" needs no third term.
 func (w *Watcher) strayQuiet(sshSessions uint32) bool {
+	wsPeers, _ := w.workspaceSignals()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if sshSessions > 0 || w.clients > 0 {
@@ -114,13 +115,19 @@ func (w *Watcher) strayQuiet(sshSessions uint32) bool {
 			return false
 		}
 	}
+	for _, p := range wsPeers {
+		if p.State != StateIdle && p.State != StateNeedsInput {
+			return false
+		}
+	}
 	return true
 }
 
-// agentWorking reports whether any agent, in a window or outside one
-// (the registry, DECISIONS I-1676), is in a state the freeze counts as
-// work: anything but idle and needs_input.
+// agentWorking reports whether any agent, in a window, in Workspace, or
+// outside one (the registry, DECISIONS I-1676, I-2584), is in a state the
+// freeze counts as work: anything but idle and needs_input.
 func (w *Watcher) agentWorking() bool {
+	wsPeers, ownedPIDs := w.workspaceSignals()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, ws := range w.windows {
@@ -129,7 +136,15 @@ func (w *Watcher) agentWorking() bool {
 		}
 	}
 	for _, r := range w.agents {
+		if len(ownedPIDs) > 0 && w.inOwnedPIDs(r.pid, ownedPIDs) {
+			continue
+		}
 		if r.state != StateIdle && r.state != StateNeedsInput {
+			return true
+		}
+	}
+	for _, p := range wsPeers {
+		if p.State != StateIdle && p.State != StateNeedsInput {
 			return true
 		}
 	}

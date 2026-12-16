@@ -19,6 +19,7 @@
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import type { BillingInterval } from '$lib/api/types';
 	import { price, gbs } from '$lib/format';
 	import { memoryLine, planSize, type PlanFigures, type PlanId } from '$lib/plans';
 
@@ -28,6 +29,7 @@
 		action,
 		compare,
 		introEligible = false,
+		interval = 'month',
 		variant = 'app',
 		level = 2,
 		label = 'Plans'
@@ -41,6 +43,8 @@
 		compare?: { runningGB: number; diskHeldGB: number };
 		/** The introductory price applies to this visitor's checkout (I-497). */
 		introEligible?: boolean;
+		/** Selected billing interval ('month' or 'year', I-2360). */
+		interval?: BillingInterval;
 		/** 'public' on the landing and in the docs; 'app' on /billing. */
 		variant?: 'public' | 'app';
 		/** The names' heading level: 3 under a section title, 2 under /billing's h1. */
@@ -48,12 +52,17 @@
 		label?: string;
 	} = $props();
 
-	const offer = (p: PlanFigures) => (introEligible ? p.intro : undefined);
+	const offer = (p: PlanFigures) => (introEligible && interval !== 'year' ? p.intro : undefined);
+	const annualFor = (p: PlanFigures) =>
+		interval === 'year' && p.annualPriceCents && p.annualPriceCents > 0
+			? p.annualPriceCents
+			: undefined;
 </script>
 
 <ul class="plans plans--{variant}" aria-label={label}>
 	{#each plans as p (p.id)}
 		{@const intro = offer(p)}
+		{@const annual = annualFor(p)}
 		{@const overRun = !!compare && compare.runningGB > p.memoryGB}
 		{@const overDisk = !!compare && compare.diskHeldGB > p.diskGB}
 		<li class="plan" class:current={current === p.id} data-testid="plan-{p.id}">
@@ -63,10 +72,16 @@
 			</div>
 			<p class="p-price">
 				{#if intro && variant === 'public'}<s class="was">{price(p.priceCents)}</s>{/if}
-				<span class="n">{price(intro ? intro.priceCents : p.priceCents)}</span>
+				<span class="n"
+					>{price(annual ? Math.round(annual / 12) : intro ? intro.priceCents : p.priceCents)}</span
+				>
 				<span class="per">a month</span>
 			</p>
-			{#if intro}
+			{#if annual}
+				<p class="p-then" data-testid="annual-{p.id}">
+					Billed <span class="nw">{price(annual)}</span> a year
+				</p>
+			{:else if intro}
 				<p class="p-then">
 					{#if variant === 'public'}
 						First {intro.months} months{#if intro.limit}, first {intro.limit} subscribers{/if}

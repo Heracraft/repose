@@ -203,7 +203,7 @@ describe('user docs', () => {
 		}
 		const billing = docBySlug('billing')!.html;
 		expect(billing).toContain('<td class="num">100 GB</td>');
-		expect(billing).toContain('<td class="num">$89</td>');
+		expect(billing).toContain('<td class="num">$55</td>');
 		expect(billing).not.toContain('<td class="num">Solo</td>');
 		// A heading over a column of figures sits right with them.
 		const machine = docBySlug('machine')!.html;

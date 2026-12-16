@@ -26,6 +26,7 @@ import (
 // trial_credit_cents is always 0 (kept one release).
 func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, error) {
 	now := s.now()
+	u = s.refreshGitHubForTrial(ctx, u, false)
 	sub, err := billing.LiveSubscription(ctx, s.d.Pool, u.ID)
 	if err != nil {
 		return nil, err
@@ -41,14 +42,20 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 	if u.BillingStatus != "exempt" {
 		passJSON = pass.JSON(now)
 	}
-	b := map[string]any{"status": u.BillingStatus, "plan": nil, "seats": 0, "period_end": nil, "trial_end": nil, "cancel_at": nil, "has_card": u.HasCard, "trial_credit_cents": 0,
+	cloudTrial, err := billing.EvaluateCloudTrial(ctx, s.d.Pool, u, s.d.Gate.Config(), s.trialSeats(), now)
+	if err != nil {
+		return nil, err
+	}
+	b := map[string]any{"status": u.BillingStatus, "plan": nil, "billing_interval": nil, "seats": 0, "period_end": nil, "trial_end": nil, "cancel_at": nil, "has_card": u.HasCard, "trial_credit_cents": 0,
 		// The Own hardware trial (I-1814): {days, ends_at}, ends_at null
 		// until the account's first host starts it.
 		"own_trial": billing.OwnTrialOf(u).JSON(),
 		// Hosted trial pass (I-2111): active or most recently ended pass, or null.
-		"pass": passJSON}
+		"pass": passJSON,
+		// Cardless 7-day Cloud Solo trial eligibility & caps (I-2361).
+		"cloud_trial": cloudTrial.JSON()}
 	if sub != nil {
-		b["plan"], b["seats"], b["period_end"], b["trial_end"], b["cancel_at"] = sub.Plan, sub.Seats, sub.PeriodEnd, sub.TrialEnd, sub.CancelAt
+		b["plan"], b["billing_interval"], b["seats"], b["period_end"], b["trial_end"], b["cancel_at"] = sub.Plan, sub.Interval(), sub.Seats, sub.PeriodEnd, sub.TrialEnd, sub.CancelAt
 	}
 	place, err := billing.WaitlistPlace(ctx, s.d.Pool, u.ID)
 	if err != nil {

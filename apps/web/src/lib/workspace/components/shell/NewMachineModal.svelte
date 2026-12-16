@@ -116,6 +116,9 @@
 				...(isGitHub ? { clone: !cloneBlocked } : undefined),
 				...(isHosted && hosts.length > 0 ? placementBody(runsOn) : undefined)
 			});
+			if (isHosted) {
+				void billingStore.refresh({ maxAge: 0 }).catch(() => {});
+			}
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Could not create machine.';
 		} finally {

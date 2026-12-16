@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	canonicalizeSnapshot,
 	classifyHistoryTransition,
@@ -7,6 +7,7 @@ import {
 	ShallowHistoryStack,
 	type WorkspaceHistorySnapshot
 } from './shallowRouter';
+import { transientOverlayRegistry } from './transientOverlay.svelte';
 
 function snap(overrides: Partial<WorkspaceHistorySnapshot> = {}): WorkspaceHistorySnapshot {
 	return {
@@ -108,6 +109,52 @@ describe('Workspace shallow routing classifier', () => {
 		expect(classifyHistoryTransition(palette, th1, th1, false)).toBe('back');
 		// Selecting Thread 2 from palette replaces the ephemeral palette entry
 		expect(classifyHistoryTransition(palette, th2, th1, false)).toBe('replace');
+	});
+
+	it('replaces on same-depth transient swap (sheet -> ConfirmDialog) and pushes only when depth increases', () => {
+		const chat = snap({ mobileTab: 'chat', overlay: null, transientId: null, transientDepth: 0 });
+		const sheet = snap({ mobileTab: 'chat', overlay: 'transient', transientId: 1, transientDepth: 1 });
+		const confirm = snap({ mobileTab: 'chat', overlay: 'transient', transientId: 2, transientDepth: 1 });
+		const nested = snap({ mobileTab: 'chat', overlay: 'transient', transientId: 3, transientDepth: 2 });
+
+		// Opening the action sheet pushes once.
+		expect(classifyHistoryTransition(chat, sheet, null, true)).toBe('push');
+		// Swapping the closed action sheet for ConfirmDialog at depth 1 replaces (no ghost Back step).
+		expect(classifyHistoryTransition(sheet, confirm, chat, true)).toBe('replace');
+		// Dismissing ConfirmDialog returns directly to chat -> pops the single overlay entry.
+		expect(classifyHistoryTransition(confirm, chat, chat, true)).toBe('back');
+		// Opening a nested overlay on top of an open one (depth 1 -> 2) still pushes.
+		expect(classifyHistoryTransition(confirm, nested, chat, true)).toBe('push');
+	});
+
+	it('tracks transientOverlayRegistry depth across register, swap, nested, and dismissAbove', () => {
+		transientOverlayRegistry.reset();
+		expect(transientOverlayRegistry.depth).toBe(0);
+		expect(transientOverlayRegistry.topId).toBeNull();
+
+		const d1 = vi.fn();
+		const d2 = vi.fn();
+		const unreg1 = transientOverlayRegistry.register(d1);
+		const id1 = transientOverlayRegistry.topId!;
+		expect(transientOverlayRegistry.depth).toBe(1);
+
+		// Nested overlay increases depth to 2.
+		const unreg2 = transientOverlayRegistry.register(d2);
+		expect(transientOverlayRegistry.depth).toBe(2);
+
+		// Unregistering the lower entry (sheet closing as dialog opens) drops depth back to 1.
+		unreg1();
+		expect(transientOverlayRegistry.depth).toBe(1);
+		expect(transientOverlayRegistry.topId).toBeGreaterThan(id1);
+
+		// dismissAbove(null) clears the remaining overlay and calls its dismiss handler.
+		transientOverlayRegistry.dismissAbove(null);
+		expect(d2).toHaveBeenCalledTimes(1);
+		expect(transientOverlayRegistry.depth).toBe(0);
+		expect(transientOverlayRegistry.topId).toBeNull();
+
+		unreg2();
+		transientOverlayRegistry.reset();
 	});
 
 	it('canonicalizes viewport-irrelevant fields cleanly', () => {

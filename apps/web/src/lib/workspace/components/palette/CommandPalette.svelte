@@ -4,6 +4,7 @@
 	import { setTheme, theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
 	import { fileBaseName } from '$lib/workspace/fs';
+	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine, MachineInspectorTab } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
@@ -92,9 +93,16 @@
 	let query = $state<string>('');
 	let fileResults = $state<string[]>([]);
 	let selectedIndex = $state<number>(0);
+	let hostTick = $state<number>(0);
 	let inputEl: HTMLInputElement | undefined = $state();
 	let listEl: HTMLDivElement | undefined = $state();
 	let hasBottomOverflow = $state<boolean>(false);
+
+	$effect(() => {
+		return subscribeWorkspaceHost(() => {
+			hostTick += 1;
+		});
+	});
 
 	function syncListOverflow(): void {
 		const el = listEl;
@@ -478,7 +486,26 @@
 			});
 		}
 
-		// 6. Access (Connectors — search-only so default palette stays concise)
+		// 6. Host-registered actions (empty on webHost)
+		void hostTick;
+		for (const action of workspaceHost.getPaletteActions({
+			activeMachineSlug: activeSlug,
+			activeMachine: workspaceStore.activeMachine,
+			openMachineTab,
+			openPortPreview: (port, opts) => {
+				workspaceStore.openPortPreview(port, opts);
+				if (isMobile) {
+					workspaceStore.mobileTab = 'preview';
+				}
+			}
+		})) {
+			items.push({
+				...action,
+				icon: action.icon as IconName | undefined
+			});
+		}
+
+		// 7. Access (Connectors — search-only so default palette stays concise)
 		for (const c of workspaceStore.governance?.connectors ?? []) {
 			const ttl =
 				c.status === 'live' && !c.standing

@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { formatApprovalScopeInline, parseApprovalScopes } from '$lib/workspace/approvalFormat';
+	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import {
 		isTransitionalStateLabel,
 		machineStateLabel as sharedMachineStateLabel
@@ -39,6 +41,7 @@
 		type ThreadGroup
 	} from '$lib/workspace/sidebarOrg';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		Machine,
 		PendingApproval,
@@ -71,11 +74,16 @@
 	let actionGroupId = $state<string | null>(null);
 	let sheetRenaming = $state(false);
 	let sheetRenameDraft = $state('');
-	let sheetConfirmDelete = $state(false);
+	let pendingDeleteThread = $state<ThreadSummary | null>(null);
+	let busyDeleteThread = $state(false);
 
 	let prevActiveThreadKey: string | undefined = undefined;
 
 	const MACHINE_THREAD_CAP = 3;
+
+	function freshOrg(): SidebarOrgState {
+		return workspaceStore.readSidebarOrg(orgState);
+	}
 
 	function commitOrg(
 		next: SidebarOrgState,
@@ -92,7 +100,7 @@
 		const nonce = workspaceStore.sidebarOrgNonce;
 		if (nonce !== lastSidebarOrgNonce) {
 			lastSidebarOrgNonce = nonce;
-			orgState = loadSidebarOrgState();
+			orgState = workspaceStore.readSidebarOrg(orgState);
 		}
 	});
 
@@ -125,7 +133,7 @@
 		const activeKeyChanged = activeKey !== prevActiveThreadKey;
 		prevActiveThreadKey = activeKey;
 		const nowMs = Date.now();
-		const current = untrack(() => orgState);
+		const current = untrack(() => freshOrg());
 
 		let next = syncThreadStatusMemory(
 			current,
@@ -145,10 +153,15 @@
 			nowMs
 		);
 		if (next !== current) {
-			const syncedChanged =
-				next.visitedAt !== current.visitedAt ||
-				next.completedUnseenAt !== current.completedUnseenAt;
-			commitOrg(next, syncedChanged ? 'passive' : 'local_only');
+			const unseenChanged = next.completedUnseenAt !== current.completedUnseenAt;
+			const visitedChanged = next.visitedAt !== current.visitedAt;
+			const activeStreaming =
+				Boolean(activeSummary) &&
+				!activeKeyChanged &&
+				activeSummary!.status === 'working' &&
+				!workspaceStore.isThreadCachedResting(activeSummary!);
+			const shouldSync = unseenChanged || (visitedChanged && !activeStreaming);
+			commitOrg(next, shouldSync ? 'passive' : 'local_only');
 		}
 	});
 
@@ -316,8 +329,9 @@
 	}
 
 	function toggleSortMode(): void {
-		const nextMode = orgState.sortMode === 'updated_at' ? 'created_at' : 'updated_at';
-		commitOrg({ ...orgState, sortMode: nextMode });
+		const current = freshOrg();
+		const nextMode = current.sortMode === 'updated_at' ? 'created_at' : 'updated_at';
+		commitOrg({ ...current, sortMode: nextMode });
 	}
 
 	function toggleSearch(): void {
@@ -337,7 +351,8 @@
 		creatingGroup = false;
 		newGroupDraft = '';
 		if (!trimmed) return;
-		const res = createGroup(orgState, trimmed);
+		const current = freshOrg();
+		const res = createGroup(current, trimmed);
 		if (!res.group) {
 			toast.error('Group limit reached');
 			return;
@@ -351,7 +366,6 @@
 		actionThreadKey = threadKeyOf(thread);
 		sheetRenaming = false;
 		sheetRenameDraft = thread.title || '';
-		sheetConfirmDelete = false;
 	}
 
 	function openGroupSheet(e: MouseEvent, group: ThreadGroup): void {
@@ -360,15 +374,31 @@
 		actionGroupId = group.id;
 		sheetRenaming = false;
 		sheetRenameDraft = group.name;
-		sheetConfirmDelete = false;
 	}
 
 	function closeActionSheet(): void {
 		actionThreadKey = null;
 		actionGroupId = null;
 		sheetRenaming = false;
-		sheetConfirmDelete = false;
 	}
+
+	$effect(() => {
+		if (!pendingDeleteThread) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyDeleteThread) pendingDeleteThread = null;
+		});
+	});
+
+	$effect(() => {
+		const target = pendingDeleteThread;
+		if (!target || busyDeleteThread) return;
+		const exists = workspaceStore.threads.some(
+			(t) => t.machine === target.machine && t.id === target.id
+		);
+		if (!exists) {
+			pendingDeleteThread = null;
+		}
+	});
 
 	function handleWindowKey(e: KeyboardEvent): void {
 		if (e.key === 'Escape' && (actionThreadKey || actionGroupId)) {
@@ -393,7 +423,9 @@
 		const trimmed = sheetRenameDraft.trim();
 		sheetRenaming = false;
 		if (!trimmed || trimmed === group.name) return;
-		commitOrg(renameGroup(orgState, group.id, trimmed));
+		const current = freshOrg();
+		const next = renameGroup(current, group.id, trimmed);
+		if (next !== current) commitOrg(next);
 		closeActionSheet();
 	}
 
@@ -411,26 +443,37 @@
 		void workspaceStore.settleThread(thread.machine, thread.id, !thread.settled);
 	}
 
-	async function handleSheetDeleteThread(thread: ThreadSummary): Promise<void> {
+	function requestSheetDeleteThread(thread: ThreadSummary): void {
+		pendingDeleteThread = thread;
 		closeActionSheet();
+	}
+
+	async function executeSheetDeleteThread(): Promise<void> {
+		const target = pendingDeleteThread;
+		if (!target || busyDeleteThread) return;
+		busyDeleteThread = true;
 		try {
-			await workspaceStore.deleteThread(thread.machine, thread.id);
+			await workspaceStore.deleteThread(target.machine, target.id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Delete failed');
+		} finally {
+			busyDeleteThread = false;
+			pendingDeleteThread = null;
 		}
 	}
 
 	function handleSheetMoveThreadToGroup(threadKey: string, targetGroupId: string | null): void {
-		const currentGroup = findGroupForThread(orgState.groups, threadKey);
-		const next = assignThreadToGroup(orgState, threadKey, targetGroupId);
+		const current = freshOrg();
+		const currentGroup = findGroupForThread(current.groups, threadKey);
+		const next = assignThreadToGroup(current, threadKey, targetGroupId);
 		closeActionSheet();
-		if (next === orgState) return;
+		if (next === current) return;
 		if (targetGroupId === null) {
 			commitOrg(next);
 			if (currentGroup) toast('Removed from group');
 			return;
 		}
-		const targetGroup = orgState.groups.find((g) => g.id === targetGroupId);
+		const targetGroup = current.groups.find((g) => g.id === targetGroupId);
 		const finalState = targetGroup?.collapsed
 			? setGroupCollapsed(next, targetGroupId, false)
 			: next;
@@ -443,7 +486,8 @@
 			thread.branch && thread.branch !== 'main' && thread.branch !== 'master'
 				? thread.branch
 				: thread.machine;
-		const res = createGroup(orgState, baseName, [threadKeyOf(thread)]);
+		const current = freshOrg();
+		const res = createGroup(current, baseName, [threadKeyOf(thread)]);
 		if (!res.group) {
 			toast.error('Group limit reached');
 			return;
@@ -517,9 +561,18 @@
 		if (workspaceStore.inspectorMode === 'diff') {
 			workspaceStore.inspectorMode = null;
 		}
-		commitOrg(
-			markThreadVisited(orgState, threadKeyOf(thread), Date.now(), thread.updated_at)
-		);
+		const current = freshOrg();
+		const key = threadKeyOf(thread);
+		const prevVisited = current.visitedAt[key];
+		const updatedMs = thread.updated_at ? Date.parse(thread.updated_at) : NaN;
+		const needsRemoteSync =
+			key in current.completedUnseenAt ||
+			prevVisited === undefined ||
+			(Number.isFinite(updatedMs) && updatedMs > prevVisited);
+		const next = markThreadVisited(current, key, Date.now(), thread.updated_at);
+		if (next !== current) {
+			commitOrg(next, needsRemoteSync ? 'passive' : 'local_only');
+		}
 		void workspaceStore.selectThread(thread.machine, thread.id);
 		workspaceStore.mobileTab = 'chat';
 	}
@@ -549,7 +602,9 @@
 			workspaceStore.inspectorMode = null;
 		}
 		if (group.collapsed) {
-			commitOrg(setGroupCollapsed(orgState, group.id, false));
+			const current = freshOrg();
+			const next = setGroupCollapsed(current, group.id, false);
+			if (next !== current) commitOrg(next);
 		}
 		const targetMachine =
 			groupThreads.find((t) => workspaceStore.machines.some((m) => m.slug === t.machine))?.machine ||
@@ -1160,7 +1215,11 @@
 										type="button"
 										class="mob-machine-head-btn ws-interactive"
 										aria-expanded={sec.threads.length > 0 ? !collapsed : undefined}
-										onclick={() => commitOrg(toggleGroupCollapsed(orgState, sec.group.id))}
+										onclick={() => {
+											const current = freshOrg();
+											const next = toggleGroupCollapsed(current, sec.group.id);
+											if (next !== current) commitOrg(next);
+										}}
 									>
 										<span class="mob-m-glyph" aria-hidden="true">
 											<Icons name="layers" size={13} />
@@ -1441,29 +1500,7 @@
 					<span class="mob-sheet-sub ws-mono">{actionThread.machine}</span>
 				</div>
 
-				{#if sheetConfirmDelete}
-					<div class="mob-sheet-confirm">
-						<p>Delete this thread?</p>
-						<div class="mob-sheet-confirm-row">
-							<button
-								type="button"
-								class="mob-sheet-pill ws-interactive"
-								onclick={() => {
-									sheetConfirmDelete = false;
-								}}
-							>
-								Cancel
-							</button>
-							<button
-								type="button"
-								class="mob-sheet-pill mob-sheet-pill--danger ws-interactive"
-								onclick={() => void handleSheetDeleteThread(actionThread)}
-							>
-								Delete
-							</button>
-						</div>
-					</div>
-				{:else if sheetRenaming}
+				{#if sheetRenaming}
 					<form
 						class="mob-sheet-rename"
 						onsubmit={(e) => {
@@ -1478,7 +1515,7 @@
 							use:autofocusInput
 							bind:value={sheetRenameDraft}
 						/>
-						<div class="mob-sheet-confirm-row">
+						<div class="mob-sheet-rename-row">
 							<button
 								type="button"
 								class="mob-sheet-pill ws-interactive"
@@ -1608,9 +1645,7 @@
 						<button
 							type="button"
 							class="mob-sheet-item mob-sheet-item--danger ws-interactive"
-							onclick={() => {
-								sheetConfirmDelete = true;
-							}}
+							onclick={() => requestSheetDeleteThread(actionThread)}
 						>
 							<Icons name="trash" size={15} />
 							<span>Delete</span>
@@ -1641,7 +1676,7 @@
 							use:autofocusInput
 							bind:value={sheetRenameDraft}
 						/>
-						<div class="mob-sheet-confirm-row">
+						<div class="mob-sheet-rename-row">
 							<button
 								type="button"
 								class="mob-sheet-pill ws-interactive"
@@ -1673,7 +1708,9 @@
 							type="button"
 							class="mob-sheet-item ws-interactive"
 							onclick={() => {
-								commitOrg(toggleGroupPinned(orgState, actionGroup.id));
+								const current = freshOrg();
+								const next = toggleGroupPinned(current, actionGroup.id);
+								if (next !== current) commitOrg(next);
 								closeActionSheet();
 							}}
 						>
@@ -1685,7 +1722,9 @@
 								type="button"
 								class="mob-sheet-item ws-interactive"
 								onclick={() => {
-									commitOrg(moveGroupByStep(orgState, actionGroup.id, -1));
+									const current = freshOrg();
+									const next = moveGroupByStep(current, actionGroup.id, -1);
+									if (next !== current) commitOrg(next);
 									closeActionSheet();
 								}}
 							>
@@ -1698,7 +1737,9 @@
 								type="button"
 								class="mob-sheet-item ws-interactive"
 								onclick={() => {
-									commitOrg(moveGroupByStep(orgState, actionGroup.id, 1));
+									const current = freshOrg();
+									const next = moveGroupByStep(current, actionGroup.id, 1);
+									if (next !== current) commitOrg(next);
 									closeActionSheet();
 								}}
 							>
@@ -1721,7 +1762,9 @@
 							type="button"
 							class="mob-sheet-item mob-sheet-item--danger ws-interactive"
 							onclick={() => {
-								commitOrg(ungroupGroup(orgState, actionGroup.id));
+								const current = freshOrg();
+								const next = ungroupGroup(current, actionGroup.id);
+								if (next !== current) commitOrg(next);
 								closeActionSheet();
 							}}
 						>
@@ -1733,6 +1776,21 @@
 			{/if}
 		</div>
 	{/if}
+
+	<ConfirmDialog
+		open={pendingDeleteThread !== null}
+		title="Delete thread?"
+		description={pendingDeleteThread ? deleteThreadDescription(pendingDeleteThread.title) : undefined}
+		confirmLabel="Delete"
+		busyLabel="Deleting…"
+		tone="danger"
+		busy={busyDeleteThread}
+		testid="ws-confirm-delete-thread"
+		onconfirm={() => void executeSheetDeleteThread()}
+		onclose={() => {
+			if (!busyDeleteThread) pendingDeleteThread = null;
+		}}
+	/>
 </div>
 
 <style>
@@ -2859,7 +2917,6 @@
 		background: var(--ws-border-soft);
 	}
 
-	.mob-sheet-confirm,
 	.mob-sheet-rename {
 		display: flex;
 		flex-direction: column;
@@ -2867,13 +2924,7 @@
 		padding: 12px 2px 4px;
 	}
 
-	.mob-sheet-confirm p {
-		margin: 0;
-		font-size: var(--ws-text-base);
-		color: var(--ws-ink);
-	}
-
-	.mob-sheet-confirm-row {
+	.mob-sheet-rename-row {
 		display: flex;
 		justify-content: flex-end;
 		gap: 8px;
@@ -2898,10 +2949,5 @@
 		border-color: transparent;
 		background: var(--ws-invert-bg);
 		color: var(--ws-invert-ink);
-	}
-	.mob-sheet-pill--danger {
-		border-color: transparent;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
 	}
 </style>

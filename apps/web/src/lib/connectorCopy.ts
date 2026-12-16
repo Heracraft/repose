@@ -7,7 +7,7 @@
 export const HOW: Record<string, string> = {
 	// A person is the subject of each line (direction A3, council r1).
 	aws: 'You store no keys and keep AWS credentials off the machine. Repose signs each call outside it.',
-	azure: 'You store no keys. Each grant you approve lasts an hour.',
+	azure: 'You store no keys and keep Entra tokens off the machine. Repose relays each call outside it.',
 	gcp: 'You store no keys. Each grant you approve lasts an hour.',
 	github: 'Your agents act as you on their own repository. You approve anything wider.',
 	cloudflare: 'You keep your token off the machine. Each grant you approve is narrow and short.',
@@ -24,7 +24,7 @@ export const HINT: Record<string, string> = {
 	'grafana.editor_service_account_id': 'The number at the end of its URL in Grafana.',
 	'grafana.token': 'From a service account with the Admin role.',
 	'cloudflare.account_id': 'On your Cloudflare account’s home page.',
-	'azure.tenant_id': 'Microsoft Entra ID, Overview, Tenant ID.',
+	'azure.tenant_id': 'Optional. Filled when you deploy or run setup.',
 	'gcp.audience': 'projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER',
 	'gcp.viewer_service_account': 'Agents you give viewer access act as this account.',
 	'gcp.editor_service_account': 'Agents you give editor access act as this account.',

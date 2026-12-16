@@ -89,6 +89,7 @@ type meView struct {
 type billingView struct {
 	Status           string     `json:"status"`
 	Plan             *string    `json:"plan"`
+	BillingInterval  *string    `json:"billing_interval"`
 	Seats            int        `json:"seats"`
 	PeriodEnd        *time.Time `json:"period_end"`
 	TrialEnd         *time.Time `json:"trial_end"`
@@ -97,8 +98,10 @@ type billingView struct {
 	TrialCreditCents int64      `json:"trial_credit_cents"`
 	// OwnTrial is the Own hardware trial, {days, ends_at} (I-1814).
 	OwnTrial map[string]any `json:"own_trial"`
-	// Pass is a hosted trial pass (I-2111), active or recently ended.
+	// Pass is a hosted trial pass or cardless cloud trial (I-2111, I-2361).
 	Pass *PassGrantView `json:"pass"`
+	// CloudTrial is cardless 7-day Cloud Solo trial eligibility (I-2361).
+	CloudTrial *CloudTrialStatusView `json:"cloud_trial,omitempty"`
 }
 
 type limitsView struct {
@@ -532,6 +535,21 @@ func (f *Fake) createGated(u *userRec, name, remoteURL, class, gateClass string,
 	if slug == "" {
 		return nil, invalid("name: yields an empty slug")
 	}
+	// Auto-activate cardless Cloud Solo trial on first fleet create when eligible
+	// and the requested machine fits Solo trial limits (DECISIONS I-2361).
+	autoActivated := false
+	if !own && f.bill.mode == BillingNone && f.activePassPlan() == nil {
+		if ct := f.cloudTrialJSON(); ct != nil && ct.Eligible {
+			if classGB[class] > ct.MemoryGB {
+				return nil, errf("payment_required", "Your Solo free trial runs %d GB at once and an %s machine needs %d GB. Upgrade to Plus at %s/billing.", ct.MemoryGB, class, classGB[class], FakeDashboard).
+					withDetail(map[string]any{"reason": "plan_limit", "need_gb": classGB[class], "limit_gb": ct.MemoryGB})
+			}
+			if _, ae := f.activateCloudTrialLocked(); ae != nil {
+				return nil, ae
+			}
+			autoActivated = true
+		}
+	}
 	// The billing gate runs on every create and restore as on a
 	// start (I-290): no plan, no compute; a plan, its memory and disk.
 	gate := f.gate(u, gateClass, &diskAsk{addGB: newProjectHeldGB, volumeBytes: classes[class]}, nil)
@@ -539,6 +557,15 @@ func (f *Fake) createGated(u *userRec, name, remoteURL, class, gateClass string,
 		gate = f.ownGate(u, nil)
 	}
 	if gate != nil {
+		if autoActivated {
+			f.bill.pass = nil
+			if f.bill.seatsHeld > 0 {
+				f.bill.seatsHeld--
+			}
+			if f.bill.trialSeatsHeld > 0 {
+				f.bill.trialSeatsHeld--
+			}
+		}
 		return nil, gate
 	}
 	if e := f.projectCap(u, 1); e != nil {
@@ -615,7 +642,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		StartAgent    bool `json:"start_agent"`
 		RemoteControl bool `json:"remote_control"`
 		// Clone clones the remote at the first start (I-1968).
-		Clone bool `json:"clone"`
+		Clone                bool     `json:"clone"`
+		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
+		SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
@@ -715,6 +744,11 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	ownHostID, waitFor, e := f.placeNew(u, body.Class, placement, pin)
 	if e != nil {
 		return e
+	}
+	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
+		if _, e := f.swapFreezeProjects(u, "", body.SwapFreezeProjectID, body.SwapFreezeProjectIDs); e != nil {
+			return e
+		}
 	}
 	// A create that waits for its host is made but not run (I-1700).
 	f.createWaits = waitFor != nil
@@ -1219,6 +1253,18 @@ func (f *Fake) startProject(w http.ResponseWriter, r *http.Request) *apiError {
 	p, e := f.project(userFrom(r), r.PathValue("id"))
 	if e != nil {
 		return e
+	}
+	var body struct {
+		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
+		SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
+	}
+	if e := decodeBody(r, &body, true); e != nil {
+		return e
+	}
+	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
+		if _, e := f.swapFreezeProjects(userFrom(r), p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs); e != nil {
+			return e
+		}
 	}
 	if p.State == "creating" || p.State == "starting" {
 		// What the api answers while the create op is still running.
@@ -2686,7 +2732,109 @@ func (f *Fake) internalWake(w http.ResponseWriter, r *http.Request) *apiError {
 	return nil
 }
 
-// wakeProject is POST /projects/:id/wake (DECISIONS I-1682), the CLI's
+// SetNoFreeze disables freezing in the fake api so tests can exercise
+// non-freezable hosts falling back to stop.
+func (f *Fake) SetNoFreeze(off bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noFreeze = off
+}
+
+// SetFreezeRefuse makes freeze/swap-freeze refuse with why.
+func (f *Fake) SetFreezeRefuse(why string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.freezeRefuse = why
+}
+
+// SetWakeHostBusy makes wakes of frozen machines answer 503 host_busy.
+func (f *Fake) SetWakeHostBusy(busy bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wakeHostBusy = busy
+}
+
+func (f *Fake) freezeOne(p *project, swap bool) (bool, *apiError) {
+	reason := "freeze_failed"
+	if swap {
+		reason = "swap_freeze_failed"
+	}
+	if p.State != "running" {
+		return false, errf("conflict", "could not freeze %s: it is %s", p.Slug, p.State).
+			withDetail(map[string]any{"reason": reason, "project_id": p.ID, "slug": p.Slug, "why_not": "not_running"})
+	}
+	if frozen(p) {
+		return true, nil
+	}
+	if f.noFreeze {
+		return false, errf("conflict", "could not freeze %s: this host cannot freeze machines", p.Slug).
+			withDetail(map[string]any{"reason": reason, "project_id": p.ID, "slug": p.Slug, "why_not": "no_key"})
+	}
+	if f.freezeRefuse != "" {
+		return false, errf("conflict", "could not freeze %s: %s", p.Slug, f.freezeRefuse).
+			withDetail(map[string]any{"reason": reason, "project_id": p.ID, "slug": p.Slug, "why_not": f.freezeRefuse})
+	}
+	since := f.now()
+	if p.Resting != nil && !p.Resting.Since.IsZero() {
+		since = p.Resting.Since
+	}
+	p.Resting = &Resting{Since: since, Tier: "frozen"}
+	return false, nil
+}
+
+func (f *Fake) swapFreezeProjects(u *userRec, targetID, single string, multi []string) ([]string, *apiError) {
+	raw := make([]string, 0, len(multi)+1)
+	if strings.TrimSpace(single) != "" {
+		raw = append(raw, strings.TrimSpace(single))
+	}
+	for _, s := range multi {
+		if t := strings.TrimSpace(s); t != "" {
+			raw = append(raw, t)
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	var victims []*project
+	for _, id := range raw {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if targetID != "" && id == targetID {
+			return nil, invalid("cannot freeze the target machine being opened")
+		}
+		vp, e := f.project(u, id)
+		if e != nil {
+			return nil, e
+		}
+		victims = append(victims, vp)
+	}
+	var swapped []string
+	for _, vp := range victims {
+		if _, e := f.freezeOne(vp, true); e != nil {
+			return nil, e
+		}
+		swapped = append(swapped, vp.ID)
+	}
+	return swapped, nil
+}
+
+func (f *Fake) freezeProject(w http.ResponseWriter, r *http.Request) *apiError {
+	p, e := f.project(userFrom(r), r.PathValue("id"))
+	if e != nil {
+		return e
+	}
+	already, e := f.freezeOne(p, false)
+	if e != nil {
+		return e
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"frozen": true, "already_frozen": already})
+	return nil
+}
+
+// wakeProject is POST /projects/:id/wake (DECISIONS I-1682, I-2581), the CLI's
 // early wake of a resting machine: as the api's, a machine that is not
 // resting answers was_resting false, and another user's is not found.
 func (f *Fake) wakeProject(w http.ResponseWriter, r *http.Request) *apiError {
@@ -2694,16 +2842,42 @@ func (f *Fake) wakeProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if e != nil {
 		return e
 	}
+	var body struct {
+		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
+		SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
+	}
+	if e := decodeBody(r, &body, true); e != nil {
+		return e
+	}
 	f.userWakes++
+	var swapped []string
+	if p.State == "running" && p.Resting != nil && (body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0) {
+		swapped, e = f.swapFreezeProjects(userFrom(r), p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
+		if e != nil {
+			return e
+		}
+	}
 	if e := f.thawGate(p); e != nil {
 		return e
 	}
 	was := p.State == "running" && p.Resting != nil
+	if was && f.wakeHostBusy {
+		if p.Resting != nil {
+			p.Resting.Tier = "frozen"
+		}
+		w.Header().Set("Retry-After", "30")
+		return errf("host_busy", "%s could not thaw right now because its host is busy; try again shortly", p.Slug).
+			withDetail(map[string]any{"reason": "host_busy", "retry_after_s": 30})
+	}
 	if was && f.wakeFails {
 		return errf("unavailable", "%s did not wake", p.Slug)
 	}
 	p.Resting = nil
-	writeJSON(w, http.StatusOK, map[string]any{"was_resting": was, "wake_ms": 40})
+	out := map[string]any{"was_resting": was, "wake_ms": 40}
+	if len(swapped) > 0 {
+		out["swapped_project_ids"] = swapped
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 

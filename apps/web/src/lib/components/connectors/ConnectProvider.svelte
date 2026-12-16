@@ -96,11 +96,15 @@
 	);
 
 	let mainInputs = $derived(
-		(activeKind?.inputs ?? []).filter((x) => !x.scope && !(x.default && !x.required))
+		(activeKind?.inputs ?? []).filter(
+			(x) => !x.scope && (x.required || (activeKind?.method !== 'federate' && !x.default))
+		)
 	);
 
 	let moreInputs = $derived(
-		(activeKind?.inputs ?? []).filter((x) => (!x.scope && x.default && !x.required) || x.auto)
+		(activeKind?.inputs ?? []).filter(
+			(x) => (!x.scope && !x.required && (x.default || activeKind?.method === 'federate')) || x.auto
+		)
 	);
 
 	const hint = (field: string) => (activeKind ? HINT[`${activeKind.kind}.${field}`] : undefined);

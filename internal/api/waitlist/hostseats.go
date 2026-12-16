@@ -42,6 +42,19 @@ import (
 // before -- the change is not a uniform rise.
 
 const (
+	// SeatPhysicalBytes is the physical host RAM one active seat (a large
+	// 8 GiB guest plus hostd's 512 MiB hypervisor overhead) occupies
+	// (DECISIONS I-2582). Counting GuestOverheadBytes aligns seat math
+	// with hostd admission and the scheduler.
+	SeatPhysicalBytes = SeatBytes + scheduler.GuestOverheadBytes
+
+	// DefaultSeatMuxPct is the default freeze-multiplexing factor for seat
+	// derivation (100 = conservative 1:1 physical RAM for Azure; tunable to
+	// 150-180 on NVMe bare metal via SEAT_MUX_PCT, DECISIONS I-2582).
+	DefaultSeatMuxPct = 100
+	MinSeatMuxPct     = 100
+	MaxSeatMuxPct     = 300
+
 	// SeatVCPUs is a seat's guest vCPUs: 8 GB at 4 GB per vCPU, which is
 	// scheduler.ClassMilliVCPU("large") as cores, the class a seat is one
 	// of (SeatBytes). TestSeatVCPUsIsALarge pins the two together. The
@@ -81,8 +94,27 @@ const (
 // vcpus / 2 (DESIGN.md §4: every host size, Intel Dsv7 or AMD Dasv7, has
 // two threads per core), so this reads one real number and the rule lives
 // in one place.
+// NormalizeMuxPct clamps SEAT_MUX_PCT into [MinSeatMuxPct, MaxSeatMuxPct],
+// defaulting <= 0 to DefaultSeatMuxPct (100).
+func NormalizeMuxPct(muxPct int) int {
+	if muxPct <= 0 || muxPct < MinSeatMuxPct {
+		return DefaultSeatMuxPct
+	}
+	if muxPct > MaxSeatMuxPct {
+		return MaxSeatMuxPct
+	}
+	return muxPct
+}
+
 func HostSeats(memBytes int64, cores int) int {
-	mem, cpu := hostCeilings(memBytes, cores, DutyCycle)
+	return HostSeatsWithMux(memBytes, cores, DefaultSeatMuxPct)
+}
+
+// HostSeatsWithMux is HostSeats with an explicit freeze-multiplexing
+// factor muxPct (100 = 1:1 physical RAM, 150 = 1.5x on NVMe bare metal;
+// DECISIONS I-2582).
+func HostSeatsWithMux(memBytes int64, cores int, muxPct int) int {
+	mem, cpu := hostCeilingsWithMux(memBytes, cores, DutyCycle, muxPct)
 	return min(mem, cpu)
 }
 
@@ -91,27 +123,46 @@ func HostSeats(memBytes int64, cores int) int {
 // has not reported cores has no CPU ceiling and is reported at its
 // memory ceiling, since memory alone bounds it.
 func HostCeilings(memBytes int64, cores int) (mem, cpu int) {
-	return hostCeilings(memBytes, cores, DutyCycle)
+	return hostCeilingsWithMux(memBytes, cores, DutyCycle, DefaultSeatMuxPct)
+}
+
+// HostCeilingsWithMux is HostCeilings with an explicit freeze-multiplexing
+// factor muxPct (DECISIONS I-2582).
+func HostCeilingsWithMux(memBytes int64, cores int, muxPct int) (mem, cpu int) {
+	return hostCeilingsWithMux(memBytes, cores, DutyCycle, muxPct)
 }
 
 // hostCeilings is HostCeilings at a duty cycle p (the table test pins
 // the published figures at 0.3, 0.4 and 0.5).
 func hostCeilings(memBytes int64, cores int, p float64) (mem, cpu int) {
-	mem = int(max(0, memBytes-scheduler.HostReserve(memBytes)) / SeatBytes)
+	return hostCeilingsWithMux(memBytes, cores, p, DefaultSeatMuxPct)
+}
+
+func hostCeilingsWithMux(memBytes int64, cores int, p float64, muxPct int) (mem, cpu int) {
+	mux := NormalizeMuxPct(muxPct)
+	usable := max(0, memBytes-scheduler.HostReserve(memBytes))
+	mem = int((usable * int64(mux) / 100) / SeatPhysicalBytes)
 	if cores <= 0 {
 		return mem, mem
 	}
-	return mem, cpuSeats(cores, p)
+	return mem, cpuSeatsWithMux(cores, p, mux)
 }
 
 // cpuSeats is the CPU ceiling: what the host's cores can serve in a
 // burst, never more than placement will accept for them.
 func cpuSeats(cores int, p float64) int {
+	return cpuSeatsWithMux(cores, p, DefaultSeatMuxPct)
+}
+
+func cpuSeatsWithMux(cores int, p float64, muxPct int) int {
 	if cores <= 0 {
 		return 0
 	}
-	// What placement will accept on the host (I-736), in whole seats.
-	placeable := cores * scheduler.PlacementVCPUPct / 100 / SeatVCPUs
+	mux := NormalizeMuxPct(muxPct)
+	// Frozen seats hold 0 vCPUs in host_reservations (DECISIONS I-2582),
+	// so placeable vCPU seats scale by muxPct/100 while burstSeats(cores, p)
+	// still caps concurrent CPU contention at the 5% tail.
+	placeable := cores * scheduler.PlacementVCPUPct * mux / 10000 / SeatVCPUs
 	return min(placeable, burstSeats(cores, p))
 }
 

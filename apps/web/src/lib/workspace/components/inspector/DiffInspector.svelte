@@ -1,6 +1,9 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import * as api from '$lib/workspace/api';
+	import { discardFileChangesDescription } from '$lib/workspace/confirmCopy';
 	import {
 		computeFileHunks,
 		formatDiffDirPrefix,
@@ -16,6 +19,7 @@
 	} from '$lib/workspace/diff';
 	import { detectLanguageFromPath } from '$lib/workspace/highlight';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		CheckpointDiffResponse,
 		GitDiffResponse,
@@ -96,7 +100,22 @@
 	}
 
 	let mutatingPath = $state<string | null>(null);
-	let confirmDiscardKey = $state<string | null>(null);
+	let pendingDiscard = $state<{
+		key: string;
+		path: string;
+		name: string;
+		untracked: boolean;
+	} | null>(null);
+	const busyDiscard = $derived(
+		pendingDiscard !== null && mutatingPath === pendingDiscard.key
+	);
+
+	$effect(() => {
+		if (!pendingDiscard) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyDiscard) pendingDiscard = null;
+		});
+	});
 
 	let commentTarget = $state<CommentTarget | null>(null);
 	let commentText = $state<string>('');
@@ -230,6 +249,18 @@
 		void activeWorktree;
 		untrackedExpandedOverride = null;
 		mobilePicker = null;
+		if (!untrack(() => busyDiscard)) {
+			pendingDiscard = null;
+		}
+	});
+
+	$effect(() => {
+		const target = pendingDiscard;
+		if (!target || busyDiscard) return;
+		const stillExists = allFiles.some((f) => !f.staged && f.path === target.path);
+		if (!stillExists) {
+			pendingDiscard = null;
+		}
 	});
 
 	$effect(() => {
@@ -420,7 +451,6 @@
 	function selectFile(file: GitFileChange): void {
 		selectedStaged = file.staged;
 		workspaceStore.selectedDiffPath = file.path;
-		confirmDiscardKey = null;
 		commentTarget = null;
 		if (isMobile) {
 			treeOpenOverride = false;
@@ -428,7 +458,7 @@
 	}
 
 	async function selectWorktreePath(path: string): Promise<void> {
-		confirmDiscardKey = null;
+		if (!busyDiscard) pendingDiscard = null;
 		commentTarget = null;
 		mobilePicker = null;
 		await workspaceStore.refreshGit(path);
@@ -452,7 +482,6 @@
 	): Promise<void> {
 		if (paths.length === 0) return;
 		mutatingPath = key ?? action;
-		confirmDiscardKey = null;
 		try {
 			await workspaceStore.stageGitFiles(paths, action, activeWorktree || undefined);
 			if (action === 'stage' && selectedFile && paths.includes(selectedFile.path)) {
@@ -468,6 +497,16 @@
 			};
 		} finally {
 			mutatingPath = null;
+		}
+	}
+
+	async function executeDiscard(): Promise<void> {
+		const target = pendingDiscard;
+		if (!target || busyDiscard) return;
+		try {
+			await runStageAction([target.path], 'discard', target.key);
+		} finally {
+			pendingDiscard = null;
 		}
 	}
 
@@ -811,7 +850,14 @@
 								title="Discard changes"
 								aria-label={`Discard ${f.path}`}
 								disabled={mutatingPath === key}
-								onclick={() => (confirmDiscardKey = confirmDiscardKey === key ? null : key)}
+								onclick={() => {
+									pendingDiscard = {
+										key,
+										path: f.path,
+										name: node.name,
+										untracked: f.status === 'U'
+									};
+								}}
 							>
 								<svg
 									viewBox="0 0 16 16"
@@ -830,28 +876,6 @@
 						{/if}
 					</div>
 				</div>
-
-				{#if confirmDiscardKey === key}
-					<div class="ws-discard-confirm">
-						<span>Discard changes to {node.name}?</span>
-						<div class="ws-discard-btns">
-							<button
-								type="button"
-								class="ws-confirm-btn ws-interactive"
-								onclick={() => (confirmDiscardKey = null)}
-							>
-								Cancel
-							</button>
-							<button
-								type="button"
-								class="ws-confirm-btn ws-confirm-btn--danger ws-interactive"
-								onclick={() => void runStageAction([f.path], 'discard', key)}
-							>
-								Discard
-							</button>
-						</div>
-					</div>
-				{/if}
 			</div>
 		{/if}
 	{/each}
@@ -1451,7 +1475,7 @@
 								<p>{diffError}</p>
 								<button
 									type="button"
-									class="ws-confirm-btn ws-interactive"
+									class="ws-mini-btn ws-interactive"
 									onclick={() => (refreshNonce += 1)}
 								>
 									Retry
@@ -1767,6 +1791,23 @@
 			</div>
 		</div>
 	{/if}
+
+	<ConfirmDialog
+		open={pendingDiscard !== null}
+		title={pendingDiscard ? `Discard ${pendingDiscard.name}?` : 'Discard changes?'}
+		description={pendingDiscard
+			? discardFileChangesDescription(pendingDiscard.path, pendingDiscard.untracked)
+			: undefined}
+		confirmLabel="Discard"
+		busyLabel="Discarding…"
+		tone="danger"
+		busy={busyDiscard}
+		testid="ws-confirm-discard-file"
+		onconfirm={() => void executeDiscard()}
+		onclose={() => {
+			if (!busyDiscard) pendingDiscard = null;
+		}}
+	/>
 </section>
 
 <style>
@@ -2418,29 +2459,6 @@
 		}
 	}
 
-	.ws-discard-confirm {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		flex-wrap: wrap;
-		gap: 8px;
-		padding: 8px 10px;
-		margin: 4px 8px 6px;
-		border-radius: 10px;
-		background: var(--hk-surface-2);
-		border: 1px solid var(--hk-border);
-		font-size: 12px;
-		color: var(--hk-text);
-	}
-
-	.ws-discard-btns {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		flex: none;
-	}
-
-	.ws-confirm-btn,
 	.ws-mini-btn {
 		display: inline-flex;
 		align-items: center;
@@ -2458,22 +2476,10 @@
 		white-space: nowrap;
 	}
 
-	.ws-confirm-btn--danger {
-		border-color: var(--hk-err);
-		background: var(--hk-err);
-		color: var(--hk-on-err, #ffffff);
-	}
-
 	@media (hover: hover) and (pointer: fine) {
-		.ws-confirm-btn:hover,
 		.ws-mini-btn:hover {
 			background: var(--ws-surface-subtle);
 			border-color: var(--ws-border-hover);
-		}
-		.ws-confirm-btn--danger:hover {
-			background: var(--hk-err);
-			border-color: var(--hk-err);
-			opacity: 0.92;
 		}
 	}
 
@@ -3194,7 +3200,7 @@
 			height: 36px;
 		}
 
-		.ws-confirm-btn,
+		.ws-mini-btn,
 		.ws-comment-btn {
 			min-height: 36px;
 			height: 36px;

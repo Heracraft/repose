@@ -163,14 +163,14 @@ func TestGateEveryReason(t *testing.T) {
 		t.Fatalf("no figure: %+v", r)
 	}
 
-	// egress_limit: 1 TB on Solo this period.
+	// egress_limit: 4 TB on Solo this period (4x 1000 GB).
 	e := seedAccount(t, pool, "solo", "active", "large", "stopped")
-	usageHour(t, pool, e.ProjectID, e.Period.Start.Add(time.Hour), "large", 3600, 1000<<30, e.Period)
+	usageHour(t, pool, e.ProjectID, e.Period.Start.Add(time.Hour), "large", 3600, 4000<<30, e.Period)
 	r = refusal(t, g.Check(ctx, user(t, pool, e), billing.Request{Class: "large"}))
-	if r.Reason != "egress_limit" || !strings.Contains(r.Message, "stopped until 1 November") || !strings.Contains(r.Message, "passed 1000 GB, four times the Solo plan's 250 GB") {
+	if r.Reason != "egress_limit" || !strings.Contains(r.Message, "stopped until 1 November") || !strings.Contains(r.Message, "passed 4000 GB, four times the Solo plan's 1000 GB") {
 		t.Fatalf("egress_limit: %+v", r)
 	}
-	if r.Detail["until"] != e.Period.End || r.Detail["used_gb"] != int64(1000) {
+	if r.Detail["until"] != e.Period.End || r.Detail["used_gb"] != int64(4000) {
 		t.Fatalf("egress detail: %+v", r.Detail)
 	}
 	// Egress from a past period does not count.
@@ -226,11 +226,11 @@ func TestLimitsFor(t *testing.T) {
 		t.Fatalf("no plan: %+v", l)
 	}
 	l = billing.LimitsFor(u, &billing.Sub{Plan: "plus", Status: "active"})
-	if l.Projects != billing.ProjectCap || l.XL != 1 || l.MemoryGB != 16 || l.DiskGB != 250 || l.EgressGB != 500 || l.Plan.ID != "plus" {
+	if l.Projects != billing.ProjectCap || l.XL != 1 || l.MemoryGB != 16 || l.DiskGB != 250 || l.EgressGB != 2000 || l.Plan.ID != "plus" {
 		t.Fatalf("plus: %+v", l)
 	}
 	l = billing.LimitsFor(u, &billing.Sub{Plan: "pro", Status: "active"})
-	if l.Projects != billing.ProjectCap || l.XL != 1 || l.MemoryGB != 32 || l.DiskGB != 500 || l.EgressGB != 1000 || l.Plan.ID != "pro" {
+	if l.Projects != billing.ProjectCap || l.XL != 1 || l.MemoryGB != 32 || l.DiskGB != 500 || l.EgressGB != 4000 || l.Plan.ID != "pro" {
 		t.Fatalf("pro: %+v", l)
 	}
 	l = billing.LimitsFor(u, &billing.Sub{Plan: "solo", Status: "trialing"})

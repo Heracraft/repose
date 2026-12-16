@@ -80,6 +80,7 @@ type EgressStoppedPayload struct {
 	LimitGB  int       `json:"limit_gb"`
 	Until    time.Time `json:"until"`
 	Pass     bool      `json:"pass,omitempty"`
+	Trial    bool      `json:"trial,omitempty"`
 }
 
 // DiskOverPlanPayload is disk_over_plan's summary: what the projects

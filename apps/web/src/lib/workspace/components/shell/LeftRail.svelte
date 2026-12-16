@@ -2,9 +2,15 @@
 	import { onDestroy, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Logo from '$lib/components/Logo.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import {
+		countActiveThreadsForMachine,
+		deleteThreadDescription,
+		shutdownMachineDescription
+	} from '$lib/workspace/confirmCopy';
 	import {
 		isTransitionalStateLabel,
 		machineStateLabel
@@ -29,6 +35,7 @@
 		resolveCollapsedAttention,
 		resolveFocusRecovery,
 		resolveMachinePath,
+		resolvePrunableMachines,
 		resolveSidebarKeyAction,
 		resolveThreadStatus,
 		setGroupCollapsed,
@@ -48,6 +55,7 @@
 		type ThreadGroup
 	} from '$lib/workspace/sidebarOrg';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		LifecycleAction,
 		Machine,
@@ -88,7 +96,10 @@
 	let renameDraft = $state('');
 	let creatingGroup = $state(false);
 	let newGroupDraft = $state('');
-	let confirmDeleteKey = $state<string | null>(null);
+	let pendingShutdownMachine = $state<Machine | null>(null);
+	let busyShutdown = $state(false);
+	let pendingDeleteThread = $state<ThreadSummary | null>(null);
+	let busyDeleteThread = $state(false);
 	let railEl = $state<HTMLElement | null>(null);
 	let railBodyEl = $state<HTMLElement | null>(null);
 	let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -115,6 +126,44 @@
 		if (hoverTimer) clearTimeout(hoverTimer);
 	});
 
+	function freshOrg(): SidebarOrgState {
+		return workspaceStore.readSidebarOrg(orgState);
+	}
+
+	$effect(() => {
+		if (!pendingShutdownMachine) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyShutdown) pendingShutdownMachine = null;
+		});
+	});
+
+	$effect(() => {
+		const target = pendingShutdownMachine;
+		if (!target || busyShutdown) return;
+		const live = workspaceStore.machines.find((m) => m.slug === target.slug);
+		if (!live || live.is_local || live.state !== 'running' || Boolean(live.resting)) {
+			pendingShutdownMachine = null;
+		}
+	});
+
+	$effect(() => {
+		if (!pendingDeleteThread) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyDeleteThread) pendingDeleteThread = null;
+		});
+	});
+
+	$effect(() => {
+		const target = pendingDeleteThread;
+		if (!target || busyDeleteThread) return;
+		const exists = workspaceStore.threads.some(
+			(t) => t.machine === target.machine && t.id === target.id
+		);
+		if (!exists) {
+			pendingDeleteThread = null;
+		}
+	});
+
 	function commitOrg(
 		next: SidebarOrgState,
 		urgency: 'structural' | 'passive' | 'local_only' = 'structural'
@@ -130,7 +179,7 @@
 		const nonce = workspaceStore.sidebarOrgNonce;
 		if (nonce !== lastSidebarOrgNonce) {
 			lastSidebarOrgNonce = nonce;
-			orgState = loadSidebarOrgState();
+			orgState = workspaceStore.readSidebarOrg(orgState);
 		}
 	});
 
@@ -159,7 +208,7 @@
 		const activeKeyChanged = activeKey !== prevActiveThreadKey;
 		prevActiveThreadKey = activeKey;
 		const nowMs = Date.now();
-		const current = untrack(() => orgState);
+		const current = untrack(() => freshOrg());
 
 		let next = syncThreadStatusMemory(
 			current,
@@ -179,22 +228,33 @@
 			nowMs
 		);
 		if (next !== current) {
-			const syncedChanged =
-				next.visitedAt !== current.visitedAt ||
-				next.completedUnseenAt !== current.completedUnseenAt;
-			commitOrg(next, syncedChanged ? 'passive' : 'local_only');
+			const unseenChanged = next.completedUnseenAt !== current.completedUnseenAt;
+			const visitedChanged = next.visitedAt !== current.visitedAt;
+			// Do not trigger remote PUTs on streaming ticks while the active thread
+			// is actively working; visitedAt stays current locally and syncs once
+			// the thread settles, another thread finishes, or the user switches away.
+			const activeStreaming =
+				Boolean(activeSummary) &&
+				!activeKeyChanged &&
+				activeSummary!.status === 'working' &&
+				!workspaceStore.isThreadCachedResting(activeSummary!);
+			const shouldSync = unseenChanged || (visitedChanged && !activeStreaming);
+			commitOrg(next, shouldSync ? 'passive' : 'local_only');
 		}
 	});
 
-	// Prune stale thread keys ONLY for machines whose live /threads fetch actually succeeded.
+	// Prune stale thread keys ONLY for machines that are currently awake (running && !resting)
+	// AND whose latest live /threads fetch actually succeeded.
 	$effect(() => {
 		if (!workspaceStore.initialized) return;
-		const queried = workspaceStore.queriedMachines;
-		if (queried.length === 0) return;
+		const loadedMachines = resolvePrunableMachines(
+			workspaceStore.queriedMachines,
+			workspaceStore.machines
+		);
+		if (loadedMachines.size === 0) return;
 		const threads = workspaceStore.threads;
-		const loadedMachines = new Set(queried);
 		const liveKeys = new Set(threads.map(threadKeyOf));
-		const current = untrack(() => orgState);
+		const current = untrack(() => freshOrg());
 		const pruned = pruneStaleThreadKeys(current, liveKeys, loadedMachines);
 		if (pruned !== current) {
 			const syncedChanged =
@@ -576,7 +636,15 @@
 		const recoverIfNeeded = () => {
 			pendingRaf = null;
 			if (!railHasFocus || !lastFocusedNavId || !container) return;
-			if (renamingThreadKey || renamingGroupId || creatingGroup) return;
+			if (
+				renamingThreadKey ||
+				renamingGroupId ||
+				creatingGroup ||
+				pendingShutdownMachine ||
+				pendingDeleteThread
+			) {
+				return;
+			}
 			const activeEl = document.activeElement;
 			if (activeEl instanceof HTMLElement && container.contains(activeEl)) return;
 			if (activeEl !== document.body && activeEl !== null) {
@@ -623,7 +691,15 @@
 
 	function handleRailBodyKeyDown(e: KeyboardEvent): void {
 		if (e.altKey || e.ctrlKey || e.metaKey) return;
-		if (renamingThreadKey || renamingGroupId || creatingGroup) return;
+		if (
+			renamingThreadKey ||
+			renamingGroupId ||
+			creatingGroup ||
+			pendingShutdownMachine ||
+			pendingDeleteThread
+		) {
+			return;
+		}
 		if (
 			e.target instanceof HTMLElement &&
 			(e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')
@@ -655,7 +731,9 @@
 				workspaceStore.setMachineCollapsed(action.nodeId.slice('machine:'.length), !expand);
 			} else if (action.nodeId.startsWith('group:')) {
 				const gid = action.nodeId.slice('group:'.length);
-				commitOrg(setGroupCollapsed(orgState, gid, !expand));
+				const current = freshOrg();
+				const next = setGroupCollapsed(current, gid, !expand);
+				if (next !== current) commitOrg(next);
 			} else if (action.nodeId === 'shelf:settled') {
 				settledExpanded = expand;
 			} else if (action.nodeId === 'shelf:working') {
@@ -676,7 +754,9 @@
 				if (m) handleMachineHeaderClick(m, visibleThreadsForMachine(slug).totalCount);
 			} else if (action.nodeId.startsWith('group:')) {
 				const gid = action.nodeId.slice('group:'.length);
-				commitOrg(toggleGroupCollapsed(orgState, gid));
+				const current = freshOrg();
+				const next = toggleGroupCollapsed(current, gid);
+				if (next !== current) commitOrg(next);
 			} else if (action.nodeId === 'shelf:settled') {
 				settledExpanded = !settledExpanded;
 			} else if (action.nodeId === 'shelf:working') {
@@ -796,8 +876,9 @@
 		dragOverGroupDrop = null;
 		dragOverGroupId = null;
 		if (!sourceId || sourceId === targetId || targetId === UNGROUPED_DROP_ID) return;
-		const next = reorderGroup(orgState, sourceId, targetId, position);
-		if (next !== orgState) {
+		const current = freshOrg();
+		const next = reorderGroup(current, sourceId, targetId, position);
+		if (next !== current) {
 			commitOrg(next);
 		}
 	}
@@ -861,11 +942,12 @@
 		dragOverGroupId = null;
 		if (!droppedKey || !droppedKey.includes(':')) return;
 
-		const currentGroup = findGroupForThread(orgState.groups, droppedKey);
+		const current = freshOrg();
+		const currentGroup = findGroupForThread(current.groups, droppedKey);
 		if (targetId === UNGROUPED_DROP_ID) {
 			if (!currentGroup) return;
-			const next = assignThreadToGroup(orgState, droppedKey, null);
-			if (next !== orgState) {
+			const next = assignThreadToGroup(current, droppedKey, null);
+			if (next !== current) {
 				commitOrg(next);
 				toast('Removed from group');
 			}
@@ -873,10 +955,10 @@
 		}
 
 		if (currentGroup?.id === targetId) return;
-		const targetGroup = orgState.groups.find((g) => g.id === targetId);
+		const targetGroup = current.groups.find((g) => g.id === targetId);
 		if (!targetGroup) return;
-		let next = assignThreadToGroup(orgState, droppedKey, targetId);
-		if (next !== orgState) {
+		let next = assignThreadToGroup(current, droppedKey, targetId);
+		if (next !== current) {
 			if (targetGroup.collapsed) {
 				next = setGroupCollapsed(next, targetId, false);
 			}
@@ -886,16 +968,17 @@
 	}
 
 	function handleMoveThreadToGroup(threadKey: string, targetGroupId: string | null): void {
-		const currentGroup = findGroupForThread(orgState.groups, threadKey);
-		const next = assignThreadToGroup(orgState, threadKey, targetGroupId);
+		const current = freshOrg();
+		const currentGroup = findGroupForThread(current.groups, threadKey);
+		const next = assignThreadToGroup(current, threadKey, targetGroupId);
 		closeMenus();
-		if (next === orgState) return;
+		if (next === current) return;
 		if (targetGroupId === null) {
 			commitOrg(next);
 			if (currentGroup) toast('Removed from group');
 			return;
 		}
-		const targetGroup = orgState.groups.find((g) => g.id === targetGroupId);
+		const targetGroup = current.groups.find((g) => g.id === targetGroupId);
 		const finalState = targetGroup?.collapsed
 			? setGroupCollapsed(next, targetGroupId, false)
 			: next;
@@ -958,7 +1041,6 @@
 		openMachineMenu = null;
 		openThreadMenu = null;
 		openGroupMenu = null;
-		confirmDeleteKey = null;
 	}
 
 	function handleWindowPointerDown(e: PointerEvent): void {
@@ -1017,12 +1099,16 @@
 	}
 
 	function setSortMode(mode: RailSortMode): void {
-		commitOrg({ ...orgState, sortMode: mode });
+		const current = freshOrg();
+		if (current.sortMode !== mode) {
+			commitOrg({ ...current, sortMode: mode });
+		}
 		optionsMenuOpen = false;
 	}
 
 	function toggleWorkingShelf(): void {
-		commitOrg({ ...orgState, showWorkingShelf: !orgState.showWorkingShelf });
+		const current = freshOrg();
+		commitOrg({ ...current, showWorkingShelf: !current.showWorkingShelf });
 	}
 
 	function startCreateGroup(): void {
@@ -1038,7 +1124,8 @@
 		creatingGroup = false;
 		newGroupDraft = '';
 		if (!trimmed) return;
-		const res = createGroup(orgState, trimmed);
+		const current = freshOrg();
+		const res = createGroup(current, trimmed);
 		if (!res.group) {
 			toast.error('Group limit reached');
 			return;
@@ -1057,7 +1144,9 @@
 		const trimmed = renameDraft.trim();
 		renamingGroupId = null;
 		if (!trimmed || trimmed === group.name) return;
-		commitOrg(renameGroup(orgState, group.id, trimmed));
+		const current = freshOrg();
+		const next = renameGroup(current, group.id, trimmed);
+		if (next !== current) commitOrg(next);
 	}
 
 	async function settleGroupThreads(group: ThreadGroup): Promise<void> {
@@ -1088,7 +1177,9 @@
 
 	function handleUngroup(group: ThreadGroup): void {
 		closeMenus();
-		commitOrg(ungroupGroup(orgState, group.id));
+		const current = freshOrg();
+		const next = ungroupGroup(current, group.id);
+		if (next !== current) commitOrg(next);
 	}
 
 	function handleCreateGroupWithThread(thread: ThreadSummary): void {
@@ -1096,7 +1187,8 @@
 		const baseName = thread.branch && thread.branch !== 'main' && thread.branch !== 'master'
 			? thread.branch
 			: thread.machine;
-		const res = createGroup(orgState, baseName, [threadKeyOf(thread)]);
+		const current = freshOrg();
+		const res = createGroup(current, baseName, [threadKeyOf(thread)]);
 		if (!res.group) {
 			toast.error('Group limit reached');
 			return;
@@ -1110,9 +1202,18 @@
 		if (renamingThreadKey === threadKeyOf(thread)) return;
 		closeMenus();
 		clearHoverCard();
-		commitOrg(
-			markThreadVisited(orgState, threadKeyOf(thread), workspaceStore.nowMs, thread.updated_at)
-		);
+		const current = freshOrg();
+		const key = threadKeyOf(thread);
+		const prevVisited = current.visitedAt[key];
+		const updatedMs = thread.updated_at ? Date.parse(thread.updated_at) : NaN;
+		const needsRemoteSync =
+			key in current.completedUnseenAt ||
+			prevVisited === undefined ||
+			(Number.isFinite(updatedMs) && updatedMs > prevVisited);
+		const next = markThreadVisited(current, key, workspaceStore.nowMs, thread.updated_at);
+		if (next !== current) {
+			commitOrg(next, needsRemoteSync ? 'passive' : 'local_only');
+		}
 		void workspaceStore.selectThread(thread.machine, thread.id);
 		onSelect?.();
 	}
@@ -1131,7 +1232,9 @@
 		closeMenus();
 		clearHoverCard();
 		if (group.collapsed) {
-			commitOrg(setGroupCollapsed(orgState, group.id, false));
+			const current = freshOrg();
+			const next = setGroupCollapsed(current, group.id, false);
+			if (next !== current) commitOrg(next);
 		}
 		const targetMachine =
 			groupThreads.find((t) => workspaceStore.machines.some((m) => m.slug === t.machine))?.machine ||
@@ -1206,6 +1309,24 @@
 		}
 	}
 
+	function requestShutdownMachine(m: Machine): void {
+		closeMenus();
+		clearHoverCard();
+		pendingShutdownMachine = m;
+	}
+
+	async function executeShutdownMachine(): Promise<void> {
+		const target = pendingShutdownMachine;
+		if (!target || busyShutdown) return;
+		busyShutdown = true;
+		try {
+			await handleMachineLifecycle(target, 'stop');
+		} finally {
+			busyShutdown = false;
+			pendingShutdownMachine = null;
+		}
+	}
+
 	function beginRename(thread: ThreadSummary): void {
 		closeMenus();
 		clearHoverCard();
@@ -1249,13 +1370,23 @@
 		void workspaceStore.settleThread(thread.machine, thread.id, !thread.settled);
 	}
 
-	async function confirmDeleteThread(thread: ThreadSummary): Promise<void> {
+	function requestDeleteThread(thread: ThreadSummary): void {
 		closeMenus();
 		clearHoverCard();
+		pendingDeleteThread = thread;
+	}
+
+	async function executeDeleteThread(): Promise<void> {
+		const target = pendingDeleteThread;
+		if (!target || busyDeleteThread) return;
+		busyDeleteThread = true;
 		try {
-			await workspaceStore.deleteThread(thread.machine, thread.id);
+			await workspaceStore.deleteThread(target.machine, target.id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Delete failed');
+		} finally {
+			busyDeleteThread = false;
+			pendingDeleteThread = null;
 		}
 	}
 
@@ -1457,7 +1588,6 @@
 						optionsMenuOpen = false;
 						openMachineMenu = null;
 						openGroupMenu = null;
-						confirmDeleteKey = null;
 						openThreadMenu = isMenuOpen ? null : key;
 					}}
 				>
@@ -1472,29 +1602,7 @@
 						onclick={(e) => e.stopPropagation()}
 						onkeydown={(e) => e.stopPropagation()}
 					>
-						{#if confirmDeleteKey === key}
-							<div class="rail-pop-confirm">
-								<span>Delete thread?</span>
-								<div class="rail-pop-confirm-btns">
-									<button
-										type="button"
-										class="rail-pop-small ws-interactive"
-										onclick={() => {
-											confirmDeleteKey = null;
-										}}
-									>
-										Cancel
-									</button>
-									<button
-										type="button"
-										class="rail-pop-small rail-pop-small--danger ws-interactive"
-										onclick={() => void confirmDeleteThread(thread)}
-									>
-										Delete
-									</button>
-								</div>
-							</div>
-						{:else if isRestingThread}
+						{#if isRestingThread}
 							<button
 								type="button"
 								role="menuitem"
@@ -1628,9 +1736,7 @@
 								type="button"
 								role="menuitem"
 								class="rail-pop-item rail-pop-item--danger ws-interactive"
-								onclick={() => {
-									confirmDeleteKey = key;
-								}}
+								onclick={() => requestDeleteThread(thread)}
 							>
 								<Icons name="trash" size={12} />
 								<span>Delete</span>
@@ -1853,7 +1959,7 @@
 									type="button"
 									role="menuitem"
 									class="rail-pop-item rail-pop-item--danger ws-interactive"
-									onclick={() => void handleMachineLifecycle(machine, 'stop')}
+									onclick={() => requestShutdownMachine(machine)}
 								>
 									<Icons name="power" size={12} />
 									<span>Shut down</span>
@@ -2280,7 +2386,9 @@
 								ondragend={handleGroupHeaderDragEnd}
 								onclick={() => {
 									if (isRenaming) return;
-									commitOrg(toggleGroupCollapsed(orgState, sec.group.id));
+									const current = freshOrg();
+									const next = toggleGroupCollapsed(current, sec.group.id);
+									if (next !== current) commitOrg(next);
 								}}
 								ondblclick={(e) => {
 									e.stopPropagation();
@@ -2396,7 +2504,9 @@
 													role="menuitem"
 													class="rail-pop-item ws-interactive"
 													onclick={() => {
-														commitOrg(toggleGroupPinned(orgState, sec.group.id));
+														const current = freshOrg();
+														const next = toggleGroupPinned(current, sec.group.id);
+														if (next !== current) commitOrg(next);
 														closeMenus();
 													}}
 												>
@@ -2409,7 +2519,9 @@
 														role="menuitem"
 														class="rail-pop-item ws-interactive"
 														onclick={() => {
-															commitOrg(moveGroupByStep(orgState, sec.group.id, -1));
+															const current = freshOrg();
+															const next = moveGroupByStep(current, sec.group.id, -1);
+															if (next !== current) commitOrg(next);
 															closeMenus();
 														}}
 													>
@@ -2423,7 +2535,9 @@
 														role="menuitem"
 														class="rail-pop-item ws-interactive"
 														onclick={() => {
-															commitOrg(moveGroupByStep(orgState, sec.group.id, 1));
+															const current = freshOrg();
+															const next = moveGroupByStep(current, sec.group.id, 1);
+															if (next !== current) commitOrg(next);
 															closeMenus();
 														}}
 													>
@@ -2678,6 +2792,41 @@
 		terminalCount={hoveredThreadTerminals}
 		approvalSummary={hoveredThread ? approvalSummaryForThread(hoveredThread) : ''}
 		groupName={hoveredThreadGroup}
+	/>
+
+	<ConfirmDialog
+		open={pendingShutdownMachine !== null}
+		title={pendingShutdownMachine ? `Shut down ${pendingShutdownMachine.slug}?` : 'Shut down machine?'}
+		description={pendingShutdownMachine
+			? shutdownMachineDescription(
+					pendingShutdownMachine.slug,
+					countActiveThreadsForMachine(workspaceStore.threads, pendingShutdownMachine.slug)
+				)
+			: undefined}
+		confirmLabel="Shut down"
+		busyLabel="Shutting down…"
+		tone="danger"
+		busy={busyShutdown}
+		testid="ws-confirm-shutdown-machine"
+		onconfirm={() => void executeShutdownMachine()}
+		onclose={() => {
+			if (!busyShutdown) pendingShutdownMachine = null;
+		}}
+	/>
+
+	<ConfirmDialog
+		open={pendingDeleteThread !== null}
+		title="Delete thread?"
+		description={pendingDeleteThread ? deleteThreadDescription(pendingDeleteThread.title) : undefined}
+		confirmLabel="Delete"
+		busyLabel="Deleting…"
+		tone="danger"
+		busy={busyDeleteThread}
+		testid="ws-confirm-delete-thread"
+		onconfirm={() => void executeDeleteThread()}
+		onclose={() => {
+			if (!busyDeleteThread) pendingDeleteThread = null;
+		}}
 	/>
 </aside>
 
@@ -3649,51 +3798,6 @@
 		height: 1px;
 		margin: 4px 0;
 		background: var(--ws-border-soft);
-	}
-
-	.rail-pop-confirm {
-		display: flex;
-		flex-direction: column;
-		gap: 6px;
-		padding: 6px;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink);
-	}
-
-	.rail-pop-confirm-btns {
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		gap: 4px;
-	}
-
-	.rail-pop-small {
-		height: 24px;
-		padding: 0 8px;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.rail-pop-small--danger {
-		border-color: transparent;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.rail-pop-small:hover {
-			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-		}
-		.rail-pop-small--danger:hover {
-			opacity: 0.9;
-			background: var(--hk-err);
-			color: var(--hk-on-err);
-		}
 	}
 
 	.rail-show-more {

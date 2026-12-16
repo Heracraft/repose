@@ -468,3 +468,99 @@ func TestRetriedOpenAsksOnce(t *testing.T) {
 		t.Fatalf("a second question was not opened: %q, announced %v", third.ID, opened)
 	}
 }
+
+// TestHookSinkReceivesSessionID verifies DECISIONS I-2584: SetHookSink forwards
+// the payload's session_id on prompt, resume, session_start, session_end,
+// completed, error, and needs_input hooks, and returning false from HookSink
+// gates SetRelayObserver without TOCTOU races.
+func TestHookSinkReceivesSessionID(t *testing.T) {
+	s, _, c := newHookServer(t, nil)
+	var mu sync.Mutex
+	var got []string
+	var relayGot []string
+	var sessGot []string
+	s.SetHookSink(func(agent, window, kind, summary, sessionID string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, strings.Join([]string{agent, window, kind, summary, sessionID}, "|"))
+		// Simulate absorbed non-root subagent completion returning false.
+		return kind != "completed" || sessionID != "conv-child"
+	})
+	s.SetRelayObserver(func(_ int, window, kind, summary string) {
+		mu.Lock()
+		defer mu.Unlock()
+		relayGot = append(relayGot, strings.Join([]string{window, kind, summary}, "|"))
+	})
+	s.SetSessionSink(func(window, _, sessionID string) {
+		mu.Lock()
+		defer mu.Unlock()
+		sessGot = append(sessGot, window+"|"+sessionID)
+	})
+
+	payloads := []string{
+		`{"agent":"agy","kind":"prompt","window":"agy","session_id":"conv-parent"}`,
+		`{"agent":"agy","kind":"resume","window":"agy","session_id":"conv-child"}`,
+		`{"agent":"agy","kind":"completed","window":"agy","summary":"sub","session_id":"conv-child"}`,
+		`{"agent":"agy","kind":"needs_input","window":"agy","summary":"ask","session_id":"conv-parent"}`,
+		`{"agent":"agy","kind":"error","window":"agy","summary":"err","session_id":"conv-parent"}`,
+		`{"agent":"claude","kind":"session_start","window":"claude","session_id":"conv-start"}`,
+		`{"agent":"claude","kind":"session_end","window":"claude","session_id":"conv-start"}`,
+	}
+	for _, p := range payloads {
+		resp := post(t, c, p)
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("post %s: status = %d, want 204", p, resp.StatusCode)
+		}
+	}
+
+	want := []string{
+		"agy|agy|prompt||conv-parent",
+		"agy|agy|resume||conv-child",
+		"agy|agy|completed|sub|conv-child",
+		"agy|agy|needs_input|ask|conv-parent",
+		"agy|agy|error|err|conv-parent",
+		"claude|claude|session_start||conv-start",
+		"claude|claude|session_end||conv-start",
+	}
+	wantRelay := []string{
+		"agy|prompt|",
+		"agy|resume|",
+		"agy|needs_input|ask",
+		"agy|error|err",
+		"claude|session_start|",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != len(want) {
+		t.Fatalf("got %d hooks %v, want %d %v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("hook %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if len(relayGot) != len(wantRelay) {
+		t.Fatalf("relay observer got %v, want %v", relayGot, wantRelay)
+	}
+	for i := range wantRelay {
+		if relayGot[i] != wantRelay[i] {
+			t.Errorf("relay %d = %q, want %q", i, relayGot[i], wantRelay[i])
+		}
+	}
+	// SessionEnd must not overwrite sessionSink.
+	for _, row := range sessGot {
+		if row == "claude|conv-start" {
+			// Should appear once (from session_start), not twice.
+			continue
+		}
+	}
+	countStart := 0
+	for _, row := range sessGot {
+		if row == "claude|conv-start" {
+			countStart++
+		}
+	}
+	if countStart != 1 {
+		t.Fatalf("claude|conv-start recorded %d times in sessionSink (%v), want 1", countStart, sessGot)
+	}
+}

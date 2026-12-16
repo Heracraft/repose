@@ -34,6 +34,7 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
+	import Segmented from '$lib/hk/Segmented.svelte';
 	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
 	import FactList from '$lib/components/FactList.svelte';
@@ -41,6 +42,11 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Disclosure from '$lib/components/Disclosure.svelte';
 	import ScopeValue from '$lib/components/ScopeValue.svelte';
+	import {
+		buildAzureCLICommand,
+		customizeAzureCloudShellScript,
+		parseAzureConfigBlob
+	} from '$lib/azureSetup';
 	import { grantPendingWord, isGrantRefused } from '$lib/connectorState';
 	import { historyRows, type HistoryRow } from '$lib/grantHistory';
 	import ConnectorStatus from '$lib/components/ConnectorStatus.svelte';
@@ -103,6 +109,22 @@
 	let tokensLeft = $state<{ message: string; tokens: string[] } | undefined>(undefined);
 
 	let templateOpen = $state(false);
+	let azureTab = $state<'deploy' | 'shell' | 'cli'>('deploy');
+	let azureScope = $state<'subscription' | 'rg'>('subscription');
+	let azureDataPlanes = $state(true);
+	let azureRG = $state('');
+	let azureConfigBlob = $state('');
+	let azureManualOpen = $state(false);
+	let azureManual = $state<{
+		tenant_id: string;
+		viewer_client_id: string;
+		editor_client_id: string;
+	}>({ tenant_id: '', viewer_client_id: '', editor_client_id: '' });
+	let azureSaving = $state(false);
+	let azureError = $state<string | undefined>(undefined);
+	let azureSaved = $state(false);
+	let azureAutoChecks = 0;
+	let azureLastAutoCheck = 0;
 
 	const name = $derived(page.params.name ?? '');
 	let kind = $state<ConnectorKind | undefined>(undefined);
@@ -122,6 +144,18 @@
 					.filter((i) => i.kind === 'arn')
 					.map((i) => [i.name, c?.inputs[i.name] ?? ''])
 			);
+			if (c.kind === 'azure') {
+				azureManual = {
+					tenant_id: c.inputs.tenant_id ?? '',
+					viewer_client_id: c.inputs.viewer_client_id ?? '',
+					editor_client_id: c.inputs.editor_client_id ?? ''
+				};
+				azureConfigBlob = '';
+				azureError = undefined;
+				azureSaved = false;
+				azureAutoChecks = 0;
+				azureLastAutoCheck = 0;
+			}
 			narrow = c.projects.length > 0;
 			chosen = [...c.projects];
 			standingScope = c.scopes.find((s) => s.ready)?.name ?? '';
@@ -147,12 +181,46 @@
 		if (gone) return;
 		if (!c) return load();
 		try {
+			const prevStatus = c.status;
+			const prevReason = c.status_reason;
 			const [next, nextGrants] = await Promise.all([
 				getConnector(name, { passive: true }),
 				listConnectorGrants(name, { passive: true })
 			]);
 			c = next;
 			grants = nextGrants;
+			if (prevStatus === 'broken' && prevReason === 'setup' && next.status === 'ok') {
+				checkNote = undefined;
+				azureError = undefined;
+				azureSaved = true;
+				toast.success(`${next.name} works.`);
+				if (next.method === 'federate') {
+					setup = await getConnectorSetup(name).catch(() => setup);
+				}
+			} else if (
+				next.kind === 'azure' &&
+				next.status === 'broken' &&
+				next.status_reason === 'setup' &&
+				next.inputs.tenant_id &&
+				(next.inputs.viewer_client_id || next.inputs.editor_client_id) &&
+				!checking &&
+				azureAutoChecks < 12 &&
+				Date.now() - azureLastAutoCheck >= 10_000
+			) {
+				// Cloud Shell callback or paste saved the IDs while Entra was still
+				// propagating the new federated credentials; retry check in background.
+				azureAutoChecks++;
+				azureLastAutoCheck = Date.now();
+				checkConnector(next.name)
+					.then((ok) => {
+						c = ok;
+						checkNote = undefined;
+						azureError = undefined;
+						azureSaved = true;
+						toast.success(`${ok.name} works.`);
+					})
+					.catch(() => {});
+			}
 			if (!changingProjects) {
 				narrow = next.projects.length > 0;
 				chosen = [...next.projects];
@@ -299,6 +367,66 @@
 			c = await getConnector(name).catch(() => c);
 		} finally {
 			savingArns = false;
+		}
+	}
+
+	async function saveAzureConfig(e: SubmitEvent) {
+		e.preventDefault();
+		if (!c || azureSaving) return;
+		const parsed = parseAzureConfigBlob(azureConfigBlob);
+		if (!parsed.ok) {
+			azureError = parsed.error;
+			return;
+		}
+		await submitAzureInputs({ ...parsed.value });
+	}
+
+	async function saveAzureManual(e: SubmitEvent) {
+		e.preventDefault();
+		if (!c || azureSaving) return;
+		const next: Record<string, string> = {};
+		if (azureManual.tenant_id.trim()) next.tenant_id = azureManual.tenant_id.trim();
+		if (azureManual.viewer_client_id.trim())
+			next.viewer_client_id = azureManual.viewer_client_id.trim();
+		if (azureManual.editor_client_id.trim())
+			next.editor_client_id = azureManual.editor_client_id.trim();
+		if (!next.tenant_id || (!next.viewer_client_id && !next.editor_client_id)) {
+			azureError = 'Enter your tenant id and at least one client id.';
+			return;
+		}
+		await submitAzureInputs(next);
+	}
+
+	async function submitAzureInputs(vals: Record<string, string | undefined>) {
+		if (!c) return;
+		azureSaving = true;
+		azureError = undefined;
+		azureSaved = false;
+		const merged: Record<string, string> = { ...c.inputs };
+		for (const [k, v] of Object.entries(vals)) {
+			if (v) merged[k] = v;
+		}
+		try {
+			c = await patchConnector(c.name, { inputs: merged });
+			checkNote = undefined;
+			editError = undefined;
+			azureSaved = true;
+			setup = await getConnectorSetup(c.name).catch(() => setup);
+			toast.success(`${c.name} works.`);
+		} catch (err) {
+			azureError = errorText(err, 'Could not save the identities.');
+			c = await getConnector(name).catch(() => c);
+			if (c) {
+				azureManual = {
+					tenant_id: c.inputs.tenant_id ?? '',
+					viewer_client_id: c.inputs.viewer_client_id ?? '',
+					editor_client_id: c.inputs.editor_client_id ?? ''
+				};
+				azureAutoChecks = 0;
+				azureLastAutoCheck = 0;
+			}
+		} finally {
+			azureSaving = false;
 		}
 	}
 
@@ -718,67 +846,126 @@
 		<div class="hk-section-head">
 			<h2 id="setup-h" class="hk-h2-app">Setup in {conn.title}</h2>
 		</div>
-		<dl class="hk-facts hk-col-form">
-			<div>
-				<dt>Identity provider</dt>
-				<dd class="mono">{st.issuer}</dd>
-			</div>
-			<div>
-				<dt>Audience</dt>
-				<dd class="mono">{st.audience}</dd>
-			</div>
-			{#each st.scopes as s (s.name)}
-				<div>
-					<dt>{s.name}</dt>
-					<dd>
-						<span class="mono sub">{s.sub}</span>
-						{#if s.role_name}<span class="muted">role {s.role_name}</span>{/if}
-						{#if s.client_id}<span class="muted"
-								>identity <span class="mono">{s.client_id}</span></span
-							>{/if}
-						{#if s.principal}<span class="mono sub">{s.principal}</span>{/if}
-					</dd>
+		{#if conn.kind === 'azure' && (st.deploy_url || st.cloud_shell_script)}
+			{@const activeTemplate = azureScope === 'rg' && st.template_rg ? st.template_rg : (st.template ?? '')}
+			{@const activeDeployUrl = azureScope === 'rg' && st.deploy_rg_url ? st.deploy_rg_url : st.deploy_url}
+			{@const activeShellScript = st.cloud_shell_script
+				? customizeAzureCloudShellScript(st.cloud_shell_script, {
+						includeDataPlanes: azureDataPlanes,
+						scope: azureScope,
+						resourceGroup: azureRG
+					})
+				: ''}
+			{@const activeCliCmd = buildAzureCLICommand(
+				st.cli_command ?? `repose connectors setup ${conn.name}`,
+				{
+					includeDataPlanes: azureDataPlanes,
+					scope: azureScope,
+					resourceGroup: azureRG
+				}
+			)}
+			<div class="azure-controls hk-col-form">
+				<Segmented
+					name="azure-setup-mode"
+					label="Azure setup method"
+					options={[
+						{ value: 'deploy', label: 'Deploy to Azure' },
+						{ value: 'shell', label: 'Cloud Shell' },
+						{ value: 'cli', label: 'CLI' }
+					]}
+					bind:value={azureTab}
+				/>
+				<div class="azure-scope-row">
+					<span class="hk-field-label">Scope</span>
+					<Segmented
+						name="azure-setup-scope"
+						label="Azure role scope"
+						size="sm"
+						options={[
+							{ value: 'subscription', label: 'Subscription' },
+							{ value: 'rg', label: 'One resource group' }
+						]}
+						bind:value={azureScope}
+					/>
 				</div>
-			{/each}
-		</dl>
-		{#if st.template}
-			<ol class="steps hk-col-form" data-testid="aws-steps">
-				<li>
-					<span>
-						<a
-							class="hk-btn-secondary hk-btn-sm"
-							data-testid="template-download"
-							download={`repose-${conn.name}.yaml`}
-							href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(st.template)}`}
-							>Download the template</a
-						>
-					</span>
-				</li>
-				<li>
-					<span>
-						Open the
-						<!-- eslint-disable svelte/no-navigation-without-resolve -- an AWS console URL -->
-						<a class="hk-link" href={st.console_url} target="_blank" rel="noopener noreferrer"
-							>CloudFormation console</a
-						>, choose <span class="step-em">Upload a template file</span>, pick the file, and create the stack.
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
-					</span>
-				</li>
-				<li>
-					<span
-						>When the stack is complete, open its <span class="step-em">Outputs</span> tab and copy the two role ARNs.</span
-					>
-				</li>
-				<li>
-					<form autocomplete="off" class="arns" onsubmit={saveArns} data-testid="arns-form">
-						<span>Paste them here.</span>
-						{#each arnInputs as i (i.name)}
-							<label class="hk-field-label" for={`arn-${i.name}`}>{i.label}</label>
+				{#if azureTab !== 'deploy'}
+					{#if azureScope === 'rg'}
+						<div>
+							<label class="hk-field-label" for="az-rg">Existing resource group</label>
 							<input
-								id={`arn-${i.name}`}
+								id="az-rg"
 								class="hk-input mono"
-								bind:value={arns[i.name]}
-								placeholder="arn:aws:iam::123456789012:role/…"
+								bind:value={azureRG}
+								placeholder="my-resource-group"
+								autocomplete="off"
+								spellcheck="false"
+							/>
+						</div>
+					{/if}
+					<label class="hk-check">
+						<input
+							type="checkbox"
+							bind:checked={azureDataPlanes}
+							data-testid="azure-data-planes"
+						/>
+						<span>Include data-plane roles (Storage, ACR, Key Vault, OpenAI, Log Analytics)</span>
+					</label>
+				{/if}
+			</div>
+
+			{#if azureTab === 'deploy'}
+				<ol class="steps hk-col-form" data-testid="azure-deploy-steps">
+					<li>
+						<span class="azure-action-row">
+							{#if activeDeployUrl}
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- an Azure portal URL -->
+								<a
+									class="hk-btn hk-btn-sm"
+									data-testid="azure-deploy-btn"
+									href={activeDeployUrl}
+									target="_blank"
+									rel="noopener noreferrer">Deploy to Azure</a
+								>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
+							{#if activeTemplate}
+								<a
+									class="hk-btn-secondary hk-btn-sm"
+									data-testid="azure-template-download"
+									download={`repose-${conn.name}-${azureScope}.json`}
+									href={`data:application/json;charset=utf-8,${encodeURIComponent(activeTemplate)}`}
+									>Download JSON</a
+								>
+							{/if}
+						</span>
+					</li>
+					<li>
+						<span>
+							In Azure Portal, pick your {azureScope === 'rg'
+								? 'subscription and resource group'
+								: 'subscription and region'}, review the data-plane checkboxes, and create the
+							deployment.
+						</span>
+					</li>
+					<li>
+						<span>
+							Open the deployment’s <span class="step-em">Outputs</span> tab and copy
+							<code>reposeConfig</code>.
+						</span>
+					</li>
+					<li>
+						<form
+							autocomplete="off"
+							class="arns"
+							onsubmit={saveAzureConfig}
+							data-testid="azure-config-form"
+						>
+							<label class="hk-field-label" for="azure-config-blob">Paste reposeConfig</label>
+							<input
+								id="azure-config-blob"
+								class="hk-input mono"
+								bind:value={azureConfigBlob}
+								placeholder={'{"tenant_id":"...","viewer_client_id":"...","editor_client_id":"..."}'}
 								autocomplete="off"
 								spellcheck="false"
 								data-bwignore
@@ -786,62 +973,300 @@
 								data-lpignore="true"
 								data-form-type="other"
 							/>
+							<div>
+								<button
+									type="submit"
+									class="hk-btn-secondary hk-btn-sm"
+									aria-disabled={azureSaving ? 'true' : undefined}
+									>{azureSaving ? 'Checking…' : 'Save and check'}</button
+								>
+							</div>
+							{#if azureError}<p class="hk-field-error" role="alert">{azureError}</p>{/if}
+							{#if azureSaved && conn.status !== 'broken'}<p
+									class="ok"
+									role="status"
+									data-testid="azure-saved-ok"
+								>
+									Azure accepted the identities.
+								</p>{/if}
+						</form>
+					</li>
+				</ol>
+				{#if activeTemplate}
+					<div class="hk-col-list azure-disc">
+						<Disclosure
+							bind:open={templateOpen}
+							label="Show the ARM template"
+							openLabel="Hide the ARM template"
+						>
+							<CodeBlock
+								code={activeTemplate}
+								lang="text"
+								title={`repose-${conn.name}-${azureScope}.json`}
+								copyLabel="Copy the template"
+								maxHeight="24rem"
+							/>
+						</Disclosure>
+					</div>
+				{/if}
+			{:else if azureTab === 'shell'}
+				<ol class="steps hk-col-form" data-testid="azure-shell-steps">
+					<li>
+						<span>
+							Open
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- Azure Cloud Shell URL -->
+							<a
+								class="hk-link"
+								href={st.cloud_shell_url ?? 'https://shell.azure.com/bash'}
+								target="_blank"
+								rel="noopener noreferrer">Azure Cloud Shell</a
+							>, pick <span class="step-em">Bash</span>, and choose
+							<span class="step-em">No storage account required</span>.
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						</span>
+					</li>
+					<li>
+						<span>Paste and run the script below.</span>
+					</li>
+				</ol>
+				<div class="hk-col-list">
+					<CodeBlock
+						code={activeShellScript}
+						lang="text"
+						title="azure-cloud-shell.sh"
+						copyLabel="Copy the script"
+						maxHeight="24rem"
+					/>
+				</div>
+				{#if conn.status === 'broken' && conn.status_reason === 'setup'}
+					<p class="note hk-col-prose azure-wait" role="status" data-testid="azure-shell-wait">
+						{st.callback_url
+							? 'This page updates on its own when the script finishes.'
+							: 'Paste the JSON printed at the end under Deploy to Azure, or check again.'}
+					</p>
+				{/if}
+			{:else}
+				<p class="note hk-col-prose azure-cli-note">
+					Sign in with <code>az login</code> on your laptop, then run:
+				</p>
+				<div class="hk-col-list" data-testid="azure-cli-block">
+					<CodeBlock
+						code={activeCliCmd}
+						lang="text"
+						title="Local CLI"
+						copyLabel="Copy the command"
+					/>
+				</div>
+			{/if}
+
+			<div class="hk-col-list azure-disc">
+				<Disclosure
+					bind:open={azureManualOpen}
+					label="Manual setup and OIDC details"
+					openLabel="Hide manual setup"
+				>
+					<dl class="hk-facts hk-col-form">
+						<div>
+							<dt>Identity provider</dt>
+							<dd class="mono">{st.issuer}</dd>
+						</div>
+						<div>
+							<dt>Audience</dt>
+							<dd class="mono">{st.audience}</dd>
+						</div>
+						{#each st.scopes as s (s.name)}
+							<div>
+								<dt>{s.name}</dt>
+								<dd>
+									<span class="mono sub">{s.sub}</span>
+									{#if s.client_id}<span class="muted"
+											>identity <span class="mono">{s.client_id}</span></span
+										>{/if}
+								</dd>
+							</div>
 						{/each}
+					</dl>
+					<form
+						autocomplete="off"
+						class="arns hk-col-form azure-manual-form"
+						onsubmit={saveAzureManual}
+						data-testid="azure-manual-form"
+					>
+						<label class="hk-field-label" for="az-man-tenant">Tenant id</label>
+						<input
+							id="az-man-tenant"
+							class="hk-input mono"
+							bind:value={azureManual.tenant_id}
+							placeholder="00000000-0000-0000-0000-000000000000"
+							autocomplete="off"
+							spellcheck="false"
+						/>
+						<label class="hk-field-label" for="az-man-viewer">Viewer client id</label>
+						<input
+							id="az-man-viewer"
+							class="hk-input mono"
+							bind:value={azureManual.viewer_client_id}
+							placeholder="00000000-0000-0000-0000-000000000000"
+							autocomplete="off"
+							spellcheck="false"
+						/>
+						<label class="hk-field-label" for="az-man-editor">Editor client id</label>
+						<input
+							id="az-man-editor"
+							class="hk-input mono"
+							bind:value={azureManual.editor_client_id}
+							placeholder="00000000-0000-0000-0000-000000000000"
+							autocomplete="off"
+							spellcheck="false"
+						/>
 						<div>
 							<button
 								type="submit"
 								class="hk-btn-secondary hk-btn-sm"
-								aria-disabled={savingArns ? 'true' : undefined}
-								>{savingArns ? 'Checking…' : 'Save and check'}</button
+								aria-disabled={azureSaving ? 'true' : undefined}
+								>{azureSaving ? 'Checking…' : 'Save and check'}</button
 							>
 						</div>
-						{#if arnsError}<p class="hk-field-error" role="alert">{arnsError}</p>{/if}
-						{#if arnsSaved && conn.status !== 'broken'}<p
-								class="ok"
-								role="status"
-								data-testid="arns-ok"
-							>
-								AWS accepted the roles.
-							</p>{/if}
+						{#if azureError}<p class="hk-field-error" role="alert">{azureError}</p>{/if}
 					</form>
-				</li>
-			</ol>
-			<div class="hk-col-list">
-				<Disclosure
-					bind:open={templateOpen}
-					label="Show the template"
-					openLabel="Hide the template"
-				>
-					<CodeBlock
-						code={st.template}
-						lang="text"
-						title="repose-connector.yaml"
-						copyLabel="Copy the template"
-						maxHeight="24rem"
-					/>
+					{#if st.commands}
+						<h3 class="hk-group-label cmd-h">Existing app registrations</h3>
+						<CodeBlock
+							code={st.commands}
+							lang="text"
+							title="azure-app-credentials.sh"
+							copyLabel="Copy the commands"
+							maxHeight="20rem"
+						/>
+					{/if}
 				</Disclosure>
 			</div>
-		{/if}
-		{#if st.commands}
-			<h3 class="hk-group-label cmd-h">{st.commands_title}</h3>
-			<p class="note hk-col-prose">
-				{#if conn.kind === 'azure'}
-					Run these after <code>az login</code>, or do the same in the
-				{:else}
-					Run these after <code>gcloud auth login</code>, or do the same in the
-				{/if}
-				<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
-				<a class="hk-link" href={st.console_url} target="_blank" rel="noopener noreferrer"
-					>{conn.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
-				>.
-			</p>
-			<CodeBlock
-				code={st.commands}
-				lang="text"
-				title={conn.kind === 'azure' ? 'azure-setup.sh' : 'gcp-setup.sh'}
-				copyLabel="Copy the commands"
-				maxHeight="24rem"
-			/>
+		{:else}
+			<dl class="hk-facts hk-col-form">
+				<div>
+					<dt>Identity provider</dt>
+					<dd class="mono">{st.issuer}</dd>
+				</div>
+				<div>
+					<dt>Audience</dt>
+					<dd class="mono">{st.audience}</dd>
+				</div>
+				{#each st.scopes as s (s.name)}
+					<div>
+						<dt>{s.name}</dt>
+						<dd>
+							<span class="mono sub">{s.sub}</span>
+							{#if s.role_name}<span class="muted">role {s.role_name}</span>{/if}
+							{#if s.client_id}<span class="muted"
+									>identity <span class="mono">{s.client_id}</span></span
+								>{/if}
+							{#if s.principal}<span class="mono sub">{s.principal}</span>{/if}
+						</dd>
+					</div>
+				{/each}
+			</dl>
+			{#if st.template}
+				<ol class="steps hk-col-form" data-testid="aws-steps">
+					<li>
+						<span>
+							<a
+								class="hk-btn-secondary hk-btn-sm"
+								data-testid="template-download"
+								download={`repose-${conn.name}.yaml`}
+								href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(st.template)}`}
+								>Download the template</a
+							>
+						</span>
+					</li>
+					<li>
+						<span>
+							Open the
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- an AWS console URL -->
+							<a class="hk-link" href={st.console_url} target="_blank" rel="noopener noreferrer"
+								>CloudFormation console</a
+							>, choose <span class="step-em">Upload a template file</span>, pick the file, and create the stack.
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						</span>
+					</li>
+					<li>
+						<span
+							>When the stack is complete, open its <span class="step-em">Outputs</span> tab and copy the two role ARNs.</span
+						>
+					</li>
+					<li>
+						<form autocomplete="off" class="arns" onsubmit={saveArns} data-testid="arns-form">
+							<span>Paste them here.</span>
+							{#each arnInputs as i (i.name)}
+								<label class="hk-field-label" for={`arn-${i.name}`}>{i.label}</label>
+								<input
+									id={`arn-${i.name}`}
+									class="hk-input mono"
+									bind:value={arns[i.name]}
+									placeholder="arn:aws:iam::123456789012:role/…"
+									autocomplete="off"
+									spellcheck="false"
+									data-bwignore
+									data-1p-ignore
+									data-lpignore="true"
+									data-form-type="other"
+								/>
+							{/each}
+							<div>
+								<button
+									type="submit"
+									class="hk-btn-secondary hk-btn-sm"
+									aria-disabled={savingArns ? 'true' : undefined}
+									>{savingArns ? 'Checking…' : 'Save and check'}</button
+								>
+							</div>
+							{#if arnsError}<p class="hk-field-error" role="alert">{arnsError}</p>{/if}
+							{#if arnsSaved && conn.status !== 'broken'}<p
+									class="ok"
+									role="status"
+									data-testid="arns-ok"
+								>
+									AWS accepted the roles.
+								</p>{/if}
+						</form>
+					</li>
+				</ol>
+				<div class="hk-col-list">
+					<Disclosure
+						bind:open={templateOpen}
+						label="Show the template"
+						openLabel="Hide the template"
+					>
+						<CodeBlock
+							code={st.template}
+							lang="text"
+							title="repose-connector.yaml"
+							copyLabel="Copy the template"
+							maxHeight="24rem"
+						/>
+					</Disclosure>
+				</div>
+			{/if}
+			{#if st.commands}
+				<h3 class="hk-group-label cmd-h">{st.commands_title}</h3>
+				<p class="note hk-col-prose">
+					{#if conn.kind === 'azure'}
+						Run these after <code>az login</code>, or do the same in the
+					{:else}
+						Run these after <code>gcloud auth login</code>, or do the same in the
+					{/if}
+					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
+					<a class="hk-link" href={st.console_url} target="_blank" rel="noopener noreferrer"
+						>{conn.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
+					>.
+				</p>
+				<CodeBlock
+					code={st.commands}
+					lang="text"
+					title={conn.kind === 'azure' ? 'azure-setup.sh' : 'gcp-setup.sh'}
+					copyLabel="Copy the commands"
+					maxHeight="24rem"
+				/>
+			{/if}
 		{/if}
 	</section>
 {/snippet}
@@ -881,8 +1306,7 @@
 						>
 							<p>
 								{#if c.status_reason === 'setup' && c.kind === 'azure'}
-									Not set up yet. Add the credentials below to each identity, then check again in a
-									few minutes.
+									Not set up yet. Deploy the Azure template or run a setup command below.
 								{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
 									Not set up yet. Run the commands below, then check again.
 								{:else if c.status_reason === 'setup'}
@@ -1800,5 +2224,34 @@
 	.step-em {
 		font-weight: 500;
 		color: var(--hk-text);
+	}
+	.azure-controls {
+		display: grid;
+		gap: var(--hk-s3);
+		margin-bottom: var(--hk-s4);
+	}
+	.azure-scope-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--hk-s2) var(--hk-s3);
+	}
+	.azure-action-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--hk-s2);
+	}
+	.azure-disc {
+		margin-top: var(--hk-s4);
+	}
+	.azure-wait {
+		margin-top: var(--hk-s3);
+	}
+	.azure-cli-note {
+		margin-top: var(--hk-s4);
+	}
+	.azure-manual-form {
+		margin-top: var(--hk-s4);
 	}
 </style>

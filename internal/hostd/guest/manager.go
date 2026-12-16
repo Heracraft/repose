@@ -830,6 +830,28 @@ type Manager struct {
 	// timerWakes is each resting guest's armed wake for the next user
 	// timer inside it (I-818).
 	timerWakes map[string]*time.Timer
+	// restDiscard tracks in-flight async rest-save cleanups per guest so a
+	// subsequent freeze, thaw, destroy or Close never races an old removal
+	// (DECISIONS I-2353). Under restMu.
+	restDiscard map[string]chan struct{}
+	// retryDiscard remembers guest IDs whose async post-thaw Image.Remove
+	// failed after retries so SaveRests reaps them on a later tick without
+	// waiting for a hostd restart (DECISIONS I-2353). Under restMu.
+	retryDiscard map[string]bool
+	// bgWG tracks detached background post-thaw goroutines (async discardRest
+	// and async rebindAuthShare) so Manager.Close waits for them cleanly.
+	bgWG sync.WaitGroup
+
+	// admitMu serialises fleet thaw memory admission and guards thawing
+	// and freezing maps (DECISIONS I-2582). evictMu serialises neighbor
+	// auto-freeze eviction loops during tight thaws so concurrent thaws
+	// never double-evict; lock order is wakeLock(target) -> evictMu ->
+	// TryLock(wakeLock(other)) -> admitMu (non-blocking TryLock on other
+	// prevents any AB-BA cycle).
+	admitMu  sync.Mutex
+	evictMu  sync.Mutex
+	thawing  map[string]uint64
+	freezing map[string]bool
 
 	// forkLocks serialises the work on one fork point: taking it, each
 	// sibling's clone of it, and its removal (clone.go, I-701).
@@ -887,6 +909,8 @@ func New(cfg Config, d Deps) (*Manager, error) {
 		cfg: cfg, d: d,
 		workers: map[string]*worker{}, inflight: map[string]bool{}, inflightTarget: map[string]string{}, parkMu: make(chan struct{}, 1),
 		restingNow: map[string]*state.Resting{}, timerWakes: map[string]*time.Timer{}, freezeHolds: map[string]freezeHold{},
+		restDiscard: map[string]chan struct{}{}, retryDiscard: map[string]bool{},
+		thawing: map[string]uint64{}, freezing: map[string]bool{},
 		snapInFlight: map[string]bool{},
 		secrets:      map[string][]*guestdv1.Secret{}, monitors: map[string]*monitor{}, boots: map[string]*hostdv1.BootTimings{},
 		replaying: map[string]int{},
@@ -925,12 +949,20 @@ func (m *Manager) Run() {
 func (m *Manager) Close() {
 	m.stop()
 	m.closeWorkspace()
+	// Snapshot monitors under m.mu, then stop them unlocked so a monitor
+	// goroutine calling m.enqueue() cannot deadlock on m.mu while Close waits
+	// for it to exit.
 	m.mu.Lock()
+	mons := make([]*monitor, 0, len(m.monitors))
 	for _, mon := range m.monitors {
-		mon.stop()
+		mons = append(mons, mon)
 	}
 	m.mu.Unlock()
+	for _, mon := range mons {
+		mon.stop()
+	}
 	m.wg.Wait()
+	m.bgWG.Wait()
 }
 
 // Draining reports the host drain flag.
@@ -1200,6 +1232,20 @@ func (m *Manager) FreeMemBytes() uint64 {
 }
 
 func (m *Manager) reservedBytes() uint64 {
+	m.admitMu.Lock()
+	thawing := make(map[string]uint64, len(m.thawing))
+	for k, v := range m.thawing {
+		thawing[k] = v
+	}
+	freezing := make(map[string]bool, len(m.freezing))
+	for k, v := range m.freezing {
+		freezing[k] = v
+	}
+	m.admitMu.Unlock()
+	return m.reservedBytesWithThawing(thawing, freezing)
+}
+
+func (m *Manager) reservedBytesWithThawing(thawing map[string]uint64, freezing map[string]bool) uint64 {
 	gs, err := m.d.State.ListGuests()
 	if err != nil {
 		return 0
@@ -1208,6 +1254,16 @@ func (m *Manager) reservedBytes() uint64 {
 	for _, g := range gs {
 		switch g.State {
 		case StateRunning, StateStarting, StateCreating, StateStopping:
+			// Frozen guests have exited their hypervisor and returned RAM to
+			// the host (DECISIONS I-2582). Keep counting them while a freeze
+			// is still shutting down Cloud Hypervisor (freezing[id]), once a
+			// thaw has admitted them (thawing[id] > 0), or once their save is gone.
+			if g.State == StateRunning && m.restSaved(g) && !freezing[g.GuestID] {
+				if need := thawing[g.GuestID]; need > 0 {
+					reserved += need
+				}
+				continue
+			}
 			if c, ok := Classes[g.Class]; ok {
 				reserved += (c.MemMiB + OverheadMiB) << 20
 			}
@@ -1525,6 +1581,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetWorkspaceBinary"
 	case *hostdv1.Command_PrefetchBase:
 		return "PrefetchBase"
+	case *hostdv1.Command_FreezeGuest:
+		return "FreezeGuest"
 	}
 	return ""
 }
@@ -1572,6 +1630,8 @@ func Target(cmd *hostdv1.Command) string {
 		return c.PauseGuest.GuestId
 	case *hostdv1.Command_WakeGuest:
 		return c.WakeGuest.GuestId
+	case *hostdv1.Command_FreezeGuest:
+		return c.FreezeGuest.GuestId
 	case *hostdv1.Command_SetBurst:
 		return c.SetBurst.GuestId
 	}
@@ -1900,6 +1960,9 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 	case *hostdv1.Command_WakeGuest:
 		r, err := m.wake(ctx, c.WakeGuest)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Wake{Wake: r} })
+	case *hostdv1.Command_FreezeGuest:
+		r, err := m.freezeCmd(ctx, id, c.FreezeGuest)
+		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Freeze{Freeze: r} })
 	case *hostdv1.Command_SetBurst:
 		return payloadOrErr(id, m.setBurst(c.SetBurst), nil)
 	case *hostdv1.Command_DeleteSnapshot:

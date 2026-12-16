@@ -74,6 +74,7 @@ var tokenRouteScope = map[string]string{
 	"POST /v1/projects/{id}/start":                   tokens.ScopeProjects,
 	"POST /v1/projects/{id}/stop":                    tokens.ScopeProjects,
 	"POST /v1/projects/{id}/wake":                    tokens.ScopeProjects,
+	"POST /v1/projects/{id}/freeze":                  tokens.ScopeProjects,
 	"POST /v1/projects/{id}/agents":                  tokens.ScopeProjects,
 	"POST /v1/projects/{id}/resize":                  tokens.ScopeProjects,
 	"POST /v1/projects/{id}/snapshots":               tokens.ScopeProjects,
@@ -136,6 +137,7 @@ var tokenNever = map[string]string{
 	"POST /v1/billing/portal":                        "billing",
 	"GET /v1/billing/invoices":                       "billing",
 	"POST /v1/billing/passes/redeem":                 "billing",
+	"POST /v1/billing/cloud-trial":                   "billing",
 	"POST /v1/billing/waitlist":                      "billing",
 	"POST /v1/hosts":                                 "your hosts",
 	// A connector is a credential to the owner's providers, and a grant

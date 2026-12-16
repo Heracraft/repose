@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 )
 
@@ -35,15 +36,22 @@ type BootstrapOptions struct {
 
 // BootstrapResult is what the run found or made.
 type BootstrapResult struct {
-	Environment   string
-	Organization  string
-	MeterOverage  string
-	ProductSolo   string
-	ProductPlus   string
-	ProductPro    string
-	ProductOwn    string
-	DiscountIntro string
-	WebhookID     string
+	Environment       string
+	Organization      string
+	MeterOverage      string
+	ProductSolo       string
+	ProductPlus       string
+	ProductPro        string
+	ProductSoloAnnual string
+	ProductPlusAnnual string
+	ProductProAnnual  string
+	ProductOwn        string
+	// LegacyProducts holds any unarchived repose plan products from earlier
+	// prices found in Polar, mapped as product_id -> plan (or plan:year) for
+	// POLAR_PRODUCT_LEGACY (DECISIONS I-2358).
+	LegacyProducts map[string]string
+	DiscountIntro  string
+	WebhookID      string
 	// WebhookSecret is the endpoint's signing secret, read back from the
 	// endpoint on a rerun.
 	WebhookSecret string
@@ -54,19 +62,46 @@ type BootstrapResult struct {
 // overageMeterKey is the metadata.repose value of the overage meter.
 const overageMeterKey = "overage-meter"
 
-// planProductKey is the metadata.repose value of a plan's product. It
+// planProductKey is the metadata.repose value of a plan's monthly product. It
 // names the price, so a changed price makes a new product (Polar locks a
 // subscription to the price it started on) rather than reusing the old.
 func planProductKey(plan Plan) string {
+	return planProductKeyInterval(plan, IntervalMonth)
+}
+
+// planProductKeyInterval is the metadata.repose value of a plan's product for
+// a given billing interval ("month" or "year").
+func planProductKeyInterval(plan Plan, interval string) string {
+	if interval == IntervalYear {
+		return fmt.Sprintf("plan-%s-annual-%d", plan.ID, plan.AnnualPriceCents)
+	}
 	return fmt.Sprintf("plan-%s-%d", plan.ID, plan.PriceCents)
 }
 
+// legacyPlanFromKey extracts a plan id from a repose product metadata key
+// ("plan-solo-4900", "plan-plus-annual-52800", etc.).
+func legacyPlanFromKey(key string) (string, bool) {
+	rest, ok := strings.CutPrefix(key, "plan-")
+	if !ok {
+		return "", false
+	}
+	planID, _, ok := strings.Cut(rest, "-")
+	if !ok {
+		return "", false
+	}
+	if _, valid := PlanByID(planID); !valid {
+		return "", false
+	}
+	return planID, true
+}
+
 // productFits reports whether a found product sells the plan as repose
-// sells it: the fixed monthly price, the overage price on the meter, the
-// trial. A plan that meters no egress must have no metered price at all,
-// so a product that grew one is replaced rather than reused (DECISIONS
+// sells it for the given interval: the fixed price, the overage price on the
+// meter, the trial. A plan that meters no egress must have no metered price at
+// all, so a product that grew one is replaced rather than reused (DECISIONS
 // I-1364).
-func productFits(pr Product, plan Plan, meterID string) bool {
+func productFits(pr Product, plan Plan, interval, meterID string) bool {
+	wantAmount := plan.PriceForInterval(interval)
 	fixed, metered := false, false
 	for _, price := range pr.Prices {
 		if price.IsArchived {
@@ -74,7 +109,7 @@ func productFits(pr Product, plan Plan, meterID string) bool {
 		}
 		switch price.AmountType {
 		case "fixed":
-			fixed = price.PriceAmount == plan.PriceCents && strings.EqualFold(price.Currency, plan.Currency)
+			fixed = price.PriceAmount == wantAmount && strings.EqualFold(price.Currency, plan.Currency)
 		case "metered_unit":
 			metered = price.MeterID == meterID && strings.TrimRight(strings.TrimRight(price.UnitAmount, "0"), ".") == fmt.Sprint(OveragePerGBCents)
 		}
@@ -87,9 +122,9 @@ func productFits(pr Product, plan Plan, meterID string) bool {
 		// or without one: its checkout sends allow_trial false, so the
 		// trial a product made before the ruling still carries is never
 		// given, and the price customers subscribed on is not replaced.
-		return fixed && pr.RecurringInterval == "month"
+		return fixed && pr.RecurringInterval == interval
 	}
-	return fixed && pr.RecurringInterval == "month" && pr.TrialInterval == "day" && pr.TrialIntervalCount == plan.TrialDays
+	return fixed && pr.RecurringInterval == interval && pr.TrialInterval == "day" && pr.TrialIntervalCount == plan.TrialDays
 }
 
 // Bootstrap runs against the client's environment.
@@ -147,31 +182,48 @@ func Bootstrap(ctx context.Context, p *Polar, o BootstrapOptions) (*BootstrapRes
 		created("meter overage", m.ID, "")
 	}
 
-	products, err := p.ListProducts(ctx)
+	products, err := p.ListAllProducts(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list products: %w", err)
 	}
-	for _, plan := range Plans {
-		key := planProductKey(plan)
-		id := ""
+	activeProductIDs := map[string]bool{}
+	ensureProduct := func(plan Plan, interval string) (string, error) {
+		key := planProductKeyInterval(plan, interval)
+		label := "product " + plan.ID
+		if interval == IntervalYear {
+			label += " annual"
+		}
 		for _, pr := range products {
-			if k, _ := pr.Metadata["repose"].(string); k == key && productFits(pr, plan, res.MeterOverage) {
-				id = pr.ID
-				found("product "+plan.ID, id)
-				break
+			if pr.IsArchived {
+				continue
+			}
+			if k, _ := pr.Metadata["repose"].(string); k == key && productFits(pr, plan, interval, res.MeterOverage) {
+				found(label, pr.ID)
+				activeProductIDs[pr.ID] = true
+				return pr.ID, nil
 			}
 		}
-		if id == "" {
-			pr, err := p.CreatePlanProduct(ctx, plan, res.MeterOverage, key)
-			if err != nil {
-				return nil, fmt.Errorf("create the %s product: %w", plan.ID, err)
-			}
-			id = pr.ID
-			note := fmt.Sprintf(" (%d %s a month, %s, egress overage %d cents a GB)", plan.PriceCents, plan.Currency, trialPhrase(plan), OveragePerGBCents)
-			if !plan.EgressMetered() {
-				note = fmt.Sprintf(" (%d %s a month, %s, %s, no metered price)", plan.PriceCents, plan.Currency, trialPhrase(plan), HostsPhrase(plan.Hosts))
-			}
-			created("product "+plan.ID, id, note)
+		pr, err := p.CreatePlanProductInterval(ctx, plan, interval, res.MeterOverage, key)
+		if err != nil {
+			return "", fmt.Errorf("create the %s %s product: %w", plan.ID, interval, err)
+		}
+		amount := plan.PriceForInterval(interval)
+		cadence := "a month"
+		if interval == IntervalYear {
+			cadence = "a year"
+		}
+		note := fmt.Sprintf(" (%d %s %s, %s, egress overage %d cents a GB)", amount, plan.Currency, cadence, trialPhrase(plan), OveragePerGBCents)
+		if !plan.EgressMetered() {
+			note = fmt.Sprintf(" (%d %s %s, %s, %s, no metered price)", amount, plan.Currency, cadence, trialPhrase(plan), HostsPhrase(plan.Hosts))
+		}
+		created(label, pr.ID, note)
+		activeProductIDs[pr.ID] = true
+		return pr.ID, nil
+	}
+	for _, plan := range Plans {
+		id, err := ensureProduct(plan, IntervalMonth)
+		if err != nil {
+			return nil, err
 		}
 		switch plan.ID {
 		case Solo.ID:
@@ -183,6 +235,42 @@ func Bootstrap(ctx context.Context, p *Polar, o BootstrapOptions) (*BootstrapRes
 		case Own.ID:
 			res.ProductOwn = id
 		}
+		if plan.HasAnnual() {
+			aid, err := ensureProduct(plan, IntervalYear)
+			if err != nil {
+				return nil, err
+			}
+			switch plan.ID {
+			case Solo.ID:
+				res.ProductSoloAnnual = aid
+			case Plus.ID:
+				res.ProductPlusAnnual = aid
+			case Pro.ID:
+				res.ProductProAnnual = aid
+			}
+		}
+	}
+	// Any existing repose plan product (active or archived) not in the active
+	// set is a retired price; surface it for POLAR_PRODUCT_LEGACY so existing
+	// subscriptions keep resolving webhooks after a price change (I-2358).
+	for _, pr := range products {
+		if activeProductIDs[pr.ID] {
+			continue
+		}
+		key, _ := pr.Metadata["repose"].(string)
+		planID, ok := legacyPlanFromKey(key)
+		if !ok {
+			continue
+		}
+		if res.LegacyProducts == nil {
+			res.LegacyProducts = map[string]string{}
+		}
+		target := planID
+		if pr.RecurringInterval == IntervalYear || (pr.RecurringInterval == "" && strings.Contains(key, "-annual-")) {
+			target = planID + ":" + IntervalYear
+		}
+		res.LegacyProducts[pr.ID] = target
+		found("legacy "+target, pr.ID)
 	}
 
 	if plan, ok := IntroPlan(); ok {
@@ -255,7 +343,16 @@ func Bootstrap(ctx context.Context, p *Polar, o BootstrapOptions) (*BootstrapRes
 // config is the product ids this run found, as the api's Config reads
 // them.
 func (r *BootstrapResult) config() Config {
-	return Config{ProductSolo: r.ProductSolo, ProductPlus: r.ProductPlus, ProductPro: r.ProductPro, ProductOwn: r.ProductOwn}
+	return Config{
+		ProductSolo:       r.ProductSolo,
+		ProductPlus:       r.ProductPlus,
+		ProductPro:        r.ProductPro,
+		ProductSoloAnnual: r.ProductSoloAnnual,
+		ProductPlusAnnual: r.ProductPlusAnnual,
+		ProductProAnnual:  r.ProductProAnnual,
+		ProductOwn:        r.ProductOwn,
+		ProductLegacy:     r.LegacyProducts,
+	}
 }
 
 // settingsMatch reports whether every key of want has that value in have.
@@ -299,9 +396,30 @@ func (r *BootstrapResult) EnvBlock() string {
 	fmt.Fprintf(&b, "POLAR_PRODUCT_SOLO=%s\n", r.ProductSolo)
 	fmt.Fprintf(&b, "POLAR_PRODUCT_PLUS=%s\n", r.ProductPlus)
 	fmt.Fprintf(&b, "POLAR_PRODUCT_PRO=%s\n", r.ProductPro)
+	if r.ProductSoloAnnual != "" {
+		fmt.Fprintf(&b, "POLAR_PRODUCT_SOLO_ANNUAL=%s\n", r.ProductSoloAnnual)
+	}
+	if r.ProductPlusAnnual != "" {
+		fmt.Fprintf(&b, "POLAR_PRODUCT_PLUS_ANNUAL=%s\n", r.ProductPlusAnnual)
+	}
+	if r.ProductProAnnual != "" {
+		fmt.Fprintf(&b, "POLAR_PRODUCT_PRO_ANNUAL=%s\n", r.ProductProAnnual)
+	}
 	// The Own hardware plan is sold only where this line is pasted
 	// (DECISIONS I-1364), so the block says what leaving it out means.
 	fmt.Fprintf(&b, "POLAR_PRODUCT_OWN=%s\n", r.ProductOwn)
+	if len(r.LegacyProducts) > 0 {
+		ids := make([]string, 0, len(r.LegacyProducts))
+		for id := range r.LegacyProducts {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		pairs := make([]string, 0, len(ids))
+		for _, id := range ids {
+			pairs = append(pairs, id+"="+r.LegacyProducts[id])
+		}
+		fmt.Fprintf(&b, "POLAR_PRODUCT_LEGACY=%s\n", strings.Join(pairs, ","))
+	}
 	if r.DiscountIntro != "" {
 		fmt.Fprintf(&b, "POLAR_DISCOUNT_INTRO=%s\n", r.DiscountIntro)
 	}

@@ -185,9 +185,6 @@
 	let modelSearchEl = $state<HTMLInputElement | null>(null);
 	let modelListEl = $state<HTMLDivElement | null>(null);
 	let desktopModelFadeBottom = $state(false);
-	let desktopAgentsEl = $state<HTMLDivElement | null>(null);
-	let desktopAgentsFadeLeft = $state(false);
-	let desktopAgentsFadeRight = $state(false);
 	let mobAgentsEl = $state<HTMLDivElement | null>(null);
 	let mobAgentsFadeLeft = $state(false);
 	let mobAgentsFadeRight = $state(false);
@@ -1328,18 +1325,6 @@
 		}
 	});
 
-	function updateDesktopAgentsFade(): void {
-		const el = desktopAgentsEl;
-		if (!el) {
-			desktopAgentsFadeLeft = false;
-			desktopAgentsFadeRight = false;
-			return;
-		}
-		const maxScroll = el.scrollWidth - el.clientWidth;
-		desktopAgentsFadeLeft = maxScroll > 1 && el.scrollLeft > 1;
-		desktopAgentsFadeRight = maxScroll > 1 && el.scrollLeft < maxScroll - 1;
-	}
-
 	function updateMobAgentsFade(): void {
 		const el = mobAgentsEl;
 		if (!el) {
@@ -1475,26 +1460,6 @@
 		});
 		if (mobAgentsEl) ro.observe(mobAgentsEl);
 		if (mobSheetBodyEl) ro.observe(mobSheetBodyEl);
-		return () => {
-			cancelAnimationFrame(raf);
-			ro.disconnect();
-		};
-	});
-
-	$effect(() => {
-		if (openMenu !== 'agent' || !desktopAgentsEl) {
-			desktopAgentsFadeLeft = false;
-			desktopAgentsFadeRight = false;
-			return;
-		}
-		void availableAgents.length;
-		const el = desktopAgentsEl;
-		const raf = requestAnimationFrame(updateDesktopAgentsFade);
-		if (typeof ResizeObserver === 'undefined') {
-			return () => cancelAnimationFrame(raf);
-		}
-		const ro = new ResizeObserver(updateDesktopAgentsFade);
-		ro.observe(el);
 		return () => {
 			cancelAnimationFrame(raf);
 			ro.disconnect();
@@ -2442,13 +2407,9 @@
 				{:else}
 					<!-- Zone 1: Compact pill agent switcher strip with tiny brand logos -->
 					<div
-						bind:this={desktopAgentsEl}
 						class="mp-agents"
-						class:has-fade-left={desktopAgentsFadeLeft}
-						class:has-fade-right={desktopAgentsFadeRight}
 						role="tablist"
 						aria-label="Agents"
-						onscroll={updateDesktopAgentsFade}
 					>
 						{#each availableAgents as ag (ag.kind)}
 							{@const isTabActive = pickerAgent?.kind === ag.kind}
@@ -2467,7 +2428,7 @@
 								onclick={() => selectPickerAgent(ag)}
 							>
 								<AgentBrandIcon kind={ag.kind} size={13} class="mp-brand-ico" />
-								<span>{shortAgentLabel(ag)}</span>
+								<span class="mp-agent-tab-label">{shortAgentLabel(ag)}</span>
 							</button>
 						{/each}
 					</div>
@@ -4015,7 +3976,7 @@
 	.picker-check {
 		display: inline-flex;
 		align-items: center;
-		color: var(--ws-accent);
+		color: var(--ws-ink);
 		flex: none;
 	}
 
@@ -4297,48 +4258,20 @@
 	}
 
 	.mp-agents {
-		display: flex;
-		align-items: center;
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 3px;
 		padding: 8px 8px 7px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		overflow-x: auto;
 		flex: none;
-		scrollbar-width: none;
-	}
-	.mp-agents::-webkit-scrollbar {
-		display: none;
-	}
-	.mp-agents.has-fade-right {
-		mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-		-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-	}
-	.mp-agents.has-fade-left {
-		mask-image: linear-gradient(to right, transparent 0, #000 28px);
-		-webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px);
-	}
-	.mp-agents.has-fade-left.has-fade-right {
-		mask-image: linear-gradient(
-			to right,
-			transparent 0,
-			#000 28px,
-			#000 calc(100% - 28px),
-			transparent 100%
-		);
-		-webkit-mask-image: linear-gradient(
-			to right,
-			transparent 0,
-			#000 28px,
-			#000 calc(100% - 28px),
-			transparent 100%
-		);
 	}
 
 	.mp-agent-tab {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		justify-content: center;
+		justify-content: flex-start;
+		min-width: 0;
 		gap: 5px;
 		height: 26px;
 		padding: 0 8px;
@@ -4360,7 +4293,13 @@
 			box-shadow var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
 	.mp-agent-tab :global(.mp-brand-ico) {
+		flex: none;
 		opacity: 0.78;
+	}
+	.mp-agent-tab-label {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.mp-agent-tab:hover:not(:disabled):not(.is-active) {
@@ -4564,7 +4503,7 @@
 	.mp-check {
 		display: inline-flex;
 		align-items: center;
-		color: var(--ws-accent);
+		color: var(--ws-ink);
 		flex: none;
 	}
 
@@ -4657,7 +4596,36 @@
 		overflow-x: auto;
 		flex-wrap: nowrap;
 		flex: none;
+		scrollbar-width: none;
 		-webkit-overflow-scrolling: touch;
+	}
+
+	.mp-agents--mob::-webkit-scrollbar {
+		display: none;
+	}
+	.mp-agents--mob.has-fade-right {
+		mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+		-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+	}
+	.mp-agents--mob.has-fade-left {
+		mask-image: linear-gradient(to right, transparent 0, #000 28px);
+		-webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px);
+	}
+	.mp-agents--mob.has-fade-left.has-fade-right {
+		mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 28px,
+			#000 calc(100% - 28px),
+			transparent 100%
+		);
+		-webkit-mask-image: linear-gradient(
+			to right,
+			transparent 0,
+			#000 28px,
+			#000 calc(100% - 28px),
+			transparent 100%
+		);
 	}
 
 	.mp-agent-tab--mob {

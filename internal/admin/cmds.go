@@ -1249,6 +1249,8 @@ func (e *Env) billing(ctx context.Context, args []string) error {
 		return e.billingShow(ctx, args[1:])
 	case "overage-now":
 		return e.billingOverageNow(ctx, args[1:])
+	case "sync-prices":
+		return e.billingSyncPrices(ctx, args[1:])
 	}
 	return fmt.Errorf("%w: billing %s", ErrUsage, args[0])
 }

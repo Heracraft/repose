@@ -151,7 +151,14 @@ func loginStatus(ctx context.Context, e *Env) error {
 	switch {
 	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" && me.Billing.Status != "suspended" &&
 		me.Billing.Pass != nil && me.Billing.Pass.Active:
-		plan = planTitle(me.Billing.Pass.Plan) + " pass until " + me.Billing.Pass.EndsAt.UTC().Format("2 January")
+		if me.Billing.Pass.IsCloudTrial() {
+			plan = planTitle(me.Billing.Pass.Plan) + " free trial until " + me.Billing.Pass.EndsAt.UTC().Format("2 January") + " (no card)"
+		} else {
+			plan = planTitle(me.Billing.Pass.Plan) + " pass until " + me.Billing.Pass.EndsAt.UTC().Format("2 January")
+		}
+	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" && me.Billing.Status != "suspended" &&
+		me.Billing.CloudTrial != nil && me.Billing.CloudTrial.Eligible:
+		plan = fmt.Sprintf("no plan (%s %d-day free trial available, no card)", planTitle(me.Billing.CloudTrial.Plan), me.Billing.CloudTrial.Days)
 	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" &&
 		me.Billing.OwnTrial != nil && me.Billing.OwnTrial.EndsAt != nil && me.Billing.OwnTrial.EndsAt.After(time.Now()):
 		// No plan, in the Own hardware trial (I-1814): when it ends, and

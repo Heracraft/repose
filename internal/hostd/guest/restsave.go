@@ -3,6 +3,7 @@ package guest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -266,7 +267,16 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 		}
 	}
 	took := m.d.Now().Sub(t0)
-	_ = os.RemoveAll(m.restDir(g.GuestID)) // read into the VM; a later rest writes a new one
+	// Rename restDir out of the way synchronously so restSaved reads false at
+	// once and a future freeze gets a fresh dir, then unlink the multi-GB save
+	// file asynchronously off the wake critical path (DECISIONS I-2353).
+	restDir := m.restDir(g.GuestID)
+	removing := filepath.Join(dir, fmt.Sprintf("rest.removing-%d", m.d.Now().UnixNano()))
+	if err := os.Rename(restDir, removing); err == nil {
+		m.startAsyncRemoveDir(g.GuestID, removing)
+	} else {
+		_ = os.RemoveAll(restDir)
+	}
 	// The login file's bind is renewed at the wake that resumes it (I-1666).
 	m.rebindDue.Store(g.GuestID, true)
 	return took, nil
@@ -358,6 +368,7 @@ func (m *Manager) SaveRests(ctx context.Context) int {
 // saveRests is SaveRests; force saves every guest resting by pause
 // whatever its rest's length (saveForRoom).
 func (m *Manager) saveRests(ctx context.Context, force bool) int {
+	m.retryFailedRestDiscards(ctx)
 	if m.d.RestBySave == nil {
 		return 0
 	}
@@ -371,7 +382,8 @@ func (m *Manager) saveRests(ctx context.Context, force bool) int {
 		if g.Resting == nil || g.Resting.StayPaused || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {
 			continue
 		}
-		if !tight && m.d.RestSaveAfter > 0 && m.d.Now().Sub(g.Resting.Since) < m.d.RestSaveAfter {
+		line := m.guestFreezeAfter(g, m.d.RestSaveAfter)
+		if !tight && line > 0 && m.d.Now().Sub(g.Resting.Since) < line {
 			continue
 		}
 		if !force && !m.freezeDue(g.GuestID) {

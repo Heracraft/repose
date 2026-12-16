@@ -23,7 +23,10 @@ import (
 // connector-api, from the api's CA), the issuer's signer in Key Vault (an
 // in-memory key under REPOSE_DEV), and the STS endpoint for the AWS check.
 func (a *App) setupConnectors(ctx context.Context) error {
-	c := &connectors.Service{Pool: a.pool, Log: a.log}
+	c := &connectors.Service{Pool: a.pool, Log: a.log, APIBase: a.cfg.Slack.APIBase}
+	if c.APIBase == "" {
+		c.APIBase = a.cfg.APIResource
+	}
 	c.Gate.Store(a.cfg.ConnectorsGate)
 	if a.cfg.ConnectorProxyURL != "" {
 		cert, err := a.ca.X509().ClientTLS(connproxyclient.CNAPI)

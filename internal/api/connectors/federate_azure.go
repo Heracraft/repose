@@ -2,6 +2,9 @@ package connectors
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,10 +16,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/heracraft/repose/internal/api/oidc"
+	"github.com/heracraft/repose/internal/api/store"
 	cn "github.com/heracraft/repose/internal/connectors"
 	cpc "github.com/heracraft/repose/internal/connproxyclient"
+	"github.com/heracraft/repose/internal/db"
 )
 
 // Azure (proposal §11.6, DECISIONS I-1854, I-2338): per scope, a federated
@@ -305,12 +311,47 @@ func (s *Service) checkFederated(ctx context.Context, id uuid.UUID, kind cn.Kind
 	return nil
 }
 
+const (
+	// azureTemplateTokenTTL bounds how long a public Deploy-to-Azure template
+	// URL stays readable by portal.azure.com before the user needs to refresh
+	// the connector setup page (DECISIONS I-2357).
+	azureTemplateTokenTTL = 2 * time.Hour
+	// azureCallbackTokenTTL bounds how long a single-use Cloud Shell callback
+	// URL accepts identity IDs for an unconfigured Azure connector.
+	azureCallbackTokenTTL = 15 * time.Minute
+	// azureMaxActiveSetupTokens caps live tokens per (connector_id, purpose)
+	// so repeated page loads never accumulate rows in connector_setup_tokens.
+	azureMaxActiveSetupTokens = 3
+	azurePurposeTemplate      = "azure_template"
+	azurePurposeCallback      = "azure_callback"
+)
+
+// defaultAzurePropagationDelays bounds Entra FIC propagation retries during
+// Cloud Shell callback verification (total 20s wait across 4 retries).
+var defaultAzurePropagationDelays = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	6 * time.Second,
+	8 * time.Second,
+}
+
+func (s *Service) apiBase() string {
+	b := strings.TrimRight(strings.TrimSpace(s.APIBase), "/")
+	if b == "" {
+		return "https://api.repose.run"
+	}
+	return b
+}
+
 func (s *Service) checkAzure(ctx context.Context, id uuid.UUID, inputs map[string]string) error {
 	if s.Entra == nil {
 		return nil
 	}
 	if s.Issuer == nil {
 		return refuse(http.StatusServiceUnavailable, "unavailable", "Repose's identity provider is not set up yet. Try again later.")
+	}
+	if strings.TrimSpace(inputs["tenant_id"]) == "" {
+		return &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Deploy the Azure template or run the setup command, then save your tenant and identity ids.", Detail: map[string]any{"reason": "no_tenant"}}
 	}
 	def := cn.Lookup(cn.KindAzure)
 	for _, sc := range def.Scopes {
@@ -339,6 +380,42 @@ func (s *Service) checkAzure(ctx context.Context, id uuid.UUID, inputs map[strin
 	return nil
 }
 
+func isAzurePropagationError(err error) bool {
+	var ce *Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	code, _ := ce.Detail["azure_code"].(string)
+	// Brand-new UAMIs and federated credentials can briefly return AADSTS700016
+	// (directory replication lag) or AADSTS70021 / AADSTS700213 (FIC lag).
+	return code == "AADSTS70021" || code == "AADSTS700213" || code == "AADSTS700016"
+}
+
+func (s *Service) checkAzureWithRetry(ctx context.Context, id uuid.UUID, inputs map[string]string) error {
+	err := s.checkAzure(ctx, id, inputs)
+	if err == nil || !isAzurePropagationError(err) {
+		return err
+	}
+	delays := s.EntraRetryDelays
+	if delays == nil {
+		delays = defaultAzurePropagationDelays
+	}
+	for _, d := range delays {
+		timer := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		err = s.checkAzure(ctx, id, inputs)
+		if err == nil || !isAzurePropagationError(err) {
+			return err
+		}
+	}
+	return err
+}
+
 func azureAudience(inputs map[string]string) string {
 	if a := inputs["audience"]; a != "" {
 		return a
@@ -346,13 +423,237 @@ func azureAudience(inputs map[string]string) string {
 	return cn.AzureAudience
 }
 
-// azureSetup adds each scope's identity and federated credential and the
-// az commands (cn.AzureSetup, which the fake api serves too).
-func azureSetup(r *row, out *Setup) {
+func hashSetupToken(raw string) []byte {
+	sum := sha256.Sum256([]byte(raw))
+	return sum[:]
+}
+
+func (s *Service) mintSetupToken(ctx context.Context, connectorID uuid.UUID, purpose string, ttl time.Duration) (string, error) {
+	if s.Pool == nil {
+		return "", nil
+	}
+	var rawBytes [32]byte
+	if _, err := rand.Read(rawBytes[:]); err != nil {
+		return "", err
+	}
+	raw := base64.RawURLEncoding.EncodeToString(rawBytes[:])
+	hash := hashSetupToken(raw)
+	now := s.now()
+	exp := now.Add(ttl)
+
+	err := db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		// Prune expired/used tokens and keep at most azureMaxActiveSetupTokens-1
+		// prior active rows per (connector_id, purpose) so repeated page refreshes
+		// never accumulate unbounded rows while preserving an in-flight setup tab.
+		if _, err := tx.Exec(ctx, `delete from connector_setup_tokens where connector_id = $1 and purpose = $2 and (expires_at <= $3 or used_at is not null)`, connectorID, purpose, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `delete from connector_setup_tokens where token_hash in (
+			select token_hash from connector_setup_tokens
+			where connector_id = $1 and purpose = $2
+			order by created_at desc
+			offset $3
+		)`, connectorID, purpose, azureMaxActiveSetupTokens-1); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `insert into connector_setup_tokens (token_hash, connector_id, purpose, expires_at, created_at) values ($1, $2, $3, $4, $5)`, hash, connectorID, purpose, exp, now)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
+// azureSetup adds each scope's identity and federated credential, the legacy
+// App Registration az commands (for backwards compatibility), and the UAMI
+// onboarding assets: Deploy-to-Azure ARM templates + Portal URLs, inspectable
+// Cloud Shell script with single-use callback URL, and local CLI command
+// (DECISIONS I-2357).
+func (s *Service) azureSetup(ctx context.Context, r *row, out *Setup) {
 	facts, cmds := cn.AzureSetup(out.Issuer, r.ID.String(), r.Name, r.Inputs)
 	for i := range out.Scopes {
 		f := facts[out.Scopes[i].Name]
 		out.Scopes[i].ClientID, out.Scopes[i].Credential = f.ClientID, f.Credential
 	}
 	out.Commands, out.CommandsTitle, out.ConsoleURL = cmds, "Azure CLI", cn.AzureConsoleURL
+
+	aud := azureAudience(r.Inputs)
+	out.Template = cn.AzureARMTemplate(out.Issuer, aud, r.ID.String(), r.Name, "subscription", true)
+	out.TemplateRG = cn.AzureARMTemplate(out.Issuer, aud, r.ID.String(), r.Name, "rg", true)
+	out.CloudShellURL = cn.AzureCloudShellURL
+	out.CLICommand = "repose connectors setup " + r.Name
+
+	base := s.apiBase()
+	if tmplTok, err := s.mintSetupToken(ctx, r.ID, azurePurposeTemplate, azureTemplateTokenTTL); err == nil && tmplTok != "" {
+		subTmplURL := base + "/v1/public/azure-template/" + tmplTok
+		subUIURL := subTmplURL + "/ui"
+		out.DeployURL = cn.AzurePortalDeployURL(subTmplURL, subUIURL)
+		out.DeployRGURL = cn.AzurePortalDeployURL(subTmplURL+"?scope=rg", subUIURL+"?scope=rg")
+	} else if err != nil {
+		s.log().Warn("azure template token not minted", "event", "connector_azure_setup_token", "connector_id", r.ID.String(), "err", err.Error())
+	}
+
+	callbackURL := ""
+	if r.StatusReason != nil && *r.StatusReason == ReasonSetup {
+		if cbTok, err := s.mintSetupToken(ctx, r.ID, azurePurposeCallback, azureCallbackTokenTTL); err == nil && cbTok != "" {
+			callbackURL = base + "/v1/public/azure-setup/" + cbTok
+			out.CallbackURL = callbackURL
+		} else if err != nil {
+			s.log().Warn("azure callback token not minted", "event", "connector_azure_setup_token", "connector_id", r.ID.String(), "err", err.Error())
+		}
+	}
+	out.CloudShellScript = cn.AzureCloudShellScript(out.Issuer, aud, r.ID.String(), r.Name, callbackURL, true, "")
+}
+
+// AzureTemplateByToken resolves a public Deploy-to-Azure template token and
+// returns either the compiled ARM JSON template or its createUiDefinition.json
+// for scope ("subscription" or "rg"). Contains zero secrets (DECISIONS I-2357).
+func (s *Service) AzureTemplateByToken(ctx context.Context, rawToken, scope string, ui bool) ([]byte, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" || len(rawToken) > 128 {
+		return nil, refuse(http.StatusNotFound, "not_found", "Setup link not found or expired.")
+	}
+	if scope != "rg" {
+		scope = "subscription"
+	}
+	var id uuid.UUID
+	var name string
+	var ij []byte
+	err := s.Pool.QueryRow(ctx, `select c.id, c.name, c.inputs
+		from connector_setup_tokens t
+		join connectors c on c.id = t.connector_id
+		where t.token_hash = $1 and t.purpose = $2 and t.expires_at > $3 and c.kind = 'azure'`,
+		hashSetupToken(rawToken), azurePurposeTemplate, s.now()).Scan(&id, &name, &ij)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, refuse(http.StatusNotFound, "not_found", "Setup link not found or expired.")
+	}
+	if err != nil {
+		return nil, err
+	}
+	inputs := map[string]string{}
+	_ = json.Unmarshal(ij, &inputs)
+	if ui {
+		return []byte(cn.AzureCreateUIDefinition(scope, name, true)), nil
+	}
+	iss := "https://id.repose.run"
+	if s.Issuer != nil {
+		iss = s.Issuer.URL
+	}
+	return []byte(cn.AzureARMTemplate(iss, azureAudience(inputs), id.String(), name, scope, true)), nil
+}
+
+// AzureCallbackInput is the JSON body POST /v1/public/azure-setup/{token}
+// accepts from the Cloud Shell setup script (DECISIONS I-2357).
+type AzureCallbackInput struct {
+	TenantID       string `json:"tenant_id"`
+	ViewerClientID string `json:"viewer_client_id"`
+	EditorClientID string `json:"editor_client_id"`
+}
+
+// AzureCallbackResult is returned by POST /v1/public/azure-setup/{token}.
+type AzureCallbackResult struct {
+	Status  string `json:"status"` // "ok" | "propagating"
+	Name    string `json:"name"`
+	Message string `json:"message,omitempty"`
+}
+
+// CompleteAzureSetupCallback consumes a single-use Cloud Shell setup token for
+// an unconfigured Azure connector, stores the non-secret tenant and UAMI client
+// IDs, and verifies the federated credentials against Entra (retrying briefly
+// on AADSTS70021 propagation lag; DECISIONS I-2357).
+func (s *Service) CompleteAzureSetupCallback(ctx context.Context, rawToken string, in AzureCallbackInput) (*AzureCallbackResult, error) {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" || len(rawToken) > 128 {
+		return nil, refuse(http.StatusNotFound, "not_found", "Setup token not found or expired.")
+	}
+	def := cn.Lookup(cn.KindAzure)
+	if strings.TrimSpace(in.TenantID) == "" {
+		return nil, refuse(http.StatusBadRequest, "invalid", "Tenant id (tenant_id) is required.")
+	}
+	if strings.TrimSpace(in.ViewerClientID) == "" && strings.TrimSpace(in.EditorClientID) == "" {
+		return nil, refuse(http.StatusBadRequest, "invalid", "Provide at least one of viewer_client_id or editor_client_id.")
+	}
+
+	now := s.now()
+	var (
+		connectorID uuid.UUID
+		userID      uuid.UUID
+		name        string
+		merged      map[string]string
+	)
+	err := db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		var statusReason *string
+		var kind string
+		var ij []byte
+		err := tx.QueryRow(ctx, `select c.id, c.user_id, c.name, c.kind, c.inputs, c.status_reason
+			from connector_setup_tokens t
+			join connectors c on c.id = t.connector_id
+			where t.token_hash = $1 and t.purpose = $2 and t.used_at is null and t.expires_at > $3
+			for update of c, t`,
+			hashSetupToken(rawToken), azurePurposeCallback, now).Scan(&connectorID, &userID, &name, &kind, &ij, &statusReason)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return refuse(http.StatusNotFound, "not_found", "Setup token not found, expired, or already used.")
+		}
+		if err != nil {
+			return err
+		}
+		if cn.Kind(kind) != cn.KindAzure {
+			return refuse(http.StatusBadRequest, "invalid", "Setup token is not for an Azure connector.")
+		}
+		if statusReason == nil || *statusReason != ReasonSetup {
+			return refuse(http.StatusConflict, "already_configured", "This Azure connector is already configured.")
+		}
+		cur := map[string]string{}
+		_ = json.Unmarshal(ij, &cur)
+		cur["tenant_id"] = in.TenantID
+		if strings.TrimSpace(in.ViewerClientID) != "" {
+			cur["viewer_client_id"] = in.ViewerClientID
+		}
+		if strings.TrimSpace(in.EditorClientID) != "" {
+			cur["editor_client_id"] = in.EditorClientID
+		}
+		norm, err := def.Normalize(cur)
+		if err != nil {
+			var ie *cn.ErrInput
+			if errors.As(err, &ie) {
+				return &Error{Status: http.StatusBadRequest, Code: "invalid", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
+			}
+			return err
+		}
+		merged = norm
+		nj, _ := json.Marshal(merged)
+		if _, err := tx.Exec(ctx, `update connectors set inputs = $2, checked_at = $3 where id = $1`, connectorID, nj, now); err != nil {
+			return err
+		}
+		// Invalidate every active callback token for this connector on first valid use.
+		if _, err := tx.Exec(ctx, `update connector_setup_tokens set used_at = $2 where connector_id = $1 and purpose = $3 and used_at is null`, connectorID, now, azurePurposeCallback); err != nil {
+			return err
+		}
+		_, err = store.Audit(ctx, tx, "user:"+userID.String(), "connector_azure_callback", connectorID.String(), map[string]any{"kind": string(cn.KindAzure)})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if err := s.checkAzureWithRetry(ctx, connectorID, merged); err != nil {
+		if isAzurePropagationError(err) {
+			s.log().Info("azure callback saved while entra propagates", "event", "connector_azure_callback", "connector_id", connectorID.String(), "outcome", "propagating")
+			return &AzureCallbackResult{
+				Status:  "propagating",
+				Name:    name,
+				Message: "Identities saved. Entra is still propagating the new federated credentials; Repose will finish checking automatically.",
+			}, nil
+		}
+		s.log().Warn("azure callback check failed", "event", "connector_azure_callback", "connector_id", connectorID.String(), "outcome", "check_failed")
+		return nil, err
+	}
+
+	if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = now(), notified_at = null, checked_at = now() where id = $1`, connectorID); err != nil {
+		return nil, err
+	}
+	s.log().Info("azure callback verified", "event", "connector_azure_callback", "connector_id", connectorID.String(), "outcome", "ok")
+	s.pushUser(ctx, userID)
+	return &AzureCallbackResult{Status: "ok", Name: name}, nil
 }

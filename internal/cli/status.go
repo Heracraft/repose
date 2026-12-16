@@ -266,9 +266,9 @@ func planWarningsAfter(b *Billing, figures bool) []string {
 	}
 	if inc := b.Usage.EgressIncludedGB; inc > 0 && b.Usage.EgressGB > float64(inc) {
 		if figures {
-			out = append(out, fmt.Sprintf("egress past the plan: each GB past %d GB adds $0.05, and your machines stop at %d GB", inc, 4*inc))
+			out = append(out, fmt.Sprintf("egress past the plan: each GB past %d GB adds $0.02, and your machines stop at %d GB", inc, 4*inc))
 		} else {
-			out = append(out, fmt.Sprintf("egress: %s GB this month, past the plan's %d GB: each GB past it adds $0.05, and your machines stop at %d GB",
+			out = append(out, fmt.Sprintf("egress: %s GB this month, past the plan's %d GB: each GB past it adds $0.02, and your machines stop at %d GB",
 				gbFigure(b.Usage.EgressGB), inc, 4*inc))
 		}
 	}

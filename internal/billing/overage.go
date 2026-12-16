@@ -21,7 +21,7 @@ import (
 // hours and whose period has no line yet: GB over the allowance, recorded
 // in overage_charges (the primary key makes a retry safe) and sent to
 // Polar as one egress_overage event, which the plan product's metered
-// price bills at five cents a GB on the renewal order. The event's
+// price bills at two cents a GB on the renewal order. The event's
 // external id is the subscription and period, so a resend after a failure
 // is harmless and the next tick makes it. The same tick applies the hard
 // stop: a user whose period egress passed four times the allowance has
@@ -147,7 +147,7 @@ func (o *Overage) DiskOverPlan(ctx context.Context) ([]uuid.UUID, error) {
 	}
 	for i := range passes {
 		up := &passes[i]
-		plan := up.PlanInfo()
+		plan := up.EffectivePlan()
 		if plan.DiskGB == 0 {
 			continue
 		}
@@ -174,12 +174,18 @@ func (o *Overage) DiskOverPlan(ctx context.Context) ([]uuid.UUID, error) {
 	return told, nil
 }
 
-// chargeDue sends the line for every subscription about to bill.
+// chargeDue sends the line for every subscription whose current monthly usage
+// window is about to end (or, on an annual subscription, whose previous
+// monthly usage window closed while the job was down).
 func (o *Overage) chargeDue(ctx context.Context) ([]Charge, error) {
 	now := o.Now().UTC()
 	rows, err := o.pool.Query(ctx, "select "+subCols+` from subscriptions where status in ('trialing','active','past_due')
-		and period_end is not null and period_end <= $1 and period_start is not null
-		and (overage_charged_for is null or overage_charged_for <> period_start) order by next_billed_at`, now.Add(ChargeWindow))
+		and period_end is not null and period_start is not null
+		and (
+			(billing_interval <> 'year' and period_end <= $1 and (overage_charged_for is null or overage_charged_for <> period_start))
+			or billing_interval = 'year'
+		)
+		order by next_billed_at`, now.Add(ChargeWindow))
 	if err != nil {
 		return nil, fmt.Errorf("list subscriptions about to bill: %w", err)
 	}
@@ -188,18 +194,36 @@ func (o *Overage) chargeDue(ctx context.Context) ([]Charge, error) {
 		return nil, err
 	}
 	var out []Charge
-	for i := range subs {
-		c, err := o.ChargePeriod(ctx, &subs[i])
+	chargeOne := func(sub *Sub, period Period) bool {
+		c, err := o.chargeWindow(ctx, sub, period)
 		if err != nil {
 			if o.m != nil {
 				o.m.BillingOverageChargesTotal.WithLabelValues("error").Inc()
 			}
-			o.log.Error("overage charge failed", "event", obs.EventOverageCharged, "user_id", subs[i].UserID.String(), "result", "error", "err", err.Error())
-			continue
+			o.log.Error("overage charge failed", "event", obs.EventOverageCharged, "user_id", sub.UserID.String(), "result", "error", "err", err.Error())
+			return false
 		}
 		if c != nil {
 			out = append(out, *c)
 		}
+		return true
+	}
+	for i := range subs {
+		sub := &subs[i]
+		if sub.Interval() == IntervalYear {
+			if prev, ok := sub.PrevUsagePeriod(now); ok && (sub.OverageChargedFor == nil || sub.OverageChargedFor.Before(prev.Start)) {
+				if chargeOne(sub, prev) {
+					prevStart := prev.Start
+					sub.OverageChargedFor = &prevStart
+				}
+			}
+			cur := sub.Period(now)
+			if !cur.End.After(now.Add(ChargeWindow)) && (sub.OverageChargedFor == nil || sub.OverageChargedFor.Before(cur.Start)) {
+				chargeOne(sub, cur)
+			}
+			continue
+		}
+		chargeOne(sub, sub.Period(now))
 	}
 	return out, nil
 }
@@ -214,7 +238,33 @@ func (o *Overage) ChargePeriod(ctx context.Context, sub *Sub) (*Charge, error) {
 	if sub.PeriodStart == nil {
 		return nil, nil
 	}
-	period := sub.Period(o.Now())
+	now := o.Now().UTC()
+	var prevCharge *Charge
+	if sub.Interval() == IntervalYear {
+		if prev, ok := sub.PrevUsagePeriod(now); ok && (sub.OverageChargedFor == nil || sub.OverageChargedFor.Before(prev.Start)) {
+			c, err := o.chargeWindow(ctx, sub, prev)
+			if err != nil {
+				return nil, err
+			}
+			prevCharge = c
+			prevStart := prev.Start
+			sub.OverageChargedFor = &prevStart
+		}
+	}
+	curCharge, err := o.chargeWindow(ctx, sub, sub.Period(now))
+	if err != nil {
+		return nil, err
+	}
+	if curCharge != nil && curCharge.Cents > 0 {
+		return curCharge, nil
+	}
+	if prevCharge != nil && prevCharge.Cents > 0 {
+		return prevCharge, nil
+	}
+	return curCharge, nil
+}
+
+func (o *Overage) chargeWindow(ctx context.Context, sub *Sub, period Period) (*Charge, error) {
 	plan := sub.PlanFor(period.Start)
 	egress, err := PeriodEgress(ctx, o.pool, sub.UserID, period)
 	if err != nil {
@@ -263,13 +313,13 @@ func (o *Overage) ChargePeriod(ctx context.Context, sub *Sub) (*Charge, error) {
 			o.log.Warn("overage line recorded but Polar is not configured", "event", obs.EventOverageCharged, "user_id", sub.UserID.String(), "result", "disabled", "cents", c.Cents)
 		}
 	}
-	if _, err := o.pool.Exec(ctx, "update subscriptions set overage_charged_for = $2 where id = $1", sub.ID, period.Start); err != nil {
+	if _, err := o.pool.Exec(ctx, "update subscriptions set overage_charged_for = greatest(coalesce(overage_charged_for, $2), $2) where id = $1", sub.ID, period.Start); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-// resendUnsent sends every recorded line of an earlier period that Polar
+// resendUnsent sends every recorded line of an earlier usage window that Polar
 // never accepted, as recorded and under its own external id: a period
 // whose sends all failed until its renewal lands on the next renewal
 // order rather than being lost (Polar bills an event by when it arrives).
@@ -277,9 +327,11 @@ func (o *Overage) resendUnsent(ctx context.Context) ([]Charge, error) {
 	if o.sender == nil {
 		return nil, nil
 	}
-	rows, err := o.pool.Query(ctx, `select c.subscription_id, s.user_id, c.period_start, c.egress_gb::bigint, c.cents
+	now := o.Now().UTC()
+	rows, err := o.pool.Query(ctx, `select c.subscription_id, s.user_id, c.period_start, c.egress_gb::bigint, c.cents,
+		s.status, s.billing_interval, s.period_start, s.period_end
 		from overage_charges c join subscriptions s on s.id = c.subscription_id
-		where c.sent_ref is null and s.provider = 'polar' and (s.period_start is null or c.period_start < s.period_start)
+		where c.sent_ref is null and s.provider = 'polar'
 		order by c.period_start`)
 	if err != nil {
 		return nil, fmt.Errorf("list unsent overage lines: %w", err)
@@ -287,9 +339,18 @@ func (o *Overage) resendUnsent(ctx context.Context) ([]Charge, error) {
 	var pending []Charge
 	for rows.Next() {
 		var c Charge
-		if err := rows.Scan(&c.SubscriptionID, &c.UserID, &c.PeriodStart, &c.EgressGB, &c.Cents); err != nil {
+		var status, interval string
+		var ps, pe *time.Time
+		if err := rows.Scan(&c.SubscriptionID, &c.UserID, &c.PeriodStart, &c.EgressGB, &c.Cents, &status, &interval, &ps, &pe); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if IsLive(status) && ps != nil {
+			sub := &Sub{BillingInterval: interval, PeriodStart: ps, PeriodEnd: pe}
+			if !c.PeriodStart.UTC().Before(sub.Period(now).Start) {
+				// Still inside this usage window; chargeDue handles it.
+				continue
+			}
 		}
 		pending = append(pending, c)
 	}
@@ -389,25 +450,49 @@ func (o *Overage) hardStops(ctx context.Context) ([]uuid.UUID, error) {
 		}
 		stopped = append(stopped, sub.UserID)
 	}
-	// Active hosted passes hard-stop at 1x egress (I-2112): no card exists to
-	// bill metered overage.
+	// Active hosted passes and cardless cloud trials hard-stop at 1x their
+	// effective egress cap (I-2112, I-2362): no card exists for metered overage.
+	passStopped, err := o.hardStopPasses(ctx, now, false)
+	stopped = append(stopped, passStopped...)
+	return stopped, err
+}
+
+// HardStopCloudTrials runs the fast egress hard-stop check for active cardless
+// cloud trials using PeriodEgressLive (usage_hours + unrolled meter_samples) so
+// a 200 Mbit/s egress flood stops within minutes of crossing 25 GB instead of
+// waiting for the hourly rollup (DECISIONS I-2362).
+func (o *Overage) HardStopCloudTrials(ctx context.Context) ([]uuid.UUID, error) {
+	return o.hardStopPasses(ctx, o.Now().UTC(), true)
+}
+
+func (o *Overage) hardStopPasses(ctx context.Context, now time.Time, cloudTrialsOnly bool) ([]uuid.UUID, error) {
+	kindCond := ""
+	if cloudTrialsOnly {
+		kindCond = " and up.kind = 'cloud_trial'"
+	}
 	prows, err := o.pool.Query(ctx, `select `+userPassCols+` from user_passes up
-		where up.closed_at is null and up.ends_at > $1
+		where up.closed_at is null and up.ends_at > $1`+kindCond+`
 		  and exists (select 1 from users u where u.id = up.user_id and u.billing_status <> 'exempt' and u.deleted_at is null)
 		  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))
 		order by up.created_at`, now)
 	if err != nil {
-		return stopped, err
+		return nil, err
 	}
 	passes, err := pgx.CollectRows(prows, pgx.RowToStructByName[UserPass])
 	if err != nil {
-		return stopped, err
+		return nil, err
 	}
+	var stopped []uuid.UUID
 	for i := range passes {
 		up := &passes[i]
 		period := up.Period()
-		plan := up.PlanInfo()
-		egress, err := PeriodEgress(ctx, o.pool, up.UserID, period)
+		plan := up.EffectivePlan()
+		var egress int64
+		if up.IsCloudTrial() {
+			egress, err = PeriodEgressLive(ctx, o.pool, up.UserID, period)
+		} else {
+			egress, err = PeriodEgress(ctx, o.pool, up.UserID, period)
+		}
 		if err != nil {
 			return stopped, err
 		}
@@ -441,6 +526,7 @@ func (o *Overage) hardStops(ctx context.Context) ([]uuid.UUID, error) {
 		}
 		p := egressStopped(plan, egress, period)
 		p.Pass = true
+		p.Trial = up.IsCloudTrial()
 		if _, err := events.InsertAccount(ctx, o.pool, up.UserID, now, KindEgressStopped, p); err != nil {
 			return stopped, err
 		}

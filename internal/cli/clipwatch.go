@@ -139,6 +139,7 @@ func clipboardDir() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(base, "repose", "clipboard")
+	guardTestPath(dir, "clipboardDir")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

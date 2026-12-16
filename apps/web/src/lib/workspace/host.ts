@@ -1,0 +1,518 @@
+import type { GetWorkspaceStateResult, PutWorkspaceStateResult } from '$lib/api/types';
+import type { EventStreamHandle, EventStreamHandlers } from './api';
+import type {
+	AgentKind,
+	AgentOption,
+	AgentRelayResponse,
+	ApprovalDecisionRequest,
+	ApprovalDecisionResponse,
+	BrowserTabsResponse,
+	CreateMachineRequest,
+	CreateThreadRequest,
+	HealthResponse,
+	InspectorMode,
+	LifecycleAction,
+	Machine,
+	MachineGovernance,
+	MachineInspectorTab,
+	MachinePreferences,
+	MCPListResponse,
+	SlashCommandOption,
+	TerminalWindow,
+	ThreadCheckpointsResponse,
+	ThreadDetail,
+	ThreadSummary,
+	FleetResponse
+} from './types';
+
+export type WorkspaceHostKind = 'web' | 'desktop';
+export type WorkspacePreviewTargetMode = 'token' | 'local';
+
+export interface WorkspaceHostCapabilities {
+	readonly localPreview: boolean;
+	readonly browserPopout: boolean;
+	readonly nativeTunnels: boolean;
+	readonly chromeBridge: boolean;
+	readonly externalLinks: boolean;
+	readonly macTitlebar: boolean;
+}
+
+export interface ResolvedPreview {
+	url: string;
+	expires: boolean;
+	expiresAt?: string;
+}
+
+export type PortPreviewOpener = (
+	port: number,
+	opts?: { path?: string; userPicked?: boolean }
+) => void;
+
+export interface MarkdownLinkActions {
+	openPortPreview?: PortPreviewOpener;
+}
+
+export interface WorkspacePopoutTarget {
+	kind: 'browser';
+	machine: string;
+}
+
+export type WorkspacePaletteGroup =
+	| 'Needs you'
+	| 'Files'
+	| 'Machines'
+	| 'Threads'
+	| 'Previews'
+	| 'Actions'
+	| 'Access';
+
+export interface WorkspacePaletteContext {
+	activeMachineSlug: string;
+	activeMachine?: Machine;
+	openMachineTab: (tab: MachineInspectorTab) => void;
+	openPortPreview: PortPreviewOpener;
+}
+
+export interface WorkspacePaletteAction {
+	id: string;
+	group: WorkspacePaletteGroup;
+	title: string;
+	subtitle?: string;
+	meta?: string;
+	keywords?: string;
+	shortcut?: string;
+	tone?: 'warn' | 'ice' | 'paused' | 'stopped' | 'busy' | 'idle' | 'err' | 'none';
+	icon?: string;
+	searchOnly?: boolean;
+	run: () => void | Promise<void>;
+}
+
+export interface HostTunnelForward {
+	machine: string;
+	remotePort: number;
+	localPort: number;
+	label?: string;
+}
+
+export interface HostTunnelReverse {
+	machine: string;
+	localPort: number;
+	remotePort: number;
+}
+
+export interface HostTunnelSnapshot {
+	autoForwardEnabled: boolean;
+	forwards: HostTunnelForward[];
+	reverses: HostTunnelReverse[];
+}
+
+export interface HostChromeBridgeSnapshot {
+	active: boolean;
+	allow: string[];
+}
+
+export interface WorkspaceMachineOverviewExtension {
+	tunnels?: HostTunnelSnapshot;
+	bridge?: HostChromeBridgeSnapshot;
+	refresh?: (slug: string) => Promise<void>;
+	setAutoForward?: (slug: string, enabled: boolean) => Promise<void>;
+	addReverse?: (slug: string, localPort: number, remotePort: number) => Promise<void>;
+	removeReverse?: (slug: string, port: number) => Promise<void>;
+	startBridge?: (slug: string, allow: string[]) => Promise<void>;
+	stopBridge?: (slug: string) => Promise<void>;
+}
+
+export interface WorkspaceHostAuthAdapter {
+	initAuth(): Promise<boolean>;
+	signedInEmail(): Promise<string | undefined>;
+	signIn(): Promise<void>;
+	signOut(): Promise<void>;
+	needsSignIn?(): boolean;
+}
+
+export interface WorkspaceHostApiAdapter {
+	machineRequest?<T>(machine: string, path: string, init?: RequestInit): Promise<T>;
+	getHealth?(signal?: AbortSignal): Promise<HealthResponse>;
+	getFleet?(signal?: AbortSignal, opts?: { passive?: boolean }): Promise<FleetResponse>;
+	refreshWorkspace?(
+		signal?: AbortSignal
+	): Promise<{ ok: boolean; machines?: Machine[]; threads?: ThreadSummary[] }>;
+	createMachine?(body: CreateMachineRequest): Promise<{ machine: Machine }>;
+	runLifecycle?(
+		machine: string,
+		action: LifecycleAction,
+		keepAwake?: boolean
+	): Promise<{ machine: Machine }>;
+	restartMachine?(machine: string): Promise<{ machine: Machine }>;
+	listThreads?(
+		params?: { machine?: string; status?: string },
+		signal?: AbortSignal
+	): Promise<{ threads: ThreadSummary[]; queried_machines?: string[] }>;
+	createThread?(machine: string, body: CreateThreadRequest): Promise<{ thread: ThreadDetail }>;
+	getThread?(
+		machine: string,
+		threadId: string,
+		signal?: AbortSignal
+	): Promise<{ thread: ThreadDetail }>;
+	getCommands?(
+		machine: string,
+		worktree?: string,
+		agent?: AgentKind
+	): Promise<{ commands: SlashCommandOption[] }>;
+	getAgents?(machine: string, signal?: AbortSignal): Promise<{ agents: AgentOption[] }>;
+	getAgentRelay?(machine: string, signal?: AbortSignal): Promise<AgentRelayResponse>;
+	searchFiles?(
+		machine: string,
+		params?: { q?: string; worktree?: string; limit?: number },
+		signal?: AbortSignal
+	): Promise<{ files: string[] }>;
+	fetchFsRawBlob?(
+		machine: string,
+		path: string,
+		opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
+	): Promise<{ blob: Blob; contentType: string; etag?: string }>;
+	listThreadCheckpoints?(
+		machine: string,
+		threadId: string,
+		signal?: AbortSignal
+	): Promise<ThreadCheckpointsResponse>;
+	getBrowserTabs?(machine: string, signal?: AbortSignal): Promise<BrowserTabsResponse>;
+	getTerminals?(machine: string, signal?: AbortSignal): Promise<{ windows: TerminalWindow[] }>;
+	getGovernance?(machine: string, signal?: AbortSignal): Promise<MachineGovernance>;
+	decideApproval?(
+		machine: string,
+		approvalId: string,
+		body: ApprovalDecisionRequest
+	): Promise<ApprovalDecisionResponse>;
+	getMachineMCPs?(machine: string, signal?: AbortSignal): Promise<MCPListResponse>;
+	getPreferences?(machine: string, signal?: AbortSignal): Promise<MachinePreferences>;
+	getWorkspaceState?<TState = unknown>(opts?: {
+		ifNoneMatch?: string;
+		passive?: boolean;
+	}): Promise<GetWorkspaceStateResult<TState> | null>;
+	putWorkspaceState?<TState = unknown>(
+		baseRevision: number,
+		state: TState,
+		opts?: { keepalive?: boolean; passive?: boolean }
+	): Promise<PutWorkspaceStateResult<TState> | null>;
+	ptyWsUrl?(machine: string, windowId: string, cols: number, rows: number): string;
+	preparePtyWsUrl?(
+		machine: string,
+		windowId: string,
+		cols: number,
+		rows: number
+	): Promise<string>;
+	browserWsUrl?(machine: string): string;
+	connectEvents?(handlers: EventStreamHandlers, opts?: { machine?: string }): EventStreamHandle;
+}
+
+export interface WorkspaceHostTransport {
+	initialMode?: () => 'local' | 'hosted' | null;
+	workspaceStateSyncEnabled?: () => boolean;
+	usesCloudMachineReachability?: () => boolean;
+	auth?: WorkspaceHostAuthAdapter;
+	api?: WorkspaceHostApiAdapter;
+}
+
+export interface WorkspaceHostLifecycleContext {
+	startDraftThread: () => void;
+	toggleRail: () => void;
+	togglePalette: () => void;
+	toggleInspector: (mode: InspectorMode) => void;
+	openInspector: (mode: InspectorMode) => void;
+	selectMachine: (slug: string) => Promise<void>;
+	selectThread: (machine: string, threadId: string) => Promise<void>;
+	openMachineAccess: (slug: string) => Promise<void>;
+	openPortPreview: PortPreviewOpener;
+	getMachines: () => readonly Machine[];
+	getActiveMachineSlug: () => string;
+}
+
+export interface WorkspaceHost {
+	readonly kind: WorkspaceHostKind;
+	readonly previewTarget: WorkspacePreviewTargetMode;
+	readonly capabilities: WorkspaceHostCapabilities;
+	readonly transport: WorkspaceHostTransport | null;
+
+	isRemoteMachineReachable(
+		machine: Pick<Machine, 'is_local'> | null | undefined,
+		healthMode: 'local' | 'hosted' | undefined
+	): boolean;
+
+	resolvePreview(machine: string, port: number, path?: string): Promise<ResolvedPreview>;
+
+	openExternal(url: string): void | Promise<void>;
+
+	handleMarkdownLink(
+		url: string,
+		event: Pick<MouseEvent, 'metaKey' | 'ctrlKey'>,
+		actions?: MarkdownLinkActions
+	): boolean;
+
+	getPaletteActions(ctx: WorkspacePaletteContext): WorkspacePaletteAction[];
+
+	popOutBrowser(machine: string): void | Promise<void>;
+
+	getMachineOverviewExtension(slug: string): WorkspaceMachineOverviewExtension | null;
+
+	getPopoutTarget(): WorkspacePopoutTarget | null;
+
+	subscribe?(listener: () => void): () => void;
+
+	bindLifecycle?(ctx: WorkspaceHostLifecycleContext): () => void;
+}
+
+/**
+ * Sanitizes an optional relative path, query, or hash suffix for preview URLs.
+ * Rejects protocol-relative and absolute-scheme strings so previews stay on the target origin.
+ */
+export function normalizePreviewPath(rawPath?: string): string {
+	if (!rawPath) return '';
+	const trimmed = rawPath.trim();
+	if (!trimmed || trimmed === '/') return '';
+	if (/^\/\//.test(trimmed) || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+		return '';
+	}
+	if (trimmed.startsWith('/') || trimmed.startsWith('?') || trimmed.startsWith('#')) {
+		return trimmed;
+	}
+	return `/${trimmed}`;
+}
+
+/**
+ * Joins a normalized path/query/hash suffix onto a preview base URL without duplicating slashes.
+ */
+export function appendPreviewPath(baseUrl: string, rawPath?: string): string {
+	const suffix = normalizePreviewPath(rawPath);
+	if (!suffix) return baseUrl;
+	if (suffix.startsWith('?') || suffix.startsWith('#')) {
+		return baseUrl.endsWith('/') ? `${baseUrl}${suffix}` : `${baseUrl}/${suffix}`;
+	}
+	const cleanBase = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
+	return `${cleanBase}${suffix}`;
+}
+
+/**
+ * Parses `http(s)://localhost:<port>[/path][?query][#hash]` (plus `127.0.0.1` and `[::1]`)
+ * into a port and optional normalized path suffix.
+ */
+export function parseLocalhostPreviewUrl(
+	rawUrl: string
+): { port: number; path: string } | null {
+	if (!rawUrl) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl.trim());
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+		return null;
+	}
+	const host = parsed.hostname.toLowerCase();
+	if (host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]' && host !== '::1') {
+		return null;
+	}
+	if (!parsed.port) return null;
+	const port = Number(parsed.port);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) {
+		return null;
+	}
+	const rawSuffix = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+	return {
+		port,
+		path: normalizePreviewPath(rawSuffix)
+	};
+}
+
+/**
+ * Shared link handler for hosts with `previewTarget === 'local'`:
+ * - Plain click on `localhost:<port>[/path]` opens inside the split PreviewInspector.
+ * - Cmd/Ctrl+click on `localhost:<port>[/path]` opens in the OS browser via `openExternal`.
+ * - Any other `http(s)://` link opens via `openExternal` when `capabilities.externalLinks` is true.
+ */
+export function handleLocalhostMarkdownLink(
+	host: Pick<WorkspaceHost, 'kind' | 'capabilities' | 'openExternal'>,
+	url: string,
+	event: Pick<MouseEvent, 'metaKey' | 'ctrlKey'>,
+	actions?: MarkdownLinkActions
+): boolean {
+	const localTarget = parseLocalhostPreviewUrl(url);
+	if (localTarget) {
+		if (event.metaKey || event.ctrlKey || !actions?.openPortPreview) {
+			void host.openExternal(url);
+			return true;
+		}
+		actions.openPortPreview(localTarget.port, {
+			path: localTarget.path || undefined,
+			userPicked: true
+		});
+		return true;
+	}
+	if ((host.capabilities.externalLinks || host.kind === 'desktop') && /^https?:\/\//i.test(url)) {
+		void host.openExternal(url);
+		return true;
+	}
+	return false;
+}
+
+const WEB_CAPABILITIES: WorkspaceHostCapabilities = Object.freeze({
+	localPreview: false,
+	browserPopout: false,
+	nativeTunnels: false,
+	chromeBridge: false,
+	externalLinks: false,
+	macTitlebar: false
+});
+
+export const webHost: WorkspaceHost = {
+	kind: 'web',
+	previewTarget: 'token',
+	capabilities: WEB_CAPABILITIES,
+	transport: null,
+
+	isRemoteMachineReachable(machine, healthMode) {
+		if (!machine) return true;
+		if (machine.is_local) return true;
+		return healthMode !== 'local';
+	},
+
+	async resolvePreview(machine, port, path) {
+		const { mintPreview } = await import('./api');
+		const res = await mintPreview(machine, port);
+		return {
+			url: appendPreviewPath(res.url, path),
+			expires: true,
+			expiresAt: res.expires_at
+		};
+	},
+
+	openExternal(url) {
+		if (typeof window !== 'undefined' && typeof window.open === 'function') {
+			window.open(url, '_blank', 'noopener,noreferrer');
+		}
+	},
+
+	handleMarkdownLink(url, event, actions) {
+		if (this.previewTarget === 'local') {
+			return handleLocalhostMarkdownLink(this, url, event, actions);
+		}
+		return false;
+	},
+
+	getPaletteActions() {
+		return [];
+	},
+
+	popOutBrowser() {
+		// No-op on web.
+	},
+
+	getMachineOverviewExtension() {
+		return null;
+	},
+
+	getPopoutTarget() {
+		return null;
+	}
+};
+
+let activeHost: WorkspaceHost = webHost;
+const hostSubscribers = new Set<() => void>();
+let defaultPortPreviewOpener: PortPreviewOpener | undefined;
+
+function notifyHostSubscribers(): void {
+	for (const listener of hostSubscribers) {
+		try {
+			listener();
+		} catch {
+			// Isolate subscriber errors so registration never throws.
+		}
+	}
+}
+
+export function getWorkspaceHost(): WorkspaceHost {
+	return activeHost;
+}
+
+export function registerWorkspaceHost(host: WorkspaceHost): void {
+	activeHost = host;
+	notifyHostSubscribers();
+}
+
+export function resetWorkspaceHost(): void {
+	activeHost = webHost;
+	notifyHostSubscribers();
+}
+
+export function subscribeWorkspaceHost(listener: () => void): () => void {
+	hostSubscribers.add(listener);
+	let unsubInner = activeHost.subscribe?.(listener);
+	const wrapped = () => {
+		unsubInner?.();
+		unsubInner = activeHost.subscribe?.(listener);
+		listener();
+	};
+	hostSubscribers.delete(listener);
+	hostSubscribers.add(wrapped);
+	return () => {
+		hostSubscribers.delete(wrapped);
+		unsubInner?.();
+	};
+}
+
+export function setWorkspacePortPreviewOpener(opener: PortPreviewOpener | null): void {
+	defaultPortPreviewOpener = opener ?? undefined;
+}
+
+export function getWorkspacePortPreviewOpener(): PortPreviewOpener | undefined {
+	return defaultPortPreviewOpener;
+}
+
+/**
+ * Live facade delegating every read and call to the currently registered WorkspaceHost.
+ */
+export const workspaceHost: WorkspaceHost = {
+	get kind() {
+		return activeHost.kind;
+	},
+	get previewTarget() {
+		return activeHost.previewTarget;
+	},
+	get capabilities() {
+		return activeHost.capabilities;
+	},
+	get transport() {
+		return activeHost.transport;
+	},
+	isRemoteMachineReachable(machine, healthMode) {
+		return activeHost.isRemoteMachineReachable(machine, healthMode);
+	},
+	resolvePreview(machine, port, path) {
+		return activeHost.resolvePreview(machine, port, path);
+	},
+	openExternal(url) {
+		return activeHost.openExternal(url);
+	},
+	handleMarkdownLink(url, event, actions) {
+		return activeHost.handleMarkdownLink(url, event, actions);
+	},
+	getPaletteActions(ctx) {
+		return activeHost.getPaletteActions(ctx);
+	},
+	popOutBrowser(machine) {
+		return activeHost.popOutBrowser(machine);
+	},
+	getMachineOverviewExtension(slug) {
+		return activeHost.getMachineOverviewExtension(slug);
+	},
+	getPopoutTarget() {
+		return activeHost.getPopoutTarget();
+	},
+	subscribe(listener) {
+		return subscribeWorkspaceHost(listener);
+	},
+	bindLifecycle(ctx) {
+		return activeHost.bindLifecycle ? activeHost.bindLifecycle(ctx) : () => {};
+	}
+};

@@ -6,6 +6,7 @@
 		getMe,
 		getBilling,
 		billingCheckout,
+		billingActivateCloudTrial,
 		billingJoinWaitlist,
 		billingChangePlan,
 		billingCancel,
@@ -45,7 +46,16 @@
 	import MemoryMeter from '$lib/components/MemoryMeter.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import { focusAfterRender, focusOnMount } from '$lib/focus';
-	import type { Billing, Invoice, Me, Plan, PlanId, Project, Subscription } from '$lib/api/types';
+	import type {
+		Billing,
+		BillingInterval,
+		Invoice,
+		Me,
+		Plan,
+		PlanId,
+		Project,
+		Subscription
+	} from '$lib/api/types';
 
 	let me = $state<Me | undefined>(undefined);
 	let billing = $state<Billing | undefined>(undefined);
@@ -58,6 +68,8 @@
 	let egressBy = $state<{ id: string; gb: number }[]>([]);
 	/** The plan the visitor came for (the landing's "Start Plus" sends ?plan=plus). */
 	let wantPlan = $state<PlanId | undefined>(undefined);
+	/** Selected billing interval in the plan picker and Change plan drawer (I-2360). */
+	let selectedInterval = $state<BillingInterval>('month');
 
 	// When Polar's checkout sends the browser back on ?checkout=done, the
 	// subscription is still on its way by webhook: "Setting up your plan"
@@ -85,6 +97,14 @@
 		!sub && !!pass && pass.active && new Date(pass.ends_at).getTime() > Date.now() ? pass : null
 	);
 	let endedPass = $derived(!sub && !!pass && !activePass ? pass : null);
+	let isCloudTrial = $derived(activePass?.kind === 'cloud_trial');
+	let endedIsCloudTrial = $derived(endedPass?.kind === 'cloud_trial');
+	let cloudTrial = $derived(billing?.cloud_trial ?? me?.billing.cloud_trial ?? null);
+	let trialEndingSoon = $derived(
+		!!activePass &&
+			isCloudTrial &&
+			new Date(activePass.ends_at).getTime() - Date.now() <= 48 * 3_600_000
+	);
 	let passPlan = $derived<Plan | undefined>(
 		billing && activePass ? billing.plans.find((p) => p.id === activePass.plan) : undefined
 	);
@@ -98,6 +118,10 @@
 	let figures = $derived<PlanFigures[]>(
 		billing ? billing.plans.filter((p) => !isOwnHardware(p)).map(fromApi) : []
 	);
+	let annualAvailable = $derived(figures.some((f) => (f.annualPriceCents ?? 0) > 0));
+	let subInterval = $derived<BillingInterval>(
+		sub?.billing_interval === 'year' ? 'year' : 'month'
+	);
 	let ownApi = $derived<Plan | undefined>(billing?.plans.find(isOwnHardware));
 	let own = $derived<PlanFigures | undefined>(ownApi ? fromApi(ownApi) : undefined);
 	/** The trial's last day as every client names it: "14 December", UTC. */
@@ -107,10 +131,14 @@
 	 *  decides whether a plan change is offered at all (the api refuses
 	 *  one across the kinds). */
 	let onOwn = $derived(!!plan && isOwnHardware(plan));
+	let hasScheduledChange = $derived(!!sub && (!!sub.scheduled_plan || !!sub.scheduled_interval));
 	let scheduledPlan = $derived<Plan | undefined>(
-		billing && sub?.scheduled_plan
-			? billing.plans.find((p) => p.id === sub.scheduled_plan)
+		billing && hasScheduledChange
+			? billing.plans.find((p) => p.id === (sub!.scheduled_plan ?? sub!.plan))
 			: undefined
+	);
+	let scheduledInterval = $derived<BillingInterval | null>(
+		hasScheduledChange ? (sub!.scheduled_interval ?? subInterval) : null
 	);
 	let holdActive = $derived(
 		!!billing?.waitlist?.hold_until && new Date(billing.waitlist.hold_until).getTime() > Date.now()
@@ -168,26 +196,46 @@
 		xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`;
 	const most = (rows: string[][]) => rows.map(([n, v]) => `${n} ${v}`).join(', ');
 	let projectName = $derived(new Map(projects.map((p) => [p.id, p.name])));
-	let period = $derived(sub ? periodDays(sub) : undefined);
+	let usagePeriodStart = $derived(billing?.usage.period_start ?? sub?.period_start);
+	let usagePeriodEnd = $derived(billing?.usage.period_end ?? sub?.period_end);
+	let period = $derived(
+		usagePeriodStart && usagePeriodEnd
+			? periodDays(usagePeriodStart, usagePeriodEnd)
+			: undefined
+	);
 	/** The first charges are the introductory price (I-497): the figure is what is charged next. */
 	let introCharge = $derived(
 		!!sub &&
 			!!plan &&
 			!!sub.intro_until &&
-			!sub.scheduled_plan &&
+			!hasScheduledChange &&
 			sub.next_charge_cents != null &&
-			sub.next_charge_cents < plan.price_cents
+			sub.next_charge_cents < (sub.price_cents ?? plan.price_cents)
 	);
-	/** The plan's price this month: the introductory one while it runs. */
+	/** The subscription's recurring price: Polar's stored price (honoring legacy
+	 *  prices, I-2358), or the introductory price while an intro offer runs. */
 	let priceNow = $derived(
-		sub && plan ? (introCharge ? sub.next_charge_cents! : plan.price_cents) : 0
+		sub && plan
+			? introCharge
+				? sub.next_charge_cents!
+				: (sub.price_cents ??
+					(subInterval === 'year' && plan.annual_price_cents
+						? plan.annual_price_cents
+						: plan.price_cents))
+			: 0
 	);
-	/** Change plan's cards, the current one at the price the account pays.
-	 *  A change never crosses between the hosted plans and Own hardware
-	 *  (the api refuses it with plan_kind, I-1364), so the picker shows
-	 *  only the kind the account is on. */
+	/** Change plan's cards, the current one at the price the account pays when
+	 *  viewing its current interval. A change never crosses between the hosted
+	 *  plans and Own hardware (the api refuses it with plan_kind, I-1364). */
 	let changeFigures = $derived(
-		onOwn ? [] : figures.map((f) => (f.id === sub?.plan ? { ...f, priceCents: priceNow } : f))
+		onOwn
+			? []
+			: figures.map((f) => {
+					if (f.id !== sub?.plan || selectedInterval !== subInterval) return f;
+					return subInterval === 'year'
+						? { ...f, annualPriceCents: priceNow }
+						: { ...f, priceCents: priceNow };
+				})
 	);
 
 	async function load() {
@@ -230,7 +278,10 @@
 			return;
 		}
 		if (billing.subscription || billing.pass?.active || accountStatus === 'exempt') {
-			void loadUsage(billing.subscription, billing.pass?.active ? billing.pass.starts_at : undefined);
+			void loadUsage(
+				billing.usage.period_start ?? billing.subscription?.period_start,
+				billing.pass?.active ? billing.pass.starts_at : undefined
+			);
 		}
 		if (billing.subscription) {
 			try {
@@ -245,13 +296,17 @@
 	/** The projects under the meters and this period's egress by project.
 	 * Both are extras on a page that stands without them, so a failure
 	 * leaves them out and says nothing. */
-	async function loadUsage(s: Subscription | null, passStart?: string) {
+	async function loadUsage(periodStart?: string, passStart?: string) {
 		try {
 			projects = await listProjects();
 		} catch {
 			projects = [];
 		}
-		const from = s ? dateOnly(s.period_start) : passStart ? dateOnly(passStart) : undefined;
+		const from = periodStart
+			? dateOnly(periodStart)
+			: passStart
+				? dateOnly(passStart)
+				: undefined;
 		if (!from) return;
 		try {
 			const rows = await getUsage(from, dateOnly(new Date().toISOString()));
@@ -297,8 +352,11 @@
 	}
 
 	onMount(async () => {
-		const asked = new URL(location.href).searchParams.get('plan');
+		const params = new URL(location.href).searchParams;
+		const asked = params.get('plan');
 		if (asked === 'solo' || asked === 'plus' || asked === 'pro') wantPlan = asked;
+		const iv = params.get('interval');
+		if (iv === 'month' || iv === 'year') selectedInterval = iv;
 		await load();
 		returnedFromCheckout();
 		// The plan the visitor came for takes the focus, so Enter buys it.
@@ -310,10 +368,14 @@
 	async function choose(planId: PlanId) {
 		if (!billing || busy) return;
 		busy = `choose-${planId}`;
+		const p = apiPlan(planId);
+		const planHasAnnual = (p?.annual_price_cents ?? 0) > 0;
+		const interval: BillingInterval =
+			planId === 'own' || !annualAvailable || !planHasAnnual ? 'month' : selectedInterval;
 		try {
-			// Polar's hosted checkout (I-604); it sends the browser back to
+			// Polar's hosted checkout (I-604, I-2360); it sends the browser back to
 			// /billing?checkout=done. Busy stays set while the page leaves.
-			const { url } = await billingCheckout(planId);
+			const { url } = await billingCheckout(planId, interval);
 			window.location.assign(url);
 		} catch (err) {
 			busy = undefined;
@@ -348,6 +410,9 @@
 	async function toggleChange() {
 		if (busy) return;
 		changing = !changing;
+		if (changing) {
+			selectedInterval = subInterval;
+		}
 		changeError = undefined;
 		confirmCancel = false;
 		await tick();
@@ -363,12 +428,12 @@
 			?.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' });
 	}
 
-	async function changePlan(to: PlanId) {
+	async function changePlan(to: PlanId, interval: BillingInterval = selectedInterval) {
 		if (busy) return;
-		busy = `plan-${to}`;
+		busy = `plan-${to}-${interval}`;
 		changeError = undefined;
 		try {
-			await billingChangePlan(to);
+			await billingChangePlan(to, interval);
 			changing = false;
 			await load();
 		} catch (err) {
@@ -412,6 +477,21 @@
 		}
 	}
 
+	async function activateCloudTrial() {
+		if (busy) return;
+		busy = 'cloud-trial';
+		try {
+			await billingActivateCloudTrial();
+			toast.success('Solo free trial started.');
+			await load();
+		} catch (err) {
+			toastApiError(err, 'Could not start the free trial.');
+			await load();
+		} finally {
+			busy = undefined;
+		}
+	}
+
 	async function openPortal(what?: 'payment_method') {
 		if (busy) return;
 		busy = what ?? 'portal';
@@ -445,10 +525,10 @@
 		return `Fits ${count(large)} large, ${count(Math.floor(memoryGB / 4))} small, or ${count(Math.floor(memoryGB / 2))} tiny.`;
 	}
 
-	/** Which day of the period today is, of how many. */
-	function periodDays(s: Subscription): { day: number; of: number } {
-		const start = new Date(s.period_start).getTime();
-		const end = new Date(s.period_end).getTime();
+	/** Which day of the monthly usage period today is, of how many. */
+	function periodDays(startIso: string, endIso: string): { day: number; of: number } {
+		const start = new Date(startIso).getTime();
+		const end = new Date(endIso).getTime();
 		const of = Math.max(1, Math.round((end - start) / 86_400_000));
 		const day = Math.min(of, Math.floor((Date.now() - start) / 86_400_000) + 1);
 		return { day: Math.max(1, day), of };
@@ -460,7 +540,9 @@
 		if (s.cancel_at) return undefined;
 		const on = s.status === 'trialing' && s.trial_end ? s.trial_end : s.next_billed_at;
 		if (!on) return undefined;
-		return { cents: s.next_charge_cents ?? p.price_cents, on };
+		const fallback =
+			s.billing_interval === 'year' && p.annual_price_cents ? p.annual_price_cents : p.price_cents;
+		return { cents: s.next_charge_cents ?? s.price_cents ?? fallback, on };
 	}
 
 	let overCents = $derived(billing?.usage?.overage_cents ?? 0);
@@ -520,28 +602,86 @@
 	{/if}
 {/snippet}
 
+<!-- Monthly / annual toggle for hosted plans (I-2360). -->
+{#snippet intervalToggle()}
+	{#if annualAvailable}
+		<div class="interval-row">
+			<div
+				class="hk-tablist"
+				role="tablist"
+				aria-label="Billing interval"
+				data-testid="interval-toggle"
+			>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={selectedInterval === 'month'}
+					data-testid="interval-month"
+					onclick={() => (selectedInterval = 'month')}
+				>
+					Monthly
+				</button>
+				<button
+					type="button"
+					role="tab"
+					aria-selected={selectedInterval === 'year'}
+					data-testid="interval-year"
+					onclick={() => (selectedInterval = 'year')}
+				>
+					Annual · Save 20%
+				</button>
+			</div>
+		</div>
+	{/if}
+{/snippet}
+
 <!-- Change plan: the other plans upgrade or downgrade; the current one
-     carries its badge, a scheduled one says from when. A downgrade the
-     account does not fit says why on its card and waits. -->
+     carries its badge when viewing its interval, a scheduled one says from
+     when. A downgrade the account does not fit says why on its card and waits. -->
 {#snippet changeAction(fp: PlanFigures)}
-	{#if sub && plan && fp.id !== sub.plan}
-		{#if fp.id === scheduledPlan?.id}
+	{@const targetInterval: BillingInterval =
+		annualAvailable && selectedInterval === 'year' && (fp.annualPriceCents ?? 0) > 0
+			? 'year'
+			: 'month'}
+	{#if sub && plan && !(fp.id === sub.plan && targetInterval === subInterval)}
+		{@const isScheduledHere =
+			hasScheduledChange &&
+			fp.id === (sub.scheduled_plan ?? sub.plan) &&
+			targetInterval === (scheduledInterval ?? subInterval)}
+		{#if isScheduledHere}
 			<p class="refused">From {@render day(sub.period_end)}</p>
 		{:else}
-			{@const up = fp.seats > plan.seats}
-			{@const refused = !up && doesNotFit(fp)}
+			{@const sameTier = fp.id === sub.plan}
+			{@const annualToMonthlyUpgrade =
+				subInterval === 'year' && targetInterval === 'month' && fp.seats > plan.seats}
+			{@const up =
+				(!annualToMonthlyUpgrade && fp.seats > plan.seats) ||
+				(sameTier && subInterval === 'month' && targetInterval === 'year')}
+			{@const refused = (fp.seats < plan.seats && doesNotFit(fp)) || annualToMonthlyUpgrade}
+			{@const actionBusy = busy === `plan-${fp.id}-${targetInterval}`}
+			{#if annualToMonthlyUpgrade}
+				<p class="refused" id="annual-only-{fp.id}">
+					Upgrade on annual billing now, or switch to monthly at renewal.
+				</p>
+			{/if}
 			<button
 				type="button"
 				class="hk-btn-secondary"
 				aria-disabled={refused ? 'true' : waiting()}
-				aria-describedby={refused ? `over-${fp.id}` : undefined}
+				aria-describedby={annualToMonthlyUpgrade
+					? `annual-only-${fp.id}`
+					: refused
+						? `over-${fp.id}`
+						: undefined}
 				data-testid="change-to-{fp.id}"
-				onclick={() => !refused && changePlan(fp.id)}
+				onclick={() => !refused && changePlan(fp.id, targetInterval)}
 			>
-				{#if busy === `plan-${fp.id}`}
-					{up ? 'Upgrading…' : 'Scheduling…'}
+				{#if actionBusy}
+					{sameTier ? 'Switching…' : up ? 'Upgrading…' : 'Scheduling…'}
+				{:else if sameTier}
+					{targetInterval === 'year' ? 'Switch to annual' : 'Switch to monthly'}
 				{:else}
-					{up ? 'Upgrade' : 'Downgrade'} to {fp.name}
+					{fp.seats > plan.seats ? 'Upgrade' : 'Downgrade'} to {fp.name}
 				{/if}
 			</button>
 		{/if}
@@ -564,7 +704,9 @@
 					Choose {pName} or smaller now; billing waits until {trialDay(activePass.ends_at)}.
 				{/if}
 			{:else if endedPass}
-				Card at checkout, billed monthly, cancel any time.
+				Card at checkout, billed {annualAvailable && selectedInterval === 'year'
+					? 'yearly'
+					: 'monthly'}, cancel any time.
 			{:else}
 				{billing?.plans[0]?.trial_days ?? 7} days free, card at checkout, cancel any time.
 			{/if}
@@ -623,11 +765,16 @@
 	{#if billing}
 		<section class="hk-section" aria-labelledby="month-h">
 			<div class="hk-section-head">
-				<h2 id="month-h" class="hk-h2-app">{activePass ? 'This pass' : 'This month'}</h2>
-				{#if sub && period}
+				<h2 id="month-h" class="hk-h2-app">
+					{isCloudTrial ? 'This trial' : activePass ? 'This pass' : 'This month'}
+				</h2>
+				{#if sub && period && usagePeriodEnd}
 					<p>
-						Day {period.day} of {period.of}, {sub.cancel_at ? 'ends' : 'resets'}
-						{@render day(sub.period_end)}
+						Day {period.day} of {period.of}, {sub.cancel_at &&
+						Date.parse(usagePeriodEnd) === Date.parse(sub.period_end)
+							? 'ends'
+							: 'resets'}
+						{@render day(usagePeriodEnd)}
 					</p>
 				{/if}
 			</div>
@@ -693,8 +840,8 @@
 							<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Over by {gbs(
 								Math.round((billing.usage.egress_gb - limits.egress) * 10) / 10
 							)}{nextShown
-								? ' at $0.05 a GB.'
-								: `: ${money(overCents)} on the next invoice at $0.05 a GB.`}
+								? ' at $0.02 a GB.'
+								: `: ${money(overCents)} on the next invoice at $0.02 a GB.`}
 						</p>
 					{:else if egressBy.length && billing.usage.egress_gb >= limits.egress * 0.5}
 						<p class="note">
@@ -765,8 +912,17 @@
 			</div>
 			{@render thisMonth()}
 		{:else if activePass}
+			{#if trialEndingSoon}
+				<div class="hk-banner trial" role="status" data-testid="cloud-trial-ending">
+					<p>
+						Your Solo free trial ends on {trialDay(activePass.ends_at)}. Running machines stop then
+						with a snapshot. Choose Solo below to keep running; billing waits until
+						{trialDay(activePass.ends_at)}.
+					</p>
+				</div>
+			{/if}
 			<section class="current" data-testid="active-pass" aria-labelledby="pass-h">
-				<p class="hk-label">Pass</p>
+				<p class="hk-label">{isCloudTrial ? 'Free trial' : 'Pass'}</p>
 				<h2 id="pass-h" class="hk-h2 plan-name">
 					{passPlan?.name ?? activePass.plan.charAt(0).toUpperCase() + activePass.plan.slice(1)}
 				</h2>
@@ -793,9 +949,11 @@
 					<h2 id="choose-plan-h" class="hk-h2-app">Keep running</h2>
 				</div>
 				{@render buyLine()}
+				{@render intervalToggle()}
 				<PlanCells
 					plans={figures}
 					introEligible={!!billing.intro_eligible}
+					interval={annualAvailable ? selectedInterval : 'month'}
 					compare={{ runningGB: billing.usage.running_gb, diskHeldGB: diskHeld }}
 					action={chooseAction}
 				/>
@@ -810,9 +968,35 @@
 			{#if endedPass}
 				<div class="hk-banner trial" role="status" data-testid="pass-ended">
 					<p>
-						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)} pass ended on
-						{trialDay(endedPass.ends_at)}. Snapshots stay 30 days; choose a plan to restart your
-						machines.
+						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)}
+						{endedIsCloudTrial ? 'free trial' : 'pass'} ended on {trialDay(endedPass.ends_at)}.
+						Snapshots stay 30 days; choose a plan to restart your machines.
+					</p>
+				</div>
+			{:else if cloudTrial?.eligible}
+				<div class="hk-banner hk-banner--info trial" role="status" data-testid="cloud-trial-offer">
+					<p>
+						Solo is {cloudTrial.days} days free with no card: {cloudTrial.memory_gb} GB RAM,
+						{cloudTrial.disk_gb} GB disk and {cloudTrial.egress_gb} GB egress. The clock starts when
+						you launch your first cloud machine or start here.
+					</p>
+					<button
+						type="button"
+						class="hk-banner-action"
+						aria-disabled={waiting()}
+						data-testid="start-cloud-trial"
+						onclick={activateCloudTrial}
+					>
+						{busy === 'cloud-trial'
+							? 'Starting trial…'
+							: `Start ${cloudTrial.days}-day free trial`}
+					</button>
+				</div>
+			{:else if cloudTrial?.reason === 'trial_seats_full' && cloudTrial.card_available}
+				<div class="hk-banner trial" role="status" data-testid="cloud-trial-seats-full">
+					<p>
+						Free cloud trial spots are full right now. Start a card-backed trial below, or run on
+						your own hardware free for 14 days.
 					</p>
 				</div>
 			{/if}
@@ -828,16 +1012,22 @@
 				</div>
 			{/if}
 			{@render buyLine()}
-			<PlanCells plans={figures} introEligible={!!billing.intro_eligible} action={chooseAction} />
+			{@render intervalToggle()}
+			<PlanCells
+				plans={figures}
+				introEligible={!!billing.intro_eligible}
+				interval={annualAvailable ? selectedInterval : 'month'}
+				action={chooseAction}
+			/>
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
 			{#if endedPass}
 				<div class="hk-banner trial" role="status" data-testid="pass-ended">
 					<p>
-						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)} pass ended on
-						{trialDay(endedPass.ends_at)}. Snapshots stay 30 days; choose a plan when a seat frees to
-						restart your machines.
+						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)}
+						{endedIsCloudTrial ? 'free trial' : 'pass'} ended on {trialDay(endedPass.ends_at)}.
+						Snapshots stay 30 days; choose a plan when a seat frees to restart your machines.
 					</p>
 				</div>
 			{/if}
@@ -884,7 +1074,13 @@
 					</div>
 				</section>
 			{/if}
-			<PlanCells plans={figures} introEligible={!!billing.intro_eligible} action={waitingAction} />
+			{@render intervalToggle()}
+			<PlanCells
+				plans={figures}
+				introEligible={!!billing.intro_eligible}
+				interval={annualAvailable ? selectedInterval : 'month'}
+				action={waitingAction}
+			/>
 			<!-- Own hardware holds no seat, so it is for sale while the fleet
 			     is full and keeps its own action here (I-1364). -->
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
@@ -931,13 +1127,19 @@
 				<div>
 					<dt>Price</dt>
 					<dd>
-						<span class="plan-price"
+						<span class="plan-price" data-testid="current-price"
 							><span class="n">{price(priceNow)}</span>
-							a month</span
+							{subInterval === 'year' ? 'a year' : 'a month'}</span
 						>
-						{#if introCharge && sub.intro_until}
+						{#if subInterval === 'year'}
+							<span class="sub" data-testid="annual-monthly-eq"
+								>{price(Math.round(priceNow / 12))} a month</span
+							>
+						{:else if introCharge && sub.intro_until}
 							<span class="sub" data-testid="intro-until"
-								>then {price(plan.price_cents)} a month from {@render day(sub.intro_until)}</span
+								>then {price(sub.price_cents ?? plan.price_cents)} a month from {@render day(
+									sub.intro_until
+								)}</span
 							>
 						{/if}
 					</dd>
@@ -951,7 +1153,7 @@
 									Cancelled. Ends {@render day(sub.cancel_at)}; machines stop then and snapshots
 									stay 30 days.
 								{:else if sub.status === 'trialing' && sub.trial_end}
-									Trial. First charge of {price(sub.next_charge_cents ?? plan.price_cents)} on {@render day(
+									Trial. First charge of {price(sub.next_charge_cents ?? priceNow)} on {@render day(
 										sub.trial_end
 									)}.
 								{:else if sub.status === 'past_due'}
@@ -961,7 +1163,10 @@
 									Active.
 								{/if}
 								{#if scheduledPlan}
-									Changes to {scheduledPlan.name} on {@render day(sub.period_end)}.
+									Changes to {scheduledPlan.name}{scheduledInterval &&
+									scheduledInterval !== subInterval
+										? ` (${scheduledInterval === 'year' ? 'annual' : 'monthly'})`
+										: ''} on {@render day(sub.period_end)}.
 								{/if}
 							</span>
 							{#if scheduledPlan}
@@ -970,9 +1175,13 @@
 									class="hk-btn-ghost hk-btn-sm keep"
 									data-testid="change-keep"
 									aria-disabled={waiting()}
-									onclick={() => changePlan(sub.plan)}
+									onclick={() => changePlan(sub.plan, subInterval)}
 								>
-									{busy === `plan-${sub.plan}` ? 'Saving…' : `Keep ${plan.name}`}
+									{busy === `plan-${sub.plan}-${subInterval}`
+										? 'Saving…'
+										: scheduledPlan.id === plan.id
+											? `Keep ${subInterval === 'year' ? 'annual' : 'monthly'}`
+											: `Keep ${plan.name}`}
 								</button>
 							{/if}
 						</dd>
@@ -1032,14 +1241,15 @@
 				<div class="hk-section-head">
 					<h2 id="change-plan-h" class="hk-h2-app" tabindex="-1">Change plan</h2>
 					<p>
-						Upgrades apply now, prorated. Downgrades apply at renewal on {@render day(
-							sub.period_end
-						)}.
+						Upgrades and switches to annual apply now, prorated. Downgrades and switches to monthly
+						apply at renewal on {@render day(sub.period_end)}.
 					</p>
 				</div>
+				{@render intervalToggle()}
 				<PlanCells
 					plans={changeFigures}
-					current={sub.plan}
+					current={selectedInterval === subInterval ? sub.plan : undefined}
+					interval={annualAvailable ? selectedInterval : 'month'}
 					compare={{ runningGB: billing.usage.running_gb, diskHeldGB: diskHeld }}
 					action={changeAction}
 					level={3}
@@ -1209,6 +1419,10 @@
 		font-size: 0.8125rem;
 		color: var(--hk-text-3);
 		font-variant-numeric: tabular-nums;
+	}
+	.interval-row {
+		display: flex;
+		margin-bottom: 1rem;
 	}
 	.terms {
 		margin: 1.25rem 0 0;

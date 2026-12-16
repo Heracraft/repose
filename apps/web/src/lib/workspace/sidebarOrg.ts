@@ -174,6 +174,77 @@ function sanitizeGroups(raw: unknown): ThreadGroup[] {
 	return groups;
 }
 
+/**
+ * Reads the monotonic local writer revision stamped onto `SIDEBAR_ORG_STORAGE_KEY`.
+ * Returns `0` when absent or written by a legacy/pre-sync tab that does not stamp `_writerRev`.
+ */
+export function readSidebarOrgWriterRev(rawOrStorage?: string | Storage | null): number {
+	let raw: string | null = null;
+	if (typeof rawOrStorage === 'string') {
+		raw = rawOrStorage;
+	} else {
+		const store = getStorage(rawOrStorage);
+		if (!store) return 0;
+		try {
+			raw = store.getItem(SIDEBAR_ORG_STORAGE_KEY);
+		} catch {
+			return 0;
+		}
+	}
+	if (!raw) return 0;
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		if (!parsed || typeof parsed !== 'object') return 0;
+		const rev = parsed._writerRev;
+		return typeof rev === 'number' && Number.isFinite(rev) && rev > 0 ? Math.trunc(rev) : 0;
+	} catch {
+		return 0;
+	}
+}
+
+/**
+ * Merges a stale/legacy cross-tab write into our trusted structural sidebar org
+ * state. Preserves `groups`, `sortMode`, and `showWorkingShelf` from `trusted`
+ * so an older unrefreshed browser window cannot wipe newly created groups when
+ * it flushes passive `visitedAt` / `workingSince` updates to `localStorage`.
+ */
+export function mergeLegacySidebarOrgWrite(
+	trusted: SidebarOrgState,
+	legacyIncoming: SidebarOrgState
+): SidebarOrgState {
+	const mergedVisited: Record<string, number> = { ...trusted.visitedAt };
+	for (const [k, v] of Object.entries(legacyIncoming.visitedAt)) {
+		const prev = mergedVisited[k];
+		if (prev === undefined || v > prev) {
+			mergedVisited[k] = v;
+		}
+	}
+	const visitedAt = clampTimestampRecord(mergedVisited, MAX_VISITED_ENTRIES);
+
+	const mergedWorking: Record<string, number> = { ...trusted.workingSince };
+	for (const [k, v] of Object.entries(legacyIncoming.workingSince)) {
+		const prev = mergedWorking[k];
+		if (prev === undefined || v > prev) {
+			mergedWorking[k] = v;
+		}
+	}
+	const workingSince = clampTimestampRecord(mergedWorking, MAX_WORKING_SINCE_ENTRIES);
+
+	const completedUnseenAt: Record<string, number> = {};
+	for (const [k, ts] of Object.entries(trusted.completedUnseenAt)) {
+		if ((visitedAt[k] ?? -1) < ts) {
+			completedUnseenAt[k] = ts;
+		}
+	}
+
+	return {
+		...trusted,
+		visitedAt,
+		workingSince,
+		completedUnseenAt: clampTimestampRecord(completedUnseenAt, MAX_WORKING_SINCE_ENTRIES)
+	};
+}
+
 export function loadSidebarOrgState(storage?: Storage | null): SidebarOrgState {
 	const store = getStorage(storage);
 	if (!store) return defaultSidebarOrgState();
@@ -199,18 +270,21 @@ export function loadSidebarOrgState(storage?: Storage | null): SidebarOrgState {
 
 export function saveSidebarOrgState(
 	state: SidebarOrgState,
-	storage?: Storage | null
+	storage?: Storage | null,
+	minWriterRev = 0
 ): void {
 	const store = getStorage(storage);
 	if (!store) return;
-	const bounded: SidebarOrgState = {
+	const prevRev = Math.max(readSidebarOrgWriterRev(store), Math.max(0, Math.trunc(minWriterRev)));
+	const bounded: SidebarOrgState & { _writerRev: number } = {
 		version: 1,
 		sortMode: state.sortMode === 'created_at' ? 'created_at' : 'updated_at',
 		showWorkingShelf: Boolean(state.showWorkingShelf),
 		groups: sanitizeGroups(state.groups),
 		visitedAt: clampTimestampRecord(state.visitedAt, MAX_VISITED_ENTRIES),
 		workingSince: clampTimestampRecord(state.workingSince, MAX_WORKING_SINCE_ENTRIES),
-		completedUnseenAt: clampTimestampRecord(state.completedUnseenAt, MAX_WORKING_SINCE_ENTRIES)
+		completedUnseenAt: clampTimestampRecord(state.completedUnseenAt, MAX_WORKING_SINCE_ENTRIES),
+		_writerRev: prevRev + 1
 	};
 	try {
 		store.setItem(SIDEBAR_ORG_STORAGE_KEY, JSON.stringify(bounded));
@@ -438,15 +512,47 @@ export function findGroupForThread(
 }
 
 /**
+ * Returns the exact set of machine slugs safe for stale thread-key pruning:
+ * only machines that both succeeded in the latest live `/threads` fetch
+ * (`queriedMachines`) AND are currently awake (`state === 'running' && !resting`)
+ * in the fleet list. Stopped, frozen, paused, resting, transitional, error,
+ * unknown, and failed/timed-out machines are always excluded.
+ */
+export function resolvePrunableMachines(
+	queriedMachines: readonly string[],
+	machines: readonly Pick<Machine, 'slug' | 'state' | 'resting'>[]
+): Set<string> {
+	if (queriedMachines.length === 0 || machines.length === 0) {
+		return new Set();
+	}
+	const awakeSlugs = new Set<string>();
+	for (const m of machines) {
+		if (m.state === 'running' && !m.resting) {
+			awakeSlugs.add(m.slug);
+		}
+	}
+	const prunable = new Set<string>();
+	for (const slug of queriedMachines) {
+		if (awakeSlugs.has(slug)) {
+			prunable.add(slug);
+		}
+	}
+	return prunable;
+}
+
+/**
  * Removes thread keys that no longer exist. When `loadedMachines` is provided,
  * only keys belonging to machines in that set are pruned (preserving saved
- * references for resting/unloaded machines).
+ * references for stopped/resting/unloaded/failed machines).
  */
 export function pruneStaleThreadKeys(
 	state: SidebarOrgState,
 	liveThreadKeys: Set<string>,
 	loadedMachines?: Set<string>
 ): SidebarOrgState {
+	if (loadedMachines && loadedMachines.size === 0) {
+		return state;
+	}
 	const isStale = (key: string): boolean => {
 		if (liveThreadKeys.has(key)) return false;
 		if (loadedMachines) {

@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { workspaceHost } from '$lib/workspace/host';
 	import { isMermaidFileName } from '$lib/workspace/diagrams';
 	import {
 		buildFallbackBreadcrumbs,
@@ -81,8 +82,7 @@
 	const isRemoteUnavailable = $derived(
 		Boolean(
 			activeMachine &&
-				!activeMachine.is_local &&
-				workspaceStore.health?.mode === 'local'
+				!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
 		)
 	);
 

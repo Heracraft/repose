@@ -191,8 +191,13 @@ func (x *Secret) GetValue() []byte {
 // relays AgentQuestion.grant_* and WriteConnectors; guestd refuses
 // `repose-ask --grant` until a hostd has said so.
 type Ping struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Features      []string               `protobuf:"bytes,1,rep,name=features,proto3" json:"features,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Features []string               `protobuf:"bytes,1,rep,name=features,proto3" json:"features,omitempty"`
+	// clock_unix_ns, when > 0, steps the guest's CLOCK_REALTIME in-process and
+	// refreshes /run/repose/desktop/{last-client,last-cdp} if present
+	// (DECISIONS I-2353). Older guestd ignores this field and returns
+	// clock_set=false so hostd falls back to Exec date.
+	ClockUnixNs   int64 `protobuf:"varint,2,opt,name=clock_unix_ns,json=clockUnixNs,proto3" json:"clock_unix_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -232,6 +237,13 @@ func (x *Ping) GetFeatures() []string {
 		return x.Features
 	}
 	return nil
+}
+
+func (x *Ping) GetClockUnixNs() int64 {
+	if x != nil {
+		return x.ClockUnixNs
+	}
+	return 0
 }
 
 type Freeze struct {
@@ -1993,6 +2005,7 @@ type PingResult struct {
 	Features         []string               `protobuf:"bytes,4,rep,name=features,proto3" json:"features,omitempty"`                                         // includes "workspace_swap" on erofs (I-2096)
 	WorkspaceVersion string                 `protobuf:"bytes,5,opt,name=workspace_version,json=workspaceVersion,proto3" json:"workspace_version,omitempty"` // installed repose-workspace version
 	WorkspaceSha256  string                 `protobuf:"bytes,6,opt,name=workspace_sha256,json=workspaceSha256,proto3" json:"workspace_sha256,omitempty"`    // hex SHA-256 of /usr/local/bin/repose-workspace
+	ClockSet         bool                   `protobuf:"varint,7,opt,name=clock_set,json=clockSet,proto3" json:"clock_set,omitempty"`                        // true when Ping.clock_unix_ns was applied (I-2353)
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2067,6 +2080,13 @@ func (x *PingResult) GetWorkspaceSha256() string {
 		return x.WorkspaceSha256
 	}
 	return ""
+}
+
+func (x *PingResult) GetClockSet() bool {
+	if x != nil {
+		return x.ClockSet
+	}
+	return false
 }
 
 type SwitchResult struct {
@@ -3761,9 +3781,10 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x04body\"2\n" +
 	"\x06Secret\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value\"\"\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"F\n" +
 	"\x04Ping\x12\x1a\n" +
-	"\bfeatures\x18\x01 \x03(\tR\bfeatures\"\b\n" +
+	"\bfeatures\x18\x01 \x03(\tR\bfeatures\x12\"\n" +
+	"\rclock_unix_ns\x18\x02 \x01(\x03R\vclockUnixNs\"\b\n" +
 	"\x06Freeze\"\x06\n" +
 	"\x04Thaw\"v\n" +
 	"\x06Switch\x12%\n" +
@@ -3891,7 +3912,7 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x0fdrain_timeout_s\x18\x03 \x01(\rR\rdrainTimeoutS\"5\n" +
 	"\x05Error\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xce\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xeb\x01\n" +
 	"\n" +
 	"PingResult\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x19\n" +
@@ -3899,7 +3920,8 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\aboot_id\x18\x03 \x01(\tR\x06bootId\x12\x1a\n" +
 	"\bfeatures\x18\x04 \x03(\tR\bfeatures\x12+\n" +
 	"\x11workspace_version\x18\x05 \x01(\tR\x10workspaceVersion\x12)\n" +
-	"\x10workspace_sha256\x18\x06 \x01(\tR\x0fworkspaceSha256\"e\n" +
+	"\x10workspace_sha256\x18\x06 \x01(\tR\x0fworkspaceSha256\x12\x1b\n" +
+	"\tclock_set\x18\a \x01(\bR\bclockSet\"e\n" +
 	"\fSwitchResult\x12\x1a\n" +
 	"\brebooted\x18\x01 \x01(\bR\brebooted\x12!\n" +
 	"\fneeds_reboot\x18\x02 \x01(\bR\vneedsReboot\x12\x16\n" +

@@ -785,7 +785,7 @@ func TestUsageAndBilling(t *testing.T) {
 	// The public count needs no token and no billing.
 	r = call(t, f, "GET", "/v1/public/seats", "", nil)
 	want(t, r, 200)
-	if string(bytes.TrimSpace(r.body)) != `{"total":30,"free":18,"waiting":0,"founding_left":30}` {
+	if string(bytes.TrimSpace(r.body)) != `{"total":30,"free":18,"waiting":0,"founding_left":null}` {
 		t.Fatalf("seats: %s", r.body)
 	}
 	// founding_left: the places left at Solo's founding price, null with

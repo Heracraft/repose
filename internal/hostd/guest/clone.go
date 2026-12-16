@@ -64,6 +64,9 @@ func (m *Manager) Features() []string {
 	if m.workspaceSwapEnabled() {
 		f = append(f, workspaceupdate.FeatureWorkspaceSwap)
 	}
+	if m.canFreeze() {
+		f = append(f, FeatureFreeze)
+	}
 	return f
 }
 

@@ -57,6 +57,22 @@ var TimerWakeLead = time.Minute
 // (park.go).
 var PrepareTimeout = 10 * time.Second
 
+// Balloon drain settle parameters before vm.pause (DECISIONS I-2353):
+// after drop_caches + compact_memory, Linux's mm/page_reporting.c waits
+// PAGE_REPORTING_DELAY (2 * HZ = 2 s) before its first batch and then
+// reports ~384 MiB pageblock batches every ~2 s. BalloonSettleMin and
+// BalloonSettleStable exceed that 2 s cadence (2.5 s) so an already-lean
+// guest finishes in 2.5 s while a cache-heavy guest drains multi-GB page
+// caches out of host memfd before vm.pause freezes the vCPUs.
+var (
+	BalloonSettleMax      = 18 * time.Second
+	BalloonSettleMin      = 2500 * time.Millisecond
+	BalloonSettlePoll     = 250 * time.Millisecond
+	BalloonSettleStable   = 2500 * time.Millisecond
+	BalloonSettleFallback = 2500 * time.Millisecond
+	BalloonDropEpsilon    = uint64(4 << 20) // 4 MiB
+)
+
 // WakeResumeWait is how long vm.resume is retried until vm.info says the
 // VM runs, and WakeGuestdWait how long guestd then has to answer. Both
 // are inside the gateway's 10 s dial budget together.
@@ -94,6 +110,7 @@ const (
 const (
 	PauseReasonIdle     = "idle"
 	PauseReasonOperator = "operator"
+	PauseReasonAbuseCPU = "abuse_cpu"
 	WakeReasonKeepAwake = "keep_awake"
 	WakeReasonTimer     = "timer"
 	WakeReasonCommand   = "command"
@@ -109,7 +126,7 @@ const (
 // grow the series without bound.
 func pauseReason(reason string) string {
 	switch reason {
-	case PauseReasonIdle, PauseReasonOperator, WakeReasonKeepAwake, WakeReasonTimer, WakeReasonCommand,
+	case PauseReasonIdle, PauseReasonOperator, PauseReasonAbuseCPU, WakeReasonKeepAwake, WakeReasonTimer, WakeReasonCommand,
 		// internal/api/resting's own words for a wake. They are most of
 		// the wakes there are, so collapsing them into `other` would
 		// leave the label saying nothing (metrics.PauseReasons).
@@ -234,9 +251,16 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// with a timer due inside the hold, which is a guest with a timer
 	// every few minutes -- would otherwise have its page cache dropped
 	// once a minute for ever (the write-back below is what drops it).
-	next := m.nextUserTimer(ctx, g, sess)
-	if !next.IsZero() && next.Sub(m.d.Now()) < PauseHold {
-		return refuse(whyTimerDue)
+	// Unpaid cloud trial pauses (FreezeAfterS > 0) and unattended CPU abuse
+	// freezes skip the user timer hold so a guest cannot defeat the tighter
+	// trial idle cadence or miner guard by scheduling a short systemd timer
+	// (DECISIONS I-2362).
+	var next time.Time
+	if reason != PauseReasonAbuseCPU && c.FreezeAfterS == 0 {
+		next = m.nextUserTimer(ctx, g, sess)
+		if !next.IsZero() && next.Sub(m.d.Now()) < PauseHold {
+			return refuse(whyTimerDue)
+		}
 	}
 	// Nothing opened a session since the api read its samples. The api's
 	// newest sample can be a minute old and its own terms are the
@@ -252,11 +276,16 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// The write-back the park already does before it pauses
 	// (park.go): every dirty page reaches the volume while the guest
 	// still runs, and a guest with the balloon also drops its page cache
-	// so free page reporting hands those pages back to the host instead
-	// of holding them for the whole rest.
+	// and compacts fragmented free pages into pageblock-order runs so
+	// virtio-balloon free-page reporting punches those pages out of host
+	// memfd before vm.pause freezes the vCPUs (DECISIONS I-2353).
+	hasBalloon := m.argsHaveBalloon(g.GuestID)
+	var memBefore uint64
+	var haveMemBefore bool
 	script := "sync"
-	if m.argsHaveBalloon(g.GuestID) {
-		script = "sync; echo 3 > /proc/sys/vm/drop_caches"
+	if hasBalloon {
+		memBefore, haveMemBefore = m.readMemoryCurrent(ctx, g)
+		script = "sync; echo 3 > /proc/sys/vm/drop_caches; [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
 	}
 	dctx, dcancel := context.WithTimeout(ctx, PrepareTimeout)
 	r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
@@ -266,6 +295,22 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 		// having without the write-back, since nothing is written to
 		// disk and the guest keeps running.
 		m.log(g).Warn("guest cache write-back failed before the pause", "event", "guest_resting")
+	} else if hasBalloon && m.cfg.Park.Settle >= 0 {
+		m.settleBalloon(ctx, g, commandID, memBefore, haveMemBefore)
+		// Several seconds may have passed while the balloon drained; re-check
+		// stopping, in-flight commands and active user sessions before pausing
+		// so a user who connected during the settle is never frozen mid-keystroke.
+		switch {
+		case m.Stopping(ctx):
+			return refuse(whyHostStopping)
+		case m.commandInFlight(g.GuestID, commandID):
+			return refuse(whyCommandInFlight)
+		}
+		if sr, serr := sess.Sample(ctx); serr == nil && sr != nil {
+			if sg := sr.GetSignals(); sg.GetSshSessions() > 0 || sg.GetTmuxClients() > 0 {
+				return refuse(whyInUse)
+			}
+		}
 	}
 	sock := ch.APISocket(m.guestDir(g.GuestID))
 	// The record goes down BEFORE the pause, the way the park writes
@@ -278,7 +323,7 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// guest-side sample; the other order costs a guest nothing would
 	// ever wake and a `repose start` that cold-boots it (I-824).
 	at := m.d.Now()
-	mark := &state.Resting{Since: at, Reason: pauseReason(reason), NextTimer: next, StayPaused: c.StayPaused}
+	mark := &state.Resting{Since: at, Reason: pauseReason(reason), NextTimer: next, StayPaused: c.StayPaused, FreezeAfterS: c.FreezeAfterS}
 	if err := m.setResting(g, mark, reason); err != nil {
 		m.countPause(reason, "failed")
 		m.log(g).Error("resting mark not written; guest keeps running", "event", "guest_resting", "err", err.Error())
@@ -312,6 +357,76 @@ func (m *Manager) countPause(reason, result string) {
 	if m.d.Metrics != nil {
 		m.d.Metrics.GuestPause.WithLabelValues(pauseReason(reason), result).Inc()
 	}
+}
+
+func (m *Manager) readMemoryCurrent(ctx context.Context, g *state.Guest) (uint64, bool) {
+	props, err := m.d.Systemd.Show(ctx, GuestUnit(g.GuestID), "MemoryCurrent")
+	if err != nil {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(props["MemoryCurrent"], 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// settleBalloon waits after drop_caches + compact_memory for virtio-balloon
+// free-page reporting to punch freed pages out of the host memfd before
+// vm.pause stops the guest's vCPUs (DECISIONS I-2353).
+func (m *Manager) settleBalloon(ctx context.Context, g *state.Guest, commandID string, before uint64, haveBefore bool) {
+	maxWait := BalloonSettleMax
+	if maxWait <= 0 {
+		return
+	}
+	t0 := m.d.Now()
+	if !haveBefore {
+		wait := min(BalloonSettleFallback, maxWait)
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+		}
+		return
+	}
+	poll := BalloonSettlePoll
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	lowest := before
+	lastDrop := t0
+	deadline := t0.Add(maxWait)
+	for {
+		now := m.d.Now()
+		if !now.Before(deadline) {
+			break
+		}
+		wait := min(poll, deadline.Sub(now))
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return
+		}
+		if m.Stopping(ctx) || m.commandInFlight(g.GuestID, commandID) {
+			break
+		}
+		now = m.d.Now()
+		if cur, ok := m.readMemoryCurrent(ctx, g); ok {
+			if cur+BalloonDropEpsilon < lowest {
+				lowest = cur
+				lastDrop = now
+			}
+		}
+		if now.Sub(t0) >= BalloonSettleMin && now.Sub(lastDrop) >= BalloonSettleStable {
+			break
+		}
+	}
+	var freed uint64
+	if before > lowest {
+		freed = before - lowest
+	}
+	m.log(g).Info("guest balloon settled before pause", "event", "guest_resting",
+		"before_bytes", before, "after_bytes", lowest, "freed_bytes", freed,
+		"settle_ms", m.d.Now().Sub(t0).Milliseconds())
 }
 
 // commandInFlight reports whether any command other than exceptID is in
@@ -480,6 +595,13 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 			return nil, errf(CodeGuestUnresponsive, "%s", ReasonRestSaveLost)
 		}
 		if fromSave {
+			// Host RAM full during thaw: save stays intact and the caller
+			// gets a retryable insufficient_capacity answer (DECISIONS I-2582).
+			if errors.Is(err, ErrThawHostBusy) {
+				m.countWakeFailed("no_room")
+				m.log(g).Warn("thaw refused: host has no free RAM", "event", "guest_resting", "phase", "thaw", "reason", "host_busy")
+				return nil, errf(CodeInsufficientCapacity, "%v", ErrThawHostBusy)
+			}
 			// The thaw failed and the save is kept for the next wake
 			// (restfreeze.go): said as the thaw it was, not a resume.
 			m.countWakeFailed("thaw")
@@ -543,9 +665,20 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		return nil, errf(CodeGuestUnresponsive, "guestd did not answer after the resume: %v", perr)
 	}
 	if _, due := m.rebindDue.LoadAndDelete(id); fromSave || due {
-		// Restored from a save, here or at a lock (UnsaveRests).
-		if cur, err := m.session(id); err == nil {
-			m.rebindAuthShare(ctx, g, cur)
+		// Restored from a save, here or at a lock (UnsaveRests). Runs
+		// asynchronously off the wake critical path (DECISIONS I-2353); on
+		// Linux DirectAuthShare is false so no goroutine is spawned.
+		if m.d.DirectAuthShare && m.argsHaveAuthShare(id) {
+			if cur, err := m.session(id); err == nil {
+				gcopy := *g
+				m.bgWG.Add(1)
+				go func() {
+					defer m.bgWG.Done()
+					rctx, rcancel := context.WithTimeout(m.ctx, 30*time.Second)
+					defer rcancel()
+					m.rebindAuthShare(rctx, &gcopy, cur)
+				}()
+			}
 		}
 	}
 	took := m.d.Now().Sub(start)
@@ -557,31 +690,31 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 	return &hostdv1.WakeResult{WasResting: true, WakeMs: uint32(took.Milliseconds())}, nil
 }
 
-// settleGuestd is the wake's guest side on one session: the clock step
-// with the desktop's idle stamps, then the Ping that says guestd answers.
+// settleGuestd is the wake's guest side on one session: synchronously steps
+// the guest's wall clock (and refreshes the desktop's idle stamps) and
+// confirms guestd answers. On guestd >= I-2353, PingClock performs both the
+// clock step and the liveness check in one in-process vsock round trip with
+// zero process spawns; older guestd ignores clock_unix_ns and returns
+// ClockSet=false, falling back to Exec date + touch/chown.
 func (m *Manager) settleGuestd(ctx context.Context, g *state.Guest, sess vsockclient.Session) error {
+	pctx, pcancel := context.WithTimeout(ctx, WakeGuestdWait)
+	p, perr := sess.PingClock(pctx, m.d.Now().UnixNano())
+	pcancel()
+	if perr != nil {
+		return perr
+	}
+	if p != nil {
+		if mon := m.monitorOf(g.GuestID); mon != nil {
+			mon.setPing(p)
+		}
+		if p.GetClockSet() {
+			return nil
+		}
+	}
 	sec := strconv.FormatFloat(float64(m.d.Now().UnixNano())/1e9, 'f', 6, 64)
 	cctx, ccancel := context.WithTimeout(ctx, PrepareTimeout)
-	// The clock step and the desktop's idle stamps go in one call: the
-	// step is what makes the stamps wrong (DECISIONS I-822). The
-	// desktop's per-minute check ages last-client and last-cdp against
-	// the wall clock and stops the viewer and the agents' browser at 30
-	// minutes idle; after a rest of an hour those stamps read an hour
-	// old the moment the clock moves, and the check would kill the
-	// browser -- its tabs, its logins and the agents' CDP connections --
-	// within a minute of the user coming back -- not because the clock
-	// jumped, which it does not (above), but because the time really
-	// passed and nothing in the guest could touch a stamp while it did.
-	// Nobody was idle while the machine was asleep, so the wake restores
-	// the baseline.
-	//
-	// The stamps are touched by path and left dev's, which is what
-	// repose-desktop-stamp does (I-727): that command is in the desktop
-	// units' own runtimeInputs and not on any PATH hostd's Exec gets, so
-	// calling it by name did nothing. A guest with no desktop has no such
-	// directory, which is not a failed wake -- but the clock step's own
-	// status is kept, because the RUNBOOK tells an operator to grep for
-	// the line it logs.
+	// Fallback for guestd predating Ping.clock_unix_ns (DECISIONS I-822):
+	// steps CLOCK_REALTIME and refreshes /run/repose/desktop idle stamps.
 	script := "date -u -s @" + sec + "; rc=$?; " +
 		`d=/run/repose/desktop; if [ -d "$d" ]; then touch "$d/last-client" "$d/last-cdp" && chown dev:dev "$d/last-client" "$d/last-cdp"; fi; exit $rc`
 	r, err := sess.Exec(cctx, []string{"/bin/sh", "-c", script}, 10, "")
@@ -592,15 +725,7 @@ func (m *Manager) settleGuestd(ctx context.Context, g *state.Guest, sess vsockcl
 	if err != nil || r.GetExitCode() != 0 {
 		m.log(g).Warn("guest clock not set after the wake", "event", "guest_resting")
 	}
-	pctx, pcancel := context.WithTimeout(ctx, WakeGuestdWait)
-	p, perr := sess.Ping(pctx)
-	pcancel()
-	if perr == nil && p != nil {
-		if mon := m.monitorOf(g.GuestID); mon != nil {
-			mon.setPing(p)
-		}
-	}
-	return perr
+	return nil
 }
 
 // connectionGone says whether a call's error means the session's

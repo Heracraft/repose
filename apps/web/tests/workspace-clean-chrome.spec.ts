@@ -530,6 +530,11 @@ test.describe('Workspace clean chrome & flattened MachineInspector', () => {
 		expect(runningMatches).toBe(1);
 		await expect(inspector.locator('.mi-state-name')).toHaveText('kanali');
 
+		// Expand Preferences & details: Notify when away stays, Keep awake toggle is removed (I-2354)
+		await inspector.getByRole('button', { name: 'Preferences & details' }).click();
+		await expect(inspector.getByRole('switch', { name: 'Notify when away' })).toBeVisible();
+		await expect(inspector.getByText(/keep awake/i)).toHaveCount(0);
+
 		for (const scheme of ['dark', 'light'] as const) {
 			await setTheme(page, scheme);
 			const findings = await auditWorkspaceVisualHealth(page, { rootSelector: '.ws-root' });
@@ -589,6 +594,10 @@ test.describe('Workspace clean chrome & flattened MachineInspector', () => {
 
 		// "Running" appears once
 		expect(await inspector.getByText('Running', { exact: true }).count()).toBe(1);
+
+		await inspector.getByRole('button', { name: 'Preferences & details' }).click();
+		await expect(inspector.getByRole('switch', { name: 'Notify when away' })).toBeVisible();
+		await expect(inspector.getByText(/keep awake/i)).toHaveCount(0);
 
 		for (const scheme of ['dark', 'light'] as const) {
 			await setTheme(page, scheme);

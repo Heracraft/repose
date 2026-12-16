@@ -212,6 +212,12 @@ type Fake struct {
 	// a create of it is refused as the api's placement refuses it.
 	noRuntimeHost string
 	gatewayCerts  int // POST /internal/gateway-certs calls, for cache tests
+	// noFreeze disables freezing on fleet hosts in fake api (tests fallback to stop).
+	noFreeze bool
+	// freezeRefuse makes POST /projects/:id/freeze and swap freezes refuse with why_not.
+	freezeRefuse string
+	// wakeHostBusy makes POST /projects/:id/wake and /internal/wake answer 503 host_busy.
+	wakeHostBusy bool
 	// wakeFails makes POST /internal/wake answer an error, so a gateway
 	// test can see what a failed wake does to a dial (DECISIONS I-818).
 	wakeFails bool
@@ -530,7 +536,8 @@ var statusOf = map[string]int{
 	// The api's 503 for a thing it has none of now: a view relay, a
 	// wake, a host address (ENG-215). Missing here, the fake answered
 	// 500 where the api answers 503.
-	"unavailable": http.StatusServiceUnavailable,
+	"unavailable":           http.StatusServiceUnavailable,
+	"host_busy":             http.StatusServiceUnavailable,
 	// A Nix file sent to an erofs machine (I-1462).
 	"nix_config_retired": http.StatusConflict,
 	// A config PUT from a client that read an older revision (I-1528).
@@ -847,6 +854,7 @@ func (f *Fake) register() {
 	f.handle("DELETE /v1/projects/{id}", f.destroyProject)
 	f.handle("POST /v1/projects/{id}/start", f.startProject)
 	f.handle("POST /v1/projects/{id}/wake", f.wakeProject)
+	f.handle("POST /v1/projects/{id}/freeze", f.freezeProject)
 	f.handle("POST /v1/projects/{id}/agents", f.startAgent)
 	f.handle("POST /v1/projects/{id}/stop", f.stopProject)
 	f.handle(opPattern, f.getOp)
@@ -942,6 +950,7 @@ func (f *Fake) register() {
 	f.handle("GET /v1/public/seats", f.publicSeats)
 	f.handle("GET /v1/public/passes/{code}", f.publicPass)
 	f.handle("POST /v1/billing/passes/redeem", f.billingRedeemPass)
+	f.handle("POST /v1/billing/cloud-trial", f.billingActivateCloudTrial)
 	// Internal (gateway).
 	f.handle("GET /v1/internal/route", f.internalRoute)
 	f.handle("POST /v1/internal/wake", f.internalWake)

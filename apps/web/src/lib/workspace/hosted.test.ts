@@ -13,8 +13,9 @@ vi.mock('$lib/auth.svelte', () => ({
 }));
 
 import * as apiClient from '$lib/api/client';
-import { isOutage } from '$lib/api/errors';
+import { ApiError, isOutage } from '$lib/api/errors';
 import type { Project, Question } from '$lib/api/types';
+import { parsePlanLimitHolders, pickFreezeSwapOptions } from '$lib/refusal';
 import { isPrivatePath, RETURN_PATHS, returnHref, safeReturnPath } from '$lib/signin';
 import * as api from './api';
 import {
@@ -1440,5 +1441,212 @@ describe('renderUserPromptHtml', () => {
 		expect(renderUserPromptHtml('`**not bold**` <script>alert(1)</script> **<b>safe</b>**')).toBe(
 			'<code class="user-inline-code">**not bold**</code> &lt;script&gt;alert(1)&lt;/script&gt; <strong>&lt;b&gt;safe&lt;/b&gt;</strong>'
 		);
+	});
+});
+
+describe('freeze-on-swap and host_busy (I-2581, I-2582)', () => {
+	it('parses plan_limit detail.holders cleanly and drops malformed entries', () => {
+		const err = new ApiError(
+			{
+				code: 'payment_required',
+				message: 'Your Solo plan runs 8 GB at once and repo-a is using it.',
+				detail: {
+					reason: 'plan_limit',
+					holders: [
+						{
+							id: '01900000-0000-7000-8000-00000000000a',
+							slug: 'repo-a',
+							class: 'large',
+							memory_gb: 8,
+							state: 'running',
+							can_freeze: true
+						},
+						{
+							id: '01900000-0000-7000-8000-00000000000b',
+							slug: 'own-box',
+							class: 'large',
+							memory_gb: 8,
+							state: 'running',
+							can_freeze: false,
+							freeze_reason: 'no_key'
+						},
+						{ broken: true }
+					]
+				}
+			},
+			402,
+			null
+		);
+		expect(parsePlanLimitHolders(err.detail)).toEqual([
+			{
+				id: '01900000-0000-7000-8000-00000000000a',
+				slug: 'repo-a',
+				class: 'large',
+				memory_gb: 8,
+				state: 'running',
+				resting_tier: undefined,
+				can_freeze: true,
+				freeze_reason: undefined
+			},
+			{
+				id: '01900000-0000-7000-8000-00000000000b',
+				slug: 'own-box',
+				class: 'large',
+				memory_gb: 8,
+				state: 'running',
+				resting_tier: undefined,
+				can_freeze: false,
+				freeze_reason: 'no_key'
+			}
+		]);
+
+		// Multi-victim swap: 2x small (4 GB each) on Solo (8 GB) -> opening a large (8 GB) needs both.
+		const twoSmalls = [
+			{ id: '1', slug: 's1', class: 'small', memory_gb: 4, state: 'running', can_freeze: true },
+			{ id: '2', slug: 's2', class: 'small', memory_gb: 4, state: 'running', resting_tier: 'paused', can_freeze: true }
+		];
+		expect(
+			pickFreezeSwapOptions(twoSmalls, 'big-box', { limit_gb: 8, used_gb: 8 }, 'large')
+		).toEqual([
+			{
+				key: '2,1',
+				ids: ['2', '1'],
+				slugs: ['s2', 's1'],
+				label: 'Freeze s2 & s1 & open big-box'
+			}
+		]);
+		// Target larger than entire plan (xl on Solo 8 GB): no swap fits.
+		expect(
+			pickFreezeSwapOptions(twoSmalls, 'huge', { limit_gb: 8, used_gb: 8 }, 'xl')
+		).toEqual([]);
+	});
+
+	it('WorkspaceStore offers freeze-on-swap on plan_limit and sends swap_freeze_project_ids on wake', async () => {
+		const idA = '01900000-0000-7000-8000-00000000000a';
+		const idB = '01900000-0000-7000-8000-00000000000b';
+		let bAwake = false;
+		let swapBody: Record<string, unknown> | null = null;
+
+		const currentProjects = () => [
+			makeProject({
+				id: idA,
+				name: 'Repo A',
+				slug: 'repo-a',
+				class: 'large',
+				state: 'running',
+				resting: bAwake ? { since: '2026-12-16T00:00:00Z', tier: 'frozen' } : undefined
+			}),
+			makeProject({
+				id: idB,
+				name: 'Repo B',
+				slug: 'repo-b',
+				class: 'large',
+				state: 'running',
+				resting: bAwake ? undefined : { since: '2026-12-16T00:00:00Z', tier: 'frozen' }
+			})
+		];
+
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects(currentProjects());
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method ?? 'GET';
+			if (url.endsWith('/v1/projects') && method === 'GET') {
+				return new Response(JSON.stringify(currentProjects()), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			if (url.endsWith('/v1/me/questions?state=pending')) {
+				return new Response(JSON.stringify({ questions: [] }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			if (url.endsWith(`/v1/projects/${idB}/wake`) && method === 'POST') {
+				const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+				if (Array.isArray(parsed.swap_freeze_project_ids) && parsed.swap_freeze_project_ids.includes(idA)) {
+					swapBody = parsed;
+					bAwake = true;
+					return new Response(JSON.stringify({ was_resting: true, wake_ms: 42 }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(
+					JSON.stringify({
+						error: {
+							code: 'payment_required',
+							message: 'Your Solo plan runs 8 GB at once and repo-a is using it.',
+							detail: {
+								reason: 'plan_limit',
+								projects: ['repo-a'],
+								holders: [
+									{
+										id: idA,
+										slug: 'repo-a',
+										class: 'large',
+										memory_gb: 8,
+										can_freeze: true
+									}
+								]
+							}
+						}
+					}),
+					{ status: 402, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (url.includes('/workspace/api/state') || url.includes('/workspace/api/threads')) {
+				return new Response(
+					JSON.stringify({
+						threads: [],
+						pending_approvals: [],
+						mcp_servers: [],
+						webhooks: [],
+						triggers: [],
+						trigger_runs: [],
+						snapshots: []
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response(JSON.stringify({}), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'repo-a' });
+
+		// Switching to frozen repo-b and clicking Wake hits plan_limit with repo-a as freezable holder.
+		await store.selectMachine('repo-b');
+		await expect(store.runLifecycle('repo-b', 'wake')).rejects.toBeInstanceOf(ApiError);
+		expect(store.wakeError).toMatchObject({
+			slug: 'repo-b',
+			isMemoryFull: true,
+			isHostBusy: false,
+			action: 'wake'
+		});
+		expect(store.wakeError?.holders).toEqual([
+			{
+				id: idA,
+				slug: 'repo-a',
+				class: 'large',
+				memory_gb: 8,
+				state: 'running',
+				resting_tier: undefined,
+				can_freeze: true,
+				freeze_reason: undefined
+			}
+		]);
+
+		// Clicking "Freeze repo-a & open repo-b" sends swap_freeze_project_ids and clears wakeError.
+		await store.swapFreezeAndOpen([idA], ['repo-a']);
+		expect(swapBody).toMatchObject({ swap_freeze_project_ids: [idA] });
+		expect(store.wakeError).toBeNull();
+		store.dispose();
 	});
 });

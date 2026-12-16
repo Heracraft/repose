@@ -1098,16 +1098,26 @@ func (r *Relay) send(ctx context.Context, caller Caller, req SendRequest) (SendR
 }
 
 // emit records the delivery event for a message the relay handed over
-// itself.
+// itself. Windowed agents emit with empty agentID (matching onHook and
+// say.go so api hookStates tracks them under tmux_window, I-2026);
+// Workspace peers pass "ws:"+ThreadID so guestd hashes it with WireID to an
+// opaque ^a[0-9a-f]{16}$ id (DECISIONS I-2584); windowless registry agents
+// keep their opaque WireID (to.ID).
 func (r *Relay) emit(to sample.RelayAgent, sender string) {
 	if r.cfg.Emit == nil {
 		return
 	}
 	window := to.Window
+	agentID := ""
 	if window == "" {
 		window = to.Agent
+		if to.ThreadID != "" {
+			agentID = "ws:" + to.ThreadID
+		} else {
+			agentID = to.ID
+		}
 	}
-	r.cfg.Emit(to.Agent, window, to.ID, sender)
+	r.cfg.Emit(to.Agent, window, agentID, sender)
 }
 
 // SayTyping is say telling the relay a message is going in now: its

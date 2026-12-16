@@ -135,6 +135,14 @@ type Config struct {
 	// Workspace overrides the workspace hot-swap handler (tests). Nil builds
 	// the default handler from Paths and Runner.
 	Workspace *gworkspace.Swapper
+
+	// StepClock overrides unix.ClockSettime for Ping.clock_unix_ns (tests).
+	// Nil calls the kernel directly (DECISIONS I-2353).
+	StepClock func(unixNs int64) error
+
+	// VerifyWorkspaceCaller overrides /proc+cgroup caller verification on
+	// /relay/workspace/* (tests). Nil runs the real verification.
+	VerifyWorkspaceCaller func(pid int) bool
 }
 
 // Server is the daemon.
@@ -277,7 +285,8 @@ func New(cfg Config) (*Server, error) {
 		hookPath = paths.HooksSock()
 	}
 	_, devGID := sysdep.DevIdentity()
-	s.hooks = hooks.NewServer(hookPath, devGID, s.onHook, s.sampler.WindowOfPane, log)
+	s.hooks = hooks.NewServer(hookPath, devGID, nil, s.sampler.WindowOfPane, log)
+	s.hooks.SetHookSink(s.onHook)
 	s.hooks.SetHerdrResolver(s.watcher.ResolveHerdr)
 	s.hooks.SetAgentSink(s.onAgentHook)
 	s.hooks.SetAgentLookup(s.watcher.RegistryAgent)
@@ -312,9 +321,14 @@ func New(cfg Config) (*Server, error) {
 		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
 		WorkspaceCgroupProcs:    paths.WorkspaceCgroupProcs(),
 		AllowedWorkspaceSockDir: filepath.Dir(paths.WorkspaceSocket()),
+		VerifyWorkspaceCaller:   cfg.VerifyWorkspaceCaller,
 		Emit: func(agent, window, agentID, summary string) {
+			if strings.HasPrefix(agentID, "ws:") {
+				agentID = s.watcher.WireID(agentID)
+			}
 			s.agentEventOf(agent, window, agentID, sample.KindAgentPrompted, summary)
 		}})
+	s.watcher.SetWorkspaceSource(s.relay.WorkspaceSignals)
 	s.watcher.SetSayObserver(s.relay)
 	s.hooks.SetRelay(s.relay)
 	s.hooks.SetRelayObserver(func(pid int, window, kind, summary string) {
@@ -662,31 +676,42 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // A prompt (I-690) or a resume never leaves the guest: it only marks the
 // window working. A SessionStart only marks the window's agent at its
 // prompt (I-1764).
-func (s *Server) onHook(agent, window, kind, summary string) {
-	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
+func (s *Server) onHook(agent, window, kind, summary, sessionID string) bool {
+	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart || kind == hooks.KindSessionEnd {
 		if window != "" {
-			s.watcher.RecordHook(window, kind, s.now())
-			if kind != hooks.KindSessionStart {
+			changed := s.watcher.RecordHookSession(window, kind, sessionID, s.now())
+			if kind == hooks.KindPrompt || kind == hooks.KindResume {
 				s.triggers.OnAgentEvent(window, kind, "", "", "")
 			}
+			return changed
 		}
-		return
+		return false
 	}
 	if window == "" {
 		s.AgentEvent(agent, agent, kind, summary)
-		return
+		return true
 	}
-	s.watcher.RecordHook(window, kind, s.now())
+	if !s.watcher.RecordHookSession(window, kind, sessionID, s.now()) {
+		return false
+	}
 	s.AgentEvent(agent, window, kind, summary)
+	return true
 }
 
 // onAgentHook is what the hook socket calls for an agent with no
 // terminal (DECISIONS I-1676): the agent registry records it, and a
 // completion, a needs_input or an error is relayed as before, under the
-// agent's name, now with the agent's id.
+// agent's name, now with the agent's id. Workspace-owned processes are skipped
+// because repose-workspace already reports thread state and turn transitions
+// authoritatively (DECISIONS I-2584).
 func (s *Server) onAgentHook(h hooks.AgentHook) {
-	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
-		InWindow: h.InWindow, AppCLI: h.AppCLI}, s.now())
+	if s.relay != nil && s.relay.IsWorkspaceOwnedProc(h.Proc) {
+		return
+	}
+	if !s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
+		InWindow: h.InWindow, AppCLI: h.AppCLI}, s.now()) {
+		return
+	}
 	s.relay.Observe("", h.Proc, h.Kind, h.Summary)
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:

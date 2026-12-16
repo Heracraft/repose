@@ -114,6 +114,30 @@ describe('billing mode, footer and plan line', () => {
 		expect(v.line).toBeUndefined();
 	});
 
+	it('active cardless cloud trial shows Free trial label, Solo name, end date and no trouble line', () => {
+		const v = view(
+			facts(
+				me('none'),
+				billing({
+					pass: {
+						plan: 'solo',
+						kind: 'cloud_trial',
+						seats: 1,
+						disk_gb: 50,
+						egress_gb: 25,
+						starts_at: '2026-10-14T12:00:00Z',
+						ends_at: '2026-10-28T12:00:00Z',
+						active: true
+					}
+				})
+			)
+		);
+		expect(v.mode).toBe('pass');
+		expect(v.foot).toMatchObject({ label: 'Free trial', name: 'Solo', link: false });
+		expect(v.foot?.state).toBe('Ends 28 Oct');
+		expect(v.line).toBeUndefined();
+	});
+
 	it('trial, active, over, cancelled, scheduled', () => {
 		const trial = view(
 			facts(

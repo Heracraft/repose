@@ -58,6 +58,11 @@ func (s *Service) PlansForSale() []Plan { return s.cfg.PlansForSale() }
 // (as plan_limit's did, I-633).
 const MsgPlanKind = "the Own hardware plan and the hosted plans sell different things; cancel this plan, then choose the other one when it ends"
 
+// MsgAnnualToMonthlyUpgrade refuses upgrading tiers while simultaneously
+// switching from annual to monthly billing, which would otherwise apply a
+// prorated annual credit against a single monthly cycle (DECISIONS I-2360).
+const MsgAnnualToMonthlyUpgrade = "upgrade on annual billing now, or switch your current plan to monthly at renewal"
+
 // PlanChoices lists the plan ids this deployment sells as a refusal
 // names them: "solo, plus and pro", or with the fourth product
 // configured, "solo, plus, pro and own".
@@ -72,16 +77,23 @@ func PlanChoices(plans []Plan) string {
 // The refusals the routes map to conflict, invalid and waitlisted.
 var (
 	ErrUnknownPlan = errors.New("plan must be solo, plus, pro or own")
+	// ErrInvalidInterval refuses an unknown billing interval on checkout or plan change.
+	ErrInvalidInterval = errors.New("interval must be month or year")
 	// ErrNotForSale is a plan the table has but this deployment does not
 	// sell: no Polar product id is configured for it (DECISIONS I-1364).
 	ErrNotForSale = errors.New("that plan is not for sale here")
+	// ErrIntervalNotForSale is a valid plan and interval that this deployment
+	// does not sell (for example Own hardware annual, or annual before
+	// POLAR_PRODUCT_*_ANNUAL is configured; DECISIONS I-2360).
+	ErrIntervalNotForSale = errors.New("that billing interval is not available for this plan")
 	// ErrPlanKind refuses a change between the hosted plans and the Own
 	// hardware plan: the two sell different things, so Polar would
 	// prorate between products that buy nothing alike, and a machine on
 	// a repose host would land on a plan that sells no memory
 	// (DECISIONS I-1364).
-	ErrPlanKind         = errors.New("the Own hardware plan and the hosted plans cannot be changed between")
-	ErrSubscribed       = errors.New("a subscription exists; change it with /billing/plan")
+	ErrPlanKind               = errors.New("the Own hardware plan and the hosted plans cannot be changed between")
+	ErrAnnualToMonthlyUpgrade = errors.New("cannot upgrade tier and switch from annual to monthly at once")
+	ErrSubscribed             = errors.New("a subscription exists; change it with /billing/plan")
 	ErrNoSubscription   = errors.New("the account has no subscription")
 	ErrAlreadyCancelled = errors.New("the subscription is already cancelled")
 	ErrNotCancelled     = errors.New("no cancellation is scheduled")
@@ -161,13 +173,18 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 	if sub != nil {
 		plan = sub.PlanFor(period.Start)
 	} else if pass != nil && pass.Active(now) {
-		plan = pass.PlanInfo()
+		plan = pass.EffectivePlan()
 	}
 	usage, err := LoadUsage(ctx, s.pool, u.ID, plan, period)
 	if err != nil {
 		return nil, err
 	}
 	if sub == nil && pass != nil && pass.Active(now) {
+		if pass.IsCloudTrial() {
+			if live, err := PeriodEgressLive(ctx, s.pool, u.ID, period); err == nil {
+				usage.EgressBytes = live
+			}
+		}
 		usage.OverageGB = 0
 		usage.OverageCents = 0
 	}
@@ -202,11 +219,19 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 			available = count.Total == 0 || count.Free >= p.Seats-sub.Seats
 		}
 
-		plans = append(plans, map[string]any{"id": p.ID, "name": p.Name, "price_cents": p.PriceCents, "currency": p.Currency, "trial_days": p.TrialDays,
+		annualPriceCents := int64(0)
+		if p.HasAnnual() && s.cfg.ForSaleInterval(p.ID, IntervalYear) {
+			annualPriceCents = p.AnnualPriceCents
+		}
+		plans = append(plans, map[string]any{"id": p.ID, "name": p.Name, "price_cents": p.PriceCents, "annual_price_cents": annualPriceCents, "currency": p.Currency, "trial_days": p.TrialDays,
 			"seats": p.Seats, "memory_gb": p.MemoryGB, "disk_gb": p.DiskGB, "egress_gb": p.EgressGB, "hosts": p.Hosts, "project_limit": ProjectCap, "available": available,
 			"intro_price_cents": p.IntroCents, "intro_months": p.IntroMonths, "intro_egress_gb": p.IntroEgressGB})
 	}
 	place, err := WaitlistPlace(ctx, s.pool, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	cloudTrial, err := EvaluateCloudTrial(ctx, s.pool, u, s.cfg, s.seats, now)
 	if err != nil {
 		return nil, err
 	}
@@ -215,13 +240,15 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		"usage":          usage.JSON(),
 		"plans":          plans,
 		"intro_eligible": intro,
-		"seats":          map[string]any{"total": count.Total, "held": count.Held, "free": count.Free, "waiting": count.Waiting},
+		"seats":          map[string]any{"total": count.Total, "held": count.Held, "free": count.Free, "waiting": count.Waiting, "trial_held": count.TrialHeld, "trial_total": count.TrialTotal},
 		"waitlist":       place.JSON(),
 		// The Own hardware trial (I-1814): 14 days, no card, once per
 		// account. Not a plan row: it has no product and no checkout.
 		"own_trial": OwnTrialOf(u).JSON(),
 		// Hosted trial pass (I-2111): active or most recently ended pass, or null.
 		"pass": pass.JSON(now),
+		// Cardless 7-day Cloud Solo trial eligibility & caps (I-2361).
+		"cloud_trial": cloudTrial.JSON(),
 	}
 	return out, nil
 }
@@ -242,8 +269,11 @@ func SubJSON(sub *Sub) any {
 	if sub.Intro && sub.IntroUntil != nil {
 		introUntil = sub.IntroUntil
 	}
-	return map[string]any{"id": sub.ID, "plan": sub.Plan, "status": sub.Status, "seats": sub.Seats, "period_start": sub.PeriodStart, "period_end": sub.PeriodEnd,
-		"next_billed_at": sub.NextBilledAt, "trial_end": sub.TrialEnd, "cancel_at": sub.CancelAt, "scheduled_plan": sub.ScheduledPlan,
+	return map[string]any{"id": sub.ID, "plan": sub.Plan, "status": sub.Status, "seats": sub.Seats,
+		"price_cents": sub.CurrentPriceCents(), "billing_interval": sub.Interval(),
+		"period_start": sub.PeriodStart, "period_end": sub.PeriodEnd,
+		"next_billed_at": sub.NextBilledAt, "trial_end": sub.TrialEnd, "cancel_at": sub.CancelAt,
+		"scheduled_plan": sub.ScheduledPlan, "scheduled_interval": sub.ScheduledInterval,
 		"next_charge_cents": next, "intro_until": introUntil}
 }
 
@@ -278,10 +308,21 @@ func (s *Service) IntroLeft(ctx context.Context) (left int, ok bool, err error) 
 	return max(0, plan.IntroLimit-taken), true, nil
 }
 
-// Checkout is POST /billing/checkout: the seat first, then the Polar
-// checkout the dashboard sends the browser to. customerIP is the
-// browser's address, for the tax country.
+// Checkout is POST /billing/checkout for a monthly plan.
 func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerIP string) (checkoutURL string, err error) {
+	return s.CheckoutInterval(ctx, u, planID, IntervalMonth, customerIP)
+}
+
+// CheckoutInterval is POST /billing/checkout: the seat first, then the Polar
+// checkout for planID and interval ("month" or "year"; empty defaults to
+// "month"). customerIP is the browser's address, for the tax country.
+func (s *Service) CheckoutInterval(ctx context.Context, u *store.User, planID, interval, customerIP string) (checkoutURL string, err error) {
+	if interval == "" {
+		interval = IntervalMonth
+	}
+	if !ValidInterval(interval) {
+		return "", ErrInvalidInterval
+	}
 	plan, ok := PlanByID(planID)
 	if !ok {
 		return "", ErrUnknownPlan
@@ -291,6 +332,9 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	}
 	if !s.cfg.ForSale(plan.ID) {
 		return "", ErrNotForSale
+	}
+	if !s.cfg.ForSaleInterval(plan.ID, interval) {
+		return "", ErrIntervalNotForSale
 	}
 	// Before Reserve: an exempt account has no plan to choose, so a
 	// checkout must not put it on the waitlist and hold a seat that
@@ -333,7 +377,7 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 		return "", errors.New("the account has no email address; Polar needs one for the customer")
 	}
 	discount := ""
-	if plan.HasIntro() {
+	if plan.HasIntro() && interval == IntervalMonth {
 		ok, err := s.introEligible(ctx, u)
 		if err != nil {
 			return "", err
@@ -348,7 +392,7 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	if err != nil {
 		return "", err
 	}
-	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProduct(plan.ID), UserID: u.ID, Email: *u.Email, DiscountID: discount,
+	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProductFor(plan.ID, interval), UserID: u.ID, Email: *u.Email, DiscountID: discount,
 		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: noTrial, TrialDays: trialDays})
 	if err != nil {
 		return "", fmt.Errorf("create the checkout: %w: %w", ErrPaymentsDown, err)
@@ -356,21 +400,32 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	if co.URL == "" {
 		return "", fmt.Errorf("create the checkout: %w: Polar answered no url", ErrPaymentsDown)
 	}
-	s.log.Info("checkout created", "event", "billing_checkout", "user_id", u.ID.String(), "plan", plan.ID, "intro", discount != "")
+	s.log.Info("checkout created", "event", "billing_checkout", "user_id", u.ID.String(), "plan", plan.ID, "interval", interval, "intro", discount != "")
 	return co.URL, nil
 }
 
 // PlanChange is POST /billing/plan's answer.
 type PlanChange struct {
-	Plan          string
-	ScheduledPlan *string
-	EffectiveAt   time.Time
+	Plan              string
+	BillingInterval   string
+	ScheduledPlan     *string
+	ScheduledInterval *string
+	EffectiveAt       time.Time
 }
 
-// ChangePlan moves the account between plans: an upgrade at once
-// (the difference charged by Polar now), a downgrade at period_end after checking the
-// account fits (PRICING.md "Cancelling and changing plans").
+// ChangePlan moves the account between plans keeping its current billing interval.
 func (s *Service) ChangePlan(ctx context.Context, u *store.User, planID string) (PlanChange, error) {
+	return s.ChangePlanInterval(ctx, u, planID, "")
+}
+
+// ChangePlanInterval moves the account between plans and/or billing intervals
+// (DECISIONS I-2360): tier upgrades and monthly-to-annual switches on the same
+// tier take effect at once (prorated by Polar); tier downgrades and
+// annual-to-monthly switches take effect at period_end after checking fit.
+func (s *Service) ChangePlanInterval(ctx context.Context, u *store.User, planID, interval string) (PlanChange, error) {
+	if interval != "" && !ValidInterval(interval) {
+		return PlanChange{}, ErrInvalidInterval
+	}
 	target, ok := PlanByID(planID)
 	if !ok {
 		return PlanChange{}, ErrUnknownPlan
@@ -389,67 +444,104 @@ func (s *Service) ChangePlan(ctx context.Context, u *store.User, planID string) 
 		return PlanChange{}, ErrNoSubscription
 	}
 	current := sub.PlanOrSolo()
+	curInterval := sub.Interval()
+	if interval == "" {
+		interval = curInterval
+	}
 	if !SameKind(current, target) {
 		return PlanChange{}, ErrPlanKind
 	}
-	if current.ID == target.ID && (sub.ScheduledPlan == nil || *sub.ScheduledPlan == target.ID) {
-		return PlanChange{}, ErrSamePlan
+	if !s.cfg.ForSaleInterval(target.ID, interval) {
+		return PlanChange{}, ErrIntervalNotForSale
+	}
+	hasScheduled := sub.ScheduledPlan != nil || sub.ScheduledInterval != nil
+	if current.ID == target.ID && curInterval == interval {
+		if !hasScheduled {
+			return PlanChange{}, ErrSamePlan
+		}
+		// Undo a scheduled change: Polar drops the pending update.
+		if _, err := s.polar.ClearPendingUpdate(ctx, sub.ID); err != nil {
+			return PlanChange{}, fmt.Errorf("undo the scheduled downgrade: %w", err)
+		}
+		if _, err := s.pool.Exec(ctx, "update subscriptions set scheduled_plan = null, scheduled_interval = null where id = $1", sub.ID); err != nil {
+			return PlanChange{}, err
+		}
+		return PlanChange{Plan: current.ID, BillingInterval: curInterval, EffectiveAt: s.Now().UTC()}, nil
 	}
 	now := s.Now().UTC()
-	if target.Seats > current.Seats {
-		if count, err := s.seats.Count(ctx); err != nil {
-			return PlanChange{}, err
-		} else if count.Total > 0 && count.Free < target.Seats-current.Seats {
-			return PlanChange{}, ErrNoSeat
+	if curInterval == IntervalYear && interval == IntervalMonth && target.Seats > current.Seats {
+		return PlanChange{}, ErrAnnualToMonthlyUpgrade
+	}
+	immediate := target.Seats > current.Seats || (target.Seats == current.Seats && curInterval == IntervalMonth && interval == IntervalYear)
+	if immediate {
+		if target.Seats > current.Seats {
+			if count, err := s.seats.Count(ctx); err != nil {
+				return PlanChange{}, err
+			} else if count.Total > 0 && count.Free < target.Seats-current.Seats {
+				return PlanChange{}, ErrNoSeat
+			}
 		}
-		// Leaving Solo ends its introductory offer.
-		if _, err := s.polar.ChangeProduct(ctx, sub.ID, s.cfg.PlanProduct(target.ID), ProrateInvoice, sub.Intro || current.HasIntro()); err != nil {
+		// Any immediate product change (tier upgrade or annual switch) ends any
+		// grandfathered introductory discount at Polar as well as in the row.
+		dropDiscount := sub.Intro || (target.ID != current.ID && current.HasIntro())
+		updated, err := s.polar.ChangeProduct(ctx, sub.ID, s.cfg.PlanProductFor(target.ID, interval), ProrateInvoice, dropDiscount)
+		if err != nil {
 			return PlanChange{}, fmt.Errorf("upgrade the subscription: %w", err)
+		}
+		newPrice := target.PriceForInterval(interval)
+		var newPS, newPE *time.Time
+		if updated != nil {
+			if updated.Amount > 0 {
+				newPrice = updated.Amount
+			}
+			newPS = polarTime(updated.CurrentPeriodStart)
+			newPE = polarTime(updated.CurrentPeriodEnd)
 		}
 		// The webhook writes the same; writing it here too means the
 		// answer and the next /me agree without waiting for it.
 		err = db.InTx(ctx, s.pool, func(tx db.Tx) error {
-			if _, err := tx.Exec(ctx, "update subscriptions set plan = $2, seats = $3, scheduled_plan = null, intro = false, intro_until = null where id = $1", sub.ID, target.ID, target.Seats); err != nil {
+			if _, err := tx.Exec(ctx, `update subscriptions
+				set plan = $2, seats = $3, billing_interval = $4, price_cents = $5,
+				    period_start = coalesce($6, period_start),
+				    period_end = coalesce($7, period_end),
+				    next_billed_at = case when cancel_at is null then coalesce($7, next_billed_at) else next_billed_at end,
+				    scheduled_plan = null, scheduled_interval = null, intro = false, intro_until = null
+				where id = $1`, sub.ID, target.ID, target.Seats, interval, newPrice, newPS, newPE); err != nil {
 				return err
 			}
-			_, err := events.InsertAccount(ctx, tx, u.ID, now, KindPlanChanged, PlanChangedPayload{FromPlan: current.ID, ToPlan: target.ID, EffectiveAt: now})
-			return err
+			if current.ID != target.ID {
+				_, err := events.InsertAccount(ctx, tx, u.ID, now, KindPlanChanged, PlanChangedPayload{FromPlan: current.ID, ToPlan: target.ID, EffectiveAt: now})
+				return err
+			}
+			return nil
 		})
 		if err != nil {
 			return PlanChange{}, err
 		}
-		return PlanChange{Plan: target.ID, EffectiveAt: now}, nil
+		return PlanChange{Plan: target.ID, BillingInterval: interval, EffectiveAt: now}, nil
 	}
-	if current.ID == target.ID {
-		// Undo a scheduled downgrade: Polar drops the pending update.
-		if _, err := s.polar.ClearPendingUpdate(ctx, sub.ID); err != nil {
-			return PlanChange{}, fmt.Errorf("undo the scheduled downgrade: %w", err)
-		}
-		if _, err := s.pool.Exec(ctx, "update subscriptions set scheduled_plan = null where id = $1", sub.ID); err != nil {
+	// A downgrade or annual-to-monthly switch: the account has to fit the target plan now.
+	if target.Seats < current.Seats {
+		usage, err := LoadUsage(ctx, s.pool, u.ID, target, sub.Period(now))
+		if err != nil {
 			return PlanChange{}, err
 		}
-		return PlanChange{Plan: current.ID, EffectiveAt: now}, nil
+		if usage.RunningGB > target.MemoryGB || usage.DiskOver() {
+			return PlanChange{}, &OverPlanError{RunningGB: usage.RunningGB, DiskHeldBytes: usage.DiskHeldBytes, Plan: target}
+		}
 	}
-	// A downgrade: the account has to fit the smaller plan now.
-	usage, err := LoadUsage(ctx, s.pool, u.ID, target, sub.Period(now))
-	if err != nil {
-		return PlanChange{}, err
-	}
-	if usage.RunningGB > target.MemoryGB || usage.DiskOver() {
-		return PlanChange{}, &OverPlanError{RunningGB: usage.RunningGB, DiskHeldBytes: usage.DiskHeldBytes, Plan: target}
-	}
-	if _, err := s.polar.ChangeProduct(ctx, sub.ID, s.cfg.PlanProduct(target.ID), ProrateNextPeriod, false); err != nil {
+	if _, err := s.polar.ChangeProduct(ctx, sub.ID, s.cfg.PlanProductFor(target.ID, interval), ProrateNextPeriod, false); err != nil {
 		return PlanChange{}, fmt.Errorf("schedule the downgrade: %w", err)
 	}
-	if _, err := s.pool.Exec(ctx, "update subscriptions set scheduled_plan = $2 where id = $1", sub.ID, target.ID); err != nil {
+	if _, err := s.pool.Exec(ctx, "update subscriptions set scheduled_plan = $2, scheduled_interval = $3 where id = $1", sub.ID, target.ID, interval); err != nil {
 		return PlanChange{}, err
 	}
 	effective := now
 	if sub.PeriodEnd != nil {
 		effective = sub.PeriodEnd.UTC()
 	}
-	sp := target.ID
-	return PlanChange{Plan: current.ID, ScheduledPlan: &sp, EffectiveAt: effective}, nil
+	sp, si := target.ID, interval
+	return PlanChange{Plan: current.ID, BillingInterval: curInterval, ScheduledPlan: &sp, ScheduledInterval: &si, EffectiveAt: effective}, nil
 }
 
 // Cancel is POST /billing/cancel: the subscription ends at period_end
@@ -610,6 +702,14 @@ func (s *Service) CloseAccount(ctx context.Context, userID uuid.UUID) error {
 			return fmt.Errorf("send the pending overage before cancelling: %w", err)
 		}
 		owed = c != nil && c.Cents > 0
+	}
+	// On an annual subscription, metered overage events from earlier months of
+	// the same billing cycle are billed on the annual order at period_end, so
+	// revoking immediately would forfeit them (DECISIONS I-2360).
+	if !owed && sub.Interval() == IntervalYear && sub.PeriodStart != nil {
+		if err := s.pool.QueryRow(ctx, "select exists (select 1 from overage_charges where subscription_id = $1 and period_start >= $2 and cents > 0)", sub.ID, sub.PeriodStart.UTC()).Scan(&owed); err != nil {
+			return fmt.Errorf("check annual overage charges before cancelling: %w", err)
+		}
 	}
 	if owed {
 		ps, err := s.polar.SetCancelAtPeriodEnd(ctx, sub.ID, true)

@@ -79,9 +79,16 @@ type User struct {
 	// has not started. OwnTrialClosedAt is when its end was acted on.
 	OwnTrialEndsAt   *time.Time `db:"own_trial_ends_at"`
 	OwnTrialClosedAt *time.Time `db:"own_trial_closed_at"`
+	// Immutable GitHub account metadata from Logto for cardless Cloud Solo
+	// trial eligibility (0087, DECISIONS I-2361).
+	GithubUserID         *int64     `db:"github_user_id"`
+	GithubCreatedAt      *time.Time `db:"github_created_at"`
+	GithubPublicRepos    *int       `db:"github_public_repos"`
+	GithubPublicActivity *int       `db:"github_public_activity"`
+	GithubCheckedAt      *time.Time `db:"github_checked_at"`
 }
 
-const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, github_mode, github_automatic, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at`
+const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, github_mode, github_automatic, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at, github_user_id, github_created_at, github_public_repos, github_public_activity, github_checked_at`
 
 // Project is a projects row.
 type Project struct {
@@ -169,6 +176,9 @@ type Project struct {
 	// first start, owner/repo as GitHub spells it (0076, DECISIONS
 	// I-1968); nil for a machine whose checkout comes from a laptop.
 	CloneRepository *string `db:"clone_repository"`
+	// WorkspaceActiveAt is when Workspace last interacted with this project
+	// (0087, DECISIONS I-2362), used by the unattended trial CPU guard.
+	WorkspaceActiveAt *time.Time `db:"workspace_active_at"`
 }
 
 // VMSize is projects.vm_size (DECISIONS I-1680).
@@ -194,7 +204,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay, clone_repository`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay, clone_repository, workspace_active_at`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,

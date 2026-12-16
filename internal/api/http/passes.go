@@ -1,11 +1,13 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
 	"strconv"
 
+	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/obs"
@@ -109,5 +111,95 @@ func (s *Server) billingRedeemPass(w http.ResponseWriter, r *http.Request) error
 	}
 	obs.Logger(r.Context(), s.d.Log).Info("hosted pass redeemed", "event", "pass_redeem", "user_id", u.ID.String(), "plan", up.Plan, "seats", up.Seats)
 	writeJSON(w, http.StatusOK, map[string]any{"pass": up.JSON(now)})
+	return nil
+}
+
+func (s *Server) trialSeats() waitlist.Seats {
+	if s.d.Seats != nil {
+		return s.d.Seats
+	}
+	if s.d.Billing != nil {
+		return s.d.Billing.Seats()
+	}
+	return nil
+}
+
+// refreshGitHubForTrial lazily backfills GitHub eligibility metadata for
+// pre-migration users (once) or rate-limited re-checks when force is true or
+// when an account with no plan still lacks verified GitHub eligibility (so a
+// user who later links GitHub or creates their first public repo unblocks
+// after GitHubRefreshCooldown without staying permanently stranded).
+func (s *Server) refreshGitHubForTrial(ctx context.Context, u *store.User, force bool) *store.User {
+	if s.d.Users == nil || u == nil {
+		return u
+	}
+	if !force && u.BillingStatus == "none" {
+		minAct := 1
+		if s.d.Gate != nil {
+			minAct = s.d.Gate.Config().CloudTrialPolicy().MinPublicActivity
+		}
+		if u.GithubUserID == nil || u.GithubCreatedAt == nil ||
+			(minAct > 0 && (u.GithubPublicActivity == nil || *u.GithubPublicActivity < minAct)) {
+			force = true
+		}
+	}
+	if u.GithubCheckedAt != nil && !force {
+		return u
+	}
+	fresh, err := s.d.Users.RefreshGitHub(ctx, u, force, s.now())
+	if err != nil {
+		return u
+	}
+	return fresh
+}
+
+// billingActivateCloudTrial is POST /v1/billing/cloud-trial: activates the
+// signed-in account's one-time 7-day cardless Cloud Solo trial when eligible
+// by immutable GitHub numeric ID, account age, and public activity
+// (DECISIONS I-2361, I-2362).
+func (s *Server) billingActivateCloudTrial(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	u := s.refreshGitHubForTrial(ctx, userFrom(ctx), true)
+	now := s.now()
+	up, st, err := billing.ActivateCloudTrial(ctx, s.d.Pool, s.trialSeats(), s.d.Gate.Config(), u, now)
+	switch {
+	case errors.Is(err, billing.ErrCloudTrialDisabled):
+		return withDetail(errf("conflict", "Cardless cloud trials are disabled."), map[string]any{"reason": billing.CloudTrialReasonDisabled})
+	case errors.Is(err, billing.ErrSubscribed):
+		return withDetail(errf("conflict", "Your account has a plan."), map[string]any{"reason": billing.CloudTrialReasonSubscribed})
+	case errors.Is(err, billing.ErrPassActive):
+		return withDetail(errf("conflict", "Your account has an active trial or pass."), map[string]any{"reason": billing.CloudTrialReasonPassActive})
+	case errors.Is(err, billing.ErrExempt):
+		return withDetail(errf("conflict", "This account is billing-exempt."), map[string]any{"reason": billing.CloudTrialReasonExempt})
+	case errors.Is(err, billing.ErrCloudTrialAlreadyUsed):
+		return withDetail(errf("conflict", "This GitHub account already used a free cloud trial."), map[string]any{"reason": billing.CloudTrialReasonAlreadyUsed})
+	case errors.Is(err, billing.ErrCloudTrialHadSubscription):
+		return withDetail(errf("conflict", "Accounts with a previous plan are not eligible for a cardless cloud trial."), map[string]any{"reason": billing.CloudTrialReasonHadSubscription})
+	case errors.Is(err, billing.ErrCloudTrialHadPass):
+		return withDetail(errf("conflict", "Accounts with a previous hosted pass are not eligible for a cardless cloud trial."), map[string]any{"reason": billing.CloudTrialReasonHadPass})
+	case errors.Is(err, billing.ErrPassClosedAccount):
+		return withDetail(errf("forbidden", "This account is closed."), map[string]any{"reason": billing.CloudTrialReasonClosedAccount})
+	case errors.Is(err, billing.ErrPassSuspended):
+		ref := s.d.Gate.Suspended()
+		return withDetail(errf("payment_required", "%s", ref.Message), ref.Detail)
+	case errors.Is(err, billing.ErrCloudTrialNoGitHub):
+		return withDetail(errf("forbidden", "Sign in with GitHub to start a cardless cloud trial, or choose a plan with a card."), map[string]any{"reason": billing.CloudTrialReasonNoGitHub})
+	case errors.Is(err, billing.ErrCloudTrialGitHubUnverified):
+		return withDetail(errf("forbidden", "GitHub account eligibility could not be verified. Choose a plan with a card or use your own hardware."), map[string]any{"reason": billing.CloudTrialReasonGitHubUnverified})
+	case errors.Is(err, billing.ErrCloudTrialGitHubTooNew):
+		return withDetail(errf("forbidden", "Your GitHub account is too new for a cardless cloud trial. Choose a plan with a card (7 days free) or use your own hardware."), map[string]any{"reason": billing.CloudTrialReasonGitHubTooNew})
+	case errors.Is(err, billing.ErrCloudTrialGitHubNoActivity):
+		return withDetail(errf("forbidden", "Cardless cloud trials need public GitHub activity. Choose a plan with a card (7 days free) or use your own hardware."), map[string]any{"reason": billing.CloudTrialReasonGitHubNoActivity})
+	case errors.Is(err, billing.ErrCloudTrialSeatsFull):
+		return withDetail(errf("capacity", "Free cloud trial spots are full right now. Start immediately with a card at %s, or join the waitlist.", s.d.Gate.Config().BillingURL()),
+			map[string]any{"reason": billing.CloudTrialReasonTrialSeatsFull, "card_available": st.CardAvailable})
+	case errors.Is(err, billing.ErrCloudTrialFleetFull):
+		return withDetail(errf("capacity", "repose is full; no seats are free. Join the waitlist at %s.", s.d.Gate.Config().BillingURL()),
+			map[string]any{"reason": billing.CloudTrialReasonFleetFull, "card_available": false})
+	case err != nil:
+		return err
+	}
+	obs.Logger(ctx, s.d.Log).Info("cardless cloud trial activated", "event", "cloud_trial_activate", "user_id", u.ID.String(), "plan", up.Plan, "seats", up.Seats)
+	writeJSON(w, http.StatusOK, map[string]any{"pass": up.JSON(now), "cloud_trial": st.JSON()})
 	return nil
 }

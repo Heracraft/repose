@@ -20,6 +20,7 @@ import {
 	runHostedLifecycle,
 	waitForOp
 } from './hosted';
+import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import type {
 	AgentKind,
@@ -404,7 +405,33 @@ async function hostedGuestRequest<T>(
 	return (await res.json()) as T;
 }
 
+function normalizeTransportError(err: unknown): never {
+	if (err instanceof WorkspaceApiError) throw err;
+	if (
+		err &&
+		typeof err === 'object' &&
+		'status' in err &&
+		typeof (err as { status: unknown }).status === 'number'
+	) {
+		const e = err as { status: number; message?: string; code?: string };
+		throw new WorkspaceApiError(e.status, e.message || 'Request failed', e.code);
+	}
+	throw err;
+}
+
+async function runHostApi<T>(fn: () => Promise<T>): Promise<T> {
+	try {
+		return await fn();
+	} catch (err) {
+		normalizeTransportError(err);
+	}
+}
+
 async function machineRequest<T>(machine: string, path: string, init?: RequestInit): Promise<T> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.machineRequest) {
+		return runHostApi(() => hostApi.machineRequest!<T>(machine, path, init));
+	}
 	if (workspaceMode.isHosted) {
 		return hostedGuestRequest<T>(machine, path, init);
 	}
@@ -752,6 +779,8 @@ export async function downloadHostedAttachment(
 // ---------- Health & Fleet ----------
 
 export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getHealth) return runHostApi(() => hostApi.getHealth!(signal));
 	if (workspaceMode.isHosted) {
 		return {
 			ok: true,
@@ -767,6 +796,8 @@ export async function getFleet(
 	signal?: AbortSignal,
 	opts?: { passive?: boolean }
 ): Promise<FleetResponse> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getFleet) return runHostApi(() => hostApi.getFleet!(signal, opts));
 	if (workspaceMode.isHosted) {
 		return fetchHostedFleet(opts);
 	}
@@ -777,6 +808,8 @@ export async function getFleet(
 export async function refreshWorkspace(
 	signal?: AbortSignal
 ): Promise<{ ok: boolean; machines?: Machine[]; threads?: ThreadSummary[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.refreshWorkspace) return runHostApi(() => hostApi.refreshWorkspace!(signal));
 	if (workspaceMode.isHosted) {
 		const fleet = await fetchHostedFleet();
 		return { ok: true, machines: fleet.machines };
@@ -796,6 +829,8 @@ export async function refreshWorkspace(
 }
 
 export async function createMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.createMachine) return runHostApi(() => hostApi.createMachine!(body));
 	if (workspaceMode.isHosted) {
 		return createHostedMachine(body);
 	}
@@ -810,13 +845,23 @@ export async function createMachine(body: CreateMachineRequest): Promise<{ machi
 export async function runLifecycle(
 	machine: string,
 	action: LifecycleAction,
-	keepAwake?: boolean
+	keepAwake?: boolean,
+	opts?: { swapFreezeProjectIds?: string[] }
 ): Promise<{ machine: Machine }> {
-	if (workspaceMode.isHosted) {
-		return runHostedLifecycle(machine, action, keepAwake);
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.runLifecycle) {
+		return runHostApi(() => hostApi.runLifecycle!(machine, action, keepAwake));
 	}
-	const body: { action: LifecycleAction; keep_awake?: boolean } = { action };
+	if (workspaceMode.isHosted) {
+		return runHostedLifecycle(machine, action, keepAwake, opts);
+	}
+	const body: {
+		action: LifecycleAction;
+		keep_awake?: boolean;
+		swap_freeze_project_ids?: string[];
+	} = { action };
 	if (keepAwake !== undefined) body.keep_awake = keepAwake;
+	if (opts?.swapFreezeProjectIds?.length) body.swap_freeze_project_ids = opts.swapFreezeProjectIds;
 	return localRequest<{ machine: Machine }>(`/machines/${enc(machine)}/lifecycle`, {
 		method: 'POST',
 		body: JSON.stringify(body)
@@ -824,6 +869,8 @@ export async function runLifecycle(
 }
 
 export async function restartMachine(machine: string): Promise<{ machine: Machine }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.restartMachine) return runHostApi(() => hostApi.restartMachine!(machine));
 	if (workspaceMode.isHosted) {
 		return restartHostedMachine(machine);
 	}
@@ -837,14 +884,20 @@ export async function listThreads(
 	params?: { machine?: string; status?: string },
 	signal?: AbortSignal
 ): Promise<{ threads: ThreadSummary[]; queried_machines?: string[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.listThreads) return runHostApi(() => hostApi.listThreads!(params, signal));
 	if (workspaceMode.isHosted) {
 		if (params?.machine) {
-			const res = await hostedGuestRequest<{ threads: ThreadSummary[] }>(
+			const res = await hostedGuestRequest<{ threads?: ThreadSummary[] }>(
 				params.machine,
 				withQuery('/threads', params),
 				{ signal }
 			);
-			return { threads: coerceArray(res.threads), queried_machines: [params.machine] };
+			const authoritative = Array.isArray(res?.threads);
+			return {
+				threads: coerceArray(res?.threads),
+				queried_machines: authoritative ? [params.machine] : []
+			};
 		}
 		// Aggregate threads from running non-resting projects without waking sleeping ones.
 		const projects = workspaceMode
@@ -856,29 +909,48 @@ export async function listThreads(
 		}
 		const settled = await Promise.allSettled(
 			projects.map(async (p) => {
-				const value = await hostedGuestRequest<{ threads: ThreadSummary[] }>(
+				const value = await hostedGuestRequest<{ threads?: ThreadSummary[] }>(
 					p.slug,
 					withQuery('/threads', { ...params, machine: p.slug }),
 					{ signal }
 				);
-				return { slug: p.slug, threads: coerceArray(value.threads) };
+				return {
+					slug: p.slug,
+					authoritative: Array.isArray(value?.threads),
+					threads: coerceArray(value?.threads)
+				};
 			})
 		);
 		const threads: ThreadSummary[] = [];
 		const queried: string[] = [];
 		for (const item of settled) {
 			if (item.status === 'fulfilled') {
-				queried.push(item.value.slug);
+				if (item.value.authoritative) {
+					queried.push(item.value.slug);
+				}
 				threads.push(...item.value.threads);
 			}
 		}
 		return { threads, queried_machines: queried };
 	}
 
-	const res = await localRequest<{ threads: ThreadSummary[] }>(withQuery('/threads', params), {
-		signal
-	});
-	return { threads: coerceArray(res.threads) };
+	const res = await localRequest<{ threads?: ThreadSummary[]; queried_machines?: string[] }>(
+		withQuery('/threads', params),
+		{ signal }
+	);
+	const authoritative = Array.isArray(res?.threads);
+	return {
+		threads: coerceArray(res?.threads),
+		queried_machines: Array.isArray(res?.queried_machines)
+			? res.queried_machines
+			: params?.machine
+				? authoritative
+					? [params.machine]
+					: []
+				: authoritative
+					? undefined
+					: []
+	};
 }
 
 export async function createThread(
@@ -889,6 +961,11 @@ export async function createThread(
 		...body,
 		attachments: toWireAttachments(body.attachments)
 	};
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.createThread) {
+		const res = await runHostApi(() => hostApi.createThread!(machine, wireBody));
+		return { thread: normalizeThreadDetail(res.thread) };
+	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
 		`/machines/${enc(machine)}/threads`,
@@ -905,6 +982,11 @@ export async function getThread(
 	threadId: string,
 	signal?: AbortSignal
 ): Promise<{ thread: ThreadDetail }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getThread) {
+		const res = await runHostApi(() => hostApi.getThread!(machine, threadId, signal));
+		return { thread: normalizeThreadDetail(res.thread) };
+	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
 		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
@@ -1079,6 +1161,10 @@ export async function getCommands(
 	worktree?: string,
 	agent?: AgentKind
 ): Promise<{ commands: SlashCommandOption[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getCommands) {
+		return runHostApi(() => hostApi.getCommands!(machine, worktree, agent));
+	}
 	const res = await machineRequest<{ commands?: SlashCommandOption[] }>(
 		machine,
 		withQuery(`/machines/${enc(machine)}/commands`, { worktree, agent })
@@ -1156,6 +1242,11 @@ export async function getAgents(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<{ agents: AgentOption[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getAgents) {
+		const res = await runHostApi(() => hostApi.getAgents!(machine, signal));
+		return { agents: coerceArray(res.agents).map(normalizeAgentOption) };
+	}
 	const res = await machineRequest<{ agents: AgentOption[] }>(
 		machine,
 		`/machines/${enc(machine)}/agents`,
@@ -1168,11 +1259,14 @@ export async function getAgentRelay(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<AgentRelayResponse> {
-	const res = await machineRequest<AgentRelayResponse>(
-		machine,
-		`/machines/${enc(machine)}/agents/relay`,
-		{ signal }
-	);
+	const hostApi = workspaceHost.transport?.api;
+	const res = hostApi?.getAgentRelay
+		? await runHostApi(() => hostApi.getAgentRelay!(machine, signal))
+		: await machineRequest<AgentRelayResponse>(
+				machine,
+				`/machines/${enc(machine)}/agents/relay`,
+				{ signal }
+			);
 	const rawMessages = coerceArray(res.messages);
 	const seenIds = new Set<string>();
 	const dedupedMessages = rawMessages.filter((m) => {
@@ -1210,6 +1304,11 @@ export async function searchFiles(
 	params?: { worktree?: string; q?: string },
 	signal?: AbortSignal
 ): Promise<{ files: string[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.searchFiles) {
+		const res = await runHostApi(() => hostApi.searchFiles!(machine, params, signal));
+		return { files: coerceArray(res.files) };
+	}
 	const res = await machineRequest<{ files: string[] }>(
 		machine,
 		withQuery(`/machines/${enc(machine)}/files`, params),
@@ -1272,6 +1371,10 @@ export async function fetchFsRawBlob(
 	path: string,
 	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
 ): Promise<{ blob: Blob; contentType: string; etag?: string }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.fetchFsRawBlob) {
+		return runHostApi(() => hostApi.fetchFsRawBlob!(machine, path, opts));
+	}
 	const relPath = withQuery(`/machines/${enc(machine)}/fs/raw`, {
 		path,
 		worktree: opts?.worktree,
@@ -1383,11 +1486,14 @@ export async function listThreadCheckpoints(
 	threadId: string,
 	signal?: AbortSignal
 ): Promise<ThreadCheckpointsResponse> {
-	const res = await machineRequest<ThreadCheckpointsResponse>(
-		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/checkpoints`,
-		{ signal }
-	);
+	const hostApi = workspaceHost.transport?.api;
+	const res = hostApi?.listThreadCheckpoints
+		? await runHostApi(() => hostApi.listThreadCheckpoints!(machine, threadId, signal))
+		: await machineRequest<ThreadCheckpointsResponse>(
+				machine,
+				`/machines/${enc(machine)}/threads/${enc(threadId)}/checkpoints`,
+				{ signal }
+			);
 	return {
 		...res,
 		checkpoints: coerceArray(res.checkpoints).map((cp) => ({
@@ -1569,6 +1675,11 @@ export async function getBrowserTabs(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<BrowserTabsResponse> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getBrowserTabs) {
+		const res = await runHostApi(() => hostApi.getBrowserTabs!(machine, signal));
+		return { ...res, tabs: coerceArray(res.tabs) };
+	}
 	if (workspaceMode.isHosted) {
 		try {
 			await mintHostedBrowserViewUrl(machine);
@@ -1616,6 +1727,11 @@ export async function getTerminals(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<{ windows: TerminalWindow[] }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getTerminals) {
+		const res = await runHostApi(() => hostApi.getTerminals!(machine, signal));
+		return { windows: coerceArray(res.windows) };
+	}
 	const res = await machineRequest<{ windows: TerminalWindow[] }>(
 		machine,
 		`/machines/${enc(machine)}/terminals`,
@@ -1652,6 +1768,10 @@ export async function getGovernance(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<MachineGovernance> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getGovernance) {
+		return normalizeGovernance(await runHostApi(() => hostApi.getGovernance!(machine, signal)));
+	}
 	if (workspaceMode.isHosted) {
 		const project = workspaceMode.projectForSlug(machine);
 		const guestPromise =
@@ -1697,6 +1817,14 @@ export async function decideApproval(
 	approvalId: string,
 	body: ApprovalDecisionRequest
 ): Promise<ApprovalDecisionResponse> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.decideApproval) {
+		const res = await runHostApi(() => hostApi.decideApproval!(machine, approvalId, body));
+		return {
+			...res,
+			grant: res.grant ? normalizeConnectorGrant(res.grant) : undefined
+		};
+	}
 	if (workspaceMode.isHosted && body.kind !== 'questionnaire') {
 		const question = getControlPlaneQuestion(approvalId);
 		if (question) {
@@ -1783,11 +1911,10 @@ export async function getMachineMCPs(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<MCPListResponse> {
-	const res = await machineRequest<MCPListResponse>(
-		machine,
-		`/machines/${enc(machine)}/mcps`,
-		{ signal }
-	);
+	const hostApi = workspaceHost.transport?.api;
+	const res = hostApi?.getMachineMCPs
+		? await runHostApi(() => hostApi.getMachineMCPs!(machine, signal))
+		: await machineRequest<MCPListResponse>(machine, `/machines/${enc(machine)}/mcps`, { signal });
 	return {
 		...res,
 		agents: coerceArray(res.agents),
@@ -1930,6 +2057,10 @@ export function getPreferences(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<MachinePreferences> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getPreferences) {
+		return runHostApi(() => hostApi.getPreferences!(machine, signal));
+	}
 	return machineRequest<MachinePreferences>(machine, `/machines/${enc(machine)}/preferences`, {
 		signal
 	});
@@ -1949,6 +2080,10 @@ export async function getWorkspaceState<TState = unknown>(opts?: {
 	ifNoneMatch?: string;
 	passive?: boolean;
 }): Promise<import('$lib/api/types').GetWorkspaceStateResult<TState> | null> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.getWorkspaceState) {
+		return runHostApi(() => hostApi.getWorkspaceState!<TState>(opts));
+	}
 	if (!workspaceMode.isHosted) return null;
 	return apiClient.getWorkspaceState<TState>(opts);
 }
@@ -1958,6 +2093,10 @@ export async function putWorkspaceState<TState = unknown>(
 	state: TState,
 	opts?: { keepalive?: boolean; passive?: boolean }
 ): Promise<import('$lib/api/types').PutWorkspaceStateResult<TState> | null> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.putWorkspaceState) {
+		return runHostApi(() => hostApi.putWorkspaceState!<TState>(baseRevision, state, opts));
+	}
 	if (!workspaceMode.isHosted) return null;
 	return apiClient.putWorkspaceState<TState>(baseRevision, state, opts);
 }
@@ -2046,6 +2185,10 @@ export function ptyWsUrl(
 	cols: number,
 	rows: number
 ): string {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.ptyWsUrl) {
+		return hostApi.ptyWsUrl(machine, windowId, cols, rows);
+	}
 	const qs = new URLSearchParams({
 		machine,
 		window: windowId,
@@ -2066,6 +2209,13 @@ export async function preparePtyWsUrl(
 	cols: number,
 	rows: number
 ): Promise<string> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.preparePtyWsUrl) {
+		return runHostApi(() => hostApi.preparePtyWsUrl!(machine, windowId, cols, rows));
+	}
+	if (hostApi?.ptyWsUrl) {
+		return hostApi.ptyWsUrl(machine, windowId, cols, rows);
+	}
 	if (workspaceMode.isHosted) {
 		const projectId = requireHostedProjectId(machine);
 		let ticket;
@@ -2094,6 +2244,10 @@ export async function preparePtyWsUrl(
 }
 
 export function browserWsUrl(machine: string): string {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.browserWsUrl) {
+		return hostApi.browserWsUrl(machine);
+	}
 	if (workspaceMode.isHosted) {
 		return getCachedHostedBrowserWsUrl(machine);
 	}
@@ -2142,6 +2296,10 @@ export function connectEvents(
 	handlers: EventStreamHandlers,
 	opts?: { machine?: string }
 ): EventStreamHandle {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.connectEvents) {
+		return hostApi.connectEvents(handlers, opts);
+	}
 	if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
 		return { close: () => {} };
 	}

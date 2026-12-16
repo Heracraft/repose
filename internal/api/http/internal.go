@@ -137,6 +137,10 @@ func (s *Server) internalWake(w http.ResponseWriter, r *http.Request) error {
 		// shows the sentence as it shows a start's.
 		return rerr
 	}
+	if isHostBusy(err) {
+		return withDetail(errf("host_busy", "%s could not thaw right now because its host is busy; try again shortly", p.Slug),
+			map[string]any{"reason": "host_busy", "retry_after_s": hostBusyRetryAfterS})
+	}
 	if err != nil {
 		// The machine is paused or frozen and did not wake: a failure, and the one
 		// thing about a pause the user is told (the brief's S6). The

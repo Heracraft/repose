@@ -244,7 +244,15 @@ func (e *Env) seatsCmd(ctx context.Context, args []string) error {
 		}
 		total = n
 	}
-	svc := &waitlist.Service{Pool: e.pool, Total: total}
+	muxPct := waitlist.DefaultSeatMuxPct
+	if v := os.Getenv("SEAT_MUX_PCT"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < waitlist.MinSeatMuxPct || n > waitlist.MaxSeatMuxPct {
+			return fmt.Errorf("SEAT_MUX_PCT must be between %d and %d", waitlist.MinSeatMuxPct, waitlist.MaxSeatMuxPct)
+		}
+		muxPct = n
+	}
+	svc := &waitlist.Service{Pool: e.pool, Total: total, MuxPct: muxPct}
 	c, src, d, err := svc.CountSource(ctx)
 	if err != nil {
 		return err
@@ -254,6 +262,9 @@ func (e *Env) seatsCmd(ctx context.Context, args []string) error {
 		hosts = "host"
 	}
 	from := fmt.Sprintf("%d ready, undrained %s: memory allows %d, cores allow %d", d.Hosts, hosts, d.Memory, d.CPU)
+	if d.MuxPct > waitlist.DefaultSeatMuxPct {
+		from = fmt.Sprintf("%s (mux %d%%)", from, d.MuxPct)
+	}
 	if d.NoCores > 0 {
 		// Without cores there is no CPU ceiling to report, and the
 		// number above counted such a host at its memory ceiling: say so

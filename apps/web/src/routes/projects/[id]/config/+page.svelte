@@ -49,7 +49,6 @@
 	let reapplying = $state<string | undefined>(undefined);
 	let holdSaving = $state(false);
 	let personalSaving = $state(false);
-	let keepAwakeSaving = $state(false);
 	// The agent relay (I-1786): whether this machine's agents may message
 	// each other, read from its own route; undefined until it answers, and
 	// on an api without the route the row stays hidden.
@@ -264,29 +263,6 @@
 		}
 	}
 
-	// Effective at once: a machine already resting is woken by the api,
-	// and one that is running is not paused again while this is ticked
-	// (I-818). The checkbox follows the project, as the two above it do.
-	//
-	// The label says pause, not awake: "paused" is the first tier of a
-	// rest, the word a user reads for it everywhere else, and a machine
-	// never paused is never frozen either (I-683, I-1818); "awake" asked
-	// them to hold a second model of the same mechanism (I-898). The
-	// wire field stays keep_awake.
-	async function toggleKeepAwake(box: HTMLInputElement) {
-		if (!project) return;
-		const next = box.checked;
-		keepAwakeSaving = true;
-		try {
-			project = await patchProject(id, { keep_awake: next });
-		} catch (err) {
-			box.checked = !!project.keep_awake;
-			toastApiError(err, 'Could not change whether this machine is kept from pausing.');
-		} finally {
-			keepAwakeSaving = false;
-		}
-	}
-
 	async function loadRelay() {
 		try {
 			relay = await getRelay(id);
@@ -426,21 +402,6 @@
 					</dd>
 				</div>
 			{/if}
-
-			<div>
-				<dt>Idle pausing</dt>
-				<dd class="cfg-val">
-					<label class="hk-check">
-						<input
-							type="checkbox"
-							checked={!!project.keep_awake}
-							disabled={keepAwakeSaving}
-							onchange={(e) => void toggleKeepAwake(e.currentTarget)}
-						/>
-						Never pause this machine
-					</label>
-				</dd>
-			</div>
 
 			{#if erofs && relay}
 				<div>

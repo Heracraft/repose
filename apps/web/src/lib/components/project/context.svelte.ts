@@ -4,7 +4,7 @@
 // Start and Stop. Each tab reads the project here and fetches only its
 // own data, so switching tabs keeps the header, the poll and an op under
 // way mounted.
-import { dashboardWords } from '$lib/refusal';
+import { dashboardWords, parsePlanLimitHolders, pickFreezeSwapOptions, type FreezeSwapOption } from '$lib/refusal';
 import { getContext, setContext } from 'svelte';
 import { toast } from 'svelte-sonner';
 import {
@@ -13,24 +13,27 @@ import {
 	listDestroyed,
 	listProjects,
 	startProject,
-	stopProject
+	stopProject,
+	wakeProject
 } from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
 import { PollFailure, PollGroup, toastApiError } from '$lib/api/toast';
 import { loadErrorText } from '$lib/components/LoadState.svelte';
 import { capacityRefusalText } from './host';
 import { defaultRestoreName } from '$lib/destroyed';
+import { restTier } from '$lib/frozen';
 import { pollUntilDone } from '$lib/poll';
 import { projectsStore } from '$lib/projects.svelte';
 import type { DestroyedProject, PaymentRequiredReason, Project } from '$lib/api/types';
 
-export type OpKind = 'start' | 'stop' | 'destroy' | 'resize' | 'snapshot' | 'restore';
+export type OpKind = 'start' | 'stop' | 'wake' | 'swap' | 'destroy' | 'resize' | 'snapshot' | 'restore';
 
 /** A payment_required refusal, kept whole: api.md's sentence, its reason, and the machines it names. */
 export interface Refusal {
 	message: string;
 	reason?: PaymentRequiredReason;
-	projects: { slug: string; id: string }[];
+	projects: { slug: string; id: string; can_freeze?: boolean }[];
+	swapOptions: FreezeSwapOption[];
 }
 
 const KEY = Symbol('project');
@@ -47,6 +50,8 @@ export class ProjectState {
 	lastUpdated = $state<Date | undefined>(undefined);
 	/** The one operation under way; every action waits on it. */
 	opBusy = $state<OpKind | undefined>(undefined);
+	/** Identifies which swap option is currently running so only its button shows progress. */
+	opBusyKey = $state<string | undefined>(undefined);
 	/** Start's refusal, shown under the tabs on every tab. */
 	startBanner = $state<'payment_required' | 'capacity' | undefined>(undefined);
 	/** The sentence for a `capacity` refusal on Start/Restart (own-host or fleet). */
@@ -193,23 +198,113 @@ export class ProjectState {
 		const detail = err.detail ?? {};
 		const reason =
 			typeof detail.reason === 'string' ? (detail.reason as PaymentRequiredReason) : undefined;
-		const slugs = Array.isArray(detail.projects)
-			? detail.projects.filter((s): s is string => typeof s === 'string')
-			: [];
-		let named: { slug: string; id: string }[] = [];
-		if (slugs.length > 0) {
-			try {
-				const mine = await listProjects();
-				named = slugs.flatMap((slug) => {
-					const p = mine.find((q) => q.slug === slug);
-					return p ? [{ slug, id: p.id }] : [];
-				});
-			} catch {
-				// The sentence still names them.
+		const holders = parsePlanLimitHolders(detail);
+		let named: { slug: string; id: string; can_freeze?: boolean }[] = [];
+		if (holders.length > 0) {
+			named = holders.map((h) => ({ id: h.id, slug: h.slug, can_freeze: h.can_freeze }));
+		} else {
+			const slugs = Array.isArray(detail.projects)
+				? detail.projects.filter((s): s is string => typeof s === 'string')
+				: [];
+			if (slugs.length > 0) {
+				try {
+					const mine = await listProjects();
+					named = slugs.flatMap((slug) => {
+						const p = mine.find((q) => q.slug === slug);
+						return p ? [{ slug, id: p.id, can_freeze: false }] : [];
+					});
+				} catch {
+					// The sentence still names them.
+				}
 			}
 		}
+		const swapOptions = pickFreezeSwapOptions(
+			holders,
+			this.project?.slug ?? 'machine',
+			detail,
+			this.project?.class
+		);
 		this.startBanner = 'payment_required';
-		this.refusal = { message: err.message, reason, projects: named };
+		this.refusal = { message: err.message, reason, projects: named, swapOptions };
+	};
+
+	/** Wakes/thaws a paused or frozen machine. */
+	wake = async (): Promise<boolean> => {
+		if (this.opBusy) return false;
+		this.opBusy = 'wake';
+		this.startBanner = undefined;
+		this.capacityMessage = undefined;
+		try {
+			await wakeProject(this.id);
+			this.opBusy = undefined;
+			await this.refresh();
+			void projectsStore.refresh();
+			return true;
+		} catch (err) {
+			this.opBusy = undefined;
+			if (err instanceof ApiError && err.code === 'payment_required') {
+				await this.refuse(err);
+				return false;
+			}
+			if (err instanceof ApiError && (err.code === 'capacity' || err.code === 'host_busy')) {
+				this.startBanner = 'capacity';
+				this.capacityMessage = err.code === 'host_busy' ? err.message : capacityRefusalText(err);
+				return false;
+			}
+			toastApiError(err, 'Could not wake the machine.');
+			return false;
+		}
+	};
+
+	/** Freezes one or more running machines and opens (wakes or starts) this one in a single swap (DECISIONS I-2581). */
+	swapFreezeAndOpen = async (opt: FreezeSwapOption): Promise<boolean> => {
+		if (this.opBusy || opt.ids.length === 0) return false;
+		const isFrozen = this.project?.state === 'running' && restTier(this.project) === 'frozen';
+		const joinedSlugs = opt.slugs.join(', ');
+		this.opBusy = 'swap';
+		this.opBusyKey = opt.key;
+		this.capacityMessage = undefined;
+		try {
+			if (isFrozen) {
+				await wakeProject(this.id, { swapFreezeProjectIds: opt.ids });
+				this.opBusy = undefined;
+				this.opBusyKey = undefined;
+				this.startBanner = undefined;
+				this.refusal = undefined;
+				toast.success(`Froze ${joinedSlugs} and opened ${this.project?.slug ?? 'machine'}.`);
+				await this.refresh();
+				void projectsStore.refresh();
+				return true;
+			}
+			const { op_id } = await startProject(this.id, { swapFreezeProjectIds: opt.ids });
+			this.startBanner = undefined;
+			const done = await this.waitForOp(op_id, () => {
+				this.opBusy = undefined;
+				this.opBusyKey = undefined;
+			});
+			if (done) {
+				this.refusal = undefined;
+				toast.success(`Froze ${joinedSlugs} and started ${this.project?.slug ?? 'machine'}.`);
+				await this.refresh();
+				void projectsStore.refresh();
+			}
+			return done;
+		} catch (err) {
+			this.opBusy = undefined;
+			this.opBusyKey = undefined;
+			if (err instanceof ApiError && err.code === 'payment_required') {
+				await this.refuse(err);
+				return false;
+			}
+			if (err instanceof ApiError && (err.code === 'capacity' || err.code === 'host_busy')) {
+				this.startBanner = 'capacity';
+				this.capacityMessage = err.code === 'host_busy' ? err.message : capacityRefusalText(err);
+				return false;
+			}
+			// Keep the existing refusal banner (with Stop fallback) intact when a swap freeze fails.
+			toastApiError(err, `Could not freeze ${joinedSlugs}.`);
+			return false;
+		}
 	};
 
 	/**

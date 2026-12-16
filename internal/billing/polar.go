@@ -327,6 +327,7 @@ type Subscription struct {
 	DiscountID         string         `json:"discount_id"`
 	Currency           string         `json:"currency"`
 	Amount             int64          `json:"amount"`
+	RecurringInterval  string         `json:"recurring_interval"`
 	CurrentPeriodStart string         `json:"current_period_start"`
 	CurrentPeriodEnd   string         `json:"current_period_end"`
 	TrialStart         string         `json:"trial_start"`
@@ -345,12 +346,29 @@ type Subscription struct {
 		ExternalID string `json:"external_id"`
 		Email      string `json:"email"`
 	} `json:"customer"`
+	Product *struct {
+		ID                string `json:"id"`
+		RecurringInterval string `json:"recurring_interval"`
+	} `json:"product"`
 	// PendingUpdate is a change Polar applies at the next period: the
-	// scheduled downgrade.
+	// scheduled downgrade or annual-to-monthly switch.
 	PendingUpdate *struct {
 		ProductID string `json:"product_id"`
 		AppliesAt string `json:"applies_at"`
 	} `json:"pending_update"`
+}
+
+// Interval returns Polar's recurring interval for the subscription ("month" or
+// "year"), checking the top-level field and then the embedded product; empty
+// when absent or unrecognized.
+func (s *Subscription) Interval() string {
+	if ValidInterval(s.RecurringInterval) {
+		return s.RecurringInterval
+	}
+	if s.Product != nil && ValidInterval(s.Product.RecurringInterval) {
+		return s.Product.RecurringInterval
+	}
+	return ""
 }
 
 // UserID is metadata.user_id when the checkout stamped it, else the
@@ -596,23 +614,46 @@ func (p *Polar) ListProducts(ctx context.Context) ([]Product, error) {
 	return list[Product](ctx, p, "/products/", url.Values{"is_archived": {"false"}})
 }
 
-// CreatePlanProduct creates a plan's monthly product: the fixed price,
-// the metered overage price on the meter, and the trial. A plan that
-// meters no egress gets the fixed price and the trial alone (DECISIONS
-// I-1364): a metered price on the Own hardware product would show
-// "Additional metered charges may apply" at a checkout where no charge
-// can ever arrive.
+// ListAllProducts lists both active and archived products so polar-bootstrap
+// still surfaces archived retired plan products for POLAR_PRODUCT_LEGACY
+// (DECISIONS I-2358).
+func (p *Polar) ListAllProducts(ctx context.Context) ([]Product, error) {
+	return list[Product](ctx, p, "/products/", nil)
+}
+
+// CreatePlanProduct creates a plan's monthly product.
 func (p *Polar) CreatePlanProduct(ctx context.Context, plan Plan, meterID, key string) (Product, error) {
+	return p.CreatePlanProductInterval(ctx, plan, IntervalMonth, meterID, key)
+}
+
+// CreatePlanProductInterval creates a plan's monthly or annual product: the
+// fixed price for the interval, the metered overage price on the meter, and
+// the trial. A plan that meters no egress gets the fixed price and the trial
+// alone (DECISIONS I-1364): a metered price on the Own hardware product would
+// show "Additional metered charges may apply" at a checkout where no charge
+// can ever arrive.
+func (p *Polar) CreatePlanProductInterval(ctx context.Context, plan Plan, interval, meterID, key string) (Product, error) {
+	if !ValidInterval(interval) {
+		return Product{}, fmt.Errorf("polar: invalid recurring interval %q", interval)
+	}
+	if interval == IntervalYear && !plan.HasAnnual() {
+		return Product{}, fmt.Errorf("polar: plan %s has no annual price", plan.ID)
+	}
+	amount := plan.PriceForInterval(interval)
+	name := "repose " + plan.Name
+	if interval == IntervalYear {
+		name += " (Annual)"
+	}
 	prices := []map[string]any{
-		{"amount_type": "fixed", "price_currency": strings.ToLower(plan.Currency), "price_amount": plan.PriceCents, "tax_behavior": TaxBehavior},
+		{"amount_type": "fixed", "price_currency": strings.ToLower(plan.Currency), "price_amount": amount, "tax_behavior": TaxBehavior},
 	}
 	if plan.EgressMetered() {
 		prices = append(prices, map[string]any{"amount_type": "metered_unit", "price_currency": strings.ToLower(plan.Currency), "meter_id": meterID, "unit_amount": strconv.FormatInt(OveragePerGBCents, 10), "tax_behavior": TaxBehavior})
 	}
 	body := map[string]any{
-		"name":                     "repose " + plan.Name,
+		"name":                     name,
 		"description":              PlanProductDescription(plan),
-		"recurring_interval":       "month",
+		"recurring_interval":       interval,
 		"recurring_interval_count": 1,
 		"prices":                   prices,
 		"metadata":                 map[string]any{"repose": key},
@@ -636,7 +677,7 @@ func PlanProductDescription(plan Plan) string {
 		}
 		return fmt.Sprintf("%d host you own, in your repose account: your projects run on your own machine, and its memory and disk are the limits.", plan.Hosts)
 	}
-	return fmt.Sprintf("%d GB of memory for running machines, %d GB disk, %d GB egress a month; egress past the allowance $0.05 a GB.", plan.MemoryGB, plan.DiskGB, plan.EgressGB)
+	return fmt.Sprintf("%d GB of memory for running machines, %d GB disk, %d GB egress a month; egress past the allowance $0.%02d a GB.", plan.MemoryGB, plan.DiskGB, plan.EgressGB, OveragePerGBCents)
 }
 
 // Discount is a Polar discount as the bootstrap reads it.

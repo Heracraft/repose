@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
 	import { MediaQuery } from 'svelte/reactivity';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import {
 		buildGrantDurationOptions,
@@ -9,8 +11,19 @@
 		formatApprovalScopeInline,
 		parseApprovalScopes
 	} from '$lib/workspace/approvalFormat';
+	import {
+		countActiveThreadsForMachine,
+		deleteScheduleDescription,
+		deleteSnapshotDescription,
+		restartMachineDescription,
+		restoreSnapshotDescription,
+		revokeConnectorGrantDescription,
+		shutdownMachineDescription
+	} from '$lib/workspace/confirmCopy';
 	import { machineStateLabel } from '$lib/workspace/machineState';
+	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AgentKind,
 		ApprovalDecision,
@@ -63,6 +76,61 @@
 	const machine = $derived(workspaceStore.activeMachine);
 	const slug = $derived(workspaceStore.activeMachineSlug);
 	const gov = $derived(workspaceStore.governance);
+
+	let hostExtTick = $state<number>(0);
+	let busyHostAutoForward = $state<boolean>(false);
+	let busyHostBridge = $state<boolean>(false);
+
+	$effect(() => {
+		return subscribeWorkspaceHost(() => {
+			hostExtTick += 1;
+		});
+	});
+
+	const overviewExt = $derived.by(() => {
+		void hostExtTick;
+		return slug ? workspaceHost.getMachineOverviewExtension(slug) : null;
+	});
+
+	$effect(() => {
+		const activeSlug = slug;
+		const refresh = overviewExt?.refresh;
+		if (!activeSlug || !refresh) return;
+		void refresh(activeSlug).catch(() => {});
+	});
+
+	async function toggleHostAutoForward(): Promise<void> {
+		if (!slug || !overviewExt?.tunnels || !overviewExt.setAutoForward || busyHostAutoForward) {
+			return;
+		}
+		busyHostAutoForward = true;
+		try {
+			await overviewExt.setAutoForward(slug, !overviewExt.tunnels.autoForwardEnabled);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not update auto-forward');
+		} finally {
+			busyHostAutoForward = false;
+		}
+	}
+
+	async function toggleHostBridge(): Promise<void> {
+		if (!slug || !overviewExt?.bridge || busyHostBridge) return;
+		const active = overviewExt.bridge.active;
+		if (active && !overviewExt.stopBridge) return;
+		if (!active && !overviewExt.startBridge) return;
+		busyHostBridge = true;
+		try {
+			if (active) {
+				await overviewExt.stopBridge!(slug);
+			} else {
+				await overviewExt.startBridge!(slug, overviewExt.bridge.allow);
+			}
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not update Chrome bridge');
+		} finally {
+			busyHostBridge = false;
+		}
+	}
 
 	const isFrozen = $derived(machine?.state === 'running' && machine?.resting?.tier === 'frozen');
 	const isPaused = $derived(machine?.state === 'running' && machine?.resting?.tier === 'paused');
@@ -182,10 +250,18 @@
 			: 0
 	);
 
+	type PendingMachineConfirm =
+		| { kind: 'shutdown'; slug: string; name: string }
+		| { kind: 'restart'; slug: string; name: string }
+		| { kind: 'restore_snapshot'; slug: string; machineName: string; snapId: string; snapLabel: string }
+		| { kind: 'delete_snapshot'; slug: string; machineName: string; snapId: string; snapLabel: string }
+		| { kind: 'delete_schedule'; slug: string; triggerId: string; triggerName: string }
+		| { kind: 'revoke_grant'; slug: string; machineName: string; grantId: string; connector: string };
+
 	let busyLifecycle = $state<LifecycleAction | null>(null);
 	let busyNotify = $state<boolean>(false);
 	let powerMenuOpen = $state<boolean>(false);
-	let confirmShutdown = $state<boolean>(false);
+	let pendingConfirm = $state<PendingMachineConfirm | null>(null);
 	let prefsOpen = $state<boolean>(false);
 	let busyApproval = $state<{ id: string; decision: ApprovalDecision } | null>(null);
 	let approvalDurations = $state<Record<string, number>>({});
@@ -222,28 +298,162 @@
 	let schedPrompt = $state<string>('');
 	let schedSubmitting = $state<boolean>(false);
 	let schedMenuFor = $state<string | null>(null);
-	let confirmDeleteSchedId = $state<string | null>(null);
 
 	let reconnectHelpFor = $state<string | null>(null);
 
 	let snapshotFormOpen = $state<boolean>(false);
 	let snapshotLabel = $state<string>('');
 	let snapMenuFor = $state<string | null>(null);
-	let confirmSnap = $state<{ id: string; action: 'restore' | 'delete' } | null>(null);
 	let actionError = $state<string | null>(null);
+
+	const confirmBusy = $derived.by(() => {
+		if (!pendingConfirm) return false;
+		if (pendingConfirm.kind === 'shutdown') return busyLifecycle === 'stop';
+		if (pendingConfirm.kind === 'restart') return workspaceStore.restartingMachine;
+		if (pendingConfirm.kind === 'restore_snapshot' || pendingConfirm.kind === 'delete_snapshot') {
+			return busySnapshot === pendingConfirm.snapId;
+		}
+		if (pendingConfirm.kind === 'revoke_grant') {
+			return busyRevokeId === pendingConfirm.grantId;
+		}
+		return busyDeleteTriggerId === pendingConfirm.triggerId;
+	});
+
+	const confirmMeta = $derived.by(() => {
+		if (!pendingConfirm) {
+			return {
+				title: '',
+				description: undefined as string | undefined,
+				confirmLabel: 'Confirm',
+				busyLabel: undefined as string | undefined,
+				testid: undefined as string | undefined
+			};
+		}
+		if (pendingConfirm.kind === 'shutdown') {
+			const activeCount = countActiveThreadsForMachine(workspaceStore.threads, pendingConfirm.slug);
+			return {
+				title: `Shut down ${pendingConfirm.name}?`,
+				description: shutdownMachineDescription(pendingConfirm.name, activeCount),
+				confirmLabel: 'Shut down',
+				busyLabel: 'Shutting down…',
+				testid: 'ws-confirm-shutdown-machine'
+			};
+		}
+		if (pendingConfirm.kind === 'restart') {
+			const activeCount = countActiveThreadsForMachine(workspaceStore.threads, pendingConfirm.slug);
+			return {
+				title: `Restart ${pendingConfirm.name}?`,
+				description: restartMachineDescription(pendingConfirm.name, activeCount),
+				confirmLabel: 'Restart',
+				busyLabel: 'Restarting…',
+				testid: 'ws-confirm-restart-machine'
+			};
+		}
+		if (pendingConfirm.kind === 'restore_snapshot') {
+			return {
+				title: `Restore ${pendingConfirm.snapLabel}?`,
+				description: restoreSnapshotDescription(pendingConfirm.machineName),
+				confirmLabel: 'Restore',
+				busyLabel: 'Restoring…',
+				testid: 'ws-confirm-restore-snapshot'
+			};
+		}
+		if (pendingConfirm.kind === 'delete_snapshot') {
+			return {
+				title: `Delete ${pendingConfirm.snapLabel}?`,
+				description: deleteSnapshotDescription(pendingConfirm.machineName),
+				confirmLabel: 'Delete',
+				busyLabel: 'Deleting…',
+				testid: 'ws-confirm-delete-snapshot'
+			};
+		}
+		if (pendingConfirm.kind === 'revoke_grant') {
+			return {
+				title: `Revoke ${pendingConfirm.connector}?`,
+				description: revokeConnectorGrantDescription(
+					pendingConfirm.connector,
+					pendingConfirm.machineName
+				),
+				confirmLabel: 'Revoke',
+				busyLabel: 'Revoking…',
+				testid: 'ws-confirm-revoke-grant'
+			};
+		}
+		return {
+			title: `Delete ${pendingConfirm.triggerName}?`,
+			description: deleteScheduleDescription(pendingConfirm.triggerName),
+			confirmLabel: 'Delete',
+			busyLabel: 'Deleting…',
+			testid: 'ws-confirm-delete-schedule'
+		};
+	});
+
+	$effect(() => {
+		if (!pendingConfirm) return;
+		return transientOverlayRegistry.register(() => {
+			if (!confirmBusy) pendingConfirm = null;
+		});
+	});
 
 	$effect(() => {
 		void slug;
 		powerMenuOpen = false;
-		confirmShutdown = false;
+		if (!untrack(() => confirmBusy)) {
+			pendingConfirm = null;
+		}
 		prefsOpen = false;
 		reconnectHelpFor = null;
 		schedFormOpen = false;
 		schedMenuFor = null;
-		confirmDeleteSchedId = null;
 		snapMenuFor = null;
-		confirmSnap = null;
 		actionError = null;
+	});
+
+	$effect(() => {
+		const target = pendingConfirm;
+		if (!target || confirmBusy) return;
+		const liveMachine = workspaceStore.machines.find((m) => m.slug === target.slug);
+		if (!liveMachine) {
+			pendingConfirm = null;
+			return;
+		}
+		if (target.kind === 'shutdown') {
+			if (liveMachine.is_local || liveMachine.state !== 'running') {
+				pendingConfirm = null;
+			}
+			return;
+		}
+		if (target.kind === 'restart') {
+			if (
+				liveMachine.is_local ||
+				(liveMachine.state !== 'running' && liveMachine.state !== 'error')
+			) {
+				pendingConfirm = null;
+			}
+			return;
+		}
+		if (target.slug !== slug) return;
+		if (target.kind === 'restore_snapshot' || target.kind === 'delete_snapshot') {
+			if (!snapshots.some((s) => s.id === target.snapId)) {
+				pendingConfirm = null;
+			}
+			return;
+		}
+		if (target.kind === 'delete_schedule') {
+			if (!scheduleTriggers.some((t) => t.id === target.triggerId)) {
+				pendingConfirm = null;
+			}
+			return;
+		}
+		if (target.kind === 'revoke_grant') {
+			if (
+				!activeAccessConnectors.some(
+					(c) => c.id === target.grantId && c.status === 'live' && !c.standing
+				)
+			) {
+				pendingConfirm = null;
+			}
+		}
 	});
 
 	const TIER_NOMINAL_GB: Record<string, number> = {
@@ -578,14 +788,13 @@
 		}
 	}
 
-	async function executeDeleteSchedule(triggerId: string): Promise<void> {
-		if (!slug || busyDeleteTriggerId) return;
+	async function executeDeleteSchedule(triggerId: string, targetSlug = slug): Promise<void> {
+		if (!targetSlug || busyDeleteTriggerId) return;
 		busyDeleteTriggerId = triggerId;
-		confirmDeleteSchedId = null;
 		schedMenuFor = null;
 		actionError = null;
 		try {
-			await workspaceStore.deleteTrigger(slug, triggerId);
+			await workspaceStore.deleteTrigger(targetSlug, triggerId);
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : 'Could not delete schedule';
 		} finally {
@@ -606,16 +815,17 @@
 		}
 	}
 
-	async function runAction(action: LifecycleAction, keepAwake?: boolean): Promise<void> {
-		if (!slug || busyLifecycle) return;
+	async function runAction(
+		action: LifecycleAction,
+		keepAwake?: boolean,
+		targetSlug = slug
+	): Promise<void> {
+		if (!targetSlug || busyLifecycle) return;
 		busyLifecycle = action;
 		powerMenuOpen = false;
 		actionError = null;
-		if (action === 'stop') {
-			confirmShutdown = false;
-		}
 		try {
-			await workspaceStore.runLifecycle(slug, action, keepAwake);
+			await workspaceStore.runLifecycle(targetSlug, action, keepAwake);
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : 'Action failed';
 		} finally {
@@ -644,12 +854,12 @@
 		}
 	}
 
-	async function handleRevoke(grantId: string): Promise<void> {
-		if (!slug || busyRevokeId) return;
+	async function handleRevoke(grantId: string, targetSlug = slug): Promise<void> {
+		if (!targetSlug || busyRevokeId) return;
 		busyRevokeId = grantId;
 		actionError = null;
 		try {
-			await workspaceStore.revokeGrant(slug, grantId);
+			await workspaceStore.revokeGrant(targetSlug, grantId);
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : 'Revoke failed';
 		} finally {
@@ -685,17 +895,20 @@
 		}
 	}
 
-	async function executeSnapConfirm(snapId: string, action: 'restore' | 'delete'): Promise<void> {
-		if (!slug || busySnapshot) return;
+	async function executeSnapConfirm(
+		snapId: string,
+		action: 'restore' | 'delete',
+		targetSlug = slug
+	): Promise<void> {
+		if (!targetSlug || busySnapshot) return;
 		busySnapshot = snapId;
-		confirmSnap = null;
 		snapMenuFor = null;
 		actionError = null;
 		try {
 			if (action === 'restore') {
-				await workspaceStore.restoreSnapshot(slug, snapId);
+				await workspaceStore.restoreSnapshot(targetSlug, snapId);
 			} else {
-				await workspaceStore.deleteSnapshot(slug, snapId);
+				await workspaceStore.deleteSnapshot(targetSlug, snapId);
 			}
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : `Snapshot ${action} failed`;
@@ -704,15 +917,36 @@
 		}
 	}
 
-	async function handleRestartMachine(): Promise<void> {
-		if (!slug || busyLifecycle || workspaceStore.restartingMachine) return;
+	async function handleRestartMachine(targetSlug = slug): Promise<void> {
+		if (!targetSlug || busyLifecycle || workspaceStore.restartingMachine) return;
 		powerMenuOpen = false;
-		confirmShutdown = false;
 		actionError = null;
 		try {
-			await workspaceStore.restartMachine(slug);
+			await workspaceStore.restartMachine(targetSlug);
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : 'Restart failed';
+		}
+	}
+
+	async function executePendingConfirm(): Promise<void> {
+		const target = pendingConfirm;
+		if (!target || confirmBusy) return;
+		try {
+			if (target.kind === 'shutdown') {
+				await runAction('stop', undefined, target.slug);
+			} else if (target.kind === 'restart') {
+				await handleRestartMachine(target.slug);
+			} else if (target.kind === 'restore_snapshot') {
+				await executeSnapConfirm(target.snapId, 'restore', target.slug);
+			} else if (target.kind === 'delete_snapshot') {
+				await executeSnapConfirm(target.snapId, 'delete', target.slug);
+			} else if (target.kind === 'delete_schedule') {
+				await executeDeleteSchedule(target.triggerId, target.slug);
+			} else if (target.kind === 'revoke_grant') {
+				await handleRevoke(target.grantId, target.slug);
+			}
+		} finally {
+			pendingConfirm = null;
 		}
 	}
 
@@ -916,7 +1150,14 @@
 											role="menuitem"
 											class="mi-overflow-item ws-interactive"
 											disabled={powerBusy}
-											onclick={() => void handleRestartMachine()}
+											onclick={() => {
+												powerMenuOpen = false;
+												pendingConfirm = {
+													kind: 'restart',
+													slug: machine.slug,
+													name: machine.name || machine.slug
+												};
+											}}
 										>
 											<Icons name="refresh" size={13} />
 											<span>{workspaceStore.restartingMachine ? 'Restarting…' : 'Restart'}</span>
@@ -929,7 +1170,11 @@
 												disabled={powerBusy}
 												onclick={() => {
 													powerMenuOpen = false;
-													confirmShutdown = true;
+													pendingConfirm = {
+														kind: 'shutdown',
+														slug: machine.slug,
+														name: machine.name || machine.slug
+													};
 												}}
 											>
 												<Icons name="power" size={13} />
@@ -969,29 +1214,6 @@
 						</div>
 					</div>
 				</div>
-
-				{#if confirmShutdown}
-					<div class="mi-inline-confirm mi-shutdown-confirm">
-						<p>Shut down {machine.name}? Running processes will stop.</p>
-						<div class="mi-confirm-btns">
-							<button
-								type="button"
-								class="mi-subtle-btn ws-interactive"
-								onclick={() => (confirmShutdown = false)}
-							>
-								Cancel
-							</button>
-							<button
-								type="button"
-								class="mi-danger-solid ws-interactive"
-								disabled={busyLifecycle !== null}
-								onclick={() => void runAction('stop')}
-							>
-								{busyLifecycle === 'stop' ? 'Shutting down…' : 'Shut down'}
-							</button>
-						</div>
-					</div>
-				{/if}
 
 				<div class="mi-kv-list">
 					<div class="mi-kv-row">
@@ -1095,6 +1317,103 @@
 				</section>
 			{/if}
 
+			{#if overviewExt?.tunnels}
+				<section class="mi-section">
+					<div class="mi-sec-head">
+						<h3 class="mi-sec-title">Local tunnels</h3>
+						{#if overviewExt.tunnels.forwards.length > 0}
+							<span class="mi-sec-meta ws-tabular">{overviewExt.tunnels.forwards.length}</span>
+						{/if}
+					</div>
+					{#if overviewExt.setAutoForward}
+						<div class="mi-kv-row mi-kv-switch-row">
+							<span class="mi-switch-copy">
+								<span class="mi-kv-k mi-kv-k--ink">Auto-forward ports</span>
+								<span class="mi-kv-hint">Bind listening ports on localhost</span>
+							</span>
+							<button
+								type="button"
+								role="switch"
+								class="mi-switch-btn ws-interactive"
+								aria-checked={overviewExt.tunnels.autoForwardEnabled}
+								aria-label="Auto-forward ports"
+								disabled={busyHostAutoForward}
+								onclick={() => void toggleHostAutoForward()}
+							>
+								<span
+									class="mi-switch"
+									class:is-on={overviewExt.tunnels.autoForwardEnabled}
+									aria-hidden="true"
+								>
+									<span class="mi-switch-thumb"></span>
+								</span>
+							</button>
+						</div>
+					{/if}
+					{#if overviewExt.tunnels.forwards.length > 0}
+						<div class="mi-flat-list">
+							{#each overviewExt.tunnels.forwards as fwd (`${fwd.machine}:${fwd.remotePort}:${fwd.localPort}`)}
+								<div class="mi-flat-row mi-port-row">
+									<div class="mi-row-main">
+										<div class="mi-port-meta">
+											<span class="mi-port-num ws-mono ws-tabular">:{fwd.localPort}</span>
+											{#if fwd.localPort !== fwd.remotePort}
+												<span class="mi-port-sep" aria-hidden="true">→</span>
+												<span class="mi-port-label ws-mono ws-tabular">:{fwd.remotePort}</span>
+											{:else if fwd.label}
+												<span class="mi-port-sep" aria-hidden="true">·</span>
+												<span class="mi-port-label" title={fwd.label}>{fwd.label}</span>
+											{/if}
+										</div>
+										<button
+											type="button"
+											class="mi-port-open ws-interactive"
+											aria-label={`Open preview on port ${fwd.remotePort}`}
+											onclick={() => openPort(fwd.remotePort)}
+										>
+											<span>Preview</span>
+										</button>
+									</div>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</section>
+			{/if}
+
+			{#if overviewExt?.bridge}
+				<section class="mi-section">
+					<div class="mi-sec-head">
+						<h3 class="mi-sec-title">Chrome bridge</h3>
+					</div>
+					<div class="mi-kv-row mi-kv-switch-row">
+						<span class="mi-switch-copy">
+							<span class="mi-kv-k mi-kv-k--ink">Bridge laptop Chrome</span>
+							<span class="mi-kv-hint">
+								{overviewExt.bridge.active ? 'Connected to laptop browser' : 'Share laptop logins with agents'}
+							</span>
+						</span>
+						<button
+							type="button"
+							role="switch"
+							class="mi-switch-btn ws-interactive"
+							aria-checked={overviewExt.bridge.active}
+							aria-label="Bridge laptop Chrome"
+							disabled={busyHostBridge}
+							onclick={() => void toggleHostBridge()}
+						>
+							<span
+								class="mi-switch"
+								class:is-on={overviewExt.bridge.active}
+								aria-hidden="true"
+							>
+								<span class="mi-switch-thumb"></span>
+							</span>
+						</button>
+					</div>
+				</section>
+			{/if}
+
 			<div class="mi-ssh-section">
 				<div class="mi-kv-row mi-kv-row--ssh">
 					<span class="mi-kv-k">SSH</span>
@@ -1130,26 +1449,6 @@
 
 				{#if prefsOpen}
 					<div class="mi-prefs-body">
-						{#if !isLocalHost}
-							<button
-								type="button"
-								role="switch"
-								class="mi-kv-row mi-kv-switch ws-interactive"
-								aria-checked={machine.keep_awake}
-								aria-label="Keep machine awake"
-								disabled={busyLifecycle === 'keep_awake'}
-								onclick={() => void runAction('keep_awake', !machine.keep_awake)}
-							>
-								<span class="mi-switch-copy">
-									<span class="mi-kv-k mi-kv-k--ink">Keep awake</span>
-									<span class="mi-kv-hint">Stay awake while idle</span>
-								</span>
-								<span class="mi-switch" class:is-on={machine.keep_awake} aria-hidden="true">
-									<span class="mi-switch-thumb"></span>
-								</span>
-							</button>
-						{/if}
-
 						<div class="mi-kv-row mi-kv-switch-row">
 							<span class="mi-switch-copy">
 								<span class="mi-kv-k mi-kv-k--ink">Notify when away</span>
@@ -1428,7 +1727,15 @@
 													type="button"
 													class="mi-ghost-btn mi-ghost-btn--danger ws-interactive"
 													disabled={busyRevokeId === conn.id}
-													onclick={() => void handleRevoke(conn.id)}
+													onclick={() => {
+														pendingConfirm = {
+															kind: 'revoke_grant',
+															slug: machine.slug,
+															machineName: machine.name || machine.slug,
+															grantId: conn.id,
+															connector: conn.connector
+														};
+													}}
 												>
 													{busyRevokeId === conn.id ? 'Revoking…' : 'Revoke'}
 												</button>
@@ -1437,12 +1744,12 @@
 									</div>
 
 									{#if isReconnectOpen}
-										<div class="mi-inline-confirm">
+										<div class="mi-reconnect-help">
 											<p>
 												Reconnect <span class="ws-mono">{conn.connector}</span> in Account
 												settings to restore access.
 											</p>
-											<div class="mi-confirm-btns">
+											<div class="mi-reconnect-actions">
 												<button
 													type="button"
 													class="mi-subtle-btn ws-interactive"
@@ -1763,7 +2070,6 @@
 												aria-expanded={isMenuOpen}
 												aria-label={`More actions for ${trig.name}`}
 												onclick={() => {
-													confirmDeleteSchedId = null;
 													schedMenuFor = isMenuOpen ? null : trig.id;
 												}}
 											>
@@ -1777,7 +2083,12 @@
 														class="mi-overflow-item mi-overflow-item--danger ws-interactive"
 														onclick={() => {
 															schedMenuFor = null;
-															confirmDeleteSchedId = trig.id;
+															pendingConfirm = {
+																kind: 'delete_schedule',
+																slug: machine.slug,
+																triggerId: trig.id,
+																triggerName: trig.name
+															};
 														}}
 													>
 														<Icons name="trash" size={13} />
@@ -1788,29 +2099,6 @@
 										</div>
 									</div>
 								</div>
-
-								{#if confirmDeleteSchedId === trig.id}
-									<div class="mi-inline-confirm">
-										<p>Delete {trig.name}? Scheduled runs will stop.</p>
-										<div class="mi-confirm-btns">
-											<button
-												type="button"
-												class="mi-subtle-btn ws-interactive"
-												onclick={() => (confirmDeleteSchedId = null)}
-											>
-												Cancel
-											</button>
-											<button
-												type="button"
-												class="mi-danger-solid ws-interactive"
-												disabled={busyDeleteTriggerId === trig.id}
-												onclick={() => void executeDeleteSchedule(trig.id)}
-											>
-												{busyDeleteTriggerId === trig.id ? 'Deleting…' : 'Delete'}
-											</button>
-										</div>
-									</div>
-								{/if}
 							</div>
 						{/each}
 					</div>
@@ -2036,10 +2324,13 @@
 											disabled={busySnapshot === snap.id}
 											onclick={() => {
 												snapMenuFor = null;
-												confirmSnap =
-													confirmSnap?.id === snap.id && confirmSnap.action === 'restore'
-														? null
-														: { id: snap.id, action: 'restore' };
+												pendingConfirm = {
+													kind: 'restore_snapshot',
+													slug: machine.slug,
+													machineName: machine.name || machine.slug,
+													snapId: snap.id,
+													snapLabel: snap.label || snap.id
+												};
 											}}
 										>
 											Restore
@@ -2053,7 +2344,6 @@
 												aria-expanded={isMenuOpen}
 												aria-label={`More actions for ${snap.label || snap.id}`}
 												onclick={() => {
-													confirmSnap = null;
 													snapMenuFor = isMenuOpen ? null : snap.id;
 												}}
 											>
@@ -2067,7 +2357,13 @@
 														class="mi-overflow-item mi-overflow-item--danger ws-interactive"
 														onclick={() => {
 															snapMenuFor = null;
-															confirmSnap = { id: snap.id, action: 'delete' };
+															pendingConfirm = {
+																kind: 'delete_snapshot',
+																slug: machine.slug,
+																machineName: machine.name || machine.slug,
+																snapId: snap.id,
+																snapLabel: snap.label || snap.id
+															};
 														}}
 													>
 														Delete snapshot
@@ -2077,37 +2373,6 @@
 										</div>
 									</div>
 								</div>
-
-								{#if confirmSnap?.id === snap.id}
-									<div class="mi-inline-confirm">
-										<p>
-											{#if confirmSnap.action === 'restore'}
-												Restore {snap.label || snap.id}? Current disk files on
-												{machine.name} will be replaced.
-											{:else}
-												Delete {snap.label || snap.id}? This cannot be undone.
-											{/if}
-										</p>
-										<div class="mi-confirm-btns">
-											<button
-												type="button"
-												class="mi-subtle-btn ws-interactive"
-												onclick={() => (confirmSnap = null)}
-											>
-												Cancel
-											</button>
-											<button
-												type="button"
-												class={confirmSnap.action === 'delete'
-													? 'mi-danger-solid ws-interactive'
-													: 'mi-primary-btn ws-interactive'}
-												onclick={() => void executeSnapConfirm(snap.id, confirmSnap!.action)}
-											>
-												{confirmSnap.action === 'restore' ? 'Restore disk' : 'Delete'}
-											</button>
-										</div>
-									</div>
-								{/if}
 							</div>
 						{/each}
 					</div>
@@ -2143,6 +2408,21 @@
 			</div>
 		</div>
 	{/if}
+
+	<ConfirmDialog
+		open={pendingConfirm !== null}
+		title={confirmMeta.title}
+		description={confirmMeta.description}
+		confirmLabel={confirmMeta.confirmLabel}
+		busyLabel={confirmMeta.busyLabel}
+		tone="danger"
+		busy={confirmBusy}
+		testid={confirmMeta.testid}
+		onconfirm={() => void executePendingConfirm()}
+		onclose={() => {
+			if (!confirmBusy) pendingConfirm = null;
+		}}
+	/>
 </section>
 
 <style>
@@ -2481,10 +2761,6 @@
 		min-width: 0;
 	}
 
-	.mi-shutdown-confirm {
-		margin-top: 10px;
-	}
-
 	.mi-ssh-section {
 		margin-top: -10px;
 		padding-top: 6px;
@@ -2762,20 +3038,6 @@
 	}
 	.mi-meter-fill.is-err {
 		background: var(--hk-err);
-	}
-
-	.mi-kv-switch {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		width: 100%;
-		border-top: 0;
-		border-left: 0;
-		border-right: 0;
-		background: transparent;
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
 	}
 
 	.mi-switch-copy {
@@ -3160,8 +3422,7 @@
 	.mi-primary-btn,
 	.mi-subtle-btn,
 	.mi-tonal-btn,
-	.mi-ghost-btn,
-	.mi-danger-solid {
+	.mi-ghost-btn {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
@@ -3202,12 +3463,6 @@
 		padding: 0 8px;
 	}
 
-	.mi-danger-solid {
-		border: 1px solid transparent;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
-	}
-
 	.mi-primary-btn:disabled {
 		background: var(--ws-primary-disabled-bg, var(--ws-btn-disabled-bg));
 		color: var(--ws-primary-disabled-ink, var(--ws-btn-disabled-ink));
@@ -3217,8 +3472,7 @@
 	}
 	.mi-subtle-btn:disabled,
 	.mi-tonal-btn:disabled,
-	.mi-ghost-btn:disabled,
-	.mi-danger-solid:disabled {
+	.mi-ghost-btn:disabled {
 		opacity: 0.45;
 		cursor: not-allowed;
 	}
@@ -3234,7 +3488,7 @@
 		font-weight: 500;
 	}
 
-	.mi-inline-confirm {
+	.mi-reconnect-help {
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
@@ -3242,13 +3496,13 @@
 		border-radius: 8px;
 		background: var(--ws-surface-subtle);
 	}
-	.mi-inline-confirm p {
+	.mi-reconnect-help p {
 		margin: 0;
 		font-size: var(--ws-text-sm);
 		line-height: 1.45;
 		color: var(--ws-ink-2);
 	}
-	.mi-confirm-btns {
+	.mi-reconnect-actions {
 		display: flex;
 		align-items: center;
 		justify-content: flex-end;
@@ -3633,8 +3887,7 @@
 		.mi-link:hover {
 			text-decoration: underline;
 		}
-		.mi-primary-btn:hover:not(:disabled),
-		.mi-danger-solid:hover:not(:disabled) {
+		.mi-primary-btn:hover:not(:disabled) {
 			opacity: 0.9;
 		}
 		.mi-ghost-btn--danger:hover:not(:disabled),
@@ -3727,8 +3980,7 @@
 
 		.mi-primary-btn,
 		.mi-subtle-btn,
-		.mi-ghost-btn,
-		.mi-danger-solid {
+		.mi-ghost-btn {
 			position: relative;
 			box-sizing: border-box;
 			min-height: var(--ws-btn-md-h, 40px);
@@ -3738,8 +3990,7 @@
 		}
 		.mi-primary-btn::after,
 		.mi-subtle-btn::after,
-		.mi-ghost-btn::after,
-		.mi-danger-solid::after {
+		.mi-ghost-btn::after {
 			content: '';
 			position: absolute;
 			inset: -2px 0;
@@ -3840,10 +4091,6 @@
 			width: 44px;
 			height: 44px;
 			margin-right: -8px;
-		}
-
-		.mi-kv-switch {
-			min-height: 44px;
 		}
 
 		.mi-switch-btn {

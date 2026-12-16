@@ -6,26 +6,44 @@ parent: connectors
 order: 14.23
 ---
 
-*The connector shows **Not set up yet** until you finish step 4.*
+*The connector shows **Not set up yet** until Azure setup finishes and Entra accepts the identities.*
 
-Nothing secret is stored. Each scope is an identity in your tenant that trusts repose. Repose exchanges the federation token with Microsoft Entra outside the machine and injects short-lived Azure Resource Manager tokens in the connector proxy. No Entra token or federation token enters the machine, and revoking a grant stops access at once.
+Nothing secret is stored. Each scope uses a User-Assigned Managed Identity (or app registration) in your tenant trusting `https://id.repose.run`. Repose exchanges the federation token with Entra outside the machine and injects short-lived tokens in the connector proxy. No Entra token enters the machine, and revoking a grant stops access at once.
 
 ## Connect
 
-1. For each scope, create an app registration or a user-assigned managed identity, and assign it the roles that scope should hold (for example `Reader` for `viewer` and `Contributor` for `editor`).
-2. Connect Azure with your tenant id.
+1. Create the Azure connector first (no tenant id is needed up front).
 
    ::: tabs
    === Dashboard
-   **Connectors** → **Add a connector** → **Azure**
+   **Connectors** → **Add a connector** → **Azure** → **Connect**
    === CLI
    ```
-   $ repose connectors add azure --input tenant_id=TENANT_ID
+   $ repose connectors add azure --setup
    ```
    :::
 
-3. The connector's page shows the `az` commands that add a federated credential to each identity. Run them, or add the same in the Azure portal.
-4. Under **Manage** → **Change details**, paste each identity's client id, then select **Check now**. A new federated credential takes a few minutes to work.
+2. On the connector's page, pick a setup method (and choose **Subscription** or **One resource group** scope):
+   - **Deploy to Azure:** Open the 1-click Azure Portal link, pick your subscription and region, choose which data-plane roles to include (all five are on by default), deploy, copy `reposeConfig` from the **Outputs** tab, and paste it back into the page.
+   - **Cloud Shell:** Open [Azure Cloud Shell](https://shell.azure.com/bash) (Bash, no storage account required), paste the script shown, and wait for the page to flip to ready.
+   - **CLI:** Run `repose connectors setup azure` on your laptop after `az login` (or pass `--setup` to `repose connectors add azure`). Pass `--resource-group RG` to scope RBAC to one existing resource group, or `--no-data-planes` for ARM `Reader` and `Contributor` only.
+
+3. Existing Entra app registrations still work: expand **Manual setup and OIDC details** on the connector page to view the federated credential claims or enter `tenant_id`, `viewer_client_id`, and `editor_client_id` directly.
+
+### Roles created during setup
+
+Setup creates two User-Assigned Managed Identities (`repose-<name>-viewer` and `repose-<name>-editor`) in one resource group (`repose-<name>`, or the existing resource group you named). Deleting that resource group removes both identities and revokes access.
+
+| Plane | `viewer` identity | `editor` identity |
+| --- | --- | --- |
+| ARM control plane | `Reader` | `Contributor` |
+| Storage (optional, on by default) | `Storage Blob/Queue/Table Data Reader` | `Storage Blob/Queue/Table Data Contributor` |
+| Container Registry (optional, on by default) | `AcrPull` | `AcrPush` |
+| Key Vault RBAC (optional, on by default) | `Key Vault Reader` (metadata only) | `Key Vault Secrets Officer` |
+| Azure OpenAI (optional, on by default) | Covered by ARM `Reader` (no inference spend) | `Cognitive Services OpenAI User` |
+| Log Analytics (optional, on by default) | `Log Analytics Data Reader` | `Log Analytics Contributor` |
+
+Azure RBAC sets the identity ceiling; repose's sealed proxy enforces every narrow grant scope on top. Legacy Key Vaults configured with Vault Access Policies instead of Azure RBAC do not inherit these roles.
 
 ## Scopes
 

@@ -150,9 +150,9 @@ You get a skipped run for each delivery to a paused webhook, and the provider do
 
 A fire on a stopped machine is skipped unless you let it start the machine. It can stop the machine again when the run ends. If another run is still working, repose stops the machine when the last run ends. If you are attached, the machine stays up.
 
-A webhook trigger that starts the machine answers the provider with 202, holds the delivery, and runs it once the machine is up. A delivery that arrives during the start waits too. If repose cannot deliver it within 5 minutes, the run fails and you get a notice, since the provider will not send the event again.
+A webhook trigger starting a stopped or waking a frozen machine answers 202, holds the delivery in memory, and runs it once ready. If it cannot deliver within 5 minutes, the run fails and notifies you.
 
-repose holds the delivery in memory only, and loses it if its webhook server restarts in those minutes. A paused or frozen machine wakes by itself. If your plan has no memory free for a frozen machine, the run fails with "your plan's memory is in use" and the machine stays frozen.
+A paused machine wakes inline. If your plan has no memory free for a frozen machine, the delivery answers 503, the run fails with "your plan's memory is in use", and the machine stays frozen.
 
 ::: tabs
 === Dashboard

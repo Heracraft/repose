@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,15 @@ type Identity struct {
 	Email       string
 	GithubLogin string
 	Username    string
+	// Immutable GitHub account metadata from Logto's GitHub identity
+	// (DECISIONS I-2361). Zero/nil when the user did not sign in with
+	// GitHub or when the connector did not provide the field.
+	GithubUserID         int64
+	GithubCreatedAt      *time.Time
+	GithubPublicRepos    *int
+	GithubPublicActivity *int
+	// GithubType is GitHub's userInfo.type ("User", "Bot", "Organization").
+	GithubType string
 }
 
 // IdentitySource looks a subject up; the real one is Logto's Management
@@ -124,6 +134,7 @@ func (m *LogtoManagement) Lookup(ctx context.Context, sub string) (Identity, err
 		PrimaryEmail string `json:"primaryEmail"`
 		Username     string `json:"username"`
 		Identities   map[string]struct {
+			UserID  string         `json:"userId"`
 			Details map[string]any `json:"details"`
 		} `json:"identities"`
 	}
@@ -132,25 +143,127 @@ func (m *LogtoManagement) Lookup(ctx context.Context, sub string) (Identity, err
 	}
 	id := Identity{Email: u.PrimaryEmail, Username: u.Username}
 	if gh, ok := u.Identities["github"]; ok {
-		// Logto's GitHub connector stores {id, name, avatar, email, rawData}
-		// with rawData = {userInfo: <GitHub's user object>, userEmails};
-		// the login lives at rawData.userInfo.login (seen on the owner's
-		// account at the M2 gate, DECISIONS I-105). The two flatter shapes
-		// are kept for older connector versions.
+		// Logto's GitHub connector stores {userId, details: {id, name, avatar,
+		// email, rawData}} with rawData = {userInfo: <GitHub's user object>,
+		// userEmails}; the login lives at rawData.userInfo.login (seen on the
+		// owner's account at the M2 gate, DECISIONS I-105). The two flatter
+		// shapes are kept for older connector versions.
+		var userInfo map[string]any
+		if raw, ok := gh.Details["rawData"].(map[string]any); ok {
+			if info, ok := raw["userInfo"].(map[string]any); ok {
+				userInfo = info
+			} else {
+				userInfo = raw
+			}
+		}
 		if login, ok := gh.Details["login"].(string); ok {
 			id.GithubLogin = login
-		} else if raw, ok := gh.Details["rawData"].(map[string]any); ok {
-			if login, ok := raw["login"].(string); ok {
-				id.GithubLogin = login
-			} else if info, ok := raw["userInfo"].(map[string]any); ok {
-				id.GithubLogin, _ = info["login"].(string)
-			}
+		} else if userInfo != nil {
+			id.GithubLogin, _ = userInfo["login"].(string)
 		}
 		if id.Email == "" {
 			id.Email, _ = gh.Details["email"].(string)
 		}
+		// Immutable GitHub numeric ID (DECISIONS I-2361): extract strictly
+		// from Logto's github identity. Prefer userId, verify consistency with
+		// rawData.userInfo.id when both are present (fail closed on mismatch).
+		uid, okUID := parsePositiveInt64(gh.UserID)
+		infoID, okInfoID := int64(0), false
+		if userInfo != nil {
+			infoID, okInfoID = parsePositiveInt64(userInfo["id"])
+		}
+		detID, okDetID := parsePositiveInt64(gh.Details["id"])
+		switch {
+		case okUID && okInfoID && uid != infoID:
+			// Conflicting numeric IDs: fail closed (leave GithubUserID = 0).
+		case okUID:
+			id.GithubUserID = uid
+		case okInfoID:
+			id.GithubUserID = infoID
+		case okDetID:
+			id.GithubUserID = detID
+		}
+		if userInfo != nil {
+			if typ, ok := userInfo["type"].(string); ok {
+				id.GithubType = strings.TrimSpace(typ)
+			}
+			// Reject non-User or missing-type GitHub account objects (e.g. Bot,
+			// Organization) from carrying verified identity or eligibility metadata.
+			if !strings.EqualFold(id.GithubType, "User") {
+				id.GithubUserID = 0
+			} else {
+				if rawCreated, ok := userInfo["created_at"].(string); ok && rawCreated != "" {
+					if ts, err := time.Parse(time.RFC3339, rawCreated); err == nil {
+						utc := ts.UTC()
+						id.GithubCreatedAt = &utc
+					}
+				}
+				repos, okRepos := parseNonNegInt(userInfo["public_repos"])
+				gists, okGists := parseNonNegInt(userInfo["public_gists"])
+				if okRepos {
+					r := repos
+					id.GithubPublicRepos = &r
+				}
+				if okRepos || okGists {
+					act := repos + gists
+					id.GithubPublicActivity = &act
+				}
+			}
+		}
 	}
 	return id, nil
+}
+
+// parsePositiveInt64 parses a strictly positive integer from a JSON string or
+// float64 (rejecting decimals, negatives, zero, and non-numeric strings).
+func parsePositiveInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false
+		}
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		return n, err == nil && n > 0
+	case float64:
+		if x <= 0 || x != float64(int64(x)) {
+			return 0, false
+		}
+		return int64(x), true
+	case int64:
+		return x, x > 0
+	case int:
+		return int64(x), x > 0
+	}
+	return 0, false
+}
+
+// parseNonNegInt parses a non-negative integer from a JSON number or string.
+func parseNonNegInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x < 0 || x != float64(int(x)) {
+			return 0, false
+		}
+		return int(x), true
+	case int:
+		return x, x >= 0
+	case int64:
+		return int(x), x >= 0
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil && n >= 0
+	}
+	return 0, false
 }
 
 var handleClean = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -243,6 +356,12 @@ func (p *Provisioner) EnsureUser(ctx context.Context, sub string) (*store.User, 
 		if id.GithubLogin != "" {
 			gh = &id.GithubLogin
 		}
+		var ghID *int64
+		if id.GithubUserID > 0 {
+			v := id.GithubUserID
+			ghID = &v
+		}
+		checkedAt := time.Now().UTC()
 		// A new account has no plan and no credit (DECISIONS I-289):
 		// billing_status none until a checkout's webhook arrives. The
 		// The xl limit on the row matters only for an exempt account (a
@@ -250,9 +369,9 @@ func (p *Provisioner) EnsureUser(ctx context.Context, sub string) (*store.User, 
 		// `repose-admin users limits` raises. The project limit starts at
 		// the cap every account has (I-569) and can only be raised.
 		err := db.InTx(ctx, p.pool, func(tx db.Tx) error {
-			if _, err := tx.Exec(ctx, `insert into users (id, logto_sub, handle, email, github_login, billing_status, trial_credit_cents, project_limit, xl_limit, billing_anchor)
-				values ($1, $2, $3, $4, $5, 'none', 0, $6, 0, now())`,
-				uid, sub, handle, email, gh, billing.ProjectCap); err != nil {
+			if _, err := tx.Exec(ctx, `insert into users (id, logto_sub, handle, email, github_login, github_user_id, github_created_at, github_public_repos, github_public_activity, github_checked_at, billing_status, trial_credit_cents, project_limit, xl_limit, billing_anchor)
+				values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'none', 0, $11, 0, now())`,
+				uid, sub, handle, email, gh, ghID, id.GithubCreatedAt, id.GithubPublicRepos, id.GithubPublicActivity, checkedAt, billing.ProjectCap); err != nil {
 				return err
 			}
 			// The welcome email (DECISIONS I-291): install, run, choose a
@@ -275,4 +394,54 @@ func (p *Provisioner) EnsureUser(ctx context.Context, sub string) (*store.User, 
 		return nil, err
 	}
 	return nil, errors.New("could not derive a unique handle")
+}
+
+// GitHubRefreshCooldown bounds how often RefreshGitHub re-queries Logto for an
+// existing user who still lacks activity or GitHub metadata.
+const GitHubRefreshCooldown = 10 * time.Minute
+
+// RefreshGitHub updates an existing user's stored GitHub eligibility metadata
+// from Logto when it has never been checked (pre-migration users) or when
+// force is true and GitHubRefreshCooldown has elapsed. Failures leave the user
+// unchanged so Logto blips never break /me or /billing.
+func (p *Provisioner) RefreshGitHub(ctx context.Context, u *store.User, force bool, now time.Time) (*store.User, error) {
+	if p == nil || p.src == nil || u == nil || u.LogtoSub == nil || *u.LogtoSub == "" {
+		return u, nil
+	}
+	if u.GithubCheckedAt != nil {
+		if !force || now.Sub(*u.GithubCheckedAt) < GitHubRefreshCooldown {
+			return u, nil
+		}
+	}
+	id, err := p.src.Lookup(ctx, *u.LogtoSub)
+	if err != nil {
+		return u, err
+	}
+	var ghID *int64
+	if id.GithubUserID > 0 {
+		v := id.GithubUserID
+		ghID = &v
+	}
+	var ghLogin *string
+	if id.GithubLogin != "" {
+		v := id.GithubLogin
+		ghLogin = &v
+	}
+	checked := now.UTC()
+	if _, err := p.pool.Exec(ctx, `update users
+		set github_login = coalesce($2, github_login),
+		    github_user_id = coalesce(github_user_id, $3),
+		    github_created_at = coalesce($4, github_created_at),
+		    github_public_repos = coalesce($5, github_public_repos),
+		    github_public_activity = coalesce($6, github_public_activity),
+		    github_checked_at = $7
+		where id = $1`,
+		u.ID, ghLogin, ghID, id.GithubCreatedAt, id.GithubPublicRepos, id.GithubPublicActivity, checked); err != nil {
+		return u, err
+	}
+	fresh, err := store.GetUser(ctx, p.pool, u.ID)
+	if err != nil {
+		return u, err
+	}
+	return fresh, nil
 }

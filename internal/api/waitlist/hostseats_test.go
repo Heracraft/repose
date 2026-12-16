@@ -39,18 +39,19 @@ func TestHostSeatsTable(t *testing.T) {
 		want  [3]int // those capped by the placement ratio
 	}{
 		{"D8s_v7", 4, 32, 3, [3]int{1, 1, 1}, [3]int{1, 1, 1}},
-		{"D16s_v7", 8, 64, 7, [3]int{5, 4, 3}, [3]int{5, 4, 3}},
-		{"D32ls_v7", 16, 64, 7, [3]int{7, 7, 7}, [3]int{7, 7, 7}},
-		{"D64ls_v7", 32, 128, 14, [3]int{14, 14, 14}, [3]int{14, 14, 14}},
-		{"D64s_v7", 32, 256, 30, [3]int{30, 25, 21}, [3]int{24, 24, 21}},
-		{"D128ls_v7", 64, 256, 30, [3]int{30, 30, 30}, [3]int{30, 30, 30}},
-		{"D192ls_v7", 96, 384, 46, [3]int{46, 46, 46}, [3]int{46, 46, 46}},
-		{"D248ls_v7", 124, 496, 60, [3]int{60, 60, 60}, [3]int{60, 60, 60}},
-		{"D372s_v7", 186, 1488, 184, [3]int{184, 181, 147}, [3]int{139, 139, 139}},
+		{"D16s_v7", 8, 64, 6, [3]int{5, 4, 3}, [3]int{5, 4, 3}},
+		{"D32ls_v7", 16, 64, 6, [3]int{6, 6, 6}, [3]int{6, 6, 6}},
+		{"D64ls_v7", 32, 128, 13, [3]int{13, 13, 13}, [3]int{13, 13, 13}},
+		{"D64s_v7", 32, 256, 28, [3]int{28, 25, 21}, [3]int{24, 24, 21}},
+		{"D128ls_v7", 64, 256, 28, [3]int{28, 28, 28}, [3]int{28, 28, 28}},
+		{"D192ls_v7", 96, 384, 43, [3]int{43, 43, 43}, [3]int{43, 43, 43}},
+		{"D248ls_v7", 124, 496, 56, [3]int{56, 56, 56}, [3]int{56, 56, 56}},
+		{"D372s_v7", 186, 1488, 173, [3]int{173, 173, 147}, [3]int{139, 139, 139}},
 		// Hetzner's AX162-2, the second-provider shape of R3-20, at the
-		// proposal's 240 placeable GB: CPU bound it at 17 seats before
-		// I-784 and its memory binds it at 30 now.
-		{"AX162-2", 48, 256, 30, [3]int{30, 30, 30}, [3]int{30, 30, 30}},
+		// proposal's 240 placeable GB: with I-2582's 8.5 GiB physical seat
+		// footprint (8 GiB class + 512 MiB GuestOverheadBytes), memory
+		// yields 28 seats at 1:1 (SEAT_MUX_PCT=100).
+		{"AX162-2", 48, 256, 28, [3]int{28, 28, 28}, [3]int{28, 28, 28}},
 	} {
 		memBytes := c.gb << 30
 		for i, p := range []float64{0.3, 0.4, 0.5} {
@@ -111,11 +112,11 @@ func TestHostSeatsEdges(t *testing.T) {
 		cores           int
 		mem, cpu, seats int
 	}{
-		{"cores unknown", 64 << 30, 0, 7, 7, 7},
+		{"cores unknown", 64 << 30, 0, 6, 6, 6},
 		{"all reserve", 8 << 30, 8, 0, 4, 0},
 		{"nothing reported", 0, 0, 0, 0, 0},
 		{"host-01 shape", 63 << 30, 8, 6, 4, 4},
-		{"xl-sized host", 128 << 30, 32, 14, 24, 14},
+		{"xl-sized host", 128 << 30, 32, 13, 24, 13},
 	} {
 		mem, cpu := HostCeilings(c.memBytes, c.cores)
 		if mem != c.mem || cpu != c.cpu {
@@ -169,5 +170,42 @@ func TestSeatVCPUsIsALarge(t *testing.T) {
 	}
 	if SeatBytes != scheduler.ClassRAM("large") {
 		t.Errorf("SeatBytes %d, a large is %d bytes", SeatBytes, scheduler.ClassRAM("large"))
+	}
+	if SeatPhysicalBytes != SeatBytes+scheduler.GuestOverheadBytes {
+		t.Errorf("SeatPhysicalBytes %d, want %d", SeatPhysicalBytes, SeatBytes+scheduler.GuestOverheadBytes)
+	}
+}
+
+// I-2582: SEAT_MUX_PCT scales memory-derived seats for freeze-multiplexed
+// NVMe bare-metal hosts while keeping the CPU ceiling intact and clamping
+// out-of-range values to [MinSeatMuxPct, MaxSeatMuxPct].
+func TestHostSeatsWithMux(t *testing.T) {
+	// AX162-2: 256 GiB, 48 cores -> 28 mem seats at 100%, 36 CPU seats (placement ratio).
+	for _, c := range []struct {
+		name               string
+		memGB              int64
+		cores              int
+		muxPct             int
+		wantMem, wantCPU   int
+		wantSeats          int
+	}{
+		{"default 100", 256, 48, 100, 28, 36, 28},
+		{"zero clamps to 100", 256, 48, 0, 28, 36, 28},
+		{"below min clamps to 100", 256, 48, 50, 28, 36, 28},
+		// At mux > 100, frozen guests release vCPUs too so the placement ratio
+		// scales with mux while burstSeats stays un-muxed (40 on 48c, 56 on 64c).
+		{"bare metal 150 burst CPU binds on AX162-2", 256, 48, 150, 42, 40, 40},
+		{"bare metal 180 on D128ls_v7", 256, 64, 180, 50, 56, 50},
+		{"bare metal 150 on D128ls_v7", 256, 64, 150, 42, 56, 42},
+		{"above max clamps to 300", 256, 128, 999, 84, 121, 84},
+		{"cores unknown inherits muxed memory", 64, 0, 150, 9, 9, 9},
+	} {
+		mem, cpu := HostCeilingsWithMux(c.memGB<<30, c.cores, c.muxPct)
+		if mem != c.wantMem || cpu != c.wantCPU {
+			t.Errorf("%s: ceilings (%d, %d), want (%d, %d)", c.name, mem, cpu, c.wantMem, c.wantCPU)
+		}
+		if seats := HostSeatsWithMux(c.memGB<<30, c.cores, c.muxPct); seats != c.wantSeats {
+			t.Errorf("%s: seats %d, want %d", c.name, seats, c.wantSeats)
+		}
 	}
 }

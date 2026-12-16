@@ -73,11 +73,14 @@ var hookStateKinds = map[string]string{
 	"agent_prompted": "working",
 }
 
-// hookStates reads, per window, the state the newest hook event after
-// the sample at since says.
+// hookStates reads, per window, the state the newest windowed hook event after
+// the sample at since says. Windowless events carry a non-empty agent_id and
+// are excluded so an outside-tmux agent named "agy" cannot overwrite a real
+// tmux window named "agy" (DECISIONS I-2584).
 func (s *Server) hookStates(ctx context.Context, projectID uuid.UUID, since time.Time) (map[string]string, error) {
 	rows, err := s.d.Pool.Query(ctx, `select distinct on (tmux_window) tmux_window, kind from events
 		where project_id = $1 and ts > $2 and coalesce(tmux_window, '') <> ''
+		  and coalesce(agent_id, '') = ''
 		  and kind in ('completed', 'agent_done', 'needs_input', 'agent_question', 'agent_prompted')
 		order by tmux_window, ts desc`, projectID, since)
 	if err != nil {
@@ -615,6 +618,11 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		// remote_url (or a temporary project's checkout_remote), at its
 		// first start (DECISIONS I-1968).
 		Clone bool `json:"clone"`
+		// SwapFreezeProjectID / SwapFreezeProjectIDs freeze running
+		// machines on the same plan before admitting this create
+		// (DECISIONS I-2581).
+		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
+		SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
@@ -721,21 +729,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	// The compute gate (I-289): a plan, its memory for this class and its
-	// disk for the new volume. No waitlist gate here since I-290: checkout
-	// is where the seats question is answered.
+	// Validate non-memory preconditions BEFORE freezing any swap victims so
+	// an invalid create never freezes the user's running machines first.
 	onOwn, err := s.createsOnOwnHost(ctx, u.ID, placement, pin)
 	if err != nil {
-		return err
-	}
-	if err := s.gate(r, u, billing.Request{Class: body.Class, Disk: true, AddHeldBytes: billing.NewProjectHeldBytes, VolumeBytes: volume, OwnHost: onOwn}); err != nil {
-		return err
-	}
-	// A plan that sells no memory on repose's own hosts cannot ask for
-	// one (DECISIONS I-1366): placement would refuse it as `capacity`,
-	// which is a sentence about the fleet and no answer to a user who
-	// asked for the fleet on purpose.
-	if err := s.checkHostedAllowed(r, u, placement); err != nil {
 		return err
 	}
 	if u.CancelledAt != nil {
@@ -748,6 +745,73 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	cloneRepo, checkout, err := s.createClone(ctx, u, body.Clone, body.RemoteURL, body.CheckoutRemote, volume)
 	if err != nil {
 		return err
+	}
+	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
+		if err := s.checkHostedAllowed(r, u, placement); err != nil {
+			return err
+		}
+		// Pre-check project cap before freezing victims (re-checked under row lock in tx).
+		var preCount int
+		if err := s.d.Pool.QueryRow(ctx, "select count(*) from projects where user_id = $1 and "+countsTowardLimit, u.ID).Scan(&preCount); err != nil {
+			return err
+		}
+		if preCount >= limits.Projects {
+			return projectLimitError(preCount, limits.Projects, 1)
+		}
+		if _, err := s.swapFreezeProjects(r, u, uuid.Nil, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs); err != nil {
+			return err
+		}
+	}
+	// The compute gate (I-289): a plan, its memory for this class and its
+	// disk for the new volume. When an account with no plan creates its first
+	// cloud machine and qualifies for a cardless Cloud Solo trial (I-2361),
+	// activate the trial atomically inside the create transaction below so
+	// failed creates never burn trial days.
+	autoActivateCloudTrial := false
+	gateReq := billing.Request{Class: body.Class, Disk: true, AddHeldBytes: billing.NewProjectHeldBytes, VolumeBytes: volume, OwnHost: onOwn}
+	if err := s.gate(r, u, gateReq); err != nil {
+		var apiErr *Error
+		if !onOwn && errors.As(err, &apiErr) && apiErr.Code == "payment_required" {
+			if reason, _ := apiErr.Detail["reason"].(string); reason == billing.ReasonSubscriptionRequired {
+				u = s.refreshGitHubForTrial(ctx, u, true)
+				st, evalErr := billing.EvaluateCloudTrial(ctx, s.d.Pool, u, s.d.Gate.Config(), s.trialSeats(), s.now())
+				if evalErr != nil {
+					return evalErr
+				}
+				if st.Eligible {
+					if billing.ClassMemoryGB(body.Class) > billing.Solo.MemoryGB {
+						return withDetail(errf("payment_required",
+							"Your %s free trial runs %d GB at once and an %s machine needs %d GB. Use large or smaller, or choose %s at %s.",
+							billing.Solo.Name, billing.Solo.MemoryGB, body.Class, billing.ClassMemoryGB(body.Class), billing.SmallestFor(body.Class).Name, s.d.Gate.Config().BillingURL()),
+							map[string]any{"reason": billing.ReasonPlanLimit, "plan": billing.Solo.ID, "limit_gb": billing.Solo.MemoryGB, "cloud_trial": st.JSON()})
+					}
+					if volume > int64(st.DiskGB)<<30 {
+						return withDetail(errf("payment_required",
+							"Your %s free trial has %d GB of disk, so one project's disk can be at most %d GB. Choose a plan at %s.",
+							billing.Solo.Name, st.DiskGB, st.DiskGB, s.d.Gate.Config().BillingURL()),
+							map[string]any{"reason": billing.ReasonDiskLimit, "plan": billing.Solo.ID, "limit_gb": st.DiskGB, "cloud_trial": st.JSON()})
+					}
+					autoActivateCloudTrial = true
+				} else if st.Reason == billing.CloudTrialReasonTrialSeatsFull {
+					return withDetail(errf("payment_required",
+						"Free cloud trial spots are full right now. Start immediately with a card at %s, or join the waitlist.",
+						s.d.Gate.Config().BillingURL()),
+						map[string]any{"reason": billing.ReasonSubscriptionRequired, "cloud_trial": st.JSON()})
+				}
+			}
+		}
+		if !autoActivateCloudTrial {
+			return err
+		}
+	}
+	// A plan that sells no memory on repose's own hosts cannot ask for
+	// one (DECISIONS I-1366): placement would refuse it as `capacity`,
+	// which is a sentence about the fleet and no answer to a user who
+	// asked for the fleet on purpose.
+	if !autoActivateCloudTrial {
+		if err := s.checkHostedAllowed(r, u, placement); err != nil {
+			return err
+		}
 	}
 	pid := store.NewID()
 	fragment := DefaultFragment
@@ -762,14 +826,60 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	)
 	err = db.InTx(ctx, s.d.Pool, func(tx db.Tx) error {
 		opParams = nil // a retried transaction starts again
+		if autoActivateCloudTrial {
+			_, st, actErr := billing.ActivateCloudTrialTx(ctx, tx, s.trialSeats(), s.d.Gate.Config(), u, s.now())
+			if actErr != nil {
+				switch {
+				case errors.Is(actErr, billing.ErrCloudTrialSeatsFull):
+					return withDetail(errf("payment_required",
+						"Free cloud trial spots are full right now. Start immediately with a card at %s, or join the waitlist.",
+						s.d.Gate.Config().BillingURL()),
+						map[string]any{"reason": billing.ReasonSubscriptionRequired, "cloud_trial": st.JSON()})
+				case errors.Is(actErr, billing.ErrCloudTrialFleetFull):
+					return withDetail(errf("payment_required",
+						"repose is full; no seats are free. Join the waitlist at %s.",
+						s.d.Gate.Config().BillingURL()),
+						map[string]any{"reason": billing.ReasonSubscriptionRequired, "cloud_trial": st.JSON()})
+				case errors.Is(actErr, billing.ErrPassActive):
+					// A concurrent request activated the trial first; re-check the gate below.
+				default:
+					return withDetail(errf("payment_required", "Choose a plan at %s first.", s.d.Gate.Config().BillingURL()),
+						map[string]any{"reason": billing.ReasonSubscriptionRequired, "cloud_trial": st.JSON()})
+				}
+			}
+		}
+		// Serialize fleet creates per user under LockPlanMemory and re-check the
+		// billing gate inside the transaction so concurrent POST /v1/projects
+		// cannot race past the 8 GB RAM or 50 GB disk caps (DECISIONS I-2362).
+		if !onOwn && s.d.Gate != nil {
+			if err := billing.LockPlanMemory(ctx, tx, u.ID); err != nil {
+				return err
+			}
+			if gerr := s.d.Gate.CheckIn(ctx, tx, u, gateReq); gerr != nil {
+				var ref *billing.Refusal
+				if errors.As(gerr, &ref) {
+					return withDetail(errf("payment_required", "%s", ref.Message), ref.Detail)
+				}
+				return gerr
+			}
+		}
 		// The project count is checked under a row lock on the user so two
-		// creates cannot both pass.
+		// creates cannot both pass. Unpaid cardless cloud trials cap live
+		// projects at 5 to bound thin-volume disk amplification (I-2362).
 		var count int
 		if err := tx.QueryRow(ctx, "select count(*) from projects where user_id = (select id from users where id = $1 for update) and "+countsTowardLimit, u.ID).Scan(&count); err != nil {
 			return err
 		}
-		if count >= limits.Projects {
-			return projectLimitError(count, limits.Projects, 1)
+		maxProjects := limits.Projects
+		if !onOwn && s.d.Gate != nil {
+			if activeTrial, terr := billing.ActivePass(ctx, tx, u.ID, s.now()); terr == nil && activeTrial != nil && activeTrial.IsCloudTrial() {
+				if sub, serr := billing.LiveSubscription(ctx, tx, u.ID); serr == nil && sub == nil && maxProjects > 5 {
+					maxProjects = 5
+				}
+			}
+		}
+		if count >= maxProjects {
+			return projectLimitError(count, maxProjects, 1)
 		}
 		// Placement answers before the row is written (DECISIONS
 		// I-1390): a refusal is this request's 503 and leaves nothing
@@ -995,6 +1105,18 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 	if body.Checkout != nil && !checkoutname.Valid(*body.Checkout) {
 		return errf("invalid", "checkout must be a folder name of letters, digits, '.', '_' and '-', at most 100 characters, or empty")
 	}
+	// Hosted fleet machines always rest when idle and cannot be pinned awake
+	// via the public API (DECISIONS I-2354). Turning keep_awake off (false)
+	// remains accepted everywhere, and own-hardware projects keep the toggle.
+	if body.KeepAwake != nil && *body.KeepAwake {
+		onOwn, err := billing.OnOwnHost(ctx, s.d.Pool, p.ID)
+		if err != nil {
+			return err
+		}
+		if !onOwn {
+			return errf("invalid", "hosted machines rest when idle and cannot be pinned awake")
+		}
+	}
 	// Checked before any field is written (review pass 1): an agent this
 	// machine's base does not ship is not its default.
 	if body.Agent != nil {
@@ -1096,6 +1218,29 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if body.KeepAwake != nil {
+		if *body.KeepAwake && s.d.Gate != nil && s.d.Gate.Enforce {
+			u := userFrom(ctx)
+			if u.BillingStatus != "exempt" {
+				if onOwn, err := billing.OnOwnHost(ctx, s.d.Pool, p.ID); err != nil {
+					return err
+				} else if !onOwn {
+					sub, err := billing.LiveSubscription(ctx, s.d.Pool, u.ID)
+					if err != nil {
+						return err
+					}
+					if sub == nil {
+						if pass, err := billing.ActivePass(ctx, s.d.Pool, u.ID, s.now()); err != nil {
+							return err
+						} else if pass != nil && pass.IsCloudTrial() {
+							return withDetail(errf("payment_required",
+								"Keep awake requires a paid plan. Free cloud trial machines rest after idle time; choose a plan at %s.",
+								s.d.Gate.Config().BillingURL()),
+								map[string]any{"reason": "keep_awake_trial"})
+						}
+					}
+				}
+			}
+		}
 		if _, err := s.d.Pool.Exec(ctx, "update projects set keep_awake = $2 where id = $1", p.ID, *body.KeepAwake); err != nil {
 			return err
 		}
@@ -1302,19 +1447,173 @@ func SnapshotAtRisk(h *store.Host) bool {
 	return used*100 >= h.PoolBytes*SnapshotMarkPct
 }
 
-// wakeProject is POST /projects/:id/wake (DECISIONS I-1682):
+// freezeProject is POST /projects/:id/freeze (DECISIONS I-2581):
+// pauses (if awake) and saves a running machine's memory to encrypted disk
+// immediately so its plan and host RAM are freed without killing processes.
+func (s *Server) freezeProject(w http.ResponseWriter, r *http.Request) error {
+	p, err := s.userProject(r)
+	if err != nil {
+		return err
+	}
+	if p.State != "running" {
+		return withDetail(errf("conflict", "%s is %s; freeze needs a running machine", p.Slug, p.State),
+			map[string]any{"reason": "freeze_not_running", "why_not": "not_running"})
+	}
+	if p.RestingSince != nil && p.RestingTier != nil && *p.RestingTier == "frozen" && p.RestingTierAt != nil && !p.RestingTierAt.Before(*p.RestingSince) {
+		writeJSON(w, http.StatusOK, map[string]any{"frozen": true, "already_frozen": true})
+		return nil
+	}
+	if s.d.Engine == nil {
+		return errf("internal", "freezing is not configured on this api")
+	}
+	out, err := s.d.Engine.Freeze(r.Context(), p.ID, "user")
+	if err != nil {
+		return freezeFailed(p.ID, p.Slug, err, false)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"frozen": true, "already_frozen": out.AlreadyFrozen})
+	return nil
+}
+
+type swapFreezeBody struct {
+	SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
+	SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
+}
+
+// swapFreezeProjects validates and freezes the requested running machines
+// owned by u before starting, waking, or creating another machine
+// (DECISIONS I-2581). Runs BEFORE taking LockPlanMemory so a 1-45 s disk
+// snapshot never holds a Postgres transaction open; if any freeze fails,
+// the victim stays intact and the caller aborts cleanly.
+func (s *Server) swapFreezeProjects(r *http.Request, u *store.User, targetID uuid.UUID, single string, multi []string) ([]string, error) {
+	ctx := r.Context()
+	raw := make([]string, 0, len(multi)+1)
+	if strings.TrimSpace(single) != "" {
+		raw = append(raw, strings.TrimSpace(single))
+	}
+	for _, id := range multi {
+		if t := strings.TrimSpace(id); t != "" {
+			raw = append(raw, t)
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 16 {
+		return nil, errf("invalid", "at most 16 machines may be swapped at once")
+	}
+	seen := make(map[uuid.UUID]bool, len(raw))
+	victims := make([]*store.Project, 0, len(raw))
+	tok := tokenFrom(ctx)
+	for _, sID := range raw {
+		vid, err := uuid.Parse(sID)
+		if err != nil {
+			return nil, errf("invalid", "swap_freeze_project_id is not a valid project id")
+		}
+		if seen[vid] {
+			continue
+		}
+		seen[vid] = true
+		if targetID != uuid.Nil && vid == targetID {
+			return nil, errf("invalid", "cannot freeze the target machine being opened")
+		}
+		if tok != nil && tok.ProjectID != nil && *tok.ProjectID != vid {
+			return nil, withDetail(errf("forbidden", "this token is for one project, not this one"),
+				map[string]any{"reason": "token_project", "project_id": tok.ProjectID.String()})
+		}
+		vp, err := store.GetProject(ctx, s.d.Pool, vid)
+		if err != nil {
+			return nil, err
+		}
+		if vp.UserID != u.ID || vp.DestroyedAt != nil {
+			return nil, db.ErrNotFound
+		}
+		if vp.State != "running" {
+			return nil, withDetail(errf("conflict", "could not freeze %s: it is %s", vp.Slug, vp.State),
+				map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "not_running"})
+		}
+		// Pre-check all victims' host freeze capability and open ops before
+		// freezing the first victim so multi-victim swaps avoid partial freezes.
+		alreadyFrozen := vp.RestingSince != nil && vp.RestingTier != nil && *vp.RestingTier == "frozen" && vp.RestingTierAt != nil && !vp.RestingTierAt.Before(*vp.RestingSince)
+		if !alreadyFrozen {
+			var canFreeze bool
+			var openOp bool
+			if vp.HostID != nil {
+				_ = s.d.Pool.QueryRow(ctx, `select state = 'ready' and 'freeze' = any(features) from hosts where id = $1`, *vp.HostID).Scan(&canFreeze)
+			}
+			if !canFreeze {
+				return nil, withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", vp.Slug),
+					map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "no_key"})
+			}
+			_ = s.d.Pool.QueryRow(ctx, `select exists(select 1 from ops where project_id = $1 and state in ('pending', 'running'))`, vp.ID).Scan(&openOp)
+			if openOp {
+				return nil, withDetail(errf("conflict", "could not freeze %s: another operation is in progress", vp.Slug),
+					map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "command_in_flight"})
+			}
+		}
+		victims = append(victims, vp)
+	}
+	if s.d.Engine == nil {
+		return nil, errf("internal", "freezing is not configured on this api")
+	}
+	swapped := make([]string, 0, len(victims))
+	for _, vp := range victims {
+		if vp.RestingSince != nil && vp.RestingTier != nil && *vp.RestingTier == "frozen" && vp.RestingTierAt != nil && !vp.RestingTierAt.Before(*vp.RestingSince) {
+			swapped = append(swapped, vp.ID.String())
+			continue
+		}
+		if _, err := s.d.Engine.Freeze(ctx, vp.ID, "swap"); err != nil {
+			return nil, freezeFailed(vp.ID, vp.Slug, err, true)
+		}
+		swapped = append(swapped, vp.ID.String())
+	}
+	return swapped, nil
+}
+
+func freezeFailed(pid uuid.UUID, slug string, err error, swap bool) error {
+	reason := "freeze_failed"
+	if swap {
+		reason = "swap_freeze_failed"
+	}
+	var fr *ops.FreezeRefused
+	if errors.As(err, &fr) {
+		return withDetail(errf("conflict", "could not freeze %s: %s", slug, fr.Error()),
+			map[string]any{"reason": reason, "project_id": pid.String(), "slug": slug, "why_not": fr.WhyNot})
+	}
+	if errors.Is(err, ops.ErrOpInProgress) {
+		return withDetail(errf("conflict", "could not freeze %s: another operation is in progress", slug),
+			map[string]any{"reason": reason, "project_id": pid.String(), "slug": slug, "why_not": "command_in_flight"})
+	}
+	if errors.Is(err, ops.ErrFreezeTimeout) {
+		return withDetail(errf("unavailable", "freezing %s did not finish in time", slug),
+			map[string]any{"reason": reason, "project_id": pid.String(), "slug": slug, "why_not": "timeout"})
+	}
+	return err
+}
+
+// wakeProject is POST /projects/:id/wake (DECISIONS I-1682, I-2581):
 // a resting machine is woken now, as the gateway's first connection would
-// wake it. The CLI sends it the moment it reads a resting machine, so the
-// wake runs beside the ssh handshake instead of after it. A machine that
-// is not resting answers was_resting false at once.
+// wake it. Optionally accepts swap_freeze_project_id(s) to freeze running
+// machines first when switching on a full plan.
 func (s *Server) wakeProject(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.userProject(r)
 	if err != nil {
 		return err
 	}
+	var body swapFreezeBody
+	if err := decodeOptional(r, &body); err != nil {
+		return err
+	}
 	if p.State != "running" || p.RestingSince == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"was_resting": false, "wake_ms": 0})
 		return nil
+	}
+	u := userFrom(r.Context())
+	var swapped []string
+	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
+		swapped, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
+		if err != nil {
+			return err
+		}
 	}
 	waker := s.userWake()
 	if waker == nil {
@@ -1327,7 +1626,11 @@ func (s *Server) wakeProject(w http.ResponseWriter, r *http.Request) error {
 	if wf := res.GetWaitsFor(); wf != "" {
 		return withDetail(errf("conflict", "%s", waitsSentence(r.Context(), s, p, wf)), map[string]any{"reason": "waits_for_" + wf})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"was_resting": res.GetWasResting(), "wake_ms": res.GetWakeMs()})
+	out := map[string]any{"was_resting": res.GetWasResting(), "wake_ms": res.GetWakeMs()}
+	if len(swapped) > 0 {
+		out["swapped_project_ids"] = swapped
+	}
+	writeJSON(w, http.StatusOK, out)
 	return nil
 }
 
@@ -1336,7 +1639,33 @@ func (s *Server) startProject(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	var body swapFreezeBody
+	if err := decodeOptional(r, &body); err != nil {
+		return err
+	}
 	u := userFrom(r.Context())
+	var swapped []string
+	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
+		// Pre-check target startability before freezing victims so a stale or
+		// duplicate start request never freezes a running machine needlessly.
+		switch p.State {
+		case "stopped", "error":
+		case "running":
+			dead, derr := s.guestdDead(r.Context(), p)
+			if derr != nil {
+				return derr
+			}
+			if !dead {
+				return errf("conflict", "%s is already running", p.Slug)
+			}
+		default:
+			return errf("conflict", "%s is %s; wait for it to settle", p.Slug, p.State)
+		}
+		swapped, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
+		if err != nil {
+			return err
+		}
+	}
 	// The checks and the op are lifecycle.Start's, which the resume after
 	// a host reboot shares (DECISIONS I-645); it takes the project's row
 	// lock before it counts the open ops.
@@ -1358,11 +1687,15 @@ func (s *Server) startProject(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.d.Engine.Kick()
+	out := map[string]any{"op_id": res.OpID, "restart": res.Restart}
 	if res.Create {
-		writeJSON(w, http.StatusAccepted, map[string]any{"op_id": res.OpID, "restart": false, "create": true})
-		return nil
+		out["restart"] = false
+		out["create"] = true
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"op_id": res.OpID, "restart": res.Restart})
+	if len(swapped) > 0 {
+		out["swapped_project_ids"] = swapped
+	}
+	writeJSON(w, http.StatusAccepted, out)
 	return nil
 }
 

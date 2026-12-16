@@ -1,8 +1,11 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -17,7 +20,8 @@
 	let menuOpen = $state(false);
 	let renaming = $state(false);
 	let renameDraft = $state('');
-	let confirmDelete = $state(false);
+	let pendingDeleteThread = $state<{ machine: string; id: string; title: string } | null>(null);
+	let busyDeleteThread = $state(false);
 	let switcherEl = $state<HTMLDivElement | null>(null);
 	let menuEl = $state<HTMLDivElement | null>(null);
 	let headerWidth = $state(0);
@@ -127,7 +131,16 @@
 	$effect(() => {
 		void thread?.id;
 		renaming = false;
-		confirmDelete = false;
+		if (!untrack(() => busyDeleteThread)) {
+			pendingDeleteThread = null;
+		}
+	});
+
+	$effect(() => {
+		if (!pendingDeleteThread) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busyDeleteThread) pendingDeleteThread = null;
+		});
 	});
 
 	let themeLabel = $derived(
@@ -147,7 +160,6 @@
 
 	function closeMenu(): void {
 		menuOpen = false;
-		confirmDelete = false;
 	}
 
 	function handleWindowClick(e: MouseEvent): void {
@@ -243,13 +255,27 @@
 		void workspaceStore.settleThread(thread.machine, thread.id, !thread.settled);
 	}
 
-	async function handleDeleteThread(): Promise<void> {
+	function requestDeleteThread(): void {
 		if (!thread) return;
+		pendingDeleteThread = {
+			machine: thread.machine,
+			id: thread.id,
+			title: thread.title || ''
+		};
 		closeMenu();
+	}
+
+	async function handleDeleteThread(): Promise<void> {
+		const target = pendingDeleteThread;
+		if (!target || busyDeleteThread) return;
+		busyDeleteThread = true;
 		try {
-			await workspaceStore.deleteThread(thread.machine, thread.id);
+			await workspaceStore.deleteThread(target.machine, target.id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Delete failed');
+		} finally {
+			busyDeleteThread = false;
+			pendingDeleteThread = null;
 		}
 	}
 
@@ -571,28 +597,6 @@
 					/>
 					<button type="submit" class="mob-rename-save ws-interactive">Save</button>
 				</form>
-			{:else if confirmDelete && thread}
-				<div class="mob-confirm-del">
-					<p>Delete this thread?</p>
-					<div class="mob-confirm-btns">
-						<button
-							type="button"
-							class="mob-confirm-btn ws-interactive"
-							onclick={() => {
-								confirmDelete = false;
-							}}
-						>
-							Cancel
-						</button>
-						<button
-							type="button"
-							class="mob-confirm-btn mob-confirm-btn--danger ws-interactive"
-							onclick={() => void handleDeleteThread()}
-						>
-							Delete
-						</button>
-					</div>
-				</div>
 			{:else}
 				{#if !isPreUpdate && mobileView !== 'inbox'}
 					<button
@@ -689,10 +693,7 @@
 						type="button"
 						role="menuitem"
 						class="mob-sheet-item mob-sheet-item--danger ws-interactive"
-						onclick={(e) => {
-							e.stopPropagation();
-							confirmDelete = true;
-						}}
+						onclick={requestDeleteThread}
 					>
 						<Icons name="trash" size={16} />
 						<span>Delete</span>
@@ -889,7 +890,6 @@
 					aria-expanded={menuOpen}
 					onclick={() => {
 						switcherOpen = false;
-						confirmDelete = false;
 						menuOpen = !menuOpen;
 					}}
 				>
@@ -897,114 +897,101 @@
 				</button>
 				{#if menuOpen}
 					<div class="overflow-menu" role="menu">
-						{#if confirmDelete && thread}
-							<div class="menu-confirm">
-								<p>Delete this thread?</p>
-								<div class="menu-confirm-btns">
-									<button
-										type="button"
-										class="menu-confirm-btn ws-interactive"
-										onclick={(e) => {
-											e.stopPropagation();
-											confirmDelete = false;
-										}}
-									>
-										Cancel
-									</button>
-									<button
-										type="button"
-										class="menu-confirm-btn menu-confirm-btn--danger ws-interactive"
-										onclick={() => void handleDeleteThread()}
-									>
-										Delete
-									</button>
-								</div>
-							</div>
-						{:else}
-							{#if thread && !isDraft}
+						{#if thread && !isDraft}
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={openFind}
+							>
+								<Icons name="search" size={13} />
+								<span>Find in thread</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={startRename}
+							>
+								<Icons name="edit" size={13} />
+								<span>Rename</span>
+							</button>
+							{#if (thread.turn_count ?? 0) > 0}
+								{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
 								<button
 									type="button"
 									role="menuitem"
 									class="menu-item ws-interactive"
-									onclick={openFind}
+									disabled={regenerating}
+									onclick={() => void handleRegenerateTitle()}
 								>
-									<Icons name="search" size={13} />
-									<span>Find in thread</span>
+									<Icons name="refresh" size={13} />
+									<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
 								</button>
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={startRename}
-								>
-									<Icons name="edit" size={13} />
-									<span>Rename</span>
-								</button>
-								{#if (thread.turn_count ?? 0) > 0}
-									{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
-									<button
-										type="button"
-										role="menuitem"
-										class="menu-item ws-interactive"
-										disabled={regenerating}
-										onclick={() => void handleRegenerateTitle()}
-									>
-										<Icons name="refresh" size={13} />
-										<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
-									</button>
-								{/if}
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={togglePin}
-								>
-									<Icons name="pin" size={13} />
-									<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-								</button>
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={handleMarkDone}
-								>
-									<Icons name="check" size={13} />
-									<span>{thread.settled ? 'Reopen' : 'Mark done'}</span>
-								</button>
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={copyLink}
-								>
-									<Icons name="link" size={13} />
-									<span>Copy link</span>
-								</button>
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item menu-item--danger ws-interactive"
-									onclick={(e) => {
-										e.stopPropagation();
-										confirmDelete = true;
-									}}
-								>
-									<Icons name="trash" size={13} />
-									<span>Delete</span>
-								</button>
-								<div class="menu-divider"></div>
 							{/if}
-							<a href={resolve('/projects')} role="menuitem" class="menu-item ws-interactive">
-								<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={13} />
-								<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
-							</a>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={togglePin}
+							>
+								<Icons name="pin" size={13} />
+								<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={handleMarkDone}
+							>
+								<Icons name="check" size={13} />
+								<span>{thread.settled ? 'Reopen' : 'Mark done'}</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={copyLink}
+							>
+								<Icons name="link" size={13} />
+								<span>Copy link</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item menu-item--danger ws-interactive"
+								onclick={requestDeleteThread}
+							>
+								<Icons name="trash" size={13} />
+								<span>Delete</span>
+							</button>
+							<div class="menu-divider"></div>
 						{/if}
+						<a href={resolve('/projects')} role="menuitem" class="menu-item ws-interactive">
+							<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={13} />
+							<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
+						</a>
 					</div>
 				{/if}
 			</div>
 		</div>
 	</header>
 {/if}
+
+<ConfirmDialog
+	open={pendingDeleteThread !== null}
+	title="Delete thread?"
+	description={pendingDeleteThread ? deleteThreadDescription(pendingDeleteThread.title) : undefined}
+	confirmLabel="Delete"
+	busyLabel="Deleting…"
+	tone="danger"
+	busy={busyDeleteThread}
+	testid="ws-confirm-delete-thread"
+	onconfirm={() => void handleDeleteThread()}
+	onclose={() => {
+		if (!busyDeleteThread) pendingDeleteThread = null;
+	}}
+/>
 
 <style>
 	/* ---------- Desktop Top Header (48px, uniform 28px controls) ---------- */
@@ -1335,40 +1322,6 @@
 		color: var(--hk-err);
 	}
 
-	.menu-confirm {
-		padding: 8px;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-	}
-	.menu-confirm p {
-		margin: 0;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink);
-	}
-	.menu-confirm-btns {
-		display: flex;
-		justify-content: flex-end;
-		gap: 6px;
-	}
-	.menu-confirm-btn {
-		height: 28px;
-		padding: 0 10px;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.menu-confirm-btn--danger {
-		border-color: transparent;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
-	}
-
 	.menu-divider {
 		height: 1px;
 		margin: 4px 0;
@@ -1409,41 +1362,6 @@
 		font-size: var(--ws-text-md);
 		font-weight: 500;
 		cursor: pointer;
-	}
-
-	.mob-confirm-del {
-		display: flex;
-		flex-direction: column;
-		gap: 10px;
-		padding: 10px 6px;
-	}
-	.mob-confirm-del p {
-		margin: 0;
-		font-size: var(--ws-text-base);
-		font-weight: 500;
-		color: var(--ws-ink);
-	}
-	.mob-confirm-btns {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 8px;
-	}
-	.mob-confirm-btn {
-		height: 40px;
-		min-width: 44px;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.mob-confirm-btn--danger {
-		border-color: transparent;
-		background: var(--hk-err);
-		color: var(--hk-on-err);
 	}
 
 	/* ---------- Mobile Top Header (Single-row 48px Translucent Glass) ---------- */

@@ -28,6 +28,7 @@ type fakeAPI struct {
 	deliveries []Delivery
 	held       []Delivery
 	wakeErr    error
+	wakeHook   func(ctx context.Context, projectID string) error
 }
 
 func newFakeAPI() *fakeAPI {
@@ -57,9 +58,15 @@ func (f *fakeAPI) ProjectState(_ context.Context, projectID string) (*ProjectSta
 	return &c, nil
 }
 
-func (f *fakeAPI) WebhookWake(_ context.Context, projectID string) error {
+func (f *fakeAPI) WebhookWake(ctx context.Context, projectID string) error {
 	f.calls.Add(1)
 	f.wakes.Add(1)
+	f.mu.Lock()
+	hook := f.wakeHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, projectID)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.wakeErr != nil {
