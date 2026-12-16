@@ -49,7 +49,7 @@ func TestPublicAPIDocNamesRealRoutes(t *testing.T) {
 	// proxy/ticket/preview routes (I-2083, I-2087) are dashboard login
 	// routes. A browser's push subscription (I-1926) is made by the page
 	// in that browser.
-	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel|passes/\{code\})$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
+	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^(GET|PUT) /me/workspace-state$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel|passes/\{code\})$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
 	for _, r := range documented {
 		key := r.Method + " " + r.Path
 		if strings.HasPrefix(r.Path, "/internal") || absentOK.MatchString(key) {

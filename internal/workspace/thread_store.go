@@ -22,8 +22,9 @@ const (
 // matches and Workspace starts a fresh session with prior-turn context instead
 // of resuming stale provider state.
 type providerSession struct {
-	SessionID string `json:"session_id"`
-	TurnCount int    `json:"turn_count"`
+	SessionID       string `json:"session_id"`
+	TurnCount       int    `json:"turn_count"`
+	SurfaceHintSent bool   `json:"surface_hint_sent,omitempty"`
 }
 
 type persistedThreadRecord struct {
@@ -276,6 +277,10 @@ func reconcilePersistedSummary(sum *ThreadSummary) bool {
 	if sum.Status == "working" || sum.Status == "needs_you" {
 		sum.Status = "idle"
 		sum.StatusLine = ""
+		changed = true
+	}
+	if sum.WaitingBackground {
+		sum.WaitingBackground = false
 		changed = true
 	}
 	wantBucket := BucketReady

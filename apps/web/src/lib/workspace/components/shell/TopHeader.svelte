@@ -6,6 +6,7 @@
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import SegmentedControl from './SegmentedControl.svelte';
@@ -138,6 +139,11 @@
 		const next = order[(order.indexOf(theme.choice) + 1) % order.length];
 		setTheme(next);
 	}
+
+	$effect(() => {
+		if (!compact || !menuOpen) return;
+		return transientOverlayRegistry.register(closeMenu);
+	});
 
 	function closeMenu(): void {
 		menuOpen = false;

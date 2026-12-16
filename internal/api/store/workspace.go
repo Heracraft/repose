@@ -62,3 +62,34 @@ func ProjectRestingTier(ctx context.Context, q Querier, p *Project) (string, err
 	}
 	return "paused", nil
 }
+
+// UserWorkspaceState is a user_workspace_state row (0085, DECISIONS I-2349):
+// per-account synced Workspace UI organization and preferences.
+type UserWorkspaceState struct {
+	UserID    uuid.UUID `db:"user_id"`
+	Revision  int64     `db:"revision"`
+	State     []byte    `db:"state"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+const userWorkspaceStateCols = "user_id, revision, state, updated_at"
+
+// GetUserWorkspaceState returns the user's synced Workspace state row, or
+// db.ErrNotFound when the user has not saved any state yet.
+func GetUserWorkspaceState(ctx context.Context, q Querier, userID uuid.UUID) (*UserWorkspaceState, error) {
+	return one[UserWorkspaceState](ctx, q, "select "+userWorkspaceStateCols+" from user_workspace_state where user_id = $1", userID)
+}
+
+// SaveUserWorkspaceState inserts or updates the user's Workspace state row at
+// the given revision and returns the stored row. Callers hold a row lock on
+// users(id) and verify optimistic concurrency before calling.
+func SaveUserWorkspaceState(ctx context.Context, q Querier, userID uuid.UUID, revision int64, stateJSON []byte) (*UserWorkspaceState, error) {
+	return one[UserWorkspaceState](ctx, q, `
+		insert into user_workspace_state (user_id, revision, state, updated_at)
+		values ($1, $2, $3::jsonb, now())
+		on conflict (user_id) do update
+		  set revision = excluded.revision,
+		      state = excluded.state,
+		      updated_at = now()
+		returning `+userWorkspaceStateCols, userID, revision, stateJSON)
+}

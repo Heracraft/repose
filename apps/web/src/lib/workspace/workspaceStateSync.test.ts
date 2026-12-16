@@ -1,0 +1,360 @@
+import { describe, expect, it } from 'vitest';
+import {
+	applySyncedStateToSidebarOrg,
+	buildSyncedWorkspaceState,
+	defaultSyncedWorkspaceState,
+	defaultWorkspaceSyncMeta,
+	hasNonDefaultWorkspaceState,
+	loadWorkspaceSyncMeta,
+	mergeFirstSyncState,
+	normalizeSyncedWorkspaceState,
+	reconcileRemoteWorkspaceState,
+	saveWorkspaceSyncMeta,
+	syncedStatesEqual,
+	threeWayMergeWorkspaceState,
+	WORKSPACE_SYNC_META_KEY,
+	type SyncedThreadGroup,
+	type SyncedWorkspaceState
+} from './workspaceStateSync';
+import { defaultSidebarOrgState } from './sidebarOrg';
+
+function makeGroup(
+	id: string,
+	name: string,
+	threadKeys: string[] = [],
+	opts?: Partial<SyncedThreadGroup>
+): SyncedThreadGroup {
+	return {
+		id,
+		name,
+		pinned: false,
+		collapsed: false,
+		thread_keys: threadKeys,
+		created_at: '2026-12-15T10:00:00.000Z',
+		updated_at: '2026-12-15T10:00:00.000Z',
+		...opts
+	};
+}
+
+function makeMemoryStorage(): Storage {
+	const map = new Map<string, string>();
+	return {
+		get length() {
+			return map.size;
+		},
+		clear() {
+			map.clear();
+		},
+		getItem(key: string) {
+			return map.has(key) ? (map.get(key) ?? null) : null;
+		},
+		key(index: number) {
+			return Array.from(map.keys())[index] ?? null;
+		},
+		removeItem(key: string) {
+			map.delete(key);
+		},
+		setItem(key: string, value: string) {
+			map.set(key, value);
+		}
+	};
+}
+
+describe('workspaceStateSync', () => {
+	it('bootstraps canonical browser state when server is uninitialized (rev 0)', () => {
+		const local: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			sort_mode: 'created_at',
+			groups: [makeGroup('grp-1', 'Core', ['m1:t1', 'm2:t2'], { pinned: true })],
+			collapsed_machines: { m3: true },
+			always_expand_thinking: true,
+			chat_font_size: 16
+		};
+		const res = reconcileRemoteWorkspaceState(
+			local,
+			defaultWorkspaceSyncMeta(),
+			{ user_id: 'user-a', revision: 0, updated_at: null, state: null },
+			'"ws-rev-0"'
+		);
+
+		expect(res.needsPush).toBe(true);
+		expect(res.changedLocal).toBe(false);
+		expect(res.baseRevision).toBe(0);
+		expect(res.nextMeta.userId).toBe('user-a');
+		expect(res.nextMeta.dirty).toBe(true);
+		expect(res.state.groups).toHaveLength(1);
+		expect(res.state.groups[0].name).toBe('Core');
+	});
+
+	it('does NOT seed empty default state from a fresh device (e.g. phone opening first)', () => {
+		const local = defaultSyncedWorkspaceState();
+		const res = reconcileRemoteWorkspaceState(
+			local,
+			defaultWorkspaceSyncMeta(),
+			{ user_id: 'user-a', revision: 0, updated_at: null, state: null },
+			'"ws-rev-0"'
+		);
+
+		expect(hasNonDefaultWorkspaceState(local)).toBe(false);
+		expect(res.needsPush).toBe(false);
+		expect(res.changedLocal).toBe(false);
+		expect(res.nextMeta.revision).toBe(0);
+		expect(res.nextMeta.dirty).toBe(false);
+	});
+
+	it('preserves canonical desktop groups on first sync even if phone bumped rev 1 first', () => {
+		const phoneServerState: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [],
+			visited_at: { 'm1:t1': 5000 }
+		};
+		const desktopLocalState: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [
+				makeGroup('grp-front', 'Frontend', ['m1:t1', 'm1:t2'], { pinned: true }),
+				makeGroup('grp-ops', 'Ops', ['m2:t9'])
+			],
+			visited_at: { 'm1:t1': 2000, 'm2:t9': 3000 }
+		};
+
+		const res = reconcileRemoteWorkspaceState(
+			desktopLocalState,
+			defaultWorkspaceSyncMeta(), // never synced before (revision: 0)
+			{
+				user_id: 'user-a',
+				revision: 1,
+				updated_at: '2026-12-15T21:00:00Z',
+				state: phoneServerState
+			},
+			'"ws-rev-1"'
+		);
+
+		expect(res.needsPush).toBe(true);
+		expect(res.baseRevision).toBe(1);
+		expect(res.state.groups.map((g) => g.id)).toEqual(['grp-front', 'grp-ops']);
+		expect(res.state.rail_group_mode).toBe('groups');
+		expect(res.state.visited_at['m1:t1']).toBe(5000);
+		expect(res.state.visited_at['m2:t9']).toBe(3000);
+	});
+
+	it('fresh phone adopts canonical server state cleanly with no push', () => {
+		const canonical: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			rail_group_mode: 'groups',
+			groups: [makeGroup('grp-1', 'Mobile & Web', ['m1:t1'])],
+			always_expand_thinking: true,
+			default_model: {
+				global: { agent: 'claude', model: 'claude-sonnet-4-6', effort: 'high' },
+				by_machine: { m1: { agent: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } }
+			}
+		};
+
+		const res = reconcileRemoteWorkspaceState(
+			defaultSyncedWorkspaceState(),
+			defaultWorkspaceSyncMeta(),
+			{
+				user_id: 'user-a',
+				revision: 1,
+				updated_at: '2026-12-15T21:10:00Z',
+				state: canonical
+			},
+			'"ws-rev-1"'
+		);
+
+		expect(res.changedLocal).toBe(true);
+		expect(res.needsPush).toBe(false);
+		expect(res.nextMeta.revision).toBe(1);
+		expect(res.nextMeta.dirty).toBe(false);
+		expect(syncedStatesEqual(res.state, canonical)).toBe(true);
+	});
+
+	it('does not leak groups across accounts when user_id changes in the same browser', () => {
+		const userALocal: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [makeGroup('grp-a', 'User A Secret Group', ['m1:t1'])]
+		};
+		const meta = {
+			...defaultWorkspaceSyncMeta(),
+			userId: 'user-a',
+			revision: 3,
+			dirty: true,
+			baseState: userALocal
+		};
+		const userBServer: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [makeGroup('grp-b', 'User B Group', ['m9:t9'])]
+		};
+
+		const res = reconcileRemoteWorkspaceState(
+			userALocal,
+			meta,
+			{
+				user_id: 'user-b',
+				revision: 2,
+				updated_at: '2026-12-15T21:20:00Z',
+				state: userBServer
+			},
+			'"ws-rev-2"'
+		);
+
+		expect(res.needsPush).toBe(false);
+		expect(res.changedLocal).toBe(true);
+		expect(res.nextMeta.userId).toBe('user-b');
+		expect(res.state.groups.map((g) => g.id)).toEqual(['grp-b']);
+	});
+
+	it('three-way merge honors remote group deletion without zombie resurrection while keeping local edits', () => {
+		const base: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [
+				makeGroup('grp-del', 'To Delete', ['m1:t1']),
+				makeGroup('grp-keep', 'Keep', ['m1:t2'])
+			]
+		};
+		// Phone deletes grp-del and creates grp-phone.
+		const server: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-phone', 'From Phone', ['m2:t5'], { updated_at: '2026-12-15T11:00:00.000Z' }),
+				makeGroup('grp-keep', 'Keep', ['m1:t2'])
+			]
+		};
+		// Desktop renames grp-keep and creates grp-desk while stale.
+		const local: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-desk', 'From Desktop', ['m3:t6'], { updated_at: '2026-12-15T11:05:00.000Z' }),
+				makeGroup('grp-del', 'To Delete', ['m1:t1']),
+				makeGroup('grp-keep', 'Keep Renamed', ['m1:t2'], { updated_at: '2026-12-15T11:02:00.000Z' })
+			]
+		};
+
+		const merged = threeWayMergeWorkspaceState(base, local, server);
+
+		expect(merged.groups.find((g) => g.id === 'grp-del')).toBeUndefined();
+		expect(merged.groups.find((g) => g.id === 'grp-phone')?.thread_keys).toEqual(['m2:t5']);
+		expect(merged.groups.find((g) => g.id === 'grp-desk')?.thread_keys).toEqual(['m3:t6']);
+		expect(merged.groups.find((g) => g.id === 'grp-keep')?.name).toBe('Keep Renamed');
+	});
+
+	it('three-way merge honors thread move exclusively and clears unseen completions once visited on any device', () => {
+		const base: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			groups: [
+				makeGroup('grp-a', 'Group A', ['m1:t1', 'm1:t2']),
+				makeGroup('grp-b', 'Group B', ['m1:t3'])
+			],
+			visited_at: { 'm1:t1': 1000 },
+			completed_unseen_at: { 'm1:t1': 2000 }
+		};
+		// Phone visits m1:t1 (clearing unseen badge) and adds m1:t4 to Group B.
+		const server: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-a', 'Group A', ['m1:t1', 'm1:t2']),
+				makeGroup('grp-b', 'Group B', ['m1:t3', 'm1:t4'], {
+					updated_at: '2026-12-15T12:00:00.000Z'
+				})
+			],
+			visited_at: { 'm1:t1': 3000 },
+			completed_unseen_at: {}
+		};
+		// Desktop moves m1:t2 from Group A into Group B.
+		const local: SyncedWorkspaceState = {
+			...base,
+			groups: [
+				makeGroup('grp-a', 'Group A', ['m1:t1'], { updated_at: '2026-12-15T12:01:00.000Z' }),
+				makeGroup('grp-b', 'Group B', ['m1:t3', 'm1:t2'], {
+					updated_at: '2026-12-15T12:01:00.000Z'
+				})
+			],
+			visited_at: { 'm1:t1': 1000 },
+			completed_unseen_at: { 'm1:t1': 2000 }
+		};
+
+		const merged = threeWayMergeWorkspaceState(base, local, server);
+
+		expect(merged.groups.find((g) => g.id === 'grp-a')?.thread_keys).toEqual(['m1:t1']);
+		expect(merged.groups.find((g) => g.id === 'grp-b')?.thread_keys).toEqual([
+			'm1:t3',
+			'm1:t4',
+			'm1:t2'
+		]);
+		expect(merged.visited_at['m1:t1']).toBe(3000);
+		expect(merged.completed_unseen_at['m1:t1']).toBeUndefined();
+	});
+
+	it('preserves local workingSince when applying synced state to SidebarOrgState', () => {
+		const org = buildSyncedWorkspaceState({
+			org: {
+				...defaultSidebarOrgState(),
+				sortMode: 'created_at',
+				showWorkingShelf: true,
+				visitedAt: { 'm1:t1': 1234 },
+				workingSince: { 'm1:t2': 9999 }
+			},
+			railGroupMode: 'groups',
+			collapsedMachines: { m1: true },
+			alwaysExpandThinking: false,
+			chatFontSize: 14,
+			defaultModel: { byMachine: {} }
+		});
+		const applied = applySyncedStateToSidebarOrg(org, { 'm1:t2': 9999 });
+		expect(applied.sortMode).toBe('created_at');
+		expect(applied.showWorkingShelf).toBe(true);
+		expect(applied.workingSince).toEqual({ 'm1:t2': 9999 });
+	});
+
+	it('persists and reloads WorkspaceSyncMeta safely and tolerates corrupt storage', () => {
+		const storage = makeMemoryStorage();
+		const state = normalizeSyncedWorkspaceState({
+			rail_group_mode: 'groups',
+			groups: [makeGroup('g1', 'Focus', ['m1:t1'])]
+		});
+		saveWorkspaceSyncMeta(
+			{
+				version: 1,
+				userId: 'u1',
+				revision: 4,
+				etag: '"ws-rev-4"',
+				syncedAt: '2026-12-15T22:00:00Z',
+				dirty: false,
+				baseState: state
+			},
+			storage
+		);
+
+		const loaded = loadWorkspaceSyncMeta(storage);
+		expect(loaded.userId).toBe('u1');
+		expect(loaded.revision).toBe(4);
+		expect(loaded.etag).toBe('"ws-rev-4"');
+		expect(loaded.baseState?.groups[0].id).toBe('g1');
+
+		storage.setItem(WORKSPACE_SYNC_META_KEY, '{not-json');
+		expect(loadWorkspaceSyncMeta(storage)).toEqual(defaultWorkspaceSyncMeta());
+	});
+
+	it('mergeFirstSyncState unions groups from both devices and deduplicates contested threads', () => {
+		const local = normalizeSyncedWorkspaceState({
+			groups: [
+				makeGroup('g-local', 'Local Group', ['m1:t1', 'm1:t2'], {
+					updated_at: '2026-12-15T15:00:00.000Z'
+				})
+			]
+		});
+		const server = normalizeSyncedWorkspaceState({
+			groups: [
+				makeGroup('g-server', 'Server Group', ['m1:t2', 'm1:t3'], {
+					updated_at: '2026-12-15T14:00:00.000Z'
+				})
+			]
+		});
+		const merged = mergeFirstSyncState(local, server);
+		expect(merged.groups.map((g) => g.id)).toEqual(['g-server', 'g-local']);
+		// g-local has newer updated_at so it owns contested m1:t2.
+		expect(merged.groups.find((g) => g.id === 'g-local')?.thread_keys).toEqual(['m1:t1', 'm1:t2']);
+		expect(merged.groups.find((g) => g.id === 'g-server')?.thread_keys).toEqual(['m1:t3']);
+	});
+});

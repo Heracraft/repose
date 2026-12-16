@@ -133,21 +133,103 @@ type acpTurnSink struct {
 	runner   *ThreadRunner
 	machine  string
 	threadID string
-	turnID   string
 	workDir  string
 	homeDir  string
 	access   AccessMode
 
 	mu                  sync.Mutex
+	turnID              string
 	stepsByID           map[string]ToolStep
+	stepTurnID          map[string]string
 	hydrator            *agyTranscriptHydrator
 	lastSubagentRefresh time.Time
+	lastParentActivity  time.Time
+	waitingBG           bool
+	hadBackgroundWork   bool
 	subagentStartOffset int
 	subagentOrdinal     map[string]int
 	activeThinkID       string
 	thinkCounter        int
 	emittedText         bool
 	contextTokens       int64
+}
+
+func (s *acpTurnSink) currentTurnID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnID
+}
+
+func (s *acpTurnSink) recordStepTurnLocked(stepID string) {
+	if stepID == "" || s.turnID == "" {
+		return
+	}
+	if s.stepTurnID == nil {
+		s.stepTurnID = make(map[string]string)
+	}
+	if s.stepTurnID[stepID] == "" {
+		s.stepTurnID[stepID] = s.turnID
+	}
+}
+
+func (s *acpTurnSink) stepOwnerTurnLocked(stepID string) string {
+	if s.stepTurnID != nil {
+		if tid := s.stepTurnID[stepID]; tid != "" {
+			return tid
+		}
+	}
+	return s.turnID
+}
+
+func (s *acpTurnSink) switchTurn(nextTurnID string) {
+	s.closeActiveThink()
+	s.mu.Lock()
+	s.turnID = nextTurnID
+	s.waitingBG = false
+	s.lastParentActivity = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *acpTurnSink) runningCountsLocked() (runningSubagents, runningForeground int) {
+	for _, st := range s.stepsByID {
+		if st.Status != "running" {
+			continue
+		}
+		if st.Kind == "subagent" {
+			runningSubagents++
+		} else if st.Kind != "think" {
+			runningForeground++
+		}
+	}
+	return runningSubagents, runningForeground
+}
+
+func (s *acpTurnSink) tickBackgroundWait() {
+	s.mu.Lock()
+	runningSub, _ := s.runningCountsLocked()
+	s.mu.Unlock()
+	if runningSub == 0 {
+		return
+	}
+	s.refreshRunningSubagents()
+
+	var (
+		notifyWaiting bool
+		targetTurnID  string
+		bgCount       int
+	)
+	s.mu.Lock()
+	runningSub, runningFG := s.runningCountsLocked()
+	if runningSub > 0 && runningFG == 0 && !s.waitingBG && !s.lastParentActivity.IsZero() && time.Since(s.lastParentActivity) >= 900*time.Millisecond {
+		s.waitingBG = true
+		notifyWaiting = true
+		targetTurnID = s.turnID
+		bgCount = runningSub
+	}
+	s.mu.Unlock()
+	if notifyWaiting && s.runner != nil {
+		s.runner.setActiveWaitingBackground(s.machine, s.threadID, targetTurnID, true, bgCount)
+	}
 }
 
 type agyACPProcess struct {
@@ -506,9 +588,11 @@ func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
 func startACPProcess(ctx context.Context, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
 	cmd := exec.Command(binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	env := withWorkspaceEnv(os.Environ())
 	if homeDir != "" {
-		cmd.Env = replaceOrAppendEnv(os.Environ(), "HOME", homeDir)
+		env = replaceOrAppendEnv(env, "HOME", homeDir)
 	}
+	cmd.Env = env
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
@@ -928,7 +1012,7 @@ func (s *acpTurnSink) handleElicitationRequest(reqID string, parsed acpElicitati
 		s.ctx,
 		s.machine,
 		s.threadID,
-		s.turnID,
+		s.currentTurnID(),
 		suffix,
 		agent,
 		parsed.Message,
@@ -1011,7 +1095,7 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 		s.ctx,
 		s.machine,
 		s.threadID,
-		s.turnID,
+		s.currentTurnID(),
 		suffix,
 		toolName,
 		rawInput,
@@ -1057,8 +1141,16 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 			s.closeActiveThink()
 			s.mu.Lock()
 			s.emittedText = true
+			s.lastParentActivity = time.Now()
+			activeTID := s.turnID
+			wasWaiting := s.waitingBG
+			s.waitingBG = false
+			bgCount, _ := s.runningCountsLocked()
 			s.mu.Unlock()
-			s.runner.emitDelta(s.machine, s.threadID, s.turnID, chunk.Text)
+			if wasWaiting && s.runner != nil {
+				s.runner.setActiveWaitingBackground(s.machine, s.threadID, activeTID, false, bgCount)
+			}
+			s.runner.emitDelta(s.machine, s.threadID, activeTID, chunk.Text)
 			s.refreshRunningSubagents()
 		}
 
@@ -1069,6 +1161,11 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 		}
 		if len(head.Content) > 0 && json.Unmarshal(head.Content, &chunk) == nil && chunk.Text != "" {
 			s.mu.Lock()
+			s.lastParentActivity = time.Now()
+			activeTID := s.turnID
+			wasWaiting := s.waitingBG
+			s.waitingBG = false
+			bgCount, _ := s.runningCountsLocked()
 			if s.activeThinkID == "" {
 				s.thinkCounter++
 				id := fmt.Sprintf("step-agy-think-%d", s.thinkCounter)
@@ -1081,15 +1178,23 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 					Status: "running",
 				}
 				s.stepsByID[id] = st
+				s.recordStepTurnLocked(id)
 				s.mu.Unlock()
-				s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+				if wasWaiting && s.runner != nil {
+					s.runner.setActiveWaitingBackground(s.machine, s.threadID, activeTID, false, bgCount)
+				}
+				s.runner.emitStep(s.machine, s.threadID, activeTID, st)
 			} else {
 				id := s.activeThinkID
 				st := s.stepsByID[id]
 				st.Output = truncateUTF8(st.Output+chunk.Text, maxToolOutputLen)
 				s.stepsByID[id] = st
+				ownerTID := s.stepOwnerTurnLocked(id)
 				s.mu.Unlock()
-				s.runner.emitStepDelta(s.machine, s.threadID, s.turnID, id, chunk.Text)
+				if wasWaiting && s.runner != nil {
+					s.runner.setActiveWaitingBackground(s.machine, s.threadID, activeTID, false, bgCount)
+				}
+				s.runner.emitStepDelta(s.machine, s.threadID, ownerTID, id, chunk.Text)
 			}
 		}
 
@@ -1143,8 +1248,9 @@ func (s *acpTurnSink) closeActiveThink() {
 		st.Label = "Thought"
 		st.Status = "ok"
 		s.stepsByID[id] = st
+		ownerTID := s.stepOwnerTurnLocked(id)
 		s.mu.Unlock()
-		s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+		s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 		return
 	}
 	s.mu.Unlock()
@@ -1277,8 +1383,33 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 	}
 
 	s.stepsByID[key] = st
+	if !exists {
+		s.recordStepTurnLocked(key)
+	} else {
+		s.recordStepTurnLocked(key)
+	}
+	ownerTID := s.stepOwnerTurnLocked(key)
+	activeTID := s.turnID
+	s.lastParentActivity = time.Now()
+	wasWaiting := s.waitingBG
+	if st.Kind != "subagent" {
+		s.waitingBG = false
+	}
+	runningSub, _ := s.runningCountsLocked()
+	hasBG := runningSub > 0
+	bgChanged := hasBG != s.hadBackgroundWork || hasBG
+	s.hadBackgroundWork = hasBG
+	if !hasBG {
+		s.waitingBG = false
+	}
 	s.mu.Unlock()
-	s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+	if wasWaiting && st.Kind != "subagent" && s.runner != nil {
+		s.runner.setActiveWaitingBackground(s.machine, s.threadID, activeTID, false, runningSub)
+	}
+	if bgChanged && s.runner != nil {
+		s.runner.setActiveBackgroundWork(s.machine, s.threadID, activeTID, hasBG, runningSub)
+	}
+	s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 }
 
 func (s *acpTurnSink) refreshRunningSubagents() {
@@ -1299,7 +1430,11 @@ func (s *acpTurnSink) refreshRunningSubagents() {
 	}
 	s.lastSubagentRefresh = time.Now()
 	s.hydrator.refresh()
-	var updated []ToolStep
+	type stepEmit struct {
+		turnID string
+		step   ToolStep
+	}
+	var updated []stepEmit
 	for _, k := range runningKeys {
 		st := s.stepsByID[k]
 		if st.SubagentID == "" {
@@ -1312,12 +1447,23 @@ func (s *acpTurnSink) refreshRunningSubagents() {
 		}
 		if s.hydrator.hydrateSubagentStep(&st, s.workDir, s.homeDir) {
 			s.stepsByID[k] = st
-			updated = append(updated, st)
+			updated = append(updated, stepEmit{turnID: s.stepOwnerTurnLocked(k), step: st})
 		}
 	}
+	runningSub, _ := s.runningCountsLocked()
+	hasBG := runningSub > 0
+	bgChanged := hasBG != s.hadBackgroundWork
+	s.hadBackgroundWork = hasBG
+	if !hasBG {
+		s.waitingBG = false
+	}
+	activeTID := s.turnID
 	s.mu.Unlock()
-	for _, st := range updated {
-		s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+	for _, u := range updated {
+		s.runner.emitStep(s.machine, s.threadID, u.turnID, u.step)
+	}
+	if bgChanged && s.runner != nil {
+		s.runner.setActiveBackgroundWork(s.machine, s.threadID, activeTID, hasBG, runningSub)
 	}
 }
 
@@ -1695,6 +1841,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}
 	}
 
+	createdFreshSession := false
 	if sessionID == "" {
 		newCtx, cancelNew := context.WithTimeout(ctx, agyACPRPCTimeout)
 		var newRes acpSessionResult
@@ -1718,6 +1865,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			return res, nil
 		}
 		sessionID = newRes.SessionID
+		createdFreshSession = true
 		configOpts = newRes.ConfigOptions
 		proc.mu.Lock()
 		proc.loaded[sessionID] = true
@@ -1817,6 +1965,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		homeDir:             spec.HomeDir,
 		access:              spec.AccessMode,
 		stepsByID:           make(map[string]ToolStep),
+		stepTurnID:          make(map[string]string),
 		hydrator:            hydrator,
 		subagentStartOffset: subagentStartOffset,
 		subagentOrdinal:     make(map[string]int),
@@ -1832,7 +1981,8 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	}
 	defer func() {
 		if m.runner != nil {
-			m.runner.setActiveModeHook(machine, threadID, turnID, nil)
+			m.runner.setActiveModeHook(machine, threadID, sink.currentTurnID(), nil)
+			m.runner.setActiveLiveInjector(machine, threadID, sink.currentTurnID(), nil)
 		}
 		proc.mu.Lock()
 		if proc.sinks[sessionID] == sink {
@@ -1841,9 +1991,22 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		proc.mu.Unlock()
 	}()
 
-	// 4. Send session/prompt; cancel cleanly via session/cancel if ctx is cancelled.
+	// 4. Send session/prompt; support non-destructive live prompt injection on
+	//    agy ACP (which resolves the waiting prompt cleanly without cancelling
+	//    running background subagents) and cancel via session/cancel on ctx.Done().
+	if (spec.InlineSurfaceHint || createdFreshSession) && spec.SurfaceHint != "" && !strings.HasPrefix(strings.TrimSpace(spec.RawPrompt), "/") {
+		if injected, ok := prependInlineSurfaceHint(promptText, spec.SurfaceHint); ok {
+			promptText = injected
+			res.SurfaceHintSent = true
+		}
+	}
+	type acpPromptOutcome struct {
+		gen int
+		res acpPromptResult
+		err error
+	}
 	promptBlocks := buildACPPromptBlocks(promptText, spec.Mentions, spec.Attachments)
-	promptDone := make(chan struct{})
+	promptResultCh := make(chan acpPromptOutcome, 8)
 	var promptRes acpPromptResult
 	var promptErr error
 
@@ -1853,37 +2016,101 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	rpcCtx, cancelRPC := context.WithCancel(context.Background())
 	defer cancelRPC()
 
-	go func() {
-		defer close(promptDone)
-		promptErr = proc.call(rpcCtx, "session/prompt", map[string]any{
-			"sessionId": sessionID,
-			"prompt":    promptBlocks,
-		}, &promptRes)
-	}()
-
-	select {
-	case <-promptDone:
-	case <-ctx.Done():
-		// Detach sink immediately so no late chunks leak into the stopped turn.
-		proc.mu.Lock()
-		if proc.sinks[sessionID] == sink {
-			delete(proc.sinks, sessionID)
-		}
-		proc.mu.Unlock()
-		_ = proc.notify("session/cancel", map[string]any{"sessionId": sessionID})
-		select {
-		case <-promptDone:
-		case <-time.After(5 * time.Second):
-			cancelRPC()
-			// Server did not acknowledge cancel in time: evict the session from
-			// loaded state (and send session/close if supported) so the next
-			// turn reloads cleanly instead of colliding with an in-flight RPC.
-			proc.evictSession(sessionID)
-		}
-		res.Cancelled = true
-		return res, nil
+	var promptMu sync.Mutex
+	promptGen := 1
+	promptClosed := false
+	launchPrompt := func(gen int, blocks []map[string]any) {
+		go func() {
+			var pr acpPromptResult
+			perr := proc.call(rpcCtx, "session/prompt", map[string]any{
+				"sessionId": sessionID,
+				"prompt":    blocks,
+			}, &pr)
+			promptResultCh <- acpPromptOutcome{gen: gen, res: pr, err: perr}
+		}()
 	}
 
+	if m.runner != nil && m.agent == AgentAgy {
+		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
+			promptMu.Lock()
+			if promptClosed || !proc.isAlive() {
+				promptMu.Unlock()
+				return errors.New("agy acp prompt already closed")
+			}
+			promptGen++
+			nextGen := promptGen
+			promptMu.Unlock()
+
+			sink.switchTurn(in.TurnID)
+			blocks := buildACPPromptBlocks(in.Text, in.Mentions, in.Attachments)
+			launchPrompt(nextGen, blocks)
+			return nil
+		})
+	}
+
+	launchPrompt(1, promptBlocks)
+
+	bgTicker := time.NewTicker(600 * time.Millisecond)
+	defer bgTicker.Stop()
+
+promptLoop:
+	for {
+		select {
+		case out := <-promptResultCh:
+			promptMu.Lock()
+			curGen := promptGen
+			if out.gen == curGen {
+				promptClosed = true
+			}
+			promptMu.Unlock()
+			if out.gen < curGen {
+				// Earlier prompt resolved cleanly after a live follow-up prompt took over.
+				continue
+			}
+			promptRes = out.res
+			promptErr = out.err
+			break promptLoop
+		case <-bgTicker.C:
+			sink.tickBackgroundWait()
+		case <-ctx.Done():
+			promptMu.Lock()
+			promptClosed = true
+			targetGen := promptGen
+			promptMu.Unlock()
+			// Detach sink immediately so no late chunks leak into the stopped turn.
+			proc.mu.Lock()
+			if proc.sinks[sessionID] == sink {
+				delete(proc.sinks, sessionID)
+			}
+			proc.mu.Unlock()
+			_ = proc.notify("session/cancel", map[string]any{"sessionId": sessionID})
+			cancelDeadline := time.NewTimer(5 * time.Second)
+		waitCancelAck:
+			for {
+				select {
+				case out := <-promptResultCh:
+					if out.gen >= targetGen {
+						break waitCancelAck
+					}
+				case <-cancelDeadline.C:
+					cancelRPC()
+					// Server did not acknowledge cancel in time: evict the session from
+					// loaded state (and send session/close if supported) so the next
+					// turn reloads cleanly instead of colliding with an in-flight RPC.
+					proc.evictSession(sessionID)
+					break waitCancelAck
+				}
+			}
+			cancelDeadline.Stop()
+			res.Cancelled = true
+			return res, nil
+		}
+	}
+
+	if m.runner != nil {
+		m.runner.setActiveLiveInjector(machine, threadID, sink.currentTurnID(), nil)
+		m.runner.setActiveBackgroundWork(machine, threadID, sink.currentTurnID(), false, 0)
+	}
 	sink.closeActiveThink()
 
 	// Final companion transcript.jsonl pass for routed Orchestrator model + subagent replies (agy only).
@@ -1893,6 +2120,11 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			res.ExecutedModel = hydrator.lastExecutedModel
 		}
 	}
+	type finalEmit struct {
+		turnID string
+		step   ToolStep
+	}
+	var finalHydrated []finalEmit
 	sink.mu.Lock()
 	if hydrator != nil {
 		for k, st := range sink.stepsByID {
@@ -1907,14 +2139,22 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				}
 				if hydrator.hydrateSubagentStep(&st, workDir, spec.HomeDir) {
 					sink.stepsByID[k] = st
-					m.runner.emitStep(machine, threadID, turnID, st)
+					finalHydrated = append(finalHydrated, finalEmit{turnID: sink.stepOwnerTurnLocked(k), step: st})
 				}
 			}
 		}
 	}
 	res.ContextTokens = sink.contextTokens
 	stepsSnapshot := sink.stepsByID
+	stepTurnSnapshot := make(map[string]string, len(sink.stepTurnID))
+	for k, v := range sink.stepTurnID {
+		stepTurnSnapshot[k] = v
+	}
+	finalTurnID := sink.turnID
 	sink.mu.Unlock()
+	for _, fh := range finalHydrated {
+		m.runner.emitStep(machine, threadID, fh.turnID, fh.step)
+	}
 
 	if promptErr != nil {
 		if !proc.isAlive() {
@@ -1946,6 +2186,6 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}
 	}
 
-	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsSnapshot, res.ErrMsg != "")
+	finalizeRunningStepsByTurn(m.runner, machine, threadID, finalTurnID, stepsSnapshot, stepTurnSnapshot, res.ErrMsg != "")
 	return res, nil
 }

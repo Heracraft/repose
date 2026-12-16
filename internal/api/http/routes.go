@@ -121,7 +121,10 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "GET /v1/browser/stream", s.browserStream)
 	// Hosted Workspace proxy, stream tickets and Option A1 app previews
 	// (DECISIONS I-2083, I-2087). The two stream routes carry no project id:
-	// the cookie ticket names the project.
+	// the cookie ticket names the project. Account-wide Workspace UI state
+	// syncs across browsers, mobile and desktop (DECISIONS I-2349).
+	s.route(m, "GET /v1/me/workspace-state", a(s.getWorkspaceState))
+	s.route(m, "PUT /v1/me/workspace-state", a(s.putWorkspaceState))
 	s.route(m, "POST /v1/projects/{id}/workspace/stream-ticket", a(s.mintWorkspaceStreamTicket))
 	s.route(m, "GET /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
 	s.route(m, "POST /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))

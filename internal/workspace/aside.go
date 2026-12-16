@@ -250,7 +250,7 @@ func buildAsidePrompt(thread *ThreadDetail, machine, workDir, branch, question s
 	var b strings.Builder
 	b.WriteString("You are answering a quick, ephemeral side question (/btw) from the user.\n")
 	b.WriteString("Rules:\n")
-	b.WriteString("- Answer concisely and directly in markdown.\n")
+	b.WriteString("- Answer concisely and directly in Markdown. Repose Workspace renders fenced mermaid/pele diagrams, GFM tables, GitHub alerts, carousel blocks, and clickable file:///abs/path#L10-L20 links.\n")
 	b.WriteString("- Read-only: do NOT call tools, run shell commands, or edit files.\n")
 	b.WriteString("- Use the thread context below and your general knowledge. If a detail is not in the provided context, say so plainly.\n\n")
 
@@ -558,7 +558,7 @@ func execAsideCLI(ctx context.Context, spec asideRunSpec) (asideExecResult, erro
 	if spec.WorkDir != "" {
 		cmd.Dir = spec.WorkDir
 	}
-	env := os.Environ()
+	env := withWorkspaceEnv(os.Environ())
 	if spec.HomeDir != "" {
 		env = replaceOrAppendEnv(env, "HOME", spec.HomeDir)
 	}

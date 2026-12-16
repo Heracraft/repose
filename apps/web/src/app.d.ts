@@ -5,6 +5,9 @@ declare global {
 		// interface Error {}
 		// interface Locals {}
 		// interface PageData {}
+		interface PageState {
+			ws?: import('$lib/workspace/shallowRouter').WorkspaceHistoryEntry;
+		}
 		// interface Platform {}
 	}
 }

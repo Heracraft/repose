@@ -22,14 +22,42 @@ var (
 	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
 )
 
+type liveMessageInput struct {
+	TurnID      string
+	Text        string
+	Mentions    []string
+	Attachments []AttachmentRef
+}
+
 type activeRun struct {
 	cancel               context.CancelFunc
 	turnID               string
+	ownedTurns           map[string]bool // all turnIDs owned by this live process/session run
 	agent                AgentKind
 	setMode              func(AccessMode)
+	injectLive           func(liveMessageInput) error
+	waitingBackground    bool // true when parent finished responding and is waiting on background subagents
+	hasBackgroundWork    bool // true while background subagents/tasks are active in this run
 	done                 chan struct{} // closed when executeTurn exits teardown
 	consumedPendingPrior string        // preserved on steer/cancel if turn did not establish a session
 	consumedSkipPrior    bool
+}
+
+func (a *activeRun) ownsTurn(turnID string) bool {
+	if a == nil || turnID == "" {
+		return false
+	}
+	return a.turnID == turnID || a.ownedTurns[turnID]
+}
+
+func (a *activeRun) addOwnedTurn(turnID string) {
+	if a == nil || turnID == "" {
+		return
+	}
+	if a.ownedTurns == nil {
+		a.ownedTurns = make(map[string]bool, 4)
+	}
+	a.ownedTurns[turnID] = true
 }
 
 type toolApprovalDecision struct {
@@ -538,10 +566,208 @@ func (r *ThreadRunner) Close() {
 func (r *ThreadRunner) setActiveModeHook(machine, threadID, turnID string, fn func(AccessMode)) {
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
-	if act, ok := r.active[k]; ok && act != nil && act.turnID == turnID {
+	if act, ok := r.active[k]; ok && act != nil && act.ownsTurn(turnID) {
 		act.setMode = fn
 	}
 	r.mu.Unlock()
+}
+
+// setActiveLiveInjector registers (or clears when fn is nil) a non-destructive
+// live message injection callback on the active run for (machine, threadID).
+func (r *ThreadRunner) setActiveLiveInjector(machine, threadID, turnID string, fn func(liveMessageInput) error) {
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if act, ok := r.active[k]; ok && act != nil && act.ownsTurn(turnID) {
+		act.injectLive = fn
+	}
+	r.mu.Unlock()
+}
+
+func waitingBackgroundStatusLine(bgCount int) string {
+	switch {
+	case bgCount == 1:
+		return "Waiting on background subagent"
+	case bgCount > 1:
+		return fmt.Sprintf("Waiting on %d background subagents", bgCount)
+	default:
+		return "Waiting on background work"
+	}
+}
+
+// setActiveBackgroundWork updates whether the active run currently has running
+// background subagents/tasks (even while the parent itself is still active).
+func (r *ThreadRunner) setActiveBackgroundWork(machine, threadID, turnID string, hasBG bool, bgCount int) {
+	k := threadKey(machine, threadID)
+	var patch CompactMutationResponse
+	shouldPublish := false
+	r.mu.Lock()
+	if act, ok := r.active[k]; ok && act != nil && act.ownsTurn(turnID) {
+		act.hasBackgroundWork = hasBG
+		if td := r.managed[k]; td != nil {
+			if !hasBG && (act.waitingBackground || td.WaitingBackground) {
+				act.waitingBackground = false
+				td.WaitingBackground = false
+				if strings.HasPrefix(td.StatusLine, "Waiting on ") {
+					td.StatusLine = "Responding"
+				}
+				td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				patch = buildCompactMutationLocked(td, -1)
+				shouldPublish = true
+			} else if hasBG && act.waitingBackground {
+				nextLine := waitingBackgroundStatusLine(bgCount)
+				if td.StatusLine != nextLine {
+					td.StatusLine = nextLine
+					td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					patch = buildCompactMutationLocked(td, -1)
+					shouldPublish = true
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+	if shouldPublish {
+		r.publishThreadPatch(patch)
+	}
+}
+
+// setActiveWaitingBackground marks whether the active run's parent agent has
+// finished its own reply and is now waiting on background subagents/tasks.
+// When transitioning into waiting with a non-empty queue and a live injector,
+// the next queued message is injected immediately instead of waiting for
+// background subagents to finish.
+func (r *ThreadRunner) setActiveWaitingBackground(machine, threadID, turnID string, waiting bool, bgCount int) {
+	k := threadKey(machine, threadID)
+	var (
+		patch          CompactMutationResponse
+		shouldPublish  bool
+		drainInjectFn  func(liveMessageInput) error
+		drainInput     liveMessageInput
+		drainPrevTurn  string
+		drainAct       *activeRun
+		drainQueuedMsg QueuedMessage
+	)
+
+	r.mu.Lock()
+	act, ok := r.active[k]
+	td := r.managed[k]
+	if !ok || act == nil || td == nil || !act.ownsTurn(turnID) {
+		r.mu.Unlock()
+		return
+	}
+
+	if waiting {
+		act.hasBackgroundWork = true
+		// If the user already queued a follow-up while the parent was finishing,
+		// drain and inject it immediately into the live session.
+		if len(td.Queue) > 0 && act.injectLive != nil && !r.closed && !r.deleted[k] {
+			drainQueuedMsg = td.Queue[0]
+			td.Queue = td.Queue[1:]
+			drainInjectFn = act.injectLive
+			drainPrevTurn = act.turnID
+			drainAct = act
+
+			if eff := normalizeEffort(drainQueuedMsg.Effort); eff != "" {
+				td.Effort = eff
+			}
+			for i := range td.Turns {
+				if td.Turns[i].Streaming {
+					td.Turns[i].Streaming = false
+				}
+			}
+			nowStr := time.Now().UTC().Format(time.RFC3339)
+			nextTurnID := "turn-" + shortRandHex(5)
+			turnAgent := td.Agent
+			if turnAgent == "" {
+				turnAgent = AgentClaude
+			}
+			nextAtts := normalizeAttachmentRefs(drainQueuedMsg.Attachments)
+			td.Turns = append(td.Turns, Turn{
+				ID:          nextTurnID,
+				Index:       len(td.Turns),
+				Prompt:      drainQueuedMsg.Text,
+				PeerOrigin:  clonePeerOrigin(drainQueuedMsg.PeerOrigin),
+				CreatedAt:   nowStr,
+				Steps:       []ToolStep{},
+				AssistantMD: "",
+				Streaming:   true,
+				EditedFiles: []string{},
+				Attachments: nextAtts,
+				AccessMode:  td.AccessMode,
+				Agent:       turnAgent,
+			})
+			td.TurnCount = len(td.Turns)
+			td.Settled = false
+			td.Status = "working"
+			td.Bucket = BucketActive
+			td.WaitingBackground = false
+			td.StatusLine = "Responding"
+			td.UpdatedAt = nowStr
+			act.waitingBackground = false
+			act.addOwnedTurn(drainPrevTurn)
+			act.addOwnedTurn(nextTurnID)
+			act.turnID = nextTurnID
+			r.markPersistDirtyLocked(machine, threadID)
+			patch = buildCompactMutationLocked(td, len(td.Turns)-1)
+			drainInput = liveMessageInput{
+				TurnID:      nextTurnID,
+				Text:        drainQueuedMsg.Text,
+				Mentions:    cloneSlice(drainQueuedMsg.Mentions),
+				Attachments: nextAtts,
+			}
+		} else {
+			nextLine := waitingBackgroundStatusLine(bgCount)
+			if !act.waitingBackground || !td.WaitingBackground || td.StatusLine != nextLine {
+				act.waitingBackground = true
+				td.WaitingBackground = true
+				td.StatusLine = nextLine
+				td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				patch = buildCompactMutationLocked(td, -1)
+				shouldPublish = true
+			}
+		}
+	} else {
+		if act.waitingBackground || td.WaitingBackground {
+			act.waitingBackground = false
+			td.WaitingBackground = false
+			if strings.HasPrefix(td.StatusLine, "Waiting on ") {
+				td.StatusLine = "Responding"
+			}
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			patch = buildCompactMutationLocked(td, -1)
+			shouldPublish = true
+		}
+	}
+	r.mu.Unlock()
+
+	if drainInjectFn != nil {
+		go func() {
+			if err := drainInjectFn(drainInput); err != nil {
+				// Live process exited mid-drain: roll back optimistic turn and re-prepend
+				// the queued item so finishTurn drains it onto a fresh process cleanly.
+				r.mu.Lock()
+				if tdCur := r.managed[k]; tdCur != nil {
+					if n := len(tdCur.Turns); n > 0 && tdCur.Turns[n-1].ID == drainInput.TurnID {
+						tdCur.Turns = tdCur.Turns[:n-1]
+						tdCur.TurnCount = len(tdCur.Turns)
+					}
+					tdCur.Queue = append([]QueuedMessage{drainQueuedMsg}, tdCur.Queue...)
+					if curAct := r.active[k]; curAct == drainAct {
+						curAct.turnID = drainPrevTurn
+						curAct.injectLive = nil
+					}
+					r.markPersistDirtyLocked(machine, threadID)
+				}
+				r.mu.Unlock()
+				return
+			}
+			r.publishThreadPatch(patch)
+		}()
+		return
+	}
+
+	if shouldPublish {
+		r.publishThreadPatch(patch)
+	}
 }
 
 // currentAccessMode returns the thread's live AccessMode under lock so running
@@ -580,10 +806,25 @@ func (r *ThreadRunner) setProviderSessionLocked(k string, agent AgentKind, sessi
 	if r.providerSessions[k] == nil {
 		r.providerSessions[k] = make(map[AgentKind]providerSession)
 	}
+	prev := r.providerSessions[k][agent]
+	hintSent := prev.SessionID == sessionID && prev.SurfaceHintSent
 	r.providerSessions[k][agent] = providerSession{
-		SessionID: sessionID,
-		TurnCount: turnCount,
+		SessionID:       sessionID,
+		TurnCount:       turnCount,
+		SurfaceHintSent: hintSent,
 	}
+}
+
+func (r *ThreadRunner) markProviderSurfaceHintSentLocked(k string, agent AgentKind, sessionID string) {
+	if agent == "" || sessionID == "" || r.providerSessions[k] == nil {
+		return
+	}
+	ps, ok := r.providerSessions[k][agent]
+	if !ok || ps.SessionID != sessionID || ps.SurfaceHintSent {
+		return
+	}
+	ps.SurfaceHintSent = true
+	r.providerSessions[k][agent] = ps
 }
 
 // markPersistDirtyLocked queues (machine, id) for asynchronous coalesced disk
@@ -1617,6 +1858,9 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 		if ps, ok := r.providerSessions[srcKey][src.Agent]; ok {
 			if valid, _ := providerSessionValidLocked(td, src.Agent, ps, len(clonedTurns)); valid {
 				r.setProviderSessionLocked(newKey, src.Agent, ps.SessionID, ps.TurnCount)
+				if ps.SurfaceHintSent {
+					r.markProviderSurfaceHintSentLocked(newKey, src.Agent, ps.SessionID)
+				}
 				r.forkNext[newKey] = true
 			}
 		}
@@ -1793,6 +2037,121 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		return ThreadDetail{}, CompactMutationResponse{}, true, nil
 	}
 
+	// Non-destructive live injection: when the active run is waiting on
+	// background subagents (default "send" or "steer"), or actively running
+	// with background subagents and the user steers, inject the message into
+	// the live session without cancelling or killing background subagents.
+	canLiveInject := isRunning &&
+		prevAct != nil &&
+		prevAct.injectLive != nil &&
+		!req.FreshSession &&
+		!req.ApprovePlan &&
+		((prevAct.waitingBackground && (mode == "send" || mode == "steer")) ||
+			(prevAct.hasBackgroundWork && mode == "steer"))
+	if canLiveInject {
+		injectFn := prevAct.injectLive
+		prevTurnID := prevAct.turnID
+		prevWaitingBG := prevAct.waitingBackground
+		prevStatusLine := td.StatusLine
+		var prevStreamingIndices []int
+		for i := range td.Turns {
+			if td.Turns[i].Streaming {
+				td.Turns[i].Streaming = false
+				prevStreamingIndices = append(prevStreamingIndices, i)
+			}
+		}
+		if eff := normalizeEffort(req.Effort); eff != "" {
+			td.Effort = eff
+		}
+		if len(td.Turns) > 0 {
+			td.Turns[len(td.Turns)-1].PlanReady = false
+		}
+		if td.Title == "" || td.Title == "New thread" {
+			if text != "" {
+				td.Title = cleanThreadTitle(text)
+			} else if len(atts) > 0 && atts[0].Name != "" {
+				td.Title = cleanThreadTitle(atts[0].Name)
+			}
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		newTurnID := "turn-" + shortRandHex(5)
+		turnAgent := td.Agent
+		if turnAgent == "" {
+			turnAgent = AgentClaude
+		}
+		newTurn := Turn{
+			ID:          newTurnID,
+			Index:       len(td.Turns),
+			Prompt:      text,
+			PeerOrigin:  clonePeerOrigin(req.PeerOrigin),
+			CreatedAt:   nowStr,
+			Steps:       []ToolStep{},
+			AssistantMD: "",
+			Streaming:   true,
+			EditedFiles: []string{},
+			Attachments: atts,
+			AccessMode:  td.AccessMode,
+			Agent:       turnAgent,
+		}
+		td.Turns = append(td.Turns, newTurn)
+		td.TurnCount = len(td.Turns)
+		td.Settled = false
+		td.Status = "working"
+		td.Bucket = BucketActive
+		td.WaitingBackground = false
+		td.StatusLine = "Responding"
+		td.UpdatedAt = nowStr
+		prevAct.waitingBackground = false
+		prevAct.addOwnedTurn(prevTurnID)
+		prevAct.addOwnedTurn(newTurnID)
+		prevAct.turnID = newTurnID
+
+		r.markPersistDirtyLocked(machine, id)
+		compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+		var cp ThreadDetail
+		if wantFull {
+			cp = cloneThreadDetail(td)
+		}
+		r.mu.Unlock()
+
+		injectErr := injectFn(liveMessageInput{
+			TurnID:      newTurnID,
+			Text:        text,
+			Mentions:    cloneSlice(req.Mentions),
+			Attachments: atts,
+		})
+		if injectErr == nil {
+			r.publishThreadPatch(compact)
+			return cp, compact, false, nil
+		}
+
+		// Live process exited right as we tried to inject: roll back the
+		// optimistic turn and disable live injection on this expiring run,
+		// then fall back cleanly to normal dispatch.
+		r.mu.Lock()
+		if tdCur := r.managed[k]; tdCur != nil {
+			if n := len(tdCur.Turns); n > 0 && tdCur.Turns[n-1].ID == newTurnID {
+				tdCur.Turns = tdCur.Turns[:n-1]
+				tdCur.TurnCount = len(tdCur.Turns)
+			}
+			for _, idx := range prevStreamingIndices {
+				if idx >= 0 && idx < len(tdCur.Turns) && r.active[k] == prevAct {
+					tdCur.Turns[idx].Streaming = true
+				}
+			}
+			if curAct := r.active[k]; curAct == prevAct {
+				curAct.turnID = prevTurnID
+				curAct.waitingBackground = prevWaitingBG
+				curAct.injectLive = nil
+				tdCur.WaitingBackground = prevWaitingBG
+				tdCur.StatusLine = prevStatusLine
+			}
+			r.markPersistDirtyLocked(machine, id)
+		}
+		r.mu.Unlock()
+		return r.sendMessageWithOpts(ctx, machine, id, req, wantFull, deliverIfIdle)
+	}
+
 	// Only enqueue when a runner goroutine is actively executing this thread.
 	// If r.active[k] == nil (for instance, a local disk transcript modified <25s ago
 	// by an external tmux session), dispatch immediately so the message is never
@@ -1901,6 +2260,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	td.Settled = false
 	td.Status = "working"
 	td.Bucket = BucketActive
+	td.WaitingBackground = false
 	td.StatusLine = "Starting turn"
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	td.UpdatedAt = nowStr
@@ -2398,8 +2758,10 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	}
 	k := threadKey(machine, id)
 	r.mu.Lock()
+	var ownedTurns map[string]bool
 	if act, ok := r.active[k]; ok {
 		if act != nil {
+			ownedTurns = act.ownedTurns
 			if act.done != nil {
 				r.cancelling[k] = act.done
 			}
@@ -2428,9 +2790,18 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	if len(td.Turns) > 0 {
 		turnIdx = len(td.Turns) - 1
 		finalizeInterruptedTurnLocked(&td.Turns[turnIdx], true)
+		if len(ownedTurns) > 0 {
+			for i := 0; i < turnIdx; i++ {
+				if ownedTurns[td.Turns[i].ID] {
+					td.Turns[i].Streaming = false
+					finalizeRunningTurnStepsLocked(&td.Turns[i], "Stopped by user")
+				}
+			}
+		}
 	}
 	td.Status = "idle"
 	td.StatusLine = ""
+	td.WaitingBackground = false
 	if td.Settled {
 		td.Bucket = BucketSettled
 	} else {
@@ -3020,19 +3391,34 @@ const (
 // finalizeInterruptedTurnLocked cleans up a streaming turn when stopped by the
 // user (CancelTurn) or superseded by Steer, marking any running steps as error
 // and filling DurationMs if not yet recorded. Caller must hold r.mu.
+func finalizeRunningTurnStepsLocked(turn *Turn, defaultOutput string) {
+	if turn == nil {
+		return
+	}
+	for i := range turn.Steps {
+		if turn.Steps[i].Status == "running" {
+			turn.Steps[i].Status = "error"
+			if turn.Steps[i].Kind == "subagent" {
+				turn.Steps[i].SubagentStatus = "error"
+			}
+			if turn.Steps[i].Output == "" && defaultOutput != "" {
+				turn.Steps[i].Output = defaultOutput
+			}
+		}
+		for j := range turn.Steps[i].Substeps {
+			if turn.Steps[i].Substeps[j].Status == "running" {
+				turn.Steps[i].Substeps[j].Status = "error"
+			}
+		}
+	}
+}
+
 func finalizeInterruptedTurnLocked(turn *Turn, appendStoppedMarker bool) {
 	if turn == nil || !turn.Streaming {
 		return
 	}
 	turn.Streaming = false
-	for i := range turn.Steps {
-		if turn.Steps[i].Status == "running" {
-			turn.Steps[i].Status = "error"
-			if turn.Steps[i].Output == "" {
-				turn.Steps[i].Output = "Stopped by user"
-			}
-		}
-	}
+	finalizeRunningTurnStepsLocked(turn, "Stopped by user")
 	if turn.DurationMs == 0 && turn.CreatedAt != "" {
 		if created, err := time.Parse(time.RFC3339, turn.CreatedAt); err == nil {
 			if dur := time.Since(created).Milliseconds(); dur > 0 {
@@ -4133,11 +4519,13 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		var sessID string
 		var forkSess bool
 		var deltaNote string
+		var sessSurfaceHintSent bool
 		if ps, ok := r.providerSessions[k][agent]; ok {
 			if valid, delta := providerSessionValidLocked(td, agent, ps, priorCount); valid {
 				sessID = ps.SessionID
 				forkSess = r.forkNext[k]
 				deltaNote = delta
+				sessSurfaceHintSent = ps.SurfaceHintSent
 			}
 		}
 		skipPrior := r.skipPriorContext[k]
@@ -4250,17 +4638,19 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 	modelPrompt := formatPeerModelPrompt(prompt, peerOrigin)
 
 	spec := cliRunSpec{
-			Agent:          agent,
-			WorkDir:        r.fleet.LocalRepo(),
-			HomeDir:        r.scanner.homeDir,
-			SessionID:      sessID,
-			ForkSession:    forkSess,
-			RawPrompt:      modelPrompt,
-			PriorContext:   fallbackPriorCtx,
-			PriorContextFn: fallbackPriorCtxFn,
-			OnSessionID:    onSessionID,
-			Mentions:       mentions,
-			Attachments:    attachments,
+			Agent:             agent,
+			WorkDir:           r.fleet.LocalRepo(),
+			HomeDir:           r.scanner.homeDir,
+			SessionID:         sessID,
+			ForkSession:       forkSess,
+			RawPrompt:         modelPrompt,
+			PriorContext:      fallbackPriorCtx,
+			PriorContextFn:    fallbackPriorCtxFn,
+			OnSessionID:       onSessionID,
+			Mentions:          mentions,
+			Attachments:       attachments,
+			SurfaceHint:       workspaceSurfaceHint,
+			InlineSurfaceHint: !agentUsesNativeSurfaceHint(agent) && (sessID == "" || !sessSurfaceHintSent) && shouldPrependInlineSurfaceHint(modelPrompt),
 		}
 		if td != nil {
 			spec.Model = td.Model
@@ -4370,13 +4760,17 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 							delete(r.forkNext, k)
 							r.markPersistDirtyLocked(machine, threadID)
 						}
+						if res.SurfaceHintSent {
+							r.markProviderSurfaceHintSentLocked(k, spec.Agent, sid)
+							r.markPersistDirtyLocked(machine, threadID)
+						}
 					}
 				}
 			}
 			if consumedPendingPrior != "" || skipPrior {
 				restorePendingLocked(tdCur)
 			}
-			superseded := r.active[k] != nil && r.active[k].turnID != turnID
+			superseded := r.active[k] != nil && ((runDone != nil && r.active[k].done != runDone) || (runDone == nil && r.active[k].turnID != turnID))
 			r.mu.Unlock()
 			if !superseded {
 				r.notifyRelayTurn(machine, threadID, "error", "idle", "cancelled")
@@ -4386,10 +4780,12 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		r.mu.Lock()
 		// Guard against a superseded/cancelled goroutine racing past res.Cancelled
 		// and mutating a newer turn's provider session or forkNext state.
-		if act := r.active[k]; act == nil || act.turnID != turnID {
+		act := r.active[k]
+		if act == nil || (runDone != nil && act.done != runDone) || (runDone == nil && act.turnID != turnID) {
 			r.mu.Unlock()
 			return
 		}
+		finalTurnID := act.turnID
 		completedTurns := priorCount + 1
 		tdCur := r.managed[k]
 		if tdCur != nil && len(tdCur.Turns) > 0 {
@@ -4397,6 +4793,9 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 		if res.ErrMsg == "" && res.SessionID != "" {
 			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
+			if res.SurfaceHintSent {
+				r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
+			}
 			delete(r.forkNext, k)
 		} else if res.ErrMsg != "" && res.SessionInvalid {
 			// Only drop the provider session when the provider explicitly reported
@@ -4407,6 +4806,9 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			}
 		} else if res.SessionID != "" && res.SessionID != spec.SessionID {
 			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
+			if res.SurfaceHintSent {
+				r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
+			}
 			delete(r.forkNext, k)
 		}
 		if res.ErrMsg != "" {
@@ -4415,10 +4817,10 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		r.mu.Unlock()
 		durMs := time.Since(start).Milliseconds()
 		if res.ErrMsg != "" {
-			r.finishTurnError(machine, threadID, turnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg)
+			r.finishTurnError(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg)
 			return
 		}
-		r.finishTurn(machine, threadID, turnID, durMs, res.ContextTokens, res.OutputTokens, res.ExecutedModel)
+		r.finishTurn(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ExecutedModel)
 		return
 	}
 
@@ -4475,31 +4877,42 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 	step = normalizeToolStep(step)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
-	if act := r.active[k]; act != nil && act.turnID != turnID {
+	act := r.active[k]
+	if act != nil && !act.ownsTurn(turnID) {
 		r.mu.Unlock()
 		return
 	}
+	isPriorOwnedTurn := act != nil && act.turnID != turnID && act.ownsTurn(turnID)
 	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
-				if !td.Turns[i].Streaming {
+				if !td.Turns[i].Streaming && !isPriorOwnedTurn {
 					r.mu.Unlock()
 					return
 				}
-				applied = true
 				found := false
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == step.ID {
+						if isPriorOwnedTurn && td.Turns[i].Steps[j].Kind != "subagent" && step.Kind != "subagent" {
+							r.mu.Unlock()
+							return
+						}
 						if len(step.Substeps) == 0 && len(td.Turns[i].Steps[j].Substeps) > 0 {
 							step.Substeps = td.Turns[i].Steps[j].Substeps
 						}
 						td.Turns[i].Steps[j] = step
 						found = true
+						applied = true
 						break
 					}
 				}
 				if !found {
+					if isPriorOwnedTurn {
+						r.mu.Unlock()
+						return
+					}
+					applied = true
 					td.Turns[i].Steps = append(td.Turns[i].Steps, step)
 					td.Turns[i].Blocks = append(td.Turns[i].Blocks, TurnBlock{
 						Kind:   "step",
@@ -4513,7 +4926,9 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 			}
 		}
 		if applied {
-			td.StatusLine = step.Label
+			if !td.WaitingBackground && !isPriorOwnedTurn {
+				td.StatusLine = step.Label
+			}
 			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		}
 	}
@@ -4591,22 +5006,28 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 	substep = normalizeToolStep(substep)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
-	if act := r.active[k]; act != nil && act.turnID != turnID {
+	act := r.active[k]
+	if act != nil && !act.ownsTurn(turnID) {
 		r.mu.Unlock()
 		return
 	}
+	isPriorOwnedTurn := act != nil && act.turnID != turnID && act.ownsTurn(turnID)
 	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
-				if !td.Turns[i].Streaming {
+				if !td.Turns[i].Streaming && !isPriorOwnedTurn {
 					r.mu.Unlock()
 					return
 				}
-				applied = true
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == parentStepID {
+						if isPriorOwnedTurn && td.Turns[i].Steps[j].Kind != "subagent" {
+							r.mu.Unlock()
+							return
+						}
 						appendSubstepCapped(&td.Turns[i].Steps[j], substep)
+						applied = true
 						break
 					}
 				}
@@ -4772,6 +5193,14 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	td.OutputTokens += outTokens
 	td.Status = "idle"
 	td.StatusLine = ""
+	td.WaitingBackground = false
+	if len(act.ownedTurns) > 0 {
+		for i := range td.Turns {
+			if act.ownedTurns[td.Turns[i].ID] {
+				td.Turns[i].Streaming = false
+			}
+		}
+	}
 	if td.Settled {
 		td.Bucket = BucketSettled
 	} else {
@@ -4946,6 +5375,14 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 	td.OutputTokens += outTokens
 	td.Status = "error"
 	td.StatusLine = truncateUTF8(errMsg, 120)
+	td.WaitingBackground = false
+	if len(act.ownedTurns) > 0 {
+		for i := range td.Turns {
+			if act.ownedTurns[td.Turns[i].ID] {
+				td.Turns[i].Streaming = false
+			}
+		}
+	}
 	if td.Settled {
 		td.Bucket = BucketSettled
 	} else {

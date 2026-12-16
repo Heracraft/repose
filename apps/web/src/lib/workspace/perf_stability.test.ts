@@ -534,4 +534,149 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			vi.unstubAllGlobals();
 		}
 	});
+
+	it('sends immediately when waiting_background is true and preserves prior-turn background subagent step deltas', async () => {
+		const waitingDetail = makeDetail({
+			status: 'working',
+			bucket: 'active',
+			status_line: 'Waiting on background subagent',
+			waiting_background: true,
+			turns: [
+				makeTurn({
+					id: 'turn-0',
+					index: 0,
+					prompt: 'Launch background worker',
+					assistant_md: 'Waiting on worker.',
+					streaming: true,
+					steps: [
+						{
+							id: 'step-sub-1',
+							kind: 'subagent',
+							label: 'Run slow checks',
+							status: 'running',
+							subagent_role: 'explore',
+							subagent_status: 'running',
+							substeps: []
+						}
+					]
+				})
+			]
+		});
+		let capturedOnEvent: ((ev: WorkspaceEvent) => void) | undefined;
+		vi.spyOn(api, 'connectEvents').mockImplementation((handlers) => {
+			capturedOnEvent = handlers.onEvent;
+			return { close: vi.fn() };
+		});
+
+		let sentPayload: Record<string, unknown> | undefined;
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.endsWith('/api/v1/health')) {
+				return jsonResponse({ ok: true, mode: 'local', local_machine: 'local-box', preview_origin: '' });
+			}
+			if (url.endsWith('/api/v1/fleet')) {
+				return jsonResponse({
+					machines: [{ slug: 'local-box', name: 'local-box', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }]
+				});
+			}
+			if (url.endsWith('/api/v1/threads')) {
+				return jsonResponse({
+					threads: [
+						makeSummary({
+							status: 'working',
+							bucket: 'active',
+							status_line: 'Waiting on background subagent',
+							waiting_background: true
+						})
+					]
+				});
+			}
+			if (url.includes('/threads/thr-perf/messages?view=delta')) {
+				sentPayload = JSON.parse(String(init?.body ?? '{}'));
+				return jsonResponse({
+					summary: makeSummary({
+						status: 'working',
+						bucket: 'active',
+						status_line: 'Responding',
+						turn_count: 2
+					}),
+					turn: makeTurn({
+						id: 'turn-1',
+						index: 1,
+						prompt: 'Quick check while waiting',
+						assistant_md: '',
+						streaming: true
+					}),
+					queue: [],
+					pending_approvals: []
+				} satisfies CompactMutationResponse);
+			}
+			if (url.endsWith('/threads/thr-perf')) {
+				return jsonResponse({ thread: waitingDetail });
+			}
+			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
+		});
+
+		const store = new WorkspaceStore();
+		await store.init();
+		expect(store.activeThread?.waiting_background).toBe(true);
+
+		// Default sendMessage (no explicit mode) sends with mode:'send' (not 'queue')
+		// and clears waiting_background even when server summary omits the false bool.
+		await store.sendMessage('Quick check while waiting');
+		expect(sentPayload?.mode).toBe('send');
+		expect(store.activeThread?.waiting_background).toBe(false);
+		expect(store.activeThread?.turns).toHaveLength(2);
+		expect(store.activeThread?.turns[0].streaming).toBe(false);
+		expect(store.activeThread?.turns[1].streaming).toBe(true);
+
+		// Background subagent substep + completion updates on Turn 0 MUST still apply!
+		capturedOnEvent!({
+			type: 'thread.delta',
+			machine: 'local-box',
+			thread_id: 'thr-perf',
+			turn_id: 'turn-0',
+			parent_step_id: 'step-sub-1',
+			step: {
+				id: 'subcall-1',
+				kind: 'bash',
+				label: 'Run check',
+				status: 'ok',
+				output: 'ok'
+			}
+		});
+		capturedOnEvent!({
+			type: 'thread.delta',
+			machine: 'local-box',
+			thread_id: 'thr-perf',
+			turn_id: 'turn-0',
+			step: {
+				id: 'step-sub-1',
+				kind: 'subagent',
+				label: 'Run slow checks',
+				status: 'ok',
+				subagent_role: 'explore',
+				subagent_status: 'ok',
+				output: 'BG_DONE'
+			}
+		});
+		// Stale text delta on Turn 0 must STILL be ignored.
+		capturedOnEvent!({
+			type: 'thread.delta',
+			machine: 'local-box',
+			thread_id: 'thr-perf',
+			turn_id: 'turn-0',
+			delta: ' STALE_TAIL'
+		});
+
+		// Wait one frame for WorkspaceStore's RAF delta batch to flush.
+		await new Promise((resolve) => setTimeout(resolve, 40));
+
+		expect(store.activeThread?.turns[0].streaming).toBe(false);
+		expect(store.activeThread?.turns[0].assistant_md).toBe('Waiting on worker.');
+		expect(store.activeThread?.turns[0].steps[0].status).toBe('ok');
+		expect(store.activeThread?.turns[0].steps[0].output).toBe('BG_DONE');
+		expect(store.activeThread?.turns[0].steps[0].substeps).toHaveLength(1);
+		store.dispose();
+	});
 });

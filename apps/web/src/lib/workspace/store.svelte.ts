@@ -18,12 +18,30 @@ import { isMachineTransitional } from './machineState';
 import { workspaceMode } from './mode.svelte';
 import { filterPreviewablePorts, pickPreferredPreviewPort } from './ports';
 import { applyRelayDeliveryUpdate, upsertRelayMessage } from './relayUi';
+import type { WorkspaceHistorySnapshot } from './shallowRouter';
+import { transientOverlayRegistry } from './transientOverlay.svelte';
 import {
 	assignThreadToGroup,
 	loadSidebarOrgState,
 	makeThreadKey,
-	saveSidebarOrgState
+	saveSidebarOrgState,
+	SIDEBAR_ORG_STORAGE_KEY,
+	type SidebarOrgState
 } from './sidebarOrg';
+import {
+	applySyncedStateToSidebarOrg,
+	buildSyncedWorkspaceState,
+	defaultWorkspaceSyncMeta,
+	hasNonDefaultWorkspaceState,
+	loadWorkspaceSyncMeta,
+	normalizeSyncedWorkspaceState,
+	reconcileRemoteWorkspaceState,
+	saveWorkspaceSyncMeta,
+	syncedStatesEqual,
+	WORKSPACE_SYNC_META_KEY,
+	type SyncedWorkspaceState,
+	type WorkspaceSyncMeta
+} from './workspaceStateSync';
 import {
 	isThreadDetailEquivalent,
 	workspaceThreadCache
@@ -85,6 +103,14 @@ const FLEET_POLL_ACTIVE_MS = 4_000;
 const FLEET_POLL_STEADY_MS = 20_000;
 const RESUME_FOCUS_STALE_MS = 15_000;
 const HIDDEN_RECONNECT_SSE_MS = 15_000;
+// Coalesces rapid structural UI edits (groups, sort/view mode, preferences) before PUT /v1/me/workspace-state.
+const WORKSPACE_STATE_PUSH_FAST_MS = 350;
+// Coalesces passive read/visited timestamp updates before PUT /v1/me/workspace-state.
+const WORKSPACE_STATE_PUSH_PASSIVE_MS = 2_000;
+// Minimum interval between conditional GET /v1/me/workspace-state checks during steady fleet polling.
+const WORKSPACE_STATE_POLL_MIN_MS = 15_000;
+// Bounds 409 optimistic-concurrency merge retries per push attempt.
+const WORKSPACE_STATE_MAX_CONFLICT_RETRIES = 3;
 
 export interface WakingState {
 	slug: string;
@@ -228,6 +254,11 @@ export interface WorkspaceStoreAPI {
 	draftNewThread: boolean;
 	readonly draftTargetGroupId: string | null;
 	readonly sidebarOrgNonce: number;
+	commitSidebarOrg(
+		next: SidebarOrgState,
+		urgency?: 'structural' | 'passive' | 'local_only'
+	): void;
+	syncWorkspaceState(opts?: { passive?: boolean; force?: boolean }): Promise<void>;
 	previewTarget: PreviewTarget;
 	selectedDiffPath: string | null;
 	paletteOpen: boolean;
@@ -239,7 +270,15 @@ export interface WorkspaceStoreAPI {
 	selectMachine(slug: string): Promise<void>;
 	openMachineAccess(slug: string): Promise<void>;
 	refreshRelay(opts?: { machine?: string }): Promise<void>;
-	selectThread(machine: string, threadId: string): Promise<void>;
+	selectThread(
+		machine: string,
+		threadId: string,
+		opts?: { skipMachineResources?: boolean; preserveSurface?: boolean }
+	): Promise<void>;
+	applyHistorySnapshot(
+		snapshot: WorkspaceHistorySnapshot,
+		opts?: { isMobile?: boolean }
+	): Promise<void>;
 	isMachineWaking(slug: string): boolean;
 	wakingTierFor(slug: string): 'paused' | 'frozen' | 'stopped' | undefined;
 	isThreadCachedResting(thread: ThreadSummary): boolean;
@@ -555,6 +594,7 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		bucket: detail.bucket,
 		status: detail.status,
 		status_line: detail.status_line,
+		waiting_background: Boolean(detail.waiting_background),
 		pinned: detail.pinned,
 		settled: detail.settled,
 		trigger_origin: detail.trigger_origin,
@@ -1053,6 +1093,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#onlineHandler: (() => void) | null = null;
 	#offlineHandler: (() => void) | null = null;
 	#focusHandler: (() => void) | null = null;
+	#storageHandler: ((ev: StorageEvent) => void) | null = null;
+	#syncMeta: WorkspaceSyncMeta = defaultWorkspaceSyncMeta();
+	#workspaceStatePushTimer: ReturnType<typeof setTimeout> | null = null;
+	#workspaceStatePushDelayMs = 0;
+	#workspaceStatePushInFlight: Promise<void> | null = null;
+	#workspaceStatePushQueued = false;
+	#workspaceStatePullInFlight: Promise<void> | null = null;
+	#lastWorkspaceStatePullAt = 0;
 	#sseHandle: EventStreamHandle | null = null;
 	#sseMachineSlug = '';
 	#ttlTimer: ReturnType<typeof setInterval> | null = null;
@@ -1108,6 +1156,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#attachmentsByKey = restored.attachments;
 			this.#draftTimestamps = restored.timestamps;
 			this.#persistedDefaultModels = loadPersistedDefaultModels();
+			this.#syncMeta = loadWorkspaceSyncMeta();
 			if (this.#persistedDefaultModels.global) {
 				this.#draftAgent = this.#persistedDefaultModels.global.agent;
 				this.#draftModel = this.#persistedDefaultModels.global.model;
@@ -1246,6 +1295,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	toggleAlwaysExpandThinking(): boolean {
 		this.#alwaysExpandThinking = !this.#alwaysExpandThinking;
 		writeStorage('expandThinking', String(this.#alwaysExpandThinking));
+		this.#markWorkspaceStateDirty('structural');
 		return this.#alwaysExpandThinking;
 	}
 
@@ -1253,12 +1303,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const next = Math.max(12, Math.min(22, this.#chatFontSize + delta));
 		this.#chatFontSize = next;
 		writeStorage('chatFontPx', String(next));
+		this.#markWorkspaceStateDirty('structural');
 		return next;
 	}
 
 	resetChatFontSize(): number {
 		this.#chatFontSize = 14;
 		writeStorage('chatFontPx', '14');
+		this.#markWorkspaceStateDirty('structural');
 		return 14;
 	}
 
@@ -1365,6 +1417,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			byMachine: nextByMachine
 		};
 		savePersistedDefaultModels(this.#persistedDefaultModels);
+		this.#markWorkspaceStateDirty('structural');
 
 		if (!slug) return;
 		const machineObj = this.#machines.find((m) => m.slug === slug);
@@ -1741,8 +1794,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#railGroupMode;
 	}
 	set railGroupMode(v: RailGroupMode) {
+		if (this.#railGroupMode === v) return;
 		this.#railGroupMode = v;
 		writeStorage('railGroupMode', v);
+		this.#markWorkspaceStateDirty('structural');
 	}
 
 	isMachineCollapsed(slug: string): boolean {
@@ -1756,6 +1811,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		};
 		this.#collapsedMachines = next;
 		writeStorage('collapsedMachines', JSON.stringify(next));
+		this.#markWorkspaceStateDirty('structural');
 	}
 
 	setMachineCollapsed(slug: string, collapsed: boolean): void {
@@ -1763,6 +1819,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const next = { ...this.#collapsedMachines, [slug]: collapsed };
 		this.#collapsedMachines = next;
 		writeStorage('collapsedMachines', JSON.stringify(next));
+		this.#markWorkspaceStateDirty('structural');
 	}
 
 	get inspectorMode(): InspectorMode | null {
@@ -1907,6 +1964,295 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	get sidebarOrgNonce(): number {
 		return this.#sidebarOrgNonce;
+	}
+
+	commitSidebarOrg(
+		next: SidebarOrgState,
+		urgency: 'structural' | 'passive' | 'local_only' = 'structural'
+	): void {
+		saveSidebarOrgState(next);
+		this.#sidebarOrgNonce += 1;
+		if (urgency !== 'local_only') {
+			this.#markWorkspaceStateDirty(urgency);
+		}
+	}
+
+	#snapshotSyncedState(): SyncedWorkspaceState {
+		return buildSyncedWorkspaceState({
+			org: loadSidebarOrgState(),
+			railGroupMode: this.#railGroupMode,
+			collapsedMachines: this.#collapsedMachines,
+			alwaysExpandThinking: this.#alwaysExpandThinking,
+			chatFontSize: this.#chatFontSize,
+			defaultModel: this.#persistedDefaultModels
+		});
+	}
+
+	#applySyncedState(synced: SyncedWorkspaceState): void {
+		const currentOrg = loadSidebarOrgState();
+		const nextOrg = applySyncedStateToSidebarOrg(synced, currentOrg.workingSince);
+		saveSidebarOrgState(nextOrg);
+		this.#sidebarOrgNonce += 1;
+
+		if (this.#railGroupMode !== synced.rail_group_mode) {
+			this.#railGroupMode = synced.rail_group_mode;
+		}
+		writeStorage('railGroupMode', synced.rail_group_mode);
+
+		this.#collapsedMachines = { ...synced.collapsed_machines };
+		writeStorage('collapsedMachines', JSON.stringify(this.#collapsedMachines));
+
+		if (this.#alwaysExpandThinking !== synced.always_expand_thinking) {
+			this.#alwaysExpandThinking = synced.always_expand_thinking;
+		}
+		writeStorage('expandThinking', String(synced.always_expand_thinking));
+
+		if (this.#chatFontSize !== synced.chat_font_size) {
+			this.#chatFontSize = synced.chat_font_size;
+		}
+		writeStorage('chatFontPx', String(synced.chat_font_size));
+
+		const nextModels: PersistedDefaultModelStore = {
+			...(synced.default_model.global ? { global: { ...synced.default_model.global } } : {}),
+			byMachine: Object.fromEntries(
+				Object.entries(synced.default_model.by_machine).map(([slug, entry]) => [
+					slug,
+					{ ...entry }
+				])
+			)
+		};
+		this.#persistedDefaultModels = nextModels;
+		savePersistedDefaultModels(nextModels);
+		if (this.#defaultModelUserSeq === 0) {
+			const preferred =
+				(this.#activeMachineSlug ? nextModels.byMachine[this.#activeMachineSlug] : undefined) ??
+				nextModels.global;
+			if (preferred) {
+				this.#draftAgent = preferred.agent;
+				this.#draftModel = preferred.model;
+				this.#draftEffort = preferred.effort;
+			}
+		}
+	}
+
+	#markWorkspaceStateDirty(urgency: 'structural' | 'passive'): void {
+		if (!workspaceMode.isHosted) return;
+		this.#syncMeta = { ...this.#syncMeta, dirty: true };
+		saveWorkspaceSyncMeta(this.#syncMeta);
+
+		const delayMs =
+			urgency === 'structural'
+				? WORKSPACE_STATE_PUSH_FAST_MS
+				: WORKSPACE_STATE_PUSH_PASSIVE_MS;
+		if (this.#workspaceStatePushTimer !== null) {
+			if (delayMs >= this.#workspaceStatePushDelayMs) {
+				return;
+			}
+			clearTimeout(this.#workspaceStatePushTimer);
+			this.#workspaceStatePushTimer = null;
+		}
+		this.#workspaceStatePushDelayMs = delayMs;
+		this.#workspaceStatePushTimer = setTimeout(() => {
+			this.#workspaceStatePushTimer = null;
+			this.#workspaceStatePushDelayMs = 0;
+			void this.#flushWorkspaceStatePush();
+		}, delayMs);
+	}
+
+	async syncWorkspaceState(opts?: { passive?: boolean; force?: boolean }): Promise<void> {
+		if (!workspaceMode.isHosted) return;
+		if (this.#workspaceStatePullInFlight) {
+			return this.#workspaceStatePullInFlight;
+		}
+		const now = Date.now();
+		if (
+			!opts?.force &&
+			opts?.passive &&
+			this.#lastWorkspaceStatePullAt > 0 &&
+			now - this.#lastWorkspaceStatePullAt < WORKSPACE_STATE_POLL_MIN_MS
+		) {
+			return;
+		}
+		const run = (async () => {
+			try {
+				const res = await api.getWorkspaceState<SyncedWorkspaceState>({
+					ifNoneMatch: this.#syncMeta.etag,
+					passive: opts?.passive
+				});
+				this.#lastWorkspaceStatePullAt = Date.now();
+				if (!res) return;
+				if (res.status === 'not_modified') {
+					if (res.etag && res.etag !== this.#syncMeta.etag) {
+						this.#syncMeta = { ...this.#syncMeta, etag: res.etag };
+						saveWorkspaceSyncMeta(this.#syncMeta);
+					}
+					if (this.#syncMeta.dirty) {
+						await this.#flushWorkspaceStatePush();
+					}
+					return;
+				}
+				const local = this.#snapshotSyncedState();
+				const reconciled = reconcileRemoteWorkspaceState(
+					local,
+					this.#syncMeta,
+					res.envelope,
+					res.etag
+				);
+				this.#syncMeta = reconciled.nextMeta;
+				saveWorkspaceSyncMeta(this.#syncMeta);
+				if (reconciled.changedLocal) {
+					this.#applySyncedState(reconciled.state);
+				}
+				if (reconciled.needsPush) {
+					await this.#flushWorkspaceStatePush();
+				}
+			} catch {
+				// Best-effort sync; localStorage holds the user's state until connectivity recovers.
+			}
+		})();
+		this.#workspaceStatePullInFlight = run;
+		try {
+			await run;
+		} finally {
+			if (this.#workspaceStatePullInFlight === run) {
+				this.#workspaceStatePullInFlight = null;
+			}
+		}
+	}
+
+	async #flushWorkspaceStatePush(opts?: { keepalive?: boolean }): Promise<void> {
+		if (this.#workspaceStatePushTimer !== null) {
+			clearTimeout(this.#workspaceStatePushTimer);
+			this.#workspaceStatePushTimer = null;
+			this.#workspaceStatePushDelayMs = 0;
+		}
+		if (!workspaceMode.isHosted) return;
+		if (this.#workspaceStatePushInFlight) {
+			this.#workspaceStatePushQueued = true;
+			return this.#workspaceStatePushInFlight;
+		}
+		const run = (async () => {
+			try {
+				do {
+					this.#workspaceStatePushQueued = false;
+					let candidate = this.#snapshotSyncedState();
+					if (this.#syncMeta.revision === 0 && !hasNonDefaultWorkspaceState(candidate)) {
+						if (this.#syncMeta.dirty) {
+							this.#syncMeta = { ...this.#syncMeta, dirty: false };
+							saveWorkspaceSyncMeta(this.#syncMeta);
+						}
+						return;
+					}
+					if (
+						this.#syncMeta.baseState &&
+						this.#syncMeta.revision > 0 &&
+						syncedStatesEqual(candidate, this.#syncMeta.baseState)
+					) {
+						if (this.#syncMeta.dirty) {
+							this.#syncMeta = { ...this.#syncMeta, dirty: false };
+							saveWorkspaceSyncMeta(this.#syncMeta);
+						}
+						return;
+					}
+
+					let baseRevision = this.#syncMeta.revision;
+					for (let attempt = 0; attempt < WORKSPACE_STATE_MAX_CONFLICT_RETRIES; attempt += 1) {
+						const res = await api.putWorkspaceState(baseRevision, candidate, {
+							keepalive: opts?.keepalive,
+							passive: true
+						});
+						if (!res) return;
+						if (res.status === 'ok') {
+							const normalizedRemote = res.envelope.state
+								? normalizeSyncedWorkspaceState(res.envelope.state)
+								: candidate;
+							const latestLocal = this.#snapshotSyncedState();
+							const changedDuringFlight = !syncedStatesEqual(latestLocal, candidate);
+							this.#syncMeta = {
+								version: 1,
+								userId: res.envelope.user_id || this.#syncMeta.userId,
+								revision: res.envelope.revision,
+								etag: res.etag ?? `"ws-rev-${res.envelope.revision}"`,
+								syncedAt: res.envelope.updated_at ?? nowIsoString(),
+								dirty: changedDuringFlight && !syncedStatesEqual(latestLocal, normalizedRemote),
+								baseState: normalizedRemote
+							};
+							saveWorkspaceSyncMeta(this.#syncMeta);
+							if (!changedDuringFlight && !syncedStatesEqual(candidate, normalizedRemote)) {
+								this.#applySyncedState(normalizedRemote);
+							}
+							if (this.#syncMeta.dirty) {
+								this.#workspaceStatePushQueued = true;
+							}
+							break;
+						}
+						// 409 Conflict: merge latest server state with our local changes and retry.
+						const latestLocal = this.#snapshotSyncedState();
+						const reconciled = reconcileRemoteWorkspaceState(
+							latestLocal,
+							{ ...this.#syncMeta, dirty: true },
+							res.envelope,
+							`"ws-rev-${res.envelope.revision}"`
+						);
+						this.#syncMeta = reconciled.nextMeta;
+						saveWorkspaceSyncMeta(this.#syncMeta);
+						if (reconciled.changedLocal) {
+							this.#applySyncedState(reconciled.state);
+						}
+						if (!reconciled.needsPush) {
+							break;
+						}
+						candidate = reconciled.state;
+						baseRevision = reconciled.baseRevision;
+					}
+				} while (this.#workspaceStatePushQueued && !opts?.keepalive);
+			} catch {
+				// Keep dirty=true in syncMeta so the next visibility/online/poll retries cleanly.
+			}
+		})();
+		this.#workspaceStatePushInFlight = run;
+		try {
+			await run;
+		} finally {
+			if (this.#workspaceStatePushInFlight === run) {
+				this.#workspaceStatePushInFlight = null;
+			}
+		}
+	}
+
+	#handleCrossTabStorage(ev: StorageEvent): void {
+		if (!ev.key) return;
+		if (ev.key === SIDEBAR_ORG_STORAGE_KEY) {
+			this.#sidebarOrgNonce += 1;
+			return;
+		}
+		if (ev.key === WORKSPACE_SYNC_META_KEY) {
+			this.#syncMeta = loadWorkspaceSyncMeta();
+			return;
+		}
+		if (!ev.key.startsWith(STORAGE_PREFIX)) return;
+		const subKey = ev.key.slice(STORAGE_PREFIX.length);
+		switch (subKey) {
+			case 'railGroupMode':
+				this.#railGroupMode = readString(
+					'railGroupMode',
+					['machine', 'groups', 'recent'] as const,
+					'machine'
+				);
+				break;
+			case 'collapsedMachines':
+				this.#collapsedMachines = readBoolMap('collapsedMachines');
+				break;
+			case 'expandThinking':
+				this.#alwaysExpandThinking = readBool('expandThinking', false);
+				break;
+			case 'chatFontPx':
+				this.#chatFontSize = readNum('chatFontPx', 14, 12, 22);
+				break;
+			case DEFAULT_MODEL_STORAGE_KEY:
+				this.#persistedDefaultModels = loadPersistedDefaultModels();
+				break;
+		}
 	}
 
 	get previewTarget(): PreviewTarget {
@@ -2262,7 +2608,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		try {
 			const [healthRes, fleetRes] = await Promise.all([
 				api.getHealth().catch(() => undefined),
-				api.getFleet()
+				api.getFleet(),
+				mode === 'hosted' ? this.syncWorkspaceState({ force: true }) : Promise.resolve()
 			]);
 
 			if (healthRes) this.#health = healthRes;
@@ -2499,6 +2846,101 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	applyHistorySnapshot(
+		snap: WorkspaceHistorySnapshot,
+		opts?: { isMobile?: boolean }
+	): Promise<void> {
+		if (!this.#initialized) return Promise.resolve();
+		const mobile = opts?.isMobile ?? isMobileViewport();
+
+		// 1. Restore store-managed overlay flags synchronously.
+		this.#paletteOpen = snap.overlay === 'palette';
+		this.#projectSwitcherOpen = snap.overlay === 'switcher';
+		this.#newMachineModalOpen = snap.overlay === 'new_machine';
+		this.#findInThreadOpen = snap.overlay === 'find';
+
+		// 2. Kick off machine / thread / draft selection synchronously (network fetch runs in background).
+		const targetMachine = snap.machine || this.#activeMachineSlug;
+		const machineExists = Boolean(
+			targetMachine && this.#machines.some((m) => m.slug === targetMachine)
+		);
+		let pendingLoad: Promise<void> = Promise.resolve();
+
+		if (snap.draft) {
+			if (!this.#draftNewThread || (machineExists && targetMachine !== this.#activeMachineSlug)) {
+				this.startDraftThread(machineExists ? targetMachine : undefined, { preserveSurface: true });
+			}
+		} else if (snap.threadId) {
+			if (
+				machineExists &&
+				(targetMachine !== this.#activeMachineSlug ||
+					snap.threadId !== this.#activeThreadId ||
+					this.#draftNewThread)
+			) {
+				pendingLoad = this.selectThread(targetMachine, snap.threadId, { preserveSurface: true });
+			}
+		} else if (machineExists && targetMachine !== this.#activeMachineSlug) {
+			pendingLoad = this.selectMachine(targetMachine, { preserveDraft: false });
+		}
+
+		// 3. Restore file viewer & surface state synchronously for 0ms Back/Forward response.
+		const hasTargetFileTab = Boolean(
+			snap.fileTabId && this.#openFileTabs.some((t) => t.id === snap.fileTabId)
+		);
+		const anyFileTab = this.#openFileTabs.length > 0;
+
+		if (mobile) {
+			this.#mobileTab = snap.mobileTab;
+			if (snap.mobileFileOpen && (hasTargetFileTab || anyFileTab)) {
+				if (hasTargetFileTab && snap.fileTabId) {
+					this.#activeFileTabId = snap.fileTabId;
+				}
+				this.#mobileFileOpen = true;
+			} else {
+				this.#mobileFileOpen = false;
+			}
+			this.#machineInspectorTab = snap.machineTab;
+			if (snap.mobileTab === 'project') {
+				if (this.#inspectorMode !== 'machine') this.inspectorMode = 'machine';
+				void this.refreshGovernance();
+			} else if (snap.mobileTab === 'preview') {
+				const mode = snap.inspectorMode === 'browser' ? 'browser' : 'preview';
+				if (this.#inspectorMode !== mode) this.inspectorMode = mode;
+				if (mode === 'preview') void this.refreshPorts({ fresh: true });
+			} else if (this.#inspectorMode !== snap.inspectorMode) {
+				this.inspectorMode = snap.inspectorMode === 'file' ? null : snap.inspectorMode;
+			}
+			this.#inspectorFullWidth = false;
+		} else {
+			this.#mobileFileOpen = false;
+			this.#machineInspectorTab = snap.machineTab;
+			if (snap.inspectorMode === 'file') {
+				if (hasTargetFileTab || anyFileTab) {
+					if (hasTargetFileTab && snap.fileTabId) {
+						this.#activeFileTabId = snap.fileTabId;
+					}
+					this.inspectorMode = 'file';
+					this.#inspectorFullWidth = snap.inspectorFullWidth;
+				} else {
+					this.inspectorMode = null;
+					this.#inspectorFullWidth = false;
+				}
+			} else {
+				if (this.#inspectorMode !== snap.inspectorMode) {
+					this.inspectorMode = snap.inspectorMode;
+				}
+				this.#inspectorFullWidth = snap.inspectorMode !== null ? snap.inspectorFullWidth : false;
+				if (snap.inspectorMode === 'preview') {
+					void this.refreshPorts({ fresh: true });
+				} else if (snap.inspectorMode === 'machine') {
+					void this.refreshGovernance();
+				}
+			}
+		}
+
+		return pendingLoad;
+	}
+
 	buildUrlQuery(): string {
 		const parts: string[] = [];
 		if (this.#activeThreadId && !this.#draftNewThread) {
@@ -2514,11 +2956,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	dispose(): void {
 		this.#mounted = false;
 		this.#flushDraftPersist();
+		if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
+			void this.#flushWorkspaceStatePush({ keepalive: true });
+		}
 		workspaceThreadCache.flush();
 		this.#openFileTabs = [];
 		this.#activeFileTabId = null;
 		this.#mobileFileOpen = false;
 		fsBlobCache.clear();
+		transientOverlayRegistry.reset();
 		if (isBrowser()) {
 			if (this.#pagehideHandler) {
 				window.removeEventListener('pagehide', this.#pagehideHandler);
@@ -2543,6 +2989,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#focusHandler) {
 				window.removeEventListener('focus', this.#focusHandler);
 				this.#focusHandler = null;
+			}
+			if (this.#storageHandler) {
+				window.removeEventListener('storage', this.#storageHandler);
+				this.#storageHandler = null;
 			}
 		}
 		this.#closeEventStream();
@@ -2578,6 +3028,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!this.#pagehideHandler) {
 			this.#pagehideHandler = () => {
 				this.#flushDraftPersist();
+				if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
+					void this.#flushWorkspaceStatePush({ keepalive: true });
+				}
 				workspaceThreadCache.flush();
 			};
 			window.addEventListener('pagehide', this.#pagehideHandler);
@@ -2595,6 +3048,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (document.visibilityState === 'hidden') {
 					this.#hiddenAt = Date.now();
 					this.#flushDraftPersist();
+					if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
+						void this.#flushWorkspaceStatePush({ keepalive: true });
+					}
 					workspaceThreadCache.flush();
 					this.#stopFleetPollTimer();
 				} else if (document.visibilityState === 'visible') {
@@ -2610,6 +3066,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 			};
 			document.addEventListener('visibilitychange', this.#visibilityHandler);
+		}
+		if (!this.#storageHandler) {
+			this.#storageHandler = (ev: StorageEvent) => {
+				this.#handleCrossTabStorage(ev);
+			};
+			window.addEventListener('storage', this.#storageHandler);
 		}
 		if (!this.#onlineHandler) {
 			this.#onlineHandler = () => {
@@ -2721,8 +3183,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return this.#resumeInFlight;
 		}
 		const run = (async () => {
-			// Control-plane fleet read first; strictly read-only, never wakes resting/stopped machines.
-			await this.refreshFleet({ passive: true });
+			// Control-plane fleet read + account workspace state sync; strictly read-only, never wakes resting/stopped machines.
+			await Promise.all([
+				this.refreshFleet({ passive: true }),
+				workspaceMode.isHosted
+					? this.syncWorkspaceState({ passive: true, force: true })
+					: Promise.resolve()
+			]);
 			const activeSlug = this.#activeMachineSlug;
 			const active = this.activeMachine;
 			const activeReachable = Boolean(active) && (!workspaceMode.isHosted || isMachineReachable(active));
@@ -3105,7 +3572,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 								);
 								const merged: ThreadDetail = {
 									...this.#activeThread,
-									...summary
+									...summary,
+									waiting_background: Boolean(summary.waiting_background)
 								};
 								this.#setActiveThreadDetail(merged, false);
 								if (
@@ -3349,6 +3817,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			} else {
 				needsFullRefresh = true;
 			}
+			// When a new streaming turn is appended (e.g. live-injected follow-up
+			// while waiting on background subagents), mark earlier streaming turns
+			// non-streaming while preserving their running background subagent steps.
+			if (incoming.streaming && nextTurns.length > 1) {
+				const incomingPos = nextTurns.findIndex((t) => t.id === incoming.id);
+				if (incomingPos > 0) {
+					for (let i = 0; i < incomingPos; i++) {
+						if (nextTurns[i].streaming) {
+							nextTurns[i] = { ...nextTurns[i], streaming: false };
+						}
+					}
+				}
+			}
 		}
 
 		if (
@@ -3380,6 +3861,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const merged: ThreadDetail = {
 			...target,
 			...summary,
+			waiting_background: Boolean(summary.waiting_background),
 			turns: nextTurns,
 			queue: nextQueue,
 			pending_approvals: nextApprovals
@@ -3433,15 +3915,29 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 
 		let turn: Turn | undefined;
+		let isPriorBgSubagentUpdate = false;
 		if (event.turn_id) {
 			const matchedIdx = thread.turns.findIndex((t) => t.id === event.turn_id);
 			if (matchedIdx >= 0) {
 				turn = thread.turns[matchedIdx];
 				// Ignore late buffered deltas for a turn that has already stopped,
 				// completed, or been superseded by a newer turn (e.g. optimistic steer),
-				// even when the thread itself is working on a newer turn.
+				// EXCEPT background subagent step/substep updates belonging to an earlier
+				// turn while the same live process is still working on a live-injected turn.
 				if (!turn.streaming || matchedIdx !== thread.turns.length - 1) {
-					return;
+					const targetSubagentStepId = event.parent_step_id
+						? event.parent_step_id
+						: event.step?.kind === 'subagent'
+							? event.step.id
+							: undefined;
+					isPriorBgSubagentUpdate =
+						thread.status === 'working' &&
+						Boolean(targetSubagentStepId) &&
+						Array.isArray(turn.steps) &&
+						turn.steps.some((s) => s.id === targetSubagentStepId && s.kind === 'subagent');
+					if (!isPriorBgSubagentUpdate) {
+						return;
+					}
 				}
 			}
 		}
@@ -3484,7 +3980,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			turn.blocks = seeded;
 		}
 
-		turn.streaming = true;
+		if (!isPriorBgSubagentUpdate) {
+			turn.streaming = true;
+		}
 		if (typeof event.delta === 'string' && event.delta.length > 0) {
 			turn.assistant_md = (turn.assistant_md ?? '') + event.delta;
 			const prevBlocks = turn.blocks;
@@ -3524,7 +4022,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					const nextSteps = [...turn.steps];
 					nextSteps[stepIdx] = {
 						...incoming,
-						substeps: incoming.substeps ?? prev.substeps
+						substeps:
+							incoming.substeps && incoming.substeps.length > 0
+								? incoming.substeps
+								: prev.substeps
 					};
 					turn.steps = nextSteps;
 				} else {
@@ -4264,7 +4765,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async selectThread(
 		machine: string,
 		threadId: string,
-		opts?: { skipMachineResources?: boolean }
+		opts?: { skipMachineResources?: boolean; preserveSurface?: boolean }
 	): Promise<void> {
 		if (!machine || !threadId) return;
 		this.#draftTargetGroupId = null;
@@ -4284,8 +4785,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		const machineChanged = machine !== this.#activeMachineSlug;
 		this.#draftNewThread = false;
-		this.#findInThreadOpen = false;
-		this.#inspectorFullWidth = false;
+		if (!opts?.preserveSurface) {
+			this.#findInThreadOpen = false;
+			this.#inspectorFullWidth = false;
+		}
 		this.#wakingState = null;
 		this.#wakeError = null;
 		this.#error = null;
@@ -4303,7 +4806,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#connectEventStream(machine);
 			}
 		}
-		if (isMobileViewport()) {
+		if (isMobileViewport() && !opts?.preserveSurface) {
 			this.#mobileTab = 'chat';
 			this.#mobileFileOpen = false;
 		}
@@ -4415,13 +4918,18 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	// ---------- Thread Creation, Settling & Messaging ----------
 
-	startDraftThread(machine?: string, opts?: { groupId?: string | null }): void {
+	startDraftThread(
+		machine?: string,
+		opts?: { groupId?: string | null; preserveSurface?: boolean }
+	): void {
 		++this.#navSeq;
 		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
 		this.#draftNewThread = true;
 		this.#draftTargetGroupId = opts?.groupId ?? null;
-		this.#findInThreadOpen = false;
-		this.#inspectorFullWidth = false;
+		if (!opts?.preserveSurface) {
+			this.#findInThreadOpen = false;
+			this.#inspectorFullWidth = false;
+		}
 		this.#wakingState = null;
 		this.#wakeError = null;
 		this.#loadingThread = false;
@@ -4429,7 +4937,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeThread = undefined;
 		this.#activeThreadFromCache = false;
 		this.#selectedCheckpointOrdinal = null;
-		if (isMobileViewport()) {
+		if (isMobileViewport() && !opts?.preserveSurface) {
 			this.#mobileTab = 'chat';
 		}
 		if (target && target !== this.#activeMachineSlug) {
@@ -4600,8 +5108,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const org = loadSidebarOrgState();
 			const nextOrg = assignThreadToGroup(org, tempThreadKey, targetGroupId);
 			if (nextOrg !== org) {
-				saveSidebarOrgState(nextOrg);
-				this.#sidebarOrgNonce += 1;
+				// Keep temporary optimistic key local-only; real thread key syncs once created.
+				this.commitSidebarOrg(nextOrg, 'local_only');
 			}
 		}
 		this.#threads = sortThreads(
@@ -4632,8 +5140,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				let org = loadSidebarOrgState();
 				org = assignThreadToGroup(org, tempThreadKey, null);
 				org = assignThreadToGroup(org, makeThreadKey(machine, thread.id), targetGroupId);
-				saveSidebarOrgState(org);
-				this.#sidebarOrgNonce += 1;
+				this.commitSidebarOrg(org, 'structural');
 			}
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
 			if (this.#activeThreadId === tempThreadId) {
@@ -4650,8 +5157,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				const org = loadSidebarOrgState();
 				const cleaned = assignThreadToGroup(org, tempThreadKey, null);
 				if (cleaned !== org) {
-					saveSidebarOrgState(cleaned);
-					this.#sidebarOrgNonce += 1;
+					this.commitSidebarOrg(cleaned, 'local_only');
 				}
 			}
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
@@ -4717,7 +5223,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		const targetDraftKey = `${machine}::${threadId}`;
 		const freshSession = Boolean(this.#freshSessionArmedByKey[targetDraftKey]);
-		const mode = opts?.mode ?? (active.status === 'working' ? 'queue' : 'send');
+		const isWaitingBg = active.status === 'working' && Boolean(active.waiting_background);
+		const mode = opts?.mode ?? (active.status === 'working' && !isWaitingBg ? 'queue' : 'send');
 
 		// Snapshot for rollback if the HTTP call fails.
 		const prevDraft = this.#draftsByKey[targetDraftKey] ?? '';
@@ -4754,7 +5261,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else {
 			optimisticTurnId = `opt-turn-${++this.#optimisticSeq}`;
 			const baseTurns = (Array.isArray(active.turns) ? active.turns : []).map((t) =>
-				mode === 'steer' && t.streaming ? { ...t, streaming: false } : t
+				(mode === 'steer' || isWaitingBg) && t.streaming ? { ...t, streaming: false } : t
 			);
 			const optimisticTurn: Turn = {
 				id: optimisticTurnId,
@@ -4776,6 +5283,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				...active,
 				status: 'working',
 				bucket: 'active',
+				waiting_background: false,
 				access_mode: opts?.next_access_mode ?? active.access_mode,
 				effort: opts?.effort ?? active.effort,
 				turn_count: nextTurns.length,
@@ -6315,7 +6823,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			} catch {
 				// Proceed with read reconciliation even if cache bust fails transiently.
 			}
-			await this.#reconcileAll(true);
+			await Promise.all([
+				this.#reconcileAll(true),
+				workspaceMode.isHosted ? this.syncWorkspaceState({ force: true }) : Promise.resolve()
+			]);
 			const active = this.activeMachine;
 			if (
 				active &&
@@ -6347,6 +6858,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (workspaceMode.isHosted) {
 					// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
 					workspaceThreadCache.pruneMachines(new Set(res.machines.map((m) => m.slug)));
+					void this.syncWorkspaceState({ passive: true });
 				}
 				if (res.pending_approvals !== undefined) {
 					this.#fleetPendingApprovals = res.pending_approvals;

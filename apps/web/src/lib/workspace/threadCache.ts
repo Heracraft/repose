@@ -131,6 +131,7 @@ function compactDetailForStorage(detail: ThreadDetail): ThreadDetail {
 		...detail,
 		status: detail.status === 'working' ? 'idle' : detail.status,
 		bucket: detail.bucket === 'active' ? 'ready' : detail.bucket,
+		waiting_background: false,
 		turns: slicedTurns.map(compactTurn),
 		queue: [],
 		pending_approvals: []
@@ -160,7 +161,8 @@ export function normalizeRestingSummary(summary: ThreadSummary): ThreadSummary {
 		...summary,
 		status: 'idle',
 		bucket: summary.settled ? 'settled' : 'ready',
-		status_line: undefined
+		status_line: undefined,
+		waiting_background: false
 	};
 }
 
@@ -181,6 +183,7 @@ export function isThreadDetailEquivalent(
 		a.status !== b.status ||
 		a.bucket !== b.bucket ||
 		a.status_line !== b.status_line ||
+		Boolean(a.waiting_background) !== Boolean(b.waiting_background) ||
 		a.updated_at !== b.updated_at ||
 		a.pinned !== b.pinned ||
 		a.settled !== b.settled ||

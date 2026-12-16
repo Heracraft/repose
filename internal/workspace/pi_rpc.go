@@ -239,6 +239,9 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	if eff := normalizeEffort(spec.Effort); eff != "" {
 		args = append(args, "--thinking", string(eff))
 	}
+	if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+		args = append(args, "--append-system-prompt", hint)
+	}
 	if isSafeSessionID(spec.SessionID) {
 		if spec.ForkSession {
 			args = append(args, "--fork", spec.SessionID)
@@ -250,7 +253,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = spec.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := os.Environ()
+	env := withWorkspaceEnv(os.Environ())
 	if m.homeDir != "" {
 		env = replaceOrAppendEnv(env, "HOME", m.homeDir)
 	}
@@ -443,9 +446,72 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	}
 
 	stepsByID := make(map[string]ToolStep)
+	stepTurnID := make(map[string]string)
 	activeThinkID := ""
 	lineNum := 0
 	var uiWG sync.WaitGroup
+
+	var curTurnMu sync.Mutex
+	curTurnID := turnID
+	getCurTurnID := func() string {
+		curTurnMu.Lock()
+		defer curTurnMu.Unlock()
+		return curTurnID
+	}
+	stepOwnerTurn := func(stepID string) string {
+		if tid := stepTurnID[stepID]; tid != "" {
+			return tid
+		}
+		return getCurTurnID()
+	}
+	runningSubagents := func() int {
+		n := 0
+		for _, st := range stepsByID {
+			if st.Kind == "subagent" && st.Status == "running" {
+				n++
+			}
+		}
+		return n
+	}
+
+	if m.runner != nil {
+		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
+			select {
+			case <-ctx.Done():
+				return context.Canceled
+			default:
+			}
+			steerImgs, steerFallback := buildPiRPCImages(in.Attachments)
+			steerMsg := formatPromptWithAttachments(in.Text, in.Mentions, steerFallback, false)
+			if strings.TrimSpace(steerMsg) == "" && len(steerImgs) > 0 {
+				steerMsg = "Please inspect the attached image."
+			}
+			steerPayload := map[string]any{
+				"type":    "steer",
+				"message": steerMsg,
+			}
+			if len(steerImgs) > 0 {
+				steerPayload["images"] = steerImgs
+			}
+			b, _ := json.Marshal(steerPayload)
+			curTurnMu.Lock()
+			prevTID := curTurnID
+			curTurnID = in.TurnID
+			curTurnMu.Unlock()
+			if err := stdinWriter.WriteLine(b); err != nil {
+				curTurnMu.Lock()
+				if curTurnID == in.TurnID {
+					curTurnID = prevTID
+				}
+				curTurnMu.Unlock()
+				return err
+			}
+			return nil
+		})
+		defer func() {
+			m.runner.setActiveLiveInjector(machine, threadID, getCurTurnID(), nil)
+		}()
+	}
 
 	// Consume Pi RPC events until agent_settled or cancellation.
 	settled := false
@@ -477,7 +543,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 			abortTimer.Stop()
 			shutdownChild()
 			uiWG.Wait()
-			finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, true)
+			finalizeRunningStepsByTurn(m.runner, machine, threadID, getCurTurnID(), stepsByID, stepTurnID, true)
 			res.Cancelled = true
 			return res, nil
 
@@ -515,6 +581,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				continue
 			}
 
+			activeTID := getCurTurnID()
 			switch ev.Type {
 			case "response":
 				if ev.ID == "ws-prompt" && !ev.Success {
@@ -528,13 +595,14 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				reqID := ev.ID
 				method := ev.Method
 				title := ev.Title
+				uiTID := activeTID
 				var bodyStr string
 				_ = json.Unmarshal(ev.RawMessage, &bodyStr)
 				// Handle asynchronously so stdout never stalls while awaiting user approval.
 				uiWG.Add(1)
 				go func() {
 					defer uiWG.Done()
-					m.handleExtensionUIRequest(ctx, machine, threadID, turnID, spec.AccessMode, reqID, method, title, bodyStr, stdinWriter)
+					m.handleExtensionUIRequest(ctx, machine, threadID, uiTID, spec.AccessMode, reqID, method, title, bodyStr, stdinWriter)
 				}()
 
 			case "message_update":
@@ -545,13 +613,14 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				case "text_delta":
 					if ev.AssistantMessageEvent.Delta != "" {
 						res.EmittedText = true
-						m.runner.emitDelta(machine, threadID, turnID, ev.AssistantMessageEvent.Delta)
+						m.runner.emitDelta(machine, threadID, activeTID, ev.AssistantMessageEvent.Delta)
 					}
 				case "thinking_start":
 					activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
 					st := ToolStep{ID: activeThinkID, Kind: "think", Label: "Thinking", Status: "running"}
 					stepsByID[activeThinkID] = st
-					m.runner.emitStep(machine, threadID, turnID, st)
+					stepTurnID[activeThinkID] = activeTID
+					m.runner.emitStep(machine, threadID, activeTID, st)
 				case "thinking_delta":
 					if ev.AssistantMessageEvent.Delta != "" {
 						if activeThinkID == "" {
@@ -564,12 +633,13 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 								Status: "running",
 							}
 							stepsByID[activeThinkID] = st
-							m.runner.emitStep(machine, threadID, turnID, st)
+							stepTurnID[activeThinkID] = activeTID
+							m.runner.emitStep(machine, threadID, activeTID, st)
 						} else {
 							st := stepsByID[activeThinkID]
 							st.Output = truncateUTF8(st.Output+ev.AssistantMessageEvent.Delta, maxToolOutputLen)
 							stepsByID[activeThinkID] = st
-							m.runner.emitStepDelta(machine, threadID, turnID, activeThinkID, ev.AssistantMessageEvent.Delta)
+							m.runner.emitStepDelta(machine, threadID, stepOwnerTurn(activeThinkID), activeThinkID, ev.AssistantMessageEvent.Delta)
 						}
 					}
 				case "thinking_end":
@@ -578,7 +648,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 						st.Label = "Thought"
 						st.Status = "ok"
 						stepsByID[activeThinkID] = st
-						m.runner.emitStep(machine, threadID, turnID, st)
+						m.runner.emitStep(machine, threadID, stepOwnerTurn(activeThinkID), st)
 						activeThinkID = ""
 					}
 				}
@@ -587,14 +657,19 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				callID := fallbackStr(ev.ToolCallID, fmt.Sprintf("pi-tool-%d", lineNum))
 				st := buildSemanticToolStep(callID, ev.ToolName, ev.Args, "", spec.WorkDir, spec.HomeDir, true)
 				stepsByID[callID] = st
-				m.runner.emitStep(machine, threadID, turnID, st)
+				stepTurnID[callID] = activeTID
+				if st.Kind == "subagent" && m.runner != nil {
+					n := runningSubagents()
+					m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
+				}
+				m.runner.emitStep(machine, threadID, activeTID, st)
 
 			case "tool_execution_update":
 				if st, ok := stepsByID[ev.ToolCallID]; ok {
 					if txt := extractPiResultText(ev.PartialResult); txt != "" {
 						st.Output = truncateUTF8(txt, maxToolOutputLen)
 						stepsByID[ev.ToolCallID] = st
-						m.runner.emitStep(machine, threadID, turnID, st)
+						m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
 					}
 				}
 
@@ -612,7 +687,11 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 						st.SubagentStatus = st.Status
 					}
 					stepsByID[ev.ToolCallID] = st
-					m.runner.emitStep(machine, threadID, turnID, st)
+					if st.Kind == "subagent" && m.runner != nil {
+						n := runningSubagents()
+						m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
+					}
+					m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
 				}
 
 			case "message_end":
@@ -646,6 +725,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		}
 	}
 
+	if m.runner != nil {
+		m.runner.setActiveLiveInjector(machine, threadID, getCurTurnID(), nil)
+		m.runner.setActiveBackgroundWork(machine, threadID, getCurTurnID(), false, 0)
+	}
 	shutdownChild()
 	uiWG.Wait()
 	if waitErr != nil && res.ErrMsg == "" && !res.Cancelled {
@@ -657,7 +740,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
 		res.SessionInvalid = true
 	}
-	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
+	finalizeRunningStepsByTurn(m.runner, machine, threadID, getCurTurnID(), stepsByID, stepTurnID, res.ErrMsg != "")
 	return res, nil
 }
 

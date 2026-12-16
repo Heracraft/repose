@@ -8,11 +8,13 @@ import { ApiError, NetworkError, isOutage } from './errors';
 import { reachability } from './reachability.svelte';
 import type {
 	ApiErrorBody,
+	ApiWorkspaceStateEnvelope,
 	Billing,
 	Checkout,
 	Config,
 	DestroyedProject,
 	EventsPage,
+	GetWorkspaceStateResult,
 	Invoice,
 	GitHubMode,
 	GitHubReposPage,
@@ -21,6 +23,7 @@ import type {
 	PassGrant,
 	PersonalConfig,
 	PutPersonalResult,
+	PutWorkspaceStateResult,
 	PlanId,
 	Project,
 	ProjectEvent,
@@ -772,3 +775,138 @@ export async function opLogUrl(
 /** The messages sent to the project's agents, newest first (I-1604). */
 export const listSays = (id: string, limit = 30) =>
 	request<{ says: Say[] }>(`/projects/${id}/says?limit=${limit}`).then((r) => r.says);
+
+/**
+ * GET /me/workspace-state (DECISIONS I-2349): reads the account's synced
+ * Workspace UI state with conditional ETag / 304 support.
+ */
+export async function getWorkspaceState<TState = unknown>(
+	opts: { ifNoneMatch?: string; passive?: boolean } = {}
+): Promise<GetWorkspaceStateResult<TState>> {
+	const token = await getAccessToken();
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${token}`,
+		Accept: 'application/json'
+	};
+	if (opts.ifNoneMatch) {
+		headers['If-None-Match'] = opts.ifNoneMatch;
+	}
+	let res: Response;
+	try {
+		res = await fetch(`${baseUrl()}/me/workspace-state`, {
+			method: 'GET',
+			headers
+		});
+	} catch (err) {
+		reachability.down('network');
+		throw new NetworkError(err);
+	}
+	const requestId = res.headers.get('X-Request-Id');
+	const etag = res.headers.get('ETag') ?? undefined;
+	if (res.status === 304) {
+		if (!opts.passive) reachability.up();
+		return { status: 'not_modified', etag };
+	}
+	let json: unknown;
+	const text = await res.text();
+	try {
+		json = text ? JSON.parse(text) : undefined;
+	} catch {
+		if (res.status >= 500) reachability.down('server');
+		else if (!opts.passive) reachability.up();
+		throw new ApiError(
+			{ code: 'internal', message: 'the api sent a response that was not JSON' },
+			res.status,
+			requestId
+		);
+	}
+	const errBody = parseApiErrorBody(json);
+	if (isOutage(res.status, errBody?.code)) reachability.down('server');
+	else if (!opts.passive) reachability.up();
+	if (!res.ok) {
+		throw new ApiError(
+			errBody ?? { code: 'internal', message: `unexpected ${res.status} response` },
+			res.status,
+			requestId
+		);
+	}
+	return {
+		status: 'ok',
+		envelope: json as ApiWorkspaceStateEnvelope<TState>,
+		etag
+	};
+}
+
+/**
+ * PUT /me/workspace-state (DECISIONS I-2349): saves the account's synced
+ * Workspace UI state with optimistic concurrency via `base_revision`. Returns
+ * `{ status: 'conflict', envelope }` on 409 so the caller can 3-way merge.
+ */
+export async function putWorkspaceState<TState = unknown>(
+	baseRevision: number,
+	state: TState,
+	opts: { keepalive?: boolean; passive?: boolean } = {}
+): Promise<PutWorkspaceStateResult<TState>> {
+	const token = await getAccessToken();
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${token}`,
+		'Content-Type': 'application/json',
+		Accept: 'application/json'
+	};
+	let res: Response;
+	try {
+		res = await fetch(`${baseUrl()}/me/workspace-state`, {
+			method: 'PUT',
+			headers,
+			body: JSON.stringify({ base_revision: baseRevision, state }),
+			keepalive: opts.keepalive
+		});
+	} catch (err) {
+		reachability.down('network');
+		throw new NetworkError(err);
+	}
+	const requestId = res.headers.get('X-Request-Id');
+	const etag = res.headers.get('ETag') ?? undefined;
+	let json: unknown;
+	const text = await res.text();
+	try {
+		json = text ? JSON.parse(text) : undefined;
+	} catch {
+		if (res.status >= 500) reachability.down('server');
+		else if (!opts.passive) reachability.up();
+		throw new ApiError(
+			{ code: 'internal', message: 'the api sent a response that was not JSON' },
+			res.status,
+			requestId
+		);
+	}
+	const errBody = parseApiErrorBody(json);
+	if (isOutage(res.status, errBody?.code)) reachability.down('server');
+	else if (!opts.passive) reachability.up();
+	if (res.status === 409 && errBody?.code === 'conflict' && errBody.detail) {
+		const d = errBody.detail as Record<string, unknown>;
+		if (typeof d.revision === 'number') {
+			return {
+				status: 'conflict',
+				envelope: {
+					user_id: typeof d.user_id === 'string' ? d.user_id : '',
+					revision: d.revision,
+					updated_at: typeof d.updated_at === 'string' ? d.updated_at : null,
+					state: (d.state as TState | null) ?? null
+				}
+			};
+		}
+	}
+	if (!res.ok) {
+		throw new ApiError(
+			errBody ?? { code: 'internal', message: `unexpected ${res.status} response` },
+			res.status,
+			requestId
+		);
+	}
+	return {
+		status: 'ok',
+		envelope: json as ApiWorkspaceStateEnvelope<TState>,
+		etag
+	};
+}

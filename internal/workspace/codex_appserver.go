@@ -49,21 +49,66 @@ type codexTurnSink struct {
 	runner        *ThreadRunner
 	machine       string
 	threadID      string
-	turnID        string
 	codexThreadID string
 	workDir       string
 	homeDir       string
 	access        AccessMode
 
-	mu            sync.Mutex
-	stepsByID     map[string]ToolStep
-	emittedDelta  map[string]bool
-	contextTokens int64
-	outputTokens  int64
-	errMsg        string
-	cancelled     bool
-	doneCh        chan struct{}
-	doneOnce      sync.Once
+	mu                sync.Mutex
+	turnID            string
+	stepsByID         map[string]ToolStep
+	stepTurnID        map[string]string
+	emittedDelta      map[string]bool
+	hadBackgroundWork bool
+	contextTokens     int64
+	outputTokens      int64
+	errMsg            string
+	cancelled         bool
+	doneCh            chan struct{}
+	doneOnce          sync.Once
+}
+
+func (s *codexTurnSink) currentTurnID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnID
+}
+
+func (s *codexTurnSink) recordStepTurnLocked(stepID string) {
+	if stepID == "" || s.turnID == "" {
+		return
+	}
+	if s.stepTurnID == nil {
+		s.stepTurnID = make(map[string]string)
+	}
+	if s.stepTurnID[stepID] == "" {
+		s.stepTurnID[stepID] = s.turnID
+	}
+}
+
+func (s *codexTurnSink) stepOwnerTurnLocked(stepID string) string {
+	if s.stepTurnID != nil {
+		if tid := s.stepTurnID[stepID]; tid != "" {
+			return tid
+		}
+	}
+	return s.turnID
+}
+
+func (s *codexTurnSink) switchTurn(nextTurnID string) {
+	s.mu.Lock()
+	s.turnID = nextTurnID
+	s.mu.Unlock()
+}
+
+func (s *codexTurnSink) runningSubagentsLocked() int {
+	n := 0
+	for _, st := range s.stepsByID {
+		if st.Kind == "subagent" && st.Status == "running" {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *codexTurnSink) finish(errMsg string, cancelled bool) {
@@ -278,9 +323,11 @@ func (m *codexAppServerManager) PIDs() []int {
 func startCodexAppServerProcess(ctx context.Context, binPath, homeDir string) (*codexAppServerProcess, error) {
 	cmd := exec.Command(binPath, "app-server", "--stdio")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	env := withWorkspaceEnv(os.Environ())
 	if homeDir != "" {
-		cmd.Env = replaceOrAppendEnv(os.Environ(), "HOME", homeDir)
+		env = replaceOrAppendEnv(env, "HOME", homeDir)
 	}
+	cmd.Env = env
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
@@ -607,7 +654,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			desc = "Run command"
 		}
 		dec, cancelled := s.runner.requestToolExecApproval(
-			s.ctx, s.machine, s.threadID, s.turnID,
+			s.ctx, s.machine, s.threadID, s.currentTurnID(),
 			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
 			"bash", rawIn, desc,
 		)
@@ -640,7 +687,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			desc = "Modify workspace files"
 		}
 		dec, cancelled := s.runner.requestToolExecApproval(
-			s.ctx, s.machine, s.threadID, s.turnID,
+			s.ctx, s.machine, s.threadID, s.currentTurnID(),
 			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
 			"edit", rawIn, desc,
 		)
@@ -670,7 +717,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 		rawIn, _ := json.Marshal(req.Permissions)
 		desc := fallbackStr(strings.TrimSpace(req.Reason), "Grant additional tool permissions")
 		dec, cancelled := s.runner.requestToolExecApproval(
-			s.ctx, s.machine, s.threadID, s.turnID,
+			s.ctx, s.machine, s.threadID, s.currentTurnID(),
 			fmt.Sprintf("codex-perm-%s-%s", shortRandHex(3), reqID),
 			"permissions", rawIn, desc,
 		)
@@ -696,7 +743,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			s.ctx,
 			s.machine,
 			s.threadID,
-			s.turnID,
+			s.currentTurnID(),
 			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
 			AgentCodex,
 			reason,
@@ -721,8 +768,9 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			if ev.ItemID != "" {
 				s.emittedDelta[ev.ItemID] = true
 			}
+			activeTID := s.turnID
 			s.mu.Unlock()
-			s.runner.emitDelta(s.machine, s.threadID, s.turnID, ev.Delta)
+			s.runner.emitDelta(s.machine, s.threadID, activeTID, ev.Delta)
 		}
 
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
@@ -743,13 +791,16 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 					Status: "running",
 				}
 				s.stepsByID[id] = st
+				s.recordStepTurnLocked(id)
+				activeTID := s.turnID
 				s.mu.Unlock()
-				s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+				s.runner.emitStep(s.machine, s.threadID, activeTID, st)
 			} else {
 				st.Output = truncateUTF8(st.Output+ev.Delta, maxToolOutputLen)
 				s.stepsByID[id] = st
+				ownerTID := s.stepOwnerTurnLocked(id)
 				s.mu.Unlock()
-				s.runner.emitStepDelta(s.machine, s.threadID, s.turnID, id, ev.Delta)
+				s.runner.emitStepDelta(s.machine, s.threadID, ownerTID, id, ev.Delta)
 			}
 		}
 
@@ -763,8 +814,9 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			if st, ok := s.stepsByID[ev.ItemID]; ok {
 				st.Output = truncateUTF8(st.Output+ev.Delta, maxToolOutputLen)
 				s.stepsByID[ev.ItemID] = st
+				ownerTID := s.stepOwnerTurnLocked(ev.ItemID)
 				s.mu.Unlock()
-				s.runner.emitStepDelta(s.machine, s.threadID, s.turnID, ev.ItemID, ev.Delta)
+				s.runner.emitStepDelta(s.machine, s.threadID, ownerTID, ev.ItemID, ev.Delta)
 				return
 			}
 			s.mu.Unlock()
@@ -777,6 +829,7 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 				ID               string `json:"id"`
 				Type             string `json:"type"`
 				Text             string `json:"text"`
+				Prompt           string `json:"prompt"`
 				Command          string `json:"command"`
 				AggregatedOutput string `json:"aggregatedOutput"`
 				ExitCode         *int   `json:"exitCode"`
@@ -799,9 +852,10 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			if completed && strings.TrimSpace(it.Text) != "" {
 				s.mu.Lock()
 				already := s.emittedDelta[it.ID]
+				activeTID := s.turnID
 				s.mu.Unlock()
 				if !already {
-					s.runner.emitDelta(s.machine, s.threadID, s.turnID, it.Text)
+					s.runner.emitDelta(s.machine, s.threadID, activeTID, it.Text)
 				}
 			}
 		case "reasoning":
@@ -811,8 +865,9 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 					st.Label = "Thought"
 					st.Status = "ok"
 					s.stepsByID[it.ID] = st
+					ownerTID := s.stepOwnerTurnLocked(it.ID)
 					s.mu.Unlock()
-					s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+					s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 					return
 				}
 				s.mu.Unlock()
@@ -838,9 +893,11 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			if prev, ok := s.stepsByID[it.ID]; ok && st.Output == "" {
 				st.Output = prev.Output
 			}
+			s.recordStepTurnLocked(it.ID)
+			ownerTID := s.stepOwnerTurnLocked(it.ID)
 			s.stepsByID[it.ID] = st
 			s.mu.Unlock()
-			s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 
 		case "fileChange":
 			status := "running"
@@ -865,9 +922,11 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			if prev, ok := s.stepsByID[it.ID]; ok && st.Output == "" {
 				st.Output = prev.Output
 			}
+			s.recordStepTurnLocked(it.ID)
+			ownerTID := s.stepOwnerTurnLocked(it.ID)
 			s.stepsByID[it.ID] = st
 			s.mu.Unlock()
-			s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 
 		case "webSearch":
 			status := "running"
@@ -882,9 +941,48 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 				Status: status,
 			}
 			s.mu.Lock()
+			s.recordStepTurnLocked(it.ID)
+			ownerTID := s.stepOwnerTurnLocked(it.ID)
 			s.stepsByID[it.ID] = st
 			s.mu.Unlock()
-			s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
+
+		case "collabAgentToolCall":
+			status := "running"
+			if completed {
+				status = "ok"
+				if strings.EqualFold(it.Status, "failed") || strings.EqualFold(it.Status, "error") || strings.EqualFold(it.Status, "cancelled") {
+					status = "error"
+				}
+			}
+			role := strings.ToLower(strings.TrimSpace(fallbackStr(it.Tool, "subagent")))
+			label := "Run subagent"
+			if p := strings.TrimSpace(it.Prompt); p != "" {
+				label = truncateUTF8(p, 120)
+			}
+			st := ToolStep{
+				ID:             it.ID,
+				Kind:           "subagent",
+				Label:          label,
+				Detail:         truncateUTF8(strings.TrimSpace(it.Prompt), maxToolOutputLen),
+				SubagentRole:   role,
+				SubagentStatus: status,
+				Status:         status,
+			}
+			s.mu.Lock()
+			s.recordStepTurnLocked(it.ID)
+			ownerTID := s.stepOwnerTurnLocked(it.ID)
+			activeTID := s.turnID
+			s.stepsByID[it.ID] = st
+			runningSub := s.runningSubagentsLocked()
+			hasBG := runningSub > 0
+			bgChanged := hasBG != s.hadBackgroundWork || hasBG
+			s.hadBackgroundWork = hasBG
+			s.mu.Unlock()
+			if bgChanged && s.runner != nil {
+				s.runner.setActiveBackgroundWork(s.machine, s.threadID, activeTID, hasBG, runningSub)
+			}
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 
 		case "mcpToolCall", "dynamicToolCall":
 			status := "running"
@@ -905,9 +1003,11 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 				Status: status,
 			}
 			s.mu.Lock()
+			s.recordStepTurnLocked(it.ID)
+			ownerTID := s.stepOwnerTurnLocked(it.ID)
 			s.stepsByID[it.ID] = st
 			s.mu.Unlock()
-			s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, st)
 		}
 
 	case "thread/tokenUsage/updated":
@@ -1061,6 +1161,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		if isSafeModelArg(spec.Model) {
 			params["model"] = strings.TrimSpace(spec.Model)
 		}
+		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+			params["developerInstructions"] = hint
+		}
 		resumeOnce := func(p *codexAppServerProcess) (threadResp, error) {
 			rpcCtx, cancelRPC := context.WithTimeout(ctx, codexAppServerRPCTimeout)
 			defer cancelRPC()
@@ -1115,6 +1218,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		if isSafeModelArg(spec.Model) {
 			params["model"] = strings.TrimSpace(spec.Model)
 		}
+		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+			params["developerInstructions"] = hint
+		}
 		serr := proc.call(rpcCtx, "thread/start", params, &tr)
 		cancelRPC()
 		if serr != nil {
@@ -1148,6 +1254,7 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		homeDir:       spec.HomeDir,
 		access:        spec.AccessMode,
 		stepsByID:     make(map[string]ToolStep),
+		stepTurnID:    make(map[string]string),
 		emittedDelta:  make(map[string]bool),
 		doneCh:        make(chan struct{}),
 	}
@@ -1156,6 +1263,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	proc.sinks[codexThreadID] = sink
 	proc.mu.Unlock()
 	defer func() {
+		if m.runner != nil {
+			m.runner.setActiveLiveInjector(machine, threadID, sink.currentTurnID(), nil)
+		}
 		proc.mu.Lock()
 		if proc.sinks[codexThreadID] == sink {
 			delete(proc.sinks, codexThreadID)
@@ -1200,6 +1310,32 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		return res, nil
 	}
 
+	if m.runner != nil && startRes.Turn.ID != "" {
+		activeCodexTurnID := startRes.Turn.ID
+		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
+			select {
+			case <-sink.doneCh:
+				return errors.New("codex turn already completed")
+			case <-ctx.Done():
+				return context.Canceled
+			default:
+			}
+			prevTID := sink.currentTurnID()
+			sink.switchTurn(in.TurnID)
+			steerCtx, cancelSteer := context.WithTimeout(ctx, codexAppServerRPCTimeout)
+			defer cancelSteer()
+			if err := proc.call(steerCtx, "turn/steer", map[string]any{
+				"threadId":       codexThreadID,
+				"expectedTurnId": activeCodexTurnID,
+				"input":          buildCodexTurnInput(in.Text, in.Mentions, in.Attachments),
+			}, nil); err != nil {
+				sink.switchTurn(prevTID)
+				return err
+			}
+			return nil
+		})
+	}
+
 	// 4. Wait for turn/completed or cancellation.
 	select {
 	case <-sink.doneCh:
@@ -1228,11 +1364,16 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	res.ErrMsg = sink.errMsg
 	res.Cancelled = sink.cancelled
 	stepsSnapshot := sink.stepsByID
+	stepTurnSnapshot := make(map[string]string, len(sink.stepTurnID))
+	for k, v := range sink.stepTurnID {
+		stepTurnSnapshot[k] = v
+	}
+	finalTurnID := sink.turnID
 	sink.mu.Unlock()
 	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
 		res.SessionInvalid = true
 	}
 
-	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsSnapshot, res.ErrMsg != "")
+	finalizeRunningStepsByTurn(m.runner, machine, threadID, finalTurnID, stepsSnapshot, stepTurnSnapshot, res.ErrMsg != "")
 	return res, nil
 }

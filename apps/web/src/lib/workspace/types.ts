@@ -83,6 +83,7 @@ export interface ThreadSummary {
 	bucket: ThreadBucket;
 	status: 'idle' | 'working' | 'needs_you' | 'error';
 	status_line?: string;
+	waiting_background?: boolean;
 	pinned: boolean;
 	settled: boolean;
 	trigger_origin?: TriggerOrigin;

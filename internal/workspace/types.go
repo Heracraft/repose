@@ -134,9 +134,10 @@ type ThreadSummary struct {
 	Branch        string         `json:"branch"`
 	AccessMode    AccessMode     `json:"access_mode"`
 	Bucket        ThreadBucket   `json:"bucket"`
-	Status        string         `json:"status"`
-	StatusLine    string         `json:"status_line,omitempty"`
-	Pinned        bool           `json:"pinned"`
+	Status            string         `json:"status"`
+	StatusLine        string         `json:"status_line,omitempty"`
+	WaitingBackground bool           `json:"waiting_background,omitempty"`
+	Pinned            bool           `json:"pinned"`
 	Settled       bool           `json:"settled"`
 	TriggerOrigin *TriggerOrigin `json:"trigger_origin,omitempty"`
 	DiffAdditions int            `json:"diff_additions"`

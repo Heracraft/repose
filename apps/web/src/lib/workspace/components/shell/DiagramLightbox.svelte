@@ -8,6 +8,7 @@
 		subscribeDiagramLightbox,
 		type DiagramLightboxPayload
 	} from '$lib/workspace/diagrams';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
 
 	let payload = $state<DiagramLightboxPayload | null>(null);
@@ -31,6 +32,11 @@
 		zoomCtrl?.destroy();
 		zoomCtrl = null;
 		if (copyTimer) clearTimeout(copyTimer);
+	});
+
+	$effect(() => {
+		if (!payload) return;
+		return transientOverlayRegistry.register(closeDiagramLightbox);
 	});
 
 	$effect(() => {

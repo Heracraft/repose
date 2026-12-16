@@ -205,6 +205,24 @@
 		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
 	);
 	let isStreaming = $derived(activeThread?.status === 'working');
+	let isWaitingBackground = $derived(
+		Boolean(activeThread?.status === 'working' && activeThread?.waiting_background)
+	);
+	let hasRunningBackgroundSubagents = $derived.by(() => {
+		if (!activeThread || activeThread.status !== 'working') return false;
+		if (activeThread.waiting_background) return true;
+		const turns = Array.isArray(activeThread.turns) ? activeThread.turns : [];
+		for (let i = turns.length - 1; i >= Math.max(0, turns.length - 3); i--) {
+			const steps = turns[i]?.steps;
+			if (
+				Array.isArray(steps) &&
+				steps.some((s) => s.kind === 'subagent' && s.status === 'running')
+			) {
+				return true;
+			}
+		}
+		return false;
+	});
 	let currentAgent = $derived<AgentKind>(activeThread?.agent ?? workspaceStore.draftAgent);
 	let currentModel = $derived<string>(activeThread?.model ?? workspaceStore.draftModel);
 	let currentAccess = $derived<AccessMode>(activeThread?.access_mode ?? draftAccess);
@@ -719,7 +737,7 @@
 				});
 			} else {
 				await workspaceStore.sendMessage(trimmed, {
-					mode: isStreaming ? submitStrategy : 'send',
+					mode: isStreaming && !isWaitingBackground ? submitStrategy : 'send',
 					effort: currentEffort
 				});
 			}
@@ -1020,7 +1038,7 @@
 						});
 					} else {
 						await workspaceStore.sendMessage(prompt, {
-							mode: isStreaming ? submitStrategy : 'send',
+							mode: isStreaming && !isWaitingBackground ? submitStrategy : 'send',
 							effort: currentEffort
 						});
 					}
@@ -1824,7 +1842,7 @@
 			}
 		}
 
-		const mode = forcedMode ?? (isStreaming ? submitStrategy : 'send');
+		const mode = forcedMode ?? (isStreaming && !isWaitingBackground ? submitStrategy : 'send');
 		const mentions = mentionedFiles.filter((f) => raw.includes(`@${f}`));
 		try {
 			if (!activeThread) {
@@ -1978,7 +1996,7 @@
 
 		if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
 			e.preventDefault();
-			void submit(isStreaming ? 'steer' : 'send');
+			void submit(isStreaming && !isWaitingBackground ? 'steer' : 'send');
 			return;
 		}
 
@@ -2137,7 +2155,8 @@
 
 	let placeholderText = $derived.by(() => {
 		if (armedAside) return 'Ask a read-only side question…';
-		if (isStreaming) return 'Send next or interrupt…';
+		if (isWaitingBackground) return 'Message while background tasks run…';
+		if (isStreaming) return hasRunningBackgroundSubagents ? 'Send next or steer…' : 'Send next or interrupt…';
 		if (isTransitionalMachine && machineSlug) return `Draft a prompt while ${machineSlug} starts…`;
 		if (isRestingMachine && machineSlug) return `Send to wake ${machineSlug}…`;
 		if (isStoppedMachine && machineSlug) return `Start ${machineSlug} to send a message…`;
@@ -2980,7 +2999,7 @@
 
 				{#if isStreaming}
 					{#if hasDraft}
-						{#if !armedAside}
+						{#if !armedAside && !isWaitingBackground}
 							<div class="steer-seg" role="group" aria-label="Follow-up mode">
 								<button
 									type="button"
@@ -2996,12 +3015,14 @@
 									type="button"
 									class="steer-btn ws-interactive"
 									class:is-selected={submitStrategy === 'steer'}
-									title="Interrupt current turn (⌘↵)"
+									title={hasRunningBackgroundSubagents
+										? 'Send now without stopping background subagents (⌘↵)'
+										: 'Interrupt current turn (⌘↵)'}
 									onclick={() => {
 										submitStrategy = 'steer';
 									}}
 								>
-									Interrupt
+									{hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt'}
 								</button>
 							</div>
 						{/if}
@@ -3009,8 +3030,12 @@
 						<button
 							type="button"
 							class="stop-btn stop-btn--quiet ws-interactive"
-							title="Stop generation (Esc twice)"
-							aria-label="Stop generation"
+							title={hasRunningBackgroundSubagents
+								? 'Stop turn and background tasks (Esc twice)'
+								: 'Stop generation (Esc twice)'}
+							aria-label={hasRunningBackgroundSubagents
+								? 'Stop turn and background tasks'
+								: 'Stop generation'}
 							onclick={() => void workspaceStore.cancelTurn()}
 						>
 							<Icons name="stop" size={isMobile ? 19 : 17} />
@@ -3022,10 +3047,18 @@
 							disabled={!canSubmit}
 							aria-label={armedAside
 								? 'Ask side question'
-								: submitStrategy === 'steer'
-									? 'Interrupt turn'
-									: 'Send next'}
-							title={armedAside ? 'Ask side question (Enter)' : 'Send follow-up'}
+								: isWaitingBackground
+									? 'Send message'
+									: submitStrategy === 'steer'
+										? hasRunningBackgroundSubagents
+											? 'Steer turn'
+											: 'Interrupt turn'
+										: 'Send next'}
+							title={armedAside
+								? 'Ask side question (Enter)'
+								: isWaitingBackground
+									? 'Send message while background tasks run (Enter)'
+									: 'Send follow-up'}
 							onclick={() => void submit()}
 						>
 							<Icons name="send" size={isMobile ? 16 : 14} />
@@ -3034,8 +3067,12 @@
 						<button
 							type="button"
 							class="stop-btn stop-btn--primary ws-interactive"
-							title="Stop generation (Esc twice)"
-							aria-label="Stop generation"
+							title={hasRunningBackgroundSubagents
+								? 'Stop turn and background tasks (Esc twice)'
+								: 'Stop generation (Esc twice)'}
+							aria-label={hasRunningBackgroundSubagents
+								? 'Stop turn and background tasks'
+								: 'Stop generation'}
 							onclick={() => void workspaceStore.cancelTurn()}
 						>
 							<Icons name="stop" size={isMobile ? 19 : 17} />

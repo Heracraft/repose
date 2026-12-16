@@ -8,6 +8,7 @@
 <script lang="ts">
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { evaluateRewindAvailability } from '$lib/workspace/checkpoints';
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { ThreadCheckpointsResponse } from '$lib/workspace/types';
 
 	let {
@@ -33,6 +34,13 @@
 	} = $props();
 
 	let restoreFiles = $state(false);
+
+	$effect(() => {
+		if (!open) return;
+		return transientOverlayRegistry.register(() => {
+			if (!busy) onCancel();
+		});
+	});
 
 	$effect(() => {
 		if (open) {

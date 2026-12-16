@@ -1201,3 +1201,19 @@ export interface WorkspacePreviewMint {
 	token: string;
 	expires_at: string;
 }
+
+/** GET/PUT /me/workspace-state response envelope (DECISIONS I-2349). */
+export interface ApiWorkspaceStateEnvelope<TState = unknown> {
+	user_id: string;
+	revision: number;
+	updated_at: string | null;
+	state: TState | null;
+}
+
+export type GetWorkspaceStateResult<TState = unknown> =
+	| { status: 'not_modified'; etag?: string }
+	| { status: 'ok'; envelope: ApiWorkspaceStateEnvelope<TState>; etag?: string };
+
+export type PutWorkspaceStateResult<TState = unknown> =
+	| { status: 'ok'; envelope: ApiWorkspaceStateEnvelope<TState>; etag?: string }
+	| { status: 'conflict'; envelope: ApiWorkspaceStateEnvelope<TState> };

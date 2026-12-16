@@ -118,6 +118,8 @@ var tokenNever = map[string]string{
 	"POST /v1/certs":                                 "SSH",
 	"POST /v1/certs/revoke":                          "SSH",
 	"POST /v1/projects/{id}/browser/view":            "the browser view",
+	"GET /v1/me/workspace-state":                     "Workspace",
+	"PUT /v1/me/workspace-state":                     "Workspace",
 	"GET /v1/projects/{id}/workspace/{path...}":      "Workspace",
 	"POST /v1/projects/{id}/workspace/{path...}":     "Workspace",
 	"PUT /v1/projects/{id}/workspace/{path...}":      "Workspace",

@@ -1945,6 +1945,23 @@ export function updatePreferences(
 	});
 }
 
+export async function getWorkspaceState<TState = unknown>(opts?: {
+	ifNoneMatch?: string;
+	passive?: boolean;
+}): Promise<import('$lib/api/types').GetWorkspaceStateResult<TState> | null> {
+	if (!workspaceMode.isHosted) return null;
+	return apiClient.getWorkspaceState<TState>(opts);
+}
+
+export async function putWorkspaceState<TState = unknown>(
+	baseRevision: number,
+	state: TState,
+	opts?: { keepalive?: boolean; passive?: boolean }
+): Promise<import('$lib/api/types').PutWorkspaceStateResult<TState> | null> {
+	if (!workspaceMode.isHosted) return null;
+	return apiClient.putWorkspaceState<TState>(baseRevision, state, opts);
+}
+
 export async function createSnapshot(
 	machine: string,
 	label?: string

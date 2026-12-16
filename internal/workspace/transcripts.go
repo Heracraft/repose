@@ -25,7 +25,7 @@ const (
 var (
 	customTitlePrefixRe = regexp.MustCompile(`^\[[^\]]{1,64}\]\s+`)
 	userRequestTagRe    = regexp.MustCompile(`(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>`)
-	systemBlockStripRe  = regexp.MustCompile(`(?s)<(?:system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_INFORMATION|SYSTEM_MESSAGE)>.*?</(?:system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_INFORMATION|SYSTEM_MESSAGE)>`)
+	systemBlockStripRe  = regexp.MustCompile(`(?s)<(?:system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_INFORMATION|SYSTEM_MESSAGE|repose-workspace-context)>.*?</(?:system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_INFORMATION|SYSTEM_MESSAGE|repose-workspace-context)>`)
 	cdPrefixRe          = regexp.MustCompile(`^\s*cd\s+([^\s;&|]+)`)
 )
 

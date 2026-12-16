@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { AttachmentRef } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 
@@ -11,6 +12,10 @@
 		index?: number;
 		onClose: () => void;
 	} = $props();
+
+	$effect(() => {
+		return transientOverlayRegistry.register(() => onClose());
+	});
 
 	let closeBtnEl = $state<HTMLButtonElement | null>(null);
 	let dialogEl = $state<HTMLDivElement | null>(null);

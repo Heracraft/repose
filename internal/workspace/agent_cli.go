@@ -44,9 +44,11 @@ type cliRunSpec struct {
 	OnSessionID    func(string)  // eager callback invoked as soon as the provider emits/creates a session ID
 	RelayToken     string        // per-thread ephemeral Workspace relay capability token (I-2340); never logged
 	OnProcessPID   func(int)     // invoked with child PID on start and 0 on exit for relay dedup/attribution
-	Mentions       []string
-	Attachments    []AttachmentRef
-	Skills         []ResolvedSkillRef
+	Mentions          []string
+	Attachments       []AttachmentRef
+	Skills            []ResolvedSkillRef
+	SurfaceHint       string // Repose Workspace rendering hint injected only by repose-workspace (I-2350)
+	InlineSurfaceHint bool   // true on Turn 1 / fresh session for harnesses without native system-prompt append
 }
 
 func (s cliRunSpec) resolvePriorContext() string {
@@ -141,23 +143,25 @@ func isStaleSessionError(msg string) bool {
 }
 
 type cliInvocation struct {
-	Bin           string
-	Args          []string
-	Env           []string
-	StdinPayload  []byte
-	KeepStdinOpen bool
-	Protocol      string
+	Bin                      string
+	Args                     []string
+	Env                      []string
+	StdinPayload             []byte
+	KeepStdinOpen            bool
+	Protocol                 string
+	InlineSurfaceHintApplied bool
 }
 
 type cliRunResult struct {
-	SessionID      string
-	ExecutedModel  string
-	ContextTokens  int64
-	OutputTokens   int64
-	ErrMsg         string
-	Cancelled      bool
-	SessionInvalid bool // true only when provider reported session missing/corrupt/unresumable
-	EmittedText    bool // true once assistant prose was emitted to the UI
+	SessionID       string
+	ExecutedModel   string
+	ContextTokens   int64
+	OutputTokens    int64
+	ErrMsg          string
+	Cancelled       bool
+	SessionInvalid  bool // true only when provider reported session missing/corrupt/unresumable
+	EmittedText     bool // true once assistant prose was emitted to the UI
+	SurfaceHintSent bool // true when an inline Workspace surface hint was delivered on this turn
 }
 
 type cliStderrBuffer struct {
@@ -599,6 +603,9 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 			"--permission-prompt-tool", "stdio",
 			"--permission-mode", claudePermissionModeArg(spec.AccessMode),
 		)
+		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+			args = append(args, "--append-system-prompt", hint)
+		}
 
 		return cliInvocation{
 			Bin:           "claude",
@@ -631,6 +638,9 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		if effort != "" {
 			args = append(args, "-c", "model_reasoning_effort="+string(effort))
 		}
+		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+			args = append(args, "-c", codexDeveloperInstructionsConfigArg(hint))
+		}
 		switch spec.AccessMode {
 		case AccessPlan:
 			args = append(args, "-c", `sandbox_mode="read-only"`)
@@ -658,8 +668,13 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		args := []string{"--output-format", "stream-json"}
 		// agy 1.5.20 ignores --mode plan when --disable-slash-commands is set, and
 		// explicit slash commands (/compact, /plan, skills) need slash commands enabled.
-		if spec.AccessMode != AccessPlan && !strings.HasPrefix(strings.TrimSpace(spec.Prompt), "/") {
+		isSlashPrompt := strings.HasPrefix(strings.TrimSpace(spec.Prompt), "/")
+		if spec.AccessMode != AccessPlan && !isSlashPrompt {
 			args = append([]string{"--disable-slash-commands"}, args...)
+		}
+		inlineApplied := false
+		if spec.InlineSurfaceHint && !isSlashPrompt {
+			effectivePrompt, inlineApplied = prependInlineSurfaceHint(effectivePrompt, spec.SurfaceHint)
 		}
 		modelTrimmed := strings.TrimSpace(spec.Model)
 		if isSafeModelArg(modelTrimmed) {
@@ -687,13 +702,18 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		}
 		args = append(args, "-p="+effectivePrompt)
 		return cliInvocation{
-			Bin:      "agy",
-			Args:     args,
-			Protocol: "agy",
+			Bin:                      "agy",
+			Args:                     args,
+			Protocol:                 "agy",
+			InlineSurfaceHintApplied: inlineApplied,
 		}
 
 	case AgentGemini:
 		effectivePrompt := formatPromptWithAttachments(spec.Prompt, spec.Mentions, spec.Attachments, true)
+		inlineApplied := false
+		if spec.InlineSurfaceHint && !strings.HasPrefix(strings.TrimSpace(spec.Prompt), "/") {
+			effectivePrompt, inlineApplied = prependInlineSurfaceHint(effectivePrompt, spec.SurfaceHint)
+		}
 		args := []string{"-o", "stream-json"}
 		if isSafeModelArg(spec.Model) {
 			args = append(args, "-m", strings.TrimSpace(spec.Model))
@@ -714,15 +734,20 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		}
 		args = append(args, "-p="+effectivePrompt)
 		return cliInvocation{
-			Bin:      "gemini",
-			Args:     args,
-			Protocol: "gemini",
+			Bin:                      "gemini",
+			Args:                     args,
+			Protocol:                 "gemini",
+			InlineSurfaceHintApplied: inlineApplied,
 		}
 
 	case AgentOpenCode:
 		effectivePrompt := formatPromptWithMentions(spec.Prompt, spec.Mentions)
 		if strings.TrimSpace(effectivePrompt) == "" && len(spec.Attachments) > 0 {
 			effectivePrompt = "Please inspect the attached files."
+		}
+		inlineApplied := false
+		if spec.InlineSurfaceHint && !strings.HasPrefix(strings.TrimSpace(spec.Prompt), "/") {
+			effectivePrompt, inlineApplied = prependInlineSurfaceHint(effectivePrompt, spec.SurfaceHint)
 		}
 		args := []string{"run", "--format", "json", "--thinking"}
 		if isSafeModelArg(spec.Model) {
@@ -749,10 +774,11 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		}
 		args = append(args, "--", effectivePrompt)
 		return cliInvocation{
-			Bin:      "opencode",
-			Args:     args,
-			Env:      env,
-			Protocol: "opencode",
+			Bin:                      "opencode",
+			Args:                     args,
+			Env:                      env,
+			Protocol:                 "opencode",
+			InlineSurfaceHintApplied: inlineApplied,
 		}
 
 	case AgentPi:
@@ -773,6 +799,9 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		}
 		if effort != "" {
 			args = append(args, "--thinking", string(effort))
+		}
+		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
+			args = append(args, "--append-system-prompt", hint)
 		}
 		switch spec.AccessMode {
 		case AccessPlan:
@@ -852,6 +881,9 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 		retrySpec := spec
 		retrySpec.SessionID = ""
 		retrySpec.ForkSession = false
+		if !agentUsesNativeSurfaceHint(spec.Agent) && strings.TrimSpace(spec.SurfaceHint) != "" {
+			retrySpec.InlineSurfaceHint = true
+		}
 		if prior := spec.resolvePriorContext(); prior != "" {
 			retrySpec.Prompt, retrySpec.Skills = spec.applyPriorContext(spec.Prompt, prior)
 		}
@@ -877,7 +909,7 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 	cmd := exec.Command(binPath, inv.Args...)
 	cmd.Dir = spec.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := os.Environ()
+	env := withWorkspaceEnv(os.Environ())
 	if spec.HomeDir != "" {
 		env = replaceOrAppendEnv(env, "HOME", spec.HomeDir)
 	}
@@ -1041,6 +1073,7 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 		stdinWriter.Close()
 	}
 
+	res.SurfaceHintSent = inv.InlineSurfaceHintApplied
 	if res.SessionID != "" {
 		spec.notifySessionID(res.SessionID)
 	}
@@ -1085,17 +1118,83 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	defer approvalWG.Wait()
 	br := bufio.NewReaderSize(stdout, 128<<10)
 
+	var curTurnMu sync.Mutex
+	curTurnID := turnID
+	getCurTurnID := func() string {
+		curTurnMu.Lock()
+		defer curTurnMu.Unlock()
+		return curTurnID
+	}
+
+	if stdinWriter != nil {
+		r.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
+			select {
+			case <-initWriteDone:
+			case <-ctx.Done():
+				return errors.New("claude run exited")
+			}
+			imageAtts, fileAtts := splitAttachments(in.Attachments)
+			effective := formatPromptWithAttachments(in.Text, in.Mentions, fileAtts, false)
+			payload := buildClaudeStreamInputMessage(effective, imageAtts)
+			curTurnMu.Lock()
+			prevID := curTurnID
+			curTurnID = in.TurnID
+			curTurnMu.Unlock()
+			if err := stdinWriter.WriteLine(payload); err != nil {
+				curTurnMu.Lock()
+				if curTurnID == in.TurnID {
+					curTurnID = prevID
+				}
+				curTurnMu.Unlock()
+				return err
+			}
+			return nil
+		})
+		defer func() {
+			r.setActiveLiveInjector(machine, threadID, getCurTurnID(), nil)
+		}()
+	}
+
 	stepsByID := make(map[string]ToolStep)
+	stepTurnID := make(map[string]string)   // stepID -> turnID that owns that step
 	substepParent := make(map[string]string) // child callID -> parent callID
 	substepsByID := make(map[string]ToolStep)
 	asyncSubagents := make(map[string]bool)  // parent tool_use_id -> running in background
 	taskToToolUse := make(map[string]string) // claude task_id -> parent tool_use_id
 	subagentText := make(map[string]string)  // parent tool_use_id -> latest child assistant text
 	activeBackgroundTasks := 0
+	waitingForBG := false
+	stepOwnerTurn := func(stepID string) string {
+		if tid := stepTurnID[stepID]; tid != "" {
+			return tid
+		}
+		return getCurTurnID()
+	}
+	bgCount := func() int {
+		if len(asyncSubagents) > activeBackgroundTasks {
+			return len(asyncSubagents)
+		}
+		return activeBackgroundTasks
+	}
+	syncBGState := func() {
+		cnt := bgCount()
+		r.setActiveBackgroundWork(machine, threadID, getCurTurnID(), cnt > 0, cnt)
+		if cnt == 0 {
+			waitingForBG = false
+		}
+	}
+	markParentActive := func() {
+		if waitingForBG {
+			waitingForBG = false
+			r.setActiveWaitingBackground(machine, threadID, getCurTurnID(), false, bgCount())
+		}
+	}
+
 	msgOut := make(map[string]int64)
 	msgCtx := make(map[string]int64)
 	lastMsg := ""
 	emittedText := false
+	emittedTextByTurn := make(map[string]bool)
 	emittedFallback := false
 	lineNum := 0
 
@@ -1127,15 +1226,18 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				Message         json.RawMessage `json:"message"`
 				Event           json.RawMessage `json:"event"`
 			}
+			activeTID := getCurTurnID()
 			if line[0] != '{' {
 				// Graceful non-JSON fallback so plain-text output is never dropped.
+				markParentActive()
 				chunk := string(rawLine)
-				if emittedFallback || emittedText {
+				if emittedFallback || emittedTextByTurn[activeTID] {
 					chunk = "\n" + chunk
 				}
-				r.emitDelta(machine, threadID, turnID, chunk)
+				r.emitDelta(machine, threadID, activeTID, chunk)
 				emittedFallback = true
 				emittedText = true
+				emittedTextByTurn[activeTID] = true
 				goto nextLine
 			}
 			if json.Unmarshal(line, &ev) != nil || ev.Type == "" {
@@ -1152,12 +1254,15 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 			switch ev.Type {
 			case "system":
 				switch ev.Subtype {
+				case "init":
+					markParentActive()
 				case "background_tasks_changed":
 					var bt struct {
 						Tasks []json.RawMessage `json:"tasks"`
 					}
 					if json.Unmarshal(line, &bt) == nil {
 						activeBackgroundTasks = len(bt.Tasks)
+						syncBGState()
 					}
 
 				case "task_started":
@@ -1174,6 +1279,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						}
 						if ts.IsBackgrounded {
 							asyncSubagents[ts.ToolUseID] = true
+							syncBGState()
 						}
 						if parent, ok := stepsByID[ts.ToolUseID]; ok {
 							if ts.TaskID != "" {
@@ -1185,7 +1291,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							parent.Status = "running"
 							parent.SubagentStatus = "running"
 							stepsByID[ts.ToolUseID] = parent
-							r.emitStep(machine, threadID, turnID, parent)
+							r.emitStep(machine, threadID, stepOwnerTurn(ts.ToolUseID), parent)
 						}
 					}
 
@@ -1210,7 +1316,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							parent.Status = "running"
 							parent.SubagentStatus = "running"
 							stepsByID[toolUseID] = parent
-							r.emitStep(machine, threadID, turnID, parent)
+							r.emitStep(machine, threadID, stepOwnerTurn(toolUseID), parent)
 						}
 					}
 
@@ -1227,6 +1333,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						if stLow == "failed" || stLow == "error" || stLow == "stopped" || stLow == "killed" {
 							toolUseID := fallbackStr(tu.ToolUseID, taskToToolUse[tu.TaskID])
 							delete(asyncSubagents, toolUseID)
+							syncBGState()
 							if parent, ok := stepsByID[toolUseID]; ok && parent.Status == "running" {
 								parent.Status = "error"
 								parent.SubagentStatus = "error"
@@ -1235,7 +1342,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 									parent.ErrorMsg = "Subagent " + stLow
 								}
 								stepsByID[toolUseID] = parent
-								r.emitStep(machine, threadID, turnID, parent)
+								r.emitStep(machine, threadID, stepOwnerTurn(toolUseID), parent)
 							}
 						}
 					}
@@ -1253,6 +1360,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					if json.Unmarshal(line, &tn) == nil {
 						toolUseID := fallbackStr(tn.ToolUseID, taskToToolUse[tn.TaskID])
 						delete(asyncSubagents, toolUseID)
+						syncBGState()
 						if parent, ok := stepsByID[toolUseID]; ok {
 							stLow := strings.ToLower(strings.TrimSpace(tn.Status))
 							if stLow == "completed" || stLow == "ok" || stLow == "success" || stLow == "" {
@@ -1278,7 +1386,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 								}
 							}
 							stepsByID[toolUseID] = parent
-							r.emitStep(machine, threadID, turnID, parent)
+							r.emitStep(machine, threadID, stepOwnerTurn(toolUseID), parent)
 						}
 					}
 				}
@@ -1302,6 +1410,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				if json.Unmarshal(ev.Event, &se) == nil {
 					switch se.Type {
 					case "message_start":
+						markParentActive()
 						currentStreamMsgID = ""
 						if se.Message != nil {
 							currentStreamMsgID = se.Message.ID
@@ -1311,6 +1420,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					case "content_block_start":
 						activeBlockType = se.ContentBlock.Type
 						if activeBlockType == "thinking" {
+							markParentActive()
 							activeThinkID = fmt.Sprintf("step-think-%d", lineNum)
 							st := ToolStep{
 								ID:     activeThinkID,
@@ -1319,7 +1429,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 								Status: "running",
 							}
 							stepsByID[activeThinkID] = st
-							r.emitStep(machine, threadID, turnID, st)
+							stepTurnID[activeThinkID] = activeTID
+							r.emitStep(machine, threadID, activeTID, st)
 							streamedThinkForMsg = true
 							if currentStreamMsgID != "" {
 								streamedThinkByMsgID[currentStreamMsgID] = true
@@ -1332,7 +1443,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 								st := stepsByID[activeThinkID]
 								st.Output = truncateUTF8(st.Output+se.Delta.Thinking, maxToolOutputLen)
 								stepsByID[activeThinkID] = st
-								r.emitStepDelta(machine, threadID, turnID, activeThinkID, se.Delta.Thinking)
+								r.emitStepDelta(machine, threadID, stepOwnerTurn(activeThinkID), activeThinkID, se.Delta.Thinking)
 								streamedThinkForMsg = true
 								if currentStreamMsgID != "" {
 									streamedThinkByMsgID[currentStreamMsgID] = true
@@ -1340,8 +1451,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							}
 						case "text_delta":
 							if se.Delta.Text != "" {
-								r.emitDelta(machine, threadID, turnID, se.Delta.Text)
+								markParentActive()
+								r.emitDelta(machine, threadID, activeTID, se.Delta.Text)
 								emittedText = true
+								emittedTextByTurn[activeTID] = true
 								streamedTextForMsg = true
 								if currentStreamMsgID != "" {
 									streamedTextByMsgID[currentStreamMsgID] = true
@@ -1354,7 +1467,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							st.Label = "Thought"
 							st.Status = "ok"
 							stepsByID[activeThinkID] = st
-							r.emitStep(machine, threadID, turnID, st)
+							r.emitStep(machine, threadID, stepOwnerTurn(activeThinkID), st)
 							activeThinkID = ""
 						}
 						activeBlockType = ""
@@ -1365,18 +1478,19 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				var creq claudeControlRequest
 				if json.Unmarshal(ev.Request, &creq) == nil && creq.Subtype == "can_use_tool" && ev.RequestID != "" {
 					reqID := ev.RequestID
+					approvalTID := activeTID
 					// Dispatch tool approvals in a goroutine so stdout never
 					// stalls or deadlocks on a full pipe while waiting for the user.
 					approvalWG.Add(1)
-					go func(requestID string, req claudeControlRequest) {
+					go func(requestID, targetTID string, req claudeControlRequest) {
 						defer approvalWG.Done()
 						select {
 						case <-initWriteDone:
 						case <-ctx.Done():
 							return
 						}
-						_ = r.handleClaudeToolApproval(ctx, machine, threadID, turnID, requestID, req, stdinWriter)
-					}(reqID, creq)
+						_ = r.handleClaudeToolApproval(ctx, machine, threadID, targetTID, requestID, req, stdinWriter)
+					}(reqID, approvalTID, creq)
 				}
 
 			case "assistant":
@@ -1387,6 +1501,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				// If this assistant event belongs to a subagent, attach its steps under the parent subagent step.
 				if ev.ParentToolUseID != "" {
 					if parent, hasParent := stepsByID[ev.ParentToolUseID]; hasParent {
+						ownerTID := stepOwnerTurn(ev.ParentToolUseID)
 						for bi, b := range msg.Content {
 							switch b.Type {
 							case "thinking":
@@ -1400,7 +1515,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 									}
 									if _, ok := appendSubstepCapped(&parent, child); ok {
 										stepsByID[ev.ParentToolUseID] = parent
-										r.emitSubstep(machine, threadID, turnID, parent.ID, child)
+										r.emitSubstep(machine, threadID, ownerTID, parent.ID, child)
 									}
 								}
 							case "tool_use":
@@ -1412,7 +1527,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 									stepsByID[ev.ParentToolUseID] = parent
 									substepParent[callID] = ev.ParentToolUseID
 									substepsByID[callID] = child
-									r.emitSubstep(machine, threadID, turnID, parent.ID, child)
+									r.emitSubstep(machine, threadID, ownerTID, parent.ID, child)
 								}
 							case "text":
 								if txt := strings.TrimSpace(b.Text); txt != "" && !isPlaceholderAssistantText(txt) {
@@ -1424,6 +1539,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					}
 				}
 
+				markParentActive()
 				msgKey := fallbackStr(msg.ID, fmt.Sprintf("stream-%d", lineNum))
 				if ctxTok := msg.Usage.contextTotal(); ctxTok > 0 {
 					if ctxTok > msgCtx[msgKey] {
@@ -1455,7 +1571,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 								Status: "ok",
 							}
 							stepsByID[thinkID] = st
-							r.emitStep(machine, threadID, turnID, st)
+							stepTurnID[thinkID] = activeTID
+							r.emitStep(machine, threadID, activeTID, st)
 							if msg.ID != "" {
 								streamedThinkByMsgID[msg.ID] = true
 							}
@@ -1467,7 +1584,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						_ = json.Unmarshal(b.Input, &inputMap)
 						step := buildSemanticToolStep(callID, b.Name, inputMap, string(b.Input), workDir, homeDir, true)
 						stepsByID[callID] = step
-						r.emitStep(machine, threadID, turnID, step)
+						stepTurnID[callID] = activeTID
+						r.emitStep(machine, threadID, activeTID, step)
 
 					case "text":
 						if skipStreamedText {
@@ -1477,12 +1595,13 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						if isPlaceholderAssistantText(txt) {
 							continue
 						}
-						if emittedText && !strings.HasPrefix(txt, "\n") {
-							r.emitDelta(machine, threadID, turnID, "\n\n"+txt)
+						if emittedTextByTurn[activeTID] && !strings.HasPrefix(txt, "\n") {
+							r.emitDelta(machine, threadID, activeTID, "\n\n"+txt)
 						} else {
-							r.emitDelta(machine, threadID, turnID, txt)
+							r.emitDelta(machine, threadID, activeTID, txt)
 						}
 						emittedText = true
+						emittedTextByTurn[activeTID] = true
 						if msg.ID != "" {
 							streamedTextByMsgID[msg.ID] = true
 						}
@@ -1530,13 +1649,14 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							if parent, hasParent := stepsByID[parentID]; hasParent {
 								appendSubstepCapped(&parent, child)
 								stepsByID[parentID] = parent
-								r.emitSubstep(machine, threadID, turnID, parent.ID, child)
+								r.emitSubstep(machine, threadID, stepOwnerTurn(parentID), parent.ID, child)
 							}
 						}
 						continue
 					}
 					if step, ok := stepsByID[b.ToolUseID]; ok {
 						rawOut := extractToolResultText(b.Content)
+						ownerTID := stepOwnerTurn(b.ToolUseID)
 						// Async Claude Agent/Task launches return an immediate launch-ack tool_result
 						// containing internal metadata boilerplate before the subagent has run.
 						if step.Kind == "subagent" && !b.IsError && (asyncSubagents[b.ToolUseID] || strings.HasPrefix(strings.TrimSpace(rawOut), "Async agent launched successfully")) {
@@ -1544,7 +1664,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							step.Status = "running"
 							step.SubagentStatus = "running"
 							stepsByID[b.ToolUseID] = step
-							r.emitStep(machine, threadID, turnID, step)
+							r.emitStep(machine, threadID, ownerTID, step)
+							syncBGState()
 							continue
 						}
 						if step.Kind == "bash" {
@@ -1572,7 +1693,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							step.Summary = ""
 						}
 						stepsByID[b.ToolUseID] = step
-						r.emitStep(machine, threadID, turnID, step)
+						r.emitStep(machine, threadID, ownerTID, step)
 					}
 				}
 
@@ -1589,13 +1710,25 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				}
 				if ev.IsError {
 					res.ErrMsg = strings.TrimSpace(fallbackStr(ev.Result, ev.Error))
-				} else if !emittedText && strings.TrimSpace(ev.Result) != "" {
-					r.emitDelta(machine, threadID, turnID, ev.Result)
+				} else if !emittedTextByTurn[activeTID] && strings.TrimSpace(ev.Result) != "" {
+					r.emitDelta(machine, threadID, activeTID, ev.Result)
 					emittedText = true
+					emittedTextByTurn[activeTID] = true
 				}
 				// Close stdin only when no background subagents remain active.
-				if stdinWriter != nil && activeBackgroundTasks == 0 && len(asyncSubagents) == 0 {
-					stdinWriter.Close()
+				// While background subagents are still running, mark the parent as
+				// waiting on background work so follow-up messages inject immediately
+				// into stdin instead of queueing or cancelling the subagents.
+				if activeBackgroundTasks == 0 && len(asyncSubagents) == 0 {
+					waitingForBG = false
+					if stdinWriter != nil {
+						r.setActiveLiveInjector(machine, threadID, activeTID, nil)
+						r.setActiveBackgroundWork(machine, threadID, activeTID, false, 0)
+						stdinWriter.Close()
+					}
+				} else {
+					waitingForBG = true
+					r.setActiveWaitingBackground(machine, threadID, activeTID, true, bgCount())
 				}
 			}
 		}
@@ -1617,7 +1750,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	}
 
 	res.EmittedText = emittedText
-	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
+	finalizeRunningStepsByTurn(r, machine, threadID, getCurTurnID(), stepsByID, stepTurnID, res.ErrMsg != "")
 	return res
 }
 
@@ -3324,6 +3457,10 @@ func extractPiResultText(raw json.RawMessage) string {
 }
 
 func finalizeRunningSteps(r *ThreadRunner, machine, threadID, turnID string, stepsByID map[string]ToolStep, hasErr bool) {
+	finalizeRunningStepsByTurn(r, machine, threadID, turnID, stepsByID, nil, hasErr)
+}
+
+func finalizeRunningStepsByTurn(r *ThreadRunner, machine, threadID, fallbackTurnID string, stepsByID map[string]ToolStep, stepTurnID map[string]string, hasErr bool) {
 	for id, st := range stepsByID {
 		changed := false
 		if st.Status == "running" {
@@ -3352,7 +3489,11 @@ func finalizeRunningSteps(r *ThreadRunner, machine, threadID, turnID string, ste
 		}
 		if changed {
 			stepsByID[id] = st
-			r.emitStep(machine, threadID, turnID, st)
+			targetTurnID := fallbackTurnID
+			if stepTurnID != nil && stepTurnID[id] != "" {
+				targetTurnID = stepTurnID[id]
+			}
+			r.emitStep(machine, threadID, targetTurnID, st)
 		}
 	}
 }

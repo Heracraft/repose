@@ -21,6 +21,8 @@ Click **New machine** to clone from connected [GitHub](/docs/connectors-github) 
 
 Switch the rail or mobile inbox between **By machine**, **Groups** and **Most recent**, filter inline, or sort by activity or creation date. Create custom groups, pin threads, hover rows for summaries, or rename with `F2`.
 
+Custom groups, sidebar view and sort modes, collapsed machines, read status, thinking expansion, chat font size and default model preferences sync across your browsers and devices. On first sync, your existing browser seeds the account so local groups carry over; prompt drafts and panel widths stay local to each device.
+
 New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** and **Plan only** anytime, including mid-turn.
 
 Titles auto-generate after Turn 1 without overwriting manual renames (**Regenerate title** refreshes them). Shared `agy`, `gemini`, `opencode` and `codex` servers stop after 5 minutes idle.
@@ -49,6 +51,7 @@ Click any `file://` link, tool path, edited-file pill or repo path (or press `‚å
 
 - **Tabs and lines:** single clicks preview; double-click pins. `#L10`, `#L10-L25` or `:10-25` highlight lines; click or `Shift+click` line numbers to copy or quote `@path:L...`.
 - **Formats:** folders with filters and image grids; Markdown (**Preview | Code**) with `carousel` slides, Mermaid diagrams, alerts, task lists, `<details>` blocks and lightbox images; text (**File | Diff**); images; SVG; sandboxed HTML; CSV/TSV (**Table | Raw**); JSON/JSONL (**Tree | Raw**); and PDF/audio/video up to 50 MB.
+- **Agent rendering context:** `repose-workspace` sets `REPOSE_WORKSPACE=1` and tells agents running inside Workspace threads about its Mermaid/Pele diagrams, rich Markdown, and `file://` viewer links without altering tmux or SSH sessions.
 - **Protected files:** reads `$HOME`, `/tmp` and worktrees. `.ssh`, `.gnupg`, `.aws`, `.kube`, `.repose`, `.config/gh`, agent auth, `.env` (except `.env.example`, `.env.sample`, `.env.template`, `.env.dist`) and private keys return `403`.
 
 ## Approvals and MCP servers
@@ -75,7 +78,7 @@ Peer exchanges appear inline in the thread timeline as quiet disclosures, collap
 
 - **Incoming messages:** peer turns and mid-turn `agent_wait` replies show sender and branch or reply context. Click the disclosure row to read the message, or click the peer name to open its thread.
 - **Outgoing sends and broadcasts:** `agent_send` calls show the recipient or `@all` count with live delivery status (`Queued`, `Delivered`, `Woke`, `Replied`, `Failed`). Expand a broadcast to see per-recipient status.
-- **Subagents:** turns that run nested subagents show a **Subagents** strip with role, status, steps and duration.
+- **Subagents:** turns that run nested subagents show a **Subagents** strip with role, status, steps and duration. When a thread waits on background subagents, sending a message delivers into the live session without stopping them; steering mid-turn while background subagents run keeps them alive, and **Stop** cancels the turn and its subagents.
 
 ## Older machines
 

@@ -22,7 +22,6 @@
 		resolveCollapsedAttention,
 		resolveMachinePath,
 		resolveThreadStatus,
-		saveSidebarOrgState,
 		setGroupCollapsed,
 		SETTLED_INITIAL_PAGE,
 		SETTLED_PAGE_STEP,
@@ -76,13 +75,17 @@
 
 	const MACHINE_THREAD_CAP = 3;
 
-	function commitOrg(next: SidebarOrgState): void {
+	function commitOrg(
+		next: SidebarOrgState,
+		urgency: 'structural' | 'passive' | 'local_only' = 'structural'
+	): void {
 		if (next === orgState) return;
 		orgState = next;
-		saveSidebarOrgState(next);
+		workspaceStore.commitSidebarOrg(next, urgency);
+		lastSidebarOrgNonce = workspaceStore.sidebarOrgNonce;
 	}
 
-	let lastSidebarOrgNonce = 0;
+	let lastSidebarOrgNonce = workspaceStore.sidebarOrgNonce;
 	$effect(() => {
 		const nonce = workspaceStore.sidebarOrgNonce;
 		if (nonce !== lastSidebarOrgNonce) {
@@ -140,7 +143,10 @@
 			nowMs
 		);
 		if (next !== current) {
-			commitOrg(next);
+			const syncedChanged =
+				next.visitedAt !== current.visitedAt ||
+				next.completedUnseenAt !== current.completedUnseenAt;
+			commitOrg(next, syncedChanged ? 'passive' : 'local_only');
 		}
 	});
 
