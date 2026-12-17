@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 // The help topics' tables (DECISIONS I-635): `repose help environment`,

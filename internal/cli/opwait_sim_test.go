@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 // The measurement behind I-236: how late each way of waiting on an op

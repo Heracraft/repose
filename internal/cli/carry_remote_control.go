@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import "fmt"

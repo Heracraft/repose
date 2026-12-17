@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -172,8 +171,8 @@ func (b *relayBridge) connContext(ctx context.Context, c net.Conn) context.Conte
 	}
 	uid := ^uint32(0)
 	_ = raw.Control(func(fd uintptr) {
-		if cred, err := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED); err == nil {
-			uid = cred.Uid
+		if peerUID, ok := unixPeerUID(fd); ok {
+			uid = peerUID
 		}
 	})
 	return context.WithValue(ctx, bridgePeerKey{}, uid)

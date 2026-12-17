@@ -73,7 +73,7 @@ func marshalGuest(g *state.Guest) ([]byte, error) {
 // capacityCheck applies the host-level refusals shared by Create and
 // Restore: draining, pool nearly full, the pool's allocation budget,
 // memory for the class.
-func (m *Manager) capacityCheck(guestID, class string, volumeBytes uint64, needMem bool) *Error {
+func (m *Manager) capacityCheck(ctx context.Context, guestID, class string, volumeBytes uint64, needMem bool) *Error {
 	if m.Draining() {
 		return errf(CodeInsufficientCapacity, "host draining")
 	}
@@ -87,7 +87,7 @@ func (m *Manager) capacityCheck(guestID, class string, volumeBytes uint64, needM
 		return err
 	}
 	if needMem {
-		if err := m.memRoom(class); err != nil {
+		if err := m.memRoomWait(ctx, class); err != nil {
 			return err
 		}
 		if err := m.commitRoom(guestID, class); err != nil {
@@ -178,7 +178,7 @@ func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.Creat
 	} else if !ok {
 		return nil, errf(CodeNotFound, "system closure %s is not in the host store", c.SystemClosure)
 	}
-	if err := m.capacityCheck(c.GuestId, c.Class, c.VolumeBytes, existing == nil || existing.State != StateCreating); err != nil {
+	if err := m.capacityCheck(ctx, c.GuestId, c.Class, c.VolumeBytes, existing == nil || existing.State != StateCreating); err != nil {
 		return nil, err
 	}
 	// The bundle before anything is allocated: a fetch that fails leaves
@@ -926,7 +926,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	if err := m.commitRoom(g.GuestID, g.Class); err != nil {
 		return nil, err
 	}
-	if err := m.memRoom(g.Class); err != nil {
+	if err := m.memRoomWait(ctx, g.Class); err != nil {
 		return nil, err
 	}
 	// A start adds no bytes, but a running guest writes: past

@@ -203,6 +203,9 @@ type Fake struct {
 	stopSnapErr string
 	// freezeRefuse is the why_not FreezeGuest answers (SetFreezeRefuse, I-2581).
 	freezeRefuse string
+	// freezeDelay simulates slow encrypted disk snapshots in FreezeGuest without
+	// holding f.mu so concurrent commands on other guests run in parallel (I-2587).
+	freezeDelay time.Duration
 	// wakeHostBusy makes WakeGuest of a frozen guest fail with
 	// insufficient_capacity while keeping the guest frozen (I-2582).
 	wakeHostBusy bool
@@ -213,6 +216,14 @@ func (f *Fake) SetFreezeRefuse(why string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.freezeRefuse = why
+}
+
+// SetFreezeDelay makes FreezeGuest wait d before completing (simulating a
+// multi-second disk snapshot without blocking other guests' commands).
+func (f *Fake) SetFreezeDelay(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.freezeDelay = d
 }
 
 // SetWakeHostBusy makes WakeGuest of a frozen guest fail with
@@ -1326,6 +1337,20 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			return ok(func(r *hostdv1.Result) {
 				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: false, WhyNot: why}}
 			})
+		}
+		if d := f.freezeDelay; d > 0 {
+			f.mu.Unlock()
+			time.Sleep(d)
+			f.mu.Lock()
+			g, e = get(c.FreezeGuest.GuestId)
+			if e != nil {
+				return e
+			}
+			if g.State != "running" {
+				return ok(func(r *hostdv1.Result) {
+					r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: false, WhyNot: "not_running"}}
+				})
+			}
 		}
 		if !g.Resting {
 			g.Resting, g.RestingAt = true, time.Now()

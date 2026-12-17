@@ -340,12 +340,15 @@ export const restoreProject = (body: {
 	name?: string;
 }) => request<RestoreResult>('/projects/restore', { method: 'POST', body });
 export const startProject = (id: string, opts?: SwapFreezeOptions) =>
-	request<{ op_id: string; swapped_project_ids?: string[] }>(`/projects/${id}/start`, {
-		method: 'POST',
-		...(opts?.swapFreezeProjectIds?.length
-			? { body: { swap_freeze_project_ids: opts.swapFreezeProjectIds } }
-			: {})
-	});
+	request<{ op_id: string; swapped_project_ids?: string[]; swap_freeze_op_ids?: string[] }>(
+		`/projects/${id}/start`,
+		{
+			method: 'POST',
+			...(opts?.swapFreezeProjectIds?.length
+				? { body: { swap_freeze_project_ids: opts.swapFreezeProjectIds } }
+				: {})
+		}
+	);
 export const stopProject = (id: string, snapshot = true) =>
 	request<{ op_id: string }>(`/projects/${id}/stop`, { method: 'POST', body: { snapshot } });
 export const wakeProject = (id: string, opts?: SwapFreezeOptions) =>

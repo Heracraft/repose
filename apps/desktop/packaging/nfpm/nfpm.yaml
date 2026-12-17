@@ -1,0 +1,81 @@
+name: repose-desktop
+arch: "${NFPM_ARCH:-amd64}"
+platform: linux
+version: "${REPOSE_DESKTOP_VERSION:-0.1.0}"
+release: "1"
+section: devel
+priority: optional
+maintainer: "Heracraft <dev@repose.run>"
+description: |
+  Repose desktop app.
+  Persistent Linux microVMs for coding agents, with shared CLI sign-in,
+  background port forwarding, Chrome bridge, and embedded machine browser.
+vendor: Heracraft
+homepage: https://repose.run
+license: Apache-2.0
+
+contents:
+  - src: ../../out/linux/repose-desktop/**
+    dst: /opt/repose-desktop
+  - src: /opt/repose-desktop/repose-desktop
+    dst: /usr/bin/repose-desktop
+    type: symlink
+  - src: ../linux/repose-desktop.desktop
+    dst: /usr/share/applications/repose-desktop.desktop
+  - src: ../../assets/icons/hicolor/16x16/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/16x16/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/24x24/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/24x24/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/32x32/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/32x32/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/48x48/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/48x48/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/64x64/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/64x64/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/128x128/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/128x128/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/256x256/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/256x256/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/512x512/apps/repose-desktop.png
+    dst: /usr/share/icons/hicolor/512x512/apps/repose-desktop.png
+  - src: ../../assets/icons/hicolor/scalable/apps/repose-desktop.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/repose-desktop.svg
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0t64 | libgtk-3-0
+      - libnotify4
+      - libnss3
+      - libxss1
+      - libxtst6
+      - xdg-utils
+      - libatspi2.0-0t64 | libatspi2.0-0
+      - openssh-client
+    contents:
+      - src: ./install-meta-deb.json
+        dst: /opt/repose-desktop/install-meta.json
+      - src: ./install-meta-deb.json
+        dst: /opt/repose-desktop/resources/install-meta.json
+      - src: ../linux/apparmor-repose-desktop
+        dst: /etc/apparmor.d/repose-desktop
+        type: config|noreplace
+    scripts:
+      postinstall: ./postinstall-deb.sh
+  rpm:
+    depends:
+      - gtk3
+      - libnotify
+      - nss
+      - libXScrnSaver
+      - libXtst
+      - xdg-utils
+      - at-spi2-core
+      - openssh-clients
+    contents:
+      - src: ./install-meta-rpm.json
+        dst: /opt/repose-desktop/install-meta.json
+      - src: ./install-meta-rpm.json
+        dst: /opt/repose-desktop/resources/install-meta.json
+    scripts:
+      postinstall: ./postinstall-rpm.sh

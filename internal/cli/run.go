@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -1729,7 +1731,7 @@ func ensureRunningFrom(ctx context.Context, e *Env, project *Project, pr *progre
 		return err
 	}
 	if project.State == "running" && !guestdDead(project) {
-		if !frozenTier(project) {
+		if !frozenTier(project) && !project.Freezing {
 			return nil
 		}
 		// A frozen machine holds no plan memory (I-1934): thaw via the API

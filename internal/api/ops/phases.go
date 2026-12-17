@@ -1953,10 +1953,19 @@ func (e *Engine) onFail(ctx context.Context, op *store.Op, code, msg string, lin
 			_, _ = e.pool.Exec(ctx, "update projects set host_id = null where id = $1", p.ID) // free the placement
 		}
 		_, _ = e.pool.Exec(ctx, "update projects set state = 'error', last_error = $2 where id = $1 and state <> 'destroyed'", p.ID, code+": "+short)
-	case op.Kind == KindWake, op.Kind == KindFreeze:
+	case op.Kind == KindWake:
 		// The route that asked is still waiting and tells the user; the
 		// machine is as it was, so there is nothing to record on it
-		// (I-1642, I-2581).
+		// (I-1642).
+	case op.Kind == KindFreeze:
+		// Freeze runs asynchronously (DECISIONS I-2587): leave the running
+		// machine intact (unless hostd stopped it on ReasonFreezeFailed) and
+		// notify so a background refusal never vanishes in silence.
+		reason := short
+		if code == "freeze_refused" {
+			reason = freezeRefusalMessage(msg)
+		}
+		e.notifyPlatform(ctx, p.ID, EventFreezeFailed, fmt.Sprintf("freezing %s failed: %s.", p.Slug, strings.TrimSuffix(reason, ".")))
 	case op.Kind == KindSnapshot:
 		_, _ = e.pool.Exec(ctx, "update projects set last_error = $2 where id = $1", p.ID, code+": "+short)
 		e.notifyPlatform(ctx, p.ID, "snapshot_failed", "snapshot failed: "+short)

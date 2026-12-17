@@ -491,6 +491,11 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		e = errf("internal", "key service unavailable")
 	case errors.Is(err, billing.ErrDisabled):
 		e = errf("billing_disabled", "billing is not configured")
+	case errors.Is(err, context.Canceled) && r.Context().Err() != nil:
+		// Client disconnected before the response finished; record 499 so
+		// client aborts/timeouts do not masquerade as server 500s (I-2587).
+		writeJSON(w, 499, map[string]any{"error": errf("cancelled", "request cancelled")})
+		return
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		e = errf("internal", "request cancelled")
 	default:

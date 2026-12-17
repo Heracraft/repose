@@ -51,6 +51,7 @@ Host blog.repose
   ControlMaster auto
   ControlPath ~/.ssh/repose/cm-%C
   ControlPersist 10m
+  StreamLocalBindUnlink yes
 Host todo-app.repose
   # project p1
   HostName ssh.repose.run
@@ -64,6 +65,7 @@ Host todo-app.repose
   ControlMaster auto
   ControlPath ~/.ssh/repose/cm-%C
   ControlPersist 10m
+  StreamLocalBindUnlink yes
 `
 	if got != want {
 		t.Fatalf("renderSSHConfig mismatch:\ngot:\n%s\nwant:\n%s", got, want)

@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -13,8 +15,6 @@ import (
 	"time"
 
 	"golang.org/x/term"
-
-	"github.com/heracraft/repose/internal/connectors"
 )
 
 // The GitHub choice (DECISIONS I-1338, I-1872). Until then a laptop with
@@ -108,11 +108,7 @@ var askGithubChoiceTTY = func(w io.Writer) (githubChoice, error) {
 // replace it.
 var canAskGithubChoice = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
 
-// githubConnectURL is the dashboard's page that connects repose's GitHub
-// App; the account's mode becomes `app` when the connect finishes there
-// (I-1872). The CLI never connects it: only GitHub's install shows the
-// installation is the user's.
-const githubConnectURL = connectors.SettingsURL + "/connect/github"
+// githubConnectURL is defined in desktopd_consts.go (connectors.SettingsURL + "/connect/github").
 
 // askGithubChoice is the first-run question (I-1338), asked before any
 // login is copied and only when there is something to ask about: a

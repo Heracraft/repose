@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -834,15 +836,19 @@ func newStartCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 }
 
 func newFreezeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
+	var wait bool
 	cmd := &cobra.Command{
-		Use:   "freeze [PROJECT]",
-		Short: "Freeze a running machine to free plan memory",
-		Long: "Save a running machine's memory to encrypted disk and release its plan and\n" +
-			"host memory without stopping tmux, dev servers, or running processes.",
-		Args:              projectArgs,
-		ValidArgsFunction: completeProject(env),
+		Use:   "freeze [PROJECT...]",
+		Short: "Freeze running machines to free plan memory",
+		Long: "Save each PROJECT's memory to encrypted disk and release its plan memory\n" +
+			"without stopping tmux, dev servers, or running processes. Returns while the\n" +
+			"disk save finishes in the background so you can open another machine right\n" +
+			"away; a freeze that fails notifies you. --wait waits for the freeze to finish.",
+		Example:           "  repose freeze\n  repose freeze api web\n  repose freeze --wait api",
+		Args:              cobra.ArbitraryArgs,
+		ValidArgsFunction: completeProjects(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			project, err := projectFrom(args, g)
+			projects, err := projectsFrom(args, g)
 			if err != nil {
 				return err
 			}
@@ -850,10 +856,11 @@ func newFreezeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return withProjectJSON(cmd.Context(), e, project, func() error { return FreezeCmd(cmd.Context(), e, project) }, nil)
+			return freezeWithJSON(cmd.Context(), e, FreezeOptions{Projects: projects, Wait: wait})
 		},
 	}
-	addProjectJSONFlag(cmd, g)
+	cmd.Flags().BoolVar(&wait, "wait", false, "wait for the encrypted memory save to finish, say how long it took, and exit 1 if freezing failed")
+	cmd.Flags().BoolVar(&g.json, "json", false, "print the project as JSON as the command leaves it: freezing, or frozen with --wait (an array for several)")
 	return cmd
 }
 

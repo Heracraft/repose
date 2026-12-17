@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -113,7 +115,7 @@ func machinesToStop(me *Me, projects []Project, except, class, selfID, selfSlug 
 		if p.ID == except || p.Slug == except || !memoryStates[p.State] {
 			continue
 		}
-		if frozenTier(p) || p.HostName != "" {
+		if frozenTier(p) || p.Freezing || p.HostName != "" {
 			continue
 		}
 		used += classSpecs[p.Class].MemGB

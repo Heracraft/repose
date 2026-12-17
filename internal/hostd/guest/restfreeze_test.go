@@ -15,6 +15,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 
+	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -1179,5 +1180,106 @@ func TestSweepOrphanRestSaves(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(fh.img.ops, "\n"), "remove "+restImageName(gidC3)) {
 		t.Fatalf("sweep did not remove orphan %s: %v", orphan, fh.img.ops)
+	}
+}
+
+// I-2587: explicit FreezeGuest on an awake ballooned guest runs drop_caches +
+// compact_memory + settleBalloon before checking maxFreezeSnapshot, so a
+// cache-heavy guest that drains below the write budget succeeds instead of
+// falsely refusing with too_large.
+func TestExplicitFreezeDrainsBalloonBeforeSizeCheck(t *testing.T) {
+	origMax, origMin, origPoll, origStable := BalloonSettleMax, BalloonSettleMin, BalloonSettlePoll, BalloonSettleStable
+	BalloonSettleMax = 400 * time.Millisecond
+	BalloonSettleMin = 20 * time.Millisecond
+	BalloonSettlePoll = 10 * time.Millisecond
+	BalloonSettleStable = 20 * time.Millisecond
+	defer func() {
+		BalloonSettleMax, BalloonSettleMin, BalloonSettlePoll, BalloonSettleStable = origMax, origMin, origPoll, origStable
+	}()
+
+	fh := newFreezeHarness(t)
+	fh.m.cfg.FreePageReporting = true
+	fh.m.cfg.Park.Settle = 0 // enable balloon settle
+	// At 100 MB/s write rate, maxFreezeSnapshot (60s) allows up to 6 GB.
+	fh.m.cfg.Park.WriteRate = 100_000_000
+	ms := &memPollSystemd{
+		Systemd: fh.sd,
+		series: []uint64{
+			10 << 30, // before drop_caches (would exceed 60s @ 100 MB/s!)
+			5 << 30,  // poll 1: dropping
+			2 << 30,  // poll 2: drained
+			2 << 30,  // poll 3: stable
+			2 << 30,  // poll 4: stable -> exits early
+		},
+	}
+	fh.m.d.Systemd = ms
+	var sawCompact bool
+	var mu sync.Mutex
+	fh.gopts.OnExec = func(argv []string) *guestdv1.ExecResult {
+		if strings.Contains(strings.Join(argv, " "), "compact_memory") {
+			mu.Lock()
+			sawCompact = true
+			mu.Unlock()
+		}
+		return &guestdv1.ExecResult{ExitCode: 0}
+	}
+	fh.create(gid1)
+
+	res := fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "user"}))
+	if !res.GetFreeze().GetFrozen() {
+		t.Fatalf("FreezeGuest failed after balloon drain: %+v", res.GetFreeze())
+	}
+	mu.Lock()
+	gotCompact := sawCompact
+	mu.Unlock()
+	if !gotCompact {
+		t.Fatalf("expected explicit FreezeGuest to run compact_memory before settling balloon")
+	}
+}
+
+// I-2587: on a tight fleet host with room for only one large guest, a thaw
+// (admitThaw) waits for an in-flight freeze on the same host to finish
+// releasing RAM instead of failing with insufficient_capacity.
+func TestTightHostThawWaitsForInFlightFreeze(t *testing.T) {
+	fh := newFreezeHarness(t)
+	// Usable RAM = 16 GiB - 4 GiB = 12 GiB -> fits only ONE large guest (8.5 GiB).
+	fh.m.cfg.TotalMemBytes = 16 << 30
+	fh.m.cfg.HostReserveBytes = 4 << 30
+	fh.m.d.MemInfo = func() (uint64, uint64, error) { return 16 << 30, 12 << 30, nil }
+
+	fh.create(gid1)
+	fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: gid1, Reason: "swap"}))
+	fh.create(gid2) // gid2 now occupies the only 8.5 GiB slot
+
+	// Pause gid2's snapshot briefly so gid2 sits in m.freezing while gid1 thaws.
+	snapStarted := make(chan string, 1)
+	snapRelease := make(chan struct{})
+	baseCH := fh.m.d.CH.(parkCH)
+	fh.m.d.CH = heldCH{parkCH: baseCH, in: snapStarted, release: snapRelease}
+
+	freezeDone := make(chan *hostdv1.Result, 1)
+	go func() {
+		freezeDone <- fh.m.Execute(context.Background(), cmd(&hostdv1.FreezeGuest{GuestId: gid2, Reason: "swap"}))
+	}()
+	<-snapStarted
+
+	// Launch concurrent thaw of gid1 while gid2 is mid-snapshot.
+	thawDone := make(chan *hostdv1.Result, 1)
+	go func() {
+		thawDone <- fh.m.Execute(context.Background(), cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "cli"}))
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(snapRelease)
+
+	fRes := <-freezeDone
+	if !fRes.Ok || !fRes.GetFreeze().GetFrozen() {
+		t.Fatalf("gid2 freeze failed: %+v", fRes)
+	}
+	tRes := <-thawDone
+	if !tRes.Ok || !tRes.GetWake().GetWasResting() {
+		t.Fatalf("gid1 thaw failed instead of waiting for in-flight freeze: %+v", tRes)
+	}
+	if !fh.unitActive(gid1) || fh.unitActive(gid2) {
+		t.Fatalf("post-swap units: gid1=%v gid2=%v, want true/false", fh.unitActive(gid1), fh.unitActive(gid2))
 	}
 }

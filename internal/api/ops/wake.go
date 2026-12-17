@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
 
@@ -90,18 +91,39 @@ func (e *Engine) Wake(ctx context.Context, projectID uuid.UUID, reason string) (
 	return res, err
 }
 
+type thawWithEnqueuer interface {
+	ThawWith(ctx context.Context, projectID uuid.UUID, onAdmit func(tx db.Tx) error) error
+}
+
 func (e *Engine) wake(ctx context.Context, projectID uuid.UUID, reason string) (*hostdv1.WakeResult, error) {
 	// The plan's memory first, here where the caller waits (DECISIONS
 	// I-1934): its refusal carries the gate's detail, and a thaw that
 	// passes has claimed the memory, so the op's wake phase passes too.
-	if e.thaw != nil {
+	// When the thawer supports ThawWith (I-2587), enqueue KindWake inside
+	// LockPlanMemory so a wake of a currently freezing machine immediately
+	// reclaims its plan memory slot with zero race window.
+	var id uuid.UUID
+	newWake := NewOp{Kind: KindWake, ProjectID: &projectID, Params: map[string]any{"reason": reason}, Phases: PlanWake()}
+	if tw, ok := e.thaw.(thawWithEnqueuer); ok {
+		err := tw.ThawWith(ctx, projectID, func(tx db.Tx) error {
+			var eerr error
+			id, eerr = e.Enqueue(ctx, tx, newWake, true)
+			return eerr
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if e.thaw != nil {
 		if err := e.thaw.Thaw(ctx, projectID); err != nil {
 			return nil, err
 		}
 	}
-	id, err := e.Enqueue(ctx, e.pool, NewOp{Kind: KindWake, ProjectID: &projectID, Params: map[string]any{"reason": reason}, Phases: PlanWake()}, true)
-	if err != nil {
-		return nil, err
+	if id == uuid.Nil {
+		var err error
+		id, err = e.Enqueue(ctx, e.pool, newWake, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	e.Kick()
 	wctx, cancel := context.WithTimeout(ctx, WakeWait)

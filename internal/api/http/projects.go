@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -478,11 +479,33 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) error {
 		}
 		projects = kept
 	}
+	freezingIDs := map[uuid.UUID]bool{}
+	if len(projects) > 0 {
+		ids := make([]uuid.UUID, len(projects))
+		for i := range projects {
+			ids[i] = projects[i].ID
+		}
+		if rows, qerr := s.d.Pool.Query(r.Context(), `select distinct project_id from ops
+			where project_id = any($1) and kind = $2 and state in ('pending','running')
+			  and not exists (select 1 from ops w where w.project_id = ops.project_id and w.kind = $3 and w.state in ('pending','running'))`,
+			ids, ops.KindFreeze, ops.KindWake); qerr == nil {
+			for rows.Next() {
+				var pid uuid.UUID
+				if rows.Scan(&pid) == nil {
+					freezingIDs[pid] = true
+				}
+			}
+			rows.Close()
+		}
+	}
 	out := make([]map[string]any, 0, len(projects))
 	for i := range projects {
 		j, err := s.projectJSON(r.Context(), &projects[i], u)
 		if err != nil {
 			return err
+		}
+		if projects[i].State == "running" && freezingIDs[projects[i].ID] {
+			j["freezing"] = true
 		}
 		out = append(out, j)
 	}
@@ -758,7 +781,13 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		if preCount >= limits.Projects {
 			return projectLimitError(preCount, limits.Projects, 1)
 		}
-		if _, err := s.swapFreezeProjects(r, u, uuid.Nil, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs); err != nil {
+		// Pre-check non-memory billing constraints (disk, egress, subscription,
+		// past_due) before freezing any victim so a refused create never
+		// disturbs a running machine (DECISIONS I-2587).
+		if err := s.gate(r, u, billing.Request{Disk: true, AddHeldBytes: billing.NewProjectHeldBytes, VolumeBytes: volume, OwnHost: onOwn}); err != nil {
+			return err
+		}
+		if _, _, err := s.swapFreezeProjects(r, u, uuid.Nil, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs); err != nil {
 			return err
 		}
 	}
@@ -1058,6 +1087,20 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request) error {
 	// project is an N+1.
 	if open, oerr := store.OpenOpsForProject(r.Context(), s.d.Pool, p.ID); oerr == nil && len(open) > 0 {
 		j["op_id"] = open[0].ID
+		if p.State == "running" {
+			hasFreeze, hasWake := false, false
+			for _, o := range open {
+				if o.Kind == ops.KindFreeze {
+					hasFreeze = true
+				}
+				if o.Kind == ops.KindWake {
+					hasWake = true
+				}
+			}
+			if hasFreeze && !hasWake {
+				j["freezing"] = true
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, j)
 	return nil
@@ -1447,9 +1490,18 @@ func SnapshotAtRisk(h *store.Host) bool {
 	return used*100 >= h.PoolBytes*SnapshotMarkPct
 }
 
-// freezeProject is POST /projects/:id/freeze (DECISIONS I-2581):
-// pauses (if awake) and saves a running machine's memory to encrypted disk
-// immediately so its plan and host RAM are freed without killing processes.
+// SwapFreezePreflightWait bounds how long swapFreezeProjects waits after
+// enqueuing KindFreeze ops to catch immediate hostd refusals (no_room,
+// screen_locked, host_stopping, etc.) before admitting the target machine
+// without blocking on the multi-second encrypted disk snapshot
+// (DECISIONS I-2587).
+var SwapFreezePreflightWait = 300 * time.Millisecond
+
+// freezeProject is POST /projects/:id/freeze (DECISIONS I-2581, I-2587):
+// enqueues an asynchronous FreezeGuest op and returns 202 Accepted with its
+// op_id immediately so callers never wait on a multi-second disk snapshot or
+// hit HTTP client timeouts. Idempotent when already frozen (200) or already
+// freezing (202 with the existing op_id).
 func (s *Server) freezeProject(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.userProject(r)
 	if err != nil {
@@ -1466,11 +1518,28 @@ func (s *Server) freezeProject(w http.ResponseWriter, r *http.Request) error {
 	if s.d.Engine == nil {
 		return errf("internal", "freezing is not configured on this api")
 	}
-	out, err := s.d.Engine.Freeze(r.Context(), p.ID, "user")
+	var canFreeze bool
+	if p.HostID != nil {
+		_ = s.d.Pool.QueryRow(r.Context(), `select state = 'ready' and 'freeze' = any(features) from hosts where id = $1`, *p.HostID).Scan(&canFreeze)
+	}
+	if !canFreeze {
+		return withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", p.Slug),
+			map[string]any{"reason": "freeze_failed", "project_id": p.ID.String(), "slug": p.Slug, "why_not": "no_key"})
+	}
+	opID, alreadyFreezing, err := s.d.Engine.StartFreeze(r.Context(), p.ID, "user")
 	if err != nil {
 		return freezeFailed(p.ID, p.Slug, err, false)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"frozen": true, "already_frozen": out.AlreadyFrozen})
+	out := map[string]any{
+		"op_id":          opID,
+		"state":          "freezing",
+		"frozen":         false,
+		"already_frozen": false,
+	}
+	if alreadyFreezing {
+		out["already_freezing"] = true
+	}
+	writeJSON(w, http.StatusAccepted, out)
 	return nil
 }
 
@@ -1479,12 +1548,13 @@ type swapFreezeBody struct {
 	SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
 }
 
-// swapFreezeProjects validates and freezes the requested running machines
-// owned by u before starting, waking, or creating another machine
-// (DECISIONS I-2581). Runs BEFORE taking LockPlanMemory so a 1-45 s disk
-// snapshot never holds a Postgres transaction open; if any freeze fails,
-// the victim stays intact and the caller aborts cleanly.
-func (s *Server) swapFreezeProjects(r *http.Request, u *store.User, targetID uuid.UUID, single string, multi []string) ([]string, error) {
+// swapFreezeProjects validates and asynchronously initiates freezing for the
+// requested running machines owned by u before starting, waking, or creating
+// another machine (DECISIONS I-2581, I-2587). All victims are pre-checked
+// synchronously and enqueued in parallel; a short SwapFreezePreflightWait
+// catches immediate hostd refusals without blocking on the 10-45 s disk
+// snapshot, while billing.FreezingSQL frees plan memory immediately.
+func (s *Server) swapFreezeProjects(r *http.Request, u *store.User, targetID uuid.UUID, single string, multi []string) ([]string, []string, error) {
 	ctx := r.Context()
 	raw := make([]string, 0, len(multi)+1)
 	if strings.TrimSpace(single) != "" {
@@ -1496,77 +1566,126 @@ func (s *Server) swapFreezeProjects(r *http.Request, u *store.User, targetID uui
 		}
 	}
 	if len(raw) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(raw) > 16 {
-		return nil, errf("invalid", "at most 16 machines may be swapped at once")
+		return nil, nil, errf("invalid", "at most 16 machines may be swapped at once")
 	}
 	seen := make(map[uuid.UUID]bool, len(raw))
 	victims := make([]*store.Project, 0, len(raw))
+	alreadyFreezingOp := make(map[uuid.UUID]uuid.UUID)
 	tok := tokenFrom(ctx)
 	for _, sID := range raw {
 		vid, err := uuid.Parse(sID)
 		if err != nil {
-			return nil, errf("invalid", "swap_freeze_project_id is not a valid project id")
+			return nil, nil, errf("invalid", "swap_freeze_project_id is not a valid project id")
 		}
 		if seen[vid] {
 			continue
 		}
 		seen[vid] = true
 		if targetID != uuid.Nil && vid == targetID {
-			return nil, errf("invalid", "cannot freeze the target machine being opened")
+			return nil, nil, errf("invalid", "cannot freeze the target machine being opened")
 		}
 		if tok != nil && tok.ProjectID != nil && *tok.ProjectID != vid {
-			return nil, withDetail(errf("forbidden", "this token is for one project, not this one"),
+			return nil, nil, withDetail(errf("forbidden", "this token is for one project, not this one"),
 				map[string]any{"reason": "token_project", "project_id": tok.ProjectID.String()})
 		}
 		vp, err := store.GetProject(ctx, s.d.Pool, vid)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if vp.UserID != u.ID || vp.DestroyedAt != nil {
-			return nil, db.ErrNotFound
+			return nil, nil, db.ErrNotFound
 		}
 		if vp.State != "running" {
-			return nil, withDetail(errf("conflict", "could not freeze %s: it is %s", vp.Slug, vp.State),
+			return nil, nil, withDetail(errf("conflict", "could not freeze %s: it is %s", vp.Slug, vp.State),
 				map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "not_running"})
 		}
 		// Pre-check all victims' host freeze capability and open ops before
-		// freezing the first victim so multi-victim swaps avoid partial freezes.
+		// enqueuing any freeze so multi-victim swaps avoid partial freezes.
 		alreadyFrozen := vp.RestingSince != nil && vp.RestingTier != nil && *vp.RestingTier == "frozen" && vp.RestingTierAt != nil && !vp.RestingTierAt.Before(*vp.RestingSince)
 		if !alreadyFrozen {
 			var canFreeze bool
-			var openOp bool
 			if vp.HostID != nil {
 				_ = s.d.Pool.QueryRow(ctx, `select state = 'ready' and 'freeze' = any(features) from hosts where id = $1`, *vp.HostID).Scan(&canFreeze)
 			}
 			if !canFreeze {
-				return nil, withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", vp.Slug),
+				return nil, nil, withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", vp.Slug),
 					map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "no_key"})
 			}
-			_ = s.d.Pool.QueryRow(ctx, `select exists(select 1 from ops where project_id = $1 and state in ('pending', 'running'))`, vp.ID).Scan(&openOp)
-			if openOp {
-				return nil, withDetail(errf("conflict", "could not freeze %s: another operation is in progress", vp.Slug),
-					map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "command_in_flight"})
+			open, oerr := store.OpenOpsForProject(ctx, s.d.Pool, vp.ID)
+			if oerr != nil {
+				return nil, nil, oerr
+			}
+			if len(open) > 0 {
+				var freezeID uuid.UUID
+				conflict := false
+				for _, o := range open {
+					if o.Kind == ops.KindFreeze {
+						freezeID = o.ID
+					} else {
+						conflict = true
+					}
+				}
+				if conflict || freezeID == uuid.Nil {
+					return nil, nil, withDetail(errf("conflict", "could not freeze %s: another operation is in progress", vp.Slug),
+						map[string]any{"reason": "swap_freeze_failed", "project_id": vp.ID.String(), "slug": vp.Slug, "why_not": "command_in_flight"})
+				}
+				alreadyFreezingOp[vp.ID] = freezeID
 			}
 		}
 		victims = append(victims, vp)
 	}
 	if s.d.Engine == nil {
-		return nil, errf("internal", "freezing is not configured on this api")
+		return nil, nil, errf("internal", "freezing is not configured on this api")
+	}
+	type startedFreeze struct {
+		vp   *store.Project
+		opID uuid.UUID
 	}
 	swapped := make([]string, 0, len(victims))
+	opIDs := make([]string, 0, len(victims))
+	started := make([]startedFreeze, 0, len(victims))
 	for _, vp := range victims {
 		if vp.RestingSince != nil && vp.RestingTier != nil && *vp.RestingTier == "frozen" && vp.RestingTierAt != nil && !vp.RestingTierAt.Before(*vp.RestingSince) {
 			swapped = append(swapped, vp.ID.String())
 			continue
 		}
-		if _, err := s.d.Engine.Freeze(ctx, vp.ID, "swap"); err != nil {
-			return nil, freezeFailed(vp.ID, vp.Slug, err, true)
+		if fid, ok := alreadyFreezingOp[vp.ID]; ok {
+			swapped = append(swapped, vp.ID.String())
+			opIDs = append(opIDs, fid.String())
+			started = append(started, startedFreeze{vp: vp, opID: fid})
+			continue
+		}
+		opID, _, err := s.d.Engine.StartFreeze(ctx, vp.ID, "swap")
+		if err != nil {
+			return nil, nil, freezeFailed(vp.ID, vp.Slug, err, true)
 		}
 		swapped = append(swapped, vp.ID.String())
+		opIDs = append(opIDs, opID.String())
+		started = append(started, startedFreeze{vp: vp, opID: opID})
 	}
-	return swapped, nil
+	if len(started) > 0 && SwapFreezePreflightWait > 0 {
+		errs := make([]error, len(started))
+		var wg sync.WaitGroup
+		for i, sf := range started {
+			wg.Add(1)
+			go func(idx int, item startedFreeze) {
+				defer wg.Done()
+				if _, err := s.d.Engine.WaitFreezePreflight(ctx, item.vp.ID, item.opID, SwapFreezePreflightWait); err != nil {
+					errs[idx] = freezeFailed(item.vp.ID, item.vp.Slug, err, true)
+				}
+			}(i, sf)
+		}
+		wg.Wait()
+		for _, ferr := range errs {
+			if ferr != nil {
+				return nil, nil, ferr
+			}
+		}
+	}
+	return swapped, opIDs, nil
 }
 
 func freezeFailed(pid uuid.UUID, slug string, err error, swap bool) error {
@@ -1603,14 +1722,18 @@ func (s *Server) wakeProject(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeOptional(r, &body); err != nil {
 		return err
 	}
-	if p.State != "running" || p.RestingSince == nil {
+	freezing := false
+	if p.State == "running" && p.RestingSince == nil {
+		_ = s.d.Pool.QueryRow(r.Context(), `select exists (select 1 from ops where project_id = $1 and kind = $2 and state in ('pending','running'))`, p.ID, ops.KindFreeze).Scan(&freezing)
+	}
+	if p.State != "running" || (p.RestingSince == nil && !freezing) {
 		writeJSON(w, http.StatusOK, map[string]any{"was_resting": false, "wake_ms": 0})
 		return nil
 	}
 	u := userFrom(r.Context())
-	var swapped []string
+	var swapped, swapOpIDs []string
 	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
-		swapped, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
+		swapped, swapOpIDs, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
 		if err != nil {
 			return err
 		}
@@ -1630,6 +1753,9 @@ func (s *Server) wakeProject(w http.ResponseWriter, r *http.Request) error {
 	if len(swapped) > 0 {
 		out["swapped_project_ids"] = swapped
 	}
+	if len(swapOpIDs) > 0 {
+		out["swap_freeze_op_ids"] = swapOpIDs
+	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
 }
@@ -1644,7 +1770,7 @@ func (s *Server) startProject(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	u := userFrom(r.Context())
-	var swapped []string
+	var swapped, swapOpIDs []string
 	if body.SwapFreezeProjectID != "" || len(body.SwapFreezeProjectIDs) > 0 {
 		// Pre-check target startability before freezing victims so a stale or
 		// duplicate start request never freezes a running machine needlessly.
@@ -1661,7 +1787,7 @@ func (s *Server) startProject(w http.ResponseWriter, r *http.Request) error {
 		default:
 			return errf("conflict", "%s is %s; wait for it to settle", p.Slug, p.State)
 		}
-		swapped, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
+		swapped, swapOpIDs, err = s.swapFreezeProjects(r, u, p.ID, body.SwapFreezeProjectID, body.SwapFreezeProjectIDs)
 		if err != nil {
 			return err
 		}
@@ -1694,6 +1820,9 @@ func (s *Server) startProject(w http.ResponseWriter, r *http.Request) error {
 	}
 	if len(swapped) > 0 {
 		out["swapped_project_ids"] = swapped
+	}
+	if len(swapOpIDs) > 0 {
+		out["swap_freeze_op_ids"] = swapOpIDs
 	}
 	writeJSON(w, http.StatusAccepted, out)
 	return nil

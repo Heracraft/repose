@@ -231,9 +231,14 @@ todo-app  running 2h14m  large
 
 Start a stopped machine, thaw a frozen machine, or restart one in `error`. Doesn't sync. When your plan's memory is full, asks to freeze a running machine and open the target. `--json` prints the project.
 
-### `repose freeze [PROJECT]`
+### `repose freeze [PROJECT...]`
 
-Save a running machine's memory to encrypted disk and release its plan and host memory without stopping tmux, dev servers, or running processes. `--json` prints the project.
+Save each running machine's memory to encrypted disk and release its plan memory without stopping tmux, dev servers, or running processes. Returns once the freeze starts so you can open another machine right away; a freeze that fails notifies you. Run inside a machine, `freeze` refuses to target that machine.
+
+| Flag | What it does |
+| ---- | ------------ |
+| `--wait` | Wait for the encrypted memory save to finish. |
+| `--json` | The project as JSON. |
 
 ### `repose stop [PROJECT...]`
 

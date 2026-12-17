@@ -330,7 +330,7 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 			return nil, e
 		}
 	}
-	if err := m.capacityCheck(c.GuestId, c.Class, c.VolumeBytes, false); err != nil {
+	if err := m.capacityCheck(ctx, c.GuestId, c.Class, c.VolumeBytes, false); err != nil {
 		return nil, err
 	}
 	var info snapshot.Info

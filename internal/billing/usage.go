@@ -22,6 +22,13 @@ const memoryStates = "'running','starting','restoring','creating','building'"
 // whose tier is unknown from the count.
 const FrozenSQL = "coalesce(p.resting_since is not null and p.resting_tier = 'frozen' and p.resting_tier_at >= p.resting_since, false)"
 
+// FreezingSQL is true for a running project with an open freeze op not
+// superseded by an open wake op (DECISIONS I-2587). Like state = 'stopping',
+// a freezing machine releases its plan memory slot immediately so another
+// machine can open without waiting for the encrypted disk snapshot, while
+// Gate.Thaw checks FrozenSQL or FreezingSQL before allowing a wake.
+const FreezingSQL = "(p.state = 'running' and exists (select 1 from ops o where o.project_id = p.id and o.kind = 'freeze' and o.state in ('pending','running')) and not exists (select 1 from ops o where o.project_id = p.id and o.kind = 'wake' and o.state in ('pending','running')))"
+
 // RunningProject is one machine using the plan's memory.
 type RunningProject struct {
 	ID           uuid.UUID
@@ -42,7 +49,7 @@ type RunningProject struct {
 // machine (FrozenSQL, I-1934): its memory is on disk until a thaw, which
 // passes the gate as a start does (Gate.Thaw).
 func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID) ([]RunningProject, int, error) {
-	out, err := fleetMachines(ctx, q, userID, except, "(p.state in ("+memoryStates+") and not "+FrozenSQL+" or "+startingSQL+")")
+	out, err := fleetMachines(ctx, q, userID, except, "(p.state in ("+memoryStates+") and not ("+FrozenSQL+" or "+FreezingSQL+") or "+startingSQL+")")
 	gb := 0
 	for _, p := range out {
 		gb += ClassMemoryGB(p.Class)

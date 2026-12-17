@@ -43,7 +43,7 @@ test('azure onboarding: connect without tenant_id, deploy URL + RG scope, Cloud 
 	}
 
 	// Switch to One resource group scope and verify deploy URL switches to ?scope=rg.
-	await page.locator('label', { hasText: 'One resource group' }).click();
+	await page.getByTestId('azure-scope-rg').check();
 	const rgHref = await deployBtn.getAttribute('href');
 	expect(rgHref).toContain('scope%3Drg');
 
@@ -59,7 +59,7 @@ test('azure onboarding: connect without tenant_id, deploy URL + RG scope, Cloud 
 	expect(setupData.callback_url).toContain('/v1/public/azure-setup/');
 
 	// 3. Switch to Cloud Shell tab and test data-plane + RG toggles + automatic callback completion.
-	await page.locator('label', { hasText: 'Cloud Shell' }).click();
+	await page.getByRole('tab', { name: 'Cloud Shell' }).click();
 	await expect(page.getByTestId('azure-shell-steps')).toBeVisible();
 	await page.locator('#az-rg').fill('sandbox-rg');
 	await page.getByTestId('azure-data-planes').uncheck();
@@ -68,7 +68,7 @@ test('azure onboarding: connect without tenant_id, deploy URL + RG scope, Cloud 
 	expect(shellCode).not.toContain('2a2b9908-6ea1-4ae2-8e65-a410df84e7d1');
 
 	// 4. Switch to CLI tab and verify exact command contract.
-	await page.locator('label', { hasText: 'CLI' }).click();
+	await page.getByRole('tab', { name: 'CLI' }).click();
 	await expect(page.getByTestId('azure-cli-block')).toContainText(
 		`repose connectors setup ${name} --resource-group 'sandbox-rg' --no-data-planes`
 	);

@@ -43,6 +43,7 @@ describe('eventKind', () => {
 			'snapshot_failed',
 			'destroy_failed',
 			'stop_failed',
+			'freeze_failed',
 			'base_update_failed',
 			'personal_failed',
 			'abuse_stopped'

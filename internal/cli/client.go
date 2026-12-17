@@ -139,13 +139,40 @@ func userAgent() string {
 // refresh once, retry once"), waiting out a rate_limited refusal for
 // up to rateLimitBudget, and sending a GET again once when the proxy in
 // front of the api answered 502, 503 or 504 (DECISIONS I-623).
+// longRequestTimeout bounds HTTP requests whose server-side operation can
+// legitimately run longer than the default 30 s client timeout (POST /wake
+// thawing a frozen machine with WakeWait=120s, or Freeze/Swap calls against
+// an older synchronous API with FreezeWait=90s; DECISIONS I-2587).
+var longRequestTimeout = 150 * time.Second
+
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
 	return c.doHeader(ctx, method, path, body, out, nil)
+}
+
+func (c *Client) postLong(ctx context.Context, path string, body, out any) error {
+	return c.doHeaderWithTimeout(ctx, longRequestTimeout, http.MethodPost, path, body, out, nil)
 }
 
 // doHeader is do, also storing the successful response's headers in hdr
 // when it is not nil.
 func (c *Client) doHeader(ctx context.Context, method, path string, body any, out any, hdr *http.Header) error {
+	return c.doHeaderWithTimeout(ctx, 0, method, path, body, out, hdr)
+}
+
+func (c *Client) doHeaderWithTimeout(ctx context.Context, timeout time.Duration, method, path string, body any, out any, hdr *http.Header) error {
+	hc := c.HTTP
+	if timeout > 0 {
+		if hc != nil {
+			cloned := *hc
+			cloned.Timeout = 0
+			hc = &cloned
+		} else {
+			hc = &http.Client{}
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	var refreshed, gatewayRetried bool
 	var limitedSince time.Time
 	for {
@@ -172,7 +199,7 @@ func (c *Client) doHeader(ctx context.Context, method, path string, body any, ou
 			}
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
-		resp, err := c.HTTP.Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			return &unreachableError{host: req.URL.Host, cause: err}
 		}

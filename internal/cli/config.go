@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-
-	"github.com/heracraft/repose/internal/multiplexer"
 )
 
 const defaultAPIURL = "https://api.repose.run/v1"
@@ -211,8 +209,8 @@ func loadConfig(dir string) (Config, error) {
 			return cfg, exitf(ExitUsage, "%s: %s is %q; it takes %s", configPath(dir), key, cfg.DefaultClass, classList())
 		}
 	}
-	if cfg.DefaultMultiplexer != "" && !multiplexer.Valid(cfg.DefaultMultiplexer) {
-		return cfg, exitf(ExitUsage, "%s: default_multiplexer is %q; it takes %s", configPath(dir), cfg.DefaultMultiplexer, strings.Join(multiplexer.Names, " or "))
+	if cfg.DefaultMultiplexer != "" && !validMultiplexer(cfg.DefaultMultiplexer) {
+		return cfg, exitf(ExitUsage, "%s: default_multiplexer is %q; it takes %s", configPath(dir), cfg.DefaultMultiplexer, strings.Join(multiplexerNames, " or "))
 	}
 	// A refused reverse forward fails the load, so every command exits 2
 	// naming the file: one dropped in silence would read as a broken

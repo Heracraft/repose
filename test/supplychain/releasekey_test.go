@@ -34,6 +34,20 @@ func TestReleaseKeyIsTheSameInInstallShAndTheCLI(t *testing.T) {
 	if shKey != macKey {
 		t.Errorf("install.sh carries\n%s\nand internal/machost carries\n%s", shKey, macKey)
 	}
+	// Repose Desktop's OTA updater and Linux portable installer verify signed
+	// desktop manifests with the same key (DECISIONS I-2586).
+	desktopKey := extract(t,
+		filepath.Join(root, "apps/desktop/src/main/ota/releaseKey.ts"),
+		regexp.MustCompile("(?s)RELEASE_PUBKEY_PEM = `(-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----)`"))
+	if shKey != desktopKey {
+		t.Errorf("install.sh carries\n%s\nand apps/desktop/src/main/ota/releaseKey.ts carries\n%s", shKey, desktopKey)
+	}
+	desktopShKey := extract(t,
+		filepath.Join(root, "apps/desktop/scripts/install-desktop.sh"),
+		regexp.MustCompile(`(?s)RELEASE_PUBKEY='(-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----)'`))
+	if shKey != desktopShKey {
+		t.Errorf("install.sh carries\n%s\nand apps/desktop/scripts/install-desktop.sh carries\n%s", shKey, desktopShKey)
+	}
 }
 
 func extract(t *testing.T, path string, re *regexp.Regexp) string {

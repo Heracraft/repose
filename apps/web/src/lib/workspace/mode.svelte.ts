@@ -14,6 +14,13 @@ function isLocalOrigin(): boolean {
 	return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
 }
 
+function isDesktopBridgePresent(): boolean {
+	return (
+		typeof window !== 'undefined' &&
+		Boolean((window as { __REPOSE_DESKTOP__?: unknown }).__REPOSE_DESKTOP__)
+	);
+}
+
 /**
  * Pure mode resolver (Spec Section 7.1):
  * 1. PUBLIC_WORKSPACE_MODE === 'local' -> 'local'
@@ -66,6 +73,7 @@ export async function resolveWorkspaceMode(
 function initialMode(): WorkspaceModeState {
 	const hostMode = workspaceHost.transport?.initialMode?.();
 	if (hostMode === 'local' || hostMode === 'hosted') return hostMode;
+	if (isDesktopBridgePresent()) return 'local';
 	if (env.PUBLIC_WORKSPACE_MODE === 'local') return 'local';
 	if (env.PUBLIC_WORKSPACE_MODE === 'hosted') return 'hosted';
 	if (env.PUBLIC_API_URL && typeof window !== 'undefined' && !isLocalOrigin()) {
@@ -102,6 +110,10 @@ class WorkspaceModeStore {
 		if (hostMode === 'local' || hostMode === 'hosted') {
 			this.#mode = hostMode;
 			return hostMode;
+		}
+		if (isDesktopBridgePresent()) {
+			this.#mode = 'local';
+			return 'local';
 		}
 		if (this.#mode === 'local' || this.#mode === 'hosted') {
 			return this.#mode;

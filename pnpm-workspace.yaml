@@ -1,5 +1,6 @@
 packages:
   - "apps/*"
+  - "!apps/desktop"
   - "packages/eslint-config"
   - "packages/typescript-config"
   - "packages/ui"

@@ -2864,3 +2864,30 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		transition-duration: 150ms;
 	}
 }
+
+/* ==========================================================================
+   Electron macOS titlebar inset & drag region (active ONLY on macOS Desktop)
+   ========================================================================== */
+.ws-root.ws-host-mac-titlebar .top-header {
+	-webkit-app-region: drag;
+}
+
+.ws-root.ws-host-mac-titlebar .top-header button,
+.ws-root.ws-host-mac-titlebar .top-header a,
+.ws-root.ws-host-mac-titlebar .top-header input,
+.ws-root.ws-host-mac-titlebar .top-header [role='menu'] {
+	-webkit-app-region: no-drag;
+}
+
+.ws-root.ws-host-mac-titlebar .ws-rail-slot {
+	padding-top: 28px;
+	-webkit-app-region: drag;
+}
+
+.ws-root.ws-host-mac-titlebar .ws-rail-slot * {
+	-webkit-app-region: no-drag;
+}
+
+.ws-root.ws-host-mac-titlebar .ws-shell:not(:has(.ws-rail-slot)) .top-header {
+	padding-left: 78px;
+}

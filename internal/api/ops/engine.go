@@ -1477,11 +1477,29 @@ func (e *Engine) Wait(ctx context.Context, id uuid.UUID) (*store.Op, error) {
 		e.mu.Lock()
 		e.waiters[id] = append(e.waiters[id], ch)
 		e.mu.Unlock()
+		removeWaiter := func() {
+			e.mu.Lock()
+			ws := e.waiters[id]
+			for i, w := range ws {
+				if w == ch {
+					ws = append(ws[:i], ws[i+1:]...)
+					break
+				}
+			}
+			if len(ws) == 0 {
+				delete(e.waiters, id)
+			} else {
+				e.waiters[id] = ws
+			}
+			e.mu.Unlock()
+		}
 		select {
 		case <-ctx.Done():
+			removeWaiter()
 			return op, ctx.Err()
 		case <-ch:
 		case <-time.After(time.Second):
+			removeWaiter()
 		}
 	}
 }

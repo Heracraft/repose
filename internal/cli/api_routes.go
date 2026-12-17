@@ -137,7 +137,13 @@ type CreateProjectRequest struct {
 
 func (c *Client) CreateProject(ctx context.Context, req CreateProjectRequest) (*Project, error) {
 	var p Project
-	if err := c.post(ctx, "/projects", req, &p); err != nil {
+	var err error
+	if len(req.SwapFreezeProjectIDs) > 0 {
+		err = c.postLong(ctx, "/projects", req, &p)
+	} else {
+		err = c.post(ctx, "/projects", req, &p)
+	}
+	if err != nil {
 		return nil, err
 	}
 	noteNames(p.Name, p.Slug)
@@ -257,10 +263,15 @@ type StartResult struct {
 	Create bool `json:"create"`
 }
 
-// FreezeResult is POST /projects/:id/freeze's answer (DECISIONS I-2581).
+// FreezeResult is POST /projects/:id/freeze's answer (DECISIONS I-2581, I-2587).
+// An async API (I-2587) returns 202 with OpID and State="freezing"; an older
+// synchronous API returns 200 with Frozen=true and empty OpID.
 type FreezeResult struct {
-	Frozen        bool `json:"frozen"`
-	AlreadyFrozen bool `json:"already_frozen"`
+	OpID            string `json:"op_id,omitempty"`
+	State           string `json:"state,omitempty"`
+	Frozen          bool   `json:"frozen"`
+	AlreadyFrozen   bool   `json:"already_frozen"`
+	AlreadyFreezing bool   `json:"already_freezing,omitempty"`
 }
 
 func (c *Client) StartProject(ctx context.Context, id string) (*StartResult, error) {
@@ -269,11 +280,16 @@ func (c *Client) StartProject(ctx context.Context, id string) (*StartResult, err
 
 func (c *Client) StartProjectWithSwap(ctx context.Context, id string, swapFreezeIDs []string) (*StartResult, error) {
 	var body any
+	var err error
+	var r StartResult
+	path := "/projects/" + url.PathEscape(id) + "/start"
 	if len(swapFreezeIDs) > 0 {
 		body = map[string]any{"swap_freeze_project_ids": swapFreezeIDs}
+		err = c.postLong(ctx, path, body, &r)
+	} else {
+		err = c.post(ctx, path, body, &r)
 	}
-	var r StartResult
-	if err := c.post(ctx, "/projects/"+url.PathEscape(id)+"/start", body, &r); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	return &r, nil
@@ -290,15 +306,15 @@ func (c *Client) WakeProjectWithSwap(ctx context.Context, id string, swapFreezeI
 	if len(swapFreezeIDs) > 0 {
 		body = map[string]any{"swap_freeze_project_ids": swapFreezeIDs}
 	}
-	return c.post(ctx, "/projects/"+url.PathEscape(id)+"/wake", body, nil)
+	return c.postLong(ctx, "/projects/"+url.PathEscape(id)+"/wake", body, nil)
 }
 
 // FreezeProject freezes a running machine now (POST /projects/:id/freeze,
-// DECISIONS I-2581) so its memory is saved to encrypted disk and its plan
-// and host RAM are freed without stopping processes.
+// DECISIONS I-2581, I-2587) so its memory is saved to encrypted disk and its
+// plan and host RAM are freed without stopping processes.
 func (c *Client) FreezeProject(ctx context.Context, id string) (*FreezeResult, error) {
 	var r FreezeResult
-	if err := c.post(ctx, "/projects/"+url.PathEscape(id)+"/freeze", nil, &r); err != nil {
+	if err := c.postLong(ctx, "/projects/"+url.PathEscape(id)+"/freeze", nil, &r); err != nil {
 		return nil, err
 	}
 	return &r, nil

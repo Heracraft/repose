@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -59,7 +61,7 @@ func StartCmd(ctx context.Context, e *Env, projectArg string) error {
 		_, _ = fmt.Fprintf(e.Out, "%s is %s\n", project.Slug, l)
 		return nil
 	}
-	if project.State == "running" && !guestdDead(project) && !project.HostUnreachable && !frozenTier(project) {
+	if project.State == "running" && !guestdDead(project) && !project.HostUnreachable && !frozenTier(project) && !project.Freezing {
 		_, _ = fmt.Fprintf(e.Out, "%s is already running.\n", project.Slug)
 		return nil
 	}
@@ -89,37 +91,253 @@ func StartCmd(ctx context.Context, e *Env, projectArg string) error {
 	return nil
 }
 
-// FreezeCmd implements `repose freeze [PROJECT]` (DECISIONS I-2581):
-// saves a running machine's memory to encrypted disk so its plan and
-// host RAM are freed without killing tmux, dev servers, or open files.
+// FreezeOptions is `repose freeze [PROJECT...] [--wait]`.
+type FreezeOptions struct {
+	Projects []string // as typed; none is this checkout's
+	// Wait waits for the encrypted disk save to finish (--wait); without it
+	// the command returns once the freeze op is under way (DECISIONS I-2587).
+	Wait bool
+	// Acted, when set, gets the projects the command resolved.
+	Acted *[]*Project
+}
+
+// FreezeCmd implements `repose freeze [PROJECT]` without waiting.
 func FreezeCmd(ctx context.Context, e *Env, projectArg string) error {
-	project, err := requireProject(ctx, e, projectArg)
+	return FreezeProjectsCmd(ctx, e, FreezeOptions{Projects: []string{projectArg}})
+}
+
+type freezeResult struct {
+	line     string
+	accepted bool
+	err      error
+}
+
+// FreezeProjectsCmd implements `repose freeze [PROJECT...] [--wait]`
+// (DECISIONS I-2581, I-2587): saves running machines' memory to encrypted disk
+// so plan and host RAM are freed without killing tmux, dev servers, or open
+// files. Returns once the freeze op is under way unless Wait is set.
+func FreezeProjectsCmd(ctx context.Context, e *Env, o FreezeOptions) error {
+	started := time.Now()
+	projects, err := resolveProjects(ctx, e, o.Projects)
 	if err != nil {
 		return err
 	}
-	if err := refuseSelfTarget(e, []*Project{project}, "freeze"); err != nil {
+	if err := refuseSelfTarget(e, projects, "freeze"); err != nil {
 		return err
 	}
-	if frozenTier(project) {
-		_, _ = fmt.Fprintf(e.Out, "%s is already frozen.\n", project.Slug)
+	if o.Acted != nil {
+		*o.Acted = projects
+	}
+	var targets []*Project
+	for _, p := range projects {
+		switch {
+		case frozenTier(p):
+			_, _ = fmt.Fprintf(e.Out, "%s is already frozen.\n", p.Slug)
+			continue
+		case p.Freezing && !o.Wait:
+			_, _ = fmt.Fprintf(e.Out, "%s is already freezing.\n", p.Slug)
+			continue
+		}
+		targets = append(targets, p)
+	}
+	if len(targets) == 0 {
 		return nil
 	}
-	started := time.Now()
+	if len(targets) == 1 {
+		p := targets[0]
+		pr := e.newProgress()
+		defer pr.Fail()
+		var r freezeResult
+		if o.Wait {
+			r = freezeOne(ctx, e, p, pr, started)
+		} else {
+			r = freezeBegin(ctx, e, p)
+		}
+		pr.Fail()
+		if r.err != nil {
+			if r.accepted && interrupted(ctx, r.err) {
+				return exitf(ExitInterrupted, "Interrupted. The freeze of %s goes on.", p.Slug)
+			}
+			return r.err
+		}
+		_, _ = fmt.Fprintln(e.Out, r.line)
+		return nil
+	}
 	pr := e.newProgress()
 	defer pr.Fail()
-	pr.Phase("Freezing "+project.Slug, "Frozen "+project.Slug)
-	res, err := e.Client.FreezeProject(ctx, project.ID)
-	if err != nil {
-		pr.Fail()
-		return err
+	if o.Wait {
+		pr.Phase("Freezing "+joinNames(slugsOf(targets)), "")
 	}
+	results := make([]freezeResult, len(targets))
+	var wg sync.WaitGroup
+	for i, p := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if o.Wait {
+				results[i] = freezeOne(ctx, e, p, nil, time.Now())
+			} else {
+				results[i] = freezeBegin(ctx, e, p)
+			}
+		}()
+	}
+	wg.Wait()
 	pr.Fail()
-	if res.AlreadyFrozen {
-		_, _ = fmt.Fprintf(e.Out, "%s is already frozen.\n", project.Slug)
-		return nil
+	var goesOn []string
+	failed, code := 0, ExitOK
+	for i, r := range results {
+		p := targets[i]
+		switch {
+		case r.err == nil:
+			_, _ = fmt.Fprintln(e.Out, r.line)
+		case interrupted(ctx, r.err):
+			if r.accepted {
+				goesOn = append(goesOn, p.Slug)
+			}
+		default:
+			failed++
+			code = exitCodeFor(r.err, e.ErrOut)
+		}
 	}
-	_, _ = fmt.Fprintf(e.Out, "Frozen %s in %s.\n", project.Slug, fmtElapsed(time.Since(started)))
+	if ctx.Err() != nil {
+		switch len(goesOn) {
+		case 0:
+			return ctx.Err()
+		case 1:
+			return exitf(ExitInterrupted, "Interrupted. The freeze of %s goes on.", goesOn[0])
+		}
+		return exitf(ExitInterrupted, "Interrupted. The freezes of %s go on.", joinNames(goesOn))
+	}
+	switch {
+	case failed == 1:
+		return silent(code)
+	case failed > 1:
+		return silent(ExitGeneric)
+	}
 	return nil
+}
+
+// freezeBegin starts an asynchronous freeze without --wait (DECISIONS I-2587):
+// enqueues the op, waits briefly for engine pickup so immediate refusals
+// surface right away, and returns while the encrypted disk save finishes in
+// the background. Falls back cleanly against older synchronous APIs.
+func freezeBegin(ctx context.Context, e *Env, project *Project) freezeResult {
+	var r freezeResult
+	started := time.Now()
+	var res *FreezeResult
+	r.err = retryOnOpConflict(ctx, func() error {
+		var err error
+		res, err = e.Client.FreezeProject(ctx, project.ID)
+		return err
+	})
+	if r.err != nil {
+		return r
+	}
+	r.accepted = true
+	closeMaster(ctx, e, project.Slug)
+	if res.AlreadyFrozen {
+		r.line = fmt.Sprintf("%s is already frozen.", project.Slug)
+		return r
+	}
+	if res.AlreadyFreezing {
+		r.line = fmt.Sprintf("%s is already freezing.", project.Slug)
+		return r
+	}
+	if res.OpID == "" {
+		// Older synchronous API completed the freeze inline.
+		r.line = fmt.Sprintf("Frozen %s in %s.", project.Slug, fmtElapsed(time.Since(started)))
+		return r
+	}
+	op, err := waitFreezeTaken(ctx, e, project.ID, res.OpID)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	switch {
+	case op != nil && op.State == "error":
+		r.err = e.opFailed("freeze", project.Slug, op.Error, fmt.Sprintf("`repose status %s` shows its state; `repose freeze %s` tries again.", project.Slug, project.Slug))
+	case op != nil && op.State == "done":
+		r.line = fmt.Sprintf("Frozen %s in %s.", project.Slug, fmtElapsed(time.Since(started)))
+	default:
+		r.line = fmt.Sprintf("Freezing %s.", project.Slug)
+	}
+	return r
+}
+
+// freezeOne freezes project and waits for the op to complete (--wait).
+func freezeOne(ctx context.Context, e *Env, project *Project, pr *progress, started time.Time) freezeResult {
+	var r freezeResult
+	opID := ""
+	if project.Freezing && project.OpID != "" {
+		opID = project.OpID
+		r.accepted = true
+	} else {
+		var res *FreezeResult
+		r.err = retryOnOpConflict(ctx, func() error {
+			var err error
+			res, err = e.Client.FreezeProject(ctx, project.ID)
+			return err
+		})
+		if r.err != nil {
+			return r
+		}
+		r.accepted = true
+		closeMaster(ctx, e, project.Slug)
+		if res.AlreadyFrozen {
+			r.line = fmt.Sprintf("%s is already frozen.", project.Slug)
+			return r
+		}
+		if res.OpID == "" {
+			r.line = fmt.Sprintf("Frozen %s in %s.", project.Slug, fmtElapsed(time.Since(started)))
+			return r
+		}
+		opID = res.OpID
+	}
+	if pr != nil {
+		pr.Phase("Freezing "+project.Slug, "Frozen "+project.Slug)
+	}
+	op, err := waitOpPhased(ctx, e, project, opID, pr, false)
+	if err != nil {
+		r.err = err
+		return r
+	}
+	if pr != nil {
+		pr.Fail()
+	}
+	if op.State == "error" {
+		r.err = e.opFailed("freeze", project.Slug, op.Error, fmt.Sprintf("`repose status %s` shows its state; `repose freeze %s` tries again.", project.Slug, project.Slug))
+		return r
+	}
+	r.line = fmt.Sprintf("Frozen %s in %s.", project.Slug, fmtElapsed(time.Since(started)))
+	return r
+}
+
+// waitFreezeTaken waits until the freeze op has been picked up by the engine
+// (state == "running") or finished/failed, bounded by stopPickupWait.
+func waitFreezeTaken(ctx context.Context, e *Env, projectID, opID string) (*Op, error) {
+	deadline := time.Now().Add(stopPickupWait)
+	var last *Op
+	seen, wait := "", time.Millisecond
+	for {
+		op, held, err := e.Client.GetOpWait(ctx, projectID, opID, wait, seen)
+		if err != nil {
+			return last, ctx.Err()
+		}
+		last = op
+		if op.State == "done" || op.State == "error" || op.State == "running" {
+			return op, nil
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return op, nil
+		}
+		seen, wait = op.Version, left
+		if !held {
+			if err := sleepOrDone(ctx, 200*time.Millisecond); err != nil {
+				return op, err
+			}
+		}
+	}
 }
 
 // startInterrupted is Ctrl-C during `repose start`. A start the api took

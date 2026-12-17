@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -5,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,123 +28,6 @@ import (
 // noFastPath turns the fast path off (REPOSE_NO_FASTPATH=1), for
 // measuring it against the slow one and as a way out if it misjudges.
 func noFastPath() bool { return os.Getenv(envNoFastPath) == "1" }
-
-// sshFilesCover reports whether ~/.ssh/repose (sd) already lets the CLI
-// reach p: a certificate for the CLI's key with p's id among its
-// principals and certReuseMargin of validity left, the known_hosts file,
-// ~/.ssh/repose/config as this binary writes it, and a Host block for p's
-// slug in ~/.ssh/repose/hosts. handle is the
-// account handle the block names.
-func sshFilesCover(sd string, p *Project, now time.Time) (handle string, ok bool) {
-	if p == nil || p.ID == "" || p.Slug == "" {
-		return "", false
-	}
-	if _, err := os.Stat(filepath.Join(sd, "known_hosts")); err != nil {
-		return "", false
-	}
-	pub, err := ensureReposeKey()
-	if err != nil {
-		return "", false
-	}
-	cert := parseCertFile(filepath.Join(sd, reposeKeyName+"-cert.pub"))
-	if !certIsFor(cert, pub) || !certUsableFor(cert, []string{p.ID}, now, certReuseMargin) {
-		return "", false
-	}
-	if !sshEntryCurrent(sd) {
-		// ~/.ssh/repose/config from before I-281 (the Host blocks
-		// themselves), or naming a repose binary that has moved: the slow
-		// path writes both files.
-		return "", false
-	}
-	cfg, err := os.ReadFile(filepath.Join(sd, sshHostsName))
-	if err != nil {
-		return "", false
-	}
-	if strings.Contains(string(cfg), "ForwardAgent yes") {
-		// Written by a CLI before I-247: the slow path rewrites the whole
-		// file, so the upgrade drops agent forwarding on its first command.
-		return "", false
-	}
-	return hostBlockHandle(string(cfg), p.Slug)
-}
-
-// hostBlockHandle finds `Host <slug>.repose` in a config renderSSHConfig
-// wrote and returns the handle from its `User <slug>.<handle>` line.
-func hostBlockHandle(cfg, slug string) (string, bool) {
-	in := false
-	for _, l := range strings.Split(cfg, "\n") {
-		t := strings.TrimSpace(l)
-		if k, v, ok := strings.Cut(t, " "); ok && strings.EqualFold(k, "Host") {
-			in = v == slug+".repose"
-			continue
-		}
-		if !in {
-			continue
-		}
-		if k, v, ok := strings.Cut(t, " "); ok && strings.EqualFold(k, "User") {
-			if h, ok := strings.CutPrefix(v, slug+"."); ok && h != "" {
-				return h, true
-			}
-			return "", false
-		}
-	}
-	return "", false
-}
-
-// masterProbeTimeout bounds masterAlive's round trip over a master. A
-// healthy one answers in two round trips; one whose connection died while
-// the laptop slept or changed networks hangs until ssh keepalives give up
-// (~90 s, I-491). On 2026-12-09 a production user on a high-RTT link
-// measured 892 ms and 1158 ms for this check (spread ~1.05 s above local
-// ~100 ms); 5 s clears that distribution with headroom for mobile/WAN
-// jitter while still failing fast on a dead master (DECISIONS I-2084).
-const masterProbeTimeout = 5 * time.Second
-
-// masterAlive reports whether a ControlPersist master for t is up and
-// still reaches its guest. `ssh -O check` asks only the master's local
-// socket, and a master whose TCP connection died while the laptop slept
-// or changed networks still answers it: a session opened on it hung until
-// ssh's keepalives gave up, up to 90 seconds, after "Connected" was
-// printed (I-491). So a master that answers the check also runs `true`
-// within masterProbeTimeout, and one that does not is told to stop and
-// reported as down, for the caller's cold path. Stop, not exit: sessions
-// already on the master keep running, so a slow but healthy master does
-// not cut another terminal's attach.
-func masterAlive(ctx context.Context, t sshTarget) bool {
-	return masterAliveWithin(ctx, t, masterProbeTimeout)
-}
-
-func masterAliveWithin(ctx context.Context, t sshTarget, timeout time.Duration) bool {
-	if goos() == "windows" {
-		return false
-	}
-	if !sshControl(ctx, t, "check") {
-		return false
-	}
-	pctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	started := time.Now()
-	cmd := exec.CommandContext(pctx, "ssh", append(append([]string{}, t.Args...), "true")...)
-	cmd.WaitDelay = time.Second
-	if err := cmd.Run(); err == nil {
-		timingf("connect: ssh master answered in %dms", time.Since(started).Milliseconds())
-		return true
-	}
-	timingf("connect: ssh master did not answer in %dms; stopped it", time.Since(started).Milliseconds())
-	sshControl(ctx, t, "stop")
-	return false
-}
-
-// sshControl sends a control command (`ssh -O <op>`) to t's master,
-// which answers locally, and reports whether it succeeded.
-func sshControl(ctx context.Context, t sshTarget, op string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	args := append([]string{"-O", op}, t.Args...)
-	cmd := exec.CommandContext(ctx, "ssh", args...)
-	cmd.WaitDelay = time.Second
-	return cmd.Run() == nil
-}
 
 // connectFast is connect when ~/.ssh/repose already covers the project:
 // no api call, and no ssh at all when a master is up. ok is false when

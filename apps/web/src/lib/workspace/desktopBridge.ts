@@ -1,0 +1,2163 @@
+import { toast } from 'svelte-sonner';
+import type {
+	ApiWorkspaceStateEnvelope,
+	GetWorkspaceStateResult,
+	PutWorkspaceStateResult
+} from '$lib/api/types';
+import { setTheme, theme } from '$lib/theme.svelte';
+import {
+	appendPreviewPath,
+	handleLocalhostMarkdownLink,
+	registerWorkspaceHost,
+	type HostTunnelForward,
+	type HostTunnelReverse,
+	type WorkspaceHost,
+	type WorkspaceHostCapabilities,
+	type WorkspaceHostLifecycleContext,
+	type WorkspaceMachineOverviewExtension,
+	type WorkspacePaletteAction,
+	type WorkspacePaletteContext
+} from './host';
+import {
+	normalizeInspectorMode,
+	type AgentKind,
+	type AgentOption,
+	type AgentRelayResponse,
+	type ApprovalDecisionRequest,
+	type ApprovalDecisionResponse,
+	type BrowserTabsResponse,
+	type CreateMachineRequest,
+	type FleetResponse,
+	type HealthResponse,
+	type LifecycleAction,
+	type Machine,
+	type MachineGovernance,
+	type MachinePreferences,
+	type MCPListResponse,
+	type PendingApproval,
+	type SlashCommandOption,
+	type SseStatus,
+	type TerminalWindow,
+	type ThreadCheckpointsResponse,
+	type ThreadDetail,
+	type ThreadSummary,
+	type WorkspaceEvent
+} from './types';
+
+// ---------- Preload IPC Bridge Contract (window.__REPOSE_DESKTOP__) ----------
+
+export type DesktopMenuAction =
+	| 'new-thread'
+	| 'toggle-rail'
+	| 'open-palette'
+	| 'open-browser'
+	| 'open-machine'
+	| 'popout-browser'
+	| 'switch-machine-1'
+	| 'switch-machine-2'
+	| 'switch-machine-3'
+	| 'switch-machine-4'
+	| 'toggle-theme';
+
+export interface DesktopFocusTarget {
+	machine?: string;
+	askId?: string;
+	threadId?: string;
+	inspector?: string;
+}
+
+export interface DesktopInfo {
+	version: string;
+	platform: string;
+	mode: 'cloud' | 'local' | 'demo';
+	daemonAddr: string;
+	isMac: boolean;
+	popout?: { kind: 'browser'; machine: string } | null;
+}
+
+export interface DesktopRequestInit {
+	method?: string;
+	headers?: Record<string, string>;
+	body?: string;
+	timeoutMs?: number;
+	requestId?: string;
+}
+
+export interface DesktopRequestResult {
+	status: number;
+	headers: Record<string, string>;
+	bodyText: string;
+}
+
+export type DesktopUpdateChannel = 'stable' | 'nightly';
+
+export interface DesktopUpdateStatus {
+	phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'up-to-date' | 'error';
+	channel: DesktopUpdateChannel;
+	currentVersion: string;
+	latestVersion?: string;
+	releaseUrl?: string;
+	installMode: string;
+	selfUpdatable: boolean;
+	upgradeHint?: string;
+	progressPct?: number;
+	error?: string;
+	checkedAt?: number;
+}
+
+export interface ReposeDesktopBridge {
+	readonly info: DesktopInfo;
+	request(path: string, init?: DesktopRequestInit): Promise<DesktopRequestResult>;
+	cancelRequest?(requestId: string): void;
+	openExternal(url: string): Promise<{ ok: boolean; error?: string }>;
+	popOutBrowser(machine: string): Promise<{ ok: boolean }>;
+	onMenuAction(cb: (action: DesktopMenuAction) => void): () => void;
+	onFocusTarget(cb: (target: DesktopFocusTarget) => void): () => void;
+	onBeforeClose?(cb: () => Promise<void> | void): () => void;
+	onDaemonRestarted?(cb: (info: { daemonAddr: string; mode: string }) => void): () => void;
+	getUpdateStatus?(): Promise<DesktopUpdateStatus>;
+	checkForUpdates?(): Promise<DesktopUpdateStatus>;
+	applyUpdate?(): Promise<{ ok: boolean; error?: string }>;
+	setUpdateChannel?(channel: DesktopUpdateChannel): Promise<DesktopUpdateStatus>;
+	onUpdateStatus?(cb: (status: DesktopUpdateStatus) => void): () => void;
+	reportNeedsYouCount?(count: number): void;
+	markWorkspaceReady?(meta?: { machines: number; threads: number }): void;
+}
+
+declare global {
+	interface Window {
+		__REPOSE_DESKTOP__?: ReposeDesktopBridge;
+	}
+}
+
+// ---------- Desktop Daemon Types (docs/interfaces/desktop-daemon.md) ----------
+
+export interface DesktopUser {
+	id: string;
+	handle: string;
+	email?: string;
+	github_login?: string;
+	plan?: string;
+	billing_status?: string;
+}
+
+export interface DesktopHealth {
+	ok: boolean;
+	version: string;
+	mode: 'cloud' | 'local' | 'demo';
+	authenticated: boolean;
+	auth_source: string;
+	api_url?: string;
+	user?: DesktopUser | null;
+	active_machines: number;
+	total_machines: number;
+	active_tunnels: number;
+	pending_asks: number;
+	active_bridges: number;
+}
+
+export interface DesktopMachine extends Machine {
+	id?: string;
+	active_tunnels?: number;
+	auto_forward_enabled?: boolean;
+	bridge_active?: boolean;
+	browser_active?: boolean;
+	pending_asks?: number;
+}
+
+export interface MachineTunnelState {
+	auto_forward_enabled: boolean;
+	ssh_connected: boolean;
+	master_pid: number;
+}
+
+export interface ForwardTunnel {
+	id: string;
+	machine: string;
+	direction: 'guest_to_laptop';
+	guest_port: number;
+	guest_host: string;
+	laptop_port: number;
+	remapped: boolean;
+	process: string;
+	url: string;
+	status: 'active' | 'retrying' | 'failed';
+	error?: string;
+}
+
+export interface ReverseTunnel {
+	id: string;
+	machine: string;
+	direction: 'laptop_to_guest';
+	machine_port: number;
+	laptop_port: number;
+	process: string;
+	status: 'active' | 'retrying' | 'failed';
+	error?: string;
+}
+
+export interface TunnelsResponse {
+	machines: Record<string, MachineTunnelState>;
+	forwards: ForwardTunnel[];
+	reverses: ReverseTunnel[];
+}
+
+export interface BridgeNavEntry {
+	timestamp: string;
+	place: string;
+	blocked: boolean;
+}
+
+export interface BridgeStatus {
+	machine: string;
+	active: boolean;
+	state: 'inactive' | 'starting' | 'waiting_chrome_approval' | 'active' | 'error';
+	browser?: string;
+	switch_mode?: boolean;
+	allow: string[];
+	agent_attached?: boolean;
+	started_at?: string | null;
+	error?: string;
+	recent_navs: BridgeNavEntry[];
+}
+
+export interface BrowserStatus {
+	machine: string;
+	active: boolean;
+	transport: string;
+	rfb_ws_path: string;
+	width: number;
+	height: number;
+	idle_timeout_s: number;
+	active_viewers: number;
+}
+
+export interface OpenEditorResponse {
+	ok: boolean;
+	machine: string;
+	editor: string;
+	label: string;
+	host: string;
+	dir: string;
+	launched: boolean;
+	link?: string;
+}
+
+export interface DesktopAskGrant {
+	connector_id?: string;
+	connector: string;
+	kind: string;
+	scope: string;
+	scope_description?: string;
+	duration_s: number;
+	repeat?: boolean;
+	confirm?: boolean;
+}
+
+export interface DesktopAsk {
+	id: string;
+	machine: string;
+	project_id?: string;
+	thread_id?: string;
+	kind: 'question' | 'connector_grant' | 'secret' | 'tool_exec';
+	agent?: string;
+	window?: string;
+	text: string;
+	options?: string[];
+	state: 'pending' | 'answered' | 'cancelled' | 'expired';
+	secret?: string;
+	link?: { url: string; label?: string } | null;
+	grant?: DesktopAskGrant | null;
+	tool_name?: string;
+	tool_pattern?: string;
+	command?: string;
+	created_at: string;
+	expires_at?: string;
+}
+
+export interface DesktopStateSnapshot {
+	health: DesktopHealth | null;
+	tunnels: TunnelsResponse | null;
+	bridges: Record<string, BridgeStatus>;
+	asks: DesktopAsk[];
+}
+
+// ---------- Detection Helpers ----------
+
+export function getDesktopBridge(): ReposeDesktopBridge | undefined {
+	if (typeof window === 'undefined') return undefined;
+	return window.__REPOSE_DESKTOP__;
+}
+
+export function isDesktop(): boolean {
+	return Boolean(getDesktopBridge());
+}
+
+export function isDesktopCloud(): boolean {
+	return getDesktopBridge()?.info.mode === 'cloud';
+}
+
+export function isDesktopWorkspaceStateSyncEnabled(): boolean {
+	const bridge = getDesktopBridge();
+	return Boolean(bridge && bridge.info.mode !== 'local');
+}
+
+export function isMacDesktop(): boolean {
+	return Boolean(getDesktopBridge()?.info.isMac);
+}
+
+export function desktopPopoutTarget(): { kind: 'browser'; machine: string } | null {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+	if (bridge.info.popout) return bridge.info.popout;
+	if (typeof window !== 'undefined') {
+		const params = new URLSearchParams(window.location.search);
+		if (params.get('popout') === 'browser') {
+			const machine = params.get('machine') || '';
+			if (machine) return { kind: 'browser', machine };
+		}
+	}
+	return null;
+}
+
+export function desktopDaemonOrigin(): string {
+	const addr = getDesktopBridge()?.info.daemonAddr ?? '127.0.0.1:0';
+	return `http://${addr}`;
+}
+
+export function desktopDaemonWsOrigin(): string {
+	const addr = getDesktopBridge()?.info.daemonAddr ?? '127.0.0.1:0';
+	return `ws://${addr}`;
+}
+
+// ---------- Reactive Snapshot Store (Framework-Agnostic Subscriber) ----------
+
+let stateSnapshot: DesktopStateSnapshot = {
+	health: null,
+	tunnels: null,
+	bridges: {},
+	asks: []
+};
+
+const listeners = new Set<(snap: DesktopStateSnapshot) => void>();
+const knownDesktopAskIds = new Set<string>();
+let cachedMachines: DesktopMachine[] = [];
+let activeMachineHint = '';
+let desktopRequestSeq = 1;
+let workspaceReadyReported = false;
+
+function notifyWorkspaceReadyOnce(machines: number, threads: number): void {
+	if (workspaceReadyReported) return;
+	const bridge = getDesktopBridge();
+	if (!bridge?.markWorkspaceReady) return;
+	workspaceReadyReported = true;
+	const report = () => {
+		bridge.markWorkspaceReady?.({ machines, threads });
+	};
+	if (typeof requestAnimationFrame === 'function') {
+		requestAnimationFrame(report);
+	} else {
+		queueMicrotask(report);
+	}
+}
+
+function emitDesktopState(patch: Partial<DesktopStateSnapshot>): void {
+	stateSnapshot = { ...stateSnapshot, ...patch };
+	for (const fn of listeners) {
+		try {
+			fn(stateSnapshot);
+		} catch {
+			// Isolate listener errors.
+		}
+	}
+}
+
+export function getDesktopSnapshot(): DesktopStateSnapshot {
+	return stateSnapshot;
+}
+
+export function subscribeDesktopState(
+	listener: (snap: DesktopStateSnapshot) => void
+): () => void {
+	listeners.add(listener);
+	listener(stateSnapshot);
+	return () => {
+		listeners.delete(listener);
+	};
+}
+
+export function resetDesktopStateForTest(): void {
+	stateSnapshot = { health: null, tunnels: null, bridges: {}, asks: [] };
+	knownDesktopAskIds.clear();
+	cachedMachines = [];
+	activeMachineHint = '';
+	workspaceReadyReported = false;
+	listeners.clear();
+}
+
+// ---------- URL & Link Helpers ----------
+
+export function isLocalhostUrl(raw: string): boolean {
+	try {
+		const u = new URL(raw);
+		if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+		const host = u.hostname.toLowerCase();
+		return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+	} catch {
+		return false;
+	}
+}
+
+export function resolveLocalUrlForPort(machine: string, guestPort: number): string {
+	const fwds = stateSnapshot.tunnels?.forwards ?? [];
+	const match = fwds.find((f) => f.machine === machine && f.guest_port === guestPort);
+	if (match?.url) return match.url;
+	if (match?.laptop_port) return `http://localhost:${match.laptop_port}`;
+	return `http://localhost:${guestPort}`;
+}
+
+export async function desktopOpenExternal(url: string): Promise<boolean> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return false;
+	const res = await bridge.openExternal(url);
+	return Boolean(res?.ok);
+}
+
+export async function desktopOpenPortInBrowser(machine: string, guestPort: number): Promise<boolean> {
+	const url = resolveLocalUrlForPort(machine, guestPort);
+	return desktopOpenExternal(url);
+}
+
+export async function desktopPopOutBrowser(machine: string): Promise<boolean> {
+	const bridge = getDesktopBridge();
+	if (!bridge || !machine) return false;
+	const res = await bridge.popOutBrowser(machine);
+	return Boolean(res?.ok);
+}
+
+// ---------- Authenticated Daemon Request Layer ----------
+
+export class DesktopRequestError extends Error {
+	readonly status: number;
+	readonly code?: string;
+	readonly detail?: Record<string, unknown>;
+
+	constructor(status: number, message: string, code?: string, detail?: Record<string, unknown>) {
+		super(message);
+		this.name = 'DesktopRequestError';
+		this.status = status;
+		this.code = code;
+		this.detail = detail;
+	}
+}
+
+function parseDesktopError(status: number, bodyText: string): DesktopRequestError {
+	let message = `Request failed (${status})`;
+	let code: string | undefined;
+	let detail: Record<string, unknown> | undefined;
+	if (bodyText) {
+		try {
+			const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+			if (parsed.error && typeof parsed.error === 'object') {
+				const errObj = parsed.error as Record<string, unknown>;
+				if (typeof errObj.message === 'string' && errObj.message) message = errObj.message;
+				if (typeof errObj.code === 'string' && errObj.code) code = errObj.code;
+				if (errObj.detail && typeof errObj.detail === 'object') {
+					detail = errObj.detail as Record<string, unknown>;
+				}
+			} else if (typeof parsed.error === 'string' && parsed.error) {
+				message = parsed.error;
+			} else if (typeof parsed.message === 'string' && parsed.message) {
+				message = parsed.message;
+			}
+		} catch {
+			if (bodyText.trim()) message = bodyText.trim();
+		}
+	}
+	return new DesktopRequestError(status, message, code, detail);
+}
+
+export type DesktopFetchInit = RequestInit & {
+	timeoutMs?: number;
+};
+
+export async function desktopFetchJson<T>(
+	path: string,
+	init?: DesktopFetchInit
+): Promise<T> {
+	const bridge = getDesktopBridge();
+	if (!bridge) {
+		throw new DesktopRequestError(500, 'Desktop bridge unavailable', 'internal');
+	}
+
+	// Multipart/FormData or AbortSignal with non-string body uses Chromium fetch
+	// (main process webRequest attaches Authorization: Bearer automatically).
+	if (init?.body instanceof FormData) {
+		const res = await fetch(`${desktopDaemonOrigin()}${path}`, {
+			method: init.method ?? 'POST',
+			body: init.body,
+			signal: init.signal
+		});
+		const text = await res.text();
+		if (!res.ok) throw parseDesktopError(res.status, text);
+		if (res.status === 204 || !text) return undefined as T;
+		return JSON.parse(text) as T;
+	}
+
+	if (init?.signal?.aborted) {
+		throw new DOMException('The operation was aborted.', 'AbortError');
+	}
+
+	const headers: Record<string, string> = { Accept: 'application/json' };
+	if (init?.headers) {
+		const h = new Headers(init.headers);
+		h.forEach((v, k) => {
+			headers[k] = v;
+		});
+	}
+	const body = typeof init?.body === 'string' ? init.body : undefined;
+	if (body !== undefined && !headers['Content-Type'] && !headers['content-type']) {
+		headers['Content-Type'] = 'application/json';
+	}
+
+	const timeoutMs = init?.timeoutMs;
+	const signal = init?.signal;
+	const hasBounds = (typeof timeoutMs === 'number' && timeoutMs > 0) || Boolean(signal);
+	const requestId = hasBounds ? `dr-${desktopRequestSeq++}` : undefined;
+
+	const reqPromise = bridge.request(path, {
+		method: init?.method ?? 'GET',
+		headers,
+		body,
+		...(typeof timeoutMs === 'number' && timeoutMs > 0 ? { timeoutMs } : {}),
+		...(requestId ? { requestId } : {})
+	});
+
+	let result: DesktopRequestResult;
+	if (hasBounds) {
+		result = await new Promise<DesktopRequestResult>((resolve, reject) => {
+			let settled = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				if (timer !== undefined) clearTimeout(timer);
+				if (requestId) bridge.cancelRequest?.(requestId);
+				reject(new DOMException('The operation was aborted.', 'AbortError'));
+			};
+			if (signal) {
+				signal.addEventListener('abort', onAbort, { once: true });
+			}
+			if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+				timer = setTimeout(() => {
+					if (settled) return;
+					settled = true;
+					signal?.removeEventListener('abort', onAbort);
+					if (requestId) bridge.cancelRequest?.(requestId);
+					reject(new DesktopRequestError(504, 'Request timed out', 'timeout'));
+				}, timeoutMs);
+			}
+			reqPromise.then(
+				(res) => {
+					if (settled) return;
+					settled = true;
+					if (timer !== undefined) clearTimeout(timer);
+					signal?.removeEventListener('abort', onAbort);
+					resolve(res);
+				},
+				(err: unknown) => {
+					if (settled) return;
+					settled = true;
+					if (timer !== undefined) clearTimeout(timer);
+					signal?.removeEventListener('abort', onAbort);
+					reject(err);
+				}
+			);
+		});
+	} else {
+		result = await reqPromise;
+	}
+
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	if (result.status === 204 || !result.bodyText.trim()) {
+		return undefined as T;
+	}
+	return JSON.parse(result.bodyText) as T;
+}
+
+// ---------- Normalizers (align demo/local/cloud daemon shapes to Workspace types) ----------
+
+const AGENT_LABELS: Record<string, string> = {
+	claude: 'Claude Code',
+	codex: 'Codex',
+	gemini: 'Gemini CLI',
+	opencode: 'OpenCode',
+	agy: 'Antigravity',
+	pi: 'pi'
+};
+
+export function desktopAskToPendingApproval(ask: DesktopAsk): PendingApproval {
+	const options =
+		ask.kind === 'question' && Array.isArray(ask.options) && ask.options.length > 0
+			? ask.options.filter((o) => typeof o === 'string' && o.length > 0)
+			: undefined;
+	const status: PendingApproval['status'] =
+		ask.state === 'pending' ? 'pending' : ask.state === 'answered' ? 'granted' : 'denied';
+	return {
+		id: ask.id,
+		machine: ask.machine,
+		thread_id: ask.thread_id ?? '',
+		kind: ask.kind,
+		connector: ask.grant?.connector ?? (ask.secret || undefined),
+		provider_kind: ask.grant?.kind,
+		scope: ask.grant?.scope,
+		scope_description: ask.grant?.scope_description,
+		duration_s: ask.grant?.duration_s,
+		...(ask.grant ? { fixed_duration: true } : {}),
+		confirm_web_only: ask.grant?.confirm,
+		...(ask.tool_name ? { tool_name: ask.tool_name } : {}),
+		...(ask.tool_pattern ? { tool_pattern: ask.tool_pattern } : {}),
+		...(ask.command ? { command: ask.command } : {}),
+		...(options ? { options } : {}),
+		...(ask.agent ? { agent: ask.agent } : {}),
+		...(ask.window ? { window: ask.window } : {}),
+		...(ask.link ? { link: ask.link } : {}),
+		reason: ask.text,
+		status,
+		created_at: ask.created_at
+	};
+}
+
+function normalizeAnyApproval(raw: unknown, fallbackMachine: string): PendingApproval | null {
+	if (!raw || typeof raw !== 'object') return null;
+	const rec = raw as Record<string, unknown>;
+	if (typeof rec.id !== 'string' || !rec.id) return null;
+	// Already PendingApproval shape?
+	if (
+		typeof rec.status === 'string' &&
+		(typeof rec.reason === 'string' || rec.kind === 'questionnaire' || Array.isArray(rec.questions))
+	) {
+		return rec as unknown as PendingApproval;
+	}
+	// DesktopAsk shape from demo/cloud daemon
+	return desktopAskToPendingApproval({
+		...(rec as unknown as DesktopAsk),
+		machine: typeof rec.machine === 'string' && rec.machine ? rec.machine : fallbackMachine,
+		text: typeof rec.text === 'string' ? rec.text : typeof rec.reason === 'string' ? rec.reason : '',
+		state: (typeof rec.state === 'string' ? rec.state : 'pending') as DesktopAsk['state'],
+		created_at: typeof rec.created_at === 'string' ? rec.created_at : new Date().toISOString()
+	});
+}
+
+function normalizeDesktopAgent(raw: Record<string, unknown>): AgentOption {
+	const kind = (typeof raw.kind === 'string' ? raw.kind : 'claude') as AgentKind;
+	const defaultModel = typeof raw.default_model === 'string' ? raw.default_model : '';
+	const rawModels = Array.isArray(raw.models) ? raw.models : [];
+	const models =
+		rawModels.length > 0
+			? rawModels
+			: defaultModel
+				? [{ id: defaultModel, label: defaultModel }]
+				: [];
+	return {
+		kind,
+		label: typeof raw.label === 'string' && raw.label ? raw.label : (AGENT_LABELS[kind] ?? kind),
+		installed:
+			typeof raw.installed === 'boolean'
+				? raw.installed
+				: typeof raw.available === 'boolean'
+					? raw.available
+					: true,
+		default_model: defaultModel,
+		models: models as AgentOption['models']
+	};
+}
+
+function enc(seg: string): string {
+	return encodeURIComponent(seg);
+}
+
+// ---------- High-Level Desktop Daemon APIs ----------
+
+export async function desktopGetHealth(signal?: AbortSignal): Promise<HealthResponse> {
+	const health = await desktopFetchJson<DesktopHealth>('/desktop/v1/health', { signal });
+	emitDesktopState({ health });
+	return {
+		ok: health.ok,
+		mode: 'local',
+		local_machine: cachedMachines.find((m) => m.state === 'running' && !m.resting)?.slug ?? '',
+		preview_origin: ''
+	};
+}
+
+export async function desktopLogin(): Promise<{ status: string; auth_url?: string }> {
+	const res = await desktopFetchJson<{ status: string; auth_url?: string }>(
+		'/desktop/v1/auth/login',
+		{ method: 'POST', body: JSON.stringify({ method: 'pkce', open_browser: true }) }
+	);
+	await desktopGetHealth().catch(() => {});
+	return res;
+}
+
+export async function desktopLogout(): Promise<void> {
+	await desktopFetchJson('/desktop/v1/auth/logout', { method: 'POST' });
+	await desktopGetHealth().catch(() => {});
+}
+
+function getHeaderCaseInsensitive(
+	headers: Record<string, string> | undefined,
+	name: string
+): string | undefined {
+	if (!headers) return undefined;
+	if (name in headers) return headers[name];
+	const target = name.toLowerCase();
+	for (const [k, v] of Object.entries(headers)) {
+		if (k.toLowerCase() === target) return v;
+	}
+	return undefined;
+}
+
+export async function desktopGetWorkspaceState<TState = unknown>(opts?: {
+	ifNoneMatch?: string;
+	passive?: boolean;
+}): Promise<GetWorkspaceStateResult<TState> | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+
+	const headers: Record<string, string> = { Accept: 'application/json' };
+	if (opts?.ifNoneMatch) {
+		headers['If-None-Match'] = opts.ifNoneMatch;
+	}
+	const result = await bridge.request('/desktop/v1/workspace-state', {
+		method: 'GET',
+		headers
+	});
+	if (result.status === 501) {
+		return null;
+	}
+	const etag = getHeaderCaseInsensitive(result.headers, 'etag');
+	if (result.status === 304) {
+		return { status: 'not_modified', etag };
+	}
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	const envelope = JSON.parse(result.bodyText) as ApiWorkspaceStateEnvelope<TState>;
+	return { status: 'ok', envelope, etag };
+}
+
+export async function desktopPutWorkspaceState<TState = unknown>(
+	baseRevision: number,
+	state: TState
+): Promise<PutWorkspaceStateResult<TState> | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+
+	const result = await bridge.request('/desktop/v1/workspace-state', {
+		method: 'PUT',
+		headers: {
+			Accept: 'application/json',
+			'Content-Type': 'application/json'
+		},
+		body: JSON.stringify({ base_revision: baseRevision, state })
+	});
+	if (result.status === 501) {
+		return null;
+	}
+	const etag = getHeaderCaseInsensitive(result.headers, 'etag');
+	if (result.status === 409) {
+		const err = parseDesktopError(result.status, result.bodyText);
+		if (err.code === 'conflict' && err.detail && typeof err.detail.revision === 'number') {
+			return {
+				status: 'conflict',
+				envelope: {
+					user_id: typeof err.detail.user_id === 'string' ? err.detail.user_id : '',
+					revision: err.detail.revision,
+					updated_at:
+						typeof err.detail.updated_at === 'string' ? err.detail.updated_at : null,
+					state: (err.detail.state ?? null) as TState | null
+				}
+			};
+		}
+		throw err;
+	}
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	const envelope = JSON.parse(result.bodyText) as ApiWorkspaceStateEnvelope<TState>;
+	return { status: 'ok', envelope, etag };
+}
+
+export async function desktopGetFleet(signal?: AbortSignal): Promise<FleetResponse> {
+	const [fleet, asksRes] = await Promise.all([
+		desktopFetchJson<{
+			machines: DesktopMachine[];
+			needs_you_count: number;
+			active_count: number;
+			pending_asks?: number;
+		}>('/desktop/v1/fleet', { signal }),
+		desktopFetchJson<{ asks: DesktopAsk[] }>('/desktop/v1/asks?state=pending', { signal }).catch(
+			() => ({ asks: [] as DesktopAsk[] })
+		)
+	]);
+
+	const machines = Array.isArray(fleet.machines) ? fleet.machines : [];
+	cachedMachines = machines;
+	const asks = Array.isArray(asksRes.asks) ? asksRes.asks : [];
+	knownDesktopAskIds.clear();
+	for (const a of asks) {
+		knownDesktopAskIds.add(a.id);
+	}
+	emitDesktopState({ asks });
+
+	const pendingApprovals = asks
+		.filter((a) => a.state === 'pending')
+		.map(desktopAskToPendingApproval);
+
+	getDesktopBridge()?.reportNeedsYouCount?.(fleet.needs_you_count ?? pendingApprovals.length);
+
+	return {
+		machines,
+		needs_you_count: fleet.needs_you_count ?? pendingApprovals.length,
+		active_count: fleet.active_count ?? 0,
+		pending_approvals: pendingApprovals
+	};
+}
+
+export async function desktopCreateMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
+	const res = await desktopFetchJson<{ machine: Machine }>('/desktop/v1/machines', {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+	return { machine: res.machine };
+}
+
+export async function desktopRunLifecycle(
+	machine: string,
+	action: LifecycleAction,
+	keepAwake?: boolean
+): Promise<{ machine: Machine }> {
+	if (action === 'keep_awake') {
+		const res = await desktopWorkspaceRequest<{ machine: Machine }>(
+			machine,
+			`/machines/${enc(machine)}/lifecycle`,
+			{
+				method: 'POST',
+				body: JSON.stringify({ action, keep_awake: keepAwake })
+			}
+		);
+		return res;
+	}
+	const res = await desktopFetchJson<{ machine: Machine }>(
+		`/desktop/v1/machines/${enc(machine)}/${enc(action)}`,
+		{ method: 'POST', body: JSON.stringify({}) }
+	);
+	return { machine: res.machine };
+}
+
+export async function desktopRestartMachine(machine: string): Promise<{ machine: Machine }> {
+	const res = await desktopFetchJson<{ machine: Machine }>(
+		`/desktop/v1/machines/${enc(machine)}/restart`,
+		{ method: 'POST', body: JSON.stringify({}) }
+	);
+	return { machine: res.machine };
+}
+
+// ---------- Native Desktop Superpowers (Tunnels, Bridge, Editor) ----------
+
+export async function desktopRefreshTunnels(machine?: string): Promise<TunnelsResponse> {
+	const q = machine ? `?machine=${enc(machine)}` : '';
+	const res = await desktopFetchJson<TunnelsResponse>(`/desktop/v1/tunnels${q}`);
+	const normalized: TunnelsResponse = {
+		machines: res.machines ?? {},
+		forwards: Array.isArray(res.forwards) ? res.forwards : [],
+		reverses: Array.isArray(res.reverses) ? res.reverses : []
+	};
+	if (!machine) {
+		emitDesktopState({ tunnels: normalized });
+	}
+	return normalized;
+}
+
+export async function desktopSetAutoForward(machine: string, enabled: boolean): Promise<void> {
+	await desktopFetchJson(`/desktop/v1/machines/${enc(machine)}/tunnels/auto`, {
+		method: 'POST',
+		body: JSON.stringify({ enabled })
+	});
+	await desktopRefreshTunnels();
+}
+
+export async function desktopAddReverse(
+	machine: string,
+	laptopPort: number,
+	machinePort?: number
+): Promise<ReverseTunnel> {
+	const res = await desktopFetchJson<{ reverse: ReverseTunnel }>(
+		`/desktop/v1/machines/${enc(machine)}/tunnels/reverse`,
+		{
+			method: 'POST',
+			body: JSON.stringify({
+				laptop_port: laptopPort,
+				machine_port: machinePort ?? laptopPort
+			})
+		}
+	);
+	await desktopRefreshTunnels();
+	return res.reverse;
+}
+
+export async function desktopDeleteReverse(machine: string, machinePort: number): Promise<void> {
+	await desktopFetchJson(
+		`/desktop/v1/machines/${enc(machine)}/tunnels/reverse/${encodeURIComponent(String(machinePort))}`,
+		{ method: 'DELETE' }
+	);
+	await desktopRefreshTunnels();
+}
+
+export async function desktopRefreshBridge(machine: string): Promise<BridgeStatus> {
+	const res = await desktopFetchJson<BridgeStatus>(`/desktop/v1/machines/${enc(machine)}/bridge`);
+	const normalized: BridgeStatus = {
+		...res,
+		machine: res.machine || machine,
+		allow: Array.isArray(res.allow) ? res.allow : [],
+		recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+	};
+	emitDesktopState({
+		bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+	});
+	return normalized;
+}
+
+export async function desktopStartBridge(
+	machine: string,
+	allow: string[] = []
+): Promise<BridgeStatus> {
+	const res = await desktopFetchJson<BridgeStatus>(
+		`/desktop/v1/machines/${enc(machine)}/bridge/start`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ allow, open_inspect: true })
+		}
+	);
+	const normalized: BridgeStatus = {
+		...res,
+		machine: res.machine || machine,
+		allow: Array.isArray(res.allow) ? res.allow : [],
+		recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+	};
+	emitDesktopState({
+		bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+	});
+	return normalized;
+}
+
+export async function desktopStopBridge(machine: string): Promise<BridgeStatus> {
+	const res = await desktopFetchJson<BridgeStatus>(
+		`/desktop/v1/machines/${enc(machine)}/bridge/stop`,
+		{ method: 'POST', body: JSON.stringify({}) }
+	);
+	const normalized: BridgeStatus = {
+		...res,
+		machine: res.machine || machine,
+		allow: Array.isArray(res.allow) ? res.allow : [],
+		recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+	};
+	emitDesktopState({
+		bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+	});
+	return normalized;
+}
+
+export async function desktopOpenEditor(
+	machine: string,
+	editor: 'code' | 'cursor' | 'zed' | 'claude' = 'code'
+): Promise<OpenEditorResponse> {
+	return desktopFetchJson<OpenEditorResponse>(
+		`/desktop/v1/machines/${enc(machine)}/open-editor`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ editor })
+		}
+	);
+}
+
+// ---------- Workspace Proxy Routing via repose-desktopd ----------
+
+function workspaceProxyPath(machine: string, apiSubPath: string): string {
+	const clean = apiSubPath.startsWith('/') ? apiSubPath : `/${apiSubPath}`;
+	return `/desktop/v1/machines/${enc(machine)}/workspace/api/v1${clean}`;
+}
+
+const CLOUD_THREADS_TIMEOUT_MS = 8_000;
+const CLOUD_RESOURCE_TIMEOUT_MS = 15_000;
+const LIST_THREADS_CONCURRENCY = 6;
+const BOUNDED_RESOURCE_PATH_RE = /\/(?:git|ports|agents|commands|governance|terminals|preferences)(?:\/|\?|$)/;
+
+function inferActiveMachineSlug(): string {
+	if (activeMachineHint) return activeMachineHint;
+	if (typeof window !== 'undefined') {
+		const m = window.location.pathname.match(/^\/workspace\/([^/?#]+)/);
+		if (m?.[1]) {
+			try {
+				return decodeURIComponent(m[1]);
+			} catch {
+				return m[1];
+			}
+		}
+	}
+	return '';
+}
+
+export async function desktopWorkspaceRequest<T>(
+	machine: string,
+	apiSubPath: string,
+	init?: DesktopFetchInit
+): Promise<T> {
+	const method = (init?.method ?? 'GET').toUpperCase();
+	const effectiveInit: DesktopFetchInit | undefined =
+		init?.timeoutMs === undefined &&
+		method === 'GET' &&
+		BOUNDED_RESOURCE_PATH_RE.test(apiSubPath)
+			? { ...init, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+			: init;
+	return desktopFetchJson<T>(workspaceProxyPath(machine, apiSubPath), effectiveInit);
+}
+
+async function runBoundedPool<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T) => Promise<R>
+): Promise<Array<PromiseSettledResult<R>>> {
+	const results = new Array<PromiseSettledResult<R>>(items.length);
+	let cursor = 0;
+	const workerCount = Math.min(Math.max(1, concurrency), items.length);
+	const runners = Array.from({ length: workerCount }, async () => {
+		while (cursor < items.length) {
+			const idx = cursor;
+			cursor += 1;
+			try {
+				const value = await worker(items[idx]);
+				results[idx] = { status: 'fulfilled', value };
+			} catch (reason) {
+				results[idx] = { status: 'rejected', reason };
+			}
+		}
+	});
+	await Promise.all(runners);
+	return results;
+}
+
+export async function desktopListThreads(
+	params?: { machine?: string; status?: string },
+	signal?: AbortSignal
+): Promise<{ threads: ThreadSummary[]; queried_machines?: string[] }> {
+	const qs = new URLSearchParams();
+	if (params?.machine) qs.set('machine', params.machine);
+	if (params?.status) qs.set('status', params.status);
+	const suffix = qs.toString() ? `?${qs.toString()}` : '';
+	const timeoutMs = isDesktopCloud() ? CLOUD_THREADS_TIMEOUT_MS : undefined;
+
+	if (params?.machine) {
+		const res = await desktopWorkspaceRequest<{ threads?: ThreadSummary[] }>(
+			params.machine,
+			`/threads${suffix}`,
+			{ signal, timeoutMs }
+		);
+		const authoritative = Array.isArray(res?.threads);
+		return {
+			threads: authoritative ? res.threads! : [],
+			queried_machines: authoritative ? [params.machine] : []
+		};
+	}
+
+	const running = cachedMachines.filter((m) => m.state === 'running' && !m.resting);
+	if (running.length === 0) {
+		return { threads: [], queried_machines: [] };
+	}
+
+	const activeSlug = inferActiveMachineSlug();
+	const ordered =
+		activeSlug && running.some((m) => m.slug === activeSlug)
+			? [
+					...running.filter((m) => m.slug === activeSlug),
+					...running.filter((m) => m.slug !== activeSlug)
+				]
+			: running;
+
+	const settled = await runBoundedPool(ordered, LIST_THREADS_CONCURRENCY, async (m) => {
+		const res = await desktopWorkspaceRequest<{ threads?: ThreadSummary[] }>(
+			m.slug,
+			`/threads${suffix}`,
+			{ signal, timeoutMs }
+		);
+		const authoritative = Array.isArray(res?.threads);
+		return {
+			slug: m.slug,
+			authoritative,
+			threads: authoritative ? res.threads! : []
+		};
+	});
+
+	const seen = new Set<string>();
+	const threads: ThreadSummary[] = [];
+	const queried: string[] = [];
+	for (const item of settled) {
+		if (item.status !== 'fulfilled') continue;
+		if (item.value.authoritative) {
+			queried.push(item.value.slug);
+		}
+		for (const th of item.value.threads) {
+			const key = `${th.machine}:${th.id}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			threads.push(th);
+		}
+	}
+	return { threads, queried_machines: queried };
+}
+
+export async function desktopGetThread(
+	machine: string,
+	threadId: string,
+	signal?: AbortSignal
+): Promise<{ thread: ThreadDetail }> {
+	activeMachineHint = machine;
+	const res = await desktopWorkspaceRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
+		{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+	);
+	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread };
+}
+
+export async function desktopCreateThread(
+	machine: string,
+	wireBody: unknown
+): Promise<{ thread: ThreadDetail }> {
+	activeMachineHint = machine;
+	const res = await desktopWorkspaceRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads`,
+		{
+			method: 'POST',
+			body: JSON.stringify(wireBody)
+		}
+	);
+	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread };
+}
+
+export async function desktopGetAgents(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ agents: AgentOption[] }> {
+	activeMachineHint = machine;
+	const res = await desktopWorkspaceRequest<{ agents?: Record<string, unknown>[] }>(
+		machine,
+		`/machines/${enc(machine)}/agents`,
+		{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+	);
+	const list = Array.isArray(res.agents) ? res.agents : [];
+	return { agents: list.map(normalizeDesktopAgent) };
+}
+
+export async function desktopGetTerminals(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ windows: TerminalWindow[] }> {
+	const res = await desktopWorkspaceRequest<{
+		windows?: TerminalWindow[];
+		terminals?: TerminalWindow[];
+	}>(machine, `/machines/${enc(machine)}/terminals`, {
+		signal,
+		timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS
+	});
+	const list = Array.isArray(res.windows)
+		? res.windows
+		: Array.isArray(res.terminals)
+			? res.terminals
+			: [];
+	return { windows: list };
+}
+
+export async function desktopGetGovernance(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MachineGovernance> {
+	activeMachineHint = machine;
+	const [govRes, asksRes] = await Promise.all([
+		desktopWorkspaceRequest<Record<string, unknown>>(
+			machine,
+			`/machines/${enc(machine)}/governance`,
+			{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+		).catch(() => ({}) as Record<string, unknown>),
+		desktopFetchJson<{ asks: DesktopAsk[] }>(
+			`/desktop/v1/asks?machine=${enc(machine)}&state=pending`,
+			{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+		).catch(() => ({ asks: [] as DesktopAsk[] }))
+	]);
+
+	const seen = new Set<string>();
+	const pendingApprovals: PendingApproval[] = [];
+	for (const a of asksRes.asks ?? []) {
+		knownDesktopAskIds.add(a.id);
+		if (a.state !== 'pending' || seen.has(a.id)) continue;
+		seen.add(a.id);
+		pendingApprovals.push(desktopAskToPendingApproval(a));
+	}
+	const rawGovPending = Array.isArray(govRes.pending_approvals) ? govRes.pending_approvals : [];
+	for (const raw of rawGovPending) {
+		const norm = normalizeAnyApproval(raw, machine);
+		if (!norm || norm.status !== 'pending' || seen.has(norm.id)) continue;
+		seen.add(norm.id);
+		pendingApprovals.push(norm);
+	}
+
+	return {
+		machine,
+		notify_when_away:
+			typeof govRes.notify_when_away === 'boolean' ? govRes.notify_when_away : undefined,
+		notify_channels_configured:
+			typeof govRes.notify_channels_configured === 'boolean'
+				? govRes.notify_channels_configured
+				: undefined,
+		connectors: Array.isArray(govRes.connectors)
+			? (govRes.connectors as MachineGovernance['connectors'])
+			: [],
+		pending_approvals: pendingApprovals,
+		mcp_servers: Array.isArray(govRes.mcp_servers)
+			? (govRes.mcp_servers as MachineGovernance['mcp_servers'])
+			: [],
+		webhooks: Array.isArray(govRes.webhooks)
+			? (govRes.webhooks as MachineGovernance['webhooks'])
+			: [],
+		triggers: Array.isArray(govRes.triggers)
+			? (govRes.triggers as MachineGovernance['triggers'])
+			: [],
+		trigger_runs: Array.isArray(govRes.trigger_runs)
+			? (govRes.trigger_runs as MachineGovernance['trigger_runs'])
+			: [],
+		snapshots: Array.isArray(govRes.snapshots)
+			? (govRes.snapshots as MachineGovernance['snapshots'])
+			: []
+	};
+}
+
+export async function desktopDecideApproval(
+	machine: string,
+	approvalId: string,
+	body: ApprovalDecisionRequest
+): Promise<ApprovalDecisionResponse> {
+	const isDesktopAsk =
+		body.kind !== 'questionnaire' &&
+		(knownDesktopAskIds.has(approvalId) ||
+			body.secret_value_b64 !== undefined ||
+			body.decision === 'answer' ||
+			body.decision === 'dismiss' ||
+			body.decision === 'grant');
+
+	if (isDesktopAsk) {
+		try {
+			const res = await desktopFetchJson<{ ask: DesktopAsk; ok: boolean }>(
+				`/desktop/v1/asks/${enc(approvalId)}/reply`,
+				{
+					method: 'POST',
+					body: JSON.stringify({
+						decision: body.decision,
+						answer: body.answer ?? '',
+						secret_value_b64: body.secret_value_b64 ?? '',
+						approval_scope: body.decision === 'allow_session' ? 'session' : 'once',
+						duration_s: body.duration_s ?? 3600,
+						scope: body.scope ?? ''
+					})
+				}
+			);
+			knownDesktopAskIds.delete(approvalId);
+			return { approval: desktopAskToPendingApproval(res.ask) };
+		} catch (err) {
+			if (!(err instanceof DesktopRequestError && err.status === 404)) {
+				throw err;
+			}
+		}
+	}
+
+	return desktopWorkspaceRequest<ApprovalDecisionResponse>(
+		machine,
+		`/machines/${enc(machine)}/approvals/${enc(approvalId)}`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+}
+
+export async function desktopGetBrowserTabs(
+	machine: string,
+	signal?: AbortSignal
+): Promise<BrowserTabsResponse> {
+	const [startRes, bridgeRes] = await Promise.all([
+		desktopFetchJson<BrowserStatus>(`/desktop/v1/machines/${enc(machine)}/browser/start`, {
+			method: 'POST',
+			body: JSON.stringify({}),
+			signal
+		}).catch(() => null),
+		desktopRefreshBridge(machine).catch(() => null)
+	]);
+	return {
+		available: Boolean(startRes?.active),
+		bridge_active: Boolean(bridgeRes?.active),
+		tabs: []
+	};
+}
+
+export function desktopBrowserWsUrl(machine: string): string {
+	return `${desktopDaemonWsOrigin()}/desktop/v1/machines/${enc(machine)}/browser/rfb`;
+}
+
+export function desktopPtyWsUrl(
+	machine: string,
+	windowId: string,
+	cols: number,
+	rows: number
+): string {
+	const qs = new URLSearchParams({
+		machine,
+		window: windowId,
+		cols: String(Math.max(10, Math.floor(cols))),
+		rows: String(Math.max(4, Math.floor(rows)))
+	});
+	return `${desktopDaemonWsOrigin()}/desktop/v1/machines/${enc(machine)}/workspace/ws/v1/pty?${qs.toString()}`;
+}
+
+export async function desktopFetchFsRawBlob(
+	machine: string,
+	filePath: string,
+	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
+): Promise<{ blob: Blob; contentType: string; etag?: string }> {
+	const qs = new URLSearchParams({ path: filePath });
+	if (opts?.worktree) qs.set('worktree', opts.worktree);
+	if (opts?.download) qs.set('download', '1');
+	const url = `${desktopDaemonOrigin()}${workspaceProxyPath(machine, `/machines/${enc(machine)}/fs/raw?${qs.toString()}`)}`;
+	const res = await fetch(url, { signal: opts?.signal });
+	if (!res.ok) {
+		throw parseDesktopError(res.status, await res.text());
+	}
+	const blob = await res.blob();
+	const contentType = (res.headers.get('Content-Type') || blob.type || '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	return { blob, contentType, etag: res.headers.get('ETag') ?? undefined };
+}
+
+// Graceful defaults for optional endpoints that may not exist in demo mode
+export async function desktopGetPreferences(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MachinePreferences> {
+	try {
+		return await desktopWorkspaceRequest<MachinePreferences>(
+			machine,
+			`/machines/${enc(machine)}/preferences`,
+			{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+		);
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return { notify_when_away: true };
+		}
+		throw err;
+	}
+}
+
+export async function desktopGetCommands(
+	machine: string,
+	worktree?: string,
+	agent?: AgentKind
+): Promise<{ commands: SlashCommandOption[] }> {
+	const qs = new URLSearchParams();
+	if (worktree) qs.set('worktree', worktree);
+	if (agent) qs.set('agent', agent);
+	const suffix = qs.toString() ? `?${qs.toString()}` : '';
+	try {
+		const res = await desktopWorkspaceRequest<{ commands?: SlashCommandOption[] }>(
+			machine,
+			`/machines/${enc(machine)}/commands${suffix}`,
+			{ timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+		);
+		return { commands: Array.isArray(res.commands) ? res.commands : [] };
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return { commands: [] };
+		}
+		throw err;
+	}
+}
+
+export async function desktopSearchFiles(
+	machine: string,
+	params?: { worktree?: string; q?: string },
+	signal?: AbortSignal
+): Promise<{ files: string[] }> {
+	const qs = new URLSearchParams();
+	if (params?.worktree) qs.set('worktree', params.worktree);
+	if (params?.q) qs.set('q', params.q);
+	const suffix = qs.toString() ? `?${qs.toString()}` : '';
+	try {
+		const res = await desktopWorkspaceRequest<{ files?: string[] }>(
+			machine,
+			`/machines/${enc(machine)}/files${suffix}`,
+			{ signal }
+		);
+		return { files: Array.isArray(res.files) ? res.files : [] };
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return { files: [] };
+		}
+		throw err;
+	}
+}
+
+export async function desktopGetMachineMCPs(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MCPListResponse> {
+	try {
+		return await desktopWorkspaceRequest<MCPListResponse>(
+			machine,
+			`/machines/${enc(machine)}/mcps`,
+			{ signal }
+		);
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return { machine, agents: [], servers: [], available_secrets: [] };
+		}
+		throw err;
+	}
+}
+
+export async function desktopGetAgentRelay(
+	machine: string,
+	signal?: AbortSignal
+): Promise<AgentRelayResponse> {
+	try {
+		return await desktopWorkspaceRequest<AgentRelayResponse>(
+			machine,
+			`/machines/${enc(machine)}/agents/relay`,
+			{ signal }
+		);
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return {
+				machine,
+				relay_available: false,
+				relay_enabled: false,
+				peers: [],
+				messages: [],
+				subagents: []
+			};
+		}
+		throw err;
+	}
+}
+
+export async function desktopListCheckpoints(
+	machine: string,
+	threadId: string,
+	signal?: AbortSignal
+): Promise<ThreadCheckpointsResponse> {
+	try {
+		return await desktopWorkspaceRequest<ThreadCheckpointsResponse>(
+			machine,
+			`/machines/${enc(machine)}/threads/${enc(threadId)}/checkpoints`,
+			{ signal }
+		);
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 404) {
+			return {
+				thread_id: threadId,
+				worktree: '',
+				is_git_repo: false,
+				is_isolated_worktree: false,
+				checkpoints: []
+			};
+		}
+		throw err;
+	}
+}
+
+// ---------- Desktop Daemon + Machine Workspace SSE Stream ----------
+
+export interface DesktopEventStreamHandlers {
+	onEvent: (event: WorkspaceEvent) => void;
+	onStatus?: (status: SseStatus) => void;
+	onReconnect?: () => void;
+}
+
+const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
+	'fleet.updated',
+	'thread.updated',
+	'thread.deleted',
+	'thread.delta',
+	'approval.updated',
+	'governance.updated',
+	'git.updated',
+	'ports.updated',
+	'daemon.restarting',
+	'resync.required',
+	'relay.updated'
+];
+
+export function desktopConnectEvents(
+	handlers: DesktopEventStreamHandlers,
+	opts?: { machine?: string }
+): { close: () => void } {
+	if (opts?.machine) {
+		activeMachineHint = opts.machine;
+	}
+	if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+		return { close: () => {} };
+	}
+
+	let closed = false;
+	let daemonSource: EventSource | null = null;
+	let wsSource: EventSource | null = null;
+	let retryTimer: ReturnType<typeof setTimeout> | null = null;
+	let hasConnected = false;
+	let attempt = 0;
+
+	const closeSources = () => {
+		if (daemonSource) {
+			daemonSource.close();
+			daemonSource = null;
+		}
+		if (wsSource) {
+			wsSource.close();
+			wsSource = null;
+		}
+		if (retryTimer !== null) {
+			clearTimeout(retryTimer);
+			retryTimer = null;
+		}
+	};
+
+	const scheduleReconnect = () => {
+		if (closed) return;
+		if (retryTimer !== null) clearTimeout(retryTimer);
+		const delay = Math.min(10_000, 800 * Math.pow(2, Math.min(attempt, 4)));
+		attempt += 1;
+		handlers.onStatus?.(attempt > 4 ? 'offline' : 'reconnecting');
+		retryTimer = setTimeout(() => {
+			retryTimer = null;
+			open();
+		}, delay);
+	};
+
+	const dispatchWorkspaceFrame = (raw: string, fallbackType?: WorkspaceEvent['type']) => {
+		if (!raw) return;
+		try {
+			const parsed = JSON.parse(raw) as Partial<WorkspaceEvent>;
+			const type = parsed.type ?? fallbackType;
+			if (!type) return;
+			handlers.onEvent({ ...parsed, type } as WorkspaceEvent);
+		} catch {
+			// Ignore malformed or keepalive frames.
+		}
+	};
+
+	const open = () => {
+		if (closed) return;
+		closeSources();
+
+		const origin = desktopDaemonOrigin();
+		const mode = getDesktopBridge()?.info.mode ?? 'cloud';
+		const machineParam = opts?.machine ? `?machine=${enc(opts.machine)}` : '';
+		const es = new EventSource(`${origin}/desktop/v1/events${machineParam}`);
+		daemonSource = es;
+
+		es.onopen = () => {
+			if (closed || daemonSource !== es) return;
+			const wasReconnect = hasConnected;
+			hasConnected = true;
+			attempt = 0;
+			handlers.onStatus?.('connected');
+			if (wasReconnect) handlers.onReconnect?.();
+		};
+
+		es.addEventListener('fleet_updated', (ev) => {
+			if (closed || daemonSource !== es) return;
+			try {
+				const frame = JSON.parse((ev as MessageEvent<string>).data) as {
+					payload?: { machines?: DesktopMachine[]; needs_you_count?: number };
+				};
+				if (frame.payload?.machines) {
+					cachedMachines = frame.payload.machines;
+				}
+				if (typeof frame.payload?.needs_you_count === 'number') {
+					getDesktopBridge()?.reportNeedsYouCount?.(frame.payload.needs_you_count);
+				}
+				handlers.onEvent({ type: 'fleet.updated', payload: frame.payload } as WorkspaceEvent);
+			} catch {
+				// Ignore malformed frame.
+			}
+		});
+
+		es.addEventListener('tunnel_updated', (ev) => {
+			if (closed || daemonSource !== es) return;
+			try {
+				const frame = JSON.parse((ev as MessageEvent<string>).data) as {
+					machine?: string;
+					payload?: TunnelsResponse;
+				};
+				if (frame.payload) {
+					emitDesktopState({
+						tunnels: {
+							machines: frame.payload.machines ?? {},
+							forwards: Array.isArray(frame.payload.forwards) ? frame.payload.forwards : [],
+							reverses: Array.isArray(frame.payload.reverses) ? frame.payload.reverses : []
+						}
+					});
+				}
+				handlers.onEvent({
+					type: 'ports.updated',
+					machine: frame.machine,
+					payload: frame.payload
+				} as WorkspaceEvent);
+			} catch {
+				// Ignore malformed frame.
+			}
+		});
+
+		es.addEventListener('bridge_updated', (ev) => {
+			if (closed || daemonSource !== es) return;
+			try {
+				const frame = JSON.parse((ev as MessageEvent<string>).data) as {
+					machine?: string;
+					payload?: { status?: BridgeStatus };
+				};
+				const st = frame.payload?.status;
+				if (st && st.machine) {
+					emitDesktopState({
+						bridges: {
+							...stateSnapshot.bridges,
+							[st.machine]: {
+								...st,
+								allow: Array.isArray(st.allow) ? st.allow : [],
+								recent_navs: Array.isArray(st.recent_navs) ? st.recent_navs : []
+							}
+						}
+					});
+				}
+			} catch {
+				// Ignore malformed frame.
+			}
+		});
+
+		es.addEventListener('ask_updated', (ev) => {
+			if (closed || daemonSource !== es) return;
+			try {
+				const frame = JSON.parse((ev as MessageEvent<string>).data) as {
+					machine?: string;
+					payload?: { asks?: DesktopAsk[] };
+				};
+				const asks = Array.isArray(frame.payload?.asks) ? frame.payload.asks : [];
+				knownDesktopAskIds.clear();
+				for (const a of asks) knownDesktopAskIds.add(a.id);
+				emitDesktopState({ asks });
+				handlers.onEvent({
+					type: 'governance.updated',
+					machine: frame.machine,
+					payload: frame.payload
+				} as WorkspaceEvent);
+			} catch {
+				// Ignore malformed frame.
+			}
+		});
+
+		es.addEventListener('workspace_event', (ev) => {
+			if (closed || daemonSource !== es) return;
+			try {
+				const frame = JSON.parse((ev as MessageEvent<string>).data) as {
+					machine?: string;
+					payload?: Partial<WorkspaceEvent>;
+				};
+				if (frame.payload && frame.payload.type) {
+					handlers.onEvent({
+						...frame.payload,
+						machine: frame.payload.machine ?? frame.machine
+					} as WorkspaceEvent);
+				}
+			} catch {
+				// Ignore malformed frame.
+			}
+		});
+
+		es.onerror = () => {
+			if (closed || daemonSource !== es) return;
+			es.close();
+			daemonSource = null;
+			scheduleReconnect();
+		};
+
+		// In cloud/local modes, also open the machine's proxied workspace SSE stream
+		// only when the machine is running and awake (demo mode already mirrors workspace
+		// events onto /desktop/v1/events; never open a doomed stream to a frozen/stopped VM).
+		const targetMachine = opts?.machine
+			? cachedMachines.find((m) => m.slug === opts.machine)
+			: undefined;
+		const machineAwake =
+			!targetMachine || (targetMachine.state === 'running' && !targetMachine.resting);
+		if (mode !== 'demo' && opts?.machine && machineAwake) {
+			const wsUrl = `${origin}/desktop/v1/machines/${enc(opts.machine)}/workspace/api/v1/events/stream`;
+			const wEs = new EventSource(wsUrl);
+			wsSource = wEs;
+			wEs.onmessage = (msg) => {
+				if (closed || wsSource !== wEs) return;
+				dispatchWorkspaceFrame(msg.data);
+			};
+			for (const evType of WORKSPACE_SSE_TYPES) {
+				wEs.addEventListener(evType, (ev) => {
+					if (closed || wsSource !== wEs) return;
+					dispatchWorkspaceFrame((ev as MessageEvent<string>).data, evType);
+				});
+			}
+		}
+	};
+
+	const unsubDaemonRestarted = getDesktopBridge()?.onDaemonRestarted?.(() => {
+		if (closed) return;
+		attempt = 0;
+		open();
+	});
+
+	open();
+
+	return {
+		close() {
+			closed = true;
+			unsubDaemonRestarted?.();
+			closeSources();
+		}
+	};
+}
+
+// ---------- WorkspaceHost Implementation (DECISIONS I-2356) ----------
+
+async function refreshMachineOverview(slug: string): Promise<void> {
+	await Promise.all([
+		desktopRefreshTunnels().catch(() => null),
+		desktopRefreshBridge(slug).catch(() => null)
+	]);
+}
+
+async function addMachineReverse(slug: string, localPort: number, remotePort: number): Promise<void> {
+	await desktopAddReverse(slug, localPort, remotePort);
+}
+
+async function startMachineBridge(slug: string, allow: string[]): Promise<void> {
+	await desktopStartBridge(slug, allow);
+}
+
+async function stopMachineBridge(slug: string): Promise<void> {
+	await desktopStopBridge(slug);
+}
+
+function buildDesktopPaletteActions(ctx: WorkspacePaletteContext): WorkspacePaletteAction[] {
+	const actions: WorkspacePaletteAction[] = [];
+	const activeSlug = ctx.activeMachineSlug;
+
+	const fwds = (stateSnapshot.tunnels?.forwards ?? []).filter(
+		(f) => !activeSlug || f.machine === activeSlug
+	);
+	for (const fwd of fwds) {
+		const remapNote = fwd.remapped ? ` (← :${fwd.guest_port})` : '';
+		actions.push({
+			id: `desk:fwd-preview:${fwd.id}`,
+			group: 'Previews',
+			title: `Preview :${fwd.laptop_port}${remapNote}`,
+			subtitle: `${fwd.machine}${fwd.process ? ` · ${fwd.process}` : ''} · ${fwd.url}`,
+			keywords: `forwarded port preview localhost tunnel ${fwd.guest_port} ${fwd.laptop_port} ${fwd.process} ${fwd.url}`,
+			tone: 'none',
+			icon: 'globe',
+			run: () => {
+				ctx.openPortPreview(fwd.guest_port, { userPicked: true });
+			}
+		});
+		actions.push({
+			id: `desk:fwd-ext:${fwd.id}`,
+			group: 'Previews',
+			title: `Open ${fwd.url} in browser`,
+			subtitle: `${fwd.machine}${fwd.process ? ` · ${fwd.process}` : ''}${remapNote}`,
+			keywords: `forwarded port open browser external localhost tunnel ${fwd.guest_port} ${fwd.laptop_port} ${fwd.process} ${fwd.url}`,
+			tone: 'none',
+			icon: 'external',
+			searchOnly: true,
+			run: () => desktopOpenExternal(fwd.url).then(() => undefined)
+		});
+	}
+
+	if (!activeSlug) return actions;
+
+	const bridge = stateSnapshot.bridges[activeSlug];
+	const autoForward = stateSnapshot.tunnels?.machines?.[activeSlug]?.auto_forward_enabled ?? true;
+
+	actions.push(
+		{
+			id: 'desk:bridge-toggle',
+			group: 'Actions',
+			title: bridge?.active ? 'Stop Chrome bridge' : 'Bridge my Chrome',
+			subtitle: activeSlug,
+			keywords: 'bridge chrome browser cookies logins laptop attach',
+			icon: 'globe',
+			run: async () => {
+				try {
+					if (bridge?.active) {
+						await desktopStopBridge(activeSlug);
+						toast.success('Chrome bridge stopped');
+					} else {
+						await desktopStartBridge(activeSlug, bridge?.allow ?? []);
+						toast.success('Chrome bridge started');
+					}
+				} catch (err) {
+					toast.error(err instanceof Error ? err.message : 'Chrome bridge action failed');
+				}
+			}
+		},
+		{
+			id: 'desk:popout-browser',
+			group: 'Actions',
+			title: 'Pop out internal browser',
+			subtitle: `Open floating window for ${activeSlug}`,
+			keywords: 'popout pop out browser window floating vnc rfb',
+			icon: 'external',
+			run: () => {
+				void desktopPopOutBrowser(activeSlug);
+			}
+		},
+		{
+			id: 'desk:auto-forward',
+			group: 'Actions',
+			title: autoForward ? 'Disable auto-forward tunnels' : 'Enable auto-forward tunnels',
+			subtitle: activeSlug,
+			keywords: 'toggle auto forward tunnels ports localhost',
+			icon: 'sliders',
+			run: async () => {
+				try {
+					await desktopSetAutoForward(activeSlug, !autoForward);
+					toast.success(autoForward ? 'Auto-forward disabled' : 'Auto-forward enabled');
+				} catch (err) {
+					toast.error(err instanceof Error ? err.message : 'Could not update tunnels');
+				}
+			}
+		},
+		{
+			id: 'desk:editor-code',
+			group: 'Actions',
+			title: 'Open in VS Code',
+			subtitle: activeSlug,
+			keywords: 'editor vscode vs code ssh remote',
+			icon: 'code',
+			run: async () => {
+				try {
+					const res = await desktopOpenEditor(activeSlug, 'code');
+					toast.success(`Opened ${res.machine} in ${res.label}`);
+				} catch (err) {
+					toast.error(err instanceof Error ? err.message : 'Could not open VS Code');
+				}
+			}
+		},
+		{
+			id: 'desk:editor-cursor',
+			group: 'Actions',
+			title: 'Open in Cursor',
+			subtitle: activeSlug,
+			keywords: 'editor cursor ssh remote',
+			icon: 'code',
+			searchOnly: true,
+			run: async () => {
+				try {
+					const res = await desktopOpenEditor(activeSlug, 'cursor');
+					toast.success(`Opened ${res.machine} in ${res.label}`);
+				} catch (err) {
+					toast.error(err instanceof Error ? err.message : 'Could not open Cursor');
+				}
+			}
+		},
+		{
+			id: 'desk:editor-zed',
+			group: 'Actions',
+			title: 'Open in Zed',
+			subtitle: activeSlug,
+			keywords: 'editor zed ssh remote',
+			icon: 'code',
+			searchOnly: true,
+			run: async () => {
+				try {
+					const res = await desktopOpenEditor(activeSlug, 'zed');
+					toast.success(`Opened ${res.machine} in ${res.label}`);
+				} catch (err) {
+					toast.error(err instanceof Error ? err.message : 'Could not open Zed');
+				}
+			}
+		}
+	);
+
+	return actions;
+}
+
+function buildDesktopMachineOverviewExtension(slug: string): WorkspaceMachineOverviewExtension | null {
+	if (!slug) return null;
+	const tunnelsSnap = stateSnapshot.tunnels;
+	const autoForwardEnabled = tunnelsSnap?.machines?.[slug]?.auto_forward_enabled ?? true;
+	const forwards: HostTunnelForward[] = autoForwardEnabled
+		? (tunnelsSnap?.forwards ?? [])
+				.filter((f) => f.machine === slug)
+				.map((f) => ({
+					machine: f.machine,
+					remotePort: f.guest_port,
+					localPort: f.laptop_port,
+					label: f.process || undefined
+				}))
+		: [];
+	const reverses: HostTunnelReverse[] = (tunnelsSnap?.reverses ?? [])
+		.filter((r) => r.machine === slug)
+		.map((r) => ({
+			machine: r.machine,
+			localPort: r.laptop_port,
+			remotePort: r.machine_port
+		}));
+	const bridgeSnap = stateSnapshot.bridges[slug];
+
+	return {
+		tunnels: {
+			autoForwardEnabled,
+			forwards,
+			reverses
+		},
+		bridge: {
+			active: Boolean(bridgeSnap?.active),
+			allow: bridgeSnap?.allow ?? []
+		},
+		refresh: refreshMachineOverview,
+		setAutoForward: desktopSetAutoForward,
+		addReverse: addMachineReverse,
+		removeReverse: desktopDeleteReverse,
+		startBridge: startMachineBridge,
+		stopBridge: stopMachineBridge
+	};
+}
+
+function bindDesktopLifecycle(ctx: WorkspaceHostLifecycleContext): () => void {
+	const bridge = getDesktopBridge();
+	if (!bridge) return () => {};
+
+	const unbindMenu = bridge.onMenuAction((action) => {
+		switch (action) {
+			case 'new-thread':
+				ctx.startDraftThread();
+				break;
+			case 'toggle-rail':
+				ctx.toggleRail();
+				break;
+			case 'open-palette':
+				ctx.togglePalette();
+				break;
+			case 'open-browser':
+				ctx.toggleInspector('browser');
+				break;
+			case 'open-machine':
+				ctx.toggleInspector('machine');
+				break;
+			case 'popout-browser': {
+				const activeSlug = ctx.getActiveMachineSlug();
+				if (activeSlug) void desktopPopOutBrowser(activeSlug);
+				break;
+			}
+			case 'toggle-theme':
+				setTheme(theme.resolved === 'dark' ? 'light' : 'dark');
+				break;
+			case 'switch-machine-1':
+			case 'switch-machine-2':
+			case 'switch-machine-3':
+			case 'switch-machine-4': {
+				const idx = Number(action.slice(-1)) - 1;
+				const target = ctx.getMachines()[idx];
+				if (target) void ctx.selectMachine(target.slug);
+				break;
+			}
+		}
+	});
+
+	const unbindFocus = bridge.onFocusTarget((target) => {
+		if (target.threadId && target.machine) {
+			void ctx.selectThread(target.machine, target.threadId);
+			return;
+		}
+		if (target.askId && target.machine) {
+			void ctx.openMachineAccess(target.machine);
+			return;
+		}
+		if (target.machine) {
+			void ctx.selectMachine(target.machine);
+		}
+		const insp = normalizeInspectorMode(target.inspector);
+		if (insp) {
+			ctx.openInspector(insp);
+		}
+	});
+
+	const unbindBeforeClose = bridge.onBeforeClose
+		? bridge.onBeforeClose(() => ctx.flushState?.())
+		: () => {};
+
+	return () => {
+		unbindMenu();
+		unbindFocus();
+		unbindBeforeClose();
+	};
+}
+
+export function createDesktopHost(): WorkspaceHost {
+	const capabilities: WorkspaceHostCapabilities = Object.freeze({
+		localPreview: true,
+		browserPopout: true,
+		nativeTunnels: true,
+		chromeBridge: true,
+		externalLinks: true,
+		macTitlebar: isMacDesktop()
+	});
+
+	const host: WorkspaceHost = {
+		kind: 'desktop',
+		previewTarget: 'local',
+		capabilities,
+		transport: {
+			initialMode: () => 'local',
+			workspaceStateSyncEnabled: () => isDesktopWorkspaceStateSyncEnabled(),
+			usesCloudMachineReachability: () => isDesktopCloud(),
+			auth: {
+				async initAuth() {
+					const res = await desktopGetHealth();
+					return Boolean(res.ok && stateSnapshot.health?.authenticated);
+				},
+				async signedInEmail() {
+					if (!stateSnapshot.health) {
+						await desktopGetHealth().catch(() => {});
+					}
+					const user = stateSnapshot.health?.user;
+					return user?.email || user?.handle || user?.github_login || undefined;
+				},
+				async signIn() {
+					await desktopLogin();
+				},
+				async signOut() {
+					await desktopLogout();
+				},
+				needsSignIn() {
+					return Boolean(stateSnapshot.health && stateSnapshot.health.authenticated === false);
+				}
+			},
+			api: {
+				machineRequest: desktopWorkspaceRequest,
+				getHealth: desktopGetHealth,
+				getFleet: (signal) => desktopGetFleet(signal),
+				async refreshWorkspace(signal) {
+					const [fleet, threads] = await Promise.all([
+						desktopGetFleet(signal),
+						desktopListThreads(undefined, signal)
+					]);
+					return { ok: true, machines: fleet.machines, threads: threads.threads };
+				},
+				createMachine: desktopCreateMachine,
+				runLifecycle: desktopRunLifecycle,
+				restartMachine: desktopRestartMachine,
+				async listThreads(params, signal) {
+					const res = await desktopListThreads(params, signal);
+					notifyWorkspaceReadyOnce(cachedMachines.length, res.threads.length);
+					return res;
+				},
+				createThread: desktopCreateThread,
+				getThread: desktopGetThread,
+				getCommands: desktopGetCommands,
+				getAgents: desktopGetAgents,
+				getAgentRelay: desktopGetAgentRelay,
+				searchFiles: desktopSearchFiles,
+				fetchFsRawBlob: desktopFetchFsRawBlob,
+				listThreadCheckpoints: desktopListCheckpoints,
+				getBrowserTabs: desktopGetBrowserTabs,
+				getTerminals: desktopGetTerminals,
+				getGovernance: desktopGetGovernance,
+				decideApproval: desktopDecideApproval,
+				getMachineMCPs: desktopGetMachineMCPs,
+				getPreferences: desktopGetPreferences,
+				getWorkspaceState: desktopGetWorkspaceState,
+				putWorkspaceState: (baseRevision, state) => desktopPutWorkspaceState(baseRevision, state),
+				ptyWsUrl: desktopPtyWsUrl,
+				browserWsUrl: desktopBrowserWsUrl,
+				connectEvents: desktopConnectEvents
+			}
+		},
+
+		isRemoteMachineReachable(machine) {
+			if (!machine) return true;
+			const m = machine as Partial<Machine>;
+			if (m.state === 'stopped' || m.state === 'destroyed') return false;
+			if (m.resting) return false;
+			return true;
+		},
+
+		async resolvePreview(machine, port, path) {
+			if (stateSnapshot.tunnels === null && isDesktop()) {
+				await desktopRefreshTunnels().catch(() => null);
+			}
+			const baseUrl = resolveLocalUrlForPort(machine, port);
+			return {
+				url: appendPreviewPath(baseUrl, path),
+				expires: false
+			};
+		},
+
+		openExternal(url) {
+			return desktopOpenExternal(url).then(() => undefined);
+		},
+
+		handleMarkdownLink(url, event, actions) {
+			return handleLocalhostMarkdownLink(this, url, event, actions);
+		},
+
+		getPaletteActions: buildDesktopPaletteActions,
+
+		popOutBrowser(machine) {
+			return desktopPopOutBrowser(machine).then(() => undefined);
+		},
+
+		getMachineOverviewExtension: buildDesktopMachineOverviewExtension,
+
+		getPopoutTarget() {
+			return desktopPopoutTarget();
+		},
+
+		subscribe(listener) {
+			const wrapped = () => listener();
+			listeners.add(wrapped);
+			return () => {
+				listeners.delete(wrapped);
+			};
+		},
+
+		bindLifecycle: bindDesktopLifecycle
+	};
+
+	return host;
+}
+
+export function registerDesktopHostIfPresent(): WorkspaceHost | null {
+	if (!isDesktop()) return null;
+	const host = createDesktopHost();
+	registerWorkspaceHost(host);
+	return host;
+}
+
+registerDesktopHostIfPresent();

@@ -11,8 +11,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/spf13/cobra"
 )
 
 // Plain ssh to every project (DECISIONS I-281). ~/.ssh/repose/config, the
@@ -307,16 +305,4 @@ func briefErr(err error) string {
 		return "not logged in; run `repose login`"
 	}
 	return err.Error()
-}
-
-func newSSHPrepareCmd(env func() (*Env, error)) *cobra.Command {
-	return &cobra.Command{
-		Use:    "ssh-prepare HOST",
-		Short:  "Renew the SSH certificate and write the Host block for HOST (run by ssh)",
-		Hidden: true,
-		Args:   cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return sshPrepare(cmd.Context(), args[0], env)
-		},
-	}
 }

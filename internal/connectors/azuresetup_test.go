@@ -32,6 +32,15 @@ func TestAzureARMTemplateValidAndCoversRoles(t *testing.T) {
 				if !strings.Contains(raw, `[resourceGroup().location]`) {
 					t.Errorf("subscription nested deployment must evaluate identity location inside target resource group")
 				}
+				if strings.Contains(raw, "subscriptionResourceId('Microsoft.Resources/deployments'") {
+					t.Errorf("RG-targeted nested deployment must not be referenced via subscriptionResourceId")
+				}
+				if strings.Contains(raw, "reference('repose-identities-") {
+					t.Errorf("RG-targeted nested deployment must not be referenced by bare name from subscription scope")
+				}
+				if !strings.Contains(raw, "extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}'") {
+					t.Errorf("RG-targeted nested deployment must be referenced via extensionResourceId")
+				}
 			}
 			for _, want := range []string{
 				FederationSub(cid, "viewer"),

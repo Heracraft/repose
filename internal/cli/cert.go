@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -45,6 +46,12 @@ func reposeKeyPath() (string, error) {
 // process (no ssh-keygen needed) with mode 0600 for the private half. It
 // returns the public key.
 func ensureReposeKey() (ssh.PublicKey, error) {
+	sshConfigMu.Lock()
+	defer sshConfigMu.Unlock()
+	return ensureReposeKeyLocked()
+}
+
+func ensureReposeKeyLocked() (ssh.PublicKey, error) {
 	priv, err := reposeKeyPath()
 	if err != nil {
 		return nil, err
@@ -160,11 +167,18 @@ type certResult struct {
 	AliasProblem string
 }
 
+// sshConfigMu serializes ~/.ssh/repose key, certificate, and config writes
+// across concurrent callers (e.g. desktopd warming multiple machines in
+// parallel) without holding a lock across SSH network handshakes.
+var sshConfigMu sync.Mutex
+
 // ensureCert implements 07-cli.md §5.4: reuse a valid certificate for the
 // CLI's own key, else issue a new one covering every project the user
 // has, write it and the known_hosts and ssh config files, and register
 // the Include line.
 func ensureCert(ctx context.Context, client *Client, params certParams, now func() time.Time) (*certResult, error) {
+	sshConfigMu.Lock()
+	defer sshConfigMu.Unlock()
 	if now == nil {
 		now = time.Now
 	}
@@ -180,7 +194,7 @@ func ensureCert(ctx context.Context, client *Client, params certParams, now func
 	}
 	sort.Strings(ids)
 
-	pub, err := ensureReposeKey()
+	pub, err := ensureReposeKeyLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -478,6 +492,7 @@ func renderSSHConfigWith(projects []Project, handle string, gw gatewayAddr, pref
 			b.WriteString("  ControlMaster auto\n")
 			_, _ = fmt.Fprintf(&b, "  ControlPath %s\n", mux.controlPathLine(prefix, p))
 			_, _ = fmt.Fprintf(&b, "  ControlPersist %s\n", controlPersist(p))
+			b.WriteString("  StreamLocalBindUnlink yes\n")
 		}
 	}
 	return b.String()

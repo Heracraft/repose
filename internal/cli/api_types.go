@@ -164,7 +164,8 @@ type Project struct {
 	CheckoutRemote string `json:"checkout_remote,omitempty"`
 	Class          string `json:"class"`
 	State          string `json:"state"`
-	OpID           string `json:"op_id,omitempty"` // the op a create or start left in flight
+	OpID           string `json:"op_id,omitempty"`    // the op a create, start, stop or freeze left in flight
+	Freezing       bool   `json:"freezing,omitempty"` // an explicit or swap freeze op is currently in flight (I-2587)
 	HostID         string `json:"host_id,omitempty"`
 	// HostName is the name the account gave the host the machine is on,
 	// set only for a host of the account's own (I-1392); a host repose

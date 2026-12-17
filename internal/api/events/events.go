@@ -39,8 +39,9 @@ var notifyKinds = map[string]bool{
 	"error":           true,
 	"billing_stopped": true, "base_update_failed": true, "snapshot_failed": true, "host_moved": true,
 	"destroy_failed": true,
-	// A stop that failed; the CLI returned when it began (I-710).
+	// A stop or freeze that failed; the CLI returned when it began (I-710, I-2587).
 	"stop_failed":          true,
+	"freeze_failed":        true,
 	"notifications_paused": true,
 	// A guest stopped because a miner was running (DECISIONS I-239).
 	"abuse_stopped": true,

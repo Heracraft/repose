@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -204,3 +206,143 @@ const execAddsWait = 10 * time.Second
 
 // execSSH is sysExec, a variable so a test can see when it would run.
 var execSSH = sysExec
+
+// masterProbeTimeout bounds masterAlive's round trip over a master. A
+// healthy one answers in two round trips; one whose connection died while
+// the laptop slept or changed networks hangs until ssh keepalives give up
+// (~90 s, I-491). On 2026-12-09 a production user on a high-RTT link
+// measured 892 ms and 1158 ms for this check (spread ~1.05 s above local
+// ~100 ms); 5 s clears that distribution with headroom for mobile/WAN
+// jitter while still failing fast on a dead master (DECISIONS I-2084).
+const masterProbeTimeout = 5 * time.Second
+
+// parseMasterPID extracts N from OpenSSH's "Master running (pid=N)" output.
+func parseMasterPID(out []byte) int {
+	_, rest, ok := strings.Cut(string(out), "(pid=")
+	if !ok {
+		return 0
+	}
+	pidStr, _, _ := strings.Cut(rest, ")")
+	pid, err := strconv.Atoi(strings.TrimSpace(pidStr))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
+}
+
+// sshControl sends a control command (`ssh -O <op>`) to t's master,
+// which answers locally, and reports whether it succeeded.
+func sshControl(ctx context.Context, t sshTarget, op string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	args := append([]string{"-O", op}, t.Args...)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Run() == nil
+}
+
+// checkMasterAlive runs `ssh -O check`, parses the ControlMaster PID, and
+// runs a bounded `ssh true` (default masterProbeTimeout) to prove the remote
+// TCP connection is still responsive. If check passed but `true` fails or
+// times out, it stops the stale master (`ssh -O stop`) and returns (0, false).
+func checkMasterAlive(ctx context.Context, t sshTarget, timeout time.Duration) (int, bool) {
+	if goos() == "windows" || len(t.Args) == 0 {
+		return 0, false
+	}
+	cctx, ccancel := context.WithTimeout(ctx, 2*time.Second)
+	defer ccancel()
+	chk := exec.CommandContext(cctx, "ssh", append([]string{"-O", "check"}, t.Args...)...)
+	chk.WaitDelay = time.Second
+	out, err := chk.CombinedOutput()
+	if err != nil {
+		return 0, false
+	}
+	pid := parseMasterPID(out)
+
+	if timeout <= 0 {
+		timeout = masterProbeTimeout
+	}
+	pctx, pcancel := context.WithTimeout(ctx, timeout)
+	defer pcancel()
+	started := time.Now()
+	cmd := exec.CommandContext(pctx, "ssh", append(append([]string{}, t.Args...), "true")...)
+	cmd.WaitDelay = time.Second
+	if err := cmd.Run(); err == nil {
+		timingf("connect: ssh master answered in %dms", time.Since(started).Milliseconds())
+		return pid, true
+	}
+	timingf("connect: ssh master did not answer in %dms; stopped it", time.Since(started).Milliseconds())
+	sshControl(ctx, t, "stop")
+	return 0, false
+}
+
+// masterAlive reports whether a ControlPersist master for t is up and
+// still reaches its guest (I-491, I-2084).
+func masterAlive(ctx context.Context, t sshTarget) bool {
+	return masterAliveWithin(ctx, t, masterProbeTimeout)
+}
+
+func masterAliveWithin(ctx context.Context, t sshTarget, timeout time.Duration) bool {
+	_, alive := checkMasterAlive(ctx, t, timeout)
+	return alive
+}
+
+// sshFilesCover reports whether ~/.ssh/repose (sd) already lets the CLI
+// reach p: a certificate for the CLI's key with p's id among its
+// principals and certReuseMargin of validity left, the known_hosts file,
+// ~/.ssh/repose/config as this binary writes it, and a Host block for p's
+// slug in ~/.ssh/repose/hosts. handle is the account handle the block names.
+func sshFilesCover(sd string, p *Project, now time.Time) (handle string, ok bool) {
+	return sshFilesCoverWithEntryCheck(sd, p, now, sshEntryCurrent)
+}
+
+func sshFilesCoverWithEntryCheck(sd string, p *Project, now time.Time, entryCheck func(string) bool) (handle string, ok bool) {
+	if p == nil || p.ID == "" || p.Slug == "" {
+		return "", false
+	}
+	if _, err := os.Stat(filepath.Join(sd, "known_hosts")); err != nil {
+		return "", false
+	}
+	pub, err := ensureReposeKey()
+	if err != nil {
+		return "", false
+	}
+	cert := parseCertFile(filepath.Join(sd, reposeKeyName+"-cert.pub"))
+	if !certIsFor(cert, pub) || !certUsableFor(cert, []string{p.ID}, now, certReuseMargin) {
+		return "", false
+	}
+	if entryCheck != nil && !entryCheck(sd) {
+		return "", false
+	}
+	cfg, err := os.ReadFile(filepath.Join(sd, sshHostsName))
+	if err != nil {
+		return "", false
+	}
+	if strings.Contains(string(cfg), "ForwardAgent yes") {
+		return "", false
+	}
+	return hostBlockHandle(string(cfg), p.Slug)
+}
+
+// hostBlockHandle finds `Host <slug>.repose` in a config renderSSHConfig
+// wrote and returns the handle from its `User <slug>.<handle>` line.
+func hostBlockHandle(cfg, slug string) (string, bool) {
+	in := false
+	for _, l := range strings.Split(cfg, "\n") {
+		t := strings.TrimSpace(l)
+		if k, v, ok := strings.Cut(t, " "); ok && strings.EqualFold(k, "Host") {
+			in = v == slug+".repose"
+			continue
+		}
+		if !in {
+			continue
+		}
+		if k, v, ok := strings.Cut(t, " "); ok && strings.EqualFold(k, "User") {
+			if h, ok := strings.CutPrefix(v, slug+"."); ok && h != "" {
+				return h, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}

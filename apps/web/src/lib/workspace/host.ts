@@ -226,6 +226,7 @@ export interface WorkspaceHostLifecycleContext {
 	openPortPreview: PortPreviewOpener;
 	getMachines: () => readonly Machine[];
 	getActiveMachineSlug: () => string;
+	flushState?: () => Promise<void>;
 }
 
 export interface WorkspaceHost {

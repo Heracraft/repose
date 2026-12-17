@@ -1037,7 +1037,7 @@ func ntfyPriority(kind string) string {
 	switch kind {
 	case "agent_question":
 		return "5"
-	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "oom_killed", "disk_stopped", "disk_errors", "host_disk_high", "host_offline", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
+	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "freeze_failed", "abuse_stopped", "oom_stopped", "oom_killed", "disk_stopped", "disk_errors", "host_disk_high", "host_offline", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
 		return "4"
 	}
 	return "3"

@@ -244,6 +244,17 @@ func (m *Manager) memRoom(class string) *Error {
 	return nil
 }
 
+// memRoomWait is memRoom, waiting for any in-flight freeze on a tight fleet
+// host to finish releasing RAM before refusing a same-host async swap
+// create/start (DECISIONS I-2587).
+func (m *Manager) memRoomWait(ctx context.Context, class string) *Error {
+	if err := m.memRoom(class); err == nil || m.cfg.Owned {
+		return err
+	}
+	m.waitForInFlightFreeze(ctx, func() bool { return m.memRoom(class) == nil })
+	return m.memRoom(class)
+}
+
 // rankOOM sets each running guest's hypervisor oom_score_adj by start
 // order, newest highest (OOMAdjNewest, OOMAdjStep, OOMAdjFloor). A guest
 // starts with OOMAdjNewest from its unit; this lowers the older ones.

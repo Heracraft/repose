@@ -185,8 +185,12 @@ func (g *Guest) handleConn(nc net.Conn) {
 			go g.handleDirectTCPIP(ch)
 			continue
 		}
+		if ch.ChannelType() == "direct-streamlocal@openssh.com" {
+			go g.handleDirectStreamLocal(ch)
+			continue
+		}
 		if ch.ChannelType() != "session" {
-			_ = ch.Reject(ssh.UnknownChannelType, "only session and direct-tcpip channels are supported")
+			_ = ch.Reject(ssh.UnknownChannelType, "only session, direct-tcpip, and direct-streamlocal channels are supported")
 			continue
 		}
 		channel, requests, err := ch.Accept()
@@ -298,6 +302,48 @@ func (g *Guest) handleDirectTCPIP(nc ssh.NewChannel) {
 	go func() { _, _ = io.Copy(ch, conn); _ = ch.CloseWrite(); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(conn, ch); done <- struct{}{} }()
 	<-done
+	_ = ch.Close()
+	_ = conn.Close()
+}
+
+// handleDirectStreamLocal is what `ssh -O forward -L /local.sock:/remote.sock`
+// asks for: connect to the Unix domain socket as the guest would and splice.
+func (g *Guest) handleDirectStreamLocal(nc ssh.NewChannel) {
+	var req struct {
+		SocketPath string
+		Reserved0  string
+		Reserved1  uint32
+	}
+	if err := ssh.Unmarshal(nc.ExtraData(), &req); err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, "bad direct-streamlocal request")
+		return
+	}
+	conn, err := net.Dial("unix", req.SocketPath)
+	if err != nil {
+		_ = nc.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := nc.Accept()
+	if err != nil {
+		_ = conn.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(ch, conn)
+		_ = ch.CloseWrite()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(conn, ch)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	wg.Wait()
 	_ = ch.Close()
 	_ = conn.Close()
 }

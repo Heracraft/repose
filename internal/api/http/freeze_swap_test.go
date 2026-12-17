@@ -77,14 +77,21 @@ func TestSoloFreezeOnSwapEndToEnd(t *testing.T) {
 		t.Fatalf("create repo-b op: %+v", op)
 	}
 
-	// Verify Repo A is running + frozen in Postgres (plan RAM freed).
+	// Verify Repo A becomes running + frozen in Postgres (async swap completes).
 	var stateA string
 	var tierA *string
-	if err := e.h.Pool.QueryRow(ctx, "select state, resting_tier from projects where id = $1", idA).Scan(&stateA, &tierA); err != nil {
-		t.Fatal(err)
-	}
-	if stateA != "running" || tierA == nil || *tierA != "frozen" {
-		t.Fatalf("repo-a after swap create: state=%q tier=%v, want running/frozen", stateA, tierA)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := e.h.Pool.QueryRow(ctx, "select state, resting_tier from projects where id = $1", idA).Scan(&stateA, &tierA); err != nil {
+			t.Fatal(err)
+		}
+		if stateA == "running" && tierA != nil && *tierA == "frozen" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("repo-a after swap create: state=%q tier=%v, want running/frozen", stateA, tierA)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	// Waking frozen Repo A without swap hits 402 plan_limit naming repo-b.
@@ -104,20 +111,30 @@ func TestSoloFreezeOnSwapEndToEnd(t *testing.T) {
 	if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", idA).Scan(&tierAAfter); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", idB).Scan(&tierBAfter); err != nil {
-		t.Fatal(err)
-	}
 	if tierAAfter != nil {
 		t.Fatalf("repo-a still resting after wake swap: %v", *tierAAfter)
 	}
-	if tierBAfter == nil || *tierBAfter != "frozen" {
-		t.Fatalf("repo-b not frozen after wake swap: %v", tierBAfter)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", idB).Scan(&tierBAfter); err != nil {
+			t.Fatal(err)
+		}
+		if tierBAfter != nil && *tierBAfter == "frozen" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("repo-b not frozen after wake swap: %v", tierBAfter)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Explicit POST /projects/{id}/freeze freezes repo-a and is idempotent on repeat.
+	// Explicit POST /projects/{id}/freeze returns 202 with op_id (I-2587) and is idempotent once frozen.
 	f1 := e.do(t, tok, "POST", "/projects/"+idA+"/freeze", nil)
-	if f1.status != http.StatusOK || f1.body["frozen"] != true || f1.body["already_frozen"] != false {
+	if f1.status != http.StatusAccepted || f1.body["op_id"] == "" || f1.body["state"] != "freezing" {
 		t.Fatalf("explicit freeze #1: %d %s", f1.status, f1.raw)
+	}
+	if op := e.waitOp(t, f1); op.State != "done" {
+		t.Fatalf("explicit freeze #1 op: %+v", op)
 	}
 	f2 := e.do(t, tok, "POST", "/projects/"+idA+"/freeze", nil)
 	if f2.status != http.StatusOK || f2.body["frozen"] != true || f2.body["already_frozen"] != true {
@@ -142,11 +159,18 @@ func TestSoloFreezeOnSwapEndToEnd(t *testing.T) {
 	if op := e.waitOp(t, startSwap); op.State != "done" {
 		t.Fatalf("start repo-b op: %+v", op)
 	}
-	if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", idA).Scan(&tierAAfter); err != nil {
-		t.Fatal(err)
-	}
-	if tierAAfter == nil || *tierAAfter != "frozen" {
-		t.Fatalf("repo-a not frozen after start swap: %v", tierAAfter)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", idA).Scan(&tierAAfter); err != nil {
+			t.Fatal(err)
+		}
+		if tierAAfter != nil && *tierAAfter == "frozen" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("repo-a not frozen after start swap: %v", tierAAfter)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -257,8 +281,12 @@ func TestThawHostBusyReturns503AndPreservesFrozenState(t *testing.T) {
 	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "cold-box", "class": "large"})
 	pid := r.body["id"].(string)
 	e.waitOp(t, r)
-	if f := e.do(t, tok, "POST", "/projects/"+pid+"/freeze", nil); f.status != http.StatusOK {
+	f := e.do(t, tok, "POST", "/projects/"+pid+"/freeze", nil)
+	if f.status != http.StatusAccepted {
 		t.Fatalf("freeze: %d %s", f.status, f.raw)
+	}
+	if op := e.waitOp(t, f); op.State != "done" {
+		t.Fatalf("freeze op: %+v", op)
 	}
 
 	e.h.Fake.SetWakeHostBusy(true)
@@ -346,16 +374,24 @@ func TestConcurrentSwapUnderPlanLock(t *testing.T) {
 	if created != 1 || refused != 3 {
 		t.Fatalf("concurrent swaps: created=%d refused=%d, want 1 and 3", created, refused)
 	}
+	// Wait for the async swap freeze on orig to settle before asserting final state.
 	var activeCount int
-	if err := e.h.Pool.QueryRow(ctx, `
-		select count(*) from projects
-		 where destroyed_at is null
-		   and state in ('creating', 'building', 'starting', 'running', 'restoring')
-		   and coalesce(resting_tier, '') <> 'frozen'`).Scan(&activeCount); err != nil {
-		t.Fatal(err)
-	}
-	if activeCount != 1 {
-		t.Fatalf("active non-frozen machines after concurrent swap = %d, want 1", activeCount)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := e.h.Pool.QueryRow(ctx, `
+			select count(*) from projects
+			 where destroyed_at is null
+			   and state in ('creating', 'building', 'starting', 'running', 'restoring')
+			   and coalesce(resting_tier, '') <> 'frozen'`).Scan(&activeCount); err != nil {
+			t.Fatal(err)
+		}
+		if activeCount == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active non-frozen machines after concurrent swap = %d, want 1", activeCount)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -430,10 +466,10 @@ func TestFreezeOnSwapWithTheRealCLI(t *testing.T) {
 		return out.String(), errOut.String(), code
 	}
 
-	// 1. `repose freeze repo-a` freezes repo-a on the real API + Postgres.
-	out, errOut, code := runCLI("freeze", "repo-a")
+	// 1. `repose freeze repo-a` returns right away (or finishes fast on fake hostd) and frees plan RAM.
+	out, errOut, code := runCLI("freeze", "--wait", "repo-a")
 	if code != 0 || !strings.Contains(out, "Frozen repo-a") {
-		t.Fatalf("repose freeze repo-a: code=%d out=%q err=%q", code, out, errOut)
+		t.Fatalf("repose freeze --wait repo-a: code=%d out=%q err=%q", code, out, errOut)
 	}
 	// 2. Idempotent repeat reports already frozen.
 	out, errOut, code = runCLI("freeze", "repo-a")
@@ -451,9 +487,9 @@ func TestFreezeOnSwapWithTheRealCLI(t *testing.T) {
 	if code != 7 || !strings.Contains(errOut, "repo-b") {
 		t.Fatalf("repose start repo-a non-interactive: code=%d err=%q, want exit 7 naming repo-b", code, errOut)
 	}
-	// 5. `repose freeze repo-b` then `repose start repo-a` thaws repo-a cleanly!
-	if _, errOut, code = runCLI("freeze", "repo-b"); code != 0 {
-		t.Fatalf("repose freeze repo-b: code=%d err=%q", code, errOut)
+	// 5. Async `repose freeze repo-b` returns immediately and `repose start repo-a` thaws repo-a right away!
+	if out, errOut, code = runCLI("freeze", "repo-b"); code != 0 || (!strings.Contains(out, "Freezing repo-b") && !strings.Contains(out, "Frozen repo-b")) {
+		t.Fatalf("repose freeze repo-b: code=%d out=%q err=%q", code, out, errOut)
 	}
 	if _, errOut, code = runCLI("start", "repo-a"); code != 0 {
 		t.Fatalf("repose start repo-a after freezing repo-b: code=%d err=%q", code, errOut)
@@ -464,5 +500,151 @@ func TestFreezeOnSwapWithTheRealCLI(t *testing.T) {
 	}
 	if tierA != nil {
 		t.Fatalf("repo-a still resting after CLI wake: %v", *tierA)
+	}
+}
+
+// TestAsyncFreezeAndSwapDoNotBlockOnSlowSnapshot proves end-to-end (I-2587):
+// 1) POST /freeze returns 202 in < 500 ms even when hostd takes 1.5 s to snapshot.
+// 2) GET /projects and GET /projects/{id} expose freezing=true while in flight.
+// 3) Repeat POST /freeze while freezing is idempotent (202 already_freezing=true).
+// 4) Creating another machine on a full Solo 8 GB plan succeeds immediately while
+//    the victim is still freezing (FreezingSQL frees plan memory).
+// 5) Attempting to wake the still-freezing victim once the new machine claimed the
+//    Solo slot is refused immediately with 402 plan_limit (no double-spend).
+// 6) Wake-with-swap returns without waiting for the victim's 1.5 s snapshot.
+func TestAsyncFreezeAndSwapDoNotBlockOnSlowSnapshot(t *testing.T) {
+	var gate *billing.Gate
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		gate = billing.NewGate(d.Pool, billing.Config{AccessToken: "polar_oat_test", Env: billing.EnvSandbox, DashboardURL: "https://repose.run", Enforce: true}, d.Metrics, d.Log)
+		d.Gate = gate
+		d.Engine.SetThawer(gate)
+	})
+	e.h.Resting.Thaw = gate.Thaw
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-async-freeze", "async-dev")
+	e.subscribe(t, "sub-async-freeze", "solo")
+
+	rA := e.do(t, tok, "POST", "/projects", map[string]any{"name": "slow-a", "class": "large"})
+	if rA.status != http.StatusCreated {
+		t.Fatalf("create slow-a: %d %s", rA.status, rA.raw)
+	}
+	idA := rA.body["id"].(string)
+	e.waitOp(t, rA)
+
+	// Simulate a 1.5 s encrypted disk snapshot on hostd.
+	e.h.Fake.SetFreezeDelay(1500 * time.Millisecond)
+	defer e.h.Fake.SetFreezeDelay(0)
+
+	// 1) POST /freeze returns 202 well before the 1.5 s snapshot completes.
+	t0 := time.Now()
+	f1 := e.do(t, tok, "POST", "/projects/"+idA+"/freeze", nil)
+	if f1.status != http.StatusAccepted || f1.body["op_id"] == "" {
+		t.Fatalf("async freeze: %d %s", f1.status, f1.raw)
+	}
+	if elapsed := time.Since(t0); elapsed > 600*time.Millisecond {
+		t.Fatalf("POST /freeze blocked for %s, want < 600ms", elapsed)
+	}
+
+	// 2) GET /projects/{id} exposes freezing=true while op is in flight.
+	gA := e.do(t, tok, "GET", "/projects/"+idA, nil)
+	if gA.status != http.StatusOK || gA.body["freezing"] != true {
+		t.Fatalf("GET /projects/%s while freezing: %d %s, want freezing=true", idA, gA.status, gA.raw)
+	}
+
+	// 3) Repeat POST /freeze while freezing is idempotent.
+	fDup := e.do(t, tok, "POST", "/projects/"+idA+"/freeze", nil)
+	if fDup.status != http.StatusAccepted || fDup.body["already_freezing"] != true || fDup.body["op_id"] != f1.body["op_id"] {
+		t.Fatalf("repeat freeze while freezing: %d %s", fDup.status, fDup.raw)
+	}
+
+	// 4) Creating slow-b on Solo 8 GB succeeds immediately while slow-a is still freezing.
+	tCreate := time.Now()
+	rB := e.do(t, tok, "POST", "/projects", map[string]any{"name": "slow-b", "class": "large"})
+	if rB.status != http.StatusCreated {
+		t.Fatalf("create slow-b while slow-a freezing: %d %s", rB.status, rB.raw)
+	}
+	if elapsed := time.Since(tCreate); elapsed > 600*time.Millisecond {
+		t.Fatalf("POST /projects blocked for %s, want < 600ms", elapsed)
+	}
+	idB := rB.body["id"].(string)
+
+	// 5) Trying to wake slow-a while it is freezing and slow-b holds the Solo slot must fail 402 immediately.
+	wRace := e.do(t, tok, "POST", "/projects/"+idA+"/wake", nil)
+	if wRace.status != http.StatusPaymentRequired || errDetail(wRace, "reason") != "plan_limit" {
+		t.Fatalf("wake freezing slow-a on full plan: %d %s, want 402 plan_limit", wRace.status, wRace.raw)
+	}
+
+	// Wait for slow-a freeze and slow-b create to finish.
+	if op := e.waitOp(t, f1); op.State != "done" {
+		t.Fatalf("slow-a freeze op: %+v", op)
+	}
+	if op := e.waitOp(t, rB); op.State != "done" {
+		t.Fatalf("slow-b create op: %+v", op)
+	}
+
+	// 6) Wake slow-a with swap_freeze_project_id=idB returns without waiting for slow-b's 1.5 s snapshot.
+	tSwap := time.Now()
+	wSwap := e.do(t, tok, "POST", "/projects/"+idA+"/wake", map[string]any{
+		"swap_freeze_project_id": idB,
+	})
+	if wSwap.status != http.StatusOK {
+		t.Fatalf("swap wake slow-a: %d %s", wSwap.status, wSwap.raw)
+	}
+	if elapsed := time.Since(tSwap); elapsed >= 1200*time.Millisecond {
+		t.Fatalf("swap wake blocked on victim snapshot: %s, want < 1.2s", elapsed)
+	}
+	// Verify slow-b finishes freezing in the background cleanly.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var tierB *string
+		if err := e.h.Pool.QueryRow(ctx, "select resting_tier from projects where id = $1", uuid.MustParse(idB)).Scan(&tierB); err != nil {
+			t.Fatal(err)
+		}
+		if tierB != nil && *tierB == "frozen" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slow-b never finished background swap freeze")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestAsyncFreezeFailureNotifies verifies that when an async freeze fails in
+// the background, the machine stays running and a freeze_failed event is
+// recorded so the failure never vanishes in silence (DECISIONS I-2587).
+func TestAsyncFreezeFailureNotifies(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-freeze-notif", "freeze-notif")
+	e.subscribe(t, "sub-freeze-notif", "solo")
+
+	rA := e.do(t, tok, "POST", "/projects", map[string]any{"name": "fail-box", "class": "large"})
+	idA := rA.body["id"].(string)
+	e.waitOp(t, rA)
+
+	e.h.Fake.SetFreezeRefuse("no_room")
+	defer e.h.Fake.SetFreezeRefuse("")
+
+	f := e.do(t, tok, "POST", "/projects/"+idA+"/freeze", nil)
+	if f.status != http.StatusAccepted {
+		t.Fatalf("POST /freeze: %d %s, want 202", f.status, f.raw)
+	}
+	if op := e.waitOp(t, f); op.State != "error" {
+		t.Fatalf("freeze op state = %s, want error", op.State)
+	}
+	var state string
+	if err := e.h.Pool.QueryRow(ctx, "select state from projects where id = $1", uuid.MustParse(idA)).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "running" {
+		t.Fatalf("project state after failed freeze = %q, want running", state)
+	}
+	var count int
+	if err := e.h.Pool.QueryRow(ctx, "select count(*) from events where project_id = $1 and kind = 'freeze_failed'", uuid.MustParse(idA)).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("freeze_failed events = %d, want 1", count)
 	}
 }

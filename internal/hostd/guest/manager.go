@@ -848,10 +848,11 @@ type Manager struct {
 	// never double-evict; lock order is wakeLock(target) -> evictMu ->
 	// TryLock(wakeLock(other)) -> admitMu (non-blocking TryLock on other
 	// prevents any AB-BA cycle).
-	admitMu  sync.Mutex
-	evictMu  sync.Mutex
-	thawing  map[string]uint64
-	freezing map[string]bool
+	admitMu    sync.Mutex
+	evictMu    sync.Mutex
+	thawing    map[string]uint64
+	freezing   map[string]bool
+	freezeDone chan struct{}
 
 	// forkLocks serialises the work on one fork point: taking it, each
 	// sibling's clone of it, and its removal (clone.go, I-701).

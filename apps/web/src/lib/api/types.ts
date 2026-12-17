@@ -393,6 +393,8 @@ export interface Project {
 	remote_url: string;
 	class: SizeClass;
 	state: GuestState;
+	/** True while an explicit or swap freeze op is in flight (DECISIONS I-2587). */
+	freezing?: boolean;
 	host_id?: string;
 	/** The name the account gave the host it is on, for a host of its own
 	 * only (I-1392); a host repose runs has host_id alone. */
@@ -1235,12 +1237,16 @@ export interface WakeResult {
 	was_resting: boolean;
 	wake_ms: number;
 	swapped_project_ids?: string[];
+	swap_freeze_op_ids?: string[];
 }
 
-/** POST /projects/:id/freeze response (DECISIONS I-2581). */
+/** POST /projects/:id/freeze response (DECISIONS I-2581, I-2587). */
 export interface FreezeResult {
+	op_id?: string;
+	state?: string;
 	frozen: boolean;
 	already_frozen: boolean;
+	already_freezing?: boolean;
 }
 
 /** Optional swap-freeze body accepted by start, wake, and create (DECISIONS I-2581). */

@@ -1023,14 +1023,28 @@ func Kind(cmd *hostdv1.Command) string {
 		return "WakeGuest"
 	case *hostdv1.Command_SetBurst:
 		return "SetBurst"
+	case *hostdv1.Command_SetTriggers:
+		return "SetTriggers"
+	case *hostdv1.Command_RunTrigger:
+		return "RunTrigger"
+	case *hostdv1.Command_WriteTriggerPrompt:
+		return "WriteTriggerPrompt"
 	case *hostdv1.Command_DeleteSnapshot:
 		return "DeleteSnapshot"
 	case *hostdv1.Command_RestartHost:
 		return "RestartHost"
 	case *hostdv1.Command_StartAgent:
 		return "StartAgent"
+	case *hostdv1.Command_UpdateConnectors:
+		return "UpdateConnectors"
 	case *hostdv1.Command_SetUpdateHold:
 		return "SetUpdateHold"
+	case *hostdv1.Command_SetWorkspaceBinary:
+		return "SetWorkspaceBinary"
+	case *hostdv1.Command_PrefetchBase:
+		return "PrefetchBase"
+	case *hostdv1.Command_FreezeGuest:
+		return "FreezeGuest"
 	}
 	return "unknown"
 }

@@ -895,31 +895,47 @@ html:has(.hk) {
 .hk .hk-tabs::-webkit-scrollbar {
 	display: none;
 }
-.hk .hk-tabs > a {
+.hk .hk-tabs > :is(a, button[role='tab']) {
 	display: inline-flex;
 	flex: none;
 	align-items: center;
 	height: 2.375rem;
+	padding: 0;
 	margin-bottom: -1px;
+	border: 0;
 	border-bottom: 1.5px solid transparent;
+	background: transparent;
+	font: inherit;
 	font-size: 0.875rem;
 	color: var(--hk-text-2);
 	text-decoration: none;
 	white-space: nowrap;
+	cursor: pointer;
 	transition:
 		color var(--hk-dur-fast) var(--hk-ease),
 		border-color var(--hk-dur-fast) var(--hk-ease);
 }
-.hk .hk-tabs > a:hover {
+.hk .hk-tabs > :is(a, button[role='tab']):hover {
 	color: var(--hk-text);
 }
-.hk .hk-tabs > a[aria-current='page'] {
+.hk .hk-tabs > a[aria-current='page'],
+.hk .hk-tabs > button[role='tab'][aria-selected='true'] {
 	color: var(--hk-text);
 	font-weight: 500;
 	border-bottom-color: var(--hk-text);
 }
-.hk .hk-tabs > a:focus-visible {
+.hk .hk-tabs > :is(a, button[role='tab']):focus-visible {
 	outline-offset: -2px;
+}
+/* In-section tabs that draw their own hairline (not sitting on PageShell's rule). */
+.hk .hk-tabs--rule {
+	padding-bottom: 0;
+	margin-bottom: 0;
+	box-shadow: inset 0 -1px 0 var(--hk-hairline);
+}
+.hk .hk-tabs--rule > :is(a, button[role='tab']) {
+	height: 2.25rem;
+	margin-bottom: 0;
 }
 /* A row of tabs that scrolls fades cleanly at the edge that hides tabs. */
 .hk .hk-tabs[data-fade-start] {

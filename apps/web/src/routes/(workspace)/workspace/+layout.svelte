@@ -27,10 +27,30 @@
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
 
+	function readSyncDesktopPopout(): { kind: 'browser'; machine: string } | null {
+		if (typeof window === 'undefined') return null;
+		const bridge = (
+			window as {
+				__REPOSE_DESKTOP__?: {
+					info?: { popout?: { kind: 'browser'; machine: string } | null };
+				};
+			}
+		).__REPOSE_DESKTOP__;
+		if (bridge?.info?.popout) return bridge.info.popout;
+		if (bridge) {
+			const params = new URLSearchParams(window.location.search);
+			if (params.get('popout') === 'browser') {
+				const machine = params.get('machine') || '';
+				if (machine) return { kind: 'browser', machine };
+			}
+		}
+		return null;
+	}
+
 	let hostTick = $state(0);
 	const popoutTarget = $derived.by(() => {
 		void hostTick;
-		return workspaceHost.getPopoutTarget();
+		return workspaceHost.getPopoutTarget() ?? readSyncDesktopPopout();
 	});
 	const macTitlebar = $derived.by(() => {
 		void hostTick;
@@ -194,68 +214,96 @@
 	}
 
 	onMount(() => {
-		const initialPopout = workspaceHost.getPopoutTarget();
-		const initialMachine = initialPopout?.machine || page.params.machine || undefined;
-		const initialThread = initialPopout ? undefined : page.url.searchParams.get('thread') || undefined;
-		const initialInspector = initialPopout
-			? undefined
-			: normalizeInspectorMode(page.url.searchParams.get('inspector'));
+		let disposed = false;
+		let teardown = () => {};
 
-		lastWrittenUrl = `${window.location.pathname}${window.location.search}`;
-		routerReady = true;
+		const startWorkspace = () => {
+			if (disposed) return;
+			const initialPopout = workspaceHost.getPopoutTarget();
+			const initialMachine = initialPopout?.machine || page.params.machine || undefined;
+			const initialThread = initialPopout ? undefined : page.url.searchParams.get('thread') || undefined;
+			const initialInspector = initialPopout
+				? undefined
+				: normalizeInspectorMode(page.url.searchParams.get('inspector'));
 
-		const handlePopState = () => {
-			if (!inFlightBack) return;
-			clearBackTimer();
-			inFlightBack = false;
-			const queued = pendingSnapAfterBack;
-			pendingSnapAfterBack = null;
-			if (queued) {
-				queueMicrotask(() => {
-					commitSnapshotToHistory(queued);
-				});
-			}
+			lastWrittenUrl = `${window.location.pathname}${window.location.search}`;
+			routerReady = true;
+
+			const handlePopState = () => {
+				if (!inFlightBack) return;
+				clearBackTimer();
+				inFlightBack = false;
+				const queued = pendingSnapAfterBack;
+				pendingSnapAfterBack = null;
+				if (queued) {
+					queueMicrotask(() => {
+						commitSnapshotToHistory(queued);
+					});
+				}
+			};
+			window.addEventListener('popstate', handlePopState);
+
+			void workspaceStore.init({
+				machine: initialMachine,
+				threadId: initialThread,
+				inspector: initialInspector
+			});
+
+			const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts();
+			const unsubHost = subscribeWorkspaceHost(() => {
+				hostTick += 1;
+			});
+			const unbindHostLifecycle =
+				!initialPopout && workspaceHost.bindLifecycle
+					? workspaceHost.bindLifecycle({
+							startDraftThread: () => workspaceStore.startDraftThread(),
+							toggleRail: () => {
+								workspaceStore.railOpen = !workspaceStore.railOpen;
+							},
+							togglePalette: () => {
+								workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
+							},
+							toggleInspector: (mode) => workspaceStore.toggleInspector(mode),
+							openInspector: (mode) => workspaceStore.openInspector(mode),
+							selectMachine: (slug) => workspaceStore.selectMachine(slug),
+							selectThread: (machine, threadId) => workspaceStore.selectThread(machine, threadId),
+							openMachineAccess: (slug) => workspaceStore.openMachineAccess(slug),
+							openPortPreview: (port, opts) => workspaceStore.openPortPreview(port, opts),
+							getMachines: () => workspaceStore.machines,
+							getActiveMachineSlug: () => workspaceStore.activeMachineSlug,
+							flushState: () => workspaceStore.flushWorkspaceState()
+						})
+					: () => {};
+
+			teardown = () => {
+				clearBackTimer();
+				window.removeEventListener('popstate', handlePopState);
+				unbindShortcuts();
+				unsubHost();
+				unbindHostLifecycle();
+				workspaceStore.dispose();
+			};
 		};
-		window.addEventListener('popstate', handlePopState);
 
-		void workspaceStore.init({
-			machine: initialMachine,
-			threadId: initialThread,
-			inspector: initialInspector
-		});
-
-		const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts();
-		const unsubHost = subscribeWorkspaceHost(() => {
-			hostTick += 1;
-		});
-		const unbindHostLifecycle =
-			!initialPopout && workspaceHost.bindLifecycle
-				? workspaceHost.bindLifecycle({
-						startDraftThread: () => workspaceStore.startDraftThread(),
-						toggleRail: () => {
-							workspaceStore.railOpen = !workspaceStore.railOpen;
-						},
-						togglePalette: () => {
-							workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
-						},
-						toggleInspector: (mode) => workspaceStore.toggleInspector(mode),
-						openInspector: (mode) => workspaceStore.openInspector(mode),
-						selectMachine: (slug) => workspaceStore.selectMachine(slug),
-						selectThread: (machine, threadId) => workspaceStore.selectThread(machine, threadId),
-						openMachineAccess: (slug) => workspaceStore.openMachineAccess(slug),
-						openPortPreview: (port, opts) => workspaceStore.openPortPreview(port, opts),
-						getMachines: () => workspaceStore.machines,
-						getActiveMachineSlug: () => workspaceStore.activeMachineSlug
-					})
-				: () => {};
+		// Keep normal web browsers at 0 KB of desktopBridge code: dynamically import
+		// desktopBridge strictly when Electron's preload injected window.__REPOSE_DESKTOP__,
+		// and await it before workspaceStore.init() so createDesktopHost() registers first.
+		if (
+			typeof window !== 'undefined' &&
+			(window as { __REPOSE_DESKTOP__?: unknown }).__REPOSE_DESKTOP__
+		) {
+			void import('$lib/workspace/desktopBridge').then(() => {
+				if (disposed) return;
+				hostTick += 1;
+				startWorkspace();
+			});
+		} else {
+			startWorkspace();
+		}
 
 		return () => {
-			clearBackTimer();
-			window.removeEventListener('popstate', handlePopState);
-			unbindShortcuts();
-			unsubHost();
-			unbindHostLifecycle();
-			workspaceStore.dispose();
+			disposed = true;
+			teardown();
 		};
 	});
 

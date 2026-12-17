@@ -37,17 +37,32 @@ func LockPlanMemory(ctx context.Context, tx db.Tx, userID uuid.UUID) error {
 // sells no fleet memory and an account with no live plan pass, as their
 // machines hold no plan memory to run out of.
 func (g *Gate) Thaw(ctx context.Context, projectID uuid.UUID) error {
+	return g.ThawWith(ctx, projectID, nil)
+}
+
+// ThawWith is Thaw plus an optional callback run inside the LockPlanMemory
+// transaction once the gate admits the wake (DECISIONS I-2587). Used by
+// ops.Engine.Wake to enqueue KindWake atomically under LockPlanMemory so a
+// waking machine with an in-flight KindFreeze op immediately counts toward
+// plan memory again with zero race window.
+func (g *Gate) ThawWith(ctx context.Context, projectID uuid.UUID, onAdmit func(tx db.Tx) error) error {
 	if g == nil || g.pool == nil {
 		return nil
 	}
-	var frozen bool
+	var frozen, freezing bool
 	var userID uuid.UUID
-	err := g.pool.QueryRow(ctx, "select user_id, "+FrozenSQL+" from projects p where id = $1", projectID).Scan(&userID, &frozen)
-	if db.IsNoRows(err) || (err == nil && !frozen) {
+	err := g.pool.QueryRow(ctx, "select user_id, "+FrozenSQL+", "+FreezingSQL+" from projects p where id = $1", projectID).Scan(&userID, &frozen, &freezing)
+	if db.IsNoRows(err) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if !frozen && !freezing {
+		if onAdmit == nil {
+			return nil
+		}
+		return db.InTx(ctx, g.pool, onAdmit)
 	}
 	tx, err := g.pool.Begin(ctx)
 	if err != nil {
@@ -60,26 +75,32 @@ func (g *Gate) Thaw(ctx context.Context, projectID uuid.UUID) error {
 	// Read again under the lock: another thaw of this machine may have
 	// claimed it meanwhile, and it then counts already.
 	var class string
-	if err := tx.QueryRow(ctx, "select class, "+FrozenSQL+" from projects p where id = $1", projectID).Scan(&class, &frozen); err != nil {
+	if err := tx.QueryRow(ctx, "select class, "+FrozenSQL+", "+FreezingSQL+" from projects p where id = $1", projectID).Scan(&class, &frozen, &freezing); err != nil {
 		return err
 	}
-	if !frozen {
-		return nil
+	if frozen || freezing {
+		u, err := store.GetUser(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		r, err := g.thawRefusal(ctx, tx, u, projectID, class)
+		if err != nil {
+			return err
+		}
+		if r != nil {
+			g.refused(u, r)
+			return r
+		}
+		if frozen {
+			if _, err := tx.Exec(ctx, "update projects set resting_tier = null, resting_tier_at = now() where id = $1", projectID); err != nil {
+				return err
+			}
+		}
 	}
-	u, err := store.GetUser(ctx, tx, userID)
-	if err != nil {
-		return err
-	}
-	r, err := g.thawRefusal(ctx, tx, u, projectID, class)
-	if err != nil {
-		return err
-	}
-	if r != nil {
-		g.refused(u, r)
-		return r
-	}
-	if _, err := tx.Exec(ctx, "update projects set resting_tier = null, resting_tier_at = now() where id = $1", projectID); err != nil {
-		return err
+	if onAdmit != nil {
+		if err := onAdmit(tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

@@ -1,0 +1,44 @@
+# Maintainer: Heracraft <dev@repose.run>
+# AUR binary package template consuming the signed Heracraft/repose-desktop GitHub Release tarball.
+pkgname=repose-desktop-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Repose desktop app (pre-built Electron shell + repose-desktopd sidecar)"
+arch=('x86_64')
+url="https://repose.run"
+license=('Apache-2.0')
+provides=('repose-desktop')
+conflicts=('repose-desktop')
+depends=('gtk3' 'libnotify' 'nss' 'libxss' 'libxtst' 'xdg-utils' 'at-spi2-core' 'openssh')
+options=('!strip')
+source_x86_64=("repose-desktop-${pkgver}-x86_64.tar.gz::https://github.com/Heracraft/repose-desktop/releases/download/desktop-v${pkgver}/repose-desktop-linux-x86_64.tar.gz")
+sha256sums_x86_64=('SKIP')
+
+package() {
+  local src_dir="${srcdir}/repose-desktop"
+
+  install -dm755 "${pkgdir}/opt/repose-desktop"
+  cp -a "${src_dir}/." "${pkgdir}/opt/repose-desktop/"
+
+  if [[ -f "${pkgdir}/opt/repose-desktop/chrome-sandbox" ]]; then
+    chown root:root "${pkgdir}/opt/repose-desktop/chrome-sandbox"
+    chmod 4755 "${pkgdir}/opt/repose-desktop/chrome-sandbox"
+  fi
+
+  printf '{"managedBy":"pacman"}\n' > "${pkgdir}/opt/repose-desktop/install-meta.json"
+  printf '{"managedBy":"pacman"}\n' > "${pkgdir}/opt/repose-desktop/resources/install-meta.json"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /opt/repose-desktop/repose-desktop "${pkgdir}/usr/bin/repose-desktop"
+
+  install -Dm644 "${src_dir}/repose-desktop.desktop" \
+    "${pkgdir}/usr/share/applications/repose-desktop.desktop"
+
+  local icon_root="${src_dir}/resources/app/assets/icons/hicolor"
+  for sz in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "${icon_root}/${sz}x${sz}/apps/repose-desktop.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/repose-desktop.png"
+  done
+  install -Dm644 "${icon_root}/scalable/apps/repose-desktop.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/repose-desktop.svg"
+}

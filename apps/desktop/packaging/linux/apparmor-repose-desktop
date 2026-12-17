@@ -1,0 +1,11 @@
+# AppArmor profile for Repose Desktop on Ubuntu 24.04+.
+# Grants unprivileged user namespaces for the bundled Chromium sandbox.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile repose-desktop /opt/repose-desktop/repose-desktop-bin flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides.
+  include if exists <local/repose-desktop>
+}

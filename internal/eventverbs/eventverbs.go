@@ -67,6 +67,8 @@ var Verbs = map[string]string{
 	// A machine resting paused past the freeze line that repose keeps
 	// paused, once per rest (DECISIONS I-2022). It notifies nobody.
 	"not_frozen": "kept paused",
+	// An async freeze op that failed (DECISIONS I-2587).
+	"freeze_failed": "freeze failed",
 }
 
 // Verb is kind's word, or the kind with its separators as spaces.

@@ -218,6 +218,7 @@ func (m *Manager) freezeRestWith(ctx context.Context, g *state.Guest, sock strin
 	defer func() {
 		m.admitMu.Lock()
 		delete(m.freezing, id)
+		m.notifyFreezeDoneLocked()
 		m.admitMu.Unlock()
 	}()
 	t0 := m.d.Now()
@@ -1012,11 +1013,54 @@ func (m *Manager) isThawing(id string) bool {
 	return ok
 }
 
+// notifyFreezeDoneLocked wakes every waiter blocked in waitForInFlightFreeze.
+// Caller holds m.admitMu.
+func (m *Manager) notifyFreezeDoneLocked() {
+	if m.freezeDone != nil {
+		close(m.freezeDone)
+		m.freezeDone = nil
+	}
+}
+
+// waitForInFlightFreeze waits while at least one guest on this host is in
+// m.freezing until tryFn() returns true, no freezes remain in flight, or ctx
+// (bounded by maxFreezeSnapshot+30s) expires (DECISIONS I-2587). Prevents a
+// same-host async swap from failing spuriously with host_busy or
+// insufficient_capacity when the victim is releasing RAM right beside it.
+func (m *Manager) waitForInFlightFreeze(ctx context.Context, tryFn func() bool) bool {
+	if tryFn() {
+		return true
+	}
+	wctx, cancel := context.WithTimeout(ctx, maxFreezeSnapshot+30*time.Second)
+	defer cancel()
+	for {
+		m.admitMu.Lock()
+		if len(m.freezing) == 0 {
+			m.admitMu.Unlock()
+			return tryFn()
+		}
+		if m.freezeDone == nil {
+			m.freezeDone = make(chan struct{})
+		}
+		ch := m.freezeDone
+		m.admitMu.Unlock()
+		select {
+		case <-ch:
+			if tryFn() {
+				return true
+			}
+		case <-wctx.Done():
+			return tryFn()
+		}
+	}
+}
+
 // admitThaw checks that this host has physical and logical RAM headroom
 // to restore a frozen guest without risking host OOM (DECISIONS I-2582).
-// On a fleet host whose RAM is tight, it auto-freezes eligible paused
-// neighbors (oldest paused first, respecting StayPaused) until the guest
-// fits, or returns ErrThawHostBusy with the save left intact.
+// On a fleet host whose RAM is tight, it first waits for any in-flight
+// freeze on this host to finish releasing RAM (I-2587), then auto-freezes
+// eligible paused neighbors (oldest paused first, respecting StayPaused)
+// until the guest fits, or returns ErrThawHostBusy with the save left intact.
 func (m *Manager) admitThaw(ctx context.Context, g *state.Guest) (func(), error) {
 	if m.cfg.Owned {
 		return func() {}, nil
@@ -1029,7 +1073,7 @@ func (m *Manager) admitThaw(ctx context.Context, g *state.Guest) (func(), error)
 	// two thaws never double-evict more neighbors than necessary.
 	m.evictMu.Lock()
 	defer m.evictMu.Unlock()
-	if m.tryAdmitThaw(g.GuestID, need) {
+	if m.waitForInFlightFreeze(ctx, func() bool { return m.tryAdmitThaw(g.GuestID, need) }) {
 		return func() { m.releaseThaw(g.GuestID) }, nil
 	}
 	m.evictPausedForThaw(ctx, g.GuestID, need)
@@ -1221,18 +1265,28 @@ func (m *Manager) freezeCmd(ctx context.Context, commandID string, c *hostdv1.Fr
 			return refuse(whyParked)
 		}
 	}
-	// Pre-flight freeze capability checks BEFORE pausing an awake guest so
-	// a refusal leaves the running machine untouched.
+	// Pre-flight capability checks BEFORE touching an awake guest so a
+	// refusal leaves the running machine untouched.
+	wasAwake := g.Resting == nil
+	hasBalloon := m.argsHaveBalloon(id)
 	if m.encryptedRests() {
 		if _, ok := m.d.CH.(ch.Parker); !ok || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
 			return refuse(HeldNoKey)
 		}
-		need := m.memoryBytes(ctx, g)
-		if atRate(need, m.fcfg().WriteRate) > maxFreezeSnapshot {
-			return refuse(HeldTooLarge)
-		}
-		if room := m.freezeRoom(ctx, id); room < 0 || need > uint64(room) {
+		// Fast-fail unreadable/empty thin pool immediately, and when no
+		// balloon drain will run check size and room before touching the guest.
+		room := m.freezeRoom(ctx, id)
+		if room <= 0 {
 			return refuse(HeldNoRoom)
+		}
+		if !wasAwake || !hasBalloon || m.cfg.Park.Settle < 0 {
+			need := m.memoryBytes(ctx, g)
+			if atRate(need, m.fcfg().WriteRate) > maxFreezeSnapshot {
+				return refuse(HeldTooLarge)
+			}
+			if need > uint64(room) {
+				return refuse(HeldNoRoom)
+			}
 		}
 	} else {
 		if _, ok := m.d.CH.(ch.Parker); !ok || m.d.RestBySave == nil {
@@ -1244,21 +1298,44 @@ func (m *Manager) freezeCmd(ctx context.Context, commandID string, c *hostdv1.Fr
 	}
 
 	sock := ch.APISocket(m.guestDir(id))
-	wasAwake := g.Resting == nil
 	if wasAwake {
 		sess, serr := m.session(id)
 		if serr != nil {
 			return refuse(whyGuestUnreachable)
 		}
+		var memBefore uint64
+		var haveMemBefore bool
 		script := "sync"
-		if m.argsHaveBalloon(id) {
-			script = "sync; echo 3 > /proc/sys/vm/drop_caches"
+		if hasBalloon {
+			memBefore, haveMemBefore = m.readMemoryCurrent(ctx, g)
+			script = "sync; echo 3 > /proc/sys/vm/drop_caches; [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
 		}
 		dctx, dcancel := context.WithTimeout(ctx, PrepareTimeout)
 		r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
 		dcancel()
 		if err != nil || r.GetExitCode() != 0 {
 			m.log(g).Warn("guest cache write-back failed before explicit freeze", "event", "guest_resting")
+		} else if hasBalloon && m.cfg.Park.Settle >= 0 {
+			// Let virtio-balloon free-page reporting punch dropped caches out
+			// of host memfd before checking snapshot size and pausing
+			// (DECISIONS I-2353, I-2587). Shrinks freeze images and thaws 2-3x
+			// and avoids false too_large refusals on cache-heavy guests.
+			m.settleBalloon(ctx, g, commandID, memBefore, haveMemBefore)
+			if m.Stopping(ctx) {
+				return refuse(whyHostStopping)
+			}
+			if m.commandInFlight(id, commandID) {
+				return refuse(whyCommandInFlight)
+			}
+		}
+		if m.encryptedRests() {
+			need := m.memoryBytes(ctx, g)
+			if atRate(need, m.fcfg().WriteRate) > maxFreezeSnapshot {
+				return refuse(HeldTooLarge)
+			}
+			if room := m.freezeRoom(ctx, id); room < 0 || need > uint64(room) {
+				return refuse(HeldNoRoom)
+			}
 		}
 		// Never arm a local timer wake for an explicit/swap freeze: the guest
 		// must stay frozen until explicitly woken through the API billing gate.

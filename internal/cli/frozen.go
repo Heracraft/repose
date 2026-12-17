@@ -23,9 +23,10 @@ import (
 // The words a user reads for a rest's tiers and a frozen machine's wake:
 // the one place each is spelled (I-1818, "Names are fixed").
 const (
-	pausedWord  = "paused"
-	frozenWord  = "frozen"
-	thawingWord = "Thawing"
+	pausedWord   = "paused"
+	frozenWord   = "frozen"
+	freezingWord = "freezing"
+	thawingWord  = "Thawing"
 )
 
 // resting reports whether the api says the machine rests, in either
@@ -59,6 +60,9 @@ func restWord(p *Project) string {
 // `running frozen` while it rests. The tier is never a state of its own
 // (the ten states are fixed), so `--wait` and `--json` are untouched.
 func stateWithFrozen(p *Project) string {
+	if p != nil && p.State == "running" && p.Freezing && !frozenTier(p) {
+		return p.State + " " + freezingWord
+	}
 	if w := restWord(p); w != "" {
 		return p.State + " " + w
 	}

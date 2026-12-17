@@ -34,7 +34,6 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
-	import Segmented from '$lib/hk/Segmented.svelte';
 	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
 	import FactList from '$lib/components/FactList.svelte';
@@ -109,8 +108,26 @@
 	let tokensLeft = $state<{ message: string; tokens: string[] } | undefined>(undefined);
 
 	let templateOpen = $state(false);
-	let azureTab = $state<'deploy' | 'shell' | 'cli'>('deploy');
+	const AZURE_TABS = [
+		{ value: 'deploy', label: 'Azure Portal' },
+		{ value: 'shell', label: 'Cloud Shell' },
+		{ value: 'cli', label: 'CLI' }
+	] as const;
+	let azureTab = $state<(typeof AZURE_TABS)[number]['value']>('deploy');
 	let azureScope = $state<'subscription' | 'rg'>('subscription');
+
+	function onAzureTabKeydown(e: KeyboardEvent, idx: number) {
+		let next = -1;
+		if (e.key === 'ArrowRight') next = (idx + 1) % AZURE_TABS.length;
+		else if (e.key === 'ArrowLeft') next = (idx - 1 + AZURE_TABS.length) % AZURE_TABS.length;
+		else if (e.key === 'Home') next = 0;
+		else if (e.key === 'End') next = AZURE_TABS.length - 1;
+		if (next === -1) return;
+		e.preventDefault();
+		azureTab = AZURE_TABS[next].value;
+		const list = (e.currentTarget as HTMLElement).parentElement;
+		list?.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
+	}
 	let azureDataPlanes = $state(true);
 	let azureRG = $state('');
 	let azureConfigBlob = $state('');
@@ -864,200 +881,222 @@
 					resourceGroup: azureRG
 				}
 			)}
-			<div class="azure-controls hk-col-form">
-				<Segmented
-					name="azure-setup-mode"
-					label="Azure setup method"
-					options={[
-						{ value: 'deploy', label: 'Deploy to Azure' },
-						{ value: 'shell', label: 'Cloud Shell' },
-						{ value: 'cli', label: 'CLI' }
-					]}
-					bind:value={azureTab}
-				/>
-				<div class="azure-scope-row">
-					<span class="hk-field-label">Scope</span>
-					<Segmented
-						name="azure-setup-scope"
-						label="Azure role scope"
-						size="sm"
-						options={[
-							{ value: 'subscription', label: 'Subscription' },
-							{ value: 'rg', label: 'One resource group' }
-						]}
-						bind:value={azureScope}
-					/>
-				</div>
-				{#if azureTab !== 'deploy'}
-					{#if azureScope === 'rg'}
-						<div>
-							<label class="hk-field-label" for="az-rg">Existing resource group</label>
-							<input
-								id="az-rg"
-								class="hk-input mono"
-								bind:value={azureRG}
-								placeholder="my-resource-group"
-								autocomplete="off"
-								spellcheck="false"
-							/>
-						</div>
-					{/if}
+			<div
+				class="hk-tabs hk-tabs--rule hk-col-form"
+				role="tablist"
+				aria-label="Azure setup method"
+				data-testid="azure-setup-tabs"
+			>
+				{#each AZURE_TABS as t, i (t.value)}
+					<button
+						type="button"
+						role="tab"
+						id={`azure-tab-${t.value}`}
+						aria-selected={azureTab === t.value}
+						aria-controls={`azure-panel-${t.value}`}
+						tabindex={azureTab === t.value ? 0 : -1}
+						onclick={() => (azureTab = t.value)}
+						onkeydown={(e) => onAzureTabKeydown(e, i)}>{t.label}</button
+					>
+				{/each}
+			</div>
+
+			<div
+				id={`azure-panel-${azureTab}`}
+				role="tabpanel"
+				aria-labelledby={`azure-tab-${azureTab}`}
+				class="azure-panel"
+			>
+				<div class="azure-controls hk-col-form">
 					<label class="hk-check">
 						<input
 							type="checkbox"
-							bind:checked={azureDataPlanes}
-							data-testid="azure-data-planes"
+							checked={azureScope === 'rg'}
+							onchange={(e) => (azureScope = e.currentTarget.checked ? 'rg' : 'subscription')}
+							data-testid="azure-scope-rg"
 						/>
-						<span>Include data-plane roles (Storage, ACR, Key Vault, OpenAI, Log Analytics)</span>
+						<span>Limit roles to one resource group</span>
 					</label>
-				{/if}
-			</div>
-
-			{#if azureTab === 'deploy'}
-				<ol class="steps hk-col-form" data-testid="azure-deploy-steps">
-					<li>
-						<span class="azure-action-row">
-							{#if activeDeployUrl}
-								<!-- eslint-disable svelte/no-navigation-without-resolve -- an Azure portal URL -->
-								<a
-									class="hk-btn hk-btn-sm"
-									data-testid="azure-deploy-btn"
-									href={activeDeployUrl}
-									target="_blank"
-									rel="noopener noreferrer">Deploy to Azure</a
-								>
-								<!-- eslint-enable svelte/no-navigation-without-resolve -->
-							{/if}
-							{#if activeTemplate}
-								<a
-									class="hk-btn-secondary hk-btn-sm"
-									data-testid="azure-template-download"
-									download={`repose-${conn.name}-${azureScope}.json`}
-									href={`data:application/json;charset=utf-8,${encodeURIComponent(activeTemplate)}`}
-									>Download JSON</a
-								>
-							{/if}
-						</span>
-					</li>
-					<li>
-						<span>
-							In Azure Portal, pick your {azureScope === 'rg'
-								? 'subscription and resource group'
-								: 'subscription and region'}, review the data-plane checkboxes, and create the
-							deployment.
-						</span>
-					</li>
-					<li>
-						<span>
-							Open the deployment’s <span class="step-em">Outputs</span> tab and copy
-							<code>reposeConfig</code>.
-						</span>
-					</li>
-					<li>
-						<form
-							autocomplete="off"
-							class="arns"
-							onsubmit={saveAzureConfig}
-							data-testid="azure-config-form"
-						>
-							<label class="hk-field-label" for="azure-config-blob">Paste reposeConfig</label>
-							<input
-								id="azure-config-blob"
-								class="hk-input mono"
-								bind:value={azureConfigBlob}
-								placeholder={'{"tenant_id":"...","viewer_client_id":"...","editor_client_id":"..."}'}
-								autocomplete="off"
-								spellcheck="false"
-								data-bwignore
-								data-1p-ignore
-								data-lpignore="true"
-								data-form-type="other"
-							/>
-							<div>
-								<button
-									type="submit"
-									class="hk-btn-secondary hk-btn-sm"
-									aria-disabled={azureSaving ? 'true' : undefined}
-									>{azureSaving ? 'Checking…' : 'Save and check'}</button
-								>
+					{#if azureTab !== 'deploy'}
+						{#if azureScope === 'rg'}
+							<div class="azure-rg-field">
+								<label class="hk-field-label" for="az-rg">Existing resource group</label>
+								<input
+									id="az-rg"
+									class="hk-input mono"
+									bind:value={azureRG}
+									placeholder="my-resource-group"
+									autocomplete="off"
+									spellcheck="false"
+								/>
 							</div>
-							{#if azureError}<p class="hk-field-error" role="alert">{azureError}</p>{/if}
-							{#if azureSaved && conn.status !== 'broken'}<p
-									class="ok"
-									role="status"
-									data-testid="azure-saved-ok"
-								>
-									Azure accepted the identities.
-								</p>{/if}
-						</form>
-					</li>
-				</ol>
-				{#if activeTemplate}
-					<div class="hk-col-list azure-disc">
-						<Disclosure
-							bind:open={templateOpen}
-							label="Show the ARM template"
-							openLabel="Hide the ARM template"
-						>
-							<CodeBlock
-								code={activeTemplate}
-								lang="text"
-								title={`repose-${conn.name}-${azureScope}.json`}
-								copyLabel="Copy the template"
-								maxHeight="24rem"
+						{/if}
+						<label class="hk-check">
+							<input
+								type="checkbox"
+								bind:checked={azureDataPlanes}
+								data-testid="azure-data-planes"
 							/>
-						</Disclosure>
+							<span>Include data-plane roles (Storage, ACR, Key Vault, OpenAI, Log Analytics)</span>
+						</label>
+					{/if}
+				</div>
+
+				{#if azureTab === 'deploy'}
+					<ol class="steps hk-col-form" data-testid="azure-deploy-steps">
+						<li>
+							<div class="step-body">
+								<p class="step-lead">
+									Open the {azureScope === 'rg' ? 'resource-group' : 'subscription'} ARM template in Azure
+									Portal.
+								</p>
+								<div class="azure-action-row">
+									{#if activeDeployUrl}
+										<!-- eslint-disable svelte/no-navigation-without-resolve -- an Azure portal URL -->
+										<a
+											class="hk-btn hk-btn-sm"
+											data-testid="azure-deploy-btn"
+											href={activeDeployUrl}
+											target="_blank"
+											rel="noopener noreferrer"
+											>Deploy to Azure<span class="ext-arrow" aria-hidden="true">↗</span></a
+										>
+										<!-- eslint-enable svelte/no-navigation-without-resolve -->
+									{/if}
+									{#if activeTemplate}
+										<a
+											class="hk-btn-ghost hk-btn-sm"
+											data-testid="azure-template-download"
+											download={`repose-${conn.name}-${azureScope}.json`}
+											href={`data:application/json;charset=utf-8,${encodeURIComponent(activeTemplate)}`}
+											>Download JSON</a
+										>
+									{/if}
+								</div>
+							</div>
+						</li>
+						<li>
+							<span>
+								In Azure Portal, pick your {azureScope === 'rg'
+									? 'subscription and resource group'
+									: 'subscription and region'}, review the data-plane checkboxes, and create the
+								deployment.
+							</span>
+						</li>
+						<li>
+							<span>
+								Open the deployment’s <span class="step-em">Outputs</span> tab and copy
+								<code>reposeConfig</code>.
+							</span>
+						</li>
+						<li>
+							<form
+								autocomplete="off"
+								class="arns"
+								onsubmit={saveAzureConfig}
+								data-testid="azure-config-form"
+							>
+								<label class="step-label" for="azure-config-blob"
+									>Paste <code>reposeConfig</code></label
+								>
+								<input
+									id="azure-config-blob"
+									class="hk-input mono"
+									bind:value={azureConfigBlob}
+									placeholder={'{"tenant_id":"...","viewer_client_id":"...","editor_client_id":"..."}'}
+									autocomplete="off"
+									spellcheck="false"
+									data-bwignore
+									data-1p-ignore
+									data-lpignore="true"
+									data-form-type="other"
+								/>
+								<div>
+									<button
+										type="submit"
+										class="hk-btn-secondary hk-btn-sm"
+										aria-disabled={azureSaving ? 'true' : undefined}
+										>{azureSaving ? 'Checking…' : 'Save and check'}</button
+									>
+								</div>
+								{#if azureError}<p class="hk-field-error" role="alert">{azureError}</p>{/if}
+								{#if azureSaved && conn.status !== 'broken'}<p
+										class="ok"
+										role="status"
+										data-testid="azure-saved-ok"
+									>
+										Azure accepted the identities.
+									</p>{/if}
+							</form>
+						</li>
+					</ol>
+					{#if activeTemplate}
+						<div class="hk-col-list azure-disc">
+							<Disclosure
+								bind:open={templateOpen}
+								label="Show the ARM template"
+								openLabel="Hide the ARM template"
+							>
+								<CodeBlock
+									code={activeTemplate}
+									lang="text"
+									title={`repose-${conn.name}-${azureScope}.json`}
+									copyLabel="Copy the template"
+									maxHeight="24rem"
+								/>
+							</Disclosure>
+						</div>
+					{/if}
+				{:else if azureTab === 'shell'}
+					<ol class="steps hk-col-form" data-testid="azure-shell-steps">
+						<li>
+							<span>
+								Open
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- Azure Cloud Shell URL -->
+								<a
+									class="hk-link"
+									href={st.cloud_shell_url ?? 'https://shell.azure.com/bash'}
+									target="_blank"
+									rel="noopener noreferrer">Azure Cloud Shell</a
+								>, pick <span class="step-em">Bash</span>, and choose
+								<span class="step-em">No storage account required</span>.
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							</span>
+						</li>
+						<li>
+							<span>Paste and run the script below.</span>
+						</li>
+					</ol>
+					<div class="hk-col-list">
+						<CodeBlock
+							code={activeShellScript}
+							lang="text"
+							title="azure-cloud-shell.sh"
+							copyLabel="Copy the script"
+							maxHeight="24rem"
+						/>
+					</div>
+					{#if conn.status === 'broken' && conn.status_reason === 'setup'}
+						<p class="note hk-col-prose azure-wait" role="status" data-testid="azure-shell-wait">
+							{st.callback_url
+								? 'This page updates on its own when the script finishes.'
+								: 'Paste the JSON printed at the end under Azure Portal, or check again.'}
+						</p>
+					{/if}
+				{:else}
+					<p class="note hk-col-prose azure-cli-note">
+						Sign in with <code>az login</code> on your laptop, then run:
+					</p>
+					<div class="hk-col-list" data-testid="azure-cli-block">
+						<CodeBlock
+							code={activeCliCmd}
+							lang="text"
+							title="Local CLI"
+							copyLabel="Copy the command"
+						/>
 					</div>
 				{/if}
-			{:else if azureTab === 'shell'}
-				<ol class="steps hk-col-form" data-testid="azure-shell-steps">
-					<li>
-						<span>
-							Open
-							<!-- eslint-disable svelte/no-navigation-without-resolve -- Azure Cloud Shell URL -->
-							<a
-								class="hk-link"
-								href={st.cloud_shell_url ?? 'https://shell.azure.com/bash'}
-								target="_blank"
-								rel="noopener noreferrer">Azure Cloud Shell</a
-							>, pick <span class="step-em">Bash</span>, and choose
-							<span class="step-em">No storage account required</span>.
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
-						</span>
-					</li>
-					<li>
-						<span>Paste and run the script below.</span>
-					</li>
-				</ol>
-				<div class="hk-col-list">
-					<CodeBlock
-						code={activeShellScript}
-						lang="text"
-						title="azure-cloud-shell.sh"
-						copyLabel="Copy the script"
-						maxHeight="24rem"
-					/>
-				</div>
-				{#if conn.status === 'broken' && conn.status_reason === 'setup'}
-					<p class="note hk-col-prose azure-wait" role="status" data-testid="azure-shell-wait">
-						{st.callback_url
-							? 'This page updates on its own when the script finishes.'
-							: 'Paste the JSON printed at the end under Deploy to Azure, or check again.'}
-					</p>
-				{/if}
-			{:else}
-				<p class="note hk-col-prose azure-cli-note">
-					Sign in with <code>az login</code> on your laptop, then run:
-				</p>
-				<div class="hk-col-list" data-testid="azure-cli-block">
-					<CodeBlock
-						code={activeCliCmd}
-						lang="text"
-						title="Local CLI"
-						copyLabel="Copy the command"
-					/>
-				</div>
-			{/if}
+			</div>
 
 			<div class="hk-col-list azure-disc">
 				<Disclosure
@@ -1168,15 +1207,18 @@
 			{#if st.template}
 				<ol class="steps hk-col-form" data-testid="aws-steps">
 					<li>
-						<span>
-							<a
-								class="hk-btn-secondary hk-btn-sm"
-								data-testid="template-download"
-								download={`repose-${conn.name}.yaml`}
-								href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(st.template)}`}
-								>Download the template</a
-							>
-						</span>
+						<div class="step-body">
+							<p class="step-lead">Download the CloudFormation template.</p>
+							<div class="azure-action-row">
+								<a
+									class="hk-btn-secondary hk-btn-sm"
+									data-testid="template-download"
+									download={`repose-${conn.name}.yaml`}
+									href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(st.template)}`}
+									>Download the template</a
+								>
+							</div>
+						</div>
 					</li>
 					<li>
 						<span>
@@ -2157,11 +2199,11 @@
 		gap: var(--hk-s2);
 	}
 
-	/* Setup in the provider: numbered steps at the form width. */
+	/* Setup in the provider: numbered steps with a quiet vertical rail at form width. */
 	.steps {
 		counter-reset: step;
 		display: grid;
-		gap: var(--hk-s3);
+		gap: 0;
 		margin: var(--hk-s5) 0 var(--hk-s4);
 		padding: 0;
 		list-style: none;
@@ -2170,10 +2212,24 @@
 	}
 	.steps li {
 		counter-increment: step;
+		position: relative;
 		display: grid;
-		grid-template-columns: 1.5rem 1fr;
-		gap: var(--hk-s2);
+		grid-template-columns: 1.375rem minmax(0, 1fr);
+		column-gap: var(--hk-s3);
+		padding-bottom: var(--hk-s5);
 		overflow-wrap: anywhere;
+	}
+	.steps li:last-child {
+		padding-bottom: 0;
+	}
+	.steps li:not(:last-child)::after {
+		content: '';
+		position: absolute;
+		left: calc(1.375rem / 2 - 0.5px);
+		top: 1.625rem;
+		bottom: 0.25rem;
+		width: 1px;
+		background: var(--hk-hairline);
 	}
 	.steps li::before {
 		content: counter(step);
@@ -2182,14 +2238,35 @@
 		width: 1.375rem;
 		height: 1.375rem;
 		border: 1px solid var(--hk-border);
-		border-radius: var(--hk-radius-xs);
+		border-radius: 9999px;
+		background: var(--hk-bg);
 		font-family: var(--hk-font-mono);
 		font-size: 0.75rem;
-		color: var(--hk-text-3);
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		color: var(--hk-text-2);
+	}
+	.step-body {
+		display: grid;
+		gap: var(--hk-s3);
+	}
+	.step-lead,
+	.step-label {
+		display: block;
+		margin: 0;
+		font-size: 0.875rem;
+		font-weight: 400;
+		line-height: 1.375rem;
+		color: var(--hk-text);
+	}
+	.ext-arrow {
+		margin-left: -0.25rem;
+		font-size: 0.75rem;
+		opacity: 0.7;
 	}
 	.arns {
 		display: grid;
-		gap: 0.375rem;
+		gap: var(--hk-s2);
 	}
 	.arns .hk-input {
 		width: 100%;
@@ -2225,16 +2302,16 @@
 		font-weight: 500;
 		color: var(--hk-text);
 	}
+	.azure-panel {
+		padding-top: var(--hk-s4);
+	}
 	.azure-controls {
 		display: grid;
-		gap: var(--hk-s3);
-		margin-bottom: var(--hk-s4);
+		gap: var(--hk-s2);
+		margin-bottom: var(--hk-s5);
 	}
-	.azure-scope-row {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--hk-s2) var(--hk-s3);
+	.azure-rg-field {
+		padding-block: var(--hk-s1);
 	}
 	.azure-action-row {
 		display: flex;
@@ -2243,13 +2320,16 @@
 		gap: var(--hk-s2);
 	}
 	.azure-disc {
-		margin-top: var(--hk-s4);
+		margin-top: var(--hk-s5);
+	}
+	.azure-panel + .azure-disc {
+		margin-top: var(--hk-s2);
 	}
 	.azure-wait {
 		margin-top: var(--hk-s3);
 	}
 	.azure-cli-note {
-		margin-top: var(--hk-s4);
+		margin-top: 0;
 	}
 	.azure-manual-form {
 		margin-top: var(--hk-s4);

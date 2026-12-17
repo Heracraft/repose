@@ -1,0 +1,26 @@
+{
+	"name": "repose-desktop",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Repose desktop app — Electron shell + repose-desktopd sidecar rendering the Svelte 5 Workspace UI",
+	"main": "dist/main/index.js",
+	"scripts": {
+		"build:main": "node scripts/build-electron.mjs",
+		"build:renderer": "REPOSE_DESKTOP_BUILD=1 REPOSE_DESKTOP_OUT_DIR=../desktop/dist/renderer npm --prefix ../web run build && node scripts/optimize-renderer.mjs",
+		"build:daemon": "cd ../.. && CGO_ENABLED=0 go build -tags desktopd -trimpath -ldflags=\"-s -w\" -o apps/desktop/dist/bin/repose-desktopd ./cmd/repose-desktopd",
+		"build": "npm run build:main && npm run build:renderer",
+		"build:all": "npm run build:daemon && npm run build",
+		"start": "electron .",
+		"dev": "npm run build:main && electron .",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"bench": "node scripts/bench.mjs"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"electron": "^35.0.0",
+		"esbuild": "^0.25.0",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.0"
+	}
+}

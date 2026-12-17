@@ -240,7 +240,7 @@ func AzureARMTemplate(issuer, aud, connectorID, connectorName, scope string, def
 				"dependsOn":  []string{fmt.Sprintf("[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')]", idName)},
 				"properties": map[string]any{
 					"roleDefinitionId": fmt.Sprintf("[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '%s')]", r.RoleID),
-					"principalId":      fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).principalId]", idName),
+					"principalId":      fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').principalId]", idName),
 					"principalType":    "ServicePrincipal",
 				},
 			}
@@ -249,8 +249,8 @@ func AzureARMTemplate(issuer, aud, connectorID, connectorName, scope string, def
 			}
 			resources = append(resources, ra)
 		}
-		viewerClientExpr := fmt.Sprintf("reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).clientId", viewerName)
-		editorClientExpr := fmt.Sprintf("reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).clientId", editorName)
+		viewerClientExpr := fmt.Sprintf("reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').clientId", viewerName)
+		editorClientExpr := fmt.Sprintf("reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').clientId", editorName)
 		doc := map[string]any{
 			"$schema":        "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
 			"contentVersion": "1.0.0.0",
@@ -293,12 +293,13 @@ func AzureARMTemplate(issuer, aud, connectorID, connectorName, scope string, def
 		"contentVersion": "1.0.0.0",
 		"resources":      makeIdentityResources("[resourceGroup().location]"),
 		"outputs": map[string]any{
-			"viewerPrincipalId": map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).principalId]", viewerName)},
-			"viewerClientId":    map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).clientId]", viewerName)},
-			"editorPrincipalId": map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).principalId]", editorName)},
-			"editorClientId":    map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s')).clientId]", editorName)},
+			"viewerPrincipalId": map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').principalId]", viewerName)},
+			"viewerClientId":    map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').clientId]", viewerName)},
+			"editorPrincipalId": map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').principalId]", editorName)},
+			"editorClientId":    map[string]any{"type": "string", "value": fmt.Sprintf("[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', '%s'), '2023-01-31').clientId]", editorName)},
 		},
 	}
+	nestedDepID := fmt.Sprintf("extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, parameters('resourceGroupName')), 'Microsoft.Resources/deployments', '%s')", nestedName)
 	resources := []map[string]any{
 		{
 			"type":       "Microsoft.Resources/resourceGroups",
@@ -331,10 +332,10 @@ func AzureARMTemplate(issuer, aud, connectorID, connectorName, scope string, def
 			"type":       "Microsoft.Authorization/roleAssignments",
 			"apiVersion": "2022-04-01",
 			"name":       fmt.Sprintf("[guid(subscription().id, '%s', '%s')]", r.Key, connectorID),
-			"dependsOn":  []string{fmt.Sprintf("[subscriptionResourceId('Microsoft.Resources/deployments', '%s')]", nestedName)},
+			"dependsOn":  []string{"[" + nestedDepID + "]"},
 			"properties": map[string]any{
 				"roleDefinitionId": fmt.Sprintf("[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '%s')]", r.RoleID),
-				"principalId":      fmt.Sprintf("[reference('%s').outputs.%s.value]", nestedName, outField),
+				"principalId":      fmt.Sprintf("[reference(%s, '2024-03-01').outputs.%s.value]", nestedDepID, outField),
 				"principalType":    "ServicePrincipal",
 			},
 		}
@@ -343,8 +344,8 @@ func AzureARMTemplate(issuer, aud, connectorID, connectorName, scope string, def
 		}
 		resources = append(resources, ra)
 	}
-	viewerClientExpr := fmt.Sprintf("reference('%s').outputs.viewerClientId.value", nestedName)
-	editorClientExpr := fmt.Sprintf("reference('%s').outputs.editorClientId.value", nestedName)
+	viewerClientExpr := fmt.Sprintf("reference(%s, '2024-03-01').outputs.viewerClientId.value", nestedDepID)
+	editorClientExpr := fmt.Sprintf("reference(%s, '2024-03-01').outputs.editorClientId.value", nestedDepID)
 	doc := map[string]any{
 		"$schema":        "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
 		"contentVersion": "1.0.0.0",

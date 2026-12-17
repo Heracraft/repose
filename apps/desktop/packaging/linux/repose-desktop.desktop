@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Repose
+Comment=Persistent Linux microVMs for coding agents
+Exec=repose-desktop %u
+Icon=repose-desktop
+Terminal=false
+Categories=Development;IDE;Utility;
+MimeType=x-scheme-handler/repose;
+StartupWMClass=repose-desktop
+Keywords=repose;agents;vm;workspace;ssh;

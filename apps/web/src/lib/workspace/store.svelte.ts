@@ -3162,6 +3162,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return parts.length > 0 ? `?${parts.join('&')}` : '';
 	}
 
+	async flushWorkspaceState(): Promise<void> {
+		this.#flushDraftPersist();
+		workspaceThreadCache.flush();
+		if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
+			await this.#flushWorkspaceStatePush({ keepalive: true });
+		}
+	}
+
 	dispose(): void {
 		this.#mounted = false;
 		this.#flushDraftPersist();
@@ -4831,7 +4839,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					const authoritative =
 						res.queried_machines !== undefined
 							? res.queried_machines.includes(machine)
-							: !workspaceMode.isHosted;
+							: !this.#usesCloudMachineSemantics();
 					if (!authoritative) {
 						this.#dropQueriedMachine(machine);
 						return this.#threads.filter((t) => t.machine === machine);
@@ -6807,7 +6815,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						const authoritative =
 							res.queried_machines !== undefined
 								? res.queried_machines.includes(machine)
-								: !workspaceMode.isHosted;
+								: !usesCloud;
 						if (!authoritative) {
 							this.#dropQueriedMachine(machine);
 							return this.#threads.filter((t) => t.machine === machine);

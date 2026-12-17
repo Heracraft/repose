@@ -84,3 +84,9 @@ __pycache__/
 
 # A `go build ./cmd/fakeapi` in the repo root (2026-11-17).
 /fakeapi
+/repose-desktopd
+
+# Native desktop app (Electron + repose-desktopd)
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/out/

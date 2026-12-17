@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 // `repose fork` was removed (DECISIONS I-1082). For one release the

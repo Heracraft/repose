@@ -445,7 +445,8 @@ body:has(.hk-bottom-bar) [data-sonner-toaster][data-y-position='bottom'] {
 	   current. It is not drawn at all: in the page's colour it cut a gap in
 	   the rule it lies on. */
 	.hk-navlink:not([aria-current='page']),
-	.hk-tabs > a:not([aria-current='page']) {
+	.hk-tabs > a:not([aria-current='page']),
+	.hk-tabs > button[role='tab']:not([aria-selected='true']) {
 		border-bottom-style: none;
 	}
 	/* The kit's state dots: filled states in CanvasText with an edge of the
@@ -493,7 +494,8 @@ body:has(.hk-bottom-bar) [data-sonner-toaster][data-y-position='bottom'] {
 	.hk-tablist [role='tab'][aria-selected='true'] {
 		border-bottom: 3px solid CanvasText;
 	}
-	.hk-tabs > a[aria-current='page'] {
+	.hk-tabs > a[aria-current='page'],
+	.hk-tabs > button[role='tab'][aria-selected='true'] {
 		border-bottom-width: 2px;
 	}
 	.hk-input--search {

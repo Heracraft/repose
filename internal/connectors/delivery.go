@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package connectors
 
 import (

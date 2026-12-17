@@ -10,5 +10,6 @@ apps/web/.env.*
 !apps/web/.env.example
 nix
 infra
+apps/desktop
 test-results
 playwright-report

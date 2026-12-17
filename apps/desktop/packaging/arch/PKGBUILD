@@ -1,0 +1,49 @@
+# Maintainer: Heracraft <dev@repose.run>
+pkgname=repose-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Repose desktop app (bundled Electron shell + repose-desktopd sidecar)"
+arch=('x86_64' 'aarch64')
+url="https://repose.run"
+license=('Apache-2.0')
+depends=('gtk3' 'libnotify' 'nss' 'libxss' 'libxtst' 'xdg-utils' 'at-spi2-core' 'openssh')
+makedepends=('go' 'nodejs' 'npm' 'pnpm')
+options=('!strip')
+source=()
+
+build() {
+  local repo_root
+  repo_root="$(cd "${startdir}/../../.." && pwd)"
+  cd "${repo_root}"
+  REPOSE_DESKTOP_VERSION="${pkgver}" "${repo_root}/apps/desktop/scripts/build-linux.sh"
+}
+
+package() {
+  local repo_root stage_dir
+  repo_root="$(cd "${startdir}/../../.." && pwd)"
+  stage_dir="${repo_root}/apps/desktop/out/linux/repose-desktop"
+
+  install -dm755 "${pkgdir}/opt/repose-desktop"
+  cp -a "${stage_dir}/." "${pkgdir}/opt/repose-desktop/"
+
+  if [[ -f "${pkgdir}/opt/repose-desktop/chrome-sandbox" ]]; then
+    chown root:root "${pkgdir}/opt/repose-desktop/chrome-sandbox"
+    chmod 4755 "${pkgdir}/opt/repose-desktop/chrome-sandbox"
+  fi
+
+  printf '{"managedBy":"pacman"}\n' > "${pkgdir}/opt/repose-desktop/install-meta.json"
+  printf '{"managedBy":"pacman"}\n' > "${pkgdir}/opt/repose-desktop/resources/install-meta.json"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /opt/repose-desktop/repose-desktop "${pkgdir}/usr/bin/repose-desktop"
+
+  install -Dm644 "${repo_root}/apps/desktop/packaging/linux/repose-desktop.desktop" \
+    "${pkgdir}/usr/share/applications/repose-desktop.desktop"
+
+  for sz in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "${repo_root}/apps/desktop/assets/icons/hicolor/${sz}x${sz}/apps/repose-desktop.png" \
+      "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/repose-desktop.png"
+  done
+  install -Dm644 "${repo_root}/apps/desktop/assets/icons/hicolor/scalable/apps/repose-desktop.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/repose-desktop.svg"
+}

@@ -23,6 +23,10 @@ const EventBootFailed = "boot_failed"
 // `repose stop` no longer waits for it (DECISIONS I-710).
 const EventStopFailed = "stop_failed"
 
+// EventFreezeFailed is the platform event a freeze op that failed records:
+// `repose freeze` and swap-freeze run asynchronously (DECISIONS I-2587).
+const EventFreezeFailed = "freeze_failed"
+
 // Warning is what an op that finished with the machine running, but not
 // as asked, carries in result.warning and leaves in last_error: a start
 // whose switch failed or whose new system did not boot (I-590).

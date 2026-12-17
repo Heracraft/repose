@@ -1,3 +1,5 @@
+//go:build !desktopd
+
 package cli
 
 import (
@@ -7,8 +9,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	cn "github.com/heracraft/repose/internal/connectors"
 )
 
 // `repose run --repo OWNER/REPO` (DECISIONS I-1968): the machine for a
@@ -64,7 +64,7 @@ func parseRepoArg(s string) (string, bool) {
 	} else if strings.Count(r, "/") != 1 || strings.Contains(r, ":") {
 		return "", false
 	}
-	if !cn.ValidGitHubRepo(r) {
+	if !validGitHubRepo(r) {
 		return "", false
 	}
 	return r, true

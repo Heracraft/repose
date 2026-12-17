@@ -16,8 +16,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/spf13/cobra"
 )
 
 // The forward of `repose browser` is a small repose process of its own
@@ -96,20 +94,6 @@ func spawnBrowserForward(spec browserForwardSpec) (*exec.Cmd, interface{ String(
 		return nil, nil, err
 	}
 	return cmd, stderr, nil
-}
-
-func newBrowserForwardHelperCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:    browserForwardHelperCmd,
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := runBrowserForwardFromEnv(cmd.Context()); err != nil {
-				return &exitError{code: ExitGeneric, msg: err.Error(), cause: err}
-			}
-			return nil
-		},
-	}
 }
 
 // runBrowserForwardFromEnv is the forward process: its spec from the

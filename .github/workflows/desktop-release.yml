@@ -1,0 +1,353 @@
+# Repose Desktop release pipeline (DECISIONS I-2586).
+#
+# Runs on Heracraft/repose (exported by ops/dev/public-export, DECISIONS I-2054).
+# Cuts immutable Linux (x64 portable .tar.gz, .deb, .rpm, install-desktop.sh)
+# and macOS (arm64 + x64 .dmg and .zip) releases on the release-only
+# Heracraft/repose-desktop repository (keeping source in the monorepo and
+# leaving CLI releases/latest on Heracraft/repose untouched). Stable desktop-v*
+# releases mark --latest on Heracraft/repose-desktop; desktop-nightly-*,
+# desktop-stable, and desktop-nightly stay --latest=false. Signs manifest.json
+# with REPOSE_RELEASE_SIGNING_KEY (verified against the pinned key before
+# upload) and updates the rolling desktop-stable or desktop-nightly channel
+# pointer release.
+#
+# Triggers (on Heracraft/repose):
+#   - Tag push `desktop-v*` (stable channel)
+#   - Tag push `desktop-nightly-*` (nightly channel)
+#   - Manual workflow_dispatch (channel: stable|nightly, optional version override)
+#
+# Every action is pinned by 40-char commit SHA and every tool uses an exact
+# version (DECISIONS I-429). Heracraft/repose's `release` environment holds
+# REPOSE_RELEASE_SIGNING_KEY and DESKTOP_RELEASES_TOKEN (or
+# PUBLIC_RELEASES_TOKEN scoped to Heracraft/repose-desktop), and includes
+# `desktop-v*` and `desktop-nightly-*` tag rules.
+name: desktop-release
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+      - "desktop-nightly-*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel (stable or nightly)"
+        type: choice
+        default: nightly
+        options:
+          - stable
+          - nightly
+      version:
+        description: "Version override (e.g. 0.2.0 or 2026.12.16-nightly.1)"
+        type: string
+        default: ""
+  # Optional daily nightly build. Enable after adding `main` or a nightly tag
+  # schedule rule to the `release` environment:
+  # schedule:
+  #   - cron: "0 5 * * *"
+
+permissions: {}
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.resolve.outputs.channel }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            case "$REF_NAME" in
+              desktop-v*)
+                channel="stable"
+                tag="$REF_NAME"
+                version="${REF_NAME#desktop-v}"
+                ;;
+              desktop-nightly-*)
+                channel="nightly"
+                tag="$REF_NAME"
+                raw="${REF_NAME#desktop-nightly-}"
+                if printf '%s' "$raw" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+                  version="$raw"
+                else
+                  version="$(printf '%s' "$raw" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)\.(.*)$/\1-\2/')"
+                fi
+                ;;
+              *)
+                echo "::error::Unsupported desktop tag: $REF_NAME"
+                exit 1
+                ;;
+            esac
+          else
+            channel="${INPUT_CHANNEL:-nightly}"
+            if [ -n "$INPUT_VERSION" ]; then
+              version="${INPUT_VERSION#v}"
+            elif [ "$channel" = "nightly" ]; then
+              version="$(date -u +%Y.%m.%d)-nightly.${RUN_NUM}"
+            else
+              echo "::error::workflow_dispatch on stable requires an explicit version input"
+              exit 1
+            fi
+            if [ "$channel" = "stable" ]; then
+              tag="desktop-v${version}"
+            else
+              tag="desktop-nightly-${version}"
+            fi
+          fi
+          printf 'channel=%s\nversion=%s\ntag=%s\n' "$channel" "$version" "$tag" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: [meta]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      REPOSE_DESKTOP_VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: install pinned nfpm
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: install web and desktop dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          npm --prefix apps/desktop ci
+      - name: build Linux portable tarball, deb, and rpm
+        run: |
+          ./apps/desktop/scripts/build-linux-packages.sh
+          mkdir -p dist-linux
+          cp apps/desktop/out/linux/repose-desktop-linux-x86_64.tar.gz dist-linux/
+          cp apps/desktop/out/linux/repose-desktop_*.deb dist-linux/
+          cp apps/desktop/out/linux/repose-desktop-*.rpm dist-linux/
+          cp apps/desktop/scripts/install-desktop.sh dist-linux/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux-x64
+          path: dist-linux/
+
+  build-macos:
+    needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      REPOSE_DESKTOP_VERSION: ${{ needs.meta.outputs.version }}
+      REPOSE_DESKTOP_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - name: install web and desktop dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          npm --prefix apps/desktop ci
+      - name: import Apple signing certificate if configured
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERT_P12_BASE64:-}" ]; then
+            keychain="$RUNNER_TEMP/repose-signing.keychain-db"
+            cert="$RUNNER_TEMP/apple-cert.p12"
+            kc_pass="$(openssl rand -hex 16)"
+            printf '%s' "$APPLE_CERT_P12_BASE64" | base64 -d > "$cert"
+            security create-keychain -p "$kc_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$kc_pass" "$keychain"
+            security import "$cert" -P "${APPLE_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple: -k "$kc_pass" "$keychain"
+            security list-keychains -d user -s "$keychain"
+            rm -f "$cert"
+          fi
+          if [ -n "${APPLE_NOTARY_KEY_BASE64:-}" ]; then
+            notary_key="$RUNNER_TEMP/notary-auth-key.p8"
+            (umask 077 && printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 -d > "$notary_key")
+            echo "APPLE_NOTARY_KEY_PATH=$notary_key" >> "$GITHUB_ENV"
+          fi
+      - name: build macOS dmg and zip
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          ./apps/desktop/scripts/build-macos.sh
+          mkdir -p dist-macos
+          cp "apps/desktop/out/macos/Repose-${REPOSE_DESKTOP_VERSION}-macos-${REPOSE_DESKTOP_ARCH}.dmg" dist-macos/
+          cp "apps/desktop/out/macos/Repose-${REPOSE_DESKTOP_VERSION}-macos-${REPOSE_DESKTOP_ARCH}.zip" dist-macos/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos-${{ matrix.arch }}
+          path: dist-macos/
+
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/desktop-v') ||
+      startsWith(github.ref, 'refs/tags/desktop-nightly-')
+    needs: [meta, build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.DESKTOP_RELEASES_TOKEN || secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+      RELEASE_REPO: Heracraft/repose-desktop
+      CHANNEL: ${{ needs.meta.outputs.channel }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      TAG: ${{ needs.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-linux-x64
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-macos-arm64
+          path: dist/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-macos-x64
+          path: dist/
+      - name: sign manifest and publish immutable and channel releases
+        env:
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; nothing is published"
+            exit 1
+          fi
+
+          # Compute monotonic sequence number from current channel pointer release.
+          prev_seq=0
+          pointer_tag="desktop-${CHANNEL}"
+          if curl -fsSL "https://github.com/${RELEASE_REPO}/releases/download/${pointer_tag}/manifest.json" \
+              -o "$RUNNER_TEMP/prev-manifest.json" 2>/dev/null; then
+            prev_seq="$(jq -r '.seq // 0' "$RUNNER_TEMP/prev-manifest.json" 2>/dev/null || echo 0)"
+          fi
+          next_seq=$((prev_seq + 1))
+
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          pub="$RUNNER_TEMP/release.pub.pem"
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          sed -n '/-----BEGIN PUBLIC KEY-----/,/-----END PUBLIC KEY-----/p' \
+            apps/desktop/src/main/ota/releaseKey.ts \
+            | sed 's/.*`//; s/`.*//' > "$pub"
+
+          base_url="https://github.com/${RELEASE_REPO}/releases/download/${TAG}"
+          notes_url="https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
+
+          node apps/desktop/scripts/sign-manifest.mjs \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --seq "$next_seq" \
+            --notes-url "$notes_url" \
+            --base-url "$base_url" \
+            --asset "linux-x64=dist/repose-desktop-linux-x86_64.tar.gz" \
+            --asset "darwin-arm64=dist/Repose-${VERSION}-macos-arm64.zip" \
+            --asset "darwin-x64=dist/Repose-${VERSION}-macos-x64.zip" \
+            --key "$key" \
+            --pubkey "$pub" \
+            --out-dir dist
+          rm -f "$key"
+
+          (cd dist && sha256sum \
+            repose-desktop-linux-x86_64.tar.gz \
+            repose-desktop_*.deb \
+            repose-desktop-*.rpm \
+            "Repose-${VERSION}-macos-arm64.dmg" \
+            "Repose-${VERSION}-macos-arm64.zip" \
+            "Repose-${VERSION}-macos-x64.dmg" \
+            "Repose-${VERSION}-macos-x64.zip" \
+            install-desktop.sh > SHA256SUMS)
+
+          release_flags=()
+          pointer_flags=(--latest=false)
+          if [ "$CHANNEL" = "nightly" ]; then
+            release_flags+=(--prerelease --latest=false)
+            pointer_flags+=(--prerelease)
+          else
+            release_flags+=(--latest)
+          fi
+
+          # Publish immutable versioned release on Heracraft/repose-desktop.
+          # Stable tags mark --latest for visitors browsing the release repo;
+          # nightly tags stay --prerelease --latest=false.
+          gh release create "$TAG" --repo "$RELEASE_REPO" --target main \
+            "${release_flags[@]}" \
+            --title "Repose Desktop ${VERSION} (${CHANNEL})" \
+            --notes "Repose Desktop ${VERSION} (${CHANNEL} channel) packages and ECDSA P-256 signed OTA manifest." \
+            dist/repose-desktop-linux-x86_64.tar.gz \
+            dist/repose-desktop_*.deb \
+            dist/repose-desktop-*.rpm \
+            dist/install-desktop.sh \
+            "dist/Repose-${VERSION}-macos-arm64.dmg" \
+            "dist/Repose-${VERSION}-macos-arm64.zip" \
+            "dist/Repose-${VERSION}-macos-x64.dmg" \
+            "dist/Repose-${VERSION}-macos-x64.zip" \
+            dist/SHA256SUMS \
+            dist/manifest.json \
+            dist/manifest.json.sig
+
+          # Atomically update rolling channel pointer release (always --latest=false).
+          if ! gh release view "$pointer_tag" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            gh release create "$pointer_tag" --repo "$RELEASE_REPO" --target main \
+              "${pointer_flags[@]}" \
+              --title "Repose Desktop (${CHANNEL} channel)" \
+              --notes "Rolling OTA manifest pointer for Repose Desktop ${CHANNEL} channel. Latest: ${TAG}."
+          fi
+          gh release upload "$pointer_tag" --repo "$RELEASE_REPO" --clobber \
+            dist/manifest.json dist/manifest.json.sig dist/install-desktop.sh
+          gh release edit "$pointer_tag" --repo "$RELEASE_REPO" --latest=false \
+            --notes "Rolling OTA manifest pointer for Repose Desktop ${CHANNEL} channel. Latest: ${TAG} (seq ${next_seq})."
+
+          # Verify anonymous access to the rolling channel manifest and signature.
+          pointer_base="https://github.com/${RELEASE_REPO}/releases/download/${pointer_tag}"
+          for f in manifest.json manifest.json.sig install-desktop.sh; do
+            curl -fsSL -o "$RUNNER_TEMP/check-$f" "${pointer_base}/${f}"
+            cmp "$RUNNER_TEMP/check-$f" "dist/${f}"
+          done

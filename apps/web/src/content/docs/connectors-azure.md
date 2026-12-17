@@ -23,8 +23,8 @@ Nothing secret is stored. Each scope uses a User-Assigned Managed Identity (or a
    ```
    :::
 
-2. On the connector's page, pick a setup method (and choose **Subscription** or **One resource group** scope):
-   - **Deploy to Azure:** Open the 1-click Azure Portal link, pick your subscription and region, choose which data-plane roles to include (all five are on by default), deploy, copy `reposeConfig` from the **Outputs** tab, and paste it back into the page.
+2. On the connector's page, pick a setup method (and tick **Limit roles to one resource group** if you do not want subscription-level roles):
+   - **Azure Portal:** Open the 1-click **Deploy to Azure** link, pick your subscription and region, choose which data-plane roles to include (all five are on by default), deploy, copy `reposeConfig` from the **Outputs** tab, and paste it back into the page.
    - **Cloud Shell:** Open [Azure Cloud Shell](https://shell.azure.com/bash) (Bash, no storage account required), paste the script shown, and wait for the page to flip to ready.
    - **CLI:** Run `repose connectors setup azure` on your laptop after `az login` (or pass `--setup` to `repose connectors add azure`). Pass `--resource-group RG` to scope RBAC to one existing resource group, or `--no-data-planes` for ARM `Reader` and `Contributor` only.
 

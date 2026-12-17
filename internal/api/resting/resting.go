@@ -692,13 +692,42 @@ func (s *Service) wake(ctx context.Context, projectID uuid.UUID, reason string) 
 	if !pauses && since == nil {
 		return &hostdv1.WakeResult{}, nil
 	}
-	var wasFrozen bool
+	var wasFrozen, freezing bool
 	if since != nil {
 		_ = s.pool.QueryRow(ctx, `select resting_tier = 'frozen' and resting_tier_at >= resting_since from projects where id = $1`, projectID).Scan(&wasFrozen)
 	}
-	if since != nil && s.Thaw != nil {
+	_ = s.pool.QueryRow(ctx, `select exists (select 1 from ops where project_id = $1 and kind = 'freeze' and state in ('pending','running'))`, projectID).Scan(&freezing)
+	if (since != nil || freezing) && s.Thaw != nil {
 		if err := s.Thaw(ctx, projectID); err != nil {
 			return nil, err
+		}
+	}
+	// If an async freeze op is still writing this machine's snapshot, wait
+	// for it to settle before sending WakeGuest, then re-run Gate.Thaw under
+	// LockPlanMemory so no concurrent start can double-spend the freed slot
+	// while we waited (DECISIONS I-2587).
+	if freezing {
+		fctx, fcancel := context.WithTimeout(ctx, WakeTimeout)
+		for freezing {
+			select {
+			case <-fctx.Done():
+				fcancel()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, ErrTimeout
+			case <-time.After(200 * time.Millisecond):
+			}
+			if qerr := s.pool.QueryRow(fctx, `select exists (select 1 from ops where project_id = $1 and kind = 'freeze' and state in ('pending','running'))`, projectID).Scan(&freezing); qerr != nil {
+				break
+			}
+		}
+		fcancel()
+		_ = s.pool.QueryRow(ctx, `select resting_since, coalesce(resting_tier = 'frozen' and resting_tier_at >= resting_since, false) from projects where id = $1`, projectID).Scan(&since, &wasFrozen)
+		if (since != nil || wasFrozen) && s.Thaw != nil {
+			if err := s.Thaw(ctx, projectID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	restoreFrozen := func() {

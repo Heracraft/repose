@@ -67,6 +67,7 @@ export const EVENT_FILTERS = {
 		'snapshot_failed',
 		'destroy_failed',
 		'stop_failed',
+		'freeze_failed',
 		'personal_failed',
 		'boot_failed',
 		'abuse_stopped',
