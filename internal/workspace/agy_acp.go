@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -241,38 +243,47 @@ type agyACPProcess struct {
 
 	nextID atomic.Int64
 
-	mu         sync.Mutex
-	closed     bool
-	pending    map[string]chan acpRPCMessage
-	sinks      map[string]*acpTurnSink
-	loaded     map[string]bool              // sessionIDs already created/loaded on this process
-	configOpts map[string][]acpConfigOption // cached config options per loaded sessionID
-	canResume  bool                         // server advertised sessionCapabilities.resume
-	canFork    bool                         // server advertised sessionCapabilities.fork
-	canClose   bool                         // server advertised sessionCapabilities.close
-	deadCh     chan struct{}
-	closeErr   error
+	mu                sync.Mutex
+	closed            bool
+	pending           map[string]chan acpRPCMessage
+	sinks             map[string]*acpTurnSink
+	loaded            map[string]bool              // sessionIDs already created/loaded on this process
+	lastUsed          map[string]time.Time         // last turn activity per loaded sessionID (for LRU eviction)
+	closing           map[string]chan struct{}     // in-flight session/close notifications so resume waits for close
+	configOpts        map[string][]acpConfigOption // cached config options per loaded sessionID
+	processPerSession bool                         // agy --process-per-session isolated worker mode (I-2588)
+	canResume         bool                         // server advertised sessionCapabilities.resume
+	canFork           bool                         // server advertised sessionCapabilities.fork
+	canClose          bool                         // server advertised sessionCapabilities.close
+	deadCh            chan struct{}
+	closeErr          error
 }
 
-// agyACPManager owns shared ACP stdio server process(es) per agent on a
-// ThreadRunner (`agy`, `gemini`, `opencode`). It starts lazily on the first
-// turn, multiplexes concurrent sessions over JSON-RPC 2.0, respawns
-// transparently if the server exits, and reaps processes after idleTimeout
-// with zero active turns (protecting 1 GB microVMs from idle RSS).
+// agyACPManager owns ACP stdio server process(es) per agent on a ThreadRunner
+// (`agy`, `gemini`, `opencode`). It starts lazily on the first turn, isolates
+// per-thread MCP relay identity (`agy --process-per-session`, per-thread
+// `opencode acp`, per-session `gemini --acp`), bounds idle worker memory with
+// LRU eviction, respawns transparently if the server exits, and reaps processes
+// after idleTimeout with zero active turns (protecting 1 GB microVMs).
 type agyACPManager struct {
-	runner      *ThreadRunner
-	agent       AgentKind
-	homeDir     string
-	idleTimeout time.Duration
+	runner              *ThreadRunner
+	agent               AgentKind
+	homeDir             string
+	idleTimeout         time.Duration
+	maxWarmIdleSessions int // overridable in tests; <= 0 uses defaultMaxWarmIdleSessions()
 
-	mu             sync.Mutex
-	closed         bool
-	proc           *agyACPProcess
-	supervisedProc *agyACPProcess // agy only: non-bypass ACP process for Ask first turns
-	activeTurns    int
-	idleTimer      *time.Timer
-	sessLocks      map[string]*sync.Mutex
-	availCmds      []SlashCommandOption
+	mu                  sync.Mutex
+	closed              bool
+	proc                *agyACPProcess
+	supervisedProc      *agyACPProcess            // agy only: non-bypass ACP process for Ask first turns
+	noProcessPerSession bool                      // agy fallback when older binary rejects --process-per-session
+	threadProcs         map[string]*agyACPProcess // opencode only: isolated process per Workspace thread (I-2588)
+	threadLastUsed      map[string]time.Time
+	threadActive        map[string]int
+	activeTurns         int
+	idleTimer           *time.Timer
+	sessLocks           map[string]*sync.Mutex
+	availCmds           []SlashCommandOption
 }
 
 func newAgyACPManager(r *ThreadRunner, homeDir string) *agyACPManager {
@@ -284,12 +295,54 @@ func newAgentACPManager(r *ThreadRunner, agent AgentKind, homeDir string) *agyAC
 		agent = AgentAgy
 	}
 	return &agyACPManager{
-		runner:      r,
-		agent:       agent,
-		homeDir:     homeDir,
-		idleTimeout: defaultAgyACPIdleTimeout,
-		sessLocks:   make(map[string]*sync.Mutex),
+		runner:         r,
+		agent:          agent,
+		homeDir:        homeDir,
+		idleTimeout:    defaultAgyACPIdleTimeout,
+		threadProcs:    make(map[string]*agyACPProcess),
+		threadLastUsed: make(map[string]time.Time),
+		threadActive:   make(map[string]int),
+		sessLocks:      make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *agyACPManager) warmIdleLimit() int {
+	if m != nil && m.maxWarmIdleSessions > 0 {
+		return m.maxWarmIdleSessions
+	}
+	return defaultMaxWarmIdleSessions()
+}
+
+// defaultMaxWarmIdleSessions caps warm idle isolated workers according to VM
+// memory so tiny/small microVMs never stack multiple idle ~450 MB workers while
+// larger machines keep recent threads warm (DECISIONS I-2588).
+func defaultMaxWarmIdleSessions() int {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 2
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			break
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kb <= 0 {
+			break
+		}
+		switch {
+		case kb <= 3*1024*1024:
+			return 1
+		case kb <= 8*1024*1024:
+			return 2
+		default:
+			return 3
+		}
+	}
+	return 2
 }
 
 func (m *agyACPManager) binName() string {
@@ -303,7 +356,7 @@ func (m *agyACPManager) binName() string {
 	}
 }
 
-func (m *agyACPManager) acpArgs(supervised bool) []string {
+func (m *agyACPManager) acpArgs(supervised, processPerSession bool) []string {
 	switch m.agent {
 	case AgentGemini:
 		return []string{"--acp"}
@@ -312,11 +365,29 @@ func (m *agyACPManager) acpArgs(supervised bool) []string {
 	default:
 		// agy YOLO/Plan runs with true --dangerously-skip-permissions;
 		// Ask first runs without the flag so session/request_permission fires.
-		if supervised {
-			return []string{"acp", "--stdio"}
+		// --process-per-session isolates each thread's MCP client manager so
+		// per-thread repose-agents capability tokens never collide or leak
+		// across concurrent sessions (DECISIONS I-2588).
+		args := []string{"acp", "--stdio"}
+		if !supervised {
+			args = append(args, "--dangerously-skip-permissions")
 		}
-		return []string{"acp", "--stdio", "--dangerously-skip-permissions"}
+		if processPerSession {
+			args = append(args, "--process-per-session")
+		}
+		return args
 	}
+}
+
+func isUnsupportedProcessPerSessionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "process-per-session") ||
+		strings.Contains(low, "flag provided but not defined") ||
+		strings.Contains(low, "unknown flag") ||
+		strings.Contains(low, "unrecognized option")
 }
 
 func (m *agyACPManager) AvailableCommands() []SlashCommandOption {
@@ -354,15 +425,23 @@ func (m *agyACPManager) sessionMutex(key string) *sync.Mutex {
 }
 
 // ForgetThread cleans up per-thread lock entries and closes any loaded ACP
-// session so deleted or pruned threads do not leak memory over long runs.
+// session (or per-thread opencode ACP process) so deleted or pruned threads do
+// not leak memory over long runs.
 func (m *agyACPManager) ForgetThread(key, sessionID string) {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	delete(m.sessLocks, key)
+	delete(m.threadLastUsed, key)
+	delete(m.threadActive, key)
+	threadProc := m.threadProcs[key]
+	delete(m.threadProcs, key)
 	procs := []*agyACPProcess{m.proc, m.supervisedProc}
 	m.mu.Unlock()
+	if threadProc != nil {
+		threadProc.shutdown()
+	}
 	if sessionID == "" {
 		return
 	}
@@ -373,6 +452,37 @@ func (m *agyACPManager) ForgetThread(key, sessionID string) {
 	}
 }
 
+func (p *agyACPProcess) touchSession(sessionID string) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.loaded[sessionID] {
+		if p.lastUsed == nil {
+			p.lastUsed = make(map[string]time.Time)
+		}
+		p.lastUsed[sessionID] = time.Now()
+	}
+	p.mu.Unlock()
+}
+
+func (p *agyACPProcess) waitSessionClosed(ctx context.Context, sessionID string) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	ch := p.closing[sessionID]
+	p.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	case <-p.deadCh:
+	case <-ctx.Done():
+	}
+}
+
 func (p *agyACPProcess) evictSession(sessionID string) {
 	if p == nil || sessionID == "" {
 		return
@@ -380,16 +490,147 @@ func (p *agyACPProcess) evictSession(sessionID string) {
 	p.mu.Lock()
 	wasLoaded := p.loaded[sessionID]
 	delete(p.loaded, sessionID)
+	delete(p.lastUsed, sessionID)
 	delete(p.configOpts, sessionID)
 	canClose := p.canClose
 	alive := !p.closed
-	p.mu.Unlock()
+	var doneCh chan struct{}
 	if wasLoaded && canClose && alive {
+		if p.closing == nil {
+			p.closing = make(map[string]chan struct{})
+		}
+		doneCh = make(chan struct{})
+		p.closing[sessionID] = doneCh
+	}
+	p.mu.Unlock()
+	if doneCh != nil {
 		go func() {
+			defer func() {
+				p.mu.Lock()
+				if p.closing[sessionID] == doneCh {
+					delete(p.closing, sessionID)
+				}
+				p.mu.Unlock()
+				close(doneCh)
+			}()
 			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			_ = p.call(cCtx, "session/close", map[string]any{"sessionId": sessionID}, nil)
 		}()
+	}
+}
+
+// evictIdleSessions closes least-recently-used idle sessions on an isolated
+// --process-per-session worker manager so idle worker memory stays bounded
+// (DECISIONS I-2588).
+func (p *agyACPProcess) evictIdleSessions(ctx context.Context, keepMax int, excludeSID string, synchronous bool) {
+	if p == nil || keepMax < 0 {
+		return
+	}
+	type idleEntry struct {
+		sid  string
+		used time.Time
+	}
+	type closingEntry struct {
+		sid string
+		ch  chan struct{}
+	}
+	p.mu.Lock()
+	if p.closed || !p.canClose {
+		p.mu.Unlock()
+		return
+	}
+	var idle []idleEntry
+	for sid := range p.loaded {
+		if sid == excludeSID || p.sinks[sid] != nil {
+			continue
+		}
+		idle = append(idle, idleEntry{sid: sid, used: p.lastUsed[sid]})
+	}
+	if len(idle) <= keepMax {
+		p.mu.Unlock()
+		return
+	}
+	sort.Slice(idle, func(i, j int) bool {
+		if !idle[i].used.Equal(idle[j].used) {
+			return idle[i].used.Before(idle[j].used)
+		}
+		return idle[i].sid < idle[j].sid
+	})
+	toEvict := idle[:len(idle)-keepMax]
+	if p.closing == nil {
+		p.closing = make(map[string]chan struct{})
+	}
+	entries := make([]closingEntry, 0, len(toEvict))
+	for _, e := range toEvict {
+		delete(p.loaded, e.sid)
+		delete(p.lastUsed, e.sid)
+		delete(p.configOpts, e.sid)
+		ch := make(chan struct{})
+		p.closing[e.sid] = ch
+		entries = append(entries, closingEntry{sid: e.sid, ch: ch})
+	}
+	p.mu.Unlock()
+
+	closeAll := func() {
+		for _, ent := range entries {
+			cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = p.call(cCtx, "session/close", map[string]any{"sessionId": ent.sid}, nil)
+			cancel()
+			p.mu.Lock()
+			if p.closing[ent.sid] == ent.ch {
+				delete(p.closing, ent.sid)
+			}
+			p.mu.Unlock()
+			close(ent.ch)
+		}
+	}
+	if synchronous {
+		closeAll()
+	} else {
+		go closeAll()
+	}
+}
+
+func (m *agyACPManager) evictIdleThreadProcs(keepMax int, excludeKey string) {
+	if m == nil || m.agent != AgentOpenCode || keepMax < 0 {
+		return
+	}
+	type idleProc struct {
+		key  string
+		used time.Time
+		proc *agyACPProcess
+	}
+	m.mu.Lock()
+	var idle []idleProc
+	for k, p := range m.threadProcs {
+		if k == excludeKey || m.threadActive[k] > 0 {
+			continue
+		}
+		idle = append(idle, idleProc{key: k, used: m.threadLastUsed[k], proc: p})
+	}
+	if len(idle) <= keepMax {
+		m.mu.Unlock()
+		return
+	}
+	sort.Slice(idle, func(i, j int) bool {
+		if !idle[i].used.Equal(idle[j].used) {
+			return idle[i].used.Before(idle[j].used)
+		}
+		return idle[i].key < idle[j].key
+	})
+	toEvict := idle[:len(idle)-keepMax]
+	procs := make([]*agyACPProcess, 0, len(toEvict))
+	for _, e := range toEvict {
+		delete(m.threadProcs, e.key)
+		delete(m.threadLastUsed, e.key)
+		procs = append(procs, e.proc)
+	}
+	m.mu.Unlock()
+	for _, p := range procs {
+		if p != nil {
+			p.shutdown()
+		}
 	}
 }
 
@@ -404,12 +645,24 @@ func (m *agyACPManager) Close() {
 	m.proc = nil
 	supProc := m.supervisedProc
 	m.supervisedProc = nil
+	threadProcs := make([]*agyACPProcess, 0, len(m.threadProcs))
+	for k, p := range m.threadProcs {
+		if p != nil {
+			threadProcs = append(threadProcs, p)
+		}
+		delete(m.threadProcs, k)
+	}
+	clear(m.threadLastUsed)
+	clear(m.threadActive)
 	m.mu.Unlock()
 	if proc != nil {
 		proc.shutdown()
 	}
 	if supProc != nil {
 		supProc.shutdown()
+	}
+	for _, p := range threadProcs {
+		p.shutdown()
 	}
 }
 
@@ -422,7 +675,7 @@ func (m *agyACPManager) ActiveTurns() int {
 	return m.activeTurns
 }
 
-// PIDs returns the live process IDs of the shared ACP daemon(s) owned by this
+// PIDs returns the live process IDs of the ACP daemon(s) owned by this
 // manager so guestd can deduplicate them from raw windowless agents (I-2340).
 func (m *agyACPManager) PIDs() []int {
 	if m == nil {
@@ -437,6 +690,12 @@ func (m *agyACPManager) PIDs() []int {
 	if m.supervisedProc != nil && m.supervisedProc.isAlive() && m.supervisedProc.pid > 1 {
 		out = append(out, m.supervisedProc.pid)
 	}
+	for _, p := range m.threadProcs {
+		if p != nil && p.isAlive() && p.pid > 1 {
+			out = append(out, p.pid)
+		}
+	}
+	sort.Ints(out)
 	return out
 }
 
@@ -479,7 +738,8 @@ func (m *agyACPManager) endTurn() {
 	if m.activeTurns > 0 {
 		m.activeTurns--
 	}
-	if m.activeTurns == 0 && !m.closed && (m.proc != nil || m.supervisedProc != nil) && m.idleTimeout > 0 {
+	hasLiveProc := m.proc != nil || m.supervisedProc != nil || len(m.threadProcs) > 0
+	if m.activeTurns == 0 && !m.closed && hasLiveProc && m.idleTimeout > 0 {
 		if m.idleTimer != nil {
 			m.idleTimer.Stop()
 		}
@@ -493,7 +753,7 @@ func (m *agyACPManager) endTurn() {
 
 func (m *agyACPManager) reapIfIdle() {
 	m.mu.Lock()
-	if m.activeTurns > 0 || (m.proc == nil && m.supervisedProc == nil) {
+	if m.activeTurns > 0 || (m.proc == nil && m.supervisedProc == nil && len(m.threadProcs) == 0) {
 		m.mu.Unlock()
 		return
 	}
@@ -501,6 +761,14 @@ func (m *agyACPManager) reapIfIdle() {
 	m.proc = nil
 	supProc := m.supervisedProc
 	m.supervisedProc = nil
+	threadProcs := make([]*agyACPProcess, 0, len(m.threadProcs))
+	for k, p := range m.threadProcs {
+		if p != nil {
+			threadProcs = append(threadProcs, p)
+		}
+		delete(m.threadProcs, k)
+	}
+	clear(m.threadLastUsed)
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
@@ -512,9 +780,58 @@ func (m *agyACPManager) reapIfIdle() {
 	if supProc != nil {
 		supProc.shutdown()
 	}
+	for _, p := range threadProcs {
+		p.shutdown()
+	}
 }
 
 func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, supervised bool) (*agyACPProcess, error) {
+	return m.ensureProcessForThread(ctx, "", binPath, supervised)
+}
+
+func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPath string, supervised bool) (*agyACPProcess, error) {
+	// OpenCode ACP overwrites its global "repose-agents" MCP server on every
+	// session/new, so each OpenCode Workspace thread runs in its own isolated
+	// opencode acp process (~84 MB PSS, LRU-bounded) (DECISIONS I-2588).
+	if m.agent == AgentOpenCode && tKey != "" {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if cur := m.threadProcs[tKey]; cur != nil && cur.isAlive() {
+			m.mu.Unlock()
+			return cur, nil
+		}
+		delete(m.threadProcs, tKey)
+		m.mu.Unlock()
+
+		m.evictIdleThreadProcs(max(0, m.warmIdleLimit()-1), tKey)
+		proc, err := startACPProcess(ctx, binPath, m.acpArgs(false, false), m.homeDir)
+		if err != nil {
+			return nil, err
+		}
+
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			proc.shutdown()
+			return nil, context.Canceled
+		}
+		if existing := m.threadProcs[tKey]; existing != nil && existing.isAlive() {
+			m.mu.Unlock()
+			proc.shutdown()
+			return existing, nil
+		}
+		m.threadProcs[tKey] = proc
+		m.threadLastUsed[tKey] = time.Now()
+		m.mu.Unlock()
+		if m.runner != nil {
+			m.runner.syncRelayNow(ctx)
+		}
+		return proc, nil
+	}
+
 	useSupervisedSlot := supervised && m.agent == AgentAgy
 
 	m.mu.Lock()
@@ -537,12 +854,21 @@ func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, super
 	} else {
 		m.proc = nil
 	}
+	wantProcessPerSession := m.agent == AgentAgy && !m.noProcessPerSession
 	m.mu.Unlock()
 
-	proc, err := startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot), m.homeDir)
+	proc, err := startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot, wantProcessPerSession), m.homeDir)
+	if err != nil && wantProcessPerSession && errors.Is(err, errACPUnsupported) && isUnsupportedProcessPerSessionErr(err) {
+		m.mu.Lock()
+		m.noProcessPerSession = true
+		m.mu.Unlock()
+		wantProcessPerSession = false
+		proc, err = startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot, false), m.homeDir)
+	}
 	if err != nil {
 		return nil, err
 	}
+	proc.processPerSession = wantProcessPerSession
 
 	m.mu.Lock()
 	if m.closed {
@@ -569,7 +895,7 @@ func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, super
 	}
 	m.mu.Unlock()
 	if m.runner != nil {
-		m.runner.triggerRelaySync()
+		m.runner.syncRelayNow(ctx)
 	}
 	return proc, nil
 }
@@ -581,6 +907,11 @@ func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
 	}
 	if m.supervisedProc == proc {
 		m.supervisedProc = nil
+	}
+	for k, p := range m.threadProcs {
+		if p == proc {
+			delete(m.threadProcs, k)
+		}
 	}
 	m.mu.Unlock()
 }
@@ -628,6 +959,8 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 		pending:    make(map[string]chan acpRPCMessage),
 		sinks:      make(map[string]*acpTurnSink),
 		loaded:     make(map[string]bool),
+		lastUsed:   make(map[string]time.Time),
+		closing:    make(map[string]chan struct{}),
 		configOpts: make(map[string][]acpConfigOption),
 		deadCh:     make(chan struct{}),
 	}
@@ -1678,12 +2011,28 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 	// Serialize turns targeting the same Workspace thread so a steer/cancel
 	// finishes cleanly before the next turn touches the same ACP sessionId.
-	sessMu := m.sessionMutex(threadKey(machine, threadID))
+	tKey := threadKey(machine, threadID)
+	sessMu := m.sessionMutex(tKey)
 	sessMu.Lock()
 	defer sessMu.Unlock()
 
+	if m.agent == AgentOpenCode {
+		m.mu.Lock()
+		m.threadActive[tKey]++
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			if m.threadActive[tKey] > 0 {
+				m.threadActive[tKey]--
+			}
+			m.threadLastUsed[tKey] = time.Now()
+			m.mu.Unlock()
+			m.evictIdleThreadProcs(m.warmIdleLimit(), "")
+		}()
+	}
+
 	useSupervisedProc := m.agent == AgentAgy && spec.AccessMode == AccessSupervised
-	proc, err := m.ensureProcess(ctx, binPath, useSupervisedProc)
+	proc, err := m.ensureProcessForThread(ctx, tKey, binPath, useSupervisedProc)
 	if err != nil {
 		if errors.Is(err, errACPUnsupported) {
 			return res, errACPUnsupported
@@ -1727,6 +2076,9 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 	// 1. Resume/fork existing session (preferring fast session/resume or native
 	//    session/fork when advertised) or create a fresh session via session/new.
+	if isSafeSessionID(spec.SessionID) {
+		proc.waitSessionClosed(ctx, spec.SessionID)
+	}
 	sessionInvalidFallback := false
 	if isSafeSessionID(spec.SessionID) && !spec.ForkSession {
 		proc.mu.Lock()
@@ -1738,7 +2090,11 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 		if alreadyLoaded {
 			sessionID = spec.SessionID
+			proc.touchSession(sessionID)
 		} else {
+			if proc.processPerSession && proc.canClose {
+				proc.evictIdleSessions(ctx, max(0, m.warmIdleLimit()-1), spec.SessionID, true)
+			}
 			loadOnce := func(p *agyACPProcess) (acpSessionResult, error) {
 				params := map[string]any{
 					"sessionId":  spec.SessionID,
@@ -1771,7 +2127,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			if loadErr != nil && ctx.Err() == nil && !proc.isAlive() {
 				// Process died before or mid-load; respawn once and retry.
 				m.dropProcess(proc)
-				proc, err = m.ensureProcess(ctx, binPath, useSupervisedProc)
+				proc, err = m.ensureProcessForThread(ctx, tKey, binPath, useSupervisedProc)
 				if err != nil {
 					if errors.Is(err, errACPUnsupported) {
 						return res, errACPUnsupported
@@ -1787,6 +2143,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				configOpts = loadRes.ConfigOptions
 				proc.mu.Lock()
 				proc.loaded[sessionID] = true
+				proc.lastUsed[sessionID] = time.Now()
 				if len(configOpts) > 0 {
 					proc.configOpts[sessionID] = configOpts
 				}
@@ -1809,6 +2166,9 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			}
 		}
 	} else if spec.ForkSession {
+		if proc.processPerSession && proc.canClose {
+			proc.evictIdleSessions(ctx, max(0, m.warmIdleLimit()-1), spec.SessionID, true)
+		}
 		if isSafeSessionID(spec.SessionID) && proc.canFork {
 			forkCtx, cancelFork := context.WithTimeout(ctx, agyACPRPCTimeout)
 			var forkRes acpSessionResult
@@ -1823,6 +2183,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				configOpts = forkRes.ConfigOptions
 				proc.mu.Lock()
 				proc.loaded[sessionID] = true
+				proc.lastUsed[sessionID] = time.Now()
 				if len(configOpts) > 0 {
 					proc.configOpts[sessionID] = configOpts
 				}
@@ -1843,6 +2204,9 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 	createdFreshSession := false
 	if sessionID == "" {
+		if proc.processPerSession && proc.canClose {
+			proc.evictIdleSessions(ctx, max(0, m.warmIdleLimit()-1), "", true)
+		}
 		newCtx, cancelNew := context.WithTimeout(ctx, agyACPRPCTimeout)
 		var newRes acpSessionResult
 		newErr := proc.call(newCtx, "session/new", map[string]any{
@@ -1869,6 +2233,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		configOpts = newRes.ConfigOptions
 		proc.mu.Lock()
 		proc.loaded[sessionID] = true
+		proc.lastUsed[sessionID] = time.Now()
 		if len(configOpts) > 0 {
 			proc.configOpts[sessionID] = configOpts
 		}
@@ -1988,7 +2353,13 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		if proc.sinks[sessionID] == sink {
 			delete(proc.sinks, sessionID)
 		}
+		if proc.loaded[sessionID] {
+			proc.lastUsed[sessionID] = time.Now()
+		}
 		proc.mu.Unlock()
+		if proc.processPerSession && proc.canClose {
+			proc.evictIdleSessions(context.Background(), m.warmIdleLimit(), "", false)
+		}
 	}()
 
 	// 4. Send session/prompt; support non-destructive live prompt injection on

@@ -321,6 +321,7 @@ func New(cfg Config) (*Server, error) {
 		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
 		WorkspaceCgroupProcs:    paths.WorkspaceCgroupProcs(),
 		AllowedWorkspaceSockDir: filepath.Dir(paths.WorkspaceSocket()),
+		WorkspaceActivateSocket: paths.WorkspaceSocket(),
 		VerifyWorkspaceCaller:   cfg.VerifyWorkspaceCaller,
 		Emit: func(agent, window, agentID, summary string) {
 			if strings.HasPrefix(agentID, "ws:") {

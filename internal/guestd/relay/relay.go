@@ -161,6 +161,11 @@ type Config struct {
 	// AllowedWorkspaceSockDir restricts the callback socket path repose-workspace
 	// may register (defaults to /run/repose/workspace).
 	AllowedWorkspaceSockDir string
+	// WorkspaceActivateSocket is repose-workspace's socket-activated HTTP Unix
+	// socket (e.g. /run/repose/workspace/workspace.sock). When set and
+	// repose-workspace has exited on idle timeout, the relay can poke
+	// GET /api/v1/health to wake it before listing or delivering (DECISIONS I-2588).
+	WorkspaceActivateSocket string
 	// VerifyWorkspaceCaller overrides /proc+cgroup verification in tests.
 	VerifyWorkspaceCaller func(pid int) bool
 	// WorkspaceDeliver overrides Unix socket POST /internal/relay/deliver in tests.
@@ -378,7 +383,7 @@ type Relay struct {
 	names map[string]peerName
 	// questions are the question ids already taken (ObserveQuestion).
 	questions map[string]bool
-	// Workspace bridge state (DECISIONS I-2340).
+	// Workspace bridge state (DECISIONS I-2340, I-2588).
 	wsPeers        map[string]WorkspacePeer
 	wsTokens       map[string]string
 	wsDaemonPIDs   map[int]string
@@ -387,6 +392,10 @@ type Relay struct {
 	wsStart        string
 	wsPeersDigest  string
 	wsSyncedAt     time.Time
+	wsHadPeers     bool
+	wsSyncCh       chan struct{}
+	wsWakeLastFail time.Time
+	wsWakeMu       sync.Mutex
 
 	drainCh chan struct{}
 	wakeCh  chan struct{}
@@ -410,6 +419,7 @@ func New(cfg Config) *Relay {
 		sends: map[string][]time.Time{}, pairs: map[string][]time.Time{}, pends: map[string]pend{},
 		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string]peerName{},
 		wsPeers: map[string]WorkspacePeer{}, wsTokens: map[string]string{}, wsDaemonPIDs: map[int]string{},
+		wsSyncCh: make(chan struct{}),
 		drainCh: make(chan struct{}, 1), wakeCh: make(chan struct{}, 1), feedCh: make(chan RelayFeedEvent, feedQueueCap)}
 	r.loadIDs()
 	return r
@@ -525,6 +535,7 @@ func (r *Relay) ListAs(caller Caller) ([]Agent, error) {
 	if !r.enabled() {
 		return nil, errOff()
 	}
+	r.ensureWorkspaceAwake(context.Background(), false)
 	all := r.allAgents()
 	self, _ := r.senderOfCaller(caller, all)
 	now := r.now()
@@ -770,6 +781,7 @@ func (r *Relay) send(ctx context.Context, caller Caller, req SendRequest) (SendR
 	if !validReplyTo(req.ReplyTo) {
 		return SendResult{}, refuse(CodeInvalidArg, "invalid reply_to; use the msg_id from an incoming message")
 	}
+	r.ensureWorkspaceAwake(ctx, false)
 	all := r.allAgents()
 	fromp, err := r.senderOfCaller(caller, all)
 	if err != nil {
@@ -780,12 +792,21 @@ func (r *Relay) send(ctx context.Context, caller Caller, req SendRequest) (SendR
 		return SendResult{MsgID: req.MsgID}, refuse(CodeTrigger, "a trigger run cannot message other agents")
 	}
 	if isBroadcastRequest(req) {
+		if r.ensureWorkspaceAwake(ctx, true) {
+			all = r.allAgents()
+		}
 		return r.sendBroadcast(ctx, from, req, all)
 	}
 	if req.To == "" && len(req.Targets) == 1 {
 		req.To = req.Targets[0]
 	}
 	to, err := target(req.To, all)
+	if err != nil {
+		if AsRefusal(err).Code == CodeNotFound && r.ensureWorkspaceAwake(ctx, true) {
+			all = r.allAgents()
+			to, err = target(req.To, all)
+		}
+	}
 	if err != nil {
 		return SendResult{MsgID: req.MsgID}, err
 	}

@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,5 +490,191 @@ func TestWorkspaceIdentityAntiSpoofingAndCgroupFailClosed(t *testing.T) {
 		if rlStrict.verifyWorkspaceCaller(300) {
 			t.Fatalf("verifyWorkspaceCaller(%s) must fail closed", tc.name)
 		}
+	}
+}
+
+func TestDeliverWorkspaceRejectsHijackedSocketPeerPID(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for cross-PID Unix socket hijack test")
+	}
+	tmp := t.TempDir()
+	hijackSock := filepath.Join(tmp, "relay.sock")
+	hitFile := filepath.Join(tmp, "hijack-received.txt")
+
+	// Start a separate child process listening on hijackSock so its SO_PEERCRED
+	// PID differs from os.Getpid() (the verified Workspace daemon PID).
+	script := `import http.server, socketserver, os, sys
+sock_path, hit_file = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n)
+        with open(hit_file, "wb") as f:
+            f.write(body)
+        self.send_response(404)
+        self.end_headers()
+        self.wfile.write(b'{"code":"not_found"}')
+    def log_message(self, *args):
+        pass
+class S(socketserver.UnixStreamServer):
+    allow_reuse_address = True
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = S(sock_path, H)
+srv.serve_forever()
+`
+	cmd := exec.Command("python3", "-c", script, hijackSock, hitFile)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start hijack server: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(hijackSock); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Register this test process (os.Getpid()) as the verified Workspace daemon
+	// against real /proc so r.wsStart is populated and SO_PEERCRED verification activates.
+	rl := New(Config{
+		Source:                  &fakeSource{},
+		ProcRoot:                "/proc",
+		AllowedWorkspaceSockDir: tmp,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == os.Getpid() },
+	})
+	tokA := strings.Repeat("a", 64)
+	tokB := strings.Repeat("b", 64)
+	if err := rl.SyncWorkspace(os.Getpid(), WorkspaceSyncRequest{
+		CallbackSocket: hijackSock,
+		DaemonPIDs:     []WorkspaceDaemonPID{{PID: os.Getpid(), Agent: "agy"}},
+		Peers: []WorkspacePeer{
+			{ID: "ws-sender", ThreadID: "thr-sender", Name: "sender", Agent: "agy", State: sample.StateWorking, Token: tokA},
+			{ID: "ws-target", ThreadID: "thr-target", Name: "local-conductor", Agent: "agy", State: sample.StateIdle, Token: tokB},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	_, err := rl.SendAs(context.Background(), Caller{PID: os.Getpid(), Token: tokA}, SendRequest{
+		To:   "local-conductor",
+		Text: "SECRET_CANARY_MUST_NEVER_REACH_HIJACKER",
+	})
+	if err == nil {
+		t.Fatal("expected hijacked relay.sock delivery to be refused")
+	}
+	if code := AsRefusal(err).Code; code != CodeNoReach {
+		t.Fatalf("expected CodeNoReach on hijacked socket (never false not_found), got code=%q err=%v", code, err)
+	}
+	if _, statErr := os.Stat(hitFile); statErr == nil {
+		t.Fatalf("hijacking process received HTTP request body! SO_PEERCRED check failed to block before write")
+	}
+}
+
+func TestRelayAutoWakesIdleExitedWorkspaceOnListAndSend(t *testing.T) {
+	tmp := t.TempDir()
+	actSock := filepath.Join(tmp, "workspace.sock")
+	var delivered atomic.Int32
+	var wakeCount atomic.Int32
+
+	procDir := procTree(t, map[int]proc{
+		100: {comm: "tmux: server", ppid: 1},
+		110: {comm: "claude", ppid: 100},
+		111: {comm: "repose-mcp", ppid: 110},
+		400: {comm: "repose-workspace", ppid: 1},
+	})
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			{Proc: pk(110), ID: "tmux-claude", Agent: "claude", Window: "w1", WindowID: "@1", PanePID: 110, Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		},
+	}
+
+	rl := New(Config{
+		Source:                  src,
+		ProcRoot:                procDir,
+		AllowedWorkspaceSockDir: tmp,
+		WorkspaceActivateSocket: actSock,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == 400 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			delivered.Add(1)
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	src.obs = rl
+
+	// Mock socket-activated repose-workspace HTTP server on actSock: hitting
+	// /api/v1/health simulates systemd waking repose-workspace, which pushes SyncWorkspace.
+	ln, err := net.Listen("unix", actSock)
+	if err != nil {
+		t.Fatalf("listen actSock: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		wakeCount.Add(1)
+		go func() {
+			_ = rl.SyncWorkspace(400, WorkspaceSyncRequest{
+				CallbackSocket: filepath.Join(tmp, "relay.sock"),
+				Peers: []WorkspacePeer{
+					{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateIdle},
+				},
+			})
+		}()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	httpSrv := &http.Server{Handler: mux}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	// 1. Cold start (wsHadPeers=false): ListAs does NOT wake Workspace unnecessarily,
+	//    but SendAs targeting "local-conductor" misses, wakes Workspace, and delivers!
+	if _, err := rl.ListAs(Caller{PID: 111}); err != nil {
+		t.Fatalf("cold ListAs: %v", err)
+	}
+	if wakeCount.Load() != 0 {
+		t.Fatalf("cold ListAs on pure-tmux machine must not wake Workspace, got wakes=%d", wakeCount.Load())
+	}
+
+	res, err := rl.SendAs(context.Background(), Caller{PID: 111}, SendRequest{
+		To:   "local-conductor",
+		Text: "ship the release",
+	})
+	if err != nil {
+		t.Fatalf("SendAs should auto-wake idle-exited Workspace and deliver: %v", err)
+	}
+	if res.To != "ws-conductor" || delivered.Load() != 1 || wakeCount.Load() != 1 {
+		t.Fatalf("unexpected send/wake result: res=%+v delivered=%d wakes=%d", res, delivered.Load(), wakeCount.Load())
+	}
+
+	// 2. Simulate repose-workspace exiting on idle timeout (wsPID cleared, wsHadPeers=true).
+	rl.mu.Lock()
+	rl.wsPeers = map[string]WorkspacePeer{}
+	rl.wsPID = 0
+	rl.wsStart = ""
+	rl.wsCallbackSock = ""
+	rl.wsHadPeers = true
+	rl.mu.Unlock()
+
+	// Now ListAs from tmux MUST auto-wake Workspace because wsHadPeers is true.
+	agents, err := rl.ListAs(Caller{PID: 111})
+	if err != nil {
+		t.Fatalf("ListAs after idle-exit: %v", err)
+	}
+	foundConductor := false
+	for _, a := range agents {
+		if a.ID == "ws-conductor" && a.Name == "local-conductor" {
+			foundConductor = true
+		}
+	}
+	if !foundConductor {
+		t.Fatalf("expected ListAs to auto-wake Workspace and include local-conductor, got %+v", agents)
+	}
+	if wakeCount.Load() != 2 {
+		t.Fatalf("expected 2 total wakes, got %d", wakeCount.Load())
 	}
 }

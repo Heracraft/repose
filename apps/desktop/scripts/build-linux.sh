@@ -48,14 +48,43 @@ export REPOSE_DESKTOPD_BIN="${HERE}/resources/bin/repose-desktopd"
 export GDK_GL="${GDK_GL:-disable}"
 
 user_ozone=0
+user_gpu_compositing=0
 for arg in "$@"; do
   case "$arg" in
     --ozone-platform|--ozone-platform=*|--ozone-platform-hint|--ozone-platform-hint=*)
       user_ozone=1
-      break
+      ;;
+    --enable-gpu-compositing|--disable-gpu-compositing)
+      user_gpu_compositing=1
       ;;
   esac
 done
+
+is_hybrid_intel_nvidia() {
+  local has_intel_gpu=0
+  local has_nvidia_gpu=0
+  local dev cls ven
+  if [ -d /sys/module/nvidia_drm ]; then
+    has_nvidia_gpu=1
+  fi
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/class" ] && [ -r "$dev/vendor" ] || continue
+    read -r cls < "$dev/class" || continue
+    case "$cls" in
+      0x03*|0X03*)
+        read -r ven < "$dev/vendor" || continue
+        case "$ven" in
+          0x8086|0X8086) has_intel_gpu=1 ;;
+          0x10de|0x10DE|0X10de|0X10DE) has_nvidia_gpu=1 ;;
+        esac
+        ;;
+    esac
+    if [ "$has_intel_gpu" -eq 1 ] && [ "$has_nvidia_gpu" -eq 1 ]; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 extra_flags=()
 if [ "$user_ozone" -eq 0 ]; then
@@ -89,6 +118,9 @@ if [ "$user_ozone" -eq 0 ]; then
     *)
       if [ "$saved_fallback" = "x11" ] && [ -n "${DISPLAY:-}" ]; then
         extra_flags+=(--ozone-platform=x11)
+        if [ "$user_gpu_compositing" -eq 0 ] && is_hybrid_intel_nvidia; then
+          extra_flags+=(--disable-gpu-compositing)
+        fi
       elif [ "$saved_fallback" = "software" ] || [ "$saved_fallback" = "x11" ]; then
         if [ -n "${WAYLAND_DISPLAY:-}" ]; then
           extra_flags+=(--ozone-platform=wayland --disable-gpu)
@@ -96,30 +128,12 @@ if [ "$user_ozone" -eq 0 ]; then
           extra_flags+=(--ozone-platform=x11 --disable-gpu)
         fi
       elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        has_intel_gpu=0
-        has_nvidia_gpu=0
-        if [ -d /sys/module/nvidia_drm ]; then
-          has_nvidia_gpu=1
-        fi
-        for dev in /sys/bus/pci/devices/*; do
-          [ -r "$dev/class" ] && [ -r "$dev/vendor" ] || continue
-          read -r cls < "$dev/class" || continue
-          case "$cls" in
-            0x03*|0X03*)
-              read -r ven < "$dev/vendor" || continue
-              case "$ven" in
-                0x8086|0X8086) has_intel_gpu=1 ;;
-                0x10de|0x10DE|0X10de|0X10DE) has_nvidia_gpu=1 ;;
-              esac
-              ;;
-          esac
-          if [ "$has_intel_gpu" -eq 1 ] && [ "$has_nvidia_gpu" -eq 1 ]; then
-            break
-          fi
-        done
-        if [ "$has_intel_gpu" -eq 1 ] && [ "$has_nvidia_gpu" -eq 1 ]; then
+        if is_hybrid_intel_nvidia; then
           if [ -n "${DISPLAY:-}" ]; then
             extra_flags+=(--ozone-platform=x11)
+            if [ "$user_gpu_compositing" -eq 0 ]; then
+              extra_flags+=(--disable-gpu-compositing)
+            fi
           else
             extra_flags+=(--ozone-platform=wayland --disable-gpu)
           fi

@@ -11,6 +11,7 @@ import {
 	createDesktopHost,
 	desktopAskToPendingApproval,
 	desktopConnectEvents,
+	desktopCreateMachine,
 	desktopDecideApproval,
 	desktopFetchJson,
 	desktopGetAgents,
@@ -25,6 +26,8 @@ import {
 	desktopOpenPortInBrowser,
 	desktopPutWorkspaceState,
 	desktopRefreshTunnels,
+	desktopRestartMachine,
+	desktopRunLifecycle,
 	desktopWorkspaceRequest,
 	isDesktop,
 	isDesktopCloud,
@@ -1275,6 +1278,486 @@ describe('desktopBridge', () => {
 			daemonAddr = '127.0.0.1:60000';
 			restartCb?.({ daemonAddr, mode: 'cloud' });
 			expect(openedUrls).toHaveLength(4);
+		} finally {
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('tracks wsSource CLOSED errors without daemonSource masking status and reconnects with backoff + onReconnect', async () => {
+		vi.useFakeTimers();
+
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.CONNECTING;
+			closed = false;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+			constructor(url: string) {
+				this.url = url;
+				instances.push(this);
+			}
+			addEventListener(type: string, cb: (ev: MessageEvent<string>) => void) {
+				const arr = this.listeners.get(type) ?? [];
+				arr.push(cb);
+				this.listeners.set(type, arr);
+			}
+			emit(type: string, data: string) {
+				for (const cb of this.listeners.get(type) ?? []) {
+					cb({ data } as MessageEvent<string>);
+				}
+			}
+			close() {
+				this.closed = true;
+				this.readyState = FakeEventSource.CLOSED;
+			}
+		}
+
+		const instances: FakeEventSource[] = [];
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				}
+			});
+
+			const statuses: string[] = [];
+			const onReconnect = vi.fn();
+			const stream = desktopConnectEvents(
+				{
+					onEvent: vi.fn(),
+					onStatus: (s) => statuses.push(s),
+					onReconnect
+				},
+				{ machine: 'kanali' }
+			);
+
+			expect(instances).toHaveLength(2);
+			const daemonEs = instances[0];
+			const wsEs1 = instances[1];
+
+			// daemonSource opens first — MUST NOT report 'connected' while wsSource is still connecting.
+			daemonEs.readyState = FakeEventSource.OPEN;
+			daemonEs.onopen?.();
+			expect(statuses).toEqual([]);
+
+			// wsSource fails with HTTP 403/502 (Chromium sets readyState = CLOSED and fires onerror).
+			wsEs1.readyState = FakeEventSource.CLOSED;
+			wsEs1.onerror?.();
+			expect(wsEs1.closed).toBe(true);
+			expect(statuses).toEqual(['reconnecting']);
+
+			// Even if daemonSource re-opens, it MUST NOT mask dead wsSource as 'connected'.
+			daemonEs.onopen?.();
+			expect(statuses).toEqual(['reconnecting']);
+
+			// Backoff timer fires (500ms + <150ms jitter) and opens a fresh wsSource.
+			await vi.advanceTimersByTimeAsync(700);
+			expect(instances).toHaveLength(3);
+			const wsEs2 = instances[2];
+			expect(wsEs2.url).toContain('/desktop/v1/machines/kanali/workspace/api/v1/events/stream');
+
+			// Fail 4 more times to cross the >4 consecutive failures threshold -> 'offline'.
+			for (let i = 0; i < 4; i++) {
+				const cur = instances[instances.length - 1];
+				cur.readyState = FakeEventSource.CLOSED;
+				cur.onerror?.();
+				await vi.advanceTimersByTimeAsync(16_000);
+			}
+			expect(statuses).toEqual(['reconnecting', 'offline']);
+
+			// Next wsSource succeeds -> reports 'connected' AND triggers onReconnect() to reconcile missed events!
+			const wsEsRecovered = instances[instances.length - 1];
+			wsEsRecovered.readyState = FakeEventSource.OPEN;
+			wsEsRecovered.onopen?.();
+			expect(statuses).toEqual(['reconnecting', 'offline', 'connected']);
+			expect(onReconnect).toHaveBeenCalledTimes(1);
+
+			// Teardown clears any pending timers and closes sources cleanly.
+			wsEsRecovered.readyState = FakeEventSource.CLOSED;
+			wsEsRecovered.onerror?.();
+			const countBeforeClose = instances.length;
+			stream.close();
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(instances).toHaveLength(countBeforeClose);
+		} finally {
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('surfaces wsSource transient CONNECTING drops and calls onReconnect when native EventSource recovers', () => {
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.CONNECTING;
+			closed = false;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			constructor(url: string) {
+				this.url = url;
+				instances.push(this);
+			}
+			addEventListener() {}
+			close() {
+				this.closed = true;
+				this.readyState = FakeEventSource.CLOSED;
+			}
+		}
+
+		const instances: FakeEventSource[] = [];
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				}
+			});
+
+			const statuses: string[] = [];
+			const onReconnect = vi.fn();
+			const stream = desktopConnectEvents(
+				{
+					onEvent: vi.fn(),
+					onStatus: (s) => statuses.push(s),
+					onReconnect
+				},
+				{ machine: 'kanali' }
+			);
+
+			const wsEs = instances[1];
+			// Clean initial open: status -> 'connected', no spurious onReconnect.
+			wsEs.readyState = FakeEventSource.OPEN;
+			wsEs.onopen?.();
+			expect(statuses).toEqual(['connected']);
+			expect(onReconnect).not.toHaveBeenCalled();
+
+			// Transient drop (readyState = CONNECTING): keep wsEs open so Last-Event-ID is preserved,
+			// but report 'reconnecting' immediately so fallback polling can run.
+			wsEs.readyState = FakeEventSource.CONNECTING;
+			wsEs.onerror?.();
+			expect(wsEs.closed).toBe(false);
+			expect(statuses).toEqual(['connected', 'reconnecting']);
+
+			// Native EventSource reconnects -> 'connected' + onReconnect().
+			wsEs.readyState = FakeEventSource.OPEN;
+			wsEs.onopen?.();
+			expect(statuses).toEqual(['connected', 'reconnecting', 'connected']);
+			expect(onReconnect).toHaveBeenCalledTimes(1);
+
+			stream.close();
+		} finally {
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('updates cachedMachines on wake/create/restart and opens/closes wsSource on fleet_updated transitions', async () => {
+		vi.useFakeTimers();
+
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.CONNECTING;
+			closed = false;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+			constructor(url: string) {
+				this.url = url;
+				instances.push(this);
+			}
+			addEventListener(type: string, cb: (ev: MessageEvent<string>) => void) {
+				const arr = this.listeners.get(type) ?? [];
+				arr.push(cb);
+				this.listeners.set(type, arr);
+			}
+			emit(type: string, data: string) {
+				for (const cb of this.listeners.get(type) ?? []) {
+					cb({ data } as MessageEvent<string>);
+				}
+			}
+			close() {
+				this.closed = true;
+				this.readyState = FakeEventSource.CLOSED;
+			}
+		}
+
+		const makeMachine = (overrides: Partial<Machine> & { slug: string }): Machine => ({
+			name: overrides.slug,
+			state: 'running',
+			size: 'small',
+			is_local: false,
+			memory_mb: 4096,
+			memory_used_mb: 512,
+			disk_gb: 20,
+			disk_used_gb: 4,
+			keep_awake: false,
+			default_repo: `Heracraft/${overrides.slug}`,
+			active_ports: 0,
+			pending_approvals: 0,
+			active_threads: 0,
+			...overrides
+		});
+
+		const instances: FakeEventSource[] = [];
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		try {
+			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [
+								makeMachine({
+									slug: 'kanali',
+									state: 'running',
+									resting: { since: '2026-12-17T00:00:00Z', tier: 'frozen' }
+								})
+							],
+							needs_you_count: 0,
+							active_count: 0
+						})
+					};
+				}
+				if (path === '/desktop/v1/asks?state=pending') {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+				}
+				if (path === '/desktop/v1/machines/kanali/start') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machine: makeMachine({ slug: 'kanali', state: 'running' })
+						})
+					};
+				}
+				if (path === '/desktop/v1/machines') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machine: makeMachine({ slug: 'newbox', state: 'running' })
+						})
+					};
+				}
+				if (path === '/desktop/v1/machines/kanali/restart') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machine: makeMachine({ slug: 'kanali', state: 'running' })
+						})
+					};
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				},
+				request
+			});
+
+			// 1. Seed resting machine in cachedMachines; connecting skips wsSource while resting.
+			await desktopGetFleet();
+			const stream = desktopConnectEvents({ onEvent: vi.fn() }, { machine: 'kanali' });
+			expect(instances.map((i) => i.url)).toEqual([
+				'http://127.0.0.1:49152/desktop/v1/events?machine=kanali'
+			]);
+			const daemonEs = instances[0];
+
+			// 2. fleet_updated wakes kanali -> immediately opens wsSource without waiting.
+			daemonEs.emit(
+				'fleet_updated',
+				JSON.stringify({
+					payload: {
+						machines: [makeMachine({ slug: 'kanali', state: 'running' })],
+						needs_you_count: 0
+					}
+				})
+			);
+			expect(instances).toHaveLength(2);
+			const wsEs = instances[1];
+			expect(wsEs.url).toBe(
+				'http://127.0.0.1:49152/desktop/v1/machines/kanali/workspace/api/v1/events/stream'
+			);
+
+			// 3. Even if wsSource is backing off on error, fleet_updated marking machine stopped
+			// MUST close wsSource and stop retry timers (no tight retry loop against stopped VM).
+			wsEs.readyState = FakeEventSource.CLOSED;
+			wsEs.onerror?.();
+			daemonEs.emit(
+				'fleet_updated',
+				JSON.stringify({
+					payload: {
+						machines: [makeMachine({ slug: 'kanali', state: 'stopped' })],
+						needs_you_count: 0
+					}
+				})
+			);
+			expect(wsEs.closed).toBe(true);
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(instances).toHaveLength(2);
+			stream.close();
+
+			// 4. desktopRunLifecycle / desktopCreateMachine / desktopRestartMachine upsert cachedMachines
+			// immediately so opening desktopConnectEvents right after start sees kanali as awake.
+			await desktopRunLifecycle('kanali', 'start');
+			const streamAfterStart = desktopConnectEvents({ onEvent: vi.fn() }, { machine: 'kanali' });
+			expect(instances.slice(2).map((i) => i.url)).toEqual([
+				'http://127.0.0.1:49152/desktop/v1/events?machine=kanali',
+				'http://127.0.0.1:49152/desktop/v1/machines/kanali/workspace/api/v1/events/stream'
+			]);
+			streamAfterStart.close();
+
+			await desktopCreateMachine({ name: 'newbox', size: 'small' });
+			const streamAfterCreate = desktopConnectEvents({ onEvent: vi.fn() }, { machine: 'newbox' });
+			expect(instances.slice(4).map((i) => i.url)).toEqual([
+				'http://127.0.0.1:49152/desktop/v1/events?machine=newbox',
+				'http://127.0.0.1:49152/desktop/v1/machines/newbox/workspace/api/v1/events/stream'
+			]);
+			streamAfterCreate.close();
+
+			await desktopRestartMachine('kanali');
+		} finally {
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('opens wsSource in Desktop local mode even when opts.machine is omitted', () => {
+		const openedUrls: string[] = [];
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.CONNECTING;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			constructor(url: string) {
+				this.url = url;
+				openedUrls.push(url);
+			}
+			addEventListener() {}
+			close() {}
+		}
+
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'local',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				}
+			});
+
+			const stream = desktopConnectEvents({ onEvent: vi.fn() });
+			expect(openedUrls).toEqual([
+				'http://127.0.0.1:49152/desktop/v1/events',
+				'http://127.0.0.1:49152/desktop/v1/machines/local/workspace/api/v1/events/stream'
+			]);
+			stream.close();
+		} finally {
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('subscribes to every canonical WORKSPACE_SSE_TYPES event including relay.message, relay.delivery, relay.peers', () => {
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.CONNECTING;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+			constructor(url: string) {
+				this.url = url;
+				instances.push(this);
+			}
+			addEventListener(type: string, cb: (ev: MessageEvent<string>) => void) {
+				const arr = this.listeners.get(type) ?? [];
+				arr.push(cb);
+				this.listeners.set(type, arr);
+			}
+			emit(type: string, data: string) {
+				for (const cb of this.listeners.get(type) ?? []) {
+					cb({ data } as MessageEvent<string>);
+				}
+			}
+			close() {}
+		}
+
+		const instances: FakeEventSource[] = [];
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				}
+			});
+
+			const received: string[] = [];
+			const stream = desktopConnectEvents(
+				{ onEvent: (ev) => received.push(ev.type) },
+				{ machine: 'kanali' }
+			);
+
+			const wsEs = instances[1];
+			expect(workspaceApi.WORKSPACE_SSE_TYPES).toContain('relay.message');
+			expect(workspaceApi.WORKSPACE_SSE_TYPES).toContain('relay.delivery');
+			expect(workspaceApi.WORKSPACE_SSE_TYPES).toContain('relay.peers');
+
+			for (const evType of workspaceApi.WORKSPACE_SSE_TYPES) {
+				expect(wsEs.listeners.has(evType), `missing SSE listener for ${evType}`).toBe(true);
+				wsEs.emit(evType, JSON.stringify({ payload: { ok: true } }));
+			}
+			expect(received).toEqual([...workspaceApi.WORKSPACE_SSE_TYPES]);
+			stream.close();
 		} finally {
 			globalThis.EventSource = origEventSource;
 		}

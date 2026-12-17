@@ -3193,6 +3193,9 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 			flusher.Flush()
 		}
 		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) && r.Context().Err() == nil {
+				c.invalidateWorkspaceTunnel(slug, tun)
+			}
 			return true
 		}
 	}
@@ -3240,7 +3243,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			writeError(w, http.StatusInternalServerError, "internal", "Invalid API URL.", nil)
 			return
 		}
-		c.proxyCloudSSE(w, r, streamURL, ticket.Cookies)
+		c.proxyCloudSSE(w, r, streamURL, cloudStreamOrigin(env.Cfg.APIURL), ticket.Cookies)
 		return
 
 	case "pty":
@@ -3280,7 +3283,11 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			writeError(w, http.StatusInternalServerError, "internal", "Invalid API URL.", nil)
 			return
 		}
-		proxyWebSocket(w, r, wsURL, cookieHeader(ticket.Cookies), "", nil)
+		hdr := cookieHeader(ticket.Cookies)
+		if origin := cloudStreamOrigin(env.Cfg.APIURL); origin != "" {
+			hdr.Set("Origin", origin)
+		}
+		proxyWebSocket(w, r, wsURL, hdr, "", nil)
 		return
 	}
 
@@ -3342,7 +3349,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 	proxy.ServeHTTP(w, r)
 }
 
-func (c *cloudBackend) proxyCloudSSE(w http.ResponseWriter, r *http.Request, streamURL string, cookies []*http.Cookie) {
+func (c *cloudBackend) proxyCloudSSE(w http.ResponseWriter, r *http.Request, streamURL, origin string, cookies []*http.Cookie) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "internal", "Streaming unsupported.", nil)
@@ -3357,6 +3364,12 @@ func (c *cloudBackend) proxyCloudSSE(w http.ResponseWriter, r *http.Request, str
 		req.AddCookie(ck)
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
 
 	sseClient := &http.Client{Transport: c.sseTransport, Timeout: 0}
 	resp, err := sseClient.Do(req)
@@ -3564,6 +3577,38 @@ func apiWSURL(apiURL, streamPath, rawQuery string) (string, error) {
 		res += "?" + rawQuery
 	}
 	return res, nil
+}
+
+// cloudStreamOrigin derives the Origin header expected by api.repose.run's
+// authenticateWorkspaceStream check (DashboardOrigins) from the configured API
+// base URL (e.g. https://api.repose.run/v1 -> https://repose.run).
+func cloudStreamOrigin(apiBase string) string {
+	u, err := url.Parse(strings.TrimSpace(apiBase))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "https://repose.run"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "wss":
+		scheme = "https"
+	case "ws":
+		scheme = "http"
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if rest, ok := strings.CutPrefix(hostname, "api."); ok && rest != "" {
+		hostname = rest
+	}
+	host := hostname
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	return scheme + "://" + host
 }
 
 func cookieHeader(cookies []*http.Cookie) http.Header {

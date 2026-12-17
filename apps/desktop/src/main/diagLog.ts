@@ -132,7 +132,7 @@ export function formatDiagnosticInfo(input: DiagnosticSummaryInput): string {
 		`Repose Desktop ${input.appVersion}`,
 		`Platform: ${input.platform} ${input.arch} (${input.osRelease})`,
 		`Runtime: Electron ${input.electronVersion} · Chrome ${input.chromeVersion} · Node ${input.nodeVersion}`,
-		...(input.gpuMode ? [`GPU/Ozone: ${sanitizeLogText(input.gpuMode, 120)}`] : []),
+		...(input.gpuMode ? [`GPU/Ozone: ${sanitizeLogText(input.gpuMode, 160)}`] : []),
 		...(input.daemonMode
 			? [`Daemon: mode=${input.daemonMode} version=${input.daemonVersion || 'unknown'}`]
 			: []),

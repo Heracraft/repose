@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/heracraft/repose/internal/guestd/sample"
 )
+
+var errWorkspaceSocketMismatch = errors.New("workspace callback socket peer pid mismatch")
 
 // Workspace bridge constants (DECISIONS I-2340, I-2342).
 const (
@@ -214,6 +217,7 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 	_, _, wsStart, _ := procStat(r.cfg.ProcRoot, pid)
 	digest := workspacePeersFingerprint(peers)
 
+	peerCount := len(peers)
 	r.mu.Lock()
 	for tid, p := range peers {
 		prev, existed := r.wsPeers[tid]
@@ -230,6 +234,14 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 	r.wsStart = wsStart
 	r.wsPeersDigest = digest
 	r.wsSyncedAt = now
+	if len(peers) > 0 {
+		r.wsHadPeers = true
+	}
+	r.wsWakeLastFail = time.Time{}
+	if r.wsSyncCh != nil {
+		close(r.wsSyncCh)
+		r.wsSyncCh = make(chan struct{})
+	}
 	hasPendingWork := false
 	for _, k := range becameIdle {
 		if len(r.outbox[k]) > 0 || len(r.mail[k]) > 0 {
@@ -249,7 +261,7 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 			Timestamp: now.UTC().Format(time.RFC3339),
 		})
 	}
-	r.log.Info("relay workspace synced", "event", "relay_workspace_sync", "count", len(peers))
+	r.log.Info("relay workspace synced", "event", "relay_workspace_sync", "count", peerCount)
 	return nil
 }
 
@@ -472,6 +484,9 @@ func (r *Relay) reapDeadWorkspaceLocked() {
 	}
 	_, _, start, alive := procStat(r.cfg.ProcRoot, r.wsPID)
 	if !alive || (r.wsStart != "" && start != r.wsStart) {
+		if len(r.wsPeers) > 0 {
+			r.wsHadPeers = true
+		}
 		r.wsPeers = map[string]WorkspacePeer{}
 		r.wsTokens = map[string]string{}
 		r.wsDaemonPIDs = map[int]string{}
@@ -479,6 +494,92 @@ func (r *Relay) reapDeadWorkspaceLocked() {
 		r.wsPID = 0
 		r.wsStart = ""
 		r.wsPeersDigest = ""
+	}
+}
+
+// ensureWorkspaceAwake socket-activates an idle-exited repose-workspace daemon
+// via GET /api/v1/health on WorkspaceActivateSocket and waits briefly for its
+// initial SyncWorkspace so tmux agents can still list and wake parked Workspace
+// threads after repose-workspace's idle timeout (DECISIONS I-2588).
+func (r *Relay) ensureWorkspaceAwake(ctx context.Context, force bool) bool {
+	actSock := strings.TrimSpace(r.cfg.WorkspaceActivateSocket)
+	if actSock == "" {
+		return false
+	}
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	if r.wsPID > 1 {
+		r.mu.Unlock()
+		return false
+	}
+	if !force && !r.wsHadPeers {
+		r.mu.Unlock()
+		return false
+	}
+	if !r.wsWakeLastFail.IsZero() && r.now().Sub(r.wsWakeLastFail) < 5*time.Second {
+		r.mu.Unlock()
+		return false
+	}
+	r.mu.Unlock()
+
+	r.wsWakeMu.Lock()
+	defer r.wsWakeMu.Unlock()
+
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	if r.wsPID > 1 {
+		r.mu.Unlock()
+		return true
+	}
+	if !force && !r.wsHadPeers {
+		r.mu.Unlock()
+		return false
+	}
+	if !r.wsWakeLastFail.IsZero() && r.now().Sub(r.wsWakeLastFail) < 5*time.Second {
+		r.mu.Unlock()
+		return false
+	}
+	syncCh := r.wsSyncCh
+	r.mu.Unlock()
+
+	if _, err := os.Stat(actSock); err != nil {
+		r.mu.Lock()
+		r.wsWakeLastFail = r.now()
+		r.mu.Unlock()
+		return false
+	}
+
+	pokeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	client, cleanup := r.workspaceHTTPClient(2*time.Second, actSock, 0, false)
+	defer cleanup()
+	req, err := http.NewRequestWithContext(pokeCtx, http.MethodGet, "http://workspace/api/v1/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		r.mu.Lock()
+		r.wsWakeLastFail = r.now()
+		r.mu.Unlock()
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+
+	// Wait briefly for the newly activated repose-workspace to push SyncWorkspace.
+	waitTimer := time.NewTimer(2 * time.Second)
+	defer waitTimer.Stop()
+	select {
+	case <-syncCh:
+		return true
+	case <-waitTimer.C:
+		r.mu.Lock()
+		awake := r.wsPID > 1
+		r.mu.Unlock()
+		return awake
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -646,12 +747,22 @@ func (r *Relay) lookupWorkspaceTokenLocked(tok string) (WorkspacePeer, bool) {
 	return WorkspacePeer{}, false
 }
 
-func (r *Relay) workspaceHTTPClient(timeout time.Duration, sock string) (*http.Client, func()) {
+func (r *Relay) workspaceHTTPClient(timeout time.Duration, sock string, expectedPID int, verifyPeer bool) (*http.Client, func()) {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: wsDialTimeout}
-			return d.DialContext(ctx, "unix", sock)
+			conn, err := d.DialContext(ctx, "unix", sock)
+			if err != nil {
+				return nil, err
+			}
+			if verifyPeer && expectedPID > 1 {
+				if err := verifyUnixPeerPID(conn, expectedPID); err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
 		},
 	}
 	return &http.Client{
@@ -666,7 +777,10 @@ func (r *Relay) deliverWorkspace(ctx context.Context, req WorkspaceDeliverReques
 		return r.cfg.WorkspaceDeliver(ctx, req)
 	}
 	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
 	sock := r.wsCallbackSock
+	expectedPID := r.wsPID
+	verifyPeer := r.wsPID > 1 && r.wsStart != ""
 	r.mu.Unlock()
 	if sock == "" {
 		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "open Workspace or check repose-workspace service",
@@ -679,7 +793,7 @@ func (r *Relay) deliverWorkspace(ctx context.Context, req WorkspaceDeliverReques
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, wsDeliverTimeout)
 	defer cancel()
-	client, cleanup := r.workspaceHTTPClient(wsDeliverTimeout, sock)
+	client, cleanup := r.workspaceHTTPClient(wsDeliverTimeout, sock, expectedPID, verifyPeer)
 	defer cleanup()
 
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/deliver", bytes.NewReader(raw))
@@ -689,6 +803,14 @@ func (r *Relay) deliverWorkspace(ctx context.Context, req WorkspaceDeliverReques
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(httpReq)
 	if err != nil {
+		if errors.Is(err, errWorkspaceSocketMismatch) {
+			r.log.Warn("workspace relay callback socket peer pid mismatch",
+				"event", "relay_workspace_peer_mismatch",
+				"expected_pid", expectedPID,
+			)
+			return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace bridge socket changed; retry shortly",
+				"workspace bridge socket belongs to an unexpected process")
+		}
 		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
 			"workspace bridge did not answer")
 	}
@@ -760,6 +882,8 @@ func (r *Relay) runFeedLoop(ctx context.Context) {
 func (r *Relay) pushFeedEvent(ctx context.Context, ev RelayFeedEvent) {
 	r.mu.Lock()
 	sock := r.wsCallbackSock
+	expectedPID := r.wsPID
+	verifyPeer := r.wsPID > 1 && r.wsStart != ""
 	r.mu.Unlock()
 	if sock == "" {
 		return
@@ -770,7 +894,7 @@ func (r *Relay) pushFeedEvent(ctx context.Context, ev RelayFeedEvent) {
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, wsEventTimeout)
 	defer cancel()
-	client, cleanup := r.workspaceHTTPClient(wsEventTimeout, sock)
+	client, cleanup := r.workspaceHTTPClient(wsEventTimeout, sock, expectedPID, verifyPeer)
 	defer cleanup()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/event", bytes.NewReader(raw))

@@ -421,10 +421,13 @@ func TestSocketFDZeroTCPPortsAndIdleExitEndToEnd(t *testing.T) {
 	defer func() { _ = sockFile.Close() }()
 
 	// Launch via `sh -c 'LISTEN_PID=$$ exec ...'` so LISTEN_PID matches the exact
-	// PID of repose-workspace and ExtraFiles[0] arrives at fd 3.
+	// PID of repose-workspace and ExtraFiles[0] arrives at fd 3. Pass an isolated
+	// relay bridge socket inside tmpDir so running `go test` on a live repose
+	// machine never touches /run/repose/workspace/relay.sock (DECISIONS I-2588).
+	relaySockPath := filepath.Join(tmpDir, "relay.sock")
 	child := exec.Command("sh", "-c",
-		`LISTEN_PID=$$ exec "$0" --mode=hosted --socket-fd --addr= --preview-addr= --idle-timeout=300ms --repo="$1"`,
-		binPath, tmpDir,
+		`LISTEN_PID=$$ exec "$0" --mode=hosted --socket-fd --addr= --preview-addr= --idle-timeout=300ms --repo="$1" --relay-bridge-socket="$2"`,
+		binPath, tmpDir, relaySockPath,
 	)
 	child.ExtraFiles = []*os.File{sockFile}
 	child.Env = append(filteredEnv("LISTEN_FDS", "LISTEN_PID", "HOME", "PATH"),

@@ -16,6 +16,7 @@ export interface RuntimePrefs {
 export interface LinuxGpuDecision {
 	ozonePlatform: 'x11' | 'wayland' | null;
 	disableGpu: boolean;
+	disableGpuCompositing: boolean;
 	enableWaylandFeatures: boolean;
 	reason: string;
 	userExplicitOzone: boolean;
@@ -187,11 +188,23 @@ export function hasOzoneCliFlag(argv: readonly string[]): boolean {
 
 export function hasDisableGpuCliFlag(argv: readonly string[]): boolean {
 	for (const arg of argv) {
-		if (arg === '--disable-gpu' || arg === '--disable-gpu-compositing') {
+		if (arg === '--disable-gpu') {
 			return true;
 		}
 	}
 	return false;
+}
+
+export function getGpuCompositingCliOverride(argv: readonly string[]): 'enable' | 'disable' | null {
+	let override: 'enable' | 'disable' | null = null;
+	for (const arg of argv) {
+		if (arg === '--enable-gpu-compositing') {
+			override = 'enable';
+		} else if (arg === '--disable-gpu-compositing') {
+			override = 'disable';
+		}
+	}
+	return override;
 }
 
 export function resolveLinuxOzoneAndGpu(opts: {
@@ -207,6 +220,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: null,
 			disableGpu: true,
+			disableGpuCompositing: true,
 			enableWaylandFeatures: false,
 			reason: 'headless',
 			userExplicitOzone: false,
@@ -224,6 +238,13 @@ export function resolveLinuxOzoneAndGpu(opts: {
 	const hasWayland = Boolean(env.WAYLAND_DISPLAY);
 	const hasDisplay = Boolean(env.DISPLAY);
 	const cliDisableGpu = hasDisableGpuCliFlag(argv);
+	const cliCompositingOverride = getGpuCompositingCliOverride(argv);
+	const resolveCompositing = (disableGpu: boolean, defaultDisableCompositing = false): boolean => {
+		if (disableGpu) return true;
+		if (cliCompositingOverride === 'enable') return false;
+		if (cliCompositingOverride === 'disable') return true;
+		return defaultDisableCompositing;
+	};
 
 	if (isFallbackRelaunch) {
 		const cliPlatform = getOzoneCliPlatform(argv);
@@ -235,6 +256,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 						? 'wayland'
 						: 'x11',
 			disableGpu: cliDisableGpu,
+			disableGpuCompositing: resolveCompositing(cliDisableGpu),
 			enableWaylandFeatures: cliPlatform === 'wayland' || (!cliPlatform && hasWayland),
 			reason: cliDisableGpu ? 'relaunch_fallback_software' : 'relaunch_fallback_x11',
 			userExplicitOzone: hasOzoneCliFlag(argv),
@@ -247,6 +269,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: null,
 			disableGpu,
+			disableGpuCompositing: resolveCompositing(disableGpu),
 			enableWaylandFeatures: false,
 			reason: 'cli_explicit_ozone',
 			userExplicitOzone: true,
@@ -258,6 +281,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: 'wayland',
 			disableGpu: cliDisableGpu,
+			disableGpuCompositing: resolveCompositing(cliDisableGpu),
 			enableWaylandFeatures: true,
 			reason: 'env_wayland',
 			userExplicitOzone: false,
@@ -269,6 +293,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: 'x11',
 			disableGpu: cliDisableGpu,
+			disableGpuCompositing: resolveCompositing(cliDisableGpu),
 			enableWaylandFeatures: false,
 			reason: 'env_x11',
 			userExplicitOzone: false,
@@ -281,6 +306,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: platform,
 			disableGpu: true,
+			disableGpuCompositing: true,
 			enableWaylandFeatures: platform === 'wayland',
 			reason: 'env_software',
 			userExplicitOzone: false,
@@ -293,6 +319,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 			return {
 				ozonePlatform: 'x11',
 				disableGpu: cliDisableGpu,
+				disableGpuCompositing: resolveCompositing(cliDisableGpu, isHybridIntelNvidia),
 				enableWaylandFeatures: false,
 				reason: 'saved_fallback_x11',
 				userExplicitOzone: false,
@@ -303,6 +330,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: platform,
 			disableGpu: true,
+			disableGpuCompositing: true,
 			enableWaylandFeatures: platform === 'wayland',
 			reason: 'saved_fallback_software',
 			userExplicitOzone: false,
@@ -315,6 +343,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: platform,
 			disableGpu: true,
+			disableGpuCompositing: true,
 			enableWaylandFeatures: platform === 'wayland',
 			reason: 'saved_fallback_software',
 			userExplicitOzone: false,
@@ -327,6 +356,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 			return {
 				ozonePlatform: 'x11',
 				disableGpu: cliDisableGpu,
+				disableGpuCompositing: resolveCompositing(cliDisableGpu, true),
 				enableWaylandFeatures: false,
 				reason: 'hybrid_intel_nvidia_xwayland',
 				userExplicitOzone: false,
@@ -336,6 +366,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: 'wayland',
 			disableGpu: true,
+			disableGpuCompositing: true,
 			enableWaylandFeatures: true,
 			reason: 'hybrid_intel_nvidia_pure_wayland_software',
 			userExplicitOzone: false,
@@ -347,6 +378,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 		return {
 			ozonePlatform: 'wayland',
 			disableGpu: cliDisableGpu,
+			disableGpuCompositing: resolveCompositing(cliDisableGpu),
 			enableWaylandFeatures: true,
 			reason: 'wayland',
 			userExplicitOzone: false,
@@ -357,6 +389,7 @@ export function resolveLinuxOzoneAndGpu(opts: {
 	return {
 		ozonePlatform: 'x11',
 		disableGpu: cliDisableGpu,
+		disableGpuCompositing: resolveCompositing(cliDisableGpu),
 		enableWaylandFeatures: false,
 		reason: 'x11',
 		userExplicitOzone: false,
@@ -365,8 +398,9 @@ export function resolveLinuxOzoneAndGpu(opts: {
 }
 
 /**
- * Strips any existing --ozone-platform* flags and appends the GPU fallback
- * relaunch switches so a single relaunch escapes a broken GPU backend cleanly.
+ * Strips any existing --ozone-platform* and --disable-gpu* flags and appends
+ * the GPU fallback relaunch switches so a single relaunch escapes a broken GPU
+ * backend cleanly.
  */
 export function buildGpuFallbackRelaunchArgs(
 	argv: readonly string[],
@@ -383,6 +417,9 @@ export function buildGpuFallbackRelaunchArgs(
 		if (
 			a.startsWith('--ozone-platform=') ||
 			a.startsWith('--ozone-platform-hint=') ||
+			a === '--disable-gpu' ||
+			a === '--disable-gpu-compositing' ||
+			a === '--enable-gpu-compositing' ||
 			a === '--repose-gpu-fallback'
 		) {
 			continue;

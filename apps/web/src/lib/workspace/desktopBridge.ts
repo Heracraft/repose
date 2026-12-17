@@ -5,6 +5,7 @@ import type {
 	PutWorkspaceStateResult
 } from '$lib/api/types';
 import { setTheme, theme } from '$lib/theme.svelte';
+import { WORKSPACE_SSE_TYPES } from './api';
 import {
 	appendPreviewPath,
 	handleLocalhostMarkdownLink,
@@ -826,11 +827,28 @@ export async function desktopGetFleet(signal?: AbortSignal): Promise<FleetRespon
 	};
 }
 
+function upsertCachedMachine(machine: Machine | DesktopMachine | undefined): void {
+	if (!machine || !machine.slug) return;
+	const idx = cachedMachines.findIndex((m) => m.slug === machine.slug);
+	if (idx >= 0) {
+		const next = [...cachedMachines];
+		next[idx] = {
+			...cachedMachines[idx],
+			...machine,
+			resting: machine.resting
+		};
+		cachedMachines = next;
+	} else {
+		cachedMachines = [...cachedMachines, machine];
+	}
+}
+
 export async function desktopCreateMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
 	const res = await desktopFetchJson<{ machine: Machine }>('/desktop/v1/machines', {
 		method: 'POST',
 		body: JSON.stringify(body)
 	});
+	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
 }
 
@@ -848,12 +866,14 @@ export async function desktopRunLifecycle(
 				body: JSON.stringify({ action, keep_awake: keepAwake })
 			}
 		);
+		upsertCachedMachine(res.machine);
 		return res;
 	}
 	const res = await desktopFetchJson<{ machine: Machine }>(
 		`/desktop/v1/machines/${enc(machine)}/${enc(action)}`,
 		{ method: 'POST', body: JSON.stringify({}) }
 	);
+	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
 }
 
@@ -862,6 +882,7 @@ export async function desktopRestartMachine(machine: string): Promise<{ machine:
 		`/desktop/v1/machines/${enc(machine)}/restart`,
 		{ method: 'POST', body: JSON.stringify({}) }
 	);
+	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
 }
 
@@ -1496,20 +1517,6 @@ export interface DesktopEventStreamHandlers {
 	onReconnect?: () => void;
 }
 
-const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
-	'fleet.updated',
-	'thread.updated',
-	'thread.deleted',
-	'thread.delta',
-	'approval.updated',
-	'governance.updated',
-	'git.updated',
-	'ports.updated',
-	'daemon.restarting',
-	'resync.required',
-	'relay.updated'
-];
-
 export function desktopConnectEvents(
 	handlers: DesktopEventStreamHandlers,
 	opts?: { machine?: string }
@@ -1521,38 +1528,139 @@ export function desktopConnectEvents(
 		return { close: () => {} };
 	}
 
+	type SourceState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'offline';
+
 	let closed = false;
 	let daemonSource: EventSource | null = null;
-	let wsSource: EventSource | null = null;
-	let retryTimer: ReturnType<typeof setTimeout> | null = null;
-	let hasConnected = false;
-	let attempt = 0;
+	let daemonRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	let daemonState: SourceState = 'idle';
+	let daemonHasConnected = false;
+	let daemonAttempt = 0;
 
-	const closeSources = () => {
+	let wsSource: EventSource | null = null;
+	let wsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	let wsState: SourceState = 'idle';
+	let wsHasOpenedOnce = false;
+	let wsHadError = false;
+	let wsAttempt = 0;
+
+	let lastReportedStatus: SseStatus | null = null;
+
+	const currentMode = (): DesktopInfo['mode'] => getDesktopBridge()?.info.mode ?? 'cloud';
+
+	const resolveTargetMachineSlug = (mode: DesktopInfo['mode']): string => {
+		if (mode === 'demo') return '';
+		if (opts?.machine) return opts.machine;
+		if (mode === 'local') return cachedMachines[0]?.slug || 'local';
+		return '';
+	};
+
+	const isTargetMachineAwake = (mode: DesktopInfo['mode'], slug: string): boolean => {
+		if (!slug || mode === 'demo') return false;
+		if (mode === 'local') return true;
+		const targetMachine = cachedMachines.find((m) => m.slug === slug);
+		return !targetMachine || (targetMachine.state === 'running' && !targetMachine.resting);
+	};
+
+	const expectsWsStream = (): boolean => {
+		const mode = currentMode();
+		const slug = resolveTargetMachineSlug(mode);
+		return isTargetMachineAwake(mode, slug);
+	};
+
+	const emitStatus = (next: SseStatus | null) => {
+		if (closed || next === null) return;
+		if (lastReportedStatus === next) return;
+		lastReportedStatus = next;
+		handlers.onStatus?.(next);
+	};
+
+	const syncStatus = () => {
+		if (closed) return;
+		if (expectsWsStream()) {
+			if (wsState === 'open') {
+				emitStatus('connected');
+			} else if (wsState === 'offline') {
+				emitStatus('offline');
+			} else if (wsState === 'reconnecting') {
+				emitStatus('reconnecting');
+			} else if (daemonState === 'offline' || daemonState === 'reconnecting') {
+				emitStatus(daemonState);
+			}
+			return;
+		}
+		if (daemonState === 'open') {
+			emitStatus('connected');
+		} else if (daemonState === 'offline') {
+			emitStatus('offline');
+		} else if (daemonState === 'reconnecting') {
+			emitStatus('reconnecting');
+		}
+	};
+
+	const clearDaemonTimer = () => {
+		if (daemonRetryTimer !== null) {
+			clearTimeout(daemonRetryTimer);
+			daemonRetryTimer = null;
+		}
+	};
+
+	const clearWsTimer = () => {
+		if (wsRetryTimer !== null) {
+			clearTimeout(wsRetryTimer);
+			wsRetryTimer = null;
+		}
+	};
+
+	const closeDaemon = () => {
+		clearDaemonTimer();
 		if (daemonSource) {
 			daemonSource.close();
 			daemonSource = null;
 		}
+		daemonState = 'idle';
+	};
+
+	const closeWs = () => {
+		clearWsTimer();
 		if (wsSource) {
 			wsSource.close();
 			wsSource = null;
 		}
-		if (retryTimer !== null) {
-			clearTimeout(retryTimer);
-			retryTimer = null;
-		}
+		wsState = 'idle';
+		wsAttempt = 0;
 	};
 
-	const scheduleReconnect = () => {
+	const scheduleDaemonReconnect = () => {
 		if (closed) return;
-		if (retryTimer !== null) clearTimeout(retryTimer);
-		const delay = Math.min(10_000, 800 * Math.pow(2, Math.min(attempt, 4)));
-		attempt += 1;
-		handlers.onStatus?.(attempt > 4 ? 'offline' : 'reconnecting');
-		retryTimer = setTimeout(() => {
-			retryTimer = null;
-			open();
+		clearDaemonTimer();
+		const delay = Math.min(10_000, 800 * Math.pow(2, Math.min(daemonAttempt, 4)));
+		daemonAttempt += 1;
+		daemonState = daemonAttempt > 4 ? 'offline' : 'reconnecting';
+		syncStatus();
+		daemonRetryTimer = setTimeout(() => {
+			daemonRetryTimer = null;
+			openDaemon();
 		}, delay);
+	};
+
+	const scheduleWsReconnect = () => {
+		if (closed) return;
+		clearWsTimer();
+		if (!expectsWsStream()) {
+			closeWs();
+			syncStatus();
+			return;
+		}
+		const baseMs = Math.min(15_000, 500 * Math.pow(2, Math.min(wsAttempt, 5)));
+		const jitterMs = Math.floor(Math.random() * 150);
+		wsAttempt += 1;
+		wsState = wsAttempt > 4 ? 'offline' : 'reconnecting';
+		syncStatus();
+		wsRetryTimer = setTimeout(() => {
+			wsRetryTimer = null;
+			openWs();
+		}, baseMs + jitterMs);
 	};
 
 	const dispatchWorkspaceFrame = (raw: string, fallbackType?: WorkspaceEvent['type']) => {
@@ -1567,23 +1675,114 @@ export function desktopConnectEvents(
 		}
 	};
 
-	const open = () => {
+	const openWs = () => {
 		if (closed) return;
-		closeSources();
+		const mode = currentMode();
+		const slug = resolveTargetMachineSlug(mode);
+		if (!isTargetMachineAwake(mode, slug)) {
+			closeWs();
+			syncStatus();
+			return;
+		}
+		clearWsTimer();
+		if (wsSource) {
+			wsSource.close();
+			wsSource = null;
+		}
+		if (wsState === 'idle') {
+			wsState = 'connecting';
+		}
 
 		const origin = desktopDaemonOrigin();
-		const mode = getDesktopBridge()?.info.mode ?? 'cloud';
+		const wsUrl = `${origin}/desktop/v1/machines/${enc(slug)}/workspace/api/v1/events/stream`;
+		const wEs = new EventSource(wsUrl);
+		wsSource = wEs;
+
+		wEs.onopen = () => {
+			if (closed || wsSource !== wEs) return;
+			const shouldReconcile = wsHasOpenedOnce || wsHadError;
+			wsHasOpenedOnce = true;
+			wsHadError = false;
+			wsAttempt = 0;
+			wsState = 'open';
+			syncStatus();
+			if (shouldReconcile) {
+				handlers.onReconnect?.();
+			}
+		};
+
+		wEs.onmessage = (msg) => {
+			if (closed || wsSource !== wEs) return;
+			dispatchWorkspaceFrame(msg.data);
+		};
+
+		for (const evType of WORKSPACE_SSE_TYPES) {
+			wEs.addEventListener(evType, (ev) => {
+				if (closed || wsSource !== wEs) return;
+				dispatchWorkspaceFrame((ev as MessageEvent<string>).data, evType);
+			});
+		}
+
+		wEs.onerror = () => {
+			if (closed || wsSource !== wEs) return;
+			wsHadError = true;
+			const closedState =
+				typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+					? EventSource.CLOSED
+					: 2;
+			if (wEs.readyState === closedState) {
+				// Chromium sets readyState = CLOSED on non-200 responses (e.g. 403/502/503)
+				// and never auto-retries; tear down and reconnect with capped backoff.
+				wEs.close();
+				wsSource = null;
+				scheduleWsReconnect();
+				return;
+			}
+			// Transient drop (readyState === CONNECTING): keep native EventSource alive so
+			// Last-Event-ID is preserved, but surface reconnecting/offline status immediately
+			// so store fallback polling activates until wEs.onopen fires again.
+			wsAttempt += 1;
+			wsState = wsAttempt > 4 ? 'offline' : 'reconnecting';
+			syncStatus();
+		};
+	};
+
+	const syncWsForFleet = () => {
+		if (closed) return;
+		const mode = currentMode();
+		const slug = resolveTargetMachineSlug(mode);
+		if (!slug || mode === 'demo') return;
+		if (isTargetMachineAwake(mode, slug)) {
+			if (!wsSource && wsRetryTimer === null) {
+				wsAttempt = 0;
+				openWs();
+			}
+		} else if (wsSource || wsRetryTimer !== null || wsState !== 'idle') {
+			closeWs();
+			syncStatus();
+		}
+	};
+
+	const openDaemon = () => {
+		if (closed) return;
+		closeDaemon();
+		daemonState = 'connecting';
+
+		const origin = desktopDaemonOrigin();
 		const machineParam = opts?.machine ? `?machine=${enc(opts.machine)}` : '';
 		const es = new EventSource(`${origin}/desktop/v1/events${machineParam}`);
 		daemonSource = es;
 
 		es.onopen = () => {
 			if (closed || daemonSource !== es) return;
-			const wasReconnect = hasConnected;
-			hasConnected = true;
-			attempt = 0;
-			handlers.onStatus?.('connected');
-			if (wasReconnect) handlers.onReconnect?.();
+			const wasReconnect = daemonHasConnected;
+			daemonHasConnected = true;
+			daemonAttempt = 0;
+			daemonState = 'open';
+			syncStatus();
+			if (wasReconnect && !expectsWsStream()) {
+				handlers.onReconnect?.();
+			}
 		};
 
 		es.addEventListener('fleet_updated', (ev) => {
@@ -1594,6 +1793,7 @@ export function desktopConnectEvents(
 				};
 				if (frame.payload?.machines) {
 					cachedMachines = frame.payload.machines;
+					syncWsForFleet();
 				}
 				if (typeof frame.payload?.needs_you_count === 'number') {
 					getDesktopBridge()?.reportNeedsYouCount?.(frame.payload.needs_you_count);
@@ -1698,47 +1898,38 @@ export function desktopConnectEvents(
 			if (closed || daemonSource !== es) return;
 			es.close();
 			daemonSource = null;
-			scheduleReconnect();
+			scheduleDaemonReconnect();
 		};
+	};
 
+	const openAll = () => {
+		if (closed) return;
+		closeDaemon();
+		closeWs();
+		openDaemon();
 		// In cloud/local modes, also open the machine's proxied workspace SSE stream
 		// only when the machine is running and awake (demo mode already mirrors workspace
 		// events onto /desktop/v1/events; never open a doomed stream to a frozen/stopped VM).
-		const targetMachine = opts?.machine
-			? cachedMachines.find((m) => m.slug === opts.machine)
-			: undefined;
-		const machineAwake =
-			!targetMachine || (targetMachine.state === 'running' && !targetMachine.resting);
-		if (mode !== 'demo' && opts?.machine && machineAwake) {
-			const wsUrl = `${origin}/desktop/v1/machines/${enc(opts.machine)}/workspace/api/v1/events/stream`;
-			const wEs = new EventSource(wsUrl);
-			wsSource = wEs;
-			wEs.onmessage = (msg) => {
-				if (closed || wsSource !== wEs) return;
-				dispatchWorkspaceFrame(msg.data);
-			};
-			for (const evType of WORKSPACE_SSE_TYPES) {
-				wEs.addEventListener(evType, (ev) => {
-					if (closed || wsSource !== wEs) return;
-					dispatchWorkspaceFrame((ev as MessageEvent<string>).data, evType);
-				});
-			}
+		if (expectsWsStream()) {
+			openWs();
 		}
 	};
 
 	const unsubDaemonRestarted = getDesktopBridge()?.onDaemonRestarted?.(() => {
 		if (closed) return;
-		attempt = 0;
-		open();
+		daemonAttempt = 0;
+		wsAttempt = 0;
+		openAll();
 	});
 
-	open();
+	openAll();
 
 	return {
 		close() {
 			closed = true;
 			unsubDaemonRestarted?.();
-			closeSources();
+			closeDaemon();
+			closeWs();
 		}
 	};
 }

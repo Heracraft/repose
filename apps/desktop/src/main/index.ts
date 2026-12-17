@@ -12,10 +12,12 @@ import {
 	Menu,
 	MessageChannelMain,
 	nativeTheme,
+	powerMonitor,
 	protocol,
 	screen,
 	session,
-	shell
+	shell,
+	type MessagePortMain
 } from 'electron';
 import { BootstrapPrefetcher } from './bootstrapPrefetch';
 import {
@@ -53,6 +55,11 @@ import {
 	sanitizeLoopbackSubframeHeaders,
 	type DeepLinkTarget
 } from './urlSafety';
+import {
+	DISABLED_CHROMIUM_FEATURES,
+	MidSessionGpuCrashTracker,
+	ReloadRateLimiter
+} from './windowRecovery';
 import {
 	clampWindowBounds,
 	readWindowState,
@@ -120,10 +127,7 @@ app.commandLine.appendSwitch('no-first-run');
 // handles all remote cloud HTTPS); skip Chromium system proxy / WPAD D-Bus probes.
 app.commandLine.appendSwitch('no-proxy-server');
 app.commandLine.appendSwitch('disk-cache-size', '16777216');
-app.commandLine.appendSwitch(
-	'disable-features',
-	'AutofillServerCommunication,CertificateTransparencyComponentUpdater,MediaRouter,OptimizationHints,Translate,BackForwardCache,AcceptCHFrame'
-);
+app.commandLine.appendSwitch('disable-features', DISABLED_CHROMIUM_FEATURES);
 
 // Arch Linux / KDE / Wayland first-class support:
 // - Never touch KWallet/libsecret D-Bus password stores (all credentials live in
@@ -156,10 +160,16 @@ if (process.platform === 'linux') {
 			app.disableHardwareAcceleration();
 			app.commandLine.appendSwitch('disable-gpu');
 			app.commandLine.appendSwitch('disable-gpu-compositing');
+		} else if (
+			linuxGpuDecision.disableGpuCompositing &&
+			!app.commandLine.hasSwitch('enable-gpu-compositing')
+		) {
+			app.commandLine.appendSwitch('disable-gpu-compositing');
 		}
 		traceStartup('gpu_mode', {
 			ozone: linuxGpuDecision.ozonePlatform ?? 'cli',
 			disable_gpu: linuxGpuDecision.disableGpu,
+			disable_gpu_compositing: linuxGpuDecision.disableGpuCompositing,
 			reason: linuxGpuDecision.reason
 		});
 	}
@@ -270,11 +280,29 @@ let shutdownPromise: Promise<void> | null = null;
 let shutdownDone = false;
 let workspaceReadySeen = false;
 let relaunchingForGpuFallback = false;
+const pendingRepaintTimers = new Map<BrowserWindow, ReturnType<typeof setTimeout>>();
+const midSessionGpuCrashTracker = new MidSessionGpuCrashTracker();
+let postGpuCrashRepaintTimer: ReturnType<typeof setTimeout> | null = null;
 let closeFlushSeq = 1;
+let displayRecoveryListenersRegistered = false;
+
+const onPowerResume = (): void => {
+	diagLog.log('power_resume');
+	repaintAllOpenWindows();
+};
+
+const onPowerUnlock = (): void => {
+	diagLog.log('power_unlock');
+	repaintAllOpenWindows();
+};
+
+const onDisplayMetricsChanged = (): void => {
+	repaintAllOpenWindows();
+};
 
 function copyDiagnosticInfoToClipboard(): void {
 	const gpuMode = linuxGpuDecision
-		? `ozone=${linuxGpuDecision.ozonePlatform ?? 'cli'} disableGpu=${linuxGpuDecision.disableGpu} reason=${linuxGpuDecision.reason}`
+		? `ozone=${linuxGpuDecision.ozonePlatform ?? 'cli'} disableGpu=${linuxGpuDecision.disableGpu} disableGpuCompositing=${linuxGpuDecision.disableGpuCompositing} reason=${linuxGpuDecision.reason}`
 		: isHeadless
 			? 'headless'
 			: 'native';
@@ -379,6 +407,169 @@ function hardenWebContents(win: BrowserWindow, allowedOrigin: string): void {
 	});
 }
 
+function cancelScheduledRepaint(win: BrowserWindow): void {
+	const existing = pendingRepaintTimers.get(win);
+	if (existing) {
+		clearTimeout(existing);
+		pendingRepaintTimers.delete(win);
+	}
+}
+
+function scheduleRepaint(win: BrowserWindow): void {
+	if (quitting || win.isDestroyed() || win.webContents.isDestroyed()) return;
+	cancelScheduledRepaint(win);
+	try {
+		win.webContents.invalidate();
+	} catch {
+		// Ignore if webContents is tearing down.
+	}
+	if (process.platform === 'linux') {
+		const timer = setTimeout(() => {
+			pendingRepaintTimers.delete(win);
+			if (quitting || win.isDestroyed() || win.webContents.isDestroyed()) return;
+			try {
+				win.webContents.invalidate();
+			} catch {
+				// Ignore if webContents is tearing down.
+			}
+		}, 60);
+		pendingRepaintTimers.set(win, timer);
+	}
+}
+
+function repaintAllOpenWindows(): void {
+	if (quitting) return;
+	for (const win of BrowserWindow.getAllWindows()) {
+		if (!win.isDestroyed()) {
+			scheduleRepaint(win);
+		}
+	}
+}
+
+function attachWindowRecovery(win: BrowserWindow, isMain: boolean): void {
+	const wc = win.webContents;
+	const crashReloadLimiter = new ReloadRateLimiter(3, 60_000);
+	const failLoadRetryLimiter = new ReloadRateLimiter(1, 60_000);
+	let failLoadRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	let crashDialogOpen = false;
+
+	const clearFailLoadRetry = () => {
+		if (failLoadRetryTimer) {
+			clearTimeout(failLoadRetryTimer);
+			failLoadRetryTimer = null;
+		}
+	};
+
+	win.on('show', () => {
+		if (isMain) watcher?.setBackgrounded(false);
+		scheduleRepaint(win);
+	});
+
+	win.on('restore', () => {
+		if (isMain) watcher?.setBackgrounded(false);
+		scheduleRepaint(win);
+	});
+
+	win.on('focus', () => {
+		watcher?.setBackgrounded(false);
+		scheduleRepaint(win);
+	});
+
+	wc.on('did-finish-load', () => {
+		clearFailLoadRetry();
+	});
+
+	wc.on('render-process-gone', (_ev, details) => {
+		diagLog.log('render_process_gone', {
+			reason: details.reason,
+			exit_code: details.exitCode,
+			is_main: isMain
+		});
+		if (quitting || details.reason === 'clean-exit' || win.isDestroyed() || wc.isDestroyed()) {
+			return;
+		}
+		const attempt = crashReloadLimiter.tryConsume();
+		if (attempt.allowed) {
+			diagLog.log('render_process_reload', {
+				attempt: attempt.attemptsInWindow,
+				is_main: isMain
+			});
+			try {
+				wc.reload();
+			} catch {
+				// Ignore if webContents tore down concurrently.
+			}
+			return;
+		}
+		diagLog.log('render_process_reload_exhausted', {
+			attempts: attempt.attemptsInWindow,
+			is_main: isMain
+		});
+		if (isHeadless || crashDialogOpen) return;
+		crashDialogOpen = true;
+		void dialog
+			.showMessageBox(win, {
+				type: 'error',
+				title: 'Repose window stopped',
+				message: 'The workspace view crashed 3 times.',
+				detail: `Last exit: ${details.reason} (code ${details.exitCode}).`,
+				buttons: ['Reload', 'Copy Diagnostic Info'],
+				defaultId: 0
+			})
+			.then(({ response }) => {
+				if (response === 0) {
+					crashReloadLimiter.reset();
+					if (!win.isDestroyed() && !wc.isDestroyed()) {
+						wc.reload();
+					}
+				} else if (response === 1) {
+					copyDiagnosticInfoToClipboard();
+				}
+			})
+			.catch(() => {})
+			.finally(() => {
+				crashDialogOpen = false;
+			});
+	});
+
+	wc.on('unresponsive', () => {
+		diagLog.log('renderer_unresponsive', { is_main: isMain });
+	});
+
+	wc.on('responsive', () => {
+		diagLog.log('renderer_responsive', { is_main: isMain });
+	});
+
+	wc.on('did-fail-load', (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+		if (errorCode === -3 || !isMainFrame) return;
+		const isAppUrl = validatedURL.startsWith(`${RENDERER_SCHEME}://`);
+		diagLog.log('did_fail_load', {
+			error_code: errorCode,
+			error_desc: errorDescription,
+			is_main: isMain,
+			is_app_url: isAppUrl
+		});
+		if (!isAppUrl || quitting || win.isDestroyed() || wc.isDestroyed()) return;
+		const retry = failLoadRetryLimiter.tryConsume();
+		if (!retry.allowed) return;
+		clearFailLoadRetry();
+		failLoadRetryTimer = setTimeout(() => {
+			failLoadRetryTimer = null;
+			if (quitting || win.isDestroyed() || wc.isDestroyed()) return;
+			try {
+				wc.reload();
+			} catch {
+				// Ignore teardown races.
+			}
+		}, 500);
+	});
+
+	win.on('closed', () => {
+		cancelScheduledRepaint(win);
+		clearFailLoadRetry();
+	});
+}
+
 function resolveInitialMainWindowBounds(): WindowBoundsState {
 	const hasEnvOverride =
 		Boolean(process.env.REPOSE_DESKTOP_WIDTH) || Boolean(process.env.REPOSE_DESKTOP_HEIGHT);
@@ -439,7 +630,7 @@ function createMainWindow(): BrowserWindow {
 			sandbox: true,
 			webSecurity: true,
 			spellcheck: false,
-			backgroundThrottling: true,
+			backgroundThrottling: false,
 			v8CacheOptions: 'bypassHeatCheck'
 		}
 	});
@@ -455,6 +646,7 @@ function createMainWindow(): BrowserWindow {
 
 	const allowedOrigin = new URL(rendererBaseUrl).origin;
 	hardenWebContents(win, allowedOrigin);
+	attachWindowRecovery(win, true);
 
 	// Persist window bounds (debounced on resize/move, immediate on close).
 	let saveBoundsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -553,21 +745,11 @@ function createMainWindow(): BrowserWindow {
 	});
 
 	win.on('hide', () => {
-		win.webContents.setBackgroundThrottling(true);
 		watcher?.setBackgrounded(true);
 	});
 
 	win.on('minimize', () => {
-		win.webContents.setBackgroundThrottling(true);
 		watcher?.setBackgrounded(true);
-	});
-
-	win.on('show', () => {
-		watcher?.setBackgrounded(false);
-	});
-
-	win.on('restore', () => {
-		watcher?.setBackgrounded(false);
 	});
 
 	win.on('closed', () => {
@@ -614,7 +796,7 @@ function openPopOutBrowserWindow(machine: string): BrowserWindow {
 			sandbox: true,
 			webSecurity: true,
 			spellcheck: false,
-			backgroundThrottling: true,
+			backgroundThrottling: false,
 			v8CacheOptions: 'bypassHeatCheck'
 		}
 	});
@@ -630,6 +812,7 @@ function openPopOutBrowserWindow(machine: string): BrowserWindow {
 
 	const allowedOrigin = new URL(rendererBaseUrl).origin;
 	hardenWebContents(win, allowedOrigin);
+	attachWindowRecovery(win, false);
 	popoutWindows.set(machine, win);
 	win.on('closed', () => {
 		popoutWindows.delete(machine);
@@ -729,13 +912,75 @@ function registerIPC(): void {
 	};
 
 	// Dedicated MessagePort fast-path per trusted WebContents (~20% faster than ipcRenderer.invoke).
+	const activePorts = new Map<number, { port: MessagePortMain; cleanup: () => void }>();
 	ipcMain.on('desktop:request-port', (event) => {
-		if (!trustedWebContentsIds.has(event.sender.id)) return;
+		const sender = event.sender;
+		const senderId = sender.id;
+		if (!trustedWebContentsIds.has(senderId)) return;
+
+		// On renderer reload (recovery or Cmd/Ctrl+R), clean up the old port and abort
+		// stale read requests while preserving any outgoing pagehide workspace-state write.
+		const existingPort = activePorts.get(senderId);
+		if (existingPort) {
+			existingPort.cleanup();
+		}
+
 		const { port1, port2 } = new MessageChannelMain();
 		const portControllers = new Map<
 			number,
 			{ controller: AbortController; preserveOnClose: boolean }
 		>();
+		let cleaned = false;
+		let deferredCloseTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const cleanupPort = (opts: { deferClose: boolean; preserveWrites: boolean }) => {
+			if (cleaned) return;
+			cleaned = true;
+			if (!sender.isDestroyed()) {
+				sender.removeListener('destroyed', onDestroyed);
+			}
+			if (activePorts.get(senderId)?.port === port1) {
+				activePorts.delete(senderId);
+			}
+			for (const [id, entry] of portControllers.entries()) {
+				if (!opts.preserveWrites || !entry.preserveOnClose) {
+					entry.controller.abort();
+				}
+				portControllers.delete(id);
+			}
+			if (deferredCloseTimer) {
+				clearTimeout(deferredCloseTimer);
+				deferredCloseTimer = null;
+			}
+			if (opts.deferClose) {
+				// Defer port1.close() briefly so any buffered renderer close/pagehide
+				// PUT /desktop/v1/workspace-state frame drains into sidecar.request().
+				deferredCloseTimer = setTimeout(() => {
+					deferredCloseTimer = null;
+					try {
+						port1.close();
+					} catch {
+						// Ignore double-close.
+					}
+				}, 100);
+			} else {
+				port1.removeAllListeners('message');
+				try {
+					port1.close();
+				} catch {
+					// Ignore double-close.
+				}
+			}
+		};
+
+		const onDestroyed = () => {
+			cleanupPort({ deferClose: true, preserveWrites: true });
+		};
+
+		activePorts.set(senderId, {
+			port: port1,
+			cleanup: () => cleanupPort({ deferClose: false, preserveWrites: true })
+		});
 
 		port1.on('message', (msgEvent) => {
 			const data = msgEvent.data as unknown[];
@@ -792,24 +1037,16 @@ function registerIPC(): void {
 				});
 		});
 		port1.start();
-		event.sender.once('destroyed', () => {
-			for (const [id, entry] of portControllers.entries()) {
-				if (!entry.preserveOnClose) {
-					entry.controller.abort();
-				}
-				portControllers.delete(id);
+		sender.once('destroyed', onDestroyed);
+		try {
+			if (!sender.isDestroyed()) {
+				sender.postMessage('desktop:ipc-port', null, [port2]);
+			} else {
+				cleanupPort({ deferClose: false, preserveWrites: false });
 			}
-			// Defer port1.close() briefly so any buffered renderer close/pagehide
-			// PUT /desktop/v1/workspace-state frame drains into sidecar.request().
-			setTimeout(() => {
-				try {
-					port1.close();
-				} catch {
-					// Ignore double-close.
-				}
-			}, 100);
-		});
-		event.sender.postMessage('desktop:ipc-port', null, [port2]);
+		} catch {
+			cleanupPort({ deferClose: false, preserveWrites: false });
+		}
 	});
 
 	ipcMain.on('desktop:cancel-request', (event, requestId: string) => {
@@ -1062,6 +1299,20 @@ function initDeferredChrome(): void {
 function shutdown(): Promise<void> {
 	if (shutdownPromise) return shutdownPromise;
 	quitting = true;
+	for (const timer of pendingRepaintTimers.values()) {
+		clearTimeout(timer);
+	}
+	pendingRepaintTimers.clear();
+	if (postGpuCrashRepaintTimer) {
+		clearTimeout(postGpuCrashRepaintTimer);
+		postGpuCrashRepaintTimer = null;
+	}
+	if (displayRecoveryListenersRegistered) {
+		displayRecoveryListenersRegistered = false;
+		powerMonitor.removeListener('resume', onPowerResume);
+		powerMonitor.removeListener('unlock-screen', onPowerUnlock);
+		screen.removeListener('display-metrics-changed', onDisplayMetricsChanged);
+	}
 	shutdownPromise = (async () => {
 		updater?.stop();
 		watcher?.stop();
@@ -1118,40 +1369,105 @@ sidecar.onCrashFatal((meta) => {
 	}
 });
 
-// Linux GPU crash-loop watchdog: if the Chromium GPU process crashes before
-// workspace_ready, immediately persist a fallback mode and relaunch ONCE rather
-// than letting Chromium endure 3x 18-second GPU restarts (55s freeze).
+// GPU & child-process crash handler:
+// - Always log child_process_gone across all platforms for diagnostics.
+// - Pre-workspace_ready on Linux: persist a fallback mode and relaunch ONCE rather
+//   than letting Chromium endure 3x 18-second GPU restarts (55s freeze).
+// - Post-workspace_ready on GPU crashes: repaint all open windows immediately,
+//   and escalate to persistent software rendering if crashes recur within 5 minutes.
 app.on('child-process-gone', (_event, details) => {
-	if (
-		process.platform !== 'linux' ||
-		isHeadless ||
-		quitting ||
-		workspaceReadySeen ||
-		relaunchingForGpuFallback ||
-		details.type !== 'GPU' ||
-		(details.reason !== 'crashed' && details.exitCode === 0) ||
-		process.argv.includes('--repose-gpu-fallback')
-	) {
+	const gpuMode = linuxGpuDecision?.reason ?? (isHeadless ? 'headless' : 'native');
+	diagLog.log('child_process_gone', {
+		type: details.type,
+		reason: details.reason,
+		exit_code: details.exitCode,
+		workspace_ready: workspaceReadySeen,
+		gpu_mode: gpuMode
+	});
+
+	if (quitting || details.type !== 'GPU') {
 		return;
 	}
-	relaunchingForGpuFallback = true;
-	const alreadyX11 = isRunningUnderX11(process.argv, linuxGpuDecision);
-	const fallback: 'x11' | 'software' =
-		process.env.DISPLAY && !alreadyX11 ? 'x11' : 'software';
-	updateRuntimePrefs({ gpuFallback: fallback, at: Date.now() }, safeUserDataDir());
-	diagLog.log('gpu_crash_relaunch', {
-		fallback,
-		reason: details.reason,
-		exit_code: details.exitCode
+
+	const isCrash = details.reason !== 'clean-exit' || details.exitCode !== 0;
+
+	if (!workspaceReadySeen) {
+		if (
+			process.platform !== 'linux' ||
+			isHeadless ||
+			relaunchingForGpuFallback ||
+			!isCrash ||
+			process.argv.includes('--repose-gpu-fallback')
+		) {
+			return;
+		}
+		relaunchingForGpuFallback = true;
+		const alreadyX11 = isRunningUnderX11(process.argv, linuxGpuDecision);
+		const fallback: 'x11' | 'software' =
+			process.env.DISPLAY && !alreadyX11 ? 'x11' : 'software';
+		updateRuntimePrefs({ gpuFallback: fallback, at: Date.now() }, safeUserDataDir());
+		diagLog.log('gpu_crash_relaunch', {
+			fallback,
+			reason: details.reason,
+			exit_code: details.exitCode
+		});
+		traceStartup('gpu_crash_relaunch', {
+			fallback,
+			reason: details.reason,
+			exit_code: details.exitCode
+		});
+		delete process.env.REPOSE_DESKTOP_WRAPPER_OZONE;
+		app.relaunch({ args: buildGpuFallbackRelaunchArgs(process.argv, fallback) });
+		app.exit(0);
+		return;
+	}
+
+	repaintAllOpenWindows();
+	if (!isCrash) {
+		return;
+	}
+
+	const isSoftwareMode = Boolean(
+		linuxGpuDecision?.disableGpu || isHeadless || process.argv.includes('--disable-gpu')
+	);
+	const outcome = midSessionGpuCrashTracker.recordCrash({
+		platform: process.platform,
+		isSoftwareMode,
+		isHeadless
 	});
-	traceStartup('gpu_crash_relaunch', {
-		fallback,
-		reason: details.reason,
-		exit_code: details.exitCode
-	});
-	delete process.env.REPOSE_DESKTOP_WRAPPER_OZONE;
-	app.relaunch({ args: buildGpuFallbackRelaunchArgs(process.argv, fallback) });
-	app.exit(0);
+
+	if (outcome.action === 'relaunch-software' && !relaunchingForGpuFallback) {
+		relaunchingForGpuFallback = true;
+		updateRuntimePrefs({ gpuFallback: 'software', at: Date.now() }, safeUserDataDir());
+		diagLog.log('gpu_mid_session_relaunch_software', {
+			crashes_in_window: outcome.crashesInWindow,
+			reason: details.reason,
+			exit_code: details.exitCode
+		});
+		delete process.env.REPOSE_DESKTOP_WRAPPER_OZONE;
+		delete process.env.REPOSE_DESKTOP_LATCH_INCREMENTED;
+		void shutdown().finally(() => {
+			app.relaunch({ args: buildGpuFallbackRelaunchArgs(process.argv, 'software') });
+			app.exit(0);
+		});
+		return;
+	}
+
+	if (
+		details.reason === 'crashed' ||
+		details.reason === 'oom' ||
+		details.reason === 'killed'
+	) {
+		if (postGpuCrashRepaintTimer) {
+			clearTimeout(postGpuCrashRepaintTimer);
+		}
+		postGpuCrashRepaintTimer = setTimeout(() => {
+			postGpuCrashRepaintTimer = null;
+			if (!quitting) {
+				repaintAllOpenWindows();
+			}
+		}, 350);
+	}
 });
 
 app.on('second-instance', (_event, argv) => {
@@ -1233,8 +1549,14 @@ void app.whenReady().then(async () => {
 		version: app.getVersion(),
 		platform: process.platform,
 		arch: process.arch,
-		gpu: linuxGpuDecision?.reason ?? (isHeadless ? 'headless' : 'native')
+		gpu: linuxGpuDecision?.reason ?? (isHeadless ? 'headless' : 'native'),
+		disable_gpu_compositing: linuxGpuDecision?.disableGpuCompositing ?? isHeadless
 	});
+
+	powerMonitor.on('resume', onPowerResume);
+	powerMonitor.on('unlock-screen', onPowerUnlock);
+	screen.on('display-metrics-changed', onDisplayMetricsChanged);
+	displayRecoveryListenersRegistered = true;
 
 	updater = new DesktopUpdater({
 		currentVersion: app.getVersion(),

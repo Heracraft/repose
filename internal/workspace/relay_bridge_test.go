@@ -532,3 +532,195 @@ else:
 		t.Fatalf("expected completed turn event after steer, got sequence: %+v", turnEv)
 	}
 }
+
+func TestRelayBridgeSocketOwnershipAndSelfHealing(t *testing.T) {
+	// 1. Local mode without SocketPath or explicit RelayBridgeSocket must NEVER
+	// claim /run/repose/workspace/relay.sock (even when /run/repose/workspace exists).
+	if got := defaultWorkspaceRelaySocket(Config{Mode: "local"}); got != "" {
+		t.Fatalf("defaultWorkspaceRelaySocket(local) = %q, want empty", got)
+	}
+	if got := defaultWorkspaceRelaySocket(Config{Mode: "hosted"}); got != defaultRelayBridgeSocketPath {
+		t.Fatalf("defaultWorkspaceRelaySocket(hosted) = %q, want %q", got, defaultRelayBridgeSocketPath)
+	}
+
+	tmp := t.TempDir()
+	// 2. An unstarted server (like --selfcheck or unit tests) must NEVER remove
+	// an existing file at RelayBridgeSocket when Close() runs.
+	sentinelSock := filepath.Join(tmp, "live-relay.sock")
+	if err := os.WriteFile(sentinelSock, []byte("live"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	unstarted := NewServer(Config{
+		RepoRoot:          tmp,
+		HomeDir:           tmp,
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: sentinelSock,
+	})
+	unstarted.hooksSocketPath = ""
+	unstarted.Close()
+	if _, err := os.Stat(sentinelSock); err != nil {
+		t.Fatalf("unstarted server Close() must not remove existing relay socket: %v", err)
+	}
+
+	// 3. A started relayBridge must self-heal if its socket is externally unlinked,
+	// and Close() must NOT remove a replacement file owned by another process.
+	var syncCount int
+	var syncMu sync.Mutex
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, _ *http.Request) {
+		syncMu.Lock()
+		syncCount++
+		syncMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	hooksSock := startMockHooksSocket(t, mux)
+	bridgeSock := filepath.Join(tmp, "rebound-relay.sock")
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	srv := NewServer(Config{
+		RepoRoot:          tmp,
+		HomeDir:           tmp,
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	// Wait until initial socket is bound.
+	if srv.relayBridge.SocketPath() != bridgeSock {
+		t.Fatalf("expected bridge socket %q, got %q", bridgeSock, srv.relayBridge.SocketPath())
+	}
+	if _, err := os.Lstat(bridgeSock); err != nil {
+		t.Fatalf("lstat initial bridge socket: %v", err)
+	}
+
+	// Simulate an external process unlinking relay.sock out from under repose-workspace.
+	if err := os.Remove(bridgeSock); err != nil {
+		t.Fatalf("remove bridge socket: %v", err)
+	}
+	if _, err := os.Lstat(bridgeSock); !os.IsNotExist(err) {
+		t.Fatalf("expected bridge socket to be missing before SyncNow, got %v", err)
+	}
+
+	// SyncNow must detect the missing socket, transparently rebind it, and
+	// serve requests again on the restored Unix socket.
+	srv.relayBridge.SyncNow(runCtx)
+	if _, err := os.Lstat(bridgeSock); err != nil {
+		t.Fatalf("expected SyncNow to self-heal missing bridge socket: %v", err)
+	}
+	healedClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", bridgeSock)
+			},
+		},
+		Timeout: 2 * time.Second,
+	}
+	evReq, _ := http.NewRequestWithContext(runCtx, http.MethodPost, "http://workspace/internal/relay/event", strings.NewReader(`{"type":"relay.peers"}`))
+	evResp, err := healedClient.Do(evReq)
+	if err != nil {
+		t.Fatalf("POST /internal/relay/event on self-healed socket failed: %v", err)
+	}
+	_ = evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /internal/relay/event on self-healed socket status = %d, want 200", evResp.StatusCode)
+	}
+
+	// Now replace bridgeSock with another file and verify Close() leaves the
+	// replacement file untouched (inode ownership guard).
+	if err := os.Remove(bridgeSock); err != nil {
+		t.Fatalf("remove healed socket: %v", err)
+	}
+	if err := os.WriteFile(bridgeSock, []byte("other-owner"), 0o600); err != nil {
+		t.Fatalf("write replacement file: %v", err)
+	}
+	srv.Close()
+	gotBytes, err := os.ReadFile(bridgeSock)
+	if err != nil || string(gotBytes) != "other-owner" {
+		t.Fatalf("Close() must not unlink a socket file owned by another inode; err=%v data=%q", err, string(gotBytes))
+	}
+}
+
+func TestRelayBridgeEnsureTokenSyncedFlushesImmediately(t *testing.T) {
+	tmp := t.TempDir()
+	var (
+		mu         sync.Mutex
+		syncTokens []map[string]string
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, r *http.Request) {
+		var req relay.WorkspaceSyncRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			toks := make(map[string]string, len(req.Peers))
+			for _, p := range req.Peers {
+				toks[p.ThreadID] = p.Token
+			}
+			mu.Lock()
+			syncTokens = append(syncTokens, toks)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	hooksSock := startMockHooksSocket(t, mux)
+	bridgeSock := filepath.Join(tmp, "relay.sock")
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	srv := NewServer(Config{
+		RepoRoot:          tmp,
+		HomeDir:           tmp,
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	localSlug := srv.fleet.LocalSlug()
+	th, err := srv.runner.CreateThread(runCtx, localSlug, CreateThreadRequest{
+		Title: "Sync Token Thread",
+		Agent: AgentAgy,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	tok := srv.relayBridge.EnsureTokenSynced(runCtx, th.ID)
+	if len(tok) < 32 {
+		t.Fatalf("expected 256-bit token, got len=%d", len(tok))
+	}
+
+	mu.Lock()
+	var found bool
+	for _, snap := range syncTokens {
+		if snap[th.ID] == tok {
+			found = true
+			break
+		}
+	}
+	beforeCount := len(syncTokens)
+	mu.Unlock()
+	if !found {
+		t.Fatalf("EnsureTokenSynced must synchronously flush the token to guestd before returning")
+	}
+
+	// Second call with the already-confirmed token should not force an extra sync.
+	tok2 := srv.relayBridge.EnsureTokenSynced(runCtx, th.ID)
+	if tok2 != tok {
+		t.Fatalf("expected stable token, got %q != %q", tok2, tok)
+	}
+	mu.Lock()
+	afterCount := len(syncTokens)
+	mu.Unlock()
+	if afterCount != beforeCount {
+		t.Fatalf("expected no redundant sync for already-confirmed token (%d -> %d)", beforeCount, afterCount)
+	}
+}

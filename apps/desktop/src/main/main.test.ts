@@ -492,7 +492,7 @@ describe('linuxGpu & startup hardening', () => {
 	});
 
 	it('selects explicit x11/wayland/software modes safely without ozone-platform-hint=auto', () => {
-		// Hybrid Intel+NVIDIA on Wayland + XWayland DISPLAY -> explicit x11.
+		// Hybrid Intel+NVIDIA on Wayland + XWayland DISPLAY -> explicit x11 + disableGpuCompositing.
 		expect(
 			resolveLinuxOzoneAndGpu({
 				argv: ['electron'],
@@ -500,9 +500,53 @@ describe('linuxGpu & startup hardening', () => {
 				isHeadless: false,
 				isHybridIntelNvidia: true
 			})
-		).toMatchObject({ ozonePlatform: 'x11', disableGpu: false, reason: 'hybrid_intel_nvidia_xwayland' });
+		).toMatchObject({
+			ozonePlatform: 'x11',
+			disableGpu: false,
+			disableGpuCompositing: true,
+			reason: 'hybrid_intel_nvidia_xwayland'
+		});
 
-		// Hybrid Intel+NVIDIA on pure Wayland (no DISPLAY) -> wayland + disableGpu.
+		// Wrapper-injected --ozone-platform=x11 --disable-gpu-compositing does NOT escalate to full disableGpu.
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: [
+					'repose-desktop-bin',
+					'--ozone-platform=x11',
+					'--disable-gpu-compositing',
+					'--password-store=basic'
+				],
+				env: {
+					WAYLAND_DISPLAY: 'wayland-0',
+					DISPLAY: ':0',
+					REPOSE_DESKTOP_WRAPPER_OZONE: '1'
+				},
+				isHeadless: false,
+				isHybridIntelNvidia: true
+			})
+		).toMatchObject({
+			ozonePlatform: 'x11',
+			disableGpu: false,
+			disableGpuCompositing: true,
+			reason: 'hybrid_intel_nvidia_xwayland'
+		});
+
+		// Explicit --enable-gpu-compositing overrides hybrid default disableGpuCompositing.
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: ['electron', '--enable-gpu-compositing'],
+				env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
+				isHeadless: false,
+				isHybridIntelNvidia: true
+			})
+		).toMatchObject({
+			ozonePlatform: 'x11',
+			disableGpu: false,
+			disableGpuCompositing: false,
+			reason: 'hybrid_intel_nvidia_xwayland'
+		});
+
+		// Hybrid Intel+NVIDIA on pure Wayland (no DISPLAY) -> wayland + disableGpu + disableGpuCompositing.
 		expect(
 			resolveLinuxOzoneAndGpu({
 				argv: ['electron'],
@@ -513,6 +557,7 @@ describe('linuxGpu & startup hardening', () => {
 		).toMatchObject({
 			ozonePlatform: 'wayland',
 			disableGpu: true,
+			disableGpuCompositing: true,
 			reason: 'hybrid_intel_nvidia_pure_wayland_software'
 		});
 
@@ -524,9 +569,14 @@ describe('linuxGpu & startup hardening', () => {
 				isHeadless: false,
 				isHybridIntelNvidia: false
 			})
-		).toMatchObject({ ozonePlatform: 'x11', disableGpu: false, reason: 'x11' });
+		).toMatchObject({
+			ozonePlatform: 'x11',
+			disableGpu: false,
+			disableGpuCompositing: false,
+			reason: 'x11'
+		});
 
-		// Non-hybrid Wayland -> explicit wayland.
+		// Non-hybrid Wayland -> explicit wayland with GPU compositing enabled by default.
 		expect(
 			resolveLinuxOzoneAndGpu({
 				argv: ['electron'],
@@ -537,11 +587,27 @@ describe('linuxGpu & startup hardening', () => {
 		).toMatchObject({
 			ozonePlatform: 'wayland',
 			disableGpu: false,
+			disableGpuCompositing: false,
 			enableWaylandFeatures: true,
 			reason: 'wayland'
 		});
 
-		// REPOSE_DESKTOP_GPU=wayland overrides hybrid auto-fallback.
+		// Explicit --disable-gpu-compositing on non-hybrid disables compositing without full disableGpu.
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: ['electron', '--disable-gpu-compositing'],
+				env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
+				isHeadless: false,
+				isHybridIntelNvidia: false
+			})
+		).toMatchObject({
+			ozonePlatform: 'wayland',
+			disableGpu: false,
+			disableGpuCompositing: true,
+			reason: 'wayland'
+		});
+
+		// REPOSE_DESKTOP_GPU=wayland / x11 / software override hybrid auto-fallback cleanly.
 		expect(
 			resolveLinuxOzoneAndGpu({
 				argv: ['electron'],
@@ -549,7 +615,40 @@ describe('linuxGpu & startup hardening', () => {
 				isHeadless: false,
 				isHybridIntelNvidia: true
 			})
-		).toMatchObject({ ozonePlatform: 'wayland', disableGpu: false, reason: 'env_wayland' });
+		).toMatchObject({
+			ozonePlatform: 'wayland',
+			disableGpu: false,
+			disableGpuCompositing: false,
+			reason: 'env_wayland'
+		});
+
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: ['electron'],
+				env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0', REPOSE_DESKTOP_GPU: 'x11' },
+				isHeadless: false,
+				isHybridIntelNvidia: true
+			})
+		).toMatchObject({
+			ozonePlatform: 'x11',
+			disableGpu: false,
+			disableGpuCompositing: false,
+			reason: 'env_x11'
+		});
+
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: ['electron'],
+				env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0', REPOSE_DESKTOP_GPU: 'software' },
+				isHeadless: false,
+				isHybridIntelNvidia: true
+			})
+		).toMatchObject({
+			ozonePlatform: 'wayland',
+			disableGpu: true,
+			disableGpuCompositing: true,
+			reason: 'env_software'
+		});
 
 		// User explicit --ozone-platform=wayland CLI flag is respected.
 		expect(
@@ -559,7 +658,28 @@ describe('linuxGpu & startup hardening', () => {
 				isHeadless: false,
 				isHybridIntelNvidia: true
 			})
-		).toMatchObject({ ozonePlatform: null, userExplicitOzone: true, reason: 'cli_explicit_ozone' });
+		).toMatchObject({
+			ozonePlatform: null,
+			disableGpu: false,
+			disableGpuCompositing: false,
+			userExplicitOzone: true,
+			reason: 'cli_explicit_ozone'
+		});
+
+		expect(
+			resolveLinuxOzoneAndGpu({
+				argv: ['electron', '--ozone-platform=x11', '--disable-gpu-compositing'],
+				env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
+				isHeadless: false,
+				isHybridIntelNvidia: true
+			})
+		).toMatchObject({
+			ozonePlatform: null,
+			disableGpu: false,
+			disableGpuCompositing: true,
+			userExplicitOzone: true,
+			reason: 'cli_explicit_ozone'
+		});
 
 		// Persisted runtime-prefs gpuFallback overrides auto-detection.
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-prefs-test-'));
@@ -574,22 +694,60 @@ describe('linuxGpu & startup hardening', () => {
 					savedFallback: readRuntimePrefs(tmp).gpuFallback,
 					isHybridIntelNvidia: false
 				})
-			).toMatchObject({ ozonePlatform: 'x11', disableGpu: false, reason: 'saved_fallback_x11' });
+			).toMatchObject({
+				ozonePlatform: 'x11',
+				disableGpu: false,
+				disableGpuCompositing: false,
+				reason: 'saved_fallback_x11'
+			});
+
+			// Saved x11 fallback on hybrid Intel+NVIDIA still disables GPU compositing unless overridden.
+			expect(
+				resolveLinuxOzoneAndGpu({
+					argv: ['electron'],
+					env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
+					isHeadless: false,
+					savedFallback: readRuntimePrefs(tmp).gpuFallback,
+					isHybridIntelNvidia: true
+				})
+			).toMatchObject({
+				ozonePlatform: 'x11',
+				disableGpu: false,
+				disableGpuCompositing: true,
+				reason: 'saved_fallback_x11'
+			});
+
+			expect(
+				resolveLinuxOzoneAndGpu({
+					argv: ['electron', '--enable-gpu-compositing'],
+					env: { WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0' },
+					isHeadless: false,
+					savedFallback: readRuntimePrefs(tmp).gpuFallback,
+					isHybridIntelNvidia: true
+				})
+			).toMatchObject({
+				ozonePlatform: 'x11',
+				disableGpu: false,
+				disableGpuCompositing: false,
+				reason: 'saved_fallback_x11'
+			});
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 
-		// Relaunch arg builder strips old ozone flags cleanly.
+		// Relaunch arg builder strips old ozone and GPU flags cleanly.
 		expect(
 			buildGpuFallbackRelaunchArgs(
 				['repose-desktop-bin', '--ozone-platform=wayland', '--ozone-platform-hint', 'auto', '--trace-startup'],
 				'x11'
 			)
 		).toEqual(['--trace-startup', '--repose-gpu-fallback', '--ozone-platform=x11']);
-		expect(buildGpuFallbackRelaunchArgs(['repose-desktop-bin', '--ozone-platform', 'x11'], 'software')).toEqual([
-			'--repose-gpu-fallback',
-			'--disable-gpu'
-		]);
+		expect(
+			buildGpuFallbackRelaunchArgs(
+				['repose-desktop-bin', '--ozone-platform', 'x11', '--disable-gpu-compositing', '--enable-gpu-compositing'],
+				'software'
+			)
+		).toEqual(['--repose-gpu-fallback', '--disable-gpu']);
 
 		// Portable wrapper relaunch arg cleaner strips wrapper-injected flags while keeping user args.
 		expect(

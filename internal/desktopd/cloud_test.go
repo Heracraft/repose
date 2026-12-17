@@ -1195,10 +1195,13 @@ func TestCloudSSHWorkspaceFallbackBackoffAndMidFlightMasterPIDChange(t *testing.
 	projectsJSON := `[{"id":"p-kanali","slug":"kanali","name":"kanali","state":"running","class":"large","created_at":"` + now + `"}]`
 
 	var (
-		cloudRESTHits  atomic.Int32
-		cloudSSEHits   atomic.Int32
-		cloudPTYHits   atomic.Int32
-		ticketMintHits atomic.Int32
+		cloudRESTHits    atomic.Int32
+		cloudSSEHits     atomic.Int32
+		cloudPTYHits     atomic.Int32
+		ticketMintHits   atomic.Int32
+		cloudSSEOrigin   atomic.Value
+		cloudSSELastID   atomic.Value
+		cloudPTYOrigin   atomic.Value
 	)
 	apiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1221,11 +1224,22 @@ func TestCloudSSHWorkspaceFallbackBackoffAndMidFlightMasterPIDChange(t *testing.
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"events_path":"/v1/stream/events","pty_path":"/v1/stream/pty"}`))
 		case "/v1/stream/events":
+			if strings.TrimSpace(r.Header.Get("Origin")) == "" {
+				http.Error(w, `{"error":"that origin may not open a workspace stream"}`, http.StatusForbidden)
+				return
+			}
+			cloudSSEOrigin.Store(r.Header.Get("Origin"))
+			cloudSSELastID.Store(r.Header.Get("Last-Event-ID"))
 			cloudSSEHits.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, "event: fallback\ndata: {\"via\":\"cloud_sse\"}\n\n")
 		case "/v1/stream/pty":
+			if strings.TrimSpace(r.Header.Get("Origin")) == "" {
+				http.Error(w, `{"error":"that origin may not open a workspace stream"}`, http.StatusForbidden)
+				return
+			}
+			cloudPTYOrigin.Store(r.Header.Get("Origin"))
 			cloudPTYHits.Add(1)
 			wsConn, brw, err := acceptWSBinary(w, r)
 			if err != nil {
@@ -1291,12 +1305,25 @@ func TestCloudSSHWorkspaceFallbackBackoffAndMidFlightMasterPIDChange(t *testing.
 		t.Fatalf("expected 4 cloud fallback REST hits, got %d", cloudRESTHits.Load())
 	}
 
-	// SSE & PTY also fall back seamlessly during cooldown.
-	sseResp := authedReq(t, http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/events/stream", info.Token, nil)
+	// SSE & PTY also fall back seamlessly during cooldown, forwarding Origin and Last-Event-ID.
+	sseReq, _ := http.NewRequest(http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/events/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+info.Token)
+	sseReq.Header.Set("Last-Event-ID", "42")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE fallback request: %v", err)
+	}
 	sseBody, _ := io.ReadAll(sseResp.Body)
 	_ = sseResp.Body.Close()
 	if sseResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBody), "cloud_sse") {
 		t.Fatalf("SSE fallback failed: %d %q", sseResp.StatusCode, sseBody)
+	}
+	wantOrigin := cloudStreamOrigin(apiTS.URL + "/v1")
+	if got, _ := cloudSSEOrigin.Load().(string); got != wantOrigin {
+		t.Fatalf("cloud SSE Origin = %q, want %q", got, wantOrigin)
+	}
+	if got, _ := cloudSSELastID.Load().(string); got != "42" {
+		t.Fatalf("cloud SSE Last-Event-ID = %q, want %q", got, "42")
 	}
 	ptyURL := "ws://" + info.Addr + "/desktop/v1/machines/kanali/workspace/ws/v1/pty?token=" + info.Token
 	pConn, pBR, err := dialUpstreamWS(context.Background(), ptyURL, nil, "")
@@ -1308,6 +1335,9 @@ func TestCloudSSHWorkspaceFallbackBackoffAndMidFlightMasterPIDChange(t *testing.
 	_ = pConn.Close()
 	if err != nil || string(pOut) != "cloud-pty:hi" {
 		t.Fatalf("PTY fallback echo = %q err=%v", pOut, err)
+	}
+	if got, _ := cloudPTYOrigin.Load().(string); got != wantOrigin {
+		t.Fatalf("cloud PTY Origin = %q, want %q", got, wantOrigin)
 	}
 	if cloudSSEHits.Load() != 1 || cloudPTYHits.Load() != 1 || ticketMintHits.Load() != 2 {
 		t.Fatalf("unexpected fallback counts: sse=%d pty=%d tickets=%d", cloudSSEHits.Load(), cloudPTYHits.Load(), ticketMintHits.Load())
@@ -2188,4 +2218,121 @@ func TestWorkspaceStatePrefersOIDCOverAPIToken(t *testing.T) {
 	if len(seenAuths) != 2 || seenAuths[0] != "Bearer oidc-valid-token" || seenAuths[1] != "Bearer oidc-valid-token" {
 		t.Fatalf("expected OIDC bearer token preferred on GET and PUT, saw %v", seenAuths)
 	}
+}
+
+func TestCloudStreamOrigin(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"https://api.repose.run/v1", "https://repose.run"},
+		{"https://api.repose.run:443/v1", "https://repose.run"},
+		{"http://api.repose.run:80/v1", "http://repose.run"},
+		{"https://api.repose.run:8443/v1", "https://repose.run:8443"},
+		{"https://API.REPOSE.RUN/v1", "https://repose.run"},
+		{"https://api.staging.repose.run/v1", "https://staging.repose.run"},
+		{"https://repose.run/v1", "https://repose.run"},
+		{"http://127.0.0.1:41234/v1", "http://127.0.0.1:41234"},
+		{"http://api.localhost:8080/v1", "http://localhost:8080"},
+		{"http://[::1]:8080/v1", "http://[::1]:8080"},
+		{"http://[::1]:80/v1", "http://[::1]"},
+		{"", "https://repose.run"},
+	}
+	for _, tc := range cases {
+		if got := cloudStreamOrigin(tc.in); got != tc.want {
+			t.Errorf("cloudStreamOrigin(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTryProxySSHWorkspaceSSEMidStreamReadErrorInvalidatesTunnel(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	projectsJSON := `[{"id":"p-kanali","slug":"kanali","name":"kanali","state":"running","class":"large","created_at":"` + now + `"}]`
+
+	apiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/me":
+			_, _ = w.Write([]byte(`{"id":"u1","handle":"dev","email":"dev@example.com"}`))
+		case "/v1/projects":
+			_, _ = w.Write([]byte(projectsJSON))
+		case "/v1/questions":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiTS.Close()
+
+	guestMux := http.NewServeMux()
+	guestMux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	guestMux.HandleFunc("/api/v1/events/stream", func(w http.ResponseWriter, _ *http.Request) {
+		// Write headers + one chunked SSE event, then hijack and abruptly close the
+		// raw socket without a terminating chunk so resp.Body.Read returns an
+		// unexpected-EOF error (simulating a dead SSH tunnel mid-stream).
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "event: thread.updated\ndata: {\"id\":\"t1\"}\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	})
+
+	var cancelCalls atomic.Int32
+	_, cb, info, base := newHookedCloudServer(t, apiTS.URL+"/v1", func(cb *cloudBackend) {
+		cb.ensureSSHFn = func(context.Context, *cli.Env, *cli.Project) (cli.SSHTarget, error) {
+			return cli.HostSSHTarget("kanali"), nil
+		}
+		cb.sshMasterPIDFn = func(context.Context, cli.SSHTarget) int { return 9001 }
+		cb.checkSSHMasterFn = func(context.Context, cli.SSHTarget, time.Duration) (int, bool) { return 9001, true }
+		cb.forwardUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+			startMockUnixWorkspaceServer(t, localSock, guestMux)
+			return nil
+		}
+		cb.cancelUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+			cancelCalls.Add(1)
+			_ = os.Remove(localSock)
+			return nil
+		}
+	})
+
+	p, err := cb.resolveProject(context.Background(), "kanali")
+	if err != nil {
+		t.Fatalf("resolveProject: %v", err)
+	}
+	if _, err := cb.acquireWorkspaceTunnel(context.Background(), p); err != nil {
+		t.Fatalf("acquireWorkspaceTunnel: %v", err)
+	}
+
+	sseResp := authedReq(t, http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/events/stream", info.Token, nil)
+	sseBody, _ := io.ReadAll(sseResp.Body)
+	_ = sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBody), `"id":"t1"`) {
+		t.Fatalf("expected initial SSE frame before drop, got %d %q", sseResp.StatusCode, sseBody)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cb.mu.RLock()
+		rt := cb.runtimes["kanali"]
+		cleared := rt == nil || rt.wsTunnel == nil
+		cb.mu.RUnlock()
+		if cleared && cancelCalls.Load() >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cb.mu.RLock()
+	rt := cb.runtimes["kanali"]
+	stillWarm := rt != nil && rt.wsTunnel != nil
+	cb.mu.RUnlock()
+	t.Fatalf("expected mid-stream SSH SSE read error to invalidate cached tunnel (stillWarm=%v cancelCalls=%d)", stillWarm, cancelCalls.Load())
 }

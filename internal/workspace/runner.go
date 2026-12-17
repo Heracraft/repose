@@ -281,6 +281,12 @@ func (r *ThreadRunner) triggerRelaySync() {
 	}
 }
 
+func (r *ThreadRunner) syncRelayNow(ctx context.Context) {
+	if b := r.getRelayBridge(); b != nil {
+		b.SyncIfStarted(ctx)
+	}
+}
+
 func (r *ThreadRunner) revokeRelayThread(machine, threadID string) {
 	if r == nil || !r.fleet.IsLocal(machine) {
 		return
@@ -4668,7 +4674,7 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			// Per-turn CLI runners (claude, codex fallback, pi) authenticate via
 			// kernel /proc ancestry against synchronously tracked ActivePIDs (I-2340).
 			if spec.Agent == AgentAgy || spec.Agent == AgentGemini || spec.Agent == AgentOpenCode {
-				spec.RelayToken = b.TokenForThread(threadID)
+				spec.RelayToken = b.EnsureTokenSynced(ctx, threadID)
 			}
 			var trackedPID int
 			spec.OnProcessPID = func(pid int) {

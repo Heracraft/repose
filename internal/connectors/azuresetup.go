@@ -19,7 +19,7 @@ const (
 	AzureRoleStorageQueueDataReader      = "19e7f393-937e-4f77-808e-94535e297925"
 	AzureRoleStorageTableDataReader      = "76199698-9eea-4c19-bc75-cec21354c6b6"
 	AzureRoleStorageBlobDataContributor  = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
-	AzureRoleStorageQueueDataContributor = "974c5e8b-45b9-4653-8182-fb8747d958d5"
+	AzureRoleStorageQueueDataContributor = "974c5e8b-45b9-4653-ba55-5f855dd0fb88"
 	AzureRoleStorageTableDataContributor = "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3"
 	AzureRoleAcrPull                     = "7f951dda-4ed3-4680-a7ca-43fe172d538d"
 	AzureRoleAcrPush                     = "8311e382-0749-4cb8-b61a-304f252e45ec"

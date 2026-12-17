@@ -3,7 +3,10 @@ package workspace
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -233,5 +236,276 @@ func TestAgyACPIdleReaperClosesProcess(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		proc.shutdown()
 		t.Fatal("expected idle reaper to shut down agyACPProcess after idleTimeout")
+	}
+}
+
+func writeFakeACPStub(t *testing.T, dir, name, logPath string, rejectProcessPerSession bool) string {
+	t.Helper()
+	rejectFlag := "False"
+	if rejectProcessPerSession {
+		rejectFlag = "True"
+	}
+	script := `#!/usr/bin/env python3
+import json, os, sys
+
+log_path = ` + jsonStringLit(logPath) + `
+reject_pps = ` + rejectFlag + `
+
+if reject_pps and "--process-per-session" in sys.argv:
+    sys.stderr.write("unknown flag: --process-per-session\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+def record(ev):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(ev) + "\n")
+        f.flush()
+
+record({"event": "start", "pid": os.getpid(), "argv": sys.argv[1:]})
+seq = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if mid is None:
+        continue
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"sessionCapabilities": {"resume": {}, "close": {}, "load": {}}},
+        }}
+    elif method in ("session/new", "session/resume", "session/load"):
+        seq += 1
+        sid = params.get("sessionId") or f"sess-{os.getpid()}-{seq}"
+        toks = []
+        for s in (params.get("mcpServers") or []):
+            for e in (s.get("env") or []):
+                if e.get("name") == "REPOSE_RELAY_TOKEN":
+                    toks.append(e.get("value", ""))
+        record({"event": method, "pid": os.getpid(), "sid": sid, "tokens": toks})
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}
+    elif method == "session/close":
+        record({"event": "session/close", "pid": os.getpid(), "sid": params.get("sessionId", "")})
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}},
+        }) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+`
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake acp stub: %v", err)
+	}
+	return p
+}
+
+func jsonStringLit(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func newTestACPTestRunner(t *testing.T) *ThreadRunner {
+	t.Helper()
+	broker := NewEventBroker()
+	t.Cleanup(broker.Close)
+	fleet := NewFleetManager(t.TempDir(), "", false, broker)
+	gov := NewGovernanceManager(fleet.LocalSlug(), false, broker)
+	scanner := NewTranscriptScanner(t.TempDir())
+	runner := NewThreadRunner(fleet, gov, scanner, broker, false)
+	t.Cleanup(runner.Close)
+	return runner
+}
+
+func TestAgyACPProcessPerSessionFallbackAndLRUEviction(t *testing.T) {
+	// 1. Default agy ACP launches with --process-per-session and evicts LRU idle
+	// sessions via session/close before opening a new session when maxWarmIdleSessions=1.
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "agy.jsonl")
+	writeFakeACPStub(t, binDir, "agy", logPath, false)
+	// Ensure repose-mcp exists on PATH so acpRelayMCPServers emits REPOSE_RELAY_TOKEN.
+	fakeMCP := filepath.Join(binDir, "repose-mcp")
+	if err := os.WriteFile(fakeMCP, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake repose-mcp: %v", err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	runner := newTestACPTestRunner(t)
+	mgr := newAgentACPManager(runner, AgentAgy, t.TempDir())
+	mgr.maxWarmIdleSessions = 1
+	defer mgr.Close()
+
+	ctx := context.Background()
+	r1, err := mgr.RunTurn(ctx, "kanali", "thr-1", "turn-1", cliRunSpec{
+		Agent:      AgentAgy,
+		WorkDir:    t.TempDir(),
+		Prompt:     "hello 1",
+		AccessMode: AccessFull,
+		RelayToken: "tok-thread-1-11111111111111111111111111111111",
+	})
+	if err != nil || r1.ErrMsg != "" || r1.SessionID == "" {
+		t.Fatalf("turn 1 failed: res=%+v err=%v", r1, err)
+	}
+
+	r2, err := mgr.RunTurn(ctx, "kanali", "thr-2", "turn-2", cliRunSpec{
+		Agent:      AgentAgy,
+		WorkDir:    t.TempDir(),
+		Prompt:     "hello 2",
+		AccessMode: AccessFull,
+		RelayToken: "tok-thread-2-22222222222222222222222222222222",
+	})
+	if err != nil || r2.ErrMsg != "" || r2.SessionID == "" {
+		t.Fatalf("turn 2 failed: res=%+v err=%v", r2, err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read agy log: %v", err)
+	}
+	var sawPPS, sawClosedFirst bool
+	var events []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev struct {
+			Event string   `json:"event"`
+			Argv  []string `json:"argv"`
+			SID   string   `json:"sid"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		events = append(events, ev.Event+":"+ev.SID)
+		if ev.Event == "start" {
+			for _, a := range ev.Argv {
+				if a == "--process-per-session" {
+					sawPPS = true
+				}
+			}
+		}
+		if ev.Event == "session/close" && ev.SID == r1.SessionID {
+			sawClosedFirst = true
+		}
+	}
+	if !sawPPS {
+		t.Fatalf("expected agy ACP to pass --process-per-session, log:\n%s", string(raw))
+	}
+	if !sawClosedFirst {
+		t.Fatalf("expected maxWarmIdleSessions=1 to close idle session %q before loading session 2; events=%v", r1.SessionID, events)
+	}
+
+	// 2. Older agy binary rejecting --process-per-session transparently falls back.
+	oldBinDir := t.TempDir()
+	oldLog := filepath.Join(t.TempDir(), "old-agy.jsonl")
+	writeFakeACPStub(t, oldBinDir, "agy", oldLog, true)
+	if err := os.WriteFile(filepath.Join(oldBinDir, "repose-mcp"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake repose-mcp: %v", err)
+	}
+	t.Setenv("PATH", oldBinDir+":"+os.Getenv("PATH"))
+
+	oldMgr := newAgentACPManager(runner, AgentAgy, t.TempDir())
+	defer oldMgr.Close()
+	rOld, err := oldMgr.RunTurn(ctx, "kanali", "thr-old", "turn-old", cliRunSpec{
+		Agent:      AgentAgy,
+		WorkDir:    t.TempDir(),
+		Prompt:     "hello old",
+		AccessMode: AccessFull,
+	})
+	if err != nil || rOld.ErrMsg != "" {
+		t.Fatalf("expected graceful fallback when --process-per-session is unsupported, got res=%+v err=%v", rOld, err)
+	}
+	oldMgr.mu.Lock()
+	fellBack := oldMgr.noProcessPerSession
+	oldMgr.mu.Unlock()
+	if !fellBack {
+		t.Fatalf("expected noProcessPerSession=true after fallback")
+	}
+}
+
+func TestOpenCodeACPIsolatesProcessPerThreadAndEvictsLRU(t *testing.T) {
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "opencode.jsonl")
+	writeFakeACPStub(t, binDir, "opencode", logPath, false)
+	if err := os.WriteFile(filepath.Join(binDir, "repose-mcp"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake repose-mcp: %v", err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	runner := newTestACPTestRunner(t)
+	mgr := newAgentACPManager(runner, AgentOpenCode, t.TempDir())
+	mgr.maxWarmIdleSessions = 2
+	defer mgr.Close()
+
+	ctx := context.Background()
+	tok1 := "tok-opencode-1-111111111111111111111111111111"
+	tok2 := "tok-opencode-2-222222222222222222222222222222"
+	tok3 := "tok-opencode-3-333333333333333333333333333333"
+
+	if r1, err := mgr.RunTurn(ctx, "kanali", "thr-oc-1", "t1", cliRunSpec{
+		Agent: AgentOpenCode, WorkDir: t.TempDir(), Prompt: "one", RelayToken: tok1,
+	}); err != nil || r1.ErrMsg != "" {
+		t.Fatalf("opencode turn 1: res=%+v err=%v", r1, err)
+	}
+	if r2, err := mgr.RunTurn(ctx, "kanali", "thr-oc-2", "t2", cliRunSpec{
+		Agent: AgentOpenCode, WorkDir: t.TempDir(), Prompt: "two", RelayToken: tok2,
+	}); err != nil || r2.ErrMsg != "" {
+		t.Fatalf("opencode turn 2: res=%+v err=%v", r2, err)
+	}
+
+	pids := mgr.PIDs()
+	if len(pids) != 2 || pids[0] == pids[1] {
+		t.Fatalf("expected 2 distinct isolated opencode ACP processes, got pids=%v", pids)
+	}
+
+	// Opening a 3rd thread with maxWarmIdleSessions=2 must evict the LRU idle process (thr-oc-1).
+	if r3, err := mgr.RunTurn(ctx, "kanali", "thr-oc-3", "t3", cliRunSpec{
+		Agent: AgentOpenCode, WorkDir: t.TempDir(), Prompt: "three", RelayToken: tok3,
+	}); err != nil || r3.ErrMsg != "" {
+		t.Fatalf("opencode turn 3: res=%+v err=%v", r3, err)
+	}
+	pidsAfter := mgr.PIDs()
+	if len(pidsAfter) > 2 {
+		t.Fatalf("expected LRU eviction to cap opencode processes at 2, got pids=%v", pidsAfter)
+	}
+
+	// Verify each opencode PID only ever saw ONE thread's token (zero cross-thread clobbering).
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read opencode log: %v", err)
+	}
+	tokensByPID := make(map[int]map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var ev struct {
+			Event  string   `json:"event"`
+			PID    int      `json:"pid"`
+			Tokens []string `json:"tokens"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.Event != "session/new" {
+			continue
+		}
+		if tokensByPID[ev.PID] == nil {
+			tokensByPID[ev.PID] = make(map[string]bool)
+		}
+		for _, tok := range ev.Tokens {
+			tokensByPID[ev.PID][tok] = true
+		}
+	}
+	if len(tokensByPID) < 3 {
+		t.Fatalf("expected 3 distinct opencode processes across 3 threads, got %v", tokensByPID)
+	}
+	for pid, toks := range tokensByPID {
+		if len(toks) != 1 {
+			t.Fatalf("opencode pid %d saw multiple thread tokens: %v", pid, toks)
+		}
 	}
 }

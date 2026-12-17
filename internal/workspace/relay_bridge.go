@@ -42,10 +42,14 @@ type bridgePeerKey struct{}
 type relayBridge struct {
 	server *Server
 
+	sockMu     sync.Mutex // serializes startSocket / ensureSocketHealthy / Close socket lifecycle
 	mu         sync.Mutex
 	socketPath string
 	listener   net.Listener
 	httpSrv    *http.Server
+	started    bool
+	bound      bool
+	boundInfo  os.FileInfo
 	closed     bool
 
 	// Per-thread ephemeral 256-bit random capability tokens, revoked on
@@ -55,6 +59,8 @@ type relayBridge struct {
 	activePIDs map[string]map[int]struct{}
 	// Thread IDs known to have been synced to guestd at least once.
 	syncedThreads map[string]bool
+	// Last capability token confirmed synced to guestd per thread_id.
+	syncedTokens map[string]string
 	// Optional extra daemon PIDs for package tests simulating shared daemons.
 	testDaemonPIDs []relay.WorkspaceDaemonPID
 
@@ -69,6 +75,7 @@ func newRelayBridge(s *Server, socketPath string) *relayBridge {
 		tokens:        make(map[string]string),
 		activePIDs:    make(map[string]map[int]struct{}),
 		syncedThreads: make(map[string]bool),
+		syncedTokens:  make(map[string]string),
 		syncCh:        make(chan struct{}, 1),
 		turnEvCh:      make(chan relay.WorkspaceTurnEvent, 64),
 	}
@@ -84,11 +91,9 @@ func defaultWorkspaceRelaySocket(cfg Config) string {
 	if cfg.SocketPath != "" {
 		return filepath.Join(filepath.Dir(cfg.SocketPath), "relay.sock")
 	}
-	// If /run/repose/workspace exists and is writable, bind there in local mode too.
-	dir := filepath.Dir(defaultRelayBridgeSocketPath)
-	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
-		return defaultRelayBridgeSocketPath
-	}
+	// Never claim /run/repose/workspace/relay.sock in local dev or test mode:
+	// on a repose machine that path is owned exclusively by the systemd-managed
+	// hosted repose-workspace daemon (DECISIONS I-2588).
 	return ""
 }
 
@@ -98,6 +103,13 @@ func (b *relayBridge) Start(ctx context.Context) {
 	if b == nil {
 		return
 	}
+	b.mu.Lock()
+	if b.closed || b.started {
+		b.mu.Unlock()
+		return
+	}
+	b.started = true
+	b.mu.Unlock()
 	if err := b.startSocket(); err != nil && b.server != nil && b.server.log != nil {
 		b.server.log.Warn("workspace relay bridge socket unavailable",
 			"event", "workspace_relay_bridge",
@@ -109,6 +121,12 @@ func (b *relayBridge) Start(ctx context.Context) {
 }
 
 func (b *relayBridge) startSocket() error {
+	b.sockMu.Lock()
+	defer b.sockMu.Unlock()
+	return b.startSocketLocked()
+}
+
+func (b *relayBridge) startSocketLocked() error {
 	b.mu.Lock()
 	sock := b.socketPath
 	if b.closed || sock == "" || b.listener != nil {
@@ -125,11 +143,17 @@ func (b *relayBridge) startSocket() error {
 	if err != nil {
 		return err
 	}
+	// Disable Go's unconditional unlink-on-Close so Close() and rebind never
+	// delete a replacement socket inode owned by another process (I-2588).
+	if ul, ok := l.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(sock, 0o600); err != nil {
 		_ = l.Close()
 		_ = os.Remove(sock)
 		return err
 	}
+	fi, statErr := os.Lstat(sock)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/relay/deliver", b.handleDeliver)
@@ -147,17 +171,87 @@ func (b *relayBridge) startSocket() error {
 	if b.closed {
 		b.mu.Unlock()
 		_ = l.Close()
-		_ = os.Remove(sock)
+		if statErr == nil {
+			if cur, err := os.Lstat(sock); err == nil && os.SameFile(fi, cur) {
+				_ = os.Remove(sock)
+			}
+		}
 		return nil
 	}
 	b.listener = l
 	b.httpSrv = srv
+	b.bound = true
+	b.boundInfo = fi
 	b.mu.Unlock()
 
 	go func() {
 		_ = srv.Serve(l)
 	}()
 	return nil
+}
+
+// ensureSocketHealthy checks that a bound relay bridge socket still points to
+// the exact inode created by this daemon and transparently rebinds if another
+// process unlinked or replaced it (DECISIONS I-2588).
+func (b *relayBridge) ensureSocketHealthy() {
+	b.sockMu.Lock()
+	defer b.sockMu.Unlock()
+
+	b.mu.Lock()
+	if b.closed || !b.started || b.socketPath == "" {
+		b.mu.Unlock()
+		return
+	}
+	sock := b.socketPath
+	ln := b.listener
+	srv := b.httpSrv
+	bound := b.bound
+	boundInfo := b.boundInfo
+	b.mu.Unlock()
+
+	if ln == nil {
+		if err := b.startSocketLocked(); err == nil && b.server != nil && b.server.log != nil {
+			b.server.log.Warn("workspace relay bridge socket restored",
+				"event", "workspace_relay_bridge",
+				"outcome", "restored",
+			)
+		}
+		return
+	}
+	if !bound || boundInfo == nil {
+		return
+	}
+	cur, err := os.Lstat(sock)
+	if err == nil && os.SameFile(boundInfo, cur) {
+		return
+	}
+
+	// Socket file disappeared or was replaced on disk: drop the orphaned
+	// listener and rebind our path so guestd deliveries recover automatically.
+	b.mu.Lock()
+	if b.closed || b.listener != ln {
+		b.mu.Unlock()
+		return
+	}
+	b.listener = nil
+	b.httpSrv = nil
+	b.bound = false
+	b.boundInfo = nil
+	b.mu.Unlock()
+
+	if srv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = srv.Shutdown(shutCtx)
+		cancel()
+	} else {
+		_ = ln.Close()
+	}
+	if err := b.startSocketLocked(); err == nil && b.server != nil && b.server.log != nil {
+		b.server.log.Warn("workspace relay bridge socket rebound after external removal",
+			"event", "workspace_relay_bridge",
+			"outcome", "rebound",
+		)
+	}
 }
 
 func (b *relayBridge) connContext(ctx context.Context, c net.Conn) context.Context {
@@ -192,11 +286,14 @@ func (b *relayBridge) authorizePeer(r *http.Request) bool {
 	return uid == 0 || int(uid) == os.Getuid()
 }
 
-// Close shuts down the bridge Unix socket, removes the socket file, and revokes all tokens.
+// Close shuts down the bridge Unix socket, removes the socket file only if
+// this instance bound it and still owns the inode, and revokes all tokens.
 func (b *relayBridge) Close() {
 	if b == nil {
 		return
 	}
+	b.sockMu.Lock()
+	defer b.sockMu.Unlock()
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -205,10 +302,15 @@ func (b *relayBridge) Close() {
 	b.closed = true
 	srv := b.httpSrv
 	sock := b.socketPath
+	wasBound := b.bound
+	boundInfo := b.boundInfo
 	b.httpSrv = nil
 	b.listener = nil
+	b.bound = false
+	b.boundInfo = nil
 	clear(b.tokens)
 	clear(b.activePIDs)
+	clear(b.syncedTokens)
 	b.mu.Unlock()
 
 	if srv != nil {
@@ -216,8 +318,12 @@ func (b *relayBridge) Close() {
 		_ = srv.Shutdown(shutCtx)
 		cancel()
 	}
-	if sock != "" {
-		_ = os.Remove(sock)
+	if wasBound && sock != "" {
+		if boundInfo == nil {
+			_ = os.Remove(sock)
+		} else if cur, err := os.Lstat(sock); err == nil && os.SameFile(boundInfo, cur) {
+			_ = os.Remove(sock)
+		}
 	}
 }
 
@@ -267,6 +373,42 @@ func (b *relayBridge) TokenForThread(threadID string) string {
 	return tok
 }
 
+// SyncIfStarted synchronously flushes current Workspace peers, tokens, and
+// shared daemon PIDs to guestd when the bridge is active (DECISIONS I-2588).
+func (b *relayBridge) SyncIfStarted(ctx context.Context) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	running := b.started && !b.closed
+	b.mu.Unlock()
+	if !running {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	b.SyncNow(syncCtx)
+	cancel()
+}
+
+// EnsureTokenSynced returns threadID's capability token and synchronously
+// flushes to guestd when the bridge is running and guestd has not yet
+// confirmed this exact token (DECISIONS I-2588).
+func (b *relayBridge) EnsureTokenSynced(ctx context.Context, threadID string) string {
+	tok := b.TokenForThread(threadID)
+	if tok == "" || b == nil {
+		return tok
+	}
+	b.mu.Lock()
+	needSync := b.started && !b.closed && b.syncedTokens[threadID] != tok
+	b.mu.Unlock()
+	if needSync {
+		syncCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		b.SyncNow(syncCtx)
+		cancel()
+	}
+	return tok
+}
+
 // RevokeThread deletes a thread's capability token and PID tracking and triggers sync.
 func (b *relayBridge) RevokeThread(threadID string) {
 	if b == nil || strings.TrimSpace(threadID) == "" {
@@ -275,6 +417,7 @@ func (b *relayBridge) RevokeThread(threadID string) {
 	b.mu.Lock()
 	delete(b.tokens, threadID)
 	delete(b.activePIDs, threadID)
+	delete(b.syncedTokens, threadID)
 	b.mu.Unlock()
 	b.TriggerSync()
 }
@@ -295,7 +438,11 @@ func (b *relayBridge) TrackThreadPID(threadID string, pid int) {
 		b.activePIDs[threadID] = make(map[int]struct{})
 	}
 	b.activePIDs[threadID][pid] = struct{}{}
+	shouldSync := b.started
 	b.mu.Unlock()
+	if !shouldSync {
+		return
+	}
 	syncCtx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	b.SyncNow(syncCtx)
 	cancel()
@@ -353,6 +500,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
 		return
 	}
+	b.ensureSocketHealthy()
 	localSlug := b.server.fleet.LocalSlug()
 	if localSlug == "" {
 		return
@@ -373,6 +521,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		return
 	}
 	activeSet := make(map[string]bool, len(active))
+	sentTokens := make(map[string]string, len(active))
 	peers := make([]relay.WorkspacePeer, 0, len(active))
 	for _, th := range active {
 		activeSet[th.ID] = true
@@ -381,6 +530,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 			tok = newRelayCapabilityToken()
 			b.tokens[th.ID] = tok
 		}
+		sentTokens[th.ID] = tok
 		var pids []int
 		for pid := range b.activePIDs[th.ID] {
 			pids = append(pids, pid)
@@ -415,6 +565,11 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 			delete(b.syncedThreads, tid)
 		}
 	}
+	for tid := range b.syncedTokens {
+		if !activeSet[tid] {
+			delete(b.syncedTokens, tid)
+		}
+	}
 	sock := ""
 	if b.listener != nil {
 		sock = b.socketPath
@@ -434,8 +589,11 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	}
 	if b.postToGuestd(ctx, "/relay/workspace/sync", reqBody) {
 		b.mu.Lock()
-		for tid := range activeSet {
+		for tid, tok := range sentTokens {
 			b.syncedThreads[tid] = true
+			if b.tokens[tid] == tok {
+				b.syncedTokens[tid] = tok
+			}
 		}
 		b.mu.Unlock()
 	}
@@ -445,6 +603,12 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 // error, needs_input) onto an ordered worker so lifecycle transitions never race.
 func (b *relayBridge) NotifyTurnLifecycle(threadID, kind, state, summary string) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	b.mu.Lock()
+	running := b.started && !b.closed
+	b.mu.Unlock()
+	if !running {
 		return
 	}
 	ev := relay.WorkspaceTurnEvent{

@@ -2257,7 +2257,7 @@ export function browserWsUrl(machine: string): string {
 
 // ---------- Resilient SSE Stream ----------
 
-const SSE_EVENT_TYPES: readonly WorkspaceEvent['type'][] = [
+export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'fleet.updated',
 	'thread.updated',
 	'thread.deleted',
@@ -2416,7 +2416,7 @@ export function connectEvents(
 			parseAndDispatch(msg.data);
 		};
 
-		for (const eventType of SSE_EVENT_TYPES) {
+		for (const eventType of WORKSPACE_SSE_TYPES) {
 			es.addEventListener(eventType, (ev) => {
 				if (closed || source !== es) return;
 				parseAndDispatch((ev as MessageEvent<string>).data, eventType);

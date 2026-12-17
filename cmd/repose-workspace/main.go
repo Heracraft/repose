@@ -25,8 +25,9 @@ func main() {
 		addr          = flag.String("addr", "127.0.0.1:4173", "HTTP listen address (empty to disable TCP)")
 		previewAddr   = flag.String("preview-addr", "127.0.0.1:4174", "Origin-isolated preview server listen address (empty to disable)")
 		previewOrigin = flag.String("preview-origin", "", "Public origin for preview URLs (defaults to http://<preview-addr>)")
-		socketPath    = flag.String("socket", "", "Optional Unix domain socket path (mode 0600)")
-		socketFD      = flag.Bool("socket-fd", false, "Adopt systemd socket-activated listener from fd 3 (LISTEN_FDS)")
+		socketPath        = flag.String("socket", "", "Optional Unix domain socket path (mode 0600)")
+		relayBridgeSocket = flag.String("relay-bridge-socket", "", "Optional Unix domain socket path for guestd relay callbacks (defaults to /run/repose/workspace/relay.sock in hosted mode)")
+		socketFD          = flag.Bool("socket-fd", false, "Adopt systemd socket-activated listener from fd 3 (LISTEN_FDS)")
 		idleTimeout   = flag.Duration("idle-timeout", -time.Second, "Graceful idle shutdown timeout (default 30m in hosted mode, 0 in local mode)")
 		repoPath      = flag.String("repo", "", "Repository path (auto-detected via repose-checkout or cwd)")
 		uiDir         = flag.String("ui-dir", "", "Optional static UI directory to serve")
@@ -121,19 +122,20 @@ func main() {
 		resolvedThreadsDir = workspace.DefaultWorkspaceThreadsDir()
 	}
 	srv := workspace.NewServer(workspace.Config{
-		Addr:          *addr,
-		PreviewAddr:   *previewAddr,
-		PreviewOrigin: *previewOrigin,
-		SocketPath:    *socketPath,
-		RepoRoot:      resolvedRepo,
-		UIDir:         *uiDir,
-		PrefsPath:     workspace.DefaultWorkspacePrefsPath(),
-		TriggersPath:  workspace.DefaultWorkspaceTriggersPath(),
-		ThreadsDir:    resolvedThreadsDir,
-		Demo:          *demo,
-		Mode:          modeVal,
-		Version:       version,
-		Logger:        logger,
+		Addr:              *addr,
+		PreviewAddr:       *previewAddr,
+		PreviewOrigin:     *previewOrigin,
+		SocketPath:        *socketPath,
+		RelayBridgeSocket: *relayBridgeSocket,
+		RepoRoot:          resolvedRepo,
+		UIDir:             *uiDir,
+		PrefsPath:         workspace.DefaultWorkspacePrefsPath(),
+		TriggersPath:      workspace.DefaultWorkspaceTriggersPath(),
+		ThreadsDir:        resolvedThreadsDir,
+		Demo:              *demo,
+		Mode:              modeVal,
+		Version:           version,
+		Logger:            logger,
 	})
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,6 +6,11 @@ import { describe, expect, it } from 'vitest';
 import { DiagLogger, formatDiagnosticInfo, sanitizeLogText } from './diagLog';
 import { reapStaleDaemonSockets, SidecarManager } from './sidecar';
 import { resolveTrayIconSpec } from './tray';
+import {
+	DISABLED_CHROMIUM_FEATURES,
+	MidSessionGpuCrashTracker,
+	ReloadRateLimiter
+} from './windowRecovery';
 import { clampWindowBounds, readWindowState, writeWindowState } from './windowState';
 
 describe('Brand icon & adaptive tray assets', () => {
@@ -360,5 +366,117 @@ setInterval(() => {}, 1000);
 			await mgr.stop();
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('Window blanking & crash recovery hardening', () => {
+	it('disables native occlusion in a single disable-features switch and disables backgroundThrottling', () => {
+		const features = DISABLED_CHROMIUM_FEATURES.split(',');
+		expect(features).toContain('CalculateNativeWinOcclusion');
+		expect(new Set(features).size).toBe(features.length);
+
+		const indexSrc = fs.readFileSync(path.resolve(__dirname, 'index.ts'), 'utf8');
+		const disableFeatureCalls = indexSrc.match(/appendSwitch\(\s*['"]disable-features['"]/g) ?? [];
+		expect(disableFeatureCalls).toHaveLength(1);
+		expect(indexSrc).toContain("appendSwitch('disable-features', DISABLED_CHROMIUM_FEATURES)");
+		expect(indexSrc).not.toContain('backgroundThrottling: true');
+		expect(indexSrc).not.toContain('setBackgroundThrottling(true)');
+	});
+
+	it('escalates mid-session GPU crashes on non-software Linux after 2 crashes in 5 minutes', () => {
+		const tracker = new MidSessionGpuCrashTracker();
+		const t0 = 1_000_000;
+
+		// 1st crash repaints open windows.
+		expect(
+			tracker.recordCrash({ platform: 'linux', isSoftwareMode: false, nowMs: t0 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+
+		// 2nd crash within 5m escalates to persistent software relaunch once.
+		expect(
+			tracker.recordCrash({ platform: 'linux', isSoftwareMode: false, nowMs: t0 + 60_000 })
+		).toEqual({ action: 'relaunch-software', crashesInWindow: 2 });
+
+		// Subsequent crash does not re-trigger relaunch (1-shot guard).
+		expect(
+			tracker.recordCrash({ platform: 'linux', isSoftwareMode: false, nowMs: t0 + 65_000 })
+		).toEqual({ action: 'repaint', crashesInWindow: 3 });
+
+		// Crashes more than 5 minutes apart reset the sliding window.
+		const spaced = new MidSessionGpuCrashTracker();
+		expect(
+			spaced.recordCrash({ platform: 'linux', isSoftwareMode: false, nowMs: t0 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+		expect(
+			spaced.recordCrash({ platform: 'linux', isSoftwareMode: false, nowMs: t0 + 5 * 60_000 + 1 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+
+		// Already in software mode -> never relaunches.
+		const soft = new MidSessionGpuCrashTracker();
+		expect(
+			soft.recordCrash({ platform: 'linux', isSoftwareMode: true, nowMs: t0 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+		expect(
+			soft.recordCrash({ platform: 'linux', isSoftwareMode: true, nowMs: t0 + 10_000 })
+		).toEqual({ action: 'repaint', crashesInWindow: 2 });
+
+		// Non-Linux or headless -> repaints only.
+		const mac = new MidSessionGpuCrashTracker();
+		expect(
+			mac.recordCrash({ platform: 'darwin', isSoftwareMode: false, nowMs: t0 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+		expect(
+			mac.recordCrash({ platform: 'darwin', isSoftwareMode: false, nowMs: t0 + 10_000 })
+		).toEqual({ action: 'repaint', crashesInWindow: 2 });
+
+		const headless = new MidSessionGpuCrashTracker();
+		expect(
+			headless.recordCrash({ platform: 'linux', isSoftwareMode: false, isHeadless: true, nowMs: t0 })
+		).toEqual({ action: 'repaint', crashesInWindow: 1 });
+		expect(
+			headless.recordCrash({
+				platform: 'linux',
+				isSoftwareMode: false,
+				isHeadless: true,
+				nowMs: t0 + 10_000
+			})
+		).toEqual({ action: 'repaint', crashesInWindow: 2 });
+	});
+
+	it('rate-limits renderer crash reloads to 3 attempts within 60s and resets after window', () => {
+		const limiter = new ReloadRateLimiter(3, 60_000);
+		const t0 = 5_000_000;
+
+		expect(limiter.tryConsume(t0)).toEqual({ allowed: true, attemptsInWindow: 1 });
+		expect(limiter.tryConsume(t0 + 10_000)).toEqual({ allowed: true, attemptsInWindow: 2 });
+		expect(limiter.tryConsume(t0 + 20_000)).toEqual({ allowed: true, attemptsInWindow: 3 });
+		expect(limiter.tryConsume(t0 + 30_000)).toEqual({ allowed: false, attemptsInWindow: 3 });
+
+		// Once the oldest timestamp ages past 60s, a slot opens again.
+		expect(limiter.tryConsume(t0 + 60_001)).toEqual({ allowed: true, attemptsInWindow: 3 });
+		expect(limiter.tryConsume(t0 + 60_002)).toEqual({ allowed: false, attemptsInWindow: 3 });
+
+		// Once all timestamps age out, count resets to 1.
+		expect(limiter.tryConsume(t0 + 130_000)).toEqual({ allowed: true, attemptsInWindow: 1 });
+
+		// Explicit reset clears the window immediately (e.g. manual Reload button).
+		expect(limiter.tryConsume(t0 + 131_000)).toEqual({ allowed: true, attemptsInWindow: 2 });
+		expect(limiter.tryConsume(t0 + 132_000)).toEqual({ allowed: true, attemptsInWindow: 3 });
+		expect(limiter.tryConsume(t0 + 133_000)).toEqual({ allowed: false, attemptsInWindow: 3 });
+		limiter.reset();
+		expect(limiter.tryConsume(t0 + 134_000)).toEqual({ allowed: true, attemptsInWindow: 1 });
+	});
+
+	it('passes bash syntax check on build-linux.sh and configures --disable-gpu-compositing for hybrid XWayland', () => {
+		const scriptPath = path.resolve(__dirname, '../../scripts/build-linux.sh');
+		execFileSync('bash', ['-n', scriptPath]);
+		const src = fs.readFileSync(scriptPath, 'utf8');
+		const wrapperMatch = src.match(
+			/cat > "\$\{STAGE_DIR\}\/repose-desktop" <<'EOF'\n([\s\S]*?)\nEOF\n/
+		);
+		expect(wrapperMatch).not.toBeNull();
+		execFileSync('bash', ['-n'], { input: wrapperMatch![1] });
+		expect(wrapperMatch![1]).toContain('--enable-gpu-compositing|--disable-gpu-compositing');
+		expect(wrapperMatch![1]).toContain('extra_flags+=(--disable-gpu-compositing)');
 	});
 });
