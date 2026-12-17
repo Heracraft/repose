@@ -276,7 +276,7 @@ jobs:
           (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
           sed -n '/-----BEGIN PUBLIC KEY-----/,/-----END PUBLIC KEY-----/p' \
             apps/desktop/src/main/ota/releaseKey.ts \
-            | sed 's/.*`//; s/`.*//' > "$pub"
+            | sed 's/^.*`-----BEGIN/-----BEGIN/; s/-----END PUBLIC KEY-----`.*$/-----END PUBLIC KEY-----/' > "$pub"
 
           base_url="https://github.com/${RELEASE_REPO}/releases/download/${TAG}"
           notes_url="https://github.com/${RELEASE_REPO}/releases/tag/${TAG}"
