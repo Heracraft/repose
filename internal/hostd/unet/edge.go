@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -110,6 +111,20 @@ func (e *Edge) Reconfigure(cfg EdgeConfig) error {
 	return nil
 }
 
+// Rebind re-resolves cfg.EdgeEndpoint via DNS and rebinds the UDP listen port
+// (choosing a fresh ephemeral port when cfg.ListenPort == 0) so a one-way NAT
+// blackhole or edge IP flip recovers without tearing down the netstack
+// (DECISIONS I-1068, I-2595).
+func (e *Edge) Rebind(cfg EdgeConfig) error {
+	if err := e.apply(cfg, true); err != nil {
+		return err
+	}
+	e.n.mu.Lock()
+	e.n.routesLocked()
+	e.n.mu.Unlock()
+	return nil
+}
+
 func keyHex(b64 string) (string, error) {
 	k, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil || len(k) != 32 {
@@ -178,6 +193,11 @@ func (e *Edge) apply(cfg EdgeConfig, first bool) error {
 	return nil
 }
 
+// lookupIP4 resolves an IPv4 hostname for EdgeEndpoint; replaced in tests.
+var lookupIP4 = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+}
+
 func resolveEndpoint(s string) (string, error) {
 	host, port, err := net.SplitHostPort(s)
 	if err != nil {
@@ -186,7 +206,9 @@ func resolveEndpoint(s string) (string, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
 		return netip.AddrPortFrom(a, mustPort(port)).String(), nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip4", host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := lookupIP4(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return "", fmt.Errorf("unet: edge endpoint %q: no address", s)
 	}

@@ -56,6 +56,7 @@ import (
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/fakes/kv"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/keys"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/obs/instrument"
 	obsmetrics "github.com/heracraft/repose/internal/obs/metrics"
@@ -75,6 +76,7 @@ type App struct {
 	sec              *secrets.Store
 	ca               *ca.CA
 	hostMgr          *hostmgr.Server
+	blob             snapshots.BlobStore
 	hostUpdates      *hostupdate.Service
 	workspaceUpdates *workspaceupdate.Service
 	basePrefetch     *baseprefetch.Service
@@ -160,15 +162,17 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	var kvs secrets.KeyVault
 	if cfg.KeyVault != nil {
 		kvs = cfg.KeyVault
-	} else if cfg.KeyVaultURL != "" {
-		azkv, err := secrets.NewAzureKV(cfg.KeyVaultURL, cfg.KeyVaultKeyName, nil)
+	} else {
+		w, err := keys.NewDEKWrapper(ctx, cfg.dekConfig())
 		if err != nil {
 			return nil, err
 		}
-		kvs = azkv
-	} else {
-		log.Warn("REPOSE_DEV=1: using the in-memory key vault; secrets do not survive a restart", "event", "dev_kv")
-		kvs = kv.New()
+		if w == nil {
+			log.Warn("REPOSE_DEV=1: using the in-memory key vault; secrets do not survive a restart", "event", "dev_kv")
+			kvs = kv.New()
+		} else {
+			kvs = w
+		}
 	}
 	a.sec = secrets.New(a.pool, kvs)
 	a.ca, err = ca.Load(ctx, a.pool, a.sec)
@@ -184,6 +188,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.meterIn = meter.New(a.pool, a.m, log)
 	a.hostMgr = hostmgr.New(a.pool, a.ca.X509(), cfg.ReplicaID, a.m, log)
 	a.hostMgr.SetHostCAPub(a.ca.HostCAPub)
+	if err := a.setupSnapshots(ctx); err != nil {
+		return nil, err
+	}
+	if err := a.setupParkKey(ctx); err != nil {
+		return nil, err
+	}
 	abuse.TermsURL = strings.TrimSuffix(cfg.DashboardURL, "/") + "/terms"
 	headroomPct := cfg.HostThawHeadroomPct
 	a.engine = ops.New(a.pool, a.hostMgr, a.ca, a.sec, a.logs, a.events, a.m, log, ops.Config{BaseRef: cfg.BaseRef, ThawHeadroomPct: &headroomPct})
@@ -707,17 +717,9 @@ func serve(s *http.Server, name string, log *slog.Logger) error {
 
 // loops runs the periodic jobs of the grpc app.
 func (a *App) loops(ctx context.Context) {
-	var blob snapshots.BlobStore
-	if a.cfg.BlobAccountURL != "" {
-		b, err := snapshots.NewAzureBlob(a.cfg.BlobAccountURL, a.cfg.BlobContainer, nil)
-		if err != nil {
-			a.log.Error("blob store", "event", "blob_fail", "err", err.Error())
-		} else {
-			blob = b
-		}
-	}
+	blob := a.blob
 	if blob == nil {
-		a.log.Warn("BLOB_ACCOUNT_URL unset: snapshot expiry only marks rows", "event", "blob_unset")
+		a.log.Warn("snapshot blob store unset: snapshot expiry only marks rows", "event", "blob_unset")
 		blob = markOnly{}
 	}
 	// A log line at start is read once and then scrolls away, so the state

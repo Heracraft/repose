@@ -107,6 +107,15 @@ func (e *Env) db(ctx context.Context, args []string) error {
 	return fmt.Errorf("%w: db %s", ErrUsage, args[0])
 }
 
+// Wave 0 extension hooks so WS-A (secrets_rewrap.go), WS-D (hosts_list.go),
+// and WS-E (hosts_add_bundle.go) implement their subcommands in dedicated
+// files without colliding on cmds.go (DECISIONS I-2592).
+var (
+	hostsAddHandler   = (*Env).hostsAddDefault
+	hostsListHandler  = (*Env).hostsListDefault
+	secretsCmdHandler = (*Env).secretsCmdDefault
+)
+
 // --- hosts ------------------------------------------------------------------
 
 func (e *Env) hosts(ctx context.Context, args []string) error {
@@ -118,122 +127,9 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "add":
-		fs, err := flagsFor("hosts add", args[1:], func(fs *flag.FlagSet) {
-			fs.String("name", "", "host name, e.g. host-01")
-			fs.String("provider", "", "provider: azure (the default for a host repose runs), or mac or metal (the default with --owner)")
-			fs.String("sku", "", "sku")
-			fs.String("region", "", "region")
-			fs.Bool("reissue", false, "mint a new token for a re-imaged host")
-			fs.String("owner", "", "handle of the account that owns the machine (I-1366); empty is a host repose runs")
-		})
-		if err != nil {
-			return err
-		}
-		name := fs.Lookup("name").Value.String()
-		if name == "" && fs.NArg() > 0 {
-			name = fs.Arg(0)
-		}
-		if name == "" {
-			return fmt.Errorf("%w: hosts add needs --name", ErrUsage)
-		}
-		reissue := fs.Lookup("reissue").Value.String() == "true"
-		// --owner mints for a machine the user owns, which the user's own
-		// `POST /hosts` does for itself (I-1366); this is here for the
-		// operator adding a host on somebody's behalf and for the live
-		// checks of 19a, and it is the only way an operator can make one.
-		provider := fs.Lookup("provider").Value.String()
-		req := hostmgr.JoinTokenRequest{Name: name, SKU: fs.Lookup("sku").Value.String(), Region: fs.Lookup("region").Value.String(), Reissue: reissue}
-		// A machine an account owns is never an Azure VM of repose's: the
-		// old default wrote "azure" on every own host this made, a Mac
-		// included (ENG-173, I-1746). It is what POST /hosts takes.
-		if handle := fs.Lookup("owner").Value.String(); handle != "" {
-			switch provider {
-			case "":
-				provider = "metal"
-			case "mac", "metal":
-			default:
-				return fmt.Errorf("%w: a host an account owns is --provider mac or metal", ErrUsage)
-			}
-		} else if provider == "" {
-			provider = "azure"
-		}
-		req.Provider = provider
-		if handle := fs.Lookup("owner").Value.String(); handle != "" {
-			u, err := e.findUser(ctx, handle)
-			if err != nil {
-				return err
-			}
-			req.Owner = &u.ID
-		}
-		var token string
-		var hub *hostmgr.HubBootstrap
-		if err := db.InTx(ctx, e.pool, func(tx db.Tx) error {
-			var err error
-			var id uuid.UUID
-			token, id, err = hostmgr.MintJoinTokenIn(ctx, tx, req)
-			if err != nil || req.Owner == nil {
-				return err
-			}
-			// A host an account owns reaches the api over the hub, as its
-			// owner's POST /hosts arranges (I-1380): the operator gets
-			// the same bundle, which `repose host add --join-file` takes,
-			// not a bare token it refuses (ENG-35).
-			hub, err = hostmgr.PrepareHub(ctx, tx, id)
-			return err
-		}); err != nil {
-			return err
-		}
-		if _, err := e.audited(ctx, "host_add", name, map[string]any{"reissue": reissue, "owned": req.Owner != nil}); err != nil {
-			return err
-		}
-		if req.Owner != nil {
-			bundle, err := hostmgr.EncodeJoinBundle(hostmgr.JoinBundle{Token: token, WG: hub})
-			if err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintf(e.Stderr, "join bundle for %s (valid %s, single use; it carries a WireGuard key): save it to a file on the machine and run `repose host add --join-file FILE` there\n", name, hostmgr.JoinTokenValidity)
-			_, _ = fmt.Fprintln(e.Stdout, bundle)
-			return nil
-		}
-		_, _ = fmt.Fprintf(e.Stderr, "join token for %s (valid %s, single use; put it in infra/azure/prod/prod.local.tfvars or /run/repose/join-token):\n", name, hostmgr.JoinTokenValidity)
-		_, _ = fmt.Fprintln(e.Stdout, token) // stdout
-		return nil
+		return hostsAddHandler(e, ctx, args[1:])
 	case "list":
-		hosts, err := store.ListHosts(ctx, e.pool)
-		if err != nil {
-			return err
-		}
-		rows := [][]string{{"NAME", "OWNER", "STATE", "SKU", "MEM", "FREE", "RESERVED", "GUESTS", "POOL FREE", "HEARTBEAT", "GUEST CIDR"}}
-		for _, h := range hosts {
-			var reserved int64
-			var guests int
-			_ = e.pool.QueryRow(ctx, "select reserved_bytes, guests from host_reservations where host_id = $1", h.ID).Scan(&reserved, &guests)
-			sku := "-"
-			if h.SKU != nil {
-				sku = *h.SKU
-			}
-			cidr := "-"
-			if h.GuestCIDR != nil {
-				cidr = h.GuestCIDR.String()
-			}
-			state := h.State
-			if h.Draining && state == "ready" {
-				state = "draining"
-			}
-			// A host repose runs reads `-`; a host a user owns reads
-			// their handle, so one listing answers "whose machine is
-			// this" (I-1366).
-			owner := "-"
-			if h.OwnerAccountID != nil {
-				owner = h.OwnerAccountID.String()
-				if u, err := store.GetUser(ctx, e.pool, *h.OwnerAccountID); err == nil && u.Handle != "" {
-					owner = u.Handle
-				}
-			}
-			rows = append(rows, []string{h.Name, owner, state, sku, gb(h.MemBytes), gb(h.FreeMemBytes), gb(reserved), strconv.Itoa(guests), gb(h.PoolFreeBytes), fmtTime(h.LastHeartbeatAt), cidr})
-		}
-		e.table(rows)
-		return nil
+		return hostsListHandler(e, ctx, args[1:])
 	case "drain", "undrain":
 		if len(args) < 2 {
 			return ErrUsage
@@ -444,6 +340,127 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 		return e.smoke(ctx, args[1])
 	}
 	return fmt.Errorf("%w: hosts %s", ErrUsage, args[0])
+}
+
+func (e *Env) hostsAddDefault(ctx context.Context, args []string) error {
+	fs, err := flagsFor("hosts add", args, func(fs *flag.FlagSet) {
+		fs.String("name", "", "host name, e.g. host-01")
+		fs.String("provider", "", "provider: azure (the default for a host repose runs), or mac or metal (the default with --owner)")
+		fs.String("sku", "", "sku")
+		fs.String("region", "", "region")
+		fs.Bool("reissue", false, "mint a new token for a re-imaged host")
+		fs.String("owner", "", "handle of the account that owns the machine (I-1366); empty is a host repose runs")
+	})
+	if err != nil {
+		return err
+	}
+	name := fs.Lookup("name").Value.String()
+	if name == "" && fs.NArg() > 0 {
+		name = fs.Arg(0)
+	}
+	if name == "" {
+		return fmt.Errorf("%w: hosts add needs --name", ErrUsage)
+	}
+	reissue := fs.Lookup("reissue").Value.String() == "true"
+	// --owner mints for a machine the user owns, which the user's own
+	// `POST /hosts` does for itself (I-1366); this is here for the
+	// operator adding a host on somebody's behalf and for the live
+	// checks of 19a, and it is the only way an operator can make one.
+	provider := fs.Lookup("provider").Value.String()
+	req := hostmgr.JoinTokenRequest{Name: name, SKU: fs.Lookup("sku").Value.String(), Region: fs.Lookup("region").Value.String(), Reissue: reissue}
+	// A machine an account owns is never an Azure VM of repose's: the
+	// old default wrote "azure" on every own host this made, a Mac
+	// included (ENG-173, I-1746). It is what POST /hosts takes.
+	if handle := fs.Lookup("owner").Value.String(); handle != "" {
+		switch provider {
+		case "":
+			provider = "metal"
+		case "mac", "metal":
+		default:
+			return fmt.Errorf("%w: a host an account owns is --provider mac or metal", ErrUsage)
+		}
+	} else if provider == "" {
+		provider = "azure"
+	}
+	req.Provider = provider
+	if handle := fs.Lookup("owner").Value.String(); handle != "" {
+		u, err := e.findUser(ctx, handle)
+		if err != nil {
+			return err
+		}
+		req.Owner = &u.ID
+	}
+	var token string
+	var hub *hostmgr.HubBootstrap
+	if err := db.InTx(ctx, e.pool, func(tx db.Tx) error {
+		var err error
+		var id uuid.UUID
+		token, id, err = hostmgr.MintJoinTokenIn(ctx, tx, req)
+		if err != nil || req.Owner == nil {
+			return err
+		}
+		// A host an account owns reaches the api over the hub, as its
+		// owner's POST /hosts arranges (I-1380): the operator gets
+		// the same bundle, which `repose host add --join-file` takes,
+		// not a bare token it refuses (ENG-35).
+		hub, err = hostmgr.PrepareHub(ctx, tx, id)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := e.audited(ctx, "host_add", name, map[string]any{"reissue": reissue, "owned": req.Owner != nil}); err != nil {
+		return err
+	}
+	if req.Owner != nil {
+		bundle, err := hostmgr.EncodeJoinBundle(hostmgr.JoinBundle{Token: token, WG: hub})
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(e.Stderr, "join bundle for %s (valid %s, single use; it carries a WireGuard key): save it to a file on the machine and run `repose host add --join-file FILE` there\n", name, hostmgr.JoinTokenValidity)
+		_, _ = fmt.Fprintln(e.Stdout, bundle)
+		return nil
+	}
+	_, _ = fmt.Fprintf(e.Stderr, "join token for %s (valid %s, single use; put it in infra/azure/prod/prod.local.tfvars or /run/repose/join-token):\n", name, hostmgr.JoinTokenValidity)
+	_, _ = fmt.Fprintln(e.Stdout, token) // stdout
+	return nil
+}
+
+func (e *Env) hostsListDefault(ctx context.Context, _ []string) error {
+	hosts, err := store.ListHosts(ctx, e.pool)
+	if err != nil {
+		return err
+	}
+	rows := [][]string{{"NAME", "OWNER", "STATE", "SKU", "MEM", "FREE", "RESERVED", "GUESTS", "POOL FREE", "HEARTBEAT", "GUEST CIDR"}}
+	for _, h := range hosts {
+		var reserved int64
+		var guests int
+		_ = e.pool.QueryRow(ctx, "select reserved_bytes, guests from host_reservations where host_id = $1", h.ID).Scan(&reserved, &guests)
+		sku := "-"
+		if h.SKU != nil {
+			sku = *h.SKU
+		}
+		cidr := "-"
+		if h.GuestCIDR != nil {
+			cidr = h.GuestCIDR.String()
+		}
+		state := h.State
+		if h.Draining && state == "ready" {
+			state = "draining"
+		}
+		// A host repose runs reads `-`; a host a user owns reads
+		// their handle, so one listing answers "whose machine is
+		// this" (I-1366).
+		owner := "-"
+		if h.OwnerAccountID != nil {
+			owner = h.OwnerAccountID.String()
+			if u, err := store.GetUser(ctx, e.pool, *h.OwnerAccountID); err == nil && u.Handle != "" {
+				owner = u.Handle
+			}
+		}
+		rows = append(rows, []string{h.Name, owner, state, sku, gb(h.MemBytes), gb(h.FreeMemBytes), gb(reserved), strconv.Itoa(guests), gb(h.PoolFreeBytes), fmtTime(h.LastHeartbeatAt), cidr})
+	}
+	e.table(rows)
+	return nil
 }
 
 // smoke creates, starts, snapshots and destroys a throwaway guest on one
@@ -1198,6 +1215,10 @@ func (e *Env) certs(ctx context.Context, args []string) error {
 }
 
 func (e *Env) secretsCmd(ctx context.Context, args []string) error {
+	return secretsCmdHandler(e, ctx, args)
+}
+
+func (e *Env) secretsCmdDefault(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "rewrap" {
 		return ErrUsage
 	}

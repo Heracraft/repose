@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the WireGuard tunnel to the edge every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=repose-wg-watchdog.service
+
+[Install]
+WantedBy=timers.target

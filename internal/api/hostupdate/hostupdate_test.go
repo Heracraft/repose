@@ -168,3 +168,35 @@ func waitFor(t *testing.T, f func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A unified --fleet host (owner_account_id is null, features includes
+// update_hold) receives SetUpdateHold commands, while a NixOS fleet host
+// (no update_hold feature) is never sent a hold (DECISIONS I-2595).
+func TestFleetHostHoldDeliveryFollowsFeature(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	if _, err := h.Pool.Exec(h.Ctx, "update hosts set owner_account_id = null, features = '{update_hold}' where id = $1", h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	nixosID := uuid.New()
+	if _, err := h.Pool.Exec(h.Ctx, "insert into hosts (id, name, provider, state, features) values ($1, 'nixos-fleet', 'azure', 'ready', '{}')", nixosID); err != nil {
+		t.Fatal(err)
+	}
+	snd := &sender{}
+	s := &hostupdate.Service{Pool: h.Pool, Send: snd, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	until := time.Now().Add(6 * time.Hour).Truncate(time.Second)
+	if err := s.SetHold(h.Ctx, h.HostID, &until); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetHold(h.Ctx, nixosID, &until); err != nil {
+		t.Fatal(err)
+	}
+	// OnHello delivers the pending hold for the unified fleet host; NixOS host
+	// does not advertise update_hold so OnHello delivers nothing to it.
+	s.OnHello(h.Ctx, h.HostID, &hostdv1.Hello{HostdVersion: "2026.12.17", Features: []string{hostupdate.FeatureUpdateHold}})
+	s.OnHello(h.Ctx, nixosID, &hostdv1.Hello{HostdVersion: "2026.12.17"})
+
+	if holds := snd.holds(); len(holds) != 1 || holds[0] != until.Unix() {
+		t.Fatalf("delivered holds = %v, want [%d] for unified fleet host only", holds, until.Unix())
+	}
+}

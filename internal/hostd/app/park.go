@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
+
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/guest"
 	"github.com/heracraft/repose/internal/hostd/lvm"
@@ -35,6 +37,10 @@ type ParkOptions struct {
 	// keys with a key it keeps in the Mac's Keychain (DECISIONS I-1386,
 	// internal/parkkey). Instead of Key Vault, on a host the customer owns.
 	KeyVsockPort uint
+	// KeyAPI wraps and unwraps guest park/freeze image keys via api-grpc
+	// GetParkPublicKey/UnwrapParkKey over the host's mTLS connection (DECISIONS
+	// I-2592); implemented by WS-C in park.go.
+	KeyAPI bool
 	// Deadline bounds one ParkAll.
 	Deadline time.Duration
 	// WriteRateMBs is the write rate in MB/s a park estimates a
@@ -56,7 +62,7 @@ type ParkOptions struct {
 // parkSetup builds the guest park's config and deps. With the park
 // off it still returns the image volume, so images a host left behind
 // when the park was turned off are removed at the next start.
-func parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logger) (guest.ParkConfig, guest.ParkDeps) {
+func (d *Daemon) parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logger) (guest.ParkConfig, guest.ParkDeps) {
 	cfg := guest.ParkConfig{
 		// The record directory keeps its pre-I-1002 name on purpose. A
 		// switch replaces hostd and then the host reboots, so guests are
@@ -80,6 +86,25 @@ func parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logger) (guest.Pa
 		deps.Sealer = parkkey.NewClient(parkkey.VsockDialer(parkkey.HostCID, uint32(o.Park.KeyVsockPort)))
 	case o.Park.KeyFile != "":
 		deps.Sealer = &park.FileKey{Path: o.Park.KeyFile}
+	case o.Park.KeyAPI:
+		if d == nil || d.id == nil {
+			log.Error("guest park off: host identity unavailable for api park sealer", "event", "guest_park")
+			cfg.Enabled = false
+			return cfg, deps
+		}
+		hostID, err := uuid.Parse(d.id.Host.HostID)
+		if err != nil {
+			log.Error("guest park off: invalid host id for api park sealer", "event", "guest_park", "err", err.Error())
+			cfg.Enabled = false
+			return cfg, deps
+		}
+		sealer, err := park.NewAPISealer(hostID, filepath.Join(o.StateDir, park.APISealerCacheFile), d.DialHostService)
+		if err != nil {
+			log.Error("guest park off: api park sealer", "event", "guest_park", "err", err.Error())
+			cfg.Enabled = false
+			return cfg, deps
+		}
+		deps.Sealer = sealer
 	case o.Park.KeyVaultURL != "" && o.Park.KeyName != "":
 		kv, err := park.NewKeyVault(o.Park.KeyVaultURL, o.Park.KeyName, o.BlobIdentity)
 		if err != nil {
@@ -89,7 +114,7 @@ func parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logger) (guest.Pa
 		}
 		deps.Sealer = kv
 	default:
-		log.Error("guest park off: no image key (--park-key-vault and --park-key-name, --park-key-file, or --park-key-vsock)", "event", "guest_park")
+		log.Error("guest park off: no image key (--park-key-api, --park-key-vault and --park-key-name, --park-key-file, or --park-key-vsock)", "event", "guest_park")
 		cfg.Enabled = false
 	}
 	return cfg, deps

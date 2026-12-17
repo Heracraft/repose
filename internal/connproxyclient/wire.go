@@ -34,9 +34,10 @@ const RequestPathPrefix = "/r/"
 // API routes the proxy calls, over mutual TLS with its own certificate
 // (common name connector-proxy).
 const (
-	APIPathState  = "/internal/connector-proxy/state"
-	APIPathKeys   = "/internal/connector-proxy/keys"
-	APIPathEvents = "/internal/connector-proxy/events"
+	APIPathState      = "/internal/connector-proxy/state"
+	APIPathKeys       = "/internal/connector-proxy/keys"
+	APIPathKeysRewrap = "/internal/connector-proxy/keys/rewrap"
+	APIPathEvents     = "/internal/connector-proxy/events"
 )
 
 // Certificate common names (pki.RequireClientName's rule).
@@ -268,6 +269,17 @@ type KeyRow struct {
 // KeysResponse is every key row, newest first.
 type KeysResponse struct {
 	Keys []KeyRow `json:"keys"`
+}
+
+// RewrapKeyRequest atomically updates (wrapped_seed, kv_key_version) on an
+// existing non-retired connector_proxy_keys row when its current kv_key_version
+// matches ExpectedKVKeyVersion, never altering box_public or chain_mac
+// (DECISIONS I-2592, I-2594).
+type RewrapKeyRequest struct {
+	ID                   string `json:"id"`
+	ExpectedKVKeyVersion string `json:"expected_kv_key_version"`
+	WrappedSeed          []byte `json:"wrapped_seed"`
+	KVKeyVersion         string `json:"kv_key_version"`
 }
 
 // Event kinds the proxy posts (POST /internal/connector-proxy/events).

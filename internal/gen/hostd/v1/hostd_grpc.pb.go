@@ -22,9 +22,12 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	HostService_Register_FullMethodName = "/repose.hostd.v1.HostService/Register"
-	HostService_Rotate_FullMethodName   = "/repose.hostd.v1.HostService/Rotate"
-	HostService_Session_FullMethodName  = "/repose.hostd.v1.HostService/Session"
+	HostService_Register_FullMethodName         = "/repose.hostd.v1.HostService/Register"
+	HostService_Rotate_FullMethodName           = "/repose.hostd.v1.HostService/Rotate"
+	HostService_Session_FullMethodName          = "/repose.hostd.v1.HostService/Session"
+	HostService_GetParkPublicKey_FullMethodName = "/repose.hostd.v1.HostService/GetParkPublicKey"
+	HostService_UnwrapParkKey_FullMethodName    = "/repose.hostd.v1.HostService/UnwrapParkKey"
+	HostService_PresignSnapshot_FullMethodName  = "/repose.hostd.v1.HostService/PresignSnapshot"
 )
 
 // HostServiceClient is the client API for HostService service.
@@ -34,6 +37,9 @@ type HostServiceClient interface {
 	Register(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error)
 	Rotate(ctx context.Context, in *RegisterRequest, opts ...grpc.CallOption) (*RegisterResponse, error)
 	Session(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[HostMessage, ApiMessage], error)
+	GetParkPublicKey(ctx context.Context, in *GetParkPublicKeyRequest, opts ...grpc.CallOption) (*GetParkPublicKeyResponse, error)
+	UnwrapParkKey(ctx context.Context, in *UnwrapParkKeyRequest, opts ...grpc.CallOption) (*UnwrapParkKeyResponse, error)
+	PresignSnapshot(ctx context.Context, in *PresignSnapshotRequest, opts ...grpc.CallOption) (*PresignSnapshotResponse, error)
 }
 
 type hostServiceClient struct {
@@ -77,6 +83,36 @@ func (c *hostServiceClient) Session(ctx context.Context, opts ...grpc.CallOption
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HostService_SessionClient = grpc.BidiStreamingClient[HostMessage, ApiMessage]
 
+func (c *hostServiceClient) GetParkPublicKey(ctx context.Context, in *GetParkPublicKeyRequest, opts ...grpc.CallOption) (*GetParkPublicKeyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetParkPublicKeyResponse)
+	err := c.cc.Invoke(ctx, HostService_GetParkPublicKey_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *hostServiceClient) UnwrapParkKey(ctx context.Context, in *UnwrapParkKeyRequest, opts ...grpc.CallOption) (*UnwrapParkKeyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UnwrapParkKeyResponse)
+	err := c.cc.Invoke(ctx, HostService_UnwrapParkKey_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *hostServiceClient) PresignSnapshot(ctx context.Context, in *PresignSnapshotRequest, opts ...grpc.CallOption) (*PresignSnapshotResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PresignSnapshotResponse)
+	err := c.cc.Invoke(ctx, HostService_PresignSnapshot_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // HostServiceServer is the server API for HostService service.
 // All implementations must embed UnimplementedHostServiceServer
 // for forward compatibility.
@@ -84,6 +120,9 @@ type HostServiceServer interface {
 	Register(context.Context, *RegisterRequest) (*RegisterResponse, error)
 	Rotate(context.Context, *RegisterRequest) (*RegisterResponse, error)
 	Session(grpc.BidiStreamingServer[HostMessage, ApiMessage]) error
+	GetParkPublicKey(context.Context, *GetParkPublicKeyRequest) (*GetParkPublicKeyResponse, error)
+	UnwrapParkKey(context.Context, *UnwrapParkKeyRequest) (*UnwrapParkKeyResponse, error)
+	PresignSnapshot(context.Context, *PresignSnapshotRequest) (*PresignSnapshotResponse, error)
 	mustEmbedUnimplementedHostServiceServer()
 }
 
@@ -102,6 +141,15 @@ func (UnimplementedHostServiceServer) Rotate(context.Context, *RegisterRequest) 
 }
 func (UnimplementedHostServiceServer) Session(grpc.BidiStreamingServer[HostMessage, ApiMessage]) error {
 	return status.Error(codes.Unimplemented, "method Session not implemented")
+}
+func (UnimplementedHostServiceServer) GetParkPublicKey(context.Context, *GetParkPublicKeyRequest) (*GetParkPublicKeyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetParkPublicKey not implemented")
+}
+func (UnimplementedHostServiceServer) UnwrapParkKey(context.Context, *UnwrapParkKeyRequest) (*UnwrapParkKeyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UnwrapParkKey not implemented")
+}
+func (UnimplementedHostServiceServer) PresignSnapshot(context.Context, *PresignSnapshotRequest) (*PresignSnapshotResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PresignSnapshot not implemented")
 }
 func (UnimplementedHostServiceServer) mustEmbedUnimplementedHostServiceServer() {}
 func (UnimplementedHostServiceServer) testEmbeddedByValue()                     {}
@@ -167,6 +215,60 @@ func _HostService_Session_Handler(srv interface{}, stream grpc.ServerStream) err
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HostService_SessionServer = grpc.BidiStreamingServer[HostMessage, ApiMessage]
 
+func _HostService_GetParkPublicKey_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetParkPublicKeyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostServiceServer).GetParkPublicKey(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HostService_GetParkPublicKey_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostServiceServer).GetParkPublicKey(ctx, req.(*GetParkPublicKeyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HostService_UnwrapParkKey_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnwrapParkKeyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostServiceServer).UnwrapParkKey(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HostService_UnwrapParkKey_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostServiceServer).UnwrapParkKey(ctx, req.(*UnwrapParkKeyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HostService_PresignSnapshot_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PresignSnapshotRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostServiceServer).PresignSnapshot(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HostService_PresignSnapshot_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostServiceServer).PresignSnapshot(ctx, req.(*PresignSnapshotRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // HostService_ServiceDesc is the grpc.ServiceDesc for HostService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -181,6 +283,18 @@ var HostService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Rotate",
 			Handler:    _HostService_Rotate_Handler,
+		},
+		{
+			MethodName: "GetParkPublicKey",
+			Handler:    _HostService_GetParkPublicKey_Handler,
+		},
+		{
+			MethodName: "UnwrapParkKey",
+			Handler:    _HostService_UnwrapParkKey_Handler,
+		},
+		{
+			MethodName: "PresignSnapshot",
+			Handler:    _HostService_PresignSnapshot_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

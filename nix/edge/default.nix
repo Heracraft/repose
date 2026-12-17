@@ -55,7 +55,7 @@ let
   hostSources = set [ cfg.hostCIDR cfg.guestCIDR ];
 in
 {
-  imports = [ ./disko.nix ../hosts/vm-hardening.nix ];
+  imports = [ ./disko.nix ];
 
   options.repose.edge = {
     osDevice = lib.mkOption {
@@ -286,12 +286,9 @@ in
   };
 
   config = {
-    # --- base / boot (Azure v7, NVMe-only; see nix/hosts/azure.nix) ---------
+    # --- base / boot (provider modules in ./azure.nix and ./aws.nix) --------
     boot.loader.systemd-boot.enable = true;
     boot.loader.efi.canTouchEfiVariables = true;
-    boot.initrd.kernelModules = [ "hv_vmbus" "hv_netvsc" "hv_utils" "hv_storvsc" "pci-hyperv" "nvme" ];
-    boot.initrd.availableKernelModules = [ "nvme" "pci-hyperv" ];
-    boot.kernelParams = [ "console=ttyS0" "earlyprintk=ttyS0" "rootdelay=300" ];
     networking.usePredictableInterfaceNames = false;
     networking.hostName = lib.mkDefault "repose-edge";
     system.stateVersion = "26.11";

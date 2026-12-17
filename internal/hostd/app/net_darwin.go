@@ -56,36 +56,78 @@ func macMeshListen(addr string) (net.Listener, error) {
 
 // watchEdge applies a changed host.json (a rotation's new WireGuard key,
 // a registration replacing the bundle's) to the running tunnel within
-// edgeWatch, with no restart: on Linux the renderer restarts wg-quick.
+// edgeWatch, with no restart, and runs the WireGuard watchdog every
+// edgeHealthCheck to rebind and re-resolve edge_endpoint DNS when a peer
+// handshake goes stale (DECISIONS I-1068, I-2595).
 func watchEdge(ctx context.Context, o Options, log *slog.Logger) {
-	host, _ := edgeFiles(o)
+	host, hub := edgeFiles(o)
 	var last time.Time
 	if st, err := os.Stat(host); err == nil {
 		last = st.ModTime()
 	}
+	wd := newEdgeWatchdog()
 	t := time.NewTicker(edgeWatch)
 	defer t.Stop()
+	health := time.NewTicker(edgeHealthCheck)
+	defer health.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			st, err := os.Stat(host)
+			if err != nil || !st.ModTime().After(last) {
+				continue
+			}
+			last = st.ModTime()
+			macNet.mu.Lock()
+			if err := refreshEdgeLocked(o, log); err != nil {
+				log.Warn("edge not reconfigured", "event", "edge", "err", err.Error())
+			} else {
+				wd.reset()
+			}
+			macNet.mu.Unlock()
+		case <-health.C:
+			macNet.mu.Lock()
+			e := macNet.e
+			cfg := macNet.last
+			macNet.mu.Unlock()
+			if e == nil {
+				continue
+			}
+			now := time.Now()
+			hs, rx, tx := e.Handshake()
+			needRebind, age := wd.shouldRebind(now, hs, rx, tx)
+			if !needRebind {
+				continue
+			}
+			// Reload config in case host.json or hub.json updated, falling
+			// back to the last applied config.
+			if loaded, ok, err := unet.LoadEdgeConfig(host, hub); err == nil && ok {
+				cfg = loaded
+			}
+			macNet.mu.Lock()
+			if macNet.e != nil {
+				if err := macNet.e.Rebind(cfg); err != nil {
+					log.Warn("edge tunnel rebind failed", "event", "edge_rebind", "age_s", int64(age.Seconds()), "err", err.Error())
+				} else {
+					macNet.last = cfg
+					wd.markRebound(now)
+					log.Info("edge tunnel rebound and endpoint re-resolved", "event", "edge_rebind", "age_s", int64(age.Seconds()))
+				}
+			}
+			macNet.mu.Unlock()
 		}
-		st, err := os.Stat(host)
-		if err != nil || !st.ModTime().After(last) {
-			continue
-		}
-		last = st.ModTime()
-		macNet.mu.Lock()
-		if err := refreshEdgeLocked(o, log); err != nil {
-			log.Warn("edge not reconfigured", "event", "edge", "err", err.Error())
-		}
-		macNet.mu.Unlock()
 	}
 }
 
-// edgeWatch is how often host.json is looked at.
-const edgeWatch = 5 * time.Second
+// edgeWatch is how often host.json is looked at; edgeHealthCheck is how often
+// the WireGuard watchdog checks for a stale handshake (matching Linux's
+// 1-minute repose-wg-watchdog.timer, DECISIONS I-1068, I-2595).
+const (
+	edgeWatch       = 5 * time.Second
+	edgeHealthCheck = 60 * time.Second
+)
 
 func edgeFiles(o Options) (hostJSON, hubJSON string) {
 	return filepath.Join(o.StateDir, register.HostFile), filepath.Join(o.StateDir, "hub.json")

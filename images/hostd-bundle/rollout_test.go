@@ -464,3 +464,80 @@ func TestHostdUpdateFlockAndBadDedupe(t *testing.T) {
 		t.Fatalf("while locked: exit %d:\n%s", code, out)
 	}
 }
+
+// A candidate binary that lacks any flag configured in /etc/repose/hostd.env
+// (such as an older GitHub release lacking --blob-api / --park-key-api on a
+// fleet host) is refused BEFORE swapping or restarting hostd, marked bad, and
+// reported as selftest_failed; a candidate supporting every flag installs
+// cleanly (DECISIONS I-2595).
+func TestHostdUpdateRefusesBinaryMissingHostdEnvFlags(t *testing.T) {
+	c := newChannel(t)
+	c.release("2026.12.11.1", false, true, c.key, "old_flags")
+	h := newHost(t, "dev", c.pubkeyFile())
+	fleetEnv := `# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)
+HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.herakraft.co --api-ca /etc/repose/api-ca.pem
+HOSTD_ARGS=--blob-api --park --park-key-api --park-write-rate 400 --free-page-reporting --pause-idle --burst --freeze-after 1h --connector-proxy 10.255.255.1:8446 --nix-mode off --provider aws --region us-east-1 --sku m8i.8xlarge
+`
+	if err := os.WriteFile(h.hostdEnv, []byte(fleetEnv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code := h.run(t, c)
+	if code == 0 || !strings.Contains(out, "event=update_refused reason=unsupported_flag version=2026.12.11.1 flag=--blob-api") {
+		t.Fatalf("incompatible candidate was not refused: exit %d:\n%s", code, out)
+	}
+	if h.wasRestarted() || h.version(t) != "hostd dev" {
+		t.Fatalf("incompatible candidate changed hostd or restarted it: version=%q restarted=%v", h.version(t), h.wasRestarted())
+	}
+	if r := readResult(t, h); r["outcome"] != "selftest_failed" || r["version"] != "2026.12.11.1" {
+		t.Fatalf("last-result.json is %v", r)
+	}
+
+	// A newer candidate that supports all fleet flags succeeds.
+	c.release("2026.12.17.1", false, true, c.key, "fleet_flags")
+	out, code = h.run(t, c)
+	if code != 0 || h.version(t) != "hostd 2026.12.17.1" || !h.wasRestarted() {
+		t.Fatalf("compatible candidate failed: exit %d version=%q restarted=%v:\n%s", code, h.version(t), h.wasRestarted(), out)
+	}
+}
+
+// A candidate binary that passes flag validation and selftest but crashes on
+// startup triggers immediate rollback via service_failed without waiting the
+// full health_wait timeout, restoring the previous binary and marking the
+// crashed release bad (DECISIONS I-2595).
+func TestHostdUpdateRollsBackImmediatelyWhenServiceFails(t *testing.T) {
+	c := newChannel(t)
+	c.release("2026.12.17.2", false, true, c.key, "fleet_flags", "status_fails")
+	h := newHost(t, "2026.12.17.1", c.pubkeyFile())
+	fleetEnv := "HOSTD_API_ARGS=--api-addr 10.255.255.1:8443\nHOSTD_ARGS=--blob-api --park-key-api\n"
+	if err := os.WriteFile(h.hostdEnv, []byte(fleetEnv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	out, code := h.runEnv(t, c, []string{
+		"REPOSE_HOSTD_HEALTH_WAIT=60",
+		"REPOSE_HOSTD_HEALTH_INTERVAL=0.1",
+		"REPOSE_HOSTD_SERVICE_FAILED=true",
+	})
+	elapsed := time.Since(start)
+	if code == 0 {
+		t.Fatalf("crashing candidate exited 0:\n%s", out)
+	}
+	if elapsed > 10*time.Second {
+		t.Fatalf("service_failed rollback took %v, expected immediate rollback well under 60s health_wait", elapsed)
+	}
+	if got := h.version(t); got != "hostd 2026.12.17.1" {
+		t.Fatalf("hostd is %q after rollback, want 2026.12.17.1:\n%s", got, out)
+	}
+	for _, want := range []string{"event=health_failed version=2026.12.17.2", "reason=service_failed", "event=rolled_back to=2026.12.17.1 from=2026.12.17.2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if r := readResult(t, h); r["outcome"] != "rolled_back" || r["version"] != "2026.12.17.2" {
+		t.Fatalf("last-result.json is %v", r)
+	}
+	bad, err := os.ReadFile(filepath.Join(h.state, "bad"))
+	if err != nil || !strings.Contains(string(bad), "2026.12.17.2") {
+		t.Fatalf("bad file = %q (%v), want 2026.12.17.2", string(bad), err)
+	}
+}

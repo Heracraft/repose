@@ -24,7 +24,6 @@ import (
 	"github.com/heracraft/repose/internal/hostd/baseimg"
 	"github.com/heracraft/repose/internal/hostd/control"
 	"github.com/heracraft/repose/internal/hostd/guest"
-	"github.com/heracraft/repose/internal/hostd/hostinfo"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/register"
 	"github.com/heracraft/repose/internal/hostd/selftest"
@@ -82,9 +81,13 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.StringVar(&o.UpdateStateDir, "update-state", "", "repose-hostd-update's state directory on an owned host (default: /var/lib/repose/hostd-update, or <install>/update on a Mac; DECISIONS I-2063)")
 	fs.BoolVar(&o.GuestdUnix, "guestd-unix", false, "reach guestd over <guest dir>/guestd.sock instead of vsock (dev)")
 	fs.StringVar(&o.SnapshotDir, "snapshot-dir", "", "store snapshots under a directory instead of Blob")
+	fs.BoolVar(&o.BlobAPI, "blob-api", false, "upload and download snapshots via api-grpc PresignSnapshot presigned URLs instead of Azure Blob or --snapshot-dir (DECISIONS I-2592)")
 	fs.StringVar(&o.BlobURL, "blob-url", "", "Azure Blob service URL")
 	fs.StringVar(&o.BlobContainer, "blob-container", "repose-snapshots", "Azure Blob container")
 	fs.StringVar(&o.BlobIdentity, "blob-identity", "", "managed identity client id (empty: default credential)")
+	fs.StringVar(&o.Provider, "provider", os.Getenv("HOSTD_PROVIDER"), "host provider override (aws, azure, gcp, hetzner, mac, metal); overrides DMI/SMBIOS detection (DECISIONS I-2592)")
+	fs.StringVar(&o.Region, "region", os.Getenv("HOSTD_REGION"), "host region override (e.g. us-east-1); overrides optional IMDSv2 detection (DECISIONS I-2592)")
+	fs.StringVar(&o.SKU, "sku", os.Getenv("HOSTD_SKU"), "host SKU override (e.g. m8i.8xlarge); overrides DMI/SMBIOS detection (DECISIONS I-2592)")
 	fs.StringVar(&o.StoreExport, "store-export", storeview.Dir, "what each guest's virtiofsd shares: "+storeview.Dir+" is a per-guest view of its own closure (DECISIONS I-463); /run/repose/store-export shares the whole store as before")
 	fs.StringVar(&o.VirtiofsUser, "virtiofsd-user", "virtiofsd", "user virtiofsd runs as")
 	fs.StringVar(&o.GuestUser, "guest-user", "hostd", "unprivileged user the guest@ (Cloud Hypervisor) units run as")
@@ -108,6 +111,7 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.StringVar(&o.Park.KeyName, "park-key-name", "", "name of that key")
 	fs.StringVar(&o.Park.KeyFile, "park-key-file", "", "RSA private key (PEM) to wrap image keys with instead of Key Vault (staging, tests)")
 	fs.UintVar(&o.Park.KeyVsockPort, "park-key-vsock", 0, "vsock port on the hypervisor's host where the launcher that holds this VM wraps and unwraps image keys, instead of Key Vault (a host the customer owns, DECISIONS I-1386)")
+	fs.BoolVar(&o.Park.KeyAPI, "park-key-api", false, "wrap and unwrap guest park/freeze image keys through api-grpc over mTLS instead of Key Vault (DECISIONS I-2592)")
 	fs.DurationVar(&o.ReadyTimeout, "ready-timeout", 0, "how long a starting guest has to say Ready before the start fails; 0 is 60s, the Azure hosts' figure, and the Mac appliance sets minutes (DECISIONS I-1376: a guest's first boot there said Ready at 70s)")
 	fs.DurationVar(&o.PathsTimeout, "paths-timeout", 0, "how long the registration of a guest's store paths has before the start fails; 0 is 3m (DECISIONS I-1408)")
 	fs.DurationVar(&o.SetupTimeout, "setup-timeout", 0, "how long a guest's project set-up has before the start fails; 0 is 3m (DECISIONS I-1408)")
@@ -423,7 +427,7 @@ func dispatch(cmd string, args []string, o *app.Options) int {
 		return 0
 	case "info":
 		r := shell.Exec{}
-		return printJSON(hostinfo.Collect(ctx, r, &lvm.Real{VG: o.VG, Pool: o.Pool, R: r}))
+		return printJSON(app.CollectHostInfo(ctx, *o, r, &lvm.Real{VG: o.VG, Pool: o.Pool, R: r}))
 	}
 	fmt.Fprint(os.Stderr, usage)
 	return 2

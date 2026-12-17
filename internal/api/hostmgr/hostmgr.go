@@ -9,6 +9,7 @@ package hostmgr
 import (
 	"context"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -73,6 +74,30 @@ type Handlers struct {
 	BuildLog  func(ctx context.Context, hostID uuid.UUID, l *hostdv1.BuildLog)
 }
 
+// ParkKeyWrapper backs HostService.GetParkPublicKey and
+// HostService.UnwrapParkKey (DECISIONS I-2592). Satisfied by
+// keys.PublicWrapper (WS-A) without importing internal/keys from Wave 0.
+type ParkKeyWrapper interface {
+	PublicKey(ctx context.Context) (pub *rsa.PublicKey, version string, err error)
+	Unwrap(ctx context.Context, wrapped []byte, version string) (plaintext []byte, err error)
+}
+
+// SnapshotPresigner backs HostService.PresignSnapshot (DECISIONS I-2592).
+// Implemented by internal/api/snapshots in WS-B; nil leaves PresignSnapshot
+// returning codes.Unimplemented.
+type SnapshotPresigner interface {
+	Presign(ctx context.Context, req *hostdv1.PresignSnapshotRequest) (*hostdv1.PresignSnapshotResponse, error)
+}
+
+// Wave 0 extension hooks for WS-D (internal/api/hostmgr/hostfacts.go) to
+// persist provider/region/sku/cpu_model and populate Rotate's resp.Edge
+// without colliding on hostmgr.go (DECISIONS I-2592).
+var (
+	onRegisterHostFacts func(ctx context.Context, tx db.Tx, hostID uuid.UUID, info *hostdv1.HostInfo) error
+	onRotateHostFacts   func(ctx context.Context, pool *db.Pool, h *store.Host, info *hostdv1.HostInfo, resp *hostdv1.RegisterResponse) error
+	onHelloHostFacts    func(ctx context.Context, pool *db.Pool, hostID uuid.UUID, h *hostdv1.Hello) error
+)
+
 // Server is the HostService implementation.
 type Server struct {
 	hostdv1.UnimplementedHostServiceServer
@@ -85,6 +110,13 @@ type Server struct {
 	// hostCAPub returns the SSH Host CA's public line for RegisterResponse
 	// (I-139); nil when no SSH CA is wired (some tests), which sends none.
 	hostCAPub func() string
+	// parkKey backs GetParkPublicKey and UnwrapParkKey (WS-C; I-2592).
+	parkKey ParkKeyWrapper
+	// snapshotPresigner backs PresignSnapshot (WS-B; I-2592).
+	snapshotPresigner SnapshotPresigner
+	// presignUploads tracks server-side upload_id -> (host_id, blob_path)
+	// bindings per Server instance (WS-B; I-2592).
+	presignUploads sync.Map
 
 	mu       sync.Mutex
 	sessions map[uuid.UUID]*session
@@ -104,6 +136,18 @@ func New(pool *db.Pool, ca *pki.CA, replicaID string, m *metrics.M, log *slog.Lo
 // SetHostCAPub wires the SSH Host CA's public line into Register and
 // Rotate responses (before serving).
 func (s *Server) SetHostCAPub(f func() string) { s.hostCAPub = f }
+
+// SetParkKeyWrapper wires the asymmetric wrapper used by GetParkPublicKey
+// and UnwrapParkKey (before serving; DECISIONS I-2592).
+func (s *Server) SetParkKeyWrapper(w ParkKeyWrapper) { s.parkKey = w }
+
+// SetSnapshotPresigner wires the presigned snapshot backend used by
+// PresignSnapshot (before serving; DECISIONS I-2592).
+func (s *Server) SetSnapshotPresigner(p SnapshotPresigner) { s.snapshotPresigner = p }
+
+// PresignUploads returns the per-server map binding multipart upload_id values
+// to their owning (host_id, blob_path) tuples (DECISIONS I-2592; used by WS-B).
+func (s *Server) PresignUploads() *sync.Map { return &s.presignUploads }
 
 func (s *Server) hostCAPubLine() string {
 	if s.hostCAPub == nil {
@@ -220,7 +264,7 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 		_, err = tx.Exec(ctx, `update hosts set provider = $2, sku = $3, region = $4,
 			hostname = null, mem_bytes = 0, vcpus = 0, cores = 0, pool_bytes = 0, free_mem_bytes = 0, pool_free_bytes = 0,
 			pool_unavailable = false, load1 = 0, running_guests = 0, last_heartbeat_at = null, nixos_system = null,
-			arch = null, ch_version = null, features = '{}', session_locked = false,
+			arch = null, cpu_model = null, ch_version = null, features = '{}', session_locked = false,
 			hostd_version = null, update_outcome = null, update_version = null, update_from = null, update_at = null,
 			update_hold_until = null, update_hold_sent = null, created_at = now()
 			where id = $1`, h.ID, nilIfEmpty(req.Provider), nilIfEmpty(req.SKU), nilIfEmpty(req.Region))
@@ -670,6 +714,11 @@ func (s *Server) Register(ctx context.Context, req *hostdv1.RegisterRequest) (*h
 			serial, time.Now().Add(pki.HostCertValidity), int32(info.Cores), nilIfEmpty(cleanArch(info.Arch)), cleanArch(info.Os)); err != nil {
 			return err
 		}
+		if onRegisterHostFacts != nil {
+			if err := onRegisterHostFacts(ctx, tx, h.ID, info); err != nil {
+				return err
+			}
+		}
 		resp = &hostdv1.RegisterResponse{HostId: h.ID.String(), ClientCert: certPEM, ClientKey: keyPEM, GuestCidr: cidr.String(), HostCaPub: s.hostCAPubLine()}
 		edgePub, err := store.Setting(ctx, tx, SettingEdgeWGPubkey)
 		if err != nil {
@@ -751,6 +800,12 @@ func (s *Server) Rotate(ctx context.Context, req *hostdv1.RegisterRequest) (*hos
 	if resp.LokiUrl, err = store.Setting(ctx, s.pool, SettingLokiURL); err != nil {
 		s.log.Error("rotate: loki setting", "event", "rotate", "err", err.Error())
 		return nil, status.Error(codes.Internal, "rotate failed")
+	}
+	if onRotateHostFacts != nil {
+		if err := onRotateHostFacts(ctx, s.pool, h, info, resp); err != nil {
+			s.log.Error("rotate: host facts", "event", "rotate", "err", err.Error())
+			return nil, status.Error(codes.Internal, "rotate failed")
+		}
 	}
 	return resp, nil
 }
@@ -881,6 +936,11 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 		hostID, int64(h.FreeMemBytes), int64(h.PoolFreeBytes), int64(h.PoolBytes), h.PoolUnavailable, features, cleanArch(h.Arch),
 		int64(h.MemBytes), int32(h.Vcpus), int32(h.Cores), cleanArch(h.Os)).Scan(&lastHeard); err != nil {
 		s.log.Error("hello update failed", "event", "hello", "host_id", hostID.String(), "err", err.Error())
+	}
+	if onHelloHostFacts != nil {
+		if err := onHelloHostFacts(ctx, s.pool, hostID, h); err != nil {
+			s.log.Error("hello host facts update failed", "event", "hello", "host_id", hostID.String(), "err", err.Error())
+		}
 	}
 	s.log.Info("hello", "event", "hello", "host_id", hostID.String(), "guests", len(h.Guests), "pool_unavailable", h.PoolUnavailable, "boot_id", h.HostBootId)
 	if s.handlers.Hello != nil {

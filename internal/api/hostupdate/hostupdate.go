@@ -224,15 +224,16 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// deliver sends SetUpdateHold to every owned host (or the one named)
-// whose hold differs from what it last reported or was sent. An expired
-// hold is 0.
+// deliver sends SetUpdateHold to every host advertising FeatureUpdateHold
+// (owned hosts and unified --fleet hosts; NixOS fleet hosts do not advertise
+// it, DECISIONS I-2595) whose hold differs from what it last reported or was
+// sent. An expired hold is 0.
 func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 	if s.Send == nil {
 		return
 	}
 	rows, err := s.Pool.Query(ctx, `select id, case when update_hold_until > now() then extract(epoch from update_hold_until)::bigint else 0 end from hosts
-		where owner_account_id is not null and state in ('ready','draining') and $1 = any(features)
+		where state in ('ready','draining') and $1 = any(features)
 		and ($2::uuid is null or id = $2)
 		and coalesce(update_hold_sent, -1) <> case when update_hold_until > now() then extract(epoch from update_hold_until)::bigint else 0 end`,
 		FeatureUpdateHold, only)

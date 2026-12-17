@@ -10,6 +10,9 @@ service HostService {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   rpc Rotate(RegisterRequest) returns (RegisterResponse);
   rpc Session(stream HostMessage) returns (stream ApiMessage);
+  rpc GetParkPublicKey(GetParkPublicKeyRequest) returns (GetParkPublicKeyResponse);
+  rpc UnwrapParkKey(UnwrapParkKeyRequest) returns (UnwrapParkKeyResponse);
+  rpc PresignSnapshot(PresignSnapshotRequest) returns (PresignSnapshotResponse);
 }
 
 message HostInfo {
@@ -40,6 +43,17 @@ message HostInfo {
   // whatever the caller said at POST /hosts (DECISIONS I-1746). Empty
   // from an older hostd, which keeps the row's provider.
   string os = 10;
+  // Host provider ("aws", "azure", "gcp", "hetzner", "mac", "metal") from
+  // explicit --provider or local DMI/SMBIOS inspection (DECISIONS I-2592).
+  // Empty from an older hostd keeps the row's provider.
+  string provider = 11;
+  // Host region (e.g. "us-east-1") from explicit --region or optional AWS
+  // IMDSv2 lookup (DECISIONS I-2592). Empty keeps the row's region.
+  string region = 12;
+  // Host CPU model string (first "model name" from /proc/cpuinfo or macOS
+  // machdep.cpu.brand_string, truncated to 96 chars; DECISIONS I-2592).
+  // Empty from an older hostd keeps the row's cpu_model.
+  string cpu_model = 13;
 }
 
 message WireguardPeer {
@@ -59,6 +73,10 @@ message RegisterResponse {
   bytes client_cert = 2;
   bytes client_key = 3;
   string guest_cidr = 4;
+  // Edge WireGuard peer configuration. Register carries wg_private_key with
+  // edge; Rotate also carries edge when edge_wg_endpoint and edge_wg_pubkey
+  // settings are set (leaving wg_private_key empty so hosts keep their
+  // existing key) so hosts pick up edge endpoint/key updates (DECISIONS I-2592).
   WireguardPeer edge = 5;
   string wg_private_key = 6;
   // Where this host's Fluent Bit ships journald and guest console logs,
@@ -185,15 +203,22 @@ message Hello {
   uint64 mem_bytes = 12;
   uint32 vcpus = 13;
   uint32 cores = 14;
-  // This hostd's version, the last install repose-hostd-update made on an
-  // owned host, and the owner's update hold this host keeps (DECISIONS
-  // I-2065, I-2066), so the api lists hosts by version, counts rollbacks
-  // and sends a hold the host lost again. Empty, unset and 0 from a hostd
-  // older than I-2065, and on a host repose runs (its hostd is deployed,
-  // not updated, so it has no update report).
+  // This hostd's version, the last install repose-hostd-update made, and
+  // the update hold this host keeps (DECISIONS I-2065, I-2066, I-2592), so
+  // the api lists hosts by version, counts rollbacks and sends a hold the
+  // host lost again. Empty, unset and 0 from a hostd older than I-2065, and
+  // on a NixOS fleet host without UpdateStateDir.
   string hostd_version = 15;
   UpdateReport last_update = 16;
   int64 update_hold_until = 17;
+  // HostInfo's provider, region, sku and cpu_model at this hostd's start so
+  // already-registered hosts populate hosts.{provider,region,sku,cpu_model}
+  // on reconnect without re-registering (DECISIONS I-2592). Empty from an
+  // older hostd keeps the recorded values.
+  string provider = 18;
+  string region = 19;
+  string sku = 20;
+  string cpu_model = 21;
 }
 
 // UpdateReport is repose-hostd-update's last-result.json (DECISIONS
@@ -700,9 +725,10 @@ message SetWorkspaceBinary {
 // says which could not be parked (ok, restarting false). With force the
 // host restarts anyway and those guests start fresh.
 message RestartHost { bool force = 1; }
-// SetUpdateHold keeps a new hostd off an owned host until until_unix
-// (DECISIONS I-2066); 0 clears it. hostd writes it where repose-hostd-update
-// reads it. A host repose runs answers invalid_argument.
+// SetUpdateHold keeps a new hostd off a host using repose-hostd-update until
+// until_unix (DECISIONS I-2066, I-2592); 0 clears it. hostd writes it where
+// repose-hostd-update reads it. A host without UpdateStateDir (such as a
+// NixOS fleet host) answers invalid_argument.
 message SetUpdateHold { int64 until_unix = 1; }
 
 // DeleteSnapshot removes one snapshot a host keeps on its own disk (an
@@ -1107,4 +1133,87 @@ message Event {
     TriggerRunEvent trigger_run = 17;  // DECISIONS I-1256
     ConnectorAuthFailed connector_auth_failed = 18; // DECISIONS I-1850
   }
+}
+
+// GetParkPublicKeyRequest fetches the RSA public key used by fleet hosts to
+// wrap guest park and freeze memory image keys offline (DECISIONS I-2592).
+message GetParkPublicKeyRequest {}
+
+// GetParkPublicKeyResponse returns the PKIX SPKI DER-encoded RSA public key
+// and its canonical backend-prefixed key version.
+message GetParkPublicKeyResponse {
+  // PKIX SubjectPublicKeyInfo DER-encoded RSA public key.
+  bytes public_key_der = 1;
+  // Backend-prefixed canonical key version, e.g. "aws-kms:<key-uuid>" or "file:<id>".
+  string key_id = 2;
+}
+
+// UnwrapParkKeyRequest asks api-grpc to unwrap a host-bound 80-byte park or
+// freeze image key envelope (host_uuid || image_key) over mTLS (DECISIONS I-2592).
+message UnwrapParkKeyRequest {
+  bytes wrapped_key = 1;
+  string key_id = 2;
+  string guest_id = 3; // for audit_log only
+  string reason = 4;   // "unpark" | "thaw"
+}
+
+// UnwrapParkKeyResponse returns the 64-byte aes-xts-plain64 image key.
+message UnwrapParkKeyResponse {
+  // 64-byte aes-xts-plain64 image key.
+  bytes key = 1;
+}
+
+// PresignSnapshotRequest is the 6-op unary RPC allowing fleet hosts to upload,
+// stat, and download guest snapshots via short-lived presigned URLs without
+// holding cloud storage credentials (DECISIONS I-2592).
+message PresignSnapshotRequest {
+  enum Op {
+    OP_UNSPECIFIED = 0;
+    OP_UPLOAD_INIT = 1;
+    OP_UPLOAD_PARTS = 2;
+    OP_UPLOAD_COMPLETE = 3;
+    OP_UPLOAD_ABORT = 4;
+    OP_STAT = 5;
+    OP_DOWNLOAD = 6;
+  }
+  Op op = 1;
+  string blob_path = 2;
+  // OP_UPLOAD_INIT:
+  map<string, string> metadata = 3;
+  // OP_UPLOAD_PARTS / COMPLETE / ABORT:
+  string upload_id = 4;
+  int32 start_part = 5;   // 1-based
+  int32 part_count = 6;   // capped at 64 per RPC
+  repeated CompletedPart parts = 7;
+  // OP_DOWNLOAD:
+  string backend = 8;     // "" (auto: s3 then azure fallback) | "s3" | "azure"
+}
+
+// CompletedPart identifies one uploaded multipart segment for OP_UPLOAD_COMPLETE.
+message CompletedPart {
+  int32 part_number = 1;
+  string etag = 2;
+}
+
+// PresignPartURL holds a presigned PUT URL for one multipart part number.
+message PresignPartURL {
+  int32 part_number = 1;
+  string url = 2;
+}
+
+// PresignSnapshotResponse returns presigned URLs, multipart parameters, or
+// object stat metadata for PresignSnapshot.
+message PresignSnapshotResponse {
+  // OP_UPLOAD_INIT / OP_UPLOAD_PARTS:
+  string upload_id = 1;
+  int64 part_size_bytes = 2;          // default 16 MiB
+  repeated PresignPartURL part_urls = 3;
+  int64 expires_unix = 4;
+  // OP_STAT:
+  bool exists = 5;
+  int64 size_bytes = 6;
+  string version = 7;                 // ETag
+  string backend = 8;                 // "s3" | "azure"
+  // OP_DOWNLOAD:
+  string download_url = 9;
 }

@@ -236,12 +236,23 @@ func write(dir string, resp *hostdv1.RegisterResponse, prev *HostJSON) (*Identit
 	if resp.HostCaPub != "" {
 		id.Host.HostCAPub = strings.TrimSpace(resp.HostCaPub)
 	}
-	if resp.Edge != nil || resp.WgPrivateKey != "" {
-		id.Host.WG = WG{PrivateKey: resp.WgPrivateKey}
-		if resp.Edge != nil {
+	// Rotate returns edge updates with wg_private_key empty; merge into
+	// id.Host.WG so prev.WG.PrivateKey and any omitted fields stay intact
+	// (DECISIONS I-2596).
+	if resp.WgPrivateKey != "" {
+		id.Host.WG.PrivateKey = resp.WgPrivateKey
+	}
+	if resp.Edge != nil {
+		if resp.Edge.Address != "" {
 			id.Host.WG.Address = resp.Edge.Address
+		}
+		if resp.Edge.PublicKey != "" {
 			id.Host.WG.EdgePubkey = resp.Edge.PublicKey
+		}
+		if resp.Edge.Endpoint != "" {
 			id.Host.WG.EdgeEndpoint = resp.Edge.Endpoint
+		}
+		if len(resp.Edge.AllowedIps) > 0 {
 			id.Host.WG.AllowedIPs = resp.Edge.AllowedIps
 		}
 	}

@@ -11,9 +11,10 @@ import (
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
 
-// FeatureUpdateHold is the Hello feature of a hostd on an owned host that
-// takes SetUpdateHold and reports its updater's last install (DECISIONS
-// I-2065, I-2066).
+// FeatureUpdateHold is the Hello feature of a hostd kept current by
+// repose-hostd-update (owned hosts and unified --fleet hosts) that takes
+// SetUpdateHold and reports its updater's last install (DECISIONS I-2065,
+// I-2066, I-2595).
 const FeatureUpdateHold = "update_hold"
 
 // UpdateHoldFile and UpdateResultFile are what repose-hostd-update reads
@@ -24,11 +25,13 @@ const (
 )
 
 // updates reports whether this host is one repose-hostd-update keeps
-// current: an owned host with the updater's state directory.
-func (m *Manager) updates() bool { return m.cfg.Owned && m.cfg.UpdateStateDir != "" }
+// current: any host with the updater's state directory set (owned hosts
+// and unified --fleet hosts; NixOS fleet hosts leave UpdateStateDir empty,
+// DECISIONS I-2595).
+func (m *Manager) updates() bool { return m.cfg.UpdateStateDir != "" }
 
-// readLastUpdate reads repose-hostd-update's last-result.json on an owned
-// host; nil when absent, unreadable or malformed.
+// readLastUpdate reads repose-hostd-update's last-result.json; nil when
+// absent, unreadable or malformed.
 func (m *Manager) readLastUpdate() *hostdv1.UpdateReport {
 	if !m.updates() {
 		return nil

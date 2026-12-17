@@ -38,7 +38,13 @@ type Config struct {
 	OIDCIssuer           string
 	OIDCKeyVaultURL      string
 	OIDCKeyName          string
-	STSEndpoint          string
+	// Pluggable OIDC signing key backend and dual-JWKS overlap (DECISIONS I-2592;
+	// wired by WS-A).
+	OIDCKeyBackend    string
+	OIDCKMSKeyID      string
+	OIDCExtraKMSKeyID string
+	OIDCExtraJWKSJSON string
+	STSEndpoint       string
 	// Slice D. The GitHub App (proposal §11.4): its client id or app id,
 	// slug, OAuth client id and secret (the install's code exchange) and
 	// PEM private key, a platform credential like the Polar key; no key
@@ -67,8 +73,31 @@ type Config struct {
 	APIResource     string
 	KeyVaultURL     string
 	KeyVaultKeyName string
-	BlobAccountURL  string
-	BlobContainer   string
+	// Pluggable DEK key backend (aws-kms | azure-kv | file) and cutover fallback
+	// (DECISIONS I-2592; wired by WS-A).
+	KeyBackend               string
+	KeyKMSKeyID              string
+	KeyFileDir               string
+	KeyFilePrimary           string
+	KeyFileAutoInit          bool
+	KeyFallbackAzureVaultURL string
+	KeyFallbackAzureKeyName  string
+	AWSRegion                string
+	// Snapshot storage backend (s3 | azure) and cutover dual-read fallback
+	// (DECISIONS I-2592; wired by WS-B).
+	SnapshotBackend            string
+	SnapshotS3Bucket           string
+	SnapshotS3Region           string
+	SnapshotS3Endpoint         string
+	BlobAccountURL             string
+	BlobContainer              string
+	BlobFallbackAzureURL       string
+	BlobFallbackAzureContainer string
+	// Control-plane park/freeze wrapping key backend for fleet hosts
+	// (DECISIONS I-2592; wired by WS-C).
+	ParkKeyBackend  string
+	ParkKMSKeyID    string
+	ParkKeyFileDir  string
 	GRPCServerCert  string
 	GRPCServerKey   string
 	GRPCServerNames []string
@@ -163,6 +192,10 @@ func FromEnv() (Config, error) {
 		OIDCIssuer:            env("OIDC_ISSUER", "https://id.repose.run"),
 		OIDCKeyVaultURL:       os.Getenv("OIDC_KEYVAULT_URL"),
 		OIDCKeyName:           env("OIDC_KEY_NAME", "repose-oidc-signing"),
+		OIDCKeyBackend:        os.Getenv("OIDC_KEY_BACKEND"),
+		OIDCKMSKeyID:          os.Getenv("OIDC_KMS_KEY_ID"),
+		OIDCExtraKMSKeyID:     os.Getenv("OIDC_EXTRA_KMS_KEY_ID"),
+		OIDCExtraJWKSJSON:     os.Getenv("OIDC_EXTRA_JWKS_JSON"),
 		STSEndpoint:           env("AWS_STS_ENDPOINT", "https://sts.amazonaws.com/"),
 		GitHubAppID:           os.Getenv("GITHUB_APP_ID"),
 		GitHubAppSlug:         os.Getenv("GITHUB_APP_SLUG"),
@@ -179,20 +212,37 @@ func FromEnv() (Config, error) {
 		// API_RESOURCE keeps the old name after the move to repose.run: it
 		// is the opaque audience Logto issues tokens for, not an address,
 		// and every installed CLI asks for it (DECISIONS I-1156).
-		APIResource:           env("API_RESOURCE", "https://api.repose.herakraft.co"),
-		KeyVaultURL:           os.Getenv("KEYVAULT_URL"),
-		KeyVaultKeyName:       env("KEYVAULT_KEY_NAME", "repose-dek-kek"),
-		BlobAccountURL:        os.Getenv("BLOB_ACCOUNT_URL"),
-		BlobContainer:         env("BLOB_CONTAINER", "repose-snapshots"),
-		GRPCServerCert:        os.Getenv("GRPC_SERVER_CERT"),
-		GRPCServerKey:         os.Getenv("GRPC_SERVER_KEY"),
-		GatewayHost:           env("GATEWAY_HOST", "ssh.repose.run"),
-		ViewRelayAddr:         os.Getenv("VIEW_RELAY_ADDR"),
-		PreviewOrigin:         strings.TrimRight(os.Getenv("PREVIEW_ORIGIN"), "/"),
-		PreviewSigningKey:     os.Getenv("PREVIEW_SIGNING_KEY"),
-		PreviewSigningKeyFile: os.Getenv("PREVIEW_SIGNING_KEY_FILE"),
-		WebhookHost:           env("WEBHOOK_HOST", webhooks.DefaultHostname),
-		ResendAPIKey:          os.Getenv("RESEND_API_KEY"),
+		APIResource:                env("API_RESOURCE", "https://api.repose.herakraft.co"),
+		KeyVaultURL:                os.Getenv("KEYVAULT_URL"),
+		KeyVaultKeyName:            env("KEYVAULT_KEY_NAME", "repose-dek-kek"),
+		KeyBackend:                 os.Getenv("KEY_BACKEND"),
+		KeyKMSKeyID:                os.Getenv("KEY_KMS_KEY_ID"),
+		KeyFileDir:                 os.Getenv("KEY_FILE_DIR"),
+		KeyFilePrimary:             os.Getenv("KEY_FILE_PRIMARY"),
+		KeyFileAutoInit:            os.Getenv("KEY_FILE_AUTO_INIT") == "1",
+		KeyFallbackAzureVaultURL:   os.Getenv("KEY_FALLBACK_AZURE_VAULT_URL"),
+		KeyFallbackAzureKeyName:    env("KEY_FALLBACK_AZURE_KEY_NAME", "repose-dek-kek"),
+		AWSRegion:                  os.Getenv("AWS_REGION"),
+		SnapshotBackend:            os.Getenv("SNAPSHOT_BACKEND"),
+		SnapshotS3Bucket:           os.Getenv("SNAPSHOT_S3_BUCKET"),
+		SnapshotS3Region:           os.Getenv("SNAPSHOT_S3_REGION"),
+		SnapshotS3Endpoint:         os.Getenv("SNAPSHOT_S3_ENDPOINT"),
+		BlobAccountURL:             os.Getenv("BLOB_ACCOUNT_URL"),
+		BlobContainer:              env("BLOB_CONTAINER", "repose-snapshots"),
+		BlobFallbackAzureURL:       os.Getenv("BLOB_FALLBACK_AZURE_URL"),
+		BlobFallbackAzureContainer: env("BLOB_FALLBACK_AZURE_CONTAINER", env("BLOB_CONTAINER", "repose-snapshots")),
+		ParkKeyBackend:             os.Getenv("PARK_KEY_BACKEND"),
+		ParkKMSKeyID:               os.Getenv("PARK_KMS_KEY_ID"),
+		ParkKeyFileDir:             os.Getenv("PARK_KEY_FILE_DIR"),
+		GRPCServerCert:             os.Getenv("GRPC_SERVER_CERT"),
+		GRPCServerKey:              os.Getenv("GRPC_SERVER_KEY"),
+		GatewayHost:                env("GATEWAY_HOST", "ssh.repose.run"),
+		ViewRelayAddr:              os.Getenv("VIEW_RELAY_ADDR"),
+		PreviewOrigin:              strings.TrimRight(os.Getenv("PREVIEW_ORIGIN"), "/"),
+		PreviewSigningKey:          os.Getenv("PREVIEW_SIGNING_KEY"),
+		PreviewSigningKeyFile:      os.Getenv("PREVIEW_SIGNING_KEY_FILE"),
+		WebhookHost:                env("WEBHOOK_HOST", webhooks.DefaultHostname),
+		ResendAPIKey:               os.Getenv("RESEND_API_KEY"),
 		Slack: slack.Config{ClientID: os.Getenv("SLACK_CLIENT_ID"), ClientSecret: os.Getenv("SLACK_CLIENT_SECRET"), SigningSecret: os.Getenv("SLACK_SIGNING_SECRET"),
 			// The api's public origin, which Slack's OAuth redirect must
 			// name exactly as the app's manifest does (ops/slack).
@@ -254,6 +304,20 @@ func FromEnv() (Config, error) {
 	return c, c.Validate()
 }
 
+// Wave 0 config validation hooks so WS-A, WS-B, and WS-C validate their
+// backend settings without colliding on config.go (DECISIONS I-2592).
+var (
+	validateKeyBackend = defaultValidateKeyBackend
+	configValidators   []func(Config) error
+)
+
+func defaultValidateKeyBackend(c Config) error {
+	if c.KeyVaultURL == "" && !c.Dev {
+		return errors.New("KEYVAULT_URL is required (or REPOSE_DEV=1 for the in-memory key vault)")
+	}
+	return nil
+}
+
 // Validate checks what every mode needs.
 func (c Config) Validate() error {
 	switch c.Mode {
@@ -264,8 +328,13 @@ func (c Config) Validate() error {
 	if c.DatabaseURL == "" {
 		return errors.New("DATABASE_URL is required")
 	}
-	if c.KeyVaultURL == "" && !c.Dev {
-		return errors.New("KEYVAULT_URL is required (or REPOSE_DEV=1 for the in-memory key vault)")
+	if err := validateKeyBackend(c); err != nil {
+		return err
+	}
+	for _, fn := range configValidators {
+		if err := fn(c); err != nil {
+			return err
+		}
 	}
 	if c.Mode != "grpc" && c.LogtoIssuer == "" && !c.Dev {
 		return errors.New("LOGTO_ISSUER is required for the http app")

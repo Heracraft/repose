@@ -269,3 +269,130 @@ func TestEdgeErrorsNameNoKey(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// TestEdgeRebindReResolvesDNS proves that when the edge moves to a new IP
+// carrying the same WireGuard key (Step 2 Azure->AWS edge cutover) and the
+// hostname's DNS record flips, Edge.Rebind re-resolves the hostname and
+// reconnects without tearing down the netstack (DECISIONS I-2595).
+func TestEdgeRebindReResolvesDNS(t *testing.T) {
+	origLookup := lookupIP4
+	t.Cleanup(func() { lookupIP4 = origLookup })
+
+	hpriv, hpub := newKey(t)
+	epriv, epub := newKey(t)
+
+	newEdgeAt := func(bindIP string) (*netstack.Net, *device.Device, int) {
+		tn, nn, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.255.0.1"), netip.MustParseAddr("10.255.255.1")}, nil, 1420)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev := device.NewDevice(tn, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+		pc, err := net.ListenPacket("udp4", bindIP+":0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		_ = pc.Close()
+		var b strings.Builder
+		fmt.Fprintf(&b, "private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=10.255.1.7/32\n", epriv.hex(), port, hpub.hex())
+		if err := dev.IpcSet(b.String()); err != nil {
+			t.Fatal(err)
+		}
+		if err := dev.Up(); err != nil {
+			t.Fatal(err)
+		}
+		return nn, dev, port
+	}
+
+	// Find a free port usable on both 127.0.0.1 and 127.0.0.2, or pick distinct
+	// edges on 127.0.0.1 and 127.0.0.2 with the same port.
+	nn1, dev1, port := newEdgeAt("127.0.0.1")
+	defer dev1.Close()
+
+	currentIP := netip.MustParseAddr("127.0.0.1")
+	lookupIP4 = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host != "edge.repose.test" {
+			return nil, fmt.Errorf("unexpected host %q", host)
+		}
+		return []netip.Addr{currentIP}, nil
+	}
+
+	in := newInternet(t)
+	n := newTestNet(t, in, nil)
+	cfg := EdgeConfig{
+		PrivateKey:   hpriv.b64(),
+		Address:      "10.255.1.7/32",
+		EdgePubkey:   epub.b64(),
+		EdgeEndpoint: fmt.Sprintf("edge.repose.test:%d", port),
+	}
+	e, err := n.StartEdge(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serveOnce := func(nn *netstack.Net, reply string) net.Listener {
+		l, err := nn.ListenTCPAddrPort(netip.MustParseAddrPort("10.255.255.1:8443"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte(reply))
+			_ = c.Close()
+		}()
+		return l
+	}
+
+	l1 := serveOnce(nn1, "edge-old")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c1, err := e.DialContext(ctx, "tcp", "10.255.255.1:8443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := ioReadFull(c1, buf); err != nil || string(buf) != "edge-old" {
+		t.Fatalf("first edge: %q %v", buf, err)
+	}
+	_ = c1.Close()
+	_ = l1.Close()
+	dev1.Close()
+
+	// Bring up the replacement edge on 127.0.0.2 with the same port and key,
+	// flip DNS to 127.0.0.2, and call Rebind with the unchanged hostname cfg.
+	tn2, nn2, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.255.0.1"), netip.MustParseAddr("10.255.255.1")}, nil, 1420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev2 := device.NewDevice(tn2, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	defer dev2.Close()
+	var b2 strings.Builder
+	fmt.Fprintf(&b2, "private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=10.255.1.7/32\n", epriv.hex(), port, hpub.hex())
+	if err := dev2.IpcSet(b2.String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := dev2.Up(); err != nil {
+		t.Fatal(err)
+	}
+	l2 := serveOnce(nn2, "edge-new")
+	defer func() { _ = l2.Close() }()
+
+	currentIP = netip.MustParseAddr("127.0.0.2")
+	if err := e.Rebind(cfg); err != nil {
+		t.Fatalf("Rebind: %v", err)
+	}
+	c2, err := e.DialContext(ctx, "tcp", "10.255.255.1:8443")
+	if err != nil {
+		t.Fatalf("dial after DNS flip + Rebind: %v", err)
+	}
+	buf = make([]byte, 8)
+	_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := ioReadFull(c2, buf); err != nil || string(buf) != "edge-new" {
+		t.Fatalf("second edge: %q %v", buf, err)
+	}
+	_ = c2.Close()
+}

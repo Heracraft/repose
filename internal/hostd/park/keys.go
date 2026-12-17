@@ -22,11 +22,51 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azkeys"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // KeyBytes is the size of an image key: aes-xts-plain64 with two 256-bit
 // halves.
 const KeyBytes = 64
+
+// UnwrapReason values propagated through WithUnwrapAudit for api-grpc audit
+// logging on APISealer unwraps (H1, DECISIONS I-2592, I-2598).
+const (
+	UnwrapReasonUnpark = "unpark"
+	UnwrapReasonThaw   = "thaw"
+)
+
+type unwrapAuditKey struct{}
+
+// UnwrapAudit identifies the guest and reason ("unpark" or "thaw") for an
+// Unwrap call without changing the Sealer interface.
+type UnwrapAudit struct {
+	GuestID string
+	Reason  string
+}
+
+// WithUnwrapAudit attaches guestID and reason to ctx so Sealer.Unwrap
+// implementations that audit unwraps (APISealer) can record them.
+func WithUnwrapAudit(ctx context.Context, guestID, reason string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, unwrapAuditKey{}, UnwrapAudit{
+		GuestID: guestID,
+		Reason:  reason,
+	})
+}
+
+// UnwrapAuditFromContext extracts the UnwrapAudit previously attached by
+// WithUnwrapAudit, returning the zero value when unset.
+func UnwrapAuditFromContext(ctx context.Context) UnwrapAudit {
+	if ctx == nil {
+		return UnwrapAudit{}
+	}
+	a, _ := ctx.Value(unwrapAuditKey{}).(UnwrapAudit)
+	return a
+}
 
 // Sealer wraps a fresh image key so it can sit beside the image on the
 // host's disk without being usable there (I-653). Wrap must work with no
@@ -227,13 +267,20 @@ func GenerateFileKey(path string) error {
 
 // KeyGone reports whether an Unwrap error means the wrapped key can never
 // be unwrapped again: Key Vault no longer has the key or that version of
-// it (404), or the version is disabled. Everything else is kept and tried
-// again, a 403 or 400 included: those also mean a missing access policy
-// or role for the host's identity, which an operator can put back, and a
-// frozen machine's save must not be thrown away for it (DECISIONS I-1818,
-// cr-idle pass 2). A file key that is not the one that wrapped it is the
-// same kind of slip, and is kept too.
+// it (404), the version is disabled, or api-grpc returned gRPC NotFound
+// (DECISIONS I-2598). Everything else is kept and tried again, including
+// gRPC Unavailable, PermissionDenied, Internal, network timeouts, or Azure
+// 403/400: those can be transient outages or a missing policy an operator
+// can restore, and a frozen machine's save must not be thrown away for it
+// (DECISIONS I-1818, cr-idle pass 2). A file key that is not the one that
+// wrapped it is the same kind of slip, and is kept too.
 func KeyGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	if st, ok := status.FromError(err); ok {
+		return st.Code() == codes.NotFound
+	}
 	var re *azcore.ResponseError
 	if !errors.As(err, &re) {
 		return false

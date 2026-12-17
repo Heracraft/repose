@@ -1,0 +1,7 @@
+[Unit]
+Description=Rebind the WireGuard socket and re-resolve edge DNS when wg0 goes one way
+After=wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/repose/repose-wg-watchdog

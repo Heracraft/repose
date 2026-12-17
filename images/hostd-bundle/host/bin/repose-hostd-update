@@ -86,9 +86,11 @@ done
 bin=${REPOSE_HOSTD_BIN:-/usr/local/bin/hostd}
 state=${REPOSE_HOSTD_STATE_DIR:-/var/lib/repose/hostd-update}
 host_json=${REPOSE_HOSTD_HOST_JSON:-/var/lib/repose/hostd/host.json}
+hostd_env=${REPOSE_HOSTD_ENV:-/etc/repose/hostd.env}
 pubkey=${REPOSE_RELEASE_PUBKEY_FILE:-/etc/repose/release.pub}
 chankey=${REPOSE_CHANNEL_PUBKEY_FILE:-/etc/repose/channel.pub}
 restart=${REPOSE_HOSTD_RESTART:-systemctl restart hostd.service}
+service_failed_cmd=${REPOSE_HOSTD_SERVICE_FAILED:-}
 health_wait=${REPOSE_HOSTD_HEALTH_WAIT:-300}
 health_interval=${REPOSE_HOSTD_HEALTH_INTERVAL:-5}
 health_stable=${REPOSE_HOSTD_HEALTH_STABLE:-2}
@@ -372,6 +374,72 @@ case $st in
     ;;
 esac
 
+# Validate that the candidate binary accepts every flag configured in
+# /etc/repose/hostd.env before swapping it into place (DECISIONS I-2595).
+# Real hostd prints Go flag defaults via `fs.PrintDefaults()` when a known
+# integer flag receives an invalid value (`--max-ops=invalid`), without
+# opening state.db or starting the daemon.
+check_hostd_env_flags() {
+  [ -r "$hostd_env" ] || return 0
+  local flags_str help_out tok name
+  flags_str=$(awk '/^(HOSTD_API_ARGS|HOSTD_ARGS)=/ { sub(/^[^=]+=/, ""); gsub(/^["'\'']|["'\'']$/, ""); print }' "$hostd_env")
+  [ -n "$flags_str" ] || return 0
+  help_out=$("$1" --max-ops=invalid 2>&1 || true)
+  if ! grep -qE '^[[:space:]]+-[a-zA-Z0-9]' <<< "$help_out"; then
+    return 0
+  fi
+  for tok in $flags_str; do
+    case $tok in
+      --?*) name=${tok#--}; name=${name%%=*} ;;
+      -?*)  name=${tok#-};  name=${name%%=*} ;;
+      *)    continue ;;
+    esac
+    [ -n "$name" ] || continue
+    if ! grep -qE "^[[:space:]]+-${name}([[:space:]]|$)" <<< "$help_out"; then
+      echo "$name"
+      return 1
+    fi
+  done
+  return 0
+}
+if missing_flag=$(check_hostd_env_flags "$new"); then
+  :
+else
+  rm -f "$new"
+  say "event=update_refused reason=unsupported_flag version=$version flag=--$missing_flag" >&2
+  mark_bad "$version"
+  result selftest_failed "$version" "${current:-}"
+  exit 1
+fi
+
+# service_failed: prints a rollback reason and exits 0 when the restarted
+# hostd.service has failed or entered a rapid crash-loop, so rollback fires
+# within seconds instead of waiting the full health_wait timeout.
+service_failed() {
+  if [ -n "$service_failed_cmd" ]; then
+    if eval "$service_failed_cmd" >/dev/null 2>&1; then
+      echo service_failed
+      return 0
+    fi
+    return 1
+  fi
+  case $restart in
+    *"systemctl "*"hostd.service"*)
+      if systemctl is-failed -q hostd.service 2>/dev/null; then
+        echo service_failed
+        return 0
+      fi
+      local nrestarts
+      nrestarts=$(systemctl show -p NRestarts --value hostd.service 2>/dev/null || echo 0)
+      if [[ $nrestarts =~ ^[0-9]+$ ]] && [ "$nrestarts" -ge 3 ]; then
+        echo crash_loop
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
 # connected: 0 when `hostd status` answers with version $1 and, when $2 is
 # 1, says it holds its stream to the api.
 connected() {
@@ -446,6 +514,9 @@ if [ "$health_wait" != 0 ]; then
       fi
     else
       passes=0
+      if fail_reason=$(service_failed); then
+        rollback "$fail_reason"
+      fi
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rollback timeout

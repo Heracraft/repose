@@ -376,9 +376,21 @@ func (s *Server) Handler() http.Handler { return s.wrap(s.user, "http") }
 // gateway's client certificate.
 func (s *Server) InternalHandler() http.Handler { return s.wrap(s.internal, "internal") }
 
-// MetricsHandler serves /metrics alone (the :9103 listener).
+// MetricsHandler serves the internal metrics listener (:9103, published on
+// api-grpc as 10.255.255.1:9104): GET /metrics for Prometheus scrapes and
+// `api -healthcheck`, and GET /sd/hosts for Prometheus HTTP service
+// discovery of fleet hosts (DECISIONS I-136, I-2596).
 func (s *Server) MetricsHandler() http.Handler {
-	return promhttp.HandlerFor(s.d.Registry, promhttp.HandlerOpts{})
+	mux := http.NewServeMux()
+	reg := s.d.Registry
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
+	prom := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	mux.Handle("GET /metrics", prom)
+	mux.Handle("HEAD /metrics", prom)
+	mux.HandleFunc("GET /sd/hosts", s.sdHosts)
+	return mux
 }
 
 // Routes lists every registered "METHOD /v1/path" pattern.

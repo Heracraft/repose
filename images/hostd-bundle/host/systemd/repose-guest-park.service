@@ -7,7 +7,7 @@
 [Unit]
 Description=Park running guests before the host shuts down
 Wants=hostd.service
-After=hostd.service repose-guest-pool.service local-fs.target network-online.target
+After=hostd.service repose-guest-pool.service blk-availability.service lvm2-monitor.service local-fs.target network-online.target
 
 [Service]
 Type=oneshot

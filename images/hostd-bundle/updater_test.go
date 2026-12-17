@@ -28,20 +28,37 @@ import (
 // those for a broken build.
 func fakeHostd(v string, behave ...string) []byte {
 	conn, selftest := "true", "exit 0"
+	statusFail := false
+	flagsHelp := ""
 	for _, b := range behave {
 		switch b {
 		case "never_connects":
 			conn = "false"
+		case "status_fails":
+			statusFail = true
 		case "selftest_fails":
 			selftest = "echo 'no /dev/kvm'; exit 1"
 		case "no_selftest":
 			selftest = "echo usage >&2; exit 2"
+		case "old_flags":
+			flagsHelp = "  -api-addr string\n  -api-ca string\n  -api-server-name string\n  -owned-host\n  -snapshot-dir string\n"
+		case "fleet_flags":
+			flagsHelp = "  -api-addr string\n  -api-ca string\n  -api-server-name string\n  -blob-api\n  -burst\n  -connector-proxy string\n  -free-page-reporting\n  -freeze-after duration\n  -nix-mode string\n  -park\n  -park-key-api\n  -park-write-rate uint\n  -pause-idle\n  -provider string\n  -region string\n  -sku string\n"
 		}
+	}
+	statusBody := "printf '{\"version\":\"" + v + "\",\"stream_connected\":" + conn + "}\\n'"
+	if statusFail {
+		statusBody = "exit 1"
+	}
+	helpCase := ""
+	if flagsHelp != "" {
+		helpCase = "--max-ops=invalid) printf '%s' '" + flagsHelp + "' >&2; exit 2 ;;\n"
 	}
 	return []byte("#!/bin/sh\ncase \"$1\" in\n" +
 		"version) echo \"hostd " + v + "\" ;;\n" +
-		"status) printf '{\"version\":\"" + v + "\",\"stream_connected\":" + conn + "}\\n' ;;\n" +
+		"status) " + statusBody + " ;;\n" +
 		"selftest) " + selftest + " ;;\n" +
+		helpCase +
 		"*) exit 2 ;;\nesac\n")
 }
 
@@ -151,14 +168,14 @@ type host struct {
 	bin, state, restarted, pub string
 	// chanPub is the channel key's public half; "" leaves the host
 	// without one (the releases lookup, as before I-2064).
-	chanPub, hostJSON string
+	chanPub, hostJSON, hostdEnv string
 }
 
 func newHost(t *testing.T, running, pub string) host {
 	t.Helper()
 	dir := t.TempDir()
 	h := host{bin: filepath.Join(dir, "hostd"), state: filepath.Join(dir, "state"), restarted: filepath.Join(dir, "restarted"), pub: pub,
-		chanPub: filepath.Join(dir, "no-channel.pub"), hostJSON: filepath.Join(dir, "host.json")}
+		chanPub: filepath.Join(dir, "no-channel.pub"), hostJSON: filepath.Join(dir, "host.json"), hostdEnv: filepath.Join(dir, "hostd.env")}
 	if err := os.WriteFile(h.bin, fakeHostd(running), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +201,7 @@ func (h host) runEnv(t *testing.T, c *channel, extra []string, args ...string) (
 		"REPOSE_HOSTD_CHANNEL_URL="+c.srv.URL+"/v1/public/hostd-channel",
 		"REPOSE_HOSTD_DOWNLOAD_BASE="+c.srv.URL+"/download",
 		"REPOSE_HOSTD_HOST_JSON="+h.hostJSON,
+		"REPOSE_HOSTD_ENV="+h.hostdEnv,
 		"REPOSE_HOSTD_HEALTH_WAIT=2",
 		"REPOSE_HOSTD_HEALTH_INTERVAL=0.1",
 	)

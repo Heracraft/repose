@@ -82,9 +82,10 @@ command an operator runs inside an environment is written to an audit log
 that we keep indefinitely.
 
 **Snapshots.** Nightly, and whenever you stop a project, we take a
-snapshot of the environment's disk and store it compressed in Azure Blob
-Storage with server-side encryption. Snapshots are yours to restore from
-and are the only way a project moves between servers.
+snapshot of the environment's disk and store it compressed in cloud object
+storage (Microsoft Azure Blob Storage in East US and Amazon S3 in US East
+during our migration to AWS) with server-side encryption. Snapshots are
+yours to restore from and are the only way a project moves between servers.
 
 ## What we never record
 
@@ -113,9 +114,15 @@ The process-sample boundary above is the important one. Beyond it:
 ## Where your data lives
 
 Environments and their disks run on virtual machines in Microsoft Azure
-(East US). Snapshots are in Azure Blob Storage in the same region. Our
-database runs on a virtual machine in the same region and is backed up
-nightly to Cloudflare R2. Identity is handled by a Logto instance we run
+(East US) and Amazon Web Services (US East, `us-east-1`) while we migrate
+our fleet to AWS. Snapshots live in Microsoft Azure Blob Storage (East US)
+and Amazon S3 (US East, `us-east-1`) with server-side encryption. When a
+machine freezes or its host restarts, its encrypted memory image stays on
+that host's disk; the host wraps each image key offline with our KMS public
+key bound to that host, and our control plane unwraps the key over mTLS
+when the machine wakes without storing the key or the memory image. Our
+database runs on a virtual machine in Microsoft Azure (East US) and is
+backed up nightly to Cloudflare R2. Identity is handled by a Logto instance we run
 ourselves; GitHub sees only the sign-in. Payments are handled by Polar,
 the merchant of record: at checkout Polar receives your email address,
 your country (for tax), your IP address (from which it reads the

@@ -35,6 +35,17 @@
 #                          newest hostd release names
 #   --manifest-url URL     a hostd manifest to install and update from,
 #                          instead of the newest hostd-<version> release's
+#   --fleet                install as a repose-managed fleet host (DECISIONS
+#                          I-2595): closed firewall, presigned snapshots,
+#                          control-plane park keys, node_exporter, Fluent Bit,
+#                          Host CA sshd, and fail-closed kernel check
+#   --provider NAME        with --fleet, cloud or provider name (e.g. aws)
+#   --region NAME          with --fleet, region name (e.g. us-east-1)
+#   --sku NAME             with --fleet, instance or hardware SKU override
+#   --park-write-rate MBS  with --fleet, measured disk write rate in MB/s for
+#                          shutdown park admission (default: 100)
+#   --ssh-bootstrap        with --fleet, admit TCP 22 on --uplink until the
+#                          host registers over WireGuard
 #   --uninstall            take repose off this machine: hostd, the guests
 #                          and their pool (the loop file, or --device's
 #                          disk left with no signature), wg0, the nftables
@@ -57,6 +68,14 @@ VIRTIOFSD_VERSION=1.14.0
 VIRTIOFSD_ZIP=https://gitlab.com/-/project/21523468/uploads/f505704014ae7a816e515f2a05a93d8b/virtiofsd-v1.14.0.zip
 VIRTIOFSD_ZIP_SHA256=2e4fe9571f492b00baa34bc4e708e950039c5da05b830b31a8d179cb6ac8978e
 VIRTIOFSD_SHA256=15b2e72a78cc08a9bd8a6943e89fb69c88cb3cbeb63069efceade835342ac7d4
+# Fleet observability binaries (installed only with --fleet, DECISIONS I-2595).
+NODE_EXPORTER_VERSION=1.13.1
+NODE_EXPORTER_TARBALL=https://github.com/prometheus/node_exporter/releases/download/v$NODE_EXPORTER_VERSION/node_exporter-$NODE_EXPORTER_VERSION.linux-amd64.tar.gz
+NODE_EXPORTER_TARBALL_SHA256=5c00c5234f1ee45900b25539a5a0ab82146a098c15c16a4ec3bc855b597a6477
+NODE_EXPORTER_SHA256=5c7887543589ddea913d4fe0b29a2e32ca644646d9b0dcaf91e3d6cc767440e1
+FLUENT_BIT_VERSION=5.2.2
+FLUENT_BIT_KEY_URL=https://packages.fluentbit.io/fluentbit.key
+FLUENT_BIT_KEY_SHA256=df248e2d7103ca62cb683c20a077198d0fb0a7f79dbf53a604af0317de3b4711
 # The api over the hub (DECISIONS I-1382), as the Mac appliance dials it:
 # the control plane's WireGuard address, its internal name and the
 # platform host CA (nix/hosts/platform.nix). Public material.
@@ -81,6 +100,7 @@ XArVCtk/sWAEANMmWuj7RwF/vxjjSVfXZrGwRG0PQdmP84OFft2mFHOK0A==
 
 join="" join_file="" device="" loop_file="" size="" uplink=""
 api="" api_name="" api_ca_file="" hostd_binary="" manifest_url="" dry=0
+fleet=0 provider="" region="" sku="" park_write_rate=100 ssh_bootstrap=0
 doc_dir=/usr/share/doc
 uninstall=0 force=0
 while [ $# -gt 0 ]; do
@@ -96,6 +116,12 @@ while [ $# -gt 0 ]; do
     --uplink) uplink=${2:?}; shift 2 ;;
     --hostd-binary) hostd_binary=${2:?}; shift 2 ;;
     --manifest-url) manifest_url=${2:?}; shift 2 ;;
+    --fleet) fleet=1; shift ;;
+    --provider) provider=${2:?--provider needs a name}; shift 2 ;;
+    --region) region=${2:?--region needs a name}; shift 2 ;;
+    --sku) sku=${2:?--sku needs a name}; shift 2 ;;
+    --park-write-rate) park_write_rate=${2:?--park-write-rate needs MB/s}; shift 2 ;;
+    --ssh-bootstrap) ssh_bootstrap=1; shift ;;
     --dry-run) dry=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     --force) force=1; shift ;;
@@ -320,6 +346,865 @@ hostd_heard_retired() {
 }
 # ---- end of stale registration -------------------------------------------
 
+# ---- fleet helpers (ops/install-host-x86-test sources this block) --------
+# fleet_kernel_gate KVER NOTE: fail closed on a fleet host when the running
+# kernel is not verified fixed for CVE-2026-99999 (DECISIONS I-2595). Owned
+# hosts warn at the end and continue; fleet hosts run multi-tenant workloads
+# and refuse unfixed or unknown kernels.
+fleet_kernel_gate() {
+  local kver=$1 note=$2
+  [ -z "$note" ] && return 0
+  die "fleet host requires a kernel carrying the fix for CVE-2026-99999 ($kver). ${note#warning: }"
+}
+
+# render_hostd_env: print /etc/repose/hostd.env for owned (fleet=0) or fleet
+# (fleet=1) mode. Owned mode keeps its exact header and flags (I-1498, I-1626);
+# fleet mode uses a distinct header so hostfiles.Ensurer never adds
+# --owned-host, repose-zram.service, or repose-snapshots-volume.service (BF-1).
+render_hostd_env() {
+  local api_line conn_proxy_addr fleet_args=""
+  if [ -n "$api" ]; then
+    api_line="HOSTD_API_ARGS=--api-addr $api${api_name:+ --api-server-name $api_name} --api-ca /etc/repose/api-ca.pem"
+  else
+    api_line="HOSTD_API_ARGS=--api-addr $API_ADDR --api-server-name $API_SERVER_NAME --api-ca /etc/repose/api-ca.pem"
+  fi
+  if [ "$fleet" = 1 ]; then
+    conn_proxy_addr=${api:-$API_ADDR}
+    fleet_args="--blob-api --park --park-key-api --park-write-rate ${park_write_rate:-100} --free-page-reporting --pause-idle --burst --freeze-after 1h --connector-proxy ${conn_proxy_addr%:*}:8446 --nix-mode off"
+    [ -n "$provider" ] && fleet_args+=" --provider $provider"
+    [ -n "$region" ] && fleet_args+=" --region $region"
+    [ -n "$sku" ] && fleet_args+=" --sku $sku"
+    echo "# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)"
+    echo "$api_line"
+    echo "HOSTD_ARGS=$fleet_args"
+    return 0
+  fi
+  echo "# hostd's flags on an x86 host (ops/install-host-x86.sh, DECISIONS I-1498)."
+  echo "$api_line"
+  echo "# Snapshots on its own disk (DECISIONS I-1372); no park: an x86 host has"
+  echo "# no launcher and no Key Vault to wrap the image key with. The machine is"
+  echo "# its user's own: guests share its memory and every vCPU (I-1626, I-1628)."
+  echo "HOSTD_ARGS=${owned_flag}${conn_proxy_flag}--snapshot-dir /var/lib/repose/snapshots"
+}
+
+# write_fleet_files: write or override the files that give a --fleet Ubuntu
+# host full parity with nix/hosts/ (DECISIONS I-2595). Uses install_file so
+# --dry-run, change tracking, --uninstall, and unit tests all see the exact
+# same file list.
+write_fleet_files() {
+  install_file 0644 /etc/modules-load.d/repose.conf <<'REPOSE_FLEET_FILE'
+# nix/hosts/kernel.nix + nix/hosts/park.nix kernel modules (DECISIONS I-2595).
+vhost_vsock
+vhost_net
+tun
+nf_tables
+nf_conntrack
+nft_connlimit
+dm_thin_pool
+dm_snapshot
+overlay
+bridge
+sch_htb
+sch_fq_codel
+sch_ingress
+cls_flower
+act_police
+act_gact
+erofs
+btrfs
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/sysctl.d/90-repose.conf <<'REPOSE_FLEET_FILE'
+# nix/hosts/kernel.nix sysctls for a fleet host (DECISIONS I-1494, I-2595).
+kernel.panic_on_oops = 1
+kernel.panic = 10
+net.ipv4.ip_forward = 1
+fs.inotify.max_user_instances = 8192
+vm.overcommit_memory = 1
+net.ipv4.ip_nonlocal_bind = 1
+-net.netfilter.nf_conntrack_max = 1048576
+-net.netfilter.nf_conntrack_tcp_timeout_established = 86400
+-net.bridge.bridge-nf-call-iptables = 0
+-net.bridge.bridge-nf-call-ip6tables = 0
+-net.bridge.bridge-nf-call-arptables = 0
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/default/grub.d/90-repose.cfg <<'REPOSE_FLEET_FILE'
+# Fleet host kernel parameters matching nix/hosts/kernel.nix and vm-hardening.nix
+# (DECISIONS I-982, I-984, I-649, I-2595).
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT transparent_hugepage=madvise hashdist=0 panic=30 nvme_core.io_timeout=240"
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/apt/apt.conf.d/90-repose-no-auto-reboot <<'REPOSE_FLEET_FILE'
+// Never auto-reboot a live multi-tenant fleet host (nix/hosts/hardening.nix, I-2595).
+Unattended-Upgrade::Automatic-Reboot "false";
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/journald.conf.d/90-repose.conf <<'REPOSE_FLEET_FILE'
+# Bounded host journal (nix/hosts/hardening.nix, DECISIONS I-2595).
+[Journal]
+SystemMaxUse=2G
+RateLimitIntervalSec=30s
+RateLimitBurst=20000
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/udev/rules.d/91-repose-nvme.rules <<'REPOSE_FLEET_FILE'
+# nix/hosts/vm-hardening.nix: 240 s NVMe I/O timeout for cloud storage stalls.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme*n*", ENV{DEVTYPE}=="disk", ATTR{queue/io_timeout}="240000"
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/repose-nvme-timeout.service <<'REPOSE_FLEET_FILE'
+# Apply NVMe io_timeout=240s to running disks without a reboot (vm-hardening.nix).
+[Unit]
+Description=Set NVMe io_timeout to 240 s on running disks
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'for f in /sys/block/nvme*n*/queue/io_timeout; do [ -e "$f" ] || continue; echo 240000 > "$f"; done'
+
+[Install]
+WantedBy=multi-user.target
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/tmpfiles.d/repose-fleet.conf <<'REPOSE_FLEET_FILE'
+# Fleet observability and sshd runtime state (DECISIONS I-2595).
+d /var/lib/node_exporter 0755 root root -
+d /var/lib/node_exporter/textfile 0755 root root -
+d /var/lib/fluent-bit 0755 root root -
+f /run/repose/sshd.conf 0644 root root -
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/repose/nftables.nft <<'REPOSE_FLEET_FILE'
+#!/usr/sbin/nft -f
+# Fleet host nftables ruleset (ops/install-host-x86.sh --fleet, DECISIONS I-2595).
+# Closed input and forward chains; all wg0 TCP allowlists live in host-chains.nft
+# so metrics (9100/9101/2021) are restricted to 10.255.0.3/32 and SSH (22) to
+# 10.255.0.0/16. Guest traffic to both IPv4 IMDS (169.254.169.254) and IPv6 IMDS
+# (fd00:ec2::254) is explicitly dropped.
+include "/etc/repose/uplink.nft"
+
+table inet repose {
+  chain input { type filter hook input priority filter; policy drop; }
+  chain output { type filter hook output priority filter; policy accept; }
+  chain guest_fwd { type filter hook forward priority filter; policy drop; }
+  chain guest_meter { type filter hook forward priority filter + 10; policy accept; }
+  chain nat { type nat hook postrouting priority srcnat; policy accept; }
+  chain guest_in { }
+  chain host_input { }
+  chain host_forward { }
+  chain smtp_drop { }
+  chain stratum_drop { }
+  chain flows_drop { }
+}
+flush chain inet repose input
+flush chain inet repose output
+flush chain inet repose guest_fwd
+flush chain inet repose guest_meter
+flush chain inet repose nat
+flush chain inet repose guest_in
+flush chain inet repose smtp_drop
+flush chain inet repose stratum_drop
+flush chain inet repose flows_drop
+flush chain inet repose host_input
+flush chain inet repose host_forward
+table bridge repose {
+  chain forward { type filter hook forward priority filter; policy drop; }
+  chain input { type filter hook input priority filter; policy drop; }
+}
+flush chain bridge repose forward
+flush chain bridge repose input
+include "/etc/repose/host-chains.nft"
+
+table inet repose {
+  chain guest_dyn {
+  }
+  chain guest_smtp {
+  }
+  chain guest_stratum {
+  }
+  chain guest_flows {
+  }
+
+  set guest_flow_rate {
+    type ipv4_addr
+    size 65535
+    flags dynamic,timeout
+    timeout 1m
+  }
+  set guest_conns {
+    type ipv4_addr
+    size 65535
+    flags dynamic
+  }
+
+  chain smtp_drop {
+    jump guest_smtp
+    counter drop
+  }
+  chain stratum_drop {
+    jump guest_stratum
+    counter drop
+  }
+  chain flows_drop {
+    jump guest_flows
+    counter drop
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    iifname "br-guests" jump guest_in
+    ct state established,related accept
+    ct state invalid drop
+
+    iifname "wg0" icmp type echo-request accept
+
+    # wg0 scrape/SSH allowlist and provider NIC rules live in host_input.
+    jump host_input
+    counter drop
+  }
+
+  chain guest_in {
+    ct direction reply ct state established,related accept
+    icmp type echo-request limit rate 5/second accept
+    counter drop
+  }
+
+  chain guest_fwd {
+    type filter hook forward priority filter; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+
+    # The edge gateway relays SSH to guests over WireGuard.
+    iifname "wg0" oifname "br-guests" ip daddr 10.64.0.0/12 tcp dport 22 accept
+
+    # Cloud instance metadata (IPv6 IMDSv2 and all other IPv6): never from a guest.
+    iifname "br-guests" ip6 daddr fd00:ec2::254 counter drop
+    iifname "br-guests" meta nfproto ipv6 counter drop
+    iifname "br-guests" tcp dport 25 goto smtp_drop
+    iifname "br-guests" tcp dport { 3333, 5555, 7777, 14433, 14444 } goto stratum_drop
+    iifname "br-guests" ct state new add @guest_conns { ip saddr ct count over 16384 } goto flows_drop
+    iifname "br-guests" ct state new update @guest_flow_rate { ip saddr limit rate over 200/second burst 2000 packets } goto flows_drop
+
+    # Cloud instance metadata (IPv4 IMDS) and Azure wire server: never from a guest.
+    iifname "br-guests" ip daddr { 169.254.169.254, 168.63.129.16 } counter drop
+    # Other guests, on this host or any other.
+    iifname "br-guests" ip daddr 10.64.0.0/12 counter drop
+    # The edge: hook ingest, and nothing else on the mesh.
+    iifname "br-guests" oifname "wg0" ip daddr 10.255.0.1 tcp dport 8443 accept
+    # Everything private: VPC, WireGuard mesh, link-local.
+    iifname "br-guests" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16 } counter drop
+    iifname "br-guests" oifname $uplink counter accept
+    iifname "br-guests" counter drop
+    oifname "br-guests" counter drop
+    jump host_forward
+    counter drop
+  }
+
+  chain guest_meter {
+    type filter hook forward priority filter + 10; policy accept;
+    iifname "br-guests" oifname $uplink jump guest_dyn
+  }
+
+  chain nat {
+    type nat hook postrouting priority srcnat; policy accept;
+    oifname $uplink ip saddr 10.64.0.0/12 masquerade
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}
+
+table bridge repose {
+  set guests {
+    type ether_addr . ipv4_addr . ifname
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    counter drop
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iifname != "tap-*" accept
+    ether type arp ether saddr . arp saddr ip . iifname @guests accept
+    ether type ip ether saddr . ip saddr . iifname @guests accept
+    counter drop
+  }
+}
+REPOSE_FLEET_FILE
+
+  {
+    cat <<'REPOSE_FLEET_FILE'
+# Fleet host (ops/install-host-x86.sh --fleet, DECISIONS I-2595): closed
+# host_input and host_forward chains. Admits metrics scrapes only from the
+# monitoring peer (10.255.0.3/32) on wg0 and operator SSH only from the mesh
+# (10.255.0.0/16).
+table inet repose {
+  chain host_input {
+    iifname "wg0" ip saddr 10.255.0.3/32 tcp dport { 9100, 9101, 2021 } accept
+    iifname "wg0" ip saddr 10.255.0.0/16 tcp dport 22 accept
+    iifname $uplink udp sport 67 udp dport 68 accept
+    iifname $uplink icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+    iifname $uplink icmp type echo-request limit rate 5/second accept
+    iifname $uplink icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+REPOSE_FLEET_FILE
+    if [ "${ssh_bootstrap:-0}" = 1 ]; then
+      # shellcheck disable=SC2016 # nftables variable, not bash expansion
+      echo '    iifname $uplink tcp dport 22 accept'
+    fi
+    cat <<'REPOSE_FLEET_FILE'
+    counter drop
+  }
+  chain host_forward {
+    counter drop
+  }
+}
+REPOSE_FLEET_FILE
+  } | install_file 0644 /etc/repose/host-chains.nft
+
+  install_file 0644 /etc/systemd/system/repose-guest-park.service <<'REPOSE_FLEET_FILE'
+# Park running guests before the host shuts down (nix/hosts/park.nix,
+# DECISIONS I-652, I-796, I-2595). TimeoutStopSec is deadline (240) + 150 = 390.
+# Ordered after blk-availability.service and lvm2-monitor.service so systemd
+# runs hostd park --shutdown before Ubuntu's blkdeactivate unmounts/deactivates
+# vg-guests on reboot or shutdown.
+[Unit]
+Description=Park running guests before the host shuts down
+Wants=hostd.service
+After=hostd.service repose-guest-pool.service blk-availability.service lvm2-monitor.service local-fs.target network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/bin/hostd park --shutdown
+TimeoutStopSec=390
+
+[Install]
+WantedBy=multi-user.target
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/hostd.service <<'REPOSE_FLEET_FILE'
+# hostd on a unified fleet host (ops/install-host-x86.sh --fleet, DECISIONS
+# I-2595). Omits repose-zram.service and repose-snapshots-volume.service:
+# fleet hosts never swap guest RAM and stream snapshots via --blob-api.
+[Unit]
+Description=repose hostd: runs tenants' guests on this host
+Wants=network-online.target repose-host-net.service repose-register.service repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-nftables.service
+After=network-online.target repose-nftables.service repose-host-net.service repose-register.service repose-guests-slice.service repose-guest-pool.service repose-images-volume.service lvm2-monitor.service
+
+[Service]
+EnvironmentFile=/etc/repose/hostd.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/hostd --state /var/lib/repose/hostd --images-dir /var/lib/repose/images --nix-mode off $HOSTD_API_ARGS $HOSTD_ARGS
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=3
+KillMode=process
+LimitNOFILE=1048576
+StateDirectory=repose/hostd
+StateDirectoryMode=0700
+LogsDirectory=repose
+OOMScoreAdjust=-900
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+REPOSE_FLEET_FILE
+
+  install_file 0755 /usr/local/lib/repose/repose-host-net <<'REPOSE_FLEET_FILE'
+#!/bin/bash
+# Configure br-guests, wg0, Host CA sshd, and observability env from host.json
+# on a unified fleet host (nix/hosts/network.nix, DECISIONS I-1494, I-2595).
+set -euo pipefail
+hostJson=${REPOSE_HOST_JSON:-/var/lib/repose/hostd/host.json}
+run=${REPOSE_RUN_DIR:-/run/repose}
+hubJson="$run/hub.json"
+netd=${REPOSE_NETD_DIR:-/run/systemd/network/20-br-guests.network.d}
+mkdir -p "$run"
+chmod 0755 "$run"
+umask 022
+
+write_sshd() {
+  {
+    if [ -z "$1" ]; then
+      echo "ListenAddress 0.0.0.0"
+    else
+      echo "ListenAddress $1"
+    fi
+  } > "$run/sshd.conf.tmp"
+  mv "$run/sshd.conf.tmp" "$run/sshd.conf"
+}
+
+reload_sshd() {
+  if systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; then
+    systemctl --no-block reload-or-restart ssh.service || true
+  else
+    systemctl --no-block reload-or-restart sshd.service || true
+  fi
+}
+
+write_wg0() {
+  local key address edge_pubkey endpoint
+  key=$(jq -r "${2}.private_key // empty" "$1")
+  address=$(jq -r "${2}.address // empty" "$1")
+  edge_pubkey=$(jq -r "${2}.edge_pubkey // empty" "$1")
+  endpoint=$(jq -r "${2}.edge_endpoint // empty" "$1")
+  if [ -n "$key" ] && [ -n "$address" ] && [ -n "$edge_pubkey" ] && [ -n "$endpoint" ]; then
+    (
+      umask 077
+      {
+        echo "[Interface]"
+        echo "PrivateKey = $key"
+        echo "Address = $address"
+        echo
+        echo "[Peer]"
+        echo "PublicKey = $edge_pubkey"
+        echo "Endpoint = $endpoint"
+        echo "AllowedIPs = 10.255.0.0/16"
+        echo "PersistentKeepalive = 25"
+      } > "$run/wg0.conf.tmp"
+      mv "$run/wg0.conf.tmp" "$run/wg0.conf"
+    )
+    echo 1
+  else
+    rm -f "$run/wg0.conf"
+    echo 0
+  fi
+}
+
+if [ ! -s "$hostJson" ]; then
+  echo "no host.json; bridge not configured"
+  : > "$run/host_ca.pub"
+  write_sshd ""
+  rm -f "$run/host.env"
+  rm -rf "$netd"
+  networkctl reload || true
+  reload_sshd
+  if [ -s "$hubJson" ] && [ "$(write_wg0 "$hubJson" "")" = 1 ]; then
+    echo "hub.json applied: wg0 configured for registration"
+    systemctl --no-block restart wg-quick@wg0.service
+  else
+    rm -f "$run/wg0.conf"
+    systemctl --no-block stop wg-quick@wg0.service || true
+  fi
+  exit 0
+fi
+rm -f "$hubJson"
+
+host_id=$(jq -er .host_id "$hostJson")
+guest_cidr=$(jq -er .guest_cidr "$hostJson")
+wg_address=$(jq -r '.wg.address // empty' "$hostJson")
+wg_ip=${wg_address%/*}
+loki_url=$(jq -r '.loki_url // empty' "$hostJson")
+
+IFS='./' read -r a b c d prefix <<< "$guest_cidr"
+bridge_ip="$a.$b.$c.$((d + 1))"
+bridge_address="$bridge_ip/$prefix"
+
+loki_host=""
+loki_port=3100
+if [ -n "$loki_url" ]; then
+  rest=${loki_url#*://}
+  rest=${rest%%/*}
+  loki_host=${rest%%:*}
+  case "$rest" in *:*) loki_port=${rest##*:} ;; esac
+fi
+
+cat > "$run/host.env.tmp" <<ENV
+HOST_ID=$host_id
+GUEST_CIDR=$guest_cidr
+BRIDGE_ADDR=$bridge_ip
+WG_ADDR=$wg_ip
+LOKI_URL=$loki_url
+LOKI_HOST=$loki_host
+LOKI_PORT=$loki_port
+ENV
+mv "$run/host.env.tmp" "$run/host.env"
+
+if [ "$(write_wg0 "$hostJson" ".wg")" != 1 ]; then
+  echo "no WireGuard material in host.json; wg0 not configured"
+fi
+
+jq -r '.host_ca_pub // empty' "$hostJson" > "$run/host_ca.pub.tmp"
+mv "$run/host_ca.pub.tmp" "$run/host_ca.pub"
+write_sshd "$wg_ip"
+
+mkdir -p "$netd"
+printf '[Network]\nAddress=%s\n' "$bridge_address" > "$netd/10-address.conf"
+networkctl reload || true
+networkctl reconfigure br-guests || true
+
+echo "host.json applied: host_id=$host_id guest_cidr=$guest_cidr bridge=$bridge_address"
+reload_sshd
+systemctl --no-block restart prometheus-node-exporter.service fluent-bit.service || true
+if [ -s "$run/wg0.conf" ]; then
+  systemctl --no-block restart wg-quick@wg0.service
+else
+  systemctl --no-block stop wg-quick@wg0.service || true
+fi
+REPOSE_FLEET_FILE
+
+  install_file 0755 /usr/local/lib/repose/repose-kernel-check <<'REPOSE_FLEET_FILE'
+#!/bin/bash
+# Read back this boot's kernel assertions for node_exporter (nix/hosts/kernel.nix,
+# DECISIONS I-1010, I-1042, I-2595). Matches ops/alerts.yaml HostKernelAssertFailed.
+set -euo pipefail
+
+textfileDir=${REPOSE_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}
+state=${REPOSE_KERNEL_CHECK_STATE:-/var/lib/repose/kernel-check.state}
+bootIdFile=${REPOSE_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+vmallocFile=${REPOSE_VMALLOCINFO_FILE:-/proc/vmallocinfo}
+faultAroundFile=${REPOSE_FAULT_AROUND_FILE:-/sys/kernel/debug/fault_around_bytes}
+faultAroundWant=${REPOSE_FAULT_AROUND_BYTES:-4096}
+
+mkdir -p "$textfileDir" "$(dirname "$state")"
+out=$textfileDir/repose_kernel.prom
+tmp="$out.tmp"
+
+large_hash_linear=0
+cmdline_recognised=0
+large_hash_vmalloc_absent=0
+fault_around_off=0
+
+publish() {
+  {
+    echo "# HELP repose_kernel_check 1 when this boot satisfies the named kernel assertion (DECISIONS I-1010)."
+    echo "# TYPE repose_kernel_check gauge"
+    echo "repose_kernel_check{check=\"large_hash_linear\"} $large_hash_linear"
+    echo "repose_kernel_check{check=\"cmdline_recognised\"} $cmdline_recognised"
+    echo "repose_kernel_check{check=\"large_hash_vmalloc_absent\"} $large_hash_vmalloc_absent"
+    echo "repose_kernel_check{check=\"fault_around_off\"} $fault_around_off"
+  } > "$tmp"
+  mv -f "$tmp" "$out"
+}
+
+publish
+trap publish EXIT
+
+boot=$(cat "$bootIdFile")
+sboot=""
+sa=0
+sb=0
+if [ -r "$state" ]; then
+  read -r sboot sa sb < "$state" || true
+fi
+if [ "$sboot" = "$boot" ]; then
+  large_hash_linear=$sa
+  cmdline_recognised=$sb
+else
+  klog=$(journalctl -k -b --no-pager 2>/dev/null || true)
+  if [ "$(echo "$klog" | grep -c "Dentry cache hash table.*linear" || true)" != 0 ]; then
+    large_hash_linear=1
+  fi
+  if [ "$(echo "$klog" | grep -v "Command line" | grep -c "Unknown kernel command line parameters" || true)" = 0 ]; then
+    cmdline_recognised=1
+  fi
+  printf '%s %s %s\n' "$boot" "$large_hash_linear" "$cmdline_recognised" > "$state.tmp"
+  mv -f "$state.tmp" "$state"
+fi
+
+if [ -r "$vmallocFile" ] && [ "$(grep -c alloc_large_system_hash "$vmallocFile" || true)" = 0 ]; then
+  large_hash_vmalloc_absent=1
+fi
+
+if [ "$(cat "$faultAroundFile" 2>/dev/null || echo unreadable)" = "$faultAroundWant" ]; then
+  fault_around_off=1
+fi
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/repose-kernel-check.service <<'REPOSE_FLEET_FILE'
+[Unit]
+Description=Read back this boot's kernel assertions for node_exporter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/repose/repose-kernel-check
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/repose-kernel-check.timer <<'REPOSE_FLEET_FILE'
+[Unit]
+Description=Read back this boot's kernel assertions every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Unit=repose-kernel-check.service
+
+[Install]
+WantedBy=timers.target
+REPOSE_FLEET_FILE
+
+  install_file 0755 /usr/local/lib/repose/repose-pool-monitor <<'REPOSE_FLEET_FILE'
+#!/bin/bash
+# Export vg-guests/thin state for node_exporter's textfile collector
+# (nix/hosts/storage.nix, DECISIONS I-643, I-2595). Exact metric names match
+# ops/alerts.yaml and ops/dashboards/overview.json.
+set -euo pipefail
+
+textfileDir=${REPOSE_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}
+mkdir -p "$textfileDir"
+out=$textfileDir/repose_lvm.prom
+tmp="$out.tmp"
+
+metric() { # name type help value
+  [ -n "$4" ] || return 0
+  echo "# HELP $1 $3"
+  echo "# TYPE $1 $2"
+  echo "$1 $4"
+}
+
+{
+  if line=$(lvs --noheadings --units b --nosuffix --separator '|' -o lv_size,data_percent,metadata_percent,lv_active,seg_monitor vg-guests/thin 2>/dev/null); then
+    IFS='|' read -r size data meta active monitored <<< "$(echo "$line" | tr -d ' ')"
+    metric repose_lvm_pool_present gauge "1 when vg-guests/thin exists" 1
+    if [ "$active" = active ]; then a=1; else a=0; fi
+    metric repose_lvm_pool_active gauge "1 when vg-guests/thin is active" "$a"
+    if [ "$monitored" = monitored ]; then mon=1; else mon=0; fi
+    metric repose_lvm_pool_monitored gauge "1 when dmeventd monitors vg-guests/thin (autoextend needs it)" "$mon"
+    metric repose_lvm_pool_size_bytes gauge "thin pool data size" "$size"
+    metric repose_lvm_pool_data_percent gauge "thin pool data used, percent" "$data"
+    metric repose_lvm_pool_metadata_percent gauge "thin pool metadata used, percent" "$meta"
+    metric repose_lvm_volumes gauge "number of guest thin volumes" \
+      "$(lvs --noheadings -o lv_name -S 'lv_name=~^g-' vg-guests 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$a" = 1 ]; then
+      metric repose_lvm_volumes_inactive gauge "guest and login-share volumes left inactive with the pool active" \
+        "$(lvs --noheadings -o lv_name,lv_active vg-guests 2>/dev/null | awk '$1 ~ /^(g|auth)-/ && $2 != "active" { n++ } END { print n + 0 }')"
+    fi
+  else
+    metric repose_lvm_pool_present gauge "1 when vg-guests/thin exists" 0
+    metric repose_lvm_pool_active gauge "1 when vg-guests/thin is active" 0
+  fi
+} > "$tmp"
+mv "$tmp" "$out"
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/repose-pool-monitor.service <<'REPOSE_FLEET_FILE'
+[Unit]
+Description=Export vg-guests/thin state for node_exporter
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/repose/repose-pool-monitor
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/repose-pool-monitor.timer <<'REPOSE_FLEET_FILE'
+[Unit]
+Description=Export thin pool state every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=repose-pool-monitor.service
+
+[Install]
+WantedBy=timers.target
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/prometheus-node-exporter.service <<'REPOSE_FLEET_FILE'
+# Prometheus node_exporter bound strictly to ${WG_ADDR}:9100 (nix/hosts/observability.nix).
+[Unit]
+Description=Prometheus node_exporter (repose fleet)
+ConditionPathExists=/run/repose/host.env
+After=repose-host-net.service
+PartOf=repose-host-net.service
+
+[Service]
+EnvironmentFile=/run/repose/host.env
+ExecStart=/usr/local/bin/node_exporter --collector.systemd --collector.textfile --collector.processes --collector.textfile.directory=/var/lib/node_exporter/textfile --web.listen-address=${WG_ADDR}:9100
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/fluent-bit/repose-labels.lua <<'REPOSE_FLEET_FILE'
+function host_unit(tag, ts, record)
+  local unit = record["_SYSTEMD_UNIT"] or record["SYSLOG_IDENTIFIER"] or "kernel"
+  unit = string.gsub(unit, "%.service$", "")
+  local base, inst = string.match(unit, "^([^@]+)@(.+)$")
+  if base ~= nil then
+    unit = base
+    if string.match(inst, "^%x+%-%x+%-%x+%-%x+%-%x+$") then record["guest_id"] = inst end
+  end
+  unit = string.gsub(unit, "^session%-%d+%.scope$", "session")
+  record["component"] = unit
+  record["unit"] = unit
+  record["service_name"] = unit
+  return 2, ts, record
+end
+
+function console(tag, ts, record)
+  local path = record["path"] or ""
+  local id = string.match(path, "/guests/([^/]+)/console%.log")
+  record["component"] = "console"
+  record["service_name"] = "console"
+  if id ~= nil then record["guest_id"] = id end
+  record["path"] = nil
+  return 2, ts, record
+end
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/fluent-bit/fluent-bit.yaml <<'REPOSE_FLEET_FILE'
+service:
+  flush: 5
+  grace: 10
+  log_level: info
+  storage.path: /var/lib/fluent-bit/storage
+  storage.sync: normal
+  storage.max_chunks_up: 64
+  storage.backlog.mem_limit: 64M
+  http_server: on
+  http_listen: ${WG_ADDR}
+  http_port: 2021
+
+pipeline:
+  inputs:
+    - name: systemd
+      tag: host.*
+      read_from_tail: on
+      strip_underscores: off
+      db: /var/lib/fluent-bit/journald.db
+      storage.type: filesystem
+    - name: tail
+      tag: console.*
+      path: /var/lib/repose/guests/*/console.log
+      path_key: path
+      db: /var/lib/fluent-bit/console.db
+      read_from_head: on
+      refresh_interval: 5
+      rotate_wait: 10
+      skip_long_lines: on
+      storage.type: filesystem
+
+  filters:
+    - name: lua
+      match: host.*
+      script: /etc/fluent-bit/repose-labels.lua
+      call: host_unit
+    - name: lua
+      match: console.*
+      script: /etc/fluent-bit/repose-labels.lua
+      call: console
+    - name: record_modifier
+      match: host.*
+      allowlist_key:
+        - MESSAGE
+        - PRIORITY
+        - component
+        - unit
+        - service_name
+        - guest_id
+        - _PID
+        - SYSLOG_IDENTIFIER
+
+  outputs:
+    - name: loki
+      match: host.*
+      host: ${LOKI_HOST}
+      port: ${LOKI_PORT}
+      labels: host=${HOST_ID}
+      label_keys: $component,$service_name,$guest_id
+      line_format: json
+      drop_single_key: off
+      retry_limit: no_limits
+      storage.total_limit_size: 1G
+    - name: loki
+      match: console.*
+      host: ${LOKI_HOST}
+      port: ${LOKI_PORT}
+      labels: host=${HOST_ID}
+      label_keys: $component,$service_name,$guest_id
+      line_format: json
+      drop_single_key: off
+      retry_limit: no_limits
+      storage.total_limit_size: 1G
+REPOSE_FLEET_FILE
+
+  install_file 0755 /usr/local/lib/repose/repose-fluent-bit-has-loki <<'REPOSE_FLEET_FILE'
+#!/bin/bash
+set -euo pipefail
+# shellcheck source=/dev/null
+. /run/repose/host.env
+if [ -z "${LOKI_HOST:-}" ]; then
+  echo "no LOKI_HOST in /run/repose/host.env: nothing to ship to; see repose-admin edge loki" >&2
+  exit 1
+fi
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/systemd/system/fluent-bit.service <<'REPOSE_FLEET_FILE'
+# Fluent Bit shipping host journald and guest console logs to Loki over wg0
+# (nix/hosts/fluent-bit.nix, DECISIONS I-452, I-2595).
+[Unit]
+Description=Fluent Bit log shipper (repose fleet)
+ConditionPathExists=/run/repose/host.env
+After=repose-host-net.service wg-quick@wg0.service
+PartOf=repose-host-net.service
+
+[Service]
+ExecCondition=/usr/local/lib/repose/repose-fluent-bit-has-loki
+EnvironmentFile=/run/repose/host.env
+StateDirectory=fluent-bit
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ExecStart=/opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.yaml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+REPOSE_FLEET_FILE
+
+  install_file 0755 /usr/local/lib/repose/repose-audit-login <<'REPOSE_FLEET_FILE'
+#!/bin/bash
+/usr/local/bin/hostd audit-login 2>&1 | systemd-cat -t hostd-audit
+REPOSE_FLEET_FILE
+
+  install_file 0644 /etc/ssh/sshd_config.d/90-repose.conf <<'REPOSE_FLEET_FILE'
+# Operator sshd on a fleet host (nix/hosts/ssh.nix, DECISIONS I-177, I-2595):
+# WireGuard-bound via /run/repose/sshd.conf, root via Host CA certificates.
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers root
+TrustedUserCAKeys /run/repose/host_ca.pub
+ClientAliveInterval 60
+ClientAliveCountMax 3
+LogLevel VERBOSE
+X11Forwarding no
+Include /run/repose/sshd.conf
+REPOSE_FLEET_FILE
+}
+
+# select_units: populate the global `units` array for owned (fleet=0) or fleet
+# (fleet=1) mode. When --hostd-binary installed a custom binary, omit
+# repose-hostd-update.timer so the auto-updater never overwrites it with an
+# older release (DECISIONS I-2595).
+select_units() {
+  if [ "$fleet" = 1 ]; then
+    units=(systemd-networkd.service repose-nftables.service repose-fault-around.service repose-nvme-timeout.service
+      repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-launcher-join.service
+      repose-host-net.service repose-register.service hostd.service repose-guest-park.service
+      prometheus-node-exporter.service fluent-bit.service
+      repose-snapshot.timer repose-kernel-check.timer repose-pool-monitor.timer
+      repose-wg-watchdog.timer fstrim.timer)
+  else
+    units=(systemd-networkd.service repose-nftables.service repose-fault-around.service repose-zram.service
+      repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service
+      repose-host-net.service repose-register.service hostd.service
+      repose-snapshot.timer repose-wg-watchdog.timer)
+  fi
+  if [ -z "${hostd_binary:-}" ]; then
+    units+=(repose-hostd-update.timer)
+  fi
+}
+# ---- end of fleet helpers ------------------------------------------------
+
 prepare_install() {
 # ---- what this machine is ------------------------------------------------
 [ "$(uname -m)" = x86_64 ] || die "this installer is for x86_64; this machine is $(uname -m). A Mac runs \`repose host add --join\`."
@@ -426,8 +1311,16 @@ fi
 say "machine: $PRETTY_NAME, kernel $kver, uplink $uplink, guests on $pool_where"
 
 # ---- packages ------------------------------------------------------------
+if [ "$fleet" = 1 ]; then
+  if ! [[ $park_write_rate =~ ^[0-9]+$ ]] || [ "$park_write_rate" -lt 10 ] || [ "$park_write_rate" -gt 5000 ]; then
+    die "--park-write-rate must be an integer between 10 and 5000 MB/s."
+  fi
+fi
 packages=(lvm2 thin-provisioning-tools nftables wireguard-tools iproute2 util-linux
   e2fsprogs zstd curl ca-certificates jq openssl unzip)
+if [ "$fleet" = 1 ]; then
+  packages+=(cryptsetup btrfs-progs ethtool gnupg)
+fi
 missing=()
 for p in "${packages[@]}"; do
   dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
@@ -445,6 +1338,9 @@ if [ "$dry" = 0 ] && ! compgen -G "/var/lib/apt/lists/*Release" >/dev/null; then
   step "apt-get update" -- bash -c 'apt-get update -qq || true'
 fi
 kernel_note=$(kernel_note "$kver" "$ID" "$(kernel_fix_status "$kver" "$ID")")
+if [ "$fleet" = 1 ]; then
+  fleet_kernel_gate "$kver" "$kernel_note"
+fi
 memory_note=$(memory_note "$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)")
 }
 
@@ -457,8 +1353,27 @@ trap 'rm -rf "$tmp"' EXIT
 
 # install_file MODE DEST: stdin to DEST when it differs; prints which.
 changed=()
+skip_fleet_overrides=0
+fleet_override_dest() {
+  case $1 in
+    /etc/systemd/system/repose-zram.service | \
+    /etc/systemd/system/repose-snapshots-volume.service | \
+    /etc/modules-load.d/repose.conf | \
+    /etc/sysctl.d/90-repose.conf | \
+    /etc/repose/nftables.nft | \
+    /etc/repose/host-chains.nft | \
+    /etc/systemd/system/repose-guest-park.service | \
+    /etc/systemd/system/hostd.service | \
+    /usr/local/lib/repose/repose-host-net) return 0 ;;
+  esac
+  return 1
+}
 install_file() {
   local mode=$1 dest=$2 new=$tmp/new
+  if [ "$skip_fleet_overrides" = 1 ] && fleet_override_dest "$dest"; then
+    cat > /dev/null
+    return 0
+  fi
   cat > "$new"
   if [ -f "$dest" ] && cmp -s "$new" "$dest" && [ "$(stat -c %a "$dest")" = "${mode#0}" ]; then
     return 0
@@ -876,9 +1791,11 @@ done
 bin=${REPOSE_HOSTD_BIN:-/usr/local/bin/hostd}
 state=${REPOSE_HOSTD_STATE_DIR:-/var/lib/repose/hostd-update}
 host_json=${REPOSE_HOSTD_HOST_JSON:-/var/lib/repose/hostd/host.json}
+hostd_env=${REPOSE_HOSTD_ENV:-/etc/repose/hostd.env}
 pubkey=${REPOSE_RELEASE_PUBKEY_FILE:-/etc/repose/release.pub}
 chankey=${REPOSE_CHANNEL_PUBKEY_FILE:-/etc/repose/channel.pub}
 restart=${REPOSE_HOSTD_RESTART:-systemctl restart hostd.service}
+service_failed_cmd=${REPOSE_HOSTD_SERVICE_FAILED:-}
 health_wait=${REPOSE_HOSTD_HEALTH_WAIT:-300}
 health_interval=${REPOSE_HOSTD_HEALTH_INTERVAL:-5}
 health_stable=${REPOSE_HOSTD_HEALTH_STABLE:-2}
@@ -1162,6 +2079,72 @@ case $st in
     ;;
 esac
 
+# Validate that the candidate binary accepts every flag configured in
+# /etc/repose/hostd.env before swapping it into place (DECISIONS I-2595).
+# Real hostd prints Go flag defaults via `fs.PrintDefaults()` when a known
+# integer flag receives an invalid value (`--max-ops=invalid`), without
+# opening state.db or starting the daemon.
+check_hostd_env_flags() {
+  [ -r "$hostd_env" ] || return 0
+  local flags_str help_out tok name
+  flags_str=$(awk '/^(HOSTD_API_ARGS|HOSTD_ARGS)=/ { sub(/^[^=]+=/, ""); gsub(/^["'\'']|["'\'']$/, ""); print }' "$hostd_env")
+  [ -n "$flags_str" ] || return 0
+  help_out=$("$1" --max-ops=invalid 2>&1 || true)
+  if ! grep -qE '^[[:space:]]+-[a-zA-Z0-9]' <<< "$help_out"; then
+    return 0
+  fi
+  for tok in $flags_str; do
+    case $tok in
+      --?*) name=${tok#--}; name=${name%%=*} ;;
+      -?*)  name=${tok#-};  name=${name%%=*} ;;
+      *)    continue ;;
+    esac
+    [ -n "$name" ] || continue
+    if ! grep -qE "^[[:space:]]+-${name}([[:space:]]|$)" <<< "$help_out"; then
+      echo "$name"
+      return 1
+    fi
+  done
+  return 0
+}
+if missing_flag=$(check_hostd_env_flags "$new"); then
+  :
+else
+  rm -f "$new"
+  say "event=update_refused reason=unsupported_flag version=$version flag=--$missing_flag" >&2
+  mark_bad "$version"
+  result selftest_failed "$version" "${current:-}"
+  exit 1
+fi
+
+# service_failed: prints a rollback reason and exits 0 when the restarted
+# hostd.service has failed or entered a rapid crash-loop, so rollback fires
+# within seconds instead of waiting the full health_wait timeout.
+service_failed() {
+  if [ -n "$service_failed_cmd" ]; then
+    if eval "$service_failed_cmd" >/dev/null 2>&1; then
+      echo service_failed
+      return 0
+    fi
+    return 1
+  fi
+  case $restart in
+    *"systemctl "*"hostd.service"*)
+      if systemctl is-failed -q hostd.service 2>/dev/null; then
+        echo service_failed
+        return 0
+      fi
+      local nrestarts
+      nrestarts=$(systemctl show -p NRestarts --value hostd.service 2>/dev/null || echo 0)
+      if [[ $nrestarts =~ ^[0-9]+$ ]] && [ "$nrestarts" -ge 3 ]; then
+        echo crash_loop
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
 # connected: 0 when `hostd status` answers with version $1 and, when $2 is
 # 1, says it holds its stream to the api.
 connected() {
@@ -1236,6 +2219,9 @@ if [ "$health_wait" != 0 ]; then
       fi
     else
       passes=0
+      if fail_reason=$(service_failed); then
+        rollback "$fail_reason"
+      fi
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       rollback timeout
@@ -1479,6 +2465,147 @@ else
 fi
 chmod 0755 "$dir"
 REPOSE_HOST_FILE
+  install_file 0755 /usr/local/lib/repose/repose-wg-watchdog <<'REPOSE_HOST_FILE'
+#!/bin/bash
+# Watch the WireGuard tunnel to the edge: when it goes one-way (sending with no
+# reply past staleAfter), rebind the local UDP socket AND re-resolve the edge
+# endpoint hostname from host.json (or hub.json before registration) without
+# tearing down wg0 or its routes (DECISIONS I-1068, I-2595).
+#
+# NEVER run `wg show <iface> dump` here: its first field is the interface's
+# private key. `latest-handshakes` and `transfer` carry no secret.
+set -euo pipefail
+
+iface=${REPOSE_WG_IFACE:-wg0}
+stale=${REPOSE_WG_STALE:-180}
+minInterval=${REPOSE_WG_MIN_INTERVAL:-600}
+hostJson=${REPOSE_HOST_JSON:-/var/lib/repose/hostd/host.json}
+hubJson=${REPOSE_HUB_JSON:-/run/repose/hub.json}
+stateDir=${REPOSE_WG_STATE_DIR:-/run/repose}
+textfileDir=${REPOSE_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}
+
+state=$stateDir/wg-watchdog.state
+stamp=$stateDir/wg-watchdog.last-rebind
+count=$stateDir/wg-watchdog.rebinds
+out=$textfileDir/repose_wg_watchdog.prom
+
+mkdir -p "$stateDir"
+now=${REPOSE_WG_NOW:-$(date -u +%s)}
+
+if ! wg show "$iface" >/dev/null 2>&1; then
+  rm -f "$out" 2>/dev/null || true
+  exit 0
+fi
+
+handshakes=$(wg show "$iface" latest-handshakes)
+transfer=$(wg show "$iface" transfer)
+
+one_way=0
+worst_age=0
+next="$state.next"
+: > "$next"
+while IFS=$'\t' read -r peer hs; do
+  [ -n "$peer" ] || continue
+  rxtx=$(echo "$transfer" | awk -F'\t' -v p="$peer" '$1 == p { print $2 + 0, $3 + 0 }')
+  rx=$(echo "$rxtx" | awk '{print $1 + 0}')
+  tx=$(echo "$rxtx" | awk '{print $2 + 0}')
+
+  # A peer that has never handshaked reports 0; treat as stale so a tunnel
+  # that never came up still counts.
+  if [ "$hs" -gt 0 ] 2>/dev/null; then age=$((now - hs)); else age=$stale; fi
+  if [ "$age" -lt 0 ]; then age=0; fi
+  if [ "$age" -gt "$worst_age" ]; then worst_age=$age; fi
+
+  prev=$(awk -v p="$peer" '$1 == p { print $2, $3 }' "$state" 2>/dev/null || true)
+  if [ -n "$prev" ]; then
+    prx=$(echo "$prev" | awk '{print $1 + 0}')
+    ptx=$(echo "$prev" | awk '{print $2 + 0}')
+    if [ "$age" -ge "$stale" ] && [ "$tx" -gt "$ptx" ] && [ "$rx" -le "$prx" ]; then
+      one_way=1
+    fi
+  fi
+  printf '%s\t%s\t%s\n' "$peer" "$rx" "$tx" >> "$next"
+done <<< "$handshakes"
+
+mv "$next" "$state"
+
+# Read the configured edge peer and hostname endpoint from host.json (or
+# hub.json before registration) so `wg set` re-resolves DNS on IP changes.
+read_edge_peer() {
+  local src="" prefix=""
+  if [ -s "$hostJson" ]; then
+    src=$hostJson
+    prefix=".wg"
+  elif [ -s "$hubJson" ]; then
+    src=$hubJson
+    prefix=""
+  else
+    return 1
+  fi
+  edge_pub=$(jq -r "${prefix}.edge_pubkey // empty" "$src" 2>/dev/null || true)
+  edge_ep=$(jq -r "${prefix}.edge_endpoint // empty" "$src" 2>/dev/null || true)
+  [ -n "$edge_pub" ] && [ -n "$edge_ep" ]
+}
+
+rebinds=$(cat "$count" 2>/dev/null || echo 0)
+last=$(cat "$stamp" 2>/dev/null || echo 0)
+rebound=0
+failed=0
+if [ "$one_way" = 1 ] && [ $((now - last)) -ge "$minInterval" ]; then
+  ok=1
+  if ! wg set "$iface" listen-port 0; then
+    ok=0
+  fi
+  edge_pub=""
+  edge_ep=""
+  if read_edge_peer; then
+    if ! wg set "$iface" peer "$edge_pub" endpoint "$edge_ep"; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" = 1 ]; then
+    rebinds=$((rebinds + 1))
+    rebound=1
+    echo "$now" > "$stamp"
+    echo "$rebinds" > "$count"
+    if [ -n "$edge_ep" ]; then
+      echo "wg-watchdog: $iface sent with no reply for ${worst_age}s; rebound socket and re-resolved endpoint $edge_ep (rebind $rebinds)"
+    else
+      echo "wg-watchdog: $iface sent with no reply for ${worst_age}s; rebound the socket (rebind $rebinds)"
+    fi
+  else
+    failed=1
+    echo "wg-watchdog: $iface looks one-way and the rebind/re-resolve failed" >&2
+  fi
+elif [ "$one_way" = 1 ]; then
+  echo "wg-watchdog: $iface still looks one-way ${worst_age}s; rate limited, $((minInterval - (now - last)))s to the next rebind"
+fi
+
+if [ -d "$textfileDir" ]; then
+  tmp="$out.tmp"
+  {
+    echo "# HELP repose_host_wg_one_way 1 when the host is sending on the tunnel and receiving nothing (DECISIONS I-1068)."
+    echo "# TYPE repose_host_wg_one_way gauge"
+    echo "repose_host_wg_one_way $one_way"
+    echo "# HELP repose_host_wg_handshake_age_seconds Seconds since the oldest peer handshake on the tunnel."
+    echo "# TYPE repose_host_wg_handshake_age_seconds gauge"
+    echo "repose_host_wg_handshake_age_seconds $worst_age"
+    echo "# HELP repose_host_wg_rebinds_total Times this boot the watchdog rebound the WireGuard socket."
+    echo "# TYPE repose_host_wg_rebinds_total counter"
+    echo "repose_host_wg_rebinds_total $rebinds"
+    echo "# HELP repose_host_wg_rebound 1 on the run that rebound the socket, 0 otherwise."
+    echo "# TYPE repose_host_wg_rebound gauge"
+    echo "repose_host_wg_rebound $rebound"
+    echo "# HELP repose_host_wg_rebind_failed 1 when the tunnel looked one-way and the rebind itself failed."
+    echo "# TYPE repose_host_wg_rebind_failed gauge"
+    echo "repose_host_wg_rebind_failed $failed"
+    echo "# HELP repose_host_wg_watchdog_run_seconds Unix time of this watchdog run; stale means the timer stopped, not that the tunnel is well."
+    echo "# TYPE repose_host_wg_watchdog_run_seconds gauge"
+    echo "repose_host_wg_watchdog_run_seconds $now"
+  } > "$tmp"
+  mv "$tmp" "$out"
+fi
+REPOSE_HOST_FILE
   install_file 0755 /usr/local/lib/repose/repose-zram <<'REPOSE_HOST_FILE'
 #!/bin/bash
 # Compressed swap in memory for a host its user owns (DECISIONS I-1626):
@@ -1668,7 +2795,7 @@ REPOSE_HOST_FILE
 [Unit]
 Description=Park running guests before the host shuts down
 Wants=hostd.service
-After=hostd.service repose-guest-pool.service local-fs.target network-online.target
+After=hostd.service repose-guest-pool.service blk-availability.service lvm2-monitor.service local-fs.target network-online.target
 
 [Service]
 Type=oneshot
@@ -1874,6 +3001,27 @@ ExecStart=/usr/local/lib/repose/repose-snapshots-volume
 
 [Install]
 WantedBy=multi-user.target
+REPOSE_HOST_FILE
+  install_file 0644 /etc/systemd/system/repose-wg-watchdog.service <<'REPOSE_HOST_FILE'
+[Unit]
+Description=Rebind the WireGuard socket and re-resolve edge DNS when wg0 goes one way
+After=wg-quick@wg0.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/repose/repose-wg-watchdog
+REPOSE_HOST_FILE
+  install_file 0644 /etc/systemd/system/repose-wg-watchdog.timer <<'REPOSE_HOST_FILE'
+[Unit]
+Description=Check the WireGuard tunnel to the edge every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Unit=repose-wg-watchdog.service
+
+[Install]
+WantedBy=timers.target
 REPOSE_HOST_FILE
   install_file 0644 /etc/systemd/system/repose-zram.service <<'REPOSE_HOST_FILE'
 # Compressed swap in memory for a host its user owns (DECISIONS I-1626):
@@ -2258,8 +3406,10 @@ uninstall_host() {
   local files=() units=() f u pool_file="" pvs_list="" dev
   install_file() { cat > /dev/null; files+=("$2"); }
   write_host_files
+  write_fleet_files
   files+=(/etc/repose/release.pub /etc/repose/hostd.env /etc/repose/api-ca.pem
     /etc/repose/uplink.nft /etc/repose/hostd-update.env /etc/repose/pool.env
+    /etc/apt/sources.list.d/fluent-bit.list /usr/share/keyrings/fluentbit-keyring.gpg
     /etc/apparmor.d/repose-virtiofsd /usr/local/bin/hostd /usr/local/bin/hostd.prev /usr/local/bin/hostd.prev.tmp /usr/local/bin/.hostd.new)
   for f in "${files[@]}"; do
     case $f in
@@ -2352,12 +3502,15 @@ uninstall_host() {
     [ -e "$f" ] && gone+=("$f")
   done
   local path sum
-  for f in "/usr/local/bin/cloud-hypervisor $CH_SHA256" "/usr/local/bin/ch-remote $CHR_SHA256" "/usr/local/bin/virtiofsd $VIRTIOFSD_SHA256"; do
+  for f in "/usr/local/bin/cloud-hypervisor $CH_SHA256" "/usr/local/bin/ch-remote $CHR_SHA256" "/usr/local/bin/virtiofsd $VIRTIOFSD_SHA256" "/usr/local/bin/node_exporter $NODE_EXPORTER_SHA256"; do
     read -r path sum <<< "$f"
     if [ -f "$path" ] && echo "$sum  $path" | sha256sum -c --quiet - >/dev/null 2>&1; then
       gone+=("$path")
     fi
   done
+  if [ -f /etc/pam.d/sshd ] && grep -qF '/usr/local/lib/repose/repose-audit-login' /etc/pam.d/sshd; then
+    step "remove repose PAM audit hook from /etc/pam.d/sshd" -- sed -i '\|/usr/local/lib/repose/repose-audit-login|d' /etc/pam.d/sshd
+  fi
   if [ "${#gone[@]}" -gt 0 ]; then
     step "delete ${#gone[@]} files of repose's" -- rm -f -- "${gone[@]}"
   fi
@@ -2369,7 +3522,7 @@ uninstall_host() {
     fi
   done
   for f in /usr/local/lib/repose /etc/repose /run/systemd/network/20-br-guests.network.d \
-    /var/lib/repose /run/repose /var/log/repose; do
+    /var/lib/repose /run/repose /var/log/repose /var/lib/node_exporter /var/lib/fluent-bit; do
     if [ -e "$f" ]; then
       step "delete $f" -- rm -rf --one-file-system -- "$f"
     fi
@@ -2400,7 +3553,59 @@ if [ "$uninstall" = 1 ]; then
 fi
 
 # ---- the host's files -------------------------------------------------------
-write_host_files
+if [ "$fleet" = 1 ]; then
+  skip_fleet_overrides=1
+  write_host_files
+  skip_fleet_overrides=0
+  write_fleet_files
+  # Remove owned-only units if left behind from an earlier non-fleet run.
+  for f in /etc/systemd/system/repose-zram.service /etc/systemd/system/repose-snapshots-volume.service; do
+    if [ -e "$f" ]; then
+      step "remove owned-only unit $f" -- rm -f -- "$f"
+    fi
+  done
+else
+  write_host_files
+fi
+
+# ---- fleet observability binaries (node_exporter and fluent-bit) ------------
+if [ "$fleet" = 1 ]; then
+  if [ -f /usr/local/bin/node_exporter ] &&
+    echo "$NODE_EXPORTER_SHA256  /usr/local/bin/node_exporter" | sha256sum -c --quiet - 2>/dev/null; then
+    :
+  elif [ "$dry" = 1 ]; then
+    echo "would: fetch node_exporter $NODE_EXPORTER_VERSION ($NODE_EXPORTER_TARBALL, sha256 $NODE_EXPORTER_SHA256) to /usr/local/bin/node_exporter"
+  else
+    echo "==> fetch node_exporter $NODE_EXPORTER_VERSION"
+    curl -fsSL --retry 3 -o "$tmp/node_exporter.tar.gz" "$NODE_EXPORTER_TARBALL"
+    echo "$NODE_EXPORTER_TARBALL_SHA256  $tmp/node_exporter.tar.gz" | sha256sum -c --quiet - || die "$NODE_EXPORTER_TARBALL does not match its pinned sha256"
+    tar -xzf "$tmp/node_exporter.tar.gz" -C "$tmp" "node_exporter-$NODE_EXPORTER_VERSION.linux-amd64/node_exporter"
+    echo "$NODE_EXPORTER_SHA256  $tmp/node_exporter-$NODE_EXPORTER_VERSION.linux-amd64/node_exporter" | sha256sum -c --quiet - || die "node_exporter binary does not match its pinned sha256"
+    install -m 0755 "$tmp/node_exporter-$NODE_EXPORTER_VERSION.linux-amd64/node_exporter" /usr/local/bin/node_exporter.repose-new
+    mv -f /usr/local/bin/node_exporter.repose-new /usr/local/bin/node_exporter
+    changed+=(/usr/local/bin/node_exporter)
+  fi
+
+  fb_ver=$(dpkg-query -W -f='${Version}' fluent-bit 2>/dev/null || true)
+  if [ "$fb_ver" = "$FLUENT_BIT_VERSION" ] && [ -x /opt/fluent-bit/bin/fluent-bit ]; then
+    say "fluent-bit: $FLUENT_BIT_VERSION present"
+  elif [ "$dry" = 1 ]; then
+    echo "would: add Fluent Bit APT repository (key sha256 $FLUENT_BIT_KEY_SHA256) and install fluent-bit=$FLUENT_BIT_VERSION"
+  else
+    echo "==> install fluent-bit $FLUENT_BIT_VERSION"
+    curl -fsSL --retry 3 -o "$tmp/fluentbit.key" "$FLUENT_BIT_KEY_URL"
+    echo "$FLUENT_BIT_KEY_SHA256  $tmp/fluentbit.key" | sha256sum -c --quiet - || die "$FLUENT_BIT_KEY_URL does not match its pinned sha256"
+    install -d /usr/share/keyrings
+    gpg --batch --yes --dearmor -o /usr/share/keyrings/fluentbit-keyring.gpg "$tmp/fluentbit.key"
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    codename=${VERSION_CODENAME:-noble}
+    printf 'deb [signed-by=/usr/share/keyrings/fluentbit-keyring.gpg] https://packages.fluentbit.io/%s/%s %s main\n' "$ID" "$codename" "$codename" \
+      | install_file 0644 /etc/apt/sources.list.d/fluent-bit.list
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "fluent-bit=$FLUENT_BIT_VERSION" >/dev/null
+  fi
+fi
 
 # ---- Cloud Hypervisor and hostd -------------------------------------------
 fetch_verified "$CH_BASE/cloud-hypervisor-static" "$CH_SHA256" /usr/local/bin/cloud-hypervisor 0755
@@ -2482,28 +3687,21 @@ else
 fi
 
 # A hostd from before DECISIONS I-1626 refuses a flag it does not know, so
-# the flag goes in only when the hostd just installed takes it.
+# the flag goes in only when the hostd just installed takes it. Query via
+# `--max-ops=invalid` (triggers Go flag.PrintDefaults without starting hostd).
 owned_flag=""
-if /usr/local/bin/hostd --help 2>&1 | grep -q -- '-owned-host'; then
-  owned_flag="--owned-host "
-fi
 conn_proxy_flag=""
-if /usr/local/bin/hostd --help 2>&1 | grep -q -- '-connector-proxy'; then
-  conn_proxy_addr=${api:-$API_ADDR}
-  conn_proxy_flag="--connector-proxy ${conn_proxy_addr%:*}:8446 "
-fi
-{
-  echo "# hostd's flags on an x86 host (ops/install-host-x86.sh, DECISIONS I-1498)."
-  if [ -n "$api" ]; then
-    echo "HOSTD_API_ARGS=--api-addr $api${api_name:+ --api-server-name $api_name} --api-ca /etc/repose/api-ca.pem"
-  else
-    echo "HOSTD_API_ARGS=--api-addr $API_ADDR --api-server-name $API_SERVER_NAME --api-ca /etc/repose/api-ca.pem"
+if [ "$fleet" = 0 ] && [ -x /usr/local/bin/hostd ]; then
+  hostd_flags_out=$(/usr/local/bin/hostd --max-ops=invalid 2>&1 || true)
+  if grep -qE '^[[:space:]]+-owned-host([[:space:]]|$)' <<< "$hostd_flags_out"; then
+    owned_flag="--owned-host "
   fi
-  echo "# Snapshots on its own disk (DECISIONS I-1372); no park: an x86 host has"
-  echo "# no launcher and no Key Vault to wrap the image key with. The machine is"
-  echo "# its user's own: guests share its memory and every vCPU (I-1626, I-1628)."
-  echo "HOSTD_ARGS=${owned_flag}${conn_proxy_flag}--snapshot-dir /var/lib/repose/snapshots"
-} | install_file 0644 /etc/repose/hostd.env
+  if grep -qE '^[[:space:]]+-connector-proxy([[:space:]]|$)' <<< "$hostd_flags_out"; then
+    conn_proxy_addr=${api:-$API_ADDR}
+    conn_proxy_flag="--connector-proxy ${conn_proxy_addr%:*}:8446 "
+  fi
+fi
+render_hostd_env | install_file 0644 /etc/repose/hostd.env
 if [ -n "$api_ca_file" ]; then
   install_file 0644 /etc/repose/api-ca.pem < "$api_ca_file"
 else
@@ -2514,13 +3712,42 @@ if [ -n "$manifest_url" ]; then
   printf 'url=%s\n' "$manifest_url" | install_file 0644 /etc/repose/hostd-update.env
 fi
 
+if [ "$fleet" = 1 ]; then
+  if [ -f /etc/pam.d/sshd ] && ! grep -qF '/usr/local/lib/repose/repose-audit-login' /etc/pam.d/sshd; then
+    step "add Host CA PAM audit hook to /etc/pam.d/sshd" -- bash -c 'printf "\n# repose operator login audit (DECISIONS I-140, I-2595)\nsession optional pam_exec.so quiet seteuid /usr/local/lib/repose/repose-audit-login\n" >> /etc/pam.d/sshd'
+  fi
+  for f in "${changed[@]}"; do
+    if [ "$f" = /etc/default/grub.d/90-repose.cfg ] && command -v update-grub >/dev/null 2>&1; then
+      step "update GRUB configuration for hashdist=0 and nvme_core.io_timeout=240" -- update-grub
+      break
+    fi
+  done
+  if [ "$dry" = 0 ] && [ -r /proc/cmdline ]; then
+    cmdline=$(cat /proc/cmdline)
+    case "$cmdline" in
+      *hashdist=0*nvme_core.io_timeout=240* | *nvme_core.io_timeout=240*hashdist=0*) ;;
+      *) say "note: GRUB now sets hashdist=0 and nvme_core.io_timeout=240; reboot once to activate them so HostKernelAssertFailed stays green." ;;
+    esac
+  fi
+fi
+
 if [ "$dry" = 0 ]; then
-  step "create the accounts, directories and device rules" -- bash -c '
-    systemd-sysusers /etc/sysusers.d/repose.conf
-    systemd-tmpfiles --create /etc/tmpfiles.d/repose.conf
-    udevadm control --reload && udevadm trigger --subsystem-match=misc --subsystem-match=block --action=change
-    systemctl restart systemd-modules-load.service
-    sysctl -q --system'
+  if [ "$fleet" = 1 ]; then
+    step "create the accounts, directories and device rules" -- bash -c '
+      systemd-sysusers /etc/sysusers.d/repose.conf
+      systemd-tmpfiles --create /etc/tmpfiles.d/repose.conf /etc/tmpfiles.d/repose-fleet.conf
+      udevadm control --reload && udevadm trigger --subsystem-match=misc --subsystem-match=block --action=change
+      systemctl restart systemd-modules-load.service
+      systemctl restart systemd-journald.service || true
+      sysctl -q --system'
+  else
+    step "create the accounts, directories and device rules" -- bash -c '
+      systemd-sysusers /etc/sysusers.d/repose.conf
+      systemd-tmpfiles --create /etc/tmpfiles.d/repose.conf
+      udevadm control --reload && udevadm trigger --subsystem-match=misc --subsystem-match=block --action=change
+      systemctl restart systemd-modules-load.service
+      sysctl -q --system'
+  fi
   step "reload systemd" -- systemctl daemon-reload
 else
   echo "would: create the accounts, directories and device rules; load the modules and sysctls; reload systemd"
@@ -2575,12 +3802,13 @@ else
 fi
 
 # ---- the units -----------------------------------------------------------------
-units=(systemd-networkd.service repose-nftables.service repose-fault-around.service repose-zram.service
-  repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service
-  repose-host-net.service repose-register.service hostd.service
-  repose-snapshot.timer repose-hostd-update.timer)
+units=()
+select_units
 if [ "$dry" = 1 ]; then
   echo "would: systemctl enable --now ${units[*]}"
+  if [ -n "$hostd_binary" ]; then
+    echo "would: leave repose-hostd-update.timer disabled (--hostd-binary installed a custom binary)"
+  fi
 else
   echo "==> systemctl enable --now ${units[*]}"
   systemctl enable -q systemd-networkd.service "${units[@]:1}"
@@ -2593,9 +3821,13 @@ else
     esac
   done
   systemctl start repose-fault-around.service || say "warning: fault-around could not be set (no debugfs?); see docs/ops for I-1040"
-  systemctl start repose-zram.service || say "warning: no compressed swap (zram): guests that overflow memory are stopped rather than slowed"
-
-  systemctl start repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service repose-host-net.service
+  if [ "$fleet" = 1 ]; then
+    systemctl start repose-nvme-timeout.service || true
+    systemctl start repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-launcher-join.service repose-host-net.service
+  else
+    systemctl start repose-zram.service || say "warning: no compressed swap (zram): guests that overflow memory are stopped rather than slowed"
+    systemctl start repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service repose-host-net.service
+  fi
   systemctl start --no-block repose-register.service
   restart_hostd=0
   for f in "${changed[@]}"; do
@@ -2606,9 +3838,26 @@ else
   else
     systemctl start hostd.service
   fi
-  systemctl start repose-snapshot.timer repose-hostd-update.timer
+  if [ "$fleet" = 1 ]; then
+    systemctl start repose-guest-park.service
+    systemctl start prometheus-node-exporter.service || true
+    systemctl start fluent-bit.service || true
+    systemctl start repose-kernel-check.service || true
+    systemctl start repose-pool-monitor.service || true
+    systemctl start repose-snapshot.timer repose-kernel-check.timer repose-pool-monitor.timer repose-wg-watchdog.timer fstrim.timer
+  else
+    systemctl start repose-snapshot.timer repose-wg-watchdog.timer
+  fi
+  if [ -n "$hostd_binary" ]; then
+    systemctl disable --now -q repose-hostd-update.timer 2>/dev/null || true
+    say "repose-hostd-update.timer left disabled because --hostd-binary installed a custom binary"
+  else
+    systemctl start repose-hostd-update.timer
+  fi
   if [ "$registered" = 1 ]; then
     say "hostd is $(systemctl is-active hostd.service)."
+  elif [ "$fleet" = 1 ]; then
+    say "hostd is $(systemctl is-active hostd.service); it registers through the hub and joins the fleet in a minute or two."
   else
     say "hostd is $(systemctl is-active hostd.service); it registers through the hub and joins your account in a minute or two."
   fi

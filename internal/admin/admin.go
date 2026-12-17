@@ -26,6 +26,7 @@ import (
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/fakes/kv"
+	"github.com/heracraft/repose/internal/keys"
 	"github.com/heracraft/repose/internal/obs"
 )
 
@@ -67,7 +68,8 @@ const Usage = `repose-admin <command> [args]
 
   A host N is its id, the name of a host repose runs, HANDLE/NAME for a host
   an account owns, or the bare name when one live owned host has it.
-  secrets   rewrap
+  secrets   rewrap [--verify]
+  keys      init [--dir DIR]   (initialize dek/, oidc/, park/, connector/ file keys atomically, I-2594)
   billing   show HANDLE | rollup [--hour 2026-09-17T14] | explain PROJECT 2026-09-17T14 | suspend HANDLE | unsuspend HANDLE
             overage-now HANDLE (send this period's egress line to Polar now)
             sync-prices (backfill subscriptions.price_cents and billing_interval from Polar for live rows where price_cents is null)
@@ -132,6 +134,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.certs(ctx, rest)
 	case "secrets":
 		return e.secretsCmd(ctx, rest)
+	case "keys":
+		return e.keysCmd(ctx, rest)
 	case "billing":
 		return e.billing(ctx, rest)
 	case "passes":
@@ -192,16 +196,26 @@ func (e *Env) secretsStore(ctx context.Context) (*secrets.Store, error) {
 	}
 	k := e.KV
 	if k == nil {
-		if url := os.Getenv("KEYVAULT_URL"); url != "" {
-			az, err := secrets.NewAzureKV(url, envOr("KEYVAULT_KEY_NAME", "repose-dek-kek"), nil)
-			if err != nil {
-				return nil, err
-			}
-			k = az
-		} else if os.Getenv("REPOSE_DEV") == "1" {
+		w, err := keys.NewDEKWrapper(ctx, keys.DEKConfig{
+			Backend:               os.Getenv("KEY_BACKEND"),
+			KMSKeyID:              os.Getenv("KEY_KMS_KEY_ID"),
+			AWSRegion:             os.Getenv("AWS_REGION"),
+			FileDir:               os.Getenv("KEY_FILE_DIR"),
+			FilePrimary:           os.Getenv("KEY_FILE_PRIMARY"),
+			FileAutoInit:          os.Getenv("KEY_FILE_AUTO_INIT") == "1",
+			AzureVaultURL:         os.Getenv("KEYVAULT_URL"),
+			AzureKeyName:          envOr("KEYVAULT_KEY_NAME", "repose-dek-kek"),
+			FallbackAzureVaultURL: os.Getenv("KEY_FALLBACK_AZURE_VAULT_URL"),
+			FallbackAzureKeyName:  envOr("KEY_FALLBACK_AZURE_KEY_NAME", envOr("KEYVAULT_KEY_NAME", "repose-dek-kek")),
+			Dev:                   os.Getenv("REPOSE_DEV") == "1",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if w == nil {
 			k = kv.New()
 		} else {
-			return nil, errors.New("KEYVAULT_URL is required (or REPOSE_DEV=1)")
+			k = w
 		}
 	}
 	e.sec = secrets.New(e.pool, k)

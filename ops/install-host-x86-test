@@ -264,5 +264,267 @@ heard=0
 rm -f "$hj"
 check stale_not_registered ok "$(stale "$(bundle 10.255.7.9/32)")"
 
+# ---- fleet mode, NixOS parity, and WG watchdog (DECISIONS I-2595) --------
+
+fblock=$(sed -n '/^# ---- fleet helpers /,/^# ---- end of fleet helpers/p' "$installer")
+if [ -z "$fblock" ]; then
+  fail=$((fail + 1))
+  echo "FAIL: no fleet helpers block in $installer"
+else
+  die() { echo "DIE: $*" >&2; return 1; }
+  # shellcheck source=/dev/null
+  . <(printf '%s\n' "$fblock")
+
+  # 1. Fail-closed fleet kernel gate: fixed passes, unfixed/unknown refused.
+  check fleet_kernel_fixed 0 "$(fleet_kernel_gate 6.8.0-149-generic "" && echo 0 || echo 1)"
+  check fleet_kernel_unfixed 1 "$(fleet_kernel_gate 6.8.0-147-generic "warning: unfixed" 2>/dev/null && echo 0 || echo 1)"
+  check fleet_kernel_unknown 1 "$(fleet_kernel_gate 7.0.0-1014-azure "warning: could not check" 2>/dev/null && echo 0 || echo 1)"
+
+  # 2. hostd.env rendering: owned mode untouched, fleet mode distinct + no --owned-host.
+  # shellcheck disable=SC2034 # read by sourced render_hostd_env
+  API_ADDR=10.255.255.1:8443
+  # shellcheck disable=SC2034
+  API_SERVER_NAME=api.repose.herakraft.co
+  # shellcheck disable=SC2034
+  api="" api_name=""
+  # shellcheck disable=SC2034
+  fleet=0 owned_flag="--owned-host " conn_proxy_flag="--connector-proxy 10.255.255.1:8446 "
+  owned_env=$(render_hostd_env)
+  check owned_env_header 1 "$(grep -c "^# hostd's flags on an x86 host (ops/install-host-x86.sh" <<< "$owned_env")"
+  check owned_env_has_owned_flag 1 "$(grep -c -- '--owned-host' <<< "$owned_env")"
+  check owned_env_has_snapshot_dir 1 "$(grep -c -- '--snapshot-dir /var/lib/repose/snapshots' <<< "$owned_env")"
+  check owned_env_no_blob_api 0 "$(grep -c -- '--blob-api' <<< "$owned_env")"
+  check owned_env_no_park_key_api 0 "$(grep -c -- '--park-key-api' <<< "$owned_env")"
+
+  # shellcheck disable=SC2034 # read by sourced render_hostd_env
+  fleet=1 provider=aws region=us-east-1 sku=m8i.8xlarge park_write_rate=400
+  fleet_env=$(render_hostd_env)
+  check fleet_env_header 1 "$(grep -cxF "# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)" <<< "$fleet_env")"
+  check fleet_env_no_owned_flag 0 "$(grep -c -- '--owned-host' <<< "$fleet_env")"
+  check fleet_env_has_blob_api 1 "$(grep -c -- '--blob-api' <<< "$fleet_env")"
+  check fleet_env_has_park_key_api 1 "$(grep -c -- '--park-key-api' <<< "$fleet_env")"
+  check fleet_env_has_write_rate 1 "$(grep -c -- '--park-write-rate 400' <<< "$fleet_env")"
+  check fleet_env_has_free_page_reporting 1 "$(grep -c -- '--free-page-reporting' <<< "$fleet_env")"
+  check fleet_env_has_pause_idle 1 "$(grep -c -- '--pause-idle' <<< "$fleet_env")"
+  check fleet_env_has_burst 1 "$(grep -c -- '--burst' <<< "$fleet_env")"
+  check fleet_env_has_freeze_after 1 "$(grep -c -- '--freeze-after 1h' <<< "$fleet_env")"
+  check fleet_env_has_provider 1 "$(grep -c -- '--provider aws' <<< "$fleet_env")"
+  check fleet_env_has_region 1 "$(grep -c -- '--region us-east-1' <<< "$fleet_env")"
+  check fleet_env_has_sku 1 "$(grep -c -- '--sku m8i.8xlarge' <<< "$fleet_env")"
+
+  # 3. Materialize write_fleet_files into a scratch root and verify all BF-1 parity items.
+  froot=$world/fleet-root
+  mkdir -p "$froot"
+  install_file() {
+    local mode=$1 dest=$froot$2
+    mkdir -p "$(dirname "$dest")"
+    cat > "$dest"
+    chmod "$mode" "$dest"
+  }
+  ssh_bootstrap=0
+  write_fleet_files
+
+  check fleet_modules_btrfs 1 "$(grep -cx 'btrfs' "$froot/etc/modules-load.d/repose.conf")"
+  check fleet_sysctl_panic_oops 1 "$(grep -cx 'kernel.panic_on_oops = 1' "$froot/etc/sysctl.d/90-repose.conf")"
+  check fleet_sysctl_panic 1 "$(grep -cx 'kernel.panic = 10' "$froot/etc/sysctl.d/90-repose.conf")"
+  check fleet_grub_hashdist 1 "$(grep -c 'hashdist=0' "$froot/etc/default/grub.d/90-repose.cfg")"
+  check fleet_grub_nvme_timeout 1 "$(grep -c 'nvme_core.io_timeout=240' "$froot/etc/default/grub.d/90-repose.cfg")"
+  check fleet_no_auto_reboot 1 "$(grep -c 'Unattended-Upgrade::Automatic-Reboot "false";' "$froot/etc/apt/apt.conf.d/90-repose-no-auto-reboot")"
+  check fleet_journald_max 1 "$(grep -cx 'SystemMaxUse=2G' "$froot/etc/systemd/journald.conf.d/90-repose.conf")"
+  check fleet_park_timeout_390 1 "$(grep -cx 'TimeoutStopSec=390' "$froot/etc/systemd/system/repose-guest-park.service")"
+  check fleet_park_after_blk_avail 1 "$(grep -c '^After=.*blk-availability\.service' "$froot/etc/systemd/system/repose-guest-park.service")"
+  check fleet_park_after_lvm2_mon 1 "$(grep -c '^After=.*lvm2-monitor\.service' "$froot/etc/systemd/system/repose-guest-park.service")"
+  check owned_park_after_blk_avail 1 "$(grep -c '^After=.*blk-availability\.service' "$repo/images/hostd-bundle/host/systemd/repose-guest-park.service")"
+  check owned_park_after_lvm2_mon 1 "$(grep -c '^After=.*lvm2-monitor\.service' "$repo/images/hostd-bundle/host/systemd/repose-guest-park.service")"
+  check fleet_hostd_no_zram 0 "$(grep -v '^#' "$froot/etc/systemd/system/hostd.service" | grep -c 'repose-zram.service')"
+  check fleet_hostd_no_snapshots_vol 0 "$(grep -v '^#' "$froot/etc/systemd/system/hostd.service" | grep -c 'repose-snapshots-volume.service')"
+  # shellcheck disable=SC2016 # literal systemd unit text
+  check fleet_node_exporter_wg 1 "$(grep -c -- '--web.listen-address=\${WG_ADDR}:9100' "$froot/etc/systemd/system/prometheus-node-exporter.service")"
+  check fleet_fluent_bit_lua_host 1 "$(grep -c 'function host_unit' "$froot/etc/fluent-bit/repose-labels.lua")"
+  check fleet_fluent_bit_lua_console 1 "$(grep -c 'function console' "$froot/etc/fluent-bit/repose-labels.lua")"
+  check fleet_fluent_bit_port 1 "$(grep -c 'http_port: 2021' "$froot/etc/fluent-bit/fluent-bit.yaml")"
+  check fleet_sshd_host_ca 1 "$(grep -cx 'TrustedUserCAKeys /run/repose/host_ca.pub' "$froot/etc/ssh/sshd_config.d/90-repose.conf")"
+  check fleet_audit_login 1 "$(grep -c 'hostd audit-login' "$froot/usr/local/lib/repose/repose-audit-login")"
+
+  # Closed nftables + IMDS v4 and v6 isolation.
+  check fleet_nft_no_open_wg_metrics 0 "$(grep -c 'iifname "wg0" tcp dport { 9100, 9101 } accept' "$froot/etc/repose/nftables.nft")"
+  check fleet_nft_blocks_imds_v4 1 "$(grep -c 'iifname "br-guests" ip daddr { 169.254.169.254, 168.63.129.16 } counter drop' "$froot/etc/repose/nftables.nft")"
+  check fleet_nft_blocks_imds_v6 1 "$(grep -c 'ip6 daddr fd00:ec2::254 counter drop' "$froot/etc/repose/nftables.nft")"
+  check fleet_chains_mon_allowlist 1 "$(grep -c 'iifname "wg0" ip saddr 10.255.0.3/32 tcp dport { 9100, 9101, 2021 } accept' "$froot/etc/repose/host-chains.nft")"
+  check fleet_chains_ssh_allowlist 1 "$(grep -c 'iifname "wg0" ip saddr 10.255.0.0/16 tcp dport 22 accept' "$froot/etc/repose/host-chains.nft")"
+  check fleet_chains_no_bare_accept 0 "$(grep -cE '^[[:space:]]+accept$' "$froot/etc/repose/host-chains.nft")"
+  # shellcheck disable=SC2016 # literal nftables text
+  check fleet_chains_no_bootstrap_ssh 0 "$(grep -c 'iifname \$uplink tcp dport 22 accept' "$froot/etc/repose/host-chains.nft")"
+  check fleet_chains_drop_count 2 "$(grep -c 'counter drop' "$froot/etc/repose/host-chains.nft")"
+
+  # shellcheck disable=SC2034 # read by sourced write_fleet_files
+  ssh_bootstrap=1
+  write_fleet_files
+  # shellcheck disable=SC2016 # literal nftables text
+  check fleet_chains_bootstrap_ssh 1 "$(grep -c 'iifname \$uplink tcp dport 22 accept' "$froot/etc/repose/host-chains.nft")"
+
+  # Verify unit selection: fleet omits zram/snapshots-volume; both include wg-watchdog;
+  # --hostd-binary omits repose-hostd-update.timer while normal installs include it.
+  # shellcheck disable=SC2034 # read by sourced select_units
+  fleet=1 hostd_binary=""
+  units=()
+  select_units
+  fleet_units_line="${units[*]}"
+  check fleet_units_no_zram 0 "$(grep -c 'repose-zram.service' <<< "$fleet_units_line")"
+  check fleet_units_no_snapshots_vol 0 "$(grep -c 'repose-snapshots-volume.service' <<< "$fleet_units_line")"
+  check fleet_units_has_park 1 "$(grep -c 'repose-guest-park.service' <<< "$fleet_units_line")"
+  check fleet_units_has_wg_watchdog 1 "$(grep -c 'repose-wg-watchdog.timer' <<< "$fleet_units_line")"
+  check fleet_units_has_kernel_check 1 "$(grep -c 'repose-kernel-check.timer' <<< "$fleet_units_line")"
+  check fleet_units_has_pool_monitor 1 "$(grep -c 'repose-pool-monitor.timer' <<< "$fleet_units_line")"
+  check fleet_units_has_updater 1 "$(grep -c 'repose-hostd-update.timer' <<< "$fleet_units_line")"
+
+  # shellcheck disable=SC2034
+  fleet=1 hostd_binary=/tmp/custom-hostd
+  units=()
+  select_units
+  check fleet_custom_binary_no_updater 0 "$(grep -c 'repose-hostd-update.timer' <<< "${units[*]}")"
+
+  # shellcheck disable=SC2034
+  fleet=0 hostd_binary=""
+  units=()
+  select_units
+  owned_units_line="${units[*]}"
+  check owned_units_has_zram 1 "$(grep -c 'repose-zram.service' <<< "$owned_units_line")"
+  check owned_units_has_snapshots_vol 1 "$(grep -c 'repose-snapshots-volume.service' <<< "$owned_units_line")"
+  check owned_units_has_wg_watchdog 1 "$(grep -c 'repose-wg-watchdog.timer' <<< "$owned_units_line")"
+  check owned_units_no_node_exporter 0 "$(grep -c 'prometheus-node-exporter.service' <<< "$owned_units_line")"
+  check owned_units_has_updater 1 "$(grep -c 'repose-hostd-update.timer' <<< "$owned_units_line")"
+
+  # shellcheck disable=SC2034
+  fleet=0 hostd_binary=/tmp/custom-hostd
+  units=()
+  select_units
+  check owned_custom_binary_no_updater 0 "$(grep -c 'repose-hostd-update.timer' <<< "${units[*]}")"
+
+  # 4. Run repose-kernel-check end-to-end with stub journalctl and files.
+  kc_dir=$world/kc
+  mkdir -p "$kc_dir/textfile"
+  printf 'boot-1\n' > "$kc_dir/boot_id"
+  printf '0xffffffffc0000000-0xffffffffc0002000 8192 load_module\n' > "$kc_dir/vmallocinfo"
+  printf '4096\n' > "$kc_dir/fault_around_bytes"
+  cat > "$world/bin/journalctl" <<'STUB'
+#!/usr/bin/env bash
+cat "$STUB_WORLD/kc/klog"
+STUB
+  chmod +x "$world/bin/journalctl"
+  printf 'Command line: root=/dev/nvme0n1 hashdist=0 nvme_core.io_timeout=240\nDentry cache hash table entries: 8388608 (order: 14, 67108864 bytes, linear)\n' > "$kc_dir/klog"
+  REPOSE_TEXTFILE_DIR=$kc_dir/textfile REPOSE_KERNEL_CHECK_STATE=$kc_dir/state \
+    REPOSE_BOOT_ID_FILE=$kc_dir/boot_id REPOSE_VMALLOCINFO_FILE=$kc_dir/vmallocinfo \
+    REPOSE_FAULT_AROUND_FILE=$kc_dir/fault_around_bytes \
+    "$froot/usr/local/lib/repose/repose-kernel-check"
+  check kc_linear_ok 1 "$(grep -cx 'repose_kernel_check{check="large_hash_linear"} 1' "$kc_dir/textfile/repose_kernel.prom")"
+  check kc_cmdline_ok 1 "$(grep -cx 'repose_kernel_check{check="cmdline_recognised"} 1' "$kc_dir/textfile/repose_kernel.prom")"
+  check kc_vmalloc_ok 1 "$(grep -cx 'repose_kernel_check{check="large_hash_vmalloc_absent"} 1' "$kc_dir/textfile/repose_kernel.prom")"
+  check kc_fault_around_ok 1 "$(grep -cx 'repose_kernel_check{check="fault_around_off"} 1' "$kc_dir/textfile/repose_kernel.prom")"
+
+  # Failed boot assertions must publish 0 so HostKernelAssertFailed pages.
+  printf 'boot-2\n' > "$kc_dir/boot_id"
+  printf 'Unknown kernel command line parameters "bogus=1"\n' > "$kc_dir/klog"
+  printf '65536\n' > "$kc_dir/fault_around_bytes"
+  REPOSE_TEXTFILE_DIR=$kc_dir/textfile REPOSE_KERNEL_CHECK_STATE=$kc_dir/state \
+    REPOSE_BOOT_ID_FILE=$kc_dir/boot_id REPOSE_VMALLOCINFO_FILE=$kc_dir/vmallocinfo \
+    REPOSE_FAULT_AROUND_FILE=$kc_dir/fault_around_bytes \
+    "$froot/usr/local/lib/repose/repose-kernel-check"
+  check kc_linear_fail 1 "$(grep -cx 'repose_kernel_check{check="large_hash_linear"} 0' "$kc_dir/textfile/repose_kernel.prom")"
+  check kc_cmdline_fail 1 "$(grep -cx 'repose_kernel_check{check="cmdline_recognised"} 0' "$kc_dir/textfile/repose_kernel.prom")"
+  check kc_fault_around_fail 1 "$(grep -cx 'repose_kernel_check{check="fault_around_off"} 0' "$kc_dir/textfile/repose_kernel.prom")"
+
+  # 5. Run repose-pool-monitor end-to-end with stub lvs.
+  pm_dir=$world/pm
+  mkdir -p "$pm_dir/textfile"
+  cat > "$world/bin/lvs" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"vg-guests/thin"*) echo " 1099511627776|12.50|3.20|active|monitored" ;;
+  *"lv_name=~^g-"*) printf "g-1\ng-2\n" ;;
+  *"lv_name,lv_active"*) printf "g-1 active\ng-2 active\nauth-1 active\n" ;;
+esac
+STUB
+  chmod +x "$world/bin/lvs"
+  REPOSE_TEXTFILE_DIR=$pm_dir/textfile "$froot/usr/local/lib/repose/repose-pool-monitor"
+  check pm_present 1 "$(grep -cx 'repose_lvm_pool_present 1' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_active 1 "$(grep -cx 'repose_lvm_pool_active 1' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_monitored 1 "$(grep -cx 'repose_lvm_pool_monitored 1' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_size 1 "$(grep -cx 'repose_lvm_pool_size_bytes 1099511627776' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_data_pct 1 "$(grep -cx 'repose_lvm_pool_data_percent 12.50' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_meta_pct 1 "$(grep -cx 'repose_lvm_pool_metadata_percent 3.20' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_volumes 1 "$(grep -cx 'repose_lvm_volumes 2' "$pm_dir/textfile/repose_lvm.prom")"
+  check pm_inactive 1 "$(grep -cx 'repose_lvm_volumes_inactive 0' "$pm_dir/textfile/repose_lvm.prom")"
+
+  # 6. Run repose-wg-watchdog end-to-end: rebind + DNS re-resolve + rate limit + no dump.
+  wg_dir=$world/wg
+  mkdir -p "$wg_dir/state" "$wg_dir/textfile"
+  printf '{"host_id":"h1","wg":{"edge_pubkey":"EDGEPUB123=","edge_endpoint":"ssh.repose.run:51820"}}\n' > "$wg_dir/host.json"
+  : > "$wg_dir/wg.calls"
+  cat > "$world/bin/wg" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_WORLD/wg/wg.calls"
+if [ "$1" = show ] && [ "$3" = latest-handshakes ]; then
+  printf 'EDGEPUB123=\t%s\n' "$STUB_WG_HS"
+elif [ "$1" = show ] && [ "$3" = transfer ]; then
+  printf 'EDGEPUB123=\t%s\t%s\n' "$STUB_WG_RX" "$STUB_WG_TX"
+fi
+STUB
+  chmod +x "$world/bin/wg"
+  watchdog=$repo/images/hostd-bundle/host/bin/repose-wg-watchdog
+
+  # Baseline sample: no rebind yet.
+  STUB_WG_HS=1797000000 STUB_WG_RX=500 STUB_WG_TX=1000 REPOSE_WG_NOW=1797000300 \
+    REPOSE_HOST_JSON=$wg_dir/host.json REPOSE_WG_STATE_DIR=$wg_dir/state \
+    REPOSE_TEXTFILE_DIR=$wg_dir/textfile "$watchdog" >/dev/null
+  check wg_baseline_no_set 0 "$(grep -c '^set ' "$wg_dir/wg.calls")"
+
+  # One-way sample (stale >= 180s, tx grew, rx flat): rebinds socket AND re-resolves endpoint.
+  STUB_WG_HS=1797000000 STUB_WG_RX=500 STUB_WG_TX=1500 REPOSE_WG_NOW=1797000360 \
+    REPOSE_HOST_JSON=$wg_dir/host.json REPOSE_WG_STATE_DIR=$wg_dir/state \
+    REPOSE_TEXTFILE_DIR=$wg_dir/textfile "$watchdog" >/dev/null
+  check wg_rebound_listen_port 1 "$(grep -cx 'set wg0 listen-port 0' "$wg_dir/wg.calls")"
+  check wg_reresolved_endpoint 1 "$(grep -cx 'set wg0 peer EDGEPUB123= endpoint ssh.repose.run:51820' "$wg_dir/wg.calls")"
+  check wg_never_calls_dump 0 "$(grep -c 'dump' "$wg_dir/wg.calls")"
+  check wg_prom_rebound 1 "$(grep -cx 'repose_host_wg_rebound 1' "$wg_dir/textfile/repose_wg_watchdog.prom")"
+  check wg_prom_rebinds 1 "$(grep -cx 'repose_host_wg_rebinds_total 1' "$wg_dir/textfile/repose_wg_watchdog.prom")"
+
+  # Next minute still one-way: rate-limited by minInterval (600s).
+  STUB_WG_HS=1797000000 STUB_WG_RX=500 STUB_WG_TX=2000 REPOSE_WG_NOW=1797000420 \
+    REPOSE_HOST_JSON=$wg_dir/host.json REPOSE_WG_STATE_DIR=$wg_dir/state \
+    REPOSE_TEXTFILE_DIR=$wg_dir/textfile "$watchdog" >/dev/null
+  check wg_rate_limited 1 "$(grep -cx 'set wg0 listen-port 0' "$wg_dir/wg.calls")"
+
+  # Owned host (no textfile dir): watchdog does not create it.
+  STUB_WG_HS=1797000400 STUB_WG_RX=900 STUB_WG_TX=2500 REPOSE_WG_NOW=1797000430 \
+    REPOSE_HOST_JSON=$wg_dir/host.json REPOSE_WG_STATE_DIR=$wg_dir/state \
+    REPOSE_TEXTFILE_DIR=$wg_dir/no-such-textfile "$watchdog" >/dev/null
+  check wg_owned_no_textfile_dir 0 "$([ -e "$wg_dir/no-such-textfile" ] && echo 1 || echo 0)"
+
+  # 7. Fleet repose-host-net renders host.env (WG_ADDR, HOST_ID, LOKI_*), host_ca.pub, sshd.conf.
+  hn_dir=$world/hn
+  mkdir -p "$hn_dir/run" "$hn_dir/netd"
+  cat > "$hn_dir/host.json" <<'JSON'
+{"host_id":"aws-host-01","guest_cidr":"10.64.4.0/22","wg":{"private_key":"PRIV","address":"10.255.0.5/16","edge_pubkey":"PUB","edge_endpoint":"ssh.repose.run:51820"},"loki_url":"http://10.255.0.3:3100","host_ca_pub":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 host-ca"}
+JSON
+  cat > "$world/bin/networkctl" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  cat > "$world/bin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+  chmod +x "$world/bin/networkctl" "$world/bin/systemctl"
+  REPOSE_HOST_JSON=$hn_dir/host.json REPOSE_RUN_DIR=$hn_dir/run REPOSE_NETD_DIR=$hn_dir/netd \
+    "$froot/usr/local/lib/repose/repose-host-net" >/dev/null
+  check hn_wg_addr 1 "$(grep -cx 'WG_ADDR=10.255.0.5' "$hn_dir/run/host.env")"
+  check hn_host_id 1 "$(grep -cx 'HOST_ID=aws-host-01' "$hn_dir/run/host.env")"
+  check hn_loki_host 1 "$(grep -cx 'LOKI_HOST=10.255.0.3' "$hn_dir/run/host.env")"
+  check hn_loki_port 1 "$(grep -cx 'LOKI_PORT=3100' "$hn_dir/run/host.env")"
+  check hn_host_ca 1 "$(grep -c 'host-ca' "$hn_dir/run/host_ca.pub")"
+  check hn_sshd_listen 1 "$(grep -cx 'ListenAddress 10.255.0.5' "$hn_dir/run/sshd.conf")"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

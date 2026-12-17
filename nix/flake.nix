@@ -355,7 +355,16 @@
       nixosConfigurations.edge = lib.nixosSystem {
         inherit system;
         specialArgs = { inherit self; };
-        modules = [ disko.nixosModules.disko ./edge ./edge/edge-01.nix { repose.edge.gatewayPackage = goPkgs.gateway; } ];
+        modules = [ disko.nixosModules.disko ./edge ./edge/azure.nix ./edge/edge-01.nix { repose.edge.gatewayPackage = goPkgs.gateway; } ];
+      };
+
+      # AWS Nitro edge (DECISIONS I-2593): same gateway, WireGuard hub, and
+      # nftables ruleset as `edge`, with AWS ENA/NVMe initrd modules and UEFI
+      # systemd-boot.
+      nixosConfigurations.edge-aws = lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit self; };
+        modules = [ disko.nixosModules.disko ./edge ./edge/aws.nix ./edge/edge-aws-01.nix { repose.edge.gatewayPackage = goPkgs.gateway; } ];
       };
 
       # Guest base as a module, and the function hostd's build step calls with
@@ -461,6 +470,41 @@
               echo "the edge ruleset differs from nix/edge/tests/ruleset.golden; if the change is meant, run: just edge-ruleset-golden" >&2
               exit 1
             fi
+            echo ok > $out
+          '';
+        # AWS edge parity check (DECISIONS I-2593): edge-aws renders the exact
+        # same nftables ruleset as Azure edge, uses UEFI systemd-boot and AWS
+        # Nitro initrd modules (ena, nvme), and carries zero Azure Hyper-V/mana
+        # drivers.
+        edge-aws-ruleset-snapshot =
+          let
+            edgeAwsCfg = self.nixosConfigurations.edge-aws.config;
+            edgeAwsRules = builtins.unsafeDiscardStringContext edgeAwsCfg.networking.nftables.ruleset;
+            initrdMods = lib.concatStringsSep " " edgeAwsCfg.boot.initrd.kernelModules;
+            availMods = lib.concatStringsSep " " edgeAwsCfg.boot.initrd.availableKernelModules;
+            blacklisted = lib.concatStringsSep " " edgeAwsCfg.boot.blacklistedKernelModules;
+            systemdBoot = if edgeAwsCfg.boot.loader.systemd-boot.enable then "1" else "0";
+          in
+          pkgs.runCommand "edge-aws-ruleset-snapshot"
+            {
+              rendered = pkgs.writeText "edge-aws-nftables.conf" edgeAwsRules;
+              golden = ./edge/tests/ruleset.golden;
+              inherit initrdMods availMods blacklisted systemdBoot;
+            } ''
+            fail() { echo "$1" >&2; exit 1; }
+            grep -v '^[[:space:]]*#' "$rendered" | sed '/^[[:space:]]*$/d' > rendered.rules
+            if ! diff -u "$golden" rendered.rules; then
+              fail "edge-aws ruleset differs from nix/edge/tests/ruleset.golden"
+            fi
+            [ "$systemdBoot" = "1" ] || fail "edge-aws must enable systemd-boot for UEFI Nitro boot"
+            for mod in ena nvme; do
+              case " $initrdMods " in *" $mod "*) ;; *) fail "edge-aws boot.initrd.kernelModules missing $mod: $initrdMods" ;; esac
+              case " $availMods " in *" $mod "*) ;; *) fail "edge-aws boot.initrd.availableKernelModules missing $mod: $availMods" ;; esac
+            done
+            for bad in hv_vmbus hv_netvsc pci-hyperv; do
+              case " $initrdMods $availMods " in *" $bad "*) fail "edge-aws still carries Azure module $bad" ;; esac
+            done
+            case " $blacklisted " in *" mana_ib "*) fail "edge-aws should not carry Azure mana_ib blacklist" ;; esac
             echo ok > $out
           '';
         # The browser view's port (DECISIONS I-1216). 6081 carries the

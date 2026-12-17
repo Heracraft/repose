@@ -132,6 +132,51 @@ func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
 	})
 }
 
+// RewrapKey is POST /internal/connector-proxy/keys/rewrap: atomic
+// compare-and-swap updating (wrapped_seed, kv_key_version) on an existing
+// non-retired connector_proxy_keys row where id = $1 and kv_key_version = $2.
+// Never alters box_public or chain_mac, preserving CONNECTOR_PROXY_ROOT_KEY.
+func (s *Service) RewrapKey(ctx context.Context, req cpc.RewrapKeyRequest) error {
+	id, err := uuid.Parse(req.ID)
+	if err != nil || len(req.WrappedSeed) == 0 || req.KVKeyVersion == "" {
+		return refuse(http.StatusBadRequest, "invalid", "A key rewrap needs an id, wrapped_seed, and kv_key_version.")
+	}
+	return db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		var curVer string
+		var retiredAt *time.Time
+		var wrappedSeed []byte
+		err := tx.QueryRow(ctx, `select kv_key_version, retired_at, wrapped_seed
+			from connector_proxy_keys where id = $1 for update`, id).Scan(&curVer, &retiredAt, &wrappedSeed)
+		if db.IsNoRows(err) {
+			return refuse(http.StatusNotFound, "not_found", "Key row not found.")
+		}
+		if err != nil {
+			return err
+		}
+		if retiredAt != nil || len(wrappedSeed) == 0 {
+			return refuse(http.StatusConflict, "conflict", "That key row is retired and holds no seed.")
+		}
+		if curVer != req.ExpectedKVKeyVersion {
+			return refuse(http.StatusConflict, "conflict", "That key row's wrapping key version changed.")
+		}
+		tag, err := tx.Exec(ctx, `update connector_proxy_keys
+			set wrapped_seed = $2, kv_key_version = $3
+			where id = $1 and kv_key_version = $4 and retired_at is null`,
+			id, req.WrappedSeed, req.KVKeyVersion, req.ExpectedKVKeyVersion)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return refuse(http.StatusConflict, "conflict", "That key row changed concurrently.")
+		}
+		_, err = store.Audit(ctx, tx, "connector-proxy", "connector_proxy_key_rewrap", id.String(), map[string]any{
+			"from_version": req.ExpectedKVKeyVersion,
+			"to_version":   req.KVKeyVersion,
+		})
+		return err
+	})
+}
+
 // Events is POST /internal/connector-proxy/events: one event or a batch.
 func (s *Service) Events(ctx context.Context, req cpc.EventsRequest) error {
 	evs := req.Events

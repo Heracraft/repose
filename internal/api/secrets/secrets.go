@@ -649,65 +649,129 @@ func (s *Store) ResealLoop(ctx context.Context, log *slog.Logger, opt ResealOpti
 	}
 }
 
-// Rewrap re-wraps every row's DEK, a project's and an account's, under the Key Vault key's current
-// version without touching ciphertext, and returns how many rows changed.
+// rewrapTable describes one Postgres table that carries SealValue/Put-wrapped
+// DEKs and their wrapping key version. Every table name and column name is a
+// compile-time constant, never derived from input.
+type rewrapTable struct {
+	name       string
+	pkCol      string
+	wrappedCol string
+	verCol     string
+}
+
+var rewrapTables = []rewrapTable{
+	{name: "secrets", pkCol: "id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
+	{name: "account_secrets", pkCol: "id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
+	{name: "webhook_routes", pkCol: "id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
+	{name: "slack_installs", pkCol: "user_id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
+	{name: "connector_children", pkCol: "id", wrappedCol: "dek_wrapped", verCol: "kv_key_version"},
+	{name: "connectors", pkCol: "id", wrappedCol: "github_dek_wrapped", verCol: "github_kv_key_version"},
+}
+
+// TableRewrapCount reports how many non-null DEK rows in a table still carry a
+// wrapping key version distinct from the primary backend's CurrentVersion.
+type TableRewrapCount struct {
+	Table     string
+	Remaining int64
+}
+
+// RewrapStatus returns the current wrapping key version and the count of
+// remaining non-primary DEK rows in each of the 6 envelope-encrypted tables.
+func (s *Store) RewrapStatus(ctx context.Context) (string, []TableRewrapCount, error) {
+	current, err := s.kv.CurrentVersion(ctx)
+	if err != nil {
+		return "", nil, kvErr(err)
+	}
+	counts := make([]TableRewrapCount, 0, len(rewrapTables))
+	for _, tbl := range rewrapTables {
+		q := "select count(*) from " + tbl.name + " where " + tbl.wrappedCol + " is not null and " + tbl.verCol + " is distinct from $1"
+		var rem int64
+		if err := s.pool.QueryRow(ctx, q, current).Scan(&rem); err != nil {
+			return current, nil, fmt.Errorf("secrets rewrap status %s: %w", tbl.name, err)
+		}
+		counts = append(counts, TableRewrapCount{Table: tbl.name, Remaining: rem})
+	}
+	return current, counts, nil
+}
+
+// Rewrap re-wraps every non-null wrapped DEK across all 6 envelope-encrypted
+// tables (secrets, account_secrets, webhook_routes, slack_installs,
+// connector_children, connectors) under the primary wrapping key without
+// touching ciphertext, storing the exact version returned by Wrap.
 func (s *Store) Rewrap(ctx context.Context) (int, error) {
 	current, err := s.kv.CurrentVersion(ctx)
 	if err != nil {
 		return 0, kvErr(err)
 	}
-	// Both tables hold wrapped keys: a project's rows and the account's
-	// (I-697). The table name comes from this list, never from input.
-	rows, err := s.pool.Query(ctx, "select 'secrets', id, dek_wrapped, kv_key_version from secrets where kv_key_version <> $1 union all select 'account_secrets', id, dek_wrapped, kv_key_version from account_secrets where kv_key_version <> $1", current)
-	if err != nil {
-		return 0, err
-	}
 	type row struct {
-		table   string
-		id      uuid.UUID
+		tbl     rewrapTable
+		pk      uuid.UUID
+		wrapped []byte
+		version *string // nullable on connector_children and connectors
+	}
+	var rs []row
+	for _, tbl := range rewrapTables {
+		q := "select " + tbl.pkCol + ", " + tbl.wrappedCol + ", " + tbl.verCol +
+			" from " + tbl.name +
+			" where " + tbl.wrappedCol + " is not null and " + tbl.verCol + " is distinct from $1"
+		rows, err := s.pool.Query(ctx, q, current)
+		if err != nil {
+			return 0, fmt.Errorf("secrets rewrap query %s: %w", tbl.name, err)
+		}
+		for rows.Next() {
+			var r row
+			r.tbl = tbl
+			if err := rows.Scan(&r.pk, &r.wrapped, &r.version); err != nil {
+				rows.Close()
+				return 0, fmt.Errorf("secrets rewrap scan %s: %w", tbl.name, err)
+			}
+			rs = append(rs, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, fmt.Errorf("secrets rewrap rows %s: %w", tbl.name, err)
+		}
+	}
+
+	type rewrappedDEK struct {
 		wrapped []byte
 		version string
 	}
-	var rs []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.table, &r.id, &r.wrapped, &r.version); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		rs = append(rs, r)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
 	n := 0
-	rewrapped := map[string][]byte{}
+	rewrapped := map[string]rewrappedDEK{}
 	for _, r := range rs {
-		k := cacheKey(r.wrapped, r.version)
-		nw, ok := rewrapped[k]
+		verStr := ""
+		if r.version != nil {
+			verStr = *r.version
+		}
+		k := cacheKey(r.wrapped, verStr)
+		rw, ok := rewrapped[k]
 		if !ok {
-			dek, err := s.unwrap(ctx, r.wrapped, r.version)
+			dek, err := s.unwrap(ctx, r.wrapped, verStr)
 			if err != nil {
 				return n, err
 			}
-			nw, _, err = s.kv.Wrap(ctx, dek)
+			nw, wrapVer, err := s.kv.Wrap(ctx, dek)
 			if err != nil {
 				return n, kvErr(err)
 			}
-			rewrapped[k] = nw
+			if wrapVer == "" {
+				return n, kvErr(errors.New("wrap returned empty key version"))
+			}
+			rw = rewrappedDEK{wrapped: nw, version: wrapVer}
+			rewrapped[k] = rw
 			s.mu.Lock()
-			s.cache[cacheKey(nw, current)] = cachedDEK{dek: dek, expires: time.Now().Add(s.ttl)}
+			s.cache[cacheKey(nw, wrapVer)] = cachedDEK{dek: dek, expires: time.Now().Add(s.ttl)}
 			s.mu.Unlock()
 		}
-		q := "update secrets set dek_wrapped = $1, kv_key_version = $2 where id = $3 and kv_key_version = $4"
-		if r.table == "account_secrets" {
-			q = "update account_secrets set dek_wrapped = $1, kv_key_version = $2 where id = $3 and kv_key_version = $4"
+		q := "update " + r.tbl.name +
+			" set " + r.tbl.wrappedCol + " = $1, " + r.tbl.verCol + " = $2" +
+			" where " + r.tbl.pkCol + " = $3 and " + r.tbl.verCol + " is not distinct from $4"
+		tag, err := s.pool.Exec(ctx, q, rw.wrapped, rw.version, r.pk, r.version)
+		if err != nil {
+			return n, fmt.Errorf("secrets rewrap update %s: %w", r.tbl.name, err)
 		}
-		if _, err := s.pool.Exec(ctx, q, nw, current, r.id, r.version); err != nil {
-			return n, err
-		}
-		n++
+		n += int(tag.RowsAffected())
 	}
 	return n, nil
 }

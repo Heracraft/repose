@@ -160,14 +160,16 @@ func (i *Issuer) Handler() http.Handler {
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, i.Discovery())
 	})
-	mux.HandleFunc("GET /jwks.json", func(w http.ResponseWriter, r *http.Request) {
+	jwksHandler := func(w http.ResponseWriter, r *http.Request) {
 		keys, err := i.Signer.Keys(r.Context())
 		if err != nil {
 			http.Error(w, `{"error":"unavailable","message":"The key service did not answer."}`, http.StatusServiceUnavailable)
 			return
 		}
 		writeJSON(w, map[string]any{"keys": keys})
-	})
+	}
+	mux.HandleFunc("GET /jwks.json", jwksHandler)
+	mux.HandleFunc("GET /.well-known/jwks.json", jwksHandler)
 	return mux
 }
 

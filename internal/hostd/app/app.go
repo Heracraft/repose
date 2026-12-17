@@ -67,18 +67,27 @@ type Options struct {
 	// the Session): on macOS through hostd's WireGuard netstack
 	// (unet.Edge.DialContext, DECISIONS I-1670). Nil on Linux, where
 	// wg0 is the kernel's.
-	APIDial       func(ctx context.Context, addr string) (net.Conn, error)
-	TokenPath     string
-	MetricsAddr   string
-	ControlSock   string
-	GuestdUnix    bool
-	SnapshotDir   string
+	APIDial     func(ctx context.Context, addr string) (net.Conn, error)
+	TokenPath   string
+	MetricsAddr string
+	ControlSock string
+	GuestdUnix  bool
+	SnapshotDir string
+	// BlobAPI selects PresignSnapshot-backed snapshot uploads and downloads
+	// over the host's mTLS gRPC connection (DECISIONS I-2592); wired by WS-B.
+	BlobAPI       bool
 	BlobURL       string
 	BlobContainer string
 	BlobIdentity  string
-	StoreExport   string
-	VirtiofsUser  string
-	GuestUser     string
+	// Provider, Region, and SKU override local DMI/SMBIOS and IMDSv2 host
+	// fact detection (--provider/--region/--sku, HOSTD_PROVIDER/REGION/SKU;
+	// DECISIONS I-2592); consumed by WS-D.
+	Provider     string
+	Region       string
+	SKU          string
+	StoreExport  string
+	VirtiofsUser string
+	GuestUser    string
 	// ClaudeLoginShare off starts no login share at guest start (I-278).
 	ClaudeLoginShare bool
 	VG               string
@@ -163,6 +172,29 @@ type Options struct {
 	// under Apple's Virtualization framework, the Mac appliance, where a
 	// powered-off guest leaves CPUs busy in macOS (DECISIONS I-1578).
 	CPUReset string
+}
+
+// Wave 0 extension hooks so WS-B, WS-D, and WS-E wire their implementations
+// from dedicated files without colliding on app.go (DECISIONS I-2592).
+var (
+	// newAPIBlob builds the PresignSnapshot-backed snapshot.Blob when
+	// Options.BlobAPI is true (WS-B, internal/hostd/app/blob.go).
+	newAPIBlob func(d *Daemon) (snapshot.Blob, error)
+	// collectHostInfo gathers HostInfo for Register and Rotate (WS-D).
+	collectHostInfo = func(ctx context.Context, _ Options, r shell.Runner, l lvm.LVM) *hostdv1.HostInfo {
+		return hostinfo.Collect(ctx, r, l)
+	}
+	// enrichHello populates additive provider/region/sku/cpu_model fields on
+	// Hello before it goes on the wire (WS-D).
+	enrichHello func(h *hostdv1.Hello, o Options)
+	// updateStateDirFunc resolves repose-hostd-update's state directory (WS-E).
+	updateStateDirFunc = defaultUpdateStateDir
+)
+
+// CollectHostInfo returns the HostInfo reported on Register, Rotate, and
+// `hostd info` (DECISIONS I-2592).
+func CollectHostInfo(ctx context.Context, o Options, r shell.Runner, l lvm.LVM) *hostdv1.HostInfo {
+	return collectHostInfo(ctx, o, r, l)
 }
 
 // nixLookPath finds nix; a var so a test runs without one.
@@ -259,7 +291,7 @@ func EnsureIdentity(ctx context.Context, o Options, log *slog.Logger, r shell.Ru
 	}
 	cfg := register.Config{Dir: o.StateDir, TokenPath: o.TokenPath, APIAddr: o.APIAddr, ServerName: o.APIServerName, Roots: roots, Dial: o.APIDial}
 	for n := 0; ; n++ {
-		cfg.Info = hostinfo.Collect(ctx, r, l)
+		cfg.Info = collectHostInfo(ctx, o, r, l)
 		try, wait := registerBackoff(n)
 		tctx, cancel := context.WithTimeout(ctx, try)
 		id, err := register.Register(tctx, cfg)
@@ -323,9 +355,18 @@ type rotatingDialer struct {
 }
 
 // lateHost lets the stream be built before the Manager.
-type lateHost struct{ m *guest.Manager }
+type lateHost struct {
+	m *guest.Manager
+	o Options
+}
 
-func (l *lateHost) Hello() *hello         { return l.m.Hello() }
+func (l *lateHost) Hello() *hello {
+	h := l.m.Hello()
+	if enrichHello != nil {
+		enrichHello(h, l.o)
+	}
+	return h
+}
 func (l *lateHost) Heartbeat() *heartbeat { return l.m.Heartbeat() }
 func (l *lateHost) Dispatch(c *command)   { l.m.Dispatch(c) }
 
@@ -392,7 +433,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	total, _, _ := hostinfo.MemInfo() // an unreadable meminfo means no memory accounting; Defaults() copes with zero
 	d := &Daemon{o: o, log: log, st: st, metrics: m, id: id, start: time.Now()}
 	d.dialer = &rotatingDialer{inner: stream.GRPCDialer{Addr: o.APIAddr, TLS: id.TLSConfig(roots, o.APIServerName), NetDial: o.APIDial}}
-	lh := &lateHost{}
+	lh := &lateHost{o: o}
 	scfg := stream.Config{}
 	if o.APIDial != nil {
 		// A Mac dials through its own WireGuard, which the edge peers
@@ -406,13 +447,21 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	switch {
 	case o.SnapshotDir != "":
 		blob = &snapshot.FileBlob{Dir: o.SnapshotDir}
+	case o.BlobAPI:
+		if newAPIBlob == nil {
+			return errors.New("hostd: --blob-api is not available in this build")
+		}
+		blob, err = newAPIBlob(d)
+		if err != nil {
+			return err
+		}
 	case o.BlobURL != "":
 		blob, err = snapshot.NewAzureBlob(o.BlobURL, o.BlobContainer, o.BlobIdentity)
 		if err != nil {
 			return err
 		}
 	default:
-		return errors.New("hostd: set --snapshot-dir or --blob-url")
+		return errors.New("hostd: set --snapshot-dir, --blob-url, or --blob-api")
 	}
 	// The session's deadlines are the host's: a slower host gives the two
 	// boot phases longer, and guestd only backstops them (DECISIONS
@@ -481,7 +530,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if plat.park != nil {
 		fcfg, fdeps = plat.park(o, log)
 	} else {
-		fcfg, fdeps = parkSetup(o, r, l, log)
+		fcfg, fdeps = d.parkSetup(o, r, l, log)
 	}
 	cfg.Park = fcfg
 	if os.Getenv("REPOSE_HOSTD_TESTING") == "1" {
@@ -648,7 +697,7 @@ func (d *Daemon) rotationLoop(ctx context.Context, roots *x509.CertPool) {
 		if !cur.ShouldRotate(time.Now()) {
 			continue
 		}
-		cfg := register.Config{Dir: d.o.StateDir, APIAddr: d.o.APIAddr, ServerName: d.o.APIServerName, Roots: roots, Info: hostinfo.Collect(ctx, shell.Exec{}, nil), Dial: d.o.APIDial}
+		cfg := register.Config{Dir: d.o.StateDir, APIAddr: d.o.APIAddr, ServerName: d.o.APIServerName, Roots: roots, Info: collectHostInfo(ctx, d.o, shell.Exec{}, nil), Dial: d.o.APIDial}
 		next, err := register.Rotate(ctx, cfg, cur)
 		if err != nil {
 			d.log.Warn("certificate rotation failed", "event", "rotate", "err", err.Error())
@@ -658,10 +707,10 @@ func (d *Daemon) rotationLoop(ctx context.Context, roots *x509.CertPool) {
 		d.id = next
 		d.idMu.Unlock()
 		// host.json's rendered fields (the Host CA sshd trusts, the Loki
-		// Fluent Bit ships to) only reach /run/repose when the renderer runs
-		// again; a rotate is the one time they change without a boot
-		// (I-95, I-139).
-		if runtime.GOOS == "linux" && (next.Host.HostCAPub != cur.Host.HostCAPub || next.Host.LokiURL != cur.Host.LokiURL) {
+		// Fluent Bit ships to, and edge WireGuard endpoint/pubkey from Rotate)
+		// only reach /run/repose when the renderer runs again; a rotate is
+		// the one time they change without a boot (I-95, I-139, I-2592).
+		if runtime.GOOS == "linux" && (next.Host.HostCAPub != cur.Host.HostCAPub || next.Host.LokiURL != cur.Host.LokiURL || next.Host.WG.EdgeEndpoint != cur.Host.WG.EdgeEndpoint || next.Host.WG.EdgePubkey != cur.Host.WG.EdgePubkey) {
 			if _, rerr := (shell.Exec{}).Run(ctx, "systemctl", "--no-block", "restart", HostNetUnit); rerr != nil {
 				d.log.Warn("restart of the host network renderer failed", "event", "rotate", "unit", HostNetUnit, "err", rerr.Error())
 			}
@@ -960,9 +1009,13 @@ func ownedVCPUs(flag uint, host uint32, nested bool) uint32 {
 	return host
 }
 
-// updateStateDir is where repose-hostd-update keeps its state on an owned
-// host, "" on a host repose runs (DECISIONS I-2063).
+// updateStateDir is where repose-hostd-update keeps its state (DECISIONS
+// I-2063, I-2592).
 func updateStateDir(o Options) string {
+	return updateStateDirFunc(o)
+}
+
+func defaultUpdateStateDir(o Options) string {
 	if !o.OwnedHost {
 		return ""
 	}

@@ -24,6 +24,67 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type PresignSnapshotRequest_Op int32
+
+const (
+	PresignSnapshotRequest_OP_UNSPECIFIED     PresignSnapshotRequest_Op = 0
+	PresignSnapshotRequest_OP_UPLOAD_INIT     PresignSnapshotRequest_Op = 1
+	PresignSnapshotRequest_OP_UPLOAD_PARTS    PresignSnapshotRequest_Op = 2
+	PresignSnapshotRequest_OP_UPLOAD_COMPLETE PresignSnapshotRequest_Op = 3
+	PresignSnapshotRequest_OP_UPLOAD_ABORT    PresignSnapshotRequest_Op = 4
+	PresignSnapshotRequest_OP_STAT            PresignSnapshotRequest_Op = 5
+	PresignSnapshotRequest_OP_DOWNLOAD        PresignSnapshotRequest_Op = 6
+)
+
+// Enum value maps for PresignSnapshotRequest_Op.
+var (
+	PresignSnapshotRequest_Op_name = map[int32]string{
+		0: "OP_UNSPECIFIED",
+		1: "OP_UPLOAD_INIT",
+		2: "OP_UPLOAD_PARTS",
+		3: "OP_UPLOAD_COMPLETE",
+		4: "OP_UPLOAD_ABORT",
+		5: "OP_STAT",
+		6: "OP_DOWNLOAD",
+	}
+	PresignSnapshotRequest_Op_value = map[string]int32{
+		"OP_UNSPECIFIED":     0,
+		"OP_UPLOAD_INIT":     1,
+		"OP_UPLOAD_PARTS":    2,
+		"OP_UPLOAD_COMPLETE": 3,
+		"OP_UPLOAD_ABORT":    4,
+		"OP_STAT":            5,
+		"OP_DOWNLOAD":        6,
+	}
+)
+
+func (x PresignSnapshotRequest_Op) Enum() *PresignSnapshotRequest_Op {
+	p := new(PresignSnapshotRequest_Op)
+	*p = x
+	return p
+}
+
+func (x PresignSnapshotRequest_Op) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PresignSnapshotRequest_Op) Descriptor() protoreflect.EnumDescriptor {
+	return file_repose_hostd_v1_hostd_proto_enumTypes[0].Descriptor()
+}
+
+func (PresignSnapshotRequest_Op) Type() protoreflect.EnumType {
+	return &file_repose_hostd_v1_hostd_proto_enumTypes[0]
+}
+
+func (x PresignSnapshotRequest_Op) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PresignSnapshotRequest_Op.Descriptor instead.
+func (PresignSnapshotRequest_Op) EnumDescriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{91, 0}
+}
+
 type HostInfo struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Hostname    string                 `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
@@ -52,7 +113,18 @@ type HostInfo struct {
 	// so the api records an own host that is a Mac as provider "mac"
 	// whatever the caller said at POST /hosts (DECISIONS I-1746). Empty
 	// from an older hostd, which keeps the row's provider.
-	Os            string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
+	Os string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
+	// Host provider ("aws", "azure", "gcp", "hetzner", "mac", "metal") from
+	// explicit --provider or local DMI/SMBIOS inspection (DECISIONS I-2592).
+	// Empty from an older hostd keeps the row's provider.
+	Provider string `protobuf:"bytes,11,opt,name=provider,proto3" json:"provider,omitempty"`
+	// Host region (e.g. "us-east-1") from explicit --region or optional AWS
+	// IMDSv2 lookup (DECISIONS I-2592). Empty keeps the row's region.
+	Region string `protobuf:"bytes,12,opt,name=region,proto3" json:"region,omitempty"`
+	// Host CPU model string (first "model name" from /proc/cpuinfo or macOS
+	// machdep.cpu.brand_string, truncated to 96 chars; DECISIONS I-2592).
+	// Empty from an older hostd keeps the row's cpu_model.
+	CpuModel      string `protobuf:"bytes,13,opt,name=cpu_model,json=cpuModel,proto3" json:"cpu_model,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -153,6 +225,27 @@ func (x *HostInfo) GetArch() string {
 func (x *HostInfo) GetOs() string {
 	if x != nil {
 		return x.Os
+	}
+	return ""
+}
+
+func (x *HostInfo) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *HostInfo) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *HostInfo) GetCpuModel() string {
+	if x != nil {
+		return x.CpuModel
 	}
 	return ""
 }
@@ -278,13 +371,17 @@ func (x *RegisterRequest) GetInfo() *HostInfo {
 }
 
 type RegisterResponse struct {
-	state        protoimpl.MessageState `protogen:"open.v1"`
-	HostId       string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	ClientCert   []byte                 `protobuf:"bytes,2,opt,name=client_cert,json=clientCert,proto3" json:"client_cert,omitempty"`
-	ClientKey    []byte                 `protobuf:"bytes,3,opt,name=client_key,json=clientKey,proto3" json:"client_key,omitempty"`
-	GuestCidr    string                 `protobuf:"bytes,4,opt,name=guest_cidr,json=guestCidr,proto3" json:"guest_cidr,omitempty"`
-	Edge         *WireguardPeer         `protobuf:"bytes,5,opt,name=edge,proto3" json:"edge,omitempty"`
-	WgPrivateKey string                 `protobuf:"bytes,6,opt,name=wg_private_key,json=wgPrivateKey,proto3" json:"wg_private_key,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	HostId     string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	ClientCert []byte                 `protobuf:"bytes,2,opt,name=client_cert,json=clientCert,proto3" json:"client_cert,omitempty"`
+	ClientKey  []byte                 `protobuf:"bytes,3,opt,name=client_key,json=clientKey,proto3" json:"client_key,omitempty"`
+	GuestCidr  string                 `protobuf:"bytes,4,opt,name=guest_cidr,json=guestCidr,proto3" json:"guest_cidr,omitempty"`
+	// Edge WireGuard peer configuration. Register carries wg_private_key with
+	// edge; Rotate also carries edge when edge_wg_endpoint and edge_wg_pubkey
+	// settings are set (leaving wg_private_key empty so hosts keep their
+	// existing key) so hosts pick up edge endpoint/key updates (DECISIONS I-2592).
+	Edge         *WireguardPeer `protobuf:"bytes,5,opt,name=edge,proto3" json:"edge,omitempty"`
+	WgPrivateKey string         `protobuf:"bytes,6,opt,name=wg_private_key,json=wgPrivateKey,proto3" json:"wg_private_key,omitempty"`
 	// Where this host's Fluent Bit ships journald and guest console logs,
 	// as scheme://host[:port]. host.json has carried a `loki_url` field
 	// since workstream 01 and nothing ever filled it, so every host
@@ -860,17 +957,24 @@ type Hello struct {
 	MemBytes uint64 `protobuf:"varint,12,opt,name=mem_bytes,json=memBytes,proto3" json:"mem_bytes,omitempty"`
 	Vcpus    uint32 `protobuf:"varint,13,opt,name=vcpus,proto3" json:"vcpus,omitempty"`
 	Cores    uint32 `protobuf:"varint,14,opt,name=cores,proto3" json:"cores,omitempty"`
-	// This hostd's version, the last install repose-hostd-update made on an
-	// owned host, and the owner's update hold this host keeps (DECISIONS
-	// I-2065, I-2066), so the api lists hosts by version, counts rollbacks
-	// and sends a hold the host lost again. Empty, unset and 0 from a hostd
-	// older than I-2065, and on a host repose runs (its hostd is deployed,
-	// not updated, so it has no update report).
+	// This hostd's version, the last install repose-hostd-update made, and
+	// the update hold this host keeps (DECISIONS I-2065, I-2066, I-2592), so
+	// the api lists hosts by version, counts rollbacks and sends a hold the
+	// host lost again. Empty, unset and 0 from a hostd older than I-2065, and
+	// on a NixOS fleet host without UpdateStateDir.
 	HostdVersion    string        `protobuf:"bytes,15,opt,name=hostd_version,json=hostdVersion,proto3" json:"hostd_version,omitempty"`
 	LastUpdate      *UpdateReport `protobuf:"bytes,16,opt,name=last_update,json=lastUpdate,proto3" json:"last_update,omitempty"`
 	UpdateHoldUntil int64         `protobuf:"varint,17,opt,name=update_hold_until,json=updateHoldUntil,proto3" json:"update_hold_until,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// HostInfo's provider, region, sku and cpu_model at this hostd's start so
+	// already-registered hosts populate hosts.{provider,region,sku,cpu_model}
+	// on reconnect without re-registering (DECISIONS I-2592). Empty from an
+	// older hostd keeps the recorded values.
+	Provider      string `protobuf:"bytes,18,opt,name=provider,proto3" json:"provider,omitempty"`
+	Region        string `protobuf:"bytes,19,opt,name=region,proto3" json:"region,omitempty"`
+	Sku           string `protobuf:"bytes,20,opt,name=sku,proto3" json:"sku,omitempty"`
+	CpuModel      string `protobuf:"bytes,21,opt,name=cpu_model,json=cpuModel,proto3" json:"cpu_model,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1020,6 +1124,34 @@ func (x *Hello) GetUpdateHoldUntil() int64 {
 		return x.UpdateHoldUntil
 	}
 	return 0
+}
+
+func (x *Hello) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *Hello) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *Hello) GetSku() string {
+	if x != nil {
+		return x.Sku
+	}
+	return ""
+}
+
+func (x *Hello) GetCpuModel() string {
+	if x != nil {
+		return x.CpuModel
+	}
+	return ""
 }
 
 // UpdateReport is repose-hostd-update's last-result.json (DECISIONS
@@ -4914,9 +5046,10 @@ func (x *RestartHost) GetForce() bool {
 	return false
 }
 
-// SetUpdateHold keeps a new hostd off an owned host until until_unix
-// (DECISIONS I-2066); 0 clears it. hostd writes it where repose-hostd-update
-// reads it. A host repose runs answers invalid_argument.
+// SetUpdateHold keeps a new hostd off a host using repose-hostd-update until
+// until_unix (DECISIONS I-2066, I-2592); 0 clears it. hostd writes it where
+// repose-hostd-update reads it. A host without UpdateStateDir (such as a
+// NixOS fleet host) answers invalid_argument.
 type SetUpdateHold struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	UntilUnix     int64                  `protobuf:"varint,1,opt,name=until_unix,json=untilUnix,proto3" json:"until_unix,omitempty"`
@@ -8427,11 +8560,546 @@ func (*Event_TriggerRun) isEvent_Ev() {}
 
 func (*Event_ConnectorAuthFailed) isEvent_Ev() {}
 
+// GetParkPublicKeyRequest fetches the RSA public key used by fleet hosts to
+// wrap guest park and freeze memory image keys offline (DECISIONS I-2592).
+type GetParkPublicKeyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetParkPublicKeyRequest) Reset() {
+	*x = GetParkPublicKeyRequest{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetParkPublicKeyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetParkPublicKeyRequest) ProtoMessage() {}
+
+func (x *GetParkPublicKeyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[87]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetParkPublicKeyRequest.ProtoReflect.Descriptor instead.
+func (*GetParkPublicKeyRequest) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{87}
+}
+
+// GetParkPublicKeyResponse returns the PKIX SPKI DER-encoded RSA public key
+// and its canonical backend-prefixed key version.
+type GetParkPublicKeyResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// PKIX SubjectPublicKeyInfo DER-encoded RSA public key.
+	PublicKeyDer []byte `protobuf:"bytes,1,opt,name=public_key_der,json=publicKeyDer,proto3" json:"public_key_der,omitempty"`
+	// Backend-prefixed canonical key version, e.g. "aws-kms:<key-uuid>" or "file:<id>".
+	KeyId         string `protobuf:"bytes,2,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetParkPublicKeyResponse) Reset() {
+	*x = GetParkPublicKeyResponse{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetParkPublicKeyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetParkPublicKeyResponse) ProtoMessage() {}
+
+func (x *GetParkPublicKeyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[88]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetParkPublicKeyResponse.ProtoReflect.Descriptor instead.
+func (*GetParkPublicKeyResponse) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{88}
+}
+
+func (x *GetParkPublicKeyResponse) GetPublicKeyDer() []byte {
+	if x != nil {
+		return x.PublicKeyDer
+	}
+	return nil
+}
+
+func (x *GetParkPublicKeyResponse) GetKeyId() string {
+	if x != nil {
+		return x.KeyId
+	}
+	return ""
+}
+
+// UnwrapParkKeyRequest asks api-grpc to unwrap a host-bound 80-byte park or
+// freeze image key envelope (host_uuid || image_key) over mTLS (DECISIONS I-2592).
+type UnwrapParkKeyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	WrappedKey    []byte                 `protobuf:"bytes,1,opt,name=wrapped_key,json=wrappedKey,proto3" json:"wrapped_key,omitempty"`
+	KeyId         string                 `protobuf:"bytes,2,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
+	GuestId       string                 `protobuf:"bytes,3,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"` // for audit_log only
+	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`                  // "unpark" | "thaw"
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnwrapParkKeyRequest) Reset() {
+	*x = UnwrapParkKeyRequest{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnwrapParkKeyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnwrapParkKeyRequest) ProtoMessage() {}
+
+func (x *UnwrapParkKeyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[89]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnwrapParkKeyRequest.ProtoReflect.Descriptor instead.
+func (*UnwrapParkKeyRequest) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{89}
+}
+
+func (x *UnwrapParkKeyRequest) GetWrappedKey() []byte {
+	if x != nil {
+		return x.WrappedKey
+	}
+	return nil
+}
+
+func (x *UnwrapParkKeyRequest) GetKeyId() string {
+	if x != nil {
+		return x.KeyId
+	}
+	return ""
+}
+
+func (x *UnwrapParkKeyRequest) GetGuestId() string {
+	if x != nil {
+		return x.GuestId
+	}
+	return ""
+}
+
+func (x *UnwrapParkKeyRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+// UnwrapParkKeyResponse returns the 64-byte aes-xts-plain64 image key.
+type UnwrapParkKeyResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 64-byte aes-xts-plain64 image key.
+	Key           []byte `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UnwrapParkKeyResponse) Reset() {
+	*x = UnwrapParkKeyResponse{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UnwrapParkKeyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UnwrapParkKeyResponse) ProtoMessage() {}
+
+func (x *UnwrapParkKeyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[90]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UnwrapParkKeyResponse.ProtoReflect.Descriptor instead.
+func (*UnwrapParkKeyResponse) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{90}
+}
+
+func (x *UnwrapParkKeyResponse) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+// PresignSnapshotRequest is the 6-op unary RPC allowing fleet hosts to upload,
+// stat, and download guest snapshots via short-lived presigned URLs without
+// holding cloud storage credentials (DECISIONS I-2592).
+type PresignSnapshotRequest struct {
+	state    protoimpl.MessageState    `protogen:"open.v1"`
+	Op       PresignSnapshotRequest_Op `protobuf:"varint,1,opt,name=op,proto3,enum=repose.hostd.v1.PresignSnapshotRequest_Op" json:"op,omitempty"`
+	BlobPath string                    `protobuf:"bytes,2,opt,name=blob_path,json=blobPath,proto3" json:"blob_path,omitempty"`
+	// OP_UPLOAD_INIT:
+	Metadata map[string]string `protobuf:"bytes,3,rep,name=metadata,proto3" json:"metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// OP_UPLOAD_PARTS / COMPLETE / ABORT:
+	UploadId  string           `protobuf:"bytes,4,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	StartPart int32            `protobuf:"varint,5,opt,name=start_part,json=startPart,proto3" json:"start_part,omitempty"` // 1-based
+	PartCount int32            `protobuf:"varint,6,opt,name=part_count,json=partCount,proto3" json:"part_count,omitempty"` // capped at 64 per RPC
+	Parts     []*CompletedPart `protobuf:"bytes,7,rep,name=parts,proto3" json:"parts,omitempty"`
+	// OP_DOWNLOAD:
+	Backend       string `protobuf:"bytes,8,opt,name=backend,proto3" json:"backend,omitempty"` // "" (auto: s3 then azure fallback) | "s3" | "azure"
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresignSnapshotRequest) Reset() {
+	*x = PresignSnapshotRequest{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresignSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresignSnapshotRequest) ProtoMessage() {}
+
+func (x *PresignSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[91]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresignSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*PresignSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{91}
+}
+
+func (x *PresignSnapshotRequest) GetOp() PresignSnapshotRequest_Op {
+	if x != nil {
+		return x.Op
+	}
+	return PresignSnapshotRequest_OP_UNSPECIFIED
+}
+
+func (x *PresignSnapshotRequest) GetBlobPath() string {
+	if x != nil {
+		return x.BlobPath
+	}
+	return ""
+}
+
+func (x *PresignSnapshotRequest) GetMetadata() map[string]string {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+func (x *PresignSnapshotRequest) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *PresignSnapshotRequest) GetStartPart() int32 {
+	if x != nil {
+		return x.StartPart
+	}
+	return 0
+}
+
+func (x *PresignSnapshotRequest) GetPartCount() int32 {
+	if x != nil {
+		return x.PartCount
+	}
+	return 0
+}
+
+func (x *PresignSnapshotRequest) GetParts() []*CompletedPart {
+	if x != nil {
+		return x.Parts
+	}
+	return nil
+}
+
+func (x *PresignSnapshotRequest) GetBackend() string {
+	if x != nil {
+		return x.Backend
+	}
+	return ""
+}
+
+// CompletedPart identifies one uploaded multipart segment for OP_UPLOAD_COMPLETE.
+type CompletedPart struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PartNumber    int32                  `protobuf:"varint,1,opt,name=part_number,json=partNumber,proto3" json:"part_number,omitempty"`
+	Etag          string                 `protobuf:"bytes,2,opt,name=etag,proto3" json:"etag,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletedPart) Reset() {
+	*x = CompletedPart{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletedPart) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletedPart) ProtoMessage() {}
+
+func (x *CompletedPart) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[92]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletedPart.ProtoReflect.Descriptor instead.
+func (*CompletedPart) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{92}
+}
+
+func (x *CompletedPart) GetPartNumber() int32 {
+	if x != nil {
+		return x.PartNumber
+	}
+	return 0
+}
+
+func (x *CompletedPart) GetEtag() string {
+	if x != nil {
+		return x.Etag
+	}
+	return ""
+}
+
+// PresignPartURL holds a presigned PUT URL for one multipart part number.
+type PresignPartURL struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PartNumber    int32                  `protobuf:"varint,1,opt,name=part_number,json=partNumber,proto3" json:"part_number,omitempty"`
+	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresignPartURL) Reset() {
+	*x = PresignPartURL{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresignPartURL) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresignPartURL) ProtoMessage() {}
+
+func (x *PresignPartURL) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[93]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresignPartURL.ProtoReflect.Descriptor instead.
+func (*PresignPartURL) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{93}
+}
+
+func (x *PresignPartURL) GetPartNumber() int32 {
+	if x != nil {
+		return x.PartNumber
+	}
+	return 0
+}
+
+func (x *PresignPartURL) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+// PresignSnapshotResponse returns presigned URLs, multipart parameters, or
+// object stat metadata for PresignSnapshot.
+type PresignSnapshotResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// OP_UPLOAD_INIT / OP_UPLOAD_PARTS:
+	UploadId      string            `protobuf:"bytes,1,opt,name=upload_id,json=uploadId,proto3" json:"upload_id,omitempty"`
+	PartSizeBytes int64             `protobuf:"varint,2,opt,name=part_size_bytes,json=partSizeBytes,proto3" json:"part_size_bytes,omitempty"` // default 16 MiB
+	PartUrls      []*PresignPartURL `protobuf:"bytes,3,rep,name=part_urls,json=partUrls,proto3" json:"part_urls,omitempty"`
+	ExpiresUnix   int64             `protobuf:"varint,4,opt,name=expires_unix,json=expiresUnix,proto3" json:"expires_unix,omitempty"`
+	// OP_STAT:
+	Exists    bool   `protobuf:"varint,5,opt,name=exists,proto3" json:"exists,omitempty"`
+	SizeBytes int64  `protobuf:"varint,6,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
+	Version   string `protobuf:"bytes,7,opt,name=version,proto3" json:"version,omitempty"` // ETag
+	Backend   string `protobuf:"bytes,8,opt,name=backend,proto3" json:"backend,omitempty"` // "s3" | "azure"
+	// OP_DOWNLOAD:
+	DownloadUrl   string `protobuf:"bytes,9,opt,name=download_url,json=downloadUrl,proto3" json:"download_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PresignSnapshotResponse) Reset() {
+	*x = PresignSnapshotResponse{}
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PresignSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PresignSnapshotResponse) ProtoMessage() {}
+
+func (x *PresignSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_hostd_v1_hostd_proto_msgTypes[94]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PresignSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*PresignSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_repose_hostd_v1_hostd_proto_rawDescGZIP(), []int{94}
+}
+
+func (x *PresignSnapshotResponse) GetUploadId() string {
+	if x != nil {
+		return x.UploadId
+	}
+	return ""
+}
+
+func (x *PresignSnapshotResponse) GetPartSizeBytes() int64 {
+	if x != nil {
+		return x.PartSizeBytes
+	}
+	return 0
+}
+
+func (x *PresignSnapshotResponse) GetPartUrls() []*PresignPartURL {
+	if x != nil {
+		return x.PartUrls
+	}
+	return nil
+}
+
+func (x *PresignSnapshotResponse) GetExpiresUnix() int64 {
+	if x != nil {
+		return x.ExpiresUnix
+	}
+	return 0
+}
+
+func (x *PresignSnapshotResponse) GetExists() bool {
+	if x != nil {
+		return x.Exists
+	}
+	return false
+}
+
+func (x *PresignSnapshotResponse) GetSizeBytes() int64 {
+	if x != nil {
+		return x.SizeBytes
+	}
+	return 0
+}
+
+func (x *PresignSnapshotResponse) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *PresignSnapshotResponse) GetBackend() string {
+	if x != nil {
+		return x.Backend
+	}
+	return ""
+}
+
+func (x *PresignSnapshotResponse) GetDownloadUrl() string {
+	if x != nil {
+		return x.DownloadUrl
+	}
+	return ""
+}
+
 var File_repose_hostd_v1_hostd_proto protoreflect.FileDescriptor
 
 const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
-	"\x1brepose/hostd/v1/hostd.proto\x12\x0frepose.hostd.v1\"\x86\x02\n" +
+	"\x1brepose/hostd/v1/hostd.proto\x12\x0frepose.hostd.v1\"\xd7\x02\n" +
 	"\bHostInfo\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x10\n" +
 	"\x03sku\x18\x02 \x01(\tR\x03sku\x12\x1b\n" +
@@ -8445,7 +9113,10 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x05cores\x18\b \x01(\rR\x05cores\x12\x12\n" +
 	"\x04arch\x18\t \x01(\tR\x04arch\x12\x0e\n" +
 	"\x02os\x18\n" +
-	" \x01(\tR\x02os\"\x85\x01\n" +
+	" \x01(\tR\x02os\x12\x1a\n" +
+	"\bprovider\x18\v \x01(\tR\bprovider\x12\x16\n" +
+	"\x06region\x18\f \x01(\tR\x06region\x12\x1b\n" +
+	"\tcpu_model\x18\r \x01(\tR\bcpuModel\"\x85\x01\n" +
 	"\rWireguardPeer\x12\x1a\n" +
 	"\bendpoint\x18\x01 \x01(\tR\bendpoint\x12\x1d\n" +
 	"\n" +
@@ -8497,7 +9168,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\fburst_denied\x18\t \x01(\bR\vburstDenied\x12!\n" +
 	"\fbase_version\x18\n" +
 	" \x01(\tR\vbaseVersion\x12!\n" +
-	"\fresting_tier\x18\v \x01(\tR\vrestingTier\"\xcc\x04\n" +
+	"\fresting_tier\x18\v \x01(\tR\vrestingTier\"\xaf\x05\n" +
 	"\x05Hello\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x124\n" +
 	"\x06guests\x18\x02 \x03(\v2\x1c.repose.hostd.v1.GuestStatusR\x06guests\x12$\n" +
@@ -8520,7 +9191,11 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\rhostd_version\x18\x0f \x01(\tR\fhostdVersion\x12>\n" +
 	"\vlast_update\x18\x10 \x01(\v2\x1d.repose.hostd.v1.UpdateReportR\n" +
 	"lastUpdate\x12*\n" +
-	"\x11update_hold_until\x18\x11 \x01(\x03R\x0fupdateHoldUntil\"f\n" +
+	"\x11update_hold_until\x18\x11 \x01(\x03R\x0fupdateHoldUntil\x12\x1a\n" +
+	"\bprovider\x18\x12 \x01(\tR\bprovider\x12\x16\n" +
+	"\x06region\x18\x13 \x01(\tR\x06region\x12\x10\n" +
+	"\x03sku\x18\x14 \x01(\tR\x03sku\x12\x1b\n" +
+	"\tcpu_model\x18\x15 \x01(\tR\bcpuModel\"f\n" +
 	"\fUpdateReport\x12\x18\n" +
 	"\aoutcome\x18\x01 \x01(\tR\aoutcome\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x12\n" +
@@ -9187,11 +9862,67 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\vtrigger_run\x18\x11 \x01(\v2 .repose.hostd.v1.TriggerRunEventH\x00R\n" +
 	"triggerRun\x12Z\n" +
 	"\x15connector_auth_failed\x18\x12 \x01(\v2$.repose.hostd.v1.ConnectorAuthFailedH\x00R\x13connectorAuthFailedB\x04\n" +
-	"\x02ev2\xf7\x01\n" +
+	"\x02ev\"\x19\n" +
+	"\x17GetParkPublicKeyRequest\"W\n" +
+	"\x18GetParkPublicKeyResponse\x12$\n" +
+	"\x0epublic_key_der\x18\x01 \x01(\fR\fpublicKeyDer\x12\x15\n" +
+	"\x06key_id\x18\x02 \x01(\tR\x05keyId\"\x81\x01\n" +
+	"\x14UnwrapParkKeyRequest\x12\x1f\n" +
+	"\vwrapped_key\x18\x01 \x01(\fR\n" +
+	"wrappedKey\x12\x15\n" +
+	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12\x19\n" +
+	"\bguest_id\x18\x03 \x01(\tR\aguestId\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\")\n" +
+	"\x15UnwrapParkKeyResponse\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\"\xbb\x04\n" +
+	"\x16PresignSnapshotRequest\x12:\n" +
+	"\x02op\x18\x01 \x01(\x0e2*.repose.hostd.v1.PresignSnapshotRequest.OpR\x02op\x12\x1b\n" +
+	"\tblob_path\x18\x02 \x01(\tR\bblobPath\x12Q\n" +
+	"\bmetadata\x18\x03 \x03(\v25.repose.hostd.v1.PresignSnapshotRequest.MetadataEntryR\bmetadata\x12\x1b\n" +
+	"\tupload_id\x18\x04 \x01(\tR\buploadId\x12\x1d\n" +
+	"\n" +
+	"start_part\x18\x05 \x01(\x05R\tstartPart\x12\x1d\n" +
+	"\n" +
+	"part_count\x18\x06 \x01(\x05R\tpartCount\x124\n" +
+	"\x05parts\x18\a \x03(\v2\x1e.repose.hostd.v1.CompletedPartR\x05parts\x12\x18\n" +
+	"\abackend\x18\b \x01(\tR\abackend\x1a;\n" +
+	"\rMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8c\x01\n" +
+	"\x02Op\x12\x12\n" +
+	"\x0eOP_UNSPECIFIED\x10\x00\x12\x12\n" +
+	"\x0eOP_UPLOAD_INIT\x10\x01\x12\x13\n" +
+	"\x0fOP_UPLOAD_PARTS\x10\x02\x12\x16\n" +
+	"\x12OP_UPLOAD_COMPLETE\x10\x03\x12\x13\n" +
+	"\x0fOP_UPLOAD_ABORT\x10\x04\x12\v\n" +
+	"\aOP_STAT\x10\x05\x12\x0f\n" +
+	"\vOP_DOWNLOAD\x10\x06\"D\n" +
+	"\rCompletedPart\x12\x1f\n" +
+	"\vpart_number\x18\x01 \x01(\x05R\n" +
+	"partNumber\x12\x12\n" +
+	"\x04etag\x18\x02 \x01(\tR\x04etag\"C\n" +
+	"\x0ePresignPartURL\x12\x1f\n" +
+	"\vpart_number\x18\x01 \x01(\x05R\n" +
+	"partNumber\x12\x10\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\"\xcd\x02\n" +
+	"\x17PresignSnapshotResponse\x12\x1b\n" +
+	"\tupload_id\x18\x01 \x01(\tR\buploadId\x12&\n" +
+	"\x0fpart_size_bytes\x18\x02 \x01(\x03R\rpartSizeBytes\x12<\n" +
+	"\tpart_urls\x18\x03 \x03(\v2\x1f.repose.hostd.v1.PresignPartURLR\bpartUrls\x12!\n" +
+	"\fexpires_unix\x18\x04 \x01(\x03R\vexpiresUnix\x12\x16\n" +
+	"\x06exists\x18\x05 \x01(\bR\x06exists\x12\x1d\n" +
+	"\n" +
+	"size_bytes\x18\x06 \x01(\x03R\tsizeBytes\x12\x18\n" +
+	"\aversion\x18\a \x01(\tR\aversion\x12\x18\n" +
+	"\abackend\x18\b \x01(\tR\abackend\x12!\n" +
+	"\fdownload_url\x18\t \x01(\tR\vdownloadUrl2\xa6\x04\n" +
 	"\vHostService\x12O\n" +
 	"\bRegister\x12 .repose.hostd.v1.RegisterRequest\x1a!.repose.hostd.v1.RegisterResponse\x12M\n" +
 	"\x06Rotate\x12 .repose.hostd.v1.RegisterRequest\x1a!.repose.hostd.v1.RegisterResponse\x12H\n" +
-	"\aSession\x12\x1c.repose.hostd.v1.HostMessage\x1a\x1b.repose.hostd.v1.ApiMessage(\x010\x01B;Z9github.com/heracraft/repose/internal/gen/hostd/v1;hostdv1b\x06proto3"
+	"\aSession\x12\x1c.repose.hostd.v1.HostMessage\x1a\x1b.repose.hostd.v1.ApiMessage(\x010\x01\x12g\n" +
+	"\x10GetParkPublicKey\x12(.repose.hostd.v1.GetParkPublicKeyRequest\x1a).repose.hostd.v1.GetParkPublicKeyResponse\x12^\n" +
+	"\rUnwrapParkKey\x12%.repose.hostd.v1.UnwrapParkKeyRequest\x1a&.repose.hostd.v1.UnwrapParkKeyResponse\x12d\n" +
+	"\x0fPresignSnapshot\x12'.repose.hostd.v1.PresignSnapshotRequest\x1a(.repose.hostd.v1.PresignSnapshotResponseB;Z9github.com/heracraft/repose/internal/gen/hostd/v1;hostdv1b\x06proto3"
 
 var (
 	file_repose_hostd_v1_hostd_proto_rawDescOnce sync.Once
@@ -9205,220 +9936,241 @@ func file_repose_hostd_v1_hostd_proto_rawDescGZIP() []byte {
 	return file_repose_hostd_v1_hostd_proto_rawDescData
 }
 
-var file_repose_hostd_v1_hostd_proto_msgTypes = make([]protoimpl.MessageInfo, 91)
+var file_repose_hostd_v1_hostd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_repose_hostd_v1_hostd_proto_msgTypes = make([]protoimpl.MessageInfo, 100)
 var file_repose_hostd_v1_hostd_proto_goTypes = []any{
-	(*HostInfo)(nil),            // 0: repose.hostd.v1.HostInfo
-	(*WireguardPeer)(nil),       // 1: repose.hostd.v1.WireguardPeer
-	(*RegisterRequest)(nil),     // 2: repose.hostd.v1.RegisterRequest
-	(*RegisterResponse)(nil),    // 3: repose.hostd.v1.RegisterResponse
-	(*ApiMessage)(nil),          // 4: repose.hostd.v1.ApiMessage
-	(*HostMessage)(nil),         // 5: repose.hostd.v1.HostMessage
-	(*Ack)(nil),                 // 6: repose.hostd.v1.Ack
-	(*GuestStatus)(nil),         // 7: repose.hostd.v1.GuestStatus
-	(*Hello)(nil),               // 8: repose.hostd.v1.Hello
-	(*UpdateReport)(nil),        // 9: repose.hostd.v1.UpdateReport
-	(*Heartbeat)(nil),           // 10: repose.hostd.v1.Heartbeat
-	(*Secret)(nil),              // 11: repose.hostd.v1.Secret
-	(*ConnectorFile)(nil),       // 12: repose.hostd.v1.ConnectorFile
-	(*ConnectorEnv)(nil),        // 13: repose.hostd.v1.ConnectorEnv
-	(*ConnectorProduct)(nil),    // 14: repose.hostd.v1.ConnectorProduct
-	(*ConnectorDelivery)(nil),   // 15: repose.hostd.v1.ConnectorDelivery
-	(*Limits)(nil),              // 16: repose.hostd.v1.Limits
-	(*BaseImage)(nil),           // 17: repose.hostd.v1.BaseImage
-	(*MenuItem)(nil),            // 18: repose.hostd.v1.MenuItem
-	(*MenuSpec)(nil),            // 19: repose.hostd.v1.MenuSpec
-	(*CreateGuest)(nil),         // 20: repose.hostd.v1.CreateGuest
-	(*StartGuest)(nil),          // 21: repose.hostd.v1.StartGuest
-	(*StopGuest)(nil),           // 22: repose.hostd.v1.StopGuest
-	(*DestroyGuest)(nil),        // 23: repose.hostd.v1.DestroyGuest
-	(*ResizeVolume)(nil),        // 24: repose.hostd.v1.ResizeVolume
-	(*PauseGuest)(nil),          // 25: repose.hostd.v1.PauseGuest
-	(*WakeGuest)(nil),           // 26: repose.hostd.v1.WakeGuest
-	(*FreezeGuest)(nil),         // 27: repose.hostd.v1.FreezeGuest
-	(*SetBurst)(nil),            // 28: repose.hostd.v1.SetBurst
-	(*Build)(nil),               // 29: repose.hostd.v1.Build
-	(*ApplyConfig)(nil),         // 30: repose.hostd.v1.ApplyConfig
-	(*Snapshot)(nil),            // 31: repose.hostd.v1.Snapshot
-	(*Restore)(nil),             // 32: repose.hostd.v1.Restore
-	(*RestoreClone)(nil),        // 33: repose.hostd.v1.RestoreClone
-	(*UpdateSecrets)(nil),       // 34: repose.hostd.v1.UpdateSecrets
-	(*UpdateConnectors)(nil),    // 35: repose.hostd.v1.UpdateConnectors
-	(*SetPrincipals)(nil),       // 36: repose.hostd.v1.SetPrincipals
-	(*Exec)(nil),                // 37: repose.hostd.v1.Exec
-	(*Drain)(nil),               // 38: repose.hostd.v1.Drain
-	(*AnswerQuestion)(nil),      // 39: repose.hostd.v1.AnswerQuestion
-	(*StartAgent)(nil),          // 40: repose.hostd.v1.StartAgent
-	(*SayToAgent)(nil),          // 41: repose.hostd.v1.SayToAgent
-	(*Trigger)(nil),             // 42: repose.hostd.v1.Trigger
-	(*SetTriggers)(nil),         // 43: repose.hostd.v1.SetTriggers
-	(*WriteTriggerPrompt)(nil),  // 44: repose.hostd.v1.WriteTriggerPrompt
-	(*RunTrigger)(nil),          // 45: repose.hostd.v1.RunTrigger
-	(*Command)(nil),             // 46: repose.hostd.v1.Command
-	(*PrefetchBase)(nil),        // 47: repose.hostd.v1.PrefetchBase
-	(*SetWorkspaceBinary)(nil),  // 48: repose.hostd.v1.SetWorkspaceBinary
-	(*RestartHost)(nil),         // 49: repose.hostd.v1.RestartHost
-	(*SetUpdateHold)(nil),       // 50: repose.hostd.v1.SetUpdateHold
-	(*DeleteSnapshot)(nil),      // 51: repose.hostd.v1.DeleteSnapshot
-	(*Error)(nil),               // 52: repose.hostd.v1.Error
-	(*Result)(nil),              // 53: repose.hostd.v1.Result
-	(*RestartResult)(nil),       // 54: repose.hostd.v1.RestartResult
-	(*BootTimings)(nil),         // 55: repose.hostd.v1.BootTimings
-	(*CreateResult)(nil),        // 56: repose.hostd.v1.CreateResult
-	(*VmSize)(nil),              // 57: repose.hostd.v1.VmSize
-	(*StopResult)(nil),          // 58: repose.hostd.v1.StopResult
-	(*BuildResult)(nil),         // 59: repose.hostd.v1.BuildResult
-	(*ApplyResult)(nil),         // 60: repose.hostd.v1.ApplyResult
-	(*StartResult)(nil),         // 61: repose.hostd.v1.StartResult
-	(*SnapshotResult)(nil),      // 62: repose.hostd.v1.SnapshotResult
-	(*PauseResult)(nil),         // 63: repose.hostd.v1.PauseResult
-	(*WakeResult)(nil),          // 64: repose.hostd.v1.WakeResult
-	(*FreezeResult)(nil),        // 65: repose.hostd.v1.FreezeResult
-	(*ExecResult)(nil),          // 66: repose.hostd.v1.ExecResult
-	(*SayResult)(nil),           // 67: repose.hostd.v1.SayResult
-	(*StartAgentResult)(nil),    // 68: repose.hostd.v1.StartAgentResult
-	(*BuildLog)(nil),            // 69: repose.hostd.v1.BuildLog
-	(*AgentProc)(nil),           // 70: repose.hostd.v1.AgentProc
-	(*ProcSample)(nil),          // 71: repose.hostd.v1.ProcSample
-	(*GuestSignals)(nil),        // 72: repose.hostd.v1.GuestSignals
-	(*GuestSample)(nil),         // 73: repose.hostd.v1.GuestSample
-	(*HostSample)(nil),          // 74: repose.hostd.v1.HostSample
-	(*Samples)(nil),             // 75: repose.hostd.v1.Samples
-	(*GuestStateChanged)(nil),   // 76: repose.hostd.v1.GuestStateChanged
-	(*AgentEvent)(nil),          // 77: repose.hostd.v1.AgentEvent
-	(*AgentQuestion)(nil),       // 78: repose.hostd.v1.AgentQuestion
-	(*GuestResting)(nil),        // 79: repose.hostd.v1.GuestResting
-	(*SnapshotDone)(nil),        // 80: repose.hostd.v1.SnapshotDone
-	(*HostWarning)(nil),         // 81: repose.hostd.v1.HostWarning
-	(*ConnectorAuthFailed)(nil), // 82: repose.hostd.v1.ConnectorAuthFailed
-	(*OperatorLogin)(nil),       // 83: repose.hostd.v1.OperatorLogin
-	(*TriggerRunResult)(nil),    // 84: repose.hostd.v1.TriggerRunResult
-	(*TriggerRunEvent)(nil),     // 85: repose.hostd.v1.TriggerRunEvent
-	(*Event)(nil),               // 86: repose.hostd.v1.Event
-	nil,                         // 87: repose.hostd.v1.MenuItem.OptionsEntry
-	nil,                         // 88: repose.hostd.v1.CreateGuest.EnvEntry
-	nil,                         // 89: repose.hostd.v1.StartGuest.EnvEntry
-	nil,                         // 90: repose.hostd.v1.Restore.EnvEntry
+	(PresignSnapshotRequest_Op)(0),   // 0: repose.hostd.v1.PresignSnapshotRequest.Op
+	(*HostInfo)(nil),                 // 1: repose.hostd.v1.HostInfo
+	(*WireguardPeer)(nil),            // 2: repose.hostd.v1.WireguardPeer
+	(*RegisterRequest)(nil),          // 3: repose.hostd.v1.RegisterRequest
+	(*RegisterResponse)(nil),         // 4: repose.hostd.v1.RegisterResponse
+	(*ApiMessage)(nil),               // 5: repose.hostd.v1.ApiMessage
+	(*HostMessage)(nil),              // 6: repose.hostd.v1.HostMessage
+	(*Ack)(nil),                      // 7: repose.hostd.v1.Ack
+	(*GuestStatus)(nil),              // 8: repose.hostd.v1.GuestStatus
+	(*Hello)(nil),                    // 9: repose.hostd.v1.Hello
+	(*UpdateReport)(nil),             // 10: repose.hostd.v1.UpdateReport
+	(*Heartbeat)(nil),                // 11: repose.hostd.v1.Heartbeat
+	(*Secret)(nil),                   // 12: repose.hostd.v1.Secret
+	(*ConnectorFile)(nil),            // 13: repose.hostd.v1.ConnectorFile
+	(*ConnectorEnv)(nil),             // 14: repose.hostd.v1.ConnectorEnv
+	(*ConnectorProduct)(nil),         // 15: repose.hostd.v1.ConnectorProduct
+	(*ConnectorDelivery)(nil),        // 16: repose.hostd.v1.ConnectorDelivery
+	(*Limits)(nil),                   // 17: repose.hostd.v1.Limits
+	(*BaseImage)(nil),                // 18: repose.hostd.v1.BaseImage
+	(*MenuItem)(nil),                 // 19: repose.hostd.v1.MenuItem
+	(*MenuSpec)(nil),                 // 20: repose.hostd.v1.MenuSpec
+	(*CreateGuest)(nil),              // 21: repose.hostd.v1.CreateGuest
+	(*StartGuest)(nil),               // 22: repose.hostd.v1.StartGuest
+	(*StopGuest)(nil),                // 23: repose.hostd.v1.StopGuest
+	(*DestroyGuest)(nil),             // 24: repose.hostd.v1.DestroyGuest
+	(*ResizeVolume)(nil),             // 25: repose.hostd.v1.ResizeVolume
+	(*PauseGuest)(nil),               // 26: repose.hostd.v1.PauseGuest
+	(*WakeGuest)(nil),                // 27: repose.hostd.v1.WakeGuest
+	(*FreezeGuest)(nil),              // 28: repose.hostd.v1.FreezeGuest
+	(*SetBurst)(nil),                 // 29: repose.hostd.v1.SetBurst
+	(*Build)(nil),                    // 30: repose.hostd.v1.Build
+	(*ApplyConfig)(nil),              // 31: repose.hostd.v1.ApplyConfig
+	(*Snapshot)(nil),                 // 32: repose.hostd.v1.Snapshot
+	(*Restore)(nil),                  // 33: repose.hostd.v1.Restore
+	(*RestoreClone)(nil),             // 34: repose.hostd.v1.RestoreClone
+	(*UpdateSecrets)(nil),            // 35: repose.hostd.v1.UpdateSecrets
+	(*UpdateConnectors)(nil),         // 36: repose.hostd.v1.UpdateConnectors
+	(*SetPrincipals)(nil),            // 37: repose.hostd.v1.SetPrincipals
+	(*Exec)(nil),                     // 38: repose.hostd.v1.Exec
+	(*Drain)(nil),                    // 39: repose.hostd.v1.Drain
+	(*AnswerQuestion)(nil),           // 40: repose.hostd.v1.AnswerQuestion
+	(*StartAgent)(nil),               // 41: repose.hostd.v1.StartAgent
+	(*SayToAgent)(nil),               // 42: repose.hostd.v1.SayToAgent
+	(*Trigger)(nil),                  // 43: repose.hostd.v1.Trigger
+	(*SetTriggers)(nil),              // 44: repose.hostd.v1.SetTriggers
+	(*WriteTriggerPrompt)(nil),       // 45: repose.hostd.v1.WriteTriggerPrompt
+	(*RunTrigger)(nil),               // 46: repose.hostd.v1.RunTrigger
+	(*Command)(nil),                  // 47: repose.hostd.v1.Command
+	(*PrefetchBase)(nil),             // 48: repose.hostd.v1.PrefetchBase
+	(*SetWorkspaceBinary)(nil),       // 49: repose.hostd.v1.SetWorkspaceBinary
+	(*RestartHost)(nil),              // 50: repose.hostd.v1.RestartHost
+	(*SetUpdateHold)(nil),            // 51: repose.hostd.v1.SetUpdateHold
+	(*DeleteSnapshot)(nil),           // 52: repose.hostd.v1.DeleteSnapshot
+	(*Error)(nil),                    // 53: repose.hostd.v1.Error
+	(*Result)(nil),                   // 54: repose.hostd.v1.Result
+	(*RestartResult)(nil),            // 55: repose.hostd.v1.RestartResult
+	(*BootTimings)(nil),              // 56: repose.hostd.v1.BootTimings
+	(*CreateResult)(nil),             // 57: repose.hostd.v1.CreateResult
+	(*VmSize)(nil),                   // 58: repose.hostd.v1.VmSize
+	(*StopResult)(nil),               // 59: repose.hostd.v1.StopResult
+	(*BuildResult)(nil),              // 60: repose.hostd.v1.BuildResult
+	(*ApplyResult)(nil),              // 61: repose.hostd.v1.ApplyResult
+	(*StartResult)(nil),              // 62: repose.hostd.v1.StartResult
+	(*SnapshotResult)(nil),           // 63: repose.hostd.v1.SnapshotResult
+	(*PauseResult)(nil),              // 64: repose.hostd.v1.PauseResult
+	(*WakeResult)(nil),               // 65: repose.hostd.v1.WakeResult
+	(*FreezeResult)(nil),             // 66: repose.hostd.v1.FreezeResult
+	(*ExecResult)(nil),               // 67: repose.hostd.v1.ExecResult
+	(*SayResult)(nil),                // 68: repose.hostd.v1.SayResult
+	(*StartAgentResult)(nil),         // 69: repose.hostd.v1.StartAgentResult
+	(*BuildLog)(nil),                 // 70: repose.hostd.v1.BuildLog
+	(*AgentProc)(nil),                // 71: repose.hostd.v1.AgentProc
+	(*ProcSample)(nil),               // 72: repose.hostd.v1.ProcSample
+	(*GuestSignals)(nil),             // 73: repose.hostd.v1.GuestSignals
+	(*GuestSample)(nil),              // 74: repose.hostd.v1.GuestSample
+	(*HostSample)(nil),               // 75: repose.hostd.v1.HostSample
+	(*Samples)(nil),                  // 76: repose.hostd.v1.Samples
+	(*GuestStateChanged)(nil),        // 77: repose.hostd.v1.GuestStateChanged
+	(*AgentEvent)(nil),               // 78: repose.hostd.v1.AgentEvent
+	(*AgentQuestion)(nil),            // 79: repose.hostd.v1.AgentQuestion
+	(*GuestResting)(nil),             // 80: repose.hostd.v1.GuestResting
+	(*SnapshotDone)(nil),             // 81: repose.hostd.v1.SnapshotDone
+	(*HostWarning)(nil),              // 82: repose.hostd.v1.HostWarning
+	(*ConnectorAuthFailed)(nil),      // 83: repose.hostd.v1.ConnectorAuthFailed
+	(*OperatorLogin)(nil),            // 84: repose.hostd.v1.OperatorLogin
+	(*TriggerRunResult)(nil),         // 85: repose.hostd.v1.TriggerRunResult
+	(*TriggerRunEvent)(nil),          // 86: repose.hostd.v1.TriggerRunEvent
+	(*Event)(nil),                    // 87: repose.hostd.v1.Event
+	(*GetParkPublicKeyRequest)(nil),  // 88: repose.hostd.v1.GetParkPublicKeyRequest
+	(*GetParkPublicKeyResponse)(nil), // 89: repose.hostd.v1.GetParkPublicKeyResponse
+	(*UnwrapParkKeyRequest)(nil),     // 90: repose.hostd.v1.UnwrapParkKeyRequest
+	(*UnwrapParkKeyResponse)(nil),    // 91: repose.hostd.v1.UnwrapParkKeyResponse
+	(*PresignSnapshotRequest)(nil),   // 92: repose.hostd.v1.PresignSnapshotRequest
+	(*CompletedPart)(nil),            // 93: repose.hostd.v1.CompletedPart
+	(*PresignPartURL)(nil),           // 94: repose.hostd.v1.PresignPartURL
+	(*PresignSnapshotResponse)(nil),  // 95: repose.hostd.v1.PresignSnapshotResponse
+	nil,                              // 96: repose.hostd.v1.MenuItem.OptionsEntry
+	nil,                              // 97: repose.hostd.v1.CreateGuest.EnvEntry
+	nil,                              // 98: repose.hostd.v1.StartGuest.EnvEntry
+	nil,                              // 99: repose.hostd.v1.Restore.EnvEntry
+	nil,                              // 100: repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
 }
 var file_repose_hostd_v1_hostd_proto_depIdxs = []int32{
-	0,   // 0: repose.hostd.v1.RegisterRequest.info:type_name -> repose.hostd.v1.HostInfo
-	1,   // 1: repose.hostd.v1.RegisterResponse.edge:type_name -> repose.hostd.v1.WireguardPeer
-	46,  // 2: repose.hostd.v1.ApiMessage.command:type_name -> repose.hostd.v1.Command
-	6,   // 3: repose.hostd.v1.ApiMessage.ack:type_name -> repose.hostd.v1.Ack
-	8,   // 4: repose.hostd.v1.HostMessage.hello:type_name -> repose.hostd.v1.Hello
-	10,  // 5: repose.hostd.v1.HostMessage.heartbeat:type_name -> repose.hostd.v1.Heartbeat
-	53,  // 6: repose.hostd.v1.HostMessage.result:type_name -> repose.hostd.v1.Result
-	75,  // 7: repose.hostd.v1.HostMessage.samples:type_name -> repose.hostd.v1.Samples
-	86,  // 8: repose.hostd.v1.HostMessage.event:type_name -> repose.hostd.v1.Event
-	69,  // 9: repose.hostd.v1.HostMessage.log:type_name -> repose.hostd.v1.BuildLog
-	7,   // 10: repose.hostd.v1.Hello.guests:type_name -> repose.hostd.v1.GuestStatus
-	9,   // 11: repose.hostd.v1.Hello.last_update:type_name -> repose.hostd.v1.UpdateReport
-	9,   // 12: repose.hostd.v1.Heartbeat.last_update:type_name -> repose.hostd.v1.UpdateReport
-	12,  // 13: repose.hostd.v1.ConnectorDelivery.files:type_name -> repose.hostd.v1.ConnectorFile
-	13,  // 14: repose.hostd.v1.ConnectorDelivery.env:type_name -> repose.hostd.v1.ConnectorEnv
-	14,  // 15: repose.hostd.v1.ConnectorDelivery.products:type_name -> repose.hostd.v1.ConnectorProduct
-	87,  // 16: repose.hostd.v1.MenuItem.options:type_name -> repose.hostd.v1.MenuItem.OptionsEntry
-	18,  // 17: repose.hostd.v1.MenuSpec.items:type_name -> repose.hostd.v1.MenuItem
-	11,  // 18: repose.hostd.v1.CreateGuest.secrets:type_name -> repose.hostd.v1.Secret
-	88,  // 19: repose.hostd.v1.CreateGuest.env:type_name -> repose.hostd.v1.CreateGuest.EnvEntry
-	42,  // 20: repose.hostd.v1.CreateGuest.triggers:type_name -> repose.hostd.v1.Trigger
-	17,  // 21: repose.hostd.v1.CreateGuest.base_image:type_name -> repose.hostd.v1.BaseImage
-	19,  // 22: repose.hostd.v1.CreateGuest.menu:type_name -> repose.hostd.v1.MenuSpec
-	15,  // 23: repose.hostd.v1.CreateGuest.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
-	11,  // 24: repose.hostd.v1.StartGuest.secrets:type_name -> repose.hostd.v1.Secret
-	89,  // 25: repose.hostd.v1.StartGuest.env:type_name -> repose.hostd.v1.StartGuest.EnvEntry
-	42,  // 26: repose.hostd.v1.StartGuest.triggers:type_name -> repose.hostd.v1.Trigger
-	17,  // 27: repose.hostd.v1.StartGuest.base_image:type_name -> repose.hostd.v1.BaseImage
-	19,  // 28: repose.hostd.v1.StartGuest.menu:type_name -> repose.hostd.v1.MenuSpec
-	15,  // 29: repose.hostd.v1.StartGuest.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
-	16,  // 30: repose.hostd.v1.Build.limits:type_name -> repose.hostd.v1.Limits
-	19,  // 31: repose.hostd.v1.ApplyConfig.menu:type_name -> repose.hostd.v1.MenuSpec
-	11,  // 32: repose.hostd.v1.Restore.secrets:type_name -> repose.hostd.v1.Secret
-	90,  // 33: repose.hostd.v1.Restore.env:type_name -> repose.hostd.v1.Restore.EnvEntry
-	33,  // 34: repose.hostd.v1.Restore.clone:type_name -> repose.hostd.v1.RestoreClone
-	42,  // 35: repose.hostd.v1.Restore.triggers:type_name -> repose.hostd.v1.Trigger
-	17,  // 36: repose.hostd.v1.Restore.base_image:type_name -> repose.hostd.v1.BaseImage
-	15,  // 37: repose.hostd.v1.Restore.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
-	11,  // 38: repose.hostd.v1.UpdateSecrets.secrets:type_name -> repose.hostd.v1.Secret
-	15,  // 39: repose.hostd.v1.UpdateConnectors.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
-	42,  // 40: repose.hostd.v1.SetTriggers.triggers:type_name -> repose.hostd.v1.Trigger
-	20,  // 41: repose.hostd.v1.Command.create_guest:type_name -> repose.hostd.v1.CreateGuest
-	21,  // 42: repose.hostd.v1.Command.start_guest:type_name -> repose.hostd.v1.StartGuest
-	22,  // 43: repose.hostd.v1.Command.stop_guest:type_name -> repose.hostd.v1.StopGuest
-	23,  // 44: repose.hostd.v1.Command.destroy_guest:type_name -> repose.hostd.v1.DestroyGuest
-	24,  // 45: repose.hostd.v1.Command.resize_volume:type_name -> repose.hostd.v1.ResizeVolume
-	29,  // 46: repose.hostd.v1.Command.build:type_name -> repose.hostd.v1.Build
-	30,  // 47: repose.hostd.v1.Command.apply_config:type_name -> repose.hostd.v1.ApplyConfig
-	31,  // 48: repose.hostd.v1.Command.snapshot:type_name -> repose.hostd.v1.Snapshot
-	32,  // 49: repose.hostd.v1.Command.restore:type_name -> repose.hostd.v1.Restore
-	34,  // 50: repose.hostd.v1.Command.update_secrets:type_name -> repose.hostd.v1.UpdateSecrets
-	36,  // 51: repose.hostd.v1.Command.set_principals:type_name -> repose.hostd.v1.SetPrincipals
-	37,  // 52: repose.hostd.v1.Command.exec:type_name -> repose.hostd.v1.Exec
-	38,  // 53: repose.hostd.v1.Command.drain:type_name -> repose.hostd.v1.Drain
-	39,  // 54: repose.hostd.v1.Command.answer_question:type_name -> repose.hostd.v1.AnswerQuestion
-	25,  // 55: repose.hostd.v1.Command.pause_guest:type_name -> repose.hostd.v1.PauseGuest
-	26,  // 56: repose.hostd.v1.Command.wake_guest:type_name -> repose.hostd.v1.WakeGuest
-	28,  // 57: repose.hostd.v1.Command.set_burst:type_name -> repose.hostd.v1.SetBurst
-	41,  // 58: repose.hostd.v1.Command.say_to_agent:type_name -> repose.hostd.v1.SayToAgent
-	43,  // 59: repose.hostd.v1.Command.set_triggers:type_name -> repose.hostd.v1.SetTriggers
-	45,  // 60: repose.hostd.v1.Command.run_trigger:type_name -> repose.hostd.v1.RunTrigger
-	44,  // 61: repose.hostd.v1.Command.write_trigger_prompt:type_name -> repose.hostd.v1.WriteTriggerPrompt
-	51,  // 62: repose.hostd.v1.Command.delete_snapshot:type_name -> repose.hostd.v1.DeleteSnapshot
-	49,  // 63: repose.hostd.v1.Command.restart_host:type_name -> repose.hostd.v1.RestartHost
-	40,  // 64: repose.hostd.v1.Command.start_agent:type_name -> repose.hostd.v1.StartAgent
-	35,  // 65: repose.hostd.v1.Command.update_connectors:type_name -> repose.hostd.v1.UpdateConnectors
-	50,  // 66: repose.hostd.v1.Command.set_update_hold:type_name -> repose.hostd.v1.SetUpdateHold
-	48,  // 67: repose.hostd.v1.Command.set_workspace_binary:type_name -> repose.hostd.v1.SetWorkspaceBinary
-	47,  // 68: repose.hostd.v1.Command.prefetch_base:type_name -> repose.hostd.v1.PrefetchBase
-	27,  // 69: repose.hostd.v1.Command.freeze_guest:type_name -> repose.hostd.v1.FreezeGuest
-	17,  // 70: repose.hostd.v1.PrefetchBase.base_image:type_name -> repose.hostd.v1.BaseImage
-	52,  // 71: repose.hostd.v1.Result.error:type_name -> repose.hostd.v1.Error
-	56,  // 72: repose.hostd.v1.Result.create:type_name -> repose.hostd.v1.CreateResult
-	58,  // 73: repose.hostd.v1.Result.stop:type_name -> repose.hostd.v1.StopResult
-	59,  // 74: repose.hostd.v1.Result.build:type_name -> repose.hostd.v1.BuildResult
-	60,  // 75: repose.hostd.v1.Result.apply:type_name -> repose.hostd.v1.ApplyResult
-	62,  // 76: repose.hostd.v1.Result.snapshot:type_name -> repose.hostd.v1.SnapshotResult
-	66,  // 77: repose.hostd.v1.Result.exec:type_name -> repose.hostd.v1.ExecResult
-	61,  // 78: repose.hostd.v1.Result.start:type_name -> repose.hostd.v1.StartResult
-	63,  // 79: repose.hostd.v1.Result.pause:type_name -> repose.hostd.v1.PauseResult
-	64,  // 80: repose.hostd.v1.Result.wake:type_name -> repose.hostd.v1.WakeResult
-	67,  // 81: repose.hostd.v1.Result.say:type_name -> repose.hostd.v1.SayResult
-	84,  // 82: repose.hostd.v1.Result.trigger_run:type_name -> repose.hostd.v1.TriggerRunResult
-	54,  // 83: repose.hostd.v1.Result.restart:type_name -> repose.hostd.v1.RestartResult
-	68,  // 84: repose.hostd.v1.Result.start_agent:type_name -> repose.hostd.v1.StartAgentResult
-	65,  // 85: repose.hostd.v1.Result.freeze:type_name -> repose.hostd.v1.FreezeResult
-	55,  // 86: repose.hostd.v1.CreateResult.boot:type_name -> repose.hostd.v1.BootTimings
-	52,  // 87: repose.hostd.v1.CreateResult.menu_error:type_name -> repose.hostd.v1.Error
-	57,  // 88: repose.hostd.v1.CreateResult.vm:type_name -> repose.hostd.v1.VmSize
-	52,  // 89: repose.hostd.v1.StartResult.boot_error:type_name -> repose.hostd.v1.Error
-	55,  // 90: repose.hostd.v1.StartResult.boot:type_name -> repose.hostd.v1.BootTimings
-	52,  // 91: repose.hostd.v1.StartResult.menu_error:type_name -> repose.hostd.v1.Error
-	57,  // 92: repose.hostd.v1.StartResult.vm:type_name -> repose.hostd.v1.VmSize
-	70,  // 93: repose.hostd.v1.GuestSignals.agents:type_name -> repose.hostd.v1.AgentProc
-	72,  // 94: repose.hostd.v1.GuestSample.signals:type_name -> repose.hostd.v1.GuestSignals
-	71,  // 95: repose.hostd.v1.GuestSample.procs:type_name -> repose.hostd.v1.ProcSample
-	57,  // 96: repose.hostd.v1.GuestSample.vm:type_name -> repose.hostd.v1.VmSize
-	73,  // 97: repose.hostd.v1.Samples.guests:type_name -> repose.hostd.v1.GuestSample
-	74,  // 98: repose.hostd.v1.Samples.host:type_name -> repose.hostd.v1.HostSample
-	76,  // 99: repose.hostd.v1.Event.guest_state_changed:type_name -> repose.hostd.v1.GuestStateChanged
-	77,  // 100: repose.hostd.v1.Event.agent_event:type_name -> repose.hostd.v1.AgentEvent
-	80,  // 101: repose.hostd.v1.Event.snapshot_done:type_name -> repose.hostd.v1.SnapshotDone
-	81,  // 102: repose.hostd.v1.Event.host_warning:type_name -> repose.hostd.v1.HostWarning
-	83,  // 103: repose.hostd.v1.Event.operator_login:type_name -> repose.hostd.v1.OperatorLogin
-	78,  // 104: repose.hostd.v1.Event.agent_question:type_name -> repose.hostd.v1.AgentQuestion
-	79,  // 105: repose.hostd.v1.Event.guest_resting:type_name -> repose.hostd.v1.GuestResting
-	85,  // 106: repose.hostd.v1.Event.trigger_run:type_name -> repose.hostd.v1.TriggerRunEvent
-	82,  // 107: repose.hostd.v1.Event.connector_auth_failed:type_name -> repose.hostd.v1.ConnectorAuthFailed
-	2,   // 108: repose.hostd.v1.HostService.Register:input_type -> repose.hostd.v1.RegisterRequest
-	2,   // 109: repose.hostd.v1.HostService.Rotate:input_type -> repose.hostd.v1.RegisterRequest
-	5,   // 110: repose.hostd.v1.HostService.Session:input_type -> repose.hostd.v1.HostMessage
-	3,   // 111: repose.hostd.v1.HostService.Register:output_type -> repose.hostd.v1.RegisterResponse
-	3,   // 112: repose.hostd.v1.HostService.Rotate:output_type -> repose.hostd.v1.RegisterResponse
-	4,   // 113: repose.hostd.v1.HostService.Session:output_type -> repose.hostd.v1.ApiMessage
-	111, // [111:114] is the sub-list for method output_type
-	108, // [108:111] is the sub-list for method input_type
-	108, // [108:108] is the sub-list for extension type_name
-	108, // [108:108] is the sub-list for extension extendee
-	0,   // [0:108] is the sub-list for field type_name
+	1,   // 0: repose.hostd.v1.RegisterRequest.info:type_name -> repose.hostd.v1.HostInfo
+	2,   // 1: repose.hostd.v1.RegisterResponse.edge:type_name -> repose.hostd.v1.WireguardPeer
+	47,  // 2: repose.hostd.v1.ApiMessage.command:type_name -> repose.hostd.v1.Command
+	7,   // 3: repose.hostd.v1.ApiMessage.ack:type_name -> repose.hostd.v1.Ack
+	9,   // 4: repose.hostd.v1.HostMessage.hello:type_name -> repose.hostd.v1.Hello
+	11,  // 5: repose.hostd.v1.HostMessage.heartbeat:type_name -> repose.hostd.v1.Heartbeat
+	54,  // 6: repose.hostd.v1.HostMessage.result:type_name -> repose.hostd.v1.Result
+	76,  // 7: repose.hostd.v1.HostMessage.samples:type_name -> repose.hostd.v1.Samples
+	87,  // 8: repose.hostd.v1.HostMessage.event:type_name -> repose.hostd.v1.Event
+	70,  // 9: repose.hostd.v1.HostMessage.log:type_name -> repose.hostd.v1.BuildLog
+	8,   // 10: repose.hostd.v1.Hello.guests:type_name -> repose.hostd.v1.GuestStatus
+	10,  // 11: repose.hostd.v1.Hello.last_update:type_name -> repose.hostd.v1.UpdateReport
+	10,  // 12: repose.hostd.v1.Heartbeat.last_update:type_name -> repose.hostd.v1.UpdateReport
+	13,  // 13: repose.hostd.v1.ConnectorDelivery.files:type_name -> repose.hostd.v1.ConnectorFile
+	14,  // 14: repose.hostd.v1.ConnectorDelivery.env:type_name -> repose.hostd.v1.ConnectorEnv
+	15,  // 15: repose.hostd.v1.ConnectorDelivery.products:type_name -> repose.hostd.v1.ConnectorProduct
+	96,  // 16: repose.hostd.v1.MenuItem.options:type_name -> repose.hostd.v1.MenuItem.OptionsEntry
+	19,  // 17: repose.hostd.v1.MenuSpec.items:type_name -> repose.hostd.v1.MenuItem
+	12,  // 18: repose.hostd.v1.CreateGuest.secrets:type_name -> repose.hostd.v1.Secret
+	97,  // 19: repose.hostd.v1.CreateGuest.env:type_name -> repose.hostd.v1.CreateGuest.EnvEntry
+	43,  // 20: repose.hostd.v1.CreateGuest.triggers:type_name -> repose.hostd.v1.Trigger
+	18,  // 21: repose.hostd.v1.CreateGuest.base_image:type_name -> repose.hostd.v1.BaseImage
+	20,  // 22: repose.hostd.v1.CreateGuest.menu:type_name -> repose.hostd.v1.MenuSpec
+	16,  // 23: repose.hostd.v1.CreateGuest.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
+	12,  // 24: repose.hostd.v1.StartGuest.secrets:type_name -> repose.hostd.v1.Secret
+	98,  // 25: repose.hostd.v1.StartGuest.env:type_name -> repose.hostd.v1.StartGuest.EnvEntry
+	43,  // 26: repose.hostd.v1.StartGuest.triggers:type_name -> repose.hostd.v1.Trigger
+	18,  // 27: repose.hostd.v1.StartGuest.base_image:type_name -> repose.hostd.v1.BaseImage
+	20,  // 28: repose.hostd.v1.StartGuest.menu:type_name -> repose.hostd.v1.MenuSpec
+	16,  // 29: repose.hostd.v1.StartGuest.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
+	17,  // 30: repose.hostd.v1.Build.limits:type_name -> repose.hostd.v1.Limits
+	20,  // 31: repose.hostd.v1.ApplyConfig.menu:type_name -> repose.hostd.v1.MenuSpec
+	12,  // 32: repose.hostd.v1.Restore.secrets:type_name -> repose.hostd.v1.Secret
+	99,  // 33: repose.hostd.v1.Restore.env:type_name -> repose.hostd.v1.Restore.EnvEntry
+	34,  // 34: repose.hostd.v1.Restore.clone:type_name -> repose.hostd.v1.RestoreClone
+	43,  // 35: repose.hostd.v1.Restore.triggers:type_name -> repose.hostd.v1.Trigger
+	18,  // 36: repose.hostd.v1.Restore.base_image:type_name -> repose.hostd.v1.BaseImage
+	16,  // 37: repose.hostd.v1.Restore.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
+	12,  // 38: repose.hostd.v1.UpdateSecrets.secrets:type_name -> repose.hostd.v1.Secret
+	16,  // 39: repose.hostd.v1.UpdateConnectors.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
+	43,  // 40: repose.hostd.v1.SetTriggers.triggers:type_name -> repose.hostd.v1.Trigger
+	21,  // 41: repose.hostd.v1.Command.create_guest:type_name -> repose.hostd.v1.CreateGuest
+	22,  // 42: repose.hostd.v1.Command.start_guest:type_name -> repose.hostd.v1.StartGuest
+	23,  // 43: repose.hostd.v1.Command.stop_guest:type_name -> repose.hostd.v1.StopGuest
+	24,  // 44: repose.hostd.v1.Command.destroy_guest:type_name -> repose.hostd.v1.DestroyGuest
+	25,  // 45: repose.hostd.v1.Command.resize_volume:type_name -> repose.hostd.v1.ResizeVolume
+	30,  // 46: repose.hostd.v1.Command.build:type_name -> repose.hostd.v1.Build
+	31,  // 47: repose.hostd.v1.Command.apply_config:type_name -> repose.hostd.v1.ApplyConfig
+	32,  // 48: repose.hostd.v1.Command.snapshot:type_name -> repose.hostd.v1.Snapshot
+	33,  // 49: repose.hostd.v1.Command.restore:type_name -> repose.hostd.v1.Restore
+	35,  // 50: repose.hostd.v1.Command.update_secrets:type_name -> repose.hostd.v1.UpdateSecrets
+	37,  // 51: repose.hostd.v1.Command.set_principals:type_name -> repose.hostd.v1.SetPrincipals
+	38,  // 52: repose.hostd.v1.Command.exec:type_name -> repose.hostd.v1.Exec
+	39,  // 53: repose.hostd.v1.Command.drain:type_name -> repose.hostd.v1.Drain
+	40,  // 54: repose.hostd.v1.Command.answer_question:type_name -> repose.hostd.v1.AnswerQuestion
+	26,  // 55: repose.hostd.v1.Command.pause_guest:type_name -> repose.hostd.v1.PauseGuest
+	27,  // 56: repose.hostd.v1.Command.wake_guest:type_name -> repose.hostd.v1.WakeGuest
+	29,  // 57: repose.hostd.v1.Command.set_burst:type_name -> repose.hostd.v1.SetBurst
+	42,  // 58: repose.hostd.v1.Command.say_to_agent:type_name -> repose.hostd.v1.SayToAgent
+	44,  // 59: repose.hostd.v1.Command.set_triggers:type_name -> repose.hostd.v1.SetTriggers
+	46,  // 60: repose.hostd.v1.Command.run_trigger:type_name -> repose.hostd.v1.RunTrigger
+	45,  // 61: repose.hostd.v1.Command.write_trigger_prompt:type_name -> repose.hostd.v1.WriteTriggerPrompt
+	52,  // 62: repose.hostd.v1.Command.delete_snapshot:type_name -> repose.hostd.v1.DeleteSnapshot
+	50,  // 63: repose.hostd.v1.Command.restart_host:type_name -> repose.hostd.v1.RestartHost
+	41,  // 64: repose.hostd.v1.Command.start_agent:type_name -> repose.hostd.v1.StartAgent
+	36,  // 65: repose.hostd.v1.Command.update_connectors:type_name -> repose.hostd.v1.UpdateConnectors
+	51,  // 66: repose.hostd.v1.Command.set_update_hold:type_name -> repose.hostd.v1.SetUpdateHold
+	49,  // 67: repose.hostd.v1.Command.set_workspace_binary:type_name -> repose.hostd.v1.SetWorkspaceBinary
+	48,  // 68: repose.hostd.v1.Command.prefetch_base:type_name -> repose.hostd.v1.PrefetchBase
+	28,  // 69: repose.hostd.v1.Command.freeze_guest:type_name -> repose.hostd.v1.FreezeGuest
+	18,  // 70: repose.hostd.v1.PrefetchBase.base_image:type_name -> repose.hostd.v1.BaseImage
+	53,  // 71: repose.hostd.v1.Result.error:type_name -> repose.hostd.v1.Error
+	57,  // 72: repose.hostd.v1.Result.create:type_name -> repose.hostd.v1.CreateResult
+	59,  // 73: repose.hostd.v1.Result.stop:type_name -> repose.hostd.v1.StopResult
+	60,  // 74: repose.hostd.v1.Result.build:type_name -> repose.hostd.v1.BuildResult
+	61,  // 75: repose.hostd.v1.Result.apply:type_name -> repose.hostd.v1.ApplyResult
+	63,  // 76: repose.hostd.v1.Result.snapshot:type_name -> repose.hostd.v1.SnapshotResult
+	67,  // 77: repose.hostd.v1.Result.exec:type_name -> repose.hostd.v1.ExecResult
+	62,  // 78: repose.hostd.v1.Result.start:type_name -> repose.hostd.v1.StartResult
+	64,  // 79: repose.hostd.v1.Result.pause:type_name -> repose.hostd.v1.PauseResult
+	65,  // 80: repose.hostd.v1.Result.wake:type_name -> repose.hostd.v1.WakeResult
+	68,  // 81: repose.hostd.v1.Result.say:type_name -> repose.hostd.v1.SayResult
+	85,  // 82: repose.hostd.v1.Result.trigger_run:type_name -> repose.hostd.v1.TriggerRunResult
+	55,  // 83: repose.hostd.v1.Result.restart:type_name -> repose.hostd.v1.RestartResult
+	69,  // 84: repose.hostd.v1.Result.start_agent:type_name -> repose.hostd.v1.StartAgentResult
+	66,  // 85: repose.hostd.v1.Result.freeze:type_name -> repose.hostd.v1.FreezeResult
+	56,  // 86: repose.hostd.v1.CreateResult.boot:type_name -> repose.hostd.v1.BootTimings
+	53,  // 87: repose.hostd.v1.CreateResult.menu_error:type_name -> repose.hostd.v1.Error
+	58,  // 88: repose.hostd.v1.CreateResult.vm:type_name -> repose.hostd.v1.VmSize
+	53,  // 89: repose.hostd.v1.StartResult.boot_error:type_name -> repose.hostd.v1.Error
+	56,  // 90: repose.hostd.v1.StartResult.boot:type_name -> repose.hostd.v1.BootTimings
+	53,  // 91: repose.hostd.v1.StartResult.menu_error:type_name -> repose.hostd.v1.Error
+	58,  // 92: repose.hostd.v1.StartResult.vm:type_name -> repose.hostd.v1.VmSize
+	71,  // 93: repose.hostd.v1.GuestSignals.agents:type_name -> repose.hostd.v1.AgentProc
+	73,  // 94: repose.hostd.v1.GuestSample.signals:type_name -> repose.hostd.v1.GuestSignals
+	72,  // 95: repose.hostd.v1.GuestSample.procs:type_name -> repose.hostd.v1.ProcSample
+	58,  // 96: repose.hostd.v1.GuestSample.vm:type_name -> repose.hostd.v1.VmSize
+	74,  // 97: repose.hostd.v1.Samples.guests:type_name -> repose.hostd.v1.GuestSample
+	75,  // 98: repose.hostd.v1.Samples.host:type_name -> repose.hostd.v1.HostSample
+	77,  // 99: repose.hostd.v1.Event.guest_state_changed:type_name -> repose.hostd.v1.GuestStateChanged
+	78,  // 100: repose.hostd.v1.Event.agent_event:type_name -> repose.hostd.v1.AgentEvent
+	81,  // 101: repose.hostd.v1.Event.snapshot_done:type_name -> repose.hostd.v1.SnapshotDone
+	82,  // 102: repose.hostd.v1.Event.host_warning:type_name -> repose.hostd.v1.HostWarning
+	84,  // 103: repose.hostd.v1.Event.operator_login:type_name -> repose.hostd.v1.OperatorLogin
+	79,  // 104: repose.hostd.v1.Event.agent_question:type_name -> repose.hostd.v1.AgentQuestion
+	80,  // 105: repose.hostd.v1.Event.guest_resting:type_name -> repose.hostd.v1.GuestResting
+	86,  // 106: repose.hostd.v1.Event.trigger_run:type_name -> repose.hostd.v1.TriggerRunEvent
+	83,  // 107: repose.hostd.v1.Event.connector_auth_failed:type_name -> repose.hostd.v1.ConnectorAuthFailed
+	0,   // 108: repose.hostd.v1.PresignSnapshotRequest.op:type_name -> repose.hostd.v1.PresignSnapshotRequest.Op
+	100, // 109: repose.hostd.v1.PresignSnapshotRequest.metadata:type_name -> repose.hostd.v1.PresignSnapshotRequest.MetadataEntry
+	93,  // 110: repose.hostd.v1.PresignSnapshotRequest.parts:type_name -> repose.hostd.v1.CompletedPart
+	94,  // 111: repose.hostd.v1.PresignSnapshotResponse.part_urls:type_name -> repose.hostd.v1.PresignPartURL
+	3,   // 112: repose.hostd.v1.HostService.Register:input_type -> repose.hostd.v1.RegisterRequest
+	3,   // 113: repose.hostd.v1.HostService.Rotate:input_type -> repose.hostd.v1.RegisterRequest
+	6,   // 114: repose.hostd.v1.HostService.Session:input_type -> repose.hostd.v1.HostMessage
+	88,  // 115: repose.hostd.v1.HostService.GetParkPublicKey:input_type -> repose.hostd.v1.GetParkPublicKeyRequest
+	90,  // 116: repose.hostd.v1.HostService.UnwrapParkKey:input_type -> repose.hostd.v1.UnwrapParkKeyRequest
+	92,  // 117: repose.hostd.v1.HostService.PresignSnapshot:input_type -> repose.hostd.v1.PresignSnapshotRequest
+	4,   // 118: repose.hostd.v1.HostService.Register:output_type -> repose.hostd.v1.RegisterResponse
+	4,   // 119: repose.hostd.v1.HostService.Rotate:output_type -> repose.hostd.v1.RegisterResponse
+	5,   // 120: repose.hostd.v1.HostService.Session:output_type -> repose.hostd.v1.ApiMessage
+	89,  // 121: repose.hostd.v1.HostService.GetParkPublicKey:output_type -> repose.hostd.v1.GetParkPublicKeyResponse
+	91,  // 122: repose.hostd.v1.HostService.UnwrapParkKey:output_type -> repose.hostd.v1.UnwrapParkKeyResponse
+	95,  // 123: repose.hostd.v1.HostService.PresignSnapshot:output_type -> repose.hostd.v1.PresignSnapshotResponse
+	118, // [118:124] is the sub-list for method output_type
+	112, // [112:118] is the sub-list for method input_type
+	112, // [112:112] is the sub-list for extension type_name
+	112, // [112:112] is the sub-list for extension extendee
+	0,   // [0:112] is the sub-list for field type_name
 }
 
 func init() { file_repose_hostd_v1_hostd_proto_init() }
@@ -9504,13 +10256,14 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_repose_hostd_v1_hostd_proto_rawDesc), len(file_repose_hostd_v1_hostd_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   91,
+			NumEnums:      1,
+			NumMessages:   100,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_repose_hostd_v1_hostd_proto_goTypes,
 		DependencyIndexes: file_repose_hostd_v1_hostd_proto_depIdxs,
+		EnumInfos:         file_repose_hostd_v1_hostd_proto_enumTypes,
 		MessageInfos:      file_repose_hostd_v1_hostd_proto_msgTypes,
 	}.Build()
 	File_repose_hostd_v1_hostd_proto = out.File

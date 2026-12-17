@@ -103,11 +103,11 @@ Your global git settings and gitignore are copied, without credential helpers, s
 ## What repose stores
 
 - Your account (GitHub login, email), and each project's name, git remote, size, state, configuration and build logs.
-- Secrets, encrypted with a key for your account that is itself protected by Azure Key Vault.
+- Secrets, encrypted with a per-account data key wrapped by our cloud KMS (Azure Key Vault during our migration to AWS KMS).
 - Connectors: names, addresses and role ARNs, and tokens sealed so that only the connector proxy on repose's servers can open them. Every grant, with who gave it.
 - Once a minute, whether the machine runs, its CPU, memory, network and disk use, and the names of running processes (never their arguments or environment). Agent events, and the messages and questions agents send you, with your answers.
 
 Never stored ([full list](/privacy)): your code, prompts, terminal contents, or files on the machine.
 
-While a machine is frozen, or its server restarts, its memory, secrets included, is kept encrypted on that server.
+While a machine is frozen or its server restarts, its memory, secrets included, stays encrypted on that server. The server wraps each memory image key offline with our KMS public key bound to that host, and our control plane unwraps the key over mTLS when the machine wakes without storing the key or the memory image.
 

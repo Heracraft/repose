@@ -39,20 +39,12 @@ func (a *App) setupConnectors(ctx context.Context) error {
 		}}
 		c.Proxy = connproxyclient.New(a.cfg.ConnectorProxyURL, hc)
 	}
-	switch {
-	case a.cfg.OIDCKeyVaultURL != "":
-		s, err := oidc.NewAzureSigner(a.cfg.OIDCKeyVaultURL, a.cfg.OIDCKeyName, nil)
-		if err != nil {
-			return err
-		}
-		c.Issuer = oidc.New(a.cfg.OIDCIssuer, s)
-	case a.cfg.Dev:
-		s, err := oidc.NewLocalSigner("dev")
-		if err != nil {
-			return err
-		}
-		a.log.Warn("REPOSE_DEV=1: the OIDC issuer signs with an in-memory key", "event", "dev_oidc")
-		c.Issuer = oidc.New(a.cfg.OIDCIssuer, s)
+	oidcSigner, err := a.setupOIDCSigner(ctx)
+	if err != nil {
+		return err
+	}
+	if oidcSigner != nil {
+		c.Issuer = oidc.New(a.cfg.OIDCIssuer, oidcSigner)
 	}
 	if a.cfg.STSEndpoint != "" {
 		c.STS = &connectors.HTTPSTS{Endpoint: a.cfg.STSEndpoint}

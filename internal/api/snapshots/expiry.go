@@ -13,12 +13,16 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/api/metrics"
@@ -270,10 +274,17 @@ func (e *Expiry) UpdateAgeGauge(ctx context.Context) {
 	e.m.SnapshotAgeSeconds.Set(e.Now().Sub(*oldest).Seconds())
 }
 
-// AzureBlob deletes from the repose-snapshots container.
+// AzureBlob deletes from and mints short-lived User Delegation SAS read URLs
+// for the repose-snapshots container.
 type AzureBlob struct {
-	client    *azblob.Client
-	container string
+	client     *azblob.Client
+	container  string
+	presignTTL time.Duration
+	now        func() time.Time
+
+	udkMu     sync.Mutex
+	udk       *service.UserDelegationCredential
+	udkExpiry time.Time
 }
 
 // NewAzureBlob connects with the environment's identity; accountURL is
@@ -293,10 +304,19 @@ func NewAzureBlob(accountURL, container string, cred azcore.TokenCredential) (*A
 	if err != nil {
 		return nil, err
 	}
+	return newAzureBlobWithClient(client, container), nil
+}
+
+func newAzureBlobWithClient(client *azblob.Client, container string) *AzureBlob {
 	if container == "" {
 		container = "repose-snapshots"
 	}
-	return &AzureBlob{client: client, container: container}, nil
+	return &AzureBlob{
+		client:     client,
+		container:  container,
+		presignTTL: DefaultPresignTTL,
+		now:        time.Now,
+	}
 }
 
 // Delete implements BlobStore.
@@ -306,4 +326,87 @@ func (a *AzureBlob) Delete(ctx context.Context, path string) error {
 		return nil
 	}
 	return err
+}
+
+// Stat checks whether path exists in the Azure container and returns its size
+// and ETag. Implements FallbackBlob.
+func (a *AzureBlob) Stat(ctx context.Context, path string) (BlobStat, error) {
+	bc := a.client.ServiceClient().NewContainerClient(a.container).NewBlobClient(path)
+	props, err := bc.GetProperties(ctx, &blob.GetPropertiesOptions{})
+	if err != nil {
+		if bloberror.HasCode(err, bloberror.BlobNotFound) {
+			return BlobStat{}, nil
+		}
+		var re *azcore.ResponseError
+		if errors.As(err, &re) && re.StatusCode == 404 {
+			return BlobStat{}, nil
+		}
+		return BlobStat{}, fmt.Errorf("azure blob stat: %w", err)
+	}
+	if props.ContentLength == nil || props.ETag == nil {
+		return BlobStat{}, errors.New("azure blob stat: missing length or ETag")
+	}
+	return BlobStat{
+		Exists:    true,
+		SizeBytes: *props.ContentLength,
+		Version:   string(*props.ETag),
+		Backend:   BackendAzure,
+	}, nil
+}
+
+const (
+	azureUDKLifetime = 2 * time.Hour
+	azureUDKRenewAt  = 30 * time.Minute
+)
+
+func (a *AzureBlob) userDelegationCredential(ctx context.Context) (*service.UserDelegationCredential, error) {
+	a.udkMu.Lock()
+	defer a.udkMu.Unlock()
+
+	now := a.now().UTC()
+	if a.udk != nil && now.Add(azureUDKRenewAt).Before(a.udkExpiry) {
+		return a.udk, nil
+	}
+	start := now.Add(-5 * time.Minute).Format(sas.TimeFormat)
+	expiryTime := now.Add(azureUDKLifetime)
+	expiry := expiryTime.Format(sas.TimeFormat)
+	udk, err := a.client.ServiceClient().GetUserDelegationCredential(ctx, service.KeyInfo{
+		Start:  &start,
+		Expiry: &expiry,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("azure user delegation key (requires storage-account Storage Blob Delegator role): %w", err)
+	}
+	a.udk = udk
+	a.udkExpiry = expiryTime
+	return udk, nil
+}
+
+// PresignDownload mints a short-lived (15-minute), read-only, single-blob
+// Azure User Delegation SAS URL (BF-3). Implements FallbackBlob.
+func (a *AzureBlob) PresignDownload(ctx context.Context, path string) (string, int64, string, error) {
+	udk, err := a.userDelegationCredential(ctx)
+	if err != nil {
+		return "", 0, "", err
+	}
+	now := a.now().UTC()
+	ttl := a.presignTTL
+	if ttl <= 0 {
+		ttl = DefaultPresignTTL
+	}
+	expiry := now.Add(ttl)
+	perms := sas.BlobPermissions{Read: true}
+	qp, err := sas.BlobSignatureValues{
+		Protocol:      sas.ProtocolHTTPS,
+		StartTime:     now.Add(-time.Minute),
+		ExpiryTime:    expiry,
+		Permissions:   perms.String(),
+		ContainerName: a.container,
+		BlobName:      path,
+	}.SignWithUserDelegation(udk)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("azure sign user delegation sas: %w", err)
+	}
+	bc := a.client.ServiceClient().NewContainerClient(a.container).NewBlobClient(path)
+	return bc.URL() + "?" + qp.Encode(), expiry.Unix(), BackendAzure, nil
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/heracraft/repose/internal/connproxy"
 	"github.com/heracraft/repose/internal/hostd/park"
+	"github.com/heracraft/repose/internal/keys"
 	"github.com/heracraft/repose/internal/obs"
 )
 
@@ -39,11 +40,21 @@ type config struct {
 	Cert, Key     []byte // CONNECTOR_PROXY_CERT, _KEY: the server certificate
 	ClientCert    []byte // CONNECTOR_PROXY_CLIENT_CERT, _KEY: common name connector-proxy
 	ClientKey     []byte
-	VaultURL      string // CONNECTOR_PROXY_KEYVAULT_URL
-	WrapKeyName   string // CONNECTOR_PROXY_WRAP_KEY, connector-wrap
-	WrapKeyFile   string // CONNECTOR_PROXY_WRAP_KEY_FILE: an RSA PEM instead of Key Vault (staging, tests)
-	RootKey       []string
-	LogLevel      string
+
+	// Pluggable seed wrapping key backend (DECISIONS I-2592, I-2594).
+	KeyBackend         string // CONNECTOR_PROXY_KEY_BACKEND: aws-kms | azure-kv | file
+	KMSKeyID           string // CONNECTOR_PROXY_KMS_KEY_ID
+	AWSRegion          string // AWS_REGION
+	KeyFileDir         string // CONNECTOR_PROXY_KEY_FILE_DIR (e.g. /var/lib/repose/keys/connector)
+	KeyFilePrimary     string // CONNECTOR_PROXY_KEY_FILE_PRIMARY
+	KeyFileAutoInit    bool   // CONNECTOR_PROXY_KEY_FILE_AUTO_INIT=1
+	VaultURL           string // CONNECTOR_PROXY_KEYVAULT_URL
+	WrapKeyName        string // CONNECTOR_PROXY_WRAP_KEY, connector-wrap
+	WrapKeyFile        string // CONNECTOR_PROXY_WRAP_KEY_FILE: legacy single RSA PEM (staging, tests)
+	FallbackVaultURL   string // CONNECTOR_PROXY_FALLBACK_KEYVAULT_URL
+	FallbackWrapKey    string // CONNECTOR_PROXY_FALLBACK_WRAP_KEY
+	RootKey            []string
+	LogLevel           string
 }
 
 // value reads NAME, or the file NAME_FILE names.
@@ -61,50 +72,98 @@ func env(name, def string) string {
 	return def
 }
 
-func loadConfig() (config, error) {
+func loadConfig(rewrapMode bool) (config, error) {
+	wrapKeyName := env("CONNECTOR_PROXY_WRAP_KEY", "connector-wrap")
 	c := config{
-		Listen:        env("CONNECTOR_PROXY_LISTEN", ":8446"),
-		HealthListen:  env("CONNECTOR_PROXY_HEALTH_LISTEN", "127.0.0.1:8447"),
-		MetricsListen: os.Getenv("CONNECTOR_PROXY_METRICS_LISTEN"),
-		APIURL:        os.Getenv("CONNECTOR_PROXY_API_URL"),
-		APIServerName: os.Getenv("CONNECTOR_PROXY_API_SERVER_NAME"),
-		VaultURL:      os.Getenv("CONNECTOR_PROXY_KEYVAULT_URL"),
-		WrapKeyName:   env("CONNECTOR_PROXY_WRAP_KEY", "connector-wrap"),
-		WrapKeyFile:   os.Getenv("CONNECTOR_PROXY_WRAP_KEY_FILE"),
-		RootKey:       strings.Split(os.Getenv("CONNECTOR_PROXY_ROOT_KEY"), ","),
-		LogLevel:      env("LOG_LEVEL", "info"),
+		Listen:           env("CONNECTOR_PROXY_LISTEN", ":8446"),
+		HealthListen:     env("CONNECTOR_PROXY_HEALTH_LISTEN", "127.0.0.1:8447"),
+		MetricsListen:    os.Getenv("CONNECTOR_PROXY_METRICS_LISTEN"),
+		APIURL:           os.Getenv("CONNECTOR_PROXY_API_URL"),
+		APIServerName:    os.Getenv("CONNECTOR_PROXY_API_SERVER_NAME"),
+		KeyBackend:       strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_KEY_BACKEND")),
+		KMSKeyID:         strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_KMS_KEY_ID")),
+		AWSRegion:        strings.TrimSpace(os.Getenv("AWS_REGION")),
+		KeyFileDir:       strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_KEY_FILE_DIR")),
+		KeyFilePrimary:   strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_KEY_FILE_PRIMARY")),
+		KeyFileAutoInit:  os.Getenv("CONNECTOR_PROXY_KEY_FILE_AUTO_INIT") == "1",
+		VaultURL:         strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_KEYVAULT_URL")),
+		WrapKeyName:      wrapKeyName,
+		WrapKeyFile:      strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_WRAP_KEY_FILE")),
+		FallbackVaultURL: strings.TrimSpace(os.Getenv("CONNECTOR_PROXY_FALLBACK_KEYVAULT_URL")),
+		FallbackWrapKey:  env("CONNECTOR_PROXY_FALLBACK_WRAP_KEY", wrapKeyName),
+		RootKey:          strings.Split(os.Getenv("CONNECTOR_PROXY_ROOT_KEY"), ","),
+		LogLevel:         env("LOG_LEVEL", "info"),
 	}
 	var err error
-	for _, v := range []struct {
+	reqVars := []struct {
 		name string
 		dst  *[]byte
-	}{{"CONNECTOR_PROXY_CA", &c.CA}, {"CONNECTOR_PROXY_CERT", &c.Cert}, {"CONNECTOR_PROXY_KEY", &c.Key},
-		{"CONNECTOR_PROXY_CLIENT_CERT", &c.ClientCert}, {"CONNECTOR_PROXY_CLIENT_KEY", &c.ClientKey}} {
+		need bool
+	}{
+		{"CONNECTOR_PROXY_CA", &c.CA, true},
+		{"CONNECTOR_PROXY_CERT", &c.Cert, !rewrapMode},
+		{"CONNECTOR_PROXY_KEY", &c.Key, !rewrapMode},
+		{"CONNECTOR_PROXY_CLIENT_CERT", &c.ClientCert, true},
+		{"CONNECTOR_PROXY_CLIENT_KEY", &c.ClientKey, true},
+	}
+	for _, v := range reqVars {
 		if *v.dst, err = value(v.name); err != nil {
 			return c, fmt.Errorf("%s: %w", v.name, err)
 		}
-		if len(*v.dst) == 0 {
+		if v.need && len(*v.dst) == 0 {
 			return c, fmt.Errorf("%s is required", v.name)
 		}
 	}
 	if c.APIURL == "" {
 		return c, errors.New("CONNECTOR_PROXY_API_URL is required")
 	}
-	if c.VaultURL == "" && c.WrapKeyFile == "" {
-		return c, errors.New("CONNECTOR_PROXY_KEYVAULT_URL (or CONNECTOR_PROXY_WRAP_KEY_FILE) is required")
+	if _, err := resolveKeyBackend(c); err != nil {
+		return c, err
 	}
 	return c, nil
+}
+
+func resolveKeyBackend(c config) (string, error) {
+	b := c.KeyBackend
+	if b == "" {
+		switch {
+		case c.VaultURL != "":
+			b = keys.BackendAzureKV
+		case c.WrapKeyFile != "":
+			b = keys.BackendFile
+		default:
+			return "", errors.New("CONNECTOR_PROXY_KEY_BACKEND is required (aws-kms, azure-kv, or file), or set CONNECTOR_PROXY_KEYVAULT_URL (legacy)")
+		}
+	}
+	switch b {
+	case keys.BackendAWSKMS:
+		if c.KMSKeyID == "" {
+			return "", errors.New("CONNECTOR_PROXY_KMS_KEY_ID is required when CONNECTOR_PROXY_KEY_BACKEND=aws-kms")
+		}
+	case keys.BackendAzureKV:
+		if c.VaultURL == "" {
+			return "", errors.New("CONNECTOR_PROXY_KEYVAULT_URL is required when CONNECTOR_PROXY_KEY_BACKEND=azure-kv")
+		}
+	case keys.BackendFile:
+		if c.KeyFileDir == "" && c.WrapKeyFile == "" {
+			return "", errors.New("CONNECTOR_PROXY_KEY_FILE_DIR (or legacy CONNECTOR_PROXY_WRAP_KEY_FILE) is required when CONNECTOR_PROXY_KEY_BACKEND=file")
+		}
+	default:
+		return "", fmt.Errorf("CONNECTOR_PROXY_KEY_BACKEND must be aws-kms, azure-kv, or file (got %q)", b)
+	}
+	return b, nil
 }
 
 func main() {
 	fs := flag.NewFlagSet("connector-proxy", flag.ExitOnError)
 	healthcheck := fs.Bool("healthcheck", false, "probe this container's health listener and exit 0 when healthy (the image has no shell or curl)")
+	rewrap := fs.Bool("rewrap", false, "re-wrap non-retired key seeds under the primary key backend without changing box_public, chain_mac, or CONNECTOR_PROXY_ROOT_KEY")
 	_ = fs.Parse(os.Args[1:]) // ExitOnError: a bad flag exits before this returns
 	if *healthcheck {
 		os.Exit(probe())
 	}
 	harden()
-	cfg, err := loadConfig()
+	cfg, err := loadConfig(*rewrap)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connector-proxy:", err)
 		os.Exit(2)
@@ -116,6 +175,14 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	if *rewrap {
+		if err := runRewrap(ctx, cfg, log); err != nil {
+			log.Error("connector proxy rewrap failed", "event", "connector_proxy_key", "outcome", "rewrap_failed", "err", err.Error())
+			fmt.Fprintln(os.Stderr, "connector-proxy --rewrap:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx, cfg, log); err != nil {
 		log.Error("connector proxy stopped", "event", "shutdown", "err", err.Error())
 		os.Exit(1)
@@ -142,36 +209,109 @@ func probe() int {
 // at start; the proxy serves nothing until it has a key.
 const keyRetry = 5 * time.Second
 
-func run(ctx context.Context, cfg config, log *slog.Logger) error {
+func buildAPIClient(cfg config) (*connproxy.APIClient, *x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(cfg.CA) {
-		return errors.New("CONNECTOR_PROXY_CA holds no certificate")
-	}
-	srvCert, err := tls.X509KeyPair(cfg.Cert, cfg.Key)
-	if err != nil {
-		return fmt.Errorf("server certificate: %w", err)
+		return nil, nil, errors.New("CONNECTOR_PROXY_CA holds no certificate")
 	}
 	cliCert, err := tls.X509KeyPair(cfg.ClientCert, cfg.ClientKey)
 	if err != nil {
-		return fmt.Errorf("client certificate: %w", err)
+		return nil, nil, fmt.Errorf("client certificate: %w", err)
 	}
 	api := connproxy.NewAPIClient(cfg.APIURL, &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 		TLSClientConfig:   &tls.Config{Certificates: []tls.Certificate{cliCert}, RootCAs: pool, ServerName: cfg.APIServerName, MinVersion: tls.VersionTLS13},
 		ForceAttemptHTTP2: true, Proxy: nil, TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 90 * time.Second,
 	}})
-	var wrap connproxy.Wrapper
-	if cfg.WrapKeyFile != "" {
-		wrap = &park.FileKey{Path: cfg.WrapKeyFile}
-		log.Warn("seed wrapped with a key file, not Key Vault", "event", "start", "part", "keys")
-	} else {
-		// The app registration's client secret is in AZURE_CLIENT_ID,
-		// AZURE_TENANT_ID and AZURE_CLIENT_SECRET: the default credential
-		// chain reads them first (the control VM has no managed identity).
-		kv, err := park.NewKeyVault(cfg.VaultURL, cfg.WrapKeyName, "")
+	return api, pool, nil
+}
+
+func buildWrapper(ctx context.Context, cfg config, log *slog.Logger) (connproxy.Wrapper, error) {
+	backend, err := resolveKeyBackend(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var primary keys.PublicWrapper
+	switch backend {
+	case keys.BackendAWSKMS:
+		client, err := keys.NewAWSKMSClient(ctx, cfg.AWSRegion)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		wrap = kv
+		primary, err = keys.NewAWSKMSAsymmetric(client, cfg.KMSKeyID)
+		if err != nil {
+			return nil, err
+		}
+	case keys.BackendAzureKV:
+		primary, err = keys.NewAzureKVWrapper(cfg.VaultURL, cfg.WrapKeyName, nil)
+		if err != nil {
+			return nil, err
+		}
+	case keys.BackendFile:
+		if cfg.KeyFileDir != "" {
+			primary, err = keys.NewFileWrapper(cfg.KeyFileDir, keys.FileOptions{
+				Primary:  cfg.KeyFilePrimary,
+				AutoInit: cfg.KeyFileAutoInit,
+			})
+			if err != nil {
+				return nil, err
+			}
+			log.Warn("seed wrapped with local file key directory, not cloud KMS", "event", "start", "part", "keys")
+		} else {
+			log.Warn("seed wrapped with a legacy key file, not cloud KMS", "event", "start", "part", "keys")
+			return &park.FileKey{Path: cfg.WrapKeyFile}, nil
+		}
+	}
+
+	var unwrap keys.Wrapper = primary
+	if cfg.FallbackVaultURL != "" && backend != keys.BackendAzureKV {
+		fb, err := keys.NewAzureKVWrapper(cfg.FallbackVaultURL, cfg.FallbackWrapKey, nil)
+		if err != nil {
+			return nil, fmt.Errorf("fallback azure key vault: %w", err)
+		}
+		mw, err := keys.NewMultiWrapper(primary, map[string]keys.Wrapper{
+			keys.BackendAzureKV: fb,
+			"":                  fb, // legacy unprefixed 32-hex Azure KV versions
+		})
+		if err != nil {
+			return nil, err
+		}
+		unwrap = mw
+	}
+	return keys.NewOfflineWrapperWithFallback(primary, unwrap)
+}
+
+func runRewrap(ctx context.Context, cfg config, log *slog.Logger) error {
+	api, _, err := buildAPIClient(cfg)
+	if err != nil {
+		return err
+	}
+	wrap, err := buildWrapper(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	res, err := connproxy.RewrapKeys(ctx, api, wrap, cfg.RootKey)
+	if err != nil {
+		return err
+	}
+	log.Info("connector proxy keys rewrapped", "event", "connector_proxy_key", "outcome", "rewrapped",
+		"total", res.Total, "rewrapped", res.Rewrapped, "skipped", res.Skipped)
+	fmt.Printf("rewrapped %d of %d key row(s) (%d already current) under %s; CONNECTOR_PROXY_ROOT_KEY unchanged\n",
+		res.Rewrapped, res.Total, res.Skipped, res.TargetVersion)
+	return nil
+}
+
+func run(ctx context.Context, cfg config, log *slog.Logger) error {
+	api, pool, err := buildAPIClient(cfg)
+	if err != nil {
+		return err
+	}
+	srvCert, err := tls.X509KeyPair(cfg.Cert, cfg.Key)
+	if err != nil {
+		return fmt.Errorf("server certificate: %w", err)
+	}
+	wrap, err := buildWrapper(ctx, cfg, log)
+	if err != nil {
+		return err
 	}
 
 	lists := connproxy.NewLists(nil)

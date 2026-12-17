@@ -37,8 +37,13 @@ const ApplianceVersion = "/etc/repose/appliance-version"
 const HostdEnv = "/etc/repose/hostd.env"
 
 // InstallerHeader is the first line ops/install-host-x86.sh writes into
-// hostd.env.
+// hostd.env on an owned host.
 const InstallerHeader = "# hostd's flags on an x86 host (ops/install-host-x86.sh"
+
+// FleetInstallerHeader is the first line ops/install-host-x86.sh --fleet writes
+// into hostd.env. A fleet host is never eligible for owned-host files, units,
+// or --owned-host (DECISIONS I-2595).
+const FleetInstallerHeader = "# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)"
 
 // OwnedFlag is the flag a host its user owns runs with (I-1626).
 const OwnedFlag = "--owned-host"
@@ -60,12 +65,18 @@ var files = []file{
 	{"host/bin/repose-hostd-update", "/usr/local/lib/repose/repose-hostd-update", 0o755},
 	{"host/systemd/repose-hostd-update.service", "/etc/systemd/system/repose-hostd-update.service", 0o644},
 	{"host/etc/repose/channel.pub", "/etc/repose/channel.pub", 0o644},
+	// WireGuard watchdog with DNS re-resolution (DECISIONS I-2595): delivered
+	// to existing x86 owned hosts on their next hostd update so edge IP flips
+	// reconnect without manual SSH.
+	{"host/bin/repose-wg-watchdog", "/usr/local/lib/repose/repose-wg-watchdog", 0o755},
+	{"host/systemd/repose-wg-watchdog.service", "/etc/systemd/system/repose-wg-watchdog.service", 0o644},
+	{"host/systemd/repose-wg-watchdog.timer", "/etc/systemd/system/repose-wg-watchdog.timer", 0o644},
 }
 
 // units are enabled and started once their files are in place: the
 // snapshot volume moves what the root holds onto it before hostd writes
 // another snapshot (hostd has started nothing yet when Ensure runs).
-var units = []string{"repose-zram.service", "repose-snapshots-volume.service"}
+var units = []string{"repose-zram.service", "repose-snapshots-volume.service", "repose-wg-watchdog.timer"}
 
 // Ensurer is Ensure's surroundings; Root prefixes every path (tests).
 type Ensurer struct {
@@ -88,13 +99,44 @@ type Result struct {
 
 func (e *Ensurer) path(p string) string { return filepath.Join(e.Root, p) }
 
-// Eligible reports whether this host is an appliance or an installer
-// host, and so one Ensure may write to.
-func (e *Ensurer) Eligible() bool {
-	if _, err := os.Stat(e.path(ApplianceVersion)); err == nil {
+// isFleetEnv reports whether hostd.env belongs to a fleet host rather than an
+// owned host: either it carries FleetInstallerHeader, or its HOSTD_ARGS omits
+// --owned-host while passing fleet-only flags (--blob-api, --park-key-api,
+// --blob-url, --park-key-vault).
+func isFleetEnv(b []byte) bool {
+	if bytes.HasPrefix(b, []byte(FleetInstallerHeader)) {
 		return true
 	}
+	var hasOwned, hasFleetFlag bool
+	for _, line := range strings.Split(string(b), "\n") {
+		rest, ok := strings.CutPrefix(line, "HOSTD_ARGS=")
+		if !ok {
+			continue
+		}
+		for _, tok := range strings.Fields(rest) {
+			name, _, _ := strings.Cut(tok, "=")
+			switch name {
+			case OwnedFlag:
+				hasOwned = true
+			case "--blob-api", "--park-key-api", "--blob-url", "--park-key-vault":
+				hasFleetFlag = true
+			}
+		}
+	}
+	return hasFleetFlag && !hasOwned
+}
+
+// Eligible reports whether this host is an owned appliance or an owned x86
+// installer host, and so one Ensure may write to. Fleet hosts (NixOS or
+// ops/install-host-x86.sh --fleet) are never eligible (DECISIONS I-2595).
+func (e *Ensurer) Eligible() bool {
 	b, err := os.ReadFile(e.path(HostdEnv))
+	if err == nil && isFleetEnv(b) {
+		return false
+	}
+	if _, statErr := os.Stat(e.path(ApplianceVersion)); statErr == nil {
+		return true
+	}
 	return err == nil && bytes.HasPrefix(b, []byte(InstallerHeader))
 }
 
@@ -137,7 +179,7 @@ func (e *Ensurer) Ensure(ctx context.Context) (Result, error) {
 			return res, fmt.Errorf("host file %s: %w", f.dst, err)
 		}
 		res.Written = append(res.Written, f.dst)
-		if strings.HasSuffix(f.dst, ".service") {
+		if strings.HasSuffix(f.dst, ".service") || strings.HasSuffix(f.dst, ".timer") {
 			changedUnits = true
 		}
 		e.Log.Info("host file written", "event", "host_file", "part", filepath.Base(f.dst), "bytes", len(want))

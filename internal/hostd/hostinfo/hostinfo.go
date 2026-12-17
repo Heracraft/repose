@@ -324,22 +324,8 @@ func archFor(goarch string) string {
 // host that is a Mac as one (DECISIONS I-1746).
 func OS() string { return runtime.GOOS }
 
-// Collect builds the HostInfo message.
+// Collect builds the HostInfo message with default (no-override) fact
+// detection.
 func Collect(ctx context.Context, r shell.Runner, l lvm.LVM) *hostdv1.HostInfo {
-	info := &hostdv1.HostInfo{Vcpus: uint32(runtime.NumCPU()), Cores: PhysicalCores(), Arch: Arch(), Os: OS()}
-	info.Hostname, _ = os.Hostname() // an unreadable hostname is reported as empty
-	info.MemBytes, _, _ = MemInfo()  // same
-	info.Sku = SKU(ctx)
-	if sys, err := os.Readlink("/run/current-system"); err == nil {
-		info.NixosSystem = sys
-	}
-	if res, err := r.Run(ctx, "cloud-hypervisor", "--version"); err == nil {
-		info.ChVersion = strings.TrimSpace(string(res.Stdout))
-	}
-	if l != nil {
-		if size, _, err := l.PoolStats(ctx); err == nil {
-			info.PoolBytes = size
-		}
-	}
-	return info
+	return CollectWithOverrides(ctx, FactOverrides{}, r, l)
 }

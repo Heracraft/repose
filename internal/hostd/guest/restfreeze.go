@@ -433,6 +433,7 @@ func (m *Manager) thawRest(ctx context.Context, g *state.Guest, sock string) (ti
 		defer wg.Done()
 		st := m.d.Now()
 		uctx, ucancel := context.WithTimeout(subCtx, fc.UnwrapTimeout)
+		uctx = park.WithUnwrapAudit(uctx, id, park.UnwrapReasonThaw)
 		key, uerr := m.d.Park.Sealer.Unwrap(uctx, rec.WrappedKey, rec.KeyID)
 		ucancel()
 		if uerr != nil {

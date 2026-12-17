@@ -1,0 +1,139 @@
+#!/bin/bash
+# Watch the WireGuard tunnel to the edge: when it goes one-way (sending with no
+# reply past staleAfter), rebind the local UDP socket AND re-resolve the edge
+# endpoint hostname from host.json (or hub.json before registration) without
+# tearing down wg0 or its routes (DECISIONS I-1068, I-2595).
+#
+# NEVER run `wg show <iface> dump` here: its first field is the interface's
+# private key. `latest-handshakes` and `transfer` carry no secret.
+set -euo pipefail
+
+iface=${REPOSE_WG_IFACE:-wg0}
+stale=${REPOSE_WG_STALE:-180}
+minInterval=${REPOSE_WG_MIN_INTERVAL:-600}
+hostJson=${REPOSE_HOST_JSON:-/var/lib/repose/hostd/host.json}
+hubJson=${REPOSE_HUB_JSON:-/run/repose/hub.json}
+stateDir=${REPOSE_WG_STATE_DIR:-/run/repose}
+textfileDir=${REPOSE_TEXTFILE_DIR:-/var/lib/node_exporter/textfile}
+
+state=$stateDir/wg-watchdog.state
+stamp=$stateDir/wg-watchdog.last-rebind
+count=$stateDir/wg-watchdog.rebinds
+out=$textfileDir/repose_wg_watchdog.prom
+
+mkdir -p "$stateDir"
+now=${REPOSE_WG_NOW:-$(date -u +%s)}
+
+if ! wg show "$iface" >/dev/null 2>&1; then
+  rm -f "$out" 2>/dev/null || true
+  exit 0
+fi
+
+handshakes=$(wg show "$iface" latest-handshakes)
+transfer=$(wg show "$iface" transfer)
+
+one_way=0
+worst_age=0
+next="$state.next"
+: > "$next"
+while IFS=$'\t' read -r peer hs; do
+  [ -n "$peer" ] || continue
+  rxtx=$(echo "$transfer" | awk -F'\t' -v p="$peer" '$1 == p { print $2 + 0, $3 + 0 }')
+  rx=$(echo "$rxtx" | awk '{print $1 + 0}')
+  tx=$(echo "$rxtx" | awk '{print $2 + 0}')
+
+  # A peer that has never handshaked reports 0; treat as stale so a tunnel
+  # that never came up still counts.
+  if [ "$hs" -gt 0 ] 2>/dev/null; then age=$((now - hs)); else age=$stale; fi
+  if [ "$age" -lt 0 ]; then age=0; fi
+  if [ "$age" -gt "$worst_age" ]; then worst_age=$age; fi
+
+  prev=$(awk -v p="$peer" '$1 == p { print $2, $3 }' "$state" 2>/dev/null || true)
+  if [ -n "$prev" ]; then
+    prx=$(echo "$prev" | awk '{print $1 + 0}')
+    ptx=$(echo "$prev" | awk '{print $2 + 0}')
+    if [ "$age" -ge "$stale" ] && [ "$tx" -gt "$ptx" ] && [ "$rx" -le "$prx" ]; then
+      one_way=1
+    fi
+  fi
+  printf '%s\t%s\t%s\n' "$peer" "$rx" "$tx" >> "$next"
+done <<< "$handshakes"
+
+mv "$next" "$state"
+
+# Read the configured edge peer and hostname endpoint from host.json (or
+# hub.json before registration) so `wg set` re-resolves DNS on IP changes.
+read_edge_peer() {
+  local src="" prefix=""
+  if [ -s "$hostJson" ]; then
+    src=$hostJson
+    prefix=".wg"
+  elif [ -s "$hubJson" ]; then
+    src=$hubJson
+    prefix=""
+  else
+    return 1
+  fi
+  edge_pub=$(jq -r "${prefix}.edge_pubkey // empty" "$src" 2>/dev/null || true)
+  edge_ep=$(jq -r "${prefix}.edge_endpoint // empty" "$src" 2>/dev/null || true)
+  [ -n "$edge_pub" ] && [ -n "$edge_ep" ]
+}
+
+rebinds=$(cat "$count" 2>/dev/null || echo 0)
+last=$(cat "$stamp" 2>/dev/null || echo 0)
+rebound=0
+failed=0
+if [ "$one_way" = 1 ] && [ $((now - last)) -ge "$minInterval" ]; then
+  ok=1
+  if ! wg set "$iface" listen-port 0; then
+    ok=0
+  fi
+  edge_pub=""
+  edge_ep=""
+  if read_edge_peer; then
+    if ! wg set "$iface" peer "$edge_pub" endpoint "$edge_ep"; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" = 1 ]; then
+    rebinds=$((rebinds + 1))
+    rebound=1
+    echo "$now" > "$stamp"
+    echo "$rebinds" > "$count"
+    if [ -n "$edge_ep" ]; then
+      echo "wg-watchdog: $iface sent with no reply for ${worst_age}s; rebound socket and re-resolved endpoint $edge_ep (rebind $rebinds)"
+    else
+      echo "wg-watchdog: $iface sent with no reply for ${worst_age}s; rebound the socket (rebind $rebinds)"
+    fi
+  else
+    failed=1
+    echo "wg-watchdog: $iface looks one-way and the rebind/re-resolve failed" >&2
+  fi
+elif [ "$one_way" = 1 ]; then
+  echo "wg-watchdog: $iface still looks one-way ${worst_age}s; rate limited, $((minInterval - (now - last)))s to the next rebind"
+fi
+
+if [ -d "$textfileDir" ]; then
+  tmp="$out.tmp"
+  {
+    echo "# HELP repose_host_wg_one_way 1 when the host is sending on the tunnel and receiving nothing (DECISIONS I-1068)."
+    echo "# TYPE repose_host_wg_one_way gauge"
+    echo "repose_host_wg_one_way $one_way"
+    echo "# HELP repose_host_wg_handshake_age_seconds Seconds since the oldest peer handshake on the tunnel."
+    echo "# TYPE repose_host_wg_handshake_age_seconds gauge"
+    echo "repose_host_wg_handshake_age_seconds $worst_age"
+    echo "# HELP repose_host_wg_rebinds_total Times this boot the watchdog rebound the WireGuard socket."
+    echo "# TYPE repose_host_wg_rebinds_total counter"
+    echo "repose_host_wg_rebinds_total $rebinds"
+    echo "# HELP repose_host_wg_rebound 1 on the run that rebound the socket, 0 otherwise."
+    echo "# TYPE repose_host_wg_rebound gauge"
+    echo "repose_host_wg_rebound $rebound"
+    echo "# HELP repose_host_wg_rebind_failed 1 when the tunnel looked one-way and the rebind itself failed."
+    echo "# TYPE repose_host_wg_rebind_failed gauge"
+    echo "repose_host_wg_rebind_failed $failed"
+    echo "# HELP repose_host_wg_watchdog_run_seconds Unix time of this watchdog run; stale means the timer stopped, not that the tunnel is well."
+    echo "# TYPE repose_host_wg_watchdog_run_seconds gauge"
+    echo "repose_host_wg_watchdog_run_seconds $now"
+  } > "$tmp"
+  mv "$tmp" "$out"
+fi

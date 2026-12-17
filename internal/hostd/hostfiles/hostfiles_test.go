@@ -109,18 +109,35 @@ func (w *world) enabledAfter() {
 	)
 }
 
-// A fleet host has neither the appliance's version file nor the
-// installer's header, and nothing is read into, written or run there.
+// A fleet host (NixOS or ops/install-host-x86.sh --fleet) is never eligible:
+// across repeated restarts, nothing is written or run, --owned-host is never
+// added, and repose-zram.service / repose-snapshots-volume.service are never
+// installed (DECISIONS I-2595).
 func TestFleetHostGetsNothing(t *testing.T) {
+	const envFleet = `# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)
+HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.herakraft.co --api-ca /etc/repose/api-ca.pem
+HOSTD_ARGS=--blob-api --park --park-key-api --park-write-rate 400 --pause-idle --burst --freeze-after 1h --connector-proxy 10.255.255.1:8446 --nix-mode off --provider aws --region us-east-1
+`
+	const envFleetEditedHeader = `# hostd's flags on an x86 host (ops/install-host-x86.sh, DECISIONS I-1498).
+HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.herakraft.co --api-ca /etc/repose/api-ca.pem
+HOSTD_ARGS=--blob-api --park --park-key-api --nix-mode off
+`
 	for name, files := range map[string]map[string]string{
-		"nixos, no /etc/repose":       {},
-		"a hostd.env of another hand": {"etc/repose/hostd.env": "HOSTD_ARGS=--snapshot-dir /x\n"},
+		"nixos, no /etc/repose":                 {},
+		"a hostd.env of another hand":           {HostdEnv: "HOSTD_ARGS=--snapshot-dir /x\n"},
+		"x86 fleet installer":                   {HostdEnv: envFleet},
+		"x86 fleet installer with appliance id": {ApplianceVersion: "2026.12.1\n", HostdEnv: envFleet},
+		"fleet flags without --owned-host":      {HostdEnv: envFleetEditedHeader},
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t, files)
-			res, err := w.e.Ensure(context.Background())
-			if err != nil || res.Eligible || len(res.Written) != 0 || res.Restart {
-				t.Fatalf("res %+v err %v", res, err)
+			before := files[HostdEnv]
+			// Two consecutive starts (double-restart non-regression check).
+			for attempt := 1; attempt <= 2; attempt++ {
+				res, err := w.e.Ensure(context.Background())
+				if err != nil || res.Eligible || len(res.Written) != 0 || res.Restart {
+					t.Fatalf("attempt %d: res %+v err %v", attempt, res, err)
+				}
 			}
 			if len(w.r.Calls) != 0 {
 				t.Fatalf("ran %v", w.r.Calls)
@@ -128,8 +145,18 @@ func TestFleetHostGetsNothing(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(w.root, "usr")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("wrote under /usr")
 			}
-			if b, err := os.ReadFile(filepath.Join(w.root, HostdEnv)); err == nil && strings.Contains(string(b), OwnedFlag) {
-				t.Fatal("hostd.env changed")
+			for _, u := range []string{
+				"etc/systemd/system/repose-zram.service",
+				"etc/systemd/system/repose-snapshots-volume.service",
+			} {
+				if _, err := os.Stat(filepath.Join(w.root, u)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("wrote %s on fleet host", u)
+				}
+			}
+			if b, err := os.ReadFile(filepath.Join(w.root, HostdEnv)); err == nil {
+				if string(b) != before || strings.Contains(string(b), OwnedFlag) {
+					t.Fatalf("hostd.env changed:\n%s", string(b))
+				}
 			}
 		})
 	}

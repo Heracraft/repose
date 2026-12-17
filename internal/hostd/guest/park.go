@@ -1934,9 +1934,10 @@ func (m *Manager) unparkGuest(ctx context.Context, p *unparkPrep) ParkResult {
 }
 
 func (m *Manager) unwrapWithRetry(ctx context.Context, rec *park.Record) ([]byte, error) {
+	uctx := park.WithUnwrapAudit(ctx, rec.GuestID, park.UnwrapReasonUnpark)
 	var last error
 	for {
-		k, err := m.d.Park.Sealer.Unwrap(ctx, rec.WrappedKey, rec.KeyID)
+		k, err := m.d.Park.Sealer.Unwrap(uctx, rec.WrappedKey, rec.KeyID)
 		if err == nil {
 			return k, nil
 		}

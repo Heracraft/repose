@@ -303,6 +303,17 @@ func (s *Server) ConnectorProxyHandler() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}))
+	mux.HandleFunc("POST "+cpc.APIPathKeysRewrap, s.cproxy(func(w http.ResponseWriter, r *http.Request, c *connectors.Service) error {
+		var req cpc.RewrapKeyRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			return errf("invalid", "malformed rewrap request")
+		}
+		if err := c.RewrapKey(r.Context(), req); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}))
 	mux.HandleFunc("POST "+cpc.APIPathEvents, s.cproxy(func(w http.ResponseWriter, r *http.Request, c *connectors.Service) error {
 		var ev cpc.EventsRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&ev); err != nil {
