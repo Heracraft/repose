@@ -325,6 +325,7 @@ export interface WorkspaceStoreAPI {
 	isMachineWaking(slug: string): boolean;
 	wakingTierFor(slug: string): 'paused' | 'frozen' | 'stopped' | undefined;
 	isThreadCachedResting(thread: ThreadSummary): boolean;
+	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean;
 	retryWake(): Promise<void>;
 	cancelWakeView(): void;
 	startDraftThread(machine?: string, opts?: { groupId?: string | null }): void;
@@ -733,6 +734,12 @@ function preserveHydratedAttachments(
 			changed = true;
 			return { ...att, preview_url: cached };
 		}
+		if (att.preview_url?.trim().toLowerCase().startsWith('blob:')) {
+			changed = true;
+			const fallbackUrl =
+				att.url && !api.isEphemeralPreviewUrl(att.url) ? att.url : undefined;
+			return { ...att, preview_url: fallbackUrl };
+		}
 		return att;
 	});
 	return changed ? out : incoming;
@@ -782,6 +789,65 @@ function preserveHydratedThreadDetail(
 		return incoming;
 	}
 	return { ...incoming, turns, queue };
+}
+
+function attachmentHydrationIdentity(att: AttachmentRef): string {
+	return att.id?.trim() || att.url?.trim() || att.preview_url?.trim() || att.name;
+}
+
+function attachmentHydrationKey(machine: string, threadId: string, att: AttachmentRef): string {
+	return `${machine}\0${threadId}\0${attachmentHydrationIdentity(att)}`;
+}
+
+function isUnhydratedImageAttachment(att: AttachmentRef): boolean {
+	if (!att.is_image) return false;
+	if (api.isLiveHostedPreviewUrl(att.preview_url)) return false;
+	const raw = att.url || att.preview_url || '';
+	return raw.startsWith('/api/v1/');
+}
+
+function patchHydratedAttachmentOnList(
+	list: AttachmentRef[] | undefined,
+	identity: string,
+	previewUrl: string
+): AttachmentRef[] | undefined {
+	if (!list || list.length === 0) return list;
+	let changed = false;
+	const out = list.map((att) => {
+		if (attachmentHydrationIdentity(att) === identity && att.preview_url !== previewUrl) {
+			changed = true;
+			return { ...att, preview_url: previewUrl };
+		}
+		return att;
+	});
+	return changed ? out : list;
+}
+
+function patchHydratedAttachmentOnThread(
+	detail: ThreadDetail,
+	identity: string,
+	previewUrl: string
+): ThreadDetail {
+	let turnsChanged = false;
+	const turns = detail.turns.map((turn) => {
+		const nextAtts = patchHydratedAttachmentOnList(turn.attachments, identity, previewUrl);
+		if (nextAtts !== turn.attachments) {
+			turnsChanged = true;
+			return { ...turn, attachments: nextAtts };
+		}
+		return turn;
+	});
+	let queueChanged = false;
+	const queue = detail.queue.map((item) => {
+		const nextAtts = patchHydratedAttachmentOnList(item.attachments, identity, previewUrl);
+		if (nextAtts !== item.attachments) {
+			queueChanged = true;
+			return { ...item, attachments: nextAtts };
+		}
+		return item;
+	});
+	if (!turnsChanged && !queueChanged) return detail;
+	return { ...detail, turns, queue };
 }
 
 function mergeLiveTurnState(machine: string, incoming: Turn, existing: Turn | undefined): Turn {
@@ -1180,6 +1246,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#commandsCache = new Map<string, { at: number; commands: SlashCommandOption[] }>();
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- in-flight wake deduplication table
 	#inFlightWakes = new Map<string, Promise<Machine>>();
+	#hydratingAttachments = $state<Record<string, boolean>>({});
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive hydration deduplication sets
+	#hydratingAttachmentKeys = new Set<string>();
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive settled unhydrated attachment set
+	#settledUnhydratedAttachmentKeys = new Set<string>();
 
 	constructor() {
 		if (isBrowser()) {
@@ -2775,11 +2846,135 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#replaceQueriedMachines(merged.queried);
 	}
 
+	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean {
+		if (!machine || !threadId) return false;
+		return Boolean(this.#hydratingAttachments[attachmentHydrationKey(machine, threadId, att)]);
+	}
+
 	#setActiveThreadDetail(detail: ThreadDetail, fromCache = false): void {
-		this.#activeThread = detail;
+		const resolved = preserveHydratedThreadDetail(detail);
+		this.#activeThread = resolved;
 		this.#activeThreadFromCache = fromCache;
 		if (!fromCache) {
-			workspaceThreadCache.setDetail(detail);
+			workspaceThreadCache.setDetail(resolved);
+		}
+		this.#scheduleThreadAttachmentHydration(resolved);
+	}
+
+	#clearSettledAttachmentsForThread(machine: string, threadId: string): void {
+		const prefix = `${machine}\0${threadId}\0`;
+		for (const key of this.#settledUnhydratedAttachmentKeys) {
+			if (key.startsWith(prefix)) {
+				this.#settledUnhydratedAttachmentKeys.delete(key);
+			}
+		}
+	}
+
+	#markAttachmentHydrationSettled(key: string): void {
+		if (this.#settledUnhydratedAttachmentKeys.size >= 500) {
+			const oldest = this.#settledUnhydratedAttachmentKeys.values().next().value;
+			if (oldest) this.#settledUnhydratedAttachmentKeys.delete(oldest);
+		}
+		this.#settledUnhydratedAttachmentKeys.add(key);
+	}
+
+	#scheduleThreadAttachmentHydration(detail: ThreadDetail): void {
+		if (!api.needsAttachmentHydration()) return;
+		const machine = detail.machine;
+		const threadId = detail.id;
+		if (!machine || !threadId) return;
+		const targetMachine = this.#machines.find((m) => m.slug === machine);
+		if (
+			targetMachine &&
+			(targetMachine.state === 'stopped' ||
+				targetMachine.state === 'destroyed' ||
+				Boolean(targetMachine.resting))
+		) {
+			return;
+		}
+
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral dedupe map
+		const pending = new Map<string, { identity: string; att: AttachmentRef }>();
+		const collect = (list: AttachmentRef[] | undefined) => {
+			if (!list || list.length === 0) return;
+			for (const att of list) {
+				if (!isUnhydratedImageAttachment(att)) continue;
+				if (api.isHostedAttachmentPermanentlyFailed(machine, att)) continue;
+				const key = attachmentHydrationKey(machine, threadId, att);
+				if (
+					this.#hydratingAttachmentKeys.has(key) ||
+					this.#settledUnhydratedAttachmentKeys.has(key) ||
+					pending.has(key)
+				) {
+					continue;
+				}
+				pending.set(key, { identity: attachmentHydrationIdentity(att), att });
+			}
+		};
+		for (const turn of detail.turns) {
+			collect(turn.attachments);
+		}
+		for (const item of detail.queue) {
+			collect(item.attachments);
+		}
+		if (pending.size === 0) return;
+
+		const nextHydrating = { ...this.#hydratingAttachments };
+		for (const key of pending.keys()) {
+			this.#hydratingAttachmentKeys.add(key);
+			nextHydrating[key] = true;
+		}
+		this.#hydratingAttachments = nextHydrating;
+
+		for (const [key, { identity, att }] of pending) {
+			void api
+				.hydrateHostedAttachment(machine, att)
+				.then((hydrated) => {
+					this.#hydratingAttachmentKeys.delete(key);
+					if (this.#hydratingAttachments[key]) {
+						const rest = { ...this.#hydratingAttachments };
+						delete rest[key];
+						this.#hydratingAttachments = rest;
+					}
+					if (api.isLiveHostedPreviewUrl(hydrated.preview_url)) {
+						this.#settledUnhydratedAttachmentKeys.delete(key);
+						const previewUrl = hydrated.preview_url!;
+						if (
+							this.#activeThread &&
+							this.#activeThread.id === threadId &&
+							this.#activeThread.machine === machine
+						) {
+							const patched = patchHydratedAttachmentOnThread(
+								this.#activeThread,
+								identity,
+								previewUrl
+							);
+							if (patched !== this.#activeThread) {
+								this.#activeThread = patched;
+								workspaceThreadCache.setDetail(patched);
+							}
+						} else {
+							const cached = workspaceThreadCache.getDetail(machine, threadId)?.detail;
+							if (cached) {
+								const patched = patchHydratedAttachmentOnThread(cached, identity, previewUrl);
+								if (patched !== cached) {
+									workspaceThreadCache.setDetail(patched);
+								}
+							}
+						}
+					} else {
+						this.#markAttachmentHydrationSettled(key);
+					}
+				})
+				.catch(() => {
+					this.#hydratingAttachmentKeys.delete(key);
+					if (this.#hydratingAttachments[key]) {
+						const rest = { ...this.#hydratingAttachments };
+						delete rest[key];
+						this.#hydratingAttachments = rest;
+					}
+					this.#markAttachmentHydrationSettled(key);
+				});
 		}
 	}
 
@@ -3539,6 +3734,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						}
 					},
 					onReconnect: () => {
+						this.#settledUnhydratedAttachmentKeys.clear();
+						api.clearHostedAttachmentFailureCache();
 						void this.#reconcileAll();
 					},
 					onUnavailable: (err) => {
@@ -3571,6 +3768,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 			},
 			onReconnect: () => {
+				this.#settledUnhydratedAttachmentKeys.clear();
+				api.clearHostedAttachmentFailureCache();
 				void this.#reconcileAll();
 			},
 			onEvent: (event) => {
@@ -4790,6 +4989,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
 		this.#selectedCheckpointOrdinal = null;
+		this.#clearSettledAttachmentsForThread(machine, threadId);
 		this.#draftNewThread = false;
 		this.#findInThreadOpen = false;
 		this.#inspectorFullWidth = false;
@@ -4831,6 +5031,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#workspaceUnavailable?.slug === machine) {
 				this.#workspaceUnavailable = null;
 			}
+			api.clearHostedAttachmentFailureCache();
 
 			// Reconcile the woken machine's live thread list right away, even if the user switched away.
 			const listPromise = api
@@ -5093,6 +5294,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
 		this.#selectedCheckpointOrdinal = null;
+		this.#clearSettledAttachmentsForThread(machine, threadId);
 
 		if (machineChanged) {
 			this.#resetFileViewerForMachineSwitch();
@@ -5948,7 +6150,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#findInThreadOpen = false;
 		this.#activeMachineSlug = thread.machine;
 		this.#activeThreadId = thread.id;
-		this.#activeThread = thread;
+		this.#setActiveThreadDetail(thread, false);
 		this.#upsertThreadSummary(extractSummary(thread));
 		if (isMobileViewport()) {
 			this.#mobileTab = 'chat';
@@ -6800,6 +7002,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#workspaceUnavailable = null;
 				}
 				this.#wakeError = null;
+				api.clearHostedAttachmentFailureCache();
 			}
 			const usesCloud = this.#usesCloudMachineSemantics();
 			if (usesCloud) {

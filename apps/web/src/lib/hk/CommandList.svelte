@@ -6,6 +6,20 @@
 		what: string;
 		/** A "# note" line above it, without the "# ". */
 		note?: string;
+		/**
+		 * False for a step the reader types in their own words (`cd
+		 * <your-project>`): the row has no Copy, and each `<placeholder>`
+		 * is set apart from the literal text.
+		 */
+		copy?: boolean;
+	}
+
+	/** A command cut at its `<placeholders>`, which keep their brackets. */
+	function parts(command: string): { text: string; slot: boolean }[] {
+		return command
+			.split(/(<[^<>]+>)/)
+			.filter(Boolean)
+			.map((text) => ({ text, slot: text.startsWith('<') }));
 	}
 </script>
 
@@ -56,14 +70,25 @@
 				<!-- A tab stop only while the line is wider than the pane. -->
 				<div class="line" use:tabStopWhenScrolls onscroll={markEnd}>
 					{#if c.note}<span class="note"># {c.note}</span>{/if}
-					<code><span class="prompt" aria-hidden="true">$&nbsp;</span>{c.command}</code>
+					{#if c.copy === false}
+						<code class="typed"
+							><span class="prompt" aria-hidden="true">$&nbsp;</span
+							>{#each parts(c.command) as part, i (i)}{#if part.slot}<span class="slot"
+										>{part.text}</span
+									>{:else}{part.text}{/if}{/each}</code
+						>
+					{:else}
+						<code><span class="prompt" aria-hidden="true">$&nbsp;</span>{c.command}</code>
+					{/if}
 				</div>
-				<CopyButton
-					text={c.command}
-					label={narrow.current || compact ? undefined : 'Copy'}
-					ariaLabel="Copy {c.what}"
-					size="sm"
-				/>
+				{#if c.copy !== false}
+					<CopyButton
+						text={c.command}
+						label={narrow.current || compact ? undefined : 'Copy'}
+						ariaLabel="Copy {c.what}"
+						size="sm"
+					/>
+				{/if}
 			</li>
 		{/each}
 	</ul>
@@ -200,5 +225,16 @@
 	.prompt {
 		color: var(--hk-code-muted);
 		user-select: none;
+	}
+	/* A step to type, not to copy: the literal text reads as any other
+	   command, and the placeholder is an outlined slot a step back, so
+	   nobody pastes it as written. */
+	.slot {
+		margin-left: 0.125rem;
+		padding: 0.0625rem 0.3125rem;
+		border: 1px dashed var(--hk-code-scrollbar);
+		border-radius: var(--hk-radius-xs);
+		font-style: italic;
+		color: var(--hk-code-key);
 	}
 </style>

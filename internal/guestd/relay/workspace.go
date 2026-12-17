@@ -21,7 +21,10 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sample"
 )
 
-var errWorkspaceSocketMismatch = errors.New("workspace callback socket peer pid mismatch")
+var (
+	errWorkspaceSocketMismatch = errors.New("workspace callback socket peer pid mismatch")
+	errWorkspaceBridgeDial     = errors.New("workspace bridge dial failed")
+)
 
 // Workspace bridge constants (DECISIONS I-2340, I-2342).
 const (
@@ -754,7 +757,7 @@ func (r *Relay) workspaceHTTPClient(timeout time.Duration, sock string, expected
 			d := net.Dialer{Timeout: wsDialTimeout}
 			conn, err := d.DialContext(ctx, "unix", sock)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%w: %w", errWorkspaceBridgeDial, err)
 			}
 			if verifyPeer && expectedPID > 1 {
 				if err := verifyUnixPeerPID(conn, expectedPID); err != nil {
@@ -771,74 +774,213 @@ func (r *Relay) workspaceHTTPClient(timeout time.Duration, sock string, expected
 	}, tr.CloseIdleConnections
 }
 
+// classifyWorkspaceBridgeErr maps a transport error to a fixed, privacy-safe
+// reason code for guestd logs (never carrying paths or tenant content).
+func classifyWorkspaceBridgeErr(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, errWorkspaceSocketMismatch):
+		return "peer_mismatch"
+	case errors.Is(err, syscall.ENOENT):
+		return "enoent"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "econnrefused"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof"
+	case errors.Is(err, errWorkspaceBridgeDial):
+		return "dial_err"
+	default:
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return "timeout"
+		}
+		return "other"
+	}
+}
+
+// recoverWorkspaceBridge pokes GET /api/v1/health on WorkspaceActivateSocket to
+// either socket-activate an idle-exited/restarting repose-workspace daemon or
+// prompt a live daemon to repair an externally removed/replaced relay.sock,
+// then waits briefly for a fresh SyncWorkspace snapshot.
+func (r *Relay) recoverWorkspaceBridge(ctx context.Context, prevPID int, prevSyncAt time.Time) bool {
+	actSock := strings.TrimSpace(r.cfg.WorkspaceActivateSocket)
+	if actSock == "" {
+		return false
+	}
+
+	r.wsWakeMu.Lock()
+	defer r.wsWakeMu.Unlock()
+
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	if r.wsCallbackSock != "" && (!r.wsSyncedAt.Equal(prevSyncAt) || (r.wsPID > 1 && r.wsPID != prevPID)) {
+		r.mu.Unlock()
+		return true
+	}
+	if !r.wsWakeLastFail.IsZero() && r.now().Sub(r.wsWakeLastFail) < 5*time.Second {
+		r.mu.Unlock()
+		return false
+	}
+	syncCh := r.wsSyncCh
+	r.mu.Unlock()
+
+	if _, err := os.Stat(actSock); err != nil {
+		r.mu.Lock()
+		r.wsWakeLastFail = r.now()
+		r.mu.Unlock()
+		return false
+	}
+
+	pokeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	client, cleanup := r.workspaceHTTPClient(2*time.Second, actSock, 0, false)
+	defer cleanup()
+	req, err := http.NewRequestWithContext(pokeCtx, http.MethodGet, "http://workspace/api/v1/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		r.mu.Lock()
+		r.wsWakeLastFail = r.now()
+		r.mu.Unlock()
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+
+	waitTimer := time.NewTimer(2 * time.Second)
+	defer waitTimer.Stop()
+	select {
+	case <-syncCh:
+		r.mu.Lock()
+		ready := r.wsCallbackSock != ""
+		r.mu.Unlock()
+		return ready
+	case <-waitTimer.C:
+		r.mu.Lock()
+		ready := r.wsCallbackSock != "" && (!r.wsSyncedAt.Equal(prevSyncAt) || (r.wsPID > 1 && r.wsPID != prevPID))
+		if !ready {
+			r.wsWakeLastFail = r.now()
+		}
+		r.mu.Unlock()
+		return ready
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // deliverWorkspace sends a structured delivery or wake request to repose-workspace.
+// When the callback socket is missing or fails at the dial/peercred stage
+// (guaranteeing zero bytes reached the server), it attempts one bounded recovery
+// via WorkspaceActivateSocket before refusing.
 func (r *Relay) deliverWorkspace(ctx context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
 	if r.cfg.WorkspaceDeliver != nil {
 		return r.cfg.WorkspaceDeliver(ctx, req)
 	}
-	r.mu.Lock()
-	r.reapDeadWorkspaceLocked()
-	sock := r.wsCallbackSock
-	expectedPID := r.wsPID
-	verifyPeer := r.wsPID > 1 && r.wsStart != ""
-	r.mu.Unlock()
-	if sock == "" {
-		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "open Workspace or check repose-workspace service",
-			"workspace bridge is not connected on this machine")
-	}
-
 	raw, err := json.Marshal(req)
 	if err != nil {
 		return WorkspaceDeliverResponse{}, fmt.Errorf("encode workspace delivery: %w", err)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, wsDeliverTimeout)
-	defer cancel()
-	client, cleanup := r.workspaceHTTPClient(wsDeliverTimeout, sock, expectedPID, verifyPeer)
-	defer cleanup()
 
-	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/deliver", bytes.NewReader(raw))
-	if err != nil {
-		return WorkspaceDeliverResponse{}, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		if errors.Is(err, errWorkspaceSocketMismatch) {
-			r.log.Warn("workspace relay callback socket peer pid mismatch",
-				"event", "relay_workspace_peer_mismatch",
-				"expected_pid", expectedPID,
+	for attempt := 0; attempt < 2; attempt++ {
+		r.mu.Lock()
+		r.reapDeadWorkspaceLocked()
+		sock := r.wsCallbackSock
+		expectedPID := r.wsPID
+		verifyPeer := r.wsPID > 1 && r.wsStart != ""
+		syncedAt := r.wsSyncedAt
+		r.mu.Unlock()
+
+		if sock == "" {
+			if attempt == 0 && r.recoverWorkspaceBridge(ctx, expectedPID, syncedAt) {
+				continue
+			}
+			r.log.Warn("workspace relay delivery failed",
+				"event", "relay_workspace_deliver_failed",
+				"reason", "not_connected",
+				"retried", attempt > 0,
 			)
-			return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace bridge socket changed; retry shortly",
-				"workspace bridge socket belongs to an unexpected process")
+			return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "open Workspace or check repose-workspace service",
+				"workspace bridge is not connected on this machine")
 		}
-		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
-			"workspace bridge did not answer")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
-	var out WorkspaceDeliverResponse
-	_ = json.Unmarshal(body, &out)
-	if resp.StatusCode == http.StatusNotFound {
-		return out, refuse(CodeNotFound, "workspace thread is no longer open")
-	}
-	if resp.StatusCode == http.StatusConflict {
-		code := out.Code
-		if code == "" {
-			code = CodeBusy
+
+		reqCtx, cancel := context.WithTimeout(ctx, wsDeliverTimeout)
+		client, cleanup := r.workspaceHTTPClient(wsDeliverTimeout, sock, expectedPID, verifyPeer)
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/deliver", bytes.NewReader(raw))
+		if err != nil {
+			cleanup()
+			cancel()
+			return WorkspaceDeliverResponse{}, err
 		}
-		msg := out.Reason
-		if msg == "" {
-			msg = "workspace thread could not take the message"
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			cleanup()
+			cancel()
+			// Only retry dial/peercred failures where DialContext returned an
+			// error before any HTTP request bytes were written, so a Workspace
+			// turn is never double-dispatched.
+			canRetry := attempt == 0 && (errors.Is(err, errWorkspaceBridgeDial) || errors.Is(err, errWorkspaceSocketMismatch))
+			if canRetry && r.recoverWorkspaceBridge(ctx, expectedPID, syncedAt) {
+				continue
+			}
+			if errors.Is(err, errWorkspaceSocketMismatch) {
+				r.log.Warn("workspace relay callback socket peer pid mismatch",
+					"event", "relay_workspace_peer_mismatch",
+					"expected_pid", expectedPID,
+					"retried", attempt > 0,
+				)
+				return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace bridge socket changed; retry shortly",
+					"workspace bridge socket belongs to an unexpected process")
+			}
+			r.log.Warn("workspace relay delivery failed",
+				"event", "relay_workspace_deliver_failed",
+				"reason", classifyWorkspaceBridgeErr(err),
+				"ws_pid", expectedPID,
+				"retried", attempt > 0,
+			)
+			return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
+				"workspace bridge did not answer")
 		}
-		return out, refuse(code, "%s", msg)
+
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+		_ = resp.Body.Close()
+		cleanup()
+		cancel()
+
+		var out WorkspaceDeliverResponse
+		_ = json.Unmarshal(body, &out)
+		if resp.StatusCode == http.StatusNotFound {
+			return out, refuse(CodeNotFound, "workspace thread is no longer open")
+		}
+		if resp.StatusCode == http.StatusConflict {
+			code := out.Code
+			if code == "" {
+				code = CodeBusy
+			}
+			msg := out.Reason
+			if msg == "" {
+				msg = "workspace thread could not take the message"
+			}
+			return out, refuse(code, "%s", msg)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return out, refuse(CodeNoReach, "workspace bridge returned HTTP %d", resp.StatusCode)
+		}
+		if out.State == "" {
+			out.State = sample.SayDelivered
+		}
+		return out, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return out, refuse(CodeNoReach, "workspace bridge returned HTTP %d", resp.StatusCode)
-	}
-	if out.State == "" {
-		out.State = sample.SayDelivered
-	}
-	return out, nil
+
+	return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
+		"workspace bridge did not answer")
 }
 
 // emitFeedEvent queues a real-time in-memory feed event for repose-workspace

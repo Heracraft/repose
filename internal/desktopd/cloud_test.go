@@ -2,6 +2,7 @@ package desktopd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -2335,4 +2336,161 @@ func TestTryProxySSHWorkspaceSSEMidStreamReadErrorInvalidatesTunnel(t *testing.T
 	stillWarm := rt != nil && rt.wsTunnel != nil
 	cb.mu.RUnlock()
 	t.Fatalf("expected mid-stream SSH SSE read error to invalidate cached tunnel (stillWarm=%v cancelCalls=%d)", stillWarm, cancelCalls.Load())
+}
+
+func TestProxyWorkspaceStripsUpstreamCORSAndPreservesBinaryHeaders(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	projectsJSON := `[{"id":"p-kanali","slug":"kanali","name":"kanali","state":"running","class":"large","created_at":"` + now + `"}]`
+	pngPayload := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0x01, 0x02, 0x03, 0x04}
+
+	writePollutedImage := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("ETag", `"raw-etag-42"`)
+		w.Header().Set("Content-Disposition", `inline; filename="shot.png"`)
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Upstream-Only")
+		w.Header().Set("Access-Control-Max-Age", "3600")
+		w.Header().Set("Set-Cookie", "a=b; Path=/")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pngPayload)
+	}
+
+	assertCleanCORSImageResponse := func(t *testing.T, resp *http.Response) {
+		t.Helper()
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%q)", resp.StatusCode, body)
+		}
+		if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "repose-app://desktop" {
+			t.Fatalf("Access-Control-Allow-Origin = %#v, want single [repose-app://desktop]", got)
+		}
+		if got := resp.Header.Values("Access-Control-Expose-Headers"); len(got) != 1 || got[0] != "ETag, Content-Disposition" {
+			t.Fatalf("Access-Control-Expose-Headers = %#v, want [ETag, Content-Disposition]", got)
+		}
+		for _, stripped := range []string{
+			"Set-Cookie",
+			"Access-Control-Allow-Headers",
+			"Access-Control-Allow-Methods",
+			"Access-Control-Allow-Credentials",
+			"Access-Control-Max-Age",
+		} {
+			if vals := resp.Header.Values(stripped); len(vals) != 0 {
+				t.Fatalf("expected %s to be stripped, got %#v", stripped, vals)
+			}
+		}
+		if got := resp.Header.Get("ETag"); got != `"raw-etag-42"` {
+			t.Fatalf("ETag = %q, want %q", got, `"raw-etag-42"`)
+		}
+		if got := resp.Header.Get("Content-Disposition"); got != `inline; filename="shot.png"` {
+			t.Fatalf("Content-Disposition = %q, want %q", got, `inline; filename="shot.png"`)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "image/png" {
+			t.Fatalf("Content-Type = %q, want image/png", got)
+		}
+		if !bytes.Equal(body, pngPayload) {
+			t.Fatalf("binary payload mismatch: got %x, want %x", body, pngPayload)
+		}
+	}
+
+	t.Run("cloud_http_fallback", func(t *testing.T) {
+		apiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/me":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"u1","handle":"dev","email":"dev@example.com"}`))
+			case "/v1/projects":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(projectsJSON))
+			case "/v1/questions":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[]`))
+			case "/v1/projects/p-kanali/workspace/machines/kanali/fs/raw":
+				writePollutedImage(w)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiTS.Close()
+
+		_, _, info, base := newHookedCloudServer(t, apiTS.URL+"/v1", func(cb *cloudBackend) {
+			cb.ensureSSHFn = func(context.Context, *cli.Env, *cli.Project) (cli.SSHTarget, error) {
+				return cli.SSHTarget{}, errors.New("ssh unavailable")
+			}
+		})
+
+		req, _ := http.NewRequest(http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/machines/kanali/fs/raw?path=shot.png", nil)
+		req.Header.Set("Authorization", "Bearer "+info.Token)
+		req.Header.Set("Origin", "repose-app://desktop")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET cloud fallback fs/raw: %v", err)
+		}
+		assertCleanCORSImageResponse(t, resp)
+	})
+
+	t.Run("ssh_fast_path", func(t *testing.T) {
+		apiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/me":
+				_, _ = w.Write([]byte(`{"id":"u1","handle":"dev","email":"dev@example.com"}`))
+			case "/v1/projects":
+				_, _ = w.Write([]byte(projectsJSON))
+			case "/v1/questions":
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiTS.Close()
+
+		guestMux := http.NewServeMux()
+		guestMux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		})
+		guestMux.HandleFunc("/api/v1/machines/kanali/fs/raw", func(w http.ResponseWriter, _ *http.Request) {
+			writePollutedImage(w)
+		})
+
+		_, cb, info, base := newHookedCloudServer(t, apiTS.URL+"/v1", func(cb *cloudBackend) {
+			cb.ensureSSHFn = func(context.Context, *cli.Env, *cli.Project) (cli.SSHTarget, error) {
+				return cli.HostSSHTarget("kanali"), nil
+			}
+			cb.sshMasterPIDFn = func(context.Context, cli.SSHTarget) int { return 7777 }
+			cb.checkSSHMasterFn = func(context.Context, cli.SSHTarget, time.Duration) (int, bool) { return 7777, true }
+			cb.forwardUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+				startMockUnixWorkspaceServer(t, localSock, guestMux)
+				return nil
+			}
+			cb.cancelUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+				_ = os.Remove(localSock)
+				return nil
+			}
+		})
+
+		p, err := cb.resolveProject(context.Background(), "kanali")
+		if err != nil {
+			t.Fatalf("resolveProject: %v", err)
+		}
+		if _, err := cb.acquireWorkspaceTunnel(context.Background(), p); err != nil {
+			t.Fatalf("acquireWorkspaceTunnel: %v", err)
+		}
+
+		req, _ := http.NewRequest(http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/machines/kanali/fs/raw?path=shot.png", nil)
+		req.Header.Set("Authorization", "Bearer "+info.Token)
+		req.Header.Set("Origin", "repose-app://desktop")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET ssh fast path fs/raw: %v", err)
+		}
+		assertCleanCORSImageResponse(t, resp)
+	})
 }

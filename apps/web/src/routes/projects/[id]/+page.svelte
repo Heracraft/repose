@@ -66,6 +66,17 @@
 	import AgentsCard from '$lib/components/project/AgentsCard.svelte';
 	import StartAgent from '$lib/components/project/StartAgent.svelte';
 	import OpenInClaude from '$lib/components/project/OpenInClaude.svelte';
+	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
+	import {
+		autoMode,
+		browserStorage,
+		dismissed,
+		initialStep,
+		readSeen,
+		writeSeen,
+		type OnboardingMode,
+		type OnboardingStep
+	} from '$lib/components/project/onboarding';
 	import Conversation from '$lib/components/project/Conversation.svelte';
 	import { AGENT_KINDS, THREAD_READ } from '$lib/thread';
 	import DetailsList from '$lib/components/project/DetailsList.svelte';
@@ -214,6 +225,33 @@
 	});
 
 	let temporary = $derived(!!project?.expires_at);
+
+	// ---- Onboarding overlay ----
+	// A fresh machine opens it once per browser: the walkthrough until a CLI
+	// has reached the machine, the Workspace nudge after. Guide, in the
+	// Connect head, opens the walkthrough again.
+	let guideOpen = $state(false);
+	let guideMode = $state<OnboardingMode>('walkthrough');
+	let guideStep = $state<OnboardingStep>(0);
+	let guideAsked = false;
+
+	function openGuide(mode: OnboardingMode) {
+		guideMode = mode;
+		guideStep = initialStep();
+		guideOpen = true;
+	}
+
+	function closeGuide() {
+		const storage = browserStorage();
+		writeSeen(storage, dismissed(readSeen(storage), guideMode));
+	}
+
+	$effect(() => {
+		if (guideAsked || !ready || !project) return;
+		guideAsked = true;
+		const mode = autoMode(project, readSeen(browserStorage()), Date.now());
+		if (mode) openGuide(mode);
+	});
 
 	async function onKeep() {
 		if (!project) return;
@@ -452,9 +490,17 @@
 				<section class="hk-section" aria-labelledby="connect-title">
 					<div class="hk-section-head">
 						<h2 id="connect-title" class="hk-h2-app">Connect</h2>
-						<a class="hk-link hk-link--solo" href={resolve('/docs/[slug]', { slug: 'install' })}
-							>Install the CLI</a
-						>
+						<span class="connect-links">
+							<button
+								type="button"
+								class="hk-link hk-link--solo guide-open"
+								data-testid="onboarding-guide"
+								onclick={() => openGuide('walkthrough')}>Guide</button
+							>
+							<a class="hk-link hk-link--solo" href={resolve('/docs/[slug]', { slug: 'install' })}
+								>Install the CLI</a
+							>
+						</span>
 					</div>
 					<OpenInClaude {project} />
 					<CommandList
@@ -495,6 +541,14 @@
 			</div>
 		</aside>
 	</div>
+
+	<OnboardingOverlay
+		bind:open={guideOpen}
+		mode={guideMode}
+		bind:step={guideStep}
+		slug={project.slug}
+		onclose={closeGuide}
+	/>
 
 	<Dialog
 		bind:open={showResize}
@@ -668,6 +722,19 @@
 	}
 	.ov-lead > :global(.hk-section:first-child) {
 		margin-top: 0;
+	}
+	.connect-links {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--hk-s3);
+		font-size: 0.8125rem;
+	}
+	.guide-open {
+		padding: 0;
+		border: 0;
+		background: none;
+		font: inherit;
+		cursor: pointer;
 	}
 	.destroy-say {
 		margin: 0;

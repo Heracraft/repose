@@ -422,6 +422,7 @@ func (l *localBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			pr.Out.URL.RawQuery = targetQuery
 			pr.Out.Header.Del("Authorization")
 		},
+		ModifyResponse: sanitizeWorkspaceProxyResponse,
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			writeError(rw, http.StatusBadGateway, "upstream_unreachable", "Local workspace server is unreachable.", nil)
 		},

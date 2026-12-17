@@ -26,17 +26,35 @@ import (
 )
 
 const (
-	defaultAttachmentDir  = "/tmp/repose-paste"
+	legacyAttachmentDir   = "/tmp/repose-paste"
 	maxAttachmentBytes    = 50 << 20  // 50 MiB per file
-	maxAttachmentDirBytes = 500 << 20 // 500 MiB total directory cap
-	attachmentSweepAge    = 24 * time.Hour
+	maxAttachmentDirBytes = 512 << 20 // 512 MiB total directory cap
+	attachmentSweepAge    = 30 * 24 * time.Hour
+	attachmentGraceWindow = 1 * time.Hour
 	attachmentSniffBytes  = 4096
 	maxAttachmentNameLen  = 96
 )
 
+// defaultAttachmentDir resolves the persistent directory for Workspace chat
+// attachments: $XDG_STATE_HOME/repose/workspace-attachments when
+// XDG_STATE_HOME is an absolute path, otherwise
+// ~/.local/state/repose/workspace-attachments, falling back to
+// /tmp/repose-paste only if os.UserHomeDir() fails.
+func defaultAttachmentDir() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "repose", "workspace-attachments")
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".local", "state", "repose", "workspace-attachments")
+	}
+	return legacyAttachmentDir
+}
+
 var (
 	// ErrAttachmentTooLarge is returned when an upload exceeds the 50 MB limit.
 	ErrAttachmentTooLarge = errors.New("file exceeds 50 MB limit; use repose cp for larger files")
+	// ErrAttachmentStorageFull is returned when total stored attachments exceed the directory cap.
+	ErrAttachmentStorageFull = errors.New("attachment storage cap exceeded")
 	// ErrAttachmentBlocked is returned when an upload violates paste safety rules.
 	ErrAttachmentBlocked = errors.New("attachment blocked")
 	// ErrAttachmentNotFound is returned when an attachment ID is invalid or missing.
@@ -93,30 +111,51 @@ type OpenedAttachment struct {
 }
 
 // AttachmentStore stores uploaded files and captured screenshots inside a
-// dedicated paste directory (default /tmp/repose-paste/) with strict safety,
-// permission, size, and retention limits.
+// persistent attachment directory (default ~/.local/state/repose/workspace-attachments)
+// with strict safety, permission, size, and bounded retention limits.
 type AttachmentStore struct {
-	baseDir  string
-	maxBytes int64
-	maxDir   int64
+	baseDir         string
+	legacyDir       string // read-only fallback for pre-upgrade uploads (/tmp/repose-paste)
+	maxBytes        int64
+	maxDir          int64
+	graceWindow     time.Duration
+	referencedIDsFn func() map[string]struct{}
 
 	mu    sync.RWMutex
 	index map[string]StoredAttachment
 }
 
-// NewAttachmentStore creates an AttachmentStore rooted at baseDir
-// (defaults to /tmp/repose-paste when empty).
+// NewAttachmentStore creates an AttachmentStore rooted at baseDir.
+// When baseDir is empty, it uses defaultAttachmentDir() and enables a read-only
+// fallback lookup in /tmp/repose-paste for in-flight pre-upgrade uploads.
 func NewAttachmentStore(baseDir string) *AttachmentStore {
 	baseDir = strings.TrimSpace(baseDir)
-	if baseDir == "" {
-		baseDir = defaultAttachmentDir
+	useDefault := baseDir == ""
+	if useDefault {
+		baseDir = defaultAttachmentDir()
+	}
+	cleaned := filepath.Clean(baseDir)
+	legacyDir := ""
+	if useDefault && cleaned != filepath.Clean(legacyAttachmentDir) {
+		legacyDir = filepath.Clean(legacyAttachmentDir)
 	}
 	return &AttachmentStore{
-		baseDir:  filepath.Clean(baseDir),
-		maxBytes: maxAttachmentBytes,
-		maxDir:   maxAttachmentDirBytes,
-		index:    make(map[string]StoredAttachment),
+		baseDir:     cleaned,
+		legacyDir:   legacyDir,
+		maxBytes:    maxAttachmentBytes,
+		maxDir:      maxAttachmentDirBytes,
+		graceWindow: attachmentGraceWindow,
+		index:       make(map[string]StoredAttachment),
 	}
+}
+
+// SetReferencedIDsFunc registers a callback returning attachment IDs currently
+// referenced by threads so directory-budget enforcement avoids evicting live
+// attachments before unreferenced ones.
+func (s *AttachmentStore) SetReferencedIDsFunc(fn func() map[string]struct{}) {
+	s.mu.Lock()
+	s.referencedIDsFn = fn
+	s.mu.Unlock()
 }
 
 // BaseDir returns the directory where attachments are stored.
@@ -228,7 +267,9 @@ func (s *AttachmentStore) Save(machine, filename string, r io.Reader) (StoredAtt
 	}
 
 	// Maintain total directory budget before committing.
-	s.enforceDirBudget(written)
+	if err := s.enforceDirBudget(written); err != nil {
+		return StoredAttachment{}, err
+	}
 
 	dstPath := filepath.Join(machineDir, id+"-"+cleanName)
 	if filepath.Dir(dstPath) != machineDir {
@@ -306,39 +347,64 @@ func (s *AttachmentStore) Open(machine, id string) (OpenedAttachment, error) {
 	if !isSafeSlug(machine) || !attachmentIDRe.MatchString(id) {
 		return OpenedAttachment{}, ErrAttachmentNotFound
 	}
-	if err := verifyDirNoSymlink(s.baseDir); err != nil {
-		return OpenedAttachment{}, ErrAttachmentNotFound
-	}
-	machineDir := filepath.Join(s.baseDir, machine)
-	if filepath.Dir(machineDir) != s.baseDir {
-		return OpenedAttachment{}, ErrAttachmentNotFound
-	}
-	if err := verifyDirNoSymlink(machineDir); err != nil {
-		return OpenedAttachment{}, ErrAttachmentNotFound
-	}
 
-	idxKey := attachmentIndexKey(machine, id)
-	s.mu.RLock()
-	cached, ok := s.index[idxKey]
-	s.mu.RUnlock()
-
-	if ok && cached.Machine == machine {
-		if st, err := os.Lstat(cached.Path); err == nil && st.Mode().IsRegular() && filepath.Dir(cached.Path) == machineDir {
-			return OpenedAttachment{
-				ID:      cached.ID,
-				Name:    cached.Name,
-				Path:    cached.Path,
-				MIME:    cached.MIME,
-				Size:    st.Size(),
-				IsImage: cached.IsImage,
-			}, nil
+	if err := verifyDirNoSymlink(s.baseDir); err == nil {
+		machineDir := filepath.Join(s.baseDir, machine)
+		if filepath.Dir(machineDir) != s.baseDir {
+			return OpenedAttachment{}, ErrAttachmentNotFound
 		}
-		s.mu.Lock()
-		delete(s.index, idxKey)
-		s.mu.Unlock()
+		if merr := verifyDirNoSymlink(machineDir); merr == nil {
+			idxKey := attachmentIndexKey(machine, id)
+			s.mu.RLock()
+			cached, ok := s.index[idxKey]
+			s.mu.RUnlock()
+
+			if ok && cached.Machine == machine {
+				if st, err := os.Lstat(cached.Path); err == nil && st.Mode().IsRegular() && filepath.Dir(cached.Path) == machineDir {
+					return OpenedAttachment{
+						ID:      cached.ID,
+						Name:    cached.Name,
+						Path:    cached.Path,
+						MIME:    cached.MIME,
+						Size:    st.Size(),
+						IsImage: cached.IsImage,
+					}, nil
+				}
+				s.mu.Lock()
+				delete(s.index, idxKey)
+				s.mu.Unlock()
+			}
+
+			// Fallback disk lookup within machine's directory so attachments remain readable after restart.
+			if opened, err := openAttachmentInDir(machineDir, id); err == nil {
+				return opened, nil
+			}
+		} else if !os.IsNotExist(merr) {
+			return OpenedAttachment{}, ErrAttachmentNotFound
+		}
+	} else if !os.IsNotExist(err) {
+		return OpenedAttachment{}, ErrAttachmentNotFound
 	}
 
-	// Fallback disk lookup within machine's directory so attachments remain readable after restart.
+	// Read-only legacy fallback for in-flight pre-upgrade uploads in /tmp/repose-paste.
+	if s.legacyDir != "" {
+		if err := verifyDirNoSymlink(s.legacyDir); err != nil {
+			return OpenedAttachment{}, ErrAttachmentNotFound
+		}
+		legacyMachineDir := filepath.Join(s.legacyDir, machine)
+		if filepath.Dir(legacyMachineDir) != s.legacyDir {
+			return OpenedAttachment{}, ErrAttachmentNotFound
+		}
+		if err := verifyDirNoSymlink(legacyMachineDir); err != nil {
+			return OpenedAttachment{}, ErrAttachmentNotFound
+		}
+		return openAttachmentInDir(legacyMachineDir, id)
+	}
+
+	return OpenedAttachment{}, ErrAttachmentNotFound
+}
+
+func openAttachmentInDir(machineDir, id string) (OpenedAttachment, error) {
 	entries, err := os.ReadDir(machineDir)
 	if err != nil {
 		return OpenedAttachment{}, ErrAttachmentNotFound
@@ -459,12 +525,77 @@ func (s *AttachmentStore) ServeAttachment(w http.ResponseWriter, r *http.Request
 	return nil
 }
 
-// SweepOlderThan deletes stored files in baseDir (and per-machine subdirs) whose
-// modification time is older than maxAge.
+// SweepOlderThan deletes unreferenced stored files in baseDir (and per-machine
+// subdirs) whose modification time is older than maxAge while respecting the
+// in-flight upload grace window.
 func (s *AttachmentStore) SweepOlderThan(maxAge time.Duration) (int, error) {
 	if maxAge <= 0 {
 		maxAge = attachmentSweepAge
 	}
+	return s.sweep(nil, maxAge, 0, false)
+}
+
+// Sweep enforces bounded retention on baseDir in two passes:
+//
+// Pass 1 deletes unreferenced attachments older than maxAge (default 30 days)
+// and abandoned .tmp-att-* files older than the in-flight grace window (1h),
+// never deleting any file uploaded within the grace window.
+//
+// Pass 2 enforces maxTotalBytes (default 512 MiB) by evicting oldest-mtime
+// unreferenced attachments first, then oldest-mtime referenced attachments if
+// total bytes still exceed maxTotalBytes, while still skipping files within the
+// in-flight grace window.
+func (s *AttachmentStore) Sweep(referencedIDs map[string]struct{}, maxAge time.Duration, maxTotalBytes int64) (int, error) {
+	if maxAge <= 0 {
+		maxAge = attachmentSweepAge
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = s.effectiveMaxDir()
+	}
+	return s.sweep(referencedIDs, maxAge, maxTotalBytes, true)
+}
+
+func (s *AttachmentStore) effectiveMaxDir() int64 {
+	if s.maxDir > 0 {
+		return s.maxDir
+	}
+	return maxAttachmentDirBytes
+}
+
+func (s *AttachmentStore) effectiveGrace() time.Duration {
+	if s.graceWindow > 0 {
+		return s.graceWindow
+	}
+	return attachmentGraceWindow
+}
+
+func extractAttachmentID(name string) string {
+	if len(name) < 20 || !strings.HasPrefix(name, "att-") {
+		return ""
+	}
+	if len(name) > 20 && name[20] != '-' {
+		return ""
+	}
+	candidate := name[:20]
+	if !attachmentIDRe.MatchString(candidate) {
+		return ""
+	}
+	return candidate
+}
+
+type sweptAttachmentFile struct {
+	machine    string
+	id         string
+	path       string
+	size       int64
+	modTime    time.Time
+	isTemp     bool
+	referenced bool
+	inGrace    bool
+	removed    bool
+}
+
+func (s *AttachmentStore) sweep(referencedIDs map[string]struct{}, maxAge time.Duration, maxTotalBytes int64, enforceCap bool) (int, error) {
 	if err := verifyDirNoSymlink(s.baseDir); err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
@@ -479,13 +610,40 @@ func (s *AttachmentStore) SweepOlderThan(maxAge time.Duration) (int, error) {
 		return 0, err
 	}
 
-	cutoff := time.Now().Add(-maxAge)
-	removed := 0
-	var removedKeys []string
+	now := time.Now()
+	ageCutoff := now.Add(-maxAge)
+	graceCutoff := now.Add(-s.effectiveGrace())
 
-	sweepDir := func(dir, machine string) {
-		items, err := os.ReadDir(dir)
-		if err != nil {
+	var files []sweptAttachmentFile
+	addFile := func(machine, name, fullPath string, info os.FileInfo) {
+		isTemp := strings.HasPrefix(name, ".tmp-att-")
+		isAtt := strings.HasPrefix(name, "att-")
+		if !isTemp && !isAtt {
+			return
+		}
+		id := ""
+		if isAtt {
+			id = extractAttachmentID(name)
+		}
+		referenced := false
+		if !isTemp && id != "" && referencedIDs != nil {
+			_, referenced = referencedIDs[id]
+		}
+		files = append(files, sweptAttachmentFile{
+			machine:    machine,
+			id:         id,
+			path:       fullPath,
+			size:       info.Size(),
+			modTime:    info.ModTime(),
+			isTemp:     isTemp,
+			referenced: referenced,
+			inGrace:    !info.ModTime().Before(graceCutoff),
+		})
+	}
+
+	scanDir := func(dir, machine string) {
+		items, rerr := os.ReadDir(dir)
+		if rerr != nil {
 			return
 		}
 		for _, entry := range items {
@@ -494,41 +652,109 @@ func (s *AttachmentStore) SweepOlderThan(maxAge time.Duration) (int, error) {
 				continue
 			}
 			fullPath := filepath.Join(dir, name)
-			info, err := os.Lstat(fullPath)
-			if err != nil || !info.Mode().IsRegular() {
+			info, serr := os.Lstat(fullPath)
+			if serr != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			if info.ModTime().Before(cutoff) {
-				if os.Remove(fullPath) == nil {
-					removed++
-					if strings.HasPrefix(name, "att-") && len(name) >= 20 {
-						removedKeys = append(removedKeys, attachmentIndexKey(machine, name[:20]))
-					}
-				}
-			}
+			addFile(machine, name, fullPath, info)
 		}
 	}
 
 	for _, entry := range entries {
 		fullPath := filepath.Join(s.baseDir, entry.Name())
-		info, err := os.Lstat(fullPath)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		info, serr := os.Lstat(fullPath)
+		if serr != nil || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if info.IsDir() && isSafeSlug(entry.Name()) {
-			sweepDir(fullPath, entry.Name())
+			scanDir(fullPath, entry.Name())
 			continue
 		}
-		if !info.Mode().IsRegular() {
+		if info.Mode().IsRegular() {
+			addFile("", entry.Name(), fullPath, info)
+		}
+	}
+
+	removed := 0
+	var removedKeys []string
+	removeFile := func(f *sweptAttachmentFile) bool {
+		if f.removed {
+			return false
+		}
+		if os.Remove(f.path) == nil {
+			f.removed = true
+			removed++
+			if f.id != "" {
+				removedKeys = append(removedKeys, attachmentIndexKey(f.machine, f.id))
+			}
+			return true
+		}
+		return false
+	}
+
+	// Pass 1: Delete abandoned temp files past the grace window and unreferenced
+	// attachments older than maxAge (never touching files inside the grace window).
+	for i := range files {
+		f := &files[i]
+		if f.inGrace {
 			continue
 		}
-		name := entry.Name()
-		if !strings.HasPrefix(name, "att-") && !strings.HasPrefix(name, ".tmp-att-") {
-			continue
+		if f.isTemp || (!f.referenced && f.modTime.Before(ageCutoff)) {
+			removeFile(f)
 		}
-		if info.ModTime().Before(cutoff) {
-			if os.Remove(fullPath) == nil {
-				removed++
+	}
+
+	// Pass 2: Enforce maxTotalBytes cap on remaining committed attachments,
+	// evicting oldest-mtime unreferenced first, then oldest-mtime referenced,
+	// while always skipping files inside the in-flight grace window.
+	if enforceCap {
+		var totalBytes int64
+		var unrefIdx []int
+		var refIdx []int
+		for i := range files {
+			f := &files[i]
+			if f.removed || f.isTemp {
+				continue
+			}
+			totalBytes += f.size
+			if f.inGrace {
+				continue
+			}
+			if f.referenced {
+				refIdx = append(refIdx, i)
+			} else {
+				unrefIdx = append(unrefIdx, i)
+			}
+		}
+
+		if totalBytes > maxTotalBytes {
+			sortOldest := func(idxs []int) {
+				sort.Slice(idxs, func(a, b int) bool {
+					fa, fb := files[idxs[a]], files[idxs[b]]
+					if !fa.modTime.Equal(fb.modTime) {
+						return fa.modTime.Before(fb.modTime)
+					}
+					return fa.path < fb.path
+				})
+			}
+			sortOldest(unrefIdx)
+			sortOldest(refIdx)
+
+			for _, idx := range unrefIdx {
+				if totalBytes <= maxTotalBytes {
+					break
+				}
+				if removeFile(&files[idx]) {
+					totalBytes -= files[idx].size
+				}
+			}
+			for _, idx := range refIdx {
+				if totalBytes <= maxTotalBytes {
+					break
+				}
+				if removeFile(&files[idx]) {
+					totalBytes -= files[idx].size
+				}
 			}
 		}
 	}
@@ -590,33 +816,45 @@ func (s *AttachmentStore) ensureMachineDir(machine string) (string, error) {
 	return machineDir, nil
 }
 
-func (s *AttachmentStore) enforceDirBudget(incoming int64) {
-	maxDir := s.maxDir
-	if maxDir <= 0 {
-		maxDir = maxAttachmentDirBytes
-	}
-	_, _ = s.SweepOlderThan(attachmentSweepAge)
-
+func (s *AttachmentStore) listCommittedAttachments(refs map[string]struct{}) ([]sweptAttachmentFile, int64, error) {
 	if err := verifyDirNoSymlink(s.baseDir); err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
 	}
 	entries, err := os.ReadDir(s.baseDir)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
 	}
-	type fileEntry struct {
-		machine string
-		name    string
-		path    string
-		size    int64
-		modTime time.Time
-	}
-	var files []fileEntry
-	var total int64
 
-	collectDir := func(dir, machine string) {
-		items, err := os.ReadDir(dir)
-		if err != nil {
+	var files []sweptAttachmentFile
+	var total int64
+	addCommitted := func(machine, name, fullPath string, info os.FileInfo) {
+		if !strings.HasPrefix(name, "att-") {
+			return
+		}
+		id := extractAttachmentID(name)
+		referenced := false
+		if id != "" && refs != nil {
+			_, referenced = refs[id]
+		}
+		total += info.Size()
+		files = append(files, sweptAttachmentFile{
+			machine:    machine,
+			id:         id,
+			path:       fullPath,
+			size:       info.Size(),
+			modTime:    info.ModTime(),
+			referenced: referenced,
+		})
+	}
+	scanDir := func(dir, machine string) {
+		items, rerr := os.ReadDir(dir)
+		if rerr != nil {
 			return
 		}
 		for _, e := range items {
@@ -624,59 +862,103 @@ func (s *AttachmentStore) enforceDirBudget(incoming int64) {
 				continue
 			}
 			fullPath := filepath.Join(dir, e.Name())
-			info, err := os.Lstat(fullPath)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
+			info, serr := os.Lstat(fullPath)
+			if serr == nil && info.Mode().IsRegular() {
+				addCommitted(machine, e.Name(), fullPath, info)
 			}
-			total += info.Size()
-			files = append(files, fileEntry{
-				machine: machine,
-				name:    e.Name(),
-				path:    fullPath,
-				size:    info.Size(),
-				modTime: info.ModTime(),
-			})
 		}
 	}
-
 	for _, e := range entries {
 		fullPath := filepath.Join(s.baseDir, e.Name())
-		info, err := os.Lstat(fullPath)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		info, serr := os.Lstat(fullPath)
+		if serr != nil || info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if info.IsDir() && isSafeSlug(e.Name()) {
-			collectDir(fullPath, e.Name())
+			scanDir(fullPath, e.Name())
 		} else if info.Mode().IsRegular() && strings.HasPrefix(e.Name(), "att-") {
-			total += info.Size()
-			files = append(files, fileEntry{
-				name:    e.Name(),
-				path:    fullPath,
-				size:    info.Size(),
-				modTime: info.ModTime(),
-			})
+			addCommitted("", e.Name(), fullPath, info)
 		}
+	}
+	return files, total, nil
+}
+
+func (s *AttachmentStore) enforceDirBudget(incoming int64) error {
+	maxDir := s.effectiveMaxDir()
+	if incoming > maxDir {
+		return ErrAttachmentStorageFull
+	}
+	_, total, err := s.listCommittedAttachments(nil)
+	if err != nil {
+		return err
 	}
 	if total+incoming <= maxDir {
-		return
+		return nil
 	}
 
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].modTime.Before(files[j].modTime)
+	targetMax := maxDir - incoming
+	if targetMax < 0 {
+		targetMax = 0
+	}
+	s.mu.RLock()
+	refFn := s.referencedIDsFn
+	s.mu.RUnlock()
+	var refs map[string]struct{}
+	if refFn != nil {
+		refs = refFn()
+	}
+	_, _ = s.sweep(refs, attachmentSweepAge, targetMax, true)
+
+	// Re-check after normal grace-respecting sweep. If still over cap (for example,
+	// >512 MiB uploaded inside the 1-hour grace window), evict oldest unreferenced
+	// in-grace committed files before rejecting with ErrAttachmentStorageFull.
+	files, remaining, err := s.listCommittedAttachments(refs)
+	if err != nil {
+		return err
+	}
+	if remaining+incoming <= maxDir {
+		return nil
+	}
+
+	var unrefIdx []int
+	for i := range files {
+		if !files[i].referenced {
+			unrefIdx = append(unrefIdx, i)
+		}
+	}
+	sort.Slice(unrefIdx, func(a, b int) bool {
+		fa, fb := files[unrefIdx[a]], files[unrefIdx[b]]
+		if !fa.modTime.Equal(fb.modTime) {
+			return fa.modTime.Before(fb.modTime)
+		}
+		return fa.path < fb.path
 	})
-	for _, f := range files {
-		if total+incoming <= maxDir {
+
+	var removedKeys []string
+	for _, idx := range unrefIdx {
+		if remaining+incoming <= maxDir {
 			break
 		}
+		f := &files[idx]
 		if os.Remove(f.path) == nil {
-			total -= f.size
-			if len(f.name) >= 20 && strings.HasPrefix(f.name, "att-") {
-				s.mu.Lock()
-				delete(s.index, attachmentIndexKey(f.machine, f.name[:20]))
-				s.mu.Unlock()
+			remaining -= f.size
+			if f.id != "" {
+				removedKeys = append(removedKeys, attachmentIndexKey(f.machine, f.id))
 			}
 		}
 	}
+	if len(removedKeys) > 0 {
+		s.mu.Lock()
+		for _, k := range removedKeys {
+			delete(s.index, k)
+		}
+		s.mu.Unlock()
+	}
+
+	if remaining+incoming > maxDir {
+		return ErrAttachmentStorageFull
+	}
+	return nil
 }
 
 func validateRawFilename(name string) error {

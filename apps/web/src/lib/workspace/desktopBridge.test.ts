@@ -13,7 +13,9 @@ import {
 	desktopConnectEvents,
 	desktopCreateMachine,
 	desktopDecideApproval,
+	desktopFetchAttachmentBlob,
 	desktopFetchJson,
+	DesktopRequestError,
 	desktopGetAgents,
 	desktopGetCommands,
 	desktopGetFleet,
@@ -1760,6 +1762,881 @@ describe('desktopBridge', () => {
 			stream.close();
 		} finally {
 			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('desktopFetchAttachmentBlob fetches via daemon proxy, validates paths, parses headers, and propagates status', async () => {
+		const origFetch = globalThis.fetch;
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				}
+			});
+
+			const seenUrls: string[] = [];
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				seenUrls.push(url);
+				if (url.endsWith('/attachments/att-quoted')) {
+					return new Response(new Uint8Array([137, 80, 78, 71]), {
+						status: 200,
+						headers: {
+							'Content-Type': 'image/png; charset=binary',
+							'Content-Disposition': 'attachment; filename="shot 1.png"'
+						}
+					});
+				}
+				if (url.endsWith('/attachments/att-rfc5987')) {
+					return new Response(new Uint8Array([1, 2, 3]), {
+						status: 200,
+						headers: {
+							'Content-Type': 'application/pdf',
+							'Content-Disposition': "attachment; filename*=UTF-8''report%20final.pdf"
+						}
+					});
+				}
+				if (url.endsWith('/attachments/att-missing')) {
+					return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+				}
+				if (url.endsWith('/attachments/att-503')) {
+					return new Response('upstream unavailable', { status: 503 });
+				}
+				throw new Error(`unexpected fetch: ${url}`);
+			});
+
+			const res1 = await desktopFetchAttachmentBlob(
+				'kanali',
+				'/api/v1/machines/kanali/attachments/att-quoted'
+			);
+			expect(seenUrls[0]).toBe(
+				'http://127.0.0.1:49152/desktop/v1/machines/kanali/workspace/api/v1/machines/kanali/attachments/att-quoted'
+			);
+			expect(res1.contentType).toBe('image/png');
+			expect(res1.filename).toBe('shot 1.png');
+			expect(res1.blob.size).toBe(4);
+
+			const res2 = await desktopFetchAttachmentBlob(
+				'kanali',
+				'/api/v1/machines/kanali/attachments/att-rfc5987'
+			);
+			expect(res2.contentType).toBe('application/pdf');
+			expect(res2.filename).toBe('report final.pdf');
+
+			await expect(
+				desktopFetchAttachmentBlob('kanali', '/api/v1/machines/kanali/attachments/att-missing')
+			).rejects.toMatchObject({ status: 404 });
+
+			await expect(
+				desktopFetchAttachmentBlob('kanali', '/api/v1/machines/kanali/attachments/att-503')
+			).rejects.toMatchObject({ status: 503 });
+
+			const unsafeUrls = [
+				'https://evil.example/api/v1/machines/kanali/attachments/1',
+				'http://127.0.0.1:9999/api/v1/machines/kanali/attachments/1',
+				'//evil.example/api/v1/machines/kanali/attachments/1',
+				'/api/v1/../desktop/v1/secrets',
+				'/api/v1/machines/kanali/%2e%2e/secrets',
+				'/api/v1/machines/kanali\\attachments/1',
+				'/desktop/v1/health',
+				''
+			];
+			for (const bad of unsafeUrls) {
+				await expect(desktopFetchAttachmentBlob('kanali', bad)).rejects.toBeInstanceOf(
+					DesktopRequestError
+				);
+			}
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it('hydrates and downloads attachments end-to-end in Desktop mode (workspaceMode.isHosted === false)', async () => {
+		const origFetch = globalThis.fetch;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		let blobSeq = 0;
+		const revoked: string[] = [];
+
+		URL.createObjectURL = vi.fn(() => `blob:repose-app://desktop/att-${++blobSeq}`);
+		URL.revokeObjectURL = vi.fn((u: string) => {
+			revoked.push(u);
+		});
+
+		try {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceMode.setModeForTest('local');
+			expect(workspaceApi.needsAttachmentHydration()).toBe(false);
+
+			const att1 = {
+				id: 'att-1',
+				name: 'screen.png',
+				kind: 'image' as const,
+				mime: 'image/png',
+				is_image: true,
+				url: '/api/v1/machines/kanali/attachments/att-1',
+				preview_url: '/api/v1/machines/kanali/attachments/att-1'
+			};
+			const att2 = {
+				id: 'att-2',
+				name: 'shot2.png',
+				kind: 'image' as const,
+				mime: 'image/png',
+				is_image: true,
+				url: '/api/v1/machines/kanali/attachments/att-2',
+				preview_url: '/api/v1/machines/kanali/attachments/att-2'
+			};
+			const docAtt = {
+				id: 'att-doc',
+				name: 'notes.txt',
+				kind: 'file' as const,
+				mime: 'text/plain',
+				is_image: false,
+				url: '/api/v1/machines/kanali/attachments/att-doc'
+			};
+
+			const makeDetail = (atts = [att1]) => ({
+				id: 'thr-img',
+				machine: 'kanali',
+				title: 'Images',
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				worktree: '/home/dev/kanali',
+				branch: 'main',
+				access_mode: 'full',
+				status: 'idle',
+				bucket: 'ready',
+				pinned: false,
+				settled: false,
+				diff_additions: 0,
+				diff_deletions: 0,
+				turn_count: 1,
+				context_tokens: 0,
+				output_tokens: 0,
+				updated_at: '2026-12-17T00:00:00Z',
+				turns: [
+					{
+						id: 't-1',
+						index: 0,
+						prompt: 'inspect this',
+						created_at: '2026-12-17T00:00:00Z',
+						steps: [],
+						assistant_md: 'done',
+						streaming: false,
+						edited_files: [],
+						context_tokens: 0,
+						output_tokens: 0,
+						attachments: atts
+					}
+				],
+				queue: [],
+				pending_approvals: []
+			});
+
+			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
+				if (path.endsWith('/threads/thr-img')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: makeDetail([att1]) }) };
+				}
+				if (path.endsWith('/threads')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: makeDetail([att1]) }) };
+				}
+				if (path.endsWith('/threads/thr-img/rewind')) {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							thread: makeDetail([att1]),
+							prompt: 'inspect this',
+							reverted_files: false,
+							attachments: [att2]
+						})
+					};
+				}
+				if (path.endsWith('/preview/screenshot') || path.endsWith('/browser/screenshot')) {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							attachment: att1,
+							width: 1280,
+							height: 720
+						})
+					};
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			expect(workspaceMode.isHosted).toBe(false);
+			expect(workspaceApi.needsAttachmentHydration()).toBe(true);
+
+			let attachmentBlobFetches = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async (input, init) => {
+				const url = String(input);
+				if (url.endsWith('/attachments') && init?.method === 'POST') {
+					return new Response(JSON.stringify({ attachment: att2 }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				if (url.endsWith('/attachments/att-1') || url.endsWith('/attachments/att-2')) {
+					attachmentBlobFetches += 1;
+					return new Response(new Uint8Array([137, 80, 78, 71]), {
+						status: 200,
+						headers: { 'Content-Type': 'image/png' }
+					});
+				}
+				if (url.endsWith('/attachments/att-doc')) {
+					return new Response('hello world', {
+						status: 200,
+						headers: {
+							'Content-Type': 'text/plain',
+							'Content-Disposition': 'attachment; filename="notes.txt"'
+						}
+					});
+				}
+				throw new Error(`unexpected fetch: ${url}`);
+			});
+
+			// 1. getThread hydrates via host fetchAttachmentBlob
+			const got = await workspaceApi.getThread('kanali', 'thr-img');
+			expect(got.thread.turns[0].attachments?.[0].preview_url).toMatch(/^blob:/);
+			expect(attachmentBlobFetches).toBe(1);
+
+			// 2. createThread reuses cached blob URL without refetching
+			const created = await workspaceApi.createThread('kanali', {
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				prompt: 'inspect this',
+				attachments: [att1]
+			});
+			expect(created.thread.turns[0].attachments?.[0].preview_url).toBe(
+				got.thread.turns[0].attachments?.[0].preview_url
+			);
+			expect(attachmentBlobFetches).toBe(1);
+
+			// 3. uploadAttachment mints blob URL immediately from File with zero extra fetch
+			const pngFile = new File([new Uint8Array([137, 80, 78, 71])], 'shot2.png', {
+				type: 'image/png'
+			});
+			const uploaded = await workspaceApi.uploadAttachment('kanali', pngFile);
+			expect(uploaded.attachment.preview_url).toMatch(/^blob:/);
+			expect(attachmentBlobFetches).toBe(1);
+
+			// 4. rewindThread hydrates both thread turns and returned composer attachments
+			const rewound = await workspaceApi.rewindThread('kanali', 'thr-img', {
+				turn_index: 0,
+				revert_files: false
+			});
+			expect(rewound.thread.turns[0].attachments?.[0].preview_url).toMatch(/^blob:/);
+			expect(rewound.attachments?.[0].preview_url).toBe(uploaded.attachment.preview_url);
+
+			// 5. capturePreviewScreenshot & captureBrowserScreenshot hydrate attachments in Desktop mode
+			const previewShot = await workspaceApi.capturePreviewScreenshot('kanali', 3000);
+			expect(previewShot.attachment.preview_url).toBe(
+				got.thread.turns[0].attachments?.[0].preview_url
+			);
+			const browserShot = await workspaceApi.captureBrowserScreenshot('kanali');
+			expect(browserShot.attachment.preview_url).toBe(
+				got.thread.turns[0].attachments?.[0].preview_url
+			);
+
+			// 6. downloadHostedAttachment fetches via desktopFetchAttachmentBlob and triggers <a download>
+			const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+			await workspaceApi.downloadHostedAttachment('kanali', docAtt);
+			expect(clickSpy).toHaveBeenCalledTimes(1);
+			clickSpy.mockRestore();
+			expect(revoked.length).toBe(0);
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			globalThis.fetch = origFetch;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('WorkspaceStore hydrates unhydrated SSE thread.updated image attachments in Desktop mode', async () => {
+		const origFetch = globalThis.fetch;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		const origEventSource = globalThis.EventSource;
+		let blobSeq = 0;
+
+		class FakeEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readonly url: string;
+			readyState = FakeEventSource.OPEN;
+			onopen: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			listeners = new Map<string, Array<(ev: MessageEvent<string>) => void>>();
+			constructor(url: string) {
+				this.url = url;
+				instances.push(this);
+			}
+			addEventListener(type: string, cb: (ev: MessageEvent<string>) => void) {
+				const arr = this.listeners.get(type) ?? [];
+				arr.push(cb);
+				this.listeners.set(type, arr);
+			}
+			emit(type: string, data: string) {
+				for (const cb of this.listeners.get(type) ?? []) {
+					cb({ data } as MessageEvent<string>);
+				}
+			}
+			close() {}
+		}
+
+		const instances: FakeEventSource[] = [];
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		URL.createObjectURL = vi.fn(() => `blob:repose-app://desktop/sse-${++blobSeq}`);
+		URL.revokeObjectURL = vi.fn();
+
+		try {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceMode.setModeForTest('local');
+
+			const baseThread = {
+				id: 'thr-sse',
+				machine: 'kanali',
+				title: 'Live',
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				worktree: '/home/dev/kanali',
+				branch: 'main',
+				access_mode: 'full',
+				status: 'idle',
+				bucket: 'ready',
+				pinned: false,
+				settled: false,
+				diff_additions: 0,
+				diff_deletions: 0,
+				turn_count: 1,
+				context_tokens: 0,
+				output_tokens: 0,
+				updated_at: '2026-12-17T00:00:00Z',
+				turns: [
+					{
+						id: 't-1',
+						index: 0,
+						prompt: 'hi',
+						created_at: '2026-12-17T00:00:00Z',
+						steps: [],
+						assistant_md: 'ok',
+						streaming: false,
+						edited_files: [],
+						context_tokens: 0,
+						output_tokens: 0,
+						attachments: []
+					}
+				],
+				queue: [],
+				pending_approvals: []
+			};
+
+			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
+				if (path === '/desktop/v1/health') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+					};
+				}
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [
+								{
+									slug: 'kanali',
+									name: 'kanali',
+									state: 'running',
+									size: 'small',
+									is_local: false,
+									memory_mb: 4096,
+									memory_used_mb: 512,
+									disk_gb: 20,
+									disk_used_gb: 4,
+									keep_awake: false,
+									default_repo: 'Heracraft/kanali',
+									active_ports: 0,
+									pending_approvals: 0,
+									active_threads: 1
+								}
+							],
+							needs_you_count: 0,
+							active_count: 1
+						})
+					};
+				}
+				if (path === '/desktop/v1/asks?state=pending') {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+				}
+				if (path.endsWith('/threads')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [baseThread] }) };
+				}
+				if (path.endsWith('/threads/thr-sse')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: baseThread }) };
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			let blobFetches = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/attachments/att-sse-1')) {
+					blobFetches += 1;
+					return new Response(new Uint8Array([137, 80, 78, 71]), {
+						status: 200,
+						headers: { 'Content-Type': 'image/png' }
+					});
+				}
+				throw new Error(`unexpected fetch: ${url}`);
+			});
+
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'kanali', threadId: 'thr-sse' });
+
+			const wsEs = instances.find((es) => es.url.includes('/events/stream'));
+			expect(wsEs).toBeDefined();
+
+			wsEs!.emit(
+				'thread.updated',
+				JSON.stringify({
+					type: 'thread.updated',
+					machine: 'kanali',
+					thread_id: 'thr-sse',
+					payload: {
+						...baseThread,
+						turns: [
+							{
+								...baseThread.turns[0],
+								attachments: [
+									{
+										id: 'att-sse-1',
+										name: 'live.png',
+										kind: 'image',
+										mime: 'image/png',
+										is_image: true,
+										url: '/api/v1/machines/kanali/attachments/att-sse-1',
+										preview_url: '/api/v1/machines/kanali/attachments/att-sse-1'
+									}
+								]
+							}
+						]
+					}
+				})
+			);
+
+			await vi.waitFor(() => {
+				expect(store.activeThread?.turns[0].attachments?.[0].preview_url).toBe(
+					'blob:repose-app://desktop/sse-1'
+				);
+			});
+			expect(blobFetches).toBe(1);
+			store.dispose();
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('selectThread on uncached thread with 404 attachment fires exactly 1 fetch and never flashes hydrating twice', async () => {
+		const origFetch = globalThis.fetch;
+		const origEventSource = globalThis.EventSource;
+
+		class NoopEventSource {
+			readyState = 1;
+			addEventListener() {}
+			close() {}
+		}
+		globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
+
+		try {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			workspaceMode.setModeForTest('local');
+
+			const missingAtt = {
+				id: 'att-404-once',
+				name: 'gone.png',
+				kind: 'image' as const,
+				mime: 'image/png',
+				is_image: true,
+				url: '/api/v1/machines/kanali/attachments/att-404-once',
+				preview_url: '/api/v1/machines/kanali/attachments/att-404-once'
+			};
+			const threadWith404 = {
+				id: 'thr-404',
+				machine: 'kanali',
+				title: 'Missing Image',
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				worktree: '/home/dev/kanali',
+				branch: 'main',
+				access_mode: 'full',
+				status: 'idle',
+				bucket: 'ready',
+				pinned: false,
+				settled: false,
+				diff_additions: 0,
+				diff_deletions: 0,
+				turn_count: 1,
+				context_tokens: 0,
+				output_tokens: 0,
+				updated_at: '2026-12-17T00:00:00Z',
+				turns: [
+					{
+						id: 't-1',
+						index: 0,
+						prompt: 'check shot',
+						created_at: '2026-12-17T00:00:00Z',
+						steps: [],
+						assistant_md: 'ok',
+						streaming: false,
+						edited_files: [],
+						context_tokens: 0,
+						output_tokens: 0,
+						attachments: [missingAtt]
+					}
+				],
+				queue: [],
+				pending_approvals: []
+			};
+
+			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
+				if (path === '/desktop/v1/health') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+					};
+				}
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [
+								{
+									slug: 'kanali',
+									name: 'kanali',
+									state: 'running',
+									size: 'small',
+									is_local: false,
+									memory_mb: 4096,
+									memory_used_mb: 512,
+									disk_gb: 20,
+									disk_used_gb: 4,
+									keep_awake: false,
+									default_repo: 'Heracraft/kanali',
+									active_ports: 0,
+									pending_approvals: 0,
+									active_threads: 1
+								}
+							],
+							needs_you_count: 0,
+							active_count: 1
+						})
+					};
+				}
+				if (path === '/desktop/v1/asks?state=pending') {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+				}
+				if (path.endsWith('/threads')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
+				}
+				if (path.endsWith('/threads/thr-404')) {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ thread: threadWith404 })
+					};
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			let attachmentFetches = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/attachments/att-404-once')) {
+					attachmentFetches += 1;
+					return new Response(JSON.stringify({ error: 'attachment not found' }), { status: 404 });
+				}
+				throw new Error(`unexpected fetch: ${url}`);
+			});
+
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'kanali' });
+
+			await store.selectThread('kanali', 'thr-404');
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(attachmentFetches).toBe(1);
+			expect(workspaceApi.isHostedAttachmentPermanentlyFailed('kanali', missingAtt)).toBe(true);
+			expect(store.isAttachmentHydrating('kanali', 'thr-404', missingAtt)).toBe(false);
+			store.dispose();
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('strips revoked blob URL from memory thread cache and re-hydrates cleanly on selectThread', async () => {
+		const origFetch = globalThis.fetch;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		const origEventSource = globalThis.EventSource;
+		let blobSeq = 0;
+
+		class NoopEventSource {
+			readyState = 1;
+			addEventListener() {}
+			close() {}
+		}
+		globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
+		URL.createObjectURL = vi.fn(() => `blob:repose-app://desktop/rehydrated-${++blobSeq}`);
+		URL.revokeObjectURL = vi.fn();
+
+		try {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			workspaceMode.setModeForTest('local');
+
+			const deadBlobUrl = 'blob:repose-app://desktop/revoked-dead-blob';
+			const canonicalUrl = '/api/v1/machines/kanali/attachments/att-rehydrate';
+			const cachedThread = {
+				id: 'thr-stale-blob',
+				machine: 'kanali',
+				title: 'Cached Stale Blob',
+				agent: 'claude' as const,
+				model: 'claude-sonnet-4-6',
+				worktree: '/home/dev/kanali',
+				branch: 'main',
+				access_mode: 'full' as const,
+				status: 'idle' as const,
+				bucket: 'ready' as const,
+				pinned: false,
+				settled: false,
+				diff_additions: 0,
+				diff_deletions: 0,
+				turn_count: 1,
+				context_tokens: 0,
+				output_tokens: 0,
+				updated_at: '2026-12-17T00:00:00Z',
+				turns: [
+					{
+						id: 't-1',
+						index: 0,
+						prompt: 'check image',
+						created_at: '2026-12-17T00:00:00Z',
+						steps: [],
+						assistant_md: 'ok',
+						streaming: false,
+						edited_files: [],
+						context_tokens: 0,
+						output_tokens: 0,
+						attachments: [
+							{
+								id: 'att-rehydrate',
+								name: 'shot.png',
+								kind: 'image' as const,
+								mime: 'image/png',
+								is_image: true,
+								url: canonicalUrl,
+								preview_url: deadBlobUrl
+							}
+						]
+					}
+				],
+				queue: [],
+				pending_approvals: []
+			};
+
+			// Keep getThread pending so selectThread renders straight from memory LRU cache first.
+			let resolveGetThread: ((r: DesktopRequestResult) => void) | undefined;
+			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
+				if (path === '/desktop/v1/health') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+					};
+				}
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [
+								{
+									slug: 'kanali',
+									name: 'kanali',
+									state: 'running',
+									size: 'small',
+									is_local: false,
+									memory_mb: 4096,
+									memory_used_mb: 512,
+									disk_gb: 20,
+									disk_used_gb: 4,
+									keep_awake: false,
+									default_repo: 'Heracraft/kanali',
+									active_ports: 0,
+									pending_approvals: 0,
+									active_threads: 1
+								}
+							],
+							needs_you_count: 0,
+							active_count: 1
+						})
+					};
+				}
+				if (path === '/desktop/v1/asks?state=pending') {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+				}
+				if (path.endsWith('/threads')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
+				}
+				if (path.endsWith('/threads/thr-stale-blob')) {
+					return await new Promise<DesktopRequestResult>((resolve) => {
+						resolveGetThread = resolve;
+					});
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			let resolveBlobFetch: ((res: Response) => void) | undefined;
+			globalThis.fetch = vi.fn<typeof fetch>((input) => {
+				const url = String(input);
+				if (url.endsWith('/attachments/att-rehydrate')) {
+					return new Promise<Response>((resolve) => {
+						resolveBlobFetch = resolve;
+					});
+				}
+				throw new Error(`unexpected fetch: ${url}`);
+			});
+
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'kanali' });
+
+			// Seed memory LRU cache with a thread containing an already-revoked blob URL.
+			workspaceThreadCache.setDetail(cachedThread);
+			expect(workspaceThreadCache.getDetail('kanali', 'thr-stale-blob')?.source).toBe('memory');
+			expect(workspaceApi.isLiveHostedPreviewUrl(deadBlobUrl)).toBe(false);
+
+			const selectPromise = store.selectThread('kanali', 'thr-stale-blob');
+
+			// Immediately after cache hit, the dead blob URL must be stripped (never rendered dead).
+			expect(store.activeThread?.turns[0].attachments?.[0].preview_url).toBe(canonicalUrl);
+			expect(store.activeThread?.turns[0].attachments?.[0].preview_url).not.toBe(deadBlobUrl);
+
+			// Background hydration completes with a fresh live blob URL.
+			resolveBlobFetch?.(
+				new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { 'Content-Type': 'image/png' }
+				})
+			);
+			await vi.waitFor(() => {
+				expect(store.activeThread?.turns[0].attachments?.[0].preview_url).toBe(
+					'blob:repose-app://desktop/rehydrated-1'
+				);
+			});
+
+			resolveGetThread?.({
+				status: 200,
+				headers: {},
+				bodyText: JSON.stringify({
+					thread: {
+						...cachedThread,
+						turns: [
+							{
+								...cachedThread.turns[0],
+								attachments: [
+									{
+										...cachedThread.turns[0].attachments[0],
+										preview_url: canonicalUrl
+									}
+								]
+							}
+						]
+					}
+				})
+			});
+			await selectPromise;
+			expect(store.activeThread?.turns[0].attachments?.[0].preview_url).toBe(
+				'blob:repose-app://desktop/rehydrated-1'
+			);
+			store.dispose();
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
 		}
 	});
 });

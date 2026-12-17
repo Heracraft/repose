@@ -49,6 +49,8 @@ $ repose attach
 
 From outside the checkout, name the project: `repose attach todo-app`. A stopped machine starts first.
 
+On the dashboard, a new project's **Overview** opens a three-step walkthrough covering `repose run`, `repose attach` and [Workspace](/docs/workspace), and shows a corner card to open Workspace after the CLI connects. Reopen the walkthrough from **Connect** → **Guide**.
+
 ## tmux keys
 
 Each machine has one tmux session, with a window per agent. Press `Ctrl-b`, then:

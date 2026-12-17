@@ -1374,6 +1374,97 @@ export async function desktopFetchFsRawBlob(
 	return { blob, contentType, etag: res.headers.get('ETag') ?? undefined };
 }
 
+function parseSafeAttachmentApiSubPath(attachmentUrl: string): string {
+	const raw = attachmentUrl.trim();
+	if (!raw || !raw.startsWith('/api/v1/')) {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	// eslint-disable-next-line no-control-regex -- explicitly reject ASCII control chars in attachment paths
+	if (raw.startsWith('//') || raw.includes('\\') || /[\x00-\x1f\x7f]/.test(raw)) {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	const rawPathOnly = raw.split(/[?#]/, 1)[0];
+	if (rawPathOnly.includes('//')) {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	for (const seg of rawPathOnly.split('/')) {
+		if (seg === '..' || seg === '.') {
+			throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+		}
+		try {
+			const decoded = decodeURIComponent(seg);
+			if (decoded === '..' || decoded === '.' || decoded.includes('/') || decoded.includes('\\')) {
+				throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+			}
+		} catch (err) {
+			if (err instanceof DesktopRequestError) throw err;
+			throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+		}
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(raw, 'http://desktop.invalid');
+	} catch {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	if (parsed.origin !== 'http://desktop.invalid' || !parsed.pathname.startsWith('/api/v1/')) {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	const subPath = `${parsed.pathname.slice('/api/v1'.length)}${parsed.search}`;
+	if (!subPath || subPath === '/' || subPath.startsWith('//')) {
+		throw new DesktopRequestError(400, 'Invalid attachment URL', 'invalid_attachment_url');
+	}
+	return subPath;
+}
+
+function parseContentDispositionFilename(header: string | null): string | undefined {
+	if (!header) return undefined;
+	const starMatch = header.match(/filename\*\s*=\s*(?:[^']*'[^']*')?([^;\r\n]+)/i);
+	if (starMatch?.[1]) {
+		const rawVal = starMatch[1].trim().replace(/^"(.*)"$/, '$1');
+		try {
+			const decoded = decodeURIComponent(rawVal).replace(/^.*[/\\]/, '').trim();
+			if (decoded) return decoded;
+		} catch {
+			// Fall through to plain filename= parameter.
+		}
+	}
+	const quotedMatch = header.match(/filename\s*=\s*"((?:\\.|[^"\\])*)"/i);
+	if (quotedMatch?.[1]) {
+		const unescaped = quotedMatch[1]
+			.replace(/\\(.)/g, '$1')
+			.replace(/^.*[/\\]/, '')
+			.trim();
+		if (unescaped) return unescaped;
+	}
+	const plainMatch = header.match(/filename\s*=\s*([^;\s\r\n]+)/i);
+	if (plainMatch?.[1]) {
+		const clean = plainMatch[1].trim().replace(/^.*[/\\]/, '');
+		if (clean) return clean;
+	}
+	return undefined;
+}
+
+export async function desktopFetchAttachmentBlob(
+	machine: string,
+	attachmentUrl: string,
+	opts?: { signal?: AbortSignal }
+): Promise<{ blob: Blob; contentType: string; filename?: string }> {
+	const apiSubPath = parseSafeAttachmentApiSubPath(attachmentUrl);
+	const url = `${desktopDaemonOrigin()}${workspaceProxyPath(machine, apiSubPath)}`;
+	const res = await fetch(url, { signal: opts?.signal });
+	if (!res.ok) {
+		throw parseDesktopError(res.status, await res.text());
+	}
+	const blob = await res.blob();
+	const contentType = (res.headers.get('Content-Type') || blob.type || '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	const filename = parseContentDispositionFilename(res.headers.get('Content-Disposition'));
+	return { blob, contentType, ...(filename ? { filename } : {}) };
+}
+
 // Graceful defaults for optional endpoints that may not exist in demo mode
 export async function desktopGetPreferences(
 	machine: string,
@@ -2276,6 +2367,7 @@ export function createDesktopHost(): WorkspaceHost {
 				getAgentRelay: desktopGetAgentRelay,
 				searchFiles: desktopSearchFiles,
 				fetchFsRawBlob: desktopFetchFsRawBlob,
+				fetchAttachmentBlob: desktopFetchAttachmentBlob,
 				listThreadCheckpoints: desktopListCheckpoints,
 				getBrowserTabs: desktopGetBrowserTabs,
 				getTerminals: desktopGetTerminals,

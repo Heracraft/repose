@@ -1671,7 +1671,7 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 			// A store with no room says what frees it: the retention, which
 			// deletes on the host too (I-1636). The user has nothing to run.
 			if strings.Contains(s.SnapshotError, "no space left on device") {
-				short = "the host's snapshot space is full. Repose deletes snapshots older than seven days, and all but a project's newest seven, once a day"
+				short = "the host's snapshot space is full. Repose deletes snapshots older than seven days, and all but a project's newest two, once a day"
 			}
 			// A pool past what LVM lets a snapshot take (I-1994): its raw
 			// lvcreate text reached the customer (ENG-395).

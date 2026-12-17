@@ -136,6 +136,7 @@ func NewServer(cfg Config) *Server {
 		runner.ConfigurePersistence(cfg.ThreadsDir)
 	}
 	attachments := NewAttachmentStore(cfg.AttachmentDir)
+	attachments.SetReferencedIDsFunc(runner.ReferencedAttachmentIDs)
 	capturer := NewScreenshotCapturer()
 	notifier := NewWorkspaceNotifier(cfg.PrefsPath)
 
@@ -341,8 +342,16 @@ func (s *Server) StartWatchers(ctx context.Context) {
 	}
 
 	go func() {
-		// Reap any expired attachments left in /tmp/repose-paste on startup and hourly thereafter.
-		_, _ = s.attachments.SweepOlderThan(attachmentSweepAge)
+		sweepAttachments := func() {
+			var refs map[string]struct{}
+			if s.runner != nil {
+				refs = s.runner.ReferencedAttachmentIDs()
+			}
+			_, _ = s.attachments.Sweep(refs, attachmentSweepAge, maxAttachmentDirBytes)
+		}
+
+		// Run bounded retention GC on startup and hourly thereafter.
+		sweepAttachments()
 
 		grantTick := time.NewTicker(5 * time.Second)
 		portsTick := time.NewTicker(1500 * time.Millisecond)
@@ -363,7 +372,7 @@ func (s *Server) StartWatchers(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-attachSweepTick.C:
-				_, _ = s.attachments.SweepOlderThan(attachmentSweepAge)
+				sweepAttachments()
 			case now := <-scheduleTick.C:
 				due := s.gov.ClaimDueScheduledTriggers(lastScheduleCheck, now.UTC())
 				lastScheduleCheck = now.UTC()
@@ -534,6 +543,9 @@ func (s *Server) registerRoutes() {
 // ---------- HTTP Handlers ----------
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	if !s.IsDraining() && s.relayBridge != nil {
+		s.relayBridge.TriggerRepairIfUnhealthy()
+	}
 	previewOrigin := ""
 	if s.cfg.PreviewOrigin != "" {
 		previewOrigin = s.preview.Origin()
@@ -943,6 +955,8 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 			switch {
 			case errors.As(serr, &maxErr) || errors.Is(serr, ErrAttachmentTooLarge):
 				writeJSONErrorWithCode(w, http.StatusRequestEntityTooLarge, "attachment_too_large", ErrAttachmentTooLarge.Error())
+			case errors.Is(serr, ErrAttachmentStorageFull):
+				writeJSONErrorWithCode(w, http.StatusInsufficientStorage, "attachment_storage_full", ErrAttachmentStorageFull.Error())
 			case errors.Is(serr, ErrAttachmentBlocked):
 				msg := strings.TrimPrefix(serr.Error(), ErrAttachmentBlocked.Error()+": ")
 				writeJSONErrorWithCode(w, http.StatusBadRequest, "attachment_blocked", msg)
@@ -1558,6 +1572,10 @@ func (s *Server) handlePreviewScreenshot(w http.ResponseWriter, r *http.Request)
 	name := fmt.Sprintf("capture-preview-%d-%s.png", port, time.Now().UTC().Format("20060102-150405"))
 	stored, err := s.attachments.SavePNGBytes(m, name, pngBytes)
 	if err != nil {
+		if errors.Is(err, ErrAttachmentStorageFull) {
+			writeJSONErrorWithCode(w, http.StatusInsufficientStorage, "attachment_storage_full", ErrAttachmentStorageFull.Error())
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "could not store screenshot")
 		return
 	}
@@ -1607,6 +1625,10 @@ func (s *Server) handleBrowserScreenshot(w http.ResponseWriter, r *http.Request)
 	name := fmt.Sprintf("capture-browser-%s.png", time.Now().UTC().Format("20060102-150405"))
 	stored, err := s.attachments.SavePNGBytes(m, name, pngBytes)
 	if err != nil {
+		if errors.Is(err, ErrAttachmentStorageFull) {
+			writeJSONErrorWithCode(w, http.StatusInsufficientStorage, "attachment_storage_full", ErrAttachmentStorageFull.Error())
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "could not store screenshot")
 		return
 	}

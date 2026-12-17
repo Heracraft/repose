@@ -36,7 +36,7 @@ func TestStopWithoutItsSnapshotLeavesProjectStopped(t *testing.T) {
 	evs, _ := store.ListEvents(h.Ctx, h.Pool, pid, time.Time{}, 50)
 	found := false
 	for _, e := range evs {
-		found = found || (e.Kind == "snapshot_failed" && e.Summary == "todo-app stopped, but its snapshot was not saved: the host's snapshot space is full. Repose deletes snapshots older than seven days, and all but a project's newest seven, once a day.")
+		found = found || (e.Kind == "snapshot_failed" && e.Summary == "todo-app stopped, but its snapshot was not saved: the host's snapshot space is full. Repose deletes snapshots older than seven days, and all but a project's newest two, once a day.")
 	}
 	if !found {
 		t.Fatalf("no snapshot_failed event: %+v", evs)

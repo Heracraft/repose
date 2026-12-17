@@ -68,7 +68,7 @@ $ repose snapshots create
 ```
 :::
 
-- Snapshots from the last 7 days are kept, and the newest one always.
+- repose keeps up to 2 snapshots per project from the last 7 days. A project's newest snapshot stays past 7 days.
 - A snapshot holds the machine's disk: your home directory, the checkout and Docker's data. Secrets and your Claude Code login are not in it.
 - On [your own host](/docs/own-hardware#snapshots-stay-on-its-disk), snapshots stay on its disk, and removing the host deletes them.
 

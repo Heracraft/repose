@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -121,12 +122,13 @@ func main() {
 	if resolvedThreadsDir == "" {
 		resolvedThreadsDir = workspace.DefaultWorkspaceThreadsDir()
 	}
+	resolvedRelayBridgeSocket := resolveRelayBridgeSocket(*relayBridgeSocket, fdListener)
 	srv := workspace.NewServer(workspace.Config{
 		Addr:              *addr,
 		PreviewAddr:       *previewAddr,
 		PreviewOrigin:     *previewOrigin,
 		SocketPath:        *socketPath,
-		RelayBridgeSocket: *relayBridgeSocket,
+		RelayBridgeSocket: resolvedRelayBridgeSocket,
 		RepoRoot:          resolvedRepo,
 		UIDir:             *uiDir,
 		PrefsPath:         workspace.DefaultWorkspacePrefsPath(),
@@ -297,4 +299,21 @@ func main() {
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+// resolveRelayBridgeSocket returns the explicit --relay-bridge-socket flag if
+// set, or derives relay.sock beside an adopted Unix --socket-fd listener so
+// socket-activated test/custom instances never touch /run/repose/workspace/relay.sock.
+func resolveRelayBridgeSocket(flagVal string, fdListener net.Listener) string {
+	if s := strings.TrimSpace(flagVal); s != "" {
+		return s
+	}
+	if fdListener != nil {
+		if ul, ok := fdListener.(*net.UnixListener); ok && ul.Addr() != nil {
+			if addr := strings.TrimSpace(ul.Addr().String()); filepath.IsAbs(addr) {
+				return filepath.Join(filepath.Dir(addr), "relay.sock")
+			}
+		}
+	}
+	return ""
 }

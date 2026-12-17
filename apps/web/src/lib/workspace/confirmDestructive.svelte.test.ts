@@ -75,6 +75,7 @@ const apiMocks = vi.hoisted(() => ({
 		unified: ''
 	})),
 	downloadHostedAttachment: vi.fn(async () => {}),
+	needsAttachmentHydration: vi.fn(() => true),
 	getMachineMCPs: vi.fn<() => Promise<MCPListResponse>>(async () => ({
 		machine: 'kanali',
 		agents: ['claude', 'codex', 'gemini', 'agy', 'opencode', 'pi'],

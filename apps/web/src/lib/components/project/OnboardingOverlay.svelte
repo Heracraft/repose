@@ -1,0 +1,385 @@
+<!--
+  The onboarding overlay for a new machine (onboarding.ts holds its rules).
+  It teaches by picture: each scene is a crop of the real surface with one
+  thing in focus, a title and one sentence.
+
+  - `walkthrough`: three scenes, CLI, Connect, Workspace. Next and Back, a
+    pip per scene to jump, the arrow keys, and Done on the last: no CLI
+    has reached the machine yet, so Workspace has nothing to open.
+  - `workspace-nudge`: the Workspace scene alone, for a machine a CLI has
+    already reached. A card in the window's corner, not a dialog: it has no
+    scrim, takes no focus and leaves the page in use. Its close button and
+    Esc dismiss it.
+
+  The walkthrough is a Dialog (system.md "Dialog"), so Esc, the close
+  button and a press on the backdrop dismiss it, and there is no second
+  dismiss button. Sentence and picture share one height across the scenes,
+  so the footer never moves under the pointer and a short sentence leaves
+  no gap: the picture takes the room.
+-->
+<script lang="ts">
+	import { resolve } from '$app/paths';
+	import Dialog from '$lib/components/Dialog.svelte';
+	import CommandList from '$lib/hk/CommandList.svelte';
+	import { INSTALL_COMMAND } from '$lib/links';
+	import OnboardingTerminal from './OnboardingTerminal.svelte';
+	import OnboardingConnect from './OnboardingConnect.svelte';
+	import OnboardingWorkspace from './OnboardingWorkspace.svelte';
+	import {
+		LAST_STEP,
+		NUDGE_TITLE,
+		ONBOARDING_STEPS,
+		stepBy,
+		type OnboardingMode,
+		type OnboardingStep
+	} from './onboarding';
+
+	let {
+		open = $bindable(false),
+		mode,
+		step = $bindable(0),
+		slug,
+		onclose
+	}: {
+		open: boolean;
+		mode: OnboardingMode;
+		/** The walkthrough's scene; the nudge ignores it. */
+		step?: OnboardingStep;
+		/** The machine's slug, as the commands name it. */
+		slug: string;
+		/** Dismissed, or left for Workspace: the caller stores it. */
+		onclose: () => void;
+	} = $props();
+
+	const uid = $props.id();
+	const sayId = `${uid}-say`;
+	const nudgeTitleId = `${uid}-nudge`;
+
+	let nudge = $derived(mode === 'workspace-nudge');
+	let scene = $derived<OnboardingStep>(nudge ? LAST_STEP : step);
+	let workspace = $derived(resolve('/(workspace)/workspace/[machine]', { machine: slug }));
+
+	/** What a scene's picture cannot say: why this step, in a line or two. */
+	let say = $derived(
+		nudge
+			? 'Start threads you can pick up from anywhere over web or desktop, and switch agents mid-thread.'
+			: [
+					'Run one command in your project folder to bring your code, MCP servers, CLIs and skills. Then open Claude Code and sign in once.',
+					"Run repose attach to return to your agents' terminal. Use ssh for a plain shell.",
+					'After you sign in from the CLI, open Workspace in a browser or on your phone. You can switch agents mid-thread.'
+				][scene]
+	);
+
+	function close() {
+		open = false;
+		onclose();
+	}
+
+	function onkey(e: KeyboardEvent) {
+		if (!open || e.altKey || e.ctrlKey || e.metaKey) return;
+		if (nudge) {
+			// Esc belongs to a dialog first, when one is open over the card.
+			if (e.key === 'Escape' && !document.querySelector('dialog[open]')) close();
+			return;
+		}
+		if (e.key === 'ArrowRight') step = stepBy(step, 1);
+		else if (e.key === 'ArrowLeft') step = stepBy(step, -1);
+	}
+</script>
+
+<svelte:window onkeydown={onkey} />
+
+{#if nudge}
+	{#if open}
+		<aside
+			class="nudge"
+			aria-labelledby={nudgeTitleId}
+			data-testid="onboarding"
+			data-scene="workspace"
+		>
+			<div class="nudge-head">
+				<h2 id={nudgeTitleId} class="nudge-title">{NUDGE_TITLE}</h2>
+				<button type="button" class="nudge-close" aria-label="Dismiss" onclick={close}>
+					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+				</button>
+			</div>
+			<p class="say">{say}</p>
+			<div class="nudge-stage"><OnboardingWorkspace {slug} compact /></div>
+			<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
+			<a
+				class="hk-btn hk-btn-sm nudge-go"
+				href={workspace}
+				data-testid="onboarding-open-workspace"
+				onclick={close}>Open Workspace</a
+			>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+		</aside>
+	{/if}
+{:else}
+	<Dialog
+		bind:open
+		title={ONBOARDING_STEPS[step].title}
+		size="lg"
+		phone="card"
+		describedBy={sayId}
+		testid="onboarding"
+		onclose={close}
+	>
+		<!-- Focus lands on the view, not on the close button: opening by itself
+		     should not ring a control the reader did not reach for. -->
+		<div class="ob" data-scene={ONBOARDING_STEPS[step].key} tabindex="-1" data-autofocus>
+			<p id={sayId} class="say">{say}</p>
+			<div class="view">
+				{#key step}
+					<div class="stage">
+						{#if step === 0}
+							<OnboardingTerminal />
+						{:else if step === 1}
+							<OnboardingConnect {slug} />
+						{:else}
+							<OnboardingWorkspace {slug} />
+						{/if}
+					</div>
+				{/key}
+				{#if step === 0}
+					<!-- `repose run` with no name: it names the machine after the
+					     folder it runs in, so the middle row is theirs to type. -->
+					<CommandList
+						label="Set up the CLI"
+						compact
+						commands={[
+							{ command: INSTALL_COMMAND, what: 'the install command' },
+							{ command: 'cd <your-project>', what: 'your project folder', copy: false },
+							{ command: 'repose login && repose run', what: 'the login and run commands' }
+						]}
+					/>
+				{/if}
+			</div>
+		</div>
+
+		{#snippet footerStart()}
+			<div class="pips">
+				{#each ONBOARDING_STEPS as s, i (s.key)}
+					<button
+						type="button"
+						class="pip"
+						aria-label="{s.label}, step {i + 1} of {ONBOARDING_STEPS.length}"
+						aria-current={i === step ? 'step' : undefined}
+						onclick={() => (step = i as OnboardingStep)}
+					></button>
+				{/each}
+			</div>
+		{/snippet}
+
+		{#snippet footer()}
+			{#if step > 0}
+				<button type="button" class="hk-btn-ghost" onclick={() => (step = stepBy(step, -1))}
+					>Back</button
+				>
+			{/if}
+			{#if step === LAST_STEP}
+				<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
+					>Done</button
+				>
+			{:else}
+				<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}>Next</button>
+			{/if}
+		{/snippet}
+	</Dialog>
+{/if}
+
+<style>
+	/* The sentence sits 8px under the title, as a dialog's description
+	   does; the body's own 20px is for fields. Sentence and picture share
+	   one height: the picture takes what the sentence leaves. */
+	.ob {
+		display: flex;
+		flex-direction: column;
+		height: 24.5rem;
+		margin-top: calc(var(--hk-s2) - var(--hk-s5));
+		outline: none;
+	}
+	.say {
+		flex: none;
+		margin: 0 0 var(--hk-s4);
+		font-size: 0.875rem;
+		line-height: 1.375rem;
+		color: var(--hk-text-2);
+		/* Balanced, so no scene's sentence ends on a word or two alone. */
+		text-wrap: balance;
+	}
+	.view {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		gap: var(--hk-s3);
+		min-height: 0;
+	}
+	.stage {
+		flex: 1;
+		min-height: 0;
+		animation: ob-in var(--hk-dur) var(--hk-ease);
+	}
+	@keyframes ob-in {
+		from {
+			opacity: 0;
+		}
+	}
+
+	/* A pip a scene: a 6px dot, the current one a short bar. Each box is
+	   its mark and 4px a side, 24px tall, so the first mark, dot or bar,
+	   starts on the body's left edge. */
+	.pips {
+		display: flex;
+		margin-left: -0.25rem;
+	}
+	.pip {
+		display: grid;
+		place-items: center;
+		height: 1.5rem;
+		padding: 0 0.25rem;
+		border: 0;
+		border-radius: var(--hk-radius-6);
+		background: none;
+		cursor: pointer;
+	}
+	.pip::before {
+		content: '';
+		width: 0.375rem;
+		height: 0.375rem;
+		border-radius: var(--hk-radius-pill);
+		background: var(--hk-text-3);
+		opacity: 0.55;
+		transition:
+			width var(--hk-dur) var(--hk-ease),
+			opacity var(--hk-dur-fast) var(--hk-ease),
+			background-color var(--hk-dur-fast) var(--hk-ease);
+	}
+	.pip:hover::before {
+		opacity: 1;
+	}
+	.pip[aria-current='step']::before {
+		width: 1rem;
+		background: var(--hk-text);
+		opacity: 1;
+	}
+	.pip:focus-visible {
+		outline: 2px solid var(--hk-accent);
+		outline-offset: -2px;
+	}
+
+	/* ---- The nudge: a card in the corner, over a page still in use ---- */
+	.nudge {
+		position: fixed;
+		right: var(--hk-s5);
+		bottom: calc(var(--hk-s5) + env(safe-area-inset-bottom, 0px));
+		z-index: 20;
+		display: flex;
+		flex-direction: column;
+		width: 20rem;
+		padding: var(--hk-s4);
+		border-radius: var(--hk-radius-lg);
+		background: var(--hk-surface);
+		box-shadow: var(--hk-shadow-dialog);
+		animation: nudge-in var(--hk-dur-enter) var(--hk-ease);
+	}
+	.nudge-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--hk-s3);
+		margin-bottom: var(--hk-s1);
+	}
+	.nudge-title {
+		margin: 0;
+		font-family: var(--hk-font-display);
+		font-size: 1.0625rem;
+		font-weight: 400;
+		line-height: 1.5rem;
+		color: var(--hk-text);
+	}
+	.nudge-close {
+		display: grid;
+		flex: none;
+		place-items: center;
+		width: 1.75rem;
+		height: 1.75rem;
+		margin: -0.125rem -0.375rem -0.125rem 0;
+		padding: 0;
+		border: 0;
+		border-radius: var(--hk-radius-6);
+		background: none;
+		color: var(--hk-text-3);
+		cursor: pointer;
+	}
+	.nudge-close:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+	.nudge-close:focus-visible {
+		outline: 2px solid var(--hk-accent);
+		outline-offset: -2px;
+	}
+	.nudge-close svg {
+		width: 0.875rem;
+		height: 0.875rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.5;
+		stroke-linecap: round;
+	}
+	.nudge .say {
+		margin-bottom: var(--hk-s3);
+		font-size: 0.8125rem;
+		line-height: 1.25rem;
+	}
+	.nudge-stage {
+		height: 7rem;
+		margin-bottom: var(--hk-s3);
+	}
+	.nudge-go {
+		align-self: flex-end;
+	}
+	@keyframes nudge-in {
+		from {
+			opacity: 0;
+			transform: translateY(6px);
+		}
+	}
+
+	/* A phone's pane is narrower than the install command: there a command
+	   wraps at its spaces, a size down, where the list would cut it and
+	   scroll. */
+	@media (max-width: 639.98px) {
+		.ob {
+			height: 27.25rem;
+		}
+		.view :global(.cl .line) {
+			overflow-x: visible;
+			font-size: 0.6875rem;
+			white-space: pre-wrap;
+			overflow-wrap: anywhere;
+			mask-image: none;
+		}
+		/* A wrapped command hangs under its first word, clear of the prompt. */
+		.view :global(.cl .line code) {
+			padding-left: 2ch;
+			text-indent: -2ch;
+		}
+		.nudge {
+			right: var(--hk-s3);
+			left: var(--hk-s3);
+			bottom: calc(var(--hk-s3) + env(safe-area-inset-bottom, 0px));
+			width: auto;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.stage,
+		.nudge {
+			animation: none;
+		}
+		.pip::before {
+			transition: none;
+		}
+	}
+</style>

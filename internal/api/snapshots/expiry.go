@@ -1,9 +1,9 @@
 // Package snapshots owns retention (05-control-plane-api.md §5.8,
-// docs/features/snapshots.md): live projects keep seven days of
-// snapshots and always their newest one; destroyed projects keep the
-// last snapshot until expires_at; a snapshot a restore is reading is
-// never touched. Blobs are deleted through the BlobStore, then the row
-// gets deleted_at.
+// docs/features/snapshots.md, DECISIONS I-2590): live projects keep up to
+// MaxPerProject (2) snapshots within Retention (7 days) and always their
+// newest one; destroyed projects keep the last snapshot until expires_at;
+// a snapshot a restore is reading is never touched. Blobs are deleted
+// through the BlobStore, then the row gets deleted_at.
 package snapshots
 
 import (
@@ -42,28 +42,18 @@ type HostDeleter interface {
 // row stays for the next run, and this run is not failed for it.
 var ErrHostAway = errors.New("host not connected")
 
-// Retention is the live-project window.
+// Retention is the live-project age window and the gone_with_host row
+// retention window (ENG-439).
 const Retention = 7 * 24 * time.Hour
 
-// MaxPerProject is how many snapshots a live project keeps, which is
-// what R4-11, features/snapshots.md and PRICING.md have always said
-// ("Seven daily snapshots per project ... Manual snapshots count toward
-// the seven"). Only the window was enforced, with no count and no
-// LIMIT anywhere, so the number a project held was however many times
-// it had been stopped in seven days: `stop` is the one snapshot a user
-// can fire at will, and ten stops a day kept seventy full images
-// instead of seven (I-900). The same missing cap was found on the
-// destroy path, where a destroy kept up to seven snapshots against a
-// promise of one; this is that bug on the hot path. (That finding was
-// cited here as a decision id that no entry ever backed. The id is
-// struck rather than guessed: the citing commit carried I-900 and
-// I-902, no STATUS line names a third, so which decision was meant is
-// not recoverable, and a number pointing at nothing is worse than no
-// number -- the owner's call, DECISIONS I-994.)
+// MaxPerProject is how many non-fork snapshots a live project keeps.
+// I-900 introduced the count cap at 7 so repeated stops or manual
+// snapshots inside Retention could not accumulate unbounded full images;
+// I-2590 lowered it to 2 to cut snapshot storage and migration weight.
 //
 // Fork snapshots are not counted: they expire on their own expires_at
-// (I-703) and are not a project's dailies.
-const MaxPerProject = 7
+// (I-703) and are not a project's regular snapshots.
+const MaxPerProject = 2
 
 // Expiry is the job.
 type Expiry struct {

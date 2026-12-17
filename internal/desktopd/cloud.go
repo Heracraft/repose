@@ -3073,15 +3073,6 @@ func sanitizeSSHWorkspaceInboundHeaders(h http.Header) {
 	h.Del("Cookie")
 }
 
-func sanitizeSSHWorkspaceOutboundHeaders(h http.Header) {
-	h.Del("Set-Cookie")
-	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), "access-control-") {
-			h.Del(k)
-		}
-	}
-}
-
 func (c *cloudBackend) tryProxySSHWorkspaceHTTP(w http.ResponseWriter, r *http.Request, slug string, tun *wsSSHTunnel, targetPath, targetQuery string) bool {
 	tun.touch()
 	tr := tun.writeTr
@@ -3113,10 +3104,7 @@ func (c *cloudBackend) tryProxySSHWorkspaceHTTP(w http.ResponseWriter, r *http.R
 			pr.Out.URL.RawQuery = targetQuery
 			sanitizeSSHWorkspaceInboundHeaders(pr.Out.Header)
 		},
-		ModifyResponse: func(resp *http.Response) error {
-			sanitizeSSHWorkspaceOutboundHeaders(resp.Header)
-			return nil
-		},
+		ModifyResponse: sanitizeWorkspaceProxyResponse,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, _ error) {
 			if req.Context().Err() != nil {
 				return
@@ -3334,6 +3322,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			pr.Out.URL.RawQuery = targetQuery
 			pr.Out.Header.Set("Authorization", "Bearer "+tok)
 		},
+		ModifyResponse: sanitizeWorkspaceProxyResponse,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
 			if req.Context().Err() != nil {
 				return

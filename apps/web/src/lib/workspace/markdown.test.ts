@@ -347,4 +347,312 @@ describe('Workspace Markdown parity', () => {
 			host.remove();
 		}
 	});
+
+	it('retries transient network errors in hydrateGuestImages without poisoning wsImgHydratedKey, while marking 404 permanent', async () => {
+		vi.useFakeTimers();
+		const fakeUrl = 'blob:http://localhost/recovered-img-1';
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeUrl);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let flakyCalls = 0;
+		let missingCalls = 0;
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async (_machine, path) => {
+			if (path.endsWith('missing-perm.png')) {
+				missingCalls += 1;
+				const err = new Error('Not found') as Error & { status: number };
+				err.status = 404;
+				throw err;
+			}
+			if (path.endsWith('flaky.png')) {
+				flakyCalls += 1;
+				if (flakyCalls === 1) {
+					throw new TypeError('Failed to fetch');
+				}
+				return {
+					blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+					contentType: 'image/png',
+					etag: 'etag-recovered'
+				};
+			}
+			throw new Error(`unexpected path: ${path}`);
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(
+			['![Flaky](/home/dev/flaky.png)', '', '![Gone](/home/dev/missing-perm.png)'].join('\n'),
+			{ baseDir: '/home/dev' }
+		);
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-retry',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			// Initial pass fires both fetches; 404 marks broken & stamps wsImgHydratedKey permanently,
+			// while transient network error leaves wsImgHydratedKey unset and schedules retry.
+			await vi.advanceTimersByTimeAsync(0);
+			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
+			expect(flakyCalls).toBe(1);
+			expect(missingCalls).toBe(1);
+			expect(imgs[1].hidden).toBe(true);
+			expect(imgs[1].dataset.wsImgHydratedKey).toBeTruthy();
+			expect(imgs[0].dataset.wsImgHydratedKey).toBeUndefined();
+			expect(imgs[0].hidden).toBe(false);
+
+			// Advance past first retry backoff (1500ms) -> flaky image recovers without re-fetching 404.
+			await vi.advanceTimersByTimeAsync(1600);
+			expect(flakyCalls).toBe(2);
+			expect(missingCalls).toBe(1);
+			expect(imgs[0].src).toBe(fakeUrl);
+			expect(imgs[0].dataset.wsImgHydratedKey).toBeTruthy();
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not loop on unchanged update() after transient exhaustion, and retries on online or retryNonce', async () => {
+		vi.useFakeTimers();
+		const fakeUrl = 'blob:http://localhost/after-reconnect-1';
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeUrl);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let calls = 0;
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async () => {
+			calls += 1;
+			if (calls <= 3) {
+				const err = new Error('Bad Gateway') as Error & { status: number };
+				err.status = 502;
+				throw err;
+			}
+			return {
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: 'etag-after-reconnect'
+			};
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown('![Offline Shot](/home/dev/offline.png)', {
+			baseDir: '/home/dev'
+		});
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-exhausted',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			// Initial attempt + 2 automatic retries (1.5s, 4s) all fail with 502.
+			await vi.advanceTimersByTimeAsync(0);
+			expect(calls).toBe(1);
+			await vi.advanceTimersByTimeAsync(1600);
+			expect(calls).toBe(2);
+			await vi.advanceTimersByTimeAsync(4100);
+			expect(calls).toBe(3);
+
+			const img = host.querySelector<HTMLImageElement>('img.ws-md-img')!;
+			expect(img.hidden).toBe(true);
+			expect(img.dataset.wsImgHydratedKey).toBeUndefined();
+			expect(host.querySelector('.ws-md-img-error')).not.toBeNull();
+
+			// Streaming re-renders calling update() with unchanged options must NOT retry-storm.
+			for (let i = 0; i < 5; i += 1) {
+				enhanced.update({
+					machine: 'demo-exhausted',
+					worktree: '/home/dev',
+					fetchBlob: fetchSpy
+				});
+			}
+			await vi.advanceTimersByTimeAsync(0);
+			expect(calls).toBe(3);
+
+			// Window online event retries cleanly and removes broken fallback.
+			window.dispatchEvent(new Event('online'));
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(calls).toBe(4);
+			expect(img.src).toBe(fakeUrl);
+			expect(img.hidden).toBe(false);
+			expect(img.dataset.wsImgHydratedKey).toBeTruthy();
+			expect(host.querySelector('.ws-md-img-error')).toBeNull();
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it('retries transiently exhausted guest image when retryNonce increments and marks 413 permanent', async () => {
+		vi.useFakeTimers();
+		const fakeUrl = 'blob:http://localhost/after-nonce-1';
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeUrl);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let transientCalls = 0;
+		let oversizedCalls = 0;
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async (_machine, path) => {
+			if (path.endsWith('huge.png')) {
+				oversizedCalls += 1;
+				const err = new Error('Payload Too Large') as Error & { status: number };
+				err.status = 413;
+				throw err;
+			}
+			transientCalls += 1;
+			if (transientCalls <= 3) {
+				const err = new Error('Service Unavailable') as Error & { status: number };
+				err.status = 503;
+				throw err;
+			}
+			return {
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: 'etag-nonce'
+			};
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(
+			['![Retry Nonce](/home/dev/nonce.png)', '', '![Too Big](/home/dev/huge.png)'].join('\n'),
+			{ baseDir: '/home/dev' }
+		);
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-nonce',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy,
+			retryNonce: 0
+		});
+
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(oversizedCalls).toBe(1);
+			await vi.advanceTimersByTimeAsync(1600);
+			await vi.advanceTimersByTimeAsync(4100);
+			expect(transientCalls).toBe(3);
+			expect(oversizedCalls).toBe(1);
+
+			enhanced.update({
+				machine: 'demo-nonce',
+				worktree: '/home/dev',
+				fetchBlob: fetchSpy,
+				retryNonce: 1
+			});
+			await vi.advanceTimersByTimeAsync(0);
+
+			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
+			expect(transientCalls).toBe(4);
+			expect(oversizedCalls).toBe(1);
+			expect(imgs[0].src).toBe(fakeUrl);
+			expect(imgs[0].hidden).toBe(false);
+			expect(imgs[1].hidden).toBe(true);
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it('handles rapid worktree update() mid-fetch without leaving image stuck pending or clobbering second fetch', async () => {
+		const fakeUrl2 = 'blob:http://localhost/wt2-img';
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeUrl2);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let rejectFirst: ((err: unknown) => void) | undefined;
+		let resolveSecond:
+			| ((val: { blob: Blob; contentType: string; etag?: string }) => void)
+			| undefined;
+		const seenWorktrees: Array<string | undefined> = [];
+
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>((_machine, _path, opts) => {
+			seenWorktrees.push(opts?.worktree);
+			if (seenWorktrees.length === 1) {
+				return new Promise((_resolve, reject) => {
+					rejectFirst = reject;
+				});
+			}
+			return new Promise((resolve) => {
+				resolveSecond = resolve;
+			});
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown('![Race Shot](assets/race.png)', { baseDir: '' });
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-race',
+			worktree: '/home/dev/wt-1',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(seenWorktrees).toEqual(['/home/dev/wt-1']);
+			});
+
+			// Switch worktree while fetch #1 is still in flight.
+			enhanced.update({
+				machine: 'demo-race',
+				worktree: '/home/dev/wt-2',
+				fetchBlob: fetchSpy
+			});
+
+			// Let fetch #2 start before fetch #1 rejects with AbortError.
+			await vi.waitFor(() => {
+				expect(seenWorktrees).toEqual(['/home/dev/wt-1', '/home/dev/wt-2']);
+			});
+
+			const abortErr = new Error('Aborted');
+			abortErr.name = 'AbortError';
+			rejectFirst?.(abortErr);
+			await Promise.resolve();
+			await Promise.resolve();
+
+			// Trigger a DOM mutation while fetch #2 is still in flight; fetch #1's catch must NOT
+			// have cleared fetch #2's hydrating guard and started a duplicate fetch #3.
+			const marker = document.createElement('span');
+			host.appendChild(marker);
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(seenWorktrees).toEqual(['/home/dev/wt-1', '/home/dev/wt-2']);
+
+			// Resolve fetch #2 -> image finishes cleanly with pending class cleared.
+			resolveSecond?.({
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: 'etag-wt2'
+			});
+
+			const img = host.querySelector<HTMLImageElement>('img.ws-md-img')!;
+			await vi.waitFor(() => {
+				expect(img.src).toBe(fakeUrl2);
+			});
+			expect(img.classList.contains('ws-md-img--pending')).toBe(false);
+			expect(img.classList.contains('ws-md-img--broken')).toBe(false);
+			expect(img.hidden).toBe(false);
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
 });

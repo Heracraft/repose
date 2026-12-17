@@ -678,3 +678,308 @@ func TestRelayAutoWakesIdleExitedWorkspaceOnListAndSend(t *testing.T) {
 		t.Fatalf("expected 2 total wakes, got %d", wakeCount.Load())
 	}
 }
+
+func TestDeliverWorkspaceRecoversMissingSocketViaHealthPoke(t *testing.T) {
+	tmp := t.TempDir()
+	actSock := filepath.Join(tmp, "workspace.sock")
+	bridgeSock := filepath.Join(tmp, "relay.sock")
+	var delivered atomic.Int32
+	var healthPokes atomic.Int32
+
+	// Start the real relay callback server only AFTER the health poke simulates
+	// repose-workspace rebinding an externally unlinked relay.sock and syncing.
+	var (
+		bridgeMu  sync.Mutex
+		bridgeSrv *http.Server
+	)
+	startBridge := func() {
+		bridgeMu.Lock()
+		defer bridgeMu.Unlock()
+		if bridgeSrv != nil {
+			return
+		}
+		_ = os.Remove(bridgeSock)
+		ln, err := net.Listen("unix", bridgeSock)
+		if err != nil {
+			t.Errorf("listen bridgeSock: %v", err)
+			return
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /internal/relay/deliver", func(w http.ResponseWriter, _ *http.Request) {
+			delivered.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"state":"delivered"}`))
+		})
+		srv := &http.Server{Handler: mux}
+		bridgeSrv = srv
+		go func() { _ = srv.Serve(ln) }()
+	}
+	defer func() {
+		bridgeMu.Lock()
+		srv := bridgeSrv
+		bridgeMu.Unlock()
+		if srv != nil {
+			_ = srv.Close()
+		}
+	}()
+
+	procDir := procTree(t, map[int]proc{
+		100: {comm: "tmux: server", ppid: 1},
+		110: {comm: "claude", ppid: 100},
+		111: {comm: "repose-mcp", ppid: 110},
+	})
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			{Proc: pk(110), ID: "tmux-claude", Agent: "claude", Window: "w1", WindowID: "@1", PanePID: 110, Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		},
+	}
+
+	rl := New(Config{
+		Source:                  src,
+		ProcRoot:                procDir,
+		AllowedWorkspaceSockDir: tmp,
+		WorkspaceActivateSocket: actSock,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == os.Getpid() },
+	})
+	src.obs = rl
+
+	// Register live Workspace daemon pointing at bridgeSock while bridgeSock
+	// does NOT exist on disk (simulating external unlink of relay.sock).
+	if err := rl.SyncWorkspace(os.Getpid(), WorkspaceSyncRequest{
+		CallbackSocket: bridgeSock,
+		Peers: []WorkspacePeer{
+			{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateIdle},
+		},
+	}); err != nil {
+		t.Fatalf("initial SyncWorkspace: %v", err)
+	}
+
+	actLn, err := net.Listen("unix", actSock)
+	if err != nil {
+		t.Fatalf("listen actSock: %v", err)
+	}
+	actMux := http.NewServeMux()
+	actMux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		healthPokes.Add(1)
+		go func() {
+			startBridge()
+			_ = rl.SyncWorkspace(os.Getpid(), WorkspaceSyncRequest{
+				CallbackSocket: bridgeSock,
+				Peers: []WorkspacePeer{
+					{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateIdle},
+				},
+			})
+		}()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	actSrv := &http.Server{Handler: actMux}
+	go func() { _ = actSrv.Serve(actLn) }()
+	defer func() { _ = actSrv.Close() }()
+
+	res, err := rl.SendAs(context.Background(), Caller{PID: 111}, SendRequest{
+		To:   "local-conductor",
+		Text: "recover missing relay.sock automatically",
+	})
+	if err != nil {
+		t.Fatalf("SendAs should recover missing relay.sock via health poke and single retry: %v", err)
+	}
+	if res.State != sample.SayDelivered || delivered.Load() != 1 || healthPokes.Load() != 1 {
+		t.Fatalf("unexpected recovery result: res=%+v delivered=%d healthPokes=%d", res, delivered.Load(), healthPokes.Load())
+	}
+}
+
+func TestDeliverWorkspaceDoesNotRetryPostDialTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	actSock := filepath.Join(tmp, "workspace.sock")
+	bridgeSock := filepath.Join(tmp, "relay.sock")
+	var deliverHits atomic.Int32
+	var healthPokes atomic.Int32
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	// Bridge accepts the connection and receives the POST, then stalls past caller ctx.
+	bridgeLn, err := net.Listen("unix", bridgeSock)
+	if err != nil {
+		t.Fatalf("listen bridgeSock: %v", err)
+	}
+	bridgeMux := http.NewServeMux()
+	bridgeMux.HandleFunc("POST /internal/relay/deliver", func(w http.ResponseWriter, r *http.Request) {
+		deliverHits.Add(1)
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	})
+	bridgeSrv := &http.Server{Handler: bridgeMux}
+	go func() { _ = bridgeSrv.Serve(bridgeLn) }()
+	defer func() { _ = bridgeSrv.Close() }()
+
+	actLn, err := net.Listen("unix", actSock)
+	if err != nil {
+		t.Fatalf("listen actSock: %v", err)
+	}
+	actMux := http.NewServeMux()
+	actMux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		healthPokes.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	actSrv := &http.Server{Handler: actMux}
+	go func() { _ = actSrv.Serve(actLn) }()
+	defer func() { _ = actSrv.Close() }()
+
+	rl := New(Config{
+		Source:                  &fakeSource{},
+		ProcRoot:                "/proc",
+		AllowedWorkspaceSockDir: tmp,
+		WorkspaceActivateSocket: actSock,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == os.Getpid() },
+	})
+	if err := rl.SyncWorkspace(os.Getpid(), WorkspaceSyncRequest{
+		CallbackSocket: bridgeSock,
+		Peers: []WorkspacePeer{
+			{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateIdle},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_, err = rl.deliverWorkspace(reqCtx, WorkspaceDeliverRequest{
+		SayID:    "say-1",
+		ThreadID: "thr-conductor",
+		FromID:   "tmux-1",
+		FromName: "w1",
+		Text:     "do not double dispatch",
+	})
+	if err == nil {
+		t.Fatal("expected timeout error from stalled bridge")
+	}
+	if deliverHits.Load() != 1 {
+		t.Fatalf("post-dial timeout must NEVER retry (double-dispatch risk); deliverHits=%d", deliverHits.Load())
+	}
+	if healthPokes.Load() != 0 {
+		t.Fatalf("post-dial timeout must not trigger dial recovery poke; healthPokes=%d", healthPokes.Load())
+	}
+}
+
+func TestDrainOutboxAndWakePreserveAndRecoverIdleWorkspace(t *testing.T) {
+	tmp := t.TempDir()
+	actSock := filepath.Join(tmp, "workspace.sock")
+	var delivered atomic.Int32
+	var wakeCount atomic.Int32
+
+	procDir := procTree(t, map[int]proc{
+		100: {comm: "tmux: server", ppid: 1},
+		110: {comm: "claude", ppid: 100},
+		111: {comm: "repose-mcp", ppid: 110},
+		400: {comm: "repose-workspace", ppid: 1},
+	})
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			{Proc: pk(110), ID: "tmux-claude", Agent: "claude", Window: "w1", WindowID: "@1", PanePID: 110, Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		},
+	}
+
+	rl := New(Config{
+		Source:                  src,
+		ProcRoot:                procDir,
+		AllowedWorkspaceSockDir: tmp,
+		WorkspaceActivateSocket: actSock,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == 400 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			delivered.Add(1)
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	src.obs = rl
+
+	// Register Workspace thread as working so a send queues into r.outbox["ws:thr-conductor"].
+	if err := rl.SyncWorkspace(400, WorkspaceSyncRequest{
+		CallbackSocket: filepath.Join(tmp, "relay.sock"),
+		Peers: []WorkspacePeer{
+			{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateWorking},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+	res, err := rl.SendAs(context.Background(), Caller{PID: 111}, SendRequest{
+		To:   "local-conductor",
+		Text: "queued while busy, survives idle-exit",
+	})
+	if err != nil || res.State != sample.SayWaiting {
+		t.Fatalf("expected queued send, got res=%+v err=%v", res, err)
+	}
+
+	// Simulate repose-workspace exiting on idle timeout (wsPID cleared, no activate socket yet).
+	rl.mu.Lock()
+	rl.wsPeers = map[string]WorkspacePeer{}
+	rl.wsPID = 0
+	rl.wsStart = ""
+	rl.wsCallbackSock = ""
+	rl.mu.Unlock()
+
+	// DrainOutbox while Workspace is down must NOT falsely declare the thread closed.
+	rl.DrainOutbox(context.Background())
+	rl.mu.Lock()
+	stillQueued := len(rl.outbox["ws:thr-conductor"])
+	rl.wsWakeLastFail = time.Time{} // clear failed wake cooldown for next step
+	rl.mu.Unlock()
+	if stillQueued != 1 {
+		t.Fatalf("DrainOutbox dropped queued Workspace message while daemon was offline; remaining=%d", stillQueued)
+	}
+
+	// Now bring up the socket-activated health endpoint: DrainOutbox must auto-wake
+	// repose-workspace and deliver the queued message once it syncs as idle.
+	actLn, err := net.Listen("unix", actSock)
+	if err != nil {
+		t.Fatalf("listen actSock: %v", err)
+	}
+	actMux := http.NewServeMux()
+	actMux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		wakeCount.Add(1)
+		go func() {
+			_ = rl.SyncWorkspace(400, WorkspaceSyncRequest{
+				CallbackSocket: filepath.Join(tmp, "relay.sock"),
+				Peers: []WorkspacePeer{
+					{ID: "ws-conductor", ThreadID: "thr-conductor", Name: "local-conductor", Agent: "agy", State: sample.StateIdle},
+				},
+			})
+		}()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	actSrv := &http.Server{Handler: actMux}
+	go func() { _ = actSrv.Serve(actLn) }()
+	defer func() { _ = actSrv.Close() }()
+
+	rl.DrainOutbox(context.Background())
+	if delivered.Load() != 1 || wakeCount.Load() != 1 {
+		t.Fatalf("expected DrainOutbox to auto-wake Workspace and deliver queued message; delivered=%d wakes=%d",
+			delivered.Load(), wakeCount.Load())
+	}
+
+	// Verify Wake also auto-wakes an idle-exited Workspace daemon when a Workspace
+	// thread has unread mail waiting.
+	rl.mu.Lock()
+	rl.wsPeers = map[string]WorkspacePeer{}
+	rl.wsPID = 0
+	rl.wsStart = ""
+	rl.wsCallbackSock = ""
+	rl.postLocked("ws:thr-conductor", &Event{
+		Kind:     KindMessage,
+		From:     "tmux-claude",
+		FromName: "claude w1",
+		MsgID:    "msg-wake-1",
+		Text:     "wake idle workspace daemon",
+		at:       rl.now(),
+	})
+	rl.mu.Unlock()
+
+	rl.Wake(context.Background())
+	if delivered.Load() != 2 || wakeCount.Load() != 2 {
+		t.Fatalf("expected Wake to auto-wake Workspace and deliver pending mail; delivered=%d wakes=%d",
+			delivered.Load(), wakeCount.Load())
+	}
+}

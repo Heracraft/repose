@@ -171,6 +171,11 @@ export interface WorkspaceHostApiAdapter {
 		path: string,
 		opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
 	): Promise<{ blob: Blob; contentType: string; etag?: string }>;
+	fetchAttachmentBlob?(
+		machine: string,
+		attachmentUrl: string,
+		opts?: { signal?: AbortSignal }
+	): Promise<{ blob: Blob; contentType: string; filename?: string }>;
 	listThreadCheckpoints?(
 		machine: string,
 		threadId: string,

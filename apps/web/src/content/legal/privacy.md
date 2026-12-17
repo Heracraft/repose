@@ -1,7 +1,7 @@
 ---
 title: Privacy policy
 description: What we record about you and your environments, what we never record, where it lives, how long we keep it, and who can see it.
-effective: 2026-12-08
+effective: 2026-12-17
 ---
 
 # Privacy policy
@@ -150,7 +150,7 @@ own terms and privacy policy, not by this one.
 | Service logs                               | 90 days                                                                 |
 | Usage records, invoices, events, audit log | indefinitely                                                            |
 | Build logs                                 | the last 20 builds per project                                          |
-| Snapshots                                  | 7 daily; the last one 30 days after a project is destroyed              |
+| Snapshots                                  | up to 2 per project from the last 7 days (newest kept); the last one 30 days after a project is destroyed |
 | Environment disks                          | until you destroy the project                                           |
 | Everything, after you cancel               | environments stop at once; snapshots and data are deleted 30 days later |
 

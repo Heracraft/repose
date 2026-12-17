@@ -441,6 +441,7 @@ async function machineRequest<T>(machine: string, path: string, init?: RequestIn
 // ---------- Hosted Image Attachment Preview Hydration (CSP-safe: img-src 'self' data: blob: https:) ----------
 
 const MAX_IMAGE_PREVIEW_CACHE = 80;
+const MAX_IMAGE_PERMANENT_FAILURES = 500;
 const MAX_HYDRATE_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_HYDRATE_DATA_URL_BYTES = 5 * 1024 * 1024;
 const ALLOWED_HYDRATE_IMAGE_MIMES = new Set([
@@ -449,9 +450,28 @@ const ALLOWED_HYDRATE_IMAGE_MIMES = new Set([
 	'image/webp',
 	'image/gif'
 ]);
+const PERMANENT_ATTACHMENT_FAILURE_STATUSES = new Set([400, 403, 404, 410, 413, 415]);
 const hostedImagePreviewCache = new Map<string, string>();
 const liveHostedBlobUrls = new Set<string>();
 const hostedImageHydrateInFlight = new Map<string, Promise<string | undefined>>();
+const hostedImagePermanentFailures = new Set<string>();
+
+function markHostedAttachmentPermanentlyFailed(cacheKey: string): void {
+	if (hostedImagePermanentFailures.has(cacheKey)) return;
+	if (hostedImagePermanentFailures.size >= MAX_IMAGE_PERMANENT_FAILURES) {
+		const oldest = hostedImagePermanentFailures.values().next().value;
+		if (oldest !== undefined) hostedImagePermanentFailures.delete(oldest);
+	}
+	hostedImagePermanentFailures.add(cacheKey);
+}
+
+function extractAttachmentHttpStatus(err: unknown): number | undefined {
+	if (err && typeof err === 'object' && 'status' in err) {
+		const st = (err as { status?: unknown }).status;
+		if (typeof st === 'number' && Number.isFinite(st)) return st;
+	}
+	return undefined;
+}
 
 function canCreateObjectURL(): boolean {
 	return typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
@@ -481,6 +501,10 @@ export function isLiveHostedPreviewUrl(url?: string): boolean {
 	return false;
 }
 
+export function clearHostedAttachmentFailureCache(): void {
+	hostedImagePermanentFailures.clear();
+}
+
 export function clearHostedImagePreviewCacheForTest(): void {
 	for (const url of hostedImagePreviewCache.values()) {
 		revokeBlobUrl(url);
@@ -488,9 +512,11 @@ export function clearHostedImagePreviewCacheForTest(): void {
 	hostedImagePreviewCache.clear();
 	liveHostedBlobUrls.clear();
 	hostedImageHydrateInFlight.clear();
+	hostedImagePermanentFailures.clear();
 }
 
 function setCachedImagePreviewUrl(key: string, previewUrl: string): string {
+	hostedImagePermanentFailures.delete(key);
 	// If another concurrent caller already cached a live preview for this key,
 	// keep the existing URL (which may already be mounted in the DOM) and drop
 	// the newly minted duplicate instead of revoking a live DOM URL.
@@ -551,31 +577,52 @@ async function blobToPreviewUrl(blob: Blob, safeMime?: string): Promise<string |
 	return blobToDataUrl(blob);
 }
 
-function guestRelativeAttachmentPath(att: AttachmentRef): string | undefined {
+export function needsAttachmentHydration(): boolean {
+	return workspaceMode.isHosted || Boolean(workspaceHost.transport?.api?.fetchAttachmentBlob);
+}
+
+function guestAttachmentUrl(att: AttachmentRef): string | undefined {
 	const raw = att.url || att.preview_url || '';
 	if (!raw.startsWith('/api/v1/')) return undefined;
+	return raw;
+}
+
+function guestRelativeAttachmentPath(att: AttachmentRef): string | undefined {
+	const raw = guestAttachmentUrl(att);
+	if (!raw) return undefined;
 	return raw.slice('/api/v1/'.length);
 }
 
+function attachmentCacheScope(machine: string): string | undefined {
+	if (workspaceHost.transport?.api?.fetchAttachmentBlob) {
+		const slug = machine.trim();
+		return slug ? `host:${workspaceHost.kind}:${slug}` : undefined;
+	}
+	if (workspaceMode.isHosted) {
+		return workspaceMode.projectIdForSlug(machine);
+	}
+	return undefined;
+}
+
 function hostedImageCacheKey(
-	projectId: string,
+	scopeId: string,
 	att: AttachmentRef,
 	fallbackName?: string
 ): string | undefined {
 	const relPath = guestRelativeAttachmentPath(att);
 	const keySuffix = att.id?.trim() || relPath || fallbackName;
 	if (!keySuffix) return undefined;
-	return `${projectId}:${keySuffix}`;
+	return `${scopeId}:${keySuffix}`;
 }
 
 export function getCachedHostedImagePreviewUrl(
 	machine: string,
 	att: AttachmentRef
 ): string | undefined {
-	if (!workspaceMode.isHosted) return undefined;
-	const projectId = workspaceMode.projectIdForSlug(machine);
-	if (!projectId) return undefined;
-	const cacheKey = hostedImageCacheKey(projectId, att);
+	if (!needsAttachmentHydration()) return undefined;
+	const scopeId = attachmentCacheScope(machine);
+	if (!scopeId) return undefined;
+	const cacheKey = hostedImageCacheKey(scopeId, att);
 	if (!cacheKey) return undefined;
 	const cached = hostedImagePreviewCache.get(cacheKey);
 	if (!cached || !isLiveHostedPreviewUrl(cached)) return undefined;
@@ -584,16 +631,32 @@ export function getCachedHostedImagePreviewUrl(
 	return cached;
 }
 
-async function hydrateHostedAttachment(machine: string, att: AttachmentRef): Promise<AttachmentRef> {
+export function isHostedAttachmentPermanentlyFailed(
+	machine: string,
+	att: AttachmentRef
+): boolean {
+	if (!needsAttachmentHydration()) return false;
+	const scopeId = attachmentCacheScope(machine);
+	if (!scopeId) return false;
+	const cacheKey = hostedImageCacheKey(scopeId, att);
+	if (!cacheKey) return false;
+	return hostedImagePermanentFailures.has(cacheKey);
+}
+
+export async function hydrateHostedAttachment(
+	machine: string,
+	att: AttachmentRef
+): Promise<AttachmentRef> {
 	const norm = normalizeAttachment(att);
-	if (!workspaceMode.isHosted || !norm.is_image) return norm;
+	if (!needsAttachmentHydration() || !norm.is_image) return norm;
 	if (isLiveHostedPreviewUrl(norm.preview_url)) return norm;
 
+	const rawUrl = guestAttachmentUrl(norm);
 	const relPath = guestRelativeAttachmentPath(norm);
-	const projectId = workspaceMode.projectIdForSlug(machine);
-	if (!relPath || !projectId) return norm;
+	const scopeId = attachmentCacheScope(machine);
+	if (!rawUrl || !relPath || !scopeId) return norm;
 
-	const cacheKey = hostedImageCacheKey(projectId, norm);
+	const cacheKey = hostedImageCacheKey(scopeId, norm);
 	if (!cacheKey) return norm;
 
 	const cached = hostedImagePreviewCache.get(cacheKey);
@@ -603,31 +666,67 @@ async function hydrateHostedAttachment(machine: string, att: AttachmentRef): Pro
 		return { ...norm, preview_url: cached };
 	}
 
+	if (hostedImagePermanentFailures.has(cacheKey)) {
+		return norm;
+	}
+
 	// Skip fetching images known to exceed the preview byte cap so huge images
 	// never waste tenant egress or RAM on repeated thread loads.
 	const declaredSize = norm.size_bytes ?? norm.size ?? 0;
 	if (declaredSize > maxHostedHydrateBytes()) {
+		markHostedAttachmentPermanentlyFailed(cacheKey);
 		return norm;
 	}
 
+	const hostFetchBlob = workspaceHost.transport?.api?.fetchAttachmentBlob;
 	let inflight = hostedImageHydrateInFlight.get(cacheKey);
 	if (!inflight) {
 		inflight = (async () => {
 			try {
-				const token = await getAccessToken();
-				const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
-					headers: { Authorization: `Bearer ${token}` }
-				});
-				if (!res.ok) return undefined;
-				const blob = await res.blob();
-				const mime = blob.type.split(';')[0].trim().toLowerCase();
+				let blob: Blob;
+				let mime: string;
+				if (hostFetchBlob) {
+					const fetched = await hostFetchBlob(machine, rawUrl);
+					blob = fetched.blob;
+					mime = (fetched.contentType || blob.type || '')
+						.split(';')[0]
+						.trim()
+						.toLowerCase();
+				} else {
+					const projectId = workspaceMode.projectIdForSlug(machine);
+					if (!projectId) return undefined;
+					const token = await getAccessToken();
+					const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+						headers: { Authorization: `Bearer ${token}` }
+					});
+					if (!res.ok) {
+						if (PERMANENT_ATTACHMENT_FAILURE_STATUSES.has(res.status)) {
+							markHostedAttachmentPermanentlyFailed(cacheKey);
+						}
+						return undefined;
+					}
+					blob = await res.blob();
+					mime = (res.headers.get('Content-Type') || blob.type || '')
+						.split(';')[0]
+						.trim()
+						.toLowerCase();
+				}
 				if (!ALLOWED_HYDRATE_IMAGE_MIMES.has(mime)) {
+					markHostedAttachmentPermanentlyFailed(cacheKey);
+					return undefined;
+				}
+				if (blob.size > maxHostedHydrateBytes()) {
+					markHostedAttachmentPermanentlyFailed(cacheKey);
 					return undefined;
 				}
 				const previewUrl = await blobToPreviewUrl(blob, mime);
 				if (!previewUrl) return undefined;
 				return setCachedImagePreviewUrl(cacheKey, previewUrl);
-			} catch {
+			} catch (err) {
+				const status = extractAttachmentHttpStatus(err);
+				if (status !== undefined && PERMANENT_ATTACHMENT_FAILURE_STATUSES.has(status)) {
+					markHostedAttachmentPermanentlyFailed(cacheKey);
+				}
 				return undefined;
 			}
 		})();
@@ -644,12 +743,12 @@ async function hydrateHostedAttachment(machine: string, att: AttachmentRef): Pro
 	return { ...norm, preview_url: previewUrl };
 }
 
-async function hydrateHostedThreadDetail(
+export async function hydrateHostedThreadDetail(
 	machine: string,
 	thread: ThreadDetail
 ): Promise<ThreadDetail> {
 	const norm = normalizeThreadDetail(thread);
-	if (!workspaceMode.isHosted) return norm;
+	if (!needsAttachmentHydration()) return norm;
 
 	const hasImages =
 		norm.turns.some((t) => t.attachments?.some((a) => a.is_image)) ||
@@ -688,7 +787,7 @@ async function hydrateHostedThreadDetail(
 
 async function hydrateHostedTurn(machine: string, turn: Turn): Promise<Turn> {
 	const norm = normalizeTurn(turn);
-	if (!workspaceMode.isHosted || !norm.attachments?.some((a) => a.is_image)) {
+	if (!needsAttachmentHydration() || !norm.attachments?.some((a) => a.is_image)) {
 		return norm;
 	}
 	return {
@@ -702,7 +801,7 @@ async function hydrateHostedCompactMutation(
 	res: CompactMutationResponse
 ): Promise<CompactMutationResponse> {
 	const norm = normalizeCompactMutation(res);
-	if (!workspaceMode.isHosted) return norm;
+	if (!needsAttachmentHydration()) return norm;
 	const [turn, queue] = await Promise.all([
 		norm.turn ? hydrateHostedTurn(machine, norm.turn) : Promise.resolve(undefined),
 		Promise.all(
@@ -747,27 +846,37 @@ async function parseThreadMutationResponse(
 	return { thread: await hydrateHostedThreadDetail(machine, res as ThreadDetail) };
 }
 
-/** Downloads a non-image guest attachment using Bearer auth in hosted mode. */
+/** Downloads a guest attachment via the host attachment adapter or hosted Bearer auth. */
 export async function downloadHostedAttachment(
 	machine: string,
 	att: AttachmentRef
 ): Promise<void> {
+	const rawUrl = guestAttachmentUrl(att);
 	const relPath = guestRelativeAttachmentPath(att);
-	if (!relPath || typeof document === 'undefined') return;
-	const projectId = requireHostedProjectId(machine);
-	const token = await getAccessToken();
-	const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
-		headers: { Authorization: `Bearer ${token}` }
-	});
-	if (!res.ok) {
-		throw await parseErrorResponse(res);
+	if (!rawUrl || !relPath || typeof document === 'undefined') return;
+	const hostApi = workspaceHost.transport?.api;
+	let blob: Blob;
+	let headerFilename: string | undefined;
+	if (hostApi?.fetchAttachmentBlob) {
+		const fetched = await runHostApi(() => hostApi.fetchAttachmentBlob!(machine, rawUrl));
+		blob = fetched.blob;
+		headerFilename = fetched.filename;
+	} else {
+		const projectId = requireHostedProjectId(machine);
+		const token = await getAccessToken();
+		const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+			headers: { Authorization: `Bearer ${token}` }
+		});
+		if (!res.ok) {
+			throw await parseErrorResponse(res);
+		}
+		blob = await res.blob();
 	}
-	const blob = await res.blob();
 	const href = URL.createObjectURL(blob);
 	try {
 		const a = document.createElement('a');
 		a.href = href;
-		a.download = att.name || 'attachment';
+		a.download = att.name || headerFilename || 'attachment';
 		document.body.appendChild(a);
 		a.click();
 		a.remove();
@@ -964,7 +1073,7 @@ export async function createThread(
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.createThread) {
 		const res = await runHostApi(() => hostApi.createThread!(machine, wireBody));
-		return { thread: normalizeThreadDetail(res.thread) };
+		return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
 	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
@@ -985,7 +1094,7 @@ export async function getThread(
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.getThread) {
 		const res = await runHostApi(() => hostApi.getThread!(machine, threadId, signal));
-		return { thread: normalizeThreadDetail(res.thread) };
+		return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
 	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
@@ -1215,7 +1324,7 @@ export async function uploadAttachment(
 	const att = 'attachment' in raw && raw.attachment ? raw.attachment : (raw as AttachmentRef);
 	const norm = normalizeAttachment(att);
 
-	if (workspaceMode.isHosted && norm.is_image) {
+	if (needsAttachmentHydration() && norm.is_image) {
 		if (file.size > maxHostedHydrateBytes()) {
 			return { attachment: norm };
 		}
@@ -1224,8 +1333,8 @@ export async function uploadAttachment(
 		if (ALLOWED_HYDRATE_IMAGE_MIMES.has(safeMime)) {
 			const previewUrl = await blobToPreviewUrl(file, safeMime);
 			if (previewUrl) {
-				const projectId = workspaceMode.projectIdForSlug(machine);
-				const cacheKey = projectId ? hostedImageCacheKey(projectId, norm, file.name) : undefined;
+				const scopeId = attachmentCacheScope(machine);
+				const cacheKey = scopeId ? hostedImageCacheKey(scopeId, norm, file.name) : undefined;
 				const storedUrl = cacheKey ? setCachedImagePreviewUrl(cacheKey, previewUrl) : previewUrl;
 				return { attachment: { ...norm, preview_url: storedUrl } };
 			}
@@ -1537,12 +1646,16 @@ export async function rewindThread(
 			body: JSON.stringify(body)
 		}
 	);
+	const [thread, attachments] = await Promise.all([
+		hydrateHostedThreadDetail(machine, res.thread),
+		Array.isArray(res.attachments)
+			? Promise.all(res.attachments.map((att) => hydrateHostedAttachment(machine, att)))
+			: Promise.resolve(undefined)
+	]);
 	return {
 		...res,
-		thread: normalizeThreadDetail(res.thread),
-		attachments: Array.isArray(res.attachments)
-			? res.attachments.map(normalizeAttachment)
-			: undefined
+		thread,
+		attachments
 	};
 }
 

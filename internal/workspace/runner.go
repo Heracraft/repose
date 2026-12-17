@@ -232,6 +232,65 @@ func (r *ThreadRunner) ConfigurePersistence(dir string) {
 	r.mu.Unlock()
 }
 
+// ReferencedAttachmentIDs returns the set of attachment IDs referenced by any
+// live in-memory or persisted thread (across turns and queued messages).
+func (r *ThreadRunner) ReferencedAttachmentIDs() map[string]struct{} {
+	refs := make(map[string]struct{})
+	if r == nil {
+		return refs
+	}
+	localSlug := ""
+	if r.fleet != nil {
+		localSlug = r.fleet.LocalSlug()
+	}
+
+	r.mu.Lock()
+	store := r.store
+	for k, td := range r.managed {
+		if td == nil || r.deleted[k] {
+			continue
+		}
+		for _, turn := range td.Turns {
+			for _, att := range turn.Attachments {
+				if aid := strings.TrimSpace(att.ID); aid != "" {
+					refs[aid] = struct{}{}
+				}
+			}
+		}
+		for _, qm := range td.Queue {
+			for _, att := range qm.Attachments {
+				if aid := strings.TrimSpace(att.ID); aid != "" {
+					refs[aid] = struct{}{}
+				}
+			}
+		}
+	}
+	var skipIDs map[string]bool
+	if store != nil && len(r.deleted) > 0 {
+		skipIDs = make(map[string]bool, len(r.deleted))
+		prefix := localSlug + "\x00"
+		for k, del := range r.deleted {
+			if !del {
+				continue
+			}
+			if tid, ok := strings.CutPrefix(k, prefix); ok && tid != "" {
+				skipIDs[tid] = true
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	if store != nil {
+		r.storeMu.Lock()
+		diskRefs := store.CollectReferencedAttachmentIDs(skipIDs)
+		r.storeMu.Unlock()
+		for aid := range diskRefs {
+			refs[aid] = struct{}{}
+		}
+	}
+	return refs
+}
+
 // SetNotifyHooks registers optional callbacks invoked when a turn completes or
 // when a running thread blocks waiting for human approval.
 func (r *ThreadRunner) SetNotifyHooks(

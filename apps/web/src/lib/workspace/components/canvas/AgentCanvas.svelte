@@ -19,7 +19,6 @@
 		renderUserPromptHtml,
 		type MarkdownFileClick
 	} from '$lib/workspace/markdown';
-	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import {
 		isPeerSendToolStep,
 		parsePeerWaitStep,
@@ -142,6 +141,7 @@
 	let lightboxImages = $state<AttachmentRef[]>([]);
 	let lightboxIndex = $state(0);
 	let lightboxReturnFocus: HTMLElement | null = null;
+	let failedAttIds = $state<Record<string, boolean>>({});
 
 	// In-thread find state
 	let findQuery = $state('');
@@ -759,13 +759,41 @@
 		}
 	}
 
+	$effect(() => {
+		void thread?.id;
+		failedAttIds = {};
+	});
+
+	function isSafeDirectImageSrc(url: string): boolean {
+		const lower = url.trim().toLowerCase();
+		return lower.startsWith('blob:') || lower.startsWith('data:') || lower.startsWith('https:');
+	}
+
+	function resolveRenderableImageSrc(att: AttachmentRef): string {
+		const raw = att.preview_url || att.url || att.data_url || '';
+		if (!raw) return '';
+		if (api.needsAttachmentHydration?.()) {
+			return isSafeDirectImageSrc(raw) ? raw : '';
+		}
+		return raw;
+	}
+
+	function attachmentFailKey(att: AttachmentRef, idx: number, imgSrc: string): string {
+		return `${att.id || att.url || `${att.name}-${idx}`}\0${imgSrc}`;
+	}
+
+	function markAttachmentFailed(failKey: string): void {
+		if (failedAttIds[failKey]) return;
+		failedAttIds = { ...failedAttIds, [failKey]: true };
+	}
+
 	function handleFileAttachmentClick(e: MouseEvent, att: AttachmentRef): void {
 		if (att.path) {
 			e.preventDefault();
 			workspaceStore.openFile(att.path);
 			return;
 		}
-		if (!workspaceMode.isHosted || !machine) return;
+		if (!api.needsAttachmentHydration?.() || !machine) return;
 		const url = att.url || att.preview_url || '';
 		if (!url.startsWith('/api/v1/')) return;
 		e.preventDefault();
@@ -1546,16 +1574,54 @@
 												{#each turnAtts as att, attIdx (att.id || `${att.name}-${attIdx}`)}
 													{@const attUrl = att.preview_url || att.url || att.data_url || ''}
 													{@const sizeText = formatBytes(att.size_bytes ?? att.size)}
-													{#if isImageAttachment(att) && attUrl}
-														<button
-															type="button"
-															class="user-att-img-btn ws-interactive"
-															class:is-single-img={imageAttCount === 1}
-															aria-label={`View ${att.name}`}
-															onclick={(e) => openLightbox(turnAtts, att, e.currentTarget)}
-														>
-															<img class="user-att-img" src={attUrl} alt={att.name} />
-														</button>
+													{#if isImageAttachment(att)}
+														{@const imgSrc = resolveRenderableImageSrc(att)}
+														{@const failKey = attachmentFailKey(att, attIdx, imgSrc)}
+														{@const isHydrating =
+															!imgSrc &&
+															Boolean(
+																thread &&
+																	workspaceStore.isAttachmentHydrating?.(
+																		thread.machine,
+																		thread.id,
+																		att
+																	)
+															)}
+														{#if imgSrc && !failedAttIds[failKey]}
+															<button
+																type="button"
+																class="user-att-img-btn ws-interactive"
+																class:is-single-img={imageAttCount === 1}
+																aria-label={`View ${att.name}`}
+																onclick={(e) => openLightbox(turnAtts, att, e.currentTarget)}
+															>
+																<img
+																	class="user-att-img"
+																	src={imgSrc}
+																	alt={att.name}
+																	onerror={() => markAttachmentFailed(failKey)}
+																/>
+															</button>
+														{:else if isHydrating}
+															<span
+																class="user-att-img-loading"
+																class:is-single-img={imageAttCount === 1}
+																role="status"
+																aria-label={`Loading ${att.name}`}
+															>
+																<span class="ws-arc-spinner" aria-hidden="true"></span>
+															</span>
+														{:else}
+															<span
+																class="user-att-broken"
+																role="img"
+																aria-label={`${att.name} (Image unavailable)`}
+															>
+																<Icons name="camera" size={12} />
+																<span class="ws-mono user-att-fname">{att.name}</span>
+																<span class="user-att-broken-meta">Image unavailable</span>
+															</span>
+														{/if}
 													{:else if attUrl}
 														<!-- eslint-disable svelte/no-navigation-without-resolve -- attachment API download URL, not an app route -->
 														<a
@@ -2059,6 +2125,7 @@
 {#if lightboxImages.length > 0}
 	<AttachmentLightbox
 		images={lightboxImages}
+		machine={machine?.slug}
 		bind:index={lightboxIndex}
 		onClose={closeLightbox}
 	/>
@@ -2635,6 +2702,42 @@
 		max-width: 220px;
 		max-height: 140px;
 		object-fit: contain;
+	}
+
+	.user-att-img-loading {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 72px;
+		height: 72px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink-3);
+	}
+	.user-att-img-loading.is-single-img {
+		width: 140px;
+		height: 92px;
+	}
+
+	.user-att-broken {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 30px;
+		max-width: 100%;
+		padding: 4px 9px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-sm);
+	}
+
+	.user-att-broken-meta {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		flex: none;
 	}
 
 	.user-att-file {

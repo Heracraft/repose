@@ -265,6 +265,7 @@ func (a *socketActivator) Start() (int, error) {
 		"--preview-addr=",
 		"--idle-timeout=30m",
 		"--repo="+a.repoDir,
+		"--relay-bridge-socket="+filepath.Join(filepath.Dir(a.sockPath), "relay.sock"),
 	)
 	cmd.ExtraFiles = []*os.File{f} // fd 3
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

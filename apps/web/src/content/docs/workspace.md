@@ -27,6 +27,8 @@ New threads, approved plans and triggers default to **YOLO**, keeping connector 
 
 Titles auto-generate after Turn 1 without overwriting manual renames (**Regenerate title** refreshes them). Shared `agy`, `gemini`, `opencode` and `codex` servers stop after 5 minutes idle.
 
+Chat attachments save under `~/.local/state/repose/workspace-attachments` (up to 50 MB per file and 512 MB per machine); unreferenced files prune after 30 days.
+
 ## Slash commands, skills and inline shell
 
 Type `/` in the composer (or tap `/` on mobile) for commands and manual skills (`user-invocable: false` and built-ins stay hidden):

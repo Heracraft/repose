@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -240,6 +241,78 @@ func (s *ThreadStore) DeleteThread(id string) {
 		return
 	}
 	_ = os.Remove(p)
+}
+
+type threadAttachmentScan struct {
+	Detail struct {
+		Turns []struct {
+			Attachments []struct {
+				ID string `json:"id"`
+			} `json:"attachments"`
+		} `json:"turns"`
+		Queue []struct {
+			Attachments []struct {
+				ID string `json:"id"`
+			} `json:"attachments"`
+		} `json:"queue"`
+	} `json:"detail"`
+}
+
+// CollectReferencedAttachmentIDs scans persisted per-thread JSON files on disk
+// and returns all attachment IDs referenced in turns or queued messages,
+// skipping any thread IDs listed in skipIDs.
+func (s *ThreadStore) CollectReferencedAttachmentIDs(skipIDs map[string]bool) map[string]struct{} {
+	out := make(map[string]struct{})
+	if s == nil || s.dir == "" {
+		return out
+	}
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return out
+	}
+	for _, ent := range entries {
+		if !ent.Type().IsRegular() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") || name == threadIndexFilename || strings.HasPrefix(name, ".") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if !isSafeThreadID(id) || skipIDs[id] {
+			continue
+		}
+		f, oerr := os.OpenFile(filepath.Join(s.dir, name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if oerr != nil {
+			continue
+		}
+		st, serr := f.Stat()
+		if serr != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+			_ = f.Close()
+			continue
+		}
+		var scan threadAttachmentScan
+		derr := json.NewDecoder(f).Decode(&scan)
+		_ = f.Close()
+		if derr != nil {
+			continue
+		}
+		for _, turn := range scan.Detail.Turns {
+			for _, att := range turn.Attachments {
+				if aid := strings.TrimSpace(att.ID); aid != "" {
+					out[aid] = struct{}{}
+				}
+			}
+		}
+		for _, qm := range scan.Detail.Queue {
+			for _, att := range qm.Attachments {
+				if aid := strings.TrimSpace(att.ID); aid != "" {
+					out[aid] = struct{}{}
+				}
+			}
+		}
+	}
+	return out
 }
 
 func writeAtomicFile0600(dir, dst string, data []byte) error {

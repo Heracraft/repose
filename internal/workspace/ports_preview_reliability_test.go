@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -231,12 +232,15 @@ func TestIsWorkspaceSelfPortDoesNotHideUserViteUsingExternalBin(t *testing.T) {
 }
 
 func TestFreshSSEPublishesFirstZeroToOnePortTransition(t *testing.T) {
+	tmp := t.TempDir()
 	srv := NewServer(Config{
-		Mode:        "hosted",
-		Addr:        "",
-		PreviewAddr: "",
-		Demo:        false,
+		Mode:              "hosted",
+		Addr:              "",
+		PreviewAddr:       "",
+		Demo:              false,
+		RelayBridgeSocket: filepath.Join(tmp, "relay.sock"),
 	})
+	srv.hooksSocketPath = filepath.Join(tmp, "hooks.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer srv.Close()

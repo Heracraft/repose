@@ -228,6 +228,9 @@ func (s *Server) buildFSRootSet(worktrees []Worktree) fsRootSet {
 		rs.canonicalHome = addRoot(s.homeDir)
 	}
 	rs.canonicalTmp = addRoot("/tmp")
+	if s.attachments != nil && s.attachments.BaseDir() != "" {
+		addRoot(s.attachments.BaseDir())
+	}
 	if s.repoRoot != "" {
 		addRoot(s.repoRoot)
 	}

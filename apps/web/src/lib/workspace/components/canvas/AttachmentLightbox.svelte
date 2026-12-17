@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { toast } from 'svelte-sonner';
+	import * as api from '$lib/workspace/api';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { AttachmentRef } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -6,10 +9,12 @@
 	let {
 		images,
 		index = $bindable(0),
+		machine,
 		onClose
 	}: {
 		images: AttachmentRef[];
 		index?: number;
+		machine?: string;
 		onClose: () => void;
 	} = $props();
 
@@ -25,7 +30,32 @@
 		images.length > 0 ? ((index % images.length) + images.length) % images.length : 0
 	);
 	let current = $derived(images[safeIndex]);
-	let src = $derived(current ? (current.preview_url || current.url || current.data_url || '') : '');
+	let rawSrc = $derived(current ? (current.preview_url || current.url || current.data_url || '') : '');
+	let src = $derived.by(() => {
+		if (!rawSrc) return '';
+		if (api.needsAttachmentHydration?.()) {
+			const lower = rawSrc.trim().toLowerCase();
+			if (lower.startsWith('blob:') || lower.startsWith('data:') || lower.startsWith('https:')) {
+				return rawSrc;
+			}
+			return '';
+		}
+		return rawSrc;
+	});
+	let downloadHref = $derived(src || rawSrc);
+
+	function handleDownloadClick(e: MouseEvent): void {
+		if (!current || !api.needsAttachmentHydration?.()) return;
+		const lowerHref = downloadHref.trim().toLowerCase();
+		if (lowerHref.startsWith('blob:') || lowerHref.startsWith('data:')) return;
+		const rawUrl = current.url || current.preview_url || '';
+		const targetMachine = machine || workspaceStore.activeMachineSlug;
+		if (!targetMachine || !rawUrl.startsWith('/api/v1/')) return;
+		e.preventDefault();
+		void api.downloadHostedAttachment(targetMachine, current).catch((err) => {
+			toast.error(err instanceof Error ? err.message : 'Download failed');
+		});
+	}
 
 	$effect(() => {
 		void src;
@@ -139,14 +169,15 @@
 				</div>
 
 				<div class="lb-actions">
-					{#if src}
+					{#if downloadHref}
 						<!-- eslint-disable svelte/no-navigation-without-resolve -- attachment API download URL, not an app route -->
 						<a
 							class="lb-icon-btn ws-interactive"
-							href={src}
+							href={downloadHref}
 							download={current.name}
 							title="Download"
 							aria-label={`Download ${current.name}`}
+							onclick={handleDownloadClick}
 						>
 							<Icons name="download" size={14} />
 						</a>

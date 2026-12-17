@@ -50,6 +50,7 @@ type relayBridge struct {
 	started    bool
 	bound      bool
 	boundInfo  os.FileInfo
+	hasSynced  bool
 	closed     bool
 
 	// Per-thread ephemeral 256-bit random capability tokens, revoked on
@@ -85,11 +86,11 @@ func defaultWorkspaceRelaySocket(cfg Config) string {
 	if s := strings.TrimSpace(cfg.RelayBridgeSocket); s != "" {
 		return s
 	}
-	if cfg.Mode == "hosted" {
-		return defaultRelayBridgeSocketPath
-	}
 	if cfg.SocketPath != "" {
 		return filepath.Join(filepath.Dir(cfg.SocketPath), "relay.sock")
+	}
+	if cfg.Mode == "hosted" {
+		return defaultRelayBridgeSocketPath
 	}
 	// Never claim /run/repose/workspace/relay.sock in local dev or test mode:
 	// on a repose machine that path is owned exclusively by the systemd-managed
@@ -251,6 +252,39 @@ func (b *relayBridge) ensureSocketHealthy() {
 			"event", "workspace_relay_bridge",
 			"outcome", "rebound",
 		)
+	}
+}
+
+// TriggerRepairIfUnhealthy performs a non-blocking inode check on the bound
+// relay bridge socket and schedules an immediate sync (which rebinds the socket
+// via ensureSocketHealthy and pushes a fresh SyncWorkspace to guestd) whenever
+// the socket is missing, replaced, or has never completed an initial sync.
+func (b *relayBridge) TriggerRepairIfUnhealthy() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.closed || !b.started || b.socketPath == "" {
+		b.mu.Unlock()
+		return
+	}
+	sock := b.socketPath
+	ln := b.listener
+	bound := b.bound
+	boundInfo := b.boundInfo
+	hasSynced := b.hasSynced
+	b.mu.Unlock()
+
+	if ln == nil || !hasSynced {
+		b.TriggerSync()
+		return
+	}
+	if !bound || boundInfo == nil {
+		return
+	}
+	cur, err := os.Lstat(sock)
+	if err != nil || !os.SameFile(boundInfo, cur) {
+		b.TriggerSync()
 	}
 }
 
@@ -589,6 +623,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	}
 	if b.postToGuestd(ctx, "/relay/workspace/sync", reqBody) {
 		b.mu.Lock()
+		b.hasSynced = true
 		for tid, tok := range sentTokens {
 			b.syncedThreads[tid] = true
 			if b.tokens[tid] == tok {

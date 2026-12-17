@@ -158,6 +158,7 @@ func (a *realSocketActivator) spawnIfInactive() {
 		"--idle-timeout=30m",
 		"--threads-dir="+a.threadsDir,
 		"--repo="+a.repoDir,
+		"--relay-bridge-socket="+filepath.Join(filepath.Dir(a.sockPath), "relay.sock"),
 	)
 	cmd.ExtraFiles = []*os.File{a.lnFile}
 	cmd.Env = filteredEnv(a.homeDir, a.tmuxTmpDir, "LISTEN_FDS=1")

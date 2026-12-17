@@ -2577,10 +2577,14 @@
 			<div class="att-strip" aria-label="Attached files">
 				{#each attachments as att (att.local_id)}
 					{@const isImg = isSafeImageAttachment(att)}
-					{@const thumbSrc =
+					{@const rawThumbSrc =
 						att.upload_state === 'ready'
 							? att.preview_url || att.url || ''
 							: att.object_url || att.data_url || att.preview_url || att.url || ''}
+					{@const thumbSrc =
+						api.needsAttachmentHydration?.() && rawThumbSrc.startsWith('/api/v1/')
+							? ''
+							: rawThumbSrc}
 					{@const showThumb = isImg && Boolean(thumbSrc) && !failedThumbIds[att.local_id]}
 					{@const sizeLabel = formatBytes(att.size_bytes ?? att.size)}
 					<div

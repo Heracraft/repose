@@ -89,12 +89,13 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Expose-Headers", "ETag, Content-Disposition")
 			w.Header().Set("Vary", "Origin")
 		}
 
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -123,6 +124,26 @@ func authMiddleware(token string, next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// sanitizeWorkspaceProxyResponse strips upstream Set-Cookie and Access-Control-*
+// headers so authMiddleware remains the sole authority for desktopd CORS headers
+// and never emits duplicate Access-Control-Allow-Origin values.
+func sanitizeWorkspaceProxyResponse(resp *http.Response) error {
+	if resp == nil || resp.Header == nil {
+		return nil
+	}
+	sanitizeWorkspaceProxyHeaders(resp.Header)
+	return nil
+}
+
+func sanitizeWorkspaceProxyHeaders(h http.Header) {
+	for k := range h {
+		lower := strings.ToLower(k)
+		if lower == "set-cookie" || strings.HasPrefix(lower, "access-control-") {
+			delete(h, k)
+		}
+	}
 }
 
 // DefaultSocketPath returns the default Unix domain socket path per

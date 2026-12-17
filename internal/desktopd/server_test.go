@@ -167,6 +167,12 @@ func TestSecurityAuthOriginLoopbackAndUnixSocket(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("desktop protocol origin status = %d, want 200", resp.StatusCode)
 	}
+	if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "repose-app://desktop" {
+		t.Fatalf("Access-Control-Allow-Origin = %#v, want [repose-app://desktop]", got)
+	}
+	if got := resp.Header.Get("Access-Control-Expose-Headers"); got != "ETag, Content-Disposition" {
+		t.Fatalf("Access-Control-Expose-Headers = %q, want %q", got, "ETag, Content-Disposition")
+	}
 	_ = resp.Body.Close()
 
 	req, _ = http.NewRequest(http.MethodGet, base+"/desktop/v1/health", nil)
@@ -1062,5 +1068,106 @@ func TestLocalModeWorkspaceStateReturns501(t *testing.T) {
 		if errEnv.Error.Code != "not_supported" {
 			t.Fatalf("%s local error code = %q, want not_supported", method, errEnv.Error.Code)
 		}
+	}
+}
+
+func TestLocalProxyWorkspaceStripsUpstreamCORSAndPreservesBinaryHeaders(t *testing.T) {
+	pngPayload := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0xaa, 0xbb, 0xcc, 0xdd}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/health":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true,"local_machine":"local-box"}`)
+		case "/api/v1/machines/local-box/attachments/att-0123456789abcdef":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("ETag", `"att-etag-99"`)
+			w.Header().Set("Content-Disposition", `inline; filename="capture.png"`)
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Headers", "*")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Leak")
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.Header().Set("Set-Cookie", "a=b; HttpOnly")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pngPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	srv, err := NewServer(Config{
+		Mode:         "local",
+		WorkspaceURL: upstream.URL,
+		ListenAddr:   "127.0.0.1:0",
+		SocketPath:   "",
+		Version:      "0.1.0-test",
+	})
+	if err != nil {
+		t.Fatalf("NewServer(local): %v", err)
+	}
+	info, err := srv.Start()
+	if err != nil {
+		t.Fatalf("Start(local): %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	base := "http://" + info.Addr
+
+	// Prime local slug from upstream health via /fleet.
+	fleetResp := authedReq(t, http.MethodGet, base+"/desktop/v1/fleet", info.Token, nil)
+	_ = fleetResp.Body.Close()
+
+	req, err := http.NewRequest(http.MethodGet, base+"/desktop/v1/machines/local-box/workspace/api/v1/machines/local-box/attachments/att-0123456789abcdef", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+	req.Header.Set("Origin", "repose-app://desktop")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET local proxy attachment: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%q)", resp.StatusCode, body)
+	}
+	if got := resp.Header.Values("Access-Control-Allow-Origin"); len(got) != 1 || got[0] != "repose-app://desktop" {
+		t.Fatalf("Access-Control-Allow-Origin = %#v, want single [repose-app://desktop]", got)
+	}
+	if got := resp.Header.Values("Access-Control-Expose-Headers"); len(got) != 1 || got[0] != "ETag, Content-Disposition" {
+		t.Fatalf("Access-Control-Expose-Headers = %#v, want [ETag, Content-Disposition]", got)
+	}
+	for _, stripped := range []string{
+		"Set-Cookie",
+		"Access-Control-Allow-Headers",
+		"Access-Control-Allow-Methods",
+		"Access-Control-Allow-Credentials",
+		"Access-Control-Max-Age",
+	} {
+		if vals := resp.Header.Values(stripped); len(vals) != 0 {
+			t.Fatalf("expected %s to be stripped, got %#v", stripped, vals)
+		}
+	}
+	if got := resp.Header.Get("ETag"); got != `"att-etag-99"` {
+		t.Fatalf("ETag = %q, want %q", got, `"att-etag-99"`)
+	}
+	if got := resp.Header.Get("Content-Disposition"); got != `inline; filename="capture.png"` {
+		t.Fatalf("Content-Disposition = %q, want %q", got, `inline; filename="capture.png"`)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", got)
+	}
+	if !bytes.Equal(body, pngPayload) {
+		t.Fatalf("binary payload mismatch: got %x, want %x", body, pngPayload)
 	}
 }

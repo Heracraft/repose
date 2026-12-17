@@ -542,6 +542,9 @@ func TestRelayBridgeSocketOwnershipAndSelfHealing(t *testing.T) {
 	if got := defaultWorkspaceRelaySocket(Config{Mode: "hosted"}); got != defaultRelayBridgeSocketPath {
 		t.Fatalf("defaultWorkspaceRelaySocket(hosted) = %q, want %q", got, defaultRelayBridgeSocketPath)
 	}
+	if got := defaultWorkspaceRelaySocket(Config{Mode: "hosted", SocketPath: "/tmp/custom-ws/workspace.sock"}); got != "/tmp/custom-ws/relay.sock" {
+		t.Fatalf("defaultWorkspaceRelaySocket(hosted+SocketPath) = %q, want /tmp/custom-ws/relay.sock", got)
+	}
 
 	tmp := t.TempDir()
 	// 2. An unstarted server (like --selfcheck or unit tests) must NEVER remove
@@ -644,6 +647,66 @@ func TestRelayBridgeSocketOwnershipAndSelfHealing(t *testing.T) {
 	gotBytes, err := os.ReadFile(bridgeSock)
 	if err != nil || string(gotBytes) != "other-owner" {
 		t.Fatalf("Close() must not unlink a socket file owned by another inode; err=%v data=%q", err, string(gotBytes))
+	}
+}
+
+func TestHealthProbeTriggersImmediateRelaySocketRepair(t *testing.T) {
+	tmp := t.TempDir()
+	syncCh := make(chan struct{}, 8)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case syncCh <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	hooksSock := startMockHooksSocket(t, mux)
+	bridgeSock := filepath.Join(tmp, "relay.sock")
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	srv := NewServer(Config{
+		RepoRoot:          tmp,
+		HomeDir:           tmp,
+		Demo:              false,
+		Mode:              "hosted",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	// Drain initial startup sync.
+	select {
+	case <-syncCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial SyncWorkspace")
+	}
+
+	// Unlink relay.sock out from under the running daemon.
+	if err := os.Remove(bridgeSock); err != nil {
+		t.Fatalf("remove bridgeSock: %v", err)
+	}
+
+	// Hit GET /api/v1/health (as guestd's recoverWorkspaceBridge does): the
+	// daemon must repair relay.sock and push a fresh sync in milliseconds
+	// rather than waiting for the 10s periodic sync tick.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/health status = %d, want 200", rec.Code)
+	}
+
+	select {
+	case <-syncCh:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected GET /api/v1/health to trigger immediate relay.sock repair and sync")
+	}
+	if _, err := os.Lstat(bridgeSock); err != nil {
+		t.Fatalf("expected bridgeSock to be rebound after health probe: %v", err)
 	}
 }
 

@@ -472,6 +472,8 @@ export interface EnhanceMarkdownOptions {
 	worktree?: string;
 	/** Optional override for unit tests; defaults to workspace `api.fetchFsRawBlob`. */
 	fetchBlob?: FetchFsRawBlobFn;
+	/** Increment to explicitly retry transiently exhausted guest images. */
+	retryNonce?: number;
 }
 
 let cachedDefaultFetchBlob: FetchFsRawBlobFn | null = null;
@@ -481,6 +483,30 @@ async function loadDefaultFetchBlob(): Promise<FetchFsRawBlobFn> {
 		cachedDefaultFetchBlob = mod.fetchFsRawBlob;
 	}
 	return cachedDefaultFetchBlob;
+}
+
+const PERMANENT_IMAGE_ERROR_STATUSES = new Set([400, 403, 404, 410, 413, 415]);
+const GUEST_IMAGE_RETRY_DELAYS_MS = [1500, 4000] as const;
+
+function extractImageErrorStatus(err: unknown): number | undefined {
+	if (err && typeof err === 'object' && 'status' in err) {
+		const st = (err as { status?: unknown }).status;
+		if (typeof st === 'number' && Number.isFinite(st)) return st;
+	}
+	if (err instanceof Error) {
+		const m = err.message.trim().match(/^(?:HTTP\s+)?(400|403|404|410|413|415)\b/i);
+		if (m) return Number(m[1]);
+	}
+	return undefined;
+}
+
+function isImageAbortError(err: unknown): boolean {
+	return err instanceof Error && err.name === 'AbortError';
+}
+
+function isPermanentImageFetchError(err: unknown): boolean {
+	const status = extractImageErrorStatus(err);
+	return status !== undefined && PERMANENT_IMAGE_ERROR_STATUSES.has(status);
 }
 
 /**
@@ -496,9 +522,27 @@ export function enhanceMarkdown(
 	let currentMachine = initialOpts?.machine?.trim() || '';
 	let currentWorktree = initialOpts?.worktree?.trim() || undefined;
 	let currentFetchBlob = initialOpts?.fetchBlob;
+	let currentRetryNonce = initialOpts?.retryNonce;
 	const tableCleanups = new Map<HTMLDivElement, () => void>();
 	const imgListenerCleanups = new Map<HTMLImageElement, () => void>();
+	const imgRetryTimers = new Map<HTMLImageElement, ReturnType<typeof setTimeout>>();
+	const exhaustedTransientKeys = new Map<HTMLImageElement, string>();
+	const hydratingImages = new Map<HTMLImageElement, { key: string; gen: number }>();
+	let nextHydrateGen = 0;
 	let imgAbort = new AbortController();
+
+	const clearHydrating = (img: HTMLImageElement, gen: number) => {
+		if (hydratingImages.get(img)?.gen === gen) {
+			hydratingImages.delete(img);
+		}
+	};
+
+	const clearAllImageRetryTimers = () => {
+		for (const timer of imgRetryTimers.values()) {
+			clearTimeout(timer);
+		}
+		imgRetryTimers.clear();
+	};
 
 	const updateTableWrap = (wrap: HTMLDivElement) => {
 		const shell = wrap.closest('.ws-md-table-shell');
@@ -586,8 +630,24 @@ export function enhanceMarkdown(
 				imgListenerCleanups.delete(img);
 			}
 		}
+		for (const [img, timer] of imgRetryTimers) {
+			if (!liveSet.has(img)) {
+				clearTimeout(timer);
+				imgRetryTimers.delete(img);
+			}
+		}
+		for (const img of exhaustedTransientKeys.keys()) {
+			if (!liveSet.has(img)) {
+				exhaustedTransientKeys.delete(img);
+			}
+		}
+		for (const img of hydratingImages.keys()) {
+			if (!liveSet.has(img)) {
+				hydratingImages.delete(img);
+			}
+		}
 
-		const pendingGuestImgs: HTMLImageElement[] = [];
+		const pendingGuestImgs: Array<{ img: HTMLImageElement; gen: number }> = [];
 
 		for (const img of allImgs) {
 			if (!imgListenerCleanups.has(img)) {
@@ -628,11 +688,21 @@ export function enhanceMarkdown(
 
 			const hydratedKey = `${currentMachine}\0${currentWorktree ?? ''}\0${relPath}`;
 			if (img.dataset.wsImgHydratedKey === hydratedKey) continue;
+			if (exhaustedTransientKeys.get(img) === hydratedKey) continue;
+			if (imgRetryTimers.has(img)) continue;
 
 			const cacheKey = `${currentMachine}:raw:${relPath}`;
 			const cached = fsBlobCache.get(cacheKey);
 			if (cached) {
+				exhaustedTransientKeys.delete(img);
+				hydratingImages.delete(img);
+				delete img.dataset.wsImgRetryCount;
 				img.dataset.wsImgHydratedKey = hydratedKey;
+				img.classList.remove('ws-md-img--broken');
+				img.hidden = false;
+				if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+					img.nextElementSibling.remove();
+				}
 				img.src = cached.url;
 				if (img.complete && img.naturalWidth > 0) {
 					markImageReady(img);
@@ -642,9 +712,10 @@ export function enhanceMarkdown(
 				continue;
 			}
 
-			if (img.dataset.wsImgHydratingKey === hydratedKey) continue;
-			img.dataset.wsImgHydratingKey = hydratedKey;
-			pendingGuestImgs.push(img);
+			if (hydratingImages.get(img)?.key === hydratedKey) continue;
+			const gen = ++nextHydrateGen;
+			hydratingImages.set(img, { key: hydratedKey, gen });
+			pendingGuestImgs.push({ img, gen });
 		}
 
 		if (pendingGuestImgs.length === 0 || !currentMachine) return;
@@ -656,36 +727,96 @@ export function enhanceMarkdown(
 		let cursor = 0;
 		const worker = async () => {
 			while (cursor < pendingGuestImgs.length && !destroyed && !signal.aborted) {
-				const img = pendingGuestImgs[cursor++];
+				const { img, gen } = pendingGuestImgs[cursor++];
 				const relPath = img.dataset.wsRelImg;
-				if (!relPath || !img.isConnected) continue;
+				if (!relPath || !img.isConnected || hydratingImages.get(img)?.gen !== gen) continue;
 				const hydratedKey = `${machineAtStart}\0${worktreeAtStart ?? ''}\0${relPath}`;
 				const cacheKey = `${machineAtStart}:raw:${relPath}`;
 				const cached = fsBlobCache.get(cacheKey);
 				if (cached) {
+					exhaustedTransientKeys.delete(img);
+					delete img.dataset.wsImgRetryCount;
 					img.dataset.wsImgHydratedKey = hydratedKey;
-					delete img.dataset.wsImgHydratingKey;
+					clearHydrating(img, gen);
+					img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+					img.hidden = false;
+					if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+						img.nextElementSibling.remove();
+					}
 					img.src = cached.url;
-					img.classList.remove('ws-md-img--pending');
 					continue;
 				}
 				try {
 					const fetchFn = currentFetchBlob ?? (await loadDefaultFetchBlob());
-					const { blob, etag } = await fetchFn(machineAtStart, relPath, {
+					const { blob, contentType, etag } = await fetchFn(machineAtStart, relPath, {
 						worktree: worktreeAtStart,
 						signal
 					});
-					if (destroyed || signal.aborted || !img.isConnected) return;
+					if (
+						destroyed ||
+						signal.aborted ||
+						!img.isConnected ||
+						hydratingImages.get(img)?.gen !== gen
+					) {
+						clearHydrating(img, gen);
+						return;
+					}
+					const mime = (contentType || blob.type || '').split(';')[0].trim().toLowerCase();
+					if (mime && !mime.startsWith('image/')) {
+						exhaustedTransientKeys.delete(img);
+						delete img.dataset.wsImgRetryCount;
+						img.dataset.wsImgHydratedKey = hydratedKey;
+						clearHydrating(img, gen);
+						markImageBroken(img);
+						continue;
+					}
 					const entry = fsBlobCache.set(cacheKey, blob, etag);
+					exhaustedTransientKeys.delete(img);
+					delete img.dataset.wsImgRetryCount;
 					img.dataset.wsImgHydratedKey = hydratedKey;
-					delete img.dataset.wsImgHydratingKey;
+					clearHydrating(img, gen);
+					img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+					img.hidden = false;
+					if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+						img.nextElementSibling.remove();
+					}
 					img.src = entry.url;
-					img.classList.remove('ws-md-img--pending');
-				} catch {
-					if (destroyed || signal.aborted || !img.isConnected) return;
-					img.dataset.wsImgHydratedKey = hydratedKey;
-					delete img.dataset.wsImgHydratingKey;
-					markImageBroken(img);
+				} catch (err) {
+					clearHydrating(img, gen);
+					if (
+						destroyed ||
+						signal.aborted ||
+						!img.isConnected ||
+						isImageAbortError(err) ||
+						hydratingImages.has(img)
+					) {
+						return;
+					}
+					if (isPermanentImageFetchError(err)) {
+						exhaustedTransientKeys.delete(img);
+						delete img.dataset.wsImgRetryCount;
+						img.dataset.wsImgHydratedKey = hydratedKey;
+						markImageBroken(img);
+						continue;
+					}
+					// Transient failure (network error, 5xx, timeout): never stamp wsImgHydratedKey.
+					const attempt = Number(img.dataset.wsImgRetryCount ?? '0');
+					if (attempt < GUEST_IMAGE_RETRY_DELAYS_MS.length) {
+						img.dataset.wsImgRetryCount = String(attempt + 1);
+						const delayMs = GUEST_IMAGE_RETRY_DELAYS_MS[attempt];
+						const prevTimer = imgRetryTimers.get(img);
+						if (prevTimer !== undefined) clearTimeout(prevTimer);
+						const timer = setTimeout(() => {
+							imgRetryTimers.delete(img);
+							if (destroyed || signal.aborted || !img.isConnected) return;
+							hydrateGuestImages();
+						}, delayMs);
+						imgRetryTimers.set(img, timer);
+					} else {
+						delete img.dataset.wsImgRetryCount;
+						exhaustedTransientKeys.set(img, hydratedKey);
+						markImageBroken(img);
+					}
 				}
 			}
 		};
@@ -831,27 +962,48 @@ export function enhanceMarkdown(
 			: null;
 	mo?.observe(node, { childList: true, subtree: true });
 
+	const onOnline = () => {
+		if (destroyed || exhaustedTransientKeys.size === 0) return;
+		exhaustedTransientKeys.clear();
+		scheduleSync();
+	};
+	if (typeof window !== 'undefined') {
+		window.addEventListener('online', onOnline);
+	}
+
 	return {
 		update(nextOpts?: EnhanceMarkdownOptions) {
 			const nextMachine = nextOpts?.machine?.trim() || '';
 			const nextWorktree = nextOpts?.worktree?.trim() || undefined;
 			const nextFetch = nextOpts?.fetchBlob;
+			const nextRetryNonce = nextOpts?.retryNonce;
 			if (
 				nextMachine !== currentMachine ||
 				nextWorktree !== currentWorktree ||
-				nextFetch !== currentFetchBlob
+				nextFetch !== currentFetchBlob ||
+				nextRetryNonce !== currentRetryNonce
 			) {
+				clearAllImageRetryTimers();
+				exhaustedTransientKeys.clear();
+				hydratingImages.clear();
 				imgAbort.abort();
 				imgAbort = new AbortController();
 				currentMachine = nextMachine;
 				currentWorktree = nextWorktree;
 				currentFetchBlob = nextFetch;
+				currentRetryNonce = nextRetryNonce;
 				scheduleSync();
 			}
 		},
 		destroy() {
 			destroyed = true;
+			clearAllImageRetryTimers();
+			exhaustedTransientKeys.clear();
+			hydratingImages.clear();
 			imgAbort.abort();
+			if (typeof window !== 'undefined') {
+				window.removeEventListener('online', onOnline);
+			}
 			node.removeEventListener('keydown', onKeyDown);
 			mo?.disconnect();
 			for (const off of tableCleanups.values()) off();

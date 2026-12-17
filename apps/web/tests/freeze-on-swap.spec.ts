@@ -25,6 +25,9 @@ test.describe('Freeze-on-Swap end-to-end (Dashboard + Workspace)', () => {
 		const apiURL = apiURLFromEnv();
 		await pruneProjects(apiURL);
 		await signIn(page);
+		await page.evaluate(() => {
+			localStorage.setItem('repose-onboarding', JSON.stringify({ walkthrough: true, nudge: true }));
+		});
 
 		// Create two large machines while billing is off, then freeze repo-b and enable Solo (8 GB).
 		const repoA = await createProject(apiURL, {

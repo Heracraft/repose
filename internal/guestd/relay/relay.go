@@ -1888,6 +1888,21 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 	if !r.enabled() {
 		return
 	}
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	needWSWake := false
+	if r.wsPID <= 1 {
+		for k, q := range r.outbox {
+			if strings.HasPrefix(k, "ws:") && len(q) > 0 {
+				needWSWake = true
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	if needWSWake {
+		r.ensureWorkspaceAwake(ctx, true)
+	}
 	all := r.allAgents()
 	byKey := map[string]sample.RelayAgent{}
 	for _, a := range all {
@@ -1909,6 +1924,11 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 		}
 		to, ok := byKey[tk]
 		if !ok {
+			if strings.HasPrefix(tk, "ws:") && r.wsPID <= 1 {
+				// Workspace daemon is not currently connected (idle-exited or restarting);
+				// keep queued Workspace messages until it reconnects or EventTTL expires.
+				continue
+			}
 			for _, q := range r.outbox[tk] {
 				why := q.toName + " closed before your queued message went in"
 				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk].label, ReplyTo: q.msgID, Message: why, at: now})
@@ -2121,6 +2141,21 @@ func (r *Relay) Wake(ctx context.Context) {
 		return
 	}
 	r.DrainOutbox(ctx)
+	r.mu.Lock()
+	r.reapDeadWorkspaceLocked()
+	needWSWake := false
+	if r.wsPID <= 1 {
+		for k, evs := range r.mail {
+			if strings.HasPrefix(k, "ws:") && len(evs) > 0 {
+				needWSWake = true
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	if needWSWake {
+		r.ensureWorkspaceAwake(ctx, true)
+	}
 	all := r.allAgents()
 	byKey := map[string]sample.RelayAgent{}
 	for _, a := range all {
