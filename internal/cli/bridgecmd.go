@@ -83,8 +83,17 @@ func runBridge(ctx context.Context, t sshTarget, chrome laptopChrome, policy *br
 			}
 		}()
 	}
-	bridgeRelease(hctx, t)
+	// Connect directly first to avoid an unnecessary extra SSH round-trip in the
+	// common case where no stale bridge holds port 9226. Only if the guest port
+	// is already held (e.g. from a laptop that slept), ask the guest to release
+	// it and retry the hold once.
 	err = holdBridge(hctx, t, front.Port(), up)
+	if errors.Is(err, errBridgeHeld) && hctx.Err() == nil {
+		bridgeRelease(hctx, t)
+		if hctx.Err() == nil {
+			err = holdBridge(hctx, t, front.Port(), up)
+		}
+	}
 	select {
 	case <-lost:
 		return errWardenLost

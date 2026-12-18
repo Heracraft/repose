@@ -55,7 +55,7 @@ var (
 	ErrCloudTrialAlreadyUsed      = errors.New("this GitHub account already used a free cloud trial")
 	ErrCloudTrialHadSubscription  = errors.New("accounts with a previous plan are not eligible for a cardless cloud trial")
 	ErrCloudTrialHadPass          = errors.New("accounts with a previous hosted pass are not eligible for a cardless cloud trial")
-	ErrCloudTrialNoGitHub         = errors.New("sign in with GitHub to start a cardless cloud trial")
+	ErrCloudTrialNoGitHub         = errors.New("connect GitHub to start a cardless cloud trial")
 	ErrCloudTrialGitHubUnverified = errors.New("GitHub account eligibility could not be verified")
 	ErrCloudTrialGitHubTooNew     = errors.New("GitHub account does not meet the minimum age for a cardless cloud trial")
 	ErrCloudTrialGitHubNoActivity = errors.New("GitHub account needs public repository activity for a cardless cloud trial")

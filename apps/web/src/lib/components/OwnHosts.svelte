@@ -32,6 +32,7 @@
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { dateTime, gb, heldText, relativeTime } from '$lib/format';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
+	import ActionMenu from '$lib/components/ActionMenu.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -59,6 +60,7 @@
 	let hosts = $state<OwnedHost[] | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
 	let removing = $state<string | undefined>(undefined);
+	let reissuing = $state<string | undefined>(undefined);
 	let confirming = $state<string | undefined>(undefined);
 	/** The host whose Restart is being confirmed, run, or answered. */
 	let restartFor = $state<string | undefined>(undefined);
@@ -405,6 +407,26 @@
 		void focusAfterRender(`host-remove-${id}`);
 	}
 
+	async function onReissue(h: OwnedHost) {
+		if (reissuing || saving) return;
+		reissuing = h.id;
+		try {
+			await deleteHost(h.id);
+			const next = await createHost({ name: h.name });
+			made = next;
+			open = true;
+			addError = undefined;
+			nameError = undefined;
+			await load();
+			void tick().then(() => document.getElementById('host-done')?.focus());
+		} catch (err) {
+			toastApiError(err, `Could not create a new join command for ${h.name}.`);
+			await load();
+		} finally {
+			reissuing = undefined;
+		}
+	}
+
 	async function onRemove(h: OwnedHost) {
 		if (removing) return;
 		removing = h.id;
@@ -629,7 +651,7 @@
 					>
 				</div>
 				<p class="empty-copy">
-					You can run projects on an Ubuntu 24.04 or Debian 13 server, or a Mac mini you own.
+					Run projects on a Linux x86 box or Mac mini you own.
 				</p>
 				<CodeCopy command="repose host add" what="the add host command" prompt />
 			</div>
@@ -730,17 +752,43 @@
 												onclick={() => openRestart(h.id)}>Restart…</button
 											>
 										{/if}
-										<button
-											type="button"
-											id={`host-remove-${h.id}`}
-											class="hk-btn-ghost hk-btn-sm"
-											aria-label={`Remove ${h.name}…`}
-											onclick={() => {
-												restartFor = undefined;
-												holdFor = undefined;
-												confirming = h.id;
-											}}>Remove…</button
-										>
+										{#if h.state === 'registering'}
+											<ActionMenu
+												triggerId={`host-remove-${h.id}`}
+												label={`More actions for ${h.name}`}
+												items={[
+													{
+														label: reissuing === h.id ? 'Creating command…' : 'New join command',
+														testid: `host-reissue-${h.id}`,
+														disabled: reissuing === h.id,
+														onclick: () => void onReissue(h)
+													},
+													{
+														label: 'Remove…',
+														testid: `host-remove-item-${h.id}`,
+														danger: true,
+														separatorBefore: true,
+														onclick: () => {
+															restartFor = undefined;
+															holdFor = undefined;
+															confirming = h.id;
+														}
+													}
+												]}
+											/>
+										{:else}
+											<button
+												type="button"
+												id={`host-remove-${h.id}`}
+												class="hk-btn-ghost hk-btn-sm"
+												aria-label={`Remove ${h.name}…`}
+												onclick={() => {
+													restartFor = undefined;
+													holdFor = undefined;
+													confirming = h.id;
+												}}>Remove…</button
+											>
+										{/if}
 									</div>
 								</td>
 							</tr>
@@ -870,9 +918,9 @@
 				Run this on the machine you are adding. You see it once, and it works once.
 			</p>
 			{#if x86Step}
-				<h3 class="hdlg-where">On a Linux x86 box (Ubuntu 24.04 or Debian 13)</h3>
+				<h3 class="hdlg-where">On a Linux x86 box</h3>
 				<div data-testid="host-install-x86">
-					<CodeCopy command={x86Step} what="the x86 install step" wrap />
+					<CodeCopy command={x86Step} what="the x86 install step" />
 				</div>
 				<p class="hdlg-facts" data-testid="host-x86-disk">
 					You keep your machines' disks in /var/lib/repose/guests.img, or pass --device to use a
@@ -887,7 +935,7 @@
 				</p>
 			{/if}
 			<div data-testid="host-install">
-				<CodeCopy command={step} what="the install step" wrap />
+				<CodeCopy command={step} what="the install step" />
 			</div>
 			{#if x86Step}
 				<p class="hdlg-facts" data-testid="host-mac-size">
@@ -903,7 +951,7 @@
 		{:else if made.join_token}
 			<p class="hdlg-once">This is its join token. You see it once, and it works once.</p>
 			<div data-testid="host-token">
-				<CodeCopy command={made.join_token} what="the join token" wrap />
+				<CodeCopy command={made.join_token} what="the join token" />
 			</div>
 			<p class="hdlg-facts">
 				<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'own-hardware' })}

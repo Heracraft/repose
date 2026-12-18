@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { codespan } from '$lib/codespan';
 	import ShareMeta from './ShareMeta.svelte';
+	import { legalJsonLd } from '$lib/seo';
 
 	// Inline code renders as the docs render it, so `repose-notify` stays
 	// on one line here too; marked's default let it break at its hyphen.
@@ -135,7 +136,11 @@
 	<title>{tab}</title>
 	<meta name="description" content={meta.description ?? ''} />
 </svelte:head>
-<ShareMeta title={tab} description={meta.description ?? ''} />
+<ShareMeta
+	title={tab}
+	description={meta.description ?? ''}
+	jsonLd={legalJsonLd(rendered.title, meta.description ?? '', page.url.pathname)}
+/>
 
 <!-- eslint-disable svelte/no-navigation-without-resolve -- the policy links are built with resolve() above; the rest are #fragments -->
 

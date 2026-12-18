@@ -880,6 +880,7 @@ func (f *Fake) register() {
 	// Webhook routes (DECISIONS I-1110)
 	// Triggers (DECISIONS I-1248..I-1262).
 	f.registerConnectors()
+	f.registerWorkspaceState()
 	f.handle("GET /v1/projects/{id}/triggers", f.listTriggers)
 	f.handle("POST /v1/projects/{id}/triggers", f.putTrigger)
 	f.handle("GET /v1/projects/{id}/triggers/{name}", f.getTrigger)

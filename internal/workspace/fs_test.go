@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func newTestFSServer(t *testing.T) (*Server, string, string, string, *bytes.Buffer) {
@@ -803,5 +804,130 @@ func TestFSRawHeadersMagicSniffRangeETagAndSizeCap(t *testing.T) {
 	recDir := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=.", slug), nil)
 	if recDir.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for dir on /fs/raw, got %d", recDir.Code)
+	}
+}
+
+func TestFSRawConditionalETagAndCrossPrefixMatch(t *testing.T) {
+	srv, slug, _, repoDir, _ := newTestFSServer(t)
+
+	imgPath := filepath.Join(repoDir, "shot.png")
+	png1 := makeTestFSPNG(t, 8, 8)
+	if err := os.WriteFile(imgPath, png1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fetch /fs metadata to obtain the "fs-..." ETag.
+	metaRec := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs?path=shot.png", slug), nil)
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("/fs status = %d", metaRec.Code)
+	}
+	fsETag := metaRec.Header().Get("ETag")
+	if fsETag == "" {
+		t.Fatal("expected non-empty /fs ETag")
+	}
+
+	// Fetch /fs/raw to obtain the "raw-..." ETag.
+	rawRec := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=shot.png", slug), nil)
+	if rawRec.Code != http.StatusOK {
+		t.Fatalf("/fs/raw status = %d", rawRec.Code)
+	}
+	rawETag := rawRec.Header().Get("ETag")
+	if rawETag == "" {
+		t.Fatal("expected non-empty /fs/raw ETag")
+	}
+
+	// Conditional /fs/raw with matching raw ETag returns 304 Not Modified.
+	notModRaw := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=shot.png", slug), map[string]string{
+		"If-None-Match": rawETag,
+	})
+	if notModRaw.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching raw ETag, got %d", notModRaw.Code)
+	}
+
+	// Conditional /fs/raw with matching /fs ETag prefix also returns 304 Not Modified.
+	notModFS := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=shot.png", slug), map[string]string{
+		"If-None-Match": fsETag,
+	})
+	if notModFS.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching fs ETag, got %d", notModFS.Code)
+	}
+
+	// Overwrite shot.png with a different size/mtime -> conditional request returns 200 with new bytes and ETag.
+	png2 := makeTestFSPNG(t, 24, 24)
+	if err := os.WriteFile(imgPath, png2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(imgPath, future, future)
+
+	updatedRec := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=shot.png", slug), map[string]string{
+		"If-None-Match": rawETag,
+	})
+	if updatedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after overwrite, got %d", updatedRec.Code)
+	}
+	if updatedRec.Header().Get("ETag") == rawETag {
+		t.Fatalf("expected new ETag after overwrite, still got %q", rawETag)
+	}
+	if !bytes.Equal(updatedRec.Body.Bytes(), png2) {
+		t.Fatalf("expected updated PNG bytes (%d bytes), got %d bytes", len(png2), updatedRec.Body.Len())
+	}
+}
+
+func TestFSRawFastPathSkipsWorktreeDiscoveryAndKeepsSecurityInvariants(t *testing.T) {
+	srv, slug, homeDir, repoDir, _ := newTestFSServer(t)
+
+	// Absolute image inside $HOME serves cleanly without populating worktreesCache.
+	homeImg := filepath.Join(homeDir, "fast-shot.png")
+	png := makeTestFSPNG(t, 6, 6)
+	if err := os.WriteFile(homeImg, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure worktreesCache starts empty.
+	srv.runner.worktreesCache.Forget(srv.repoRoot)
+	rec := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=%s", slug, url.QueryEscape(homeImg)), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fast-path /fs/raw status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), png) {
+		t.Fatalf("fast-path body mismatch: got %d bytes, want %d", rec.Body.Len(), len(png))
+	}
+
+	// Verify worktreesCache was never populated by the fast-path absolute request.
+	srv.runner.worktreesCache.mu.Lock()
+	_, cachedAfterAbs := srv.runner.worktreesCache.entries[srv.repoRoot]
+	srv.runner.worktreesCache.mu.Unlock()
+	if cachedAfterAbs {
+		t.Fatalf("expected fast-path absolute /fs/raw to skip DiscoverWorktrees completely")
+	}
+
+	// Symlink escaping outside allowed roots must still be rejected with 403 outside_allowed_roots.
+	escapeLink := filepath.Join(repoDir, "escape.png")
+	if err := os.Symlink("/etc/hosts", escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	recEsc := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=%s", slug, url.QueryEscape(escapeLink)), nil)
+	if recEsc.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for escaping symlink on fast path, got %d", recEsc.Code)
+	}
+	if !strings.Contains(recEsc.Body.String(), "outside_allowed_roots") {
+		t.Fatalf("expected outside_allowed_roots error, got %s", recEsc.Body.String())
+	}
+
+	// Explicit worktree parameter uses the runner's cached worktrees coalescer.
+	repoImg := filepath.Join(repoDir, "wt-shot.png")
+	if err := os.WriteFile(repoImg, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recWT := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=wt-shot.png&worktree=%s", slug, url.QueryEscape(repoDir)), nil)
+	if recWT.Code != http.StatusOK {
+		t.Fatalf("explicit worktree /fs/raw status = %d, body = %s", recWT.Code, recWT.Body.String())
+	}
+	srv.runner.worktreesCache.mu.Lock()
+	_, cachedAfterWT := srv.runner.worktreesCache.entries[srv.repoRoot]
+	srv.runner.worktreesCache.mu.Unlock()
+	if !cachedAfterWT {
+		t.Fatalf("expected explicit worktree /fs/raw to populate runner.worktreesCache")
 	}
 }

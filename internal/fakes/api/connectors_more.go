@@ -1,7 +1,9 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -195,8 +197,60 @@ func (f *Fake) publicAzureCallback(w http.ResponseWriter, r *http.Request) *apiE
 	return nil
 }
 
+// FakeGitHubInstallation is the installation a local install
+// (SetGitHubInstallBase, CompleteGitHubInstall) sends back.
+const FakeGitHubInstallation = "4242"
+
+// maxGitHubInstalls bounds the installs started and never finished.
+const maxGitHubInstalls = 256
+
+// SetGitHubInstallBase moves the URL install-url answers with from
+// github.com to base; cmd/fakeapi points it at its own page, which
+// finishes the install and sends the browser back to the dashboard, so a
+// local dashboard never leaves localhost.
+func (f *Fake) SetGitHubInstallBase(base string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cstate().githubInstallBase = base
+}
+
+// CompleteGitHubInstall stands for GitHub after the user installed the
+// App: it returns the dashboard's setup URL GitHub sends the browser to,
+// <origin>/connectors/connect/github with the installation, a code and
+// the state, or "" when the install was started without an Origin. The
+// dashboard then posts them to POST /connectors/github/setup. An unknown
+// state is an error.
+func (f *Fake) CompleteGitHubInstall(state string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cs := f.cstate()
+	origin, ok := cs.githubInstalls[state]
+	if !ok {
+		return "", fmt.Errorf("no install was started with state %q", state)
+	}
+	delete(cs.githubInstalls, state)
+	if origin == "" {
+		return "", nil
+	}
+	q := url.Values{"installation_id": {FakeGitHubInstallation}, "setup_action": {"install"}, "code": {"fake-code"}, "state": {state}}
+	return strings.TrimRight(origin, "/") + "/connectors/connect/github?" + q.Encode(), nil
+}
+
+// requestOrigin is the dashboard's origin a browser's request names: its
+// Origin, or its Referer's.
+func requestOrigin(r *http.Request) string {
+	if o := r.Header.Get("Origin"); o != "" && o != "null" {
+		return o
+	}
+	if u, err := url.Parse(r.Header.Get("Referer")); err == nil && u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return ""
+}
+
 // githubInstallURL answers the App's install URL with the dashboard's
-// state, as the api does; the fake's App is "repose-test".
+// state, as the api does; the fake's App is "repose-test". With
+// SetGitHubInstallBase the URL is that local page instead.
 func (f *Fake) githubInstallURL(w http.ResponseWriter, r *http.Request) *apiError {
 	u := userFrom(r)
 	if e := f.connectorsGate(u); e != nil {
@@ -205,6 +259,25 @@ func (f *Fake) githubInstallURL(w http.ResponseWriter, r *http.Request) *apiErro
 	st := r.URL.Query().Get("state")
 	if len(st) > 128 || strings.ContainsAny(st, " \r\n&#") {
 		return invalid("The state is not valid.")
+	}
+	mode := r.URL.Query().Get("mode")
+	cs := f.cstate()
+	if mode == "authorize" {
+		if origin := requestOrigin(r); origin != "" && cs.githubInstallBase != "" {
+			q := url.Values{"code": {"fake-code"}, "state": {st}}
+			writeJSON(w, http.StatusOK, map[string]string{"url": strings.TrimRight(origin, "/") + "/connectors/connect/github?" + q.Encode()})
+			return nil
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"url": "https://github.com/login/oauth/authorize?client_id=repose-test&state=" + url.QueryEscape(st)})
+		return nil
+	}
+	if cs.githubInstallBase != "" {
+		if cs.githubInstalls == nil || len(cs.githubInstalls) >= maxGitHubInstalls {
+			cs.githubInstalls = map[string]string{}
+		}
+		cs.githubInstalls[st] = requestOrigin(r)
+		writeJSON(w, http.StatusOK, map[string]string{"url": cs.githubInstallBase + "?state=" + url.QueryEscape(st)})
+		return nil
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"url": "https://github.com/apps/repose-test/installations/new?state=" + st})
 	return nil
@@ -217,7 +290,8 @@ func (f *Fake) githubInstallURL(w http.ResponseWriter, r *http.Request) *apiErro
 // account holds is refreshed, and one broken signin_needed stays broken.
 // Another repose account may hold the same installation. A second setup
 // of the same installation refreshes the connector. A setup with a code
-// sets the account's GitHub mode to app (I-1872).
+// sets the account's GitHub mode to app (I-1872), and opens a cardless
+// cloud trial that waited on a GitHub account (verifyCloudTrialByGitHub).
 func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	u := userFrom(r)
 	if e := f.connectorsGate(u); e != nil {
@@ -250,6 +324,12 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	connected := func(c *FakeConnector) *apiError {
 		if body.Code != "" {
 			f.setGhMode(u, ghModeApp)
+		}
+		if body.Code != "" || c.StatusReason != reasonSigninNeeded {
+			// GitHub's code (or a working stored user token on setup_action=update)
+			// names the person, whose account the api keeps for the cardless cloud
+			// trial (I-2361, I-2603).
+			f.verifyCloudTrialByGitHub()
 		}
 		writeJSON(w, http.StatusOK, f.connectorView(c))
 		return nil

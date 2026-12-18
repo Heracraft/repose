@@ -29,8 +29,8 @@ export interface Doc {
 	section: string;
 	order: number;
 	/**
-	 * frontmatter `parent: <slug>`: the sidebar lists the page under that
-	 * page, and only on either of them, so the list still fits 1440x900.
+	 * frontmatter `parent: <slug>`: the sidebar nests the page under that
+	 * page (I-2600).
 	 */
 	parent?: string;
 	/** frontmatter `status: experimental`: the page says the feature may change or break. */

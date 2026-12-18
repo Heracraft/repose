@@ -98,6 +98,11 @@ type connectorState struct {
 	// not revoke (its parent deleted there), by connector id.
 	tokensLive  map[string][]string
 	setupTokens map[string]*fakeSetupToken
+	// githubInstallBase is where install-url points when set
+	// (SetGitHubInstallBase); githubInstalls are the installs started and
+	// not finished, the dashboard's origin by state.
+	githubInstallBase string
+	githubInstalls    map[string]string
 }
 
 type fakeSetupToken struct {

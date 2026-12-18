@@ -44,7 +44,8 @@
 	<pre class="line" use:tabStopWhenScrolls onscroll={markEnd}>{#if prompt}<span
 				class="prompt"
 				aria-hidden="true">$&nbsp;</span
-			>{/if}{#each command.split(/(?<=\/)/) as part, i (i)}{#if i}<wbr />{/if}{part}{/each}</pre>
+			>{/if}{#if wrap}{#each command.split(/(?<=\/)/) as part, i (i)}{#if i}<wbr
+					/>{/if}{part}{/each}{:else}{command}{/if}</pre>
 	<CopyButton
 		text={copy ?? command}
 		label={narrow.current ? undefined : 'Copy'}
@@ -85,12 +86,15 @@
 		min-width: 0;
 		margin: 0;
 		overflow-x: auto;
-		scrollbar-width: thin;
+		scrollbar-width: none;
 		font-family: var(--hk-font-mono);
 		font-size: 0.8125rem;
 		line-height: 1.25rem;
 		color: var(--hk-text);
 		white-space: pre;
+	}
+	.line::-webkit-scrollbar {
+		display: none;
 	}
 	/* A line that scrolls fades over its last 1.5rem, as CommandList's
 	   do, so a cut command reads as more text (review r4). */

@@ -2,6 +2,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import {
 		findModelVariantGroup,
@@ -58,6 +59,8 @@
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
 	let isMobile = $derived(mobileQuery.current);
+	const touchDeviceQuery = new MediaQuery('pointer: coarse');
+	let isTouchDevice = $derived(touchDeviceQuery.current);
 
 	const MAX_VISIBLE_MODELS = 40;
 	const MODEL_SEARCH_THRESHOLD = 8;
@@ -108,6 +111,7 @@
 	let dragDepth = $state(0);
 	let isDropActive = $derived(dragDepth > 0);
 	const retryFilesById: Record<string, File> = {};
+	const uploadControllersById: Record<string, AbortController> = {};
 	let failedThumbIds = $state<Record<string, boolean>>({});
 	let composerAlert = $state<string | null>(null);
 	let composerAlertTimer: ReturnType<typeof setTimeout> | null = null;
@@ -348,8 +352,18 @@
 			}
 		}
 
+		uploadControllersById[localId]?.abort();
+		const controller = new AbortController();
+		uploadControllersById[localId] = controller;
+
 		try {
-			const { attachment } = await api.uploadAttachment(slug, file);
+			const { attachment } = await api.uploadAttachment(slug, file, {
+				signal: controller.signal
+			});
+			if (uploadControllersById[localId] === controller) {
+				delete uploadControllersById[localId];
+			}
+			if (controller.signal.aborted) return;
 			delete retryFilesById[localId];
 			workspaceStore.updateComposerAttachment(localId, {
 				...attachment,
@@ -359,6 +373,16 @@
 				error_message: undefined
 			});
 		} catch (err) {
+			if (uploadControllersById[localId] === controller) {
+				delete uploadControllersById[localId];
+			}
+			if (
+				controller.signal.aborted ||
+				(err instanceof DOMException && err.name === 'AbortError') ||
+				(err instanceof Error && err.name === 'AbortError')
+			) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : 'Upload failed';
 			workspaceStore.updateComposerAttachment(localId, {
 				upload_state: 'error',
@@ -411,6 +435,7 @@
 	}
 
 	function handlePaste(e: ClipboardEvent): void {
+		if (e.defaultPrevented) return;
 		const dt = e.clipboardData;
 		if (!dt) return;
 		const files: File[] = [];
@@ -483,6 +508,11 @@
 	}
 
 	function removeAttachment(att: ComposerAttachment): void {
+		const controller = uploadControllersById[att.local_id];
+		if (controller) {
+			delete uploadControllersById[att.local_id];
+			controller.abort();
+		}
 		delete retryFilesById[att.local_id];
 		if (failedThumbIds[att.local_id]) {
 			const next = { ...failedThumbIds };
@@ -1751,7 +1781,20 @@
 				height: a.height
 			};
 		});
-		if (!raw && outgoingAtts.length === 0) return;
+		if (!raw && outgoingAtts.length === 0) {
+			if (hasErrorAttachment) {
+				showComposerAlert('Remove the failed attachment to send.');
+			} else if (hasUploadingAttachment) {
+				showComposerAlert('Wait for attachments to finish uploading.');
+			}
+			return;
+		}
+
+		// No machine can receive this: say so instead of dropping the task.
+		if (!workspaceStore.activeMachine && workspaceStore.machines.length === 0) {
+			showComposerAlert(NO_MACHINE_MESSAGE);
+			return;
+		}
 
 		// Handle ephemeral side questions (/btw, /aside, /side) BEFORE sendingMessage
 		// guards so they work even while the main thread is busy or streaming.
@@ -1765,7 +1808,7 @@
 				}
 				const exactSlash = findExactSlashCommand(allSlashCommands, parsed.cmdToken);
 				if (exactSlash && isAsideCommandToken(parsed.cmdToken)) {
-					if (workspaceStore.wakingState || workspaceStore.wakeError) return;
+					if (isActiveMachineWaking || hasActiveMachineWakeError) return;
 					closeAllPopovers();
 					await executeSlash(exactSlash, parsed.arg, false);
 					return;
@@ -1773,12 +1816,19 @@
 			}
 		}
 
+		if (hasErrorAttachment) {
+			showComposerAlert('Remove the failed attachment to send.');
+			return;
+		}
+		if (hasUploadingAttachment) {
+			showComposerAlert('Wait for attachments to finish uploading.');
+			return;
+		}
+
 		if (
 			workspaceStore.sendingMessage ||
-			workspaceStore.wakingState ||
-			workspaceStore.wakeError ||
-			hasUploadingAttachment ||
-			hasErrorAttachment
+			isActiveMachineWaking ||
+			hasActiveMachineWakeError
 		)
 			return;
 
@@ -1965,7 +2015,7 @@
 			return;
 		}
 
-		if (e.key === 'Enter' && !e.shiftKey && !isMobile) {
+		if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
 			e.preventDefault();
 			void submit();
 		}
@@ -2157,8 +2207,15 @@
 		workspaceStore.composerDraft.trim().length > 0 || attachments.length > 0
 	);
 
+	let isActiveMachineWaking = $derived(
+		Boolean(machineSlug && workspaceStore.wakingState?.slug === machineSlug)
+	);
+	let hasActiveMachineWakeError = $derived(
+		Boolean(machineSlug && workspaceStore.wakeError?.slug === machineSlug)
+	);
+
 	let canSubmit = $derived.by(() => {
-		if (workspaceStore.wakingState || workspaceStore.wakeError || isTransitionalMachine) return false;
+		if (isActiveMachineWaking || hasActiveMachineWakeError || isTransitionalMachine) return false;
 		if (armedAside) {
 			return armedAside.question.length > 0;
 		}
@@ -2182,6 +2239,7 @@
 	ondragover={handleDragOver}
 	ondragleave={handleDragLeave}
 	ondrop={handleDrop}
+	onpaste={handlePaste}
 >
 	<input
 		bind:this={fileInputEl}
@@ -3009,24 +3067,34 @@
 						<button
 							type="button"
 							class="send-btn ws-interactive"
+							class:is-sending={workspaceStore.sendingMessage}
 							disabled={!canSubmit}
-							aria-label={armedAside
-								? 'Ask side question'
-								: isWaitingBackground
-									? 'Send message'
-									: submitStrategy === 'steer'
-										? hasRunningBackgroundSubagents
-											? 'Steer turn'
-											: 'Interrupt turn'
-										: 'Send next'}
-							title={armedAside
-								? 'Ask side question (Enter)'
-								: isWaitingBackground
-									? 'Send message while background tasks run (Enter)'
-									: 'Send follow-up'}
+							aria-busy={workspaceStore.sendingMessage ? 'true' : undefined}
+							aria-label={workspaceStore.sendingMessage
+								? 'Sending message'
+								: armedAside
+									? 'Ask side question'
+									: isWaitingBackground
+										? 'Send message'
+										: submitStrategy === 'steer'
+											? hasRunningBackgroundSubagents
+												? 'Steer turn'
+												: 'Interrupt turn'
+											: 'Send next'}
+							title={workspaceStore.sendingMessage
+								? 'Sending...'
+								: armedAside
+									? 'Ask side question (Enter)'
+									: isWaitingBackground
+										? 'Send message while background tasks run (Enter)'
+										: 'Send follow-up'}
 							onclick={() => void submit()}
 						>
-							<Icons name="send" size={isMobile ? 16 : 14} />
+							{#if workspaceStore.sendingMessage}
+								<span class="send-spinner" aria-hidden="true"></span>
+							{:else}
+								<Icons name="send" size={isMobile ? 16 : 14} />
+							{/if}
 						</button>
 					{:else}
 						<button
@@ -3047,12 +3115,26 @@
 					<button
 						type="button"
 						class="send-btn ws-interactive"
+						class:is-sending={workspaceStore.sendingMessage}
 						disabled={!canSubmit}
-						aria-label={armedAside ? 'Ask side question' : 'Send message'}
-						title={armedAside ? 'Ask side question (Enter)' : 'Send (Enter)'}
+						aria-busy={workspaceStore.sendingMessage ? 'true' : undefined}
+						aria-label={workspaceStore.sendingMessage
+							? 'Sending message'
+							: armedAside
+								? 'Ask side question'
+								: 'Send message'}
+						title={workspaceStore.sendingMessage
+							? 'Sending...'
+							: armedAside
+								? 'Ask side question (Enter)'
+								: 'Send (Enter)'}
 						onclick={() => void submit('send')}
 					>
-						<Icons name="send" size={isMobile ? 16 : 14} />
+						{#if workspaceStore.sendingMessage}
+							<span class="send-spinner" aria-hidden="true"></span>
+						{:else}
+							<Icons name="send" size={isMobile ? 16 : 14} />
+						{/if}
 					</button>
 				{/if}
 			</div>
@@ -4879,6 +4961,23 @@
 		opacity: 1;
 		cursor: default;
 	}
+	.send-btn.is-sending:disabled {
+		cursor: progress;
+	}
+	.send-spinner {
+		width: 13px;
+		height: 13px;
+		border: 1.75px solid currentColor;
+		border-right-color: transparent;
+		border-radius: 999px;
+		box-sizing: border-box;
+		animation: send-spin 0.7s linear infinite;
+	}
+	@keyframes send-spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
 
 	.stop-btn {
 		display: inline-flex;
@@ -5396,6 +5495,11 @@
 		.mob-sheet-scrim,
 		.mob-settings-sheet {
 			animation: none;
+		}
+		.send-spinner {
+			animation: none;
+			border-right-color: currentColor;
+			opacity: 0.65;
 		}
 		.send-btn:active:not(:disabled),
 		.stop-btn:active,

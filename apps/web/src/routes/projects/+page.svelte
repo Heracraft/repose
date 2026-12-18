@@ -9,7 +9,12 @@
 	import { planRoom } from '$lib/planRoom';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { title } from '$lib/title';
-	import { parsePlanLimitHolders, pickFreezeSwapOptions, withoutBillingURL, type FreezeSwapOption } from '$lib/refusal';
+	import {
+		parsePlanLimitHolders,
+		pickFreezeSwapOptions,
+		withoutBillingURL,
+		type FreezeSwapOption
+	} from '$lib/refusal';
 	import { PollFailure } from '$lib/api/toast';
 	import { isTransitionalState, pollWhileVisible } from '$lib/poll';
 	import {
@@ -49,6 +54,8 @@
 	import { pendingQuestions } from '$lib/questions.svelte';
 	import AgentChips from '$lib/components/projects/AgentChips.svelte';
 	import NewMachineForm from '$lib/components/projects/NewMachineForm.svelte';
+	import NoPlanStartDialog from '$lib/components/projects/NoPlanStartDialog.svelte';
+	import { needsPlan, trialOffer } from '$lib/components/projects/startOptions';
 	import RecentActivity from '$lib/components/projects/RecentActivity.svelte';
 	import { runRowAction, type RowAction } from '$lib/components/projects/actions';
 	import {
@@ -235,19 +242,41 @@
 	});
 
 	let creating = $state(page.url.searchParams.has('new'));
-	let closedEmpty = $state(false);
-	let formOpen = $derived(
-		creating ||
-			(!closedEmpty &&
-				projects !== undefined &&
-				projects.length === 0 &&
-				!me?.waitlist &&
-				me?.billing.status !== 'none')
+
+	// An account with no plan, no live pass and no online host of its own
+	// gets the ways to start in place of a form that would end in a 402.
+	// Its hosts are read once the account says it has no plan, and again
+	// at each New project, so a host that joined since counts.
+	let noPlanStatus = $derived(
+		!!me &&
+			me.billing.status === 'none' &&
+			!(me.billing.pass?.active && new Date(me.billing.pass.ends_at).getTime() > Date.now())
 	);
+	let gateHosts = $state<OwnedHost[] | undefined>(undefined);
+	async function readGateHosts() {
+		try {
+			gateHosts = await listHosts({ passive: true });
+		} catch {
+			// Unread hosts count as none: the dialog still names Hosts.
+			gateHosts ??= [];
+		}
+	}
+	$effect(() => {
+		if (noPlanStatus && gateHosts === undefined) void readGateHosts();
+	});
+	let gatePending = $derived(noPlanStatus && gateHosts === undefined);
+	let gated = $derived(noPlanStatus && !!gateHosts && needsPlan(me, gateHosts));
+	let startOpen = $derived(creating && gated);
+
+	async function openNew() {
+		if (noPlanStatus) await readGateHosts();
+		creating = true;
+	}
+
+	let formOpen = $derived(creating && !gated && !gatePending);
 
 	function closeForm() {
 		creating = false;
-		closedEmpty = true;
 		if (page.url.searchParams.has('new')) {
 			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a one-off copy, read once
 			const rest = new URLSearchParams(page.url.searchParams);
@@ -267,9 +296,9 @@
 		if (e.key !== 'n' || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
 		const t = e.target as HTMLElement | null;
 		if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-		if (formOpen) return;
+		if (formOpen || startOpen) return;
 		e.preventDefault();
-		creating = true;
+		void openNew();
 	}
 
 	async function created(p: Project) {
@@ -372,7 +401,8 @@
 			refusal = undefined;
 			await runRowAction(action, p);
 		} catch (err) {
-			if (err instanceof ApiError && err.code === 'payment_required') explainRefusal(err, p, action);
+			if (err instanceof ApiError && err.code === 'payment_required')
+				explainRefusal(err, p, action);
 			else if (err instanceof ApiError && (err.code === 'capacity' || err.code === 'host_busy'))
 				refusal = {
 					message: err.code === 'host_busy' ? err.message : capacityRefusalText(err),
@@ -666,7 +696,7 @@
 			class="hk-btn hk-btn-sm"
 			aria-keyshortcuts="n"
 			title="New project (n)"
-			onclick={() => (creating = true)}>New project</button
+			onclick={openNew}>New project</button
 		>
 	{/snippet}
 
@@ -679,12 +709,22 @@
 		machines={projects ?? []}
 		runtime={me?.new_machine_runtime}
 		hostedAllowed={me?.billing.plan !== 'own'}
+		cloudTrial={me?.billing.cloud_trial}
 		onstop={(id) => {
 			const p = (projects ?? []).find((x) => x.id === id);
 			if (p) pressed(p, 'stop');
 		}}
 		onsaved={created}
 		oncancel={closeForm}
+	/>
+
+	<NoPlanStartDialog
+		open={startOpen}
+		cloudTrial={me?.billing.cloud_trial}
+		ownTrialDays={me?.billing.own_trial?.ends_at ? 0 : (me?.billing.own_trial?.days ?? 0)}
+		waitingHost={gateHosts?.find((h) => h.state === 'registering')?.name}
+		onstarted={() => (creating = true)}
+		onclose={closeForm}
 	/>
 
 	<ConfirmDialog
@@ -761,7 +801,8 @@
 					{@const passTitle = endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)}
 					<div class="hk-empty-row" data-testid="pass-ended-projects">
 						<span
-							>Your {passTitle} {endedPass.kind === 'cloud_trial' ? 'free trial' : 'pass'} ended on
+							>Your {passTitle}
+							{endedPass.kind === 'cloud_trial' ? 'free trial' : 'pass'} ended on
 							{passDay}. Snapshots stay 30 days; choose a plan to start machines again.</span
 						>
 						<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm">Choose a plan</a>
@@ -776,18 +817,16 @@
 					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
-							>{#if cardless}Your first cloud machine starts a {cardless.days}-day Solo free trial
-								with no card ({cardless.memory_gb} GB RAM, {cardless.disk_gb} GB disk,
-								{cardless.egress_gb} GB egress){#if freeHosts > 0}, or run on a Linux box or Mac mini
-									you leave on, {trialDays
+							>{#if cardless}Your first cloud machine starts a {cardless.days}-day free trial with no
+								card{#if freeHosts > 0}, or run on a Linux x86 box or Mac mini you own, {trialDays
 										? `${trialDays} days free`
 										: 'in your trial'}{/if}.{:else if freeHosts > 0}Your first machine runs on
 								repose's servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or on
-								a Linux box or Mac mini you leave on, {trialDays
+								a Linux x86 box or Mac mini you own, {trialDays
 									? `${trialDays} days free`
 									: 'in your trial'}.{:else if own}Your first machine needs a plan: repose's
 								servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or Own hardware
-								at {price(own.price_cents)} a month for a Linux box or Mac mini you leave on.{:else}Choose
+								at {price(own.price_cents)} a month for a Linux x86 box or Mac mini you own.{:else}Choose
 								a plan before your first machine can start. Seven days free, card at checkout.{/if}</span
 						>
 						<span class="no-plan-actions">
@@ -798,6 +837,16 @@
 										? 'Start a cloud trial'
 										: 'Choose a plan'}</a
 							>
+							{#if trialOffer(me?.billing.cloud_trial) === 'github'}
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
+								<a
+									href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=/projects`}
+									class="hk-btn-secondary hk-btn-sm"
+									data-testid="no-plan-connect-github-banner"
+									>No card? Connect GitHub for a free trial</a
+								>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
 							{#if freeHosts > 0}
 								<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 									>Add a Linux box or Mac mini</a
@@ -820,24 +869,23 @@
 				<CommandList
 					class="empty-commands"
 					label="Commands"
-					commands={[
-						{ command: INSTALL_COMMAND, what: 'the install command' },
-						{ command: 'repose login', what: 'repose login' },
-						...(banner === 'own-no-host'
-							? [
-									{
-										command: 'repose host add',
-										what: 'repose host add',
-										note: 'on the Linux box or Mac mini'
-									}
-								]
-							: []),
-						{
-							command: 'repose run',
-							what: 'repose run',
-							note: 'in a git checkout on your laptop'
-						}
-					]}
+					commands={banner === 'own-no-host'
+						? [
+								{ command: INSTALL_COMMAND, what: 'the install command' },
+								{ command: 'repose login', what: 'repose login' },
+								{
+									command: 'repose host add',
+									what: 'repose host add',
+									note: 'on the Linux box or Mac mini'
+								},
+								{ command: 'cd <your-project>', what: 'your project folder', copy: false },
+								{ command: 'repose run', what: 'repose run' }
+							]
+						: [
+								{ command: INSTALL_COMMAND, what: 'the install command' },
+								{ command: 'cd <your-project>', what: 'your project folder', copy: false },
+								{ command: 'repose login && repose run', what: 'the login and run commands' }
+							]}
 				/>
 			</div>
 		{:else if projects}
@@ -859,11 +907,8 @@
 										class="hk-btn hk-btn-sm"
 										disabled={!!pending[target.id]}
 										onclick={() =>
-											void swapFreezeNow(
-												target,
-												refusal?.targetAction ?? 'start',
-												opt.ids
-											)}>{opt.label}</button
+											void swapFreezeNow(target, refusal?.targetAction ?? 'start', opt.ids)}
+										>{opt.label}</button
 									>
 								{/each}
 							{/if}
@@ -1383,7 +1428,7 @@
 		}
 	}
 	.ptable .c-act {
-		width: 4.25rem;
+		width: 4.75rem;
 		padding-left: 1.5rem;
 		text-align: right;
 		white-space: nowrap;
@@ -1698,6 +1743,11 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--hk-s5);
+	}
+	/* Adjacent ruled rows share one hairline instead of drawing two stacked rules. */
+	.empty > .hk-empty-row + .hk-empty-row {
+		margin-top: calc(-1 * var(--hk-s5));
+		border-top: 0;
 	}
 	.no-plan-actions {
 		display: flex;

@@ -19,7 +19,13 @@ func (s *Server) getGitHubInstallURL(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	u, err := c.GitHubInstallURL(r.Context(), userFrom(r.Context()).ID, r.URL.Query().Get("state"))
+	state := r.URL.Query().Get("state")
+	var u string
+	if r.URL.Query().Get("mode") == "authorize" {
+		u, err = c.GitHubAuthorizeURL(r.Context(), userFrom(r.Context()).ID, state)
+	} else {
+		u, err = c.GitHubInstallURL(r.Context(), userFrom(r.Context()).ID, state)
+	}
 	if err != nil {
 		return err
 	}

@@ -12,12 +12,14 @@
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { resolve } from '$app/paths';
 	import { price } from '$lib/format';
-	import { hostsPhrase, type PlanFigures } from '$lib/plans';
+	import type { PlanFigures } from '$lib/plans';
 
 	let {
 		plan,
 		current = false,
+		trialDays = 0,
 		action,
 		variant = 'app',
 		level = 2,
@@ -26,6 +28,8 @@
 		plan: PlanFigures;
 		/** The account is on this plan: the stronger edge and a badge. */
 		current?: boolean;
+		/** Free trial days before the first host joins, shown inside the card on /billing. */
+		trialDays?: number;
 		action?: Snippet<[PlanFigures]>;
 		variant?: 'public' | 'app';
 		level?: 2 | 3;
@@ -43,10 +47,17 @@
 		<span class="o-n">{price(plan.priceCents)}</span>
 		<span class="o-per">a month</span>
 	</p>
-	<p class="o-what">
-		Linux x86 boxes or Mac minis you own, in your account. {hostsPhrase(plan.hosts ?? 0)}; their
-		memory and disk are the limits. Solo, Plus and Pro include them.
-	</p>
+	<div class="o-body">
+		<p class="o-what">
+			Any number of Linux x86 boxes or Mac minis you own. Included in Solo, Plus and Pro.
+		</p>
+		{#if trialDays > 0 && variant === 'app'}
+			<p class="o-trial" data-testid="own-trial">
+				{trialDays} days free, no card.
+				<a href={resolve('/hosts')} class="hk-link">Add a host</a>
+			</p>
+		{/if}
+	</div>
 	{#if action && variant === 'app'}
 		<div class="o-act">{@render action(plan)}</div>
 	{/if}
@@ -108,11 +119,23 @@
 		color: var(--hk-text-3);
 		white-space: nowrap;
 	}
+	.o-body {
+		display: flex;
+		flex-direction: column;
+		gap: 0.375rem;
+	}
 	.o-what {
 		margin: 0;
 		font-size: 0.875rem;
 		line-height: 1.375rem;
 		color: var(--hk-text-2);
+		text-wrap: pretty;
+	}
+	.o-trial {
+		margin: 0;
+		font-size: 0.8125rem;
+		line-height: 1.25rem;
+		color: var(--hk-text-3);
 		text-wrap: pretty;
 	}
 	.o-act {
@@ -136,7 +159,7 @@
 			grid-row: 2;
 			padding-top: 0.25rem;
 		}
-		.o-what {
+		.o-body {
 			grid-column: 2;
 			grid-row: 1 / span 2;
 		}

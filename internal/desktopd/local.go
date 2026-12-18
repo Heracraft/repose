@@ -60,9 +60,10 @@ func newLocalBackend(version, workspaceURL, localDir string, hub *EventHub) (*lo
 		}
 		lb.upstream = u
 		tr := &http.Transport{
-			MaxIdleConns:        16,
-			IdleConnTimeout:     60 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 65 * time.Second,
 		}
 		if u.Scheme == "unix" {
 			sockPath := u.Path

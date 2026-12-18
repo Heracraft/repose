@@ -482,6 +482,16 @@ export type DesktopFetchInit = RequestInit & {
 	timeoutMs?: number;
 };
 
+const DESKTOP_MUTATION_TIMEOUT_MS = 45_000;
+const DESKTOP_UPLOAD_TIMEOUT_MS = 60_000;
+const DESKTOP_ASIDE_TIMEOUT_MS = 65_000;
+const DESKTOP_LIFECYCLE_TIMEOUT_MS = 90_000;
+const DESKTOP_ATTACHMENT_FETCH_TIMEOUT_MS = 15_000;
+
+function createAbortError(): DOMException {
+	return new DOMException('The operation was aborted.', 'AbortError');
+}
+
 export async function desktopFetchJson<T>(
 	path: string,
 	init?: DesktopFetchInit
@@ -494,19 +504,52 @@ export async function desktopFetchJson<T>(
 	// Multipart/FormData or AbortSignal with non-string body uses Chromium fetch
 	// (main process webRequest attaches Authorization: Bearer automatically).
 	if (init?.body instanceof FormData) {
-		const res = await fetch(`${desktopDaemonOrigin()}${path}`, {
-			method: init.method ?? 'POST',
-			body: init.body,
-			signal: init.signal
-		});
-		const text = await res.text();
-		if (!res.ok) throw parseDesktopError(res.status, text);
-		if (res.status === 204 || !text) return undefined as T;
-		return JSON.parse(text) as T;
+		const callerSignal = init.signal;
+		if (callerSignal?.aborted) {
+			throw createAbortError();
+		}
+		const effectiveTimeoutMs =
+			typeof init.timeoutMs === 'number' && init.timeoutMs > 0
+				? init.timeoutMs
+				: DESKTOP_UPLOAD_TIMEOUT_MS;
+		const ac = new AbortController();
+		let abortedByCaller = false;
+		let timedOut = false;
+		const onCallerAbort = () => {
+			abortedByCaller = true;
+			ac.abort();
+		};
+		callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+		const timer = setTimeout(() => {
+			timedOut = true;
+			ac.abort();
+		}, effectiveTimeoutMs);
+		try {
+			const res = await fetch(`${desktopDaemonOrigin()}${path}`, {
+				method: init.method ?? 'POST',
+				body: init.body,
+				signal: ac.signal
+			});
+			const text = await res.text();
+			if (!res.ok) throw parseDesktopError(res.status, text);
+			if (res.status === 204 || !text) return undefined as T;
+			return JSON.parse(text) as T;
+		} catch (err) {
+			if (timedOut) {
+				throw new DesktopRequestError(504, 'Upload timed out', 'timeout');
+			}
+			if (abortedByCaller) {
+				throw err instanceof DOMException && err.name === 'AbortError' ? err : createAbortError();
+			}
+			throw err;
+		} finally {
+			clearTimeout(timer);
+			callerSignal?.removeEventListener('abort', onCallerAbort);
+		}
 	}
 
 	if (init?.signal?.aborted) {
-		throw new DOMException('The operation was aborted.', 'AbortError');
+		throw createAbortError();
 	}
 
 	const headers: Record<string, string> = { Accept: 'application/json' };
@@ -846,7 +889,8 @@ function upsertCachedMachine(machine: Machine | DesktopMachine | undefined): voi
 export async function desktopCreateMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
 	const res = await desktopFetchJson<{ machine: Machine }>('/desktop/v1/machines', {
 		method: 'POST',
-		body: JSON.stringify(body)
+		body: JSON.stringify(body),
+		timeoutMs: DESKTOP_LIFECYCLE_TIMEOUT_MS
 	});
 	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
@@ -863,7 +907,8 @@ export async function desktopRunLifecycle(
 			`/machines/${enc(machine)}/lifecycle`,
 			{
 				method: 'POST',
-				body: JSON.stringify({ action, keep_awake: keepAwake })
+				body: JSON.stringify({ action, keep_awake: keepAwake }),
+				timeoutMs: DESKTOP_MUTATION_TIMEOUT_MS
 			}
 		);
 		upsertCachedMachine(res.machine);
@@ -871,7 +916,11 @@ export async function desktopRunLifecycle(
 	}
 	const res = await desktopFetchJson<{ machine: Machine }>(
 		`/desktop/v1/machines/${enc(machine)}/${enc(action)}`,
-		{ method: 'POST', body: JSON.stringify({}) }
+		{
+			method: 'POST',
+			body: JSON.stringify({}),
+			timeoutMs: DESKTOP_LIFECYCLE_TIMEOUT_MS
+		}
 	);
 	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
@@ -880,7 +929,11 @@ export async function desktopRunLifecycle(
 export async function desktopRestartMachine(machine: string): Promise<{ machine: Machine }> {
 	const res = await desktopFetchJson<{ machine: Machine }>(
 		`/desktop/v1/machines/${enc(machine)}/restart`,
-		{ method: 'POST', body: JSON.stringify({}) }
+		{
+			method: 'POST',
+			body: JSON.stringify({}),
+			timeoutMs: DESKTOP_LIFECYCLE_TIMEOUT_MS
+		}
 	);
 	upsertCachedMachine(res.machine);
 	return { machine: res.machine };
@@ -955,40 +1008,115 @@ export async function desktopStartBridge(
 	machine: string,
 	allow: string[] = []
 ): Promise<BridgeStatus> {
-	const res = await desktopFetchJson<BridgeStatus>(
-		`/desktop/v1/machines/${enc(machine)}/bridge/start`,
-		{
-			method: 'POST',
-			body: JSON.stringify({ allow, open_inspect: true })
-		}
-	);
-	const normalized: BridgeStatus = {
-		...res,
-		machine: res.machine || machine,
-		allow: Array.isArray(res.allow) ? res.allow : [],
-		recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+	const prev = stateSnapshot.bridges[machine];
+	const optimistic: BridgeStatus = {
+		machine,
+		active: false,
+		state: 'starting',
+		allow: [...allow],
+		recent_navs: prev?.recent_navs ?? []
 	};
 	emitDesktopState({
-		bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+		bridges: { ...stateSnapshot.bridges, [machine]: optimistic }
 	});
-	return normalized;
+
+	try {
+		const res = await desktopFetchJson<BridgeStatus>(
+			`/desktop/v1/machines/${enc(machine)}/bridge/start`,
+			{
+				method: 'POST',
+				body: JSON.stringify({ allow, open_inspect: true })
+			}
+		);
+		const normalized: BridgeStatus = {
+			...res,
+			machine: res.machine || machine,
+			allow: Array.isArray(res.allow) ? res.allow : [],
+			recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+		};
+		// Never downgrade a newer SSE state (e.g. already transitioned to active/waiting_chrome_approval)
+		// back to 'starting' if bridge_updated arrived before the HTTP response resolved.
+		const live = stateSnapshot.bridges[machine];
+		const shouldKeepLive =
+			normalized.state === 'starting' &&
+			live &&
+			(live.state === 'active' ||
+				live.state === 'waiting_chrome_approval' ||
+				live.state === 'error');
+		if (!shouldKeepLive) {
+			emitDesktopState({
+				bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+			});
+			return normalized;
+		}
+		return live;
+	} catch (err) {
+		if (err instanceof DesktopRequestError && err.status === 409 && err.code === 'bridge_held') {
+			if (
+				prev &&
+				(prev.active || prev.state === 'starting' || prev.state === 'waiting_chrome_approval')
+			) {
+				emitDesktopState({
+					bridges: { ...stateSnapshot.bridges, [machine]: prev }
+				});
+			}
+			void desktopRefreshBridge(machine).catch(() => {});
+			throw err;
+		}
+		const errMsg = err instanceof Error ? err.message : 'Failed to start Chrome bridge';
+		emitDesktopState({
+			bridges: {
+				...stateSnapshot.bridges,
+				[machine]: {
+					machine,
+					active: false,
+					state: 'error',
+					allow: prev?.allow ?? [...allow],
+					error: errMsg,
+					recent_navs: prev?.recent_navs ?? []
+				}
+			}
+		});
+		throw err;
+	}
 }
 
 export async function desktopStopBridge(machine: string): Promise<BridgeStatus> {
-	const res = await desktopFetchJson<BridgeStatus>(
-		`/desktop/v1/machines/${enc(machine)}/bridge/stop`,
-		{ method: 'POST', body: JSON.stringify({}) }
-	);
-	const normalized: BridgeStatus = {
-		...res,
-		machine: res.machine || machine,
-		allow: Array.isArray(res.allow) ? res.allow : [],
-		recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+	const prev = stateSnapshot.bridges[machine];
+	const optimistic: BridgeStatus = {
+		machine,
+		active: false,
+		state: 'inactive',
+		allow: prev?.allow ?? [],
+		recent_navs: prev?.recent_navs ?? []
 	};
 	emitDesktopState({
-		bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+		bridges: { ...stateSnapshot.bridges, [machine]: optimistic }
 	});
-	return normalized;
+
+	try {
+		const res = await desktopFetchJson<BridgeStatus>(
+			`/desktop/v1/machines/${enc(machine)}/bridge/stop`,
+			{ method: 'POST', body: JSON.stringify({}) }
+		);
+		const normalized: BridgeStatus = {
+			...res,
+			machine: res.machine || machine,
+			allow: Array.isArray(res.allow) ? res.allow : [],
+			recent_navs: Array.isArray(res.recent_navs) ? res.recent_navs : []
+		};
+		emitDesktopState({
+			bridges: { ...stateSnapshot.bridges, [machine]: normalized }
+		});
+		return normalized;
+	} catch (err) {
+		if (prev) {
+			emitDesktopState({
+				bridges: { ...stateSnapshot.bridges, [machine]: prev }
+			});
+		}
+		throw err;
+	}
 }
 
 export async function desktopOpenEditor(
@@ -1037,12 +1165,20 @@ export async function desktopWorkspaceRequest<T>(
 	init?: DesktopFetchInit
 ): Promise<T> {
 	const method = (init?.method ?? 'GET').toUpperCase();
+	let defaultTimeoutMs: number | undefined;
+	if (init?.timeoutMs === undefined) {
+		if (init?.body instanceof FormData || /\/attachments(?:\/|\?|$)/.test(apiSubPath)) {
+			defaultTimeoutMs = DESKTOP_UPLOAD_TIMEOUT_MS;
+		} else if (method === 'POST' && /\/aside(?:\/|\?|$)/.test(apiSubPath)) {
+			defaultTimeoutMs = DESKTOP_ASIDE_TIMEOUT_MS;
+		} else if (method !== 'GET' && method !== 'HEAD') {
+			defaultTimeoutMs = DESKTOP_MUTATION_TIMEOUT_MS;
+		} else if (BOUNDED_RESOURCE_PATH_RE.test(apiSubPath)) {
+			defaultTimeoutMs = CLOUD_RESOURCE_TIMEOUT_MS;
+		}
+	}
 	const effectiveInit: DesktopFetchInit | undefined =
-		init?.timeoutMs === undefined &&
-		method === 'GET' &&
-		BOUNDED_RESOURCE_PATH_RE.test(apiSubPath)
-			? { ...init, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
-			: init;
+		defaultTimeoutMs !== undefined ? { ...init, timeoutMs: defaultTimeoutMs } : init;
 	return desktopFetchJson<T>(workspaceProxyPath(machine, apiSubPath), effectiveInit);
 }
 
@@ -1164,7 +1300,8 @@ export async function desktopCreateThread(
 		`/machines/${enc(machine)}/threads`,
 		{
 			method: 'POST',
-			body: JSON.stringify(wireBody)
+			body: JSON.stringify(wireBody),
+			timeoutMs: DESKTOP_MUTATION_TIMEOUT_MS
 		}
 	);
 	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
@@ -1356,13 +1493,28 @@ export function desktopPtyWsUrl(
 export async function desktopFetchFsRawBlob(
 	machine: string,
 	filePath: string,
-	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
-): Promise<{ blob: Blob; contentType: string; etag?: string }> {
+	opts?: { download?: boolean; worktree?: string; ifNoneMatch?: string; signal?: AbortSignal }
+): Promise<{ blob: Blob; contentType: string; etag?: string; notModified?: boolean }> {
 	const qs = new URLSearchParams({ path: filePath });
 	if (opts?.worktree) qs.set('worktree', opts.worktree);
 	if (opts?.download) qs.set('download', '1');
 	const url = `${desktopDaemonOrigin()}${workspaceProxyPath(machine, `/machines/${enc(machine)}/fs/raw?${qs.toString()}`)}`;
-	const res = await fetch(url, { signal: opts?.signal });
+	const headers: Record<string, string> = {};
+	if (opts?.ifNoneMatch) {
+		headers['If-None-Match'] = opts.ifNoneMatch;
+	}
+	const res = await fetch(url, {
+		headers: opts?.ifNoneMatch ? headers : undefined,
+		signal: opts?.signal
+	});
+	if (res.status === 304) {
+		return {
+			blob: new Blob(),
+			contentType: '',
+			etag: res.headers.get('ETag') ?? opts?.ifNoneMatch,
+			notModified: true
+		};
+	}
 	if (!res.ok) {
 		throw parseDesktopError(res.status, await res.text());
 	}
@@ -1448,21 +1600,54 @@ function parseContentDispositionFilename(header: string | null): string | undefi
 export async function desktopFetchAttachmentBlob(
 	machine: string,
 	attachmentUrl: string,
-	opts?: { signal?: AbortSignal }
+	opts?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<{ blob: Blob; contentType: string; filename?: string }> {
 	const apiSubPath = parseSafeAttachmentApiSubPath(attachmentUrl);
-	const url = `${desktopDaemonOrigin()}${workspaceProxyPath(machine, apiSubPath)}`;
-	const res = await fetch(url, { signal: opts?.signal });
-	if (!res.ok) {
-		throw parseDesktopError(res.status, await res.text());
+	const callerSignal = opts?.signal;
+	if (callerSignal?.aborted) {
+		throw createAbortError();
 	}
-	const blob = await res.blob();
-	const contentType = (res.headers.get('Content-Type') || blob.type || '')
-		.split(';')[0]
-		.trim()
-		.toLowerCase();
-	const filename = parseContentDispositionFilename(res.headers.get('Content-Disposition'));
-	return { blob, contentType, ...(filename ? { filename } : {}) };
+	const timeoutMs =
+		typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
+			? opts.timeoutMs
+			: DESKTOP_ATTACHMENT_FETCH_TIMEOUT_MS;
+	const ac = new AbortController();
+	let abortedByCaller = false;
+	let timedOut = false;
+	const onCallerAbort = () => {
+		abortedByCaller = true;
+		ac.abort();
+	};
+	callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+	const timer = setTimeout(() => {
+		timedOut = true;
+		ac.abort();
+	}, timeoutMs);
+	const url = `${desktopDaemonOrigin()}${workspaceProxyPath(machine, apiSubPath)}`;
+	try {
+		const res = await fetch(url, { signal: ac.signal });
+		if (!res.ok) {
+			throw parseDesktopError(res.status, await res.text());
+		}
+		const blob = await res.blob();
+		const contentType = (res.headers.get('Content-Type') || blob.type || '')
+			.split(';')[0]
+			.trim()
+			.toLowerCase();
+		const filename = parseContentDispositionFilename(res.headers.get('Content-Disposition'));
+		return { blob, contentType, ...(filename ? { filename } : {}) };
+	} catch (err) {
+		if (timedOut) {
+			throw new DesktopRequestError(504, 'Attachment fetch timed out', 'timeout');
+		}
+		if (abortedByCaller) {
+			throw err instanceof DOMException && err.name === 'AbortError' ? err : createAbortError();
+		}
+		throw err;
+	} finally {
+		clearTimeout(timer);
+		callerSignal?.removeEventListener('abort', onCallerAbort);
+	}
 }
 
 // Graceful defaults for optional endpoints that may not exist in demo mode
@@ -2083,19 +2268,23 @@ function buildDesktopPaletteActions(ctx: WorkspacePaletteContext): WorkspacePale
 	if (!activeSlug) return actions;
 
 	const bridge = stateSnapshot.bridges[activeSlug];
+	const bridgeOnOrStarting =
+		Boolean(bridge?.active) ||
+		bridge?.state === 'starting' ||
+		bridge?.state === 'waiting_chrome_approval';
 	const autoForward = stateSnapshot.tunnels?.machines?.[activeSlug]?.auto_forward_enabled ?? true;
 
 	actions.push(
 		{
 			id: 'desk:bridge-toggle',
 			group: 'Actions',
-			title: bridge?.active ? 'Stop Chrome bridge' : 'Bridge my Chrome',
+			title: bridgeOnOrStarting ? 'Stop Chrome bridge' : 'Bridge my Chrome',
 			subtitle: activeSlug,
 			keywords: 'bridge chrome browser cookies logins laptop attach',
 			icon: 'globe',
 			run: async () => {
 				try {
-					if (bridge?.active) {
+					if (bridgeOnOrStarting) {
 						await desktopStopBridge(activeSlug);
 						toast.success('Chrome bridge stopped');
 					} else {
@@ -2200,7 +2389,9 @@ function buildDesktopMachineOverviewExtension(slug: string): WorkspaceMachineOve
 					machine: f.machine,
 					remotePort: f.guest_port,
 					localPort: f.laptop_port,
-					label: f.process || undefined
+					label: f.process || undefined,
+					process: f.process || undefined,
+					url: f.url || undefined
 				}))
 		: [];
 	const reverses: HostTunnelReverse[] = (tunnelsSnap?.reverses ?? [])
@@ -2220,7 +2411,9 @@ function buildDesktopMachineOverviewExtension(slug: string): WorkspaceMachineOve
 		},
 		bridge: {
 			active: Boolean(bridgeSnap?.active),
-			allow: bridgeSnap?.allow ?? []
+			state: bridgeSnap?.state ?? (bridgeSnap?.active ? 'active' : 'inactive'),
+			allow: bridgeSnap?.allow ?? [],
+			...(bridgeSnap?.error ? { error: bridgeSnap.error } : {})
 		},
 		refresh: refreshMachineOverview,
 		setAutoForward: desktopSetAutoForward,

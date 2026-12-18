@@ -430,3 +430,54 @@ func TestForwardPublishWithNoTmuxServer(t *testing.T) {
 		t.Errorf("forward list = %q, %v", b, err)
 	}
 }
+
+func TestParseListenersFiltersInternalAgentProcsAndCarriesProcess(t *testing.T) {
+	t.Parallel()
+	out := `LISTEN 0 511 127.0.0.1:33499 0.0.0.0:* users:(("agy",pid=101,fd=12))
+LISTEN 0 511 127.0.0.1:38811 0.0.0.0:* users:(("language_server_linux_x64",pid=102,fd=14))
+LISTEN 0 511 127.0.0.1:34657 0.0.0.0:* users:(("claude",pid=103,fd=15))
+LISTEN 0 511 127.0.0.1:39771 0.0.0.0:* users:((".claude-wrapped",pid=104,fd=16))
+LISTEN 0 511 127.0.0.1:41234 0.0.0.0:* users:(("codex",pid=105,fd=17))
+LISTEN 0 511 127.0.0.1:41235 0.0.0.0:* users:(("gemini",pid=106,fd=18))
+LISTEN 0 511 127.0.0.1:41236 0.0.0.0:* users:(("opencode",pid=107,fd=19))
+LISTEN 0 511 127.0.0.1:41237 0.0.0.0:* users:(("pi",pid=108,fd=20))
+LISTEN 0 511 127.0.0.1:41238 0.0.0.0:* users:(("gopls",pid=109,fd=21))
+LISTEN 0 511 127.0.0.1:41239 0.0.0.0:* users:(("repose-workspace",pid=110,fd=22))
+LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=201,fd=23))
+LISTEN 0 511 [::1]:5173 [::]:* users:(("node",pid=201,fd=24))
+LISTEN 0 511 [::1]:3000 [::]:* users:(("next-server",pid=202,fd=25))
+LISTEN 0 511 0.0.0.0:8080 0.0.0.0:*
+`
+	got := parseForwardableListeners(out)
+	if len(got) != 3 {
+		t.Fatalf("got %d listeners (%+v), want 3 (5173, 3000, 8080)", len(got), got)
+	}
+	if got[5173].Host != "127.0.0.1" || got[5173].Process != "node" {
+		t.Errorf("port 5173 = %+v, want Host=127.0.0.1 Process=node", got[5173])
+	}
+	if got[3000].Host != "::1" || got[3000].Process != "next-server" {
+		t.Errorf("port 3000 = %+v, want Host=::1 Process=next-server", got[3000])
+	}
+	if got[8080].Host != "127.0.0.1" || got[8080].Process != "" {
+		t.Errorf("port 8080 = %+v, want Host=127.0.0.1 Process=''", got[8080])
+	}
+
+	// Verify forwarder carries Process into forwardEntry and DesktopForwardEntry.
+	f, _, _, ss := fakeForwarder(nil)
+	*ss = out
+	if changed, err := f.sync(context.Background()); err != nil || !changed {
+		t.Fatalf("sync: changed=%v err=%v", changed, err)
+	}
+	df := &DesktopForwarder{slug: "kanali", fwd: f}
+	snap, _ := df.captureSnapshot()
+	if len(snap) != 3 {
+		t.Fatalf("snapshot len = %d, want 3", len(snap))
+	}
+	byPort := map[int]DesktopForwardEntry{}
+	for _, e := range snap {
+		byPort[e.GuestPort] = e
+	}
+	if byPort[5173].Process != "node" || byPort[3000].Process != "next-server" {
+		t.Fatalf("snapshot processes = %+v, want node/next-server", snap)
+	}
+}

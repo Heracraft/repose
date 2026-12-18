@@ -34,6 +34,8 @@
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
+	import MachineChromeBridgeSection from './MachineChromeBridgeSection.svelte';
+	import MachinePortsSection from './MachinePortsSection.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
 
 	type MachineTab = 'overview' | 'access' | 'automations' | 'snapshots';
@@ -79,7 +81,12 @@
 
 	let hostExtTick = $state<number>(0);
 	let busyHostAutoForward = $state<boolean>(false);
-	let busyHostBridge = $state<boolean>(false);
+	let busyRemoveReversePort = $state<number | null>(null);
+	let lendFormOpen = $state<boolean>(false);
+	let lendLocalPort = $state<string>('');
+	let lendRemotePort = $state<string>('');
+	let lendError = $state<string | null>(null);
+	let busyLendPort = $state<boolean>(false);
 
 	$effect(() => {
 		return subscribeWorkspaceHost(() => {
@@ -94,9 +101,12 @@
 
 	$effect(() => {
 		const activeSlug = slug;
-		const refresh = overviewExt?.refresh;
-		if (!activeSlug || !refresh) return;
-		void refresh(activeSlug).catch(() => {});
+		if (!activeSlug) return;
+		untrack(() => {
+			const refresh = overviewExt?.refresh;
+			if (!refresh) return;
+			void refresh(activeSlug).catch(() => {});
+		});
 	});
 
 	async function toggleHostAutoForward(): Promise<void> {
@@ -113,22 +123,58 @@
 		}
 	}
 
-	async function toggleHostBridge(): Promise<void> {
-		if (!slug || !overviewExt?.bridge || busyHostBridge) return;
-		const active = overviewExt.bridge.active;
-		if (active && !overviewExt.stopBridge) return;
-		if (!active && !overviewExt.startBridge) return;
-		busyHostBridge = true;
+	async function handleRemoveReverse(remotePort: number): Promise<void> {
+		if (!slug || !overviewExt?.removeReverse || busyRemoveReversePort !== null) return;
+		busyRemoveReversePort = remotePort;
 		try {
-			if (active) {
-				await overviewExt.stopBridge!(slug);
-			} else {
-				await overviewExt.startBridge!(slug, overviewExt.bridge.allow);
-			}
+			await overviewExt.removeReverse(slug, remotePort);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Could not update Chrome bridge');
+			toast.error(err instanceof Error ? err.message : 'Could not stop lent port');
 		} finally {
-			busyHostBridge = false;
+			busyRemoveReversePort = null;
+		}
+	}
+
+	function parsePortInput(raw: string): number | null {
+		const trimmed = raw.trim();
+		if (!/^\d+$/.test(trimmed)) return null;
+		const n = Number(trimmed);
+		if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+		return n;
+	}
+
+	async function submitLendPort(): Promise<void> {
+		if (!slug || !overviewExt?.addReverse || busyLendPort) return;
+		const localPort = parsePortInput(lendLocalPort);
+		if (localPort === null) {
+			lendError = 'Enter a valid laptop port (1-65535).';
+			return;
+		}
+		let remotePort = localPort;
+		if (lendRemotePort.trim()) {
+			const parsed = parsePortInput(lendRemotePort);
+			if (parsed === null) {
+				lendError = 'Enter a valid machine port (1-65535).';
+				return;
+			}
+			remotePort = parsed;
+		}
+		busyLendPort = true;
+		lendError = null;
+		try {
+			await overviewExt.addReverse(slug, localPort, remotePort);
+			lendLocalPort = '';
+			lendRemotePort = '';
+			lendFormOpen = false;
+			toast.success(
+				localPort === remotePort
+					? `Lent localhost:${localPort}`
+					: `Lent localhost:${localPort} to :${remotePort}`
+			);
+		} catch (err) {
+			lendError = err instanceof Error ? err.message : 'Could not lend laptop port';
+		} finally {
+			busyLendPort = false;
 		}
 	}
 
@@ -181,12 +227,6 @@
 
 	const selfPort =
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
-
-	const NON_HTTP_SERVICE_PORTS = new Set([5432, 3306, 6379, 27017, 5672]);
-
-	function isNonHttpServicePort(port: number): boolean {
-		return NON_HTTP_SERVICE_PORTS.has(port);
-	}
 
 	const listeningPorts = $derived(
 		workspaceStore.ports.filter(
@@ -402,6 +442,10 @@
 			pendingConfirm = null;
 		}
 		prefsOpen = false;
+		lendFormOpen = false;
+		lendLocalPort = '';
+		lendRemotePort = '';
+		lendError = null;
 		reconnectHelpFor = null;
 		schedFormOpen = false;
 		schedMenuFor = null;
@@ -484,17 +528,6 @@
 
 	function formatRepoPath(repo: string): string {
 		return repo.replace(/^\/home\/dev\//, '~/');
-	}
-
-	function cleanPortLabel(p: {
-		port: number;
-		title?: string;
-		framework?: string;
-		process?: string;
-	}): string {
-		const raw = (p.title || p.framework || p.process || '').trim();
-		if (!raw || new RegExp(`^port\\s+${p.port}$`, 'i').test(raw)) return '';
-		return raw;
 	}
 
 	function formatSizeMb(mb: number): string {
@@ -1063,7 +1096,7 @@
 			{@const totalMemGb = nominalMemoryGb(machine)}
 			{@const showPowerMenuActions = !isLocalHost && (isAwake || isResting || machine.state === 'error')}
 			{@const powerBusy = busyLifecycle !== null || workspaceStore.restartingMachine}
-			<div class="mi-overview-stack">
+			<section class="mi-overview-stack" aria-label="Machine summary">
 				<div class="mi-state-summary">
 					<div class="mi-state-lead">
 						{#if isFrozen || isPaused || isStopped || machine.state === 'error' || !isAwake}
@@ -1276,175 +1309,59 @@
 							</button>
 						</div>
 					{/if}
-				</div>
-			</div>
 
-			{#if isAwake && listeningPorts.length > 0}
-				<section class="mi-section mi-ports-section">
-					<div class="mi-sec-head">
-						<h3 class="mi-sec-title">Ports</h3>
-						<span class="mi-sec-meta ws-tabular">{listeningPorts.length}</span>
-					</div>
-					<div class="mi-flat-list">
-						{#each listeningPorts as p (p.port)}
-							{@const portLabel = cleanPortLabel(p)}
-							{@const isTcpOnly = isNonHttpServicePort(p.port)}
-							<div class="mi-flat-row mi-port-row">
-								<div class="mi-row-main">
-									<div class="mi-port-meta">
-										<span class="mi-port-num ws-mono ws-tabular">:{p.port}</span>
-										{#if portLabel}
-											<span class="mi-port-sep" aria-hidden="true">·</span>
-											<span class="mi-port-label" title={portLabel}>{portLabel}</span>
-										{/if}
-									</div>
-									{#if isTcpOnly}
-										<span class="mi-port-kind ws-mono">TCP</span>
-									{:else}
-										<button
-											type="button"
-											class="mi-port-open ws-interactive"
-											aria-label={`Open preview on port ${p.port}`}
-											onclick={() => openPort(p.port)}
-										>
-											<span>Preview</span>
-										</button>
-									{/if}
-								</div>
-							</div>
-						{/each}
-					</div>
-				</section>
-			{/if}
-
-			{#if overviewExt?.tunnels}
-				<section class="mi-section">
-					<div class="mi-sec-head">
-						<h3 class="mi-sec-title">Local tunnels</h3>
-						{#if overviewExt.tunnels.forwards.length > 0}
-							<span class="mi-sec-meta ws-tabular">{overviewExt.tunnels.forwards.length}</span>
-						{/if}
-					</div>
-					{#if overviewExt.setAutoForward}
-						<div class="mi-kv-row mi-kv-switch-row">
-							<span class="mi-switch-copy">
-								<span class="mi-kv-k mi-kv-k--ink">Auto-forward ports</span>
-								<span class="mi-kv-hint">Bind listening ports on localhost</span>
-							</span>
+					<div class="mi-kv-row mi-kv-row--ssh">
+						<span class="mi-kv-k">SSH</span>
+						<div class="mi-ssh-val">
+							<code class="mi-ssh-cmd ws-mono" title={`repose ssh ${machine.slug}`}>
+								repose ssh {machine.slug}
+							</code>
 							<button
 								type="button"
-								role="switch"
-								class="mi-switch-btn ws-interactive"
-								aria-checked={overviewExt.tunnels.autoForwardEnabled}
-								aria-label="Auto-forward ports"
-								disabled={busyHostAutoForward}
-								onclick={() => void toggleHostAutoForward()}
+								class="mi-ssh-copy ws-interactive"
+								aria-label="Copy SSH command"
+								title="Copy SSH command"
+								onclick={() => copySshCommand(machine.slug)}
 							>
-								<span
-									class="mi-switch"
-									class:is-on={overviewExt.tunnels.autoForwardEnabled}
-									aria-hidden="true"
-								>
-									<span class="mi-switch-thumb"></span>
-								</span>
+								<Icons name="copy" size={14} />
 							</button>
 						</div>
-					{/if}
-					{#if overviewExt.tunnels.forwards.length > 0}
-						<div class="mi-flat-list">
-							{#each overviewExt.tunnels.forwards as fwd (`${fwd.machine}:${fwd.remotePort}:${fwd.localPort}`)}
-								<div class="mi-flat-row mi-port-row">
-									<div class="mi-row-main">
-										<div class="mi-port-meta">
-											<span class="mi-port-num ws-mono ws-tabular">:{fwd.localPort}</span>
-											{#if fwd.localPort !== fwd.remotePort}
-												<span class="mi-port-sep" aria-hidden="true">→</span>
-												<span class="mi-port-label ws-mono ws-tabular">:{fwd.remotePort}</span>
-											{:else if fwd.label}
-												<span class="mi-port-sep" aria-hidden="true">·</span>
-												<span class="mi-port-label" title={fwd.label}>{fwd.label}</span>
-											{/if}
-										</div>
-										<button
-											type="button"
-											class="mi-port-open ws-interactive"
-											aria-label={`Open preview on port ${fwd.remotePort}`}
-											onclick={() => openPort(fwd.remotePort)}
-										>
-											<span>Preview</span>
-										</button>
-									</div>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-			{/if}
-
-			{#if overviewExt?.bridge}
-				<section class="mi-section">
-					<div class="mi-sec-head">
-						<h3 class="mi-sec-title">Chrome bridge</h3>
-					</div>
-					<div class="mi-kv-row mi-kv-switch-row">
-						<span class="mi-switch-copy">
-							<span class="mi-kv-k mi-kv-k--ink">Bridge laptop Chrome</span>
-							<span class="mi-kv-hint">
-								{overviewExt.bridge.active ? 'Connected to laptop browser' : 'Share laptop logins with agents'}
-							</span>
-						</span>
-						<button
-							type="button"
-							role="switch"
-							class="mi-switch-btn ws-interactive"
-							aria-checked={overviewExt.bridge.active}
-							aria-label="Bridge laptop Chrome"
-							disabled={busyHostBridge}
-							onclick={() => void toggleHostBridge()}
-						>
-							<span
-								class="mi-switch"
-								class:is-on={overviewExt.bridge.active}
-								aria-hidden="true"
-							>
-								<span class="mi-switch-thumb"></span>
-							</span>
-						</button>
-					</div>
-				</section>
-			{/if}
-
-			<div class="mi-ssh-section">
-				<div class="mi-kv-row mi-kv-row--ssh">
-					<span class="mi-kv-k">SSH</span>
-					<div class="mi-ssh-val">
-						<code class="mi-ssh-cmd ws-mono" title={`repose ssh ${machine.slug}`}>
-							repose ssh {machine.slug}
-						</code>
-						<button
-							type="button"
-							class="mi-icon-btn mi-ssh-copy ws-interactive"
-							aria-label="Copy SSH command"
-							title="Copy SSH command"
-							onclick={() => copySshCommand(machine.slug)}
-						>
-							<Icons name="copy" size={14} />
-						</button>
 					</div>
 				</div>
-			</div>
+			</section>
 
-			<div class="mi-prefs-section">
+			<MachinePortsSection
+				{listeningPorts}
+				tunnels={overviewExt?.tunnels}
+				{isAwake}
+				{selfPort}
+				busyAutoForward={busyHostAutoForward}
+				{busyRemoveReversePort}
+				onOpenPort={openPort}
+				onToggleAutoForward={overviewExt?.setAutoForward ? toggleHostAutoForward : undefined}
+				onRemoveReverse={overviewExt?.removeReverse ? handleRemoveReverse : undefined}
+			/>
+
+			{#if overviewExt?.bridge && slug}
+				<MachineChromeBridgeSection
+					{slug}
+					bridge={overviewExt.bridge}
+					onStart={overviewExt.startBridge}
+					onStop={overviewExt.stopBridge}
+				/>
+			{/if}
+
+			<section class="mi-prefs-section">
 				<button
 					type="button"
 					class="mi-prefs-trigger ws-interactive"
 					aria-expanded={prefsOpen}
 					onclick={() => (prefsOpen = !prefsOpen)}
 				>
-					<span>Preferences &amp; details</span>
 					<span class="mi-prefs-chev" class:is-open={prefsOpen} aria-hidden="true">
-						<Icons name="chevron-down" size={13} />
+						<Icons name="chevron-right" size={13} />
 					</span>
+					<span>Preferences &amp; details</span>
 				</button>
 
 				{#if prefsOpen}
@@ -1494,9 +1411,82 @@
 								<span class="mi-kv-v mi-kv-muted ws-mono">None</span>
 							</div>
 						{/if}
+
+						{#if overviewExt?.addReverse}
+							<div class="mi-lend-row">
+								<button
+									type="button"
+									class="mi-lend-trigger ws-interactive"
+									aria-expanded={lendFormOpen}
+									onclick={() => {
+										lendFormOpen = !lendFormOpen;
+										lendError = null;
+									}}
+								>
+									<span class="mi-prefs-chev" class:is-open={lendFormOpen} aria-hidden="true">
+										<Icons name="chevron-right" size={12} />
+									</span>
+									<span>Lend laptop port</span>
+								</button>
+
+								{#if lendFormOpen}
+									<form
+										class="mi-lend-form"
+										onsubmit={(e) => {
+											e.preventDefault();
+											void submitLendPort();
+										}}
+									>
+										<div class="mi-lend-inputs">
+											<input
+												type="text"
+												inputmode="numeric"
+												class="mi-input mi-lend-input ws-mono"
+												bind:value={lendLocalPort}
+												disabled={busyLendPort}
+												placeholder="Laptop port (e.g. 5037)"
+												aria-label="Laptop port"
+											/>
+											<input
+												type="text"
+												inputmode="numeric"
+												class="mi-input mi-lend-input ws-mono"
+												bind:value={lendRemotePort}
+												disabled={busyLendPort}
+												placeholder="Machine port (same)"
+												aria-label="Machine port"
+											/>
+										</div>
+										{#if lendError}
+											<span class="mi-field-err">{lendError}</span>
+										{/if}
+										<div class="mi-lend-actions">
+											<button
+												type="button"
+												class="mi-ghost-btn ws-interactive"
+												disabled={busyLendPort}
+												onclick={() => {
+													lendFormOpen = false;
+													lendError = null;
+												}}
+											>
+												Cancel
+											</button>
+											<button
+												type="submit"
+												class="mi-primary-btn ws-interactive"
+												disabled={busyLendPort || !lendLocalPort.trim()}
+											>
+												{busyLendPort ? 'Lending…' : 'Lend'}
+											</button>
+										</div>
+									</form>
+								{/if}
+							</div>
+						{/if}
 					</div>
 				{/if}
-			</div>
+			</section>
 		{/snippet}
 
 		{#snippet accessContent()}
@@ -1805,7 +1795,7 @@
 				refreshKey={mcpRefreshKey}
 			/>
 
-			<div class="mi-access-footer">
+			<footer class="mi-access-footer">
 				<a
 					class="mi-footer-link ws-interactive"
 					href={resolve('/connectors')}
@@ -1815,7 +1805,7 @@
 					<span>Standing grants in Account &amp; Billing</span>
 					<span aria-hidden="true">↗</span>
 				</a>
-			</div>
+			</footer>
 		{/snippet}
 
 		{#snippet automationsContent()}
@@ -2671,9 +2661,15 @@
 	.mi-pane {
 		display: flex;
 		flex-direction: column;
-		gap: 22px;
-		padding: 16px 16px 28px;
+		gap: 0;
+		padding: 12px 16px 24px;
 		min-width: 0;
+	}
+	.mi-pane > :global(section + section),
+	.mi-pane > :global(section + footer) {
+		margin-top: 16px;
+		padding-top: 16px;
+		border-top: 1px solid var(--ws-hairline);
 	}
 
 	/* Section rhythm — sentence case, zero ALL-CAPS */
@@ -2757,38 +2753,26 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
-		padding: 6px 0 2px;
+		padding: 8px 0 0;
 		min-width: 0;
-	}
-
-	.mi-ssh-section {
-		margin-top: -10px;
-		padding-top: 6px;
-		border-top: 1px solid var(--ws-hairline);
-		min-width: 0;
-	}
-
-	.mi-ssh-section .mi-kv-row--ssh {
-		padding: 8px 0;
-		border-bottom: 0;
 	}
 
 	.mi-prefs-section {
 		display: flex;
 		flex-direction: column;
-		margin-top: -12px;
-		border-top: 1px solid var(--ws-hairline);
+		gap: 8px;
 		min-width: 0;
 	}
 
 	.mi-prefs-trigger {
-		display: flex;
+		position: relative;
+		display: inline-flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		width: 100%;
-		padding: 10px 0;
+		align-self: flex-start;
+		gap: 6px;
+		padding: 2px 0;
 		border: 0;
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
@@ -2803,38 +2787,89 @@
 		align-items: center;
 		justify-content: center;
 		color: var(--ws-ink-3);
-		transition: transform 150ms var(--ws-ease-out, ease-out);
+		transition: transform var(--ws-dur-hover, 120ms) var(--ws-ease);
 	}
 	.mi-prefs-chev.is-open {
-		transform: rotate(180deg);
+		transform: rotate(90deg);
 	}
 
 	.mi-prefs-body {
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-		padding-top: 2px;
-		border-top: 1px solid var(--ws-hairline);
 	}
-	.mi-prefs-body .mi-kv-row:first-child {
-		padding-top: 10px;
+	.mi-prefs-body > :first-child {
+		padding-top: 2px;
+	}
+
+	.mi-lend-row {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px 0 0;
+		border-top: 1px solid var(--ws-hairline);
+		min-width: 0;
+	}
+
+	.mi-lend-trigger {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		align-self: flex-start;
+		gap: 5px;
+		padding: 2px 0;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.mi-lend-form {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		min-width: 0;
+	}
+
+	.mi-lend-inputs {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.mi-lend-input {
+		height: 30px;
+		font-size: var(--ws-text-sm);
+	}
+
+	.mi-lend-actions {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 6px;
 	}
 
 	.mi-kv-row {
 		display: grid;
-		grid-template-columns: 78px minmax(0, 1fr);
+		grid-template-columns: 84px minmax(0, 1fr);
 		align-items: center;
 		gap: 10px;
-		padding: 11px 0;
+		padding: 10px 0;
 		border-bottom: 1px solid var(--ws-hairline);
 		min-width: 0;
 	}
 	.mi-kv-list .mi-kv-row {
-		padding: 7px 0;
+		padding: 6px 0;
 		border-bottom: 0;
 	}
 	.mi-kv-row:last-child {
 		border-bottom: 0;
+		padding-bottom: 0;
 	}
 	.mi-kv-row--meter {
 		align-items: start;
@@ -2923,96 +2958,19 @@
 	}
 
 	.mi-ssh-copy {
-		width: var(--ws-btn-sm-h, 28px);
-		height: var(--ws-btn-sm-h, 28px);
-		margin: -4px 0;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink-2);
-	}
-
-	.mi-ports-section {
-		margin-top: -10px;
-		padding-top: 12px;
-		gap: 4px;
-		border-top: 1px solid var(--ws-hairline);
-	}
-
-	.mi-port-row {
-		padding: 8px 0;
-		border-bottom: 1px solid var(--ws-hairline);
-	}
-	.mi-ports-section .mi-port-row:last-child {
-		border-bottom: 0;
-	}
-
-	.mi-port-kind {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0 2px;
-		background: transparent;
-		border: 0;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		letter-spacing: 0.03em;
-		color: var(--ws-ink-3);
-		flex: none;
-		user-select: none;
-	}
-
-	.mi-port-meta {
-		display: flex;
-		align-items: baseline;
-		gap: 6px;
-		min-width: 0;
-		flex: 1 1 auto;
-		overflow: hidden;
-	}
-
-	.mi-port-num {
-		font-size: var(--ws-text-md);
-		font-weight: 600;
-		color: var(--ws-ink);
-		flex: none;
-		white-space: nowrap;
-	}
-
-	.mi-port-sep {
-		color: var(--ws-ink-3);
-		font-size: var(--ws-text-sm);
-		flex: none;
-	}
-
-	.mi-port-label {
-		font-size: var(--ws-text-md);
-		font-weight: 400;
-		color: var(--ws-ink-2);
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.mi-port-open {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 4px;
-		flex: none;
+		width: var(--ws-btn-sm-h, 28px);
 		height: var(--ws-btn-sm-h, 28px);
-		padding: 0 10px;
-		border: 1px solid var(--ws-border-strong);
+		margin: -4px -6px -4px 0;
+		border: 1px solid transparent;
 		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		white-space: nowrap;
+		background: transparent;
+		color: var(--ws-ink-3);
 		cursor: pointer;
+		flex: none;
 	}
 
 	.mi-meter-col {
@@ -3403,8 +3361,7 @@
 	}
 
 	.mi-access-footer {
-		padding-top: 10px;
-		border-top: 1px solid var(--ws-border-soft);
+		min-width: 0;
 	}
 
 	.mi-footer-link {
@@ -3838,13 +3795,12 @@
 	}
 
 	@media (hover: hover) and (pointer: fine) {
-		.mi-icon-btn:hover {
+		.mi-icon-btn:hover,
+		.mi-ssh-copy:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
 		}
 		.mi-power-inline .mi-icon-btn:hover,
-		.mi-ssh-copy:hover,
-		.mi-port-open:hover,
 		.mi-tonal-btn:hover:not(:disabled),
 		.mi-subtle-btn:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
@@ -3853,7 +3809,8 @@
 		}
 		.mi-tab:hover,
 		.mi-dur-btn:hover:not(:disabled),
-		.mi-prefs-trigger:hover {
+		.mi-prefs-trigger:hover,
+		.mi-lend-trigger:hover {
 			color: var(--ws-ink);
 		}
 		.mi-subview-back:hover {
@@ -3943,12 +3900,15 @@
 			display: none;
 		}
 
-		.mi-prefs-trigger {
-			min-height: 44px;
+		.mi-prefs-trigger::after,
+		.mi-lend-trigger::after {
+			content: '';
+			position: absolute;
+			inset: -10px -8px;
 		}
 
 		.mi-pane {
-			gap: 16px;
+			gap: 0;
 			padding: 12px 16px max(20px, env(safe-area-inset-bottom, 0px));
 		}
 
@@ -3958,24 +3918,6 @@
 
 		.mi-flat-row {
 			padding: 9px 0;
-		}
-
-		.mi-port-row {
-			padding: 8px 0;
-		}
-
-		.mi-ports-section {
-			margin-top: -6px;
-			gap: 2px;
-		}
-
-		.mi-ssh-section,
-		.mi-prefs-section {
-			margin-top: -6px;
-		}
-
-		.mi-access-footer {
-			padding-top: 8px;
 		}
 
 		.mi-primary-btn,
@@ -4003,22 +3945,10 @@
 			padding: 0 12px;
 			font-size: var(--ws-text-sm);
 		}
-		.mi-port-open {
-			box-sizing: border-box;
-			min-height: 30px;
-			height: 30px;
-			padding: 0 10px;
-			font-size: var(--ws-text-sm);
-		}
 		.mi-tonal-btn::after {
 			content: '';
 			position: absolute;
 			inset: -5px 0;
-		}
-		.mi-port-open::after {
-			content: '';
-			position: absolute;
-			inset: -7px 0;
 		}
 
 		.mi-power-inline .mi-icon-btn {
@@ -4066,21 +3996,14 @@
 		}
 
 		.mi-ssh-copy {
-			position: relative;
-			width: 36px;
-			height: 36px;
-			min-width: 36px;
-			min-height: 36px;
-			margin: 0;
-			border: 1px solid var(--ws-border-strong);
-			border-radius: var(--ws-radius-btn-md, 7px);
-			background: var(--ws-elevated-bg);
-			color: var(--ws-ink-2);
+			width: 32px;
+			height: 32px;
+			margin: -4px -6px -4px 0;
 		}
 		.mi-ssh-copy::after {
 			content: '';
 			position: absolute;
-			inset: -4px;
+			inset: -6px;
 		}
 
 		.mi-auto-controls {

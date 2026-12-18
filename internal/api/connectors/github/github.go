@@ -113,6 +113,20 @@ func (a *App) InstallURL(state string) string {
 	return u
 }
 
+// AuthorizeURL starts the GitHub App's user OAuth flow when the App is already
+// installed on GitHub and Configure returned without an OAuth code
+// (setup_action=update). Returns "" when ClientID is unset.
+func (a *App) AuthorizeURL(state string) string {
+	if a.ClientID == "" {
+		return ""
+	}
+	q := url.Values{"client_id": {a.ClientID}}
+	if state != "" {
+		q.Set("state", state)
+	}
+	return a.web() + "/login/oauth/authorize?" + q.Encode()
+}
+
 // Error is GitHub's refusal. RateLimited marks a 403 or 429 that is
 // GitHub's rate limit (x-ratelimit-remaining 0 or retry-after), which
 // passes.
@@ -447,6 +461,39 @@ func (a *App) User(ctx context.Context, access string) (string, error) {
 		return "", err
 	}
 	return me.Login, nil
+}
+
+// Profile is the GitHub account a user token acts as, with the public
+// figures the cardless cloud trial's eligibility reads (DECISIONS I-2361).
+type Profile struct {
+	ID          int64
+	Login       string
+	Type        string // "User", "Organization", "Bot"
+	CreatedAt   time.Time
+	PublicRepos int
+	PublicGists int
+}
+
+// Personal reports a person's account with an id: an organisation or a bot
+// never counts as one.
+func (p *Profile) Personal() bool {
+	return p != nil && p.ID > 0 && strings.EqualFold(p.Type, "User")
+}
+
+// Profile reads the account a user token acts as (GET /user).
+func (a *App) Profile(ctx context.Context, access string) (*Profile, error) {
+	var me struct {
+		ID          int64     `json:"id"`
+		Login       string    `json:"login"`
+		Type        string    `json:"type"`
+		CreatedAt   time.Time `json:"created_at"`
+		PublicRepos int       `json:"public_repos"`
+		PublicGists int       `json:"public_gists"`
+	}
+	if _, err := a.do(ctx, "user", http.MethodGet, a.api()+"/user", "Bearer "+access, nil, &me); err != nil {
+		return nil, err
+	}
+	return &Profile{ID: me.ID, Login: me.Login, Type: me.Type, CreatedAt: me.CreatedAt.UTC(), PublicRepos: me.PublicRepos, PublicGists: me.PublicGists}, nil
 }
 
 // UserRepos lists the installation's repositories the user reaches, with

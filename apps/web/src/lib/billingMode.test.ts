@@ -76,6 +76,7 @@ describe('billing mode, footer and plan line', () => {
 		});
 		const views = [billing(), waitlist, full, held].map((b) => view(facts(me('none'), b)));
 		expect(views.map((v) => v.mode)).toEqual(['none', 'waitlist', 'full', 'held']);
+		expect(views[0].foot?.name).toBeUndefined();
 		for (const v of views) {
 			expect(v.foot, v.mode).toMatchObject({ link: true });
 			expect(v.foot?.tone, v.mode).toBeUndefined();

@@ -349,16 +349,20 @@
 		{#if !onBilling && billingStore.mode !== 'off'}
 			<section
 				class="foot-plan"
-				class:foot-plan--inline={billingStore.mode === 'exempt'}
+				class:foot-plan--inline={billingStore.mode === 'exempt' || (!!foot && !foot.name)}
 				aria-label="Plan"
 				data-testid="plan-strip"
 				data-mode={billingStore.mode}
 			>
-				{#if billingStore.mode === 'exempt'}
+				{#if billingStore.mode === 'exempt' || (foot && !foot.name)}
 					<span class="foot-label">{foot?.label ?? 'Memory running'}</span>
-					<span class="foot-figure hk-num">
-						{#if foot}{foot.state}{:else}<span class="hk-skel skel-fig"></span>{/if}
-					</span>
+					{#if foot?.link}
+						<a class="foot-link" href={resolve('/billing')}>{foot.state}</a>
+					{:else}
+						<span class="foot-figure hk-num">
+							{#if foot}{foot.state}{:else}<span class="hk-skel skel-fig"></span>{/if}
+						</span>
+					{/if}
 				{:else}
 					<div class="foot-plan-row">
 						<span class="foot-label">
@@ -822,11 +826,14 @@
 		.foot-state--quiet {
 			color: var(--hk-text-3);
 		}
-		.foot-state a {
+		.foot-state a,
+		.foot-link {
+			font-size: 0.75rem;
 			color: var(--hk-accent);
 			text-decoration: none;
 		}
-		.foot-state a:hover {
+		.foot-state a:hover,
+		.foot-link:hover {
 			text-decoration: underline;
 		}
 		.foot-plan .hk-skel {

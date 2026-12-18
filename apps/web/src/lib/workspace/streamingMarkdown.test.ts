@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { renderMarkdown } from './markdown';
-import { splitStableMarkdownBlocks } from './streamingMarkdown';
+import { splitAssistantMarkdownBlocks, splitStableMarkdownBlocks } from './streamingMarkdown';
 import { isThreadDetailEquivalent } from './threadCache';
 import type { ThreadDetail } from './types';
 
@@ -72,6 +72,89 @@ describe('splitStableMarkdownBlocks', () => {
 		expect(parsedChars).toBeLessThan(naiveTotalChars * 0.15);
 		expect(cache.size).toBeLessThanOrEqual(35);
 		expect(parseCalls).toBeGreaterThan(0);
+	});
+});
+
+describe('splitAssistantMarkdownBlocks', () => {
+	it('keeps loose ordered lists in one block so numbering does not reset', () => {
+		const md = ['Intro.', '', '1. First', '', '1. Second', '', '1. Third', '', 'Outro.'].join('\n');
+		const blocks = splitAssistantMarkdownBlocks(md);
+		expect(blocks).toEqual(['Intro.', '1. First\n\n1. Second\n\n1. Third', 'Outro.']);
+
+		const html = blocks.map((b) => renderMarkdown(b)).join('');
+		expect(html.match(/<ol>/g)).toHaveLength(1);
+		expect(html.match(/<li>/g)).toHaveLength(3);
+	});
+
+	it('keeps 4-space indented list continuations inside the same list block', () => {
+		const md = [
+			'- First item',
+			'',
+			'    Continuation paragraph inside item 1.',
+			'',
+			'- Second item',
+			'',
+			'Closing paragraph.'
+		].join('\n');
+		const blocks = splitAssistantMarkdownBlocks(md);
+		expect(blocks).toEqual([
+			'- First item\n\n    Continuation paragraph inside item 1.\n\n- Second item',
+			'Closing paragraph.'
+		]);
+
+		const html = renderMarkdown(blocks[0]);
+		expect(html.match(/<ul>/g)).toHaveLength(1);
+		expect(html).toContain('Continuation paragraph inside item 1.');
+	});
+
+	it('returns source unsplit when link-reference definitions are present', () => {
+		const md = ['Read [Repose docs][r] first.', '', 'Second paragraph.', '', '[r]: https://repose.run'].join(
+			'\n'
+		);
+		const blocks = splitAssistantMarkdownBlocks(md);
+		expect(blocks).toEqual([md]);
+		expect(renderMarkdown(blocks[0])).toContain('href="https://repose.run"');
+	});
+
+	it('ignores inline code `<details>` and fenced code <details> so prose still splits cleanly', () => {
+		const md = [
+			'Use `<details>` to collapse long logs.',
+			'',
+			'```html',
+			'<details><summary>Code sample</summary>',
+			'```',
+			'',
+			'Second paragraph.',
+			'',
+			'Third paragraph.'
+		].join('\n');
+		const blocks = splitAssistantMarkdownBlocks(md);
+		expect(blocks).toEqual([
+			'Use `<details>` to collapse long logs.',
+			'```html\n<details><summary>Code sample</summary>\n```',
+			'Second paragraph.',
+			'Third paragraph.'
+		]);
+	});
+
+	it('merges multi-paragraph uppercase <DETAILS> disclosures case-insensitively', () => {
+		const md = [
+			'<DETAILS><SUMMARY>More</SUMMARY>',
+			'',
+			'Hidden paragraph 1.',
+			'',
+			'Hidden paragraph 2.',
+			'',
+			'</DETAILS>',
+			'',
+			'After disclosure.'
+		].join('\n');
+		const blocks = splitAssistantMarkdownBlocks(md);
+		expect(blocks).toHaveLength(2);
+		expect(blocks[0]).toContain('Hidden paragraph 1.');
+		expect(blocks[0]).toContain('Hidden paragraph 2.');
+		expect(blocks[0]).toContain('</DETAILS>');
+		expect(blocks[1]).toBe('After disclosure.');
 	});
 });
 

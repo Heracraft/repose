@@ -35,7 +35,7 @@ Seven days free on Solo, Plus and Pro, once per email and card. The card is firs
 
 ## Cardless Solo trial
 
-Eligible GitHub accounts get seven days free on Solo with no card, once per GitHub account ID.
+Eligible GitHub accounts get seven days free on Solo with no card, once per GitHub account ID. Accounts that signed up with email or Google can connect GitHub from **Billing** or **Connectors** to verify eligibility.
 
 - **Eligibility**: a GitHub user account at least 90 days old with at least one public repository or public gist, and no prior subscription, trial pass or cardless trial.
 - **When it starts**: the seven-day clock starts when you launch your first cloud machine, or when you start the trial under **Billing**.

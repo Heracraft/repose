@@ -5,7 +5,7 @@ section: Using repose
 order: 12.2
 ---
 
-Open **Workspace** (`/workspace`) to run agents across every project in your account from a browser.
+Open **Workspace** (`/workspace`) to run agents across every project in your account from a browser. When you have no machines yet, Workspace shows the **Bring your existing setup** CLI commands instead of an inactive prompt box; click the **Workspace** logo in the left rail to return to **Projects**.
 
 ## Threads and machines
 

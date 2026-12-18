@@ -482,10 +482,13 @@ type UsageRow struct {
 
 type userRec struct {
 	User
-	TZ          string
-	CreatedAt   time.Time
-	NotifyEmail bool
-	NtfyURL     string
+	// workspaceState is the account's synced Workspace UI state
+	// (I-2349, workspace_state.go); nil before the first save.
+	workspaceState *fakeWorkspaceState
+	TZ             string
+	CreatedAt      time.Time
+	NotifyEmail    bool
+	NtfyURL        string
 	// NotifyHoldSeconds is the presence hold (I-1282), notify.DefaultHold
 	// for a new account.
 	NotifyHoldSeconds int

@@ -1077,7 +1077,8 @@ describe('hosted vs local transport routing', () => {
 				});
 			});
 
-			const { thread } = await api.getThread('kanali', 'th-1');
+			const { thread: rawThread } = await api.getThread('kanali', 'th-1');
+			const thread = await api.hydrateHostedThreadDetail('kanali', rawThread);
 			const atts = thread.turns[0].attachments ?? [];
 			expect(atts[0].preview_url).toBe('/api/v1/machines/kanali/attachments/att-svg');
 			expect(atts[1].preview_url).toBe('data:image/png;base64,AAAA');

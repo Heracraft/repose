@@ -9,6 +9,7 @@
 		buildReposeCpCommand,
 		extractMarkdownHeadings,
 		fileBaseName,
+		fsBlobCache,
 		isCsvOrTsvName,
 		isJsonOrJsonlName
 	} from '$lib/workspace/fs';
@@ -444,18 +445,11 @@
 		return () => controller.abort();
 	});
 
-	// Quiet background revalidation on git.updated SSE events when viewing a git-tracked file or dir.
-	let lastGitNonce = 0;
-	$effect(() => {
-		const nonce = workspaceStore.fsGitRefreshNonce;
-		if (nonce === 0 || nonce === lastGitNonce) return;
-		lastGitNonce = nonce;
-
+	function revalidateActiveFileInBackground(): void {
 		const snap = untrack(() => {
 			if (!data || !activeTab || !machine || isResting || isStopped || isRemoteUnavailable) {
 				return null;
 			}
-			if (!data.git_worktree) return null;
 			return {
 				machine,
 				tabId: activeTab.id,
@@ -484,6 +478,55 @@
 			.catch(() => {
 				// Ignore transient background refresh failures.
 			});
+	}
+
+	function triggerManualRefresh(): void {
+		if (machine) {
+			if (data?.path) {
+				fsBlobCache.markKeyStale(`${machine}:raw:${data.path}`);
+				fsBlobCache.markKeyStale(`${machine}:svg:${data.path}`);
+			}
+			if (data?.siblings) {
+				for (const sib of data.siblings) {
+					fsBlobCache.markKeyStale(`${machine}:raw:${sib.path}`);
+				}
+			}
+		}
+		refreshTick += 1;
+	}
+
+	// Quiet background revalidation on git.updated, turn completion, or thread refresh
+	// for ALL open files/folders (including /tmp/*.png, ~/.gemini/..., and gitignored files).
+	let lastGitNonce = 0;
+	$effect(() => {
+		const nonce = workspaceStore.fsGitRefreshNonce;
+		if (nonce === 0 || nonce === lastGitNonce) return;
+		lastGitNonce = nonce;
+		revalidateActiveFileInBackground();
+	});
+
+	// Quietly revalidate when the window regains focus or becomes visible (throttled to 2s).
+	$effect(() => {
+		if (typeof window === 'undefined' || typeof document === 'undefined') return;
+		let lastFocusCheck = 0;
+		const onResume = () => {
+			if (document.visibilityState === 'hidden') return;
+			const now = Date.now();
+			if (now - lastFocusCheck < 2000) return;
+			lastFocusCheck = now;
+			const m = untrack(() => machine);
+			const curPath = untrack(() => data?.path);
+			if (m && curPath) {
+				fsBlobCache.markKeyStale(`${m}:raw:${curPath}`);
+			}
+			revalidateActiveFileInBackground();
+		};
+		window.addEventListener('focus', onResume);
+		document.addEventListener('visibilitychange', onResume);
+		return () => {
+			window.removeEventListener('focus', onResume);
+			document.removeEventListener('visibilitychange', onResume);
+		};
 	});
 
 	function setViewMode(mode: FileViewMode): void {
@@ -781,9 +824,7 @@
 						class="fi-mob-icon ws-interactive"
 						aria-label="Refresh file"
 						title="Refresh"
-						onclick={() => {
-							refreshTick += 1;
-						}}
+						onclick={triggerManualRefresh}
 					>
 						<Icons name="refresh" size={15} />
 					</button>
@@ -1048,9 +1089,7 @@
 								class="fi-tool-icon ws-interactive"
 								title="Refresh"
 								aria-label="Refresh file"
-								onclick={() => {
-									refreshTick += 1;
-								}}
+								onclick={triggerManualRefresh}
 							>
 								<Icons name="refresh" size={13} />
 							</button>
@@ -1062,9 +1101,7 @@
 						class="fi-tool-icon ws-interactive"
 						title="Refresh"
 						aria-label="Refresh file"
-						onclick={() => {
-							refreshTick += 1;
-						}}
+						onclick={triggerManualRefresh}
 					>
 						<Icons name="refresh" size={13} />
 					</button>

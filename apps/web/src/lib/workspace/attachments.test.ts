@@ -318,7 +318,10 @@ describe('Workspace attachment wire contract and blob preview hydration', () => 
 			throw new Error(`unexpected url: ${url}`);
 		});
 
-		const { thread } = await api.getThread('kanali', 'thr-1');
+		const { thread: rawThread } = await api.getThread('kanali', 'thr-1');
+		// getThread returns immediately without blocking on attachment downloads.
+		expect(attachmentFetches).toBe(0);
+		const thread = await api.hydrateHostedThreadDetail('kanali', rawThread);
 		expect(attachmentFetches).toBe(1);
 		expect(revoked).toHaveLength(0);
 		expect(thread.turns[0].attachments?.[0].preview_url).toBe('blob:https://repose.run/dedup-1');

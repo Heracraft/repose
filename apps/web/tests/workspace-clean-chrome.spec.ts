@@ -573,8 +573,27 @@ test.describe('Workspace clean chrome & flattened MachineInspector', () => {
 		await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
 		await expect(page.locator('.ws-dot-ok')).toHaveCount(0);
 
+		// System dark mode (no data-theme attribute, like Android Chrome default):
+		// html & body must both paint obsidian #08080b so Chrome's edge-to-edge bottom chin stays dark.
+		await page.emulateMedia({ colorScheme: 'dark' });
+		await page.evaluate(() => {
+			delete document.documentElement.dataset.theme;
+			document.documentElement.classList.remove('dark', 'light');
+		});
+		const sysDarkRoots = await page.evaluate(() => ({
+			html: getComputedStyle(document.documentElement).backgroundColor,
+			body: getComputedStyle(document.body).backgroundColor
+		}));
+		expect(sysDarkRoots).toEqual({ html: 'rgb(8, 8, 11)', body: 'rgb(8, 8, 11)' });
+
 		for (const scheme of ['dark', 'light'] as const) {
 			await setTheme(page, scheme);
+			const wantBg = scheme === 'dark' ? 'rgb(8, 8, 11)' : 'rgb(247, 248, 250)';
+			const roots = await page.evaluate(() => ({
+				html: getComputedStyle(document.documentElement).backgroundColor,
+				body: getComputedStyle(document.body).backgroundColor
+			}));
+			expect(roots).toEqual({ html: wantBg, body: wantBg });
 			await maybeCapture(page, `mobile-${scheme}-inbox.png`);
 		}
 

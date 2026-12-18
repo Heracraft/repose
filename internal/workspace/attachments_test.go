@@ -631,3 +631,76 @@ func TestBuildFSRootSetIncludesAttachmentDir(t *testing.T) {
 		t.Fatalf("unexpected resolved FS path: %+v", resolved)
 	}
 }
+
+func TestAttachmentImmutableHeadersETagAndIndexWarmAfterRestart(t *testing.T) {
+	attDir := t.TempDir()
+	pngBytes := makeTestPNG(t, 12, 8)
+
+	store1 := NewAttachmentStore(attDir)
+	saved, err := store1.Save("kanali", "shot.png", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Fresh store simulates a daemon restart with an empty in-memory index.
+	store2 := NewAttachmentStore(attDir)
+	idxKey := attachmentIndexKey("kanali", saved.ID)
+
+	store2.mu.RLock()
+	_, preIndexed := store2.index[idxKey]
+	store2.mu.RUnlock()
+	if preIndexed {
+		t.Fatalf("expected cold store index to be empty before Open")
+	}
+
+	// First ServeAttachment falls back to disk and warms s.index with dimensions.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/api/v1/machines/kanali/attachments/"+saved.ID, nil)
+	if err := store2.ServeAttachment(rec1, req1, "kanali", saved.ID); err != nil {
+		t.Fatalf("ServeAttachment first GET: %v", err)
+	}
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first GET status = %d, want 200", rec1.Code)
+	}
+	wantCC := "private, max-age=31536000, immutable"
+	if got := rec1.Header().Get("Cache-Control"); got != wantCC {
+		t.Fatalf("Cache-Control = %q, want %q", got, wantCC)
+	}
+	wantETag := `"` + saved.ID + `"`
+	if got := rec1.Header().Get("ETag"); got != wantETag {
+		t.Fatalf("ETag = %q, want %q", got, wantETag)
+	}
+	if !bytes.Equal(rec1.Body.Bytes(), pngBytes) {
+		t.Fatalf("first GET body length = %d, want %d", rec1.Body.Len(), len(pngBytes))
+	}
+
+	store2.mu.RLock()
+	warmed, postIndexed := store2.index[idxKey]
+	store2.mu.RUnlock()
+	if !postIndexed {
+		t.Fatalf("expected Open disk fallback to populate s.index[%q]", idxKey)
+	}
+	if warmed.Width != 12 || warmed.Height != 8 || !warmed.IsImage || warmed.MIME != "image/png" {
+		t.Fatalf("unexpected warmed index entry: %+v", warmed)
+	}
+
+	// Conditional GET with matching ETag returns 304 Not Modified without body.
+	rec304 := httptest.NewRecorder()
+	req304 := httptest.NewRequest(http.MethodGet, "/api/v1/machines/kanali/attachments/"+saved.ID, nil)
+	req304.Header.Set("If-None-Match", wantETag)
+	if err := store2.ServeAttachment(rec304, req304, "kanali", saved.ID); err != nil {
+		t.Fatalf("ServeAttachment conditional GET: %v", err)
+	}
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET status = %d, want 304", rec304.Code)
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("conditional 304 returned non-empty body (%d bytes)", rec304.Body.Len())
+	}
+	if got := rec304.Header().Get("ETag"); got != wantETag {
+		t.Fatalf("304 ETag = %q, want %q", got, wantETag)
+	}
+	if got := rec304.Header().Get("Cache-Control"); got != wantCC {
+		t.Fatalf("304 Cache-Control = %q, want %q", got, wantCC)
+	}
+}

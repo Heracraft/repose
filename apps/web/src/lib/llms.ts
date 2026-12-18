@@ -26,7 +26,7 @@ export function llmsTxt(): string {
 	const lines = [
 		'# repose',
 		'',
-		"> A persistent NixOS machine per project where coding agents keep working after your laptop closes. These pages describe the latest release of the `repose` CLI; `repose --version` prints the one installed, and on a repose machine `~/.repose/cli-version` holds the version on the user's laptop.",
+		"> Isolated Ubuntu Linux microVMs per project for coding agents (Claude Code, Codex, Gemini CLI, OpenCode, Antigravity CLI, and Pi) with zero-trust cloud grants, snapshots, schedules, and webhooks, on repose cloud or your own Linux server or Mac mini (Apache 2.0). These pages describe the latest release of the `repose` CLI; `repose --version` prints the one installed, and on a repose machine `~/.repose/cli-version` holds the version on the user's laptop.",
 		''
 	];
 	for (const { section, docs } of docsBySection()) {

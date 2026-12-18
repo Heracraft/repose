@@ -5,6 +5,9 @@ import { parsePlanLimitHolders, pickFreezeSwapOptions, type FreezeSwapOption } f
 import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
 import { mergeRewoundPrompt } from './checkpoints';
+import type { Project } from '$lib/api/types';
+import { projectToMachine } from './hosted';
+import { NO_MACHINE_MESSAGE } from './newMachine';
 import { fileBaseName, formatFileQuote, fsBlobCache } from './fs';
 import {
 	findModelVariantGroup,
@@ -894,6 +897,19 @@ function mergeLiveTurnState(machine: string, incoming: Turn, existing: Turn | un
 	};
 }
 
+function gitFilesFingerprint(state: GitState | undefined): string {
+	if (!state) return '';
+	const parts: string[] = [
+		state.active_worktree ?? '',
+		String(state.tracked_count ?? ''),
+		String(state.untracked_count ?? '')
+	];
+	for (const f of state.files) {
+		parts.push(`${f.path}\0${f.status}\0${f.additions}\0${f.deletions}\0${f.staged ? 1 : 0}`);
+	}
+	return parts.join('\n');
+}
+
 function revokeAttachmentObjectUrls(list: readonly ComposerAttachment[] | undefined): void {
 	if (!list) return;
 	for (const att of list) {
@@ -1149,7 +1165,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#sseStatus = $state<SseStatus>('reconnecting');
 	#initialized = $state<boolean>(false);
 	#loadingThread = $state<boolean>(false);
-	#sendingMessage = $state<boolean>(false);
+	#sendingTargets = $state<Record<string, number>>({});
 	#regeneratingTitles = $state<Record<string, boolean>>({});
 	#refreshing = $state<boolean>(false);
 	#error = $state<string | null>(null);
@@ -1196,6 +1212,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	// Lifecycle / transport handles (non-reactive)
 	#draftTimestamps: Record<string, number> = {};
 	#draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+	#guestFilesNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+	#guestFilesNotifySlugs = new Set<string>();
+	#guestFilesNotifyAll = false;
 	#pagehideHandler: (() => void) | null = null;
 	#pageshowHandler: ((ev: PageTransitionEvent) => void) | null = null;
 	#visibilityHandler: (() => void) | null = null;
@@ -1251,6 +1270,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#hydratingAttachmentKeys = new Set<string>();
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive settled unhydrated attachment set
 	#settledUnhydratedAttachmentKeys = new Set<string>();
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- transient hydration retry backoff map
+	#transientAttachmentRetryAfter = new Map<string, number>();
 
 	constructor() {
 		if (isBrowser()) {
@@ -1835,7 +1856,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	get sendingMessage(): boolean {
-		return this.#sendingMessage;
+		return Boolean(this.#sendingTargets[this.#activeDraftKey()]);
+	}
+
+	#beginSending(targetKey: string): () => void {
+		this.#sendingTargets = {
+			...this.#sendingTargets,
+			[targetKey]: (this.#sendingTargets[targetKey] ?? 0) + 1
+		};
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const cur = this.#sendingTargets[targetKey] ?? 0;
+			const next = { ...this.#sendingTargets };
+			if (cur <= 1) {
+				delete next[targetKey];
+			} else {
+				next[targetKey] = cur - 1;
+			}
+			this.#sendingTargets = next;
+		};
 	}
 
 	get refreshing(): boolean {
@@ -2653,6 +2694,48 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	#migrateDraftKey(fromKey: string, toKey: string): void {
+		if (!fromKey || !toKey || fromKey === toKey) return;
+		let changed = false;
+		if (fromKey in this.#draftsByKey) {
+			const val = this.#draftsByKey[fromKey];
+			const next = { ...this.#draftsByKey };
+			delete next[fromKey];
+			if (val && !next[toKey]) {
+				next[toKey] = val;
+			}
+			this.#draftsByKey = next;
+			changed = true;
+		}
+		if (fromKey in this.#attachmentsByKey) {
+			const atts = this.#attachmentsByKey[fromKey];
+			const next = { ...this.#attachmentsByKey };
+			delete next[fromKey];
+			if (atts && atts.length > 0) {
+				const existing = next[toKey] ?? [];
+				next[toKey] = existing.length > 0 ? [...existing, ...atts] : atts;
+			}
+			this.#attachmentsByKey = next;
+			changed = true;
+		}
+		if (fromKey in this.#freshSessionArmedByKey) {
+			const armed = this.#freshSessionArmedByKey[fromKey];
+			const next = { ...this.#freshSessionArmedByKey };
+			delete next[fromKey];
+			if (armed) {
+				next[toKey] = true;
+			}
+			this.#freshSessionArmedByKey = next;
+		}
+		if (fromKey in this.#draftTimestamps) {
+			this.#draftTimestamps[toKey] = this.#draftTimestamps[fromKey];
+			delete this.#draftTimestamps[fromKey];
+		}
+		if (changed) {
+			this.#scheduleDraftPersist();
+		}
+	}
+
 	get composerDraft(): string {
 		return this.#draftsByKey[this.#activeDraftKey()] ?? '';
 	}
@@ -2697,6 +2780,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		};
 		this.#draftTimestamps[key] = Date.now();
 		this.#scheduleDraftPersist();
+		if (isUnhydratedImageAttachment(att)) {
+			this.#scheduleComposerAttachmentHydration(key);
+		}
 	}
 
 	updateComposerAttachment(localId: string, patch: Partial<ComposerAttachment>): void {
@@ -2773,10 +2859,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#mobileTab = 'chat';
 		}
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	focusComposer(): void {
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	// ---------- Lifecycle & Initialization ----------
@@ -2868,6 +2956,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#settledUnhydratedAttachmentKeys.delete(key);
 			}
 		}
+		for (const key of this.#transientAttachmentRetryAfter.keys()) {
+			if (key.startsWith(prefix)) {
+				this.#transientAttachmentRetryAfter.delete(key);
+			}
+		}
 	}
 
 	#markAttachmentHydrationSettled(key: string): void {
@@ -2876,6 +2969,146 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (oldest) this.#settledUnhydratedAttachmentKeys.delete(oldest);
 		}
 		this.#settledUnhydratedAttachmentKeys.add(key);
+		this.#transientAttachmentRetryAfter.delete(key);
+	}
+
+	#markAttachmentTransientBackoff(key: string): void {
+		if (this.#transientAttachmentRetryAfter.size >= 500) {
+			const oldest = this.#transientAttachmentRetryAfter.keys().next().value;
+			if (oldest) this.#transientAttachmentRetryAfter.delete(oldest);
+		}
+		this.#transientAttachmentRetryAfter.set(key, Date.now() + 5000);
+	}
+
+	#isAttachmentInTransientBackoff(key: string): boolean {
+		const until = this.#transientAttachmentRetryAfter.get(key);
+		if (until === undefined) return false;
+		if (Date.now() >= until) {
+			this.#transientAttachmentRetryAfter.delete(key);
+			return false;
+		}
+		return true;
+	}
+
+	#flushGuestFilesChanged(): void {
+		if (this.#guestFilesNotifyTimer !== null) {
+			clearTimeout(this.#guestFilesNotifyTimer);
+			this.#guestFilesNotifyTimer = null;
+		}
+		if (this.#guestFilesNotifyAll) {
+			this.#guestFilesNotifyAll = false;
+			this.#guestFilesNotifySlugs.clear();
+			fsBlobCache.markStale();
+		} else if (this.#guestFilesNotifySlugs.size > 0) {
+			const slugs = Array.from(this.#guestFilesNotifySlugs);
+			this.#guestFilesNotifySlugs.clear();
+			for (const slug of slugs) {
+				fsBlobCache.markStale(`${slug}:`);
+			}
+		} else {
+			return;
+		}
+		this.#fsGitRefreshNonce += 1;
+	}
+
+	#notifyGuestFilesChanged(machine?: string, opts?: { immediate?: boolean }): void {
+		const slug = machine || this.#activeMachineSlug;
+		if (slug) {
+			this.#guestFilesNotifySlugs.add(slug);
+		} else {
+			this.#guestFilesNotifyAll = true;
+		}
+		if (opts?.immediate) {
+			this.#flushGuestFilesChanged();
+			return;
+		}
+		if (this.#guestFilesNotifyTimer !== null) {
+			clearTimeout(this.#guestFilesNotifyTimer);
+		}
+		this.#guestFilesNotifyTimer = setTimeout(() => {
+			this.#guestFilesNotifyTimer = null;
+			this.#flushGuestFilesChanged();
+		}, 400);
+	}
+
+	#scheduleComposerAttachmentHydration(draftKey?: string): void {
+		if (!api.needsAttachmentHydration()) return;
+		const key = draftKey ?? this.#activeDraftKey();
+		const list = this.#attachmentsByKey[key];
+		if (!list || list.length === 0) return;
+		const sepIdx = key.indexOf('::');
+		const machine = sepIdx > 0 ? key.slice(0, sepIdx) : this.#activeMachineSlug;
+		if (!machine) return;
+		const targetMachine = this.#machines.find((m) => m.slug === machine);
+		if (
+			targetMachine &&
+			(targetMachine.state === 'stopped' ||
+				targetMachine.state === 'destroyed' ||
+				Boolean(targetMachine.resting))
+		) {
+			return;
+		}
+
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral dedupe map
+		const pending = new Map<string, { identity: string; att: ComposerAttachment }>();
+		for (const att of list) {
+			if (att.upload_state !== 'ready') continue;
+			if (!isUnhydratedImageAttachment(att)) continue;
+			if (api.isHostedAttachmentPermanentlyFailed(machine, att)) continue;
+			const hKey = attachmentHydrationKey(machine, `composer:${key}`, att);
+			if (
+				this.#hydratingAttachmentKeys.has(hKey) ||
+				this.#settledUnhydratedAttachmentKeys.has(hKey) ||
+				this.#isAttachmentInTransientBackoff(hKey) ||
+				pending.has(hKey)
+			) {
+				continue;
+			}
+			pending.set(hKey, { identity: attachmentHydrationIdentity(att), att });
+		}
+		if (pending.size === 0) return;
+
+		for (const [hKey, { identity, att }] of pending) {
+			this.#hydratingAttachmentKeys.add(hKey);
+			void api
+				.hydrateHostedAttachment(machine, att)
+				.then((hydrated) => {
+					this.#hydratingAttachmentKeys.delete(hKey);
+					if (api.isLiveHostedPreviewUrl(hydrated.preview_url)) {
+						this.#settledUnhydratedAttachmentKeys.delete(hKey);
+						this.#transientAttachmentRetryAfter.delete(hKey);
+						const previewUrl = hydrated.preview_url!;
+						const curList = this.#attachmentsByKey[key];
+						if (!curList || curList.length === 0) return;
+						let changed = false;
+						const nextList = curList.map((item) => {
+							if (
+								attachmentHydrationIdentity(item) === identity &&
+								item.preview_url !== previewUrl
+							) {
+								changed = true;
+								return { ...item, preview_url: previewUrl };
+							}
+							return item;
+						});
+						if (changed) {
+							this.#attachmentsByKey = { ...this.#attachmentsByKey, [key]: nextList };
+						}
+					} else if (api.isHostedAttachmentPermanentlyFailed(machine, att)) {
+						this.#markAttachmentHydrationSettled(hKey);
+					} else {
+						this.#markAttachmentTransientBackoff(hKey);
+					}
+				})
+				.catch(() => {
+					this.#hydratingAttachmentKeys.delete(hKey);
+					if (api.isHostedAttachmentPermanentlyFailed(machine, att)) {
+						this.#markAttachmentHydrationSettled(hKey);
+					} else {
+						this.#markAttachmentTransientBackoff(hKey);
+					}
+				});
+		}
 	}
 
 	#scheduleThreadAttachmentHydration(detail: ThreadDetail): void {
@@ -2904,6 +3137,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (
 					this.#hydratingAttachmentKeys.has(key) ||
 					this.#settledUnhydratedAttachmentKeys.has(key) ||
+					this.#isAttachmentInTransientBackoff(key) ||
 					pending.has(key)
 				) {
 					continue;
@@ -2911,11 +3145,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				pending.set(key, { identity: attachmentHydrationIdentity(att), att });
 			}
 		};
-		for (const turn of detail.turns) {
-			collect(turn.attachments);
+		// Collect newest-first (pending queue first, then most recent turns down to oldest)
+		// so visible images at the bottom of the canvas hydrate before older history.
+		for (let i = detail.queue.length - 1; i >= 0; i--) {
+			collect(detail.queue[i].attachments);
 		}
-		for (const item of detail.queue) {
-			collect(item.attachments);
+		for (let i = detail.turns.length - 1; i >= 0; i--) {
+			collect(detail.turns[i].attachments);
 		}
 		if (pending.size === 0) return;
 
@@ -2926,10 +3162,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		this.#hydratingAttachments = nextHydrating;
 
-		for (const [key, { identity, att }] of pending) {
-			void api
-				.hydrateHostedAttachment(machine, att)
-				.then((hydrated) => {
+		const entries = Array.from(pending.entries());
+		const THREAD_ATTACHMENT_HYDRATE_CONCURRENCY = 4;
+		let cursor = 0;
+		const workerCount = Math.min(THREAD_ATTACHMENT_HYDRATE_CONCURRENCY, entries.length);
+
+		const runWorker = async () => {
+			while (cursor < entries.length) {
+				const [key, { identity, att }] = entries[cursor++];
+				try {
+					const hydrated = await api.hydrateHostedAttachment(machine, att);
 					this.#hydratingAttachmentKeys.delete(key);
 					if (this.#hydratingAttachments[key]) {
 						const rest = { ...this.#hydratingAttachments };
@@ -2938,6 +3180,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					}
 					if (api.isLiveHostedPreviewUrl(hydrated.preview_url)) {
 						this.#settledUnhydratedAttachmentKeys.delete(key);
+						this.#transientAttachmentRetryAfter.delete(key);
 						const previewUrl = hydrated.preview_url!;
 						if (
 							this.#activeThread &&
@@ -2962,19 +3205,29 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 								}
 							}
 						}
-					} else {
+					} else if (api.isHostedAttachmentPermanentlyFailed(machine, att)) {
 						this.#markAttachmentHydrationSettled(key);
+					} else {
+						this.#markAttachmentTransientBackoff(key);
 					}
-				})
-				.catch(() => {
+				} catch {
 					this.#hydratingAttachmentKeys.delete(key);
 					if (this.#hydratingAttachments[key]) {
 						const rest = { ...this.#hydratingAttachments };
 						delete rest[key];
 						this.#hydratingAttachments = rest;
 					}
-					this.#markAttachmentHydrationSettled(key);
-				});
+					if (api.isHostedAttachmentPermanentlyFailed(machine, att)) {
+						this.#markAttachmentHydrationSettled(key);
+					} else {
+						this.#markAttachmentTransientBackoff(key);
+					}
+				}
+			}
+		};
+
+		for (let w = 0; w < workerCount; w++) {
+			void runWorker();
 		}
 	}
 
@@ -3197,6 +3450,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 			}
 
+			this.#scheduleComposerAttachmentHydration();
 			void resourcesPromise;
 		} catch (err) {
 			if (!this.#noteGuestError(this.#activeMachineSlug, err)) {
@@ -3426,6 +3680,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			clearTimeout(this.#gitRefreshTimer);
 			this.#gitRefreshTimer = null;
 		}
+		if (this.#guestFilesNotifyTimer !== null) {
+			clearTimeout(this.#guestFilesNotifyTimer);
+			this.#guestFilesNotifyTimer = null;
+		}
+		this.#guestFilesNotifySlugs.clear();
+		this.#guestFilesNotifyAll = false;
 	}
 
 	// ---------- SSE & Timers ----------
@@ -3735,6 +3995,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					},
 					onReconnect: () => {
 						this.#settledUnhydratedAttachmentKeys.clear();
+						this.#transientAttachmentRetryAfter.clear();
 						api.clearHostedAttachmentFailureCache();
 						void this.#reconcileAll();
 					},
@@ -3769,6 +4030,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			},
 			onReconnect: () => {
 				this.#settledUnhydratedAttachmentKeys.clear();
+				this.#transientAttachmentRetryAfter.clear();
 				api.clearHostedAttachmentFailureCache();
 				void this.#reconcileAll();
 			},
@@ -3789,6 +4051,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				: Promise.resolve(),
 			this.#activeThreadId ? this.refreshActiveThread() : Promise.resolve()
 		]);
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	#flushPendingDeltas(): void {
@@ -3958,6 +4221,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							(!summary.machine || summary.machine === this.#activeMachineSlug)
 						) {
 							void this.refreshPorts({ fresh: true });
+							this.#notifyGuestFilesChanged(summary.machine || this.#activeMachineSlug);
 						}
 					} else if (
 						'turns' in payload ||
@@ -3983,6 +4247,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							(!detail.machine || detail.machine === this.#activeMachineSlug)
 						) {
 							void this.refreshPorts({ fresh: true });
+							this.#notifyGuestFilesChanged(detail.machine || this.#activeMachineSlug);
 						}
 					} else {
 						const summary = payload as unknown as ThreadSummary;
@@ -4015,6 +4280,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							(!summary.machine || summary.machine === this.#activeMachineSlug)
 						) {
 							void this.refreshPorts({ fresh: true });
+							this.#notifyGuestFilesChanged(summary.machine || this.#activeMachineSlug);
 						}
 					}
 				} else {
@@ -4099,7 +4365,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				this.#scheduleGitRefresh();
-				this.#fsGitRefreshNonce += 1;
 				break;
 			}
 
@@ -4988,6 +5253,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		this.#scheduleComposerAttachmentHydration();
 		this.#selectedCheckpointOrdinal = null;
 		this.#clearSettledAttachmentsForThread(machine, threadId);
 		this.#draftNewThread = false;
@@ -5079,6 +5345,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#setActiveThreadDetail(res.thread, false);
 				this.#upsertThreadSummary(extractSummary(res.thread));
 				void listPromise;
+				this.#scheduleComposerAttachmentHydration();
 				void resourcesPromise;
 			} catch (err) {
 				if (navSeq !== this.#navSeq) return;
@@ -5238,6 +5505,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#activeThread = undefined;
 			this.#activeThreadFromCache = false;
 			this.#loadingThread = false;
+			this.#scheduleComposerAttachmentHydration();
 			await this.#loadMachineResources(slug);
 			return;
 		}
@@ -5257,6 +5525,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#activeThread = undefined;
 			this.#activeThreadFromCache = false;
 			this.#draftNewThread = true;
+			this.#scheduleComposerAttachmentHydration();
 		}
 		void resPromise;
 	}
@@ -5293,6 +5562,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#error = null;
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		this.#scheduleComposerAttachmentHydration();
 		this.#selectedCheckpointOrdinal = null;
 		this.#clearSettledAttachmentsForThread(machine, threadId);
 
@@ -5457,6 +5727,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#syncThreadWorktree(undefined);
 		}
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	async #ensureHostedMachineAwake(machine: string): Promise<void> {
@@ -5473,6 +5744,18 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	async createMachine(body: CreateMachineRequest): Promise<Machine> {
 		const { machine } = await api.createMachine(body);
+		this.#upsertMachine(machine);
+		this.#syncFleetPollTimer();
+		this.#newMachineModalOpen = false;
+		this.setMachineCollapsed(machine.slug, false);
+		await this.selectMachine(machine.slug, { preserveDraft: true });
+		toast.success(`Created ${machine.name || machine.slug}`);
+		return machine;
+	}
+
+	async adoptHostedProject(project: Project): Promise<Machine> {
+		workspaceMode.registerProject(project);
+		const machine = projectToMachine(project);
 		this.#upsertMachine(machine);
 		this.#syncFleetPollTimer();
 		this.#newMachineModalOpen = false;
@@ -5503,7 +5786,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 
 		const machine = opts?.machine || this.#activeMachineSlug || this.#machines[0]?.slug;
-		if (!machine) return;
+		// Never drop a typed task: the composer shows this inline.
+		if (!machine) throw new Error(NO_MACHINE_MESSAGE);
 
 		if (this.#usesCloudMachineSemantics()) {
 			const mObj = this.#machines.find((m) => m.slug === machine);
@@ -5620,7 +5904,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#mobileTab = 'chat';
 		}
 
-		this.#sendingMessage = true;
+		const tempDraftKey = `${machine}::${tempThreadId}`;
+		const endSending = this.#beginSending(tempDraftKey);
 		try {
 			await this.#ensureHostedMachineAwake(machine);
 			const { thread } = await api.createThread(machine, {
@@ -5636,6 +5921,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			});
 			revokeAttachmentObjectUrls(prevOriginAtts);
 			revokeAttachmentObjectUrls(prevMachineAtts);
+			// Preserve any follow-up draft or attachments typed while opt-thr-N was in flight.
+			this.#migrateDraftKey(tempDraftKey, `${machine}::${thread.id}`);
 			if (targetGroupId) {
 				let org = this.readSidebarOrg();
 				org = assignThreadToGroup(org, tempThreadKey, null);
@@ -5660,6 +5947,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.commitSidebarOrg(cleaned, 'local_only');
 				}
 			}
+			this.#clearDraftKey(tempDraftKey, { flush: false });
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
 			if (this.#activeThreadId === tempThreadId) {
 				this.#draftNewThread = prevDraftNewThread;
@@ -5682,7 +5970,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				throw err;
 			}
 		} finally {
-			this.#sendingMessage = false;
+			endSending();
 		}
 	}
 
@@ -5794,7 +6082,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#upsertThreadSummary(extractSummary(optimisticThread));
 		}
 
-		this.#sendingMessage = true;
+		const endSending = this.#beginSending(targetDraftKey);
 		try {
 			await this.#ensureHostedMachineAwake(machine);
 			const res = await api.sendMessage(machine, threadId, {
@@ -5849,12 +6137,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				throw err;
 			}
 		} finally {
-			this.#sendingMessage = false;
+			endSending();
 		}
 	}
 
 	async approvePlanAndBuild(): Promise<void> {
-		if (!this.#activeThread || this.#sendingMessage) return;
+		if (!this.#activeThread || this.sendingMessage) return;
 		const { machine, id } = this.#activeThread;
 		if (this.#activeThread.access_mode === 'plan') {
 			try {
@@ -5871,7 +6159,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void> {
-		if (!this.#activeThread || this.#sendingMessage) return;
+		if (!this.#activeThread || this.sendingMessage) return;
 		const trimmed = text.trim();
 		const cleanAtts = attachments && attachments.length > 0 ? attachments : undefined;
 		if (!trimmed && !cleanAtts) return;
@@ -5909,7 +6197,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeThread = optimisticThread;
 		this.#upsertThreadSummary(extractSummary(optimisticThread));
 
-		this.#sendingMessage = true;
+		const endSending = this.#beginSending(`${machine}::${id}`);
 		try {
 			const { thread } = await api.rerunTurn(machine, id, turnIndex, {
 				text: trimmed,
@@ -5924,7 +6212,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			throw err;
 		} finally {
-			this.#sendingMessage = false;
+			endSending();
 		}
 	}
 
@@ -5956,7 +6244,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#composerFocusNonce += 1;
 			if (res.reverted_files) {
-				this.#fsGitRefreshNonce += 1;
+				this.#notifyGuestFilesChanged(this.#activeMachineSlug, { immediate: true });
 				void this.refreshGit(this.#activeWorktreeOverride);
 			}
 			return res;
@@ -6157,6 +6445,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		toast.success('Branched thread');
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	async startSideChat(question: string): Promise<void> {
@@ -6365,8 +6654,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async runShellCommand(command: string): Promise<void> {
 		const cmd = command.trim();
 		if (!cmd) return;
-		if (this.#sendingMessage) return;
-		this.#sendingMessage = true;
+		const targetKey = this.#activeDraftKey();
+		if (this.#sendingTargets[targetKey]) return;
+		const endSending = this.#beginSending(targetKey);
+		let endCreatedSending: (() => void) | null = null;
 		try {
 			const machine = this.#activeThread?.machine ?? this.#activeMachineSlug;
 			let threadId = !this.#draftNewThread ? this.#activeThread?.id : undefined;
@@ -6380,6 +6671,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					worktree: this.#activeWorktreeOverride || this.#gitState?.active_worktree || undefined,
 					title: `! ${cmd.slice(0, 48)}`
 				});
+				const createdTargetKey = `${machine}::${created.id}`;
+				if (createdTargetKey !== targetKey) {
+					endCreatedSending = this.#beginSending(createdTargetKey);
+				}
 				this.#draftNewThread = false;
 				this.#activeThreadId = created.id;
 				this.#setActiveThreadDetail(created, false);
@@ -6390,7 +6685,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#applyMutationResult(res);
 			this.#clearDraftKey(`${machine}::${threadId}`, { flush: false });
 		} finally {
-			this.#sendingMessage = false;
+			endCreatedSending?.();
+			endSending();
 		}
 	}
 
@@ -6657,9 +6953,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#inspectorMode === 'file') {
 			this.inspectorMode = null;
 		}
-		if (this.#openFileTabs.length === 0) {
-			fsBlobCache.clear();
-		}
 	}
 
 	quoteFileLinesToComposer(displayPath: string, startLine: number, endLine?: number): void {
@@ -6676,6 +6969,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#mobileTab = 'chat';
 		}
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	closeTopOverlay(): boolean {
@@ -6727,6 +7021,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#mobileTab = 'chat';
 		}
 		this.#composerFocusNonce += 1;
+		this.#scheduleComposerAttachmentHydration();
 	}
 
 	// ---------- Approvals, Grants, Lifecycle, Triggers & Snapshots ----------
@@ -7009,10 +7304,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#connectEventStream(machine);
 			}
 			if (!usesCloud || isMachineReachable(updated)) {
-				const resPromise = this.#loadMachineResources(machine, this.#activeWorktreeOverride, {
+				void this.#loadMachineResources(machine, this.#activeWorktreeOverride, {
 					force: true
 				});
-				const machineThreads = await api
+				const listStartedAt = Date.now();
+				void api
 					.listThreads({ machine })
 					.then((res) => {
 						const authoritative =
@@ -7024,36 +7320,76 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							return this.#threads.filter((t) => t.machine === machine);
 						}
 						const others = this.#threads.filter((t) => t.machine !== machine);
-						workspaceThreadCache.replaceMachineSummaries(machine, res.threads);
-						this.#threads = sortThreads([...others, ...res.threads], this.#activeThreadId);
+						const existingOnMachine = this.#threads.filter((t) => t.machine === machine);
+						// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral dedupe map
+						const incomingById = new Map<string, ThreadSummary>();
+						for (const t of res.threads) {
+							incomingById.set(t.id, t);
+						}
+						const preserved: ThreadSummary[] = [];
+						for (const cur of existingOnMachine) {
+							const incoming = incomingById.get(cur.id);
+							const createdMs = cur.created_at ? Date.parse(cur.created_at) : NaN;
+							const updatedMs = cur.updated_at ? Date.parse(cur.updated_at) : NaN;
+							const newerThanListStart =
+								(Number.isFinite(createdMs) && createdMs >= listStartedAt) ||
+								(Number.isFinite(updatedMs) && updatedMs >= listStartedAt);
+							if (!incoming) {
+								if (
+									cur.id.startsWith('opt-thr-') ||
+									(this.#activeThreadId && cur.id === this.#activeThreadId) ||
+									newerThanListStart
+								) {
+									preserved.push(cur);
+								}
+							} else if (newerThanListStart) {
+								const incomingUpdatedMs = incoming.updated_at
+									? Date.parse(incoming.updated_at)
+									: NaN;
+								if (
+									!Number.isFinite(incomingUpdatedMs) ||
+									(Number.isFinite(updatedMs) && updatedMs > incomingUpdatedMs)
+								) {
+									incomingById.set(cur.id, cur);
+								}
+							}
+						}
+						const mergedMachineThreads = [...preserved, ...incomingById.values()];
+						workspaceThreadCache.replaceMachineSummaries(
+							machine,
+							mergedMachineThreads.filter((t) => !t.id.startsWith('opt-thr-'))
+						);
+						this.#threads = sortThreads(
+							[...others, ...mergedMachineThreads],
+							this.#activeThreadId
+						);
 						this.#markMachineQueried(machine);
-						return res.threads;
+						return mergedMachineThreads;
 					})
-					.catch(async () => {
+					.then((machineThreads) => {
+						// When manually waking a resting machine with no prompt typed yet, land in its
+						// most recent unsettled thread rather than leaving the user on an empty draft.
+						if (
+							(action === 'wake' || action === 'start') &&
+							machine === this.#activeMachineSlug &&
+							this.#draftNewThread &&
+							!this.#activeThreadId &&
+							!this.composerDraft.trim() &&
+							this.composerAttachments.length === 0
+						) {
+							const latest =
+								machineThreads.find((t) => !t.settled) ?? machineThreads[0];
+							if (latest) {
+								void this.selectThread(machine, latest.id, { skipMachineResources: true });
+							}
+						}
+					})
+					.catch(() => {
 						this.#dropQueriedMachine(machine);
-						await this.refreshThreads();
-						return this.#threads.filter((t) => t.machine === machine);
+						void this.refreshThreads();
 					});
-
-				// When manually waking a resting machine with no prompt typed yet, land in its
-				// most recent unsettled thread rather than leaving the user on an empty draft.
-				if (
-					(action === 'wake' || action === 'start') &&
-					machine === this.#activeMachineSlug &&
-					this.#draftNewThread &&
-					!this.#activeThreadId &&
-					!this.composerDraft.trim() &&
-					this.composerAttachments.length === 0
-				) {
-					const latest =
-						machineThreads.find((t) => !t.settled) ?? machineThreads[0];
-					if (latest) {
-						await this.selectThread(machine, latest.id, { skipMachineResources: true });
-					}
-				}
-				void resPromise;
 			} else {
-				await this.refreshGovernance();
+				void this.refreshGovernance();
 			}
 		}
 	}
@@ -7503,13 +7839,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (res.thread.id === this.#activeThreadId && res.thread.machine === this.#activeMachineSlug) {
 				this.#flushPendingDeltas();
 				const mergedThread = this.#mergeFetchedThreadDetail(res.thread, this.#activeThread);
-				if (!isThreadDetailEquivalent(this.#activeThread, mergedThread)) {
+				const changed = !isThreadDetailEquivalent(this.#activeThread, mergedThread);
+				if (changed) {
 					this.#setActiveThreadDetail(mergedThread, false);
 				} else {
 					this.#activeThreadFromCache = false;
 					workspaceThreadCache.setDetail(mergedThread);
 				}
 				this.#upsertThreadSummary(extractSummary(mergedThread));
+				if (changed) {
+					this.#notifyGuestFilesChanged(this.#activeMachineSlug);
+				}
 			}
 		} catch {
 			// Keep existing view until reconnect.
@@ -7556,6 +7896,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const inFlightKey = `${slug}\0${target ?? ''}`;
 		this.#gitInFlightKey = inFlightKey;
 		try {
+			const prevGitState = this.#gitState;
 			const state = await api.getGitState(slug, target);
 			if (seq !== this.#gitRefreshSeq || slug !== this.#activeMachineSlug) return;
 			this.#gitState = state;
@@ -7563,6 +7904,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#activeWorktreeOverride = worktree.trim() || undefined;
 			}
 			this.#applyGitSelection(state);
+			if (
+				prevGitState !== undefined &&
+				gitFilesFingerprint(prevGitState) !== gitFilesFingerprint(state)
+			) {
+				this.#notifyGuestFilesChanged(slug);
+			}
 			void this.refreshGitBranches(target ?? state.active_worktree);
 		} catch (err) {
 			if (seq === this.#gitRefreshSeq && slug === this.#activeMachineSlug) {

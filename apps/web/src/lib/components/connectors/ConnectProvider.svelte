@@ -31,15 +31,25 @@
 	import type { Connector, ConnectorKind } from '$lib/api/types';
 
 	const STATE_KEY = 'repose.github.install.state';
+	const PENDING_INST_KEY = 'repose.github.install.pending';
 
 	let {
 		kindId,
-		kind = $bindable()
+		kind = $bindable(),
+		onconnected,
+		cancelHref,
+		oncancel
 	}: {
 		/** The provider to connect: the route's [kind]. */
 		kindId: string;
 		/** The provider's kind once it is read, for the page's head. */
 		kind?: ConnectorKind;
+		/** Called when the connect finishes, replacing the default redirect to /connectors/[name]. */
+		onconnected?: (name: string) => Promise<void> | void;
+		/** Where Cancel navigates; defaults to /connectors. */
+		cancelHref?: string;
+		/** Called when Cancel is clicked. */
+		oncancel?: () => void;
 	} = $props();
 
 	let kinds = $state<ConnectorKind[]>([]);
@@ -146,13 +156,15 @@
 			loadError = loadErrorText(err, 'Could not load the form.');
 			return;
 		}
-		// Back from GitHub with an installation: finish it, or say it waits on an owner.
+		// Back from GitHub with an installation or OAuth code: finish it, or say it waits on an owner.
 		if (kindId === 'github') {
 			if (page.url.searchParams.get('setup_action') === 'request') {
 				ghRequested = true;
 			} else {
-				const inst = page.url.searchParams.get('installation_id');
-				if (inst) await finishGitHub(inst, page.url.searchParams.get('code'));
+				const code = page.url.searchParams.get('code');
+				const inst =
+					page.url.searchParams.get('installation_id') ?? (code ? storedPendingInst() : null);
+				if (inst) await finishGitHub(inst, code);
 			}
 		}
 	}
@@ -171,6 +183,30 @@
 		} catch {
 			// no storage
 		}
+	}
+
+	function storedPendingInst(): string | null {
+		try {
+			return sessionStorage.getItem(PENDING_INST_KEY);
+		} catch {
+			return null;
+		}
+	}
+
+	function forgetPendingInst() {
+		try {
+			sessionStorage.removeItem(PENDING_INST_KEY);
+		} catch {
+			// no storage
+		}
+	}
+
+	async function finishNavigation(connectedName: string, replaceState: boolean) {
+		if (onconnected) {
+			await onconnected(connectedName);
+			return;
+		}
+		await goto(resolve('/connectors/[name]', { name: connectedName }), { replaceState });
 	}
 
 	async function connectedAs(installationId: string): Promise<string | undefined> {
@@ -193,7 +229,8 @@
 		if (code && (!kept || sent !== kept)) {
 			const found = await connectedAs(installationId);
 			if (found) {
-				await goto(resolve('/connectors/[name]', { name: found }), { replaceState: true });
+				forgetPendingInst();
+				await finishNavigation(found, true);
 				return;
 			}
 			refusal = 'This install was not started from this page. Install the app again from here.';
@@ -203,13 +240,34 @@
 		try {
 			const c = await githubSetup({ installation_id: installationId, code: code ?? undefined });
 			forgetState();
-			await goto(resolve('/connectors/[name]', { name: c.name }), { replaceState: true });
+			forgetPendingInst();
+			await finishNavigation(c.name, true);
 		} catch (err) {
+			// GitHub returns setup_action=update with no code when the App is already
+			// installed on GitHub but not yet connected in Repose. Hop once through
+			// GitHub's OAuth authorize URL so the user signs in and returns with a code.
+			if (!code && err instanceof ApiError && err.code === 'invalid') {
+				const state = crypto.randomUUID();
+				try {
+					sessionStorage.setItem(STATE_KEY, state);
+					sessionStorage.setItem(PENDING_INST_KEY, installationId);
+					const { url } = await getGitHubInstallUrl(state, 'authorize');
+					if (url && !url.includes('/installations/new')) {
+						window.location.assign(url);
+						return;
+					}
+				} catch {
+					// Fall through to the refusal below.
+				}
+				forgetState();
+				forgetPendingInst();
+			}
 			const reused = code && err instanceof ApiError && err.code === 'invalid';
 			const found = reused ? await connectedAs(installationId) : undefined;
 			forgetState();
+			forgetPendingInst();
 			if (found) {
-				await goto(resolve('/connectors/[name]', { name: found }), { replaceState: true });
+				await finishNavigation(found, true);
 				return;
 			}
 			refusal = errorText(err, 'Could not connect GitHub.');
@@ -233,6 +291,7 @@
 		if (ghBusy) return;
 		ghBusy = true;
 		refusal = undefined;
+		forgetPendingInst();
 		const state = crypto.randomUUID();
 		try {
 			sessionStorage.setItem(STATE_KEY, state);
@@ -264,7 +323,7 @@
 				auto_read: supportsNarrow && autoRead ? true : undefined
 			});
 			token = '';
-			await goto(resolve('/connectors/[name]', { name: c.name }));
+			await finishNavigation(c.name, false);
 		} catch (err) {
 			refusal = errorText(err, 'Could not connect.');
 		} finally {
@@ -372,7 +431,13 @@
 							data-testid="github-install"
 							>{ghBusy ? 'Opening GitHub…' : 'Install on GitHub'}</button
 						>
-						<a class="hk-btn-ghost" href={resolve('/connectors')}>Cancel</a>
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- cancelHref is a validated dashboard path -->
+						<a
+							class="hk-btn-ghost"
+							href={cancelHref ?? resolve('/connectors')}
+							onclick={() => oncancel?.()}>Cancel</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</div>
 				{/if}
 			{:else}
@@ -515,7 +580,13 @@
 						<button type="submit" class="hk-btn" aria-disabled={saving ? 'true' : undefined}
 							>{saving ? 'Checking…' : 'Connect'}</button
 						>
-						<a class="hk-btn-ghost" href={resolve('/connectors')}>Cancel</a>
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- cancelHref is a validated dashboard path -->
+						<a
+							class="hk-btn-ghost"
+							href={cancelHref ?? resolve('/connectors')}
+							onclick={() => oncancel?.()}>Cancel</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</div>
 				</form>
 			{/if}

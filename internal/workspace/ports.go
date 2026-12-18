@@ -95,8 +95,11 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 	// Map tmux pane PIDs -> window name + agent for 12-hop ancestor attribution.
 	paneByPID := listTmuxPaneOwners(ctx)
 
-	byPort := make(map[int]*portCandidate)
-	excludedByPort := make(map[int]bool)
+	type candidateKey struct {
+		port int
+		pid  int
+	}
+	byKey := make(map[candidateKey]*portCandidate)
 
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
@@ -110,7 +113,7 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 		if !isLoopbackOrWildcardHost(host) {
 			continue
 		}
-		if s.isExcludedPort(port) || excludedByPort[port] {
+		if s.isExcludedPort(port) {
 			continue
 		}
 
@@ -122,24 +125,11 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 		}
 		v4, v6 := listenFamilies(host)
 
-		if existing, exists := byPort[port]; exists {
+		key := candidateKey{port: port, pid: pid}
+		if existing, exists := byKey[key]; exists {
 			existing.hasV4 = existing.hasV4 || v4
 			existing.hasV6 = existing.hasV6 || v6
 			existing.port.Host = mergeListenHost(existing.port.Host, host)
-			if existing.port.PID == 0 && pid > 0 {
-				existing.port.PID = pid
-				existing.port.Process = procName
-				existing.rootHighPort = false
-				enrichCandidatePID(existing, paneByPID)
-				if isInternalOrNoisePort(existing.port.Port, existing.port.PID, existing.port.Process, existing.cmd) ||
-					existing.isWorkspaceEnv ||
-					isWorkspaceSelfPort(existing.port.Port, existing.port.Process, existing.cmd, existing.cwd, "") {
-					delete(byPort, port)
-					excludedByPort[port] = true
-					continue
-				}
-				existing.port.Framework = detectFramework(existing.port.Process, existing.cmd)
-			}
 			continue
 		}
 
@@ -158,19 +148,17 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 			enrichCandidatePID(c, paneByPID)
 		}
 		if isInternalOrNoisePort(c.port.Port, c.port.PID, c.port.Process, c.cmd) {
-			excludedByPort[port] = true
 			continue
 		}
 		if c.isWorkspaceEnv || isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, "") {
-			excludedByPort[port] = true
 			continue
 		}
 		c.port.Framework = detectFramework(c.port.Process, c.cmd)
-		byPort[port] = c
+		byKey[key] = c
 	}
 
 	var wg sync.WaitGroup
-	for _, c := range byPort {
+	for _, c := range byKey {
 		wg.Add(1)
 		go func(cand *portCandidate) {
 			defer wg.Done()
@@ -179,8 +167,8 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 	}
 	wg.Wait()
 
-	result := make([]ListeningPort, 0, len(byPort))
-	for _, c := range byPort {
+	candidates := make([]*portCandidate, 0, len(byKey))
+	for _, c := range byKey {
 		// Unowned high ephemeral listeners (>=40000 with pid=0) are kept only when
 		// they actually answer HTTP (e.g., Docker published web containers via docker-proxy).
 		if c.rootHighPort && !c.port.HTTPOK {
@@ -189,6 +177,12 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 		if isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, c.port.Title) {
 			continue
 		}
+		candidates = append(candidates, c)
+	}
+
+	winners := selectBestPortCandidates(candidates)
+	result := make([]ListeningPort, 0, len(winners))
+	for _, c := range winners {
 		if c.port.Title == "" {
 			switch {
 			case c.port.Framework != "" && c.cwd != "":
@@ -211,6 +205,42 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 		return result[i].Port < result[j].Port
 	})
 	return normalizePorts(result)
+}
+
+// selectBestPortCandidates deduplicates same-port listeners across IPv4/IPv6
+// when distinct processes bind the same port, preferring listeners that answer
+// HTTP, then IPv4 over IPv6-only, then owned PIDs over unowned (pid=0).
+func selectBestPortCandidates(candidates []*portCandidate) []*portCandidate {
+	bestByPort := make(map[int]*portCandidate, len(candidates))
+	for _, c := range candidates {
+		prev, exists := bestByPort[c.port.Port]
+		if !exists || isBetterPortCandidate(c, prev) {
+			bestByPort[c.port.Port] = c
+		}
+	}
+	out := make([]*portCandidate, 0, len(bestByPort))
+	for _, c := range bestByPort {
+		out = append(out, c)
+	}
+	return out
+}
+
+func isBetterPortCandidate(a, b *portCandidate) bool {
+	if a.port.HTTPOK != b.port.HTTPOK {
+		return a.port.HTTPOK
+	}
+	if a.hasV4 != b.hasV4 {
+		return a.hasV4
+	}
+	aHasPID := a.port.PID > 0
+	bHasPID := b.port.PID > 0
+	if aHasPID != bHasPID {
+		return aHasPID
+	}
+	if a.port.PID != b.port.PID {
+		return a.port.PID < b.port.PID
+	}
+	return a.port.Host < b.port.Host
 }
 
 func (s *Server) isExcludedPort(port int) bool {

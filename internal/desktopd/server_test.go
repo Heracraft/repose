@@ -175,6 +175,23 @@ func TestSecurityAuthOriginLoopbackAndUnixSocket(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
+	// CORS OPTIONS preflight caches for 24h via Access-Control-Max-Age.
+	req, _ = http.NewRequest(http.MethodOptions, base+"/desktop/v1/health", nil)
+	req.Header.Set("Origin", "repose-app://desktop")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "authorization, if-none-match")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("desktop protocol preflight req: %v", err)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("desktop protocol preflight status = %d, want 204", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Max-Age"); got != "86400" {
+		t.Fatalf("Access-Control-Max-Age = %q, want 86400", got)
+	}
+	_ = resp.Body.Close()
+
 	req, _ = http.NewRequest(http.MethodGet, base+"/desktop/v1/health", nil)
 	req.Header.Set("Authorization", "Bearer "+info.Token)
 	req.Header.Set("Origin", "repose-app://evil")

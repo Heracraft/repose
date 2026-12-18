@@ -345,27 +345,105 @@ async function parseErrorResponse(res: Response): Promise<WorkspaceApiError> {
 	});
 }
 
-async function localRequest<T>(path: string, init?: RequestInit): Promise<T> {
+export type WorkspaceRequestInit = RequestInit & {
+	timeoutMs?: number;
+};
+
+const WRITE_REQUEST_TIMEOUT_MS = 45_000;
+const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60_000;
+const ASIDE_REQUEST_TIMEOUT_MS = 65_000;
+const LIFECYCLE_REQUEST_TIMEOUT_MS = 90_000;
+
+function resolveRequestTimeoutMs(init?: WorkspaceRequestInit): number | undefined {
+	if (typeof init?.timeoutMs === 'number' && init.timeoutMs > 0) {
+		return init.timeoutMs;
+	}
+	if (init?.body instanceof FormData) {
+		return ATTACHMENT_UPLOAD_TIMEOUT_MS;
+	}
+	const method = (init?.method ?? 'GET').toUpperCase();
+	if (method !== 'GET' && method !== 'HEAD') {
+		return WRITE_REQUEST_TIMEOUT_MS;
+	}
+	return undefined;
+}
+
+async function runBoundedJsonFetch<T>(
+	url: string,
+	init: WorkspaceRequestInit | undefined,
+	headers: Headers,
+	credentials?: RequestCredentials
+): Promise<T> {
+	const timeoutMs = resolveRequestTimeoutMs(init);
+	const callerSignal = init?.signal ?? undefined;
+	if (callerSignal?.aborted) {
+		throw new DOMException('The operation was aborted.', 'AbortError');
+	}
+
+	const fetchInit: RequestInit = { ...init, headers };
+	delete (fetchInit as WorkspaceRequestInit).timeoutMs;
+	if (credentials) {
+		fetchInit.credentials = credentials;
+	}
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let onCallerAbort: (() => void) | undefined;
+	let timedOut = false;
+	let abortedByCaller = false;
+
+	if (timeoutMs !== undefined) {
+		const ac = new AbortController();
+		fetchInit.signal = ac.signal;
+		if (callerSignal) {
+			onCallerAbort = () => {
+				abortedByCaller = true;
+				ac.abort();
+			};
+			callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+		}
+		timer = setTimeout(() => {
+			timedOut = true;
+			ac.abort();
+		}, timeoutMs);
+	}
+
+	try {
+		const res = await fetch(url, fetchInit);
+
+		if (!res.ok) {
+			throw await parseErrorResponse(res);
+		}
+
+		if (res.status === 204) {
+			return undefined as T;
+		}
+		return (await res.json()) as T;
+	} catch (err) {
+		if (timedOut) {
+			throw new WorkspaceApiError(504, 'Request timed out', 'timeout');
+		}
+		if (abortedByCaller) {
+			throw err instanceof DOMException && err.name === 'AbortError'
+				? err
+				: new DOMException('The operation was aborted.', 'AbortError');
+		}
+		throw err;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		if (callerSignal && onCallerAbort) {
+			callerSignal.removeEventListener('abort', onCallerAbort);
+		}
+	}
+}
+
+async function localRequest<T>(path: string, init?: WorkspaceRequestInit): Promise<T> {
 	const headers = new Headers(init?.headers);
 	if (init?.body !== undefined && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
 		headers.set('Content-Type', 'application/json');
 	}
 	headers.set('Accept', 'application/json');
 
-	const res = await fetch(`${API_BASE}${path}`, {
-		...init,
-		headers,
-		credentials: 'same-origin'
-	});
-
-	if (!res.ok) {
-		throw await parseErrorResponse(res);
-	}
-
-	if (res.status === 204) {
-		return undefined as T;
-	}
-	return (await res.json()) as T;
+	return runBoundedJsonFetch<T>(`${API_BASE}${path}`, init, headers, 'same-origin');
 }
 
 function requireHostedProjectId(machine: string): string {
@@ -379,7 +457,7 @@ function requireHostedProjectId(machine: string): string {
 async function hostedGuestRequest<T>(
 	machine: string,
 	path: string,
-	init?: RequestInit
+	init?: WorkspaceRequestInit
 ): Promise<T> {
 	const projectId = requireHostedProjectId(machine);
 	const token = await getAccessToken();
@@ -390,19 +468,7 @@ async function hostedGuestRequest<T>(
 	}
 	headers.set('Accept', 'application/json');
 
-	const res = await fetch(apiClient.workspaceApiUrl(projectId, path), {
-		...init,
-		headers
-	});
-
-	if (!res.ok) {
-		throw await parseErrorResponse(res);
-	}
-
-	if (res.status === 204) {
-		return undefined as T;
-	}
-	return (await res.json()) as T;
+	return runBoundedJsonFetch<T>(apiClient.workspaceApiUrl(projectId, path), init, headers);
 }
 
 function normalizeTransportError(err: unknown): never {
@@ -427,7 +493,11 @@ async function runHostApi<T>(fn: () => Promise<T>): Promise<T> {
 	}
 }
 
-async function machineRequest<T>(machine: string, path: string, init?: RequestInit): Promise<T> {
+async function machineRequest<T>(
+	machine: string,
+	path: string,
+	init?: WorkspaceRequestInit
+): Promise<T> {
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.machineRequest) {
 		return runHostApi(() => hostApi.machineRequest!<T>(machine, path, init));
@@ -444,6 +514,7 @@ const MAX_IMAGE_PREVIEW_CACHE = 80;
 const MAX_IMAGE_PERMANENT_FAILURES = 500;
 const MAX_HYDRATE_BLOB_BYTES = 25 * 1024 * 1024;
 const MAX_HYDRATE_DATA_URL_BYTES = 5 * 1024 * 1024;
+export const ATTACHMENT_HYDRATE_TIMEOUT_MS = 15_000;
 const ALLOWED_HYDRATE_IMAGE_MIMES = new Set([
 	'image/png',
 	'image/jpeg',
@@ -643,9 +714,76 @@ export function isHostedAttachmentPermanentlyFailed(
 	return hostedImagePermanentFailures.has(cacheKey);
 }
 
-export async function hydrateHostedAttachment(
+export function applyCachedHostedImagePreview(
 	machine: string,
 	att: AttachmentRef
+): AttachmentRef {
+	const norm = normalizeAttachment(att);
+	if (!needsAttachmentHydration() || !norm.is_image) return norm;
+	if (isLiveHostedPreviewUrl(norm.preview_url)) return norm;
+	const cached = getCachedHostedImagePreviewUrl(machine, norm);
+	if (!cached) return norm;
+	return { ...norm, preview_url: cached };
+}
+
+export function applyCachedHostedImagePreviewsToThread(
+	machine: string,
+	thread: ThreadDetail
+): ThreadDetail {
+	const norm = normalizeThreadDetail(thread);
+	if (!needsAttachmentHydration()) return norm;
+	const hasImages =
+		norm.turns.some((t) => t.attachments?.some((a) => a.is_image)) ||
+		norm.queue.some((q) => q.attachments?.some((a) => a.is_image));
+	if (!hasImages) return norm;
+
+	const turns = norm.turns.map((turn) =>
+		turn.attachments && turn.attachments.length > 0
+			? {
+					...turn,
+					attachments: turn.attachments.map((a) => applyCachedHostedImagePreview(machine, a))
+				}
+			: turn
+	);
+	const queue = norm.queue.map((item) =>
+		item.attachments && item.attachments.length > 0
+			? {
+					...item,
+					attachments: item.attachments.map((a) => applyCachedHostedImagePreview(machine, a))
+				}
+			: item
+	);
+	return { ...norm, turns, queue };
+}
+
+export function applyCachedHostedImagePreviewsToMutation(
+	machine: string,
+	res: CompactMutationResponse
+): CompactMutationResponse {
+	const norm = normalizeCompactMutation(res);
+	if (!needsAttachmentHydration()) return norm;
+	const turn =
+		norm.turn && norm.turn.attachments && norm.turn.attachments.length > 0
+			? {
+					...norm.turn,
+					attachments: norm.turn.attachments.map((a) => applyCachedHostedImagePreview(machine, a))
+				}
+			: norm.turn;
+	const queue = norm.queue.map((item) =>
+		item.attachments && item.attachments.length > 0
+			? {
+					...item,
+					attachments: item.attachments.map((a) => applyCachedHostedImagePreview(machine, a))
+				}
+			: item
+	);
+	return { ...norm, turn, queue };
+}
+
+export async function hydrateHostedAttachment(
+	machine: string,
+	att: AttachmentRef,
+	opts?: { timeoutMs?: number }
 ): Promise<AttachmentRef> {
 	const norm = normalizeAttachment(att);
 	if (!needsAttachmentHydration() || !norm.is_image) return norm;
@@ -678,39 +816,58 @@ export async function hydrateHostedAttachment(
 		return norm;
 	}
 
+	const timeoutMs =
+		typeof opts?.timeoutMs === 'number' && opts.timeoutMs > 0
+			? opts.timeoutMs
+			: ATTACHMENT_HYDRATE_TIMEOUT_MS;
 	const hostFetchBlob = workspaceHost.transport?.api?.fetchAttachmentBlob;
 	let inflight = hostedImageHydrateInFlight.get(cacheKey);
 	if (!inflight) {
 		inflight = (async () => {
+			const ac = new AbortController();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timeoutPromise = new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					ac.abort();
+					reject(new WorkspaceApiError(504, 'Attachment preview timed out', 'timeout'));
+				}, timeoutMs);
+			});
 			try {
-				let blob: Blob;
-				let mime: string;
-				if (hostFetchBlob) {
-					const fetched = await hostFetchBlob(machine, rawUrl);
-					blob = fetched.blob;
-					mime = (fetched.contentType || blob.type || '')
-						.split(';')[0]
-						.trim()
-						.toLowerCase();
-				} else {
-					const projectId = workspaceMode.projectIdForSlug(machine);
-					if (!projectId) return undefined;
-					const token = await getAccessToken();
-					const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
-						headers: { Authorization: `Bearer ${token}` }
-					});
-					if (!res.ok) {
-						if (PERMANENT_ATTACHMENT_FAILURE_STATUSES.has(res.status)) {
-							markHostedAttachmentPermanentlyFailed(cacheKey);
+				const loaded = await Promise.race([
+					(async (): Promise<{ blob: Blob; mime: string } | undefined> => {
+						if (hostFetchBlob) {
+							const fetched = await hostFetchBlob(machine, rawUrl, { signal: ac.signal });
+							const blob = fetched.blob;
+							const mime = (fetched.contentType || blob.type || '')
+								.split(';')[0]
+								.trim()
+								.toLowerCase();
+							return { blob, mime };
 						}
-						return undefined;
-					}
-					blob = await res.blob();
-					mime = (res.headers.get('Content-Type') || blob.type || '')
-						.split(';')[0]
-						.trim()
-						.toLowerCase();
-				}
+						const projectId = workspaceMode.projectIdForSlug(machine);
+						if (!projectId) return undefined;
+						const token = await getAccessToken();
+						const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+							headers: { Authorization: `Bearer ${token}` },
+							signal: ac.signal
+						});
+						if (!res.ok) {
+							if (PERMANENT_ATTACHMENT_FAILURE_STATUSES.has(res.status)) {
+								markHostedAttachmentPermanentlyFailed(cacheKey);
+							}
+							return undefined;
+						}
+						const blob = await res.blob();
+						const mime = (res.headers.get('Content-Type') || blob.type || '')
+							.split(';')[0]
+							.trim()
+							.toLowerCase();
+						return { blob, mime };
+					})(),
+					timeoutPromise
+				]);
+				if (!loaded) return undefined;
+				const { blob, mime } = loaded;
 				if (!ALLOWED_HYDRATE_IMAGE_MIMES.has(mime)) {
 					markHostedAttachmentPermanentlyFailed(cacheKey);
 					return undefined;
@@ -728,6 +885,8 @@ export async function hydrateHostedAttachment(
 					markHostedAttachmentPermanentlyFailed(cacheKey);
 				}
 				return undefined;
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
 			}
 		})();
 		hostedImageHydrateInFlight.set(cacheKey, inflight);
@@ -785,53 +944,15 @@ export async function hydrateHostedThreadDetail(
 	return { ...norm, turns, queue };
 }
 
-async function hydrateHostedTurn(machine: string, turn: Turn): Promise<Turn> {
-	const norm = normalizeTurn(turn);
-	if (!needsAttachmentHydration() || !norm.attachments?.some((a) => a.is_image)) {
-		return norm;
-	}
-	return {
-		...norm,
-		attachments: await Promise.all(norm.attachments.map((a) => hydrateHostedAttachment(machine, a)))
-	};
-}
-
-async function hydrateHostedCompactMutation(
-	machine: string,
-	res: CompactMutationResponse
-): Promise<CompactMutationResponse> {
-	const norm = normalizeCompactMutation(res);
-	if (!needsAttachmentHydration()) return norm;
-	const [turn, queue] = await Promise.all([
-		norm.turn ? hydrateHostedTurn(machine, norm.turn) : Promise.resolve(undefined),
-		Promise.all(
-			norm.queue.map(async (item) =>
-				item.attachments?.some((a) => a.is_image)
-					? {
-							...item,
-							attachments: await Promise.all(
-								item.attachments.map((a) => hydrateHostedAttachment(machine, a))
-							)
-						}
-					: item
-			)
-		)
-	]);
-	return { ...norm, turn, queue };
-}
-
 export type ThreadMutationResult =
 	| { thread: ThreadDetail; compact?: undefined }
 	| { compact: CompactMutationResponse; thread?: undefined };
 
-async function parseThreadMutationResponse(
-	machine: string,
-	res: unknown
-): Promise<ThreadMutationResult> {
+function parseThreadMutationResponse(machine: string, res: unknown): ThreadMutationResult {
 	if (typeof res === 'object' && res !== null && 'summary' in res) {
 		const raw = res as CompactMutationResponse;
 		return {
-			compact: await hydrateHostedCompactMutation(machine, {
+			compact: applyCachedHostedImagePreviewsToMutation(machine, {
 				summary: raw.summary,
 				turn: raw.turn,
 				queue: coerceArray(raw.queue),
@@ -841,9 +962,9 @@ async function parseThreadMutationResponse(
 	}
 	if (typeof res === 'object' && res !== null && 'thread' in res) {
 		const wrapped = res as { thread: ThreadDetail };
-		return { thread: await hydrateHostedThreadDetail(machine, wrapped.thread) };
+		return { thread: applyCachedHostedImagePreviewsToThread(machine, wrapped.thread) };
 	}
-	return { thread: await hydrateHostedThreadDetail(machine, res as ThreadDetail) };
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, res as ThreadDetail) };
 }
 
 /** Downloads a guest attachment via the host attachment adapter or hosted Bearer auth. */
@@ -973,7 +1094,8 @@ export async function runLifecycle(
 	if (opts?.swapFreezeProjectIds?.length) body.swap_freeze_project_ids = opts.swapFreezeProjectIds;
 	return localRequest<{ machine: Machine }>(`/machines/${enc(machine)}/lifecycle`, {
 		method: 'POST',
-		body: JSON.stringify(body)
+		body: JSON.stringify(body),
+		timeoutMs: LIFECYCLE_REQUEST_TIMEOUT_MS
 	});
 }
 
@@ -1073,17 +1195,18 @@ export async function createThread(
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.createThread) {
 		const res = await runHostApi(() => hostApi.createThread!(machine, wireBody));
-		return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+		return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
 		`/machines/${enc(machine)}/threads`,
 		{
 			method: 'POST',
-			body: JSON.stringify(wireBody)
+			body: JSON.stringify(wireBody),
+			timeoutMs: WRITE_REQUEST_TIMEOUT_MS
 		}
 	);
-	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 }
 
 export async function getThread(
@@ -1094,14 +1217,14 @@ export async function getThread(
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.getThread) {
 		const res = await runHostApi(() => hostApi.getThread!(machine, threadId, signal));
-		return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+		return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 	}
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
 		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
 		{ signal }
 	);
-	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 }
 
 export async function sendMessage(
@@ -1185,11 +1308,12 @@ export async function forkThread(
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/fork`,
 		{
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(body),
+			timeoutMs: WRITE_REQUEST_TIMEOUT_MS
 		}
 	);
 	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
-	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, raw) };
 }
 
 export function deleteThread(machine: string, threadId: string): Promise<{ ok: boolean }> {
@@ -1244,7 +1368,8 @@ export async function askThreadAside(
 		{
 			method: 'POST',
 			body: JSON.stringify(body),
-			signal
+			signal,
+			timeoutMs: ASIDE_REQUEST_TIMEOUT_MS
 		}
 	);
 }
@@ -1260,7 +1385,8 @@ export async function askMachineAside(
 		{
 			method: 'POST',
 			body: JSON.stringify(body),
-			signal
+			signal,
+			timeoutMs: ASIDE_REQUEST_TIMEOUT_MS
 		}
 	);
 }
@@ -1296,18 +1422,20 @@ export async function rerunTurn(
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/turns/${turnIndex}/rerun`,
 		{
 			method: 'POST',
-			body: JSON.stringify(wireBody)
+			body: JSON.stringify(wireBody),
+			timeoutMs: WRITE_REQUEST_TIMEOUT_MS
 		}
 	);
 	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
-	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, raw) };
 }
 
 // ---------- Attachments ----------
 
 export async function uploadAttachment(
 	machine: string,
-	file: File
+	file: File,
+	opts?: { signal?: AbortSignal }
 ): Promise<{ attachment: AttachmentRef }> {
 	const form = new FormData();
 	form.append('file', file, file.name);
@@ -1317,7 +1445,9 @@ export async function uploadAttachment(
 		`/machines/${enc(machine)}/attachments`,
 		{
 			method: 'POST',
-			body: form
+			body: form,
+			signal: opts?.signal,
+			timeoutMs: ATTACHMENT_UPLOAD_TIMEOUT_MS
 		}
 	);
 
@@ -1328,9 +1458,15 @@ export async function uploadAttachment(
 		if (file.size > maxHostedHydrateBytes()) {
 			return { attachment: norm };
 		}
-		// Prefer server-verified MIME over browser-supplied file.type.
-		const safeMime = (norm.mime || file.type || '').split(';')[0].trim().toLowerCase();
-		if (ALLOWED_HYDRATE_IMAGE_MIMES.has(safeMime)) {
+		// Prefer server-verified MIME over browser-supplied file.type when both are valid raster types.
+		const serverMime = (norm.mime || '').split(';')[0].trim().toLowerCase();
+		const fileMime = (file.type || '').split(';')[0].trim().toLowerCase();
+		const safeMime = ALLOWED_HYDRATE_IMAGE_MIMES.has(serverMime)
+			? serverMime
+			: ALLOWED_HYDRATE_IMAGE_MIMES.has(fileMime)
+				? fileMime
+				: '';
+		if (safeMime) {
 			const previewUrl = await blobToPreviewUrl(file, safeMime);
 			if (previewUrl) {
 				const scopeId = attachmentCacheScope(machine);
@@ -1339,7 +1475,8 @@ export async function uploadAttachment(
 				return { attachment: { ...norm, preview_url: storedUrl } };
 			}
 		}
-		return { attachment: await hydrateHostedAttachment(machine, norm) };
+		// Never block upload completion on a remote download for unsupported raster formats (.avif/.bmp/.ico).
+		return { attachment: norm };
 	}
 
 	return { attachment: norm };
@@ -1478,8 +1615,8 @@ export function getFsRawDirectUrl(
 export async function fetchFsRawBlob(
 	machine: string,
 	path: string,
-	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
-): Promise<{ blob: Blob; contentType: string; etag?: string }> {
+	opts?: { download?: boolean; worktree?: string; ifNoneMatch?: string; signal?: AbortSignal }
+): Promise<{ blob: Blob; contentType: string; etag?: string; notModified?: boolean }> {
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.fetchFsRawBlob) {
 		return runHostApi(() => hostApi.fetchFsRawBlob!(machine, path, opts));
@@ -1494,15 +1631,29 @@ export async function fetchFsRawBlob(
 	if (workspaceMode.isHosted) {
 		const projectId = requireHostedProjectId(machine);
 		const token = await getAccessToken();
+		const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+		if (opts?.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch;
 		res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
-			headers: { Authorization: `Bearer ${token}` },
+			headers,
 			signal: opts?.signal
 		});
 	} else {
+		const headers: Record<string, string> = {};
+		if (opts?.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch;
 		res = await fetch(`${API_BASE}${relPath}`, {
 			credentials: 'same-origin',
+			headers: opts?.ifNoneMatch ? headers : undefined,
 			signal: opts?.signal
 		});
+	}
+
+	if (res.status === 304) {
+		return {
+			blob: new Blob(),
+			contentType: '',
+			etag: res.headers.get('ETag') ?? opts?.ifNoneMatch,
+			notModified: true
+		};
 	}
 
 	if (!res.ok) {
@@ -1643,19 +1794,16 @@ export async function rewindThread(
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/rewind`,
 		{
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(body),
+			timeoutMs: WRITE_REQUEST_TIMEOUT_MS
 		}
 	);
-	const [thread, attachments] = await Promise.all([
-		hydrateHostedThreadDetail(machine, res.thread),
-		Array.isArray(res.attachments)
-			? Promise.all(res.attachments.map((att) => hydrateHostedAttachment(machine, att)))
-			: Promise.resolve(undefined)
-	]);
 	return {
 		...res,
-		thread,
-		attachments
+		thread: applyCachedHostedImagePreviewsToThread(machine, res.thread),
+		attachments: Array.isArray(res.attachments)
+			? res.attachments.map((att) => applyCachedHostedImagePreview(machine, att))
+			: undefined
 	};
 }
 

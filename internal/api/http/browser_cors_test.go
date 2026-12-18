@@ -116,4 +116,7 @@ func TestCORSAllowsAndExposesWorkspaceFileHeaders(t *testing.T) {
 			t.Errorf("Access-Control-Expose-Headers = %q, missing %q", expose, h)
 		}
 	}
+	if got := res.Header.Get("Access-Control-Max-Age"); got != "86400" {
+		t.Errorf("Access-Control-Max-Age = %q, want 86400", got)
+	}
 }

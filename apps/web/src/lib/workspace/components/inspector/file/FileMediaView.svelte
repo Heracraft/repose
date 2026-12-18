@@ -7,7 +7,8 @@
 		formatFileBytes,
 		formatFileMtime,
 		fsBlobCache,
-		isPdfMagicBytes
+		isPdfMagicBytes,
+		normalizeFsEtag
 	} from '$lib/workspace/fs';
 	import type { AttachmentRef, FsEntry, FsResponse } from '$lib/workspace/types';
 	import AttachmentLightbox from '../../canvas/AttachmentLightbox.svelte';
@@ -48,6 +49,8 @@
 	let siblingThumbs = $state<Record<string, string>>({});
 	let lightboxOpen = $state(false);
 	let lightboxIndex = $state(0);
+	let mediaStaleTick = $state(0);
+	let siblingStaleTick = $state(0);
 
 	const siblings = $derived(data.siblings ?? []);
 	const currentSiblingIdx = $derived(
@@ -141,7 +144,41 @@
 		return () => ro.disconnect();
 	});
 
-	// Load primary media blob via bounded FsBlobCache.
+	// Subscribe to fsBlobCache updates and stale markers so overwritten screenshots refresh live.
+	$effect(() => {
+		const m = machine;
+		const path = data.path;
+		const rawKey = `${m}:raw:${path}`;
+		const sibList = siblings;
+		return fsBlobCache.subscribe((ev) => {
+			if (ev.type === 'updated') {
+				if (ev.key === rawKey || ev.key === `${m}:svg:${path}`) {
+					blobUrl = ev.entry.url;
+				}
+				const prefix = `${m}:raw:`;
+				if (ev.key.startsWith(prefix)) {
+					const updatedPath = ev.key.slice(prefix.length);
+					if (sibList.some((s) => s.path === updatedPath)) {
+						siblingThumbs = { ...siblingThumbs, [updatedPath]: ev.entry.url };
+					}
+				}
+				return;
+			}
+			if (ev.type === 'stale') {
+				if (!ev.prefix || rawKey.startsWith(ev.prefix) || `${m}:svg:${path}`.startsWith(ev.prefix)) {
+					mediaStaleTick += 1;
+				}
+				if (
+					sibList.length > 1 &&
+					(!ev.prefix || sibList.some((s) => `${m}:raw:${s.path}`.startsWith(ev.prefix)))
+				) {
+					siblingStaleTick += 1;
+				}
+			}
+		});
+	});
+
+	// Load primary media blob via bounded FsBlobCache with ETag normalization & conditional revalidation.
 	let lastMediaPath = '';
 	let lastMediaKey = '';
 	$effect(() => {
@@ -149,10 +186,13 @@
 		const path = data.path;
 		const kind = data.kind;
 		const etag = data.etag;
+		const staleTick = mediaStaleTick;
 		const svgContent = kind === 'svg' ? data.content : undefined;
-		const mediaKey = `${m}\0${path}\0${kind}\0${etag ?? ''}`;
+		const normEtag = normalizeFsEtag(etag);
+		const mediaKey = `${m}\0${path}\0${kind}\0${normEtag}\0${staleTick}`;
 
-		if (path !== lastMediaPath) {
+		const pathChanged = path !== lastMediaPath;
+		if (pathChanged) {
 			lastMediaPath = path;
 			zoomMode = 'fit';
 			zoomPct = 100;
@@ -186,20 +226,37 @@
 
 		const cacheKey = `${m}:raw:${path}`;
 		const cached = fsBlobCache.get(cacheKey);
-		if (cached && (!etag || cached.etag === etag) && kind !== 'pdf') {
+		const cachedMatchesEtag =
+			Boolean(cached) && (!normEtag || normalizeFsEtag(cached?.etag) === normEtag);
+		if (cached && cachedMatchesEtag && !cached.stale && kind !== 'pdf') {
 			blobUrl = cached.url;
 			loading = false;
 			return;
 		}
 
 		const controller = new AbortController();
-		loading = true;
-		blobUrl = null;
+		if (cached && !pathChanged && kind !== 'pdf') {
+			// Keep displaying the previous image while revalidating to avoid a white flash.
+			blobUrl = cached.url;
+			loading = false;
+		} else {
+			loading = true;
+			blobUrl = null;
+		}
 
+		const ifNoneMatch = cached && cachedMatchesEtag && cached.etag ? cached.etag : undefined;
 		api
-			.fetchFsRawBlob(m, path, { signal: controller.signal })
-			.then(async ({ blob, etag: rawEtag }) => {
+			.fetchFsRawBlob(m, path, {
+				...(ifNoneMatch ? { ifNoneMatch } : {}),
+				signal: controller.signal
+			})
+			.then(async ({ blob, etag: rawEtag, notModified }) => {
 				if (controller.signal.aborted) return;
+				if (notModified && cached) {
+					const fresh = fsBlobCache.markFresh(cacheKey, rawEtag || etag);
+					blobUrl = fresh?.url ?? cached.url;
+					return;
+				}
 				if (kind === 'pdf') {
 					const head = await blob.slice(0, 8).arrayBuffer();
 					if (controller.signal.aborted) return;
@@ -220,7 +277,9 @@
 			})
 			.catch((err) => {
 				if (controller.signal.aborted) return;
-				loadError = err instanceof Error ? err.message : 'Unable to load media file.';
+				if (!cached || pathChanged) {
+					loadError = err instanceof Error ? err.message : 'Unable to load media file.';
+				}
 			})
 			.finally(() => {
 				if (!controller.signal.aborted) {
@@ -231,23 +290,31 @@
 		return () => controller.abort();
 	});
 
-	// Hydrate sibling filmstrip thumbnails lazily (bounded concurrency of 4).
+	// Hydrate and revalidate sibling filmstrip thumbnails lazily (bounded concurrency of 4).
 	$effect(() => {
 		const m = machine;
 		const list = siblings;
+		const _staleTick = siblingStaleTick;
+		void _staleTick;
+		// Track sibling size/mtime metadata so overwritten siblings revalidate automatically.
+		const _sig = list.map((s) => `${s.path}:${s.size_bytes}:${s.mtime ?? ''}`).join('\0');
+		void _sig;
 		if (!m || list.length <= 1) {
 			siblingThumbs = {};
 			return;
 		}
 		const controller = new AbortController();
 		const seeded: Record<string, string> = {};
-		const pending: FsEntry[] = [];
+		const pending: Array<{ item: FsEntry; cachedEtag?: string }> = [];
 		for (const item of list) {
 			const cached = fsBlobCache.get(`${m}:raw:${item.path}`);
 			if (cached) {
 				seeded[item.path] = cached.url;
-			} else if (item.size_bytes <= 5 * 1024 * 1024) {
-				pending.push(item);
+			}
+			const sizeMismatch = Boolean(cached && item.size_bytes > 0 && cached.bytes !== item.size_bytes);
+			const needsFetch = !cached || Boolean(cached.stale) || sizeMismatch;
+			if (needsFetch && item.size_bytes <= 5 * 1024 * 1024) {
+				pending.push({ item, cachedEtag: !sizeMismatch ? cached?.etag : undefined });
 			}
 		}
 		siblingThumbs = seeded;
@@ -255,13 +322,22 @@
 		let cursor = 0;
 		const worker = async () => {
 			while (cursor < pending.length && !controller.signal.aborted) {
-				const item = pending[cursor++];
+				const { item, cachedEtag } = pending[cursor++];
+				const key = `${m}:raw:${item.path}`;
 				try {
-					const { blob, etag } = await api.fetchFsRawBlob(m, item.path, {
+					const { blob, etag, notModified } = await api.fetchFsRawBlob(m, item.path, {
+						...(cachedEtag ? { ifNoneMatch: cachedEtag } : {}),
 						signal: controller.signal
 					});
 					if (controller.signal.aborted) return;
-					const stored = fsBlobCache.set(`${m}:raw:${item.path}`, blob, etag);
+					if (notModified) {
+						const fresh = fsBlobCache.markFresh(key, etag);
+						if (fresh) {
+							siblingThumbs = { ...siblingThumbs, [item.path]: fresh.url };
+						}
+						continue;
+					}
+					const stored = fsBlobCache.set(key, blob, etag);
 					siblingThumbs = { ...siblingThumbs, [item.path]: stored.url };
 				} catch {
 					// Ignore individual thumb failures.

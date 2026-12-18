@@ -40,6 +40,123 @@ type githubMultiApp interface {
 	AllUserRepos(ctx context.Context, access string) ([]github.Repo, []github.Installation, error)
 }
 
+// githubProfiler is optionally implemented by *github.App: the account a
+// user token acts as, for the cardless cloud trial's eligibility.
+type githubProfiler interface {
+	Profile(ctx context.Context, access string) (*github.Profile, error)
+}
+
+// githubAuthorizer is optionally implemented by *github.App: the OAuth
+// authorize URL used when the App is already installed on GitHub and
+// Configure redirects back without a code (setup_action=update).
+type githubAuthorizer interface {
+	AuthorizeURL(state string) string
+}
+
+// githubIdentityTimeout bounds the profile read after a connect, so a slow
+// GitHub never holds the connect's answer.
+const githubIdentityTimeout = 10 * time.Second
+
+// syncGitHubIdentity binds or refreshes the person who connected GitHub so an
+// email or Google sign-up can pass the cardless cloud trial's GitHub checks
+// without making a second account (DECISIONS I-2361, I-2603). The identity
+// comes from the connecting user's own token (GET /user), never from an
+// installation's account, so an organisation is never credited as a person.
+// An existing github_user_id is never replaced: swapping GitHub accounts must
+// not get past cloud_trial_claims. When forceRefresh is false and the account
+// already has a verified bound identity with public activity (or a plan), no
+// GitHub profile request is made. A failure is logged and the connect stands.
+func (s *Service) syncGitHubIdentity(ctx context.Context, userID uuid.UUID, access string, forceRefresh bool) bool {
+	p, ok := s.GitHub.(githubProfiler)
+	if !ok || access == "" {
+		return false
+	}
+	var existingID *int64
+	var existingCreatedAt *time.Time
+	var existingActivity *int
+	var billingStatus string
+	if err := s.Pool.QueryRow(ctx, `select github_user_id, github_created_at, github_public_activity, billing_status
+		from users where id = $1`, userID).Scan(&existingID, &existingCreatedAt, &existingActivity, &billingStatus); err != nil {
+		s.log().Warn("github identity not read", "event", "github_identity_bind", "user_id", userID.String(), "err", err.Error())
+		return false
+	}
+	if existingID != nil && !forceRefresh {
+		hasActivity := existingCreatedAt != nil && existingActivity != nil && *existingActivity >= 1
+		if billingStatus != "none" || hasActivity {
+			return false
+		}
+	}
+	pctx, cancel := context.WithTimeout(ctx, githubIdentityTimeout)
+	defer cancel()
+	prof, err := p.Profile(pctx, access)
+	if err != nil {
+		s.log().Warn("github profile not read", "event", "github_identity_bind", "user_id", userID.String(), "err", err.Error())
+		return false
+	}
+	if !prof.Personal() || prof.CreatedAt.IsZero() {
+		s.log().Warn("github profile is not a person's account", "event", "github_identity_bind", "user_id", userID.String())
+		return false
+	}
+	now := s.now().UTC()
+	activity := prof.PublicRepos + prof.PublicGists
+	var updated bool
+	if existingID == nil {
+		err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+			tag, err := tx.Exec(ctx, `update users
+				set github_user_id = $2, github_login = $3, github_created_at = $4, github_public_repos = $5,
+				    github_public_activity = $6, github_checked_at = $7
+				where id = $1 and github_user_id is null`,
+				userID, prof.ID, prof.Login, prof.CreatedAt, prof.PublicRepos, activity, now)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+			updated = true
+			_, err = store.Audit(ctx, tx, "user:"+userID.String(), "github_identity_bind", userID.String(), map[string]any{"via": "connector", "github_user_id": prof.ID})
+			return err
+		})
+	} else if *existingID == prof.ID {
+		tag, execErr := s.Pool.Exec(ctx, `update users
+			set github_login = $3, github_created_at = $4, github_public_repos = $5,
+			    github_public_activity = $6, github_checked_at = $7
+			where id = $1 and github_user_id = $2`,
+			userID, *existingID, prof.Login, prof.CreatedAt, prof.PublicRepos, activity, now)
+		err = execErr
+		if err == nil && tag.RowsAffected() > 0 {
+			updated = true
+		}
+	}
+	if err != nil {
+		s.log().Warn("github identity not kept", "event", "github_identity_bind", "user_id", userID.String(), "err", err.Error())
+		return false
+	}
+	return updated
+}
+
+// RefreshUserGitHubProfile re-reads GET /user using the account's working
+// GitHub connector token so an email or Google account that linked GitHub via
+// the connector (and later added a public repo, or already had a connector
+// before identity binding shipped) refreshes its trial eligibility without
+// depending on Logto. Never replaces an existing github_user_id.
+func (s *Service) RefreshUserGitHubProfile(ctx context.Context, userID uuid.UUID) bool {
+	if s == nil || s.GitHub == nil {
+		return false
+	}
+	if _, ok := s.GitHub.(githubProfiler); !ok {
+		return false
+	}
+	var connID uuid.UUID
+	if err := s.Pool.QueryRow(ctx, `select id from connectors
+		where user_id = $1 and kind = 'github' and status = 'ok'
+		order by env_default desc, created_at asc limit 1`, userID).Scan(&connID); err != nil {
+		return false
+	}
+	access, err := s.githubParent(ctx, connID, false)
+	if err != nil || access == "" {
+		return false
+	}
+	return s.syncGitHubIdentity(ctx, userID, access, true)
+}
+
 // ReasonSignInNeeded is a GitHub connector whose user token can no longer
 // be refreshed (the refresh token's six months passed, or the user
 // revoked the App on GitHub), or one connected before user tokens were
@@ -262,6 +379,27 @@ func (s *Service) GitHubInstallURL(ctx context.Context, userID uuid.UUID, state 
 	}
 	if len(state) > 128 || strings.ContainsAny(state, " \r\n&#") {
 		return "", refuse(http.StatusBadRequest, "invalid", "The state is not valid.")
+	}
+	return s.GitHub.InstallURL(state), nil
+}
+
+// GitHubAuthorizeURL starts the App's OAuth authorization flow when GitHub
+// redirected back from Configure without an OAuth code (setup_action=update).
+// Falls back to InstallURL when the GitHub client has no OAuth ClientID.
+func (s *Service) GitHubAuthorizeURL(ctx context.Context, userID uuid.UUID, state string) (string, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return "", err
+	}
+	if s.GitHub == nil {
+		return "", refuse(http.StatusServiceUnavailable, "unavailable", "Repose's GitHub app is not set up yet. Try again later.")
+	}
+	if len(state) > 128 || strings.ContainsAny(state, " \r\n&#") {
+		return "", refuse(http.StatusBadRequest, "invalid", "The state is not valid.")
+	}
+	if a, ok := s.GitHub.(githubAuthorizer); ok {
+		if u := a.AuthorizeURL(state); u != "" {
+			return u, nil
+		}
 	}
 	return s.GitHub.InstallURL(state), nil
 }
@@ -503,6 +641,9 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 			notified_at = null, status_at = case when status <> 'ok' then now() else status_at end, checked_at = now() where id = $1`, r.ID, ij, nullJSON(cache)); err != nil {
 			return nil, err
 		}
+		if access, perr := s.githubParent(ctx, r.ID, false); perr == nil && access != "" {
+			s.syncGitHubIdentity(ctx, userID, access, false)
+		}
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
 	}
@@ -558,6 +699,7 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		if old != nil {
 			_ = s.GitHub.Revoke(context.WithoutCancel(ctx), old.Access)
 		}
+		s.syncGitHubIdentity(ctx, userID, auth.Token.Access, false)
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
 	}
@@ -624,6 +766,7 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, err
 	}
 	s.log().Info("connector connected", "event", "connector_connect", "connector_id", id.String(), "kind", "github")
+	s.syncGitHubIdentity(ctx, userID, auth.Token.Access, false)
 	s.pushUser(ctx, userID)
 	return s.Get(ctx, userID, name)
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,16 +151,65 @@ var forwardPlatformPorts = map[int]bool{6080: true, 6081: true, 5900: true, 9224
 // forwardDisabled is REPOSE_NO_FORWARD=1, the one knob (15 §5.5).
 const forwardEnvOff = envNoForward
 
-// guestListener is one forwardable listener: the port, and the address to
-// reach it at from the guest's side of the tunnel.
-type guestListener struct {
-	Port int
-	Host string // "127.0.0.1" or "::1"
+// forwardInternalAgentProcs matches internal/workspace/ports.go's
+// internalAgentProcs so ephemeral agent, daemon, and language-server ports
+// (such as agy, claude, codex, gemini, opencode, pi, gopls) are never
+// auto-forwarded to the laptop.
+var forwardInternalAgentProcs = []string{
+	"agy",
+	".claude-wrapped",
+	"claude",
+	"codex",
+	".codex-wrapped",
+	"opencode",
+	"gemini",
+	"pi",
+	"repose-workspace",
+	"repose-cockpit",
+	"cloudflared",
+	"systemd-resolve",
+	"sshd",
+	"gopls",
+	"rust-analyzer",
+	"tsserver",
+	"pyright",
+	"eslint_d",
+	"biome",
+	"language_server",
 }
 
-// parseListeners reads `ss -Hltn` output. It keeps listeners on the
-// loopback and wildcard addresses (127.0.0.1, 0.0.0.0, ::1, ::, *), ports
-// from 1024 up, minus the platform's.
+var forwardSSProcRe = regexp.MustCompile(`users:\(\("([^"]+)"`)
+
+func isInternalForwardProc(proc string) bool {
+	if proc == "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(proc))
+	for _, internal := range forwardInternalAgentProcs {
+		if lower == internal ||
+			strings.HasPrefix(lower, internal+"-") ||
+			strings.HasPrefix(lower, internal+".") ||
+			strings.HasPrefix(lower, internal+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// guestListener is one forwardable listener: the port, the address to
+// reach it at from the guest's side of the tunnel, and the optional
+// owning process name reported by `ss -Hltpn`.
+type guestListener struct {
+	Port    int
+	Host    string // "127.0.0.1" or "::1"
+	Process string
+}
+
+// parseListeners reads `ss -Hltpn` (or fallback `ss -Hltn`) output. It keeps
+// listeners on the loopback and wildcard addresses (127.0.0.1, 0.0.0.0, ::1,
+// ::, *), ports from 1024 up, minus the platform's. Callers that auto-forward
+// ports to the laptop use parseForwardableListeners to also exclude internal
+// agent/LSP/sshd processes while `repose status` still reports them.
 func parseListeners(out string) map[int]guestListener {
 	ls := map[int]guestListener{}
 	for _, line := range strings.Split(out, "\n") {
@@ -168,19 +218,56 @@ func parseListeners(out string) map[int]guestListener {
 			continue
 		}
 		// An IPv4 listener wins over a v6-only loopback one on the same port.
-		if prev, ok := ls[l.Port]; ok && prev.Host == "127.0.0.1" {
-			continue
+		if prev, ok := ls[l.Port]; ok {
+			if prev.Host == "127.0.0.1" {
+				if prev.Process == "" && l.Process != "" {
+					prev.Process = l.Process
+					ls[l.Port] = prev
+				}
+				continue
+			}
+			if l.Process == "" && prev.Process != "" {
+				l.Process = prev.Process
+			}
 		}
 		ls[l.Port] = l
 	}
 	return ls
 }
 
-// parseListenerLine reads one `ss -Hltn` line: the port, and the address
-// that reaches the listener from the guest's side of the tunnel. A
-// wildcard listener (0.0.0.0, ::, *) and a 127.0.0.1 one are reached at
-// 127.0.0.1; a listener on ::1 alone only at ::1 (Vite's default where
-// localhost resolves to ::1 first). Other addresses are not forwardable.
+// parseForwardableListeners reads `ss -Hltpn` / `ss -Hltn` output for the
+// auto-forwarder, excluding internal agent, daemon, and language-server
+// processes so ephemeral agent ports are never forwarded to the laptop.
+func parseForwardableListeners(out string) map[int]guestListener {
+	ls := map[int]guestListener{}
+	for _, line := range strings.Split(out, "\n") {
+		l, ok := parseListenerLine(line)
+		if !ok || l.Port < 1024 || forwardPlatformPorts[l.Port] || isInternalForwardProc(l.Process) {
+			continue
+		}
+		if prev, ok := ls[l.Port]; ok {
+			if prev.Host == "127.0.0.1" {
+				if prev.Process == "" && l.Process != "" {
+					prev.Process = l.Process
+					ls[l.Port] = prev
+				}
+				continue
+			}
+			if l.Process == "" && prev.Process != "" {
+				l.Process = prev.Process
+			}
+		}
+		ls[l.Port] = l
+	}
+	return ls
+}
+
+// parseListenerLine reads one `ss -Hltpn` / `ss -Hltn` line: the port, the
+// address that reaches the listener from the guest's side of the tunnel, and
+// the optional process name. A wildcard listener (0.0.0.0, ::, *) and a
+// 127.0.0.1 one are reached at 127.0.0.1; a listener on ::1 alone only at ::1
+// (Vite's default where localhost resolves to ::1 first). Other addresses are
+// not forwardable.
 func parseListenerLine(line string) (guestListener, bool) {
 	f := strings.Fields(line)
 	if len(f) < 4 {
@@ -196,11 +283,15 @@ func parseListenerLine(line string) (guestListener, bool) {
 	if err != nil || port < 1 || port > 65535 {
 		return guestListener{}, false
 	}
+	proc := ""
+	if m := forwardSSProcRe.FindStringSubmatch(line); m != nil {
+		proc = strings.TrimSpace(m[1])
+	}
 	switch strings.Trim(host, "[]") {
 	case "127.0.0.1", "0.0.0.0", "*", "::", "::ffff:127.0.0.1":
-		return guestListener{Port: port, Host: "127.0.0.1"}, true
+		return guestListener{Port: port, Host: "127.0.0.1", Process: proc}, true
 	case "::1":
-		return guestListener{Port: port, Host: "::1"}, true
+		return guestListener{Port: port, Host: "::1", Process: proc}, true
 	}
 	return guestListener{}, false
 }
@@ -304,7 +395,7 @@ func newForwarder(t sshTarget, slug string, say func(string)) *forwarder {
 	_, _ = rand.Read(b)
 	f := &forwarder{t: t, slug: slug, id: hex.EncodeToString(b), fwd: map[int]forwardEntry{}, failed: map[int]time.Time{}, localFree: laptopPortFree, say: say}
 	f.listeners = func(ctx context.Context) (string, error) {
-		cmd := "ss -Hltn"
+		cmd := "(ss -Hltpn 2>/dev/null || ss -Hltn)"
 		if f.openURL != nil {
 			cmd += "; " + takeOpenURLsScript
 		}
@@ -344,8 +435,9 @@ func masterPID(ctx context.Context, t sshTarget) string {
 }
 
 type forwardEntry struct {
-	Local int
-	Host  string // the machine address the forward reaches
+	Local   int
+	Host    string // the machine address the forward reaches
+	Process string // optional owning process name from ss -Hltpn
 }
 
 // laptopPortFree tries to bind the port on every address a laptop server
@@ -379,7 +471,7 @@ func (f *forwarder) sync(ctx context.Context) (bool, error) {
 	if f.openURL != nil {
 		f.takeURLs(head, time.Now())
 	}
-	want := parseListeners(head)
+	want := parseForwardableListeners(head)
 	for gp := range want {
 		// A reverse listener is the machine end of a laptop's own port;
 		// forwarding it back would send the laptop's 5037 home as 5038.
@@ -403,6 +495,11 @@ func (f *forwarder) sync(ctx context.Context) (bool, error) {
 	}
 	for gp, fe := range f.fwd {
 		if l, ok := want[gp]; ok && l.Host == fe.Host {
+			if l.Process != "" && fe.Process != l.Process {
+				fe.Process = l.Process
+				f.fwd[gp] = fe
+				changed = true
+			}
 			continue
 		}
 		f.cancel(ctx, gp, fe)
@@ -427,7 +524,7 @@ func (f *forwarder) sync(ctx context.Context) (bool, error) {
 			continue
 		}
 		delete(f.failed, gp)
-		f.fwd[gp] = forwardEntry{Local: lp, Host: want[gp].Host}
+		f.fwd[gp] = forwardEntry{Local: lp, Host: want[gp].Host, Process: want[gp].Process}
 		changed = true
 		switch {
 		case readd[gp]:

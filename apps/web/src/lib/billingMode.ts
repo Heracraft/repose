@@ -117,7 +117,7 @@ export function footerLines(
 			// Memory: "Running 48 GB" did not say 48 GB of what (council r1).
 			return { label: 'Memory running', state: sizeGB(runningGB), link: false };
 		case 'none':
-			return noPlan('Choose a plan');
+			return { label: 'Plan', state: 'Choose a plan', link: true };
 		case 'waitlist':
 			return noPlan('On the waitlist');
 		case 'full':

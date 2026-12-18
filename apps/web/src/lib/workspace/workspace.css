@@ -10,20 +10,20 @@
 
 /* Eliminate outer page scrollbar & gutter when the full-viewport workspace mounts. */
 html:has(.ws-root),
-body:has(.ws-root),
-html:has(.ws-root):has(dialog.hk-dialog[open]) {
+body:has(.ws-root) {
+	--ws-root-bg: #f7f8fa;
 	height: 100dvh;
 	width: 100vw;
 	overflow: hidden;
 	overscroll-behavior: none;
 	scrollbar-gutter: auto;
-	background: #f7f8fa;
+	background: var(--ws-root-bg);
 }
 
 @media (prefers-color-scheme: dark) {
 	html:not(.light):not([data-theme='light']):has(.ws-root),
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) {
-		background: #08080b;
+		--ws-root-bg: #08080b;
 	}
 }
 
@@ -31,7 +31,17 @@ html[data-theme='dark']:has(.ws-root),
 html.dark:has(.ws-root),
 html[data-theme='dark'] body:has(.ws-root),
 html.dark body:has(.ws-root) {
-	background: #08080b;
+	--ws-root-bg: #08080b;
+}
+
+/* Keep layout.css's open-dialog rule from re-adding scrollbar-gutter or overriding
+   Workspace's root canvas color. Kept separate from html:has(.ws-root) above so
+   LightningCSS cannot merge it into a :is() that elevates light-mode specificity
+   above the dark-mode rules (causing a white bottom chin on Android Chrome). */
+html:has(.ws-root):has(dialog.hk-dialog[open]) {
+	overflow: hidden;
+	scrollbar-gutter: auto;
+	background: var(--ws-root-bg);
 }
 
 /* Compact, centered toasts for workspace feedback */
@@ -211,9 +221,9 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-modal-track-bg: #f2f4f7;
 	--ws-modal-thumb-bg: #ffffff;
 	--ws-modal-thumb-border: rgba(17, 17, 19, 0.08);
-	--ws-switch-off-bg: rgba(17, 17, 19, 0.12);
+	--ws-switch-off-bg: rgba(17, 17, 19, 0.14);
 	--ws-switch-off-border: transparent;
-	--ws-switch-on-bg: #27272a;
+	--ws-switch-on-bg: #111113;
 	--ws-switch-thumb-off: #ffffff;
 	--ws-switch-thumb-on: #ffffff;
 	--ws-switch-thumb-shadow: 0 1px 2px rgba(17, 17, 19, 0.22);
@@ -486,10 +496,10 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-modal-thumb-bg: #22222b;
 		--ws-modal-thumb-border: var(--ws-border-strong);
 		--ws-switch-off-bg: #262630;
-		--ws-switch-off-border: rgba(255, 255, 255, 0.24);
-		--ws-switch-on-bg: #52525e;
+		--ws-switch-off-border: rgba(255, 255, 255, 0.22);
+		--ws-switch-on-bg: #f4f4f6;
 		--ws-switch-thumb-off: #d4d4dc;
-		--ws-switch-thumb-on: #ffffff;
+		--ws-switch-thumb-on: #08080b;
 		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
 		--hk-rail-bg: #08080b;
@@ -713,10 +723,10 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-modal-thumb-bg: #22222b;
 	--ws-modal-thumb-border: var(--ws-border-strong);
 	--ws-switch-off-bg: #262630;
-	--ws-switch-off-border: rgba(255, 255, 255, 0.24);
-	--ws-switch-on-bg: #52525e;
+	--ws-switch-off-border: rgba(255, 255, 255, 0.22);
+	--ws-switch-on-bg: #f4f4f6;
 	--ws-switch-thumb-off: #d4d4dc;
-	--ws-switch-thumb-on: #ffffff;
+	--ws-switch-thumb-on: #08080b;
 	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
 	--hk-rail-bg: #08080b;

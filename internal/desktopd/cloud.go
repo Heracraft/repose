@@ -135,10 +135,14 @@ type cloudMachineRuntime struct {
 	target          cli.SSHTarget
 	lastMasterCheck time.Time
 	autoEnabled     bool
-	forwarder       desktopForwarder
-	reverser        *cli.DesktopReverseManager
-	bridge          *cli.DesktopBridgeSession
-	browserActive   bool
+	forwarder         desktopForwarder
+	reverser          *cli.DesktopReverseManager
+	bridge            *cli.DesktopBridgeSession
+	bridgeStarting    bool
+	bridgeStartGen    uint64
+	bridgeStartCancel context.CancelFunc
+	bridgePending     *BridgeStatus
+	browserActive     bool
 	browserMode     string // "ssh_vnc" | "gateway_ticket"
 	vncPassword     string // never logged or serialized
 	viewers         atomic.Int64
@@ -392,6 +396,13 @@ func detachRuntimeLocked(rt *cloudMachineRuntime) runtimeTeardown {
 		rt.autoCancel = nil
 	}
 	rt.autoConnecting = false
+	if rt.bridgeStartCancel != nil {
+		rt.bridgeStartCancel()
+		rt.bridgeStartCancel = nil
+	}
+	rt.bridgeStarting = false
+	rt.bridgeStartGen++
+	rt.bridgePending = nil
 	td := runtimeTeardown{
 		slug:      rt.slug,
 		target:    rt.target,
@@ -1411,6 +1422,7 @@ func (c *cloudBackend) newForwarderForSlug(target cli.SSHTarget, slug string) de
 				GuestHost:  e.GuestHost,
 				LaptopPort: e.LocalPort,
 				Remapped:   e.Remapped,
+				Process:    e.Process,
 				URL:        e.URL,
 				Status:     e.Status,
 				Error:      e.Error,
@@ -2120,35 +2132,48 @@ func (c *cloudBackend) BridgeStatus(_ context.Context, id string) (BridgeStatus,
 	c.mu.RLock()
 	rt := c.runtimes[slug]
 	var sess *cli.DesktopBridgeSession
+	var pending *BridgeStatus
 	if rt != nil {
 		sess = rt.bridge
+		if rt.bridgePending != nil {
+			cp := *rt.bridgePending
+			cp.Allow = append([]string{}, rt.bridgePending.Allow...)
+			cp.RecentNavs = append([]BridgeNavEntry{}, rt.bridgePending.RecentNavs...)
+			pending = &cp
+		}
 	}
 	c.mu.RUnlock()
 
-	if sess == nil {
-		return BridgeStatus{Machine: slug, State: "inactive", Allow: []string{}, RecentNavs: []BridgeNavEntry{}}, nil
+	if sess != nil {
+		return mapBridgeStatus(sess.Status()), nil
 	}
-	return mapBridgeStatus(sess.Status()), nil
+	if pending != nil {
+		return *pending, nil
+	}
+	return BridgeStatus{Machine: slug, State: "inactive", Allow: []string{}, RecentNavs: []BridgeNavEntry{}}, nil
 }
 
 func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeStartRequest) (BridgeStatus, error) {
-	if _, err := cli.ValidateBridgeAllow(req.Allow); err != nil {
+	normAllow, err := cli.ValidateBridgeAllow(req.Allow)
+	if err != nil {
 		return BridgeStatus{}, newHTTPError(http.StatusBadRequest, "invalid_argument", err.Error(), nil)
 	}
 	if err := cli.ValidateBridgeCDPURL(req.CDP); err != nil {
 		return BridgeStatus{}, newHTTPError(http.StatusBadRequest, "invalid_argument", err.Error(), nil)
 	}
-	p, err := c.resolveProject(ctx, id)
-	if err != nil {
-		return BridgeStatus{}, err
+
+	slug := c.lookupCachedSlug(id)
+	allowCopy := []string{}
+	if len(normAllow) > 0 {
+		allowCopy = append([]string(nil), normAllow...)
 	}
-	rt, err := c.ensureSSHForProject(ctx, p)
-	if err != nil {
-		return BridgeStatus{}, err
-	}
-	slug := p.Slug
 
 	c.mu.Lock()
+	rt := c.getOrCreateRuntimeLocked(slug)
+	if rt.bridgeStarting {
+		c.mu.Unlock()
+		return BridgeStatus{}, newHTTPError(http.StatusConflict, "bridge_held", fmt.Sprintf("Another bridge to %s is already starting.", slug), nil)
+	}
 	if rt.bridge != nil {
 		st := rt.bridge.Status()
 		if st.Active || st.State == "starting" || st.State == "waiting_chrome_approval" {
@@ -2156,46 +2181,152 @@ func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeSta
 			return BridgeStatus{}, newHTTPError(http.StatusConflict, "bridge_held", fmt.Sprintf("Another bridge to %s is already active.", slug), nil)
 		}
 	}
-	c.mu.Unlock()
 
-	env, _ := c.getEnv()
-	noBrowser := req.OpenInspect != nil && !*req.OpenInspect
-	sess, err := cli.StartDesktopBridge(ctx, env, slug, rt.target, cli.BridgeOptions{
-		Allow:       req.Allow,
-		CDP:         req.CDP,
-		UserDataDir: req.UserDataDir,
-		NoBrowser:   noBrowser,
-	}, func(st cli.DesktopBridgeStatus, nav *cli.DesktopBridgeNav) {
-		mapped := mapBridgeStatus(st)
-		var navEntry *BridgeNavEntry
-		if nav != nil {
-			navEntry = &BridgeNavEntry{
-				Timestamp: nav.Timestamp.UTC().Format(time.RFC3339),
-				Place:     nav.Place,
-				Blocked:   nav.Blocked,
-			}
-			if nav.Blocked {
-				c.hub.Publish("notification", slug, DesktopNotification{
-					ID: newID(), Kind: "bridge_blocked",
-					Title: slug + " · Chrome Bridge", Body: "Blocked navigation to " + nav.Place,
-					Machine: slug, Urgency: "normal", CreatedAt: nowRFC3339(),
-				})
-			}
-		}
-		c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: mapped, Nav: navEntry})
-	})
-	if err != nil {
-		if cli.IsBridgeHeldError(err) {
-			return BridgeStatus{}, newHTTPError(http.StatusConflict, "bridge_held", err.Error(), nil)
-		}
-		return BridgeStatus{}, mapCLIError(err)
+	// Fast-path check: reuse an already-warm SSH target without blocking on resolveProject / ssh -O check.
+	var warmTarget cli.SSHTarget
+	if rt.target.Valid() && c.pids[slug] > 0 && !rt.lastMasterCheck.IsZero() && time.Since(rt.lastMasterCheck) < wsMasterCheckCacheTTL {
+		warmTarget = rt.target
 	}
 
-	c.mu.Lock()
-	rt.bridge = sess
+	startCtx, startCancel := context.WithCancel(c.ctx)
+	rt.bridgeStartGen++
+	gen := rt.bridgeStartGen
+	rt.bridgeStarting = true
+	rt.bridgeStartCancel = startCancel
+	rt.bridge = nil
+	startingStatus := BridgeStatus{
+		Machine:    slug,
+		Active:     false,
+		State:      "starting",
+		Allow:      allowCopy,
+		RecentNavs: []BridgeNavEntry{},
+	}
+	pendingCopy := startingStatus
+	pendingCopy.Allow = append([]string{}, allowCopy...)
+	rt.bridgePending = &pendingCopy
 	c.mu.Unlock()
 
-	return mapBridgeStatus(sess.Status()), nil
+	c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: startingStatus})
+
+	// Launch project/SSH resolution and bridge startup asynchronously so the HTTP
+	// toggle returns { state: "starting" } immediately (< 20ms).
+	reqCopy := req
+	reqCopy.Allow = append([]string(nil), allowCopy...)
+	c.bgWG.Add(1)
+	go func() {
+		defer c.bgWG.Done()
+		defer startCancel()
+
+		publishStartErr := func(startErr error) {
+			if startCtx.Err() != nil {
+				c.mu.Lock()
+				if cur := c.runtimes[slug]; cur != nil && cur.bridgeStartGen == gen {
+					cur.bridgeStarting = false
+					cur.bridgeStartCancel = nil
+					cur.bridgePending = nil
+				}
+				c.mu.Unlock()
+				return
+			}
+			errMsg := ""
+			if startErr != nil {
+				errMsg = startErr.Error()
+			}
+			errStatus := BridgeStatus{
+				Machine:    slug,
+				Active:     false,
+				State:      "error",
+				Allow:      append([]string{}, allowCopy...),
+				Error:      errMsg,
+				RecentNavs: []BridgeNavEntry{},
+			}
+			c.mu.Lock()
+			if cur := c.runtimes[slug]; cur != nil && cur.bridgeStartGen == gen {
+				cur.bridgeStarting = false
+				cur.bridgeStartCancel = nil
+				errCopy := errStatus
+				cur.bridgePending = &errCopy
+			}
+			c.mu.Unlock()
+			c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: errStatus})
+		}
+
+		target := warmTarget
+		targetSlug := slug
+		if !target.Valid() {
+			p, perr := c.resolveProject(startCtx, id)
+			if perr != nil {
+				publishStartErr(perr)
+				return
+			}
+			targetSlug = p.Slug
+			ensuredRT, serr := c.ensureSSHForProject(startCtx, p)
+			if serr != nil {
+				publishStartErr(serr)
+				return
+			}
+			c.mu.RLock()
+			target = ensuredRT.target
+			c.mu.RUnlock()
+		}
+
+		if startCtx.Err() != nil {
+			publishStartErr(startCtx.Err())
+			return
+		}
+
+		env, _ := c.getEnv()
+		noBrowser := reqCopy.OpenInspect != nil && !*reqCopy.OpenInspect
+		sess, berr := cli.StartDesktopBridge(startCtx, env, targetSlug, target, cli.BridgeOptions{
+			Allow:       reqCopy.Allow,
+			CDP:         reqCopy.CDP,
+			UserDataDir: reqCopy.UserDataDir,
+			NoBrowser:   noBrowser,
+		}, func(st cli.DesktopBridgeStatus, nav *cli.DesktopBridgeNav) {
+			mapped := mapBridgeStatus(st)
+			var navEntry *BridgeNavEntry
+			if nav != nil {
+				navEntry = &BridgeNavEntry{
+					Timestamp: nav.Timestamp.UTC().Format(time.RFC3339),
+					Place:     nav.Place,
+					Blocked:   nav.Blocked,
+				}
+				if nav.Blocked {
+					c.hub.Publish("notification", targetSlug, DesktopNotification{
+						ID: newID(), Kind: "bridge_blocked",
+						Title: targetSlug + " · Chrome Bridge", Body: "Blocked navigation to " + nav.Place,
+						Machine: targetSlug, Urgency: "normal", CreatedAt: nowRFC3339(),
+					})
+				}
+			}
+			c.hub.Publish("bridge_updated", targetSlug, BridgeEvent{Status: mapped, Nav: navEntry})
+		})
+		if berr != nil {
+			publishStartErr(berr)
+			return
+		}
+
+		c.mu.Lock()
+		cur := c.runtimes[slug]
+		if cur == nil || cur.bridgeStartGen != gen || startCtx.Err() != nil {
+			c.mu.Unlock()
+			sess.Stop()
+			return
+		}
+		cur.bridgeStarting = false
+		cur.bridgeStartCancel = nil
+		cur.bridgePending = nil
+		cur.bridge = sess
+		if targetSlug != slug {
+			targetRT := c.getOrCreateRuntimeLocked(targetSlug)
+			targetRT.bridge = sess
+		}
+		curStatus := mapBridgeStatus(sess.Status())
+		c.mu.Unlock()
+		c.hub.Publish("bridge_updated", targetSlug, BridgeEvent{Status: curStatus})
+	}()
+
+	return startingStatus, nil
 }
 
 func (c *cloudBackend) BridgeStop(_ context.Context, id string) (BridgeStatus, error) {
@@ -2203,14 +2334,29 @@ func (c *cloudBackend) BridgeStop(_ context.Context, id string) (BridgeStatus, e
 	c.mu.Lock()
 	rt := c.runtimes[slug]
 	var sess *cli.DesktopBridgeSession
+	var cancelStart context.CancelFunc
+	hadPending := false
 	if rt != nil {
+		cancelStart = rt.bridgeStartCancel
+		rt.bridgeStartCancel = nil
+		hadPending = rt.bridgeStarting || rt.bridgePending != nil
+		rt.bridgeStarting = false
+		rt.bridgeStartGen++
+		rt.bridgePending = nil
 		sess = rt.bridge
 		rt.bridge = nil
 	}
 	c.mu.Unlock()
 
+	if cancelStart != nil {
+		cancelStart()
+	}
 	if sess == nil {
-		return BridgeStatus{Machine: slug, State: "inactive", Allow: []string{}, RecentNavs: []BridgeNavEntry{}}, nil
+		inactive := BridgeStatus{Machine: slug, State: "inactive", Allow: []string{}, RecentNavs: []BridgeNavEntry{}}
+		if hadPending {
+			c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: inactive})
+		}
+		return inactive, nil
 	}
 	return mapBridgeStatus(sess.Stop()), nil
 }
@@ -3321,6 +3467,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = targetQuery
 			pr.Out.Header.Set("Authorization", "Bearer "+tok)
+			pr.Out.Header.Del("Origin")
 		},
 		ModifyResponse: sanitizeWorkspaceProxyResponse,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {

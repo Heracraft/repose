@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	activateCarouselSlide,
 	closeMarkdownImageLightbox,
 	enhanceMarkdown,
 	subscribeMarkdownImageLightbox,
 	type FetchFsRawBlobFn,
 	type MarkdownImageLightboxPayload
 } from './diagrams';
-import { extractMarkdownHeadings, fsBlobCache } from './fs';
+import { extractMarkdownHeadings, fsBlobCache, normalizeFsEtag } from './fs';
 import {
 	handleMarkdownClick,
 	isCarouselFenceLanguage,
@@ -316,12 +317,11 @@ describe('Workspace Markdown parity', () => {
 		});
 
 		try {
+			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
 			await vi.waitFor(() => {
 				expect(fetchSpy).toHaveBeenCalledTimes(2);
+				expect(imgs[0].src).toBe(fakeUrl);
 			});
-
-			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
-			expect(imgs[0].src).toBe(fakeUrl);
 
 			// Simulate browser decode success on first image -> opens lightbox on click.
 			Object.defineProperty(imgs[0], 'naturalWidth', { value: 1440, configurable: true });
@@ -648,6 +648,526 @@ describe('Workspace Markdown parity', () => {
 			expect(img.classList.contains('ws-md-img--pending')).toBe(false);
 			expect(img.classList.contains('ws-md-img--broken')).toBe(false);
 			expect(img.hidden).toBe(false);
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('revalidates overwritten guest images via If-None-Match on fsBlobCache.markStale (304 keeps URL, 200 swaps URL) and normalizes fs-/raw- ETags', async () => {
+		expect(normalizeFsEtag('"fs-1a-200-999"')).toBe('1a-200-999');
+		expect(normalizeFsEtag('"raw-1a-200-999"')).toBe('1a-200-999');
+		expect(normalizeFsEtag('W/"raw-1a-200-999"')).toBe('1a-200-999');
+
+		const urls = ['blob:http://localhost/shot-v1', 'blob:http://localhost/shot-v2'];
+		let urlIdx = 0;
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => urls[urlIdx++] ?? 'blob:extra');
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let phase: 'initial' | 'unchanged' | 'overwritten' = 'initial';
+		const seenIfNoneMatch: Array<string | undefined> = [];
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async (_machine, _path, opts) => {
+			seenIfNoneMatch.push(opts?.ifNoneMatch);
+			if (phase === 'initial') {
+				return {
+					blob: new Blob([new Uint8Array([137, 80, 78, 71, 1])], { type: 'image/png' }),
+					contentType: 'image/png',
+					etag: '"raw-10-5-100"'
+				};
+			}
+			if (phase === 'unchanged') {
+				return {
+					blob: new Blob(),
+					contentType: '',
+					etag: '"raw-10-5-100"',
+					notModified: true
+				};
+			}
+			return {
+				blob: new Blob([new Uint8Array([137, 80, 78, 71, 2, 3])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: '"raw-10-6-200"'
+			};
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown('![Shot](/tmp/shot.png)', { baseDir: '/home/dev' });
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'kanali',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			const img = host.querySelector<HTMLImageElement>('img.ws-md-img')!;
+			await vi.waitFor(() => {
+				expect(img.src).toBe('blob:http://localhost/shot-v1');
+			});
+			expect(seenIfNoneMatch).toEqual([undefined]);
+
+			// Mark stale with unchanged file -> sends If-None-Match, gets 304, keeps blob v1 with zero revoke.
+			phase = 'unchanged';
+			fsBlobCache.markStale('kanali:');
+			await vi.waitFor(() => {
+				expect(fetchSpy).toHaveBeenCalledTimes(2);
+			});
+			expect(seenIfNoneMatch[1]).toBe('"raw-10-5-100"');
+			expect(img.src).toBe('blob:http://localhost/shot-v1');
+			expect(revokeSpy).not.toHaveBeenCalled();
+
+			// Overwrite file -> mark stale -> sends If-None-Match, gets 200 with new ETag -> swaps to blob v2!
+			phase = 'overwritten';
+			fsBlobCache.markStale('kanali:');
+			await vi.waitFor(() => {
+				expect(img.src).toBe('blob:http://localhost/shot-v2');
+			});
+			expect(seenIfNoneMatch[2]).toBe('"raw-10-5-100"');
+			expect(revokeSpy).toHaveBeenCalledWith('blob:http://localhost/shot-v1');
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('caches downloaded blob when <img> disconnects mid-fetch, paints replacement in 0ms, and keeps worker alive for remaining images', async () => {
+		let urlCounter = 0;
+		const createSpy = vi
+			.spyOn(URL, 'createObjectURL')
+			.mockImplementation(() => `blob:http://localhost/keep-${++urlCounter}`);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		const resolvers = new Map<
+			string,
+			(val: { blob: Blob; contentType: string; etag?: string }) => void
+		>();
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>((_machine, path) => {
+			return new Promise((resolve) => {
+				resolvers.set(path, resolve);
+			});
+		});
+
+		// Queue 6 images (> 4 workers) so remaining items depend on workers staying alive.
+		const paths = [
+			'/home/dev/img-1.png',
+			'/home/dev/img-2.png',
+			'/home/dev/img-3.png',
+			'/home/dev/img-4.png',
+			'/home/dev/img-5.png',
+			'/home/dev/img-6.png'
+		];
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(
+			paths.map((p, i) => `![Img ${i + 1}](${p})`).join('\n\n'),
+			{ baseDir: '/home/dev' }
+		);
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-disconnect',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			// Initial 4 workers start on the newest 4 images (img-6, img-5, img-4, img-3).
+			await vi.waitFor(() => {
+				expect(resolvers.size).toBe(4);
+			});
+
+			// Disconnect all 4 active <img> elements mid-fetch (simulating streaming DOM replacement).
+			const initialImgs = Array.from(host.querySelectorAll<HTMLImageElement>('img.ws-md-img'));
+			for (const img of initialImgs.slice(2)) {
+				img.remove();
+			}
+
+			// Mount a replacement <img> for /home/dev/img-6.png before its fetch resolves.
+			const replacementWrap = document.createElement('div');
+			replacementWrap.innerHTML = renderMarkdown('![Img 6 Replacement](/home/dev/img-6.png)', {
+				baseDir: '/home/dev'
+			});
+			const replacementImg = replacementWrap.querySelector<HTMLImageElement>('img.ws-md-img')!;
+			host.appendChild(replacementImg);
+
+			// Resolve the 4 in-flight fetches for the disconnected images.
+			for (const p of ['/home/dev/img-6.png', '/home/dev/img-5.png', '/home/dev/img-4.png', '/home/dev/img-3.png']) {
+				resolvers.get(p)?.({
+					blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+					contentType: 'image/png',
+					etag: `etag-${p}`
+				});
+			}
+
+			// Blob MUST have been cached despite disconnect, painting replacement <img> immediately.
+			await vi.waitFor(() => {
+				expect(fsBlobCache.peek('demo-disconnect:raw:/home/dev/img-6.png')).toBeDefined();
+				expect(replacementImg.src).toBe(
+					fsBlobCache.peek('demo-disconnect:raw:/home/dev/img-6.png')!.url
+				);
+			});
+
+			// Workers MUST stay alive and pick up remaining connected images (img-2 and img-1)!
+			await vi.waitFor(() => {
+				expect(resolvers.has('/home/dev/img-2.png')).toBe(true);
+				expect(resolvers.has('/home/dev/img-1.png')).toBe(true);
+			});
+			for (const p of ['/home/dev/img-2.png', '/home/dev/img-1.png']) {
+				resolvers.get(p)?.({
+					blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+					contentType: 'image/png',
+					etag: `etag-${p}`
+				});
+			}
+			await vi.waitFor(() => {
+				expect(initialImgs[0].src).toMatch(/^blob:/);
+				expect(initialImgs[1].src).toMatch(/^blob:/);
+			});
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('deduplicates concurrent fetches for the same image path into a single network call and preserves absolute fetches across worktree changes', async () => {
+		const fakeUrl = 'blob:http://localhost/dedup-1';
+		const createSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue(fakeUrl);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		let resolveFetch:
+			| ((val: { blob: Blob; contentType: string; etag?: string }) => void)
+			| undefined;
+		let aborted = false;
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>((_machine, _path, opts) => {
+			opts?.signal?.addEventListener('abort', () => {
+				aborted = true;
+			});
+			return new Promise((resolve) => {
+				resolveFetch = resolve;
+			});
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(
+			['![Copy A](/home/dev/shared.png)', '', '![Copy B](/home/dev/shared.png)'].join('\n'),
+			{ baseDir: '/home/dev' }
+		);
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-dedup',
+			worktree: '/home/dev/wt-1',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(resolveFetch).toBeDefined();
+			});
+			// Two <img> tags pointing to the same path must collapse into exactly 1 network call.
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+			// Switching worktree must NOT abort an in-flight absolute guest path download.
+			enhanced.update({
+				machine: 'demo-dedup',
+				worktree: '/home/dev/wt-2',
+				fetchBlob: fetchSpy
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(aborted).toBe(false);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+			resolveFetch?.({
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: 'etag-shared'
+			});
+
+			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
+			await vi.waitFor(() => {
+				expect(imgs[0].src).toBe(fakeUrl);
+				expect(imgs[1].src).toBe(fakeUrl);
+			});
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('hydrates only the active carousel slide eagerly and hydrates target + prefetches next slide on slide switch', async () => {
+		let urlCounter = 0;
+		const createSpy = vi
+			.spyOn(URL, 'createObjectURL')
+			.mockImplementation(() => `blob:http://localhost/slide-${++urlCounter}`);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		const fetchOrder: string[] = [];
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async (_machine, path) => {
+			fetchOrder.push(path);
+			return {
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: `etag-${path}`
+			};
+		});
+
+		const md = [
+			'````carousel',
+			'![Slide 1](/home/dev/slides/s1.png)',
+			'<!-- slide -->',
+			'![Slide 2](/home/dev/slides/s2.png)',
+			'<!-- slide -->',
+			'![Slide 3](/home/dev/slides/s3.png)',
+			'````'
+		].join('\n');
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(md, { baseDir: '/home/dev' });
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-carousel',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			// Only active slide 0 hydrates initially; hidden slides s2 and s3 are skipped!
+			const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
+			await vi.waitFor(() => {
+				expect(imgs[0].src).toMatch(/^blob:/);
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(fetchOrder).toEqual(['/home/dev/slides/s1.png']);
+			expect(imgs[1].getAttribute('src')).toBeNull();
+			expect(imgs[2].getAttribute('src')).toBeNull();
+
+			// Switching to slide 1 hydrates s2 first, then prefetches s3 strictly after s2!
+			const carousel = host.querySelector<HTMLElement>('[data-ws-carousel]')!;
+			activateCarouselSlide(carousel, 1);
+
+			await vi.waitFor(() => {
+				expect(imgs[1].src).toMatch(/^blob:/);
+				expect(imgs[2].src).toMatch(/^blob:/);
+			});
+			expect(fetchOrder).toEqual([
+				'/home/dev/slides/s1.png',
+				'/home/dev/slides/s2.png',
+				'/home/dev/slides/s3.png'
+			]);
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('keeps stale revalidations strictly below fresh unhydrated images and ignores scrolled-off stale images', async () => {
+		let urlCounter = 0;
+		const createSpy = vi
+			.spyOn(URL, 'createObjectURL')
+			.mockImplementation(() => `blob:http://localhost/prio-${++urlCounter}`);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		// Pre-populate cache with two stale entries: one visible, one far off-screen.
+		fsBlobCache.set(
+			'demo-prio:raw:/home/dev/stale-visible.png',
+			new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+			'"raw-vis-1"'
+		);
+		fsBlobCache.set(
+			'demo-prio:raw:/home/dev/stale-offscreen.png',
+			new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+			'"raw-off-1"'
+		);
+		fsBlobCache.markStale('demo-prio:');
+
+		const fetchOrder: Array<{ path: string; ifNoneMatch?: string }> = [];
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>(async (_machine, path, opts) => {
+			fetchOrder.push({ path, ifNoneMatch: opts?.ifNoneMatch });
+			if (opts?.ifNoneMatch) {
+				return {
+					blob: new Blob(),
+					contentType: '',
+					etag: opts.ifNoneMatch,
+					notModified: true
+				};
+			}
+			return {
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: '"raw-fresh-1"'
+			};
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown(
+			[
+				'![Offscreen Stale](/home/dev/stale-offscreen.png)',
+				'',
+				'![Visible Stale](/home/dev/stale-visible.png)',
+				'',
+				'![Fresh Visible](/home/dev/fresh-visible.png)'
+			].join('\n'),
+			{ baseDir: '/home/dev' }
+		);
+		document.body.appendChild(host);
+
+		const imgs = host.querySelectorAll<HTMLImageElement>('img.ws-md-img');
+		// Place img[0] far above viewport (-2500px), img[1] and img[2] inside viewport (100..500px).
+		vi.spyOn(imgs[0], 'getBoundingClientRect').mockReturnValue({
+			top: -2500,
+			bottom: -2300,
+			left: 0,
+			right: 400,
+			width: 400,
+			height: 200,
+			x: 0,
+			y: -2500,
+			toJSON: () => ({})
+		});
+		vi.spyOn(imgs[1], 'getBoundingClientRect').mockReturnValue({
+			top: 100,
+			bottom: 300,
+			left: 0,
+			right: 400,
+			width: 400,
+			height: 200,
+			x: 0,
+			y: 100,
+			toJSON: () => ({})
+		});
+		vi.spyOn(imgs[2], 'getBoundingClientRect').mockReturnValue({
+			top: 320,
+			bottom: 520,
+			left: 0,
+			right: 400,
+			width: 400,
+			height: 200,
+			x: 0,
+			y: 320,
+			toJSON: () => ({})
+		});
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-prio',
+			worktree: '/home/dev',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(fetchOrder).toHaveLength(2);
+			});
+			// Fresh unhydrated image MUST run strictly before visible stale revalidation,
+			// and off-screen stale image MUST NOT be revalidated!
+			expect(fetchOrder[0]).toEqual({
+				path: '/home/dev/fresh-visible.png',
+				ifNoneMatch: undefined
+			});
+			expect(fetchOrder[1]).toEqual({
+				path: '/home/dev/stale-visible.png',
+				ifNoneMatch: '"raw-vis-1"'
+			});
+			// Subsequent markStale must NOT strip wsImgHydratedKey on scrolled-off images.
+			imgs[0].dataset.wsImgHydratedKey = 'demo-prio\0\0/home/dev/stale-offscreen.png';
+			fsBlobCache.markStale('demo-prio:');
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(imgs[0].dataset.wsImgHydratedKey).toBe('demo-prio\0\0/home/dev/stale-offscreen.png');
+		} finally {
+			enhanced.destroy();
+			host.remove();
+			createSpy.mockRestore();
+			revokeSpy.mockRestore();
+		}
+	});
+
+	it('does not write an aborted relative-path fetch into fsBlobCache after a worktree switch', async () => {
+		let urlCounter = 0;
+		const createSpy = vi
+			.spyOn(URL, 'createObjectURL')
+			.mockImplementation(() => `blob:http://localhost/wt-abort-${++urlCounter}`);
+		const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+		const resolvers: Array<{
+			worktree: string | undefined;
+			resolve: (val: { blob: Blob; contentType: string; etag?: string }) => void;
+		}> = [];
+		const fetchSpy = vi.fn<FetchFsRawBlobFn>((_machine, _path, opts) => {
+			// Deliberately ignore opts.signal abort and hold the promise so we can resolve the
+			// old worktree's fetch AFTER the worktree switch aborted relImgAbort.
+			return new Promise((resolve) => {
+				resolvers.push({ worktree: opts?.worktree, resolve });
+			});
+		});
+
+		const host = document.createElement('div');
+		host.className = 'ws-md';
+		host.innerHTML = renderMarkdown('![Relative shot](docs/shot.png)');
+		document.body.appendChild(host);
+
+		const enhanced = enhanceMarkdown(host, {
+			machine: 'demo-wt-abort',
+			worktree: '/home/dev/wt-old',
+			fetchBlob: fetchSpy
+		});
+
+		try {
+			await vi.waitFor(() => {
+				expect(resolvers).toHaveLength(1);
+			});
+			expect(resolvers[0].worktree).toBe('/home/dev/wt-old');
+
+			// Switch worktree -> aborts relImgAbort for the old fetch and starts a new fetch for wt-new.
+			enhanced.update({
+				machine: 'demo-wt-abort',
+				worktree: '/home/dev/wt-new',
+				fetchBlob: fetchSpy
+			});
+			await vi.waitFor(() => {
+				expect(resolvers).toHaveLength(2);
+			});
+			expect(resolvers[1].worktree).toBe('/home/dev/wt-new');
+
+			// Now resolve the OLD aborted fetch first — it MUST NOT populate fsBlobCache!
+			resolvers[0].resolve({
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: '"etag-old-wt"'
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+
+			expect(fsBlobCache.peek('demo-wt-abort:raw:docs/shot.png')).toBeUndefined();
+
+			// Resolving the NEW worktree's fetch DOES populate fsBlobCache with the new ETag.
+			resolvers[1].resolve({
+				blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+				contentType: 'image/png',
+				etag: '"etag-new-wt"'
+			});
+			await vi.waitFor(() => {
+				expect(fsBlobCache.peek('demo-wt-abort:raw:docs/shot.png')?.etag).toBe('"etag-new-wt"');
+			});
 		} finally {
 			enhanced.destroy();
 			host.remove();

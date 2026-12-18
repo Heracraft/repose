@@ -54,13 +54,11 @@ test.describe('cardless 7-day Cloud Solo trial end-to-end', () => {
 
 		await signIn(page);
 
-		// 1. /billing shows the cardless 7-day Solo trial banner with direct start button.
+		// 1. /billing shows the cardless 7-day trial banner with direct start button.
 		await page.goto('/billing');
 		const offer = page.getByTestId('cloud-trial-offer');
 		await expect(offer).toBeVisible();
-		await expect(offer).toContainText('7 days free with no card');
-		await expect(offer).toContainText('50 GB disk');
-		await expect(offer).toContainText('25 GB egress');
+		await expect(offer).toContainText('7-day free trial with no card');
 
 		await maybeShot(page, 'billing-offer', 'light', { width: 1440, height: 900 });
 		await maybeShot(page, 'billing-offer', 'dark', { width: 1440, height: 900 });

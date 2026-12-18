@@ -276,6 +276,27 @@
 		}
 	}
 
+	function formatAgentSummary(srv: MCPServerItem): string {
+		const total = ALL_MCP_AGENTS.length;
+		const synced = ALL_MCP_AGENTS.filter((ag) => srv.agents.includes(ag)).length;
+		if (synced === total) return `${total} agents`;
+		return `${synced}/${total} agents`;
+	}
+
+	function formatAgentTooltip(srv: MCPServerItem): string {
+		const syncedNames = ALL_MCP_AGENTS.filter((ag) => srv.agents.includes(ag)).map(
+			mcpAgentShortLabel
+		);
+		const skippedNames = ALL_MCP_AGENTS.filter((ag) => !srv.agents.includes(ag)).map((ag) => {
+			const reason = srv.skipped?.[ag];
+			return reason ? `${mcpAgentShortLabel(ag)} (${reason})` : mcpAgentShortLabel(ag);
+		});
+		const parts: string[] = [];
+		if (syncedNames.length > 0) parts.push(`Synced: ${syncedNames.join(', ')}`);
+		if (skippedNames.length > 0) parts.push(`Skipped: ${skippedNames.join(', ')}`);
+		return parts.join(' · ') || 'No agents synced';
+	}
+
 	async function copySecretCommand(secretName: string): Promise<void> {
 		const cmd = `repose secrets set ${secretName}`;
 		try {
@@ -287,13 +308,12 @@
 	}
 </script>
 
-<datalist id="mcp-available-secrets">
-	{#each availableSecrets as secretName (secretName)}
-		<option value={secretName}></option>
-	{/each}
-</datalist>
-
 <section class="mcp-sec" aria-label="MCP servers">
+	<datalist id="mcp-available-secrets">
+		{#each availableSecrets as secretName (secretName)}
+			<option value={secretName}></option>
+		{/each}
+	</datalist>
 	<div class="mcp-head">
 		<div class="mcp-head-lead">
 			<h3 class="mcp-title">MCP servers</h3>
@@ -428,8 +448,13 @@
 								aria-expanded={extraHeadersOpen}
 								onclick={() => (extraHeadersOpen = !extraHeadersOpen)}
 							>
-								<Icons name={extraHeadersOpen ? 'chevron-down' : 'chevron-right'} size={12} />
-								<span>Extra headers ({draft.headers.length})</span>
+								<span class="mcp-disc-chev" class:is-open={extraHeadersOpen} aria-hidden="true">
+									<Icons name="chevron-right" size={12} />
+								</span>
+								<span>Extra headers</span>
+								{#if draft.headers.length > 0}
+									<span class="mcp-disc-meta ws-tabular">{draft.headers.length}</span>
+								{/if}
 							</button>
 							{#if extraHeadersOpen}
 								<button
@@ -605,10 +630,26 @@
 						<div class="mcp-row" class:is-disabled={!srv.enabled}>
 							<div class="mcp-row-top">
 								<div class="mcp-row-title-col">
-									<div class="mcp-row-name-line">
-										<span class="mcp-name ws-mono">{srv.name}</span>
-										<span class="mcp-tag mcp-tag--source">{mcpSourceLabel(srv.source)}</span>
-										<span class="mcp-tag">{mcpTransportLabel(srv.transport)}</span>
+									<span class="mcp-name ws-mono">{srv.name}</span>
+									<div class="mcp-meta-line">
+										<span>{mcpSourceLabel(srv.source)} · {mcpTransportLabel(srv.transport)}</span>
+										<span aria-hidden="true">·</span>
+										<span
+											class="mcp-agent-summary ws-tabular"
+											title={formatAgentTooltip(srv)}
+										>
+											{formatAgentSummary(srv)}
+										</span>
+										{#if srv.editable && srv.status !== 'ready'}
+											<span aria-hidden="true">·</span>
+											<span
+												class="mcp-status"
+												class:is-warn={srv.status === 'needs_secret' || srv.status === 'needs_grant'}
+												class:is-err={srv.status === 'error'}
+											>
+												{mcpStatusLabel(srv.status)}
+											</span>
+										{/if}
 									</div>
 									{#if srv.checkout}
 										<span class="mcp-target ws-mono" title={srv.checkout}>{srv.checkout}</span>
@@ -631,12 +672,13 @@
 											role="switch"
 											aria-checked={srv.enabled}
 											aria-label={srv.enabled ? `Disable ${srv.name}` : `Enable ${srv.name}`}
-											class="mcp-switch ws-interactive"
-											class:is-on={srv.enabled}
+											class="mcp-switch-btn ws-interactive"
 											disabled={isBusy}
 											onclick={() => void toggleServer(srv)}
 										>
-											<span class="mcp-switch-thumb"></span>
+											<span class="mcp-switch" class:is-on={srv.enabled} aria-hidden="true">
+												<span class="mcp-switch-thumb"></span>
+											</span>
 										</button>
 										<button
 											type="button"
@@ -682,31 +724,6 @@
 									</button>
 								</div>
 							{/if}
-
-							<div class="mcp-agents-row" aria-label="Synced agents">
-								{#each ALL_MCP_AGENTS as ag (ag)}
-									{@const synced = srv.agents.includes(ag)}
-									{@const skipReason = srv.skipped?.[ag]}
-									<span
-										class="mcp-agent-badge"
-										class:is-synced={synced}
-										title={synced
-											? `Synced to ${mcpAgentShortLabel(ag)}`
-											: skipReason || `Not synced to ${mcpAgentShortLabel(ag)}`}
-									>
-										{mcpAgentShortLabel(ag)}
-									</span>
-								{/each}
-								{#if srv.editable}
-									<span
-										class="mcp-status mcp-status--inline"
-										class:is-warn={srv.status === 'needs_secret' || srv.status === 'needs_grant'}
-										class:is-err={srv.status === 'error'}
-									>
-										{mcpStatusLabel(srv.status)}
-									</span>
-								{/if}
-							</div>
 						</div>
 					{/each}
 				</div>
@@ -722,8 +739,11 @@
 						aria-expanded={showManaged}
 						onclick={() => (showManaged = !showManaged)}
 					>
-						<Icons name={showManaged ? 'chevron-down' : 'chevron-right'} size={12} />
-						<span>Repose connectors &amp; built-in ({managedServers.length})</span>
+						<span class="mcp-disc-chev" class:is-open={showManaged} aria-hidden="true">
+							<Icons name="chevron-right" size={13} />
+						</span>
+						<span>Repose connectors &amp; built-in</span>
+						<span class="mcp-disc-meta ws-tabular">{managedServers.length}</span>
 					</button>
 
 					{#if showManaged}
@@ -731,9 +751,18 @@
 							{#each managedServers as srv (mcpItemKey(srv))}
 								<div class="mcp-row mcp-row--compact">
 									<div class="mcp-row-top">
-										<div class="mcp-row-name-line">
+										<div class="mcp-row-title-col">
 											<span class="mcp-name ws-mono">{srv.name}</span>
-											<span class="mcp-tag mcp-tag--source">{mcpSourceLabel(srv.source)}</span>
+											<div class="mcp-meta-line">
+												<span>{mcpSourceLabel(srv.source)}</span>
+												<span aria-hidden="true">·</span>
+												<span
+													class="mcp-agent-summary ws-tabular"
+													title={formatAgentTooltip(srv)}
+												>
+													{formatAgentSummary(srv)}
+												</span>
+											</div>
 										</div>
 										<span
 											class="mcp-status"
@@ -742,21 +771,6 @@
 										>
 											{mcpStatusLabel(srv.status)}
 										</span>
-									</div>
-									<div class="mcp-agents-row" aria-label="Synced agents">
-										{#each ALL_MCP_AGENTS as ag (ag)}
-											{@const synced = srv.agents.includes(ag)}
-											{@const skipReason = srv.skipped?.[ag]}
-											<span
-												class="mcp-agent-badge"
-												class:is-synced={synced}
-												title={synced
-													? `Synced to ${mcpAgentShortLabel(ag)}`
-													: skipReason || `Not synced to ${mcpAgentShortLabel(ag)}`}
-											>
-												{mcpAgentShortLabel(ag)}
-											</span>
-										{/each}
 									</div>
 								</div>
 							{/each}
@@ -787,9 +801,7 @@
 	.mcp-sec {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
-		padding-top: 12px;
-		border-top: 1px solid var(--ws-border-soft);
+		gap: 8px;
 		min-width: 0;
 	}
 
@@ -1112,14 +1124,6 @@
 		flex: 1 1 auto;
 	}
 
-	.mcp-row-name-line {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 5px;
-		min-width: 0;
-	}
-
 	.mcp-name {
 		font-size: var(--ws-text-md);
 		font-weight: 500;
@@ -1129,22 +1133,19 @@
 		white-space: nowrap;
 	}
 
-	.mcp-tag {
-		display: inline-flex;
+	.mcp-meta-line {
+		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		height: 18px;
-		padding: 0 6px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
-		border: 1px solid var(--ws-border-soft);
-		color: var(--ws-ink-2);
+		gap: 5px;
 		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		white-space: nowrap;
+		color: var(--ws-ink-3);
+		min-width: 0;
 	}
 
-	.mcp-tag--source {
-		color: var(--ws-ink);
+	.mcp-agent-summary {
+		color: var(--ws-ink-3);
+		white-space: nowrap;
 	}
 
 	.mcp-target {
@@ -1163,6 +1164,7 @@
 	}
 
 	.mcp-ghost-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
@@ -1177,22 +1179,43 @@
 		cursor: pointer;
 	}
 
+	.mcp-switch-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		cursor: pointer;
+		flex: none;
+	}
+	.mcp-switch-btn:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
 	/* Compact switch using workspace.css switch tokens */
 	.mcp-switch {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		width: 32px;
+		width: 30px;
 		height: 18px;
 		padding: 2px;
-		border: 1px solid var(--ws-switch-off-border);
+		box-sizing: border-box;
+		border: 0;
 		border-radius: var(--ws-radius-pill);
 		background: var(--ws-switch-off-bg);
-		cursor: pointer;
+		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
 		flex: none;
+		transition:
+			background-color 140ms var(--ws-ease),
+			box-shadow 140ms var(--ws-ease);
 	}
 	.mcp-switch.is-on {
 		background: var(--ws-switch-on-bg);
+		box-shadow: none;
 	}
 
 	.mcp-switch-thumb {
@@ -1202,11 +1225,13 @@
 		background: var(--ws-switch-thumb-off);
 		box-shadow: var(--ws-switch-thumb-shadow);
 		transform: translateX(0);
-		transition: transform var(--ws-dur-hover) var(--ws-ease);
+		transition:
+			transform 140ms var(--ws-ease),
+			background-color 140ms var(--ws-ease);
 	}
 	.mcp-switch.is-on .mcp-switch-thumb {
 		background: var(--ws-switch-thumb-on);
-		transform: translateX(14px);
+		transform: translateX(12px);
 	}
 
 	.mcp-secret-bar {
@@ -1229,6 +1254,7 @@
 	}
 
 	.mcp-copy-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
@@ -1244,42 +1270,11 @@
 		white-space: nowrap;
 	}
 
-	.mcp-agents-row {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 4px;
-		min-width: 0;
-	}
-
-	.mcp-agent-badge {
-		display: inline-flex;
-		align-items: center;
-		height: 18px;
-		padding: 0 6px;
-		border-radius: var(--ws-radius-sm);
-		border: 1px dashed var(--ws-border-soft);
-		background: transparent;
-		color: var(--ws-ink-muted);
-		font-size: var(--ws-text-xs);
-		font-weight: 400;
-	}
-	.mcp-agent-badge.is-synced {
-		border-style: solid;
-		border-color: var(--ws-border-soft);
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
-		font-weight: 500;
-	}
-
 	.mcp-status {
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		color: var(--ws-ink-3);
 		white-space: nowrap;
-	}
-	.mcp-status--inline {
-		margin-left: auto;
 	}
 	.mcp-status.is-warn {
 		color: var(--hk-warn);
@@ -1293,16 +1288,35 @@
 	}
 
 	.mcp-disclosure {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
 		padding: 2px 0;
 		border: 0;
 		background: transparent;
-		color: var(--ws-ink-3);
-		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
+	}
+
+	.mcp-disc-chev {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+		transition: transform var(--ws-dur-hover, 120ms) var(--ws-ease);
+	}
+	.mcp-disc-chev.is-open {
+		transform: rotate(90deg);
+	}
+
+	.mcp-disc-meta {
+		font-weight: 400;
+		color: var(--ws-ink-3);
+		margin-left: 2px;
 	}
 
 	@media (hover: hover) and (pointer: fine) {
@@ -1335,27 +1349,51 @@
 		}
 	}
 
-	/* 44px touch targets on mobile */
+	/* 44px touch targets on mobile without inflating compact controls */
 	@media (max-width: 767.98px) {
-		.mcp-add-btn,
 		.mcp-input,
 		.mcp-primary-btn,
-		.mcp-subtle-btn,
-		.mcp-ghost-btn,
-		.mcp-icon-btn,
-		.mcp-kind-btn,
-		.mcp-copy-btn,
-		.mcp-disclosure {
-			min-height: 44px;
+		.mcp-subtle-btn {
+			min-height: 40px;
 		}
-		.mcp-kv-inputs {
-			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px;
+		.mcp-add-btn,
+		.mcp-kind-btn {
+			position: relative;
+			min-height: 32px;
 		}
-		.mcp-env-row {
-			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 44px;
+		.mcp-add-btn::after,
+		.mcp-kind-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
+		}
+		.mcp-ghost-btn::after {
+			content: '';
+			position: absolute;
+			inset: -9px -4px;
+		}
+		.mcp-copy-btn::after {
+			content: '';
+			position: absolute;
+			inset: -11px -4px;
+		}
+		.mcp-disclosure::after {
+			content: '';
+			position: absolute;
+			inset: -10px -8px;
+		}
+		.mcp-switch-btn::after {
+			content: '';
+			position: absolute;
+			inset: -13px -7px;
 		}
 		.mcp-icon-btn {
-			width: 44px;
+			position: relative;
+		}
+		.mcp-icon-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px;
 		}
 		.mcp-row-top {
 			flex-direction: column;

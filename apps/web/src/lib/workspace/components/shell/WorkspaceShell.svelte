@@ -3,6 +3,15 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
+	import { trialOffer } from '$lib/components/projects/startOptions';
+	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
+	import {
+		browserStorage,
+		dismissed,
+		readSeen,
+		workspaceAutoOpen,
+		writeSeen
+	} from '$lib/components/project/onboarding';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import LeftRail from './LeftRail.svelte';
@@ -33,6 +42,40 @@
 		!isMobile && workspaceStore.inspectorMode !== null && workspaceStore.inspectorFullWidth
 	);
 	let isMachineInspector = $derived(workspaceStore.inspectorMode === 'machine');
+
+	let workspaceGuideOpen = $state(false);
+	let workspaceGuideChecked = false;
+
+	$effect(() => {
+		if (!workspaceMode.isHosted || !workspaceStore.initialized) return;
+		if (workspaceStore.machines.length > 0) {
+			workspaceGuideOpen = false;
+			workspaceGuideChecked = true;
+			return;
+		}
+		if (workspaceGuideChecked) return;
+		workspaceGuideChecked = true;
+		if (workspaceAutoOpen(workspaceStore.machines.length, readSeen(browserStorage()))) {
+			workspaceGuideOpen = true;
+		}
+	});
+
+	const guideGithubTrialHref = $derived.by(() => {
+		if (!workspaceMode.isHosted) return undefined;
+		const ct = billingStore.info?.cloud_trial ?? billingStore.me?.billing?.cloud_trial;
+		if (trialOffer(ct) !== 'github') return undefined;
+		return `${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=/workspace`;
+	});
+
+	function closeWorkspaceGuide(): void {
+		workspaceGuideOpen = false;
+		const storage = browserStorage();
+		writeSeen(storage, dismissed(readSeen(storage), 'workspace-first'));
+	}
+
+	function openWorkspaceGuide(): void {
+		workspaceGuideOpen = true;
+	}
 
 	onMount(() => {
 		if (workspaceMode.isHosted) {
@@ -199,7 +242,7 @@
 						<MobileInboxView />
 					{:else if mobileView === 'chat'}
 						<section class="ws-canvas-slot" aria-label="Agent conversation">
-							<AgentCanvas />
+							<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
 						</section>
 					{:else if mobileView === 'preview'}
 						<div class="ws-mob-pane">
@@ -221,7 +264,7 @@
 				{/if}
 			{:else}
 				<section class="ws-canvas-slot" aria-label="Agent conversation">
-					<AgentCanvas />
+					<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
 				</section>
 			{/if}
 		</div>
@@ -266,6 +309,14 @@
 	<NewMachineModal />
 	<DiagramLightbox />
 	<MarkdownImageLightbox />
+	<OnboardingOverlay
+		bind:open={workspaceGuideOpen}
+		mode="workspace-first"
+		primaryLabel="Done"
+		secondaryLabel={guideGithubTrialHref ? 'Connect GitHub for a free trial' : undefined}
+		secondaryHref={guideGithubTrialHref}
+		onclose={closeWorkspaceGuide}
+	/>
 
 	{#if children}
 		<div class="ws-route-sync" hidden>

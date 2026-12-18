@@ -659,6 +659,16 @@ func (s *Server) serveFSFile(
 	writeFSJSON(w, http.StatusOK, etag, resp)
 }
 
+// discoverFSWorktrees returns git worktrees using the runner's short-TTL
+// coalesced cache when available so parallel /fs/raw requests never spawn
+// redundant `git worktree list` subprocesses.
+func (s *Server) discoverFSWorktrees(ctx context.Context) []Worktree {
+	if s.runner != nil {
+		return s.runner.discoverWorktreesCached(ctx, s.repoRoot)
+	}
+	return DiscoverWorktrees(ctx, s.repoRoot)
+}
+
 // handleFSRaw handles GET /api/v1/machines/{m}/fs/raw.
 func (s *Server) handleFSRaw(w http.ResponseWriter, r *http.Request) {
 	m := r.PathValue("m")
@@ -676,10 +686,35 @@ func (s *Server) handleFSRaw(w http.ResponseWriter, r *http.Request) {
 	wtReq := q.Get("worktree")
 	forceDownload := parseBoolParam(q.Get("download"))
 
-	worktrees := DiscoverWorktrees(r.Context(), s.repoRoot)
-	roots := s.buildFSRootSet(worktrees)
-
-	resolved, err := s.resolveFSPath(rawPath, wtReq, worktrees, roots, true)
+	var (
+		roots    fsRootSet
+		resolved resolvedFSPath
+		err      error
+	)
+	trimmedWT := strings.TrimSpace(wtReq)
+	trimmedPath := strings.TrimSpace(rawPath)
+	usedFastPath := false
+	// Skip worktree discovery completely when no explicit worktree was requested
+	// and the path resolves inside the fast roots ($HOME, /tmp, attachments, repoRoot).
+	if trimmedWT == "" && trimmedPath != "" {
+		fastRoots := s.buildFSRootSet(nil)
+		resolved, err = s.resolveFSPath(rawPath, "", nil, fastRoots, true)
+		if err == nil {
+			roots = fastRoots
+			usedFastPath = true
+		} else {
+			var apiErr *fsAPIError
+			if !errors.As(err, &apiErr) || apiErr.code != "outside_allowed_roots" || isHardDeniedPath(filepath.Clean(trimmedPath)) {
+				roots = fastRoots
+				usedFastPath = true
+			}
+		}
+	}
+	if !usedFastPath {
+		worktrees := s.discoverFSWorktrees(r.Context())
+		roots = s.buildFSRootSet(worktrees)
+		resolved, err = s.resolveFSPath(rawPath, wtReq, worktrees, roots, true)
+	}
 	if err != nil {
 		writeFSError(w, err)
 		return
@@ -725,6 +760,10 @@ func (s *Server) handleFSRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) || etagMatches(r.Header.Get("If-None-Match"), buildFSETag("fs", st, false, false, 0, 0)) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	if inlineRaster {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", safeName))

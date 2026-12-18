@@ -2,14 +2,20 @@
 	import { tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
+	import { billingStore } from '$lib/billing.svelte';
+	import { trialOffer } from '$lib/components/projects/startOptions';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import CommandList from '$lib/hk/CommandList.svelte';
+	import { INSTALL_COMMAND } from '$lib/links';
 	import * as api from '$lib/workspace/api';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
 	import {
 		countActiveThreadsForMachine,
 		restartMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { isComposerLocked } from '$lib/workspace/newMachine';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
@@ -25,7 +31,7 @@
 		parseTurnPeerMessage
 	} from '$lib/workspace/relayUi';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
-	import { splitStableMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
+	import { splitAssistantMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AttachmentRef,
@@ -46,6 +52,8 @@
 	import RewindDialog from './RewindDialog.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
 	import WorkLogFold from './WorkLogFold.svelte';
+
+	let { onOpenSetupGuide }: { onOpenSetupGuide?: () => void } = $props();
 
 	const STARTER_CARDS = [
 		{
@@ -174,6 +182,18 @@
 			!isLoadingUncachedThread &&
 			!showCenteredWake &&
 			(workspaceStore.draftNewThread || !thread || (turns.length === 0 && !thread.trigger_origin))
+	);
+
+	// Nothing can receive a message: hide the composer and show the CLI setup commands.
+	let composerLocked = $derived(
+		isComposerLocked({
+			initialized: workspaceStore.initialized,
+			machineCount: workspaceStore.machines.length
+		})
+	);
+	let cloudTrial = $derived(billingStore.info?.cloud_trial ?? billingStore.me?.billing?.cloud_trial);
+	let workspaceTrialOffer = $derived(
+		composerLocked && workspaceMode.isHosted ? trialOffer(cloudTrial) : 'none'
 	);
 
 	let isFrozen = $derived(
@@ -984,7 +1004,9 @@
 			workspaceStore.composerDraft = prompt;
 			return;
 		}
-		void workspaceStore.createThread({ prompt });
+		workspaceStore.createThread({ prompt }).catch((err: unknown) => {
+			toast.error(err instanceof Error ? err.message : 'Failed to start task');
+		});
 	}
 
 	function handleWindowClick(e: MouseEvent): void {
@@ -1192,7 +1214,14 @@
 				{/if}
 
 				<div class="start-header">
-					<h2 class="start-heading">What would you like to work on?</h2>
+					<h2 class="start-heading">
+						{composerLocked ? 'Bring your existing setup' : 'What would you like to work on?'}
+					</h2>
+					{#if composerLocked}
+						<p class="start-sub">
+							Start a machine from your laptop, then run claude inside and sign in once.
+						</p>
+					{/if}
 				</div>
 
 				{#if wakeError}
@@ -1308,25 +1337,65 @@
 					</div>
 				{/if}
 
-				<div class="start-composer">
-					<AsideCard />
-					<ComposerBar hero={true} onPreviewImage={openLightbox} />
-				</div>
+				{#if composerLocked}
+					<div class="start-setup" data-testid="ws-locked-composer">
+						<CommandList
+							label="Set up the CLI"
+							compact
+							commands={[
+								{ command: INSTALL_COMMAND, what: 'the install command' },
+								{ command: 'cd <your-project>', what: 'your project folder', copy: false },
+								{ command: 'repose login && repose run', what: 'the login and run commands' }
+							]}
+						/>
+						{#if workspaceTrialOffer === 'github' || workspaceTrialOffer === 'start' || onOpenSetupGuide}
+							<div class="start-setup-links">
+								{#if workspaceTrialOffer === 'github'}
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
+									<a
+										class="start-setup-link"
+										href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=/workspace`}
+										data-testid="ws-setup-github-trial"
+										>No card? Connect GitHub for a free trial</a
+									>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{:else if workspaceTrialOffer === 'start'}
+									<span class="start-setup-note" data-testid="ws-setup-trial-ready">
+										{cloudTrial?.days ?? 7}-day free trial ready. Starts when you run
+										<code>repose run</code>.
+									</span>
+								{/if}
+								{#if onOpenSetupGuide}
+									<button
+										type="button"
+										class="start-setup-btn ws-interactive"
+										onclick={onOpenSetupGuide}>Show walkthrough</button
+									>
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{:else}
+					<div class="start-composer">
+						<AsideCard />
+						<ComposerBar hero={true} onPreviewImage={openLightbox} />
+					</div>
 
-				<div class="starter-grid">
-					{#each STARTER_CARDS as card (card.label)}
-						<button
-							type="button"
-							class="starter-card ws-interactive"
-							onclick={() => startQuickPrompt(card.prompt)}
-						>
-							<span class="starter-label">{card.label}</span>
-							<span class="starter-arrow" aria-hidden="true">
-								<Icons name="arrow-right" size={13} />
-							</span>
-						</button>
-					{/each}
-				</div>
+					<div class="starter-grid">
+						{#each STARTER_CARDS as card (card.label)}
+							<button
+								type="button"
+								class="starter-card ws-interactive"
+								onclick={() => startQuickPrompt(card.prompt)}
+							>
+								<span class="starter-label">{card.label}</span>
+								<span class="starter-arrow" aria-hidden="true">
+									<Icons name="arrow-right" size={13} />
+								</span>
+							</button>
+						{/each}
+					</div>
+				{/if}
 			</div>
 		</div>
 	{:else}
@@ -1734,15 +1803,20 @@
 								<PeerSendCard step={seg.step} machine={thread?.machine} />
 							{:else if seg.kind === 'peer_wait'}
 								<PeerWaitCard step={seg.step} machine={thread?.machine} />
-							{:else if isTurnActive && segIdx === turnSegments.length - 1}
-								{@const mdBlocks = splitStableMarkdownBlocks(seg.text)}
-								{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
-									<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
-									<div class="ws-md">{@html renderAssistantMarkdown(block, blockIdx < mdBlocks.length - 1)}</div>
-								{/each}
 							{:else}
-								<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
-								<div class="ws-md">{@html renderAssistantMarkdown(seg.text)}</div>
+								{@const isStreamingSeg = isTurnActive && segIdx === turnSegments.length - 1}
+								{@const mdBlocks = splitAssistantMarkdownBlocks(seg.text)}
+								<div class="ws-md">
+									{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
+										<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+										<div class="ws-md-block">
+											{@html renderAssistantMarkdown(
+												block,
+												!isStreamingSeg || blockIdx < mdBlocks.length - 1
+											)}
+										</div>
+									{/each}
+								</div>
 							{/if}
 						{/each}
 
@@ -2271,6 +2345,63 @@
 		font-weight: 600;
 		letter-spacing: -0.015em;
 		color: var(--hk-text);
+	}
+
+	.start-sub {
+		flex-basis: 100%;
+		margin: 0;
+		font-size: var(--ws-text-md);
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+	}
+
+	.start-setup {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		width: 100%;
+	}
+
+	.start-setup-links {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px 16px;
+	}
+
+	.start-setup-link {
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-accent);
+		text-decoration: none;
+	}
+
+	.start-setup-link:hover {
+		text-decoration: underline;
+	}
+
+	.start-setup-note {
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-2);
+	}
+
+	.start-setup-note code {
+		font-family: var(--ws-font-mono);
+		font-size: 0.92em;
+	}
+
+	.start-setup-btn {
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+
+	.start-setup-btn:hover {
+		color: var(--ws-ink);
 	}
 
 	.start-composer {
@@ -3016,10 +3147,12 @@
 		word-break: break-word;
 	}
 
-	.ws-md :global(> :first-child) {
+	.ws-md :global(> :first-child),
+	.ws-md > .ws-md-block:first-child :global(> :first-child) {
 		margin-top: 0;
 	}
-	.ws-md :global(> :last-child) {
+	.ws-md :global(> :last-child),
+	.ws-md > .ws-md-block:last-child :global(> :last-child) {
 		margin-bottom: 0;
 	}
 	.ws-md :global(p) {

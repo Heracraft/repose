@@ -11,6 +11,7 @@ import {
 	parseStep,
 	readSeen,
 	stepBy,
+	workspaceAutoOpen,
 	writeSeen
 } from './onboarding';
 
@@ -33,9 +34,10 @@ function memory(initial?: string) {
 }
 
 describe('query params', () => {
-	it('reads the two modes and nothing else', () => {
+	it('reads the supported modes and nothing else', () => {
 		expect(parseMode('walkthrough')).toBe('walkthrough');
 		expect(parseMode('workspace-nudge')).toBe('workspace-nudge');
+		expect(parseMode('workspace-first')).toBe('workspace-first');
 		expect(parseMode('nudge')).toBeUndefined();
 		expect(parseMode(null)).toBeUndefined();
 	});
@@ -116,6 +118,16 @@ describe('dismissed', () => {
 			nudge: true
 		});
 		expect(dismissed({}, 'workspace-nudge')).toEqual({ nudge: true });
+		expect(dismissed({}, 'workspace-first')).toEqual({ workspaceFirst: true });
+	});
+});
+
+describe('workspaceAutoOpen', () => {
+	it('opens when a user lands on Workspace with zero machines and has not dismissed it', () => {
+		expect(workspaceAutoOpen(0, {})).toBe(true);
+		expect(workspaceAutoOpen(0, { walkthrough: true })).toBe(true);
+		expect(workspaceAutoOpen(0, { workspaceFirst: true })).toBe(false);
+		expect(workspaceAutoOpen(1, {})).toBe(false);
 	});
 });
 
@@ -123,7 +135,7 @@ describe('storage', () => {
 	it('reads back what it wrote', () => {
 		const store = memory();
 		writeSeen(store, { walkthrough: true });
-		expect(readSeen(store)).toEqual({ walkthrough: true, nudge: false });
+		expect(readSeen(store)).toEqual({ walkthrough: true, nudge: false, workspaceFirst: false });
 	});
 	it('reads nothing from an empty, broken or foreign value', () => {
 		expect(readSeen(memory())).toEqual({});
@@ -131,7 +143,8 @@ describe('storage', () => {
 		expect(readSeen(memory('"yes"'))).toEqual({});
 		expect(readSeen(memory('{"walkthrough":"true"}'))).toEqual({
 			walkthrough: false,
-			nudge: false
+			nudge: false,
+			workspaceFirst: false
 		});
 		expect(readSeen(undefined)).toEqual({});
 	});

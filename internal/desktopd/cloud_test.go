@@ -2494,3 +2494,97 @@ func TestProxyWorkspaceStripsUpstreamCORSAndPreservesBinaryHeaders(t *testing.T)
 		assertCleanCORSImageResponse(t, resp)
 	})
 }
+
+func TestCloudBridgeStartIsNonBlockingAndPropagatesForwardProcess(t *testing.T) {
+	// Slow API server: blocks /projects until unblocked so we prove BridgeStart
+	// returns {state: "starting"} immediately (< 100ms) instead of blocking.
+	blockAPI := make(chan struct{})
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-blockAPI:
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"upstream down"}`))
+	}))
+	defer apiSrv.Close()
+
+	var capturedOnChange func([]cli.DesktopForwardEntry, int)
+	_, cb, _, _ := newHookedCloudServer(t, apiSrv.URL, func(b *cloudBackend) {
+		b.newForwarderFn = func(target cli.SSHTarget, slug string, onChange func([]cli.DesktopForwardEntry, int)) desktopForwarder {
+			capturedOnChange = onChange
+			return newFakeDesktopForwarder(slug, onChange)
+		}
+	})
+	defer close(blockAPI)
+
+	// 1. ForwardTunnel.Process propagation from DesktopForwardEntry.
+	cb.mu.Lock()
+	rt := cb.getOrCreateRuntimeLocked("kanali")
+	rt.autoEnabled = true
+	cb.mu.Unlock()
+	_ = cb.newForwarderForSlug(cli.HostSSHTarget("kanali"), "kanali")
+	if capturedOnChange == nil {
+		t.Fatal("expected capturedOnChange callback")
+	}
+	capturedOnChange([]cli.DesktopForwardEntry{
+		{GuestPort: 5173, GuestHost: "127.0.0.1", LocalPort: 5173, Process: "vite", URL: "http://localhost:5173", Status: "active"},
+	}, 4242)
+	tunnels, err := cb.Tunnels(context.Background(), "kanali")
+	if err != nil {
+		t.Fatalf("Tunnels: %v", err)
+	}
+	if len(tunnels.Forwards) != 1 || tunnels.Forwards[0].Process != "vite" {
+		t.Fatalf("forwards = %+v, want Process=vite", tunnels.Forwards)
+	}
+
+	// 2. Subscribe to bridge_updated SSE events.
+	sub, unsub := cb.hub.subscribe("kanali")
+	defer unsub()
+
+	start := time.Now()
+	st, err := cb.BridgeStart(context.Background(), "kanali", BridgeStartRequest{Allow: []string{"github.com"}})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("BridgeStart: %v", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("BridgeStart blocked for %v, expected immediate < 200ms response", elapsed)
+	}
+	if st.Active || st.State != "starting" {
+		t.Fatalf("initial BridgeStart status = %+v, want state=starting active=false", st)
+	}
+
+	// 3. Duplicate BridgeStart while starting must return 409 bridge_held.
+	if _, err := cb.BridgeStart(context.Background(), "kanali", BridgeStartRequest{}); err == nil {
+		t.Fatal("expected 409 bridge_held on concurrent BridgeStart")
+	} else {
+		var he *httpError
+		if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "bridge_held" {
+			t.Fatalf("duplicate BridgeStart err = %v, want 409 bridge_held", err)
+		}
+	}
+
+	// 4. BridgeStop while starting cancels cleanly and publishes inactive.
+	stopped, err := cb.BridgeStop(context.Background(), "kanali")
+	if err != nil {
+		t.Fatalf("BridgeStop: %v", err)
+	}
+	if stopped.Active || stopped.State != "inactive" {
+		t.Fatalf("BridgeStop status = %+v, want inactive", stopped)
+	}
+	gotInactive := false
+	deadline := time.After(2 * time.Second)
+	for !gotInactive {
+		select {
+		case frame := <-sub.ch:
+			raw := string(frame.raw)
+			if strings.Contains(raw, "event: bridge_updated") && strings.Contains(raw, `"state":"inactive"`) {
+				gotInactive = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for bridge_updated inactive event")
+		}
+	}
+}

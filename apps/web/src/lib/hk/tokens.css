@@ -1261,10 +1261,13 @@ html.dark:has(.hk) {
 	}
 }
 /* The inset holds a row's ghost action, pulled 10px past the frame so its
-   text meets the edge, and a fill or ring that bleeds; neither scrolls. */
+   text meets the edge, and a fill, ring or frozen last-row hairline that bleeds;
+   none of them scrolls. */
 .hk .hk-table-wrap:has(> .hk-table--hover) {
 	padding-inline: max(var(--hk-row-bleed), 0.625rem);
 	margin-inline: calc(-1 * max(var(--hk-row-bleed), 0.625rem));
+	padding-bottom: 1px;
+	margin-bottom: -1px;
 }
 .hk .hk-table .hk-num-col {
 	text-align: right;

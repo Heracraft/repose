@@ -88,10 +88,12 @@ export interface WorkspacePaletteAction {
 }
 
 export interface HostTunnelForward {
-	machine: string;
-	remotePort: number;
+	machine?: string;
 	localPort: number;
+	remotePort: number;
 	label?: string;
+	process?: string;
+	url?: string;
 }
 
 export interface HostTunnelReverse {
@@ -106,9 +108,18 @@ export interface HostTunnelSnapshot {
 	reverses: HostTunnelReverse[];
 }
 
+export type HostChromeBridgeState =
+	| 'inactive'
+	| 'starting'
+	| 'waiting_chrome_approval'
+	| 'active'
+	| 'error';
+
 export interface HostChromeBridgeSnapshot {
 	active: boolean;
+	state?: HostChromeBridgeState;
 	allow: string[];
+	error?: string;
 }
 
 export interface WorkspaceMachineOverviewExtension {
@@ -169,8 +180,8 @@ export interface WorkspaceHostApiAdapter {
 	fetchFsRawBlob?(
 		machine: string,
 		path: string,
-		opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
-	): Promise<{ blob: Blob; contentType: string; etag?: string }>;
+		opts?: { download?: boolean; worktree?: string; ifNoneMatch?: string; signal?: AbortSignal }
+	): Promise<{ blob: Blob; contentType: string; etag?: string; notModified?: boolean }>;
 	fetchAttachmentBlob?(
 		machine: string,
 		attachmentUrl: string,

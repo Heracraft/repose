@@ -7,6 +7,7 @@
 	import { PLANS } from '$lib/plans';
 	import PlanCells from './PlanCells.svelte';
 	import ShareMeta from './ShareMeta.svelte';
+	import { docJsonLd } from '$lib/seo';
 
 	let { doc }: { doc: Doc } = $props();
 
@@ -235,7 +236,12 @@
 	<meta name="description" content={doc.description} />
 	<link rel="alternate" type="text/markdown" href={markdown} />
 </svelte:head>
-<ShareMeta title={pageTitle} description={doc.description} />
+<ShareMeta
+	title={pageTitle}
+	description={doc.description}
+	ogType="article"
+	jsonLd={docJsonLd(doc)}
+/>
 
 <!-- One measure: prose, code panes, tables and the plan cards share the
      text column's right edge. The cell DocPage fills starts 48px right of

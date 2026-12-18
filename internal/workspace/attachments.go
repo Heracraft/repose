@@ -376,7 +376,26 @@ func (s *AttachmentStore) Open(machine, id string) (OpenedAttachment, error) {
 			}
 
 			// Fallback disk lookup within machine's directory so attachments remain readable after restart.
-			if opened, err := openAttachmentInDir(machineDir, id); err == nil {
+			if opened, width, height, err := openAttachmentInDir(machineDir, id); err == nil {
+				kind := "file"
+				if opened.IsImage {
+					kind = "image"
+				}
+				s.mu.Lock()
+				s.index[idxKey] = StoredAttachment{
+					ID:         opened.ID,
+					Machine:    machine,
+					Name:       opened.Name,
+					Kind:       kind,
+					Path:       opened.Path,
+					MIME:       opened.MIME,
+					Size:       opened.Size,
+					IsImage:    opened.IsImage,
+					PreviewURL: attachmentPreviewURL(machine, opened.ID),
+					Width:      width,
+					Height:     height,
+				}
+				s.mu.Unlock()
 				return opened, nil
 			}
 		} else if !os.IsNotExist(merr) {
@@ -398,16 +417,17 @@ func (s *AttachmentStore) Open(machine, id string) (OpenedAttachment, error) {
 		if err := verifyDirNoSymlink(legacyMachineDir); err != nil {
 			return OpenedAttachment{}, ErrAttachmentNotFound
 		}
-		return openAttachmentInDir(legacyMachineDir, id)
+		opened, _, _, err := openAttachmentInDir(legacyMachineDir, id)
+		return opened, err
 	}
 
 	return OpenedAttachment{}, ErrAttachmentNotFound
 }
 
-func openAttachmentInDir(machineDir, id string) (OpenedAttachment, error) {
+func openAttachmentInDir(machineDir, id string) (OpenedAttachment, int, int, error) {
 	entries, err := os.ReadDir(machineDir)
 	if err != nil {
-		return OpenedAttachment{}, ErrAttachmentNotFound
+		return OpenedAttachment{}, 0, 0, ErrAttachmentNotFound
 	}
 	prefix := id + "-"
 	for _, entry := range entries {
@@ -429,9 +449,11 @@ func openAttachmentInDir(machineDir, id string) (OpenedAttachment, error) {
 		}
 		mimeType := detectAttachmentMIME(origName, sniff)
 		isImg := false
+		var width, height int
 		if isSafeRasterImageMIME(mimeType) {
-			if _, _, ok := verifyAndDecodeImage(fullPath, mimeType); ok {
+			if w, h, ok := verifyAndDecodeImage(fullPath, mimeType); ok {
 				isImg = true
+				width, height = w, h
 			} else {
 				mimeType = "application/octet-stream"
 			}
@@ -443,9 +465,9 @@ func openAttachmentInDir(machineDir, id string) (OpenedAttachment, error) {
 			MIME:    mimeType,
 			Size:    st.Size(),
 			IsImage: isImg,
-		}, nil
+		}, width, height, nil
 	}
-	return OpenedAttachment{}, ErrAttachmentNotFound
+	return OpenedAttachment{}, 0, 0, ErrAttachmentNotFound
 }
 
 // Resolve looks up id strictly within machine's AttachmentStore directory and returns a
@@ -493,7 +515,10 @@ func (s *AttachmentStore) Resolve(machine, id string) (AttachmentRef, error) {
 func (a OpenedAttachment) WriteHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", a.MIME)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if a.ID != "" {
+		w.Header().Set("ETag", `"`+a.ID+`"`)
+	}
 	safeName := sanitizeHeaderFilename(a.Name)
 	if a.IsImage {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'")
@@ -521,6 +546,10 @@ func (s *AttachmentStore) ServeAttachment(w http.ResponseWriter, r *http.Request
 		return ErrAttachmentNotFound
 	}
 	opened.WriteHeaders(w)
+	if etagMatches(r.Header.Get("If-None-Match"), `"`+opened.ID+`"`) {
+		w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
 	http.ServeContent(w, r, opened.Name, st.ModTime(), f)
 	return nil
 }

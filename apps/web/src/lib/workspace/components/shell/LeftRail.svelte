@@ -1994,15 +1994,18 @@
 
 <aside class="rail" bind:this={railEl} aria-label="Workspace navigation">
 	<div class="rail-brand">
+		<!-- eslint-disable svelte/no-navigation-without-resolve -- both branches call resolve() -->
 		<a
-			href={resolve('/(workspace)/workspace')}
+			href={workspaceMode.isHosted ? resolve('/projects') : resolve('/(workspace)/workspace')}
 			class="rail-logo-link"
-			aria-label="Repose workspace home"
+			title={workspaceMode.isHosted ? 'Back to dashboard' : 'Workspace'}
+			aria-label={workspaceMode.isHosted ? 'Back to dashboard' : 'Repose workspace home'}
 		>
 			<Logo size="sm" mark word={false} />
 			<span class="rail-brand-title">Workspace</span>
 			<span class="rail-beta" aria-hidden="true">Beta</span>
 		</a>
+		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		<div class="rail-brand-actions">
 			<button
 				type="button"

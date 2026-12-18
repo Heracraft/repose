@@ -367,6 +367,82 @@ setInterval(() => {}, 1000);
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
+
+	it('does not fall through to HTTP when stop() rejects an in-flight IPC v2 request', async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-sidecar-stop-ipc-'));
+		const httpCountFile = path.join(tmp, 'http-count.txt');
+		const stubBin = path.join(tmp, 'fake-desktopd-ipc.mjs');
+		fs.writeFileSync(
+			stubBin,
+			`#!/usr/bin/env node
+import fs from 'node:fs';
+import http from 'node:http';
+const countFile = ${JSON.stringify(httpCountFile)};
+fs.writeFileSync(countFile, '0');
+let httpCount = 0;
+const srv = http.createServer((_req, res) => {
+  httpCount += 1;
+  fs.writeFileSync(countFile, String(httpCount));
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end('{"ok":true}');
+});
+srv.on('upgrade', (req, socket) => {
+  if (req.url === '/desktop/v1/ipc') {
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\\r\\n' +
+      'Upgrade: repose-ipc-v2\\r\\n' +
+      'Connection: Upgrade\\r\\n\\r\\n'
+    );
+    // Deliberately hold all IPC frames open without replying so stop() aborts them in-flight.
+    socket.resume();
+    return;
+  }
+  socket.destroy();
+});
+srv.listen(0, '127.0.0.1', () => {
+  const port = srv.address().port;
+  process.stdout.write(JSON.stringify({
+    addr: '127.0.0.1:' + port,
+    socket: '',
+    token: 'tok-ipc-stop',
+    pid: process.pid,
+    version: '0.1.0-test',
+    mode: 'demo'
+  }) + '\\n');
+});
+setInterval(() => {}, 1000);
+`,
+			{ mode: 0o755 }
+		);
+
+		const mgr = new SidecarManager();
+		try {
+			await mgr.start({ binaryPath: stubBin, mode: 'demo' });
+			// Wait for the IPC v2 channel to finish upgrading.
+			await new Promise<void>((resolve, reject) => {
+				const deadline = Date.now() + 3000;
+				const poll = () => {
+					if ((mgr as unknown as { ipcReady: boolean }).ipcReady) return resolve();
+					if (Date.now() > deadline) return reject(new Error('IPC channel did not become ready'));
+					setTimeout(poll, 15);
+				};
+				poll();
+			});
+
+			const reqPromise = mgr.request('/desktop/v1/health', { timeoutMs: 180_000 });
+			const reqAssertion = expect(reqPromise).rejects.toThrow('Sidecar stopped');
+			await new Promise((r) => setTimeout(r, 30));
+
+			const stopStart = Date.now();
+			await mgr.stop();
+			await reqAssertion;
+			expect(Date.now() - stopStart).toBeLessThan(1000);
+			expect(Number(fs.readFileSync(httpCountFile, 'utf8'))).toBe(0);
+		} finally {
+			await mgr.stop();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
 });
 
 describe('Window blanking & crash recovery hardening', () => {

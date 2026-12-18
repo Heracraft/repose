@@ -852,6 +852,33 @@ export interface FsBlobCacheEntry {
 	bytes: number;
 	etag?: string;
 	mime: string;
+	stale?: boolean;
+}
+
+export type FsBlobCacheEvent =
+	| { type: 'stale'; prefix: string }
+	| { type: 'updated'; key: string; entry: FsBlobCacheEntry };
+
+/**
+ * Normalizes Workspace `/fs` (`"fs-<ino>-<size>-<mtime>"`) and `/fs/raw`
+ * (`"raw-<ino>-<size>-<mtime>"`) ETags to a canonical comparison key so
+ * cross-endpoint cache validation works across all guest daemon versions.
+ */
+export function normalizeFsEtag(etag?: string): string {
+	if (!etag) return '';
+	let s = etag.trim();
+	if (s.startsWith('W/') || s.startsWith('w/')) {
+		s = s.slice(2).trim();
+	}
+	if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+		s = s.slice(1, -1);
+	}
+	if (s.startsWith('fs-')) {
+		s = s.slice(3);
+	} else if (s.startsWith('raw-')) {
+		s = s.slice(4);
+	}
+	return s;
 }
 
 /**
@@ -862,11 +889,29 @@ export class FsBlobCache {
 	readonly #maxEntries: number;
 	readonly #maxBytes: number;
 	readonly #entries = new Map<string, FsBlobCacheEntry>();
+	readonly #listeners = new Set<(event: FsBlobCacheEvent) => void>();
 	#totalBytes = 0;
 
 	constructor(opts?: { maxEntries?: number; maxBytes?: number }) {
 		this.#maxEntries = opts?.maxEntries ?? 40;
 		this.#maxBytes = opts?.maxBytes ?? 64 * 1024 * 1024;
+	}
+
+	subscribe(listener: (event: FsBlobCacheEvent) => void): () => void {
+		this.#listeners.add(listener);
+		return () => {
+			this.#listeners.delete(listener);
+		};
+	}
+
+	#emit(event: FsBlobCacheEvent): void {
+		for (const fn of this.#listeners) {
+			try {
+				fn(event);
+			} catch {
+				// Isolate subscriber errors.
+			}
+		}
 	}
 
 	get(key: string): FsBlobCacheEntry | undefined {
@@ -878,15 +923,25 @@ export class FsBlobCache {
 		return entry;
 	}
 
+	/** Reads an entry without modifying LRU order (safe for visibility/stale checks). */
+	peek(key: string): FsBlobCacheEntry | undefined {
+		return this.#entries.get(key);
+	}
+
 	set(key: string, blob: Blob, etag?: string): FsBlobCacheEntry {
 		const existing = this.#entries.get(key);
+		let oldUrlToRevoke: string | undefined;
 		if (existing) {
-			if (etag && existing.etag && existing.etag === etag) {
+			const normNew = normalizeFsEtag(etag);
+			const normOld = normalizeFsEtag(existing.etag);
+			if (normNew && normOld && normNew === normOld) {
+				existing.stale = false;
+				if (etag) existing.etag = etag;
 				this.#entries.delete(key);
 				this.#entries.set(key, existing);
 				return existing;
 			}
-			this.#revoke(existing.url);
+			oldUrlToRevoke = existing.url;
 			this.#totalBytes -= existing.bytes;
 			this.#entries.delete(key);
 		}
@@ -896,13 +951,49 @@ export class FsBlobCache {
 			url,
 			bytes: blob.size,
 			etag,
-			mime: blob.type || ''
+			mime: blob.type || '',
+			stale: false
 		};
 
 		this.#entries.set(key, entry);
 		this.#totalBytes += entry.bytes;
+		this.#emit({ type: 'updated', key, entry });
+		if (oldUrlToRevoke) {
+			this.#revoke(oldUrlToRevoke);
+		}
 		this.#evict(key);
 		return entry;
+	}
+
+	markFresh(key: string, etag?: string): FsBlobCacheEntry | undefined {
+		const existing = this.#entries.get(key);
+		if (!existing) return undefined;
+		existing.stale = false;
+		if (etag) existing.etag = etag;
+		this.#entries.delete(key);
+		this.#entries.set(key, existing);
+		return existing;
+	}
+
+	markStale(prefix = ''): void {
+		let touched = false;
+		for (const [key, entry] of this.#entries.entries()) {
+			if (!prefix || key.startsWith(prefix)) {
+				entry.stale = true;
+				touched = true;
+			}
+		}
+		if (touched || !prefix) {
+			this.#emit({ type: 'stale', prefix });
+		}
+	}
+
+	markKeyStale(key: string): void {
+		const existing = this.#entries.get(key);
+		if (existing) {
+			existing.stale = true;
+			this.#emit({ type: 'stale', prefix: key });
+		}
 	}
 
 	delete(key: string): void {
@@ -954,3 +1045,131 @@ export class FsBlobCache {
 }
 
 export const fsBlobCache = new FsBlobCache();
+
+export interface FsRawBlobFetchResult {
+	blob: Blob;
+	contentType: string;
+	etag?: string;
+	notModified?: boolean;
+}
+
+interface InFlightFsBlobWaiter {
+	resolve: (val: FsRawBlobFetchResult) => void;
+	reject: (err: unknown) => void;
+	cleanup: () => void;
+}
+
+interface InFlightFsBlobEntry {
+	controller: AbortController;
+	waiters: Set<InFlightFsBlobWaiter>;
+}
+
+const inFlightFsBlobByFn = new WeakMap<object, Map<string, InFlightFsBlobEntry>>();
+
+export function fsBlobInFlightKey(
+	machine: string,
+	worktree: string | undefined,
+	relPath: string,
+	ifNoneMatch?: string
+): string {
+	return `${machine}:${worktree ?? ''}:${relPath}:${ifNoneMatch ?? ''}`;
+}
+
+function createAbortError(): Error {
+	const err = new Error('The operation was aborted.');
+	err.name = 'AbortError';
+	return err;
+}
+
+/**
+ * Deduplicates concurrent `/fs/raw` blob downloads sharing the same
+ * `(machine, worktree, relPath, ifNoneMatch)` tuple across `<img>` elements
+ * and streaming re-renders. Aborting one waiter only cancels the underlying
+ * fetch once all waiters have aborted.
+ */
+export function dedupFsBlobFetch(
+	fnScope: object,
+	key: string,
+	start: (signal: AbortSignal) => Promise<FsRawBlobFetchResult>,
+	signal?: AbortSignal
+): Promise<FsRawBlobFetchResult> {
+	if (signal?.aborted) {
+		return Promise.reject(createAbortError());
+	}
+
+	let map = inFlightFsBlobByFn.get(fnScope);
+	if (!map) {
+		map = new Map<string, InFlightFsBlobEntry>();
+		inFlightFsBlobByFn.set(fnScope, map);
+	}
+
+	let entry = map.get(key);
+	if (!entry) {
+		const controller = new AbortController();
+		const created: InFlightFsBlobEntry = {
+			controller,
+			waiters: new Set()
+		};
+		map.set(key, created);
+		entry = created;
+
+		let rawPromise: Promise<FsRawBlobFetchResult>;
+		try {
+			rawPromise = start(controller.signal);
+		} catch (err) {
+			rawPromise = Promise.reject(err);
+		}
+		rawPromise.then(
+			(val) => {
+				if (map!.get(key) === created) {
+					map!.delete(key);
+				}
+				const snapshot = Array.from(created.waiters);
+				created.waiters.clear();
+				for (const w of snapshot) {
+					w.cleanup();
+					w.resolve(val);
+				}
+			},
+			(err) => {
+				if (map!.get(key) === created) {
+					map!.delete(key);
+				}
+				const snapshot = Array.from(created.waiters);
+				created.waiters.clear();
+				for (const w of snapshot) {
+					w.cleanup();
+					w.reject(err);
+				}
+			}
+		);
+	}
+
+	const active = entry;
+	return new Promise<FsRawBlobFetchResult>((resolve, reject) => {
+		const waiter: InFlightFsBlobWaiter = {
+			resolve,
+			reject,
+			cleanup: () => {
+				if (signal) {
+					signal.removeEventListener('abort', onAbort);
+				}
+			}
+		};
+		const onAbort = () => {
+			if (!active.waiters.delete(waiter)) return;
+			waiter.cleanup();
+			if (active.waiters.size === 0) {
+				if (map!.get(key) === active) {
+					map!.delete(key);
+				}
+				active.controller.abort();
+			}
+			reject(createAbortError());
+		};
+		active.waiters.add(waiter);
+		if (signal) {
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
+	});
+}

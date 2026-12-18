@@ -5,7 +5,12 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { tick } from 'svelte';
-	import { createProject, destroyProject, listHosts } from '$lib/api/client';
+	import {
+		billingActivateCloudTrial,
+		createProject,
+		destroyProject,
+		listHosts
+	} from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { bytes, classMemoryGB, classVCPUs, remoteForApi } from '$lib/format';
@@ -16,13 +21,23 @@
 	import { wordName } from '$lib/machineName';
 	import { agentsFor } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
-	import type { OwnedHost, Placement, Project } from '$lib/api/types';
+	import { billingStore } from '$lib/billing.svelte';
+	import type { CloudTrialStatus, OwnedHost, Placement, Project } from '$lib/api/types';
 	import { FEEDBACK_URL } from '$lib/links';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import GitHubRepoField from './GitHubRepoField.svelte';
+	import {
+		namesBillingURL,
+		preferReady,
+		readyFirst,
+		trialOffer,
+		waitingHost,
+		withoutBillingAddress
+	} from './startOptions';
 
 	let {
 		open = false,
+		title = 'New project',
 		taken = [],
 		size,
 		named,
@@ -30,11 +45,15 @@
 		machines = [],
 		runtime,
 		hostedAllowed = true,
+		cloudTrial,
+		returnPath = '/projects',
 		onstop,
 		onsaved,
 		oncancel
 	}: {
 		open: boolean;
+		/** Dialog heading ("New project" on Dashboard, "New machine" in Workspace). */
+		title?: string;
 		/** The account's project names, so the name offered is a free one. */
 		taken?: string[];
 		/** A size or a name from the page's URL (`/projects?new&size=small`). */
@@ -49,6 +68,10 @@
 		runtime?: string;
 		/** Whether the plan runs machines on repose's servers (the api's hosted_allowed). */
 		hostedAllowed?: boolean;
+		/** GET /me's billing.cloud_trial: what a plan refusal can offer beside Billing. */
+		cloudTrial?: CloudTrialStatus | null;
+		/** Where GitHub connector auth returns after completing. */
+		returnPath?: string;
 		/** Stops a machine that holds the plan's memory, as its row's Stop does. */
 		onstop?: (id: string) => void;
 		onsaved: (p: Project) => void;
@@ -75,7 +98,10 @@
 	let chosen = $state<string | undefined>(
 		size && (CLASSES as readonly string[]).includes(size) ? size : undefined
 	);
-	let cls = $derived(chosen ?? defaultClass(room));
+	function exceedsPlan(c: string): boolean {
+		return !!room && classMemoryGB(c) > room.limitGB;
+	}
+	let cls = $derived(chosen && !exceedsPlan(chosen) ? chosen : defaultClass(room));
 	let free = $derived(freeGB(room));
 	let full = $derived(!!room && !fits(room, 'tiny'));
 	let repo = $state('');
@@ -92,6 +118,8 @@
 	let error = $state<string | undefined>(undefined);
 	let agentRefused = $state(false);
 	let billingRefusal = $state(false);
+	let startingTrial = $state(false);
+	let offer = $derived(trialOffer(cloudTrial));
 	let feedbackRefusal = $state(false);
 	let offerHosted = $state(false);
 	let waiting = $state<Project | undefined>(undefined);
@@ -145,7 +173,10 @@
 		void runningKey;
 		listHosts({ passive: true })
 			.then((all) => {
-				hosts = all.filter((h) => h.state !== 'retired' && h.state !== 'lost');
+				// Online hosts lead, and a choice left on a host still waiting to
+				// join moves to one that is online.
+				hosts = readyFirst(all.filter((h) => h.state !== 'retired' && h.state !== 'lost'));
+				runsOn = preferReady(hosts, runsOn);
 				hostsRead = true;
 			})
 			.catch(() => (hosts = []));
@@ -172,6 +203,9 @@
 		if (runsOn === 'own') return hosts.length === 1 ? hosts[0] : undefined;
 		return hosts.find((x) => x.id === runsOn);
 	});
+	// A host that has not joined yet (`registering`) can run nothing: Create
+	// waits and the line under the picker says what to do.
+	let hostWaiting = $derived(onOwnHost ? waitingHost(hosts, runsOn) : undefined);
 	const START_FREE = 1024 * 1024 * 1024;
 	let hostFull = $derived.by(() => {
 		const h = target;
@@ -250,8 +284,26 @@
 		await create(took ? 10 : 0);
 	}
 
+	// Starts the free trial from a plan refusal, reads the plan again and
+	// sends the same form once more.
+	async function startTrial() {
+		if (startingTrial || saving) return;
+		startingTrial = true;
+		try {
+			await billingActivateCloudTrial();
+			await billingStore.refresh({ maxAge: 0 }).catch(() => {});
+		} catch (err) {
+			toastApiError(err, 'Could not start the free trial.');
+			await billingStore.refresh({ maxAge: 0 }).catch(() => {});
+			startingTrial = false;
+			return;
+		}
+		startingTrial = false;
+		await create();
+	}
+
 	async function create(conflictRetries = 0) {
-		if (saving || hostFull || noHost) return;
+		if (saving || startingTrial || hostFull || noHost || hostWaiting) return;
 		const n = name.trim();
 		if (n === '') {
 			error = 'Name is required.';
@@ -282,7 +334,7 @@
 							...(!willClone
 								? {
 										start_agent: true,
-										...(agent === 'claude' && remoteControl
+										...(agent === 'claude' && remoteControl && machines.length > 0
 											? { remote_control: true }
 											: undefined)
 									}
@@ -302,13 +354,15 @@
 				return create(conflictRetries - 1);
 			}
 			if (err instanceof ApiError && err.code !== 'internal') {
-				billingRefusal = err.code === 'payment_required';
+				// A plan refusal, or any sentence that names the billing page by
+				// its address: the address comes out and links follow.
+				billingRefusal = err.code === 'payment_required' || namesBillingURL(err.message);
 				agentRefused = err.detail?.reason === 'agent_not_on_base';
 				const text =
 					err.code === 'capacity' && err.detail?.reason === 'no_runtime_host'
 						? capacityRefusalText(err)
 						: errorText(err, 'Could not create the machine.');
-				error = sentence(billingRefusal ? withoutBillingURL(text) : text);
+				error = sentence(billingRefusal ? withoutBillingAddress(withoutBillingURL(text)) : text);
 				if (err.code === 'capacity' && err.detail?.reason === 'no_runtime_host') {
 					offerHosted =
 						err.detail?.hosted_allowed === true && hosts.length > 0 && runsOn !== 'hosted';
@@ -338,7 +392,7 @@
 
 <Dialog
 	{open}
-	title="New project"
+	{title}
 	size="lg"
 	{onsubmit}
 	onclose={oncancel}
@@ -350,8 +404,9 @@
 		<button
 			type="submit"
 			class={tooBig ? 'hk-btn-secondary' : 'hk-btn'}
-			aria-disabled={saving || hostFull || noHost ? 'true' : undefined}
-			>{saving ? 'Creating…' : 'Create'}</button
+			aria-disabled={saving || startingTrial || hostFull || noHost || hostWaiting
+				? 'true'
+				: undefined}>{saving ? 'Creating…' : 'Create'}</button
 		>
 	{/snippet}
 
@@ -383,21 +438,29 @@
 				<div class="nmsizes" role="radiogroup" aria-label="Size">
 					{#each CLASSES as c (c)}
 						{@const selected = cls === c}
-						{@const over = !!room && !fits(room, c)}
+						{@const disallowed = exceedsPlan(c)}
+						{@const over = !disallowed && !!room && !fits(room, c)}
 						<label
 							class="nmsize-card"
 							class:nmsize-card--on={selected}
 							class:nmsize-card--over={over}
+							class:nmsize-card--disabled={disallowed}
 						>
 							<input
 								type="radio"
 								name="nm-size"
 								value={c}
 								checked={selected}
-								onchange={() => (chosen = c)}
+								disabled={disallowed}
+								onchange={() => {
+									if (!disallowed) chosen = c;
+								}}
 							/>
 							<span class="nmsize-name">{c}</span>
-							<span class="nmsize-spec">{coresText(c)} · {classMemoryGB(c)} GB</span>
+							<span class="nmsize-spec"
+								>{coresText(c)} · {classMemoryGB(c)} GB{#if disallowed}
+									· Plus+{/if}</span
+							>
 						</label>
 					{/each}
 				</div>
@@ -421,7 +484,18 @@
 					{/if}
 					{#if hostedAllowed}<option value="hosted">repose's servers</option>{/if}
 				</select>
+				{#if hostWaiting}
+					<p class="nmhelp" role="status" data-testid="nm-host-waiting">
+						Waiting for this host to join. Run the join command on that machine.
+						<a class="hk-link" href={resolve('/hosts')}>Hosts</a>
+					</p>
+				{/if}
 			</div>
+		{:else if hostWaiting}
+			<p class="nmhelp" role="status" data-testid="nm-host-waiting">
+				Waiting for {hostWaiting.name} to join. Run the join command on that machine.
+				<a class="hk-link" href={resolve('/hosts')}>Hosts</a>
+			</p>
 		{/if}
 
 		<div class="nmfield">
@@ -432,7 +506,7 @@
 				{/each}
 				<option value="">No agent</option>
 			</select>
-			{#if agent === 'claude' && !willClone}
+			{#if agent === 'claude' && !willClone && machines.length > 0}
 				<label class="hk-check nmrc">
 					<input type="checkbox" bind:checked={remoteControl} data-testid="nm-remote-control" />
 					Remote Control, for the Claude app
@@ -543,12 +617,33 @@
 		{#if error}
 			<p id="nm-error" class="hk-field-error" data-testid="new-machine-error">
 				{error}
-				{#if billingRefusal}<a href={resolve('/billing')}>See your plan</a>{/if}
+				{#if billingRefusal}
+					<a href={resolve('/billing')} data-testid="nm-choose-plan">Choose a plan</a>
+					{#if offer === 'github'}
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
+						<a
+							href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=${encodeURIComponent(returnPath)}`}
+							data-testid="nm-connect-github">No card? Connect GitHub for a free trial</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{/if}
+				{/if}
 				{#if feedbackRefusal}
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the feedback board is off-site -->
 					<a href={FEEDBACK_URL}>Tell us on the feedback board</a>
 				{/if}
 			</p>
+			{#if billingRefusal && offer === 'start'}
+				<div class="nmstops">
+					<button
+						type="button"
+						class="hk-btn-secondary hk-btn-sm"
+						data-testid="nm-start-trial"
+						aria-disabled={startingTrial ? 'true' : undefined}
+						onclick={startTrial}>{startingTrial ? 'Starting trial…' : 'Start free trial'}</button
+					>
+				</div>
+			{/if}
 			{#if offerHosted}
 				<div class="nmstops" data-testid="nm-offer-hosted">
 					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={useHosted}
@@ -637,7 +732,7 @@
 		opacity: 0;
 		pointer-events: none;
 	}
-	.nmsize-card:hover {
+	.nmsize-card:hover:not(.nmsize-card--disabled) {
 		border-color: var(--hk-border-strong);
 	}
 	.nmsize-card--on {
@@ -650,6 +745,10 @@
 	}
 	.nmsize-card--over:not(.nmsize-card--on) {
 		opacity: 0.65;
+	}
+	.nmsize-card--disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
 	}
 	.nmsize-name {
 		font-size: 0.875rem;

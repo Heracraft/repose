@@ -6,12 +6,18 @@ import type { Project } from '$lib/api/types';
 
 /**
  * `walkthrough` is the three steps for a machine no CLI has reached;
- * `workspace-nudge` is the Workspace scene alone, once one has.
+ * `workspace-nudge` is the Workspace scene alone, once one has;
+ * `workspace-first` is the single-step CLI setup dialog shown when opening
+ * Workspace directly with no machines yet.
  */
-export type OnboardingMode = 'walkthrough' | 'workspace-nudge';
+export type OnboardingMode = 'walkthrough' | 'workspace-nudge' | 'workspace-first';
 export type OnboardingStep = 0 | 1 | 2;
 
-export const ONBOARDING_MODES: readonly OnboardingMode[] = ['walkthrough', 'workspace-nudge'];
+export const ONBOARDING_MODES: readonly OnboardingMode[] = [
+	'walkthrough',
+	'workspace-nudge',
+	'workspace-first'
+];
 
 /** The walkthrough's steps in order: a pip's name and the dialog's title. */
 export const ONBOARDING_STEPS: readonly { key: string; label: string; title: string }[] = [
@@ -25,6 +31,9 @@ export const LAST_STEP: OnboardingStep = 2;
 /** The nudge's title: the CLI has reached the machine, so Workspace works now. */
 export const NUDGE_TITLE = 'Try Workspace';
 
+/** Title when opening Workspace directly before starting a machine. */
+export const WORKSPACE_FIRST_TITLE = 'Bring your existing setup';
+
 /** One key per browser: a dismissal covers every project, not one. */
 export const ONBOARDING_KEY = 'repose-onboarding';
 
@@ -35,6 +44,7 @@ export const FRESH_MS = 7 * 24 * 60 * 60 * 1000;
 export interface OnboardingSeen {
 	walkthrough?: boolean;
 	nudge?: boolean;
+	workspaceFirst?: boolean;
 }
 
 type Reads = Pick<Storage, 'getItem'>;
@@ -88,13 +98,20 @@ export function autoMode(
 	return seen.walkthrough ? undefined : 'walkthrough';
 }
 
+/** Whether opening Workspace directly with zero machines should open the setup overlay. */
+export function workspaceAutoOpen(machineCount: number, seen: OnboardingSeen): boolean {
+	return machineCount === 0 && !seen.workspaceFirst;
+}
+
 /**
  * `seen` after a dismissal. Each mode settles itself alone: a walkthrough
  * closed on its Workspace step came before any CLI login, so the nudge
  * still opens once a CLI has reached the machine.
  */
 export function dismissed(seen: OnboardingSeen, mode: OnboardingMode): OnboardingSeen {
-	return mode === 'workspace-nudge' ? { ...seen, nudge: true } : { ...seen, walkthrough: true };
+	if (mode === 'workspace-nudge') return { ...seen, nudge: true };
+	if (mode === 'workspace-first') return { ...seen, workspaceFirst: true };
+	return { ...seen, walkthrough: true };
 }
 
 /** The stored dismissals; none when storage is blocked or holds something else. */
@@ -103,7 +120,11 @@ export function readSeen(storage: Reads | undefined): OnboardingSeen {
 		const v: unknown = JSON.parse(storage?.getItem(ONBOARDING_KEY) ?? 'null');
 		if (!v || typeof v !== 'object') return {};
 		const o = v as Record<string, unknown>;
-		return { walkthrough: o.walkthrough === true, nudge: o.nudge === true };
+		return {
+			walkthrough: o.walkthrough === true,
+			nudge: o.nudge === true,
+			workspaceFirst: o.workspaceFirst === true
+		};
 	} catch {
 		return {};
 	}

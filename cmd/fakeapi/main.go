@@ -86,6 +86,10 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 "own_for_sale" (the Own hardware plan is sold here, I-1364)}; every field optional
 //	GET  /polar/checkout/{id} -> f.CompleteCheckout, then 303 to the dashboard's /billing?checkout=done
 //	                 (Polar's hosted checkout, paid, and its webhook; every checkout's URL points here)
+//	GET  /github/install?state= -> f.CompleteGitHubInstall, then 303 to the dashboard's
+//	                 /connectors/connect/github with the installation, a code and the state, as GitHub's
+//	                 install page does; GET /connectors/github/install-url points here. The dashboard's
+//	                 POST /connectors/github/setup then makes a cloud trial refused no_github eligible
 //	POST /question   {"project_id","agent","text","options","timeout_s","secret","grant","scope","for_s","link","link_label"} -> f.AddQuestion,
 //	                 or f.AddSecretQuestion with "secret" (I-929)
 //	POST /connector  {"user_id","name","broken","check_passes","project_id","not_on_this_host","tokens_live"} -> f.SetConnectorBroken, f.CheckPasses, f.SetNotOnThisHost;
@@ -471,6 +475,18 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		http.Redirect(w, r, back, http.StatusSeeOther)
 	})
+	mux.HandleFunc("GET /github/install", func(w http.ResponseWriter, r *http.Request) {
+		back, err := f.CompleteGitHubInstall(r.URL.Query().Get("state"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		if back == "" {
+			_, _ = fmt.Fprintln(w, "install complete")
+			return
+		}
+		http.Redirect(w, r, back, http.StatusSeeOther)
+	})
 	mux.HandleFunc("POST /question", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ProjectID string   `json:"project_id"`
@@ -800,6 +816,7 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	go func() { _ = srv.Serve(ln) }()
 	url := "http://" + ln.Addr().String()
 	f.SetCheckoutBase(url + "/polar/checkout/")
+	f.SetGitHubInstallBase(url + "/github/install")
 	return &adminServer{Server: srv, URL: url}, nil
 }
 

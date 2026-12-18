@@ -152,3 +152,68 @@ func TestAdminTriggerRunAnswersItsIDAndTakesTheLinks(t *testing.T) {
 		t.Errorf("a run for a trigger that does not exist: %d, want 404", code)
 	}
 }
+
+// The local dashboard's "connect GitHub" never leaves localhost: install-url
+// points at the admin listener's page, which sends the browser back to the
+// dashboard's setup URL; posting what came back opens a cloud trial that
+// was refused for no_github.
+func TestAdminGitHubInstallStaysLocal(t *testing.T) {
+	f := api.New(api.Options{Billing: true})
+	defer f.Close()
+	admin, err := newAdminServer(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = admin.Close() }()
+	if res := post(t, admin.URL+"/billing", map[string]any{"mode": "none", "cloud_trial": map[string]any{"eligible": false, "reason": "no_github"}}); res.StatusCode != http.StatusOK {
+		t.Fatalf("/billing: %d", res.StatusCode)
+	}
+
+	req, _ := http.NewRequest("GET", f.URL()+"/v1/connectors/github/install-url?state=s1", nil)
+	req.Header.Set("Authorization", "Bearer x")
+	req.Header.Set("Origin", "http://localhost:5173")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	_ = res.Body.Close()
+	if out.URL != admin.URL+"/github/install?state=s1" {
+		t.Fatalf("install-url = %q, want the admin listener's page", out.URL)
+	}
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err = noFollow.Get(out.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	back, err := res.Location()
+	if res.StatusCode != http.StatusSeeOther || err != nil {
+		t.Fatalf("the install page: %d %v", res.StatusCode, err)
+	}
+	q := back.Query()
+	if back.Host != "localhost:5173" || back.Path != "/connectors/connect/github" || q.Get("state") != "s1" || q.Get("installation_id") == "" || q.Get("code") == "" {
+		t.Fatalf("the install page sends the browser to %q", back)
+	}
+	if res, err := noFollow.Get(out.URL); err != nil || res.StatusCode != http.StatusNotFound {
+		t.Fatalf("the install page a second time: %v %v", res, err)
+	}
+
+	if code := apiCall(t, "POST", f.URL()+"/v1/connectors/github/setup", map[string]any{"installation_id": q.Get("installation_id"), "code": q.Get("code")}, nil); code != http.StatusOK {
+		t.Fatalf("setup: %d", code)
+	}
+	var b struct {
+		CloudTrial struct {
+			Eligible bool   `json:"eligible"`
+			Reason   string `json:"reason"`
+		} `json:"cloud_trial"`
+	}
+	apiCall(t, "GET", f.URL()+"/v1/billing", nil, &b)
+	if !b.CloudTrial.Eligible || b.CloudTrial.Reason != "eligible" {
+		t.Fatalf("cloud trial after connecting GitHub: %+v", b.CloudTrial)
+	}
+}

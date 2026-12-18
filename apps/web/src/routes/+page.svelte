@@ -22,6 +22,7 @@
 	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
 	import AttachHub from '$lib/components/landing/AttachHub.svelte';
 	import ShareMeta from '$lib/components/ShareMeta.svelte';
+	import { homeJsonLd } from '$lib/seo';
 	// import { loadHero } from '$lib/components/landing/heroes';
 
 	// /** Optional `?hero=` gallery candidate override; defaults to HeroVisual. */
@@ -81,7 +82,7 @@
 	<title>{TITLE}</title>
 	<meta name="description" content={DESCRIPTION} />
 </svelte:head>
-<ShareMeta title={TITLE} description={DESCRIPTION} />
+<ShareMeta title={TITLE} description={DESCRIPTION} jsonLd={homeJsonLd(DESCRIPTION)} />
 
 {#snippet authLabel(shown: string, other: string)}
 	<span class="swap"><span>{shown}</span><span aria-hidden="true">{other}</span></span>

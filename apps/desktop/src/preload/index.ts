@@ -121,9 +121,49 @@ let ipcPortSeq = 1;
 const ipcPortPending = new Map<number, { resolve: (res: RequestResult) => void; requestId?: string }>();
 const portIdByRequestId = new Map<string, number>();
 
+function failAllPortPending(message: string): void {
+	if (ipcPortPending.size === 0) return;
+	const entries = Array.from(ipcPortPending.values());
+	ipcPortPending.clear();
+	portIdByRequestId.clear();
+	const synthetic: RequestResult = {
+		status: 503,
+		headers: { 'content-type': 'application/json' },
+		bodyText: JSON.stringify({
+			error: { code: 'ipc_unavailable', message }
+		})
+	};
+	for (const entry of entries) {
+		entry.resolve(synthetic);
+	}
+}
+
+function resetIpcPort(port: MessagePort | null, reason: string, requestFreshPort: boolean): void {
+	const wasActive = ipcPort === port;
+	if (port) {
+		port.onmessage = null;
+		port.onmessageerror = null;
+		try {
+			port.close();
+		} catch {
+			// Ignore close errors on already-closed ports.
+		}
+	}
+	if (wasActive) {
+		ipcPort = null;
+		failAllPortPending(reason);
+	}
+	if (requestFreshPort) {
+		ipcRenderer.send('desktop:request-port');
+	}
+}
+
 ipcRenderer.on('desktop:ipc-port', (event) => {
 	const port = event.ports?.[0];
 	if (!port) return;
+	if (ipcPort && ipcPort !== port) {
+		resetIpcPort(ipcPort, 'Desktop IPC channel reset', false);
+	}
 	port.onmessage = (msgEvent) => {
 		const pair = msgEvent.data as [number, RequestResult];
 		if (!Array.isArray(pair)) return;
@@ -136,6 +176,11 @@ ipcRenderer.on('desktop:ipc-port', (event) => {
 			entry.resolve(pair[1]);
 		}
 	};
+	port.onmessageerror = () => {
+		if (ipcPort === port) {
+			resetIpcPort(port, 'Desktop IPC message error', true);
+		}
+	};
 	port.start();
 	ipcPort = port;
 });
@@ -143,6 +188,7 @@ ipcRenderer.send('desktop:request-port');
 
 function sendRequest(reqPath: string, init?: RequestInitWire): Promise<RequestResult> {
 	if (ipcPort) {
+		const port = ipcPort;
 		const id = ipcPortSeq++;
 		const reqId = init?.requestId;
 		return new Promise<RequestResult>((resolve) => {
@@ -150,7 +196,24 @@ function sendRequest(reqPath: string, init?: RequestInitWire): Promise<RequestRe
 			if (reqId) {
 				portIdByRequestId.set(reqId, id);
 			}
-			ipcPort!.postMessage([id, reqPath, init]);
+			try {
+				port.postMessage([id, reqPath, init]);
+			} catch {
+				ipcPortPending.delete(id);
+				if (reqId) {
+					portIdByRequestId.delete(reqId);
+				}
+				resetIpcPort(port, 'Desktop IPC channel closed', true);
+				void ipcRenderer.invoke('desktop:request', reqPath, init).then(resolve, () => {
+					resolve({
+						status: 503,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify({
+							error: { code: 'ipc_unavailable', message: 'Desktop IPC request failed' }
+						})
+					});
+				});
+			}
 		});
 	}
 	return ipcRenderer.invoke('desktop:request', reqPath, init);
@@ -205,12 +268,15 @@ const bridge = {
 		if (!requestId) return;
 		const portId = portIdByRequestId.get(requestId);
 		if (portId !== undefined && ipcPort) {
+			const port = ipcPort;
 			portIdByRequestId.delete(requestId);
+			const pending = ipcPortPending.get(portId);
 			ipcPortPending.delete(portId);
+			pending?.resolve({ status: 499, headers: {}, bodyText: '' });
 			try {
-				ipcPort.postMessage(['cancel', portId]);
+				port.postMessage(['cancel', portId]);
 			} catch {
-				// Ignore if port already closed.
+				resetIpcPort(port, 'Desktop IPC channel closed', true);
 			}
 			return;
 		}

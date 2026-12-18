@@ -962,6 +962,7 @@ html:has(.hk) {
 .hk .hk-table-wrap {
 	position: relative;
 	overflow-x: auto;
+	overflow-y: hidden;
 	padding-inline: 4px;
 	margin-inline: -4px;
 }

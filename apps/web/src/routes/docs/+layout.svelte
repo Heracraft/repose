@@ -56,17 +56,10 @@
 		}
 	}
 
-	// The sidebar lists pages and nothing else, so its height is the same on
-	// every page; the open page's sections are in DocPage's rail (I-396).
+	// The sidebar lists every docs page in section order; the open page's
+	// sections live in DocPage's right rail (I-396).
 	let current = $derived(page.params.slug ?? 'index');
 	let currentDoc = $derived(groups.flatMap((g) => g.docs).find((d) => d.slug === current));
-
-	// Tutorials fold, so the list fits a 1440x900 window whole (I-660): open
-	// on a tutorial's page, closed elsewhere, and the reader can open it.
-	const FOLDED = 'Tutorials';
-	const isFolded = (slug: string) =>
-		groups.some((g) => g.section === FOLDED && g.docs.some((d) => d.slug === slug));
-	let foldOpen = $derived(isFolded(current));
 
 	// The list's two edges: a rule under the search once the list has
 	// scrolled under it, and a 24px fade at the foot while more of the list
@@ -109,10 +102,9 @@
 	function revealCurrent() {
 		const link = nav?.querySelector<HTMLElement>('[aria-current="page"]');
 		if (!nav || !link) return;
-		// A link that shows whole moves nothing, so the list sits at the
-		// same y from page to page. At 1440x900 the list, with Tutorials
-		// folded, fits whole (I-660); scrolling for a 16px margin moved it
-		// 15px on /docs/troubleshooting and left it there for the next page.
+		// A link that shows whole moves nothing, so the list stays put while
+		// clicking nearby pages; scrolling for an extra margin nudged it
+		// unnecessarily when the link was already visible.
 		if (currentShows()) return;
 		const box = nav.getBoundingClientRect();
 		const at = link.getBoundingClientRect();
@@ -212,11 +204,6 @@
 			revealCurrent();
 			measure();
 		});
-	});
-	// Opening or closing the fold changes the list's height.
-	$effect(() => {
-		void foldOpen;
-		void tick().then(measure);
 	});
 
 	async function openMenu() {
@@ -355,7 +342,7 @@
 		style:--docs-nav-h={navHeight === undefined ? undefined : `${navHeight}px`}
 		class="sidebar fixed top-[101px] bottom-0 left-0 z-20 w-[min(20rem,85vw)] overflow-y-auto overscroll-contain px-5 pt-2 pb-10 outline-none {menuOpen
 			? 'is-open visible translate-x-0'
-			: 'invisible -translate-x-full'} md:visible md:sticky md:top-[57px] md:bottom-auto md:z-auto md:h-[var(--docs-nav-h,calc(100dvh-57px))] md:w-[220px] md:translate-x-0 md:pt-6 md:pr-2 md:pb-2 md:pl-0 md:[scrollbar-width:none] md:[&::-webkit-scrollbar]:hidden"
+			: 'invisible -translate-x-full'} md:visible md:sticky md:top-[57px] md:bottom-auto md:z-auto md:h-[var(--docs-nav-h,calc(100dvh-57px))] md:w-[220px] md:translate-x-0 md:pt-0 md:pr-2 md:pb-6 md:pl-0 md:[scrollbar-width:none] md:[&::-webkit-scrollbar]:hidden"
 	>
 		<!-- The search trigger sticks to the top of the sidebar, so a list
 		     taller than the window scrolls under it and search stays in
@@ -363,7 +350,7 @@
 		     Below 768px search is in the sub-bar and the drawer is the list. -->
 		<div
 			bind:this={searchBox}
-			class="search-box sticky top-0 z-10 hidden pb-3 md:block"
+			class="search-box sticky top-0 z-10 hidden pb-3 md:block md:pt-6"
 			class:scrolled
 		>
 			<button
@@ -390,7 +377,7 @@
 							<a href={href(doc.slug)} aria-current={current === doc.slug ? 'page' : undefined}
 								>{doc.title}</a
 							>
-							{#if kids.length && (current === doc.slug || kids.some((d) => d.slug === current))}
+							{#if kids.length}
 								<ul class="items sub">
 									{#each kids as kid (kid.slug)}
 										<li>
@@ -407,29 +394,10 @@
 				</ul>
 			{/snippet}
 			{#each groups as group (group.section)}
-				{#if group.section === FOLDED}
-					<details data-group class="group/fold group-block" bind:open={foldOpen}>
-						<summary data-group-label class="group-title fold-title">
-							{group.section}
-							<svg
-								viewBox="0 0 16 16"
-								class="fold-chevron h-4 w-4 text-ink-3 group-open/fold:rotate-180"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-								aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg
-							>
-						</summary>
-						{@render list(group.docs)}
-					</details>
-				{:else}
-					<div data-group class="group-block">
-						<p data-group-label class="group-title">{group.section}</p>
-						{@render list(group.docs)}
-					</div>
-				{/if}
+				<div data-group class="group-block">
+					<p data-group-label class="group-title">{group.section}</p>
+					{@render list(group.docs)}
+				</div>
 			{/each}
 		</nav>
 	</aside>
@@ -595,20 +563,6 @@
 		font-weight: 600;
 		color: var(--hk-text);
 	}
-	.fold-title {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		border-radius: var(--hk-radius-6);
-		cursor: pointer;
-		list-style: none;
-	}
-	.fold-title::-webkit-details-marker {
-		display: none;
-	}
-	.fold-title:hover {
-		background: var(--hk-hover);
-	}
 
 	.items {
 		margin: 0;
@@ -628,25 +582,7 @@
 			color var(--hk-dur-fast) var(--hk-ease),
 			background-color var(--hk-dur-fast) var(--hk-ease);
 	}
-	/* The desktop sidebar holds every page at 1440x900 with Tutorials
-	   folded (I-660), and the 25th page (/docs/api, I-1322) took the list
-	   24px past the window. The drawer below 768 scrolls and keeps its
-	   roomier rows; from 768 the group gaps and the rows tighten, which
-	   buys 62px: 867px of list becomes 805 against 843 of room, so the
-	   next page or two still fits. Measured, not guessed. The five
-	   connector pages took it to 967; the four providers now show only
-	   under Connectors on its pages (frontmatter `parent`), and rows of
-	   26px instead of 28 take /docs from 855 to 813 of 843. */
-	@media (min-width: 768px) {
-		.group-block {
-			margin-top: 0.875rem;
-		}
-		.items a {
-			padding-top: 0.1875rem;
-			padding-bottom: 0.1875rem;
-		}
-	}
-	/* A page's child pages (frontmatter `parent`), shown on either. */
+	/* A page's child pages (frontmatter `parent`), always nested under it (I-2600). */
 	.sub a {
 		padding-left: 1.5rem;
 	}
@@ -668,9 +604,6 @@
 		}
 		.group-title {
 			font-size: 0.8125rem;
-		}
-		.fold-title {
-			min-height: 2.75rem;
 		}
 	}
 

@@ -49,10 +49,11 @@
 <!-- eslint-disable svelte/no-navigation-without-resolve -- the logo is resolve() with a query appended -->
 <header class="site-header">
 	<div class="frame flex h-14 items-center justify-between gap-4">
-		<!-- ?home: the landing on purpose, not the dashboard a signed-in
-		     visitor to / is sent to (app.html, ENG-239). -->
+		<!-- Signed-out and prerendered HTML links to canonical / (I-2601);
+		     signed-in visitors get /?home so app.html's /projects redirect
+		     shows the landing on purpose (ENG-239). -->
 		<a
-			href={`${resolve('/')}?home`}
+			href={authState.authenticated ? `${resolve('/')}?home` : resolve('/')}
 			aria-label="repose, home"
 			class="-m-2 flex shrink-0 items-center self-center p-2 focus-visible:-outline-offset-2"
 			><span class="sm:hidden"><Logo size="sm" mark word={false} divide={onLanding} /></span><span

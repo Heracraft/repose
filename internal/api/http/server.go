@@ -671,6 +671,7 @@ func (s *Server) wrap(mux *http.ServeMux, component string) http.Handler {
 			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
 			w.Header().Set("Access-Control-Expose-Headers", corsExposedHeaders)
 			if r.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Max-Age", "86400")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}

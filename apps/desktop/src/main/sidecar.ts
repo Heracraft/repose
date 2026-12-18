@@ -129,6 +129,7 @@ const IPC_V2_METHOD_CANCEL = 0xff;
 const IPC_V2_FLAG_HAS_HEADERS = 1;
 const IPC_V2_RESP_FLAG_JSON_CT = 1;
 const IPC_V2_RESP_FLAG_HEADERS = 2;
+const DEFAULT_SAFETY_TIMEOUT_MS = 180_000;
 const IPC_V2_JSON_HEADERS: Record<string, string> = Object.freeze({
 	'content-type': 'application/json; charset=utf-8'
 });
@@ -766,7 +767,10 @@ export class SidecarManager {
 					frame.write(bodyStr, off, bodyLen, 'utf8');
 				}
 
-				const timeoutMs = init?.timeoutMs;
+				const timeoutMs =
+					typeof init?.timeoutMs === 'number' && init.timeoutMs > 0
+						? init.timeoutMs
+						: DEFAULT_SAFETY_TIMEOUT_MS;
 				const signal = init?.signal;
 				return new Promise<SidecarRequestResult>((resolve, reject) => {
 					const entry: PendingIpcCall = { resolve, reject };
@@ -781,23 +785,30 @@ export class SidecarManager {
 						signal.addEventListener('abort', onAbort, { once: true });
 						entry.cleanup = () => signal.removeEventListener('abort', onAbort);
 					}
-					if (typeof timeoutMs === 'number' && timeoutMs > 0) {
-						entry.timer = setTimeout(() => {
-							if (this.ipcPending.delete(id)) {
-								entry.cleanup?.();
-								this.sendIpcCancel(id);
-								reject(new SidecarTimeoutError(reqPath, timeoutMs));
-							}
-						}, timeoutMs);
-					}
+					entry.timer = setTimeout(() => {
+						if (this.ipcPending.delete(id)) {
+							entry.cleanup?.();
+							this.sendIpcCancel(id);
+							reject(new SidecarTimeoutError(reqPath, timeoutMs));
+						}
+					}, timeoutMs);
 					this.ipcPending.set(id, entry);
 					this.ipcSocket!.write(frame);
 				}).catch((err: unknown) => {
-					if (err instanceof SidecarTimeoutError || err instanceof SidecarAbortError) throw err;
+					if (
+						this.stopped ||
+						err instanceof SidecarTimeoutError ||
+						err instanceof SidecarAbortError
+					) {
+						throw err;
+					}
 					return this.requestViaHttp(reqPath, init);
 				});
 			}
 
+			if (this.stopped) {
+				return Promise.reject(new Error('Sidecar stopped'));
+			}
 			if (!this.ipcConnecting) {
 				this.openIpcChannel();
 			}
@@ -816,6 +827,9 @@ export class SidecarManager {
 	}
 
 	private requestViaHttp(reqPath: string, init?: SidecarRequestInit): Promise<SidecarRequestResult> {
+		if (this.stopped) {
+			return Promise.reject(new Error('Sidecar stopped'));
+		}
 		if (init?.signal?.aborted) {
 			return Promise.reject(new SidecarAbortError(reqPath));
 		}
@@ -834,7 +848,10 @@ export class SidecarManager {
 			}
 		}
 
-		const timeoutMs = init?.timeoutMs;
+		const timeoutMs =
+			typeof init?.timeoutMs === 'number' && init.timeoutMs > 0
+				? init.timeoutMs
+				: DEFAULT_SAFETY_TIMEOUT_MS;
 		const signal = init?.signal;
 		return new Promise<SidecarRequestResult>((resolve, reject) => {
 			let settled = false;
@@ -926,9 +943,11 @@ export class SidecarManager {
 			this.ipcSocket.destroy();
 			this.ipcSocket = null;
 		}
+		const stopErr = new Error('Sidecar stopped');
 		for (const pending of this.ipcPending.values()) {
 			if (pending.timer) clearTimeout(pending.timer);
 			pending.cleanup?.();
+			pending.reject(stopErr);
 		}
 		this.ipcPending.clear();
 		this.agent.destroy();

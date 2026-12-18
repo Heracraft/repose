@@ -141,6 +141,20 @@ func (f *Fake) cloudTrialJSON() *CloudTrialStatusView {
 	return &st
 }
 
+// verifyCloudTrialByGitHub is the api keeping the GitHub account of the
+// person who connected GitHub on an account that had none: a cardless
+// cloud trial refused no_github becomes eligible, as for a personal
+// account old enough with public activity. Any other answer stays: an
+// account GitHub already knows is never read again.
+func (f *Fake) verifyCloudTrialByGitHub() {
+	ct := f.bill.cloudTrial
+	if ct == nil || ct.Eligible || ct.Reason != "no_github" {
+		return
+	}
+	f.bill.cloudTrial = &CloudTrialStatusView{Eligible: true, Reason: "eligible", Plan: "solo", Days: 7, MemoryGB: 8, DiskGB: 50, EgressGB: 25,
+		SeatsAvailable: true, CardAvailable: true}
+}
+
 func (f *Fake) activateCloudTrialLocked() (*PassGrantView, *apiError) {
 	st := f.cloudTrialJSON()
 	if st == nil || !st.Eligible {

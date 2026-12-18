@@ -29,6 +29,7 @@
 		LAST_STEP,
 		NUDGE_TITLE,
 		ONBOARDING_STEPS,
+		WORKSPACE_FIRST_TITLE,
 		stepBy,
 		type OnboardingMode,
 		type OnboardingStep
@@ -38,15 +39,23 @@
 		open = $bindable(false),
 		mode,
 		step = $bindable(0),
-		slug,
+		slug = '',
+		primaryLabel,
+		secondaryLabel,
+		secondaryHref,
 		onclose
 	}: {
 		open: boolean;
 		mode: OnboardingMode;
-		/** The walkthrough's scene; the nudge ignores it. */
+		/** The walkthrough's scene; the nudge and workspace-first modes ignore it. */
 		step?: OnboardingStep;
-		/** The machine's slug, as the commands name it. */
-		slug: string;
+		/** The machine's slug, as the commands name it (unused in workspace-first). */
+		slug?: string;
+		/** Override for the primary button label in workspace-first mode. */
+		primaryLabel?: string;
+		/** Optional secondary link in workspace-first mode (e.g. GitHub free trial). */
+		secondaryLabel?: string;
+		secondaryHref?: string;
 		/** Dismissed, or left for Workspace: the caller stores it. */
 		onclose: () => void;
 	} = $props();
@@ -56,18 +65,24 @@
 	const nudgeTitleId = `${uid}-nudge`;
 
 	let nudge = $derived(mode === 'workspace-nudge');
-	let scene = $derived<OnboardingStep>(nudge ? LAST_STEP : step);
-	let workspace = $derived(resolve('/(workspace)/workspace/[machine]', { machine: slug }));
+	let workspaceFirst = $derived(mode === 'workspace-first');
+	let scene = $derived<OnboardingStep>(nudge ? LAST_STEP : workspaceFirst ? 0 : step);
+	let workspace = $derived(
+		slug ? resolve('/(workspace)/workspace/[machine]', { machine: slug }) : resolve('/(workspace)/workspace')
+	);
+	let dialogTitle = $derived(workspaceFirst ? WORKSPACE_FIRST_TITLE : ONBOARDING_STEPS[step].title);
 
 	/** What a scene's picture cannot say: why this step, in a line or two. */
 	let say = $derived(
 		nudge
 			? 'Start threads you can pick up from anywhere over web or desktop, and switch agents mid-thread.'
-			: [
-					'Run one command in your project folder to bring your code, MCP servers, CLIs and skills. Then open Claude Code and sign in once.',
-					"Run repose attach to return to your agents' terminal. Use ssh for a plain shell.",
-					'After you sign in from the CLI, open Workspace in a browser or on your phone. You can switch agents mid-thread.'
-				][scene]
+			: workspaceFirst
+				? 'Start a machine from your project folder to bring your code, MCP servers, CLIs and skills. Then run claude inside and sign in once.'
+				: [
+						'Run one command in your project folder to bring your code, MCP servers, CLIs and skills. Then open Claude Code and sign in once.',
+						"Run repose attach to return to your agents' terminal. Use ssh for a plain shell.",
+						'After you sign in from the CLI, open Workspace in a browser or on your phone. You can switch agents mid-thread.'
+					][scene]
 	);
 
 	function close() {
@@ -82,6 +97,7 @@
 			if (e.key === 'Escape' && !document.querySelector('dialog[open]')) close();
 			return;
 		}
+		if (workspaceFirst) return;
 		if (e.key === 'ArrowRight') step = stepBy(step, 1);
 		else if (e.key === 'ArrowLeft') step = stepBy(step, -1);
 	}
@@ -118,7 +134,7 @@
 {:else}
 	<Dialog
 		bind:open
-		title={ONBOARDING_STEPS[step].title}
+		title={dialogTitle}
 		size="lg"
 		phone="card"
 		describedBy={sayId}
@@ -127,21 +143,26 @@
 	>
 		<!-- Focus lands on the view, not on the close button: opening by itself
 		     should not ring a control the reader did not reach for. -->
-		<div class="ob" data-scene={ONBOARDING_STEPS[step].key} tabindex="-1" data-autofocus>
+		<div
+			class="ob"
+			data-scene={workspaceFirst ? 'workspace-first' : ONBOARDING_STEPS[step].key}
+			tabindex="-1"
+			data-autofocus
+		>
 			<p id={sayId} class="say">{say}</p>
 			<div class="view">
-				{#key step}
+				{#key scene}
 					<div class="stage">
-						{#if step === 0}
+						{#if scene === 0}
 							<OnboardingTerminal />
-						{:else if step === 1}
+						{:else if scene === 1}
 							<OnboardingConnect {slug} />
 						{:else}
 							<OnboardingWorkspace {slug} />
 						{/if}
 					</div>
 				{/key}
-				{#if step === 0}
+				{#if scene === 0}
 					<!-- `repose run` with no name: it names the machine after the
 					     folder it runs in, so the middle row is theirs to type. -->
 					<CommandList
@@ -158,31 +179,45 @@
 		</div>
 
 		{#snippet footerStart()}
-			<div class="pips">
-				{#each ONBOARDING_STEPS as s, i (s.key)}
-					<button
-						type="button"
-						class="pip"
-						aria-label="{s.label}, step {i + 1} of {ONBOARDING_STEPS.length}"
-						aria-current={i === step ? 'step' : undefined}
-						onclick={() => (step = i as OnboardingStep)}
-					></button>
-				{/each}
-			</div>
+			{#if !workspaceFirst}
+				<div class="pips">
+					{#each ONBOARDING_STEPS as s, i (s.key)}
+						<button
+							type="button"
+							class="pip"
+							aria-label="{s.label}, step {i + 1} of {ONBOARDING_STEPS.length}"
+							aria-current={i === step ? 'step' : undefined}
+							onclick={() => (step = i as OnboardingStep)}
+						></button>
+					{/each}
+				</div>
+			{/if}
 		{/snippet}
 
 		{#snippet footer()}
-			{#if step > 0}
-				<button type="button" class="hk-btn-ghost" onclick={() => (step = stepBy(step, -1))}
-					>Back</button
-				>
-			{/if}
-			{#if step === LAST_STEP}
+			{#if workspaceFirst}
+				{#if secondaryLabel && secondaryHref}
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- caller resolves the path -->
+					<a class="hk-btn-ghost" href={secondaryHref} onclick={close}>{secondaryLabel}</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				{/if}
 				<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
-					>Done</button
+					>{primaryLabel ?? 'Done'}</button
 				>
 			{:else}
-				<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}>Next</button>
+				{#if step > 0}
+					<button type="button" class="hk-btn-ghost" onclick={() => (step = stepBy(step, -1))}
+						>Back</button
+					>
+				{/if}
+				{#if step === LAST_STEP}
+					<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
+						>Done</button
+					>
+				{:else}
+					<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}>Next</button
+					>
+				{/if}
 			{/if}
 		{/snippet}
 	</Dialog>

@@ -21,6 +21,7 @@
 	import { reachability } from '$lib/api/reachability.svelte';
 	import { billingStore } from '$lib/billing.svelte';
 	import { title } from '$lib/title';
+	import { trialOffer } from '$lib/components/projects/startOptions';
 	import {
 		money,
 		price,
@@ -124,6 +125,9 @@
 	);
 	let ownApi = $derived<Plan | undefined>(billing?.plans.find(isOwnHardware));
 	let own = $derived<PlanFigures | undefined>(ownApi ? fromApi(ownApi) : undefined);
+	let ownTrialOfferDays = $derived(
+		!endedPass && billing?.own_trial && !billing.own_trial.ends_at ? billing.own_trial.days : 0
+	);
 	/** The trial's last day as every client names it: "14 December", UTC. */
 	const trialDay = (iso: string) =>
 		new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
@@ -691,52 +695,36 @@
 <!-- A date never splits at its hyphens. -->
 {#snippet day(iso: string)}<span class="nw">{dateOnly(iso)}</span>{/snippet}
 
-<!-- The plans for sale: the trial and seats line, the cards, the terms. -->
+<!-- Context line above the plan picker when an active or ended pass changes how billing starts. -->
 {#snippet buyLine()}
-	<div class="buy-line">
-		<p>
-			{#if activePass}
-				{@const pName =
-					passPlan?.name ?? activePass.plan.charAt(0).toUpperCase() + activePass.plan.slice(1)}
-				{#if activePass.plan === 'solo'}
-					Choose Solo now; billing waits until {trialDay(activePass.ends_at)}.
-				{:else}
-					Choose {pName} or smaller now; billing waits until {trialDay(activePass.ends_at)}.
+	{#if activePass || endedPass}
+		<div class="buy-line">
+			<p>
+				{#if activePass}
+					{@const pName =
+						passPlan?.name ?? activePass.plan.charAt(0).toUpperCase() + activePass.plan.slice(1)}
+					{#if activePass.plan === 'solo'}
+						Choose Solo now; billing waits until {trialDay(activePass.ends_at)}.
+					{:else}
+						Choose {pName} or smaller now; billing waits until {trialDay(activePass.ends_at)}.
+					{/if}
+				{:else if endedPass}
+					Card at checkout, billed {annualAvailable && selectedInterval === 'year'
+						? 'yearly'
+						: 'monthly'}, cancel any time.
 				{/if}
-			{:else if endedPass}
-				Card at checkout, billed {annualAvailable && selectedInterval === 'year'
-					? 'yearly'
-					: 'monthly'}, cancel any time.
-			{:else}
-				{billing?.plans[0]?.trial_days ?? 7} days free, card at checkout, cancel any time.
-			{/if}
-		</p>
-		<p class="seats" data-testid="seats-line">
-			{#if holdActive}
-				Held for you: 1 seat
-			{:else if billing}
-				{billing.seats.free}
-				{billing.seats.free === 1 ? 'seat' : 'seats'} left
-			{/if}
-		</p>
-	</div>
+			</p>
+		</div>
+	{/if}
 {/snippet}
 
-<!-- The Own hardware trial (I-1814): 14 days with no card, kept in repose,
-     started when the account's first host joins. Not a card: it has no
-     checkout. The day is the UTC date, as the api, the email and the CLI
-     name it (cr-free P3-3). -->
+<!-- The Own hardware trial (I-1814): when active or ended, shown as a status
+     banner at the top; before a host joins, its 14-day offer lives inside the
+     Own hardware card below so the top of the page never stacks two banners. -->
 {#snippet ownTrial()}
 	{@const t = billing?.own_trial}
-	{#if t && own}
-		{#if !t.ends_at}
-			<div class="hk-banner hk-banner--info trial" role="status" data-testid="own-trial">
-				<p>
-					Own hardware is {t.days} days free, with no card, from when your first host joins.
-				</p>
-				<a href={resolve('/hosts')} class="hk-banner-action">Add a host</a>
-			</div>
-		{:else if new Date(t.ends_at).getTime() > Date.now()}
+	{#if t && own && t.ends_at}
+		{#if new Date(t.ends_at).getTime() > Date.now()}
 			<div class="hk-banner hk-banner--ok trial" role="status" data-testid="own-trial">
 				<p>
 					Own hardware trial until {trialDay(t.ends_at)}, then {price(own.priceCents)} a month.
@@ -755,6 +743,9 @@
 
 {#snippet pricesNote()}
 	<p class="terms">
+		{#if !sub && !activePass && !endedPass}
+			{billing?.plans[0]?.trial_days ?? 7} days free, cancel any time.
+		{/if}
 		Prices in USD, before tax. <a href={resolve('/refunds')} class="hk-link">Refunds</a>
 	</p>
 {/snippet}
@@ -975,11 +966,7 @@
 				</div>
 			{:else if cloudTrial?.eligible}
 				<div class="hk-banner hk-banner--info trial" role="status" data-testid="cloud-trial-offer">
-					<p>
-						Solo is {cloudTrial.days} days free with no card: {cloudTrial.memory_gb} GB RAM,
-						{cloudTrial.disk_gb} GB disk and {cloudTrial.egress_gb} GB egress. The clock starts when
-						you launch your first cloud machine or start here.
-					</p>
+					<p>You qualify for a {cloudTrial.days}-day free trial with no card.</p>
 					<button
 						type="button"
 						class="hk-banner-action"
@@ -995,14 +982,49 @@
 			{:else if cloudTrial?.reason === 'trial_seats_full' && cloudTrial.card_available}
 				<div class="hk-banner trial" role="status" data-testid="cloud-trial-seats-full">
 					<p>
-						Free cloud trial spots are full right now. Start a card-backed trial below, or run on
-						your own hardware free for 14 days.
+						Free cloud trial spots are full right now. Start a plan with a card or run on your own
+						hardware below.
+					</p>
+				</div>
+			{:else if cloudTrial && trialOffer(cloudTrial) === 'github'}
+				<div
+					class="hk-banner hk-banner--info trial"
+					role="status"
+					data-testid="cloud-trial-no-github"
+				>
+					<p>No card? Connect GitHub to check if you qualify for a free trial.</p>
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
+					<a
+						class="hk-banner-action"
+						data-testid="connect-github-trial"
+						href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=/billing`}
+						>Connect GitHub for a free trial</a
+					>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				</div>
+			{:else if trialOffer(cloudTrial) === 'ineligible'}
+				<div class="hk-banner trial" role="status" data-testid="cloud-trial-github-ineligible">
+					<p>
+						You get a trial with no card once your GitHub account is 90 days old and has public
+						repository activity. You can start a plan with a card or run on your own hardware
+						below.
+					</p>
+				</div>
+			{:else if cloudTrial?.reason === 'already_used'}
+				<div class="hk-banner trial" role="status" data-testid="cloud-trial-already-used">
+					<p>
+						This GitHub account used its free cloud trial. Start a plan with a card or run on your
+						own hardware below.
+					</p>
+				</div>
+			{:else if cloudTrial?.reason === 'github_unverified'}
+				<div class="hk-banner trial" role="status" data-testid="cloud-trial-github-unverified">
+					<p>
+						Could not check your GitHub account. Reload in a minute, or start a plan below.
 					</p>
 				</div>
 			{/if}
-			{#if !endedPass || billing?.own_trial?.ends_at}
-				{@render ownTrial()}
-			{/if}
+			{@render ownTrial()}
 			{#if holdActive && billing.waitlist?.hold_until}
 				<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
 					<p>
@@ -1019,7 +1041,7 @@
 				interval={annualAvailable ? selectedInterval : 'month'}
 				action={chooseAction}
 			/>
-			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
+			{#if own}<OwnHardwarePlan plan={own} trialDays={ownTrialOfferDays} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
 			{#if endedPass}
@@ -1031,9 +1053,7 @@
 					</p>
 				</div>
 			{/if}
-			{#if !endedPass || billing?.own_trial?.ends_at}
-				{@render ownTrial()}
-			{/if}
+			{@render ownTrial()}
 			{#if billing.waitlist}
 				<div class="place" data-testid="waitlist-place">
 					<div class="hk-banner hk-banner--info" role="status">
@@ -1083,7 +1103,7 @@
 			/>
 			<!-- Own hardware holds no seat, so it is for sale while the fleet
 			     is full and keeps its own action here (I-1364). -->
-			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
+			{#if own}<OwnHardwarePlan plan={own} trialDays={ownTrialOfferDays} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{/if}
 	{:else if plan}
@@ -1414,11 +1434,6 @@
 	}
 	.buy-line p {
 		margin: 0;
-	}
-	.buy-line .seats {
-		font-size: 0.8125rem;
-		color: var(--hk-text-3);
-		font-variant-numeric: tabular-nums;
 	}
 	.interval-row {
 		display: flex;

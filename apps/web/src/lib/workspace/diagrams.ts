@@ -1,5 +1,5 @@
 import type { DiagramType, PeleError, RenderOptions, Zoom, ZoomOptions } from 'pele';
-import { fileBaseName, fsBlobCache } from './fs';
+import { dedupFsBlobFetch, fileBaseName, fsBlobCache, fsBlobInFlightKey } from './fs';
 import { escapeHtml, highlightCode } from './highlight';
 import type { AttachmentRef } from './types';
 
@@ -459,13 +459,28 @@ export function activateCarouselSlide(carousel: HTMLElement, nextIndex: number):
 			shell.classList.toggle('has-overflow-right', canRight);
 		}
 	}
+
+	if (typeof CustomEvent !== 'undefined') {
+		const nextSlide = total > 1 ? slides[(targetIdx + 1) % total] : null;
+		carousel.dispatchEvent(
+			new CustomEvent('ws-carousel-slide', {
+				bubbles: true,
+				detail: {
+					index: targetIdx,
+					total,
+					activeSlide: activeSlide ?? null,
+					nextSlide
+				}
+			})
+		);
+	}
 }
 
 export type FetchFsRawBlobFn = (
 	machine: string,
 	path: string,
-	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
-) => Promise<{ blob: Blob; contentType: string; etag?: string }>;
+	opts?: { download?: boolean; worktree?: string; ifNoneMatch?: string; signal?: AbortSignal }
+) => Promise<{ blob: Blob; contentType: string; etag?: string; notModified?: boolean }>;
 
 export interface EnhanceMarkdownOptions {
 	machine?: string;
@@ -509,6 +524,47 @@ function isPermanentImageFetchError(err: unknown): boolean {
 	return status !== undefined && PERMANENT_IMAGE_ERROR_STATUSES.has(status);
 }
 
+function isAbsoluteGuestPath(relPath: string): boolean {
+	return relPath.startsWith('/') || relPath === '~' || relPath.startsWith('~/');
+}
+
+function isHiddenCarouselSlideImg(img: HTMLImageElement): boolean {
+	return img.closest('.ws-carousel-slide[hidden]') !== null;
+}
+
+const IMAGE_NEAR_VIEWPORT_MARGIN_PX = 600;
+
+function classifyImageViewport(
+	img: HTMLImageElement,
+	marginPx = IMAGE_NEAR_VIEWPORT_MARGIN_PX
+): { visibility: 'visible' | 'near' | 'offscreen'; distance: number } {
+	if (typeof window === 'undefined' || typeof img.getBoundingClientRect !== 'function') {
+		return { visibility: 'visible', distance: 0 };
+	}
+	const rect = img.getBoundingClientRect();
+	const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+	const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+	// In non-layout environments (e.g. jsdom without mocked rects), all coordinates are 0.
+	if (
+		vh <= 0 ||
+		(rect.width === 0 &&
+			rect.height === 0 &&
+			rect.top === 0 &&
+			rect.bottom === 0 &&
+			rect.left === 0 &&
+			rect.right === 0)
+	) {
+		return { visibility: 'visible', distance: 0 };
+	}
+	const verticalDist = rect.bottom < 0 ? -rect.bottom : rect.top > vh ? rect.top - vh : 0;
+	const horizontalDist =
+		vw > 0 ? (rect.right < 0 ? -rect.right : rect.left > vw ? rect.left - vw : 0) : 0;
+	const dist = Math.hypot(verticalDist, horizontalDist);
+	if (dist === 0) return { visibility: 'visible', distance: 0 };
+	if (dist <= marginPx) return { visibility: 'near', distance: dist };
+	return { visibility: 'offscreen', distance: dist };
+}
+
 /**
  * Hydrates pending `.ws-diagram-block[data-ws-diagram-state="pending"]` nodes,
  * local guest images (`img[data-ws-rel-img]`), broken-image fallbacks,
@@ -527,9 +583,17 @@ export function enhanceMarkdown(
 	const imgListenerCleanups = new Map<HTMLImageElement, () => void>();
 	const imgRetryTimers = new Map<HTMLImageElement, ReturnType<typeof setTimeout>>();
 	const exhaustedTransientKeys = new Map<HTMLImageElement, string>();
-	const hydratingImages = new Map<HTMLImageElement, { key: string; gen: number }>();
+	const permanentErrorKeys = new Map<HTMLImageElement, string>();
+	const hydratingImages = new Map<HTMLImageElement, { key: string; gen: number; isAbs: boolean }>();
+	const prefetchedCarouselSlides = new WeakSet<HTMLElement>();
+	const observedNearImgs = new Set<HTMLImageElement>();
+	const observedStaleImgs = new Set<HTMLImageElement>();
 	let nextHydrateGen = 0;
-	let imgAbort = new AbortController();
+	let absImgAbort = new AbortController();
+	let relImgAbort = new AbortController();
+
+	const hydratedKeyFor = (machine: string, worktree: string | undefined, relPath: string): string =>
+		`${machine}\0${isAbsoluteGuestPath(relPath) ? '' : (worktree ?? '')}\0${relPath}`;
 
 	const clearHydrating = (img: HTMLImageElement, gen: number) => {
 		if (hydratingImages.get(img)?.gen === gen) {
@@ -537,11 +601,72 @@ export function enhanceMarkdown(
 		}
 	};
 
-	const clearAllImageRetryTimers = () => {
-		for (const timer of imgRetryTimers.values()) {
+	const clearAllImageRetryTimers = (onlyRelative = false) => {
+		for (const [img, timer] of imgRetryTimers) {
+			if (onlyRelative && isAbsoluteGuestPath(img.dataset.wsRelImg || '')) continue;
 			clearTimeout(timer);
+			imgRetryTimers.delete(img);
 		}
-		imgRetryTimers.clear();
+	};
+
+	const nearIO =
+		typeof IntersectionObserver !== 'undefined'
+			? new IntersectionObserver(
+					(entries) => {
+						if (destroyed) return;
+						let shouldSync = false;
+						for (const entry of entries) {
+							if (!entry.isIntersecting) continue;
+							const img = entry.target as HTMLImageElement;
+							nearIO?.unobserve(img);
+							observedNearImgs.delete(img);
+							shouldSync = true;
+						}
+						if (shouldSync) scheduleSync();
+					},
+					{ rootMargin: `${IMAGE_NEAR_VIEWPORT_MARGIN_PX}px 0px` }
+				)
+			: null;
+
+	const visibleIO =
+		typeof IntersectionObserver !== 'undefined'
+			? new IntersectionObserver(
+					(entries) => {
+						if (destroyed) return;
+						let shouldSync = false;
+						for (const entry of entries) {
+							if (!entry.isIntersecting) continue;
+							const img = entry.target as HTMLImageElement;
+							visibleIO?.unobserve(img);
+							observedStaleImgs.delete(img);
+							shouldSync = true;
+						}
+						if (shouldSync) scheduleSync();
+					},
+					{ rootMargin: '0px' }
+				)
+			: null;
+
+	const observeNear = (img: HTMLImageElement) => {
+		if (!nearIO || observedNearImgs.has(img)) return;
+		observedNearImgs.add(img);
+		nearIO.observe(img);
+	};
+
+	const unobserveNear = (img: HTMLImageElement) => {
+		if (!observedNearImgs.delete(img)) return;
+		nearIO?.unobserve(img);
+	};
+
+	const observeStale = (img: HTMLImageElement) => {
+		if (!visibleIO || observedStaleImgs.has(img)) return;
+		observedStaleImgs.add(img);
+		visibleIO.observe(img);
+	};
+
+	const unobserveStale = (img: HTMLImageElement) => {
+		if (!observedStaleImgs.delete(img)) return;
+		visibleIO?.unobserve(img);
 	};
 
 	const updateTableWrap = (wrap: HTMLDivElement) => {
@@ -621,6 +746,18 @@ export function enhanceMarkdown(
 		img.insertAdjacentElement('afterend', fallback);
 	};
 
+	interface PendingImageTask {
+		img: HTMLImageElement;
+		gen: number;
+		priority: number;
+		distance: number;
+		domOrder: number;
+		isAbs: boolean;
+		relPath: string;
+		hydratedKey: string;
+		cacheKey: string;
+	}
+
 	const hydrateGuestImages = () => {
 		const allImgs = Array.from(node.querySelectorAll<HTMLImageElement>('img.ws-md-img'));
 		const liveSet = new Set(allImgs);
@@ -641,15 +778,29 @@ export function enhanceMarkdown(
 				exhaustedTransientKeys.delete(img);
 			}
 		}
+		for (const img of permanentErrorKeys.keys()) {
+			if (!liveSet.has(img)) {
+				permanentErrorKeys.delete(img);
+			}
+		}
 		for (const img of hydratingImages.keys()) {
 			if (!liveSet.has(img)) {
 				hydratingImages.delete(img);
 			}
 		}
+		for (const img of Array.from(observedNearImgs)) {
+			if (!liveSet.has(img)) unobserveNear(img);
+		}
+		for (const img of Array.from(observedStaleImgs)) {
+			if (!liveSet.has(img)) unobserveStale(img);
+		}
 
-		const pendingGuestImgs: Array<{ img: HTMLImageElement; gen: number }> = [];
+		const eagerFresh: PendingImageTask[] = [];
+		const prefetchFresh: PendingImageTask[] = [];
+		const staleRevalidate: PendingImageTask[] = [];
 
-		for (const img of allImgs) {
+		for (let domOrder = 0; domOrder < allImgs.length; domOrder += 1) {
+			const img = allImgs[domOrder];
 			if (!imgListenerCleanups.has(img)) {
 				const onLoad = () => {
 					if (destroyed) return;
@@ -686,144 +837,340 @@ export function enhanceMarkdown(
 
 			if (!currentMachine) continue;
 
-			const hydratedKey = `${currentMachine}\0${currentWorktree ?? ''}\0${relPath}`;
-			if (img.dataset.wsImgHydratedKey === hydratedKey) continue;
+			const isAbs = isAbsoluteGuestPath(relPath);
+			const hydratedKey = hydratedKeyFor(currentMachine, currentWorktree, relPath);
+			if (permanentErrorKeys.get(img) === hydratedKey) continue;
 			if (exhaustedTransientKeys.get(img) === hydratedKey) continue;
 			if (imgRetryTimers.has(img)) continue;
 
 			const cacheKey = `${currentMachine}:raw:${relPath}`;
-			const cached = fsBlobCache.get(cacheKey);
+			const cached = fsBlobCache.peek(cacheKey);
+			const hiddenSlideEl = img.closest<HTMLElement>('.ws-carousel-slide[hidden]');
+			const isHiddenSlide = hiddenSlideEl !== null;
+
+			if (img.dataset.wsImgHydratedKey === hydratedKey) {
+				// Already hydrated; only re-enter if the entry became stale AND is currently visible.
+				if (!cached?.stale || isHiddenSlide) continue;
+				if (classifyImageViewport(img).visibility !== 'visible') {
+					observeStale(img);
+					continue;
+				}
+				unobserveStale(img);
+			}
+
 			if (cached) {
+				// Refresh LRU order only when painting a visible/active image.
+				if (!isHiddenSlide) {
+					fsBlobCache.get(cacheKey);
+				}
 				exhaustedTransientKeys.delete(img);
-				hydratingImages.delete(img);
 				delete img.dataset.wsImgRetryCount;
-				img.dataset.wsImgHydratedKey = hydratedKey;
 				img.classList.remove('ws-md-img--broken');
 				img.hidden = false;
 				if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
 					img.nextElementSibling.remove();
 				}
-				img.src = cached.url;
+				if (img.src !== cached.url) {
+					img.src = cached.url;
+				}
 				if (img.complete && img.naturalWidth > 0) {
 					markImageReady(img);
 				} else {
 					img.classList.remove('ws-md-img--pending');
 				}
+				if (!cached.stale) {
+					unobserveNear(img);
+					unobserveStale(img);
+					hydratingImages.delete(img);
+					img.dataset.wsImgHydratedKey = hydratedKey;
+					continue;
+				}
+				// Cached entry is stale: revalidate ONLY when currently visible in viewport (never in hidden slides or off-screen).
+				if (isHiddenSlide) {
+					continue;
+				}
+				const vp = classifyImageViewport(img);
+				if (vp.visibility !== 'visible') {
+					observeStale(img);
+					continue;
+				}
+				unobserveStale(img);
+				if (hydratingImages.get(img)?.key === hydratedKey) continue;
+				const gen = ++nextHydrateGen;
+				hydratingImages.set(img, { key: hydratedKey, gen, isAbs });
+				staleRevalidate.push({
+					img,
+					gen,
+					priority: 3,
+					distance: vp.distance,
+					domOrder,
+					isAbs,
+					relPath,
+					hydratedKey,
+					cacheKey
+				});
 				continue;
 			}
 
+			// Unhydrated (!cached) image:
+			if (isHiddenSlide) {
+				// Skip hidden carousel slides in the initial eager wave; only prefetch when
+				// activateCarouselSlide marked this slide as the upcoming slide (idx + 1).
+				if (!hiddenSlideEl || !prefetchedCarouselSlides.has(hiddenSlideEl)) {
+					continue;
+				}
+				if (hydratingImages.get(img)?.key === hydratedKey) continue;
+				const gen = ++nextHydrateGen;
+				hydratingImages.set(img, { key: hydratedKey, gen, isAbs });
+				prefetchFresh.push({
+					img,
+					gen,
+					priority: 2,
+					distance: Number.POSITIVE_INFINITY,
+					domOrder,
+					isAbs,
+					relPath,
+					hydratedKey,
+					cacheKey
+				});
+				continue;
+			}
+
+			const vp = classifyImageViewport(img);
+			if (vp.visibility === 'offscreen' && nearIO) {
+				observeNear(img);
+				continue;
+			}
+			unobserveNear(img);
+
 			if (hydratingImages.get(img)?.key === hydratedKey) continue;
 			const gen = ++nextHydrateGen;
-			hydratingImages.set(img, { key: hydratedKey, gen });
-			pendingGuestImgs.push({ img, gen });
+			hydratingImages.set(img, { key: hydratedKey, gen, isAbs });
+			eagerFresh.push({
+				img,
+				gen,
+				priority: vp.visibility === 'visible' ? 0 : 1,
+				distance: vp.distance,
+				domOrder,
+				isAbs,
+				relPath,
+				hydratedKey,
+				cacheKey
+			});
 		}
 
-		if (pendingGuestImgs.length === 0 || !currentMachine) return;
+		if (
+			(eagerFresh.length === 0 && prefetchFresh.length === 0 && staleRevalidate.length === 0) ||
+			!currentMachine
+		) {
+			return;
+		}
+
+		// Priority 0 (visible fresh): newest/bottom-most first.
+		// Priority 1 (near-viewport fresh): nearest to viewport first, then newest first.
+		eagerFresh.sort((a, b) => {
+			if (a.priority !== b.priority) return a.priority - b.priority;
+			if (a.priority === 1 && a.distance !== b.distance) return a.distance - b.distance;
+			return b.domOrder - a.domOrder;
+		});
+		// Visible stale revalidations: newest visible first.
+		staleRevalidate.sort((a, b) => b.domOrder - a.domOrder);
 
 		const machineAtStart = currentMachine;
 		const worktreeAtStart = currentWorktree;
-		const signal = imgAbort.signal;
+		const absSignal = absImgAbort.signal;
+		const relSignal = relImgAbort.signal;
 
-		let cursor = 0;
-		const worker = async () => {
-			while (cursor < pendingGuestImgs.length && !destroyed && !signal.aborted) {
-				const { img, gen } = pendingGuestImgs[cursor++];
-				const relPath = img.dataset.wsRelImg;
-				if (!relPath || !img.isConnected || hydratingImages.get(img)?.gen !== gen) continue;
-				const hydratedKey = `${machineAtStart}\0${worktreeAtStart ?? ''}\0${relPath}`;
-				const cacheKey = `${machineAtStart}:raw:${relPath}`;
-				const cached = fsBlobCache.get(cacheKey);
-				if (cached) {
-					exhaustedTransientKeys.delete(img);
-					delete img.dataset.wsImgRetryCount;
-					img.dataset.wsImgHydratedKey = hydratedKey;
-					clearHydrating(img, gen);
-					img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
-					img.hidden = false;
-					if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
-						img.nextElementSibling.remove();
-					}
-					img.src = cached.url;
-					continue;
-				}
-				try {
-					const fetchFn = currentFetchBlob ?? (await loadDefaultFetchBlob());
-					const { blob, contentType, etag } = await fetchFn(machineAtStart, relPath, {
-						worktree: worktreeAtStart,
-						signal
-					});
-					if (
-						destroyed ||
-						signal.aborted ||
-						!img.isConnected ||
-						hydratingImages.get(img)?.gen !== gen
-					) {
-						clearHydrating(img, gen);
-						return;
-					}
-					const mime = (contentType || blob.type || '').split(';')[0].trim().toLowerCase();
-					if (mime && !mime.startsWith('image/')) {
-						exhaustedTransientKeys.delete(img);
-						delete img.dataset.wsImgRetryCount;
-						img.dataset.wsImgHydratedKey = hydratedKey;
-						clearHydrating(img, gen);
-						markImageBroken(img);
-						continue;
-					}
-					const entry = fsBlobCache.set(cacheKey, blob, etag);
-					exhaustedTransientKeys.delete(img);
-					delete img.dataset.wsImgRetryCount;
-					img.dataset.wsImgHydratedKey = hydratedKey;
-					clearHydrating(img, gen);
-					img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
-					img.hidden = false;
-					if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
-						img.nextElementSibling.remove();
-					}
-					img.src = entry.url;
-				} catch (err) {
-					clearHydrating(img, gen);
-					if (
-						destroyed ||
-						signal.aborted ||
-						!img.isConnected ||
-						isImageAbortError(err) ||
-						hydratingImages.has(img)
-					) {
-						return;
-					}
-					if (isPermanentImageFetchError(err)) {
-						exhaustedTransientKeys.delete(img);
-						delete img.dataset.wsImgRetryCount;
-						img.dataset.wsImgHydratedKey = hydratedKey;
-						markImageBroken(img);
-						continue;
-					}
-					// Transient failure (network error, 5xx, timeout): never stamp wsImgHydratedKey.
-					const attempt = Number(img.dataset.wsImgRetryCount ?? '0');
-					if (attempt < GUEST_IMAGE_RETRY_DELAYS_MS.length) {
-						img.dataset.wsImgRetryCount = String(attempt + 1);
-						const delayMs = GUEST_IMAGE_RETRY_DELAYS_MS[attempt];
-						const prevTimer = imgRetryTimers.get(img);
-						if (prevTimer !== undefined) clearTimeout(prevTimer);
-						const timer = setTimeout(() => {
-							imgRetryTimers.delete(img);
-							if (destroyed || signal.aborted || !img.isConnected) return;
-							hydrateGuestImages();
-						}, delayMs);
-						imgRetryTimers.set(img, timer);
-					} else {
-						delete img.dataset.wsImgRetryCount;
-						exhaustedTransientKeys.set(img, hydratedKey);
-						markImageBroken(img);
-					}
-				}
+		const runQueue = async (queue: PendingImageTask[], maxWorkers: number) => {
+			if (queue.length === 0) return;
+			if (destroyed) {
+				for (const item of queue) clearHydrating(item.img, item.gen);
+				return;
 			}
+			let cursor = 0;
+			const worker = async () => {
+				while (cursor < queue.length && !destroyed) {
+					const item = queue[cursor++];
+					const { img, gen, isAbs, relPath, hydratedKey, cacheKey } = item;
+					const itemSignal = isAbs ? absSignal : relSignal;
+					if (itemSignal.aborted) {
+						clearHydrating(img, gen);
+						continue;
+					}
+					if (!img.isConnected || hydratingImages.get(img)?.gen !== gen) {
+						clearHydrating(img, gen);
+						continue;
+					}
+					const cached = fsBlobCache.get(cacheKey);
+					if (cached && !cached.stale) {
+						exhaustedTransientKeys.delete(img);
+						delete img.dataset.wsImgRetryCount;
+						img.dataset.wsImgHydratedKey = hydratedKey;
+						clearHydrating(img, gen);
+						img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+						img.hidden = false;
+						if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+							img.nextElementSibling.remove();
+						}
+						if (img.src !== cached.url) {
+							img.src = cached.url;
+						}
+						continue;
+					}
+					const staleEtag = cached?.stale ? cached.etag : undefined;
+					const fetchWorktree = isAbs ? undefined : worktreeAtStart;
+					try {
+						const fetchFn = currentFetchBlob ?? (await loadDefaultFetchBlob());
+						const inFlightKey = fsBlobInFlightKey(
+							machineAtStart,
+							fetchWorktree,
+							relPath,
+							staleEtag
+						);
+						const { blob, contentType, etag, notModified } = await dedupFsBlobFetch(
+							fetchFn,
+							inFlightKey,
+							(sharedSignal) =>
+								fetchFn(machineAtStart, relPath, {
+									...(fetchWorktree ? { worktree: fetchWorktree } : {}),
+									...(staleEtag ? { ifNoneMatch: staleEtag } : {}),
+									signal: sharedSignal
+								}),
+							itemSignal
+						);
+
+						if (destroyed) {
+							clearHydrating(img, gen);
+							return;
+						}
+						// Never poison fsBlobCache with a relative-path fetch aborted by a worktree switch.
+						if (itemSignal.aborted) {
+							clearHydrating(img, gen);
+							continue;
+						}
+
+						// Always cache completed blobs / mark fresh BEFORE checking !img.isConnected
+						// so replacement <img> elements mounted during streaming paint in 0 ms!
+						if (notModified && cached) {
+							fsBlobCache.markFresh(cacheKey, etag);
+							clearHydrating(img, gen);
+							if (!img.isConnected) continue;
+							exhaustedTransientKeys.delete(img);
+							delete img.dataset.wsImgRetryCount;
+							img.dataset.wsImgHydratedKey = hydratedKey;
+							img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+							img.hidden = false;
+							if (img.src !== cached.url) {
+								img.src = cached.url;
+							}
+							continue;
+						}
+
+						const mime = (contentType || blob.type || '').split(';')[0].trim().toLowerCase();
+						if (mime && !mime.startsWith('image/')) {
+							clearHydrating(img, gen);
+							if (!img.isConnected) continue;
+							exhaustedTransientKeys.delete(img);
+							delete img.dataset.wsImgRetryCount;
+							permanentErrorKeys.set(img, hydratedKey);
+							img.dataset.wsImgHydratedKey = hydratedKey;
+							markImageBroken(img);
+							continue;
+						}
+
+						const entry = fsBlobCache.set(cacheKey, blob, etag);
+						clearHydrating(img, gen);
+						if (!img.isConnected) continue;
+						exhaustedTransientKeys.delete(img);
+						delete img.dataset.wsImgRetryCount;
+						img.dataset.wsImgHydratedKey = hydratedKey;
+						img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+						img.hidden = false;
+						if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+							img.nextElementSibling.remove();
+						}
+						if (img.src !== entry.url) {
+							img.src = entry.url;
+						}
+					} catch (err) {
+						clearHydrating(img, gen);
+						if (destroyed) return;
+						if (
+							itemSignal.aborted ||
+							isImageAbortError(err) ||
+							!img.isConnected ||
+							hydratingImages.has(img)
+						) {
+							continue;
+						}
+						if (isPermanentImageFetchError(err)) {
+							exhaustedTransientKeys.delete(img);
+							delete img.dataset.wsImgRetryCount;
+							permanentErrorKeys.set(img, hydratedKey);
+							img.dataset.wsImgHydratedKey = hydratedKey;
+							markImageBroken(img);
+							continue;
+						}
+						// If we already have a cached image rendered during background revalidation,
+						// keep showing it on transient failure rather than flickering broken.
+						if (cached && img.getAttribute('src') === cached.url) {
+							continue;
+						}
+						// Transient failure (network error, 5xx, timeout): never stamp wsImgHydratedKey.
+						const attempt = Number(img.dataset.wsImgRetryCount ?? '0');
+						if (attempt < GUEST_IMAGE_RETRY_DELAYS_MS.length) {
+							img.dataset.wsImgRetryCount = String(attempt + 1);
+							const delayMs = GUEST_IMAGE_RETRY_DELAYS_MS[attempt];
+							const prevTimer = imgRetryTimers.get(img);
+							if (prevTimer !== undefined) clearTimeout(prevTimer);
+							const timer = setTimeout(() => {
+								imgRetryTimers.delete(img);
+								if (destroyed || itemSignal.aborted || !img.isConnected) return;
+								hydrateGuestImages();
+							}, delayMs);
+							imgRetryTimers.set(img, timer);
+						} else {
+							delete img.dataset.wsImgRetryCount;
+							exhaustedTransientKeys.set(img, hydratedKey);
+							markImageBroken(img);
+						}
+					}
+				}
+			};
+
+			const workers = Array.from(
+				{ length: Math.min(maxWorkers, queue.length) },
+				() => worker()
+			);
+			await Promise.all(workers);
 		};
 
-		const workers = Array.from({ length: Math.min(4, pendingGuestImgs.length) }, () => worker());
-		void Promise.all(workers);
+		// Strictly drain visible/near fresh images first, then prefetched carousel slides,
+		// then lowest-priority visible stale revalidations so background 304s never starve fresh images.
+		void (async () => {
+			try {
+				await runQueue(eagerFresh, 4);
+				await runQueue(prefetchFresh, 2);
+				await runQueue(staleRevalidate, 2);
+			} finally {
+				if (destroyed) {
+					for (const item of eagerFresh) clearHydrating(item.img, item.gen);
+					for (const item of prefetchFresh) clearHydrating(item.img, item.gen);
+					for (const item of staleRevalidate) clearHydrating(item.img, item.gen);
+				}
+			}
+		})();
 	};
+
+	const onCarouselSlide = (event: Event) => {
+		if (destroyed) return;
+		const detail = (event as CustomEvent<{ nextSlide?: HTMLElement | null }>).detail;
+		if (detail?.nextSlide instanceof HTMLElement) {
+			prefetchedCarouselSlides.add(detail.nextSlide);
+		}
+		scheduleSync();
+	};
+	node.addEventListener('ws-carousel-slide', onCarouselSlide);
 
 	const onKeyDown = (event: KeyboardEvent) => {
 		const target = event.target as HTMLElement | null;
@@ -962,6 +1309,64 @@ export function enhanceMarkdown(
 			: null;
 	mo?.observe(node, { childList: true, subtree: true });
 
+	const unsubBlobCache = fsBlobCache.subscribe((ev) => {
+		if (destroyed || !currentMachine) return;
+		if (ev.type === 'updated') {
+			const imgs = node.querySelectorAll<HTMLImageElement>('img.ws-md-img[data-ws-rel-img]');
+			for (const img of imgs) {
+				const relPath = img.dataset.wsRelImg;
+				if (!relPath) continue;
+				if (`${currentMachine}:raw:${relPath}` !== ev.key) continue;
+				const hydratedKey = hydratedKeyFor(currentMachine, currentWorktree, relPath);
+				const prevTimer = imgRetryTimers.get(img);
+				if (prevTimer !== undefined) {
+					clearTimeout(prevTimer);
+					imgRetryTimers.delete(img);
+				}
+				delete img.dataset.wsImgRetryCount;
+				permanentErrorKeys.delete(img);
+				exhaustedTransientKeys.delete(img);
+				unobserveNear(img);
+				unobserveStale(img);
+				img.dataset.wsImgHydratedKey = hydratedKey;
+				img.classList.remove('ws-md-img--pending', 'ws-md-img--broken');
+				img.hidden = false;
+				if (img.nextElementSibling?.classList.contains('ws-md-img-error')) {
+					img.nextElementSibling.remove();
+				}
+				if (img.src !== ev.entry.url) {
+					img.src = ev.entry.url;
+				}
+			}
+			return;
+		}
+		if (ev.type === 'stale') {
+			let needsRevalidate = false;
+			const imgs = node.querySelectorAll<HTMLImageElement>('img.ws-md-img[data-ws-rel-img]');
+			for (const img of imgs) {
+				const relPath = img.dataset.wsRelImg;
+				if (!relPath) continue;
+				const cacheKey = `${currentMachine}:raw:${relPath}`;
+				if (ev.prefix && !cacheKey.startsWith(ev.prefix)) continue;
+				const hydratedKey = hydratedKeyFor(currentMachine, currentWorktree, relPath);
+				if (permanentErrorKeys.get(img) === hydratedKey) continue;
+				if (!fsBlobCache.peek(cacheKey)?.stale) continue;
+				// Stay calm on stale events: never strip wsImgHydratedKey on hidden carousel
+				// slides or scrolled-off images; only schedule revalidation for visible images.
+				if (isHiddenCarouselSlideImg(img)) continue;
+				if (classifyImageViewport(img).visibility !== 'visible') {
+					observeStale(img);
+					continue;
+				}
+				delete img.dataset.wsImgHydratedKey;
+				needsRevalidate = true;
+			}
+			if (needsRevalidate) {
+				scheduleSync();
+			}
+		}
+	});
+
 	const onOnline = () => {
 		if (destroyed || exhaustedTransientKeys.size === 0) return;
 		exhaustedTransientKeys.clear();
@@ -983,27 +1388,78 @@ export function enhanceMarkdown(
 				nextFetch !== currentFetchBlob ||
 				nextRetryNonce !== currentRetryNonce
 			) {
-				clearAllImageRetryTimers();
-				exhaustedTransientKeys.clear();
-				hydratingImages.clear();
-				imgAbort.abort();
-				imgAbort = new AbortController();
+				const retryBumped = nextRetryNonce !== currentRetryNonce;
+				const worktreeOnlyChange =
+					nextMachine === currentMachine &&
+					nextFetch === currentFetchBlob &&
+					!retryBumped &&
+					nextWorktree !== currentWorktree;
+
+				if (worktreeOnlyChange) {
+					// Preserve in-flight absolute guest path downloads (/home/..., /tmp/...)
+					// because they do not depend on worktree.
+					clearAllImageRetryTimers(true);
+					for (const img of Array.from(exhaustedTransientKeys.keys())) {
+						if (!isAbsoluteGuestPath(img.dataset.wsRelImg || '')) {
+							exhaustedTransientKeys.delete(img);
+						}
+					}
+					for (const [img, state] of Array.from(hydratingImages.entries())) {
+						if (!state.isAbs) {
+							hydratingImages.delete(img);
+						}
+					}
+					relImgAbort.abort();
+					relImgAbort = new AbortController();
+				} else {
+					clearAllImageRetryTimers(false);
+					exhaustedTransientKeys.clear();
+					hydratingImages.clear();
+					absImgAbort.abort();
+					absImgAbort = new AbortController();
+					relImgAbort.abort();
+					relImgAbort = new AbortController();
+				}
+
 				currentMachine = nextMachine;
 				currentWorktree = nextWorktree;
 				currentFetchBlob = nextFetch;
 				currentRetryNonce = nextRetryNonce;
+				if (retryBumped && currentMachine) {
+					const imgs = node.querySelectorAll<HTMLImageElement>('img.ws-md-img[data-ws-rel-img]');
+					for (const img of imgs) {
+						const relPath = img.dataset.wsRelImg;
+						if (!relPath) continue;
+						const hydratedKey = hydratedKeyFor(currentMachine, currentWorktree, relPath);
+						if (permanentErrorKeys.get(img) === hydratedKey) continue;
+						const cacheKey = `${currentMachine}:raw:${relPath}`;
+						const cached = fsBlobCache.peek(cacheKey);
+						if (cached) {
+							cached.stale = true;
+							delete img.dataset.wsImgHydratedKey;
+						}
+					}
+				}
 				scheduleSync();
 			}
 		},
 		destroy() {
 			destroyed = true;
-			clearAllImageRetryTimers();
+			unsubBlobCache();
+			clearAllImageRetryTimers(false);
 			exhaustedTransientKeys.clear();
+			permanentErrorKeys.clear();
 			hydratingImages.clear();
-			imgAbort.abort();
+			absImgAbort.abort();
+			relImgAbort.abort();
+			nearIO?.disconnect();
+			observedNearImgs.clear();
+			visibleIO?.disconnect();
+			observedStaleImgs.clear();
 			if (typeof window !== 'undefined') {
 				window.removeEventListener('online', onOnline);
 			}
+			node.removeEventListener('ws-carousel-slide', onCarouselSlide);
 			node.removeEventListener('keydown', onKeyDown);
 			mo?.disconnect();
 			for (const off of tableCleanups.values()) off();

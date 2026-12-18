@@ -555,8 +555,7 @@
 
 /* The page's sections, shared by DocPage and LegalPage: below 1280 the
    fold under the toolbar (.doc-fold, .doc-toc), from 1280 the 180px rail
-   at the frame's right edge (.doc-rail). The docs sidebar's Tutorials fold
-   turns its chevron with the same .fold-chevron. */
+   at the frame's right edge (.doc-rail). */
 .hk .fold-chevron {
 	transition-property: transform, rotate;
 	transition-duration: var(--hk-dur-fast);

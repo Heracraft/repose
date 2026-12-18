@@ -113,6 +113,10 @@ vi.mock('$lib/workspace/mode.svelte', () => ({
 	workspaceMode: { isHosted: true, isLocal: false }
 }));
 
+vi.mock('$lib/billing.svelte', () => ({
+	billingStore: { info: undefined, me: undefined, mode: 'unknown', refresh: async () => {} }
+}));
+
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => path
 }));

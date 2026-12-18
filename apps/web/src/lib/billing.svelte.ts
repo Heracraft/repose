@@ -37,7 +37,9 @@ class BillingStore {
 		TROUBLE.has(this.mode === 'unknown' ? (this.lastMode ?? 'unknown') : this.mode)
 	);
 	#at = 0;
+	#seq = 0;
 	#inflight: Promise<void> | undefined;
+	#inflightSeq = 0;
 
 	/** Sets GET /billing's answer from a page's own active read. */
 	set(info: Billing): void {
@@ -74,17 +76,21 @@ class BillingStore {
 	/**
 	 * Reads /me and /billing again, unless read less than `maxAge` ms ago.
 	 * Passive by default: its success never clears an outage the page
-	 * reported. A failure keeps what is on screen.
+	 * reported. A failure keeps what is on screen. A forced refresh
+	 * (`maxAge === 0`) always starts a fresh read so callers after a state
+	 * change never receive a stale in-flight response.
 	 */
 	refresh({
 		passive = true,
 		maxAge = 0
 	}: { passive?: boolean; maxAge?: number } = {}): Promise<void> {
-		if (this.#inflight) return this.#inflight;
-		if (Date.now() - this.#at < maxAge) return Promise.resolve();
+		if (maxAge > 0 && this.#inflight) return this.#inflight;
+		if (maxAge > 0 && Date.now() - this.#at < maxAge) return Promise.resolve();
+		const seq = ++this.#seq;
 		this.#at = Date.now();
-		this.#inflight = (async () => {
+		const run = (async () => {
 			const [me, bill] = await Promise.allSettled([getMe({ passive }), getBilling({ passive })]);
+			if (seq !== this.#seq) return;
 			if (me.status === 'fulfilled') this.me = me.value;
 			if (bill.status === 'fulfilled') {
 				this.info = bill.value;
@@ -96,8 +102,12 @@ class BillingStore {
 				this.off = true;
 			}
 			this.#remember();
-		})().finally(() => (this.#inflight = undefined));
-		return this.#inflight;
+		})().finally(() => {
+			if (this.#inflightSeq === seq) this.#inflight = undefined;
+		});
+		this.#inflight = run;
+		this.#inflightSeq = seq;
+		return run;
 	}
 }
 

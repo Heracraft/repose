@@ -80,14 +80,12 @@ const LEGACY_RAW_COLOR_CAP: Record<string, number> = {
 const LEGACY_ACCENT_MIX_CAP: Record<string, number> = {
 	'components/inspector/DiffInspector.svelte': 2,
 	'components/inspector/file/FileCodeView.svelte': 4,
-	'components/inspector/file/FileMarkdownView.svelte': 1,
-	'components/shell/NewMachineModal.svelte': 2
+	'components/inspector/file/FileMarkdownView.svelte': 1
 };
 
 const LEGACY_ACCENT_SELECTION_CAP: Record<string, number> = {
 	'components/inspector/file/FileCodeView.svelte': 2,
-	'components/inspector/file/FileMediaView.svelte': 1,
-	'components/shell/NewMachineModal.svelte': 2
+	'components/inspector/file/FileMediaView.svelte': 1
 };
 
 describe('Workspace UI guardrails', () => {
@@ -286,6 +284,21 @@ describe('Workspace UI guardrails', () => {
 		expect(
 			violations,
 			'Healthy running machines are the quiet baseline state and must not render .ws-dot-ok status dots; reserve indicators for non-running/abnormal states (frozen, paused, stopped, error, transitional).'
+		).toEqual([]);
+	});
+
+	it('keeps Workspace root background rules free of mixed :has(dialog) specificity traps', () => {
+		const wsCss = readFileSync(join(WORKSPACE_ROOT, 'workspace.css'), 'utf8');
+		const rules = extractCssRules(wsCss);
+		const bad = rules.filter(
+			(r) =>
+				/\bhtml:has\(\.ws-root\)\b/.test(r.selector) &&
+				/:has\(dialog\b/.test(r.selector) &&
+				r.selector.includes(',')
+		);
+		expect(
+			bad.map((r) => r.selector),
+			'Never combine html:has(.ws-root) and html:has(.ws-root):has(dialog...) in one selector list: LightningCSS folds comma lists into :is(), promoting light-mode specificity above dark-mode root rules and painting a white bottom chin on Android Chrome.'
 		).toEqual([]);
 	});
 });

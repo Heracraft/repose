@@ -1,3 +1,4 @@
+import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$env/dynamic/public', () => ({
@@ -14,6 +15,7 @@ import {
 	desktopCreateMachine,
 	desktopDecideApproval,
 	desktopFetchAttachmentBlob,
+	desktopFetchFsRawBlob,
 	desktopFetchJson,
 	DesktopRequestError,
 	desktopGetAgents,
@@ -30,6 +32,8 @@ import {
 	desktopRefreshTunnels,
 	desktopRestartMachine,
 	desktopRunLifecycle,
+	desktopStartBridge,
+	desktopStopBridge,
 	desktopWorkspaceRequest,
 	isDesktop,
 	isDesktopCloud,
@@ -44,12 +48,14 @@ import {
 	type ReposeDesktopBridge
 } from './desktopBridge';
 import * as workspaceApi from './api';
-import { getWorkspaceHost, resetWorkspaceHost, workspaceHost } from './host';
+import ComposerBar from './components/canvas/ComposerBar.svelte';
+import { fsBlobCache } from './fs';
+import { getWorkspaceHost, registerWorkspaceHost, resetWorkspaceHost, workspaceHost } from './host';
 import { handleMarkdownClick } from './markdown';
 import { workspaceMode } from './mode.svelte';
-import { WorkspaceStore } from './store.svelte';
+import { WorkspaceStore, workspaceStore } from './store.svelte';
 import { workspaceThreadCache } from './threadCache';
-import type { Machine, ThreadSummary } from './types';
+import type { Machine, ThreadDetail, ThreadSummary } from './types';
 
 function installMockBridge(overrides: Partial<ReposeDesktopBridge> = {}): ReposeDesktopBridge {
 	const bridge: ReposeDesktopBridge = {
@@ -2014,12 +2020,14 @@ describe('desktopBridge', () => {
 				throw new Error(`unexpected fetch: ${url}`);
 			});
 
-			// 1. getThread hydrates via host fetchAttachmentBlob
+			// 1. getThread returns immediately without blocking on blob downloads; hydrateHostedThreadDetail hydrates via host fetchAttachmentBlob
 			const got = await workspaceApi.getThread('kanali', 'thr-img');
-			expect(got.thread.turns[0].attachments?.[0].preview_url).toMatch(/^blob:/);
+			expect(attachmentBlobFetches).toBe(0);
+			const hydratedGot = await workspaceApi.hydrateHostedThreadDetail('kanali', got.thread);
+			expect(hydratedGot.turns[0].attachments?.[0].preview_url).toMatch(/^blob:/);
 			expect(attachmentBlobFetches).toBe(1);
 
-			// 2. createThread reuses cached blob URL without refetching
+			// 2. createThread synchronously reuses cached blob URL without refetching
 			const created = await workspaceApi.createThread('kanali', {
 				agent: 'claude',
 				model: 'claude-sonnet-4-6',
@@ -2027,7 +2035,7 @@ describe('desktopBridge', () => {
 				attachments: [att1]
 			});
 			expect(created.thread.turns[0].attachments?.[0].preview_url).toBe(
-				got.thread.turns[0].attachments?.[0].preview_url
+				hydratedGot.turns[0].attachments?.[0].preview_url
 			);
 			expect(attachmentBlobFetches).toBe(1);
 
@@ -2039,7 +2047,7 @@ describe('desktopBridge', () => {
 			expect(uploaded.attachment.preview_url).toMatch(/^blob:/);
 			expect(attachmentBlobFetches).toBe(1);
 
-			// 4. rewindThread hydrates both thread turns and returned composer attachments
+			// 4. rewindThread synchronously applies cached blob URLs to both thread turns and returned composer attachments
 			const rewound = await workspaceApi.rewindThread('kanali', 'thr-img', {
 				turn_index: 0,
 				revert_files: false
@@ -2050,11 +2058,11 @@ describe('desktopBridge', () => {
 			// 5. capturePreviewScreenshot & captureBrowserScreenshot hydrate attachments in Desktop mode
 			const previewShot = await workspaceApi.capturePreviewScreenshot('kanali', 3000);
 			expect(previewShot.attachment.preview_url).toBe(
-				got.thread.turns[0].attachments?.[0].preview_url
+				hydratedGot.turns[0].attachments?.[0].preview_url
 			);
 			const browserShot = await workspaceApi.captureBrowserScreenshot('kanali');
 			expect(browserShot.attachment.preview_url).toBe(
-				got.thread.turns[0].attachments?.[0].preview_url
+				hydratedGot.turns[0].attachments?.[0].preview_url
 			);
 
 			// 6. downloadHostedAttachment fetches via desktopFetchAttachmentBlob and triggers <a download>
@@ -2288,6 +2296,7 @@ describe('desktopBridge', () => {
 		globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
 
 		try {
+			localStorage.clear();
 			workspaceApi.clearHostedImagePreviewCacheForTest();
 			workspaceThreadCache.clear();
 			workspaceMode.setModeForTest('local');
@@ -2417,11 +2426,11 @@ describe('desktopBridge', () => {
 			await store.init({ machine: 'kanali' });
 
 			await store.selectThread('kanali', 'thr-404');
-			await Promise.resolve();
-			await Promise.resolve();
+			await vi.waitFor(() => {
+				expect(workspaceApi.isHostedAttachmentPermanentlyFailed('kanali', missingAtt)).toBe(true);
+			});
 
 			expect(attachmentFetches).toBe(1);
-			expect(workspaceApi.isHostedAttachmentPermanentlyFailed('kanali', missingAtt)).toBe(true);
 			expect(store.isAttachmentHydrating('kanali', 'thr-404', missingAtt)).toBe(false);
 			store.dispose();
 		} finally {
@@ -2449,6 +2458,7 @@ describe('desktopBridge', () => {
 		URL.revokeObjectURL = vi.fn();
 
 		try {
+			localStorage.clear();
 			workspaceApi.clearHostedImagePreviewCacheForTest();
 			workspaceThreadCache.clear();
 			workspaceMode.setModeForTest('local');
@@ -2637,6 +2647,1459 @@ describe('desktopBridge', () => {
 			globalThis.EventSource = origEventSource;
 			URL.createObjectURL = origCreateObjectURL;
 			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('exposes bridge state/error and forward process/url on overview extension and applies optimistic bridge toggles', async () => {
+		let resolveStart: ((res: DesktopRequestResult) => void) | undefined;
+		let rejectStart: ((err: unknown) => void) | undefined;
+		let startCall = 0;
+		installMockBridge({
+			info: {
+				version: '0.1.3',
+				platform: 'linux',
+				mode: 'cloud',
+				daemonAddr: '127.0.0.1:49152',
+				isMac: false,
+				popout: null
+			},
+			request: vi.fn((path: string) => {
+				if (path === '/desktop/v1/tunnels') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: { kanali: { auto_forward_enabled: true, ssh_connected: true, master_pid: 42 } },
+							forwards: [
+								{
+									id: 'kanali:out:5173',
+									machine: 'kanali',
+									direction: 'guest_to_laptop',
+									guest_port: 5173,
+									guest_host: '127.0.0.1',
+									laptop_port: 5173,
+									remapped: false,
+									process: 'vite',
+									url: 'http://localhost:5173',
+									status: 'active'
+								}
+							],
+							reverses: []
+						})
+					});
+				}
+				if (path === '/desktop/v1/machines/kanali/bridge/start') {
+					startCall += 1;
+					return new Promise<DesktopRequestResult>((resolve, reject) => {
+						resolveStart = resolve;
+						rejectStart = reject;
+					});
+				}
+				if (path === '/desktop/v1/machines/kanali/bridge/stop') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machine: 'kanali',
+							active: false,
+							state: 'inactive',
+							allow: [],
+							recent_navs: []
+						})
+					});
+				}
+				return Promise.resolve({ status: 200, headers: {}, bodyText: '{}' });
+			})
+		});
+
+		const host = createDesktopHost();
+		registerWorkspaceHost(host);
+
+		await desktopRefreshTunnels();
+		const extBefore = host.getMachineOverviewExtension('kanali');
+		expect(extBefore?.tunnels?.forwards[0]).toMatchObject({
+			localPort: 5173,
+			remotePort: 5173,
+			process: 'vite',
+			url: 'http://localhost:5173'
+		});
+		expect(extBefore?.bridge).toMatchObject({ active: false, state: 'inactive', allow: [] });
+
+		// 1. Optimistic flip to 'starting' BEFORE HTTP finishes.
+		const startPromise = desktopStartBridge('kanali', ['github.com']);
+		const extStarting = host.getMachineOverviewExtension('kanali');
+		expect(extStarting?.bridge).toMatchObject({
+			active: false,
+			state: 'starting',
+			allow: ['github.com']
+		});
+		expect(startCall).toBe(1);
+
+		resolveStart?.({
+			status: 200,
+			headers: {},
+			bodyText: JSON.stringify({
+				machine: 'kanali',
+				active: true,
+				state: 'active',
+				allow: ['github.com'],
+				recent_navs: []
+			})
+		});
+		await startPromise;
+		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
+			active: true,
+			state: 'active',
+			allow: ['github.com']
+		});
+
+		// 2. Optimistic stop to 'inactive'.
+		const stopPromise = desktopStopBridge('kanali');
+		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
+			active: false,
+			state: 'inactive'
+		});
+		await stopPromise;
+
+		// 3. Failure transitions to 'error' with surfaced error message.
+		const failPromise = desktopStartBridge('kanali', []);
+		expect(host.getMachineOverviewExtension('kanali')?.bridge?.state).toBe('starting');
+		rejectStart?.(new Error('Chrome not found'));
+		await expect(failPromise).rejects.toThrow('Chrome not found');
+		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
+			active: false,
+			state: 'error',
+			error: 'Chrome not found'
+		});
+	});
+
+	it('desktopFetchFsRawBlob sends If-None-Match and returns notModified on 304', async () => {
+		const origFetch = globalThis.fetch;
+		const seenHeaders: Array<HeadersInit | undefined> = [];
+		globalThis.fetch = vi.fn(async (_input, init) => {
+			seenHeaders.push(init?.headers);
+			return new Response(null, {
+				status: 304,
+				headers: { ETag: '"raw-1-2-3"' }
+			});
+		}) as typeof fetch;
+
+		try {
+			installMockBridge({
+				request: vi.fn(() => Promise.resolve({ status: 200, headers: {}, bodyText: '{}' }))
+			});
+			const res = await desktopFetchFsRawBlob('kanali', '/tmp/shot.png', {
+				ifNoneMatch: '"raw-1-2-3"'
+			});
+			expect(res.notModified).toBe(true);
+			expect(res.etag).toBe('"raw-1-2-3"');
+			expect(seenHeaders[0]).toEqual({ 'If-None-Match': '"raw-1-2-3"' });
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it('WorkspaceStore hydrates unhydrated composer draft attachments and retries transient 5xx hydration failures', async () => {
+		const origFetch = globalThis.fetch;
+		const origEventSource = globalThis.EventSource;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+
+		class FakeEventSource {
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent) => void) | null = null;
+			onerror: (() => void) | null = null;
+			constructor() {
+				queueMicrotask(() => this.onopen?.());
+			}
+			addEventListener() {}
+			close() {}
+		}
+
+		let blobFetchCount = 0;
+		const canonicalUrl = '/api/v1/machines/kanali/attachments/att-draft-retry';
+		globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+		URL.createObjectURL = vi.fn(() => `blob:repose-app://desktop/hydrated-${blobFetchCount}`);
+		URL.revokeObjectURL = vi.fn();
+		globalThis.fetch = vi.fn(async (input) => {
+			const url = String(input);
+			if (url.endsWith('/attachments/att-draft-retry')) {
+				blobFetchCount += 1;
+				if (blobFetchCount === 1) {
+					return new Response(JSON.stringify({ error: 'transient gateway error' }), {
+						status: 502,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { 'Content-Type': 'image/png' }
+				});
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		}) as typeof fetch;
+
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.3',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				},
+				request: vi.fn((path: string) => {
+					if (path === '/desktop/v1/health') {
+						return Promise.resolve({
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								ok: true,
+								version: '0.1.3',
+								mode: 'cloud',
+								authenticated: true,
+								auth_source: 'oidc',
+								active_machines: 1,
+								total_machines: 1,
+								active_tunnels: 0,
+								pending_asks: 0,
+								active_bridges: 0
+							})
+						});
+					}
+					if (path === '/desktop/v1/fleet') {
+						return Promise.resolve({
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: false }],
+								needs_you_count: 0,
+								active_count: 1
+							})
+						});
+					}
+					if (path.startsWith('/desktop/v1/asks')) {
+						return Promise.resolve({ status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) });
+					}
+					if (path.includes('/threads')) {
+						return Promise.resolve({ status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) });
+					}
+					return Promise.resolve({ status: 200, headers: {}, bodyText: '{}' });
+				})
+			});
+
+			registerWorkspaceHost(createDesktopHost());
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'kanali' });
+
+			// Add an unhydrated ready image attachment (as restored from localStorage or recalled queue).
+			store.addComposerAttachment({
+				local_id: 'draft-att-1',
+				id: 'att-draft-retry',
+				name: 'shot.png',
+				kind: 'image',
+				is_image: true,
+				mime: 'image/png',
+				url: canonicalUrl,
+				preview_url: canonicalUrl,
+				upload_state: 'ready'
+			});
+
+			// First hydration attempt hits transient 502; must NOT be permanently failed!
+			await vi.waitFor(() => {
+				expect(blobFetchCount).toBe(1);
+			});
+			// Allow the first hydration promise settlement to complete before retrying.
+			await new Promise((r) => setTimeout(r, 20));
+			expect(
+				workspaceApi.isHostedAttachmentPermanentlyFailed('kanali', {
+					id: 'att-draft-retry',
+					name: 'shot.png',
+					url: canonicalUrl
+				})
+			).toBe(false);
+
+			// Advance past transient 5s backoff and re-focus composer -> retries and hydrates cleanly!
+			const origNow = Date.now;
+			Date.now = () => origNow() + 6000;
+			try {
+				store.focusComposer();
+				await vi.waitFor(() => {
+					expect(store.composerAttachments[0]?.preview_url).toBe(
+						'blob:repose-app://desktop/hydrated-2'
+					);
+				});
+				expect(blobFetchCount).toBe(2);
+			} finally {
+				Date.now = origNow;
+			}
+			store.dispose();
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('getThread & createThread return immediately while background hydration loads newest turns first with bounded concurrency', async () => {
+		const origFetch = globalThis.fetch;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		const origEventSource = globalThis.EventSource;
+		let blobSeq = 0;
+
+		class NoopEventSource {
+			readyState = 1;
+			addEventListener() {}
+			close() {}
+		}
+		globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
+		URL.createObjectURL = vi.fn(() => `blob:repose-app://desktop/order-${++blobSeq}`);
+		URL.revokeObjectURL = vi.fn();
+
+		try {
+			localStorage.clear();
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+
+			const turns = Array.from({ length: 6 }, (_, i) => ({
+				id: `turn-${i}`,
+				index: i,
+				prompt: `turn ${i}`,
+				created_at: '2026-12-18T00:00:00Z',
+				steps: [],
+				assistant_md: 'ok',
+				streaming: false,
+				edited_files: [],
+				context_tokens: 0,
+				output_tokens: 0,
+				attachments: [
+					{
+						id: `att-t${i}`,
+						name: `img-${i}.png`,
+						kind: 'image' as const,
+						is_image: true,
+						mime: 'image/png',
+						url: `/api/v1/machines/kanali/attachments/att-t${i}`
+					}
+				]
+			}));
+			const threadDetail: ThreadDetail = {
+				id: 'thr-order',
+				machine: 'kanali',
+				title: 'Many images',
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				worktree: '/home/dev/kanali',
+				branch: 'main',
+				access_mode: 'supervised',
+				status: 'idle',
+				bucket: 'ready',
+				pinned: false,
+				settled: false,
+				diff_additions: 0,
+				diff_deletions: 0,
+				turn_count: turns.length,
+				context_tokens: 0,
+				output_tokens: 0,
+				updated_at: '2026-12-18T00:00:00Z',
+				turns,
+				queue: [
+					{
+						id: 'q-1',
+						text: 'queued',
+						created_at: '2026-12-18T00:00:01Z',
+						attachments: [
+							{
+								id: 'att-q0',
+								name: 'queued.png',
+								kind: 'image' as const,
+								is_image: true,
+								mime: 'image/png',
+								url: '/api/v1/machines/kanali/attachments/att-q0'
+							}
+						]
+					}
+				],
+				pending_approvals: []
+			};
+
+			const request = vi.fn(async (path: string, init?: { method?: string }) => {
+				if (path === '/desktop/v1/health') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+					};
+				}
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: false }],
+							needs_you_count: 0,
+							active_count: 1
+						})
+					};
+				}
+				if (path.startsWith('/desktop/v1/asks')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+				}
+				if (path.endsWith('/threads/thr-order')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: threadDetail }) };
+				}
+				if (path.endsWith('/threads') && init?.method === 'POST') {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: threadDetail }) };
+				}
+				if (path.includes('/threads')) {
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
+				}
+				return { status: 200, headers: {}, bodyText: '{}' };
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			const fetchOrder: string[] = [];
+			let activeConcurrent = 0;
+			let maxConcurrent = 0;
+			const resolvers: Array<() => void> = [];
+
+			globalThis.fetch = vi.fn<typeof fetch>((input) => {
+				const url = String(input);
+				const m = url.match(/\/attachments\/([^/?#]+)$/);
+				const id = m?.[1] ?? url;
+				fetchOrder.push(id);
+				activeConcurrent += 1;
+				maxConcurrent = Math.max(maxConcurrent, activeConcurrent);
+				return new Promise<Response>((resolve) => {
+					resolvers.push(() => {
+						activeConcurrent -= 1;
+						resolve(
+							new Response(new Uint8Array([137, 80, 78, 71]), {
+								status: 200,
+								headers: { 'Content-Type': 'image/png' }
+							})
+						);
+					});
+				});
+			});
+
+			// 1. Direct API getThread & createThread return immediately without triggering or waiting on blob fetches.
+			const got = await workspaceApi.getThread('kanali', 'thr-order');
+			expect(got.thread.id).toBe('thr-order');
+			expect(fetchOrder).toEqual([]);
+
+			const created = await workspaceApi.createThread('kanali', {
+				agent: 'claude',
+				model: 'claude-sonnet-4-6',
+				prompt: 'new'
+			});
+			expect(created.thread.id).toBe('thr-order');
+			expect(fetchOrder).toEqual([]);
+
+			// 2. uploadAttachment with unsupported raster format (.avif) never blocks on hydrateHostedAttachment.
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/attachments')) {
+					return new Response(
+						JSON.stringify({
+							attachment: {
+								id: 'att-avif',
+								name: 'photo.avif',
+								kind: 'image',
+								is_image: true,
+								mime: 'image/avif',
+								url: '/api/v1/machines/kanali/attachments/att-avif'
+							}
+						}),
+						{ status: 200, headers: { 'Content-Type': 'application/json' } }
+					);
+				}
+				throw new Error(`unexpected hydrate fetch for avif: ${url}`);
+			});
+			const avifFile = new File([new Uint8Array([1, 2, 3])], 'photo.avif', { type: 'image/avif' });
+			const uploadedAvif = await workspaceApi.uploadAttachment('kanali', avifFile);
+			expect(uploadedAvif.attachment.id).toBe('att-avif');
+
+			// Restore gated attachment fetch for store background hydration test.
+			globalThis.fetch = vi.fn<typeof fetch>((input) => {
+				const url = String(input);
+				const m = url.match(/\/attachments\/([^/?#]+)$/);
+				const id = m?.[1] ?? url;
+				fetchOrder.push(id);
+				activeConcurrent += 1;
+				maxConcurrent = Math.max(maxConcurrent, activeConcurrent);
+				return new Promise<Response>((resolve) => {
+					resolvers.push(() => {
+						activeConcurrent -= 1;
+						resolve(
+							new Response(new Uint8Array([137, 80, 78, 71]), {
+								status: 200,
+								headers: { 'Content-Type': 'image/png' }
+							})
+						);
+					});
+				});
+			});
+
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'kanali' });
+			// selectThread resolves immediately even while all blob downloads are still hanging!
+			await store.selectThread('kanali', 'thr-order');
+			expect(store.activeThread?.id).toBe('thr-order');
+
+			// Bounded concurrency pool of 4 starts newest-first: queue first, then turns 5, 4, 3!
+			await vi.waitFor(() => {
+				expect(fetchOrder.length).toBeGreaterThanOrEqual(4);
+			});
+			expect(fetchOrder).toEqual(['att-q0', 'att-t5', 'att-t4', 'att-t3']);
+			expect(maxConcurrent).toBe(4);
+
+			// Release all downloads in waves and verify remaining older turns hydrate in descending order.
+			while (fetchOrder.length < 7 || resolvers.length > 0) {
+				const batch = resolvers.splice(0, resolvers.length);
+				for (const done of batch) done();
+				await new Promise((r) => setTimeout(r, 5));
+			}
+
+			expect(maxConcurrent).toBe(4);
+			expect(fetchOrder).toEqual([
+				'att-q0',
+				'att-t5',
+				'att-t4',
+				'att-t3',
+				'att-t2',
+				'att-t1',
+				'att-t0'
+			]);
+			await vi.waitFor(() => {
+				expect(store.activeThread?.turns[5].attachments?.[0].preview_url).toMatch(/^blob:/);
+				expect(store.activeThread?.turns[0].attachments?.[0].preview_url).toMatch(/^blob:/);
+			});
+			store.dispose();
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			workspaceThreadCache.clear();
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('desktopFetchJson FormData upload and desktopFetchAttachmentBlob respect timeoutMs and AbortSignal, and mutating workspace requests get bounded timeouts', async () => {
+		const origFetch = globalThis.fetch;
+		try {
+			const seenInits: Array<{ path: string; timeoutMs?: number }> = [];
+			installMockBridge({
+				request: vi.fn(async (path: string, init?: { timeoutMs?: number }) => {
+					seenInits.push({ path, timeoutMs: init?.timeoutMs });
+					return { status: 200, headers: {}, bodyText: JSON.stringify({ ok: true }) };
+				})
+			});
+
+			// Mutating POST through desktopWorkspaceRequest gets a default bounded timeout (45s).
+			await desktopWorkspaceRequest('kanali', '/machines/kanali/threads/thr-1/messages', {
+				method: 'POST',
+				body: JSON.stringify({ text: 'hi' })
+			});
+			expect(seenInits[0]?.timeoutMs).toBe(45_000);
+
+			// FormData upload honors timeoutMs via AbortSignal.
+			let lastUploadSignal: AbortSignal | undefined;
+			globalThis.fetch = vi.fn<typeof fetch>((_input, init) => {
+				lastUploadSignal = init?.signal ?? undefined;
+				return new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener('abort', () => {
+						reject(new DOMException('The operation was aborted.', 'AbortError'));
+					});
+				});
+			});
+
+			const form1 = new FormData();
+			form1.append('file', new Blob(['abc']), 'a.txt');
+			await expect(
+				desktopFetchJson('/desktop/v1/machines/kanali/workspace/api/v1/machines/kanali/attachments', {
+					method: 'POST',
+					body: form1,
+					timeoutMs: 30
+				})
+			).rejects.toMatchObject({ name: 'DesktopRequestError', status: 504, code: 'timeout' });
+			expect(lastUploadSignal?.aborted).toBe(true);
+
+			// FormData upload honors caller AbortSignal immediately.
+			const callerAc = new AbortController();
+			const form2 = new FormData();
+			form2.append('file', new Blob(['abc']), 'b.txt');
+			const uploadPromise = desktopFetchJson(
+				'/desktop/v1/machines/kanali/workspace/api/v1/machines/kanali/attachments',
+				{
+					method: 'POST',
+					body: form2,
+					signal: callerAc.signal,
+					timeoutMs: 5000
+				}
+			);
+			callerAc.abort();
+			await expect(uploadPromise).rejects.toMatchObject({ name: 'AbortError' });
+
+			// desktopFetchAttachmentBlob enforces timeoutMs and aborts fetch signal.
+			let lastBlobSignal: AbortSignal | undefined;
+			globalThis.fetch = vi.fn<typeof fetch>((_input, init) => {
+				lastBlobSignal = init?.signal ?? undefined;
+				return new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener('abort', () => {
+						reject(new DOMException('The operation was aborted.', 'AbortError'));
+					});
+				});
+			});
+			await expect(
+				desktopFetchAttachmentBlob('kanali', '/api/v1/machines/kanali/attachments/slow-1', {
+					timeoutMs: 30
+				})
+			).rejects.toMatchObject({ name: 'DesktopRequestError', status: 504, code: 'timeout' });
+			expect(lastBlobSignal?.aborted).toBe(true);
+
+			// hydrateHostedAttachment also enforces its own timeout and clears inflight state cleanly.
+			const hungRes = await workspaceApi.hydrateHostedAttachment(
+				'kanali',
+				{
+					id: 'att-hung',
+					name: 'hung.png',
+					kind: 'image',
+					is_image: true,
+					mime: 'image/png',
+					url: '/api/v1/machines/kanali/attachments/att-hung'
+				},
+				{ timeoutMs: 30 }
+			);
+			expect(hungRes.preview_url).toBe('/api/v1/machines/kanali/attachments/att-hung');
+		} finally {
+			workspaceApi.clearHostedImagePreviewCacheForTest();
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it('createThread migrates opt-thr-N drafts, scopes sendingMessage per target, keeps runLifecycle wake non-blocking, and preserves fsBlobCache', async () => {
+		const origEventSource = globalThis.EventSource;
+		const origCreateObjectURL = URL.createObjectURL;
+		const origRevokeObjectURL = URL.revokeObjectURL;
+		const fakeSse: { emit?: (type: string, data: unknown) => void } = {};
+
+		class ControllableEventSource {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSED = 2;
+			readyState = 1;
+			#listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+			constructor() {
+				fakeSse.emit = (type: string, data: unknown) => {
+					const ev = { data: JSON.stringify(data) } as MessageEvent;
+					for (const fn of this.#listeners.get(type) ?? []) fn(ev);
+				};
+			}
+			addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+				const arr = this.#listeners.get(type) ?? [];
+				arr.push(fn);
+				this.#listeners.set(type, arr);
+			}
+			close() {
+				this.readyState = 2;
+			}
+		}
+
+		globalThis.EventSource = ControllableEventSource as unknown as typeof EventSource;
+		URL.createObjectURL = vi.fn(() => 'blob:http://localhost/fs-cached-1');
+		URL.revokeObjectURL = vi.fn();
+
+		try {
+			fsBlobCache.clear();
+			let resolveCreateThread!: (res: DesktopRequestResult) => void;
+			let listThreadsCalls = 0;
+			let gitStateCalls = 0;
+
+			const request = vi.fn((path: string, init?: { method?: string }) => {
+				if (path === '/desktop/v1/health') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+					});
+				}
+				if (path === '/desktop/v1/fleet') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machines: [
+								{ slug: 'mach-a', name: 'mach-a', state: 'running', is_local: false },
+								{ slug: 'mach-b', name: 'mach-b', state: 'running', resting: 'paused', is_local: false }
+							],
+							needs_you_count: 0,
+							active_count: 1
+						})
+					});
+				}
+				if (path.startsWith('/desktop/v1/asks')) {
+					return Promise.resolve({ status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) });
+				}
+				if (path === '/desktop/v1/machines/mach-b/wake' && init?.method === 'POST') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							machine: { slug: 'mach-b', name: 'mach-b', state: 'running', is_local: false }
+						})
+					});
+				}
+				if (path.includes('/machines/mach-a/threads') && init?.method === 'POST') {
+					return new Promise<DesktopRequestResult>((resolve) => {
+						resolveCreateThread = resolve;
+					});
+				}
+				if (path.includes('/machines/mach-b/workspace/api/v1/threads')) {
+					listThreadsCalls += 1;
+					// Deliberately hang listThreads on wake to prove runLifecycle does NOT block on it!
+					return new Promise<DesktopRequestResult>(() => {});
+				}
+				if (path.includes('/git')) {
+					gitStateCalls += 1;
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							active_worktree: '/home/dev/repo',
+							branch: 'main',
+							worktrees: [],
+							files: [{ path: 'README.md', status: 'M', additions: 1, deletions: 0, staged: false }]
+						})
+					});
+				}
+				if (path.includes('/threads')) {
+					return Promise.resolve({ status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) });
+				}
+				return Promise.resolve({ status: 200, headers: {}, bodyText: '{}' });
+			});
+
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request
+			});
+
+			const store = new WorkspaceStore();
+			await store.init({ machine: 'mach-a' });
+
+			// 1. closeFileViewer does NOT wipe fsBlobCache shared with chat markdown images.
+			const cachedImg = fsBlobCache.set('mach-a:raw:/tmp/chart.png', new Blob(['png']), '"etag-1"');
+			expect(cachedImg.stale).toBe(false);
+			store.closeFileViewer();
+			expect(fsBlobCache.get('mach-a:raw:/tmp/chart.png')?.url).toBe(cachedImg.url);
+
+			// 2. Routine git.updated tick with unchanged gitState does NOT mark fsBlobCache stale.
+			await store.refreshGit();
+			const callsBeforeTick = gitStateCalls;
+			fakeSse.emit?.('git.updated', { type: 'git.updated', machine: 'mach-a' });
+			await new Promise((r) => setTimeout(r, 320));
+			expect(gitStateCalls).toBeGreaterThan(callsBeforeTick);
+			expect(fsBlobCache.get('mach-a:raw:/tmp/chart.png')?.stale).toBe(false);
+
+			// 3. createThread migrates drafts & attachments typed during opt-thr-N onto resolved thread.id,
+			//    and sendingMessage is scoped to opt-thr-N (not blocking mach-b).
+			const createPromise = store.createThread({ machine: 'mach-a', prompt: 'first prompt' });
+			await vi.waitFor(() => {
+				expect(store.activeThreadId).toMatch(/^opt-thr-/);
+			});
+			expect(store.sendingMessage).toBe(true);
+
+			// Type a follow-up draft while opt-thr-N is in flight.
+			store.composerDraft = 'follow up while creating';
+			store.addComposerAttachment({
+				local_id: 'att-mid-flight',
+				id: 'att-99',
+				name: 'spec.txt',
+				kind: 'file',
+				is_image: false,
+				upload_state: 'ready'
+			});
+
+			// Switching to mach-b while mach-a is creating must NOT show sendingMessage = true.
+			store.startDraftThread('mach-b');
+			expect(store.sendingMessage).toBe(false);
+
+			// Waking mach-b resolves immediately without blocking on hanging listThreads!
+			await store.runLifecycle('mach-b', 'wake');
+			expect(listThreadsCalls).toBeGreaterThanOrEqual(1);
+			expect(store.machines.find((m) => m.slug === 'mach-b')?.resting).toBeUndefined();
+
+			// Switch back to mach-a's optimistic thread before resolving createThread.
+			const optId = store.threads.find((t) => t.id.startsWith('opt-thr-'))!.id;
+			await store.selectMachine('mach-a');
+			// Resolve createThread -> migrates draft & attachments from opt-thr-N to thr-real-1!
+			resolveCreateThread({
+				status: 200,
+				headers: {},
+				bodyText: JSON.stringify({
+					thread: {
+						id: 'thr-real-1',
+						machine: 'mach-a',
+						title: 'first prompt',
+						agent: 'claude',
+						model: 'claude-sonnet-4-6',
+						worktree: '/home/dev/repo',
+						branch: 'main',
+						access_mode: 'full',
+						status: 'working',
+						bucket: 'active',
+						pinned: false,
+						settled: false,
+						diff_additions: 0,
+						diff_deletions: 0,
+						turn_count: 1,
+						context_tokens: 0,
+						output_tokens: 0,
+						updated_at: '2026-12-18T00:00:00Z',
+						turns: [
+							{
+								id: 'turn-real-1',
+								index: 0,
+								prompt: 'first prompt',
+								created_at: '2026-12-18T00:00:00Z',
+								steps: [],
+								assistant_md: '',
+								streaming: true,
+								edited_files: [],
+								context_tokens: 0,
+								output_tokens: 0
+							}
+						],
+						queue: [],
+						pending_approvals: []
+					}
+				})
+			});
+			await createPromise;
+
+			// Select the resolved thread and verify migrated draft & attachments are intact!
+			expect(optId).toMatch(/^opt-thr-/);
+			await store.selectThread('mach-a', 'thr-real-1');
+			expect(store.composerDraft).toBe('follow up while creating');
+			expect(store.composerAttachments.map((a) => a.local_id)).toContain('att-mid-flight');
+			expect(store.sendingMessage).toBe(false);
+
+			store.dispose();
+		} finally {
+			fsBlobCache.clear();
+			workspaceThreadCache.clear();
+			globalThis.EventSource = origEventSource;
+			URL.createObjectURL = origCreateObjectURL;
+			URL.revokeObjectURL = origRevokeObjectURL;
+		}
+	});
+
+	it('ComposerBar Enter submits on narrow non-touch desktop viewports (<768px), scopes wakeError per machine, re-alerts on error attachment, and aborts removed uploads', async () => {
+		const origMatchMedia = window.matchMedia;
+		const origResizeObserver = globalThis.ResizeObserver;
+		const origFetch = globalThis.fetch;
+		const origEventSource = globalThis.EventSource;
+
+		class NoopEventSource {
+			readyState = 1;
+			addEventListener() {}
+			close() {}
+		}
+		globalThis.EventSource = NoopEventSource as unknown as typeof EventSource;
+		globalThis.ResizeObserver = class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		};
+
+		let coarsePointer = false;
+		const setMatchMedia = (isNarrow: boolean, isCoarse: boolean) => {
+			coarsePointer = isCoarse;
+			Object.defineProperty(window, 'matchMedia', {
+				writable: true,
+				configurable: true,
+				value: vi.fn((query: string) => ({
+					matches: query.includes('pointer: coarse')
+						? coarsePointer
+						: query.includes('max-width: 767.98px')
+							? isNarrow
+							: false,
+					media: query,
+					onchange: null,
+					addListener: vi.fn(),
+					removeListener: vi.fn(),
+					addEventListener: vi.fn(),
+					removeEventListener: vi.fn(),
+					dispatchEvent: vi.fn()
+				}))
+			});
+		};
+
+		const hostEl = document.createElement('div');
+		document.body.appendChild(hostEl);
+		let mounted: ReturnType<typeof mount> | null = null;
+
+		try {
+			// Narrow desktop window (width < 768px) with fine pointer (NOT touch!).
+			setMatchMedia(true, false);
+
+			const createdPrompts: Array<{ machine: string; prompt: string }> = [];
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'darwin',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: true,
+					popout: null
+				},
+				request: vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+					if (path === '/desktop/v1/health') {
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+						};
+					}
+					if (path === '/desktop/v1/fleet') {
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								machines: [
+									{ slug: 'mach-a', name: 'mach-a', state: 'running', resting: 'frozen', is_local: false },
+									{ slug: 'mach-b', name: 'mach-b', state: 'running', is_local: false }
+								],
+								needs_you_count: 0,
+								active_count: 1
+							})
+						};
+					}
+					if (path.startsWith('/desktop/v1/asks')) {
+						return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+					}
+					if (
+						(path === '/desktop/v1/machines/mach-a/wake' ||
+							path === '/desktop/v1/machines/mach-b/wake') &&
+						init?.method === 'POST'
+					) {
+						return {
+							status: 409,
+							headers: {},
+							bodyText: JSON.stringify({
+								error: { code: 'plan_limit', message: 'Not enough plan memory' }
+							})
+						};
+					}
+					if (path.includes('/machines/mach-b/threads') && init?.method === 'POST') {
+						const parsed = JSON.parse(init.body ?? '{}') as { prompt?: string };
+						createdPrompts.push({ machine: 'mach-b', prompt: parsed.prompt ?? '' });
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								thread: {
+									id: 'thr-b-1',
+									machine: 'mach-b',
+									title: parsed.prompt ?? 'New',
+									agent: 'claude',
+									model: 'claude-sonnet-4-6',
+									worktree: '',
+									branch: '',
+									access_mode: 'full',
+									status: 'working',
+									bucket: 'active',
+									pinned: false,
+									settled: false,
+									diff_additions: 0,
+									diff_deletions: 0,
+									turn_count: 1,
+									context_tokens: 0,
+									output_tokens: 0,
+									updated_at: '2026-12-18T00:00:00Z',
+									turns: [],
+									queue: [],
+									pending_approvals: []
+								}
+							})
+						};
+					}
+					if (path.includes('/threads')) {
+						return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
+					}
+					return { status: 200, headers: {}, bodyText: '{}' };
+				})
+			});
+
+			await workspaceStore.init({ machine: 'mach-b' });
+
+			// Simulate wakeError on mach-a while user is active on mach-b: mach-b must NOT be blocked!
+			const wakeErrSpy = vi.spyOn(workspaceStore, 'wakeError', 'get').mockReturnValue({
+				slug: 'mach-a',
+				tier: 'frozen',
+				message: 'Not enough plan memory',
+				isMemoryFull: true
+			});
+
+			mounted = mount(ComposerBar, { target: hostEl, props: {} });
+			flushSync();
+
+			const textarea = hostEl.querySelector<HTMLTextAreaElement>('textarea');
+			expect(textarea).toBeTruthy();
+
+			// 1. Enter on narrow (<768px) non-touch desktop submits on mach-b even while mach-a has wakeError!
+			workspaceStore.composerDraft = 'hello narrow desktop';
+			flushSync();
+			const sendBtn = hostEl.querySelector<HTMLButtonElement>('.send-btn');
+			expect(sendBtn?.disabled).toBe(false);
+			const enterEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+			textarea!.dispatchEvent(enterEv);
+			await vi.waitFor(() => {
+				expect(createdPrompts).toEqual([{ machine: 'mach-b', prompt: 'hello narrow desktop' }]);
+			});
+
+			// When wakeError IS for mach-b (real reactive store state), send button IS disabled.
+			unmount(mounted);
+			mounted = null;
+			wakeErrSpy.mockRestore();
+			mounted = mount(ComposerBar, { target: hostEl, props: {} });
+			flushSync();
+			await expect(workspaceStore.runLifecycle('mach-b', 'wake')).rejects.toThrow();
+			expect(workspaceStore.wakeError?.slug).toBe('mach-b');
+			workspaceStore.composerDraft = 'blocked on mach-b';
+			flushSync();
+			expect(hostEl.querySelector<HTMLButtonElement>('.send-btn')?.disabled).toBe(true);
+			workspaceStore.startDraftThread('mach-b');
+			workspaceStore.composerDraft = '';
+			flushSync();
+			const textarea2 = hostEl.querySelector<HTMLTextAreaElement>('textarea')!;
+
+			// 2. Error attachment blocks submit and re-shows alert on Enter instead of failing silently.
+			workspaceStore.composerDraft = 'send with broken chip';
+			workspaceStore.addComposerAttachment({
+				local_id: 'err-att-1',
+				name: 'broken.png',
+				kind: 'image',
+				is_image: true,
+				upload_state: 'error',
+				error_message: 'Upload failed'
+			});
+			flushSync();
+			textarea2.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+			);
+			flushSync();
+			expect(hostEl.textContent).toContain('Remove the failed attachment to send.');
+			workspaceStore.removeComposerAttachment('err-att-1');
+			workspaceStore.composerDraft = '';
+			flushSync();
+
+			// 3. Removing an uploading attachment aborts its in-flight FormData upload!
+			let uploadAborted = false;
+			globalThis.fetch = vi.fn<typeof fetch>((_input, init) => {
+				return new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener('abort', () => {
+						uploadAborted = true;
+						reject(new DOMException('The operation was aborted.', 'AbortError'));
+					});
+				});
+			});
+			const fileInput = hostEl.querySelector<HTMLInputElement>('input[type="file"]');
+			expect(fileInput).toBeTruthy();
+			const f = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+			Object.defineProperty(fileInput!, 'files', { value: [f], configurable: true });
+			fileInput!.dispatchEvent(new Event('change', { bubbles: true }));
+			flushSync();
+
+			await vi.waitFor(() => {
+				expect(workspaceStore.composerAttachments).toHaveLength(1);
+				expect(workspaceStore.composerAttachments[0].upload_state).toBe('uploading');
+			});
+			const removeBtn = hostEl.querySelector<HTMLButtonElement>('.att-remove');
+			expect(removeBtn).toBeTruthy();
+			removeBtn!.click();
+			flushSync();
+			expect(uploadAborted).toBe(true);
+			expect(workspaceStore.composerAttachments).toHaveLength(0);
+
+			// 4. Touch device (pointer: coarse) does NOT submit on plain Enter.
+			unmount(mounted);
+			mounted = null;
+			setMatchMedia(true, true);
+			mounted = mount(ComposerBar, { target: hostEl, props: {} });
+			flushSync();
+			workspaceStore.composerDraft = 'touch multiline';
+			flushSync();
+			const touchTextarea = hostEl.querySelector<HTMLTextAreaElement>('textarea')!;
+			const touchEnter = new KeyboardEvent('keydown', {
+				key: 'Enter',
+				bubbles: true,
+				cancelable: true
+			});
+			touchTextarea.dispatchEvent(touchEnter);
+			expect(touchEnter.defaultPrevented).toBe(false);
+		} finally {
+			if (mounted) unmount(mounted);
+			hostEl.remove();
+			workspaceStore.composerDraft = '';
+			for (const a of [...workspaceStore.composerAttachments]) {
+				workspaceStore.removeComposerAttachment(a.local_id);
+			}
+			workspaceStore.dispose();
+			Object.defineProperty(window, 'matchMedia', {
+				writable: true,
+				configurable: true,
+				value: origMatchMedia
+			});
+			globalThis.ResizeObserver = origResizeObserver;
+			globalThis.fetch = origFetch;
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('preserves threads created right after wake when background listThreads resolves with an older snapshot', async () => {
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = undefined as unknown as typeof EventSource;
+
+		let resolveBackgroundList: ((res: DesktopRequestResult) => void) | null = null;
+		let woke = false;
+
+		const oldThread: ThreadSummary = {
+			id: 'thr-old',
+			machine: 'mach-wake',
+			title: 'Older thread',
+			agent: 'claude',
+			model: 'claude-sonnet-4-6',
+			worktree: '',
+			branch: '',
+			access_mode: 'full',
+			status: 'idle',
+			bucket: 'ready',
+			pinned: false,
+			settled: false,
+			diff_additions: 0,
+			diff_deletions: 0,
+			turn_count: 1,
+			context_tokens: 0,
+			output_tokens: 0,
+			updated_at: '2026-12-17T00:00:00Z'
+		};
+
+		const store = new WorkspaceStore();
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				},
+				request: vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+					if (path === '/desktop/v1/health') {
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+						};
+					}
+					if (path === '/desktop/v1/fleet') {
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								machines: [
+									{
+										slug: 'mach-wake',
+										name: 'mach-wake',
+										state: 'running',
+										resting: 'frozen',
+										is_local: false
+									}
+								],
+								needs_you_count: 0,
+								active_count: 0
+							})
+						};
+					}
+					if (path.startsWith('/desktop/v1/asks')) {
+						return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+					}
+					if (path === '/desktop/v1/machines/mach-wake/wake' && init?.method === 'POST') {
+						woke = true;
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								machine: {
+									slug: 'mach-wake',
+									name: 'mach-wake',
+									state: 'running',
+									resting: '',
+									is_local: false
+								}
+							})
+						};
+					}
+					if (path.includes('/machines/mach-wake/threads') && init?.method === 'POST') {
+						const nowIso = new Date(Date.now() + 5_000).toISOString();
+						return {
+							status: 200,
+							headers: {},
+							bodyText: JSON.stringify({
+								thread: {
+									id: 'thr-new',
+									machine: 'mach-wake',
+									title: 'Fresh after wake',
+									agent: 'claude',
+									model: 'claude-sonnet-4-6',
+									worktree: '',
+									branch: '',
+									access_mode: 'full',
+									status: 'working',
+									bucket: 'active',
+									pinned: false,
+									settled: false,
+									diff_additions: 0,
+									diff_deletions: 0,
+									turn_count: 1,
+									context_tokens: 0,
+									output_tokens: 0,
+									created_at: nowIso,
+									updated_at: nowIso,
+									turns: [],
+									queue: [],
+									pending_approvals: []
+								}
+							})
+						};
+					}
+					if (path.includes('/threads')) {
+						if (!woke) {
+							return {
+								status: 200,
+								headers: {},
+								bodyText: JSON.stringify({ threads: [oldThread] })
+							};
+						}
+						// Hold the post-wake background listThreads open until after createThread completes.
+						return new Promise<DesktopRequestResult>((resolve) => {
+							resolveBackgroundList = resolve;
+						});
+					}
+					return { status: 200, headers: {}, bodyText: '{}' };
+				})
+			});
+
+			await store.init({ machine: 'mach-wake' });
+			await store.runLifecycle('mach-wake', 'wake');
+
+			await vi.waitFor(() => {
+				expect(resolveBackgroundList).not.toBeNull();
+			});
+
+			// User sends a prompt right after wake, creating thr-new before background listThreads resolves.
+			store.composerDraft = 'Fresh after wake';
+			await store.createThread({ machine: 'mach-wake', prompt: 'Fresh after wake' });
+			expect(store.activeThreadId).toBe('thr-new');
+			expect(store.threads.map((t) => t.id)).toContain('thr-new');
+
+			// Now the stale background listThreads resolves with only thr-old.
+			resolveBackgroundList!({
+				status: 200,
+				headers: {},
+				bodyText: JSON.stringify({ threads: [oldThread] })
+			});
+
+			// Wait until background listThreads has merged thr-old, and verify thr-new was NOT clobbered!
+			await vi.waitFor(() => {
+				expect(store.threads.map((t) => t.id)).toEqual(
+					expect.arrayContaining(['thr-new', 'thr-old'])
+				);
+			});
+			expect(store.activeThreadId).toBe('thr-new');
+			expect(workspaceThreadCache.getMachineSummaries('mach-wake').map((t) => t.id)).toEqual(
+				expect.arrayContaining(['thr-new', 'thr-old'])
+			);
+		} finally {
+			store.dispose();
+			globalThis.EventSource = origEventSource;
+		}
+	});
+
+	it('keeps sendingMessage true across createThread + runThreadShell from Start Canvas and sends 65s timeout for aside', async () => {
+		const origEventSource = globalThis.EventSource;
+		globalThis.EventSource = undefined as unknown as typeof EventSource;
+
+		let resolveShell: ((res: DesktopRequestResult) => void) | null = null;
+		const seenTimeouts = new Map<string, number | undefined>();
+
+		const store = new WorkspaceStore();
+		try {
+			installMockBridge({
+				info: {
+					version: '0.1.0',
+					platform: 'linux',
+					mode: 'cloud',
+					daemonAddr: '127.0.0.1:49152',
+					isMac: false,
+					popout: null
+				},
+				request: vi.fn(
+					async (path: string, init?: { method?: string; body?: string; timeoutMs?: number }) => {
+						seenTimeouts.set(`${init?.method ?? 'GET'} ${path}`, init?.timeoutMs);
+						if (path === '/desktop/v1/health') {
+							return {
+								status: 200,
+								headers: {},
+								bodyText: JSON.stringify({ ok: true, mode: 'cloud', authenticated: true })
+							};
+						}
+						if (path === '/desktop/v1/fleet') {
+							return {
+								status: 200,
+								headers: {},
+								bodyText: JSON.stringify({
+									machines: [{ slug: 'mach-sh', name: 'mach-sh', state: 'running', is_local: false }],
+									needs_you_count: 0,
+									active_count: 1
+								})
+							};
+						}
+						if (path.startsWith('/desktop/v1/asks')) {
+							return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
+						}
+						if (path.endsWith('/threads') && init?.method === 'POST') {
+							return {
+								status: 200,
+								headers: {},
+								bodyText: JSON.stringify({
+									thread: {
+										id: 'thr-sh-1',
+										machine: 'mach-sh',
+										title: '! ls',
+										agent: 'claude',
+										model: 'claude-sonnet-4-6',
+										worktree: '',
+										branch: '',
+										access_mode: 'full',
+										status: 'idle',
+										bucket: 'ready',
+										pinned: false,
+										settled: false,
+										diff_additions: 0,
+										diff_deletions: 0,
+										turn_count: 0,
+										context_tokens: 0,
+										output_tokens: 0,
+										updated_at: '2026-12-18T00:00:00Z',
+										turns: [],
+										queue: [],
+										pending_approvals: []
+									}
+								})
+							};
+						}
+						if (path.includes('/threads/thr-sh-1/shell') && init?.method === 'POST') {
+							return new Promise<DesktopRequestResult>((resolve) => {
+								resolveShell = resolve;
+							});
+						}
+						if (path.endsWith('/aside') && init?.method === 'POST') {
+							return {
+								status: 200,
+								headers: {},
+								bodyText: JSON.stringify({ answer: 'ok', agent: 'claude', model: 'haiku' })
+							};
+						}
+						if (path.includes('/threads')) {
+							return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
+						}
+						return { status: 200, headers: {}, bodyText: '{}' };
+					}
+				)
+			});
+
+			await store.init({ machine: 'mach-sh' });
+			store.startDraftThread('mach-sh');
+			const shellPromise = store.runShellCommand('ls -la');
+
+			await vi.waitFor(() => {
+				expect(resolveShell).not.toBeNull();
+			});
+			// Active thread switched to thr-sh-1, and sendingMessage MUST stay true while shell runs!
+			expect(store.activeThreadId).toBe('thr-sh-1');
+			expect(store.sendingMessage).toBe(true);
+
+			resolveShell!({
+				status: 200,
+				headers: {},
+				bodyText: JSON.stringify({
+					thread: {
+						id: 'thr-sh-1',
+						machine: 'mach-sh',
+						title: '! ls -la',
+						agent: 'claude',
+						model: 'claude-sonnet-4-6',
+						worktree: '',
+						branch: '',
+						access_mode: 'full',
+						status: 'idle',
+						bucket: 'ready',
+						pinned: false,
+						settled: false,
+						diff_additions: 0,
+						diff_deletions: 0,
+						turn_count: 1,
+						context_tokens: 0,
+						output_tokens: 0,
+						updated_at: '2026-12-18T00:00:01Z',
+						turns: [],
+						queue: [],
+						pending_approvals: []
+					}
+				})
+			});
+			await shellPromise;
+			expect(store.sendingMessage).toBe(false);
+
+			// Aside calls pass explicit 65s timeout through api.ts and desktopBridge.ts.
+			await workspaceApi.askThreadAside('mach-sh', 'thr-sh-1', { question: 'why?' });
+			await workspaceApi.askMachineAside('mach-sh', { question: 'status?' });
+			expect(
+				seenTimeouts.get('POST /desktop/v1/machines/mach-sh/workspace/api/v1/machines/mach-sh/threads/thr-sh-1/aside')
+			).toBe(65_000);
+			expect(
+				seenTimeouts.get('POST /desktop/v1/machines/mach-sh/workspace/api/v1/machines/mach-sh/aside')
+			).toBe(65_000);
+		} finally {
+			store.dispose();
+			globalThis.EventSource = origEventSource;
 		}
 	});
 });

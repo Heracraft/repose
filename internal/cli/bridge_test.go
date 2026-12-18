@@ -301,3 +301,50 @@ func TestHoldBridgeReportsAHeldPort(t *testing.T) {
 		t.Errorf("err = %v, want errBridgeHeld", err)
 	}
 }
+
+// runBridge must skip the extra synchronous bridgeRelease SSH round-trip in the
+// common case where guest port 9226 is free.
+func TestRunBridgeSkipsReleaseWhenPortFree(t *testing.T) {
+	if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", bridgeGuestPort)); err != nil {
+		t.Skipf("port %d is taken on this machine", bridgeGuestPort)
+	} else {
+		_ = l.Close()
+	}
+	target, log := bridgeGuest(t)
+	addr, _ := fakeDevTools(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runBridge(ctx, target, laptopChrome{Addr: addr, Path: "/devtools/browser/fast"}, newBridgePolicy(nil, nil), func(string) {}, nil, func() {
+			close(up)
+		})
+	}()
+
+	select {
+	case <-up:
+	case err := <-done:
+		t.Fatalf("runBridge exited early: %v (log: %s)", err, readLog(t, log))
+	case <-time.After(15 * time.Second):
+		t.Fatalf("runBridge never came up (log: %s)", readLog(t, log))
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runBridge returned %v after cancel", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runBridge did not stop after cancel")
+	}
+
+	gotLog := readLog(t, log)
+	if strings.Contains(gotLog, "browser bridge release") {
+		t.Fatalf("expected runBridge to skip bridgeRelease when port is free, log:\n%s", gotLog)
+	}
+	if !strings.HasPrefix(gotLog, "browser bridge hold\n") {
+		t.Fatalf("expected direct browser bridge hold, log:\n%s", gotLog)
+	}
+}

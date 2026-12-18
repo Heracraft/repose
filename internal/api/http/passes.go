@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/heracraft/repose/internal/api/auth"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/billing"
@@ -128,27 +129,41 @@ func (s *Server) trialSeats() waitlist.Seats {
 // pre-migration users (once) or rate-limited re-checks when force is true or
 // when an account with no plan still lacks verified GitHub eligibility (so a
 // user who later links GitHub or creates their first public repo unblocks
-// after GitHubRefreshCooldown without staying permanently stranded).
+// after GitHubRefreshCooldown without staying permanently stranded). For email
+// or Google sign-ups who linked GitHub through the connector rather than Logto,
+// it falls back to refreshing GET /user from their working GitHub connector.
 func (s *Server) refreshGitHubForTrial(ctx context.Context, u *store.User, force bool) *store.User {
-	if s.d.Users == nil || u == nil {
+	if u == nil {
 		return u
 	}
-	if !force && u.BillingStatus == "none" {
-		minAct := 1
-		if s.d.Gate != nil {
-			minAct = s.d.Gate.Config().CloudTrialPolicy().MinPublicActivity
-		}
-		if u.GithubUserID == nil || u.GithubCreatedAt == nil ||
-			(minAct > 0 && (u.GithubPublicActivity == nil || *u.GithubPublicActivity < minAct)) {
-			force = true
-		}
+	minAct := 1
+	if s.d.Gate != nil {
+		minAct = s.d.Gate.Config().CloudTrialPolicy().MinPublicActivity
+	}
+	needsCheck := func(usr *store.User) bool {
+		return usr.GithubUserID == nil || usr.GithubCreatedAt == nil ||
+			(minAct > 0 && (usr.GithubPublicActivity == nil || *usr.GithubPublicActivity < minAct))
+	}
+	if !force && u.BillingStatus == "none" && needsCheck(u) {
+		force = true
 	}
 	if u.GithubCheckedAt != nil && !force {
 		return u
 	}
-	fresh, err := s.d.Users.RefreshGitHub(ctx, u, force, s.now())
-	if err != nil {
-		return u
+	now := s.now()
+	allowConnector := u.GithubCheckedAt == nil || now.Sub(*u.GithubCheckedAt) >= auth.GitHubRefreshCooldown
+	fresh := u
+	if s.d.Users != nil {
+		if updated, err := s.d.Users.RefreshGitHub(ctx, u, force, now); err == nil && updated != nil {
+			fresh = updated
+		}
+	}
+	if allowConnector && fresh.BillingStatus == "none" && needsCheck(fresh) && s.d.Connectors != nil {
+		if s.d.Connectors.RefreshUserGitHubProfile(ctx, fresh.ID) {
+			if reloaded, err := store.GetUser(ctx, s.d.Pool, fresh.ID); err == nil && reloaded != nil {
+				fresh = reloaded
+			}
+		}
 	}
 	return fresh
 }
@@ -183,7 +198,7 @@ func (s *Server) billingActivateCloudTrial(w http.ResponseWriter, r *http.Reques
 		ref := s.d.Gate.Suspended()
 		return withDetail(errf("payment_required", "%s", ref.Message), ref.Detail)
 	case errors.Is(err, billing.ErrCloudTrialNoGitHub):
-		return withDetail(errf("forbidden", "Sign in with GitHub to start a cardless cloud trial, or choose a plan with a card."), map[string]any{"reason": billing.CloudTrialReasonNoGitHub})
+		return withDetail(errf("forbidden", "Connect GitHub to start a cardless cloud trial, or choose a plan with a card."), map[string]any{"reason": billing.CloudTrialReasonNoGitHub})
 	case errors.Is(err, billing.ErrCloudTrialGitHubUnverified):
 		return withDetail(errf("forbidden", "GitHub account eligibility could not be verified. Choose a plan with a card or use your own hardware."), map[string]any{"reason": billing.CloudTrialReasonGitHubUnverified})
 	case errors.Is(err, billing.ErrCloudTrialGitHubTooNew):

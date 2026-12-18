@@ -26,6 +26,7 @@
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import CopyButton from '$lib/hk/CopyButton.svelte';
+	import ActionMenu, { type ActionMenuItem } from '$lib/components/ActionMenu.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import TriggerForm from './TriggerForm.svelte';
 	import { httpStatus } from './httpStatus';
@@ -64,12 +65,34 @@
 	let confirming = $state<'remove' | 'rotate' | undefined>(undefined);
 	let busy = $state<string | undefined>(undefined);
 	let openRun = $state<string | undefined>(undefined);
-	let menuOpen = $state(false);
-	let menuWrap: HTMLElement | undefined = $state();
-	const menuId = $props.id();
 
 	const agent = $derived(agentName(t?.agent || project.agent_default || 'claude'));
 	const url = $derived(t?.route?.url ?? fwd?.url ?? '');
+	let menuItems = $derived<ActionMenuItem[]>([
+		...(t
+			? [
+					{
+						label: t.enabled ? 'Disable' : 'Enable',
+						disabled: busy === 'toggle',
+						onclick: () => void toggle()
+					}
+				]
+			: []),
+		...(url
+			? [
+					{
+						label: 'Rotate URL…',
+						onclick: () => (confirming = 'rotate')
+					}
+				]
+			: []),
+		{
+			label: 'Remove…',
+			danger: true,
+			separatorBefore: Boolean(t || url),
+			onclick: () => (confirming = 'remove')
+		}
+	]);
 
 	async function load(quiet = false) {
 		try {
@@ -108,14 +131,12 @@
 		}
 	}
 
-	const toggle = () => {
-		menuOpen = false;
-		return act(
+	const toggle = () =>
+		act(
 			'toggle',
 			() => putTrigger(projectId, { name, enabled: !t!.enabled }),
 			`Could not ${t?.enabled ? 'disable' : 'enable'} ${name}.`
 		);
-	};
 
 	const runNow = () =>
 		act(
@@ -241,15 +262,6 @@
 		`curl -X POST '${u}' -H 'Content-Type: application/json' -d '{"test": true}'`;
 </script>
 
-<svelte:window
-	onpointerdown={(e) => {
-		if (menuOpen && menuWrap && !menuWrap.contains(e.target as Node)) menuOpen = false;
-	}}
-	onkeydown={(e) => {
-		if (menuOpen && e.key === 'Escape') menuOpen = false;
-	}}
-/>
-
 <section class="hk-section td-section" aria-labelledby="trigger-title">
 	<p class="crumbs"><a href={resolve('/projects/[id]/triggers', { id: projectId })}>Triggers</a></p>
 
@@ -314,64 +326,7 @@
 					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={() => (editing = true)}
 						>Edit</button
 					>
-					<div class="more-wrap" bind:this={menuWrap}>
-						<button
-							type="button"
-							class="hk-btn-ghost hk-btn-sm more-trigger"
-							aria-label="More actions for {name}"
-							aria-expanded={menuOpen}
-							aria-controls={menuId}
-							onclick={() => (menuOpen = !menuOpen)}
-						>
-							<svg
-								viewBox="0 0 16 16"
-								width="16"
-								height="16"
-								fill="currentColor"
-								aria-hidden="true"
-							>
-								<circle cx="3.5" cy="8" r="1.25" />
-								<circle cx="8" cy="8" r="1.25" />
-								<circle cx="12.5" cy="8" r="1.25" />
-							</svg>
-						</button>
-						{#if menuOpen}
-							<div id={menuId} class="more-menu" role="menu">
-								{#if t}
-									<button
-										type="button"
-										class="more-item"
-										role="menuitem"
-										disabled={busy === 'toggle'}
-										onclick={toggle}>{t.enabled ? 'Disable' : 'Enable'}</button
-									>
-								{/if}
-								{#if url}
-									<button
-										type="button"
-										class="more-item"
-										role="menuitem"
-										onclick={() => {
-											menuOpen = false;
-											confirming = 'rotate';
-										}}>Rotate URL…</button
-									>
-								{/if}
-								{#if t || url}
-									<div class="more-sep" role="separator"></div>
-								{/if}
-								<button
-									type="button"
-									class="more-item more-item--danger"
-									role="menuitem"
-									onclick={() => {
-										menuOpen = false;
-										confirming = 'remove';
-									}}>Remove…</button
-								>
-							</div>
-						{/if}
-					</div>
+					<ActionMenu label={`More actions for ${name}`} items={menuItems} />
 				</div>
 			</div>
 
@@ -867,55 +822,6 @@
 		align-items: center;
 		gap: 0.375rem;
 	}
-	.more-wrap {
-		position: relative;
-	}
-	.more-trigger {
-		width: 2rem;
-		padding: 0;
-		color: var(--hk-text-2);
-	}
-	.more-menu {
-		position: absolute;
-		top: calc(100% + 0.375rem);
-		right: 0;
-		z-index: 30;
-		min-width: 10.5rem;
-		padding: 0.25rem;
-		border: 1px solid var(--hk-border);
-		border-radius: var(--hk-radius-6);
-		background: var(--hk-surface);
-		box-shadow: var(--hk-shadow-pop);
-		display: flex;
-		flex-direction: column;
-	}
-	.more-item {
-		display: flex;
-		align-items: center;
-		width: 100%;
-		height: 2rem;
-		padding: 0 0.625rem;
-		border: 0;
-		border-radius: var(--hk-radius-xs);
-		background: transparent;
-		font: inherit;
-		font-size: 0.8125rem;
-		color: var(--hk-text);
-		text-align: left;
-		cursor: pointer;
-	}
-	.more-item:hover {
-		background: var(--hk-hover);
-	}
-	.more-item--danger {
-		color: var(--hk-err);
-	}
-	.more-sep {
-		height: 1px;
-		margin: 0.25rem 0;
-		background: var(--hk-hairline);
-	}
-
 	.lede {
 		margin: 0.375rem 0 1.25rem;
 		font-size: 0.875rem;

@@ -597,6 +597,7 @@ type DesktopForwardEntry struct {
 	GuestHost string `json:"guest_host"`
 	LocalPort int    `json:"local_port"`
 	Remapped  bool   `json:"remapped"`
+	Process   string `json:"process"`
 	URL       string `json:"url"`
 	Status    string `json:"status"` // "active" | "retrying" | "failed"
 	Error     string `json:"error"`
@@ -700,6 +701,7 @@ func (df *DesktopForwarder) captureSnapshot() ([]DesktopForwardEntry, int) {
 			GuestHost: fe.Host,
 			LocalPort: fe.Local,
 			Remapped:  fe.Local != gp,
+			Process:   fe.Process,
 			URL:       fmt.Sprintf("http://localhost:%d", fe.Local),
 			Status:    "active",
 		})
