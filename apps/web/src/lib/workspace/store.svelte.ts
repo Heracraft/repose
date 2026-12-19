@@ -1276,7 +1276,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	constructor() {
 		if (isBrowser()) {
 			const isWide = window.innerWidth >= 1024;
-			this.#railOpen = readBool('railOpen', isWide);
+			this.#railOpen = isWide ? readBool('railOpen', true) : false;
 			this.#railWidthPx = readNum('railWidthPx', 264, 232, 320);
 			this.#railGroupMode = readString(
 				'railGroupMode',
@@ -6570,9 +6570,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					createdAt: Date.now()
 				}
 			};
-			if (isOlderDaemon) {
-				toast.error(message);
-			}
 		} finally {
 			if (this.#asideAborts[scope] === controller) {
 				delete this.#asideAborts[scope];
@@ -6997,16 +6994,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#mobileFileOpen = false;
 			return true;
 		}
+		if (this.#railOpen && isBrowser() && window.innerWidth < 1024) {
+			this.railOpen = false;
+			return true;
+		}
 		if (this.#inspectorMode !== null && !isMobileViewport()) {
 			if (this.#inspectorFullWidth) {
 				this.#inspectorFullWidth = false;
 				return true;
 			}
 			this.inspectorMode = null;
-			return true;
-		}
-		if (this.#railOpen && isMobileViewport()) {
-			this.railOpen = false;
 			return true;
 		}
 		return false;

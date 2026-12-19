@@ -84,7 +84,7 @@ let
     # so a new import of a package inside a module go.mod already names
     # moves it with go.mod untouched: `acme/autocert` pulled in
     # `x/net/idna` and `x/text` (DECISIONS I-1112).
-    vendorHash = "sha256-SfO9isplODyCnz1RLAT7nyraAgeFShyUdKF70wSIvB8=";
+    vendorHash = "sha256-9tR51+E6aKbTdejCb7AWdeiEdq9t3wMuQJsb5SrbO7Y=";
 
     postPatch = ''
       mkdir -p internal/gen

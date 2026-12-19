@@ -11,6 +11,7 @@ vi.mock('$lib/auth.svelte', () => ({
 	getAccessToken: vi.fn(async () => 'jwt-test-token')
 }));
 
+import { toast } from 'svelte-sonner';
 import { WorkspaceStore } from './store.svelte';
 import type { AsideQuestionResponse, ThreadDetail } from './types';
 
@@ -189,7 +190,8 @@ describe('workspaceStore ephemeral aside (/btw, /aside, /side)', () => {
 		expect(store.activeAside?.status).toBe('ready');
 	});
 
-	it('shows actionable error on 404 from older daemon without forking a thread', async () => {
+	it('shows actionable error on 404 from older daemon without forking a thread or duplicating a toast', async () => {
+		const toastErrorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '');
 		const forkCalls: string[] = [];
 		const prevFetch = globalThis.fetch;
 		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -208,6 +210,7 @@ describe('workspaceStore ephemeral aside (/btw, /aside, /side)', () => {
 		expect(forkCalls).toHaveLength(0);
 		expect(store.activeAside?.status).toBe('error');
 		expect(store.activeAside?.errorMessage).toContain('Workspace service');
+		expect(toastErrorSpy).not.toHaveBeenCalled();
 	});
 
 	it('cancels an in-flight aside request when dismissed', async () => {

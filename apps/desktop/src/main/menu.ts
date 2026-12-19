@@ -9,6 +9,8 @@ export interface AppMenuHandlers {
 	applyUpdate?: () => void;
 	setUpdateChannel?: (channel: UpdateChannel) => void;
 	copyDiagnosticInfo?: () => void;
+	/** Opens the in-app Updates & version dialog. */
+	openUpdates?: () => void;
 	updateStatus?: OtaUpdateStatus | null;
 }
 
@@ -118,6 +120,12 @@ export function buildApplicationMenu(handlers: AppMenuHandlers): Menu {
 
 	const upd = handlers.updateStatus;
 	const macUpdateItems: MenuItemConstructorOptions[] = [];
+	if (handlers.openUpdates) {
+		macUpdateItems.push({
+			label: 'Updates & Version…',
+			click: () => handlers.openUpdates?.()
+		});
+	}
 	if (handlers.checkForUpdates || handlers.applyUpdate) {
 		if (upd?.phase === 'ready' && handlers.applyUpdate) {
 			macUpdateItems.push({

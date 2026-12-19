@@ -373,6 +373,20 @@ func TestDemoFleetTunnelsBridgeAsksAndSSE(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
+	// Live allowlist update while active succeeds in place without 409.
+	resp = authedReq(t, http.MethodPost, base+"/desktop/v1/machines/kanali/bridge/start", info.Token, BridgeStartRequest{
+		Allow:       []string{"github.com", "*.repose.run", "vercel.com"},
+		UpdateAllow: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("live allowlist update status = %d, want 200", resp.StatusCode)
+	}
+	decodeResp(t, resp, &brStatus)
+	if !brStatus.Active || brStatus.State != "active" || len(brStatus.Allow) != 3 {
+		t.Fatalf("unexpected live-updated bridge status: %+v", brStatus)
+	}
+	waitEvent("bridge_updated")
+
 	resp = authedReq(t, http.MethodPost, base+"/desktop/v1/machines/kanali/bridge/stop", info.Token, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("bridge stop status = %d", resp.StatusCode)

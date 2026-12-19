@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type RFBClass from '@novnc/novnc';
+	import { untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import Snowflake from '$lib/components/Snowflake.svelte';
@@ -36,13 +37,22 @@
 		activeMachine?.state === 'running' && activeMachine?.resting?.tier === 'paused'
 	);
 	const isResting = $derived(Boolean(activeMachine?.resting));
-	const isStopped = $derived(activeMachine?.state === 'stopped');
+	const isStopped = $derived(
+		activeMachine?.state === 'stopped' || activeMachine?.state === 'destroyed'
+	);
 	const isUnavailable = $derived(isResting || isStopped);
+	const isRemoteUnavailable = $derived(
+		Boolean(
+			activeMachine &&
+				!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
+		)
+	);
 
 	let phase = $state<Phase>('idle');
 	let statusNote = $state<string>('Connecting to browser...');
 	let browserAvailable = $state<boolean | null>(null);
 	let viewOnly = $state<boolean>(false);
+	let panMode = $state<boolean>(false);
 	let full = $state<boolean>(false);
 	let waking = $state<boolean>(false);
 	let capturing = $state<boolean>(false);
@@ -60,11 +70,33 @@
 	let rfb: RFBClass | undefined;
 	let sock: WebSocket | undefined;
 	let sentTimer: ReturnType<typeof setTimeout> | undefined;
+	let connectAbort: AbortController | undefined;
 	let connectSeq = 0;
+
+	function setDragViewport(r: RFBClass, on: boolean): void {
+		(r as RFBClass & { dragViewport: boolean }).dragViewport = on;
+	}
+
+	function pickVncTuning(mobile: boolean): { qualityLevel: number; compressionLevel: number } {
+		const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }) : undefined;
+		const constrained =
+			mobile ||
+			Boolean(nav?.connection?.saveData) ||
+			nav?.connection?.effectiveType === 'slow-2g' ||
+			nav?.connection?.effectiveType === '2g' ||
+			nav?.connection?.effectiveType === '3g';
+		// Adaptive compression on mobile/cellular shrinks VNC frames 5-10x so
+		// scrolling and tapping feel immediate instead of queuing megabytes.
+		return constrained
+			? { qualityLevel: 5, compressionLevel: 6 }
+			: { qualityLevel: 9, compressionLevel: 1 };
+	}
 
 	function teardown(): void {
 		clearTimeout(sentTimer);
 		sentFlash = false;
+		connectAbort?.abort();
+		connectAbort = undefined;
 		const prevRfb = rfb;
 		rfb = undefined;
 		const prevSock = sock;
@@ -83,31 +115,17 @@
 		}
 	}
 
-	async function checkBridgeStatus(targetMachine: string): Promise<boolean> {
-		if (!targetMachine) return false;
-		if (
-			activeMachine &&
-			activeMachine.slug === targetMachine &&
-			!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
-		) {
-			bridgeActive = false;
-			browserAvailable = false;
-			return false;
-		}
-		try {
-			const res = await api.getBrowserTabs(targetMachine);
-			if (targetMachine === machine) {
-				bridgeActive = res.bridge_active;
-				browserAvailable = res.available;
+	function refreshBridgeBadgeAsync(targetMachine: string, seq: number, signal: AbortSignal): void {
+		void api.fetchBrowserBridgeActive(targetMachine, signal).then(
+			(active) => {
+				if (seq === connectSeq && targetMachine === machine) {
+					bridgeActive = active;
+				}
+			},
+			() => {
+				// Non-fatal: keep existing badge state.
 			}
-			return res.available;
-		} catch {
-			if (targetMachine === machine) {
-				bridgeActive = false;
-				browserAvailable = false;
-			}
-			return false;
-		}
+		);
 	}
 
 	async function connect(targetMachine = machine): Promise<void> {
@@ -121,27 +139,53 @@
 			return;
 		}
 
-		phase = 'connecting';
-		statusNote = 'Connecting to browser...';
-
-		const available = await checkBridgeStatus(targetMachine);
-		if (seq !== connectSeq || !screenEl) return;
-		if (!available) {
+		if (
+			activeMachine &&
+			activeMachine.slug === targetMachine &&
+			!workspaceHost.isRemoteMachineReachable(activeMachine, workspaceStore.health?.mode)
+		) {
+			bridgeActive = false;
+			browserAvailable = false;
 			phase = 'disconnected';
 			statusNote = '';
 			return;
 		}
 
-		let RFB: typeof RFBClass;
-		try {
-			({ default: RFB } = await import('@novnc/novnc'));
-		} catch {
-			if (seq !== connectSeq) return;
+		phase = 'connecting';
+		statusNote = 'Connecting to browser...';
+		const ac = new AbortController();
+		connectAbort = ac;
+
+		// Eliminate the 3-step sequential waterfall (especially on mobile):
+		// load @novnc/novnc and prepare the stream/ticket in parallel, never
+		// blocking WebSocket open on secondary guest tab metadata probes.
+		const [novncResult, prep] = await Promise.all([
+			api.preloadNoVNC().catch(() => null),
+			api.prepareBrowserStream(targetMachine, ac.signal).catch(() => ({
+				available: false,
+				bridge_active: false
+			}))
+		]);
+		if (seq !== connectSeq || !screenEl) return;
+
+		bridgeActive = prep.bridge_active;
+		browserAvailable = prep.available;
+		if (!prep.available) {
+			phase = 'disconnected';
+			statusNote = '';
+			return;
+		}
+		if (!novncResult) {
 			phase = 'disconnected';
 			statusNote = 'Browser viewer failed to load.';
 			return;
 		}
-		if (seq !== connectSeq || !screenEl) return;
+		const RFB = novncResult.default;
+
+		// Enrich the Bridge badge asynchronously without delaying first VNC frame.
+		if (!prep.bridge_active) {
+			refreshBridgeBadgeAsync(targetMachine, seq, ac.signal);
+		}
 
 		const url = api.browserWsUrl(targetMachine);
 		const ws = new WebSocket(url);
@@ -166,11 +210,13 @@
 		}
 
 		rfb = instance;
-		instance.scaleViewport = true;
-		instance.resizeSession = !isMobile;
-		instance.clipViewport = false;
-		instance.qualityLevel = 9;
-		instance.compressionLevel = 1;
+		const tuning = pickVncTuning(isMobile);
+		instance.scaleViewport = !panMode;
+		instance.resizeSession = !isMobile && !panMode;
+		instance.clipViewport = panMode;
+		setDragViewport(instance, panMode);
+		instance.qualityLevel = tuning.qualityLevel;
+		instance.compressionLevel = tuning.compressionLevel;
 		instance.showDotCursor = false;
 		instance.focusOnClick = true;
 		instance.viewOnly = viewOnly;
@@ -180,7 +226,6 @@
 			if (seq !== connectSeq || rfb !== instance) return;
 			phase = 'watching';
 			statusNote = '';
-			void checkBridgeStatus(targetMachine);
 		});
 
 		instance.addEventListener('clipboard', (ev: CustomEvent<{ text: string }>) => {
@@ -197,6 +242,16 @@
 			phase = 'disconnected';
 			statusNote = 'Browser disconnected.';
 		});
+	}
+
+	function togglePan(): void {
+		panMode = !panMode;
+		if (rfb) {
+			rfb.scaleViewport = !panMode;
+			rfb.resizeSession = !isMobile && !panMode;
+			rfb.clipViewport = panMode;
+			setDragViewport(rfb, panMode);
+		}
 	}
 
 	async function wakeAndConnect(): Promise<void> {
@@ -317,6 +372,7 @@
 	$effect(() => {
 		const targetMachine = machine;
 		const unavailable = isUnavailable;
+		const remoteUnavailable = isRemoteUnavailable;
 		const el = screenEl;
 
 		if (!targetMachine || !el) return;
@@ -329,9 +385,20 @@
 			clipboardOpen = false;
 			return;
 		}
+		if (remoteUnavailable) {
+			connectSeq += 1;
+			teardown();
+			phase = 'disconnected';
+			browserAvailable = false;
+			bridgeActive = false;
+			clipboardOpen = false;
+			return;
+		}
 
 		browserAvailable = null;
-		void connect(targetMachine);
+		untrack(() => {
+			void connect(targetMachine);
+		});
 
 		return () => {
 			connectSeq += 1;
@@ -341,7 +408,13 @@
 
 	$effect(() => {
 		if (rfb) {
-			rfb.resizeSession = !isMobile;
+			const tuning = pickVncTuning(isMobile);
+			rfb.resizeSession = !isMobile && !panMode;
+			rfb.scaleViewport = !panMode;
+			rfb.clipViewport = panMode;
+			setDragViewport(rfb, panMode);
+			rfb.qualityLevel = tuning.qualityLevel;
+			rfb.compressionLevel = tuning.compressionLevel;
 		}
 	});
 </script>
@@ -391,6 +464,19 @@
 					>
 						<span class="ws-control-dot" aria-hidden="true"></span>
 						<span>{isMobile ? (viewOnly ? 'Control' : 'Active') : viewOnly ? 'Take control' : "You're controlling"}</span>
+					</button>
+				{/if}
+
+				{#if isMobile && phase === 'watching'}
+					<button
+						type="button"
+						class="ws-pan-btn ws-interactive"
+						class:is-open={panMode}
+						aria-pressed={panMode}
+						title={panMode ? 'Fit full browser to screen' : 'Zoom 1:1 and drag to pan'}
+						onclick={togglePan}
+					>
+						<span>{panMode ? 'Fit' : '1:1'}</span>
 					</button>
 				{/if}
 
@@ -504,7 +590,6 @@
 					title="Reload browser stream"
 					aria-label="Reload browser stream"
 					onclick={() => {
-						void checkBridgeStatus(machine);
 						void connect(machine);
 					}}
 				>
@@ -978,6 +1063,7 @@
 		width: 100%;
 		height: 100%;
 		overflow: hidden;
+		touch-action: none;
 	}
 
 	/* Ensure noVNC inner container and canvas scale cleanly on neutral ground without black slabs */
@@ -1194,6 +1280,38 @@
 			inset: -6px 0;
 		}
 
+		.ws-pan-btn {
+			position: relative;
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			box-sizing: border-box;
+			min-width: 32px;
+			min-height: 32px;
+			height: 32px;
+			padding: 0 8px;
+			flex: none;
+			border: 1px solid var(--ws-border-strong);
+			border-radius: var(--ws-radius-btn-sm, 6px);
+			background: var(--ws-elevated-bg);
+			color: var(--ws-ink-2);
+			font: inherit;
+			font-size: 12px;
+			font-weight: 500;
+			white-space: nowrap;
+			cursor: pointer;
+		}
+		.ws-pan-btn.is-open {
+			color: var(--ws-ink);
+			background: var(--hk-hover);
+			border-color: var(--ws-border-strong);
+		}
+		.ws-pan-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
+		}
+
 		.ws-ask-btn {
 			position: relative;
 			box-sizing: border-box;
@@ -1267,7 +1385,7 @@
 			display: none;
 		}
 		.ws-btext-btn {
-			width: 44px;
+			width: 34px;
 			padding: 0;
 		}
 	}

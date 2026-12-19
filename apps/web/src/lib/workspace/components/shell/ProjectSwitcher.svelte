@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { machineStateLabel } from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine } from '$lib/workspace/types';
@@ -91,28 +92,34 @@
 			const action = isStopped ? 'start' : 'wake';
 			await workspaceStore.runLifecycle(m.slug, action);
 			toast.success(isStopped ? `${m.slug} started` : `${m.slug} is awake`);
+			onClose();
 		} catch (err) {
 			toast.error(
-				err instanceof Error
-					? err.message
-					: isStopped
-						? `Failed to start ${m.slug}`
-						: `Failed to wake ${m.slug}`
+				formatWorkspaceError(
+					err,
+					isStopped ? `Failed to start ${m.slug}` : `Failed to wake ${m.slug}`
+				)
 			);
 		} finally {
 			wakingSlug = null;
 		}
 	}
 
-	function handleKeyDown(e: KeyboardEvent): void {
-		if (open && e.key === 'Escape') {
-			e.preventDefault();
-			onClose();
-		}
-	}
+	$effect(() => {
+		if (!open || typeof window === 'undefined') return;
+		const onCaptureKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				onClose();
+			}
+		};
+		window.addEventListener('keydown', onCaptureKeyDown, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureKeyDown, true);
+		};
+	});
 </script>
-
-<svelte:window onkeydown={handleKeyDown} />
 
 {#if open}
 	{#if mode === 'sheet'}
@@ -335,8 +342,8 @@
 		position: absolute;
 		top: calc(100% + 6px);
 		left: 0;
-		min-width: 320px;
-		max-width: 368px;
+		min-width: 300px;
+		max-width: min(368px, calc(100vw - 24px));
 		max-height: 340px;
 		overflow-y: auto;
 		overscroll-behavior: contain;

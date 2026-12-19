@@ -2753,6 +2753,33 @@ describe('desktopBridge', () => {
 			allow: ['github.com']
 		});
 
+		// 1b. Live allowlist update while active stays 'active' optimistically (no 'starting' flash).
+		const updatePromise = desktopStartBridge('kanali', ['github.com', 'vercel.com'], {
+			updateAllow: true
+		});
+		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
+			active: true,
+			state: 'active',
+			allow: ['github.com', 'vercel.com']
+		});
+		resolveStart?.({
+			status: 200,
+			headers: {},
+			bodyText: JSON.stringify({
+				machine: 'kanali',
+				active: true,
+				state: 'active',
+				allow: ['github.com', 'vercel.com'],
+				recent_navs: []
+			})
+		});
+		await updatePromise;
+		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
+			active: true,
+			state: 'active',
+			allow: ['github.com', 'vercel.com']
+		});
+
 		// 2. Optimistic stop to 'inactive'.
 		const stopPromise = desktopStopBridge('kanali');
 		expect(host.getMachineOverviewExtension('kanali')?.bridge).toMatchObject({
@@ -4101,5 +4128,180 @@ describe('desktopBridge', () => {
 			store.dispose();
 			globalThis.EventSource = origEventSource;
 		}
+	});
+});
+
+describe('desktop updates extension', () => {
+	const baseStatus = {
+		phase: 'up-to-date' as const,
+		channel: 'stable' as const,
+		currentVersion: '0.9.2',
+		installMode: 'portable',
+		selfUpdatable: true
+	};
+
+	function installUpdateBridge(overrides: Partial<ReposeDesktopBridge> = {}) {
+		let push: ((status: typeof baseStatus & Record<string, unknown>) => void) | undefined;
+		let menu: ((action: DesktopMenuAction) => void) | undefined;
+		const bridge = installMockBridge({
+			getUpdateStatus: vi.fn(async () => ({ ...baseStatus })),
+			checkForUpdates: vi.fn(async () => ({ ...baseStatus, checkedAt: 5 })),
+			applyUpdate: vi.fn(async () => ({ ok: true })),
+			setUpdateChannel: vi.fn(async (channel) => ({ ...baseStatus, phase: 'idle' as const, channel })),
+			switchUpdateVersion: vi.fn(async () => ({ ok: true })),
+			copyDiagnostics: vi.fn(async () => ({ ok: true })),
+			onUpdateStatus: vi.fn((cb) => {
+				push = cb;
+				return () => {
+					push = undefined;
+				};
+			}),
+			onMenuAction: vi.fn((cb) => {
+				menu = cb;
+				return () => {};
+			}),
+			...overrides
+		});
+		return {
+			bridge,
+			push: (status: Record<string, unknown>) => push?.({ ...baseStatus, ...status }),
+			menu: (action: DesktopMenuAction) => menu?.(action)
+		};
+	}
+
+	const paletteCtx = {
+		activeMachineSlug: '',
+		openMachineTab: () => {},
+		openPortPreview: () => {}
+	};
+
+	it('is absent on a shell without update status and in a popped-out browser window', () => {
+		installMockBridge();
+		expect(workspaceHost.getDesktopUpdates?.()).toBeNull();
+		expect(workspaceHost.getPaletteActions(paletteCtx)).toEqual([]);
+
+		resetDesktopStateForTest();
+		const { bridge } = installUpdateBridge();
+		(bridge.info as { popout: unknown }).popout = { kind: 'browser', machine: 'acme' };
+		expect(workspaceHost.getDesktopUpdates?.()).toBeNull();
+	});
+
+	it('reads the status once, then follows pushes and tells host subscribers', async () => {
+		const { bridge, push } = installUpdateBridge();
+		const seen = vi.fn();
+		const unsubscribe = workspaceHost.subscribe!(seen);
+
+		const updates = workspaceHost.getDesktopUpdates!()!;
+		expect(updates.status).toBeNull();
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(updates.status?.currentVersion).toBe('0.9.2');
+		expect(seen).toHaveBeenCalled();
+
+		seen.mockClear();
+		push({ phase: 'downloading', latestVersion: '0.9.3', progressPct: 40 });
+		expect(updates.status).toMatchObject({ phase: 'downloading', progressPct: 40 });
+		expect(seen).toHaveBeenCalledTimes(1);
+
+		// Asking again neither re-reads nor re-subscribes.
+		workspaceHost.getDesktopUpdates!();
+		expect(bridge.getUpdateStatus).toHaveBeenCalledTimes(1);
+		expect(bridge.onUpdateStatus).toHaveBeenCalledTimes(1);
+		unsubscribe();
+	});
+
+	it('keeps a push that arrived before the first read resolved', async () => {
+		let resolveRead: (value: typeof baseStatus) => void = () => {};
+		const { push } = installUpdateBridge({
+			getUpdateStatus: vi.fn(
+				() => new Promise<typeof baseStatus>((resolve) => (resolveRead = resolve))
+			) as ReposeDesktopBridge['getUpdateStatus']
+		});
+		const updates = workspaceHost.getDesktopUpdates!()!;
+		push({ phase: 'ready', latestVersion: '0.9.3' });
+		resolveRead({ ...baseStatus });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(updates.status?.phase).toBe('ready');
+	});
+
+	it('routes each action to the shell and checks after a channel change', async () => {
+		const { bridge } = installUpdateBridge();
+		const updates = workspaceHost.getDesktopUpdates!()!;
+
+		await updates.check();
+		expect(updates.status?.checkedAt).toBe(5);
+
+		await updates.setChannel('nightly');
+		expect(bridge.setUpdateChannel).toHaveBeenCalledWith('nightly');
+		expect(bridge.checkForUpdates).toHaveBeenCalledTimes(2);
+
+		await updates.apply();
+		expect(bridge.applyUpdate).toHaveBeenCalledTimes(1);
+		await updates.switchVersion('0.9.1');
+		expect(bridge.switchUpdateVersion).toHaveBeenCalledWith('0.9.1');
+		expect(await updates.copyDiagnostics()).toBe(true);
+	});
+
+	it('reports a copy the shell could not make, and opens release notes outside the app', async () => {
+		const { bridge, push } = installUpdateBridge({
+			copyDiagnostics: vi.fn(async () => {
+				throw new Error('clipboard unavailable');
+			})
+		});
+		const updates = workspaceHost.getDesktopUpdates!()!;
+		expect(await updates.copyDiagnostics()).toBe(false);
+
+		push({ releaseUrl: 'https://github.com/Heracraft/repose-desktop/releases/tag/desktop-v0.9.3' });
+		updates.openReleaseNotes();
+		expect(bridge.openExternal).toHaveBeenCalledWith(
+			'https://github.com/Heracraft/repose-desktop/releases/tag/desktop-v0.9.3'
+		);
+	});
+
+	it('opens the dialog from the native menu and closes it again', () => {
+		const { menu } = installUpdateBridge();
+		const unbind = workspaceHost.bindLifecycle!({
+			startDraftThread: () => {},
+			toggleRail: () => {},
+			togglePalette: () => {},
+			toggleInspector: () => {},
+			openInspector: () => {},
+			selectMachine: async () => {},
+			selectThread: async () => {},
+			openMachineAccess: async () => {},
+			openPortPreview: () => {},
+			getMachines: () => [],
+			getActiveMachineSlug: () => ''
+		});
+		const updates = workspaceHost.getDesktopUpdates!()!;
+		expect(updates.dialogOpen).toBe(false);
+		menu('open-updates');
+		expect(updates.dialogOpen).toBe(true);
+		updates.closeDialog();
+		expect(updates.dialogOpen).toBe(false);
+		unbind();
+	});
+
+	it('adds palette actions, with the restart only while a build is ready', async () => {
+		const { bridge, push } = installUpdateBridge();
+		const ids = () =>
+			workspaceHost.getPaletteActions(paletteCtx).map((action) => action.id);
+		expect(ids()).toEqual(['desk:updates', 'desk:update-check']);
+
+		push({ phase: 'ready', latestVersion: '0.9.3' });
+		expect(ids()).toEqual(['desk:update-apply', 'desk:updates', 'desk:update-check']);
+
+		const actions = workspaceHost.getPaletteActions(paletteCtx);
+		await actions.find((action) => action.id === 'desk:update-apply')!.run();
+		expect(bridge.applyUpdate).toHaveBeenCalledTimes(1);
+
+		const updates = workspaceHost.getDesktopUpdates!()!;
+		await actions.find((action) => action.id === 'desk:updates')!.run();
+		expect(updates.dialogOpen).toBe(true);
+		updates.closeDialog();
+		await actions.find((action) => action.id === 'desk:update-check')!.run();
+		expect(updates.dialogOpen).toBe(true);
+		expect(bridge.checkForUpdates).toHaveBeenCalledTimes(1);
 	});
 });

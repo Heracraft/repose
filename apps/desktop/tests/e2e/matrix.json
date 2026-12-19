@@ -1,0 +1,1937 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-18T21:05:00Z",
+  "budgets": {
+    "cold_start_dom_ready_ms": {
+      "target": 450,
+      "gate": 700
+    },
+    "cold_start_workspace_ready_ms": {
+      "target": 950,
+      "gate": 1500
+    },
+    "cloud_cached_first_paint_ms": {
+      "target": 1000,
+      "gate": 1500
+    },
+    "ipc_v2_median_ms": {
+      "target": 0.8,
+      "gate": 1
+    },
+    "ipc_v2_p95_ms": {
+      "target": 2,
+      "gate": 3
+    },
+    "thread_switch_cached_ms": {
+      "target": 30,
+      "gate": 50
+    },
+    "thread_switch_warm_ssh_ms": {
+      "target": 180,
+      "gate": 250
+    },
+    "attachment_1mb_optimistic_ms": {
+      "target": 50,
+      "gate": 80
+    },
+    "attachment_1mb_persisted_ms": {
+      "target": 500,
+      "gate": 800
+    },
+    "markdown_image_warm_ms": {
+      "target": 16,
+      "gate": 25
+    },
+    "markdown_image_cold_ssh_ms": {
+      "target": 250,
+      "gate": 350
+    },
+    "chrome_bridge_optimistic_flip_ms": {
+      "target": 32,
+      "gate": 50
+    },
+    "sse_delivery_p95_ms": {
+      "target": 40,
+      "gate": 80
+    },
+    "initial_hydration_requests": {
+      "target": 12,
+      "gate": 15
+    },
+    "idle_poll_requests_per_min_per_machine": {
+      "target": 1,
+      "gate": 2
+    },
+    "idle_rss_total_mb": {
+      "target": 360,
+      "gate": 420
+    },
+    "idle_rss_desktopd_mb": {
+      "target": 40,
+      "gate": 60
+    },
+    "soak_rss_drift_pct": {
+      "target": 15,
+      "gate": 25
+    },
+    "soak_v8_heap_drift_pct": {
+      "target": 15,
+      "gate": 30
+    },
+    "soak_goroutine_drift": {
+      "target": 5,
+      "gate": 15
+    },
+    "soak_fd_drift": {
+      "target": 10,
+      "gate": 20
+    }
+  },
+  "soakProfile": {
+    "durations": [
+      "4h",
+      "12h",
+      "24h"
+    ],
+    "sampleIntervalSec": 300,
+    "reloadBurstEverySec": 1800,
+    "reloadBurstCount": 5,
+    "freezeCadenceSec": 10800,
+    "sidecarKillCadenceSec": 14400,
+    "consecutiveBreachFailCount": 3
+  },
+  "smurfAccount": {
+    "recommendedPlan": "Plus ($55/mo, 16 GB RAM, 250 GB disk, 2 TB egress)",
+    "minimumPlan": "Solo ($29/mo, 8 GB RAM, 100 GB disk, 1 TB egress)",
+    "machines": [
+      "dogfood-a",
+      "dogfood-b"
+    ],
+    "isolatedHome": "/home/dev/.local/state/repose-dogfood-profile",
+    "requiresOidc": true
+  },
+  "summary": {
+    "total": 100,
+    "byTier": {
+      "A-PR": 50,
+      "B-Nightly": 37,
+      "C-Soak": 8,
+      "D-Hardware": 5
+    },
+    "byCoverage": {
+      "covered": 5,
+      "partial": 70,
+      "gap": 25
+    }
+  },
+  "scenarios": [
+    {
+      "id": "DF-001",
+      "title": "Cold start in demo mode over repose-app://desktop",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "mode:demo",
+        "protocol:repose-app",
+        "platform:linux|macos"
+      ],
+      "invariants": [
+        "dom_ready <= 700ms and workspace_ready <= 1500ms",
+        "Zero uncaught renderer console errors or 404 assets",
+        "RendererProtocolStore releases warm cache after workspace_ready"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/scripts/bench.mjs",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-002",
+      "title": "Cold start in local mode (embedded and --workspace-url Unix/HTTP)",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "mode:local",
+        "transport:embedded|unix|http"
+      ],
+      "invariants": [
+        "Single local machine hydrates and lists threads",
+        "GET/PUT /desktop/v1/workspace-state returns 501 with zero error toast",
+        "Clean shutdown leaves zero orphan Unix sockets"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-003",
+      "title": "Cold start in cloud mode with Wave 1 prefetch and cached-first paint",
+      "surface": "shell",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "auth:oidc",
+        "cache:warm|cold"
+      ],
+      "invariants": [
+        "Cached fleet and threads paint within 1500ms",
+        "BootstrapPrefetcher fetches Wave 1 endpoints only and caches workspace-state on HTTP 200 only"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-004",
+      "title": "Binary IPC v2 multiplexing, 0xFF cancel, and zero head-of-line blocking",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "ipc:v2-unix",
+        "ipc:message-port",
+        "fault:slow-endpoint"
+      ],
+      "invariants": [
+        "GET /desktop/v1/health completes in <= 3ms while slow /workspace-state is in flight",
+        "Aborted or timed-out call transmits 0xFF cancel frame and frees pending maps"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/ipc_test.go",
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-005",
+      "title": "Built renderer CSP integrity (img-src, frame-src, connect-src)",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "protocol:repose-app",
+        "bundle:optimized"
+      ],
+      "invariants": [
+        "Zero CSP violations across blob: images, localhost preview iframes, WS streams, and lazy chunks",
+        "CSP frame-src includes http/https localhost and 127.0.0.1 and omits invalid http://[::1]:*"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-006",
+      "title": "webRequest daemon bearer auth hook isolation",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "security:auth-hook",
+        "target:daemon|preview|external"
+      ],
+      "invariants": [
+        "Authorization: Bearer injected for trusted WebContents targeting http/ws daemon /desktop/v1/* only",
+        "Never attaches daemon bearer token to localhost preview ports or external HTTPS URLs"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-007",
+      "title": "CORS single-header contract, OPTIONS preflight, and Set-Cookie strip",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "origin:repose-app|evil-remote",
+        "method:OPTIONS|POST-multipart"
+      ],
+      "invariants": [
+        "Single Access-Control-Allow-Origin header emitted on proxied workspace responses",
+        "OPTIONS preflight returns 204 with Access-Control-Max-Age: 86400",
+        "Non-loopback Origin returns 403 and upstream Set-Cookie headers are stripped"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/server_test.go",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-008",
+      "title": "External link safety and localhost click routing",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "scheme:http|https|claude|file|javascript|data",
+        "modifier:none|cmd-ctrl"
+      ],
+      "invariants": [
+        "Allowed schemes open externally; disallowed schemes denied with zero navigation",
+        "Plain click on localhost:<port> opens split Preview; Cmd/Ctrl+click calls openExternal"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "apps/web/src/lib/workspace/host.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-009",
+      "title": "Single-instance lock and repose:// deep links",
+      "surface": "shell",
+      "tier": "B-Nightly",
+      "combinations": [
+        "deeplink:machine|browser|ask|thread",
+        "timing:pre-ready|post-ready"
+      ],
+      "invariants": [
+        "Second instance exits and focuses primary window",
+        "Pre-ready deep link queues in pendingDeepLink and dispatches on workspace_ready"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-010",
+      "title": "Window bounds persistence and close-flush workspace-state drain",
+      "surface": "shell",
+      "tier": "B-Nightly",
+      "combinations": [
+        "display:offscreen-monitor",
+        "lifecycle:quit-during-edit"
+      ],
+      "invariants": [
+        "Off-screen saved bounds clamp back into visible workArea",
+        "Window close within 50ms of group edit completes desktop:flush-before-close PUT before sidecar stops"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-011",
+      "title": "Native tray menu, Needs You badge, and OS notifications",
+      "surface": "shell",
+      "tier": "D-Hardware",
+      "combinations": [
+        "platform:linux|macos",
+        "theme:dark|light"
+      ],
+      "invariants": [
+        "Tray selects adaptive template/dark/light icon and updates Needs You badge count",
+        "OS notification click focuses target machine/ask/thread; seenNotifIds caps at 500"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts"
+      ]
+    },
+    {
+      "id": "DF-012",
+      "title": "Cross-platform menu and keyboard shortcut parity",
+      "surface": "shell",
+      "tier": "A-PR",
+      "combinations": [
+        "platform:linux|macos",
+        "shortcut:CmdOrCtrl+Shift+B|N|T|1-4|R|Q|zoom|F11|F12"
+      ],
+      "invariants": [
+        "Guards known macOS menu.ts vs Linux shortcuts.ts Cmd/Ctrl+Shift+B divergence",
+        "Non-Mac before-input-event shortcuts never double-fire renderer shortcuts"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-013",
+      "title": "repose-desktopd mid-session SIGKILL recovery",
+      "surface": "recovery",
+      "tier": "A-PR",
+      "combinations": [
+        "fault:sigkill-sidecar",
+        "active:sse|pty|formdata|popout"
+      ],
+      "invariants": [
+        "SidecarManager respawns daemon within backoff window with rotated token and port",
+        "webRequest auth hook refreshes, SSE reconnects, and desktop:daemon-restarted updates main and popout daemonAddr"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-014",
+      "title": "repose-desktopd crash rate-limit cap",
+      "surface": "recovery",
+      "tier": "B-Nightly",
+      "combinations": [
+        "fault:4x-sidecar-crash-60s"
+      ],
+      "invariants": [
+        "Stops restarting after 3 restarts in 60s and emits daemon_crash_fatal without infinite fork loop"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts"
+      ]
+    },
+    {
+      "id": "DF-015",
+      "title": "Renderer render-process-gone reload and cap dialog",
+      "surface": "recovery",
+      "tier": "B-Nightly",
+      "combinations": [
+        "fault:renderer-crash-1..4"
+      ],
+      "invariants": [
+        "Crashes 1..3 trigger automatic reload via ReloadRateLimiter",
+        "Crash 4 in 60s halts reload loop and shows Reload / Copy Diagnostic Info recovery dialog"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-016",
+      "title": "Linux GPU crash fallback escalation",
+      "surface": "recovery",
+      "tier": "D-Hardware",
+      "combinations": [
+        "platform:linux-wayland|xwayland",
+        "hardware:hybrid-intel-nvidia",
+        "fault:gpu-crash"
+      ],
+      "invariants": [
+        "Pre-ready GPU crash relaunches once in x11 or software mode",
+        "2 mid-session GPU crashes within 5m persist gpuFallback=software and relaunch"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "apps/desktop/src/main/reliability.test.ts"
+      ]
+    },
+    {
+      "id": "DF-017",
+      "title": "Minimize, hide, workspace switch, and OS sleep/unlock repaint",
+      "surface": "recovery",
+      "tier": "D-Hardware",
+      "combinations": [
+        "platform:linux|macos",
+        "event:minimize|hide|power-resume|unlock|display-change"
+      ],
+      "invariants": [
+        "Visible non-blank frame repaints within 250ms of restore or resume",
+        "CalculateNativeWinOcclusion stays disabled and backgroundThrottling stays false"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:hardware-checklist"
+      ]
+    },
+    {
+      "id": "DF-018",
+      "title": "Stale /tmp/repose-dd-<deadPid>-*.sock cleanup",
+      "surface": "recovery",
+      "tier": "A-PR",
+      "combinations": [
+        "startup:deferred-chrome",
+        "sockets:dead-pid|live-pid"
+      ],
+      "invariants": [
+        "Removes dead-PID daemon sockets without unlinking live sibling sockets"
+      ],
+      "coverage": "covered",
+      "automatedBy": [
+        "apps/desktop/src/main/reliability.test.ts"
+      ]
+    },
+    {
+      "id": "DF-019",
+      "title": "Running -> Paused -> Wake roundtrip",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "state:running->paused->running"
+      ],
+      "invariants": [
+        "Paused machine shows Paused badge and clears working spinners via normalizeRestingSummary",
+        "Wake restores SSE stream and thread messaging without reload"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/tests/e2e/desktop.e2e.mjs",
+        "apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-020",
+      "title": "Running -> Frozen -> Thaw roundtrip",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "state:running->frozen->running"
+      ],
+      "invariants": [
+        "Proxy calls while frozen fast-fail locally with 409 machine_not_running",
+        "Thaw establishes fresh SSH tunnel, preserves composer draft, and keeps custom groups"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-021",
+      "title": "Post-freeze return after 1h / 6h / 24h",
+      "surface": "lifecycle",
+      "tier": "C-Soak",
+      "combinations": [
+        "mode:cloud",
+        "freeze-duration:1h|6h|24h"
+      ],
+      "invariants": [
+        "Guest clock steps cleanly on thaw and stale ControlMaster is purged",
+        "Persisted threads and attachments in ~/.local/state/repose/workspace-attachments render intact"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-022",
+      "title": "Running -> Stopped -> Start roundtrip",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "state:running->stopped->running"
+      ],
+      "invariants": [
+        "Stopped machine drops from queried_machines and preserves all custom group thread keys",
+        "Start re-establishes workspace SSE, listening ports, and PTY"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/sidebarGroupPruneSafety.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-023",
+      "title": "Transitional and error machine state labels",
+      "surface": "lifecycle",
+      "tier": "A-PR",
+      "combinations": [
+        "state:creating|building|starting|stopping|restoring|destroying|error"
+      ],
+      "invariants": [
+        "machineStateLabel renders exact state word across LeftRail, ProjectSwitcher, and MachineInspector",
+        "Never mislabels stopping, destroying, restoring, or error as Starting"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-sync.spec.ts",
+        "apps/web/src/lib/workspace/machineState.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-024",
+      "title": "Create cloud machine via NewMachineModal",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "github-repos:>100"
+      ],
+      "invariants": [
+        "Paginates repositories, suggests valid slug, clones on start, and blocks premature Enter during boot"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/github-repo-start.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-025",
+      "title": "Multi-machine fleet simultaneous switching",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "fleet:dogfood-a(running)+dogfood-b(paused|frozen|stopped)",
+        "action:rapid-switch"
+      ],
+      "invariants": [
+        "Cmd/Ctrl+1..4 and rail clicks switch cleanly with zero cross-machine thread, port, or bridge state bleed"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-026",
+      "title": "Solo plan memory cap freeze-on-swap",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "plan:solo-8gb",
+        "action:start|wake-over-cap"
+      ],
+      "invariants": [
+        "Displays freeze-on-swap prompt, freezes chosen running machine, and wakes target machine"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/freeze-on-swap.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-027",
+      "title": "Passive poll and focus restore non-wake guarantee",
+      "surface": "lifecycle",
+      "tier": "A-PR",
+      "combinations": [
+        "state:paused|frozen",
+        "event:poll|focus|visibility|reload"
+      ],
+      "invariants": [
+        "Zero /wake or /start POSTs triggered by background polls, window focus, or reload"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-sync.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-028",
+      "title": "Machine restart (stop -> start) via ConfirmDialog",
+      "surface": "lifecycle",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "action:restart"
+      ],
+      "invariants": [
+        "Requires shared ConfirmDialog confirmation, polls op to completion, and reconnects workspace"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-029",
+      "title": "Cold SSH fallback to api.repose.run and warm SSH upgrade",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "transport:cold-ssh->cloud-proxy->warm-ssh"
+      ],
+      "invariants": [
+        "First requests succeed over api.repose.run without waiting 20s for SSH ControlMaster",
+        "Subsequent requests switch to warm SSH Unix socket with lower roundtrip latency"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-030",
+      "title": "Dead/blackhole SSH ControlMaster recovery",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "fault:ssh-blackhole|wifi-switch"
+      ],
+      "invariants": [
+        "12s read / 15s SSE timeout invalidates wsTunnel, backs off [1m, 5m, 15m], and falls back to cloud proxy"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-031",
+      "title": "Idle SSH workspace tunnel reaper",
+      "surface": "transport",
+      "tier": "C-Soak",
+      "combinations": [
+        "mode:cloud",
+        "autoForward:on(10m)|off(45s)",
+        "streams:idle|active-sse|active-pty"
+      ],
+      "invariants": [
+        "Reaps idle Unix socket tunnels and removes socket file; spares active SSE/PTY tunnels; re-dials on demand"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-032",
+      "title": "Guest repose-workspace hot-restart (daemon.restarting)",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud|local",
+        "event:daemon.restarting"
+      ],
+      "invariants": [
+        "Reconnects workspace SSE stream after guest daemon restart with zero dropped turns"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/workspace/health_drain_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-033",
+      "title": "Offline -> Online network recovery",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "network:offline->online",
+        "op-poll:transient-5xx"
+      ],
+      "invariants": [
+        "SSE reconnects with bounded backoff, waitForOp tolerates 4 transient errors, zero request storm on restore"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-sync.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-034",
+      "title": "OIDC 401 refresh and REPOSE_TOKEN dual-auth split",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "auth:oidc-expired",
+        "env:REPOSE_TOKEN+oidc"
+      ],
+      "invariants": [
+        "KeepTokenFresh refreshes expired OIDC token",
+        "GET/PUT /desktop/v1/workspace-state uses OIDC token source when REPOSE_TOKEN is also set"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go"
+      ]
+    },
+    {
+      "id": "DF-035",
+      "title": "Cross-device 409 workspace-state conflict (Desktop + Web)",
+      "surface": "transport",
+      "tier": "B-Nightly",
+      "combinations": [
+        "clients:desktop+web",
+        "status:409-conflict"
+      ],
+      "invariants": [
+        "threeWayMergeWorkspaceState preserves remote group deletes, local moves, and newest visited timestamps",
+        "Retries PUT with latest base_revision until both clients converge without zombie groups"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/workspaceStateSync.test.ts",
+        "internal/desktopd/cloud_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-036",
+      "title": "Slow SSE subscriber resync.required recovery",
+      "surface": "transport",
+      "tier": "A-PR",
+      "combinations": [
+        "sse:slow-consumer->128-frames"
+      ],
+      "invariants": [
+        "EventHub drops frames without blocking healthy subscribers and emits resync.required to stalled client"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/server_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-037",
+      "title": "Localhost Preview iframe with X-Frame-Options: DENY and frame-ancestors 'none'",
+      "surface": "previews",
+      "tier": "A-PR",
+      "combinations": [
+        "preview:localhost-http",
+        "headers:xfo-deny+csp-frame-ancestors"
+      ],
+      "invariants": [
+        "Loopback subframe renders inside mainWindow PreviewInspector with headers stripped",
+        "External HTTPS subframes keep X-Frame-Options and frame-ancestors intact"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/main.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-038",
+      "title": "Multi-machine port collision (NATIVE-1) remapping",
+      "surface": "previews",
+      "tier": "B-Nightly",
+      "combinations": [
+        "fleet:dogfood-a(:3000)+dogfood-b(:3000)",
+        "tunnel:remapped"
+      ],
+      "invariants": [
+        "Second machine remaps :3000 to :3001 with remapped=true",
+        "PreviewInspector for dogfood-b loads http://localhost:3001 and displays dogfood-b marker"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-039",
+      "title": "Stale stateSnapshot.tunnels refresh in resolvePreview",
+      "surface": "previews",
+      "tier": "B-Nightly",
+      "combinations": [
+        "cache:stale-tunnels",
+        "port:remapped"
+      ],
+      "invariants": [
+        "Opening Preview refreshes tunnel state when port collides so Preview never frames wrong machine"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-040",
+      "title": "Non-HTTP port exclusion and port 1355 pin",
+      "surface": "previews",
+      "tier": "A-PR",
+      "combinations": [
+        "ports:5432|3306|6379|27017|5672|9227|1355"
+      ],
+      "invariants": [
+        "Database and broker ports never appear as Preview badges or default selection",
+        "Port 1355 is never silently remapped"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/ports.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-041",
+      "title": "Preview path/query/hash routing and unsafe-path block",
+      "surface": "previews",
+      "tier": "A-PR",
+      "combinations": [
+        "path:/app?q=1#sec|//evil.com|javascript:alert(1)"
+      ],
+      "invariants": [
+        "Valid relative paths, queries, and hashes append without duplicate slashes",
+        "Protocol-relative and absolute-scheme paths are stripped to preview origin root"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/host.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-042",
+      "title": "Preview auto-reload on HTTP readiness and PID restart",
+      "surface": "previews",
+      "tier": "A-PR",
+      "combinations": [
+        "server:502->200|pid-restart"
+      ],
+      "invariants": [
+        "shouldAutoReloadPreview triggers iframe reload when http_ok flips true or server PID changes"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/ports.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-043",
+      "title": "Preview screenshot capture to composer",
+      "surface": "previews",
+      "tier": "B-Nightly",
+      "combinations": [
+        "preview:active",
+        "action:screenshot"
+      ],
+      "invariants": [
+        "POST /preview/screenshot stores valid PNG in AttachmentStore and inserts thumbnail into composer"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-044",
+      "title": "Per-machine auto-forward toggle OFF/ON",
+      "surface": "previews",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:cloud",
+        "autoForward:true->false->true"
+      ],
+      "invariants": [
+        "Disabling auto-forward closes local forward listeners and clears machine forwards",
+        "Re-enabling restores tunnels with zero FD leak"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-045",
+      "title": "Embedded VNC/RFB viewer stream and input",
+      "surface": "browser",
+      "tier": "B-Nightly",
+      "combinations": [
+        "mode:demo|cloud",
+        "chunk:lazy-novnc"
+      ],
+      "invariants": [
+        "Lazy @novnc/novnc chunk loads on demand, connects ws://.../browser/rfb, paints frame, sends input"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-046",
+      "title": "Pop-out internal browser window lifecycle",
+      "surface": "browser",
+      "tier": "A-PR",
+      "combinations": [
+        "window:popout-browser",
+        "fault:daemon-restart"
+      ],
+      "invariants": [
+        "Cmd/Ctrl+T opens popout, repeat call focuses existing window, survives daemon restart, clears popoutWindows map on close"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-047",
+      "title": "Chrome Bridge state machine and optimistic switch",
+      "surface": "browser",
+      "tier": "A-PR",
+      "combinations": [
+        "bridge:inactive->starting->waiting_chrome_approval->active->error->inactive"
+      ],
+      "invariants": [
+        "Switch flips aria-checked and shows Connecting… within 50ms before RPC returns",
+        "Reconciles every state transition and resets local UI state on machine switch"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/desktopBridge.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-048",
+      "title": "Chrome Bridge live allowlist editing and 409 bridge_held",
+      "surface": "browser",
+      "tier": "B-Nightly",
+      "combinations": [
+        "bridge:active",
+        "allowlist:add|remove|wildcard|url-normalize",
+        "fault:duplicate-start"
+      ],
+      "invariants": [
+        "Normalizes https://GitHub.com:443/path to github.com and preserves *.vercel.app",
+        "Concurrent BridgeStart returns 409 bridge_held"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/cloud_test.go",
+        "internal/desktopd/server_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-049",
+      "title": "Chrome Bridge disconnect and reconnect recovery",
+      "surface": "browser",
+      "tier": "D-Hardware",
+      "combinations": [
+        "hardware:real-chrome",
+        "fault:chrome-exit|machine-pause"
+      ],
+      "invariants": [
+        "Transitions cleanly to inactive/error when Chrome closes or machine pauses and reconnects on toggle"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:hardware-checklist"
+      ]
+    },
+    {
+      "id": "DF-050",
+      "title": "Browser tabs control and screenshot capture",
+      "surface": "browser",
+      "tier": "B-Nightly",
+      "combinations": [
+        "browser:tabs|screenshot"
+      ],
+      "invariants": [
+        "GET/POST /browser/tabs updates tab list and POST /browser/screenshot attaches PNG"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-051",
+      "title": "Machine Overview chrome, keep-awake, and local editors",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "tab:overview",
+        "editor:code|cursor|zed"
+      ],
+      "invariants": [
+        "Single 48px header with zero .ws-dot-ok dots",
+        "Keep-awake persists and open-editor resolves machine host and directory"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-clean-chrome.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-052",
+      "title": "Lent laptop ports (reverse tunnels) and denied port guard",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "ports:5037|11434|custom|denied"
+      ],
+      "invariants": [
+        "Add and remove reverse port mappings persist in MachinePortsSection",
+        "Denied reserved ports return 403 port_denied with inline validation error"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/desktopd/server_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-053",
+      "title": "Pending Approvals (connector_grant, secret, tool_exec)",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "approval:connector_grant|secret|tool_exec"
+      ],
+      "invariants": [
+        "Grant honors scope/duration, secret posts base64 and never logs plaintext, tool_exec supports allow_once/allow_session/deny"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/components/canvas/ApprovalCard.svelte.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-054",
+      "title": "Interactive QuestionCard and Alt+Y/Alt+N focus guard",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "approval:question|questionnaire",
+        "viewport:1440x900|390x844"
+      ],
+      "invariants": [
+        "Multi-question choice and free-text flows persist drafts and submit answers",
+        "Alt+Y and Alt+N never steal keystrokes while typing inside approval or question inputs"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-questionnaire.spec.ts",
+        "apps/web/src/lib/workspace/components/canvas/QuestionCard.svelte.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-055",
+      "title": "Stale 409/404/410 closed-approval cleanup",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "status:409|404|410"
+      ],
+      "invariants": [
+        "extractClosedApprovalFromError removes approval settled elsewhere with zero stuck spinner"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/hosted.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-056",
+      "title": "Connectors list, grant, and revoke ConfirmDialog",
+      "surface": "machine",
+      "tier": "B-Nightly",
+      "combinations": [
+        "tab:access",
+        "action:grant|revoke"
+      ],
+      "invariants": [
+        "Displays connector health/scopes and requires shared ConfirmDialog before revoking live grant"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/confirmDestructive.svelte.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-057",
+      "title": "MCP Setup add, edit, toggle, remove, and secret guard",
+      "surface": "machine",
+      "tier": "A-PR",
+      "combinations": [
+        "mcp:url|command",
+        "secret:env-ref|raw-rejected"
+      ],
+      "invariants": [
+        "Adds, edits, toggles, and deletes MCP servers with ${SECRET} refs and rejects raw token literals"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/components/inspector/McpSetupSection.svelte.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-058",
+      "title": "Automations schedules, filters, and webhooks",
+      "surface": "machine",
+      "tier": "B-Nightly",
+      "combinations": [
+        "tab:automations",
+        "filter:all|failing|active|paused"
+      ],
+      "invariants": [
+        "Creates, toggles, fires, and deletes schedules; filters counts match rows; webhook routes render status"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-059",
+      "title": "Snapshots create, restore, and delete",
+      "surface": "machine",
+      "tier": "B-Nightly",
+      "combinations": [
+        "tab:snapshots",
+        "action:create|restore|delete"
+      ],
+      "invariants": [
+        "Manual snapshot appears with timestamp and size; restore and delete require ConfirmDialog"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/confirmDestructive.svelte.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-060",
+      "title": "Machine preferences and away notifications",
+      "surface": "machine",
+      "tier": "B-Nightly",
+      "combinations": [
+        "tab:overview|preferences"
+      ],
+      "invariants": [
+        "PATCH /preferences and notify_when_away toggle survive reload"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-061",
+      "title": "Core thread lifecycle and streaming controls",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "action:create|stream|double-esc-cancel|regen-title|pin|settle|delete"
+      ],
+      "invariants": [
+        "Streams assistant tokens and WorkLogFold steps, cancels on double-Esc (<650ms), pins, settles, and deletes"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-062",
+      "title": "Narrow tiled desktop window (380px/500px/767px) Enter-to-send",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "width:380|500|767",
+        "pointer:fine|coarse"
+      ],
+      "invariants": [
+        "Fine-pointer narrow desktop windows submit on Enter and insert newline on Shift+Enter",
+        "Coarse-pointer touch mode inserts newline on Enter"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-063",
+      "title": "Composer @file, /slash, $skill, model/effort, and access pickers",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "picker:file|slash|skill|agent|model|effort|access"
+      ],
+      "invariants": [
+        "Autocomplete inserts and removes tokens; Ctrl+Shift+E cycles effort; YOLO/Ask/Plan persists per thread"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/slash.test.ts",
+        "apps/web/src/lib/workspace/modelVariants.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-064",
+      "title": "Queue follow-ups, steer strategy, and Alt+ArrowUp recall",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "streaming:active",
+        "strategy:queue|steer",
+        "shortcut:Alt+ArrowUp"
+      ],
+      "invariants": [
+        "Follow-ups queue during active turn, switch steer/queue strategy, recall latest queued text on Alt+ArrowUp, and delete cleanly"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-065",
+      "title": "Thread !cmd shell execution and /aside side-questions",
+      "surface": "threads",
+      "tier": "B-Nightly",
+      "combinations": [
+        "command:!cmd|/aside",
+        "streaming:idle|active"
+      ],
+      "invariants": [
+        "!cmd streams exit code and output; /aside renders AsideCard without interrupting main stream"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/workspace/aside_test.go",
+        "apps/web/src/lib/workspace/aside.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-066",
+      "title": "Checkpoints, diff, RewindDialog, rerun, compact, and fork",
+      "surface": "threads",
+      "tier": "B-Nightly",
+      "combinations": [
+        "action:checkpoints|diff|rewind|rerun|compact|fork"
+      ],
+      "invariants": [
+        "Lists checkpoints, previews file diffs, rewinds turns, reruns turn, compacts context, and forks independent thread"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/components/canvas/RewindDialog.test.ts",
+        "internal/workspace/checkpoints_test.go",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-067",
+      "title": "Attachments upload parity (drag-drop, paste, picker) and lightbox",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "input:drag-drop|clipboard-paste|file-picker",
+        "action:cancel|retry|lightbox"
+      ],
+      "invariants": [
+        "Multipart FormData uploads over authenticated Chromium fetch, paints optimistic thumb then persisted att-*, opens AttachmentLightbox"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/attachments.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-068",
+      "title": "Hostile attachment defenses",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "input:pem|id_ed25519|dotenv|svg|corrupt-png|>50MB|>8-files|path-traversal-url"
+      ],
+      "invariants": [
+        "Blocks secret filenames and PEM content, blocks SVG raster upload, rejects >50 MiB and 9th file, rejects traversal attachment URLs"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/workspace/attachments_test.go",
+        "apps/web/src/lib/workspace/desktopBridge.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-069",
+      "title": "Agent Relay inline disclosures and jump-to-thread",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "relay:agent_send|@all",
+        "state:queued|delivered|replied"
+      ],
+      "invariants": [
+        "PeerDisclosure renders collapsed by default, updates delivery status via SSE, and jumps to peer thread"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-comms.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-070",
+      "title": "Find-in-Thread (Cmd/Ctrl+F), font scaling, and thinking toggle",
+      "surface": "threads",
+      "tier": "A-PR",
+      "combinations": [
+        "shortcut:CmdOrCtrl+F|CmdOrCtrl+Shift+=/−/0",
+        "pref:always_expand_thinking"
+      ],
+      "invariants": [
+        "Highlights and cycles matches in active thread; font size clamps 12..22px; thinking toggle persists"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-071",
+      "title": "Custom groups create, rename, pin, collapse, reorder, and delete",
+      "surface": "sidebar",
+      "tier": "A-PR",
+      "combinations": [
+        "viewport:1440x900|390x844",
+        "action:create|rename|pin|collapse|drag|menu-reorder|delete"
+      ],
+      "invariants": [
+        "Creation order remains stable across renames and assignments; drag and menu reorder persist across reload"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-group-order.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-072",
+      "title": "Group + new thread creation and opt-thr-* migration",
+      "surface": "sidebar",
+      "tier": "A-PR",
+      "combinations": [
+        "action:group-plus-new-thread"
+      ],
+      "invariants": [
+        "Draft thread belongs to target group and swaps opt-thr-* key to real server thread ID in one update"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/groupNewThread.test.ts",
+        "apps/web/src/lib/workspace/desktopBridge.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-073",
+      "title": "Rail modes, sort modes, working shelf, and unread dots",
+      "surface": "sidebar",
+      "tier": "A-PR",
+      "combinations": [
+        "mode:machine|groups|recent",
+        "sort:updated_at|created_at",
+        "shelf:on|off"
+      ],
+      "invariants": [
+        "Switches modes and sort order without losing selection; visiting thread clears completed_unseen_at dot"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/sidebarOrg.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-074",
+      "title": "Stopped and frozen machine group non-wipe guarantee",
+      "surface": "sidebar",
+      "tier": "A-PR",
+      "combinations": [
+        "machine:stopped|frozen|paused|failed",
+        "sync:passive-poll"
+      ],
+      "invariants": [
+        "Custom group thread_keys for unqueried non-running machines survive refreshes and workspace-state syncs",
+        "Deleted threads on awake queried machines still prune"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/sidebarGroupPruneSafety.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-075",
+      "title": "Sidebar group scale limits and 128 KiB sync ceiling",
+      "surface": "sidebar",
+      "tier": "B-Nightly",
+      "combinations": [
+        "scale:40-groups|100-members|500-visited"
+      ],
+      "invariants": [
+        "Enforces MAX_GROUPS=40, MAX_MEMBERS_PER_GROUP=100, MAX_VISITED_ENTRIES=500, and serialized PUT <= 128 KiB"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/workspaceStateSync.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-076",
+      "title": "Markdown parity across Chat and File Preview",
+      "surface": "files",
+      "tier": "A-PR",
+      "combinations": [
+        "surface:chat|file-preview",
+        "elements:frontmatter|toc|alerts|carousel|tasks|file-links|images|mermaid-pele"
+      ],
+      "invariants": [
+        "Identical rendering of GFM alerts, carousels, guest images, file #L anchors, and diagrams with DiagramLightbox"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-markdown-parity.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-077",
+      "title": "Structured CSV/TSV and JSON/JSONL viewers",
+      "surface": "files",
+      "tier": "A-PR",
+      "combinations": [
+        "format:csv|tsv|json|jsonl",
+        "size:normal|>2000-rows|>250KiB|invalid"
+      ],
+      "invariants": [
+        "RFC-4180 CSV handles quoted newlines, right-aligns numeric columns, caps at 2000 rows",
+        "JSON/JSONL opens tree <= 250 KiB, falls back to raw code above cap, flags syntax errors"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/fs.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-078",
+      "title": "Media, PDF magic-header, and opaque-origin HTML sandbox",
+      "surface": "files",
+      "tier": "A-PR",
+      "combinations": [
+        "media:png|jpg|webp|svg|pdf|corrupt-pdf|html"
+      ],
+      "invariants": [
+        "Verifies %PDF- magic bytes before blob: iframe; renders HTML inside opaque sandbox with strict CSP"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/fs.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-079",
+      "title": "Non-git /tmp viewing and denied system-path breadcrumbs",
+      "surface": "files",
+      "tier": "A-PR",
+      "combinations": [
+        "path:/tmp/file|/etc/passwd|/proc/1/environ|/run/repose/secrets"
+      ],
+      "invariants": [
+        "Non-git /tmp files render inside FileInspector and FileTreeDrawer",
+        "Hard-denied system prefixes return 403 with zero clickable parent escape breadcrumbs"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/fs.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-080",
+      "title": "Rapid 10x guest image overwrite revalidation",
+      "surface": "files",
+      "tier": "B-Nightly",
+      "combinations": [
+        "overwrite:10x-rapid",
+        "etag:304|200",
+        "worktree:switch-mid-fetch"
+      ],
+      "invariants": [
+        "Normalizes fs-/raw- ETags, keeps URL on 304, swaps and revokes old blob URL on 200",
+        "Aborted relative-path fetch from old worktree never poisons fsBlobCache"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/markdown.test.ts",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-081",
+      "title": "Diff Inspector and Git Ship workflow",
+      "surface": "files",
+      "tier": "B-Nightly",
+      "combinations": [
+        "git:diff|stage|commit|branches|worktree|ship"
+      ],
+      "invariants": [
+        "Renders unified diffs, stages/commits changes, switches branches, creates worktrees, and drives GitShipControl"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-082",
+      "title": "Terminal PTY attach, I/O, and resize",
+      "surface": "terminal",
+      "tier": "A-PR",
+      "combinations": [
+        "ws:pty",
+        "action:io|ansi|resize"
+      ],
+      "invariants": [
+        "Connects ws://.../ws/v1/pty, echoes command output with ANSI styles, propagates panel cols/rows resize"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-083",
+      "title": "Multi-window tmux management and PTY reconnect",
+      "surface": "terminal",
+      "tier": "B-Nightly",
+      "combinations": [
+        "tmux:multi-window",
+        "fault:network-drop|sidecar-restart"
+      ],
+      "invariants": [
+        "Creates, switches, and deletes terminal windows; reconnects live PTY after disconnect or sidecar respawn"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-084",
+      "title": "Terminal focus keyboard shortcut isolation",
+      "surface": "terminal",
+      "tier": "A-PR",
+      "combinations": [
+        "focus:.xterm",
+        "keys:Escape|Ctrl+B|Ctrl+D|Ctrl+N|["
+      ],
+      "invariants": [
+        "Terminal control sequences reach PTY without closing panels, toggling rail, or starting new threads"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-085",
+      "title": "Valid ECDSA P-256 portable Linux OTA lifecycle",
+      "surface": "ota",
+      "tier": "B-Nightly",
+      "combinations": [
+        "install:portable-linux",
+        "manifest:valid-ecdsa-p256"
+      ],
+      "invariants": [
+        "Verifies signature and SHA-256, extracts archive safely, flips current/previous symlinks, clears boot latch 10s after workspace_ready"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/ota/ota.test.ts"
+      ]
+    },
+    {
+      "id": "DF-086",
+      "title": "Hostile OTA manifest and archive rejection",
+      "surface": "ota",
+      "tier": "A-PR",
+      "combinations": [
+        "fault:bad-sig|tampered|downgrade-seq|halt|untrusted-url|>256MB|tar-traversal|symlink-escape"
+      ],
+      "invariants": [
+        "Rejects every forged, downgraded, halted, oversized, untrusted, or escaping OTA artifact before touching current symlink"
+      ],
+      "coverage": "covered",
+      "automatedBy": [
+        "apps/desktop/src/main/ota/ota.test.ts"
+      ]
+    },
+    {
+      "id": "DF-087",
+      "title": "Crash-loop auto-rollback via boot health latch",
+      "surface": "ota",
+      "tier": "B-Nightly",
+      "combinations": [
+        "install:portable-linux",
+        "fault:2x-boot-crash"
+      ],
+      "invariants": [
+        "2 failed boots roll current symlink back to previous and record otaSkippedVersion in runtime-prefs.json"
+      ],
+      "coverage": "covered",
+      "automatedBy": [
+        "apps/desktop/src/main/ota/ota.test.ts"
+      ]
+    },
+    {
+      "id": "DF-088",
+      "title": "OTA channel switch and offline check error handling",
+      "surface": "ota",
+      "tier": "A-PR",
+      "combinations": [
+        "channel:stable<->nightly",
+        "network:offline"
+      ],
+      "invariants": [
+        "Channel persists in runtime-prefs.json and offline check surfaces error phase without crashing main process"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/src/main/ota/ota.test.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-089",
+      "title": "Package-manager read-only mode and macOS Squirrel feed",
+      "surface": "ota",
+      "tier": "D-Hardware",
+      "combinations": [
+        "install:pacman|apt|rpm|homebrew|signed-macos-dmg"
+      ],
+      "invariants": [
+        "System package installs never write /usr or /opt and show upgrade command; signed macOS serves 1-shot loopback feed"
+      ],
+      "coverage": "covered",
+      "automatedBy": [
+        "apps/desktop/src/main/ota/ota.test.ts"
+      ]
+    },
+    {
+      "id": "DF-090",
+      "title": "Light and Dark 1x visual audit at 1440x900 and 390x844",
+      "surface": "visual",
+      "tier": "A-PR",
+      "combinations": [
+        "theme:dark|light",
+        "viewport:1440x900|390x844"
+      ],
+      "invariants": [
+        "workspaceVisualAudit passes WCAG AA contrast and surface separation on 1x Electron screenshots"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-clean-chrome.spec.ts",
+        "apps/web/tests/helpers/workspaceVisualAudit.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-091",
+      "title": "Monochrome Workspace UI guardrails",
+      "surface": "visual",
+      "tier": "A-PR",
+      "combinations": [
+        "static:workspace-svelte-css"
+      ],
+      "invariants": [
+        "Zero new raw hex/rgb/hsl/oklch literals, zero decorative green/purple, zero .ws-dot-ok, shared Dialog/SegmentedControl"
+      ],
+      "coverage": "covered",
+      "automatedBy": [
+        "apps/web/src/lib/workspace/ui-guardrails.test.ts"
+      ]
+    },
+    {
+      "id": "DF-092",
+      "title": "Keyboard-only navigation and Cmd/Ctrl+K Command Palette",
+      "surface": "visual",
+      "tier": "A-PR",
+      "combinations": [
+        "palette:previews|bridge|popout|autoforward|editors",
+        "keys:Alt+Down/Up|Alt+Shift+N|Escape"
+      ],
+      "invariants": [
+        "Every primary desktop action executes via keyboard alone and Escape unwinds overlay stack in exact order"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-093",
+      "title": "Mobile 390x844 nav, sheets, and shallow-router history",
+      "surface": "visual",
+      "tier": "A-PR",
+      "combinations": [
+        "viewport:390x844",
+        "nav:back|forward|sheets"
+      ],
+      "invariants": [
+        "Back closes file preview, inspector subviews, and sheets before leaving Workspace inside Electron"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/web/tests/workspace-shallow-routing.spec.ts",
+        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+      ]
+    },
+    {
+      "id": "DF-094",
+      "title": "4h / 12h / 24h Electron + sidecar resource endurance soak",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "duration:4h|12h|24h",
+        "mode:demo|cloud"
+      ],
+      "invariants": [
+        "RSS drift <= +25%, post-GC V8 heap <= +30%, Go goroutines <= +15, open FDs <= +20 over 30m warm baseline",
+        "Zero unhandled rejections, renderer crashes, or orphan Unix sockets"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-095",
+      "title": "50-reload IPC MessagePort and interval hygiene loop",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "reloads:50x-CmdOrCtrl+R"
+      ],
+      "invariants": [
+        "Active MessagePort count stays 1 per window and portControllers drains to 0",
+        "store.svelte.ts setInterval loops never duplicate and idle request rate stays flat"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/tests/e2e/desktop.e2e.mjs",
+        "apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-096",
+      "title": "200-image blob URL and LRU cache eviction soak",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "caches:fsBlobCache|hostedImagePreviewCache|workspaceThreadCache|composer|diagramLightbox"
+      ],
+      "invariants": [
+        "URL.revokeObjectURL called for every evicted or replaced blob URL across 200+ image loads",
+        "workspaceThreadCache honors 24-thread / 10 MiB cap and drops previews before summaries on storage quota error"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-097",
+      "title": "Guest attachment 512 MiB cap and 30d sweep soak",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "disk:~/.local/state/repose/workspace-attachments",
+        "cap:512MiB",
+        "age:30d",
+        "grace:1h"
+      ],
+      "invariants": [
+        "Evicts oldest unreferenced attachments first, then referenced, preserves 1h grace window, deletes stale .tmp-att-* files"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "internal/workspace/attachments_test.go",
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-098",
+      "title": "Heavy scale stress (100+ turns, 50+ screenshots, 30+ groups, 100+ threads)",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "turns:100+",
+        "screenshots:50+",
+        "groups:30+",
+        "threads:100+"
+      ],
+      "invariants": [
+        "Scroll stays responsive, Find-in-Thread responds in < 100ms, group switch < 50ms, workspace-state stays < 128 KiB"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-099",
+      "title": "Concurrent multi-machine stream, rapid switch, and mutation storm",
+      "surface": "soak",
+      "tier": "C-Soak",
+      "combinations": [
+        "machines:3-concurrent",
+        "switch:A->B->C->A",
+        "ops:upload+message+!cmd+/aside+queue+steer+rewind+fork"
+      ],
+      "invariants": [
+        "Zero cross-thread turn corruption, zero wedged sendingMessage lock, zero leaked AbortControllers"
+      ],
+      "coverage": "gap",
+      "automatedBy": [
+        "planned:apps/desktop/tests/e2e/soak.mjs"
+      ]
+    },
+    {
+      "id": "DF-100",
+      "title": "End-to-end latency and request-storm budget gate",
+      "surface": "soak",
+      "tier": "A-PR",
+      "combinations": [
+        "metrics:cold-start|tti|ipc-p95|switch|upload|image|bridge|sse|idle-poll"
+      ],
+      "invariants": [
+        "Every measured metric stays within budgets defined in matrix.json.budgets"
+      ],
+      "coverage": "partial",
+      "automatedBy": [
+        "apps/desktop/scripts/bench.mjs",
+        "apps/desktop/tests/e2e/desktop.e2e.mjs",
+        "apps/desktop/tests/e2e/soak.mjs"
+      ]
+    }
+  ]
+}

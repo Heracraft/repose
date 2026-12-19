@@ -21,7 +21,12 @@
 		shutdownMachineDescription
 	} from '$lib/workspace/confirmCopy';
 	import { machineStateLabel } from '$lib/workspace/machineState';
-	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import {
+		hostedDashboardUrl,
+		subscribeWorkspaceHost,
+		workspaceHost
+	} from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
@@ -301,6 +306,7 @@
 	let busyLifecycle = $state<LifecycleAction | null>(null);
 	let busyNotify = $state<boolean>(false);
 	let powerMenuOpen = $state<boolean>(false);
+	let powerMenuBtnEl = $state<HTMLButtonElement | null>(null);
 	let pendingConfirm = $state<PendingMachineConfirm | null>(null);
 	let prefsOpen = $state<boolean>(false);
 	let busyApproval = $state<{ id: string; decision: ApprovalDecision } | null>(null);
@@ -860,7 +866,7 @@
 		try {
 			await workspaceStore.runLifecycle(targetSlug, action, keepAwake);
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : 'Action failed';
+			actionError = formatWorkspaceError(err, 'Action failed');
 		} finally {
 			busyLifecycle = null;
 		}
@@ -993,23 +999,35 @@
 		}
 	}
 
-	function handleWindowKey(e: KeyboardEvent): void {
-		if (e.key !== 'Escape') return;
-		if (powerMenuOpen || schedMenuFor || snapMenuFor) {
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		if (!powerMenuOpen && !schedMenuFor && !snapMenuFor) return;
+		const onCaptureEscape = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return;
+			const wasPower = powerMenuOpen;
 			e.preventDefault();
-			e.stopPropagation();
+			e.stopImmediatePropagation();
 			powerMenuOpen = false;
 			schedMenuFor = null;
 			snapMenuFor = null;
-		}
-	}
+			if (wasPower) {
+				requestAnimationFrame(() => {
+					powerMenuBtnEl?.focus({ preventScroll: true });
+				});
+			}
+		};
+		window.addEventListener('keydown', onCaptureEscape, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureEscape, true);
+		};
+	});
 
 	function autofocus(node: HTMLElement): void {
 		requestAnimationFrame(() => node.focus());
 	}
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
+<svelte:window onclick={handleWindowClick} />
 
 <section class="mi-root" aria-label="Machine settings">
 	{#if !isMobile}
@@ -1155,10 +1173,12 @@
 
 						<div class="mi-overflow-wrap">
 							<button
+								bind:this={powerMenuBtnEl}
 								type="button"
 								class="mi-icon-btn ws-interactive"
 								aria-expanded={powerMenuOpen}
 								aria-label="Machine actions"
+								title="Machine actions"
 								onclick={() => (powerMenuOpen = !powerMenuOpen)}
 							>
 								<Icons name="more" size={14} />
@@ -1438,24 +1458,30 @@
 										}}
 									>
 										<div class="mi-lend-inputs">
-											<input
-												type="text"
-												inputmode="numeric"
-												class="mi-input mi-lend-input ws-mono"
-												bind:value={lendLocalPort}
-												disabled={busyLendPort}
-												placeholder="Laptop port (e.g. 5037)"
-												aria-label="Laptop port"
-											/>
-											<input
-												type="text"
-												inputmode="numeric"
-												class="mi-input mi-lend-input ws-mono"
-												bind:value={lendRemotePort}
-												disabled={busyLendPort}
-												placeholder="Machine port (same)"
-												aria-label="Machine port"
-											/>
+											<label class="mi-lend-field">
+												<span class="mi-lend-label">Laptop port</span>
+												<input
+													type="text"
+													inputmode="numeric"
+													class="mi-input mi-lend-input ws-mono"
+													bind:value={lendLocalPort}
+													disabled={busyLendPort}
+													placeholder="e.g. 5037"
+													aria-label="Laptop port"
+												/>
+											</label>
+											<label class="mi-lend-field">
+												<span class="mi-lend-label">Machine port</span>
+												<input
+													type="text"
+													inputmode="numeric"
+													class="mi-input mi-lend-input ws-mono"
+													bind:value={lendRemotePort}
+													disabled={busyLendPort}
+													placeholder="Same as laptop"
+													aria-label="Machine port"
+												/>
+											</label>
 										</div>
 										{#if lendError}
 											<span class="mi-field-err">{lendError}</span>
@@ -1704,14 +1730,31 @@
 													Reconnect
 												</button>
 											{:else if conn.standing}
-												<a
-													class="mi-link"
-													href={resolve('/connectors')}
-													target="_blank"
-													rel="noopener noreferrer"
-												>
-													Manage ↗
-												</a>
+												{#if workspaceHost.kind !== 'desktop' && !workspaceHost.capabilities.externalLinks && workspaceStore.health?.mode !== 'local'}
+													<a
+														class="mi-link"
+														href={resolve('/connectors')}
+														target="_blank"
+														rel="noopener noreferrer"
+													>
+														Manage ↗
+													</a>
+												{:else}
+													<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+													<a
+														class="mi-link"
+														href={hostedDashboardUrl('/connectors')}
+														target="_blank"
+														rel="noopener noreferrer"
+														onclick={(e) => {
+															e.preventDefault();
+															void workspaceHost.openExternal(hostedDashboardUrl('/connectors'));
+														}}
+													>
+														Manage ↗
+													</a>
+													<!-- eslint-enable svelte/no-navigation-without-resolve -->
+												{/if}
 											{:else if conn.status === 'live'}
 												<button
 													type="button"
@@ -1747,14 +1790,31 @@
 												>
 													Done
 												</button>
-												<a
-													class="mi-primary-btn mi-link-btn ws-interactive"
-													href={resolve('/connectors')}
-													target="_blank"
-													rel="noopener noreferrer"
-												>
-													Open Account settings ↗
-												</a>
+												{#if workspaceHost.kind !== 'desktop' && !workspaceHost.capabilities.externalLinks && workspaceStore.health?.mode !== 'local'}
+													<a
+														class="mi-primary-btn mi-link-btn ws-interactive"
+														href={resolve('/connectors')}
+														target="_blank"
+														rel="noopener noreferrer"
+													>
+														Open Account settings ↗
+													</a>
+												{:else}
+													<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+													<a
+														class="mi-primary-btn mi-link-btn ws-interactive"
+														href={hostedDashboardUrl('/connectors')}
+														target="_blank"
+														rel="noopener noreferrer"
+														onclick={(e) => {
+															e.preventDefault();
+															void workspaceHost.openExternal(hostedDashboardUrl('/connectors'));
+														}}
+													>
+														Open Account settings ↗
+													</a>
+													<!-- eslint-enable svelte/no-navigation-without-resolve -->
+												{/if}
 											</div>
 										</div>
 									{/if}
@@ -1796,15 +1856,33 @@
 			/>
 
 			<footer class="mi-access-footer">
-				<a
-					class="mi-footer-link ws-interactive"
-					href={resolve('/connectors')}
-					target="_blank"
-					rel="noopener noreferrer"
-				>
-					<span>Standing grants in Account &amp; Billing</span>
-					<span aria-hidden="true">↗</span>
-				</a>
+				{#if workspaceHost.kind !== 'desktop' && !workspaceHost.capabilities.externalLinks && workspaceStore.health?.mode !== 'local'}
+					<a
+						class="mi-footer-link ws-interactive"
+						href={resolve('/connectors')}
+						target="_blank"
+						rel="noopener noreferrer"
+					>
+						<span>Standing grants in Account &amp; Billing</span>
+						<span aria-hidden="true">↗</span>
+					</a>
+				{:else}
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+					<a
+						class="mi-footer-link ws-interactive"
+						href={hostedDashboardUrl('/connectors')}
+						target="_blank"
+						rel="noopener noreferrer"
+						onclick={(e) => {
+							e.preventDefault();
+							void workspaceHost.openExternal(hostedDashboardUrl('/connectors'));
+						}}
+					>
+						<span>Standing grants in Account &amp; Billing</span>
+						<span aria-hidden="true">↗</span>
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				{/if}
 			</footer>
 		{/snippet}
 
@@ -2838,13 +2916,28 @@
 	.mi-lend-inputs {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-		gap: 6px;
+		gap: 8px;
 		min-width: 0;
+	}
+
+	.mi-lend-field {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		min-width: 0;
+	}
+
+	.mi-lend-label {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-2);
+		font-weight: 500;
 	}
 
 	.mi-lend-input {
 		height: 30px;
 		font-size: var(--ws-text-sm);
+		width: 100%;
+		box-sizing: border-box;
 	}
 
 	.mi-lend-actions {

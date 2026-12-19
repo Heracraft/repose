@@ -136,6 +136,7 @@
 	);
 
 	const strip = new MediaQuery('max-width: 1023.98px');
+	const mobileToaster = new MediaQuery('max-width: 767.98px');
 	let billingLate = $state(false);
 	onMount(() => {
 		const t = setTimeout(() => (billingLate = true), 2500);
@@ -170,9 +171,11 @@
 {#if workspace}
 	<Toaster
 		theme={theme.resolved}
-		position="top-center"
-		offset={56}
-		mobileOffset={{ top: '58px', left: '16px', right: '16px' }}
+		position={mobileToaster.current ? 'top-center' : 'bottom-right'}
+		offset={mobileToaster.current ? { top: '56px' } : { right: '20px', bottom: '20px' }}
+		duration={4500}
+		closeButton={true}
+		mobileOffset={{ top: '56px', left: '16px', right: '16px' }}
 	/>
 {:else}
 	<Toaster

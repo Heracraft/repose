@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { AttachmentRef } from '$lib/workspace/types';
@@ -18,8 +19,22 @@
 		onClose: () => void;
 	} = $props();
 
+	let previouslyFocusedEl: HTMLElement | null =
+		typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+			? document.activeElement
+			: null;
+
+	function closeWithFocusRestore(): void {
+		const target = previouslyFocusedEl;
+		previouslyFocusedEl = null;
+		onClose();
+		requestAnimationFrame(() => {
+			restoreOverlayFocus(target);
+		});
+	}
+
 	$effect(() => {
-		return transientOverlayRegistry.register(() => onClose());
+		return transientOverlayRegistry.register(() => closeWithFocusRestore());
 	});
 
 	let closeBtnEl = $state<HTMLButtonElement | null>(null);
@@ -92,7 +107,7 @@
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			e.stopImmediatePropagation();
-			onClose();
+			closeWithFocusRestore();
 			return;
 		}
 		if (e.key === 'ArrowLeft') {
@@ -150,7 +165,7 @@
 			type="button"
 			class="lb-scrim"
 			aria-label="Close image preview"
-			onclick={onClose}
+			onclick={closeWithFocusRestore}
 		></button>
 
 		<div
@@ -189,7 +204,7 @@
 						class="lb-icon-btn ws-interactive"
 						title="Close (Esc)"
 						aria-label="Close"
-						onclick={onClose}
+						onclick={closeWithFocusRestore}
 					>
 						<Icons name="x" size={15} />
 					</button>

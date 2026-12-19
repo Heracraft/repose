@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -238,29 +239,53 @@ func (s *Server) HandleBrowserWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pw, err := s.startLocalDesktop(r.Context())
-	if err != nil {
-		http.Error(w, "desktop unavailable", http.StatusBadGateway)
-		return
-	}
-
 	vncPort := s.vncPort
 	if vncPort <= 0 {
 		vncPort = defaultVNCPort
 	}
-	guestConn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", vncPort), 5*time.Second)
-	if err != nil {
-		http.Error(w, "vnc backend unreachable", http.StatusBadGateway)
-		return
+	vncAddr := fmt.Sprintf("127.0.0.1:%d", vncPort)
+
+	// Warm fast-path: if Xvnc is already listening and the boot VNC password file
+	// is readable, connect and authenticate directly without spawning sudo +
+	// systemctl via `repose-guest-profile desktop start`.
+	var guestConn net.Conn
+	if s.desktopStartFn == nil {
+		if rawPW, rerr := os.ReadFile("/run/repose/desktop/vnc-password"); rerr == nil {
+			if cachedPW := strings.TrimSpace(string(rawPW)); cachedPW != "" && len(cachedPW) <= 64 {
+				if c, derr := net.DialTimeout("tcp", vncAddr, 200*time.Millisecond); derr == nil {
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+					if aerr := rfbAuthenticate(c, cachedPW); aerr == nil {
+						_ = c.SetDeadline(time.Time{})
+						guestConn = c
+					} else {
+						_ = c.Close()
+					}
+				}
+			}
+		}
+	}
+
+	if guestConn == nil {
+		pw, err := s.startLocalDesktop(r.Context())
+		if err != nil {
+			http.Error(w, "desktop unavailable", http.StatusBadGateway)
+			return
+		}
+		c, err := net.DialTimeout("tcp", vncAddr, 5*time.Second)
+		if err != nil {
+			http.Error(w, "vnc backend unreachable", http.StatusBadGateway)
+			return
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := rfbAuthenticate(c, pw); err != nil {
+			_ = c.Close()
+			http.Error(w, "vnc handshake failed", http.StatusBadGateway)
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+		guestConn = c
 	}
 	defer func() { _ = guestConn.Close() }()
-
-	_ = guestConn.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := rfbAuthenticate(guestConn, pw); err != nil {
-		http.Error(w, "vnc handshake failed", http.StatusBadGateway)
-		return
-	}
-	_ = guestConn.SetDeadline(time.Time{})
 
 	// Accept WebSocket echoing "binary" subprotocol when offered by @novnc/novnc.
 	wsConn, brw, err := acceptWSBinary(w, r)
@@ -288,7 +313,7 @@ func (s *Server) HandleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, 64<<10)
 		for {
 			n, rerr := guestConn.Read(buf)
 			if n > 0 {
@@ -360,14 +385,37 @@ func (s *Server) startLocalDesktop(ctx context.Context) (string, error) {
 	return "", errors.New("desktop start returned no password")
 }
 
+var bridgeStatusCache struct {
+	mu      sync.Mutex
+	active  bool
+	checked time.Time
+}
+
 func checkBrowserBridgeActive(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "repose-guest-profile", "browser", "bridge", "status").Output()
-	if err != nil {
-		return false
+	bridgeStatusCache.mu.Lock()
+	if !bridgeStatusCache.checked.IsZero() && time.Since(bridgeStatusCache.checked) < time.Second {
+		active := bridgeStatusCache.active
+		bridgeStatusCache.mu.Unlock()
+		return active
 	}
-	return strings.TrimSpace(strings.ToLower(string(out))) == "on"
+	bridgeStatusCache.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	// Check the systemd socket directly (1 exec instead of 2 nested bash wrappers).
+	active := false
+	if err := exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "repose-browser-bridge.socket").Run(); err == nil {
+		active = true
+	} else if errors.Is(err, exec.ErrNotFound) {
+		out, ferr := exec.CommandContext(ctx, "repose-guest-profile", "browser", "bridge", "status").Output()
+		active = ferr == nil && strings.TrimSpace(strings.ToLower(string(out))) == "on"
+	}
+
+	bridgeStatusCache.mu.Lock()
+	bridgeStatusCache.active = active
+	bridgeStatusCache.checked = time.Now()
+	bridgeStatusCache.mu.Unlock()
+	return active
 }
 
 // acceptWSBinary accepts a WebSocket upgrade and negotiates the "binary"
@@ -420,19 +468,19 @@ type wsBinaryStream struct {
 
 func newWSBinaryStream(conn net.Conn, br *bufio.Reader) *wsBinaryStream {
 	if br == nil {
-		br = bufio.NewReader(conn)
+		br = bufio.NewReaderSize(conn, 64<<10)
 	}
 	return &wsBinaryStream{conn: conn, br: br}
 }
 
 func (s *wsBinaryStream) Read(p []byte) (int, error) {
 	for len(s.pending) == 0 {
-		op, payload, _, err := wsframe.ReadMessage(s.br, 4<<20, func(f wsframe.Frame) error {
+		op, payload, err := wsframe.ReadMessagePayload(s.br, 4<<20, func(f wsframe.Frame) error {
 			switch f.Op {
 			case wsframe.OpPing:
 				s.writeMu.Lock()
 				defer s.writeMu.Unlock()
-				return writeWSFrame(s.conn, wsframe.OpPong, f.Payload)
+				return wsframe.WriteUnmasked(s.conn, wsframe.OpPong, f.Payload)
 			case wsframe.OpClose:
 				return io.EOF
 			}
@@ -456,7 +504,7 @@ func (s *wsBinaryStream) Write(p []byte) (int, error) {
 	if s.closed {
 		return 0, net.ErrClosed
 	}
-	if err := writeWSFrame(s.conn, wsframe.OpBinary, p); err != nil {
+	if err := wsframe.WriteUnmasked(s.conn, wsframe.OpBinary, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -466,7 +514,7 @@ func (s *wsBinaryStream) Close() error {
 	s.writeMu.Lock()
 	if !s.closed {
 		s.closed = true
-		_ = writeWSFrame(s.conn, wsframe.OpClose, wsCloseBody(1000, ""))
+		_ = wsframe.WriteUnmasked(s.conn, wsframe.OpClose, wsCloseBody(1000, ""))
 	}
 	s.writeMu.Unlock()
 	return s.conn.Close()

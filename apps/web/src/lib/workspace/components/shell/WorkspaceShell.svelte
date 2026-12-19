@@ -12,10 +12,12 @@
 		workspaceAutoOpen,
 		writeSeen
 	} from '$lib/components/project/onboarding';
+	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
+	import DesktopUpdatesDialog from './DesktopUpdatesDialog.svelte';
 	import DiagramLightbox from './DiagramLightbox.svelte';
 	import MarkdownImageLightbox from './MarkdownImageLightbox.svelte';
 	import MobileNav from './MobileNav.svelte';
@@ -33,6 +35,67 @@
 	const tabletQuery = new MediaQuery('max-width: 1023.98px');
 	let isMobile = $derived(mobileQuery.current);
 	let isDrawerRail = $derived(!mobileQuery.current && tabletQuery.current);
+
+	// Auto-collapse the sidebar when crossing below 1024px so an overlay drawer
+	// never buries the header, chat canvas, or expanded inspector on compact desktop.
+	let prevIsDrawerRail: boolean | null = null;
+	$effect(() => {
+		const drawer = isDrawerRail;
+		if (prevIsDrawerRail === null) {
+			prevIsDrawerRail = drawer;
+			if (drawer && workspaceStore.railOpen) {
+				workspaceStore.railOpen = false;
+			}
+			return;
+		}
+		if (!prevIsDrawerRail && drawer && workspaceStore.railOpen) {
+			workspaceStore.railOpen = false;
+		}
+		prevIsDrawerRail = drawer;
+	});
+
+	// Keep desktop inspectorMode and narrow (<768px) mobileTab synchronized in both
+	// directions across the 768px breakpoint so open inspectors stay open and
+	// dismissed inspectors never resurrect after resizing.
+	let prevIsMobile: boolean | null = null;
+	$effect(() => {
+		const mob = isMobile;
+		if (prevIsMobile === null) {
+			prevIsMobile = mob;
+			return;
+		}
+		if (!prevIsMobile && mob) {
+			const mode = workspaceStore.inspectorMode;
+			if (mode === 'machine') {
+				workspaceStore.mobileTab = 'project';
+			} else if (mode === 'preview' || mode === 'browser') {
+				workspaceStore.mobileTab = 'preview';
+			} else if (mode === 'file' && workspaceStore.activeFileTabId) {
+				workspaceStore.selectFileTab(workspaceStore.activeFileTabId);
+			} else if (
+				workspaceStore.mobileTab === 'project' ||
+				workspaceStore.mobileTab === 'preview'
+			) {
+				workspaceStore.mobileTab = 'chat';
+			}
+		} else if (prevIsMobile && !mob) {
+			if (workspaceStore.mobileTab === 'project') {
+				if (workspaceStore.inspectorMode !== 'machine') {
+					workspaceStore.openInspector('machine');
+				}
+			} else if (workspaceStore.mobileTab === 'preview') {
+				if (
+					workspaceStore.inspectorMode !== 'preview' &&
+					workspaceStore.inspectorMode !== 'browser'
+				) {
+					workspaceStore.openInspector('preview');
+				}
+			} else if (!workspaceStore.mobileFileOpen && workspaceStore.inspectorMode !== null) {
+				workspaceStore.inspectorMode = null;
+			}
+		}
+		prevIsMobile = mob;
+	});
 
 	let workspaceAreaEl = $state<HTMLDivElement | null>(null);
 	let draggingRail = $state(false);
@@ -204,6 +267,9 @@
 				onSelect={() => {
 					workspaceStore.railOpen = false;
 				}}
+				onClose={() => {
+					workspaceStore.railOpen = false;
+				}}
 			/>
 		</div>
 	{/if}
@@ -259,7 +325,7 @@
 					{/if}
 				</div>
 
-				{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox'}
+				{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox' && workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
 					<MobileNav />
 				{/if}
 			{:else}
@@ -307,6 +373,7 @@
 
 	<CommandPalette />
 	<NewMachineModal />
+	<DesktopUpdatesDialog />
 	<DiagramLightbox />
 	<MarkdownImageLightbox />
 	<OnboardingOverlay
@@ -363,7 +430,7 @@
 		top: 0;
 		bottom: 0;
 		left: 0;
-		width: var(--ws-rail-w, 264px);
+		width: 280px;
 		max-width: 86vw;
 		z-index: 50;
 		overscroll-behavior: contain;

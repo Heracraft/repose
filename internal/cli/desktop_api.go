@@ -1065,6 +1065,7 @@ type DesktopBridgeSession struct {
 
 	mu     sync.Mutex
 	status DesktopBridgeStatus
+	ctrl   *bridgeLiveControl
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -1089,6 +1090,7 @@ func StartDesktopBridge(ctx context.Context, e *Env, slug string, target SSHTarg
 		slug:     slug,
 		target:   target,
 		onUpdate: onUpdate,
+		ctrl:     &bridgeLiveControl{},
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		status: DesktopBridgeStatus{
@@ -1157,7 +1159,7 @@ func (s *DesktopBridgeSession) serveBridge(ctx context.Context, chrome laptopChr
 	})
 
 	var attached atomic.Bool
-	err := runBridge(ctx, s.target.raw, chrome, policy,
+	cleanExit, err := runBridgeManaged(ctx, s.target.raw, chrome, policy,
 		func(string) {
 			s.setState("waiting_chrome_approval", "", false, chrome.Name(), chrome.Switch)
 		},
@@ -1187,9 +1189,15 @@ func (s *DesktopBridgeSession) serveBridge(ctx context.Context, chrome laptopChr
 				s.onUpdate(snap, nil)
 			}
 		},
+		s.ctrl,
 	)
 
-	bridgeStop(s.target.raw, s.slug, "")
+	// When holdBridge exited cleanly (exit 0 after stdin close), the guest's
+	// EXIT trap already ran `repose-browser-bridge off`; skip the redundant SSH
+	// round-trip so stop completes in milliseconds instead of seconds.
+	if !cleanExit {
+		bridgeStop(s.target.raw, s.slug, "")
+	}
 
 	if ctx.Err() != nil {
 		s.setState("inactive", "", false, chrome.Name(), chrome.Switch)
@@ -1200,6 +1208,53 @@ func (s *DesktopBridgeSession) serveBridge(ctx context.Context, chrome laptopChr
 		return
 	}
 	s.setState("inactive", "", false, chrome.Name(), chrome.Switch)
+}
+
+// UpdateAllow updates the allowlist on an active bridge session in place
+// without restarting the SSH tunnel or forcing Chrome re-approval.
+func (s *DesktopBridgeSession) UpdateAllow(ctx context.Context, vals []string) (DesktopBridgeStatus, error) {
+	allow, err := parseBridgeAllow(vals)
+	if err != nil {
+		return DesktopBridgeStatus{}, err
+	}
+	if err := s.ctrl.updateAllow(ctx, allow, func(string) {
+		s.mu.Lock()
+		browser := s.status.Browser
+		sw := s.status.SwitchMode
+		s.mu.Unlock()
+		s.setState("waiting_chrome_approval", "", false, browser, sw)
+	}); err != nil {
+		return DesktopBridgeStatus{}, err
+	}
+	allowCopy := []string{}
+	if len(allow) > 0 {
+		allowCopy = append([]string(nil), allow...)
+	}
+	s.mu.Lock()
+	s.status.Allow = allowCopy
+	if s.status.State == "waiting_chrome_approval" {
+		s.status.State = "active"
+		s.status.Active = true
+		s.status.Error = ""
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	if s.onUpdate != nil {
+		s.onUpdate(snap, nil)
+	}
+	return snap, nil
+}
+
+// Cancel initiates non-blocking teardown of the bridge session (immediately
+// closing the local listener and hold stdin) without waiting for remote SSH
+// teardown to finish.
+func (s *DesktopBridgeSession) Cancel() {
+	s.cancel()
+}
+
+// Done returns a channel closed once the session's teardown goroutine exits.
+func (s *DesktopBridgeSession) Done() <-chan struct{} {
+	return s.done
 }
 
 func (s *DesktopBridgeSession) setState(state, errMsg string, active bool, browser string, switchMode bool) {

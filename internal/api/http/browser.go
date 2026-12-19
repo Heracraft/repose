@@ -90,7 +90,7 @@ const (
 	// the page does not send and a client that lies about its lengths.
 	viewMessageMax = 1 << 20
 	// viewChunk is how much of the guest's stream goes into one frame.
-	viewChunk = 32 << 10
+	viewChunk = 64 << 10
 	// ViewMintRate caps mints per user per hour, over the general
 	// per-minute buckets `authed` already applies.
 	ViewMintRate = 10
@@ -422,6 +422,13 @@ func (v *viewStream) write(frame []byte) error {
 	return err
 }
 
+// writeUnmasked sends one unmasked frame without allocating a payload copy.
+func (v *viewStream) writeUnmasked(op byte, payload []byte) error {
+	v.wmu.Lock()
+	defer v.wmu.Unlock()
+	return wsframe.WriteUnmasked(v.ws, op, payload)
+}
+
 // end records the first outcome, tells the page why in a close frame, and
 // closes both sides, which is what ends every copy goroutine.
 //
@@ -435,7 +442,7 @@ func (v *viewStream) end(outcome string) {
 		// 1000 is a normal closure; the reason is one of the closed set
 		// of outcome words and never anything a tenant typed.
 		reason := append([]byte{0x03, 0xe8}, outcome...)
-		_ = v.write(wsframe.Encode(wsframe.OpClose, reason, false))
+		_ = v.writeUnmasked(wsframe.OpClose, reason)
 		_ = v.guest.Close()
 		_ = v.ws.Close()
 	})
@@ -456,10 +463,10 @@ func (v *viewStream) run(ctx context.Context) {
 	go func() {
 		defer wg.Done()
 		for {
-			op, payload, _, err := wsframe.ReadMessage(v.br, viewMessageMax, func(f wsframe.Frame) error {
+			op, payload, err := wsframe.ReadMessagePayload(v.br, viewMessageMax, func(f wsframe.Frame) error {
 				switch f.Op {
 				case wsframe.OpPing:
-					return v.write(wsframe.Encode(wsframe.OpPong, f.Payload, false))
+					return v.writeUnmasked(wsframe.OpPong, f.Payload)
 				case wsframe.OpClose:
 					return io.EOF
 				}
@@ -496,7 +503,7 @@ func (v *viewStream) run(ctx context.Context) {
 				v.touch()
 				v.out.Add(int64(n))
 				sinceFlush += int64(n)
-				if werr := v.write(wsframe.Encode(wsframe.OpBinary, buf[:n], false)); werr != nil {
+				if werr := v.writeUnmasked(wsframe.OpBinary, buf[:n]); werr != nil {
 					v.end("closed")
 					return
 				}

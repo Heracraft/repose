@@ -133,6 +133,77 @@ export interface WorkspaceMachineOverviewExtension {
 	stopBridge?: (slug: string) => Promise<void>;
 }
 
+export type HostUpdateChannel = 'stable' | 'nightly';
+
+export type HostUpdatePhase =
+	| 'idle'
+	| 'checking'
+	| 'available'
+	| 'downloading'
+	| 'ready'
+	| 'up-to-date'
+	| 'error';
+
+export type HostInstallMode =
+	| 'portable'
+	| 'pacman'
+	| 'apt'
+	| 'rpm'
+	| 'homebrew'
+	| 'dmg'
+	| 'unknown';
+
+export interface HostInstalledVersion {
+	version: string;
+	/** Starts on the next launch. */
+	current: boolean;
+	/** The build the app falls back to. */
+	previous: boolean;
+}
+
+/** The host app's own version and update state. Every optional field may be absent on an older shell. */
+export interface HostDesktopUpdateStatus {
+	phase: HostUpdatePhase;
+	channel: HostUpdateChannel;
+	currentVersion: string;
+	latestVersion?: string;
+	releaseUrl?: string;
+	installMode: HostInstallMode | (string & {});
+	/** The app downloads and installs the update itself. */
+	selfUpdatable: boolean;
+	/** The exact command for a package-managed install. */
+	upgradeHint?: string;
+	progressPct?: number;
+	error?: string;
+	errorCode?: 'network' | 'verification' | 'failed';
+	checkedAt?: number;
+	publishedAt?: string;
+	assetSize?: number;
+	previousVersion?: string;
+	installedVersions?: HostInstalledVersion[];
+	/** The version automatic updates leave alone. */
+	skippedVersion?: string;
+	skippedReason?: 'crash' | 'manual';
+	daemonVersion?: string;
+}
+
+export interface WorkspaceDesktopUpdatesExtension {
+	/** `null` until the host has reported once. */
+	readonly status: HostDesktopUpdateStatus | null;
+	readonly dialogOpen: boolean;
+	openDialog(): void;
+	closeDialog(): void;
+	check(): Promise<void>;
+	/** Restarts the app into the downloaded update. */
+	apply(): Promise<void>;
+	setChannel(channel: HostUpdateChannel): Promise<void>;
+	/** Restarts the app on another installed version. */
+	switchVersion(version: string): Promise<void>;
+	/** Resolves `true` once the diagnostics are on the clipboard. */
+	copyDiagnostics(): Promise<boolean>;
+	openReleaseNotes(): void;
+}
+
 export interface WorkspaceHostAuthAdapter {
 	initAuth(): Promise<boolean>;
 	signedInEmail(): Promise<string | undefined>;
@@ -274,9 +345,39 @@ export interface WorkspaceHost {
 
 	getPopoutTarget(): WorkspacePopoutTarget | null;
 
+	/** The host app's own updates and versions. Absent or `null` on hosts that are not an installed app. */
+	getDesktopUpdates?(): WorkspaceDesktopUpdatesExtension | null;
+
 	subscribe?(listener: () => void): () => void;
 
 	bindLifecycle?(ctx: WorkspaceHostLifecycleContext): () => void;
+}
+
+export const DEFAULT_HOSTED_WEB_ORIGIN = 'https://repose.run';
+
+/**
+ * Resolves a hosted dashboard path (e.g. `/projects`, `/connectors`) to an absolute
+ * web URL so desktop and standalone local hosts can open it in the system browser
+ * without navigating the SPA to a nonexistent local route.
+ */
+export function hostedDashboardUrl(path: string, apiUrl?: string): string {
+	const cleanPath = path.startsWith('/') ? path : `/${path}`;
+	let origin = DEFAULT_HOSTED_WEB_ORIGIN;
+	if (apiUrl) {
+		try {
+			const parsed = new URL(apiUrl);
+			if (
+				(parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+				parsed.hostname.startsWith('api.') &&
+				parsed.hostname.length > 4
+			) {
+				origin = `${parsed.protocol}//${parsed.hostname.slice(4)}${parsed.port ? `:${parsed.port}` : ''}`;
+			}
+		} catch {
+			// Fall back to default hosted web origin.
+		}
+	}
+	return `${origin}${cleanPath}`;
 }
 
 /**
@@ -431,6 +532,10 @@ export const webHost: WorkspaceHost = {
 
 	getPopoutTarget() {
 		return null;
+	},
+
+	getDesktopUpdates() {
+		return null;
 	}
 };
 
@@ -525,6 +630,9 @@ export const workspaceHost: WorkspaceHost = {
 	},
 	getPopoutTarget() {
 		return activeHost.getPopoutTarget();
+	},
+	getDesktopUpdates() {
+		return activeHost.getDesktopUpdates?.() ?? null;
 	},
 	subscribe(listener) {
 		return subscribeWorkspaceHost(listener);

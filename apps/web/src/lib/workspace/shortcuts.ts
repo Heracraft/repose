@@ -1,5 +1,69 @@
 import { workspaceStore } from './store.svelte';
 
+/**
+ * Returns true when running on macOS/iOS so keyboard hints use Apple glyphs
+ * (⌘, ⌥, ⇧, ↵) on Apple platforms and standard labels (Ctrl, Alt, Shift, Enter)
+ * on Linux and Windows.
+ */
+export function isApplePlatform(): boolean {
+	if (typeof navigator === 'undefined') return false;
+	const uaDataPlatform = (navigator as Navigator & { userAgentData?: { platform?: string } })
+		.userAgentData?.platform;
+	const platform = (uaDataPlatform || navigator.platform || navigator.userAgent || '').toLowerCase();
+	return /mac|iphone|ipad|ipod/.test(platform);
+}
+
+/**
+ * Formats a canonical Apple-style shortcut string (e.g. "⌘⇧B", "⌥⇧N", "⌘↵", "⌘\\")
+ * for the active OS platform.
+ */
+export function formatShortcut(combo: string, apple = isApplePlatform()): string {
+	if (apple) return combo;
+	const parts: string[] = [];
+	let rest = combo;
+	if (rest.includes('⌘')) {
+		parts.push('Ctrl');
+		rest = rest.replaceAll('⌘', '');
+	}
+	if (rest.includes('⌥')) {
+		parts.push('Alt');
+		rest = rest.replaceAll('⌥', '');
+	}
+	if (rest.includes('⇧')) {
+		parts.push('Shift');
+		rest = rest.replaceAll('⇧', '');
+	}
+	if (rest === '↵') {
+		parts.push('Enter');
+	} else if (rest) {
+		parts.push(rest);
+	}
+	return parts.join('+');
+}
+
+/**
+ * Restores keyboard focus after dismissing an overlay. Falls back to the
+ * thread composer when the saved trigger element is missing or unfocusable,
+ * so focus never drops to body.hk.
+ */
+export function restoreOverlayFocus(previous: HTMLElement | null | undefined): void {
+	if (typeof document === 'undefined') return;
+	const tryFocus = (el: HTMLElement | null | undefined): boolean => {
+		if (!el || !el.isConnected) return false;
+		if (el === document.body || el === document.documentElement) return false;
+		if ('disabled' in el && (el as HTMLButtonElement).disabled) return false;
+		const prevTabIndex = el.tabIndex;
+		if (prevTabIndex < 0 && !el.hasAttribute('tabindex')) return false;
+		el.focus({ preventScroll: true });
+		return document.activeElement === el;
+	};
+	if (tryFocus(previous)) return;
+	const composer = document.querySelector<HTMLElement>('.composer-input');
+	if (composer && !composer.hasAttribute('disabled')) {
+		composer.focus({ preventScroll: true });
+	}
+}
+
 function isTerminalTarget(target: EventTarget | null): boolean {
 	if (!(target instanceof HTMLElement)) return false;
 	return Boolean(target.closest('.xterm, .ws-xterm-host'));

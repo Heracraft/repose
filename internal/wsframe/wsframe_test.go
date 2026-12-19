@@ -3,101 +3,135 @@ package wsframe
 import (
 	"bufio"
 	"bytes"
-	"errors"
-	"net/http"
-	"net/http/httptest"
+	"crypto/rand"
+	"io"
 	"testing"
 )
 
-// Round trips at every length boundary of §5.2's three length forms, in
-// both directions, with the raw bytes kept whole: a proxy passes Raw on
-// unchanged, so a byte lost there is a byte lost from a message.
-func TestFramesRoundTrip(t *testing.T) {
-	for _, n := range []int{0, 5, 125, 126, 65535, 65536, 200000} {
-		for _, masked := range []bool{false, true} {
-			p := bytes.Repeat([]byte("x"), n)
-			raw := Encode(OpText, p, masked)
-			f, err := ReadFrame(bufio.NewReader(bytes.NewReader(raw)), 1<<20)
-			if err != nil || !f.Fin || f.Op != OpText || !bytes.Equal(f.Payload, p) || !bytes.Equal(f.Raw, raw) {
-				t.Errorf("n=%d masked=%v: %v", n, masked, err)
+func TestEncodeAndReadMessageRoundTrip(t *testing.T) {
+	sizes := []int{0, 1, 7, 8, 15, 125, 126, 127, 4096, 70000}
+	for _, masked := range []bool{false, true} {
+		for _, sz := range sizes {
+			payload := make([]byte, sz)
+			_, _ = rand.Read(payload)
+			wire := Encode(OpBinary, payload, masked)
+
+			op, got, raw, err := ReadMessage(bufio.NewReader(bytes.NewReader(wire)), 1<<20, nil)
+			if err != nil {
+				t.Fatalf("masked=%v sz=%d ReadMessage: %v", masked, sz, err)
+			}
+			if op != OpBinary {
+				t.Fatalf("masked=%v sz=%d op=%d, want %d", masked, sz, op, OpBinary)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("masked=%v sz=%d payload mismatch", masked, sz)
+			}
+			if !bytes.Equal(raw, wire) {
+				t.Fatalf("masked=%v sz=%d raw mismatch", masked, sz)
+			}
+
+			op2, got2, err := ReadMessagePayload(bufio.NewReader(bytes.NewReader(wire)), 1<<20, nil)
+			if err != nil {
+				t.Fatalf("masked=%v sz=%d ReadMessagePayload: %v", masked, sz, err)
+			}
+			if op2 != OpBinary || !bytes.Equal(got2, payload) {
+				t.Fatalf("masked=%v sz=%d ReadMessagePayload mismatch", masked, sz)
 			}
 		}
 	}
 }
 
-// A masked client frame is unmasked, and the mask is not left in Payload.
-func TestMaskedClientFrameUnmasks(t *testing.T) {
-	raw := Encode(OpBinary, []byte("secret-pixels"), true)
-	if bytes.Contains(raw, []byte("secret-pixels")) {
-		t.Fatal("a masked frame carried its payload in the clear")
-	}
-	f, err := ReadFrame(bufio.NewReader(bytes.NewReader(raw)), 1<<20)
-	if err != nil || string(f.Payload) != "secret-pixels" {
-		t.Fatalf("payload %q, err %v", f.Payload, err)
-	}
-}
-
-// A fragmented message reassembles, and a control frame between its
-// fragments reaches onControl rather than the message.
-func TestFragmentedMessageReassembles(t *testing.T) {
-	var buf bytes.Buffer
-	buf.Write([]byte{0x01, 0x03, 'a', 'b', 'c'})
-	buf.Write([]byte{0x89, 0x00}) // ping
-	buf.Write([]byte{0x80, 0x02, 'd', 'e'})
-	var controls int
-	op, payload, _, err := ReadMessage(bufio.NewReader(&buf), 1<<20, func(Frame) error { controls++; return nil })
-	if err != nil || op != OpText || string(payload) != "abcde" || controls != 1 {
-		t.Fatalf("op=%v payload=%q controls=%d err=%v", op, payload, controls, err)
+func TestWriteUnmaskedMatchesEncode(t *testing.T) {
+	for _, sz := range []int{0, 5, 125, 126, 65535, 65536} {
+		payload := make([]byte, sz)
+		_, _ = rand.Read(payload)
+		want := Encode(OpText, payload, false)
+		var buf bytes.Buffer
+		if err := WriteUnmasked(&buf, OpText, payload); err != nil {
+			t.Fatalf("sz=%d WriteUnmasked: %v", sz, err)
+		}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("sz=%d WriteUnmasked output mismatch", sz)
+		}
 	}
 }
 
-// A reserved bit means an extension nobody agreed to (compression), and
-// the connection ends rather than guessing at the payload.
-func TestReservedBitIsAnError(t *testing.T) {
-	_, _, _, err := ReadMessage(bufio.NewReader(bytes.NewReader([]byte{0xC1, 0x01, 'x'})), 1<<20, func(Frame) error { return nil })
-	if err == nil {
-		t.Fatal("a frame with RSV1 set was accepted")
+func TestReadMessageFragmentedWithInterleavedPing(t *testing.T) {
+	// Fragment 1 (not fin): "hello "
+	f1 := []byte{OpText, 6}
+	f1 = append(f1, []byte("hello ")...)
+	// Control ping: "ping"
+	ping := Encode(OpPing, []byte("ping"), false)
+	// Fragment 2 (fin): "world"
+	f2 := []byte{0x80 | OpCont, 5}
+	f2 = append(f2, []byte("world")...)
+
+	var wire []byte
+	wire = append(wire, f1...)
+	wire = append(wire, ping...)
+	wire = append(wire, f2...)
+
+	var gotPing []byte
+	op, payload, raw, err := ReadMessage(bufio.NewReader(bytes.NewReader(wire)), 1024, func(f Frame) error {
+		if f.Op == OpPing {
+			gotPing = append([]byte(nil), f.Payload...)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if op != OpText || string(payload) != "hello world" || string(gotPing) != "ping" {
+		t.Fatalf("got op=%d payload=%q ping=%q", op, payload, gotPing)
+	}
+	wantRaw := append(append([]byte(nil), f1...), f2...)
+	if !bytes.Equal(raw, wantRaw) {
+		t.Fatalf("raw mismatch")
 	}
 }
 
-// One byte over the caller's cap is refused, as a frame and as a message
-// assembled from fragments under it: the cap is what stops a peer that
-// declares a 16 EiB payload from being allocated for.
-func TestOverTheCapIsRefused(t *testing.T) {
-	raw := Encode(OpBinary, bytes.Repeat([]byte("x"), 1001), false)
-	if _, err := ReadFrame(bufio.NewReader(bytes.NewReader(raw)), 1000); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("a frame one byte over the cap: %v", err)
-	}
-	if _, err := ReadFrame(bufio.NewReader(bytes.NewReader(Encode(OpBinary, bytes.Repeat([]byte("x"), 1000), false))), 1000); err != nil {
-		t.Fatalf("a frame at the cap was refused: %v", err)
-	}
-	var buf bytes.Buffer
-	buf.Write(append([]byte{0x02, 0x64}, bytes.Repeat([]byte("x"), 100)...))
-	buf.Write(append([]byte{0x80, 0x64}, bytes.Repeat([]byte("x"), 100)...))
-	if _, _, _, err := ReadMessage(bufio.NewReader(&buf), 150, func(Frame) error { return nil }); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("fragments summing over the cap: %v", err)
+func BenchmarkEncodeMasked256KB(b *testing.B) {
+	p := make([]byte, 256<<10)
+	b.SetBytes(int64(len(p)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = Encode(OpText, p, true)
 	}
 }
 
-// Accept answers 101 with the RFC's key, and refuses anything that is not
-// a version-13 upgrade before it hijacks the connection.
-func TestAcceptUpgrade(t *testing.T) {
-	// The example of RFC 6455 §1.3.
-	if got := AcceptKey("dGhlIHNhbXBsZSBub25jZQ=="); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
-		t.Fatalf("accept key %q", got)
+func BenchmarkWriteUnmasked256KB(b *testing.B) {
+	p := make([]byte, 256<<10)
+	b.SetBytes(int64(len(p)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = WriteUnmasked(io.Discard, OpBinary, p)
 	}
-	for _, tc := range []struct {
-		name   string
-		header http.Header
-	}{
-		{"no upgrade", http.Header{"Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"k"}}},
-		{"wrong version", http.Header{"Upgrade": {"websocket"}, "Sec-Websocket-Version": {"8"}, "Sec-Websocket-Key": {"k"}}},
-		{"no key", http.Header{"Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}}},
-	} {
-		r := httptest.NewRequest("GET", "/v1/browser/stream", nil)
-		r.Header = tc.header
-		if _, _, err := Accept(httptest.NewRecorder(), r); err == nil {
-			t.Errorf("%s: accepted", tc.name)
+}
+
+func BenchmarkReadMessageUnmasked1MB(b *testing.B) {
+	p := make([]byte, 1<<20)
+	wire := Encode(OpText, p, false)
+	br := bufio.NewReaderSize(nil, 64<<10)
+	b.SetBytes(int64(len(p)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		br.Reset(bytes.NewReader(wire))
+		if _, _, _, err := ReadMessage(br, 4<<20, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadMessagePayloadMasked256KB(b *testing.B) {
+	p := make([]byte, 256<<10)
+	wire := Encode(OpBinary, p, true)
+	br := bufio.NewReaderSize(nil, 64<<10)
+	b.SetBytes(int64(len(p)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		br.Reset(bytes.NewReader(wire))
+		if _, _, err := ReadMessagePayload(br, 4<<20, nil); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

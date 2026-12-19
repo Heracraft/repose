@@ -937,6 +937,13 @@ func (d *demoBackend) BridgeStart(_ context.Context, id string, req BridgeStartR
 	slug := m.Slug
 	b := d.bridges[slug]
 	if b.Active {
+		if req.UpdateAllow {
+			b.Allow = allow
+			status := cloneBridgeStatus(b)
+			d.mu.Unlock()
+			d.hub.Publish("bridge_updated", slug, BridgeEvent{Status: status})
+			return status, nil
+		}
 		d.mu.Unlock()
 		return BridgeStatus{}, newHTTPError(http.StatusConflict, "bridge_held", fmt.Sprintf("Bridge to %s is already open.", slug), nil)
 	}

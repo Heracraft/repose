@@ -47,7 +47,15 @@ interface UpdateStatusWire {
 	upgradeHint?: string;
 	progressPct?: number;
 	error?: string;
+	errorCode?: 'network' | 'verification' | 'failed';
 	checkedAt?: number;
+	publishedAt?: string;
+	assetSize?: number;
+	previousVersion?: string;
+	installedVersions?: Array<{ version: string; current: boolean; previous: boolean }>;
+	skippedVersion?: string;
+	skippedReason?: 'crash' | 'manual';
+	daemonVersion?: string;
 }
 
 const rawInfo = ipcRenderer.sendSync('desktop:get-info') as DesktopInfoWire;
@@ -340,6 +348,14 @@ const bridge = {
 
 	setUpdateChannel(channel: 'stable' | 'nightly'): Promise<UpdateStatusWire> {
 		return ipcRenderer.invoke('desktop:update-channel', channel);
+	},
+
+	switchUpdateVersion(version: string): Promise<{ ok: boolean; error?: string }> {
+		return ipcRenderer.invoke('desktop:update-switch-version', version);
+	},
+
+	copyDiagnostics(): Promise<{ ok: boolean }> {
+		return ipcRenderer.invoke('desktop:copy-diagnostics');
 	},
 
 	onUpdateStatus(cb: (status: UpdateStatusWire) => void): () => void {

@@ -523,3 +523,53 @@ func TestExecInlineShellCommand(t *testing.T) {
 		t.Fatalf("expected stderr captured, got %q", outErr)
 	}
 }
+
+func TestRepoDesktopUXDogfoodSkillDiscoveredByAllSixHarnesses(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the canonical .agents skill file exists, and when .claude is present
+	// (private checkout; public-export omits .claude) verify the relative symlink resolves.
+	canonical := filepath.Join(repoRoot, ".agents", "skills", "desktop-ux-dogfood", "SKILL.md")
+	if info, err := os.Stat(canonical); err != nil || info.Size() == 0 {
+		t.Fatalf("expected non-empty skill file at %s: err=%v", canonical, err)
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot, ".claude")); err == nil {
+		claudeLink := filepath.Join(repoRoot, ".claude", "skills", "desktop-ux-dogfood")
+		target, err := os.Readlink(claudeLink)
+		if err != nil {
+			t.Fatalf("expected symlink at %s: %v", claudeLink, err)
+		}
+		if target != filepath.Join("..", "..", ".agents", "skills", "desktop-ux-dogfood") {
+			t.Fatalf("unexpected symlink target at %s: got %q", claudeLink, target)
+		}
+		if info, err := os.Stat(filepath.Join(claudeLink, "SKILL.md")); err != nil || info.Size() == 0 {
+			t.Fatalf("expected symlinked SKILL.md under %s: err=%v", claudeLink, err)
+		}
+	}
+
+	agents := []AgentKind{AgentClaude, AgentCodex, AgentAgy, AgentGemini, AgentOpenCode, AgentPi}
+	if len(agents) != 6 {
+		t.Fatalf("expected 6 agents, got %d", len(agents))
+	}
+	homeDir := t.TempDir()
+	cache := newSlashCommandsCache()
+
+	for _, agent := range agents {
+		opts := optionNames(cache.DiscoverForAgent(agent, repoRoot, homeDir, nil))
+		got, ok := opts["desktop-ux-dogfood"]
+		if !ok {
+			t.Errorf("agent %q did not discover repo skill desktop-ux-dogfood (got %d commands)", agent, len(opts))
+			continue
+		}
+		if got.Category != "skill" || got.Source != "repo" || strings.TrimSpace(got.Description) == "" {
+			t.Errorf("agent %q returned unexpected desktop-ux-dogfood metadata: %+v", agent, got)
+		}
+		_, refs := resolvePromptSkillDispatch(agent, repoRoot, homeDir, "/desktop-ux-dogfood", false)
+		if len(refs) != 1 || refs[0].Name != "desktop-ux-dogfood" {
+			t.Errorf("agent %q failed to dispatch /desktop-ux-dogfood: refs=%+v", agent, refs)
+		}
+	}
+}

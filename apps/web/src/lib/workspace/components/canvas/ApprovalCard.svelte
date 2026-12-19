@@ -8,6 +8,7 @@
 		formatApprovalScopeInline,
 		parseApprovalScopes
 	} from '$lib/workspace/approvalFormat';
+	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { ApprovalDecision, PendingApproval } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -650,7 +651,7 @@
 					>
 						<span>{busy === 'deny' ? 'Denying…' : 'Deny'}</span>
 						{#if showShortcuts}
-							<kbd class="ws-kbd">⌥N</kbd>
+							<kbd class="ws-kbd">{formatShortcut('⌥N')}</kbd>
 						{/if}
 					</button>
 					{#if approval.kind === 'tool_exec'}
@@ -663,7 +664,7 @@
 						>
 							<span>{busy === 'allow_once' ? 'Allowing…' : 'Allow once'}</span>
 							{#if showShortcuts}
-								<kbd class="ws-kbd kbd-invert">⌥Y</kbd>
+								<kbd class="ws-kbd kbd-invert">{formatShortcut('⌥Y')}</kbd>
 							{/if}
 						</button>
 						<button
@@ -694,7 +695,7 @@
 								{/if}
 							</span>
 							{#if showShortcuts}
-								<kbd class="ws-kbd kbd-invert">⌥Y</kbd>
+								<kbd class="ws-kbd kbd-invert">{formatShortcut('⌥Y')}</kbd>
 							{/if}
 						</button>
 					{/if}

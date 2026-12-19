@@ -79,7 +79,7 @@ Open **Preview** on a running machine for ports `1024`–`65535` (excluding `535
 Peer exchanges appear inline in the thread timeline as quiet disclosures, collapsed by default:
 
 - **Incoming messages:** peer turns and mid-turn `agent_wait` replies show sender and branch or reply context. Click the disclosure row to read the message, or click the peer name to open its thread.
-- **Outgoing sends and broadcasts:** `agent_send` calls show the recipient or `@all` count with live delivery status (`Queued`, `Delivered`, `Woke`, `Replied`, `Failed`). Expand a broadcast to see per-recipient status.
+- **Outgoing sends, spawns and broadcasts:** `agent_send` calls show the recipient or `@all` count with live delivery status (`Queued`, `Delivered`, `Woke`, `Replied`, `Failed`). `agent_spawn` calls show the spawned thread title and branch with a direct link to open it. Expand a broadcast to see per-recipient status.
 - **Subagents:** turns that run nested subagents show a **Subagents** strip with role, status, steps and duration. When a thread waits on background subagents, sending a message delivers into the live session without stopping them; steering mid-turn while background subagents run keeps them alive, and **Stop** cancels the turn and its subagents.
 
 ## Older machines

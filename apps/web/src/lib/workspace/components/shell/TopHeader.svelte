@@ -5,9 +5,13 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import { preloadNoVNC } from '$lib/workspace/api';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
@@ -23,7 +27,9 @@
 	let pendingDeleteThread = $state<{ machine: string; id: string; title: string } | null>(null);
 	let busyDeleteThread = $state(false);
 	let switcherEl = $state<HTMLDivElement | null>(null);
+	let switcherBtnEl = $state<HTMLButtonElement | null>(null);
 	let menuEl = $state<HTMLDivElement | null>(null);
+	let menuBtnEl = $state<HTMLButtonElement | null>(null);
 	let headerWidth = $state(0);
 
 	let machine = $derived(workspaceStore.activeMachine);
@@ -63,9 +69,7 @@
 		menuOpen = false;
 		workspaceStore.projectSwitcherOpen = false;
 		if (view === 'inbox' || view === 'chat') {
-			if (workspaceStore.inspectorMode === 'diff') {
-				workspaceStore.inspectorMode = null;
-			}
+			workspaceStore.inspectorMode = null;
 			workspaceStore.mobileTab = view;
 		} else {
 			workspaceStore.mobileTab = view;
@@ -98,9 +102,11 @@
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0
 	);
 	let portsCount = $derived(
-		workspaceStore.ports.filter(
-			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-		).length
+		isFrozen || isPaused || isStopped
+			? 0
+			: workspaceStore.ports.filter(
+					(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+				).length
 	);
 	let pendingMachineCount = $derived(
 		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
@@ -179,27 +185,42 @@
 		}
 	}
 
-	function handleWindowKey(e: KeyboardEvent): void {
-		if (e.key !== 'Escape') return;
-		if (renaming) {
-			e.preventDefault();
-			renaming = false;
-			return;
-		}
-		if (menuOpen) {
-			e.preventDefault();
-			closeMenu();
-			return;
-		}
-		if (switcherOpen) {
-			e.preventDefault();
-			switcherOpen = false;
-		}
-		if (workspaceStore.projectSwitcherOpen) {
-			e.preventDefault();
-			workspaceStore.projectSwitcherOpen = false;
-		}
-	}
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		if (!renaming && !menuOpen && !switcherOpen && !workspaceStore.projectSwitcherOpen) return;
+		const onCaptureEscape = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return;
+			if (renaming) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				renaming = false;
+				return;
+			}
+			if (menuOpen) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				closeMenu();
+				menuBtnEl?.focus({ preventScroll: true });
+				return;
+			}
+			if (switcherOpen) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				switcherOpen = false;
+				switcherBtnEl?.focus({ preventScroll: true });
+				return;
+			}
+			if (workspaceStore.projectSwitcherOpen) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				workspaceStore.projectSwitcherOpen = false;
+			}
+		};
+		window.addEventListener('keydown', onCaptureEscape, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureEscape, true);
+		};
+	});
 
 	function startRename(): void {
 		if (!thread) return;
@@ -219,7 +240,7 @@
 		try {
 			await workspaceStore.renameThread(trimmed, thread.machine, thread.id);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Rename failed');
+			toast.error(formatWorkspaceError(err, 'Rename failed'));
 		}
 	}
 
@@ -231,7 +252,7 @@
 		try {
 			await workspaceStore.regenerateThreadTitle(targetMachine, targetId);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Could not regenerate title');
+			toast.error(formatWorkspaceError(err, 'Could not regenerate title'));
 		}
 	}
 
@@ -272,7 +293,7 @@
 		try {
 			await workspaceStore.deleteThread(target.machine, target.id);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Delete failed');
+			toast.error(formatWorkspaceError(err, 'Delete failed'));
 		} finally {
 			busyDeleteThread = false;
 			pendingDeleteThread = null;
@@ -293,11 +314,21 @@
 
 	function setMobilePreviewMode(mode: 'preview' | 'browser'): void {
 		if (mode === 'browser') {
+			void preloadNoVNC().catch(() => {});
 			workspaceStore.openBrowser();
 		} else {
 			workspaceStore.openInspector('preview');
 		}
 	}
+
+	// On mobile, preload the @novnc/novnc chunk as soon as the user opens the
+	// Preview surface (where the App | Browser switcher lives) so tapping Browser
+	// skips the cold JS fetch on cellular connections with zero API/mint cost.
+	$effect(() => {
+		if (mobileView === 'preview') {
+			void preloadNoVNC().catch(() => {});
+		}
+	});
 
 	let isSecondaryMachineTab = $derived(
 		mobileView === 'project' &&
@@ -376,7 +407,7 @@
 	}
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
+<svelte:window onclick={handleWindowClick} />
 
 {#if compact}
 	{#if mobileView === 'inbox'}
@@ -526,12 +557,28 @@
 						class="mob-icon-btn ws-interactive"
 						aria-label={portsCount > 0 ? `Open preview (${portsCount})` : 'Open preview'}
 						title="Preview"
-						onclick={() => setMobileView('preview')}
+						onclick={() => {
+							workspaceStore.openInspector('preview');
+							setMobileView('preview');
+						}}
 					>
 						<Icons name="globe" size={16} />
 						{#if portsCount > 0}
 							<span class="mob-icon-dot mob-icon-dot--ok" aria-hidden="true"></span>
 						{/if}
+					</button>
+
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
+						aria-label="Open browser"
+						title="Browser"
+						onclick={() => {
+							workspaceStore.openBrowser();
+							setMobileView('preview');
+						}}
+					>
+						<Icons name="compass" size={16} />
 					</button>
 				{/if}
 
@@ -543,7 +590,10 @@
 							? `Open machine (${pendingMachineCount} pending)`
 							: 'Open machine'}
 						title="Machine"
-						onclick={() => setMobileView('project')}
+						onclick={() => {
+							workspaceStore.openInspector('machine');
+							setMobileView('project');
+						}}
 					>
 						<Icons name="cpu" size={16} />
 						{#if pendingMachineCount > 0}
@@ -707,15 +757,35 @@
 					/>
 					<span>Theme: {themeLabel}</span>
 				</button>
-				<a
-					href={resolve('/projects')}
-					role="menuitem"
-					class="mob-sheet-item ws-interactive"
-					onclick={closeMenu}
-				>
-					<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={16} />
-					<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
-				</a>
+				{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+					<a
+						href={resolve('/projects')}
+						role="menuitem"
+						class="mob-sheet-item ws-interactive"
+						onclick={closeMenu}
+					>
+						<Icons name="grid" size={16} />
+						<span>Projects</span>
+					</a>
+				{:else}
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+					<a
+						href={hostedDashboardUrl('/projects')}
+						target="_blank"
+						rel="noopener noreferrer"
+						role="menuitem"
+						class="mob-sheet-item ws-interactive"
+						onclick={(e) => {
+							e.preventDefault();
+							closeMenu();
+							void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+						}}
+					>
+						<Icons name="external" size={16} />
+						<span>Account &amp; Billing</span>
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				{/if}
 			{/if}
 		</div>
 	{/if}
@@ -729,7 +799,9 @@
 			<button
 				type="button"
 				class="icon-btn ws-interactive"
-				title={workspaceStore.railOpen ? 'Hide sidebar (⌘\\)' : 'Show sidebar (⌘\\)'}
+				title={workspaceStore.railOpen
+					? `Hide sidebar (${formatShortcut('⌘\\')})`
+					: `Show sidebar (${formatShortcut('⌘\\')})`}
 				aria-label={workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar'}
 				aria-pressed={workspaceStore.railOpen}
 				onclick={() => {
@@ -742,6 +814,7 @@
 			{#if machine}
 				<div class="switcher-anchor" bind:this={switcherEl}>
 					<button
+						bind:this={switcherBtnEl}
 						type="button"
 						class="machine-pill ws-interactive"
 						class:is-frozen={isFrozen}
@@ -812,7 +885,7 @@
 				<button
 					type="button"
 					class="needs-pill ws-interactive"
-					title="Jump to next item needing approval (⌥↓)"
+					title={`Jump to next item needing approval (${formatShortcut('⌥↓')})`}
 					aria-label={`${workspaceStore.needsYouCount} items need you`}
 					onclick={() => void workspaceStore.selectNextPendingApproval()}
 				>
@@ -831,7 +904,7 @@
 					class:is-compact={previewCompact}
 					aria-pressed={workspaceStore.inspectorMode === 'preview'}
 					aria-label={portsCount > 0 ? `Preview (${portsCount})` : 'Preview'}
-					title="App preview (⌘⇧B)"
+					title={`App preview (${formatShortcut('⌘⇧B')})`}
 					onclick={() => workspaceStore.toggleInspector('preview')}
 				>
 					<Icons name="globe" size={13} />
@@ -851,6 +924,8 @@
 					aria-pressed={workspaceStore.inspectorMode === 'browser'}
 					aria-label="Browser"
 					title="Machine browser"
+					onpointerenter={() => void preloadNoVNC().catch(() => {})}
+					onpointerdown={() => void preloadNoVNC().catch(() => {})}
 					onclick={toggleBrowserSurface}
 				>
 					<Icons name="compass" size={13} />
@@ -866,7 +941,7 @@
 					class:is-compact={machineCompact}
 					aria-pressed={workspaceStore.inspectorMode === 'machine'}
 					aria-label="Machine"
-					title="Machine controls and access (⌘⇧I)"
+					title={`Machine controls and access (${formatShortcut('⌘⇧I')})`}
 					onclick={() => workspaceStore.toggleInspector('machine')}
 				>
 					<Icons name="cpu" size={13} />
@@ -881,23 +956,25 @@
 				</button>
 			</div>
 
-			<div class="overflow-wrap" bind:this={menuEl}>
-				<button
-					type="button"
-					class="icon-btn ws-interactive"
-					aria-label="Thread actions"
-					aria-haspopup="menu"
-					aria-expanded={menuOpen}
-					onclick={() => {
-						switcherOpen = false;
-						menuOpen = !menuOpen;
-					}}
-				>
-					<Icons name="more" size={15} />
-				</button>
-				{#if menuOpen}
-					<div class="overflow-menu" role="menu">
-						{#if thread && !isDraft}
+			{#if thread && !isDraft}
+				<div class="overflow-wrap" bind:this={menuEl}>
+					<button
+						bind:this={menuBtnEl}
+						type="button"
+						class="icon-btn ws-interactive"
+						aria-label="Thread actions"
+						title="Thread actions"
+						aria-haspopup="menu"
+						aria-expanded={menuOpen}
+						onclick={() => {
+							switcherOpen = false;
+							menuOpen = !menuOpen;
+						}}
+					>
+						<Icons name="more" size={15} />
+					</button>
+					{#if menuOpen}
+						<div class="overflow-menu" role="menu">
 							<button
 								type="button"
 								role="menuitem"
@@ -965,15 +1042,10 @@
 								<Icons name="trash" size={13} />
 								<span>Delete</span>
 							</button>
-							<div class="menu-divider"></div>
-						{/if}
-						<a href={resolve('/projects')} role="menuitem" class="menu-item ws-interactive">
-							<Icons name={workspaceMode.isHosted ? 'grid' : 'external'} size={13} />
-							<span>{workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}</span>
-						</a>
-					</div>
-				{/if}
-			</div>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 	</header>
 {/if}
@@ -1047,7 +1119,7 @@
 		gap: 6px;
 		min-width: 112px;
 		flex: 1 1 auto;
-		overflow: hidden;
+		overflow: visible;
 	}
 
 	.top-right {
@@ -1320,12 +1392,6 @@
 	}
 	.menu-item--danger {
 		color: var(--hk-err);
-	}
-
-	.menu-divider {
-		height: 1px;
-		margin: 4px 0;
-		background: var(--ws-border-soft);
 	}
 
 	.mob-sheet-item--danger {

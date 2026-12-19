@@ -207,9 +207,10 @@ func (s *Server) handle(m msg) {
 	}
 }
 
-// Tools are the three tools' definitions.
+// Tools are the four relay tools' definitions.
 func Tools() []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 	return []map[string]any{
 		{
 			"name":        "agents_list",
@@ -235,7 +236,26 @@ func Tools() []map[string]any {
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
 				"from":      str("optional; filter by peer id, short id, name, thread_id, pane, dir, or branch"),
 				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait when blocking; capped for this client"},
-				"block":     map[string]any{"type": "boolean", "description": "default true; set false to check unread messages without waiting"},
+				"block":     boolean("default true; set false to check unread messages without waiting"),
+			}},
+		},
+		{
+			"name": "agent_spawn",
+			"description": "Start a new top-level Workspace thread on this machine. Omit prompt to open an idle thread. " +
+				"Pass new_worktree=true to create an isolated git worktree first. Pass notify=true to hear via agent_wait or a wake when the first turn ends (off by default). Cannot exceed your own access_mode.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+				"agent":        str("optional; claude, codex, agy, gemini, opencode, or pi (defaults to caller agent)"),
+				"prompt":       str("optional initial task prompt, up to 16 KB; omit for an idle thread"),
+				"title":        str("optional thread title (derived from prompt if omitted)"),
+				"model":        str("optional model id (inherits caller model when same agent, else Workspace default)"),
+				"effort":       str("optional reasoning effort: low, medium, high, or max"),
+				"dir":          str("optional existing worktree name, branch, or directory path under /home/dev (defaults to caller directory; cannot combine with new_worktree)"),
+				"new_worktree": boolean("optional; create a new isolated sibling git worktree before starting the thread"),
+				"branch":       str("optional branch name when new_worktree=true (auto-generated if omitted)"),
+				"base_branch":  str("optional base branch when new_worktree=true (defaults to current HEAD)"),
+				"access_mode":  str("optional; plan, supervised, or full (defaults to caller access_mode; cannot exceed caller)"),
+				"notify":       boolean("optional; default false. Set true to subscribe once to the first turn ending (ignored without prompt)"),
+				"request_id":   str("optional idempotency key; retrying with the same request_id returns the same thread"),
 			}},
 		},
 	}
@@ -279,8 +299,10 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agents_list to check peers", true)
 		}
 		return res
+	case "agent_spawn":
+		return s.forward(ctx, http.MethodPost, "/relay/spawn", p.Arguments, 45*time.Second)
 	}
-	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send and agent_wait", p.Name), true)
+	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send, agent_wait and agent_spawn", p.Name), true)
 }
 
 func (s *Server) forward(parent context.Context, method, path string, body []byte, limit time.Duration) map[string]any {
@@ -326,6 +348,9 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 		// A guestd before the relay takes the POST as a hook.
 		fallthrough
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		if path == "/relay/spawn" {
+			return toolText("this machine's base predates agent_spawn; it comes with the next base update", true)
+		}
 		return toolText("this machine's base is older than the agent relay; it comes with the next base update", true)
 	}
 	return toolText("the agent relay refused the call", true)

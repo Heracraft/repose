@@ -1812,6 +1812,27 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	return cp, nil
 }
 
+// setAutoTitle updates an unmanaged thread's derived title without locking it
+// as manually renamed, so background auto-title generation can still refine it.
+func (r *ThreadRunner) setAutoTitle(machine, id, title string) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return
+	}
+	r.mu.Lock()
+	k := threadKey(machine, id)
+	td, ok := r.managed[k]
+	if !ok || td == nil || r.titleManual[k] {
+		r.mu.Unlock()
+		return
+	}
+	td.Title = title
+	r.markPersistDirtyLocked(machine, id)
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+	r.publishThread(cp)
+}
+
 // ForkThread clones turns 0..turn_index (inclusive, defaulting to all turns)
 // into a new managed thread ready for continued work.
 func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req ForkThreadRequest) (ThreadDetail, error) {

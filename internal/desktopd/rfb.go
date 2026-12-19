@@ -89,20 +89,19 @@ type wsBinaryStream struct {
 
 func newWSBinaryStream(conn net.Conn, br *bufio.Reader) *wsBinaryStream {
 	if br == nil {
-		br = bufio.NewReader(conn)
+		br = bufio.NewReaderSize(conn, 64<<10)
 	}
 	return &wsBinaryStream{conn: conn, br: br}
 }
 
 func (s *wsBinaryStream) Read(p []byte) (int, error) {
 	for len(s.pending) == 0 {
-		op, payload, _, err := wsframe.ReadMessage(s.br, 4<<20, func(f wsframe.Frame) error {
+		op, payload, err := wsframe.ReadMessagePayload(s.br, 4<<20, func(f wsframe.Frame) error {
 			switch f.Op {
 			case wsframe.OpPing:
 				s.writeMu.Lock()
 				defer s.writeMu.Unlock()
-				_, werr := s.conn.Write(wsframe.Encode(wsframe.OpPong, f.Payload, false))
-				return werr
+				return wsframe.WriteUnmasked(s.conn, wsframe.OpPong, f.Payload)
 			case wsframe.OpClose:
 				return io.EOF
 			}
@@ -134,7 +133,7 @@ func (s *wsBinaryStream) Write(p []byte) (int, error) {
 		if n > maxChunk {
 			n = maxChunk
 		}
-		if _, err := s.conn.Write(wsframe.Encode(wsframe.OpBinary, p[:n], false)); err != nil {
+		if err := wsframe.WriteUnmasked(s.conn, wsframe.OpBinary, p[:n]); err != nil {
 			return written, err
 		}
 		written += n
@@ -149,7 +148,7 @@ func (s *wsBinaryStream) Close() error {
 		s.closed = true
 		var closeBody [2]byte
 		binary.BigEndian.PutUint16(closeBody[:], 1000)
-		_, _ = s.conn.Write(wsframe.Encode(wsframe.OpClose, closeBody[:], false))
+		_ = wsframe.WriteUnmasked(s.conn, wsframe.OpClose, closeBody[:])
 	}
 	s.writeMu.Unlock()
 	return s.conn.Close()
@@ -319,7 +318,7 @@ func tryPipeSSHVNCStream(w http.ResponseWriter, r *http.Request, guestConn net.C
 	}()
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, 64<<10)
 		for {
 			n, rerr := guestConn.Read(buf)
 			if n > 0 {
@@ -375,7 +374,7 @@ func performWSClientHandshake(conn net.Conn, hostHeader, reqURI string, extraHea
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	br := bufio.NewReader(conn)
+	br := bufio.NewReaderSize(conn, 64<<10)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		_ = conn.Close()
@@ -495,11 +494,11 @@ func tryProxyWebSocket(w http.ResponseWriter, r *http.Request, dialFn func(conte
 	go func() {
 		defer wg.Done()
 		for {
-			op, payload, _, rerr := wsframe.ReadMessage(clientBRW.Reader, 8<<20, func(f wsframe.Frame) error {
+			op, payload, rerr := wsframe.ReadMessagePayload(clientBRW.Reader, 8<<20, func(f wsframe.Frame) error {
 				switch f.Op {
 				case wsframe.OpPing:
 					clientWriteMu.Lock()
-					_, werr := clientConn.Write(wsframe.Encode(wsframe.OpPong, f.Payload, false))
+					werr := wsframe.WriteUnmasked(clientConn, wsframe.OpPong, f.Payload)
 					clientWriteMu.Unlock()
 					return werr
 				case wsframe.OpClose:
@@ -527,7 +526,7 @@ func tryProxyWebSocket(w http.ResponseWriter, r *http.Request, dialFn func(conte
 	go func() {
 		defer wg.Done()
 		for {
-			op, payload, _, rerr := wsframe.ReadMessage(upBR, 8<<20, func(f wsframe.Frame) error {
+			op, payload, rerr := wsframe.ReadMessagePayload(upBR, 8<<20, func(f wsframe.Frame) error {
 				switch f.Op {
 				case wsframe.OpPing:
 					upWriteMu.Lock()
@@ -536,7 +535,7 @@ func tryProxyWebSocket(w http.ResponseWriter, r *http.Request, dialFn func(conte
 					return werr
 				case wsframe.OpClose:
 					clientWriteMu.Lock()
-					_, _ = clientConn.Write(wsframe.Encode(wsframe.OpClose, f.Payload, false))
+					_ = wsframe.WriteUnmasked(clientConn, wsframe.OpClose, f.Payload)
 					clientWriteMu.Unlock()
 					return io.EOF
 				}
@@ -546,7 +545,7 @@ func tryProxyWebSocket(w http.ResponseWriter, r *http.Request, dialFn func(conte
 				break
 			}
 			clientWriteMu.Lock()
-			_, werr := clientConn.Write(wsframe.Encode(op, payload, false))
+			werr := wsframe.WriteUnmasked(clientConn, op, payload)
 			clientWriteMu.Unlock()
 			if werr != nil {
 				break

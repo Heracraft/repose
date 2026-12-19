@@ -5,6 +5,7 @@
 	import * as api from '$lib/workspace/api';
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
+	import { formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine, MachineInspectorTab } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
@@ -93,10 +94,12 @@
 	let query = $state<string>('');
 	let fileResults = $state<string[]>([]);
 	let selectedIndex = $state<number>(0);
+	let noMatchAttempted = $state<boolean>(false);
 	let hostTick = $state<number>(0);
 	let inputEl: HTMLInputElement | undefined = $state();
 	let listEl: HTMLDivElement | undefined = $state();
 	let hasBottomOverflow = $state<boolean>(false);
+	let previouslyFocusedEl: HTMLElement | null = null;
 
 	$effect(() => {
 		return subscribeWorkspaceHost(() => {
@@ -323,7 +326,7 @@
 				title: 'New thread',
 				subtitle: activeSlug ? `On ${activeSlug}` : undefined,
 				keywords: 'create start conversation chat task thread',
-				shortcut: '⌥⇧N',
+				shortcut: formatShortcut('⌥⇧N'),
 				icon: 'square-pen',
 				run: () => workspaceStore.startDraftThread()
 			},
@@ -344,7 +347,7 @@
 				title: 'Open preview',
 				subtitle: 'View running apps on this machine',
 				keywords: 'preview ports iframe app web',
-				shortcut: '⌘⇧B',
+				shortcut: formatShortcut('⌘⇧B'),
 				icon: 'globe',
 				run: () => workspaceStore.toggleInspector('preview')
 			},
@@ -369,7 +372,7 @@
 				title: 'Machine overview',
 				subtitle: 'Power, resources, and machine status',
 				keywords: 'machine inspector overview lifecycle power size',
-				shortcut: '⌘⇧I',
+				shortcut: formatShortcut('⌘⇧I'),
 				icon: 'cpu',
 				run: () => openMachineTab('overview')
 			},
@@ -426,7 +429,7 @@
 				title: workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar',
 				subtitle: 'Toggle machine and thread rail',
 				keywords: 'sidebar rail navigation panel toggle',
-				shortcut: '⌘\\',
+				shortcut: formatShortcut('⌘\\'),
 				icon: 'sidebar',
 				searchOnly: true,
 				run: () => {
@@ -466,7 +469,7 @@
 				title: 'Find in thread',
 				subtitle: cleanThreadTitle(workspaceStore.activeThread.title),
 				keywords: 'find search filter transcript text',
-				shortcut: '⌘F',
+				shortcut: formatShortcut('⌘F'),
 				icon: 'search',
 				searchOnly: true,
 				run: () => workspaceStore.openFindInThread()
@@ -588,6 +591,8 @@
 
 		if (trimmed && fileResults.length > 0 && (isAtFileQuery || trimmed.length >= 2)) {
 			for (const fp of fileResults) {
+				const score = fileNeedle ? fuzzyScore(fileNeedle, fp) : 100;
+				if (score <= 0) continue;
 				const base = fileBaseName(fp);
 				const item: PaletteItem = {
 					id: `file:${fp}`,
@@ -598,7 +603,6 @@
 					icon: 'file',
 					run: () => workspaceStore.openFile(fp, { pin: true })
 				};
-				const score = fileNeedle ? Math.max(fuzzyScore(fileNeedle, fp), 10) : 100;
 				byGroup.Files.push({ item, score });
 			}
 		}
@@ -684,12 +688,21 @@
 
 	const flatItems = $derived(groupedResults.flatMap((s) => s.items));
 
-	function close(): void {
+	function close(restoreFocus = true): void {
 		workspaceStore.paletteOpen = false;
+		if (restoreFocus) {
+			const target = previouslyFocusedEl;
+			previouslyFocusedEl = null;
+			requestAnimationFrame(() => {
+				restoreOverlayFocus(target);
+			});
+		} else {
+			previouslyFocusedEl = null;
+		}
 	}
 
 	function executeItem(item: PaletteItem): void {
-		close();
+		close(false);
 		void item.run();
 	}
 
@@ -697,7 +710,7 @@
 		if (e.key === 'Escape') {
 			e.preventDefault();
 			e.stopPropagation();
-			close();
+			close(true);
 			return;
 		}
 		if (e.key === 'ArrowDown') {
@@ -717,7 +730,13 @@
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			const picked = flatItems[selectedIndex];
-			if (picked) executeItem(picked);
+			if (picked) {
+				executeItem(picked);
+			} else {
+				noMatchAttempted = true;
+				inputEl?.focus({ preventScroll: true });
+				inputEl?.select();
+			}
 		}
 	}
 
@@ -730,16 +749,34 @@
 
 	$effect(() => {
 		if (workspaceStore.paletteOpen) {
+			if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+				previouslyFocusedEl = document.activeElement;
+			}
 			query = '';
 			fileResults = [];
 			selectedIndex = 0;
+			noMatchAttempted = false;
 			requestAnimationFrame(() => {
 				inputEl?.focus();
 			});
 		}
 	});
 
-	// Live @file search (also triggers when typing a path-like query with >= 2 chars).
+	$effect(() => {
+		if (!workspaceStore.paletteOpen || typeof window === 'undefined') return;
+		const onCaptureEscape = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return;
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			close(true);
+		};
+		window.addEventListener('keydown', onCaptureEscape, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureEscape, true);
+		};
+	});
+
+	// Live @file search (also triggers when typing a path-like query with >= 2 chars and at least one alphanumeric).
 	$effect(() => {
 		if (!workspaceStore.paletteOpen) {
 			fileResults = [];
@@ -754,7 +791,12 @@
 			fileResults = [];
 			return;
 		}
-		if (!isAt && (needle.length < 2 || (!needle.includes('/') && !needle.includes('.')))) {
+		if (
+			!isAt &&
+			(needle.length < 2 ||
+				(!needle.includes('/') && !needle.includes('.')) ||
+				!/[a-z0-9]/i.test(needle))
+		) {
 			fileResults = [];
 			return;
 		}
@@ -787,6 +829,7 @@
 		const _q = query;
 		void _q;
 		selectedIndex = 0;
+		noMatchAttempted = false;
 	});
 
 	$effect(() => {
@@ -855,7 +898,7 @@
 				<button
 					type="button"
 					class="ws-kbd ws-palette-esc ws-interactive"
-					onclick={close}
+					onclick={() => close()}
 					title="Close (Esc)"
 					aria-label="Close search"
 				>
@@ -864,7 +907,7 @@
 				<button
 					type="button"
 					class="ws-palette-close ws-interactive"
-					onclick={close}
+					onclick={() => close()}
 					title="Close (Esc)"
 					aria-label="Close search"
 				>
@@ -892,7 +935,11 @@
 					onscroll={syncListOverflow}
 				>
 					{#if flatItems.length === 0}
-						<div class="ws-palette-empty">No matching results.</div>
+						<div class="ws-palette-empty" role="status" aria-live="polite">
+							{noMatchAttempted
+								? 'No matching results. Edit your search or press Esc to close.'
+								: 'No matching results.'}
+						</div>
 					{:else}
 						{#each groupedResults as section (section.group)}
 							<div class="ws-palette-group">

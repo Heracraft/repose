@@ -274,6 +274,7 @@ type BridgeStartRequest struct {
 	CDP         string   `json:"cdp"`
 	UserDataDir string   `json:"user_data_dir"`
 	OpenInspect *bool    `json:"open_inspect"`
+	UpdateAllow bool     `json:"update_allow,omitempty"`
 }
 
 type BridgeEvent struct {

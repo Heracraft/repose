@@ -43,6 +43,8 @@ const (
 	// wsDeliverTimeout bounds a single synchronous POST /internal/relay/deliver handoff
 	// to repose-workspace (which starts or queues a turn in memory and returns immediately).
 	wsDeliverTimeout = 5 * time.Second
+	// wsSpawnTimeout bounds POST /internal/relay/spawn (which may run git worktree add).
+	wsSpawnTimeout = 30 * time.Second
 	// wsEventTimeout bounds pushing one live relay.message / relay.delivery / relay.peers
 	// event to repose-workspace's in-memory SSE broker.
 	wsEventTimeout = 1500 * time.Millisecond
@@ -66,9 +68,11 @@ type WorkspacePeer struct {
 	Agent      string `json:"agent"`
 	Dir        string `json:"dir,omitempty"`
 	Branch     string `json:"branch,omitempty"`
-	State      string `json:"state"` // idle | working | needs_input
+	AccessMode string `json:"access_mode,omitempty"` // plan | supervised | full (I-2604)
+	State      string `json:"state"`                 // idle | working | needs_input
 	ActivePIDs []int  `json:"active_pids,omitempty"`
 	Token      string `json:"token,omitempty"`
+	SpawnGen   uint64 `json:"-"`
 }
 
 // WorkspaceDaemonPID identifies a shared harness daemon managed by repose-workspace
@@ -81,6 +85,7 @@ type WorkspaceDaemonPID struct {
 // WorkspaceSyncRequest is POST /relay/workspace/sync on hooks.sock from repose-workspace.
 type WorkspaceSyncRequest struct {
 	CallbackSocket string               `json:"callback_socket,omitempty"`
+	SyncGen        uint64               `json:"sync_gen,omitempty"`
 	Peers          []WorkspacePeer      `json:"peers"`
 	DaemonPIDs     []WorkspaceDaemonPID `json:"daemon_pids,omitempty"`
 }
@@ -113,6 +118,7 @@ type WorkspaceDeliverRequest struct {
 	FromCanSend   bool     `json:"from_can_send,omitempty"`
 	TargetCanSend bool     `json:"target_can_send,omitempty"`
 	Text          string   `json:"text"`
+	IsSpawn       bool     `json:"is_spawn,omitempty"`
 	IsWake        bool     `json:"is_wake,omitempty"`
 	WakeKind      string   `json:"wake_kind,omitempty"`
 	Timestamp     string   `json:"timestamp,omitempty"`
@@ -198,6 +204,7 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 		p.Agent = normalizeWorkspaceAgent(p.Agent)
 		p.Name = sanitizeWorkspacePeerName(p.Name, p.Agent, tid)
 		p.State = normalizeWorkspaceState(p.State)
+		p.AccessMode = normalizeAccessMode(p.AccessMode)
 		if len(p.ActivePIDs) > 16 {
 			p.ActivePIDs = p.ActivePIDs[:16]
 		}
@@ -218,10 +225,25 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 	}
 
 	_, _, wsStart, _ := procStat(r.cfg.ProcRoot, pid)
-	digest := workspacePeersFingerprint(peers)
 
-	peerCount := len(peers)
 	r.mu.Lock()
+	// Preserve any thread spawned at a newer state generation than this sync
+	// snapshot so an in-flight SyncNow started before handleSpawn cannot erase
+	// a newly spawned peer or its capability token (I-2604).
+	if req.SyncGen > 0 || len(r.wsPeers) > 0 {
+		for tid, prev := range r.wsPeers {
+			if prev.SpawnGen > req.SyncGen {
+				if _, exists := peers[tid]; !exists && len(peers) < MaxWorkspacePeers {
+					peers[tid] = prev
+					if tok := strings.TrimSpace(prev.Token); len(tok) >= 32 {
+						tokens[tok] = tid
+					}
+				}
+			}
+		}
+	}
+	digest := workspacePeersFingerprint(peers)
+	peerCount := len(peers)
 	for tid, p := range peers {
 		prev, existed := r.wsPeers[tid]
 		if p.State != sample.StateWorking && (!existed || prev.State == sample.StateWorking) {

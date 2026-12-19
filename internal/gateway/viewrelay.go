@@ -284,23 +284,64 @@ func (v *ViewRelay) handle(c net.Conn) {
 	// it does not eat the cold start's time.
 	_ = c.SetDeadline(time.Now().Add(v.handshake))
 
-	client, code := v.connect(w.ctx, req)
-	if code != "" {
-		v.refuseUnlessGone(c, w, code)
-		return
+	// Fast path: reuse an already-warm pooled SSH client for this guest
+	// (e.g. when opening Browser from Mobile/Web Workspace) so VNC startup
+	// skips a cold SSH handshake. Per-channel cancellation ensures an abandoned
+	// or timed-out view never closes a shared client carrying Workspace streams.
+	poolKey := workspaceSSHKey(req)
+	var (
+		pooledEntry *workspaceSSHEntry
+		client      *ssh.Client
+		guest       net.Conn
+		pw          string
+		code        string
+	)
+	if v.wsSSHPool != nil {
+		if existing := v.wsSSHPool.acquire(poolKey); existing != nil {
+			g, p, dcode, transportDead := v.desktopPooled(w.ctx, existing.client)
+			if dcode == "" {
+				pooledEntry = existing
+				guest = g
+				pw = p
+			} else if transportDead {
+				v.wsSSHPool.evictAndRelease(poolKey, existing)
+				if w.ctx.Err() != nil {
+					v.result(ViewAbandoned)
+					return
+				}
+			} else {
+				v.wsSSHPool.release(poolKey, existing)
+				v.refuseUnlessGone(c, w, dcode)
+				return
+			}
+		}
 	}
-	defer func() { _ = client.Close() }()
-	// The guest's half ends with the api's: closing the client ends the
-	// desktop start and the RFB handshake below, whichever is running.
-	unwatch := context.AfterFunc(w.ctx, func() { _ = client.Close() })
-	defer unwatch()
 
-	guest, pw, code := v.desktop(client)
-	if code != "" {
-		v.refuseUnlessGone(c, w, code)
-		return
+	var unwatch func() bool
+	if pooledEntry != nil {
+		defer v.wsSSHPool.release(poolKey, pooledEntry)
+		defer func() { _ = guest.Close() }()
+		unwatch = context.AfterFunc(w.ctx, func() { _ = guest.Close() })
+		defer unwatch()
+	} else {
+		client, code = v.connect(w.ctx, req)
+		if code != "" {
+			v.refuseUnlessGone(c, w, code)
+			return
+		}
+		defer func() { _ = client.Close() }()
+		// The guest's half ends with the api's: closing the client ends the
+		// desktop start and the RFB handshake below, whichever is running.
+		unwatch = context.AfterFunc(w.ctx, func() { _ = client.Close() })
+		defer unwatch()
+
+		guest, pw, code = v.desktop(client)
+		if code != "" {
+			v.refuseUnlessGone(c, w, code)
+			return
+		}
+		defer func() { _ = guest.Close() }()
 	}
-	defer func() { _ = guest.Close() }()
 
 	// VncAuth with the guest, then the answer, then the handshake the
 	// page's noVNC expects. The password is in this local and in the
@@ -740,6 +781,83 @@ func (v *ViewRelay) connectWithCode(parent context.Context, req viewRequest, fai
 		return nil, failCode
 	}
 	return client, ""
+}
+
+// desktopPooled runs desktopStartCmd and dials Xvnc over a shared pooled SSH
+// client without closing the underlying client on channel cancellation. If
+// opening the session or dialing fails at the transport level — or hangs past
+// ctx cancellation (indicating a wedged TCP transport) — transportDead is true
+// so the caller evicts the stale entry and retries once with a fresh dial.
+func (v *ViewRelay) desktopPooled(parent context.Context, client *ssh.Client) (net.Conn, string, string, bool) {
+	ctx, cancel := context.WithTimeout(parent, v.handshake)
+	defer cancel()
+
+	type runResult struct {
+		out []byte
+		err error
+	}
+	sessCh := make(chan *ssh.Session, 1)
+	doneCh := make(chan runResult, 1)
+	go func() {
+		sess, err := client.NewSession()
+		if err != nil {
+			doneCh <- runResult{err: err}
+			return
+		}
+		sessCh <- sess
+		var out bytes.Buffer
+		sess.Stdout = &limitedWriter{w: &out, left: viewPasswordMax}
+		sess.Stderr = io.Discard
+		err = sess.Run(desktopStartCmd)
+		_ = sess.Close()
+		doneCh <- runResult{out: out.Bytes(), err: err}
+	}()
+
+	var res runResult
+	select {
+	case res = <-doneCh:
+	case <-ctx.Done():
+		// Attempt channel-scoped close first so healthy workspace streams on
+		// the same pooled SSH client stay alive.
+		select {
+		case sess := <-sessCh:
+			_ = sess.Close()
+		default:
+		}
+		select {
+		case <-doneCh:
+			return nil, "", ViewDesktopFailed, false
+		case <-time.After(250 * time.Millisecond):
+			// Underlying SSH transport is wedged; evict it so the goroutine unblocks.
+			return nil, "", ViewDesktopFailed, true
+		}
+	}
+
+	if res.err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ViewDesktopFailed, false
+		}
+		// Non-zero remote command exit is a guest desktop failure, not a dead SSH transport.
+		var exitErr *ssh.ExitError
+		if errors.As(res.err, &exitErr) {
+			v.log.Warn("view desktop start failed", "event", obs.EventRouteFail, "reason", ViewDesktopFailed)
+			return nil, "", ViewDesktopFailed, false
+		}
+		return nil, "", ViewDesktopFailed, true
+	}
+	pw := lastLine(res.out)
+	if !plausiblePassword(pw) {
+		v.log.Warn("view desktop printed no password", "event", obs.EventRouteFail, "reason", ViewDesktopFailed)
+		return nil, "", ViewDesktopFailed, false
+	}
+	guest, err := client.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", desktopVNCPort))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ViewDesktopFailed, false
+		}
+		return nil, "", ViewDesktopFailed, true
+	}
+	return guest, pw, "", false
 }
 
 // desktop starts the guest's desktop chain, reads the boot's VNC password

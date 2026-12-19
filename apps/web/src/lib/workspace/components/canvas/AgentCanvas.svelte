@@ -14,8 +14,11 @@
 		countActiveThreadsForMachine,
 		restartMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import { isComposerLocked } from '$lib/workspace/newMachine';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
@@ -27,6 +30,7 @@
 	} from '$lib/workspace/markdown';
 	import {
 		isPeerSendToolStep,
+		isPeerSpawnToolStep,
 		parsePeerWaitStep,
 		parseTurnPeerMessage
 	} from '$lib/workspace/relayUi';
@@ -376,7 +380,7 @@
 		};
 
 		const pushStep = (st: ToolStep) => {
-			if (isPeerSendToolStep(st)) {
+			if (isPeerSendToolStep(st) || isPeerSpawnToolStep(st)) {
 				flushSteps();
 				segments.push({
 					kind: 'peer_send',
@@ -723,7 +727,7 @@
 		try {
 			await workspaceStore.forkThread(turnIdx);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Could not branch thread');
+			toast.error(formatWorkspaceError(err, 'Could not branch thread'));
 		} finally {
 			forkingTurnId = null;
 		}
@@ -739,11 +743,10 @@
 			// avoid a duplicate error toast.
 			if (workspaceStore.wakeError?.slug !== machine.slug) {
 				toast.error(
-					err instanceof Error
-						? err.message
-						: isStopped
-							? 'Failed to start machine'
-							: 'Failed to wake machine'
+					formatWorkspaceError(
+						err,
+						isStopped ? 'Failed to start machine' : 'Failed to wake machine'
+					)
 				);
 			}
 		} finally {
@@ -1019,12 +1022,19 @@
 		}
 	}
 
-	function handleWindowKey(e: KeyboardEvent): void {
-		if (e.key === 'Escape' && infoTurnId) {
+	$effect(() => {
+		if (!infoTurnId || typeof window === 'undefined') return;
+		const onCaptureEscape = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return;
 			e.preventDefault();
+			e.stopImmediatePropagation();
 			infoTurnId = null;
-		}
-	}
+		};
+		window.addEventListener('keydown', onCaptureEscape, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureEscape, true);
+		};
+	});
 
 	function handleMarkdownFileLink(click: MarkdownFileClick): void {
 		if (!click.path) return;
@@ -1062,7 +1072,7 @@
 	}
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
+<svelte:window onclick={handleWindowClick} />
 
 <div class="canvas">
 	{#if unavailable && machine}
@@ -1148,9 +1158,26 @@
 							</button>
 						{/if}
 						{#if wakeError.isMemoryFull}
-							<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
-								Manage machines
-							</a>
+							{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+									Manage machines
+								</a>
+							{:else}
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+								<a
+									href={hostedDashboardUrl('/projects')}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="rest-wake wake-card-link ws-interactive"
+									onclick={(e) => {
+										e.preventDefault();
+										void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+									}}
+								>
+									Manage machines
+								</a>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
 						{/if}
 						<button
 							type="button"
@@ -1243,9 +1270,26 @@
 								{/each}
 							{/if}
 							{#if wakeError.isMemoryFull}
-								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
-									Manage machines
-								</a>
+								{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+									<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+										Manage machines
+									</a>
+								{:else}
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+									<a
+										href={hostedDashboardUrl('/projects')}
+										target="_blank"
+										rel="noopener noreferrer"
+										class="rest-wake wake-card-link ws-interactive"
+										onclick={(e) => {
+											e.preventDefault();
+											void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+										}}
+									>
+										Manage machines
+									</a>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{/if}
 							{/if}
 							<button
 								type="button"
@@ -1627,7 +1671,7 @@
 													onclick={() => void saveAndRerunTurn(turn, turnIdx)}
 												>
 													<span>{editBusy ? 'Running…' : 'Save & rerun'}</span>
-													<kbd class="ws-kbd edit-kbd-inv">⌘↵</kbd>
+													<kbd class="ws-kbd edit-kbd-inv">{formatShortcut('⌘↵')}</kbd>
 												</button>
 											</div>
 										</div>
@@ -1992,7 +2036,7 @@
 									onclick={() => void decideDocked('deny')}
 								>
 									<span>{dockedBusy === 'deny' ? 'Denying…' : 'Deny'}</span>
-									<kbd class="ws-kbd">⌥N</kbd>
+									<kbd class="ws-kbd">{formatShortcut('⌥N')}</kbd>
 								</button>
 								<button
 									type="button"
@@ -2012,7 +2056,7 @@
 											Approve
 										{/if}
 									</span>
-									<kbd class="ws-kbd dock-kbd-inv">⌥Y</kbd>
+									<kbd class="ws-kbd dock-kbd-inv">{formatShortcut('⌥Y')}</kbd>
 								</button>
 							</div>
 						</div>
@@ -2023,7 +2067,7 @@
 					<div class="queue-stack" aria-label="Queued follow-up messages">
 						<div class="queue-head">
 							<span>Up next ({queue.length})</span>
-							<span class="queue-recall-hint">⌥↑ edit latest</span>
+							<span class="queue-recall-hint">{formatShortcut('⌥↑')} edit latest</span>
 						</div>
 						{#each queue as item (item.id)}
 							<div class="queue-row">
@@ -2095,9 +2139,26 @@
 								{/each}
 							{/if}
 							{#if wakeError.isMemoryFull}
-								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
-									Manage machines
-								</a>
+								{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+									<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+										Manage machines
+									</a>
+								{:else}
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+									<a
+										href={hostedDashboardUrl('/projects')}
+										target="_blank"
+										rel="noopener noreferrer"
+										class="rest-wake wake-card-link ws-interactive"
+										onclick={(e) => {
+											e.preventDefault();
+											void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+										}}
+									>
+										Manage machines
+									</a>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{/if}
 							{/if}
 							<button
 								type="button"

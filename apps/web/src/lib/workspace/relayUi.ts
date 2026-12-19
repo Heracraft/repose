@@ -27,6 +27,7 @@ export interface ParsedPeerSendCall {
 	targetAgent?: AgentKind;
 	targetThreadId?: string;
 	targetBranch?: string;
+	isSpawn?: boolean;
 	isBroadcast: boolean;
 	toAll: boolean;
 	recipients: RelayRecipientStatus[];
@@ -56,7 +57,7 @@ export interface ParsedPeerWaitCall {
 	durationMs?: number;
 }
 
-const LEGACY_FROM_RE = /^\[from\s+([^\]]+)\]\s*/;
+const LEGACY_FROM_RE = /^\[(from|spawned by)\s+([^\]]+)\]\s*/;
 const LEGACY_BCAST_RE = /^\[broadcast\]\s*/;
 const LEGACY_REPLY_PREFIX_RE = /^\[reply_to\s+([A-Za-z0-9._:-]{1,64})\]\s*/;
 const LEGACY_REPLY_FOOTER_RE =
@@ -121,7 +122,8 @@ export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerT
 	const headerMatch = LEGACY_FROM_RE.exec(raw);
 	if (!headerMatch) return null;
 
-	const rawHeader = headerMatch[1].trim();
+	const isSpawn = headerMatch[1].toLowerCase() === 'spawned by';
+	const rawHeader = headerMatch[2].trim();
 	const stripped = stripRelayProtocolBoilerplate(raw);
 	const body = stripped.body;
 	const isBroadcast = stripped.isBroadcast;
@@ -159,6 +161,7 @@ export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerT
 			from_branch: fromBranch,
 			msg_id: msgId,
 			reply_to: replyTo,
+			is_spawn: isSpawn || undefined,
 			is_broadcast: isBroadcast || undefined,
 			is_wake: isWake || undefined,
 			received_at: turn.created_at
@@ -179,6 +182,17 @@ export function isPeerSendToolStep(step: ToolStep | null | undefined): boolean {
 		label === 'sendmessage' ||
 		label === 'send_message' ||
 		label.startsWith('send message')
+	);
+}
+
+export function isPeerSpawnToolStep(step: ToolStep | null | undefined): boolean {
+	if (!step) return false;
+	if (step.kind && step.kind !== 'other') return false;
+	const label = (step.label || '').trim().toLowerCase();
+	return (
+		label.includes('agent_spawn') ||
+		label.includes('agent spawn') ||
+		label.includes('repose-agents: spawn')
 	);
 }
 
@@ -247,6 +261,76 @@ export function parsePeerSendStep(
 	relayMessages?: RelayMessage[],
 	peers?: RelayPeerAgent[]
 ): ParsedPeerSendCall | null {
+	if (isPeerSpawnToolStep(step)) {
+		const inputRec =
+			tryParseJSONRecord(step.detail) ?? tryParseJSONRecord(step.summary) ?? null;
+		const outputRec = tryParseJSONRecord(step.output) ?? null;
+
+		const outThreadId = pickStr(outputRec, ['thread_id']);
+		const outPeerId = pickStr(outputRec, ['peer_id']);
+		const outName = pickStr(outputRec, ['name']);
+		const outTitle = pickStr(outputRec, ['title']);
+		const outAgent = pickStr(outputRec, ['agent']) as AgentKind | '';
+		const outBranch = pickStr(outputRec, ['branch']);
+		const outStatus = pickStr(outputRec, ['status']);
+		const inputAgent = pickStr(inputRec, ['agent']) as AgentKind | '';
+		const inputTitle = pickStr(inputRec, ['title']);
+		const inputBranch = pickStr(inputRec, ['branch']);
+		const body = pickStr(inputRec, ['prompt']);
+
+		const matchedPeer = peers?.find(
+			(p) =>
+				(outThreadId && p.thread_id === outThreadId) ||
+				(outPeerId && p.id === outPeerId) ||
+				(outName && p.name === outName)
+		);
+
+		const targetName =
+			outTitle ||
+			outName ||
+			matchedPeer?.title ||
+			matchedPeer?.name ||
+			inputTitle ||
+			outAgent ||
+			inputAgent ||
+			'new thread';
+		const status: RelayMessageStatus =
+			step.status === 'error'
+				? 'failed'
+				: step.status === 'running'
+					? 'waiting'
+					: 'delivered';
+		const statusLabel =
+			step.status === 'error'
+				? 'Failed'
+				: step.status === 'running'
+					? 'Starting'
+					: outStatus === 'idle'
+						? 'Idle'
+						: outBranch || inputBranch || 'Started';
+
+		return {
+			stepId: step.id,
+			target: outPeerId || outThreadId || targetName,
+			targetName,
+			targetAgent: (outAgent || matchedPeer?.agent || inputAgent || undefined) as
+				| AgentKind
+				| undefined,
+			targetThreadId: outThreadId || matchedPeer?.thread_id || undefined,
+			targetBranch: outBranch || matchedPeer?.branch || inputBranch || undefined,
+			isSpawn: true,
+			isBroadcast: false,
+			toAll: false,
+			recipients: [],
+			recipientCount: 1,
+			body,
+			status,
+			statusLabel,
+			errorMsg:
+				step.error_msg?.trim() || (step.status === 'error' ? step.output?.trim() : undefined),
+			durationMs: step.duration_ms && step.duration_ms > 0 ? step.duration_ms : undefined
+		};
+	}
 	if (!isPeerSendToolStep(step)) return null;
 
 	const inputRec =

@@ -197,6 +197,7 @@ type PeerOrigin struct {
 	IsBroadcast  bool      `json:"is_broadcast,omitempty"`
 	ToAll        bool      `json:"to_all,omitempty"`
 	Recipients   []string  `json:"recipients,omitempty"`
+	IsSpawn      bool      `json:"is_spawn,omitempty"`
 	IsWake       bool      `json:"is_wake,omitempty"`
 	WakeKind     string    `json:"wake_kind,omitempty"`
 	ReceivedAt   string    `json:"received_at,omitempty"`

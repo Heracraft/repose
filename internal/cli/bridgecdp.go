@@ -186,10 +186,13 @@ func topLevelTarget(typ string) bool { return typ == "page" || typ == "tab" }
 // bridgePolicy is the bridge's state, shared by every connection through
 // the front and the warden.
 type bridgePolicy struct {
-	allow bridgeAllow // nil: no allowlist
-	log   func(bridgeNav)
+	log func(bridgeNav)
 
-	mu sync.Mutex
+	mu    sync.Mutex
+	allow bridgeAllow // nil: no allowlist (protected by mu for live updates)
+	// onLent is invoked (outside mu) when a top-level target newly becomes
+	// lent under an allowlist so the warden can arm Fetch interception on it.
+	onLent func(targetID string)
 	// lent is every top-level target the agents may see: once seen, a
 	// tab stays theirs, and the warden holds its documents to the list.
 	lent map[string]bool
@@ -210,28 +213,76 @@ func newBridgePolicy(allow bridgeAllow, log func(bridgeNav)) *bridgePolicy {
 }
 
 // allowlisted says --allow is set.
-func (p *bridgePolicy) allowlisted() bool { return p.allow != nil }
+func (p *bridgePolicy) allowlisted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.allow != nil
+}
+
+// setOnLent registers a callback invoked whenever a top-level target transitions
+// into the lent set under an allowlist.
+func (p *bridgePolicy) setOnLent(fn func(targetID string)) {
+	p.mu.Lock()
+	p.onLent = fn
+	p.mu.Unlock()
+}
+
+// setAllow atomically updates the allowlist in place without restarting the
+// bridge tunnel or forcing Chrome re-approval. Newly lent top-level targets are
+// reported to onLent so the warden arms Fetch interception on them immediately.
+func (p *bridgePolicy) setAllow(allow bridgeAllow) {
+	p.mu.Lock()
+	if len(allow) == 0 {
+		p.allow = nil
+	} else {
+		p.allow = append(bridgeAllow(nil), allow...)
+	}
+	var newlyLent []string
+	if p.allow != nil {
+		for id, ti := range p.info {
+			if p.lent[id] || !topLevelTarget(ti.Type) {
+				continue
+			}
+			kind, host := classifyURL(ti.URL)
+			if kind == urlWeb && p.allow.has(host) {
+				p.lent[id] = true
+				newlyLent = append(newlyLent, id)
+			}
+		}
+	}
+	onLent := p.onLent
+	p.mu.Unlock()
+	if onLent != nil {
+		for _, id := range newlyLent {
+			onLent(id)
+		}
+	}
+}
 
 // observe records a target and says whether the agents may see it. With
 // --allow a top-level target they may see becomes lent.
 func (p *bridgePolicy) observe(ti cdpTargetInfo) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.observeLocked(ti)
+	vis, newlyLent := p.observeLocked(ti)
+	onLent := p.onLent
+	p.mu.Unlock()
+	if newlyLent && onLent != nil {
+		onLent(ti.TargetID)
+	}
+	return vis
 }
 
-func (p *bridgePolicy) observeLocked(ti cdpTargetInfo) bool {
+func (p *bridgePolicy) observeLocked(ti cdpTargetInfo) (vis bool, newlyLent bool) {
 	if ti.TargetID != "" {
 		p.info[ti.TargetID] = ti
 	}
 	kind, host := classifyURL(ti.URL)
 	if kind == urlOther {
-		return false
+		return false, false
 	}
-	if !p.allowlisted() || p.lent[ti.TargetID] {
-		return true
+	if p.allow == nil || p.lent[ti.TargetID] {
+		return true, false
 	}
-	vis := false
 	switch kind {
 	case urlWeb:
 		vis = p.allow.has(host)
@@ -242,22 +293,31 @@ func (p *bridgePolicy) observeLocked(ti cdpTargetInfo) bool {
 	}
 	if vis && topLevelTarget(ti.Type) && ti.TargetID != "" {
 		p.lent[ti.TargetID] = true
+		newlyLent = true
 	}
-	return vis
+	return vis, newlyLent
 }
 
 // visibleID is observe for a target named only by id (attachToTarget).
 func (p *bridgePolicy) visibleID(id string) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.lent[id] {
+		p.mu.Unlock()
 		return true
 	}
 	ti, ok := p.info[id]
 	if !ok {
-		return !p.allowlisted()
+		vis := p.allow == nil
+		p.mu.Unlock()
+		return vis
 	}
-	return p.observeLocked(ti)
+	vis, newlyLent := p.observeLocked(ti)
+	onLent := p.onLent
+	p.mu.Unlock()
+	if newlyLent && onLent != nil {
+		onLent(ti.TargetID)
+	}
+	return vis
 }
 
 func (p *bridgePolicy) isLent(id string) bool {
@@ -267,12 +327,21 @@ func (p *bridgePolicy) isLent(id string) bool {
 }
 
 func (p *bridgePolicy) markLent(id string) {
-	if !p.allowlisted() || id == "" {
+	if id == "" {
 		return
 	}
 	p.mu.Lock()
+	if p.allow == nil {
+		p.mu.Unlock()
+		return
+	}
+	was := p.lent[id]
 	p.lent[id] = true
+	onLent := p.onLent
 	p.mu.Unlock()
+	if !was && onLent != nil {
+		onLent(id)
+	}
 }
 
 func (p *bridgePolicy) forget(id string) {
@@ -287,7 +356,10 @@ func (p *bridgePolicy) docAllowed(u string) bool {
 	kind, host := classifyURL(u)
 	switch kind {
 	case urlWeb:
-		return !p.allowlisted() || p.allow.has(host)
+		p.mu.Lock()
+		ok := p.allow == nil || p.allow.has(host)
+		p.mu.Unlock()
+		return ok
 	case urlBlank, urlData, urlError:
 		return true
 	}
@@ -304,7 +376,10 @@ func (p *bridgePolicy) navRefusal(u string) string {
 	case urlOther, urlError:
 		return "repose browser bridge: only web pages open through the bridge (http and https), not " + logPlace(u)
 	case urlWeb:
-		if p.allowlisted() && !p.allow.has(host) {
+		p.mu.Lock()
+		blocked := p.allow != nil && !p.allow.has(host)
+		p.mu.Unlock()
+		if blocked {
 			return bridgeBlockedMessage(host)
 		}
 	}
@@ -406,18 +481,41 @@ var refusedDomains = map[string]string{
 	"CacheStorage": "the bridge doesn't read sites' stored data; a page can still read its own",
 }
 
-// refusal is why a command from a tool is refused, or "". m is the whole
-// message as decoded, which is what is forwarded if nothing is refused,
-// so what was checked is exactly what Chrome gets.
-func (p *bridgePolicy) refusal(m map[string]any) string {
-	method, _ := m["method"].(string)
-	params, _ := m["params"].(map[string]any)
+// methodNeedsParamCheck reports whether method's params must be decoded and
+// canonicalized to enforce the bridge policy. All other CDP methods (95%+ of
+// traffic: Runtime.evaluate, DOM.*, Accessibility.*, Input.dispatchMouseEvent,
+// Page.captureScreenshot, etc.) keep params as raw JSON with zero map decode.
+func (p *bridgePolicy) methodNeedsParamCheck(method string) bool {
+	switch method {
+	case "Input.dispatchDragEvent",
+		"Page.navigate", "Target.createTarget",
+		"Target.attachToTarget", "Target.setAutoAttach",
+		"Target.activateTarget", "Target.closeTarget", "Target.getTargetInfo", "Target.detachFromTarget":
+		return true
+	case "Network.setCookie", "Network.deleteCookies",
+		"Network.setCookies", "Storage.setCookies",
+		"Storage.clearDataForOrigin", "Storage.clearDataForStorageKey":
+		return p.allowlisted()
+	}
+	return false
+}
+
+// refusalMethod checks method-level refusals (alwaysRefused, refusedDomains)
+// without decoding params.
+func (p *bridgePolicy) refusalMethod(method string) string {
 	if why, ok := alwaysRefused[method]; ok {
 		return "repose browser bridge: " + why + "."
 	}
 	domain, _, _ := strings.Cut(method, ".")
 	if why, ok := refusedDomains[domain]; ok {
 		return "repose browser bridge: " + why + "."
+	}
+	return ""
+}
+
+func (p *bridgePolicy) refusalParsed(method string, params map[string]any) string {
+	if why := p.refusalMethod(method); why != "" {
+		return why
 	}
 	str := func(k string) string { s, _ := params[k].(string); return s }
 	switch method {
@@ -441,7 +539,10 @@ func (p *bridgePolicy) refusal(m map[string]any) string {
 			return "No target with given id found"
 		}
 	}
-	if !p.allowlisted() {
+	p.mu.Lock()
+	allow := p.allow
+	p.mu.Unlock()
+	if allow == nil {
 		return ""
 	}
 	hostOK := func(v any) bool {
@@ -450,11 +551,11 @@ func (p *bridgePolicy) refusal(m map[string]any) string {
 			return true
 		}
 		if u, _ := c["url"].(string); u != "" {
-			if k, h := classifyURL(u); k != urlWeb || !p.allow.has(h) {
+			if k, h := classifyURL(u); k != urlWeb || !allow.has(h) {
 				return false
 			}
 		}
-		if d, _ := c["domain"].(string); d != "" && !p.allow.has(strings.TrimPrefix(d, ".")) {
+		if d, _ := c["domain"].(string); d != "" && !allow.has(strings.TrimPrefix(d, ".")) {
 			return false
 		}
 		return true
@@ -476,7 +577,7 @@ func (p *bridgePolicy) refusal(m map[string]any) string {
 		if o == "" {
 			o = str("storageKey")
 		}
-		if k, h := classifyURL(o); k != urlWeb || !p.allow.has(h) {
+		if k, h := classifyURL(o); k != urlWeb || !allow.has(h) {
 			return "repose browser bridge: data for hosts off the allowlist (--allow) is left alone."
 		}
 	}
@@ -506,18 +607,44 @@ func newCDPConn(p *bridgePolicy, toClient, toChrome *lockedWriter) *cdpConn {
 	return &cdpConn{policy: p, toClient: toClient, toChrome: toChrome, pending: map[string]string{}, pendingIDs: map[string]int{}, injected: map[string]bool{}, nextID: 1 << 40}
 }
 
+// cdpClientMsg is the canonical shape of a client->Chrome CDP command. Decoding
+// into this struct and re-marshaling it guarantees Chrome receives the exact
+// method and sessionId we checked (immune to duplicate-key JSON smuggling)
+// while keeping Params as opaque json.RawMessage on the 95%+ of methods whose
+// params need no inspection.
+type cdpClientMsg struct {
+	ID        json.RawMessage `json:"id,omitempty"`
+	SessionID string          `json:"sessionId,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+}
+
+func parseJSONNumber(raw json.RawMessage) json.Number {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return ""
+	}
+	// Accept JSON numbers only (matches json.Decoder UseNumber behavior for id).
+	if (s[0] >= '0' && s[0] <= '9') || s[0] == '-' {
+		return json.Number(s)
+	}
+	return ""
+}
+
 // fromClient decides one message from a tool: out is what to send
 // Chrome, or reply is the error to answer with instead.
 func (c *cdpConn) fromClient(payload []byte) (out, reply []byte) {
-	dec := json.NewDecoder(bytes.NewReader(payload))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil || m == nil {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
 		return nil, cdpError("", "", "repose browser bridge: not a CDP message")
 	}
-	id, _ := m["id"].(json.Number)
-	sid, _ := m["sessionId"].(string)
-	method, _ := m["method"].(string)
+	var msg cdpClientMsg
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return nil, cdpError("", "", "repose browser bridge: not a CDP message")
+	}
+	id := parseJSONNumber(msg.ID)
+	sid := msg.SessionID
+	method := msg.Method
 	if quietlyIgnored[method] {
 		r := map[string]any{"id": id, "result": map[string]any{}}
 		if sid != "" {
@@ -526,14 +653,32 @@ func (c *cdpConn) fromClient(payload []byte) (out, reply []byte) {
 		b, _ := json.Marshal(r)
 		return nil, b
 	}
-	if why := c.policy.refusal(m); why != "" {
-		if method == "Page.navigate" || method == "Target.createTarget" {
-			if params, ok := m["params"].(map[string]any); ok {
+	if why := c.policy.refusalMethod(method); why != "" {
+		return nil, cdpError(id, sid, why)
+	}
+	if c.policy.methodNeedsParamCheck(method) {
+		var params map[string]any
+		if len(msg.Params) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(msg.Params))
+			dec.UseNumber()
+			_ = dec.Decode(&params)
+		}
+		if why := c.policy.refusalParsed(method, params); why != "" {
+			if method == "Page.navigate" || method == "Target.createTarget" {
 				u, _ := params["url"].(string)
 				c.policy.logNav("", u, true)
 			}
+			return nil, cdpError(id, sid, why)
 		}
-		return nil, cdpError(id, sid, why)
+		// Canonicalize inspected params so nested duplicate keys cannot smuggle
+		// values past what refusalParsed checked.
+		if params != nil {
+			canon, err := json.Marshal(params)
+			if err != nil {
+				return nil, cdpError(id, sid, "repose browser bridge: not a CDP message")
+			}
+			msg.Params = canon
+		}
 	}
 	switch method {
 	case "Target.getTargets", "Target.createTarget", "Target.getTargetInfo":
@@ -544,7 +689,7 @@ func (c *cdpConn) fromClient(payload []byte) (out, reply []byte) {
 			c.mu.Unlock()
 		}
 	}
-	out, err := json.Marshal(m)
+	out, err := json.Marshal(msg)
 	if err != nil {
 		return nil, cdpError(id, sid, "repose browser bridge: not a CDP message")
 	}
@@ -607,23 +752,96 @@ func filteredEvent(method string) bool {
 }
 
 // cdpPeek reads the id or the method from the front of a message as
-// Chrome writes it ({"id":N,... or {"method":"X",...) without decoding
-// the rest, which may be megabytes of screenshot.
+// Chrome writes it — including flattened session messages where "sessionId"
+// appears first ({"sessionId":"...","id":N,...} or
+// {"sessionId":"...","method":"X",...}) — without decoding the rest, which may
+// be megabytes of screenshot or DOM snapshot.
 func cdpPeek(payload []byte) (id, method string, ok bool) {
-	if rest, found := bytes.CutPrefix(payload, []byte(`{"id":`)); found {
-		i := 0
-		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
-			i++
-		}
-		if i > 0 && i < len(rest) && (rest[i] == ',' || rest[i] == '}') {
-			return string(rest[:i]), "", true
-		}
+	n := len(payload)
+	i := 0
+	for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+		i++
+	}
+	if i >= n || payload[i] != '{' {
 		return "", "", false
 	}
-	if rest, found := bytes.CutPrefix(payload, []byte(`{"method":"`)); found {
-		if i := bytes.IndexByte(rest, '"'); i > 0 {
-			return "", string(rest[:i]), true
+	i++
+	// Inspect up to the first 2 top-level keys (Chrome emits id/method first,
+	// or sessionId immediately followed by id/method on flattened sessions).
+	for fields := 0; fields < 2; fields++ {
+		for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+			i++
 		}
+		if i >= n || payload[i] != '"' {
+			return "", "", false
+		}
+		keyStart := i + 1
+		keyEnd := bytes.IndexByte(payload[keyStart:], '"')
+		if keyEnd < 0 {
+			return "", "", false
+		}
+		key := payload[keyStart : keyStart+keyEnd]
+		i = keyStart + keyEnd + 1
+		for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+			i++
+		}
+		if i >= n || payload[i] != ':' {
+			return "", "", false
+		}
+		i++
+		for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			return "", "", false
+		}
+		if bytes.Equal(key, []byte("id")) {
+			numStart := i
+			for i < n && payload[i] >= '0' && payload[i] <= '9' {
+				i++
+			}
+			if i > numStart && i < n && (payload[i] == ',' || payload[i] == '}' || payload[i] == ' ' || payload[i] == '\t') {
+				return string(payload[numStart:i]), "", true
+			}
+			return "", "", false
+		}
+		if bytes.Equal(key, []byte("method")) {
+			if payload[i] != '"' {
+				return "", "", false
+			}
+			valStart := i + 1
+			valEnd := bytes.IndexByte(payload[valStart:], '"')
+			if valEnd <= 0 || bytes.IndexByte(payload[valStart:valStart+valEnd], '\\') >= 0 {
+				return "", "", false
+			}
+			return "", string(payload[valStart : valStart+valEnd]), true
+		}
+		if bytes.Equal(key, []byte("sessionId")) {
+			// Skip simple quoted sessionId string (no escapes) and inspect the next key.
+			if payload[i] != '"' {
+				return "", "", false
+			}
+			i++
+			for i < n && payload[i] != '"' {
+				if payload[i] == '\\' {
+					return "", "", false
+				}
+				i++
+			}
+			if i >= n {
+				return "", "", false
+			}
+			i++ // closing '"'
+			for i < n && (payload[i] == ' ' || payload[i] == '\t' || payload[i] == '\r' || payload[i] == '\n') {
+				i++
+			}
+			if i >= n || payload[i] != ',' {
+				return "", "", false
+			}
+			i++ // comma before next field
+			continue
+		}
+		return "", "", false
 	}
 	return "", "", false
 }
@@ -906,7 +1124,12 @@ func (c *cdpConn) proxy(cbr, ubr readerFunc) {
 	go func() {
 		defer func() { done <- struct{}{} }()
 		for {
-			op, payload, _, err := cbr(func(f wsFrame) error { return c.toChrome.write(f.Raw) })
+			op, payload, _, err := cbr(func(f wsFrame) error {
+				if len(f.Raw) > 0 {
+					return c.toChrome.write(f.Raw)
+				}
+				return c.toChrome.write(encodeWSFrame(f.Op, f.Payload, true))
+			})
 			if err != nil {
 				return
 			}
@@ -915,7 +1138,7 @@ func (c *cdpConn) proxy(cbr, ubr readerFunc) {
 			}
 			out, reply := c.fromClient(payload)
 			if reply != nil {
-				if c.toClient.write(encodeWSFrame(wsOpText, reply, false)) != nil {
+				if c.toClient.writeUnmasked(wsOpText, reply) != nil {
 					return
 				}
 				continue
@@ -941,7 +1164,7 @@ func (c *cdpConn) proxy(cbr, ubr readerFunc) {
 			case out == nil:
 				err = c.toClient.write(raw)
 			default:
-				err = c.toClient.write(encodeWSFrame(wsOpText, out, false))
+				err = c.toClient.writeUnmasked(wsOpText, out)
 			}
 			if err != nil {
 				return

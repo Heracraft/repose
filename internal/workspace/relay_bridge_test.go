@@ -1,14 +1,17 @@
 package workspace
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +21,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/relay"
 	"github.com/heracraft/repose/internal/guestd/sample"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 type stubRelaySource struct{}
@@ -786,4 +790,471 @@ func TestRelayBridgeEnsureTokenSyncedFlushesImmediately(t *testing.T) {
 	if afterCount != beforeCount {
 		t.Fatalf("expected no redundant sync for already-confirmed token (%d -> %d)", beforeCount, afterCount)
 	}
+}
+
+func TestRelayBridgeEndToEndSpawnWorktreeCeilingAndFormatting(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, "proj")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGitCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGitCmd("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGitCmd("add", "README.md")
+	runGitCmd("commit", "-m", "init")
+
+	sockDir := t.TempDir()
+	hooksSock := filepath.Join(sockDir, "hooks.sock")
+	bridgeSock := filepath.Join(sockDir, "relay.sock")
+
+	rl := relay.New(relay.Config{
+		Source:                  stubRelaySource{},
+		ProcRoot:                "/proc",
+		AllowedWorkspaceSockDir: sockDir,
+		VerifyWorkspaceCaller:   func(int) bool { return true },
+	})
+	hookSrv := hooks.NewServer(hooksSock, os.Getgid(), func(string, string, string, string) {}, nil, nil)
+	hookSrv.SetRelay(rl)
+	if err := hookSrv.Listen(); err != nil {
+		t.Fatalf("hooks.Listen: %v", err)
+	}
+	go func() { _ = hookSrv.Serve() }()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = hookSrv.Close(shutCtx)
+	}()
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go rl.Run(runCtx)
+	srv := NewServer(Config{
+		RepoRoot:          repo,
+		HomeDir:           home,
+		ThreadsDir:        filepath.Join(sockDir, "threads"),
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.runner.simulateLocal = true
+	srv.runner.streamStepDelay = 5 * time.Millisecond
+	srv.relayBridge.testDaemonPIDs = []relay.WorkspaceDaemonPID{{PID: os.Getpid(), Agent: "agy"}}
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	localSlug := srv.fleet.LocalSlug()
+	lead, err := srv.runner.CreateThread(runCtx, localSlug, CreateThreadRequest{
+		Title:      "Lead Thread",
+		Agent:      AgentAgy,
+		Model:      "gemini-3-pro",
+		AccessMode: AccessFull,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread lead: %v", err)
+	}
+	tokLead := srv.relayBridge.EnsureTokenSynced(runCtx, lead.ID)
+
+	// 1. Spawn a codex worker in a fresh isolated git worktree with a prompt.
+	spawnRes, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Agent:       "codex",
+		Title:       "Fix auth race",
+		Prompt:      "Investigate token refresh race and write regression tests.",
+		NewWorktree: true,
+		Branch:      "feat/fix-auth-race",
+		BaseBranch:  "main",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs new_worktree: %v", err)
+	}
+	if spawnRes.ThreadID == "" || spawnRes.PeerID == "" || spawnRes.Agent != "codex" || spawnRes.Branch != "feat/fix-auth-race" || spawnRes.Status != sample.StateWorking || spawnRes.Subscribed {
+		t.Fatalf("unexpected spawnRes: %+v", spawnRes)
+	}
+	if spawnRes.Model == "gemini-3-pro" {
+		t.Fatalf("cross-brand spawn must NOT inherit lead's agy model, got %q", spawnRes.Model)
+	}
+	if _, err := os.Stat(spawnRes.Dir); err != nil {
+		t.Fatalf("expected new git worktree dir %q to exist on disk: %v", spawnRes.Dir, err)
+	}
+
+	childTD, err := srv.runner.GetThread(runCtx, localSlug, spawnRes.ThreadID)
+	if err != nil {
+		t.Fatalf("GetThread spawned child: %v", err)
+	}
+	if len(childTD.Turns) == 0 || childTD.Turns[0].PeerOrigin == nil || !childTD.Turns[0].PeerOrigin.IsSpawn {
+		t.Fatalf("expected turn 0 with PeerOrigin.IsSpawn=true, got %+v", childTD.Turns)
+	}
+	if childTD.Turns[0].PeerOrigin.FromThreadID != lead.ID {
+		t.Fatalf("expected FromThreadID=%q, got %+v", lead.ID, childTD.Turns[0].PeerOrigin)
+	}
+	formatted := formatPeerModelPrompt(childTD.Turns[0].Prompt, childTD.Turns[0].PeerOrigin)
+	if !strings.HasPrefix(formatted, "[spawned by ") {
+		t.Fatalf("expected [spawned by ...] model prompt, got %q", formatted)
+	}
+
+	// 2. Same-brand spawn inherits lead's model when model is omitted.
+	sameRes, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Title: "Same brand worker",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs same brand: %v", err)
+	}
+	if sameRes.Agent != "agy" || sameRes.Model != "gemini-3-pro" || sameRes.Status != sample.StateIdle {
+		t.Fatalf("expected inherited agy + gemini-3-pro idle thread, got %+v", sameRes)
+	}
+
+	// 3. Explicit bogus dir MUST fail instead of silently falling back to main.
+	if _, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Dir: "/home/dev/does-not-exist-wt",
+	}); relay.AsRefusal(err).Code != relay.CodeInvalidArg {
+		t.Fatalf("expected invalid_argument for bogus dir, got %v", err)
+	}
+
+	// 4. Invalid branch for new_worktree MUST fail without leaving an orphan thread.
+	beforeThreads := len(srv.runner.ListThreads(runCtx, localSlug, ""))
+	if _, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		NewWorktree: true,
+		Branch:      "--bad-branch",
+	}); relay.AsRefusal(err).Code != relay.CodeInvalidArg {
+		t.Fatalf("expected invalid_argument for invalid branch, got %v", err)
+	}
+	if afterThreads := len(srv.runner.ListThreads(runCtx, localSlug, "")); afterThreads != beforeThreads {
+		t.Fatalf("failed git worktree spawn left an orphan thread: %d -> %d", beforeThreads, afterThreads)
+	}
+
+	// 5. Live access-mode downgrade on caller thread is enforced immediately in Workspace
+	//    even BEFORE the next SyncWorkspace tick: explicit full is refused, while omitted
+	//    access_mode seamlessly inherits the live downgraded plan mode!
+	planMode := AccessPlan
+	if _, err := srv.runner.UpdateThread(runCtx, localSlug, lead.ID, UpdateThreadRequest{AccessMode: &planMode}); err != nil {
+		t.Fatalf("UpdateThread lead -> plan: %v", err)
+	}
+	if _, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		AccessMode: "full",
+	}); relay.AsRefusal(err).Code != relay.CodeAccessEscalation {
+		t.Fatalf("expected live access_mode_escalation after lead switched to plan, got %v", err)
+	}
+	inheritedPlan, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Title: "Inherited Plan Thread",
+	})
+	if err != nil {
+		t.Fatalf("expected omitted access_mode after live downgrade to inherit plan, got %v", err)
+	}
+	if inheritedPlan.AccessMode != "plan" {
+		t.Fatalf("expected inherited access_mode=plan, got %+v", inheritedPlan)
+	}
+}
+
+func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real repose-hook MCP binary E2E in -short mode")
+	}
+	hookBin := os.Getenv("REPOSE_LIVE_HOOK_BIN")
+	if hookBin == "" {
+		hookBin = filepath.Join(t.TempDir(), "repose-hook")
+		build := exec.Command("go", "build", "-o", hookBin, "../../cmd/repose-hook")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build repose-hook: %v\n%s", err, out)
+		}
+	}
+
+	home := t.TempDir()
+	repo := filepath.Join(home, "demo-app")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=LiveTest",
+			"GIT_AUTHOR_EMAIL=live@repose.test",
+			"GIT_COMMITTER_NAME=LiveTest",
+			"GIT_COMMITTER_EMAIL=live@repose.test",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	runGit("add", "main.go")
+	runGit("commit", "-m", "initial commit")
+
+	sockDir := t.TempDir()
+	hooksSock := filepath.Join(sockDir, "hooks.sock")
+	bridgeSock := filepath.Join(sockDir, "relay.sock")
+
+	rl := relay.New(relay.Config{
+		Source:                  stubRelaySource{},
+		ProcRoot:                "/proc",
+		AllowedWorkspaceSockDir: sockDir,
+		VerifyWorkspaceCaller:   func(int) bool { return true },
+	})
+	hs := hooks.NewServer(hooksSock, os.Getgid(), func(string, string, string, string) {}, nil, nil)
+	hs.SetRelay(rl)
+	if err := hs.Listen(); err != nil {
+		t.Fatalf("hooks.Listen: %v", err)
+	}
+	go func() { _ = hs.Serve() }()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = hs.Close(shutCtx)
+	}()
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+	go rl.Run(runCtx)
+
+	srv := NewServer(Config{
+		RepoRoot:          repo,
+		HomeDir:           home,
+		ThreadsDir:        filepath.Join(sockDir, "threads"),
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.runner.simulateLocal = true
+	srv.runner.streamStepDelay = 5 * time.Millisecond
+	srv.relayBridge.testDaemonPIDs = []relay.WorkspaceDaemonPID{{PID: os.Getpid(), Agent: "agy"}}
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	localSlug := srv.fleet.LocalSlug()
+
+	// 1. Create lead thread via real Workspace HTTP API.
+	leadResp, err := http.Post(ts.URL+"/api/v1/machines/"+localSlug+"/threads", "application/json",
+		strings.NewReader(`{"title":"Lead Coordinator","agent":"agy","access_mode":"full"}`))
+	if err != nil {
+		t.Fatalf("POST lead thread: %v", err)
+	}
+	if leadResp.StatusCode != http.StatusCreated && leadResp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(leadResp.Body)
+		_ = leadResp.Body.Close()
+		t.Fatalf("POST lead thread status=%d: %s", leadResp.StatusCode, string(body))
+	}
+	var created struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.NewDecoder(leadResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode lead thread: %v", err)
+	}
+	_ = leadResp.Body.Close()
+	leadID := created.Thread.ID
+	if leadID == "" {
+		t.Fatalf("empty leadID from POST /threads")
+	}
+	leadTok := srv.relayBridge.EnsureTokenSynced(runCtx, leadID)
+	if len(leadTok) < 32 {
+		t.Fatalf("expected valid 256-bit leadTok, got len=%d", len(leadTok))
+	}
+
+	// 2. Spawn the REAL compiled `repose-hook mcp relay` binary over JSON-RPC stdio!
+	cmd := exec.Command(hookBin, "mcp", "relay")
+	cmd.Env = append(os.Environ(),
+		"REPOSE_HOOK_SOCKET="+hooksSock,
+		relaymcp.TokenEnvVar+"="+leadTok,
+	)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start repose-hook mcp relay: %v", err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+	reader := bufio.NewReader(stdout)
+	callMCP := func(id int, method string, params any) map[string]any {
+		t.Helper()
+		req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+		if params != nil {
+			req["params"] = params
+		}
+		raw, _ := json.Marshal(req)
+		if _, err := stdin.Write(append(raw, '\n')); err != nil {
+			t.Fatalf("write mcp %s: %v", method, err)
+		}
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read mcp %s: %v", method, err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(line, &out); err != nil {
+			t.Fatalf("decode mcp %s: %v (%s)", method, err, string(line))
+		}
+		return out
+	}
+	callTool := func(id int, name string, args map[string]any) (string, bool) {
+		t.Helper()
+		resp := callMCP(id, "tools/call", map[string]any{"name": name, "arguments": args})
+		res, _ := resp["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		content, _ := res["content"].([]any)
+		if len(content) == 0 {
+			return "", isErr
+		}
+		first, _ := content[0].(map[string]any)
+		txt, _ := first["text"].(string)
+		return txt, isErr
+	}
+
+	callMCP(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "agy-live-e2e"}})
+	listResp := callMCP(2, "tools/list", nil)
+	tools := listResp["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 4 {
+		t.Fatalf("expected 4 relay tools from real binary, got %d: %v", len(tools), tools)
+	}
+
+	// 3. Call agent_spawn over real MCP stdio with new_worktree=true + request_id + default notify=false!
+	spawnOut, isErr := callTool(3, "agent_spawn", map[string]any{
+		"agent":        "codex",
+		"title":        "Live Auth Fix",
+		"prompt":       "Audit token refresh and add regression coverage.",
+		"new_worktree": true,
+		"branch":       "feat/live-auth-fix",
+		"base_branch":  "main",
+		"request_id":   "live-spawn-001",
+	})
+	if isErr {
+		t.Fatalf("agent_spawn error: %s", spawnOut)
+	}
+	var sr relay.SpawnResult
+	if err := json.Unmarshal([]byte(spawnOut), &sr); err != nil {
+		t.Fatalf("unmarshal SpawnResult: %v (%s)", err, spawnOut)
+	}
+	if sr.ThreadID == "" || sr.PeerID == "" || sr.Branch != "feat/live-auth-fix" || sr.Status != sample.StateWorking || sr.Subscribed {
+		t.Fatalf("unexpected SpawnResult: %+v", sr)
+	}
+
+	// 4. Verify idempotent replay returns same thread_id with replayed=true.
+	replayOut, isErr := callTool(4, "agent_spawn", map[string]any{
+		"agent":        "codex",
+		"title":        "Live Auth Fix",
+		"prompt":       "Audit token refresh and add regression coverage.",
+		"new_worktree": true,
+		"branch":       "feat/live-auth-fix",
+		"base_branch":  "main",
+		"request_id":   "live-spawn-001",
+	})
+	if isErr {
+		t.Fatalf("replay agent_spawn error: %s", replayOut)
+	}
+	var rr relay.SpawnResult
+	if err := json.Unmarshal([]byte(replayOut), &rr); err != nil || !rr.Replayed || rr.ThreadID != sr.ThreadID {
+		t.Fatalf("expected replayed=true same thread_id, got %+v (raw=%s)", rr, replayOut)
+	}
+
+	// 5. Verify real git worktree exists on disk.
+	if wtList := runGit("worktree", "list"); !strings.Contains(wtList, "feat/live-auth-fix") {
+		t.Fatalf("git worktree list missing feat/live-auth-fix:\n%s", wtList)
+	}
+
+	// 6. Verify agents_list immediately sees the newly spawned thread.
+	agentsOut, isErr := callTool(5, "agents_list", map[string]any{})
+	if isErr || !strings.Contains(agentsOut, sr.ThreadID) {
+		t.Fatalf("agents_list missing %s: err=%v out=%s", sr.ThreadID, isErr, agentsOut)
+	}
+
+	// 7. Verify Workspace HTTP API shows PeerOrigin.IsSpawn=true on Turn 0.
+	tdResp, err := http.Get(ts.URL + "/api/v1/machines/" + localSlug + "/threads/" + sr.ThreadID)
+	if err != nil {
+		t.Fatalf("GET spawned thread: %v", err)
+	}
+	tdBytes, _ := io.ReadAll(tdResp.Body)
+	_ = tdResp.Body.Close()
+	if !strings.Contains(string(tdBytes), `"is_spawn":true`) {
+		t.Fatalf("spawned thread JSON missing is_spawn:true:\n%s", string(tdBytes))
+	}
+
+	// 8. Verify live Plan downgrade blocks full escalation and inherits plan when omitted.
+	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/machines/"+localSlug+"/threads/"+leadID,
+		strings.NewReader(`{"access_mode":"plan"}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatalf("PATCH lead -> plan: %v", err)
+	}
+	_ = patchResp.Body.Close()
+
+	escOut, isErr := callTool(6, "agent_spawn", map[string]any{"access_mode": "full"})
+	if !isErr || !strings.Contains(escOut, "cannot spawn a full thread from a plan thread") {
+		t.Fatalf("expected escalation refusal, got err=%v out=%s", isErr, escOut)
+	}
+
+	planOut, isErr := callTool(7, "agent_spawn", map[string]any{"title": "Read-only child"})
+	if isErr || !strings.Contains(planOut, `"access_mode":"plan"`) || !strings.Contains(planOut, `"status":"idle"`) {
+		t.Fatalf("expected inherited plan idle child, got err=%v out=%s", isErr, planOut)
+	}
+	var planSR relay.SpawnResult
+	if err := json.Unmarshal([]byte(planOut), &planSR); err != nil {
+		t.Fatalf("unmarshal planSR: %v", err)
+	}
+
+	// 9. Follow-up agent_send over real MCP stdio to the newly spawned idle thread.
+	sendOut, isErr := callTool(8, "agent_send", map[string]any{
+		"to":   planSR.PeerID,
+		"text": "Review the architecture notes only.",
+	})
+	if isErr || !strings.Contains(sendOut, `"state":"delivered"`) {
+		t.Fatalf("agent_send to spawned thread failed: err=%v out=%s", isErr, sendOut)
+	}
+
+	// 10. Opt-in notify=true spawn delivers turn_ended to real agent_wait over MCP stdio!
+	watchOut, isErr := callTool(9, "agent_spawn", map[string]any{
+		"title":  "Watched worker",
+		"prompt": "Finish quick task",
+		"notify": true,
+	})
+	if isErr || !strings.Contains(watchOut, `"subscribed":true`) {
+		t.Fatalf("notify=true spawn failed: err=%v out=%s", isErr, watchOut)
+	}
+	var watchSR relay.SpawnResult
+	if err := json.Unmarshal([]byte(watchOut), &watchSR); err != nil {
+		t.Fatalf("unmarshal watchSR: %v", err)
+	}
+	waitOut, isErr := callTool(10, "agent_wait", map[string]any{
+		"from":      watchSR.PeerID,
+		"timeout_s": 10,
+	})
+	if isErr || !strings.Contains(waitOut, `"kind":"turn_ended"`) || !strings.Contains(waitOut, watchSR.PeerID) {
+		t.Fatalf("expected turn_ended from notify=true spawned thread, got err=%v out=%s", isErr, waitOut)
+	}
+
+	t.Logf("LIVE MCP BINARY E2E PASSED: spawned=%s (branch=%s), planChild=%s, watched=%s (turn_ended=%s)",
+		sr.ThreadID, sr.Branch, planSR.ThreadID, watchSR.ThreadID, waitOut)
 }

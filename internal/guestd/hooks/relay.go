@@ -44,13 +44,19 @@ type WorkspaceRelay interface {
 	ObserveWorkspaceTurn(pid int, ev relay.WorkspaceTurnEvent) error
 }
 
+// SpawnRelay is an optional extension of Relay for agent_spawn (DECISIONS I-2604).
+type SpawnRelay interface {
+	SpawnAs(ctx context.Context, caller relay.Caller, req relay.SpawnRequest) (relay.SpawnResult, error)
+}
+
 // SetRelay serves GET /relay/agents, POST /relay/send, POST /relay/wait,
-// and (when supported) POST /relay/workspace/sync and POST /relay/workspace/turn
-// from rl. Without it the catch-all refuses them, which `repose-mcp relay`
-// reports as a base without the relay.
+// POST /relay/spawn (when supported), and (when supported) POST /relay/workspace/sync
+// and POST /relay/workspace/turn from rl. Without it the catch-all refuses them,
+// which `repose-mcp relay` reports as a base without the relay.
 func (s *Server) SetRelay(rl Relay) {
 	cr, hasCaller := rl.(CallerRelay)
 	wr, hasWS := rl.(WorkspaceRelay)
+	sr, hasSpawn := rl.(SpawnRelay)
 
 	s.mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, r *http.Request) {
 		var (
@@ -103,6 +109,20 @@ func (s *Server) SetRelay(rl Relay) {
 		}
 		relayAnswer(w, out, err)
 	})
+	if hasSpawn {
+		s.mux.HandleFunc("POST /relay/spawn", func(w http.ResponseWriter, r *http.Request) {
+			var req relay.SpawnRequest
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) != nil {
+				s.reject(w, r, http.StatusBadRequest, "malformed_json")
+				return
+			}
+			// Creating a git worktree and waking repose-workspace can exceed the
+			// default short hook write timeout.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+			out, err := sr.SpawnAs(r.Context(), callerOf(r), req)
+			relayAnswer(w, out, err)
+		})
+	}
 	if hasWS {
 		s.mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, r *http.Request) {
 			var req relay.WorkspaceSyncRequest

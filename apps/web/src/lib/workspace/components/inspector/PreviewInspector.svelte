@@ -68,6 +68,9 @@
 	let stageEl: HTMLDivElement | undefined = $state();
 	let stageWidth = $state<number>(0);
 	let stageHeight = $state<number>(0);
+	let omniboxEl: HTMLElement | undefined = $state();
+	let omniboxWidth = $state<number>(0);
+	const compactToolbar = $derived(!isMobile && omniboxWidth > 0 && omniboxWidth < 480);
 
 	const isExplicitPortSelection = $derived(
 		userPickedPort || workspaceStore.previewPortUserPicked
@@ -369,6 +372,18 @@
 		return () => ro.disconnect();
 	});
 
+	$effect(() => {
+		const el = omniboxEl;
+		if (!el || typeof ResizeObserver === 'undefined') return;
+		const update = () => {
+			omniboxWidth = el.clientWidth;
+		};
+		update();
+		const ro = new ResizeObserver(update);
+		ro.observe(el);
+		return () => ro.disconnect();
+	});
+
 	async function retryPreview(): Promise<void> {
 		await refreshPortsNow();
 		reloadPreview();
@@ -559,7 +574,11 @@
 {/snippet}
 
 <section class="ws-preview-root" aria-label="App preview">
-	<header class="ws-omnibox">
+	<header
+		class="ws-omnibox"
+		class:is-compact-toolbar={compactToolbar}
+		bind:this={omniboxEl}
+	>
 		<div class="ws-omnibox-left">
 			{@render portPicker(false)}
 		</div>
@@ -642,17 +661,23 @@
 				<button
 					type="button"
 					class="ws-ask-btn ws-interactive"
+					class:is-icon-only={compactToolbar && !capturing}
 					disabled={capturing}
 					aria-busy={capturing}
+					aria-label={capturing ? 'Capturing screenshot' : 'Capture screenshot and ask agent'}
 					onclick={() => void askAgentAboutPreview()}
 					title="Capture screenshot and ask agent"
 				>
 					{#if capturing}
 						<span class="ws-arc-spinner" aria-hidden="true"></span>
-						<span>Capturing…</span>
+						{#if !compactToolbar}
+							<span>Capturing…</span>
+						{/if}
 					{:else}
 						<Icons name="camera" size={13} />
-						<span>Ask agent</span>
+						{#if !compactToolbar}
+							<span>Ask agent</span>
+						{/if}
 					{/if}
 				</button>
 			{/if}
@@ -945,6 +970,15 @@
 		border-bottom: 1px solid var(--ws-border-strong);
 	}
 
+	.ws-omnibox.is-compact-toolbar {
+		padding: 0 8px;
+		gap: 6px;
+	}
+
+	.ws-omnibox.is-compact-toolbar .ws-omnibox-right {
+		gap: 4px;
+	}
+
 	.ws-omnibox-left,
 	.ws-omnibox-right {
 		display: flex;
@@ -955,6 +989,7 @@
 
 	.ws-omnibox-left {
 		flex: 1 1 auto;
+		min-width: 78px;
 	}
 
 	.ws-omnibox-right {
@@ -1248,6 +1283,11 @@
 		font-weight: 500;
 		white-space: nowrap;
 		cursor: pointer;
+	}
+
+	.ws-ask-btn.is-icon-only {
+		width: var(--ws-btn-sm-h, 28px);
+		padding: 0;
 	}
 
 	.ws-ask-btn:disabled {

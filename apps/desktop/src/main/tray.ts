@@ -44,6 +44,8 @@ export interface TrayCallbacks {
 	applyUpdate?: () => void;
 	setUpdateChannel?: (channel: UpdateChannel) => void;
 	copyDiagnosticInfo?: () => void;
+	/** Opens the in-app Updates & version dialog. */
+	openUpdates?: () => void;
 	quit: () => void;
 }
 
@@ -274,6 +276,12 @@ export class DesktopTray {
 							click: () => this.callbacks.setUpdateChannel?.('nightly')
 						}
 					]
+				});
+			}
+			if (this.callbacks.openUpdates) {
+				items.push({
+					label: 'Updates & Version…',
+					click: () => this.callbacks.openUpdates?.()
 				});
 			}
 			items.push({ type: 'separator' });

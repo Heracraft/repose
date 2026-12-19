@@ -72,7 +72,32 @@ export interface OtaUpdateStatus {
 	upgradeHint?: string;
 	progressPct?: number;
 	error?: string;
+	/** Stable reason for `error`, for the words a person reads. `error` stays for diagnostics. */
+	errorCode?: UpdateErrorCode;
 	checkedAt?: number;
+	/** `publishedAt` of the manifest that named `latestVersion`. */
+	publishedAt?: string;
+	/** Download size in bytes of this platform's asset for `latestVersion`. */
+	assetSize?: number;
+	/** Portable Linux: the version the `previous` symlink points to. */
+	previousVersion?: string;
+	/** Portable Linux: builds under `<installRoot>/versions/`, newest first. */
+	installedVersions?: InstalledVersion[];
+	/** The version background checks leave alone (`otaSkippedVersion`). */
+	skippedVersion?: string;
+	/** `crash`: two failed startups rolled it back. `manual`: the user went back from it. */
+	skippedReason?: 'crash' | 'manual';
+	daemonVersion?: string;
+}
+
+export type UpdateErrorCode = 'network' | 'verification' | 'failed';
+
+export interface InstalledVersion {
+	version: string;
+	/** The `current` symlink points here: this build starts next. */
+	current: boolean;
+	/** The `previous` symlink points here. */
+	previous: boolean;
 }
 
 export interface BootLatchOutcome {
@@ -106,6 +131,7 @@ export interface DesktopUpdaterOptions {
 	diagLog?: DiagLogger;
 	macAutoUpdater?: MacSquirrelBridge;
 	relaunchApp?: (execPath?: string) => void;
+	getDaemonVersion?: () => string | undefined;
 	initialCheckDelayMs?: number;
 	pollIntervalMs?: number;
 	healthyConfirmDelayMs?: number;
@@ -115,6 +141,72 @@ const DEFAULT_INITIAL_CHECK_DELAY_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_HEALTHY_CONFIRM_DELAY_MS = 10_000;
 const RELEASES_PAGE_URL = 'https://github.com/Heracraft/repose-desktop/releases';
+/** Builds kept under `<installRoot>/versions/` on portable Linux. */
+export const MAX_INSTALLED_VERSIONS = 5;
+const VERSION_DIR_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+const NETWORK_ERRNO_RE =
+	/^(?:ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)$/;
+
+class OtaTransferError extends Error {
+	constructor(
+		readonly code: UpdateErrorCode,
+		message: string
+	) {
+		super(message);
+		this.name = 'OtaTransferError';
+	}
+}
+
+function updateErrorCode(err: unknown): UpdateErrorCode {
+	if (err instanceof OtaManifestError) return 'verification';
+	if (err instanceof OtaTransferError) return err.code;
+	const errno = (err as NodeJS.ErrnoException | null)?.code;
+	if (typeof errno === 'string' && NETWORK_ERRNO_RE.test(errno)) return 'network';
+	return 'failed';
+}
+
+function isVersionDirName(name: string): boolean {
+	return name.length <= 64 && VERSION_DIR_RE.test(name);
+}
+
+function symlinkVersion(linkPath: string): string | undefined {
+	try {
+		const name = path.basename(fs.readlinkSync(linkPath));
+		return isVersionDirName(name) ? name : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Lists the builds a portable Linux install holds, newest first, and which
+ * ones the `current` and `previous` symlinks point to.
+ */
+export function scanInstalledVersions(installRoot: string): {
+	installedVersions: InstalledVersion[];
+	previousVersion?: string;
+} {
+	const current = symlinkVersion(path.join(installRoot, 'current'));
+	const previous = symlinkVersion(path.join(installRoot, 'previous'));
+	let names: string[] = [];
+	try {
+		names = fs
+			.readdirSync(path.join(installRoot, 'versions'), { withFileTypes: true })
+			.filter((entry) => entry.isDirectory() && isVersionDirName(entry.name))
+			.map((entry) => entry.name);
+	} catch {
+		// No versions directory: nothing installed side by side.
+	}
+	names.sort((a, b) => compareVersion(b, a));
+	return {
+		installedVersions: names.map((version) => ({
+			version,
+			current: version === current,
+			previous: version === previous
+		})),
+		...(previous && names.includes(previous) ? { previousVersion: previous } : {})
+	};
+}
 
 function isDirWritable(dir: string): boolean {
 	try {
@@ -356,7 +448,7 @@ function fetchBuffer(url: string, maxBytes: number, redirectsLeft = 5): Promise<
 				}
 				if (status !== 200) {
 					res.resume();
-					reject(new Error(`HTTP ${status} fetching ${parsed.pathname}`));
+					reject(new OtaTransferError('network', `HTTP ${status} fetching ${parsed.pathname}`));
 					return;
 				}
 				const chunks: Buffer[] = [];
@@ -375,7 +467,7 @@ function fetchBuffer(url: string, maxBytes: number, redirectsLeft = 5): Promise<
 			}
 		);
 		req.setTimeout(30_000, () => {
-			req.destroy(new Error('OTA fetch timed out'));
+			req.destroy(new OtaTransferError('network', 'OTA fetch timed out'));
 		});
 		req.on('error', reject);
 	});
@@ -407,7 +499,7 @@ function downloadFileWithCap(
 				}
 				if (status !== 200) {
 					res.resume();
-					reject(new Error(`HTTP ${status} downloading update asset`));
+					reject(new OtaTransferError('network', `HTTP ${status} downloading update asset`));
 					return;
 				}
 				const contentLen = Number(res.headers['content-length'] || 0);
@@ -452,7 +544,7 @@ function downloadFileWithCap(
 			}
 		);
 		req.setTimeout(120_000, () => {
-			req.destroy(new Error('Update asset download timed out'));
+			req.destroy(new OtaTransferError('network', 'Update asset download timed out'));
 		});
 		req.on('error', reject);
 	});
@@ -473,6 +565,10 @@ export class DesktopUpdater {
 	private macFeedServer: http.Server | null = null;
 	private stagedVersion: string | null = null;
 	private stopped = false;
+	/** Set once switchVersion has moved `current`; no download may move it again before the relaunch. */
+	private switchingVersion = false;
+	/** The channel the running build came from, which a channel change is measured against. */
+	private readonly runningChannel: UpdateChannel;
 
 	constructor(private readonly opts: DesktopUpdaterOptions) {
 		this.platform = opts.platform ?? process.platform;
@@ -489,6 +585,9 @@ export class DesktopUpdater {
 			isMacCodeSigned: opts.isMacCodeSigned
 		});
 
+		this.runningChannel =
+			this.ownership.channel ?? (opts.currentVersion.includes('-') ? 'nightly' : 'stable');
+
 		const initialChannel = this.resolveInitialChannel();
 		this.status = {
 			phase: 'idle',
@@ -496,8 +595,62 @@ export class DesktopUpdater {
 			currentVersion: opts.currentVersion,
 			installMode: this.ownership.managedBy,
 			selfUpdatable: this.ownership.selfUpdatable,
-			...(this.ownership.upgradeHint ? { upgradeHint: this.ownership.upgradeHint } : {})
+			...(this.ownership.upgradeHint ? { upgradeHint: this.ownership.upgradeHint } : {}),
+			...this.localFacts()
 		};
+	}
+
+	private get isPortableLinux(): boolean {
+		return (
+			this.platform === 'linux' &&
+			this.ownership.managedBy === 'portable' &&
+			Boolean(this.ownership.installRoot)
+		);
+	}
+
+	/**
+	 * What this machine holds, read from disk: the installed builds and the
+	 * version background checks leave alone. Every key is present so a merge
+	 * into the status clears what no longer holds.
+	 */
+	private localFacts(): Pick<
+		OtaUpdateStatus,
+		'installedVersions' | 'previousVersion' | 'skippedVersion' | 'skippedReason'
+	> {
+		const prefs = readRuntimePrefs(this.opts.userDataDir);
+		const skipped =
+			prefs.otaSkippedVersion && prefs.otaSkippedVersion !== this.opts.currentVersion
+				? prefs.otaSkippedVersion
+				: undefined;
+		const installed =
+			this.isPortableLinux && this.ownership.installRoot
+				? scanInstalledVersions(this.ownership.installRoot)
+				: undefined;
+		return {
+			installedVersions: installed?.installedVersions,
+			previousVersion: installed?.previousVersion,
+			skippedVersion: skipped,
+			skippedReason: skipped ? (prefs.otaSkippedReason ?? 'crash') : undefined
+		};
+	}
+
+	private lastSeqFor(channel: UpdateChannel): number {
+		const prefs = readRuntimePrefs(this.opts.userDataDir);
+		if (prefs.otaLastSeqByChannel) return prefs.otaLastSeqByChannel[channel] ?? 0;
+		// Before the first channel change the one recorded seq belongs to the channel in use.
+		return prefs.otaLastSeq ?? 0;
+	}
+
+	private recordSeq(channel: UpdateChannel, seq: number): void {
+		const prefs = readRuntimePrefs(this.opts.userDataDir);
+		updateRuntimePrefs(
+			{
+				// Kept for one release: a build from before per-channel seqs reads this.
+				otaLastSeq: seq,
+				otaLastSeqByChannel: { ...prefs.otaLastSeqByChannel, [channel]: seq }
+			},
+			this.opts.userDataDir
+		);
 	}
 
 	private resolveInitialChannel(): UpdateChannel {
@@ -532,7 +685,8 @@ export class DesktopUpdater {
 	}
 
 	getStatus(): OtaUpdateStatus {
-		return { ...this.status };
+		const daemonVersion = this.opts.getDaemonVersion?.();
+		return { ...this.status, ...(daemonVersion ? { daemonVersion } : {}) };
 	}
 
 	getInstallOwnership(): InstallOwnership {
@@ -563,14 +717,59 @@ export class DesktopUpdater {
 		if (channel !== 'stable' && channel !== 'nightly') {
 			return this.getStatus();
 		}
-		updateRuntimePrefs({ updateChannel: channel }, this.opts.userDataDir);
+		const previousChannel = this.status.channel;
+		if (channel === previousChannel) {
+			return this.getStatus();
+		}
+		const prefs = readRuntimePrefs(this.opts.userDataDir);
+		updateRuntimePrefs(
+			{
+				updateChannel: channel,
+				// The one seq recorded so far was the old channel's; the new channel starts its own.
+				...(prefs.otaLastSeqByChannel
+					? {}
+					: { otaLastSeqByChannel: { [previousChannel]: prefs.otaLastSeq ?? 0 } })
+			},
+			this.opts.userDataDir
+		);
 		this.opts.diagLog?.log('ota_channel_changed', { channel });
+		// A build downloaded from the old channel must not start on the next launch.
+		if (this.stagedVersion && !this.unstagePortableUpdate()) {
+			// Squirrel.Mac installs what it holds when the app quits; say so.
+			return this.emitStatus({ channel });
+		}
 		return this.emitStatus({
 			channel,
 			phase: 'idle',
 			latestVersion: undefined,
-			error: undefined
+			releaseUrl: undefined,
+			publishedAt: undefined,
+			assetSize: undefined,
+			progressPct: undefined,
+			error: undefined,
+			errorCode: undefined,
+			...this.localFacts()
 		});
+	}
+
+	/**
+	 * Points `current` back at the running build and forgets the downloaded
+	 * one. Returns false where a staged update cannot be taken back (macOS).
+	 */
+	private unstagePortableUpdate(): boolean {
+		const root = this.ownership.installRoot;
+		if (!this.isPortableLinux || !root) return false;
+		const runningTarget = path.join('versions', this.opts.currentVersion);
+		try {
+			if (!fs.statSync(path.join(root, runningTarget)).isDirectory()) return false;
+			atomicSymlinkReplace(runningTarget, path.join(root, 'current'));
+		} catch {
+			return false;
+		}
+		this.clearPendingLatch();
+		this.opts.diagLog?.log('ota_unstaged', { version: this.stagedVersion ?? '' });
+		this.stagedVersion = null;
+		return true;
 	}
 
 	shouldAutoCheck(): boolean {
@@ -587,7 +786,11 @@ export class DesktopUpdater {
 			const ver = fs.readFileSync(this.skippedVersionPath, 'utf8').trim();
 			fs.rmSync(this.skippedVersionPath, { force: true });
 			if (!ver) return undefined;
-			updateRuntimePrefs({ otaSkippedVersion: ver }, this.opts.userDataDir);
+			updateRuntimePrefs(
+				{ otaSkippedVersion: ver, otaSkippedReason: 'crash' },
+				this.opts.userDataDir
+			);
+			this.status = { ...this.status, ...this.localFacts() };
 			this.opts.diagLog?.log('ota_wrapper_rollback_consumed', { skipped: ver });
 			return ver;
 		} catch {
@@ -673,7 +876,10 @@ export class DesktopUpdater {
 			const prevTarget = fs.readlinkSync(previousLink);
 			atomicSymlinkReplace(prevTarget, currentLink);
 			this.clearPendingLatch();
-			updateRuntimePrefs({ otaSkippedVersion: latch.to }, this.opts.userDataDir);
+			updateRuntimePrefs(
+				{ otaSkippedVersion: latch.to, otaSkippedReason: 'crash' },
+				this.opts.userDataDir
+			);
 			return true;
 		} catch {
 			return false;
@@ -785,7 +991,15 @@ export class DesktopUpdater {
 
 	async checkForUpdates(opts?: { background?: boolean }): Promise<OtaUpdateStatus> {
 		if (this.checkingPromise) return this.checkingPromise;
-		this.checkingPromise = this.runCheck(Boolean(opts?.background)).finally(() => {
+		const run = async (): Promise<OtaUpdateStatus> => {
+			for (;;) {
+				const channel = this.status.channel;
+				const result = await this.runCheck(Boolean(opts?.background));
+				// The channel changed while this ran: the answer is for the old one, so ask again.
+				if (this.status.channel === channel || this.stopped) return result;
+			}
+		};
+		this.checkingPromise = run().finally(() => {
 			this.checkingPromise = null;
 		});
 		return this.checkingPromise;
@@ -794,7 +1008,12 @@ export class DesktopUpdater {
 	private async runCheck(background: boolean): Promise<OtaUpdateStatus> {
 		const channel = this.status.channel;
 		const platformKey = currentPlatformArchKey(this.platform, this.arch);
-		this.emitStatus({ phase: 'checking', error: undefined });
+		this.emitStatus({
+			phase: 'checking',
+			error: undefined,
+			errorCode: undefined,
+			...this.localFacts()
+		});
 		this.opts.diagLog?.log('ota_check_start', { channel, background });
 
 		try {
@@ -808,22 +1027,63 @@ export class DesktopUpdater {
 			const prefs = readRuntimePrefs(this.opts.userDataDir);
 			const manifest = parseAndVerifyManifest(manifestBytes, sigBytes, {
 				expectedChannel: channel,
-				lastSeq: prefs.otaLastSeq ?? 0,
+				lastSeq: this.lastSeqFor(channel),
 				pubKeyPem: this.pubKeyPem,
 				allowCustomUrlOrigin: allowCustomOrigin
 			});
 
 			const releaseUrl = manifest.notesUrl || RELEASES_PAGE_URL;
-			if (compareVersion(manifest.version, this.opts.currentVersion) <= 0) {
+			const asset = platformKey ? manifest.assets[platformKey] : undefined;
+			const found = {
+				latestVersion: manifest.version,
+				releaseUrl,
+				publishedAt: manifest.publishedAt,
+				assetSize: asset?.size
+			};
+
+			// The same build is already downloaded: one download per version, however often we poll.
+			if (this.stagedVersion === manifest.version) {
+				return this.emitStatus({
+					phase: 'ready',
+					...found,
+					progressPct: 100,
+					checkedAt: Date.now(),
+					...this.localFacts()
+				});
+			}
+
+			// A lower version is an update only when the user moved to the channel it
+			// comes from: Stable chosen while a Nightly runs. The signature and that
+			// channel's own seq still gate it. A package manager decides its own
+			// channel, so its installs never cross.
+			const cmp = compareVersion(manifest.version, this.opts.currentVersion);
+			const packageManaged =
+				!this.ownership.selfUpdatable &&
+				this.ownership.managedBy !== 'dmg' &&
+				this.ownership.managedBy !== 'unknown';
+			const crossGrade = cmp < 0 && this.runningChannel !== channel && !packageManaged;
+			if (cmp === 0 || (cmp < 0 && !crossGrade)) {
 				this.opts.diagLog?.log('ota_up_to_date', {
 					current: this.opts.currentVersion,
 					latest: manifest.version
 				});
+				// The channel went back to the running build: drop the download that no longer applies.
+				if (this.stagedVersion && !this.unstagePortableUpdate()) {
+					return this.emitStatus({ phase: 'ready', checkedAt: Date.now() });
+				}
 				return this.emitStatus({
 					phase: 'up-to-date',
-					latestVersion: manifest.version,
-					releaseUrl,
-					checkedAt: Date.now()
+					...found,
+					progressPct: undefined,
+					checkedAt: Date.now(),
+					...this.localFacts()
+				});
+			}
+			if (crossGrade) {
+				this.opts.diagLog?.log('ota_channel_cross_grade', {
+					channel,
+					current: this.opts.currentVersion,
+					latest: manifest.version
 				});
 			}
 
@@ -832,13 +1092,11 @@ export class DesktopUpdater {
 				this.opts.diagLog?.log('ota_skipped_bad_version', { version: manifest.version });
 				return this.emitStatus({
 					phase: 'available',
-					latestVersion: manifest.version,
-					releaseUrl,
+					...found,
 					checkedAt: Date.now()
 				});
 			}
 
-			const asset = platformKey ? manifest.assets[platformKey] : undefined;
 			if (!asset || !this.ownership.selfUpdatable) {
 				this.opts.diagLog?.log('ota_available_manual', {
 					version: manifest.version,
@@ -846,8 +1104,7 @@ export class DesktopUpdater {
 				});
 				return this.emitStatus({
 					phase: 'available',
-					latestVersion: manifest.version,
-					releaseUrl,
+					...found,
 					upgradeHint: this.ownership.upgradeHint,
 					checkedAt: Date.now()
 				});
@@ -863,17 +1120,17 @@ export class DesktopUpdater {
 
 			return this.emitStatus({
 				phase: 'available',
-				latestVersion: manifest.version,
-				releaseUrl,
+				...found,
 				checkedAt: Date.now()
 			});
 		} catch (err) {
 			if (err instanceof OtaManifestError && err.code === 'halted') {
 				this.opts.diagLog?.log('ota_halted', { channel });
 				return this.emitStatus({
-					phase: 'up-to-date',
+					phase: this.stagedVersion ? 'ready' : 'up-to-date',
 					checkedAt: Date.now(),
-					error: undefined
+					error: undefined,
+					errorCode: undefined
 				});
 			}
 			const msg = err instanceof Error ? err.message : 'Update check failed';
@@ -881,10 +1138,23 @@ export class DesktopUpdater {
 				channel,
 				code: err instanceof OtaManifestError ? err.code : 'network_or_io'
 			});
+			// A build already downloaded is still ready, whatever this check ran into.
+			if (this.stagedVersion) {
+				return this.emitStatus({
+					phase: 'ready',
+					latestVersion: this.stagedVersion,
+					progressPct: 100,
+					error: undefined,
+					errorCode: undefined
+				});
+			}
 			return this.emitStatus({
 				phase: 'error',
 				error: msg,
-				checkedAt: Date.now()
+				errorCode: updateErrorCode(err),
+				progressPct: undefined,
+				checkedAt: Date.now(),
+				...this.localFacts()
 			});
 		}
 	}
@@ -908,6 +1178,8 @@ export class DesktopUpdater {
 			phase: 'downloading',
 			latestVersion: manifest.version,
 			releaseUrl,
+			publishedAt: manifest.publishedAt,
+			assetSize: asset.size,
 			progressPct: 0
 		});
 
@@ -917,14 +1189,24 @@ export class DesktopUpdater {
 
 		try {
 			await downloadFileWithCap(asset.url, partPath, Math.min(asset.size, MAX_OTA_ASSET_BYTES), (pct) => {
-				this.emitStatus({ progressPct: pct });
+				if (pct !== this.status.progressPct) this.emitStatus({ progressPct: pct });
 			});
 			const shaOk = await verifyFileSha256(partPath, asset.sha256);
 			if (!shaOk) {
 				fs.rmSync(partPath, { force: true });
-				throw new Error('Downloaded update archive failed SHA-256 verification');
+				throw new OtaTransferError(
+					'verification',
+					'Downloaded update archive failed SHA-256 verification'
+				);
 			}
 			fs.renameSync(partPath, archivePath);
+
+			// The user picked the other channel, or another installed build, during the
+			// download: this build is not the one they want, and `current` is theirs.
+			if (this.status.channel !== manifest.channel || this.switchingVersion) {
+				fs.rmSync(archivePath, { force: true });
+				return this.getStatus();
+			}
 
 			const versionsDir = path.join(installRoot, 'versions');
 			fs.mkdirSync(versionsDir, { recursive: true });
@@ -972,17 +1254,16 @@ export class DesktopUpdater {
 				installRoot
 			});
 
+			this.recordSeq(manifest.channel, manifest.seq);
 			updateRuntimePrefs(
-				{
-					otaLastSeq: manifest.seq,
-					otaSkippedVersion: undefined
-				},
+				{ otaSkippedVersion: undefined, otaSkippedReason: undefined },
 				this.opts.userDataDir
 			);
 
 			// Clean staging archive after verified atomic swap.
 			fs.rmSync(archivePath, { force: true });
 			this.stagedVersion = manifest.version;
+			this.pruneInstalledVersions(installRoot, [manifest.version, this.opts.currentVersion]);
 			this.opts.diagLog?.log('ota_staged_ready', {
 				version: manifest.version,
 				seq: manifest.seq,
@@ -994,13 +1275,129 @@ export class DesktopUpdater {
 				latestVersion: manifest.version,
 				releaseUrl,
 				progressPct: 100,
-				checkedAt: Date.now()
+				checkedAt: Date.now(),
+				...this.localFacts()
 			});
 		} catch (err) {
 			fs.rmSync(partPath, { force: true });
 			fs.rmSync(archivePath, { force: true });
 			throw err;
 		}
+	}
+
+	/**
+	 * Keeps `<installRoot>/versions/` at MAX_INSTALLED_VERSIONS builds: the ones
+	 * `current` and `previous` point to and those in `keep` always stay, then the
+	 * newest. Extraction leftovers from an interrupted update go too.
+	 */
+	private pruneInstalledVersions(installRoot: string, keep: readonly string[]): void {
+		const versionsDir = path.join(installRoot, 'versions');
+		let removed = 0;
+		try {
+			const protectedNames = new Set<string>(keep);
+			for (const link of ['current', 'previous']) {
+				const name = symlinkVersion(path.join(installRoot, link));
+				if (name) protectedNames.add(name);
+			}
+			const entries = fs.readdirSync(versionsDir, { withFileTypes: true });
+			const installed = entries
+				.filter((entry) => entry.isDirectory() && isVersionDirName(entry.name))
+				.map((entry) => entry.name)
+				.sort((a, b) => compareVersion(b, a));
+			const kept = new Set(installed.filter((name) => protectedNames.has(name)));
+			for (const name of installed) {
+				if (kept.size >= MAX_INSTALLED_VERSIONS) break;
+				kept.add(name);
+			}
+			for (const name of installed) {
+				if (kept.has(name)) continue;
+				fs.rmSync(path.join(versionsDir, name), { recursive: true, force: true });
+				removed += 1;
+			}
+			for (const entry of entries) {
+				if (entry.isDirectory() && entry.name.startsWith('.staging-')) {
+					fs.rmSync(path.join(versionsDir, entry.name), { recursive: true, force: true });
+				}
+			}
+		} catch {
+			// A build that would not delete stays for the next update to remove.
+		}
+		if (removed > 0) {
+			this.opts.diagLog?.log('ota_versions_pruned', { removed });
+		}
+	}
+
+	/**
+	 * Portable Linux: restarts on another build already under
+	 * `<installRoot>/versions/`. `previous` becomes the build being left, so the
+	 * way back stays one step away.
+	 */
+	switchVersion(version: string): { ok: boolean; error?: string } {
+		const root = this.ownership.installRoot;
+		if (!this.isPortableLinux || !this.ownership.selfUpdatable || !root) {
+			return { ok: false, error: 'This install holds one version' };
+		}
+		if (typeof version !== 'string' || !isVersionDirName(version)) {
+			return { ok: false, error: 'Unknown version' };
+		}
+		if (version === this.opts.currentVersion) {
+			return { ok: false, error: 'Already running this version' };
+		}
+		const versionsDir = path.join(root, 'versions');
+		const targetDir = path.join(versionsDir, version);
+		try {
+			// A real directory of that exact name, directly under versions/, and not a link out of it.
+			if (
+				!fs.lstatSync(targetDir).isDirectory() ||
+				fs.realpathSync(targetDir) !== path.join(fs.realpathSync(versionsDir), version)
+			) {
+				return { ok: false, error: 'Unknown version' };
+			}
+		} catch {
+			return { ok: false, error: 'Unknown version' };
+		}
+
+		try {
+			const runningTarget = path.join('versions', this.opts.currentVersion);
+			if (fs.existsSync(path.join(root, runningTarget))) {
+				atomicSymlinkReplace(runningTarget, path.join(root, 'previous'));
+			}
+			atomicSymlinkReplace(path.join('versions', version), path.join(root, 'current'));
+		} catch {
+			return { ok: false, error: 'Could not switch versions' };
+		}
+
+		// The latch guards the update being left; it must not roll this choice back.
+		this.clearPendingLatch();
+		this.stagedVersion = null;
+		this.switchingVersion = true;
+
+		const prefs = readRuntimePrefs(this.opts.userDataDir);
+		if (prefs.otaSkippedVersion === version) {
+			// Trying the skipped build again by hand.
+			updateRuntimePrefs(
+				{ otaSkippedVersion: undefined, otaSkippedReason: undefined },
+				this.opts.userDataDir
+			);
+		} else if (
+			compareVersion(version, this.opts.currentVersion) < 0 &&
+			(!prefs.otaSkippedVersion ||
+				compareVersion(prefs.otaSkippedVersion, this.opts.currentVersion) < 0)
+		) {
+			// Going back: without this the next background check reinstalls the build just left.
+			updateRuntimePrefs(
+				{ otaSkippedVersion: this.opts.currentVersion, otaSkippedReason: 'manual' },
+				this.opts.userDataDir
+			);
+		}
+
+		this.opts.diagLog?.log('ota_switch_version', {
+			from: this.opts.currentVersion,
+			to: version
+		});
+		const wrapper = path.join(root, 'current', 'repose-desktop');
+		this.opts.relaunchApp?.(fs.existsSync(wrapper) ? wrapper : undefined);
+		return { ok: true };
 	}
 
 	private async stageMacOsUpdate(
@@ -1021,6 +1418,8 @@ export class DesktopUpdater {
 			phase: 'downloading',
 			latestVersion: manifest.version,
 			releaseUrl,
+			publishedAt: manifest.publishedAt,
+			assetSize: asset.size,
 			progressPct: 0
 		});
 
@@ -1030,14 +1429,22 @@ export class DesktopUpdater {
 
 		try {
 			await downloadFileWithCap(asset.url, partPath, Math.min(asset.size, MAX_OTA_ASSET_BYTES), (pct) => {
-				this.emitStatus({ progressPct: pct });
+				if (pct !== this.status.progressPct) this.emitStatus({ progressPct: pct });
 			});
 			const shaOk = await verifyFileSha256(partPath, asset.sha256);
 			if (!shaOk) {
 				fs.rmSync(partPath, { force: true });
-				throw new Error('Downloaded macOS update zip failed SHA-256 verification');
+				throw new OtaTransferError(
+					'verification',
+					'Downloaded macOS update zip failed SHA-256 verification'
+				);
 			}
 			fs.renameSync(partPath, zipPath);
+
+			if (this.status.channel !== manifest.channel) {
+				fs.rmSync(zipPath, { force: true });
+				return this.getStatus();
+			}
 
 			// Spin up a 1-shot loopback feed on 127.0.0.1 for Squirrel.Mac.
 			this.closeMacFeedServer();
@@ -1090,7 +1497,7 @@ export class DesktopUpdater {
 				squirrel.checkForUpdates();
 			});
 
-			updateRuntimePrefs({ otaLastSeq: manifest.seq }, this.opts.userDataDir);
+			this.recordSeq(manifest.channel, manifest.seq);
 			this.stagedVersion = manifest.version;
 			this.opts.diagLog?.log('ota_staged_ready', {
 				version: manifest.version,

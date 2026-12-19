@@ -174,7 +174,7 @@ func runBrowserForward(ctx context.Context, spec browserForwardSpec) error {
 	if idle <= 0 {
 		idle = browserForwardIdle
 	}
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
@@ -323,7 +323,7 @@ func (t *forwardTunnel) waitListening(ctx context.Context) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("ssh did not open its forward within %s", browserForwardWait)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 

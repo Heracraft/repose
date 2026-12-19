@@ -847,7 +847,7 @@ export function resolveThreadStatus(
 		kind: 'idle',
 		priority: STATUS_PRIORITY.idle,
 		recede: 'muted',
-		label: thread.settled ? 'Settled' : isResting ? 'Asleep' : 'Idle',
+		label: thread.settled ? 'Done' : isResting ? 'Asleep' : 'Idle',
 		relativeLabel
 	};
 }

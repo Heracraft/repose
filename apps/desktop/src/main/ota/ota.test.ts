@@ -18,7 +18,13 @@ import {
 } from './manifest';
 import { RELEASE_PUBKEY_PEM } from './releaseKey';
 import { extractTarGzSafely } from './tarSafe';
-import { DesktopUpdater, detectInstallMode, type MacSquirrelBridge } from './updater';
+import {
+	DesktopUpdater,
+	detectInstallMode,
+	MAX_INSTALLED_VERSIONS,
+	scanInstalledVersions,
+	type MacSquirrelBridge
+} from './updater';
 
 function makeTestKeyPair() {
 	return crypto.generateKeyPairSync('ec', {
@@ -768,6 +774,322 @@ describe('DesktopUpdater', () => {
 			expect(readRuntimePrefs(userDataDir).otaSkippedVersion).toBe('0.2.0');
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+});
+
+interface PortableFeed {
+	tmp: string;
+	userDataDir: string;
+	installRoot: string;
+	publicKey: string;
+	/** What the feed answers with; a test changes it between checks. */
+	feed: { channel: 'stable' | 'nightly'; version: string; seq: number; manifestStatus: number };
+	assetRequests: () => number;
+	relaunches: Array<string | undefined>;
+	updaterFor: (runningVersion: string, env?: NodeJS.ProcessEnv) => DesktopUpdater;
+}
+
+/**
+ * A portable Linux install with the given builds on disk and a signed local
+ * feed. Each build carries the install-meta.json a staged update writes.
+ */
+async function withPortableFeed(
+	builds: Array<{ version: string; channel?: 'stable' | 'nightly' }>,
+	links: { current: string; previous?: string },
+	run: (ctx: PortableFeed) => Promise<void>
+): Promise<void> {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-versions-'));
+	const { publicKey, privateKey } = makeTestKeyPair();
+	const userDataDir = path.join(tmp, 'userData');
+	const installRoot = path.join(tmp, 'install');
+	for (const build of builds) {
+		const dir = path.join(installRoot, 'versions', build.version);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, 'repose-desktop'), '#!/bin/sh\n', { mode: 0o755 });
+		fs.writeFileSync(
+			path.join(dir, 'install-meta.json'),
+			JSON.stringify({ managedBy: 'portable', installRoot, channel: build.channel ?? 'stable' })
+		);
+	}
+	fs.symlinkSync(`versions/${links.current}`, path.join(installRoot, 'current'));
+	if (links.previous) {
+		fs.symlinkSync(`versions/${links.previous}`, path.join(installRoot, 'previous'));
+	}
+
+	const archiveBuf = buildTarGz([
+		{ name: 'repose-desktop/', type: '5' },
+		{ name: 'repose-desktop/repose-desktop', type: '0', content: '#!/bin/sh\n', mode: 0o755 }
+	]);
+	const feed: PortableFeed['feed'] = {
+		channel: 'stable',
+		version: '0.0.0',
+		seq: 1,
+		manifestStatus: 200
+	};
+	let feedBaseUrl = '';
+	let assetRequests = 0;
+	const server = http.createServer((req, res) => {
+		const manifest: OtaManifest = {
+			schema: 1,
+			channel: feed.channel,
+			version: feed.version,
+			seq: feed.seq,
+			publishedAt: '2026-12-16T20:00:00Z',
+			assets: {
+				'linux-x64': {
+					url: `${feedBaseUrl}/asset.tar.gz`,
+					sha256: sha256HexBuffer(archiveBuf),
+					size: archiveBuf.length
+				}
+			}
+		};
+		if (req.url === '/manifest.json' && feed.manifestStatus === 200) {
+			res.writeHead(200);
+			res.end(JSON.stringify(manifest));
+		} else if (req.url === '/manifest.json.sig') {
+			res.writeHead(200);
+			res.end(signManifest(manifest, privateKey));
+		} else if (req.url === '/asset.tar.gz') {
+			assetRequests += 1;
+			res.writeHead(200, { 'Content-Length': String(archiveBuf.length) });
+			res.end(archiveBuf);
+		} else {
+			res.writeHead(feed.manifestStatus === 200 ? 404 : feed.manifestStatus);
+			res.end();
+		}
+	});
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+	feedBaseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+	const relaunches: Array<string | undefined> = [];
+	try {
+		await run({
+			tmp,
+			userDataDir,
+			installRoot,
+			publicKey,
+			feed,
+			assetRequests: () => assetRequests,
+			relaunches,
+			updaterFor: (runningVersion, env = {}) =>
+				new DesktopUpdater({
+					currentVersion: runningVersion,
+					userDataDir,
+					appRoot: path.join(installRoot, 'versions', runningVersion, 'resources', 'app'),
+					execPath: path.join(installRoot, 'versions', runningVersion, 'repose-desktop-bin'),
+					platform: 'linux',
+					arch: 'x64',
+					env: { REPOSE_DESKTOP_UPDATE_URL: feedBaseUrl, ...env },
+					pubKeyPem: publicKey,
+					relaunchApp: (execPath) => {
+						relaunches.push(execPath);
+					},
+					getDaemonVersion: () => '0.3.1'
+				})
+		});
+	} finally {
+		server.close();
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+}
+
+describe('DesktopUpdater version management', () => {
+	it('reports what is installed, keeps 5 builds after an update, and downloads a version once', async () => {
+		const builds = ['0.1.0', '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'].map(
+			(version) => ({ version })
+		);
+		await withPortableFeed(builds, { current: '0.3.0', previous: '0.1.0' }, async (ctx) => {
+			fs.mkdirSync(path.join(ctx.installRoot, 'versions', '.staging-0.7.5-999'));
+			fs.mkdirSync(path.join(ctx.installRoot, 'versions', 'not-a-version'));
+			const updater = ctx.updaterFor('0.3.0');
+
+			const before = updater.getStatus();
+			expect(before.installedVersions?.map((v) => v.version)).toEqual([
+				'0.7.0',
+				'0.6.0',
+				'0.5.0',
+				'0.4.0',
+				'0.3.0',
+				'0.2.0',
+				'0.1.0'
+			]);
+			expect(before.installedVersions?.find((v) => v.current)?.version).toBe('0.3.0');
+			expect(before.previousVersion).toBe('0.1.0');
+			expect(before.daemonVersion).toBe('0.3.1');
+			expect(before.skippedVersion).toBeUndefined();
+
+			Object.assign(ctx.feed, { version: '0.8.0', seq: 20 });
+			const staged = await updater.checkForUpdates();
+			expect(staged.phase).toBe('ready');
+			expect(staged.publishedAt).toBe('2026-12-16T20:00:00Z');
+			expect(staged.assetSize).toBeGreaterThan(0);
+			expect(staged.previousVersion).toBe('0.3.0');
+
+			// The new build and the running one always stay; the newest fill the rest.
+			const kept = staged.installedVersions?.map((v) => v.version);
+			expect(kept).toHaveLength(MAX_INSTALLED_VERSIONS);
+			expect(kept).toEqual(['0.8.0', '0.7.0', '0.6.0', '0.5.0', '0.3.0']);
+			expect(staged.installedVersions?.find((v) => v.current)?.version).toBe('0.8.0');
+			expect(staged.installedVersions?.find((v) => v.previous)?.version).toBe('0.3.0');
+			const onDisk = fs.readdirSync(path.join(ctx.installRoot, 'versions')).sort();
+			expect(onDisk).toEqual(['0.3.0', '0.5.0', '0.6.0', '0.7.0', '0.8.0', 'not-a-version']);
+
+			// A later poll finds the same version: no second download.
+			expect((await updater.checkForUpdates({ background: true })).phase).toBe('ready');
+			expect(ctx.assetRequests()).toBe(1);
+
+			// A poll that cannot reach the feed leaves the downloaded build ready to apply.
+			ctx.feed.manifestStatus = 503;
+			const offline = await updater.checkForUpdates({ background: true });
+			expect(offline.phase).toBe('ready');
+			expect(offline.error).toBeUndefined();
+			expect(updater.applyUpdate().ok).toBe(true);
+		});
+	});
+
+	it('classifies a failed check so the UI can say it in plain words', async () => {
+		await withPortableFeed([{ version: '0.3.0' }], { current: '0.3.0' }, async (ctx) => {
+			const updater = ctx.updaterFor('0.3.0');
+			ctx.feed.manifestStatus = 503;
+			const offline = await updater.checkForUpdates();
+			expect(offline.phase).toBe('error');
+			expect(offline.errorCode).toBe('network');
+
+			// Signed for the other channel: refused before anything is downloaded.
+			Object.assign(ctx.feed, { manifestStatus: 200, channel: 'nightly', version: '0.9.0' });
+			const wrongChannel = await updater.checkForUpdates();
+			expect(wrongChannel.phase).toBe('error');
+			expect(wrongChannel.errorCode).toBe('verification');
+			expect(ctx.assetRequests()).toBe(0);
+		});
+	});
+
+	it('switches to an installed build, refuses anything that is not one, and stays off the build left behind', async () => {
+		const builds = [{ version: '0.1.0' }, { version: '0.2.0' }, { version: '0.3.0' }];
+		await withPortableFeed(builds, { current: '0.3.0', previous: '0.2.0' }, async (ctx) => {
+			const currentLink = path.join(ctx.installRoot, 'current');
+			const latchPath = path.join(ctx.userDataDir, 'ota', 'pending-update.json');
+			fs.mkdirSync(path.dirname(latchPath), { recursive: true });
+			fs.writeFileSync(
+				latchPath,
+				JSON.stringify({ from: '0.2.0', to: '0.3.0', attempts: 1, installRoot: ctx.installRoot })
+			);
+			// A directory outside versions/ reachable through a link with a version-shaped name.
+			const outside = path.join(ctx.tmp, 'outside');
+			fs.mkdirSync(outside);
+			fs.symlinkSync(outside, path.join(ctx.installRoot, 'versions', '9.9.9'));
+
+			const updater = ctx.updaterFor('0.3.0');
+			for (const bad of ['../outside', 'versions/0.1.0', '0.1.0/..', '', '0.4.0', '9.9.9', '0.3.0']) {
+				expect(updater.switchVersion(bad).ok, bad).toBe(false);
+			}
+			expect(updater.switchVersion(undefined as unknown as string).ok).toBe(false);
+			expect(fs.readlinkSync(currentLink)).toBe('versions/0.3.0');
+			expect(fs.existsSync(latchPath)).toBe(true);
+			expect(ctx.relaunches).toEqual([]);
+
+			expect(updater.switchVersion('0.1.0')).toEqual({ ok: true });
+			expect(fs.readlinkSync(currentLink)).toBe('versions/0.1.0');
+			expect(fs.readlinkSync(path.join(ctx.installRoot, 'previous'))).toBe('versions/0.3.0');
+			expect(fs.existsSync(latchPath)).toBe(false);
+			expect(ctx.relaunches).toEqual([path.join(ctx.installRoot, 'current', 'repose-desktop')]);
+
+			// Back on 0.1.0: the build left by hand is reported, and a background check leaves it alone.
+			const older = ctx.updaterFor('0.1.0');
+			expect(older.getStatus().skippedVersion).toBe('0.3.0');
+			expect(older.getStatus().skippedReason).toBe('manual');
+			Object.assign(ctx.feed, { version: '0.3.0', seq: 30 });
+			expect((await older.checkForUpdates({ background: true })).phase).toBe('available');
+			expect(ctx.assetRequests()).toBe(0);
+			expect(fs.readlinkSync(currentLink)).toBe('versions/0.1.0');
+
+			// Choosing that build again clears the skip.
+			expect(older.switchVersion('0.3.0').ok).toBe(true);
+			expect(readRuntimePrefs(ctx.userDataDir).otaSkippedVersion).toBeUndefined();
+			expect(readRuntimePrefs(ctx.userDataDir).otaSkippedReason).toBeUndefined();
+			expect(fs.readlinkSync(currentLink)).toBe('versions/0.3.0');
+		});
+	});
+
+	it('keeps a crash skip when the user goes further back', async () => {
+		const builds = [{ version: '0.1.0' }, { version: '0.2.0' }, { version: '0.3.0' }];
+		await withPortableFeed(builds, { current: '0.2.0', previous: '0.1.0' }, async (ctx) => {
+			writeRuntimePrefs({ otaSkippedVersion: '0.3.0' }, ctx.userDataDir);
+			const updater = ctx.updaterFor('0.2.0');
+			expect(updater.getStatus().skippedReason).toBe('crash');
+			expect(updater.switchVersion('0.1.0').ok).toBe(true);
+			expect(readRuntimePrefs(ctx.userDataDir).otaSkippedVersion).toBe('0.3.0');
+		});
+	});
+
+	it('moves a Nightly install to a lower Stable version, with a separate anti-rollback seq per channel', async () => {
+		const nightly = '0.4.0-nightly.5';
+		const builds = [{ version: nightly, channel: 'nightly' as const }];
+		await withPortableFeed(builds, { current: nightly }, async (ctx) => {
+			writeRuntimePrefs({ updateChannel: 'nightly', otaLastSeq: 500 }, ctx.userDataDir);
+			Object.assign(ctx.feed, { channel: 'stable', version: '0.3.0', seq: 10 });
+
+			const updater = ctx.updaterFor(nightly);
+			expect(updater.getStatus().channel).toBe('nightly');
+
+			const switched = updater.setChannel('stable');
+			expect(switched.channel).toBe('stable');
+			expect(readRuntimePrefs(ctx.userDataDir).otaLastSeqByChannel).toEqual({ nightly: 500 });
+
+			// Stable's seq 10 is below Nightly's 500 and its version is lower: both are fine across channels.
+			const staged = await updater.checkForUpdates();
+			expect(staged.phase).toBe('ready');
+			expect(staged.latestVersion).toBe('0.3.0');
+			expect(fs.readlinkSync(path.join(ctx.installRoot, 'current'))).toBe('versions/0.3.0');
+			expect(readRuntimePrefs(ctx.userDataDir).otaLastSeqByChannel).toEqual({
+				nightly: 500,
+				stable: 10
+			});
+
+			// Changing back before restarting takes the downloaded Stable build out of the way.
+			const back = updater.setChannel('nightly');
+			expect(back.phase).toBe('idle');
+			expect(back.latestVersion).toBeUndefined();
+			expect(fs.readlinkSync(path.join(ctx.installRoot, 'current'))).toBe(`versions/${nightly}`);
+			expect(updater.applyUpdate().ok).toBe(false);
+
+			// Within Stable the seq still only goes up: a replayed older manifest is refused.
+			const fresh = ctx.updaterFor(nightly, { REPOSE_DESKTOP_UPDATE_CHANNEL: 'stable' });
+			Object.assign(ctx.feed, { version: '0.2.9', seq: 9 });
+			const replayed = await fresh.checkForUpdates();
+			expect(replayed.phase).toBe('error');
+			expect(replayed.errorCode).toBe('verification');
+			expect(fs.readlinkSync(path.join(ctx.installRoot, 'current'))).toBe(`versions/${nightly}`);
+		});
+	});
+
+	it('treats a lower version on the same channel as up to date', async () => {
+		await withPortableFeed([{ version: '0.3.0' }], { current: '0.3.0' }, async (ctx) => {
+			Object.assign(ctx.feed, { version: '0.2.0', seq: 4 });
+			const status = await ctx.updaterFor('0.3.0').checkForUpdates();
+			expect(status.phase).toBe('up-to-date');
+			expect(ctx.assetRequests()).toBe(0);
+		});
+	});
+
+	it('scanInstalledVersions ignores links and names that are not versions', () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-scan-'));
+		try {
+			fs.mkdirSync(path.join(root, 'versions', '1.2.0'), { recursive: true });
+			fs.mkdirSync(path.join(root, 'versions', '1.10.0'));
+			fs.mkdirSync(path.join(root, 'versions', '.staging-1.11.0-1'));
+			fs.writeFileSync(path.join(root, 'versions', '1.3.0'), 'a file, not a build');
+			fs.symlinkSync('../../etc', path.join(root, 'current'));
+			expect(scanInstalledVersions(root)).toEqual({
+				installedVersions: [
+					{ version: '1.10.0', current: false, previous: false },
+					{ version: '1.2.0', current: false, previous: false }
+				]
+			});
+			expect(scanInstalledVersions(path.join(root, 'missing'))).toEqual({ installedVersions: [] });
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 });

@@ -2,8 +2,10 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
+	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import {
 		findModelVariantGroup,
 		groupModelVariants,
@@ -195,7 +197,56 @@
 	let mobModelsExpanded = $state(false);
 	let mobSheetBodyEl = $state<HTMLDivElement | null>(null);
 	let mobSheetFadeBottom = $state(false);
+	let composerBoxEl = $state<HTMLDivElement | null>(null);
+	let attStripEl = $state<HTMLDivElement | null>(null);
+	let attCanScrollLeft = $state(false);
+	let attCanScrollRight = $state(false);
+	let plusBtnEl = $state<HTMLButtonElement | null>(null);
 	let agentPickerBtnEl = $state<HTMLButtonElement | null>(null);
+	let accessBtnEl = $state<HTMLButtonElement | null>(null);
+	let accessMenuLeft = $state(0);
+
+	function syncAccessMenuLeft(): void {
+		if (!composerBoxEl || !accessBtnEl) return;
+		const boxRect = composerBoxEl.getBoundingClientRect();
+		const btnRect = accessBtnEl.getBoundingClientRect();
+		const rawLeft = Math.max(0, btnRect.left - boxRect.left);
+		const maxLeft = Math.max(0, boxRect.width - 260);
+		accessMenuLeft = Math.round(Math.min(rawLeft, maxLeft));
+	}
+
+	function syncAttStripScroll(): void {
+		const el = attStripEl;
+		if (!el) {
+			attCanScrollLeft = false;
+			attCanScrollRight = false;
+			return;
+		}
+		attCanScrollLeft = el.scrollLeft > 4;
+		attCanScrollRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 4;
+	}
+
+	function scrollAttStrip(dir: -1 | 1): void {
+		const el = attStripEl;
+		if (!el) return;
+		el.scrollBy({ left: dir * 220, behavior: 'smooth' });
+	}
+
+	$effect(() => {
+		const count = attachments.length;
+		const el = attStripEl;
+		void count;
+		if (!el) {
+			attCanScrollLeft = false;
+			attCanScrollRight = false;
+			return;
+		}
+		requestAnimationFrame(syncAttStripScroll);
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(syncAttStripScroll);
+		ro.observe(el);
+		return () => ro.disconnect();
+	});
 
 	// Local override for permissions when composing before a thread exists
 	let draftAccess = $state<AccessMode>('full');
@@ -287,6 +338,76 @@
 		return null;
 	}
 
+	async function validateRasterImageFile(file: File): Promise<string | null> {
+		if (file.size === 0) return 'File is empty.';
+		const mime = (file.type ?? '').split(';')[0].trim().toLowerCase();
+		const name = file.name.toLowerCase();
+		const isPng = mime === 'image/png' || name.endsWith('.png');
+		const isJpeg = mime === 'image/jpeg' || mime === 'image/jpg' || /\.jpe?g$/i.test(name);
+		const isGif = mime === 'image/gif' || name.endsWith('.gif');
+		const isWebp = mime === 'image/webp' || name.endsWith('.webp');
+
+		if (typeof file.slice === 'function') {
+			try {
+				const buf = await file.slice(0, 16).arrayBuffer();
+				const b = new Uint8Array(buf);
+				if (isPng) {
+					const hasPngSig =
+						b.length >= 8 &&
+						b[0] === 0x89 &&
+						b[1] === 0x50 &&
+						b[2] === 0x4e &&
+						b[3] === 0x47 &&
+						b[4] === 0x0d &&
+						b[5] === 0x0a &&
+						b[6] === 0x1a &&
+						b[7] === 0x0a;
+					// Valid PNG requires at least signature + IHDR + IEND (>= 33 bytes).
+					if (!hasPngSig || file.size < 33) {
+						return 'Invalid image.';
+					}
+				} else if (isJpeg) {
+					const hasJpegSig = b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+					if (!hasJpegSig || file.size < 16) {
+						return 'Invalid image.';
+					}
+				} else if (isGif) {
+					const hasGifSig =
+						b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38;
+					if (!hasGifSig || file.size < 14) {
+						return 'Invalid image.';
+					}
+				} else if (isWebp) {
+					const hasWebpSig =
+						b.length >= 12 &&
+						b[0] === 0x52 &&
+						b[1] === 0x49 &&
+						b[2] === 0x46 &&
+						b[3] === 0x46 &&
+						b[8] === 0x57 &&
+						b[9] === 0x45 &&
+						b[10] === 0x42 &&
+						b[11] === 0x50;
+					if (!hasWebpSig || file.size < 16) {
+						return 'Invalid image.';
+					}
+				}
+			} catch {
+				// Fall through to decode check if slice/arrayBuffer is unavailable.
+			}
+		}
+
+		if (typeof createImageBitmap === 'function') {
+			try {
+				const bmp = await createImageBitmap(file);
+				bmp.close();
+			} catch {
+				return 'Invalid image.';
+			}
+		}
+		return null;
+	}
+
 	async function uploadSingleFile(file: File, existingLocalId?: string): Promise<void> {
 		const slug = machineSlug;
 		if (!slug) {
@@ -296,6 +417,62 @@
 		const isImage = isSafeRasterImageFile(file);
 		const localId =
 			existingLocalId ?? `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+		if (file.size === 0) {
+			const msg = 'File is empty.';
+			delete retryFilesById[localId];
+			if (existingLocalId) {
+				workspaceStore.updateComposerAttachment(localId, {
+					upload_state: 'error',
+					error_message: msg
+				});
+			} else {
+				workspaceStore.addComposerAttachment({
+					local_id: localId,
+					name: file.name,
+					kind: 'file',
+					is_image: false,
+					mime: file.type || 'application/octet-stream',
+					size: 0,
+					size_bytes: 0,
+					upload_state: 'error',
+					error_message: msg
+				});
+			}
+			showComposerAlert(msg);
+			return;
+		}
+
+		if (isImage) {
+			const imgErr = await validateRasterImageFile(file);
+			if (imgErr) {
+				delete retryFilesById[localId];
+				if (existingLocalId) {
+					workspaceStore.updateComposerAttachment(localId, {
+						is_image: false,
+						object_url: undefined,
+						data_url: undefined,
+						upload_state: 'error',
+						error_message: imgErr
+					});
+				} else {
+					workspaceStore.addComposerAttachment({
+						local_id: localId,
+						name: file.name,
+						kind: 'image',
+						is_image: false,
+						mime: file.type || 'image/png',
+						size: file.size,
+						size_bytes: file.size,
+						upload_state: 'error',
+						error_message: imgErr
+					});
+				}
+				showComposerAlert(`${file.name}: ${imgErr}`);
+				return;
+			}
+		}
+
 		retryFilesById[localId] = file;
 		if (failedThumbIds[localId]) {
 			const next = { ...failedThumbIds };
@@ -383,7 +560,7 @@
 			) {
 				return;
 			}
-			const msg = err instanceof Error ? err.message : 'Upload failed';
+			const msg = formatWorkspaceError(err, 'Upload failed');
 			workspaceStore.updateComposerAttachment(localId, {
 				upload_state: 'error',
 				error_message: msg
@@ -1637,6 +1814,7 @@
 			}
 			if (e.key === 'Escape') {
 				e.preventDefault();
+				e.stopImmediatePropagation();
 				if (modelQuery.length > 0) {
 					modelQuery = '';
 					modelHighlightIdx = 0;
@@ -1652,15 +1830,34 @@
 		if (e.key !== 'Escape') return;
 		if (openMenu === 'mobile_settings' && modelQuery.length > 0) {
 			e.preventDefault();
+			e.stopImmediatePropagation();
 			modelQuery = '';
 			modelHighlightIdx = 0;
 			return;
 		}
 		if (openMenu || mentionActive) {
+			const prevMenu = openMenu;
 			e.preventDefault();
+			e.stopImmediatePropagation();
 			closeAllPopovers();
+			if (prevMenu === 'actions') {
+				plusBtnEl?.focus({ preventScroll: true });
+			} else if (prevMenu === 'access') {
+				accessBtnEl?.focus({ preventScroll: true });
+			} else if (mentionActive) {
+				textareaEl?.focus({ preventScroll: true });
+			}
 		}
 	}
+
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		if (!openMenu && !mentionActive) return;
+		window.addEventListener('keydown', handleWindowKeyDown, true);
+		return () => {
+			window.removeEventListener('keydown', handleWindowKeyDown, true);
+		};
+	});
 
 	function checkMentionTrigger(): void {
 		if (!textareaEl) return;
@@ -2228,7 +2425,7 @@
 	});
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeyDown} />
+<svelte:window onclick={handleWindowClick} />
 
 <div
 	class="composer-wrap"
@@ -2455,7 +2652,167 @@
 		</div>
 	{/if}
 
-	<div class="composer-box composer-frame" class:is-drop-active={isDropActive}>
+	<div class="composer-box composer-frame" bind:this={composerBoxEl} class:is-drop-active={isDropActive}>
+		{#if openMenu === 'actions'}
+			<div class="picker-menu picker-menu--actions" role="menu">
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={openFilePicker}
+				>
+					<span class="picker-item-lead">
+						<Icons name="paperclip" size={13} />
+						<span>Attach file or image</span>
+					</span>
+				</button>
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={triggerMentionFromButton}
+				>
+					<span class="picker-item-lead">
+						<Icons name="file" size={13} />
+						<span>Mention a file</span>
+					</span>
+				</button>
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={triggerSlashFromButton}
+				>
+					<span class="picker-item-lead">
+						<span class="slash-menu-glyph ws-mono" aria-hidden="true">/</span>
+						<span>Slash commands</span>
+					</span>
+				</button>
+				{#if availableSkills.length > 0}
+					<button
+						type="button"
+						role="menuitem"
+						class="picker-item ws-interactive"
+						onclick={triggerSkillFromButton}
+					>
+						<span class="picker-item-lead">
+							<span class="slash-menu-glyph ws-mono" aria-hidden="true">$</span>
+							<span>Skills ($)</span>
+						</span>
+					</button>
+				{/if}
+				{#if !isMobile && isGitRepo}
+					<button
+						type="button"
+						role="menuitem"
+						class="picker-item ws-interactive"
+						onclick={() => {
+							openMenu = null;
+							contextPopup = 'branch';
+						}}
+					>
+						<span class="picker-item-lead">
+							<Icons name="git-branch" size={13} />
+							<span>Branch &amp; worktree</span>
+						</span>
+						{#if currentBranchName}
+							<span class="picker-item-trail ws-mono">{currentBranchName}</span>
+						{/if}
+					</button>
+				{/if}
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={() => {
+						openMenu = null;
+						workspaceStore.openInspector('preview');
+					}}
+				>
+					<span class="picker-item-lead">
+						<Icons name="globe" size={13} />
+						<span>Open app preview</span>
+					</span>
+				</button>
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={() => {
+						openMenu = null;
+						workspaceStore.openBrowser();
+					}}
+				>
+					<span class="picker-item-lead">
+						<Icons name="compass" size={13} />
+						<span>Open browser</span>
+					</span>
+				</button>
+				<div class="picker-div"></div>
+				<button
+					type="button"
+					role="menuitem"
+					class="picker-item ws-interactive"
+					onclick={() => {
+						openMenu = null;
+						const slug = workspaceStore.activeMachineSlug;
+						if (slug) {
+							void workspaceStore.createSnapshot(slug);
+						}
+					}}
+				>
+					<span class="picker-item-lead">
+						<Icons name="archive" size={13} />
+						<span>Save snapshot</span>
+					</span>
+				</button>
+				{#if activeThread}
+					<button
+						type="button"
+						role="menuitem"
+						class="picker-item ws-interactive"
+						onclick={() => {
+							openMenu = null;
+							void workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
+						}}
+					>
+						<span class="picker-item-lead">
+							<Icons name="check" size={13} />
+							<span>Mark done</span>
+						</span>
+					</button>
+				{/if}
+			</div>
+		{/if}
+
+		{#if !isMobile && openMenu === 'access'}
+			<div
+				class="picker-menu picker-menu--access"
+				style:left={`${accessMenuLeft}px`}
+				role="menu"
+			>
+				{#each ACCESS_MODES as mode (mode.id)}
+					<button
+						type="button"
+						role="menuitem"
+						class="picker-item picker-item--col ws-interactive"
+						class:is-selected={mode.id === currentAccess}
+						onclick={() => void pickAccess(mode.id)}
+					>
+						<span class="picker-item-top">
+							<span>{mode.label}</span>
+							{#if mode.id === currentAccess}
+								<span class="picker-check" aria-hidden="true">
+									<Icons name="check" size={12} />
+								</span>
+							{/if}
+						</span>
+						<span class="picker-item-desc">{mode.desc}</span>
+					</button>
+				{/each}
+			</div>
+		{/if}
+
 		{#if !isMobile && openMenu === 'agent'}
 			<div class="mp-popover" role="dialog" aria-label="Choose agent and model">
 				{#if availableAgents.length === 0}
@@ -2632,82 +2989,126 @@
 		{/if}
 
 		{#if attachments.length > 0}
-			<div class="att-strip" aria-label="Attached files">
-				{#each attachments as att (att.local_id)}
-					{@const isImg = isSafeImageAttachment(att)}
-					{@const rawThumbSrc =
-						att.upload_state === 'ready'
-							? att.preview_url || att.url || ''
-							: att.object_url || att.data_url || att.preview_url || att.url || ''}
-					{@const thumbSrc =
-						api.needsAttachmentHydration?.() && rawThumbSrc.startsWith('/api/v1/')
-							? ''
-							: rawThumbSrc}
-					{@const showThumb = isImg && Boolean(thumbSrc) && !failedThumbIds[att.local_id]}
-					{@const sizeLabel = formatBytes(att.size_bytes ?? att.size)}
-					<div
-						class="att-chip"
-						class:att-chip--image={isImg}
-						class:att-chip--file={!isImg}
-						class:is-uploading={att.upload_state === 'uploading'}
-						class:is-error={att.upload_state === 'error'}
-					>
-						{#if showThumb && att.upload_state === 'ready' && onPreviewImage}
-							<button
-								type="button"
-								class="att-thumb-btn ws-interactive"
-								aria-label={`View ${att.name}`}
-								onclick={(e) => openComposerLightbox(att, e.currentTarget)}
-							>
+			<div class="att-strip-wrap" class:has-overflow={attCanScrollLeft || attCanScrollRight}>
+				{#if attCanScrollLeft || attCanScrollRight || attachments.length > 4}
+					<div class="att-strip-head">
+						<span class="att-strip-count ws-tabular">
+							{attachments.length} {attachments.length === 1 ? 'file' : 'files'} attached
+						</span>
+						{#if attCanScrollLeft || attCanScrollRight}
+							<div class="att-strip-nav">
+								<button
+									type="button"
+									class="att-scroll-btn ws-interactive"
+									disabled={!attCanScrollLeft}
+									aria-label="Scroll attachments left"
+									onclick={() => scrollAttStrip(-1)}
+								>
+									<Icons name="chevron-left" size={12} />
+								</button>
+								<button
+									type="button"
+									class="att-scroll-btn ws-interactive"
+									disabled={!attCanScrollRight}
+									aria-label="Scroll attachments right"
+									onclick={() => scrollAttStrip(1)}
+								>
+									<Icons name="chevron-right" size={12} />
+								</button>
+							</div>
+						{/if}
+					</div>
+				{/if}
+				<div
+					bind:this={attStripEl}
+					class="att-strip"
+					aria-label="Attached files"
+					onscroll={syncAttStripScroll}
+				>
+					{#each attachments as att (att.local_id)}
+						{@const isImg = isSafeImageAttachment(att)}
+						{@const rawThumbSrc =
+							att.upload_state === 'ready'
+								? att.preview_url || att.url || ''
+								: att.object_url || att.data_url || att.preview_url || att.url || ''}
+						{@const thumbSrc =
+							api.needsAttachmentHydration?.() && rawThumbSrc.startsWith('/api/v1/')
+								? ''
+								: rawThumbSrc}
+						{@const showThumb =
+							att.upload_state !== 'error' &&
+							isImg &&
+							Boolean(thumbSrc) &&
+							!failedThumbIds[att.local_id]}
+						{@const sizeLabel = formatBytes(att.size_bytes ?? att.size)}
+						{@const errReason = att.error_message || 'Upload failed'}
+						{@const canRetry = Boolean(retryFilesById[att.local_id])}
+						<div
+							class="att-chip"
+							class:att-chip--image={isImg}
+							class:att-chip--file={!isImg}
+							class:is-uploading={att.upload_state === 'uploading'}
+							class:is-error={att.upload_state === 'error'}
+						>
+							{#if showThumb && att.upload_state === 'ready' && onPreviewImage}
+								<button
+									type="button"
+									class="att-thumb-btn ws-interactive"
+									aria-label={`View ${att.name}`}
+									onclick={(e) => openComposerLightbox(att, e.currentTarget)}
+								>
+									<img
+										class="att-thumb"
+										src={thumbSrc}
+										alt={att.name}
+										onerror={() => handleThumbError(att)}
+									/>
+								</button>
+							{:else if showThumb}
 								<img
 									class="att-thumb"
 									src={thumbSrc}
 									alt={att.name}
 									onerror={() => handleThumbError(att)}
 								/>
-							</button>
-						{:else if showThumb}
-							<img
-								class="att-thumb"
-								src={thumbSrc}
-								alt={att.name}
-								onerror={() => handleThumbError(att)}
-							/>
-						{:else}
-							<span class="att-file-tile" aria-hidden="true">
-								<Icons name={isImg ? 'camera' : 'file'} size={16} />
-							</span>
-						{/if}
-						<div class="att-meta">
-							<span class="att-name" title={att.name}>{att.name}</span>
-							{#if att.upload_state === 'error'}
-								<span class="att-err-row">
-									<span class="att-err-text">Upload failed</span>
-									<button
-										type="button"
-										class="att-retry ws-interactive"
-										onclick={() => retryAttachment(att)}
-									>
-										Retry
-									</button>
+							{:else}
+								<span class="att-file-tile" aria-hidden="true">
+									<Icons name={isImg ? 'camera' : 'file'} size={16} />
 								</span>
-							{:else if sizeLabel}
-								<span class="att-size ws-tabular">{sizeLabel}</span>
+							{/if}
+							<div class="att-meta">
+								<span class="att-name" title={att.name}>{att.name}</span>
+								{#if att.upload_state === 'error'}
+									<span class="att-err-row">
+										<span class="att-err-text" title={errReason}>{errReason}</span>
+										{#if canRetry}
+											<button
+												type="button"
+												class="att-retry ws-interactive"
+												onclick={() => retryAttachment(att)}
+											>
+												Retry
+											</button>
+										{/if}
+									</span>
+								{:else if sizeLabel}
+									<span class="att-size ws-tabular">{sizeLabel}</span>
+								{/if}
+							</div>
+							<button
+								type="button"
+								class="att-remove ws-interactive"
+								aria-label={`Remove ${att.name}`}
+								onclick={() => removeAttachment(att)}
+							>
+								<Icons name="x" size={12} />
+							</button>
+							{#if att.upload_state === 'uploading'}
+								<span class="att-progress" aria-hidden="true"></span>
 							{/if}
 						</div>
-						<button
-							type="button"
-							class="att-remove ws-interactive"
-							aria-label={`Remove ${att.name}`}
-							onclick={() => removeAttachment(att)}
-						>
-							<Icons name="x" size={12} />
-						</button>
-						{#if att.upload_state === 'uploading'}
-							<span class="att-progress" aria-hidden="true"></span>
-						{/if}
-					</div>
-				{/each}
+					{/each}
+				</div>
 			</div>
 		{/if}
 
@@ -2752,6 +3153,7 @@
 				<!-- + Quick Actions button (Desktop 30x30 / Mobile 44x44) -->
 				<div class="ctrl-anchor ctrl-anchor--fixed">
 					<button
+						bind:this={plusBtnEl}
 						type="button"
 						class="plus-btn ws-interactive"
 						aria-label="Add file or quick action"
@@ -2766,138 +3168,6 @@
 					>
 						<Icons name="plus" size={isMobile ? 16 : 15} strokeWidth={isMobile ? 1.7 : 1.6} />
 					</button>
-
-					{#if openMenu === 'actions'}
-						<div class="picker-menu picker-menu--actions" role="menu">
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={openFilePicker}
-							>
-								<span class="picker-item-lead">
-									<Icons name="paperclip" size={13} />
-									<span>Attach file or image</span>
-								</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={triggerMentionFromButton}
-							>
-								<span class="picker-item-lead">
-									<Icons name="file" size={13} />
-									<span>Mention a file</span>
-								</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={triggerSlashFromButton}
-							>
-								<span class="picker-item-lead">
-									<span class="slash-menu-glyph ws-mono" aria-hidden="true">/</span>
-									<span>Slash commands</span>
-								</span>
-							</button>
-							{#if availableSkills.length > 0}
-								<button
-									type="button"
-									role="menuitem"
-									class="picker-item ws-interactive"
-									onclick={triggerSkillFromButton}
-								>
-									<span class="picker-item-lead">
-										<span class="slash-menu-glyph ws-mono" aria-hidden="true">$</span>
-										<span>Skills ($)</span>
-									</span>
-								</button>
-							{/if}
-							{#if !isMobile && isGitRepo}
-								<button
-									type="button"
-									role="menuitem"
-									class="picker-item ws-interactive"
-									onclick={() => {
-										openMenu = null;
-										contextPopup = 'branch';
-									}}
-								>
-									<span class="picker-item-lead">
-										<Icons name="git-branch" size={13} />
-										<span>Branch &amp; worktree</span>
-									</span>
-									{#if currentBranchName}
-										<span class="picker-item-trail ws-mono">{currentBranchName}</span>
-									{/if}
-								</button>
-							{/if}
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={() => {
-									openMenu = null;
-									workspaceStore.openInspector('preview');
-								}}
-							>
-								<span class="picker-item-lead">
-									<Icons name="globe" size={13} />
-									<span>Open app preview</span>
-								</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={() => {
-									openMenu = null;
-									workspaceStore.openBrowser();
-								}}
-							>
-								<span class="picker-item-lead">
-									<Icons name="compass" size={13} />
-									<span>Open browser</span>
-								</span>
-							</button>
-							<div class="picker-div"></div>
-							<button
-								type="button"
-								role="menuitem"
-								class="picker-item ws-interactive"
-								onclick={() => {
-									openMenu = null;
-									const slug = workspaceStore.activeMachineSlug;
-									if (slug) {
-										void workspaceStore.createSnapshot(slug);
-									}
-								}}
-							>
-								<span class="picker-item-lead">
-									<Icons name="archive" size={13} />
-									<span>Save snapshot</span>
-								</span>
-							</button>
-							{#if activeThread}
-								<button
-									type="button"
-									role="menuitem"
-									class="picker-item ws-interactive"
-									onclick={() => {
-										openMenu = null;
-										void workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
-									}}
-								>
-									<span class="picker-item-lead">
-										<Icons name="check" size={13} />
-										<span>Mark done</span>
-									</span>
-								</button>
-							{/if}
-						</div>
-					{/if}
 				</div>
 
 				{#if isMobile}
@@ -2948,14 +3218,22 @@
 
 					<div class="ctrl-anchor ctrl-anchor--access">
 						<button
+							bind:this={accessBtnEl}
 							type="button"
 							class="ctrl-pill ctrl-pill--access ws-interactive"
 							class:is-nondefault={currentAccess !== 'full'}
+							aria-haspopup="menu"
 							aria-expanded={openMenu === 'access'}
+							title={`Permissions: ${accessLabel}`}
 							onclick={() => {
 								mentionActive = false;
 								contextPopup = null;
-								openMenu = openMenu === 'access' ? null : 'access';
+								if (openMenu === 'access') {
+									openMenu = null;
+								} else {
+									syncAccessMenuLeft();
+									openMenu = 'access';
+								}
 							}}
 						>
 							<span>{accessLabel}</span>
@@ -2963,30 +3241,6 @@
 								<Icons name="chevron-down" size={11} />
 							</span>
 						</button>
-
-						{#if openMenu === 'access'}
-							<div class="picker-menu picker-menu--access" role="menu">
-								{#each ACCESS_MODES as mode (mode.id)}
-									<button
-										type="button"
-										role="menuitem"
-										class="picker-item picker-item--col ws-interactive"
-										class:is-selected={mode.id === currentAccess}
-										onclick={() => void pickAccess(mode.id)}
-									>
-										<span class="picker-item-top">
-											<span>{mode.label}</span>
-											{#if mode.id === currentAccess}
-												<span class="picker-check" aria-hidden="true">
-													<Icons name="check" size={12} />
-												</span>
-											{/if}
-										</span>
-										<span class="picker-item-desc">{mode.desc}</span>
-									</button>
-								{/each}
-							</div>
-						{/if}
 					</div>
 				{/if}
 			</div>
@@ -3039,8 +3293,8 @@
 									class="steer-btn ws-interactive"
 									class:is-selected={submitStrategy === 'steer'}
 									title={hasRunningBackgroundSubagents
-										? 'Send now without stopping background subagents (⌘↵)'
-										: 'Interrupt current turn (⌘↵)'}
+										? `Send now without stopping background subagents (${formatShortcut('⌘↵')})`
+										: `Interrupt current turn (${formatShortcut('⌘↵')})`}
 									onclick={() => {
 										submitStrategy = 'steer';
 									}}
@@ -3828,16 +4082,71 @@
 		font-weight: 500;
 	}
 
+	.att-strip-wrap {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+	}
+
+	.att-strip-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 8px 12px 0;
+	}
+
+	.att-strip-count {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-2);
+	}
+
+	.att-strip-nav {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+	}
+
+	.att-scroll-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 22px;
+		height: 22px;
+		padding: 0;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		cursor: pointer;
+	}
+	.att-scroll-btn:disabled {
+		opacity: 0.4;
+		cursor: default;
+	}
+
 	.att-strip {
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		padding: 10px 12px 4px;
+		padding: 10px 12px 6px;
 		overflow-x: auto;
-		scrollbar-width: none;
+		scrollbar-width: thin;
+		scrollbar-color: var(--ws-scroll-thumb) transparent;
+	}
+	.att-strip-head + .att-strip {
+		padding-top: 6px;
 	}
 	.att-strip::-webkit-scrollbar {
-		display: none;
+		height: 5px;
+	}
+	.att-strip::-webkit-scrollbar-track {
+		background: transparent;
+	}
+	.att-strip::-webkit-scrollbar-thumb {
+		background: var(--ws-scroll-thumb);
+		border-radius: var(--ws-radius-pill);
 	}
 
 	.att-chip {
@@ -3924,12 +4233,16 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		min-width: 0;
 	}
 
 	.att-err-text {
 		font-size: var(--ws-text-xs);
 		line-height: 14px;
 		color: var(--hk-err);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.att-retry {
@@ -4265,7 +4578,7 @@
 		left: 0;
 		min-width: 232px;
 		max-width: 300px;
-		max-height: 310px;
+		max-height: min(420px, calc(100dvh - 180px));
 		overflow-y: auto;
 		padding: 5px;
 		border: 1px solid var(--ws-border-strong);
@@ -4281,6 +4594,7 @@
 	.composer-wrap.is-hero .picker-menu {
 		top: calc(100% + 8px);
 		bottom: auto;
+		max-height: min(380px, calc(100dvh - 280px));
 		transform-origin: top left;
 		animation-name: mp-pop-in-down;
 	}
@@ -5090,22 +5404,22 @@
 
 	.mob-chip-sep {
 		flex: none;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.mob-chip-mode {
 		flex: none;
 		white-space: nowrap;
 		font-size: 12px;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.mob-chip-chev {
 		display: inline-flex;
 		align-items: center;
 		flex: none;
-		color: var(--ws-ink-3);
-		opacity: 0.78;
+		color: var(--ws-ink-2);
+		opacity: 1;
 	}
 
 	.mob-sheet-scrim {

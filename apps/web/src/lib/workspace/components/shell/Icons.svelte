@@ -81,7 +81,8 @@
 		| 'git-pr'
 		| 'slash-cmd'
 		| 'dollar-skill'
-		| 'square-pen';
+		| 'square-pen'
+		| 'filter';
 </script>
 
 <script lang="ts">
@@ -367,6 +368,8 @@
 	{:else if name === 'square-pen'}
 		<path d="M8.5 2.75H4A1.5 1.5 0 0 0 2.5 4.25v7.75A1.5 1.5 0 0 0 4 13.5h7.75a1.5 1.5 0 0 0 1.5-1.5V7.5" />
 		<path d="M11.6 2.55a1.25 1.25 0 0 1 1.85 1.7L8 9.75l-2.35.6.6-2.35 5.35-5.45Z" />
+	{:else if name === 'filter'}
+		<path d="M2.5 3.5h11L9.25 8.5v4l-2.5 1.25V8.5L2.5 3.5Z" />
 	{/if}
 </svg>
 

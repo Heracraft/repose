@@ -10,8 +10,10 @@ import {
 	appendPreviewPath,
 	handleLocalhostMarkdownLink,
 	registerWorkspaceHost,
+	type HostDesktopUpdateStatus,
 	type HostTunnelForward,
 	type HostTunnelReverse,
+	type WorkspaceDesktopUpdatesExtension,
 	type WorkspaceHost,
 	type WorkspaceHostCapabilities,
 	type WorkspaceHostLifecycleContext,
@@ -58,7 +60,8 @@ export type DesktopMenuAction =
 	| 'switch-machine-2'
 	| 'switch-machine-3'
 	| 'switch-machine-4'
-	| 'toggle-theme';
+	| 'toggle-theme'
+	| 'open-updates';
 
 export interface DesktopFocusTarget {
 	machine?: string;
@@ -92,19 +95,8 @@ export interface DesktopRequestResult {
 
 export type DesktopUpdateChannel = 'stable' | 'nightly';
 
-export interface DesktopUpdateStatus {
-	phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'up-to-date' | 'error';
-	channel: DesktopUpdateChannel;
-	currentVersion: string;
-	latestVersion?: string;
-	releaseUrl?: string;
-	installMode: string;
-	selfUpdatable: boolean;
-	upgradeHint?: string;
-	progressPct?: number;
-	error?: string;
-	checkedAt?: number;
-}
+/** The shell's update status is the host contract's shape (docs/interfaces/workspace-host.md). */
+export type DesktopUpdateStatus = HostDesktopUpdateStatus;
 
 export interface ReposeDesktopBridge {
 	readonly info: DesktopInfo;
@@ -120,6 +112,8 @@ export interface ReposeDesktopBridge {
 	checkForUpdates?(): Promise<DesktopUpdateStatus>;
 	applyUpdate?(): Promise<{ ok: boolean; error?: string }>;
 	setUpdateChannel?(channel: DesktopUpdateChannel): Promise<DesktopUpdateStatus>;
+	switchUpdateVersion?(version: string): Promise<{ ok: boolean; error?: string }>;
+	copyDiagnostics?(): Promise<{ ok: boolean }>;
 	onUpdateStatus?(cb: (status: DesktopUpdateStatus) => void): () => void;
 	reportNeedsYouCount?(count: number): void;
 	markWorkspaceReady?(meta?: { machines: number; threads: number }): void;
@@ -388,12 +382,163 @@ export function subscribeDesktopState(
 }
 
 export function resetDesktopStateForTest(): void {
+	unbindUpdateStatus?.();
+	unbindUpdateStatus = null;
+	updateStatus = null;
+	updatesDialogOpen = false;
 	stateSnapshot = { health: null, tunnels: null, bridges: {}, asks: [] };
 	knownDesktopAskIds.clear();
 	cachedMachines = [];
 	activeMachineHint = '';
 	workspaceReadyReported = false;
 	listeners.clear();
+}
+
+// ---------- App Updates & Versions (WorkspaceDesktopUpdatesExtension) ----------
+
+const RELEASES_URL = 'https://github.com/Heracraft/repose-desktop/releases';
+
+let updateStatus: DesktopUpdateStatus | null = null;
+let updatesDialogOpen = false;
+let unbindUpdateStatus: (() => void) | null = null;
+
+function setUpdateStatus(next: DesktopUpdateStatus | null | undefined): void {
+	if (!next) return;
+	updateStatus = next;
+	emitDesktopState({});
+}
+
+function setUpdatesDialogOpen(open: boolean): void {
+	if (updatesDialogOpen === open) return;
+	updatesDialogOpen = open;
+	emitDesktopState({});
+}
+
+/** Follows the shell's update status from the first read on; safe to call again. */
+function bindUpdateStatus(): void {
+	const bridge = getDesktopBridge();
+	if (unbindUpdateStatus || !bridge?.getUpdateStatus) return;
+	unbindUpdateStatus = bridge.onUpdateStatus?.((status) => setUpdateStatus(status)) ?? (() => {});
+	void bridge
+		.getUpdateStatus()
+		.then((status) => {
+			// A push that arrived first is newer than this read.
+			if (!updateStatus) setUpdateStatus(status);
+		})
+		.catch(() => {});
+}
+
+async function checkDesktopUpdates(): Promise<void> {
+	const bridge = getDesktopBridge();
+	if (!bridge?.checkForUpdates) return;
+	try {
+		setUpdateStatus(await bridge.checkForUpdates());
+	} catch {
+		toast.error('Could not check for updates');
+	}
+}
+
+async function applyDesktopUpdate(): Promise<void> {
+	const res = await getDesktopBridge()
+		?.applyUpdate?.()
+		.catch(() => ({ ok: false }));
+	if (!res?.ok) toast.error('Could not restart into the update');
+}
+
+async function setDesktopUpdateChannel(channel: DesktopUpdateChannel): Promise<void> {
+	const bridge = getDesktopBridge();
+	if (!bridge?.setUpdateChannel) return;
+	try {
+		setUpdateStatus(await bridge.setUpdateChannel(channel));
+	} catch {
+		toast.error('Could not change the channel');
+		return;
+	}
+	// The choice means something only once that channel has answered.
+	await checkDesktopUpdates();
+}
+
+async function switchDesktopVersion(version: string): Promise<void> {
+	const res = await getDesktopBridge()
+		?.switchUpdateVersion?.(version)
+		.catch(() => ({ ok: false }));
+	if (!res?.ok) toast.error(`Could not restart on ${version}`);
+}
+
+async function copyDesktopDiagnostics(): Promise<boolean> {
+	const res = await getDesktopBridge()
+		?.copyDiagnostics?.()
+		.catch(() => ({ ok: false }));
+	return Boolean(res?.ok);
+}
+
+const desktopUpdatesExtension: WorkspaceDesktopUpdatesExtension = {
+	get status() {
+		return updateStatus;
+	},
+	get dialogOpen() {
+		return updatesDialogOpen;
+	},
+	openDialog: () => setUpdatesDialogOpen(true),
+	closeDialog: () => setUpdatesDialogOpen(false),
+	check: checkDesktopUpdates,
+	apply: applyDesktopUpdate,
+	setChannel: setDesktopUpdateChannel,
+	switchVersion: switchDesktopVersion,
+	copyDiagnostics: copyDesktopDiagnostics,
+	openReleaseNotes: () => {
+		void desktopOpenExternal(updateStatus?.releaseUrl || RELEASES_URL);
+	}
+};
+
+/** `null` on a shell from before update status existed, and in a popped-out browser window. */
+function getDesktopUpdatesExtension(): WorkspaceDesktopUpdatesExtension | null {
+	if (!getDesktopBridge()?.getUpdateStatus || desktopPopoutTarget()) return null;
+	bindUpdateStatus();
+	return desktopUpdatesExtension;
+}
+
+function buildDesktopUpdatePaletteActions(): WorkspacePaletteAction[] {
+	const updates = getDesktopUpdatesExtension();
+	if (!updates) return [];
+	const status = updates.status;
+	const actions: WorkspacePaletteAction[] = [];
+	if (status?.phase === 'ready') {
+		actions.push({
+			id: 'desk:update-apply',
+			group: 'Actions',
+			title: 'Restart to update',
+			subtitle: status.latestVersion,
+			keywords: 'update upgrade restart relaunch install new version',
+			icon: 'refresh',
+			run: () => updates.apply()
+		});
+	}
+	actions.push(
+		{
+			id: 'desk:updates',
+			group: 'Actions',
+			title: 'Desktop updates & version',
+			subtitle: status ? `Repose ${status.currentVersion}` : undefined,
+			keywords: 'update upgrade version about channel stable nightly rollback roll back diagnostics',
+			icon: 'info',
+			searchOnly: true,
+			run: () => updates.openDialog()
+		},
+		{
+			id: 'desk:update-check',
+			group: 'Actions',
+			title: 'Check for updates',
+			keywords: 'update upgrade new version desktop app',
+			icon: 'refresh',
+			searchOnly: true,
+			run: () => {
+				updates.openDialog();
+				return updates.check();
+			}
+		}
+	);
+	return actions;
 }
 
 // ---------- URL & Link Helpers ----------
@@ -1006,16 +1151,24 @@ export async function desktopRefreshBridge(machine: string): Promise<BridgeStatu
 
 export async function desktopStartBridge(
 	machine: string,
-	allow: string[] = []
+	allow: string[] = [],
+	opts?: { updateAllow?: boolean }
 ): Promise<BridgeStatus> {
 	const prev = stateSnapshot.bridges[machine];
-	const optimistic: BridgeStatus = {
-		machine,
-		active: false,
-		state: 'starting',
-		allow: [...allow],
-		recent_navs: prev?.recent_navs ?? []
-	};
+	const isLiveUpdate = Boolean(opts?.updateAllow && prev?.active);
+	const optimistic: BridgeStatus = isLiveUpdate
+		? {
+				...prev!,
+				machine,
+				allow: [...allow]
+			}
+		: {
+				machine,
+				active: false,
+				state: 'starting',
+				allow: [...allow],
+				recent_navs: prev?.recent_navs ?? []
+			};
 	emitDesktopState({
 		bridges: { ...stateSnapshot.bridges, [machine]: optimistic }
 	});
@@ -1025,7 +1178,11 @@ export async function desktopStartBridge(
 			`/desktop/v1/machines/${enc(machine)}/bridge/start`,
 			{
 				method: 'POST',
-				body: JSON.stringify({ allow, open_inspect: true })
+				body: JSON.stringify({
+					allow,
+					open_inspect: true,
+					...(opts?.updateAllow ? { update_allow: true } : {})
+				})
 			}
 		);
 		const normalized: BridgeStatus = {
@@ -2224,7 +2381,8 @@ async function addMachineReverse(slug: string, localPort: number, remotePort: nu
 }
 
 async function startMachineBridge(slug: string, allow: string[]): Promise<void> {
-	await desktopStartBridge(slug, allow);
+	const cur = stateSnapshot.bridges[slug];
+	await desktopStartBridge(slug, allow, { updateAllow: Boolean(cur?.active) });
 }
 
 async function stopMachineBridge(slug: string): Promise<void> {
@@ -2232,7 +2390,7 @@ async function stopMachineBridge(slug: string): Promise<void> {
 }
 
 function buildDesktopPaletteActions(ctx: WorkspacePaletteContext): WorkspacePaletteAction[] {
-	const actions: WorkspacePaletteAction[] = [];
+	const actions: WorkspacePaletteAction[] = buildDesktopUpdatePaletteActions();
 	const activeSlug = ctx.activeMachineSlug;
 
 	const fwds = (stateSnapshot.tunnels?.forwards ?? []).filter(
@@ -2453,6 +2611,9 @@ function bindDesktopLifecycle(ctx: WorkspaceHostLifecycleContext): () => void {
 			case 'toggle-theme':
 				setTheme(theme.resolved === 'dark' ? 'light' : 'dark');
 				break;
+			case 'open-updates':
+				getDesktopUpdatesExtension()?.openDialog();
+				break;
 			case 'switch-machine-1':
 			case 'switch-machine-2':
 			case 'switch-machine-3':
@@ -2614,6 +2775,8 @@ export function createDesktopHost(): WorkspaceHost {
 		getPopoutTarget() {
 			return desktopPopoutTarget();
 		},
+
+		getDesktopUpdates: getDesktopUpdatesExtension,
 
 		subscribe(listener) {
 			const wrapped = () => listener();

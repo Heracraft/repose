@@ -162,6 +162,7 @@ export interface PeerOrigin {
 	is_broadcast?: boolean;
 	to_all?: boolean;
 	recipients?: string[];
+	is_spawn?: boolean;
 	is_wake?: boolean;
 	wake_kind?: string;
 	received_at?: string;

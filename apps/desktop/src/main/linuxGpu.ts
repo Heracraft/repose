@@ -10,7 +10,11 @@ export interface RuntimePrefs {
 	at?: number;
 	updateChannel?: RuntimeUpdateChannel;
 	otaLastSeq?: number;
+	/** Anti-rollback floor per channel, so a channel change never trips the other channel's seq. */
+	otaLastSeqByChannel?: Partial<Record<RuntimeUpdateChannel, number>>;
 	otaSkippedVersion?: string;
+	/** Why otaSkippedVersion is set. Absent means a startup crash rolled it back. */
+	otaSkippedReason?: 'crash' | 'manual';
 }
 
 export interface LinuxGpuDecision {
@@ -115,6 +119,19 @@ export function readRuntimePrefs(userDataDir?: string): RuntimePrefs {
 		}
 		if (typeof parsed.otaSkippedVersion === 'string' && parsed.otaSkippedVersion.trim().length > 0) {
 			out.otaSkippedVersion = parsed.otaSkippedVersion.trim();
+		}
+		if (parsed.otaSkippedReason === 'crash' || parsed.otaSkippedReason === 'manual') {
+			out.otaSkippedReason = parsed.otaSkippedReason;
+		}
+		if (parsed.otaLastSeqByChannel && typeof parsed.otaLastSeqByChannel === 'object') {
+			const byChannel: Partial<Record<RuntimeUpdateChannel, number>> = {};
+			for (const channel of ['stable', 'nightly'] as const) {
+				const seq = (parsed.otaLastSeqByChannel as Record<string, unknown>)[channel];
+				if (typeof seq === 'number' && Number.isInteger(seq) && seq >= 0) {
+					byChannel[channel] = seq;
+				}
+			}
+			out.otaLastSeqByChannel = byChannel;
 		}
 		return out;
 	} catch {

@@ -142,6 +142,7 @@ type cloudMachineRuntime struct {
 	bridgeStartGen    uint64
 	bridgeStartCancel context.CancelFunc
 	bridgePending     *BridgeStatus
+	bridgeStopDone    <-chan struct{}
 	browserActive     bool
 	browserMode     string // "ssh_vnc" | "gateway_ticket"
 	vncPassword     string // never logged or serialized
@@ -1367,11 +1368,22 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 				return MachineActionResponse{}, mapCLIError(err)
 			}
 		}
-	case "freeze", "pause":
-		if action == "freeze" {
-			c.teardownMachineRuntime(p.Slug)
+	case "freeze":
+		c.teardownMachineRuntime(p.Slug)
+		res, err := env.Client.FreezeProject(ctx, p.ID)
+		if err != nil {
+			return MachineActionResponse{}, mapCLIError(err)
 		}
-		return MachineActionResponse{}, newHTTPError(http.StatusConflict, "conflict", fmt.Sprintf("Manual %s is managed automatically by the control plane.", action), nil)
+		if res != nil {
+			opID = res.OpID
+		}
+		if wait && opID != "" {
+			if _, err := cli.WaitOp(ctx, env.Client, p.ID, opID); err != nil {
+				return MachineActionResponse{}, mapCLIError(err)
+			}
+		}
+	case "pause":
+		return MachineActionResponse{}, newHTTPError(http.StatusConflict, "conflict", "Machines pause automatically when idle.", nil)
 	default:
 		return MachineActionResponse{}, newHTTPError(http.StatusBadRequest, "invalid_argument", fmt.Sprintf("Unknown lifecycle action %q.", action), nil)
 	}
@@ -2176,11 +2188,24 @@ func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeSta
 	}
 	if rt.bridge != nil {
 		st := rt.bridge.Status()
+		if st.Active && req.UpdateAllow {
+			sess := rt.bridge
+			c.mu.Unlock()
+			updated, uerr := sess.UpdateAllow(ctx, allowCopy)
+			if uerr != nil {
+				return BridgeStatus{}, newHTTPError(http.StatusBadGateway, "bridge_update_failed", uerr.Error(), nil)
+			}
+			mapped := mapBridgeStatus(updated)
+			c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: mapped})
+			return mapped, nil
+		}
 		if st.Active || st.State == "starting" || st.State == "waiting_chrome_approval" {
 			c.mu.Unlock()
 			return BridgeStatus{}, newHTTPError(http.StatusConflict, "bridge_held", fmt.Sprintf("Another bridge to %s is already active.", slug), nil)
 		}
 	}
+
+	prevStopDone := rt.bridgeStopDone
 
 	// Fast-path check: reuse an already-warm SSH target without blocking on resolveProject / ssh -O check.
 	var warmTarget cli.SSHTarget
@@ -2251,6 +2276,18 @@ func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeSta
 			c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: errStatus})
 		}
 
+		// If an asynchronous BridgeStop teardown is still releasing port 9226,
+		// wait briefly so the new holdBridge never collides with the outgoing one.
+		if prevStopDone != nil {
+			select {
+			case <-prevStopDone:
+			case <-startCtx.Done():
+				publishStartErr(startCtx.Err())
+				return
+			case <-time.After(3 * time.Second):
+			}
+		}
+
 		target := warmTarget
 		targetSlug := slug
 		if !target.Valid() {
@@ -2283,6 +2320,15 @@ func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeSta
 			UserDataDir: reqCopy.UserDataDir,
 			NoBrowser:   noBrowser,
 		}, func(st cli.DesktopBridgeStatus, nav *cli.DesktopBridgeNav) {
+			// Guard against stale async teardown callbacks from a stopped or
+			// superseded session overwriting a newer BridgeStart's SSE state.
+			c.mu.RLock()
+			cur := c.runtimes[slug]
+			stale := cur == nil || cur.bridgeStartGen != gen
+			c.mu.RUnlock()
+			if stale {
+				return
+			}
 			mapped := mapBridgeStatus(st)
 			var navEntry *BridgeNavEntry
 			if nav != nil {
@@ -2336,29 +2382,50 @@ func (c *cloudBackend) BridgeStop(_ context.Context, id string) (BridgeStatus, e
 	var sess *cli.DesktopBridgeSession
 	var cancelStart context.CancelFunc
 	hadPending := false
+	var allowCopy []string
 	if rt != nil {
 		cancelStart = rt.bridgeStartCancel
 		rt.bridgeStartCancel = nil
 		hadPending = rt.bridgeStarting || rt.bridgePending != nil
 		rt.bridgeStarting = false
 		rt.bridgeStartGen++
+		if rt.bridgePending != nil {
+			allowCopy = append([]string{}, rt.bridgePending.Allow...)
+		}
 		rt.bridgePending = nil
 		sess = rt.bridge
 		rt.bridge = nil
+		if sess != nil {
+			allowCopy = append([]string{}, sess.Status().Allow...)
+			rt.bridgeStopDone = sess.Done()
+		}
 	}
 	c.mu.Unlock()
 
 	if cancelStart != nil {
 		cancelStart()
 	}
+	if allowCopy == nil {
+		allowCopy = []string{}
+	}
+	inactive := BridgeStatus{Machine: slug, State: "inactive", Allow: allowCopy, RecentNavs: []BridgeNavEntry{}}
 	if sess == nil {
-		inactive := BridgeStatus{Machine: slug, State: "inactive", Allow: []string{}, RecentNavs: []BridgeNavEntry{}}
 		if hadPending {
 			c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: inactive})
 		}
 		return inactive, nil
 	}
-	return mapBridgeStatus(sess.Stop()), nil
+	// Cancel immediately (closes local front listener and hold stdin in <1ms)
+	// and finish remote SSH teardown asynchronously so the desktop toggle never
+	// stalls waiting on network round-trips.
+	sess.Cancel()
+	c.hub.Publish("bridge_updated", slug, BridgeEvent{Status: inactive})
+	c.bgWG.Add(1)
+	go func(s *cli.DesktopBridgeSession) {
+		defer c.bgWG.Done()
+		<-s.Done()
+	}(sess)
+	return inactive, nil
 }
 
 // ---------- Machine Browser / Desktop Viewer ----------
@@ -2453,6 +2520,41 @@ func (c *cloudBackend) BrowserRFB(w http.ResponseWriter, r *http.Request, id str
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error(), nil)
 		return
 	}
+
+	// Warm fast-path: if we already have a cached SSH target and VNC password
+	// for this running machine, dial Xvnc directly over the warm ControlMaster
+	// without stalling on a control-plane resolveProject HTTP round-trip.
+	cachedSlug := c.lookupCachedSlug(id)
+	c.mu.RLock()
+	warmRT := c.runtimes[cachedSlug]
+	var warmTarget cli.SSHTarget
+	warmPW := ""
+	if warmRT != nil && warmRT.browserMode == "ssh_vnc" && warmRT.target.Valid() && warmRT.vncPassword != "" && c.pids[cachedSlug] > 0 {
+		warmTarget = warmRT.target
+		warmPW = warmRT.vncPassword
+	}
+	c.mu.RUnlock()
+	if warmTarget.Valid() && warmPW != "" {
+		if conn, stopTunnel, dialErr := c.dialGuestVNCMuxFn(r.Context(), warmTarget, c.wsSockDir); dialErr == nil {
+			served := tryPipeSSHVNCStream(w, r, conn, warmPW, func(delta int) {
+				warmRT.viewers.Add(int64(delta))
+			})
+			if stopTunnel != nil {
+				stopTunnel()
+			}
+			if served {
+				return
+			}
+			// Stale boot password or dead mux: clear cached password and fall
+			// through to full resolveProject + refresh below.
+			c.mu.Lock()
+			if cur := c.runtimes[cachedSlug]; cur != nil && cur.vncPassword == warmPW {
+				cur.vncPassword = ""
+			}
+			c.mu.Unlock()
+		}
+	}
+
 	env, _ := c.getEnv()
 	p, err := c.resolveProject(r.Context(), id)
 	if err != nil {

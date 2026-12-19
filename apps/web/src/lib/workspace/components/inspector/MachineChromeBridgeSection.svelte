@@ -42,6 +42,7 @@
 	} = $props();
 
 	let optimistic = $state<'on' | 'off' | null>(null);
+	let optimisticAllow = $state<string[] | null>(null);
 	let localError = $state<string | null>(null);
 	let busyStop = $state<boolean>(false);
 	let busyAllow = $state<boolean>(false);
@@ -55,16 +56,31 @@
 		bridge.state ?? (bridge.active ? 'active' : 'inactive')
 	);
 
+	const effectiveAllow = $derived<readonly string[]>(optimisticAllow ?? bridge.allow);
+
 	// Reset local UI state when switching machines.
 	$effect(() => {
 		void slug;
 		opSeq += 1;
 		optimistic = null;
+		optimisticAllow = null;
 		localError = null;
 		busyStop = false;
 		busyAllow = false;
 		allowOpen = false;
 		hostInput = '';
+	});
+
+	// Reconcile optimistic allowlist once daemon state updates.
+	$effect(() => {
+		const srv = bridge.allow;
+		if (
+			optimisticAllow &&
+			srv.length === optimisticAllow.length &&
+			srv.every((h, i) => h === optimisticAllow![i])
+		) {
+			optimisticAllow = null;
+		}
 	});
 
 	// Reconcile optimistic flip once daemon state catches up or errors.
@@ -105,7 +121,7 @@
 		localError || (effectiveState === 'error' ? bridge.error || 'Could not connect to Chrome' : '')
 	);
 
-	const allowCount = $derived(bridge.allow.length);
+	const allowCount = $derived(effectiveAllow.length);
 
 	const statusSubline = $derived.by(() => {
 		if (effectiveState === 'starting') return 'Connecting…';
@@ -153,7 +169,7 @@
 		localError = null;
 		optimistic = 'on';
 		try {
-			await onStart(slug, [...bridge.allow]);
+			await onStart(slug, [...effectiveAllow]);
 			if (seq === opSeq && (serverState === 'active' || serverState === 'waiting_chrome_approval')) {
 				optimistic = null;
 			}
@@ -168,36 +184,47 @@
 
 	async function updateAllowlist(nextAllow: string[]): Promise<boolean> {
 		if (!slug || !onStart || busyAllow) return false;
+		const seq = ++opSeq;
 		busyAllow = true;
 		localError = null;
+		optimisticAllow = [...nextAllow];
 		try {
 			await onStart(slug, nextAllow);
+			if (seq === opSeq) {
+				optimisticAllow = null;
+			}
 			return true;
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : 'Could not update allowed sites';
-			localError = msg;
-			toast.error(msg);
+			if (seq === opSeq) {
+				optimisticAllow = null;
+				const msg = err instanceof Error ? err.message : 'Could not update allowed sites';
+				localError = msg;
+				toast.error(msg);
+			}
 			return false;
 		} finally {
-			busyAllow = false;
+			if (seq === opSeq) {
+				busyAllow = false;
+			}
 		}
 	}
 
 	async function handleAddHost(): Promise<void> {
 		const cleaned = normalizeAllowedHost(hostInput);
 		if (!cleaned) return;
-		if (bridge.allow.some((h) => h.toLowerCase() === cleaned)) {
+		if (effectiveAllow.some((h) => h.toLowerCase() === cleaned)) {
 			hostInput = '';
 			return;
 		}
-		const ok = await updateAllowlist([...bridge.allow, cleaned]);
-		if (ok) {
-			hostInput = '';
+		hostInput = '';
+		const ok = await updateAllowlist([...effectiveAllow, cleaned]);
+		if (!ok) {
+			hostInput = cleaned;
 		}
 	}
 
 	async function handleRemoveHost(host: string): Promise<void> {
-		const next = bridge.allow.filter((h) => h !== host);
+		const next = effectiveAllow.filter((h) => h !== host);
 		await updateAllowlist(next);
 	}
 </script>
@@ -255,9 +282,9 @@
 
 			{#if allowOpen}
 				<div id={allowPanelId} class="cb-allow-body">
-					{#if bridge.allow.length > 0}
+					{#if effectiveAllow.length > 0}
 						<div class="cb-host-list">
-							{#each bridge.allow as host (host)}
+							{#each effectiveAllow as host (host)}
 								<span class="cb-host-tag ws-mono">
 									<span class="cb-host-name">{host}</span>
 									<button

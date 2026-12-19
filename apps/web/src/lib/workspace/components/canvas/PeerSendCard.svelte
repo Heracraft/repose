@@ -24,7 +24,7 @@
 	let targetMachine = $derived(machine || workspaceStore.activeMachineSlug);
 
 	let statusText = $derived.by(() => {
-		if (step.status === 'running') return 'Sending';
+		if (step.status === 'running') return parsed?.isSpawn ? 'Starting' : 'Sending';
 		if (!parsed) return 'Sent';
 		return parsed.statusLabel;
 	});
@@ -48,7 +48,7 @@
 </script>
 
 {#if parsed}
-	{@const verb = parsed.isBroadcast ? 'Broadcast to' : 'Sent to'}
+	{@const verb = parsed.isSpawn ? 'Spawned' : parsed.isBroadcast ? 'Broadcast to' : 'Sent to'}
 	<PeerDisclosure
 		icon="arrow-right"
 		{verb}

@@ -900,6 +900,44 @@ describe('linuxGpu & startup hardening', () => {
 	});
 });
 
+describe('runtime prefs for updates', () => {
+	it('reads a per-channel seq and a skip reason, and drops values of the wrong shape', () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-prefs-'));
+		try {
+			writeRuntimePrefs(
+				{
+					otaLastSeq: 12,
+					otaLastSeqByChannel: { stable: 12, nightly: 340 },
+					otaSkippedVersion: '0.9.3',
+					otaSkippedReason: 'manual'
+				},
+				dir
+			);
+			expect(readRuntimePrefs(dir)).toEqual({
+				otaLastSeq: 12,
+				otaLastSeqByChannel: { stable: 12, nightly: 340 },
+				otaSkippedVersion: '0.9.3',
+				otaSkippedReason: 'manual'
+			});
+
+			fs.writeFileSync(
+				path.join(dir, 'runtime-prefs.json'),
+				JSON.stringify({
+					otaLastSeqByChannel: { stable: -1, nightly: '7', beta: 3 },
+					otaSkippedReason: 'because'
+				})
+			);
+			expect(readRuntimePrefs(dir)).toEqual({ otaLastSeqByChannel: {} });
+
+			// A file from before per-channel seqs still reads.
+			fs.writeFileSync(path.join(dir, 'runtime-prefs.json'), JSON.stringify({ otaLastSeq: 5 }));
+			expect(readRuntimePrefs(dir)).toEqual({ otaLastSeq: 5 });
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe('matchNonMacShortcut', () => {
 	it('matches Linux/Windows desktop menu actions without duplicating renderer shortcuts', () => {
 		const base = { type: 'keyDown', control: true, meta: false, alt: false, shift: false };

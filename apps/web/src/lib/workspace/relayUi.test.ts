@@ -20,6 +20,7 @@ import {
 	formatSubagentSummaryLabel,
 	groupRelayMessages,
 	isPeerSendToolStep,
+	isPeerSpawnToolStep,
 	isPeerWaitToolStep,
 	parsePeerSendStep,
 	parsePeerWaitStep,
@@ -594,5 +595,55 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 			status: 'running' as const
 		};
 		expect(parsePeerWaitStep(runningWaitStep, [], peers)).toBeNull();
+	});
+
+	it('parses agent_spawn steps into inline spawn disclosures without false positives', () => {
+		expect(
+			isPeerSpawnToolStep({ id: 'fp-1', kind: 'read', label: 'Read spawn.go', status: 'ok' })
+		).toBe(false);
+		expect(
+			isPeerSpawnToolStep({
+				id: 'fp-2',
+				kind: 'bash',
+				label: 'agent_spawn',
+				status: 'ok'
+			})
+		).toBe(false);
+
+		const step = {
+			id: 'step-spawn-1',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_spawn',
+			detail: JSON.stringify({
+				agent: 'codex',
+				title: 'Fix auth race',
+				prompt: 'Investigate refresh race and add tests.',
+				new_worktree: true,
+				branch: 'feat/fix-auth-race'
+			}),
+			output: JSON.stringify({
+				thread_id: 'thr-spawn-1',
+				peer_id: 'ws-spawn-1',
+				name: 'fix-auth-race',
+				title: 'Fix auth race',
+				agent: 'codex',
+				branch: 'feat/fix-auth-race',
+				status: 'working',
+				subscribed: false
+			}),
+			status: 'ok' as const,
+			duration_ms: 420
+		};
+
+		expect(isPeerSpawnToolStep(step)).toBe(true);
+		const parsed = parsePeerSendStep(step, [], []);
+		expect(parsed).not.toBeNull();
+		expect(parsed?.isSpawn).toBe(true);
+		expect(parsed?.targetName).toBe('Fix auth race');
+		expect(parsed?.targetThreadId).toBe('thr-spawn-1');
+		expect(parsed?.targetAgent).toBe('codex');
+		expect(parsed?.targetBranch).toBe('feat/fix-auth-race');
+		expect(parsed?.statusLabel).toBe('feat/fix-auth-race');
+		expect(parsed?.body).toBe('Investigate refresh race and add tests.');
 	});
 });

@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 // Opcodes of RFC 6455 §5.2. Op >= OpClose is a control frame.
@@ -52,9 +53,63 @@ type Frame struct {
 	Raw     []byte // as it was read, for a proxy that passes it on whole
 }
 
+// maskPool amortizes crypto/rand syscalls across 1024 WebSocket frames per refill
+// while preserving full CSPRNG masking keys per RFC 6455 §5.3.
+var maskPool struct {
+	mu  sync.Mutex
+	buf [4096]byte
+	pos int
+}
+
+func nextMaskKey() [4]byte {
+	var key [4]byte
+	maskPool.mu.Lock()
+	if maskPool.pos == 0 || maskPool.pos+4 > len(maskPool.buf) {
+		_, _ = rand.Read(maskPool.buf[:])
+		maskPool.pos = 0
+	}
+	copy(key[:], maskPool.buf[maskPool.pos:maskPool.pos+4])
+	maskPool.pos += 4
+	maskPool.mu.Unlock()
+	return key
+}
+
+// maskBytes XORs p in place with the 4-byte RFC 6455 masking key, processing
+// 8 bytes per iteration on 64-bit platforms.
+func maskBytes(p []byte, key [4]byte) {
+	n := len(p)
+	if n == 0 {
+		return
+	}
+	i := 0
+	if n >= 8 {
+		var key8 [8]byte
+		copy(key8[0:4], key[:])
+		copy(key8[4:8], key[:])
+		k64 := binary.LittleEndian.Uint64(key8[:])
+		for ; i+8 <= n; i += 8 {
+			v := binary.LittleEndian.Uint64(p[i:i+8]) ^ k64
+			binary.LittleEndian.PutUint64(p[i:i+8], v)
+		}
+	}
+	for ; i < n; i++ {
+		p[i] ^= key[i&3]
+	}
+}
+
 // ReadFrame reads one frame, refusing a payload longer than max bytes
 // before any of it is allocated.
 func ReadFrame(r *bufio.Reader, max int64) (Frame, error) {
+	return readFrame(r, max, true)
+}
+
+// ReadFramePayload reads one frame without preserving Frame.Raw, avoiding an
+// extra payload copy for masked frames when the caller only inspects Payload.
+func ReadFramePayload(r *bufio.Reader, max int64) (Frame, error) {
+	return readFrame(r, max, false)
+}
+
+func readFrame(r *bufio.Reader, max int64, keepRaw bool) (Frame, error) {
 	var h [2]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
 		return Frame{}, err
@@ -62,22 +117,22 @@ func ReadFrame(r *bufio.Reader, max int64) (Frame, error) {
 	f := Frame{Fin: h[0]&0x80 != 0, RSV: h[0] & 0x70, Op: h[0] & 0x0f}
 	masked := h[1]&0x80 != 0
 	n := uint64(h[1] & 0x7f)
-	raw := append(make([]byte, 0, 14), h[:]...)
+	var hdr [14]byte
+	hdr[0], hdr[1] = h[0], h[1]
+	hdrLen := 2
 	switch n {
 	case 126:
-		var b [2]byte
-		if _, err := io.ReadFull(r, b[:]); err != nil {
+		if _, err := io.ReadFull(r, hdr[hdrLen:hdrLen+2]); err != nil {
 			return Frame{}, err
 		}
-		raw = append(raw, b[:]...)
-		n = uint64(binary.BigEndian.Uint16(b[:]))
+		n = uint64(binary.BigEndian.Uint16(hdr[hdrLen : hdrLen+2]))
+		hdrLen += 2
 	case 127:
-		var b [8]byte
-		if _, err := io.ReadFull(r, b[:]); err != nil {
+		if _, err := io.ReadFull(r, hdr[hdrLen:hdrLen+8]); err != nil {
 			return Frame{}, err
 		}
-		raw = append(raw, b[:]...)
-		n = binary.BigEndian.Uint64(b[:])
+		n = binary.BigEndian.Uint64(hdr[hdrLen : hdrLen+8])
+		hdrLen += 8
 	}
 	if max > 0 && n > uint64(max) {
 		return Frame{}, fmt.Errorf("%w: a frame of %d bytes", ErrTooLarge, n)
@@ -87,59 +142,148 @@ func ReadFrame(r *bufio.Reader, max int64) (Frame, error) {
 		if _, err := io.ReadFull(r, key[:]); err != nil {
 			return Frame{}, err
 		}
-		raw = append(raw, key[:]...)
+		copy(hdr[hdrLen:hdrLen+4], key[:])
+		hdrLen += 4
 	}
-	p := make([]byte, n)
-	if _, err := io.ReadFull(r, p); err != nil {
-		return Frame{}, err
-	}
-	f.Raw = append(raw, p...)
-	if masked {
-		for i := range p {
-			p[i] ^= key[i%4]
+
+	if !keepRaw {
+		var p []byte
+		if n > 0 {
+			p = make([]byte, n)
+			if _, err := io.ReadFull(r, p); err != nil {
+				return Frame{}, err
+			}
+			if masked {
+				maskBytes(p, key)
+			}
 		}
+		f.Payload = p
+		return f, nil
 	}
-	f.Payload = p
+
+	// Single allocation for unmasked frames: Raw holds [hdr|payload] and Payload
+	// aliases Raw[hdrLen:] with zero extra copy.
+	if !masked {
+		buf := make([]byte, uint64(hdrLen)+n)
+		copy(buf, hdr[:hdrLen])
+		if n > 0 {
+			if _, err := io.ReadFull(r, buf[hdrLen:]); err != nil {
+				return Frame{}, err
+			}
+		}
+		f.Raw = buf
+		f.Payload = buf[hdrLen:]
+		return f, nil
+	}
+
+	// Masked frame with keepRaw: read into Raw[hdrLen:], then copy and unmask
+	// into Payload so Raw stays exact on-wire bytes.
+	raw := make([]byte, uint64(hdrLen)+n)
+	copy(raw, hdr[:hdrLen])
+	if n > 0 {
+		if _, err := io.ReadFull(r, raw[hdrLen:]); err != nil {
+			return Frame{}, err
+		}
+		p := make([]byte, n)
+		copy(p, raw[hdrLen:])
+		maskBytes(p, key)
+		f.Payload = p
+	}
+	f.Raw = raw
 	return f, nil
 }
 
 // Encode is one final frame; masked is the client's side.
 func Encode(op byte, payload []byte, masked bool) []byte {
-	b := make([]byte, 0, len(payload)+14)
-	b = append(b, 0x80|op)
+	hdrLen := 2
+	n := len(payload)
+	switch {
+	case n < 126:
+	case n <= 0xffff:
+		hdrLen += 2
+	default:
+		hdrLen += 8
+	}
+	if masked {
+		hdrLen += 4
+	}
+	b := make([]byte, hdrLen+n)
+	b[0] = 0x80 | op
 	var m byte
 	if masked {
 		m = 0x80
 	}
-	switch n := len(payload); {
+	pos := 2
+	switch {
 	case n < 126:
-		b = append(b, m|byte(n))
+		b[1] = m | byte(n)
 	case n <= 0xffff:
-		b = append(b, m|126, byte(n>>8), byte(n))
+		b[1] = m | 126
+		binary.BigEndian.PutUint16(b[2:4], uint16(n))
+		pos = 4
 	default:
-		b = append(b, m|127)
-		b = binary.BigEndian.AppendUint64(b, uint64(n))
+		b[1] = m | 127
+		binary.BigEndian.PutUint64(b[2:10], uint64(n))
+		pos = 10
 	}
 	if !masked {
-		return append(b, payload...)
+		copy(b[pos:], payload)
+		return b
 	}
-	var key [4]byte
-	_, _ = rand.Read(key[:])
-	b = append(b, key[:]...)
-	start := len(b)
-	b = append(b, payload...)
-	for i := range payload {
-		b[start+i] ^= key[i%4]
-	}
+	key := nextMaskKey()
+	copy(b[pos:pos+4], key[:])
+	pos += 4
+	copy(b[pos:], payload)
+	maskBytes(b[pos:], key)
 	return b
+}
+
+// WriteUnmasked writes one final unmasked frame to w without allocating or
+// copying payload (using scatter-gather writev when w supports it).
+func WriteUnmasked(w io.Writer, op byte, payload []byte) error {
+	var hdr [10]byte
+	hdr[0] = 0x80 | op
+	n := len(payload)
+	hdrLen := 2
+	switch {
+	case n < 126:
+		hdr[1] = byte(n)
+	case n <= 0xffff:
+		hdr[1] = 126
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
+		hdrLen = 4
+	default:
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+		hdrLen = 10
+	}
+	if n == 0 {
+		_, err := w.Write(hdr[:hdrLen])
+		return err
+	}
+	bufs := net.Buffers{hdr[:hdrLen], payload}
+	_, err := bufs.WriteTo(w)
+	return err
 }
 
 // ReadMessage reads one whole data message, of at most max bytes. Control
 // frames, which may arrive between a message's fragments, go to onControl
 // as they come.
 func ReadMessage(r *bufio.Reader, max int64, onControl func(Frame) error) (op byte, payload, raw []byte, err error) {
+	return readMessage(r, max, onControl, true)
+}
+
+// ReadMessagePayload reads one whole data message without constructing or
+// copying raw wire frames. Use this when the caller does not forward raw bytes.
+func ReadMessagePayload(r *bufio.Reader, max int64, onControl func(Frame) error) (op byte, payload []byte, err error) {
+	op, payload, _, err = readMessage(r, max, onControl, false)
+	return op, payload, err
+}
+
+func readMessage(r *bufio.Reader, max int64, onControl func(Frame) error, keepRaw bool) (op byte, payload, raw []byte, err error) {
+	var frames int
 	for {
-		f, err := ReadFrame(r, max)
+		f, err := readFrame(r, max, keepRaw)
 		if err != nil {
 			return 0, nil, nil, err
 		}
@@ -147,8 +291,10 @@ func ReadMessage(r *bufio.Reader, max int64, onControl func(Frame) error) (op by
 			return 0, nil, nil, errors.New("websocket frame with a reserved bit set (an extension that was not agreed to)")
 		}
 		if f.Op >= OpClose {
-			if err := onControl(f); err != nil {
-				return 0, nil, nil, err
+			if onControl != nil {
+				if err := onControl(f); err != nil {
+					return 0, nil, nil, err
+				}
 			}
 			continue
 		}
@@ -160,8 +306,16 @@ func ReadMessage(r *bufio.Reader, max int64, onControl func(Frame) error) (op by
 		case op == 0:
 			op = f.Op
 		}
+		frames++
+		if frames == 1 && f.Fin {
+			// Single-frame fast path (99%+ of traffic): avoid allocating and
+			// copying payload and raw a second time.
+			return op, f.Payload, f.Raw, nil
+		}
 		payload = append(payload, f.Payload...)
-		raw = append(raw, f.Raw...)
+		if keepRaw {
+			raw = append(raw, f.Raw...)
+		}
 		if max > 0 && int64(len(payload)) > max {
 			return 0, nil, nil, fmt.Errorf("%w: over %d bytes", ErrTooLarge, max)
 		}

@@ -198,7 +198,7 @@ in
     operatorCIDRs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Source ranges allowed to reach the operator sshd on ${toString cfg.operatorSSHPort}, in addition to the WireGuard network. The Azure NSG is the outer gate (workstream 11); this is defence in depth.";
+      description = "Source ranges allowed to reach the operator sshd on ${toString cfg.operatorSSHPort}, in addition to the WireGuard network. Use \"0.0.0.0/0\" to delegate the public IPv4 allowlist to an external cloud firewall (such as AWS sg-edge) on non-wg0 interfaces; otherwise the Azure NSG or AWS SG is the outer gate and this is defence in depth.";
     };
 
     lokiUrl = lib.mkOption {
@@ -410,10 +410,17 @@ in
 
           # Operator sshd: the WireGuard network (hosts are dropped above,
           # so this is the control plane and the operator peers) and the
-          # documented operator addresses.
+          # documented operator addresses. A "0.0.0.0/0" entry delegates the
+          # public IPv4 allowlist to the external cloud firewall (such as AWS
+          # sg-edge) while excluding wg0 so untrusted WireGuard peers cannot
+          # match it.
           ip saddr 10.255.0.0/16 tcp dport ${toString cfg.operatorSSHPort} accept
           ${lib.concatMapStringsSep "\n          "
-            (c: ''ip saddr ${c} tcp dport ${toString cfg.operatorSSHPort} accept'')
+            (c:
+              if c == "0.0.0.0/0" then
+                ''iifname != "wg0" meta nfproto ipv4 tcp dport ${toString cfg.operatorSSHPort} accept''
+              else
+                ''ip saddr ${c} tcp dport ${toString cfg.operatorSSHPort} accept'')
             cfg.operatorCIDRs}
 
           # The browser view's relay: the control plane only, never a

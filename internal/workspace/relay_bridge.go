@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
@@ -67,6 +68,7 @@ type relayBridge struct {
 
 	syncCh   chan struct{}
 	turnEvCh chan relay.WorkspaceTurnEvent
+	stateGen atomic.Uint64
 }
 
 func newRelayBridge(s *Server, socketPath string) *relayBridge {
@@ -158,13 +160,14 @@ func (b *relayBridge) startSocketLocked() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/relay/deliver", b.handleDeliver)
+	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
 
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      35 * time.Second,
 		ConnContext:       b.connContext,
 	}
 
@@ -539,6 +542,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	if localSlug == "" {
 		return
 	}
+	syncGen := b.stateGen.Load()
 	threads := b.server.runner.ListThreads(ctx, localSlug, "")
 	active := make([]ThreadSummary, 0, len(threads))
 	for _, th := range threads {
@@ -578,6 +582,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 			Agent:      string(th.Agent),
 			Dir:        shortWorkspaceDir(th.Worktree, b.server.homeDir),
 			Branch:     th.Branch,
+			AccessMode: string(th.AccessMode),
 			State:      normalizePeerState(th.Status),
 			ActivePIDs: pids,
 			Token:      tok,
@@ -618,6 +623,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	b.mu.Unlock()
 	reqBody := relay.WorkspaceSyncRequest{
 		CallbackSocket: sock,
+		SyncGen:        syncGen,
 		Peers:          peers,
 		DaemonPIDs:     daemons,
 	}
@@ -713,7 +719,7 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req relay.WorkspaceDeliverRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, relay.WorkspaceDeliverResponse{
 			Code:   "invalid_argument",
 			Reason: "malformed delivery payload",
@@ -747,6 +753,7 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 		IsBroadcast:  req.IsBroadcast,
 		ToAll:        req.ToAll,
 		Recipients:   req.Recipients,
+		IsSpawn:      req.IsSpawn,
 		IsWake:       req.IsWake,
 		WakeKind:     req.WakeKind,
 		ReceivedAt:   ts,
@@ -770,6 +777,328 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, relay.WorkspaceDeliverResponse{State: state})
+}
+
+func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
+	if !b.authorizePeer(r) {
+		writeJSON(w, http.StatusForbidden, relay.WorkspaceSpawnResponse{
+			Code:   "unauthorized",
+			Reason: "caller not authorized on workspace relay bridge",
+		})
+		return
+	}
+	var req relay.WorkspaceSpawnRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+			Code:   "invalid_argument",
+			Reason: "malformed spawn payload",
+		})
+		return
+	}
+	localSlug := b.server.fleet.LocalSlug()
+	if localSlug == "" || !b.server.fleet.Exists(localSlug) {
+		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+			Code:   "no_reach",
+			Reason: "local workspace machine is unavailable",
+		})
+		return
+	}
+
+	// Re-check live caller thread state (access mode ceiling, agent, model, worktree)
+	// directly inside ThreadRunner so mode changes made between sync ticks are enforced.
+	var (
+		callerAgent    AgentKind
+		callerModel    string
+		callerWorktree string
+		callerAccess   AccessMode
+	)
+	if fromTID := strings.TrimSpace(req.FromThreadID); fromTID != "" {
+		if callerTD, err := b.server.runner.GetThread(r.Context(), localSlug, fromTID); err == nil {
+			callerAgent = callerTD.Agent
+			callerModel = callerTD.Model
+			callerWorktree = callerTD.Worktree
+			callerAccess = callerTD.AccessMode
+		}
+	}
+	if callerAccess == "" {
+		if am := parseAccessModeStrict(req.CallerAccessMode); am != "" {
+			callerAccess = am
+		} else {
+			callerAccess = AccessFull
+		}
+	}
+
+	// Enforce active non-settled thread cap against live ThreadRunner state.
+	maxActive := req.MaxActiveThreads
+	if maxActive <= 0 {
+		maxActive = relay.MaxSpawnActiveThreads
+	}
+	existing := b.server.runner.ListThreads(r.Context(), localSlug, "")
+	activeCount := 0
+	for _, th := range existing {
+		if !th.Settled {
+			activeCount++
+		}
+	}
+	if activeCount >= maxActive {
+		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+			Code:   relay.CodeSpawnLimit,
+			Reason: fmt.Sprintf("this machine already has %d active Workspace threads (limit %d for agent_spawn)", activeCount, maxActive),
+			Hint:   "message an existing thread with agent_send or archive finished threads",
+		})
+		return
+	}
+
+	// Validate and resolve agent.
+	var agent AgentKind
+	if rawAgent := strings.ToLower(strings.TrimSpace(req.Agent)); rawAgent != "" {
+		agent = parseSpawnAgentKind(rawAgent)
+		if agent == "" {
+			writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+				Code:   "invalid_argument",
+				Reason: fmt.Sprintf("unknown agent %q; use claude, codex, agy, gemini, opencode, or pi", req.Agent),
+			})
+			return
+		}
+	} else if callerAgent != "" {
+		agent = callerAgent
+	} else if fromAg := parseSpawnAgentKind(req.FromAgent); fromAg != "" {
+		agent = fromAg
+	} else {
+		agent = AgentClaude
+	}
+
+	// Validate and enforce access_mode ceiling (never escalate above caller).
+	access := callerAccess
+	if rawAccess := strings.TrimSpace(req.AccessMode); rawAccess != "" {
+		parsed := parseAccessModeStrict(rawAccess)
+		if parsed == "" {
+			writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+				Code:   "invalid_argument",
+				Reason: fmt.Sprintf("unknown access_mode %q; use plan, supervised, or full", req.AccessMode),
+			})
+			return
+		}
+		if relay.AccessModeRank(string(parsed)) > relay.AccessModeRank(string(callerAccess)) {
+			writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+				Code:   relay.CodeAccessEscalation,
+				Reason: fmt.Sprintf("cannot spawn a %s thread from a %s thread", parsed, callerAccess),
+				Hint:   fmt.Sprintf("omit access_mode or pass %s", callerAccess),
+			})
+			return
+		}
+		access = parsed
+	}
+
+	// Validate effort.
+	effortStr := strings.ToLower(strings.TrimSpace(req.Effort))
+	if effortStr != "" && effortStr != "low" && effortStr != "medium" && effortStr != "high" && effortStr != "max" {
+		writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+			Code:   "invalid_argument",
+			Reason: fmt.Sprintf("unknown effort %q; use low, medium, high, or max", req.Effort),
+		})
+		return
+	}
+	effort := EffortLevel(effortStr)
+
+	// Inherit caller model only when spawning the same agent brand; otherwise
+	// let CreateThread pick the Workspace default for the requested agent.
+	model := strings.TrimSpace(req.Model)
+	if model == "" && callerModel != "" && callerAgent == agent {
+		model = callerModel
+	}
+
+	// Validate and resolve workspace directory / isolated git worktree BEFORE
+	// creating the thread so invalid refs or dirs leave zero orphan threads.
+	if strings.TrimSpace(req.Dir) != "" && req.NewWorktree {
+		writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+			Code:   "invalid_argument",
+			Reason: "cannot set both dir and new_worktree",
+		})
+		return
+	}
+	var targetWorktree string
+	switch {
+	case req.NewWorktree:
+		wtReq := CreateWorktreeRequest{
+			Branch:     strings.TrimSpace(req.Branch),
+			BaseBranch: strings.TrimSpace(req.BaseBranch),
+			Path:       fallbackStr(strings.TrimSpace(req.Branch), strings.TrimSpace(req.Title)),
+		}
+		wtRes, err := b.server.CreateGitWorktree(r.Context(), localSlug, wtReq)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+				Code:   "invalid_argument",
+				Reason: err.Error(),
+				Hint:   "pass a valid branch/base_branch or omit new_worktree to share the current checkout",
+			})
+			return
+		}
+		targetWorktree = wtRes.Worktree.Path
+	case strings.TrimSpace(req.Dir) != "":
+		// Discover fresh worktrees so a worktree created moments ago via git CLI matches immediately.
+		b.server.runner.worktreesCache.Forget(b.server.repoRoot)
+		worktrees := DiscoverWorktrees(r.Context(), b.server.repoRoot)
+		matched, ok := matchStrictWorktree(req.Dir, b.server.homeDir, worktrees)
+		if !ok {
+			names := make([]string, 0, min(len(worktrees), 8))
+			for i := 0; i < len(worktrees) && i < 8; i++ {
+				names = append(names, worktrees[i].Name)
+			}
+			hint := "pass new_worktree=true to create a new worktree"
+			if len(names) > 0 {
+				hint = fmt.Sprintf("use one of: %s, or pass new_worktree=true", strings.Join(names, ", "))
+			}
+			writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
+				Code:   "invalid_argument",
+				Reason: fmt.Sprintf("dir %q does not match any worktree in this project", req.Dir),
+				Hint:   hint,
+			})
+			return
+		}
+		targetWorktree = matched
+	default:
+		if callerWorktree != "" {
+			targetWorktree = callerWorktree
+		} else if fromDir := strings.TrimSpace(req.FromDir); fromDir != "" {
+			worktrees := b.server.runner.discoverWorktreesCached(r.Context(), b.server.repoRoot)
+			if matched, ok := matchStrictWorktree(fromDir, b.server.homeDir, worktrees); ok {
+				targetWorktree = matched
+			} else {
+				absDir := expandHome(fromDir)
+				if !filepath.IsAbs(absDir) && b.server.homeDir != "" {
+					absDir = filepath.Join(b.server.homeDir, fromDir)
+				}
+				if matched, _ := ResolveWorktreeForPath(absDir, worktrees); matched != "" {
+					targetWorktree = matched
+				}
+			}
+		}
+	}
+
+	explicitTitle := strings.TrimSpace(req.Title)
+	td, err := b.server.runner.CreateThread(r.Context(), localSlug, CreateThreadRequest{
+		Title:      explicitTitle,
+		Agent:      agent,
+		Model:      model,
+		Effort:     effort,
+		Worktree:   targetWorktree,
+		AccessMode: access,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+			Code:   "spawn_failed",
+			Reason: err.Error(),
+		})
+		return
+	}
+	if explicitTitle == "" && strings.TrimSpace(req.PromptHint) != "" {
+		autoTitle := cleanThreadTitle(req.PromptHint)
+		if autoTitle != "" {
+			b.server.runner.setAutoTitle(localSlug, td.ID, autoTitle)
+			td.Title = autoTitle
+		}
+	}
+
+	tok := b.TokenForThread(td.ID)
+	allActive := make([]ThreadSummary, 0, len(existing)+1)
+	for _, th := range b.server.runner.ListThreads(r.Context(), localSlug, "") {
+		if !th.Settled {
+			allActive = append(allActive, th)
+		}
+	}
+	slugs := buildWorkspacePeerSlugs(allActive)
+	slug := slugs[td.ID]
+	if slug == "" {
+		slug = slugifyPeerTitle(td.Title, string(td.Agent), td.ID)
+	}
+
+	peer := relay.WorkspacePeer{
+		ID:         wsPeerID(td.ID),
+		ThreadID:   td.ID,
+		Name:       slug,
+		Title:      td.Title,
+		Agent:      string(td.Agent),
+		Dir:        shortWorkspaceDir(td.Worktree, b.server.homeDir),
+		Branch:     td.Branch,
+		AccessMode: string(td.AccessMode),
+		State:      normalizePeerState(td.Status),
+		Token:      tok,
+	}
+
+	// Advance the monotonic state generation so any in-flight SyncNow that
+	// snapshotted ListThreads before CreateThread cannot erase this peer in guestd.
+	spawnGen := b.stateGen.Add(1)
+
+	// Mark token/thread synced once returned to guestd (guestd inserts it synchronously
+	// before dispatching turn 1), and schedule a background sync for full convergence.
+	b.mu.Lock()
+	if !b.closed {
+		b.syncedThreads[td.ID] = true
+		b.syncedTokens[td.ID] = tok
+	}
+	b.mu.Unlock()
+	b.TriggerSync()
+
+	writeJSON(w, http.StatusOK, relay.WorkspaceSpawnResponse{
+		Peer:       peer,
+		SyncGen:    spawnGen,
+		Model:      td.Model,
+		AccessMode: string(td.AccessMode),
+		Dir:        td.Worktree,
+		Branch:     td.Branch,
+	})
+}
+
+func parseSpawnAgentKind(raw string) AgentKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(AgentClaude):
+		return AgentClaude
+	case string(AgentCodex):
+		return AgentCodex
+	case string(AgentAgy):
+		return AgentAgy
+	case string(AgentGemini):
+		return AgentGemini
+	case string(AgentOpenCode):
+		return AgentOpenCode
+	case string(AgentPi):
+		return AgentPi
+	default:
+		return ""
+	}
+}
+
+func parseAccessModeStrict(raw string) AccessMode {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(AccessPlan):
+		return AccessPlan
+	case string(AccessSupervised):
+		return AccessSupervised
+	case string(AccessFull):
+		return AccessFull
+	default:
+		return ""
+	}
+}
+
+func matchStrictWorktree(query, homeDir string, worktrees []Worktree) (string, bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return "", false
+	}
+	cleanAbs := filepath.Clean(expandHome(q))
+	relUnderHome := ""
+	if homeDir != "" && !filepath.IsAbs(q) && !strings.HasPrefix(q, "~") {
+		relUnderHome = filepath.Clean(filepath.Join(homeDir, q))
+	}
+	for _, wt := range worktrees {
+		wp := filepath.Clean(wt.Path)
+		if wp == cleanAbs || (relUnderHome != "" && wp == relUnderHome) || wt.Name == q || wt.Branch == q {
+			return wt.Path, true
+		}
+	}
+	return "", false
 }
 
 func (b *relayBridge) handleEvent(w http.ResponseWriter, r *http.Request) {
@@ -978,7 +1307,11 @@ func formatPeerModelPrompt(text string, origin *PeerOrigin) string {
 		header += " · branch " + origin.FromBranch
 	}
 	var b strings.Builder
-	b.WriteString("[from ")
+	if origin.IsSpawn {
+		b.WriteString("[spawned by ")
+	} else {
+		b.WriteString("[from ")
+	}
 	b.WriteString(header)
 	b.WriteString("]")
 	if origin.IsBroadcast {

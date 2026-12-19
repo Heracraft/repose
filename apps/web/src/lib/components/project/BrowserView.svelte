@@ -217,19 +217,16 @@
 		note = undefined;
 		reason = undefined;
 
-		let RFB;
-		try {
-			({ default: RFB } = await import('@novnc/novnc'));
-		} catch {
-			stop('The view could not be opened.');
-			return;
-		}
-		if (dropped) return;
-
-		let ticket;
 		waking = !!project.resting;
+		let RFB: typeof RFBClass;
+		let ticket;
 		try {
-			ticket = await mintBrowserView(project.id);
+			const [novncMod, minted] = await Promise.all([
+				import('@novnc/novnc'),
+				mintBrowserView(project.id)
+			]);
+			RFB = novncMod.default;
+			ticket = minted;
 		} catch (err) {
 			stop(errorText(err, 'The view could not be opened.'));
 			return;
@@ -270,8 +267,8 @@
 		r.resizeSession = desktopStage && !panMode;
 		r.clipViewport = panMode;
 		setDragViewport(r, panMode);
-		r.qualityLevel = 9;
-		r.compressionLevel = 1;
+		r.qualityLevel = desktopStage ? 9 : 5;
+		r.compressionLevel = desktopStage ? 1 : 6;
 		r.showDotCursor = false;
 		r.focusOnClick = true;
 		// The room round a screen that does not fill the pane is the pane's

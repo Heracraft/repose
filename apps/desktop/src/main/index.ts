@@ -88,10 +88,47 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const processStartEpochMs = Date.now();
+const customDataDir = process.env.REPOSE_DESKTOP_DATA_DIR?.trim();
+if (customDataDir) {
+	try {
+		app.setPath('userData', path.resolve(customDataDir));
+	} catch {
+		// Non-fatal if userData path cannot be overridden.
+	}
+}
 const isHeadless =
 	process.env.REPOSE_DESKTOP_HEADLESS === '1' || process.argv.includes('--headless');
 const traceStartupEnabled =
 	process.env.REPOSE_DESKTOP_TRACE === '1' || process.argv.includes('--trace-startup');
+const e2eMetricsEnabled = process.env.REPOSE_DESKTOP_E2E_METRICS === '1';
+
+interface E2eEndpointMetrics {
+	counts: Record<string, number>;
+	events: Array<{ path: string; method: string; ts: number }>;
+	daemonPid: number;
+}
+
+const e2eMetrics: E2eEndpointMetrics | null = e2eMetricsEnabled
+	? { counts: {}, events: [], daemonPid: 0 }
+	: null;
+
+if (e2eMetrics) {
+	(globalThis as Record<string, unknown>).__reposeE2eMetrics = e2eMetrics;
+}
+
+function recordE2eIpcRequest(reqPath: string, method?: string): void {
+	if (!e2eMetrics) return;
+	const cleanPath = reqPath.split('?')[0];
+	const normMethod = (method || 'GET').toUpperCase();
+	const key = `${normMethod} ${cleanPath}`;
+	if (key in e2eMetrics.counts || Object.keys(e2eMetrics.counts).length < 1000) {
+		e2eMetrics.counts[key] = (e2eMetrics.counts[key] || 0) + 1;
+	}
+	e2eMetrics.events.push({ path: cleanPath, method: normMethod, ts: Date.now() });
+	if (e2eMetrics.events.length > 4000) {
+		e2eMetrics.events.splice(0, e2eMetrics.events.length - 4000);
+	}
+}
 
 function traceStartup(event: string, data?: Record<string, unknown>): void {
 	if (!traceStartupEnabled) return;
@@ -257,6 +294,9 @@ if (!devUrl) {
 }
 
 const sidecarReadyPromise = sidecar.start(sidecarOpts).then(() => {
+	if (e2eMetrics) {
+		e2eMetrics.daemonPid = sidecar.info.pid;
+	}
 	writeBenchEvent('daemon_ready', { mode: sidecar.info.mode, pid: sidecar.info.pid });
 	diagLog.log('daemon_ready', { mode: sidecar.info.mode, version: sidecar.info.version });
 	// Wait ~1ms for Unix binary IPC v2 upgrade, then prefetch initial workspace state
@@ -342,6 +382,7 @@ function rebuildMacApplicationMenu(): void {
 			updater?.setChannel(channel);
 		},
 		copyDiagnosticInfo: () => copyDiagnosticInfoToClipboard(),
+		openUpdates: () => sendMenuAction('open-updates'),
 		updateStatus: updater?.getStatus() ?? null
 	});
 	Menu.setApplicationMenu(appMenu);
@@ -877,6 +918,7 @@ function registerIPC(): void {
 		init?: WireRequestInit,
 		signal?: AbortSignal
 	) => {
+		recordE2eIpcRequest(reqPath, init?.method);
 		const sidecarInit = init
 			? {
 					method: init.method,
@@ -1149,6 +1191,24 @@ function registerIPC(): void {
 		return updater.setChannel(channel);
 	});
 
+	ipcMain.handle('desktop:update-switch-version', (event, version: string) => {
+		if (!trustedWebContentsIds.has(event.sender.id) || !updater) {
+			return { ok: false, error: 'Updater unavailable' };
+		}
+		if (typeof version !== 'string') {
+			return { ok: false, error: 'Unknown version' };
+		}
+		return updater.switchVersion(version);
+	});
+
+	ipcMain.handle('desktop:copy-diagnostics', (event) => {
+		if (!trustedWebContentsIds.has(event.sender.id)) {
+			return { ok: false };
+		}
+		copyDiagnosticInfoToClipboard();
+		return { ok: true };
+	});
+
 	ipcMain.on('desktop:needs-you-count', (_event, count: number) => {
 		const n = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
 		if (typeof app.setBadgeCount === 'function') {
@@ -1262,6 +1322,7 @@ function initDeferredChrome(): void {
 			updater?.setChannel(channel);
 		},
 		copyDiagnosticInfo: () => copyDiagnosticInfoToClipboard(),
+		openUpdates: () => sendMenuAction('open-updates'),
 		quit: () => app.quit()
 	});
 	tray.init();
@@ -1333,6 +1394,9 @@ function shutdown(): Promise<void> {
 // Mid-session repose-desktopd crash recovery: refresh bearer auth hook,
 // reconnect SSE event watcher, and notify trusted renderer windows.
 sidecar.onRestarted((ep, meta) => {
+	if (e2eMetrics) {
+		e2eMetrics.daemonPid = ep.pid;
+	}
 	diagLog.log('daemon_restarted', {
 		attempt: meta.attempt,
 		code: meta.code ?? 'null',
@@ -1570,7 +1634,8 @@ void app.whenReady().then(async () => {
 		macAutoUpdater: process.platform === 'darwin' ? autoUpdater : undefined,
 		relaunchApp: (execPath) => {
 			void relaunchCleanly(execPath);
-		}
+		},
+		getDaemonVersion: () => (sidecar.isRunning ? sidecar.info.version : undefined)
 	});
 	updater.onStatus((st) => broadcastUpdateStatus(st));
 

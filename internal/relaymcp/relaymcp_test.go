@@ -86,6 +86,16 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&gotWait)
 		_, _ = w.Write([]byte(`{"kind":"timeout"}`))
 	})
+	var gotSpawn struct {
+		Agent       string `json:"agent"`
+		Prompt      string `json:"prompt"`
+		NewWorktree bool   `json:"new_worktree"`
+		Notify      bool   `json:"notify"`
+	}
+	mux.HandleFunc("POST /relay/spawn", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotSpawn)
+		_, _ = w.Write([]byte(`{"thread_id":"thr-abc123","peer_id":"p1234567890","name":"worker","title":"Worker","agent":"codex","access_mode":"full","status":"working","subscribed":false}`))
+	})
 	call := session(t, guestd(t, mux))
 
 	init := call(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "codex-mcp-client"}})
@@ -94,7 +104,7 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	}
 	list := call(2, "tools/list", nil)
 	tools := list["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 3 {
+	if len(tools) != 4 {
 		t.Fatalf("tools = %v", tools)
 	}
 	out, isErr := text(t, call(3, "tools/call", map[string]any{"name": "agents_list"}))
@@ -108,6 +118,10 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	out, _ = text(t, call(5, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 600}}))
 	if out != `{"kind":"timeout"}` || gotWait.TimeoutS != 50 {
 		t.Fatalf("agent_wait = %q, forwarded timeout %d s, want 50 for Codex (60 s tool timeout)", out, gotWait.TimeoutS)
+	}
+	out, isErr = text(t, call(6, "tools/call", map[string]any{"name": "agent_spawn", "arguments": map[string]any{"agent": "codex", "prompt": "fix tests", "new_worktree": true}}))
+	if isErr || !strings.Contains(out, `"thread_id":"thr-abc123"`) || gotSpawn.Agent != "codex" || !gotSpawn.NewWorktree || gotSpawn.Notify {
+		t.Fatalf("agent_spawn = %q (err=%v), gotSpawn=%+v", out, isErr, gotSpawn)
 	}
 }
 

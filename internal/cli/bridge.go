@@ -154,19 +154,29 @@ func readDevToolsActivePort(dir string) (port int, path string, err error) {
 	return port, lines[1], nil
 }
 
+// devToolsHTTPClient is a dedicated fast loopback client for probing local
+// Chrome DevTools ports without touching http.DefaultClient or holding keep-alives.
+var devToolsHTTPClient = &http.Client{
+	Timeout: 800 * time.Millisecond,
+	Transport: &http.Transport{
+		DialContext:       (&net.Dialer{Timeout: 400 * time.Millisecond}).DialContext,
+		DisableKeepAlives: true,
+	},
+}
+
 // devToolsVersion asks a DevTools server for /json/version. found says an
 // HTTP server answered at all: a browser started with
 // --remote-debugging-port answers 200 with its name and websocket, and
 // Chrome's switch answers 404 to every HTTP request (it speaks websocket
 // only); nothing listening, or something that is not HTTP, is not found.
 func devToolsVersion(ctx context.Context, addr string) (found bool, browser, wsPath string) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/json/version", nil)
 	if err != nil {
 		return false, "", ""
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := devToolsHTTPClient.Do(req)
 	if err != nil {
 		return false, "", ""
 	}
@@ -257,36 +267,53 @@ func bridgeSwitchHint(opened bool) string {
 	return fmt.Sprintf("Chrome isn't accepting connections yet. %s, turn remote debugging on, and the bridge connects by itself (Chrome %d or newer). Waiting…", where, bridgeMinChrome)
 }
 
-// findLaptopChrome is what the bridge connects to: --cdp as given, else
-// Chrome's switch, waited for. say prints the one hint while waiting.
-func findLaptopChrome(ctx context.Context, e *Env, opts BridgeOptions, say func(string)) (laptopChrome, error) {
+// probeLaptopChrome checks whether Chrome is already reachable (via --cdp or
+// an active DevToolsActivePort) without opening any browser tab or waiting.
+// Safe to run in parallel with connectRunning.
+func probeLaptopChrome(ctx context.Context, e *Env, opts BridgeOptions) (chrome laptopChrome, dir string, found bool, err error) {
 	if opts.CDP != "" {
-		return bridgeFromCDP(ctx, opts.CDP)
+		c, cerr := bridgeFromCDP(ctx, opts.CDP)
+		if cerr != nil {
+			return laptopChrome{}, "", false, cerr
+		}
+		return c, "", true, nil
 	}
-	dir := opts.UserDataDir
+	dir = opts.UserDataDir
 	if dir == "" {
 		dir = chromeUserDataDir(goos(), e.HomeDir, os.Getenv)
 	}
 	if dir == "" {
-		return laptopChrome{}, exitf(ExitGeneric, "repose browser bridge needs Google Chrome on this laptop, or --cdp http://127.0.0.1:9222 for another browser started with --remote-debugging-port.")
+		return laptopChrome{}, "", false, exitf(ExitGeneric, "repose browser bridge needs Google Chrome on this laptop, or --cdp http://127.0.0.1:9222 for another browser started with --remote-debugging-port.")
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+	if st, serr := os.Stat(dir); serr != nil || !st.IsDir() {
 		if opts.UserDataDir != "" {
-			return laptopChrome{}, exitf(ExitGeneric, "%s is not a browser profile directory.", dir)
+			return laptopChrome{}, "", false, exitf(ExitGeneric, "%s is not a browser profile directory.", dir)
 		}
-		return laptopChrome{}, exitf(ExitGeneric, "No Google Chrome profile on this laptop (looked in %s). --user-data-dir DIR names another Chromium browser's profile; --cdp http://127.0.0.1:9222 bridges a browser started with --remote-debugging-port.", dir)
+		return laptopChrome{}, "", false, exitf(ExitGeneric, "No Google Chrome profile on this laptop (looked in %s). --user-data-dir DIR names another Chromium browser's profile; --cdp http://127.0.0.1:9222 bridges a browser started with --remote-debugging-port.", dir)
 	}
 	if c, ok := chromeAtSwitch(ctx, dir); ok {
-		return c, nil
+		return c, dir, true, nil
 	}
+	return laptopChrome{}, dir, false, nil
+}
+
+// waitLaptopChrome opens Chrome's inspect switch (when allowed) and polls
+// rapidly (100ms initially, backing off to 250ms) until Chrome accepts
+// connections.
+func waitLaptopChrome(ctx context.Context, dir string, opts BridgeOptions, say func(string)) (laptopChrome, error) {
 	opened := false
 	if !opts.NoBrowser && opts.UserDataDir == "" {
 		opened = openInChrome(goos(), bridgeInspectURL) == nil
 	}
 	say(bridgeSwitchHint(opened))
-	deadline := time.Now().Add(bridgeToggleWait)
+	started := time.Now()
+	deadline := started.Add(bridgeToggleWait)
 	for time.Now().Before(deadline) {
-		if err := sleepOrDone(ctx, time.Second); err != nil {
+		interval := 100 * time.Millisecond
+		if time.Since(started) > 30*time.Second {
+			interval = 250 * time.Millisecond
+		}
+		if err := sleepOrDone(ctx, interval); err != nil {
 			return laptopChrome{}, err
 		}
 		if c, ok := chromeAtSwitch(ctx, dir); ok {
@@ -294,6 +321,19 @@ func findLaptopChrome(ctx context.Context, e *Env, opts BridgeOptions, say func(
 		}
 	}
 	return laptopChrome{}, exitf(ExitGeneric, "Chrome still isn't accepting connections after %s. Turn remote debugging on at %s (Chrome %d or newer) and run repose browser bridge again.", bridgeToggleWait, bridgeInspectURL, bridgeMinChrome)
+}
+
+// findLaptopChrome is what the bridge connects to: --cdp as given, else
+// Chrome's switch, waited for. say prints the one hint while waiting.
+func findLaptopChrome(ctx context.Context, e *Env, opts BridgeOptions, say func(string)) (laptopChrome, error) {
+	c, dir, found, err := probeLaptopChrome(ctx, e, opts)
+	if err != nil {
+		return laptopChrome{}, err
+	}
+	if found {
+		return c, nil
+	}
+	return waitLaptopChrome(ctx, dir, opts, say)
 }
 
 // cdpFront is the laptop's end of the tunnel: what the guest's 9224
@@ -308,12 +348,20 @@ type cdpFront struct {
 	// MCP server attaching (each holds one for its whole life).
 	onAttach func()
 
-	mu   sync.Mutex
-	done bool
+	mu      sync.Mutex
+	done    bool
+	closed  chan struct{}
+	gate    <-chan struct{} // when non-nil, WS upgrades wait until closed (warden ready)
 }
 
 // startCDPFront listens on a free loopback port and serves until Close.
 func startCDPFront(chrome laptopChrome, policy *bridgePolicy, onAttach func()) (*cdpFront, error) {
+	return startCDPFrontGated(chrome, policy, onAttach, nil)
+}
+
+// startCDPFrontGated starts a cdpFront whose WebSocket upgrades wait for gate
+// to close (e.g. while startWarden finishes in parallel with holdBridge).
+func startCDPFrontGated(chrome laptopChrome, policy *bridgePolicy, onAttach func(), gate <-chan struct{}) (*cdpFront, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -321,9 +369,17 @@ func startCDPFront(chrome laptopChrome, policy *bridgePolicy, onAttach func()) (
 	if policy == nil {
 		policy = newBridgePolicy(nil, nil)
 	}
-	f := &cdpFront{ln: ln, chrome: chrome, policy: policy, onAttach: onAttach}
+	f := &cdpFront{ln: ln, chrome: chrome, policy: policy, onAttach: onAttach, closed: make(chan struct{}), gate: gate}
 	go f.serve()
 	return f, nil
+}
+
+// setGate updates the upgrade gate (used when dynamically starting a warden on
+// a live session during a live allowlist update).
+func (f *cdpFront) setGate(gate <-chan struct{}) {
+	f.mu.Lock()
+	f.gate = gate
+	f.mu.Unlock()
 }
 
 // Port is the front's port on the laptop's loopback.
@@ -331,7 +387,10 @@ func (f *cdpFront) Port() int { return f.ln.Addr().(*net.TCPAddr).Port }
 
 func (f *cdpFront) Close() {
 	f.mu.Lock()
-	f.done = true
+	if !f.done {
+		f.done = true
+		close(f.closed)
+	}
 	f.mu.Unlock()
 	_ = f.ln.Close()
 }
@@ -407,7 +466,7 @@ func versionJSON(chrome laptopChrome, host string) []byte {
 func (f *cdpFront) handle(c net.Conn) {
 	defer func() { _ = c.Close() }()
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	br := bufio.NewReader(c)
+	br := bufio.NewReaderSize(c, wsReadBufSize)
 	head, target, host, err := readRequestHead(br)
 	if err != nil {
 		return
@@ -427,6 +486,19 @@ func (f *cdpFront) handle(c net.Conn) {
 		_, _ = io.WriteString(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
+	// If a warden is starting in parallel, wait until it has attached before
+	// letting any tool connect to Chrome (preserves I-311's invariant).
+	f.mu.Lock()
+	gate := f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-f.closed:
+			_, _ = io.WriteString(c, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+	}
 	up, err := net.DialTimeout("tcp", f.chrome.Addr, 5*time.Second)
 	if err != nil {
 		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -436,7 +508,7 @@ func (f *cdpFront) handle(c net.Conn) {
 	if _, err := up.Write(withoutWSExtensions(head)); err != nil {
 		return
 	}
-	ubr := bufio.NewReader(up)
+	ubr := bufio.NewReaderSize(up, wsReadBufSize)
 	rhead, status, err := readResponseHead(ubr)
 	if err != nil {
 		return
@@ -453,16 +525,24 @@ func (f *cdpFront) handle(c net.Conn) {
 	}
 	conn := newCDPConn(f.policy, &lockedWriter{w: c}, &lockedWriter{w: up})
 	conn.proxy(
-		func(on func(wsFrame) error) (byte, []byte, []byte, error) { return readWSMessage(br, on) },
+		func(on func(wsFrame) error) (byte, []byte, []byte, error) {
+			op, p, err := readWSMessagePayload(br, on)
+			return op, p, nil, err
+		},
 		func(on func(wsFrame) error) (byte, []byte, []byte, error) { return readWSMessage(ubr, on) })
 }
 
 // bridgeSSHArgs is the tunnel's ssh: its own connection (a reverse
 // forward through the ControlMaster would outlive the command, I-149),
-// exit if the guest's port is taken, the forward, and the hold as the
-// remote command.
+// exit if the guest's port is taken, zlib compression for large CDP JSON
+// payloads over WAN, fast dead-peer keepalives, the forward, and the hold as
+// the remote command.
 func bridgeSSHArgs(t sshTarget, frontPort int) []string {
-	args := append(ownConnection(), "-o", "ExitOnForwardFailure=yes",
+	args := append(ownConnection(),
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "Compression=yes",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
 		"-R", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", bridgeGuestPort, frontPort))
 	args = append(args, t.Args...)
 	return append(args, bridgeHoldCommand)
@@ -476,19 +556,28 @@ var errBridgeHeld = errors.New("another bridge holds the machine's port")
 // is the CLI's pipe: closing it, on ctx's end, is how the guest learns the
 // bridge is over, before ssh itself is ended.
 func holdBridge(ctx context.Context, t sshTarget, frontPort int, ready func()) error {
+	_, err := holdBridgeTracked(ctx, t, frontPort, ready)
+	return err
+}
+
+// holdBridgeTracked is holdBridge plus cleanExit: true when the remote hold
+// process exited 0 after stdin closed (so its EXIT trap already switched the
+// guest's 9224 endpoint back to the machine's browser and no redundant
+// bridgeStop SSH round-trip is needed).
+func holdBridgeTracked(ctx context.Context, t sshTarget, frontPort int, ready func()) (cleanExit bool, err error) {
 	cmd := exec.Command("ssh", bridgeSSHArgs(t, frontPort)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return &sshError{ExitCode: -1, Err: err}
+		return false, &sshError{ExitCode: -1, Err: err}
 	}
 	go func() {
 		sc := bufio.NewScanner(stdout)
@@ -506,25 +595,26 @@ func holdBridge(ctx context.Context, t sshTarget, frontPort int, ready func()) e
 	case <-ctx.Done():
 		_ = stdin.Close()
 		select {
-		case <-waited:
+		case werr := <-waited:
+			return werr == nil, ctx.Err()
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
 			<-waited
 		}
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	if err == nil {
-		return nil
+		return true, nil
 	}
 	if strings.Contains(stderr.String(), "remote port forwarding failed") {
-		return errBridgeHeld
+		return false, errBridgeHeld
 	}
 	code := -1
 	var xe *exec.ExitError
 	if errors.As(err, &xe) {
 		code = xe.ExitCode()
 	}
-	return &sshError{ExitCode: code, Stderr: stderr.String(), Err: err}
+	return false, &sshError{ExitCode: code, Stderr: stderr.String(), Err: err}
 }
 
 // bridgeRelease asks the guest to end an earlier bridge's ssh so the port

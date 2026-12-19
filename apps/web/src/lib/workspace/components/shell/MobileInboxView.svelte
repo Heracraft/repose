@@ -515,11 +515,11 @@
 			}
 		}
 		if (settledCount > 0 && failedCount === 0) {
-			toast(`Settled ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'}`);
+			toast(`Marked ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'} done`);
 		} else if (settledCount > 0 && failedCount > 0) {
-			toast.error(`Settled ${settledCount}; ${failedCount} failed`);
+			toast.error(`Marked ${settledCount} done; ${failedCount} failed`);
 		} else if (failedCount > 0) {
-			toast.error('Could not settle group threads');
+			toast.error('Could not mark group threads done');
 		}
 	}
 
@@ -822,11 +822,12 @@
 					type="button"
 					class="mob-search-toggle ws-interactive"
 					class:is-active={showSearchBar}
+					title={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
 					aria-label={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
 					aria-pressed={showSearchBar}
 					onclick={toggleSearch}
 				>
-					<Icons name="search" size={14} />
+					<Icons name="filter" size={14} />
 				</button>
 
 				<SegmentedControl
@@ -877,7 +878,7 @@
 				<div class="mob-inbox-bar">
 					<div class="mob-search-wrap">
 						<span class="mob-search-icon" aria-hidden="true">
-							<Icons name="search" size={13} />
+							<Icons name="filter" size={13} />
 						</span>
 						<input
 							bind:this={searchInputEl}
@@ -1437,7 +1438,7 @@
 						<span class="mob-m-chev" aria-hidden="true">
 							<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 						</span>
-						<span>Settled</span>
+						<span>Done</span>
 						<span class="mob-sec-count ws-tabular">{recentShelves.settled.length}</span>
 					</button>
 					{#if settledExpanded}
@@ -1592,7 +1593,7 @@
 							onclick={() => handleSheetToggleSettle(actionThread)}
 						>
 							<Icons name={actionThread.settled ? 'refresh' : 'check'} size={15} />
-							<span>{actionThread.settled ? 'Reopen' : 'Mark settled'}</span>
+							<span>{actionThread.settled ? 'Reopen' : 'Mark done'}</span>
 						</button>
 						<button
 							type="button"
@@ -1754,7 +1755,7 @@
 								onclick={() => void handleSheetSettleGroup(actionGroup)}
 							>
 								<Icons name="check" size={15} />
-								<span>Mark all settled</span>
+								<span>Mark all done</span>
 							</button>
 						{/if}
 						<div class="mob-sheet-div"></div>

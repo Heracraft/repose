@@ -288,7 +288,7 @@ func startBrowserForward(ctx context.Context, spec browserForwardSpec) (int, err
 	// The forward's own ssh gets browserForwardWait to connect; this
 	// wait covers that and the viewer's first answer through it.
 	deadline := time.Now().Add(2 * browserForwardWait)
-	tick := time.NewTicker(250 * time.Millisecond)
+	tick := time.NewTicker(40 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
@@ -348,7 +348,7 @@ func stopBrowserForward(e *Env, slug string) error {
 			break
 		}
 		_ = c.Close()
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	return nil
 }

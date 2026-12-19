@@ -43,10 +43,20 @@ func encodeWSFrame(op byte, payload []byte, masked bool) []byte {
 	return wsframe.Encode(op, payload, masked)
 }
 
+// wsReadBufSize is the bufio.Reader size for CDP WebSocket streams (64 KiB
+// avoids splitting typical DOM/AXTree/screenshot frames across 4 KiB reads).
+const wsReadBufSize = 64 << 10
+
 // readWSMessage reads one whole data message. Control frames, which may
 // arrive between a message's fragments, go to onControl as they come.
 func readWSMessage(r *bufio.Reader, onControl func(wsFrame) error) (op byte, payload, raw []byte, err error) {
 	return wsframe.ReadMessage(r, wsMaxMessage, onControl)
+}
+
+// readWSMessagePayload reads one whole data message without copying raw wire
+// bytes (for callers that inspect/re-encode payload and never forward raw).
+func readWSMessagePayload(r *bufio.Reader, onControl func(wsFrame) error) (op byte, payload []byte, err error) {
+	return wsframe.ReadMessagePayload(r, wsMaxMessage, onControl)
 }
 
 // lockedWriter keeps whole messages whole when two goroutines write.
@@ -60,6 +70,12 @@ func (l *lockedWriter) write(b []byte) error {
 	defer l.mu.Unlock()
 	_, err := l.w.Write(b)
 	return err
+}
+
+func (l *lockedWriter) writeUnmasked(op byte, payload []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return wsframe.WriteUnmasked(l.w, op, payload)
 }
 
 // withoutWSExtensions drops Sec-WebSocket-Extensions from a request head,
@@ -132,7 +148,7 @@ func dialWS(ctx context.Context, addr, path string) (net.Conn, *bufio.Reader, er
 		_ = c.Close()
 		return nil, nil, err
 	}
-	br := bufio.NewReader(c)
+	br := bufio.NewReaderSize(c, wsReadBufSize)
 	_, status, err := readResponseHead(br)
 	if err == nil && status != 101 {
 		err = fmt.Errorf("the DevTools server answered %d", status)

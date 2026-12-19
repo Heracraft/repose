@@ -41,7 +41,13 @@
 	let senderThreadId = $derived(origin.from_thread_id || matchedPeer?.thread_id || '');
 
 	let verb = $derived(
-		origin.is_broadcast ? 'Broadcast from' : origin.reply_to ? 'Reply from' : 'Message from'
+		origin.is_spawn
+			? 'Spawned by'
+			: origin.is_broadcast
+				? 'Broadcast from'
+				: origin.reply_to
+					? 'Reply from'
+					: 'Message from'
 	);
 
 	let renderedBody = $derived.by(() => {

@@ -44,6 +44,15 @@ var (
 	PairPerHour = 30
 	// SenderPerMinute bounds one session's sends.
 	SenderPerMinute = 30
+	// SpawnPerMinute bounds one session's agent_spawn calls (I-2604).
+	SpawnPerMinute = 6
+	// SpawnPerHour bounds total agent_spawn calls per machine per hour (I-2604).
+	SpawnPerHour = 20
+	// MaxSpawnActiveThreads caps how many active non-settled Workspace threads
+	// may exist before agent_spawn refuses new threads (I-2604).
+	MaxSpawnActiveThreads = 32
+	// SpawnIDsKept bounds in-memory request_id replay records for agent_spawn.
+	SpawnIDsKept = 256
 	// MailboxCap and EventTTL bound a sender's mailbox.
 	MailboxCap = 64
 	// TargetQueueCap bounds outbound messages queued per target while it is
@@ -71,17 +80,22 @@ var (
 // reply line the relay adds.
 const TextCap = sample.SayTextCap - 256
 
+// SpawnPromptCap caps the initial prompt passed to agent_spawn (16 KiB, I-2604).
+const SpawnPromptCap = 16 << 10
+
 // Refusal codes, beside sysdep's not_found and invalid_argument.
 const (
-	CodeOff        = "relay_off"
-	CodeNoSender   = "no_sender"
-	CodeTrigger    = "trigger_run"
-	CodeSelf          = "self"
-	CodeHops          = "hop_budget"
-	CodeBroadcastLoop = "broadcast_loop"
-	CodePair          = "pair_budget"
-	CodeRate       = "rate"
-	CodeBusy       = "busy"
+	CodeOff              = "relay_off"
+	CodeNoSender         = "no_sender"
+	CodeTrigger          = "trigger_run"
+	CodeSelf             = "self"
+	CodeHops             = "hop_budget"
+	CodeBroadcastLoop    = "broadcast_loop"
+	CodePair             = "pair_budget"
+	CodeRate             = "rate"
+	CodeSpawnLimit       = "spawn_limit"
+	CodeAccessEscalation = "access_mode_escalation"
+	CodeBusy             = "busy"
 	CodeQueueFull  = "queue_full"
 	CodeAtDialog   = sample.CodeAtDialog
 	CodeNoReach    = "no_reach"
@@ -170,6 +184,8 @@ type Config struct {
 	VerifyWorkspaceCaller func(pid int) bool
 	// WorkspaceDeliver overrides Unix socket POST /internal/relay/deliver in tests.
 	WorkspaceDeliver func(ctx context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error)
+	// WorkspaceSpawn overrides Unix socket POST /internal/relay/spawn in tests (I-2604).
+	WorkspaceSpawn func(ctx context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error)
 	// OnFeedEvent receives live relay feed events in-process (tests/observers).
 	OnFeedEvent func(ev RelayFeedEvent)
 	Log         *slog.Logger
@@ -374,6 +390,11 @@ type Relay struct {
 	waiters       map[string]*waiter
 	sends         map[string][]time.Time
 	pairs         map[string][]time.Time
+	spawnSender   map[string][]time.Time
+	spawnGlobal   []time.Time
+	spawnIDs      map[string]spawnRecord
+	spawnIDOrder  []string
+	spawnInFlight map[string]bool
 	pends         map[string]pend // by say id
 	wakes         map[string]string
 	ids           map[string]idRecord
@@ -416,7 +437,9 @@ func New(cfg Config) *Relay {
 	r := &Relay{cfg: cfg, log: cfg.Log, now: cfg.Now,
 		hops: map[string]int{}, fromBroadcast: map[string]bool{}, arms: map[string][]arm{}, subs: map[string][]sub{},
 		mail: map[string][]*Event{}, outbox: map[string][]*queuedSend{}, waiters: map[string]*waiter{},
-		sends: map[string][]time.Time{}, pairs: map[string][]time.Time{}, pends: map[string]pend{},
+		sends: map[string][]time.Time{}, pairs: map[string][]time.Time{},
+		spawnSender: map[string][]time.Time{}, spawnIDs: map[string]spawnRecord{}, spawnInFlight: map[string]bool{},
+		pends: map[string]pend{},
 		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string]peerName{},
 		wsPeers: map[string]WorkspacePeer{}, wsTokens: map[string]string{}, wsDaemonPIDs: map[int]string{},
 		wsSyncCh: make(chan struct{}),
@@ -1392,7 +1415,9 @@ func (r *Relay) observeAgent(a sample.RelayAgent, kind, summary string) {
 				continue
 			}
 			armed = true
-			r.subs[k] = append(r.subs[k], sub{key: x.sub, msgID: x.msgID})
+			if x.sub != "" {
+				r.subs[k] = append(r.subs[k], sub{key: x.sub, msgID: x.msgID})
+			}
 			if x.hop > hop {
 				hop = x.hop
 			}
@@ -2392,6 +2417,16 @@ func (r *Relay) reapLocked(byKey map[string]sample.RelayAgent, now time.Time) {
 			r.pairs[pk] = ts
 		}
 	}
+	for k, ts := range r.spawnSender {
+		ts = prune(ts, now, time.Minute)
+		if len(ts) == 0 {
+			delete(r.spawnSender, k)
+		} else {
+			r.spawnSender[k] = ts
+		}
+	}
+	r.spawnGlobal = prune(r.spawnGlobal, now, time.Hour)
+	r.pruneSpawnIDsLocked(now)
 	for k := range r.mail {
 		r.expireLocked(k, now)
 	}

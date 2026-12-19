@@ -472,9 +472,11 @@
             fi
             echo ok > $out
           '';
-        # AWS edge parity check (DECISIONS I-2593): edge-aws renders the exact
-        # same nftables ruleset as Azure edge, uses UEFI systemd-boot and AWS
-        # Nitro initrd modules (ena, nvme), and carries zero Azure Hyper-V/mana
+        # AWS edge parity check (DECISIONS I-2593): edge-aws matches Azure
+        # edge's nftables ruleset line-for-line except that public :2222 IP
+        # filtering is delegated to AWS sg-edge (excluding wg0, with SSH kept
+        # strictly key-only for root), uses UEFI systemd-boot and AWS Nitro
+        # initrd modules (ena, nvme), and carries zero Azure Hyper-V/mana
         # drivers.
         edge-aws-ruleset-snapshot =
           let
@@ -484,18 +486,29 @@
             availMods = lib.concatStringsSep " " edgeAwsCfg.boot.initrd.availableKernelModules;
             blacklisted = lib.concatStringsSep " " edgeAwsCfg.boot.blacklistedKernelModules;
             systemdBoot = if edgeAwsCfg.boot.loader.systemd-boot.enable then "1" else "0";
+            permitRootLogin = edgeAwsCfg.services.openssh.settings.PermitRootLogin;
+            passwordAuth = if edgeAwsCfg.services.openssh.settings.PasswordAuthentication then "1" else "0";
+            allowUsers = lib.concatStringsSep " " edgeAwsCfg.services.openssh.settings.AllowUsers;
           in
           pkgs.runCommand "edge-aws-ruleset-snapshot"
             {
               rendered = pkgs.writeText "edge-aws-nftables.conf" edgeAwsRules;
               golden = ./edge/tests/ruleset.golden;
-              inherit initrdMods availMods blacklisted systemdBoot;
+              inherit initrdMods availMods blacklisted systemdBoot permitRootLogin passwordAuth allowUsers;
             } ''
             fail() { echo "$1" >&2; exit 1; }
             grep -v '^[[:space:]]*#' "$rendered" | sed '/^[[:space:]]*$/d' > rendered.rules
-            if ! diff -u "$golden" rendered.rules; then
-              fail "edge-aws ruleset differs from nix/edge/tests/ruleset.golden"
+            sed -E 's|ip saddr [0-9.]+/32 tcp dport 2222 accept|iifname != "wg0" meta nfproto ipv4 tcp dport 2222 accept|' "$golden" > expected.rules
+            if ! diff -u expected.rules rendered.rules; then
+              fail "edge-aws ruleset differs from expected AWS ruleset (ruleset.golden with sg-edge :2222 delegation)"
             fi
+            if grep -qE 'ip saddr [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/32 tcp dport 2222 accept' rendered.rules; then
+              fail "edge-aws ruleset must not pin a static /32 operator IP"
+            fi
+            grep -q 'iifname != "wg0" meta nfproto ipv4 tcp dport 2222 accept' rendered.rules || fail "edge-aws missing non-wg0 :2222 delegation rule"
+            [ "$permitRootLogin" = "prohibit-password" ] || fail "edge-aws PermitRootLogin must be prohibit-password, got $permitRootLogin"
+            [ "$passwordAuth" = "0" ] || fail "edge-aws PasswordAuthentication must be false"
+            [ "$allowUsers" = "root" ] || fail "edge-aws AllowUsers must be root only, got $allowUsers"
             [ "$systemdBoot" = "1" ] || fail "edge-aws must enable systemd-boot for UEFI Nitro boot"
             for mod in ena nvme; do
               case " $initrdMods " in *" $mod "*) ;; *) fail "edge-aws boot.initrd.kernelModules missing $mod: $initrdMods" ;; esac

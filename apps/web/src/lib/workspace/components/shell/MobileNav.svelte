@@ -1,19 +1,39 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { pendingQuestions } from '$lib/questions.svelte';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 
 	type AppPlace = 'projects' | 'workspace' | 'questions' | 'connectors' | 'settings';
 
-	const PLACES: readonly { id: AppPlace; href: string; label: string }[] = [
-		{ id: 'projects', href: resolve('/projects'), label: 'Projects' },
-		{ id: 'workspace', href: resolve('/(workspace)/workspace'), label: 'Workspace' },
-		{ id: 'questions', href: resolve('/questions'), label: 'Questions' },
-		{ id: 'connectors', href: resolve('/connectors'), label: 'Connectors' },
-		{ id: 'settings', href: resolve('/settings'), label: 'Settings' }
+	const PLACES: readonly { id: AppPlace; href: string; externalPath: string; label: string }[] = [
+		{ id: 'projects', href: resolve('/projects'), externalPath: '/projects', label: 'Projects' },
+		{
+			id: 'workspace',
+			href: resolve('/(workspace)/workspace'),
+			externalPath: '/workspace',
+			label: 'Workspace'
+		},
+		{
+			id: 'questions',
+			href: resolve('/questions'),
+			externalPath: '/questions',
+			label: 'Questions'
+		},
+		{
+			id: 'connectors',
+			href: resolve('/connectors'),
+			externalPath: '/connectors',
+			label: 'Connectors'
+		},
+		{ id: 'settings', href: resolve('/settings'), externalPath: '/settings', label: 'Settings' }
 	];
 
 	let waiting = $derived(pendingQuestions.count);
+	let useExternalHostedLinks = $derived(
+		workspaceHost.kind === 'desktop' || !workspaceMode.isHosted
+	);
 </script>
 
 <nav class="mobile-nav" aria-label="Dashboard">
@@ -36,6 +56,9 @@
 								workspaceStore.inspectorMode = null;
 							}
 							workspaceStore.mobileTab = 'inbox';
+						} else if (useExternalHostedLinks) {
+							e.preventDefault();
+							void workspaceHost.openExternal(hostedDashboardUrl(place.externalPath));
 						}
 					}}
 				>

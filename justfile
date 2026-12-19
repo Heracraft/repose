@@ -96,3 +96,41 @@ web:
     host=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
     echo "Dashboard: https://$host/"
     pnpm exec vite dev --host 0.0.0.0 --port 5173 --strictPort
+
+# --- desktop ---------------------------------------------------------------
+
+# Real Electron + repose-desktopd + Workspace E2E suite under Xvfb.
+desktop-e2e:
+    npm --prefix apps/desktop run test:e2e
+
+# Exploratory UX feel probe over CDP (auto-uses isolated cloud profile if present, else stub).
+desktop-ux-dogfood *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    profile="${REPOSE_DOGFOOD_PROFILE:-$HOME/.local/state/repose-dogfood-profile}"
+    has_mode=0
+    has_profile=0
+    prev=""
+    for arg in "$@"; do
+        case "$prev" in
+            --profile) profile="$arg" ;;
+        esac
+        case "$arg" in
+            --mode|--mode=*) has_mode=1 ;;
+            --profile) has_profile=1 ;;
+            --profile=*) has_profile=1; profile="${arg#--profile=}" ;;
+        esac
+        prev="$arg"
+    done
+    if [ "$has_mode" -eq 1 ]; then
+        exec node apps/desktop/tests/e2e/uxSession.mjs "$@"
+    elif [ -f "$profile/.config/repose/credentials.json" ]; then
+        if [ "$has_profile" -eq 1 ]; then
+            exec node apps/desktop/tests/e2e/uxSession.mjs --mode cloud "$@"
+        else
+            exec node apps/desktop/tests/e2e/uxSession.mjs --mode cloud --profile "$profile" "$@"
+        fi
+    else
+        exec node apps/desktop/tests/e2e/uxSession.mjs --mode stub "$@"
+    fi

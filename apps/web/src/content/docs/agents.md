@@ -124,7 +124,9 @@ Agents on one machine can hand each other work across Workspace threads and tmux
 
 Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 peers) with loop protection. Messages stay on the machine, wait in order while a target works or sits in tmux scrollback, wake idle Workspace threads, and never displace `repose say`.
 
-Peer turns, `agent_send` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
+Agents can also start new top-level Workspace threads with `agent_spawn`, picking a brand, an existing worktree or a fresh git worktree (`new_worktree: true`), and an optional prompt. Spawned threads respect the caller's access mode and stay quiet unless `notify: true` is set.
+
+Peer turns, `agent_send` calls, `agent_spawn` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
 
 To turn it off:
 

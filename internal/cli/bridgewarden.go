@@ -34,9 +34,10 @@ type cdpWarden struct {
 	calls  map[int64]chan wardenReply
 	// sessionTab is each of the warden's sessions' tab (a frame's
 	// session maps to the tab it is in); tabSession is the reverse, for
-	// tabs.
+	// tabs. armed tracks sessions where Fetch interception is enabled.
 	sessionTab map[string]string
 	tabSession map[string]string
+	armed      map[string]bool
 	// blocked is each tab's last blocked URL: Chrome's error page for it
 	// carries that URL, and is not a page that got through.
 	blocked map[string]string
@@ -50,6 +51,12 @@ type wardenReply struct {
 	err    error
 }
 
+type wardenCmd struct {
+	sid    string
+	method string
+	params any
+}
+
 // startWarden connects and starts watching. With Chrome's switch, Chrome
 // asks the user to allow this connection first; ctx bounds the wait.
 func startWarden(ctx context.Context, chrome laptopChrome, policy *bridgePolicy) (*cdpWarden, error) {
@@ -59,9 +66,10 @@ func startWarden(ctx context.Context, chrome laptopChrome, policy *bridgePolicy)
 	}
 	w := &cdpWarden{
 		policy: policy, conn: conn, w: &lockedWriter{w: conn},
-		calls: map[int64]chan wardenReply{}, sessionTab: map[string]string{}, tabSession: map[string]string{}, blocked: map[string]string{},
+		calls: map[int64]chan wardenReply{}, sessionTab: map[string]string{}, tabSession: map[string]string{}, armed: map[string]bool{}, blocked: map[string]string{},
 		done: make(chan struct{}),
 	}
+	policy.setOnLent(w.armTab)
 	go w.read(br)
 	// Every target first, so the policy knows them all before a tool
 	// connects; then attach to each tab, now and as they come.
@@ -82,7 +90,12 @@ func startWarden(ctx context.Context, chrome laptopChrome, policy *bridgePolicy)
 // Done is closed when the warden's connection ends.
 func (w *cdpWarden) Done() <-chan struct{} { return w.done }
 
-func (w *cdpWarden) Close() { _ = w.conn.Close() }
+func (w *cdpWarden) Close() {
+	if w.policy != nil {
+		w.policy.setOnLent(nil)
+	}
+	_ = w.conn.Close()
+}
 
 func (w *cdpWarden) send(sid, method string, params any) int64 {
 	w.mu.Lock()
@@ -96,6 +109,49 @@ func (w *cdpWarden) send(sid, method string, params any) int64 {
 	b, _ := json.Marshal(m)
 	_ = w.w.write(encodeWSFrame(wsOpText, b, true))
 	return id
+}
+
+// sendBatch encodes multiple CDP commands into a single write so attaching a
+// new tab or frame costs one syscall and one TCP packet instead of three.
+func (w *cdpWarden) sendBatch(cmds ...wardenCmd) {
+	if len(cmds) == 0 {
+		return
+	}
+	w.mu.Lock()
+	startID := w.nextID + 1
+	w.nextID += int64(len(cmds))
+	w.mu.Unlock()
+	var buf []byte
+	for i, c := range cmds {
+		m := map[string]any{"id": startID + int64(i), "method": c.method, "params": c.params}
+		if c.sid != "" {
+			m["sessionId"] = c.sid
+		}
+		b, _ := json.Marshal(m)
+		buf = append(buf, encodeWSFrame(wsOpText, b, true)...)
+	}
+	_ = w.w.write(buf)
+}
+
+// armTab enables Document Fetch interception and iframe auto-attach on a tab
+// that transitioned into the lent set after initial attach (e.g. a user tab
+// navigated onto an allowed host or a host was added via live allowlist update).
+func (w *cdpWarden) armTab(targetID string) {
+	w.mu.Lock()
+	sid := w.tabSession[targetID]
+	if sid == "" || w.armed[sid] {
+		w.mu.Unlock()
+		return
+	}
+	w.armed[sid] = true
+	w.mu.Unlock()
+	w.sendBatch(
+		wardenCmd{sid: sid, method: "Fetch.enable", params: map[string]any{"patterns": []map[string]any{{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}}}},
+		wardenCmd{sid: sid, method: "Target.setAutoAttach", params: map[string]any{
+			"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+			"filter": []map[string]any{{"type": "iframe"}},
+		}},
+	)
 }
 
 func (w *cdpWarden) call(ctx context.Context, sid, method string, params any) (json.RawMessage, error) {
@@ -126,7 +182,7 @@ func (w *cdpWarden) call(ctx context.Context, sid, method string, params any) (j
 func (w *cdpWarden) read(br *bufio.Reader) {
 	defer close(w.done)
 	for {
-		op, payload, _, err := readWSMessage(br, func(f wsFrame) error {
+		op, payload, err := readWSMessagePayload(br, func(f wsFrame) error {
 			if f.Op == wsframe.OpPing {
 				return w.w.write(encodeWSFrame(wsframe.OpPong, f.Payload, true))
 			}
@@ -211,15 +267,27 @@ func (w *cdpWarden) event(method, sid string, raw json.RawMessage) {
 			w.tabSession[tab] = p.SessionID
 		}
 		w.sessionTab[p.SessionID] = tab
+		arm := w.policy.isLent(tab)
+		if arm {
+			w.armed[p.SessionID] = true
+		}
 		w.mu.Unlock()
-		// In order, before the target runs: intercept its documents,
-		// attach to its frames the same way, then let it go.
-		w.send(p.SessionID, "Fetch.enable", map[string]any{"patterns": []map[string]any{{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}}})
-		w.send(p.SessionID, "Target.setAutoAttach", map[string]any{
-			"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
-			"filter": []map[string]any{{"type": "iframe"}},
-		})
-		w.send(p.SessionID, "Runtime.runIfWaitingForDebugger", map[string]any{})
+		if arm {
+			// In order, before the target runs: intercept its documents,
+			// attach to its frames the same way, then let it go — all in one write.
+			w.sendBatch(
+				wardenCmd{sid: p.SessionID, method: "Fetch.enable", params: map[string]any{"patterns": []map[string]any{{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}}}},
+				wardenCmd{sid: p.SessionID, method: "Target.setAutoAttach", params: map[string]any{
+					"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+					"filter": []map[string]any{{"type": "iframe"}},
+				}},
+				wardenCmd{sid: p.SessionID, method: "Runtime.runIfWaitingForDebugger", params: map[string]any{}},
+			)
+		} else {
+			// User's own non-lent tab: let it run immediately with zero Fetch
+			// interception overhead; armTab activates Fetch if it ever becomes lent.
+			w.send(p.SessionID, "Runtime.runIfWaitingForDebugger", map[string]any{})
+		}
 	case "Target.detachedFromTarget":
 		var p struct {
 			SessionID string `json:"sessionId"`
@@ -227,6 +295,7 @@ func (w *cdpWarden) event(method, sid string, raw json.RawMessage) {
 		if json.Unmarshal(raw, &p) == nil {
 			w.mu.Lock()
 			delete(w.sessionTab, p.SessionID)
+			delete(w.armed, p.SessionID)
 			w.mu.Unlock()
 		}
 	case "Fetch.requestPaused":

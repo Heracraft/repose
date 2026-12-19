@@ -11,11 +11,14 @@
 		deleteThreadDescription,
 		shutdownMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import {
 		isTransitionalStateLabel,
 		machineStateLabel
 	} from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import {
 		assignThreadToGroup,
 		buildGroupsView,
@@ -65,9 +68,10 @@
 		ThreadSummary
 	} from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
+	import DesktopUpdateTrigger from './DesktopUpdateTrigger.svelte';
 	import ThreadHoverCard from './ThreadHoverCard.svelte';
 
-	let { onSelect }: { onSelect?: () => void } = $props();
+	let { onSelect, onClose }: { onSelect?: () => void; onClose?: () => void } = $props();
 
 	const MACHINE_THREAD_CAP = 6;
 	const HOVER_OPEN_DELAY_MS = 320;
@@ -103,6 +107,7 @@
 	let railEl = $state<HTMLElement | null>(null);
 	let railBodyEl = $state<HTMLElement | null>(null);
 	let searchInputEl = $state<HTMLInputElement | null>(null);
+	let filterToggleBtnEl = $state<HTMLButtonElement | null>(null);
 
 	// Shared hover card state (single mounted instance, live-derived from store)
 	let hoverTimer: ReturnType<typeof setTimeout> | null = null;
@@ -803,12 +808,12 @@
 			focusNavNode(navNodes[0].id);
 		} else if (e.key === 'Escape') {
 			e.preventDefault();
-			if (searchQuery) {
-				searchQuery = '';
-			} else {
-				searchOpen = false;
-				searchInputEl?.blur();
-			}
+			e.stopPropagation();
+			searchQuery = '';
+			searchOpen = false;
+			requestAnimationFrame(() => {
+				filterToggleBtnEl?.focus({ preventScroll: true });
+			});
 		}
 	}
 
@@ -1066,31 +1071,62 @@
 		closeMenus();
 	}
 
-	function handleWindowKey(e: KeyboardEvent): void {
-		if (e.key === 'Escape') {
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const hasActiveOverlay = Boolean(
+			renamingThreadKey ||
+				renamingGroupId ||
+				creatingGroup ||
+				optionsMenuOpen ||
+				openMachineMenu ||
+				openThreadMenu ||
+				openGroupMenu ||
+				showSearchBar
+		);
+		if (!hasActiveOverlay) return;
+		const onCaptureEscape = (e: KeyboardEvent) => {
+			if (e.key !== 'Escape') return;
 			clearHoverCard();
 			if (renamingThreadKey) {
 				e.preventDefault();
+				e.stopImmediatePropagation();
 				renamingThreadKey = null;
 				return;
 			}
 			if (renamingGroupId) {
 				e.preventDefault();
+				e.stopImmediatePropagation();
 				renamingGroupId = null;
 				return;
 			}
 			if (creatingGroup) {
 				e.preventDefault();
+				e.stopImmediatePropagation();
 				creatingGroup = false;
 				newGroupDraft = '';
 				return;
 			}
 			if (optionsMenuOpen || openMachineMenu || openThreadMenu || openGroupMenu) {
 				e.preventDefault();
+				e.stopImmediatePropagation();
 				closeMenus();
+				return;
 			}
-		}
-	}
+			if (showSearchBar && railEl && e.target instanceof Node && railEl.contains(e.target)) {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				searchQuery = '';
+				searchOpen = false;
+				requestAnimationFrame(() => {
+					filterToggleBtnEl?.focus({ preventScroll: true });
+				});
+			}
+		};
+		window.addEventListener('keydown', onCaptureEscape, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureEscape, true);
+		};
+	});
 
 	function setOrgMode(mode: RailGroupMode): void {
 		closeMenus();
@@ -1167,11 +1203,11 @@
 			}
 		}
 		if (settledCount > 0 && failedCount === 0) {
-			toast(`Settled ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'}`);
+			toast(`Marked ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'} done`);
 		} else if (settledCount > 0 && failedCount > 0) {
-			toast.error(`Settled ${settledCount}; ${failedCount} failed`);
+			toast.error(`Marked ${settledCount} done; ${failedCount} failed`);
 		} else if (failedCount > 0) {
-			toast.error('Could not settle group threads');
+			toast.error('Could not mark group threads done');
 		}
 	}
 
@@ -1305,7 +1341,7 @@
 								: 'Frozen';
 			toast(`${m.slug}: ${verb}`);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : `Could not update ${m.slug}`);
+			toast.error(formatWorkspaceError(err, `Could not update ${m.slug}`));
 		}
 	}
 
@@ -1405,7 +1441,6 @@
 <svelte:window
 	onpointerdown={handleWindowPointerDown}
 	onclick={handleWindowClick}
-	onkeydown={handleWindowKey}
 	ononline={() => {
 		browserOffline = false;
 	}}
@@ -1565,8 +1600,8 @@
 					<button
 						type="button"
 						class="rail-micro-btn ws-interactive"
-						title={thread.settled ? 'Reopen thread' : 'Mark settled'}
-						aria-label={thread.settled ? 'Reopen thread' : 'Mark settled'}
+						title={thread.settled ? 'Reopen thread' : 'Mark done'}
+						aria-label={thread.settled ? 'Reopen thread' : 'Mark done'}
 						onclick={(e) => {
 							e.stopPropagation();
 							toggleSettle(thread);
@@ -1689,7 +1724,7 @@
 								onclick={() => toggleSettle(thread)}
 							>
 								<Icons name="check" size={12} />
-								<span>{thread.settled ? 'Reopen' : 'Mark settled'}</span>
+								<span>{thread.settled ? 'Reopen' : 'Mark done'}</span>
 							</button>
 
 							<div class="rail-pop-div"></div>
@@ -1996,18 +2031,27 @@
 	<div class="rail-brand">
 		<!-- eslint-disable svelte/no-navigation-without-resolve -- both branches call resolve() -->
 		<a
-			href={workspaceMode.isHosted ? resolve('/projects') : resolve('/(workspace)/workspace')}
+			href={workspaceMode.isHosted && workspaceHost.kind !== 'desktop'
+				? resolve('/projects')
+				: resolve('/(workspace)/workspace')}
 			class="rail-logo-link"
-			title={workspaceMode.isHosted ? 'Back to dashboard' : 'Workspace'}
-			aria-label={workspaceMode.isHosted ? 'Back to dashboard' : 'Repose workspace home'}
+			title={workspaceMode.isHosted && workspaceHost.kind !== 'desktop'
+				? 'Back to dashboard'
+				: 'Workspace'}
+			aria-label={workspaceMode.isHosted && workspaceHost.kind !== 'desktop'
+				? 'Back to dashboard'
+				: 'Repose workspace home'}
 		>
 			<Logo size="sm" mark word={false} />
 			<span class="rail-brand-title">Workspace</span>
-			<span class="rail-beta" aria-hidden="true">Beta</span>
+			{#if !onClose}
+				<span class="rail-beta" aria-hidden="true">Beta</span>
+			{/if}
 		</a>
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		<div class="rail-brand-actions">
 			<button
+				bind:this={filterToggleBtnEl}
 				type="button"
 				class="rail-hdr-btn ws-interactive"
 				class:is-active={showSearchBar}
@@ -2021,7 +2065,7 @@
 			<button
 				type="button"
 				class="rail-hdr-btn ws-interactive"
-				title="New thread (⌥⇧N)"
+				title={`New thread (${formatShortcut('⌥⇧N')})`}
 				aria-label="New thread"
 				onclick={() => handleNewThread()}
 			>
@@ -2162,11 +2206,22 @@
 						>
 							<Icons name="search" size={12} />
 							<span>Command palette</span>
-							<kbd class="rail-pop-kbd">⌘K</kbd>
+							<kbd class="rail-pop-kbd">{formatShortcut('⌘K')}</kbd>
 						</button>
 					</div>
 				{/if}
 			</div>
+			{#if onClose}
+				<button
+					type="button"
+					class="rail-hdr-btn ws-interactive"
+					title="Close sidebar (Esc)"
+					aria-label="Close sidebar"
+					onclick={onClose}
+				>
+					<Icons name="x" size={14} />
+				</button>
+			{/if}
 		</div>
 	</div>
 
@@ -2556,7 +2611,7 @@
 														onclick={() => void settleGroupThreads(sec.group)}
 													>
 														<Icons name="check" size={12} />
-														<span>Mark all settled</span>
+														<span>Mark all done</span>
 													</button>
 												{/if}
 												<div class="rail-pop-div"></div>
@@ -2704,7 +2759,7 @@
 					<span class="rail-chev" aria-hidden="true">
 						<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={11} />
 					</span>
-					<span>Settled</span>
+					<span>Done</span>
 					<span class="rail-sec-count ws-tabular">{recentShelves.settled.length}</span>
 				</button>
 				{#if settledExpanded}
@@ -2732,6 +2787,8 @@
 			</section>
 		{/if}
 	</div>
+
+	<DesktopUpdateTrigger part="row" />
 
 	<div class="rail-footer">
 		<button
@@ -2771,19 +2828,35 @@
 				/>
 			</button>
 
-			<a
-				href={resolve('/projects')}
-				class="rail-account-link ws-interactive"
-				title={workspaceMode.isHosted ? 'Projects' : 'Account & Billing'}
-			>
-				{#if workspaceMode.isHosted}
+			<DesktopUpdateTrigger part="icon" />
+
+			{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+				<a
+					href={resolve('/projects')}
+					class="rail-account-link ws-interactive"
+					title="Projects"
+				>
 					<Icons name="grid" size={13} />
 					<span>Projects</span>
-				{:else}
+				</a>
+			{:else}
+				<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+				<a
+					href={hostedDashboardUrl('/projects')}
+					target="_blank"
+					rel="noopener noreferrer"
+					class="rail-account-link ws-interactive"
+					title="Account & Billing"
+					onclick={(e) => {
+						e.preventDefault();
+						void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+					}}
+				>
 					<span>Account</span>
 					<Icons name="external" size={11} />
-				{/if}
-			</a>
+				</a>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			{/if}
 		</div>
 	</div>
 
@@ -3617,7 +3690,7 @@
 		color: var(--ws-ink-2);
 	}
 
-	/* Zero-shift overlay action slot: never reserves idle width */
+	/* Zero-shift overlay action slot with opaque backing & title clearance */
 	.rail-row-actions {
 		position: absolute;
 		right: 6px;
@@ -3626,22 +3699,38 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 1px;
-		padding-left: 12px;
+		padding-left: 20px;
 		border-radius: var(--ws-radius-sm);
-		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-bg) 20%);
+		background: linear-gradient(
+			90deg,
+			transparent 0px,
+			var(--ws-rail-action-bg) 18px,
+			var(--ws-rail-action-bg) 100%
+		);
 		opacity: 0;
 		pointer-events: none;
 		transition: opacity var(--ws-dur-hover) var(--ws-ease);
 	}
 
 	.rail-thread.is-active .rail-row-actions {
-		background: linear-gradient(90deg, transparent 0%, var(--ws-rail-action-active-bg) 20%);
+		background: linear-gradient(
+			90deg,
+			transparent 0px,
+			var(--ws-rail-action-active-bg) 18px,
+			var(--ws-rail-action-active-bg) 100%
+		);
 	}
 
 	.rail-thread:focus-visible .rail-meta-slot,
 	.rail-thread:has(:focus-visible) .rail-meta-slot,
 	.rail-thread.has-menu-open .rail-meta-slot {
 		opacity: 0;
+	}
+
+	.rail-thread:focus-visible .rail-thread-title,
+	.rail-thread:has(:focus-visible) .rail-thread-title,
+	.rail-thread.has-menu-open .rail-thread-title {
+		padding-right: 74px;
 	}
 
 	.rail-thread:focus-visible .rail-row-actions,
@@ -3654,6 +3743,9 @@
 	@media (hover: hover) and (pointer: fine) {
 		.rail-thread:hover .rail-meta-slot {
 			opacity: 0;
+		}
+		.rail-thread:hover .rail-thread-title {
+			padding-right: 74px;
 		}
 		.rail-thread:hover .rail-row-actions {
 			opacity: 1;

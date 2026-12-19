@@ -11,6 +11,7 @@ import * as api from './api';
 import {
 	appendPreviewPath,
 	getWorkspaceHost,
+	hostedDashboardUrl,
 	normalizePreviewPath,
 	parseLocalhostPreviewUrl,
 	registerWorkspaceHost,
@@ -76,6 +77,7 @@ describe('WorkspaceHost abstraction', () => {
 		).toEqual([]);
 		expect(workspaceHost.getMachineOverviewExtension('kanali')).toBeNull();
 		expect(workspaceHost.getPopoutTarget()).toBeNull();
+		expect(workspaceHost.getDesktopUpdates?.()).toBeNull();
 		expect(() => workspaceHost.popOutBrowser('kanali')).not.toThrow();
 	});
 
@@ -271,5 +273,16 @@ describe('WorkspaceHost abstraction', () => {
 			kind: 'port',
 			port: 5173
 		});
+	});
+
+	it('resolves hosted dashboard URLs cleanly for desktop external links', () => {
+		expect(hostedDashboardUrl('/projects')).toBe('https://repose.run/projects');
+		expect(hostedDashboardUrl('connectors')).toBe('https://repose.run/connectors');
+		expect(hostedDashboardUrl('/projects', 'https://api.staging.repose.run/v1')).toBe(
+			'https://staging.repose.run/projects'
+		);
+		expect(hostedDashboardUrl('/projects', 'http://127.0.0.1:4180')).toBe(
+			'https://repose.run/projects'
+		);
 	});
 });

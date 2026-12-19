@@ -8,6 +8,7 @@
 		subscribeDiagramLightbox,
 		type DiagramLightboxPayload
 	} from '$lib/workspace/diagrams';
+	import { restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
 
@@ -20,9 +21,22 @@
 	let unsubscribe: (() => void) | null = null;
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 	let renderToken = 0;
+	let previouslyFocusedEl: HTMLElement | null = null;
+
+	function closeWithFocusRestore(): void {
+		const target = previouslyFocusedEl;
+		previouslyFocusedEl = null;
+		closeDiagramLightbox();
+		requestAnimationFrame(() => {
+			restoreOverlayFocus(target);
+		});
+	}
 
 	onMount(() => {
 		unsubscribe = subscribeDiagramLightbox((next) => {
+			if (next && !payload && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+				previouslyFocusedEl = document.activeElement;
+			}
 			payload = next;
 		});
 	});
@@ -36,7 +50,7 @@
 
 	$effect(() => {
 		if (!payload) return;
-		return transientOverlayRegistry.register(closeDiagramLightbox);
+		return transientOverlayRegistry.register(closeWithFocusRestore);
 	});
 
 	$effect(() => {
@@ -84,22 +98,29 @@
 		};
 	});
 
-	function handleKeydown(e: KeyboardEvent): void {
-		if (!payload) return;
-		if (e.key === 'Escape') {
-			e.preventDefault();
-			closeDiagramLightbox();
-		} else if (e.key === '+' || e.key === '=') {
-			e.preventDefault();
-			zoomCtrl?.zoomBy(1.25);
-		} else if (e.key === '-') {
-			e.preventDefault();
-			zoomCtrl?.zoomBy(0.8);
-		} else if (e.key === '0') {
-			e.preventDefault();
-			zoomCtrl?.reset();
-		}
-	}
+	$effect(() => {
+		if (!payload || typeof window === 'undefined') return;
+		const onCaptureKeydown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				closeWithFocusRestore();
+			} else if (e.key === '+' || e.key === '=') {
+				e.preventDefault();
+				zoomCtrl?.zoomBy(1.25);
+			} else if (e.key === '-') {
+				e.preventDefault();
+				zoomCtrl?.zoomBy(0.8);
+			} else if (e.key === '0') {
+				e.preventDefault();
+				zoomCtrl?.reset();
+			}
+		};
+		window.addEventListener('keydown', onCaptureKeydown, true);
+		return () => {
+			window.removeEventListener('keydown', onCaptureKeydown, true);
+		};
+	});
 
 	function copySource(): void {
 		if (!payload || typeof navigator === 'undefined' || !navigator.clipboard) return;
@@ -125,15 +146,13 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
 {#if payload}
 	<div class="dlb-overlay" role="dialog" aria-modal="true" aria-label={`Expanded ${payload.label} diagram`}>
 		<button
 			type="button"
 			class="dlb-scrim"
 			aria-label="Close diagram preview"
-			onclick={closeDiagramLightbox}
+			onclick={closeWithFocusRestore}
 		></button>
 
 		<div class="dlb-panel">
@@ -195,7 +214,7 @@
 						class="dlb-icon-btn ws-interactive"
 						aria-label="Close"
 						title="Close (Esc)"
-						onclick={closeDiagramLightbox}
+						onclick={closeWithFocusRestore}
 					>
 						<Icons name="x" size={15} />
 					</button>

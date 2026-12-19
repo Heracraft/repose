@@ -1932,6 +1932,80 @@ export async function captureBrowserScreenshot(
 	};
 }
 
+let noVncModulePromise: Promise<typeof import('@novnc/novnc')> | null = null;
+
+/** Preloads and memoizes @novnc/novnc so opening the browser tab never stalls on a cold chunk fetch. */
+export function preloadNoVNC(): Promise<typeof import('@novnc/novnc')> {
+	if (!noVncModulePromise) {
+		noVncModulePromise = import('@novnc/novnc').catch((err) => {
+			noVncModulePromise = null;
+			throw err;
+		});
+	}
+	return noVncModulePromise;
+}
+
+/**
+ * Fast-path stream preparation for MachineBrowserView:
+ * - Desktop: returns immediately (0ms) because desktopd's /browser/rfb endpoint
+ *   lazily bootstraps SSH + cached VNC password on WebSocket upgrade.
+ * - Hosted/Mobile: only awaits the control-plane view-ticket mint (never blocks
+ *   on a secondary guest HTTP /browser/tabs round-trip).
+ * - Local: probes local /browser/tabs directly.
+ */
+export async function prepareBrowserStream(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ available: boolean; bridge_active: boolean }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.browserWsUrl) {
+		const bridgeActive = Boolean(
+			workspaceHost.getMachineOverviewExtension?.(machine)?.bridge?.active
+		);
+		return { available: true, bridge_active: bridgeActive };
+	}
+	if (workspaceMode.isHosted) {
+		try {
+			await mintHostedBrowserViewUrl(machine);
+			return { available: true, bridge_active: false };
+		} catch {
+			return { available: false, bridge_active: false };
+		}
+	}
+	try {
+		const res = await localRequest<BrowserTabsResponse>(
+			`/machines/${enc(machine)}/browser/tabs`,
+			{ signal }
+		);
+		return { available: Boolean(res.available), bridge_active: Boolean(res.bridge_active) };
+	} catch {
+		return { available: false, bridge_active: false };
+	}
+}
+
+/** Non-blocking background check for whether the laptop Chrome bridge is active on machine. */
+export async function fetchBrowserBridgeActive(
+	machine: string,
+	signal?: AbortSignal
+): Promise<boolean> {
+	if (workspaceHost.transport?.api?.browserWsUrl) {
+		return Boolean(workspaceHost.getMachineOverviewExtension?.(machine)?.bridge?.active);
+	}
+	if (workspaceMode.isHosted) {
+		const guestTabs = await hostedGuestRequest<BrowserTabsResponse>(
+			machine,
+			`/machines/${enc(machine)}/browser/tabs`,
+			{ signal }
+		).catch(() => undefined);
+		return Boolean(guestTabs?.bridge_active);
+	}
+	const res = await localRequest<BrowserTabsResponse>(
+		`/machines/${enc(machine)}/browser/tabs`,
+		{ signal }
+	).catch(() => undefined);
+	return Boolean(res?.bridge_active);
+}
+
 export async function getBrowserTabs(
 	machine: string,
 	signal?: AbortSignal

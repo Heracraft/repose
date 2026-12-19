@@ -575,3 +575,71 @@ func TestWithoutWSExtensions(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestCDPPeekHandlesFlattenedSessionIdFirst(t *testing.T) {
+	id, method, ok := cdpPeek([]byte(`{"sessionId":"S1","id":42,"result":{"data":"AAAA"}}`))
+	if !ok || id != "42" || method != "" {
+		t.Fatalf("flattened result: got (%q, %q, %v), want (\"42\", \"\", true)", id, method, ok)
+	}
+	id, method, ok = cdpPeek([]byte(`{"sessionId":"S1","method":"DOM.documentUpdated","params":{}}`))
+	if !ok || id != "" || method != "DOM.documentUpdated" {
+		t.Fatalf("flattened event: got (%q, %q, %v), want (\"\", \"DOM.documentUpdated\", true)", id, method, ok)
+	}
+	// Filtered events with sessionId first must still be scrubbed.
+	c := newCDPConn(newBridgePolicy(nil, nil), nil, nil)
+	out, keep := c.fromChrome([]byte(`{"sessionId":"S1","method":"Network.requestWillBeSent","params":{"request":{"headers":{"Authorization":"Bearer SECRET","Accept":"*/*"}}}}`))
+	if !keep || out == nil {
+		t.Fatalf("expected scrubbed output, got out=%s keep=%v", out, keep)
+	}
+	if strings.Contains(string(out), "SECRET") {
+		t.Fatalf("credential leaked on flattened event: %s", out)
+	}
+}
+
+func TestBridgePolicyLiveSetAllow(t *testing.T) {
+	allow, _ := parseBridgeAllow([]string{"ok.test"})
+	p := newBridgePolicy(allow, nil)
+	var newlyLent []string
+	p.setOnLent(func(id string) { newlyLent = append(newlyLent, id) })
+
+	if p.observe(cdpTargetInfo{TargetID: "t1", Type: "page", URL: "https://other.test/a"}) {
+		t.Fatal("other.test should be hidden initially")
+	}
+	nextAllow, _ := parseBridgeAllow([]string{"ok.test", "other.test"})
+	p.setAllow(nextAllow)
+	if !p.isLent("t1") {
+		t.Fatal("t1 should be marked lent after live setAllow")
+	}
+	if len(newlyLent) != 1 || newlyLent[0] != "t1" {
+		t.Fatalf("newlyLent = %v, want [t1]", newlyLent)
+	}
+	if !p.docAllowed("https://other.test/b") {
+		t.Fatal("other.test should be allowed after live setAllow")
+	}
+}
+
+func BenchmarkCDPFromClientLargeEval(b *testing.B) {
+	c := newCDPConn(newBridgePolicy(nil, nil), nil, nil)
+	payload := []byte(`{"id":99,"sessionId":"S1","method":"Runtime.evaluate","params":{"expression":"` + strings.Repeat("x", 64<<10) + `"}}`)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, reply := c.fromClient(payload)
+		if reply != nil || len(out) == 0 {
+			b.Fatal("unexpected refusal")
+		}
+	}
+}
+
+func BenchmarkCDPFromChromeFlattened2MB(b *testing.B) {
+	c := newCDPConn(newBridgePolicy(nil, nil), nil, nil)
+	payload := []byte(`{"sessionId":"S1","id":99,"result":{"data":"` + strings.Repeat("A", 2<<20) + `"}}`)
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, keep := c.fromChrome(payload)
+		if !keep || out != nil {
+			b.Fatal("unexpected rewrite")
+		}
+	}
+}
