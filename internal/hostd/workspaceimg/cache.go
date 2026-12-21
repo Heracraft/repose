@@ -366,7 +366,7 @@ func (c *Cache) copyLocalVerified(srcPath, partPath, wantSHA string) error {
 	if err != nil {
 		return fmt.Errorf("workspaceimg: open %s: %w", srcPath, err)
 	}
-	defer src.Close()
+	defer func() { _ = src.Close() }()
 
 	dst, err := os.OpenFile(partPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -423,7 +423,7 @@ func (c *Cache) fetchHTTPOnce(ctx context.Context, rawURL, partPath, wantSHA str
 	if err != nil {
 		return fmt.Errorf("workspaceimg: http get: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	resumed := false
 	switch resp.StatusCode {
@@ -617,7 +617,7 @@ func hashFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -630,7 +630,7 @@ func hashFilePrefix(dst io.Writer, path string, n int64) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	copied, err := io.CopyN(dst, f, n)
 	if err != nil {
 		return err

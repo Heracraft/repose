@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/heracraft/repose/internal/mcpreg"
@@ -36,17 +37,30 @@ type Config struct {
 	PrefsPath         string
 	TriggersPath      string
 	ThreadsDir        string
-	Demo              bool
-	Mode              string // "local" | "hosted"
-	Version           string
-	Logger            *slog.Logger
+	// AgentLoginTmuxSocket names the private tmux server for agent logins
+	// (tmux -L). cmd/repose-workspace resolves it with
+	// ResolveAgentLoginTmuxSocket; empty means a name derived from the
+	// server's listener or, with none, from its mode, home and project root.
+	AgentLoginTmuxSocket string
+	// RepoRootPinned says RepoRoot came from a flag. An unpinned root that is
+	// the home directory is asked for again later: guestd clones a new
+	// machine's repository after the daemon may have started (I-1968).
+	RepoRootPinned bool
+	// NoGuestdRelay keeps the daemon off guestd's hooks socket: it registers no
+	// Workspace threads with the agent relay and reads no relay view. A dev
+	// daemon beside the production one sets it (--isolate-dir), since guestd
+	// holds one Workspace registration per machine.
+	NoGuestdRelay bool
+	Demo          bool
+	Mode          string // "local" | "hosted"
+	Version       string
+	Logger        *slog.Logger
 }
 
 // Server serves the unified workspace REST, SSE, and WebSocket API.
 type Server struct {
 	cfg         Config
 	homeDir     string
-	repoRoot    string
 	httpPort    int
 	previewPort int
 	log         *slog.Logger
@@ -63,6 +77,7 @@ type Server struct {
 	capturer    *ScreenshotCapturer
 	notifier    *WorkspaceNotifier
 	idle        *IdleTracker
+	agentLogins *agentLoginManager
 
 	gitCache      *Coalescer
 	filesCache    *Coalescer
@@ -96,6 +111,10 @@ type Server struct {
 	relayHistory      map[string][]RelayMessage
 	relayHistoryOrder []string
 
+	// checkoutFn asks the machine for its project checkout (repose-checkout).
+	checkoutFn      func(context.Context) string
+	lastCheckoutAsk atomic.Int64 // UnixNano of the last ask
+
 	ptySessions     atomic.Int64
 	browserSessions atomic.Int64
 	draining        atomic.Bool
@@ -121,7 +140,7 @@ func NewServer(cfg Config) *Server {
 	}
 	log := cfg.Logger
 	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		log = slog.New(slog.DiscardHandler)
 	}
 
 	broker := NewEventBroker()
@@ -141,34 +160,41 @@ func NewServer(cfg Config) *Server {
 	notifier := NewWorkspaceNotifier(cfg.PrefsPath)
 
 	s := &Server{
-		cfg:            cfg,
-		homeDir:        cfg.HomeDir,
-		repoRoot:       cfg.RepoRoot,
-		httpPort:       portFromAddr(cfg.Addr),
-		previewPort:    portFromAddr(cfg.PreviewAddr),
-		log:            log,
-		broker:         broker,
-		fleet:          fleet,
-		gov:            gov,
-		scanner:        scanner,
-		models:         models,
-		runner:         runner,
-		checkpoints:    runner.checkpoints,
-		attachments:    attachments,
-		capturer:       capturer,
-		notifier:       notifier,
-		idle:           NewIdleTracker(),
-		gitCache:       NewCoalescer(2 * time.Second),
-		filesCache:     NewCoalescer(10 * time.Second),
-		portsCache:     NewCoalescer(1 * time.Second),
-		commandsCache:  newSlashCommandsCache(),
-		portsTriggerCh: make(chan struct{}, 1),
-		asideSem:       make(chan struct{}, maxConcurrentAsideRequests),
+		cfg:             cfg,
+		homeDir:         cfg.HomeDir,
+		httpPort:        portFromAddr(cfg.Addr),
+		previewPort:     portFromAddr(cfg.PreviewAddr),
+		log:             log,
+		broker:          broker,
+		fleet:           fleet,
+		gov:             gov,
+		scanner:         scanner,
+		models:          models,
+		runner:          runner,
+		checkpoints:     runner.checkpoints,
+		attachments:     attachments,
+		capturer:        capturer,
+		notifier:        notifier,
+		idle:            NewIdleTracker(),
+		gitCache:        NewCoalescer(2 * time.Second),
+		filesCache:      NewCoalescer(10 * time.Second),
+		portsCache:      NewCoalescer(1 * time.Second),
+		commandsCache:   newSlashCommandsCache(),
+		portsTriggerCh:  make(chan struct{}, 1),
+		asideSem:        make(chan struct{}, maxConcurrentAsideRequests),
 		cdpPort:         defaultCDPPort,
 		vncPort:         defaultVNCPort,
 		hooksSocketPath: defaultHooksSocketPath,
 		relayHistory:    make(map[string][]RelayMessage),
 		mux:             http.NewServeMux(),
+	}
+	if cfg.NoGuestdRelay {
+		s.hooksSocketPath = ""
+	}
+	if !testing.Testing() {
+		// A test on a repose machine would adopt that machine's own checkout
+		// as its project root. Tests that cover adoption set checkoutFn.
+		s.checkoutFn = detectCheckout
 	}
 	s.preview = NewPreviewServer(cfg.PreviewOrigin, s.isExcludedPort)
 	s.capturer.isExcludedPortFn = s.isExcludedPort
@@ -198,8 +224,88 @@ func NewServer(cfg Config) *Server {
 	s.runner.SetCommandActivityHook(s.TriggerPortsScan)
 	s.relayBridge = newRelayBridge(s, defaultWorkspaceRelaySocket(cfg))
 	s.runner.SetRelayBridge(s.relayBridge)
+	s.agentLogins = newAgentLoginManager(agentLoginConfig{
+		log:        log,
+		broker:     broker,
+		machine:    fleet.LocalSlug(),
+		home:       cfg.HomeDir,
+		tmuxSocket: agentLoginTmuxSocketFor(cfg),
+	})
+	s.agentLogins.onLoggedIn = s.afterAgentLogin
+	s.runner.SetAgentLoginHook(s.noteAgentTurnLogin)
 	s.registerRoutes()
 	return s
+}
+
+// agentLoginTmuxSocketFor names the server's private tmux server. A caller
+// that knows which daemon it is passes Config.AgentLoginTmuxSocket
+// (cmd/repose-workspace resolves it from its flags and its listener). For
+// any other caller the name is derived from the server's listener, or, for a
+// server embedded in another program with no listener of its own, from its
+// mode, home directory and project root: the same at every start, and never
+// "repose-agent-login", which only the daemon on the machine's own socket
+// may hold.
+func agentLoginTmuxSocketFor(cfg Config) string {
+	if name := strings.TrimSpace(cfg.AgentLoginTmuxSocket); name != "" {
+		return name
+	}
+	identity := AgentLoginListenerIdentity(cfg.SocketPath, cfg.Addr, "")
+	if identity == "" {
+		identity = "embedded:" + cfg.Mode + ":" + filepath.Clean(cfg.HomeDir) + ":" + filepath.Clean(cfg.RepoRoot)
+	}
+	name, _ := ResolveAgentLoginTmuxSocket(AgentLoginSocketSource{Listener: identity})
+	return name
+}
+
+// repoRootPath returns the project root. It can change once: see
+// adoptCheckout.
+func (s *Server) repoRootPath() string {
+	return s.fleet.LocalRepo()
+}
+
+// checkoutAskEvery spaces out the asks a busy thread list would make.
+const checkoutAskEvery = 5 * time.Second
+
+// adoptCheckout re-detects the project root while it is still the home
+// directory. The daemon is socket-activated, so it can start before guestd
+// has cloned a new machine's repository (guestd waits 15 seconds and retries
+// for up to 3 minutes); without this, threads would run in $HOME until the
+// daemon exits. It asks repose-checkout at thread creation (at most every 5
+// seconds) and on POST /refresh, and adopts a checkout that has appeared. A
+// root that is a real checkout, or one pinned by --repo, never changes.
+func (s *Server) adoptCheckout(ctx context.Context, force bool) bool {
+	if s.cfg.RepoRootPinned || s.checkoutFn == nil || s.homeDir == "" {
+		return false
+	}
+	cur := s.repoRootPath()
+	if filepath.Clean(cur) != filepath.Clean(s.homeDir) {
+		return false
+	}
+	now := time.Now().UnixNano()
+	last := s.lastCheckoutAsk.Load()
+	if !force && now-last < int64(checkoutAskEvery) {
+		return false
+	}
+	if !s.lastCheckoutAsk.CompareAndSwap(last, now) {
+		return false
+	}
+	found := s.checkoutFn(ctx)
+	if found == "" || filepath.Clean(found) == filepath.Clean(s.homeDir) {
+		return false
+	}
+	if !s.fleet.AdoptLocalRepo(cur, found) {
+		return false
+	}
+	s.gitCache.Forget("")
+	s.filesCache.Forget("")
+	s.commandsCache.Forget()
+	if s.runner != nil && s.runner.worktreesCache != nil {
+		s.runner.worktreesCache.Forget("")
+	}
+	// The path is a tenant's: the log line says only that it happened.
+	s.log.Info("project root adopted", "event", "project_root_adopted")
+	s.broker.Publish(WorkspaceEvent{Type: "git.updated", Machine: s.fleet.LocalSlug()})
+	return true
 }
 
 func (s *Server) PreviewHandler() http.Handler {
@@ -211,6 +317,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Close() {
+	s.agentLogins.Close()
 	if s.relayBridge != nil {
 		s.relayBridge.Close()
 	}
@@ -405,7 +512,7 @@ func (s *Server) StartWatchers(ctx context.Context) {
 				if s.broker.ClientCount() == 0 {
 					continue
 				}
-				fp := quickGitFingerprint(ctx, s.repoRoot)
+				fp := quickGitFingerprint(ctx, s.repoRootPath())
 				if lastGitFP != "" && fp != lastGitFP {
 					s.gitCache.Forget(s.fleet.LocalSlug())
 					s.broker.Publish(WorkspaceEvent{
@@ -457,6 +564,7 @@ func (s *Server) registerRoutes() {
 
 	// Threads & Composer
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/search", s.handleSearchThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}", s.handleGetThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/fork", s.handleForkThread)
@@ -530,6 +638,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/snapshots/{sid}/restore", s.handleRestoreSnapshot)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/snapshots/{sid}", s.handleDeleteSnapshot)
 
+	// Agent logins
+	s.registerAgentLoginRoutes()
+
 	// WebSockets
 	s.mux.HandleFunc("GET /ws/v1/pty", s.HandlePTYWS)
 	s.mux.HandleFunc("GET /ws/v1/browser", s.HandleBrowserWS)
@@ -564,6 +675,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.broker != nil {
 		sseClients = s.broker.ClientCount()
 	}
+	liveLogins := s.agentLogins.LiveAttempts()
 	writeJSON(w, http.StatusOK, HealthResponse{
 		OK:                  true,
 		Mode:                s.cfg.Mode,
@@ -573,7 +685,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		ActiveTurns:         activeTurns,
 		AgyACPActive:        agyActive,
 		SSEClients:          sseClients,
-		PTYSessions:         s.ptySessions.Load(),
+		PTYSessions:         s.ptySessions.Load() + int64(liveLogins),
+		AgentLogins:         liveLogins,
 		BrowserSessions:     s.browserSessions.Load(),
 		Draining:            s.draining.Load(),
 		SupportsDrainSignal: true,
@@ -645,6 +758,7 @@ func (s *Server) handleFleet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	s.adoptCheckout(ctx, true)
 	s.gitCache.Forget("")
 	s.filesCache.Forget("")
 	s.portsCache.Forget("")
@@ -720,6 +834,50 @@ func (s *Server) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"threads": normalizeThreadSummaries(threads)})
 }
 
+func parseSearchBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleSearchThreads(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	q := r.URL.Query()
+	limit := 0
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	opts := ThreadSearchOptions{
+		Scope:         NormalizeSearchScope(q.Get("scope")),
+		CaseSensitive: parseSearchBool(q.Get("case")),
+		WholeWord:     parseSearchBool(q.Get("word")),
+		Regex:         parseSearchBool(q.Get("regex")),
+		Limit:         limit,
+	}
+	res, err := s.runner.SearchThreads(r.Context(), m, q.Get("q"), opts)
+	if err != nil {
+		if errors.Is(err, ErrInvalidSearchQuery) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "thread search failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	m := r.PathValue("m")
 	if !isSafeSlug(m) || !s.fleet.Exists(m) {
@@ -730,6 +888,11 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(w, r, &req, 256<<10); err != nil {
 		writeDecodeJSONError(w, err)
 		return
+	}
+	if s.fleet.IsLocal(m) {
+		// A new machine's repository may have been cloned since the daemon
+		// started: the first thread after it works in the checkout.
+		s.adoptCheckout(r.Context(), false)
 	}
 	if len(req.Attachments) > 0 {
 		hydrated, err := s.hydrateAttachments(m, req.Attachments)
@@ -1160,7 +1323,7 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 	sum, err := s.runner.UpdateThread(r.Context(), m, id, req)
 	if err != nil {
 		switch {
-		case errors.Is(err, errInvalidTitle):
+		case errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidPosition):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, errWorktreeLocked):
 			writeJSONErrorWithCode(w, http.StatusConflict, "worktree_locked", err.Error())
@@ -1201,10 +1364,10 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
 		return
 	}
-	workDir := s.repoRoot
+	workDir := s.repoRootPath()
 	if wt := strings.TrimSpace(r.URL.Query().Get("worktree")); wt != "" {
-		worktrees := s.runner.discoverWorktreesCached(r.Context(), s.repoRoot)
-		workDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRoot)
+		worktrees := s.runner.discoverWorktreesCached(r.Context(), s.repoRootPath())
+		workDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRootPath())
 	}
 	agent := parseOptionalAgentKind(r.URL.Query().Get("agent"))
 	var liveACP *agyACPManager
@@ -2083,6 +2246,7 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 			pattern = "unmatched"
 		}
 		s.log.Info("http",
+			"event", "request",
 			"method", r.Method,
 			"route", pattern,
 			"status", rec.status,

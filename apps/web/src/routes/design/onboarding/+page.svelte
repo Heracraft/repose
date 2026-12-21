@@ -2,8 +2,9 @@
 	// The onboarding overlay over a sample project's Overview, open from the
 	// first frame. Dev only (+page.ts). The query fixes what a screenshot
 	// shows:
-	//   ?mode=walkthrough | workspace-nudge   (default walkthrough)
+	//   ?mode=walkthrough | workspace-nudge | workspace-first   (default walkthrough)
 	//   ?step=0 | 1 | 2                       (default 0)
+	//   ?trial=1                              workspace-first with its GitHub trial link too
 	//   ?theme=light | dark                   (this view only, not stored)
 	//   ?chrome=clean                         (no dev toolbar)
 	// The walkthrough is modal and the toolbar sits under it: close it to
@@ -34,6 +35,7 @@
 
 	let mode = $state<OnboardingMode>(parseMode(query.get('mode')) ?? 'walkthrough');
 	let step = $state<OnboardingStep>(parseStep(query.get('step')) ?? 0);
+	let said = $state('');
 	let open = $state(false);
 	const clean = query.get('chrome') === 'clean';
 
@@ -126,7 +128,7 @@
 			<aside class="hk-aside" aria-label="Machine and connection">
 				<div class="hk-well">
 					{#if project.signals?.agents.length}
-						<AgentsCard signals={project.signals} />
+						<AgentsCard agents={project.signals.agents} signals={project.signals} />
 					{/if}
 					<MachineCard
 						{project}
@@ -161,14 +163,24 @@
 	</PageShell>
 </div>
 
-<OnboardingOverlay bind:open {mode} bind:step slug={project.slug} onclose={() => {}} />
+<OnboardingOverlay
+	bind:open
+	{mode}
+	bind:step
+	slug={project.slug}
+	secondaryLabel={query.has('trial') ? 'Connect GitHub for a free trial' : undefined}
+	secondaryHref={query.has('trial') ? '/connectors/connect/github?return=/workspace' : undefined}
+	onquickstart={() => (said = 'Open the new machine form')}
+	onclose={() => {}}
+/>
 
 {#if !clean}
 	<div class="toolbar" aria-label="Preview controls">
 		<Segmented
 			options={[
 				{ value: 'walkthrough', label: 'Walkthrough' },
-				{ value: 'workspace-nudge', label: 'Post-CLI Nudge' }
+				{ value: 'workspace-nudge', label: 'Post-CLI Nudge' },
+				{ value: 'workspace-first', label: 'Workspace first' }
 			]}
 			value={mode}
 			name="ob-mode"
@@ -176,6 +188,7 @@
 			size="sm"
 			onchange={show}
 		/>
+		{#if said}<span class="said">{said}</span>{/if}
 		<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={() => (open = true)}
 			>Reopen</button
 		>
@@ -228,6 +241,10 @@
 		font: inherit;
 		font-size: 0.8125rem;
 		cursor: pointer;
+	}
+	.said {
+		font-size: 0.8125rem;
+		color: var(--hk-text-3);
 	}
 	.toolbar {
 		position: fixed;

@@ -115,11 +115,11 @@ func (w *world) enabledAfter() {
 // installed (DECISIONS I-2595).
 func TestFleetHostGetsNothing(t *testing.T) {
 	const envFleet = `# hostd's flags on a fleet host (ops/install-host-x86.sh, fleet)
-HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.herakraft.co --api-ca /etc/repose/api-ca.pem
+HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.run --api-ca /etc/repose/api-ca.pem
 HOSTD_ARGS=--blob-api --park --park-key-api --park-write-rate 400 --pause-idle --burst --freeze-after 1h --connector-proxy 10.255.255.1:8446 --nix-mode off --provider aws --region us-east-1
 `
 	const envFleetEditedHeader = `# hostd's flags on an x86 host (ops/install-host-x86.sh, DECISIONS I-1498).
-HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.herakraft.co --api-ca /etc/repose/api-ca.pem
+HOSTD_API_ARGS=--api-addr 10.255.255.1:8443 --api-server-name api.repose.run --api-ca /etc/repose/api-ca.pem
 HOSTD_ARGS=--blob-api --park --park-key-api --nix-mode off
 `
 	for name, files := range map[string]map[string]string{

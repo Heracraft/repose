@@ -254,9 +254,9 @@
 							{#if groups.length === 1}
 								{@const g = groups[0]}
 								<span class="qrow-scope-group"
-									><span class="qrow-scope-verb">{g.verb}</span>{' '}<span class="qrow-scope-items"
+									><span class="qrow-scope-verb">{g.verb}</span> <span class="qrow-scope-items"
 										>{g.items.join(', ')}</span
-									>{#if g.resource}{' '}<span class="qrow-scope-in">in</span>{' '}<span
+									>{#if g.resource}{/* eslint-disable-line svelte/no-useless-mustaches -- a literal space here is trimmed */ ' '}<span class="qrow-scope-in">in</span> <span
 											class="qrow-mono">{g.resource}</span
 										>{/if}</span
 								>
@@ -264,9 +264,9 @@
 								<ul class="qrow-scope-list" data-testid="question-scope-groups">
 									{#each groups as g, i (i)}
 										<li>
-											<span class="qrow-scope-verb">{g.verb}</span>{' '}<span
+											<span class="qrow-scope-verb">{g.verb}</span> <span
 												class="qrow-scope-items">{g.items.join(', ')}</span
-											>{#if g.resource}{' '}<span class="qrow-scope-in">in</span>{' '}<span
+											>{#if g.resource}{/* eslint-disable-line svelte/no-useless-mustaches -- a literal space here is trimmed */ ' '}<span class="qrow-scope-in">in</span> <span
 													class="qrow-mono">{g.resource}</span
 												>{/if}
 										</li>

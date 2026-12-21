@@ -2,7 +2,9 @@ import { toast } from 'svelte-sonner';
 import type {
 	ApiWorkspaceStateEnvelope,
 	GetWorkspaceStateResult,
-	PutWorkspaceStateResult
+	ProjectWorkspaceThreads,
+	PutWorkspaceStateResult,
+	WorkspaceThreadIndexEntry
 } from '$lib/api/types';
 import { setTheme, theme } from '$lib/theme.svelte';
 import { WORKSPACE_SSE_TYPES } from './api';
@@ -937,6 +939,43 @@ export async function desktopGetWorkspaceState<TState = unknown>(opts?: {
 	return { status: 'ok', envelope, etag };
 }
 
+/** The thread index of each machine (I-2609); null in local mode (501). */
+export async function desktopListWorkspaceThreadIndex(): Promise<ProjectWorkspaceThreads[] | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+	const result = await bridge.request('/desktop/v1/workspace-threads', {
+		method: 'GET',
+		headers: { Accept: 'application/json' }
+	});
+	if (result.status === 501) return null;
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	const body = JSON.parse(result.bodyText) as { projects?: ProjectWorkspaceThreads[] };
+	return Array.isArray(body.projects) ? body.projects : [];
+}
+
+export async function desktopPutWorkspaceThreadIndex(
+	machine: string,
+	threads: WorkspaceThreadIndexEntry[]
+): Promise<ProjectWorkspaceThreads | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+	const result = await bridge.request(
+		`/desktop/v1/machines/${encodeURIComponent(machine)}/workspace-threads`,
+		{
+			method: 'PUT',
+			headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+			body: JSON.stringify({ threads })
+		}
+	);
+	if (result.status === 501) return null;
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	return JSON.parse(result.bodyText) as ProjectWorkspaceThreads;
+}
+
 export async function desktopPutWorkspaceState<TState = unknown>(
 	baseRevision: number,
 	state: TState
@@ -1029,6 +1068,33 @@ function upsertCachedMachine(machine: Machine | DesktopMachine | undefined): voi
 	} else {
 		cachedMachines = [...cachedMachines, machine];
 	}
+}
+
+/**
+ * Sends one request of the dashboard client to the control plane through the
+ * daemon, which holds the login (docs/interfaces/desktop-daemon.md, "Control
+ * relay"). The daemon relays a fixed list of routes and answers 404 for the
+ * rest; the api's status and body come back as the api wrote them.
+ */
+export async function desktopControlPlaneRequest(
+	path: string,
+	init: { method: string; body?: string }
+): Promise<Response> {
+	const bridge = getDesktopBridge();
+	if (!bridge) throw new DesktopRequestError(500, 'Desktop bridge unavailable', 'internal');
+	const headers: Record<string, string> = { Accept: 'application/json' };
+	if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+	const res = await bridge.request(`/desktop/v1/control${path}`, {
+		method: init.method,
+		headers,
+		body: init.body,
+		timeoutMs: DESKTOP_MUTATION_TIMEOUT_MS
+	});
+	const empty = res.status === 204 || res.status === 304 || !res.bodyText;
+	return new Response(empty ? null : res.bodyText, {
+		status: res.status,
+		headers: res.headers
+	});
 }
 
 export async function desktopCreateMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
@@ -2731,9 +2797,16 @@ export function createDesktopHost(): WorkspaceHost {
 				getPreferences: desktopGetPreferences,
 				getWorkspaceState: desktopGetWorkspaceState,
 				putWorkspaceState: (baseRevision, state) => desktopPutWorkspaceState(baseRevision, state),
+				listWorkspaceThreadIndex: desktopListWorkspaceThreadIndex,
+				putWorkspaceThreadIndex: desktopPutWorkspaceThreadIndex,
 				ptyWsUrl: desktopPtyWsUrl,
 				browserWsUrl: desktopBrowserWsUrl,
 				connectEvents: desktopConnectEvents
+			},
+			controlPlane: {
+				// The demo and local mode have no repose account.
+				available: () => isDesktopCloud() && stateSnapshot.health?.authenticated !== false,
+				request: desktopControlPlaneRequest
 			}
 		},
 

@@ -9,11 +9,11 @@ Every machine has six coding agents, unmodified, running with full permissions w
 
 | Agent           | `--agent`  | Login                                       |
 | --------------- | ---------- | ------------------------------------------- |
-| Claude Code     | `claude`   | Log in once on any machine                  |
-| Codex CLI       | `codex`    | Copied from your laptop                     |
+| Claude Code     | `claude`   | In Workspace or on the machine, once        |
+| Codex CLI       | `codex`    | In Workspace, or copied from your laptop    |
 | opencode        | `opencode` | Copied from your laptop                     |
 | Gemini CLI      | `gemini`   | `GEMINI_API_KEY` secret, or on the machine  |
-| Antigravity CLI | `agy`      | On the machine                              |
+| Antigravity CLI | `agy`      | In Workspace or on the machine              |
 | pi              | `pi`       | A provider's API key as a secret            |
 
 Every agent updates with the machine, not with its own upgrade command.
@@ -27,10 +27,10 @@ $ repose run -p "fix the flaky login test"
 $ repose run --agent codex -p "port the build scripts to bun"
 ```
 === Dashboard
-**Projects** → your project → **Agents** → **Start agent** → pick the agent → **Start agent**
+**Projects** → your project → **Open in Workspace** → **New thread**
 
-- Then write the prompt in **Messages**.
-- On a herdr machine, start agents from the CLI.
+- Pick the agent, then write the prompt.
+- You start an agent in a terminal from the CLI.
 :::
 
 Claude Code's first start waits for you to [log in](#log-in). To change the default agent for new projects, set `default_agent` in `~/.config/repose/config.toml`.
@@ -49,18 +49,30 @@ Any agent can message you, tell you it's done, or ask you a question, on your ph
 
 Logins survive stops. All but Claude Code's are in snapshots.
 
-- **Claude Code.** Never copied from your laptop. Type `claude` on any machine and log in once. Your other machines on the same host are then logged in too. repose never opens the file Claude Code writes.
+Claude Code, Codex and Antigravity CLI:
+
+::: tabs
+=== Workspace
+When a turn fails because its agent is logged out, press **Log in to** that agent in the thread.
+
+- You sign in on the agent's own page. Claude Code and Antigravity CLI give you a code to paste back; Codex gives you a code to enter there.
+- The turn reruns once you are logged in.
+- Before a first prompt, you find the same logins above the prompt box and under **Machine** → **Agent logins**.
+- repose keeps neither the sign-in link nor the code.
+- You can start 6 logins per agent in 10 minutes.
+- If Workspace says an agent did not log in from here, run its login in a terminal: `claude auth login`, `codex login` or `agy`.
+=== CLI
+```
+$ repose attach todo-app
+```
+
+- Type `claude`, `codex` or `agy` and log in at its prompt.
+:::
+
+- **Claude Code.** Never copied from your laptop. Log in once and your other machines on the same host are logged in too. repose never opens the file Claude Code writes.
 - **Codex and opencode.** Your laptop's login is [copied at each `run`](/docs/secrets#logins-copied-from-your-laptop). With no Codex login on the machine, `repose run -d --agent codex -p` stops at Codex's sign-in and says so.
 - **Gemini CLI.** Store `GEMINI_API_KEY` as a secret, or run `gemini` on the machine and log in.
-- **Antigravity CLI.** Run `agy` on the machine and sign in.
 - **pi.** Store your model provider's key as a secret, such as `ANTHROPIC_API_KEY`.
-
-Instead of logging in to Claude Code, you can store a token from your laptop as a secret. Remote Control, connectors and Claude in Chrome then don't work.
-
-```
-claude setup-token
-repose secrets set CLAUDE_CODE_OAUTH_TOKEN
-```
 
 ## Your agent setup comes along
 
@@ -108,6 +120,7 @@ repose secrets set TAVILY_API_KEY
 **Projects** → your project → **Messages** → type, then Enter
 
 - With several agents, pick one in **To**.
+- You message an agent in a terminal from **Messages**, and a Workspace thread in Workspace: **Projects** → your project → **Threads** → the thread.
 === CLI
 ```
 $ repose say "run the tests before you commit"
@@ -138,24 +151,6 @@ To turn it off:
 $ repose relay off
 ```
 :::
-
-## Drive it from the Claude app
-
-With Claude Code's [Remote Control](https://code.claude.com/docs/en/remote-control), you read, prompt and answer a session on the machine from the Claude app on your phone or desktop, or at claude.ai/code.
-
-::: tabs
-=== Dashboard
-**Projects** → your project → **Agents** → **Start agent** → Claude Code → tick **Remote Control for the Claude app** → **Start agent**
-=== CLI
-```toml
-remote_control = true
-```
-:::
-
-- It needs a claude.ai subscription. On a Team or Enterprise plan, an Owner turns Remote Control on first.
-- Each session you start from the app gets its own git worktree.
-- A session from the app runs with full permissions, so your claude.ai login can run commands on the machine. Turn on **Require trusted devices** in your Claude settings to limit it to your devices.
-- A paused machine is offline in the app.
 
 ## Agent states
 

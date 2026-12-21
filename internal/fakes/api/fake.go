@@ -160,6 +160,9 @@ type Fake struct {
 	// console is each project's console lines from failed boots, what
 	// GET /logs?kind=console serves (I-592).
 	console map[string][]string
+	// wsThreads is each project's seeded Workspace thread list
+	// (SetWorkspaceThreads, I-2615); a project with none answers 503.
+	wsThreads map[string][]WorkspaceThread
 
 	opts   Options
 	mux    *http.ServeMux
@@ -881,6 +884,7 @@ func (f *Fake) register() {
 	// Triggers (DECISIONS I-1248..I-1262).
 	f.registerConnectors()
 	f.registerWorkspaceState()
+	f.registerWorkspaceThreads()
 	f.handle("GET /v1/projects/{id}/triggers", f.listTriggers)
 	f.handle("POST /v1/projects/{id}/triggers", f.putTrigger)
 	f.handle("GET /v1/projects/{id}/triggers/{name}", f.getTrigger)

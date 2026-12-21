@@ -3,20 +3,34 @@
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
+	import { restingHitLabel, searchAllThreads } from '$lib/workspace/crossThreadSearch';
+	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
+	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
+	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { Machine, MachineInspectorTab } from '$lib/workspace/types';
+	import { compactSnippetSegments, type HighlightSegment } from '$lib/workspace/threadSearch';
+	import type { Machine, MachineInspectorTab, ThreadSearchResult } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
-	type PaletteGroup = 'Needs you' | 'Files' | 'Machines' | 'Threads' | 'Previews' | 'Actions' | 'Access';
+	type PaletteGroup =
+		| 'Files'
+		| 'Machines'
+		| 'Threads'
+		| 'In messages'
+		| 'Previews'
+		| 'Actions'
+		| 'Access';
 
 	interface PaletteItem {
 		id: string;
 		group: PaletteGroup;
 		title: string;
 		subtitle?: string;
+		/** A message excerpt with the matched words marked; replaces the subtitle. */
+		snippet?: HighlightSegment[];
 		meta?: string;
 		keywords?: string;
 		shortcut?: string;
@@ -26,8 +40,6 @@
 		isMachineWake?: boolean;
 		run: () => void | Promise<void>;
 	}
-
-	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
 
 	function formatRelative(iso: string, nowMs: number): string {
 		const ts = Date.parse(iso);
@@ -43,16 +55,15 @@
 	}
 
 	const DEFAULT_GROUP_ORDER: readonly PaletteGroup[] = [
-		'Needs you',
 		'Actions',
 		'Machines',
 		'Threads'
 	];
 
 	const SEARCH_GROUP_ORDER: readonly PaletteGroup[] = [
-		'Needs you',
 		'Machines',
 		'Threads',
+		'In messages',
 		'Files',
 		'Actions',
 		'Previews',
@@ -93,6 +104,7 @@
 
 	let query = $state<string>('');
 	let fileResults = $state<string[]>([]);
+	let messageHits = $state.raw<ThreadSearchResult[]>([]);
 	let selectedIndex = $state<number>(0);
 	let noMatchAttempted = $state<boolean>(false);
 	let hostTick = $state<number>(0);
@@ -127,14 +139,10 @@
 	const allItems = $derived.by<PaletteItem[]>(() => {
 		const items: PaletteItem[] = [];
 		const activeSlug = workspaceStore.activeMachineSlug;
-		const seenApprovalThreads: Record<string, boolean> = {};
 
-		// 1. Needs you (only shown when pending approvals / needs-you items exist)
+		// 1. Pending approvals lead Actions. A thread that waits is already under Threads.
 		const govPending = workspaceStore.allPendingApprovals;
 		for (const apr of govPending) {
-			if (apr.thread_id) {
-				seenApprovalThreads[apr.thread_id] = true;
-			}
 			const itemTitle =
 				apr.kind === 'question'
 					? apr.agent
@@ -151,7 +159,7 @@
 					: `${apr.machine}${apr.scope ? ` · ${apr.scope}` : ''}`;
 			items.push({
 				id: `approval:${apr.id}`,
-				group: 'Needs you',
+				group: 'Actions',
 				title: itemTitle,
 				subtitle: itemSubtitle,
 				keywords: `${apr.kind} grant approval question secret ${apr.agent ?? ''} ${apr.window ?? ''} ${apr.connector ?? ''} ${apr.reason}`,
@@ -163,20 +171,6 @@
 						await workspaceStore.openMachineAccess(apr.machine);
 					}
 				}
-			});
-		}
-
-		for (const th of workspaceStore.threads) {
-			if (th.settled || th.bucket !== 'needs_you' || seenApprovalThreads[th.id]) continue;
-			if (isInternalSubagentThread(th.title)) continue;
-			items.push({
-				id: `needs-thread:${th.machine}:${th.id}`,
-				group: 'Needs you',
-				title: cleanThreadTitle(th.title) || 'Pending review',
-				subtitle: `${th.machine}${th.branch ? ` · ${th.branch}` : ''}`,
-				keywords: `needs you approval ${th.status_line ?? ''} ${th.machine}`,
-				tone: 'warn',
-				run: () => workspaceStore.selectThread(th.machine, th.id)
 			});
 		}
 
@@ -291,18 +285,11 @@
 		}
 
 		// 4. Previews (search-only — avoids dumping ports in default palette)
-		const selfPort =
-			typeof window !== 'undefined' && window.location.port
-				? Number(window.location.port)
-				: 0;
-		for (const p of workspaceStore.ports) {
-			if ((selfPort && p.port === selfPort) || NON_HTTP_PREVIEW_PORTS.has(p.port)) continue;
-			const rawLabel = (p.title || p.framework || p.process || '').trim();
-			const label = rawLabel.toLowerCase() === `port ${p.port}` ? '' : rawLabel;
+		for (const p of filterPreviewablePorts(workspaceStore.ports, workspaceSelfPort())) {
 			items.push({
 				id: `port:${p.port}`,
 				group: 'Previews',
-				title: label ? `:${p.port} · ${label}` : `:${p.port}`,
+				title: portLabel(p),
 				subtitle: activeSlug || p.process,
 				keywords: `port preview localhost ${p.port} ${p.title ?? ''} ${p.framework ?? ''} ${p.process}`,
 				tone: 'none',
@@ -462,6 +449,24 @@
 			}
 		);
 
+		// A login per agent on the active machine: listed while the machine
+		// says the agent is logged out, found by search otherwise.
+		if (activeSlug) {
+			for (const entry of agentLogins.list(activeSlug)) {
+				if (!canLogIn(entry)) continue;
+				items.push({
+					id: `act:agent-login:${entry.agent}`,
+					group: 'Actions',
+					title: loginActionLabel(agentCliName(entry.agent, entry.label)),
+					subtitle: `On ${activeSlug}`,
+					keywords: `log in login sign in auth account agent ${entry.agent} ${entry.label}`,
+					icon: 'key',
+					searchOnly: entry.login !== 'not_logged_in',
+					run: () => agentLogins.open(activeSlug, entry.agent)
+				});
+			}
+		}
+
 		if (workspaceStore.activeThread && !workspaceStore.draftNewThread) {
 			items.push({
 				id: 'act:find',
@@ -475,6 +480,17 @@
 				run: () => workspaceStore.openFindInThread()
 			});
 		}
+
+		items.push({
+			id: 'act:search-all',
+			group: 'Actions',
+			title: 'Search all threads',
+			keywords: 'find search messages transcript text everywhere',
+			shortcut: formatShortcut('⌘⇧F'),
+			icon: 'search',
+			searchOnly: true,
+			run: () => workspaceStore.openGlobalSearch()
+		});
 
 		if (workspaceStore.activeThread && !workspaceStore.activeThread.settled) {
 			items.push({
@@ -580,10 +596,10 @@
 		const isAtFileQuery = trimmed.startsWith('@');
 		const fileNeedle = isAtFileQuery ? trimmed.slice(1).trim() : trimmed;
 		const byGroup: Record<PaletteGroup, { item: PaletteItem; score: number }[]> = {
-			'Needs you': [],
 			Files: [],
 			Machines: [],
 			Threads: [],
+			'In messages': [],
 			Previews: [],
 			Actions: [],
 			Access: []
@@ -605,6 +621,40 @@
 				};
 				byGroup.Files.push({ item, score });
 			}
+		}
+
+		if (!isAtFileQuery && trimmed.length >= 2) {
+			messageHits.forEach((hit, idx) => {
+				const match = hit.matches.find((m) => m.source !== 'title');
+				if (!match) return;
+				const restLabel = restingHitLabel(hit);
+				const matchesText = hit.match_count > 1 ? `${hit.match_count} matches` : '';
+				byGroup['In messages'].push({
+					score: 100 - idx,
+					item: {
+						id: `msg:${hit.thread.machine}:${hit.thread.id}`,
+						group: 'In messages',
+						title: cleanThreadTitle(hit.thread.title),
+						snippet: compactSnippetSegments(match.snippet, match.match_start, match.match_end, 12),
+						meta: [restLabel, matchesText].filter(Boolean).join(' · ') || undefined,
+						tone:
+							restLabel === 'Frozen'
+								? 'ice'
+								: restLabel === 'Paused'
+									? 'paused'
+									: restLabel === 'Stopped'
+										? 'stopped'
+										: 'none',
+						icon: 'message',
+						run: () =>
+							workspaceStore.jumpToThreadSearchMatch(hit.thread.machine, hit.thread.id, {
+								query: trimmed,
+								turnId: match.turn_id,
+								stepId: match.step_id
+							})
+					}
+				});
+			});
 		}
 
 		if (!isAtFileQuery) {
@@ -641,9 +691,7 @@
 			let picked: PaletteItem[];
 			if (!trimmed) {
 				const cap =
-					group === 'Needs you'
-						? 3
-						: group === 'Machines'
+					group === 'Machines'
 							? 4
 							: group === 'Threads'
 								? 5
@@ -661,13 +709,11 @@
 				}
 			} else {
 				const cap =
-					group === 'Needs you'
-						? 5
-						: group === 'Machines'
+					group === 'Machines'
 							? 6
 							: group === 'Threads'
 								? 8
-								: group === 'Files'
+								: group === 'Files' || group === 'In messages'
 									? 6
 									: 4;
 				picked = bucket.slice(0, cap).map((entry) => entry.item);
@@ -754,6 +800,7 @@
 			}
 			query = '';
 			fileResults = [];
+			messageHits = [];
 			selectedIndex = 0;
 			noMatchAttempted = false;
 			requestAnimationFrame(() => {
@@ -819,6 +866,29 @@
 					}
 				});
 		}, 120);
+		return () => {
+			clearTimeout(timer);
+			controller.abort();
+		};
+	});
+
+	// Live search inside message contents, so a thread is findable by what was said in it.
+	$effect(() => {
+		const trimmed = query.trim();
+		if (!workspaceStore.paletteOpen || trimmed.length < 2 || trimmed.startsWith('@')) {
+			messageHits = [];
+			return;
+		}
+		const controller = new AbortController();
+		const timer = setTimeout(() => {
+			void searchAllThreads({ q: trimmed, limit: 6 }, controller.signal)
+				.then((res) => {
+					if (!controller.signal.aborted) messageHits = res.results;
+				})
+				.catch(() => {
+					if (!controller.signal.aborted) messageHits = [];
+				});
+		}, 180);
 		return () => {
 			clearTimeout(timer);
 			controller.abort();
@@ -985,7 +1055,13 @@
 
 										<span class="ws-palette-text">
 											<span class="ws-palette-title">{item.title}</span>
-											{#if item.subtitle}
+											{#if item.snippet}
+												<span class="ws-palette-sub">
+													{#each item.snippet as part, i (i)}
+														{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
+													{/each}
+												</span>
+											{:else if item.subtitle}
 												<span class="ws-palette-sub">{item.subtitle}</span>
 											{/if}
 										</span>

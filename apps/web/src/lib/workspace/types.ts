@@ -85,6 +85,8 @@ export interface ThreadSummary {
 	status_line?: string;
 	waiting_background?: boolean;
 	pinned: boolean;
+	/** Workspace plays a chime when this thread stops working (DECISIONS I-2617). */
+	subscribed?: boolean;
 	settled: boolean;
 	trigger_origin?: TriggerOrigin;
 	diff_additions: number;
@@ -94,6 +96,10 @@ export interface ThreadSummary {
 	output_tokens: number;
 	updated_at: string;
 	created_at?: string;
+	/** When a settled thread last opened again; it places the row with created_at (DECISIONS I-2621). */
+	unsettled_at?: string;
+	/** Where the owner dropped the row in the rail, in place units (ms); absent means not moved. */
+	rail_position?: number;
 	last_error?: string;
 	pr_number?: number;
 	pr_url?: string;
@@ -186,6 +192,10 @@ export interface Turn {
 	streaming: boolean;
 	edited_files: string[];
 	executed_model?: string;
+	/** The agent that ran this turn; a thread may switch agents between turns. */
+	agent?: AgentKind;
+	/** Why the turn failed, when the daemon knows: `not_logged_in` is the one value so far. */
+	error_code?: string;
 	context_tokens: number;
 	output_tokens: number;
 	approval?: PendingApproval;
@@ -531,8 +541,62 @@ export interface AgentOption {
 	kind: AgentKind;
 	label: string;
 	installed: boolean;
+	degraded?: boolean;
 	models: AgentModelOption[];
 	default_model: string;
+}
+
+// ---------- Agent logins (docs/interfaces/workspace-agent-logins.md, I-2610) ----------
+
+export type AgentLoginState = 'logged_in' | 'not_logged_in' | 'unknown';
+/** `secret`: the agent takes a named secret and has no login to run here. */
+export type AgentLoginFlow = 'paste_code' | 'device_code' | 'secret';
+export type AgentLoginAttemptState =
+	| 'starting'
+	| 'awaiting_user'
+	| 'submitting'
+	| 'verifying'
+	| 'done'
+	| 'failed'
+	| 'expired'
+	| 'cancelled';
+export type AgentLoginErrorCode =
+	| 'start_failed'
+	| 'unexpected_screen'
+	| 'code_rejected'
+	| 'cli_exited'
+	| 'still_not_logged_in';
+
+/**
+ * One run of a CLI's own login. `url` and `device_code` come only from the
+ * single-agent route, only while `awaiting_user`, and live only in the open
+ * dialog: never in a store, in storage or in the page URL.
+ */
+export interface AgentLoginAttempt {
+	id: string;
+	state: AgentLoginAttemptState;
+	method?: string;
+	started_at: string;
+	expires_at: string;
+	url?: string;
+	device_code?: string;
+	needs_code?: boolean;
+	error_code?: AgentLoginErrorCode | '';
+	/** Still `awaiting_user`: the CLI asked for the code again. `code_incomplete` is the one value so far. */
+	last_error?: string;
+}
+
+export interface AgentLogin {
+	agent: AgentKind;
+	label: string;
+	installed: boolean;
+	flow: AgentLoginFlow;
+	methods?: string[];
+	secret_names?: string[];
+	login: AgentLoginState;
+	login_source?: 'status' | 'turn';
+	checked_at?: string;
+	attempt: AgentLoginAttempt | null;
 }
 
 export interface HealthResponse {
@@ -673,6 +737,9 @@ export interface UpdateThreadRequest {
 	title?: string;
 	settled?: boolean;
 	pinned?: boolean;
+	subscribed?: boolean;
+	/** 0 clears a dragged position. */
+	rail_position?: number;
 	agent?: AgentKind;
 	model?: string;
 	effort?: EffortLevel;
@@ -724,6 +791,7 @@ export interface WorkspaceEvent {
 		| 'governance.updated'
 		| 'git.updated'
 		| 'ports.updated'
+		| 'agent_login.updated'
 		| 'daemon.restarting'
 		| 'resync.required'
 		| 'relay.message'
@@ -1072,4 +1140,66 @@ export interface GitShipResponse {
 	pulled?: boolean;
 	pr?: GitPRInfo;
 	initialized?: boolean;
+}
+
+// ---------- Thread Full-Text Search ----------
+
+export type ThreadSearchScope = 'all' | 'prompts' | 'replies' | 'tools';
+
+export type FindMode = 'thread' | 'all';
+
+export interface FindOptions {
+	caseSensitive?: boolean;
+	wholeWord?: boolean;
+	regex?: boolean;
+	scope?: ThreadSearchScope;
+}
+
+export interface FindJumpTarget {
+	query: string;
+	turnId?: string;
+	stepId?: string;
+	scope?: ThreadSearchScope;
+	caseSensitive?: boolean;
+	wholeWord?: boolean;
+	regex?: boolean;
+	nonce: number;
+}
+
+export interface ThreadSearchMatch {
+	turn_id?: string;
+	turn_idx: number;
+	source: 'title' | 'prompt' | 'reply' | 'tool' | 'system';
+	step_id?: string;
+	step_kind?: string;
+	step_label?: string;
+	snippet: string;
+	match_start: number;
+	match_end: number;
+}
+
+export interface ThreadSearchResult {
+	thread: ThreadSummary;
+	match_count: number;
+	title_match?: boolean;
+	matches: ThreadSearchMatch[];
+	/** True when this hit came from local device cache on a resting/stopped machine. */
+	cached?: boolean;
+	/** Machine state when known, used to label frozen/paused/stopped hits quietly. */
+	machine_state?: 'running' | 'paused' | 'frozen' | 'stopped';
+}
+
+export interface ThreadSearchResponse {
+	query: string;
+	total_threads: number;
+	total_matches: number;
+	results: ThreadSearchResult[];
+	/** Resting/stopped machines searched from local device cache without waking. */
+	resting_searched?: number;
+	/** Resting/stopped machines with no cached threads on this device. */
+	resting_uncached?: number;
+	/** Total resting/stopped machines not queried live. */
+	resting_total?: number;
+	/** Running machines whose live search failed; their saved threads were searched on this device. */
+	unanswered_machines?: string[];
 }

@@ -45,11 +45,15 @@ func TestPublicAPIDocNamesRealRoutes(t *testing.T) {
 	// I-2066): adding a host hands out a join token, holding updates
 	// controls hostd, and removing one retires a machine, so all take a
 	// login. `GET /public/hostd-channel` (I-2064) and `GET /public/passes/{code}`
-	// (I-2111) are unauthenticated like `GET /public/seats`. Workspace
+	// (I-2111) are unauthenticated like `GET /public/seats`, and so are the
+	// three Azure setup routes (I-2357): Azure Portal and Cloud Shell call
+	// them with the single-use token in the path, and no api token opens
+	// them. Workspace
 	// proxy/ticket/preview routes (I-2083, I-2087) are dashboard login
 	// routes. A browser's push subscription (I-1926) is made by the page
-	// in that browser.
-	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^(GET|PUT) /me/workspace-state$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel|passes/\{code\})$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
+	// in that browser. The Workspace thread index (I-2609) is a dashboard
+	// login route as the workspace state is.
+	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^(GET|PUT) /me/workspace-state$|^GET /me/workspace-threads$|^PUT /projects/:id/workspace-threads$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel|passes/\{code\})$|^GET /public/azure-template/:token(/ui)?$|^POST /public/azure-setup/:token$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
 	for _, r := range documented {
 		key := r.Method + " " + r.Path
 		if strings.HasPrefix(r.Path, "/internal") || absentOK.MatchString(key) {

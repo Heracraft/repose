@@ -905,7 +905,15 @@ func TestTranscriptScannerUsesAttachedModelDiscovery(t *testing.T) {
 	}
 }
 
+// TestLiveDiscoverAgentsSmoke runs the agent CLIs this machine has, with
+// its real home: a live check of whatever is installed and logged in, not
+// a unit test. On the suite's box an installed opencode with no models
+// failed it (2026-12-21). The cache, the six kinds and the JSON shape are
+// held by the tests above with stand-in binaries.
 func TestLiveDiscoverAgentsSmoke(t *testing.T) {
+	if os.Getenv("REPOSE_LIVE_AGENTS") != "1" {
+		t.Skip("set REPOSE_LIVE_AGENTS=1 to run the installed agent CLIs")
+	}
 	t0 := time.Now()
 	agents := DiscoverAgents()
 	coldDur := time.Since(t0)
@@ -939,4 +947,144 @@ func TestLiveDiscoverAgentsSmoke(t *testing.T) {
 		}
 	}
 	t.Logf("live DiscoverAgents timings: cold=%v warm=%v", coldDur, warmDur)
+}
+
+func TestModelDiscoveryDiskCacheSurvivesRestartAndAvoidsOneModelFallback(t *testing.T) {
+	home := t.TempDir()
+	// Plant a recent agy transcript containing only a single model to reproduce
+	// the cold-start 1-model fallback scenario.
+	trDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "logs")
+	if err := os.MkdirAll(trDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trDir, "transcript.jsonl"), []byte(`{"model":"gemini-4-neon-high"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 20, 14, 44, 0, 0, time.UTC)
+	agyTSV := strings.Join([]string{
+		"gemini-4-neon-high\tGemini Neon (High)",
+		"gemini-4-neon-low\tGemini Neon (Low)",
+		"gemini-4-carbon-high\tGemini Carbon (High)",
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+	}, "\n")
+
+	// 1. First process instance discovers all 4 live Antigravity models and persists disk cache.
+	md1 := NewModelDiscovery(home)
+	md1.nowFn = func() time.Time { return now }
+	md1.lookPathFn = func(bin string) (string, error) {
+		if bin == "agy" {
+			return "/usr/local/bin/agy", nil
+		}
+		return "", errors.New("not installed")
+	}
+	md1.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		if bin == "agy" {
+			return []byte(agyTSV), nil
+		}
+		return nil, errors.New("unexpected")
+	}
+
+	first := md1.Discover(context.Background())
+	var firstAgy AgentOption
+	for _, a := range first {
+		if a.Kind == AgentAgy {
+			firstAgy = a
+		}
+	}
+	if !firstAgy.Installed || firstAgy.Degraded || len(firstAgy.Models) != 4 {
+		t.Fatalf("first agy = %+v, want 4 live non-degraded models", firstAgy)
+	}
+
+	// 2. Simulate repose-workspace idle restart: new ModelDiscovery instance where
+	// the live agy probe fails (e.g. cold-start timeout). It must keep all 4 models
+	// from the persisted disk cache instead of shrinking to the 1-model transcript fallback.
+	var probeDone atomic.Bool
+	var failAgy atomic.Bool
+	failAgy.Store(true)
+
+	md2 := NewModelDiscovery(home)
+	md2.nowFn = func() time.Time { return now.Add(35 * time.Minute) }
+	md2.lookPathFn = md1.lookPathFn
+	md2.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		defer probeDone.Store(true)
+		if failAgy.Load() {
+			return nil, context.DeadlineExceeded
+		}
+		return []byte(agyTSV), nil
+	}
+
+	swr := md2.DiscoverSWR(context.Background())
+	var swrAgy AgentOption
+	for _, a := range swr {
+		if a.Kind == AgentAgy {
+			swrAgy = a
+		}
+	}
+	if !swrAgy.Installed || !swrAgy.Degraded || len(swrAgy.Models) != 4 {
+		t.Fatalf("cold SWR after restart = %+v, want 4 disk-cached models with degraded=true", swrAgy)
+	}
+
+	// Wait for the background failed probe to finish, then confirm we still have 4 models (not 1).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !probeDone.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	afterFail := md2.Discover(context.Background())
+	var failAgyOpt AgentOption
+	for _, a := range afterFail {
+		if a.Kind == AgentAgy {
+			failAgyOpt = a
+		}
+	}
+	if !failAgyOpt.Installed || !failAgyOpt.Degraded || len(failAgyOpt.Models) != 4 {
+		t.Fatalf("after failed probe = %+v, want 4 lastGood models with degraded=true", failAgyOpt)
+	}
+
+	// 3. Once live probe recovers, Degraded clears back to false.
+	failAgy.Store(false)
+	md2.Invalidate()
+	recovered := md2.Discover(context.Background())
+	var recAgy AgentOption
+	for _, a := range recovered {
+		if a.Kind == AgentAgy {
+			recAgy = a
+		}
+	}
+	if !recAgy.Installed || recAgy.Degraded || len(recAgy.Models) != 4 {
+		t.Fatalf("recovered agy = %+v, want 4 live models with degraded=false", recAgy)
+	}
+}
+
+func TestModelDiscoveryDegradedFlagOnTranscriptFallback(t *testing.T) {
+	home := t.TempDir()
+	trDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-1", ".system_generated", "logs")
+	if err := os.MkdirAll(trDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trDir, "transcript.jsonl"), []byte(`{"model":"gemini-4-neon-high"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	md := NewModelDiscovery(home)
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "agy" {
+			return "/usr/local/bin/agy", nil
+		}
+		return "", errors.New("not installed")
+	}
+	md.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	got := md.Discover(context.Background())
+	var agyOpt AgentOption
+	for _, a := range got {
+		if a.Kind == AgentAgy {
+			agyOpt = a
+		}
+	}
+	if !agyOpt.Installed || !agyOpt.Degraded || len(agyOpt.Models) != 1 || agyOpt.Models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("transcript fallback agy = %+v, want degraded=true with 1 transcript model", agyOpt)
+	}
 }

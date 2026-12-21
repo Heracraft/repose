@@ -26,11 +26,20 @@ func TestFakeStartsAgentsAsTheApi(t *testing.T) {
 	if op.Agent != "codex" || o.Result["existed"] != true {
 		t.Fatalf("the default agent again: %+v %+v", op, o)
 	}
-	r = call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, map[string]any{"agent": "codex", "remote_control": true})
-	wantErr(t, r, 400, "invalid")
-	if detailOf(t, r)["reason"] != "remote_control" {
-		t.Fatalf("detail %v", detailOf(t, r))
+	// remote_control is read and dropped, as the api does for one release
+	// (I-2614): with any agent, with start_agent or without it.
+	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, map[string]any{"agent": "codex", "remote_control": true}), 202)
+	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, map[string]any{"agent": "claude", "remote_control": true}), 202)
+	want(t, call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "dash-rc", "class": "small", "start_agent": true, "remote_control": true}), 201)
+	var plain Project
+	r = call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "dash-rc-alone", "class": "small", "remote_control": true})
+	want(t, r, 201)
+	r.json(t, &plain)
+	if plain.Signals != nil && len(plain.Signals.Agents) != 0 {
+		t.Fatalf("remote_control alone started an agent: %s", r.body)
 	}
+	// A field the api never had is still refused: the decoder is strict.
+	wantErr(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, map[string]any{"agent": "codex", "remote_controls": true}), 400, "invalid")
 	// agy as a NixOS machine's default, at create and PATCH (review pass 1).
 	r = call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "dash-agy", "class": "small", "agent_default": "agy"})
 	wantErr(t, r, 400, "invalid")

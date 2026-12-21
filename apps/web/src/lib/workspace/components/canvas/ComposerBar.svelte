@@ -43,6 +43,8 @@
 		SlashCommandOption
 	} from '$lib/workspace/types';
 	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
+	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
+	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
 	import ComposerContextStrip from './ComposerContextStrip.svelte';
@@ -252,6 +254,11 @@
 	let draftAccess = $state<AccessMode>('full');
 
 	let availableAgents = $derived(workspaceStore.agents);
+	// Gemini CLI is omitted from the Workspace composer picker while backend/CLI
+	// support and existing Gemini threads keep working via availableAgents.
+	let pickerAgents = $derived<AgentOption[]>(
+		availableAgents.filter((a) => a.kind !== 'gemini')
+	);
 
 	let activeThread = $derived(
 		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
@@ -738,12 +745,27 @@
 	}
 
 	let pickerAgent = $derived.by<AgentOption | undefined>(() => {
-		const exact = availableAgents.find((a) => a.kind === pickerAgentKind && a.installed);
+		const exact = pickerAgents.find((a) => a.kind === pickerAgentKind && a.installed);
 		if (exact) return exact;
-		const current = availableAgents.find((a) => a.kind === currentAgent && a.installed);
+		const current = pickerAgents.find((a) => a.kind === currentAgent && a.installed);
 		if (current) return current;
-		return availableAgents.find((a) => a.installed) ?? availableAgents[0];
+		return pickerAgents.find((a) => a.installed) ?? pickerAgents[0];
 	});
+
+	// An agent the machine reports as logged out: a mark on its tab, and the
+	// login under the tabs once it is picked. The tab stays selectable.
+	function agentLoggedOut(kind: AgentKind): boolean {
+		const entry = agentLogins.find(machineSlug, kind);
+		return !!entry && canLogIn(entry) && entry.login === 'not_logged_in';
+	}
+	let pickerLoggedOut = $derived(pickerAgent ? agentLoggedOut(pickerAgent.kind) : false);
+
+	function logInPickerAgent(): void {
+		if (!pickerAgent || !machineSlug) return;
+		const kind = pickerAgent.kind;
+		closeAllPopovers();
+		agentLogins.open(machineSlug, kind);
+	}
 
 	let rawPickerModels = $derived<AgentModelOption[]>(pickerAgent?.models ?? []);
 	let groupedPickerModels = $derived<ModelVariantGroup[]>(
@@ -1015,6 +1037,7 @@
 				modelQuery = arg.trim();
 				modelHighlightIdx = 0;
 				modelListNavActive = false;
+				void workspaceStore.refreshAgents?.();
 				if (isMobile) {
 					openMenu = 'mobile_settings';
 				} else {
@@ -1648,7 +1671,7 @@
 			mobSheetFadeBottom = false;
 			return;
 		}
-		void availableAgents.length;
+		void pickerAgents.length;
 		void filteredModels.visible.length;
 		void mobModelsExpanded;
 		void sortedWorktrees.length;
@@ -1703,8 +1726,9 @@
 
 	function initialPickerAgent(): AgentKind {
 		return (
-			availableAgents.find((a) => a.kind === currentAgent && a.installed)?.kind ??
-			availableAgents.find((a) => a.installed)?.kind ??
+			pickerAgents.find((a) => a.kind === currentAgent && a.installed)?.kind ??
+			pickerAgents.find((a) => a.installed)?.kind ??
+			pickerAgents[0]?.kind ??
 			currentAgent
 		);
 	}
@@ -1723,6 +1747,7 @@
 		modelHighlightIdx = 0;
 		modelListNavActive = false;
 		openMenu = 'agent';
+		void workspaceStore.refreshAgents?.();
 		focusDesktopPicker();
 	}
 
@@ -1742,6 +1767,7 @@
 		modelHighlightIdx = 0;
 		modelListNavActive = false;
 		openMenu = 'mobile_settings';
+		void workspaceStore.refreshAgents?.();
 	}
 
 	function selectPickerAgent(ag: AgentOption): void {
@@ -2815,7 +2841,7 @@
 
 		{#if !isMobile && openMenu === 'agent'}
 			<div class="mp-popover" role="dialog" aria-label="Choose agent and model">
-				{#if availableAgents.length === 0}
+				{#if pickerAgents.length === 0}
 					<div class="mp-empty">
 						{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
 					</div>
@@ -2826,7 +2852,7 @@
 						role="tablist"
 						aria-label="Agents"
 					>
-						{#each availableAgents as ag (ag.kind)}
+						{#each pickerAgents as ag (ag.kind)}
 							{@const isTabActive = pickerAgent?.kind === ag.kind}
 							<button
 								type="button"
@@ -2836,7 +2862,11 @@
 								disabled={!ag.installed}
 								class="mp-agent-tab ws-interactive"
 								class:is-active={isTabActive}
-								title={ag.installed ? ag.label : `${ag.label} is not installed`}
+								title={!ag.installed
+									? `${ag.label} is not installed`
+									: agentLoggedOut(ag.kind)
+										? `${ag.label}, not logged in`
+										: ag.label}
 								onfocus={() => {
 									modelListNavActive = false;
 								}}
@@ -2844,9 +2874,24 @@
 							>
 								<AgentBrandIcon kind={ag.kind} size={13} class="mp-brand-ico" />
 								<span class="mp-agent-tab-label">{shortAgentLabel(ag)}</span>
+								{#if ag.installed && agentLoggedOut(ag.kind)}
+									<span class="mp-login-dot" aria-hidden="true"></span>
+								{/if}
 							</button>
 						{/each}
 					</div>
+
+					{#if pickerLoggedOut && pickerAgent}
+						<div class="mp-login">
+							<span class="mp-login-say">Not logged in</span>
+							<button
+								type="button"
+								class="mp-login-btn ws-interactive"
+								aria-label={loginActionLabel(agentCliName(pickerAgent.kind, pickerAgent.label))}
+								onclick={logInPickerAgent}>Log in</button
+							>
+						</div>
+					{/if}
 
 					<!-- Zone 2a: Conditional search input (> 8 models) -->
 					{#if showModelSearch}
@@ -2896,9 +2941,12 @@
 						onscroll={updateDesktopModelFade}
 					>
 						{#if filteredModels.visible.length === 0}
-							<div class="mp-empty">
-								{trimmedModelQuery ? 'No matching models' : 'No models available'}
-							</div>
+							<!-- A logged-out agent lists no models: the login row above says why. -->
+							{#if !pickerLoggedOut || trimmedModelQuery}
+								<div class="mp-empty">
+									{trimmedModelQuery ? 'No matching models' : 'No models available'}
+								</div>
+							{/if}
 						{:else}
 							{#each filteredModels.visible as g, idx (g.key)}
 								{@const isSelected = isGroupSelected(g, pickerAgent)}
@@ -3424,7 +3472,7 @@
 			</button>
 		</div>
 
-		{#if availableAgents.length > 0}
+		{#if pickerAgents.length > 0}
 			<div
 				bind:this={mobAgentsEl}
 				class="mp-agents mp-agents--mob"
@@ -3434,7 +3482,7 @@
 				aria-label="Agents"
 				onscroll={updateMobAgentsFade}
 			>
-				{#each availableAgents as ag (ag.kind)}
+				{#each pickerAgents as ag (ag.kind)}
 					{@const isTabActive = pickerAgent?.kind === ag.kind}
 					<button
 						type="button"
@@ -3448,9 +3496,24 @@
 					>
 						<AgentBrandIcon kind={ag.kind} size={13} class="mp-brand-ico" />
 						<span>{shortAgentLabel(ag)}</span>
+						{#if ag.installed && agentLoggedOut(ag.kind)}
+							<span class="mp-login-dot" aria-hidden="true"></span>
+						{/if}
 					</button>
 				{/each}
 			</div>
+
+			{#if pickerLoggedOut && pickerAgent}
+				<div class="mp-login mp-login--mob">
+					<span class="mp-login-say">Not logged in</span>
+					<button
+						type="button"
+						class="mp-login-btn ws-interactive"
+						aria-label={loginActionLabel(agentCliName(pickerAgent.kind, pickerAgent.label))}
+						onclick={logInPickerAgent}>Log in</button
+					>
+				</div>
+			{/if}
 
 			{#if showModelSearch}
 				<div class="mp-search-wrap mp-search-wrap--mob">
@@ -3488,7 +3551,7 @@
 			class:ws-scroll-fade-b={mobSheetFadeBottom}
 			onscroll={updateMobSheetFade}
 		>
-			{#if availableAgents.length === 0}
+			{#if pickerAgents.length === 0}
 				<div class="mp-empty">
 					{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
 				</div>
@@ -3499,9 +3562,11 @@
 					aria-label={`${pickerAgent?.label ?? 'Agent'} models`}
 				>
 					{#if mobileVisibleModels.length === 0}
-						<div class="mp-empty">
-							{trimmedModelQuery ? 'No matching models' : 'No models available'}
-						</div>
+						{#if !pickerLoggedOut || trimmedModelQuery}
+							<div class="mp-empty">
+								{trimmedModelQuery ? 'No matching models' : 'No models available'}
+							</div>
+						{/if}
 					{:else}
 						{#each mobileVisibleModels as g, idx (g.key)}
 							{@const isSelected = isGroupSelected(g, pickerAgent)}
@@ -4612,7 +4677,7 @@
 		position: absolute;
 		bottom: calc(100% + 8px);
 		left: 0;
-		width: min(324px, calc(100vw - 24px));
+		width: min(416px, calc(100vw - 24px));
 		max-height: min(416px, calc(100dvh - 120px));
 		display: flex;
 		flex-direction: column;
@@ -4658,23 +4723,30 @@
 	}
 
 	.mp-agents {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: nowrap;
 		gap: 3px;
-		padding: 8px 8px 7px;
+		padding: 7px 8px;
 		border-bottom: 1px solid var(--ws-border-soft);
+		overflow-x: auto;
+		scrollbar-width: none;
 		flex: none;
+	}
+	.mp-agents::-webkit-scrollbar {
+		display: none;
 	}
 
 	.mp-agent-tab {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		justify-content: flex-start;
+		justify-content: center;
 		min-width: 0;
 		gap: 5px;
 		height: 26px;
-		padding: 0 8px;
+		padding: 0 9px;
 		border: 0;
 		border-radius: 7px;
 		background: transparent;
@@ -4727,6 +4799,60 @@
 	.mp-agent-tab:disabled {
 		opacity: 0.38;
 		cursor: not-allowed;
+	}
+
+	/* The picked agent is logged out: the state and its one action, under the tabs. */
+	.mp-login-dot {
+		width: 5px;
+		height: 5px;
+		margin-left: auto;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-status-approval);
+		flex: none;
+	}
+	.mp-login {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 5px 8px 5px 12px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		flex: none;
+	}
+	.mp-login--mob {
+		min-height: 40px;
+		padding: 4px 12px 4px 16px;
+	}
+	.mp-login-say {
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-2);
+	}
+	.mp-login-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		height: 26px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mp-login-btn:hover {
+			background: var(--ws-hover-canvas);
+		}
+	}
+	@media (pointer: coarse) {
+		.mp-login-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px -4px;
+		}
 	}
 
 	.mp-search-wrap {
@@ -4990,6 +5116,7 @@
 	.mp-agents--mob {
 		display: flex;
 		align-items: center;
+		justify-content: flex-start;
 		gap: 6px;
 		padding: 2px 16px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);

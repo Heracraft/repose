@@ -536,27 +536,17 @@ async function main() {
 					`Expected exactly 1 Ports section, found ${await portsSections.count()}`
 				);
 
-				// Assert real fixture HTTP port has Preview button, TCP port has TCP label, :9227 noise port is excluded
-				const { http: httpPort, tcp: tcpPort } = fakeCloud.fixturePorts;
-				const portHttpRow = page.locator('.mp-row', { hasText: `:${httpPort}` });
-				await portHttpRow.waitFor({ state: 'visible', timeout: 8_000 });
+				// The sheet lists only forwards Preview cannot show, so no row offers
+				// Preview and no row carries the old TCP tag.
 				assert.equal(
-					await portHttpRow.locator('button:has-text("Preview")').count(),
-					1,
-					`Expected :${httpPort} to show Preview button`
-				);
-
-				const portTcpRow = page.locator('.mp-row', { hasText: `:${tcpPort}` });
-				await portTcpRow.waitFor({ state: 'visible', timeout: 8_000 });
-				assert.equal(
-					await portTcpRow.locator('.mp-port-kind', { hasText: 'TCP' }).count(),
-					1,
-					`Expected :${tcpPort} to show TCP badge`
-				);
-				assert.equal(
-					await portTcpRow.locator('button:has-text("Preview")').count(),
+					await portsSections.first().locator('button:has-text("Preview")').count(),
 					0,
-					`Expected :${tcpPort} NOT to show Preview button`
+					'Expected no Preview button in the Ports section'
+				);
+				assert.equal(
+					await portsSections.first().locator('.mp-port-kind').count(),
+					0,
+					'Expected no TCP tag in the Ports section'
 				);
 
 				assert.equal(
@@ -812,7 +802,75 @@ async function main() {
 			})
 		);
 
-		// 8. Final telemetry & screenshot verification
+		// 8. New machine: the dashboard's form over the daemon's control relay (I-2624)
+		results.push(
+			await runStep('8. New machine dialog is the dashboard form', ['DF-024'], async () => {
+				fakeCloud.resetStats();
+				await page.getByRole('button', { name: /new machine/i }).first().click();
+				const form = page.getByTestId('new-machine-form');
+				await form.waitFor({ state: 'visible', timeout: 8_000 });
+
+				// Every field of /projects?new, each filled from the account through the relay.
+				for (const sel of ['#nm-name', 'select#nm-agent', 'select#nm-life', '#nm-repo']) {
+					assert.equal(await form.locator(sel).count(), 1, `Expected one ${sel} in the dialog`);
+				}
+				assert.equal(await form.locator('input[name="nm-size"]').count(), 4, 'Expected four sizes');
+				await form
+					.getByTestId('dash-github-repo-list')
+					.getByRole('option')
+					.first()
+					.waitFor({ state: 'visible', timeout: 8_000 });
+				assert.equal(
+					await page.getByTestId('new-machine-modal').count(),
+					0,
+					'The compact Workspace-only dialog must not come back'
+				);
+
+				const shot = path.join(outDir, 'e2e-08-new-machine-dialog.png');
+				await page.screenshot({ path: shot });
+				screenshots.push(shot);
+
+				await form.locator('#nm-name').fill('e2e-made');
+				await form.locator('input[name="nm-size"][value="small"]').check({ force: true });
+				await form.locator('select#nm-agent').selectOption('codex');
+				await form.getByRole('button', { name: 'Create' }).click();
+				await form.waitFor({ state: 'hidden', timeout: 10_000 });
+
+				const creates = fakeCloud.getStats().projectCreates;
+				assert.equal(creates.length, 1, 'Expected one POST /v1/projects through the relay');
+				assert.equal(creates[0].name, 'e2e-made');
+				assert.equal(creates[0].class, 'small');
+				assert.equal(creates[0].agent_default, 'codex');
+				assert.ok(!('remote_control' in creates[0]), 'The form sends no remote_control');
+
+				// The daemon's own fleet has the machine, and Workspace selected it.
+				const fleet = await page.evaluate(async () => {
+					const res = await window.__REPOSE_DESKTOP__?.request('/desktop/v1/fleet');
+					return res ? JSON.parse(res.bodyText) : null;
+				});
+				assert.ok(
+					fleet?.machines?.some((m) => m.slug === 'e2e-made'),
+					'Expected the new machine in /desktop/v1/fleet'
+				);
+				await page.getByText('e2e-made').first().waitFor({ state: 'visible', timeout: 10_000 });
+
+				// A route off the relay's list never leaves the daemon.
+				const refused = await page.evaluate(async () => {
+					const res = await window.__REPOSE_DESKTOP__?.request('/desktop/v1/control/secrets');
+					return res ? res.status : 0;
+				});
+				assert.equal(refused, 404, 'Expected the relay to refuse an unlisted route');
+				assert.ok(
+					!Object.keys(fakeCloud.getStats().byRoute).some((k) => k.includes('/v1/secrets')),
+					'An unlisted route reached the api'
+				);
+
+				await watchdog.assertClean('new_machine_dialog', electronApp);
+				return `fields=name,size,agent,keep,repository; created=${creates[0].name} (${creates[0].class}, ${creates[0].agent_default})`;
+			})
+		);
+
+		// 9. Final telemetry & screenshot verification
 		const procMetrics = await sampleProcessMetrics(electronApp);
 		const summary = watchdog.getSummary();
 		const serverStats = fakeCloud.getStats();

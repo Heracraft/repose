@@ -52,7 +52,10 @@ type backend interface {
 	ReplyAsk(ctx context.Context, askID string, req AskReplyRequest) (AskReplyResponse, error)
 	GetWorkspaceState(w http.ResponseWriter, r *http.Request)
 	PutWorkspaceState(w http.ResponseWriter, r *http.Request)
+	ListWorkspaceThreads(w http.ResponseWriter, r *http.Request)
+	PutWorkspaceThreads(w http.ResponseWriter, r *http.Request, id string)
 	ProxyWorkspace(w http.ResponseWriter, r *http.Request, id, rest string)
+	RelayControl(w http.ResponseWriter, r *http.Request, rt controlRoute, rest string)
 	Close()
 }
 
@@ -122,7 +125,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	log := cfg.Logger
 	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		log = slog.New(slog.DiscardHandler)
 	}
 
 	mode := resolveMode(cfg)
@@ -233,13 +236,13 @@ func (s *Server) Start() (EndpointInfo, error) {
 
 	go func() {
 		if err := httpSrv.Serve(tcpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.log.Error("tcp listener stopped", "err", err.Error())
+			s.log.Error("tcp listener stopped", "event", "listener_stopped", "listener", "tcp", "err", err.Error())
 		}
 	}()
 	if unixLn != nil {
 		go func() {
 			if err := httpSrv.Serve(unixLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				s.log.Error("unix listener stopped", "err", err.Error())
+				s.log.Error("unix listener stopped", "event", "listener_stopped", "listener", "unix", "err", err.Error())
 			}
 		}()
 	}
@@ -361,6 +364,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Account-wide Workspace UI State Sync (DECISIONS I-2349)
 	mux.HandleFunc("GET /desktop/v1/workspace-state", s.handleGetWorkspaceState)
 	mux.HandleFunc("PUT /desktop/v1/workspace-state", s.handlePutWorkspaceState)
+
+	// Workspace thread index for resting machines (DECISIONS I-2609)
+	mux.HandleFunc("GET /desktop/v1/workspace-threads", s.handleListWorkspaceThreads)
+	mux.HandleFunc("PUT /desktop/v1/machines/{id}/workspace-threads", s.handlePutWorkspaceThreads)
+	// The control plane's routes the New machine dialog uses (DECISIONS I-2624)
+	mux.HandleFunc("/desktop/v1/control/{rest...}", s.handleControlRelay)
 
 	// Workspace API, SSE & PTY Proxy
 	mux.HandleFunc("/desktop/v1/machines/{id}/workspace/{rest...}", s.handleWorkspaceProxy)
@@ -597,6 +606,23 @@ func (s *Server) handlePutWorkspaceState(w http.ResponseWriter, r *http.Request)
 	s.mu.Unlock()
 	defer s.inflightWrites.Done()
 	s.backend.PutWorkspaceState(w, r)
+}
+
+func (s *Server) handleListWorkspaceThreads(w http.ResponseWriter, r *http.Request) {
+	s.backend.ListWorkspaceThreads(w, r)
+}
+
+func (s *Server) handlePutWorkspaceThreads(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "shutting_down", "Desktop daemon is shutting down.", nil)
+		return
+	}
+	s.inflightWrites.Add(1)
+	s.mu.Unlock()
+	defer s.inflightWrites.Done()
+	s.backend.PutWorkspaceThreads(w, r, r.PathValue("id"))
 }
 
 func (s *Server) handleWorkspaceProxy(w http.ResponseWriter, r *http.Request) {

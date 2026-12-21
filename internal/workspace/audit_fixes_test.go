@@ -518,15 +518,19 @@ func TestPersistedSchedulesSchedulerLoopValidationAndRunStatus(t *testing.T) {
 
 	t.Run("persistence across restart", func(t *testing.T) {
 		trigPath := filepath.Join(t.TempDir(), "workspace-triggers.json")
-		gm1 := NewGovernanceManager("kanali", true, nil)
+		gm1 := NewGovernanceManager("kanali", false, nil)
 		gm1.ConfigureTriggersPersistence(trigPath)
 
 		created, err := gm1.CreateTrigger("kanali", "Nightly checks", "0 3 * * *", "claude", "Run full audit")
 		if err != nil {
 			t.Fatalf("CreateTrigger: %v", err)
 		}
-		// Delete a demo trigger and verify deletion persists too.
-		if err := gm1.DeleteTrigger("kanali", "trg-nightly-audit"); err != nil {
+		// Delete a second trigger and verify the deletion persists too.
+		doomed, err := gm1.CreateTrigger("kanali", "Weekly sweep", "0 4 * * 1", "claude", "Sweep")
+		if err != nil {
+			t.Fatalf("CreateTrigger: %v", err)
+		}
+		if err := gm1.DeleteTrigger("kanali", doomed.ID); err != nil {
 			t.Fatalf("DeleteTrigger: %v", err)
 		}
 
@@ -540,7 +544,7 @@ func TestPersistedSchedulesSchedulerLoopValidationAndRunStatus(t *testing.T) {
 		}
 
 		// Reload in a brand new GovernanceManager (simulating restart).
-		gm2 := NewGovernanceManager("kanali", true, nil)
+		gm2 := NewGovernanceManager("kanali", false, nil)
 		gm2.ConfigureTriggersPersistence(trigPath)
 
 		got, ok := gm2.FindTrigger("kanali", created.ID)
@@ -553,8 +557,20 @@ func TestPersistedSchedulesSchedulerLoopValidationAndRunStatus(t *testing.T) {
 		if p := gm2.TriggerPrompt("kanali", created.ID); p != "Run full audit" {
 			t.Fatalf("persisted prompt lost after restart: got %q", p)
 		}
-		if _, exists := gm2.FindTrigger("kanali", "trg-nightly-audit"); exists {
-			t.Fatal("deleted demo trigger reappeared after restart")
+		if _, exists := gm2.FindTrigger("kanali", doomed.ID); exists {
+			t.Fatal("deleted trigger reappeared after restart")
+		}
+	})
+
+	t.Run("demo fixtures never reach the triggers file", func(t *testing.T) {
+		trigPath := filepath.Join(t.TempDir(), "workspace-triggers.json")
+		demo := NewGovernanceManager("kanali", true, nil)
+		demo.ConfigureTriggersPersistence(trigPath)
+		if err := demo.DeleteTrigger("kanali", demoTriggerNightlyAudit); err != nil {
+			t.Fatalf("DeleteTrigger: %v", err)
+		}
+		if _, err := os.Stat(trigPath); !os.IsNotExist(err) {
+			t.Fatalf("demo manager wrote the triggers file (stat err = %v)", err)
 		}
 	})
 

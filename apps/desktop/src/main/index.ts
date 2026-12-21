@@ -672,6 +672,8 @@ function createMainWindow(): BrowserWindow {
 			webSecurity: true,
 			spellcheck: false,
 			backgroundThrottling: false,
+			// A subscribed thread's chime plays in a window nobody has clicked yet (I-2617).
+			autoplayPolicy: 'no-user-gesture-required',
 			v8CacheOptions: 'bypassHeatCheck'
 		}
 	});

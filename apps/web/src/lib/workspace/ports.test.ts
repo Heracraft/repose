@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+	countRunningApps,
 	filterPreviewablePorts,
 	pickPreferredPreviewPort,
+	portName,
 	shouldAutoReloadPreview
 } from './ports';
 import type { ListeningPort } from './types';
@@ -56,5 +58,24 @@ describe('workspace preview port helpers', () => {
 
 		const otherPort = makePort({ port: 4173, pid: 300, http_ok: true });
 		expect(shouldAutoReloadPreview(steady, otherPort)).toBe(false);
+	});
+});
+
+describe('port names and the app count', () => {
+	it('counts only apps that answer', () => {
+		const ports = [
+			makePort({ port: 5173 }),
+			makePort({ port: 5174 }),
+			makePort({ port: 5175, http_ok: false }),
+			makePort({ port: 5432 })
+		];
+		expect(countRunningApps(ports)).toBe(2);
+	});
+
+	it('names a port by the first thing that says more than its number', () => {
+		expect(portName({ port: 3000, title: 'Port 3000', framework: 'Vite', process: 'node' })).toBe(
+			'Vite'
+		);
+		expect(portName({ port: 3000, title: '', process: '' })).toBe('');
 	});
 });

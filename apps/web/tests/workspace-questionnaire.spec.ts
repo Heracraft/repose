@@ -596,22 +596,6 @@ test.describe('Workspace structured questionnaire UI (I-2343)', () => {
 			await expect(mobileCard).toBeVisible({ timeout: 15_000 });
 			await mobileCard.scrollIntoViewIfNeeded();
 
-			// Also verify Mobile Inbox view renders the inline questionnaire under Needs you with 0 overflow.
-			const backBtn = page.locator('button[aria-label*="Inbox"], button[aria-label*="Back"]').first();
-			if (await backBtn.isVisible().catch(() => false)) {
-				await backBtn.click();
-				const inboxCard = page.locator('.mob-inline-approval [data-approval-kind="questionnaire"]').first();
-				await expect(inboxCard).toBeVisible({ timeout: 10_000 });
-				const inboxOverflow = await page.evaluate(
-					() => document.documentElement.scrollWidth - window.innerWidth
-				);
-				expect(inboxOverflow).toBeLessThanOrEqual(0);
-				await captureThemePair(page, shotDir, 'mobile-390-inbox-needs-you');
-				// Return to thread view for thread-level interaction assertions
-				await page.goto(`${h.webURL}/workspace/kanali?thread=th-q-1`);
-				await expect(mobileCard).toBeVisible({ timeout: 10_000 });
-			}
-
 			// Assert zero horizontal overflow at 390x844
 			const overflow = await page.evaluate(
 				() => document.documentElement.scrollWidth - window.innerWidth

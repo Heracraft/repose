@@ -51,6 +51,7 @@ import (
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/obs"
+	obsmetrics "github.com/heracraft/repose/internal/obs/metrics"
 	"github.com/heracraft/repose/internal/previewtoken"
 )
 
@@ -384,7 +385,7 @@ func (s *Server) MetricsHandler() http.Handler {
 	mux := http.NewServeMux()
 	reg := s.d.Registry
 	if reg == nil {
-		reg = prometheus.NewRegistry()
+		reg = obsmetrics.New(obs.ComponentAPI).Registry()
 	}
 	prom := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 	mux.Handle("GET /metrics", prom)

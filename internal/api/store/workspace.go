@@ -93,3 +93,55 @@ func SaveUserWorkspaceState(ctx context.Context, q Querier, userID uuid.UUID, re
 		      updated_at = now()
 		returning `+userWorkspaceStateCols, userID, revision, stateJSON)
 }
+
+// ProjectWorkspaceThreads is a project_workspace_threads row (0092, DECISIONS
+// I-2609): the thread index a Workspace client saved from a live thread list,
+// read back to draw a resting machine's threads on another device.
+type ProjectWorkspaceThreads struct {
+	ProjectID uuid.UUID `db:"project_id"`
+	Slug      string    `db:"slug"`
+	Threads   []byte    `db:"threads"`
+	UpdatedAt time.Time `db:"updated_at"`
+}
+
+// ListUserWorkspaceThreads returns the saved thread index of each live project
+// the user owns. A project nobody saved an index for has no row.
+func ListUserWorkspaceThreads(ctx context.Context, q Querier, userID uuid.UUID) ([]ProjectWorkspaceThreads, error) {
+	return many[ProjectWorkspaceThreads](ctx, q, `
+		select t.project_id, p.slug, t.threads, t.updated_at
+		from project_workspace_threads t
+		join projects p on p.id = t.project_id
+		where p.user_id = $1 and p.destroyed_at is null
+		order by p.created_at`, userID)
+}
+
+// SaveProjectWorkspaceThreads replaces a live project's thread index and
+// reports whether the stored list changed. An identical list keeps its
+// updated_at, so a client comparing times does not take a repeat save for
+// news. The share lock on the project row orders the save against a destroy:
+// either the destroy waits and then deletes this row, or the project is
+// already destroyed and nothing is written.
+func SaveProjectWorkspaceThreads(ctx context.Context, q Querier, projectID uuid.UUID, threadsJSON []byte) (bool, error) {
+	tag, err := q.Exec(ctx, `
+		insert into project_workspace_threads (project_id, threads, updated_at)
+		select p.id, $2::jsonb, now() from projects p
+		where p.id = $1 and p.destroyed_at is null
+		for share of p
+		on conflict (project_id) do update
+		  set threads = excluded.threads, updated_at = now()
+		  where project_workspace_threads.threads is distinct from excluded.threads`,
+		projectID, threadsJSON)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// GetProjectWorkspaceThreads returns a project's saved thread index row.
+func GetProjectWorkspaceThreads(ctx context.Context, q Querier, projectID uuid.UUID) (*ProjectWorkspaceThreads, error) {
+	return one[ProjectWorkspaceThreads](ctx, q, `
+		select t.project_id, p.slug, t.threads, t.updated_at
+		from project_workspace_threads t
+		join projects p on p.id = t.project_id
+		where t.project_id = $1`, projectID)
+}

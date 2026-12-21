@@ -346,4 +346,33 @@ describe('WorkspaceStore default model persistence', () => {
 		expect(store.draftModel).toBe('claude-sonnet-5-5');
 		store.dispose();
 	});
+
+	it('refreshAgents heals a degraded 1-model Antigravity catalog without reloading the page', async () => {
+		const degradedAgy: AgentOption = {
+			kind: 'agy',
+			label: 'Antigravity',
+			installed: true,
+			degraded: true,
+			default_model: 'gemini-4-neon-high',
+			models: [{ id: 'gemini-4-neon-high', label: 'gemini-4-neon-high' }]
+		};
+		const currentAgentsByMachine: Record<string, AgentOption[]> = {
+			'local-box': [SAMPLE_AGENTS[0], degradedAgy]
+		};
+		mockLocalFetch({ agentsByMachine: currentAgentsByMachine });
+
+		const store = new WorkspaceStore();
+		await store.init();
+		expect(store.agents.find((a) => a.kind === 'agy')?.models).toHaveLength(1);
+		expect(store.agents.find((a) => a.kind === 'agy')?.degraded).toBe(true);
+
+		// Backend recovers with full Antigravity model catalog.
+		currentAgentsByMachine['local-box'] = [SAMPLE_AGENTS[0], SAMPLE_AGENTS[1]];
+		await store.refreshAgents();
+
+		const healed = store.agents.find((a) => a.kind === 'agy');
+		expect(healed?.models).toHaveLength(3);
+		expect(healed?.degraded).toBeFalsy();
+		store.dispose();
+	});
 });

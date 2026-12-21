@@ -11,11 +11,14 @@
 
   The RFB cut-text channel is carried in both directions, but only on a
   click, and it never touches the watcher's own clipboard on its own
-  (I-1216). Text reaches the machine when Send is pressed or on the
-  watcher's own Ctrl+V / Cmd+V on the view; what the machine copied sits
-  in the page until the watcher presses Copy. Both are tenant text, so
-  neither is ever logged (docs/features/browser.md,
-  docs/ops/OBSERVABILITY.md).
+  (I-1216). Text reaches the machine three ways, each the watcher's own
+  act: Paste reads their clipboard inside that one click and pastes it
+  where the machine's cursor is (I-2618), their Ctrl+V / Cmd+V on the
+  view does the same, and Send in the box beside Paste hands over what
+  they typed there. A browser that refuses the read opens the box. What
+  the machine copied sits in the page until the watcher presses Copy.
+  Both are tenant text, so neither is ever logged or kept
+  (docs/features/browser.md, docs/ops/OBSERVABILITY.md).
 
   Every connect, including a reconnect, goes through the authenticated
   mint, because the mint is the only place a frozen machine wakes. So a
@@ -70,6 +73,10 @@
 	let copied = $state('');
 	let sent = $state(false);
 	let sentTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Paste's own sent state, and a read of the watcher's clipboard still out. */
+	let pasted = $state(false);
+	let pastedTimer: ReturnType<typeof setTimeout> | undefined;
+	let reading = false;
 
 	let full = $state(false);
 	/** On narrow screens, switch between fit-to-width (default, zero crop) and
@@ -116,11 +123,57 @@
 		requestAnimationFrame(() => syncViewport());
 	}
 
+	function openClip() {
+		clipOpen = true;
+		requestAnimationFrame(() => pasteInput?.focus());
+	}
 	function toggleClip() {
-		clipOpen = !clipOpen;
-		if (clipOpen) {
-			requestAnimationFrame(() => pasteInput?.focus());
+		if (clipOpen) clipOpen = false;
+		else openClip();
+	}
+
+	/**
+	 * Paste: one click reads the watcher's clipboard and pastes it on the
+	 * machine, as their Ctrl+V on the view does (I-2618). The read happens
+	 * inside the click and nowhere else. A browser that refuses it (no
+	 * permission, no clipboard API, an insecure page) or a clipboard with
+	 * no text opens the box with the cursor in it, so the button is never
+	 * a dead end. A second click while a read is out is dropped, and a read
+	 * that answers after the view dropped or reconnected goes nowhere.
+	 */
+	async function pasteClipboard() {
+		const r = rfb;
+		if (!r || reading) return;
+		reading = true;
+		let text = '';
+		try {
+			text = (await navigator.clipboard?.readText?.()) ?? '';
+		} catch {
+			text = '';
+		} finally {
+			reading = false;
 		}
+		if (dropped || r !== rfb) return;
+		if (!text) {
+			openClip();
+			return;
+		}
+		clipOpen = false;
+		pasteToMachine(text);
+		pressPaste(r);
+		// The next key belongs to the machine.
+		r.focus();
+		pasted = true;
+		clearTimeout(pastedTimer);
+		pastedTimer = setTimeout(() => (pasted = false), 1200);
+	}
+
+	/** Ctrl+V on the machine, after its clipboard has the text. */
+	function pressPaste(r: RFBClass) {
+		r.sendKey(0xffe3, 'ControlLeft', true);
+		r.sendKey(0x76, 'KeyV', true);
+		r.sendKey(0x76, 'KeyV', false);
+		r.sendKey(0xffe3, 'ControlLeft', false);
 	}
 
 	function teardown() {
@@ -129,6 +182,10 @@
 		live = false;
 		clearTimeout(sentTimer);
 		sent = false;
+		clearTimeout(pastedTimer);
+		pasted = false;
+		// A read still out answers to a view that is gone, and is dropped.
+		reading = false;
 		clipOpen = false;
 		rfb?.disconnect();
 		rfb = undefined;
@@ -150,8 +207,8 @@
 		}
 	}
 
-	/** The one way text reaches the machine's clipboard: Send, or the
-	 * watcher's own paste on the view. */
+	/** The one way text reaches the machine's clipboard: Paste, Send, or
+	 * the watcher's own paste on the view. */
 	function pasteToMachine(text: string) {
 		rfb?.clipboardPasteFrom(text);
 	}
@@ -178,10 +235,7 @@
 		if (!text || !rfb) return;
 		e.preventDefault();
 		pasteToMachine(text);
-		rfb.sendKey(0xffe3, 'ControlLeft', true);
-		rfb.sendKey(0x76, 'KeyV', true);
-		rfb.sendKey(0x76, 'KeyV', false);
-		rfb.sendKey(0xffe3, 'ControlLeft', false);
+		pressPaste(rfb);
 	}
 
 	function stop(line: string) {
@@ -350,10 +404,6 @@
 		<div class="bar">
 			{#if phase === 'watching'}
 				<div class="bar-left">
-					<span class="live">
-						<span class="hk-dot hk-dot--busy" aria-hidden="true"></span>
-						<span>Live</span>
-					</span>
 					{#if copied && !clipOpen}
 						<div class="copied-pill">
 							<span class="copied-tag">Copied</span>
@@ -374,15 +424,44 @@
 						>
 					{/if}
 
+					<!-- Two ways in, one control: Paste sends the watcher's clipboard
+					     in one click, and the arrow joined to it opens the box to
+					     type or paste text and Send it. -->
 					<div class="clip-wrap" bind:this={clipWrap}>
 						<button
 							type="button"
-							class="hk-btn-ghost hk-btn-sm"
+							class="hk-btn-ghost hk-btn-sm paste-now"
+							data-testid="view-paste-now"
+							onclick={() => void pasteClipboard()}
+							><span class="swap"
+								><span aria-hidden={pasted}>Paste</span><span aria-hidden={!pasted}>Pasted</span></span
+							></button
+						>
+						<button
+							type="button"
+							class="hk-btn-ghost hk-btn-sm paste-box"
+							aria-label="Type text to paste"
+							title="Type text to paste"
 							aria-expanded={clipOpen}
 							aria-controls={clipId}
+							data-testid="view-paste-box"
 							onclick={toggleClip}
-							>Paste{#if copied}<span class="clip-dot" aria-hidden="true"></span>{/if}</button
 						>
+							<svg
+								viewBox="0 0 16 16"
+								width="14"
+								height="14"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="1.5"
+								stroke-linecap="round"
+								stroke-linejoin="round"
+								aria-hidden="true"
+							>
+								<path d="M4 6l4 4 4-4" />
+							</svg>
+							{#if copied}<span class="clip-dot" aria-hidden="true"></span>{/if}
+						</button>
 
 						{#if clipOpen}
 							<div id={clipId} class="clip-pop" role="region" aria-label="Clipboard">
@@ -519,23 +598,12 @@
 		min-width: 0;
 		flex: 1 1 auto;
 	}
-	.live {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--hk-s2);
-		font-size: 0.8125rem;
-		color: var(--hk-text-2);
-		white-space: nowrap;
-	}
-
 	.copied-pill {
 		display: inline-flex;
 		align-items: center;
 		gap: 0.375rem;
 		min-width: 0;
 		max-width: 24rem;
-		padding-left: var(--hk-s3);
-		border-left: 1px solid var(--hk-hairline);
 	}
 	.copied-tag {
 		font-size: 0.75rem;
@@ -568,13 +636,41 @@
 		padding: 0;
 	}
 
+	/* Paste and the arrow that opens its box are one control: two ghosts
+	   with nothing between them. */
 	.clip-wrap {
 		position: relative;
+		display: flex;
+		align-items: center;
 	}
+	.paste-now {
+		padding-right: 0.25rem;
+	}
+	.paste-box {
+		position: relative;
+		width: 1.375rem;
+		padding: 0;
+	}
+	/* Both words take one box, so the tools beside Paste never move when it
+	   says Pasted. */
+	.swap {
+		display: inline-grid;
+	}
+	/* The spare room sits before the word, so Paste stays beside its arrow. */
+	.swap > span {
+		grid-area: 1 / 1;
+		text-align: right;
+	}
+	.swap > span[aria-hidden='true'] {
+		visibility: hidden;
+	}
+	/* The machine copied something: its text is in the box. */
 	.clip-dot {
+		position: absolute;
+		top: 0.3125rem;
+		right: 0.125rem;
 		width: 5px;
 		height: 5px;
-		margin-left: 0.375rem;
 		border-radius: var(--hk-radius-pill);
 		background: var(--hk-accent);
 	}
@@ -708,8 +804,16 @@
 		.copied-pill {
 			max-width: 9rem;
 		}
+		/* The box hangs from the bar, margin to margin: hung from Paste it
+		   ran off the screen's left edge. */
+		.clip-wrap {
+			position: static;
+		}
 		.clip-pop {
-			width: calc(100vw - 2rem);
+			left: 0;
+			right: 0;
+			width: auto;
+			max-width: none;
 		}
 	}
 	@media (forced-colors: active) {

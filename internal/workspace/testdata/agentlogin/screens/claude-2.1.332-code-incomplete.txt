@@ -1,0 +1,6 @@
+Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Paste code here if prompted > bogus-code-not-real
+That doesn't look like the full code. Copy all of it, including the # in the middle.
+Paste code here if prompted >

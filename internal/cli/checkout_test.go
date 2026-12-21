@@ -252,10 +252,17 @@ func TestFirstSyncMovesTheIdleShellIntoTheCheckout(t *testing.T) {
 		f := newFolderFixture(t, "factory")
 		ctx := context.Background()
 		t.Cleanup(func() { _, _ = runSSH(context.Background(), f.target, "tmux kill-server", nil) })
-		setup := "tmux kill-session -t " + testSlug + " 2>/dev/null; cd ~ && tmux new-session -d -s " + testSlug + " -n shell -c ~ bash"
+		// The new session is made before the fixture's own is killed, then
+		// renamed. Killing a server's last session makes it exit, and a
+		// tmux that starts in that moment reaches the dying server and says
+		// "server exited unexpectedly": once in a full run of this package
+		// on a busy box, 2 of 60 under a 4% CPU quota (2026-12-21).
+		pane := "bash"
 		if busy {
-			setup = "tmux kill-session -t " + testSlug + " 2>/dev/null; cd ~ && tmux new-session -d -s " + testSlug + " -n shell -c ~ 'sleep 600'"
+			pane = "'sleep 600'"
 		}
+		setup := "cd ~ && tmux new-session -d -s setup-" + testSlug + " -n shell -c ~ " + pane +
+			" && { tmux kill-session -t '=" + testSlug + "' 2>/dev/null; tmux rename-session -t '=setup-" + testSlug + "' " + testSlug + "; }"
 		if _, err := runSSH(ctx, f.target, setup, nil); err != nil {
 			t.Fatal(err)
 		}

@@ -9,17 +9,9 @@ Start an agent, close the laptop, come back to it. Everything on the machine kee
 
 ## Start an agent with a prompt
 
-::: tabs
-=== CLI
 ```
 $ repose run -p "move dates to Temporal, fix the tests"
 ```
-=== Dashboard
-**Projects** → your project → **Agents** → **Start agent**
-
-- The machine must be running.
-- Then write the prompt in **Messages**; with several agents, pick it in **To**.
-:::
 
 `run` starts the machine if it's stopped, starts the agent in a tmux window and attaches you. A new machine gets [your checkout](/docs/sync) first.
 
@@ -50,6 +42,8 @@ $ repose attach
 From outside the checkout, name the project: `repose attach todo-app`. A stopped machine starts first.
 
 On the dashboard, a new project's **Overview** opens a three-step walkthrough covering `repose run`, `repose attach` and [Workspace](/docs/workspace), and shows a corner card to open Workspace after the CLI connects. Reopen the walkthrough from **Connect** → **Guide**.
+
+- You can also start quickly: open Workspace and [log in to an agent](/docs/workspace#agent-logins) there.
 
 ## tmux keys
 
@@ -107,7 +101,9 @@ A machine in herdr's sidebar holds an SSH session, so it never [rests](/docs/lif
 $ repose ps
 ```
 === Dashboard
-**Projects** → your project → **Agents**
+**Projects** → your project → **Agents** and **Threads**
+
+- You see the agents in a terminal under **Agents** and your Workspace threads under **Threads**.
 :::
 
 - Name a window to read its last lines: `repose ps todo-app claude-2`.

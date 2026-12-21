@@ -1443,12 +1443,17 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 	}
 }
 
+// acpNotSignedInMessage is the turn error for an ACP server that answers
+// "authentication required", "not authenticated" or "sign in". A turn of the
+// Antigravity CLI that ends on it is not_logged_in (agent_login_turn.go).
+const acpNotSignedInMessage = "Antigravity CLI is not signed in. Run `agy` in a terminal to sign in."
+
 func formatACPError(stderr string, err error) string {
 	var rpcErr *acpRPCError
 	if errors.As(err, &rpcErr) {
 		low := strings.ToLower(rpcErr.Message)
 		if strings.Contains(low, "authentication required") || strings.Contains(low, "not authenticated") || strings.Contains(low, "sign in") {
-			return "Antigravity CLI is not signed in. Run `agy` in a terminal to sign in."
+			return acpNotSignedInMessage
 		}
 	}
 	return conciseCLIError(stderr, "", err)

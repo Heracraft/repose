@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import Conversation from './Conversation.svelte';
 import type { Project, ProjectEvent, Question } from '$lib/api/types';
 
@@ -122,5 +122,99 @@ describe('Conversation question links', () => {
 
 		unmount(comp);
 		target.remove();
+	});
+});
+
+// I-2615: the field is for agents it can reach. A machine that runs only
+// Workspace threads gets their notices and no line about what it cannot do.
+describe('Conversation on a machine of Workspace threads', () => {
+	const threads: Project = {
+		...project,
+		signals: {
+			ssh_sessions: 0,
+			tmux_clients: 0,
+			agents: [{ agent: 'claude', window: '', state: 'working', agent_id: 'a9', inbox: false }]
+		}
+	};
+	const from = (id: string, kind: string, more: Partial<ProjectEvent> = {}): ProjectEvent => ({
+		id,
+		ts: `2026-11-24T10:0${id.length}:00Z`,
+		kind,
+		agent: 'claude',
+		// As the machine sends it for an agent with no terminal (I-1784).
+		window: 'claude',
+		agent_id: 'a9',
+		summary: id,
+		...more
+	});
+	function draw(p: Project, events: ProjectEvent[]) {
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(Conversation, {
+			target,
+			props: { project: p, initial: { says: [], events }, questions: [] }
+		});
+		flushSync();
+		return {
+			target,
+			done: () => {
+				unmount(comp);
+				target.remove();
+			}
+		};
+	}
+
+	it("keeps a thread's notice, drops its turn output, and draws no field and no refusal", () => {
+		const { target, done } = draw(threads, [
+			from('turn', 'completed'),
+			from('notice', 'agent_message')
+		]);
+		expect(target.querySelectorAll('ol.thread > li')).toHaveLength(1);
+		expect(target.querySelector('textarea')).toBeNull();
+		expect(target.querySelector('[data-testid="convo-off"]')).toBeNull();
+		done();
+	});
+
+	it('draws nothing while the lead shows Threads, and its heading gives way to the control', () => {
+		const events = [from('notice', 'agent_message')];
+		const hidden = document.createElement('div');
+		const off = mount(Conversation, {
+			target: hidden,
+			props: { project: threads, initial: { says: [], events }, questions: [], shown: false }
+		});
+		flushSync();
+		expect(hidden.querySelector('[data-testid="conversation"]')).toBeNull();
+		unmount(off);
+
+		const target = document.createElement('div');
+		const sides = createRawSnippet(() => ({ render: () => '<div data-testid="sides"></div>' }));
+		const on = mount(Conversation, {
+			target,
+			props: { project: threads, initial: { says: [], events }, questions: [], sides }
+		});
+		flushSync();
+		const head = target.querySelector('.hk-section-head');
+		expect(head?.querySelector('[data-testid="sides"]')).not.toBeNull();
+		expect(head?.querySelector('h2.hk-h2-app')).toBeNull();
+		expect(head?.querySelectorAll('h2')).toHaveLength(1);
+		unmount(on);
+	});
+
+	it('draws nothing when the threads said nothing to you', () => {
+		const { target, done } = draw(threads, [from('turn', 'completed')]);
+		expect(target.querySelector('[data-testid="conversation"]')).toBeNull();
+		done();
+	});
+
+	it('offers a start only after an agent in a terminal, on a stopped machine', () => {
+		const stopped: Project = { ...threads, state: 'stopped' };
+		const afterThread = draw(stopped, [from('notice', 'agent_message')]);
+		expect(afterThread.target.querySelector('[data-testid="convo-off"]')).toBeNull();
+		afterThread.done();
+		const afterTerminal = draw(stopped, [
+			from('reply', 'completed', { window: 'main', agent_id: undefined })
+		]);
+		expect(afterTerminal.target.querySelector('[data-testid="convo-off"]')).not.toBeNull();
+		afterTerminal.done();
 	});
 });

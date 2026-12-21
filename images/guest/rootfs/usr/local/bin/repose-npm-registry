@@ -1,25 +1,49 @@
 #!/usr/bin/env bash
 # Ported from nix/guest/base for the erofs guest (DECISIONS I-1466).
+#
+# Not every host has a cache, and a machine can move to one without (I-2626).
+# npm has no fallback of its own, so the lines this script added come out at
+# the first boot where the cache does not answer, and go back in when one does.
 set -o errexit
 set -o nounset
 set -o pipefail
 
 f="$HOME/.npmrc"
 m="$HOME/.repose/npm-registry"
+url=http://10.63.255.254:4873/
+note="# repose: this host's npm cache (DECISIONS I-202). Delete these two lines to use the registry directly."
+
+# Any answer from the front means it is there; 000 is no answer.
+answers() {
+  local code
+  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "${url}-/ping" || true)
+  [ -n "$code" ] && [ "$code" != 000 ]
+}
+
 if [ -e "$m" ]; then
-  exit 0
+  # Lines the user deleted stay deleted; a registry of their own stays.
+  if [ "$(cat "$m")" != added ] || ! grep -qxF "registry=$url" "$f" 2>/dev/null || answers; then
+    exit 0
+  fi
+  # Written through the file, not renamed over it: it may be a link.
+  rest=$(grep -vxF -e "$note" -e "registry=$url" "$f" || true)
+  printf '%s' "${rest:+$rest
+}" > "$f"
+  rm -f "$m"
+  echo "the host's npm cache did not answer; its lines are out of $f"
 fi
+
 mkdir -p "$HOME/.repose"
 if [ -f "$f" ] && grep -Eq '^[[:space:]]*registry[[:space:]]*=|registry\.npmjs\.org/:_' "$f"; then
   echo "$f names its own registry or a registry.npmjs.org token; leaving it alone"
   echo own > "$m"
   exit 0
 fi
-# Any answer from the front means it is there; 000 is no answer.
 for _ in 1 2 3 4 5 6; do
-  code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://10.63.255.254:4873/-/ping || true)
-  if [ "$code" != "000" ] && [ -n "$code" ]; then
-    printf '# repose: this host'"'"'s npm cache (DECISIONS I-202). Delete these two lines to use the registry directly.\nregistry=%s\n' http://10.63.255.254:4873/ >> "$f"
+  if answers; then
+    # A last line with no newline would run into the comment.
+    if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi
+    printf '%s\nregistry=%s\n' "$note" "$url" >> "$f"
     echo added > "$m"
     echo "npm registry set to the host's cache"
     exit 0

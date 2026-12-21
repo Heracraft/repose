@@ -4,7 +4,9 @@ import type { PlanLimitHolder } from '$lib/api/types';
 import { parsePlanLimitHolders, pickFreezeSwapOptions, type FreezeSwapOption } from '$lib/refusal';
 import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
+import { agentLogins } from './agentLogins.svelte';
 import { mergeRewoundPrompt } from './checkpoints';
+import { armChime, playChime, primeChime, subscribedThreadStopped } from './chime';
 import type { Project } from '$lib/api/types';
 import { projectToMachine } from './hosted';
 import { NO_MACHINE_MESSAGE } from './newMachine';
@@ -26,7 +28,12 @@ import {
 	workspaceHost
 } from './host';
 import { workspaceMode } from './mode.svelte';
-import { filterPreviewablePorts, pickPreferredPreviewPort } from './ports';
+import {
+	countRunningApps,
+	filterPreviewablePorts,
+	pickPreferredPreviewPort,
+	workspaceSelfPort
+} from './ports';
 import { applyRelayDeliveryUpdate, upsertRelayMessage } from './relayUi';
 import type { WorkspaceHistorySnapshot } from './shallowRouter';
 import { transientOverlayRegistry } from './transientOverlay.svelte';
@@ -61,6 +68,12 @@ import {
 	workspaceThreadCache
 } from './threadCache';
 import {
+	mergeIndexIntoSummaries,
+	parseThreadIndexes,
+	ThreadIndexPusher,
+	type MachineThreadIndex
+} from './threadIndexSync';
+import {
 	normalizeInspectorMode,
 	type AccessMode,
 	type AgentKind,
@@ -76,6 +89,8 @@ import {
 	type CreateTriggerRequest,
 	type EffortLevel,
 	type FileViewMode,
+	type FindJumpTarget,
+	type FindMode,
 	type GitBranchesResponse,
 	type GitFileChange,
 	type GitStageAction,
@@ -186,6 +201,8 @@ interface CachedMachineResources {
 }
 
 const MACHINE_RESOURCE_TTL_MS = 45_000;
+/** The thread index is read again this often at most when the tab comes back. */
+const THREAD_INDEX_PULL_MIN_MS = 60_000;
 
 function isMemoryLimitError(err: unknown): boolean {
 	if (err instanceof ApiError) {
@@ -311,10 +328,15 @@ export interface WorkspaceStoreAPI {
 	projectSwitcherOpen: boolean;
 	newMachineModalOpen: boolean;
 	findInThreadOpen: boolean;
+	findMode: FindMode;
+	readonly findFocusNonce: number;
+	readonly findStepRequest: { direction: 1 | -1; nonce: number };
+	readonly findJumpTarget: FindJumpTarget | null;
 	composerDraft: string;
 	// Actions
 	selectMachine(slug: string): Promise<void>;
 	openMachineAccess(slug: string): Promise<void>;
+	refreshAgents(opts?: { machine?: string; force?: boolean }): Promise<void>;
 	refreshRelay(opts?: { machine?: string }): Promise<void>;
 	selectThread(
 		machine: string,
@@ -406,7 +428,15 @@ export interface WorkspaceStoreAPI {
 	closeFileTab(id: string): void;
 	closeFileViewer(): void;
 	quoteFileLinesToComposer(displayPath: string, startLine: number, endLine?: number): void;
-	openFindInThread(): void;
+	openFindInThread(opts?: { mode?: FindMode; query?: string }): void;
+	openGlobalSearch(query?: string): void;
+	stepFindInThread(direction: 1 | -1): void;
+	jumpToThreadSearchMatch(
+		machine: string,
+		threadId: string,
+		target: Omit<FindJumpTarget, 'nonce'>
+	): Promise<void>;
+	clearFindJumpTarget(): void;
 	closeTopOverlay(): boolean;
 	injectComposerContext(snippet: string): void;
 	decideApproval(
@@ -643,6 +673,7 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		status_line: detail.status_line,
 		waiting_background: Boolean(detail.waiting_background),
 		pinned: detail.pinned,
+		subscribed: detail.subscribed,
 		settled: detail.settled,
 		trigger_origin: detail.trigger_origin,
 		diff_additions: detail.diff_additions,
@@ -650,7 +681,10 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		turn_count: detail.turn_count,
 		context_tokens: detail.context_tokens,
 		output_tokens: detail.output_tokens,
-		updated_at: detail.updated_at
+		updated_at: detail.updated_at,
+		created_at: detail.created_at,
+		unsettled_at: detail.unsettled_at,
+		rail_position: detail.rail_position
 	};
 }
 
@@ -1137,13 +1171,26 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#activeMachineSlug = $state<string>('');
 	#threads = $state<ThreadSummary[]>([]);
 	#queriedMachines = $state<string[]>([]);
+	// The account's thread index (DECISIONS I-2609): saved from live lists,
+	// read back for machines that rest.
+	#threadIndexPusher = new ThreadIndexPusher((machine, entries, opts) =>
+		api.putWorkspaceThreadIndex(machine, entries, opts)
+	);
+	#threadIndexPull: Promise<void> | null = null;
+	#threadIndexPulledAt = 0;
 	#activeThreadId = $state<string | undefined>(undefined);
+	#cancelledByOwner: { machine: string; id: string; at: number } | null = null;
 	#activeThread = $state<ThreadDetail | undefined>(undefined);
 	#activeThreadFromCache = $state<boolean>(false);
 	#wakingState = $state<WakingState | null>(null);
 	#wakeError = $state<WakeErrorState | null>(null);
 	#wakingSlugs = $state<Record<string, 'paused' | 'frozen' | 'stopped'>>({});
 	#agents = $state<AgentOption[]>([]);
+	#agentsFetchedAtByMachine: Record<string, number> = {};
+	#agentsRefreshInFlight: Record<string, Promise<void>> = {};
+	#degradedAgentsRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	#degradedAgentsRetryMachine: string | null = null;
+	#degradedAgentsRetryCountByMachine: Record<string, number> = {};
 	#slashCommands = $state<SlashCommandOption[]>([]);
 	#freshSessionArmedByKey = $state<Record<string, boolean>>({});
 	#asideByScope = $state<Record<string, AsideEntry>>({});
@@ -1176,6 +1223,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#nowMs = $state<number>(Date.now());
 	#composerFocusNonce = $state<number>(0);
 	#findFocusNonce = $state<number>(0);
+	#findMode = $state<FindMode>('thread');
+	#findStepRequest = $state<{ direction: 1 | -1; nonce: number }>({ direction: 1, nonce: 0 });
+	#findJumpTarget = $state<FindJumpTarget | null>(null);
+	#findJumpSeq = 0;
 
 	// Layout state (persisted under repose.ws.*)
 	#railOpen = $state<boolean>(true);
@@ -1213,6 +1264,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#draftTimestamps: Record<string, number> = {};
 	#draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
 	#guestFilesNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a debounce batch read only by its own flush, never rendered
 	#guestFilesNotifySlugs = new Set<string>();
 	#guestFilesNotifyAll = false;
 	#pagehideHandler: (() => void) | null = null;
@@ -1275,6 +1327,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	constructor() {
 		if (isBrowser()) {
+			armChime(() => this.#threads.some((t) => t.subscribed));
 			const isWide = window.innerWidth >= 1024;
 			this.#railOpen = isWide ? readBool('railOpen', true) : false;
 			this.#railWidthPx = readNum('railWidthPx', 264, 232, 320);
@@ -2136,6 +2189,85 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#relayData;
 	}
 
+	#hasDegradedAgents(agents: AgentOption[]): boolean {
+		return agents.some((a) => a.installed && Boolean(a.degraded));
+	}
+
+	#clearDegradedAgentsRetry(): void {
+		if (this.#degradedAgentsRetryTimer !== null) {
+			clearTimeout(this.#degradedAgentsRetryTimer);
+			this.#degradedAgentsRetryTimer = null;
+		}
+		this.#degradedAgentsRetryMachine = null;
+	}
+
+	#scheduleDegradedAgentsRetry(machine: string): void {
+		if (!isBrowser()) return;
+		const attempts = this.#degradedAgentsRetryCountByMachine[machine] ?? 0;
+		if (attempts >= 2) return;
+		if (this.#degradedAgentsRetryTimer !== null && this.#degradedAgentsRetryMachine === machine) {
+			return;
+		}
+		this.#clearDegradedAgentsRetry();
+		this.#degradedAgentsRetryMachine = machine;
+		const delayMs = attempts === 0 ? 6000 : 20_000;
+		this.#degradedAgentsRetryCountByMachine[machine] = attempts + 1;
+		this.#degradedAgentsRetryTimer = setTimeout(() => {
+			this.#degradedAgentsRetryTimer = null;
+			this.#degradedAgentsRetryMachine = null;
+			if (this.#activeMachineSlug !== machine) return;
+			void this.refreshAgents({ machine, force: true });
+		}, delayMs);
+	}
+
+	async refreshAgents(opts?: { machine?: string; force?: boolean }): Promise<void> {
+		const slug = opts?.machine || this.#activeMachineSlug;
+		if (!slug) return;
+		const m = this.#machines.find((item) => item.slug === slug);
+		if (m && (m.state !== 'running' || Boolean(m.resting))) return;
+		const existing =
+			slug === this.#activeMachineSlug
+				? this.#agents
+				: (this.#resourceCache.get(slug)?.agents ?? []);
+		const lastFetchedAt = this.#agentsFetchedAtByMachine[slug] ?? 0;
+		const isDegraded = this.#hasDegradedAgents(existing);
+		const isStale = Date.now() - lastFetchedAt >= 30_000;
+		if (!opts?.force && existing.length > 0 && !isDegraded && !isStale) {
+			return;
+		}
+		const inFlight = this.#agentsRefreshInFlight[slug];
+		if (inFlight) {
+			return inFlight;
+		}
+		const p = api
+			.getAgents(slug)
+			.then((res) => {
+				this.#agentsFetchedAtByMachine[slug] = Date.now();
+				this.#patchResourceCache(slug, { agents: res.agents });
+				if (slug === this.#activeMachineSlug) {
+					this.#agents = res.agents;
+				}
+				if (this.#hasDegradedAgents(res.agents)) {
+					this.#scheduleDegradedAgentsRetry(slug);
+				} else {
+					delete this.#degradedAgentsRetryCountByMachine[slug];
+					if (this.#degradedAgentsRetryMachine === slug) {
+						this.#clearDegradedAgentsRetry();
+					}
+				}
+			})
+			.catch(() => {
+				// Best-effort background refresh; keep existing agent catalog intact on transient failures.
+			})
+			.finally(() => {
+				if (this.#agentsRefreshInFlight[slug] === p) {
+					delete this.#agentsRefreshInFlight[slug];
+				}
+			});
+		this.#agentsRefreshInFlight[slug] = p;
+		return p;
+	}
+
 	async refreshRelay(opts?: { machine?: string }): Promise<void> {
 		const slug = opts?.machine || this.#activeMachineSlug;
 		if (!slug) return;
@@ -2602,12 +2734,80 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 	set findInThreadOpen(v: boolean) {
 		this.#findInThreadOpen = v;
-		if (v) this.#findFocusNonce += 1;
+		if (v) {
+			this.#findFocusNonce += 1;
+		} else {
+			this.#findJumpTarget = null;
+		}
 	}
 
-	openFindInThread(): void {
+	get findMode(): FindMode {
+		return this.#findMode;
+	}
+	set findMode(v: FindMode) {
+		this.#findMode = v;
+	}
+
+	get findStepRequest(): { direction: 1 | -1; nonce: number } {
+		return this.#findStepRequest;
+	}
+
+	get findJumpTarget(): FindJumpTarget | null {
+		return this.#findJumpTarget;
+	}
+
+	openFindInThread(opts?: { mode?: FindMode; query?: string }): void {
+		this.#findMode = opts?.mode ?? 'thread';
+		if (opts?.query !== undefined) {
+			this.#findJumpTarget = {
+				query: opts.query,
+				nonce: ++this.#findJumpSeq
+			};
+		}
 		this.#findInThreadOpen = true;
 		this.#findFocusNonce += 1;
+	}
+
+	openGlobalSearch(query?: string): void {
+		this.#findMode = 'all';
+		if (query !== undefined) {
+			this.#findJumpTarget = {
+				query,
+				nonce: ++this.#findJumpSeq
+			};
+		}
+		this.#findInThreadOpen = true;
+		this.#findFocusNonce += 1;
+	}
+
+	stepFindInThread(direction: 1 | -1): void {
+		if (!this.#findInThreadOpen) return;
+		this.#findStepRequest = {
+			direction,
+			nonce: this.#findStepRequest.nonce + 1
+		};
+	}
+
+	async jumpToThreadSearchMatch(
+		machine: string,
+		threadId: string,
+		target: Omit<FindJumpTarget, 'nonce'>
+	): Promise<void> {
+		this.#findMode = 'thread';
+		this.#findJumpTarget = {
+			...target,
+			nonce: ++this.#findJumpSeq
+		};
+		this.#findInThreadOpen = true;
+		this.#findFocusNonce += 1;
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		await this.selectThread(machine, threadId, { preserveSurface: true });
+	}
+
+	clearFindJumpTarget(): void {
+		this.#findJumpTarget = null;
 	}
 
 	#activeDraftKey(): string {
@@ -2869,6 +3069,83 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	// ---------- Lifecycle & Initialization ----------
 
+	/**
+	 * Queues a save of a machine's thread index. `listed` says the cache was
+	 * just replaced by the machine's own list; without it the machine must have
+	 * answered a list this session, since the cache may otherwise hold rows
+	 * from the index or from days ago.
+	 */
+	#noteLiveThreadIndex(slug: string, listed = false): void {
+		if (!this.#usesCloudMachineSemantics()) return;
+		if (!isMachineReachable(this.#machines.find((m) => m.slug === slug))) return;
+		if (!listed && !this.#queriedMachines.includes(slug)) return;
+		this.#threadIndexPusher.note(slug, workspaceThreadCache.getMachineSummaries(slug));
+	}
+
+	/**
+	 * Reads the account's thread index and lists the threads of each resting
+	 * machine this device holds nothing newer for, so a new device does not
+	 * draw a frozen machine, or a group of its threads, as empty.
+	 */
+	async #pullThreadIndex(force = false): Promise<void> {
+		if (!this.#usesCloudMachineSemantics()) return;
+		if (this.#threadIndexPull) return this.#threadIndexPull;
+		if (!force && Date.now() - this.#threadIndexPulledAt < THREAD_INDEX_PULL_MIN_MS) return;
+		const run = (async () => {
+			try {
+				const projects = await api.listWorkspaceThreadIndex();
+				this.#threadIndexPulledAt = Date.now();
+				if (projects) this.#applyThreadIndexes(parseThreadIndexes(projects));
+			} catch {
+				// The sidebar keeps what this device already holds.
+			}
+		})();
+		this.#threadIndexPull = run;
+		try {
+			await run;
+		} finally {
+			if (this.#threadIndexPull === run) this.#threadIndexPull = null;
+		}
+	}
+
+	#applyThreadIndexes(indexes: readonly MachineThreadIndex[]): void {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral changed set
+		const changed = new Set<string>();
+		for (const index of indexes) {
+			const machine = this.#machines.find((m) => m.slug === index.slug);
+			if (!machine) continue;
+			this.#threadIndexPusher.prime(index.slug, index.threads);
+			// A machine that answers lists its own threads.
+			if (machine.state !== 'running' || !machine.resting) continue;
+			const localAt = workspaceThreadCache.getMachineUpdatedAt(index.slug);
+			if (localAt !== undefined && localAt >= index.updatedAtMs) continue;
+			workspaceThreadCache.seedMachineSummaries(
+				index.slug,
+				mergeIndexIntoSummaries(
+					index.slug,
+					workspaceThreadCache.getMachineSummaries(index.slug),
+					index.threads
+				),
+				index.updatedAtMs
+			);
+			changed.add(index.slug);
+		}
+		if (changed.size === 0) return;
+		const next = this.#threads.filter((t) => !changed.has(t.machine));
+		for (const slug of changed) {
+			const seeded = workspaceThreadCache.getMachineSummaries(slug, { resting: true });
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
+			const seededIds = new Set(seeded.map((t) => t.id));
+			next.push(...seeded);
+			// A thread being started or opened on a machine mid-wake is not in any index yet.
+			for (const t of this.#threads) {
+				if (t.machine !== slug || seededIds.has(t.id)) continue;
+				if (t.id.startsWith('opt-thr-') || t.id === this.#activeThreadId) next.push(t);
+			}
+		}
+		this.#threads = sortThreads(next, this.#activeThreadId);
+	}
+
 	#mergeThreadsWithCache(
 		liveThreads: readonly ThreadSummary[],
 		queriedMachines?: readonly string[]
@@ -2900,6 +3177,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (!liveByMachine.has(slug)) {
 				workspaceThreadCache.replaceMachineSummaries(slug, []);
 			}
+			this.#noteLiveThreadIndex(slug, true);
 		}
 
 		const merged: ThreadSummary[] = [...liveThreads];
@@ -2930,6 +3208,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		queriedMachines?: readonly string[]
 	): void {
 		const merged = this.#mergeThreadsWithCache(liveThreads, queriedMachines);
+		// A subscribed thread that stopped while the event stream was down still chimes.
+		for (const prev of this.#threads) {
+			if (!prev.subscribed || prev.status !== 'working') continue;
+			this.#chimeIfStopped(
+				prev,
+				merged.threads.find((t) => t.id === prev.id && t.machine === prev.machine)
+			);
+		}
 		this.#threads = merged.threads;
 		this.#replaceQueriedMachines(merged.queried);
 	}
@@ -3286,6 +3572,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (preCached.length > 0) {
 					this.#threads = sortThreads(preCached, initial?.threadId ?? this.#activeThreadId);
 				}
+				void this.#pullThreadIndex(true);
 			}
 
 			// Determine target machine before hosted guest thread/resource fetches.
@@ -3614,9 +3901,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async flushWorkspaceState(): Promise<void> {
 		this.#flushDraftPersist();
 		workspaceThreadCache.flush();
+		// Both go out together: the state save must not wait behind the index.
+		const indexFlush = this.#threadIndexPusher.flush({ keepalive: true });
 		if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
 			await this.#flushWorkspaceStatePush({ keepalive: true });
 		}
+		await indexFlush;
 	}
 
 	dispose(): void {
@@ -3626,6 +3916,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			void this.#flushWorkspaceStatePush({ keepalive: true });
 		}
 		workspaceThreadCache.flush();
+		this.#threadIndexPusher.dispose();
 		this.#openFileTabs = [];
 		this.#activeFileTabId = null;
 		this.#mobileFileOpen = false;
@@ -3680,6 +3971,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			clearTimeout(this.#gitRefreshTimer);
 			this.#gitRefreshTimer = null;
 		}
+		this.#clearDegradedAgentsRetry();
 		if (this.#guestFilesNotifyTimer !== null) {
 			clearTimeout(this.#guestFilesNotifyTimer);
 			this.#guestFilesNotifyTimer = null;
@@ -4043,7 +4335,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async #reconcileAll(forceResources = false): Promise<void> {
 		await this.refreshFleet({ passive: true });
 		await Promise.all([
-			this.refreshThreads(),
+			this.refreshThreads().then(() => this.#pullThreadIndex()),
 			this.#activeMachineSlug
 				? this.#loadMachineResources(this.#activeMachineSlug, this.#activeWorktreeOverride, {
 						force: forceResources
@@ -4283,6 +4575,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							this.#notifyGuestFilesChanged(summary.machine || this.#activeMachineSlug);
 						}
 					}
+					this.#chimeIfStopped(
+						prevSummary,
+						this.#threads.find((t) => t.id === payload.id && t.machine === prevSummary?.machine)
+					);
 				} else {
 					void this.refreshThreads();
 					if (!event.thread_id || event.thread_id === this.#activeThreadId) {
@@ -4302,6 +4598,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					);
 					if (delMachine) {
 						workspaceThreadCache.removeThread(delMachine, delId);
+						this.#noteLiveThreadIndex(delMachine);
 					}
 					if (this.#activeThreadId === delId && (!delMachine || this.#activeMachineSlug === delMachine)) {
 						this.#activeThreadId = undefined;
@@ -4432,6 +4729,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						void this.refreshRelay();
 					}
 				}
+				break;
+			}
+
+			case 'agent_login.updated': {
+				const hostedStreamMatch =
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
+				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
+				agentLogins.noteEvent(event, this.#activeMachineSlug);
 				break;
 			}
 
@@ -4853,8 +5158,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#syncFleetPollTimer();
 	}
 
+	/** Plays the chime when a subscribed thread stops working, unless the owner stopped it. */
+	#chimeIfStopped(prev: ThreadSummary | undefined, next: ThreadSummary | undefined): void {
+		if (!next || !subscribedThreadStopped(prev, next)) return;
+		const cancelled = this.#cancelledByOwner;
+		if (
+			cancelled &&
+			cancelled.id === next.id &&
+			cancelled.machine === next.machine &&
+			Date.now() - cancelled.at < 10_000
+		) {
+			return;
+		}
+		playChime();
+	}
+
 	#upsertThreadSummary(summary: ThreadSummary): void {
 		workspaceThreadCache.upsertSummary(summary);
+		this.#noteLiveThreadIndex(summary.machine);
 		const idx = this.#threads.findIndex(
 			(t) => t.id === summary.id && t.machine === summary.machine
 		);
@@ -4882,8 +5203,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	#pickDefaultPort(ports: ListeningPort[]): ListeningPort | undefined {
-		const selfPort = isBrowser() && window.location.port ? Number(window.location.port) : 0;
-		return pickPreferredPreviewPort(ports, selfPort);
+		return pickPreferredPreviewPort(ports, workspaceSelfPort());
 	}
 
 	#applyPorts(ports: ListeningPort[]): void {
@@ -4893,7 +5213,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#patchResourceCache(this.#activeMachineSlug, { ports: safePorts });
 		}
 		const selfPort = isBrowser() && window.location.port ? Number(window.location.port) : 0;
-		const previewableCount = filterPreviewablePorts(safePorts, selfPort).length;
+		const previewableCount = countRunningApps(safePorts, selfPort);
 		if (this.#usesCloudMachineSemantics() && this.#activeMachineSlug) {
 			const idx = this.#machines.findIndex((m) => m.slug === this.#activeMachineSlug);
 			if (idx >= 0 && this.#machines[idx].active_ports !== previewableCount) {
@@ -5015,6 +5335,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return;
 		}
 
+		// Login state moves without this tab (a login over SSH, a revoked token), so it
+		// is asked for outside the resource cache's window; the list has its own.
+		void agentLogins.refresh(machine, { force: opts?.force });
+
 		// Hydrate synchronously from per-machine SWR cache so switching machines feels instant.
 		if (cached) {
 			if (cached.agents) this.#agents = cached.agents;
@@ -5069,8 +5393,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const agentsP = api
 			.getAgents(machine)
 			.then((res) => {
+				this.#agentsFetchedAtByMachine[machine] = Date.now();
 				this.#patchResourceCache(machine, { agents: res.agents });
-				if (isCurrent()) this.#agents = res.agents;
+				if (isCurrent()) {
+					this.#agents = res.agents;
+					if (this.#hasDegradedAgents(res.agents)) {
+						this.#scheduleDegradedAgentsRetry(machine);
+					} else if (this.#degradedAgentsRetryMachine === machine) {
+						this.#clearDegradedAgentsRetry();
+					}
+				}
 				return res;
 			})
 			.catch(captureUnavailable(undefined));
@@ -5244,7 +5576,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async #wakeAndOpenThread(
 		machine: string,
 		threadId: string,
-		navSeq: number
+		navSeq: number,
+		opts?: { preserveSurface?: boolean }
 	): Promise<void> {
 		const machineObj = this.#machines.find((m) => m.slug === machine);
 		const tier = restingTierOf(machineObj) ?? 'paused';
@@ -5257,12 +5590,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#selectedCheckpointOrdinal = null;
 		this.#clearSettledAttachmentsForThread(machine, threadId);
 		this.#draftNewThread = false;
-		this.#findInThreadOpen = false;
-		this.#inspectorFullWidth = false;
+		if (!opts?.preserveSurface) {
+			this.#findInThreadOpen = false;
+			this.#inspectorFullWidth = false;
+		}
 		this.#error = null;
 		this.#wakeError = null;
 		this.#loadingThread = false;
-		if (isMobileViewport()) {
+		if (isMobileViewport() && !opts?.preserveSurface) {
 			this.#mobileTab = 'chat';
 		}
 
@@ -5271,6 +5606,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else {
 			this.#activeThread = undefined;
 			this.#activeThreadFromCache = false;
+			void workspaceThreadCache.getDetailAsync(machine, threadId).then((fromIdb) => {
+				if (
+					fromIdb &&
+					this.#navSeq === navSeq &&
+					this.#activeMachineSlug === machine &&
+					this.#activeThreadId === threadId &&
+					!this.#activeThread
+				) {
+					this.#setActiveThreadDetail(fromIdb.detail, true);
+				}
+			});
 		}
 
 		const prevStartedAt =
@@ -5315,6 +5661,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					workspaceThreadCache.replaceMachineSummaries(machine, res.threads);
 					this.#threads = sortThreads([...others, ...res.threads], this.#activeThreadId);
 					this.#markMachineQueried(machine);
+					this.#noteLiveThreadIndex(machine, true);
 					return res.threads;
 				})
 				.catch(() => {
@@ -5547,7 +5894,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			targetMachineObj.state === 'running' &&
 			Boolean(targetMachineObj.resting)
 		) {
-			await this.#wakeAndOpenThread(machine, threadId, navSeq);
+			await this.#wakeAndOpenThread(machine, threadId, navSeq, {
+				preserveSurface: opts?.preserveSurface
+			});
 			return;
 		}
 
@@ -5753,9 +6102,23 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return machine;
 	}
 
-	async adoptHostedProject(project: Project): Promise<Machine> {
-		workspaceMode.registerProject(project);
-		const machine = projectToMachine(project);
+	/**
+	 * Takes a machine the New machine dialog made through the control plane
+	 * into the rail and selects it. A host with its own fleet (Repose Desktop)
+	 * is asked for the machine first, so the row carries that host's fields.
+	 */
+	async adoptCreatedProject(project: Project): Promise<Machine> {
+		let machine = projectToMachine(project);
+		if (workspaceMode.isHosted) {
+			workspaceMode.registerProject(project);
+		} else {
+			try {
+				const fleet = await api.getFleet();
+				machine = fleet.machines.find((m) => m.slug === project.slug) ?? machine;
+			} catch {
+				// The fleet poll brings the host's own row; the project's fields stand until then.
+			}
+		}
 		this.#upsertMachine(machine);
 		this.#syncFleetPollTimer();
 		this.#newMachineModalOpen = false;
@@ -5933,8 +6296,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#activeThreadId === tempThreadId) {
 				this.#activeMachineSlug = machine;
 				this.#activeThreadId = thread.id;
+				// A turn that fails at once (an agent that is logged out) can end
+				// before this response lands. Its final event then named a thread
+				// this tab did not know, and left only a summary behind.
+				const endedEarly = this.#turnEndedBeforeResponse(thread);
 				this.#setActiveThreadDetail(thread, false);
 				this.#replayEarlyThreadDeltas(machine, thread.id);
+				if (endedEarly) void this.refreshActiveThread();
 			} else {
 				workspaceThreadCache.setDetail(thread);
 			}
@@ -6096,7 +6464,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				fresh_session: freshSession || undefined
 			});
 			revokeAttachmentObjectUrls(prevAttachments);
+			const endedEarly =
+				mode === 'send' &&
+				this.#activeThread?.id === threadId &&
+				this.#activeThread.status !== 'working';
 			this.#applyMutationResult(res, { optimisticTurnId, optimisticQueueId });
+			// The turn's final event beat this response, which then put the thread
+			// back to "working": ask the machine once for where it stands.
+			if (endedEarly && this.#activeThread?.id === threadId && this.#activeThread.status === 'working') {
+				void this.refreshActiveThread();
+			}
 			if (freshSession) {
 				const next = { ...this.#freshSessionArmedByKey };
 				delete next[targetDraftKey];
@@ -6158,6 +6535,22 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		});
 	}
 
+	/**
+	 * Whether a turn's final event arrived before the response that started
+	 * it: the response says "working" while this tab already holds a newer,
+	 * settled state for that thread. Applying the response then leaves the
+	 * thread "working" for good, so the caller asks the machine once more. A
+	 * turn that fails at once does this (an agent that is logged out).
+	 */
+	#turnEndedBeforeResponse(response: ThreadDetail): boolean {
+		if (response.status !== 'working') return false;
+		const held =
+			this.#activeThread?.id === response.id && this.#activeThread.machine === response.machine
+				? this.#activeThread
+				: this.#threads.find((t) => t.id === response.id && t.machine === response.machine);
+		return !!held && held.status !== 'working' && held.updated_at >= response.updated_at;
+	}
+
 	async rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void> {
 		if (!this.#activeThread || this.sendingMessage) return;
 		const trimmed = text.trim();
@@ -6203,8 +6596,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				text: trimmed,
 				attachments: cleanAtts
 			});
+			const endedEarly = this.#turnEndedBeforeResponse(thread);
 			this.#setActiveThreadDetail(thread, false);
 			this.#upsertThreadSummary(extractSummary(thread));
+			if (endedEarly) void this.refreshActiveThread();
 		} catch (err) {
 			if (this.#activeThread?.id === id) {
 				this.#activeThread = prevThread;
@@ -6394,6 +6789,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			turns: nextTurns
 		};
 		this.#activeThread = optimistic;
+		this.#cancelledByOwner = { machine, id, at: Date.now() };
 		this.#upsertThreadSummary(extractSummary(optimistic));
 		try {
 			const res = await api.cancelTurn(machine, id);
@@ -6423,6 +6819,33 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		if (patch.worktree !== undefined && targetMachine === this.#activeMachineSlug) {
 			this.#syncThreadWorktree(patch.worktree, { forceRefresh: true });
+		}
+	}
+
+	/** Subscribes the owner to a thread, or ends the subscription (DECISIONS I-2617). */
+	async toggleThreadSubscribed(thread: ThreadSummary): Promise<void> {
+		// This runs inside the click, which is when a browser lets the page unlock sound.
+		if (!thread.subscribed) primeChime();
+		try {
+			await this.updateThreadSettings(
+				{ subscribed: !thread.subscribed },
+				thread.machine,
+				thread.id
+			);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not update the subscription');
+		}
+	}
+
+	/** Saves where the owner dropped a thread in the rail (DECISIONS I-2621). */
+	async setThreadRailPosition(thread: ThreadSummary, position: number): Promise<void> {
+		const previous = thread.rail_position;
+		this.#upsertThreadSummary({ ...thread, rail_position: position });
+		try {
+			await this.updateThreadSettings({ rail_position: position }, thread.machine, thread.id);
+		} catch (err) {
+			this.#upsertThreadSummary({ ...thread, rail_position: previous });
+			toast.error(err instanceof Error ? err.message : 'Could not move the thread');
 		}
 	}
 
@@ -7361,6 +7784,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							this.#activeThreadId
 						);
 						this.#markMachineQueried(machine);
+						this.#noteLiveThreadIndex(machine, true);
 						return mergedMachineThreads;
 					})
 					.then((machineThreads) => {

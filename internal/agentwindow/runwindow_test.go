@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -155,10 +156,19 @@ func TestAHeadlessRunKeepsTheOutputsTail(t *testing.T) {
 // a machine with a user manager (a repose guest, the dev box); skipped
 // elsewhere.
 func TestARunWindowStartsTheAgentInItsScope(t *testing.T) {
+	// Where the command itself looks when the variable is unset, so a
+	// caller's environment without it (a clean `env -i`, a service) does
+	// not skip this on a machine that has the manager.
 	rt := os.Getenv("XDG_RUNTIME_DIR")
-	if _, err := os.Stat(filepath.Join(rt, "systemd/private")); rt == "" || err != nil {
+	if rt == "" {
+		rt = "/run/user/" + strconv.Itoa(os.Getuid())
+	}
+	if _, err := os.Stat(filepath.Join(rt, "systemd/private")); err != nil {
 		t.Skip("no systemd user manager")
 	}
+	// For this test's own systemctl --user; the window below still gets
+	// none.
+	t.Setenv("XDG_RUNTIME_DIR", rt)
 	if _, err := exec.LookPath("systemd-run"); err != nil {
 		t.Skip("no systemd-run")
 	}
@@ -213,6 +223,13 @@ func TestARunWindowStartsTheAgentInItsScope(t *testing.T) {
 // slug (`todo` against `tod`) is never the one the window lands in.
 func TestARunWindowOpensAMissingSessionByItsExactName(t *testing.T) {
 	run, _ := privateTmux(t)
+	// The stand-in claude exits at once and its window goes with it,
+	// sometimes before the question below is asked: it held only where
+	// tmux took a moment to put the pane in a systemd scope, and failed
+	// with XDG_RUNTIME_DIR unset (2026-12-21). Keep the window.
+	if o, err := run("tmux set-option -g remain-on-exit on"); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
 	cmd, ok := agentwindow.NewRunWindowCommand("tod", "t-claude", agentwindow.Quote(t.TempDir()),
 		agentwindow.RunWindow{Binary: "claude", Prompt: "hi", PromptFile: writePrompt(t, "hi")})
 	if !ok {

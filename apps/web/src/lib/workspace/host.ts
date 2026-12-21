@@ -1,4 +1,10 @@
-import type { GetWorkspaceStateResult, PutWorkspaceStateResult } from '$lib/api/types';
+import { setApiRelay, type ApiRelay } from '$lib/api/relay';
+import type {
+	GetWorkspaceStateResult,
+	ProjectWorkspaceThreads,
+	PutWorkspaceStateResult,
+	WorkspaceThreadIndexEntry
+} from '$lib/api/types';
 import type { EventStreamHandle, EventStreamHandlers } from './api';
 import type {
 	AgentKind,
@@ -58,7 +64,6 @@ export interface WorkspacePopoutTarget {
 }
 
 export type WorkspacePaletteGroup =
-	| 'Needs you'
 	| 'Files'
 	| 'Machines'
 	| 'Threads'
@@ -282,6 +287,15 @@ export interface WorkspaceHostApiAdapter {
 		state: TState,
 		opts?: { keepalive?: boolean; passive?: boolean }
 	): Promise<PutWorkspaceStateResult<TState> | null>;
+	/**
+	 * The saved thread index of each machine (DECISIONS I-2609), or null where
+	 * this host has no account to sync with.
+	 */
+	listWorkspaceThreadIndex?(): Promise<ProjectWorkspaceThreads[] | null>;
+	putWorkspaceThreadIndex?(
+		machine: string,
+		threads: WorkspaceThreadIndexEntry[]
+	): Promise<ProjectWorkspaceThreads | null>;
 	ptyWsUrl?(machine: string, windowId: string, cols: number, rows: number): string;
 	preparePtyWsUrl?(
 		machine: string,
@@ -293,12 +307,25 @@ export interface WorkspaceHostApiAdapter {
 	connectEvents?(handlers: EventStreamHandlers, opts?: { machine?: string }): EventStreamHandle;
 }
 
+/**
+ * The account's control plane, for a host that holds the login itself
+ * (DECISIONS I-2624). With it the New machine dialog is the dashboard's form
+ * in that host too: same fields, same refusals.
+ */
+export interface WorkspaceHostControlPlane {
+	/** Whether the host has a repose account to ask (Desktop on the cloud, signed in). */
+	available(): boolean;
+	/** Sends one request of the dashboard client (`$lib/api/client`) and resolves the api's answer. */
+	request: ApiRelay;
+}
+
 export interface WorkspaceHostTransport {
 	initialMode?: () => 'local' | 'hosted' | null;
 	workspaceStateSyncEnabled?: () => boolean;
 	usesCloudMachineReachability?: () => boolean;
 	auth?: WorkspaceHostAuthAdapter;
 	api?: WorkspaceHostApiAdapter;
+	controlPlane?: WorkspaceHostControlPlane;
 }
 
 export interface WorkspaceHostLifecycleContext {
@@ -559,11 +586,13 @@ export function getWorkspaceHost(): WorkspaceHost {
 
 export function registerWorkspaceHost(host: WorkspaceHost): void {
 	activeHost = host;
+	setApiRelay(host.transport?.controlPlane?.request ?? null);
 	notifyHostSubscribers();
 }
 
 export function resetWorkspaceHost(): void {
 	activeHost = webHost;
+	setApiRelay(null);
 	notifyHostSubscribers();
 }
 

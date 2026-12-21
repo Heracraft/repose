@@ -54,7 +54,16 @@ class FakeRFB extends EventTarget {
 	disconnect() {
 		this.disconnected = true;
 	}
-	focus() {}
+	/** How often the view handed the keyboard to the machine's screen. */
+	focused = 0;
+	focus() {
+		this.focused += 1;
+	}
+	/** The key events sent to the machine: "code:down" or "code:up". */
+	readonly keys: string[] = [];
+	sendKey(_keysym: number, code: string, down: boolean) {
+		this.keys.push(`${code}:${down ? 'down' : 'up'}`);
+	}
 	clipboardPasteFrom(text: string) {
 		this.pasted.push(text);
 	}
@@ -254,6 +263,21 @@ describe('BrowserView', () => {
 
 		const field = () => target.querySelector<HTMLTextAreaElement>('[data-testid="view-paste"]');
 		const out = () => target.querySelector('[data-testid="view-copied"]')?.textContent ?? '';
+		/** Paste: one click sends the watcher's clipboard (I-2618). */
+		const pasteNow = () =>
+			target.querySelector<HTMLButtonElement>('[data-testid="view-paste-now"]');
+		/** The control joined to it, which opens the box. */
+		const box = () => target.querySelector<HTMLButtonElement>('[data-testid="view-paste-box"]');
+		/** Gives the page a clipboard whose read answers as `read` does. */
+		function clipboard(read: (() => Promise<string>) | undefined) {
+			const readText = read ? vi.fn(read) : undefined;
+			Object.defineProperty(navigator, 'clipboard', {
+				configurable: true,
+				value: readText ? { readText } : undefined
+			});
+			return readText;
+		}
+		const CTRL_V = ['ControlLeft:down', 'KeyV:down', 'KeyV:up', 'ControlLeft:up'];
 		const button = (name: string) =>
 			[...target.querySelectorAll<HTMLButtonElement>('button')].find(
 				(b) => b.textContent?.trim() === name
@@ -261,19 +285,21 @@ describe('BrowserView', () => {
 
 		it('is drawn only once frames are coming', async () => {
 			await open();
-			expect(button('Paste')).toBeUndefined();
+			expect(pasteNow()).toBe(null);
+			expect(box()).toBe(null);
 			expect(field()).toBe(null);
 			views[0].dispatchEvent(new Event('connect'));
 			flushSync();
-			expect(button('Paste')).toBeDefined();
-			button('Paste')!.click();
+			expect(pasteNow()).not.toBe(null);
+			box()!.click();
 			flushSync();
 			expect(field()).not.toBe(null);
+			expect(box()!.getAttribute('aria-expanded')).toBe('true');
 		});
 
 		it('hands the machine the field text on Send, and nothing before', async () => {
 			await watching();
-			button('Paste')!.click();
+			box()!.click();
 			flushSync();
 			const ta = field()!;
 			ta.value = 'https://example.test/login';
@@ -288,7 +314,7 @@ describe('BrowserView', () => {
 
 		it('an empty field sends nothing', async () => {
 			await watching();
-			button('Paste')!.click();
+			box()!.click();
 			flushSync();
 			expect(button('Send')!.getAttribute('aria-disabled')).toBe('true');
 			button('Send')!.click();
@@ -312,6 +338,73 @@ describe('BrowserView', () => {
 			expect(writeText).not.toHaveBeenCalled();
 		});
 
+		// I-2618: Paste is one click. The read happens inside it; a browser
+		// that refuses the read, or has no text, opens the box instead.
+		it('pastes the clipboard once on a click, where the machine cursor is, and hands it the keys', async () => {
+			const readText = clipboard(async () => 'from the laptop');
+			await watching();
+			expect(readText).not.toHaveBeenCalled();
+			pasteNow()!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			flushSync();
+			expect(readText).toHaveBeenCalledTimes(1);
+			expect(views[0].pasted).toEqual(['from the laptop']);
+			expect(views[0].keys).toEqual(CTRL_V);
+			expect(views[0].focused).toBe(1);
+			expect(field()).toBe(null);
+		});
+
+		it('opens the box, with nothing sent, when the read is refused, empty or missing', async () => {
+			for (const read of [
+				async () => Promise.reject(new DOMException('denied', 'NotAllowedError')),
+				async () => '',
+				undefined
+			]) {
+				clipboard(read);
+				await watching();
+				pasteNow()!.click();
+				await vi.advanceTimersByTimeAsync(0);
+				flushSync();
+				expect(field()).not.toBe(null);
+				expect(box()!.getAttribute('aria-expanded')).toBe('true');
+				expect(views[0].pasted).toEqual([]);
+				expect(views[0].keys).toEqual([]);
+				unmount(view!);
+				view = undefined;
+				target.remove();
+				views.length = 0;
+			}
+		});
+
+		it('drops a second click while a read is out, and a read that answers after the view left', async () => {
+			let answer: (text: string) => void = () => {};
+			const readText = clipboard(() => new Promise<string>((r) => (answer = r)));
+			await watching();
+			pasteNow()!.click();
+			pasteNow()!.click();
+			expect(readText).toHaveBeenCalledTimes(1);
+			const left = views[0];
+			unmount(view!);
+			view = undefined;
+			answer('too late');
+			await vi.advanceTimersByTimeAsync(0);
+			expect(left.pasted).toEqual([]);
+			expect(left.keys).toEqual([]);
+		});
+
+		it('closes an open box when the click pastes', async () => {
+			clipboard(async () => 'text');
+			await watching();
+			box()!.click();
+			flushSync();
+			expect(field()).not.toBe(null);
+			pasteNow()!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			flushSync();
+			expect(field()).toBe(null);
+			expect(views[0].pasted).toEqual(['text']);
+		});
+
 		it('listens for the three events it handles, and no focus or visibility', async () => {
 			await watching();
 			expect(views[0].listening).toEqual(['connect', 'clipboard', 'disconnect']);
@@ -322,13 +415,17 @@ describe('BrowserView', () => {
 				.replace(/^\s*\/\/.*$/gm, '');
 			expect(code).not.toContain('visibilitychange');
 			expect(code).not.toContain("addEventListener('focus'");
-			// The page never reaches the watcher's clipboard itself: the one
-			// Copy on screen is the site's CopyButton, on a click.
-			expect(code).not.toContain('navigator.clipboard');
+			// The page reaches the watcher's clipboard in one place, the read
+			// inside Paste's click (I-2618), and never writes it: the one Copy
+			// on screen is the site's CopyButton, on a click.
+			expect(code.match(/navigator\.clipboard/g)).toHaveLength(1);
+			expect(code).toContain('navigator.clipboard?.readText');
+			expect(code).not.toContain('writeText');
 			expect(code).toContain('CopyButton');
-			// One paste call, reached from the button and from the
-			// watcher's own paste on the view (ENG-241), both gestures.
+			// One paste call, reached from Paste, from Send and from the
+			// watcher's own paste on the view (ENG-241), all gestures.
 			expect(code.match(/clipboardPasteFrom/g)).toHaveLength(1);
+			expect(code).toContain('onclick={() => void pasteClipboard()}');
 			expect(code).toContain('onclick={send}');
 			expect(code).toContain('onpaste={onPaste}');
 		});

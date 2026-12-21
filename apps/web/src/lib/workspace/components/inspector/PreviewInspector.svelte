@@ -6,7 +6,11 @@
 	import {
 		NON_HTTP_PREVIEW_PORTS,
 		filterPreviewablePorts,
+		pickPreferredPreviewPort,
+		portLabel,
+		portName,
 		shouldAutoReloadPreview,
+		workspaceSelfPort,
 		type PortSnapshot
 	} from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -41,10 +45,10 @@
 	const ports = $derived(workspaceStore.ports);
 	const target = $derived(workspaceStore.previewTarget);
 
-	const selfPort =
-		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
+	const selfPort = workspaceSelfPort();
 
 	const orderedPorts = $derived(filterPreviewablePorts(ports, selfPort));
+	const preferredPort = $derived(pickPreferredPreviewPort(ports, selfPort));
 
 	let userPickedPort = $state<boolean>(false);
 	let forceLoadPort = $state<number | null>(null);
@@ -85,9 +89,7 @@
 				return target.port;
 			}
 		}
-		const preferred =
-			orderedPorts.find((p) => p.http_ok) ?? orderedPorts[0];
-		return preferred?.port ?? null;
+		return preferredPort?.port ?? null;
 	});
 
 	const activePortPath = $derived<string | undefined>(
@@ -112,6 +114,50 @@
 		forceLoadPort = num;
 		workspaceStore.openPortPreview(num, { userPicked: true });
 	}
+
+	// A machine can hold tens of listeners. The list opens on the apps a person
+	// can see, which are the ones that answer HTTP. The rest sit behind one row,
+	// and typing searches all of them.
+	let showQuietPorts = $state<boolean>(false);
+	const portQuery = $derived(customPortDraft.trim().replace(/^:/, '').toLowerCase());
+	const quietPorts = $derived(
+		orderedPorts.filter((p) => !p.http_ok && p.port !== activePortNum)
+	);
+	const listedPorts = $derived.by(() => {
+		if (portQuery) {
+			return orderedPorts.filter(
+				(p) =>
+					String(p.port).includes(portQuery) || portName(p).toLowerCase().includes(portQuery)
+			);
+		}
+		return showQuietPorts ? orderedPorts : orderedPorts.filter((p) => !quietPorts.includes(p));
+	});
+	// A typed number that no listed app holds becomes its own "Open :3000" row.
+	const typedPort = $derived.by<number | null>(() => {
+		if (!/^\d+$/.test(portQuery)) return null;
+		const num = Number(portQuery);
+		if (!Number.isInteger(num) || num < 1 || num > 65535) return null;
+		return orderedPorts.some((p) => p.port === num) ? null : num;
+	});
+
+	function submitPortQuery(): void {
+		if (typedPort !== null || !portQuery) {
+			submitCustomPort();
+			return;
+		}
+		const first = listedPorts[0];
+		if (first) {
+			customPortDraft = '';
+			selectDetectedPort(first.port);
+		} else {
+			customPortError = 'No app matches';
+		}
+	}
+
+	$effect(() => {
+		if (portMenuOpen) return;
+		showQuietPorts = false;
+	});
 
 	function selectDetectedPort(port: number): void {
 		portMenuOpen = false;
@@ -159,19 +205,12 @@
 		return { width: targetW, height: targetH, scale };
 	});
 
-	function portDisplayName(p?: ListeningPort): string {
-		if (!p) return '';
-		const raw = (p.title || p.framework || p.process || '').trim();
-		if (!raw || new RegExp(`^port\\s+${p.port}$`, 'i').test(raw)) return '';
-		return raw;
-	}
+	const activePortName = $derived(portName(activePortObj));
 
-	function formatPortLabel(p: ListeningPort): string {
-		const name = portDisplayName(p);
-		return name ? `:${p.port} · ${name}` : `:${p.port}`;
+	function askAgentToStartApp(): void {
+		workspaceStore.injectComposerContext('Start the dev server for this project.');
+		if (isMobile) workspaceStore.mobileTab = 'chat';
 	}
-
-	const activePortName = $derived(portDisplayName(activePortObj));
 	const isNonHttpPort = $derived(
 		Boolean(
 			activePortObj &&
@@ -198,7 +237,7 @@
 		if (capturing) return;
 		const portNum = activePortNum;
 		const label = activePortObj
-			? formatPortLabel(activePortObj)
+			? portLabel(activePortObj)
 			: portNum
 				? `:${portNum}`
 				: 'the running app';
@@ -256,10 +295,8 @@
 			target.kind === 'port' &&
 			((selfPort && target.port === selfPort) || NON_HTTP_PREVIEW_PORTS.has(target.port))
 		) {
-			const fallback =
-				orderedPorts.find((p) => p.http_ok) ?? orderedPorts[0];
-			if (fallback) {
-				workspaceStore.openPortPreview(fallback.port);
+			if (preferredPort) {
+				workspaceStore.openPortPreview(preferredPort.port);
 			}
 		}
 	});
@@ -452,7 +489,7 @@
 				aria-haspopup="dialog"
 				aria-label={activePortNum !== null ? `Preview port ${activePortNum}, switch or open port` : 'Open port'}
 				title={activePortObj
-					? `${formatPortLabel(activePortObj)}${activePortPath ?? ''}`
+					? `${portLabel(activePortObj)}${activePortPath ?? ''}`
 					: activePortNum !== null
 						? `:${activePortNum}${activePortPath ?? ''}`
 						: 'Open port'}
@@ -502,10 +539,47 @@
 						}
 					}}
 				>
-					{#if orderedPorts.length > 0}
-						<div class="ws-port-list" role="listbox" aria-label="Detected web ports">
-							{#each orderedPorts as p (p.port)}
-								{@const name = portDisplayName(p)}
+					<form
+						class="ws-port-form"
+						onsubmit={(e) => {
+							e.preventDefault();
+							submitPortQuery();
+						}}
+					>
+						<input
+							id="ws-preview-custom-port"
+							type="text"
+							class="ws-port-input"
+							placeholder="Find an app or type a port"
+							aria-label="Find an app or type a port"
+							autocomplete="off"
+							use:autofocusInput
+							bind:value={customPortDraft}
+							oninput={() => (customPortError = '')}
+						/>
+						{#if customPortError}
+							<p class="ws-port-err">{customPortError}</p>
+						{/if}
+					</form>
+
+					{#if listedPorts.length > 0 || typedPort !== null || quietPorts.length > 0}
+						<div class="ws-port-list ws-scroll" role="listbox" aria-label="Running apps">
+							{#if typedPort !== null}
+								<button
+									type="button"
+									role="option"
+									aria-selected="false"
+									class="ws-port-opt ws-interactive"
+									onclick={submitCustomPort}
+								>
+									<span class="ws-port-opt-left">
+										<span class="ws-port-opt-name">Open</span>
+										<span class="ws-mono ws-tabular">:{typedPort}</span>
+									</span>
+								</button>
+							{/if}
+							{#each listedPorts as p (p.port)}
+								{@const name = portName(p)}
 								{@const selected = p.port === activePortNum}
 								<button
 									type="button"
@@ -513,6 +587,7 @@
 									aria-selected={selected}
 									class="ws-port-opt ws-interactive"
 									class:is-selected={selected}
+									class:is-quiet={!p.http_ok}
 									onclick={() => selectDetectedPort(p.port)}
 								>
 									<span class="ws-port-opt-left">
@@ -528,43 +603,20 @@
 									{/if}
 								</button>
 							{/each}
+							{#if !portQuery && quietPorts.length > 0}
+								<button
+									type="button"
+									class="ws-port-more ws-interactive"
+									aria-expanded={showQuietPorts}
+									onclick={() => (showQuietPorts = !showQuietPorts)}
+								>
+									{showQuietPorts
+										? 'Hide ports that do not answer'
+										: `${quietPorts.length} more do not answer`}
+								</button>
+							{/if}
 						</div>
 					{/if}
-
-					<form
-						class="ws-port-form"
-						class:ws-port-form--sep={orderedPorts.length > 0}
-						onsubmit={(e) => {
-							e.preventDefault();
-							submitCustomPort();
-						}}
-					>
-						<label class="ws-port-form-label" for="ws-preview-custom-port">
-							Open port
-						</label>
-						<div class="ws-port-form-row">
-							<input
-								id="ws-preview-custom-port"
-								type="text"
-								inputmode="numeric"
-								class="ws-port-input ws-mono ws-tabular"
-								placeholder="e.g. 3000"
-								use:autofocusInput
-								bind:value={customPortDraft}
-								oninput={() => (customPortError = '')}
-							/>
-							<button
-								type="submit"
-								class="ws-primary-btn ws-port-go ws-interactive"
-								disabled={!customPortDraft.trim()}
-							>
-								Open
-							</button>
-						</div>
-						{#if customPortError}
-							<p class="ws-port-err">{customPortError}</p>
-						{/if}
-					</form>
 				</div>
 			{/if}
 		</div>
@@ -794,7 +846,11 @@
 				<Icons name="globe" size={16} />
 			</div>
 			<p class="ws-preview-empty-title">No running apps</p>
-			<p class="ws-preview-empty-sub">Start a dev server or open a port.</p>
+			<div class="ws-preview-empty-actions">
+				<button type="button" class="ws-primary-btn ws-interactive" onclick={askAgentToStartApp}>
+					Ask agent to start it
+				</button>
+			</div>
 			<form
 				class="ws-empty-port-form"
 				onsubmit={(e) => {
@@ -813,10 +869,10 @@
 				/>
 				<button
 					type="submit"
-					class="ws-primary-btn ws-interactive"
+					class="ws-tonal-btn ws-interactive"
 					disabled={!customPortDraft.trim()}
 				>
-					Open
+					Open port
 				</button>
 			</form>
 			{#if customPortError}
@@ -837,23 +893,12 @@
 			bind:this={stageEl}
 		>
 			{#if isNonHttpPort && activePortObj}
-				<div class="ws-preview-empty">
-					<div class="ws-preview-empty-icon" aria-hidden="true">
-						<Icons name="globe" size={16} />
-					</div>
+				<div class="ws-preview-empty" role="status">
+					<span class="ws-arc-spinner" aria-hidden="true"></span>
 					<p class="ws-preview-empty-title">
-						Port <span class="ws-mono ws-tabular">:{activePortObj.port}</span> is not responding
+						Waiting for <span class="ws-mono ws-tabular">:{activePortObj.port}</span> to answer
 					</p>
-					<p class="ws-preview-empty-sub">Nothing answered HTTP on this port.</p>
 					<div class="ws-preview-empty-actions">
-						<button
-							type="button"
-							class="ws-primary-btn ws-interactive"
-							disabled={refreshingPorts}
-							onclick={() => void retryPreview()}
-						>
-							{refreshingPorts ? 'Checking…' : 'Retry'}
-						</button>
 						<button
 							type="button"
 							class="ws-tonal-btn ws-interactive"
@@ -878,7 +923,7 @@
 				<div class="ws-preview-state">
 					<span class="ws-arc-spinner" aria-hidden="true"></span>
 					<p class="ws-tabular">
-						Loading {activePortObj ? formatPortLabel(activePortObj) : `:${activePortNum}`}…
+						Loading {activePortObj ? portLabel(activePortObj) : `:${activePortNum}`}…
 					</p>
 				</div>
 			{:else if mintError}
@@ -929,7 +974,7 @@
 								class:ws-preview-iframe--scaled={!isFill}
 								src={previewUrl}
 								sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-								title={activePortObj ? formatPortLabel(activePortObj) : 'App preview'}
+								title={activePortObj ? portLabel(activePortObj) : 'App preview'}
 								style:width={isFill ? undefined : `${frameSpec.width}px`}
 								style:height={isFill ? undefined : `${frameSpec.height}px`}
 								style:transform={isFill ? undefined : `scale(${frameSpec.scale})`}
@@ -1043,7 +1088,7 @@
 		position: absolute;
 		top: calc(100% + 6px);
 		left: 0;
-		width: min(264px, calc(100vw - 24px));
+		width: min(340px, calc(100vw - 24px));
 		padding: 8px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-md);
@@ -1066,6 +1111,34 @@
 		display: flex;
 		flex-direction: column;
 		gap: 2px;
+		max-height: min(46vh, 348px);
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+
+	.ws-port-opt,
+	.ws-port-more {
+		flex: none;
+	}
+
+	.ws-port-opt.is-quiet .ws-port-opt-name,
+	.ws-port-opt.is-quiet .ws-mono {
+		color: var(--ws-ink-3);
+	}
+
+	.ws-port-more {
+		display: flex;
+		align-items: center;
+		height: var(--ws-btn-sm-h, 28px);
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		text-align: left;
+		cursor: pointer;
 	}
 
 	.ws-port-opt {
@@ -1121,23 +1194,6 @@
 		padding: 2px;
 	}
 
-	.ws-port-form--sep {
-		padding-top: 8px;
-		border-top: 1px solid var(--ws-border-soft);
-	}
-
-	.ws-port-form-label {
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-		color: var(--ws-ink-2);
-	}
-
-	.ws-port-form-row {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-	}
-
 	.ws-port-input {
 		flex: 1 1 auto;
 		min-width: 0;
@@ -1155,11 +1211,6 @@
 	.ws-port-input:focus {
 		border-color: var(--ws-accent);
 		box-shadow: var(--ws-focus-ring);
-	}
-
-	.ws-port-go {
-		flex: none;
-		padding: 0 12px;
 	}
 
 	.ws-port-err {
@@ -1440,6 +1491,9 @@
 		}
 		.ws-port-opt:hover {
 			background: var(--ws-hover-canvas);
+		}
+		.ws-port-more:hover {
+			color: var(--ws-ink-2);
 		}
 		.ws-vp-btn:hover {
 			color: var(--ws-ink);

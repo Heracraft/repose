@@ -51,20 +51,33 @@ func DetectLocalRepo(override string) string {
 		}
 		return p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "repose-checkout").Output(); err == nil {
-		if p := strings.TrimSpace(string(out)); p != "" {
-			if st, serr := os.Stat(p); serr == nil && st.IsDir() {
-				return p
-			}
-		}
+	if p := detectCheckout(context.Background()); p != "" {
+		return p
 	}
 	if cwd, err := os.Getwd(); err == nil && cwd != "" {
 		return cwd
 	}
 	home, _ := os.UserHomeDir()
 	return home
+}
+
+// detectCheckout asks repose-checkout for the project checkout. It returns ""
+// before the first sync or clone, when there is none.
+func detectCheckout(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "repose-checkout").Output()
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(string(out))
+	if p == "" {
+		return ""
+	}
+	if st, serr := os.Stat(p); serr != nil || !st.IsDir() {
+		return ""
+	}
+	return p
 }
 
 // DetectLocalMachine reads ~/.repose/project.json or falls back to hostname.
@@ -178,7 +191,25 @@ func (f *FleetManager) LocalSlug() string {
 }
 
 func (f *FleetManager) LocalRepo() string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	return f.localRepo
+}
+
+// AdoptLocalRepo moves the local machine's project root from one path to
+// another, if it is still at from. The server calls it once, when a checkout
+// appears on a machine that started with none.
+func (f *FleetManager) AdoptLocalRepo(from, to string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.localRepo != from || to == "" {
+		return false
+	}
+	f.localRepo = to
+	if m, ok := f.machines[f.localSlug]; ok {
+		m.DefaultRepo = to
+	}
+	return true
 }
 
 func (f *FleetManager) IsLocal(slug string) bool {
@@ -206,7 +237,7 @@ func (f *FleetManager) Get(slug string) (Machine, bool) {
 func (f *FleetManager) List(portCounts, approvalCounts, activeThreadCounts map[string]int) []Machine {
 	// Refresh local machine memory/disk stats live.
 	memTotal, memUsed := readLocalMemoryMB()
-	diskTotal, diskUsed := readLocalDiskGB(f.localRepo)
+	diskTotal, diskUsed := readLocalDiskGB(f.LocalRepo())
 
 	f.mu.Lock()
 	if loc, ok := f.machines[f.localSlug]; ok && loc.State == StateRunning && loc.Resting == nil {

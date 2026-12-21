@@ -81,6 +81,36 @@ func TestRules(t *testing.T) {
 			want: RuleLoggerCtor,
 		},
 		{
+			name: "a discard logger writes no line",
+			rel:  "internal/thing/a.go",
+			src:  "package thing\nimport \"log/slog\"\nfunc f() *slog.Logger { return slog.New(slog.DiscardHandler) }\n",
+			want: "",
+		},
+		{
+			name: "a text logger to nowhere is still built outside obs",
+			rel:  "internal/thing/a.go",
+			src:  "package thing\nimport (\"io\"\n\"log/slog\")\nfunc f() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }\n",
+			want: RuleLoggerCtor,
+		},
+		{
+			name: "a laptop binary builds its terminal logger",
+			rel:  "cmd/repose-desktopd/main.go",
+			src:  "package main\nimport (\"log/slog\"\n\"os\")\nfunc f() *slog.Logger { return slog.New(slog.NewTextHandler(os.Stderr, nil)) }\n",
+			want: "",
+		},
+		{
+			name: "a laptop binary's JSON lines still come from obs",
+			rel:  "cmd/repose-desktopd/main.go",
+			src:  "package main\nimport (\"log/slog\"\n\"os\")\nfunc f() slog.Handler { return slog.NewJSONHandler(os.Stderr, nil) }\n",
+			want: RuleLoggerCtor,
+		},
+		{
+			name: "a laptop binary still names its events",
+			rel:  "cmd/repose-desktopd/main.go",
+			src:  "package main\nimport \"log/slog\"\nfunc f(logger *slog.Logger) { logger.Info(\"ready\", \"pid\", 1) }\n",
+			want: RuleEvent,
+		},
+		{
 			name: "registry built outside obs",
 			rel:  "internal/thing/a.go",
 			src:  "package thing\nimport \"github.com/prometheus/client_golang/prometheus\"\nfunc f() { _ = prometheus.NewRegistry() }\n",

@@ -132,6 +132,10 @@ func (s *Server) registerUserRoutes() {
 	// syncs across browsers, mobile and desktop (DECISIONS I-2349).
 	s.route(m, "GET /v1/me/workspace-state", a(s.getWorkspaceState))
 	s.route(m, "PUT /v1/me/workspace-state", a(s.putWorkspaceState))
+	// The thread index a new device reads to list a resting machine's
+	// threads (DECISIONS I-2609).
+	s.route(m, "GET /v1/me/workspace-threads", a(s.listWorkspaceThreads))
+	s.route(m, "PUT /v1/projects/{id}/workspace-threads", a(s.putWorkspaceThreads))
 	s.route(m, "POST /v1/projects/{id}/workspace/stream-ticket", a(s.mintWorkspaceStreamTicket))
 	s.route(m, "GET /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
 	s.route(m, "POST /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))

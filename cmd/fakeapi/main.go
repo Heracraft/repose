@@ -120,6 +120,9 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 is dropped at the end of a turn, as the machine's agent_not_prompted ends it (I-1784)
 //	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?, started_at?, inbox?}],
 //	                 "ssh_sessions","tmux_clients"} -> f.SetAgents, and f.SetSessions when either count is given
+//	POST /workspace/threads {"project_id","threads": [{id, title, agent, status, settled, pinned, updated_at, ...}]}
+//	                 -> f.SetWorkspaceThreads: what GET /projects/:id/workspace/threads answers for a running
+//	                 machine; "threads": null removes the seed and the route answers 503 again (I-2615)
 //
 // Every answer carries permissive CORS headers, so a Playwright test can
 // call the switch from the page itself.
@@ -777,6 +780,18 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		if body.SSHSessions != nil || body.TmuxClients != nil {
 			f.SetSessions(body.ProjectID, deref(body.SSHSessions), deref(body.TmuxClients))
 		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /workspace/threads", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProjectID string                `json:"project_id"`
+			Threads   []api.WorkspaceThread `json:"threads"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.SetWorkspaceThreads(body.ProjectID, body.Threads)
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /fail-next", func(w http.ResponseWriter, r *http.Request) {

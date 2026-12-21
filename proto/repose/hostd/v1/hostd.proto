@@ -588,18 +588,19 @@ message AnswerQuestion {
 // StartAgent opens a window running an agent in the guest's tmux session,
 // in its checkout (its home when it has none), as `repose run` opens one
 // over SSH (DECISIONS I-1702). agent is one of the five the guest ships;
-// slug is the project's, which names the session. remote_control turns
-// on the machine's Claude Code Remote Control switch first, the switch
-// `remote_control = true` carries from a laptop (I-1136). A window
-// already running that agent is left as it is and answered with
-// existed, so a resent command opens nothing twice. hostd runs it
-// through guestd's Exec as dev, one of hostd's own Execs: no guest
-// change, so it reaches machines that are already running.
+// slug is the project's, which names the session. A window already
+// running that agent is left as it is and answered with existed, so a
+// resent command opens nothing twice. hostd runs it through guestd's
+// Exec as dev, one of hostd's own Execs: no guest change, so it reaches
+// machines that are already running. Field 4 was remote_control, which
+// turned on Claude Code's Remote Control first; it left with the feature
+// (DECISIONS I-2614), and an api that still sets it is ignored.
 message StartAgent {
+  reserved 4;
+  reserved "remote_control";
   string guest_id = 1;
   string agent = 2;
   string slug = 3;
-  bool remote_control = 4;
 }
 
 message SayToAgent {

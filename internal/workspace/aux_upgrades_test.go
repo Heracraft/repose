@@ -656,3 +656,84 @@ func TestGovernanceTriggerCRUDAndPreferences(t *testing.T) {
 		t.Fatal("expected NotifyWhenAway=true after update")
 	}
 }
+
+func TestUpdateThreadSubscribed(t *testing.T) {
+	broker := NewEventBroker()
+	defer broker.Close()
+	fleet := NewFleetManager(t.TempDir(), t.TempDir(), false, broker)
+	gov := NewGovernanceManager(fleet.LocalSlug(), false, broker)
+	runner := NewThreadRunner(fleet, gov, NewTranscriptScanner(t.TempDir()), broker, false)
+	defer runner.Close()
+
+	local := fleet.LocalSlug()
+	runner.mu.Lock()
+	runner.managed[threadKey(local, "thr-sub")] = &ThreadDetail{ThreadSummary: ThreadSummary{ID: "thr-sub", Machine: local, Status: "idle"}}
+	runner.mu.Unlock()
+
+	on := true
+	sum, err := runner.UpdateThread(context.Background(), local, "thr-sub", UpdateThreadRequest{Subscribed: &on})
+	if err != nil || !sum.Subscribed {
+		t.Fatalf("subscribe: sum=%+v err=%v", sum, err)
+	}
+	pin := true
+	if sum, err = runner.UpdateThread(context.Background(), local, "thr-sub", UpdateThreadRequest{Pinned: &pin}); err != nil || !sum.Subscribed {
+		t.Fatalf("a patch without subscribed must keep it: sum=%+v err=%v", sum, err)
+	}
+	off := false
+	if sum, err = runner.UpdateThread(context.Background(), local, "thr-sub", UpdateThreadRequest{Subscribed: &off}); err != nil || sum.Subscribed {
+		t.Fatalf("unsubscribe: sum=%+v err=%v", sum, err)
+	}
+}
+
+func TestUpdateThreadRailPlace(t *testing.T) {
+	broker := NewEventBroker()
+	defer broker.Close()
+	fleet := NewFleetManager(t.TempDir(), t.TempDir(), false, broker)
+	gov := NewGovernanceManager(fleet.LocalSlug(), false, broker)
+	runner := NewThreadRunner(fleet, gov, NewTranscriptScanner(t.TempDir()), broker, false)
+	defer runner.Close()
+
+	local := fleet.LocalSlug()
+	runner.mu.Lock()
+	runner.managed[threadKey(local, "thr-rail")] = &ThreadDetail{ThreadSummary: ThreadSummary{ID: "thr-rail", Machine: local, Status: "idle", CreatedAt: "2026-12-14T01:00:00Z"}}
+	runner.mu.Unlock()
+	ctx := context.Background()
+
+	pos := 1797000000000.5
+	sum, err := runner.UpdateThread(ctx, local, "thr-rail", UpdateThreadRequest{RailPosition: &pos})
+	if err != nil || sum.RailPosition != pos {
+		t.Fatalf("set position: sum=%+v err=%v", sum, err)
+	}
+	bad := -1.0
+	if _, err := runner.UpdateThread(ctx, local, "thr-rail", UpdateThreadRequest{RailPosition: &bad}); !errors.Is(err, errInvalidPosition) {
+		t.Fatalf("negative position: err=%v", err)
+	}
+
+	settle := true
+	if sum, err = runner.UpdateThread(ctx, local, "thr-rail", UpdateThreadRequest{Settled: &settle}); err != nil || sum.UnsettledAt != "" {
+		t.Fatalf("settle: sum=%+v err=%v", sum, err)
+	}
+	reopen := false
+	sum, err = runner.UpdateThread(ctx, local, "thr-rail", UpdateThreadRequest{Settled: &reopen})
+	if err != nil || sum.UnsettledAt == "" || sum.RailPosition != 0 || sum.CreatedAt != "2026-12-14T01:00:00Z" {
+		t.Fatalf("reopen must stamp unsettled_at, drop the position and keep created_at: sum=%+v err=%v", sum, err)
+	}
+	stamp := sum.UnsettledAt
+	if sum, err = runner.UpdateThread(ctx, local, "thr-rail", UpdateThreadRequest{Settled: &reopen}); err != nil || sum.UnsettledAt != stamp {
+		t.Fatalf("unsettling an open thread must not move it: sum=%+v err=%v", sum, err)
+	}
+}
+
+func TestNormalizeThreadDetailBackfillsCreatedAt(t *testing.T) {
+	td := normalizeThreadDetail(ThreadDetail{
+		ThreadSummary: ThreadSummary{UpdatedAt: "2026-12-14T07:00:00Z"},
+		Turns:         []Turn{{CreatedAt: "2026-12-14T01:00:00Z"}},
+	})
+	if td.CreatedAt != "2026-12-14T01:00:00Z" {
+		t.Fatalf("created_at = %q, want first prompt time", td.CreatedAt)
+	}
+	empty := normalizeThreadDetail(ThreadDetail{ThreadSummary: ThreadSummary{UpdatedAt: "2026-12-14T07:00:00Z"}})
+	if empty.CreatedAt != "2026-12-14T07:00:00Z" {
+		t.Fatalf("created_at = %q, want updated_at fallback", empty.CreatedAt)
+	}
+}

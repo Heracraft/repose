@@ -92,7 +92,7 @@ func TestCompactMutationViewDeltaAndSSEPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /messages?view=delta status = %d body = %s", resp.StatusCode, string(raw))
 	}
@@ -160,7 +160,7 @@ func TestCompactMutationViewDeltaAndSSEPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	qRaw, _ := io.ReadAll(qResp.Body)
-	qResp.Body.Close()
+	_ = qResp.Body.Close()
 	if qResp.StatusCode != http.StatusOK || len(qRaw) > 8192 {
 		t.Fatalf("queue POST status=%d len=%d", qResp.StatusCode, len(qRaw))
 	}
@@ -180,7 +180,7 @@ func TestCompactMutationViewDeltaAndSSEPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	delRaw, _ := io.ReadAll(delResp.Body)
-	delResp.Body.Close()
+	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK || len(delRaw) > 8192 {
 		t.Fatalf("DELETE queue?view=delta status=%d len=%d", delResp.StatusCode, len(delRaw))
 	}
@@ -195,7 +195,7 @@ func TestCompactMutationViewDeltaAndSSEPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	cRaw, _ := io.ReadAll(cResp.Body)
-	cResp.Body.Close()
+	_ = cResp.Body.Close()
 	if cResp.StatusCode != http.StatusOK || len(cRaw) > 8192 {
 		t.Fatalf("POST cancel?view=delta status=%d len=%d", cResp.StatusCode, len(cRaw))
 	}
@@ -210,7 +210,7 @@ func TestCompactMutationViewDeltaAndSSEPatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	legRaw, _ := io.ReadAll(legResp.Body)
-	legResp.Body.Close()
+	_ = legResp.Body.Close()
 	if legResp.StatusCode != http.StatusOK {
 		t.Fatalf("legacy POST /messages status=%d", legResp.StatusCode)
 	}

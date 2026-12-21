@@ -199,8 +199,11 @@ function pruneUnreachableCss(css, corpus) {
 	const uniqueDynPrefixes = [...new Set(dynamicPrefixes)];
 
 	// Safe runtime/dynamic class allowlist (workspace, shared hk primitives, dialogs, xterm, sonner, syntax highlight, states).
+	// The three field classes stay together: the kit styles them in one `:is(.hk-input, .hk-select, .hk-textarea)`
+	// rule, and a rule is kept only when every class in it is reachable, so one missing name drops the border and
+	// fill of all three (the New machine dialog's fields in Desktop, I-2624).
 	const safeRuntimePattern =
-		/^(ws-|xterm|sonner|hljs|tok-|is-|has-|hk$|hk-btn|hk-banner|hk-dot|hk-copy|hk-seg|hk-skel|hk-dialog|hk-confirm|hk-input|hk-check|hk-fields|active|open|selected|focused|dragging|resizing|visible|hidden|js|dark|light)/;
+		/^(ws-|xterm|sonner|hljs|tok-|is-|has-|hk$|hk-btn|hk-banner|hk-dot|hk-copy|hk-seg|hk-skel|hk-dialog|hk-confirm|hk-input|hk-select|hk-textarea|hk-check|hk-fields|active|open|selected|focused|dragging|resizing|visible|hidden|js|dark|light)/;
 
 	const isClassReachable = (rawCls) => {
 		const cls = unescapeCssIdent(rawCls);

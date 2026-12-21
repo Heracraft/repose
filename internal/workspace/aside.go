@@ -432,9 +432,10 @@ func summarizeAsideSteps(steps []ToolStep, limit int) string {
 			continue
 		}
 		item := truncateInlineUTF8(collapseInlineWhitespace(label, 80), 80)
-		if st.Status == "running" {
+		switch st.Status {
+		case "running":
 			item += " [running]"
-		} else if st.Status == "error" {
+		case "error":
 			item += " [error]"
 		}
 		parts = append(parts, item)

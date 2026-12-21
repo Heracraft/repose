@@ -227,7 +227,14 @@ func TestSyncRefusesAnUnrelatedCheckout(t *testing.T) {
 	if err := refuseUnrelated(ctx, f.target, repo, "job", guestProbe{tips: []string{"0123456789012345678901234567890123456789"}}, false); err != nil {
 		t.Fatalf("a related checkout with unknown tips was refused: %v", err)
 	}
-	mustRun(t, repo, "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "more")
+	// The machine and the laptop each have a commit the other lacks now,
+	// so this sync merges on the machine, and the merge's committer is the
+	// checkout's own identity, which the sync carries (I-574). With none,
+	// git guesses one from the host's name, and only where that name has
+	// a domain.
+	mustRun(t, repo, "git", "config", "user.name", "t")
+	mustRun(t, repo, "git", "config", "user.email", "t@example.com")
+	mustRun(t, repo, "git", "commit", "-q", "--allow-empty", "-m", "more")
 	if err := runRun(ctx, e, RunOptions{Name: "job", Sync: true, NoAttach: true}, false); err != nil {
 		t.Fatalf("second sync job: %v", err)
 	}

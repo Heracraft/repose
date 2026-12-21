@@ -14,6 +14,7 @@ import { toast } from 'svelte-sonner';
 import LogtoClient, { BrowserStorage, PersistKey } from '@logto/browser';
 import { apiResource } from '$lib/api/resource';
 import { workspaceHost } from '$lib/workspace/host';
+import { workspaceThreadCache } from '$lib/workspace/threadCache';
 import {
 	RETURN_PATHS,
 	canAutoSignIn,
@@ -268,6 +269,12 @@ export async function handleSignInCallback(url: string): Promise<void> {
  * the redirect cannot start does the page sign out locally.
  */
 export async function signOut(): Promise<void> {
+	// Saved thread text never outlives the session on this device (I-2613).
+	try {
+		await workspaceThreadCache.clearForSignOut();
+	} catch {
+		// Storage errors never block a sign-out.
+	}
 	const hostAuth = workspaceHost.transport?.auth;
 	if (hostAuth) {
 		await hostAuth.signOut();

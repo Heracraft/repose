@@ -44,7 +44,8 @@
 		setGroupCollapsed,
 		SETTLED_INITIAL_PAGE,
 		SETTLED_PAGE_STEP,
-		sortThreadsForMode,
+		sortThreadsForRail,
+		railPositionForDrop,
 		syncActiveThreadVisited,
 		syncThreadStatusMemory,
 		threadKeyOf,
@@ -57,17 +58,24 @@
 		type StatusContext,
 		type ThreadGroup
 	} from '$lib/workspace/sidebarOrg';
+	import {
+		restingHitLabel,
+		searchAllThreads,
+		type RestingHitLabel
+	} from '$lib/workspace/crossThreadSearch';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { compactSnippetSegments } from '$lib/workspace/threadSearch';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		LifecycleAction,
 		Machine,
 		PendingApproval,
 		RailGroupMode,
-		RailSortMode,
+		ThreadSearchMatch,
 		ThreadSummary
 	} from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
+	import ThreadMarks from './ThreadMarks.svelte';
 	import DesktopUpdateTrigger from './DesktopUpdateTrigger.svelte';
 	import ThreadHoverCard from './ThreadHoverCard.svelte';
 
@@ -83,6 +91,7 @@
 	let searchOpen = $state(false);
 	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
 	let draggingThreadKey = $state<string | null>(null);
+	let threadDrop = $state<{ key: string; where: 'before' | 'after' } | null>(null);
 	let dragOverGroupId = $state<string | null>(null);
 	let draggingGroupId = $state<string | null>(null);
 	let dragOverGroupDrop = $state<{ id: string; position: 'before' | 'after' } | null>(null);
@@ -302,6 +311,57 @@
 	let hasMultipleMachines = $derived(workspaceStore.machines.length > 1);
 	let trimmedQuery = $derived(searchQuery.trim().toLowerCase());
 
+	// Threads whose messages contain the filter text, found by what was said in them.
+	interface MessageHit {
+		thread: ThreadSummary;
+		match: ThreadSearchMatch;
+		/** Set when the hit came from this device's cache of a machine that is not running. */
+		resting: RestingHitLabel | null;
+	}
+	let messageHits = $state.raw<MessageHit[]>([]);
+	let hasMessageHits = $derived(messageHits.length > 0);
+
+	$effect(() => {
+		const q = searchQuery.trim();
+		if (q.length < 2) {
+			messageHits = [];
+			return;
+		}
+		const controller = new AbortController();
+		const timer = setTimeout(() => {
+			searchAllThreads({ q, limit: 12 }, controller.signal)
+				.then((res) => {
+					if (controller.signal.aborted) return;
+					const hits: MessageHit[] = [];
+					for (const result of res.results) {
+						const match = result.matches.find((m) => m.source !== 'title');
+						if (match) {
+							hits.push({ thread: result.thread, match, resting: restingHitLabel(result) });
+						}
+					}
+					messageHits = hits;
+				})
+				.catch(() => {
+					if (!controller.signal.aborted) messageHits = [];
+				});
+		}, 200);
+		return () => {
+			clearTimeout(timer);
+			controller.abort();
+		};
+	});
+
+	function handleOpenMessageHit(thread: ThreadSummary, match: ThreadSearchMatch): void {
+		closeMenus();
+		clearHoverCard();
+		void workspaceStore.jumpToThreadSearchMatch(thread.machine, thread.id, {
+			query: searchQuery.trim(),
+			turnId: match.turn_id,
+			stepId: match.step_id
+		});
+		onSelect?.();
+	}
+
 	let themeLabel = $derived(
 		theme.choice === 'light' ? 'Light' : theme.choice === 'dark' ? 'Dark' : 'System'
 	);
@@ -397,7 +457,7 @@
 				.toLowerCase();
 			return hay.includes(trimmedQuery);
 		});
-		return sortThreadsForMode(raw, orgState.sortMode);
+		return sortThreadsForRail(raw);
 	}
 
 	let splitMachines = $derived.by(() => {
@@ -451,7 +511,7 @@
 	);
 
 	let groupsView = $derived(
-		buildGroupsView(orgState.groups, allOpenThreads, orgState.sortMode, searchQuery, statusCtx)
+		buildGroupsView(orgState.groups, allOpenThreads, searchQuery, statusCtx)
 	);
 
 	let menuGroups = $derived(orderedGroups(orgState.groups));
@@ -468,7 +528,6 @@
 	let recentShelves = $derived(
 		buildRecentShelves(
 			workspaceStore.threads,
-			orgState.sortMode,
 			orgState.showWorkingShelf,
 			searchQuery,
 			statusCtx
@@ -834,6 +893,56 @@
 	function handleThreadDragEnd(): void {
 		draggingThreadKey = null;
 		dragOverGroupId = null;
+		threadDrop = null;
+	}
+
+	/** A row accepts a dropped thread when they share a list, or when the drop also moves it into a group. */
+	function acceptsThreadDrop(list: ThreadSummary[] | undefined, targetKey: string): boolean {
+		if (!list || !draggingThreadKey || draggingThreadKey === targetKey) return false;
+		if (workspaceStore.railGroupMode === 'groups') return true;
+		return list.some((t) => threadKeyOf(t) === draggingThreadKey);
+	}
+
+	function handleThreadRowDragOver(
+		e: DragEvent,
+		targetKey: string,
+		list: ThreadSummary[] | undefined
+	): void {
+		if (isGroupDragEvent(e) || !acceptsThreadDrop(list, targetKey)) return;
+		e.preventDefault();
+		if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+		const where = computeGroupDropPosition(e, e.currentTarget);
+		if (threadDrop?.key !== targetKey || threadDrop.where !== where) {
+			threadDrop = { key: targetKey, where };
+		}
+	}
+
+	function handleThreadRowDragLeave(e: DragEvent, targetKey: string): void {
+		const related = e.relatedTarget;
+		if (related instanceof Node && e.currentTarget instanceof Node && e.currentTarget.contains(related)) {
+			return;
+		}
+		if (threadDrop?.key === targetKey) threadDrop = null;
+	}
+
+	// Saves the dropped place (DECISIONS I-2621). The event still bubbles, so a
+	// drop into another group's list also moves the thread into that group.
+	function handleThreadRowDrop(
+		e: DragEvent,
+		targetKey: string,
+		list: ThreadSummary[] | undefined
+	): void {
+		const draggedKey = draggingThreadKey;
+		const where =
+			threadDrop?.key === targetKey ? threadDrop.where : computeGroupDropPosition(e, e.currentTarget);
+		threadDrop = null;
+		if (isGroupDragEvent(e) || !draggedKey || !acceptsThreadDrop(list, targetKey) || !list) return;
+		e.preventDefault();
+		const dragged = workspaceStore.threads.find((t) => threadKeyOf(t) === draggedKey);
+		if (!dragged) return;
+		const position = railPositionForDrop(list, draggedKey, targetKey, where);
+		if (position === null) return;
+		void workspaceStore.setThreadRailPosition(dragged, position);
 	}
 
 	function isGroupDragEvent(e: DragEvent): boolean {
@@ -1134,14 +1243,6 @@
 		workspaceStore.railGroupMode = mode;
 	}
 
-	function setSortMode(mode: RailSortMode): void {
-		const current = freshOrg();
-		if (current.sortMode !== mode) {
-			commitOrg({ ...current, sortMode: mode });
-		}
-		optionsMenuOpen = false;
-	}
-
 	function toggleWorkingShelf(): void {
 		const current = freshOrg();
 		commitOrg({ ...current, showWorkingShelf: !current.showWorkingShelf });
@@ -1390,6 +1491,12 @@
 		}
 	}
 
+	function toggleSubscribed(thread: ThreadSummary): void {
+		closeMenus();
+		clearHoverCard();
+		void workspaceStore.toggleThreadSubscribed(thread);
+	}
+
 	function togglePin(thread: ThreadSummary): void {
 		closeMenus();
 		clearHoverCard();
@@ -1475,7 +1582,13 @@
 
 {#snippet threadRow(
 	thread: ThreadSummary,
-	opts: { indented?: boolean; treeChild?: boolean; showMachineTag?: boolean }
+	opts: {
+		indented?: boolean;
+		treeChild?: boolean;
+		showMachineTag?: boolean;
+		/** The list this row sits in; set where the owner can drag rows to reorder. */
+		list?: ThreadSummary[];
+	}
 )}
 	{@const key = threadKeyOf(thread)}
 	{@const navId = `thread:${key}`}
@@ -1494,6 +1607,8 @@
 		class:is-settled={thread.settled}
 		class:is-resting={isRestingThread}
 		class:is-dragging={draggingThreadKey === key}
+		class:is-drop-before={threadDrop?.key === key && threadDrop.where === 'before'}
+		class:is-drop-after={threadDrop?.key === key && threadDrop.where === 'after'}
 		class:is-recede-subtle={status.recede === 'subtle' && !active}
 		class:is-recede-muted={status.recede === 'muted' && !active}
 		class:is-attention={status.recede === 'none'}
@@ -1516,6 +1631,9 @@
 			if (!isRenaming) handleThreadDragStart(e, key);
 		}}
 		ondragend={handleThreadDragEnd}
+		ondragover={(e) => handleThreadRowDragOver(e, key, opts.list)}
+		ondragleave={(e) => handleThreadRowDragLeave(e, key)}
+		ondrop={(e) => handleThreadRowDrop(e, key, opts.list)}
 		onclick={() => handleSelectThread(thread)}
 	>
 		<span
@@ -1569,9 +1687,12 @@
 					<span class="rail-inline-machine ws-mono">{thread.machine}</span>
 				{/if}
 
-				{#if thread.pinned && status.kind !== 'working'}
-					<span class="rail-pin-mark" title="Pinned" aria-label="Pinned">
-						<Icons name="pin" size={10} />
+				{#if (thread.pinned && status.kind !== 'working') || thread.subscribed}
+					<span class="rail-pin-mark">
+						<ThreadMarks
+							pinned={thread.pinned && status.kind !== 'working'}
+							subscribed={thread.subscribed}
+						/>
 					</span>
 				{/if}
 
@@ -1716,6 +1837,15 @@
 							>
 								<Icons name="pin" size={12} />
 								<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => toggleSubscribed(thread)}
+							>
+								<Icons name="bell" size={12} />
+								<span>{thread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
 							</button>
 							<button
 								type="button"
@@ -2009,7 +2139,11 @@
 		{#if !collapsed && mSlice.totalCount > 0}
 			<div class="rail-machine-threads">
 				{#each mSlice.visible as thread (thread.id)}
-					{@render threadRow(thread, { indented: true, showMachineTag: false })}
+					{@render threadRow(thread, {
+						indented: true,
+						showMachineTag: false,
+						list: mSlice.visible
+					})}
 				{/each}
 				{#if mSlice.hiddenCount > 0 || (showMoreMachines[machine.slug] && mSlice.totalCount > MACHINE_THREAD_CAP)}
 					<button
@@ -2078,8 +2212,8 @@
 					class:is-active={optionsMenuOpen}
 					aria-haspopup="menu"
 					aria-expanded={optionsMenuOpen}
-					aria-label="View and sort options"
-					title="View and sort options"
+					aria-label="View options"
+					title="View options"
 					onclick={() => {
 						clearHoverCard();
 						openMachineMenu = null;
@@ -2092,7 +2226,7 @@
 				</button>
 
 				{#if optionsMenuOpen}
-					<div class="rail-pop rail-pop--right" role="menu" aria-label="View and sort options">
+					<div class="rail-pop rail-pop--right" role="menu" aria-label="View options">
 						<div class="rail-pop-heading">Group by</div>
 						<button
 							type="button"
@@ -2127,33 +2261,6 @@
 						>
 							<span>Recent</span>
 							{#if workspaceStore.railGroupMode === 'recent'}
-								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
-							{/if}
-						</button>
-
-						<div class="rail-pop-div"></div>
-						<div class="rail-pop-heading">Sort by</div>
-						<button
-							type="button"
-							role="menuitemradio"
-							aria-checked={orgState.sortMode === 'updated_at'}
-							class="rail-pop-item ws-interactive"
-							onclick={() => setSortMode('updated_at')}
-						>
-							<span>Latest</span>
-							{#if orgState.sortMode === 'updated_at'}
-								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
-							{/if}
-						</button>
-						<button
-							type="button"
-							role="menuitemradio"
-							aria-checked={orgState.sortMode === 'created_at'}
-							class="rail-pop-item ws-interactive"
-							onclick={() => setSortMode('created_at')}
-						>
-							<span>Created</span>
-							{#if orgState.sortMode === 'created_at'}
 								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
 							{/if}
 						</button>
@@ -2283,12 +2390,6 @@
 	>
 		{#if orphanApprovals.length > 0}
 			<section class="rail-section rail-section--needs">
-				<div class="rail-sec-head">
-					<span class="rail-sec-label">Needs you</span>
-					<span class="rail-sec-count rail-sec-count--warn ws-tabular">
-						{orphanApprovals.length}
-					</span>
-				</div>
 				{#each orphanApprovals as apr (apr.id)}
 					{@const active =
 						apr.machine === workspaceStore.activeMachineSlug &&
@@ -2328,6 +2429,38 @@
 			</section>
 		{/if}
 
+		{#if hasMessageHits}
+			<section class="rail-section">
+				<div class="rail-sec-head">
+					<span class="rail-sec-label">In messages</span>
+				</div>
+				{#each messageHits as hit (threadKeyOf(hit.thread))}
+					<button
+						type="button"
+						class="rail-msg-row ws-interactive"
+						onclick={() => handleOpenMessageHit(hit.thread, hit.match)}
+					>
+						<span class="rail-msg-top">
+							<span class="rail-msg-title">{hit.thread.title || 'Untitled thread'}</span>
+							{#if hit.resting}
+								<span class="rail-msg-state">
+									{#if hit.resting === 'Frozen'}
+										<span class="rail-ice"><Snowflake size={11} /></span>
+									{/if}
+									{hit.resting}
+								</span>
+							{/if}
+						</span>
+						<span class="rail-msg-snippet">
+							{#each compactSnippetSegments(hit.match.snippet, hit.match.match_start, hit.match.match_end, 14) as part, i (i)}
+								{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
+							{/each}
+						</span>
+					</button>
+				{/each}
+			</section>
+		{/if}
+
 		{#if workspaceStore.railGroupMode === 'machine'}
 			{#if activeMachines.length > 0}
 				<div class="rail-machines">
@@ -2335,7 +2468,7 @@
 						{@render machineGroup(machine)}
 					{/each}
 				</div>
-			{:else if stoppedMachines.length === 0}
+			{:else if stoppedMachines.length === 0 && !hasMessageHits}
 				<div class="rail-empty">
 					<p>{trimmedQuery ? 'No matching threads' : 'No machines'}</p>
 				</div>
@@ -2637,7 +2770,8 @@
 											{@render threadRow(thread, {
 												indented: false,
 												treeChild: true,
-												showMachineTag: true
+												showMachineTag: true,
+												list: sec.threads
 											})}
 										</div>
 									{/each}
@@ -2667,13 +2801,13 @@
 					</div>
 					{#if groupsView.ungrouped.length > 0}
 						{#each groupsView.ungrouped as thread (threadKeyOf(thread))}
-							{@render threadRow(thread, { indented: false, showMachineTag: true })}
+							{@render threadRow(thread, { indented: false, showMachineTag: true, list: groupsView.ungrouped })}
 						{/each}
 					{:else}
 						<div class="rail-group-empty">Drop to remove from group</div>
 					{/if}
 				</section>
-			{:else if groupsView.sections.length === 0}
+			{:else if groupsView.sections.length === 0 && !hasMessageHits}
 				<div class="rail-empty">
 					<p>{trimmedQuery ? 'No matching threads' : 'No active threads'}</p>
 				</div>
@@ -2687,7 +2821,7 @@
 						<span class="rail-sec-count ws-tabular">{recentShelves.pinned.length}</span>
 					</div>
 					{#each recentShelves.pinned as thread (threadKeyOf(thread))}
-						{@render threadRow(thread, { indented: false, showMachineTag: true })}
+						{@render threadRow(thread, { indented: false, showMachineTag: true, list: recentShelves.pinned })}
 					{/each}
 				</section>
 			{/if}
@@ -2699,7 +2833,7 @@
 						<span class="rail-sec-count ws-tabular">{recentShelves.active.length}</span>
 					</div>
 					{#each recentShelves.active as thread (threadKeyOf(thread))}
-						{@render threadRow(thread, { indented: false, showMachineTag: true })}
+						{@render threadRow(thread, { indented: false, showMachineTag: true, list: recentShelves.active })}
 					{/each}
 				</section>
 			{/if}
@@ -2728,14 +2862,14 @@
 					{#if workingShelfExpanded}
 						<div class="rail-shelf-rows">
 							{#each recentShelves.working as thread (threadKeyOf(thread))}
-								{@render threadRow(thread, { indented: false, showMachineTag: true })}
+								{@render threadRow(thread, { indented: false, showMachineTag: true, list: recentShelves.working })}
 							{/each}
 						</div>
 					{/if}
 				</section>
 			{/if}
 
-			{#if recentShelves.pinned.length === 0 && recentShelves.active.length === 0 && recentShelves.working.length === 0 && orphanApprovals.length === 0}
+			{#if recentShelves.pinned.length === 0 && recentShelves.active.length === 0 && recentShelves.working.length === 0 && orphanApprovals.length === 0 && !hasMessageHits}
 				<div class="rail-empty">
 					<p>{trimmedQuery ? 'No matching threads' : 'No active threads'}</p>
 				</div>
@@ -3146,11 +3280,6 @@
 		color: var(--ws-ink-3);
 	}
 
-	.rail-sec-count--warn {
-		color: var(--hk-warn);
-		font-weight: 600;
-	}
-
 	/* Unattached cross-machine Needs You rows */
 	.rail-needs-row {
 		position: relative;
@@ -3170,6 +3299,62 @@
 	.rail-needs-row.is-active {
 		background: var(--ws-selected-rail-bg);
 		box-shadow: var(--ws-selected-rail-shadow);
+	}
+
+	/* Threads matched by message content: title, then the matching line */
+	.rail-msg-row {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		width: 100%;
+		padding: 6px 9px;
+		margin-bottom: 2px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-msg-row:hover {
+			background: var(--ws-hover-rail);
+		}
+	}
+	.rail-msg-title,
+	.rail-msg-snippet {
+		min-width: 0;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.rail-msg-top {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+	.rail-msg-state {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+		margin-left: auto;
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		color: var(--ws-ink-3);
+	}
+	.rail-msg-title {
+		flex: 1 1 auto;
+		font-size: var(--ws-text-sm);
+		line-height: 17px;
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+	.rail-msg-snippet {
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		color: var(--ws-ink-2);
 	}
 
 	.rail-needs-top {
@@ -3267,6 +3452,7 @@
 	.rail-group-head:focus-visible,
 	.rail-thread:focus-visible,
 	.rail-needs-row:focus-visible,
+	.rail-msg-row:focus-visible,
 	.rail-done-toggle:focus-visible {
 		outline: 2px solid var(--ws-accent);
 		outline-offset: -2px;
@@ -3577,6 +3763,27 @@
 
 	.rail-group-block.is-dragging {
 		opacity: 0.45;
+	}
+
+	.rail-thread.is-drop-before::before,
+	.rail-thread.is-drop-after::after {
+		content: '';
+		position: absolute;
+		left: 4px;
+		right: 4px;
+		height: 2px;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-ink);
+		pointer-events: none;
+		z-index: 20;
+	}
+
+	.rail-thread.is-drop-before::before {
+		top: -1px;
+	}
+
+	.rail-thread.is-drop-after::after {
+		bottom: -1px;
 	}
 
 	.rail-group-block.is-group-drop-before::before,

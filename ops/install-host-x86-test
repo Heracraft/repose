@@ -284,7 +284,7 @@ else
   # shellcheck disable=SC2034 # read by sourced render_hostd_env
   API_ADDR=10.255.255.1:8443
   # shellcheck disable=SC2034
-  API_SERVER_NAME=api.repose.herakraft.co
+  API_SERVER_NAME=api.repose.run
   # shellcheck disable=SC2034
   api="" api_name=""
   # shellcheck disable=SC2034

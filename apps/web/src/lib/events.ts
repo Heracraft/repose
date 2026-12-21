@@ -196,9 +196,26 @@ export function recentOOM(
 	return newest !== undefined && now - newestMs < OOM_SHOWN_MS ? newest : undefined;
 }
 
+/** The kinds that are an agent's own turn output, not a message it chose to send. */
+export const TURN_KINDS: readonly string[] = ['completed', 'needs_input', 'error'];
+
+/**
+ * Turn output from an agent with no terminal: a Workspace thread's turn
+ * end, prompt or error (DECISIONS I-2615). An event carries `agent_id`
+ * only for such an agent (I-1784). The Overview's Latest events and
+ * /projects' Recent activity leave these out, as Messages does; a
+ * thread's turns are read in Workspace, and the Events tab stays the
+ * full log.
+ */
+export function noTerminalTurn(e: { kind: string; agent_id?: string }): boolean {
+	return !!e.agent_id && TURN_KINDS.includes(e.kind);
+}
+
 // A relay delivery's summary is the sending agent as the machine names it
-// (I-1786): "AGENT [NAME ](aHEX)", the id cut to 9 characters.
-const RELAY_SENDER = /^(claude|codex|opencode|gemini|agy|pi) (?:(.+) )?\(a[0-9a-f]{6,16}\)$/;
+// (I-1786): "AGENT [NAME ](aHEX)", the id cut to 9 characters. A Workspace
+// thread's id reads "ws-HEX" (I-2615).
+const RELAY_SENDER =
+	/^(claude|codex|opencode|gemini|agy|pi) (?:(.+) )?\((?:a[0-9a-f]{6,16}|ws-[0-9a-z]{1,13})\)$/;
 // Auto-generated Logto handles (`user-c7fh26yzrl93`) have no human meaning on
 // a user's own events; display "from you" instead of the opaque id (ENG-435).
 const GENERATED_HANDLE = /^user-[a-z0-9]{6,}$/i;

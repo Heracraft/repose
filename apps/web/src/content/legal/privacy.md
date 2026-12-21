@@ -1,7 +1,7 @@
 ---
 title: Privacy policy
 description: What we record about you and your environments, what we never record, where it lives, how long we keep it, and who can see it.
-effective: 2026-12-17
+effective: 2026-12-21
 ---
 
 # Privacy policy
@@ -45,6 +45,15 @@ notification hooks (agent name, kind of event, and a short summary the
 agent produced, capped at 1 KB), and the messages and questions sent from
 the environment with `repose-notify` and `repose-ask`, with your answers
 (each capped at 1 KB).
+
+**Workspace.** We store how you arrange Workspace: your group names, which
+threads you put in each group, and your view settings. For each project we
+also store a list of its threads, so that you see them on a new device while
+the environment rests: each thread's id, its title, which agent runs it,
+whether you pinned it or marked it done, and when it was created and last
+changed. A title is a few words the agent wrote from your first prompt. We
+store no prompt, reply, tool output or attachment of a thread; those stay on
+your environment's disk.
 
 **Metering.** Once a minute, for every environment: whether it is running,
 its size class, CPU time, memory in use, how long its processes waited
@@ -158,6 +167,7 @@ own terms and privacy policy, not by this one.
 | Usage records, invoices, events, audit log | indefinitely                                                            |
 | Build logs                                 | the last 20 builds per project                                          |
 | Snapshots                                  | up to 2 per project from the last 7 days (newest kept); the last one 30 days after a project is destroyed |
+| Workspace thread lists                     | until you destroy the project                                           |
 | Environment disks                          | until you destroy the project                                           |
 | Everything, after you cancel               | environments stop at once; snapshots and data are deleted 30 days later |
 

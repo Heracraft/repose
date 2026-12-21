@@ -26,7 +26,7 @@ $ repose browser
 **Projects** → your project → **Browser**
 :::
 
-The view on your laptop also shares your clipboard.
+The view on your laptop also shares your clipboard. In the dashboard you send your clipboard to the machine with **Paste**; the arrow beside it opens a box where you type text and press **Send**.
 
 ## Take over
 

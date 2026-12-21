@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { NON_HTTP_PREVIEW_PORTS } from '$lib/workspace/ports';
+	import { NON_HTTP_PREVIEW_PORTS, cleanPortName } from '$lib/workspace/ports';
 	import type { ListeningPort } from '$lib/workspace/types';
 
 	export interface TunnelForwardLike {
@@ -23,103 +23,55 @@
 		reverses: readonly TunnelReverseLike[];
 	}
 
-	export interface UnifiedPortRow {
+	export interface ForwardExceptionRow {
 		remotePort: number;
-		localPort?: number;
+		localPort: number;
 		label: string;
-		isTcpOnly: boolean;
 	}
 
 	const PLATFORM_EXCLUDED_PORT = 9227;
 	const INTERNAL_FORWARD_LABEL_RE =
 		/^(?:repose[-_]|herdr|sshd|systemd|dbus|cloudflared|chrome[-_]?bridge|mcp[-_]?proxy|internal$)/i;
 
-	export function cleanPortLabel(
-		port: number,
-		...candidates: (string | undefined | null)[]
-	): string {
-		const genericRe = new RegExp(`^port\\s+${port}$`, 'i');
-		for (const raw of candidates) {
-			const trimmed = (raw ?? '').trim();
-			if (!trimmed || genericRe.test(trimmed)) continue;
-			return trimmed;
-		}
-		return '';
-	}
-
-	function isInternalForwardLabel(label: string): boolean {
-		return Boolean(label) && INTERNAL_FORWARD_LABEL_RE.test(label);
-	}
-
 	/**
-	 * Merges guest listening ports and desktop tunnel forwards into a single
-	 * deduplicated list keyed by guest remotePort. Filters platform/self ports
-	 * and hides unlabelled/internal ephemeral tunnel forwards when listeningPorts
-	 * is already populated.
+	 * The forwards Preview cannot show: a port that landed on another laptop
+	 * port, and a port that carries no web page (a database, a broker). Web
+	 * ports forwarded to their own number are in Preview and stay out of here.
 	 */
-	export function buildUnifiedPorts(
-		listeningPorts: readonly Pick<
-			ListeningPort,
-			'port' | 'title' | 'framework' | 'process'
-		>[],
+	export function buildForwardExceptions(
+		listeningPorts: readonly Pick<ListeningPort, 'port' | 'title' | 'framework' | 'process'>[],
 		forwards: readonly TunnelForwardLike[] = [],
 		selfPort = 0
-	): UnifiedPortRow[] {
-		const isExcluded = (port: number) =>
-			port <= 0 || port === PLATFORM_EXCLUDED_PORT || (selfPort > 0 && port === selfPort);
-
-		const forwardByRemote = new Map<number, TunnelForwardLike>();
+	): ForwardExceptionRow[] {
+		const rows: ForwardExceptionRow[] = [];
 		for (const fwd of forwards) {
-			if (isExcluded(fwd.remotePort)) continue;
-			if (!forwardByRemote.has(fwd.remotePort)) {
-				forwardByRemote.set(fwd.remotePort, fwd);
-			}
-		}
-
-		const rows: UnifiedPortRow[] = [];
-		const seen = new Set<number>();
-
-		for (const p of listeningPorts) {
-			if (isExcluded(p.port) || seen.has(p.port)) continue;
-			seen.add(p.port);
-			const fwd = forwardByRemote.get(p.port);
-			const label = cleanPortLabel(
-				p.port,
-				p.title,
-				p.framework,
-				p.process,
-				fwd?.label,
-				fwd?.process
+			const port = fwd.remotePort;
+			if (port <= 0 || port === PLATFORM_EXCLUDED_PORT || port === selfPort) continue;
+			if (rows.some((r) => r.remotePort === port)) continue;
+			const remapped = fwd.localPort !== port;
+			if (!remapped && !NON_HTTP_PREVIEW_PORTS.has(port)) continue;
+			const listening = listeningPorts.find((p) => p.port === port);
+			const label = cleanPortName(
+				port,
+				listening?.title,
+				listening?.framework,
+				listening?.process,
+				fwd.label,
+				fwd.process
 			);
-			rows.push({
-				remotePort: p.port,
-				localPort: fwd?.localPort,
-				label,
-				isTcpOnly: NON_HTTP_PREVIEW_PORTS.has(p.port)
-			});
+			if (label && INTERNAL_FORWARD_LABEL_RE.test(label)) continue;
+			if (!listening && !label) continue;
+			rows.push({ remotePort: port, localPort: fwd.localPort, label });
 		}
-
-		const hasListeningPorts = rows.length > 0;
-
-		for (const fwd of forwardByRemote.values()) {
-			if (seen.has(fwd.remotePort)) continue;
-			const label = cleanPortLabel(fwd.remotePort, fwd.label, fwd.process);
-			if (isInternalForwardLabel(label)) continue;
-			if (hasListeningPorts && !label) continue;
-			seen.add(fwd.remotePort);
-			rows.push({
-				remotePort: fwd.remotePort,
-				localPort: fwd.localPort,
-				label,
-				isTcpOnly: NON_HTTP_PREVIEW_PORTS.has(fwd.remotePort)
-			});
-		}
-
-		return rows;
+		return rows.sort((a, b) => a.remotePort - b.remotePort);
 	}
 </script>
 
 <script lang="ts">
+	import type { Snippet } from 'svelte';
+	import { toast } from 'svelte-sonner';
+	import Icons from '../shell/Icons.svelte';
+
 	let {
 		listeningPorts = [],
 		tunnels,
@@ -127,9 +79,9 @@
 		selfPort = 0,
 		busyAutoForward = false,
 		busyRemoveReversePort = null,
-		onOpenPort,
 		onToggleAutoForward,
-		onRemoveReverse
+		onRemoveReverse,
+		lendPort
 	}: {
 		listeningPorts?: readonly Pick<ListeningPort, 'port' | 'title' | 'framework' | 'process'>[];
 		tunnels?: TunnelSnapshotLike;
@@ -137,33 +89,31 @@
 		selfPort?: number;
 		busyAutoForward?: boolean;
 		busyRemoveReversePort?: number | null;
-		onOpenPort: (port: number) => void;
 		onToggleAutoForward?: () => void;
 		onRemoveReverse?: (remotePort: number) => void;
+		lendPort?: Snippet;
 	} = $props();
 
-	const activeForwards = $derived(isAwake ? (tunnels?.forwards ?? []) : []);
 	const activeReverses = $derived(tunnels?.reverses ?? []);
-	const unifiedPorts = $derived(
-		isAwake ? buildUnifiedPorts(listeningPorts, activeForwards, selfPort) : []
+	const exceptions = $derived(
+		isAwake ? buildForwardExceptions(listeningPorts, tunnels?.forwards ?? [], selfPort) : []
 	);
 
-	const showSection = $derived(
-		Boolean(tunnels) || (isAwake && unifiedPorts.length > 0)
-	);
+	function copyAddress(localPort: number): void {
+		if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+		const address = `localhost:${localPort}`;
+		void navigator.clipboard.writeText(address).then(() => {
+			toast(`${address} copied`);
+		});
+	}
 </script>
 
-{#if showSection}
+{#if tunnels}
 	<section class="mp-sec" aria-label="Ports">
 		<div class="mp-head">
-			<div class="mp-head-lead">
-				<h3 class="mp-title">Ports</h3>
-				{#if unifiedPorts.length > 0}
-					<span class="mp-count ws-tabular">{unifiedPorts.length}</span>
-				{/if}
-			</div>
+			<h3 class="mp-title">Ports</h3>
 
-			{#if tunnels && onToggleAutoForward}
+			{#if onToggleAutoForward}
 				<div class="mp-autofwd">
 					<span class="mp-autofwd-label" aria-hidden="true">Auto-forward</span>
 					<button
@@ -183,48 +133,29 @@
 			{/if}
 		</div>
 
-		{#if unifiedPorts.length > 0}
+		{#if exceptions.length > 0}
 			<div class="mp-list">
-				{#each unifiedPorts as row (row.remotePort)}
-					{@const forwardTitle =
-						row.localPort !== undefined
-							? row.localPort !== row.remotePort
-								? `Forwarded to localhost:${row.localPort}`
-								: `Forwarded on localhost:${row.localPort}`
-							: undefined}
-					<div class="mp-row" title={forwardTitle}>
+				{#each exceptions as row (row.remotePort)}
+					<div class="mp-row">
 						<div class="mp-row-meta">
-							<span class="mp-port-num ws-mono ws-tabular" title={forwardTitle}>
-								:{row.remotePort}
-							</span>
+							<span class="mp-port-num ws-mono ws-tabular">:{row.remotePort}</span>
 							{#if row.label}
 								<span class="mp-port-label" title={row.label}>{row.label}</span>
 							{/if}
-							{#if row.localPort !== undefined && row.localPort !== row.remotePort}
-								<span class="mp-port-fwd" title={forwardTitle}
-									><span class="mp-port-arrow" aria-hidden="true">→</span
-									><span class="ws-mono ws-tabular">:{row.localPort}</span></span
-								>
-							{/if}
 						</div>
-
-						{#if row.isTcpOnly}
-							<span class="mp-port-kind ws-mono">TCP</span>
-						{:else}
-							<button
-								type="button"
-								class="mp-preview-btn ws-interactive"
-								aria-label={`Open preview on port ${row.remotePort}`}
-								onclick={() => onOpenPort(row.remotePort)}
-							>
-								Preview
-							</button>
-						{/if}
+						<button
+							type="button"
+							class="mp-addr-btn ws-mono ws-tabular ws-interactive"
+							aria-label={`Copy localhost:${row.localPort}`}
+							title="Copy"
+							onclick={() => copyAddress(row.localPort)}
+						>
+							<span>localhost:{row.localPort}</span>
+							<Icons name="copy" size={13} />
+						</button>
 					</div>
 				{/each}
 			</div>
-		{:else if tunnels?.autoForwardEnabled && activeReverses.length === 0}
-			<p class="mp-empty">No ports listening.</p>
 		{/if}
 
 		{#if activeReverses.length > 0}
@@ -237,8 +168,9 @@
 								<span class="mp-port-num ws-mono ws-tabular">:{rev.localPort}</span>
 								{#if rev.localPort !== rev.remotePort}
 									<span class="mp-port-fwd"
-										><span class="mp-port-arrow" aria-hidden="true">→</span
-										><span class="ws-mono ws-tabular">:{rev.remotePort}</span></span
+										><span class="mp-port-arrow" aria-hidden="true">→</span><span
+											class="ws-mono ws-tabular">:{rev.remotePort}</span
+										></span
 									>
 								{/if}
 							</div>
@@ -257,6 +189,10 @@
 					{/each}
 				</div>
 			</div>
+		{/if}
+
+		{#if lendPort}
+			{@render lendPort()}
 		{/if}
 	</section>
 {/if}
@@ -278,24 +214,11 @@
 		min-width: 0;
 	}
 
-	.mp-head-lead {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-	}
-
 	.mp-title {
 		margin: 0;
 		font-size: var(--ws-text-sm);
 		font-weight: 600;
 		color: var(--ws-ink-2);
-	}
-
-	.mp-count {
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-ink-3);
 	}
 
 	.mp-autofwd {
@@ -393,13 +316,25 @@
 		line-height: 1;
 	}
 
-	.mp-port-kind {
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		letter-spacing: 0.03em;
-		color: var(--ws-ink-3);
+	.mp-addr-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 26px;
+		padding: 0 8px;
+		margin-right: -8px;
+		border: 1px solid transparent;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-sm);
+		white-space: nowrap;
+		cursor: pointer;
 		flex: none;
-		user-select: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease);
 	}
 
 	.mp-preview-btn {
@@ -429,12 +364,6 @@
 		cursor: not-allowed;
 	}
 
-	.mp-empty {
-		margin: 2px 0 0;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-3);
-	}
-
 	.mp-reverses {
 		display: flex;
 		flex-direction: column;
@@ -452,7 +381,8 @@
 	}
 
 	@media (hover: hover) and (pointer: fine) {
-		.mp-preview-btn:hover:not(:disabled) {
+		.mp-preview-btn:hover:not(:disabled),
+		.mp-addr-btn:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
 		}
@@ -468,7 +398,8 @@
 			position: absolute;
 			inset: -13px -7px;
 		}
-		.mp-preview-btn::after {
+		.mp-preview-btn::after,
+		.mp-addr-btn::after {
 			content: '';
 			position: absolute;
 			inset: -9px -4px;

@@ -36,11 +36,28 @@ func TestStartAgentRoute(t *testing.T) {
 	if op := e.waitOp(t, r); op.State != "done" || op.Result["existed"] != false || op.Result["agent"] != "codex" {
 		t.Fatalf("start codex: %s %+v %v", op.State, op.Error, op.Result)
 	}
-	r = e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "claude", "remote_control": true})
-	e.waitOp(t, r)
-	got := e.h.Fake.StartAgents()
-	if len(got) != 3 || got[2].GetAgent() != "claude" || !got[2].GetRemoteControl() || got[2].GetSlug() != "agents" {
-		t.Fatalf("commands %v", got)
+	// remote_control is read and dropped for one release (I-2614): a
+	// dashboard tab from before Remote Control left sends it, and gets
+	// its agent and no refusal, with any agent.
+	for i, body := range []map[string]any{
+		{"agent": "claude", "remote_control": true},
+		{"agent": "codex", "remote_control": true},
+		{"remote_control": false},
+	} {
+		r = e.do(t, tok, "POST", "/projects/"+id+"/agents", body)
+		if r.status != 202 {
+			t.Fatalf("%v: %d %s, want 202", body, r.status, r.raw)
+		}
+		op := e.waitOp(t, r)
+		if op.State != "done" {
+			t.Fatalf("%v: %s %+v", body, op.State, op.Error)
+		}
+		if _, kept := op.Params["remote_control"]; kept {
+			t.Fatalf("%v: the op kept remote_control", body)
+		}
+		if got := e.h.Fake.StartAgents(); len(got) != 3+i || got[2+i].GetSlug() != "agents" {
+			t.Fatalf("commands %v", got)
+		}
 	}
 	for _, c := range []struct {
 		body   map[string]any
@@ -48,13 +65,17 @@ func TestStartAgentRoute(t *testing.T) {
 		reason string
 	}{
 		{map[string]any{"agent": "vim"}, 400, "agent"},
-		{map[string]any{"agent": "codex", "remote_control": true}, 400, "remote_control"},
 		// agy is on the Ubuntu base only, and this machine runs NixOS (I-1762).
 		{map[string]any{"agent": "agy"}, 400, "agent_not_on_base"},
 	} {
 		if r := e.do(t, tok, "POST", "/projects/"+id+"/agents", c.body); r.status != c.status || detailOf(t, r)["reason"] != c.reason {
 			t.Fatalf("%v: %d %s, want %d %s", c.body, r.status, r.raw, c.status, c.reason)
 		}
+	}
+	// The decoder is strict, which is why remote_control is still read:
+	// a field the api never had is a 400.
+	if r := e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "claude", "remote_controls": true}); r.status != 400 {
+		t.Fatalf("an unknown field: %d %s, want 400", r.status, r.raw)
 	}
 	if r := e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "agy"}); errMessage(r) != httpapi.MsgNoAgyOnNix {
 		t.Fatalf("agy on NixOS: %d %s", r.status, r.raw)
@@ -109,8 +130,15 @@ func TestCreateStartsTheAgent(t *testing.T) {
 	if op.State != "done" || op.Result["agent_error"] != "no_terminal: the machine's tmux session did not start within 60 seconds" {
 		t.Fatalf("a create whose agent did not start: %s %+v %v", op.State, op.Error, op.Result)
 	}
-	if r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "made-3", "class": "small", "remote_control": true}); r.status != 400 || detailOf(t, r)["reason"] != "remote_control" {
-		t.Fatalf("remote_control without start_agent: %d %s", r.status, r.raw)
+	// remote_control alone was a 400 while it meant something; read and
+	// dropped, it is a plain create that starts no agent (I-2614).
+	before := len(e.h.Fake.StartAgents())
+	r = e.do(t, tok, "POST", "/projects", map[string]any{"name": "made-3", "class": "small", "remote_control": true})
+	if r.status != 201 {
+		t.Fatalf("remote_control without start_agent: %d %s, want 201", r.status, r.raw)
+	}
+	if op := e.waitOp(t, r); op.State != "done" || len(e.h.Fake.StartAgents()) != before {
+		t.Fatalf("remote_control without start_agent: %s %+v, %d agents started", op.State, op.Error, len(e.h.Fake.StartAgents())-before)
 	}
 	// agy as the default of a machine on the NixOS base, started now or
 	// not, at create and at PATCH (review pass 1): refused, nothing stored.

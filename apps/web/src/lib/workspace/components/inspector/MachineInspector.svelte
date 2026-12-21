@@ -5,12 +5,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
-	import {
-		buildGrantDurationOptions,
-		formatApprovalDuration,
-		formatApprovalScopeInline,
-		parseApprovalScopes
-	} from '$lib/workspace/approvalFormat';
+	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
 	import {
 		countActiveThreadsForMachine,
 		deleteScheduleDescription,
@@ -27,11 +22,11 @@
 		subscribeWorkspaceHost,
 		workspaceHost
 	} from '$lib/workspace/host';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AgentKind,
-		ApprovalDecision,
 		ConnectorGrant,
 		LifecycleAction,
 		PendingApproval
@@ -42,6 +37,8 @@
 	import MachineChromeBridgeSection from './MachineChromeBridgeSection.svelte';
 	import MachinePortsSection from './MachinePortsSection.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
+	import AgentLoginsSection from '../logins/AgentLoginsSection.svelte';
+	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
 
 	type MachineTab = 'overview' | 'access' | 'automations' | 'snapshots';
 
@@ -187,6 +184,11 @@
 	const isPaused = $derived(machine?.state === 'running' && machine?.resting?.tier === 'paused');
 	const isResting = $derived(Boolean(machine?.resting));
 	const isAwake = $derived(machine?.state === 'running' && !machine?.resting);
+	// A secret-only agent (Gemini CLI, opencode, pi) links to the project's secrets.
+	const agentSecretsHref = $derived.by(() => {
+		const projectId = slug ? workspaceMode.projectIdForSlug(slug) : undefined;
+		return projectId ? hostedDashboardUrl(`/projects/${projectId}/secrets`) : undefined;
+	});
 	const isStopped = $derived(machine?.state === 'stopped' || machine?.state === 'destroyed');
 	const isLocalHost = $derived(Boolean(machine?.is_local));
 
@@ -243,6 +245,12 @@
 		if (!apr.thread_id) return undefined;
 		return workspaceStore.threads.find(
 			(t) => t.id === apr.thread_id && (!apr.machine || t.machine === apr.machine)
+		);
+	}
+
+	function isApprovalThreadOpen(thread: { id: string }): boolean {
+		return (
+			!isMobile && !workspaceStore.draftNewThread && workspaceStore.activeThreadId === thread.id
 		);
 	}
 
@@ -309,8 +317,6 @@
 	let powerMenuBtnEl = $state<HTMLButtonElement | null>(null);
 	let pendingConfirm = $state<PendingMachineConfirm | null>(null);
 	let prefsOpen = $state<boolean>(false);
-	let busyApproval = $state<{ id: string; decision: ApprovalDecision } | null>(null);
-	let approvalDurations = $state<Record<string, number>>({});
 	let busyRevokeId = $state<string | null>(null);
 	let busyTriggerId = $state<string | null>(null);
 	let busyToggleTriggerId = $state<string | null>(null);
@@ -624,33 +630,6 @@
 		});
 	}
 
-	function openPort(port: number): void {
-		workspaceStore.openPortPreview(port, { userPicked: true });
-		if (isMobile) {
-			workspaceStore.mobileTab = 'preview';
-		}
-	}
-
-	function getApprovalDuration(apr: PendingApproval): number {
-		const chosen = approvalDurations[apr.id];
-		if (chosen && chosen > 0) return chosen;
-		if (apr.duration_s && apr.duration_s > 0) return apr.duration_s;
-		return 14400;
-	}
-
-	function approvalTitle(apr: PendingApproval): string {
-		if (apr.kind === 'connector_grant') {
-			return apr.connector ? `Allow ${apr.connector}` : 'Access requested';
-		}
-		if (apr.kind === 'secret') {
-			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
-		}
-		if (apr.kind === 'question' || apr.kind === 'questionnaire') {
-			return apr.agent ? `${apr.agent} asks` : 'Question';
-		}
-		return apr.command ? `Allow ${apr.command}` : 'Command approval requested';
-	}
-
 	const resolvedScheduleSpec = $derived.by(() => {
 		if (schedPreset === 'every_15m') return 'every 15m';
 		if (schedPreset === 'hourly') return 'hourly';
@@ -869,27 +848,6 @@
 			actionError = formatWorkspaceError(err, 'Action failed');
 		} finally {
 			busyLifecycle = null;
-		}
-	}
-
-	async function handleApproval(
-		approvalId: string,
-		decision: ApprovalDecision,
-		durationS?: number,
-		scope?: string
-	): Promise<void> {
-		if (!slug || busyApproval) return;
-		busyApproval = { id: approvalId, decision };
-		actionError = null;
-		try {
-			await workspaceStore.decideApproval(slug, approvalId, decision, durationS, scope);
-			toast.success(decision === 'deny' ? 'Denied' : 'Allowed');
-		} catch (err) {
-			const msg = err instanceof Error ? err.message : 'Approval update failed';
-			actionError = msg;
-			toast.error(msg);
-		} finally {
-			busyApproval = null;
 		}
 	}
 
@@ -1350,6 +1308,85 @@
 				</div>
 			</section>
 
+			{#snippet lendPortForm()}
+				<div class="mi-lend-row">
+					<button
+						type="button"
+						class="mi-lend-trigger ws-interactive"
+						aria-expanded={lendFormOpen}
+						onclick={() => {
+							lendFormOpen = !lendFormOpen;
+							lendError = null;
+						}}
+					>
+						<span class="mi-prefs-chev" class:is-open={lendFormOpen} aria-hidden="true">
+							<Icons name="chevron-right" size={12} />
+						</span>
+						<span>Lend laptop port</span>
+					</button>
+
+					{#if lendFormOpen}
+						<form
+							class="mi-lend-form"
+							onsubmit={(e) => {
+								e.preventDefault();
+								void submitLendPort();
+							}}
+						>
+							<div class="mi-lend-inputs">
+								<label class="mi-lend-field">
+									<span class="mi-lend-label">Laptop port</span>
+									<input
+										type="text"
+										inputmode="numeric"
+										class="mi-input mi-lend-input ws-mono"
+										bind:value={lendLocalPort}
+										disabled={busyLendPort}
+										placeholder="e.g. 5037"
+										aria-label="Laptop port"
+									/>
+								</label>
+								<label class="mi-lend-field">
+									<span class="mi-lend-label">Machine port</span>
+									<input
+										type="text"
+										inputmode="numeric"
+										class="mi-input mi-lend-input ws-mono"
+										bind:value={lendRemotePort}
+										disabled={busyLendPort}
+										placeholder="Same as laptop"
+										aria-label="Machine port"
+									/>
+								</label>
+							</div>
+							{#if lendError}
+								<span class="mi-field-err">{lendError}</span>
+							{/if}
+							<div class="mi-lend-actions">
+								<button
+									type="button"
+									class="mi-ghost-btn ws-interactive"
+									disabled={busyLendPort}
+									onclick={() => {
+										lendFormOpen = false;
+										lendError = null;
+									}}
+								>
+									Cancel
+								</button>
+								<button
+									type="submit"
+									class="mi-primary-btn ws-interactive"
+									disabled={busyLendPort || !lendLocalPort.trim()}
+								>
+									{busyLendPort ? 'Lending…' : 'Lend'}
+								</button>
+							</div>
+						</form>
+					{/if}
+				</div>
+			{/snippet}
+
 			<MachinePortsSection
 				{listeningPorts}
 				tunnels={overviewExt?.tunnels}
@@ -1357,10 +1394,19 @@
 				{selfPort}
 				busyAutoForward={busyHostAutoForward}
 				{busyRemoveReversePort}
-				onOpenPort={openPort}
 				onToggleAutoForward={overviewExt?.setAutoForward ? toggleHostAutoForward : undefined}
 				onRemoveReverse={overviewExt?.removeReverse ? handleRemoveReverse : undefined}
+				lendPort={overviewExt?.addReverse ? lendPortForm : undefined}
 			/>
+
+			{#if slug && isAwake}
+				<AgentLoginsSection
+					agents={agentLogins.list(slug)}
+					secretsHref={agentSecretsHref}
+					onLogin={(agent) => agentLogins.open(slug, agent)}
+					onOpenSecrets={(href) => void workspaceHost.openExternal(href)}
+				/>
+			{/if}
 
 			{#if overviewExt?.bridge && slug}
 				<MachineChromeBridgeSection
@@ -1431,85 +1477,6 @@
 								<span class="mi-kv-v mi-kv-muted ws-mono">None</span>
 							</div>
 						{/if}
-
-						{#if overviewExt?.addReverse}
-							<div class="mi-lend-row">
-								<button
-									type="button"
-									class="mi-lend-trigger ws-interactive"
-									aria-expanded={lendFormOpen}
-									onclick={() => {
-										lendFormOpen = !lendFormOpen;
-										lendError = null;
-									}}
-								>
-									<span class="mi-prefs-chev" class:is-open={lendFormOpen} aria-hidden="true">
-										<Icons name="chevron-right" size={12} />
-									</span>
-									<span>Lend laptop port</span>
-								</button>
-
-								{#if lendFormOpen}
-									<form
-										class="mi-lend-form"
-										onsubmit={(e) => {
-											e.preventDefault();
-											void submitLendPort();
-										}}
-									>
-										<div class="mi-lend-inputs">
-											<label class="mi-lend-field">
-												<span class="mi-lend-label">Laptop port</span>
-												<input
-													type="text"
-													inputmode="numeric"
-													class="mi-input mi-lend-input ws-mono"
-													bind:value={lendLocalPort}
-													disabled={busyLendPort}
-													placeholder="e.g. 5037"
-													aria-label="Laptop port"
-												/>
-											</label>
-											<label class="mi-lend-field">
-												<span class="mi-lend-label">Machine port</span>
-												<input
-													type="text"
-													inputmode="numeric"
-													class="mi-input mi-lend-input ws-mono"
-													bind:value={lendRemotePort}
-													disabled={busyLendPort}
-													placeholder="Same as laptop"
-													aria-label="Machine port"
-												/>
-											</label>
-										</div>
-										{#if lendError}
-											<span class="mi-field-err">{lendError}</span>
-										{/if}
-										<div class="mi-lend-actions">
-											<button
-												type="button"
-												class="mi-ghost-btn ws-interactive"
-												disabled={busyLendPort}
-												onclick={() => {
-													lendFormOpen = false;
-													lendError = null;
-												}}
-											>
-												Cancel
-											</button>
-											<button
-												type="submit"
-												class="mi-primary-btn ws-interactive"
-												disabled={busyLendPort || !lendLocalPort.trim()}
-											>
-												{busyLendPort ? 'Lending…' : 'Lend'}
-											</button>
-										</div>
-									</form>
-								{/if}
-							</div>
-						{/if}
 					</div>
 				{/if}
 			</section>
@@ -1527,148 +1494,19 @@
 
 					<div class="mi-apr-list">
 						{#each pendingApprovals as apr (apr.id)}
-							{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
-								<ApprovalCard approval={apr} showShortcuts={false} />
-							{:else}
-							{@const selectedDur = getApprovalDuration(apr)}
-							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
-							{@const inlineSingleScope = scopes.length === 1 && scopes[0].length <= 20}
-							{@const durationOptions =
-								apr.kind === 'connector_grant' ? buildGrantDurationOptions(apr.duration_s) : []}
 							{@const sourceThread = approvalSourceThread(apr)}
-							{@const isActiveCanvasThread = Boolean(
-								!isMobile &&
-									sourceThread &&
-									!workspaceStore.draftNewThread &&
-									workspaceStore.activeThreadId === sourceThread.id
-							)}
-							<div class="mi-apr-row">
-								<div class="mi-apr-top">
-									<span class="mi-apr-badge">
-										<Icons name={apr.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
-										<span class="mi-apr-name">{approvalTitle(apr)}</span>
-									</span>
-									{#if inlineSingleScope}
-										<span class="mi-scope-chip ws-mono">{scopes[0]}</span>
-									{/if}
-								</div>
-								{#if scopes.length > 0 && !inlineSingleScope}
-									<div class="mi-scope-list">
-										{#each scopes as scopeItem (scopeItem)}
-											<span class="mi-scope-chip ws-mono">{scopeItem}</span>
-										{/each}
-									</div>
-								{/if}
-								{#if sourceThread}
-									{#if isActiveCanvasThread}
-										<p class="mi-apr-thread" title={sourceThread.title}>
-											Open in thread · {sourceThread.title}
-										</p>
-									{:else}
-										<button
-											type="button"
-											class="mi-apr-thread-btn ws-interactive"
-											title={`Open thread: ${sourceThread.title}`}
-											onclick={() => jumpToApprovalThread(apr)}
-										>
-											From: {sourceThread.title}
-										</button>
-									{/if}
-								{/if}
-								{#if apr.scope_description}
-									<p class="mi-apr-desc">{apr.scope_description}</p>
-								{/if}
-								{#if apr.reason}
-									<p class="mi-apr-reason">{apr.reason}</p>
-								{/if}
-								<div class="mi-apr-actions">
-									{#if apr.kind === 'connector_grant' && !apr.fixed_duration}
-										<div class="mi-dur-seg" role="group" aria-label="Access duration">
-											{#each durationOptions as d (d.seconds)}
-												<button
-													type="button"
-													class="mi-dur-btn ws-interactive"
-													class:is-selected={selectedDur === d.seconds}
-													aria-pressed={selectedDur === d.seconds}
-													disabled={busyApproval?.id === apr.id}
-													onclick={() => {
-														approvalDurations = {
-															...approvalDurations,
-															[apr.id]: d.seconds
-														};
-													}}
-												>
-													{d.label}
-												</button>
-											{/each}
-										</div>
-									{/if}
-									<div class="mi-apr-btns" class:is-tool-exec={apr.kind === 'tool_exec'}>
-										<button
-											type="button"
-											class="mi-ghost-btn ws-interactive"
-											disabled={busyApproval?.id === apr.id}
-											aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
-											onclick={() => void handleApproval(apr.id, 'deny')}
-										>
-											{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
-												? 'Denying…'
-												: 'Deny'}
-										</button>
-										{#if apr.kind === 'tool_exec'}
-											<button
-												type="button"
-												class="mi-primary-btn ws-interactive"
-												disabled={busyApproval?.id === apr.id}
-												aria-busy={busyApproval?.id === apr.id &&
-													busyApproval.decision === 'allow_once'}
-												onclick={() =>
-													void handleApproval(apr.id, 'allow_once', undefined, apr.scope)}
-											>
-												{busyApproval?.id === apr.id && busyApproval.decision === 'allow_once'
-													? 'Allowing…'
-													: 'Allow once'}
-											</button>
-											<button
-												type="button"
-												class="mi-subtle-btn mi-apr-session ws-interactive"
-												disabled={busyApproval?.id === apr.id}
-												aria-busy={busyApproval?.id === apr.id &&
-													busyApproval.decision === 'allow_session'}
-												onclick={() =>
-													void handleApproval(apr.id, 'allow_session', undefined, apr.scope)}
-											>
-												{busyApproval?.id === apr.id && busyApproval.decision === 'allow_session'
-													? 'Allowing…'
-													: 'Allow session'}
-											</button>
-										{:else}
-											<button
-												type="button"
-												class="mi-primary-btn ws-interactive"
-												disabled={busyApproval?.id === apr.id}
-												aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
-												onclick={() =>
-													void handleApproval(
-														apr.id,
-														'grant',
-														apr.kind === 'connector_grant' ? selectedDur : undefined,
-														apr.scope
-													)}
-											>
-												{#if busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
-													Allowing…
-												{:else if apr.kind === 'connector_grant'}
-													Allow {formatApprovalDuration(selectedDur)}
-												{:else}
-													Approve
-												{/if}
-											</button>
-										{/if}
-									</div>
-								</div>
-							</div>
-							{/if}
+							<ApprovalCard
+								approval={apr}
+								showShortcuts={false}
+								source={sourceThread
+									? {
+											title: sourceThread.title,
+											onopen: isApprovalThreadOpen(sourceThread)
+												? undefined
+												: () => jumpToApprovalThread(apr)
+										}
+									: undefined}
+							/>
 						{/each}
 					</div>
 				</section>
@@ -3260,143 +3098,10 @@
 		font-weight: 500;
 	}
 
-	/* Pending Approval Card — Unified 100% with Inline ApprovalCard */
 	.mi-apr-list {
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
-	}
-
-	.mi-apr-row {
-		position: relative;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		padding: 12px 14px;
-		border: 1px solid var(--ws-approval-border);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-approval-bg);
-		box-shadow: var(--ws-elevated-shadow);
-		min-width: 0;
-	}
-
-	.mi-apr-thread,
-	.mi-apr-thread-btn {
-		margin: 0;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		line-height: 16px;
-		color: var(--ws-ink-3);
-		text-align: left;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		max-width: 100%;
-	}
-	.mi-apr-thread-btn {
-		align-self: flex-start;
-		cursor: pointer;
-	}
-
-	.mi-apr-top {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 6px 8px;
-		min-width: 0;
-	}
-
-	.mi-apr-badge {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		color: var(--ws-ink-2);
-		min-width: 0;
-	}
-
-	.mi-apr-name {
-		font-size: var(--ws-text-md);
-		font-weight: 600;
-		color: var(--ws-ink);
-	}
-
-	.mi-scope-list {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 5px;
-		min-width: 0;
-		max-width: 100%;
-	}
-
-	.mi-scope-chip {
-		display: inline-flex;
-		align-items: center;
-		min-height: 22px;
-		max-width: 100%;
-		padding: 3px 7px;
-		border: 1px solid var(--ws-approval-chip-border);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-chip-bg);
-		color: var(--ws-approval-chip-ink);
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		line-height: 1.35;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-		box-sizing: border-box;
-	}
-
-	.mi-apr-desc {
-		margin: 0;
-		font-size: var(--ws-text-sm);
-		line-height: 1.45;
-		color: var(--ws-ink-2);
-		overflow-wrap: anywhere;
-	}
-
-	.mi-apr-reason {
-		margin: 0;
-		font-size: var(--ws-text-sm);
-		font-weight: 400;
-		line-height: 1.45;
-		color: var(--ws-ink-2);
-		overflow-wrap: anywhere;
-	}
-
-	.mi-apr-actions {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin-top: 4px;
-		min-width: 0;
-	}
-
-	.mi-apr-btns {
-		display: inline-flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: flex-end;
-		gap: 6px;
-		margin-left: auto;
-		min-width: 0;
-		max-width: 100%;
-	}
-	.mi-apr-btns .mi-primary-btn {
-		border: 1px solid var(--ws-approval-primary-border);
-		background: var(--ws-approval-primary-bg);
-		color: var(--ws-approval-primary-ink);
-		box-shadow: var(--ws-approval-primary-shadow);
-	}
-	.mi-apr-btns .mi-ghost-btn,
-	.mi-apr-btns .mi-subtle-btn {
-		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-approval-secondary-ink);
 	}
 
 	/* Available Connector Calm Read-Only Borderless Tags (Zero Manual Grant Controls) */
@@ -3422,35 +3127,6 @@
 	}
 	.mi-conn-chip.is-unavail {
 		opacity: 0.48;
-	}
-
-	.mi-dur-seg {
-		display: inline-flex;
-		align-items: center;
-		padding: 2px;
-		gap: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-seg-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-approval-seg-border);
-	}
-
-	.mi-dur-btn {
-		height: 24px;
-		padding: 0 7px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-	.mi-dur-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
 	}
 
 	.mi-access-footer {
@@ -3901,7 +3577,6 @@
 			color: var(--ws-ink);
 		}
 		.mi-tab:hover,
-		.mi-dur-btn:hover:not(:disabled),
 		.mi-prefs-trigger:hover,
 		.mi-lend-trigger:hover {
 			color: var(--ws-ink);
@@ -3917,20 +3592,6 @@
 		.mi-ghost-btn:hover:not(:disabled),
 		.mi-overflow-item:hover:not(:disabled) {
 			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-		}
-		.mi-apr-thread-btn:hover {
-			color: var(--ws-ink);
-			text-decoration: underline;
-		}
-		.mi-apr-btns .mi-primary-btn:hover:not(:disabled) {
-			background: var(--ws-approval-primary-bg-hover);
-			opacity: 1;
-		}
-		.mi-apr-btns .mi-ghost-btn:hover:not(:disabled),
-		.mi-apr-btns .mi-subtle-btn:hover:not(:disabled) {
-			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
 			color: var(--ws-ink);
 		}
 		.mi-footer-link:hover,
@@ -4144,54 +3805,6 @@
 			display: inline-flex;
 			align-items: center;
 			min-height: 44px;
-		}
-
-		.mi-apr-actions {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 10px;
-		}
-
-		.mi-dur-seg {
-			display: grid;
-			grid-auto-flow: column;
-			grid-auto-columns: minmax(0, 1fr);
-			width: 100%;
-		}
-
-		.mi-dur-btn {
-			position: relative;
-			height: 28px;
-			font-size: var(--ws-text-sm);
-		}
-		.mi-dur-btn::after {
-			content: '';
-			position: absolute;
-			inset: -8px 0;
-		}
-
-		.mi-apr-btns {
-			display: flex;
-			flex-wrap: wrap;
-			justify-content: flex-end;
-			width: 100%;
-			margin-left: 0;
-			gap: 8px;
-		}
-		.mi-apr-btns .mi-primary-btn,
-		.mi-apr-btns .mi-subtle-btn,
-		.mi-apr-btns .mi-ghost-btn {
-			min-height: 32px;
-			height: 32px;
-			padding: 0 12px;
-			font-size: var(--ws-text-sm);
-		}
-		.mi-apr-btns .mi-primary-btn::after,
-		.mi-apr-btns .mi-subtle-btn::after,
-		.mi-apr-btns .mi-ghost-btn::after {
-			content: '';
-			position: absolute;
-			inset: -6px 0;
 		}
 
 		.mi-input,

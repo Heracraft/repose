@@ -9,9 +9,15 @@
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import {
+		inboxScope,
+		resolveInboxScope,
+		startThreadInScope
+	} from '$lib/workspace/inboxScope.svelte';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
@@ -22,6 +28,19 @@
 
 	let switcherOpen = $state(false);
 	let menuOpen = $state(false);
+	// The inbox title names what it lists. The nonce makes the group name reactive.
+	let inboxScopeTitle = $derived.by(() => {
+		void workspaceStore.sidebarOrgNonce;
+		const groups = workspaceStore.readSidebarOrg().groups;
+		const scope = resolveInboxScope(
+			inboxScope.scope,
+			groups,
+			workspaceStore.machines.map((m) => m.slug)
+		);
+		if (scope.kind === 'group') return groups.find((g) => g.id === scope.id)?.name ?? 'All threads';
+		if (scope.kind === 'machine') return scope.slug;
+		return scope.kind === 'ungrouped' ? 'Ungrouped' : 'All threads';
+	});
 	let renaming = $state(false);
 	let renameDraft = $state('');
 	let pendingDeleteThread = $state<{ machine: string; id: string; title: string } | null>(null);
@@ -96,17 +115,10 @@
 		)
 	);
 
-	// Exclude well-known non-HTTP database/broker/platform ports from the App Preview badge
-	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
-	let selfPort = $derived(
-		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0
-	);
 	let portsCount = $derived(
 		isFrozen || isPaused || isStopped
 			? 0
-			: workspaceStore.ports.filter(
-					(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-				).length
+			: countRunningApps(workspaceStore.ports, workspaceSelfPort())
 	);
 	let pendingMachineCount = $derived(
 		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
@@ -264,6 +276,12 @@
 		workspaceStore.openFindInThread();
 	}
 
+	function toggleSubscribed(): void {
+		if (!thread) return;
+		closeMenu();
+		void workspaceStore.toggleThreadSubscribed(thread);
+	}
+
 	function togglePin(): void {
 		if (!thread) return;
 		closeMenu();
@@ -413,7 +431,23 @@
 	{#if mobileView === 'inbox'}
 		<header class="mob-header mob-header--inbox">
 			<div class="mob-inbox-brand">
-				<h1 class="mob-inbox-title">Workspace</h1>
+				<h1 class="mob-inbox-title">
+					<button
+						type="button"
+						class="mob-view-btn ws-interactive"
+						aria-haspopup="dialog"
+						aria-expanded={inboxScope.menuOpen}
+						aria-label={`Showing ${inboxScopeTitle}. Choose what the inbox lists`}
+						onclick={() => {
+							workspaceStore.projectSwitcherOpen = false;
+							closeMenu();
+							inboxScope.menuOpen = true;
+						}}
+					>
+						<span class="mob-view-label">{inboxScopeTitle}</span>
+						<Icons name="chevron-down" size={13} />
+					</button>
+				</h1>
 				<span class="mob-beta-pill" aria-hidden="true">Beta</span>
 			</div>
 
@@ -436,11 +470,7 @@
 						onclick={() => {
 							menuOpen = false;
 							workspaceStore.projectSwitcherOpen = false;
-							if (workspaceStore.inspectorMode === 'diff') {
-								workspaceStore.inspectorMode = null;
-							}
-							workspaceStore.startDraftThread();
-							workspaceStore.mobileTab = 'chat';
+							startThreadInScope();
 						}}
 					>
 						<Icons name="square-pen" size={16} />
@@ -667,33 +697,11 @@
 						<span>New thread</span>
 					</button>
 				{/if}
-				{#if mobileView === 'inbox'}
-					<div class="mob-sheet-section-label">Organize</div>
-					<div class="mob-sheet-seg-wrap">
-						<SegmentedControl
-							options={[
-								{ value: 'machine', label: 'Machine' },
-								{ value: 'groups', label: 'Groups' },
-								{ value: 'recent', label: 'Recent' }
-							]}
-							value={workspaceStore.railGroupMode}
-							ariaLabel="Organize threads"
-							role="group"
-							size="md"
-							fullWidth={true}
-							onchange={(mode) => {
-								workspaceStore.railGroupMode = mode;
-								closeMenu();
-							}}
-						/>
-					</div>
-					<div class="mob-sheet-div"></div>
-				{/if}
 				<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={handleRefresh}>
 					<Icons name="refresh" size={16} />
 					<span>Refresh</span>
 				</button>
-				{#if thread && !isDraft}
+				{#if thread && !isDraft && mobileView !== 'inbox'}
 					<div class="mob-sheet-div"></div>
 					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={openFind}>
 						<Icons name="search" size={16} />
@@ -719,6 +727,15 @@
 					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={togglePin}>
 						<Icons name="pin" size={16} />
 						<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+					</button>
+					<button
+						type="button"
+						role="menuitem"
+						class="mob-sheet-item ws-interactive"
+						onclick={toggleSubscribed}
+					>
+						<Icons name="bell" size={16} />
+						<span>{thread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
 					</button>
 					<button
 						type="button"
@@ -881,21 +898,6 @@
 		</div>
 
 		<div class="top-right">
-			{#if !workspaceStore.railOpen && workspaceStore.needsYouCount > 0}
-				<button
-					type="button"
-					class="needs-pill ws-interactive"
-					title={`Jump to next item needing approval (${formatShortcut('⌥↓')})`}
-					aria-label={`${workspaceStore.needsYouCount} items need you`}
-					onclick={() => void workspaceStore.selectNextPendingApproval()}
-				>
-					<span class="ws-dot-warn"></span>
-					<span>Needs you</span>
-					<span class="needs-sep" aria-hidden="true">·</span>
-					<span class="needs-count ws-tabular">{workspaceStore.needsYouCount}</span>
-				</button>
-			{/if}
-
 			<div class="inspector-seg" role="group" aria-label="Workspace panels">
 				<button
 					type="button"
@@ -1014,6 +1016,15 @@
 							>
 								<Icons name="pin" size={13} />
 								<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="menu-item ws-interactive"
+								onclick={toggleSubscribed}
+							>
+								<Icons name="bell" size={13} />
+								<span>{thread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
 							</button>
 							<button
 								type="button"
@@ -1253,37 +1264,6 @@
 		box-shadow: var(--ws-focus-ring);
 	}
 
-	.needs-pill {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		height: 28px;
-		box-sizing: border-box;
-		padding: 0 9px;
-		border: 1px solid var(--ws-warn-border);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-warn-bg);
-		color: var(--hk-warn);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.needs-pill:hover {
-			border-color: var(--hk-warn-dot);
-		}
-	}
-
-	.needs-sep {
-		opacity: 0.6;
-	}
-
-	.needs-count {
-		font-weight: 600;
-	}
-
 	.inspector-seg {
 		display: inline-flex;
 		align-items: center;
@@ -1461,12 +1441,43 @@
 	}
 
 	.mob-inbox-title {
+		min-width: 0;
 		margin: 0;
 		font-size: 15px;
 		line-height: 20px;
 		font-weight: 600;
 		letter-spacing: -0.015em;
 		color: var(--ws-ink);
+	}
+
+	.mob-view-label {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mob-view-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 0;
+		max-width: 100%;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		letter-spacing: inherit;
+		cursor: pointer;
+	}
+	/* 44px touch target around a 20px line of text */
+	.mob-view-btn::after {
+		content: '';
+		position: absolute;
+		inset: -12px -8px;
 	}
 
 	.mob-beta-pill {
@@ -1720,14 +1731,4 @@
 		background: var(--ws-border-soft);
 	}
 
-	.mob-sheet-section-label {
-		padding: 4px 12px 6px;
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-		color: var(--ws-ink-3);
-	}
-
-	.mob-sheet-seg-wrap {
-		padding: 0 8px 4px;
-	}
 </style>

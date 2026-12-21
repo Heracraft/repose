@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { EVENT_FILTERS, eventKind, eventSummary, notSent, recentOOM } from './events';
+import {
+	EVENT_FILTERS,
+	eventKind,
+	eventSummary,
+	noTerminalTurn,
+	notSent,
+	recentOOM
+} from './events';
 
 describe('eventKind', () => {
 	it('names the agent kinds', () => {
@@ -162,6 +169,12 @@ describe('eventSummary', () => {
 		expect(eventSummary('agent_prompted', 'user-testing', 'alice')).toBe('from user-testing');
 		expect(eventSummary('completed', 'codex w2 (a1b2c3d4e)')).toBe('codex w2 (a1b2c3d4e)');
 	});
+	it("drops a Workspace thread's id as it does an agent's (I-2615)", () => {
+		const named = eventSummary('agent_prompted', 'claude local-conductor (ws-ceb980)');
+		expect(named).toContain('local-conductor');
+		expect(named).not.toContain('ws-ceb980');
+		expect(eventSummary('agent_prompted', 'agy (ws-55bc99)')).not.toContain('ws-');
+	});
 });
 
 describe('not_frozen and host disk events (I-2022, I-1992)', () => {
@@ -201,5 +214,17 @@ describe('oom_killed (I-1943)', () => {
 		expect(recentOOM(evs, now)).toBe('2026-12-04T11:48:00Z');
 		expect(recentOOM(evs, Date.parse('2026-12-04T12:48:00Z'))).toBeUndefined();
 		expect(recentOOM([{ kind: 'oom_stopped', ts: '2026-12-04T11:59:00Z' }], now)).toBeUndefined();
+	});
+});
+
+// I-2615: Latest events and Recent activity leave a thread's turn output out.
+describe('noTerminalTurn', () => {
+	it('is turn output from an agent with no terminal, and nothing else', () => {
+		expect(noTerminalTurn({ kind: 'completed', agent_id: 'a1' })).toBe(true);
+		expect(noTerminalTurn({ kind: 'needs_input', agent_id: 'a1' })).toBe(true);
+		expect(noTerminalTurn({ kind: 'error', agent_id: 'a1' })).toBe(true);
+		expect(noTerminalTurn({ kind: 'completed' })).toBe(false);
+		expect(noTerminalTurn({ kind: 'agent_done', agent_id: 'a1' })).toBe(false);
+		expect(noTerminalTurn({ kind: 'agent_prompted', agent_id: 'a1' })).toBe(false);
 	});
 });

@@ -138,6 +138,7 @@ type ThreadSummary struct {
 	StatusLine        string         `json:"status_line,omitempty"`
 	WaitingBackground bool           `json:"waiting_background,omitempty"`
 	Pinned            bool           `json:"pinned"`
+	Subscribed        bool           `json:"subscribed,omitempty"`
 	Settled       bool           `json:"settled"`
 	TriggerOrigin *TriggerOrigin `json:"trigger_origin,omitempty"`
 	DiffAdditions int            `json:"diff_additions"`
@@ -146,6 +147,11 @@ type ThreadSummary struct {
 	ContextTokens int64          `json:"context_tokens"`
 	OutputTokens  int64          `json:"output_tokens"`
 	UpdatedAt     string         `json:"updated_at"`
+	// CreatedAt, UnsettledAt and RailPosition place the thread in the
+	// Workspace rail; agent activity never changes them (DECISIONS I-2621).
+	CreatedAt     string         `json:"created_at,omitempty"`
+	UnsettledAt   string         `json:"unsettled_at,omitempty"`
+	RailPosition  float64        `json:"rail_position,omitempty"`
 }
 
 type ToolStep struct {
@@ -225,6 +231,10 @@ type Turn struct {
 	ExecutedModel string           `json:"executed_model,omitempty"`
 	Agent         AgentKind        `json:"agent,omitempty"`
 	Approval      *PendingApproval `json:"approval,omitempty"`
+	// ErrorCode names why the turn failed, when Workspace can act on it. The
+	// only value is "not_logged_in": the agent's CLI ended on its login error
+	// (docs/interfaces/workspace-agent-logins.md).
+	ErrorCode string `json:"error_code,omitempty"`
 }
 
 type QueuedMessage struct {
@@ -497,23 +507,28 @@ type AgentOption struct {
 	Kind         AgentKind          `json:"kind"`
 	Label        string             `json:"label"`
 	Installed    bool               `json:"installed"`
+	Degraded     bool               `json:"degraded,omitempty"`
 	Models       []AgentModelOption `json:"models"`
 	DefaultModel string             `json:"default_model"`
 }
 
 type HealthResponse struct {
-	OK                  bool   `json:"ok"`
-	Mode                string `json:"mode"`
-	Version             string `json:"version"`
-	LocalMachine        string `json:"local_machine"`
-	PreviewOrigin       string `json:"preview_origin"`
-	ActiveTurns         int    `json:"active_turns"`
-	AgyACPActive        bool   `json:"agy_acp_active"`
-	SSEClients          int    `json:"sse_clients"`
-	PTYSessions         int64  `json:"pty_sessions"`
-	BrowserSessions     int64  `json:"browser_sessions"`
-	Draining            bool   `json:"draining"`
-	SupportsDrainSignal bool   `json:"supports_drain_signal"`
+	OK            bool   `json:"ok"`
+	Mode          string `json:"mode"`
+	Version       string `json:"version"`
+	LocalMachine  string `json:"local_machine"`
+	PreviewOrigin string `json:"preview_origin"`
+	ActiveTurns   int    `json:"active_turns"`
+	AgyACPActive  bool   `json:"agy_acp_active"`
+	SSEClients    int    `json:"sse_clients"`
+	// PTYSessions counts open terminal WebSockets and live agent login panes.
+	// guestd reads it to defer a hot-swap (SwapWorkspaceBinary), and a guestd
+	// older than agent logins knows no other field for them.
+	PTYSessions         int64 `json:"pty_sessions"`
+	AgentLogins         int   `json:"agent_logins"`
+	BrowserSessions     int64 `json:"browser_sessions"`
+	Draining            bool  `json:"draining"`
+	SupportsDrainSignal bool  `json:"supports_drain_signal"`
 }
 
 type FleetResponse struct {
@@ -635,6 +650,9 @@ type UpdateThreadRequest struct {
 	Title      *string      `json:"title,omitempty"`
 	Settled    *bool        `json:"settled,omitempty"`
 	Pinned     *bool        `json:"pinned,omitempty"`
+	Subscribed *bool        `json:"subscribed,omitempty"`
+	// RailPosition is where the owner dropped the thread in the rail; 0 clears it.
+	RailPosition *float64   `json:"rail_position,omitempty"`
 	Agent      *AgentKind   `json:"agent,omitempty"`
 	Model      *string      `json:"model,omitempty"`
 	Effort     *EffortLevel `json:"effort,omitempty"`
@@ -953,4 +971,49 @@ type GitShipResponse struct {
 	Pulled        bool       `json:"pulled,omitempty"`
 	PR            *GitPRInfo `json:"pr,omitempty"`
 	Initialized   bool       `json:"initialized,omitempty"`
+}
+
+// ---------- Thread Full-Text Search ----------
+
+type ThreadSearchScope string
+
+const (
+	SearchScopeAll     ThreadSearchScope = "all"
+	SearchScopePrompts ThreadSearchScope = "prompts"
+	SearchScopeReplies ThreadSearchScope = "replies"
+	SearchScopeTools   ThreadSearchScope = "tools"
+)
+
+type ThreadSearchOptions struct {
+	Scope         ThreadSearchScope
+	CaseSensitive bool
+	WholeWord     bool
+	Regex         bool
+	Limit         int
+}
+
+type ThreadSearchMatch struct {
+	TurnID     string `json:"turn_id,omitempty"`
+	TurnIdx    int    `json:"turn_idx"`
+	Source     string `json:"source"` // "title" | "prompt" | "reply" | "tool" | "system"
+	StepID     string `json:"step_id,omitempty"`
+	StepKind   string `json:"step_kind,omitempty"`
+	StepLabel  string `json:"step_label,omitempty"`
+	Snippet    string `json:"snippet"`
+	MatchStart int    `json:"match_start"` // UTF-16 code unit offset in Snippet
+	MatchEnd   int    `json:"match_end"`   // UTF-16 code unit offset in Snippet
+}
+
+type ThreadSearchResult struct {
+	Thread     ThreadSummary       `json:"thread"`
+	MatchCount int                 `json:"match_count"`
+	TitleMatch bool                `json:"title_match,omitempty"`
+	Matches    []ThreadSearchMatch `json:"matches"`
+}
+
+type ThreadSearchResponse struct {
+	Query        string               `json:"query"`
+	TotalThreads int                  `json:"total_threads"`
+	TotalMatches int                  `json:"total_matches"`
+	Results      []ThreadSearchResult `json:"results"`
 }

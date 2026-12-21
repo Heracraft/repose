@@ -8,7 +8,7 @@
 	import { browser } from '$app/environment';
 	import { resolve } from '$app/paths';
 	import { listEvents } from '$lib/api/client';
-	import { eventKind, eventSummary, toneDot } from '$lib/events';
+	import { eventKind, eventSummary, noTerminalTurn, toneDot } from '$lib/events';
 	import { billingStore } from '$lib/billing.svelte';
 	import { clockTime, dateTime, dayLabel, relativeTime } from '$lib/format';
 	import type { Project, ProjectEvent, Question } from '$lib/api/types';
@@ -64,7 +64,8 @@
 		const merged: Row[] = [];
 		pages.forEach((r, i) => {
 			if (r.status === 'fulfilled') {
-				for (const e of r.value) merged.push({ ...e, project: targets[i] });
+				// A Workspace thread's turn output is read in Workspace (I-2615).
+				for (const e of r.value) if (!noTerminalTurn(e)) merged.push({ ...e, project: targets[i] });
 			}
 		});
 		if (merged.length === 0 && pages.some((r) => r.status === 'rejected')) return;
@@ -130,7 +131,7 @@
 							><AgentText
 								text={eventSummary(e.kind, e.summary, billingStore.me?.handle)}
 								mode="preview"
-							/>{#if e.more > 0}<span class="ra-more"> (+{e.more})</span>{/if}</span
+							/>{#if e.more > 0}<span class="ra-more">&nbsp;(+{e.more})</span>{/if}</span
 						>
 						{#if link}
 							<!-- eslint-disable svelte/no-navigation-without-resolve -- the agent's own address, checked by agentLink -->

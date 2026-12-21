@@ -14,10 +14,9 @@ import (
 // start (docs/features/agents.md), hostd's guest.StartAgentAgents.
 var startableAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
-// agentChoice reads `agent` and `remote_control` off a body: the agent
-// asked for, else def; remote control only for Claude Code, whose
-// feature it is (DECISIONS I-1702).
-func agentChoice(asked *string, def string, remoteControl bool) (string, error) {
+// agentChoice reads `agent` off a body: the agent asked for, else def
+// (DECISIONS I-1702).
+func agentChoice(asked *string, def string) (string, error) {
 	agent := def
 	if asked != nil && strings.TrimSpace(*asked) != "" {
 		agent = strings.TrimSpace(*asked)
@@ -27,9 +26,6 @@ func agentChoice(asked *string, def string, remoteControl bool) (string, error) 
 	}
 	if !slices.Contains(startableAgents, agent) {
 		return "", withDetail(errf("invalid", "agent must be one of %s", strings.Join(startableAgents, ", ")), map[string]any{"reason": "agent"})
-	}
-	if remoteControl && agent != "claude" {
-		return "", withDetail(errf("invalid", "remote_control is Claude Code's; it needs agent claude"), map[string]any{"reason": "remote_control"})
 	}
 	return agent, nil
 }
@@ -63,26 +59,30 @@ func agentOnNewRuntime(agent, runtime string) error {
 
 // startAgent is POST /projects/{id}/agents (DECISIONS I-1702): start an
 // agent on a running machine, in a window of its own in the machine's
-// tmux session, in its checkout, as `repose run` does from a laptop. The
-// dashboard's Start agent. `{agent?, remote_control?}`: agent defaults
-// to the project's agent_default; remote_control turns on the machine's
-// Claude Code Remote Control first. An agent op does it; the 202 names
-// the op, whose result says the window and whether it was already open.
+// tmux session, in its checkout, as `repose run` does from a laptop.
+// `{agent?}`: agent defaults to the project's agent_default. An agent op
+// does it; the 202 names the op, whose result says the window and
+// whether it was already open.
+//
+// `remote_control` is still decoded and does nothing (DECISIONS I-2614):
+// the decoder refuses unknown fields, and a dashboard tab loaded before
+// Remote Control left still sends it. The field goes next release.
 func (s *Server) startAgent(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.userProject(r)
 	if err != nil {
 		return err
 	}
 	var body struct {
-		Agent         *string `json:"agent"`
-		RemoteControl bool    `json:"remote_control"`
+		Agent *string `json:"agent"`
+		// RetiredRemoteControl is read and dropped (I-2614).
+		RetiredRemoteControl bool `json:"remote_control"`
 	}
 	if r.ContentLength != 0 {
 		if err := decode(r, &body); err != nil {
 			return err
 		}
 	}
-	agent, err := agentChoice(body.Agent, p.AgentDefault, body.RemoteControl)
+	agent, err := agentChoice(body.Agent, p.AgentDefault)
 	if err != nil {
 		return err
 	}
@@ -97,7 +97,7 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request) error {
 	}
 	pid := p.ID
 	id, err := s.enqueue(r.Context(), ops.NewOp{Kind: ops.KindAgent, ProjectID: &pid,
-		Params: map[string]any{"agent": agent, "remote_control": body.RemoteControl}, Phases: ops.PlanAgent()}, false)
+		Params: map[string]any{"agent": agent}, Phases: ops.PlanAgent()}, false)
 	if err != nil {
 		return err
 	}

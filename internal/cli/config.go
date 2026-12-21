@@ -72,12 +72,6 @@ type Config struct {
 	// lent to the machine's localhost whenever you're attached
 	// (DECISIONS I-1104).
 	Forward ForwardConfig `toml:"forward"`
-	// RemoteControl is remote_control: whether repose offers this
-	// machine's Claude Code to the Claude app through Claude Code's own
-	// Remote Control (DECISIONS I-1132). nil is unset, which is off
-	// (I-1134), so a project's `remote_control = false` beats a global
-	// true and the other way round.
-	RemoteControl *bool `toml:"remote_control"`
 	// Projects holds per-project tables, keyed by the project's name:
 	// [projects.NAME.logins] replaces [logins] for that project, and
 	// [projects.NAME.mcp] forward and [projects.NAME.forward] reverse
@@ -116,21 +110,6 @@ type ProjectConfig struct {
 	Logins  LoginsConfig  `toml:"logins"`
 	MCP     MCPConfig     `toml:"mcp"`
 	Forward ForwardConfig `toml:"forward"`
-	// RemoteControl is this project's remote_control (I-1136).
-	RemoteControl *bool `toml:"remote_control"`
-}
-
-// remoteControlFor is the machine's Remote Control switch for the
-// project named slug: [projects.NAME] remote_control, else the
-// top-level remote_control, else off (DECISIONS I-1134, I-1136).
-func (c Config) remoteControlFor(slug string) bool {
-	if p, ok := c.Projects[slug]; ok && p.RemoteControl != nil {
-		return *p.RemoteControl
-	}
-	if c.RemoteControl != nil {
-		return *c.RemoteControl
-	}
-	return false
 }
 
 // mcpForward is what the session helper forwards for the project named
@@ -237,8 +216,24 @@ func loadConfig(dir string) (Config, error) {
 }
 
 // retiredConfigKeys were read by an earlier CLI and are left alone
-// without a word: "gateway" was read and never used (DECISIONS I-242).
-var retiredConfigKeys = map[string]bool{"gateway": true}
+// without a word: "gateway" was read and never used (DECISIONS I-242),
+// and "remote_control" turned on Claude Code's Remote Control until that
+// left repose (I-2614). An earlier CLI's carry marker for that switch,
+// `remote-control` in the guest's ~/.repose/carry, is read by nothing.
+var retiredConfigKeys = map[string]bool{"gateway": true, "remote_control": true}
+
+// retiredConfigKey reports whether k is a key an earlier CLI read: one of
+// retiredConfigKeys at the top level, or `remote_control` in a
+// [projects.NAME] table, where that key also lived (I-1136).
+func retiredConfigKey(k toml.Key) bool {
+	switch {
+	case len(k) == 1:
+		return retiredConfigKeys[k[0]]
+	case len(k) == 3 && k[0] == "projects":
+		return k[2] == "remote_control"
+	}
+	return false
+}
 
 // configWarnings names each key of config.toml that repose does not read
 // (a typo such as defualt_size) and a default_agent it does not know.
@@ -252,7 +247,7 @@ func configWarnings(path string, md toml.MetaData, cfg Config) []string {
 		if len(k) > 1 && !isKnownConfigTable(k[0]) {
 			name = k[0]
 		}
-		if seen[name] || retiredConfigKeys[name] {
+		if seen[name] || retiredConfigKey(k) {
 			continue
 		}
 		seen[name] = true

@@ -23,20 +23,22 @@ var version = "dev" // set by -ldflags at release
 
 func main() {
 	var (
-		addr          = flag.String("addr", "127.0.0.1:4173", "HTTP listen address (empty to disable TCP)")
-		previewAddr   = flag.String("preview-addr", "127.0.0.1:4174", "Origin-isolated preview server listen address (empty to disable)")
-		previewOrigin = flag.String("preview-origin", "", "Public origin for preview URLs (defaults to http://<preview-addr>)")
+		addr              = flag.String("addr", "127.0.0.1:4173", "HTTP listen address (empty to disable TCP)")
+		previewAddr       = flag.String("preview-addr", "127.0.0.1:4174", "Origin-isolated preview server listen address (empty to disable)")
+		previewOrigin     = flag.String("preview-origin", "", "Public origin for preview URLs (defaults to http://<preview-addr>)")
 		socketPath        = flag.String("socket", "", "Optional Unix domain socket path (mode 0600)")
 		relayBridgeSocket = flag.String("relay-bridge-socket", "", "Optional Unix domain socket path for guestd relay callbacks (defaults to /run/repose/workspace/relay.sock in hosted mode)")
 		socketFD          = flag.Bool("socket-fd", false, "Adopt systemd socket-activated listener from fd 3 (LISTEN_FDS)")
-		idleTimeout   = flag.Duration("idle-timeout", -time.Second, "Graceful idle shutdown timeout (default 30m in hosted mode, 0 in local mode)")
-		repoPath      = flag.String("repo", "", "Repository path (auto-detected via repose-checkout or cwd)")
-		uiDir         = flag.String("ui-dir", "", "Optional static UI directory to serve")
-		threadsDir    = flag.String("threads-dir", "", "Optional directory for persisted workspace threads (defaults to ~/.repose/workspace-threads)")
-		demo          = flag.Bool("demo", true, "Enable multi-machine demo fleet overlay alongside real local machine data")
-		mode          = flag.String("mode", "local", "Workspace mode reported by /api/v1/health (local or hosted)")
-		showVersion   = flag.Bool("version", false, "Print version and exit")
-		selfcheck     = flag.Bool("selfcheck", false, "Validate flags and server initialization without binding sockets or mutating disk")
+		idleTimeout       = flag.Duration("idle-timeout", -time.Second, "Graceful idle shutdown timeout (default 30m in hosted mode, 0 in local mode)")
+		repoPath          = flag.String("repo", "", "Repository path (auto-detected via repose-checkout or cwd)")
+		uiDir             = flag.String("ui-dir", "", "Optional static UI directory to serve")
+		threadsDir        = flag.String("threads-dir", "", "Optional directory for persisted workspace threads (defaults to ~/.repose/workspace-threads)")
+		isolateDir        = flag.String("isolate-dir", "", "Run beside this machine's own daemon: keep threads, attachments, preferences and triggers under this directory, send nothing to guestd, and leave tmux terminal views alone")
+		loginSocket       = flag.String("agent-login-tmux-socket", "", "Name of the private tmux server for agent logins (tmux -L; defaults to repose-agent-login, or to a name derived from --isolate-dir)")
+		demo              = flag.Bool("demo", true, "Enable multi-machine demo fleet overlay alongside real local machine data")
+		mode              = flag.String("mode", "local", "Workspace mode reported by /api/v1/health (local or hosted)")
+		showVersion       = flag.Bool("version", false, "Print version and exit")
+		selfcheck         = flag.Bool("selfcheck", false, "Validate flags and server initialization without binding sockets or mutating disk")
 	)
 	flag.Parse()
 
@@ -57,7 +59,7 @@ func main() {
 		modeVal = "local"
 	}
 	if modeVal != "local" && modeVal != "hosted" {
-		logger.Error("invalid mode", "mode", modeVal)
+		logger.Error("invalid mode", "event", "flag_invalid", "mode", modeVal)
 		os.Exit(1)
 	}
 
@@ -71,8 +73,21 @@ func main() {
 	}
 
 	if *addr == "" && *previewAddr == "" && *socketPath == "" && !*socketFD {
-		logger.Error("no listener configured")
+		logger.Error("no listener configured", "event", "flag_invalid")
 		os.Exit(1)
+	}
+
+	// The daemon runs kill-server on its agent-login tmux socket at start and
+	// at stop. A name given by flag that is the default server's, or the
+	// production daemon's for a daemon run beside it, is refused before
+	// anything starts.
+	if explicit["agent-login-tmux-socket"] {
+		if _, err := workspace.ResolveAgentLoginTmuxSocket(workspace.AgentLoginSocketSource{
+			Flag: *loginSocket, FlagSet: true, IsolateDir: *isolateDir,
+		}); err != nil {
+			logger.Error("invalid --agent-login-tmux-socket", "event", "flag_invalid", "err", err)
+			os.Exit(1)
+		}
 	}
 
 	if *selfcheck {
@@ -90,7 +105,7 @@ func main() {
 			Logger:        logger,
 		})
 		if srv == nil || srv.Handler() == nil {
-			logger.Error("selfcheck failed: nil handler")
+			logger.Error("selfcheck failed: nil handler", "event", "selfcheck_fail")
 			os.Exit(1)
 		}
 		srv.Close()
@@ -105,24 +120,63 @@ func main() {
 		var err error
 		fdListener, err = workspace.ListenSystemdSocket()
 		if err != nil {
-			logger.Error("socket activation failed", "err", err)
+			logger.Error("socket activation failed", "event", "listen_fail", "listener", "socket-fd", "err", err)
 			os.Exit(1)
 		}
 	}
 
 	resolvedIdle := workspace.ResolveIdleTimeout(modeVal, *idleTimeout)
 
+	// A daemon started with --isolate-dir runs beside the machine's own one. It
+	// shares none of its files, and it leaves the default tmux server alone:
+	// the terminal views there belong to the other daemon.
+	isolated := strings.TrimSpace(*isolateDir)
+	if isolated != "" {
+		abs, err := filepath.Abs(isolated)
+		if err != nil {
+			logger.Error("invalid --isolate-dir", "event", "flag_invalid")
+			os.Exit(1)
+		}
+		isolated = abs
+		if err := os.MkdirAll(isolated, 0o700); err != nil {
+			logger.Error("cannot create --isolate-dir", "event", "isolate_dir_fail")
+			os.Exit(1)
+		}
+	}
+
 	// Reap any orphaned linked tmux view sessions left by a previous crash.
-	if reaped := workspace.ReapOrphanViews(15 * time.Second); reaped > 0 {
-		logger.Info("reaped orphan tmux views", "count", reaped)
+	if isolated == "" {
+		if reaped := workspace.ReapOrphanViews(15 * time.Second); reaped > 0 {
+			logger.Info("reaped orphan tmux views", "event", "views_reaped", "count", reaped)
+		}
 	}
 
 	resolvedRepo := workspace.DetectLocalRepo(*repoPath)
 	resolvedThreadsDir := strings.TrimSpace(*threadsDir)
+	prefsPath := workspace.DefaultWorkspacePrefsPath()
+	triggersPath := workspace.DefaultWorkspaceTriggersPath()
+	attachmentDir := ""
+	if isolated != "" {
+		if resolvedThreadsDir == "" {
+			resolvedThreadsDir = filepath.Join(isolated, "threads")
+		}
+		prefsPath = filepath.Join(isolated, "workspace-prefs.json")
+		triggersPath = filepath.Join(isolated, "workspace-triggers.json")
+		attachmentDir = filepath.Join(isolated, "attachments")
+	}
 	if resolvedThreadsDir == "" {
 		resolvedThreadsDir = workspace.DefaultWorkspaceThreadsDir()
 	}
 	resolvedRelayBridgeSocket := resolveRelayBridgeSocket(*relayBridgeSocket, fdListener)
+	// Only the daemon on the machine's own socket takes the name
+	// "repose-agent-login". Any other daemon gets a name of its own, so its
+	// kill-server at start cannot end the production daemon's live logins.
+	loginTmuxSocket, err := workspace.ResolveAgentLoginTmuxSocket(agentLoginSocketSource(
+		*loginSocket, explicit["agent-login-tmux-socket"], isolated, *socketFD, fdListener, *socketPath, *addr, *previewAddr))
+	if err != nil {
+		logger.Error("invalid --agent-login-tmux-socket", "event", "flag_invalid", "err", err)
+		os.Exit(1)
+	}
 	srv := workspace.NewServer(workspace.Config{
 		Addr:              *addr,
 		PreviewAddr:       *previewAddr,
@@ -131,14 +185,24 @@ func main() {
 		RelayBridgeSocket: resolvedRelayBridgeSocket,
 		RepoRoot:          resolvedRepo,
 		UIDir:             *uiDir,
-		PrefsPath:         workspace.DefaultWorkspacePrefsPath(),
-		TriggersPath:      workspace.DefaultWorkspaceTriggersPath(),
+		AttachmentDir:     attachmentDir,
+		PrefsPath:         prefsPath,
+		TriggersPath:      triggersPath,
 		ThreadsDir:        resolvedThreadsDir,
 		Demo:              *demo,
 		Mode:              modeVal,
 		Version:           version,
 		Logger:            logger,
+
+		RepoRootPinned:       strings.TrimSpace(*repoPath) != "",
+		AgentLoginTmuxSocket: loginTmuxSocket,
+		NoGuestdRelay:        isolated != "",
 	})
+
+	// No login attempt survives a restart: end the panes a previous daemon
+	// left on the private tmux server. Login state comes back from the CLIs'
+	// status commands.
+	srv.ReconcileAgentLogins()
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -166,7 +230,7 @@ func main() {
 	if *previewAddr != "" {
 		pln, err := net.Listen("tcp", *previewAddr)
 		if err != nil {
-			logger.Error("preview listen failed", "err", err)
+			logger.Error("preview listen failed", "event", "listen_fail", "listener", "preview", "err", err)
 			os.Exit(1)
 		}
 		ps := &http.Server{
@@ -174,7 +238,7 @@ func main() {
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		servers = append(servers, ps)
-		logger.Info("preview server listening", "addr", *previewAddr)
+		logger.Info("preview server listening", "event", "listening", "listener", "preview", "addr", *previewAddr)
 		go func() {
 			if err := ps.Serve(pln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("preview server: %w", err)
@@ -186,7 +250,7 @@ func main() {
 	if *addr != "" {
 		ln, err := net.Listen("tcp", *addr)
 		if err != nil {
-			logger.Error("http listen failed", "err", err)
+			logger.Error("http listen failed", "event", "listen_fail", "listener", "http", "err", err)
 			os.Exit(1)
 		}
 		hs := &http.Server{
@@ -194,7 +258,7 @@ func main() {
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		servers = append(servers, hs)
-		logger.Info("workspace server listening", "addr", *addr, "mode", modeVal, "demo", *demo, "version", version)
+		logger.Info("workspace server listening", "event", "listening", "listener", "http", "addr", *addr, "mode", modeVal, "demo", *demo, "version", version)
 		go func() {
 			if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("http server: %w", err)
@@ -206,7 +270,7 @@ func main() {
 	if *socketPath != "" {
 		uln, err := workspace.ListenUnixSocket(*socketPath)
 		if err != nil {
-			logger.Error("unix socket listen failed", "err", err)
+			logger.Error("unix socket listen failed", "event", "listen_fail", "listener", "unix", "err", err)
 			os.Exit(1)
 		}
 		us := &http.Server{
@@ -214,7 +278,7 @@ func main() {
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		servers = append(servers, us)
-		logger.Info("workspace unix socket listening", "mode", modeVal, "demo", *demo)
+		logger.Info("workspace unix socket listening", "event", "listening", "listener", "unix", "mode", modeVal, "demo", *demo)
 		go func() {
 			if err := us.Serve(uln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("unix server: %w", err)
@@ -231,13 +295,15 @@ func main() {
 		}
 		servers = append(servers, fds)
 		logger.Info("workspace socket-activated listener ready",
+			"event", "listening",
+			"listener", "socket-fd",
 			"mode", modeVal,
 			"demo", *demo,
 			"idle_timeout_s", int(resolvedIdle.Seconds()),
 			"version", version,
 		)
 		go func() {
-			if err := fds.Serve(fdListener); err != nil && !errors.Is(err, http.ErrServerClosed) && !(srv.IsDraining() && errors.Is(err, net.ErrClosed)) {
+			if err := fds.Serve(fdListener); err != nil && !errors.Is(err, http.ErrServerClosed) && (!srv.IsDraining() || !errors.Is(err, net.ErrClosed)) {
 				errCh <- fmt.Errorf("socket-fd server: %w", err)
 			}
 		}()
@@ -250,13 +316,15 @@ func main() {
 		case <-usr1Ch:
 			if srv.HasBusyWork() {
 				logger.Info("drain_refused_busy",
+					"event", "drain_refused_busy",
 					"active_turns", srv.ActiveTurnCount(),
+					"agent_logins", srv.LiveAgentLogins(),
 					"pty_sessions", srv.PTYSessions(),
 					"browser_sessions", srv.BrowserSessions(),
 				)
 				continue
 			}
-			logger.Info("draining workspace server for hot-swap", "version", version)
+			logger.Info("draining workspace server for hot-swap", "event", "drain", "version", version)
 			srv.SetDraining(true)
 			drainShutdown = true
 			if fdListener != nil {
@@ -266,12 +334,12 @@ func main() {
 			cancel()
 		case <-ctx.Done():
 			if idleShutdown.Load() {
-				logger.Info("workspace server idle timeout reached", "idle_timeout_s", int(resolvedIdle.Seconds()))
+				logger.Info("workspace server idle timeout reached", "event", "idle_shutdown", "idle_timeout_s", int(resolvedIdle.Seconds()))
 			} else {
-				logger.Info("shutting down workspace server")
+				logger.Info("shutting down workspace server", "event", "shutdown")
 			}
 		case err := <-errCh:
-			logger.Error("server error", "err", err)
+			logger.Error("server error", "event", "serve_fail", "err", err)
 			exitCode = 1
 		}
 		break
@@ -295,7 +363,9 @@ func main() {
 		_ = hs.Shutdown(shutCtx)
 	}
 	srv.Close()
-	workspace.ReapOrphanViews(0)
+	if isolated == "" {
+		workspace.ReapOrphanViews(0)
+	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
@@ -316,4 +386,29 @@ func resolveRelayBridgeSocket(flagVal string, fdListener net.Listener) string {
 		}
 	}
 	return ""
+}
+
+// agentLoginSocketSource reads the daemon's flags and its adopted listener
+// into what names its agent-login tmux server. The daemon serves the
+// machine's own socket when the listener systemd handed it, or --socket,
+// is that path; a socket-activated daemon whose listener has no path is
+// taken for it too, since systemd activates no other.
+func agentLoginSocketSource(flagValue string, flagSet bool, isolateDir string, socketFD bool, fdListener net.Listener, socketPath, addr, previewAddr string) workspace.AgentLoginSocketSource {
+	fdPath := ""
+	if fdListener != nil && fdListener.Addr() != nil && fdListener.Addr().Network() == "unix" {
+		if p := strings.TrimSpace(fdListener.Addr().String()); filepath.IsAbs(p) {
+			fdPath = p
+		}
+	}
+	unixPath := fdPath
+	if unixPath == "" {
+		unixPath = strings.TrimSpace(socketPath)
+	}
+	return workspace.AgentLoginSocketSource{
+		Flag:          flagValue,
+		FlagSet:       flagSet,
+		IsolateDir:    isolateDir,
+		MachineSocket: workspace.IsMachineWorkspaceSocket(unixPath) || (socketFD && fdPath == ""),
+		Listener:      workspace.AgentLoginListenerIdentity(unixPath, addr, previewAddr),
+	}
 }

@@ -3,6 +3,7 @@
 // back (their events), in one list, oldest first. A leaf module, so the
 // merge and the words are tested without a page.
 import type { AgentSignal, ProjectEvent, Question, Say } from '$lib/api/types';
+import { TURN_KINDS } from '$lib/events';
 
 /**
  * The event kinds that are an agent speaking: the end of a turn with its
@@ -20,6 +21,39 @@ export const AGENT_KINDS = [
 	'needs_input',
 	'error'
 ] as const;
+
+/** The kinds an agent chose to send: `repose-notify` and `repose-ask`. */
+export const SAID_KINDS = ['agent_message', 'agent_done', 'agent_question'] as const;
+
+/**
+ * The agents' half of the thread, through `read` (one page of the
+ * project's events of the kinds given, newest first). One read of every
+ * agent kind, as before. When that page holds turn output from an agent
+ * with no terminal, a second read asks for the notices alone: a Workspace
+ * thread ends a turn far more often than it sends a notice, and a page of
+ * 30 turn ends, which Messages leaves out (withoutUnreachable), would
+ * push every notice off it (I-2615). A machine of terminal agents costs
+ * one read. The second read is extra: when it fails, the first stands.
+ * `notices: false` leaves it out, for a poll while Messages is not the
+ * side on screen; the caller keeps the notices it has (keepNotices).
+ */
+export async function readAgentEvents(
+	read: (kinds: readonly string[]) => Promise<ProjectEvent[]>,
+	notices = true
+): Promise<ProjectEvent[]> {
+	const all = await read(AGENT_KINDS);
+	if (!notices || !all.some((e) => e.agent_id && TURN_KINDS.includes(e.kind))) return all;
+	const said = await read(SAID_KINDS).catch(() => [] as ProjectEvent[]);
+	const have = new Set(all.map((e) => e.id));
+	return [...all, ...said.filter((e) => !have.has(e.id))];
+}
+
+/** `fresh`, with the notices of the last full read that it does not hold. */
+export function keepNotices(fresh: ProjectEvent[], had: ProjectEvent[]): ProjectEvent[] {
+	const have = new Set(fresh.map((e) => e.id));
+	const said: readonly string[] = SAID_KINDS;
+	return [...fresh, ...had.filter((e) => said.includes(e.kind) && !have.has(e.id))];
+}
 
 /** How many of each half one read asks for. */
 export const THREAD_READ = 30;
@@ -68,7 +102,7 @@ export type ThreadItem =
 export function mergeThread(
 	says: Say[],
 	events: ProjectEvent[],
-	cap = THREAD_READ * 2
+	cap = THREAD_READ * 3
 ): ThreadItem[] {
 	const items: ThreadItem[] = [
 		...says.map(
@@ -189,6 +223,45 @@ export function sayable(a: AgentSignal): boolean {
 	// false, I-1784) cannot take one either, so it is not offered
 	// (rv-web P3-3); an api older than that says nothing, and it is.
 	return !!a.window || !a.agent_id || (a.agent === 'claude' && a.inbox !== false);
+}
+
+/**
+ * A machine's agents in the two groups the project page draws (DECISIONS
+ * I-2615): `listed` are the ones the page can attach to or message
+ * (sayable), `outside` the rest, Workspace threads among them.
+ */
+export function splitAgents(agents: readonly AgentSignal[] = []): {
+	listed: AgentSignal[];
+	outside: AgentSignal[];
+} {
+	const listed: AgentSignal[] = [];
+	const outside: AgentSignal[] = [];
+	for (const a of agents) (sayable(a) ? listed : outside).push(a);
+	return { listed, outside };
+}
+
+/**
+ * The thread without turn output from an agent the field cannot reach
+ * (I-2615): a Workspace thread's turn end, prompt or error names an agent
+ * with no terminal that takes messages in Workspace, not here. What an
+ * agent chose to tell the owner (`repose-notify`, `repose-ask`) stays for
+ * every agent. An item with an `agentId` came from an agent with no
+ * terminal (I-1784; its `window` is then the agent's name, as the machine
+ * sends it, never a terminal). Such an agent counts as reached while it
+ * runs and is sayable, or once the owner has sent it a message from this
+ * page.
+ */
+export function withoutUnreachable(
+	items: ThreadItem[],
+	agents: readonly AgentSignal[] = []
+): ThreadItem[] {
+	const reached = new Set<string>();
+	for (const a of agents) if (a.agent_id && !a.window && sayable(a)) reached.add(a.agent_id);
+	for (const it of items) if (it.from === 'you' && it.agentId) reached.add(it.agentId);
+	return items.filter(
+		(it) =>
+			it.from === 'you' || !it.agentId || !TURN_KINDS.includes(it.kind) || reached.has(it.agentId)
+	);
 }
 
 /**

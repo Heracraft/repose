@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { resolve } from '$app/paths';
 	import { listGitHubRepos } from '$lib/api/client';
 	import type { GitHubRepoItem } from '$lib/api/types';
 	import { parseGitHubRepo } from '$lib/githubRepo';
+	import { dashboardLink, type DashboardLink } from './dashboardLink';
 
 	const PAGE_SIZE = 50;
 
@@ -10,11 +10,17 @@
 		open = false,
 		value = '',
 		disabled = false,
+		account = true,
+		link = dashboardLink,
 		onselect
 	}: {
 		open: boolean;
 		value: string;
 		disabled?: boolean;
+		/** False on a host with no repose account: the field is the plain input, and asks the api nothing. */
+		account?: boolean;
+		/** Where a dashboard page opens (dashboardLink.ts). */
+		link?: DashboardLink;
 		onselect: (repo: string, meta?: { fromPicker: boolean; cloneBlocked?: boolean }) => void;
 	} = $props();
 
@@ -105,13 +111,20 @@
 		if (open && !wasOpen) {
 			wasOpen = true;
 			selected = undefined;
-			void loadPage({ q: '', nextPage: 1, append: false, refresh: false });
+			if (account) void loadPage({ q: '', nextPage: 1, append: false, refresh: false });
 		} else if (!open && wasOpen) {
 			wasOpen = false;
 			clearTimeout(debounceTimer);
 			reqSeq += 1;
 		}
 	});
+
+	// Connecting GitHub happens on another page, and from Repose Desktop in
+	// another app. Coming back reads the list again while it has none.
+	function onWindowFocus(): void {
+		if (!open || !account || connected === true || loading) return;
+		void loadPage({ q: value.trim(), nextPage: 1, append: false, refresh: false });
+	}
 
 	function handleInput(raw: string): void {
 		selected = undefined;
@@ -146,6 +159,8 @@
 		void loadPage({ q: value.trim(), nextPage: page + 1, append: true, refresh: false });
 	}
 </script>
+
+<svelte:window onfocus={onWindowFocus} />
 
 <div class="ghf-root">
 	<div class="ghf-head">
@@ -203,7 +218,7 @@
 			placeholder={connected === true && !broken
 				? 'Search or paste owner/repo'
 				: 'owner/repo or GitHub URL'}
-			aria-describedby="nm-repo-help"
+			aria-describedby={account ? 'nm-repo-help' : undefined}
 			{value}
 			{disabled}
 			oninput={(e) => handleInput(e.currentTarget.value)}
@@ -212,17 +227,17 @@
 		{#if connected === false}
 			<div class="ghf-cta" data-testid="dash-github-connect">
 				<span>Connect GitHub to pick private repositories.</span>
-				<a href={resolve('/connectors/connect/github')}>Connect GitHub</a>
+				<a {...link('/connectors/connect/github')}>Connect GitHub</a>
 			</div>
 		{:else if broken}
 			<div class="ghf-cta" data-testid="dash-github-broken">
 				<span>GitHub sign-in expired. Reconnect GitHub to clone repositories.</span>
-				<a href={resolve('/connectors')}>Reconnect</a>
+				<a {...link('/connectors')}>Reconnect</a>
 			</div>
 		{:else if isAppMode && !automatic}
 			<div class="ghf-cta" data-testid="dash-github-auto-off">
 				<span>Turn on automatic repository access under Connectors to clone on start.</span>
-				<a href={resolve('/connectors')}>Connectors</a>
+				<a {...link('/connectors')}>Connectors</a>
 			</div>
 		{/if}
 
@@ -387,7 +402,7 @@
 	.ghf-box {
 		border: 1px solid var(--hk-border);
 		border-radius: var(--hk-radius);
-		background: var(--hk-bg);
+		background: var(--hk-field);
 		overflow: hidden;
 	}
 	.ghf-list {
@@ -415,7 +430,7 @@
 		border-bottom: 0;
 	}
 	.ghf-row:hover {
-		background: var(--hk-surface-2);
+		background: var(--hk-field-on);
 	}
 	.ghf-row-name {
 		min-width: 0;
@@ -446,7 +461,7 @@
 		gap: 0.5rem;
 		padding: 0.375rem 0.75rem;
 		border-top: 1px solid var(--hk-hairline);
-		background: var(--hk-surface-2);
+		background: var(--hk-field-on);
 	}
 	.ghf-count {
 		font-size: 0.75rem;

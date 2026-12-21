@@ -730,7 +730,7 @@ func (s *Server) threadWorktreeDir(machine string, td *ThreadDetail) string {
 		return filepath.Clean(expandHome(td.Worktree))
 	}
 	if s.fleet.IsLocal(machine) {
-		return s.repoRoot
+		return s.repoRootPath()
 	}
 	if m, ok := s.fleet.Get(machine); ok && m.DefaultRepo != "" {
 		return m.DefaultRepo
@@ -742,7 +742,7 @@ func (s *Server) isIsolatedWorktreePath(ctx context.Context, dir string) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
 	}
-	wts := DiscoverWorktrees(ctx, s.repoRoot)
+	wts := DiscoverWorktrees(ctx, s.repoRootPath())
 	canonDir := canonicalRepoPath(dir)
 	for _, wt := range wts {
 		if canonicalRepoPath(wt.Path) == canonDir {
@@ -768,7 +768,7 @@ func (s *Server) countSiblingThreadsOnTop(ctx context.Context, machine, excludeT
 		}
 		wt := td.Worktree
 		if wt == "" {
-			wt = s.repoRoot
+			wt = s.repoRootPath()
 		}
 		seen[td.ID] = wt
 	}
@@ -781,7 +781,7 @@ func (s *Server) countSiblingThreadsOnTop(ctx context.Context, machine, excludeT
 		}
 		wt := sum.Worktree
 		if wt == "" {
-			wt = s.repoRoot
+			wt = s.repoRootPath()
 		}
 		seen[sum.ID] = wt
 	}
@@ -1006,7 +1006,7 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 	worktreeDir := td.Worktree
 	s.runner.mu.Unlock()
 	if worktreeDir == "" {
-		worktreeDir = s.repoRoot
+		worktreeDir = s.repoRootPath()
 	}
 
 	// Resolve canonical git toplevel before taking runner.mu so we can atomically

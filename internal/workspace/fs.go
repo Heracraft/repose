@@ -231,8 +231,8 @@ func (s *Server) buildFSRootSet(worktrees []Worktree) fsRootSet {
 	if s.attachments != nil && s.attachments.BaseDir() != "" {
 		addRoot(s.attachments.BaseDir())
 	}
-	if s.repoRoot != "" {
-		addRoot(s.repoRoot)
+	if s.repoRootPath() != "" {
+		addRoot(s.repoRootPath())
 	}
 	for _, wt := range worktrees {
 		if wt.Path != "" {
@@ -286,9 +286,9 @@ func (s *Server) resolveFSPath(rawPath, worktreeReq string, worktrees []Worktree
 		}
 	}
 
-	baseDir := s.repoRoot
+	baseDir := s.repoRootPath()
 	if wt := strings.TrimSpace(worktreeReq); wt != "" {
-		baseDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRoot)
+		baseDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRootPath())
 	}
 	if baseDir == "" {
 		baseDir = s.homeDir
@@ -425,7 +425,7 @@ func (s *Server) handleFS(w http.ResponseWriter, r *http.Request) {
 	offset := parseIntParam(q.Get("offset"), 0, 0, 1_000_000)
 	limit := parseIntParam(q.Get("limit"), fsDefaultDirLimit, 1, fsMaxDirLimit)
 
-	worktrees := DiscoverWorktrees(r.Context(), s.repoRoot)
+	worktrees := DiscoverWorktrees(r.Context(), s.repoRootPath())
 	roots := s.buildFSRootSet(worktrees)
 
 	resolved, err := s.resolveFSPath(rawPath, wtReq, worktrees, roots, false)
@@ -664,9 +664,9 @@ func (s *Server) serveFSFile(
 // redundant `git worktree list` subprocesses.
 func (s *Server) discoverFSWorktrees(ctx context.Context) []Worktree {
 	if s.runner != nil {
-		return s.runner.discoverWorktreesCached(ctx, s.repoRoot)
+		return s.runner.discoverWorktreesCached(ctx, s.repoRootPath())
 	}
-	return DiscoverWorktrees(ctx, s.repoRoot)
+	return DiscoverWorktrees(ctx, s.repoRootPath())
 }
 
 // handleFSRaw handles GET /api/v1/machines/{m}/fs/raw.

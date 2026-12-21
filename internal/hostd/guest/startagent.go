@@ -40,15 +40,14 @@ const (
 var newAgents = map[string]bool{"agy": true}
 
 // startAgentScript is the shell a StartAgent runs as dev (DECISIONS
-// I-1702): it waits for the project's tmux session, turns on Remote
-// Control's switch when asked (the file `remote_control = true` carries
-// from a laptop, I-1136, which the claude wrapper reads at its start),
-// and opens a window named after the agent in the checkout with the
-// folder trust first, as `repose run` does over SSH (agentwindow, shared
-// with the CLI and guestd's triggers). A window of that name already
-// open is left alone: the answer is "existed", so a resent command opens
-// nothing twice. It prints "started" or "existed" on its last line.
-func startAgentScript(slug, agent string, remoteControl bool) string {
+// I-1702): it waits for the project's tmux session and opens a window
+// named after the agent in the checkout with the folder trust first, as
+// `repose run` does over SSH (agentwindow, shared with the CLI and
+// guestd's triggers). A window of that name already open is left alone:
+// the answer is "existed", so a resent command opens nothing twice. It
+// prints "started" or "existed" on its last line. It never touches the
+// machine's Remote Control switch (DECISIONS I-2614).
+func startAgentScript(slug, agent string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "slug=%s\nagent=%s\n", agentwindow.Quote(slug), agentwindow.Quote(agent))
 	fmt.Fprintf(&b, `project="$HOME/.repose/project.json"
@@ -58,19 +57,8 @@ until tmux has-session -t "=$slug" 2>/dev/null; do
   i=$((i + 1)); [ "$i" -lt 120 ] || exit %d; sleep 0.5
 done
 `, startAgentExitHerdr, startAgentExitNoSession)
-	if remoteControl {
-		b.WriteString(`mkdir -p "$HOME/.repose" && printf 'on\n' > "$HOME/.repose/remote-control.new" && mv -f "$HOME/.repose/remote-control.new" "$HOME/.repose/remote-control"
-`)
-	}
 	b.WriteString(`if tmux list-windows -t "=$slug" -F '#{window_name}' 2>/dev/null | grep -qxF "$agent"; then
-`)
-	if remoteControl {
-		// The open window keeps the session it has; the machine's
-		// remote-control window is what the app can start one from.
-		b.WriteString(`  if command -v repose-remote-control >/dev/null 2>&1; then repose-remote-control >/dev/null 2>&1 || true; fi
-`)
-	}
-	b.WriteString(`  echo existed; exit 0
+  echo existed; exit 0
 fi
 repose_co=$(repose-checkout 2>/dev/null) || repose_co=$HOME
 [ -n "$repose_co" ] || repose_co=$HOME
@@ -98,9 +86,6 @@ func (m *Manager) startAgent(ctx context.Context, c *hostdv1.StartAgent) (*hostd
 	if !startAgentSlug.MatchString(c.Slug) {
 		return nil, errf(CodeInvalidArgument, "slug required")
 	}
-	if c.RemoteControl && c.Agent != "claude" {
-		return nil, errf(CodeInvalidArgument, "remote control is Claude Code's")
-	}
 	g, gerr := m.getGuest(c.GuestId)
 	if gerr != nil {
 		return nil, gerr
@@ -112,7 +97,7 @@ func (m *Manager) startAgent(ctx context.Context, c *hostdv1.StartAgent) (*hostd
 	if serr != nil {
 		return nil, serr
 	}
-	r, err := sess.Exec(ctx, []string{"/bin/sh", "-c", startAgentScript(c.Slug, c.Agent, c.RemoteControl)}, startAgentTimeoutS, "dev")
+	r, err := sess.Exec(ctx, []string{"/bin/sh", "-c", startAgentScript(c.Slug, c.Agent)}, startAgentTimeoutS, "dev")
 	if err != nil {
 		if re, ok := vsockclient.IsRemote(err); ok {
 			return nil, errf(CodeInternal, "guestd Exec: %s: %s", re.Code, re.Message)
@@ -131,6 +116,6 @@ func (m *Manager) startAgent(ctx context.Context, c *hostdv1.StartAgent) (*hostd
 		return nil, errf(CodeInternal, "the agent's window did not open (exit %d)", r.GetExitCode())
 	}
 	existed := strings.HasSuffix(strings.TrimSpace(string(r.GetStdout())), "existed")
-	m.log(g).Info("agent started", "event", "agent_start", "agent", c.Agent, "existed", existed, "remote_control", c.RemoteControl)
+	m.log(g).Info("agent started", "event", "agent_start", "agent", c.Agent, "existed", existed)
 	return &hostdv1.StartAgentResult{Window: c.Agent, Existed: existed}, nil
 }

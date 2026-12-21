@@ -136,6 +136,14 @@ func normalizeThreadDetail(td ThreadDetail) ThreadDetail {
 		td.Queue = q
 	}
 	td.PendingApprovals = nonNilSlice(td.PendingApprovals)
+	if td.CreatedAt == "" {
+		// Threads saved before created_at existed take their first prompt's time.
+		if len(td.Turns) > 0 && td.Turns[0].CreatedAt != "" {
+			td.CreatedAt = td.Turns[0].CreatedAt
+		} else {
+			td.CreatedAt = td.UpdatedAt
+		}
+	}
 	return td
 }
 

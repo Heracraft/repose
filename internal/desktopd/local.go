@@ -83,6 +83,10 @@ func newLocalBackend(version, workspaceURL, localDir string, hub *EventHub) (*lo
 			Mode:     "local",
 			Version:  version,
 		})
+		// End the login panes a previous run of this embedded server left. Its
+		// tmux socket name is derived from its mode, home and project root
+		// (workspace.ResolveAgentLoginTmuxSocket), the same at every start.
+		srv.ReconcileAgentLogins()
 		srv.StartWatchers(ctx)
 		lb.wsServer = srv
 		lb.wsHandler = srv.Handler()
@@ -437,6 +441,14 @@ func (l *localBackend) GetWorkspaceState(w http.ResponseWriter, _ *http.Request)
 
 func (l *localBackend) PutWorkspaceState(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotImplemented, "not_supported", "workspace state sync requires cloud mode", nil)
+}
+
+func (l *localBackend) ListWorkspaceThreads(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusNotImplemented, "not_supported", "the thread index requires cloud mode", nil)
+}
+
+func (l *localBackend) PutWorkspaceThreads(w http.ResponseWriter, _ *http.Request, _ string) {
+	writeError(w, http.StatusNotImplemented, "not_supported", "the thread index requires cloud mode", nil)
 }
 
 func (l *localBackend) buildUpstreamWSURL(targetPath, targetQuery string) string {

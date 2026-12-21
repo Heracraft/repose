@@ -55,6 +55,10 @@ vi.mock('$lib/workspace/store.svelte', () => ({
 	)
 }));
 
+// MachineInspector asks workspaceMode for the project behind a machine (the
+// link to its secrets); the mode module reads the public env.
+vi.mock('$env/dynamic/public', () => ({ env: {} }));
+
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => path
 }));
@@ -75,7 +79,7 @@ vi.mock('$lib/workspace/api', () => ({
 }));
 
 import MachineInspector from './MachineInspector.svelte';
-import MachinePortsSection, { buildUnifiedPorts } from './MachinePortsSection.svelte';
+import MachinePortsSection, { buildForwardExceptions } from './MachinePortsSection.svelte';
 import MachineChromeBridgeSection, {
 	normalizeAllowedHost,
 	type ChromeBridgeSnapshotLike
@@ -106,54 +110,40 @@ function mountComp<Props extends Record<string, unknown>>(
 	};
 }
 
-describe('MachinePortsSection (unified Fable Ports)', () => {
+describe('MachinePortsSection (forwards Preview cannot show)', () => {
 	afterEach(() => {
 		vi.clearAllMocks();
 		document.body.innerHTML = '';
 	});
 
-	it('deduplicates listeningPorts and tunnel forwards by remotePort and filters unlabelled ephemeral/internal forwards', () => {
-		const rows = buildUnifiedPorts(
+	it('keeps only remapped and non-web forwards, and drops internal and unnamed ones', () => {
+		const rows = buildForwardExceptions(
 			[
 				{ port: 4180, title: 'Vite dev', framework: 'vite', process: 'node' },
 				{ port: 5432, process: 'postgres' },
-				{ port: 9227, process: 'repose-webhook' }
+				{ port: 8080, title: 'API', process: 'node' }
 			],
 			[
+				// A web port on its own number is in Preview, not here.
 				{ remotePort: 4180, localPort: 4180, label: 'node' },
-				{ remotePort: 5432, localPort: 15432, label: 'postgres' },
-				// Unlabelled ephemeral port should be dropped when listeningPorts is populated
-				{ remotePort: 49123, localPort: 49123 },
-				// Internal repose process should be dropped
-				{ remotePort: 9228, localPort: 9228, label: 'repose-proxy' },
-				// Labelled user forward not in listeningPorts should be kept
-				{ remotePort: 8080, localPort: 8081, label: 'api-server' },
-				// Duplicate remotePort should be ignored
-				{ remotePort: 8080, localPort: 9090, label: 'dup' }
+				{ remotePort: 5432, localPort: 5432, label: 'postgres' },
+				{ remotePort: 8080, localPort: 8081 },
+				{ remotePort: 8080, localPort: 9090, label: 'dup' },
+				{ remotePort: 49123, localPort: 49124 },
+				{ remotePort: 9228, localPort: 19228, label: 'repose-proxy' },
+				{ remotePort: 9227, localPort: 19227, label: 'webhook' }
 			]
 		);
 
 		expect(rows).toEqual([
-			{ remotePort: 4180, localPort: 4180, label: 'Vite dev', isTcpOnly: false },
-			{ remotePort: 5432, localPort: 15432, label: 'postgres', isTcpOnly: true },
-			{ remotePort: 8080, localPort: 8081, label: 'api-server', isTcpOnly: false }
+			{ remotePort: 5432, localPort: 5432, label: 'postgres' },
+			{ remotePort: 8080, localPort: 8081, label: 'API' }
 		]);
 	});
 
-	it('keeps non-internal forwards when listeningPorts is still empty', () => {
-		const rows = buildUnifiedPorts([], [
-			{ remotePort: 3000, localPort: 3000 },
-			{ remotePort: 9227, localPort: 9227, label: 'webhook' },
-			{ remotePort: 4000, localPort: 4000, label: 'repose-agent' }
-		]);
-
-		expect(rows).toEqual([
-			{ remotePort: 3000, localPort: 3000, label: '', isTcpOnly: false }
-		]);
-	});
-
-	it('renders unified port rows with ghost Preview, TCP label, remapped local port, zero Open locally, and hides reverses when empty', () => {
-		const onOpenPort = vi.fn();
+	it('copies the laptop address of a row and toggles auto-forward', () => {
+		const writeText = vi.fn(async () => {});
+		Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
 		const onToggleAutoForward = vi.fn();
 		const { target, cleanup } = mountComp(MachinePortsSection, {
 			listeningPorts: [
@@ -164,52 +154,21 @@ describe('MachinePortsSection (unified Fable Ports)', () => {
 				autoForwardEnabled: true,
 				forwards: [
 					{ remotePort: 4180, localPort: 4180, label: 'node' },
-					{ remotePort: 5432, localPort: 5433, label: 'postgres' },
-					{ remotePort: 51234, localPort: 51234 }
+					{ remotePort: 5432, localPort: 5433, label: 'postgres' }
 				],
 				reverses: []
 			},
 			isAwake: true,
-			onOpenPort,
 			onToggleAutoForward
 		});
 
 		try {
 			const rows = target.querySelectorAll('.mp-row');
-			expect(rows.length).toBe(2);
-			expect(target.textContent).toContain(':4180');
-			expect(target.textContent).toContain('Web app');
-			// Same-port forwards keep localhost info in the tooltip instead of printing redundant inline text
-			expect(target.textContent).not.toContain('localhost');
-			expect(rows[0].getAttribute('title')).toBe('Forwarded on localhost:4180');
-			expect(rows[0].querySelector('.mp-port-num')?.getAttribute('title')).toBe(
-				'Forwarded on localhost:4180'
-			);
-			expect(rows[0].querySelector('.mp-port-fwd')).toBeNull();
+			expect(rows.length).toBe(1);
+			rows[0].querySelector<HTMLButtonElement>('button')!.click();
+			expect(writeText).toHaveBeenCalledWith('localhost:5433');
 
-			expect(target.textContent).toContain(':5432');
-			const remappedFwd = rows[1].querySelector('.mp-port-fwd');
-			expect(remappedFwd).not.toBeNull();
-			expect(remappedFwd?.getAttribute('title')).toBe('Forwarded to localhost:5433');
-			expect(remappedFwd?.querySelector('.mp-port-arrow')?.textContent).toBe('→');
-			expect(remappedFwd?.querySelector('.ws-mono')?.textContent).toBe(':5433');
-			expect(target.textContent).toContain('TCP');
-			expect(target.textContent).not.toContain(':51234');
-			expect(target.textContent).not.toContain('Open locally');
-			expect(target.textContent).not.toContain('Lent from laptop');
-
-			// Only HTTP port gets Preview button (never Postgres)
-			const previewBtns = target.querySelectorAll<HTMLButtonElement>('.mp-preview-btn');
-			expect(previewBtns.length).toBe(1);
-			expect(previewBtns[0].getAttribute('aria-label')).toBe('Open preview on port 4180');
-			previewBtns[0].click();
-			expect(onOpenPort).toHaveBeenCalledWith(4180);
-
-			// Inline Auto-forward switch in header
-			const autoSwitch = target.querySelector<HTMLButtonElement>(
-				'button[role="switch"][aria-label="Auto-forward ports"]'
-			);
-			expect(autoSwitch).not.toBeNull();
+			const autoSwitch = target.querySelector<HTMLButtonElement>('button[role="switch"]');
 			expect(autoSwitch!.getAttribute('aria-checked')).toBe('true');
 			autoSwitch!.click();
 			expect(onToggleAutoForward).toHaveBeenCalledTimes(1);
@@ -218,7 +177,7 @@ describe('MachinePortsSection (unified Fable Ports)', () => {
 		}
 	});
 
-	it('reveals Lent from laptop sub-list only when reverses exist and calls onRemoveReverse', () => {
+	it('lists lent ports and calls onRemoveReverse', () => {
 		const onRemoveReverse = vi.fn();
 		const { target, cleanup } = mountComp(MachinePortsSection, {
 			listeningPorts: [],
@@ -228,30 +187,24 @@ describe('MachinePortsSection (unified Fable Ports)', () => {
 				reverses: [{ localPort: 5037, remotePort: 5037 }]
 			},
 			isAwake: true,
-			onOpenPort: vi.fn(),
 			onToggleAutoForward: vi.fn(),
 			onRemoveReverse
 		});
 
 		try {
-			expect(target.textContent).toContain('Lent from laptop');
-			expect(target.textContent).toContain(':5037');
-			const stopBtn = target.querySelector<HTMLButtonElement>(
-				'button[aria-label="Stop lending port 5037"]'
-			);
-			expect(stopBtn).not.toBeNull();
-			stopBtn!.click();
+			const rows = target.querySelectorAll('.mp-reverses .mp-row');
+			expect(rows.length).toBe(1);
+			rows[0].querySelector<HTMLButtonElement>('button')!.click();
 			expect(onRemoveReverse).toHaveBeenCalledWith(5037);
 		} finally {
 			cleanup();
 		}
 	});
 
-	it('hides Ports section completely on Web when no listening ports exist', () => {
+	it('renders nothing without tunnel data, as in the browser', () => {
 		const { target, cleanup } = mountComp(MachinePortsSection, {
-			listeningPorts: [],
-			isAwake: true,
-			onOpenPort: vi.fn()
+			listeningPorts: [{ port: 4180, title: 'Web app', process: 'node' }],
+			isAwake: true
 		});
 		try {
 			expect(target.querySelector('section')).toBeNull();
@@ -545,7 +498,7 @@ describe('MachineInspector host extension refresh effect', () => {
 			for (const fn of listeners) fn();
 		};
 
-		const refresh = vi.fn(async (_slug: string) => {
+		const refresh = vi.fn<(slug: string) => Promise<void>>(async () => {
 			// Mimic desktopHost notifying subscribers twice (tunnels + bridge) on refresh
 			notify();
 			await Promise.resolve();

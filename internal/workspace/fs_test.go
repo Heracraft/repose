@@ -885,7 +885,7 @@ func TestFSRawFastPathSkipsWorktreeDiscoveryAndKeepsSecurityInvariants(t *testin
 	}
 
 	// Ensure worktreesCache starts empty.
-	srv.runner.worktreesCache.Forget(srv.repoRoot)
+	srv.runner.worktreesCache.Forget(srv.repoRootPath())
 	rec := doFSReq(t, srv, fmt.Sprintf("/api/v1/machines/%s/fs/raw?path=%s", slug, url.QueryEscape(homeImg)), nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("fast-path /fs/raw status = %d, body = %s", rec.Code, rec.Body.String())
@@ -896,7 +896,7 @@ func TestFSRawFastPathSkipsWorktreeDiscoveryAndKeepsSecurityInvariants(t *testin
 
 	// Verify worktreesCache was never populated by the fast-path absolute request.
 	srv.runner.worktreesCache.mu.Lock()
-	_, cachedAfterAbs := srv.runner.worktreesCache.entries[srv.repoRoot]
+	_, cachedAfterAbs := srv.runner.worktreesCache.entries[srv.repoRootPath()]
 	srv.runner.worktreesCache.mu.Unlock()
 	if cachedAfterAbs {
 		t.Fatalf("expected fast-path absolute /fs/raw to skip DiscoverWorktrees completely")
@@ -925,7 +925,7 @@ func TestFSRawFastPathSkipsWorktreeDiscoveryAndKeepsSecurityInvariants(t *testin
 		t.Fatalf("explicit worktree /fs/raw status = %d, body = %s", recWT.Code, recWT.Body.String())
 	}
 	srv.runner.worktreesCache.mu.Lock()
-	_, cachedAfterWT := srv.runner.worktreesCache.entries[srv.repoRoot]
+	_, cachedAfterWT := srv.runner.worktreesCache.entries[srv.repoRootPath()]
 	srv.runner.worktreesCache.mu.Unlock()
 	if !cachedAfterWT {
 		t.Fatalf("expected explicit worktree /fs/raw to populate runner.worktreesCache")

@@ -6,6 +6,8 @@
 // - invisible Copy buttons on code block headers
 // - broken local/relative <img> elements (naturalWidth === 0)
 // - horizontal viewport overflow on desktop (1440) or mobile (390)
+// - in the dark, a control (field, button, choice card) whose fill is darker
+//   than what it sits on (DECISIONS I-2623: a fill inside a surface steps up)
 import type { Page } from '@playwright/test';
 
 export interface RgbaColor {
@@ -68,8 +70,27 @@ export function srgbChannelDistance(a: RgbaColor, b: RgbaColor): number {
 	return Math.max(Math.abs(a.r - b.r), Math.abs(a.g - b.g), Math.abs(a.b - b.b));
 }
 
+/**
+ * In the dark, lighter is nearer: a control's fill is never darker than the
+ * fill behind it (DECISIONS I-2623). True when both colours are neutral, the
+ * ground is dark and `own` is measurably darker than `behind`. An accent or
+ * status fill is a colour choice and has no step.
+ */
+export function isFillStepDown(own: RgbaColor, behind: RgbaColor): boolean {
+	const chroma = (c: RgbaColor) => Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+	if (chroma(own) > 14 || chroma(behind) > 14) return false;
+	const lb = relativeLuminance(behind);
+	if (lb > 0.18) return false;
+	return (lb + 0.05) / (relativeLuminance(own) + 0.05) > 1.015;
+}
+
 export interface WorkspaceVisualAuditFinding {
-	rule: 'overflow' | 'broken-image' | 'code-surface-separation' | 'button-contrast';
+	rule:
+		| 'overflow'
+		| 'broken-image'
+		| 'code-surface-separation'
+		| 'button-contrast'
+		| 'control-fill-step-down';
 	detail: string;
 }
 
@@ -156,7 +177,36 @@ export async function auditWorkspaceVisualHealth(
 				});
 			}
 
-			return { overflow, brokenImages, codeBlocks, buttons };
+			// Controls that paint a fill of their own: fields, buttons, choice
+			// cards and the rows of a list box.
+			const controls: { label: string; bgStack: string[]; parentBgStack: string[] }[] = [];
+			const seen = new Set<string>();
+			for (const el of Array.from(
+				root.querySelectorAll(
+					'input:not([type="hidden"]), select, textarea, button, label:has(> input), ' +
+						'[role="button"], [role="radio"], [role="checkbox"], [role="switch"], ' +
+						'[role="tab"], [role="option"], [role="combobox"], [role="textbox"]'
+				)
+			)) {
+				const rect = el.getBoundingClientRect();
+				if (rect.width < 14 || rect.height < 14) continue;
+				const cs = getComputedStyle(el);
+				if (cs.visibility === 'hidden' || Number.parseFloat(cs.opacity) < 0.5) continue;
+				const own = cs.backgroundColor;
+				if (!own || own === 'rgba(0, 0, 0, 0)' || own === 'transparent') continue;
+				const classes = Array.from(el.classList)
+					.filter((c) => !/^(s-|svelte-)/.test(c))
+					.slice(0, 3)
+					.join('.');
+				const label = el.tagName.toLowerCase() + (classes ? `.${classes}` : '');
+				const parentBgStack = effectiveBg(el.parentElement);
+				const key = `${label}|${own}|${parentBgStack.join('|')}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				controls.push({ label, bgStack: effectiveBg(el), parentBgStack });
+			}
+
+			return { overflow, brokenImages, codeBlocks, buttons, controls };
 		},
 		{ sel: rootSelector }
 	);
@@ -214,6 +264,19 @@ export async function auditWorkspaceVisualHealth(
 			findings.push({
 				rule: 'button-contrast',
 				detail: `Button "${btn.label}" text contrast ${ratio.toFixed(2)}:1 < ${minButtonTextContrast}:1`
+			});
+		}
+	}
+
+	const hex = (c: RgbaColor) =>
+		'#' + [c.r, c.g, c.b].map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+	for (const control of raw.controls) {
+		const behind = resolveStack(control.parentBgStack);
+		const own = resolveStack(control.bgStack);
+		if (isFillStepDown(own, behind)) {
+			findings.push({
+				rule: 'control-fill-step-down',
+				detail: `${control.label} is ${hex(own)} on ${hex(behind)}: darker than what it sits on. In the dark a control steps up; use var(--hk-field) (Workspace: var(--ws-surface-subtle)), not a page or chrome colour.`
 			});
 		}
 	}

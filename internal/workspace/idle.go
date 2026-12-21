@@ -252,7 +252,7 @@ func (r *ThreadRunner) HasActiveTurns() bool {
 
 // HasBusyWork reports whether the server has any active work that must NOT be
 // interrupted by a hot-swap drain (active agent turns, agy ACP turns, open PTY
-// WebSockets, or open browser WebSockets). Idle SSE clients are excluded
+// WebSockets, open browser WebSockets, or a live agent login attempt). Idle SSE clients are excluded
 // because EventSource reconnects automatically.
 func (s *Server) HasBusyWork() bool {
 	if s == nil {
@@ -264,7 +264,18 @@ func (s *Server) HasBusyWork() bool {
 	if s.ptySessions.Load() > 0 || s.browserSessions.Load() > 0 {
 		return true
 	}
-	return false
+	// A live agent login holds a CLI's sign-in in a tmux pane. A drain or an
+	// idle exit would end it under the person; its 15-minute life bounds the
+	// wait.
+	return s.agentLogins.LiveAttempts() > 0
+}
+
+// LiveAgentLogins returns the number of agent login attempts in progress.
+func (s *Server) LiveAgentLogins() int {
+	if s == nil {
+		return 0
+	}
+	return s.agentLogins.LiveAttempts()
 }
 
 // HasActiveWork reports whether the server has any connected SSE subscribers,

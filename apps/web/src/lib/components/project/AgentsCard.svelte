@@ -1,58 +1,59 @@
 <!--
-  The agents running on the machine, from the newest signals (I-157,
-  I-837): one hairline row each, its name, its tmux window (or "no
-  terminal" for an agent outside one, Claude Desktop's, I-1676, with when it
-  started when two of one name have none, I-1784) and its state
-  as a dot and a word (working, needs input or idle from an agent's
-  hooks, running for one without hooks, I-694, any other word as the api
-  sends it). An agent that needs input and has a question waiting links
-  to it on this page. A message for one is written under Messages, above
-  (I-1604; the Say field this card had, I-1220, gave way to it). Under
-  them, how many SSH sessions and terminal clients are attached, while
-  any are. The head's right end holds the section's one action (Start
-  agent). The page draws this only while the machine runs.
+  The agents on the machine you can attach to or message from this page
+  (I-2615), from the newest signals (I-157, I-837): one hairline row each,
+  its name, its tmux window (or "no terminal" for a Claude Code outside
+  one that takes a message through its inbox, I-1676, I-1766, with when
+  it started when two of one name have none, I-1784) and its state as a
+  dot and a word (working, needs input or idle from an agent's hooks,
+  running for one without hooks, I-694, any other word as the api sends
+  it). An agent that needs input and has a question waiting links to it on
+  this page. A message for one is written under Messages (I-1604). A
+  Workspace thread is not listed here: Threads has it. Under the rows, how
+  many SSH sessions and terminal clients are attached, a figure of zero
+  left out. The page draws this only while the machine runs one of them.
 -->
 <script lang="ts">
-	import type { Snippet } from 'svelte';
 	import { agentStateLabel } from '$lib/format';
 	import { agentTone } from '$lib/components/projects/agentTone';
-	import { noTerminal, type Question, type Signals } from '$lib/api/types';
+	import { noTerminal, type AgentSignal, type Question, type Signals } from '$lib/api/types';
 	import { startedTag } from '$lib/agentNames';
 
 	let {
+		agents,
 		signals,
 		questions = [],
-		rest,
-		action
+		rest
 	}: {
+		/** The agents this page can reach (thread.ts splitAgents' `listed`). */
+		agents: AgentSignal[];
+		/** For the session figures under the rows. */
 		signals?: Signals;
 		questions?: Question[];
 		/** Resting tier of the machine so agents never read 'idle' on a frozen/paused machine. */
 		rest?: 'paused' | 'frozen';
-		/** The head's one button. */
-		action?: Snippet;
 	} = $props();
-
-	let agents = $derived(signals?.agents ?? []);
 
 	function asking(agent: string, window: string): boolean {
 		return questions.some((q) => q.agent === agent || (!!q.window && q.window === window));
 	}
 
 	const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+	/** "1 SSH session", "2 SSH sessions, 1 tmux client"; a zero figure is left out. */
+	let sessions = $derived(
+		[
+			signals?.ssh_sessions ? plural(signals.ssh_sessions, 'SSH session', 'SSH sessions') : '',
+			signals?.tmux_clients ? plural(signals.tmux_clients, 'tmux client', 'tmux clients') : ''
+		]
+			.filter(Boolean)
+			.join(', ')
+	);
 </script>
 
 <section class="hk-section" aria-labelledby="agents-title" data-testid="agents-card">
 	<div class="hk-section-head">
 		<h2 id="agents-title" class="hk-h2-app">Agents</h2>
-		{@render action?.()}
 	</div>
-	{#if agents.length === 0}
-		<div class="hk-empty-row" data-testid="agents-none">
-			<span>You have no agent running.</span>
-		</div>
-	{/if}
-	<ul class="agents" class:agents--none={agents.length === 0}>
+	<ul class="agents">
 		{#each agents as a, i (`${a.agent}-${a.window}-${a.agent_id ?? ''}-${i}`)}
 			{@const label = rest ?? agentStateLabel(a.state)}
 			{@const working = !rest && a.state === 'working'}
@@ -94,14 +95,8 @@
 			</li>
 		{/each}
 	</ul>
-	{#if signals && signals.ssh_sessions + signals.tmux_clients > 0}
-		<p class="foot">
-			{plural(signals.ssh_sessions, 'SSH session', 'SSH sessions')}, {plural(
-				signals.tmux_clients,
-				'tmux client',
-				'tmux clients'
-			)}
-		</p>
+	{#if sessions}
+		<p class="foot" data-testid="agents-sessions">{sessions}</p>
 	{/if}
 </section>
 
@@ -111,9 +106,6 @@
 		padding: 0;
 		list-style: none;
 		border-bottom: 1px solid var(--hk-hairline);
-	}
-	.agents--none {
-		display: none;
 	}
 	.agent {
 		padding: var(--hk-row-y) 0;

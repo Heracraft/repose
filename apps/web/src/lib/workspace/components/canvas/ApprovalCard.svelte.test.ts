@@ -95,8 +95,7 @@ describe('ApprovalCard', () => {
 		expect(target.textContent).toContain('claude asks');
 		expect(target.textContent).toContain('ap-evt_52331');
 		expect(target.textContent).toContain('DRW essay');
-		expect(target.textContent).not.toContain('Allow once');
-		expect(target.textContent).not.toContain('Allow command');
+		expect(target.querySelector('.approval-pair')).toBeNull();
 		expect(target.textContent).not.toContain('Deny');
 
 		const textarea = target.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your answer"]');
@@ -154,7 +153,7 @@ describe('ApprovalCard', () => {
 		});
 		const c1 = mountCard(yesNo);
 		expect(c1.target.querySelector('textarea')).toBeNull();
-		expect(c1.target.textContent).not.toContain('Allow once');
+		expect(c1.target.querySelector('.approval-pair')).toBeNull();
 		expect(c1.target.textContent).not.toContain('Deny');
 
 		const btns1 = Array.from(c1.target.querySelectorAll('button')).map((b) => b.textContent?.trim());
@@ -234,7 +233,7 @@ describe('ApprovalCard', () => {
 		cleanup();
 	});
 
-	it('keeps connector_grant and tool_exec Allow / Deny controls untouched', async () => {
+	it('grants a connector for the duration picked in the segmented control', async () => {
 		const grantApproval = makeApproval({
 			id: 'g-1',
 			kind: 'connector_grant',
@@ -245,24 +244,40 @@ describe('ApprovalCard', () => {
 			reason: 'Push branch and open PR'
 		});
 		const c1 = mountCard(grantApproval, true);
-		expect(c1.target.textContent).toContain('Allow github');
-		expect(c1.target.textContent).toContain('repo:edit:Heracraft/repose-internal');
-		expect(c1.target.textContent).toContain('Deny');
-		expect(c1.target.textContent).toContain('Allow 1h');
-		const allowGrantBtn = Array.from(c1.target.querySelectorAll('button')).find((b) =>
-			b.textContent?.includes('Allow 1h')
-		)!;
-		allowGrantBtn.click();
+		const radios = Array.from(c1.target.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+		expect(radios.filter((r) => r.getAttribute('aria-checked') === 'true')).toHaveLength(1);
+		const pair = Array.from(c1.target.querySelectorAll<HTMLButtonElement>('.approval-pair button'));
+		expect(pair).toHaveLength(2);
+		// The duration lives in the segmented control only.
+		for (const btn of pair) {
+			expect(btn.querySelector('span')?.textContent).not.toMatch(/\d/);
+		}
+
+		radios[radios.length - 1].click();
+		flushSync();
+		expect(radios[radios.length - 1].getAttribute('aria-checked')).toBe('true');
+		pair[1].click();
 		await Promise.resolve();
 		expect(mockStore.decideApproval).toHaveBeenCalledWith(
 			'kanali',
 			'g-1',
 			'grant',
-			3600,
+			28800,
 			'repo:edit:Heracraft/repose-internal'
 		);
 		c1.unmount();
 
+		const fixed = mountCard(
+			makeApproval({ id: 'g-2', kind: 'connector_grant', connector: 'aws', duration_s: 7200, fixed_duration: true })
+		);
+		expect(fixed.target.querySelector('[role="radiogroup"]')).toBeNull();
+		fixed.target.querySelectorAll<HTMLButtonElement>('.approval-pair button')[0].click();
+		await Promise.resolve();
+		expect(mockStore.decideApproval).toHaveBeenLastCalledWith('kanali', 'g-2', 'deny', undefined, undefined);
+		fixed.unmount();
+	});
+
+	it('allows a tool once by default and for the session when picked, from the button and from Option+Y', async () => {
 		const toolApproval = makeApproval({
 			id: 't-1',
 			kind: 'tool_exec',
@@ -271,11 +286,25 @@ describe('ApprovalCard', () => {
 			reason: 'Clean build output'
 		});
 		const c2 = mountCard(toolApproval, true);
-		expect(c2.target.textContent).toContain('Allow command');
 		expect(c2.target.textContent).toContain('rm -rf dist');
-		expect(c2.target.textContent).toContain('Deny');
-		expect(c2.target.textContent).toContain('Allow once');
-		expect(c2.target.textContent).toContain('Allow session');
+		const radios = Array.from(c2.target.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+		expect(radios).toHaveLength(2);
+		const allow = c2.target.querySelectorAll<HTMLButtonElement>('.approval-pair button')[1];
+		allow.click();
+		await Promise.resolve();
+		expect(mockStore.decideApproval).toHaveBeenLastCalledWith('kanali', 't-1', 'allow_once', undefined, undefined);
+		await Promise.resolve();
+		flushSync();
+
+		radios[1].click();
+		flushSync();
+		mockStore.activePendingApprovals = [toolApproval];
+		const unbind = bindWorkspaceShortcuts();
+		window.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'y', code: 'KeyY', altKey: true, bubbles: true })
+		);
+		expect(mockStore.decideApproval).toHaveBeenLastCalledWith('kanali', 't-1', 'allow_session', undefined, undefined);
+		unbind();
 		c2.unmount();
 	});
 

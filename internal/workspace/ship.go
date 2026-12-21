@@ -253,8 +253,8 @@ func (s *Server) GetGitBranches(ctx context.Context, machine, requestedWorktree 
 	ctx, cancel := context.WithTimeout(ctx, gitBranchListTimeout)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRootPath())
 
 	top, _, isGit := resolveGitDirs(ctx, target)
 	if !isGit {
@@ -461,7 +461,7 @@ func (s *Server) CreateGitWorktree(ctx context.Context, machine string, req Crea
 	ctx, cancel := context.WithTimeout(ctx, gitWorktreeTimeout)
 	defer cancel()
 
-	primaryTop, _, ok := resolveGitDirs(ctx, s.repoRoot)
+	primaryTop, _, ok := resolveGitDirs(ctx, s.repoRootPath())
 	if !ok {
 		return CreateWorktreeResponse{}, errors.New("repository is not a git checkout")
 	}
@@ -531,7 +531,7 @@ func (s *Server) CreateGitWorktree(ctx context.Context, machine string, req Crea
 	s.gitCache.Forget(machine)
 	s.filesCache.Forget(primaryTop)
 	if s.runner != nil && s.runner.worktreesCache != nil {
-		s.runner.worktreesCache.Forget(s.repoRoot)
+		s.runner.worktreesCache.Forget(s.repoRootPath())
 	}
 	worktrees := DiscoverWorktrees(ctx, primaryTop)
 	created := Worktree{
@@ -574,8 +574,8 @@ func (s *Server) CheckoutGitBranch(ctx context.Context, machine string, req Chec
 	ctx, cancel := context.WithTimeout(ctx, gitWorktreeTimeout)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRootPath())
 	top, _, ok := resolveGitDirs(ctx, target)
 	if !ok {
 		return CheckoutBranchResponse{}, errors.New("directory is not a git repository")
@@ -632,7 +632,7 @@ func (s *Server) CheckoutGitBranch(ctx context.Context, machine string, req Chec
 	s.syncWorktreeBranchToThreads(machine, top, branch)
 	s.gitCache.Forget(machine)
 	if s.runner != nil && s.runner.worktreesCache != nil {
-		s.runner.worktreesCache.Forget(s.repoRoot)
+		s.runner.worktreesCache.Forget(s.repoRootPath())
 	}
 	s.broker.Publish(WorkspaceEvent{Type: "git.updated", Machine: machine})
 	s.log.Info("git branch checked out",
@@ -658,7 +658,7 @@ func (s *Server) syncWorktreeBranchToThreads(machine, worktreePath, branch strin
 		}
 		wt := td.Worktree
 		if wt == "" {
-			wt = s.repoRoot
+			wt = s.repoRootPath()
 		}
 		if canonicalRepoPath(wt) == want {
 			td.Branch = branch
@@ -683,8 +683,8 @@ func (s *Server) ShipGit(ctx context.Context, machine string, req GitShipRequest
 	ctx, cancel := context.WithTimeout(ctx, gitShipTimeout)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRootPath())
 
 	if action == "init" {
 		unlock := s.checkpoints.lockPath(target)
@@ -696,7 +696,7 @@ func (s *Server) ShipGit(ctx context.Context, machine string, req GitShipRequest
 		}
 		s.gitCache.Forget(machine)
 		if s.runner != nil && s.runner.worktreesCache != nil {
-			s.runner.worktreesCache.Forget(s.repoRoot)
+			s.runner.worktreesCache.Forget(s.repoRootPath())
 		}
 		s.broker.Publish(WorkspaceEvent{Type: "git.updated", Machine: machine})
 		return GitShipResponse{
@@ -728,7 +728,7 @@ func (s *Server) ShipGit(ctx context.Context, machine string, req GitShipRequest
 		}
 		s.gitCache.Forget(machine)
 		if s.runner != nil && s.runner.worktreesCache != nil {
-			s.runner.worktreesCache.Forget(s.repoRoot)
+			s.runner.worktreesCache.Forget(s.repoRootPath())
 		}
 		s.broker.Publish(WorkspaceEvent{Type: "git.updated", Machine: machine})
 	}()

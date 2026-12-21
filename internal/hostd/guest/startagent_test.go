@@ -49,9 +49,9 @@ esac
 	return bin, state
 }
 
-func runStartAgent(t *testing.T, bin, home, slug, agent string, rc bool) (string, int) {
+func runStartAgent(t *testing.T, bin, home, slug, agent string) (string, int) {
 	t.Helper()
-	cmd := exec.Command("/bin/sh", "-c", startAgentScript(slug, agent, rc))
+	cmd := exec.Command("/bin/sh", "-c", startAgentScript(slug, agent))
 	jq, _ := exec.LookPath("jq")
 	path := bin + ":/usr/bin:/bin"
 	if jq != "" {
@@ -69,13 +69,13 @@ func runStartAgent(t *testing.T, bin, home, slug, agent string, rc bool) (string
 
 // TestStartAgentScript runs StartAgent's shell against stub commands
 // (DECISIONS I-1702): it opens the agent's window in the checkout with
-// the login PATH, answers existed the second time, writes the Remote
-// Control switch only when asked, and refuses a herdr machine and a
-// session that never comes.
+// the login PATH, answers existed the second time, never writes the
+// Remote Control switch (DECISIONS I-2614), and refuses a herdr machine
+// and a session that never comes.
 func TestStartAgentScript(t *testing.T) {
 	home := t.TempDir()
 	bin, state := stubBin(t, home, true)
-	out, code := runStartAgent(t, bin, home, "todo-app", "codex", false)
+	out, code := runStartAgent(t, bin, home, "todo-app", "codex")
 	if code != 0 || strings.TrimSpace(out) != "started" {
 		t.Fatalf("first start: exit %d, %q", code, out)
 	}
@@ -83,27 +83,26 @@ func TestStartAgentScript(t *testing.T) {
 	if !strings.HasPrefix(string(opened), "codex "+home+"/todo-app "+bin+":/login/path") {
 		t.Fatalf("opened %q, want codex in the checkout with the login PATH", opened)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".repose", "remote-control")); !os.IsNotExist(err) {
-		t.Fatalf("the Remote Control switch was written without being asked for: %v", err)
-	}
-	out, code = runStartAgent(t, bin, home, "todo-app", "codex", false)
+	out, code = runStartAgent(t, bin, home, "todo-app", "codex")
 	if code != 0 || strings.TrimSpace(out) != "existed" {
 		t.Fatalf("second start: exit %d, %q, want existed", code, out)
 	}
 	if b, _ := os.ReadFile(filepath.Join(state, "windows")); strings.Count(string(b), "codex") != 1 {
 		t.Fatalf("windows %q, want one codex", b)
 	}
-	out, code = runStartAgent(t, bin, home, "todo-app", "claude", true)
+	out, code = runStartAgent(t, bin, home, "todo-app", "claude")
 	if code != 0 || strings.TrimSpace(out) != "started" {
-		t.Fatalf("claude with remote control: exit %d, %q", code, out)
+		t.Fatalf("claude: exit %d, %q", code, out)
 	}
-	if b, err := os.ReadFile(filepath.Join(home, ".repose", "remote-control")); err != nil || string(b) != "on\n" {
-		t.Fatalf("the switch holds %q (%v), want on", b, err)
+	// Remote Control left (I-2614): no start writes its switch, and a
+	// switch a laptop turned on earlier stays as that laptop left it.
+	if _, err := os.Stat(filepath.Join(home, ".repose", "remote-control")); !os.IsNotExist(err) {
+		t.Fatalf("a start wrote the Remote Control switch: %v", err)
 	}
 
 	// No session within the wait: exit 3, which hostd answers no_terminal.
 	// The wait is 60 s, so this case runs with a short one.
-	short := strings.Replace(startAgentScript("todo-app", "pi", false), `-lt 120`, `-lt 2`, 1)
+	short := strings.Replace(startAgentScript("todo-app", "pi"), `-lt 120`, `-lt 2`, 1)
 	nb, _ := stubBin(t, home, false)
 	cmd := exec.Command("/bin/sh", "-c", short)
 	cmd.Env = []string{"HOME=" + home, "PATH=" + nb + ":/usr/bin:/bin"}
@@ -113,7 +112,7 @@ func TestStartAgentScript(t *testing.T) {
 
 	// agy on a base that has none: exit 5, before any window opens; with
 	// an agy on the login PATH it opens as any other (I-1762).
-	if _, code := runStartAgent(t, bin, home, "todo-app", "agy", false); code != startAgentExitMissing {
+	if _, code := runStartAgent(t, bin, home, "todo-app", "agy"); code != startAgentExitMissing {
 		t.Fatalf("agy missing: exit %d, want %d", code, startAgentExitMissing)
 	}
 	if b, _ := os.ReadFile(filepath.Join(state, "windows")); strings.Contains(string(b), "agy") {
@@ -122,17 +121,20 @@ func TestStartAgentScript(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if out, code := runStartAgent(t, bin, home, "todo-app", "agy", false); code != 0 || strings.TrimSpace(out) != "started" {
+	if out, code := runStartAgent(t, bin, home, "todo-app", "agy"); code != 0 || strings.TrimSpace(out) != "started" {
 		t.Fatalf("agy: exit %d, %q", code, out)
 	}
 
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("no jq here for the herdr case")
 	}
+	if err := os.MkdirAll(filepath.Join(home, ".repose"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(home, ".repose", "project.json"), []byte(`{"slug":"todo-app","multiplexer":"herdr"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, code := runStartAgent(t, bin, home, "todo-app", "gemini", false); code != startAgentExitHerdr {
+	if _, code := runStartAgent(t, bin, home, "todo-app", "gemini"); code != startAgentExitHerdr {
 		t.Fatalf("herdr: exit %d, want %d", code, startAgentExitHerdr)
 	}
 }

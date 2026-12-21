@@ -1202,3 +1202,36 @@ func TestLocalProxyWorkspaceStripsUpstreamCORSAndPreservesBinaryHeaders(t *testi
 		t.Fatalf("binary payload mismatch: got %x, want %x", body, pngPayload)
 	}
 }
+
+// TestLocalEmbeddedAgentLoginSocketIsItsOwn: the desktop app's local mode
+// embeds the workspace server. Its agent-login tmux socket, on which it runs
+// kill-server at start to clear its own leftover panes, has a name derived
+// from its mode, home and project root: the same at every start of the app
+// on that project, another for another project, and never the name the
+// machine's own daemon holds on a repose machine.
+func TestLocalEmbeddedAgentLoginSocketIsItsOwn(t *testing.T) {
+	const production = "repose-agent-login"
+	socketOf := func(dir string) string {
+		t.Helper()
+		lb, err := newLocalBackend("0.1.0-test", "", dir, NewEventHub())
+		if err != nil {
+			t.Fatalf("newLocalBackend: %v", err)
+		}
+		defer lb.Close()
+		if lb.wsServer == nil {
+			t.Fatal("local mode did not embed a workspace server")
+		}
+		return lb.wsServer.AgentLoginTmuxSocket()
+	}
+	project, other := t.TempDir(), t.TempDir()
+	first, again, second := socketOf(project), socketOf(project), socketOf(other)
+	if first == production || !strings.HasPrefix(first, production+"-") {
+		t.Fatalf("the embedded server's socket name is %q, want a derived one", first)
+	}
+	if first != again {
+		t.Errorf("the name changed between two starts on one project: %q then %q", first, again)
+	}
+	if first == second {
+		t.Errorf("two projects share the socket name %q", first)
+	}
+}

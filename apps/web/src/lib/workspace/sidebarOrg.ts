@@ -27,6 +27,7 @@ export interface ThreadGroup {
 
 export interface SidebarOrgState {
 	version: 1;
+	/** Round-trips for older clients; the rail no longer reads it (DECISIONS I-2621). */
 	sortMode: RailSortMode;
 	showWorkingShelf: boolean;
 	groups: ThreadGroup[];
@@ -902,11 +903,32 @@ export function threadCreatedAtIso(thread: ThreadSummary): string {
 	return thread.created_at || thread.trigger_origin?.received_at || thread.updated_at;
 }
 
-export function compareThreads(
-	a: ThreadSummary,
-	b: ThreadSummary,
-	sortMode: RailSortMode
-): number {
+function isoMs(iso: string | undefined): number {
+	if (!iso) return Number.NaN;
+	return Date.parse(iso);
+}
+
+/**
+ * A thread's place in the rail, newest first (DECISIONS I-2621). A row stays
+ * where it is while its agent works: the place comes from where the owner
+ * dropped it, or else from when the thread was created or last came back
+ * from settled. updated_at only counts for threads from a server too old to
+ * send created_at.
+ */
+export function threadRailPlace(thread: ThreadSummary): number {
+	if (typeof thread.rail_position === 'number' && thread.rail_position > 0) {
+		return thread.rail_position;
+	}
+	const created = isoMs(threadCreatedAtIso(thread));
+	const reopened = isoMs(thread.unsettled_at);
+	const place = Math.max(
+		Number.isFinite(created) ? created : 0,
+		Number.isFinite(reopened) ? reopened : 0
+	);
+	return place;
+}
+
+export function compareThreads(a: ThreadSummary, b: ThreadSummary): number {
 	const aSettled = a.settled || a.bucket === 'settled';
 	const bSettled = b.settled || b.bucket === 'settled';
 	if (aSettled !== bSettled) return aSettled ? 1 : -1;
@@ -914,23 +936,42 @@ export function compareThreads(
 	// Pinned threads always anchor on top among open threads.
 	if (!aSettled && a.pinned !== b.pinned) return a.pinned ? -1 : 1;
 
-	const aStamp = sortMode === 'created_at' ? threadCreatedAtIso(a) : a.updated_at;
-	const bStamp = sortMode === 'created_at' ? threadCreatedAtIso(b) : b.updated_at;
-	const aMs = Date.parse(aStamp);
-	const bMs = Date.parse(bStamp);
-	if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
-		return bMs - aMs;
-	}
-	const cmp = bStamp.localeCompare(aStamp);
-	if (cmp !== 0) return cmp;
+	const diff = threadRailPlace(b) - threadRailPlace(a);
+	if (diff !== 0) return diff;
+	const am = a.machine ?? '';
+	const bm = b.machine ?? '';
+	if (am !== bm) return am.localeCompare(bm);
 	return a.id.localeCompare(b.id);
 }
 
-export function sortThreadsForMode(
-	threads: ThreadSummary[],
-	sortMode: RailSortMode
-): ThreadSummary[] {
-	return [...threads].sort((a, b) => compareThreads(a, b, sortMode));
+export function sortThreadsForRail(threads: ThreadSummary[]): ThreadSummary[] {
+	return [...threads].sort(compareThreads);
+}
+
+/**
+ * The rail_position that puts `draggedKey` just before or after `targetKey`
+ * in `list` (a list already in rail order). Returns null when the drop
+ * would not move the thread.
+ */
+export function railPositionForDrop(
+	list: ThreadSummary[],
+	draggedKey: string,
+	targetKey: string,
+	where: 'before' | 'after'
+): number | null {
+	if (draggedKey === targetKey) return null;
+	const others = list.filter((t) => threadKeyOf(t) !== draggedKey);
+	const targetIdx = others.findIndex((t) => threadKeyOf(t) === targetKey);
+	if (targetIdx < 0) return null;
+	const insertAt = where === 'before' ? targetIdx : targetIdx + 1;
+	const draggedIdx = list.findIndex((t) => threadKeyOf(t) === draggedKey);
+	if (draggedIdx >= 0 && draggedIdx === insertAt) return null;
+	const above = insertAt > 0 ? threadRailPlace(others[insertAt - 1]) : null;
+	const below = insertAt < others.length ? threadRailPlace(others[insertAt]) : null;
+	if (above === null && below === null) return null;
+	if (above === null) return (below as number) + 1;
+	if (below === null) return above > 1 ? above - 1 : above / 2;
+	return (above + below) / 2;
 }
 
 export function matchesThreadSearch(
@@ -1019,7 +1060,6 @@ export interface GroupSection {
 export function buildGroupsView(
 	groups: ThreadGroup[],
 	openThreads: ThreadSummary[],
-	sortMode: RailSortMode,
 	query: string,
 	statusCtx: StatusContext
 ): {
@@ -1053,7 +1093,7 @@ export function buildGroupsView(
 		if (trimmedQuery && filteredMembers.length === 0 && !groupNameMatches) {
 			continue;
 		}
-		const sortedMembers = sortThreadsForMode(filteredMembers, sortMode);
+		const sortedMembers = sortThreadsForRail(filteredMembers);
 		sections.push({
 			group,
 			threads: sortedMembers,
@@ -1068,7 +1108,7 @@ export function buildGroupsView(
 
 	return {
 		sections,
-		ungrouped: sortThreadsForMode(ungroupedFiltered, sortMode)
+		ungrouped: sortThreadsForRail(ungroupedFiltered)
 	};
 }
 
@@ -1081,7 +1121,6 @@ export interface RecentShelves {
 
 export function buildRecentShelves(
 	allThreads: ThreadSummary[],
-	sortMode: RailSortMode,
 	showWorkingShelf: boolean,
 	query: string,
 	statusCtx: StatusContext
@@ -1113,11 +1152,104 @@ export function buildRecentShelves(
 	}
 
 	return {
-		pinned: sortThreadsForMode(pinned, sortMode),
-		active: sortThreadsForMode(active, sortMode),
-		working: sortThreadsForMode(working, sortMode),
-		settled: sortThreadsForMode(settled, sortMode)
+		pinned: sortThreadsForRail(pinned),
+		active: sortThreadsForRail(active),
+		working: sortThreadsForRail(working),
+		settled: sortThreadsForRail(settled)
 	};
+}
+
+/**
+ * Status memory for the phone inbox, where the list replaces the open thread.
+ * Pass `justLeftThreadKey` only on the pass that runs as the reader arrives: that
+ * thread counts as seen once. On later passes no thread is open, so a thread that
+ * finishes while the reader looks at the list is recorded as unread.
+ */
+export function syncInboxThreadMemory(
+	state: SidebarOrgState,
+	threads: ThreadSummary[],
+	nowMs: number,
+	justLeftThreadKey?: string,
+	isThreadResting?: (thread: ThreadSummary) => boolean
+): SidebarOrgState {
+	const next = syncThreadStatusMemory(state, threads, nowMs, justLeftThreadKey, isThreadResting);
+	if (!justLeftThreadKey) return next;
+	const left = threads.find((t) => threadKeyOf(t) === justLeftThreadKey);
+	return syncActiveThreadVisited(next, justLeftThreadKey, left?.updated_at, true, nowMs);
+}
+
+export const INBOX_IDLE_INITIAL_PAGE = 30;
+
+export interface InboxShelves {
+	/** Pinned open threads, whatever their status: a pin is the reader's own priority. */
+	pinned: ThreadSummary[];
+	/** Threads an agent is working in right now. */
+	working: ThreadSummary[];
+	/** Threads that changed since the reader last opened them: waiting, failed, then finished. */
+	unread: ThreadSummary[];
+	/** Open threads with nothing new: the agent waits for the reader's next message. */
+	idle: ThreadSummary[];
+	settled: ThreadSummary[];
+}
+
+/**
+ * Phone inbox shelves, ordered by what the reader has to act on. A thread changes
+ * shelf when it starts, stops or is read. Inside a shelf rows keep their rail place
+ * (DECISIONS I-2621), so nothing reorders while an agent works.
+ */
+export function buildInboxShelves(
+	allThreads: ThreadSummary[],
+	statusCtx: StatusContext
+): InboxShelves {
+	const pinned: ThreadSummary[] = [];
+	const working: ThreadSummary[] = [];
+	const unread: { thread: ThreadSummary; priority: number }[] = [];
+	const idle: ThreadSummary[] = [];
+	const settled: ThreadSummary[] = [];
+
+	for (const thread of allThreads) {
+		if (thread.settled || thread.bucket === 'settled') {
+			settled.push(thread);
+			continue;
+		}
+		if (thread.pinned) {
+			pinned.push(thread);
+			continue;
+		}
+		const st = resolveThreadStatus(thread, statusCtx);
+		if (st.kind === 'working') {
+			working.push(thread);
+		} else if (st.kind === 'idle') {
+			idle.push(thread);
+		} else {
+			unread.push({ thread, priority: st.priority });
+		}
+	}
+
+	unread.sort((a, b) => b.priority - a.priority || compareThreads(a.thread, b.thread));
+
+	return {
+		pinned: sortThreadsForRail(pinned),
+		working: sortThreadsForRail(working),
+		unread: unread.map((entry) => entry.thread),
+		idle: sortThreadsForRail(idle),
+		settled: sortThreadsForRail(settled)
+	};
+}
+
+/**
+ * The one line a phone row shows under its title, or '' when the title says enough.
+ * Working rows say what the agent is doing, failed rows say why.
+ */
+export function resolveThreadDetailLine(
+	thread: ThreadSummary,
+	status: ResolvedThreadStatus
+): string {
+	const line = (thread.status_line ?? '').trim();
+	if (status.kind === 'working') return line;
+	if (status.kind === 'failed') return (thread.last_error ?? '').trim() || line || status.label;
+	if (status.kind === 'approval' || status.kind === 'input') return line || status.label;
+	return '';
 }
 
 // ---------- Keyboard Tree Navigation & Focus Recovery ----------

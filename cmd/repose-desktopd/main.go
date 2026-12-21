@@ -116,7 +116,7 @@ func run(args []string) int {
 		_ = os.Stdout.Sync()
 	}
 
-	logger.Info("repose-desktopd ready", "mode", info.Mode, "addr", info.Addr, "pid", info.PID)
+	logger.Info("repose-desktopd ready", "event", "ready", "mode", info.Mode, "addr", info.Addr, "pid", info.PID)
 
 	// Reclaim transient startup allocations back to the OS once initial boot settles.
 	go func() {
@@ -138,15 +138,15 @@ func run(args []string) int {
 
 	select {
 	case sig := <-sigCh:
-		logger.Info("repose-desktopd shutting down", "signal", sig.String())
+		logger.Info("repose-desktopd shutting down", "event", "shutdown", "signal", sig.String())
 	case <-parentGone:
-		logger.Info("repose-desktopd parent exited, shutting down", "parent_pid", parentPID)
+		logger.Info("repose-desktopd parent exited, shutting down", "event", "parent_exited", "parent_pid", parentPID)
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("shutdown error", "err", err.Error())
+		logger.Error("shutdown error", "event", "shutdown_fail", "err", err.Error())
 		return 1
 	}
 	return 0

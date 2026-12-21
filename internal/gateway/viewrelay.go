@@ -709,20 +709,6 @@ func (p *workspaceSSHPool) evictAndRelease(key string, e *workspaceSSHEntry) {
 	p.mu.Unlock()
 }
 
-func (p *workspaceSSHPool) sweep() {
-	now := p.clock()
-	p.mu.Lock()
-	for k, e := range p.entries {
-		if e.active == 0 && !e.idleSince.IsZero() && now.Sub(e.idleSince) >= p.idleTTL {
-			delete(p.entries, k)
-			e.evicted = true
-			p.stopTimerLocked(e)
-			p.closeEntryAsyncLocked(e)
-		}
-	}
-	p.mu.Unlock()
-}
-
 func (p *workspaceSSHPool) armIdleTimerLocked(key string, e *workspaceSSHEntry) {
 	p.stopTimerLocked(e)
 	ttl := p.idleTTL

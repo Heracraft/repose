@@ -40,6 +40,10 @@ func TestMain(m *testing.M) {
 	// environment and guest-mode tests set them explicitly (DECISIONS I-2583).
 	_ = os.Unsetenv(envInGuest)
 	_ = os.Unsetenv(envProject)
+	// git reads /etc/gitconfig under every HOME. On a repose machine with
+	// the GitHub connector it rewrites git@github.com: to HTTPS, and six
+	// sync tests then read a remote the test never wrote (2026-12-21).
+	_ = os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	// A developer who moved their Claude config would otherwise have the
 	// carry tests read it instead of the test home's ~/.claude.
 	_ = os.Unsetenv("CLAUDE_CONFIG_DIR")

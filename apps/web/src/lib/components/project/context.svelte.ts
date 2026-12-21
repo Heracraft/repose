@@ -63,6 +63,12 @@ export class ProjectState {
 	 */
 	holdPrimary = $state(false);
 	/**
+	 * The header's button is the filled one (Start, Restart or Wake):
+	 * the Overview's Open in Workspace then draws secondary, so the page
+	 * has one primary (system.md "Buttons", I-2615). The frame sets it.
+	 */
+	headFilled = $state(false);
+	/**
 	 * The api's sentence when the host refused this project's create for
 	 * room and the project was removed (I-1648): "<name> was not created:
 	 * why". The 404 page shows it instead of a bare "Not found".

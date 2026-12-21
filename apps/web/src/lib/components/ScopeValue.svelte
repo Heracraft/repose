@@ -33,7 +33,7 @@
 </script>
 
 <span class="scope-val" class:hk-mono={mono && info.named && !repo} data-testid="scope-value"
-	>{display}{#if expandable && info.overflowCount > 0}{' '}<button
+	>{display}{#if expandable && info.overflowCount > 0}{/* eslint-disable-line svelte/no-useless-mustaches -- a literal space here is trimmed */ ' '}<button
 			type="button"
 			class="scope-more"
 			aria-expanded={expanded}

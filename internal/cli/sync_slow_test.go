@@ -422,7 +422,9 @@ func TestTipFirstShallowSyncLandsFastAndUnshallowsLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustRun(t, f.guestRepo(), "git", "add", "agent.txt")
-	mustRun(t, f.guestRepo(), "git", "commit", "-q", "-m", "agent commit")
+	// With its own identity: git guesses one from the host's name only
+	// where that name has a domain.
+	mustRun(t, f.guestRepo(), "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "-m", "agent commit")
 
 	// Run background history upload in-process.
 	req := historyUploadReq{

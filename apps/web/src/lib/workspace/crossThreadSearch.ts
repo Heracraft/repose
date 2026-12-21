@@ -1,0 +1,223 @@
+import * as api from './api';
+import { workspaceMode } from './mode.svelte';
+import {
+	classifyRestingState,
+	restingHitLabel,
+	restingSearchNote,
+	searchCachedRestingThreads,
+	type RestingHitLabel,
+	type RestingMachineState
+} from './restingSearch';
+import { workspaceStore } from './store.svelte';
+import { workspaceThreadCache } from './threadCache';
+import type { ThreadSearchResponse, ThreadSearchResult, ThreadSummary } from './types';
+
+export {
+	classifyRestingState,
+	restingHitLabel,
+	restingSearchNote,
+	searchCachedRestingThreads,
+	type RestingHitLabel,
+	type RestingMachineState
+};
+
+const MAX_MACHINES = 6;
+
+/**
+ * Searches message contents across every live running machine (via backend
+ * full-text search) AND every resting/stopped machine from the browser's local
+ * cache (memory + localStorage + IndexedDB) without waking any resting VM.
+ */
+export async function searchAllThreads(
+	params: Omit<api.SearchThreadsParams, 'machine'>,
+	signal?: AbortSignal
+): Promise<ThreadSearchResponse> {
+	const q = params.q.trim();
+	if (!q) {
+		return {
+			query: '',
+			total_threads: 0,
+			total_matches: 0,
+			results: [],
+			resting_searched: 0,
+			resting_uncached: 0,
+			resting_total: 0
+		};
+	}
+
+	const allMachines = workspaceStore.machines;
+	const liveMachines = allMachines
+		.filter((m) => m.state === 'running' && !m.resting)
+		.slice(0, MAX_MACHINES);
+	const restingMachines = allMachines.filter((m) => classifyRestingState(m) !== null);
+	const restingSlugs = restingMachines.map((m) => m.slug);
+
+	const livePromise: Promise<{
+		results: ThreadSearchResult[];
+		totalThreads: number;
+		totalMatches: number;
+		firstError: unknown;
+		unanswered: string[];
+	}> = (async () => {
+		if (workspaceMode.isHosted) {
+			if (liveMachines.length === 0) {
+				return { results: [], totalThreads: 0, totalMatches: 0, firstError: null, unanswered: [] };
+			}
+			try {
+				const res = await api.searchThreads({ ...params, q }, signal);
+				return {
+					results: res.results.map((r) => ({ ...r, machine_state: 'running' as const })),
+					totalThreads: res.total_threads,
+					totalMatches: res.total_matches,
+					firstError: null,
+					unanswered: res.unanswered_machines ?? []
+				};
+			} catch (err) {
+				return { results: [], totalThreads: 0, totalMatches: 0, firstError: err, unanswered: [] };
+			}
+		}
+
+		if (liveMachines.length === 0) {
+			return { results: [], totalThreads: 0, totalMatches: 0, firstError: null, unanswered: [] };
+		}
+		const settled = await Promise.allSettled(
+			liveMachines.map((m) => api.searchThreads({ ...params, q, machine: m.slug }, signal))
+		);
+		const results: ThreadSearchResult[] = [];
+		let totalThreads = 0;
+		let totalMatches = 0;
+		let firstError: unknown = null;
+		const unanswered: string[] = [];
+		for (const [i, item] of settled.entries()) {
+			if (item.status === 'rejected' && !isInvalidQuery(item.reason)) {
+				unanswered.push(liveMachines[i].slug);
+			}
+			if (item.status === 'fulfilled') {
+				totalThreads += item.value.total_threads;
+				totalMatches += item.value.total_matches;
+				for (const r of item.value.results) {
+					results.push({ ...r, machine_state: 'running' });
+				}
+			} else if (firstError === null) {
+				firstError = item.reason;
+			}
+		}
+		return { results, totalThreads, totalMatches, firstError, unanswered };
+	})();
+
+	const restingPromise = (async () => {
+		if (restingSlugs.length === 0) {
+			return {
+				results: [] as ThreadSearchResult[],
+				totalMatches: 0,
+				restingSearched: 0,
+				restingUncached: 0,
+				restingTotal: 0,
+				error: null as string | null
+			};
+		}
+		const cachedDetails = await workspaceThreadCache.getSearchableDetailsForMachines(restingSlugs);
+		const cachedSummaries: ThreadSummary[] = [];
+		for (const slug of restingSlugs) {
+			cachedSummaries.push(...workspaceThreadCache.getMachineSummaries(slug, { resting: true }));
+		}
+		// Include any resting thread summaries currently held in store (e.g. demo fleet).
+		const seenSum = new Set(cachedSummaries.map((s) => `${s.machine}::${s.id}`));
+		const restingSet = new Set(restingSlugs);
+		for (const t of workspaceStore.threads) {
+			if (!restingSet.has(t.machine)) continue;
+			const k = `${t.machine}::${t.id}`;
+			if (!seenSum.has(k)) {
+				seenSum.add(k);
+				cachedSummaries.push(t);
+			}
+		}
+		return searchCachedRestingThreads({
+			query: q,
+			params,
+			restingMachines,
+			cachedDetails,
+			cachedSummaries
+		});
+	})();
+
+	const [live, resting] = await Promise.all([livePromise, restingPromise]);
+
+	if (signal?.aborted) {
+		throw new DOMException('Aborted', 'AbortError');
+	}
+	if (resting.error) {
+		throw new Error(resting.error);
+	}
+
+	// A running machine that did not answer (an older base without the route, a
+	// relay timeout) is searched from the threads saved on this device.
+	const unansweredSet = new Set(live.unanswered);
+	const unansweredMachines = liveMachines.filter((m) => unansweredSet.has(m.slug));
+	let fallback: ThreadSearchResult[] = [];
+	if (unansweredMachines.length > 0) {
+		const slugs = unansweredMachines.map((m) => m.slug);
+		const details = await workspaceThreadCache.getSearchableDetailsForMachines(slugs);
+		if (signal?.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
+		fallback = searchCachedRestingThreads({
+			query: q,
+			params,
+			restingMachines: [],
+			unansweredMachines,
+			cachedDetails: details,
+			cachedSummaries: workspaceStore.threads.filter((t) => unansweredSet.has(t.machine))
+		}).results;
+	}
+
+	if (
+		live.results.length === 0 &&
+		resting.results.length === 0 &&
+		fallback.length === 0 &&
+		live.firstError !== null &&
+		(unansweredMachines.length === 0 || isInvalidQuery(live.firstError))
+	) {
+		throw live.firstError;
+	}
+
+	const mergedByKey = new Map<string, ThreadSearchResult>();
+	for (const r of live.results) {
+		mergedByKey.set(`${r.thread.machine}::${r.thread.id}`, r);
+	}
+	let addedRestingThreads = 0;
+	let addedRestingMatches = 0;
+	for (const r of [...resting.results, ...fallback]) {
+		const key = `${r.thread.machine}::${r.thread.id}`;
+		if (!mergedByKey.has(key)) {
+			mergedByKey.set(key, r);
+			addedRestingThreads += 1;
+			addedRestingMatches += r.match_count;
+		}
+	}
+
+	const merged = Array.from(mergedByKey.values());
+	merged.sort((a, b) => {
+		if (Boolean(a.title_match) !== Boolean(b.title_match)) return a.title_match ? -1 : 1;
+		if (Boolean(a.cached) !== Boolean(b.cached)) return a.cached ? 1 : -1;
+		if (a.thread.settled !== b.thread.settled) return a.thread.settled ? 1 : -1;
+		return b.thread.updated_at.localeCompare(a.thread.updated_at);
+	});
+
+	const limit = params.limit && params.limit > 0 ? params.limit : 25;
+	return {
+		query: q,
+		total_threads: live.totalThreads + addedRestingThreads,
+		total_matches: live.totalMatches + addedRestingMatches,
+		results: merged.slice(0, limit),
+		resting_searched: resting.restingSearched,
+		resting_uncached: resting.restingUncached,
+		resting_total: resting.restingTotal,
+		unanswered_machines: unansweredMachines.map((m) => m.slug)
+	};
+}
+
+/** A 400 is the guest refusing the query (an invalid regex), not a machine that failed to answer. */
+function isInvalidQuery(reason: unknown): boolean {
+	return (reason as { status?: unknown } | null)?.status === 400;
+}

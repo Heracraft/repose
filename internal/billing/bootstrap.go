@@ -62,15 +62,10 @@ type BootstrapResult struct {
 // overageMeterKey is the metadata.repose value of the overage meter.
 const overageMeterKey = "overage-meter"
 
-// planProductKey is the metadata.repose value of a plan's monthly product. It
-// names the price, so a changed price makes a new product (Polar locks a
-// subscription to the price it started on) rather than reusing the old.
-func planProductKey(plan Plan) string {
-	return planProductKeyInterval(plan, IntervalMonth)
-}
-
 // planProductKeyInterval is the metadata.repose value of a plan's product for
-// a given billing interval ("month" or "year").
+// a given billing interval ("month" or "year"). It names the price, so a
+// changed price makes a new product (Polar locks a subscription to the price
+// it started on) rather than reusing the old.
 func planProductKeyInterval(plan Plan, interval string) string {
 	if interval == IntervalYear {
 		return fmt.Sprintf("plan-%s-annual-%d", plan.ID, plan.AnnualPriceCents)

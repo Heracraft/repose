@@ -3,11 +3,15 @@ import type { ProjectEvent, Question, Say } from '$lib/api/types';
 import {
 	agentVerb,
 	isQuestionOpen,
+	keepNotices,
 	mergeThread,
 	pickWindow,
+	readAgentEvents,
 	sayKey,
 	sayLine,
-	sayable
+	sayable,
+	splitAgents,
+	withoutUnreachable
 } from './thread';
 
 const say = (id: string, at: string, s: Partial<Say> = {}): Say => ({
@@ -259,5 +263,129 @@ describe('isQuestionOpen', () => {
 		});
 		expect(item.from === 'agent' && isQuestionOpen(item, [openGrant])).toBe(true);
 		expect(item.from === 'agent' && isQuestionOpen(item, [])).toBe(false);
+	});
+});
+
+// I-2615: the project page lists the agents it can reach and leaves a
+// Workspace thread's turn output out of Messages.
+describe('agents the page can and cannot reach', () => {
+	const tmux = {
+		agent: 'claude',
+		window: 'main',
+		state: 'idle',
+		agent_id: 'a1',
+		terminal: 'tmux:main'
+	};
+	const inbox = { agent: 'claude', window: '', state: 'idle', agent_id: 'a2', inbox: true };
+	const thread = { agent: 'claude', window: '', state: 'working', agent_id: 'a3', inbox: false };
+	const agy = { agent: 'agy', window: '', state: 'idle', agent_id: 'a4' };
+
+	it('splits them by sayable', () => {
+		const { listed, outside } = splitAgents([tmux, inbox, thread, agy]);
+		expect(listed).toEqual([tmux, inbox]);
+		expect(outside).toEqual([thread, agy]);
+		expect(splitAgents()).toEqual({ listed: [], outside: [] });
+	});
+
+	// An event from an agent with no terminal carries its agent_id and its
+	// agent's name as the window, as the machine sends it (I-1784).
+	const turn = (id: string, kind: string, agent_id?: string, window = 'claude'): ProjectEvent => ({
+		id,
+		ts: `2026-12-21T10:00:0${id.length}Z`,
+		kind,
+		agent: 'claude',
+		window,
+		agent_id,
+		summary: id
+	});
+	const ids = (events: ProjectEvent[], says: Say[] = [], agents = [tmux, inbox, thread, agy]) =>
+		withoutUnreachable(mergeThread(says, events), agents).map((it) => it.id);
+
+	it("drops a thread's turn output and keeps what it chose to send", () => {
+		expect(
+			ids([
+				turn('turn', 'completed', 'a3'),
+				turn('prompt', 'needs_input', 'a3'),
+				turn('failed', 'error', 'a3'),
+				turn('notify', 'agent_message', 'a3'),
+				turn('done', 'agent_done', 'a3'),
+				turn('ask', 'agent_question', 'a3')
+			]).sort()
+		).toEqual(['ask', 'done', 'notify']);
+	});
+	it('keeps the turns of an agent in a terminal and of one with an inbox', () => {
+		expect(
+			ids([turn('t', 'completed', undefined, 'main'), turn('i', 'completed', 'a2')]).sort()
+		).toEqual(['i', 't']);
+	});
+	it('keeps the turns of an ended agent the owner messaged from the page', () => {
+		const sent = {
+			id: 's',
+			text: 'go',
+			window: 'claude',
+			state: 'delivered',
+			agent_id: 'gone',
+			created_at: '2026-12-21T09:00:00Z'
+		} as Say;
+		expect(ids([turn('reply', 'completed', 'gone')], [sent], [])).toContain('reply');
+		expect(ids([turn('reply', 'completed', 'gone')], [], [])).toEqual([]);
+	});
+});
+
+// I-2615: a page of a thread's turn ends cannot push the notices off it.
+describe('readAgentEvents', () => {
+	const e = (id: string, kind: string, agent_id?: string): ProjectEvent => ({
+		id,
+		ts: '2026-12-21T10:00:00Z',
+		kind,
+		agent: 'claude',
+		window: 'claude',
+		agent_id,
+		summary: id
+	});
+	it('reads once on a machine of terminal agents', async () => {
+		const asked: number[] = [];
+		const got = await readAgentEvents(async (kinds) => {
+			asked.push(kinds.length);
+			return [e('a', 'completed'), e('b', 'agent_message')];
+		});
+		expect(asked).toHaveLength(1);
+		expect(got.map((x) => x.id)).toEqual(['a', 'b']);
+	});
+	it("reads the notices again when a thread's turn output is on the page, each event once", async () => {
+		const pages = [
+			[e('turn', 'completed', 'a3'), e('new', 'agent_done', 'a3')],
+			[e('new', 'agent_done', 'a3'), e('old', 'agent_message', 'a3')]
+		];
+		const asked: (readonly string[])[] = [];
+		const got = await readAgentEvents(async (kinds) => {
+			asked.push(kinds);
+			return pages[asked.length - 1];
+		});
+		expect(asked).toHaveLength(2);
+		expect(asked[1]).not.toContain('completed');
+		expect(got.map((x) => x.id).sort()).toEqual(['new', 'old', 'turn']);
+	});
+	it('leaves the notices read out when asked, and keeps the notices already read', async () => {
+		let reads = 0;
+		const fresh = await readAgentEvents(async () => {
+			reads += 1;
+			return [e('turn', 'completed', 'a3'), e('new', 'agent_done', 'a3')];
+		}, false);
+		expect(reads).toBe(1);
+		const had = [e('old', 'agent_message', 'a3'), e('new', 'agent_done', 'a3'), e('gone', 'completed', 'a3')];
+		expect(
+			keepNotices(fresh, had)
+				.map((x) => x.id)
+				.sort()
+		).toEqual(['new', 'old', 'turn']);
+	});
+	it('keeps the first page when the second read fails', async () => {
+		let n = 0;
+		const got = await readAgentEvents(async () => {
+			if (n++ > 0) throw new Error('down');
+			return [e('turn', 'completed', 'a3')];
+		});
+		expect(got.map((x) => x.id)).toEqual(['turn']);
 	});
 });

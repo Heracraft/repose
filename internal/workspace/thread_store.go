@@ -110,6 +110,11 @@ func (s *ThreadStore) LoadIndex(localMachine string) []ThreadSummary {
 				if reconcilePersistedSummary(&sum) {
 					dirty = true
 				}
+				if sum.CreatedAt == "" {
+					// Index entries from before created_at keep the place they had.
+					sum.CreatedAt = sum.UpdatedAt
+					dirty = true
+				}
 				out = append(out, sum)
 			}
 			// Reconcile any per-thread files created after the last index write

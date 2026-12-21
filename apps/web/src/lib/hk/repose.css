@@ -62,6 +62,18 @@ html:has(.hk) {
 	   shows on it. */
 	--hk-well: var(--hk-rail-bg);
 	--hk-well-rule: var(--hk-border);
+	/* The fill of what sits inside a surface: a field, a choice card, a list
+	   box, a button on a notice row (system.md "Fills inside a surface",
+	   I-2623). In the dark it is a white wash, so it is one step lighter
+	   than whatever it sits on, at any depth, and can never be darker. In
+	   the light a field is the white it always was.
+	   --hk-field-on is the picked or hovered step, --hk-field-off a disabled
+	   field, and --hk-field-solid the opaque stand-in for the one place a
+	   wash cannot go: a native select's list. */
+	--hk-field: var(--hk-surface);
+	--hk-field-on: var(--hk-surface-2);
+	--hk-field-off: var(--hk-surface-2);
+	--hk-field-solid: var(--hk-surface);
 }
 @media (prefers-color-scheme: dark) {
 	:root:not(.light):not([data-theme='light']) .hk {
@@ -71,6 +83,10 @@ html:has(.hk) {
 		--hk-check-edge: #52525b;
 		--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
 		--hk-well-rule: var(--hk-hairline);
+		--hk-field: rgb(250 250 250 / 0.03);
+		--hk-field-on: rgb(250 250 250 / 0.09);
+		--hk-field-off: transparent;
+		--hk-field-solid: var(--hk-surface-2);
 		--hk-warn: #e5b34d;
 		--hk-busy: var(--hk-accent);
 		--hk-busy-halo: transparent;
@@ -85,6 +101,10 @@ html:has(.hk) {
 	--hk-check-edge: #52525b;
 	--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
 	--hk-well-rule: var(--hk-hairline);
+	--hk-field: rgb(250 250 250 / 0.03);
+	--hk-field-on: rgb(250 250 250 / 0.09);
+	--hk-field-off: transparent;
+	--hk-field-solid: var(--hk-surface-2);
 	--hk-warn: #e5b34d;
 	--hk-busy: var(--hk-accent);
 	--hk-busy-halo: transparent;
@@ -184,12 +204,38 @@ html:has(.hk) {
 	--hk-frost-rim: rgb(238 245 251 / 0.6);
 }
 
-/* Every control a user types into or picks from has a 3:1 edge. */
+/* Every control a user types into or picks from has its own edge, and a
+   fill one step above what it sits on (--hk-field, I-2623). The kit's fixed
+   --hk-surface made a field in a dialog the dialog's own colour. */
 .hk :is(.hk-input, .hk-select, .hk-textarea) {
 	border-color: var(--hk-control-edge);
+	background-color: var(--hk-field);
 }
 .hk :is(.hk-input, .hk-select, .hk-textarea):disabled {
 	border-color: var(--hk-border);
+	background-color: var(--hk-field-off);
+}
+.hk :is(.hk-input, .hk-textarea)[readonly] {
+	background-color: var(--hk-field-on);
+}
+/* A native list paints its own layer, where a wash has nothing under it. */
+.hk .hk-select option {
+	background-color: var(--hk-field-solid);
+	color: var(--hk-text);
+}
+/* A secondary button in a dialog or on a banner takes the same step. On the
+   page it keeps the kit's opaque face, so one that floats over content
+   still covers it. Name only classes the app uses here: Desktop's renderer
+   prune drops a rule when one class in it is unreachable. */
+.hk
+	:is(.hk-dialog, .hk-banner, .hk-confirm)
+	.hk-btn-secondary:not(:disabled, [aria-disabled='true']) {
+	background: var(--hk-field);
+}
+.hk
+	:is(.hk-dialog, .hk-banner, .hk-confirm)
+	.hk-btn-secondary:not(:disabled, [aria-disabled='true']):hover {
+	background: var(--hk-field-on);
 }
 /* Focus: a solid 1px accent ring on the accent edge (about 6:1) carries
    the cue, and the kit's 3px wash sits outside it. The kit's own focus,
@@ -588,7 +634,7 @@ html:has(.hk) {
 	margin: 0;
 	border: 1px solid var(--hk-check-edge);
 	border-radius: var(--hk-radius-xs);
-	background: var(--hk-surface);
+	background: var(--hk-field);
 	vertical-align: -0.1875rem;
 	cursor: pointer;
 	transition:
@@ -619,7 +665,7 @@ html:has(.hk) {
 }
 .hk input[type='checkbox']:disabled {
 	border-color: var(--hk-border);
-	background: var(--hk-surface-2);
+	background: var(--hk-field-off);
 	cursor: not-allowed;
 }
 .hk input[type='checkbox']:disabled:is(:checked, :indeterminate) {
@@ -649,7 +695,7 @@ html:has(.hk) {
 	margin: 0;
 	border: 1px solid var(--hk-check-edge);
 	border-radius: 50%;
-	background: var(--hk-surface);
+	background: var(--hk-field);
 	vertical-align: -0.1875rem;
 	cursor: pointer;
 	transition:
@@ -666,7 +712,7 @@ html:has(.hk) {
 }
 .hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)):disabled {
 	border-color: var(--hk-border);
-	background: var(--hk-surface-2);
+	background: var(--hk-field-off);
 	cursor: not-allowed;
 }
 @media (forced-colors: active) {

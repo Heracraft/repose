@@ -9,12 +9,12 @@
   row carries its own action.
 -->
 <script lang="ts">
-	import { resolve } from '$app/paths';
 	import { billingActivateCloudTrial } from '$lib/api/client';
 	import { toastApiError } from '$lib/api/toast';
 	import { billingStore } from '$lib/billing.svelte';
 	import type { CloudTrialStatus } from '$lib/api/types';
 	import Dialog from '$lib/components/Dialog.svelte';
+	import { dashboardLink, type DashboardLink } from './dashboardLink';
 	import { trialOffer } from './startOptions';
 
 	let {
@@ -23,6 +23,7 @@
 		ownTrialDays = 0,
 		waitingHost,
 		returnPath = '/projects',
+		link = dashboardLink,
 		onstarted,
 		onclose
 	}: {
@@ -35,6 +36,8 @@
 		waitingHost?: string;
 		/** Where GitHub connector auth returns after completing. */
 		returnPath?: string;
+		/** Where a dashboard page opens (dashboardLink.ts). */
+		link?: DashboardLink;
 		/** The trial started and the plan was read again: open the form. */
 		onstarted: () => void;
 		onclose: () => void;
@@ -84,15 +87,13 @@
 					<span class="name">Free trial</span>
 					<span class="note">No card when your GitHub account qualifies.</span>
 				</span>
-				<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
 				<a
 					class="hk-btn hk-btn-sm"
 					data-autofocus
 					data-testid="no-plan-connect-github"
-					href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=${encodeURIComponent(returnPath)}`}
+					{...link('/connectors/connect/github', `?return=${encodeURIComponent(returnPath)}`)}
 					>Connect GitHub for a free trial</a
 				>
-				<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			</li>
 		{/if}
 		<li class="opt" data-testid="start-option-plan">
@@ -105,7 +106,7 @@
 					? 'hk-btn-secondary hk-btn-sm'
 					: 'hk-btn hk-btn-sm'}
 				data-testid="no-plan-choose-plan"
-				href={resolve('/billing')}>Choose a Cloud plan</a
+				{...link('/billing')}>Choose a Cloud plan</a
 			>
 		</li>
 		<li class="opt" data-testid="start-option-own">
@@ -116,7 +117,7 @@
 						x86 box or Mac mini you own{ownTrialDays > 0 ? `, ${ownTrialDays} days free` : ''}.{/if}</span
 				>
 			</span>
-			<a class="hk-btn-secondary hk-btn-sm" data-testid="no-plan-add-host" href={resolve('/hosts')}
+			<a class="hk-btn-secondary hk-btn-sm" data-testid="no-plan-add-host" {...link('/hosts')}
 				>{waitingHost ? 'Open Hosts' : 'Add your own hardware'}</a
 			>
 		</li>

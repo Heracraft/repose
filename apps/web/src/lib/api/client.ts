@@ -5,7 +5,9 @@ import { env } from '$env/dynamic/public';
 import { getAccessToken } from '$lib/auth.svelte';
 import { viewStreamUrl as wsUrl } from '$lib/browserView';
 import { ApiError, NetworkError, isOutage } from './errors';
+import type { ThreadSummary } from '$lib/workspace/types';
 import { reachability } from './reachability.svelte';
+import { getApiRelay } from './relay';
 import type {
 	ApiErrorBody,
 	ApiWorkspaceStateEnvelope,
@@ -26,6 +28,8 @@ import type {
 	PersonalConfig,
 	PutPersonalResult,
 	PutWorkspaceStateResult,
+	ProjectWorkspaceThreads,
+	WorkspaceThreadIndexEntry,
 	PlanId,
 	Project,
 	ProjectEvent,
@@ -111,6 +115,8 @@ interface RequestOptions {
 	 * raise the outage bar, but its success never clears it, so it cannot
 	 * hide an outage the page's own call just reported. */
 	passive?: boolean;
+	/** Lets the request outlive the page: a save sent as the tab hides. */
+	keepalive?: boolean;
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -126,19 +132,27 @@ async function requestWithHeaders<T>(
 	path: string,
 	opts: RequestOptions = {}
 ): Promise<{ data: T; headers: Headers }> {
+	const body = opts.body !== undefined ? JSON.stringify(opts.body) : undefined;
+	// A host that holds the login sends the request itself (relay.ts, I-2624).
+	const relay = getApiRelay();
 	const headers: Record<string, string> = {};
-	if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
-	const token = await getAccessToken();
-	headers['Authorization'] = `Bearer ${token}`;
+	if (!relay) {
+		if (body !== undefined) headers['Content-Type'] = 'application/json';
+		const token = await getAccessToken();
+		headers['Authorization'] = `Bearer ${token}`;
+	}
 
 	let res: Response;
 	try {
-		res = await fetch(`${baseUrl()}${path}`, {
-			method: opts.method ?? 'GET',
-			headers,
-			credentials: opts.credentials,
-			body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
-		});
+		res = relay
+			? await relay(path, { method: opts.method ?? 'GET', body })
+			: await fetch(`${baseUrl()}${path}`, {
+					method: opts.method ?? 'GET',
+					headers,
+					credentials: opts.credentials,
+					keepalive: opts.keepalive,
+					body
+				});
 	} catch (err) {
 		reachability.down('network');
 		throw new NetworkError(err);
@@ -286,17 +300,11 @@ export const createProject = (body: {
 	host?: string;
 	/** The agent the machine starts with (I-241). */
 	agent_default?: string;
-	/** Start agent_default once the machine is up, with Claude Code's
-	 * Remote Control on when asked (I-1702). */
+	/** Start agent_default once the machine is up (I-1702). */
 	start_agent?: boolean;
-	remote_control?: boolean;
 	/** Clone remote_url (a GitHub repository) when the machine starts (I-1968). */
 	clone?: boolean;
 }) => request<Project>('/projects', { method: 'POST', body });
-/** Starts an agent on a running machine (I-1702): the project's default
- * unless one is named. The op's result says whether it was already open. */
-export const startAgent = (id: string, body: { agent?: string; remote_control?: boolean } = {}) =>
-	request<{ op_id: string; agent: string }>(`/projects/${id}/agents`, { method: 'POST', body });
 export const patchProject = (
 	id: string,
 	body: {
@@ -491,6 +499,43 @@ export const mintWorkspacePreview = (projectId: string, port: number) =>
 export function workspaceApiUrl(projectId: string, path: string): string {
 	const clean = path.replace(/^\/+/, '');
 	return `${baseUrl()}/projects/${encodeURIComponent(projectId)}/workspace/${clean}`;
+}
+
+/**
+ * A machine's Workspace threads as its guest lists them (`GET
+ * /projects/:id/workspace/threads`), for the project page's Threads block
+ * (I-2615). A side read: any refusal (`409 machine_not_running` or
+ * `workspace_busy`, `503 workspace_unavailable`, an older base's 404), a
+ * guest that takes over 10 seconds and a network failure all answer
+ * undefined, and none of them touches the outage bar. The page falls back
+ * to what it already has.
+ */
+export async function listWorkspaceThreads(
+	projectId: string,
+	signal?: AbortSignal
+): Promise<ThreadSummary[] | undefined> {
+	// One controller for the caller's abort and the 10 seconds; AbortSignal.any
+	// is missing from browsers that still open the dashboard.
+	const ctl = new AbortController();
+	const stop = () => ctl.abort();
+	if (signal?.aborted) return undefined;
+	signal?.addEventListener('abort', stop, { once: true });
+	const bound = setTimeout(stop, 10_000);
+	try {
+		const token = await getAccessToken();
+		const res = await fetch(workspaceApiUrl(projectId, 'threads'), {
+			headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+			signal: ctl.signal
+		});
+		if (!res.ok) return undefined;
+		const body = (await res.json()) as { threads?: unknown } | null;
+		return Array.isArray(body?.threads) ? (body.threads as ThreadSummary[]) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(bound);
+		signal?.removeEventListener('abort', stop);
+	}
 }
 
 /** Full HTTPS URL for an absolute workspace stream path (e.g. `/v1/workspace/stream/events`). */
@@ -806,6 +851,29 @@ export async function opLogUrl(
 /** The messages sent to the project's agents, newest first (I-1604). */
 export const listSays = (id: string, limit = 30) =>
 	request<{ says: Say[] }>(`/projects/${id}/says?limit=${limit}`).then((r) => r.says);
+
+/**
+ * GET /me/workspace-threads (DECISIONS I-2609): the saved thread index of
+ * each live project, read to list a resting machine's threads. Passive: a
+ * background read whose success must not clear the outage bar.
+ */
+export const listWorkspaceThreadIndex = () =>
+	request<{ projects: ProjectWorkspaceThreads[] }>('/me/workspace-threads', {
+		passive: true
+	}).then((r) => r.projects ?? []);
+
+/** PUT /projects/{id}/workspace-threads (I-2609): replaces one project's thread index. */
+export const putWorkspaceThreads = (
+	id: string,
+	threads: WorkspaceThreadIndexEntry[],
+	opts: { keepalive?: boolean } = {}
+) =>
+	request<ProjectWorkspaceThreads>(`/projects/${encodeURIComponent(id)}/workspace-threads`, {
+		method: 'PUT',
+		body: { threads },
+		passive: true,
+		keepalive: opts.keepalive
+	});
 
 /**
  * GET /me/workspace-state (DECISIONS I-2349): reads the account's synced

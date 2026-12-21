@@ -399,7 +399,7 @@ test.describe('Workspace shallow routing (mobile & desktop Back/Forward)', () =>
 
 		// 1. Tap Back to Workspace inbox -> tap Beta follow-up thread -> open file preview
 		await page.getByRole('button', { name: 'Back to Workspace inbox' }).click();
-		await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
+		await expect(page.getByRole('region', { name: 'Inbox' })).toBeVisible();
 
 		await page.getByText('Beta follow-up thread').first().click();
 		await expect(page.getByRole('heading', { name: 'Beta follow-up thread' })).toBeVisible();
@@ -457,7 +457,7 @@ test.describe('Workspace shallow routing (mobile & desktop Back/Forward)', () =>
 		await page.waitForTimeout(80);
 
 		await page.goBack();
-		await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
+		await expect(page.getByRole('region', { name: 'Inbox' })).toBeVisible();
 		expect(page.url()).toContain('/workspace/kanali');
 
 		// 5. Browser Forward returns to Beta thread

@@ -519,6 +519,9 @@ type userRec struct {
 }
 
 type project struct {
+	// workspaceThreads is the project's saved Workspace thread index
+	// (I-2609), nil until a client saves one.
+	workspaceThreads *fakeWorkspaceThreads
 	// skipFinal is a destroy that takes no final snapshot: its host's
 	// disk pool is full (I-1994).
 	skipFinal bool

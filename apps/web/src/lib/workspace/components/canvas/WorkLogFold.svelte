@@ -6,8 +6,9 @@
 		type ComputedDiff
 	} from '$lib/workspace/diff';
 	import { highlightCode, highlightLine } from '$lib/workspace/highlight';
+	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { ToolStep } from '$lib/workspace/types';
+	import type { ListeningPort, ToolStep } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
 	let {
@@ -15,16 +16,27 @@
 		streaming = false,
 		paused = false,
 		durationMs,
-		focusFileRequest = null
+		focusFileRequest = null,
+		focusStepRequest = null
 	}: {
 		steps?: ToolStep[] | null;
 		streaming?: boolean;
 		paused?: boolean;
 		durationMs?: number;
 		focusFileRequest?: { filePath: string; nonce: number } | null;
+		focusStepRequest?: { stepId: string; parentStepId?: string; nonce: number } | null;
 	} = $props();
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
+	// A folded group still says which of its commands left an app running.
+	let foldedApps = $derived(
+		liveAppPorts(
+			safeSteps
+				.filter((s) => s.kind === 'bash')
+				.map((s) => s.output ?? '')
+				.join('\n')
+		)
+	);
 	let subagentSteps = $derived(safeSteps.filter((s) => s.kind === 'subagent'));
 	let nonSubagentSteps = $derived(safeSteps.filter((s) => s.kind !== 'subagent'));
 	// Keep multi-step wrapper stable during streaming so Step 1 -> Step 2 never swaps DOM.
@@ -36,6 +48,7 @@
 	let cardEl = $state<HTMLDivElement | null>(null);
 	let cardPinnedToBottom = true;
 	let lastFocusNonce = 0;
+	let lastStepFocusNonce = 0;
 
 	let hasThinking = $derived(safeSteps.some((s) => s.kind === 'think' && Boolean(s.output?.trim())));
 	let hasAnyOpenStep = $derived(safeSteps.some((s) => Boolean(openSteps[s.id])));
@@ -101,6 +114,40 @@
 		for (const m of matching) {
 			nextOpen[m.id] = true;
 		}
+		openSteps = nextOpen;
+	});
+
+	$effect(() => {
+		const req = focusStepRequest;
+		if (!req || !req.stepId || req.nonce === lastStepFocusNonce) return;
+		lastStepFocusNonce = req.nonce;
+		const list = untrack(() => safeSteps);
+		let foundTop: ToolStep | null = null;
+		let foundChildId: string | null = null;
+		for (const s of list) {
+			if (s.id === req.stepId) {
+				foundTop = s;
+				break;
+			}
+			if (Array.isArray(s.substeps)) {
+				const subHit = s.substeps.find(
+					(sub) =>
+						sub.id === req.stepId ||
+						(Array.isArray(sub.substeps) && sub.substeps.some((g) => g.id === req.stepId))
+				);
+				if (subHit) {
+					foundTop = s;
+					foundChildId = req.stepId;
+					break;
+				}
+			}
+		}
+		if (!foundTop) return;
+		manualOpen = true;
+		const nextOpen = { ...untrack(() => openSteps) };
+		nextOpen[foundTop.id] = true;
+		if (req.parentStepId) nextOpen[req.parentStepId] = true;
+		if (foundChildId) nextOpen[foundChildId] = true;
 		openSteps = nextOpen;
 	});
 
@@ -316,6 +363,18 @@
 			match = re.exec(text);
 		}
 		return found.slice(0, 4);
+	}
+
+	/**
+	 * The ports a command printed that an app still answers on. A chip for a
+	 * server that has stopped would open a dead Preview, so it goes with the app.
+	 */
+	function liveAppPorts(text?: string): ListeningPort[] {
+		const printed = detectPorts(text);
+		if (printed.length === 0) return [];
+		return filterPreviewablePorts(workspaceStore.ports, workspaceSelfPort()).filter((p) =>
+			printed.includes(p.port)
+		);
 	}
 
 	const IMPERATIVE_STEP_RE =
@@ -900,7 +959,7 @@
 	{@const diffStep = isDiffStep(step)}
 	{@const stepDiff = diffStep ? getStepDiff(step) : null}
 	{@const stepOpen = Boolean(openSteps[step.id])}
-	{@const ports = step.kind === 'bash' ? detectPorts(step.output) : []}
+	{@const ports = step.kind === 'bash' ? liveAppPorts(step.output) : []}
 	{@const isThink = step.kind === 'think'}
 	{@const isSubagent = step.kind === 'subagent' && !nested}
 	{@const subStatus = isSubagent ? effectiveSubagentStatus(step) : step.status}
@@ -1013,16 +1072,7 @@
 				{/if}
 			</button>
 
-			{#each ports as port (port)}
-				<button
-					type="button"
-					class="chip-btn chip-btn--port ws-mono ws-tabular ws-interactive"
-					title={`Preview port ${port}`}
-					onclick={() => workspaceStore.openPortPreview(port)}
-				>
-					:{port}
-				</button>
-			{/each}
+			{@render appChips(ports)}
 		</div>
 
 		{#if stepOpen && expandable}
@@ -1031,52 +1081,71 @@
 	</div>
 {/snippet}
 
+{#snippet appChips(apps: ListeningPort[])}
+	{#each apps as app (app.port)}
+		<button
+			type="button"
+			class="chip-btn chip-btn--port ws-mono ws-tabular ws-interactive"
+			title={`Preview ${portLabel(app)}`}
+			aria-label={`Preview ${portLabel(app)}`}
+			onclick={() => workspaceStore.openPortPreview(app.port, { userPicked: true })}
+		>
+			:{app.port}
+		</button>
+	{/each}
+{/snippet}
+
 {#if safeSteps.length > 0}
 	<div class="worklog" class:is-open={isExpanded} class:is-single={isSingle}>
 		{#if isSingle}
 			{@render renderStepItem(safeSteps[0], false, true)}
 		{:else}
 			{#if showFoldHead}
-				<button
-					type="button"
-					class="worklog-head ws-interactive"
-					class:is-live={streaming && !paused}
-					aria-expanded={isExpanded}
-					onclick={toggleFold}
-				>
-					<span class="worklog-verb" class:ws-text-shimmer={groupSummary.shimmer}>
-						{groupSummary.verb}
-					</span>
-					{#if groupSummary.primary}
-						<span
-							class="worklog-primary"
-							class:ws-mono={groupSummary.isFilePrimary}
-							class:is-file={groupSummary.isFilePrimary}
-						>
-							{groupSummary.primary}
+				<div class="worklog-headrow">
+					<button
+						type="button"
+						class="worklog-head ws-interactive"
+						class:is-live={streaming && !paused}
+						aria-expanded={isExpanded}
+						onclick={toggleFold}
+					>
+						<span class="worklog-verb" class:ws-text-shimmer={groupSummary.shimmer}>
+							{groupSummary.verb}
 						</span>
+						{#if groupSummary.primary}
+							<span
+								class="worklog-primary"
+								class:ws-mono={groupSummary.isFilePrimary}
+								class:is-file={groupSummary.isFilePrimary}
+							>
+								{groupSummary.primary}
+							</span>
+						{/if}
+						<span class="worklog-meta">
+							{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
+								<span class="step-delta ws-mono ws-tabular">
+									{#if groupSummary.deltaAdd > 0}
+										<span class="delta-add">+{groupSummary.deltaAdd}</span>
+									{/if}
+									{#if groupSummary.deltaDel > 0}
+										<span class="delta-del">-{groupSummary.deltaDel}</span>
+									{/if}
+								</span>
+							{/if}
+							{#if groupSummary.tail}
+								<span class="worklog-tail ws-tabular" class:is-err={groupSummary.hasError}>
+									{groupSummary.tail}
+								</span>
+							{/if}
+							<span class="worklog-chev" aria-hidden="true">
+								<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+							</span>
+						</span>
+					</button>
+					{#if !isExpanded}
+						{@render appChips(foldedApps)}
 					{/if}
-					<span class="worklog-meta">
-						{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
-							<span class="step-delta ws-mono ws-tabular">
-								{#if groupSummary.deltaAdd > 0}
-									<span class="delta-add">+{groupSummary.deltaAdd}</span>
-								{/if}
-								{#if groupSummary.deltaDel > 0}
-									<span class="delta-del">-{groupSummary.deltaDel}</span>
-								{/if}
-							</span>
-						{/if}
-						{#if groupSummary.tail}
-							<span class="worklog-tail ws-tabular" class:is-err={groupSummary.hasError}>
-								{groupSummary.tail}
-							</span>
-						{/if}
-						<span class="worklog-chev" aria-hidden="true">
-							<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
-						</span>
-					</span>
-				</button>
+				</div>
 			{/if}
 
 			{#if visibleSteps.length > 0}
@@ -1108,6 +1177,14 @@
 	}
 
 	/* Collapsed / group disclosure trigger — borderless single-line inline row, zero card chrome */
+	.worklog-headrow {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		width: 100%;
+	}
+
 	.worklog-head {
 		display: inline-flex;
 		align-items: center;

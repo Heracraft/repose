@@ -154,6 +154,25 @@ func (g *Guest) Close() {
 	case <-time.After(time.Until(deadline)):
 	}
 	killTmux(g.sockDir)
+	// A pane's processes are in sessions of the tmux server's making, so
+	// no group above holds them, and kill-server returns before they are
+	// gone. A pane shell that is still starting writes into the home: on a
+	// repose machine /etc/bash.bashrc runs mise and starship, which make
+	// ~/.local/state and ~/.cache, and a test that ends within a moment of
+	// its fixture then fails in cleanup with "TempDir RemoveAll cleanup:
+	// directory not empty" (2026-12-21). Everything that works in the
+	// home is gone before the caller removes it.
+	paneDeadline := time.Now().Add(5 * time.Second)
+	for {
+		left := g.leftIn(nil)
+		for _, pid := range left {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		if len(left) == 0 || time.Now().After(paneDeadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	_ = os.RemoveAll(g.sockDir)
 }
 
@@ -500,7 +519,8 @@ func killTmux(sockDir string) {
 
 // leftIn lists the processes still alive in groups that work in the
 // guest's home: a group id, once its leader is gone, can be reused by an
-// unrelated process, which the home check keeps out.
+// unrelated process, which the home check keeps out. With nil groups it
+// lists every process that works in the home, whatever its group.
 func (g *Guest) leftIn(groups map[int]struct{}) []int {
 	var pids []int
 	procs, _ := filepath.Glob("/proc/[0-9]*")
@@ -522,14 +542,16 @@ func (g *Guest) leftIn(groups map[int]struct{}) []int {
 		if err != nil {
 			continue
 		}
-		if _, ok := groups[pgrp]; !ok {
+		if _, ok := groups[pgrp]; !ok && groups != nil {
 			continue
 		}
 		cwd, err := os.Readlink(p + "/cwd")
 		if err != nil || (cwd != g.Home && !strings.HasPrefix(cwd, g.Home+"/")) {
 			continue
 		}
-		if pid, err := strconv.Atoi(filepath.Base(p)); err == nil {
+		// Never this process: a test may have made the home its own
+		// working directory.
+		if pid, err := strconv.Atoi(filepath.Base(p)); err == nil && pid != os.Getpid() {
 			pids = append(pids, pid)
 		}
 	}

@@ -14,10 +14,57 @@ import (
 // I-2087). The fake mints stream tickets with the real cookie attributes so
 // dashboard tests can exercise the flow; it serves no guest workspace daemon
 // or preview signing key, so proxy, stream and preview mint routes answer the
-// documented 503 codes once ownership and running state pass.
+// documented 503 codes once ownership and running state pass. The one
+// exception is the guest's thread list, which a test may seed
+// (SetWorkspaceThreads, I-2615).
 
 // FakeWorkspaceTicketTTL matches the real api's 2-minute stream ticket TTL.
 const FakeWorkspaceTicketTTL = 2 * time.Minute
+
+// WorkspaceThread is one row of a guest's thread list, as its Workspace
+// daemon answers GET /api/v1/threads (internal/workspace ThreadSummary):
+// the fields the dashboard's Threads block and Workspace's rail read.
+type WorkspaceThread struct {
+	ID            string `json:"id"`
+	Machine       string `json:"machine"`
+	Title         string `json:"title"`
+	Agent         string `json:"agent"`
+	Model         string `json:"model"`
+	Worktree      string `json:"worktree"`
+	Branch        string `json:"branch"`
+	AccessMode    string `json:"access_mode"`
+	Bucket        string `json:"bucket"`
+	Status        string `json:"status"`
+	Pinned        bool   `json:"pinned"`
+	Settled       bool   `json:"settled"`
+	DiffAdditions int    `json:"diff_additions"`
+	DiffDeletions int    `json:"diff_deletions"`
+	TurnCount     int    `json:"turn_count"`
+	ContextTokens int64  `json:"context_tokens"`
+	OutputTokens  int64  `json:"output_tokens"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
+// SetWorkspaceThreads seeds what GET /v1/projects/{id}/workspace/threads
+// answers for a project (DECISIONS I-2615), as a guest whose Workspace
+// daemon runs does. The api's refusals stay in front of it: a machine that
+// is stopped, paused or frozen answers 409 machine_not_running, an API
+// token 403 forbidden, and a project with no seed 503
+// workspace_unavailable, as a guest with no daemon does. nil removes the
+// seed; an empty list is a daemon with no thread. Every other Workspace
+// path answers 503 as before.
+func (f *Fake) SetWorkspaceThreads(projectID string, threads []WorkspaceThread) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if threads == nil {
+		delete(f.wsThreads, projectID)
+		return
+	}
+	if f.wsThreads == nil {
+		f.wsThreads = map[string][]WorkspaceThread{}
+	}
+	f.wsThreads[projectID] = threads
+}
 
 func (f *Fake) proxyWorkspace(w http.ResponseWriter, r *http.Request) *apiError {
 	p, e := f.project(userFrom(r), r.PathValue("id"))
@@ -27,6 +74,12 @@ func (f *Fake) proxyWorkspace(w http.ResponseWriter, r *http.Request) *apiError 
 	if p.State != "running" || p.Resting != nil {
 		writeFakeMachineNotRunning(w, p)
 		return nil
+	}
+	if r.Method == http.MethodGet && r.PathValue("path") == "threads" {
+		if threads, ok := f.wsThreads[p.ID]; ok {
+			writeJSON(w, http.StatusOK, map[string]any{"threads": threads})
+			return nil
+		}
 	}
 	writeFakeWorkspaceUnavailable(w, p)
 	return nil

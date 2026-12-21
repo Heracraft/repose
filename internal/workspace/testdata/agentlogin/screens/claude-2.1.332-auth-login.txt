@@ -1,0 +1,4 @@
+Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Paste code here if prompted >

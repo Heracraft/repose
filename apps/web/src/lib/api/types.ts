@@ -1281,6 +1281,28 @@ export interface WorkspacePreviewMint {
 	expires_at: string;
 }
 
+/**
+ * One row of a project's Workspace thread index (DECISIONS I-2609): what a
+ * sidebar row shows, and nothing a thread contains.
+ */
+export interface WorkspaceThreadIndexEntry {
+	id: string;
+	title: string;
+	agent: string;
+	pinned: boolean;
+	settled: boolean;
+	updated_at: string;
+	created_at?: string;
+}
+
+/** A project's saved thread index, as GET /me/workspace-threads lists it. */
+export interface ProjectWorkspaceThreads {
+	project_id: string;
+	slug: string;
+	updated_at: string;
+	threads: WorkspaceThreadIndexEntry[];
+}
+
 /** GET/PUT /me/workspace-state response envelope (DECISIONS I-2349). */
 export interface ApiWorkspaceStateEnvelope<TState = unknown> {
 	user_id: string;

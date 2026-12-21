@@ -301,6 +301,16 @@
 	let headClass = $derived(
 		ctx.holdPrimary || tab === 'Triggers' || tab === 'Snapshots' ? 'hk-btn-secondary' : 'hk-btn'
 	);
+	// Start, Restart and Wake take `headClass`; Stop and a waiting step never fill.
+	$effect(() => {
+		ctx.headFilled =
+			headClass === 'hk-btn' &&
+			!!project &&
+			(project.state === 'stopped' ||
+				project.state === 'error' ||
+				(project.state === 'running' &&
+					(!!silent || !!diskErrors || restTier(project) === 'frozen')));
+	});
 	let hasNotes = $derived(
 		ctx.startBanner === 'payment_required' ||
 			showCapacityBanner ||

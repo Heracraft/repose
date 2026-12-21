@@ -1,3 +1,4 @@
+import { allowChoice } from './approvalChoice.svelte';
 import { workspaceStore } from './store.svelte';
 
 /**
@@ -84,7 +85,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function isApprovalInputTarget(target: EventTarget | null): boolean {
 	if (!isEditableTarget(target) || !(target instanceof HTMLElement)) return false;
-	return Boolean(target.closest('.approval-card, .mi-apr-row, .dock-approval, .mob-card'));
+	return Boolean(target.closest('.approval-card, .mob-card'));
 }
 
 function hasInputText(target: EventTarget | null): boolean {
@@ -213,12 +214,12 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			if (!editable || !hasInputText(e.target)) {
 				if (code === 'KeyY' || key === 'y') {
 					e.preventDefault();
-					const decision = pending.kind === 'tool_exec' ? 'allow_once' : 'grant';
+					const choice = allowChoice(pending);
 					void workspaceStore.decideApproval(
 						pending.machine,
 						pending.id,
-						decision,
-						pending.kind === 'connector_grant' ? (pending.duration_s ?? 14400) : undefined,
+						choice.decision,
+						choice.durationS,
 						pending.scope
 					);
 					return;
@@ -229,6 +230,13 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 					return;
 				}
 			}
+		}
+
+		// F3 / Shift+F3: Step next/previous find match while find bar is open.
+		if (e.key === 'F3' && !mod && !e.altKey && workspaceStore.findInThreadOpen) {
+			e.preventDefault();
+			workspaceStore.stepFindInThread(e.shiftKey ? -1 : 1);
+			return;
 		}
 
 		// '[': Toggle Left Rail when not typing in an input or terminal (browser-safe, no Firefox/Zen Cmd+B conflict).
@@ -257,6 +265,19 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			return;
 		}
 
+		// mod+Shift+F: Search across all threads.
+		if (
+			key === 'f' &&
+			e.shiftKey &&
+			!workspaceStore.paletteOpen &&
+			!workspaceStore.newMachineModalOpen
+		) {
+			if (inTerminal) return;
+			e.preventDefault();
+			workspaceStore.openGlobalSearch();
+			return;
+		}
+
 		// mod+F: Find in active thread when a conversation is open.
 		if (
 			key === 'f' &&
@@ -267,7 +288,14 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			!workspaceStore.newMachineModalOpen
 		) {
 			e.preventDefault();
-			workspaceStore.openFindInThread();
+			workspaceStore.openFindInThread({ mode: 'thread' });
+			return;
+		}
+
+		// mod+G / mod+Shift+G: Step next/previous match while find bar is open.
+		if (key === 'g' && workspaceStore.findInThreadOpen && !inTerminal) {
+			e.preventDefault();
+			workspaceStore.stepFindInThread(e.shiftKey ? -1 : 1);
 			return;
 		}
 

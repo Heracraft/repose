@@ -1,0 +1,107 @@
+#!/bin/sh
+# Fake Codex 0.172.0 for agent-login tests and `ops/dev/agent-login-preview up fake`.
+#
+# It prints the login screens captured in ../screens and behaves as the real
+# CLI does up to the point where a login succeeds. No real success screen is
+# known (no login was completed while this was built), so what it prints after
+# a good code is made up on purpose: the manager must reach `done` from the
+# status command alone.
+#
+# A code that starts with GOOD is accepted; anything else is refused. The
+# "logged in" fact is a marker file, $HOME/.fake-agent-login/<agent>, which
+# the status command reads.
+#
+# Environment switches, shared by the three fakes:
+#   FAKE_LOGIN_SLOW_START=N       sleep N seconds before the first line
+#   FAKE_LOGIN_EXIT_EARLY=1       exit 1 before any sign-in URL
+#   FAKE_LOGIN_CHANGED_SCREEN=1   print a screen this repose version does not know
+#   FAKE_LOGIN_URL_TOKEN=T        the one-time value inside the sign-in URL
+#   FAKE_LOGIN_DEVICE_CODE=C      codex: the device code (shape AAAA-AAAAA)
+#   FAKE_LOGIN_DEVICE_AFTER=N     codex: the device login completes after N seconds
+#                                 (never: only on `touch $HOME/.fake-agent-login/codex-approve`)
+#   FAKE_LOGIN_AFTER_CODE=exit    made-up text, exit 0 (default for claude and codex)
+#   FAKE_LOGIN_AFTER_CODE=stay    made-up text, then stay alive (default for agy)
+#   FAKE_LOGIN_AFTER_CODE=nostatus  take the code; the status command never says logged in
+#   FAKE_LOGIN_AFTER_CODE=hang    take the code, print nothing, stay alive, never logged in
+#   FAKE_LOGIN_STATUS_HANG=1      the status command hangs
+state="$HOME/.fake-agent-login"
+marker="$state/codex"
+after="${FAKE_LOGIN_AFTER_CODE:-exit}"
+
+logged_in() { [ -f "$marker" ] && [ "$after" != nostatus ] && [ "$after" != hang ]; }
+
+case "$1 $2" in
+"login status")
+	[ -n "$FAKE_LOGIN_STATUS_HANG" ] && sleep 600
+	if logged_in; then
+		echo "Logged in using ChatGPT" >&2
+		exit 0
+	fi
+	echo "Not logged in" >&2
+	exit 1
+	;;
+"login --device-auth")
+	[ -n "$FAKE_LOGIN_SLOW_START" ] && sleep "$FAKE_LOGIN_SLOW_START"
+	if [ -n "$FAKE_LOGIN_EXIT_EARLY" ]; then
+		echo "Error: fake codex could not request a device code" >&2
+		exit 1
+	fi
+	echo
+	echo "Welcome to Codex [v0.172.0]"
+	echo "OpenAI's command-line coding agent"
+	echo
+	if [ -n "$FAKE_LOGIN_CHANGED_SCREEN" ]; then
+		echo "Starting local login server on http://localhost:1455."
+		echo "If your browser did not open, navigate to this URL to authenticate:"
+		echo
+		echo "https://auth.openai.com/oauth/authorize?response_type=code&client_id=fake&state=${FAKE_LOGIN_URL_TOKEN:-fakestate}"
+		sleep 600
+		exit 1
+	fi
+	echo "Follow these steps to sign in with ChatGPT using device code authorization:"
+	echo
+	echo "1. Open this link in your browser and sign in to your account"
+	echo "   https://auth.openai.com/codex/device"
+	echo
+	echo "2. Enter this one-time code (expires in 15 minutes)"
+	echo "   ${FAKE_LOGIN_DEVICE_CODE:-FAKE-C0DE1}"
+	echo
+	echo "Continue only if you started this login in Codex. If a website or another person gave you this code, cancel."
+	echo
+	wait_s="${FAKE_LOGIN_DEVICE_AFTER:-20}"
+	n=0
+	rm -f "$state/codex-approve"
+	while [ ! -f "$state/codex-approve" ]; do
+		[ "$wait_s" != never ] && [ "$n" -ge "$wait_s" ] && break
+		sleep 1
+		n=$((n + 1))
+	done
+	rm -f "$state/codex-approve"
+	case "$after" in
+	hang) sleep 600 ;;
+	nostatus)
+		echo "fake codex: finished (made-up text, the status command stays logged out)"
+		exit 0
+		;;
+	esac
+	mkdir -p "$state" && : > "$marker"
+	echo "fake codex: logged in (made-up text, no real success screen is known)"
+	[ "$after" = stay ] && sleep 600
+	exit 0
+	;;
+esac
+
+case "$1" in
+--version | -V)
+	echo "codex-cli 0.172.0"
+	exit 0
+	;;
+esac
+
+# Anything else is a turn or the app-server.
+if logged_in; then
+	echo "fake codex: turns are not faked" >&2
+	exit 1
+fi
+echo "ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses" >&2
+exit 1

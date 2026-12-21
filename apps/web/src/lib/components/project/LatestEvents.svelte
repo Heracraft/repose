@@ -1,11 +1,15 @@
 <!--
   The project's newest 5 events on its Overview (DECISIONS I-841), with
   "All events" to the Events tab, where the pager and the filters are.
-  One page of 5, read again on the project's poll.
+  Turn output from an agent with no terminal (a Workspace thread) is not
+  drawn here (I-2615), so one page of 20 is read to find 5, again on the
+  project's poll. The Events tab is the full log.
 -->
 <script module lang="ts">
 	/** Rows on the Overview. */
 	export const LATEST_EVENTS = 5;
+	/** Events one read asks for, so 5 are left after the rows it leaves out. */
+	export const LATEST_READ = 20;
 </script>
 
 <script lang="ts">
@@ -15,6 +19,7 @@
 	import { PollFailure, type PollGroup } from '$lib/api/toast';
 	import { pollWhileVisible } from '$lib/poll';
 	import type { ProjectEvent } from '$lib/api/types';
+	import { noTerminalTurn } from '$lib/events';
 	import EventRow from './EventRow.svelte';
 
 	let {
@@ -33,12 +38,14 @@
 
 	async function read() {
 		try {
-			events = (await listEventsPage(projectId, { limit: LATEST_EVENTS })).events;
+			events = (await listEventsPage(projectId, { limit: LATEST_READ })).events;
 			failure.ok();
 		} catch (err) {
 			failure.fail(err);
 		}
 	}
+
+	let drawn = $derived((events ?? []).filter((e) => !noTerminalTurn(e)).slice(0, LATEST_EVENTS));
 
 	/** Refreshes the latest events immediately (e.g. after a question closes). */
 	export function refresh(): Promise<void> {
@@ -69,7 +76,7 @@
 		</div>
 	{:else}
 		<ul class="latest">
-			{#each events.slice(0, LATEST_EVENTS) as e (e.id)}
+			{#each drawn as e (e.id)}
 				<EventRow event={e} />
 			{/each}
 		</ul>

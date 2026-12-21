@@ -47,6 +47,7 @@ type demoBackend struct {
 	wsStateRev       int64
 	wsStateUpdatedAt string
 	wsStateJSON      json.RawMessage
+	wsThreads        map[string]demoWorkspaceThreads
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -1270,6 +1271,103 @@ func (d *demoBackend) handleDemoWorkspaceHTTP(w http.ResponseWriter, r *http.Req
 		d.handleDemoCreateThread(w, r, machineSeg)
 		return
 
+	case sub == "threads/search" && r.Method == http.MethodGet:
+		q := r.URL.Query()
+		limit := 0
+		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+			if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+				limit = n
+			}
+		}
+		parseBool := func(raw string) bool {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "1", "true", "yes", "on":
+				return true
+			default:
+				return false
+			}
+		}
+		d.mu.RLock()
+		details := make([]workspace.ThreadDetail, 0, len(d.threadOrder))
+		for _, tid := range d.threadOrder {
+			th := d.threads[tid]
+			if th == nil || th.Machine != machineSeg {
+				continue
+			}
+			turns := make([]workspace.Turn, 0, len(th.Turns))
+			for _, t := range th.Turns {
+				steps := make([]workspace.ToolStep, 0, len(t.Steps))
+				for _, st := range t.Steps {
+					steps = append(steps, workspace.ToolStep{
+						ID:         st.ID,
+						Kind:       st.Kind,
+						Label:      st.Label,
+						Summary:    st.Summary,
+						Command:    st.Command,
+						FilePath:   st.FilePath,
+						Output:     st.Output,
+						ExitCode:   st.ExitCode,
+						Status:     st.Status,
+						DurationMs: int64(st.DurationMS),
+					})
+				}
+				turns = append(turns, workspace.Turn{
+					ID:            t.ID,
+					Index:         t.Index,
+					Prompt:        t.Prompt,
+					AccessMode:    workspace.AccessMode(t.AccessMode),
+					CreatedAt:     t.CreatedAt,
+					DurationMs:    int64(t.DurationMS),
+					Steps:         steps,
+					AssistantMD:   t.AssistantMD,
+					Streaming:     t.Streaming,
+					EditedFiles:   t.EditedFiles,
+					ExecutedModel: t.ExecutedModel,
+					ContextTokens: int64(t.ContextTokens),
+					OutputTokens:  int64(t.OutputTokens),
+				})
+			}
+			details = append(details, workspace.ThreadDetail{
+				ThreadSummary: workspace.ThreadSummary{
+					ID:            th.ID,
+					Machine:       th.Machine,
+					Title:         th.Title,
+					Agent:         workspace.AgentKind(th.Agent),
+					Model:         th.Model,
+					Effort:        workspace.EffortLevel(th.Effort),
+					Worktree:      th.Worktree,
+					Branch:        th.Branch,
+					AccessMode:    workspace.AccessMode(th.AccessMode),
+					Bucket:        workspace.ThreadBucket(th.Bucket),
+					Status:        th.Status,
+					StatusLine:    th.StatusLine,
+					Pinned:        th.Pinned,
+					Settled:       th.Settled,
+					DiffAdditions: th.DiffAdditions,
+					DiffDeletions: th.DiffDeletions,
+					TurnCount:     th.TurnCount,
+					ContextTokens: int64(th.ContextTokens),
+					OutputTokens:  int64(th.OutputTokens),
+					UpdatedAt:     th.UpdatedAt,
+				},
+				Turns: turns,
+			})
+		}
+		d.mu.RUnlock()
+		res, err := workspace.SearchThreadDetails(r.Context(), details, q.Get("q"), workspace.ThreadSearchOptions{
+			Scope:         workspace.NormalizeSearchScope(q.Get("scope")),
+			CaseSensitive: parseBool(q.Get("case")),
+			WholeWord:     parseBool(q.Get("word")),
+			Regex:         parseBool(q.Get("regex")),
+			Limit:         limit,
+		})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+
 	case strings.HasPrefix(sub, "threads/"):
 		restThread := strings.TrimPrefix(sub, "threads/")
 		tid, action, _ := strings.Cut(restThread, "/")
@@ -2374,6 +2472,66 @@ func (d *demoBackend) PutWorkspaceState(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("ETag", workspaceStateETag(rev))
 	writeJSON(w, http.StatusOK, env)
+}
+
+// demoWorkspaceThreads is one demo machine's saved thread index (DECISIONS
+// I-2609), kept as it was sent.
+type demoWorkspaceThreads struct {
+	UpdatedAt string
+	Threads   json.RawMessage
+}
+
+func (d *demoBackend) ListWorkspaceThreads(w http.ResponseWriter, _ *http.Request) {
+	d.mu.RLock()
+	slugs := make([]string, 0, len(d.wsThreads))
+	for slug := range d.wsThreads {
+		slugs = append(slugs, slug)
+	}
+	sort.Strings(slugs)
+	out := make([]map[string]any, 0, len(slugs))
+	for _, slug := range slugs {
+		idx := d.wsThreads[slug]
+		out = append(out, map[string]any{"project_id": slug, "slug": slug, "updated_at": idx.UpdatedAt, "threads": idx.Threads})
+	}
+	d.mu.RUnlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"projects": out})
+}
+
+func (d *demoBackend) PutWorkspaceThreads(w http.ResponseWriter, r *http.Request, id string) {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, workspaceThreadsMaxBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid", "thread index exceeds 64 KB", nil)
+		return
+	}
+	var req struct {
+		Threads *[]json.RawMessage `json:"threads"`
+	}
+	if err := json.Unmarshal(rawBody, &req); err != nil || req.Threads == nil {
+		writeError(w, http.StatusBadRequest, "invalid", "threads is required", nil)
+		return
+	}
+	entries := *req.Threads
+	if len(entries) > 50 {
+		entries = entries[:50]
+	}
+	threads, err := json.Marshal(entries)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid", "malformed thread index body", nil)
+		return
+	}
+	d.mu.Lock()
+	if d.wsThreads == nil {
+		d.wsThreads = map[string]demoWorkspaceThreads{}
+	}
+	idx, ok := d.wsThreads[id]
+	if !ok || !bytes.Equal(idx.Threads, threads) {
+		idx = demoWorkspaceThreads{UpdatedAt: nowRFC3339(), Threads: threads}
+		d.wsThreads[id] = idx
+	}
+	d.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"project_id": id, "slug": id, "updated_at": idx.UpdatedAt, "threads": idx.Threads})
 }
 
 // parsePortParam parses a positive TCP port path parameter.

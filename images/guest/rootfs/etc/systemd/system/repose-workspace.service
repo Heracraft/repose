@@ -12,6 +12,9 @@ Environment=HOME=/home/dev LANG=C.UTF-8
 EnvironmentFile=-/etc/repose/session.env
 EnvironmentFile=-/etc/repose/env
 ExecStart=/usr/local/bin/repose-workspace --mode=hosted --demo=false --socket-fd --addr= --preview-addr= --idle-timeout=30m
+# Every Workspace agent and what it starts runs in this unit. systemd's default,
+# stop, ends them all when the kernel kills one test or browser (I-2626).
+OOMPolicy=continue
 Restart=no
 TimeoutStopSec=10
 SuccessExitStatus=0 15 SIGTERM

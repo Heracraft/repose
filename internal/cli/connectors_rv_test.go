@@ -134,7 +134,10 @@ func TestRVAddGuidance(t *testing.T) {
 			add = c
 		}
 	}
-	for _, k := range []string{"--input tenant_id (required)", "--input account_id (required)", "--input audience (required)", "--input region (default us-east-1)", "connect on the dashboard"} {
+	// Azure's tenant_id is listed; it stopped being required when a
+	// connector added without it could be set up from the Azure portal
+	// (I-2357).
+	for _, k := range []string{"--input tenant_id", "--input account_id (required)", "--input audience (required)", "--input region (default us-east-1)", "connect on the dashboard"} {
 		if !strings.Contains(add.Long, k) {
 			t.Errorf("add --help lacks %q:\n%s", k, add.Long)
 		}

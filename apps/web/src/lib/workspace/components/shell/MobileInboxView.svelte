@@ -3,7 +3,6 @@
 	import { toast } from 'svelte-sonner';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
-	import { formatApprovalScopeInline, parseApprovalScopes } from '$lib/workspace/approvalFormat';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import {
 		isTransitionalStateLabel,
@@ -12,10 +11,10 @@
 	import {
 		assignThreadToGroup,
 		buildGroupsView,
-		buildRecentShelves,
+		buildInboxShelves,
 		createGroup,
 		findGroupForThread,
-		formatRelativeShort,
+		INBOX_IDLE_INITIAL_PAGE,
 		loadSidebarOrgState,
 		makeThreadKey,
 		markThreadVisited,
@@ -24,48 +23,47 @@
 		paginateThreads,
 		renameGroup,
 		resolveCollapsedAttention,
-		resolveMachinePath,
+		resolveThreadDetailLine,
 		resolveThreadStatus,
 		setGroupCollapsed,
 		SETTLED_INITIAL_PAGE,
 		SETTLED_PAGE_STEP,
-		sortThreadsForMode,
-		syncActiveThreadVisited,
-		syncThreadStatusMemory,
+		sortThreadsForRail,
+		syncInboxThreadMemory,
 		threadKeyOf,
-		toggleGroupCollapsed,
 		toggleGroupPinned,
 		ungroupGroup,
 		type SidebarOrgState,
 		type StatusContext,
+		type CollapsedAttention,
 		type ThreadGroup
 	} from '$lib/workspace/sidebarOrg';
+	import {
+		inboxScope,
+		resolveInboxScope,
+		setInboxScope,
+		startThreadInScope,
+		threadsInScope,
+		type InboxScope
+	} from '$lib/workspace/inboxScope.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		Machine,
-		PendingApproval,
-		RailGroupMode,
 		ThreadSummary
 	} from '$lib/workspace/types';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from './Icons.svelte';
-	import SegmentedControl from './SegmentedControl.svelte';
+	import ThreadMarks from './ThreadMarks.svelte';
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
-	let searchQuery = $state('');
-	let searchOpen = $state(false);
-	let searchInputEl = $state<HTMLInputElement | null>(null);
-	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
 	let creatingGroup = $state(false);
 	let newGroupDraft = $state('');
-	let busyApproval = $state<{ id: string; decision: 'grant' | 'deny' } | null>(null);
 	let startingSlug = $state<string | null>(null);
 	let settledExpanded = $state(false);
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
-	let workingExpanded = $state(true);
+	let idleLimit = $state(INBOX_IDLE_INITIAL_PAGE);
 	let stoppedExpanded = $state(false);
-	let showMoreMachines = $state<Record<string, boolean>>({});
 	let scrollEl = $state<HTMLElement | null>(null);
 	let hasBottomOverflow = $state(false);
 
@@ -77,9 +75,6 @@
 	let pendingDeleteThread = $state<ThreadSummary | null>(null);
 	let busyDeleteThread = $state(false);
 
-	let prevActiveThreadKey: string | undefined = undefined;
-
-	const MACHINE_THREAD_CAP = 3;
 
 	function freshOrg(): SidebarOrgState {
 		return workspaceStore.readSidebarOrg(orgState);
@@ -126,48 +121,30 @@
 		actionGroupId ? (orgState.groups.find((g) => g.id === actionGroupId) ?? null) : null
 	);
 
-	// Sync working-since, unread completions, and visited state without 1s tick localStorage writes.
+	// The inbox replaces the thread on a phone, so nothing is open while it shows. The
+	// thread the reader just left counts as seen once, on arrival; whatever it does
+	// after that is unread, like any other thread.
+	let arrivalVisitRecorded = false;
 	$effect(() => {
 		const threads = workspaceStore.threads;
-		const activeKey = activeThreadKey;
-		const activeKeyChanged = activeKey !== prevActiveThreadKey;
-		prevActiveThreadKey = activeKey;
+		const leftKey = arrivalVisitRecorded ? undefined : untrack(() => activeThreadKey);
+		arrivalVisitRecorded = true;
 		const nowMs = Date.now();
 		const current = untrack(() => freshOrg());
 
-		let next = syncThreadStatusMemory(
-			current,
-			threads,
-			nowMs,
-			activeKey,
-			(t) => workspaceStore.isThreadCachedResting(t)
-		);
-		const activeSummary = activeKey
-			? threads.find((t) => threadKeyOf(t) === activeKey)
-			: undefined;
-		next = syncActiveThreadVisited(
-			next,
-			activeKey,
-			activeSummary?.updated_at,
-			activeKeyChanged,
-			nowMs
+		const next = syncInboxThreadMemory(current, threads, nowMs, leftKey, (t) =>
+			workspaceStore.isThreadCachedResting(t)
 		);
 		if (next !== current) {
-			const unseenChanged = next.completedUnseenAt !== current.completedUnseenAt;
-			const visitedChanged = next.visitedAt !== current.visitedAt;
-			const activeStreaming =
-				Boolean(activeSummary) &&
-				!activeKeyChanged &&
-				activeSummary!.status === 'working' &&
-				!workspaceStore.isThreadCachedResting(activeSummary!);
-			const shouldSync = unseenChanged || (visitedChanged && !activeStreaming);
+			const shouldSync =
+				next.completedUnseenAt !== current.completedUnseenAt ||
+				next.visitedAt !== current.visitedAt;
 			commitOrg(next, shouldSync ? 'passive' : 'local_only');
 		}
 	});
 
 	let statusCtx = $derived<StatusContext>({
 		nowMs: workspaceStore.nowMs,
-		activeThreadKey,
 		wakingThreadKey,
 		pendingApprovals: workspaceStore.allPendingApprovals,
 		isThreadResting: (t) => workspaceStore.isThreadCachedResting(t),
@@ -185,19 +162,7 @@
 		hasBottomOverflow = el.scrollHeight - el.clientHeight - el.scrollTop > 4;
 	}
 
-	let trimmedQuery = $derived(searchQuery.trim().toLowerCase());
-	let pendingApprovals = $derived(workspaceStore.allPendingApprovals);
 	let orphanApprovals = $derived(workspaceStore.orphanApprovals);
-	let needsYouThreads = $derived(
-		workspaceStore.threads.filter((t) => !t.settled && t.bucket === 'needs_you')
-	);
-
-	function approvalForThread(thread: ThreadSummary): PendingApproval | undefined {
-		return pendingApprovals.find(
-			(a) => a.thread_id === thread.id && a.machine === thread.machine && a.status === 'pending'
-		);
-	}
-
 	function machineBySlug(slug: string): Machine | undefined {
 		return workspaceStore.machines.find((m) => m.slug === slug);
 	}
@@ -223,35 +188,10 @@
 	}
 
 	function threadsForMachine(slug: string): ThreadSummary[] {
-		const raw = workspaceStore.threads.filter((t) => {
-			if (t.machine !== slug || t.settled || t.bucket === 'settled') return false;
-			if (!trimmedQuery) return true;
-			const hay = [t.title, t.machine, t.branch, t.worktree, t.agent, t.model, t.status_line]
-				.filter(Boolean)
-				.join(' ')
-				.toLowerCase();
-			return hay.includes(trimmedQuery);
-		});
-		return sortThreadsForMode(raw, orgState.sortMode);
-	}
-
-	function visibleThreadsForMachine(slug: string): {
-		all: ThreadSummary[];
-		visible: ThreadSummary[];
-		hiddenCount: number;
-		totalCount: number;
-	} {
-		const all = threadsForMachine(slug);
-		if (trimmedQuery || showMoreMachines[slug] || all.length <= MACHINE_THREAD_CAP) {
-			return { all, visible: all, hiddenCount: 0, totalCount: all.length };
-		}
-		const page = paginateThreads(all, MACHINE_THREAD_CAP, activeThreadKey);
-		return {
-			all,
-			visible: page.visible,
-			hiddenCount: page.remaining,
-			totalCount: all.length
-		};
+		const raw = workspaceStore.threads.filter(
+			(t) => t.machine === slug && !t.settled && t.bucket !== 'settled'
+		);
+		return sortThreadsForRail(raw);
 	}
 
 	function machineHasPendingApproval(m: Machine): boolean {
@@ -266,12 +206,6 @@
 		const stopped: Machine[] = [];
 		for (const m of workspaceStore.machines) {
 			const mThreads = threadsForMachine(m.slug);
-			if (trimmedQuery) {
-				const matches =
-					m.slug.toLowerCase().includes(trimmedQuery) ||
-					(m.default_repo || '').toLowerCase().includes(trimmedQuery);
-				if (mThreads.length === 0 && !matches) continue;
-			}
 			const isSelected = m.slug === workspaceStore.activeMachineSlug;
 			if (!isStopped(m) || isSelected || machineHasPendingApproval(m) || mThreads.length > 0) {
 				active.push(m);
@@ -290,7 +224,7 @@
 		workspaceStore.threads.filter((t) => !t.settled && t.bucket !== 'settled')
 	);
 	let groupsView = $derived(
-		buildGroupsView(orgState.groups, allOpenThreads, orgState.sortMode, searchQuery, statusCtx)
+		buildGroupsView(orgState.groups, allOpenThreads, '', statusCtx)
 	);
 	let menuGroups = $derived(orderedGroups(orgState.groups));
 
@@ -301,49 +235,39 @@
 		if (targetIdx < 0 || targetIdx >= menuGroups.length) return false;
 		return menuGroups[targetIdx].pinned === menuGroups[idx].pinned;
 	}
-	let recentShelves = $derived(
-		buildRecentShelves(
-			workspaceStore.threads,
-			orgState.sortMode,
-			orgState.showWorkingShelf,
-			searchQuery,
-			statusCtx
+	// One attention-first list, narrowed from the header's title menu.
+	let scope = $derived(
+		resolveInboxScope(
+			inboxScope.scope,
+			orgState.groups,
+			workspaceStore.machines.map((m) => m.slug)
 		)
 	);
-	let settledPage = $derived(
-		paginateThreads(recentShelves.settled, settledLimit, activeThreadKey)
+	let listThreads = $derived(threadsInScope(scope, workspaceStore.threads, orgState.groups));
+	let scopedMachine = $derived(scope.kind === 'machine' ? machineBySlug(scope.slug) : undefined);
+	let inboxAttention = $derived(
+		resolveCollapsedAttention(allOpenThreads, statusCtx, orphanApprovals.length)
 	);
-	let activeSettledThread = $derived(
-		!settledExpanded && activeThreadKey
-			? recentShelves.settled.find((t) => threadKeyOf(t) === activeThreadKey)
-			: undefined
+	let inboxShelves = $derived(buildInboxShelves(listThreads, statusCtx));
+	let narrowed = $derived(scope.kind !== 'all');
+	// An approval with no thread belongs to a machine, so no group can claim it. All
+	// threads shows every card and a machine scope shows its own; any other scope keeps
+	// the list to itself and shows one row that leads back to them.
+	let cardApprovals = $derived(
+		!narrowed
+			? orphanApprovals
+			: scope.kind === 'machine'
+				? orphanApprovals.filter((a) => a.machine === scope.slug)
+				: []
 	);
+	let approvalsElsewhere = $derived(orphanApprovals.length - cardApprovals.length);
+	let idlePage = $derived(paginateThreads(inboxShelves.idle, idleLimit));
+	let settledPage = $derived(paginateThreads(inboxShelves.settled, settledLimit));
+	// A machine name on a row is news only when threads live on more than one machine.
+	let multiMachine = $derived(new Set(workspaceStore.threads.map((t) => t.machine)).size > 1);
 
 	function machineStateLabel(m: Machine): string {
 		return sharedMachineStateLabel(m, workspaceStore.wakingTierFor(m.slug));
-	}
-
-	function setOrgMode(mode: RailGroupMode): void {
-		closeActionSheet();
-		workspaceStore.railGroupMode = mode;
-	}
-
-	function toggleSortMode(): void {
-		const current = freshOrg();
-		const nextMode = current.sortMode === 'updated_at' ? 'created_at' : 'updated_at';
-		commitOrg({ ...current, sortMode: nextMode });
-	}
-
-	function toggleSearch(): void {
-		if (showSearchBar) {
-			searchQuery = '';
-			searchOpen = false;
-		} else {
-			searchOpen = true;
-			requestAnimationFrame(() => {
-				searchInputEl?.focus();
-			});
-		}
 	}
 
 	function commitCreateGroup(): void {
@@ -377,6 +301,9 @@
 	}
 
 	function closeActionSheet(): void {
+		// A group's actions open from the picker, so closing them returns there: the
+		// reader sees the renamed, moved or removed group without opening it again.
+		if (actionGroupId) inboxScope.menuOpen = true;
 		actionThreadKey = null;
 		actionGroupId = null;
 		sheetRenaming = false;
@@ -400,7 +327,42 @@
 		}
 	});
 
+	function sameScope(a: InboxScope, b: InboxScope): boolean {
+		if (a.kind !== b.kind) return false;
+		if (a.kind === 'group' && b.kind === 'group') return a.id === b.id;
+		if (a.kind === 'machine' && b.kind === 'machine') return a.slug === b.slug;
+		return true;
+	}
+
+	function closeScopeMenu(): void {
+		inboxScope.menuOpen = false;
+		creatingGroup = false;
+		newGroupDraft = '';
+	}
+
+	function pickScope(target: InboxScope): void {
+		setInboxScope(target);
+		closeScopeMenu();
+		idleLimit = INBOX_IDLE_INITIAL_PAGE;
+		settledExpanded = false;
+		scrollEl?.scrollTo({ top: 0 });
+	}
+
+	// The phone's back gesture closes the menu, and leaving the inbox never leaves it open.
+	$effect(() => {
+		if (!inboxScope.menuOpen) return;
+		return transientOverlayRegistry.register(closeScopeMenu);
+	});
+	$effect(() => () => {
+		inboxScope.menuOpen = false;
+	});
+
 	function handleWindowKey(e: KeyboardEvent): void {
+		if (e.key === 'Escape' && inboxScope.menuOpen && !actionThreadKey && !actionGroupId) {
+			e.preventDefault();
+			closeScopeMenu();
+			return;
+		}
 		if (e.key === 'Escape' && (actionThreadKey || actionGroupId)) {
 			e.preventDefault();
 			closeActionSheet();
@@ -436,6 +398,11 @@
 			thread.machine,
 			thread.id
 		);
+	}
+
+	function handleSheetToggleSubscribed(thread: ThreadSummary): void {
+		closeActionSheet();
+		void workspaceStore.toggleThreadSubscribed(thread);
 	}
 
 	function handleSheetToggleSettle(thread: ThreadSummary): void {
@@ -494,7 +461,6 @@
 		}
 		commitOrg(res.state);
 		closeActionSheet();
-		workspaceStore.railGroupMode = 'groups';
 		toast(`Added to ${res.group.name}`);
 	}
 
@@ -530,21 +496,13 @@
 		});
 	}
 
-	function handleMachineHeaderTap(m: Machine, threadCount: number): void {
-		if (threadCount === 0) {
-			openMachine(m.slug);
-			return;
-		}
-		workspaceStore.toggleMachineCollapsed(m.slug);
-	}
-
 	$effect(() => {
 		const el = scrollEl;
-		const _mode = workspaceStore.railGroupMode;
+		const _scope = scope;
 		const _len = workspaceStore.threads.length + workspaceStore.machines.length;
 		const _stopped = stoppedExpanded;
 		const _done = settledExpanded;
-		void _mode;
+		void _scope;
 		void _len;
 		void _stopped;
 		void _done;
@@ -588,30 +546,7 @@
 
 	function startNewTask(): void {
 		closeActionSheet();
-		if (workspaceStore.inspectorMode === 'diff') {
-			workspaceStore.inspectorMode = null;
-		}
-		workspaceStore.startDraftThread();
-		workspaceStore.mobileTab = 'chat';
-	}
-
-	function startNewTaskInGroup(e: MouseEvent, group: ThreadGroup, groupThreads: ThreadSummary[]): void {
-		e.stopPropagation();
-		closeActionSheet();
-		if (workspaceStore.inspectorMode === 'diff') {
-			workspaceStore.inspectorMode = null;
-		}
-		if (group.collapsed) {
-			const current = freshOrg();
-			const next = setGroupCollapsed(current, group.id, false);
-			if (next !== current) commitOrg(next);
-		}
-		const targetMachine =
-			groupThreads.find((t) => workspaceStore.machines.some((m) => m.slug === t.machine))?.machine ||
-			workspaceStore.activeMachineSlug ||
-			workspaceStore.machines[0]?.slug;
-		workspaceStore.startDraftThread(targetMachine, { groupId: group.id });
-		workspaceStore.mobileTab = 'chat';
+		startThreadInScope();
 	}
 
 	function openNewMachine(): void {
@@ -630,37 +565,6 @@
 			toast.error(err instanceof Error ? err.message : `Could not start ${m.slug}`);
 		} finally {
 			startingSlug = null;
-		}
-	}
-
-	function formatDuration(sec?: number): string {
-		if (!sec || sec <= 0) return '4h';
-		const h = Math.round(sec / 3600);
-		if (h >= 1) return `${h}h`;
-		return `${Math.max(1, Math.round(sec / 60))}m`;
-	}
-
-	async function quickDecide(
-		e: MouseEvent,
-		approval: PendingApproval,
-		decision: 'grant' | 'deny'
-	): Promise<void> {
-		e.stopPropagation();
-		if (busyApproval) return;
-		busyApproval = { id: approval.id, decision };
-		try {
-			await workspaceStore.decideApproval(
-				approval.machine,
-				approval.id,
-				decision,
-				approval.kind === 'connector_grant' ? (approval.duration_s ?? 14400) : undefined,
-				approval.scope
-			);
-			toast.success(decision === 'grant' ? 'Allowed' : 'Denied');
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Approval request failed');
-		} finally {
-			busyApproval = null;
 		}
 	}
 </script>
@@ -720,37 +624,38 @@
 	{/if}
 {/snippet}
 
-{#snippet mobThreadRow(thread: ThreadSummary, opts: { compact?: boolean; showMachine?: boolean })}
-	{@const key = threadKeyOf(thread)}
-	{@const isSelected = activeThreadKey === key}
-	{@const isResting = workspaceStore.isThreadCachedResting(thread)}
+{#snippet mobThreadRow(
+	thread: ThreadSummary,
+	opts: { indent?: boolean; showMachine?: boolean; underPinnedHeader?: boolean }
+)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
+	{@const detail = resolveThreadDetailLine(thread, status)}
 	{@const m = machineBySlug(thread.machine)}
-	<div
-		class="mob-row-wrap"
-		class:is-selected={isSelected}
-		class:is-recede-subtle={status.recede === 'subtle' && !isSelected}
-		class:mob-row-wrap--done={thread.settled}
-	>
+	{@const machineTag = Boolean(opts.showMachine) && multiMachine && !scopedMachine}
+	{@const showPin = thread.pinned && status.kind !== 'working' && !opts.underPinnedHeader}
+	{@const branch =
+		thread.branch && thread.branch !== 'main' && thread.branch !== 'master' ? thread.branch : ''}
+	<div class="mob-row-wrap" class:mob-row-wrap--done={thread.settled}>
 		<button
 			type="button"
 			class="mob-row ws-interactive"
-			class:mob-row--compact={opts.compact}
-			class:is-selected={isSelected}
-			class:is-resting={isResting}
-			class:is-recede-muted={status.recede === 'muted' && !isSelected}
+			class:mob-row--indent={opts.indent}
+			class:is-recede-muted={status.recede === 'muted'}
 			onclick={() => openThread(thread)}
 		>
-			{#if opts.compact}
-				<span class="mob-row-title-wrap">
-					<span class="mob-status-slot" aria-hidden="true">
-						{@render threadStatusGlyph(thread)}
-					</span>
-					<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
+			<span class="mob-row-main">
+				<span class="mob-status-slot" aria-hidden="true">
+					{@render threadStatusGlyph(thread)}
 				</span>
+				<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
+				{#if status.kind !== 'idle'}
+					<span class="mob-vh">{status.label}</span>
+				{/if}
 				<span class="mob-row-trail">
-					{#if thread.pinned && status.kind !== 'working'}
-						<span class="mob-pin-mark" aria-label="Pinned"><Icons name="pin" size={11} /></span>
+					{#if showPin || thread.subscribed}
+						<span class="mob-pin-mark">
+							<ThreadMarks pinned={showPin} subscribed={thread.subscribed} size={11} />
+						</span>
 					{/if}
 					{#if status.kind === 'working' && status.elapsedLabel}
 						<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
@@ -758,43 +663,22 @@
 						<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
 					{/if}
 				</span>
-			{:else}
-				<div class="mob-card-row">
-					<span class="mob-row-title-wrap">
-						<span class="mob-status-slot" aria-hidden="true">
-							{@render threadStatusGlyph(thread)}
-						</span>
-						<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
-					</span>
-					<span class="mob-row-trail">
-						{#if thread.pinned && status.kind !== 'working'}
-							<span class="mob-pin-mark" aria-label="Pinned"><Icons name="pin" size={11} /></span>
-						{/if}
-						{#if status.kind === 'working' && status.elapsedLabel}
-							<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
-						{:else}
-							<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
-						{/if}
-					</span>
-				</div>
-				{#if opts.showMachine}
-					<div class="mob-card-sub">
+			</span>
+			{#if machineTag || branch || detail}
+				<span class="mob-row-sub">
+					{#if machineTag}
 						<span class="mob-machine-tag">
 							{@render machineGlyph(m)}
 							<span>{thread.machine}</span>
 						</span>
-						{#if isFrozen(m)}
-							<span aria-hidden="true">·</span>
-							<span class="mob-asleep">Frozen</span>
-						{:else if isPaused(m)}
-							<span aria-hidden="true">·</span>
-							<span class="mob-asleep">Paused</span>
-						{:else if thread.branch && thread.branch !== 'main' && thread.branch !== 'master'}
-							<span aria-hidden="true">·</span>
-							<span class="mob-branch ws-mono">{thread.branch}</span>
-						{/if}
-					</div>
-				{/if}
+					{/if}
+					{#if branch}
+						<span class="mob-branch ws-mono">{branch}</span>
+					{/if}
+					{#if detail}
+						<span class="mob-row-detail">{detail}</span>
+					{/if}
+				</span>
 			{/if}
 		</button>
 		<button
@@ -808,6 +692,114 @@
 	</div>
 {/snippet}
 
+{#snippet stoppedMachineRow(m: Machine, onpick: () => void)}
+	<div
+		class="mob-row mob-row--machine ws-interactive"
+		role="button"
+		tabindex="0"
+		onclick={onpick}
+		onkeydown={(e) => {
+			if (e.key === 'Enter' || e.key === ' ') {
+				e.preventDefault();
+				onpick();
+			}
+		}}
+	>
+		<div class="mob-machine-left">
+			<div class="mob-machine-head-row">
+				{@render machineGlyph(m)}
+				<span class="mob-card-title">{m.slug}</span>
+			</div>
+			<div class="mob-card-sub">
+				<span>Stopped</span>
+				{#if m.size}
+					<span aria-hidden="true">·</span>
+					<span class="ws-mono">{m.size}</span>
+				{/if}
+			</div>
+		</div>
+		<button
+			type="button"
+			class="mob-start-btn ws-interactive"
+			disabled={startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
+			onclick={(e) => void startStoppedMachine(e, m)}
+		>
+			<span class="mob-start-pill">
+				{startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
+					? 'Starting…'
+					: 'Start'}
+			</span>
+		</button>
+	</div>
+{/snippet}
+
+{#snippet attentionGlyph(attention: CollapsedAttention)}
+	<span class="mob-scope-attn" role="img" aria-label={attention.label}>
+		{#if attention.kind === 'working'}
+			{@render workingSpinner()}
+		{:else if attention.kind === 'unread_done'}
+			<span class="ws-status-check"><Icons name="check" size={12} /></span>
+		{:else}
+			<span class="ws-status-dot ws-status-dot--{attention.kind}"></span>
+		{/if}
+	</span>
+{/snippet}
+
+{#snippet scopeRow(
+	target: InboxScope,
+	label: string,
+	count: number,
+	attention: CollapsedAttention | null,
+	opts: { machine?: Machine; hasActions?: boolean; bare?: boolean }
+)}
+	{@const current = sameScope(scope, target)}
+	{@const stateLabel = opts.machine && !opts.bare ? machineStateLabel(opts.machine) : ''}
+	<button
+		type="button"
+		class="mob-scope-item ws-interactive"
+		class:mob-scope-item--solo={!opts.hasActions}
+		class:is-current={current}
+		aria-current={current ? 'true' : undefined}
+		onclick={() => pickScope(target)}
+	>
+		<!-- Same slot as a thread row's status mark: a resting machine's glyph, else the most urgent mark inside. -->
+		<span class="mob-scope-slot">
+			{#if opts.machine && (isFrozen(opts.machine) || isPaused(opts.machine) || opts.machine.state !== 'running')}
+				{@render machineGlyph(opts.machine)}
+			{:else if attention}
+				{@render attentionGlyph(attention)}
+			{/if}
+		</span>
+		<span class="mob-scope-name">{label}</span>
+		{#if stateLabel}
+			<span
+				class="mob-scope-state"
+				class:is-err={opts.machine?.state === 'error'}
+				class:ws-text-shimmer={isTransitionalStateLabel(stateLabel)}
+			>
+				{stateLabel}
+			</span>
+		{/if}
+		{#if !opts.bare}
+			<span class="mob-sec-count ws-tabular">{count}</span>
+		{/if}
+	</button>
+{/snippet}
+
+{#snippet threadShelf(label: string, threads: ThreadSummary[], total: number)}
+	<section class="mob-section">
+		<div class="mob-sec-head mob-sec-head--flush">
+			<span class="mob-sec-label">{label}</span>
+			<span class="mob-sec-count ws-tabular">{total}</span>
+		</div>
+		<div class="mob-list">
+			{#each threads as thread (threadKeyOf(thread))}
+				{@render mobThreadRow(thread, { showMachine: true, underPinnedHeader: label === 'Pinned' })}
+			{/each}
+		</div>
+	</section>
+{/snippet}
+
 <div class="mob-inbox-wrap" class:has-bottom-overflow={hasBottomOverflow}>
 	<section
 		class="mob-inbox ws-scroll"
@@ -815,617 +807,68 @@
 		bind:this={scrollEl}
 		onscroll={syncOverflow}
 	>
-		{#if workspaceStore.railGroupMode !== 'machine' || showSearchBar}
-		<div class="mob-controls">
-			<div class="mob-mode-bar">
-				<button
-					type="button"
-					class="mob-search-toggle ws-interactive"
-					class:is-active={showSearchBar}
-					title={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
-					aria-label={showSearchBar ? 'Hide thread filter' : 'Filter threads'}
-					aria-pressed={showSearchBar}
-					onclick={toggleSearch}
-				>
-					<Icons name="filter" size={14} />
-				</button>
-
-				<SegmentedControl
-					options={[
-						{ value: 'machine', label: 'Machine', title: 'Organize by machine' },
-						{ value: 'groups', label: 'Groups', title: 'Organize by custom groups' },
-						{ value: 'recent', label: 'Recent', title: 'Organize by most recent' }
-					]}
-					value={workspaceStore.railGroupMode}
-					ariaLabel="Organize threads"
-					role="group"
-					size="md"
-					fullWidth={true}
-					onchange={(mode) => setOrgMode(mode)}
-				/>
-
-				<button
-					type="button"
-					class="mob-sort-btn ws-interactive"
-					aria-label={orgState.sortMode === 'updated_at'
-						? 'Sorted by latest activity; tap to sort by created date'
-						: 'Sorted by created date; tap to sort by latest activity'}
-					onclick={toggleSortMode}
-				>
-					<span class="mob-sort-pill">
-						<Icons name="chevrons-up-down" size={12} />
-						<span class="mob-sort-label-stack">
-							<span
-								class="mob-sort-label"
-								class:is-hidden={orgState.sortMode !== 'updated_at'}
-								aria-hidden={orgState.sortMode !== 'updated_at' || undefined}
-							>
-								Latest
-							</span>
-							<span
-								class="mob-sort-label"
-								class:is-hidden={orgState.sortMode !== 'created_at'}
-								aria-hidden={orgState.sortMode !== 'created_at' || undefined}
-							>
-								Created
-							</span>
-						</span>
-					</span>
-				</button>
-			</div>
-
-			{#if showSearchBar}
-				<div class="mob-inbox-bar">
-					<div class="mob-search-wrap">
-						<span class="mob-search-icon" aria-hidden="true">
-							<Icons name="filter" size={13} />
-						</span>
-						<input
-							bind:this={searchInputEl}
-							type="search"
-							class="mob-search-input"
-							placeholder="Filter threads…"
-							aria-label="Filter threads"
-							bind:value={searchQuery}
-							onkeydown={(e) => {
-								if (e.key === 'Escape') {
-									e.preventDefault();
-									if (searchQuery) {
-										searchQuery = '';
-									} else {
-										searchOpen = false;
-									}
-								}
-							}}
-						/>
-						<button
-							type="button"
-							class="mob-search-clear ws-interactive"
-							aria-label={searchQuery ? 'Clear filter' : 'Close filter'}
-							onclick={() => {
-								if (searchQuery) {
-									searchQuery = '';
-									searchInputEl?.focus();
-								} else {
-									searchOpen = false;
-								}
-							}}
-						>
-							<Icons name="x" size={13} />
-						</button>
-					</div>
-				</div>
-			{/if}
-		</div>
-		{/if}
-
 		<div class="mob-inbox-body">
-			{#if needsYouThreads.length > 0 || orphanApprovals.length > 0}
+			{#if approvalsElsewhere > 0}
+				<button
+					type="button"
+					class="mob-elsewhere ws-interactive"
+					onclick={() => pickScope({ kind: 'all' })}
+				>
+					<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
+					<span class="mob-elsewhere-label">{approvalsElsewhere} waiting in All threads</span>
+					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
+				</button>
+			{/if}
+			{#if cardApprovals.length > 0}
 				<section class="mob-section mob-section--inset">
-					<div class="mob-sec-head">
-						<span class="mob-sec-label">Needs you</span>
-						<span class="mob-sec-count mob-sec-count--warn ws-tabular">
-							{needsYouThreads.length + orphanApprovals.length}
-						</span>
-					</div>
-
 					<div class="mob-cards">
-						{#each needsYouThreads as thread (threadKeyOf(thread))}
-							{@const apr = approvalForThread(thread)}
-							<div
-								class="mob-card mob-card--warn ws-interactive"
-								role="button"
-								tabindex="0"
-								onclick={() => openThread(thread)}
-								onkeydown={(e) => {
-									if (e.key === 'Enter' || e.key === ' ') {
-										e.preventDefault();
-										openThread(thread);
-									}
-								}}
-							>
-								<div class="mob-card-row">
-									<span class="mob-row-title-wrap">
-										{@render threadStatusGlyph(thread)}
-										<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
-									</span>
-									<span class="mob-card-age ws-tabular">
-										{formatRelativeShort(thread.updated_at, workspaceStore.nowMs)}
-									</span>
-								</div>
-								<div class="mob-card-sub">
-									<span class="mob-needs-slug">{thread.machine}</span>
-									{#if apr && apr.kind !== 'question' && apr.kind !== 'secret' && apr.kind !== 'questionnaire'}
-										<span aria-hidden="true">·</span>
-										<span class="mob-card-reason">
-											{#if apr.connector}
-												Allow {apr.connector}{apr.scope
-													? ` (${formatApprovalScopeInline(apr.scope, apr.kind)})`
-													: ''}
-											{:else}
-												{apr.reason}
-											{/if}
-										</span>
-									{:else if !apr && thread.status_line}
-										<span aria-hidden="true">·</span>
-										<span>{thread.status_line}</span>
-									{/if}
-								</div>
-								{#if apr}
-									{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
-										<!-- svelte-ignore a11y_no_static_element_interactions -->
-										<div
-											class="mob-inline-approval"
-											onclick={(e) => e.stopPropagation()}
-											onkeydown={(e) => e.stopPropagation()}
-										>
-											<ApprovalCard approval={apr} showShortcuts={false} />
-										</div>
-									{:else}
-										<div class="mob-approve-bar">
-											<button
-												type="button"
-												class="mob-act-btn mob-act-btn--ghost ws-interactive"
-												disabled={busyApproval?.id === apr.id}
-												aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
-												onclick={(e) => void quickDecide(e, apr, 'deny')}
-											>
-												{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
-													? 'Denying…'
-													: 'Deny'}
-											</button>
-											<button
-												type="button"
-												class="mob-act-btn mob-act-btn--primary ws-interactive"
-												disabled={busyApproval?.id === apr.id}
-												aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
-												onclick={(e) => void quickDecide(e, apr, 'grant')}
-											>
-												{busyApproval?.id === apr.id && busyApproval.decision === 'grant'
-													? 'Allowing…'
-													: apr.kind === 'connector_grant'
-														? `Allow ${formatDuration(apr.duration_s)}`
-														: 'Approve'}
-											</button>
-										</div>
-									{/if}
-								{/if}
-							</div>
-						{/each}
-
-						{#each orphanApprovals as apr (apr.id)}
-							{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
-								<ApprovalCard approval={apr} showShortcuts={false} showMachine />
-							{:else}
-							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
-							<div class="mob-card mob-card--warn">
-								<div class="mob-card-row">
-									<span class="mob-row-title-wrap">
-										<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
-										<span class="mob-card-title">
-											{apr.connector ? `Allow ${apr.connector}` : 'Approval needed'}
-										</span>
-									</span>
-									<span class="ws-mono mob-card-age">{apr.machine}</span>
-								</div>
-								{#if scopes.length > 0}
-									<div class="mob-scope-list">
-										{#each scopes as scopeItem (scopeItem)}
-											<span class="mob-scope-chip ws-mono">{scopeItem}</span>
-										{/each}
-									</div>
-								{/if}
-								{#if apr.reason}
-									<div class="mob-card-sub mob-card-sub--wrap">
-										<span>{apr.reason}</span>
-									</div>
-								{/if}
-								<div class="mob-approve-bar">
-									<button
-										type="button"
-										class="mob-act-btn mob-act-btn--ghost ws-interactive"
-										disabled={busyApproval?.id === apr.id}
-										aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
-										onclick={(e) => void quickDecide(e, apr, 'deny')}
-									>
-										{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
-											? 'Denying…'
-											: 'Deny'}
-									</button>
-									<button
-										type="button"
-										class="mob-act-btn mob-act-btn--primary ws-interactive"
-										disabled={busyApproval?.id === apr.id}
-										aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
-										onclick={(e) => void quickDecide(e, apr, 'grant')}
-									>
-										{busyApproval?.id === apr.id && busyApproval.decision === 'grant'
-											? 'Allowing…'
-											: apr.kind === 'connector_grant'
-												? `Allow ${formatDuration(apr.duration_s)}`
-												: 'Approve'}
-									</button>
-								</div>
-							</div>
-							{/if}
+						{#each cardApprovals as apr (apr.id)}
+							<ApprovalCard approval={apr} showShortcuts={false} showMachine />
 						{/each}
 					</div>
 				</section>
 			{/if}
 
-			{#if workspaceStore.railGroupMode === 'machine'}
-				{#if activeMachines.length > 0}
-					<section class="mob-section mob-section--machines">
-						{#each activeMachines as m (m.slug)}
-							{@const collapsed = trimmedQuery ? false : workspaceStore.isMachineCollapsed(m.slug)}
-							{@const mSlice = visibleThreadsForMachine(m.slug)}
-							{@const stateLabel = machineStateLabel(m)}
-							{@const muted = isFrozen(m) || isPaused(m) || isStopped(m)}
-							{@const collapsedAttn = collapsed
-								? resolveCollapsedAttention(mSlice.all, statusCtx)
-								: null}
-							{@const repoPath = resolveMachinePath(m, mSlice.all)}
-							<div class="mob-machine-group">
-								<div class="mob-machine-head">
-									<button
-										type="button"
-										class="mob-machine-head-btn ws-interactive"
-										aria-expanded={mSlice.totalCount > 0 ? !collapsed : undefined}
-										title={repoPath ? `${m.slug} · ${repoPath}` : m.slug}
-										onclick={() => handleMachineHeaderTap(m, mSlice.totalCount)}
-									>
-										{@render machineGlyph(m)}
-										<span class="mob-machine-name-stack">
-											<span class="mob-machine-slug" class:is-muted={muted}>{m.slug}</span>
-											{#if repoPath && repoPath.toLowerCase() !== m.slug.toLowerCase()}
-												<span class="mob-machine-path ws-mono">{repoPath}</span>
-											{/if}
-										</span>
-										{#if collapsedAttn}
-											<span
-												class="ws-status-dot ws-status-dot--{collapsedAttn.kind}"
-												aria-label={collapsedAttn.label}
-											></span>
-										{/if}
-										{#if stateLabel}
-											<span
-												class="mob-machine-state"
-												class:is-err={m.state === 'error'}
-												class:ws-text-shimmer={isTransitionalStateLabel(stateLabel)}
-											>
-												{stateLabel}
-											</span>
-										{/if}
-										{#if mSlice.totalCount > 0}
-											<span class="mob-head-trail">
-												{#if collapsed}
-													<span class="mob-sec-count ws-tabular">{mSlice.totalCount}</span>
-												{/if}
-												<span class="mob-m-chev" aria-hidden="true">
-													<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-												</span>
-											</span>
-										{/if}
-									</button>
-								</div>
+			{#if scopedMachine && isStopped(scopedMachine)}
+					<div class="mob-list">
+						{@render stoppedMachineRow(scopedMachine, () => openMachine(scopedMachine.slug))}
+					</div>
+				{/if}
+				{#if inboxShelves.pinned.length > 0}
+					{@render threadShelf('Pinned', inboxShelves.pinned, inboxShelves.pinned.length)}
+				{/if}
+				{#if inboxShelves.working.length > 0}
+					{@render threadShelf('Working', inboxShelves.working, inboxShelves.working.length)}
+				{/if}
+				{#if inboxShelves.unread.length > 0}
+					{@render threadShelf('Unread', inboxShelves.unread, inboxShelves.unread.length)}
+				{/if}
+				{#if inboxShelves.idle.length > 0}
+					{@render threadShelf('Idle', idlePage.visible, inboxShelves.idle.length)}
+					{#if idlePage.remaining > 0}
+						<button
+							type="button"
+							class="mob-more ws-interactive"
+							onclick={() => {
+								idleLimit += SETTLED_PAGE_STEP;
+							}}
+						>
+							Show {idlePage.nextIncrement} more
+						</button>
+					{/if}
+				{/if}
 
-								{#if !collapsed && mSlice.totalCount > 0}
-									<div class="mob-machine-threads">
-										{#each mSlice.visible as thread (thread.id)}
-											{@render mobThreadRow(thread, { compact: true, showMachine: false })}
-										{/each}
-										{#if mSlice.hiddenCount > 0 || (showMoreMachines[m.slug] && mSlice.totalCount > MACHINE_THREAD_CAP)}
-											<button
-												type="button"
-												class="mob-more mob-more--indented ws-interactive"
-												onclick={() => {
-													showMoreMachines = {
-														...showMoreMachines,
-														[m.slug]: !showMoreMachines[m.slug]
-													};
-												}}
-											>
-												{showMoreMachines[m.slug]
-													? 'Show fewer'
-													: `Show ${mSlice.hiddenCount} more`}
-											</button>
-										{/if}
-									</div>
-								{/if}
-							</div>
-						{/each}
-					</section>
-				{:else if needsYouThreads.length === 0 && orphanApprovals.length === 0}
+				{#if inboxShelves.pinned.length + inboxShelves.working.length + inboxShelves.unread.length + inboxShelves.idle.length === 0 && cardApprovals.length === 0}
 					<div class="mob-empty">
-						<p>{trimmedQuery ? 'No matching threads.' : 'Nothing waiting on you.'}</p>
+						<p>{narrowed ? 'No open threads.' : 'Nothing waiting on you.'}</p>
 						<button type="button" class="mob-new-btn ws-interactive" onclick={startNewTask}>
 							<Icons name="plus" size={15} />
 							<span>New thread</span>
 						</button>
 					</div>
 				{/if}
-			{:else if workspaceStore.railGroupMode === 'groups'}
-				<div class="mob-section mob-section--inset">
-					{#if creatingGroup}
-						<form
-							class="mob-group-form"
-							onsubmit={(e) => {
-								e.preventDefault();
-								commitCreateGroup();
-							}}
-						>
-							<input
-								type="text"
-								class="mob-group-input"
-								placeholder="Group name…"
-								aria-label="New group name"
-								use:autofocusInput
-								bind:value={newGroupDraft}
-								onkeydown={(e) => {
-									if (e.key === 'Escape') {
-										e.preventDefault();
-										creatingGroup = false;
-										newGroupDraft = '';
-									}
-								}}
-								onblur={commitCreateGroup}
-							/>
-						</form>
-					{:else}
-						<button
-							type="button"
-							class="mob-new-group-btn ws-interactive"
-							onclick={() => {
-								creatingGroup = true;
-								newGroupDraft = '';
-							}}
-						>
-							<Icons name="plus" size={14} />
-							<span>New group</span>
-						</button>
-					{/if}
-				</div>
 
-				{#if groupsView.sections.length > 0}
-					<section class="mob-section mob-section--machines">
-						{#each groupsView.sections as sec (sec.group.id)}
-							{@const collapsed = trimmedQuery ? false : sec.group.collapsed}
-							<div class="mob-machine-group">
-								<div class="mob-machine-head">
-									<button
-										type="button"
-										class="mob-machine-head-btn ws-interactive"
-										aria-expanded={sec.threads.length > 0 ? !collapsed : undefined}
-										onclick={() => {
-											const current = freshOrg();
-											const next = toggleGroupCollapsed(current, sec.group.id);
-											if (next !== current) commitOrg(next);
-										}}
-									>
-										<span class="mob-m-glyph" aria-hidden="true">
-											<Icons name="layers" size={13} />
-										</span>
-										<span class="mob-machine-slug">{sec.group.name}</span>
-										{#if sec.group.pinned}
-											<span class="mob-pin-mark" aria-label="Pinned group">
-												<Icons name="pin" size={11} />
-											</span>
-										{/if}
-										{#if collapsed && sec.attention}
-											<span
-												class="ws-status-dot ws-status-dot--{sec.attention.kind}"
-												aria-label={sec.attention.label}
-											></span>
-										{/if}
-										<span class="mob-head-trail">
-											<span class="mob-sec-count ws-tabular">{sec.threads.length}</span>
-											{#if sec.threads.length > 0}
-												<span class="mob-m-chev" aria-hidden="true">
-													<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-												</span>
-											{/if}
-										</span>
-									</button>
-									<button
-										type="button"
-										class="mob-machine-add ws-interactive"
-										aria-label={`New thread in ${sec.group.name}`}
-										onclick={(e) => startNewTaskInGroup(e, sec.group, sec.threads)}
-									>
-										<Icons name="plus" size={15} />
-									</button>
-									<button
-										type="button"
-										class="mob-machine-add ws-interactive"
-										aria-label={`Group actions for ${sec.group.name}`}
-										onclick={(e) => openGroupSheet(e, sec.group)}
-									>
-										<Icons name="more" size={15} />
-									</button>
-								</div>
-
-								{#if !collapsed && sec.threads.length > 0}
-									<div class="mob-tree-list">
-										{#each sec.threads as thread (threadKeyOf(thread))}
-											<div class="mob-tree-item">
-												{@render mobThreadRow(thread, { compact: false, showMachine: true })}
-											</div>
-										{/each}
-									</div>
-								{/if}
-							</div>
-						{/each}
-					</section>
-				{/if}
-
-				{#if groupsView.ungrouped.length > 0}
-					<section class="mob-section">
-						<div class="mob-sec-head mob-sec-head--flush">
-							<span class="mob-sec-label">Ungrouped</span>
-							<span class="mob-sec-count ws-tabular">{groupsView.ungrouped.length}</span>
-						</div>
-						<div class="mob-list">
-							{#each groupsView.ungrouped as thread (threadKeyOf(thread))}
-								{@render mobThreadRow(thread, { compact: false, showMachine: true })}
-							{/each}
-						</div>
-					</section>
-				{:else if groupsView.sections.length === 0}
-					<div class="mob-empty">
-						<p>{trimmedQuery ? 'No matching threads.' : 'No active threads.'}</p>
-					</div>
-				{/if}
-			{:else}
-				{#if recentShelves.pinned.length > 0}
-					<section class="mob-section">
-						<div class="mob-sec-head mob-sec-head--flush">
-							<span class="mob-sec-label">Pinned</span>
-							<span class="mob-sec-count ws-tabular">{recentShelves.pinned.length}</span>
-						</div>
-						<div class="mob-list">
-							{#each recentShelves.pinned as thread (threadKeyOf(thread))}
-								{@render mobThreadRow(thread, { compact: false, showMachine: true })}
-							{/each}
-						</div>
-					</section>
-				{/if}
-
-				{#if recentShelves.active.length > 0}
-					<section class="mob-section">
-						<div class="mob-sec-head mob-sec-head--flush">
-							<span class="mob-sec-label">Active</span>
-							<span class="mob-sec-count ws-tabular">{recentShelves.active.length}</span>
-						</div>
-						<div class="mob-list">
-							{#each recentShelves.active as thread (threadKeyOf(thread))}
-								{@render mobThreadRow(thread, { compact: false, showMachine: true })}
-							{/each}
-						</div>
-					</section>
-				{/if}
-
-				{#if orgState.showWorkingShelf && recentShelves.working.length > 0}
-					<section class="mob-section mob-section--disclosure">
-						<button
-							type="button"
-							class="mob-done-toggle ws-interactive"
-							aria-expanded={workingExpanded}
-							onclick={() => {
-								workingExpanded = !workingExpanded;
-							}}
-						>
-							<span class="mob-m-chev" aria-hidden="true">
-								<Icons name={workingExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
-							</span>
-							{@render workingSpinner()}
-							<span>Working</span>
-							<span class="mob-sec-count ws-tabular">{recentShelves.working.length}</span>
-						</button>
-						{#if workingExpanded}
-							<div class="mob-list">
-								{#each recentShelves.working as thread (threadKeyOf(thread))}
-									{@render mobThreadRow(thread, { compact: false, showMachine: true })}
-								{/each}
-							</div>
-						{/if}
-					</section>
-				{/if}
-
-				{#if recentShelves.pinned.length === 0 && recentShelves.active.length === 0 && recentShelves.working.length === 0 && orphanApprovals.length === 0}
-					<div class="mob-empty">
-						<p>{trimmedQuery ? 'No matching threads.' : 'Nothing waiting on you.'}</p>
-						<button type="button" class="mob-new-btn ws-interactive" onclick={startNewTask}>
-							<Icons name="plus" size={15} />
-							<span>New thread</span>
-						</button>
-					</div>
-				{/if}
-			{/if}
-
-			{#if stoppedMachines.length > 0 && workspaceStore.railGroupMode === 'machine'}
-				<section class="mob-section mob-section--disclosure">
-					<button
-						type="button"
-						class="mob-done-toggle ws-interactive"
-						aria-expanded={stoppedExpanded}
-						onclick={() => {
-							stoppedExpanded = !stoppedExpanded;
-						}}
-					>
-						<span class="mob-m-chev" aria-hidden="true">
-							<Icons name={stoppedExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
-						</span>
-						<span>Stopped</span>
-						<span class="mob-sec-count ws-tabular">{stoppedMachines.length}</span>
-					</button>
-					{#if stoppedExpanded}
-						<div class="mob-list">
-							{#each stoppedMachines as m (m.slug)}
-								<div
-									class="mob-row mob-row--machine ws-interactive"
-									role="button"
-									tabindex="0"
-									onclick={() => openMachine(m.slug)}
-									onkeydown={(e) => {
-										if (e.key === 'Enter' || e.key === ' ') {
-											e.preventDefault();
-											openMachine(m.slug);
-										}
-									}}
-								>
-									<div class="mob-machine-left">
-										<div class="mob-machine-head-row">
-											{@render machineGlyph(m)}
-											<span class="mob-card-title">{m.slug}</span>
-										</div>
-										<div class="mob-card-sub">
-											<span>Stopped</span>
-											{#if m.size}
-												<span aria-hidden="true">·</span>
-												<span class="ws-mono">{m.size}</span>
-											{/if}
-										</div>
-									</div>
-									<button
-										type="button"
-										class="mob-start-btn ws-interactive"
-										disabled={startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
-										onclick={(e) => void startStoppedMachine(e, m)}
-									>
-										<span class="mob-start-pill">
-											{startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
-												? 'Starting…'
-												: 'Start'}
-										</span>
-									</button>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-			{/if}
-
-			{#if recentShelves.settled.length > 0}
+			{#if inboxShelves.settled.length > 0}
 				<section class="mob-section mob-section--disclosure">
 					<button
 						type="button"
@@ -1439,12 +882,12 @@
 							<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 						</span>
 						<span>Done</span>
-						<span class="mob-sec-count ws-tabular">{recentShelves.settled.length}</span>
+						<span class="mob-sec-count ws-tabular">{inboxShelves.settled.length}</span>
 					</button>
 					{#if settledExpanded}
 						<div class="mob-list">
 							{#each settledPage.visible as thread (threadKeyOf(thread))}
-								{@render mobThreadRow(thread, { compact: false, showMachine: true })}
+								{@render mobThreadRow(thread, { showMachine: true })}
 							{/each}
 						</div>
 						{#if settledPage.remaining > 0}
@@ -1458,24 +901,174 @@
 								Show {settledPage.nextIncrement} more
 							</button>
 						{/if}
-					{:else if activeSettledThread}
-						<div class="mob-list">
-							{@render mobThreadRow(activeSettledThread, { compact: false, showMachine: true })}
-						</div>
 					{/if}
 				</section>
 			{/if}
 
-			<div class="mob-footer-action">
-				<button type="button" class="mob-new-machine ws-interactive" onclick={openNewMachine}>
-					<span class="mob-new-machine-pill">
-						<Icons name="plus" size={14} />
-						<span>New machine</span>
-					</span>
-				</button>
-			</div>
 		</div>
 	</section>
+
+	{#if inboxScope.menuOpen && !actionThread && !actionGroup}
+		<button
+			type="button"
+			class="mob-sheet-scrim"
+			aria-label="Close list picker"
+			onclick={closeScopeMenu}
+		></button>
+		<div
+			class="mob-action-sheet"
+			role="dialog"
+			aria-modal="true"
+			aria-label="Choose what the inbox lists"
+		>
+			<div class="ws-sheet-handle"></div>
+			<div class="mob-sheet-list">
+				{@render scopeRow({ kind: 'all' }, 'All threads', allOpenThreads.length, inboxAttention, {})}
+
+				<div class="mob-scope-sec">
+					<span>Groups</span>
+					<button
+						type="button"
+						class="mob-machine-add ws-interactive"
+						aria-label="New group"
+						onclick={() => {
+							creatingGroup = true;
+							newGroupDraft = '';
+						}}
+					>
+						<Icons name="plus" size={15} />
+					</button>
+				</div>
+				{#if creatingGroup}
+					<form
+						class="mob-group-form"
+						onsubmit={(e) => {
+							e.preventDefault();
+							commitCreateGroup();
+						}}
+					>
+						<input
+							type="text"
+							class="mob-group-input"
+							placeholder="Group name…"
+							aria-label="New group name"
+							use:autofocusInput
+							bind:value={newGroupDraft}
+							onkeydown={(e) => {
+								if (e.key === 'Escape') {
+									e.preventDefault();
+									e.stopPropagation();
+									creatingGroup = false;
+									newGroupDraft = '';
+								}
+							}}
+							onblur={commitCreateGroup}
+						/>
+					</form>
+				{/if}
+				{#each groupsView.sections as sec (sec.group.id)}
+					<div
+						class="mob-scope-line"
+						class:is-current={sameScope(scope, { kind: 'group', id: sec.group.id })}
+					>
+						{@render scopeRow(
+							{ kind: 'group', id: sec.group.id },
+							sec.group.name,
+							sec.threads.length,
+							sec.attention,
+							{ hasActions: true }
+						)}
+						<button
+							type="button"
+							class="mob-machine-add ws-interactive"
+							aria-label={`Group actions for ${sec.group.name}`}
+							onclick={(e) => {
+								closeScopeMenu();
+								openGroupSheet(e, sec.group);
+							}}
+						>
+							<Icons name="more" size={15} />
+						</button>
+					</div>
+				{/each}
+				{#if groupsView.sections.length > 0 && groupsView.ungrouped.length > 0}
+					{@render scopeRow(
+						{ kind: 'ungrouped' },
+						'Ungrouped',
+						groupsView.ungrouped.length,
+						resolveCollapsedAttention(groupsView.ungrouped, statusCtx),
+						{}
+					)}
+				{/if}
+				<div class="mob-scope-sec">
+					<span>Machines</span>
+					<button
+						type="button"
+						class="mob-machine-add ws-interactive"
+						aria-label="New machine"
+						onclick={() => {
+							closeScopeMenu();
+							openNewMachine();
+						}}
+					>
+						<Icons name="plus" size={15} />
+					</button>
+				</div>
+				{#each activeMachines as m (m.slug)}
+					{@const mThreads = threadsForMachine(m.slug)}
+					{@render scopeRow(
+						{ kind: 'machine', slug: m.slug },
+						m.slug,
+						mThreads.length,
+						resolveCollapsedAttention(mThreads, statusCtx),
+						{ machine: m }
+					)}
+				{/each}
+				{#if stoppedMachines.length > 0}
+					<button
+						type="button"
+						class="mob-scope-item mob-scope-item--solo mob-scope-item--quiet ws-interactive"
+						aria-expanded={stoppedExpanded}
+						onclick={() => {
+							stoppedExpanded = !stoppedExpanded;
+						}}
+					>
+						<span class="mob-scope-slot" aria-hidden="true">
+							<Icons name={stoppedExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+						</span>
+						<span class="mob-scope-name">Stopped</span>
+						<span class="mob-sec-count ws-tabular">{stoppedMachines.length}</span>
+					</button>
+					{#if stoppedExpanded}
+						{#each stoppedMachines as m (m.slug)}
+							<div
+								class="mob-scope-line"
+								class:is-current={sameScope(scope, { kind: 'machine', slug: m.slug })}
+							>
+								{@render scopeRow({ kind: 'machine', slug: m.slug }, m.slug, 0, null, {
+									machine: m,
+									hasActions: true,
+									bare: true
+								})}
+								<button
+									type="button"
+									class="mob-start-btn ws-interactive"
+									disabled={startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
+									onclick={(e) => void startStoppedMachine(e, m)}
+								>
+									<span class="mob-start-pill">
+										{startingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
+											? 'Starting…'
+											: 'Start'}
+									</span>
+								</button>
+							</div>
+						{/each}
+					{/if}
+				{/if}
+			</div>
+		</div>
+	{/if}
 
 	{#if actionThread || actionGroup}
 		<button
@@ -1586,6 +1179,14 @@
 						>
 							<Icons name="pin" size={15} />
 							<span>{actionThread.pinned ? 'Unpin' : 'Pin'}</span>
+						</button>
+						<button
+							type="button"
+							class="mob-sheet-item ws-interactive"
+							onclick={() => handleSheetToggleSubscribed(actionThread)}
+						>
+							<Icons name="bell" size={15} />
+							<span>{actionThread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
 						</button>
 						<button
 							type="button"
@@ -1826,195 +1427,6 @@
 		background: var(--ws-canvas-bg);
 	}
 
-	.mob-controls {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		padding: 8px 16px;
-		border-bottom: 1px solid var(--ws-hairline, var(--ws-border-soft));
-		background: var(--ws-canvas-bg);
-	}
-
-	.mob-inbox-bar {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-	}
-
-	.mob-search-toggle {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 34px;
-		height: 34px;
-		box-sizing: border-box;
-		padding: 0;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink-2);
-		cursor: pointer;
-		flex: 0 0 34px;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.mob-search-toggle::after {
-		content: '';
-		position: absolute;
-		inset: -5px;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.mob-search-toggle:hover {
-			border-color: var(--ws-border-strong);
-			color: var(--ws-ink);
-		}
-	}
-	.mob-search-toggle:active {
-		transform: scale(0.97);
-	}
-	.mob-search-toggle.is-active {
-		background: var(--ws-surface-muted);
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink);
-	}
-
-	.mob-search-wrap {
-		position: relative;
-		display: flex;
-		align-items: center;
-		flex: 1;
-		min-width: 0;
-		height: 34px;
-		box-sizing: border-box;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-elevated-bg);
-	}
-	.mob-search-wrap:focus-within {
-		border-color: var(--ws-accent);
-		box-shadow: var(--ws-focus-ring);
-	}
-
-	.mob-search-icon {
-		display: inline-flex;
-		align-items: center;
-		padding-left: 10px;
-		color: var(--ws-ink-3);
-		pointer-events: none;
-		flex: none;
-	}
-
-	.mob-search-input {
-		flex: 1;
-		min-width: 0;
-		height: 100%;
-		padding: 0 8px;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: 16px;
-		outline: none;
-	}
-	.mob-search-input::placeholder {
-		color: var(--ws-ink-3);
-		font-size: 13px;
-	}
-	.mob-search-input::-webkit-search-cancel-button {
-		display: none;
-	}
-
-	.mob-search-clear {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 32px;
-		height: 32px;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink-3);
-		cursor: pointer;
-		flex: none;
-	}
-
-	.mob-mode-bar {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 6px;
-	}
-
-	/* Fixed-width + CSS grid-stacked sort button: guaranteed 0.00px layout shift on Latest <-> Created */
-	.mob-sort-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 84px;
-		min-width: 84px;
-		max-width: 84px;
-		height: 34px;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		font: inherit;
-		cursor: pointer;
-		flex: 0 0 84px;
-		transition: transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.mob-sort-btn::after {
-		content: '';
-		position: absolute;
-		inset: -5px 0;
-	}
-	.mob-sort-btn:active {
-		transform: scale(0.97);
-	}
-
-	.mob-sort-pill {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 4px;
-		width: 100%;
-		height: 34px;
-		box-sizing: border-box;
-		padding: 0 8px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink-2);
-		font-size: 11.5px;
-		font-weight: 500;
-		white-space: nowrap;
-		transition:
-			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.mob-sort-btn:hover .mob-sort-pill {
-			border-color: var(--ws-border-strong);
-			color: var(--ws-ink);
-		}
-	}
-
-	.mob-sort-label-stack {
-		display: inline-grid;
-		align-items: center;
-		justify-items: start;
-	}
-
-	.mob-sort-label {
-		grid-area: 1 / 1;
-	}
-	.mob-sort-label.is-hidden {
-		visibility: hidden;
-	}
-
 	.mob-inbox-body {
 		display: flex;
 		flex-direction: column;
@@ -2032,62 +1444,8 @@
 		padding: 0 16px;
 	}
 
-	.mob-section--machines {
-		gap: 0;
-		border-top: 1px solid var(--ws-border-soft);
-	}
-
 	.mob-section--disclosure {
 		gap: 4px;
-	}
-
-	.mob-machine-group {
-		display: flex;
-		flex-direction: column;
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.mob-machine-head {
-		display: flex;
-		align-items: center;
-		min-height: 46px;
-		padding: 3px 10px 3px 16px;
-		box-sizing: border-box;
-		background: var(--ws-canvas-bg);
-	}
-
-	.mob-machine-head-btn {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		flex: 1 1 auto;
-		min-width: 0;
-		min-height: 44px;
-		padding: 4px 4px 4px 0;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
-	}
-
-	.mob-machine-name-stack {
-		display: flex;
-		flex-direction: column;
-		justify-content: center;
-		gap: 1px;
-		min-width: 0;
-		flex: 1;
-	}
-
-	.mob-machine-path {
-		font-size: 11.5px;
-		line-height: 15px;
-		color: var(--ws-ink-3);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
 	}
 
 	.mob-m-chev {
@@ -2098,46 +1456,6 @@
 		min-width: 16px;
 		color: var(--ws-ink-muted);
 		flex: none;
-	}
-
-	.mob-head-trail {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		margin-left: auto;
-		flex: none;
-	}
-	.mob-machine-state + .mob-head-trail {
-		margin-left: 0;
-	}
-
-	.mob-machine-slug {
-		flex: 0 1 auto;
-		min-width: 0;
-		font-size: 13.5px;
-		line-height: 18px;
-		font-weight: 600;
-		letter-spacing: -0.01em;
-		color: var(--ws-ink);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.mob-machine-slug.is-muted {
-		font-weight: 500;
-		color: var(--ws-ink-2);
-	}
-
-	.mob-machine-state {
-		flex: none;
-		margin-left: auto;
-		font-size: 11.5px;
-		font-weight: 500;
-		color: var(--ws-ink-3);
-		white-space: nowrap;
-	}
-	.mob-machine-state.is-err {
-		color: var(--hk-err);
 	}
 
 	.mob-machine-add {
@@ -2178,71 +1496,6 @@
 		transform: scale(0.97);
 	}
 
-	.mob-machine-threads {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-		padding-bottom: 6px;
-	}
-	.mob-machine-threads .mob-row-wrap {
-		border-bottom: 0;
-	}
-
-	/* 1px tree connector rail + elbow on mobile Groups */
-	.mob-tree-list {
-		display: flex;
-		flex-direction: column;
-		border-top: 1px solid var(--ws-border-soft);
-		padding-left: 22px;
-	}
-
-	.mob-tree-item {
-		position: relative;
-		padding-left: 10px;
-	}
-	.mob-tree-item::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 1px;
-		background: var(--ws-tree-rail);
-	}
-	.mob-tree-item:last-child::before {
-		display: none;
-	}
-	.mob-tree-item::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		width: 9px;
-		height: 22px;
-		border-left: 1px solid var(--ws-tree-rail);
-		border-bottom: 1px solid var(--ws-tree-rail);
-		border-bottom-left-radius: 6px;
-		box-sizing: border-box;
-		pointer-events: none;
-	}
-
-	.mob-new-group-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 6px;
-		width: 100%;
-		min-height: 44px;
-		border: 1px dashed var(--ws-border-strong);
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-	}
-
 	.mob-group-form {
 		width: 100%;
 	}
@@ -2266,7 +1519,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 0 2px;
+		padding: 0;
 		font-size: var(--ws-text-sm);
 		font-weight: 600;
 		color: var(--ws-ink-2);
@@ -2288,9 +1541,24 @@
 		color: var(--ws-ink-3);
 	}
 
-	.mob-sec-count--warn {
-		color: var(--hk-warn);
+	.mob-elsewhere {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-height: 44px;
+		padding: 0 16px;
+		border: 0;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
 		font-weight: 600;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mob-elsewhere-label {
+		flex: 1 1 auto;
 	}
 
 	.mob-cards {
@@ -2307,31 +1575,6 @@
 		background: var(--ws-canvas-bg);
 	}
 
-	.mob-card {
-		position: relative;
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		padding: 12px 14px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-elevated-bg);
-		box-shadow: var(--ws-elevated-shadow);
-		cursor: pointer;
-	}
-
-	.mob-card--warn {
-		padding: 12px 14px;
-		border-color: var(--ws-approval-border);
-		background: var(--ws-approval-bg);
-		box-shadow: var(--ws-elevated-shadow);
-	}
-
-	.mob-needs-slug {
-		color: var(--ws-ink-2);
-		flex: none;
-	}
-
 	.mob-row-wrap {
 		display: flex;
 		align-items: center;
@@ -2340,15 +1583,8 @@
 		box-sizing: border-box;
 		border-bottom: 1px solid var(--ws-border-soft);
 	}
-	.mob-row-wrap:last-child,
-	.mob-tree-item:last-child .mob-row-wrap {
+	.mob-row-wrap:last-child {
 		border-bottom: 0;
-	}
-	.mob-row-wrap.is-selected {
-		background: var(--ws-selected-row-bg);
-	}
-	.mob-row-wrap.is-recede-subtle {
-		opacity: 1;
 	}
 	.mob-row-wrap--done {
 		opacity: 0.72;
@@ -2358,11 +1594,11 @@
 		display: flex;
 		flex-direction: column;
 		justify-content: center;
-		gap: 4px;
+		gap: 2px;
 		flex: 1 1 auto;
 		min-width: 0;
-		min-height: 54px;
-		padding: 10px 4px 10px 16px;
+		min-height: 48px;
+		padding: 7px 4px 7px 16px;
 		border: 0;
 		border-radius: 0;
 		background: transparent;
@@ -2371,22 +1607,54 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.mob-row--compact {
-		flex-direction: row;
+	.mob-row--indent {
+		padding-left: 28px;
+	}
+
+	.mob-row-main {
+		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		min-height: 44px;
-		padding: 0 4px 0 28px;
+		gap: 8px;
+		min-width: 0;
+	}
+	.mob-row-main .mob-card-title {
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+
+	.mob-row-sub {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		padding-left: 22px;
+		font-size: 12.5px;
+		line-height: 17px;
+		color: var(--ws-ink-3);
+	}
+	.mob-row-sub > * + *::before {
+		content: '·';
+		margin-right: 6px;
+	}
+
+	.mob-row-detail {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mob-vh {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 	.mob-row.is-recede-muted .mob-card-title {
 		font-weight: 400;
 		color: var(--ws-ink-2);
-	}
-	.mob-row.is-selected .mob-card-title,
-	.mob-row:active .mob-card-title {
-		color: var(--ws-ink);
-		font-weight: 500;
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.mob-row:hover {
@@ -2488,22 +1756,6 @@
 		font-weight: 500;
 	}
 
-	.mob-card-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		min-width: 0;
-	}
-
-	.mob-row-title-wrap {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		min-width: 0;
-		flex: 1;
-	}
-
 	.mob-status-slot {
 		display: inline-flex;
 		align-items: center;
@@ -2532,8 +1784,8 @@
 	}
 
 	.mob-card-title {
-		font-size: 13.5px;
-		line-height: 1.35;
+		font-size: 15px;
+		line-height: 20px;
 		font-weight: 500;
 		color: var(--ws-ink);
 		white-space: nowrap;
@@ -2543,18 +1795,12 @@
 
 	.mob-card-age,
 	.mob-card-elapsed {
-		font-size: 11.5px;
+		font-size: 12px;
 		font-weight: 400;
 		font-variant-numeric: tabular-nums;
 		color: var(--ws-ink-3);
 		flex: none;
 	}
-	.mob-row-wrap.is-selected .mob-card-age,
-	.mob-row-wrap.is-selected .mob-card-elapsed,
-	.mob-row-wrap.is-selected .mob-pin-mark {
-		color: var(--ws-ink-2);
-	}
-
 	.mob-card-sub {
 		display: flex;
 		align-items: center;
@@ -2592,121 +1838,6 @@
 		white-space: nowrap;
 	}
 
-	.mob-card-reason {
-		color: var(--ws-ink-2);
-		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.mob-asleep {
-		color: var(--ws-ink-3);
-	}
-
-	.mob-scope-list {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 5px;
-		min-width: 0;
-		max-width: 100%;
-	}
-
-	.mob-scope-chip {
-		display: inline-flex;
-		align-items: center;
-		min-height: 22px;
-		max-width: 100%;
-		padding: 3px 7px;
-		border: 1px solid var(--ws-approval-chip-border);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-chip-bg);
-		color: var(--ws-approval-chip-ink);
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		line-height: 1.35;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-		box-sizing: border-box;
-	}
-
-	.mob-card-sub--wrap {
-		white-space: normal;
-		overflow-wrap: anywhere;
-		word-break: break-word;
-		color: var(--ws-ink-2);
-	}
-
-	.mob-inline-approval {
-		padding-top: 4px;
-		min-width: 0;
-	}
-
-	.mob-approve-bar {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: flex-end;
-		gap: 8px;
-		padding-top: 4px;
-	}
-
-	.mob-act-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-height: 32px;
-		height: 32px;
-		padding: 0 12px;
-		border-radius: var(--ws-radius-sm);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-	.mob-act-btn::after {
-		content: '';
-		position: absolute;
-		inset: -6px 0;
-	}
-
-	.mob-act-btn--ghost {
-		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-approval-secondary-ink);
-		font-weight: 500;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.mob-act-btn--ghost:hover:not(:disabled) {
-			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
-			color: var(--ws-ink);
-		}
-		.mob-act-btn--primary:hover:not(:disabled) {
-			background: var(--ws-approval-primary-bg-hover);
-		}
-	}
-	.mob-act-btn--ghost:active:not(:disabled) {
-		border-color: var(--ws-border-hover);
-		background: var(--ws-approval-secondary-bg-hover);
-		color: var(--ws-ink);
-	}
-
-	.mob-act-btn--primary {
-		border: 1px solid var(--ws-approval-primary-border);
-		background: var(--ws-approval-primary-bg);
-		color: var(--ws-approval-primary-ink);
-		box-shadow: var(--ws-approval-primary-shadow);
-	}
-	.mob-act-btn--primary:active:not(:disabled) {
-		background: var(--ws-approval-primary-bg-hover);
-	}
-	.mob-act-btn:disabled {
-		opacity: 0.6;
-		cursor: progress;
-	}
-
 	.mob-more,
 	.mob-done-toggle {
 		display: inline-flex;
@@ -2726,50 +1857,8 @@
 		cursor: pointer;
 		text-align: left;
 	}
-	.mob-more--indented {
-		padding-left: 50px;
-		border-top: 0;
-		font-size: var(--ws-text-sm);
-	}
 	.mob-done-toggle .mob-sec-count {
 		margin-left: auto;
-	}
-
-	.mob-footer-action {
-		display: flex;
-		padding: 4px 16px 0;
-	}
-
-	.mob-new-machine {
-		display: flex;
-		align-items: center;
-		width: 100%;
-		min-height: 44px;
-		height: 44px;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		cursor: pointer;
-	}
-
-	.mob-new-machine-pill {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 6px;
-		width: 100%;
-		height: var(--ws-btn-md-h, 40px);
-		padding: 0 14px;
-		box-sizing: border-box;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink);
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		white-space: nowrap;
 	}
 
 	.mob-new-btn {
@@ -2861,6 +1950,108 @@
 		font-size: var(--ws-text-xs);
 		font-weight: 600;
 		color: var(--ws-ink-3);
+	}
+
+	.mob-scope-line {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		border-radius: var(--ws-radius-sm);
+	}
+	/* The highlight covers the whole row, its trailing button included. */
+	.mob-scope-line.is-current {
+		background: var(--ws-selected-row-bg);
+	}
+	.mob-scope-line.is-current .mob-scope-item.is-current {
+		background: transparent;
+	}
+
+	.mob-scope-item {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex: 1 1 auto;
+		width: 100%;
+		min-width: 0;
+		min-height: 44px;
+		padding: 0 10px 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 15px;
+		font-weight: 400;
+		text-align: left;
+		cursor: pointer;
+	}
+	/* Rows without a trailing "..." keep its column, so the counts line up. */
+	.mob-scope-item--solo {
+		padding-right: 44px;
+	}
+	.mob-scope-item:active {
+		background: var(--ws-hover-canvas);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-scope-item:hover {
+			background: var(--ws-hover-canvas);
+		}
+	}
+	.mob-scope-item.is-current {
+		background: var(--ws-selected-row-bg);
+		font-weight: 600;
+	}
+	.mob-scope-item--quiet {
+		color: var(--ws-ink-2);
+	}
+
+	.mob-scope-sec {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		min-height: 44px;
+		margin-top: 6px;
+		padding-left: 8px;
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+		color: var(--ws-ink-3);
+	}
+
+	.mob-scope-slot {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 16px;
+		height: 16px;
+		flex: none;
+		color: var(--ws-ink-3);
+	}
+
+	.mob-scope-name {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mob-scope-state {
+		flex: none;
+		font-size: 12px;
+		font-weight: 500;
+		color: var(--ws-ink-3);
+	}
+	.mob-scope-state.is-err {
+		color: var(--hk-err);
+	}
+
+	.mob-scope-attn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 14px;
+		height: 14px;
+		flex: none;
 	}
 
 	.mob-sheet-item {

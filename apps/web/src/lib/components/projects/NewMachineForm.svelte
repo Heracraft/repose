@@ -1,9 +1,10 @@
 <!--
   New project form inside the shared Dialog (lg). Never pushes the Projects
-  list down inline.
+  list down inline. Workspace mounts this same form as its New machine
+  dialog in every host (I-2624): `standalone` is the one switch for a host
+  with no repose account, and `link` says where dashboard pages open.
 -->
 <script lang="ts">
-	import { resolve } from '$app/paths';
 	import { tick } from 'svelte';
 	import {
 		billingActivateCloudTrial,
@@ -26,6 +27,7 @@
 	import { FEEDBACK_URL } from '$lib/links';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import GitHubRepoField from './GitHubRepoField.svelte';
+	import { dashboardLink, type DashboardLink } from './dashboardLink';
 	import {
 		namesBillingURL,
 		preferReady,
@@ -47,6 +49,8 @@
 		hostedAllowed = true,
 		cloudTrial,
 		returnPath = '/projects',
+		standalone,
+		link = dashboardLink,
 		onstop,
 		onsaved,
 		oncancel
@@ -72,6 +76,14 @@
 		cloudTrial?: CloudTrialStatus | null;
 		/** Where GitHub connector auth returns after completing. */
 		returnPath?: string;
+		/** A host with no repose account behind it (a standalone
+		 * repose-workspace, Desktop's demo) makes the machine itself. With this
+		 * set the form asks the api nothing and leaves out what only an account
+		 * has: plan room, Runs on, Agent, Keep it, the GitHub list and the
+		 * clone choice. `onsaved` is not called. */
+		standalone?: (body: { name: string; class: string; repo?: string }) => Promise<void>;
+		/** Where a dashboard page opens; a host outside the dashboard opens it in the browser. */
+		link?: DashboardLink;
 		/** Stops a machine that holds the plan's memory, as its row's Stop does. */
 		onstop?: (id: string) => void;
 		onsaved: (p: Project) => void;
@@ -129,7 +141,6 @@
 	let agent = $derived(
 		agentChosen ?? (agents.some((a) => a.id === knownAgent) ? knownAgent : undefined) ?? 'claude'
 	);
-	let remoteControl = $state(false);
 	let nameField = $state<HTMLInputElement | undefined>();
 
 	// Reset and select the offered name each time the sheet opens.
@@ -169,7 +180,7 @@
 			.join(',')
 	);
 	$effect(() => {
-		if (!open) return;
+		if (!open || standalone) return;
 		void runningKey;
 		listHosts({ passive: true })
 			.then((all) => {
@@ -315,6 +326,19 @@
 		feedbackRefusal = false;
 		offerHosted = false;
 		saving = true;
+		if (standalone) {
+			try {
+				const r = repo.trim();
+				await standalone({ name: n, class: cls, ...(r ? { repo: r } : undefined) });
+			} catch (err) {
+				error = sentence(
+					err instanceof Error && err.message ? err.message : 'Could not create the machine.'
+				);
+			} finally {
+				saving = false;
+			}
+			return;
+		}
 		try {
 			const remoteUrl =
 				life === 0 && repo.trim() !== ''
@@ -331,14 +355,7 @@
 				...(agent
 					? {
 							agent_default: agent,
-							...(!willClone
-								? {
-										start_agent: true,
-										...(agent === 'claude' && remoteControl && machines.length > 0
-											? { remote_control: true }
-											: undefined)
-									}
-								: undefined)
+							...(!willClone ? { start_agent: true } : undefined)
 						}
 					: undefined)
 			});
@@ -487,47 +504,54 @@
 				{#if hostWaiting}
 					<p class="nmhelp" role="status" data-testid="nm-host-waiting">
 						Waiting for this host to join. Run the join command on that machine.
-						<a class="hk-link" href={resolve('/hosts')}>Hosts</a>
+						<a class="hk-link" {...link('/hosts')}>Hosts</a>
 					</p>
 				{/if}
 			</div>
 		{:else if hostWaiting}
 			<p class="nmhelp" role="status" data-testid="nm-host-waiting">
 				Waiting for {hostWaiting.name} to join. Run the join command on that machine.
-				<a class="hk-link" href={resolve('/hosts')}>Hosts</a>
+				<a class="hk-link" {...link('/hosts')}>Hosts</a>
 			</p>
 		{/if}
 
-		<div class="nmfield">
-			<label for="nm-agent" class="hk-field-label">Agent</label>
-			<select id="nm-agent" class="hk-select" bind:value={() => agent, (v) => (agentChosen = v)}>
-				{#each agents as a (a.id)}
-					<option value={a.id}>{a.name}</option>
-				{/each}
-				<option value="">No agent</option>
-			</select>
-			{#if agent === 'claude' && !willClone && machines.length > 0}
-				<label class="hk-check nmrc">
-					<input type="checkbox" bind:checked={remoteControl} data-testid="nm-remote-control" />
-					Remote Control, for the Claude app
-				</label>
-			{/if}
-		</div>
+		{#if !standalone}
+			<div class="nmfield">
+				<label for="nm-agent" class="hk-field-label">Agent</label>
+				<select id="nm-agent" class="hk-select" bind:value={() => agent, (v) => (agentChosen = v)}>
+					{#each agents as a (a.id)}
+						<option value={a.id}>{a.name}</option>
+					{/each}
+					<option value="">No agent</option>
+				</select>
+			</div>
 
-		<div class="nmfield">
-			<label for="nm-life" class="hk-field-label">Keep it</label>
-			<select id="nm-life" class="hk-select" bind:value={life}>
-				<option value={0}>Until you destroy it</option>
-				{#each LIVES as l (l.value)}
-					<option value={l.value}>{l.label}</option>
-				{/each}
-			</select>
-		</div>
+			<div class="nmfield">
+				<label for="nm-life" class="hk-field-label">Keep it</label>
+				<select id="nm-life" class="hk-select" bind:value={life}>
+					<option value={0}>Until you destroy it</option>
+					{#each LIVES as l (l.value)}
+						<option value={l.value}>{l.label}</option>
+					{/each}
+				</select>
+			</div>
+		{/if}
 
-		{#if life === 0}
+		{#if standalone}
 			<div class="nmfield">
 				<GitHubRepoField
 					{open}
+					account={false}
+					value={repo}
+					disabled={saving}
+					onselect={(v, meta) => onRepo(v, meta)}
+				/>
+			</div>
+		{:else if life === 0}
+			<div class="nmfield">
+				<GitHubRepoField
+					{open}
+					{link}
 					value={repo}
 					disabled={saving}
 					onselect={(v, meta) => onRepo(v, meta)}
@@ -607,9 +631,7 @@
 			<div class="nmroom" data-testid="nm-no-host">
 				<p>You have no host of your own yet.</p>
 				<div class="nmstops">
-					<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
-						>Add a Linux box or Mac mini</a
-					>
+					<a {...link('/hosts')} class="hk-btn-secondary hk-btn-sm">Add a Linux box or Mac mini</a>
 				</div>
 			</div>
 		{/if}
@@ -618,14 +640,12 @@
 			<p id="nm-error" class="hk-field-error" data-testid="new-machine-error">
 				{error}
 				{#if billingRefusal}
-					<a href={resolve('/billing')} data-testid="nm-choose-plan">Choose a plan</a>
+					<a {...link('/billing')} data-testid="nm-choose-plan">Choose a plan</a>
 					{#if offer === 'github'}
-						<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
 						<a
-							href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=${encodeURIComponent(returnPath)}`}
+							{...link('/connectors/connect/github', `?return=${encodeURIComponent(returnPath)}`)}
 							data-testid="nm-connect-github">No card? Connect GitHub for a free trial</a
 						>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					{/if}
 				{/if}
 				{#if feedbackRefusal}
@@ -721,7 +741,7 @@
 		padding: 0.625rem 0.75rem;
 		border: 1px solid var(--hk-border);
 		border-radius: var(--hk-radius);
-		background: var(--hk-bg);
+		background: var(--hk-field);
 		cursor: pointer;
 		transition:
 			border-color var(--hk-dur-fast) var(--hk-ease),
@@ -737,7 +757,7 @@
 	}
 	.nmsize-card--on {
 		border-color: var(--hk-text);
-		background: var(--hk-surface-2);
+		background: var(--hk-field-on);
 	}
 	.nmsize-card:has(input:focus-visible) {
 		outline: 2px solid var(--hk-accent);
@@ -777,6 +797,13 @@
 	}
 	.nmroom p {
 		margin: 0;
+	}
+	/* The notice row is a tint, so its buttons step up from it (I-2623). */
+	.nmroom :global(.hk-btn-secondary:not(:disabled, [aria-disabled='true'])) {
+		background: var(--hk-field);
+	}
+	.nmroom :global(.hk-btn-secondary:not(:disabled, [aria-disabled='true']):hover) {
+		background: var(--hk-field-on);
 	}
 	.nmstops {
 		display: flex;

@@ -638,9 +638,11 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		Host *string `json:"host"`
 		// GuestRuntime is nix or erofs (I-1462).
 		GuestRuntime *string `json:"guest_runtime"`
-		// StartAgent and RemoteControl as the api (I-1702).
-		StartAgent    bool `json:"start_agent"`
-		RemoteControl bool `json:"remote_control"`
+		// StartAgent as the api (I-1702).
+		StartAgent bool `json:"start_agent"`
+		// RetiredRemoteControl is read and dropped, as the api does for
+		// one release (I-2614).
+		RetiredRemoteControl bool `json:"remote_control"`
 		// Clone clones the remote at the first start (I-1968).
 		Clone                bool     `json:"clone"`
 		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
@@ -657,14 +659,12 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		if agent == "" {
 			agent = "claude"
 		}
-		if e := checkAgentChoice(agent, body.RemoteControl); e != nil {
+		if e := checkAgentChoice(agent); e != nil {
 			return e
 		}
 		if body.Multiplexer != nil && *body.Multiplexer == multiplexer.Herdr {
 			return invalid("start_agent starts an agent in tmux; a herdr machine starts one with `repose run`").withDetail(map[string]any{"reason": "start_agent"})
 		}
-	} else if body.RemoteControl {
-		return invalid("remote_control goes with start_agent").withDetail(map[string]any{"reason": "remote_control"})
 	}
 	if body.StartAgent && body.Clone {
 		return invalid("start_agent goes without clone: an agent started with the create opens before the clone lands. Start it once the clone is done.").withDetail(map[string]any{"reason": "start_agent"})
@@ -871,12 +871,9 @@ func fakeAgentOnRuntime(agent, runtime string) *apiError {
 }
 
 // checkAgentChoice is the api's agentChoice refusals (I-1702).
-func checkAgentChoice(agent string, remoteControl bool) *apiError {
+func checkAgentChoice(agent string) *apiError {
 	if !slices.Contains(fakeAgents, agent) {
 		return invalid("agent must be one of claude, opencode, codex, gemini, agy, pi").withDetail(map[string]any{"reason": "agent"})
-	}
-	if remoteControl && agent != "claude" {
-		return invalid("remote_control is Claude Code's; it needs agent claude").withDetail(map[string]any{"reason": "remote_control"})
 	}
 	return nil
 }
@@ -910,8 +907,10 @@ func (f *Fake) startAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	var body struct {
-		Agent         string `json:"agent"`
-		RemoteControl bool   `json:"remote_control"`
+		Agent string `json:"agent"`
+		// RetiredRemoteControl is read and dropped, as the api does for
+		// one release (I-2614).
+		RetiredRemoteControl bool `json:"remote_control"`
 	}
 	if e := decodeBody(r, &body, true); e != nil {
 		return e
@@ -923,7 +922,7 @@ func (f *Fake) startAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	if agent == "" {
 		agent = "claude"
 	}
-	if e := checkAgentChoice(agent, body.RemoteControl); e != nil {
+	if e := checkAgentChoice(agent); e != nil {
 		return e
 	}
 	if e := fakeAgentOnRuntime(agent, p.GuestRuntime); e != nil {

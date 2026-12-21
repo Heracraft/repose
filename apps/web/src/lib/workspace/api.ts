@@ -24,6 +24,7 @@ import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import type {
 	AgentKind,
+	AgentLogin,
 	AgentOption,
 	AgentRelayResponse,
 	ApprovalDecisionRequest,
@@ -84,6 +85,9 @@ import type {
 	TerminalWindow,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
+	ThreadSearchResponse,
+	ThreadSearchResult,
+	ThreadSearchScope,
 	ThreadSummary,
 	ToolStep,
 	TriggerDef,
@@ -1227,6 +1231,125 @@ export async function getThread(
 	return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 }
 
+export interface SearchThreadsParams {
+	q: string;
+	machine?: string;
+	scope?: ThreadSearchScope;
+	caseSensitive?: boolean;
+	wholeWord?: boolean;
+	regex?: boolean;
+	limit?: number;
+}
+
+function buildSearchThreadsQuery(params: SearchThreadsParams): Record<string, string | number | undefined> {
+	return {
+		q: params.q,
+		scope: params.scope && params.scope !== 'all' ? params.scope : undefined,
+		case: params.caseSensitive ? '1' : undefined,
+		word: params.wholeWord ? '1' : undefined,
+		regex: params.regex ? '1' : undefined,
+		limit: params.limit
+	};
+}
+
+export async function searchThreads(
+	params: SearchThreadsParams,
+	signal?: AbortSignal
+): Promise<ThreadSearchResponse> {
+	const q = params.q.trim();
+	if (!q) {
+		return { query: '', total_threads: 0, total_matches: 0, results: [] };
+	}
+	const qp = buildSearchThreadsQuery({ ...params, q });
+
+	if (params.machine) {
+		const res = await machineRequest<ThreadSearchResponse>(
+			params.machine,
+			withQuery(`/machines/${enc(params.machine)}/threads/search`, qp),
+			{ signal }
+		);
+		return {
+			query: res?.query ?? q,
+			total_threads: res?.total_threads ?? coerceArray(res?.results).length,
+			total_matches: res?.total_matches ?? 0,
+			results: coerceArray(res?.results)
+		};
+	}
+
+	if (workspaceMode.isHosted) {
+		const projects = workspaceMode
+			.listRegisteredProjects()
+			.filter((p) => p.state === 'running' && !p.resting)
+			.slice(0, 6);
+		if (projects.length === 0) {
+			return { query: q, total_threads: 0, total_matches: 0, results: [] };
+		}
+		const settled = await Promise.allSettled(
+			projects.map((p) =>
+				hostedGuestRequest<ThreadSearchResponse>(
+					p.slug,
+					withQuery(`/machines/${enc(p.slug)}/threads/search`, qp),
+					{ signal }
+				)
+			)
+		);
+		const results: ThreadSearchResult[] = [];
+		let totalThreads = 0;
+		let totalMatches = 0;
+		let firstInvalidErr: Error | null = null;
+		const unanswered: string[] = [];
+		for (const [i, item] of settled.entries()) {
+			if (item.status === 'rejected' && (item.reason as { status?: unknown } | null)?.status !== 400) {
+				// An older base lacks the route and answers 404; a relay can time out.
+				unanswered.push(projects[i].slug);
+			}
+			if (item.status === 'fulfilled' && item.value) {
+				totalThreads += item.value.total_threads ?? coerceArray(item.value.results).length;
+				totalMatches += item.value.total_matches ?? 0;
+				results.push(...coerceArray(item.value.results));
+			} else if (
+				item.status === 'rejected' &&
+				item.reason instanceof ApiError &&
+				item.reason.status === 400 &&
+				!firstInvalidErr
+			) {
+				firstInvalidErr = item.reason;
+			}
+		}
+		if (results.length === 0 && firstInvalidErr) {
+			throw firstInvalidErr;
+		}
+		results.sort((a, b) => {
+			if (Boolean(a.title_match) !== Boolean(b.title_match)) {
+				return a.title_match ? -1 : 1;
+			}
+			if (a.thread.settled !== b.thread.settled) {
+				return a.thread.settled ? 1 : -1;
+			}
+			if (a.thread.updated_at !== b.thread.updated_at) {
+				return b.thread.updated_at.localeCompare(a.thread.updated_at);
+			}
+			return b.match_count - a.match_count;
+		});
+		const limit = params.limit && params.limit > 0 ? params.limit : 25;
+		return {
+			query: q,
+			total_threads: totalThreads,
+			total_matches: totalMatches,
+			results: results.slice(0, limit),
+			unanswered_machines: unanswered
+		};
+	}
+
+	// Non-hosted local/desktop mode without explicit machine: query all known machines
+	// if caller didn't specify one, falling back cleanly if empty.
+	const activeMachine = params.machine;
+	if (!activeMachine) {
+		return { query: q, total_threads: 0, total_matches: 0, results: [] };
+	}
+	return searchThreads({ ...params, machine: activeMachine }, signal);
+}
+
 export async function sendMessage(
 	machine: string,
 	threadId: string,
@@ -1499,6 +1622,105 @@ export async function getAgents(
 		{ signal }
 	);
 	return { agents: coerceArray(res.agents).map(normalizeAgentOption) };
+}
+
+// ---------- Agent logins ----------
+// docs/interfaces/workspace-agent-logins.md. The pasted code travels in one
+// request body and nowhere else: these functions never log, and an error
+// they throw carries the daemon's code and message, never the request.
+
+function normalizeAgentLogin(entry: AgentLogin): AgentLogin {
+	return {
+		...entry,
+		methods: coerceArray(entry.methods),
+		secret_names: coerceArray(entry.secret_names),
+		attempt: entry.attempt ?? null
+	};
+}
+
+/**
+ * Every agent's login state on a machine. `null` when the machine's daemon
+ * has no such resource (an older base answers 404): the caller then shows no
+ * entry point.
+ */
+export async function getAgentLogins(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ agents: AgentLogin[] } | null> {
+	try {
+		const res = await machineRequest<{ agents: AgentLogin[] }>(
+			machine,
+			`/machines/${enc(machine)}/agent-logins`,
+			{ signal }
+		);
+		return { agents: coerceArray(res?.agents).map(normalizeAgentLogin) };
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && err.status === 404) return null;
+		throw err;
+	}
+}
+
+/** One agent with its live attempt's sign-in URL and device code. */
+export async function getAgentLogin(
+	machine: string,
+	agent: AgentKind,
+	signal?: AbortSignal
+): Promise<AgentLogin> {
+	const res = await machineRequest<{ agent: AgentLogin }>(
+		machine,
+		`/machines/${enc(machine)}/agent-logins/${enc(agent)}`,
+		{ signal }
+	);
+	return normalizeAgentLogin(res.agent);
+}
+
+/**
+ * Starts the CLI's login, or joins the one already running for that agent.
+ * The daemon answers once it has a sign-in page, or after 30 seconds.
+ */
+export async function startAgentLogin(
+	machine: string,
+	agent: AgentKind,
+	method?: string
+): Promise<{ agent: AgentLogin; joined: boolean }> {
+	const res = await machineRequest<{ agent: AgentLogin; joined?: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/agent-logins/${enc(agent)}/attempt`,
+		{
+			method: 'POST',
+			body: JSON.stringify(method ? { method } : {}),
+			timeoutMs: WRITE_REQUEST_TIMEOUT_MS
+		}
+	);
+	return { agent: normalizeAgentLogin(res.agent), joined: res.joined === true };
+}
+
+/** Hands the pasted code to the CLI. */
+export async function submitAgentLoginCode(
+	machine: string,
+	agent: AgentKind,
+	attemptId: string,
+	code: string
+): Promise<AgentLogin> {
+	const res = await machineRequest<{ agent: AgentLogin }>(
+		machine,
+		`/machines/${enc(machine)}/agent-logins/${enc(agent)}/attempt/code`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ attempt_id: attemptId, code })
+		}
+	);
+	return normalizeAgentLogin(res.agent);
+}
+
+/** Ends the live attempt; with none, the daemon still answers 200. */
+export async function cancelAgentLogin(machine: string, agent: AgentKind): Promise<AgentLogin> {
+	const res = await machineRequest<{ agent: AgentLogin }>(
+		machine,
+		`/machines/${enc(machine)}/agent-logins/${enc(agent)}/attempt`,
+		{ method: 'DELETE' }
+	);
+	return normalizeAgentLogin(res.agent);
 }
 
 export async function getAgentRelay(
@@ -2312,7 +2534,8 @@ export async function fireTrigger(
 	}
 	const body: { replay_run_id?: string } = {};
 	if (replayRunId) body.replay_run_id = replayRunId;
-	return localRequest<FireTriggerResponse>(
+	return machineRequest<FireTriggerResponse>(
+		machine,
 		`/machines/${enc(machine)}/triggers/${enc(triggerId)}/fire`,
 		{
 			method: 'POST',
@@ -2337,7 +2560,8 @@ export async function createTrigger(
 		});
 		return { trigger: mapApiTriggerToWorkspaceTrigger(created) };
 	}
-	const res = await localRequest<{ trigger?: TriggerDef } | TriggerDef>(
+	const res = await machineRequest<{ trigger?: TriggerDef } | TriggerDef>(
+		machine,
 		`/machines/${enc(machine)}/triggers`,
 		{
 			method: 'POST',
@@ -2365,7 +2589,8 @@ export async function updateTrigger(
 		});
 		return { trigger: mapApiTriggerToWorkspaceTrigger(updated) };
 	}
-	const res = await localRequest<{ trigger?: TriggerDef } | TriggerDef>(
+	const res = await machineRequest<{ trigger?: TriggerDef } | TriggerDef>(
+		machine,
 		`/machines/${enc(machine)}/triggers/${enc(triggerId)}`,
 		{
 			method: 'PATCH',
@@ -2383,9 +2608,11 @@ export async function deleteTrigger(machine: string, triggerId: string): Promise
 		await apiClient.deleteTrigger(projectId, name);
 		return { ok: true };
 	}
-	return localRequest<{ ok: boolean }>(`/machines/${enc(machine)}/triggers/${enc(triggerId)}`, {
-		method: 'DELETE'
-	});
+	return machineRequest<{ ok: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/triggers/${enc(triggerId)}`,
+		{ method: 'DELETE' }
+	);
 }
 
 export function getPreferences(
@@ -2434,6 +2661,34 @@ export async function putWorkspaceState<TState = unknown>(
 	}
 	if (!workspaceMode.isHosted) return null;
 	return apiClient.putWorkspaceState<TState>(baseRevision, state, opts);
+}
+
+/**
+ * The saved thread index of each machine (DECISIONS I-2609). Null where
+ * nothing syncs: a local workspace with no account.
+ */
+export async function listWorkspaceThreadIndex(): Promise<
+	import('$lib/api/types').ProjectWorkspaceThreads[] | null
+> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.listWorkspaceThreadIndex) {
+		return runHostApi(() => hostApi.listWorkspaceThreadIndex!());
+	}
+	if (!workspaceMode.isHosted) return null;
+	return apiClient.listWorkspaceThreadIndex();
+}
+
+export async function putWorkspaceThreadIndex(
+	machine: string,
+	threads: import('$lib/api/types').WorkspaceThreadIndexEntry[],
+	opts?: { keepalive?: boolean }
+): Promise<import('$lib/api/types').ProjectWorkspaceThreads | null> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.putWorkspaceThreadIndex) {
+		return runHostApi(() => hostApi.putWorkspaceThreadIndex!(machine, threads));
+	}
+	if (!workspaceMode.isHosted) return null;
+	return apiClient.putWorkspaceThreads(machine, threads, opts);
 }
 
 export async function createSnapshot(
@@ -2601,6 +2856,7 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'governance.updated',
 	'git.updated',
 	'ports.updated',
+	'agent_login.updated',
 	'daemon.restarting',
 	'resync.required',
 	'relay.message',

@@ -328,8 +328,9 @@ func PlanCreateWithAgent(runtime string) []string {
 }
 
 // startAgentCommand is a StartAgent for the project: the agent the op
-// names, else the project's default, and remote control when the op
-// asks for it.
+// names, else the project's default. An op enqueued before Remote
+// Control left may still carry `remote_control`; nothing reads it
+// (DECISIONS I-2614).
 func startAgentCommand(op *store.Op, p *store.Project) *hostdv1.StartAgent {
 	agent, _ := op.Params["agent"].(string)
 	if agent == "" {
@@ -338,8 +339,7 @@ func startAgentCommand(op *store.Op, p *store.Project) *hostdv1.StartAgent {
 	if agent == "" {
 		agent = "claude"
 	}
-	rc, _ := op.Params["remote_control"].(bool)
-	return &hostdv1.StartAgent{GuestId: p.GuestID.String(), Agent: agent, Slug: p.Slug, RemoteControl: rc}
+	return &hostdv1.StartAgent{GuestId: p.GuestID.String(), Agent: agent, Slug: p.Slug}
 }
 
 // PlanWake is the wake alone (I-1642).
@@ -2092,6 +2092,11 @@ func (e *Engine) markDestroyed(ctx context.Context, op *store.Op, projectID uuid
 		return err
 	}
 	e.log.Info("project destroyed", "event", "guest_destroy", "project_id", projectID.String(), "host_gone", hostGone)
+	// The Workspace thread index describes threads on a disk that is gone
+	// (DECISIONS I-2609).
+	if _, err = e.pool.Exec(ctx, "delete from project_workspace_threads where project_id = $1", projectID); err != nil {
+		return err
+	}
 	_, err = e.pool.Exec(ctx, `update snapshots s set expires_at = case
 			when p.expires_at is not null then least(coalesce(s.expires_at, now()), now())
 			when s.id = (select k.id from snapshots k where k.project_id = s.project_id and k.deleted_at is null

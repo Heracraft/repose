@@ -818,8 +818,7 @@ func TestWorkspaceRealE2EGauntlet(t *testing.T) {
 	wsCacheDir := filepath.Join(t.TempDir(), "images", "workspace")
 	holdDir := t.TempDir()
 
-	var h *harness
-	h = newHarnessWith(t, func(c *Config) {
+	h := newHarnessWith(t, func(c *Config) {
 		c.Owned = true
 		c.UpdateStateDir = holdDir
 		c.WorkspaceDebounce = 40 * time.Millisecond

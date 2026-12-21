@@ -11,6 +11,14 @@
     scrim, takes no focus and leaves the page in use. Its close button and
     Esc dismiss it.
 
+  One thing beside the CLI start (DECISIONS I-2611): a short mention that
+  you can also start quickly from Workspace, with one action. In the
+  walkthrough's first step it opens Workspace on the machine, whose start
+  screen offers the agent logins; in `workspace-first` it opens the new
+  machine form. It is a mention, not a second path: no control to pick
+  between two starts, and the CLI's steps and the dialog's size are as they
+  were. It is a quiet link in the footer, beside the primary button.
+
   The walkthrough is a Dialog (system.md "Dialog"), so Esc, the close
   button and a press on the backdrop dismiss it, and there is no second
   dismiss button. Sentence and picture share one height across the scenes,
@@ -43,6 +51,7 @@
 		primaryLabel,
 		secondaryLabel,
 		secondaryHref,
+		onquickstart,
 		onclose
 	}: {
 		open: boolean;
@@ -56,6 +65,8 @@
 		/** Optional secondary link in workspace-first mode (e.g. GitHub free trial). */
 		secondaryLabel?: string;
 		secondaryHref?: string;
+		/** workspace-first, the quick start's action: open the new machine form. */
+		onquickstart?: () => void;
 		/** Dismissed, or left for Workspace: the caller stores it. */
 		onclose: () => void;
 	} = $props();
@@ -88,6 +99,15 @@
 	function close() {
 		open = false;
 		onclose();
+	}
+
+	// The quick start is offered where a person meets the CLI commands: the
+	// walkthrough's first step, and workspace-first when it has an action.
+	let quick = $derived(workspaceFirst ? !!onquickstart : !nudge && step === 0);
+
+	function startQuick() {
+		onquickstart?.();
+		close();
 	}
 
 	function onkey(e: KeyboardEvent) {
@@ -201,6 +221,14 @@
 					<a class="hk-btn-ghost" href={secondaryHref} onclick={close}>{secondaryLabel}</a>
 					<!-- eslint-enable svelte/no-navigation-without-resolve -->
 				{/if}
+				{#if quick}
+					<button
+						type="button"
+						class="hk-btn-ghost"
+						data-testid="onboarding-quick-start"
+						onclick={startQuick}>Or create a machine here</button
+					>
+				{/if}
 				<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
 					>{primaryLabel ?? 'Done'}</button
 				>
@@ -215,6 +243,16 @@
 						>Done</button
 					>
 				{:else}
+					{#if quick}
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
+						<a
+							class="hk-btn-ghost"
+							href={workspace}
+							data-testid="onboarding-quick-start"
+							onclick={close}>Or start in Workspace</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{/if}
 					<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}>Next</button
 					>
 				{/if}

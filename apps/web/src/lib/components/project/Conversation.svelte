@@ -15,7 +15,7 @@
   and a notification's link lands here.
 -->
 <script lang="ts">
-	import { onMount, tick, untrack } from 'svelte';
+	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import { listEventsPage, listQuestions, listSays, sayToAgent } from '$lib/api/client';
 	import { PollFailure, type PollGroup } from '$lib/api/toast';
 	import { errorText } from '$lib/api/errors';
@@ -32,16 +32,18 @@
 	import { SvelteMap } from 'svelte/reactivity';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import {
-		AGENT_KINDS,
 		THREAD_READ,
 		THREAD_SHOWN,
 		THREAD_MORE,
 		agentVerb,
 		mergeThread,
+		keepNotices,
 		pickWindow,
+		readAgentEvents,
 		sayable,
 		sayKey,
 		sayLine,
+		withoutUnreachable,
 		type ThreadItem
 	} from '$lib/thread';
 	import {
@@ -58,7 +60,10 @@
 		initial,
 		questions = [],
 		pollFailures,
-		attachWindow = $bindable()
+		attachWindow = $bindable(),
+		sides,
+		shown = true,
+		holds = $bindable(false)
 	}: {
 		project: Project;
 		/** The questions still waiting on this project (the Overview's Waiting on you). */
@@ -72,6 +77,15 @@
 		 * where a dialog that refused a message is answered.
 		 */
 		attachWindow?: string;
+		/** The Threads and Messages control, in place of the heading (I-2615). */
+		sides?: Snippet;
+		/**
+		 * False while the page's lead shows Threads: nothing is drawn, the
+		 * draft and the polls stay, and the extra read for notices waits.
+		 */
+		shown?: boolean;
+		/** Whether there is a conversation to draw: the page asks before it offers the control. */
+		holds?: boolean;
 	} = $props();
 
 	// svelte-ignore state_referenced_locally
@@ -86,7 +100,12 @@
 	let shownCount = $state(THREAD_SHOWN);
 
 	let thread = $derived.by((): ThreadItem[] => {
-		const items = mergeThread(says, events);
+		// Turn output from an agent the field cannot reach (a Workspace
+		// thread) stays out; what an agent chose to send stays (I-2615).
+		const items = withoutUnreachable(
+			mergeThread(says, events),
+			project.state === 'running' ? project.signals?.agents : []
+		);
 		if (pending) {
 			items.push({
 				from: 'you',
@@ -134,8 +153,8 @@
 		return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
 	}
 	// A message is typed into a terminal, or posted to the inbox of a
-	// Claude Code outside one (Claude Desktop's, I-1766); any other agent
-	// outside a terminal (I-1676) is listed above and cannot take it.
+	// Claude Code outside one (I-1766); any other agent outside a terminal
+	// (a Workspace thread, I-1676) takes messages where it runs.
 	let typable = $derived(agents.filter(sayable));
 	let chosen = $state<string | undefined>(undefined);
 	let target = $derived(pickWindow(typable, thread, chosen));
@@ -313,13 +332,22 @@
 	async function read() {
 		if (reading) return;
 		reading = true;
+		// The notices' own read runs while Messages is on screen or has
+		// nothing yet; off screen, the notices already read stay.
+		const full = shown || !holds;
 		try {
 			const [s, e] = await Promise.all([
 				listSays(project.id, THREAD_READ),
-				listEventsPage(project.id, { limit: THREAD_READ, kinds: [...AGENT_KINDS] })
+				readAgentEvents(
+					(kinds) =>
+						listEventsPage(project.id, { limit: THREAD_READ, kinds: [...kinds] }).then(
+							(r) => r.events
+						),
+					full
+				)
 			]);
 			says = s;
-			events = e.events;
+			events = full ? e : keepNotices(e, events);
 			failure.ok();
 		} catch (err) {
 			failure.fail(err);
@@ -433,27 +461,49 @@
 		field.style.overflowY = field.scrollHeight > max ? 'auto' : 'hidden';
 	}
 
-	/** The agent that spoke last, for the line a stopped machine shows. */
-	let lastSpeaker = $derived(thread.findLast((it) => it.from === 'agent'));
+	/** The field takes a message: the machine runs an agent it can reach. */
+	let canSend = $derived(running && typable.length > 0);
+	$effect(() => {
+		holds = thread.length > 0 || canSend;
+	});
+	// Back on screen: the notices are read again, and a draft gets its height.
+	// svelte-ignore state_referenced_locally
+	let wasShown = shown;
+	$effect(() => {
+		if (shown === wasShown) return;
+		wasShown = shown;
+		if (!shown) return;
+		void read();
+		void grow();
+	});
 
-	/** Why the field is off, with a person as its subject, or undefined when it takes a message. */
-	let off = $derived(
-		!running
-			? `Start ${project.slug} to message ${lastSpeaker?.from === 'agent' ? agentLabel(lastSpeaker.who) : 'its agents'}.`
-			: agents.length === 0
-				? `Start an agent on ${project.slug} to message it.`
-				: typable.length === 0
-					? `You can't message ${[...new Set(agents.map((a) => agentLabel(a.agent)))].join(' or ')} here: it runs outside a terminal.`
-					: undefined
-	);
+	/**
+	 * The line a stopped machine shows where the field would be, only when
+	 * its last agent spoke from a terminal or took a message in one: the
+	 * field reaches that agent again after a start. A Workspace thread it
+	 * cannot reach either way, so a machine that only ran those says
+	 * nothing (I-2615).
+	 */
+	let startLine = $derived.by(() => {
+		if (running) return undefined;
+		const last = thread.findLast((it) => it.from === 'agent');
+		if (last?.from === 'agent') {
+			// An agentId names an agent with no terminal (I-1784).
+			return last.agentId ? undefined : `Start ${project.slug} to message ${agentLabel(last.who)}.`;
+		}
+		return thread.some((it) => it.from === 'you' && !it.agentId)
+			? `Start ${project.slug} to message its agents.`
+			: undefined;
+	});
 
 	/** The agent named on an item, and its session when it runs more than one. */
 	function whoLabel(it: Extract<ThreadItem, { from: 'agent' }>): {
 		name: string;
 		session?: string;
 	} {
-		const named = it.agentId ? names.get(it.agentId) : undefined;
-		if (named) return { name: relabel(named, it.who) };
+		// An agent with no terminal is its agent's name alone (I-2615): when
+		// it started tells a reader nothing about a Workspace thread.
+		if (it.agentId) return { name: agentLabel(it.who) };
 		return speaker(it.who, it.window);
 	}
 
@@ -489,8 +539,8 @@
 </script>
 
 <!-- Nothing to read and nobody to write to: a machine that never ran an
-     agent has no conversation to draw. -->
-{#if thread.length > 0 || !off}
+     agent the field reaches has no conversation to draw. -->
+{#if shown && (thread.length > 0 || canSend)}
 	<section
 		class="hk-section convo"
 		aria-labelledby="convo-title"
@@ -498,7 +548,12 @@
 		data-testid="conversation"
 	>
 		<div class="hk-section-head">
-			<h2 id="convo-title" class="hk-h2-app">Messages</h2>
+			{#if sides}
+				{@render sides()}
+				<h2 id="convo-title" class="hk-sr">Messages</h2>
+			{:else}
+				<h2 id="convo-title" class="hk-h2-app">Messages</h2>
+			{/if}
 			{#if thread.length > drawn.length}
 				<button
 					type="button"
@@ -574,11 +629,12 @@
 			</p>
 		{/if}
 
-		{#if off}
-			<!-- Nothing takes a message: one line says what you do about it,
-			     where the field would be (council r1). The header holds Start. -->
-			<p class="off" data-testid="convo-off">{off}</p>
-		{:else}
+		{#if startLine}
+			<!-- A stopped machine whose agent ran in a terminal: one line says
+			     what you do about it, where the field would be (council r1).
+			     The header holds Start. -->
+			<p class="off" data-testid="convo-off">{startLine}</p>
+		{:else if canSend}
 			<div class="dock">
 				<form
 					class="composer"

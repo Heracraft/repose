@@ -76,12 +76,7 @@
 	{:else if mark === 'ollama'}
 		<path d={brandMarks.ollama.d} fill="currentColor" />
 	{:else if mark === 'antigravity'}
-		<!-- Sleek orbital spark mark for Antigravity -->
-		<path
-			d="M12 2.4c.55 4.45 2.15 6.85 9.6 9.6-7.45 2.75-9.05 5.15-9.6 9.6-.55-4.45-2.15-6.85-9.6-9.6 7.45-2.75 9.05-5.15 9.6-9.6Z"
-			fill="currentColor"
-		/>
-		<circle cx="18.6" cy="5.4" r="1.75" fill="currentColor" opacity="0.72" />
+		<path d={brandMarks.antigravity.d} fill="currentColor" />
 	{:else if mark === 'opencode'}
 		<!-- Crisp geometric terminal mark for opencode -->
 		<rect

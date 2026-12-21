@@ -3832,19 +3832,18 @@ func (x *AnswerQuestion) GetExpiresUnix() int64 {
 // StartAgent opens a window running an agent in the guest's tmux session,
 // in its checkout (its home when it has none), as `repose run` opens one
 // over SSH (DECISIONS I-1702). agent is one of the five the guest ships;
-// slug is the project's, which names the session. remote_control turns
-// on the machine's Claude Code Remote Control switch first, the switch
-// `remote_control = true` carries from a laptop (I-1136). A window
-// already running that agent is left as it is and answered with
-// existed, so a resent command opens nothing twice. hostd runs it
-// through guestd's Exec as dev, one of hostd's own Execs: no guest
-// change, so it reaches machines that are already running.
+// slug is the project's, which names the session. A window already
+// running that agent is left as it is and answered with existed, so a
+// resent command opens nothing twice. hostd runs it through guestd's
+// Exec as dev, one of hostd's own Execs: no guest change, so it reaches
+// machines that are already running. Field 4 was remote_control, which
+// turned on Claude Code's Remote Control first; it left with the feature
+// (DECISIONS I-2614), and an api that still sets it is ignored.
 type StartAgent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
 	Agent         string                 `protobuf:"bytes,2,opt,name=agent,proto3" json:"agent,omitempty"`
 	Slug          string                 `protobuf:"bytes,3,opt,name=slug,proto3" json:"slug,omitempty"`
-	RemoteControl bool                   `protobuf:"varint,4,opt,name=remote_control,json=remoteControl,proto3" json:"remote_control,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3898,13 +3897,6 @@ func (x *StartAgent) GetSlug() string {
 		return x.Slug
 	}
 	return ""
-}
-
-func (x *StartAgent) GetRemoteControl() bool {
-	if x != nil {
-		return x.RemoteControl
-	}
-	return false
 }
 
 type SayToAgent struct {
@@ -9457,13 +9449,12 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"questionId\x12\x16\n" +
 	"\x06status\x18\x03 \x01(\tR\x06status\x12\x16\n" +
 	"\x06answer\x18\x04 \x01(\tR\x06answer\x12!\n" +
-	"\fexpires_unix\x18\x05 \x01(\x03R\vexpiresUnix\"x\n" +
+	"\fexpires_unix\x18\x05 \x01(\x03R\vexpiresUnix\"g\n" +
 	"\n" +
 	"StartAgent\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x12\x12\n" +
-	"\x04slug\x18\x03 \x01(\tR\x04slug\x12%\n" +
-	"\x0eremote_control\x18\x04 \x01(\bR\rremoteControl\"\xa1\x01\n" +
+	"\x04slug\x18\x03 \x01(\tR\x04slugJ\x04\b\x04\x10\x05R\x0eremote_control\"\xa1\x01\n" +
 	"\n" +
 	"SayToAgent\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x15\n" +

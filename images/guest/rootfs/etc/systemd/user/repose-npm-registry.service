@@ -1,6 +1,7 @@
-# The host's npm cache in ~/.npmrc, once (caches.nix, DECISIONS I-202, I-231).
+# The host's npm cache in ~/.npmrc, checked at each boot (DECISIONS I-202, I-231,
+# I-2626).
 [Unit]
-Description=repose: point npm at the host's cache, once
+Description=repose: point npm at the host's cache, when it has one
 ConditionUser=dev
 DefaultDependencies=no
 Conflicts=shutdown.target

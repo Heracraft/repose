@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ var (
 	errThreadNotFound   = errors.New("thread not found")
 	errQueuedNotFound   = errors.New("queued message not found")
 	errInvalidTitle     = errors.New("title cannot be empty")
+	errInvalidPosition  = errors.New("rail_position must be zero or a positive number")
 	errInvalidForkTurn  = errors.New("invalid turn_index for fork")
 	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
 )
@@ -129,6 +131,7 @@ type ThreadRunner struct {
 	resolvedToolApprovals   map[string]PendingApproval               // bounded recent resolved mid-turn approvals for 409 idempotency
 	resolvedToolApprovalSeq []string                                 // insertion order for bounded eviction
 	sessionAllowedTools     map[string]map[string]bool               // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
+	onAgentTurnLogin   func(agent AgentKind, notLoggedIn bool)
 	onTurnDone         func(machine, threadID, title string, dur time.Duration)
 	onApprovalNeeded   func(machine, threadID, kind, target string)
 	onCommandActivity  func()
@@ -301,6 +304,43 @@ func (r *ThreadRunner) SetNotifyHooks(
 	r.onTurnDone = onDone
 	r.onApprovalNeeded = onBlocked
 	r.mu.Unlock()
+}
+
+// SetAgentLoginHook registers the callback that learns, at the end of each
+// local turn, whether the agent's CLI ended on its login error (true) or
+// answered (false). Other failures call nothing.
+func (r *ThreadRunner) SetAgentLoginHook(fn func(agent AgentKind, notLoggedIn bool)) {
+	r.mu.Lock()
+	r.onAgentTurnLogin = fn
+	r.mu.Unlock()
+}
+
+func (r *ThreadRunner) noteAgentTurnLogin(agent AgentKind, notLoggedIn bool) {
+	r.mu.Lock()
+	fn := r.onAgentTurnLogin
+	r.mu.Unlock()
+	if fn != nil {
+		fn(agent, notLoggedIn)
+	}
+}
+
+// DropIdleAgentProcesses ends the agent's long-lived helper process when no
+// turn uses it, so the next turn starts one that reads the login just made.
+// Threads keep their sessions: the next turn loads them again.
+func (r *ThreadRunner) DropIdleAgentProcesses(agent AgentKind) {
+	if r == nil {
+		return
+	}
+	switch agent {
+	case AgentAgy:
+		if r.agyACP != nil {
+			r.agyACP.reapIfIdle()
+		}
+	case AgentCodex:
+		if r.codexApp != nil {
+			r.codexApp.reapIfIdle()
+		}
+	}
 }
 
 // SetCommandActivityHook registers a non-blocking callback triggered when a
@@ -761,7 +801,7 @@ func (r *ThreadRunner) setActiveWaitingBackground(machine, threadID, turnID stri
 				Agent:       turnAgent,
 			})
 			td.TurnCount = len(td.Turns)
-			td.Settled = false
+			reopenSettled(&td.ThreadSummary)
 			td.Status = "working"
 			td.Bucket = BucketActive
 			td.WaitingBackground = false
@@ -1677,6 +1717,10 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 		return existing, true
 	}
 	td := cloneThreadDetail(&rec.Detail)
+	// Keep the creation time the index already showed, so the row does not move on load.
+	if idx, ok := r.persistedIndex[k]; ok && idx.CreatedAt != "" {
+		td.CreatedAt = idx.CreatedAt
+	}
 	r.managed[k] = &td
 	r.persistedIndex[k] = td.ThreadSummary
 	if len(rec.ProviderSessions) > 0 {
@@ -1779,6 +1823,7 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 			Bucket:     BucketReady,
 			Status:     "idle",
 			UpdatedAt:  nowStr,
+			CreatedAt:  nowStr,
 		},
 		Turns:            []Turn{},
 		Queue:            []QueuedMessage{},
@@ -1928,6 +1973,7 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 			ContextTokens: latestCtx,
 			OutputTokens:  totalOut,
 			UpdatedAt:     nowStr,
+			CreatedAt:     nowStr,
 		},
 		Turns:            clonedTurns,
 		Queue:            []QueuedMessage{},
@@ -2181,7 +2227,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		}
 		td.Turns = append(td.Turns, newTurn)
 		td.TurnCount = len(td.Turns)
-		td.Settled = false
+		reopenSettled(&td.ThreadSummary)
 		td.Status = "working"
 		td.Bucket = BucketActive
 		td.WaitingBackground = false
@@ -2343,7 +2389,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 			td.Title = cleanThreadTitle(atts[0].Name)
 		}
 	}
-	td.Settled = false
+	reopenSettled(&td.ThreadSummary)
 	td.Status = "working"
 	td.Bucket = BucketActive
 	td.WaitingBackground = false
@@ -2635,7 +2681,7 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 		if instructions != "" {
 			prompt = "/compact " + instructions
 		}
-		td.Settled = false
+		reopenSettled(&td.ThreadSummary)
 		td.Status = "working"
 		td.Bucket = BucketActive
 		td.StatusLine = "Compacting context"
@@ -2915,7 +2961,18 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	return cp, compact, nil
 }
 
-// UpdateThread patches thread metadata (title, settled, pinned, agent, model, effort, worktree, access_mode).
+// reopenSettled marks a thread open again. A settled thread that reopens takes
+// a new place at the top of the rail: its return time is recorded and any
+// position the owner dragged it to is dropped (DECISIONS I-2621).
+func reopenSettled(sum *ThreadSummary) {
+	if sum.Settled {
+		sum.UnsettledAt = time.Now().UTC().Format(time.RFC3339Nano)
+		sum.RailPosition = 0
+	}
+	sum.Settled = false
+}
+
+// UpdateThread patches thread metadata (title, settled, pinned, subscribed, rail_position, agent, model, effort, worktree, access_mode).
 func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req UpdateThreadRequest) (ThreadSummary, error) {
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
@@ -2929,6 +2986,9 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			return ThreadSummary{}, errInvalidTitle
 		}
 		trimmedTitle = &t
+	}
+	if req.RailPosition != nil && (*req.RailPosition < 0 || math.IsInf(*req.RailPosition, 0) || math.IsNaN(*req.RailPosition)) {
+		return ThreadSummary{}, errInvalidPosition
 	}
 
 	k := threadKey(machine, id)
@@ -2959,7 +3019,11 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		delete(r.titleNeedsRefine, k)
 	}
 	if req.Settled != nil {
-		td.Settled = *req.Settled
+		if *req.Settled {
+			td.Settled = true
+		} else {
+			reopenSettled(&td.ThreadSummary)
+		}
 		if td.Settled {
 			td.Bucket = BucketSettled
 		} else if td.Status == "working" {
@@ -2972,6 +3036,12 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 	if req.Pinned != nil {
 		td.Pinned = *req.Pinned
+	}
+	if req.Subscribed != nil {
+		td.Subscribed = *req.Subscribed
+	}
+	if req.RailPosition != nil {
+		td.RailPosition = *req.RailPosition
 	}
 	if req.Agent != nil {
 		td.Agent = *req.Agent
@@ -3137,6 +3207,7 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 			TriggerOrigin: origin,
 			TurnCount:     1,
 			UpdatedAt:     now.Format(time.RFC3339),
+			CreatedAt:     now.Format(time.RFC3339),
 		},
 		Turns: []Turn{
 			{
@@ -4903,9 +4974,14 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		r.mu.Unlock()
 		durMs := time.Since(start).Milliseconds()
 		if res.ErrMsg != "" {
-			r.finishTurnError(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg)
+			errorCode := turnLoginErrorCode(spec.Agent, res)
+			r.finishTurnErrorCode(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg, errorCode)
+			if errorCode == turnErrorCodeNotLoggedIn {
+				r.noteAgentTurnLogin(spec.Agent, true)
+			}
 			return
 		}
+		r.noteAgentTurnLogin(spec.Agent, false)
 		r.finishTurn(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ExecutedModel)
 		return
 	}
@@ -5322,7 +5398,7 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		if len(td.Turns) > 0 {
 			td.Turns[len(td.Turns)-1].PlanReady = false
 		}
-		td.Settled = false
+		reopenSettled(&td.ThreadSummary)
 		td.Status = "working"
 		td.Bucket = BucketActive
 		td.StatusLine = "Starting turn"
@@ -5400,6 +5476,13 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 }
 
 func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, errMsg string) {
+	r.finishTurnErrorCode(machine, threadID, turnID, durationMs, ctxTokens, outTokens, errMsg, "")
+}
+
+// finishTurnErrorCode ends a turn on an error. errorCode, when set, goes on
+// the turn as error_code; the turn's text holds errMsg either way, so an
+// older UI still shows the message.
+func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, errMsg, errorCode string) {
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
 	act, ok := r.active[k]
@@ -5421,6 +5504,7 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 		if td.Turns[i].ID == turnID {
 			failedIdx = i
 			td.Turns[i].Streaming = false
+			td.Turns[i].ErrorCode = errorCode
 			td.Turns[i].DurationMs = durationMs
 			if ctxTokens > 0 {
 				td.Turns[i].ContextTokens = ctxTokens

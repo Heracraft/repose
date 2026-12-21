@@ -320,6 +320,12 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-webhook-wash: #f2f4f7;
 	--ws-warn-bg: #fffbeb;
 	--ws-warn-border: rgba(217, 119, 6, 0.24);
+	/* Find: word-level match highlights and the overview ruler */
+	--ws-find-match-bg: rgba(245, 170, 20, 0.3);
+	--ws-find-active-bg: #f5a90f;
+	--ws-find-active-ink: #111113;
+	--ws-find-ruler-tick: rgba(180, 100, 6, 0.5);
+	--ws-find-ruler-active: #9a4f04;
 	--hk-warn-dot: #d97706;
 	--hk-warn: #92400e;
 	--hk-warn-wash: #fffbeb;
@@ -596,6 +602,12 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-webhook-wash: rgb(255 255 255 / 0.065);
 		--ws-warn-bg: rgba(245, 158, 11, 0.1);
 		--ws-warn-border: rgba(245, 158, 11, 0.24);
+		/* Find: word-level match highlights and the overview ruler */
+		--ws-find-match-bg: rgba(251, 191, 36, 0.24);
+		--ws-find-active-bg: #fbbf24;
+		--ws-find-active-ink: #111113;
+		--ws-find-ruler-tick: rgba(251, 191, 36, 0.42);
+		--ws-find-ruler-active: #fcd34d;
 		--hk-warn-dot: #f59e0b;
 		--hk-warn: #fbbf24;
 		--hk-warn-wash: rgba(245, 158, 11, 0.12);
@@ -823,6 +835,12 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-webhook-wash: rgb(255 255 255 / 0.065);
 	--ws-warn-bg: rgba(245, 158, 11, 0.1);
 	--ws-warn-border: rgba(245, 158, 11, 0.24);
+	/* Find: word-level match highlights and the overview ruler */
+	--ws-find-match-bg: rgba(251, 191, 36, 0.24);
+	--ws-find-active-bg: #fbbf24;
+	--ws-find-active-ink: #111113;
+	--ws-find-ruler-tick: rgba(251, 191, 36, 0.42);
+	--ws-find-ruler-active: #fcd34d;
 	--hk-warn-dot: #f59e0b;
 	--hk-warn: #fbbf24;
 	--hk-warn-wash: rgba(245, 158, 11, 0.12);
@@ -1861,8 +1879,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 /* Dark-mode elevated segmented thumbs & selected rows on dark sheets (never sink darker than tracks) */
 @media (prefers-color-scheme: dark) {
-	:root:not(.light):not([data-theme='light']) .ws-root .dur-btn.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .mi-dur-btn.is-selected,
 	:root:not(.light):not([data-theme='light']) .ws-root .steer-btn.is-selected,
 	:root:not(.light):not([data-theme='light']) .ws-root .mp-effort-btn.is-selected,
 	:root:not(.light):not([data-theme='light']) .ws-root .mob-perm-btn.is-selected,
@@ -1876,10 +1892,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	}
 }
 
-:root[data-theme='dark'] .ws-root .dur-btn.is-selected,
-:root.dark .ws-root .dur-btn.is-selected,
-:root[data-theme='dark'] .ws-root .mi-dur-btn.is-selected,
-:root.dark .ws-root .mi-dur-btn.is-selected,
 :root[data-theme='dark'] .ws-root .steer-btn.is-selected,
 :root.dark .ws-root .steer-btn.is-selected,
 :root[data-theme='dark'] .ws-root .mp-effort-btn.is-selected,
@@ -1916,7 +1928,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 /* Harmonized disabled primary buttons across Workspace: preserve unmistakable
    inverted primary CTA hierarchy next to secondary Cancel buttons while meeting
    >= 5.3:1 WCAG AA ink contrast in both Light and Dark themes. */
-.hk .ws-root :is(.ws-commit-btn, .nm-btn--primary, .ws-comment-btn--primary, .mi-primary-btn):disabled {
+.hk .ws-root :is(.ws-commit-btn, .nm-btn--primary, .ws-comment-btn--primary, .mi-primary-btn, .approval-card .hk-btn):disabled {
 	background: var(--ws-primary-disabled-bg);
 	color: var(--ws-primary-disabled-ink);
 	border-color: var(--ws-primary-disabled-border);
@@ -2905,6 +2917,24 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	.ws-root .ws-md .ws-carousel-slide--media .ws-md-img {
 		max-height: 440px;
 	}
+}
+
+/* ---------- Find: word-level highlights ---------- */
+
+::highlight(ws-find-match) {
+	background-color: var(--ws-find-match-bg);
+}
+
+::highlight(ws-find-active) {
+	background-color: var(--ws-find-active-bg);
+	color: var(--ws-find-active-ink);
+}
+
+.ws-root .ws-find-mark {
+	background-color: var(--ws-find-match-bg);
+	color: var(--ws-ink);
+	font-weight: 600;
+	border-radius: 2px;
 }
 
 /* ---------- Reduced Motion ---------- */

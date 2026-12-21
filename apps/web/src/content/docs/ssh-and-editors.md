@@ -34,14 +34,9 @@ Run `ssh todo-app.repose true` before you connect, and again when Gateway drops 
 
 ## Claude Desktop
 
-::: tabs
-=== Dashboard
-**Projects** → your project → **Open in Claude**
-=== CLI
 ```
 $ repose code --editor claude todo-app
 ```
-:::
 
 The session runs on the machine, in its checkout, in Desktop's Code tab.
 

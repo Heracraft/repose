@@ -143,8 +143,8 @@ func (s *Server) computeLocalGitState(ctx context.Context, requestedWorktree str
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRootPath())
 
 	// Populate tracked dirty counts concurrently across sibling worktrees.
 	var wg sync.WaitGroup
@@ -280,8 +280,8 @@ func (s *Server) GetGitDiff(ctx context.Context, machine, requestedWorktree, rel
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRootPath())
 
 	resp := GitDiffResponse{Path: relPath}
 
@@ -379,8 +379,8 @@ func (s *Server) StageGitFiles(ctx context.Context, machine string, req GitStage
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRootPath())
 
 	switch req.Action {
 	case "stage":
@@ -429,8 +429,8 @@ func (s *Server) CommitGit(ctx context.Context, machine string, req GitCommitReq
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(req.Worktree, worktrees, s.repoRootPath())
 
 	if _, err := runGit(ctx, target, "commit", "-m", msg); err != nil {
 		return GitCommitResponse{}, err
@@ -457,8 +457,8 @@ func (s *Server) SearchFiles(ctx context.Context, machine, requestedWorktree, qu
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	worktrees := DiscoverWorktrees(ctx, s.repoRoot)
-	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRoot)
+	worktrees := DiscoverWorktrees(ctx, s.repoRootPath())
+	target := ResolveWorktreeByNameOrPath(requestedWorktree, worktrees, s.repoRootPath())
 
 	all := s.filesCache.Do(target, false, func() any {
 		out, err := runGit(ctx, target, "ls-files", "--cached", "--others", "--exclude-standard")

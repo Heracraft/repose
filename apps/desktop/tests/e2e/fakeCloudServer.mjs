@@ -414,8 +414,8 @@ async function startFixtureListeners() {
 		[4180]
 	);
 
-	// Prefer canonical NON_HTTP_PREVIEW_PORTS so MachinePortsSection renders TCP badge
-	// without Preview button, while real repose-workspace HTTP probe confirms HTTPOK=false.
+	// Prefer canonical NON_HTTP_PREVIEW_PORTS so MachinePortsSection lists the forward
+	// with its laptop address, while real repose-workspace HTTP probe confirms HTTPOK=false.
 	const tcpFixture = await listenOnPreferredPorts(
 		() =>
 			net.createServer((socket) => {
@@ -1037,6 +1037,10 @@ export async function startFakeCloudServer(options = {}) {
 		return { path: targetPath, size: buf.length };
 	}
 
+	// Workspace thread index per project (GET /v1/me/workspace-threads,
+	// PUT /v1/projects/{id}/workspace-threads), keyed by project id.
+	const workspaceThreads = new Map();
+
 	// Synced account workspace state (GET/PUT /v1/me/workspace-state)
 	let workspaceState = {
 		revision: 1,
@@ -1122,7 +1126,9 @@ export async function startFakeCloudServer(options = {}) {
 		workspaceStatePuts: 0,
 		workspaceStateConflicts: 0,
 		wakes: 0,
-		freezes: 0
+		freezes: 0,
+		/** The bodies of POST /v1/projects, as the daemon's relay sent them. */
+		projectCreates: []
 	};
 
 	function recordRoute(method, pathname) {
@@ -1512,7 +1518,8 @@ export async function startFakeCloudServer(options = {}) {
 					github: {
 						mode: 'app',
 						login_copy: false
-					}
+					},
+					new_machine_runtime: 'erofs'
 				});
 				return;
 			}
@@ -1579,6 +1586,49 @@ export async function startFakeCloudServer(options = {}) {
 				return;
 			}
 
+			// GET /v1/me/workspace-threads
+			if (req.method === 'GET' && pathname === '/v1/me/workspace-threads') {
+				const out = [];
+				for (const p of projects.values()) {
+					const idx = workspaceThreads.get(p.id);
+					if (idx) {
+						out.push({ project_id: p.id, slug: p.slug, updated_at: idx.updated_at, threads: idx.threads });
+					}
+				}
+				sendJson(res, 200, { projects: out }, { 'Cache-Control': 'no-store' });
+				return;
+			}
+
+			// PUT /v1/projects/{id}/workspace-threads
+			const threadIndexMatch = pathname.match(/^\/v1\/projects\/([^/]+)\/workspace-threads$/);
+			if (req.method === 'PUT' && threadIndexMatch) {
+				const ref = decodeURIComponent(threadIndexMatch[1]);
+				const p = projects.get(ref) ?? Array.from(projects.values()).find((item) => item.slug === ref);
+				if (!p) {
+					sendApiError(res, 404, 'not_found', `Project ${ref} not found.`);
+					return;
+				}
+				const raw = await readBodyBuffer(req, 64 * 1024);
+				const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+				if (!Array.isArray(body.threads)) {
+					sendApiError(res, 400, 'invalid', 'threads is required');
+					return;
+				}
+				const threads = body.threads.slice(0, 50);
+				const cur = workspaceThreads.get(p.id);
+				if (!cur || JSON.stringify(cur.threads) !== JSON.stringify(threads)) {
+					workspaceThreads.set(p.id, { updated_at: nowIso(), threads });
+				}
+				const saved = workspaceThreads.get(p.id);
+				sendJson(
+					res,
+					200,
+					{ project_id: p.id, slug: p.slug, updated_at: saved.updated_at, threads: saved.threads },
+					{ 'Cache-Control': 'no-store' }
+				);
+				return;
+			}
+
 			// GET /v1/projects
 			if (req.method === 'GET' && pathname === '/v1/projects') {
 				sendJson(res, 200, Array.from(projects.values()));
@@ -1588,6 +1638,125 @@ export async function startFakeCloudServer(options = {}) {
 			// GET /v1/questions
 			if (req.method === 'GET' && pathname === '/v1/questions') {
 				sendJson(res, 200, []);
+				return;
+			}
+
+			// The routes the New machine dialog reads and writes through the
+			// daemon's control relay (docs/interfaces/desktop-daemon.md).
+			if (req.method === 'GET' && pathname === '/v1/billing') {
+				const now = Date.now();
+				sendJson(res, 200, {
+					subscription: {
+						plan: 'pro',
+						status: 'active',
+						seats: 1,
+						period_start: new Date(now - 10 * 86400_000).toISOString(),
+						period_end: new Date(now + 20 * 86400_000).toISOString(),
+						next_billed_at: new Date(now + 20 * 86400_000).toISOString(),
+						trial_end: null,
+						cancel_at: null,
+						scheduled_plan: null
+					},
+					usage: {
+						running_gb: 8,
+						memory_gb: 32,
+						disk_allocated_gb: 90,
+						disk_gb: 200,
+						egress_gb: 1,
+						egress_included_gb: 4000,
+						overage_cents: 0,
+						projects: projects.size
+					},
+					plans: [],
+					seats: { total: 30, held: 1, free: 29, waiting: 0 },
+					waitlist: null,
+					pass: null,
+					cloud_trial: null
+				});
+				return;
+			}
+			if (req.method === 'GET' && pathname === '/v1/hosts') {
+				sendJson(res, 200, []);
+				return;
+			}
+			if (req.method === 'GET' && pathname === '/v1/connectors/github/repos') {
+				const all = [
+					{ owner: 'Heracraft', repo: 'dogfood-a', private: true, push: true },
+					{ owner: 'Heracraft', repo: 'dogfood-b', private: false, push: true },
+					{ owner: 'repose-dogfood', repo: 'notes', private: false, push: false }
+				].map((r) => ({ ...r, name: `${r.owner}/${r.repo}` }));
+				const q = (urlObj.searchParams.get('q') || '').toLowerCase();
+				const repositories = q ? all.filter((r) => r.name.toLowerCase().includes(q)) : all;
+				sendJson(res, 200, {
+					connected: true,
+					automatic: true,
+					mode: 'app',
+					accounts: ['Heracraft', 'repose-dogfood'],
+					repositories,
+					total: repositories.length,
+					page: 1,
+					per_page: 50,
+					has_more: false
+				});
+				return;
+			}
+			if (req.method === 'POST' && pathname === '/v1/projects') {
+				let body;
+				try {
+					body = JSON.parse((await readBodyBuffer(req, 64 * 1024)).toString('utf8') || '{}');
+				} catch {
+					sendApiError(res, 400, 'invalid_argument', 'The body is not JSON.');
+					return;
+				}
+				const name = String(body.name || '').trim().toLowerCase();
+				if (!/^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/.test(name)) {
+					sendApiError(res, 400, 'invalid_argument', 'A name is 2 to 32 lowercase letters, digits and hyphens.');
+					return;
+				}
+				if (findProject(name)) {
+					sendApiError(res, 409, 'conflict', `You already have a project named ${name}.`);
+					return;
+				}
+				const mem = { tiny: 2, small: 4, large: 8, xl: 16 }[body.class];
+				if (!mem) {
+					sendApiError(res, 400, 'invalid_argument', 'class is tiny, small, large or xl.');
+					return;
+				}
+				// The api refuses remote_url beside expires_in_s (api.md).
+				if (body.remote_url && body.expires_in_s) {
+					sendApiError(res, 400, 'invalid_argument', 'A temporary project takes no remote_url.');
+					return;
+				}
+				const id = `0194e000-0000-7000-8000-${crypto.randomBytes(6).toString('hex')}`;
+				const proj = {
+					id,
+					name,
+					slug: name,
+					remote_url: body.remote_url || '',
+					class: body.class,
+					state: 'creating',
+					placement: 'hosted',
+					guest_runtime: 'erofs',
+					base_version: '2026-12-18',
+					agent_default: body.agent_default || '',
+					hold_base_updates: false,
+					config_revision_id: 'rev-1',
+					volume_bytes: 40 * 1024 * 1024 * 1024,
+					root_size_bytes: 40 * 1024 * 1024 * 1024,
+					root_used_bytes: 0,
+					mem_used_bytes: 0,
+					vm: { mem_bytes: mem * 1024 * 1024 * 1024, vcpus: mem / 4 },
+					created_at: nowIso(),
+					started_at: null,
+					resting: null,
+					keep_awake: false,
+					...(body.expires_in_s
+						? { expires_at: new Date(Date.now() + body.expires_in_s * 1000).toISOString() }
+						: {})
+				};
+				projects.set(id, proj);
+				stats.projectCreates.push(body);
+				sendJson(res, 201, { ...proj, op_id: `op-${id.slice(-6)}` });
 				return;
 			}
 
@@ -1915,6 +2084,7 @@ export async function startFakeCloudServer(options = {}) {
 			stats.workspaceStateConflicts = 0;
 			stats.wakes = 0;
 			stats.freezes = 0;
+			stats.projectCreates = [];
 		},
 		async close() {
 			if (closed) return;

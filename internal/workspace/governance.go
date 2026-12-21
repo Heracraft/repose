@@ -46,6 +46,36 @@ type DueTrigger struct {
 	Trigger TriggerDef
 }
 
+// Demo fixture trigger ids. Demo mode keeps its fixtures in memory. A real
+// server drops these ids on load: builds before I-2612 wrote them to the shared
+// triggers file, where the scheduler fired them. CreateTrigger ids are "trg-"
+// plus eight hex digits, so no user trigger carries one of these.
+const (
+	demoTriggerSentryTriage  = "trg-sentry-triage"
+	demoTriggerNightlyAudit  = "trg-nightly-audit"
+	demoTriggerStripeDispute = "trg-stripe-dispute"
+	demoTriggerSLOBurn       = "trg-slo-burn"
+)
+
+func isDemoSeedTriggerID(id string) bool {
+	switch id {
+	case demoTriggerSentryTriage, demoTriggerNightlyAudit, demoTriggerStripeDispute, demoTriggerSLOBurn:
+		return true
+	}
+	return false
+}
+
+// withoutDemoSeedTriggers returns triggers minus the demo fixtures.
+func withoutDemoSeedTriggers(triggers []TriggerDef) []TriggerDef {
+	kept := make([]TriggerDef, 0, len(triggers))
+	for _, t := range triggers {
+		if !isDemoSeedTriggerID(t.ID) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
 // DefaultWorkspaceTriggersPath returns ~/.repose/workspace-triggers.json when a home
 // directory is available, or empty string otherwise.
 func DefaultWorkspaceTriggersPath() string {
@@ -92,11 +122,16 @@ func NewGovernanceManager(localSlug string, demo bool, broker *EventBroker) *Gov
 
 // ConfigureTriggersPersistence enables atomic 0600 disk persistence of triggers
 // (including user schedules, prompts, enabled flags, and deletions) at path and
-// loads any existing persisted trigger definitions immediately.
+// loads any existing persisted trigger definitions immediately. A demo manager
+// ignores the call: its triggers are fixtures, and the default path is the
+// user's real triggers file (I-2612).
 func (g *GovernanceManager) ConfigureTriggersPersistence(path string) {
 	path = strings.TrimSpace(path)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.demo {
+		return
+	}
 	g.triggersPath = path
 	if path != "" {
 		g.loadPersistedTriggersLocked()
@@ -115,15 +150,28 @@ func (g *GovernanceManager) loadPersistedTriggersLocked() {
 	if json.Unmarshal(raw, &doc) != nil || doc.Machines == nil {
 		return
 	}
+	droppedSeeds := false
 	for machine, mt := range doc.Machines {
 		if !isSafeSlug(machine) {
 			continue
 		}
-		cloned := cloneTriggerDefs(mt.Triggers)
+		kept := withoutDemoSeedTriggers(mt.Triggers)
+		st, known := g.machines[machine]
+		if len(kept) != len(mt.Triggers) {
+			droppedSeeds = true
+			if len(kept) == 0 && !known {
+				// A demo-only machine: nothing of the user's to keep.
+				continue
+			}
+		}
+		cloned := cloneTriggerDefs(kept)
 		g.persistedTriggers[machine] = cloned
-		if st, ok := g.machines[machine]; ok {
+		if known {
 			applyTriggersToStateLocked(st, cloned)
 		}
+	}
+	if droppedSeeds {
+		g.savePersistedTriggersLocked()
 	}
 }
 
@@ -343,7 +391,7 @@ func (g *GovernanceManager) initLocal() {
 
 		lastSentryRun := TriggerRun{
 			ID:          "run-sentry-01",
-			TriggerID:   "trg-sentry-triage",
+			TriggerID:   demoTriggerSentryTriage,
 			TriggerName: "sentry-regression-triage",
 			Status:      "ok",
 			StartedAt:   now.Add(-26 * time.Minute).Format(time.RFC3339),
@@ -351,7 +399,7 @@ func (g *GovernanceManager) initLocal() {
 		}
 		st.triggers = []TriggerDef{
 			{
-				ID:      "trg-sentry-triage",
+				ID:      demoTriggerSentryTriage,
 				Name:    "sentry-regression-triage",
 				Kind:    "webhook",
 				Spec:    "POST /hooks/sentry",
@@ -360,7 +408,7 @@ func (g *GovernanceManager) initLocal() {
 				LastRun: &lastSentryRun,
 			},
 			{
-				ID:      "trg-nightly-audit",
+				ID:      demoTriggerNightlyAudit,
 				Name:    "nightly-dep-audit",
 				Kind:    "schedule",
 				Spec:    "daily 03:00 UTC",
@@ -396,7 +444,7 @@ func (g *GovernanceManager) initDemoMachines() {
 
 	stripeRun := TriggerRun{
 		ID:          "run-stripe-409",
-		TriggerID:   "trg-stripe-dispute",
+		TriggerID:   demoTriggerStripeDispute,
 		TriggerName: "stripe-dispute-triage",
 		Status:      "ok",
 		StartedAt:   now.Add(-46 * time.Minute).Format(time.RFC3339),
@@ -453,7 +501,7 @@ func (g *GovernanceManager) initDemoMachines() {
 		},
 		triggers: []TriggerDef{
 			{
-				ID:      "trg-stripe-dispute",
+				ID:      demoTriggerStripeDispute,
 				Name:    "stripe-dispute-triage",
 				Kind:    "webhook",
 				Spec:    "POST /hooks/stripe",
@@ -476,7 +524,7 @@ func (g *GovernanceManager) initDemoMachines() {
 
 	sloRun := TriggerRun{
 		ID:          "run-slo-88",
-		TriggerID:   "trg-slo-burn",
+		TriggerID:   demoTriggerSLOBurn,
 		TriggerName: "slo-burn-check",
 		Status:      "ok",
 		StartedAt:   now.Add(-15 * time.Minute).Format(time.RFC3339),
@@ -513,7 +561,7 @@ func (g *GovernanceManager) initDemoMachines() {
 		webhooks: []WebhookRoute{},
 		triggers: []TriggerDef{
 			{
-				ID:      "trg-slo-burn",
+				ID:      demoTriggerSLOBurn,
 				Name:    "slo-burn-check",
 				Kind:    "schedule",
 				Spec:    "every 15m",

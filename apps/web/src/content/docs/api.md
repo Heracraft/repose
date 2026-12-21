@@ -62,7 +62,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `read`: triggers and webhooks | `GET /projects/:id/webhooks`, `GET /projects/:id/webhooks/:name`, `GET /projects/:id/triggers`, `GET /projects/:id/triggers/:name`, `GET /projects/:id/trigger-runs`, `GET /projects/:id/trigger-runs/:run_id`, `GET /trigger-runs` |
 | `read`: snapshots and questions | `GET /projects/:id/snapshots`, `GET /snapshots`, `GET /projects/:id/questions`, `GET /questions` |
 | `read`: hosts and connectors | `GET /hosts`, `GET /hosts/:id/ops/:op_id`, `GET /connectors/kinds`, `GET /me/connectors`, `GET /me/connectors/:name`, `GET /me/connectors/:name/grants`, `GET /me/connectors/:name/setup`, `GET /projects/:id/connectors`, `GET /projects/:id/connector-grants` |
-| `projects` | `POST /projects`, `PATCH /projects/:id`, `PUT /projects/:id/relay`, `DELETE /projects/:id`, `POST /projects/:id/start`, `POST /projects/:id/stop`, `POST /projects/:id/wake`, `POST /projects/:id/agents`, `POST /projects/:id/resize`, `POST /projects/restore`, `POST /projects/:id/snapshots`, `POST /projects/:id/snapshots/:sid/restore` |
+| `projects` | `POST /projects`, `PATCH /projects/:id`, `PUT /projects/:id/relay`, `DELETE /projects/:id`, `POST /projects/:id/start`, `POST /projects/:id/stop`, `POST /projects/:id/wake`, `POST /projects/:id/freeze`, `POST /projects/:id/agents`, `POST /projects/:id/resize`, `POST /projects/restore`, `POST /projects/:id/snapshots`, `POST /projects/:id/snapshots/:sid/restore` |
 | `config`   | `PUT /projects/:id/config`, `POST /projects/:id/config/revisions/:rev/apply`, `PUT /me/config` |
 | `secrets`  | `PUT /projects/:id/secrets/:name`, `DELETE /projects/:id/secrets/:name`, `PUT /me/secrets/:name`, `DELETE /me/secrets/:name` |
 | `triggers` | `POST /projects/:id/triggers`, `DELETE /projects/:id/triggers/:name`, `POST /projects/:id/triggers/:name/fire`, `POST /projects/:id/webhooks`, `DELETE /projects/:id/webhooks/:name`, `POST /projects/:id/webhooks/:name/rotate` |
@@ -79,7 +79,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `PATCH /projects/:id` | Any of `{class, hold_base_updates, agent_default, multiplexer, tz}`. Change `class` only while the project is stopped. |
 | `PUT /projects/:id/relay` | `{on}` |
 | `POST /projects/:id/stop` | `{snapshot?}`, default `true` |
-| `POST /projects/:id/agents` | `{agent?, remote_control?}`. `agent` is `claude`, `codex`, `opencode`, `gemini`, `agy` or `pi`; the default is the project's. |
+| `POST /projects/:id/agents` | `{agent?}`. `agent` is `claude`, `codex`, `opencode`, `gemini`, `agy` or `pi`; the default is the project's. |
 | `POST /projects/:id/resize` | `{volume_bytes}`, larger than the disk is now |
 | `POST /projects/restore` | One of `slug`, `project_id` or `snapshot_id`, with `name?` and `start?` |
 | `POST /projects/:id/snapshots/:sid/restore` | `{as_new_project?, start?}`. Without `as_new_project`, it replaces the stopped project's disk. |

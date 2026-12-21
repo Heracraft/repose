@@ -53,6 +53,7 @@
 	import WaitingCard from '$lib/components/questions/WaitingCard.svelte';
 	import { pendingQuestions } from '$lib/questions.svelte';
 	import AgentChips from '$lib/components/projects/AgentChips.svelte';
+	import { agentsFact } from '$lib/components/projects/agentSummary';
 	import NewMachineForm from '$lib/components/projects/NewMachineForm.svelte';
 	import NoPlanStartDialog from '$lib/components/projects/NoPlanStartDialog.svelte';
 	import { needsPlan, trialOffer } from '$lib/components/projects/startOptions';
@@ -1117,7 +1118,7 @@
 														: `made ${relativeTime(p.created_at)}`
 													: '',
 												sizeText(p),
-												agents.map((a) => a.agent).join(', '),
+												agentsFact(agents),
 												d ? (d.pct >= DISK_FULL_PERCENT ? `${d.pct}% full` : d.used) : ''
 											].filter(Boolean)}
 											<li class="mrow" data-frost-on={frost ? 'row' : undefined}>
@@ -1149,7 +1150,8 @@
 															data-testid="row-host">{h}</span
 														>
 													{/if}
-													{#each facts as f (f)}<span aria-hidden="true">·</span><span>{f}</span
+													{#each facts as f (f)}<span aria-hidden="true">·</span><span class="mfact"
+															>{f}</span
 														>{/each}
 												</div>
 												<!-- A temporary machine's countdown and the unused warning
@@ -1689,6 +1691,10 @@
 		margin-top: 0.125rem;
 		font-size: 0.75rem;
 		color: var(--hk-text-3);
+	}
+	/* A fact is one unit: "claude +1" never breaks at its space. */
+	.mfact {
+		white-space: nowrap;
 	}
 	.mrow-meta :global(.state) {
 		font-size: 0.8125rem;

@@ -23,6 +23,8 @@ import {
 	WorkspaceThreadCache,
 	workspaceThreadCache
 } from './threadCache';
+import { buildGroupsView } from './sidebarOrg';
+import { workspaceThreadIndexDb } from './threadIndexDb';
 import type { ThreadDetail, ThreadSummary } from './types';
 
 function makeProject(overrides: Partial<Project> = {}): Project {
@@ -184,6 +186,29 @@ describe('WorkspaceThreadCache', () => {
 		expect(cache.getDetail('box-a', 'thr-1')).toBeUndefined();
 	});
 
+	it('drops every saved thread at sign-out and waits for the IndexedDB delete', async () => {
+		let idbCleared = false;
+		const idbClear = vi.spyOn(workspaceThreadIndexDb, 'clear').mockImplementation(async () => {
+			await Promise.resolve();
+			idbCleared = true;
+		});
+		try {
+			const cache = new WorkspaceThreadCache();
+			cache.replaceMachineSummaries('frozen-box', [makeSummary({ id: 'thr-f1', machine: 'frozen-box' })]);
+			cache.setDetail(makeDetail({ id: 'thr-f1', machine: 'frozen-box' }));
+			cache.flush();
+
+			await cache.clearForSignOut();
+			expect(idbCleared).toBe(true);
+
+			const next = new WorkspaceThreadCache();
+			expect(next.getMachineSummaries('frozen-box', { resting: true })).toEqual([]);
+			expect(next.getDetail('frozen-box', 'thr-f1')).toBeUndefined();
+		} finally {
+			idbClear.mockRestore();
+		}
+	});
+
 	it('compares thread details for silent revalidation equivalence', () => {
 		const a = makeDetail();
 		const b = makeDetail();
@@ -343,6 +368,152 @@ describe('WorkspaceStore paused/frozen caching, deep-link wake, and edge cases',
 		expect(store.activeThread?.title).toBe('Overnight refactor');
 		expect(store.wakingState).toBeNull();
 		expect(store.wakeError).toBeNull();
+		store.dispose();
+	});
+
+	it('lists a frozen machine`s threads, and the group that holds them, on a device that never saw them', async () => {
+		const activeP = makeProject({ id: '01900000-0000-7000-8000-000000000001', slug: 'active-box', name: 'active-box' });
+		const frozenP = makeProject({
+			id: '01900000-0000-7000-8000-000000000002',
+			slug: 'frozen-box',
+			name: 'frozen-box',
+			resting: { since: '2026-12-11T19:00:00Z', tier: 'frozen' }
+		});
+		const activeThread = makeSummary({ id: 'thr-active-1', machine: 'active-box', title: 'Live task' });
+		const frozenLive = makeSummary({ id: 'thr-frozen-1', machine: 'frozen-box', title: 'Overnight refactor' });
+		const { wakeCalls, guestThreadListCalls } = setupFleetMocks({
+			projects: [activeP, frozenP],
+			liveThreadsBySlug: { 'active-box': [activeThread], 'frozen-box': [frozenLive] },
+			detailsByKey: {
+				'active-box::thr-active-1': makeDetail({ id: 'thr-active-1', machine: 'active-box', title: 'Live task' }),
+				'frozen-box::thr-frozen-1': makeDetail({ id: 'thr-frozen-1', machine: 'frozen-box', title: 'Overnight refactor' })
+			}
+		});
+		// Another device saved both machines' lists; this one has an empty cache.
+		const listIndex = vi.spyOn(apiClient, 'listWorkspaceThreadIndex').mockResolvedValue([
+			{
+				project_id: frozenP.id,
+				slug: 'frozen-box',
+				updated_at: '2026-12-11T18:59:00Z',
+				threads: [
+					{ id: 'thr-frozen-1', title: 'Overnight refactor', agent: 'claude', pinned: false, settled: false, updated_at: '2026-12-11T18:50:00Z' },
+					{ id: 'thr-frozen-2', title: 'Second thread', agent: 'codex', pinned: true, settled: false, updated_at: '2026-12-11T18:40:00Z' }
+				]
+			},
+			{
+				project_id: activeP.id,
+				slug: 'active-box',
+				updated_at: '2026-12-11T18:59:00Z',
+				threads: [{ id: 'thr-stale', title: 'Gone since', agent: 'claude', pinned: false, settled: false, updated_at: '2026-12-11T18:00:00Z' }]
+			}
+		]);
+		vi.spyOn(apiClient, 'putWorkspaceThreads').mockImplementation(async (id, threads) => ({
+			project_id: id,
+			slug: id,
+			updated_at: '2026-12-11T21:00:00Z',
+			threads
+		}));
+
+		const store = new WorkspaceStore();
+		await store.init();
+		await vi.waitFor(() => {
+			expect(store.threads.filter((t) => t.machine === 'frozen-box').map((t) => t.id).sort()).toEqual([
+				'thr-frozen-1',
+				'thr-frozen-2'
+			]);
+		});
+		expect(listIndex).toHaveBeenCalledTimes(1);
+		// The index never wakes a machine, and a machine that answers lists itself.
+		expect(wakeCalls).toEqual([]);
+		expect(guestThreadListCalls).toEqual(['active-box']);
+		expect(store.threads.filter((t) => t.machine === 'active-box').map((t) => t.id)).toEqual(['thr-active-1']);
+		const second = store.threads.find((t) => t.id === 'thr-frozen-2');
+		expect(store.threads.find((t) => t.id === 'thr-frozen-1')?.branch).toBe('');
+		expect(second?.agent).toBe('codex');
+		expect(second?.pinned).toBe(true);
+		expect(store.isThreadCachedResting(second!)).toBe(true);
+
+		// A synced group whose members all sit on the frozen machine is not empty.
+		const view = buildGroupsView(
+			[
+				{
+					id: 'g1',
+					name: 'Refactors',
+					pinned: false,
+					collapsed: false,
+					threadKeys: ['frozen-box:thr-frozen-1', 'frozen-box:thr-frozen-2'],
+					createdAt: '2026-12-10T00:00:00Z',
+					updatedAt: '2026-12-10T00:00:00Z'
+				}
+			],
+			store.threads.filter((t) => !t.settled && t.bucket !== 'settled'),
+			'',
+			{ nowMs: Date.now(), pendingApprovals: [], visitedAt: {}, workingSince: {} }
+		);
+		expect(view.sections[0].threads.map((t) => t.id).sort()).toEqual(['thr-frozen-1', 'thr-frozen-2']);
+
+		// The seeded list survives a reload of this device while the machine still rests.
+		expect(workspaceThreadCache.getMachineSummaries('frozen-box').map((t) => t.id).sort()).toEqual([
+			'thr-frozen-1',
+			'thr-frozen-2'
+		]);
+
+		// A click wakes the machine, and its own list replaces the index.
+		await store.selectThread('frozen-box', 'thr-frozen-1');
+		expect(wakeCalls).toEqual(['frozen-box']);
+		expect(store.threads.filter((t) => t.machine === 'frozen-box').map((t) => t.id)).toEqual(['thr-frozen-1']);
+		expect(store.threads.find((t) => t.id === 'thr-frozen-1')?.branch).toBe('main');
+		store.dispose();
+	});
+
+	it('keeps this device`s newer list over an older index, and saves a live list to the account', async () => {
+		const activeP = makeProject({ id: '01900000-0000-7000-8000-000000000001', slug: 'active-box', name: 'active-box' });
+		const frozenP = makeProject({
+			id: '01900000-0000-7000-8000-000000000002',
+			slug: 'frozen-box',
+			name: 'frozen-box',
+			resting: { since: '2026-12-11T19:00:00Z', tier: 'frozen' }
+		});
+		const activeThread = makeSummary({ id: 'thr-active-1', machine: 'active-box', title: 'Live task' });
+		// This device listed frozen-box itself, later than the account's index.
+		workspaceThreadCache.replaceMachineSummaries('frozen-box', [
+			makeSummary({ id: 'thr-mine', machine: 'frozen-box', title: 'Seen here last' })
+		]);
+		setupFleetMocks({
+			projects: [activeP, frozenP],
+			liveThreadsBySlug: { 'active-box': [activeThread] },
+			detailsByKey: {
+				'active-box::thr-active-1': makeDetail({ id: 'thr-active-1', machine: 'active-box', title: 'Live task' })
+			}
+		});
+		const listIndex = vi.spyOn(apiClient, 'listWorkspaceThreadIndex').mockResolvedValue([
+			{
+				project_id: frozenP.id,
+				slug: 'frozen-box',
+				updated_at: '2026-12-01T00:00:00Z',
+				threads: [{ id: 'thr-older', title: 'From an older save', agent: 'claude', pinned: false, settled: false, updated_at: '2026-12-01T00:00:00Z' }]
+			}
+		]);
+		const putIndex = vi.spyOn(apiClient, 'putWorkspaceThreads').mockImplementation(async (id, threads) => ({
+			project_id: id,
+			slug: id,
+			updated_at: '2026-12-11T21:00:00Z',
+			threads
+		}));
+
+		const store = new WorkspaceStore();
+		await store.init();
+		await vi.waitFor(() => expect(listIndex).toHaveBeenCalledTimes(1));
+		await Promise.resolve();
+		expect(store.threads.filter((t) => t.machine === 'frozen-box').map((t) => t.id)).toEqual(['thr-mine']);
+
+		// The machine that answered is saved; the one that rests is not.
+		await store.flushWorkspaceState();
+		expect(putIndex).toHaveBeenCalledTimes(1);
+		expect(putIndex.mock.calls[0][0]).toBe('active-box');
+		expect(putIndex.mock.calls[0][1]).toEqual([
+			{ id: 'thr-active-1', title: 'Live task', agent: 'claude', pinned: false, settled: false, updated_at: '2026-12-11T21:00:00Z' }
+		]);
 		store.dispose();
 	});
 

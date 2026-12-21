@@ -414,7 +414,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		target.Checkout = name
 	}
 
-	helper := sessionOptions{Slug: project.Slug, Target: target.Args, TZ: tz, HomeDir: e.HomeDir, Forward: os.Getenv(forwardEnvOff) != "1", Bridge: opts.Bridge || len(opts.BridgeAllow) > 0, BridgeAllow: opts.BridgeAllow, Checkout: target.Checkout, OpenURLs: laptopOpensURLs(), RemoteControl: e.Cfg.remoteControlFor(project.Slug)}
+	helper := sessionOptions{Slug: project.Slug, Target: target.Args, TZ: tz, HomeDir: e.HomeDir, Forward: os.Getenv(forwardEnvOff) != "1", Bridge: opts.Bridge || len(opts.BridgeAllow) > 0, BridgeAllow: opts.BridgeAllow, Checkout: target.Checkout, OpenURLs: laptopOpensURLs()}
 	if skip, _, _ := e.Cfg.loginSkip(project.Slug); skip[mcpLogin] {
 		helper.MCPOff = true // I-556: attach honours the off switch too
 	}
@@ -627,7 +627,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 					Kept: func(label string) {
 						noted.warn(e, keptLoginLine(label))
 					},
-				}, carryOptions{TZ: tz, Git: gc, Claude: cc, MCP: b.mc, NoBuilds: noBuilds(project), RemoteControl: e.Cfg.remoteControlFor(project.Slug), Markers: markers})
+				}, carryOptions{TZ: tz, Git: gc, Claude: cc, MCP: b.mc, NoBuilds: noBuilds(project), Markers: markers})
 			},
 		})
 		if err != nil {
@@ -2976,7 +2976,7 @@ func (e *Env) carryWithoutSync(ctx context.Context, t sshTarget, project *Projec
 		delete(markers, credsMarker)
 	}
 	noted := newCarryNoter(e.Dir, project.ID) // DECISIONS I-618
-	co := carryOptions{TZ: tz, RemoteControl: e.Cfg.remoteControlFor(project.Slug), Markers: markers, NoBuilds: noBuilds(project)}
+	co := carryOptions{TZ: tz, Markers: markers, NoBuilds: noBuilds(project)}
 	if repoDir != "" {
 		gc, err := buildGitCarry(repoDir, e.HomeDir)
 		if err != nil {

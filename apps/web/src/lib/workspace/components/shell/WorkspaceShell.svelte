@@ -28,6 +28,7 @@
 	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
+	import AgentLoginDialog from '../logins/AgentLoginDialog.svelte';
 
 	let { children }: { children?: Snippet } = $props();
 
@@ -373,6 +374,7 @@
 
 	<CommandPalette />
 	<NewMachineModal />
+	<AgentLoginDialog />
 	<DesktopUpdatesDialog />
 	<DiagramLightbox />
 	<MarkdownImageLightbox />
@@ -382,6 +384,7 @@
 		primaryLabel="Done"
 		secondaryLabel={guideGithubTrialHref ? 'Connect GitHub for a free trial' : undefined}
 		secondaryHref={guideGithubTrialHref}
+		onquickstart={() => (workspaceStore.newMachineModalOpen = true)}
 		onclose={closeWorkspaceGuide}
 	/>
 

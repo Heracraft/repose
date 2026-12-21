@@ -262,8 +262,10 @@ func TestConfigSizeErrorListsEverySize(t *testing.T) {
 // (review item 10).
 func TestConfigUnknownKeysWarnOnce(t *testing.T) {
 	dir := t.TempDir()
-	body := "defualt_size = \"small\"\ndefault_agent = \"cursor\"\ndefault_size = \"tiny\"\ngateway = \"old\"\n" +
-		"[sync]\nexclude = [\"dist\"]\nexcludes = [\"x\"]\n[bogus]\na = 1\nb = 2\n[projects.app.logins]\nskip = [\"gh\"]\n"
+	// gateway and remote_control are retired keys (I-242, I-2614): no word,
+	// at the top level or under a project.
+	body := "defualt_size = \"small\"\ndefault_agent = \"cursor\"\ndefault_size = \"tiny\"\ngateway = \"old\"\nremote_control = true\n" +
+		"[sync]\nexclude = [\"dist\"]\nexcludes = [\"x\"]\n[bogus]\na = 1\nb = 2\n[projects.app]\nremote_control = false\n[projects.app.logins]\nskip = [\"gh\"]\n"
 	if err := os.WriteFile(configPath(dir), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

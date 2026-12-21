@@ -667,7 +667,7 @@ func (m *Manager) stageWorkspaceBinary(ctx context.Context, g *state.Guest, sess
 		m.scheduleWorkspaceErrorRetry(g.GuestID)
 		return false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	st, err := f.Stat()
 	if err != nil || st.Size() <= 0 {

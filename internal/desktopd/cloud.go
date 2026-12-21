@@ -45,6 +45,7 @@ const (
 	cloudSSEHeaderTimeout        = 15 * time.Second
 	cloudWorkspaceStateTimeout   = 10 * time.Second
 	workspaceStateMaxBodyBytes   = 128 << 10
+	workspaceThreadsMaxBodyBytes = 64 << 10
 	guestWorkspaceSocketPath     = "/run/repose/workspace/workspace.sock"
 	wsHealthProbeTimeout         = 2 * time.Second
 	wsMasterCheckCacheTTL        = 5 * time.Second
@@ -236,6 +237,9 @@ type cloudBackend struct {
 	wsSockDir string
 	wsSockSeq atomic.Uint64
 
+	// Machines made through the control relay (control.go).
+	controlMade controlLedger
+
 	// Shared keep-alive transports with bounded timeouts for cloud proxy fallback & SSE.
 	wsReadTransport  *http.Transport
 	wsWriteTransport *http.Transport
@@ -335,6 +339,11 @@ func newCloudBackend(version, apiURL string, hub *EventHub) (*cloudBackend, erro
 	go func() {
 		defer cb.bgWG.Done()
 		cb.runWorkspaceTunnelReaper()
+	}()
+	cb.bgWG.Add(1)
+	go func() {
+		defer cb.bgWG.Done()
+		cb.runAgentPingWatcher()
 	}()
 	if source != "none" {
 		cb.warmStartupAsync()
@@ -2857,12 +2866,40 @@ func (c *cloudBackend) PutWorkspaceState(w http.ResponseWriter, r *http.Request)
 }
 
 func (c *cloudBackend) proxyWorkspaceState(w http.ResponseWriter, r *http.Request, method string, body []byte) {
+	c.proxyWorkspaceSync(w, r, method, "/me/workspace-state", body)
+}
+
+// ListWorkspaceThreads and PutWorkspaceThreads proxy the Workspace thread
+// index (DECISIONS I-2609) to the control-plane API with the login the
+// workspace state uses: both routes refuse an API token.
+func (c *cloudBackend) ListWorkspaceThreads(w http.ResponseWriter, r *http.Request) {
+	c.proxyWorkspaceSync(w, r, http.MethodGet, "/me/workspace-threads", nil)
+}
+
+func (c *cloudBackend) PutWorkspaceThreads(w http.ResponseWriter, r *http.Request, id string) {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, workspaceThreadsMaxBodyBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusBadRequest, "invalid", "thread index exceeds 64 KB", nil)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid", "could not read thread index body", nil)
+		return
+	}
+	c.proxyWorkspaceSync(w, r, http.MethodPut, "/projects/"+url.PathEscape(id)+"/workspace-threads", rawBody)
+}
+
+// proxyWorkspaceSync forwards one login-only Workspace sync request (the
+// account's UI state or a project's thread index) to apiPath on the
+// control-plane API.
+func (c *cloudBackend) proxyWorkspaceSync(w http.ResponseWriter, r *http.Request, method, apiPath string, body []byte) {
 	env, src := c.getEnv()
 	if src == "none" || env == nil || env.Client == nil {
 		writeError(w, http.StatusUnauthorized, "unauthenticated", "Not logged in.", nil)
 		return
 	}
-	targetURL := strings.TrimSuffix(env.Cfg.APIURL, "/") + "/me/workspace-state"
+	targetURL := strings.TrimSuffix(env.Cfg.APIURL, "/") + apiPath
 	if _, err := url.Parse(targetURL); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "Invalid API URL.", nil)
 		return

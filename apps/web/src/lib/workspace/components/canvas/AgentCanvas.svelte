@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
@@ -9,7 +9,6 @@
 	import CommandList from '$lib/hk/CommandList.svelte';
 	import { INSTALL_COMMAND } from '$lib/links';
 	import * as api from '$lib/workspace/api';
-	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
 	import {
 		countActiveThreadsForMachine,
 		restartMachineDescription
@@ -20,6 +19,13 @@
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
+	import {
+		applyCssHighlights,
+		clearCssHighlights,
+		collectDomSearchRanges,
+		scrollRangeIntoView,
+		type DomSearchRange
+	} from '$lib/workspace/domHighlight';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
 	import {
@@ -36,12 +42,20 @@
 	} from '$lib/workspace/relayUi';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import { splitAssistantMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
+	import {
+		searchTurns,
+		type InThreadMatch,
+		type MatchSource,
+		type SearchTurnsResult
+	} from '$lib/workspace/threadSearch';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
+		AgentKind,
 		AttachmentRef,
 		Machine,
 		QueuedMessage,
 		ThreadCheckpointsResponse,
+		ThreadSearchScope,
 		ToolStep,
 		Turn
 	} from '$lib/workspace/types';
@@ -54,7 +68,21 @@
 	import PeerSendCard from './PeerSendCard.svelte';
 	import PeerWaitCard from './PeerWaitCard.svelte';
 	import RewindDialog from './RewindDialog.svelte';
+	import SearchOverviewRuler from './SearchOverviewRuler.svelte';
+	import ThreadSearchBar from './ThreadSearchBar.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
+	import StartLoginStep from '../logins/StartLoginStep.svelte';
+	import TurnLoginCard from '../logins/TurnLoginCard.svelte';
+	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
+	import {
+		agentCliName,
+		canLogIn,
+		isLiveAttempt,
+		loginChoices,
+		needsLoginStep,
+		turnLoginAgent,
+		withoutLoginError
+	} from '$lib/workspace/agentLogins';
 	import WorkLogFold from './WorkLogFold.svelte';
 
 	let { onOpenSetupGuide }: { onOpenSetupGuide?: () => void } = $props();
@@ -89,7 +117,6 @@
 	let waking = $state(false);
 	let pendingRestartMachine = $state<Machine | null>(null);
 	let forkingTurnId = $state<string | null>(null);
-	let dockedBusy = $state<'grant' | 'deny' | null>(null);
 	let visibleInlineApprovals = $state<Record<string, boolean>>({});
 	let approvingPlan = $state(false);
 
@@ -155,10 +182,56 @@
 	let lightboxReturnFocus: HTMLElement | null = null;
 	let failedAttIds = $state<Record<string, boolean>>({});
 
-	// In-thread find state
+	// In-thread find state. A hit is one occurrence: a painted DOM range, or a
+	// match still folded inside collapsed work (range-less until it is opened).
+	interface FindHit {
+		turnId: string;
+		source: MatchSource;
+		stepId?: string;
+		parentStepId?: string;
+		occ: number;
+		dom: DomSearchRange | null;
+		node: Node;
+		ratio: number;
+	}
+	interface FindPending {
+		turnId: string;
+		stepId?: string;
+		occ: number;
+		deadline: number;
+		requested: boolean;
+	}
+	const EMPTY_FIND: SearchTurnsResult = {
+		matches: [],
+		matchedTurnIds: new Set<string>(),
+		toolMatchCount: 0,
+		capped: false,
+		error: null
+	};
+
 	let findQuery = $state('');
-	let findCursor = $state(0);
-	let findInputEl = $state<HTMLInputElement | null>(null);
+	let findCase = $state(false);
+	let findWord = $state(false);
+	let findRegex = $state(false);
+	let findScope = $state<ThreadSearchScope>('all');
+	let findOnlyMatches = $state(false);
+	let findHits = $state.raw<FindHit[]>([]);
+	let findActive = $state(0);
+	let findCapped = $state(false);
+	let findEpoch = $state(0);
+	let foldFocus = $state<{
+		turnId: string;
+		stepId: string;
+		parentStepId?: string;
+		nonce: number;
+	} | null>(null);
+	let findPending: FindPending | null = null;
+	let findRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+	let findFoldNonce = 0;
+	let lastFindOnly = false;
+	let findRunSeq = 0;
+	let findResetQueued = false;
+	let lastFindStepNonce = workspaceStore.findStepRequest.nonce;
 
 	let thread = $derived(
 		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
@@ -195,6 +268,43 @@
 			machineCount: workspaceStore.machines.length
 		})
 	);
+	// Agent logins: the start screen's step, and the card on a turn that failed
+	// logged out. Both need a machine whose daemon serves them and is awake.
+	let loginsOn = $derived(agentLogins.supported(machine?.slug));
+	let startLoginChoices = $derived.by(() => {
+		if (!machine || machine.state !== 'running' || machine.resting) return [];
+		const list = agentLogins.list(machine.slug);
+		// A machine that has answered a turn has an agent that works, whatever
+		// the login states say: someone on a secret-only agent reads "unknown".
+		const answered = workspaceStore.threads.some(
+			(t) =>
+				t.machine === machine.slug &&
+				(t.output_tokens > 0 || (t.turn_count > 0 && t.status === 'idle'))
+		);
+		return needsLoginStep(list, answered) ? loginChoices(list) : [];
+	});
+	let rerunningTurnId = $state<string | null>(null);
+
+	function agentLabel(kind: AgentKind): string {
+		return agentCliName(
+			kind,
+			agentLogins.find(machine?.slug, kind)?.label ??
+				workspaceStore.agents.find((a) => a.kind === kind)?.label
+		);
+	}
+
+	async function runTurnAgain(turn: Turn, turnIdx: number): Promise<void> {
+		if (rerunningTurnId) return;
+		rerunningTurnId = turn.id;
+		try {
+			await workspaceStore.rerunTurn(turnIdx, turn.prompt, turn.attachments);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'The turn did not start.');
+		} finally {
+			rerunningTurnId = null;
+		}
+	}
+
 	let cloudTrial = $derived(billingStore.info?.cloud_trial ?? billingStore.me?.billing?.cloud_trial);
 	let workspaceTrialOffer = $derived(
 		composerLocked && workspaceMode.isHosted ? trialOffer(cloudTrial) : 'none'
@@ -240,55 +350,398 @@
 		}
 	});
 
-	let findMatches = $derived.by<string[]>(() => {
-		const q = findQuery.trim().toLowerCase();
-		if (!workspaceStore.findInThreadOpen || !q) return [];
-		const matched: string[] = [];
-		for (const t of turns) {
-			const hay = `${t.prompt ?? ''}\n${t.assistant_md ?? ''}\n${t.system_note ?? ''}`.toLowerCase();
-			if (hay.includes(q)) {
-				matched.push(t.id);
+	let findLive = $derived(
+		workspaceStore.findInThreadOpen && workspaceStore.findMode === 'thread' && !isStartCanvas
+	);
+	let findModel = $derived(
+		findLive
+			? searchTurns(turns, findQuery, {
+					caseSensitive: findCase,
+					wholeWord: findWord,
+					regex: findRegex,
+					scope: findScope
+				})
+			: EMPTY_FIND
+	);
+	let findFiltering = $derived(findLive && findOnlyMatches && findModel.matches.length > 0);
+	let findTicks = $derived(findHits.map((h, index) => ({ ratio: h.ratio, index })));
+	let findActiveMatchId = $derived.by(() => {
+		const hit = findHits[findActive];
+		if (!hit) return null;
+		let last: InThreadMatch | null = null;
+		for (const m of findModel.matches) {
+			if (m.turnId !== hit.turnId || m.source !== hit.source || (m.stepId ?? '') !== (hit.stepId ?? '')) {
+				continue;
+			}
+			if (m.occurrenceInUnit === hit.occ) return m.id;
+			last = m;
+		}
+		return last?.id ?? null;
+	});
+
+	function findTurnEl(turnId: string): HTMLElement | null {
+		return scrollEl?.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(turnId)}"]`) ?? null;
+	}
+
+	/** Where a still-folded tool match sits: its step row, else the fold that holds it. */
+	function findHiddenAnchor(match: InThreadMatch): HTMLElement | null {
+		const turnEl = findTurnEl(match.turnId);
+		if (!turnEl) return null;
+		for (const id of [match.stepId, match.parentStepId]) {
+			if (!id) continue;
+			const stepEl = turnEl.querySelector<HTMLElement>(`[data-step-id="${CSS.escape(id)}"]`);
+			if (stepEl) return stepEl;
+		}
+		const turn = turns.find((t) => t.id === match.turnId);
+		const topId = match.parentStepId ?? match.stepId;
+		if (turn && topId) {
+			const folds = turnEl.querySelectorAll<HTMLElement>(':scope > .worklog');
+			let foldIdx = 0;
+			for (const seg of buildTurnSegments(turn)) {
+				if (seg.kind !== 'steps') continue;
+				if (seg.steps.some((st) => st.id === topId)) return folds[foldIdx] ?? turnEl;
+				foldIdx += 1;
 			}
 		}
-		return matched;
-	});
+		return turnEl;
+	}
 
-	let activeFindTurnId = $derived(
-		findMatches.length > 0 ? findMatches[findCursor % findMatches.length] : null
-	);
+	function findRatioOf(el: HTMLElement): number {
+		if (!scrollEl) return 0;
+		const rect = el.getBoundingClientRect();
+		const y = rect.top - scrollEl.getBoundingClientRect().top + scrollEl.scrollTop + rect.height / 2;
+		return Math.max(0, Math.min(1, y / Math.max(1, scrollEl.scrollHeight)));
+	}
 
-	$effect(() => {
-		if (workspaceStore.findInThreadOpen && workspaceStore.findFocusNonce > 0) {
-			requestAnimationFrame(() => {
-				findInputEl?.focus();
-				findInputEl?.select();
+	function compareFindHits(a: FindHit, b: FindHit): number {
+		if (a.dom && b.dom) {
+			return a.dom.range.compareBoundaryPoints(Range.START_TO_START, b.dom.range);
+		}
+		if (a.node === b.node) return a.occ - b.occ;
+		const rel = a.node.compareDocumentPosition(b.node);
+		// A folded match is anchored on its container and reads after what is visible inside it.
+		if (rel & Node.DOCUMENT_POSITION_CONTAINED_BY) return 1;
+		if (rel & Node.DOCUMENT_POSITION_CONTAINS) return -1;
+		return rel & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+	}
+
+	function paintFind(): void {
+		const painted: DomSearchRange[] = [];
+		let activePainted = -1;
+		findHits.forEach((hit, i) => {
+			if (!hit.dom) return;
+			if (i === findActive) activePainted = painted.length;
+			painted.push(hit.dom);
+		});
+		applyCssHighlights(painted, activePainted);
+	}
+
+	function resetFindView(): void {
+		if (findRefreshTimer) clearTimeout(findRefreshTimer);
+		findRefreshTimer = null;
+		findPending = null;
+		if (findHits.length > 0) findHits = [];
+		findActive = 0;
+		findCapped = false;
+		clearCssHighlights();
+	}
+
+	/**
+	 * Rebuilds the hit list from the rendered DOM plus matches still folded in
+	 * collapsed work. `reset` picks the first hit from the viewport down;
+	 * otherwise the current hit stays selected.
+	 */
+	function refreshFind(reset: boolean): void {
+		if (!findLive || !scrollEl) return;
+		const model = findModel;
+		if (!findQuery.trim() || model.error) {
+			resetFindView();
+			return;
+		}
+		const opts = {
+			caseSensitive: findCase,
+			wholeWord: findWord,
+			regex: findRegex,
+			scope: findScope
+		};
+		const dom = collectDomSearchRanges(scrollEl, findQuery, opts);
+		const hits: FindHit[] = [];
+		const shown: Record<string, number> = {};
+		for (const r of dom.ranges) {
+			if (r.source === 'tool') {
+				const unit = `${r.turnId}:${r.stepId ?? ''}`;
+				shown[unit] = (shown[unit] ?? 0) + 1;
+			}
+			hits.push({
+				turnId: r.turnId,
+				source: r.source,
+				stepId: r.stepId,
+				occ: r.occurrenceInUnit,
+				dom: r,
+				node: r.range.startContainer,
+				ratio: r.ratio
 			});
 		}
-		if (!workspaceStore.findInThreadOpen) {
-			findQuery = '';
-			findCursor = 0;
+		const seen: Record<string, number> = {};
+		let folded = 0;
+		for (const m of model.matches) {
+			if (m.source !== 'tool') continue;
+			const unit = `${m.turnId}:${m.stepId ?? ''}`;
+			const n = seen[unit] ?? 0;
+			seen[unit] = n + 1;
+			if (n < (shown[unit] ?? 0)) continue;
+			const anchor = findHiddenAnchor(m);
+			if (!anchor) continue;
+			folded += 1;
+			hits.push({
+				turnId: m.turnId,
+				source: 'tool',
+				stepId: m.stepId,
+				parentStepId: m.parentStepId,
+				occ: n,
+				dom: null,
+				node: anchor,
+				ratio: findRatioOf(anchor)
+			});
 		}
-	});
+		if (folded > 0) hits.sort(compareFindHits);
 
-	$effect(() => {
-		void findQuery;
-		findCursor = 0;
-	});
-
-	$effect(() => {
-		const targetId = activeFindTurnId;
-		if (!targetId || !scrollEl) return;
-		const el = scrollEl.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(targetId)}"]`);
-		if (el) {
-			pinnedToBottom = false;
-			el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+		let next = -1;
+		let landed = false;
+		const pending = findPending;
+		if (pending) {
+			const inUnit = hits.filter(
+				(h) => h.turnId === pending.turnId && (!pending.stepId || h.stepId === pending.stepId)
+			);
+			const visible = inUnit.filter((h) => h.dom);
+			const foldedHit = pending.stepId ? inUnit.find((h) => !h.dom) : undefined;
+			if (visible.length > 0 && (!foldedHit || pending.requested)) {
+				next = hits.indexOf(visible[Math.min(pending.occ, visible.length - 1)]);
+				landed = true;
+				findPending = null;
+			} else if (foldedHit) {
+				next = hits.indexOf(foldedHit);
+			}
+			if (findPending && Date.now() > findPending.deadline) findPending = null;
 		}
-	});
+		if (next < 0 && !reset) {
+			const prev = findHits[findActive];
+			if (prev) {
+				next = hits.findIndex(
+					(h) =>
+						h.turnId === prev.turnId &&
+						h.source === prev.source &&
+						h.stepId === prev.stepId &&
+						h.occ === prev.occ &&
+						Boolean(h.dom) === Boolean(prev.dom)
+				);
+			}
+			if (next < 0) next = Math.min(findActive, hits.length - 1);
+		}
+		if (next < 0 && hits.length > 0) {
+			const top = scrollEl.scrollTop / Math.max(1, scrollEl.scrollHeight);
+			next = Math.max(
+				0,
+				hits.findIndex((h) => h.ratio >= top)
+			);
+		}
+
+		findHits = hits;
+		findActive = Math.max(0, next);
+		findCapped = dom.capped || model.capped;
+		paintFind();
+		if (hits.length === 0) return;
+		if (landed) revealFindHit(pending?.requested ? 'smooth' : 'auto');
+		else if (reset || (findPending && !findPending.requested)) revealFindHit('smooth');
+	}
+
+	function scheduleFindRefresh(): void {
+		// Throttled, not debounced: a streaming reply mutates the DOM without pause.
+		if (findRefreshTimer) return;
+		findRefreshTimer = setTimeout(() => {
+			findRefreshTimer = null;
+			refreshFind(false);
+		}, 80);
+	}
+
+	/** Brings the exact word into view, inside nested scrollers too. */
+	function scrollFindRange(range: Range, behavior: ScrollBehavior): void {
+		if (!scrollEl) return;
+		let el: HTMLElement | null =
+			range.startContainer instanceof HTMLElement
+				? range.startContainer
+				: range.startContainer.parentElement;
+		while (el && el !== scrollEl) {
+			if (el.scrollHeight > el.clientHeight + 1) {
+				const overflow = getComputedStyle(el).overflowY;
+				if (overflow === 'auto' || overflow === 'scroll') {
+					const delta = range.getBoundingClientRect().top - el.getBoundingClientRect().top;
+					el.scrollTop += delta - el.clientHeight / 2;
+				}
+			}
+			el = el.parentElement;
+		}
+		scrollRangeIntoView(scrollEl, range, behavior);
+	}
+
+	function revealFindHit(behavior: ScrollBehavior): void {
+		const hit = findHits[findActive];
+		if (!hit || !scrollEl) return;
+		pinnedToBottom = false;
+		if (hit.dom) {
+			const range = hit.dom.range;
+			if (hit.source === 'prompt' && !expandedPrompts[hit.turnId]) {
+				const turn = turns.find((t) => t.id === hit.turnId);
+				if (turn && isLongPrompt(turn.prompt)) {
+					expandedPrompts = { ...expandedPrompts, [hit.turnId]: true };
+					void tick().then(() =>
+						requestAnimationFrame(() => scrollFindRange(range, behavior))
+					);
+					return;
+				}
+			}
+			scrollFindRange(range, behavior);
+			return;
+		}
+		// Folded inside collapsed work: open it, then land on the word once it renders.
+		findPending = {
+			turnId: hit.turnId,
+			stepId: hit.stepId,
+			occ: hit.occ,
+			deadline: Date.now() + 1500,
+			requested: true
+		};
+		if (hit.stepId) {
+			findFoldNonce += 1;
+			foldFocus = {
+				turnId: hit.turnId,
+				stepId: hit.stepId,
+				parentStepId: hit.parentStepId,
+				nonce: findFoldNonce
+			};
+		}
+		if (hit.node instanceof HTMLElement) {
+			hit.node.scrollIntoView({ block: 'center', behavior });
+		}
+	}
 
 	function stepFind(delta: 1 | -1): void {
-		if (findMatches.length === 0) return;
-		findCursor = (findCursor + delta + findMatches.length) % findMatches.length;
+		if (findHits.length === 0) return;
+		findPending = null;
+		findActive = (findActive + delta + findHits.length) % findHits.length;
+		paintFind();
+		revealFindHit('smooth');
 	}
+
+	function selectFindIndex(index: number): void {
+		if (index < 0 || index >= findHits.length) return;
+		findPending = null;
+		findActive = index;
+		paintFind();
+		revealFindHit('smooth');
+	}
+
+	function selectFindMatch(match: InThreadMatch): void {
+		const inUnit = (h: FindHit) =>
+			h.turnId === match.turnId &&
+			h.source === match.source &&
+			(h.stepId ?? '') === (match.stepId ?? '');
+		let index = findHits.findIndex((h) => inUnit(h) && h.occ === match.occurrenceInUnit);
+		if (index < 0) index = findHits.findIndex(inUnit);
+		if (index < 0) index = findHits.findIndex((h) => h.turnId === match.turnId);
+		selectFindIndex(index);
+	}
+
+	// Search again when the query, an option or the thread changes.
+	$effect(() => {
+		void findQuery;
+		void findCase;
+		void findWord;
+		void findRegex;
+		void findScope;
+		void findEpoch;
+		void thread?.id;
+		const only = findOnlyMatches;
+		const live = findLive;
+		untrack(() => {
+			if (!live) {
+				resetFindView();
+				return;
+			}
+			const reset = only === lastFindOnly;
+			lastFindOnly = only;
+			// Several triggers in one frame (a jump sets the mode, query and target) run one search.
+			findResetQueued ||= reset;
+			const seq = ++findRunSeq;
+			void tick().then(() =>
+				requestAnimationFrame(() => {
+					if (seq !== findRunSeq) return;
+					const wasReset = findResetQueued;
+					findResetQueued = false;
+					refreshFind(wasReset);
+					if (!wasReset) revealFindHit('auto');
+				})
+			);
+		});
+	});
+
+	// Streaming text, opened folds and late-rendered code all change what is on screen.
+	$effect(() => {
+		const el = scrollEl;
+		if (!findLive || !el || typeof MutationObserver === 'undefined') return;
+		const observer = new MutationObserver(scheduleFindRefresh);
+		observer.observe(el, { childList: true, subtree: true, characterData: true });
+		return () => observer.disconnect();
+	});
+
+	$effect(() => {
+		const req = workspaceStore.findStepRequest;
+		if (req.nonce === lastFindStepNonce) return;
+		lastFindStepNonce = req.nonce;
+		untrack(() => stepFind(req.direction));
+	});
+
+	// A hit opened from All threads, the palette or the sidebar: wait for the
+	// thread to load, then land on the word.
+	$effect(() => {
+		const target = workspaceStore.findJumpTarget;
+		if (!target) return;
+		if (workspaceStore.findMode === 'all') {
+			untrack(() => {
+				findQuery = target.query;
+				workspaceStore.clearFindJumpTarget();
+			});
+			return;
+		}
+		if (isStartCanvas || turns.length === 0) return;
+		const loaded = target.turnId ? turns.some((t) => t.id === target.turnId) : true;
+		if (!loaded && workspaceStore.loadingThread) return;
+		untrack(() => {
+			findQuery = target.query;
+			findCase = Boolean(target.caseSensitive);
+			findWord = Boolean(target.wholeWord);
+			findRegex = Boolean(target.regex);
+			findScope = target.scope ?? 'all';
+			findPending = target.turnId
+				? {
+						turnId: target.turnId,
+						stepId: target.stepId,
+						occ: 0,
+						deadline: Date.now() + 2500,
+						requested: false
+					}
+				: null;
+			findEpoch += 1;
+			workspaceStore.clearFindJumpTarget();
+		});
+	});
+
+	$effect(() => {
+		return () => {
+			if (findRefreshTimer) clearTimeout(findRefreshTimer);
+			clearCssHighlights();
+		};
+	});
 
 	let pendingApprovals = $derived(
 		workspaceStore.draftNewThread ? [] : workspaceStore.activePendingApprovals
@@ -670,13 +1123,6 @@
 		return out;
 	}
 
-	function formatApprovalDuration(sec?: number): string {
-		if (!sec || sec <= 0) return '4h';
-		const h = Math.round(sec / 3600);
-		if (h >= 1) return `${h}h`;
-		return `${Math.max(1, Math.round(sec / 60))}m`;
-	}
-
 	function isLongPrompt(text: string): boolean {
 		if (!text) return false;
 		if (text.length > 420) return true;
@@ -825,27 +1271,6 @@
 		});
 	}
 
-	async function decideDocked(decision: 'grant' | 'deny'): Promise<void> {
-		if (!firstPending || dockedBusy) return;
-		dockedBusy = decision;
-		try {
-			const resolvedDecision =
-				decision === 'grant' && firstPending.kind === 'tool_exec' ? 'allow_once' : decision;
-			await workspaceStore.decideApproval(
-				firstPending.machine,
-				firstPending.id,
-				resolvedDecision,
-				firstPending.kind === 'connector_grant' ? (firstPending.duration_s ?? 14400) : undefined,
-				firstPending.scope
-			);
-			toast.success(decision === 'grant' ? 'Allowed' : 'Denied');
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Approval request failed');
-		} finally {
-			dockedBusy = null;
-		}
-	}
-
 	async function sendQueuedNow(q: QueuedMessage): Promise<void> {
 		try {
 			await workspaceStore.deleteQueuedMessage(q.id);
@@ -973,6 +1398,32 @@
 	}
 
 	let lastTurn = $derived(turns.length > 0 ? turns[turns.length - 1] : undefined);
+
+	// A CLI that is logged out prints its own "not logged in" line a moment
+	// before the turn ends with error_code, and the login card then replaces
+	// it: a flash of raw error. While the turn's agent is not known to be
+	// logged in, a turn's first text waits this long before it is drawn. An
+	// agent that reads logged in pays nothing.
+	const FIRST_TEXT_HOLD_MS = 450;
+	let firstText = $state<{ id: string; at: number } | null>(null);
+	let firstTextTick = $state(0);
+	let lastTurnHasText = $derived(Boolean(lastTurn?.assistant_md));
+
+	$effect(() => {
+		const id = lastTurn?.id;
+		if (!id || !lastTurnHasText) return;
+		firstText = { id, at: Date.now() };
+		const timer = setTimeout(() => (firstTextTick += 1), FIRST_TEXT_HOLD_MS + 20);
+		return () => clearTimeout(timer);
+	});
+
+	function holdsFirstText(turn: Turn, active: boolean): boolean {
+		if (!active || !loginsOn || turn.error_code || turn.steps.length > 0) return false;
+		const entry = agentLogins.find(thread?.machine, turn.agent ?? thread?.agent);
+		if (!entry || !canLogIn(entry) || entry.login === 'logged_in') return false;
+		void firstTextTick;
+		return firstText?.id !== turn.id || Date.now() - firstText.at < FIRST_TEXT_HOLD_MS;
+	}
 	let showPlanHandoff = $derived(
 		Boolean(
 			thread &&
@@ -1073,6 +1524,26 @@
 </script>
 
 <svelte:window onclick={handleWindowClick} />
+
+{#snippet findBar()}
+	<ThreadSearchBar
+		bind:query={findQuery}
+		bind:caseSensitive={findCase}
+		bind:wholeWord={findWord}
+		bind:regex={findRegex}
+		bind:scope={findScope}
+		bind:onlyMatches={findOnlyMatches}
+		hasThread={!isStartCanvas}
+		count={findHits.length}
+		activeIndex={findActive}
+		capped={findCapped}
+		error={findModel.error}
+		matches={findModel.matches}
+		activeMatchId={findActiveMatchId}
+		onstep={stepFind}
+		onselect={selectFindMatch}
+	/>
+{/snippet}
 
 <div class="canvas">
 	{#if unavailable && machine}
@@ -1231,6 +1702,9 @@
 		</div>
 	{:else if isStartCanvas}
 		<!-- Centered Serene Start Canvas (Empty / Draft New Task) -->
+		{#if workspaceStore.findInThreadOpen && workspaceStore.findMode === 'all'}
+			{@render findBar()}
+		{/if}
 		<div class="start-scroll ws-scroll">
 			<div class="start-center">
 				{#if workspaceStore.error && !thread}
@@ -1420,6 +1894,14 @@
 						{/if}
 					</div>
 				{:else}
+					{#if startLoginChoices.length > 0 && machine}
+						<div class="start-login">
+							<StartLoginStep
+								choices={startLoginChoices}
+								onLogin={(agent) => agentLogins.open(machine.slug, agent)}
+							/>
+						</div>
+					{/if}
 					<div class="start-composer">
 						<AsideCard />
 						<ComposerBar hero={true} onPreviewImage={openLightbox} />
@@ -1443,66 +1925,6 @@
 			</div>
 		</div>
 	{:else}
-		{#if workspaceStore.findInThreadOpen}
-			<div class="find-bar" role="search" aria-label="Find in thread">
-				<span class="find-icon" aria-hidden="true">
-					<Icons name="search" size={13} />
-				</span>
-				<input
-					bind:this={findInputEl}
-					type="text"
-					class="find-input"
-					bind:value={findQuery}
-					placeholder="Find in thread…"
-					aria-label="Find in thread"
-					onkeydown={(e) => {
-						if (e.key === 'Enter') {
-							e.preventDefault();
-							stepFind(e.shiftKey ? -1 : 1);
-						} else if (e.key === 'Escape') {
-							e.preventDefault();
-							workspaceStore.findInThreadOpen = false;
-						}
-					}}
-				/>
-				{#if findQuery.trim()}
-					<span class="find-count ws-tabular">
-						{findMatches.length > 0
-							? `${(findCursor % findMatches.length) + 1} of ${findMatches.length}`
-							: 'No matches'}
-					</span>
-				{/if}
-				<button
-					type="button"
-					class="find-btn ws-interactive"
-					aria-label="Previous match"
-					disabled={findMatches.length === 0}
-					onclick={() => stepFind(-1)}
-				>
-					<Icons name="arrow-up" size={13} />
-				</button>
-				<button
-					type="button"
-					class="find-btn ws-interactive"
-					aria-label="Next match"
-					disabled={findMatches.length === 0}
-					onclick={() => stepFind(1)}
-				>
-					<Icons name="arrow-down" size={13} />
-				</button>
-				<button
-					type="button"
-					class="find-btn ws-interactive"
-					aria-label="Close find"
-					onclick={() => {
-						workspaceStore.findInThreadOpen = false;
-					}}
-				>
-					<Icons name="x" size={13} />
-				</button>
-			</div>
-		{/if}
-
 		{#if thread?.trigger_origin && showStickyTrigger}
 			<div class="sticky-trigger-bar">
 				<span class="sticky-trigger-info">
@@ -1520,6 +1942,16 @@
 		{/if}
 
 		<div class="timeline-stage" style:--ws-chat-font-size={`${workspaceStore.chatFontSize}px`}>
+			{#if workspaceStore.findInThreadOpen}
+				{@render findBar()}
+				{#if findLive && findTicks.length > 0}
+					<SearchOverviewRuler
+						ticks={findTicks}
+						activeIndex={findActive}
+						onselect={selectFindIndex}
+					/>
+				{/if}
+			{/if}
 			{#if isScrolledFromTop}
 				<div class="timeline-top-fade" aria-hidden="true"></div>
 			{/if}
@@ -1537,6 +1969,7 @@
 			>
 			<div
 				class="timeline-inner"
+				class:has-find={workspaceStore.findInThreadOpen}
 				class:has-rest-banner={Boolean(wakingState || wakeError || (machine && (isFrozen || isPaused || isStopped)))}
 			>
 				{#if thread?.trigger_origin}
@@ -1554,7 +1987,9 @@
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
 					)}
 					{@const turnSegments = buildTurnSegments(turn)}
-					{@const showReply = hasRealAssistantReply(turn)}
+					{@const loginAgent = loginsOn ? turnLoginAgent(turn, thread?.agent) : undefined}
+					{@const holdText = holdsFirstText(turn, isTurnActive)}
+					{@const showReply = hasRealAssistantReply(turn) && !loginAgent}
 					{@const turnPausedForApproval = Boolean(
 						turn.approval?.status === 'pending' ||
 							(turnIdx === turns.length - 1 &&
@@ -1569,13 +2004,10 @@
 							thread?.model ||
 							(turn.duration_ms && turn.duration_ms > 0)
 					)}
-					{@const isFindMatch = findMatches.includes(turn.id)}
-					{@const isFindActive = activeFindTurnId === turn.id}
 					{@const peerTurn = parseTurnPeerMessage(turn)}
 					<article
 						class="turn"
-						class:is-find-match={isFindMatch}
-						class:is-find-active={isFindActive}
+						class:is-find-hidden={findFiltering && !findModel.matchedTurnIds.has(turn.id)}
 						data-turn-id={turn.id}
 					>
 						{#if turn.system_note}
@@ -1842,6 +2274,7 @@
 											seg.steps.some((s) => s.status === 'running'))}
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
+									focusStepRequest={foldFocus?.turnId === turn.id ? foldFocus : null}
 								/>
 							{:else if seg.kind === 'peer_send'}
 								<PeerSendCard step={seg.step} machine={thread?.machine} />
@@ -1849,28 +2282,54 @@
 								<PeerWaitCard step={seg.step} machine={thread?.machine} />
 							{:else}
 								{@const isStreamingSeg = isTurnActive && segIdx === turnSegments.length - 1}
-								{@const mdBlocks = splitAssistantMarkdownBlocks(seg.text)}
-								<div class="ws-md">
-									{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
-										<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
-										<div class="ws-md-block">
-											{@html renderAssistantMarkdown(
-												block,
-												!isStreamingSeg || blockIdx < mdBlocks.length - 1
-											)}
-										</div>
-									{/each}
-								</div>
+								{@const segText = holdText
+									? ''
+									: loginAgent
+										? withoutLoginError(seg.text, turn.steps.length > 0)
+										: seg.text}
+								{@const mdBlocks = segText ? splitAssistantMarkdownBlocks(segText) : []}
+								{#if mdBlocks.length > 0}
+									<div class="ws-md">
+										{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
+											<div class="ws-md-block">
+												<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+												{@html renderAssistantMarkdown(
+													block,
+													!isStreamingSeg || blockIdx < mdBlocks.length - 1
+												)}
+											</div>
+										{/each}
+									</div>
+								{/if}
 							{/if}
 						{/each}
 
-						{#if isTurnActive && !turnPausedForApproval && turnSegments.length === 0 && !showReply}
+						{#if isTurnActive && !turnPausedForApproval && (holdText || (turnSegments.length === 0 && !showReply))}
 							<div class="stream-wait">
 								<span class="ws-work-bars" aria-hidden="true">
 									<span></span><span></span><span></span>
 								</span>
 								<span class="ws-text-shimmer">Working</span>
 							</div>
+						{/if}
+
+						{#if loginAgent}
+							{@const loginEntry = agentLogins.find(thread?.machine, loginAgent)}
+							<TurnLoginCard
+								agent={loginAgent}
+								label={agentLabel(loginAgent)}
+								loggedIn={loginEntry?.login === 'logged_in'}
+								inProgress={isLiveAttempt(loginEntry?.attempt)}
+								last={turnIdx === turns.length - 1}
+								canRunAgain={thread?.status !== 'working'}
+								busy={rerunningTurnId === turn.id}
+								onLogin={() =>
+									thread &&
+									agentLogins.open(thread.machine, loginAgent, {
+										rerun: { threadId: thread.id, turnIndex: turnIdx }
+									})}
+								onRunAgain={() => void runTurnAgain(turn, turnIdx)}
+							/>
 						{/if}
 
 						{#if turn.approval}
@@ -2006,61 +2465,9 @@
 
 			<div class="dock-inner">
 				{#if showDockApproval && firstPending}
-					{#if firstPending.kind === 'question' || firstPending.kind === 'secret' || firstPending.kind === 'questionnaire'}
-						<div class="dock-approval-card">
-							<ApprovalCard approval={firstPending} showShortcuts={false} />
-						</div>
-					{:else}
-						<div class="dock-approval">
-							<div class="dock-approval-info">
-								<span class="ws-dot-warn"></span>
-								<span
-									class="dock-approval-text"
-									class:ws-mono={firstPending.kind === 'tool_exec' && Boolean(firstPending.command)}
-								>
-									{#if firstPending.kind === 'tool_exec'}
-										{firstPending.command || firstPending.reason}
-									{:else if firstPending.connector}
-										Allow {firstPending.connector}{firstPending.scope ? ` (${formatApprovalScopeInline(firstPending.scope, firstPending.kind)})` : ''}
-									{:else}
-										{firstPending.reason}
-									{/if}
-								</span>
-							</div>
-							<div class="dock-approval-btns">
-								<button
-									type="button"
-									class="dock-btn dock-btn--secondary ws-interactive"
-									disabled={dockedBusy !== null}
-									aria-busy={dockedBusy === 'deny'}
-									onclick={() => void decideDocked('deny')}
-								>
-									<span>{dockedBusy === 'deny' ? 'Denying…' : 'Deny'}</span>
-									<kbd class="ws-kbd">{formatShortcut('⌥N')}</kbd>
-								</button>
-								<button
-									type="button"
-									class="dock-btn dock-btn--primary ws-interactive"
-									disabled={dockedBusy !== null}
-									aria-busy={dockedBusy === 'grant'}
-									onclick={() => void decideDocked('grant')}
-								>
-									<span>
-										{#if dockedBusy === 'grant'}
-											Allowing…
-										{:else if firstPending.kind === 'connector_grant'}
-											Allow {formatApprovalDuration(firstPending.duration_s)}
-										{:else if firstPending.kind === 'tool_exec'}
-											Allow once
-										{:else}
-											Approve
-										{/if}
-									</span>
-									<kbd class="ws-kbd dock-kbd-inv">{formatShortcut('⌥Y')}</kbd>
-								</button>
-							</div>
-						</div>
-					{/if}
+					<div class="dock-approval-card">
+						<ApprovalCard approval={firstPending} showShortcuts={false} />
+					</div>
 				{/if}
 
 				{#if thread && queue.length > 0}
@@ -2551,71 +2958,15 @@
 			order: 3;
 			margin: 0 16px 6px;
 		}
+		.start-login {
+			order: 3;
+			margin: 0 16px 10px;
+		}
 		.start-composer {
 			order: 4;
 			padding: 6px 16px max(10px, env(safe-area-inset-bottom, 0px));
 			background: var(--ws-canvas-bg);
 		}
-	}
-
-	/* ---------- Find in Thread Bar ---------- */
-
-	.find-bar {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		height: 40px;
-		padding: 0 12px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
-		flex: none;
-		z-index: 16;
-	}
-
-	.find-icon {
-		display: inline-flex;
-		color: var(--ws-ink-3);
-		flex: none;
-	}
-
-	.find-input {
-		flex: 1 1 auto;
-		min-width: 0;
-		height: 28px;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-md);
-		outline: none;
-	}
-	.find-input::placeholder {
-		color: var(--ws-ink-muted);
-	}
-
-	.find-count {
-		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
-		white-space: nowrap;
-		padding: 0 4px;
-	}
-
-	.find-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 26px;
-		height: 26px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-		flex: none;
-	}
-	.find-btn:disabled {
-		opacity: 0.35;
-		cursor: default;
 	}
 
 	/* ---------- Sticky Trigger Strip ---------- */
@@ -2704,6 +3055,10 @@
 	.timeline-inner.has-rest-banner {
 		padding-bottom: 76px;
 	}
+	/* Keeps the first lines of the thread clear of the floating find bar. */
+	.timeline-inner.has-find {
+		padding-top: 60px;
+	}
 
 	@media (max-width: 767.98px) {
 		.timeline-top-fade {
@@ -2720,6 +3075,9 @@
 		}
 		.timeline-inner.has-rest-banner {
 			padding-bottom: 68px;
+		}
+		.timeline-inner.has-find {
+			padding-top: 58px;
 		}
 	}
 
@@ -2745,16 +3103,8 @@
 		border-radius: var(--ws-radius-md);
 		transition: box-shadow var(--ws-dur-hover) var(--ws-ease);
 	}
-	.turn.is-find-match {
-		padding: 8px 10px;
-		margin: -8px -10px;
-		background: var(--ws-hover-canvas);
-	}
-	.turn.is-find-active {
-		padding: 8px 10px;
-		margin: -8px -10px;
-		background: var(--ws-warn-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-warn-border);
+	.turn.is-find-hidden {
+		display: none;
 	}
 
 	/* System continuation note (never looks like a user bubble) */
@@ -3387,78 +3737,6 @@
 		min-width: 0;
 	}
 
-	.dock-approval {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 8px 12px;
-		border: 1px solid var(--ws-approval-border);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-approval-bg);
-		box-shadow: var(--ws-elevated-shadow);
-	}
-
-	.dock-approval-info {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		flex: 1 1 180px;
-		min-width: 0;
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		color: var(--ws-ink);
-	}
-
-	.dock-approval-text {
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.dock-approval-btns {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		flex: none;
-	}
-
-	.dock-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 5px;
-		height: 28px;
-		padding: 0 10px;
-		border-radius: var(--ws-radius-sm);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-	.dock-btn--secondary {
-		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-approval-secondary-ink);
-	}
-	.dock-btn--primary {
-		border: 1px solid var(--ws-approval-primary-border);
-		background: var(--ws-approval-primary-bg);
-		color: var(--ws-approval-primary-ink);
-		box-shadow: var(--ws-approval-primary-shadow);
-	}
-
-	.dock-kbd-inv {
-		border: 0;
-		border-radius: 4px;
-		padding: 0 5px;
-		background: var(--ws-approval-kbd-bg);
-		color: var(--ws-approval-kbd-ink);
-	}
-
 	/* Queued follow-ups */
 	.queue-stack {
 		display: flex;
@@ -3752,12 +4030,6 @@
 			min-height: 44px;
 			height: 44px;
 		}
-		.dock-btn {
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 14px;
-		}
 		.turn-btn,
 		.turn-icon-btn {
 			display: inline-flex;
@@ -3829,65 +4101,6 @@
 		.queue-recall-hint {
 			display: none;
 		}
-		.find-bar {
-			height: 52px;
-		}
-		.find-input {
-			min-height: 44px;
-			font-size: 16px;
-		}
-		.find-btn {
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
-		}
-		.dock-approval {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 10px;
-			padding: 10px 12px;
-		}
-		.dock-approval-info {
-			flex: none;
-			align-items: flex-start;
-		}
-		.dock-approval-info .ws-dot-warn {
-			margin-top: 6px;
-			flex: none;
-		}
-		.dock-approval-text {
-			white-space: normal;
-			overflow-wrap: anywhere;
-			word-break: break-word;
-			display: -webkit-box;
-			-webkit-line-clamp: 2;
-			line-clamp: 2;
-			-webkit-box-orient: vertical;
-			overflow: hidden;
-		}
-		.dock-approval-btns {
-			display: flex;
-			flex-wrap: wrap;
-			justify-content: flex-end;
-			width: 100%;
-			gap: 8px;
-		}
-		.dock-btn {
-			min-height: 32px;
-			height: 32px;
-			justify-content: center;
-			padding: 0 12px;
-			font-size: var(--ws-text-sm);
-		}
-		.dock-btn::after {
-			content: '';
-			position: absolute;
-			inset: -6px 0;
-		}
-		.dock-btn :global(.ws-kbd) {
-			display: none;
-		}
 		.sticky-trigger-btn {
 			min-height: 44px;
 			min-width: 44px;
@@ -3946,10 +4159,6 @@
 			color: var(--ws-ink);
 			background: var(--ws-hover-canvas);
 		}
-		.find-btn:hover:not(:disabled) {
-			background: var(--ws-hover-rail);
-			color: var(--ws-ink);
-		}
 		.sticky-trigger-btn:hover {
 			background: var(--hk-hover);
 			color: var(--hk-text);
@@ -4004,14 +4213,6 @@
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
 		}
-		.dock-btn--secondary:hover:not(:disabled) {
-			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
-			color: var(--ws-ink);
-		}
-		.dock-btn--primary:hover:not(:disabled) {
-			background: var(--ws-approval-primary-bg-hover);
-		}
 		.queue-text:hover {
 			color: var(--ws-ink);
 		}
@@ -4034,7 +4235,6 @@
 	}
 
 	@media (pointer: coarse) {
-		.find-input,
 		.user-edit-ta {
 			font-size: 16px;
 		}

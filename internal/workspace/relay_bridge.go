@@ -687,6 +687,12 @@ func (b *relayBridge) turnEventLoop(ctx context.Context) {
 }
 
 func (b *relayBridge) postToGuestd(ctx context.Context, path string, payload any) bool {
+	// With no hooks socket (Config.NoGuestdRelay, a daemon beside the machine's
+	// own one) nothing goes to guestd: hooksUnixClient would fall back to the
+	// machine's real socket.
+	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
+		return false
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return false
@@ -937,8 +943,8 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		targetWorktree = wtRes.Worktree.Path
 	case strings.TrimSpace(req.Dir) != "":
 		// Discover fresh worktrees so a worktree created moments ago via git CLI matches immediately.
-		b.server.runner.worktreesCache.Forget(b.server.repoRoot)
-		worktrees := DiscoverWorktrees(r.Context(), b.server.repoRoot)
+		b.server.runner.worktreesCache.Forget(b.server.repoRootPath())
+		worktrees := DiscoverWorktrees(r.Context(), b.server.repoRootPath())
 		matched, ok := matchStrictWorktree(req.Dir, b.server.homeDir, worktrees)
 		if !ok {
 			names := make([]string, 0, min(len(worktrees), 8))
@@ -961,7 +967,7 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		if callerWorktree != "" {
 			targetWorktree = callerWorktree
 		} else if fromDir := strings.TrimSpace(req.FromDir); fromDir != "" {
-			worktrees := b.server.runner.discoverWorktreesCached(r.Context(), b.server.repoRoot)
+			worktrees := b.server.runner.discoverWorktreesCached(r.Context(), b.server.repoRootPath())
 			if matched, ok := matchStrictWorktree(fromDir, b.server.homeDir, worktrees); ok {
 				targetWorktree = matched
 			} else {

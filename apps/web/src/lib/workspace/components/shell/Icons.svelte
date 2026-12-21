@@ -26,6 +26,7 @@
 		| 'moon'
 		| 'monitor'
 		| 'pin'
+		| 'bell'
 		| 'archive'
 		| 'play'
 		| 'pause'
@@ -187,6 +188,9 @@
 	{:else if name === 'pin'}
 		<path d="M9.75 2.5 13.5 6.25 11.25 8.5l-.75 2.25-5.25-5.25L7.5 4.75 9.75 2.5Z" />
 		<path d="M6.25 9.75 2.5 13.5" />
+	{:else if name === 'bell'}
+		<path d="M4 11.25V7a4 4 0 0 1 8 0v4.25l1.25 1.5H2.75L4 11.25Z" />
+		<path d="M6.5 14.25a1.6 1.6 0 0 0 3 0" />
 	{:else if name === 'archive'}
 		<rect x="2" y="2.75" width="12" height="2.75" rx="0.75" />
 		<path d="M3.25 5.5v7a1.25 1.25 0 0 0 1.25 1.25h7a1.25 1.25 0 0 0 1.25-1.25v-7" />

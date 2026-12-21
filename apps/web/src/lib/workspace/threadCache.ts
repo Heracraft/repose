@@ -1,3 +1,4 @@
+import { workspaceThreadIndexDb } from './threadIndexDb';
 import type { AttachmentRef, ThreadDetail, ThreadSummary, ToolStep, Turn } from './types';
 
 const STORAGE_KEY = 'repose.ws.threadCache.v1';
@@ -186,7 +187,10 @@ export function isThreadDetailEquivalent(
 		Boolean(a.waiting_background) !== Boolean(b.waiting_background) ||
 		a.updated_at !== b.updated_at ||
 		a.pinned !== b.pinned ||
+		Boolean(a.subscribed) !== Boolean(b.subscribed) ||
 		a.settled !== b.settled ||
+		a.unsettled_at !== b.unsettled_at ||
+		(a.rail_position ?? 0) !== (b.rail_position ?? 0) ||
 		a.agent !== b.agent ||
 		a.model !== b.model ||
 		a.effort !== b.effort ||
@@ -330,6 +334,35 @@ export class WorkspaceThreadCache {
 		return out;
 	}
 
+	/** When this device last stored a machine's summaries, in epoch ms. */
+	getMachineUpdatedAt(machine: string): number | undefined {
+		this.hydrate();
+		return this.#summariesByMachine.get(machine)?.updatedAt;
+	}
+
+	/**
+	 * Stores summaries that came from the account's thread index (DECISIONS
+	 * I-2609) rather than from the machine. The bucket carries the index's own
+	 * time, so a later index is still newer and this device's next live list
+	 * wins over it. Cached previews stay: the index says nothing about them.
+	 */
+	seedMachineSummaries(
+		machine: string,
+		threads: readonly ThreadSummary[],
+		updatedAtMs: number
+	): void {
+		if (!machine) return;
+		this.hydrate();
+		const mine = capSummaries(threads.filter((t) => t.machine === machine));
+		if (mine.length === 0) {
+			this.#summariesByMachine.delete(machine);
+		} else {
+			this.#summariesByMachine.set(machine, { updatedAt: updatedAtMs, threads: mine });
+		}
+		this.#enforceMachineCap();
+		this.#schedulePersist();
+	}
+
 	replaceMachineSummaries(machine: string, threads: readonly ThreadSummary[]): void {
 		if (!machine) return;
 		this.hydrate();
@@ -355,6 +388,7 @@ export class WorkspaceThreadCache {
 				this.#previews.delete(key);
 			}
 		}
+		void workspaceThreadIndexDb.reconcileMachine(machine, liveIds);
 		this.#enforceMachineCap();
 		this.#schedulePersist();
 	}
@@ -379,6 +413,7 @@ export class WorkspaceThreadCache {
 		const key = cacheKey(machine, threadId);
 		this.#deleteMemoryKey(key);
 		this.#previews.delete(key);
+		void workspaceThreadIndexDb.deleteThread(machine, threadId);
 		const bucket = this.#summariesByMachine.get(machine);
 		if (bucket) {
 			const next = bucket.threads.filter((t) => t.id !== threadId);
@@ -416,6 +451,7 @@ export class WorkspaceThreadCache {
 		if (changed) {
 			this.#schedulePersist();
 		}
+		void workspaceThreadIndexDb.pruneMachines(validSlugs);
 	}
 
 	getDetail(machine: string, threadId: string): CachedThreadLookup | undefined {
@@ -473,8 +509,52 @@ export class WorkspaceThreadCache {
 				if (!oldest) break;
 				this.#previews.delete(oldest);
 			}
+			workspaceThreadIndexDb.schedulePut(detail);
 			this.#schedulePersist();
 		}
+	}
+
+	/**
+	 * Loads a cached thread detail asynchronously from memory, localStorage
+	 * previews, or the deeper browser IndexedDB store.
+	 */
+	async getDetailAsync(machine: string, threadId: string): Promise<CachedThreadLookup | undefined> {
+		const sync = this.getDetail(machine, threadId);
+		if (sync) return sync;
+		const fromIdb = await workspaceThreadIndexDb.getThread(machine, threadId);
+		if (fromIdb) {
+			return { detail: fromIdb, cachedAt: Date.now(), source: 'storage' };
+		}
+		return undefined;
+	}
+
+	/**
+	 * Returns all locally cached ThreadDetails (memory + localStorage + IndexedDB)
+	 * for the specified machines, deduplicated with freshest copy winning.
+	 */
+	async getSearchableDetailsForMachines(machines: readonly string[]): Promise<ThreadDetail[]> {
+		this.hydrate();
+		if (machines.length === 0) return [];
+		const wanted = new Set(machines);
+		const byKey = new Map<string, ThreadDetail>();
+
+		const idbThreads = await workspaceThreadIndexDb.getThreadsForMachines(machines);
+		for (const d of idbThreads) {
+			if (wanted.has(d.machine)) {
+				byKey.set(cacheKey(d.machine, d.id), d);
+			}
+		}
+		for (const [key, entry] of this.#previews.entries()) {
+			if (wanted.has(entry.detail.machine)) {
+				byKey.set(key, entry.detail);
+			}
+		}
+		for (const [key, entry] of this.#memory.entries()) {
+			if (wanted.has(entry.detail.machine)) {
+				byKey.set(key, entry.detail);
+			}
+		}
+		return Array.from(byKey.values());
 	}
 
 	flush(): void {
@@ -521,6 +601,7 @@ export class WorkspaceThreadCache {
 		this.#summariesByMachine.clear();
 		this.#previews.clear();
 		this.#hydrated = false;
+		void workspaceThreadIndexDb.clear();
 		if (hasStorage()) {
 			try {
 				localStorage.removeItem(STORAGE_KEY);
@@ -528,6 +609,15 @@ export class WorkspaceThreadCache {
 				// Ignore storage errors.
 			}
 		}
+	}
+
+	/**
+	 * Sign-out: drop every thread saved on this device and wait for IndexedDB,
+	 * so the redirect that follows cannot cut the delete short.
+	 */
+	async clearForSignOut(): Promise<void> {
+		this.clear();
+		await workspaceThreadIndexDb.clear();
 	}
 
 	#deleteMemoryKey(key: string): void {

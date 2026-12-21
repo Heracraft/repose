@@ -623,18 +623,20 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 			await page.goto(`${h.webURL}/workspace`);
 			const backToInbox = page.getByRole('button', { name: /Back to Workspace inbox/i });
 			const inboxTab = page.getByRole('button', { name: /^Inbox/i });
-			await expect(
-				page.locator('.mob-machine-group').first().or(backToInbox).or(inboxTab)
-			).toBeVisible({ timeout: 8_000 });
+			const inbox = page.getByRole('region', { name: 'Inbox' });
+			await expect(inbox.or(backToInbox).or(inboxTab)).toBeVisible({ timeout: 8_000 });
 			if (await backToInbox.isVisible().catch(() => false)) {
 				await backToInbox.click();
 			} else if (await inboxTab.isVisible().catch(() => false)) {
 				await inboxTab.click();
 			}
+			// The phone lists machines, each with its live state, in the picker under the inbox title.
+			await page.locator('header.mob-header--inbox').getByRole('heading').getByRole('button').click();
 			const mobileIzma = page
-				.locator('.mob-machine-group')
-				.filter({ has: page.locator('.mob-machine-slug', { hasText: /^izma$/ }) });
-			await expect(mobileIzma.locator('.mob-machine-state')).toHaveText('Stopping', {
+				.getByRole('dialog')
+				.locator('.mob-scope-item')
+				.filter({ has: page.locator('.mob-scope-name', { hasText: /^izma$/ }) });
+			await expect(mobileIzma.locator('.mob-scope-state')).toHaveText('Stopping', {
 				timeout: 8_000
 			});
 			await expect(mobileIzma.locator('.ws-arc-spinner')).toBeVisible();

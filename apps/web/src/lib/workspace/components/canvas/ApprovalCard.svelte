@@ -3,6 +3,14 @@
 	import { toast } from 'svelte-sonner';
 	import { agentLink } from '$lib/agent-link';
 	import {
+		allowChoice,
+		grantDuration,
+		setGrantDuration,
+		setToolAllowScope,
+		toolAllowScope,
+		type ToolAllowScope
+	} from '$lib/workspace/approvalChoice.svelte';
+	import {
 		buildGrantDurationOptions,
 		formatApprovalDuration,
 		formatApprovalScopeInline,
@@ -10,18 +18,22 @@
 	} from '$lib/workspace/approvalFormat';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { ApprovalDecision, PendingApproval } from '$lib/workspace/types';
+	import type { PendingApproval } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl, { type SegmentedOption } from '../shell/SegmentedControl.svelte';
 	import QuestionCard from './QuestionCard.svelte';
 
 	let {
 		approval,
 		showShortcuts = true,
-		showMachine = false
+		showMachine = false,
+		source
 	}: {
 		approval: PendingApproval;
 		showShortcuts?: boolean;
 		showMachine?: boolean;
+		/** The thread that raised the approval, where the card sits outside that thread. */
+		source?: { title: string; onopen?: () => void };
 	} = $props();
 
 	const canMaskArea =
@@ -29,7 +41,6 @@
 		typeof CSS.supports === 'function' &&
 		CSS.supports('-webkit-text-security', 'disc');
 
-	let selectedDuration = $state<number>(14400);
 	let busy = $state<string | null>(null);
 	let answerDraft = $state<string>('');
 	let secretDraft = $state<string>('');
@@ -41,12 +52,6 @@
 	let secretAreaEl = $state<HTMLTextAreaElement | undefined>(undefined);
 
 	let lastApprovalId = '';
-
-	$effect(() => {
-		if (approval.duration_s && approval.duration_s > 0) {
-			selectedDuration = approval.duration_s;
-		}
-	});
 
 	$effect(() => {
 		const nextId = approval.id;
@@ -121,19 +126,27 @@
 		};
 	});
 
-	let durationOptions = $derived(
-		approval.kind === 'connector_grant' ? buildGrantDurationOptions(approval.duration_s) : []
+	let selectedDuration = $derived(grantDuration(approval));
+	let durationOptions = $derived<SegmentedOption[]>(
+		approval.kind === 'connector_grant'
+			? buildGrantDurationOptions(approval.duration_s).map((d) => ({
+					value: String(d.seconds),
+					label: d.label,
+					disabled: busy !== null
+				}))
+			: []
 	);
 
-	async function decide(decision: ApprovalDecision): Promise<void> {
+	async function decide(action: 'deny' | 'allow'): Promise<void> {
 		if (busy || approval.status !== 'pending') return;
-		busy = decision;
+		const choice = action === 'deny' ? { decision: 'deny' as const } : allowChoice(approval);
+		busy = action;
 		try {
 			await workspaceStore.decideApproval(
 				approval.machine,
 				approval.id,
-				decision,
-				approval.kind === 'connector_grant' ? selectedDuration : undefined,
+				choice.decision,
+				'durationS' in choice ? choice.durationS : undefined,
 				approval.scope
 			);
 		} catch (err) {
@@ -271,7 +284,7 @@
 
 	let title = $derived.by(() => {
 		if (approval.kind === 'connector_grant') {
-			return approval.connector ? `Allow ${approval.connector}` : 'Access requested';
+			return approval.connector || 'Access requested';
 		}
 		if (approval.kind === 'secret') {
 			return approval.connector ? `Secret ${approval.connector}` : 'Secret requested';
@@ -281,12 +294,12 @@
 		}
 		const tn = (approval.tool_name ?? '').toLowerCase();
 		if (tn === 'edit' || tn === 'write' || tn === 'multiedit' || tn === 'notebookedit') {
-			return 'Allow file edit';
+			return 'Edit file';
 		}
 		if (!tn || tn === 'bash' || tn === 'exec' || tn === 'shell' || tn === 'command') {
-			return 'Allow command';
+			return 'Run command';
 		}
-		return 'Allow tool';
+		return 'Use tool';
 	});
 
 	let badgeIcon = $derived<'terminal' | 'key' | 'message' | 'lock'>(
@@ -308,11 +321,15 @@
 
 	let sessionRuleTitle = $derived(
 		approval.tool_pattern
-			? `Allow ${approval.tool_pattern} in this thread`
+			? `${approval.tool_pattern} in this thread`
 			: approval.tool_name
-				? `Allow ${approval.tool_name} in this thread`
-				: 'Allow matching commands in this thread'
+				? `${approval.tool_name} in this thread`
+				: 'Matching commands in this thread'
 	);
+	let toolScopeOptions = $derived<SegmentedOption<ToolAllowScope>[]>([
+		{ value: 'once', label: 'Once', disabled: busy !== null },
+		{ value: 'session', label: 'Session', title: sessionRuleTitle, disabled: busy !== null }
+	]);
 
 	function normalizeCompareText(s?: string): string {
 		return (s ?? '')
@@ -402,7 +419,9 @@
 	<section
 		class="approval-card"
 		data-approval-kind={approval.kind}
-		aria-label={title}
+		aria-label={approval.kind === 'connector_grant' && approval.connector
+			? `Access request for ${approval.connector}`
+			: title}
 	>
 		<div class="approval-body">
 			<div class="approval-head">
@@ -422,6 +441,16 @@
 					<span class="approval-note">Web confirmation required</span>
 				{/if}
 			</div>
+
+			{#if source}
+				{#if source.onopen}
+					<button type="button" class="approval-source ws-interactive" onclick={source.onopen}>
+						From: {source.title}
+					</button>
+				{:else}
+					<p class="approval-source">From: {source.title}</p>
+				{/if}
+			{/if}
 
 			{#if scopes.length > 0 && !inlineSingleScope}
 				<div class="approval-scope-list">
@@ -480,7 +509,7 @@
 				<div class="question-compose-btns">
 					<button
 						type="button"
-						class="act-btn act-btn--secondary ws-interactive"
+						class="hk-btn-secondary hk-btn-sm"
 						disabled={busy !== null}
 						aria-busy={busy === 'dismiss'}
 						onclick={() => void dismissCurrent('question')}
@@ -489,7 +518,7 @@
 					</button>
 					<button
 						type="button"
-						class="act-btn act-btn--primary ws-interactive"
+						class="hk-btn hk-btn-sm"
 						disabled={busy !== null || !answerDraft.trim()}
 						aria-busy={busy === 'send'}
 						onclick={() => void submitFreeTextAnswer()}
@@ -504,7 +533,7 @@
 					{#each questionOptions as option, idx (`${idx}:${option}`)}
 						<button
 							type="button"
-							class="act-btn act-btn--outline ws-interactive"
+							class="hk-btn-secondary hk-btn-sm"
 							disabled={busy !== null}
 							aria-busy={busy === `opt:${option}`}
 							onclick={() => void submitOptionAnswer(option)}
@@ -516,7 +545,7 @@
 				<div class="action-btns">
 					<button
 						type="button"
-						class="act-btn act-btn--secondary ws-interactive"
+						class="hk-btn-secondary hk-btn-sm"
 						disabled={busy !== null}
 						aria-busy={busy === 'dismiss'}
 						onclick={() => void dismissCurrent('question')}
@@ -587,7 +616,7 @@
 					{#if canToggleSecret}
 						<button
 							type="button"
-							class="secret-toggle-btn ws-interactive"
+							class="hk-btn-secondary hk-btn-sm secret-toggle-btn"
 							aria-pressed={showSecret}
 							aria-label={showSecret ? 'Hide secret value' : 'Show secret value'}
 							disabled={busy !== null}
@@ -602,7 +631,7 @@
 				<div class="question-compose-btns">
 					<button
 						type="button"
-						class="act-btn act-btn--secondary ws-interactive"
+						class="hk-btn-secondary hk-btn-sm"
 						disabled={busy !== null}
 						aria-busy={busy === 'dismiss'}
 						onclick={() => void dismissCurrent('secret')}
@@ -611,7 +640,7 @@
 					</button>
 					<button
 						type="button"
-						class="act-btn act-btn--primary ws-interactive"
+						class="hk-btn hk-btn-sm"
 						disabled={busy !== null || !secretDraft.replace(/\r?\n$/, '')}
 						aria-busy={busy === 'save'}
 						onclick={() => void submitSecret()}
@@ -623,82 +652,56 @@
 		{:else}
 			<div class="approval-actions">
 				{#if approval.kind === 'connector_grant' && !approval.fixed_duration}
-					<div class="dur-seg" role="group" aria-label="Access duration">
-						{#each durationOptions as d (d.seconds)}
-							<button
-								type="button"
-								class="dur-btn ws-interactive"
-								class:is-selected={selectedDuration === d.seconds}
-								aria-pressed={selectedDuration === d.seconds}
-								disabled={busy !== null}
-								onclick={() => {
-									selectedDuration = d.seconds;
-								}}
-							>
-								{d.label}
-							</button>
-						{/each}
-					</div>
+					<SegmentedControl
+						class="approval-choice"
+						role="radiogroup"
+						size="md"
+						equalWidth
+						ariaLabel="Access duration"
+						options={durationOptions}
+						value={String(selectedDuration)}
+						onchange={(v) => setGrantDuration(approval, Number(v))}
+					/>
+				{:else if approval.kind === 'connector_grant'}
+					<span class="approval-fixed">For {formatApprovalDuration(selectedDuration)}</span>
+				{:else}
+					<SegmentedControl
+						class="approval-choice"
+						role="radiogroup"
+						size="md"
+						equalWidth
+						ariaLabel="How long the approval lasts"
+						options={toolScopeOptions}
+						value={toolAllowScope(approval)}
+						onchange={(v) => setToolAllowScope(approval, v)}
+					/>
 				{/if}
 
-				<div class="action-btns" class:is-tool-exec={approval.kind === 'tool_exec'}>
+				<div class="approval-pair">
 					<button
 						type="button"
-						class="act-btn act-btn--secondary ws-interactive"
+						class="hk-btn-secondary hk-btn-sm"
 						disabled={busy !== null}
 						aria-busy={busy === 'deny'}
 						onclick={() => void decide('deny')}
 					>
-						<span>{busy === 'deny' ? 'Denying…' : 'Deny'}</span>
+						<span>Deny</span>
 						{#if showShortcuts}
 							<kbd class="ws-kbd">{formatShortcut('⌥N')}</kbd>
 						{/if}
 					</button>
-					{#if approval.kind === 'tool_exec'}
-						<button
-							type="button"
-							class="act-btn act-btn--primary ws-interactive"
-							disabled={busy !== null}
-							aria-busy={busy === 'allow_once'}
-							onclick={() => void decide('allow_once')}
-						>
-							<span>{busy === 'allow_once' ? 'Allowing…' : 'Allow once'}</span>
-							{#if showShortcuts}
-								<kbd class="ws-kbd kbd-invert">{formatShortcut('⌥Y')}</kbd>
-							{/if}
-						</button>
-						<button
-							type="button"
-							class="act-btn act-btn--outline act-btn--session ws-interactive"
-							disabled={busy !== null}
-							aria-busy={busy === 'allow_session'}
-							title={sessionRuleTitle}
-							onclick={() => void decide('allow_session')}
-						>
-							<span>{busy === 'allow_session' ? 'Allowing…' : 'Allow session'}</span>
-						</button>
-					{:else}
-						<button
-							type="button"
-							class="act-btn act-btn--primary ws-interactive"
-							disabled={busy !== null}
-							aria-busy={busy === 'grant'}
-							onclick={() => void decide('grant')}
-						>
-							<span>
-								{#if busy === 'grant'}
-									Allowing…
-								{:else if approval.kind === 'connector_grant'}
-									Allow {formatApprovalDuration(selectedDuration)}
-								{:else}
-									Approve
-								{/if}
-							</span>
-							{#if showShortcuts}
-								<kbd class="ws-kbd kbd-invert">{formatShortcut('⌥Y')}</kbd>
-							{/if}
-						</button>
-					{/if}
+					<button
+						type="button"
+						class="hk-btn hk-btn-sm"
+						disabled={busy !== null}
+						aria-busy={busy === 'allow'}
+						onclick={() => void decide('allow')}
+					>
+						<span>Allow</span>
+						{#if showShortcuts}
+							<kbd class="ws-kbd kbd-invert">{formatShortcut('⌥Y')}</kbd>
+						{/if}
+					</button>
 				</div>
 			</div>
 		{/if}
@@ -894,21 +897,11 @@
 		-webkit-text-security: disc;
 	}
 	.secret-toggle-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 32px;
-		padding: 0 9px;
-		border: 1px solid var(--ws-approval-secondary-border);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-approval-secondary-ink);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
 		flex: none;
+	}
+	/* Beside the one-line field, Show takes the field's height. */
+	.approval-card .secret-input-wrap:not(.is-multiline) .secret-toggle-btn {
+		height: auto;
 	}
 
 	.question-compose-btns {
@@ -938,103 +931,54 @@
 		padding-top: 4px;
 	}
 
-	.dur-seg {
-		display: inline-flex;
-		align-items: center;
-		padding: 2px;
-		gap: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-seg-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-approval-seg-border);
-	}
-
-	.dur-btn {
-		height: 28px;
-		padding: 0 9px;
-		border: 0;
-		border-radius: calc(var(--ws-radius-sm) - 1px);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
+	.approval-fixed {
 		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-	.dur-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
+		color: var(--ws-ink-2);
 	}
 
-	.action-btns {
-		display: inline-flex;
-		align-items: center;
+	/* Deny and Allow share one width and the segmented control's 32px height. */
+	.approval-pair {
+		display: grid;
+		grid-auto-flow: column;
+		grid-auto-columns: minmax(72px, 1fr);
 		gap: 8px;
 		margin-left: auto;
 	}
-
-	.act-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 6px;
-		height: var(--ws-btn-sm-h, 28px);
-		padding: 0 11px;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
+	.approval-card .approval-pair button {
+		height: 32px;
+		min-height: 32px;
 	}
-	.act-btn:disabled {
-		opacity: 0.55;
-		cursor: not-allowed;
-	}
-	.act-btn[aria-busy='true'] {
+	.approval-card button[aria-busy='true'] {
 		cursor: progress;
 	}
 
-	.act-btn--secondary {
-		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-approval-secondary-ink);
+	.approval-source {
+		margin: 0;
+		padding: 0;
+		border: 0;
+		background: none;
+		align-self: flex-start;
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		line-height: 18px;
+		color: var(--hk-text-3);
+		text-align: left;
 	}
-
-	.act-btn--primary {
-		border: 1px solid var(--ws-approval-primary-border);
-		background: var(--ws-approval-primary-bg);
-		color: var(--ws-approval-primary-ink);
-		box-shadow: var(--ws-approval-primary-shadow);
-	}
-
-	.act-btn--outline {
-		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
-		color: var(--ws-ink);
+	button.approval-source {
+		cursor: pointer;
 	}
 
 	@media (hover: hover) and (pointer: fine) {
-		.approval-link:hover {
+		button.approval-source:hover {
+			color: var(--ws-ink);
 			text-decoration: underline;
 		}
-		.secret-toggle-btn:hover:not(:disabled),
-		.act-btn--secondary:hover:not(:disabled) {
-			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
-			color: var(--ws-ink);
-		}
-		.dur-btn:hover {
-			color: var(--ws-ink);
-		}
-		.act-btn--primary:hover:not(:disabled) {
-			background: var(--ws-approval-primary-bg-hover);
-		}
-		.act-btn--outline:hover:not(:disabled) {
-			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
+		.approval-link:hover {
+			text-decoration: underline;
 		}
 	}
 
@@ -1094,11 +1038,6 @@
 			min-height: 44px;
 			padding: 6px 0;
 		}
-		.approval-actions {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 10px;
-		}
 		.question-compose {
 			flex-direction: column;
 			align-items: stretch;
@@ -1130,13 +1069,6 @@
 			min-height: 88px;
 			padding: 10px 12px;
 		}
-		.secret-toggle-btn {
-			min-height: 44px;
-			min-width: 56px;
-			height: 44px;
-			padding: 0 12px;
-			font-size: var(--ws-text-sm);
-		}
 		.question-compose-btns {
 			width: 100%;
 			justify-content: flex-end;
@@ -1146,49 +1078,14 @@
 			width: 100%;
 			gap: 8px;
 		}
-		.question-options .act-btn {
+		.approval-card .question-options button {
 			max-width: 100%;
 			white-space: normal;
 			overflow-wrap: anywhere;
 			height: auto;
-			min-height: 44px;
-			padding: 8px 14px;
+			padding-block: 8px;
+			line-height: 1.3;
 			text-align: left;
-		}
-		.dur-seg {
-			display: grid;
-			grid-auto-flow: column;
-			grid-auto-columns: minmax(0, 1fr);
-			width: 100%;
-			overflow: visible;
-		}
-		.dur-btn {
-			position: relative;
-			height: 28px;
-			padding: 0 10px;
-		}
-		.dur-btn::after {
-			content: '';
-			position: absolute;
-			inset: -8px 0;
-		}
-		.action-btns {
-			display: flex;
-			flex-wrap: wrap;
-			justify-content: flex-end;
-			width: 100%;
-			margin-left: 0;
-			gap: 8px;
-		}
-		.act-btn {
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 14px;
-			font-size: var(--ws-text-md);
-		}
-		.act-btn :global(.ws-kbd) {
-			display: none;
 		}
 	}
 </style>

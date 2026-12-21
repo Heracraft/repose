@@ -412,17 +412,10 @@ type viewStream struct {
 	outcome string
 }
 
-// write sends one frame. Both goroutines write to the socket -- the
-// reader answers a ping, the copier sends the guest's bytes, and end
-// sends the close frame -- and a frame has to reach the page whole.
-func (v *viewStream) write(frame []byte) error {
-	v.wmu.Lock()
-	defer v.wmu.Unlock()
-	_, err := v.ws.Write(frame)
-	return err
-}
-
-// writeUnmasked sends one unmasked frame without allocating a payload copy.
+// writeUnmasked sends one unmasked frame without allocating a payload
+// copy. Both goroutines write to the socket -- the reader answers a ping,
+// the copier sends the guest's bytes, and end sends the close frame -- and
+// a frame has to reach the page whole.
 func (v *viewStream) writeUnmasked(op byte, payload []byte) error {
 	v.wmu.Lock()
 	defer v.wmu.Unlock()

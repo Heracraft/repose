@@ -205,10 +205,10 @@ func (s *Server) CreateTerminal(ctx context.Context, machine string, req CreateT
 
 	dir := strings.TrimSpace(expandHome(req.CWD))
 	if dir == "" {
-		dir = s.repoRoot
+		dir = s.repoRootPath()
 	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		dir = s.repoRoot
+		dir = s.repoRootPath()
 	}
 	winName := sanitizeWindowName(req.Name)
 	if winName == "" {
@@ -346,7 +346,7 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Interactive fallback shell (when tmux is unavailable or on demo machine).
 		cmd = exec.Command("bash", "--noprofile", "--norc", "-i")
-		cmd.Dir = s.repoRoot
+		cmd.Dir = s.repoRootPath()
 		cmd.Env = append(os.Environ(),
 			"TERM=xterm-256color",
 			"COLORTERM=truecolor",

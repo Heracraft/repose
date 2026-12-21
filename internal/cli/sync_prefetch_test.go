@@ -322,6 +322,12 @@ func oldBlobHistory(t *testing.T, f *syncFixture) {
 // point) does not leave the checkout partial: the next sync, which
 // fetches nothing, still backfills it and removes the promisor remote.
 func TestPrefetchRefusedFirstSyncStillBackfills(t *testing.T) {
+	// The fetch is blobless only where git's backfill takes revisions
+	// (git 2.54, prefetchFns); an older git fetches in full and leaves
+	// nothing partial to make whole.
+	if out, _ := exec.Command("git", "backfill", "-h").CombinedOutput(); !strings.Contains(string(out), "revision-range") {
+		t.Skip("git here has no backfill that takes revisions (git 2.54), so no fetch is blobless")
+	}
 	f, _ := prefetchFixture(t)
 	oldBlobHistory(t, f)
 	g := f.guestRepo()

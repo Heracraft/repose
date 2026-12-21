@@ -162,6 +162,7 @@ type cliRunResult struct {
 	SessionInvalid  bool // true only when provider reported session missing/corrupt/unresumable
 	EmittedText     bool // true once assistant prose was emitted to the UI
 	SurfaceHintSent bool // true when an inline Workspace surface hint was delivered on this turn
+	AuthFailed      bool // true when the CLI's own error channel said its login is missing
 }
 
 type cliStderrBuffer struct {
@@ -1494,6 +1495,11 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				}
 
 			case "assistant":
+				// Claude Code marks a logged-out turn on the event itself, beside
+				// the message: "error": "authentication_failed".
+				if ev.Error == claudeAuthFailedError && ev.ParentToolUseID == "" {
+					res.AuthFailed = true
+				}
 				var msg claudeAssistantMsg
 				if json.Unmarshal(ev.Message, &msg) != nil {
 					goto nextLine
@@ -1668,16 +1674,17 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							syncBGState()
 							continue
 						}
-						if step.Kind == "bash" {
+						switch step.Kind {
+						case "bash":
 							cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
 							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
 							if exitCode != nil {
 								step.ExitCode = exitCode
 							}
-						} else if step.Kind == "subagent" {
+						case "subagent":
 							cleaned := fallbackStr(subagentText[b.ToolUseID], cleanClaudeSubagentSummary(rawOut))
 							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
-						} else {
+						default:
 							step.Output = truncateUTF8(rawOut, maxToolOutputLen)
 						}
 						if b.IsError || (step.ExitCode != nil && *step.ExitCode != 0) {
@@ -2256,7 +2263,7 @@ func (h *agyTranscriptHydrator) refresh() {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil || info.Size() <= h.offset {
 		return
@@ -2341,7 +2348,7 @@ func hydrateAgyChildTranscript(homeDir, childID, workDir string) ([]ToolStep, st
 	if err != nil {
 		return nil, ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	data, err := io.ReadAll(io.LimitReader(f, 2<<20))
 	if err != nil || len(data) == 0 {
 		return nil, ""

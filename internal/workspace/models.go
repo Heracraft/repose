@@ -28,11 +28,12 @@ const (
 	modelDiscoveryRetryTTL = 30 * time.Second
 
 	// modelProbeTimeout bounds a single CLI model-list subprocess invocation via
-	// exec.CommandContext in ModelDiscovery. Measured on this machine across all
-	// subprocess CLIs: opencode 115ms, pi 332ms, codex 376ms, agy 775ms, gemini
-	// 1141ms (spread ~1.0s; 4s clears slowest by >3.5x). No other operation reads
-	// this constant.
-	modelProbeTimeout = 4 * time.Second
+	// exec.CommandContext in ModelDiscovery. Warm isolated runs take ~115ms-1.2s,
+	// but cold-start parallel probes (especially agy starting its embedded
+	// language server, reconciling SQLite, and fetching models over HTTPS) can
+	// exceed 4s and get SIGKILLed; 15s gives cold boots plenty of headroom while
+	// still bounding hung CLIs. No other operation reads this constant.
+	modelProbeTimeout = 15 * time.Second
 
 	// modelProbeWaitDelay bounds how long cmd.Wait waits for stdout pipes to close
 	// after killing a timed-out probe process group, preventing detached child
@@ -42,6 +43,18 @@ const (
 	// maxModelProbeOutput caps stdout read from a single CLI model-list probe so
 	// an unexpected burst cannot grow memory unboundedly.
 	maxModelProbeOutput = 4 << 20
+
+	// modelDiskCacheMaxAge bounds how long persisted last-known-good catalogs in
+	// ~/.cache/repose/workspace-models-cache.json remain eligible across
+	// repose-workspace idle restarts.
+	modelDiskCacheMaxAge = 7 * 24 * time.Hour
+
+	// maxDiskModelCacheBytes caps reads of the persisted model cache file.
+	maxDiskModelCacheBytes = 2 << 20
+
+	// agyDirectLibexecBin is the guest image's direct agy shim that skips bash
+	// wrapper setup and devshell loading when running non-interactive probes.
+	agyDirectLibexecBin = "/usr/local/libexec/repose/agents/agy"
 )
 
 type agentSpec struct {
@@ -82,6 +95,8 @@ type ModelDiscovery struct {
 	cachedAt       time.Time
 	cachedTTL      time.Duration
 	hasCached      bool
+	diskLoaded     bool
+	seededFromDisk bool
 	degradedStreak int
 	gen            uint64
 	lastGood       map[AgentKind]AgentOption
@@ -141,6 +156,7 @@ func (md *ModelDiscovery) Invalidate() {
 	md.mu.Lock()
 	md.gen++
 	md.hasCached = false
+	md.seededFromDisk = false
 	md.cached = nil
 	md.cachedTTL = 0
 	md.degradedStreak = 0
@@ -172,6 +188,7 @@ func (md *ModelDiscovery) discover(ctx context.Context, allowStale bool) []Agent
 
 	md.mu.Lock()
 	now := md.nowFn()
+	md.loadDiskCacheLocked(now)
 	if md.cacheFreshLocked(now) {
 		out := cloneAgentOptions(md.cached)
 		md.mu.Unlock()
@@ -179,6 +196,12 @@ func (md *ModelDiscovery) discover(ctx context.Context, allowStale bool) []Agent
 	}
 	if allowStale && md.hasCached {
 		stale := cloneAgentOptions(md.cached)
+		md.ensureFlightLocked()
+		md.mu.Unlock()
+		return normalizeAgents(stale)
+	}
+	if allowStale && md.seededFromDisk && len(md.lastGood) > 0 {
+		stale := md.buildFallbackFromLastGoodLocked()
 		md.ensureFlightLocked()
 		md.mu.Unlock()
 		return normalizeAgents(stale)
@@ -223,14 +246,24 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 
 		md.mu.Lock()
 		anyInstalledFailed := false
+		updatedLastGood := false
 		for i, opt := range results {
 			if opt.Installed {
 				if liveOK[i] && len(opt.Models) > 0 {
-					md.lastGood[opt.Kind] = cloneAgentOption(opt)
+					clean := cloneAgentOption(opt)
+					clean.Degraded = false
+					md.lastGood[opt.Kind] = clean
+					updatedLastGood = true
 				} else if !liveOK[i] {
 					anyInstalledFailed = true
 				}
 			}
+		}
+		var diskSnap map[AgentKind]AgentOption
+		var savedAt time.Time
+		if updatedLastGood && md.homeDir != "" {
+			diskSnap = cloneAgentOptionMap(md.lastGood)
+			savedAt = md.nowFn()
 		}
 		f.res = results
 		if md.gen == gen {
@@ -261,11 +294,15 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 			md.cachedAt = md.nowFn()
 			md.cachedTTL = ttl
 			md.hasCached = true
+			md.seededFromDisk = false
 		}
 		if md.inFlight == f {
 			md.inFlight = nil
 		}
 		md.mu.Unlock()
+		if len(diskSnap) > 0 {
+			saveModelDiskCache(md.homeDir, savedAt, diskSnap)
+		}
 		close(f.done)
 	}(flight, startGen, flightTimeout)
 	return flight
@@ -321,6 +358,7 @@ func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
 		}
 	}
 	md.mu.Lock()
+	md.loadDiskCacheLocked(md.nowFn())
 	lg, hasLG := md.lastGood[agent]
 	md.mu.Unlock()
 	if hasLG && lg.DefaultModel != "" {
@@ -357,18 +395,29 @@ func (md *ModelDiscovery) cachedDefaultFor(agent AgentKind) string {
 func (md *ModelDiscovery) fallbackAllFromState() []AgentOption {
 	md.mu.Lock()
 	defer md.mu.Unlock()
+	md.loadDiskCacheLocked(md.nowFn())
+	return normalizeAgents(md.buildFallbackFromLastGoodLocked())
+}
+
+func (md *ModelDiscovery) buildFallbackFromLastGoodLocked() []AgentOption {
 	out := make([]AgentOption, 0, len(canonicalAgentSpecs))
 	for _, sp := range canonicalAgentSpecs {
-		if lg, ok := md.lastGood[sp.kind]; ok {
-			out = append(out, cloneAgentOption(lg))
-			continue
-		}
 		_, err := md.lookPathFn(sp.bin)
 		installed := err == nil
+		if installed {
+			if lg, ok := md.lastGood[sp.kind]; ok && len(lg.Models) > 0 {
+				cloned := cloneAgentOption(lg)
+				cloned.Installed = true
+				cloned.Degraded = true
+				out = append(out, cloned)
+				continue
+			}
+		}
 		opt := AgentOption{
 			Kind:      sp.kind,
 			Label:     sp.label,
 			Installed: installed,
+			Degraded:  installed,
 			Models:    []AgentModelOption{},
 		}
 		if installed {
@@ -378,7 +427,7 @@ func (md *ModelDiscovery) fallbackAllFromState() []AgentOption {
 		}
 		out = append(out, opt)
 	}
-	return normalizeAgents(out)
+	return out
 }
 
 func (md *ModelDiscovery) probeAll(ctx context.Context) ([]AgentOption, []bool) {
@@ -443,7 +492,9 @@ func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOp
 
 	// Probe failed or returned no models for an installed binary:
 	// fall back cleanly to lastGood -> recent local transcripts -> minimal safe default.
+	opt.Degraded = true
 	md.mu.Lock()
+	md.loadDiskCacheLocked(md.nowFn())
 	lg, hasLG := md.lastGood[spec.kind]
 	md.mu.Unlock()
 	if hasLG && len(lg.Models) > 0 {
@@ -1327,11 +1378,20 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func resolveProbeBin(bin string) string {
+	if bin == "agy" {
+		if st, err := os.Stat(agyDirectLibexecBin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return agyDirectLibexecBin
+		}
+	}
+	return bin
+}
+
 func runModelProbeCommand(ctx context.Context, bin string, args ...string) ([]byte, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, resolveProbeBin(bin), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -1596,4 +1656,121 @@ func cloneAgentOptions(in []AgentOption) []AgentOption {
 		out[i] = cloneAgentOption(opt)
 	}
 	return out
+}
+
+func cloneAgentOptionMap(in map[AgentKind]AgentOption) map[AgentKind]AgentOption {
+	out := make(map[AgentKind]AgentOption, len(in))
+	for k, v := range in {
+		out[k] = cloneAgentOption(v)
+	}
+	return out
+}
+
+type diskModelCache struct {
+	Version int                       `json:"version"`
+	SavedAt time.Time                 `json:"saved_at"`
+	Agents  map[AgentKind]AgentOption `json:"agents"`
+}
+
+func modelDiskCachePath(homeDir string) string {
+	if homeDir == "" {
+		return ""
+	}
+	return filepath.Join(homeDir, ".cache", "repose", "workspace-models-cache.json")
+}
+
+func (md *ModelDiscovery) loadDiskCacheLocked(now time.Time) {
+	if md.diskLoaded || md.homeDir == "" {
+		return
+	}
+	md.diskLoaded = true
+	path := modelDiskCachePath(md.homeDir)
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() || st.Size() <= 0 || st.Size() > maxDiskModelCacheBytes {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var doc diskModelCache
+	if err := json.Unmarshal(data, &doc); err != nil || doc.Version != 1 || len(doc.Agents) == 0 {
+		return
+	}
+	if !doc.SavedAt.IsZero() && now.Sub(doc.SavedAt) > modelDiskCacheMaxAge {
+		return
+	}
+	loadedAny := false
+	for kind, opt := range doc.Agents {
+		if !isValidAgentKind(kind) || len(opt.Models) == 0 {
+			continue
+		}
+		if existing, ok := md.lastGood[kind]; ok && len(existing.Models) > 0 {
+			continue
+		}
+		opt.Kind = kind
+		opt.Installed = true
+		opt.Degraded = false
+		opt.Models = applyModelCapabilities(kind, cloneModelSlice(opt.Models))
+		if opt.DefaultModel == "" {
+			opt.DefaultModel = opt.Models[0].ID
+		}
+		md.lastGood[kind] = opt
+		loadedAny = true
+	}
+	if loadedAny {
+		md.seededFromDisk = true
+	}
+}
+
+func saveModelDiskCache(homeDir string, savedAt time.Time, agents map[AgentKind]AgentOption) {
+	path := modelDiskCachePath(homeDir)
+	if path == "" || len(agents) == 0 {
+		return
+	}
+	clean := make(map[AgentKind]AgentOption, len(agents))
+	for k, opt := range agents {
+		if !isValidAgentKind(k) || len(opt.Models) == 0 {
+			continue
+		}
+		c := cloneAgentOption(opt)
+		c.Degraded = false
+		clean[k] = c
+	}
+	if len(clean) == 0 {
+		return
+	}
+	payload, err := json.Marshal(diskModelCache{
+		Version: 1,
+		SavedAt: savedAt.UTC(),
+		Agents:  clean,
+	})
+	if err != nil || len(payload) > maxDiskModelCacheBytes {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "workspace-models-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }

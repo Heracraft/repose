@@ -41,6 +41,7 @@
 		footer,
 		footerStart,
 		closeButton = true,
+		backdropCloses = true,
 		autofocus = true,
 		testid,
 		describedBy,
@@ -81,6 +82,8 @@
 		footerStart?: Snippet;
 		/** The close button in the head. A confirmation drops it: Cancel is the way out. */
 		closeButton?: boolean;
+		/** A press on the backdrop closes. False while a field holds what a stray press must not lose. */
+		backdropCloses?: boolean;
 		/** Focus [data-autofocus] or the first field on open. */
 		autofocus?: boolean;
 		testid?: string;
@@ -154,7 +157,7 @@
 	}
 
 	function handleClick(e: MouseEvent) {
-		if (pressedBackdrop && onBackdrop(e)) onclose();
+		if (backdropCloses && pressedBackdrop && onBackdrop(e)) onclose();
 		pressedBackdrop = false;
 	}
 

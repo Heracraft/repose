@@ -28,15 +28,20 @@
 
 <script lang="ts">
 	// A project's Overview (DECISIONS I-841; surfaces by the owner, council
-	// round 3, system.md "Surfaces"). What waits on you and the agents'
-	// conversation stand on the page's ground and lead. The reference stands
-	// on wells: the latest events below the conversation, and beside it one
-	// well with the agents, the machine's state, size and meters, the
-	// connect commands, grants, details and Destroy, the page's end on a
-	// phone too. Resize opens in a Dialog and Destroy in a ConfirmDialog.
-	import { onMount } from 'svelte';
+	// round 3, system.md "Surfaces"; Workspace first, I-2615). What waits on
+	// you stands on the page's ground and leads, over one block: the
+	// machine's Workspace threads or the agents' conversation, never both
+	// at once (owner, 2026-12-21). A machine with both gets a control in
+	// that block's head to switch. The reference stands on wells: the
+	// latest events below the lead, and beside it one well with the agents
+	// you can attach to or message, the machine's state, size and meters,
+	// the way in (Open in Workspace, then the connect commands), grants,
+	// details and Destroy, the page's end on a phone too. Resize opens in a
+	// Dialog and Destroy in a ConfirmDialog.
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { toast } from 'svelte-sonner';
 	import {
 		destroyProject,
@@ -49,7 +54,8 @@
 		getUsage,
 		patchProject,
 		listEventsPage,
-		listSays
+		listSays,
+		listWorkspaceThreads
 	} from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
@@ -64,8 +70,7 @@
 	import WaitingCard from '$lib/components/questions/WaitingCard.svelte';
 	import MachineCard, { DISK_SIZES_GB } from '$lib/components/project/MachineCard.svelte';
 	import AgentsCard from '$lib/components/project/AgentsCard.svelte';
-	import StartAgent from '$lib/components/project/StartAgent.svelte';
-	import OpenInClaude from '$lib/components/project/OpenInClaude.svelte';
+	import ThreadsCard from '$lib/components/project/ThreadsCard.svelte';
 	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
 	import {
 		autoMode,
@@ -78,10 +83,14 @@
 		type OnboardingStep
 	} from '$lib/components/project/onboarding';
 	import Conversation from '$lib/components/project/Conversation.svelte';
-	import { AGENT_KINDS, THREAD_READ } from '$lib/thread';
+	import { THREAD_READ, readAgentEvents, splitAgents } from '$lib/thread';
+	import { workspaceThreadCache } from '$lib/workspace/threadCache';
+	import { cachedThreadRows, liveThreadRows } from '$lib/components/project/threads';
+	import { readSide, writeSide, type LeadSide } from '$lib/components/project/leadSide';
+	import type { ThreadSummary } from '$lib/workspace/types';
 	import DetailsList from '$lib/components/project/DetailsList.svelte';
 	import ConnectorsCard from './ConnectorsCard.svelte';
-	import LatestEvents, { LATEST_EVENTS } from '$lib/components/project/LatestEvents.svelte';
+	import LatestEvents, { LATEST_READ } from '$lib/components/project/LatestEvents.svelte';
 	import { useProject } from '$lib/components/project/context.svelte';
 	import { destroyRefusalMessage, projectHostLabel } from '$lib/components/project/host';
 	import { projectsStore } from '$lib/projects.svelte';
@@ -138,15 +147,15 @@
 			!!cache.revisions && (!want || revisions.some((r) => r.revision_id === want));
 		const [qs, ev, smp, revs, sent, replies, oom] = await Promise.all([
 			listProjectQuestions(id).catch(() => [] as Question[]),
-			listEventsPage(id, { limit: LATEST_EVENTS })
+			listEventsPage(id, { limit: LATEST_READ })
 				.then((r) => r.events)
 				.catch(() => undefined),
 			freshSamples ? undefined : getSamples(id, '1h').catch(() => undefined),
 			haveRevision ? revisions : listRevisions(id).catch(() => [] as Revision[]),
 			listSays(id, THREAD_READ).catch(() => [] as Say[]),
-			listEventsPage(id, { limit: THREAD_READ, kinds: [...AGENT_KINDS] })
-				.then((r) => r.events)
-				.catch(() => [] as ProjectEvent[]),
+			readAgentEvents((kinds) =>
+				listEventsPage(id, { limit: THREAD_READ, kinds: [...kinds] }).then((r) => r.events)
+			).catch(() => [] as ProjectEvent[]),
 			listEventsPage(id, { limit: 1, kinds: ['oom_killed'] })
 				.then((r) => r.events)
 				.catch(() => [] as ProjectEvent[])
@@ -181,14 +190,119 @@
 	onMount(() => {
 		void firstLoad();
 		let first = true;
-		return pollWhileVisible(() => {
+		const stop = pollWhileVisible(() => {
 			if (first) {
 				first = false;
 				return;
 			}
 			return refreshSamples();
 		});
+		return () => {
+			stop();
+			threadsRead?.abort();
+			clearTimeout(threadsHold);
+		};
 	});
+
+	// ---- Threads (I-2615) ----
+	// The sample's agents in the two groups the page draws: the ones it can
+	// attach to or message (Agents, Messages), and the ones outside a
+	// terminal, Workspace threads among them (Threads).
+	let split = $derived(splitAgents(project?.state === 'running' ? project.signals?.agents : []));
+	/**
+	 * What a thread read is for: the ids and states of the agents outside a
+	 * terminal. Empty when the page must not ask the guest: no such agent
+	 * (a read would start Workspace's daemon on a terminal-only machine),
+	 * a paused or frozen machine (no read, no wake), a host that is not
+	 * connected.
+	 */
+	let threadsKey = $derived(
+		// A page opened by slug is about to move to the project's id and mount
+		// again (ProjectFrame, ENG-432): that mount reads.
+		!project || project.id !== id || tier || project.host_unreachable
+			? ''
+			: split.outside
+					.map((a) => `${a.agent_id}:${a.state}`)
+					.sort()
+					.join(' ')
+	);
+	/** The guest's own thread list, or undefined while it has given none. */
+	let threads = $state<ThreadSummary[] | undefined>(undefined);
+	/** The first read answered, or its 1.5 seconds passed: a slow guest never holds the page. */
+	let threadsAsked = $state(false);
+	let threadsFor: string | undefined;
+	let threadsRead: AbortController | undefined;
+	let threadsHold: ReturnType<typeof setTimeout> | undefined;
+	// One read when the page opens and one each time that set changes, never
+	// on a timer, so an idle machine's Workspace daemon still exits.
+	$effect(() => {
+		const p = project;
+		const key = threadsKey;
+		if (!p || key === threadsFor) return;
+		threadsFor = key;
+		threadsRead?.abort();
+		if (!key) {
+			threads = undefined;
+			threadsAsked = true;
+			return;
+		}
+		const read = (threadsRead = new AbortController());
+		if (!untrack(() => threadsAsked)) threadsHold = setTimeout(() => (threadsAsked = true), 1_500);
+		void listWorkspaceThreads(p.id, read.signal).then((rows) => {
+			if (read.signal.aborted) return;
+			threads = rows;
+			threadsAsked = true;
+		});
+	});
+	/**
+	 * This browser's own list for the machine (Workspace's cache, I-2100),
+	 * for when the guest gave none: read from storage, never written here.
+	 */
+	let cachedThreads = $derived(
+		project && threads === undefined && split.outside.length > 0
+			? workspaceThreadCache.getMachineSummaries(project.slug)
+			: []
+	);
+
+	// ---- One lead block: Threads or Messages (owner, 2026-12-21) ----
+	// Threads exists only when it has a row to draw: the guest's list, or
+	// this browser's cached one when the guest gave none. A machine with
+	// only threads shows Threads, one with only a conversation shows
+	// Messages, and neither gets a control. A machine with both gets the
+	// two names as one segmented control where the heading would be. It
+	// opens on Threads, on Messages for a link that lands on a message
+	// (`?to=`, `#messages`), else on the side the person last chose for
+	// this project in this browser.
+	/** Whether Messages has a conversation to draw; Conversation says. */
+	let hasMessages = $state(false);
+	let threadView = $derived(
+		threads !== undefined ? liveThreadRows(threads) : cachedThreadRows(cachedThreads)
+	);
+	let hasThreads = $derived(split.outside.length > 0 && threadView.rows.length > 0);
+	let hasBoth = $derived(hasThreads && hasMessages);
+	let picked = $state<LeadSide | undefined>(
+		page.url.searchParams.has('to') || page.url.hash === '#messages' ? 'messages' : readSide(id)
+	);
+	/**
+	 * The side the lead last drew. When the other side arrives after the
+	 * page has painted (a slow guest's list, a machine waking, a first
+	 * notice), the control appears and the reader stays where they are:
+	 * only a press moves them.
+	 */
+	let drawnSide: LeadSide | undefined;
+	let side = $derived.by<LeadSide>(() => {
+		const now = hasBoth ? (picked ?? drawnSide ?? 'threads') : hasThreads ? 'threads' : 'messages';
+		drawnSide = now;
+		return now;
+	});
+	function pick(to: LeadSide) {
+		picked = to;
+		writeSide(id, to);
+	}
+	/** The control's count: the guest's open threads, only when there are more than the rows drawn. */
+	let threadCount = $derived(
+		threads !== undefined && threadView.open > threadView.rows.length ? threadView.open : undefined
+	);
 
 	let revision = $derived(revisions.find((r) => r.revision_id === project?.config_revision_id));
 	$effect(() => {
@@ -413,12 +527,11 @@
 	}
 </script>
 
-{#if !project || !ready}
+{#if !project || !ready || !threadsAsked}
 	<div class="min-h-screen">
 		<LoadState status="loading" onretry={firstLoad} />
 	</div>
 {:else}
-	{@const agents = project.state === 'running' && (project.signals?.agents.length ?? 0) > 0}
 	{@const destroyDesc = temporary
 		? 'You delete the disk and get no snapshot: this machine is temporary.'
 		: project.host_name
@@ -437,7 +550,36 @@
 					onclosed={handleQuestionClosed}
 				/>
 
-				<!-- The agents' conversation: what was said, and the next message. -->
+				<!-- One block: the machine's Workspace threads, each row opening
+				     its thread there, or the agents' conversation with the
+				     next message. A machine with both switches in the head. -->
+				{#snippet sides()}
+					<div class="hk-seg--buttons lead-sides" role="group" data-testid="lead-sides">
+						<button
+							type="button"
+							aria-pressed={side === 'threads'}
+							onclick={() => pick('threads')}
+							>Threads{#if threadCount}<span class="lead-cnt">{threadCount}</span>{/if}</button
+						>
+						<button
+							type="button"
+							aria-pressed={side === 'messages'}
+							onclick={() => pick('messages')}>Messages</button
+						>
+					</div>
+				{/snippet}
+
+				{#if hasThreads && side === 'threads'}
+					<ThreadsCard
+						slug={project.slug}
+						view={threadView}
+						live={threads !== undefined}
+						sides={hasBoth ? sides : undefined}
+					/>
+				{/if}
+
+				<!-- Kept while Threads shows: it holds the draft and says
+				     whether there is a conversation at all. -->
 				<Conversation
 					bind:this={conversation}
 					{project}
@@ -445,6 +587,9 @@
 					initial={thread}
 					pollFailures={ctx.pollFailures}
 					bind:attachWindow
+					bind:holds={hasMessages}
+					shown={side === 'messages'}
+					sides={hasBoth ? sides : undefined}
 				/>
 			</div>
 
@@ -460,19 +605,10 @@
 
 		<aside class="hk-aside" aria-label="Machine and connection">
 			<div class="hk-well">
-				{#if project.state === 'running' && (agents || project.multiplexer !== 'herdr')}
-					<AgentsCard signals={project.signals} {questions} rest={tier}>
-						{#snippet action()}
-							{#if project.multiplexer !== 'herdr'}
-								<StartAgent
-									projectId={id}
-									defaultAgent={project.agent_default}
-									runtime={project.guest_runtime}
-									onstarted={() => void ctx.refresh()}
-								/>
-							{/if}
-						{/snippet}
-					</AgentsCard>
+				<!-- Only while the machine runs an agent this page reaches: an
+				     empty block with no action beside it is a dead end. -->
+				{#if split.listed.length > 0}
+					<AgentsCard agents={split.listed} signals={project.signals} {questions} rest={tier} />
 				{/if}
 
 				<MachineCard
@@ -488,21 +624,18 @@
 				/>
 
 				<section class="hk-section" aria-labelledby="connect-title">
+					<!-- The block's primary action, on the heading's row as Resize is
+					     on Machine's (owner, 2026-12-21). The filled weight is the
+					     page's one primary: while the head holds it (Start,
+					     Restart, Wake) this draws secondary. -->
 					<div class="hk-section-head">
 						<h2 id="connect-title" class="hk-h2-app">Connect</h2>
-						<span class="connect-links">
-							<button
-								type="button"
-								class="hk-link hk-link--solo guide-open"
-								data-testid="onboarding-guide"
-								onclick={() => openGuide('walkthrough')}>Guide</button
-							>
-							<a class="hk-link hk-link--solo" href={resolve('/docs/[slug]', { slug: 'install' })}
-								>Install the CLI</a
-							>
-						</span>
+						<a
+							class="{ctx.headFilled ? 'hk-btn-secondary' : 'hk-btn'} hk-btn-sm"
+							href={resolve('/(workspace)/workspace/[machine]', { machine: project.slug })}
+							data-testid="open-in-workspace">Open in Workspace</a
+						>
 					</div>
-					<OpenInClaude {project} />
 					<CommandList
 						label="Connect"
 						compact
@@ -517,6 +650,18 @@
 							{ command: `repose code ${project.slug}`, what: 'the repose code command' }
 						]}
 					/>
+					<!-- The terminal's own help, as the block's sub-text. -->
+					<p class="hk-field-help connect-sub">
+						<button
+							type="button"
+							class="hk-link guide-open"
+							data-testid="onboarding-guide"
+							onclick={() => openGuide('walkthrough')}>Guide</button
+						><span aria-hidden="true">·</span><a
+							class="hk-link"
+							href={resolve('/docs/[slug]', { slug: 'install' })}>Install the CLI</a
+						>
+					</p>
 				</section>
 
 				<ConnectorsCard bind:this={connectorsCard} projectId={id} slug={project.slug} />
@@ -723,11 +868,29 @@
 	.ov-lead > :global(.hk-section:first-child) {
 		margin-top: 0;
 	}
-	.connect-links {
-		display: inline-flex;
+	/* Guide and Install the CLI as the block's sub-text: muted, with the
+	   underline a link in running text has. */
+	.connect-sub {
+		display: flex;
 		align-items: center;
-		gap: var(--hk-s3);
-		font-size: 0.8125rem;
+		gap: var(--hk-s2);
+		margin-top: var(--hk-s3);
+	}
+	.connect-sub .hk-link {
+		color: inherit;
+	}
+	.connect-sub .hk-link:hover {
+		color: var(--hk-text);
+	}
+	/* The count in the lead's control, as the project list's filter has it. */
+	.lead-cnt {
+		font-size: 0.75rem;
+		font-weight: 400;
+		color: var(--hk-text-3);
+		font-variant-numeric: tabular-nums;
+	}
+	.lead-sides > button[aria-pressed='true'] .lead-cnt {
+		color: var(--hk-text-2);
 	}
 	.guide-open {
 		padding: 0;
@@ -787,7 +950,7 @@
 		padding: 0.625rem 0.75rem;
 		border: 1px solid var(--hk-border);
 		border-radius: var(--hk-radius-6);
-		background: var(--hk-surface);
+		background: var(--hk-field);
 		cursor: pointer;
 		transition:
 			border-color var(--hk-dur-fast) var(--hk-ease),
@@ -807,7 +970,7 @@
 	}
 	.size-card--picked {
 		border-color: var(--hk-text);
-		background: var(--hk-surface-2);
+		background: var(--hk-field-on);
 	}
 	.size-name {
 		font-size: 0.875rem;

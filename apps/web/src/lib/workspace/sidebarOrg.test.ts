@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	assignThreadToGroup,
 	buildGroupsView,
+	buildInboxShelves,
 	buildRecentShelves,
 	compareThreads,
 	createGroup,
@@ -27,14 +28,18 @@ import {
 	resolveFocusRecovery,
 	resolvePrunableMachines,
 	resolveSidebarKeyAction,
+	resolveThreadDetailLine,
 	resolveThreadStatus,
 	saveSidebarOrgState,
 	setGroupCollapsed,
 	SETTLED_INITIAL_PAGE,
 	SETTLED_PAGE_STEP,
 	SIDEBAR_ORG_STORAGE_KEY,
-	sortThreadsForMode,
+	sortThreadsForRail,
+	railPositionForDrop,
+	threadKeyOf,
 	syncActiveThreadVisited,
+	syncInboxThreadMemory,
 	syncThreadStatusMemory,
 	toggleGroupCollapsed,
 	toggleGroupPinned,
@@ -353,16 +358,14 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 		workingSince: {}
 	};
 
-	it('sorts by updated_at or created_at while keeping pinned threads anchored on top', () => {
+	it('keeps a row in place while its agent works, with pinned threads on top', () => {
 		const a = makeThread({
 			id: 'a',
-			pinned: false,
 			updated_at: '2026-12-14T06:50:00Z',
 			created_at: '2026-12-14T01:00:00Z'
 		});
 		const b = makeThread({
 			id: 'b',
-			pinned: false,
 			updated_at: '2026-12-14T06:10:00Z',
 			created_at: '2026-12-14T06:00:00Z'
 		});
@@ -372,10 +375,43 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			updated_at: '2026-12-14T05:00:00Z',
 			created_at: '2026-12-14T02:00:00Z'
 		});
+		expect(sortThreadsForRail([a, b, c]).map((t) => t.id)).toEqual(['c', 'b', 'a']);
 
-		expect(sortThreadsForMode([a, b, c], 'updated_at').map((t) => t.id)).toEqual(['c', 'a', 'b']);
-		expect(sortThreadsForMode([a, b, c], 'created_at').map((t) => t.id)).toEqual(['c', 'b', 'a']);
-		expect(compareThreads(c, a, 'updated_at')).toBeLessThan(0);
+		// New agent activity on the older thread does not move it.
+		const busyA = { ...a, updated_at: '2026-12-14T07:30:00Z', status: 'working' as const };
+		expect(sortThreadsForRail([busyA, b, c]).map((t) => t.id)).toEqual(['c', 'b', 'a']);
+		expect(compareThreads(c, a)).toBeLessThan(0);
+	});
+
+	it('puts a thread that came back from settled at the top', () => {
+		const a = makeThread({ id: 'a', created_at: '2026-12-14T01:00:00Z' });
+		const b = makeThread({ id: 'b', created_at: '2026-12-14T06:00:00Z' });
+		const reopenedA = { ...a, unsettled_at: '2026-12-14T06:30:00Z' };
+		expect(sortThreadsForRail([b, reopenedA]).map((t) => t.id)).toEqual(['a', 'b']);
+	});
+
+	it('places a dropped thread between its new neighbours', () => {
+		const t1 = makeThread({ id: 't1', created_at: '2026-12-14T06:00:00Z' });
+		const t2 = makeThread({ id: 't2', created_at: '2026-12-14T05:00:00Z' });
+		const t3 = makeThread({ id: 't3', created_at: '2026-12-14T04:00:00Z' });
+		const list = sortThreadsForRail([t1, t2, t3]);
+		const key = (t: typeof t1) => threadKeyOf(t);
+
+		const between = railPositionForDrop(list, key(t3), key(t1), 'after');
+		expect(between).not.toBeNull();
+		const moved = sortThreadsForRail([t1, t2, { ...t3, rail_position: between! }]);
+		expect(moved.map((t) => t.id)).toEqual(['t1', 't3', 't2']);
+
+		const top = railPositionForDrop(list, key(t3), key(t1), 'before');
+		const onTop = sortThreadsForRail([t1, t2, { ...t3, rail_position: top! }]);
+		expect(onTop.map((t) => t.id)).toEqual(['t3', 't1', 't2']);
+
+		const bottom = railPositionForDrop(list, key(t1), key(t3), 'after');
+		const atBottom = sortThreadsForRail([{ ...t1, rail_position: bottom! }, t2, t3]);
+		expect(atBottom.map((t) => t.id)).toEqual(['t2', 't3', 't1']);
+
+		// Dropping a row where it already sits changes nothing.
+		expect(railPositionForDrop(list, key(t2), key(t1), 'after')).toBeNull();
 	});
 
 	it('builds Groups mode sections with pinned groups first, attention bubbling, and ungrouped fallback', () => {
@@ -392,14 +428,14 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			makeThread({ id: 't3', status: 'idle', title: 'Standalone note' })
 		];
 
-		const view = buildGroupsView(state.groups, threads, 'updated_at', '', statusCtx);
+		const view = buildGroupsView(state.groups, threads, '', statusCtx);
 		expect(view.sections.map((s) => s.group.name)).toEqual(['Payments', 'Auth']);
 		expect(view.sections[0].attention?.kind).toBe('failed');
 		expect(view.sections[1].attention).toBeNull();
 		expect(view.ungrouped.map((t) => t.id)).toEqual(['t3']);
 
 		// Filtering by group name keeps matching group members.
-		const filtered = buildGroupsView(state.groups, threads, 'updated_at', 'payments', statusCtx);
+		const filtered = buildGroupsView(state.groups, threads, 'payments', statusCtx);
 		expect(filtered.sections.map((s) => s.group.name)).toEqual(['Payments']);
 		expect(filtered.ungrouped).toEqual([]);
 	});
@@ -428,7 +464,7 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			makeThread({ id: 't3', updated_at: '2026-12-14T06:59:59Z' })
 		];
 
-		const view = buildGroupsView(state.groups, threads, 'updated_at', '', statusCtx);
+		const view = buildGroupsView(state.groups, threads, '', statusCtx);
 		expect(view.sections.map((s) => s.group.name)).toEqual(['Alpha', 'Beta Renamed', 'Gamma']);
 		expect(orderedGroups(state.groups).map((g) => g.name)).toEqual([
 			'Alpha',
@@ -474,7 +510,7 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			'Alpha:true',
 			'Beta:false'
 		]);
-		expect(buildGroupsView(state.groups, [], 'updated_at', '', statusCtx).sections.map((s) => s.group.name)).toEqual([
+		expect(buildGroupsView(state.groups, [], '', statusCtx).sections.map((s) => s.group.name)).toEqual([
 			'Gamma',
 			'Alpha',
 			'Beta'
@@ -544,13 +580,13 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			makeThread({ id: 'done1', settled: true, bucket: 'settled' })
 		];
 
-		const withoutWorkingShelf = buildRecentShelves(threads, 'updated_at', false, '', statusCtx);
+		const withoutWorkingShelf = buildRecentShelves(threads, false, '', statusCtx);
 		expect(withoutWorkingShelf.pinned.map((t) => t.id)).toEqual(['pin1']);
 		expect(withoutWorkingShelf.active.map((t) => t.id)).toEqual(['act1', 'wrk1']);
 		expect(withoutWorkingShelf.working).toEqual([]);
 		expect(withoutWorkingShelf.settled.map((t) => t.id)).toEqual(['done1']);
 
-		const withWorkingShelf = buildRecentShelves(threads, 'updated_at', true, '', statusCtx);
+		const withWorkingShelf = buildRecentShelves(threads, true, '', statusCtx);
 		expect(withWorkingShelf.working.map((t) => t.id)).toEqual(['wrk1']);
 		expect(withWorkingShelf.active.map((t) => t.id)).toEqual(['act1']);
 	});
@@ -581,6 +617,127 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 		expect(formatRepoBreadcrumb('/home/dev/kanali-ws-sidebar-ux-9/')).toBe('~/kanali-ws-sidebar-ux-9');
 		expect(formatRepoBreadcrumb('/Users/alex/src/app')).toBe('~/src/app');
 		expect(formatRepoBreadcrumb('/srv/work/repo')).toBe('/srv/work/repo');
+	});
+});
+
+describe('sidebarOrg phone inbox shelves', () => {
+	const nowMs = Date.parse('2026-12-14T07:00:00Z');
+	const visited = Date.parse('2026-12-14T06:30:00Z');
+
+	function ctx(overrides: Partial<StatusContext> = {}): StatusContext {
+		return { nowMs, pendingApprovals: [], visitedAt: {}, workingSince: {}, ...overrides };
+	}
+
+	it('orders shelves by what needs the reader and keeps every thread in exactly one', () => {
+		const threads = [
+			makeThread({ id: 'idle-old', updated_at: '2026-12-10T06:00:00Z' }),
+			makeThread({ id: 'pinned-working', pinned: true, status: 'working', bucket: 'active' }),
+			makeThread({ id: 'working', status: 'working', bucket: 'active' }),
+			makeThread({ id: 'finished', updated_at: '2026-12-14T06:50:00Z' }),
+			makeThread({ id: 'failed', status: 'error', updated_at: '2026-12-14T06:40:00Z' }),
+			makeThread({ id: 'waiting', status: 'needs_you', bucket: 'needs_you' }),
+			makeThread({ id: 'done', settled: true, bucket: 'settled' })
+		];
+		const visitedAt = Object.fromEntries(
+			['idle-old', 'finished', 'failed'].map((id) => [makeThreadKey('kanali', id), visited])
+		);
+		const shelves = buildInboxShelves(threads, ctx({ visitedAt }));
+
+		expect(shelves.pinned.map((t) => t.id)).toEqual(['pinned-working']);
+		expect(shelves.working.map((t) => t.id)).toEqual(['working']);
+		// Waiting on the reader, then failed, then finished.
+		expect(shelves.unread.map((t) => t.id)).toEqual(['waiting', 'failed', 'finished']);
+		expect(shelves.idle.map((t) => t.id)).toEqual(['idle-old']);
+		expect(shelves.settled.map((t) => t.id)).toEqual(['done']);
+		expect(Object.values(shelves).flat()).toHaveLength(threads.length);
+	});
+
+	it('keeps rows in their rail place inside a shelf while agents work', () => {
+		const older = makeThread({ id: 'older', created_at: '2026-12-14T05:00:00Z' });
+		const newer = makeThread({ id: 'newer', created_at: '2026-12-14T05:30:00Z' });
+		const visitedAt = {
+			[makeThreadKey('kanali', 'older')]: nowMs,
+			[makeThreadKey('kanali', 'newer')]: nowMs
+		};
+		const before = buildInboxShelves([older, newer], ctx({ visitedAt }));
+		// The older thread gets fresh activity; its row stays below the newer one.
+		const touched = { ...older, updated_at: '2026-12-14T06:59:00Z' };
+		const after = buildInboxShelves([touched, newer], ctx({ visitedAt }));
+		expect(before.idle.map((t) => t.id)).toEqual(['newer', 'older']);
+		expect(after.idle.map((t) => t.id)).toEqual(['newer', 'older']);
+	});
+
+	it('moves a thread with a pending approval to the top of Unread', () => {
+		const threads = [
+			makeThread({ id: 'finished', updated_at: '2026-12-14T06:50:00Z' }),
+			makeThread({ id: 'asking' })
+		];
+		const shelves = buildInboxShelves(
+			threads,
+			ctx({
+				pendingApprovals: [makeApproval({ thread_id: 'asking' })],
+				visitedAt: { [makeThreadKey('kanali', 'finished')]: visited }
+			})
+		);
+		expect(shelves.unread.map((t) => t.id)).toEqual(['asking', 'finished']);
+		expect(shelves.idle).toEqual([]);
+	});
+
+	it('marks the thread the reader just left as seen once, then unread when it finishes', () => {
+		const key = makeThreadKey('kanali', 'left');
+		const working = makeThread({
+			id: 'left',
+			status: 'working',
+			bucket: 'active',
+			updated_at: '2026-12-14T06:59:00Z'
+		});
+
+		// Arrival: the reader came back to the list from this thread while it works.
+		const arrived = syncInboxThreadMemory(defaultSidebarOrgState(), [working], nowMs, key);
+		expect(arrived.visitedAt[key]).toBe(nowMs);
+
+		// Later, with the list still on screen, the agent finishes.
+		const finishedAt = nowMs + 120_000;
+		const finished = makeThread({ id: 'left', updated_at: '2026-12-14T07:02:00Z' });
+		const later = syncInboxThreadMemory(arrived, [finished], finishedAt);
+		const status = resolveThreadStatus(
+			finished,
+			ctx({
+				nowMs: finishedAt,
+				visitedAt: later.visitedAt,
+				workingSince: later.workingSince,
+				completedUnseenAt: later.completedUnseenAt
+			})
+		);
+		expect(status.kind).toBe('unread_done');
+		expect(
+			buildInboxShelves([finished], ctx({ nowMs: finishedAt, ...later })).unread
+		).toHaveLength(1);
+	});
+
+	it('gives a row a second line only when it has something the title does not say', () => {
+		const working = makeThread({
+			id: 'w',
+			status: 'working',
+			bucket: 'active',
+			status_line: 'Run go test ./...'
+		});
+		const failed = makeThread({
+			id: 'f',
+			status: 'error',
+			status_line: 'exit 1',
+			last_error: 'Antigravity CLI is not signed in.'
+		});
+		const idle = makeThread({ id: 'i', status_line: 'stale text' });
+		const c = ctx({ visitedAt: { [makeThreadKey('kanali', 'i')]: nowMs } });
+
+		expect(resolveThreadDetailLine(working, resolveThreadStatus(working, c))).toBe(
+			'Run go test ./...'
+		);
+		expect(resolveThreadDetailLine(failed, resolveThreadStatus(failed, c))).toBe(
+			'Antigravity CLI is not signed in.'
+		);
+		expect(resolveThreadDetailLine(idle, resolveThreadStatus(idle, c))).toBe('');
 	});
 });
 

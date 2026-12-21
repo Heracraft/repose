@@ -1,4 +1,5 @@
-// The onboarding overlay's state (OnboardingOverlay.svelte, DECISIONS I-2589):
+// The onboarding overlay's state (OnboardingOverlay.svelte, DECISIONS I-2589;
+// I-2611 adds the quick-start mention, which has no state of its own):
 // which mode a project's Overview opens it in, which step it shows, and what
 // this browser has already dismissed. Plain functions, so the page, the dev
 // preview (/design/onboarding) and the tests read one set of rules.

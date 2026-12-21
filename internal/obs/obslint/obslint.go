@@ -127,6 +127,31 @@ func isCLIOutput(rel string) bool {
 	return false
 }
 
+// terminalLoggerFiles may build their own slog text handler: the two binaries a
+// person runs on a laptop, whose stderr is read by that person and shipped
+// nowhere. repose-desktopd is the desktop app's sidecar, and the app shows
+// the daemon's last stderr lines in its crash dialog; `repose-workspace
+// --mode=local` is a documented terminal command, and its hosted unit's
+// stderr stays in the guest's own journal. A JSON line with a component is
+// for Loki, which reads neither (§5 says the same of the CLI). The event
+// and never-log field rules still hold in these files (DECISIONS I-2616).
+var terminalLoggerFiles = map[string]bool{
+	"cmd/repose-desktopd/main.go":  true,
+	"cmd/repose-workspace/main.go": true,
+}
+
+// isDiscardLogger recognises slog.New(slog.DiscardHandler), the fallback of
+// a library whose caller passed no logger and whose binary is none of
+// obs.Components. It writes no line, so there is nothing for a component or
+// a redaction to be missing from.
+func isDiscardLogger(call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || exprString(sel.X) != "slog" || sel.Sel.Name != "New" || len(call.Args) != 1 {
+		return false
+	}
+	return exprString(call.Args[0]) == "slog.DiscardHandler"
+}
+
 // logMethods are the slog.Logger methods a call site uses.
 var logMethods = map[string]bool{
 	"Debug": true, "Info": true, "Warn": true, "Error": true, "Log": true,
@@ -340,7 +365,8 @@ func checkFile(rel string, fset *token.FileSet, f *ast.File) []Finding {
 					add(x.Pos(), RulePrint, fmt.Sprintf("fmt.%s outside a CLI surface; log through internal/obs instead", name))
 				}
 			case pkg == "slog" && (name == "New" || name == "NewJSONHandler" || name == "NewTextHandler" || name == "Default" || name == "SetDefault"):
-				if !inObs {
+				terminal := terminalLoggerFiles[rel] && (name == "New" || name == "NewTextHandler")
+				if !inObs && !terminal && !isDiscardLogger(x) {
 					add(x.Pos(), RuleLoggerCtor, fmt.Sprintf("slog.%s outside internal/obs; use obs.NewLogger so the line carries component and the never-log fields are redacted", name))
 				}
 			case pkg == "prometheus" && (name == "NewRegistry" || name == "NewPedanticRegistry"):

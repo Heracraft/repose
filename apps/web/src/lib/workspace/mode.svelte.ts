@@ -105,6 +105,15 @@ class WorkspaceModeStore {
 		return this.#mode !== 'detecting';
 	}
 
+	/**
+	 * Whether Workspace can ask the account's control plane: the hosted web
+	 * app, or a host that relays it (I-2624). Read it when you need it; a
+	 * host's answer is not reactive.
+	 */
+	get hasAccount(): boolean {
+		return this.isHosted || workspaceHost.transport?.controlPlane?.available() === true;
+	}
+
 	async detect(fetchFn?: typeof fetch): Promise<WorkspaceMode> {
 		const hostMode = workspaceHost.transport?.initialMode?.();
 		if (hostMode === 'local' || hostMode === 'hosted') {

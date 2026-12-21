@@ -417,7 +417,15 @@ func TestPlanStopSkipsSelf(t *testing.T) {
 }
 
 func TestPathsGuardPanicsOutsideTempDir(t *testing.T) {
+	// A prefix sibling of a temp root, which a string-prefix check would
+	// take for inside it. The guard counts everything under /tmp as temp
+	// (isUnderTempDir), so when TMPDIR is itself under /tmp, as the full
+	// suite sets it, TMPDIR's own sibling is inside and /tmp's is the one
+	// outside.
 	outside := filepath.Clean(os.TempDir()) + "2"
+	if strings.HasPrefix(outside, "/tmp/") {
+		outside = "/tmp2"
+	}
 
 	expectPanic := func(t *testing.T, name string, fn func()) {
 		t.Helper()

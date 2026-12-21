@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -153,11 +154,25 @@ func (g *fakeMTLSWorkspaceGateway) handleConn(c net.Conn) {
 	wg.Wait()
 }
 
+// sockDir is a directory short enough for a unix socket path. t.TempDir()
+// carries the test's name, and under a TMPDIR of eleven bytes the longest
+// name here passes the 108 a socket address holds ("bind: invalid
+// argument").
+func sockDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
+}
+
 // startFakeGuestWorkspace starts an HTTP/SSE/WS server on a Unix socket,
 // mimicking the socket-activated repose-workspace guest daemon.
 func startFakeGuestWorkspace(t *testing.T) (sockPath string, gotAuth func() string, gotCookie func() string) {
 	t.Helper()
-	sockPath = filepath.Join(t.TempDir(), "workspace.sock")
+	sockPath = filepath.Join(sockDir(t), "workspace.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -778,7 +793,7 @@ func TestEdgeDialWorkspaceWireProtocol(t *testing.T) {
 // rejected with 502, and a guest emitting Set-Cookie on /pty 101 has Set-Cookie
 // and arbitrary headers stripped while preserving WS frames.
 func TestWorkspaceStreamSecurityRejectsGuestHTMLAndStripsPTYSetCookie(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "evil-workspace.sock")
+	sockPath := filepath.Join(sockDir(t), "evil-workspace.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)

@@ -1,0 +1,105 @@
+#!/bin/sh
+# Fake Claude Code 2.1.332 for agent-login tests and `ops/dev/agent-login-preview up fake`.
+#
+# It prints the login screens captured in ../screens and behaves as the real
+# CLI does up to the point where a login succeeds. No real success screen is
+# known (no login was completed while this was built), so what it prints after
+# a good code is made up on purpose: the manager must reach `done` from the
+# status command alone.
+#
+# A code that starts with GOOD is accepted; anything else is refused. The
+# "logged in" fact is a marker file, $HOME/.fake-agent-login/<agent>, which
+# the status command reads.
+#
+# Environment switches, shared by the three fakes:
+#   FAKE_LOGIN_SLOW_START=N       sleep N seconds before the first line
+#   FAKE_LOGIN_EXIT_EARLY=1       exit 1 before any sign-in URL
+#   FAKE_LOGIN_CHANGED_SCREEN=1   print a screen this repose version does not know
+#   FAKE_LOGIN_URL_TOKEN=T        the one-time value inside the sign-in URL
+#   FAKE_LOGIN_DEVICE_CODE=C      codex: the device code (shape AAAA-AAAAA)
+#   FAKE_LOGIN_DEVICE_AFTER=N     codex: the device login completes after N seconds
+#                                 (never: only on `touch $HOME/.fake-agent-login/codex-approve`)
+#   FAKE_LOGIN_AFTER_CODE=exit    made-up text, exit 0 (default for claude and codex)
+#   FAKE_LOGIN_AFTER_CODE=stay    made-up text, then stay alive (default for agy)
+#   FAKE_LOGIN_AFTER_CODE=nostatus  take the code; the status command never says logged in
+#   FAKE_LOGIN_AFTER_CODE=hang    take the code, print nothing, stay alive, never logged in
+#   FAKE_LOGIN_STATUS_HANG=1      the status command hangs
+state="$HOME/.fake-agent-login"
+marker="$state/claude"
+after="${FAKE_LOGIN_AFTER_CODE:-exit}"
+
+logged_in() { [ -f "$marker" ] && [ "$after" != nostatus ] && [ "$after" != hang ]; }
+
+case "$1 $2" in
+"auth status")
+	[ -n "$FAKE_LOGIN_STATUS_HANG" ] && sleep 600
+	if logged_in; then
+		printf '{\n  "loggedIn": true,\n  "authMethod": "claude.ai",\n  "email": "status-canary-email@fake.invalid",\n  "orgName": "status-canary-org"\n}\n'
+		exit 0
+	fi
+	printf '{\n  "loggedIn": false,\n  "authMethod": "none"\n}\n'
+	exit 1
+	;;
+"auth login")
+	[ -n "$FAKE_LOGIN_SLOW_START" ] && sleep "$FAKE_LOGIN_SLOW_START"
+	if [ -n "$FAKE_LOGIN_EXIT_EARLY" ]; then
+		echo "fake claude: could not reach the sign-in service"
+		exit 1
+	fi
+	token="${FAKE_LOGIN_URL_TOKEN:-fakefakefakefakefakefakefakefakefakefakefak}"
+	echo "Opening browser to sign in…"
+	echo "If the browser didn't open, visit:"
+	if [ -n "$FAKE_LOGIN_CHANGED_SCREEN" ]; then
+		echo "https://claude.ai/login/device?$token"
+	else
+		echo "https://claude.ai/oauth/authorize?$token"
+	fi
+	while :; do
+		printf 'Paste code here if prompted > '
+		IFS= read -r code || exit 130
+		case "$code" in
+		GOOD*)
+			case "$after" in
+			hang) sleep 600 ;;
+			nostatus)
+				echo "fake claude: took the code (made-up text, the status command stays logged out)"
+				exit 0
+				;;
+			esac
+			mkdir -p "$state" && : > "$marker"
+			echo "Signing in…"
+			echo "fake claude: logged in (made-up text, no real success screen is known)"
+			[ "$after" = stay ] && sleep 600
+			exit 0
+			;;
+		*"#"*)
+			echo "Signing in…"
+			echo "Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code."
+			exit 1
+			;;
+		*)
+			echo "That doesn't look like the full code. Copy all of it, including the # in the middle."
+			;;
+		esac
+	done
+	;;
+esac
+
+case "$1" in
+--version | -v)
+	echo "2.1.332 (Claude Code)"
+	exit 0
+	;;
+esac
+
+# Anything else is a turn (claude -p ... --output-format stream-json).
+sid="00000000-0000-4000-8000-00000000fa4e"
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"fake"}\n' "$sid"
+if logged_in; then
+	printf '{"type":"assistant","message":{"id":"msg_fake","type":"message","role":"assistant","model":"fake","content":[{"type":"text","text":"This is the fake Claude Code. You are logged in."}]},"session_id":"%s"}\n' "$sid"
+	printf '{"type":"result","subtype":"success","is_error":false,"result":"This is the fake Claude Code. You are logged in.","session_id":"%s"}\n' "$sid"
+	exit 0
+fi
+printf '{"type":"assistant","message":{"id":"msg_fake","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}]},"error":"authentication_failed","session_id":"%s"}\n' "$sid"
+printf '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","session_id":"%s"}\n' "$sid"
+exit 1

@@ -30,7 +30,7 @@ What this verifies:
 - Live SSE `thread.delta` and `thread.updated` delivery over cloud fallback.
 - Multipart `FormData` PNG attachment upload, chat bubble render, markdown `/fs/raw` render, and live `ETag` overwrite refresh via `git.updated`.
 - Narrow window (`500x800`) composer submission with `Enter`.
-- Deduplicated `MachineInspector` ports (`:4180` Preview, `:5432` TCP, noise ports filtered), `Auto-forward` toggle, and optimistic `Chrome bridge` toggle with zero request storms.
+- `MachineInspector` ports list only the forwards Preview cannot show (`:5432` with its laptop address, noise ports filtered), `Auto-forward` toggle, and optimistic `Chrome bridge` toggle with zero request storms.
 - Machine pause/freeze/wake lifecycle with custom sidebar group key preservation.
 - Renderer `page.reload()` IPC v2 rebind and cold `GET /attachments/:id` hydration.
 

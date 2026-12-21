@@ -88,3 +88,74 @@ func TestWorkspaceAndPreviewRoutes(t *testing.T) {
 	wantErr(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/workspace/stream-ticket", created.Token, nil), http.StatusForbidden, "forbidden")
 	wantErr(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/preview/mint", created.Token, map[string]any{"port": 3000}), http.StatusForbidden, "forbidden")
 }
+
+// The seeded thread list answers only where the api would let a guest
+// answer (DECISIONS I-2615): every refusal the api gives stays in front
+// of it, so a dashboard built against the fake sees the same no.
+func TestWorkspaceThreadSeedKeepsTheRefusals(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+
+	p := mkProject(t, f, tok, "ws-threads", "")
+	other := mkProject(t, f, tok, "ws-none", "")
+	path := "/v1/projects/" + p.ID + "/workspace/threads"
+	f.SetWorkspaceThreads(p.ID, []WorkspaceThread{
+		{ID: "t1", Machine: p.Slug, Title: "one", Agent: "claude", Status: "working", UpdatedAt: "2026-12-21T10:00:00Z"},
+		{ID: "t2", Machine: p.Slug, Title: "two", Agent: "agy", Status: "idle", Settled: true, UpdatedAt: "2026-12-21T09:00:00Z"},
+	})
+
+	r := call(t, f, "GET", path, tok, nil)
+	want(t, r, http.StatusOK)
+	var got struct {
+		Threads []WorkspaceThread `json:"threads"`
+	}
+	r.json(t, &got)
+	if len(got.Threads) != 2 || got.Threads[0].ID != "t1" || !got.Threads[1].Settled {
+		t.Fatalf("seeded threads: %s", r.body)
+	}
+
+	// Only the list is seeded: a write to it, another path and another
+	// project still meet a guest with no daemon.
+	for _, c := range []struct{ method, path string }{
+		{"POST", path},
+		{"GET", "/v1/projects/" + p.ID + "/workspace/threads/t1"},
+		{"GET", "/v1/projects/" + other.ID + "/workspace/threads"},
+	} {
+		r := call(t, f, c.method, c.path, tok, nil)
+		want(t, r, http.StatusServiceUnavailable)
+		if !strings.Contains(string(r.body), `"code":"workspace_unavailable"`) {
+			t.Fatalf("%s %s: %s", c.method, c.path, r.body)
+		}
+	}
+
+	// An API token is refused before the seed.
+	r = call(t, f, "POST", "/v1/me/tokens", tok, map[string]any{"name": "ci", "scopes": []string{"read", "projects"}})
+	want(t, r, http.StatusCreated)
+	var created struct {
+		Token string `json:"token"`
+	}
+	r.json(t, &created)
+	wantErr(t, call(t, f, "GET", path, created.Token, nil), http.StatusForbidden, "forbidden")
+
+	// A resting machine and a stopped one answer 409 with the seed in place.
+	since := f.now()
+	if err := f.SetResting(p.ID, &since); err != nil {
+		t.Fatal(err)
+	}
+	r = call(t, f, "GET", path, tok, nil)
+	want(t, r, http.StatusConflict)
+	if !strings.Contains(string(r.body), `"code":"machine_not_running"`) {
+		t.Fatalf("resting: %s", r.body)
+	}
+	if err := f.SetResting(p.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	opID(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/stop", tok, nil))
+	r = call(t, f, "GET", path, tok, nil)
+	want(t, r, http.StatusConflict)
+
+	// nil removes the seed.
+	opID(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/start", tok, nil))
+	f.SetWorkspaceThreads(p.ID, nil)
+	want(t, call(t, f, "GET", path, tok, nil), http.StatusServiceUnavailable)
+}

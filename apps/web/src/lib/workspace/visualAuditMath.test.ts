@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	compositeOver,
+	isFillStepDown,
 	parseCssColor,
 	srgbChannelDistance,
 	wcagContrastRatio
@@ -27,5 +28,19 @@ describe('workspaceVisualAudit color & contrast math', () => {
 		const separatedCode = parseCssColor('rgb(22, 22, 28)')!;
 		expect(srgbChannelDistance(flatCode, panel)).toBeLessThan(6);
 		expect(srgbChannelDistance(separatedCode, panel)).toBeGreaterThanOrEqual(6);
+	});
+
+	it('flags a neutral control fill that is darker than its dark surface, and nothing else', () => {
+		const dialog = parseCssColor('rgb(17, 17, 19)')!;
+		const page = parseCssColor('rgb(9, 9, 11)')!;
+		const stepUp = compositeOver(parseCssColor('rgb(250 250 250 / 0.03)')!, dialog);
+		expect(isFillStepDown(page, dialog)).toBe(true);
+		expect(isFillStepDown(stepUp, dialog)).toBe(false);
+		expect(isFillStepDown(dialog, dialog)).toBe(false);
+		// An accent fill is a colour choice, and a light theme has its own order.
+		expect(isFillStepDown(parseCssColor('rgb(20, 40, 90)')!, dialog)).toBe(false);
+		expect(
+			isFillStepDown(parseCssColor('rgb(244, 244, 245)')!, parseCssColor('rgb(255, 255, 255)')!)
+		).toBe(false);
 	});
 });

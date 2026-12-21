@@ -419,10 +419,6 @@ async function desktopGroupNames(page: Page): Promise<string[]> {
 	return page.locator('.rail-groups .rail-group-name').allTextContents();
 }
 
-async function mobileGroupNames(page: Page): Promise<string[]> {
-	return page.locator('.mob-section--machines .mob-machine-slug').allTextContents();
-}
-
 async function createDesktopGroup(page: Page, name: string): Promise<void> {
 	await page.getByRole('button', { name: 'New group', exact: true }).click();
 	const input = page.getByLabel('New group name');
@@ -472,7 +468,7 @@ test.describe('Workspace stable group order & manual reordering (I-2351)', () =>
 		await expect(page.locator('.rail-thread-title', { hasText: 'Fix payment webhook' })).toBeVisible();
 
 		// Switch rail to Groups mode
-		await page.getByRole('button', { name: 'View and sort options' }).click();
+		await page.getByRole('button', { name: 'View options' }).click();
 		await page.getByRole('menuitemradio', { name: 'Groups' }).click();
 		await expect(page.getByRole('button', { name: 'New group', exact: true })).toBeVisible();
 
@@ -619,72 +615,5 @@ test.describe('Workspace stable group order & manual reordering (I-2351)', () =>
 		expect(await auditWorkspaceVisualHealth(page), 'desktop light visual audit').toEqual([]);
 		await setColorScheme(page, 'dark');
 		expect(await auditWorkspaceVisualHealth(page), 'desktop dark visual audit').toEqual([]);
-	});
-
-	test('mobile 390x844: creation order stays stable and Move up / Move down in group sheet reorders & persists across reload', async ({
-		page
-	}) => {
-		await page.setViewportSize({ width: 390, height: 844 });
-		await signIn(page, harness.webURL);
-		await page.goto(`${harness.webURL}/workspace/kanali?thread=th-one`);
-		await expect(page.getByRole('button', { name: 'Back to Workspace inbox' })).toBeVisible();
-		await page.getByRole('button', { name: 'Back to Workspace inbox' }).click();
-		await expect(page.getByRole('heading', { name: 'Workspace' })).toBeVisible();
-
-		// Switch mobile inbox to Groups mode via TopHeader More actions sheet.
-		await page.getByRole('button', { name: 'More actions' }).click();
-		await page.getByRole('button', { name: 'Groups', exact: true }).click();
-		await expect(page.getByRole('button', { name: 'New group', exact: true })).toBeVisible();
-
-		for (const name of ['Alpha', 'Beta', 'Gamma']) {
-			await page.getByRole('button', { name: 'New group', exact: true }).click();
-			const input = page.getByLabel('New group name');
-			await input.fill(name);
-			await input.press('Enter');
-			await expect(page.locator('.mob-machine-slug', { hasText: name })).toBeVisible();
-		}
-		expect(await mobileGroupNames(page)).toEqual(['Alpha', 'Beta', 'Gamma']);
-
-		// Open Beta action sheet -> both Move up and Move down are visible with >= 44px touch targets.
-		await page.getByRole('button', { name: 'Group actions for Beta' }).click();
-		const moveUpBtn = page.getByRole('button', { name: 'Move up', exact: true });
-		const moveDownBtn = page.getByRole('button', { name: 'Move down', exact: true });
-		await expect(moveUpBtn).toBeVisible();
-		await expect(moveDownBtn).toBeVisible();
-		const upBox = await moveUpBtn.boundingBox();
-		const downBox = await moveDownBtn.boundingBox();
-		expect(upBox?.height ?? 0).toBeGreaterThanOrEqual(44);
-		expect(downBox?.height ?? 0).toBeGreaterThanOrEqual(44);
-
-		await setColorScheme(page, 'light');
-		await maybeCapture(page, 'mobile-390-light-group-sheet.png');
-		await setColorScheme(page, 'dark');
-		await maybeCapture(page, 'mobile-390-dark-group-sheet.png');
-
-		// Tap Move up -> Beta moves above Alpha.
-		await moveUpBtn.click();
-		expect(await mobileGroupNames(page)).toEqual(['Beta', 'Alpha', 'Gamma']);
-
-		// Tap Gamma actions -> Move up visible, Move down hidden; tap Move up -> [Beta, Gamma, Alpha].
-		await page.getByRole('button', { name: 'Group actions for Gamma' }).click();
-		await expect(page.getByRole('button', { name: 'Move up', exact: true })).toBeVisible();
-		await expect(page.getByRole('button', { name: 'Move down', exact: true })).toHaveCount(0);
-		await page.getByRole('button', { name: 'Move up', exact: true }).click();
-		expect(await mobileGroupNames(page)).toEqual(['Beta', 'Gamma', 'Alpha']);
-
-		// Persist across reload.
-		await page.waitForTimeout(500);
-		await page.reload();
-		const backBtn = page.getByRole('button', { name: 'Back to Workspace inbox' });
-		if (await backBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-			await backBtn.click();
-		}
-		await expect(page.locator('.mob-machine-slug').first()).toBeVisible();
-		expect(await mobileGroupNames(page)).toEqual(['Beta', 'Gamma', 'Alpha']);
-
-		await setColorScheme(page, 'light');
-		expect(await auditWorkspaceVisualHealth(page), 'mobile light visual audit').toEqual([]);
-		await setColorScheme(page, 'dark');
-		expect(await auditWorkspaceVisualHealth(page), 'mobile dark visual audit').toEqual([]);
 	});
 });

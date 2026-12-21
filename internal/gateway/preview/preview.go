@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/previewtoken"
 )
 
@@ -169,7 +170,7 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 	}
 	log := cfg.Log
 	if log == nil {
-		log = slog.New(slog.NewTextHandler(io.Discard, nil))
+		log = obs.Nop(obs.ComponentGateway)
 	}
 	clock := cfg.Clock
 	if clock == nil {

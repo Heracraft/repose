@@ -1,0 +1,151 @@
+#!/bin/sh
+# Fake the Antigravity CLI 1.5.20 for agent-login tests and `ops/dev/agent-login-preview up fake`.
+#
+# It prints the login screens captured in ../screens and behaves as the real
+# CLI does up to the point where a login succeeds. No real success screen is
+# known (no login was completed while this was built), so what it prints after
+# a good code is made up on purpose: the manager must reach `done` from the
+# status command alone.
+#
+# A code that starts with GOOD is accepted; anything else is refused. The
+# "logged in" fact is a marker file, $HOME/.fake-agent-login/<agent>, which
+# the status command reads.
+#
+# Environment switches, shared by the three fakes:
+#   FAKE_LOGIN_SLOW_START=N       sleep N seconds before the first line
+#   FAKE_LOGIN_EXIT_EARLY=1       exit 1 before any sign-in URL
+#   FAKE_LOGIN_CHANGED_SCREEN=1   print a screen this repose version does not know
+#   FAKE_LOGIN_URL_TOKEN=T        the one-time value inside the sign-in URL
+#   FAKE_LOGIN_DEVICE_CODE=C      codex: the device code (shape AAAA-AAAAA)
+#   FAKE_LOGIN_DEVICE_AFTER=N     codex: the device login completes after N seconds
+#                                 (never: only on `touch $HOME/.fake-agent-login/codex-approve`)
+#   FAKE_LOGIN_AFTER_CODE=exit    made-up text, exit 0 (default for claude and codex)
+#   FAKE_LOGIN_AFTER_CODE=stay    made-up text, then stay alive (default for agy)
+#   FAKE_LOGIN_AFTER_CODE=nostatus  take the code; the status command never says logged in
+#   FAKE_LOGIN_AFTER_CODE=hang    take the code, print nothing, stay alive, never logged in
+#   FAKE_LOGIN_STATUS_HANG=1      the status command hangs
+state="$HOME/.fake-agent-login"
+marker="$state/agy"
+after="${FAKE_LOGIN_AFTER_CODE:-stay}"
+
+logged_in() { [ -f "$marker" ] && [ "$after" != nostatus ] && [ "$after" != hang ]; }
+
+clear_screen() { printf '\033[2J\033[H'; }
+
+logo() {
+	echo
+	echo "     ▄▀▀▄"
+	echo "    ▀▀▀▀▀▀"
+	echo "   ▀▀▀▀▀▀▀▀"
+	echo "  ▄▀▀    ▀▀▄"
+	echo " ▄▀▀      ▀▀▄"
+	echo
+}
+
+main_screen() {
+	clear_screen
+	logo
+	echo " fake agy: signed in (made-up screen, no real one is known)"
+	echo
+	echo " > Ask anything"
+	echo
+	echo "  shift+up/down Navigate"
+}
+
+case "$1" in
+models)
+	[ -n "$FAKE_LOGIN_STATUS_HANG" ] && sleep 600
+	echo "Fetching available models..." >&2
+	if logged_in; then
+		echo "fake-model-1"
+		echo "fake-model-2"
+		exit 0
+	fi
+	echo "Error: Please sign in to view available models. Launch the CLI without arguments to sign in." >&2
+	exit 1
+	;;
+--version)
+	echo "1.5.20"
+	exit 0
+	;;
+"") ;;
+*)
+	echo "Error: fake agy does not know: $1" >&2
+	exit 1
+	;;
+esac
+
+[ -n "$FAKE_LOGIN_SLOW_START" ] && sleep "$FAKE_LOGIN_SLOW_START"
+if [ -n "$FAKE_LOGIN_EXIT_EARLY" ]; then
+	echo "Error: fake agy could not start" >&2
+	exit 1
+fi
+if logged_in; then
+	main_screen
+	sleep 600
+	exit 0
+fi
+
+token="${FAKE_LOGIN_URL_TOKEN:-fakefakefakefakefakefakefake}"
+url="https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=${token}.apps.googleusercontent.com&code_challenge=${token}challenge&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.email+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fuserinfo.profile+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcclog+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fexperimentsandconfigs+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Faicode+openid&state=${token}state"
+
+while :; do
+	clear_screen
+	logo
+	echo " Welcome to the Antigravity CLI. You are currently not signed in."
+	echo
+	echo " Select login method:"
+	if [ -n "$FAKE_LOGIN_CHANGED_SCREEN" ]; then
+		echo "   1. Google OAuth"
+		echo " > 2. Use a Google Cloud project"
+		echo "   3. Use an API key"
+	else
+		echo " > 1. Google OAuth"
+		echo "   2. Use a Google Cloud project"
+	fi
+	echo
+	echo "   ↑/↓ Navigate · enter Select"
+	IFS= read -r _key || exit 0
+
+	clear_screen
+	logo
+	echo " Your browser should open automatically. If not:"
+	echo
+	cols=$(stty size 2>/dev/null | cut -d' ' -f2)
+	[ -n "$cols" ] && [ "$cols" -gt 10 ] || cols=80
+	printf '%s\n' "$url" | fold -w "$((cols - 2))" | sed 's/^/ /'
+	echo
+	echo " If you aren't automatically redirected, paste the authorization code below:"
+	echo
+	echo " authorization code..."
+	echo
+	echo "  shift+up/down Navigate"
+	IFS= read -r code || exit 0
+
+	case "$code" in
+	GOOD*)
+		case "$after" in
+		hang) sleep 600 ;;
+		nostatus)
+			clear_screen
+			logo
+			echo " fake agy: took the code (made-up screen, the status command stays logged out)"
+			sleep 600
+			;;
+		esac
+		mkdir -p "$state" && : > "$marker"
+		main_screen
+		[ "$after" = exit ] && exit 0
+		sleep 600
+		exit 0
+		;;
+	esac
+	clear_screen
+	logo
+	echo " Got an error: token exchange failed: oauth2: \"invalid_grant\" \"Malformed auth code.\""
+	echo
+	echo " Press any key to go back."
+	echo
+	echo "  shift+up/down Navigate"
+	IFS= read -r _key || exit 0
+done

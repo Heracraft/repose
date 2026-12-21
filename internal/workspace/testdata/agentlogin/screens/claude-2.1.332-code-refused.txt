@@ -1,0 +1,8 @@
+Opening browser to sign in…
+If the browser didn't open, visit:
+https://claude.ai/oauth/authorize?xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+Paste code here if prompted > bogusbogusbogusbogus#bogusstatebogusstate
+Signing in…
+Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code.
+
+[repose-login-exit 1]
