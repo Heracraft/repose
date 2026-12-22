@@ -19,6 +19,9 @@ func TestIsAutoReadable(t *testing.T) {
 		// AWS sensitive reads, edits, and presets
 		{KindAWS, "s3:read", false},
 		{KindAWS, "s3:read:my-bucket", false},
+		{KindAWS, "s3config:read", false}, // lists object names, shows the bucket policy
+		{KindAWS, "s3config:read:my-bucket", false},
+		{KindAWS, "ec2:read,s3config:read:my-bucket", false},
 		{KindAWS, "dynamodb:read:users", false},
 		{KindAWS, "sqs:read:jobs", false},
 		{KindAWS, "ssm:read:/prod/db", false},

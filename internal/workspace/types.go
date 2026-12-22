@@ -124,34 +124,50 @@ type TriggerOrigin struct {
 }
 
 type ThreadSummary struct {
-	ID            string         `json:"id"`
-	Machine       string         `json:"machine"`
-	Title         string         `json:"title"`
-	Agent         AgentKind      `json:"agent"`
-	Model         string         `json:"model"`
-	Effort        EffortLevel    `json:"effort,omitempty"`
-	Worktree      string         `json:"worktree"`
-	Branch        string         `json:"branch"`
-	AccessMode    AccessMode     `json:"access_mode"`
-	Bucket        ThreadBucket   `json:"bucket"`
+	ID                string         `json:"id"`
+	ParentThreadID    string         `json:"parent_thread_id,omitempty"`
+	IsSubagent        bool           `json:"is_subagent,omitempty"`
+	SubagentRole      string         `json:"subagent_role,omitempty"`
+	Machine           string         `json:"machine"`
+	Title             string         `json:"title"`
+	Agent             AgentKind      `json:"agent"`
+	Model             string         `json:"model"`
+	Effort            EffortLevel    `json:"effort,omitempty"`
+	Worktree          string         `json:"worktree"`
+	Branch            string         `json:"branch"`
+	AccessMode        AccessMode     `json:"access_mode"`
+	Bucket            ThreadBucket   `json:"bucket"`
 	Status            string         `json:"status"`
 	StatusLine        string         `json:"status_line,omitempty"`
 	WaitingBackground bool           `json:"waiting_background,omitempty"`
 	Pinned            bool           `json:"pinned"`
 	Subscribed        bool           `json:"subscribed,omitempty"`
-	Settled       bool           `json:"settled"`
-	TriggerOrigin *TriggerOrigin `json:"trigger_origin,omitempty"`
-	DiffAdditions int            `json:"diff_additions"`
-	DiffDeletions int            `json:"diff_deletions"`
-	TurnCount     int            `json:"turn_count"`
-	ContextTokens int64          `json:"context_tokens"`
-	OutputTokens  int64          `json:"output_tokens"`
-	UpdatedAt     string         `json:"updated_at"`
+	Settled           bool           `json:"settled"`
+	SpawnedBy         string         `json:"spawned_by,omitempty"`
+	TriggerOrigin     *TriggerOrigin `json:"trigger_origin,omitempty"`
+	DiffAdditions     int            `json:"diff_additions"`
+	DiffDeletions     int            `json:"diff_deletions"`
+	TurnCount         int            `json:"turn_count"`
+	ContextTokens     int64          `json:"context_tokens"`
+	OutputTokens      int64          `json:"output_tokens"`
+	// These four are always sent: 0 or false means the agent has not said or
+	// cannot, a missing field means an older daemon
+	// (docs/interfaces/workspace-compaction.md).
+	ContextWindow int64 `json:"context_window"`
+	AutoCompactAt int64 `json:"auto_compact_at"`
+	CanCompact    bool  `json:"can_compact"`
+	CompactFocus  bool  `json:"compact_focus"`
+	// Usage is the agent's account usage as it last said, fullest first.
+	Usage []UsageWindow `json:"usage,omitempty"`
+	// Hold is set while a usage limit keeps the thread waiting
+	// (docs/interfaces/workspace-usage-limits.md).
+	Hold      *UsageHold `json:"hold,omitempty"`
+	UpdatedAt string     `json:"updated_at"`
 	// CreatedAt, UnsettledAt and RailPosition place the thread in the
 	// Workspace rail; agent activity never changes them (DECISIONS I-2621).
-	CreatedAt     string         `json:"created_at,omitempty"`
-	UnsettledAt   string         `json:"unsettled_at,omitempty"`
-	RailPosition  float64        `json:"rail_position,omitempty"`
+	CreatedAt    string  `json:"created_at,omitempty"`
+	UnsettledAt  string  `json:"unsettled_at,omitempty"`
+	RailPosition float64 `json:"rail_position,omitempty"`
 }
 
 type ToolStep struct {
@@ -175,6 +191,34 @@ type ToolStep struct {
 	SubagentRole   string     `json:"subagent_role,omitempty"`
 	SubagentStatus string     `json:"subagent_status,omitempty"`
 	Substeps       []ToolStep `json:"substeps,omitempty"`
+	// Compaction is set on a step whose Kind is "compaction"
+	// (docs/interfaces/workspace-compaction.md).
+	Compaction *Compaction `json:"compaction,omitempty"`
+}
+
+// CompactionState is where a context compaction stands.
+type CompactionState string
+
+const (
+	CompactionRunning CompactionState = "running"
+	CompactionDone    CompactionState = "done"
+	CompactionFailed  CompactionState = "failed"
+	CompactionStopped CompactionState = "stopped"
+)
+
+// Compaction describes one context compaction. The contract, field by field,
+// is docs/interfaces/workspace-compaction.md. Summary quotes the person's
+// conversation: never log it.
+type Compaction struct {
+	State        CompactionState `json:"state"`
+	Trigger      string          `json:"trigger"` // manual | auto
+	Focus        string          `json:"focus,omitempty"`
+	StartedAt    string          `json:"started_at"`
+	DurationMs   int64           `json:"duration_ms,omitempty"`
+	BeforeTokens int64           `json:"before_tokens,omitempty"`
+	AfterTokens  int64           `json:"after_tokens,omitempty"`
+	Summary      string          `json:"summary,omitempty"`
+	Error        string          `json:"error,omitempty"`
 }
 
 // TurnBlock records the chronological interleaving of assistant prose and tool
@@ -231,10 +275,13 @@ type Turn struct {
 	ExecutedModel string           `json:"executed_model,omitempty"`
 	Agent         AgentKind        `json:"agent,omitempty"`
 	Approval      *PendingApproval `json:"approval,omitempty"`
-	// ErrorCode names why the turn failed, when Workspace can act on it. The
-	// only value is "not_logged_in": the agent's CLI ended on its login error
-	// (docs/interfaces/workspace-agent-logins.md).
+	// ErrorCode names why the turn failed, when Workspace can act on it:
+	// "not_logged_in" (docs/interfaces/workspace-agent-logins.md) or
+	// "usage_limit" (docs/interfaces/workspace-usage-limits.md).
 	ErrorCode string `json:"error_code,omitempty"`
+	// Limit is set with ErrorCode "usage_limit"
+	// (docs/interfaces/workspace-usage-limits.md).
+	Limit *UsageLimit `json:"limit,omitempty"`
 }
 
 type QueuedMessage struct {
@@ -306,6 +353,9 @@ type PendingApproval struct {
 	ID               string                    `json:"id"`
 	Machine          string                    `json:"machine"`
 	ThreadID         string                    `json:"thread_id"`
+	SubagentThreadID string                    `json:"subagent_thread_id,omitempty"`
+	SubagentTitle    string                    `json:"subagent_title,omitempty"`
+	SubagentRole     string                    `json:"subagent_role,omitempty"`
 	Kind             string                    `json:"kind"`
 	Connector        string                    `json:"connector,omitempty"`
 	ProviderKind     string                    `json:"provider_kind,omitempty"`
@@ -580,15 +630,38 @@ type LifecycleRequest struct {
 }
 
 type CreateThreadRequest struct {
-	Title       string          `json:"title,omitempty"`
-	Agent       AgentKind       `json:"agent"`
-	Model       string          `json:"model"`
-	Effort      EffortLevel     `json:"effort,omitempty"`
-	Worktree    string          `json:"worktree,omitempty"`
-	AccessMode  AccessMode      `json:"access_mode,omitempty"`
-	Prompt      string          `json:"prompt,omitempty"`
-	Mentions    []string        `json:"mentions,omitempty"`
-	Attachments []AttachmentRef `json:"attachments,omitempty"`
+	Title          string          `json:"title,omitempty"`
+	ParentThreadID string          `json:"parent_thread_id,omitempty"`
+	IsSubagent     bool            `json:"is_subagent,omitempty"`
+	SubagentRole   string          `json:"subagent_role,omitempty"`
+	Agent          AgentKind       `json:"agent"`
+	Model          string          `json:"model"`
+	Effort         EffortLevel     `json:"effort,omitempty"`
+	Worktree       string          `json:"worktree,omitempty"`
+	AccessMode     AccessMode      `json:"access_mode,omitempty"`
+	Prompt         string          `json:"prompt,omitempty"`
+	Mentions       []string        `json:"mentions,omitempty"`
+	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	// SpawnedBy is set only by the internal relay bridge (never trusted from
+	// browser HTTP callers) so delegate_task can bound agent-spawned threads
+	// independently of user-created sidebar threads (I-2632).
+	SpawnedBy string `json:"-"`
+}
+
+// BatchThreadsRequest mutates multiple threads in one coalesced request (I-2632).
+type BatchThreadsRequest struct {
+	Action    string   `json:"action"` // settle | reopen | delete
+	ThreadIDs []string `json:"thread_ids"`
+}
+
+type BatchThreadFailure struct {
+	ID    string `json:"id"`
+	Error string `json:"error"`
+}
+
+type BatchThreadsResponse struct {
+	Succeeded []string             `json:"succeeded"`
+	Failed    []BatchThreadFailure `json:"failed,omitempty"`
 }
 
 type ForkThreadRequest struct {
@@ -603,6 +676,10 @@ type SendMessageRequest struct {
 	Mentions       []string        `json:"mentions,omitempty"`
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
 	PeerOrigin     *PeerOrigin     `json:"-"`
+	hold           *UsageHold      // set by continueHeld: start only while this hold stands
+	note           string          // the new turn's system note
+	taken          []string        // queued messages this one carries
+	again          *rerunOfFailed  // the failed last turn this one replaces
 	ApprovePlan    bool            `json:"approve_plan,omitempty"`
 	NextAccessMode AccessMode      `json:"next_access_mode,omitempty"`
 	FreshSession   bool            `json:"fresh_session,omitempty"`
@@ -644,20 +721,26 @@ type RerunTurnRequest struct {
 	Text        string          `json:"text"`
 	Mentions    []string        `json:"mentions,omitempty"`
 	Attachments []AttachmentRef `json:"attachments,omitempty"`
+	hold        *UsageHold      // set by continueHeld: start only while this hold stands
+	taken       []string        // queued messages this one carries
+	effort      EffortLevel
 }
 
 type UpdateThreadRequest struct {
-	Title      *string      `json:"title,omitempty"`
-	Settled    *bool        `json:"settled,omitempty"`
-	Pinned     *bool        `json:"pinned,omitempty"`
-	Subscribed *bool        `json:"subscribed,omitempty"`
+	Title      *string `json:"title,omitempty"`
+	Settled    *bool   `json:"settled,omitempty"`
+	Pinned     *bool   `json:"pinned,omitempty"`
+	Subscribed *bool   `json:"subscribed,omitempty"`
 	// RailPosition is where the owner dropped the thread in the rail; 0 clears it.
-	RailPosition *float64   `json:"rail_position,omitempty"`
-	Agent      *AgentKind   `json:"agent,omitempty"`
-	Model      *string      `json:"model,omitempty"`
-	Effort     *EffortLevel `json:"effort,omitempty"`
-	Worktree   *string      `json:"worktree,omitempty"`
-	AccessMode *AccessMode  `json:"access_mode,omitempty"`
+	RailPosition *float64     `json:"rail_position,omitempty"`
+	Agent        *AgentKind   `json:"agent,omitempty"`
+	Model        *string      `json:"model,omitempty"`
+	Effort       *EffortLevel `json:"effort,omitempty"`
+	Worktree     *string      `json:"worktree,omitempty"`
+	AccessMode   *AccessMode  `json:"access_mode,omitempty"`
+	// ContinueAfterLimit says whether a thread a usage limit holds goes on by
+	// itself when the limit lifts.
+	ContinueAfterLimit *bool `json:"continue_after_limit,omitempty"`
 }
 
 type GitStageRequest struct {
@@ -737,7 +820,10 @@ type UpdateTriggerRequest struct {
 }
 
 type MachinePreferences struct {
-	NotifyWhenAway           bool        `json:"notify_when_away"`
+	NotifyWhenAway bool `json:"notify_when_away"`
+	// WaitAtLimit keeps a thread a usage limit stopped where it is, until the
+	// person continues it.
+	WaitAtLimit              bool        `json:"wait_at_limit"`
 	NotifyChannelsConfigured bool        `json:"notify_channels_configured"`
 	DefaultAgent             AgentKind   `json:"default_agent,omitempty"`
 	DefaultModel             string      `json:"default_model,omitempty"`
@@ -746,6 +832,7 @@ type MachinePreferences struct {
 
 type MachinePreferencesPatch struct {
 	NotifyWhenAway *bool        `json:"notify_when_away,omitempty"`
+	WaitAtLimit    *bool        `json:"wait_at_limit,omitempty"`
 	DefaultAgent   *AgentKind   `json:"default_agent,omitempty"`
 	DefaultModel   *string      `json:"default_model,omitempty"`
 	DefaultEffort  *EffortLevel `json:"default_effort,omitempty"`

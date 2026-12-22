@@ -14,6 +14,7 @@ import {
 	applyRelayDeliveryUpdate,
 	canSteerPeer,
 	extractTurnSubagents,
+	formatDelegatedSubagentsHeading,
 	formatRelaySendError,
 	formatRelayTimestamp,
 	formatSubagentDuration,
@@ -28,10 +29,11 @@ import {
 	peerReachLabel,
 	peerStateLabel,
 	RELAY_TEXT_MAX_BYTES,
+	selectDelegatedSubagents,
 	upsertRelayMessage,
 	validateRelaySendDraft
 } from './relayUi';
-import type { RelayMessage, RelayPeerAgent, Turn } from './types';
+import type { RelayMessage, RelayPeerAgent, ThreadSummary, Turn } from './types';
 
 function makeTurn(steps: Turn['steps']): Turn {
 	return {
@@ -597,7 +599,7 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 		expect(parsePeerWaitStep(runningWaitStep, [], peers)).toBeNull();
 	});
 
-	it('parses agent_spawn steps into inline spawn disclosures without false positives', () => {
+	it('parses delegate_task steps into inline delegation disclosures without false positives', () => {
 		expect(
 			isPeerSpawnToolStep({ id: 'fp-1', kind: 'read', label: 'Read spawn.go', status: 'ok' })
 		).toBe(false);
@@ -605,31 +607,35 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 			isPeerSpawnToolStep({
 				id: 'fp-2',
 				kind: 'bash',
-				label: 'agent_spawn',
+				label: 'delegate_task',
 				status: 'ok'
 			})
 		).toBe(false);
 
 		const step = {
-			id: 'step-spawn-1',
+			id: 'step-delegate-1',
 			kind: 'other' as const,
-			label: 'repose-agents: agent_spawn',
+			label: 'repose-agents: delegate_task',
 			detail: JSON.stringify({
 				agent: 'codex',
 				title: 'Fix auth race',
+				role: 'builder',
 				prompt: 'Investigate refresh race and add tests.',
 				new_worktree: true,
 				branch: 'feat/fix-auth-race'
 			}),
 			output: JSON.stringify({
 				thread_id: 'thr-spawn-1',
+				parent_thread_id: 'thr-lead',
+				subagent: true,
+				role: 'builder',
 				peer_id: 'ws-spawn-1',
 				name: 'fix-auth-race',
 				title: 'Fix auth race',
 				agent: 'codex',
 				branch: 'feat/fix-auth-race',
 				status: 'working',
-				subscribed: false
+				subscribed: true
 			}),
 			status: 'ok' as const,
 			duration_ms: 420
@@ -645,5 +651,80 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 		expect(parsed?.targetBranch).toBe('feat/fix-auth-race');
 		expect(parsed?.statusLabel).toBe('feat/fix-auth-race');
 		expect(parsed?.body).toBe('Investigate refresh race and add tests.');
+	});
+
+	it('selects and summarizes active delegated subagents for a parent thread', () => {
+		const base: Omit<ThreadSummary, 'id' | 'title' | 'status' | 'bucket' | 'updated_at'> = {
+			machine: 'alpha',
+			agent: 'codex',
+			model: 'gpt-5',
+			worktree: '/home/dev/repo',
+			branch: 'main',
+			access_mode: 'full',
+			pinned: false,
+			settled: false,
+			diff_additions: 0,
+			diff_deletions: 0,
+			turn_count: 1,
+			context_tokens: 0,
+			output_tokens: 0,
+			parent_thread_id: 'thr-parent',
+			is_subagent: true,
+			subagent_role: 'research'
+		};
+		const threads: ThreadSummary[] = [
+			{
+				...base,
+				id: 'thr-done',
+				title: 'Done check',
+				status: 'idle',
+				bucket: 'ready',
+				updated_at: '2026-12-22T00:01:00Z'
+			},
+			{
+				...base,
+				id: 'thr-work',
+				title: 'Running tests',
+				status: 'working',
+				bucket: 'active',
+				subagent_role: 'tester',
+				updated_at: '2026-12-22T00:02:00Z'
+			},
+			{
+				...base,
+				id: 'thr-need',
+				title: 'Needs approval',
+				status: 'needs_you',
+				bucket: 'needs_you',
+				subagent_role: 'builder',
+				updated_at: '2026-12-22T00:00:30Z'
+			},
+			{
+				...base,
+				id: 'thr-settled',
+				title: 'Settled child',
+				status: 'idle',
+				bucket: 'settled',
+				settled: true,
+				updated_at: '2026-12-22T00:03:00Z'
+			},
+			{
+				...base,
+				id: 'thr-other-parent',
+				parent_thread_id: 'thr-other',
+				title: 'Unrelated child',
+				status: 'working',
+				bucket: 'active',
+				updated_at: '2026-12-22T00:04:00Z'
+			}
+		];
+
+		const selected = selectDelegatedSubagents(threads, 'alpha', 'thr-parent');
+		expect(selected.map((t) => t.id)).toEqual(['thr-need', 'thr-work', 'thr-done']);
+		expect(formatDelegatedSubagentsHeading(selected)).toBe('1 subagent working · 1 needs you');
+		expect(formatDelegatedSubagentsHeading([threads[1], threads[0]])).toBe(
+			'1 subagent working · 1 done'
+		);
+		expect(formatDelegatedSubagentsHeading([threads[0]])).toBe('1 subagent done');
 	});
 });

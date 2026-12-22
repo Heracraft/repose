@@ -47,6 +47,35 @@ export function deleteThreadDescription(threadTitle?: string): string {
 	return 'Removes this thread and its conversation history.';
 }
 
+export function deleteThreadsTitle(count: number): string {
+	return count === 1 ? 'Delete 1 thread?' : `Delete ${count} threads?`;
+}
+
+/**
+ * What you lose when you delete the selected threads, with a second sentence when some of
+ * them are working or pinned.
+ */
+export function deleteThreadsDescription(
+	count: number,
+	opts?: { workingCount?: number; pinnedCount?: number }
+): string {
+	const base =
+		count === 1
+			? "Its conversation history is deleted too. This can't be undone."
+			: "Their conversation history is deleted too. This can't be undone.";
+	const working = Math.max(0, opts?.workingCount ?? 0);
+	const pinned = Math.max(0, opts?.pinnedCount ?? 0);
+	if (working === 0 && pinned === 0) return base;
+	if (count === 1) {
+		const states = [working > 0 ? 'working now' : '', pinned > 0 ? 'pinned' : ''].filter(Boolean);
+		return `${base} It is ${states.join(' and ')}.`;
+	}
+	const parts: string[] = [];
+	if (working > 0) parts.push(`${working} ${working === 1 ? 'is' : 'are'} working now`);
+	if (pinned > 0) parts.push(`${pinned} ${pinned === 1 ? 'is' : 'are'} pinned`);
+	return `${base} ${parts.join(' and ')}.`;
+}
+
 export function restoreSnapshotDescription(machineName: string): string {
 	return `Replaces current disk files on ${machineName}.`;
 }

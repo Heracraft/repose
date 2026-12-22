@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_update","compactionId":"msg_1","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_summary_chunk","compactionId":"msg_1","content":{"type":"text","text":"##"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_summary_chunk","compactionId":"msg_1","content":{"type":"text","text":" Objective"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_summary_chunk","compactionId":"msg_1","content":{"type":"text","text":"\n"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_update","compactionId":"msg_1","status":"completed","summary":[{"type":"text","text":"## Objective\nKeep the list of boxes."}]}}}
+{"jsonrpc":"2.0","id":"$id","result":{"stopReason":"end_turn","_meta":{}}}

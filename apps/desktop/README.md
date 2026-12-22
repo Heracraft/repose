@@ -76,6 +76,8 @@ Repose Desktop reads signed manifests from the release-only `Heracraft/repose-de
 - Portable Linux installs apply updates via atomic symlink flip (`current` / `previous`) with automatic rollback if a new build fails two startups before reaching `workspace-ready`.
 - Signed macOS `.app` installs update via Squirrel.Mac over a local loopback feed after verifying the `.zip` SHA-256 against the signed manifest.
 - Package-manager installs (`pacman`, `apt`, `rpm`, `homebrew`) report available versions and show the matching package-manager upgrade command.
+- The portable Linux tarball holds no path with `.asar` in it. `build-linux.sh` leaves Electron's `default_app.asar` out and runs `check-linux-tarball.sh`, which fails the build on one. Repose Desktop 0.1.4 and 0.1.5 cannot unpack such a path, so they could not update to that build.
+- A failed update writes `ota_check_error` to the diagnostics log with a `code` (`network`, `verification`, `install`, `failed`, or the manifest's own code), the `step` it stopped at (`check`, `download`, `verify`, `extract`, `swap`, `handoff`) and, as `errno`, the code name of the error when it has one (`ENOSPC`, `EACCES`). `install` means the download arrived and the machine could not put it in place. The log holds no file path and no error text.
 
 ## Linux GPU and startup diagnostics
 

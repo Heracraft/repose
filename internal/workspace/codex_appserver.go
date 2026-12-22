@@ -53,6 +53,7 @@ type codexTurnSink struct {
 	workDir       string
 	homeDir       string
 	access        AccessMode
+	compacting    bool // the prompt of this turn is /compact
 
 	mu                sync.Mutex
 	turnID            string
@@ -62,6 +63,11 @@ type codexTurnSink struct {
 	hadBackgroundWork bool
 	contextTokens     int64
 	outputTokens      int64
+	compactTurnID     string // Workspace turn a compaction runs on, "" when none does
+	codexTurnID       string // codex's own turn, from turn/started
+	limited           bool   // the last error was the plan's limit
+	spendLimited      bool   // that limit is a spend limit
+	lastErr           string // last `error` without a retry; the turn/completed after it decides
 	errMsg            string
 	cancelled         bool
 	doneCh            chan struct{}
@@ -111,6 +117,25 @@ func (s *codexTurnSink) runningSubagentsLocked() int {
 	return n
 }
 
+// awaitCodexTurnID returns the turn to interrupt. thread/compact/start does
+// not answer with one, so it may still be on its way in turn/started.
+func (s *codexTurnSink) awaitCodexTurnID(known string, wait time.Duration) string {
+	for deadline := time.Now().Add(wait); known == ""; time.Sleep(20 * time.Millisecond) {
+		s.mu.Lock()
+		known = s.codexTurnID
+		s.mu.Unlock()
+		select {
+		case <-s.doneCh:
+			return known
+		default:
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+	}
+	return known
+}
+
 func (s *codexTurnSink) finish(errMsg string, cancelled bool) {
 	s.mu.Lock()
 	if errMsg != "" && s.errMsg == "" {
@@ -134,12 +159,13 @@ type codexAppServerProcess struct {
 
 	nextID atomic.Int64
 
-	mu       sync.Mutex
-	closed   bool
-	pending  map[string]chan codexRPCMessage
-	sinks    map[string]*codexTurnSink // key: codex threadId
-	deadCh   chan struct{}
-	closeErr error
+	mu         sync.Mutex
+	closed     bool
+	pending    map[string]chan codexRPCMessage
+	sinks      map[string]*codexTurnSink // key: codex threadId
+	deadCh     chan struct{}
+	closeErr   error
+	rateLimits codexRateLimits // guarded by mu
 }
 
 // codexAppServerManager owns at most one shared `codex app-server --stdio`
@@ -156,6 +182,7 @@ type codexAppServerManager struct {
 	proc        *codexAppServerProcess
 	activeTurns int
 	idleTimer   *time.Timer
+	retired     []*codexAppServerProcess // from before a login; ends with the last turn
 	sessLocks   map[string]*sync.Mutex
 }
 
@@ -208,10 +235,13 @@ func (m *codexAppServerManager) Close() {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
 	}
-	proc := m.proc
-	m.proc = nil
+	procs := m.retired
+	if m.proc != nil {
+		procs = append(procs, m.proc)
+	}
+	m.proc, m.retired = nil, nil
 	m.mu.Unlock()
-	if proc != nil {
+	for _, proc := range procs {
 		proc.shutdown()
 	}
 }
@@ -230,6 +260,12 @@ func (m *codexAppServerManager) endTurn() {
 	m.mu.Lock()
 	if m.activeTurns > 0 {
 		m.activeTurns--
+	}
+	if m.activeTurns == 0 {
+		for _, old := range m.retired {
+			go old.shutdown()
+		}
+		m.retired = nil
 	}
 	if m.activeTurns == 0 && !m.closed && m.proc != nil && m.idleTimeout > 0 {
 		if m.idleTimer != nil {
@@ -257,6 +293,18 @@ func (m *codexAppServerManager) reapIfIdle() {
 	}
 	m.mu.Unlock()
 	proc.shutdown()
+}
+
+// retire has the next turn start a new process, which reads the login just
+// made. Turns that run now finish on the old one.
+func (m *codexAppServerManager) retire() {
+	m.mu.Lock()
+	if m.activeTurns > 0 && m.proc != nil {
+		m.retired = append(m.retired, m.proc)
+		m.proc = nil
+	}
+	m.mu.Unlock()
+	m.reapIfIdle()
 }
 
 func (m *codexAppServerManager) dropProcess(proc *codexAppServerProcess) {
@@ -578,6 +626,23 @@ func (p *codexAppServerProcess) dispatchMessage(msg codexRPCMessage) {
 	}
 
 	// 3. Server -> Client notifications.
+	if msg.Method == "account/rateLimits/updated" {
+		// It names no thread: the account is every thread's.
+		p.mu.Lock()
+		changed := p.rateLimits.merge(msg.Params)
+		windows, extra := p.rateLimits.windows(), p.rateLimits.credits()
+		sinks := make([]*codexTurnSink, 0, len(p.sinks))
+		for _, s := range p.sinks {
+			sinks = append(sinks, s)
+		}
+		p.mu.Unlock()
+		for _, s := range sinks {
+			if changed && s != nil {
+				s.runner.reportUsage(s.machine, s.threadID, AgentCodex, windows, extra)
+			}
+		}
+		return
+	}
 	if msg.Method != "" && len(msg.Params) > 0 {
 		var head struct {
 			ThreadID string `json:"threadId"`
@@ -848,6 +913,8 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 		}
 		it := ev.Item
 		switch it.Type {
+		case "contextCompaction":
+			s.noteCompaction(completed)
 		case "agentMessage":
 			if completed && strings.TrimSpace(it.Text) != "" {
 				s.mu.Lock()
@@ -1011,55 +1078,141 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 		}
 
 	case "thread/tokenUsage/updated":
+		type usage struct {
+			TotalTokens  int64 `json:"totalTokens"`
+			InputTokens  int64 `json:"inputTokens"`
+			OutputTokens int64 `json:"outputTokens"`
+		}
 		var ev struct {
 			TokenUsage struct {
-				Last struct {
-					InputTokens           int64 `json:"inputTokens"`
-					CachedInputTokens     int64 `json:"cachedInputTokens"`
-					OutputTokens          int64 `json:"outputTokens"`
-					ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
-				} `json:"last"`
+				Total  usage `json:"total"`
+				Last   usage `json:"last"`
+				Window int64 `json:"modelContextWindow"`
 			} `json:"tokenUsage"`
 		}
-		if json.Unmarshal(params, &ev) == nil {
+		if json.Unmarshal(params, &ev) != nil {
+			return
+		}
+		// inputTokens holds the cached part and outputTokens the reasoning, so
+		// totalTokens is the size of the context after this model call.
+		u := ev.TokenUsage
+		size := u.Last.TotalTokens
+		if u.Last.InputTokens == 0 {
+			// No model call. After a compaction codex sends its own estimate,
+			// which leaves the tools out. When the context is full it sets the
+			// total to the window.
+			size = 0
+			if u.Window > 0 && u.Total.TotalTokens == u.Window {
+				size = u.Window
+			}
+		}
+		s.mu.Lock()
+		if s.compactTurnID != "" {
+			size = 0 // the request for the summary, not the thread
+		}
+		if size > 0 {
+			s.contextTokens = size
+		}
+		if u.Last.OutputTokens > 0 {
+			s.outputTokens = u.Last.OutputTokens
+		}
+		activeTID := s.turnID
+		s.mu.Unlock()
+		s.runner.reportContext(s.machine, s.threadID, activeTID, contextReport{Tokens: size, Window: u.Window})
+
+	case "turn/started":
+		var ev struct {
+			Turn struct {
+				ID string `json:"id"`
+			} `json:"turn"`
+		}
+		if json.Unmarshal(params, &ev) == nil && ev.Turn.ID != "" {
 			s.mu.Lock()
-			if c := ev.TokenUsage.Last.InputTokens + ev.TokenUsage.Last.CachedInputTokens; c > 0 {
-				s.contextTokens = c
-			}
-			if out := ev.TokenUsage.Last.OutputTokens + ev.TokenUsage.Last.ReasoningOutputTokens; out > 0 {
-				s.outputTokens = out
-			}
+			s.codexTurnID = ev.Turn.ID
 			s.mu.Unlock()
 		}
 
 	case "turn/completed":
 		var ev struct {
 			Turn struct {
+				ID     string `json:"id"`
 				Status string `json:"status"`
 				Error  *struct {
-					Message string `json:"message"`
+					Message string          `json:"message"`
+					Info    json.RawMessage `json:"codexErrorInfo"`
 				} `json:"error"`
 			} `json:"turn"`
 		}
-		if json.Unmarshal(params, &ev) == nil {
-			errMsg := ""
-			if ev.Turn.Error != nil {
-				errMsg = strings.TrimSpace(ev.Turn.Error.Message)
-			}
-			cancelled := strings.EqualFold(ev.Turn.Status, "interrupted")
-			s.finish(errMsg, cancelled)
-		} else {
-			s.finish("", false)
+		_ = json.Unmarshal(params, &ev)
+		s.mu.Lock()
+		stale := ev.Turn.ID != "" && s.codexTurnID != "" && ev.Turn.ID != s.codexTurnID
+		errMsg := s.lastErr
+		s.mu.Unlock()
+		if stale {
+			return // an earlier turn on this thread that was interrupted
 		}
+		completed := strings.EqualFold(ev.Turn.Status, "completed")
+		if ev.Turn.Error != nil && strings.TrimSpace(ev.Turn.Error.Message) != "" {
+			errMsg = strings.TrimSpace(ev.Turn.Error.Message)
+			kind, _ := codexErrorKind(ev.Turn.Error.Info)
+			s.mu.Lock()
+			s.limited, s.spendLimited = codexLimitKind(kind)
+			s.mu.Unlock()
+		}
+		if completed {
+			errMsg = ""
+		}
+		s.finish(errMsg, strings.EqualFold(ev.Turn.Status, "interrupted"))
 
 	case "error":
 		var ev struct {
-			Message   string `json:"message"`
-			WillRetry bool   `json:"willRetry"`
+			Error struct {
+				Message string          `json:"message"`
+				Info    json.RawMessage `json:"codexErrorInfo"`
+			} `json:"error"`
+			WillRetry bool `json:"willRetry"`
 		}
-		if json.Unmarshal(params, &ev) == nil && !ev.WillRetry && strings.TrimSpace(ev.Message) != "" {
-			s.finish(strings.TrimSpace(ev.Message), false)
+		if json.Unmarshal(params, &ev) != nil {
+			return
 		}
+		kind, status := codexErrorKind(ev.Error.Info)
+		if ev.WillRetry {
+			if isBusyStatus(status) || kind == "serverOverloaded" || kind == "rateLimitExceeded" {
+				s.runner.showAgentRetry(s.machine, s.threadID, s.currentTurnID())
+			}
+			return
+		}
+		// Only turn/completed ends the turn: codex also reports errors that do
+		// not, such as a message it could not steer.
+		if msg := strings.TrimSpace(ev.Error.Message); msg != "" {
+			s.mu.Lock()
+			s.lastErr = msg
+			s.limited, s.spendLimited = codexLimitKind(kind)
+			s.mu.Unlock()
+		}
+	}
+}
+
+// noteCompaction follows codex's contextCompaction item. A failed one gets no
+// item/completed: RunTurn closes it with the turn's error.
+func (s *codexTurnSink) noteCompaction(completed bool) {
+	s.mu.Lock()
+	tid := s.compactTurnID
+	if !completed {
+		tid = s.turnID
+		s.compactTurnID = tid
+	} else {
+		if tid == "" {
+			tid = s.turnID
+		}
+		s.compactTurnID = ""
+		s.contextTokens = 0 // unknown until the next model call
+	}
+	s.mu.Unlock()
+	if completed {
+		s.runner.finishCompaction(s.machine, s.threadID, tid, compactionResult{})
+	} else {
+		s.runner.startCompaction(s.machine, s.threadID, tid, compactionTrigger(s.compacting), "")
 	}
 }
 
@@ -1138,6 +1291,11 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	sandboxMode, sandboxPolicy, approvalPolicy := codexAppServerPolicies(spec.AccessMode)
 	promptText := spec.Prompt
 	codexThreadID := ""
+	_, compacting := compactCommand(spec.Prompt)
+	if compacting && !isSafeSessionID(spec.SessionID) {
+		res.ErrMsg = errTooLittleToCompact
+		return res, nil
+	}
 
 	type threadResp struct {
 		Thread struct {
@@ -1197,6 +1355,11 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			// session intact instead of silently dropping to a fresh thread.
 			res.ErrMsg = conciseCLIError(proc.stderr.String(), "", rerr)
 			return res, nil
+		} else if compacting {
+			// A fresh thread has nothing to compact.
+			res.ErrMsg = compactionErrorText(AgentCodex, "")
+			res.SessionInvalid = !spec.ForkSession
+			return res, nil
 		} else {
 			if rerr != nil && !spec.ForkSession {
 				sessionInvalidFallback = true
@@ -1253,6 +1416,7 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		workDir:       workDir,
 		homeDir:       spec.HomeDir,
 		access:        spec.AccessMode,
+		compacting:    compacting,
 		stepsByID:     make(map[string]ToolStep),
 		stepTurnID:    make(map[string]string),
 		emittedDelta:  make(map[string]bool),
@@ -1261,7 +1425,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 
 	proc.mu.Lock()
 	proc.sinks[codexThreadID] = sink
+	usage, extra := proc.rateLimits.windows(), proc.rateLimits.credits()
 	proc.mu.Unlock()
+	m.runner.reportUsage(machine, threadID, AgentCodex, usage, extra)
 	defer func() {
 		if m.runner != nil {
 			m.runner.setActiveLiveInjector(machine, threadID, sink.currentTurnID(), nil)
@@ -1292,15 +1458,45 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			ID string `json:"id"`
 		} `json:"turn"`
 	}
+	startMethod := "turn/start"
+	if compacting {
+		// It takes no instructions, answers {} and then runs as a turn of its own.
+		startMethod, turnParams = "thread/compact/start", map[string]any{"threadId": codexThreadID}
+	}
+	// interrupt ends the running codex turn and waits briefly for
+	// turn/completed, so the next turn/start does not meet a busy thread.
+	interrupt := func(codexTurnID string) {
+		if tid := sink.awaitCodexTurnID(codexTurnID, 2*time.Second); tid != "" {
+			intCtx, cancelInt := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = proc.call(intCtx, "turn/interrupt", map[string]any{
+				"threadId": codexThreadID,
+				"turnId":   tid,
+			}, nil)
+			cancelInt()
+		}
+		select {
+		case <-sink.doneCh:
+		case <-time.After(3 * time.Second):
+		}
+	}
 	startCtx, cancelStart := context.WithTimeout(ctx, codexAppServerRPCTimeout)
-	startErr := proc.call(startCtx, "turn/start", turnParams, &startRes)
+	startErr := proc.call(startCtx, startMethod, turnParams, &startRes)
 	cancelStart()
 	if startErr != nil {
 		if !proc.isAlive() {
 			m.dropProcess(proc)
 		}
 		if ctx.Err() != nil {
+			if compacting && proc.isAlive() {
+				// codex can have the request already, and then it compacts.
+				interrupt("")
+			}
 			res.Cancelled = true
+			return res, nil
+		}
+		var rpcErr *acpRPCError
+		if compacting && errors.As(startErr, &rpcErr) && rpcErr.Code == -32601 {
+			res.ErrMsg = noNativeCompactionText(AgentCodex)
 			return res, nil
 		}
 		res.ErrMsg = conciseCLIError(proc.stderr.String(), "", startErr)
@@ -1340,20 +1536,7 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	select {
 	case <-sink.doneCh:
 	case <-ctx.Done():
-		if startRes.Turn.ID != "" {
-			intCtx, cancelInt := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = proc.call(intCtx, "turn/interrupt", map[string]any{
-				"threadId": codexThreadID,
-				"turnId":   startRes.Turn.ID,
-			}, nil)
-			cancelInt()
-		}
-		// Wait briefly for turn/completed so a following Steer turn does not
-		// send turn/start while this interrupted turn is still active.
-		select {
-		case <-sink.doneCh:
-		case <-time.After(3 * time.Second):
-		}
+		interrupt(startRes.Turn.ID)
 		res.Cancelled = true
 		return res, nil
 	}
@@ -1369,9 +1552,23 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		stepTurnSnapshot[k] = v
 	}
 	finalTurnID := sink.turnID
+	openCompaction := sink.compactTurnID
+	limited, spend := sink.limited, sink.spendLimited
 	sink.mu.Unlock()
-	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
-		res.SessionInvalid = true
+	if limited && res.ErrMsg != "" && !res.Cancelled {
+		if spend {
+			res.Limit = &UsageLimit{Agent: AgentCodex, Window: "credits"}
+		} else {
+			proc.mu.Lock()
+			res.Limit = proc.rateLimits.limit()
+			proc.mu.Unlock()
+		}
+	}
+	if res.ErrMsg != "" && !res.Cancelled {
+		res.SessionInvalid = isStaleSessionError(res.ErrMsg)
+		if openCompaction != "" {
+			m.runner.failCompaction(machine, threadID, openCompaction, compactionErrorText(AgentCodex, res.ErrMsg))
+		}
 	}
 
 	finalizeRunningStepsByTurn(m.runner, machine, threadID, finalTurnID, stepsSnapshot, stepTurnSnapshot, res.ErrMsg != "")

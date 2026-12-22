@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_update","compactionId":"msg_1","status":"in_progress"}}}
+{"wait":"cancel"}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"compaction_update","compactionId":"msg_1","status":"cancelled","summary":null}}}
+{"jsonrpc":"2.0","id":"$id","result":{"stopReason":"cancelled","_meta":{}}}

@@ -74,9 +74,11 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	var gotWait struct {
 		TimeoutS int `json:"timeout_s"`
 	}
+	var gotListQuery string
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"agents":[{"id":"a1","agent":"codex","name":"w2"}]}`))
+	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, r *http.Request) {
+		gotListQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"agents":[{"id":"a1","agent":"codex","name":"w2"}],"total":1}`))
 	})
 	mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
@@ -86,15 +88,17 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&gotWait)
 		_, _ = w.Write([]byte(`{"kind":"timeout"}`))
 	})
-	var gotSpawn struct {
+	var gotDelegate struct {
 		Agent       string `json:"agent"`
 		Prompt      string `json:"prompt"`
+		Role        string `json:"role"`
 		NewWorktree bool   `json:"new_worktree"`
-		Notify      bool   `json:"notify"`
+		TopLevel    bool   `json:"top_level"`
+		Notify      *bool  `json:"notify"`
 	}
-	mux.HandleFunc("POST /relay/spawn", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&gotSpawn)
-		_, _ = w.Write([]byte(`{"thread_id":"thr-abc123","peer_id":"p1234567890","name":"worker","title":"Worker","agent":"codex","access_mode":"full","status":"working","subscribed":false}`))
+	mux.HandleFunc("POST /relay/delegate", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotDelegate)
+		_, _ = w.Write([]byte(`{"thread_id":"thr-abc123","peer_id":"p1234567890","name":"worker","title":"Worker","role":"builder","agent":"codex","access_mode":"full","status":"working","subagent":true,"subscribed":true}`))
 	})
 	call := session(t, guestd(t, mux))
 
@@ -108,8 +112,12 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 		t.Fatalf("tools = %v", tools)
 	}
 	out, isErr := text(t, call(3, "tools/call", map[string]any{"name": "agents_list"}))
-	if isErr || !strings.Contains(out, `"id":"a1"`) {
-		t.Fatalf("agents_list = %q %v", out, isErr)
+	if isErr || !strings.Contains(out, `"id":"a1"`) || gotListQuery != "" {
+		t.Fatalf("agents_list = %q %v query=%q", out, isErr, gotListQuery)
+	}
+	out, isErr = text(t, call(30, "tools/call", map[string]any{"name": "agents_list", "arguments": map[string]any{"scope": "spawned", "query": "worker", "limit": 10}}))
+	if isErr || gotListQuery != "limit=10&query=worker&scope=spawned" {
+		t.Fatalf("agents_list filtered = %q %v query=%q", out, isErr, gotListQuery)
 	}
 	out, isErr = text(t, call(4, "tools/call", map[string]any{"name": "agent_send", "arguments": map[string]any{"to": "w2", "text": "x"}}))
 	if !isErr || out != "no agent w2 on this machine (available agents: w1 (a1, idle))" {
@@ -119,9 +127,14 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	if out != `{"kind":"timeout"}` || gotWait.TimeoutS != 50 {
 		t.Fatalf("agent_wait = %q, forwarded timeout %d s, want 50 for Codex (60 s tool timeout)", out, gotWait.TimeoutS)
 	}
-	out, isErr = text(t, call(6, "tools/call", map[string]any{"name": "agent_spawn", "arguments": map[string]any{"agent": "codex", "prompt": "fix tests", "new_worktree": true}}))
-	if isErr || !strings.Contains(out, `"thread_id":"thr-abc123"`) || gotSpawn.Agent != "codex" || !gotSpawn.NewWorktree || gotSpawn.Notify {
-		t.Fatalf("agent_spawn = %q (err=%v), gotSpawn=%+v", out, isErr, gotSpawn)
+	out, isErr = text(t, call(6, "tools/call", map[string]any{"name": "delegate_task", "arguments": map[string]any{"agent": "codex", "prompt": "fix tests", "role": "builder", "new_worktree": true}}))
+	if isErr || !strings.Contains(out, `"thread_id":"thr-abc123"`) || gotDelegate.Agent != "codex" || gotDelegate.Role != "builder" || !gotDelegate.NewWorktree || gotDelegate.TopLevel || gotDelegate.Notify != nil {
+		t.Fatalf("delegate_task = %q (err=%v), gotDelegate=%+v", out, isErr, gotDelegate)
+	}
+	// agent_spawn was completely renamed to delegate_task (DECISIONS I-2645).
+	out, isErr = text(t, call(7, "tools/call", map[string]any{"name": "agent_spawn", "arguments": map[string]any{"prompt": "hi"}}))
+	if !isErr || !strings.Contains(out, "delegate_task") {
+		t.Fatalf("removed agent_spawn should fail naming delegate_task, got %q (err=%v)", out, isErr)
 	}
 }
 

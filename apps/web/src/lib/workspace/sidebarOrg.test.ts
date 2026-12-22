@@ -20,7 +20,9 @@ import {
 	moveGroupByStep,
 	orderedGroups,
 	paginateThreads,
-	pruneStaleThreadKeys,
+	pruneGoneThreadKeys,
+	resolveGoneThreadKeys,
+	sidebarOrgThreadKeys,
 	readSidebarOrgWriterRev,
 	renameGroup,
 	reorderGroup,
@@ -334,18 +336,14 @@ describe('sidebarOrg custom groups CRUD, persistence & stale pruning', () => {
 		};
 
 		// Only kanali is loaded: resting-box key stays intact, kanali:deleted is pruned.
-		const scoped = pruneStaleThreadKeys(state, new Set(['kanali:live']), new Set(['kanali']));
+		const gone = new Set(['kanali:deleted', 'resting-box:cached']);
+		const scoped = pruneGoneThreadKeys(state, gone, new Set(['kanali']));
 		expect(scoped.groups.find((g) => g.id === group!.id)?.threadKeys).toEqual([
 			'kanali:live',
 			'resting-box:cached'
 		]);
 		expect(scoped.visitedAt['kanali:deleted']).toBeUndefined();
 		expect(scoped.visitedAt['resting-box:cached']).toBe(30);
-
-		// Full prune removes everything not in liveThreadKeys.
-		const full = pruneStaleThreadKeys(state, new Set(['kanali:live']));
-		expect(full.groups.find((g) => g.id === group!.id)?.threadKeys).toEqual(['kanali:live']);
-		expect(full.visitedAt['resting-box:cached']).toBeUndefined();
 	});
 });
 
@@ -824,6 +822,56 @@ describe('sidebarOrg keyboard tree traversal & focus recovery', () => {
 		];
 		expect(resolveFocusRecovery(nodes, collapsedParent, 'thread:a:t2')).toBe('machine:a');
 	});
+
+	it('does not follow a settled thread down into shelf:settled and keeps sibling position', () => {
+		const prev: SidebarNavNode[] = [
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t1', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t1' },
+			{ id: 'thread:a:t2', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t2' },
+			{ id: 'thread:a:t3', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t3' },
+			{ id: 'shelf:settled', kind: 'shelf-header', expandable: true, expanded: true },
+			{ id: 'thread:a:done0', kind: 'thread', parentId: 'shelf:settled', threadKey: 'a:done0' }
+		];
+
+		// Settling t2 with Done expanded moves t2 into shelf:settled; focus stays on t3 (same index under machine:a).
+		const settledExpandedNext: SidebarNavNode[] = [
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t1', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t1' },
+			{ id: 'thread:a:t3', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t3' },
+			{ id: 'shelf:settled', kind: 'shelf-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t2', kind: 'thread', parentId: 'shelf:settled', threadKey: 'a:t2' },
+			{ id: 'thread:a:done0', kind: 'thread', parentId: 'shelf:settled', threadKey: 'a:done0' }
+		];
+		expect(resolveFocusRecovery(prev, settledExpandedNext, 'thread:a:t2')).toBe('thread:a:t3');
+
+		// Settling the last thread under machine:a stays on t2 (the previous sibling, not t1 at top).
+		const settledLastSiblingNext: SidebarNavNode[] = [
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t1', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t1' },
+			{ id: 'thread:a:t2', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t2' },
+			{ id: 'shelf:settled', kind: 'shelf-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t3', kind: 'thread', parentId: 'shelf:settled', threadKey: 'a:t3' },
+			{ id: 'thread:a:done0', kind: 'thread', parentId: 'shelf:settled', threadKey: 'a:done0' }
+		];
+		expect(resolveFocusRecovery(prev, settledLastSiblingNext, 'thread:a:t3')).toBe('thread:a:t2');
+
+		// In recent mode (no parentId), settling the last active thread stays on remaining non-settled rows, not shelf:settled.
+		const recentPrev: SidebarNavNode[] = [
+			{ id: 'thread:a:t1', kind: 'thread', threadKey: 'a:t1' },
+			{ id: 'thread:a:t2', kind: 'thread', threadKey: 'a:t2' },
+			{ id: 'shelf:settled', kind: 'shelf-header', expandable: true, expanded: false }
+		];
+		const recentNext: SidebarNavNode[] = [
+			{ id: 'thread:a:t1', kind: 'thread', threadKey: 'a:t1' },
+			{ id: 'shelf:settled', kind: 'shelf-header', expandable: true, expanded: false }
+		];
+		expect(resolveFocusRecovery(recentPrev, recentNext, 'thread:a:t2')).toBe('thread:a:t1');
+
+		// Focus already inside shelf:settled remains on that settled thread.
+		expect(resolveFocusRecovery(prev, settledExpandedNext, 'thread:a:done0')).toBe(
+			'thread:a:done0'
+		);
+	});
 });
 
 describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
@@ -861,7 +909,7 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		expect(cleared.completedUnseenAt['kanali:t1']).toBeUndefined();
 	});
 
-	it('P1-2: pruneStaleThreadKeys scoped to queriedMachines preserves unqueried >6th/unreachable running machines', () => {
+	it('P1-2: pruneGoneThreadKeys scoped to queriedMachines preserves unqueried >6th/unreachable running machines', () => {
 		let state = defaultSidebarOrgState();
 		const created = createGroup(
 			state,
@@ -872,7 +920,13 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		state = created.state;
 
 		// Only m1 succeeded in live /threads fetch; m7 (>6th) and m-err (errored) were not queried.
-		const pruned = pruneStaleThreadKeys(state, new Set(['m1:live']), new Set(['m1']));
+		const gone = resolveGoneThreadKeys(
+			new Set(),
+			sidebarOrgThreadKeys(state),
+			[{ machine: 'm1', id: 'live' }],
+			['m1']
+		);
+		const pruned = pruneGoneThreadKeys(state, gone, new Set(['m1']));
 		expect(pruned.groups[0].threadKeys).toEqual([
 			'm1:live',
 			'm7:unqueried-7th',
@@ -1010,9 +1064,9 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		);
 		expect(Array.from(prunable)).toEqual(['awake']);
 
-		// Passing an empty loadedMachines set to pruneStaleThreadKeys preserves all keys untouched.
+		// Passing an empty loadedMachines set to pruneGoneThreadKeys preserves all keys untouched.
 		let state = defaultSidebarOrgState();
 		state = createGroup(state, 'Saved', ['stopped:t1', 'frozen:t2'], 1000).state;
-		expect(pruneStaleThreadKeys(state, new Set(), new Set())).toBe(state);
+		expect(pruneGoneThreadKeys(state, new Set(['stopped:t1']), new Set())).toBe(state);
 	});
 });

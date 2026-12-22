@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -35,6 +36,7 @@ type persistedThreadRecord struct {
 	ForkNext            bool                          `json:"fork_next,omitempty"`
 	PendingPriorContext string                        `json:"pending_prior_context,omitempty"`
 	SkipPriorContext    bool                          `json:"skip_prior_context,omitempty"`
+	WithdrawnMessage    AgentKind                     `json:"withdrawn_message,omitempty"`
 	TitleManual         bool                          `json:"title_manual,omitempty"`
 }
 
@@ -173,6 +175,26 @@ func (s *ThreadStore) LoadIndex(localMachine string) []ThreadSummary {
 		_ = s.SaveIndex(out)
 	}
 	return out
+}
+
+// compactingThreadIDs lists the threads the index holds as compacting. Read it
+// before LoadIndex, which sets them back to idle.
+func (s *ThreadStore) compactingThreadIDs() []string {
+	raw, err := os.ReadFile(s.indexPath())
+	if err != nil {
+		return nil
+	}
+	var idx persistedThreadIndex
+	if json.Unmarshal(raw, &idx) != nil {
+		return nil
+	}
+	var ids []string
+	for _, sum := range idx.Threads {
+		if sum.Status == "working" && sum.StatusLine == compactionStatusLine && isSafeThreadID(sum.ID) {
+			ids = append(ids, sum.ID)
+		}
+	}
+	return ids
 }
 
 // LoadThread loads and crash-reconciles one persisted thread file.
@@ -380,6 +402,7 @@ func reconcilePersistedDetail(td *ThreadDetail) {
 		if turn.Approval != nil && turn.Approval.Status == "pending" {
 			turn.Approval = nil
 		}
+		endCompactionStep(runningCompactionStep(turn), CompactionStopped, -1, "")
 		if turn.Streaming {
 			turn.Streaming = false
 			if strings.TrimSpace(turn.AssistantMD) == "" && strings.TrimSpace(turn.SystemNote) == "" {
@@ -424,4 +447,46 @@ func agentSupportsNativeFork(agent AgentKind) bool {
 	default:
 		return false
 	}
+}
+
+// accountsFilename starts with a dot, which keeps it out of the thread files.
+const accountsFilename = ".accounts.json"
+
+type persistedAccount struct {
+	Windows []UsageWindow `json:"windows"`
+	SaidAt  time.Time     `json:"said_at"`
+	Extra   bool          `json:"extra,omitempty"`
+}
+
+// SaveAccounts keeps what each account last said about its usage.
+func (s *ThreadStore) SaveAccounts(accounts map[string]accountReport) error {
+	doc := make(map[string]persistedAccount, len(accounts))
+	for name, a := range accounts {
+		doc[name] = persistedAccount{Windows: a.windows, SaidAt: a.at, Extra: a.extra}
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, accountsFilename)
+	if err := os.WriteFile(path+".tmp", data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+func (s *ThreadStore) LoadAccounts() map[string]accountReport {
+	out := make(map[string]accountReport)
+	raw, err := os.ReadFile(filepath.Join(s.dir, accountsFilename))
+	if err != nil {
+		return out
+	}
+	var doc map[string]persistedAccount
+	if json.Unmarshal(raw, &doc) != nil {
+		return out
+	}
+	for name, a := range doc {
+		out[name] = accountReport{windows: a.Windows, at: a.SaidAt, extra: a.Extra}
+	}
+	return out
 }

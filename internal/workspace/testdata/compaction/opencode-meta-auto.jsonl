@@ -1,0 +1,5 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"started","messageId":"msg_1","reason":"auto"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"completed","messageId":"msg_1","reason":"auto"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"agent_message_chunk","messageId":"msg_1","content":{"type":"text","text":"ok"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"usage_update","used":23906,"size":30000}}}
+{"jsonrpc":"2.0","id":"$id","result":{"stopReason":"end_turn","usage":{"inputTokens":6214,"outputTokens":2,"totalTokens":23906,"thoughtTokens":26,"cachedReadTokens":17664},"_meta":{}}}

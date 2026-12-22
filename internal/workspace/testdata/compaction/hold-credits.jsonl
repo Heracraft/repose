@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"id":"x1","model":"<synthetic>","content":[{"type":"text","text":"This model needs usage credits"}],"usage":{"input_tokens":0,"output_tokens":0}},"error":"rate_limit","api_error":"model_requires_usage_credits"}
+{"type":"result","subtype":"success","is_error":true,"result":"This model needs usage credits"}

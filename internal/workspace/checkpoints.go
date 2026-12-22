@@ -567,6 +567,44 @@ func (m *checkpointManager) DeleteAllThreadRefs(ctx context.Context, dir, machin
 	return deleteGitRefsBatch(ctx, top, refs)
 }
 
+// DeleteAllThreadsRefs prunes checkpoint refs for multiple threads sharing dir
+// with a single git for-each-ref + git update-ref --stdin pass (I-2632).
+func (m *checkpointManager) DeleteAllThreadsRefs(ctx context.Context, dir, machine string, threadIDs []string) int {
+	if len(threadIDs) == 0 {
+		return 0
+	}
+	top, _, ok := resolveGitDirs(ctx, dir)
+	if !ok {
+		return 0
+	}
+	unlock := m.lockPath(top)
+	defer unlock()
+
+	args := make([]string, 0, 2+len(threadIDs))
+	args = append(args, "for-each-ref", "--format=%(refname)")
+	for _, tid := range threadIDs {
+		if strings.TrimSpace(tid) == "" {
+			continue
+		}
+		args = append(args, checkpointScopePrefix(machine, tid))
+	}
+	if len(args) == 2 {
+		return 0
+	}
+	out, err := runGit(ctx, top, args...)
+	if err != nil {
+		return 0
+	}
+	var refs []string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && isCheckpointRef(line) {
+			refs = append(refs, line)
+		}
+	}
+	return deleteGitRefsBatch(ctx, top, refs)
+}
+
 func deleteGitRefsBatch(ctx context.Context, top string, refs []string) int {
 	if len(refs) == 0 {
 		return 0
@@ -1103,16 +1141,14 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 
 	td.Turns = append([]Turn{}, td.Turns[:req.TurnIndex]...)
 	td.Queue = []QueuedMessage{}
+	td.Hold = nil
 
-	var latestCtx, totalOut int64
+	var totalOut int64
 	var diffAdd, diffDel int
 	for i := range td.Turns {
 		td.Turns[i].Index = i
 		td.Turns[i].Streaming = false
 		td.Turns[i].PlanReady = false
-		if td.Turns[i].ContextTokens > 0 {
-			latestCtx = td.Turns[i].ContextTokens
-		}
 		totalOut += td.Turns[i].OutputTokens
 		for _, st := range td.Turns[i].Steps {
 			if st.Kind == "edit" || st.Kind == "write" {
@@ -1123,7 +1159,7 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 		}
 	}
 	td.TurnCount = len(td.Turns)
-	td.ContextTokens = latestCtx
+	td.ContextTokens = 0 // the next turn opens a new session
 	td.OutputTokens = totalOut
 	td.DiffAdditions = diffAdd
 	td.DiffDeletions = diffDel
@@ -1142,6 +1178,8 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 	delete(s.runner.forkNext, k)
 	delete(s.runner.pendingPriorContext, k)
 	delete(s.runner.skipPriorContext, k)
+	delete(s.runner.withdrawnMessage, k)
+	delete(s.runner.holdTries, k)
 	s.runner.threadGen[k]++
 	s.runner.markPersistDirtyLocked(machine, threadID)
 	detailCopy := cloneThreadDetail(td)
@@ -1158,6 +1196,7 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 
 	s.runner.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	s.runner.publishThread(detailCopy)
+	s.runner.publishUsage(machine)
 	if revertedFiles {
 		s.gitCache.Forget(machine)
 		s.broker.Publish(WorkspaceEvent{Type: "git.updated", Machine: machine})

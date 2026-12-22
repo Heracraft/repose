@@ -47,7 +47,8 @@ interface UpdateStatusWire {
 	upgradeHint?: string;
 	progressPct?: number;
 	error?: string;
-	errorCode?: 'network' | 'verification' | 'failed';
+	errorCode?: 'network' | 'verification' | 'install' | 'failed';
+	errorStep?: 'check' | 'download' | 'verify' | 'extract' | 'swap' | 'handoff';
 	checkedAt?: number;
 	publishedAt?: string;
 	assetSize?: number;

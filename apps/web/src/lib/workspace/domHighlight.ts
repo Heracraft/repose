@@ -277,6 +277,8 @@ export function collectDomSearchRanges(
 		if (scopeAllowsSource(scope, 'reply')) {
 			const replyBlocks = turnEl.querySelectorAll(SEARCHABLE_UNIT_SELECTORS.reply.join(', '));
 			for (const blk of replyBlocks) {
+				// Markdown inside a step (a compaction's summary) belongs to that step.
+				if (blk.closest('.step-item')) continue;
 				scanContainer(blk, turnId, 'reply', undefined, replyNestedStop);
 			}
 		}

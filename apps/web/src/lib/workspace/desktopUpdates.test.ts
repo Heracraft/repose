@@ -168,14 +168,15 @@ describe('updateView', () => {
 
 	it('words each failure from its code and never shows the raw error', () => {
 		const raw = 'HTTP 503 fetching /Heracraft/repose-desktop/releases/download/x/manifest.json';
-		const lines = (['network', 'verification', 'failed', undefined] as const).map((errorCode) => {
+		const codes = ['network', 'verification', 'install', 'failed', undefined] as const;
+		const lines = codes.map((errorCode) => {
 			const view = updateView(status({ phase: 'error', error: raw, errorCode }), NOW);
 			expect(view.tone).toBe('err');
 			expect(view.button?.action).toBe('check');
 			expect(view.line).not.toContain('HTTP');
 			return view.line;
 		});
-		expect(new Set(lines).size).toBe(3);
+		expect(new Set(lines).size).toBe(4);
 	});
 });
 

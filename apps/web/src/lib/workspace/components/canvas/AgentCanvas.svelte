@@ -13,7 +13,22 @@
 		countActiveThreadsForMachine,
 		restartMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { isCompactionNote, isCompactionTurn, showsSystemNote } from '$lib/workspace/compaction';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import {
+		holdGoesItself,
+		holdQueues,
+		holdView,
+		isContinuedTurn,
+		pastLimitView,
+		readyAgents,
+		limitedTurnIndex,
+		threadHold,
+		turnLimit,
+		withoutLimitError,
+		type HoldAction
+	} from '$lib/workspace/usageLimits';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import { isComposerLocked } from '$lib/workspace/newMachine';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
@@ -27,7 +42,12 @@
 		type DomSearchRange
 	} from '$lib/workspace/domHighlight';
 	import { formatFileAnchor } from '$lib/workspace/fs';
-	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
+	import { wakeWords } from '$lib/frozen';
+	import {
+		isMachineTransitional,
+		machineWakeWords,
+		transitionalBannerText
+	} from '$lib/workspace/machineState';
 	import {
 		handleMarkdownClick,
 		renderMarkdown,
@@ -64,6 +84,9 @@
 	import AsideCard from './AsideCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
 	import ComposerBar from './ComposerBar.svelte';
+	import CompactionRow from './CompactionRow.svelte';
+	import DelegatedSubagentsBar from './DelegatedSubagentsBar.svelte';
+	import UsageLimitCard from './UsageLimitCard.svelte';
 	import PeerMessageCard from './PeerMessageCard.svelte';
 	import PeerSendCard from './PeerSendCard.svelte';
 	import PeerWaitCard from './PeerWaitCard.svelte';
@@ -291,6 +314,77 @@
 			agentLogins.find(machine?.slug, kind)?.label ??
 				workspaceStore.agents.find((a) => a.kind === kind)?.label
 		);
+	}
+
+	// The machine's clock, so a browser that runs fast says nothing early.
+	let limitNowMs = $derived(usageAccounts.now(thread?.machine, workspaceStore.nowMs));
+	// While a limit is known to hold the thread, its queue waits with it:
+	// until the daemon continues it, or until the person does.
+	let queueHeld = $derived(holdQueues(thread, limitNowMs));
+	let queueGoesItself = $derived(holdGoesItself(thread));
+
+	// Opening a held thread, or coming back to its tab, asks the agents once
+	// (the daemon allows one read a minute): an account that came back early
+	// then frees the thread at once.
+	let heldKey = $derived(thread && threadHold(thread) ? `${thread.machine}:${thread.id}` : '');
+	$effect(() => {
+		if (!heldKey) return;
+		const machineSlug = heldKey.slice(0, heldKey.indexOf(':'));
+		void usageAccounts.refresh(machineSlug);
+		const onVisible = () => {
+			if (document.visibilityState === 'visible') void usageAccounts.refresh(machineSlug);
+		};
+		document.addEventListener('visibilitychange', onVisible);
+		return () => document.removeEventListener('visibilitychange', onVisible);
+	});
+
+	// The card on the last turn: the thread's hold, or from an older daemon
+	// only the turn's own limit.
+	// The card sits on the last turn a limit ended, past any `!` shell commands
+	// run since: the daemon continues from that turn too.
+	let limitedIdx = $derived(limitedTurnIndex(turns));
+	let lastHoldView = $derived.by(() => {
+		if (!thread || thread.status === 'working') return undefined;
+		const limit = limitedIdx >= 0 ? turnLimit(turns[limitedIdx]) : undefined;
+		const hold = threadHold(thread);
+		if (!limit && !hold) return undefined;
+		const accounts = usageAccounts.list(thread.machine);
+		return holdView({
+			hold,
+			turnLimit: limit,
+			threadAgent: thread.agent,
+			threadModel: thread.model,
+			others: readyAgents(
+				workspaceStore.agents,
+				// One click must not start a turn that fails at the door: offer an
+				// agent the machine reports as logged in, and none the picker leaves out.
+				(kind) =>
+					kind === 'gemini' ||
+					(loginsOn && agentLogins.find(thread.machine, kind)?.login !== 'logged_in'),
+				accounts,
+				limitNowMs
+			),
+			machineStopped: isStopped,
+			nowMs: limitNowMs
+		});
+	});
+
+	let limitActionBusy = $state(false);
+
+	async function runLimitAction(action: HoldAction, turn: Turn, turnIdx: number): Promise<void> {
+		if (action.id === 'rerun') return runTurnAgain(turn, turnIdx);
+		if (action.id === 'switch') return workspaceStore.openModelPicker();
+		if (limitActionBusy) return;
+		limitActionBusy = true;
+		try {
+			if (action.id === 'continue') await workspaceStore.continueThread();
+			else if (action.id === 'continue_with') await workspaceStore.continueThread(action.agent);
+			else await workspaceStore.setContinueAfterLimit(action.id === 'continue_then');
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'The thread did not continue.'));
+		} finally {
+			limitActionBusy = false;
+		}
 	}
 
 	async function runTurnAgain(turn: Turn, turnIdx: number): Promise<void> {
@@ -777,10 +871,15 @@
 		const name = o.trigger_name || o.route || (o.kind === 'webhook' ? 'webhook' : 'schedule');
 		if (o.wake_ms && o.wake_ms > 0) {
 			const wake = o.wake_ms >= 1000 ? `${(o.wake_ms / 1000).toFixed(1)}s` : `${o.wake_ms}ms`;
-			return `Triggered by ${name} · Woke in ${wake}`;
+			return `Triggered by ${name} · Ready in ${wake}`;
 		}
 		return `Triggered by ${name}`;
 	});
+
+	// A message sent now would only wait behind a manual compaction, as the queue already does.
+	let manualCompacting = $derived.by(() =>
+		Boolean(thread?.status === 'working' && lastTurn?.streaming && isCompactionTurn(lastTurn))
+	);
 
 	function hasRealAssistantReply(turn: Turn): boolean {
 		const trimmed = (turn.assistant_md ?? '').trim();
@@ -793,6 +892,7 @@
 		| { kind: 'steps'; id: string; steps: ToolStep[] }
 		| { kind: 'peer_send'; id: string; step: ToolStep }
 		| { kind: 'peer_wait'; id: string; step: ToolStep }
+		| { kind: 'compaction'; id: string; step: ToolStep }
 		| { kind: 'text'; id: string; text: string };
 
 	const turnSegmentsCache = new WeakMap<
@@ -833,7 +933,11 @@
 		};
 
 		const pushStep = (st: ToolStep) => {
-			if (isPeerSendToolStep(st) || isPeerSpawnToolStep(st)) {
+			if (st.kind === 'compaction') {
+				// A compaction is a line of its own where it ran, never a row folded into work.
+				flushSteps();
+				segments.push({ kind: 'compaction', id: `${turn.id}-cmp-${st.id}`, step: st });
+			} else if (isPeerSendToolStep(st) || isPeerSpawnToolStep(st)) {
 				flushSteps();
 				segments.push({
 					kind: 'peer_send',
@@ -1182,6 +1286,7 @@
 	async function wakeMachine(): Promise<void> {
 		if (!machine || waking) return;
 		waking = true;
+		const words = machineWakeWords(machine);
 		try {
 			await workspaceStore.runLifecycle(machine.slug, isStopped ? 'start' : 'wake');
 		} catch (err) {
@@ -1189,10 +1294,7 @@
 			// avoid a duplicate error toast.
 			if (workspaceStore.wakeError?.slug !== machine.slug) {
 				toast.error(
-					formatWorkspaceError(
-						err,
-						isStopped ? 'Failed to start machine' : 'Failed to wake machine'
-					)
+					formatWorkspaceError(err, `Failed to ${words.verb.toLowerCase()} machine`)
 				);
 			}
 		} finally {
@@ -1433,6 +1535,7 @@
 				lastTurn &&
 				!lastTurn.streaming &&
 				!lastTurn.plan_approved &&
+				!isCompactionTurn(lastTurn) &&
 				Boolean(lastTurn.plan_ready)
 		)
 	);
@@ -1593,7 +1696,7 @@
 							<Icons name="alert" size={16} />
 						</span>
 						<h2 class="wake-card-heading">
-							Could not {wakeError.tier === 'frozen' ? 'thaw' : wakeError.tier === 'stopped' ? 'start' : 'wake'}
+							Could not {wakeWords(wakeError.tier).verb.toLowerCase()}
 							<span class="ws-mono">{wakeError.slug}</span>
 						</h2>
 					</div>
@@ -1670,11 +1773,7 @@
 							{/if}
 						</span>
 						<h2 class="wake-card-heading ws-text-shimmer">
-							{wakingState.tier === 'frozen'
-								? `Thawing ${wakingState.slug}…`
-								: wakingState.tier === 'stopped'
-									? `Starting ${wakingState.slug}…`
-									: `Waking ${wakingState.slug}…`}
+							{`${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
 						</h2>
 					</div>
 					{#if wakingState.threadTitle}
@@ -1787,7 +1886,7 @@
 							<span class="ws-text-shimmer">
 								{wakingState.tier === 'frozen'
 									? `Thawing ${wakingState.slug} from saved memory…`
-									: `Waking ${wakingState.slug}…`}
+									: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
 							</span>
 							{#if wakeElapsedSec >= 3}
 								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
@@ -1828,7 +1927,7 @@
 							disabled={waking}
 							onclick={() => void wakeMachine()}
 						>
-							{waking ? 'Waking…' : 'Wake'}
+							{waking ? 'Thawing…' : 'Thaw'}
 						</button>
 					</div>
 				{:else if isPaused && machine}
@@ -1843,7 +1942,7 @@
 							disabled={waking}
 							onclick={() => void wakeMachine()}
 						>
-							{waking ? 'Waking…' : 'Wake'}
+							{waking ? 'Resuming…' : 'Resume'}
 						</button>
 					</div>
 				{:else if machine && isMachineTransitional(machine)}
@@ -1980,16 +2079,18 @@
 
 				{#each turns as turn, turnIdx (turn.id)}
 					{@const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined}
-					{@const suppressSystemNote = Boolean(
-						turn.system_note && prevTurn?.approval && prevTurn.approval.status !== 'pending'
-					)}
+					{@const showNote = showsSystemNote(turn, prevTurn)}
 					{@const isTurnActive = Boolean(
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
 					)}
 					{@const turnSegments = buildTurnSegments(turn)}
 					{@const loginAgent = loginsOn ? turnLoginAgent(turn, thread?.agent) : undefined}
 					{@const holdText = holdsFirstText(turn, isTurnActive)}
-					{@const showReply = hasRealAssistantReply(turn) && !loginAgent}
+					{@const limit = turnLimit(turn)}
+					{@const showReply =
+						hasRealAssistantReply(turn) &&
+						!loginAgent &&
+						(!limit || Boolean(withoutLimitError(turn.assistant_md ?? '').trim()))}
 					{@const turnPausedForApproval = Boolean(
 						turn.approval?.status === 'pending' ||
 							(turnIdx === turns.length - 1 &&
@@ -2011,14 +2112,21 @@
 						data-turn-id={turn.id}
 					>
 						{#if turn.system_note}
-							{#if !suppressSystemNote}
+							{#if showNote}
 								<div class="system-note-line">
-									<span class="system-note-check" aria-hidden="true">
-										<Icons name="check" size={12} />
-									</span>
+									{#if !isTurnActive && !isCompactionNote(turn.system_note)}
+										<span class="system-note-check" aria-hidden="true">
+											<Icons name="check" size={12} />
+										</span>
+									{/if}
 									<span>{turn.system_note}</span>
 								</div>
 							{/if}
+						{/if}
+						<!-- The turn that went on after a limit carries what the person wrote
+						     meanwhile: their bubble, under the note. -->
+						{#if turn.system_note && !(isContinuedTurn(turn) && turn.prompt)}
+							<!-- the note stands alone -->
 						{:else if peerTurn}
 							<PeerMessageCard {turn} peer={peerTurn} machine={thread?.machine} />
 						{:else if turn.prompt || (turn.attachments && turn.attachments.length > 0)}
@@ -2276,6 +2384,23 @@
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
 									focusStepRequest={foldFocus?.turnId === turn.id ? foldFocus : null}
 								/>
+							{:else if seg.kind === 'compaction'}
+								<CompactionRow
+									step={turn.steps.find((st) => st.id === seg.step.id) ?? seg.step}
+									live={isTurnActive}
+									focusRequest={foldFocus?.turnId === turn.id ? foldFocus : null}
+								>
+									{#snippet summary(md: string)}
+										<div class="ws-md">
+											{#each splitAssistantMarkdownBlocks(md) as block, blockIdx (blockIdx)}
+												<div class="ws-md-block">
+													<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+													{@html renderAssistantMarkdown(block)}
+												</div>
+											{/each}
+										</div>
+									{/snippet}
+								</CompactionRow>
 							{:else if seg.kind === 'peer_send'}
 								<PeerSendCard step={seg.step} machine={thread?.machine} />
 							{:else if seg.kind === 'peer_wait'}
@@ -2286,7 +2411,9 @@
 									? ''
 									: loginAgent
 										? withoutLoginError(seg.text, turn.steps.length > 0)
-										: seg.text}
+										: limit
+											? withoutLimitError(seg.text)
+											: seg.text}
 								{@const mdBlocks = segText ? splitAssistantMarkdownBlocks(segText) : []}
 								{#if mdBlocks.length > 0}
 									<div class="ws-md">
@@ -2330,6 +2457,27 @@
 									})}
 								onRunAgain={() => void runTurnAgain(turn, turnIdx)}
 							/>
+						{/if}
+
+						{#if limit}
+							{@const limitAgent = limit.agent ?? turn.agent ?? thread?.agent ?? 'claude'}
+							{@const isLastTurn = turnIdx === limitedIdx}
+							{#if isLastTurn && lastHoldView}
+								<UsageLimitCard
+									view={lastHoldView}
+									agent={limitAgent}
+									last
+									busy={limitActionBusy || rerunningTurnId === turn.id}
+									onShowUsage={() => workspaceStore.openModelPicker()}
+									onAction={(action) => void runLimitAction(action, turn, turnIdx)}
+								/>
+							{:else if !isLastTurn || thread?.status !== 'working'}
+								<UsageLimitCard
+									view={pastLimitView(limit)}
+									agent={limitAgent}
+									onAction={() => {}}
+								/>
+							{/if}
 						{/if}
 
 						{#if turn.approval}
@@ -2473,7 +2621,13 @@
 				{#if thread && queue.length > 0}
 					<div class="queue-stack" aria-label="Queued follow-up messages">
 						<div class="queue-head">
-							<span>Up next ({queue.length})</span>
+							<span>
+								{queueHeld
+									? queueGoesItself
+										? `Waiting for the limit (${queue.length})`
+										: `Waiting for you to continue (${queue.length})`
+									: `Up next (${queue.length})`}
+							</span>
 							<span class="queue-recall-hint">{formatShortcut('⌥↑')} edit latest</span>
 						</div>
 						{#each queue as item (item.id)}
@@ -2488,18 +2642,20 @@
 									{item.text}
 								</button>
 								<div class="queue-actions">
-									<button
-										type="button"
-										class="queue-btn ws-interactive"
-										aria-label="Send now"
-										title="Send now"
-										onclick={() => void sendQueuedNow(item)}
-									>
-										<span class="queue-btn-ico" aria-hidden="true">
-											<Icons name="arrow-up" size={14} />
-										</span>
-										<span class="queue-btn-txt">Send now</span>
-									</button>
+									{#if !manualCompacting}
+										<button
+											type="button"
+											class="queue-btn ws-interactive"
+											aria-label="Send now"
+											title="Send now"
+											onclick={() => void sendQueuedNow(item)}
+										>
+											<span class="queue-btn-ico" aria-hidden="true">
+												<Icons name="arrow-up" size={14} />
+											</span>
+											<span class="queue-btn-txt">Send now</span>
+										</button>
+									{/if}
 									<button
 										type="button"
 										class="queue-btn queue-btn--edit ws-interactive"
@@ -2589,7 +2745,7 @@
 							<span class="ws-text-shimmer">
 								{wakingState.tier === 'frozen'
 									? `Thawing ${wakingState.slug} from saved memory…`
-									: `Waking ${wakingState.slug}…`}
+									: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
 							</span>
 							{#if wakeElapsedSec >= 3}
 								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
@@ -2630,7 +2786,7 @@
 							disabled={waking}
 							onclick={() => void wakeMachine()}
 						>
-							{waking ? 'Waking…' : 'Wake'}
+							{waking ? 'Thawing…' : 'Thaw'}
 						</button>
 					</div>
 				{:else if isPaused && machine}
@@ -2645,7 +2801,7 @@
 							disabled={waking}
 							onclick={() => void wakeMachine()}
 						>
-							{waking ? 'Waking…' : 'Wake'}
+							{waking ? 'Resuming…' : 'Resume'}
 						</button>
 					</div>
 				{:else if machine && isMachineTransitional(machine)}
@@ -2657,6 +2813,7 @@
 					</div>
 				{/if}
 
+				<DelegatedSubagentsBar />
 				<AsideCard />
 				<ComposerBar onPreviewImage={openLightbox} />
 			</div>

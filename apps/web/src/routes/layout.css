@@ -386,7 +386,9 @@
 	--info-bg: var(--hk-surface);
 	--info-border: var(--hk-border);
 	--info-text: var(--hk-text);
-	--error-bg: var(--hk-err-wash);
+	/* The wash is translucent in the dark and a toast floats over the page,
+	   so it sits on the surface colour. */
+	--error-bg: linear-gradient(var(--hk-err-wash), var(--hk-err-wash)) var(--hk-surface);
 	--error-border: transparent;
 	--error-text: var(--hk-err);
 	--border-radius: var(--hk-radius);
@@ -408,8 +410,10 @@
 	border-radius: var(--hk-radius-7);
 }
 :root [data-sonner-toaster] [data-sonner-toast][data-styled='true'][data-type='error'] {
-	background: var(--hk-err-wash);
+	background: var(--error-bg);
 	border-color: transparent;
+	/* --hk-shadow-pop has a neutral 1px ring in the dark; red takes none. */
+	box-shadow: 0 8px 24px -6px rgb(0 0 0 / 0.12);
 	color: var(--hk-err);
 }
 :root

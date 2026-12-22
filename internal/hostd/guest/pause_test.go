@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -141,8 +140,12 @@ func timerExec(t time.Time) func([]string) *guestdv1.ExecResult {
 		if len(argv) < 3 || !strings.Contains(argv[2], ".timer") {
 			return nil
 		}
-		out := "NextElapseUSecRealtime=0\nNextElapseUSecRealtime=" +
-			strconv.FormatInt(t.UnixMicro(), 10) + "\n"
+		// systemd 255's own words. The package's daily timer is sooner and
+		// does not count.
+		date := func(t time.Time) string { return t.UTC().Format("Mon 2006-01-02 15:04:05 MST") }
+		out := "NextElapseUSecRealtime=" + date(t.Add(-time.Hour)) + "\nFragmentPath=/usr/lib/systemd/system/man-db.timer\n\n" +
+			"NextElapseUSecRealtime=\nFragmentPath=/etc/systemd/system/repose-tmux-save.timer\n\n" +
+			"NextElapseUSecRealtime=" + date(t) + "\nFragmentPath=/home/dev/.config/systemd/user/mine.timer\n"
 		return &guestdv1.ExecResult{ExitCode: 0, Stdout: []byte(out)}
 	}
 }
@@ -151,7 +154,7 @@ func timerExec(t time.Time) func([]string) *guestdv1.ExecResult {
 // elapse is recorded so the wake can be armed on it.
 func TestPauseRecordsTheNextTimer(t *testing.T) {
 	h := newHarness(t, nil)
-	due := time.Now().Add(90 * time.Minute).Truncate(time.Microsecond)
+	due := time.Now().Add(90 * time.Minute).Truncate(time.Second)
 	h.gopts.OnExec = timerExec(due)
 	h.create(gid1)
 	h.pauseOK(gid1)

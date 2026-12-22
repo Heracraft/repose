@@ -13,10 +13,10 @@ order: 31
 | Plus | 16 GB           | 250 GB | 2 TB           |
 | Pro  | 32 GB           | 500 GB | 4 TB           |
 
-- A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start or wake past the total is refused, and `repose run`, `repose start`, the dashboard, and Workspace offer to freeze a running machine and open the target (or stop one when freezing is unavailable).
+- A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start or thaw past the total is refused, and `repose run`, `repose start`, the dashboard, and Workspace offer to freeze a running machine and open the target (or stop one when freezing is unavailable).
 - Disk counts every project, running or stopped. Past it, you can't add a project or grow a disk, and your machines keep running.
 - Machines on [hardware you own](/docs/billing#your-own-hardware) are limited by that host, not by the plan.
-- Unpaid [cardless Solo trials](/docs/billing#cardless-solo-trial) use 8 GB running memory, 50 GB disk, and a 25 GB hard egress cap. Free trials share up to 20% of fleet seats so paying subscribers keep capacity.
+- Unpaid [cardless Solo trials](/docs/billing#cardless-solo-trial) use 8 GB running memory, 50 GB disk, and a 25 GB hard egress cap.
 
 ## Egress
 

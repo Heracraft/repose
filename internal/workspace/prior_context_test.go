@@ -170,11 +170,11 @@ func TestPriorContextSummaryHandlesEmptyAndSystemNoteTurns(t *testing.T) {
 	if strings.Contains(summary, "earlier turns omitted") {
 		t.Fatalf("header must not claim earlier turns were omitted when only empty turns were skipped:\n%s", summary)
 	}
-	if !strings.Contains(summary, "Context summary from earlier in this Workspace thread (turns 2..3):\n") {
+	if !strings.Contains(summary, "Context summary from earlier in this Workspace thread (turns 3..3):\n") {
 		t.Fatalf("expected accurate non-omitted range header, got:\n%s", summary)
 	}
-	if !strings.Contains(summary, "Turn 2 — Context compacted\nAssistant: Compacted 10 turns.") {
-		t.Fatalf("expected system-note turn rendered cleanly:\n%s", summary)
+	if strings.Contains(summary, "Compacted 10 turns.") {
+		t.Fatalf("a compaction notice is not conversation:\n%s", summary)
 	}
 }
 
@@ -323,101 +323,6 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}'
 	}
 	if strings.Contains(invocation, "Prompt #1 ") {
 		t.Fatalf("expected oldest turns omitted rather than keeping head:\n%s", invocation)
-	}
-}
-
-func TestCompactThreadClearsSkipFlagAndRestoresSummaryOnFailedNextTurn(t *testing.T) {
-	binDir := t.TempDir()
-	argsLog := filepath.Join(t.TempDir(), "codex-compact-args.log")
-	failFlag := filepath.Join(t.TempDir(), "fail-once")
-	if err := os.WriteFile(failFlag, []byte("1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fakeCodex := `#!/usr/bin/env bash
-if [ "$1" = "app-server" ]; then
-  exit 1
-fi
-printf '===INVOCATION===\n%s\n' "$*" >> "` + argsLog + `"
-if [ -f "` + failFlag + `" ]; then
-  rm -f "` + failFlag + `"
-  echo "transient failure" >&2
-  exit 1
-fi
-echo '{"type":"thread.started","thread_id":"cx-compact-live"}'
-echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Recovered with compacted summary."}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":10}}'
-`
-	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-
-	srv := NewServer(Config{
-		RepoRoot:      t.TempDir(),
-		HomeDir:       t.TempDir(),
-		AttachmentDir: t.TempDir(),
-		Demo:          false,
-	})
-	defer srv.Close()
-	local := srv.fleet.LocalSlug()
-
-	waitIdle := func(id string) {
-		t.Helper()
-		dl := time.Now().Add(4 * time.Second)
-		for time.Now().Before(dl) {
-			got, err := srv.runner.GetThread(context.Background(), local, id)
-			if err == nil && got.Status != "working" {
-				return
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
-		t.Fatalf("timed out waiting for thread %s to go idle", id)
-	}
-
-	td, err := srv.runner.CreateThread(context.Background(), local, CreateThreadRequest{
-		Agent:      AgentCodex,
-		AccessMode: AccessFull,
-		Title:      "Compact restore test",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	k := threadKey(local, td.ID)
-	srv.runner.mu.Lock()
-	srv.runner.managed[k].Turns = []Turn{
-		{ID: "t1", Index: 0, Prompt: "Refactor auth", AssistantMD: "Auth routes updated.", EditedFiles: []string{"internal/auth/routes.go"}},
-	}
-	srv.runner.managed[k].TurnCount = 1
-	// Stale /clear flag must be cleared by CompactThread.
-	srv.runner.skipPriorContext[k] = true
-	srv.runner.mu.Unlock()
-
-	if _, err := srv.runner.CompactThread(context.Background(), local, td.ID, "keep auth routes"); err != nil {
-		t.Fatalf("CompactThread: %v", err)
-	}
-
-	// First turn after compact fails: pending compacted summary must be restored for retry.
-	if _, err := srv.runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "Continue", Mode: "send"}); err != nil {
-		t.Fatalf("SendMessage(1): %v", err)
-	}
-	waitIdle(td.ID)
-
-	// Retry turn succeeds and must still receive the compacted summary + focus instruction.
-	if _, err := srv.runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "Continue retry", Mode: "send"}); err != nil {
-		t.Fatalf("SendMessage(2): %v", err)
-	}
-	waitIdle(td.ID)
-
-	rawLog, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	invocations := strings.Split(strings.TrimPrefix(strings.TrimSpace(string(rawLog)), "===INVOCATION===\n"), "===INVOCATION===\n")
-	if len(invocations) < 2 {
-		t.Fatalf("expected 2 invocations, got %d:\n%s", len(invocations), string(rawLog))
-	}
-	if !strings.Contains(invocations[1], "focus: keep auth routes") {
-		t.Fatalf("compacted focus instruction lost after failed turn:\n%s", invocations[1])
 	}
 }
 
@@ -586,97 +491,6 @@ func TestResolvePriorContextFallsBackLazily(t *testing.T) {
 	}
 	if got := specWithStatic.resolvePriorContext(); got != "explicit-prior-summary" || called != 0 {
 		t.Fatalf("resolvePriorContext() = %q (called=%d), want explicit-prior-summary (called=0)", got, called)
-	}
-}
-
-func TestCompactedThreadSummaryRetainsNewestTurnsWithoutTailClipping(t *testing.T) {
-	turns := make([]Turn, 25)
-	for i := range turns {
-		turns[i] = Turn{
-			Index:       i,
-			Prompt:      fmt.Sprintf("Task %d: %s", i+1, strings.Repeat("word ", 60)),
-			AssistantMD: fmt.Sprintf("Done %d: %s END_MARKER_%d", i+1, strings.Repeat("details ", 80), i+1),
-			EditedFiles: []string{fmt.Sprintf("internal/pkg/file_%d.go", i+1)},
-		}
-	}
-	turns[24].Prompt = "Final compaction task"
-	turns[24].AssistantMD = "Summary start. " + strings.Repeat("Middle body. ", 200) + " FINAL_CLOSING_DECISION_25"
-
-	longFocus := strings.Repeat("keep auth and billing invariants intact ", 6) // > 160 bytes
-	summary := buildCompactedThreadSummary(turns, longFocus)
-	if len(summary) > compactedSummaryMaxTotalBytes {
-		t.Fatalf("compacted summary exceeded cap: got %d, want <= %d", len(summary), compactedSummaryMaxTotalBytes)
-	}
-	if !utf8.ValidString(summary) {
-		t.Fatalf("compacted summary contains invalid UTF-8")
-	}
-	// Focus header line must remain single-line (no newline injected by truncation).
-	headerLine := strings.SplitN(summary, "\n", 2)[0]
-	if !strings.Contains(headerLine, "(focus: ") || !strings.HasSuffix(headerLine, "):") {
-		t.Fatalf("focus header corrupted or wrapped across lines: %q", headerLine)
-	}
-	if !strings.Contains(summary, "FINAL_CLOSING_DECISION_25") {
-		t.Fatalf("latest turn closing text was clipped from compacted summary:\n%s", summary)
-	}
-	if !strings.Contains(summary, "internal/pkg/file_25.go") {
-		t.Fatalf("latest turn edited file missing from compacted summary:\n%s", summary)
-	}
-	if !strings.Contains(summary, "earlier turns summarized out)\n") {
-		t.Fatalf("expected omitted turns note for 25-turn thread:\n%s", summary)
-	}
-	if strings.Contains(summary, "Task 1:") {
-		t.Fatalf("expected oldest turns omitted in compacted summary:\n%s", summary)
-	}
-	idx24 := strings.Index(summary, "Task 24:")
-	idx25 := strings.Index(summary, "Final compaction task")
-	if idx24 < 0 || idx25 < 0 || idx24 >= idx25 {
-		t.Fatalf("expected chronological order (idx24=%d, idx25=%d)", idx24, idx25)
-	}
-}
-
-func TestCompactedThreadSummaryEdgeCases(t *testing.T) {
-	// 1. Leading empty turns must not produce a bogus omitted-turns line.
-	withLeadingEmpty := []Turn{
-		{},
-		{Prompt: "Only real turn", AssistantMD: "Done."},
-	}
-	s1 := buildCompactedThreadSummary(withLeadingEmpty, "")
-	if strings.Contains(s1, "omitted") {
-		t.Fatalf("leading empty turn should not emit omitted notice:\n%s", s1)
-	}
-
-	// 2. Exactly 1 omitted turn uses singular grammar.
-	seventeen := make([]Turn, 17)
-	for i := range seventeen {
-		seventeen[i] = Turn{Prompt: fmt.Sprintf("P%d", i+1), AssistantMD: fmt.Sprintf("A%d", i+1)}
-	}
-	s17 := buildCompactedThreadSummary(seventeen, "")
-	if !strings.Contains(s17, "(1 earlier turn summarized out)\n") {
-		t.Fatalf("expected singular omitted notice for 17 turns, got:\n%s", s17)
-	}
-
-	// 3. Huge EditedFiles slice + empty entries stays bounded on filename boundaries.
-	manyFiles := make([]string, 0, 1005)
-	manyFiles = append(manyFiles, "", "   ", "\n")
-	for i := 0; i < 1000; i++ {
-		manyFiles = append(manyFiles, fmt.Sprintf("internal/pkg/file_%04d.go", i))
-	}
-	sFiles := buildCompactedThreadSummary([]Turn{{Prompt: "Big edit", EditedFiles: manyFiles, AssistantMD: "Ok."}}, "")
-	if !strings.Contains(sFiles, "more\n") || !strings.Contains(sFiles, "internal/pkg/file_0000.go") {
-		t.Fatalf("expected bounded EditedFiles with +N more suffix:\n%s", sFiles)
-	}
-	if len(sFiles) > 1024 {
-		t.Fatalf("EditedFiles blew up compacted summary size: %d bytes", len(sFiles))
-	}
-
-	// 4. Trailing stopped turn does not crush preceding substantive reply.
-	substantive := "KEEP_START " + strings.Repeat("important context ", 35) + " KEEP_END"
-	sStopped := buildCompactedThreadSummary([]Turn{
-		{Prompt: "Design", AssistantMD: substantive},
-		{Prompt: "yes", AssistantMD: "_Turn stopped._"},
-	}, "")
-	if !strings.Contains(sStopped, "KEEP_START") || !strings.Contains(sStopped, "KEEP_END") {
-		t.Fatalf("substantive reply behind stopped turn was crushed:\n%s", sStopped)
 	}
 }
 

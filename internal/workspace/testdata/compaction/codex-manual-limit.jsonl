@@ -1,0 +1,6 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a29c14-0445-7c91-9f44-3d3a2011d22f"},"threadId":"$thread","turnId":"$turn"}}
+{"sleep":0.6}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1797918538},"secondary":{"usedPercent":41,"windowDurationMins":10080,"resetsAt":1798314938},"credits":null,"individualLimit":null,"spendControlReached":null,"planType":null,"rateLimitReachedType":"rate_limit_reached"}}}
+{"method":"error","params":{"error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 22nd, 2026 12:48 AM.","codexErrorInfo":"usageLimitExceeded"},"willRetry":false,"threadId":"$thread","turnId":"$turn"}}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"failed","error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 22nd, 2026 12:48 AM.","codexErrorInfo":"usageLimitExceeded"}}}}

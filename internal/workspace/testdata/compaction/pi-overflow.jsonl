@@ -1,0 +1,14 @@
+{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0},"stopReason":"error","errorMessage":"400: {\"message\":\"This model's maximum context length is 50000 tokens. However, your messages resulted in 60000 tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}"}}
+{"type":"turn_end"}
+{"type":"agent_end","willRetry":true}
+{"type":"compaction_start","reason":"overflow"}
+{"type":"compaction_end","reason":"overflow","result":{"summary":"## Objective\nKeep the list of boxes.","firstKeptEntryId":"8461f9e4","tokensBefore":6239,"estimatedTokensAfter":2092,"usage":{"input":2389,"output":499,"cacheRead":1792,"cacheWrite":0,"reasoning":182,"totalTokens":4680},"details":{"readFiles":[],"modifiedFiles":[]}},"aborted":false,"willRetry":true}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking"},{"type":"text","text":"ok"}],"provider":"deepseek","model":"deepseek-flash","usage":{"input":1975,"output":40,"cacheRead":4224,"cacheWrite":0,"reasoning":38,"totalTokens":6239},"stopReason":"stop","rawStopReason":"stop","thinkingLevel":"low"}}
+{"type":"turn_end"}
+{"type":"agent_end","willRetry":false}
+{"type":"agent_settled","aborted":false}

@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -50,8 +52,16 @@ func TestSpawnDefaultNoAutoSubscribeAndOptInNotify(t *testing.T) {
 			}
 			return WorkspaceSpawnResponse{
 				Peer: WorkspacePeer{
-					ID:         fmt.Sprintf("ws-child-%d", spawnCalls),
-					ThreadID:   tid,
+					ID:       fmt.Sprintf("ws-child-%d", spawnCalls),
+					ThreadID: tid,
+					ParentThreadID: func() string {
+						if !req.TopLevel {
+							return req.FromThreadID
+						}
+						return ""
+					}(),
+					IsSubagent: !req.TopLevel && req.FromThreadID != "",
+					Role:       req.Role,
 					Name:       fmt.Sprintf("child-%d", spawnCalls),
 					Title:      req.Title,
 					Agent:      ag,
@@ -85,17 +95,18 @@ func TestSpawnDefaultNoAutoSubscribeAndOptInNotify(t *testing.T) {
 		t.Fatalf("SyncWorkspace: %v", err)
 	}
 
-	// 1. Spawn with default notify=false: starts turn, sets IsSpawn, registers peer immediately,
+	// 1. Top-level spawn with default notify=false: starts turn, sets IsSpawn, registers peer immediately,
 	//    and does NOT notify the spawner when the child finishes.
 	res1, err := rl.SpawnAs(context.Background(), Caller{PID: 401, Token: tokLead}, SpawnRequest{
-		Agent:  "agy",
-		Title:  "Quiet worker",
-		Prompt: "SECRET_SPAWN_PROMPT_DO_NOT_LOG",
+		Agent:    "agy",
+		Title:    "Quiet worker",
+		Prompt:   "SECRET_SPAWN_PROMPT_DO_NOT_LOG",
+		TopLevel: true,
 	})
 	if err != nil {
-		t.Fatalf("SpawnAs default: %v", err)
+		t.Fatalf("SpawnAs top_level default: %v", err)
 	}
-	if res1.ThreadID != "thr-child-1" || res1.PeerID != "ws-child-1" || res1.Status != sample.StateWorking || res1.Subscribed {
+	if res1.ThreadID != "thr-child-1" || res1.PeerID != "ws-child-1" || res1.Status != sample.StateWorking || res1.Subscribed || res1.Subagent {
 		t.Fatalf("unexpected res1: %+v", res1)
 	}
 	mu.Lock()
@@ -152,19 +163,20 @@ func TestSpawnDefaultNoAutoSubscribeAndOptInNotify(t *testing.T) {
 		t.Fatalf("expected human prompt on child 1 to reset hop to 0, got %d", humanHop)
 	}
 
-	// 2. Spawn with notify=true: lead DOES receive turn_ended when child 2 finishes
-	//    (directly on KindCompleted, matching real repose-workspace).
+	// 2. Default subagent delegation (TopLevel=false, Notify omitted -> defaults to true!):
+	//    creates a child subagent tucked under parent, returns a wakeup hint, and lead
+	//    receives turn_ended when child 2 finishes.
 	res2, err := rl.SpawnAs(context.Background(), Caller{PID: 401, Token: tokLead}, SpawnRequest{
 		Agent:  "agy",
 		Title:  "Watched worker",
+		Role:   "reviewer",
 		Prompt: "run tests and finish",
-		Notify: true,
 	})
 	if err != nil {
-		t.Fatalf("SpawnAs notify=true: %v", err)
+		t.Fatalf("SpawnAs default subagent: %v", err)
 	}
-	if !res2.Subscribed || res2.ThreadID != "thr-child-2" {
-		t.Fatalf("expected Subscribed=true on child 2, got %+v", res2)
+	if !res2.Subscribed || !res2.Subagent || res2.ParentThreadID != "thr-lead" || res2.Role != "reviewer" || res2.Hint == "" || res2.ThreadID != "thr-child-2" {
+		t.Fatalf("expected default subagent with auto-subscribe and hint on child 2, got %+v", res2)
 	}
 	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-child-2", Kind: sample.KindCompleted}); err != nil {
 		t.Fatalf("ObserveWorkspaceTurn completed child 2: %v", err)
@@ -242,13 +254,18 @@ func TestSpawnAccessModeCeilingHopBudgetIdempotencyAndCaps(t *testing.T) {
 	}
 
 	// 1. Plan caller cannot escalate to supervised or full, and inherits plan when omitted.
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{AccessMode: "full"}); AsRefusal(err).Code != CodeAccessEscalation {
+	// Subagent without prompt is refused; idle threads require top_level=true.
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{}); AsRefusal(err).Code != CodeInvalidArg {
+		t.Fatalf("expected invalid_argument for subagent without prompt, got %v", err)
+	}
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{AccessMode: "full", TopLevel: true}); AsRefusal(err).Code != CodeAccessEscalation {
 		t.Fatalf("expected access_mode_escalation for plan->full, got %v", err)
 	}
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{AccessMode: "supervised"}); AsRefusal(err).Code != CodeAccessEscalation {
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{AccessMode: "supervised", TopLevel: true}); AsRefusal(err).Code != CodeAccessEscalation {
 		t.Fatalf("expected access_mode_escalation for plan->supervised, got %v", err)
 	}
-	resPlan, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{Notify: true})
+	notifyTrue := true
+	resPlan, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokPlan}, SpawnRequest{TopLevel: true, Notify: &notifyTrue})
 	if err != nil {
 		t.Fatalf("plan caller idle spawn failed: %v", err)
 	}
@@ -277,21 +294,21 @@ func TestSpawnAccessModeCeilingHopBudgetIdempotencyAndCaps(t *testing.T) {
 	}
 
 	// 2. Supervised caller cannot escalate to full, but can spawn plan.
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokSup}, SpawnRequest{AccessMode: "full"}); AsRefusal(err).Code != CodeAccessEscalation {
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokSup}, SpawnRequest{AccessMode: "full", TopLevel: true}); AsRefusal(err).Code != CodeAccessEscalation {
 		t.Fatalf("expected access_mode_escalation for supervised->full, got %v", err)
 	}
-	resSupDown, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokSup}, SpawnRequest{AccessMode: "plan"})
+	resSupDown, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokSup}, SpawnRequest{AccessMode: "plan", TopLevel: true})
 	if err != nil || resSupDown.AccessMode != "plan" {
 		t.Fatalf("expected supervised->plan to succeed, got res=%+v err=%v", resSupDown, err)
 	}
 
 	// 3. Idempotency with request_id returns cached result with replayed=true without spawning twice.
 	before := spawnCount
-	rA, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{RequestID: "req-1", Title: "Idem"})
+	rA, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{RequestID: "req-1", Title: "Idem", TopLevel: true})
 	if err != nil || rA.Replayed {
 		t.Fatalf("first request_id spawn: res=%+v err=%v", rA, err)
 	}
-	rB, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{RequestID: "req-1", Title: "Idem"})
+	rB, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{RequestID: "req-1", Title: "Idem", TopLevel: true})
 	if err != nil || !rB.Replayed || rB.ThreadID != rA.ThreadID || spawnCount != before+1 {
 		t.Fatalf("second request_id spawn should replay: res=%+v err=%v spawnCount=%d (want %d)", rB, err, spawnCount, before+1)
 	}
@@ -327,19 +344,204 @@ func TestSpawnAccessModeCeilingHopBudgetIdempotencyAndCaps(t *testing.T) {
 		rl.spawnSender["ws:thr-full"][i] = now
 	}
 	rl.mu.Unlock()
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{}); AsRefusal(err).Code != CodeRate {
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{TopLevel: true}); AsRefusal(err).Code != CodeRate {
 		t.Fatalf("expected rate refusal at SpawnPerMinute, got %v", err)
 	}
 
-	// 7. Active thread cap (MaxSpawnActiveThreads) stops unbounded thread growth.
+	// 7. Manual human open threads never block agent_spawn; machine-scaled
+	// spawned-open and concurrent working caps enforce resource bounds (I-2632).
 	rl.mu.Lock()
 	rl.spawnSender["ws:thr-full"] = nil
-	for i := 0; i < MaxSpawnActiveThreads; i++ {
-		tid := fmt.Sprintf("thr-fill-%d", i)
-		rl.wsPeers[tid] = WorkspacePeer{ID: fmt.Sprintf("ws-fill-%d", i), ThreadID: tid, Agent: "claude", State: sample.StateIdle}
+	rl.spawnGlobal = nil
+	for i := 0; i < 45; i++ {
+		tid := fmt.Sprintf("thr-human-%d", i)
+		rl.wsPeers[tid] = WorkspacePeer{ID: fmt.Sprintf("ws-human-%d", i), ThreadID: tid, Agent: "claude", State: sample.StateIdle}
 	}
 	rl.mu.Unlock()
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{}); AsRefusal(err).Code != CodeSpawnLimit {
-		t.Fatalf("expected spawn_limit at MaxSpawnActiveThreads, got %v", err)
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{TopLevel: true}); err != nil {
+		t.Fatalf("expected spawn to succeed with 45 manual human idle threads, got %v", err)
+	}
+
+	// Fill open agent-spawned threads to the machine's cap -> spawn_limit.
+	_, maxSpawnedOpen := rl.spawnCaps()
+	rl.mu.Lock()
+	rl.spawnSender["ws:thr-full"] = nil
+	rl.spawnGlobal = nil
+	for i := 0; i < maxSpawnedOpen; i++ {
+		tid := fmt.Sprintf("thr-spawned-%d", i)
+		rl.wsPeers[tid] = WorkspacePeer{
+			ID:        fmt.Sprintf("ws-spawned-%d", i),
+			ThreadID:  tid,
+			Agent:     "claude",
+			State:     sample.StateIdle,
+			SpawnedBy: "ws-full",
+		}
+	}
+	rl.mu.Unlock()
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{TopLevel: true}); AsRefusal(err).Code != CodeSpawnLimit {
+		t.Fatalf("expected spawn_limit at maxSpawnedOpen=%d, got %v", maxSpawnedOpen, err)
+	} else if strings.Contains(strings.ToLower(AsRefusal(err).Hint), "archive") {
+		t.Fatalf("refusal hint must use Workspace 'done' wording, not 'archive': %q", AsRefusal(err).Hint)
+	}
+}
+
+func TestMachineSpawnCapsScaleWithMemory(t *testing.T) {
+	const giB = int64(1 << 30)
+	cases := []struct {
+		name           string
+		memBytes       int64
+		wantWorking    int
+		wantSpawnedCap int
+	}{
+		{"tiny-2g", 2 * giB, 4, 16},
+		{"small-4g", 4 * giB, 8, 16},
+		{"large-8g", 8 * giB, 16, 32},
+		{"xl-16g", 16 * giB, 24, 48},
+		{"owned-64g", 64 * giB, 32, 64},
+		{"unknown", 0, 16, 32},
+	}
+	for _, tc := range cases {
+		w, s := MachineSpawnCaps(tc.memBytes)
+		if w != tc.wantWorking || s != tc.wantSpawnedCap {
+			t.Errorf("%s: MachineSpawnCaps(%d) = (%d, %d), want (%d, %d)", tc.name, tc.memBytes, w, s, tc.wantWorking, tc.wantSpawnedCap)
+		}
+	}
+
+	// Verify working cap scales from fake /proc/meminfo (tiny 2 GiB -> maxWorking=4)
+	// and only blocks spawns that start a working turn (prompt != ""), not idle spawns.
+	procDir := procTree(t, map[int]proc{
+		600: {ppid: 1, comm: "claude"},
+	})
+	if err := os.WriteFile(filepath.Join(procDir, "meminfo"), []byte("MemTotal:        2097152 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := &fakeSource{}
+	var spawnN int
+	rl := New(Config{
+		Source:                src,
+		ProcRoot:              procDir,
+		VerifyWorkspaceCaller: func(int) bool { return true },
+		WorkspaceSpawn: func(_ context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error) {
+			spawnN++
+			tid := fmt.Sprintf("thr-scale-%d", spawnN)
+			return WorkspaceSpawnResponse{
+				Peer: WorkspacePeer{
+					ID:        fmt.Sprintf("ws-scale-%d", spawnN),
+					ThreadID:  tid,
+					Name:      tid,
+					Agent:     "claude",
+					State:     sample.StateIdle,
+					SpawnedBy: req.FromID,
+					Token:     strings.Repeat("b", 40),
+				},
+			}, nil
+		},
+		WorkspaceDeliver: func(_ context.Context, _ WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	tok := strings.Repeat("a", 40)
+	if err := rl.SyncWorkspace(42, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-lead", ThreadID: "thr-lead", Name: "lead", Agent: "claude", AccessMode: "full", State: sample.StateWorking, ActivePIDs: []int{600}, Token: tok},
+			{ID: "ws-w1", ThreadID: "thr-w1", Name: "w1", Agent: "claude", AccessMode: "full", State: sample.StateWorking},
+			{ID: "ws-w2", ThreadID: "thr-w2", Name: "w2", Agent: "claude", AccessMode: "full", State: sample.StateWorking},
+			{ID: "ws-w3", ThreadID: "thr-w3", Name: "w3", Agent: "claude", AccessMode: "full", State: sample.StateWorking},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 4 working threads == tiny limit (4): prompt spawn must refuse, empty idle spawn succeeds.
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 600, Token: tok}, SpawnRequest{Prompt: "run work"}); AsRefusal(err).Code != CodeSpawnLimit {
+		t.Fatalf("expected working spawn_limit on tiny 2 GiB machine at 4 working threads, got %v", err)
+	}
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 600, Token: tok}, SpawnRequest{Title: "idle helper", TopLevel: true}); err != nil {
+		t.Fatalf("expected idle spawn without prompt to succeed when at working cap, got %v", err)
+	}
+}
+
+func TestNestedBashCLICannotImpersonateParentWorkspaceThread(t *testing.T) {
+	// Parent Workspace claude (PID 700) -> bash (PID 701) -> child claude -p (PID 702) -> repose-mcp (PID 703).
+	proc := procTree(t, map[int]proc{
+		700: {ppid: 1, comm: "claude"},
+		701: {ppid: 700, comm: "bash"},
+		702: {ppid: 701, comm: "claude"},
+		703: {ppid: 702, comm: "repose-hook"},
+		704: {ppid: 700, comm: "repose-hook"},
+	})
+	rl := New(Config{
+		Source:                &fakeSource{},
+		ProcRoot:              proc,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 900 },
+	})
+	if err := rl.SyncWorkspace(900, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-parent", ThreadID: "thr-parent", Name: "parent", Agent: "claude", AccessMode: "full", State: sample.StateWorking, ActivePIDs: []int{700}},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	// Direct MCP child of parent claude (PID 704) resolves to parent cleanly.
+	all := rl.allAgents()
+	if sender, err := rl.senderOfCaller(Caller{PID: 704}, all); err != nil || sender == nil || sender.ThreadID != "thr-parent" {
+		t.Fatalf("direct parent MCP caller failed: sender=%+v err=%v", sender, err)
+	}
+	// Nested claude -p spawned inside bash (PID 703) must NOT impersonate thr-parent!
+	if _, err := rl.senderOfCaller(Caller{PID: 703}, all); AsRefusal(err).Code != CodeNoSender {
+		t.Fatalf("expected nested claude -p in bash to be refused with no_sender, got %v", err)
+	}
+}
+
+func TestBroadcastAllSkipsOtherThreadsPrivateSubagents(t *testing.T) {
+	proc := procTree(t, map[int]proc{
+		800: {ppid: 1, comm: "agy"},
+		801: {ppid: 800, comm: "repose-hook"},
+	})
+	tokA := strings.Repeat("a", 64)
+	tokB := strings.Repeat("b", 64)
+	tokSubB := strings.Repeat("c", 64)
+	tokSubA := strings.Repeat("d", 64)
+
+	var mu sync.Mutex
+	var delivered []string
+	rl := New(Config{
+		Source:                &fakeSource{},
+		ProcRoot:              proc,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 900 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			mu.Lock()
+			delivered = append(delivered, req.ThreadID)
+			mu.Unlock()
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	if err := rl.SyncWorkspace(900, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-a", ThreadID: "thr-a", Name: "a", Agent: "agy", State: sample.StateWorking, Token: tokA},
+			{ID: "ws-b", ThreadID: "thr-b", Name: "b", Agent: "agy", State: sample.StateIdle, Token: tokB},
+			{ID: "ws-sub-b", ThreadID: "thr-sub-b", ParentThreadID: "thr-b", IsSubagent: true, Role: "reviewer", Name: "sub-b", Agent: "agy", State: sample.StateIdle, Token: tokSubB},
+			{ID: "ws-sub-a", ThreadID: "thr-sub-a", ParentThreadID: "thr-a", IsSubagent: true, Role: "researcher", Name: "sub-a", Agent: "agy", State: sample.StateIdle, Token: tokSubA},
+		},
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 800, Agent: "agy"}},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 801, Token: tokA}, SendRequest{To: "@all", Text: "heads up"}); err != nil {
+		t.Fatalf("SendAs @all: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tid := range delivered {
+		if tid == "thr-sub-b" {
+			t.Fatalf("@all must skip private subagent belonging to another thread, delivered=%v", delivered)
+		}
+	}
+	if len(delivered) != 2 {
+		t.Fatalf("expected @all to reach thr-b and own thr-sub-a only, got %v", delivered)
 	}
 }

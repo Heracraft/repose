@@ -471,25 +471,40 @@ func TestAzureEnvDefaultPreservedAcrossRestore(t *testing.T) {
 	}
 }
 
-// TestAzWrapperSelfRecursionGuard verifies B7: pointing REPOSE_AZ_BIN at the
-// wrapper itself does not recurse infinitely.
+// TestAzWrapperSelfRecursionGuard verifies B7: with REPOSE_AZ_BIN pointing at
+// the wrapper itself, the wrapper passes over itself and runs the next az. The
+// next az is the test's own, because a GitHub runner has a real one in /usr/bin.
 func TestAzWrapperSelfRecursionGuard(t *testing.T) {
 	wrapper, err := filepath.Abs("../../../images/guest/rootfs/usr/local/bin/az")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(wrapper, "--version")
-	cmd.Env = []string{
-		"PATH=/usr/bin:/bin",
-		"HOME=" + t.TempDir(),
-		"REPOSE_AZ_BIN=" + wrapper,
-		"REPOSE_CONNECTORS_DIR=" + t.TempDir(),
+	run := func(path string) (string, error) {
+		cmd := exec.Command(wrapper, "--version")
+		cmd.Env = []string{
+			"PATH=" + path,
+			"HOME=" + t.TempDir(),
+			"REPOSE_AZ_BIN=" + wrapper,
+			"REPOSE_CONNECTORS_DIR=" + t.TempDir(),
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
 	}
-	out, err := cmd.CombinedOutput()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "az"), []byte("#!/bin/sh\necho next-az \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(bin + ":/usr/bin:/bin"); err != nil || strings.TrimSpace(out) != "next-az --version" {
+		t.Fatalf("the wrapper did not run the next az: %v: %s", err, out)
+	}
+	if _, err := os.Stat("/usr/bin/az"); err == nil {
+		return // the wrapper always looks there, so it has an az to run
+	}
+	out, err := run("/usr/bin:/bin")
 	if err == nil {
-		t.Fatalf("expected exit 127 when REPOSE_AZ_BIN points to wrapper itself and no real az exists, got ok: %s", out)
+		t.Fatalf("expected exit 127 with no real az, got ok: %s", out)
 	}
-	if !strings.Contains(string(out), "InstallAzureCLIDeb") || strings.Contains(string(out), "uv tool") {
+	if !strings.Contains(out, "InstallAzureCLIDeb") || strings.Contains(out, "uv tool") {
 		t.Fatalf("B7 install hint mismatch: %s", out)
 	}
 }

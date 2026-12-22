@@ -1386,7 +1386,7 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 			step.Label = "Read file"
 		}
 
-	case lower == "edit" || lower == "multiedit" || lower == "edit_file" || lower == "replace_file_content" || lower == "multi_replace_file_content" || lower == "sed_file":
+	case lower == "edit" || lower == "multiedit" || lower == "edit_file" || lower == "replace_file_content" || lower == "multi_replace_file_content" || lower == "sed_file" || lower == "patch" || lower == "apply_patch":
 		p := strVal("file_path", "Path", "TargetFile", "path")
 		rel := relativizeToolPath(p, worktreeRoot, homeDir)
 		step.Kind = "edit"
@@ -1466,7 +1466,7 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		step.Kind = "think"
 		step.Label = "Update plan checklist"
 
-	case lower == "task" || lower == "invoke_subagent" || lower == "agent":
+	case lower == "task" || lower == "invoke_subagent" || lower == "agent" || lower == "subagent":
 		step.Kind = "subagent"
 		role := strVal("subagent_type", "TypeName", "role", "agent_type", "type", "Role", "name")
 		if role == "" {

@@ -2,9 +2,27 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import {
+		contextMeter,
+		contextMeterText,
+		formatTokenCount,
+		isCompactionTurn,
+		offersCompact,
+		takesCompactFocus
+	} from '$lib/workspace/compaction';
+	import {
+		accountNote,
+		dismissNote,
+		limitFor,
+		holdQueues,
+		readDismissedNotes,
+		threadHold
+	} from '$lib/workspace/usageLimits';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
+	import AccountUsageList from './AccountUsageList.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
-	import { isMachineTransitional } from '$lib/workspace/machineState';
+	import { isMachineTransitional, machineWakeWords } from '$lib/workspace/machineState';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import {
 		findModelVariantGroup,
@@ -156,11 +174,22 @@
 	let hasUploadingAttachment = $derived(attachments.some((a) => a.upload_state === 'uploading'));
 	let hasErrorAttachment = $derived(attachments.some((a) => a.upload_state === 'error'));
 
-	let openMenu = $state<'actions' | 'agent' | 'worktree' | 'access' | 'mobile_settings' | null>(
+	let openMenu = $state<
+		'actions' | 'agent' | 'worktree' | 'access' | 'mobile_settings' | 'context' | null
+	>(
 		null
 	);
 	let contextPopup = $state<'branch' | 'worktree' | null>(null);
 	let submitStrategy = $state<'queue' | 'steer'>('queue');
+	// A manual compaction takes no steer: a follow-up waits for it, and Stop ends it.
+	let manualCompacting = $derived.by(() => {
+		const last = activeThread?.turns[activeThread.turns.length - 1];
+		return Boolean(isStreaming && last?.streaming && isCompactionTurn(last));
+	});
+	let followUp = $derived.by((): 'queue' | 'steer' | 'interrupt' => {
+		if (manualCompacting || submitStrategy === 'queue') return 'queue';
+		return supportsLiveSteer ? 'steer' : 'interrupt';
+	});
 	let mentionedFiles = $state<string[]>([]);
 
 	// @file autocomplete state
@@ -283,6 +312,13 @@
 		return false;
 	});
 	let currentAgent = $derived<AgentKind>(activeThread?.agent ?? workspaceStore.draftAgent);
+	let supportsLiveSteer = $derived(
+		currentAgent === 'claude' ||
+			currentAgent === 'codex' ||
+			currentAgent === 'agy' ||
+			currentAgent === 'opencode' ||
+			currentAgent === 'pi'
+	);
 	let currentModel = $derived<string>(activeThread?.model ?? workspaceStore.draftModel);
 	let currentAccess = $derived<AccessMode>(activeThread?.access_mode ?? draftAccess);
 	let currentEffort = $derived<EffortLevel | undefined>(workspaceStore.activeEffort);
@@ -963,7 +999,7 @@
 				});
 			} else {
 				await workspaceStore.sendMessage(trimmed, {
-					mode: isStreaming && !isWaitingBackground ? submitStrategy : 'send',
+					mode: isStreaming && !isWaitingBackground ? followUp : 'send',
 					effort: currentEffort
 				});
 			}
@@ -1063,7 +1099,8 @@
 			name: '/compact',
 			description: 'Compact conversation context',
 			category: 'thread',
-			argHint: '[focus]',
+			argHint: '[what to keep]',
+			insertOnPick: true,
 			run: async (arg) => {
 				await workspaceStore.compactThread(arg);
 			}
@@ -1176,8 +1213,9 @@
 			}
 		},
 		{
-			name: '/wake',
-			description: 'Wake active machine',
+			name: '/thaw',
+			aliases: ['/wake'],
+			description: 'Resume or thaw this machine',
 			category: 'workspace',
 			run: async () => {
 				const slug = workspaceStore.activeMachineSlug;
@@ -1186,7 +1224,7 @@
 		},
 		{
 			name: '/freeze',
-			description: 'Put active machine to sleep',
+			description: 'Freeze this machine',
 			category: 'workspace',
 			run: async () => {
 				const slug = workspaceStore.activeMachineSlug;
@@ -1200,7 +1238,13 @@
 	);
 
 	let allSlashCommands = $derived.by<SlashCommand[]>(() => {
-		const builtins: SlashCommand[] = [...builtinSlashCommands];
+		// `/compact` waits for a focus only when the thread's agent takes one.
+		const compactFocus = takesCompactFocus(activeThread);
+		const builtins: SlashCommand[] = builtinSlashCommands.map((c) =>
+			c.name === '/compact' && !compactFocus
+				? { ...c, argHint: undefined, insertOnPick: false }
+				: c
+		);
 		if (availableSkills.length > 0) {
 			const compactIdx = builtins.findIndex((c) => c.name === '/compact');
 			const skillsCmd: SlashCommand = {
@@ -1265,7 +1309,7 @@
 						});
 					} else {
 						await workspaceStore.sendMessage(prompt, {
-							mode: isStreaming && !isWaitingBackground ? submitStrategy : 'send',
+							mode: isStreaming && !isWaitingBackground ? followUp : 'send',
 							effort: currentEffort
 						});
 					}
@@ -1283,7 +1327,12 @@
 		void workspaceStore.refreshCommandsForAgent(agent, worktree);
 	});
 
-	let slashMatches = $derived(matchSlashCommands(allSlashCommands, workspaceStore.composerDraft));
+	// `/compact` is listed only for a thread whose agent can compact; typed anyway, it answers why not.
+	let slashMatches = $derived(
+		matchSlashCommands(allSlashCommands, workspaceStore.composerDraft).filter(
+			(c) => c.name !== '/compact' || offersCompact(activeThread)
+		)
+	);
 
 	let slashOpen = $derived(
 		slashMatches.length > 0 &&
@@ -1751,6 +1800,23 @@
 		focusDesktopPicker();
 	}
 
+	// Another part of the page asked for the picker (a turn a usage limit ended).
+	let seenPickerNonce = workspaceStore.modelPickerNonce;
+	$effect(() => {
+		const nonce = workspaceStore.modelPickerNonce;
+		if (nonce === seenPickerNonce) return;
+		seenPickerNonce = nonce;
+		// After the click that asked: a click outside the composer closes its menus.
+		const timer = setTimeout(() => {
+			if (isMobile) {
+				if (openMenu !== 'mobile_settings') toggleMobileSettings();
+			} else if (openMenu !== 'agent') {
+				toggleAgentPicker();
+			}
+		}, 0);
+		return () => clearTimeout(timer);
+	});
+
 	function toggleMobileSettings(): void {
 		mentionActive = false;
 		contextPopup = null;
@@ -1870,6 +1936,8 @@
 				plusBtnEl?.focus({ preventScroll: true });
 			} else if (prevMenu === 'access') {
 				accessBtnEl?.focus({ preventScroll: true });
+			} else if (prevMenu === 'context') {
+				ctxBtnEl?.focus({ preventScroll: true });
 			} else if (mentionActive) {
 				textareaEl?.focus({ preventScroll: true });
 			}
@@ -1976,15 +2044,21 @@
 			return;
 		}
 		openMenu = null;
+		const typed = workspaceStore.composerDraft;
 		workspaceStore.composerDraft = '';
 		try {
 			await cmd.run(arg);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : `Command ${cmd.name} failed`);
+			// The command did not run: hand back what the person typed.
+			if (typed.trim() && !workspaceStore.composerDraft) {
+				workspaceStore.composerDraft = typed;
+				slashDismissedDraft = typed;
+			}
+			toast.error(formatWorkspaceError(err, `Command ${cmd.name} failed`));
 		}
 	}
 
-	async function submit(forcedMode?: 'send' | 'steer' | 'queue'): Promise<void> {
+	async function submit(forcedMode?: 'send' | 'steer' | 'interrupt' | 'queue'): Promise<void> {
 		if (isTransitionalMachine) return;
 		const raw = workspaceStore.composerDraft.trim();
 		const outgoingAtts: AttachmentRef[] = readyAttachments.map((a) => {
@@ -2080,7 +2154,7 @@
 			}
 		}
 
-		const mode = forcedMode ?? (isStreaming && !isWaitingBackground ? submitStrategy : 'send');
+		const mode = forcedMode ?? (isStreaming && !isWaitingBackground ? followUp : 'send');
 		const mentions = mentionedFiles.filter((f) => raw.includes(`@${f}`));
 		try {
 			if (!activeThread) {
@@ -2234,7 +2308,15 @@
 
 		if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
 			e.preventDefault();
-			void submit(isStreaming && !isWaitingBackground ? 'steer' : 'send');
+			void submit(
+				isStreaming && !isWaitingBackground
+					? manualCompacting
+						? 'queue'
+						: supportsLiveSteer
+							? 'steer'
+							: 'interrupt'
+					: 'send'
+			);
 			return;
 		}
 
@@ -2308,6 +2390,10 @@
 		const def = opt.default_effort ?? opt.effort_levels[0];
 		return eff !== def ? formatEffortLabel(eff) : '';
 	});
+
+	let currentAgentLabel = $derived(
+		availableAgents.find((a) => a.kind === currentAgent)?.label || 'The agent'
+	);
 
 	let modelBaseDisplay = $derived.by(() => {
 		const opt = availableAgents.find((a) => a.kind === currentAgent);
@@ -2394,9 +2480,12 @@
 	let placeholderText = $derived.by(() => {
 		if (armedAside) return 'Ask a read-only side question…';
 		if (isWaitingBackground) return 'Message while background tasks run…';
-		if (isStreaming) return hasRunningBackgroundSubagents ? 'Send next or steer…' : 'Send next or interrupt…';
+		if (manualCompacting) return 'Send next…';
+		if (queuesAtLimit) return 'Add to the queue…';
+		if (isStreaming) return supportsLiveSteer || hasRunningBackgroundSubagents ? 'Send next or steer…' : 'Send next or interrupt…';
 		if (isTransitionalMachine && machineSlug) return `Draft a prompt while ${machineSlug} starts…`;
-		if (isRestingMachine && machineSlug) return `Send to wake ${machineSlug}…`;
+		if (isRestingMachine && machineSlug)
+			return `Send to ${machineWakeWords(activeMachine).verb.toLowerCase()} ${machineSlug}…`;
 		if (isStoppedMachine && machineSlug) return `Start ${machineSlug} to send a message…`;
 		if (machineSlug) return `Ask ${machineSlug} anything…`;
 		return 'Ask anything…';
@@ -2404,26 +2493,71 @@
 
 	let isShellDraft = $derived(workspaceStore.composerDraft.trimStart().startsWith('!'));
 
-	let contextWindowLimit = $derived.by(() => {
-		const m = (currentModel || '').toLowerCase();
-		if (m.includes('gemini') || m.includes('orchestrator') || m.includes('claude-opus-5') || m.includes('claude-sonnet-5')) {
-			return 1_000_000;
-		}
-		return 200_000;
+	// The meter shows what the agent reported and nothing guessed
+	// (docs/interfaces/workspace-compaction.md).
+	let meter = $derived(contextMeter(activeThread));
+	let canCompactNow = $derived(
+		offersCompact(activeThread) && !isStreaming && (activeThread?.turns.length ?? 0) > 0
+	);
+	let compactTakesFocus = $derived(takesCompactFocus(activeThread));
+	// A thread the daemon holds until a time queues what it is sent.
+	let limitNowMs = $derived(usageAccounts.now(machineSlug, workspaceStore.nowMs));
+	let queuesAtLimit = $derived(holdQueues(activeThread, limitNowMs));
+
+	// What the chosen agent's account says before a send: it refuses work, work
+	// now costs money, or a window is nearly used. One list per machine feeds
+	// every thread and the new-thread composer. A held thread's card already
+	// says it, and a `near` note the person closed stays away for that window.
+	let dismissedNotes = $state(readDismissedNotes(globalThis.localStorage));
+	let usageNote = $derived.by(() => {
+		if (threadHold(activeThread)) return undefined;
+		const note = accountNote(
+			usageAccounts.list(machineSlug),
+			currentAgent,
+			currentModel,
+			limitNowMs
+		);
+		return note && !(note.kind === 'near' && dismissedNotes.includes(note.key)) ? note : undefined;
 	});
+	// A tab's hover text: the model that would run on that agent is refused now.
+	// The dot stays the login's alone; the list under the models says the limit.
+	function agentAtLimit(ag: AgentOption): boolean {
+		const model = ag.kind === currentAgent ? currentModel : ag.default_model;
+		return Boolean(limitFor(usageAccounts.list(machineSlug), ag.kind, model, limitNowMs));
+	}
+	function openUsage(): void {
+		mentionActive = false;
+		contextPopup = null;
+		if (isMobile) {
+			if (openMenu !== 'mobile_settings') toggleMobileSettings();
+		} else if (openMenu !== 'agent') {
+			toggleAgentPicker();
+		}
+	}
+	let compactFocus = $state('');
+	let compacting = $state(false);
+	let ctxBtnEl = $state<HTMLButtonElement | null>(null);
 
-	let activeContextTokens = $derived(activeThread?.context_tokens ?? 0);
-	let contextPct = $derived(
-		activeContextTokens > 0 ? Math.min(100, Math.round((activeContextTokens / contextWindowLimit) * 100)) : 0
-	);
-	let contextTone = $derived<'normal' | 'warn' | 'crit'>(
-		contextPct >= 85 ? 'crit' : contextPct >= 70 ? 'warn' : 'normal'
-	);
+	/** The popover opens with the cursor where the person acts: what to keep, or Compact. */
+	function focusContextPop(node: HTMLElement): void {
+		node.querySelector<HTMLElement>('.ctx-pop-input, .ctx-pop-form button')?.focus({
+			preventScroll: true
+		});
+	}
 
-	function formatCompactTokens(n: number): string {
-		if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-		if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
-		return String(n);
+	async function compactFromMeter(): Promise<void> {
+		if (compacting) return;
+		compacting = true;
+		try {
+			await workspaceStore.compactThread(compactTakesFocus ? compactFocus : undefined);
+			compactFocus = '';
+			openMenu = null;
+			workspaceStore.focusComposer();
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'Compaction did not start.'));
+		} finally {
+			compacting = false;
+		}
 	}
 
 	let hasDraft = $derived(
@@ -2811,6 +2945,47 @@
 			</div>
 		{/if}
 
+		{#if openMenu === 'context' && meter}
+			{@const meterText = contextMeterText(meter)}
+			<div class="ctx-pop" role="dialog" aria-label="Context" use:focusContextPop>
+				<p class="ctx-pop-size ws-tabular">{meterText}</p>
+				{#if meter.autoCompactAt}
+					<p class="ctx-pop-note ws-tabular">
+						{currentAgentLabel} compacts at {formatTokenCount(meter.autoCompactAt)}.
+					</p>
+				{/if}
+				{#if canCompactNow}
+					<form
+						class="ctx-pop-form"
+						onsubmit={(e) => {
+							e.preventDefault();
+							void compactFromMeter();
+						}}
+					>
+						{#if compactTakesFocus}
+							<input
+								class="hk-input ctx-pop-input"
+								type="text"
+								aria-label="What to keep (optional)"
+								placeholder="What to keep"
+								maxlength="2000"
+								autocomplete="off"
+								bind:value={compactFocus}
+							/>
+						{/if}
+						<button
+							type="submit"
+							class="hk-btn hk-btn-sm"
+							disabled={compacting}
+							aria-busy={compacting}
+						>
+							Compact
+						</button>
+					</form>
+				{/if}
+			</div>
+		{/if}
+
 		{#if !isMobile && openMenu === 'access'}
 			<div
 				class="picker-menu picker-menu--access"
@@ -2866,7 +3041,9 @@
 									? `${ag.label} is not installed`
 									: agentLoggedOut(ag.kind)
 										? `${ag.label}, not logged in`
-										: ag.label}
+										: agentAtLimit(ag)
+											? `${ag.label}, at a usage limit`
+											: ag.label}
 								onfocus={() => {
 									modelListNavActive = false;
 								}}
@@ -3026,6 +3203,7 @@
 							</div>
 						</div>
 					{/if}
+					<AccountUsageList machine={machineSlug} />
 				{/if}
 			</div>
 		{/if}
@@ -3294,37 +3472,82 @@
 			</div>
 
 			<div class="bar-right">
+				{#if usageNote && !isShellDraft && !(isMobile && isStreaming && hasDraft)}
+					<span class="usage-note" data-kind={usageNote.kind} data-testid="usage-note">
+						<button
+							type="button"
+							class="usage-note-btn ws-interactive ws-tabular"
+							aria-haspopup="dialog"
+							aria-label={`${usageNote.text}. Show usage limits`}
+							title={usageNote.text}
+							onclick={openUsage}
+						>
+							{#if usageNote.kind === 'limit'}
+								<span class="usage-note-dot" aria-hidden="true"></span>
+							{/if}
+							<span>{isMobile ? usageNote.short : usageNote.text}</span>
+						</button>
+						{#if usageNote.kind === 'near'}
+							<button
+								type="button"
+								class="usage-note-x ws-interactive"
+								aria-label="Hide until this limit resets"
+								title="Hide until this limit resets"
+								onclick={() => {
+									if (usageNote) dismissedNotes = dismissNote(globalThis.localStorage, usageNote.key);
+								}}
+							>
+								<Icons name="x" size={11} />
+							</button>
+						{/if}
+					</span>
+				{/if}
 				{#if isShellDraft}
 					<span class="shell-mode-pill ws-mono" title="Runs directly in the machine shell">
 						<Icons name="terminal" size={11} />
 						<span>Shell</span>
 					</span>
-				{:else if activeContextTokens > 0 && !isStreaming && !isMobile}
-					<span
-						class="ctx-meter"
-						class:is-warn={contextTone === 'warn'}
-						class:is-crit={contextTone === 'crit'}
-						title={`${activeContextTokens.toLocaleString()} / ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%)`}
-						aria-label={`${activeContextTokens.toLocaleString()} of ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%)`}
-					>
-						<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
-							<circle class="ctx-ring-bg" cx="8" cy="8" r="6" />
-							<circle
-								class="ctx-ring-fg"
-								cx="8"
-								cy="8"
-								r="6"
-								stroke-dasharray={37.7}
-								stroke-dashoffset={37.7 * (1 - Math.max(0.04, contextPct / 100))}
-							/>
-						</svg>
-						<span class="ws-tabular">{formatCompactTokens(activeContextTokens)}</span>
-					</span>
+				{:else if meter && !(isMobile && isStreaming && hasDraft)}
+					<!-- A phone with a draft and a running turn has no room: the follow-up controls win. -->
+					{@const meterText = contextMeterText(meter)}
+					<div class="ctrl-anchor ctrl-anchor--fixed">
+						<button
+							bind:this={ctxBtnEl}
+							type="button"
+							class="ctx-meter ws-interactive"
+							aria-haspopup="dialog"
+							aria-expanded={openMenu === 'context'}
+							aria-label={`Context: ${meterText}`}
+							title={`Context: ${meterText}`}
+							onclick={() => {
+								mentionActive = false;
+								contextPopup = null;
+								openMenu = openMenu === 'context' ? null : 'context';
+							}}
+						>
+							{#if meter.ratio !== undefined}
+								<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
+									<circle class="ctx-ring-bg" cx="8" cy="8" r="6" />
+									<circle
+										class="ctx-ring-fg"
+										cx="8"
+										cy="8"
+										r="6"
+										stroke-dasharray={37.7}
+										stroke-dashoffset={37.7 * (1 - Math.max(0.04, meter.ratio))}
+									/>
+								</svg>
+							{/if}
+							<span class="ctx-count ws-tabular" class:is-alone={meter.ratio === undefined}>
+								{formatTokenCount(meter.tokens)}
+							</span>
+						</button>
+					</div>
 				{/if}
 
 				{#if isStreaming}
 					{#if hasDraft}
-						{#if !armedAside && !isWaitingBackground}
+						{#if !armedAside && !isWaitingBackground && !manualCompacting}
 							<div class="steer-seg" role="group" aria-label="Follow-up mode">
 								<button
 									type="button"
@@ -3340,14 +3563,14 @@
 									type="button"
 									class="steer-btn ws-interactive"
 									class:is-selected={submitStrategy === 'steer'}
-									title={hasRunningBackgroundSubagents
-										? `Send now without stopping background subagents (${formatShortcut('⌘↵')})`
+									title={supportsLiveSteer || hasRunningBackgroundSubagents
+										? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
 										: `Interrupt current turn (${formatShortcut('⌘↵')})`}
 									onclick={() => {
 										submitStrategy = 'steer';
 									}}
 								>
-									{hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt'}
+									{supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt'}
 								</button>
 							</div>
 						{/if}
@@ -3378,8 +3601,8 @@
 									? 'Ask side question'
 									: isWaitingBackground
 										? 'Send message'
-										: submitStrategy === 'steer'
-											? hasRunningBackgroundSubagents
+										: followUp !== 'queue'
+											? supportsLiveSteer || hasRunningBackgroundSubagents
 												? 'Steer turn'
 												: 'Interrupt turn'
 											: 'Send next'}
@@ -3632,6 +3855,7 @@
 					</div>
 				{/if}
 			{/if}
+			<AccountUsageList machine={machineSlug} />
 		</div>
 
 		<div class="mob-sheet-footer">
@@ -4593,15 +4817,163 @@
 		font: inherit;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
-		cursor: default;
+		cursor: pointer;
 		user-select: none;
 		flex: none;
 	}
-	.ctx-meter.is-warn {
-		color: var(--hk-warn, #d97706);
+	.ctx-meter[aria-expanded='true'] {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink-2);
 	}
-	.ctx-meter.is-crit {
-		color: var(--hk-err);
+	.ctx-count.is-alone {
+		padding-left: 2px;
+	}
+	@media (pointer: coarse) {
+		.ctx-meter {
+			position: relative;
+		}
+		.ctx-meter::after {
+			content: '';
+			position: absolute;
+			inset: -9px -6px;
+		}
+	}
+
+	/* Context popover: the true size, when the agent compacts, and Compact with an optional focus. */
+	.ctx-pop {
+		position: absolute;
+		bottom: calc(100% + 8px);
+		right: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		width: max-content;
+		max-width: min(322px, calc(100vw - 32px));
+		padding: 10px 12px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: 12px;
+		background: var(--ws-pop-bg);
+		-webkit-backdrop-filter: var(--ws-glass-blur);
+		backdrop-filter: var(--ws-glass-blur);
+		box-shadow: var(--ws-pop-shadow);
+		transform-origin: bottom right;
+		animation: mp-pop-in 150ms var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) both;
+		z-index: 55;
+	}
+	.composer-wrap.is-hero .ctx-pop {
+		top: calc(100% + 8px);
+		bottom: auto;
+		transform-origin: top right;
+	}
+	.ctx-pop-size,
+	.ctx-pop-note {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		line-height: 18px;
+		color: var(--ws-ink);
+		white-space: nowrap;
+	}
+	.ctx-pop-note {
+		color: var(--ws-ink-3);
+	}
+	.usage-note {
+		display: inline-flex;
+		align-items: center;
+		min-width: 0;
+		flex: 0 1 auto;
+	}
+	.usage-note-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		height: 26px;
+		padding: 0 7px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		cursor: pointer;
+	}
+	.usage-note-btn > span:last-child {
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.usage-note[data-kind='limit'] .usage-note-btn {
+		color: var(--ws-ink-2);
+	}
+	.usage-note-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-status-approval);
+		flex: none;
+	}
+	.usage-note-x {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 20px;
+		height: 20px;
+		margin-left: -4px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+		flex: none;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.usage-note-btn:hover,
+		.usage-note-x:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	@media (pointer: coarse) {
+		.usage-note-x::after {
+			content: '';
+			position: absolute;
+			inset: -10px -6px;
+		}
+	}
+	.ctx-pop-form {
+		display: flex;
+		align-items: stretch;
+		gap: 6px;
+		width: min(296px, calc(100vw - 110px));
+		margin-top: 8px;
+	}
+	/* No focus to type: the button sits alone, at its own width. */
+	.ctx-pop-form:not(:has(.ctx-pop-input)) {
+		width: auto;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.ctx-pop {
+			animation: none;
+		}
+	}
+	/* 16px keeps iOS from zooming the page when the field takes the cursor. */
+	@media (pointer: coarse) {
+		.ctx-pop-input {
+			font-size: 16px;
+		}
+	}
+	.ctx-pop-input {
+		flex: 1;
+		min-width: 0;
+		min-height: 1.875rem;
+		background: var(--hk-field);
+	}
+	.ctx-pop-form .hk-btn {
+		height: auto;
+		min-height: 1.875rem;
 	}
 
 	.ctx-ring {
@@ -4612,7 +4984,7 @@
 	}
 	.ctx-ring-bg {
 		fill: none;
-		stroke: color-mix(in srgb, currentColor 20%, transparent);
+		stroke: var(--ws-border-strong);
 		stroke-width: 2;
 	}
 	.ctx-ring-fg {
@@ -4630,8 +5002,12 @@
 		}
 	}
 
+	/* A narrow composer keeps the meter: the ring alone when there is one, the count when not. */
 	@container composer (max-width: 439.98px) {
 		.ctx-meter {
+			padding: 0 5px;
+		}
+		.ctx-count:not(.is-alone) {
 			display: none;
 		}
 	}

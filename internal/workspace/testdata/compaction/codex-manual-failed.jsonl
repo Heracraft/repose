@@ -1,0 +1,4 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a29c14-0445-7c91-9f44-3d3a2011d22f"},"threadId":"$thread","turnId":"$turn"}}
+{"method":"error","params":{"error":{"message":"Error running remote compact task: Your access token could not be refreshed. Please log out and sign in again.","codexErrorInfo":"unauthorized"},"willRetry":false,"threadId":"$thread","turnId":"$turn"}}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"failed","error":{"message":"Error running remote compact task: Your access token could not be refreshed. Please log out and sign in again.","codexErrorInfo":"unauthorized"}}}}

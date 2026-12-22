@@ -27,10 +27,12 @@
 	let {
 		machineSlug,
 		isAwake = true,
+		wakeVerb = 'Start',
 		refreshKey = 0
 	}: {
 		machineSlug: string;
 		isAwake?: boolean;
+		wakeVerb?: string;
 		refreshKey?: number;
 	} = $props();
 
@@ -333,7 +335,7 @@
 	</div>
 
 	{#if !isAwake}
-		<p class="mcp-muted-line">Wake this machine to configure MCP servers.</p>
+		<p class="mcp-muted-line">{wakeVerb} this machine to configure MCP servers.</p>
 	{:else}
 		{#if loadError}
 			<div class="mcp-alert" role="alert">

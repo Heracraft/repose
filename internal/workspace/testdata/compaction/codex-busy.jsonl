@@ -1,0 +1,4 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"error","params":{"error":{"message":"Reconnecting... 1/1","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}}},"willRetry":true,"threadId":"$thread","turnId":"$turn"}}
+{"method":"error","params":{"error":{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}},"willRetry":false,"threadId":"$thread","turnId":"$turn"}}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}}}

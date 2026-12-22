@@ -54,8 +54,15 @@ var hiddenCommands = map[string]string{
 	"repose host run": "run by design 1's leftover launchd job; prints how to remove it",
 	// What a git or npm user types for the CLI's settings; each only
 	// says those are config.toml keys (I-622).
-	"repose config set": "answers that the CLI's settings are config.toml keys",
-	"repose config get": "answers that the CLI's settings are config.toml keys",
+	"repose config set":       "answers that the CLI's settings are config.toml keys",
+	"repose config get":       "answers that the CLI's settings are config.toml keys",
+	"repose config":           "for machines nobody runs any more (I-2629)",
+	"repose config show":      "for machines nobody runs any more (I-2629)",
+	"repose config revisions": "for machines nobody runs any more (I-2629)",
+	"repose config edit":      "for machines nobody runs any more (I-2629)",
+	"repose config apply":     "for machines nobody runs any more (I-2629)",
+	"repose config on":        "for machines nobody runs any more (I-2629)",
+	"repose config off":       "for machines nobody runs any more (I-2629)",
 	// Gone on an Ubuntu machine (I-1698): add refuses and names apt-get,
 	// remove takes an older menu's item off for one release; both still
 	// work on a Nix machine, whose base names them.
@@ -101,8 +108,9 @@ var undocumentedFlags = map[string]string{
 	"repose sync --stash-remote":   "old name of --stash-machine",
 	"repose sync --discard-remote": "old name of --discard-machine",
 	// PROJECT's old spelling (I-603): hidden for a release.
-	"repose run --name":  "old spelling of repose run PROJECT",
-	"repose sync --name": "old spelling of repose sync PROJECT",
+	"repose run --name":        "old spelling of repose run PROJECT",
+	"repose sync --name":       "old spelling of repose sync PROJECT",
+	"repose run --no-personal": "for machines nobody runs any more (I-2629)",
 	// The old name of status -f (I-609): kept working, hidden from help;
 	// cli.md names it once as the old name.
 	"repose status --watch": "old name of repose status -f",

@@ -15,7 +15,8 @@
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import {
 		isTransitionalStateLabel,
-		machineStateLabel
+		machineStateLabel,
+		machineWakeWords
 	} from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
@@ -32,7 +33,7 @@
 		moveGroupByStep,
 		orderedGroups,
 		paginateThreads,
-		pruneStaleThreadKeys,
+		pruneGoneThreadKeys,
 		renameGroup,
 		reorderGroup,
 		resolveCollapsedAttention,
@@ -64,7 +65,9 @@
 		type RestingHitLabel
 	} from '$lib/workspace/crossThreadSearch';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { compactSnippetSegments } from '$lib/workspace/threadSearch';
+	import { settleThreadsInBulk, ThreadBulkSelect } from '$lib/workspace/bulkSelect.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		LifecycleAction,
@@ -74,6 +77,8 @@
 		ThreadSearchMatch,
 		ThreadSummary
 	} from '$lib/workspace/types';
+	import BulkActionBar from './BulkActionBar.svelte';
+	import BulkSelectStrip from './BulkSelectStrip.svelte';
 	import Icons from './Icons.svelte';
 	import ThreadMarks from './ThreadMarks.svelte';
 	import DesktopUpdateTrigger from './DesktopUpdateTrigger.svelte';
@@ -90,7 +95,12 @@
 	let searchQuery = $state('');
 	let searchOpen = $state(false);
 	let showSearchBar = $derived(searchOpen || searchQuery.length > 0);
-	let draggingThreadKey = $state<string | null>(null);
+	const THREAD_KEYS_DRAG_MIME = 'application/x-repose-thread-keys';
+	// One key for a plain drag; every selected open thread when the drag starts on a selected row.
+	let draggingThreadKeys = $state<string[]>([]);
+	let draggingThreadKey = $derived(draggingThreadKeys.length === 1 ? draggingThreadKeys[0] : null);
+	let recentlyLandedGroupId = $state<string | null>(null);
+	let landedTimer: ReturnType<typeof setTimeout> | null = null;
 	let threadDrop = $state<{ key: string; where: 'before' | 'after' } | null>(null);
 	let dragOverGroupId = $state<string | null>(null);
 	let draggingGroupId = $state<string | null>(null);
@@ -134,10 +144,12 @@
 	let railHasFocus = false;
 	let prevNavNodesSnapshot: SidebarNavNode[] = [];
 	let currentNavNodesSnapshot: SidebarNavNode[] = [];
+	let pendingRecoveryPrevNodes: SidebarNavNode[] | null = null;
 	let prevActiveThreadKey: string | undefined = undefined;
 
 	onDestroy(() => {
 		if (hoverTimer) clearTimeout(hoverTimer);
+		if (landedTimer) clearTimeout(landedTimer);
 	});
 
 	function freshOrg(): SidebarOrgState {
@@ -257,8 +269,9 @@
 		}
 	});
 
-	// Prune stale thread keys ONLY for machines that are currently awake (running && !resting)
-	// AND whose latest live /threads fetch actually succeeded.
+	// Prune deleted threads' keys ONLY for machines that are currently awake (running && !resting)
+	// AND whose latest live /threads fetch actually succeeded. A key goes when a list requested
+	// after it was saved lacks it, never because this window's rows are older than the thread.
 	$effect(() => {
 		if (!workspaceStore.initialized) return;
 		const loadedMachines = resolvePrunableMachines(
@@ -266,10 +279,9 @@
 			workspaceStore.machines
 		);
 		if (loadedMachines.size === 0) return;
-		const threads = workspaceStore.threads;
-		const liveKeys = new Set(threads.map(threadKeyOf));
+		const goneKeys = workspaceStore.goneThreadKeys;
 		const current = untrack(() => freshOrg());
-		const pruned = pruneStaleThreadKeys(current, liveKeys, loadedMachines);
+		const pruned = pruneGoneThreadKeys(current, goneKeys, loadedMachines);
 		if (pruned !== current) {
 			const syncedChanged =
 				pruned.groups !== current.groups ||
@@ -300,8 +312,14 @@
 		nowMs: workspaceStore.nowMs,
 		activeThreadKey,
 		wakingThreadKey,
+		wakingTier: workspaceStore.wakingState?.tier,
 		pendingApprovals: workspaceStore.allPendingApprovals,
 		isThreadResting: (t) => workspaceStore.isThreadCachedResting(t),
+		machineNowMs: (t) => usageAccounts.now(t.machine, workspaceStore.nowMs),
+		isThreadStopped: (t) => {
+			const state = workspaceStore.machines.find((m) => m.slug === t.machine)?.state;
+			return state === 'stopped' || state === 'destroyed';
+		},
 		visitedAt: orgState.visitedAt,
 		workingSince: orgState.workingSince,
 		completedUnseenAt: orgState.completedUnseenAt
@@ -447,8 +465,30 @@
 		);
 	}
 
+	function isHiddenDelegatedSubagent(t: ThreadSummary): boolean {
+		return Boolean(t.is_subagent && t.parent_thread_id);
+	}
+
+	// Count actively working delegated subagents per parent thread key so parent
+	// rows stay visibly working in the rail even after the parent ends its turn
+	// to wait for automatic subagent wakes (DECISIONS I-2645).
+	let workingSubagentsByParent = $derived.by(() => {
+		const counts: Record<string, number> = {};
+		for (const t of workspaceStore.threads) {
+			if (!t.is_subagent || !t.parent_thread_id || t.settled || t.bucket === 'settled') {
+				continue;
+			}
+			if (t.status === 'working' || t.bucket === 'active') {
+				const pk = makeThreadKey(t.machine, t.parent_thread_id);
+				counts[pk] = (counts[pk] ?? 0) + 1;
+			}
+		}
+		return counts;
+	});
+
 	function openThreadsForMachine(slug: string): ThreadSummary[] {
 		const raw = workspaceStore.threads.filter((t) => {
+			if (isHiddenDelegatedSubagent(t)) return false;
 			if (t.machine !== slug || t.settled || t.bucket === 'settled') return false;
 			if (!trimmedQuery) return true;
 			const hay = [t.title, t.machine, t.branch, t.worktree, t.agent, t.model, t.status_line]
@@ -505,9 +545,11 @@
 		};
 	}
 
-	// Open threads for Groups mode
+	// Open threads for Groups mode (delegated subagents stay tucked under their parent thread)
 	let allOpenThreads = $derived(
-		workspaceStore.threads.filter((t) => !t.settled && t.bucket !== 'settled')
+		workspaceStore.threads.filter(
+			(t) => !isHiddenDelegatedSubagent(t) && !t.settled && t.bucket !== 'settled'
+		)
 	);
 
 	let groupsView = $derived(
@@ -525,9 +567,12 @@
 	}
 
 	// Shelves for Most recent mode (also provides filtered Settled list across modes)
+	let topLevelThreads = $derived(
+		workspaceStore.threads.filter((t) => !isHiddenDelegatedSubagent(t))
+	);
 	let recentShelves = $derived(
 		buildRecentShelves(
-			workspaceStore.threads,
+			topLevelThreads,
 			orgState.showWorkingShelf,
 			searchQuery,
 			statusCtx
@@ -684,10 +729,144 @@
 		return nodes;
 	});
 
+	// ---------- Select mode (DECISIONS I-2632) ----------
+
+	// Every thread the rail lists under the current filter, whether its section is open
+	// or not. A thread on a machine that is not running stays out: its daemon cannot act.
+	let bulkSelectable = $derived.by<ThreadSummary[]>(() => {
+		const mode = workspaceStore.railGroupMode;
+		const open: ThreadSummary[] =
+			mode === 'machine'
+				? activeMachines.flatMap((m) => openThreadsForMachine(m.slug))
+				: mode === 'groups'
+					? [...groupsView.sections.flatMap((sec) => sec.threads), ...groupsView.ungrouped]
+					: [...recentShelves.pinned, ...recentShelves.active, ...recentShelves.working];
+		const seen: Record<string, true> = {};
+		const out: ThreadSummary[] = [];
+		for (const t of [...open, ...recentShelves.settled]) {
+			const key = threadKeyOf(t);
+			if (seen[key] || workspaceStore.isThreadCachedResting(t)) continue;
+			seen[key] = true;
+			out.push(t);
+		}
+		return out;
+	});
+
+	// The selectable rows on screen, top to bottom, for Shift-click ranges.
+	let bulkOrderedKeys = $derived.by<string[]>(() => {
+		const allowed: Record<string, true> = {};
+		for (const t of bulkSelectable) allowed[threadKeyOf(t)] = true;
+		const seen: Record<string, true> = {};
+		const out: string[] = [];
+		for (const node of navNodes) {
+			const key = node.threadKey;
+			if (node.kind !== 'thread' || !key || !allowed[key] || seen[key]) continue;
+			seen[key] = true;
+			out.push(key);
+		}
+		return out;
+	});
+
+	const bulk = new ThreadBulkSelect({
+		selectable: () => bulkSelectable,
+		orderedKeys: () => bulkOrderedKeys,
+		activeThreadKey: () => activeThreadKey,
+		readOrg: () => freshOrg(),
+		commitOrg: (next) => commitOrg(next),
+		reveal: revealBulkSelection,
+		onGroupCreated: (group) => {
+			workspaceStore.railGroupMode = 'groups';
+			beginRenameGroup(group);
+		},
+		onEnter: () => {
+			closeMenus();
+			clearHoverCard();
+			renamingThreadKey = null;
+			renamingGroupId = null;
+		}
+	});
+
+	$effect(() => {
+		bulk.prune();
+	});
+
+	/** Opens the sections that hide swept rows, so the sweep shows what it checked. */
+	function revealBulkSelection(keys: readonly string[], kind: 'idle' | 'done'): void {
+		if (kind === 'done') {
+			settledExpanded = true;
+			settledLimit = Math.max(settledLimit, recentShelves.settled.length);
+			return;
+		}
+		const swept: Record<string, true> = {};
+		for (const key of keys) swept[key] = true;
+		const mode = workspaceStore.railGroupMode;
+		if (mode === 'machine') {
+			let more = showMoreMachines;
+			for (const m of activeMachines) {
+				const all = openThreadsForMachine(m.slug);
+				if (!all.some((t) => swept[threadKeyOf(t)])) continue;
+				if (workspaceStore.isMachineCollapsed(m.slug)) {
+					workspaceStore.setMachineCollapsed(m.slug, false);
+				}
+				if (all.length > MACHINE_THREAD_CAP && !more[m.slug]) {
+					more = { ...more, [m.slug]: true };
+				}
+			}
+			if (more !== showMoreMachines) showMoreMachines = more;
+		} else if (mode === 'groups') {
+			const current = freshOrg();
+			let next = current;
+			for (const g of current.groups) {
+				if (g.collapsed && g.threadKeys.some((k) => swept[k])) {
+					next = setGroupCollapsed(next, g.id, false);
+				}
+			}
+			if (next !== current) commitOrg(next);
+		} else if (recentShelves.working.some((t) => swept[threadKeyOf(t)])) {
+			workingShelfExpanded = true;
+		}
+	}
+
+	// The strip opens above the list. Where the list has room to scroll, it scrolls by the
+	// strip's height, so the row under the pointer stays under the pointer.
+	let bulkStripWrapEl = $state<HTMLElement | null>(null);
+	let bulkStripHeight = 0;
+	$effect(() => {
+		const on = bulk.active;
+		const body = untrack(() => railBodyEl);
+		if (on) {
+			const h = untrack(() => bulkStripWrapEl)?.offsetHeight ?? 0;
+			bulkStripHeight = h;
+			if (body && h > 0) body.scrollTop += h;
+		} else if (bulkStripHeight > 0) {
+			if (body && body.scrollTop >= bulkStripHeight) body.scrollTop -= bulkStripHeight;
+			bulkStripHeight = 0;
+		}
+	});
+
+	function toggleSelectMode(): void {
+		closeMenus();
+		clearHoverCard();
+		if (bulk.active) bulk.exit();
+		else bulk.enter();
+	}
+
+	function handleThreadRowClick(e: MouseEvent, thread: ThreadSummary, selectable: boolean): void {
+		if (renamingThreadKey === threadKeyOf(thread)) return;
+		if (bulk.handleRowClick(e, threadKeyOf(thread), selectable)) {
+			closeMenus();
+			clearHoverCard();
+			return;
+		}
+		handleSelectThread(thread);
+	}
+
 	// Keep previous/current nav node snapshots fresh for focus recovery.
 	$effect(() => {
 		const nextNodes = navNodes;
-		prevNavNodesSnapshot = currentNavNodesSnapshot;
+		if (!pendingRecoveryPrevNodes) {
+			prevNavNodesSnapshot = currentNavNodesSnapshot;
+		}
 		currentNavNodesSnapshot = nextNodes;
 	});
 
@@ -699,13 +878,16 @@
 
 		const recoverIfNeeded = () => {
 			pendingRaf = null;
+			const prevSnapshot = pendingRecoveryPrevNodes ?? prevNavNodesSnapshot;
+			pendingRecoveryPrevNodes = null;
 			if (!railHasFocus || !lastFocusedNavId || !container) return;
 			if (
 				renamingThreadKey ||
 				renamingGroupId ||
 				creatingGroup ||
 				pendingShutdownMachine ||
-				pendingDeleteThread
+				pendingDeleteThread ||
+				bulk.confirmingDelete
 			) {
 				return;
 			}
@@ -716,12 +898,12 @@
 				return;
 			}
 			const targetId = resolveFocusRecovery(
-				prevNavNodesSnapshot,
+				prevSnapshot,
 				currentNavNodesSnapshot,
 				lastFocusedNavId
 			);
 			if (targetId) {
-				focusNavNode(targetId);
+				focusNavNode(targetId, { preventScroll: true });
 			} else {
 				railHasFocus = false;
 			}
@@ -729,17 +911,24 @@
 
 		const observer = new MutationObserver(() => {
 			if (!railHasFocus) return;
-			if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
+			const activeEl = document.activeElement;
+			if (activeEl instanceof HTMLElement && container.contains(activeEl)) return;
+			if (pendingRaf === null) {
+				pendingRecoveryPrevNodes = prevNavNodesSnapshot;
+			} else {
+				cancelAnimationFrame(pendingRaf);
+			}
 			pendingRaf = requestAnimationFrame(recoverIfNeeded);
 		});
 		observer.observe(container, { childList: true, subtree: true });
 		return () => {
 			observer.disconnect();
 			if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
+			pendingRecoveryPrevNodes = null;
 		};
 	});
 
-	function focusNavNode(nodeId: string): void {
+	function focusNavNode(nodeId: string, opts?: { preventScroll?: boolean }): void {
 		if (!railBodyEl) return;
 		const escaped =
 			typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
@@ -749,7 +938,7 @@
 		if (target) {
 			railHasFocus = true;
 			lastFocusedNavId = nodeId;
-			target.focus();
+			target.focus(opts?.preventScroll ? { preventScroll: true } : undefined);
 		}
 	}
 
@@ -760,7 +949,8 @@
 			renamingGroupId ||
 			creatingGroup ||
 			pendingShutdownMachine ||
-			pendingDeleteThread
+			pendingDeleteThread ||
+			bulk.confirmingDelete
 		) {
 			return;
 		}
@@ -810,6 +1000,10 @@
 		if (action.type === 'open') {
 			if (action.nodeId.startsWith('thread:')) {
 				const key = action.nodeId.slice('thread:'.length);
+				if (bulk.active) {
+					bulk.toggle(key);
+					return;
+				}
 				const t = workspaceStore.threads.find((item) => threadKeyOf(item) === key);
 				if (t) handleSelectThread(t);
 			} else if (action.nodeId.startsWith('machine:')) {
@@ -835,6 +1029,7 @@
 			return;
 		}
 		if (action.type === 'rename') {
+			if (bulk.active) return;
 			if (action.threadKey) {
 				const t = workspaceStore.threads.find((item) => threadKeyOf(item) === action.threadKey);
 				if (t && !workspaceStore.isThreadCachedResting(t)) {
@@ -882,22 +1077,101 @@
 		closeMenus();
 		draggingGroupId = null;
 		dragOverGroupDrop = null;
-		draggingThreadKey = key;
+		const keys = bulk.active && bulk.isSelected(key) ? selectedOpenKeys(key) : [key];
+		draggingThreadKeys = keys;
 		dragOverGroupId = null;
+		threadDrop = null;
 		if (e.dataTransfer) {
 			e.dataTransfer.effectAllowed = 'move';
 			e.dataTransfer.setData('text/plain', key);
+			e.dataTransfer.setData(THREAD_KEYS_DRAG_MIME, JSON.stringify(keys));
+			if (keys.length > 1) setBundleDragImage(e, key, keys.length);
 		}
 	}
 
+	/** The selected open threads in list order. The grabbed row is always among them. */
+	function selectedOpenKeys(grabbedKey: string): string[] {
+		const open: Record<string, true> = {};
+		for (const t of bulkSelectable) {
+			if (!t.settled) open[threadKeyOf(t)] = true;
+		}
+		const keys = bulkOrderedKeys.filter((k) => open[k] && bulk.isSelected(k));
+		for (const t of bulkSelectable) {
+			const k = threadKeyOf(t);
+			if (open[k] && bulk.isSelected(k) && !keys.includes(k)) keys.push(k);
+		}
+		return keys.includes(grabbedKey) ? keys : [grabbedKey, ...keys];
+	}
+
+	// The picture under the pointer for a bundle: the grabbed row's title on a card, a second
+	// card behind it, and the count. It sits inside .ws-root for one frame so it takes the theme.
+	function setBundleDragImage(e: DragEvent, key: string, count: number): void {
+		const transfer = e.dataTransfer;
+		if (!transfer || typeof transfer.setDragImage !== 'function') return;
+		const origin = e.currentTarget instanceof Element ? e.currentTarget : null;
+		const host = origin?.closest('.ws-root') ?? document.body;
+		const thread = workspaceStore.threads.find((t) => threadKeyOf(t) === key);
+
+		const ghost = document.createElement('div');
+		ghost.className = 'ws-bulk-drag-ghost';
+		ghost.setAttribute('aria-hidden', 'true');
+		const back = document.createElement('div');
+		back.className = 'ws-bulk-drag-ghost-card ws-bulk-drag-ghost-card--back';
+		const front = document.createElement('div');
+		front.className = 'ws-bulk-drag-ghost-card';
+		const title = document.createElement('span');
+		title.className = 'ws-bulk-drag-ghost-title';
+		title.textContent = thread?.title || 'Untitled thread';
+		front.appendChild(title);
+		const badge = document.createElement('span');
+		badge.className = 'ws-bulk-drag-ghost-badge';
+		badge.textContent = String(count);
+		ghost.append(back, front, badge);
+
+		host.appendChild(ghost);
+		transfer.setDragImage(ghost, 20, 18);
+		requestAnimationFrame(() => ghost.remove());
+	}
+
 	function handleThreadDragEnd(): void {
-		draggingThreadKey = null;
+		draggingThreadKeys = [];
 		dragOverGroupId = null;
 		threadDrop = null;
 	}
 
+	/** The keys a drop carries: the drag this rail started, else what the event holds. */
+	function droppedThreadKeys(e: DragEvent): string[] {
+		let keys: string[] = draggingThreadKeys;
+		if (keys.length === 0) {
+			const raw = e.dataTransfer?.getData(THREAD_KEYS_DRAG_MIME) ?? '';
+			if (raw) {
+				try {
+					const parsed: unknown = JSON.parse(raw);
+					if (Array.isArray(parsed)) keys = parsed.filter((k) => typeof k === 'string');
+				} catch {
+					keys = [];
+				}
+			}
+		}
+		if (keys.length === 0) {
+			const plain = e.dataTransfer?.getData('text/plain')?.trim() ?? '';
+			if (plain) keys = [plain];
+		}
+		return [...new Set(keys.filter((k) => k.includes(':')))];
+	}
+
+	function markGroupLanded(groupId: string): void {
+		if (landedTimer) clearTimeout(landedTimer);
+		recentlyLandedGroupId = groupId;
+		landedTimer = setTimeout(() => {
+			landedTimer = null;
+			recentlyLandedGroupId = null;
+		}, 450);
+	}
+
 	/** A row accepts a dropped thread when they share a list, or when the drop also moves it into a group. */
 	function acceptsThreadDrop(list: ThreadSummary[] | undefined, targetKey: string): boolean {
+		// A bundle has no place between rows; it lands on a group.
 		if (!list || !draggingThreadKey || draggingThreadKey === targetKey) return false;
 		if (workspaceStore.railGroupMode === 'groups') return true;
 		return list.some((t) => threadKeyOf(t) === draggingThreadKey);
@@ -963,7 +1237,7 @@
 		e.stopPropagation();
 		clearHoverCard();
 		closeMenus();
-		draggingThreadKey = null;
+		draggingThreadKeys = [];
 		dragOverGroupId = null;
 		draggingGroupId = groupId;
 		dragOverGroupDrop = null;
@@ -1015,7 +1289,14 @@
 			}
 			return;
 		}
-		if (!draggingThreadKey && !e.dataTransfer?.types.includes('text/plain')) return;
+		const types = e.dataTransfer?.types;
+		if (
+			draggingThreadKeys.length === 0 &&
+			!types?.includes(THREAD_KEYS_DRAG_MIME) &&
+			!types?.includes('text/plain')
+		) {
+			return;
+		}
 		e.preventDefault();
 		if (e.dataTransfer) {
 			e.dataTransfer.dropEffect = 'move';
@@ -1050,35 +1331,56 @@
 			return;
 		}
 		e.preventDefault();
-		const droppedKey =
-			draggingThreadKey || e.dataTransfer?.getData('text/plain')?.trim() || '';
-		draggingThreadKey = null;
+		const keys = droppedThreadKeys(e);
+		draggingThreadKeys = [];
 		dragOverGroupId = null;
-		if (!droppedKey || !droppedKey.includes(':')) return;
+		threadDrop = null;
+		if (keys.length === 0) return;
+		const fromSelection = bulk.active && keys.every((k) => bulk.isSelected(k));
+		if (fromSelection && bulk.busy) return;
 
 		const current = freshOrg();
-		const currentGroup = findGroupForThread(current.groups, droppedKey);
 		if (targetId === UNGROUPED_DROP_ID) {
-			if (!currentGroup) return;
-			const next = assignThreadToGroup(current, droppedKey, null);
-			if (next !== current) {
-				commitOrg(next);
-				toast('Removed from group');
-			}
+			const grouped = keys.filter((k) => Boolean(findGroupForThread(current.groups, k)));
+			if (grouped.length === 0) return;
+			let next = current;
+			for (const k of grouped) next = assignThreadToGroup(next, k, null);
+			if (next === current) return;
+			commitOrg(next);
+			markGroupLanded(UNGROUPED_DROP_ID);
+			toast(
+				grouped.length === 1 ? 'Removed from group' : `Removed ${grouped.length} threads from groups`
+			);
+			if (fromSelection) bulk.exit();
 			return;
 		}
 
-		if (currentGroup?.id === targetId) return;
 		const targetGroup = current.groups.find((g) => g.id === targetId);
 		if (!targetGroup) return;
-		let next = assignThreadToGroup(current, droppedKey, targetId);
-		if (next !== current) {
-			if (targetGroup.collapsed) {
-				next = setGroupCollapsed(next, targetId, false);
-			}
-			commitOrg(next);
-			toast(`Moved to ${targetGroup.name}`);
+		const incoming = keys.filter((k) => !targetGroup.threadKeys.includes(k));
+		if (incoming.length === 0) return;
+		let next = current;
+		for (const k of incoming) next = assignThreadToGroup(next, k, targetId);
+		if (next === current) {
+			toast.error(`${targetGroup.name} is full`);
+			return;
 		}
+		const members = next.groups.find((g) => g.id === targetId)?.threadKeys ?? [];
+		const moved = incoming.filter((k) => members.includes(k)).length;
+		const left = incoming.length - moved;
+		if (targetGroup.collapsed) next = setGroupCollapsed(next, targetId, false);
+		commitOrg(next);
+		markGroupLanded(targetId);
+		if (left > 0) {
+			toast.error(
+				`${targetGroup.name} is full. ${left === 1 ? '1 thread' : `${left} threads`} stayed where ${left === 1 ? 'it was' : 'they were'}.`
+			);
+		} else {
+			toast(
+				moved === 1 ? `Moved to ${targetGroup.name}` : `Moved ${moved} threads to ${targetGroup.name}`
+			);
+		}
+		if (fromSelection) bulk.exit();
 	}
 
 	function handleMoveThreadToGroup(threadKey: string, targetGroupId: string | null): void {
@@ -1190,7 +1492,8 @@
 				openMachineMenu ||
 				openThreadMenu ||
 				openGroupMenu ||
-				showSearchBar
+				showSearchBar ||
+				bulk.active
 		);
 		if (!hasActiveOverlay) return;
 		const onCaptureEscape = (e: KeyboardEvent) => {
@@ -1219,6 +1522,16 @@
 				e.preventDefault();
 				e.stopImmediatePropagation();
 				closeMenus();
+				return;
+			}
+			// Select mode ends on Escape, after anything open above it: a dialog or the
+			// command palette keeps the key, and the filter field clears itself first.
+			if (bulk.active && e.target !== searchInputEl) {
+				if (workspaceStore.paletteOpen || document.querySelector('dialog[open]')) return;
+				if (bulk.handleEscape()) {
+					e.preventDefault();
+					e.stopImmediatePropagation();
+				}
 				return;
 			}
 			if (showSearchBar && railEl && e.target instanceof Node && railEl.contains(e.target)) {
@@ -1292,24 +1605,7 @@
 		const members = allOpenThreads.filter(
 			(t) => group.threadKeys.includes(threadKeyOf(t)) && !workspaceStore.isThreadCachedResting(t)
 		);
-		if (members.length === 0) return;
-		let settledCount = 0;
-		let failedCount = 0;
-		for (const t of members) {
-			try {
-				await workspaceStore.updateThreadSettings({ settled: true }, t.machine, t.id);
-				settledCount += 1;
-			} catch {
-				failedCount += 1;
-			}
-		}
-		if (settledCount > 0 && failedCount === 0) {
-			toast(`Marked ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'} done`);
-		} else if (settledCount > 0 && failedCount > 0) {
-			toast.error(`Marked ${settledCount} done; ${failedCount} failed`);
-		} else if (failedCount > 0) {
-			toast.error('Could not mark group threads done');
-		}
+		await settleThreadsInBulk(members.map((t) => ({ machine: t.machine, id: t.id })));
 	}
 
 	function handleUngroup(group: ThreadGroup): void {
@@ -1428,11 +1724,12 @@
 
 	async function handleMachineLifecycle(m: Machine, action: LifecycleAction): Promise<void> {
 		closeMenus();
+		const words = machineWakeWords(m);
 		try {
 			await workspaceStore.runLifecycle(m.slug, action);
 			const verb =
 				action === 'wake'
-					? 'Awake'
+					? words.done
 					: action === 'start'
 						? 'Started'
 						: action === 'pause'
@@ -1595,9 +1892,12 @@
 	{@const active = activeThreadKey === key}
 	{@const isRestingThread = workspaceStore.isThreadCachedResting(thread)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
+	{@const workingChildCount = workingSubagentsByParent[key] ?? 0}
 	{@const isMenuOpen = openThreadMenu === key}
 	{@const isRenaming = renamingThreadKey === key}
 	{@const currentGroup = findGroupForThread(orgState.groups, key)}
+	{@const selecting = bulk.active}
+	{@const bulkSelected = selecting && bulk.isSelected(key)}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<div
 		class="rail-thread ws-interactive"
@@ -1606,49 +1906,69 @@
 		class:is-active={active}
 		class:is-settled={thread.settled}
 		class:is-resting={isRestingThread}
-		class:is-dragging={draggingThreadKey === key}
+		class:is-dragging={draggingThreadKeys.includes(key)}
 		class:is-drop-before={threadDrop?.key === key && threadDrop.where === 'before'}
 		class:is-drop-after={threadDrop?.key === key && threadDrop.where === 'after'}
 		class:is-recede-subtle={status.recede === 'subtle' && !active}
 		class:is-recede-muted={status.recede === 'muted' && !active}
 		class:is-attention={status.recede === 'none'}
 		class:has-menu-open={isMenuOpen}
+		class:is-selecting={selecting}
+		class:is-bulk-selected={bulkSelected}
+		class:is-unselectable={selecting && isRestingThread}
 		data-nav-id={navId}
 		data-status={status.kind}
-		draggable={!isRenaming}
+		draggable={!isRenaming && !(selecting && (isRestingThread || thread.settled))}
 		role="button"
 		tabindex="0"
+		aria-pressed={selecting && !isRestingThread ? bulkSelected : undefined}
+		aria-disabled={selecting && isRestingThread ? true : undefined}
+		title={selecting && isRestingThread ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
 		onfocus={() => {
 			railHasFocus = true;
 			lastFocusedNavId = navId;
 		}}
 		onmouseenter={(e) => {
-			if (!isRenaming && !draggingThreadKey && !draggingGroupId)
+			if (!isRenaming && !selecting && draggingThreadKeys.length === 0 && !draggingGroupId)
 				scheduleHoverCard(thread, e.currentTarget);
 		}}
 		onmouseleave={clearHoverCard}
 		ondragstart={(e) => {
-			if (!isRenaming) handleThreadDragStart(e, key);
+			if (isRenaming || (selecting && (isRestingThread || thread.settled || bulk.busy))) {
+				e.preventDefault();
+				return;
+			}
+			handleThreadDragStart(e, key);
 		}}
 		ondragend={handleThreadDragEnd}
 		ondragover={(e) => handleThreadRowDragOver(e, key, opts.list)}
 		ondragleave={(e) => handleThreadRowDragLeave(e, key)}
 		ondrop={(e) => handleThreadRowDrop(e, key, opts.list)}
-		onclick={() => handleSelectThread(thread)}
+		onclick={(e) => handleThreadRowClick(e, thread, !isRestingThread)}
 	>
 		<span
 			class="rail-glyph"
-			class:rail-trig={status.kind === 'idle' && Boolean(thread.trigger_origin)}
-			title={status.kind !== 'idle' ? status.label : undefined}
+			class:rail-trig={status.kind === 'idle' && workingChildCount === 0 && Boolean(thread.trigger_origin)}
+			title={status.kind !== 'idle' || status.held
+				? status.label
+				: workingChildCount > 0
+					? `${workingChildCount} ${workingChildCount === 1 ? 'subagent' : 'subagents'} working`
+					: undefined}
 			aria-hidden="true"
 		>
-			{#if status.kind === 'approval'}
+			{#if status.held}
+				<!-- Only a thread that waits for the person is marked; one that goes on
+				     by itself needs just its time. -->
+				{#if status.held.needsPerson}
+					<Icons name="pause" size={12} />
+				{/if}
+			{:else if status.kind === 'approval'}
 				<span class="ws-status-dot ws-status-dot--approval"></span>
 			{:else if status.kind === 'input'}
 				<span class="ws-status-dot ws-status-dot--input"></span>
 			{:else if status.kind === 'failed'}
 				<span class="ws-status-dot ws-status-dot--failed"></span>
-			{:else if status.kind === 'working'}
+			{:else if status.kind === 'working' || workingChildCount > 0}
 				{@render workingSpinner()}
 			{:else if status.kind === 'unread_done'}
 				<span class="ws-status-check"><Icons name="check" size={11} /></span>
@@ -1696,13 +2016,24 @@
 					</span>
 				{/if}
 
-				{#if status.kind === 'working' && status.elapsedLabel}
+				{#if status.compacting}
+					<span class="rail-elapsed">Compacting</span>
+				{:else if status.kind === 'working' && status.elapsedLabel}
 					<span class="rail-elapsed ws-tabular">{status.elapsedLabel}</span>
 				{:else}
-					<span class="rail-time ws-tabular">{status.relativeLabel}</span>
+					{#if status.held}
+						<!-- The slot shows only a time or a word; a screen reader hears the whole line. -->
+						<span class="rail-time ws-tabular" title={status.held.line}>
+							<span aria-hidden="true">{status.held.short}</span>
+							<span class="rail-sr">{status.held.line}</span>
+						</span>
+					{:else}
+						<span class="rail-time ws-tabular">{status.relativeLabel}</span>
+					{/if}
 				{/if}
 			</span>
 
+			{#if !selecting}
 			<span class="rail-row-actions">
 				{#if !isRestingThread}
 					<button
@@ -1766,7 +2097,7 @@
 								onclick={() => handleSelectThread(thread)}
 							>
 								<Icons name="play" size={12} />
-								<span>Wake &amp; open</span>
+								<span>{machineWakeWords(machineBySlug(thread.machine)).verb} &amp; open</span>
 							</button>
 							<div class="rail-pop-div"></div>
 							<div class="rail-pop-heading">Move to group</div>
@@ -1807,6 +2138,15 @@
 								<span>New group…</span>
 							</button>
 						{:else}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => bulk.enter(key)}
+							>
+								<Icons name="check-square" size={12} />
+								<span>Select</span>
+							</button>
 							<button
 								type="button"
 								role="menuitem"
@@ -1910,6 +2250,7 @@
 					</div>
 				{/if}
 			</span>
+			{/if}
 		{/if}
 	</div>
 {/snippet}
@@ -1950,11 +2291,11 @@
 			}}
 			onclick={() => handleMachineHeaderClick(machine, mSlice.totalCount)}
 		>
-			{#if frozen || stateTag === 'Thawing' || paused || stateTag === 'Waking' || stopped || machine.state === 'error' || machine.state !== 'running'}
+			{#if frozen || stateTag === 'Thawing' || paused || stateTag === 'Resuming' || stopped || machine.state === 'error' || machine.state !== 'running'}
 				<span class="rail-machine-glyph" aria-hidden="true">
 					{#if frozen || stateTag === 'Thawing'}
 						<span class="rail-ice"><Snowflake size={12} /></span>
-					{:else if paused || stateTag === 'Waking'}
+					{:else if paused || stateTag === 'Resuming'}
 						<span class="ws-dot-paused"></span>
 					{:else if stopped}
 						<span class="ws-dot-stopped"></span>
@@ -1978,7 +2319,7 @@
 				<span
 					class="rail-machine-state"
 					class:is-err={machine.state === 'error'}
-					class:is-resting-tag={paused || frozen || stateTag === 'Waking' || stateTag === 'Thawing'}
+					class:is-resting-tag={paused || frozen || stateTag === 'Resuming' || stateTag === 'Thawing'}
 				>
 					<span class:ws-text-shimmer={isTransitionalStateLabel(stateTag)}>
 						{stateTag}
@@ -2089,7 +2430,7 @@
 									onclick={() => void handleMachineLifecycle(machine, 'wake')}
 								>
 									<Icons name="play" size={12} />
-									<span>Wake</span>
+									<span>{machineWakeWords(machine).verb}</span>
 								</button>
 							{:else if stopped}
 								<button
@@ -2280,6 +2621,18 @@
 						</button>
 						<button
 							type="button"
+							role="menuitemcheckbox"
+							aria-checked={bulk.active}
+							class="rail-pop-item ws-interactive"
+							onclick={toggleSelectMode}
+						>
+							<span>Select threads</span>
+							{#if bulk.active}
+								<span class="rail-pop-check"><Icons name="check" size={12} /></span>
+							{/if}
+						</button>
+						<button
+							type="button"
 							role="menuitem"
 							class="rail-pop-item ws-interactive"
 							onclick={startCreateGroup}
@@ -2367,15 +2720,28 @@
 		</div>
 	{/if}
 
+	{#if bulk.active}
+		<div class="rail-bulk-strip" bind:this={bulkStripWrapEl}>
+			<BulkSelectStrip {bulk} />
+		</div>
+	{/if}
+
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<div
 		class="rail-body ws-scroll"
+		class:has-bulk-bar={bulk.active && bulk.count > 0}
 		bind:this={railBodyEl}
 		role="region"
 		aria-label="Threads"
 		onscroll={clearHoverCard}
-		onfocusin={() => {
+		onfocusin={(e) => {
 			railHasFocus = true;
+			if (e.target instanceof HTMLElement) {
+				const navEl = e.target.closest<HTMLElement>('[data-nav-id]');
+				if (navEl?.dataset.navId) {
+					lastFocusedNavId = navEl.dataset.navId;
+				}
+			}
 		}}
 		onfocusout={(e) => {
 			if (
@@ -2544,10 +2910,13 @@
 						{@const navId = `group:${sec.group.id}`}
 						{@const canMoveUp = canMoveGroup(sec.group.id, -1)}
 						{@const canMoveDown = canMoveGroup(sec.group.id, 1)}
+						{@const bundleOver =
+							dragOverGroupId === sec.group.id && draggingThreadKeys.length > 1}
 						<!-- svelte-ignore a11y_no_static_element_interactions -->
 						<section
 							class="rail-group-block"
 							class:is-drop-target={dragOverGroupId === sec.group.id}
+							class:is-landed={recentlyLandedGroupId === sec.group.id}
 							class:is-dragging={draggingGroupId === sec.group.id}
 							class:is-group-drop-before={dragOverGroupDrop?.id === sec.group.id &&
 								dragOverGroupDrop.position === 'before'}
@@ -2563,7 +2932,7 @@
 								class="rail-group-head ws-interactive"
 								class:has-menu-open={isMenuOpen}
 								data-nav-id={navId}
-								draggable={!isRenaming && !isMenuOpen}
+								draggable={!isRenaming && !isMenuOpen && !bulk.active}
 								role="button"
 								tabindex="0"
 								aria-expanded={sec.threads.length > 0 ? !collapsed : undefined}
@@ -2624,7 +2993,13 @@
 									{/if}
 
 									<span class="rail-header-trail">
-										<span class="rail-machine-count ws-tabular">{sec.threads.length}</span>
+										{#if bundleOver}
+											<span class="ws-bulk-drop-badge ws-tabular" data-testid="ws-bulk-drop-badge">
+												+{draggingThreadKeys.length}
+											</span>
+										{:else}
+											<span class="rail-machine-count ws-tabular">{sec.threads.length}</span>
+										{/if}
 										{#if sec.threads.length > 0}
 											<span class="rail-chev" aria-hidden="true">
 												<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
@@ -2778,7 +3153,11 @@
 								</div>
 							{:else if !collapsed && sec.threads.length === 0}
 								<div class="rail-group-empty">
-									{draggingThreadKey ? 'Drop thread here' : 'No open threads'}
+									{draggingThreadKeys.length > 1
+										? `Drop ${draggingThreadKeys.length} threads here`
+										: draggingThreadKeys.length === 1
+											? 'Drop thread here'
+											: 'No open threads'}
 								</div>
 							{/if}
 						</section>
@@ -2786,11 +3165,12 @@
 				</div>
 			{/if}
 
-			{#if groupsView.ungrouped.length > 0 || (draggingThreadKey && Boolean(findGroupForThread(orgState.groups, draggingThreadKey)))}
+			{#if groupsView.ungrouped.length > 0 || draggingThreadKeys.some((k) => Boolean(findGroupForThread(orgState.groups, k)))}
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
 				<section
 					class="rail-section rail-section--ungrouped"
 					class:is-drop-target={dragOverGroupId === UNGROUPED_DROP_ID}
+					class:is-landed={recentlyLandedGroupId === UNGROUPED_DROP_ID}
 					ondragover={(e) => handleGroupDragOver(e, UNGROUPED_DROP_ID)}
 					ondragleave={(e) => handleGroupDragLeave(e, UNGROUPED_DROP_ID)}
 					ondrop={(e) => handleGroupDrop(e, UNGROUPED_DROP_ID)}
@@ -2922,6 +3302,8 @@
 		{/if}
 	</div>
 
+	<BulkActionBar {bulk} groups={menuGroups} />
+
 	<DesktopUpdateTrigger part="row" />
 
 	<div class="rail-footer">
@@ -3041,6 +3423,14 @@
 </aside>
 
 <style>
+	.rail-sr {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
 	.rail {
 		display: flex;
 		flex-direction: column;
@@ -3750,15 +4140,111 @@
 	.rail-thread.is-settled.has-menu-open {
 		opacity: 1;
 	}
-	.rail-thread.is-dragging {
-		opacity: 0.45;
+	/* Every row in the drag lifts together, one row or a whole selection. */
+	.rail-thread.is-dragging,
+	.rail-thread.is-selecting.is-dragging {
+		opacity: 0.36;
+		transform: scale(0.985);
 	}
 
+	/* Select mode: the row is the toggle, so hover reveals no actions and hides no meta.
+	   A selected row takes the neutral fill, an ink bar on its left edge and full-ink text. */
+	.rail-bulk-strip {
+		flex: none;
+	}
+	.rail-body.has-bulk-bar {
+		padding-bottom: 64px;
+	}
+	.rail-thread.is-selecting {
+		transition:
+			background-color 120ms var(--ws-ease-crisp),
+			box-shadow 120ms var(--ws-ease-crisp),
+			opacity 140ms var(--ws-ease-crisp),
+			transform 140ms var(--ws-ease-crisp);
+	}
+	.rail-thread.is-selecting .rail-thread-title,
+	.rail-thread.is-selecting .rail-time {
+		transition: color 120ms var(--ws-ease-crisp);
+	}
+	.rail-thread.is-selecting.is-bulk-selected,
+	.rail-thread.is-selecting.is-bulk-selected.is-active {
+		background: var(--ws-bulk-row-bg);
+		box-shadow: inset 2px 0 0 var(--ws-invert-bg);
+	}
+	.rail-thread.is-selecting.is-bulk-selected .rail-thread-title {
+		color: var(--ws-ink);
+		font-weight: 500;
+	}
+	.rail-thread.is-selecting.is-active:not(.is-bulk-selected) {
+		background: transparent;
+		box-shadow: none;
+	}
+	.rail-thread.is-selecting.is-settled {
+		opacity: 1;
+	}
+	.rail-thread.is-selecting.is-unselectable {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread.is-selecting.is-active:not(.is-bulk-selected):hover {
+			background: var(--ws-hover-rail);
+		}
+		.rail-thread.is-selecting.is-unselectable:hover {
+			background: transparent;
+		}
+	}
+
+	/* A group that will take the drop: one fill step and a hairline edge, both neutral. */
+	.rail-group-block,
+	.rail-section--ungrouped {
+		border-radius: 8px;
+		transition:
+			background-color 140ms var(--ws-ease-crisp),
+			box-shadow 140ms var(--ws-ease-crisp);
+	}
 	.rail-group-block.is-drop-target,
 	.rail-section--ungrouped.is-drop-target {
-		box-shadow: inset 0 0 0 1.5px var(--ws-accent);
-		background: var(--ws-accent-wash);
-		border-radius: 8px;
+		box-shadow: inset 0 0 0 1px var(--ws-drop-target-edge);
+		background: var(--ws-drop-target-bg);
+	}
+	.rail-group-block.is-landed,
+	.rail-section--ungrouped.is-landed {
+		animation: rail-group-landed 450ms var(--ws-ease-crisp) both;
+	}
+	@keyframes rail-group-landed {
+		from {
+			background: var(--ws-drop-target-bg);
+			box-shadow: inset 0 0 0 1px var(--ws-drop-target-edge);
+		}
+		to {
+			background: transparent;
+			box-shadow: inset 0 0 0 1px transparent;
+		}
+	}
+	/* The count pill needs the trail, so a drop target shows it over the hover actions. */
+	.rail-group-block.is-drop-target .rail-group-head .rail-header-trail {
+		opacity: 1;
+	}
+	.rail-group-block.is-drop-target .rail-group-head .rail-machine-actions {
+		opacity: 0;
+		pointer-events: none;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.rail-thread.is-selecting,
+		.rail-thread.is-selecting .rail-thread-title,
+		.rail-thread.is-selecting .rail-time,
+		.rail-group-block,
+		.rail-section--ungrouped {
+			transition: none;
+		}
+		.rail-thread.is-dragging {
+			transform: none;
+		}
+		.rail-group-block.is-landed,
+		.rail-section--ungrouped.is-landed {
+			animation: none;
+		}
 	}
 
 	.rail-group-block.is-dragging {
@@ -3962,6 +4448,25 @@
 
 	.rail-thread.has-menu-open .rail-row-actions {
 		z-index: 50;
+	}
+
+	.rail-thread.is-selecting .rail-meta-slot,
+	.rail-thread.is-selecting:focus-visible .rail-meta-slot,
+	.rail-thread.is-selecting:has(:focus-visible) .rail-meta-slot {
+		opacity: 1;
+	}
+	.rail-thread.is-selecting .rail-thread-title,
+	.rail-thread.is-selecting:focus-visible .rail-thread-title,
+	.rail-thread.is-selecting:has(:focus-visible) .rail-thread-title {
+		padding-right: 0;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-thread.is-selecting:hover .rail-meta-slot {
+			opacity: 1;
+		}
+		.rail-thread.is-selecting:hover .rail-thread-title {
+			padding-right: 0;
+		}
 	}
 
 	@media (hover: none) {

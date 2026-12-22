@@ -2,7 +2,7 @@
 	import { toast } from 'svelte-sonner';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
-	import { machineStateLabel } from '$lib/workspace/machineState';
+	import { machineStateLabel, machineWakeWords } from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine } from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
@@ -88,16 +88,17 @@
 		if (wakingSlug) return;
 		wakingSlug = m.slug;
 		const isStopped = m.state === 'stopped' || m.state === 'destroyed';
+		const words = machineWakeWords(m);
 		try {
 			const action = isStopped ? 'start' : 'wake';
 			await workspaceStore.runLifecycle(m.slug, action);
-			toast.success(isStopped ? `${m.slug} started` : `${m.slug} is awake`);
+			toast.success(`${m.slug} ${words.done.toLowerCase()}`);
 			onClose();
 		} catch (err) {
 			toast.error(
 				formatWorkspaceError(
 					err,
-					isStopped ? `Failed to start ${m.slug}` : `Failed to wake ${m.slug}`
+					isStopped ? `Failed to start ${m.slug}` : `Failed to ${words.verb.toLowerCase()} ${m.slug}`
 				)
 			);
 		} finally {
@@ -198,10 +199,12 @@
 											? 'Starting…'
 											: frozen
 												? 'Thawing…'
-												: 'Waking…'
+												: 'Resuming…'
 										: isStopped
 											? 'Start'
-											: 'Wake'}
+											: frozen
+												? 'Thaw'
+												: 'Resume'}
 								</span>
 							</button>
 						{:else if active}
@@ -297,10 +300,12 @@
 									? 'Starting…'
 									: frozen
 										? 'Thawing…'
-										: 'Waking…'
+										: 'Resuming…'
 								: isStopped
 									? 'Start'
-									: 'Wake'}
+									: frozen
+										? 'Thaw'
+										: 'Resume'}
 						</button>
 					{:else if active}
 						<span class="ps-check"><Icons name="check" size={13} /></span>

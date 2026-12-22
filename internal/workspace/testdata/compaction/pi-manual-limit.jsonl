@@ -1,0 +1,4 @@
+{"type":"compaction_start","reason":"manual"}
+{"sleep":0.6}
+{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"errorMessage":"Compaction failed: 429: {\"message\":\"You exceeded your current quota, please check your plan and billing details.\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}"}
+{"type":"response","command":"compact","success":false,"error":"429: {\"message\":\"You exceeded your current quota, please check your plan and billing details.\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}"}

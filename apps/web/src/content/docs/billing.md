@@ -25,7 +25,7 @@ If the page says **Payments are down**, Polar, the payment provider, failed to o
 
 ## What a plan means
 
-- **Memory** is how much runs at once. A start past it is refused, and at a terminal repose offers to stop another machine. [Frozen machines](/docs/lifecycle#paused-and-frozen-machines) use none of it, and **Billing** lists them under the figure. Waking one needs room, as a start does.
+- **Memory** is how much runs at once. A start past it is refused, and at a terminal repose offers to stop another machine. [Frozen machines](/docs/lifecycle#paused-and-frozen-machines) use none of it, and **Billing** lists them under the figure. Thawing one needs room, as a start does.
 - **Disk** counts what your projects hold, running or stopped. Past it, you can't add a project or grow a disk, and your machines keep running. Snapshots are free.
 - **Egress** is data your machines on repose's servers send to the internet, counted per month (monthly sub-periods on annual plans). Past the allowance, $0.02 per GB goes on your next invoice. At four times the allowance those machines stop, and they can't start again until the month resets or you upgrade.
 

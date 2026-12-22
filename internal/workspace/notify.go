@@ -140,6 +140,10 @@ func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePrefe
 			changed = true
 		}
 	}
+	if patch.WaitAtLimit != nil && p.WaitAtLimit != *patch.WaitAtLimit {
+		p.WaitAtLimit = *patch.WaitAtLimit
+		changed = true
+	}
 	if patch.DefaultAgent != nil {
 		ag := AgentKind(strings.ToLower(strings.TrimSpace(string(*patch.DefaultAgent))))
 		if ag != "" && !isValidAgentKind(ag) {
@@ -206,6 +210,59 @@ func (n *WorkspaceNotifier) NotifyTurnDone(ctx context.Context, machine, threadI
 	}
 	msg := fmt.Sprintf("Repose Workspace: %s finished a run", safeMachine)
 	return n.dispatchIfEligible(ctx, machine, threadID, []string{"--done", msg})
+}
+
+// NotifyTurnFailed sends an away notification when a run ended on an error and
+// left something for the person to pick up.
+func (n *WorkspaceNotifier) NotifyTurnFailed(ctx context.Context, machine, threadID string) (bool, error) {
+	safeMachine := sanitizeNotifyMachine(machine)
+	if safeMachine == "" {
+		return false, nil
+	}
+	msg := fmt.Sprintf("Repose Workspace: %s stopped a run on an error", safeMachine)
+	return n.dispatchIfEligible(ctx, machine, threadID, []string{msg})
+}
+
+// NotifyUsageLimit sends an away notification when an account ran out. It names
+// the agent, the limit and the wait: a server does not know the person's clock.
+func (n *WorkspaceNotifier) NotifyUsageLimit(ctx context.Context, machine string, hold UsageHold) (bool, error) {
+	safeMachine := sanitizeNotifyMachine(machine)
+	if safeMachine == "" {
+		return false, nil
+	}
+	msg := fmt.Sprintf("Repose Workspace: you reached %s on %s.", limitName(hold.UsageLimit), safeMachine)
+	at, next := hold.ContinuesAt, "Your work goes on by itself in %s."
+	if at == "" {
+		at, next = hold.ResetsAt, "It lifts in %s. Your work waits for you."
+	}
+	if wait := parseRFC3339(at).Sub(n.now()); at != "" && wait > 0 {
+		msg += " " + fmt.Sprintf(next, roughDuration(wait))
+	} else {
+		msg += " Your work waits for you."
+	}
+	return n.dispatchIfEligible(ctx, machine, "limit "+limitAccount(hold.Agent, hold.OnModel), []string{msg})
+}
+
+// roughDuration says a wait to the minute, or to the hour past a day.
+func roughDuration(d time.Duration) string {
+	unit := func(n int, name string) string {
+		if n == 1 {
+			return "1 " + name
+		}
+		return fmt.Sprintf("%d %ss", n, name)
+	}
+	mins := max(1, int((d+30*time.Second)/time.Minute))
+	big, small, bigName, smallName := mins/60, mins%60, "hour", "minute"
+	if mins >= 24*60 {
+		big, small, bigName, smallName = mins/(24*60), mins%(24*60)/60, "day", "hour"
+	}
+	switch {
+	case big == 0:
+		return unit(small, smallName)
+	case small == 0:
+		return unit(big, bigName)
+	}
+	return unit(big, bigName) + " " + unit(small, smallName)
 }
 
 // NotifyApprovalNeeded sends an away notification when a thread pauses for approval.

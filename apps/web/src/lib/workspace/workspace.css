@@ -172,6 +172,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-seg-thumb-bg: #ffffff;
 	--ws-seg-thumb-border: rgba(17, 17, 19, 0.06);
 	--ws-selected-row-bg: #f2f4f7;
+	/* Select mode (I-2632): a selected row's fill, and the group a dragged thread will land in. */
+	--ws-bulk-row-bg: #e5e8ee;
+	--ws-drop-target-bg: rgba(17, 17, 19, 0.05);
+	--ws-drop-target-edge: rgba(17, 17, 19, 0.3);
 	--ws-user-bg: #f2f4f7;
 	--ws-pop-bg: #ffffff;
 	--ws-term-bg: #f7f8fa;
@@ -388,6 +392,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 	/* Emil Kowalski motion tokens */
 	--ws-ease: cubic-bezier(0.23, 1, 0.32, 1);
+	--ws-ease-crisp: cubic-bezier(0.2, 0.8, 0.2, 1);
 	--ws-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 	--ws-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 	--ws-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
@@ -451,6 +456,9 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-seg-thumb-bg: #22222b;
 		--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
 		--ws-selected-row-bg: #1e1e26;
+		--ws-bulk-row-bg: var(--ws-selected-row-bg);
+		--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
+		--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
 		--ws-user-bg: #191920;
 		--ws-pop-bg: #15151c;
 		--ws-term-bg: #0b0b0f;
@@ -684,6 +692,9 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-seg-thumb-bg: #22222b;
 	--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
 	--ws-selected-row-bg: #1e1e26;
+	--ws-bulk-row-bg: var(--ws-selected-row-bg);
+	--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
+	--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
 	--ws-user-bg: #191920;
 	--ws-pop-bg: #15151c;
 	--ws-term-bg: #0b0b0f;
@@ -2983,4 +2994,396 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 .ws-root.ws-host-mac-titlebar .ws-shell:not(:has(.ws-rail-slot)) .top-header {
 	padding-left: 78px;
+}
+
+/* ==========================================================================
+   Select mode for thread lists (DECISIONS I-2632): the selected row, the
+   strip above the list, the action bar and its group menu. The rail and the
+   phone inbox share these. Monochrome: ink bar and neutral fill for selected, never the accent.
+   ========================================================================== */
+/* Keep timestamps above 4.5:1 against the elevated selected-row fill in dark mode. */
+.ws-root .is-bulk-selected :is(.rail-time, .mob-row-time) {
+	color: var(--ws-ink-2);
+}
+
+/* The count a group header shows while a bundle of threads hovers over it. */
+.ws-root .ws-bulk-drop-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	min-width: 20px;
+	height: 16px;
+	padding: 0 5px;
+	border-radius: var(--ws-radius-pill);
+	background: var(--ws-invert-bg);
+	color: var(--ws-invert-ink);
+	font-size: 10.5px;
+	font-weight: 600;
+	line-height: 1;
+	animation: ws-bulk-drop-badge-in 140ms var(--ws-ease-crisp) both;
+}
+@keyframes ws-bulk-drop-badge-in {
+	from {
+		opacity: 0;
+		transform: scale(0.8);
+	}
+}
+
+/* The picture a bundle of threads drags under the pointer. It is built off screen for one
+   frame; the box holds the back card and the count, since a drag image clips at its edge. */
+.ws-root .ws-bulk-drag-ghost {
+	position: fixed;
+	top: -400px;
+	left: -400px;
+	z-index: -1;
+	width: 226px;
+	height: 44px;
+	pointer-events: none;
+}
+.ws-root .ws-bulk-drag-ghost-card {
+	position: absolute;
+	top: 6px;
+	left: 0;
+	display: flex;
+	align-items: center;
+	box-sizing: border-box;
+	width: 212px;
+	height: 30px;
+	padding: 0 30px 0 10px;
+	border: 1px solid var(--ws-border-strong);
+	border-radius: var(--ws-radius-sm);
+	background: var(--ws-pop-bg);
+	color: var(--ws-ink);
+}
+.ws-root .ws-bulk-drag-ghost-card--back {
+	top: 11px;
+	left: 5px;
+	padding: 0;
+	background: var(--ws-bulk-row-bg);
+}
+.ws-root .ws-bulk-drag-ghost-title {
+	min-width: 0;
+	overflow: hidden;
+	font-size: var(--ws-text-sm);
+	font-weight: 500;
+	line-height: 17px;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+.ws-root .ws-bulk-drag-ghost-badge {
+	position: absolute;
+	top: 0;
+	right: 4px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	min-width: 20px;
+	height: 18px;
+	padding: 0 6px;
+	border-radius: var(--ws-radius-pill);
+	background: var(--ws-invert-bg);
+	color: var(--ws-invert-ink);
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+}
+
+.ws-root .ws-bulk-strip {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	flex: none;
+	padding: 8px 8px 8px 12px;
+	border-bottom: 1px solid var(--ws-border-soft);
+	animation: ws-bulk-strip-in 160ms var(--ws-ease-crisp) both;
+}
+.ws-root .ws-bulk-strip--inbox {
+	padding: 10px 12px 10px 16px;
+	background: var(--ws-canvas-bg);
+}
+@keyframes ws-bulk-strip-in {
+	from {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+}
+.ws-root .ws-bulk-strip-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 24px;
+}
+.ws-root .ws-bulk-count {
+	min-width: 0;
+	font-size: var(--ws-text-sm);
+	font-weight: 600;
+	line-height: 16px;
+	color: var(--ws-ink);
+	white-space: nowrap;
+}
+.ws-root .ws-bulk-strip--inbox .ws-bulk-count {
+	font-size: 14px;
+}
+.ws-root .ws-bulk-cancel {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	flex: none;
+	height: 24px;
+	padding: 0 8px;
+	border: 0;
+	border-radius: var(--ws-radius-sm);
+	background: transparent;
+	color: var(--ws-ink-2);
+	font: inherit;
+	font-size: var(--ws-text-sm);
+	font-weight: 500;
+	cursor: pointer;
+}
+.ws-root .ws-bulk-pills {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+	/* Held open while empty, so the first selected row does not push the list down. */
+	min-height: 24px;
+}
+.ws-root .ws-bulk-strip--inbox .ws-bulk-pills {
+	gap: 6px;
+	min-height: 28px;
+}
+.ws-root .ws-bulk-pill {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	flex: none;
+	height: 22px;
+	padding: 0 8px;
+	border: 1px solid var(--ws-border-strong);
+	border-radius: var(--ws-radius-pill);
+	background: transparent;
+	color: var(--ws-ink-2);
+	font: inherit;
+	font-size: var(--ws-text-xs);
+	font-weight: 500;
+	line-height: 1;
+	white-space: nowrap;
+	cursor: pointer;
+	transition:
+		background-color var(--ws-dur-hover) var(--ws-ease-crisp),
+		border-color var(--ws-dur-hover) var(--ws-ease-crisp),
+		color var(--ws-dur-hover) var(--ws-ease-crisp);
+}
+.ws-root .ws-bulk-pill-count {
+	font-variant-numeric: tabular-nums;
+	color: var(--ws-ink-3);
+}
+.ws-root .ws-bulk-pill[aria-pressed='true'] {
+	border-color: var(--ws-invert-bg);
+	background: var(--ws-invert-bg);
+	color: var(--ws-invert-ink);
+}
+.ws-root .ws-bulk-pill[aria-pressed='true'] .ws-bulk-pill-count {
+	color: inherit;
+	opacity: 0.72;
+}
+.ws-root .ws-bulk-pill--plain {
+	margin-left: auto;
+	border-color: transparent;
+}
+.ws-root .ws-bulk-strip--inbox .ws-bulk-pill {
+	height: 28px;
+	padding: 0 11px;
+	font-size: 12.5px;
+}
+/* Touch targets grow past the drawn pill; the pill itself stays compact. */
+.ws-root .ws-bulk-strip--inbox :is(.ws-bulk-pill, .ws-bulk-cancel)::after {
+	content: '';
+	position: absolute;
+	inset: -8px -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-bulk-cancel:hover {
+		background: var(--ws-hover-rail);
+		color: var(--ws-ink);
+	}
+	.ws-root .ws-bulk-pill:not([aria-pressed='true']):hover {
+		border-color: var(--ws-border-hover);
+		color: var(--ws-ink);
+	}
+	.ws-root .ws-bulk-pill--plain:hover {
+		border-color: transparent;
+		background: var(--ws-hover-rail);
+	}
+}
+.ws-root :is(.ws-bulk-cancel, .ws-bulk-pill, .ws-bulk-pop-item):focus-visible {
+	outline: 2px solid var(--ws-accent);
+	outline-offset: 1px;
+}
+
+/* The dock takes no room: its bar floats over the foot of the list. */
+.ws-root .ws-bulk-dock {
+	position: relative;
+	flex: none;
+	height: 0;
+	z-index: 45;
+}
+.ws-root .ws-bulk-bar {
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	bottom: 8px;
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	padding: 4px;
+	border: 1px solid var(--ws-border-strong);
+	border-radius: var(--ws-radius-md);
+	background: var(--ws-pop-bg);
+	box-shadow: var(--ws-pop-shadow);
+	opacity: 0;
+	transform: translateY(8px);
+	visibility: hidden;
+	pointer-events: none;
+	transition:
+		opacity 160ms var(--ws-ease-crisp),
+		transform 160ms var(--ws-ease-crisp),
+		visibility 0s linear 160ms;
+}
+.ws-root .ws-bulk-bar.is-shown {
+	opacity: 1;
+	transform: none;
+	visibility: visible;
+	pointer-events: auto;
+	transition:
+		opacity 160ms var(--ws-ease-crisp),
+		transform 160ms var(--ws-ease-crisp),
+		visibility 0s;
+}
+.ws-root .ws-bulk-dock--inbox .ws-bulk-bar {
+	left: 12px;
+	right: 12px;
+	bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+	padding: 5px;
+}
+.ws-root .ws-bulk-bar .ws-bulk-act.ws-bulk-act {
+	height: 28px;
+	min-height: 28px;
+	padding: 0 9px;
+	border-radius: var(--ws-radius-sm);
+	font-size: var(--ws-text-sm);
+}
+.ws-root .ws-bulk-bar .ws-bulk-act--primary.ws-bulk-act--primary {
+	background: var(--ws-invert-bg);
+	color: var(--ws-invert-ink);
+	font-weight: 500;
+}
+.ws-root .ws-bulk-bar .ws-bulk-act--danger.ws-bulk-act--danger {
+	border-color: transparent;
+	background: transparent;
+	color: var(--hk-err);
+}
+.ws-root .ws-bulk-dock--inbox .ws-bulk-act.ws-bulk-act {
+	height: 44px;
+	min-height: 44px;
+	padding: 0 14px;
+	font-size: 14px;
+}
+.ws-root .ws-bulk-bar .ws-bulk-act--end {
+	margin-left: auto;
+}
+.ws-root .ws-bulk-bar .ws-bulk-act[aria-expanded='true'] {
+	background: var(--ws-hover-canvas);
+	color: var(--ws-ink);
+}
+.ws-root .ws-bulk-group-wrap {
+	position: relative;
+}
+.ws-root .ws-bulk-pop {
+	position: absolute;
+	left: 0;
+	min-width: 172px;
+	max-width: 240px;
+	bottom: calc(100% + 6px);
+	max-height: min(320px, 50vh);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: 4px;
+	border: 1px solid var(--ws-border-strong);
+	border-radius: var(--ws-radius-md);
+	background: var(--ws-pop-bg);
+	box-shadow: var(--ws-pop-shadow);
+	animation: ws-bulk-pop-in 140ms var(--ws-ease-crisp) both;
+}
+@keyframes ws-bulk-pop-in {
+	from {
+		opacity: 0;
+		transform: translateY(4px);
+	}
+}
+.ws-root .ws-bulk-pop-heading {
+	padding: 4px 8px 3px;
+	font-size: var(--ws-text-xs);
+	font-weight: 600;
+	color: var(--ws-ink-3);
+}
+.ws-root .ws-bulk-pop-div {
+	height: 1px;
+	margin: 4px 0;
+	background: var(--ws-border-soft);
+}
+.ws-root .ws-bulk-pop-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	height: 30px;
+	padding: 0 8px;
+	border: 0;
+	border-radius: var(--ws-radius-sm);
+	background: transparent;
+	color: var(--ws-ink);
+	font: inherit;
+	font-size: var(--ws-text-sm);
+	font-weight: 500;
+	text-align: left;
+	white-space: nowrap;
+	cursor: pointer;
+}
+.ws-root .ws-bulk-pop-item > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.ws-root .ws-bulk-dock--inbox .ws-bulk-pop-item {
+	height: 44px;
+	padding: 0 12px;
+	gap: 10px;
+	font-size: 15px;
+}
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-bulk-pop-item:hover {
+		background: var(--ws-hover-canvas);
+	}
+}
+.ws-root .ws-bulk-pop-item:active {
+	background: var(--ws-hover-canvas);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ws-root .ws-bulk-pill,
+	.ws-root .ws-bulk-bar,
+	.ws-root .ws-bulk-bar.is-shown {
+		transition: none;
+	}
+	.ws-root .ws-bulk-strip,
+	.ws-root .ws-bulk-pop,
+	.ws-root .ws-bulk-drop-badge {
+		animation: none;
+	}
 }

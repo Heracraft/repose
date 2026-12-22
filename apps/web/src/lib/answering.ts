@@ -58,6 +58,6 @@ export function restingWaitText(p: Pick<Project, 'state' | 'resting' | 'host_nam
 	if (p.state !== 'running' || !p.resting?.waits_for) return '';
 	const mac = p.host_name || 'its Mac';
 	if (p.resting.waits_for === 'login')
-		return `Frozen: wakes once you log in to ${mac}; its memory is kept`;
-	return `Frozen: wakes once you unlock ${mac}; its memory is kept`;
+		return `Frozen: thaws once you log in to ${mac}; its memory is kept`;
+	return `Frozen: thaws once you unlock ${mac}; its memory is kept`;
 }

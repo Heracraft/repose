@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,14 +45,30 @@ var (
 	PairPerHour = 30
 	// SenderPerMinute bounds one session's sends.
 	SenderPerMinute = 30
-	// SpawnPerMinute bounds one session's agent_spawn calls (I-2604).
+	// SpawnPerMinute bounds one session's delegate_task calls (I-2604, I-2645).
 	SpawnPerMinute = 6
-	// SpawnPerHour bounds total agent_spawn calls per machine per hour (I-2604).
+	// SpawnPerHour bounds total delegate_task calls per machine per hour (I-2604, I-2645).
 	SpawnPerHour = 20
-	// MaxSpawnActiveThreads caps how many active non-settled Workspace threads
-	// may exist before agent_spawn refuses new threads (I-2604).
+	// MaxSpawnActiveThreads is kept for wire compatibility; delegate_task enforces
+	// machine-scaled working and agent-spawned open limits instead (I-2632).
 	MaxSpawnActiveThreads = 32
-	// SpawnIDsKept bounds in-memory request_id replay records for agent_spawn.
+	// MaxWorkingThreadsOverride and MaxSpawnedOpenThreadsOverride override the
+	// machine-memory-scaled spawn caps in tests when > 0 (I-2632).
+	MaxWorkingThreadsOverride     = 0
+	MaxSpawnedOpenThreadsOverride = 0
+	// ListActiveIdleWindow bounds how long an idle Workspace peer appears in
+	// agents_list's default "active" scope (I-2632).
+	ListActiveIdleWindow = 24 * time.Hour
+	// ListActiveDefaultLimit caps default agents_list entries in "active" scope.
+	ListActiveDefaultLimit = 16
+	// ListAllDefaultLimit caps agents_list entries in "all"/"working"/"spawned"/query scopes.
+	ListAllDefaultLimit = 50
+	// ListMaxLimit is the hard ceiling on agents_list's limit argument.
+	ListMaxLimit = MaxWorkspacePeers
+	// BroadcastIdleWindow bounds how recently an idle Workspace peer must have
+	// been active to receive an "@all" broadcast (I-2632).
+	BroadcastIdleWindow = 15 * time.Minute
+	// SpawnIDsKept bounds in-memory request_id replay records for delegate_task.
 	SpawnIDsKept = 256
 	// MailboxCap and EventTTL bound a sender's mailbox.
 	MailboxCap = 64
@@ -80,7 +97,7 @@ var (
 // reply line the relay adds.
 const TextCap = sample.SayTextCap - 256
 
-// SpawnPromptCap caps the initial prompt passed to agent_spawn (16 KiB, I-2604).
+// SpawnPromptCap caps the initial prompt passed to delegate_task (16 KiB, I-2604, I-2645).
 const SpawnPromptCap = 16 << 10
 
 // Refusal codes, beside sysdep's not_found and invalid_argument.
@@ -96,14 +113,14 @@ const (
 	CodeSpawnLimit       = "spawn_limit"
 	CodeAccessEscalation = "access_mode_escalation"
 	CodeBusy             = "busy"
-	CodeQueueFull  = "queue_full"
-	CodeAtDialog   = sample.CodeAtDialog
-	CodeNoReach    = "no_reach"
-	CodeReplaced   = "replaced"
-	CodeRestarted  = "relay_restarted"
-	CodeUsedID     = "msg_id_used"
-	CodeNotFound   = sysdep.CodeNotFound
-	CodeInvalidArg = sysdep.CodeInvalidArgument
+	CodeQueueFull        = "queue_full"
+	CodeAtDialog         = sample.CodeAtDialog
+	CodeNoReach          = "no_reach"
+	CodeReplaced         = "replaced"
+	CodeRestarted        = "relay_restarted"
+	CodeUsedID           = "msg_id_used"
+	CodeNotFound         = sysdep.CodeNotFound
+	CodeInvalidArg       = sysdep.CodeInvalidArgument
 )
 
 // Event kinds in a mailbox.
@@ -191,25 +208,48 @@ type Config struct {
 	Log         *slog.Logger
 }
 
-// Agent is one row of agents_list. Dir, Branch, Pane, Title and ThreadID are
-// local-only context read in guestd memory and never logged or sent off-guest
-// (I-2090, I-2340).
+// Agent is one row of agents_list. Dir, Branch, Pane, Title, ThreadID,
+// UpdatedAt and SpawnedBy are local-only context read in guestd memory and
+// never logged or sent off-guest (I-2090, I-2340, I-2632, I-2645).
 type Agent struct {
-	ID       string `json:"id"`
-	Agent    string `json:"agent"`
-	Name     string `json:"name"`
-	Title    string `json:"title,omitempty"`
-	ThreadID string `json:"thread_id,omitempty"`
-	Dir      string `json:"dir,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Pane     string `json:"pane,omitempty"`
-	Terminal string `json:"terminal"`
-	State    string `json:"state"`
-	Reach    string `json:"reach"`
-	CanSend  bool   `json:"can_send"`
-	Queued   int    `json:"queued,omitempty"`
-	Unread   int    `json:"unread,omitempty"`
-	Self     bool   `json:"self,omitempty"`
+	ID             string `json:"id"`
+	Agent          string `json:"agent"`
+	Name           string `json:"name"`
+	Title          string `json:"title,omitempty"`
+	ThreadID       string `json:"thread_id,omitempty"`
+	ParentThreadID string `json:"parent_thread_id,omitempty"`
+	IsSubagent     bool   `json:"is_subagent,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Dir            string `json:"dir,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Pane           string `json:"pane,omitempty"`
+	Terminal       string `json:"terminal"`
+	State          string `json:"state"`
+	Reach          string `json:"reach"`
+	CanSend        bool   `json:"can_send"`
+	Queued         int    `json:"queued,omitempty"`
+	Unread         int    `json:"unread,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+	SpawnedBy      string `json:"spawned_by,omitempty"`
+	Self           bool   `json:"self,omitempty"`
+}
+
+// ListRequest filters agents_list output (I-2632). An empty request uses
+// scope="active" and returns self, live working/needs_input peers, peers
+// spawned by self, peers with queued/unread mail, and recently active peers.
+type ListRequest struct {
+	Scope string `json:"scope,omitempty"` // active (default) | working | spawned | all
+	Query string `json:"query,omitempty"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// ListResult is the structured agents_list response (I-2632). Callers that
+// only read .agents remain compatible.
+type ListResult struct {
+	Agents  []Agent `json:"agents"`
+	Total   int     `json:"total"`
+	Omitted int     `json:"omitted,omitempty"`
+	Hint    string  `json:"hint,omitempty"`
 }
 
 // SendRequest is agent_send. To accepts a single peer target, "@all", or
@@ -443,7 +483,7 @@ func New(cfg Config) *Relay {
 		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string]peerName{},
 		wsPeers: map[string]WorkspacePeer{}, wsTokens: map[string]string{}, wsDaemonPIDs: map[int]string{},
 		wsSyncCh: make(chan struct{}),
-		drainCh: make(chan struct{}, 1), wakeCh: make(chan struct{}, 1), feedCh: make(chan RelayFeedEvent, feedQueueCap)}
+		drainCh:  make(chan struct{}, 1), wakeCh: make(chan struct{}, 1), feedCh: make(chan RelayFeedEvent, feedQueueCap)}
 	r.loadIDs()
 	return r
 }
@@ -548,16 +588,52 @@ func canSendWithDaemons(a sample.RelayAgent, all []sample.RelayAgent, wsDaemonAg
 // background service (I-1562).
 var shared = map[string]bool{"codex": true, "opencode": true}
 
-// List is agents_list for the caller at pid.
+// List is agents_list for the caller at pid (all peers, unfiltered for Go callers).
 func (r *Relay) List(pid int) ([]Agent, error) {
 	return r.ListAs(Caller{PID: pid})
 }
 
 // ListAs is agents_list for caller (PID + optional Workspace token, I-2340).
 func (r *Relay) ListAs(caller Caller) ([]Agent, error) {
-	if !r.enabled() {
-		return nil, errOff()
+	res, err := r.ListFiltered(caller, ListRequest{Scope: "all", Limit: ListMaxLimit})
+	if err != nil {
+		return nil, err
 	}
+	return res.Agents, nil
+}
+
+// ListFiltered returns a prioritized, filtered view of peers for agents_list
+// without ever dropping direct addressing or capability auth (I-2632).
+func (r *Relay) ListFiltered(caller Caller, req ListRequest) (ListResult, error) {
+	if !r.enabled() {
+		return ListResult{}, errOff()
+	}
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	query := strings.ToLower(strings.TrimSpace(req.Query))
+	if scope == "" {
+		if query != "" {
+			scope = "all"
+		} else {
+			scope = "active"
+		}
+	}
+	switch scope {
+	case "active", "working", "spawned", "all":
+	default:
+		return ListResult{}, refuse(CodeInvalidArg, "unknown scope %q; use active, working, spawned, or all", req.Scope)
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		if scope == "active" && query == "" {
+			limit = ListActiveDefaultLimit
+		} else {
+			limit = ListAllDefaultLimit
+		}
+	}
+	if limit > ListMaxLimit {
+		limit = ListMaxLimit
+	}
+
 	r.ensureWorkspaceAwake(context.Background(), false)
 	all := r.allAgents()
 	self, _ := r.senderOfCaller(caller, all)
@@ -591,7 +667,7 @@ func (r *Relay) ListAs(caller Caller) ([]Agent, error) {
 	r.mu.Unlock()
 
 	names := map[string]int{}
-	out := make([]Agent, 0, len(all))
+	built := make([]Agent, 0, len(all))
 	for _, a := range all {
 		n := name(a)
 		names[n]++
@@ -603,14 +679,168 @@ func (r *Relay) ListAs(caller Caller) ([]Agent, error) {
 		if isSelf {
 			unread = selfUnread
 		}
-		out = append(out, Agent{
+		built = append(built, Agent{
 			ID: a.ID, Agent: a.Agent, Name: n, Title: a.Title, ThreadID: a.ThreadID,
+			ParentThreadID: a.ParentThreadID, IsSubagent: a.IsSubagent, Role: a.SubagentRole,
 			Dir: a.Dir, Branch: a.Branch, Pane: a.Pane,
 			Terminal: a.Terminal, State: a.State, Reach: a.Reach, CanSend: canSendWithDaemons(a, all, wsDaemonAgents),
-			Queued: queuedByKey[key(a)], Unread: unread, Self: isSelf,
+			Queued: queuedByKey[key(a)], Unread: unread, UpdatedAt: a.UpdatedAt, SpawnedBy: a.SpawnedBy, Self: isSelf,
 		})
 	}
-	return out, nil
+
+	selfID := ""
+	selfThreadID := ""
+	if self != nil {
+		selfID = self.ID
+		selfThreadID = self.ThreadID
+	}
+	isSpawnedBySelf := func(ag Agent) bool {
+		if ag.SpawnedBy == "" {
+			return false
+		}
+		return (selfID != "" && ag.SpawnedBy == selfID) || (selfThreadID != "" && ag.SpawnedBy == selfThreadID)
+	}
+
+	// Order self first, then live/mail priority, then caller-spawned threads,
+	// preserving allAgents' recency order within each bucket (no tmux priority).
+	sort.SliceStable(built, func(i, j int) bool {
+		pi := listRelevanceRank(built[i], isSpawnedBySelf(built[i]))
+		pj := listRelevanceRank(built[j], isSpawnedBySelf(built[j]))
+		return pi < pj
+	})
+
+	matched := make([]Agent, 0, len(built))
+	for _, ag := range built {
+		if query != "" && !agentMatchesQuery(ag, query) {
+			continue
+		}
+		switch scope {
+		case "working":
+			if !ag.Self && ag.State != sample.StateWorking && ag.State != sample.StateNeedsInput {
+				continue
+			}
+		case "spawned":
+			if !ag.Self && !isSpawnedBySelf(ag) {
+				continue
+			}
+		case "active":
+			if !ag.Self && !isSpawnedBySelf(ag) &&
+				ag.State != sample.StateWorking && ag.State != sample.StateNeedsInput &&
+				ag.Queued == 0 && ag.Unread == 0 {
+				if ts, ok := parsePeerTime(ag.UpdatedAt); ok && now.Sub(ts) > ListActiveIdleWindow {
+					continue
+				}
+			}
+		}
+		matched = append(matched, ag)
+	}
+
+	out := matched
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	total := len(built)
+	omitted := total - len(out)
+	if omitted < 0 {
+		omitted = 0
+	}
+	hint := ""
+	if omitted > 0 && query == "" && scope == "active" {
+		hint = fmt.Sprintf("%d older idle threads hidden; pass scope=\"all\" or query=\"...\" to search them, or address any thread directly with agent_send", omitted)
+	}
+	return ListResult{
+		Agents:  out,
+		Total:   total,
+		Omitted: omitted,
+		Hint:    hint,
+	}, nil
+}
+
+func listRelevanceRank(ag Agent, spawnedBySelf bool) int {
+	switch {
+	case ag.Self:
+		return 0
+	case ag.State == sample.StateWorking:
+		return 1
+	case ag.State == sample.StateNeedsInput:
+		return 2
+	case ag.Queued > 0 || ag.Unread > 0:
+		return 3
+	case spawnedBySelf:
+		return 4
+	default:
+		return 5
+	}
+}
+
+func agentMatchesQuery(ag Agent, q string) bool {
+	return strings.Contains(strings.ToLower(ag.Name), q) ||
+		strings.Contains(strings.ToLower(ag.Title), q) ||
+		strings.Contains(strings.ToLower(ag.Branch), q) ||
+		strings.Contains(strings.ToLower(ag.Dir), q) ||
+		strings.Contains(strings.ToLower(ag.Agent), q) ||
+		strings.Contains(strings.ToLower(ag.ThreadID), q) ||
+		strings.Contains(strings.ToLower(ag.ID), q)
+}
+
+// MachineSpawnCaps returns machine-scaled (maxWorking, maxSpawnedOpen) thread
+// limits for delegate_task based on total VM memory (I-2632).
+// Sizes match billing.ClassMemoryGB: tiny 2 GB, small 4 GB, large 8 GB, xl 16 GB,
+// owned servers 32 GB+.
+func MachineSpawnCaps(memTotalBytes int64) (maxWorking, maxSpawnedOpen int) {
+	const giB = int64(1 << 30)
+	if memTotalBytes <= 0 {
+		return 16, 32
+	}
+	switch {
+	case memTotalBytes <= 3*giB:
+		return 4, 16
+	case memTotalBytes <= 6*giB:
+		return 8, 16
+	case memTotalBytes <= 12*giB:
+		return 16, 32
+	case memTotalBytes <= 24*giB:
+		return 24, 48
+	default:
+		return 32, 64
+	}
+}
+
+// ReadMemTotalBytes parses MemTotal from a procfs meminfo file (defaults to /proc/meminfo).
+func ReadMemTotalBytes(procRoot string) int64 {
+	if strings.TrimSpace(procRoot) == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, "meminfo"))
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || kb <= 0 {
+			return 0
+		}
+		return kb << 10
+	}
+	return 0
+}
+
+func (r *Relay) spawnCaps() (maxWorking, maxSpawnedOpen int) {
+	maxWorking, maxSpawnedOpen = MachineSpawnCaps(ReadMemTotalBytes(r.cfg.ProcRoot))
+	if MaxWorkingThreadsOverride > 0 {
+		maxWorking = MaxWorkingThreadsOverride
+	}
+	if MaxSpawnedOpenThreadsOverride > 0 {
+		maxSpawnedOpen = MaxSpawnedOpenThreadsOverride
+	}
+	return maxWorking, maxSpawnedOpen
 }
 
 // peersSummary formats up to 8 agents as a concise inline list for
@@ -662,7 +892,9 @@ func target(to string, all []sample.RelayAgent) (sample.RelayAgent, error) {
 	}
 	matchers := []func(sample.RelayAgent) bool{
 		func(a sample.RelayAgent) bool { return a.Name != "" && a.Name == to },
-		func(a sample.RelayAgent) bool { return a.Window == to || (a.Window == "" && a.Name == "" && a.Agent == to) },
+		func(a sample.RelayAgent) bool {
+			return a.Window == to || (a.Window == "" && a.Name == "" && a.Agent == to)
+		},
 		func(a sample.RelayAgent) bool { return a.Dir != "" && a.Dir == to },
 		func(a sample.RelayAgent) bool { return a.Branch != "" && a.Branch == to },
 		func(a sample.RelayAgent) bool { return len(to) >= 6 && strings.HasPrefix(a.ID, to) },

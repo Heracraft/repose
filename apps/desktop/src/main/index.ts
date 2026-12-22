@@ -361,6 +361,8 @@ function copyDiagnosticInfoToClipboard(): void {
 		installMode: updStatus?.installMode,
 		updateChannel: updStatus?.channel,
 		updatePhase: updStatus?.phase,
+		updateErrorCode: updStatus?.errorCode,
+		updateErrorStep: updStatus?.errorStep,
 		recentLogLines: diagLog.readRecentLines(30)
 	});
 	clipboard.writeText(summary);

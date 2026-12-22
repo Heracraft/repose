@@ -1,0 +1,4 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a29c14-d2d3-7cb0-9254-280347e1ea8f"},"threadId":"$thread","turnId":"$turn"}}
+{"wait":"cancel"}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"interrupted","error":null}}}

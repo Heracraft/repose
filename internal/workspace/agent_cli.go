@@ -29,21 +29,21 @@ type ResolvedSkillRef struct {
 }
 
 type cliRunSpec struct {
-	Agent          AgentKind
-	Model          string
-	Effort         EffortLevel
-	AccessMode     AccessMode
-	WorkDir        string
-	HomeDir        string
-	SessionID      string
-	ForkSession    bool
-	Prompt         string
-	RawPrompt      string // user prompt before skill dispatch so lazy prior-context fallback can re-dispatch leading /skills
-	PriorContext   string
-	PriorContextFn func() string // lazy fallback for stale-session recovery; avoids building summaries on the resumed-session hot path
-	OnSessionID    func(string)  // eager callback invoked as soon as the provider emits/creates a session ID
-	RelayToken     string        // per-thread ephemeral Workspace relay capability token (I-2340); never logged
-	OnProcessPID   func(int)     // invoked with child PID on start and 0 on exit for relay dedup/attribution
+	Agent             AgentKind
+	Model             string
+	Effort            EffortLevel
+	AccessMode        AccessMode
+	WorkDir           string
+	HomeDir           string
+	SessionID         string
+	ForkSession       bool
+	Prompt            string
+	RawPrompt         string // user prompt before skill dispatch so lazy prior-context fallback can re-dispatch leading /skills
+	PriorContext      string
+	PriorContextFn    func() string // lazy fallback for stale-session recovery; avoids building summaries on the resumed-session hot path
+	OnSessionID       func(string)  // eager callback invoked as soon as the provider emits/creates a session ID
+	RelayToken        string        // per-thread ephemeral Workspace relay capability token (I-2340); never logged
+	OnProcessPID      func(int)     // invoked with child PID on start and 0 on exit for relay dedup/attribution
 	Mentions          []string
 	Attachments       []AttachmentRef
 	Skills            []ResolvedSkillRef
@@ -163,6 +163,9 @@ type cliRunResult struct {
 	EmittedText     bool // true once assistant prose was emitted to the UI
 	SurfaceHintSent bool // true when an inline Workspace surface hint was delivered on this turn
 	AuthFailed      bool // true when the CLI's own error channel said its login is missing
+
+	Limit      *UsageLimit       // the plan's limit that ended the turn
+	compaction *claudeCompaction // what a Claude process said about compacting
 }
 
 type cliStderrBuffer struct {
@@ -842,6 +845,10 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 
 func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) cliRunResult {
 	switch spec.Agent {
+	case AgentClaude, "":
+		if r.claudeStream != nil {
+			return r.claudeStream.RunTurn(ctx, machine, threadID, turnID, spec)
+		}
 	case AgentAgy:
 		if r.agyACP != nil {
 			if res, err := r.agyACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
@@ -872,6 +879,11 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 				return res
 			}
 		}
+	}
+
+	if _, compacting := compactCommand(spec.Prompt); compacting && (spec.Agent == AgentCodex || spec.Agent == AgentOpenCode || spec.Agent == AgentPi) {
+		// Their print modes would send /compact to the model as a message.
+		return cliRunResult{ErrMsg: noNativeCompactionText(spec.Agent)}
 	}
 
 	res := r.runStructuredAgentCLIOnce(ctx, machine, threadID, turnID, spec)
@@ -992,14 +1004,17 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 		cancelRun()
 	}()
 
-	// Signal the child gracefully (Claude control interrupt + SIGINT -> SIGTERM
-	// -> SIGKILL) without ever blocking on stdinWriter.mu first, so a stalled
-	// child with a full 64 KiB stdin pipe can never deadlock cancellation.
+	// Signal the child gracefully (Claude protocol interrupt first with grace
+	// wait, then SIGINT -> SIGTERM -> SIGKILL) without ever blocking on
+	// stdinWriter.mu first, so a stalled child with a full 64 KiB stdin pipe
+	// can never deadlock cancellation (DECISIONS I-2644).
 	go func() {
 		select {
 		case <-ctx.Done():
 			if inv.Protocol == "claude" && stdinWriter != nil && inv.KeepStdinOpen {
-				// Best-effort graceful interrupt only if the initial payload already finished writing.
+				// Send protocol-level interrupt first and wait up to 2.5s for Claude
+				// to unwind tools and flush valid tool_result JSONL cleanly before
+				// escalating to OS signals.
 				select {
 				case <-initWriteDone:
 					go func() {
@@ -1010,6 +1025,11 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 						})
 						_ = stdinWriter.WriteLine(req)
 					}()
+					select {
+					case <-waitDone:
+						return
+					case <-time.After(2500 * time.Millisecond):
+					}
 				default:
 				}
 			}
@@ -1056,6 +1076,11 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 		res = r.consumeClaudeStreamJSON(runCtx, stdoutR, stdinWriter, initWriteDone, machine, threadID, turnID, spec.WorkDir, spec.HomeDir, spec.notifySessionID)
 	case "codex":
 		res = r.consumeCodexStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
+		if isSafeSessionID(spec.SessionID) {
+			// A resumed run reports the thread's total, which the thread's
+			// earlier turns have already counted.
+			res.OutputTokens = 0
+		}
 	case "agy":
 		res = r.consumeAgyStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
 	case "gemini":
@@ -1157,7 +1182,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	}
 
 	stepsByID := make(map[string]ToolStep)
-	stepTurnID := make(map[string]string)   // stepID -> turnID that owns that step
+	stepTurnID := make(map[string]string)    // stepID -> turnID that owns that step
 	substepParent := make(map[string]string) // child callID -> parent callID
 	substepsByID := make(map[string]ToolStep)
 	asyncSubagents := make(map[string]bool)  // parent tool_use_id -> running in background
@@ -1194,6 +1219,28 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	msgOut := make(map[string]int64)
 	msgCtx := make(map[string]int64)
 	lastMsg := ""
+	var rateLimit claudeRateLimitInfo // the newest rate_limit_event
+	subagentLimited := false          // that event was about a subagent's request
+	limitedSteps := make(map[string]bool)
+	compaction := &claudeCompaction{
+		r: r, machine: machine, threadID: threadID,
+		manualRun: r.isCompactionTurn(machine, threadID, turnID),
+	}
+	res.compaction = compaction
+	modelWindows := make(map[string]int64)
+	var measuredTokens int64
+	sizeReqID := "" // context usage asked after an automatic compaction
+	endReqID := ""  // context usage asked when the turn is over, before stdin closes
+	askContextUsage := func(id string) {
+		// The pipe can be full while the child is busy: never block the reader.
+		go func() { _ = stdinWriter.WriteLine(buildClaudeContextUsageRequest(id)) }()
+	}
+	var endTimer *time.Timer
+	defer func() {
+		if endTimer != nil {
+			endTimer.Stop()
+		}
+	}()
 	emittedText := false
 	emittedTextByTurn := make(map[string]bool)
 	emittedFallback := false
@@ -1223,6 +1270,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				IsError         bool            `json:"is_error"`
 				Result          string          `json:"result"`
 				Error           string          `json:"error"`
+				TerminalReason  string          `json:"terminal_reason"`
+				APIError        string          `json:"api_error"`
+				LocalCommand    string          `json:"local_command"`
+				IsSynthetic     bool            `json:"isSynthetic"`
 				Usage           *claudeUsage    `json:"usage"`
 				Message         json.RawMessage `json:"message"`
 				Event           json.RawMessage `json:"event"`
@@ -1254,9 +1305,22 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 
 			switch ev.Type {
 			case "system":
+				if ev.ParentToolUseID != "" && (ev.Subtype == "status" || ev.Subtype == "compact_boundary") {
+					goto nextLine // a subagent's context, not the thread's
+				}
 				switch ev.Subtype {
 				case "init":
 					markParentActive()
+				case "status":
+					compaction.status(line, activeTID)
+				case "compact_boundary":
+					compaction.boundary(line, activeTID)
+					// Every size read so far is from before.
+					clear(msgCtx)
+					lastMsg = ""
+					res.ContextTokens = 0
+				case "api_retry":
+					r.showAgentRetry(machine, threadID, activeTID)
 				case "background_tasks_changed":
 					var bt struct {
 						Tasks []json.RawMessage `json:"tasks"`
@@ -1475,6 +1539,29 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					}
 				}
 
+			case "control_response":
+				if u, ok := parseClaudeContextUsage(line, endReqID); ok {
+					endReqID = ""
+					rep := u.report(modelWindows)
+					measuredTokens = rep.Tokens
+					r.reportContext(machine, threadID, activeTID, rep)
+					stdinWriter.Close()
+				} else if u, ok := parseClaudeContextUsage(line, sizeReqID); ok {
+					sizeReqID = ""
+					if compaction.wantSize && u.TotalTokens > 0 {
+						compaction.wantSize = false
+						r.reportContext(machine, threadID, compaction.turnID, u.report(modelWindows))
+					}
+				}
+
+			case "rate_limit_event":
+				rateLimit, subagentLimited = parseClaudeRateLimit(line), false
+				compaction.limit = nil
+				if rateLimit.Status == "rejected" {
+					compaction.limit = rateLimit.limit()
+				}
+				r.reportUsage(machine, threadID, AgentClaude, rateLimit.windows(), rateLimit.UsingOverage)
+
 			case "control_request":
 				var creq claudeControlRequest
 				if json.Unmarshal(ev.Request, &creq) == nil && creq.Subtype == "can_use_tool" && ev.RequestID != "" {
@@ -1499,6 +1586,19 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				// the message: "error": "authentication_failed".
 				if ev.Error == claudeAuthFailedError && ev.ParentToolUseID == "" {
 					res.AuthFailed = true
+				}
+				if ev.Error == "rate_limit" {
+					limit := claudeRefusal(ev.APIError, rateLimit, subagentLimited)
+					if limit != nil && ev.ParentToolUseID == "" {
+						res.Limit = limit
+						goto nextLine // the turn's end says it, once
+					}
+					if limit != nil {
+						// A subagent met the limit. Its parent goes on, and is
+						// refused itself if the limit is the whole plan's.
+						subagentLimited = true
+						limitedSteps[ev.ParentToolUseID] = true
+					}
 				}
 				var msg claudeAssistantMsg
 				if json.Unmarshal(ev.Message, &msg) != nil {
@@ -1553,6 +1653,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					}
 					lastMsg = msgKey
 					res.ContextTokens = msgCtx[msgKey]
+					if compaction.wantSize {
+						compaction.wantSize = false
+						r.reportContext(machine, threadID, compaction.turnID, contextReport{Tokens: ctxTok})
+					}
 				}
 				if msg.Usage.OutputTokens > msgOut[msgKey] {
 					msgOut[msgKey] = msg.Usage.OutputTokens
@@ -1601,6 +1705,12 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						if isPlaceholderAssistantText(txt) {
 							continue
 						}
+						if msg.Model == "<synthetic>" && (compaction.localCommand(line, txt) || compaction.failedWith(txt) || strings.HasPrefix(txt, claudeThrashingPrefix)) {
+							continue
+						}
+						if compaction.manualRun {
+							continue
+						}
 						if emittedTextByTurn[activeTID] && !strings.HasPrefix(txt, "\n") {
 							r.emitDelta(machine, threadID, activeTID, "\n\n"+txt)
 						} else {
@@ -1620,7 +1730,17 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				var msg struct {
 					Content json.RawMessage `json:"content"`
 				}
-				if json.Unmarshal(ev.Message, &msg) != nil || len(msg.Content) == 0 || msg.Content[0] != '[' {
+				if json.Unmarshal(ev.Message, &msg) != nil || len(msg.Content) == 0 {
+					goto nextLine
+				}
+				if ev.IsSynthetic && ev.ParentToolUseID == "" && compaction.summary(msg.Content) {
+					if stdinWriter != nil && !compaction.manualRun {
+						sizeReqID = "ctx-" + shortRandHex(4)
+						askContextUsage(sizeReqID)
+					}
+					goto nextLine
+				}
+				if msg.Content[0] != '[' {
 					goto nextLine
 				}
 				var blocks []claudeContentBlock
@@ -1696,6 +1816,9 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							step.Status = "ok"
 						}
 						if step.Kind == "subagent" {
+							if limitedSteps[b.ToolUseID] {
+								step.Status = "error"
+							}
 							step.SubagentStatus = step.Status
 							step.Summary = ""
 						}
@@ -1705,8 +1828,20 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				}
 
 			case "result":
+				var mu struct {
+					ModelUsage map[string]struct {
+						ContextWindow int64 `json:"contextWindow"`
+					} `json:"modelUsage"`
+				}
+				if json.Unmarshal(line, &mu) == nil {
+					for m, u := range mu.ModelUsage {
+						modelWindows[m] = u.ContextWindow
+					}
+				}
 				if ev.Usage != nil {
-					if res.ContextTokens == 0 {
+					// The result adds up every request of the turn, so after a
+					// compaction it says nothing about the size now.
+					if res.ContextTokens == 0 && !compaction.compacted {
 						if c := ev.Usage.contextTotal(); c > 0 {
 							res.ContextTokens = c
 						}
@@ -1715,8 +1850,21 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						res.OutputTokens = ev.Usage.OutputTokens
 					}
 				}
+				if !ev.IsError {
+					// Background work can wake the agent after it was refused.
+					// The newest answer is how the turn ended.
+					if res.Limit != nil {
+						res.ErrMsg, res.Limit = "", nil
+						r.setActiveLimited(machine, threadID, nil)
+					}
+				}
 				if ev.IsError {
 					res.ErrMsg = strings.TrimSpace(fallbackStr(ev.Result, ev.Error))
+					if ev.TerminalReason == "rapid_refill_breaker" {
+						res.ErrMsg = "Claude compacted three times in a row and filled its context again each time. Ask it to read less at once, or start a fresh session."
+					}
+				} else if compaction.manualRun || (compaction.seen && ev.LocalCommand == "compact") {
+					// The step already says how it went.
 				} else if !emittedTextByTurn[activeTID] && strings.TrimSpace(ev.Result) != "" {
 					r.emitDelta(machine, threadID, activeTID, ev.Result)
 					emittedText = true
@@ -1731,10 +1879,19 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					if stdinWriter != nil {
 						r.setActiveLiveInjector(machine, threadID, activeTID, nil)
 						r.setActiveBackgroundWork(machine, threadID, activeTID, false, 0)
-						stdinWriter.Close()
+						// Ask how full the context is, then close stdin on the
+						// answer or on the timer, whichever comes first.
+						if endReqID == "" {
+							endReqID = "ctx-" + shortRandHex(4)
+							askContextUsage(endReqID)
+							endTimer = time.AfterFunc(claudeContextUsageTimeout, stdinWriter.Close)
+						}
 					}
 				} else {
 					waitingForBG = true
+					if ev.IsError && res.Limit != nil {
+						r.setActiveLimited(machine, threadID, res.Limit)
+					}
 					r.setActiveWaitingBackground(machine, threadID, activeTID, true, bgCount())
 				}
 			}
@@ -1748,6 +1905,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	if lastMsg != "" && msgCtx[lastMsg] > 0 {
 		res.ContextTokens = msgCtx[lastMsg]
 	}
+	if measuredTokens > 0 {
+		res.ContextTokens = measuredTokens
+	}
+	compaction.exited()
 	if len(msgOut) > 0 {
 		var outSum int64
 		for _, v := range msgOut {
@@ -1859,9 +2020,7 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 					Message string `json:"message"`
 				} `json:"error"`
 				Usage *struct {
-					InputTokens       int64 `json:"input_tokens"`
-					CachedInputTokens int64 `json:"cached_input_tokens"`
-					OutputTokens      int64 `json:"output_tokens"`
+					OutputTokens int64 `json:"output_tokens"`
 				} `json:"usage"`
 				Item *struct {
 					ID               string `json:"id"`
@@ -2050,10 +2209,9 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 				}
 
 			case "turn.completed":
+				// input_tokens adds up every call the thread ever made, so it says
+				// nothing about the size of the context.
 				if ev.Usage != nil {
-					if c := ev.Usage.InputTokens + ev.Usage.CachedInputTokens; c > 0 {
-						res.ContextTokens = c
-					}
 					if ev.Usage.OutputTokens > 0 {
 						res.OutputTokens += ev.Usage.OutputTokens
 					}
@@ -2188,6 +2346,15 @@ type agyTranscriptHydrator struct {
 	subagentConvIDs      []string
 	seenSubagentConvID   map[string]bool
 	lastExecutedModel    string
+	checkpoints          []agyCheckpoint // compactions read and not yet reported
+}
+
+// agyCheckpoint is one compaction, which agy records as a CHECKPOINT row.
+type agyCheckpoint struct {
+	stepIndex  int
+	startedAt  time.Time
+	summary    string
+	durationMs int64
 }
 
 func newAgyTranscriptHydrator(homeDir string) *agyTranscriptHydrator {
@@ -2219,6 +2386,65 @@ func agyTranscriptPathFor(homeDir, convID string) string {
 		return ""
 	}
 	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func (h *agyTranscriptHydrator) takeCheckpoints() []agyCheckpoint {
+	found := h.checkpoints
+	h.checkpoints = nil
+	return found
+}
+
+// agyCheckpointSummary cuts agy's summary out of the text it resumes from. The
+// rest of that text is agy's notes to itself.
+func agyCheckpointSummary(content string) string {
+	_, rest, ok := strings.Cut(content, "<summary>")
+	if !ok {
+		return ""
+	}
+	summary, _, ok := strings.Cut(rest, "</summary>")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(summary)
+}
+
+// fullCheckpointContent returns a CHECKPOINT row's text from
+// transcript_full.jsonl, for a row transcript.jsonl cuts at 4 KB. It reads the
+// file's last 2 MiB: the row was written moments ago.
+func (h *agyTranscriptHydrator) fullCheckpointContent(stepIndex int) string {
+	p := h.transcriptPath()
+	if p == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(filepath.Dir(p), "transcript_full.jsonl"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	const tail = 2 << 20
+	if info, err := f.Stat(); err == nil && info.Size() > tail {
+		if _, err := f.Seek(-tail, io.SeekEnd); err != nil {
+			return ""
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, tail))
+	if err != nil {
+		return ""
+	}
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if !bytes.Contains(line, []byte(`"CHECKPOINT"`)) {
+			continue
+		}
+		var row struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			Content   string `json:"content"`
+		}
+		if json.Unmarshal(line, &row) == nil && row.Type == "CHECKPOINT" && row.StepIndex == stepIndex {
+			return row.Content
+		}
+	}
+	return ""
 }
 
 func parseAgySubagentSystemMessage(raw string) (senderID, content string) {
@@ -2291,11 +2517,12 @@ func (h *agyTranscriptHydrator) refresh() {
 			continue
 		}
 		var row struct {
-			StepIndex int    `json:"step_index"`
-			Type      string `json:"type"`
-			CreatedAt string `json:"created_at"`
-			Content   string `json:"content"`
-			Model     string `json:"model"`
+			StepIndex int      `json:"step_index"`
+			Type      string   `json:"type"`
+			CreatedAt string   `json:"created_at"`
+			Content   string   `json:"content"`
+			Truncated []string `json:"truncated_fields"`
+			Model     string   `json:"model"`
 			ToolCalls []struct {
 				Name string         `json:"name"`
 				Args map[string]any `json:"args"`
@@ -2307,7 +2534,20 @@ func (h *agyTranscriptHydrator) refresh() {
 		if row.CreatedAt != "" && row.StepIndex > 0 {
 			h.stepCreatedAt[row.StepIndex] = row.CreatedAt
 		}
+		createdAt, _ := time.Parse(time.RFC3339, row.CreatedAt)
+		if n := len(h.checkpoints); n > 0 && h.checkpoints[n-1].durationMs == 0 && row.Type == "PLANNER_RESPONSE" {
+			// agy stamps the row when it starts, so the reply after it ends it.
+			if at := h.checkpoints[n-1].startedAt; !at.IsZero() && createdAt.After(at) {
+				h.checkpoints[n-1].durationMs = createdAt.Sub(at).Milliseconds()
+			}
+		}
 		switch row.Type {
+		case "CHECKPOINT":
+			content := row.Content
+			if len(row.Truncated) > 0 {
+				content = h.fullCheckpointContent(row.StepIndex)
+			}
+			h.checkpoints = append(h.checkpoints, agyCheckpoint{stepIndex: row.StepIndex, startedAt: createdAt, summary: agyCheckpointSummary(content)})
 		case "PLANNER_RESPONSE":
 			if m := strings.TrimSpace(row.Model); m != "" {
 				h.lastExecutedModel = m
@@ -2758,10 +2998,29 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 					res.SessionID = su.ConversationID
 					hydrator.setConversation(su.ConversationID)
 				}
+				if su.StepType == "checkpoint" {
+					// One step, sent when the compaction is over. Its usage is
+					// the request for the summary, not the thread.
+					if strings.EqualFold(su.State, "DONE") {
+						r.startCompaction(machine, threadID, turnID, compactionAuto, "")
+						hydrator.refresh()
+						done := compactionResult{DurationMs: int64(su.DurationSec * 1000)}
+						for _, cp := range hydrator.takeCheckpoints() {
+							if cp.stepIndex == su.StepIndex {
+								done.Summary = cp.summary
+							}
+						}
+						r.finishCompaction(machine, threadID, turnID, done)
+						res.ContextTokens = 0
+						stepUsageSeen = true
+					}
+					goto nextLine
+				}
 				if su.Usage != nil {
 					if c := su.Usage.InputTokens + su.Usage.CacheReadTokens; c > 0 {
 						res.ContextTokens = c
 						stepUsageSeen = true
+						r.reportContext(machine, threadID, turnID, contextReport{Tokens: c})
 					}
 					if su.Usage.OutputTokens > 0 {
 						res.OutputTokens += su.Usage.OutputTokens
@@ -3034,8 +3293,6 @@ func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, thread
 				} `json:"error"`
 				Stats *struct {
 					InputTokens  int64 `json:"input_tokens"`
-					Input        int64 `json:"input"`
-					Cached       int64 `json:"cached"`
 					OutputTokens int64 `json:"output_tokens"`
 				} `json:"stats"`
 			}
@@ -3110,12 +3367,11 @@ func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, thread
 				}
 			case "result":
 				if ev.Stats != nil {
-					ctxTok := ev.Stats.InputTokens + ev.Stats.Cached
-					if ctxTok == 0 {
-						ctxTok = ev.Stats.Input
-					}
-					if ctxTok > 0 {
-						res.ContextTokens = ctxTok
+					// input_tokens holds the cached part, and adds up every
+					// model call of the turn: it is the size of the context
+					// only when there was one.
+					if len(stepsByID) == 0 {
+						res.ContextTokens = ev.Stats.InputTokens
 					}
 					if ev.Stats.OutputTokens > 0 {
 						res.OutputTokens = ev.Stats.OutputTokens
@@ -3267,8 +3523,10 @@ func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, thre
 
 			case "step_finish":
 				if ev.Part != nil && ev.Part.Tokens != nil {
-					if c := ev.Part.Tokens.Input + ev.Part.Tokens.Cache.Read; c > 0 {
+					tok := ev.Part.Tokens
+					if c := tok.Input + tok.Output + tok.Reasoning + tok.Cache.Read + tok.Cache.Write; c > 0 {
 						res.ContextTokens = c
+						r.reportContext(machine, threadID, turnID, contextReport{Tokens: c})
 					}
 					res.OutputTokens += ev.Part.Tokens.Output + ev.Part.Tokens.Reasoning
 				}
@@ -3319,11 +3577,7 @@ func (r *ThreadRunner) consumePiStreamJSON(stdout io.Reader, machine, threadID, 
 					Delta string `json:"delta"`
 				} `json:"assistantMessageEvent"`
 				Message *struct {
-					Usage *struct {
-						Input     int64 `json:"input"`
-						Output    int64 `json:"output"`
-						CacheRead int64 `json:"cacheRead"`
-					} `json:"usage"`
+					Usage *piUsage `json:"usage"`
 				} `json:"message"`
 			}
 			if line[0] != '{' {
@@ -3430,10 +3684,16 @@ func (r *ThreadRunner) consumePiStreamJSON(stdout io.Reader, machine, threadID, 
 					r.emitStep(machine, threadID, turnID, st)
 				}
 
+			case "compaction_start", "compaction_end":
+				if compacted, _ := r.notePiCompaction(machine, threadID, turnID, line); compacted {
+					res.ContextTokens = 0
+				}
+
 			case "message_end":
 				if ev.Message != nil && ev.Message.Usage != nil {
-					if c := ev.Message.Usage.Input + ev.Message.Usage.CacheRead; c > 0 {
+					if c := ev.Message.Usage.contextSize(); c > 0 {
 						res.ContextTokens = c
+						r.reportContext(machine, threadID, turnID, contextReport{Tokens: c})
 					}
 					res.OutputTokens += ev.Message.Usage.Output
 				}

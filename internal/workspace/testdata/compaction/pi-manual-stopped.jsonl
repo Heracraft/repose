@@ -1,0 +1,4 @@
+{"type":"compaction_start","reason":"manual"}
+{"wait":"cancel"}
+{"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}
+{"type":"response","command":"compact","success":false,"error":"Compaction cancelled"}

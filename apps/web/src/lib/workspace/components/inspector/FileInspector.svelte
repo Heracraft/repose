@@ -14,6 +14,7 @@
 		isJsonOrJsonlName
 	} from '$lib/workspace/fs';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type {
 		FileViewMode,
 		FsBreadcrumb,
@@ -77,6 +78,7 @@
 	const machine = $derived(workspaceStore.activeMachineSlug);
 	const activeMachine = $derived(workspaceStore.activeMachine);
 	const isResting = $derived(Boolean(activeMachine?.resting));
+	const words = $derived(machineWakeWords(activeMachine));
 	const isStopped = $derived(
 		activeMachine?.state === 'stopped' || activeMachine?.state === 'destroyed'
 	);
@@ -660,6 +662,7 @@
 	async function wakeOrStartMachine(): Promise<void> {
 		if (!activeMachine || waking) return;
 		waking = true;
+		const actionWords = machineWakeWords(activeMachine);
 		try {
 			await workspaceStore.runLifecycle(
 				activeMachine.slug,
@@ -667,7 +670,7 @@
 			);
 			refreshTick += 1;
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Failed to wake machine');
+			toast.error(err instanceof Error ? err.message : `Failed to ${actionWords.verb.toLowerCase()} machine`);
 		} finally {
 			waking = false;
 		}
@@ -1119,12 +1122,14 @@
 						<Icons name={isStopped ? 'power' : 'snowflake'} size={22} />
 					</span>
 					<h2 class="fi-state-title">
-						{isStopped ? `${activeMachine?.name || machine} is stopped` : `${activeMachine?.name || machine} is asleep`}
+						{isStopped
+							? `${activeMachine?.name || machine} is stopped`
+							: `${activeMachine?.name || machine} is ${activeMachine?.resting?.tier === 'paused' ? 'paused' : 'frozen'}`}
 					</h2>
 					<p class="fi-state-body">
 						{isStopped
 							? 'Start this machine to browse and inspect its files.'
-							: 'Wake this machine to browse and inspect its files.'}
+							: `${words.verb} this machine to browse and inspect its files.`}
 					</p>
 					<button
 						type="button"
@@ -1132,7 +1137,7 @@
 						disabled={waking}
 						onclick={() => void wakeOrStartMachine()}
 					>
-						{waking ? (isStopped ? 'Starting…' : 'Waking…') : isStopped ? 'Start machine' : 'Wake machine'}
+						{waking ? (isStopped ? 'Starting…' : `${words.doing}…`) : isStopped ? 'Start machine' : `${words.verb} machine`}
 					</button>
 				</div>
 			{:else if isRemoteUnavailable}

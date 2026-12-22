@@ -226,6 +226,7 @@
 				<CopyButton
 					text={() => attempt?.url ?? ''}
 					label="Copy link"
+					size="btn"
 					ariaLabel="Copy link to the sign-in page"
 				/>
 			</div>
@@ -392,11 +393,13 @@
 	.al-open {
 		display: flex;
 		flex-wrap: wrap;
-		align-items: center;
 		gap: var(--hk-s2);
 	}
+	/* Two equal halves; a label too long for its half takes the room it needs. */
 	.al-open :global(.hk-btn),
 	.al-open :global(.hk-btn-secondary) {
+		flex: 1 1 0;
+		min-width: max-content;
 		gap: 0.375rem;
 	}
 	.al-code-row {

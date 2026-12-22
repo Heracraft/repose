@@ -1,0 +1,4 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"error","params":{"error":{"message":"Reconnecting... 1/1","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}}},"willRetry":true,"threadId":"$thread","turnId":"$turn"}}
+{"wait":"cancel"}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"interrupted","error":null}}}

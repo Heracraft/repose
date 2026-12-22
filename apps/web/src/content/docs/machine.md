@@ -48,7 +48,7 @@ Agents, `repose exec` and your own shells start in the checkout's environment: w
 
 ## Scheduled jobs
 
-The machine has no cron. To start an agent on a schedule, use a [schedule trigger](/docs/triggers#on-a-schedule). For a script, ask the agent for a systemd user timer. The timer wakes a [resting](/docs/lifecycle#paused-and-frozen-machines) machine when it fires.
+The machine has no cron. To start an agent on a schedule, use a [schedule trigger](/docs/triggers#on-a-schedule). For a script, ask the agent for a systemd user timer. The timer brings back a [resting](/docs/lifecycle#paused-and-frozen-machines) machine when it fires.
 
 ## Ports
 
@@ -154,8 +154,6 @@ docker run -d --name postgres --restart unless-stopped \
   -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=dev \
   -v pg:/var/lib/postgresql/data postgres:17
 ```
-
-<a id="older-machines"></a>Projects made before the Ubuntu base run NixOS and keep working as before until they are migrated.
 
 ## Changing the size
 

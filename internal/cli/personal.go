@@ -238,7 +238,6 @@ func personalWhere(ch []PersonalChange) string {
 
 const machineNixTemplate = `# machine.nix: a home-manager module every NixOS machine of your account
 # gets, beside each project's own configuration. Ubuntu machines don't use it.
-# https://repose.run/docs/machine#older-machines
 { pkgs, ... }:
 {
   home.packages = with pkgs; [

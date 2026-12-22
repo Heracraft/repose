@@ -58,6 +58,7 @@ function approxDetailBytes(detail: ThreadDetail): number {
 			bytes +=
 				128 +
 				(s.output?.length ?? 0) * 2 +
+				(s.compaction?.summary?.length ?? 0) * 2 +
 				(s.detail?.length ?? 0) * 2 +
 				(s.old_string?.length ?? 0) * 2 +
 				(s.new_string?.length ?? 0) * 2;
@@ -102,6 +103,9 @@ function compactStep(step: ToolStep): ToolStep {
 		output: step.output ? clipText(step.output, MAX_PREVIEW_STEP_OUTPUT_CHARS) : undefined,
 		old_string: step.old_string ? clipText(step.old_string, 400) : undefined,
 		new_string: step.new_string ? clipText(step.new_string, 400) : undefined,
+		// localStorage is small and a summary may be 64 KiB. A clipped one would
+		// misstate what the agent kept, so the preview holds none.
+		compaction: step.compaction ? { ...step.compaction, summary: undefined } : undefined,
 		substeps: Array.isArray(step.substeps) ? step.substeps.slice(0, 8).map(compactStep) : undefined
 	};
 }
@@ -134,7 +138,14 @@ function compactDetailForStorage(detail: ThreadDetail): ThreadDetail {
 		bucket: detail.bucket === 'active' ? 'ready' : detail.bucket,
 		waiting_background: false,
 		turns: slicedTurns.map(compactTurn),
-		queue: [],
+		// What waits behind a usage limit is the person's work: a resting
+		// machine's cached thread still shows it.
+		queue: Array.isArray(detail.queue)
+			? detail.queue.map((q) => ({
+					...q,
+					attachments: Array.isArray(q.attachments) ? q.attachments.map(compactAttachment) : undefined
+				}))
+			: [],
 		pending_approvals: []
 	};
 }
@@ -165,6 +176,29 @@ export function normalizeRestingSummary(summary: ThreadSummary): ThreadSummary {
 		status_line: undefined,
 		waiting_background: false
 	};
+}
+
+/** Every compaction in the two lists says the same: a cached copy with no summary is not the thread. */
+function sameCompactions(a: readonly Turn[], b: readonly Turn[]): boolean {
+	for (let i = 0; i < a.length; i += 1) {
+		const stepsA = a[i].steps ?? [];
+		const stepsB = b[i]?.steps ?? [];
+		for (let j = 0; j < stepsA.length; j += 1) {
+			const ca = stepsA[j].compaction;
+			const cb = stepsB[j]?.compaction;
+			if (!ca && !cb) continue;
+			if (
+				ca?.state !== cb?.state ||
+				ca?.before_tokens !== cb?.before_tokens ||
+				ca?.after_tokens !== cb?.after_tokens ||
+				(ca?.summary?.length ?? 0) !== (cb?.summary?.length ?? 0) ||
+				(ca?.error ?? '') !== (cb?.error ?? '')
+			) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 /**
@@ -198,6 +232,18 @@ export function isThreadDetailEquivalent(
 		a.worktree !== b.worktree ||
 		a.branch !== b.branch ||
 		a.turn_count !== b.turn_count ||
+		a.context_tokens !== b.context_tokens ||
+		a.context_window !== b.context_window ||
+		a.auto_compact_at !== b.auto_compact_at ||
+		(a.usage?.length ?? 0) !== (b.usage?.length ?? 0) ||
+		a.usage?.[0]?.used_percent !== b.usage?.[0]?.used_percent ||
+		a.usage?.[0]?.resets_at !== b.usage?.[0]?.resets_at ||
+		a.hold?.continues_at !== b.hold?.continues_at ||
+		a.hold?.resets_at !== b.hold?.resets_at ||
+		Boolean(a.hold?.lifted) !== Boolean(b.hold?.lifted) ||
+		Boolean(a.hold) !== Boolean(b.hold) ||
+		a.can_compact !== b.can_compact ||
+		a.compact_focus !== b.compact_focus ||
 		a.turns.length !== b.turns.length ||
 		a.queue.length !== b.queue.length ||
 		a.pending_approvals.length !== b.pending_approvals.length
@@ -217,6 +263,8 @@ export function isThreadDetailEquivalent(
 		if (
 			lastA.id !== lastB.id ||
 			Boolean(lastA.streaming) !== Boolean(lastB.streaming) ||
+			(lastA.error_code ?? '') !== (lastB.error_code ?? '') ||
+			lastA.limit?.resets_at !== lastB.limit?.resets_at ||
 			Boolean(lastA.plan_ready) !== Boolean(lastB.plan_ready) ||
 			Boolean(lastA.plan_approved) !== Boolean(lastB.plan_approved) ||
 			(lastA.approval?.id ?? '') !== (lastB.approval?.id ?? '') ||
@@ -234,12 +282,14 @@ export function isThreadDetailEquivalent(
 			if (
 				stepsA[i].id !== stepsB[i].id ||
 				stepsA[i].status !== stepsB[i].status ||
+				stepsA[i].compaction?.state !== stepsB[i].compaction?.state ||
 				(stepsA[i].output?.length ?? 0) !== (stepsB[i].output?.length ?? 0)
 			) {
 				return false;
 			}
 		}
 	}
+	if (!sameCompactions(a.turns, b.turns)) return false;
 	for (let i = 0; i < a.turns.length; i++) {
 		const attsA = a.turns[i].attachments;
 		const attsB = b.turns[i].attachments;
@@ -544,8 +594,9 @@ export class WorkspaceThreadCache {
 				byKey.set(cacheKey(d.machine, d.id), d);
 			}
 		}
+		// A preview is the clipped copy (no compaction summaries): it fills in only where IndexedDB has none.
 		for (const [key, entry] of this.#previews.entries()) {
-			if (wanted.has(entry.detail.machine)) {
+			if (wanted.has(entry.detail.machine) && !byKey.has(key)) {
 				byKey.set(key, entry.detail);
 			}
 		}

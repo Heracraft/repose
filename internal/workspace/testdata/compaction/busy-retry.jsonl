@@ -1,0 +1,6 @@
+{"type":"system","subtype":"init"}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1189,"error_status":429,"error":"rate_limit"}
+{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1215,"error_status":429,"error":"rate_limit"}
+{"type":"assistant","message":{"id":"msg_fake3","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok then"}],"usage":{"input_tokens":1200,"output_tokens":1}}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797922245,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1797922245,"status":"allowed"},"seven_day":{"utilization":0.2,"resetsAt":1798174245,"status":"allowed"}}}}
+{"type":"result","subtype":"success","is_error":false,"result":"ok then","terminal_reason":"completed"}

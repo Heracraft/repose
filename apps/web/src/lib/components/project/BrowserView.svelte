@@ -33,7 +33,7 @@
 	import { errorText } from '$lib/api/errors';
 	import { VIEW_RETRIES, viewEnded } from '$lib/browserView';
 	import type { Project } from '$lib/api/types';
-	import { restTier } from '$lib/frozen';
+	import { restTier, wakeWords } from '$lib/frozen';
 
 	/** The socket a connect opens, so a test can close one without a server. */
 	type SocketOpener = (url: string) => WebSocket;
@@ -546,7 +546,7 @@
 					<p class="line" role="status">
 						{phase === 'connecting'
 							? waking
-								? `${restTier(project) === 'frozen' ? 'Thawing' : 'Waking'} ${project.slug}…`
+								? `${wakeWords(restTier(project)).doing} ${project.slug}…`
 								: 'Connecting…'
 							: note}
 					</p>

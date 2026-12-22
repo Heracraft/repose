@@ -23,6 +23,10 @@ mkdir -p "${STAGE_DIR}/resources/app" "${STAGE_DIR}/resources/bin"
 
 cp -a "${DESKTOP_DIR}/node_modules/electron/dist/." "${STAGE_DIR}/"
 mv "${STAGE_DIR}/electron" "${STAGE_DIR}/repose-desktop-bin"
+# default_app.asar is the app Electron starts when it finds none. This bundle
+# ships resources/app, so nothing reads it, and an installed 0.1.4 or 0.1.5
+# cannot unpack an update that holds a ".asar" path (check-linux-tarball.sh).
+rm -f "${STAGE_DIR}/resources/default_app.asar"
 
 cp -a "${DESKTOP_DIR}/package.json" "${STAGE_DIR}/resources/app/"
 if [ "${VERSION}" != "${PKG_VERSION}" ]; then
@@ -154,4 +158,5 @@ chmod +x "${STAGE_DIR}/repose-desktop"
 
 TARBALL="${OUT_DIR}/repose-desktop-linux-$(uname -m).tar.gz"
 tar -C "${OUT_DIR}" -czf "${TARBALL}" repose-desktop
+"${SCRIPT_DIR}/check-linux-tarball.sh" "${TARBALL}"
 echo "==> Done: ${TARBALL}"

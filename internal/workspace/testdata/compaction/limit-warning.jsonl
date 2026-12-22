@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"id":"msg_fake1","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok then"}],"usage":{"input_tokens":1200,"output_tokens":1}}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797922237,"rateLimitType":"five_hour","utilization":0.91,"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"surpassedThreshold":0.9,"unifiedWindows":{"five_hour":{"utilization":0.91,"resetsAt":1797922237,"status":"allowed_warning","surpassedThreshold":0.9},"seven_day":{"utilization":0.2,"resetsAt":1798174237,"status":"allowed"}}}}
+{"type":"result","subtype":"success","is_error":false,"result":"ok then","terminal_reason":"completed"}

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# The Workspace's compaction and usage limit states, in the real UI, on localhost.
+#
+#   preview up [--web PORT]     default 5750; the stand-in daemon takes PORT+5
+#   preview down [--web PORT]
+#
+# Open http://localhost:PORT/workspace. Each thread in the rail is one state;
+# daemon.mjs lists them. Compact from the meter or with /compact to watch one
+# run for 12 seconds; a focus with "fail" in it plays a failure, Stop ends it.
+#
+# Both servers run as systemd user units, so they outlive the shell (and the
+# Workspace thread) that started them.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+WEB_ROOT=$(cd "$HERE/../../.." && pwd)
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+web=5750
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--web) web=$2; shift ;;
+	*) echo "preview: unknown argument: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+daemon=$((web + 5))
+unit_web=compaction-preview-web-$web
+unit_daemon=compaction-preview-daemon-$web
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+
+down() {
+	systemctl --user stop "$unit_web" "$unit_daemon" 2>/dev/null || true
+	systemctl --user reset-failed "$unit_web" "$unit_daemon" 2>/dev/null || true
+}
+
+wait_for() {
+	for _ in $(seq 300); do
+		curl -s -o /dev/null -m 2 "$1" && return 0
+		sleep 0.2
+	done
+	echo "preview: $1 did not answer. See: journalctl --user -u $unit_web -u $unit_daemon" >&2
+	return 1
+}
+
+case "$cmd" in
+up)
+	down
+	systemd-run --user --quiet --unit="$unit_daemon" -p WorkingDirectory="$HERE" \
+		--setenv=PATH="$PATH" node "$HERE/daemon.mjs" "$daemon"
+	wait_for "http://127.0.0.1:$daemon/api/v1/health"
+	systemd-run --user --quiet --unit="$unit_web" -p WorkingDirectory="$WEB_ROOT" \
+		--setenv=PATH="$PATH" \
+		--setenv=REPOSE_WEB_DEV_PORT="$web" \
+		--setenv=REPOSE_WORKSPACE_PROXY_TARGET="http://127.0.0.1:$daemon" \
+		--setenv=PUBLIC_WORKSPACE_MODE=local \
+		/bin/bash -lc 'exec pnpm dev'
+	wait_for "http://127.0.0.1:$web/"
+	echo "http://localhost:$web/workspace"
+	;;
+down)
+	down
+	echo "preview: stopped"
+	;;
+*)
+	sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

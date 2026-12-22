@@ -18,10 +18,9 @@ import { workspaceMode } from './mode.svelte';
 import {
 	createGroup,
 	loadSidebarOrgState,
-	pruneStaleThreadKeys,
+	pruneGoneThreadKeys,
 	resolvePrunableMachines,
-	saveSidebarOrgState,
-	threadKeyOf
+	saveSidebarOrgState
 } from './sidebarOrg';
 import { WorkspaceStore } from './store.svelte';
 import { workspaceThreadCache } from './threadCache';
@@ -95,9 +94,8 @@ function runLeftRailPruneEffect(store: WorkspaceStore): boolean {
 	if (!store.initialized) return false;
 	const loadedMachines = resolvePrunableMachines(store.queriedMachines, store.machines);
 	if (loadedMachines.size === 0) return false;
-	const liveKeys = new Set(store.threads.map(threadKeyOf));
 	const current = loadSidebarOrgState();
-	const pruned = pruneStaleThreadKeys(current, liveKeys, loadedMachines);
+	const pruned = pruneGoneThreadKeys(current, store.goneThreadKeys, loadedMachines);
 	if (pruned !== current) {
 		const syncedChanged =
 			pruned.groups !== current.groups ||
@@ -509,6 +507,57 @@ describe('sidebar custom group pruning safety across machine lifecycle & /thread
 		expect(loadSidebarOrgState().groups[0].threadKeys).toEqual(['kanali:t1', 'other:t3']);
 		expect(putStateCalls).toEqual([]);
 
+		store.dispose();
+	});
+
+	it('keeps a thread created in a group while an older /threads request is in flight', async () => {
+		saveSidebarOrgState(createGroup(loadSidebarOrgState(), 'Core', ['kanali:t1']).state);
+		installMocks();
+		const store = new WorkspaceStore();
+		await store.init();
+
+		const before = structuredClone([...liveThreadsBySlug.kanali, ...liveThreadsBySlug.other]);
+		let answer!: (v: Awaited<ReturnType<typeof api.listThreads>>) => void;
+		vi.spyOn(api, 'listThreads').mockImplementationOnce(
+			() => new Promise((resolve) => (answer = resolve))
+		);
+		const refresh = store.refreshThreads();
+
+		const created = makeThread('kanali', 'new1');
+		vi.spyOn(api, 'createThread').mockResolvedValueOnce({ thread: created });
+		store.startDraftThread('kanali', { groupId: loadSidebarOrgState().groups[0].id });
+		await store.createThread({ machine: 'kanali', prompt: 'hi' });
+		liveThreadsBySlug.kanali = [...liveThreadsBySlug.kanali, created];
+
+		answer({ threads: before, queried_machines: ['kanali', 'other'] });
+		await refresh;
+		runLeftRailPruneEffect(store);
+		expect(loadSidebarOrgState().groups[0].threadKeys).toEqual(['kanali:t1', 'kanali:new1']);
+
+		await store.refreshThreads();
+		runLeftRailPruneEffect(store);
+		expect(loadSidebarOrgState().groups[0].threadKeys).toEqual(['kanali:t1', 'kanali:new1']);
+		store.dispose();
+	});
+
+	it('keeps a thread another window grouped when this window has not listed it yet', async () => {
+		saveSidebarOrgState(createGroup(loadSidebarOrgState(), 'Core', ['kanali:t1']).state);
+		installMocks();
+		const store = new WorkspaceStore();
+		await store.init();
+
+		const org = loadSidebarOrgState();
+		saveSidebarOrgState({
+			...org,
+			groups: [{ ...org.groups[0], threadKeys: ['kanali:t1', 'other:n9'] }]
+		});
+		// Any thread change in this window runs the rail's prune, a new title included.
+		vi.spyOn(api, 'regenerateThreadTitle').mockResolvedValueOnce({
+			thread: makeThread('kanali', 't1', 'New title')
+		});
+		await store.regenerateThreadTitle('kanali', 't1');
+		expect(runLeftRailPruneEffect(store)).toBe(false);
+		expect(loadSidebarOrgState().groups[0].threadKeys).toEqual(['kanali:t1', 'other:n9']);
 		store.dispose();
 	});
 });

@@ -1,0 +1,5 @@
+{"method":"turn/started","params":{"threadId":"$thread","turn":{"id":"$turn","status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_1","text":"ok 1"},"threadId":"$thread","turnId":"$turn"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_1","text":"ok 1"},"threadId":"$thread","turnId":"$turn"}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"$thread","turnId":"$turn","tokenUsage":{"total":{"totalTokens":12100,"inputTokens":12000,"cachedInputTokens":10000,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":60},"last":{"totalTokens":12100,"inputTokens":12000,"cachedInputTokens":10000,"cacheWriteInputTokens":0,"outputTokens":100,"reasoningOutputTokens":60},"modelContextWindow":258400}}}
+{"method":"turn/completed","params":{"threadId":"$thread","turn":{"id":"$turn","status":"completed","error":null}}}

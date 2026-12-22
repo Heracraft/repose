@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"t"}]}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"$in10800","rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":"$in10800","status":"rejected"}}}}
+{"type":"assistant","message":{"id":"00000000-0000-4000-8000-000000000316","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}],"usage":{"input_tokens":0,"output_tokens":0}},"error":"rate_limit","api_error":"usage_limit_reached","api_error_status":429}
+{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit","terminal_reason":"api_error","api_error":"usage_limit_reached"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[]}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":"$in18000","rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.01,"resetsAt":"$in18000","status":"allowed"}}}}
+{"type":"assistant","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"text","text":"all done"}],"usage":{"input_tokens":1200,"output_tokens":1}}}
+{"type":"result","subtype":"success","is_error":false,"result":"all done","terminal_reason":"completed"}

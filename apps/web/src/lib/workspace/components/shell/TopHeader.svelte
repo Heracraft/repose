@@ -14,6 +14,8 @@
 		resolveInboxScope,
 		startThreadInScope
 	} from '$lib/workspace/inboxScope.svelte';
+	import { inboxBulkSelect } from '$lib/workspace/bulkSelect.svelte';
+	import { wakeWords } from '$lib/frozen';
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
@@ -29,6 +31,9 @@
 	let switcherOpen = $state(false);
 	let menuOpen = $state(false);
 	// The inbox title names what it lists. The nonce makes the group name reactive.
+	// The phone inbox's Select mode, present while the inbox is mounted.
+	let inboxSelect = $derived(inboxBulkSelect.current);
+
 	let inboxScopeTitle = $derived.by(() => {
 		void workspaceStore.sidebarOrgNonce;
 		const groups = workspaceStore.readSidebarOrg().groups;
@@ -137,9 +142,7 @@
 			workspaceStore.wakingState?.threadTitle ||
 			workspaceStore.wakeError?.threadTitle ||
 			(isWakingActive
-				? workspaceStore.wakingState?.tier === 'frozen'
-					? 'Thawing…'
-					: 'Waking…'
+				? `${wakeWords(workspaceStore.wakingState?.tier).doing}…`
 				: workspaceStore.loadingThread
 					? 'Loading…'
 					: 'Untitled thread')
@@ -452,6 +455,29 @@
 			</div>
 
 			<div class="mob-right">
+				{#if inboxSelect?.active}
+					<button
+						type="button"
+						class="mob-text-btn ws-interactive"
+						disabled={inboxSelect.busy !== null}
+						onclick={() => inboxSelect.exit()}
+					>
+						Cancel
+					</button>
+				{:else}
+				{#if inboxSelect && workspaceStore.threads.length > 0}
+					<button
+						type="button"
+						class="mob-text-btn ws-interactive"
+						onclick={() => {
+							menuOpen = false;
+							workspaceStore.projectSwitcherOpen = false;
+							inboxSelect.enter();
+						}}
+					>
+						Select
+					</button>
+				{/if}
 				<button
 					type="button"
 					class="mob-icon-btn ws-interactive"
@@ -490,6 +516,7 @@
 				>
 					<Icons name="more" size={16} />
 				</button>
+				{/if}
 			</div>
 		</header>
 	{:else}
@@ -870,6 +897,20 @@
 
 			{#if !isPreUpdate && (renaming || (!hideThreadTitle && headerTitle))}
 				<span class="slash" aria-hidden="true">/</span>
+
+				{#if thread?.is_subagent && thread?.parent_thread_id}
+					<button
+						type="button"
+						class="subagent-parent-btn ws-interactive"
+						title="Return to parent thread"
+						onclick={() =>
+							void workspaceStore.selectThread(thread.machine, thread.parent_thread_id!)}
+					>
+						<Icons name="arrow-left" size={12} />
+						<span>Parent</span>
+					</button>
+					<span class="slash" aria-hidden="true">/</span>
+				{/if}
 
 				{#if renaming && thread}
 					<input
@@ -1629,6 +1670,42 @@
 			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
 			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
 	}
+	.mob-text-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		height: 34px;
+		padding: 0 9px;
+		border: 0;
+		border-radius: var(--ws-radius-btn-md, 7px);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 14px;
+		font-weight: 500;
+		cursor: pointer;
+		flex: none;
+	}
+	.mob-text-btn::after {
+		content: '';
+		position: absolute;
+		inset: -5px 0;
+	}
+	.mob-text-btn:disabled {
+		opacity: 0.35;
+		cursor: default;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.mob-text-btn:hover:not(:disabled) {
+			background: var(--hk-hover);
+			color: var(--ws-ink);
+		}
+	}
+	.mob-text-btn:active:not(:disabled) {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
+	}
+
 	.mob-icon-btn::after {
 		content: '';
 		position: absolute;
@@ -1723,6 +1800,33 @@
 		.mob-sheet-item:hover {
 			background: var(--hk-hover);
 		}
+	}
+
+	.subagent-parent-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 24px;
+		padding: 0 7px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+		flex: none;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.subagent-parent-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.subagent-parent-btn:focus-visible {
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
 	}
 
 	.mob-sheet-div {

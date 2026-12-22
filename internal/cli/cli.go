@@ -657,6 +657,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.NoSync, "no-sync", false, "do not sync the checkout, even into a new machine")
 	cmd.Flags().BoolVarP(&opts.NoAttach, "no-attach", "d", false, "do not attach; with -p, print the window the agent is in")
 	cmd.Flags().BoolVar(&opts.NoPersonal, "no-personal", false, "on a NixOS machine, keep your machine.nix off it from now on")
+	_ = cmd.Flags().MarkHidden("no-personal")
 	addMultiplexerFlag(cmd, &opts.Multiplexer)
 	cmd.Flags().BoolVar(&opts.Worktree, "worktree", false, "start the agent in its own git worktree, on branch worktree-N")
 	cmd.Flags().StringVarP(&opts.Window, "window", "w", "", "type -p's text and Enter into this agent `WINDOW` (a name or number from repose ps) instead of starting an agent")
@@ -1425,7 +1426,7 @@ func readSecretValue(name, fromFile string, fromEnv bool) ([]byte, error) {
 }
 
 func newConfigCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
-	root := &cobra.Command{Use: "config", Short: "Show the machine's configuration and its revisions",
+	root := &cobra.Command{Use: "config", Hidden: true, Short: "Show the machine's configuration and its revisions",
 		Long: `Show the machine's configuration and its revisions. Alone, print it: the
 project's repose.nix on a Nix machine, what an older menu holds on an Ubuntu
 one. On an Ubuntu machine, install software with apt-get on the machine.
@@ -1650,6 +1651,10 @@ services are not available.`,
 		}
 	}
 	root.AddCommand(show, revisions, edit, apply, add, remove, switchCmd(true), switchCmd(false), settings("set"), settings("get"))
+	// Out of help and the docs with the machines it was for (I-2629).
+	for _, c := range root.Commands() {
+		c.Hidden = true
+	}
 	bareRuns(root, show)
 	return root
 }

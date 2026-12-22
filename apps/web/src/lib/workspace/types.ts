@@ -68,10 +68,15 @@ export interface MachinePreferences {
 	default_agent?: AgentKind | '';
 	default_model?: string;
 	default_effort?: EffortLevel | '';
+	/** Threads a usage limit stopped wait for the person. Absent from an older daemon. */
+	wait_at_limit?: boolean;
 }
 
 export interface ThreadSummary {
 	id: string;
+	parent_thread_id?: string;
+	is_subagent?: boolean;
+	subagent_role?: string;
 	machine: string;
 	title: string;
 	agent: AgentKind;
@@ -93,6 +98,15 @@ export interface ThreadSummary {
 	diff_deletions: number;
 	turn_count: number;
 	context_tokens: number;
+	/** From the agent; absent means it has not said (docs/interfaces/workspace-compaction.md). */
+	context_window?: number;
+	auto_compact_at?: number;
+	can_compact?: boolean;
+	/** The agent's account usage as it last said, fullest first. */
+	usage?: UsageWindow[];
+	/** Set while a usage limit holds the thread (docs/interfaces/workspace-usage-limits.md). */
+	hold?: UsageHold;
+	compact_focus?: boolean;
 	output_tokens: number;
 	updated_at: string;
 	created_at?: string;
@@ -104,6 +118,15 @@ export interface ThreadSummary {
 	pr_number?: number;
 	pr_url?: string;
 	pr_state?: 'open' | 'draft' | 'merged' | 'closed';
+	/** The thread that spawned this one through the agent relay, when one did. */
+	spawned_by?: string;
+}
+
+export type BatchThreadAction = 'settle' | 'reopen' | 'delete';
+
+export interface BatchThreadsResponse {
+	succeeded: string[];
+	failed?: Array<{ id: string; error: string }>;
 }
 
 export interface TriggerOrigin {
@@ -128,6 +151,7 @@ export interface ToolStep {
 		| 'grant'
 		| 'think'
 		| 'subagent'
+		| 'compaction'
 		| 'other';
 	label: string;
 	summary?: string;
@@ -147,6 +171,65 @@ export interface ToolStep {
 	subagent_role?: string;
 	subagent_status?: 'running' | 'ok' | 'error';
 	substeps?: ToolStep[];
+	/** Set when kind is 'compaction'. */
+	compaction?: Compaction;
+}
+
+/** The limits of the account behind an agent (docs/interfaces/workspace-usage-limits.md). */
+export type UsageWindowName = 'five_hour' | 'weekly' | 'model' | 'credits' | 'other';
+
+export interface UsageLimit {
+	agent: AgentKind;
+	window: UsageWindowName;
+	/** The model a `model` limit covers, as the agent names it. */
+	model?: string;
+	resets_at?: string;
+}
+
+export interface UsageWindow {
+	window: UsageWindowName;
+	model?: string;
+	used_percent: number;
+	resets_at?: string;
+}
+
+/** A thread that waits at a usage limit. Absent from an older daemon. */
+export interface UsageHold extends UsageLimit {
+	since?: string;
+	/** When the daemon continues the thread by itself. Absent: it waits for the person. */
+	continues_at?: string;
+	/** The limit went before its time. */
+	lifted?: boolean;
+	on_model?: string;
+	tries?: number;
+}
+
+/** What an agent last said about its account; one account serves every thread of the agent. */
+export interface AccountUsage {
+	agent: AgentKind;
+	/** Only for opencode and pi, which hold an account per provider. */
+	provider?: string;
+	windows: UsageWindow[];
+	said_at?: string;
+	/** Paid usage carries on past a full plan. */
+	extra?: boolean;
+	/** The limit that refuses work now. */
+	limit?: UsageLimit;
+	held?: number;
+	waiting?: number;
+}
+
+/** One context compaction (docs/interfaces/workspace-compaction.md). */
+export interface Compaction {
+	state: 'running' | 'done' | 'failed' | 'stopped';
+	trigger: 'manual' | 'auto';
+	focus?: string;
+	started_at: string;
+	duration_ms?: number;
+	before_tokens?: number;
+	after_tokens?: number;
+	summary?: string;
+	error?: string;
 }
 
 export interface TurnBlock {
@@ -194,8 +277,10 @@ export interface Turn {
 	executed_model?: string;
 	/** The agent that ran this turn; a thread may switch agents between turns. */
 	agent?: AgentKind;
-	/** Why the turn failed, when the daemon knows: `not_logged_in` is the one value so far. */
+	/** Why the turn failed, when the daemon knows: `not_logged_in` or `usage_limit`. */
 	error_code?: string;
+	/** Set with `usage_limit` (docs/interfaces/workspace-usage-limits.md). */
+	limit?: UsageLimit;
 	context_tokens: number;
 	output_tokens: number;
 	approval?: PendingApproval;
@@ -257,6 +342,9 @@ export interface PendingApproval {
 	id: string;
 	machine: string;
 	thread_id: string;
+	subagent_thread_id?: string;
+	subagent_title?: string;
+	subagent_role?: string;
 	kind: 'connector_grant' | 'tool_exec' | 'secret' | 'question' | 'questionnaire';
 	connector?: string;
 	provider_kind?: string;
@@ -682,7 +770,7 @@ export interface RerunTurnRequest {
 
 export interface SendMessageRequest {
 	text: string;
-	mode: 'send' | 'steer' | 'queue';
+	mode: 'send' | 'steer' | 'interrupt' | 'queue';
 	effort?: EffortLevel;
 	mentions?: string[];
 	attachments?: AttachmentRef[];
@@ -745,6 +833,8 @@ export interface UpdateThreadRequest {
 	effort?: EffortLevel;
 	worktree?: string;
 	access_mode?: AccessMode;
+	/** true: go on when the limit lifts. false: wait for the person. */
+	continue_after_limit?: boolean;
 }
 
 export interface ApprovalDecisionRequest {
@@ -792,6 +882,7 @@ export interface WorkspaceEvent {
 		| 'git.updated'
 		| 'ports.updated'
 		| 'agent_login.updated'
+		| 'usage.updated'
 		| 'daemon.restarting'
 		| 'resync.required'
 		| 'relay.message'
@@ -950,6 +1041,9 @@ export interface RelayMessage {
 export interface ObservedSubagent {
 	id: string;
 	step_id?: string;
+	child_thread_id?: string;
+	parent_thread_id?: string;
+	agent?: AgentKind;
 	role: string;
 	description: string;
 	status: 'running' | 'ok' | 'error';

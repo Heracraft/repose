@@ -42,7 +42,7 @@
 
 	let verb = $derived(
 		origin.is_spawn
-			? 'Spawned by'
+			? 'Delegated by'
 			: origin.is_broadcast
 				? 'Broadcast from'
 				: origin.reply_to

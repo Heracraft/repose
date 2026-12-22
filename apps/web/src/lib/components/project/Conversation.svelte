@@ -309,7 +309,7 @@
 
 	let composerPlaceholder = $derived(
 		tier === 'frozen'
-			? `Message ${targetWord} to wake ${project.slug}`
+			? `Message ${targetWord} to thaw ${project.slug}`
 			: tier === 'paused'
 				? `Message ${targetWord} to resume ${project.slug}`
 				: `Message ${targetWord}`

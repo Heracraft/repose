@@ -3,6 +3,7 @@ package workspace
 import (
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Routes of docs/interfaces/workspace-agent-logins.md. They serve the
@@ -130,6 +131,9 @@ func (s *Server) handleCancelAgentLogin(w http.ResponseWriter, r *http.Request) 
 func (s *Server) afterAgentLogin(agent AgentKind) {
 	s.models.Invalidate()
 	s.runner.DropIdleAgentProcesses(agent)
+	// The login can be another account's, and that one is not at its limit.
+	s.runner.forgetUsage(s.fleet.LocalSlug(), agent)
+	s.runner.liftHolds(s.fleet.LocalSlug(), agent, nil, time.Now())
 }
 
 // noteAgentTurnLogin feeds the end of each local turn to the login state: a

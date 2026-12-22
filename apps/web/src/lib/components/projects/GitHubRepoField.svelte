@@ -38,6 +38,10 @@
 	let refreshNote = $state<string | undefined>(undefined);
 	let fetchError = $state<string | undefined>(undefined);
 	let selected = $state<{ name: string; private: boolean } | undefined>(undefined);
+	let highlightedIndex = $state(-1);
+	let listEl = $state<HTMLElement | undefined>(undefined);
+
+	const optionId = (index: number) => `ghf-opt-${index}`;
 
 	let reqSeq = 0;
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -93,6 +97,7 @@
 				repos = merged;
 			} else {
 				repos = res.repositories;
+				highlightedIndex = -1;
 			}
 		} catch (err) {
 			if (seq !== reqSeq) return;
@@ -111,9 +116,11 @@
 		if (open && !wasOpen) {
 			wasOpen = true;
 			selected = undefined;
+			highlightedIndex = -1;
 			if (account) void loadPage({ q: '', nextPage: 1, append: false, refresh: false });
 		} else if (!open && wasOpen) {
 			wasOpen = false;
+			highlightedIndex = -1;
 			clearTimeout(debounceTimer);
 			reqSeq += 1;
 		}
@@ -128,6 +135,7 @@
 
 	function handleInput(raw: string): void {
 		selected = undefined;
+		highlightedIndex = -1;
 		onselect(raw, { fromPicker: false, cloneBlocked });
 		if (connected !== true || broken) return;
 		clearTimeout(debounceTimer);
@@ -136,8 +144,43 @@
 		}, 180);
 	}
 
+	function scrollHighlightedIntoView(index: number): void {
+		const row = listEl?.querySelector<HTMLElement>(`#${optionId(index)}`);
+		row?.scrollIntoView?.({ block: 'nearest' });
+	}
+
+	function handleKeydown(e: KeyboardEvent): void {
+		if (e.key === 'Enter') {
+			e.preventDefault();
+			if (connected === true && !broken) {
+				if (highlightedIndex >= 0 && highlightedIndex < repos.length) {
+					chooseRepo(repos[highlightedIndex]);
+					return;
+				}
+				clearTimeout(debounceTimer);
+				void loadPage({ q: value.trim(), nextPage: 1, append: false, refresh: false });
+			}
+			return;
+		}
+		if (connected !== true || broken || repos.length === 0) return;
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			highlightedIndex = (highlightedIndex + 1) % repos.length;
+			scrollHighlightedIntoView(highlightedIndex);
+		} else if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			highlightedIndex = highlightedIndex <= 0 ? repos.length - 1 : highlightedIndex - 1;
+			scrollHighlightedIntoView(highlightedIndex);
+		} else if (e.key === 'Escape' && highlightedIndex >= 0) {
+			e.preventDefault();
+			e.stopPropagation();
+			highlightedIndex = -1;
+		}
+	}
+
 	function chooseRepo(item: GitHubRepoItem): void {
 		selected = { name: item.name, private: item.private };
+		highlightedIndex = -1;
 		onselect(item.name, { fromPicker: true, cloneBlocked });
 	}
 
@@ -219,9 +262,13 @@
 				? 'Search or paste owner/repo'
 				: 'owner/repo or GitHub URL'}
 			aria-describedby={account ? 'nm-repo-help' : undefined}
+			aria-activedescendant={highlightedIndex >= 0 && repos[highlightedIndex]
+				? optionId(highlightedIndex)
+				: undefined}
 			{value}
 			{disabled}
 			oninput={(e) => handleInput(e.currentTarget.value)}
+			onkeydown={handleKeydown}
 		/>
 
 		{#if connected === false}
@@ -267,13 +314,15 @@
 						{/if}
 					</div>
 				{:else}
-					<div class="ghf-list" role="listbox" aria-label="GitHub repositories">
-						{#each repos as item (item.name)}
+					<div class="ghf-list" role="listbox" aria-label="GitHub repositories" bind:this={listEl}>
+						{#each repos as item, i (item.name)}
 							<button
+								id={optionId(i)}
 								type="button"
 								role="option"
-								aria-selected="false"
+								aria-selected={i === highlightedIndex ? 'true' : 'false'}
 								class="ghf-row"
+								class:ghf-row--active={i === highlightedIndex}
 								{disabled}
 								onclick={() => chooseRepo(item)}
 							>
@@ -429,7 +478,8 @@
 	.ghf-row:last-child {
 		border-bottom: 0;
 	}
-	.ghf-row:hover {
+	.ghf-row:hover,
+	.ghf-row--active {
 		background: var(--hk-field-on);
 	}
 	.ghf-row-name {

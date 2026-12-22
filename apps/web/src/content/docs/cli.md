@@ -38,7 +38,6 @@ On an account with no [plan](/docs/billing) and no [host of your own](/docs/own-
 | `--temp [DURATION]`       | A new [temporary machine](/docs/lifecycle#temporary-machines), destroyed with no snapshot after DURATION (`10m` to `24h`, default `24h`). |
 | `--bridge`                | Also [bridge your Chrome](#repose-browser-bridge-project) while attached. |
 | `--bridge-allow HOST`     | Bridge, and let agents use only this site. Repeatable. |
-| `--no-personal`           | On an [older machine](/docs/machine#older-machines), keep your account's configuration file off it. |
 | `--multiplexer NAME`      | `tmux` or `herdr`, from the next start. Default: [`default_multiplexer`](#config-toml). |
 | `--session [ID]`          | Bring one of this laptop's [Claude Code conversations](/docs/agents#continue-a-conversation-on-the-machine) and open it. Default: this checkout's newest. |
 
@@ -490,21 +489,6 @@ A machine that runs [herdr](/docs/run-and-attach#herdr-instead-of-tmux) takes no
 
 SPEC is `every 15m` or `15m` (15m to 24h), `daily 03:00`, `weekdays 07:00`, `weekends 10:00`, `mon,thu 18:30` or `monthly 1 09:00`, with an optional zone (`daily 03:00 UTC`). Without a zone, your laptop's.
 
-## Configuration
-
-These act on the configuration files of [older machines](/docs/machine#older-machines). `--global` acts on your account's file instead of a project's.
-
-| Command                             | What it does |
-| ----------------------------------- | ------------ |
-| `repose config show [PROJECT]`      | Print the project's earlier menu entries. `repose config` alone does the same. |
-| `repose config revisions [PROJECT]` | Its revisions, newest first. `--json` for JSON, `-q`/`--quiet` for whole ids. |
-| `repose config apply [PATH]`        | Apply the newest revision again on a running machine. `--revision ID` applies an earlier one. |
-| `repose config edit [PROJECT]`      | Edit the configuration file in `$VISUAL` or `$EDITOR`, and apply on save. |
-| `repose config on [PROJECT]`        | Give it your account's file again. |
-| `repose config off [PROJECT]`       | Keep your account's file off it. |
-
-The CLI's own settings are keys in [config.toml](#config-toml).
-
 ## Account
 
 | Command | What it does |
@@ -580,7 +564,6 @@ For a key repose doesn't read, or a `default_agent` it doesn't know, you get a w
 | `XDG_CONFIG_HOME`            | If set, the CLI's files are in `$XDG_CONFIG_HOME/repose/`.                                                                                                                                  |
 | `CLAUDE_CONFIG_DIR`          | Where your laptop's Claude Code setup is copied from, instead of `~/.claude`.                                                                                                               |
 | `CODEX_HOME`                 | Where `repose mcp forward` reads your Codex config, instead of `~/.codex`.                                                                                                                  |
-| `VISUAL`, `EDITOR`           | The editor for `repose config edit`. Default `vi`.                                                                                                                                          |
 | `WAYLAND_DISPLAY`            | On Linux, `repose paste` reads the Wayland clipboard with `wl-paste` when this is set.                                                                                                      |
 | `DISPLAY`                    | Otherwise it reads the X11 clipboard with `xclip`.                                                                                                                                          |
 | `REPOSE_EDITOR`              | The editor `repose code` opens: `code`, `cursor`, `zed` or `claude`, over `editor` in config.toml.                                                                                          |
@@ -595,7 +578,7 @@ Running all of repose yourself is free and experimental, with no guide yet. Poin
 
 | Path                | What it holds |
 | ------------------- | ------------- |
-| `~/.config/repose/` | `config.toml`, your login, and the account's configuration file for older machines. On macOS the refresh token is in the keychain. |
+| `~/.config/repose/` | `config.toml` and your login. On macOS the refresh token is in the keychain. |
 | `~/.ssh/repose/`    | The CLI's SSH key, its 24-hour certificate, and the SSH config for your projects. |
 | `~/.ssh/config`     | One `Include ~/.ssh/repose/config` line at the top. |
 | `.git/config`       | The `repose` remote, in each project's checkout. |

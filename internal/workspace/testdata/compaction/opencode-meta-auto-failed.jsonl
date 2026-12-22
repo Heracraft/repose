@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"started","messageId":"msg_1","reason":"auto"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"failed","messageId":"msg_1","reason":"auto","error":{"type":"compaction.failed","message":"Compaction summary did not match the required template"}}}}}}
+{"jsonrpc":"2.0","id":"$id","error":{"code":-32603,"message":"Internal error: Compaction summary did not match the required template","data":{"service":"session","errorName":"compaction.failed"}}}

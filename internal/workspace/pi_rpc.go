@@ -191,8 +191,13 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 	sessMu.Lock()
 	defer sessMu.Unlock()
 
+	_, compacting := compactCommand(spec.Prompt)
+	if compacting && !isSafeSessionID(spec.SessionID) {
+		return cliRunResult{ErrMsg: errTooLittleToCompact}, nil
+	}
+
 	res, err := m.runTurnOnce(ctx, machine, threadID, turnID, spec)
-	if err == nil && res.SessionInvalid && spec.SessionID != "" && !res.Cancelled && !res.EmittedText && ctx.Err() == nil {
+	if err == nil && res.SessionInvalid && !compacting && spec.SessionID != "" && !res.Cancelled && !res.EmittedText && ctx.Err() == nil {
 		retrySpec := spec
 		retrySpec.SessionID = ""
 		retrySpec.ForkSession = false
@@ -398,6 +403,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				Data    struct {
 					SessionID   string `json:"sessionId"`
 					SessionFile string `json:"sessionFile"`
+					AutoCompact *bool  `json:"autoCompactionEnabled"`
+					Model       struct {
+						ContextWindow int64 `json:"contextWindow"`
+					} `json:"model"`
 				} `json:"data"`
 			}
 			if json.Unmarshal(line, &resp) == nil && resp.Type == "response" && resp.ID == "ws-init" {
@@ -410,6 +419,11 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 					res.SessionID = resp.Data.SessionID
 					spec.notifySessionID(resp.Data.SessionID)
 				}
+				rep := contextReport{Window: resp.Data.Model.ContextWindow}
+				if resp.Data.AutoCompact != nil && !*resp.Data.AutoCompact {
+					rep.AutoCompactAt = -1
+				}
+				m.runner.reportContext(machine, threadID, turnID, rep)
 				initOK = true
 			}
 		case <-initTimer.C:
@@ -438,6 +452,13 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	if len(images) > 0 {
 		promptPayload["images"] = images
 	}
+	focus, compacting := compactCommand(spec.Prompt)
+	if compacting {
+		promptPayload = map[string]any{"id": "ws-prompt", "type": "compact"}
+		if focus != "" {
+			promptPayload["customInstructions"] = focus
+		}
+	}
 	promptBytes, _ := json.Marshal(promptPayload)
 	if err := stdinWriter.WriteLine(promptBytes); err != nil {
 		shutdownChild()
@@ -448,6 +469,8 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	stepsByID := make(map[string]ToolStep)
 	stepTurnID := make(map[string]string)
 	activeThinkID := ""
+	compactErr := ""
+	compactAnswered := false
 	lineNum := 0
 	var uiWG sync.WaitGroup
 
@@ -474,7 +497,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		return n
 	}
 
-	if m.runner != nil {
+	if m.runner != nil && !compacting {
 		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
 			select {
 			case <-ctx.Done():
@@ -532,8 +555,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 					}
 					var aev struct {
 						Type string `json:"type"`
+						ID   string `json:"id"`
 					}
-					if json.Unmarshal(line, &aev) == nil && aev.Type == "agent_settled" {
+					// A compaction ends with its own response and never settles.
+					if json.Unmarshal(line, &aev) == nil && (aev.Type == "agent_settled" || (compacting && aev.ID == "ws-prompt")) {
 						break abortWait
 					}
 				case <-abortTimer.C:
@@ -559,6 +584,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 				Command               string          `json:"command"`
 				Success               bool            `json:"success"`
 				Error                 string          `json:"error"`
+				ErrorMessage          string          `json:"errorMessage"`
 				Aborted               bool            `json:"aborted"`
 				Method                string          `json:"method"`
 				Title                 string          `json:"title"`
@@ -583,8 +609,31 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 
 			activeTID := getCurTurnID()
 			switch ev.Type {
+			case "auto_retry_start":
+				if isPiBusyError(ev.ErrorMessage) {
+					m.runner.showAgentRetry(machine, threadID, activeTID)
+				}
+
+			case "compaction_start", "compaction_end":
+				compacted, errText := m.runner.notePiCompaction(machine, threadID, activeTID, line)
+				if compacted {
+					res.ContextTokens = 0 // unknown until the next model call
+				}
+				if compacting && errText != "" {
+					compactErr = errText
+				}
+
 			case "response":
-				if ev.ID == "ws-prompt" && !ev.Success {
+				if ev.ID == "ws-prompt" && compacting {
+					compactAnswered = true
+					if strings.Contains(strings.ToLower(ev.Error), "compaction cancelled") {
+						res.Cancelled = true
+					} else if !ev.Success {
+						res.Limit, _ = piUsageLimit(ev.Error)
+						res.ErrMsg = firstNonEmpty(compactErr, ev.Error, compactionErrorText(AgentPi, ""))
+					}
+					settled = true
+				} else if ev.ID == "ws-prompt" && !ev.Success {
 					res.ErrMsg = fallbackStr(strings.TrimSpace(ev.Error), "pi prompt rejected")
 					settled = true
 				} else if ev.ID == "ws-prompt" && ev.Data.Disposition == "handled" {
@@ -696,23 +745,26 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 
 			case "message_end":
 				var msgObj struct {
-					StopReason   string `json:"stopReason"`
-					ErrorMessage string `json:"errorMessage"`
-					Usage        *struct {
-						Input     int64 `json:"input"`
-						CacheRead int64 `json:"cacheRead"`
-						Output    int64 `json:"output"`
-					} `json:"usage"`
+					StopReason   string   `json:"stopReason"`
+					ErrorMessage string   `json:"errorMessage"`
+					Usage        *piUsage `json:"usage"`
 				}
 				if json.Unmarshal(ev.RawMessage, &msgObj) == nil {
 					if msgObj.Usage != nil {
-						if c := msgObj.Usage.Input + msgObj.Usage.CacheRead; c > 0 {
+						if c := msgObj.Usage.contextSize(); c > 0 {
 							res.ContextTokens = c
+							m.runner.reportContext(machine, threadID, activeTID, contextReport{Tokens: c})
 						}
 						res.OutputTokens += msgObj.Usage.Output
 					}
+					if msgObj.StopReason != "" && msgObj.StopReason != "error" {
+						res.ErrMsg, res.Limit = "", nil // pi tried again and it worked
+					}
 					if msgObj.StopReason == "error" && strings.TrimSpace(msgObj.ErrorMessage) != "" && res.ErrMsg == "" {
 						res.ErrMsg = strings.TrimSpace(msgObj.ErrorMessage)
+						if limit, said := piUsageLimit(msgObj.ErrorMessage); limit != nil {
+							res.Limit, res.ErrMsg = limit, firstNonEmpty(said, res.ErrMsg)
+						}
 					}
 				}
 
@@ -739,6 +791,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	}
 	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
 		res.SessionInvalid = true
+	}
+	if compacting && !compactAnswered {
+		// pi went away before it said how the compaction ended.
+		res.ErrMsg = compactionErrorText(AgentPi, res.ErrMsg)
 	}
 	finalizeRunningStepsByTurn(m.runner, machine, threadID, getCurTurnID(), stepsByID, stepTurnID, res.ErrMsg != "")
 	return res, nil

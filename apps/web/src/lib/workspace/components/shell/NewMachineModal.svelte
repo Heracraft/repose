@@ -148,7 +148,6 @@
 	{taken}
 	room={account ? planRoom(billingStore.mode, billingStore.info, projectsStore.list) : undefined}
 	machines={account ? (projectsStore.list ?? []) : []}
-	runtime={account ? billingStore.me?.new_machine_runtime : undefined}
 	hostedAllowed={!account || billingStore.me?.billing.plan !== 'own'}
 	cloudTrial={account ? cloudTrial : null}
 	returnPath="/workspace"

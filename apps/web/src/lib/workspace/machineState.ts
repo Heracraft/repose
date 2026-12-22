@@ -1,6 +1,7 @@
+import { wakeWords, type WakeTier } from '$lib/frozen';
 import type { Machine } from './types';
 
-export type WakingTier = 'paused' | 'frozen' | 'stopped';
+export type WakingTier = WakeTier;
 
 export const TRANSITIONAL_MACHINE_STATES: ReadonlySet<Machine['state']> = new Set([
 	'creating',
@@ -14,7 +15,7 @@ export const TRANSITIONAL_MACHINE_STATES: ReadonlySet<Machine['state']> = new Se
 const TRANSITIONAL_LABELS: ReadonlySet<string> = new Set([
 	'Starting',
 	'Stopping',
-	'Waking',
+	'Resuming',
 	'Thawing',
 	'Preparing',
 	'Restoring',
@@ -37,6 +38,12 @@ export function isMachineTransitional(m?: Machine): boolean {
 	return Boolean(m && TRANSITIONAL_MACHINE_STATES.has(m.state));
 }
 
+/** The words for bringing this machine back: Resume, Thaw or Start. */
+export function machineWakeWords(m?: Machine): ReturnType<typeof wakeWords> {
+	if (isMachineStopped(m)) return wakeWords('stopped');
+	return wakeWords(isMachineFrozen(m) ? 'frozen' : 'paused');
+}
+
 export function isTransitionalStateLabel(label: string): boolean {
 	return TRANSITIONAL_LABELS.has(label);
 }
@@ -52,9 +59,7 @@ export function machineStateLabel(
 	wakingTier?: WakingTier | null,
 	opts?: { includeRunning?: boolean }
 ): string {
-	if (wakingTier === 'frozen') return 'Thawing';
-	if (wakingTier === 'paused') return 'Waking';
-	if (wakingTier === 'stopped') return 'Starting';
+	if (wakingTier) return wakeWords(wakingTier).doing;
 	if (isMachineFrozen(m)) return 'Frozen';
 	if (isMachinePaused(m)) return 'Paused';
 	if (m.state === 'error') return 'Error';

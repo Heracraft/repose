@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"$in0","rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":"$in0","status":"rejected"}}}}
+{"type":"assistant","message":{"id":"00000000-0000-4000-8000-000000000316","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}],"usage":{"input_tokens":0,"output_tokens":0}},"error":"rate_limit","api_error":"usage_limit_reached","api_error_status":429}
+{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit","terminal_reason":"api_error","api_error":"usage_limit_reached"}

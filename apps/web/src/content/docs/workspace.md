@@ -5,7 +5,7 @@ section: Using repose
 order: 12.2
 ---
 
-Open **Workspace** (`/workspace`) to run agents across every project in your account from a browser. With no machines yet, you see the **Bring your existing setup** CLI commands; click the **Workspace** logo in the left rail to return to **Projects**.
+Open **Workspace** (`/workspace`) to run agents across every project in your account from a browser. Click the **Workspace** logo in the left rail to return to **Projects**.
 
 ## Threads and machines
 
@@ -13,27 +13,39 @@ The left rail lists every machine and its state. Pick a machine to view threads,
 
 On a project's page you open its machine here with **Open in Workspace**, and a thread from **Threads**, which lists up to five, the ones that need you first. With messages from terminal agents too, you switch between **Threads** and **Messages**.
 
-Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines asleep at zero plan memory.
+Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines as they are.
 
-You see a paused or frozen machine's threads in the rail, mobile inbox and command palette on every device: thread titles sync through your account. Selecting one or `/workspace/<machine>?thread=<id>` wakes that machine; resting machines show **Wake** and stopped ones show **Start**.
+You see a paused or frozen machine's threads in the rail, mobile inbox and command palette on every device. Selecting one or `/workspace/<machine>?thread=<id>` brings that machine back. You see **Resume** on a paused machine, **Thaw** on a frozen one and **Start** on a stopped one.
 
-Click **New machine** to get the Projects page's form: you pick a name, size and agent, and a [GitHub](/docs/connectors-github) repository to clone.
+Click **New machine** to get the Projects page's form: you pick a name and size, and a [GitHub](/docs/connectors-github) repository to clone.
 
-You get Workspace updates on a running machine without a restart once turns, terminals and browser views finish, and on a resting machine when it wakes.
+You get Workspace updates without a restart once turns, terminals and browser views finish, or when a paused or frozen machine comes back.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**, and filter inline. On a phone, the title lists one group or machine.
 
-A row keeps its place while its agent works; drag it to move it. Custom groups stay in creation order unless you drag or move them; pin threads, hover rows for summaries, or rename with `F2`.
+A row keeps its place while its agent works; drag to move it. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click`, or **Select** to mark done, group, or delete several at once. Drag a selection onto a group to move all of it there.
 
-Pick **Subscribe** in a thread's menu to hear a short chime when that thread stops or waits for you, on every device with Workspace open. A bell marks the thread. Subscribe sends no [notification](/docs/notifications).
+Pick **Subscribe** in a thread's menu for a chime when it stops or waits for you; it sends no [notification](/docs/notifications).
 
-Custom groups, the sidebar view, collapsed machines, read status, thinking expansion, chat font size and default model preferences sync across your devices. On first sync, your existing browser seeds the account so local groups carry over; prompt drafts, thread previews and panel widths stay local to each device.
+Your groups, sidebar view, read status, chat font size and default model sync across your devices; prompt drafts and panel widths stay on each device.
 
 New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** and **Plan only** anytime, including mid-turn.
 
-Titles auto-generate after Turn 1 without overwriting manual renames (**Regenerate title** refreshes them).
+**Regenerate title** refreshes a generated title; your renames stay.
 
 You attach up to 50 MB per file and 512 MB per machine in chat; unreferenced files prune after 30 days.
+
+## Context and compaction
+
+You see how full the agent's context is in the composer, as the agent reports it. Click it to compact, when the agent can; `/compact` does the same.
+
+While an agent compacts, the thread says so. You keep typing and queueing; **Stop** ends it with the context unchanged.
+
+After it, you find a line in the thread where it happened, with the sizes and the summary when the agent gives them. A failed or stopped compaction says so there.
+
+## Usage limits
+
+At an agent's plan limit, your thread continues when the limit lifts within 12 hours, or when you start a stopped machine; the machine's preferences turn that off. **Continue with** another agent goes on now. The composer says when an account is at or near its limit.
 
 ## Search
 
@@ -51,11 +63,11 @@ Type or tap `/` in the composer for commands and manual skills (`user-invocable:
 
 - `/btw <question>` answers a side question above the composer while the thread works, offers **Branch into thread**, and reopens the last answer when run alone.
 - `/model [filter]` opens the agent and model picker; `/skills` opens the `$` skill picker.
-- `/clear` starts a fresh provider session while keeping earlier turns visible; `/compact [focus]` compacts context.
+- `/clear` starts a fresh provider session while keeping earlier turns visible.
 - `/yolo`, `/ask` and `/plan` switch access and send an optional prompt.
 - `/effort <level>` sets reasoning effort; `/thinking` toggles default thinking expansion; `/zoom [in|out|reset]` resizes text.
 
-Type or tap `$` to insert skills; currency amounts, code and `!` commands ignore it. Active `$skill` chips work across all six agents. Prefix a prompt with `!` to run a shell command in the thread's worktree.
+Type or tap `$` to insert skills; currency amounts, code and `!` commands ignore it. Prefix a prompt with `!` to run a shell command in the thread's worktree.
 
 ## Checkpoints, branches and PRs
 
@@ -73,11 +85,11 @@ Click any `file://` link, tool path, edited-file pill or repo path (or press `�
 
 ## Approvals and MCP servers
 
-Pending `repose-ask` questions, secret prompts and [connector](/docs/connectors) grants appear in the inbox to answer, hold or dismiss.
+You answer, hold or dismiss `repose-ask` questions, secret prompts and [connector](/docs/connectors) grants in the inbox.
 
 Structured mid-turn questions from `agy`, `claude`, `codex`, `gemini` or `opencode` open an interactive card in the thread, mobile inbox and Machine Access tab.
 
-Pick numbered single- or multi-select options by click or key, or type into **Other**. Questions pause even in **YOLO** mode.
+Questions pause even in **YOLO** mode.
 
 Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/SSE or stdio servers in `~/.repose/mcp/user.json`, synced across all six agents with `${SECRET_NAME}` references.
 
@@ -85,7 +97,7 @@ Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/S
 
 Open **Preview** on a running machine for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 15-minute signed `https://preview.repose.run/p/TOKEN/` link on an isolated origin with HTTP and WebSocket forwarding.
 
-In the app menu at the top of **Preview**, type a name or a port to find an app or open a port. You see the apps that answer HTTP, and one row holds the listeners that do not.
+In the app menu at the top of **Preview**, type a name or a port to find an app or open a port.
 
 ## Shared browser and schedules
 
@@ -93,11 +105,9 @@ In the app menu at the top of **Preview**, type a name or a port to find an app 
 
 ## Peer agents and subagents
 
-Peer exchanges appear inline in the thread timeline as collapsed disclosures:
-
-- **Incoming messages:** peer turns and mid-turn `agent_wait` replies show sender and branch or reply context. Click the row to read the message, or the peer name to open its thread.
-- **Outgoing sends, spawns and broadcasts:** `agent_send` calls show the recipient or `@all` count with live delivery status. `agent_spawn` calls show the spawned thread title and branch with a link to it. Expand a broadcast to see per-recipient status.
-- **Subagents:** turns that run nested subagents show a **Subagents** strip with role, status, steps and duration. Send a message or steer mid-turn while background subagents run and they keep running; **Stop** cancels the turn and its subagents.
+- **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click a row to read it, or the peer name to jump there.
+- **Outgoing sends, delegations and broadcasts:** `agent_send` shows recipients and delivery status; `delegate_task` links to the delegated subagent or thread.
+- **Subagents and steering:** active subagents appear in a **Subagents** strip with role, status and quick controls. Delegated subagents stay under their parent and bubble approvals up. Send **Steer** mid-turn on Claude Code, Codex, Antigravity, opencode or pi to guide a running turn; **Stop** interrupts cleanly without killing the session.
 
 ## Older machines
 
@@ -120,4 +130,4 @@ Run `repose-workspace` locally without control-plane auth:
 $ repose-workspace --mode=local --addr=127.0.0.1:4173
 ```
 
-Pass `--demo=false` to hide sample machines and `--idle-timeout=30m` to exit when idle.
+`--demo=false` hides sample machines; `--idle-timeout=30m` exits when idle.

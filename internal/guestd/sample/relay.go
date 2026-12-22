@@ -46,6 +46,11 @@ type RelayAgent struct {
 	Title string
 	// ThreadID is the Workspace thread id for ReachWorkspace peers (I-2340).
 	ThreadID string
+	// ParentThreadID, IsSubagent, and SubagentRole identify delegated child
+	// subagents created via delegate_task (DECISIONS I-2645).
+	ParentThreadID string
+	IsSubagent     bool
+	SubagentRole   string
 	// PIDs are live subprocess PIDs currently owned by this Workspace thread
 	// for deduplication and /proc sender attribution fallback (I-2340).
 	PIDs []int
@@ -69,13 +74,15 @@ type RelayAgent struct {
 	SessionID string
 	// Trigger marks a window that holds a trigger's own run (I-1356).
 	Trigger bool
-	// Local-only context (I-2090): returned on the local hook socket's
+	// Local-only context (I-2090, I-2632): returned on the local hook socket's
 	// agents_list so peers tell sessions apart without guessing. Never
 	// logged, persisted, or sent off the guest.
-	Dir    string
-	Branch string
-	Pane   string
-	InMode bool
+	Dir       string
+	Branch    string
+	Pane      string
+	InMode    bool
+	UpdatedAt string
+	SpawnedBy string
 }
 
 // RelayAgents lists the guest's agents: windows by name, then the

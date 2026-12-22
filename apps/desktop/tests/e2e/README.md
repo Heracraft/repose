@@ -24,7 +24,9 @@ just desktop-e2e
 npm --prefix apps/desktop run test:e2e
 ```
 
-What this verifies:
+It starts with `npm run test:ota-electron` (under a second, no display): the updater's install path inside the Electron runtime, where `fs` reads a `.asar` path as an archive. The unit run (`npm test`) holds the same test; plain Node cannot see what it catches. `REPOSE_DESKTOP_ELECTRON_BIN=<packaged repose-desktop-bin>` runs it in a packaged build's runtime.
+
+What the Electron journey verifies:
 - Strict `Origin` validation (`403 Forbidden`) and ticket cookie checks on `/v1/workspace/stream/events` and `/v1/workspace/stream/pty`.
 - Upstream `Access-Control-Allow-Origin: *` and `Set-Cookie` stripping by `repose-desktopd` on workspace proxy responses.
 - Live SSE `thread.delta` and `thread.updated` delivery over cloud fallback.

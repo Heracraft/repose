@@ -7,6 +7,7 @@
 	import { theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type { TerminalWindow } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 
@@ -81,6 +82,7 @@
 	const isFrozen = $derived(activeMachine?.resting?.tier === 'frozen');
 	const isPaused = $derived(activeMachine?.resting?.tier === 'paused');
 	const isStopped = $derived(activeMachine?.state === 'stopped');
+	const words = $derived(machineWakeWords(activeMachine));
 	const isUnavailable = $derived(isFrozen || isPaused || isStopped);
 	const terminals = $derived(workspaceStore.terminals);
 	const termTheme = $derived<ITheme>(
@@ -559,7 +561,7 @@
 					<p class="ws-term-state-sub">
 						{isStopped
 							? 'Start the machine to open a terminal'
-							: 'Opening a terminal wakes it (~2s)'}
+							: `Opening a terminal ${words.verb.toLowerCase()}s it (~2s)`}
 					</p>
 					<button
 						type="button"
@@ -570,10 +572,10 @@
 						{waking
 							? isStopped
 								? 'Starting…'
-								: 'Waking…'
+								: `${words.doing}…`
 							: isStopped
 								? 'Start & open terminal'
-								: 'Wake & open terminal'}
+								: `${words.verb} & open terminal`}
 					</button>
 				</div>
 			</div>

@@ -20,7 +20,6 @@
 	import { withoutBillingURL } from '$lib/refusal';
 	import { parseGitHubRepo, suggestMachineSlug } from '$lib/githubRepo';
 	import { wordName } from '$lib/machineName';
-	import { agentsFor } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import { billingStore } from '$lib/billing.svelte';
 	import type { CloudTrialStatus, OwnedHost, Placement, Project } from '$lib/api/types';
@@ -45,7 +44,6 @@
 		named,
 		room,
 		machines = [],
-		runtime,
 		hostedAllowed = true,
 		cloudTrial,
 		returnPath = '/projects',
@@ -67,9 +65,7 @@
 		room?: PlanRoom;
 		/** The account's machines, so a full host of its own names the ones
 		 * running there, with a Stop each (I-1654). */
-		machines?: Pick<Project, 'id' | 'name' | 'state' | 'host_id' | 'agent_default'>[];
-		/** What a new machine runs (GET /me): agy is offered on erofs only (I-1762). */
-		runtime?: string;
+		machines?: Pick<Project, 'id' | 'name' | 'state' | 'host_id'>[];
 		/** Whether the plan runs machines on repose's servers (the api's hosted_allowed). */
 		hostedAllowed?: boolean;
 		/** GET /me's billing.cloud_trial: what a plan refusal can offer beside Billing. */
@@ -79,7 +75,7 @@
 		/** A host with no repose account behind it (a standalone
 		 * repose-workspace, Desktop's demo) makes the machine itself. With this
 		 * set the form asks the api nothing and leaves out what only an account
-		 * has: plan room, Runs on, Agent, Keep it, the GitHub list and the
+		 * has: plan room, Runs on, Keep it, the GitHub list and the
 		 * clone choice. `onsaved` is not called. */
 		standalone?: (body: { name: string; class: string; repo?: string }) => Promise<void>;
 		/** Where a dashboard page opens; a host outside the dashboard opens it in the browser. */
@@ -128,19 +124,12 @@
 	let runsOn = $state<string>('own');
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
-	let agentRefused = $state(false);
 	let billingRefusal = $state(false);
 	let startingTrial = $state(false);
 	let offer = $derived(trialOffer(cloudTrial));
 	let feedbackRefusal = $state(false);
 	let offerHosted = $state(false);
 	let waiting = $state<Project | undefined>(undefined);
-	let knownAgent = $derived(machines.find((m) => m.agent_default)?.agent_default);
-	let agentChosen = $state<string | undefined>(undefined);
-	let agents = $derived(agentsFor(runtime));
-	let agent = $derived(
-		agentChosen ?? (agents.some((a) => a.id === knownAgent) ? knownAgent : undefined) ?? 'claude'
-	);
 	let nameField = $state<HTMLInputElement | undefined>();
 
 	// Reset and select the offered name each time the sheet opens.
@@ -159,7 +148,6 @@
 			cloneBlocked = false;
 			life = 0;
 			error = undefined;
-			agentRefused = false;
 			billingRefusal = false;
 			feedbackRefusal = false;
 			offerHosted = false;
@@ -271,10 +259,6 @@
 		if (nameIsOurs) name = (v.trim() ? suggestMachineSlug(v, taken) : '') || offered;
 	}
 
-	async function onsubmit() {
-		await create();
-	}
-
 	async function useHosted() {
 		if (saving) return;
 		runsOn = 'hosted';
@@ -321,7 +305,6 @@
 			return;
 		}
 		error = undefined;
-		agentRefused = false;
 		billingRefusal = false;
 		feedbackRefusal = false;
 		offerHosted = false;
@@ -351,13 +334,7 @@
 				...(willClone ? { clone: true } : undefined),
 				...(life === 0 ? undefined : { expires_in_s: life }),
 				...(zone ? { tz: zone } : undefined),
-				...(hosts.length === 0 ? undefined : placementBody(runsOn)),
-				...(agent
-					? {
-							agent_default: agent,
-							...(!willClone ? { start_agent: true } : undefined)
-						}
-					: undefined)
+				...(hosts.length === 0 ? undefined : placementBody(runsOn))
 			});
 			if (p.waiting_for_host?.hosted_allowed && runsOn === 'own') {
 				waiting = p;
@@ -374,7 +351,6 @@
 				// A plan refusal, or any sentence that names the billing page by
 				// its address: the address comes out and links follow.
 				billingRefusal = err.code === 'payment_required' || namesBillingURL(err.message);
-				agentRefused = err.detail?.reason === 'agent_not_on_base';
 				const text =
 					err.code === 'capacity' && err.detail?.reason === 'no_runtime_host'
 						? capacityRefusalText(err)
@@ -407,23 +383,16 @@
 	}
 </script>
 
-<Dialog
-	{open}
-	{title}
-	size="lg"
-	{onsubmit}
-	onclose={oncancel}
-	autofocus={false}
-	testid="new-machine-form"
->
+<Dialog {open} {title} size="lg" onclose={oncancel} autofocus={false} testid="new-machine-form">
 	{#snippet footer()}
 		<button type="button" class="hk-btn-ghost" onclick={oncancel}>Cancel</button>
 		<button
-			type="submit"
+			type="button"
 			class={tooBig ? 'hk-btn-secondary' : 'hk-btn'}
 			aria-disabled={saving || startingTrial || hostFull || noHost || hostWaiting
 				? 'true'
-				: undefined}>{saving ? 'Creating…' : 'Create'}</button
+				: undefined}
+			onclick={() => void create()}>{saving ? 'Creating…' : 'Create'}</button
 		>
 	{/snippet}
 
@@ -436,7 +405,7 @@
 				autocomplete="off"
 				spellcheck="false"
 				data-autofocus
-				aria-invalid={error && !agentRefused ? 'true' : undefined}
+				aria-invalid={error ? 'true' : undefined}
 				aria-describedby={error ? 'nm-error' : undefined}
 				bind:this={nameField}
 				bind:value={name}
@@ -445,14 +414,24 @@
 		</div>
 
 		{#if !onOwnHost}
-			<fieldset class="nmfield nmsize-group">
+			{@const roomShown = !!room && fits(room, cls)}
+			<div
+				class="nmfield nmsize"
+				role="radiogroup"
+				aria-labelledby="nm-size-label"
+				aria-describedby={roomShown ? 'nm-size-room' : undefined}
+			>
 				<div class="nmlabel-row">
-					<legend class="hk-field-label">Size</legend>
-					{#if room && fits(room, cls)}
-						<span class="nmhint">{free} GB of {room.limitGB} GB free</span>
+					<span id="nm-size-label" class="hk-field-label">Size</span>
+					{#if room && roomShown}
+						<span id="nm-size-room" class="nmhint"
+							><span class="nmhint-free">{free} GB</span> of {room.limitGB} GB free</span
+						>
 					{/if}
 				</div>
-				<div class="nmsizes" role="radiogroup" aria-label="Size">
+				<!-- One row, smallest first. Each card's three lines sit on the row's
+				     three tracks, so memory reads across and cores read across. -->
+				<div class="nmsizes">
 					{#each CLASSES as c (c)}
 						{@const selected = cls === c}
 						{@const disallowed = exceedsPlan(c)}
@@ -473,15 +452,20 @@
 									if (!disallowed) chosen = c;
 								}}
 							/>
-							<span class="nmsize-name">{c}</span>
-							<span class="nmsize-spec"
-								>{coresText(c)} · {classMemoryGB(c)} GB{#if disallowed}
-									· Plus+{/if}</span
-							>
+							<span class="nmsize-head">
+								<span class="nmsize-name">{c}</span>
+								{#if disallowed}
+									<span class="hk-badge hk-badge--outline">Plus+</span>
+								{:else}
+									<span class="nmsize-mark" aria-hidden="true"></span>
+								{/if}
+							</span>
+							<span class="nmsize-mem">{classMemoryGB(c)} GB</span>
+							<span class="nmsize-cpu">{coresText(c)}</span>
 						</label>
 					{/each}
 				</div>
-			</fieldset>
+			</div>
 		{/if}
 
 		{#if hosts.length > 1 || (hosts.length === 1 && hostedAllowed)}
@@ -516,16 +500,6 @@
 		{/if}
 
 		{#if !standalone}
-			<div class="nmfield">
-				<label for="nm-agent" class="hk-field-label">Agent</label>
-				<select id="nm-agent" class="hk-select" bind:value={() => agent, (v) => (agentChosen = v)}>
-					{#each agents as a (a.id)}
-						<option value={a.id}>{a.name}</option>
-					{/each}
-					<option value="">No agent</option>
-				</select>
-			</div>
-
 			<div class="nmfield">
 				<label for="nm-life" class="hk-field-label">Keep it</label>
 				<select id="nm-life" class="hk-select" bind:value={life}>
@@ -569,8 +543,7 @@
 				{/if}
 				<p id="nm-repo-help" class="nmhelp">
 					{#if willClone}
-						Clones <code class="hk-mono">{parsedGitHub?.fullName}</code> on first start. Start your agent
-						once the machine is up.
+						Clones <code class="hk-mono">{parsedGitHub?.fullName}</code> on first start.
 					{:else}
 						You link a local clone to this machine when you run <code class="hk-mono"
 							>repose run</code
@@ -725,21 +698,34 @@
 		color: var(--hk-text-3);
 		font-variant-numeric: tabular-nums;
 	}
+	/* The figure the cards are read against. */
+	.nmhint-free {
+		font-weight: 500;
+		color: var(--hk-text-2);
+	}
 	.nmname {
 		font-family: var(--hk-font-mono);
 	}
+	/* Size: four cards in one row, smallest first. A card's three lines take
+	   the row's three tracks (subgrid), so the four memories share a line and
+	   the four core counts share the next. */
+	.nmsize {
+		container-type: inline-size;
+	}
 	.nmsizes {
 		display: grid;
-		grid-template-columns: repeat(2, minmax(0, 1fr));
+		grid-template-columns: repeat(4, minmax(0, 1fr));
 		gap: 0.5rem;
 	}
 	.nmsize-card {
 		position: relative;
-		display: flex;
-		flex-direction: column;
-		gap: 0.125rem;
+		display: grid;
+		grid-row: span 3;
+		grid-template-rows: subgrid;
+		row-gap: 0;
+		min-width: 0;
 		padding: 0.625rem 0.75rem;
-		border: 1px solid var(--hk-border);
+		border: 1px solid var(--hk-control-edge);
 		border-radius: var(--hk-radius);
 		background: var(--hk-field);
 		cursor: pointer;
@@ -747,38 +733,126 @@
 			border-color var(--hk-dur-fast) var(--hk-ease),
 			background-color var(--hk-dur-fast) var(--hk-ease);
 	}
+	/* The radio is the control; the card draws it. */
 	.nmsize-card input {
 		position: absolute;
 		opacity: 0;
 		pointer-events: none;
 	}
 	.nmsize-card:hover:not(.nmsize-card--disabled) {
-		border-color: var(--hk-border-strong);
+		background: var(--hk-field-on);
 	}
 	.nmsize-card--on {
-		border-color: var(--hk-text);
+		border-color: var(--hk-selected-border);
 		background: var(--hk-field-on);
 	}
 	.nmsize-card:has(input:focus-visible) {
 		outline: 2px solid var(--hk-accent);
 		outline-offset: 2px;
 	}
-	.nmsize-card--over:not(.nmsize-card--on) {
-		opacity: 0.65;
-	}
-	.nmsize-card--disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
+	.nmsize-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.25rem 0.375rem;
+		min-height: 1.25rem;
+		margin-bottom: 0.375rem;
 	}
 	.nmsize-name {
 		font-size: 0.875rem;
 		font-weight: 500;
+		line-height: 1.25rem;
 		color: var(--hk-text);
 	}
-	.nmsize-spec {
+	/* The kit's radio, drawn by the card: a 16px ring, an ink dot when picked. */
+	.nmsize-mark {
+		position: relative;
+		flex: none;
+		width: 1rem;
+		height: 1rem;
+		border: 1px solid var(--hk-check-edge);
+		border-radius: 50%;
+		background: var(--hk-field);
+		transition: border-color var(--hk-dur-fast) var(--hk-ease);
+	}
+	.nmsize-mark::after {
+		content: '';
+		position: absolute;
+		inset: 3px;
+		border-radius: 50%;
+		background: var(--hk-text);
+		opacity: 0;
+		transition: opacity var(--hk-dur-fast) var(--hk-ease);
+	}
+	.nmsize-card:hover .nmsize-mark {
+		border-color: var(--hk-text-2);
+	}
+	.nmsize-card--on .nmsize-mark,
+	.nmsize-card--on:hover .nmsize-mark {
+		border-color: var(--hk-text);
+	}
+	.nmsize-card--on .nmsize-mark::after {
+		opacity: 1;
+	}
+	.nmsize-mem,
+	.nmsize-cpu {
 		font-size: 0.75rem;
-		color: var(--hk-text-3);
+		line-height: 1.125rem;
 		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
+	}
+	.nmsize-mem {
+		color: var(--hk-text-2);
+	}
+	.nmsize-cpu {
+		color: var(--hk-text-3);
+	}
+	/* More than the plan has free now: still a choice, in the quiet ink. */
+	.nmsize-card--over:not(.nmsize-card--on) :is(.nmsize-name, .nmsize-mem) {
+		color: var(--hk-text-3);
+	}
+	/* More than the plan holds: no fill, no radio, and the plan that has it.
+	   Not --hk-field-off: in the light that is the picked card's own fill, and
+	   a card that cannot be picked would sit beside the picked one looking
+	   the same. */
+	.nmsize-card--disabled {
+		border-color: var(--hk-border);
+		background: transparent;
+		cursor: not-allowed;
+	}
+	.nmsize-card--disabled :is(.nmsize-name, .nmsize-mem) {
+		color: var(--hk-text-3);
+	}
+	/* A phone keeps the row: tighter cards, so a name and its radio share a
+	   line. Under 333px (a 360px phone) the row is two rows of two. */
+	@container (max-width: 24rem) {
+		.nmsizes {
+			gap: 0.375rem;
+		}
+		.nmsize-card {
+			padding: 0.625rem 0.5rem;
+		}
+		.nmsize-head {
+			column-gap: 0.25rem;
+		}
+	}
+	@container (max-width: 20.75rem) {
+		.nmsizes {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: 0.5rem;
+		}
+		.nmsize-card {
+			padding: 0.625rem 0.75rem;
+		}
+	}
+	@media (forced-colors: active) {
+		.nmsize-card--on {
+			border-color: Highlight;
+		}
+		.nmsize-card--on .nmsize-mark::after {
+			background: Highlight;
+		}
 	}
 	.nmrc {
 		margin-top: 0.25rem;

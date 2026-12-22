@@ -15,7 +15,7 @@
 		revokeConnectorGrantDescription,
 		shutdownMachineDescription
 	} from '$lib/workspace/confirmCopy';
-	import { machineStateLabel } from '$lib/workspace/machineState';
+	import { machineStateLabel, machineWakeWords } from '$lib/workspace/machineState';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import {
 		hostedDashboardUrl,
@@ -183,6 +183,7 @@
 	const isFrozen = $derived(machine?.state === 'running' && machine?.resting?.tier === 'frozen');
 	const isPaused = $derived(machine?.state === 'running' && machine?.resting?.tier === 'paused');
 	const isResting = $derived(Boolean(machine?.resting));
+	const wakeCopy = $derived(machineWakeWords(machine));
 	const isAwake = $derived(machine?.state === 'running' && !machine?.resting);
 	// A secret-only agent (Gemini CLI, opencode, pi) links to the project's secrets.
 	const agentSecretsHref = $derived.by(() => {
@@ -607,8 +608,8 @@
 
 	function formatWakeMs(ms?: number): string {
 		if (!ms || ms <= 0) return '';
-		if (ms >= 1000) return `Woke in ${(ms / 1000).toFixed(1)}s`;
-		return `Woke in ${ms}ms`;
+		if (ms >= 1000) return `Ready in ${(ms / 1000).toFixed(1)}s`;
+		return `Ready in ${ms}ms`;
 	}
 
 	function meterTone(pct: number): 'ok' | 'err' {
@@ -817,6 +818,20 @@
 			actionError = err instanceof Error ? err.message : 'Could not delete schedule';
 		} finally {
 			busyDeleteTriggerId = null;
+		}
+	}
+
+	let busyWaitAtLimit = $state(false);
+	async function toggleWaitAtLimit(): Promise<void> {
+		if (!slug || busyWaitAtLimit) return;
+		busyWaitAtLimit = true;
+		actionError = null;
+		try {
+			await workspaceStore.setWaitAtLimit(!workspaceStore.waitAtLimit);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Could not update the preference';
+		} finally {
+			busyWaitAtLimit = false;
 		}
 	}
 
@@ -1116,7 +1131,7 @@
 								disabled={powerBusy}
 								onclick={() => void runAction('wake')}
 							>
-								{busyLifecycle === 'wake' ? 'Waking…' : 'Wake'}
+								{busyLifecycle === 'wake' ? `${wakeCopy.doing}…` : wakeCopy.verb}
 							</button>
 						{:else if isStopped}
 							<button
@@ -1464,6 +1479,28 @@
 							</button>
 						</div>
 
+						{#if workspaceStore.waitAtLimitKnown}
+							<div class="mi-kv-row mi-kv-switch-row">
+								<span class="mi-switch-copy">
+									<span class="mi-kv-k mi-kv-k--ink">Continue after a usage limit</span>
+									<span class="mi-kv-hint">When the limit lifts within 12 hours</span>
+								</span>
+								<button
+									type="button"
+									role="switch"
+									class="mi-switch-btn ws-interactive"
+									aria-checked={!workspaceStore.waitAtLimit}
+									aria-label="Continue after a usage limit"
+									disabled={busyWaitAtLimit}
+									onclick={() => void toggleWaitAtLimit()}
+								>
+									<span class="mi-switch" class:is-on={!workspaceStore.waitAtLimit} aria-hidden="true">
+										<span class="mi-switch-thumb"></span>
+									</span>
+								</button>
+							</div>
+						{/if}
+
 						<div class="mi-kv-row">
 							<span class="mi-kv-k">Host</span>
 							<span class="mi-kv-v">
@@ -1690,6 +1727,7 @@
 			<McpSetupSection
 				machineSlug={slug}
 				isAwake={isAwake || isLocalHost}
+				wakeVerb={machineWakeWords(machine).verb}
 				refreshKey={mcpRefreshKey}
 			/>
 
@@ -2129,7 +2167,7 @@
 												<span>No deliveries yet</span>
 											{/if}
 											{#if wh.allow_start}
-												<span class="mi-muted-tag">Wakes machine</span>
+												<span class="mi-muted-tag">Starts machine</span>
 											{/if}
 										</div>
 									</div>

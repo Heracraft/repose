@@ -715,8 +715,8 @@ func parseAsideOutput(protocol, raw string) (answer string, model string, errMsg
 				continue
 			}
 			var ev struct {
-				Type  string `json:"type"`
-				Error string `json:"error"`
+				Type  string          `json:"type"`
+				Error json.RawMessage `json:"error"` // a sentence, or an object
 				Part  *struct {
 					Type string `json:"type"`
 					Text string `json:"text"`
@@ -725,8 +725,8 @@ func parseAsideOutput(protocol, raw string) (answer string, model string, errMsg
 			if json.Unmarshal([]byte(line), &ev) != nil {
 				continue
 			}
-			if ev.Error != "" {
-				errMsg = ev.Error
+			if msg := opencodeErrorText(ev.Error); msg != "" {
+				errMsg = msg
 			}
 			if ev.Part != nil && ev.Part.Type == "text" && ev.Part.Text != "" {
 				parts = append(parts, ev.Part.Text)
@@ -781,4 +781,25 @@ func buildSimulatedAsideAnswer(thread *ThreadDetail, machine, branch, question s
 	}
 	fmt.Fprintf(&b, "Read-only side answer for **%s**: *%s*", machine, truncateUTF8(question, 160))
 	return b.String()
+}
+
+func opencodeErrorText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var obj struct {
+		Name    string `json:"name"`
+		Message string `json:"message"`
+		Data    struct {
+			Message string `json:"message"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	return firstNonEmpty(obj.Data.Message, obj.Message, obj.Name)
 }

@@ -51,6 +51,7 @@ func TestAWSResourceSamplesPassEveryScopeValidator(t *testing.T) {
 		"rds":            {"prod-db-1"},
 		"route53":        {"Z0123456789ABCDEF"},
 		"s3":             {"my-bucket", "my-bucket/uploads/", "my-bucket/a+b=1@v2/file.txt"},
+		"s3config":       {"my-bucket", "my.bucket-2"},
 		"scheduler":      {"default", "team.jobs_1"},
 		"secretsmanager": {"prod/api-key", "prod/app+v1=ok@team.secret"},
 		"sns":            {"alerts", "alerts.fifo"},

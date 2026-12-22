@@ -432,6 +432,11 @@ func (r *ThreadRunner) maybeGenerateInitialTitle(machine, threadID, expectedTitl
 		r.mu.Unlock()
 		return
 	}
+	if r.accountLimitedLocked(machine, threadAgent(td), td.Model) {
+		r.titleNeedsRefine[k] = true // the first turn that works names the thread
+		r.mu.Unlock()
+		return
+	}
 	r.titleGenInFlight[k] = true
 	agent := td.Agent
 	model := td.Model

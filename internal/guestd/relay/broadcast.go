@@ -169,6 +169,10 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 			if seenKey[ak] || a.ID == from.ID {
 				continue
 			}
+			// Do not spam private delegated subagents belonging to other threads (I-2645).
+			if a.IsSubagent && (from.ThreadID == "" || a.ParentThreadID != from.ThreadID) {
+				continue
+			}
 			if a.Reach == sample.ReachNone {
 				skipped = append(skipped, RecipientResult{
 					To: a.ID, ToName: name(a), State: "skipped", Reason: CodeNoReach,
@@ -178,6 +182,20 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 					Status: "skipped", Reason: CodeNoReach,
 				})
 				continue
+			}
+			// Skip dormant idle Workspace threads older than BroadcastIdleWindow so
+			// @all never wakes unrelated historical chats (I-2632).
+			if a.Terminal == TerminalWorkspace && a.State != sample.StateWorking && a.State != sample.StateNeedsInput {
+				if ts, ok := parsePeerTime(a.UpdatedAt); ok && now.Sub(ts) > BroadcastIdleWindow {
+					skipped = append(skipped, RecipientResult{
+						To: a.ID, ToName: name(a), State: "skipped", Reason: "idle_stale",
+					})
+					feedRecips = append(feedRecips, RelayFeedRecipient{
+						ID: a.ID, Name: name(a), Agent: a.Agent, ThreadID: a.ThreadID,
+						Status: "skipped", Reason: "idle_stale",
+					})
+					continue
+				}
 			}
 			if len(recipients) >= MaxBroadcastRecipients {
 				skipped = append(skipped, RecipientResult{

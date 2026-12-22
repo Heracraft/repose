@@ -117,9 +117,9 @@
 			<p class="label num"><span class="n">2.3 </span>Memory</p>
 			<h4 class="item-title">Stopped sandboxes give memory back</h4>
 			<p class="copy">
-				An idle one rests with its memory held, and your next command wakes it in
+				An idle one rests with its memory held, and your next command resumes it in
 				{seconds(REST.pauseWake)}. After 30 minutes, while the Mac's screen is unlocked, its memory
-				goes to disk and back to macOS; the next command then wakes it in {seconds(REST.wake)}.
+				goes to disk and back to macOS; the next command then thaws it in {seconds(REST.wake)}.
 			</p>
 		</div>
 		<div class="mf-fig">{@render chart(REST.chart)}</div>

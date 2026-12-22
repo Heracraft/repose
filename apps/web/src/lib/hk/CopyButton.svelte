@@ -17,8 +17,9 @@
 		/** Accessible name: required for the icon-only form. */
 		ariaLabel?: string;
 		tone?: 'dark' | 'page';
-		/** sm 24px, md 28px, lg 40px (a hero pair). sm and md reach 44px on touch. */
-		size?: 'sm' | 'md' | 'lg';
+		/** sm 24px, md 28px, lg 40px (a hero pair). sm and md reach 44px on touch.
+		    btn is the kit's secondary button, for a labelled copy beside another button. */
+		size?: 'sm' | 'md' | 'lg' | 'btn';
 		oncopied?: () => void;
 		class?: string;
 	}
@@ -95,8 +96,8 @@
 
 <button
 	type="button"
-	class="hk-copy hk-copy--{tone} hk-copy--{size} {klass}"
-	class:hk-copy--labelled={label}
+	class="{size === 'btn' ? 'hk-btn-secondary' : `hk-copy hk-copy--${tone} hk-copy--${size}`} {klass}"
+	class:hk-copy--labelled={label && size !== 'btn'}
 	class:is-copied={copied}
 	onclick={copy}
 	aria-label={ariaLabel ?? (label ? undefined : 'Copy')}

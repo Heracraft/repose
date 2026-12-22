@@ -375,7 +375,7 @@
 					aria-disabled={ctx.opBusy ? 'true' : undefined}
 					onclick={() => void ctx.wake()}
 				>
-					{ctx.opBusy === 'wake' || ctx.opBusy === 'swap' ? 'Thawing…' : 'Wake'}
+					{ctx.opBusy === 'wake' || ctx.opBusy === 'swap' ? 'Thawing…' : 'Thaw'}
 				</button>
 			{/if}
 			<button

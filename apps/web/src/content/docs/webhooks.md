@@ -45,7 +45,7 @@ Destroying a project removes its routes, and restoring it doesn't bring them bac
 
 ## While the machine is stopped
 
-A paused or [frozen](/docs/lifecycle#paused-and-frozen-machines) machine wakes for a delivery while your plan has memory free. A forward waits up to 25 seconds for the machine to wake, and repose steps the guest's clock before forwarding so signed timestamps pass. If your plan has no room for a frozen machine, it stays frozen and answers 503.
+A paused or [frozen](/docs/lifecycle#paused-and-frozen-machines) machine comes back for a delivery while your plan has memory free. A forward waits up to 25 seconds for the machine, and repose steps the guest's clock before forwarding so signed timestamps pass. If your plan has no room for a frozen machine, it stays frozen and answers 503.
 
 A stopped one answers 503, and most providers retry until you start it again. GitHub doesn't retry, and Slack, Shopify and Polar can turn off a webhook that keeps failing.
 

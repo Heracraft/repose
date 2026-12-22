@@ -177,6 +177,11 @@ func main() {
 		logger.Error("invalid --agent-login-tmux-socket", "event", "flag_invalid", "err", err)
 		os.Exit(1)
 	}
+	// Only the machine's own daemon has a socket that systemd starts it from.
+	wakeSocket := ""
+	if modeVal == "hosted" && isolated == "" && fdListener != nil && fdListener.Addr().Network() == "unix" {
+		wakeSocket = fdListener.Addr().String()
+	}
 	srv := workspace.NewServer(workspace.Config{
 		Addr:              *addr,
 		PreviewAddr:       *previewAddr,
@@ -197,6 +202,7 @@ func main() {
 		RepoRootPinned:       strings.TrimSpace(*repoPath) != "",
 		AgentLoginTmuxSocket: loginTmuxSocket,
 		NoGuestdRelay:        isolated != "",
+		WakeSocket:           wakeSocket,
 	})
 
 	// No login attempt survives a restart: end the panes a previous daemon

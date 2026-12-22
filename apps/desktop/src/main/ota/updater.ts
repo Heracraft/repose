@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -18,6 +17,7 @@ import {
 	type PlatformArchKey,
 	type UpdateChannel
 } from './manifest';
+import { fs } from './originalFs';
 import { RELEASE_PUBKEY_PEM } from './releaseKey';
 import { extractTarGzSafely } from './tarSafe';
 
@@ -71,9 +71,12 @@ export interface OtaUpdateStatus {
 	selfUpdatable: boolean;
 	upgradeHint?: string;
 	progressPct?: number;
+	/** `errorCode` and `errorStep` in one string. Never the exception's own text: that can hold a path. */
 	error?: string;
-	/** Stable reason for `error`, for the words a person reads. `error` stays for diagnostics. */
+	/** Stable reason for the failure, for the words a person reads. */
 	errorCode?: UpdateErrorCode;
+	/** Where the update stopped. */
+	errorStep?: UpdateStep;
 	checkedAt?: number;
 	/** `publishedAt` of the manifest that named `latestVersion`. */
 	publishedAt?: string;
@@ -90,7 +93,18 @@ export interface OtaUpdateStatus {
 	daemonVersion?: string;
 }
 
-export type UpdateErrorCode = 'network' | 'verification' | 'failed';
+/**
+ * `install`: the download arrived and this machine could not put it in place.
+ * `failed`: anything the other three do not name.
+ */
+export type UpdateErrorCode = 'network' | 'verification' | 'install' | 'failed';
+
+/**
+ * Where an update stopped. `check` reads the manifest, `verify` hashes the
+ * download, `extract` unpacks it, `swap` moves the build and the `current`
+ * link, and `handoff` gives the zip to Squirrel.Mac.
+ */
+export type UpdateStep = 'check' | 'download' | 'verify' | 'extract' | 'swap' | 'handoff';
 
 export interface InstalledVersion {
 	version: string;
@@ -146,6 +160,7 @@ export const MAX_INSTALLED_VERSIONS = 5;
 const VERSION_DIR_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 const NETWORK_ERRNO_RE =
 	/^(?:ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|EPIPE)$/;
+const ERRNO_NAME_RE = /^E[A-Z0-9_]{2,24}$/;
 
 class OtaTransferError extends Error {
 	constructor(
@@ -157,11 +172,30 @@ class OtaTransferError extends Error {
 	}
 }
 
-function updateErrorCode(err: unknown): UpdateErrorCode {
+/** Carries the step an update stopped at up to `runCheck`, with what was thrown there. */
+class OtaStepError extends Error {
+	constructor(
+		readonly step: UpdateStep,
+		readonly reason: unknown
+	) {
+		super('Update step failed');
+		this.name = 'OtaStepError';
+	}
+}
+
+/** An error's code name (`ENOSPC`, `EACCES`, `ERR_BUFFER_TOO_LARGE`), and nothing else it holds. */
+function errnoName(err: unknown): string | undefined {
+	const errno = (err as NodeJS.ErrnoException | null)?.code;
+	return typeof errno === 'string' && ERRNO_NAME_RE.test(errno) ? errno : undefined;
+}
+
+function updateErrorCode(err: unknown, step: UpdateStep): UpdateErrorCode {
 	if (err instanceof OtaManifestError) return 'verification';
 	if (err instanceof OtaTransferError) return err.code;
-	const errno = (err as NodeJS.ErrnoException | null)?.code;
-	if (typeof errno === 'string' && NETWORK_ERRNO_RE.test(errno)) return 'network';
+	// Once the download is on disk nothing asks the network: what fails is this machine's install.
+	if (step !== 'check' && step !== 'download') return 'install';
+	const errno = errnoName(err);
+	if (errno && NETWORK_ERRNO_RE.test(errno)) return 'network';
 	return 'failed';
 }
 
@@ -748,6 +782,7 @@ export class DesktopUpdater {
 			progressPct: undefined,
 			error: undefined,
 			errorCode: undefined,
+			errorStep: undefined,
 			...this.localFacts()
 		});
 	}
@@ -1012,6 +1047,7 @@ export class DesktopUpdater {
 			phase: 'checking',
 			error: undefined,
 			errorCode: undefined,
+			errorStep: undefined,
 			...this.localFacts()
 		});
 		this.opts.diagLog?.log('ota_check_start', { channel, background });
@@ -1123,20 +1159,27 @@ export class DesktopUpdater {
 				...found,
 				checkedAt: Date.now()
 			});
-		} catch (err) {
+		} catch (thrown) {
+			const step: UpdateStep = thrown instanceof OtaStepError ? thrown.step : 'check';
+			const err: unknown = thrown instanceof OtaStepError ? thrown.reason : thrown;
 			if (err instanceof OtaManifestError && err.code === 'halted') {
 				this.opts.diagLog?.log('ota_halted', { channel });
 				return this.emitStatus({
 					phase: this.stagedVersion ? 'ready' : 'up-to-date',
 					checkedAt: Date.now(),
 					error: undefined,
-					errorCode: undefined
+					errorCode: undefined,
+					errorStep: undefined
 				});
 			}
-			const msg = err instanceof Error ? err.message : 'Update check failed';
+			// Codes and the step, never the exception's text: an `fs` error names a
+			// path under the home directory, and people paste this log into chats.
+			const errorCode = updateErrorCode(err, step);
 			this.opts.diagLog?.log('ota_check_error', {
 				channel,
-				code: err instanceof OtaManifestError ? err.code : 'network_or_io'
+				code: err instanceof OtaManifestError ? err.code : errorCode,
+				step,
+				errno: errnoName(err)
 			});
 			// A build already downloaded is still ready, whatever this check ran into.
 			if (this.stagedVersion) {
@@ -1145,13 +1188,15 @@ export class DesktopUpdater {
 					latestVersion: this.stagedVersion,
 					progressPct: 100,
 					error: undefined,
-					errorCode: undefined
+					errorCode: undefined,
+					errorStep: undefined
 				});
 			}
 			return this.emitStatus({
 				phase: 'error',
-				error: msg,
-				errorCode: updateErrorCode(err),
+				error: `${errorCode} at ${step}`,
+				errorCode,
+				errorStep: step,
 				progressPct: undefined,
 				checkedAt: Date.now(),
 				...this.localFacts()
@@ -1183,14 +1228,17 @@ export class DesktopUpdater {
 			progressPct: 0
 		});
 
-		fs.mkdirSync(this.stagingDir, { recursive: true });
 		const partPath = path.join(this.stagingDir, `${manifest.version}.tar.gz.part`);
 		const archivePath = path.join(this.stagingDir, `${manifest.version}.tar.gz`);
+		let step: UpdateStep = 'download';
+		let tmpExtractDir: string | null = null;
 
 		try {
+			fs.mkdirSync(this.stagingDir, { recursive: true });
 			await downloadFileWithCap(asset.url, partPath, Math.min(asset.size, MAX_OTA_ASSET_BYTES), (pct) => {
 				if (pct !== this.status.progressPct) this.emitStatus({ progressPct: pct });
 			});
+			step = 'verify';
 			const shaOk = await verifyFileSha256(partPath, asset.sha256);
 			if (!shaOk) {
 				fs.rmSync(partPath, { force: true });
@@ -1208,9 +1256,10 @@ export class DesktopUpdater {
 				return this.getStatus();
 			}
 
+			step = 'extract';
 			const versionsDir = path.join(installRoot, 'versions');
 			fs.mkdirSync(versionsDir, { recursive: true });
-			const tmpExtractDir = path.join(versionsDir, `.staging-${manifest.version}-${process.pid}`);
+			tmpExtractDir = path.join(versionsDir, `.staging-${manifest.version}-${process.pid}`);
 			const finalVersionDir = path.join(versionsDir, manifest.version);
 			fs.rmSync(tmpExtractDir, { recursive: true, force: true });
 
@@ -1228,8 +1277,10 @@ export class DesktopUpdater {
 				fs.writeFileSync(path.join(extractedResourcesDir, 'install-meta.json'), metaPayload, 'utf8');
 			}
 
+			step = 'swap';
 			fs.rmSync(finalVersionDir, { recursive: true, force: true });
 			fs.renameSync(tmpExtractDir, finalVersionDir);
+			tmpExtractDir = null;
 
 			// Atomically update `previous` -> old `current` target, then `current` -> `versions/<version>`.
 			const currentLink = path.join(installRoot, 'current');
@@ -1279,9 +1330,16 @@ export class DesktopUpdater {
 				...this.localFacts()
 			});
 		} catch (err) {
-			fs.rmSync(partPath, { force: true });
-			fs.rmSync(archivePath, { force: true });
-			throw err;
+			// Nothing a failed update wrote stays: the download, and the half-unpacked build.
+			for (const leftover of [partPath, archivePath, tmpExtractDir]) {
+				if (!leftover) continue;
+				try {
+					fs.rmSync(leftover, { recursive: true, force: true });
+				} catch {
+					// The next update's prune removes what would not delete now.
+				}
+			}
+			throw new OtaStepError(step, err);
 		}
 	}
 
@@ -1423,14 +1481,16 @@ export class DesktopUpdater {
 			progressPct: 0
 		});
 
-		fs.mkdirSync(this.stagingDir, { recursive: true });
 		const partPath = path.join(this.stagingDir, `${manifest.version}.zip.part`);
 		const zipPath = path.join(this.stagingDir, `${manifest.version}.zip`);
+		let step: UpdateStep = 'download';
 
 		try {
+			fs.mkdirSync(this.stagingDir, { recursive: true });
 			await downloadFileWithCap(asset.url, partPath, Math.min(asset.size, MAX_OTA_ASSET_BYTES), (pct) => {
 				if (pct !== this.status.progressPct) this.emitStatus({ progressPct: pct });
 			});
+			step = 'verify';
 			const shaOk = await verifyFileSha256(partPath, asset.sha256);
 			if (!shaOk) {
 				fs.rmSync(partPath, { force: true });
@@ -1446,7 +1506,11 @@ export class DesktopUpdater {
 				return this.getStatus();
 			}
 
-			// Spin up a 1-shot loopback feed on 127.0.0.1 for Squirrel.Mac.
+			// Spin up a 1-shot loopback feed on 127.0.0.1 for Squirrel.Mac. From here
+			// Squirrel unzips and swaps the bundle natively: no `fs` call of ours
+			// names a path inside `Repose.app`, so the `.asar` it holds never meets
+			// Electron's patched `fs`.
+			step = 'handoff';
 			this.closeMacFeedServer();
 			const server = http.createServer((req, res) => {
 				if (req.url === '/feed.json') {
@@ -1513,9 +1577,14 @@ export class DesktopUpdater {
 			});
 		} catch (err) {
 			this.closeMacFeedServer();
-			fs.rmSync(partPath, { force: true });
-			fs.rmSync(zipPath, { force: true });
-			throw err;
+			for (const leftover of [partPath, zipPath]) {
+				try {
+					fs.rmSync(leftover, { force: true });
+				} catch {
+					// Ignore.
+				}
+			}
+			throw new OtaStepError(step, err);
 		}
 	}
 

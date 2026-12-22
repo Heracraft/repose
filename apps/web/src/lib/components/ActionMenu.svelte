@@ -45,9 +45,34 @@
 		open = !open;
 	}
 
+	function menuButtons(): HTMLButtonElement[] {
+		return Array.from(menuEl?.querySelectorAll<HTMLButtonElement>('.am-item:not(:disabled)') ?? []);
+	}
+
+	// Focus moves into the menu when it opens, so the keyboard reaches its items.
+	$effect(() => {
+		if (open && menuEl) menuButtons()[0]?.focus();
+	});
+
+	function onMenuKeydown(e: KeyboardEvent) {
+		const buttons = menuButtons();
+		if (buttons.length === 0) return;
+		const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+		let next = -1;
+		if (e.key === 'ArrowDown') next = (at + 1) % buttons.length;
+		else if (e.key === 'ArrowUp') next = (at - 1 + buttons.length) % buttons.length;
+		else if (e.key === 'Home') next = 0;
+		else if (e.key === 'End') next = buttons.length - 1;
+		else if (e.key === 'Tab') open = false;
+		if (next < 0) return;
+		e.preventDefault();
+		buttons[next].focus();
+	}
+
 	function choose(item: ActionMenuItem) {
 		if (item.disabled) return;
 		open = false;
+		triggerEl?.focus();
 		item.onclick();
 	}
 </script>
@@ -98,6 +123,8 @@
 			bind:this={menuEl}
 			class="am-menu"
 			role="menu"
+			tabindex="-1"
+			onkeydown={onMenuKeydown}
 			style:top={`${pos.top}px`}
 			style:right={`${pos.right}px`}
 		>

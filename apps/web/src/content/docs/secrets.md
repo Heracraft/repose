@@ -109,5 +109,5 @@ Your global git settings and gitignore are copied, without credential helpers, s
 
 Never stored ([full list](/privacy)): your code, prompts, terminal contents, or files on the machine.
 
-While a machine is frozen or its server restarts, its memory, secrets included, stays encrypted on that server. The server wraps each memory image key offline with our KMS public key bound to that host, and our control plane unwraps the key over mTLS when the machine wakes without storing the key or the memory image.
+While a machine is frozen or its server restarts, its memory, secrets included, stays encrypted on that server. The server wraps each memory image key offline with our KMS public key bound to that host, and our control plane unwraps the key over mTLS when the machine thaws or restarts without storing the key or the memory image.
 

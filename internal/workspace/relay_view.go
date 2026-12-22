@@ -96,18 +96,22 @@ type RelayMessage struct {
 	ThreadID     string                 `json:"thread_id,omitempty"`
 }
 
-// ObservedSubagent summarizes an active or recent subagent step observed in a thread.
+// ObservedSubagent summarizes an active or recent subagent step observed in a
+// thread, or a platform-managed delegated subagent thread (DECISIONS I-2645).
 type ObservedSubagent struct {
-	ID          string `json:"id"`
-	StepID      string `json:"step_id,omitempty"`
-	Role        string `json:"role"`
-	Description string `json:"description"`
-	Status      string `json:"status"` // running | ok | error
-	ThreadID    string `json:"thread_id"`
-	ThreadTitle string `json:"thread_title,omitempty"`
-	TurnID      string `json:"turn_id"`
-	DurationMs  int64  `json:"duration_ms,omitempty"`
-	StepCount   int    `json:"step_count,omitempty"`
+	ID             string    `json:"id"`
+	StepID         string    `json:"step_id,omitempty"`
+	ChildThreadID  string    `json:"child_thread_id,omitempty"`
+	ParentThreadID string    `json:"parent_thread_id,omitempty"`
+	Agent          AgentKind `json:"agent,omitempty"`
+	Role           string    `json:"role"`
+	Description    string    `json:"description"`
+	Status         string    `json:"status"` // running | ok | error
+	ThreadID       string    `json:"thread_id"`
+	ThreadTitle    string    `json:"thread_title,omitempty"`
+	TurnID         string    `json:"turn_id"`
+	DurationMs     int64     `json:"duration_ms,omitempty"`
+	StepCount      int       `json:"step_count,omitempty"`
 }
 
 // AgentRelayResponse is returned by GET /api/v1/machines/{m}/agents/relay.
@@ -1323,8 +1327,34 @@ func (s *Server) collectThreadRelayData(ctx context.Context, machine string, sum
 		subagents []ObservedSubagent
 	)
 
+	parentTitles := make(map[string]string, len(summaries))
+	for _, sum := range summaries {
+		parentTitles[sum.ID] = sum.Title
+	}
 	for i := 0; i < limit; i++ {
-		td, err := s.runner.GetThread(ctx, machine, summaries[i].ID)
+		sum := summaries[i]
+		if sum.IsSubagent && sum.ParentThreadID != "" {
+			st := "ok"
+			switch sum.Status {
+			case "working", "needs_you":
+				st = "running"
+			case "error":
+				st = "error"
+			}
+			subagents = append(subagents, ObservedSubagent{
+				ID:             sum.ID,
+				ChildThreadID:  sum.ID,
+				ParentThreadID: sum.ParentThreadID,
+				Agent:          sum.Agent,
+				Role:           fallbackStr(strings.TrimSpace(sum.SubagentRole), "subagent"),
+				Description:    fallbackStr(strings.TrimSpace(sum.Title), "Delegated subagent"),
+				Status:         st,
+				ThreadID:       sum.ParentThreadID,
+				ThreadTitle:    parentTitles[sum.ParentThreadID],
+				StepCount:      sum.TurnCount,
+			})
+		}
+		td, err := s.runner.GetThread(ctx, machine, sum.ID)
 		if err != nil {
 			continue
 		}

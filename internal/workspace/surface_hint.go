@@ -21,7 +21,8 @@ const (
 	// sessions stay unaffected (DECISIONS I-2350).
 	workspaceSurfaceHint = "You are responding inside Repose Workspace (a browser and mobile UI), not a plain terminal.\n" +
 		"- Diagrams: Workspace renders fenced `mermaid` and `pele` blocks (flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, classDiagram, pie, xychart-beta, timeline, gantt, gitGraph, mindmap, journey) as interactive pan/zoom SVG with lightbox, both inline in chat and in `.md`/`.mmd` files. Prefer Mermaid over ASCII art for visual explanations unless the user asks for another format.\n" +
-		"- Rich Markdown & files: Workspace renders GFM tables, GitHub alerts (`[!NOTE]`..`[!CAUTION]`), `carousel` slide blocks, `<details>`, local guest images, and clickable `file:///abs/path#L10-L20` links that open in its split File Viewer (Markdown preview, CSV tables, JSON trees, SVG, and sandboxed HTML)."
+		"- Rich Markdown & files: Workspace renders GFM tables, GitHub alerts (`[!NOTE]`..`[!CAUTION]`), `carousel` slide blocks, `<details>`, local guest images, and clickable `file:///abs/path#L10-L20` links that open in its split File Viewer (Markdown preview, CSV tables, JSON trees, SVG, and sandboxed HTML).\n" +
+		"- Subagents & delegation: Use your native subagent tool for quick same-provider subtasks. For parallel, isolated-worktree, or cross-agent (`claude`, `codex`, `agy`, `opencode`, `pi`) subagents, call `delegate_task` on `repose-agents` (tucks under this thread, survives turn steer/interrupt, bubbles approvals here, and wakes you once on completion; use `effort: \"low\"` for read/review tasks and end your turn instead of polling `agent_wait`). Avoid shelling out to `claude -p` or `codex exec` in bash when `delegate_task` fits."
 )
 
 // withWorkspaceEnv ensures child agent processes spawned by repose-workspace

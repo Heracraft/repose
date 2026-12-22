@@ -14,6 +14,7 @@
 		type PortSnapshot
 	} from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type { ListeningPort } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 
@@ -35,6 +36,7 @@
 	const machine = $derived(workspaceStore.activeMachineSlug);
 	const activeMachine = $derived(workspaceStore.activeMachine);
 	const isResting = $derived(Boolean(activeMachine?.resting));
+	const words = $derived(machineWakeWords(activeMachine));
 	const isStopped = $derived(activeMachine?.state === 'stopped');
 	const isRemoteUnavailable = $derived(
 		Boolean(
@@ -820,7 +822,7 @@
 				{activeMachine?.name || machine} is {isStopped ? 'stopped' : activeMachine?.resting?.tier === 'paused' ? 'paused' : 'frozen'}
 			</p>
 			<p class="ws-preview-empty-sub">
-				{isStopped ? 'Start to preview running apps.' : 'Wake to preview running apps.'}
+				{isStopped ? 'Start to preview running apps.' : `${words.verb} to preview running apps.`}
 			</p>
 			<div class="ws-preview-empty-actions">
 				<button
@@ -829,7 +831,7 @@
 					disabled={waking}
 					onclick={() => void wakeAndRetry()}
 				>
-					{waking ? (isStopped ? 'Starting…' : 'Waking…') : isStopped ? 'Start' : 'Wake'}
+					{waking ? (isStopped ? 'Starting…' : `${words.doing}…`) : isStopped ? 'Start' : words.verb}
 				</button>
 			</div>
 		</div>

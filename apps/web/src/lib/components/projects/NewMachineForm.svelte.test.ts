@@ -53,9 +53,11 @@ async function render(props: Record<string, unknown>): Promise<HTMLElement> {
 }
 
 async function submit(): Promise<void> {
-	const form = target.querySelector('form');
-	if (!form) throw new Error('the dialog has no form');
-	form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+	const btn = Array.from(target.querySelectorAll<HTMLButtonElement>('button')).find(
+		(b) => b.textContent?.trim() === 'Create'
+	);
+	if (!btn) throw new Error('the dialog has no Create button');
+	btn.click();
 	await settle();
 }
 
@@ -90,7 +92,7 @@ describe('NewMachineForm', () => {
 		const onsaved = vi.fn();
 		const el = await render({ named: 'made', onsaved });
 
-		expect(el.querySelector('select#nm-agent')).not.toBeNull();
+		expect(el.querySelector('#nm-agent')).toBeNull();
 		expect(el.querySelector('select#nm-life')).not.toBeNull();
 		expect(el.querySelectorAll('input[name="nm-size"]')).toHaveLength(4);
 		expect(client.listHosts).toHaveBeenCalled();
@@ -99,8 +101,106 @@ describe('NewMachineForm', () => {
 		await submit();
 		expect(client.createProject).toHaveBeenCalledTimes(1);
 		const body = client.createProject.mock.calls[0][0];
-		expect(body).toMatchObject({ name: 'made', agent_default: 'claude', start_agent: true });
+		expect(body).toMatchObject({ name: 'made' });
+		expect(body).not.toHaveProperty('agent_default');
+		expect(body).not.toHaveProperty('start_agent');
 		expect(onsaved).toHaveBeenCalledWith(made);
+	});
+
+	it('does not create a machine when pressing Enter in Name or Repository fields', async () => {
+		client.listGitHubRepos.mockResolvedValue({
+			connected: true,
+			automatic: true,
+			mode: 'app',
+			accounts: [],
+			repositories: [
+				{
+					name: 'acme/payments-api',
+					owner: 'acme',
+					repo: 'payments-api',
+					private: true,
+					push: true
+				},
+				{
+					name: 'acme/billing-web',
+					owner: 'acme',
+					repo: 'billing-web',
+					private: false,
+					push: true
+				}
+			],
+			total: 2,
+			page: 1,
+			per_page: 50,
+			has_more: false
+		});
+
+		const el = await render({ named: 'made' });
+		expect(el.querySelector('form')).toBeNull();
+
+		const nameInput = el.querySelector<HTMLInputElement>('#nm-name');
+		if (!nameInput) throw new Error('no name field');
+		nameInput.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+		);
+		await settle();
+		expect(client.createProject).not.toHaveBeenCalled();
+
+		const repoInput = el.querySelector<HTMLInputElement>('#nm-repo');
+		if (!repoInput) throw new Error('no repository field');
+		const callsBefore = client.listGitHubRepos.mock.calls.length;
+		repoInput.value = 'payments';
+		repoInput.dispatchEvent(new Event('input', { bubbles: true }));
+		repoInput.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+		);
+		await settle();
+
+		// Pressing Enter triggers an immediate search and never creates the machine.
+		expect(client.createProject).not.toHaveBeenCalled();
+		expect(client.listGitHubRepos.mock.calls.length).toBeGreaterThan(callsBefore);
+		expect(client.listGitHubRepos.mock.calls.at(-1)?.[0]).toMatchObject({ q: 'payments' });
+
+		// ArrowDown + Enter selects the highlighted repo without submitting the dialog.
+		repoInput.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+		);
+		await settle();
+		repoInput.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+		);
+		await settle();
+		expect(client.createProject).not.toHaveBeenCalled();
+		expect(el.querySelector('[data-testid="dash-selected-repo"]')?.textContent).toContain(
+			'acme/payments-api'
+		);
+	});
+
+	it('keeps a size the plan cannot hold as a disabled radio and the rest as choices', async () => {
+		// 8 GB plan, 2 GB held: xl is past the plan, large is past what is free now.
+		const el = await render({
+			named: 'made',
+			room: {
+				limitGB: 8,
+				usedGB: 2,
+				holders: [{ id: 'p0', name: 'held', slug: 'held', class: 'tiny' }]
+			}
+		});
+
+		const group = el.querySelector('[role="radiogroup"]');
+		const label = group?.getAttribute('aria-labelledby');
+		expect(label && el.querySelector(`#${label}`)).toBeTruthy();
+		const radio = (v: string) =>
+			group?.querySelector<HTMLInputElement>(`input[name="nm-size"][value="${v}"]`);
+		expect(radio('xl')?.disabled).toBe(true);
+		for (const v of ['tiny', 'small', 'large']) expect(radio(v)?.disabled).toBe(false);
+		expect(radio('small')?.checked).toBe(true);
+
+		// A size past what is free is still a choice; the form then says what it needs.
+		radio('large')?.click();
+		await settle();
+		expect(radio('large')?.checked).toBe(true);
+		expect(el.querySelector('[data-testid="nm-room"]')).not.toBeNull();
 	});
 
 	it('standalone asks the api nothing, drops the account fields and hands the host the request', async () => {

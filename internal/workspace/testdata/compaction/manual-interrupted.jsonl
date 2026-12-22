@@ -1,0 +1,5 @@
+{"type":"system","subtype":"status","session_id":"00000000-0000-4000-8000-000000000427","status":"compacting"}
+{"type":"system","subtype":"status","session_id":"00000000-0000-4000-8000-000000000427","status":null,"compact_result":"failed","compact_error":"API Error: Request was aborted."}
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000427"}
+{"type":"assistant","session_id":"00000000-0000-4000-8000-000000000427","message":{"id":"00000000-0000-4000-8000-000000000435","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Compaction canceled."}],"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}
+{"type":"result","subtype":"success","session_id":"00000000-0000-4000-8000-000000000427","local_command":"compact","is_error":false,"result":"","num_turns":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0},"modelUsage":{"claude-haiku-5-5":{"contextWindow":1000000}}}

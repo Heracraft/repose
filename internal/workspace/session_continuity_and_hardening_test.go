@@ -845,8 +845,8 @@ func TestProviderSessionValidLockedResetBoundariesAndLegacyTurns(t *testing.T) {
 }
 
 // Regression test for Finding 1: slow cancelled/superseded turns must not resurrect
-// deleted sessions or overwrite newer providerSessions after RerunTurn, /clear, or non-native /compact.
-func TestCancelledTurnCannotResurrectSessionAfterRerunClearOrCompact(t *testing.T) {
+// deleted sessions or overwrite newer providerSessions after RerunTurn or /clear.
+func TestCancelledTurnCannotResurrectSessionAfterRerunOrClear(t *testing.T) {
 	t.Run("rerun_turn_slow_cancelled_turn", func(t *testing.T) {
 		tmpBin := t.TempDir()
 		stateDir := t.TempDir()
@@ -988,66 +988,6 @@ else:
 		runner.mu.Unlock()
 		if got.SessionID != "sid-post-clear" {
 			t.Fatalf("expected sid-post-clear, got %+v", got)
-		}
-	})
-
-	t.Run("cancel_then_non_native_compact", func(t *testing.T) {
-		tmpBin := t.TempDir()
-		stateDir := t.TempDir()
-		script := fmt.Sprintf(`#!/usr/bin/env python3
-import json, os, signal, sys, time
-
-state = %q
-got_sig = [False]
-def on_sig(signum, frame):
-    got_sig[0] = True
-signal.signal(signal.SIGINT, on_sig)
-signal.signal(signal.SIGTERM, on_sig)
-open(os.path.join(state, "call1_started"), "w").write("1")
-while not got_sig[0]:
-    time.sleep(0.02)
-time.sleep(0.2)
-print(json.dumps({"type": "system", "subtype": "init", "session_id": "sid-pre-compact"}), flush=True)
-print(json.dumps({"type": "result", "session_id": "sid-pre-compact", "is_error": False}), flush=True)
-open(os.path.join(state, "call1_done"), "w").write("1")
-sys.exit(0)
-`, stateDir)
-		writeFakeExecutable(t, tmpBin, "claude", script)
-		t.Setenv("PATH", tmpBin+":"+os.Getenv("PATH"))
-
-		runner := newTestRunnerForHardening(t, false)
-		defer runner.Close()
-		local := runner.fleet.LocalSlug()
-
-		td, err := runner.CreateThread(context.Background(), local, CreateThreadRequest{
-			Agent:  AgentClaude,
-			Prompt: "before compact",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		waitForFile(t, filepath.Join(stateDir, "call1_started"), 3*time.Second)
-
-		if _, err := runner.CancelTurn(context.Background(), local, td.ID); err != nil {
-			t.Fatal(err)
-		}
-		// No provider session exists yet -> CompactThread takes the non-native compaction branch.
-		if _, err := runner.CompactThread(context.Background(), local, td.ID, "focus on tests"); err != nil {
-			t.Fatal(err)
-		}
-		waitForFile(t, filepath.Join(stateDir, "call1_done"), 3*time.Second)
-		time.Sleep(100 * time.Millisecond)
-
-		k := threadKey(local, td.ID)
-		runner.mu.Lock()
-		got := runner.providerSessions[k][AgentClaude]
-		pending := runner.pendingPriorContext[k]
-		runner.mu.Unlock()
-		if got.SessionID != "" {
-			t.Fatalf("cancelled turn resurrected pre-compact session %q after non-native CompactThread", got.SessionID)
-		}
-		if pending == "" {
-			t.Fatal("non-native CompactThread pendingPriorContext was lost")
 		}
 	})
 }
@@ -1285,6 +1225,7 @@ else:
 
 	// Turn 0: Claude establishes sid-claude-1 (TurnCount=1).
 	td, err := runner.CreateThread(context.Background(), local, CreateThreadRequest{
+		Title:  "Cross-provider test",
 		Agent:  AgentClaude,
 		Prompt: "claude turn 0",
 	})
@@ -1559,12 +1500,12 @@ else:
 	}
 	waitForFile(t, filepath.Join(stateDir, "call1_started"), 3*time.Second)
 
-	// Rapid back-to-back steers while Turn 1 is still in its 300ms teardown.
-	if _, err := runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "turn 2", Mode: "steer"}); err != nil {
+	// Rapid back-to-back interrupts while Turn 1 is still in its 300ms teardown.
+	if _, err := runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "turn 2", Mode: "interrupt"}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	if _, err := runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "turn 3", Mode: "steer"}); err != nil {
+	if _, err := runner.SendMessage(context.Background(), local, td.ID, SendMessageRequest{Text: "turn 3", Mode: "interrupt"}); err != nil {
 		t.Fatal(err)
 	}
 

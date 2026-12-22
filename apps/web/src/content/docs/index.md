@@ -56,7 +56,7 @@ repose attach your-project
 
 `git fetch repose` on your laptop brings the agent's commits over ([getting work back](/docs/sync#getting-work-back)). If you keep working on the laptop, `repose sync` sends your new work to the machine and leaves the agent's commits on their branch.
 
-When you're done, leave the machine. After about 15 minutes with nothing running it [pauses](/docs/lifecycle#paused-and-frozen-machines), and after an hour paused it freezes. It wakes when you come back. Or stop it:
+When you're done, leave the machine. After about 15 minutes with nothing running it [pauses](/docs/lifecycle#paused-and-frozen-machines), and after an hour paused it freezes. It resumes or thaws when you come back. Or stop it:
 
 ```
 repose stop

@@ -659,7 +659,7 @@ async function main() {
 				}
 
 				await watchdog.assertClean('machine_inspector', electronApp);
-				return `ports=[${httpPort}:Preview, ${tcpPort}:TCP], bridgeFlip=${flipMs}ms, tunnelHits=${tunnelHits}, bridgeHits=${bridgeHits}`;
+				return `ports=[${fakeCloud.fixturePorts.http}:Preview, ${fakeCloud.fixturePorts.tcp}:TCP], bridgeFlip=${flipMs}ms, tunnelHits=${tunnelHits}, bridgeHits=${bridgeHits}`;
 			})
 		);
 
@@ -705,18 +705,18 @@ async function main() {
 
 				// Click dogfood-b or wake it via UI button / machine menu
 				const wakeBtn = page
-					.locator('button:has-text("Wake")')
+					.locator('button:has-text("Resume"), button:has-text("Thaw")')
 					.first();
 				if (await wakeBtn.isVisible().catch(() => false)) {
 					await wakeBtn.click();
 				} else {
-					// Open dogfood-b machine actions menu -> Wake, or trigger wake via bridge if collapsed
+					// Open dogfood-b machine actions menu -> Resume or Thaw, or trigger wake via bridge if collapsed
 					const dogfoodBNode = page.getByText('dogfood-b').first();
 					if (await dogfoodBNode.isVisible().catch(() => false)) {
 						await dogfoodBNode.hover();
 						await page.waitForTimeout(150);
 					}
-					const wakeBtnHover = page.locator('button:has-text("Wake")').first();
+					const wakeBtnHover = page.locator('button:has-text("Resume"), button:has-text("Thaw")').first();
 					if (await wakeBtnHover.isVisible().catch(() => false)) {
 						await wakeBtnHover.click();
 					} else {
@@ -811,9 +811,10 @@ async function main() {
 				await form.waitFor({ state: 'visible', timeout: 8_000 });
 
 				// Every field of /projects?new, each filled from the account through the relay.
-				for (const sel of ['#nm-name', 'select#nm-agent', 'select#nm-life', '#nm-repo']) {
+				for (const sel of ['#nm-name', 'select#nm-life', '#nm-repo']) {
 					assert.equal(await form.locator(sel).count(), 1, `Expected one ${sel} in the dialog`);
 				}
+				assert.equal(await form.locator('#nm-agent').count(), 0, 'Agent dropdown must be removed');
 				assert.equal(await form.locator('input[name="nm-size"]').count(), 4, 'Expected four sizes');
 				await form
 					.getByTestId('dash-github-repo-list')
@@ -826,13 +827,22 @@ async function main() {
 					'The compact Workspace-only dialog must not come back'
 				);
 
+				// Pressing Enter inside the repository search field must search, never create.
+				await form.locator('#nm-repo').fill('repose');
+				await form.locator('#nm-repo').press('Enter');
+				assert.equal(
+					fakeCloud.getStats().projectCreates.length,
+					0,
+					'Pressing Enter in the repository search box must not submit the dialog'
+				);
+				await form.locator('#nm-repo').fill('');
+
 				const shot = path.join(outDir, 'e2e-08-new-machine-dialog.png');
 				await page.screenshot({ path: shot });
 				screenshots.push(shot);
 
 				await form.locator('#nm-name').fill('e2e-made');
 				await form.locator('input[name="nm-size"][value="small"]').check({ force: true });
-				await form.locator('select#nm-agent').selectOption('codex');
 				await form.getByRole('button', { name: 'Create' }).click();
 				await form.waitFor({ state: 'hidden', timeout: 10_000 });
 
@@ -840,7 +850,8 @@ async function main() {
 				assert.equal(creates.length, 1, 'Expected one POST /v1/projects through the relay');
 				assert.equal(creates[0].name, 'e2e-made');
 				assert.equal(creates[0].class, 'small');
-				assert.equal(creates[0].agent_default, 'codex');
+				assert.ok(!('agent_default' in creates[0]), 'The form sends no agent_default');
+				assert.ok(!('start_agent' in creates[0]), 'The form sends no start_agent');
 				assert.ok(!('remote_control' in creates[0]), 'The form sends no remote_control');
 
 				// The daemon's own fleet has the machine, and Workspace selected it.
@@ -866,7 +877,7 @@ async function main() {
 				);
 
 				await watchdog.assertClean('new_machine_dialog', electronApp);
-				return `fields=name,size,agent,keep,repository; created=${creates[0].name} (${creates[0].class}, ${creates[0].agent_default})`;
+				return `fields=name,size,keep,repository; created=${creates[0].name} (${creates[0].class})`;
 			})
 		);
 

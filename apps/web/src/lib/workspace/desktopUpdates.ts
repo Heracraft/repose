@@ -111,6 +111,8 @@ function errorLine(status: HostDesktopUpdateStatus): string {
 			return "Couldn't get the update from GitHub.";
 		case 'verification':
 			return "This update failed its security check and wasn't installed.";
+		case 'install':
+			return "Couldn't install the update after downloading it.";
 		default:
 			return "The update didn't finish.";
 	}

@@ -15,11 +15,12 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sample"
 )
 
-// SpawnRequest is the JSON input for POST /relay/spawn (agent_spawn, I-2604).
+// SpawnRequest is the JSON input for POST /relay/delegate (delegate_task, I-2604, I-2645).
 type SpawnRequest struct {
 	Agent       string `json:"agent,omitempty"`
 	Prompt      string `json:"prompt,omitempty"`
 	Title       string `json:"title,omitempty"`
+	Role        string `json:"role,omitempty"`
 	Model       string `json:"model,omitempty"`
 	Effort      string `json:"effort,omitempty"`
 	Dir         string `json:"dir,omitempty"`
@@ -27,45 +28,54 @@ type SpawnRequest struct {
 	Branch      string `json:"branch,omitempty"`
 	BaseBranch  string `json:"base_branch,omitempty"`
 	AccessMode  string `json:"access_mode,omitempty"`
-	Notify      bool   `json:"notify,omitempty"`
+	TopLevel    bool   `json:"top_level,omitempty"`
+	Notify      *bool  `json:"notify,omitempty"`
 	RequestID   string `json:"request_id,omitempty"`
 }
 
-// SpawnResult is the JSON answer from POST /relay/spawn (agent_spawn, I-2604).
+// SpawnResult is the JSON answer from POST /relay/delegate (delegate_task, I-2604, I-2645).
 type SpawnResult struct {
-	ThreadID   string `json:"thread_id"`
-	PeerID     string `json:"peer_id"`
-	Name       string `json:"name"`
-	Title      string `json:"title"`
-	Agent      string `json:"agent"`
-	Model      string `json:"model,omitempty"`
-	AccessMode string `json:"access_mode"`
-	Dir        string `json:"dir,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	Status     string `json:"status"` // idle | working
-	Subscribed bool   `json:"subscribed"`
-	Replayed   bool   `json:"replayed,omitempty"`
+	ThreadID       string `json:"thread_id"`
+	ParentThreadID string `json:"parent_thread_id,omitempty"`
+	Subagent       bool   `json:"subagent,omitempty"`
+	Role           string `json:"role,omitempty"`
+	PeerID         string `json:"peer_id"`
+	Name           string `json:"name"`
+	Title          string `json:"title"`
+	Agent          string `json:"agent"`
+	Model          string `json:"model,omitempty"`
+	AccessMode     string `json:"access_mode"`
+	Dir            string `json:"dir,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Status         string `json:"status"` // idle | working
+	Subscribed     bool   `json:"subscribed"`
+	Replayed       bool   `json:"replayed,omitempty"`
+	Hint           string `json:"hint,omitempty"`
 }
 
-// WorkspaceSpawnRequest is POST /internal/relay/spawn from guestd to repose-workspace.
+// WorkspaceSpawnRequest is POST /internal/relay/delegate from guestd to repose-workspace.
 type WorkspaceSpawnRequest struct {
-	FromID           string `json:"from_id"`
-	FromName         string `json:"from_name"`
-	FromAgent        string `json:"from_agent,omitempty"`
-	FromThreadID     string `json:"from_thread_id,omitempty"`
-	FromDir          string `json:"from_dir,omitempty"`
-	CallerAccessMode string `json:"caller_access_mode,omitempty"`
-	Agent            string `json:"agent,omitempty"`
-	Title            string `json:"title,omitempty"`
-	PromptHint       string `json:"prompt_hint,omitempty"`
-	Model            string `json:"model,omitempty"`
-	Effort           string `json:"effort,omitempty"`
-	Dir              string `json:"dir,omitempty"`
-	NewWorktree      bool   `json:"new_worktree,omitempty"`
-	Branch           string `json:"branch,omitempty"`
-	BaseBranch       string `json:"base_branch,omitempty"`
-	AccessMode       string `json:"access_mode,omitempty"`
-	MaxActiveThreads int    `json:"max_active_threads,omitempty"`
+	FromID                string `json:"from_id"`
+	FromName              string `json:"from_name"`
+	FromAgent             string `json:"from_agent,omitempty"`
+	FromThreadID          string `json:"from_thread_id,omitempty"`
+	FromDir               string `json:"from_dir,omitempty"`
+	CallerAccessMode      string `json:"caller_access_mode,omitempty"`
+	Agent                 string `json:"agent,omitempty"`
+	Title                 string `json:"title,omitempty"`
+	Role                  string `json:"role,omitempty"`
+	PromptHint            string `json:"prompt_hint,omitempty"`
+	Model                 string `json:"model,omitempty"`
+	Effort                string `json:"effort,omitempty"`
+	Dir                   string `json:"dir,omitempty"`
+	NewWorktree           bool   `json:"new_worktree,omitempty"`
+	Branch                string `json:"branch,omitempty"`
+	BaseBranch            string `json:"base_branch,omitempty"`
+	AccessMode            string `json:"access_mode,omitempty"`
+	MaxActiveThreads      int    `json:"max_active_threads,omitempty"`
+	MaxWorkingThreads     int    `json:"max_working_threads,omitempty"`
+	MaxSpawnedOpenThreads int    `json:"max_spawned_open_threads,omitempty"`
+	TopLevel              bool   `json:"top_level,omitempty"`
 }
 
 // WorkspaceSpawnResponse is the JSON answer from POST /internal/relay/spawn.
@@ -160,12 +170,13 @@ func (r *Relay) SpawnAs(ctx context.Context, caller Caller, req SpawnRequest) (S
 	if err != nil {
 		outcome = AsRefusal(err).Code
 	}
-	r.log.Info("relay spawn",
-		"event", "relay_spawn",
+	r.log.Info("relay delegate",
+		"event", "relay_delegate",
 		"agent", strings.ToLower(strings.TrimSpace(req.Agent)),
 		"outcome", outcome,
+		"subagent", !req.TopLevel,
 		"new_worktree", req.NewWorktree,
-		"notify", req.Notify && strings.TrimSpace(req.Prompt) != "",
+		"notify", res.Subscribed,
 		"bytes", len(req.Prompt),
 		"replayed", res.Replayed,
 		"duration_ms", r.now().Sub(start).Milliseconds(),
@@ -180,6 +191,10 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 
 	req.Agent = strings.ToLower(strings.TrimSpace(req.Agent))
 	req.Title = strings.TrimSpace(req.Title)
+	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
+	if len(req.Role) > 32 {
+		req.Role = truncateUTF8Bytes(req.Role, 32)
+	}
 	req.Model = strings.TrimSpace(req.Model)
 	req.Effort = strings.ToLower(strings.TrimSpace(req.Effort))
 	req.Dir = strings.TrimSpace(req.Dir)
@@ -189,6 +204,10 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	req.RequestID = strings.TrimSpace(req.RequestID)
 	prompt := strings.TrimSpace(req.Prompt)
 
+	if !req.TopLevel && prompt == "" {
+		return SpawnResult{}, refuseHint(CodeInvalidArg, "pass a prompt to delegate a task, or set top_level=true to open an idle sidebar thread",
+			"prompt is required when delegating a subagent")
+	}
 	if len(prompt) > SpawnPromptCap {
 		return SpawnResult{}, refuseHint(CodeInvalidArg, "write longer briefs to a file in the checkout and reference its path",
 			"a prompt of %d bytes; at most %d", len(prompt), SpawnPromptCap)
@@ -243,8 +262,8 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		}
 		if r.spawnInFlight[idKey] {
 			r.mu.Unlock()
-			return SpawnResult{}, refuseHint(CodeBusy, "wait for the first agent_spawn call to finish before retrying",
-				"a spawn with request_id %s is already in flight", req.RequestID)
+			return SpawnResult{}, refuseHint(CodeBusy, "wait for the first delegate_task call to finish before retrying",
+				"a delegation with request_id %s is already in flight", req.RequestID)
 		}
 	}
 
@@ -271,7 +290,17 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	hop := r.hops[fk] + 1
 	r.spawnSender[fk] = prune(r.spawnSender[fk], now, time.Minute)
 	r.spawnGlobal = prune(r.spawnGlobal, now, time.Hour)
-	activeThreads := len(r.wsPeers)
+	maxWorking, maxSpawnedOpen := r.spawnCaps()
+	workingThreads := 0
+	spawnedOpenThreads := 0
+	for _, p := range r.wsPeers {
+		if p.State == sample.StateWorking {
+			workingThreads++
+		}
+		if strings.TrimSpace(p.SpawnedBy) != "" {
+			spawnedOpenThreads++
+		}
+	}
 	switch {
 	case hop > MaxHops:
 		r.mu.Unlock()
@@ -285,10 +314,14 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		r.mu.Unlock()
 		return SpawnResult{}, refuseHint(CodeRate, "reuse existing threads with agent_send or wait before spawning more",
 			"this machine spawned %d threads in the last hour", SpawnPerHour)
-	case activeThreads >= MaxSpawnActiveThreads:
+	case spawnedOpenThreads >= maxSpawnedOpen:
 		r.mu.Unlock()
-		return SpawnResult{}, refuseHint(CodeSpawnLimit, "message an existing thread with agent_send or archive finished threads",
-			"this machine already has %d active Workspace threads (limit %d for agent_spawn)", activeThreads, MaxSpawnActiveThreads)
+		return SpawnResult{}, refuseHint(CodeSpawnLimit, "reuse an existing thread with agent_send or mark finished threads done",
+			"this machine already has %d open agent-spawned Workspace threads (limit %d for this machine size)", spawnedOpenThreads, maxSpawnedOpen)
+	case prompt != "" && workingThreads >= maxWorking:
+		r.mu.Unlock()
+		return SpawnResult{}, refuseHint(CodeSpawnLimit, "wait for a working thread to finish or resize the machine for more concurrency",
+			"this machine already has %d working Workspace threads (limit %d for this machine size)", workingThreads, maxWorking)
 	}
 
 	r.names[fk] = peerName{label: label(from), id: from.ID, window: name(from), seen: now}
@@ -316,23 +349,26 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	// inherits the caller's live AccessMode even if it changed since the last sync,
 	// while still refusing any explicit escalation above callerAccess.
 	wsReq := WorkspaceSpawnRequest{
-		FromID:           from.ID,
-		FromName:         name(from),
-		FromAgent:        from.Agent,
-		FromThreadID:     from.ThreadID,
-		FromDir:          from.Dir,
-		CallerAccessMode: callerAccess,
-		Agent:            req.Agent,
-		Title:            req.Title,
-		PromptHint:       promptHint,
-		Model:            req.Model,
-		Effort:           req.Effort,
-		Dir:              req.Dir,
-		NewWorktree:      req.NewWorktree,
-		Branch:           req.Branch,
-		BaseBranch:       req.BaseBranch,
-		AccessMode:       req.AccessMode,
-		MaxActiveThreads: MaxSpawnActiveThreads,
+		FromID:                from.ID,
+		FromName:              name(from),
+		FromAgent:             from.Agent,
+		FromThreadID:          from.ThreadID,
+		FromDir:               from.Dir,
+		CallerAccessMode:      callerAccess,
+		Agent:                 req.Agent,
+		Title:                 req.Title,
+		Role:                  req.Role,
+		PromptHint:            promptHint,
+		Model:                 req.Model,
+		Effort:                req.Effort,
+		Dir:                   req.Dir,
+		NewWorktree:           req.NewWorktree,
+		Branch:                req.Branch,
+		BaseBranch:            req.BaseBranch,
+		AccessMode:            req.AccessMode,
+		MaxWorkingThreads:     maxWorking,
+		MaxSpawnedOpenThreads: maxSpawnedOpen,
+		TopLevel:              req.TopLevel,
 	}
 
 	wsResp, err := r.spawnWorkspace(ctx, wsReq)
@@ -349,6 +385,12 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	peer.Agent = normalizeWorkspaceAgent(peer.Agent)
 	peer.Name = sanitizeWorkspacePeerName(peer.Name, peer.Agent, peer.ThreadID)
 	peer.State = normalizeWorkspaceState(peer.State)
+	if strings.TrimSpace(peer.SpawnedBy) == "" {
+		peer.SpawnedBy = from.ID
+	}
+	if strings.TrimSpace(peer.UpdatedAt) == "" {
+		peer.UpdatedAt = now.UTC().Format(time.RFC3339)
+	}
 	if peer.AccessMode == "" {
 		peer.AccessMode = normalizeAccessMode(wsResp.AccessMode)
 	}
@@ -361,7 +403,11 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	childKey := key(childAgent)
 	spawnMsgID := newID()
 	sayID := "spawn-" + newID()
-	subscribed := req.Notify && prompt != ""
+	wantNotify := !req.TopLevel // subagents default to notify=true; top-level threads default to false (I-2645)
+	if req.Notify != nil {
+		wantNotify = *req.Notify
+	}
+	subscribed := wantNotify && prompt != ""
 
 	r.mu.Lock()
 	// Register the spawned thread immediately so agents_list, agent_send, and
@@ -458,17 +504,23 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		outBranch = peer.Branch
 	}
 	out := SpawnResult{
-		ThreadID:   peer.ThreadID,
-		PeerID:     peer.ID,
-		Name:       peer.Name,
-		Title:      peer.Title,
-		Agent:      peer.Agent,
-		Model:      wsResp.Model,
-		AccessMode: peer.AccessMode,
-		Dir:        outDir,
-		Branch:     outBranch,
-		Status:     status,
-		Subscribed: subscribed,
+		ThreadID:       peer.ThreadID,
+		ParentThreadID: peer.ParentThreadID,
+		Subagent:       peer.IsSubagent,
+		Role:           peer.Role,
+		PeerID:         peer.ID,
+		Name:           peer.Name,
+		Title:          peer.Title,
+		Agent:          peer.Agent,
+		Model:          wsResp.Model,
+		AccessMode:     peer.AccessMode,
+		Dir:            outDir,
+		Branch:         outBranch,
+		Status:         status,
+		Subscribed:     subscribed,
+	}
+	if subscribed && peer.IsSubagent {
+		out.Hint = "End turn; wake is automatic."
 	}
 
 	if idKey != "" {
@@ -572,7 +624,7 @@ func (r *Relay) spawnWorkspace(ctx context.Context, req WorkspaceSpawnRequest) (
 
 		reqCtx, cancel := context.WithTimeout(ctx, wsSpawnTimeout)
 		client, cleanup := r.workspaceHTTPClient(wsSpawnTimeout, sock, expectedPID, verifyPeer)
-		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/spawn", bytes.NewReader(raw))
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/delegate", bytes.NewReader(raw))
 		if err != nil {
 			cleanup()
 			cancel()
@@ -580,6 +632,14 @@ func (r *Relay) spawnWorkspace(ctx context.Context, req WorkspaceSpawnRequest) (
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(httpReq)
+		if err == nil && resp.StatusCode == http.StatusNotFound {
+			// Fall back to /internal/relay/spawn for one release during rolling upgrades.
+			_ = resp.Body.Close()
+			if fallbackReq, ferr := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/spawn", bytes.NewReader(raw)); ferr == nil {
+				fallbackReq.Header.Set("Content-Type", "application/json")
+				resp, err = client.Do(fallbackReq)
+			}
+		}
 		if err != nil {
 			cleanup()
 			cancel()
@@ -614,8 +674,8 @@ func (r *Relay) spawnWorkspace(ctx context.Context, req WorkspaceSpawnRequest) (
 		var out WorkspaceSpawnResponse
 		_ = json.Unmarshal(body, &out)
 		if resp.StatusCode == http.StatusNotFound {
-			return out, refuseHint(CodeNoReach, "update repose-workspace on this machine to support agent_spawn",
-				"workspace bridge on this machine does not support spawning threads yet")
+			return out, refuseHint(CodeNoReach, "update repose-workspace on this machine to support delegate_task",
+				"workspace bridge on this machine does not support delegate_task yet")
 		}
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusForbidden {
 			code := out.Code

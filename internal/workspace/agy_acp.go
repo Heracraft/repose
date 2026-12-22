@@ -130,14 +130,15 @@ type acpToolUpdate struct {
 }
 
 type acpTurnSink struct {
-	ctx      context.Context
-	mgr      *agyACPManager
-	runner   *ThreadRunner
-	machine  string
-	threadID string
-	workDir  string
-	homeDir  string
-	access   AccessMode
+	ctx        context.Context
+	mgr        *agyACPManager
+	runner     *ThreadRunner
+	machine    string
+	threadID   string
+	workDir    string
+	homeDir    string
+	access     AccessMode
+	compacting bool // the prompt of this turn is /compact
 
 	mu                  sync.Mutex
 	turnID              string
@@ -154,6 +155,29 @@ type acpTurnSink struct {
 	thinkCounter        int
 	emittedText         bool
 	contextTokens       int64
+	compactTurnID       string // Workspace turn a compaction runs on, "" when none does
+	compactDone         bool   // the agent said a compaction worked
+	compactErr          string // what the agent said when one did not
+	compactLimit        *UsageLimit
+	compactReply        string            // text the agent sent instead of compacting
+	heldError           string            // agy's message that a request failed, until its usage_update proves it a reply
+	compactAnswered     bool              // a model call wrote compactReply
+	stepToolName        map[string]string // toolCallId -> original tool name from initial tool_call (OpenCode omits name on tool_call_update)
+	opencodeChildSteps  map[string]string // childSessionID -> step key in stepsByID
+	opencodeChildParent map[string]string // childSessionID -> parentSessionID (for depth > 1)
+	opencodeChildText   map[string]string // childSessionID -> accumulated child assistant text
+}
+
+type openCodeChildUpdateParams struct {
+	RootSessionID   string          `json:"rootSessionId"`
+	ChildSessionID  string          `json:"childSessionId"`
+	ParentSessionID string          `json:"parentSessionId"`
+	Depth           int             `json:"depth"`
+	Title           string          `json:"title"`
+	Type            string          `json:"type"`   // "status" | "update"
+	Status          string          `json:"status"` // "created" | "running" | "completed" | "interrupted" | "failed"
+	Error           json.RawMessage `json:"error"`
+	Update          json.RawMessage `json:"update"`
 }
 
 func (s *acpTurnSink) currentTurnID() string {
@@ -183,13 +207,15 @@ func (s *acpTurnSink) stepOwnerTurnLocked(stepID string) string {
 	return s.turnID
 }
 
-func (s *acpTurnSink) switchTurn(nextTurnID string) {
+func (s *acpTurnSink) switchTurn(nextTurnID string) string {
 	s.closeActiveThink()
 	s.mu.Lock()
+	prev := s.turnID
 	s.turnID = nextTurnID
 	s.waitingBG = false
 	s.lastParentActivity = time.Now()
 	s.mu.Unlock()
+	return prev
 }
 
 func (s *acpTurnSink) runningCountsLocked() (runningSubagents, runningForeground int) {
@@ -235,6 +261,7 @@ func (s *acpTurnSink) tickBackgroundWait() {
 }
 
 type agyACPProcess struct {
+	agent   AgentKind
 	cmd     *exec.Cmd
 	pid     int
 	stdin   io.WriteCloser
@@ -255,8 +282,20 @@ type agyACPProcess struct {
 	canResume         bool                         // server advertised sessionCapabilities.resume
 	canFork           bool                         // server advertised sessionCapabilities.fork
 	canClose          bool                         // server advertised sessionCapabilities.close
+	canSteer          bool                         // server advertised _meta.steering.supported (e.g. opencode v2.4+, I-2649)
+	canChildUpdates   bool                         // server advertised agentCapabilities._meta["opencode/child-session-updates"] (I-2649)
 	deadCh            chan struct{}
 	closeErr          error
+}
+
+func (p *agyACPProcess) binLabel() string {
+	if p != nil && p.agent != "" {
+		return string(p.agent)
+	}
+	if p != nil && p.cmd != nil && p.cmd.Path != "" {
+		return filepath.Base(p.cmd.Path)
+	}
+	return "acp"
 }
 
 // agyACPManager owns ACP stdio server process(es) per agent on a ThreadRunner
@@ -807,7 +846,7 @@ func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPat
 		m.mu.Unlock()
 
 		m.evictIdleThreadProcs(max(0, m.warmIdleLimit()-1), tKey)
-		proc, err := startACPProcess(ctx, binPath, m.acpArgs(false, false), m.homeDir)
+		proc, err := startACPProcess(ctx, m.agent, binPath, m.acpArgs(false, false), m.homeDir)
 		if err != nil {
 			return nil, err
 		}
@@ -857,13 +896,13 @@ func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPat
 	wantProcessPerSession := m.agent == AgentAgy && !m.noProcessPerSession
 	m.mu.Unlock()
 
-	proc, err := startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot, wantProcessPerSession), m.homeDir)
+	proc, err := startACPProcess(ctx, m.agent, binPath, m.acpArgs(useSupervisedSlot, wantProcessPerSession), m.homeDir)
 	if err != nil && wantProcessPerSession && errors.Is(err, errACPUnsupported) && isUnsupportedProcessPerSessionErr(err) {
 		m.mu.Lock()
 		m.noProcessPerSession = true
 		m.mu.Unlock()
 		wantProcessPerSession = false
-		proc, err = startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot, false), m.homeDir)
+		proc, err = startACPProcess(ctx, m.agent, binPath, m.acpArgs(useSupervisedSlot, false), m.homeDir)
 	}
 	if err != nil {
 		return nil, err
@@ -916,7 +955,7 @@ func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
 	m.mu.Unlock()
 }
 
-func startACPProcess(ctx context.Context, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
+func startACPProcess(ctx context.Context, agent AgentKind, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
 	cmd := exec.Command(binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	env := withWorkspaceEnv(os.Environ())
@@ -952,6 +991,7 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 		pid = cmd.Process.Pid
 	}
 	p := &agyACPProcess{
+		agent:      agent,
 		cmd:        cmd,
 		pid:        pid,
 		stdin:      stdinPipe,
@@ -976,15 +1016,32 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 		AgentCapabilities struct {
 			SessionCapabilities    map[string]any `json:"sessionCapabilities"`
 			SessionCapabilitiesSnk map[string]any `json:"session_capabilities"`
+			Meta                   map[string]any `json:"_meta"`
 		} `json:"agentCapabilities"`
+		Meta struct {
+			Steering *struct {
+				Supported bool `json:"supported"`
+			} `json:"steering"`
+		} `json:"_meta"`
+	}
+	clientCaps := map[string]any{
+		"elicitation": map[string]any{
+			"form": map[string]any{},
+		},
+	}
+	if agent == AgentOpenCode {
+		// Opt into OpenCode v2.4+'s dedicated child-session notification channel
+		// so native subagent text and tools never interleave into parent markdown
+		// and instead render as structured subagent substeps (DECISIONS I-2649).
+		clientCaps["_meta"] = map[string]any{
+			"opencode/child-session-updates": true,
+		}
+		// opencode then reports each compaction with its summary.
+		clientCaps["session"] = map[string]any{"compaction": map[string]any{}}
 	}
 	if err := p.call(initCtx, "initialize", map[string]any{
-		"protocolVersion": 1,
-		"clientCapabilities": map[string]any{
-			"elicitation": map[string]any{
-				"form": map[string]any{},
-			},
-		},
+		"protocolVersion":    1,
+		"clientCapabilities": clientCaps,
 		"clientInfo": map[string]any{
 			"name":    "repose-workspace",
 			"version": "1.0",
@@ -1008,6 +1065,12 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 	}
 	if _, ok := sessCaps["close"]; ok {
 		p.canClose = true
+	}
+	if initResp.Meta.Steering != nil && initResp.Meta.Steering.Supported {
+		p.canSteer = true
+	}
+	if v, ok := initResp.AgentCapabilities.Meta["opencode/child-session-updates"].(bool); ok && v {
+		p.canChildUpdates = true
 	}
 	return p, nil
 }
@@ -1145,7 +1208,7 @@ func (p *agyACPProcess) call(ctx context.Context, method string, params any, out
 		if !ok {
 			stderrTxt := strings.TrimSpace(p.stderr.String())
 			if stderrTxt != "" {
-				return fmt.Errorf("agy acp exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
+				return fmt.Errorf("%s acp exited: %s", p.binLabel(), conciseCLIError(stderrTxt, "", p.closeErr))
 			}
 			return io.EOF
 		}
@@ -1224,7 +1287,7 @@ func (p *agyACPProcess) dispatchMessage(msg acpRPCMessage) {
 		return
 	}
 
-	// 3. Server -> Client notification (no ID, e.g. session/update).
+	// 3. Server -> Client notification (no ID, e.g. session/update, opencode/session/child_update).
 	if msg.Method == "session/update" && len(msg.Params) > 0 {
 		var up acpUpdateParams
 		if json.Unmarshal(msg.Params, &up) != nil || up.SessionID == "" {
@@ -1235,6 +1298,19 @@ func (p *agyACPProcess) dispatchMessage(msg acpRPCMessage) {
 		p.mu.Unlock()
 		if sink != nil {
 			sink.handleUpdate(up.Update)
+		}
+		return
+	}
+	if msg.Method == "opencode/session/child_update" && len(msg.Params) > 0 {
+		var cu openCodeChildUpdateParams
+		if json.Unmarshal(msg.Params, &cu) != nil || cu.RootSessionID == "" || cu.ChildSessionID == "" {
+			return
+		}
+		p.mu.Lock()
+		sink := p.sinks[cu.RootSessionID]
+		p.mu.Unlock()
+		if sink != nil {
+			sink.handleOpenCodeChildUpdate(cu)
 		}
 	}
 }
@@ -1449,11 +1525,22 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 const acpNotSignedInMessage = "Antigravity CLI is not signed in. Run `agy` in a terminal to sign in."
 
 func formatACPError(stderr string, err error) string {
+	return formatACPErrorForAgent(AgentAgy, stderr, err)
+}
+
+func formatACPErrorForAgent(agent AgentKind, stderr string, err error) string {
 	var rpcErr *acpRPCError
 	if errors.As(err, &rpcErr) {
 		low := strings.ToLower(rpcErr.Message)
 		if strings.Contains(low, "authentication required") || strings.Contains(low, "not authenticated") || strings.Contains(low, "sign in") {
-			return acpNotSignedInMessage
+			switch agent {
+			case AgentOpenCode:
+				return "OpenCode provider authentication failed. Check your provider API key or run `opencode auth login` in a terminal."
+			case AgentGemini:
+				return "Gemini CLI is not signed in. Set GEMINI_API_KEY or run `gemini` in a terminal to sign in."
+			default:
+				return acpNotSignedInMessage
+			}
 		}
 	}
 	return conciseCLIError(stderr, "", err)
@@ -1461,12 +1548,36 @@ func formatACPError(stderr string, err error) string {
 
 func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 	var head struct {
-		SessionUpdate string          `json:"sessionUpdate"`
-		Used          int64           `json:"used"`
-		Content       json.RawMessage `json:"content"`
+		SessionUpdate string                     `json:"sessionUpdate"`
+		Used          int64                      `json:"used"`
+		Size          int64                      `json:"size"`
+		Content       json.RawMessage            `json:"content"`
+		Meta          map[string]json.RawMessage `json:"_meta"`
 	}
 	if json.Unmarshal(raw, &head) != nil {
 		return
+	}
+	// Defensive guard: if a child-session update ever arrives over session/update
+	// (e.g. older server without opencode/session/child_update), route it to the
+	// child subagent handler so child tokens never interleave into parent markdown.
+	if rawChild, ok := head.Meta["opencode/child-session"]; ok && len(rawChild) > 0 {
+		var metaChild struct {
+			ID       string `json:"id"`
+			ParentID string `json:"parentID"`
+			Depth    int    `json:"depth"`
+			Title    string `json:"title"`
+		}
+		if json.Unmarshal(rawChild, &metaChild) == nil && metaChild.ID != "" {
+			s.handleOpenCodeChildUpdate(openCodeChildUpdateParams{
+				ChildSessionID:  metaChild.ID,
+				ParentSessionID: metaChild.ParentID,
+				Depth:           metaChild.Depth,
+				Title:           metaChild.Title,
+				Type:            "update",
+				Update:          raw,
+			})
+			return
+		}
 	}
 
 	switch head.SessionUpdate {
@@ -1478,17 +1589,32 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 		if len(head.Content) > 0 && json.Unmarshal(head.Content, &chunk) == nil && chunk.Text != "" {
 			s.closeActiveThink()
 			s.mu.Lock()
+			if s.compacting {
+				// A compaction has no reply. Text here is the agent's error, or
+				// an agent that read /compact as a message.
+				s.compactReply = truncateUTF8(s.compactReply+chunk.Text, 4*maxCompactionErrorBytes)
+				s.compactAnswered = false
+				s.mu.Unlock()
+				return
+			}
 			s.emittedText = true
 			s.lastParentActivity = time.Now()
 			activeTID := s.turnID
 			wasWaiting := s.waitingBG
 			s.waitingBG = false
 			bgCount, _ := s.runningCountsLocked()
+			text := s.heldError + chunk.Text
+			s.heldError = ""
+			if s.hydrator != nil && strings.HasPrefix(strings.TrimSpace(chunk.Text), agyExecutorError) {
+				s.heldError, text = text, ""
+			}
 			s.mu.Unlock()
 			if wasWaiting && s.runner != nil {
 				s.runner.setActiveWaitingBackground(s.machine, s.threadID, activeTID, false, bgCount)
 			}
-			s.runner.emitDelta(s.machine, s.threadID, activeTID, chunk.Text)
+			if text != "" {
+				s.runner.emitDelta(s.machine, s.threadID, activeTID, text)
+			}
 			s.refreshRunningSubagents()
 		}
 
@@ -1545,10 +1671,80 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 		s.applyToolUpdate(tu)
 
 	case "usage_update":
-		if head.Used > 0 {
-			s.mu.Lock()
-			s.contextTokens = head.Used
-			s.mu.Unlock()
+		compacted := s.noteTranscriptCompactions()
+		s.mu.Lock()
+		used := head.Used
+		if compacted || s.compacting || s.compactTurnID != "" {
+			used = 0 // agy counts the request for the summary, not the thread
+		}
+		if used > 0 {
+			s.contextTokens = used
+		}
+		reply := s.heldError
+		s.heldError = ""
+		s.compactAnswered = s.compactReply != ""
+		activeTID := s.turnID
+		s.mu.Unlock()
+		if reply != "" {
+			s.runner.emitDelta(s.machine, s.threadID, activeTID, reply)
+		}
+		s.runner.reportContext(s.machine, s.threadID, activeTID, contextReport{Tokens: used, Window: head.Size})
+
+	case "compaction_update":
+		// opencode, which streams it to a client that asked in initialize.
+		var up struct {
+			Status  string           `json:"status"`
+			Summary *json.RawMessage `json:"summary"` // content blocks, or null
+			Error   string           `json:"error"`
+		}
+		if json.Unmarshal(raw, &up) == nil {
+			summary := ""
+			if up.Summary != nil {
+				summary = extractToolResultText(*up.Summary)
+			}
+			s.noteCompaction(up.Status, summary, up.Error)
+		}
+
+	case "session_info_update":
+		// opencode's older form of the same news, without the summary.
+		var up struct {
+			Meta struct {
+				Compaction *struct {
+					Status string `json:"status"`
+					Error  struct {
+						Type    string `json:"type"`
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"opencode/compaction"`
+				Retry *struct {
+					Attempt int `json:"attempt"`
+					Error   struct {
+						Type   string `json:"type"`
+						Status int    `json:"status"`
+					} `json:"error"`
+				} `json:"opencode/retry"`
+			} `json:"_meta"`
+		}
+		if json.Unmarshal(raw, &up) != nil {
+			return
+		}
+		if s.runner != nil {
+			if r := up.Meta.Retry; r != nil && (r.Error.Type == "provider.rate-limit" || isBusyStatus(r.Error.Status)) {
+				s.runner.showAgentRetry(s.machine, s.threadID, s.currentTurnID())
+			} else if r != nil && r.Attempt > 0 {
+				s.runner.setActiveStatusLine(s.machine, s.threadID, s.currentTurnID(), fmt.Sprintf("Retrying (attempt %d)…", r.Attempt))
+			} else if raw, ok := head.Meta["opencode/retry"]; ok && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				s.runner.setActiveStatusLine(s.machine, s.threadID, s.currentTurnID(), "Responding") // the retry is over
+			}
+		}
+		if up.Meta.Compaction != nil {
+			c := up.Meta.Compaction
+			if window := opencodeLimits[c.Error.Type]; window != "" {
+				s.mu.Lock()
+				s.compactLimit = &UsageLimit{Agent: s.mgr.agent, Window: window}
+				s.mu.Unlock()
+			}
+			s.noteCompaction(c.Status, "", c.Error.Message)
 		}
 
 	case "available_commands_update":
@@ -1570,6 +1766,89 @@ func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
 			}
 			s.mgr.setAvailableCommands(cmds)
 		}
+	}
+}
+
+// noteCompaction follows a compaction the agent reports.
+func (s *acpTurnSink) noteCompaction(status, summary, errText string) {
+	s.mu.Lock()
+	tid := s.compactTurnID
+	if tid == "" {
+		tid = s.turnID
+	}
+	switch status {
+	case "started", "in_progress":
+		s.compactTurnID = tid
+	case "completed":
+		s.compactTurnID = ""
+		s.compactDone = true
+		s.contextTokens = 0 // unknown until the next model call
+	case "failed", "cancelled":
+		s.compactTurnID = ""
+	default:
+		s.mu.Unlock()
+		return
+	}
+	if status == "failed" {
+		s.compactErr = compactionErrorText(s.mgr.agent, errText)
+		errText = s.compactErr
+	}
+	s.mu.Unlock()
+
+	s.closeActiveThink()
+	switch status {
+	case "started", "in_progress":
+		s.runner.startCompaction(s.machine, s.threadID, tid, compactionTrigger(s.compacting), "")
+	case "completed":
+		s.runner.finishCompaction(s.machine, s.threadID, tid, compactionResult{Summary: summary})
+	case "failed":
+		s.runner.failCompaction(s.machine, s.threadID, tid, errText)
+	case "cancelled":
+		s.runner.stopCompaction(s.machine, s.threadID, tid)
+	}
+}
+
+// noteTranscriptCompactions reports the compactions agy wrote to its
+// transcript. It says nothing about them over ACP.
+func (s *acpTurnSink) noteTranscriptCompactions() bool {
+	if s.hydrator == nil {
+		return false
+	}
+	s.mu.Lock()
+	s.hydrator.refresh()
+	found := s.hydrator.takeCheckpoints()
+	tid := s.turnID
+	if len(found) > 0 {
+		s.compactDone = true
+		s.contextTokens = 0
+	}
+	s.mu.Unlock()
+	for _, cp := range found {
+		s.runner.startCompaction(s.machine, s.threadID, tid, compactionTrigger(s.compacting), "")
+		s.runner.finishCompaction(s.machine, s.threadID, tid, compactionResult{Summary: cp.summary, DurationMs: cp.durationMs})
+	}
+	return len(found) > 0
+}
+
+// awaitTranscriptCompaction gives agy time to write down the /compact it has
+// answered, for the summary. agy ends one that worked without a word, and one
+// that did not with a message, so the row is not needed to tell them apart.
+func (s *acpTurnSink) awaitTranscriptCompaction(wait time.Duration) {
+	for deadline := time.Now().Add(wait); ; time.Sleep(50 * time.Millisecond) {
+		s.mu.Lock()
+		reply := strings.TrimSpace(s.compactReply)
+		if reply == "" && time.Now().After(deadline) {
+			s.compactDone = true
+		}
+		done := s.compactDone
+		if reply != "" && !done && strings.HasPrefix(reply, agyExecutorError) {
+			s.compactErr = compactionErrorText(AgentAgy, reply)
+		}
+		s.mu.Unlock()
+		if done || reply != "" {
+			return
+		}
+		s.noteTranscriptCompactions()
 	}
 }
 
@@ -1611,16 +1890,33 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 	}
 
 	s.mu.Lock()
+	if tu.Name != "" {
+		if s.stepToolName == nil {
+			s.stepToolName = make(map[string]string)
+		}
+		s.stepToolName[key] = tu.Name
+	}
+	recordedToolName := ""
+	if s.stepToolName != nil {
+		recordedToolName = s.stepToolName[key]
+	}
 	st, exists := s.stepsByID[key]
 	if !exists {
-		effectiveTool := firstNonEmpty(tu.Name, tu.Kind, "tool")
+		effectiveTool := firstNonEmpty(tu.Name, recordedToolName, tu.Kind, "tool")
 		st = buildSemanticToolStep(key, effectiveTool, normArgs, "", s.workDir, s.homeDir, status == "running")
 	} else if len(normArgs) > 0 && st.FilePath == "" && st.Command == "" && st.Detail == "" {
-		rebuilt := buildSemanticToolStep(key, firstNonEmpty(tu.Name, tu.Kind, st.Label), normArgs, "", s.workDir, s.homeDir, status == "running")
+		effectiveTool := firstNonEmpty(tu.Name, recordedToolName, tu.Kind, st.Label)
+		rebuilt := buildSemanticToolStep(key, effectiveTool, normArgs, "", s.workDir, s.homeDir, status == "running")
+		rebuilt.ID = st.ID
 		rebuilt.Output = st.Output
 		rebuilt.DurationMs = st.DurationMs
 		rebuilt.Substeps = st.Substeps
 		rebuilt.SubagentID = st.SubagentID
+		if rebuilt.SubagentRole == "" || rebuilt.SubagentRole == "subagent" {
+			if st.SubagentRole != "" {
+				rebuilt.SubagentRole = st.SubagentRole
+			}
+		}
 		st = rebuilt
 	}
 
@@ -1652,15 +1948,54 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 	}
 
 	if st.Kind == "subagent" {
-		if st.SubagentID == "" && rawOutStr != "" {
-			if m := agySubagentConvIDRe.FindStringSubmatch(rawOutStr); len(m) == 2 {
-				st.SubagentID = m[1]
-			}
+		if ocChildID := extractOpenCodeChildSessionID(tu.RawOutput); ocChildID != "" && st.SubagentID == "" {
+			st.SubagentID = ocChildID
 		}
-		// invoke_subagent returns immediately upon spawning the background child.
-		// Keep status running until transcript.jsonl delivers the child's reply.
-		if status == "ok" && rawErr == "" {
-			status = "running"
+		if s.hydrator != nil {
+			if st.SubagentID == "" && rawOutStr != "" {
+				if m := agySubagentConvIDRe.FindStringSubmatch(rawOutStr); len(m) == 2 {
+					st.SubagentID = m[1]
+				}
+			}
+			// invoke_subagent returns immediately upon spawning the background child.
+			// Keep status running until transcript.jsonl delivers the child's reply.
+			if status == "ok" && rawErr == "" {
+				status = "running"
+			}
+		} else {
+			// OpenCode (and other non-hydrator ACP agents): bind childSessionID to
+			// this subagent step, merge any substeps already collected on a synthetic
+			// oc-child-<id> step, and populate final output cleanly on completion.
+			if st.SubagentID != "" {
+				if s.opencodeChildSteps == nil {
+					s.opencodeChildSteps = make(map[string]string)
+				}
+				if prevKey := s.opencodeChildSteps[st.SubagentID]; prevKey != "" && prevKey != key {
+					if synth, ok := s.stepsByID[prevKey]; ok {
+						// If this parent tool step hasn't been emitted yet, adopt the
+						// synthetic step's ID so the existing UI row updates in place
+						// instead of leaving a duplicate ghost row.
+						if !exists && synth.ID != "" {
+							st.ID = synth.ID
+						}
+						for _, sub := range synth.Substeps {
+							appendSubstepCapped(&st, sub)
+						}
+						if st.Output == "" && synth.Output != "" {
+							st.Output = synth.Output
+						}
+						delete(s.stepsByID, prevKey)
+					}
+				}
+				s.opencodeChildSteps[st.SubagentID] = key
+			}
+			finalOut := rawOutStr
+			if finalOut == "" && st.SubagentID != "" {
+				finalOut = strings.TrimSpace(s.opencodeChildText[st.SubagentID])
+			}
+			if finalOut != "" {
+				st.Output = truncateUTF8(finalOut, maxToolOutputLen)
+			}
 		}
 	} else if rawOutStr != "" {
 		switch st.Kind {
@@ -1802,6 +2137,372 @@ func (s *acpTurnSink) refreshRunningSubagents() {
 	}
 	if bgChanged && s.runner != nil {
 		s.runner.setActiveBackgroundWork(s.machine, s.threadID, activeTID, hasBG, runningSub)
+	}
+}
+
+func extractOpenCodeChildSessionID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var obj struct {
+		SessionID      string `json:"sessionId"`
+		SessionIDUpper string `json:"sessionID"`
+		ChildSessionID string `json:"childSessionId"`
+		Metadata       struct {
+			SessionID      string `json:"sessionId"`
+			SessionIDUpper string `json:"sessionID"`
+			ChildSessionID string `json:"childSessionId"`
+			ChildUpper     string `json:"childSessionID"`
+		} `json:"metadata"`
+	}
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return ""
+	}
+	return firstNonEmpty(
+		obj.Metadata.ChildSessionID,
+		obj.Metadata.ChildUpper,
+		obj.Metadata.SessionID,
+		obj.Metadata.SessionIDUpper,
+		obj.ChildSessionID,
+		obj.SessionID,
+		obj.SessionIDUpper,
+	)
+}
+
+func extractOpenCodeChildError(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		}
+		if json.Unmarshal(trimmed, &obj) == nil {
+			return firstNonEmpty(strings.TrimSpace(obj.Message), strings.TrimSpace(obj.Type))
+		}
+	}
+	return ""
+}
+
+// resolveOpenCodeChildStepLocked finds or creates the parent ToolStep that owns
+// updates for an OpenCode child subagent session (DECISIONS I-2649).
+// Nested depth > 1 children fold into their depth-1 ancestor step.
+func (s *acpTurnSink) resolveOpenCodeChildStepLocked(cu openCodeChildUpdateParams) (string, ToolStep) {
+	if s.opencodeChildSteps == nil {
+		s.opencodeChildSteps = make(map[string]string)
+	}
+	if s.opencodeChildParent == nil {
+		s.opencodeChildParent = make(map[string]string)
+	}
+	if cu.ParentSessionID != "" && cu.ParentSessionID != cu.RootSessionID {
+		s.opencodeChildParent[cu.ChildSessionID] = cu.ParentSessionID
+	}
+
+	// Walk up depth > 1 nested children to their depth-1 ancestor if mapped.
+	effectiveChildID := cu.ChildSessionID
+	if cu.Depth > 1 {
+		seen := 0
+		cur := cu.ParentSessionID
+		for cur != "" && cur != cu.RootSessionID && seen < 8 {
+			if mappedKey := s.opencodeChildSteps[cur]; mappedKey != "" {
+				if st, ok := s.stepsByID[mappedKey]; ok {
+					s.opencodeChildSteps[cu.ChildSessionID] = mappedKey
+					return mappedKey, st
+				}
+			}
+			cur = s.opencodeChildParent[cur]
+			seen++
+		}
+	}
+
+	if mappedKey := s.opencodeChildSteps[effectiveChildID]; mappedKey != "" {
+		if st, ok := s.stepsByID[mappedKey]; ok {
+			return mappedKey, st
+		}
+	}
+
+	// Prefer an existing unmapped subagent tool step whose SubagentID matches,
+	// or a single running unmapped subagent tool step (matching title when multiple).
+	mappedValues := make(map[string]bool, len(s.opencodeChildSteps))
+	for _, k := range s.opencodeChildSteps {
+		mappedValues[k] = true
+	}
+	var fallbackKey string
+	var titleMatchKey string
+	unmappedRunning := 0
+	cuTitleLow := strings.ToLower(strings.TrimSpace(cu.Title))
+	for k, st := range s.stepsByID {
+		if st.Kind != "subagent" || mappedValues[k] {
+			continue
+		}
+		if st.SubagentID == effectiveChildID {
+			s.opencodeChildSteps[effectiveChildID] = k
+			return k, st
+		}
+		if st.SubagentID == "" && st.Status == "running" {
+			unmappedRunning++
+			fallbackKey = k
+			if cuTitleLow != "" && strings.Contains(strings.ToLower(st.Label), cuTitleLow) {
+				titleMatchKey = k
+			}
+		}
+	}
+	chosen := ""
+	if titleMatchKey != "" {
+		chosen = titleMatchKey
+	} else if unmappedRunning == 1 {
+		chosen = fallbackKey
+	}
+	if chosen != "" {
+		st := s.stepsByID[chosen]
+		st.SubagentID = effectiveChildID
+		s.stepsByID[chosen] = st
+		s.opencodeChildSteps[effectiveChildID] = chosen
+		return chosen, st
+	}
+
+	// No parent tool step yet: synthesize a clean subagent step for this child.
+	synthKey := "oc-child-" + effectiveChildID
+	label := strings.TrimSpace(cu.Title)
+	if label == "" {
+		label = "Run subagent"
+	}
+	st := ToolStep{
+		ID:             "step-" + synthKey,
+		Kind:           "subagent",
+		Label:          truncateUTF8(label, 72),
+		Status:         "running",
+		SubagentID:     effectiveChildID,
+		SubagentRole:   "subagent",
+		SubagentStatus: "running",
+	}
+	s.stepsByID[synthKey] = st
+	s.recordStepTurnLocked(synthKey)
+	s.opencodeChildSteps[effectiveChildID] = synthKey
+	return synthKey, st
+}
+
+// handleOpenCodeChildUpdate maps OpenCode v2.4+'s `opencode/session/child_update`
+// notifications into structured Substeps and subagent status updates without
+// leaking child markdown into the parent thread reply (DECISIONS I-2649).
+func (s *acpTurnSink) handleOpenCodeChildUpdate(cu openCodeChildUpdateParams) {
+	if cu.ChildSessionID == "" {
+		return
+	}
+
+	switch cu.Type {
+	case "status":
+		var emitStep *ToolStep
+		var ownerTID string
+		var activeTID string
+		var runningSub int
+		var bgChanged bool
+		var hasBG bool
+
+		s.mu.Lock()
+		parentKey, parent := s.resolveOpenCodeChildStepLocked(cu)
+		isNested := cu.Depth > 1 && parent.SubagentID != cu.ChildSessionID
+		if !isNested {
+			if title := strings.TrimSpace(cu.Title); title != "" && (parent.Label == "" || parent.Label == "Run subagent" || parent.Label == "Run subagent subagent" || strings.EqualFold(parent.Label, "Subagent")) {
+				parent.Label = truncateUTF8(title, 72)
+			}
+			switch strings.ToLower(strings.TrimSpace(cu.Status)) {
+			case "created", "running":
+				parent.Status = "running"
+				parent.SubagentStatus = "running"
+			case "completed":
+				parent.Status = "ok"
+				parent.SubagentStatus = "ok"
+				if parent.Output == "" && s.opencodeChildText != nil {
+					if txt := strings.TrimSpace(s.opencodeChildText[cu.ChildSessionID]); txt != "" {
+						parent.Output = truncateUTF8(txt, maxToolOutputLen)
+					}
+				}
+				for i := range parent.Substeps {
+					if parent.Substeps[i].Status == "running" {
+						parent.Substeps[i].Status = "ok"
+					}
+				}
+			case "interrupted", "failed":
+				parent.Status = "error"
+				parent.SubagentStatus = "error"
+				if em := extractOpenCodeChildError(cu.Error); em != "" {
+					parent.ErrorMsg = truncateUTF8(em, 240)
+				} else if parent.ErrorMsg == "" {
+					parent.ErrorMsg = "Subagent " + strings.ToLower(strings.TrimSpace(cu.Status))
+				}
+				for i := range parent.Substeps {
+					if parent.Substeps[i].Status == "running" {
+						parent.Substeps[i].Status = "error"
+					}
+				}
+			}
+			s.stepsByID[parentKey] = parent
+			ownerTID = s.stepOwnerTurnLocked(parentKey)
+			cp := parent
+			emitStep = &cp
+		}
+		activeTID = s.turnID
+		runningSub, _ = s.runningCountsLocked()
+		hasBG = runningSub > 0
+		bgChanged = hasBG != s.hadBackgroundWork
+		s.hadBackgroundWork = hasBG
+		if !hasBG {
+			s.waitingBG = false
+		}
+		s.mu.Unlock()
+
+		if emitStep != nil && s.runner != nil {
+			s.runner.emitStep(s.machine, s.threadID, ownerTID, *emitStep)
+		}
+		if bgChanged && s.runner != nil {
+			s.runner.setActiveBackgroundWork(s.machine, s.threadID, activeTID, hasBG, runningSub)
+		}
+
+	case "update":
+		if len(cu.Update) == 0 {
+			return
+		}
+		var head struct {
+			SessionUpdate string          `json:"sessionUpdate"`
+			Content       json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(cu.Update, &head) != nil {
+			return
+		}
+		switch head.SessionUpdate {
+		case "agent_message_chunk":
+			var chunk struct {
+				Text string `json:"text"`
+			}
+			if len(head.Content) > 0 && json.Unmarshal(head.Content, &chunk) == nil && chunk.Text != "" {
+				s.mu.Lock()
+				if s.opencodeChildText == nil {
+					s.opencodeChildText = make(map[string]string)
+				}
+				cur := s.opencodeChildText[cu.ChildSessionID]
+				if len(cur) < maxToolOutputLen {
+					s.opencodeChildText[cu.ChildSessionID] = truncateUTF8(cur+chunk.Text, maxToolOutputLen)
+				}
+				s.mu.Unlock()
+			}
+		case "tool_call", "tool_call_update":
+			var tu acpToolUpdate
+			if json.Unmarshal(cu.Update, &tu) != nil {
+				return
+			}
+			callKey := fallbackStr(tu.ToolCallID, fmt.Sprintf("oc-sub-%s", shortRandHex(4)))
+			args := tu.Args
+			if len(args) == 0 {
+				args = tu.RawInput
+			}
+			normArgs := normalizeAgyArgs(args)
+			status := "running"
+			switch strings.ToLower(strings.TrimSpace(tu.Status)) {
+			case "completed", "done", "ok", "success":
+				status = "ok"
+			case "failed", "error", "cancelled", "denied":
+				status = "error"
+			}
+			rawOutStr, rawExit, rawErr := extractACPRawOutput(tu.RawOutput)
+			if rawOutStr == "" {
+				var parts []string
+				for _, c := range tu.Content {
+					if c.Content != nil && c.Content.Text != "" {
+						parts = append(parts, c.Content.Text)
+					}
+				}
+				if len(parts) > 0 {
+					rawOutStr = strings.Join(parts, "\n")
+				}
+			}
+
+			var emitParentID string
+			var emitChild ToolStep
+			var ownerTID string
+			shouldEmit := false
+
+			s.mu.Lock()
+			if tu.Name != "" {
+				if s.stepToolName == nil {
+					s.stepToolName = make(map[string]string)
+				}
+				s.stepToolName[callKey] = tu.Name
+			}
+			recordedChildTool := ""
+			if s.stepToolName != nil {
+				recordedChildTool = s.stepToolName[callKey]
+			}
+			parentKey, parent := s.resolveOpenCodeChildStepLocked(cu)
+			stepID := "step-" + callKey
+			var existing *ToolStep
+			for i := range parent.Substeps {
+				if parent.Substeps[i].ID == stepID {
+					cp := parent.Substeps[i]
+					existing = &cp
+					break
+				}
+			}
+			var child ToolStep
+			if existing == nil {
+				effectiveTool := firstNonEmpty(tu.Name, recordedChildTool, tu.Kind, "tool")
+				child = buildSemanticToolStep(callKey, effectiveTool, normArgs, "", s.workDir, s.homeDir, status == "running")
+			} else {
+				child = *existing
+				if len(normArgs) > 0 && child.FilePath == "" && child.Command == "" && child.Detail == "" {
+					rebuilt := buildSemanticToolStep(callKey, firstNonEmpty(tu.Name, recordedChildTool, tu.Kind, child.Label), normArgs, "", s.workDir, s.homeDir, status == "running")
+					rebuilt.Output = child.Output
+					child = rebuilt
+				}
+			}
+			if child.FilePath == "" && len(tu.Locations) > 0 && strings.TrimSpace(tu.Locations[0].Path) != "" {
+				child.FilePath = relativizeToolPath(tu.Locations[0].Path, s.workDir, s.homeDir)
+			}
+			if rawOutStr != "" {
+				if child.Kind == "bash" {
+					cleaned, parsedExit := parseBashOutputAndExitCode(rawOutStr)
+					child.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					exitCode := rawExit
+					if exitCode == nil {
+						exitCode = parsedExit
+					}
+					if exitCode != nil {
+						child.ExitCode = exitCode
+						if *exitCode != 0 {
+							status = "error"
+						}
+					}
+				} else {
+					child.Output = truncateUTF8(rawOutStr, maxToolOutputLen)
+				}
+			}
+			if rawErr != "" {
+				child.ErrorMsg = truncateUTF8(rawErr, 240)
+				status = "error"
+			}
+			child.Status = status
+			if _, ok := appendSubstepCapped(&parent, child); ok {
+				s.stepsByID[parentKey] = parent
+				emitParentID = parent.ID
+				emitChild = child
+				ownerTID = s.stepOwnerTurnLocked(parentKey)
+				shouldEmit = true
+			}
+			s.mu.Unlock()
+
+			if shouldEmit && s.runner != nil {
+				s.runner.emitSubstep(s.machine, s.threadID, ownerTID, emitParentID, emitChild)
+			}
+		}
 	}
 }
 
@@ -2061,6 +2762,14 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	sessionID := ""
 	var configOpts []acpConfigOption
 	promptText := spec.Prompt
+	compacting := false
+	if m.agent != AgentGemini { // to gemini /compact is a message
+		_, compacting = compactCommand(spec.Prompt)
+	}
+	if compacting && !isSafeSessionID(spec.SessionID) {
+		res.ErrMsg = errTooLittleToCompact
+		return res, nil
+	}
 
 	// When agy switches between YOLO/Plan (m.proc) and Ask first (m.supervisedProc),
 	// evict spec.SessionID from the OTHER process so switching back later reloads
@@ -2159,7 +2868,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			} else if !isStaleSessionError(loadErr.Error()) && !strings.Contains(strings.ToLower(loadErr.Error()), "not found") && !strings.Contains(strings.ToLower(loadErr.Error()), "failed to read session") {
 				// Transient timeout/auth/RPC failure: preserve the healthy native
 				// session rather than silently discarding it into a cold session.
-				res.ErrMsg = formatACPError(proc.stderr.String(), loadErr)
+				res.ErrMsg = acpErrorText(m.agent, proc.stderr.String(), loadErr)
 				return res, nil
 			} else {
 				// Stale or unknown sessionId: fall back to session/new
@@ -2207,6 +2916,13 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}
 	}
 
+	if compacting && sessionID == "" {
+		// The session is gone, or cannot be branched. A fresh one has nothing
+		// to compact.
+		res.ErrMsg = compactionErrorText(m.agent, "")
+		res.SessionInvalid = sessionInvalidFallback
+		return res, nil
+	}
 	createdFreshSession := false
 	if sessionID == "" {
 		if proc.processPerSession && proc.canClose {
@@ -2227,7 +2943,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				res.Cancelled = true
 				return res, nil
 			}
-			res.ErrMsg = formatACPError(proc.stderr.String(), newErr)
+			res.ErrMsg = acpErrorText(m.agent, proc.stderr.String(), newErr)
 			if sessionInvalidFallback {
 				res.SessionInvalid = true
 			}
@@ -2334,6 +3050,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		workDir:             workDir,
 		homeDir:             spec.HomeDir,
 		access:              spec.AccessMode,
+		compacting:          compacting,
 		stepsByID:           make(map[string]ToolStep),
 		stepTurnID:          make(map[string]string),
 		hydrator:            hydrator,
@@ -2370,7 +3087,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	// 4. Send session/prompt; support non-destructive live prompt injection on
 	//    agy ACP (which resolves the waiting prompt cleanly without cancelling
 	//    running background subagents) and cancel via session/cancel on ctx.Done().
-	if (spec.InlineSurfaceHint || createdFreshSession) && spec.SurfaceHint != "" && !strings.HasPrefix(strings.TrimSpace(spec.RawPrompt), "/") {
+	if (spec.InlineSurfaceHint || createdFreshSession) && !compacting && spec.SurfaceHint != "" && !strings.HasPrefix(strings.TrimSpace(spec.RawPrompt), "/") {
 		if injected, ok := prependInlineSurfaceHint(promptText, spec.SurfaceHint); ok {
 			promptText = injected
 			res.SurfaceHintSent = true
@@ -2406,7 +3123,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}()
 	}
 
-	if m.runner != nil && m.agent == AgentAgy {
+	if m.runner != nil && m.agent == AgentAgy && !compacting {
 		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
 			promptMu.Lock()
 			if promptClosed || !proc.isAlive() {
@@ -2420,6 +3137,41 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			sink.switchTurn(in.TurnID)
 			blocks := buildACPPromptBlocks(in.Text, in.Mentions, in.Attachments)
 			launchPrompt(nextGen, blocks)
+			return nil
+		})
+	} else if m.runner != nil && m.agent == AgentOpenCode && proc.canSteer && !compacting {
+		// OpenCode v2.4+ native mid-turn steering (`_session/steering`): injects
+		// into the currently running session/prompt turn at the next step boundary
+		// without aborting tools. Switch sink.turnID BEFORE the RPC so immediate
+		// post-steer chunks on stdout land on in.TurnID with zero scheduling race,
+		// and revert to prevTurnID if steering is declined ("promptRequired") or
+		// fails so runner.go rolls back cleanly to normal dispatch (I-2649).
+		m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
+			promptMu.Lock()
+			closed := promptClosed || !proc.isAlive()
+			promptMu.Unlock()
+			if closed {
+				return errors.New("opencode acp prompt already closed")
+			}
+			blocks := buildACPPromptBlocks(in.Text, in.Mentions, in.Attachments)
+			prevTurnID := sink.switchTurn(in.TurnID)
+			steerCtx, cancelSteer := context.WithTimeout(rpcCtx, 10*time.Second)
+			defer cancelSteer()
+			var steerRes struct {
+				Outcome string `json:"outcome"`
+				Reason  string `json:"reason"`
+			}
+			if err := proc.call(steerCtx, "_session/steering", map[string]any{
+				"sessionId": sessionID,
+				"prompt":    blocks,
+			}, &steerRes); err != nil {
+				sink.switchTurn(prevTurnID)
+				return err
+			}
+			if steerRes.Outcome != "injected" {
+				sink.switchTurn(prevTurnID)
+				return fmt.Errorf("opencode steering declined: %s (%s)", steerRes.Outcome, steerRes.Reason)
+			}
 			return nil
 		})
 	}
@@ -2491,7 +3243,10 @@ promptLoop:
 
 	// Final companion transcript.jsonl pass for routed Orchestrator model + subagent replies (agy only).
 	if hydrator != nil {
-		hydrator.refresh()
+		sink.noteTranscriptCompactions()
+		if compacting && promptErr == nil && promptRes.StopReason != "cancelled" {
+			sink.awaitTranscriptCompaction(2 * time.Second)
+		}
 		if hydrator.lastExecutedModel != "" {
 			res.ExecutedModel = hydrator.lastExecutedModel
 		}
@@ -2527,7 +3282,22 @@ promptLoop:
 		stepTurnSnapshot[k] = v
 	}
 	finalTurnID := sink.turnID
+	compactDone, compactErr, compactLimit := sink.compactDone, sink.compactErr, sink.compactLimit
+	heldError := sink.heldError
+	sink.heldError = ""
+	failure := heldError
+	if !sink.compactAnswered {
+		failure = firstNonEmpty(heldError, sink.compactReply)
+	}
 	sink.mu.Unlock()
+	if promptErr == nil && hydrator != nil {
+		if res.Limit = agyUsageLimit(failure); res.Limit != nil {
+			res.ErrMsg, heldError = agyErrorSentence(failure), ""
+		}
+	}
+	if heldError != "" {
+		m.runner.emitDelta(machine, threadID, finalTurnID, heldError)
+	}
 	for _, fh := range finalHydrated {
 		m.runner.emitStep(machine, threadID, fh.turnID, fh.step)
 	}
@@ -2540,24 +3310,39 @@ promptLoop:
 			res.Cancelled = true
 			return res, nil
 		}
-		res.ErrMsg = formatACPError(proc.stderr.String(), promptErr)
+		res.ErrMsg = acpErrorText(m.agent, proc.stderr.String(), promptErr)
+		res.Limit = acpUsageLimit(m.agent, promptErr)
 		if isStaleSessionError(res.ErrMsg) || isStaleSessionError(promptErr.Error()) {
 			proc.evictSession(sessionID)
 			res.SessionInvalid = true
+		}
+		var rpcErr *acpRPCError
+		if compactErr != "" && (compacting || (errors.As(promptErr, &rpcErr) && strings.Contains(string(rpcErr.Data), "compaction.failed"))) {
+			res.ErrMsg = compactErr
 		}
 	} else {
 		if promptRes.StopReason == "cancelled" {
 			res.Cancelled = true
 			return res, nil
 		}
-		if promptRes.Usage != nil {
-			if res.ContextTokens == 0 {
-				if c := promptRes.Usage.InputTokens + promptRes.Usage.CachedReadTokens; c > 0 {
-					res.ContextTokens = c
+		// A failed /compact ends the turn as cleanly as one that worked, and
+		// so does an answer to it.
+		if compacting && !compactDone {
+			res.ErrMsg = firstNonEmpty(compactErr, compactionErrorText(m.agent, ""))
+			if res.Limit == nil {
+				res.Limit = compactLimit
+			}
+		}
+		if u := promptRes.Usage; u != nil {
+			if res.ContextTokens == 0 && !compacting && !compactDone {
+				res.ContextTokens = u.InputTokens
+				if m.agent != AgentGemini { // gemini's inputTokens holds the cached part
+					res.ContextTokens += u.CachedReadTokens + u.CachedWriteTokens
 				}
 			}
-			if outTok := promptRes.Usage.OutputTokens + promptRes.Usage.ThoughtTokens; outTok > 0 {
-				res.OutputTokens = outTok
+			res.OutputTokens = u.OutputTokens
+			if m.agent != AgentAgy { // agy's outputTokens holds the thinking
+				res.OutputTokens += u.ThoughtTokens
 			}
 		}
 	}

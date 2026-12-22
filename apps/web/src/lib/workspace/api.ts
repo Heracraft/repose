@@ -23,6 +23,7 @@ import {
 import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import type {
+	AccountUsage,
 	AgentKind,
 	AgentLogin,
 	AgentOption,
@@ -32,12 +33,14 @@ import type {
 	AsideQuestionRequest,
 	AsideQuestionResponse,
 	AttachmentRef,
+	BatchThreadAction,
+	BatchThreadsResponse,
 	BrowserTab,
 	BrowserTabActionRequest,
 	BrowserTabsResponse,
-	CheckpointDiffResponse,
 	CheckoutBranchRequest,
 	CheckoutBranchResponse,
+	CheckpointDiffResponse,
 	CompactMutationResponse,
 	ConnectorGrant,
 	CreateMachineRequest,
@@ -45,6 +48,7 @@ import type {
 	CreateTriggerRequest,
 	CreateWorktreeRequest,
 	CreateWorktreeResponse,
+	EffortLevel,
 	FireTriggerResponse,
 	FleetResponse,
 	ForkThreadRequest,
@@ -1447,6 +1451,82 @@ export function deleteThread(machine: string, threadId: string): Promise<{ ok: b
 	);
 }
 
+/** The most thread ids one batch request carries; the server refuses more. */
+const BATCH_THREADS_MAX = 200;
+const BATCH_FALLBACK_CONCURRENCY = 4;
+
+function batchErrorText(err: unknown): string {
+	return err instanceof Error && err.message ? err.message : 'Request failed';
+}
+
+/** One request per thread, four at a time, for a machine whose daemon has no batch endpoint. */
+async function batchThreadsOneByOne(
+	machine: string,
+	action: BatchThreadAction,
+	threadIds: string[]
+): Promise<BatchThreadsResponse> {
+	const succeeded = new Set<string>();
+	const failed: Array<{ id: string; error: string }> = [];
+	let cursor = 0;
+	const worker = async (): Promise<void> => {
+		while (cursor < threadIds.length) {
+			const id = threadIds[cursor];
+			cursor += 1;
+			try {
+				if (action === 'delete') {
+					await deleteThread(machine, id);
+				} else {
+					await updateThread(machine, id, { settled: action === 'settle' });
+				}
+				succeeded.add(id);
+			} catch (err) {
+				failed.push({ id, error: batchErrorText(err) });
+			}
+		}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(BATCH_FALLBACK_CONCURRENCY, threadIds.length) }, worker)
+	);
+	const res: BatchThreadsResponse = { succeeded: threadIds.filter((id) => succeeded.has(id)) };
+	if (failed.length > 0) res.failed = failed;
+	return res;
+}
+
+/**
+ * Marks done, reopens or deletes many threads on one machine. A daemon from before the
+ * batch endpoint answers 404 or 405; the same work then goes out one thread at a time.
+ */
+export async function batchThreads(
+	machine: string,
+	action: BatchThreadAction,
+	threadIds: string[]
+): Promise<BatchThreadsResponse> {
+	const ids = Array.from(new Set(threadIds.filter(Boolean)));
+	const succeeded: string[] = [];
+	const failed: Array<{ id: string; error: string }> = [];
+	for (let start = 0; start < ids.length; start += BATCH_THREADS_MAX) {
+		const chunk = ids.slice(start, start + BATCH_THREADS_MAX);
+		let res: BatchThreadsResponse;
+		try {
+			res = await machineRequest<BatchThreadsResponse>(
+				machine,
+				`/machines/${enc(machine)}/threads/batch`,
+				{ method: 'POST', body: JSON.stringify({ action, thread_ids: chunk }) }
+			);
+		} catch (err) {
+			if (!(err instanceof WorkspaceApiError) || (err.status !== 404 && err.status !== 405)) {
+				throw err;
+			}
+			res = await batchThreadsOneByOne(machine, action, chunk);
+		}
+		if (Array.isArray(res?.succeeded)) succeeded.push(...res.succeeded);
+		if (Array.isArray(res?.failed)) failed.push(...res.failed);
+	}
+	const out: BatchThreadsResponse = { succeeded };
+	if (failed.length > 0) out.failed = failed;
+	return out;
+}
+
 export async function compactThread(
 	machine: string,
 	threadId: string,
@@ -1658,6 +1738,57 @@ export async function getAgentLogins(
 		if (err instanceof WorkspaceApiError && err.status === 404) return null;
 		throw err;
 	}
+}
+
+/** Reads what a daemon sent as accounts; anything malformed is dropped. */
+export function normalizeAccounts(raw: unknown): AccountUsage[] {
+	return coerceArray(raw as AccountUsage[]).filter(
+		(a): a is AccountUsage => !!a && typeof a === 'object' && typeof a.agent === 'string'
+	).map((a) => ({ ...a, windows: coerceArray(a.windows) }));
+}
+
+export interface UsageAnswer {
+	accounts: AccountUsage[];
+	/** The machine's clock, RFC 3339. Absent from a daemon before it. */
+	now?: string;
+}
+
+async function usageRequest(machine: string, path: string, method: 'GET' | 'POST'): Promise<UsageAnswer | null> {
+	try {
+		const res = await machineRequest<UsageAnswer>(
+			machine,
+			`/machines/${enc(machine)}/${path}`,
+			{ method }
+		);
+		return { accounts: normalizeAccounts(res?.accounts), now: typeof res?.now === 'string' ? res.now : undefined };
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) return null;
+		throw err;
+	}
+}
+
+/** The machine's account usage, or null from a daemon without it. */
+export function getUsage(machine: string): Promise<UsageAnswer | null> {
+	return usageRequest(machine, 'usage', 'GET');
+}
+
+/** Asks the agents that can say, then answers like getUsage. Takes up to 15 seconds. */
+export function refreshUsage(machine: string): Promise<UsageAnswer | null> {
+	return usageRequest(machine, 'usage/refresh', 'POST');
+}
+
+/** Goes on now from a usage limit, on the named agent or the thread's own. */
+export async function continueThread(
+	machine: string,
+	threadId: string,
+	body: { agent?: AgentKind; model?: string; effort?: EffortLevel } = {}
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/continue`,
+		{ method: 'POST', body: JSON.stringify(body), timeoutMs: WRITE_REQUEST_TIMEOUT_MS }
+	);
+	return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 }
 
 /** One agent with its live attempt's sign-in URL and device code. */
@@ -2857,6 +2988,7 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'git.updated',
 	'ports.updated',
 	'agent_login.updated',
+	'usage.updated',
 	'daemon.restarting',
 	'resync.required',
 	'relay.message',

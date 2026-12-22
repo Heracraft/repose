@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import { fs } from './originalFs';
 import { RELEASE_PUBKEY_PEM } from './releaseKey';
 
 export type UpdateChannel = 'stable' | 'nightly';

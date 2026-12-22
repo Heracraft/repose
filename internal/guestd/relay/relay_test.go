@@ -511,13 +511,13 @@ func TestPullQueuedMessageThroughAgentWaitAndReplyToThreading(t *testing.T) {
 	if err != nil || res.State != sample.SayWaiting {
 		t.Fatalf("send = %+v, %v", res, err)
 	}
-	// w2 lists agents and sees unread == 1 on self and queued == 1 on w2.
+	// w2 lists agents and sees itself first with unread == 1 and queued == 1.
 	list, err := r.List(111)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !list[1].Self || list[1].Unread != 1 || list[1].Queued != 1 {
-		t.Fatalf("list[w2] = %+v, want self with unread=1 queued=1", list[1])
+	if len(list) < 2 || !list[0].Self || list[0].Name != "w2" || list[0].Unread != 1 || list[0].Queued != 1 {
+		t.Fatalf("list[self] = %+v, want self w2 with unread=1 queued=1", list[0])
 	}
 	// w2 calls non-blocking agent_wait and immediately pulls the queued message with reply_to intact.
 	noBlock := false

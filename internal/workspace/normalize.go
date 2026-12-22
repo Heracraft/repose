@@ -71,6 +71,10 @@ func cloneToolStep(s ToolStep) ToolStep {
 		v := *s.ExitCode
 		s.ExitCode = &v
 	}
+	if s.Compaction != nil {
+		c := *s.Compaction
+		s.Compaction = &c
+	}
 	if len(s.Substeps) > 0 {
 		subs := make([]ToolStep, len(s.Substeps))
 		for i, sub := range s.Substeps {

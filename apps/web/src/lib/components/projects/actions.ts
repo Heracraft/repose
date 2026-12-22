@@ -74,7 +74,7 @@ export async function runRowAction(
 			action === 'start'
 				? `Could not start ${project.name}.`
 				: action === 'wake'
-					? `Could not wake ${project.name}.`
+					? `Could not thaw ${project.name}.`
 					: `Could not stop ${project.name}.`
 		);
 		return false;

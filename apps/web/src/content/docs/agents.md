@@ -135,11 +135,15 @@ $ repose say "run the tests before you commit"
 
 Agents on one machine can hand each other work across Workspace threads and tmux windows, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done."
 
-Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 peers) with loop protection. Messages stay on the machine, wait in order while a target works or sits in tmux scrollback, wake idle Workspace threads, and never displace `repose say`.
+Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 live or recent peers) with loop protection. Messages stay on the machine, wait in order while a target works, wake idle Workspace threads, and never displace `repose say`.
 
-Agents can also start new top-level Workspace threads with `agent_spawn`, picking a brand, an existing worktree or a fresh git worktree (`new_worktree: true`), and an optional prompt. Spawned threads respect the caller's access mode and stay quiet unless `notify: true` is set.
+`agents_list` sorts live and recent peers first and accepts `scope` (`active`, `working`, `spawned`, `all`) and `query` to find parked threads without flooding context.
 
-Peer turns, `agent_send` calls, `agent_spawn` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
+Agents delegate work with `delegate_task`, choosing a brand, role, effort or fresh git worktree (`new_worktree: true`). By default, it creates a subagent tucked under the caller's thread, bubbles approvals up, and wakes the caller on completion. Pass `top_level: true` for a standalone sidebar thread.
+
+Delegated threads respect the caller's access mode. How many can run at once scales with your machine's memory, and idle threads you opened by hand do not count.
+
+Peer turns, `agent_send` calls, `delegate_task` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
 
 To turn it off:
 

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"$id","error":{"code":-32603,"message":"Internal error: You exceeded your current quota, please check your plan and billing details.","data":{"service":"session","errorName":"provider.quota"}}}

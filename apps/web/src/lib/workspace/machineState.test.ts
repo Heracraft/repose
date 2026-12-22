@@ -62,7 +62,7 @@ describe('machineStateLabel', () => {
 				makeMachine({ state: 'running', resting: { since: '2026-12-12T00:00:00Z', tier: 'paused' } }),
 				'paused'
 			)
-		).toBe('Waking');
+		).toBe('Resuming');
 		expect(
 			machineStateLabel(
 				makeMachine({ state: 'running', resting: { since: '2026-12-12T00:00:00Z', tier: 'frozen' } }),

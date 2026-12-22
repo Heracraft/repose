@@ -1,4 +1,5 @@
 import type { FindOptions, ThreadSearchScope, ToolStep, Turn } from './types';
+import { compactionSearchFields, showsSystemNote } from './compaction';
 
 export type MatchSource = 'prompt' | 'reply' | 'tool' | 'system';
 
@@ -207,6 +208,20 @@ export function splitHighlightSegments(
 	return out;
 }
 
+function rawStepFields(step: ToolStep): (string | undefined)[] {
+	return [
+		step.label,
+		step.file_path,
+		step.command,
+		step.summary,
+		step.detail,
+		step.output,
+		step.error_msg,
+		step.old_string,
+		step.new_string
+	];
+}
+
 function stepDisplayLabel(step: ToolStep): string {
 	const raw = (step.label || step.file_path || step.kind || 'Tool').trim();
 	return raw.length > 56 ? `${raw.slice(0, 56)}…` : raw;
@@ -297,17 +312,9 @@ export function searchTurns(
 	): void => {
 		if (capped) return;
 		const label = stepDisplayLabel(step);
-		const fields = [
-			step.label,
-			step.file_path,
-			step.command,
-			step.summary,
-			step.detail,
-			step.output,
-			step.error_msg,
-			step.old_string,
-			step.new_string
-		];
+		// A compaction draws as its own row: search what that row shows, not the step's raw fields.
+		const fields =
+			step.kind === 'compaction' ? compactionSearchFields(step) : rawStepFields(step);
 		for (const f of fields) {
 			if (f) {
 				scanField(f, {
@@ -334,7 +341,7 @@ export function searchTurns(
 		const turn = turns[i];
 		const turnIdx = typeof turn.index === 'number' && turn.index >= 0 ? turn.index : i;
 
-		if (scope === 'all' && turn.system_note) {
+		if (scope === 'all' && turn.system_note && showsSystemNote(turn, turns[i - 1])) {
 			scanField(turn.system_note, {
 				turnId: turn.id,
 				turnIdx,
@@ -343,7 +350,8 @@ export function searchTurns(
 			});
 		}
 
-		if ((scope === 'all' || scope === 'prompts') && turn.prompt) {
+		// A turn with a system note draws the note (or a compaction row), never its prompt.
+		if ((scope === 'all' || scope === 'prompts') && turn.prompt && !turn.system_note) {
 			scanField(turn.prompt, {
 				turnId: turn.id,
 				turnIdx,

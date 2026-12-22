@@ -150,9 +150,9 @@ You get a skipped run for each delivery to a paused webhook, and the provider do
 
 A fire on a stopped machine is skipped unless you let it start the machine. It can stop the machine again when the run ends. If another run is still working, repose stops the machine when the last run ends. If you are attached, the machine stays up.
 
-A webhook trigger starting a stopped or waking a frozen machine answers 202, holds the delivery in memory, and runs it once ready. If it cannot deliver within 5 minutes, the run fails and notifies you.
+A webhook trigger starting a stopped or thawing a frozen machine answers 202, holds the delivery in memory, and runs it once ready. If it cannot deliver within 5 minutes, the run fails and notifies you.
 
-A paused machine wakes inline. If your plan has no memory free for a frozen machine, the delivery answers 503, the run fails with "your plan's memory is in use", and the machine stays frozen.
+A paused machine resumes inline. If your plan has no memory free for a frozen machine, the delivery answers 503, the run fails with "your plan's memory is in use", and the machine stays frozen.
 
 ::: tabs
 === Dashboard
@@ -169,6 +169,6 @@ $ repose triggers add sweep --every 'daily 03:00' \
 - 20 triggers a project.
 - A run stops after an hour of work, unless you set `--timeout` (up to 24h). Time spent waiting for your answer does not count. A headless run counts every minute.
 - A run stops 24 hours after it started, whatever it is doing.
-- Your machine [rests](/docs/lifecycle#paused-and-frozen-machines) after about 15 minutes with no agent working. A schedule lets it rest between fires only when its interval is longer than 15 minutes plus a run's time. With `every 15m`, the machine stays awake all day and counts against your plan's memory.
+- Your machine [rests](/docs/lifecycle#paused-and-frozen-machines) after about 15 minutes with no agent working. A schedule lets it rest between fires only when its interval is longer than 15 minutes plus a run's time. With `every 15m`, the machine keeps running all day and counts against your plan's memory.
 - An hour after you remove a trigger, your machine deletes its runs from `~/.repose/triggers/NAME/`.
 - A machine that uses [herdr](/docs/run-and-attach) instead of tmux takes no triggers.

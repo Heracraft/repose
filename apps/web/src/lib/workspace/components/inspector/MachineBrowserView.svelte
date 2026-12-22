@@ -8,6 +8,7 @@
 	import * as api from '$lib/workspace/api';
 	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { machineWakeWords } from '$lib/workspace/machineState';
 	import Icons from '../shell/Icons.svelte';
 
 	type Phase = 'idle' | 'connecting' | 'watching' | 'disconnected';
@@ -37,6 +38,7 @@
 		activeMachine?.state === 'running' && activeMachine?.resting?.tier === 'paused'
 	);
 	const isResting = $derived(Boolean(activeMachine?.resting));
+	const words = $derived(machineWakeWords(activeMachine));
 	const isStopped = $derived(
 		activeMachine?.state === 'stopped' || activeMachine?.state === 'destroyed'
 	);
@@ -257,13 +259,14 @@
 	async function wakeAndConnect(): Promise<void> {
 		if (!machine || waking) return;
 		waking = true;
-		statusNote = isStopped ? `Starting ${machine}...` : `Waking ${machine}...`;
+		const actionWords = machineWakeWords(activeMachine);
+		statusNote = isStopped ? `Starting ${machine}…` : `${actionWords.doing} ${machine}…`;
 		try {
 			await workspaceStore.runLifecycle(machine, isStopped ? 'start' : 'wake');
 			await connect(machine);
 		} catch (err) {
 			phase = 'disconnected';
-			statusNote = err instanceof Error ? err.message : 'Could not wake machine.';
+			statusNote = err instanceof Error ? err.message : `Could not ${actionWords.verb.toLowerCase()} machine.`;
 		} finally {
 			waking = false;
 		}
@@ -698,7 +701,11 @@
 						{activeMachine?.name || machine} is {isStopped ? 'stopped' : isPaused ? 'paused' : 'frozen'}
 					</p>
 					<p class="ws-state-sub">
-						{isStopped ? 'Start the machine to open the browser.' : 'Wake to open browser.'}
+						{isStopped
+							? 'Start the machine to open the browser.'
+							: isPaused
+								? 'Resume to open browser.'
+								: 'Thaw to open browser.'}
 					</p>
 					<button
 						type="button"
@@ -708,11 +715,11 @@
 					>
 						{waking
 							? isStopped
-								? 'Starting...'
-								: 'Waking...'
+								? 'Starting…'
+								: `${words.doing}…`
 							: isStopped
 								? 'Start machine'
-								: 'Wake machine'}
+								: `${words.verb} machine`}
 					</button>
 				</div>
 			</div>

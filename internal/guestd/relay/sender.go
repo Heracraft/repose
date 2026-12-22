@@ -67,8 +67,9 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 	}
 	r.mu.Unlock()
 
-	sharedBy := ""   // the agent whose shared tmux/standalone daemon the walk passed
-	wsDaemonAg := "" // the agent whose shared Workspace daemon the walk passed
+	sharedBy := ""    // the agent whose shared tmux/standalone daemon the walk passed
+	wsDaemonAg := ""  // the agent whose shared Workspace daemon the walk passed
+	nestedAgent := "" // a separate CLI subcommand (e.g. claude -p in Bash) below a Workspace thread (I-2644)
 	var found *sample.RelayAgent
 	var wsFound *sample.RelayAgent
 	sawTmuxPane := false
@@ -94,8 +95,12 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 		} else if ag, ok := wsDaemonPIDs[pid]; ok && wsDaemonAg == "" {
 			wsDaemonAg = ag
 		} else if found == nil && sharedBy == "" && wsFound == nil && wsDaemonAg == "" {
-			if ag := agentOf(comm, exeName(r.cfg.ProcRoot, pid)); shared[ag] && servesMany(r.cfg.ProcRoot, pid, ag) {
-				sharedBy = ag
+			if ag := agentOf(comm, exeName(r.cfg.ProcRoot, pid)); ag != "" {
+				if shared[ag] && servesMany(r.cfg.ProcRoot, pid, ag) {
+					sharedBy = ag
+				} else if pid != caller.PID && nestedAgent == "" {
+					nestedAgent = ag
+				}
 			}
 		}
 		if j, ok := byPane[pid]; ok {
@@ -107,18 +112,28 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 		pid = ppid
 	}
 
-	// Anti-spoofing invariant (DECISIONS I-2340):
+	// Anti-spoofing invariant (DECISIONS I-2340, I-2644):
 	//  1. A caller running inside a tmux/herdr window or matched via a non-Workspace
 	//     registry process can NEVER spoof a Workspace thread by passing a token.
 	//  2. A per-turn Workspace subprocess matched via /proc (`wsFound != nil`)
 	//     cannot impersonate another Workspace thread even if it presents another
 	//     thread's token.
-	//  3. A token presented without `wsFound` is ONLY accepted when the caller
+	//  3. A nested CLI subcommand spawned via Bash under a Workspace thread
+	//     (`nestedAgent != ""` strictly below `wsFound`) cannot hijack its parent
+	//     thread's relay identity, mailbox, or hop budget.
+	//  4. A token presented without `wsFound` is ONLY accepted when the caller
 	//     descends from a registered shared Workspace daemon (`wsDaemonAg != ""`)
 	//     whose agent matches the token's thread. An SSH shell, empty tmux window,
 	//     herdr pane, or unrelated process presenting a token is refused.
 	if !sawTmuxPane && found == nil {
 		if wsFound != nil {
+			if nestedAgent != "" {
+				return nil, refuseHint(
+					CodeNoSender,
+					"use delegate_task instead of shelling out to "+nestedAgent+" in bash",
+					"nested %s subprocess cannot use the parent Workspace thread's relay identity", nestedAgent,
+				)
+			}
 			if caller.Token != "" {
 				r.mu.Lock()
 				peer, ok := r.lookupWorkspaceTokenLocked(caller.Token)

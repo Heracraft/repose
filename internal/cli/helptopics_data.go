@@ -31,7 +31,6 @@ var envTopic = []topicRow{
 	{[]string{"`XDG_CONFIG_HOME`"}, "If set, the CLI's files are in `$XDG_CONFIG_HOME/repose/`."},
 	{[]string{"`CLAUDE_CONFIG_DIR`"}, "Where your laptop's Claude Code setup is copied from, instead of `~/.claude`."},
 	{[]string{"`CODEX_HOME`"}, "Where `repose mcp forward` reads your Codex config, instead of `~/.codex`."},
-	{[]string{"`VISUAL`, `EDITOR`"}, "The editor for `repose config edit`. Default `vi`."},
 	{[]string{"`WAYLAND_DISPLAY`"}, "On Linux, `repose paste` reads the Wayland clipboard with `wl-paste` when this is set."},
 	{[]string{"`DISPLAY`"}, "Otherwise it reads the X11 clipboard with `xclip`."},
 	{[]string{"`REPOSE_EDITOR`"}, "The editor `repose code` opens: `code`, `cursor`, `zed` or `claude`, over `editor` in config.toml."},

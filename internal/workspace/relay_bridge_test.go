@@ -495,12 +495,12 @@ else:
 	}
 	waitForFile(t, filepath.Join(stateDir, "call1_started"), 3*time.Second)
 
-	// Steer the active turn: Turn 1 cancels as superseded while Turn 2 starts.
+	// Interrupt the active turn: Turn 1 cancels as superseded while Turn 2 starts.
 	if _, err := srv.runner.SendMessage(runCtx, localSlug, td.ID, SendMessageRequest{
-		Text: "steered turn 2",
-		Mode: "steer",
+		Text: "interrupted turn 2",
+		Mode: "interrupt",
 	}); err != nil {
-		t.Fatalf("Steer SendMessage: %v", err)
+		t.Fatalf("Interrupt SendMessage: %v", err)
 	}
 
 	// Wait for Turn 2 to emit completed.
@@ -883,7 +883,7 @@ func TestRelayBridgeEndToEndSpawnWorktreeCeilingAndFormatting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SpawnAs new_worktree: %v", err)
 	}
-	if spawnRes.ThreadID == "" || spawnRes.PeerID == "" || spawnRes.Agent != "codex" || spawnRes.Branch != "feat/fix-auth-race" || spawnRes.Status != sample.StateWorking || spawnRes.Subscribed {
+	if spawnRes.ThreadID == "" || spawnRes.PeerID == "" || spawnRes.Agent != "codex" || spawnRes.Branch != "feat/fix-auth-race" || spawnRes.Status != sample.StateWorking || !spawnRes.Subscribed || !spawnRes.Subagent || spawnRes.ParentThreadID != lead.ID {
 		t.Fatalf("unexpected spawnRes: %+v", spawnRes)
 	}
 	if spawnRes.Model == "gemini-3-pro" {
@@ -908,9 +908,10 @@ func TestRelayBridgeEndToEndSpawnWorktreeCeilingAndFormatting(t *testing.T) {
 		t.Fatalf("expected [spawned by ...] model prompt, got %q", formatted)
 	}
 
-	// 2. Same-brand spawn inherits lead's model when model is omitted.
+	// 2. Same-brand top-level spawn inherits lead's model when model is omitted.
 	sameRes, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
-		Title: "Same brand worker",
+		Title:    "Same brand worker",
+		TopLevel: true,
 	})
 	if err != nil {
 		t.Fatalf("SpawnAs same brand: %v", err)
@@ -947,11 +948,13 @@ func TestRelayBridgeEndToEndSpawnWorktreeCeilingAndFormatting(t *testing.T) {
 	}
 	if _, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
 		AccessMode: "full",
+		TopLevel:   true,
 	}); relay.AsRefusal(err).Code != relay.CodeAccessEscalation {
 		t.Fatalf("expected live access_mode_escalation after lead switched to plan, got %v", err)
 	}
 	inheritedPlan, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
-		Title: "Inherited Plan Thread",
+		Title:    "Inherited Plan Thread",
+		TopLevel: true,
 	})
 	if err != nil {
 		t.Fatalf("expected omitted access_mode after live downgrade to inherit plan, got %v", err)
@@ -1140,10 +1143,11 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		t.Fatalf("expected 4 relay tools from real binary, got %d: %v", len(tools), tools)
 	}
 
-	// 3. Call agent_spawn over real MCP stdio with new_worktree=true + request_id + default notify=false!
-	spawnOut, isErr := callTool(3, "agent_spawn", map[string]any{
+	// 3. Call delegate_task over real MCP stdio with new_worktree=true + request_id (subagent default: subagent=true, notify=true)!
+	spawnOut, isErr := callTool(3, "delegate_task", map[string]any{
 		"agent":        "codex",
 		"title":        "Live Auth Fix",
+		"role":         "builder",
 		"prompt":       "Audit token refresh and add regression coverage.",
 		"new_worktree": true,
 		"branch":       "feat/live-auth-fix",
@@ -1151,20 +1155,21 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		"request_id":   "live-spawn-001",
 	})
 	if isErr {
-		t.Fatalf("agent_spawn error: %s", spawnOut)
+		t.Fatalf("delegate_task error: %s", spawnOut)
 	}
 	var sr relay.SpawnResult
 	if err := json.Unmarshal([]byte(spawnOut), &sr); err != nil {
 		t.Fatalf("unmarshal SpawnResult: %v (%s)", err, spawnOut)
 	}
-	if sr.ThreadID == "" || sr.PeerID == "" || sr.Branch != "feat/live-auth-fix" || sr.Status != sample.StateWorking || sr.Subscribed {
+	if sr.ThreadID == "" || sr.PeerID == "" || sr.Branch != "feat/live-auth-fix" || sr.Status != sample.StateWorking || !sr.Subscribed || !sr.Subagent || sr.ParentThreadID != leadID || sr.Role != "builder" {
 		t.Fatalf("unexpected SpawnResult: %+v", sr)
 	}
 
 	// 4. Verify idempotent replay returns same thread_id with replayed=true.
-	replayOut, isErr := callTool(4, "agent_spawn", map[string]any{
+	replayOut, isErr := callTool(4, "delegate_task", map[string]any{
 		"agent":        "codex",
 		"title":        "Live Auth Fix",
+		"role":         "builder",
 		"prompt":       "Audit token refresh and add regression coverage.",
 		"new_worktree": true,
 		"branch":       "feat/live-auth-fix",
@@ -1172,7 +1177,7 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		"request_id":   "live-spawn-001",
 	})
 	if isErr {
-		t.Fatalf("replay agent_spawn error: %s", replayOut)
+		t.Fatalf("replay delegate_task error: %s", replayOut)
 	}
 	var rr relay.SpawnResult
 	if err := json.Unmarshal([]byte(replayOut), &rr); err != nil || !rr.Replayed || rr.ThreadID != sr.ThreadID {
@@ -1184,21 +1189,21 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		t.Fatalf("git worktree list missing feat/live-auth-fix:\n%s", wtList)
 	}
 
-	// 6. Verify agents_list immediately sees the newly spawned thread.
+	// 6. Verify agents_list immediately sees the newly delegated subagent with parent_thread_id and is_subagent.
 	agentsOut, isErr := callTool(5, "agents_list", map[string]any{})
-	if isErr || !strings.Contains(agentsOut, sr.ThreadID) {
-		t.Fatalf("agents_list missing %s: err=%v out=%s", sr.ThreadID, isErr, agentsOut)
+	if isErr || !strings.Contains(agentsOut, sr.ThreadID) || !strings.Contains(agentsOut, `"is_subagent":true`) {
+		t.Fatalf("agents_list missing delegated subagent %s: err=%v out=%s", sr.ThreadID, isErr, agentsOut)
 	}
 
-	// 7. Verify Workspace HTTP API shows PeerOrigin.IsSpawn=true on Turn 0.
+	// 7. Verify Workspace HTTP API shows PeerOrigin.IsSpawn=true and subagent fields on Turn 0.
 	tdResp, err := http.Get(ts.URL + "/api/v1/machines/" + localSlug + "/threads/" + sr.ThreadID)
 	if err != nil {
-		t.Fatalf("GET spawned thread: %v", err)
+		t.Fatalf("GET delegated thread: %v", err)
 	}
 	tdBytes, _ := io.ReadAll(tdResp.Body)
 	_ = tdResp.Body.Close()
-	if !strings.Contains(string(tdBytes), `"is_spawn":true`) {
-		t.Fatalf("spawned thread JSON missing is_spawn:true:\n%s", string(tdBytes))
+	if !strings.Contains(string(tdBytes), `"is_spawn":true`) || !strings.Contains(string(tdBytes), `"is_subagent":true`) {
+		t.Fatalf("delegated thread JSON missing is_spawn/is_subagent:\n%s", string(tdBytes))
 	}
 
 	// 8. Verify live Plan downgrade blocks full escalation and inherits plan when omitted.
@@ -1211,12 +1216,12 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 	}
 	_ = patchResp.Body.Close()
 
-	escOut, isErr := callTool(6, "agent_spawn", map[string]any{"access_mode": "full"})
+	escOut, isErr := callTool(6, "delegate_task", map[string]any{"access_mode": "full", "top_level": true})
 	if !isErr || !strings.Contains(escOut, "cannot spawn a full thread from a plan thread") {
 		t.Fatalf("expected escalation refusal, got err=%v out=%s", isErr, escOut)
 	}
 
-	planOut, isErr := callTool(7, "agent_spawn", map[string]any{"title": "Read-only child"})
+	planOut, isErr := callTool(7, "delegate_task", map[string]any{"title": "Read-only child", "top_level": true})
 	if isErr || !strings.Contains(planOut, `"access_mode":"plan"`) || !strings.Contains(planOut, `"status":"idle"`) {
 		t.Fatalf("expected inherited plan idle child, got err=%v out=%s", isErr, planOut)
 	}
@@ -1234,14 +1239,14 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		t.Fatalf("agent_send to spawned thread failed: err=%v out=%s", isErr, sendOut)
 	}
 
-	// 10. Opt-in notify=true spawn delivers turn_ended to real agent_wait over MCP stdio!
-	watchOut, isErr := callTool(9, "agent_spawn", map[string]any{
+	// 10. Default subagent delegation delivers turn_ended to real agent_wait over MCP stdio!
+	watchOut, isErr := callTool(9, "delegate_task", map[string]any{
 		"title":  "Watched worker",
+		"role":   "reviewer",
 		"prompt": "Finish quick task",
-		"notify": true,
 	})
-	if isErr || !strings.Contains(watchOut, `"subscribed":true`) {
-		t.Fatalf("notify=true spawn failed: err=%v out=%s", isErr, watchOut)
+	if isErr || !strings.Contains(watchOut, `"subscribed":true`) || !strings.Contains(watchOut, `"subagent":true`) {
+		t.Fatalf("subagent delegation failed: err=%v out=%s", isErr, watchOut)
 	}
 	var watchSR relay.SpawnResult
 	if err := json.Unmarshal([]byte(watchOut), &watchSR); err != nil {
@@ -1252,9 +1257,9 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 		"timeout_s": 10,
 	})
 	if isErr || !strings.Contains(waitOut, `"kind":"turn_ended"`) || !strings.Contains(waitOut, watchSR.PeerID) {
-		t.Fatalf("expected turn_ended from notify=true spawned thread, got err=%v out=%s", isErr, waitOut)
+		t.Fatalf("expected turn_ended from delegated subagent, got err=%v out=%s", isErr, waitOut)
 	}
 
-	t.Logf("LIVE MCP BINARY E2E PASSED: spawned=%s (branch=%s), planChild=%s, watched=%s (turn_ended=%s)",
+	t.Logf("LIVE MCP BINARY E2E PASSED: delegated=%s (branch=%s), planChild=%s, watched=%s (turn_ended=%s)",
 		sr.ThreadID, sr.Branch, planSR.ThreadID, watchSR.ThreadID, waitOut)
 }

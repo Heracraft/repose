@@ -14,6 +14,7 @@
 		| 'snowflake'
 		| 'clock'
 		| 'check'
+		| 'check-square'
 		| 'x'
 		| 'chevron-left'
 		| 'chevron-right'
@@ -155,6 +156,9 @@
 		<path d="M8 4.75V8l2.25 1.5" />
 	{:else if name === 'check'}
 		<path d="M3.25 8.25 6.5 11.5 12.75 4.75" />
+	{:else if name === 'check-square'}
+		<rect x="2.5" y="2.5" width="11" height="11" rx="2.25" />
+		<path d="M5.25 8.25 7.25 10.25 10.75 6" />
 	{:else if name === 'x'}
 		<path d="M4 4l8 8M12 4l-8 8" />
 	{:else if name === 'chevron-left'}

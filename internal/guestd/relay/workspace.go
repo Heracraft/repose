@@ -59,20 +59,25 @@ type Caller struct {
 }
 
 // WorkspacePeer describes one active (non-archived, non-deleted) Workspace thread
-// synchronized from repose-workspace to guestd (DECISIONS I-2340).
+// synchronized from repose-workspace to guestd (DECISIONS I-2340, I-2632, I-2645).
 type WorkspacePeer struct {
-	ID         string `json:"id"`
-	ThreadID   string `json:"thread_id"`
-	Name       string `json:"name"`
-	Title      string `json:"title,omitempty"`
-	Agent      string `json:"agent"`
-	Dir        string `json:"dir,omitempty"`
-	Branch     string `json:"branch,omitempty"`
-	AccessMode string `json:"access_mode,omitempty"` // plan | supervised | full (I-2604)
-	State      string `json:"state"`                 // idle | working | needs_input
-	ActivePIDs []int  `json:"active_pids,omitempty"`
-	Token      string `json:"token,omitempty"`
-	SpawnGen   uint64 `json:"-"`
+	ID             string `json:"id"`
+	ThreadID       string `json:"thread_id"`
+	ParentThreadID string `json:"parent_thread_id,omitempty"`
+	IsSubagent     bool   `json:"is_subagent,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Name           string `json:"name"`
+	Title          string `json:"title,omitempty"`
+	Agent          string `json:"agent"`
+	Dir            string `json:"dir,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	AccessMode     string `json:"access_mode,omitempty"` // plan | supervised | full (I-2604)
+	State          string `json:"state"`                 // idle | working | needs_input
+	UpdatedAt      string `json:"updated_at,omitempty"`  // RFC3339 last activity timestamp (I-2632)
+	SpawnedBy      string `json:"spawned_by,omitempty"`  // peer ID that created this thread via delegate_task (I-2632)
+	ActivePIDs     []int  `json:"active_pids,omitempty"`
+	Token          string `json:"token,omitempty"`
+	SpawnGen       uint64 `json:"-"`
 }
 
 // WorkspaceDaemonPID identifies a shared harness daemon managed by repose-workspace
@@ -317,6 +322,18 @@ func workspacePeersFingerprint(peers map[string]WorkspacePeer) string {
 		b.WriteString(p.Branch)
 		b.WriteByte('|')
 		b.WriteString(p.Dir)
+		b.WriteByte('|')
+		b.WriteString(p.SpawnedBy)
+		b.WriteByte('|')
+		b.WriteString(p.ParentThreadID)
+		b.WriteByte('|')
+		if p.IsSubagent {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte('|')
+		b.WriteString(p.Role)
 		b.WriteByte('\n')
 	}
 	return b.String()
@@ -353,6 +370,7 @@ func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
 			p.State = sample.StateIdle
 		}
 	}
+	p.UpdatedAt = r.now().UTC().Format(time.RFC3339)
 	r.wsPeers[tid] = p
 	r.wsPeersDigest = workspacePeersFingerprint(r.wsPeers)
 	agent := workspacePeerToRelayAgent(p)
@@ -484,17 +502,22 @@ func workspacePeerToRelayAgent(p WorkspacePeer) sample.RelayAgent {
 	pids := make([]int, len(p.ActivePIDs))
 	copy(pids, p.ActivePIDs)
 	return sample.RelayAgent{
-		ID:       p.ID,
-		Agent:    p.Agent,
-		Name:     p.Name,
-		Title:    p.Title,
-		ThreadID: p.ThreadID,
-		PIDs:     pids,
-		Terminal: TerminalWorkspace,
-		State:    p.State,
-		Reach:    sample.ReachWorkspace,
-		Dir:      p.Dir,
-		Branch:   p.Branch,
+		ID:             p.ID,
+		Agent:          p.Agent,
+		Name:           p.Name,
+		Title:          p.Title,
+		ThreadID:       p.ThreadID,
+		ParentThreadID: p.ParentThreadID,
+		IsSubagent:     p.IsSubagent,
+		SubagentRole:   p.Role,
+		PIDs:           pids,
+		Terminal:       TerminalWorkspace,
+		State:          p.State,
+		Reach:          sample.ReachWorkspace,
+		Dir:            p.Dir,
+		Branch:         p.Branch,
+		UpdatedAt:      p.UpdatedAt,
+		SpawnedBy:      p.SpawnedBy,
 	}
 }
 
@@ -685,9 +708,11 @@ func (r *Relay) IsWorkspaceOwnedPID(pid int) bool {
 	return r.isPIDOwnedByWorkspace(pid, owned)
 }
 
-// allAgents merges the watcher's live tmux/registry agents with registered
-// Workspace threads and deduplicates any raw windowless OS processes that
-// belong to repose-workspace or its managed harnesses (DECISIONS I-2340).
+// allAgents merges the watcher's live agents with registered Workspace threads,
+// deduplicates raw windowless OS processes owned by repose-workspace, and sorts
+// uniformly by live state (working/needs_input first), recency (newest
+// UpdatedAt descending), then name and ID without giving tmux priority over
+// Workspace threads (DECISIONS I-2340, I-2632).
 func (r *Relay) allAgents() []sample.RelayAgent {
 	raw := r.cfg.Source.RelayAgents()
 
@@ -700,13 +725,6 @@ func (r *Relay) allAgents() []sample.RelayAgent {
 	}
 	r.mu.Unlock()
 
-	sort.Slice(wsList, func(i, j int) bool {
-		if wsList[i].Name != wsList[j].Name {
-			return wsList[i].Name < wsList[j].Name
-		}
-		return wsList[i].ThreadID < wsList[j].ThreadID
-	})
-
 	out := make([]sample.RelayAgent, 0, len(raw)+len(wsList))
 	for _, a := range raw {
 		if a.Terminal == "none" && len(ownedPIDs) > 0 && r.isOwnedByWorkspace(a.Proc, ownedPIDs) {
@@ -718,7 +736,55 @@ func (r *Relay) allAgents() []sample.RelayAgent {
 	for _, p := range wsList {
 		out = append(out, workspacePeerToRelayAgent(p))
 	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := relayStateSortRank(out[i].State), relayStateSortRank(out[j].State)
+		if ri != rj {
+			return ri < rj
+		}
+		ti, oki := parsePeerTime(out[i].UpdatedAt)
+		tj, okj := parsePeerTime(out[j].UpdatedAt)
+		if oki && okj && !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if oki != okj {
+			return oki
+		}
+		ni, nj := name(out[i]), name(out[j])
+		if ni != nj {
+			return ni < nj
+		}
+		if out[i].ThreadID != out[j].ThreadID {
+			return out[i].ThreadID < out[j].ThreadID
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
+}
+
+func relayStateSortRank(state string) int {
+	switch state {
+	case sample.StateWorking:
+		return 0
+	case sample.StateNeedsInput:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func parsePeerTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
 }
 
 func (r *Relay) isOwnedByWorkspace(proc string, ownedPIDs map[int]bool) bool {

@@ -14,6 +14,8 @@ import (
 //     changing the host-wide RestSaveAfter default.
 //  2. PauseGuest{Reason: "abuse_cpu", FreezeAfterS: 1} bypasses nextUserTimer so
 //     a hostile user systemd timer cannot defeat the sustained-CPU guard.
+//
+// A trial's own timers count as a paying machine's do (I-2648).
 func TestCloudTrialShortFreezeAfterAndAbuseCPUBypassesUserTimer(t *testing.T) {
 	fh := newFreezeHarness(t)
 	fh.create(gid1)
@@ -58,13 +60,11 @@ func TestCloudTrialShortFreezeAfterAndAbuseCPUBypassesUserTimer(t *testing.T) {
 		t.Fatalf("paid idle pause with user timer: %+v, want refused with %q", idleRes.GetPause(), whyTimerDue)
 	}
 
-	// Unpaid trial idle pause (FreezeAfterS > 0) bypasses user timers so a
-	// 1-minute user systemd timer cannot defeat the 10m/20m trial idle cadence (I-2362).
-	trialIdleRes := fh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid2, Reason: "idle", FreezeAfterS: 600}))
-	if !trialIdleRes.GetPause().GetPaused() {
-		t.Fatalf("trial idle pause with user timer: %+v, want paused", trialIdleRes.GetPause())
+	// So is an unpaid trial's (FreezeAfterS > 0).
+	trialRes := fh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid2, Reason: "idle", FreezeAfterS: 600}))
+	if trialRes.GetPause().GetPaused() || trialRes.GetPause().GetWhyNot() != whyTimerDue {
+		t.Fatalf("trial idle pause with user timer: %+v, want refused with %q", trialRes.GetPause(), whyTimerDue)
 	}
-	fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid2, Reason: "connect"}))
 
 	// abuse_cpu also bypasses the user timer and freezes promptly (FreezeAfterS=1).
 	abuseRes := fh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid2, Reason: PauseReasonAbuseCPU, FreezeAfterS: 1}))
@@ -78,5 +78,21 @@ func TestCloudTrialShortFreezeAfterAndAbuseCPUBypassesUserTimer(t *testing.T) {
 	}
 	if n := fh.m.SaveRests(context.Background()); n != 1 {
 		t.Fatalf("abuse_cpu freeze count = %d, want 1", n)
+	}
+}
+
+// A timer further out lets a trial rest, and the wake is armed on it.
+func TestCloudTrialRestRecordsTheNextTimer(t *testing.T) {
+	fh := newFreezeHarness(t)
+	due := fh.m.d.Now().Add(90 * time.Minute).Truncate(time.Second)
+	fh.gopts.OnExec = timerExec(due)
+	fh.create(gid1)
+	res := fh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid1, Reason: "idle", FreezeAfterS: 600}))
+	if !res.GetPause().GetPaused() {
+		t.Fatalf("trial idle pause: %+v, want paused", res.GetPause())
+	}
+	g := fh.guest(gid1)
+	if g.Resting == nil || !g.Resting.NextTimer.Equal(due) {
+		t.Fatalf("Resting = %+v, want NextTimer %v", g.Resting, due)
 	}
 }

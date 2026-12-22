@@ -75,7 +75,8 @@ func TestRelayThroughSay(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&list)
 	_ = resp.Body.Close()
-	if len(list.Agents) != 2 || list.Agents[0].Name != "claude" || !list.Agents[1].Self {
+	// The caller comes first (DECISIONS I-2632).
+	if len(list.Agents) != 2 || !list.Agents[0].Self || list.Agents[1].Name != "claude" {
 		t.Fatalf("agents = %+v", list.Agents)
 	}
 
@@ -89,7 +90,7 @@ func TestRelayThroughSay(t *testing.T) {
 			typed = call.Argv[2]
 		}
 	}
-	codexID := list.Agents[1].ID
+	codexID := list.Agents[0].ID
 	if !strings.Contains(typed, "repose_pp='[from codex ("+codexID[:9]+")] run the tests") {
 		t.Fatalf("typed:\n%s", typed)
 	}

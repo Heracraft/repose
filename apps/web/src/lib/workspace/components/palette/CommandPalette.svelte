@@ -9,6 +9,7 @@
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
+	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { compactSnippetSegments, type HighlightSegment } from '$lib/workspace/threadSearch';
@@ -217,7 +218,7 @@
 				items.push({
 					id: `machine-wake:${m.slug}`,
 					group: 'Actions',
-					title: m.state === 'stopped' ? `Start ${m.name}` : `Wake ${m.name}`,
+					title: m.state === 'stopped' ? `Start ${m.name}` : `${machineWakeWords(m).verb} ${m.name}`,
 					subtitle: m.state === 'stopped' ? 'Stopped machine' : `${stateLabel} machine`,
 					keywords: `wake start thaw resume ${m.slug} ${m.name}`,
 					tone: isFrozen ? 'ice' : 'none',

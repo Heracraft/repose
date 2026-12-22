@@ -8,6 +8,7 @@ import type {
 	RelayPeerAgent,
 	RelayPeerState,
 	RelayRecipientStatus,
+	ThreadSummary,
 	ToolStep,
 	Turn
 } from './types';
@@ -190,9 +191,9 @@ export function isPeerSpawnToolStep(step: ToolStep | null | undefined): boolean 
 	if (step.kind && step.kind !== 'other') return false;
 	const label = (step.label || '').trim().toLowerCase();
 	return (
-		label.includes('agent_spawn') ||
-		label.includes('agent spawn') ||
-		label.includes('repose-agents: spawn')
+		label.includes('delegate_task') ||
+		label.includes('delegate task') ||
+		label.includes('repose-agents: delegate')
 	);
 }
 
@@ -942,4 +943,69 @@ export function agentMarkFor(kind: AgentKind | string): Mark | undefined {
 
 export function formatPeerAgentKind(kind: AgentKind | string): string {
 	return agentLabel(kind);
+}
+
+function delegatedSubagentRank(t: ThreadSummary): number {
+	if (t.status === 'needs_you' || t.bucket === 'needs_you') return 0;
+	if (t.status === 'working' || t.bucket === 'active') return 1;
+	if (t.status === 'error') return 2;
+	return 3;
+}
+
+/**
+ * Selects active (non-settled) delegated child threads owned by `parentId` on
+ * `machine`, ordered with needs-you and working subagents first, then most
+ * recently updated.
+ */
+export function selectDelegatedSubagents(
+	threads: readonly ThreadSummary[],
+	machine: string | undefined,
+	parentId: string | undefined
+): ThreadSummary[] {
+	if (!machine || !parentId) return [];
+	return threads
+		.filter(
+			(t) =>
+				t.machine === machine &&
+				Boolean(t.is_subagent) &&
+				t.parent_thread_id === parentId &&
+				!t.settled &&
+				t.bucket !== 'settled'
+		)
+		.sort((a, b) => {
+			const ra = delegatedSubagentRank(a);
+			const rb = delegatedSubagentRank(b);
+			if (ra !== rb) return ra - rb;
+			return (b.updated_at || '').localeCompare(a.updated_at || '');
+		});
+}
+
+export function formatDelegatedSubagentsHeading(children: readonly ThreadSummary[]): string {
+	const total = children.length;
+	if (total === 0) return '';
+	let working = 0;
+	let needsYou = 0;
+	let errored = 0;
+	for (const c of children) {
+		if (c.status === 'needs_you' || c.bucket === 'needs_you') needsYou++;
+		else if (c.status === 'working' || c.bucket === 'active') working++;
+		else if (c.status === 'error') errored++;
+	}
+	const noun = (n: number) => (n === 1 ? 'subagent' : 'subagents');
+	if (needsYou > 0 && working > 0) {
+		return `${working} ${noun(working)} working · ${needsYou} needs you`;
+	}
+	if (needsYou > 0) {
+		return `${needsYou} ${noun(needsYou)} needs you`;
+	}
+	if (working > 0) {
+		const done = total - working - errored;
+		return done > 0
+			? `${working} ${noun(working)} working · ${done} done`
+			: `${working} ${noun(working)} working`;
+	}
+	if (errored > 0) {
+		return `${total} ${noun(total)} · ${errored} failed`;
+	}
+	return `${total} ${noun(total)} done`;
 }

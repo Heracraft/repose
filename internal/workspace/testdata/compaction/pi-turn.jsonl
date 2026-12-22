@@ -1,0 +1,7 @@
+{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking"},{"type":"text","text":"yes"}],"provider":"deepseek","model":"deepseek-flash","usage":{"input":173,"output":13,"cacheRead":4096,"cacheWrite":0,"reasoning":11,"totalTokens":4282},"stopReason":"stop","rawStopReason":"stop","thinkingLevel":"low"}}
+{"type":"turn_end"}
+{"type":"agent_end","willRetry":false}
+{"type":"agent_settled","aborted":false}

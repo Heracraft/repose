@@ -1,3 +1,6 @@
+import { wakeWords, type WakeTier } from '$lib/frozen';
+import { isCompacting } from './compaction';
+import { heldRow } from './usageLimits';
 import type {
 	Machine,
 	PendingApproval,
@@ -56,6 +59,13 @@ export interface ResolvedThreadStatus {
 	label: string;
 	elapsedLabel?: string;
 	relativeLabel: string;
+	/** The work is a context compaction: the row names it and shows no time. */
+	compacting?: boolean;
+	/**
+	 * A usage limit holds the thread: the row says what it waits for, in a
+	 * narrow slot and as one line, for as long as the hold lasts.
+	 */
+	held?: { short: string; line: string; needsPerson: boolean };
 }
 
 export interface CollapsedAttention {
@@ -69,7 +79,13 @@ export interface StatusContext {
 	nowMs: number;
 	activeThreadKey?: string;
 	wakingThreadKey?: string;
+	/** The tier its machine comes back from; picks Resuming, Thawing or Starting. */
+	wakingTier?: WakeTier;
 	pendingApprovals: PendingApproval[];
+	/** The thread's machine is stopped: it continues nothing until the person starts it. */
+	isThreadStopped?: (thread: ThreadSummary) => boolean;
+	/** The clock of the thread's machine, when the daemon has said it. */
+	machineNowMs?: (thread: ThreadSummary) => number;
 	isThreadResting?: (thread: ThreadSummary) => boolean;
 	visitedAt: Record<string, number>;
 	workingSince: Record<string, number>;
@@ -541,28 +557,57 @@ export function resolvePrunableMachines(
 	return prunable;
 }
 
+function machineOfThreadKey(key: string): string {
+	const colon = key.indexOf(':');
+	return colon > 0 ? key.slice(0, colon) : '';
+}
+
+/** Every thread key the sidebar state holds, in a group or a timestamp map. */
+export function sidebarOrgThreadKeys(state: SidebarOrgState): Set<string> {
+	return new Set([
+		...state.groups.flatMap((g) => g.threadKeys),
+		...Object.keys(state.visitedAt),
+		...Object.keys(state.workingSince),
+		...Object.keys(state.completedUnseenAt)
+	]);
+}
+
 /**
- * Removes thread keys that no longer exist. When `loadedMachines` is provided,
- * only keys belonging to machines in that set are pruned (preserving saved
- * references for stopped/resting/unloaded/failed machines).
+ * The saved keys a machine's thread list proves deleted: held before the list
+ * was requested, and absent from it. A key saved after the request may name a
+ * thread newer than the list, so its absence proves nothing. Machines outside
+ * `listedMachines` keep what `prevGone` said about them.
  */
-export function pruneStaleThreadKeys(
+export function resolveGoneThreadKeys(
+	prevGone: ReadonlySet<string>,
+	keysBeforeList: ReadonlySet<string>,
+	listed: readonly Pick<ThreadSummary, 'machine' | 'id'>[],
+	listedMachines: readonly string[]
+): Set<string> {
+	const machines = new Set(listedMachines);
+	const live = new Set(listed.map(threadKeyOf));
+	const gone = new Set([...prevGone].filter((k) => !machines.has(machineOfThreadKey(k))));
+	for (const key of keysBeforeList) {
+		if (machines.has(machineOfThreadKey(key)) && !live.has(key)) gone.add(key);
+	}
+	return gone;
+}
+
+/**
+ * Removes the thread keys in `goneThreadKeys` (`resolveGoneThreadKeys`) that
+ * belong to `loadedMachines`, so saved references for stopped, resting,
+ * unloaded and failed machines stay.
+ */
+export function pruneGoneThreadKeys(
 	state: SidebarOrgState,
-	liveThreadKeys: Set<string>,
-	loadedMachines?: Set<string>
+	goneThreadKeys: ReadonlySet<string>,
+	loadedMachines: ReadonlySet<string>
 ): SidebarOrgState {
-	if (loadedMachines && loadedMachines.size === 0) {
+	if (goneThreadKeys.size === 0 || loadedMachines.size === 0) {
 		return state;
 	}
-	const isStale = (key: string): boolean => {
-		if (liveThreadKeys.has(key)) return false;
-		if (loadedMachines) {
-			const colon = key.indexOf(':');
-			const machine = colon > 0 ? key.slice(0, colon) : '';
-			if (!loadedMachines.has(machine)) return false;
-		}
-		return true;
-	};
+	const isStale = (key: string): boolean =>
+		goneThreadKeys.has(key) && loadedMachines.has(machineOfThreadKey(key));
 
 	let changed = false;
 	const groups = state.groups.map((g) => {
@@ -797,7 +842,27 @@ export function resolveThreadStatus(
 		}
 	}
 
-	// 2. Failed / unseen error (red, clears once visited) -- never recedes
+	// 2a. Held by a usage limit: neither failed nor finished. The row keeps
+	// saying what it waits for after a visit, and on a resting machine too,
+	// where the daemon's timer still continues it. Calm: many threads can
+	// share one account's limit.
+	if (!thread.settled && !isWaking) {
+		const held = heldRow(thread, ctx.machineNowMs?.(thread) ?? ctx.nowMs, {
+			machineStopped: ctx.isThreadStopped?.(thread)
+		});
+		if (held) {
+			return {
+				kind: 'idle',
+				priority: STATUS_PRIORITY.idle,
+				recede: 'subtle',
+				label: held.line,
+				relativeLabel,
+				held
+			};
+		}
+	}
+
+	// 2b. Failed / unseen error (red, clears once visited) -- never recedes
 	if (!isResting && !thread.settled && thread.status === 'error') {
 		const seenAfterError =
 			visitedMs !== undefined && Number.isFinite(updatedMs) && visitedMs >= updatedMs;
@@ -817,11 +882,22 @@ export function resolveThreadStatus(
 		const startedAt =
 			ctx.workingSince[key] ??
 			(Number.isFinite(updatedMs) && updatedMs <= ctx.nowMs ? updatedMs : ctx.nowMs);
+		// The thread keeps the compaction's clock; a row says only that one runs.
+		if (!isWaking && isCompacting(thread)) {
+			return {
+				kind: 'working',
+				priority: STATUS_PRIORITY.working,
+				recede: 'subtle',
+				label: 'Compacting',
+				relativeLabel,
+				compacting: true
+			};
+		}
 		return {
 			kind: 'working',
 			priority: STATUS_PRIORITY.working,
 			recede: 'subtle',
-			label: isWaking ? 'Waking' : 'Working',
+			label: isWaking ? wakeWords(ctx.wakingTier).doing : 'Working',
 			elapsedLabel: formatElapsedShort(startedAt, ctx.nowMs),
 			relativeLabel
 		};
@@ -1247,7 +1323,10 @@ export function resolveThreadDetailLine(
 ): string {
 	const line = (thread.status_line ?? '').trim();
 	if (status.kind === 'working') return line;
-	if (status.kind === 'failed') return (thread.last_error ?? '').trim() || line || status.label;
+	if (status.kind === 'failed') {
+		return (thread.last_error ?? '').trim() || line || status.label;
+	}
+	if (status.held) return status.held.line;
 	if (status.kind === 'approval' || status.kind === 'input') return line || status.label;
 	return '';
 }
@@ -1352,8 +1431,10 @@ export function resolveSidebarKeyAction(
 
 /**
  * Recovers focus when a focused row disappears or moves shelves:
- * 1. If the same node ID still exists in the updated list, keep focus on it.
- * 2. Otherwise fall back to the same index (clamped) or its parent header.
+ * 1. If the same node ID still exists in the updated list (unless it moved into the Done shelf),
+ *    keep focus on it.
+ * 2. Otherwise fall back to the nearest sibling under the same parent, the parent header,
+ *    or the same index (clamped) without jumping into the Done shelf while other nodes remain.
  */
 export function resolveFocusRecovery(
 	prevNodes: SidebarNavNode[],
@@ -1361,21 +1442,36 @@ export function resolveFocusRecovery(
 	focusedId: string | null
 ): string | null {
 	if (!focusedId || nextNodes.length === 0) return null;
-	if (nextNodes.some((n) => n.id === focusedId)) {
+	const prevIdx = prevNodes.findIndex((n) => n.id === focusedId);
+	const prevNode = prevIdx >= 0 ? prevNodes[prevIdx] : undefined;
+	const nextSame = nextNodes.find((n) => n.id === focusedId);
+	const movedIntoSettled =
+		prevNode !== undefined &&
+		prevNode.parentId !== 'shelf:settled' &&
+		nextSame?.parentId === 'shelf:settled';
+	if (nextSame && !movedIntoSettled) {
 		return focusedId;
 	}
-	const prevIdx = prevNodes.findIndex((n) => n.id === focusedId);
-	if (prevIdx >= 0) {
-		const prevNode = prevNodes[prevIdx];
+	if (prevIdx >= 0 && prevNode) {
 		if (prevNode.parentId) {
-			const sameParentSibling = nextNodes.find((n) => n.parentId === prevNode.parentId);
-			if (sameParentSibling) return sameParentSibling.id;
+			const prevSiblings = prevNodes.filter((n) => n.parentId === prevNode.parentId);
+			const prevSiblingIdx = prevSiblings.findIndex((n) => n.id === focusedId);
+			const nextSiblings = nextNodes.filter((n) => n.parentId === prevNode.parentId);
+			if (nextSiblings.length > 0) {
+				const targetSiblingIdx = Math.min(Math.max(prevSiblingIdx, 0), nextSiblings.length - 1);
+				return nextSiblings[targetSiblingIdx].id;
+			}
 			if (nextNodes.some((n) => n.id === prevNode.parentId)) {
 				return prevNode.parentId;
 			}
 		}
-		const clampedIdx = Math.min(prevIdx, nextNodes.length - 1);
-		return nextNodes[clampedIdx].id;
+		const nonSettledNext =
+			prevNode.parentId !== 'shelf:settled'
+				? nextNodes.filter((n) => n.id !== 'shelf:settled' && n.parentId !== 'shelf:settled')
+				: nextNodes;
+		const pool = nonSettledNext.length > 0 ? nonSettledNext : nextNodes;
+		const clampedIdx = Math.min(prevIdx, pool.length - 1);
+		return pool[clampedIdx].id;
 	}
 	return nextNodes[0].id;
 }

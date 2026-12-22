@@ -43,11 +43,11 @@ test.describe('Freeze-on-Swap end-to-end (Dashboard + Workspace)', () => {
 		await setResting(repoB.id, 15, 'frozen');
 		await setBilling({ mode: 'active', plan: 'solo' });
 
-		// 1. Dashboard /projects: clicking Wake on frozen repo-b hits plan_limit and offers Freeze repo-a & open repo-b.
+		// 1. Dashboard /projects: clicking Thaw on frozen repo-b hits plan_limit and offers Freeze repo-a & open repo-b.
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await page.goto('/projects');
 
-		const wakeBtnB = page.getByRole('button', { name: `Wake ${repoB.name}` });
+		const wakeBtnB = page.getByRole('button', { name: `Thaw ${repoB.name}` });
 		await expect(wakeBtnB).toBeVisible();
 		await wakeBtnB.click();
 
@@ -68,9 +68,9 @@ test.describe('Freeze-on-Swap end-to-end (Dashboard + Workspace)', () => {
 		expect(pA1?.resting?.tier).toBe('frozen');
 		expect(pB1?.resting ?? null).toBeNull();
 
-		// 2. Dashboard /projects/[id] (ProjectFrame): opening frozen repo-a and clicking Wake offers Freeze repo-b & open repo-a.
+		// 2. Dashboard /projects/[id] (ProjectFrame): opening frozen repo-a and clicking Thaw offers Freeze repo-b & open repo-a.
 		await page.goto(`/projects/${repoA.id}`);
-		const wakeBtnFrame = page.getByRole('button', { name: 'Wake' }).first();
+		const wakeBtnFrame = page.getByRole('button', { name: 'Thaw' }).first();
 		await expect(wakeBtnFrame).toBeVisible();
 		await wakeBtnFrame.click();
 
@@ -92,8 +92,8 @@ test.describe('Freeze-on-Swap end-to-end (Dashboard + Workspace)', () => {
 		// 3. Workspace /workspace/[slug]: opening frozen repo-b shows the monochrome-first Freeze-on-Swap card.
 		await page.goto(`/workspace/${repoB.slug}`);
 
-		// Wait for the frozen banner's Wake button and click it to trigger plan_limit -> Freeze-on-Swap.
-		const wakeWorkspaceBtn = page.getByRole('button', { name: 'Wake', exact: true });
+		// Wait for the frozen banner's Thaw button and click it to trigger plan_limit -> Freeze-on-Swap.
+		const wakeWorkspaceBtn = page.getByRole('button', { name: 'Thaw', exact: true });
 		await expect(wakeWorkspaceBtn).toBeVisible({ timeout: 10000 });
 		await wakeWorkspaceBtn.click();
 

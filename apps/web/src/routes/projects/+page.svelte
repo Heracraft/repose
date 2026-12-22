@@ -545,10 +545,10 @@
 
 	function actionWord(p: Project, a: RowAction): string {
 		if (pending[p.id] === 'stop') return 'Stopping…';
-		if (pending[p.id] === 'wake') return 'Waking…';
+		if (pending[p.id] === 'wake') return 'Thawing…';
 		if (pending[p.id] === 'start') return p.state === 'running' ? 'Restarting…' : 'Starting…';
 		if (a === 'stop') return 'Stop';
-		if (a === 'wake') return 'Wake';
+		if (a === 'wake') return 'Thaw';
 		return p.state === 'running' ? 'Restart' : 'Start';
 	}
 
@@ -708,7 +708,6 @@
 		named={page.url.searchParams.get('name') ?? undefined}
 		room={planRoom(billingStore.mode, billingStore.info, projects)}
 		machines={projects ?? []}
-		runtime={me?.new_machine_runtime}
 		hostedAllowed={me?.billing.plan !== 'own'}
 		cloudTrial={me?.billing.cloud_trial}
 		onstop={(id) => {

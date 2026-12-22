@@ -6,7 +6,8 @@
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import {
 		isTransitionalStateLabel,
-		machineStateLabel as sharedMachineStateLabel
+		machineStateLabel as sharedMachineStateLabel,
+		machineWakeWords
 	} from '$lib/workspace/machineState';
 	import {
 		assignThreadToGroup,
@@ -46,13 +47,21 @@
 		threadsInScope,
 		type InboxScope
 	} from '$lib/workspace/inboxScope.svelte';
+	import {
+		inboxBulkSelect,
+		settleThreadsInBulk,
+		ThreadBulkSelect
+	} from '$lib/workspace/bulkSelect.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		Machine,
 		ThreadSummary
 	} from '$lib/workspace/types';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
+	import BulkActionBar from './BulkActionBar.svelte';
+	import BulkSelectStrip from './BulkSelectStrip.svelte';
 	import Icons from './Icons.svelte';
 	import ThreadMarks from './ThreadMarks.svelte';
 
@@ -146,8 +155,14 @@
 	let statusCtx = $derived<StatusContext>({
 		nowMs: workspaceStore.nowMs,
 		wakingThreadKey,
+		wakingTier: workspaceStore.wakingState?.tier,
 		pendingApprovals: workspaceStore.allPendingApprovals,
 		isThreadResting: (t) => workspaceStore.isThreadCachedResting(t),
+		machineNowMs: (t) => usageAccounts.now(t.machine, workspaceStore.nowMs),
+		isThreadStopped: (t) => {
+			const state = workspaceStore.machines.find((m) => m.slug === t.machine)?.state;
+			return state === 'stopped' || state === 'destroyed';
+		},
 		visitedAt: orgState.visitedAt,
 		workingSince: orgState.workingSince,
 		completedUnseenAt: orgState.completedUnseenAt
@@ -270,6 +285,68 @@
 		return sharedMachineStateLabel(m, workspaceStore.wakingTierFor(m.slug));
 	}
 
+	// ---------- Select mode (DECISIONS I-2632) ----------
+
+	// Every thread in the current scope whose machine runs; a daemon that is not
+	// running cannot mark done or delete.
+	let bulkSelectable = $derived(
+		listThreads.filter((t) => !workspaceStore.isThreadCachedResting(t))
+	);
+	let bulkOrderedKeys = $derived.by<string[]>(() => {
+		const allowed: Record<string, true> = {};
+		for (const t of bulkSelectable) allowed[threadKeyOf(t)] = true;
+		const rows = [
+			...inboxShelves.pinned,
+			...inboxShelves.working,
+			...inboxShelves.unread,
+			...idlePage.visible,
+			...(settledExpanded ? settledPage.visible : [])
+		];
+		return rows.map(threadKeyOf).filter((key) => allowed[key]);
+	});
+
+	const bulk = new ThreadBulkSelect({
+		selectable: () => bulkSelectable,
+		orderedKeys: () => bulkOrderedKeys,
+		// The inbox replaces the thread on a phone, so no thread is open to protect.
+		activeThreadKey: () => undefined,
+		readOrg: () => freshOrg(),
+		commitOrg: (next) => commitOrg(next),
+		reveal: (_keys, kind) => {
+			if (kind === 'done') {
+				settledExpanded = true;
+				settledLimit = Math.max(settledLimit, inboxShelves.settled.length);
+			} else {
+				idleLimit = Math.max(idleLimit, inboxShelves.idle.length);
+			}
+		},
+		onEnter: () => {
+			actionThreadKey = null;
+			actionGroupId = null;
+			sheetRenaming = false;
+			closeScopeMenu();
+		}
+	});
+
+	// The inbox header holds the Select and Cancel button.
+	$effect(() => {
+		inboxBulkSelect.current = bulk;
+		return () => {
+			bulk.exit();
+			if (inboxBulkSelect.current === bulk) inboxBulkSelect.current = null;
+		};
+	});
+
+	$effect(() => {
+		bulk.prune();
+	});
+
+	// The phone's back gesture leaves Select mode.
+	$effect(() => {
+		if (!bulk.active) return;
+		return transientOverlayRegistry.register(() => bulk.exit());
+	});
+
 	function commitCreateGroup(): void {
 		const trimmed = newGroupDraft.trim();
 		creatingGroup = false;
@@ -358,6 +435,17 @@
 	});
 
 	function handleWindowKey(e: KeyboardEvent): void {
+		if (
+			e.key === 'Escape' &&
+			bulk.active &&
+			!inboxScope.menuOpen &&
+			!actionThreadKey &&
+			!actionGroupId &&
+			!pendingDeleteThread
+		) {
+			if (bulk.handleEscape()) e.preventDefault();
+			return;
+		}
 		if (e.key === 'Escape' && inboxScope.menuOpen && !actionThreadKey && !actionGroupId) {
 			e.preventDefault();
 			closeScopeMenu();
@@ -469,24 +557,7 @@
 		const members = allOpenThreads.filter(
 			(t) => group.threadKeys.includes(threadKeyOf(t)) && !workspaceStore.isThreadCachedResting(t)
 		);
-		if (members.length === 0) return;
-		let settledCount = 0;
-		let failedCount = 0;
-		for (const t of members) {
-			try {
-				await workspaceStore.updateThreadSettings({ settled: true }, t.machine, t.id);
-				settledCount += 1;
-			} catch {
-				failedCount += 1;
-			}
-		}
-		if (settledCount > 0 && failedCount === 0) {
-			toast(`Marked ${settledCount} ${settledCount === 1 ? 'thread' : 'threads'} done`);
-		} else if (settledCount > 0 && failedCount > 0) {
-			toast.error(`Marked ${settledCount} done; ${failedCount} failed`);
-		} else if (failedCount > 0) {
-			toast.error('Could not mark group threads done');
-		}
+		await settleThreadsInBulk(members.map((t) => ({ machine: t.machine, id: t.id })));
 	}
 
 	function autofocusInput(node: HTMLInputElement): void {
@@ -513,6 +584,14 @@
 		ro.observe(el);
 		return () => ro.disconnect();
 	});
+
+	function handleRowClick(e: MouseEvent, thread: ThreadSummary): void {
+		if (bulk.active) {
+			bulk.handleRowClick(e, threadKeyOf(thread), !workspaceStore.isThreadCachedResting(thread));
+			return;
+		}
+		openThread(thread);
+	}
 
 	function openThread(thread: ThreadSummary): void {
 		closeActionSheet();
@@ -607,7 +686,11 @@
 
 {#snippet threadStatusGlyph(thread: ThreadSummary)}
 	{@const st = resolveThreadStatus(thread, statusCtx)}
-	{#if st.kind === 'approval'}
+	{#if st.held}
+		{#if st.held.needsPerson}
+			<span class="mob-trig-icon" aria-hidden="true"><Icons name="pause" size={13} /></span>
+		{/if}
+	{:else if st.kind === 'approval'}
 		<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
 	{:else if st.kind === 'input'}
 		<span class="ws-status-dot ws-status-dot--input" aria-hidden="true"></span>
@@ -635,13 +718,25 @@
 	{@const showPin = thread.pinned && status.kind !== 'working' && !opts.underPinnedHeader}
 	{@const branch =
 		thread.branch && thread.branch !== 'main' && thread.branch !== 'master' ? thread.branch : ''}
-	<div class="mob-row-wrap" class:mob-row-wrap--done={thread.settled}>
+	{@const selecting = bulk.active}
+	{@const resting = selecting && workspaceStore.isThreadCachedResting(thread)}
+	{@const bulkSelected = selecting && bulk.isSelected(threadKeyOf(thread))}
+	<div
+		class="mob-row-wrap"
+		class:mob-row-wrap--done={thread.settled}
+		class:is-selecting={selecting}
+		class:is-bulk-selected={bulkSelected}
+		class:is-unselectable={resting}
+	>
 		<button
 			type="button"
 			class="mob-row ws-interactive"
 			class:mob-row--indent={opts.indent}
 			class:is-recede-muted={status.recede === 'muted'}
-			onclick={() => openThread(thread)}
+			aria-pressed={selecting && !resting ? bulkSelected : undefined}
+			aria-disabled={resting ? true : undefined}
+			title={resting ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
+			onclick={(e) => handleRowClick(e, thread)}
 		>
 			<span class="mob-row-main">
 				<span class="mob-status-slot" aria-hidden="true">
@@ -657,7 +752,9 @@
 							<ThreadMarks pinned={showPin} subscribed={thread.subscribed} size={11} />
 						</span>
 					{/if}
-					{#if status.kind === 'working' && status.elapsedLabel}
+					{#if status.compacting}
+						<!-- The line under the title says it; the thread keeps the clock. -->
+					{:else if status.kind === 'working' && status.elapsedLabel}
 						<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
 					{:else}
 						<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
@@ -684,7 +781,10 @@
 		<button
 			type="button"
 			class="mob-row-more ws-interactive"
+			class:mob-row-more--off={selecting}
 			aria-label={`Thread actions for ${thread.title || 'Untitled thread'}`}
+			aria-hidden={selecting ? true : undefined}
+			disabled={selecting}
 			onclick={(e) => openThreadSheet(e, thread)}
 		>
 			<Icons name="more" size={15} />
@@ -801,13 +901,16 @@
 {/snippet}
 
 <div class="mob-inbox-wrap" class:has-bottom-overflow={hasBottomOverflow}>
+	{#if bulk.active}
+		<BulkSelectStrip {bulk} variant="inbox" showCancel={false} />
+	{/if}
 	<section
 		class="mob-inbox ws-scroll"
 		aria-label="Inbox"
 		bind:this={scrollEl}
 		onscroll={syncOverflow}
 	>
-		<div class="mob-inbox-body">
+		<div class="mob-inbox-body" class:has-bulk-bar={bulk.active && bulk.count > 0}>
 			{#if approvalsElsewhere > 0}
 				<button
 					type="button"
@@ -1132,7 +1235,7 @@
 							onclick={() => openThread(actionThread)}
 						>
 							<Icons name="play" size={15} />
-							<span>Wake &amp; open</span>
+							<span>{machineWakeWords(machineBySlug(actionThread.machine)).verb} &amp; open</span>
 						</button>
 
 						<div class="mob-sheet-div"></div>
@@ -1379,6 +1482,8 @@
 		</div>
 	{/if}
 
+	<BulkActionBar {bulk} groups={menuGroups} variant="inbox" />
+
 	<ConfirmDialog
 		open={pendingDeleteThread !== null}
 		title="Delete thread?"
@@ -1609,6 +1714,46 @@
 	}
 	.mob-row--indent {
 		padding-left: 28px;
+	}
+
+	/* Select mode: the row is the toggle. A selected row takes the neutral fill, an ink bar
+	   on its left edge and a full-ink title. */
+	.mob-inbox-body.has-bulk-bar {
+		padding-bottom: 96px;
+	}
+	.mob-row-wrap {
+		transition:
+			background-color 120ms var(--ws-ease-crisp),
+			box-shadow 120ms var(--ws-ease-crisp);
+	}
+	.mob-row-wrap.is-bulk-selected {
+		background: var(--ws-bulk-row-bg);
+		box-shadow: inset 2px 0 0 var(--ws-invert-bg);
+	}
+	.mob-row-wrap.is-selecting .mob-card-title {
+		transition: color 120ms var(--ws-ease-crisp);
+	}
+	.mob-row-wrap.is-bulk-selected .mob-row .mob-card-title {
+		color: var(--ws-ink);
+		font-weight: 500;
+	}
+	.mob-row-wrap.is-selecting.mob-row-wrap--done {
+		opacity: 1;
+	}
+	.mob-row-wrap.is-unselectable {
+		opacity: 0.45;
+	}
+	.mob-row-wrap.is-unselectable .mob-row {
+		cursor: not-allowed;
+	}
+	.mob-row-more--off {
+		visibility: hidden;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.mob-row-wrap,
+		.mob-row-wrap.is-selecting .mob-card-title {
+			transition: none;
+		}
 	}
 
 	.mob-row-main {

@@ -83,8 +83,6 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `POST /projects/:id/resize` | `{volume_bytes}`, larger than the disk is now |
 | `POST /projects/restore` | One of `slug`, `project_id` or `snapshot_id`, with `name?` and `start?` |
 | `POST /projects/:id/snapshots/:sid/restore` | `{as_new_project?, start?}`. Without `as_new_project`, it replaces the stopped project's disk. |
-| `PUT /projects/:id/config` | `{fragment}`, NixOS machines only |
-| `PUT /me/config` | `{fragment}`. `""` removes it. |
 | `PUT /projects/:id/secrets/:name` | `{value}`, base64, at most 64 KB |
 | `PUT /me/secrets/:name` | `{value}`, base64, at most 64 KB |
 | `POST /projects/:id/triggers` | `{name, kind, route?, spec?, zone?, prompt?, prompt_path?, workdir?, agent?, timeout_s?, concurrency?, gate?, dedupe?, notify?, enabled?, allow_start?, stop_after?, catch_up?, headless?}`. `kind` is `route`, with `route` naming a webhook route, or `schedule`, with `spec` such as `daily 03:00`. Sending an existing name changes only the fields you send. |

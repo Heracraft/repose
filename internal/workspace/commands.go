@@ -122,7 +122,7 @@ func parseOptionalAgentKind(raw string) AgentKind {
 func isWorkspaceBuiltinSlash(name string) bool {
 	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "/")) {
 	case "plan", "compact", "clear", "model", "side", "btw", "aside", "browser",
-		"new", "preview", "refresh", "wake", "freeze", "snapshot", "done", "settle",
+		"new", "preview", "refresh", "thaw", "wake", "freeze", "snapshot", "done", "settle",
 		"ask", "supervised", "default", "yolo", "full", "auto", "effort", "thinking",
 		"zoom", "skills":
 		return true
@@ -1109,13 +1109,6 @@ func endsWithAbbrev(prefix string) bool {
 }
 
 const (
-	compactedSummaryMaxTotalBytes     = 8 * 1024
-	compactedSummaryMaxTurns          = 16
-	compactedSummaryRecentUserBytes   = 600
-	compactedSummaryRecentAsstBytes   = 1200
-	compactedSummaryOlderUserBytes    = 240
-	compactedSummaryOlderAsstBytes    = 360
-	compactedSummaryMaxEditedFilesLen = 240
 	// collapseInlineScanLimit caps raw bytes scanned linearly before falling back
 	// to head+tail slicing on multi-megabyte pathological inputs.
 	collapseInlineScanLimit = 64 * 1024
@@ -1235,155 +1228,6 @@ func joinEditedFilesBounded(files []string, maxBytes int) string {
 		}
 		b.WriteString(clean)
 		included++
-	}
-	return b.String()
-}
-
-func buildCompactedThreadSummary(turns []Turn, instructions string) string {
-	var header strings.Builder
-	header.WriteString("Compacted context from earlier turns in this thread")
-	if inst := collapseInlineWhitespace(instructions, 160); inst != "" {
-		header.WriteString(" (focus: ")
-		header.WriteString(inst)
-		header.WriteString(")")
-	}
-	header.WriteString(":\n\n")
-	headerStr := header.String()
-
-	if len(turns) == 0 {
-		return headerStr
-	}
-
-	const compactedSummaryFooter = "\nContinue directly from this compacted context; do not search ~/.repose or local agent transcript logs unless asked."
-	const omittedReserve = 48
-	bodyBudget := compactedSummaryMaxTotalBytes - len(headerStr) - omittedReserve - len(compactedSummaryFooter)
-	if bodyBudget < 512 {
-		bodyBudget = 512
-	}
-
-	type selectedEntry struct {
-		idx   int
-		entry string
-	}
-	selected := make([]selectedEntry, 0, compactedSummaryMaxTurns)
-	usedBytes := 0
-	omittedOlder := false
-	sawSubstantiveAsst := false
-	var scratch strings.Builder
-
-	// Walk newest-first so compaction always retains the latest turns and
-	// stops once the budget, turn cap, or a /clear Fresh session boundary is reached.
-	for i := len(turns) - 1; i >= 0; i-- {
-		t := turns[i]
-		sysNote := strings.TrimSpace(t.SystemNote)
-		trimmedAsst := strings.TrimSpace(t.AssistantMD)
-		isNonSubstantive := isNonSubstantiveAssistant(t, trimmedAsst)
-		isSubstantive := !isNonSubstantive
-		isRecent := len(selected) == 0 || (!sawSubstantiveAsst && isSubstantive)
-
-		userCap := compactedSummaryOlderUserBytes
-		asstCap := compactedSummaryOlderAsstBytes
-		if isRecent {
-			userCap = compactedSummaryRecentUserBytes
-			asstCap = compactedSummaryRecentAsstBytes
-		}
-		p := collapseInlineWhitespace(t.Prompt, userCap)
-		a := collapseInlineWhitespace(t.AssistantMD, asstCap)
-		edited := joinEditedFilesBounded(t.EditedFiles, compactedSummaryMaxEditedFilesLen)
-		stepSummary := ""
-		if sysNote == "Shell command" || (isNonSubstantive && len(t.Steps) > 0) {
-			stepSummary = summarizeTurnStepsForContext(t, 320)
-		}
-		if p == "" && a == "" && edited == "" && stepSummary == "" {
-			if sysNote == "Fresh session" {
-				break
-			}
-			continue
-		}
-
-		if len(selected) >= compactedSummaryMaxTurns {
-			omittedOlder = true
-			break
-		}
-
-		scratch.Reset()
-		if p != "" {
-			scratch.WriteString("- User: ")
-			scratch.WriteString(p)
-			scratch.WriteByte('\n')
-		}
-		if edited != "" {
-			if p == "" {
-				scratch.WriteString("- Edited: ")
-			} else {
-				scratch.WriteString("  Edited: ")
-			}
-			scratch.WriteString(edited)
-			scratch.WriteByte('\n')
-		}
-		if stepSummary != "" {
-			if p == "" && edited == "" {
-				scratch.WriteString("- Tools: ")
-			} else {
-				scratch.WriteString("  Tools: ")
-			}
-			scratch.WriteString(stepSummary)
-			scratch.WriteByte('\n')
-		}
-		if a != "" {
-			if p == "" && edited == "" && stepSummary == "" {
-				scratch.WriteString("- Assistant: ")
-			} else {
-				scratch.WriteString("  Assistant: ")
-			}
-			scratch.WriteString(a)
-			scratch.WriteByte('\n')
-		}
-		entry := scratch.String()
-		if len(selected) > 0 && usedBytes+len(entry) > bodyBudget {
-			omittedOlder = true
-			break
-		}
-		if isSubstantive {
-			sawSubstantiveAsst = true
-		}
-		selected = append(selected, selectedEntry{idx: i, entry: entry})
-		usedBytes += len(entry)
-
-		if sysNote == "Fresh session" {
-			break
-		}
-	}
-
-	var b strings.Builder
-	b.Grow(len(headerStr) + omittedReserve + usedBytes)
-	b.WriteString(headerStr)
-	if len(selected) > 0 {
-		if omittedOlder {
-			firstIdx := selected[len(selected)-1].idx
-			// Count only non-empty turns after the most recent /clear Fresh session boundary.
-			omittedCount := 0
-			for i := firstIdx - 1; i >= 0; i-- {
-				if strings.TrimSpace(turns[i].SystemNote) == "Fresh session" {
-					if strings.TrimSpace(turns[i].Prompt) != "" || strings.TrimSpace(turns[i].AssistantMD) != "" || len(turns[i].EditedFiles) > 0 {
-						omittedCount++
-					}
-					break
-				}
-				if strings.TrimSpace(turns[i].Prompt) != "" || strings.TrimSpace(turns[i].AssistantMD) != "" || len(turns[i].EditedFiles) > 0 {
-					omittedCount++
-				}
-			}
-			if omittedCount == 1 {
-				b.WriteString("(1 earlier turn summarized out)\n")
-			} else if omittedCount > 1 {
-				fmt.Fprintf(&b, "(%d earlier turns summarized out)\n", omittedCount)
-			}
-		}
-		for i := len(selected) - 1; i >= 0; i-- {
-			b.WriteString(selected[i].entry)
-		}
-		b.WriteString(compactedSummaryFooter)
 	}
 	return b.String()
 }

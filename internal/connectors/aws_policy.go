@@ -45,6 +45,7 @@ var (
 	awsStarARNs  = func(string, string, string, string) []string { return []string{"*"} }
 	awsUUIDRe    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	awsS3Bucket  = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9](/[A-Za-z0-9_.+=@-][A-Za-z0-9_.+/=@-]{0,199})?$`)
+	awsS3Name    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 	awsSSMParam  = regexp.MustCompile(`^/?[A-Za-z0-9_.-][A-Za-z0-9_./-]{0,254}$`)
 	awsSecretRe  = regexp.MustCompile(`^[A-Za-z0-9/_+=.@-]{1,512}$`)
 	awsZoneIDRe  = regexp.MustCompile(`^Z[A-Z0-9]{1,31}$`)
@@ -172,6 +173,40 @@ var awsProducts = map[string]awsProduct{
 		},
 		// s3 is built by awsS3Statements: bucket and object actions take
 		// different resources, and a prefix bounds what ListBucket shows.
+	},
+	// s3config: a bucket's configuration, apart from its objects (DECISIONS
+	// I-2628). It is its own product so that a grant on objects never
+	// changes what a bucket does with them, and a grant to change a
+	// lifecycle rule never reads an object. The resource is a whole bucket:
+	// configuration has no prefix.
+	//
+	// read is what a refresh of the bucket reads (terraform-provider-aws
+	// v6.75.0, internal/service/s3): the two wildcards match bucket
+	// configuration reads only, listed action by action in
+	// TestAWSS3ConfigWildcards. HeadBucket is s3:ListBucket, which also lists
+	// object names, and GetBucketPolicy names who else reaches the bucket, so
+	// the product is SensitiveRead.
+	//
+	// edit is an explicit list of what cannot give anyone access to the
+	// data or send it elsewhere: lifecycle, versioning and tags. A lifecycle
+	// rule can expire every object, so edit is as destructive as s3:edit. No
+	// narrow scope holds the bucket policy, ACL, public access block,
+	// ownership controls, website, default encryption, CORS, replication,
+	// logging, notification, inventory, analytics, Object Lock or ABAC writes
+	// (TestAWSNoNarrowScopeExposesABucket). s3:PutBucketTagging is refused by
+	// S3 on a bucket whose tags decide access (ABAC), where tags go through
+	// s3:TagResource, which is not here.
+	"s3config": {
+		NarrowProduct: NarrowProduct{Resource: "bucket", ResourceRe: awsS3Name, SensitiveRead: true},
+		read:          []string{"s3:GetBucket*", "s3:Get*Configuration", "s3:ListBucket", "s3:ListTagsForResource"},
+		edit:          []string{"s3:PutLifecycleConfiguration", "s3:PutBucketVersioning", "s3:PutBucketTagging"},
+		readAll:       []string{"s3:ListAllMyBuckets"},
+		arns: func(p, _, _, res string) []string {
+			if res == "" {
+				res = "*"
+			}
+			return []string{"arn:" + p + ":s3:::" + res}
+		},
 	},
 	"efs": {
 		NarrowProduct: NarrowProduct{Resource: "file system", ResourceRe: awsEFSRe},

@@ -133,6 +133,11 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
           npm --prefix apps/desktop ci
+      # Plain Node cannot see Electron's patched fs, so the updater's install
+      # path runs once inside the Electron runtime before anything is built
+      # (DECISIONS I-2630). It needs no display.
+      - name: run the updater's install path inside Electron
+        run: npm --prefix apps/desktop run test:ota-electron
       - name: build Linux portable tarball, deb, and rpm
         run: |
           ./apps/desktop/scripts/build-linux-packages.sh

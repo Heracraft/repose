@@ -51,3 +51,14 @@ export function notFrozenText(p: Rest): string {
 			return '';
 	}
 }
+
+export type WakeTier = 'paused' | 'frozen' | 'stopped';
+
+/** The words for bringing a machine back: a paused one resumes, a frozen
+ * one thaws, a stopped one starts (I-2633). Any label, toast or
+ * placeholder for a wake takes its verb from here. */
+export function wakeWords(tier?: WakeTier): { verb: string; doing: string; done: string } {
+	if (tier === 'frozen') return { verb: 'Thaw', doing: 'Thawing', done: 'Thawed' };
+	if (tier === 'stopped') return { verb: 'Start', doing: 'Starting', done: 'Started' };
+	return { verb: 'Resume', doing: 'Resuming', done: 'Resumed' };
+}

@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000417"}
+{"type":"assistant","session_id":"00000000-0000-4000-8000-000000000417","message":{"id":"msg_fake1","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_fake1","name":"Bash","input":{"command":"echo hi","description":"Say hi"}}],"usage":{"input_tokens":60000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}
+{"type":"rate_limit_event","session_id":"00000000-0000-4000-8000-000000000417","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour"}}
+{"type":"user","session_id":"00000000-0000-4000-8000-000000000417","message":{"role":"user","content":[{"tool_use_id":"toolu_fake1","type":"tool_result","content":"file contents","is_error":false}]}}
+{"type":"system","subtype":"status","session_id":"00000000-0000-4000-8000-000000000417","status":"compacting","compact_output_chars":0}
+{"type":"system","subtype":"status","session_id":"00000000-0000-4000-8000-000000000417","status":null,"compact_result":"failed","compact_error":"too_few_groups"}
+{"type":"assistant","session_id":"00000000-0000-4000-8000-000000000417","message":{"id":"msg_fake2","model":"claude-haiku-5-5","role":"assistant","content":[{"type":"tool_use","id":"toolu_fake2","name":"Bash","input":{"command":"echo hi","description":"Say hi"}}],"usage":{"input_tokens":60000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}
+{"type":"user","session_id":"00000000-0000-4000-8000-000000000417","message":{"role":"user","content":[{"tool_use_id":"toolu_fake2","type":"tool_result","content":"file contents","is_error":false}]}}
+{"type":"system","subtype":"status","session_id":"00000000-0000-4000-8000-000000000417","status":"compacting","compact_output_chars":0}

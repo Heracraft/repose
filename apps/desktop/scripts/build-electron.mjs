@@ -15,7 +15,8 @@ await Promise.all([
 		platform: 'node',
 		format: 'cjs',
 		target: 'node22',
-		external: ['electron'],
+		// `original-fs` exists only inside Electron: src/main/ota/originalFs.ts.
+		external: ['electron', 'original-fs'],
 		sourcemap: false,
 		treeShaking: true,
 		minify

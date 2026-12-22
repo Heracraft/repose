@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -52,8 +53,35 @@ func TestMain(m *testing.M) {
 	// (I-510): tests that want a laptop herdr set lookHerdr themselves.
 	_ = os.Unsetenv("HERDR_ENV")
 	lookHerdr = func(string) (string, error) { return "", exec.ErrNotFound }
+	// The test guest is a shell on this machine, so a carry's sudo is this
+	// machine's: on a repose machine each run rewrote /etc/repose/env and
+	// moved it to the test's zone (2026-12-21).
+	if err := stubSudo(home); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	code := m.Run()
 	removeFixtureDir()
 	_ = os.RemoveAll(home)
 	os.Exit(code)
+}
+
+// stubSudo puts a sudo first on PATH that takes the carry's write to
+// /etc/repose/env and drops it, and refuses anything else as sudo -n does
+// for a user with no right to it.
+func stubSudo(home string) error {
+	bin := filepath.Join(home, "stub-bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		return err
+	}
+	const script = `#!/bin/sh
+case "$*" in
+"-n sh -c cat > /etc/repose/env"*) cat >/dev/null ;;
+*) echo "sudo: a password is required" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(script), 0o755); err != nil {
+		return err
+	}
+	return os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

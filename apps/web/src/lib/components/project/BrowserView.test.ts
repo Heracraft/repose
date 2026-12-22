@@ -207,7 +207,7 @@ describe('BrowserView', () => {
 		let answer!: (t: ViewTicket) => void;
 		mintBrowserView.mockReturnValue(new Promise((r) => (answer = r)));
 		await open({ ...project, resting: { since: new Date().toISOString() } });
-		expect(line()).toBe('Waking todo-app…');
+		expect(line()).toBe('Resuming todo-app…');
 		answer({ ...ticket });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(line()).toBe('Connecting…');

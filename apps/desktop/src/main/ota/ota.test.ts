@@ -1,10 +1,8 @@
-import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { readRuntimePrefs, writeRuntimePrefs } from '../linuxGpu';
 import {
@@ -18,6 +16,7 @@ import {
 } from './manifest';
 import { RELEASE_PUBKEY_PEM } from './releaseKey';
 import { extractTarGzSafely } from './tarSafe';
+import { buildTarGz, makeTestKeyPair, signManifest, withPortableFeed } from './testFixtures';
 import {
 	DesktopUpdater,
 	detectInstallMode,
@@ -25,73 +24,6 @@ import {
 	scanInstalledVersions,
 	type MacSquirrelBridge
 } from './updater';
-
-function makeTestKeyPair() {
-	return crypto.generateKeyPairSync('ec', {
-		namedCurve: 'prime256v1',
-		publicKeyEncoding: { type: 'spki', format: 'pem' },
-		privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
-	});
-}
-
-function signManifest(manifest: OtaManifest, privateKeyPem: string): Buffer {
-	const payload = Buffer.from(formatSignedText(manifest), 'utf8');
-	return crypto.sign('sha256', payload, privateKeyPem);
-}
-
-/**
- * Minimal deterministic POSIX ustar tar.gz builder for unit tests (allows testing
- * both valid archives and malicious traversal/symlink payloads).
- */
-function buildTarGz(
-	entries: Array<{
-		name: string;
-		type?: '0' | '5' | '2';
-		content?: string | Buffer;
-		linkname?: string;
-		mode?: number;
-	}>
-): Buffer {
-	const blocks: Buffer[] = [];
-	for (const e of entries) {
-		const header = Buffer.alloc(512, 0);
-		const typeFlag = e.type ?? '0';
-		const data =
-			typeFlag === '0'
-				? Buffer.isBuffer(e.content)
-					? e.content
-					: Buffer.from(e.content ?? '', 'utf8')
-				: Buffer.alloc(0);
-		header.write(e.name, 0, Math.min(100, Buffer.byteLength(e.name)), 'utf8');
-		header.write(`${(e.mode ?? (typeFlag === '5' ? 0o755 : 0o644)).toString(8).padStart(7, '0')}\0`, 100, 8, 'ascii');
-		header.write('0000000\0', 108, 8, 'ascii');
-		header.write('0000000\0', 116, 8, 'ascii');
-		header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
-		header.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 12, 'ascii');
-		header.fill(0x20, 148, 156);
-		header[156] = typeFlag.charCodeAt(0);
-		if (e.linkname) {
-			header.write(e.linkname, 157, Math.min(100, Buffer.byteLength(e.linkname)), 'utf8');
-		}
-		header.write('ustar\0', 257, 6, 'ascii');
-		header.write('00', 263, 2, 'ascii');
-
-		let sum = 0;
-		for (let i = 0; i < 512; i += 1) sum += header[i];
-		header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
-
-		blocks.push(header);
-		if (data.length > 0) {
-			blocks.push(data);
-			const rem = data.length % 512;
-			if (rem !== 0) {
-				blocks.push(Buffer.alloc(512 - rem, 0));
-			}
-		}
-	}
-	blocks.push(Buffer.alloc(1024, 0));
-	return zlib.gzipSync(Buffer.concat(blocks));
-}
 
 describe('OTA release key pinning', () => {
 	it('matches internal/cli/versionupdate.go releasePubKeyPEM byte-for-byte', () => {
@@ -778,122 +710,6 @@ describe('DesktopUpdater', () => {
 	});
 });
 
-interface PortableFeed {
-	tmp: string;
-	userDataDir: string;
-	installRoot: string;
-	publicKey: string;
-	/** What the feed answers with; a test changes it between checks. */
-	feed: { channel: 'stable' | 'nightly'; version: string; seq: number; manifestStatus: number };
-	assetRequests: () => number;
-	relaunches: Array<string | undefined>;
-	updaterFor: (runningVersion: string, env?: NodeJS.ProcessEnv) => DesktopUpdater;
-}
-
-/**
- * A portable Linux install with the given builds on disk and a signed local
- * feed. Each build carries the install-meta.json a staged update writes.
- */
-async function withPortableFeed(
-	builds: Array<{ version: string; channel?: 'stable' | 'nightly' }>,
-	links: { current: string; previous?: string },
-	run: (ctx: PortableFeed) => Promise<void>
-): Promise<void> {
-	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-versions-'));
-	const { publicKey, privateKey } = makeTestKeyPair();
-	const userDataDir = path.join(tmp, 'userData');
-	const installRoot = path.join(tmp, 'install');
-	for (const build of builds) {
-		const dir = path.join(installRoot, 'versions', build.version);
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, 'repose-desktop'), '#!/bin/sh\n', { mode: 0o755 });
-		fs.writeFileSync(
-			path.join(dir, 'install-meta.json'),
-			JSON.stringify({ managedBy: 'portable', installRoot, channel: build.channel ?? 'stable' })
-		);
-	}
-	fs.symlinkSync(`versions/${links.current}`, path.join(installRoot, 'current'));
-	if (links.previous) {
-		fs.symlinkSync(`versions/${links.previous}`, path.join(installRoot, 'previous'));
-	}
-
-	const archiveBuf = buildTarGz([
-		{ name: 'repose-desktop/', type: '5' },
-		{ name: 'repose-desktop/repose-desktop', type: '0', content: '#!/bin/sh\n', mode: 0o755 }
-	]);
-	const feed: PortableFeed['feed'] = {
-		channel: 'stable',
-		version: '0.0.0',
-		seq: 1,
-		manifestStatus: 200
-	};
-	let feedBaseUrl = '';
-	let assetRequests = 0;
-	const server = http.createServer((req, res) => {
-		const manifest: OtaManifest = {
-			schema: 1,
-			channel: feed.channel,
-			version: feed.version,
-			seq: feed.seq,
-			publishedAt: '2026-12-16T20:00:00Z',
-			assets: {
-				'linux-x64': {
-					url: `${feedBaseUrl}/asset.tar.gz`,
-					sha256: sha256HexBuffer(archiveBuf),
-					size: archiveBuf.length
-				}
-			}
-		};
-		if (req.url === '/manifest.json' && feed.manifestStatus === 200) {
-			res.writeHead(200);
-			res.end(JSON.stringify(manifest));
-		} else if (req.url === '/manifest.json.sig') {
-			res.writeHead(200);
-			res.end(signManifest(manifest, privateKey));
-		} else if (req.url === '/asset.tar.gz') {
-			assetRequests += 1;
-			res.writeHead(200, { 'Content-Length': String(archiveBuf.length) });
-			res.end(archiveBuf);
-		} else {
-			res.writeHead(feed.manifestStatus === 200 ? 404 : feed.manifestStatus);
-			res.end();
-		}
-	});
-	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-	feedBaseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-
-	const relaunches: Array<string | undefined> = [];
-	try {
-		await run({
-			tmp,
-			userDataDir,
-			installRoot,
-			publicKey,
-			feed,
-			assetRequests: () => assetRequests,
-			relaunches,
-			updaterFor: (runningVersion, env = {}) =>
-				new DesktopUpdater({
-					currentVersion: runningVersion,
-					userDataDir,
-					appRoot: path.join(installRoot, 'versions', runningVersion, 'resources', 'app'),
-					execPath: path.join(installRoot, 'versions', runningVersion, 'repose-desktop-bin'),
-					platform: 'linux',
-					arch: 'x64',
-					env: { REPOSE_DESKTOP_UPDATE_URL: feedBaseUrl, ...env },
-					pubKeyPem: publicKey,
-					relaunchApp: (execPath) => {
-						relaunches.push(execPath);
-					},
-					getDaemonVersion: () => '0.3.1'
-				})
-		});
-	} finally {
-		server.close();
-		fs.rmSync(tmp, { recursive: true, force: true });
-	}
-}
-
 describe('DesktopUpdater version management', () => {
 	it('reports what is installed, keeps 5 builds after an update, and downloads a version once', async () => {
 		const builds = ['0.1.0', '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'].map(
@@ -961,7 +777,34 @@ describe('DesktopUpdater version management', () => {
 			const wrongChannel = await updater.checkForUpdates();
 			expect(wrongChannel.phase).toBe('error');
 			expect(wrongChannel.errorCode).toBe('verification');
+			expect(wrongChannel.errorStep).toBe('check');
 			expect(ctx.assetRequests()).toBe(0);
+
+			// The download arrives and stops halfway through unpacking (a file where a
+			// directory has to go). That is this machine's failure, not the network's, and
+			// the status and the log name the step without a path in them.
+			Object.assign(ctx.feed, {
+				channel: 'stable',
+				version: '0.4.0',
+				seq: 5,
+				archive: buildTarGz([
+					{ name: 'repose-desktop/', type: '5' },
+					{ name: 'repose-desktop/repose-desktop', type: '0', content: '#!/bin/sh\n' },
+					{ name: 'repose-desktop/repose-desktop/child', type: '0', content: 'x' }
+				])
+			});
+			const unpacked = await updater.checkForUpdates();
+			expect(unpacked).toMatchObject({
+				phase: 'error',
+				errorCode: 'install',
+				errorStep: 'extract',
+				error: 'install at extract'
+			});
+			expect(ctx.logText()).toContain('ota_check_error channel=stable code=install step=extract');
+			expect(ctx.logText()).not.toContain(ctx.tmp);
+			// Nothing half-unpacked stays behind for the next attempt to trip on.
+			expect(fs.readdirSync(path.join(ctx.installRoot, 'versions'))).toEqual(['0.3.0']);
+			expect(fs.readdirSync(path.join(ctx.userDataDir, 'ota', 'staging'))).toEqual([]);
 		});
 	});
 
@@ -1090,6 +933,37 @@ describe('DesktopUpdater version management', () => {
 			expect(scanInstalledVersions(path.join(root, 'missing'))).toEqual({ installedVersions: [] });
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('check-linux-tarball.sh', () => {
+	it('passes the shipped layout and refuses a .asar path or a missing app', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-check-tarball-'));
+		const script = path.resolve(__dirname, '../../../scripts/check-linux-tarball.sh');
+		const shipped = [
+			{ name: 'repose-desktop/', type: '5' as const },
+			{ name: 'repose-desktop/resources/app/package.json', content: '{}' }
+		];
+		const check = (entries: Parameters<typeof buildTarGz>[0]) => {
+			const tarball = path.join(tmp, 'bundle.tar.gz');
+			fs.writeFileSync(tarball, buildTarGz(entries));
+			return spawnSync('bash', [script, tarball], { encoding: 'utf8' });
+		};
+		try {
+			expect(check(shipped).status).toBe(0);
+			// Electron tests the whole path, in any case, so a directory name counts too.
+			for (const bad of [
+				'repose-desktop/resources/default_app.asar',
+				'repose-desktop/resources/App.ASAR.unpacked/addon.node'
+			]) {
+				const refused = check([...shipped, { name: bad, content: 'x' }]);
+				expect(refused.status).toBe(1);
+				expect(refused.stderr).toContain(bad);
+			}
+			expect(check([{ name: 'repose-desktop/', type: '5' }]).status).toBe(1);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
 });

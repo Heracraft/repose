@@ -96,7 +96,7 @@ $ repose connectors set aws --auto-read on
 :::
 
 - Auto-read approves narrow `:read` scopes for infrastructure metadata, observability, billing, DNS, container registries, and GitHub repositories. It logs a quiet `grant_auto_read` event without sending a channel notification.
-- Auto-read never approves presets (`viewer`, `editor`), any `:edit` scope, secret-value readers, or services whose reads expose stored data or runtime secrets: AWS `s3`, `dynamodb`, `sqs`, `ssm`, `kinesis`, `opensearch`, `athena`, `lambda`, `apigateway`, `ecs`, `codebuild`, `stepfunctions`, `amplify`; Azure `storage`; Cloudflare `kv`, `d1`, `r2`.
+- Auto-read never approves presets (`viewer`, `editor`), any `:edit` scope, secret-value readers, or services whose reads expose stored data or runtime secrets: AWS `s3`, `s3config`, `dynamodb`, `sqs`, `ssm`, `kinesis`, `opensearch`, `athena`, `lambda`, `apigateway`, `ecs`, `codebuild`, `stepfunctions`, `amplify`; Azure `storage`; Cloudflare `kv`, `d1`, `r2`.
 - Adding a safe `:read` scope onto a live narrow `:edit` or sensitive-read grant while auto-extend is off caps the combined grant at the live grant's expiry. On GitHub, mixed `:edit` plus `:read` unions and live presets always ask so write permissions never expand to another repository.
 - Auto-read is off until you turn it on.
 

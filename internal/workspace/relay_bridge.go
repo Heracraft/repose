@@ -160,6 +160,8 @@ func (b *relayBridge) startSocketLocked() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /internal/relay/deliver", b.handleDeliver)
+	mux.HandleFunc("POST /internal/relay/delegate", b.handleSpawn)
+	// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
 
@@ -451,12 +453,32 @@ func (b *relayBridge) RevokeThread(threadID string) {
 	if b == nil || strings.TrimSpace(threadID) == "" {
 		return
 	}
+	b.RevokeThreads([]string{threadID})
+}
+
+// RevokeThreads revokes capability tokens and PID tracking for multiple threads
+// under one lock acquisition and triggers a single coalesced sync (I-2632).
+func (b *relayBridge) RevokeThreads(threadIDs []string) {
+	if b == nil || len(threadIDs) == 0 {
+		return
+	}
 	b.mu.Lock()
-	delete(b.tokens, threadID)
-	delete(b.activePIDs, threadID)
-	delete(b.syncedTokens, threadID)
+	changed := false
+	for _, threadID := range threadIDs {
+		tid := strings.TrimSpace(threadID)
+		if tid == "" {
+			continue
+		}
+		delete(b.tokens, tid)
+		delete(b.activePIDs, tid)
+		delete(b.syncedTokens, tid)
+		delete(b.syncedThreads, tid)
+		changed = true
+	}
 	b.mu.Unlock()
-	b.TriggerSync()
+	if changed {
+		b.TriggerSync()
+	}
 }
 
 // TrackThreadPID registers a running per-turn subprocess PID for threadID and
@@ -551,6 +573,19 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		}
 		active = append(active, th)
 	}
+	// Prioritize live working/needs_you threads, then pinned, then newest
+	// UpdatedAt so the MaxWorkspacePeers sync ceiling never drops active threads (I-2632).
+	sort.SliceStable(active, func(i, j int) bool {
+		ri := syncThreadPriorityRank(active[i])
+		rj := syncThreadPriorityRank(active[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if active[i].UpdatedAt != active[j].UpdatedAt {
+			return active[i].UpdatedAt > active[j].UpdatedAt
+		}
+		return active[i].ID < active[j].ID
+	})
 	slugs := buildWorkspacePeerSlugs(active)
 
 	b.mu.Lock()
@@ -575,17 +610,22 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		}
 		sort.Ints(pids)
 		peers = append(peers, relay.WorkspacePeer{
-			ID:         wsPeerID(th.ID),
-			ThreadID:   th.ID,
-			Name:       slugs[th.ID],
-			Title:      th.Title,
-			Agent:      string(th.Agent),
-			Dir:        shortWorkspaceDir(th.Worktree, b.server.homeDir),
-			Branch:     th.Branch,
-			AccessMode: string(th.AccessMode),
-			State:      normalizePeerState(th.Status),
-			ActivePIDs: pids,
-			Token:      tok,
+			ID:             wsPeerID(th.ID),
+			ThreadID:       th.ID,
+			ParentThreadID: th.ParentThreadID,
+			IsSubagent:     th.IsSubagent,
+			Role:           th.SubagentRole,
+			Name:           slugs[th.ID],
+			Title:          th.Title,
+			Agent:          string(th.Agent),
+			Dir:            shortWorkspaceDir(th.Worktree, b.server.homeDir),
+			Branch:         th.Branch,
+			AccessMode:     string(th.AccessMode),
+			State:          normalizePeerState(th.Status),
+			ActivePIDs:     pids,
+			Token:          tok,
+			UpdatedAt:      th.UpdatedAt,
+			SpawnedBy:      th.SpawnedBy,
 		})
 	}
 	// Prune tokens, PIDs, and sync state for settled or deleted threads so nothing accumulates.
@@ -834,23 +874,45 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Enforce active non-settled thread cap against live ThreadRunner state.
-	maxActive := req.MaxActiveThreads
-	if maxActive <= 0 {
-		maxActive = relay.MaxSpawnActiveThreads
+	// Enforce machine-scaled concurrent working and agent-spawned open thread
+	// caps against live ThreadRunner state (manual human open threads never
+	// count toward the agent-spawned open cap, I-2632).
+	defaultMaxWorking, defaultMaxSpawned := relay.MachineSpawnCaps(relay.ReadMemTotalBytes("/proc"))
+	maxWorking := req.MaxWorkingThreads
+	if maxWorking <= 0 {
+		maxWorking = defaultMaxWorking
+	}
+	maxSpawnedOpen := req.MaxSpawnedOpenThreads
+	if maxSpawnedOpen <= 0 {
+		maxSpawnedOpen = defaultMaxSpawned
 	}
 	existing := b.server.runner.ListThreads(r.Context(), localSlug, "")
-	activeCount := 0
+	workingCount := 0
+	spawnedOpenCount := 0
 	for _, th := range existing {
-		if !th.Settled {
-			activeCount++
+		if th.Settled {
+			continue
+		}
+		if normalizePeerState(th.Status) == "working" {
+			workingCount++
+		}
+		if strings.TrimSpace(th.SpawnedBy) != "" {
+			spawnedOpenCount++
 		}
 	}
-	if activeCount >= maxActive {
+	if spawnedOpenCount >= maxSpawnedOpen {
 		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
 			Code:   relay.CodeSpawnLimit,
-			Reason: fmt.Sprintf("this machine already has %d active Workspace threads (limit %d for agent_spawn)", activeCount, maxActive),
-			Hint:   "message an existing thread with agent_send or archive finished threads",
+			Reason: fmt.Sprintf("this machine already has %d open agent-spawned Workspace threads (limit %d for this machine size)", spawnedOpenCount, maxSpawnedOpen),
+			Hint:   "reuse an existing thread with agent_send or mark finished threads done",
+		})
+		return
+	}
+	if strings.TrimSpace(req.PromptHint) != "" && workingCount >= maxWorking {
+		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+			Code:   relay.CodeSpawnLimit,
+			Reason: fmt.Sprintf("this machine already has %d working Workspace threads (limit %d for this machine size)", workingCount, maxWorking),
+			Hint:   "wait for a working thread to finish or resize the machine for more concurrency",
 		})
 		return
 	}
@@ -906,6 +968,11 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	effort := EffortLevel(effortStr)
+	// Default read-only delegated subagents to low effort when the caller omits
+	// effort, avoiding unnecessary thinking-token burn on quick scans (I-2645).
+	if effort == "" && !req.TopLevel && access == AccessPlan {
+		effort = EffortLow
+	}
 
 	// Inherit caller model only when spawning the same agent brand; otherwise
 	// let CreateThread pick the Workspace default for the requested agent.
@@ -983,13 +1050,28 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	explicitTitle := strings.TrimSpace(req.Title)
+	parentTID := ""
+	isSubagent := false
+	subagentRole := ""
+	if !req.TopLevel && strings.TrimSpace(req.FromThreadID) != "" {
+		parentTID = strings.TrimSpace(req.FromThreadID)
+		isSubagent = true
+		subagentRole = strings.ToLower(strings.TrimSpace(req.Role))
+		if subagentRole == "" {
+			subagentRole = "subagent"
+		}
+	}
 	td, err := b.server.runner.CreateThread(r.Context(), localSlug, CreateThreadRequest{
-		Title:      explicitTitle,
-		Agent:      agent,
-		Model:      model,
-		Effort:     effort,
-		Worktree:   targetWorktree,
-		AccessMode: access,
+		Title:          explicitTitle,
+		ParentThreadID: parentTID,
+		IsSubagent:     isSubagent,
+		SubagentRole:   subagentRole,
+		Agent:          agent,
+		Model:          model,
+		Effort:         effort,
+		Worktree:       targetWorktree,
+		AccessMode:     access,
+		SpawnedBy:      strings.TrimSpace(req.FromID),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
@@ -1020,16 +1102,21 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	peer := relay.WorkspacePeer{
-		ID:         wsPeerID(td.ID),
-		ThreadID:   td.ID,
-		Name:       slug,
-		Title:      td.Title,
-		Agent:      string(td.Agent),
-		Dir:        shortWorkspaceDir(td.Worktree, b.server.homeDir),
-		Branch:     td.Branch,
-		AccessMode: string(td.AccessMode),
-		State:      normalizePeerState(td.Status),
-		Token:      tok,
+		ID:             wsPeerID(td.ID),
+		ThreadID:       td.ID,
+		ParentThreadID: td.ParentThreadID,
+		IsSubagent:     td.IsSubagent,
+		Role:           td.SubagentRole,
+		Name:           slug,
+		Title:          td.Title,
+		Agent:          string(td.Agent),
+		Dir:            shortWorkspaceDir(td.Worktree, b.server.homeDir),
+		Branch:         td.Branch,
+		AccessMode:     string(td.AccessMode),
+		State:          normalizePeerState(td.Status),
+		Token:          tok,
+		UpdatedAt:      td.UpdatedAt,
+		SpawnedBy:      td.SpawnedBy,
 	}
 
 	// Advance the monotonic state generation so any in-flight SyncNow that
@@ -1054,6 +1141,20 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Dir:        td.Worktree,
 		Branch:     td.Branch,
 	})
+}
+
+func syncThreadPriorityRank(th ThreadSummary) int {
+	switch normalizePeerState(th.Status) {
+	case "working":
+		return 0
+	case "needs_input":
+		return 1
+	default:
+		if th.Pinned {
+			return 2
+		}
+		return 3
+	}
 }
 
 func parseSpawnAgentKind(raw string) AgentKind {

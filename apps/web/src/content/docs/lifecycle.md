@@ -105,11 +105,11 @@ repose also keeps a machine paused when its host's disk has no room for the save
 
 `repose status` tells you why a paused machine has not frozen. `repose events` lists a missing key once, and any other reason once per rest.
 
-Nothing ends. Every process is there when it wakes. A paused machine counts against your plan's memory; a frozen one does not. Freeze a running machine on demand with `repose freeze` or from Workspace.
+Nothing ends. A paused machine resumes and a frozen one thaws with every process still there. A paused machine counts against your plan's memory; a frozen one does not. Freeze a running machine on demand with `repose freeze` or from Workspace.
 
-To wake a frozen machine or start a stopped one, you need room in your plan. When other machines fill your plan, `repose run`, `repose start`, the dashboard, and Workspace offer to freeze one and open the target. If freezing fails, that machine stays intact and you can stop it instead.
+To thaw a frozen machine or start a stopped one, you need room in your plan. When other machines fill your plan, `repose run`, `repose start`, the dashboard, and Workspace offer to freeze one and open the target. If freezing fails, that machine stays intact and you can stop it instead.
 
-Anything that reaches the machine wakes it: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest.
+Anything that reaches the machine brings it back: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest.
 
 If a host is short on free memory during a thaw, repose freezes eligible paused neighbors first or asks you to retry shortly (`host_busy`) with your saved memory intact.
 

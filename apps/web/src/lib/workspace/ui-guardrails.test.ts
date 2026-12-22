@@ -67,7 +67,7 @@ const SELECTION_SELECTOR_RE =
 // Never add new files or increase numbers here; only lower or remove entries as code is cleaned up.
 const LEGACY_RAW_COLOR_CAP: Record<string, number> = {
 	'components/canvas/AgentCanvas.svelte': 3,
-	'components/canvas/ComposerBar.svelte': 8,
+	'components/canvas/ComposerBar.svelte': 7,
 	'components/canvas/WorkLogFold.svelte': 6,
 	'components/inspector/DiffInspector.svelte': 1,
 	'components/inspector/PreviewInspector.svelte': 2,

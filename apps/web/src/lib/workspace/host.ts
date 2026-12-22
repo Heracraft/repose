@@ -179,8 +179,12 @@ export interface HostDesktopUpdateStatus {
 	/** The exact command for a package-managed install. */
 	upgradeHint?: string;
 	progressPct?: number;
+	/** The code and step in one string, for diagnostics. The UI words come from `errorCode`. */
 	error?: string;
-	errorCode?: 'network' | 'verification' | 'failed';
+	/** `install`: the download arrived and the machine could not put it in place. */
+	errorCode?: 'network' | 'verification' | 'install' | 'failed';
+	/** Where the update stopped. */
+	errorStep?: 'check' | 'download' | 'verify' | 'extract' | 'swap' | 'handoff';
 	checkedAt?: number;
 	publishedAt?: string;
 	assetSize?: number;

@@ -269,7 +269,7 @@ func TestObserveHookAcceptsAllSixRealAgents(t *testing.T) {
 		145: {comm: "opencode", ppid: 1, args: []string{"serve", "--service"}}, 146: {comm: "repose-hook", ppid: 145},
 		96:  {comm: "bash", ppid: 50},
 		150: {comm: "pi", ppid: 96}, 151: {comm: "sh", ppid: 150}, 152: {comm: "repose-hook", ppid: 151},
-		97:  {comm: "bash", ppid: 50}, 160: {comm: "claude", ppid: 97}, 161: {comm: "repose-hook", ppid: 160},
+		97: {comm: "bash", ppid: 50}, 160: {comm: "claude", ppid: 97}, 161: {comm: "repose-hook", ppid: 160},
 	})
 	codexBin := makeFakeBin(t, "codex")
 	opencodeBin := makeFakeBin(t, "opencode")

@@ -11,6 +11,7 @@ const MAX_STORED_TURNS = 80;
 const MAX_STORED_TEXT_CHARS = 32_000;
 const MAX_STORED_STEP_OUTPUT_CHARS = 16_000;
 const MAX_STORED_STEPS_PER_TURN = 60;
+const MAX_STORED_SUMMARIES = 8;
 const WRITE_DEBOUNCE_MS = 350;
 
 export interface IndexedThreadRecord {
@@ -93,6 +94,29 @@ function compactTurnForIdb(turn: Turn): Turn {
 	};
 }
 
+/**
+ * A summary may be 64 KiB and a long thread may hold a hundred. The stored
+ * copy keeps the newest few whole and drops the rest: a clipped summary would
+ * misstate what the agent kept, and the full thread has them all.
+ */
+function keepNewestSummaries(turns: Turn[]): Turn[] {
+	let left = MAX_STORED_SUMMARIES;
+	const out = turns.slice();
+	for (let i = out.length - 1; i >= 0; i -= 1) {
+		const steps = out[i].steps;
+		if (!steps.some((s) => s.compaction?.summary)) continue;
+		const next = steps.slice();
+		for (let j = next.length - 1; j >= 0; j -= 1) {
+			const c = next[j].compaction;
+			if (!c?.summary) continue;
+			if (left > 0) left -= 1;
+			else next[j] = { ...next[j], compaction: { ...c, summary: undefined } };
+		}
+		out[i] = { ...out[i], steps: next };
+	}
+	return out;
+}
+
 function compactDetailForIdb(detail: ThreadDetail): ThreadDetail {
 	const turns = Array.isArray(detail.turns) ? detail.turns : [];
 	const sliced = turns.length > MAX_STORED_TURNS ? turns.slice(turns.length - MAX_STORED_TURNS) : turns;
@@ -101,7 +125,7 @@ function compactDetailForIdb(detail: ThreadDetail): ThreadDetail {
 		status: detail.status === 'working' ? 'idle' : detail.status,
 		bucket: detail.bucket === 'active' ? 'ready' : detail.bucket,
 		waiting_background: false,
-		turns: sliced.map(compactTurnForIdb),
+		turns: keepNewestSummaries(sliced.map(compactTurnForIdb)),
 		queue: [],
 		pending_approvals: []
 	};
@@ -116,6 +140,7 @@ function estimateBytes(detail: ThreadDetail): number {
 				128 +
 				(s.command?.length ?? 0) * 2 +
 				(s.output?.length ?? 0) * 2 +
+				(s.compaction?.summary?.length ?? 0) * 2 +
 				(s.detail?.length ?? 0) * 2 +
 				(s.old_string?.length ?? 0) * 2 +
 				(s.new_string?.length ?? 0) * 2;

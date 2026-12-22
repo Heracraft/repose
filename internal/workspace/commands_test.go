@@ -485,23 +485,6 @@ func TestSymlinkedSkillsAndRepoOverrideOfBuiltin(t *testing.T) {
 	}
 }
 
-func TestBuildCompactedThreadSummary(t *testing.T) {
-	turns := []Turn{
-		{
-			Prompt:      "Add OAuth login",
-			AssistantMD: "Implemented OAuth callback handler and tests.",
-			EditedFiles: []string{"internal/auth/oauth.go"},
-		},
-	}
-	summary := buildCompactedThreadSummary(turns, "keep auth routes")
-	if !strings.Contains(summary, "focus: keep auth routes") {
-		t.Fatalf("missing focus instruction in summary: %s", summary)
-	}
-	if !strings.Contains(summary, "internal/auth/oauth.go") {
-		t.Fatalf("missing edited files in summary: %s", summary)
-	}
-}
-
 func TestExecInlineShellCommand(t *testing.T) {
 	dir := t.TempDir()
 	out, code, dur := execInlineShellCommand(context.Background(), dir, "pwd && echo ok_marker")

@@ -324,6 +324,16 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 			st.OldString,
 			st.NewString,
 		}
+		if c := st.Compaction; c != nil {
+			// What its row shows, as compactionSearchFields does on the page.
+			fields = []string{st.Label}
+			switch c.State {
+			case CompactionFailed:
+				fields = append(fields, c.Error)
+			case CompactionDone:
+				fields = append(fields, c.Focus, c.Summary)
+			}
+		}
 		for _, f := range fields {
 			if f != "" {
 				addFieldMatches(turnID, turnIdx, "tool", st.ID, st.Kind, stepLabel, f)
@@ -354,8 +364,10 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 		if turnIdx == 0 && i > 0 {
 			turnIdx = i
 		}
+		// The compaction's row stands for the command and the note.
+		hasRow := isManualCompactionTurn(turn) && lastCompactionStep(&turn) != nil
 		if scope == SearchScopeAll || scope == SearchScopePrompts {
-			if turn.Prompt != "" {
+			if turn.Prompt != "" && !hasRow {
 				addFieldMatches(turn.ID, turnIdx, "prompt", "", "", "", turn.Prompt)
 			}
 		}
@@ -384,7 +396,7 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 				}
 			}
 		}
-		if scope == SearchScopeAll && turn.SystemNote != "" {
+		if scope == SearchScopeAll && turn.SystemNote != "" && !hasRow {
 			addFieldMatches(turn.ID, turnIdx, "system", "", "", "", turn.SystemNote)
 		}
 	}

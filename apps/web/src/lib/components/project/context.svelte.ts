@@ -21,7 +21,7 @@ import { PollFailure, PollGroup, toastApiError } from '$lib/api/toast';
 import { loadErrorText } from '$lib/components/LoadState.svelte';
 import { capacityRefusalText } from './host';
 import { defaultRestoreName } from '$lib/destroyed';
-import { restTier } from '$lib/frozen';
+import { restTier, wakeWords } from '$lib/frozen';
 import { pollUntilDone } from '$lib/poll';
 import { projectsStore } from '$lib/projects.svelte';
 import type { DestroyedProject, PaymentRequiredReason, Project } from '$lib/api/types';
@@ -237,6 +237,7 @@ export class ProjectState {
 	/** Wakes/thaws a paused or frozen machine. */
 	wake = async (): Promise<boolean> => {
 		if (this.opBusy) return false;
+		const verb = wakeWords(this.project ? restTier(this.project) : undefined).verb.toLowerCase();
 		this.opBusy = 'wake';
 		this.startBanner = undefined;
 		this.capacityMessage = undefined;
@@ -257,7 +258,7 @@ export class ProjectState {
 				this.capacityMessage = err.code === 'host_busy' ? err.message : capacityRefusalText(err);
 				return false;
 			}
-			toastApiError(err, 'Could not wake the machine.');
+			toastApiError(err, `Could not ${verb} the machine.`);
 			return false;
 		}
 	};

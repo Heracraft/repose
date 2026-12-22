@@ -1,7 +1,6 @@
 package guest
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -251,12 +250,11 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// with a timer due inside the hold, which is a guest with a timer
 	// every few minutes -- would otherwise have its page cache dropped
 	// once a minute for ever (the write-back below is what drops it).
-	// Unpaid cloud trial pauses (FreezeAfterS > 0) and unattended CPU abuse
-	// freezes skip the user timer hold so a guest cannot defeat the tighter
-	// trial idle cadence or miner guard by scheduling a short systemd timer
-	// (DECISIONS I-2362).
+	// An unattended CPU abuse freeze skips the user timer, so a guest cannot
+	// defeat the miner guard by scheduling a short one (DECISIONS I-2362). An
+	// unpaid trial's timers count as anyone's (I-2648).
 	var next time.Time
-	if reason != PauseReasonAbuseCPU && c.FreezeAfterS == 0 {
+	if reason != PauseReasonAbuseCPU {
 		next = m.nextUserTimer(ctx, g, sess)
 		if !next.IsZero() && next.Sub(m.d.Now()) < PauseHold {
 			return refuse(whyTimerDue)
@@ -451,16 +449,21 @@ func (m *Manager) commandInFlight(guestID, exceptID string) bool {
 // nextUserTimer is the soonest wall-clock elapse of a systemd timer in the
 // guest, zero when there is none or the guest did not say. Both managers
 // are read -- the system one and `dev`'s, which is where a user's own
-// timer lives -- with `systemctl show`, whose NextElapseUSecRealtime is
-// microseconds since the epoch, rather than `list-timers`, whose columns
-// are localised prose.
+// timer lives -- with `systemctl show`. Despite the property's name it
+// prints a date, not microseconds (systemd 255, both bases), so the script
+// asks for it in UTC and in C's words (I-2648).
+//
+// A timer that came with a package (man-db, fstrim: a unit file under
+// packageUnits) is housekeeping and wakes nothing. It runs once the machine is
+// awake for another reason. Counting them would wake every resting machine
+// twice a day, all at about the same hour.
 //
 // Only the realtime elapse is read. A monotonic timer (OnBootSec,
 // OnUnitActiveSec) counts the guest's own uptime, which stops with its
 // vCPUs: it keeps its remaining time across a rest and nothing is missed.
 func (m *Manager) nextUserTimer(ctx context.Context, g *state.Guest, sess vsockclient.Session) time.Time {
-	const script = `systemctl show '*.timer' --property=NextElapseUSecRealtime 2>/dev/null; ` +
-		`systemctl --user -M dev@ show '*.timer' --property=NextElapseUSecRealtime 2>/dev/null`
+	const script = `export TZ=UTC LC_ALL=C; systemctl show '*.timer' --property=NextElapseUSecRealtime,FragmentPath 2>/dev/null; ` +
+		`echo; systemctl --user -M dev@ show '*.timer' --property=NextElapseUSecRealtime,FragmentPath 2>/dev/null`
 	tctx, cancel := context.WithTimeout(ctx, PrepareTimeout)
 	defer cancel()
 	r, err := sess.Exec(tctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
@@ -471,27 +474,31 @@ func (m *Manager) nextUserTimer(ctx context.Context, g *state.Guest, sess vsockc
 		m.log(g).Warn("next timer elapse not read before the pause", "event", "guest_resting")
 		return time.Time{}
 	}
-	return soonestElapse(r.GetStdout())
+	return soonestElapse(r.GetStdout(), m.d.Now())
 }
 
+const packageUnits = "/usr/lib/systemd/"
+
 // soonestElapse reads the soonest NextElapseUSecRealtime of a `systemctl
-// show` output. 0 and an unparseable value mean that unit has no next
-// realtime elapse.
-func soonestElapse(out []byte) time.Time {
+// show` output, one block of properties a unit. The value is a UTC date.
+// Anything else, empty and a time that passed included, means that unit has no
+// next realtime elapse.
+func soonestElapse(out []byte, now time.Time) time.Time {
 	var soonest time.Time
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
-	for sc.Scan() {
-		_, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
-		if !ok {
-			continue
+	for unit := range strings.SplitSeq(string(out), "\n\n") {
+		var at time.Time
+		packaged := false
+		for line := range strings.Lines(unit) {
+			name, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+			switch name {
+			case "FragmentPath":
+				packaged = strings.HasPrefix(v, packageUnits)
+			case "NextElapseUSecRealtime":
+				at, _ = time.Parse("Mon 2006-01-02 15:04:05 MST", v)
+			}
 		}
-		us, err := strconv.ParseUint(v, 10, 64)
-		if err != nil || us == 0 {
-			continue
-		}
-		t := time.UnixMicro(int64(us))
-		if soonest.IsZero() || t.Before(soonest) {
-			soonest = t
+		if !packaged && at.After(now) && (soonest.IsZero() || at.Before(soonest)) {
+			soonest = at
 		}
 	}
 	return soonest

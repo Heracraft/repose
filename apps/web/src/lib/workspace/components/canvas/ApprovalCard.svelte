@@ -442,7 +442,20 @@
 				{/if}
 			</div>
 
-			{#if source}
+			{#if approval.subagent_thread_id && approval.subagent_thread_id !== approval.thread_id}
+				<button
+					type="button"
+					class="approval-source ws-interactive"
+					onclick={() =>
+						void workspaceStore.selectThread(approval.machine, approval.subagent_thread_id!)}
+				>
+					Subagent: {approval.subagent_role || approval.subagent_title || 'subagent'}{approval.subagent_title &&
+					approval.subagent_role &&
+					approval.subagent_title.toLowerCase() !== approval.subagent_role.toLowerCase()
+						? ` · ${approval.subagent_title}`
+						: ''}
+				</button>
+			{:else if source}
 				{#if source.onopen}
 					<button type="button" class="approval-source ws-interactive" onclick={source.onopen}>
 						From: {source.title}
@@ -873,7 +886,7 @@
 		flex: 1 1 200px;
 		align-items: stretch;
 		min-width: 0;
-		gap: 6px;
+		gap: 8px;
 	}
 	.secret-input-wrap.is-multiline {
 		flex-basis: 100%;
@@ -911,6 +924,11 @@
 		gap: 8px;
 		margin-left: auto;
 		flex: none;
+	}
+	/* The one-line field's 32px height, so the row lines up. */
+	.approval-card .question-compose-btns button {
+		height: 32px;
+		min-height: 32px;
 	}
 
 	.question-options {

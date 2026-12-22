@@ -124,6 +124,9 @@ export interface DiagnosticSummaryInput {
 	installMode?: string;
 	updateChannel?: string;
 	updatePhase?: string;
+	/** A failed update's code and step. Codes only: an error's own text can hold a path. */
+	updateErrorCode?: string;
+	updateErrorStep?: string;
 	recentLogLines?: string[];
 }
 
@@ -138,7 +141,9 @@ export function formatDiagnosticInfo(input: DiagnosticSummaryInput): string {
 			: []),
 		...(input.installMode
 			? [
-					`Updater: install=${input.installMode} channel=${input.updateChannel || 'stable'} status=${input.updatePhase || 'idle'}`
+					`Updater: install=${input.installMode} channel=${input.updateChannel || 'stable'} status=${input.updatePhase || 'idle'}` +
+						(input.updateErrorCode ? ` code=${input.updateErrorCode}` : '') +
+						(input.updateErrorStep ? ` step=${input.updateErrorStep}` : '')
 				]
 			: [])
 	];

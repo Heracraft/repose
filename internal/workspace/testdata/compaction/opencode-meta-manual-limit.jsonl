@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"started","messageId":"msg_1","reason":"manual"}}}}}
+{"sleep":0.6}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"$session","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/compaction":{"status":"failed","messageId":"msg_1","reason":"manual","error":{"type":"provider.quota","message":"You exceeded your current quota.","status":429}}}}}}
+{"jsonrpc":"2.0","id":"$id","result":{"stopReason":"end_turn","_meta":{}}}

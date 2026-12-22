@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,21 +45,45 @@ type WorkspaceRelay interface {
 	ObserveWorkspaceTurn(pid int, ev relay.WorkspaceTurnEvent) error
 }
 
-// SpawnRelay is an optional extension of Relay for agent_spawn (DECISIONS I-2604).
+// SpawnRelay is an optional extension of Relay for delegate_task (DECISIONS I-2604, I-2645).
 type SpawnRelay interface {
 	SpawnAs(ctx context.Context, caller relay.Caller, req relay.SpawnRequest) (relay.SpawnResult, error)
 }
 
+// FilteredListRelay is an optional extension of Relay for scoped/queried
+// agents_list responses (DECISIONS I-2632).
+type FilteredListRelay interface {
+	ListFiltered(caller relay.Caller, req relay.ListRequest) (relay.ListResult, error)
+}
+
 // SetRelay serves GET /relay/agents, POST /relay/send, POST /relay/wait,
-// POST /relay/spawn (when supported), and (when supported) POST /relay/workspace/sync
-// and POST /relay/workspace/turn from rl. Without it the catch-all refuses them,
-// which `repose-mcp relay` reports as a base without the relay.
+// POST /relay/delegate (plus /relay/spawn for 1-release skew), and (when
+// supported) POST /relay/workspace/sync and POST /relay/workspace/turn from rl.
+// Without it the catch-all refuses them, which `repose-mcp relay` reports as a
+// base without the relay.
 func (s *Server) SetRelay(rl Relay) {
 	cr, hasCaller := rl.(CallerRelay)
 	wr, hasWS := rl.(WorkspaceRelay)
 	sr, hasSpawn := rl.(SpawnRelay)
+	flr, hasFiltered := rl.(FilteredListRelay)
 
 	s.mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, r *http.Request) {
+		if hasFiltered {
+			q := r.URL.Query()
+			limit := 0
+			if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+				if n, err := strconv.Atoi(rawLim); err == nil {
+					limit = n
+				}
+			}
+			res, err := flr.ListFiltered(callerOf(r), relay.ListRequest{
+				Scope: q.Get("scope"),
+				Query: q.Get("query"),
+				Limit: limit,
+			})
+			relayAnswer(w, res, err)
+			return
+		}
 		var (
 			out []relay.Agent
 			err error
@@ -110,7 +135,7 @@ func (s *Server) SetRelay(rl Relay) {
 		relayAnswer(w, out, err)
 	})
 	if hasSpawn {
-		s.mux.HandleFunc("POST /relay/spawn", func(w http.ResponseWriter, r *http.Request) {
+		handleDelegate := func(w http.ResponseWriter, r *http.Request) {
 			var req relay.SpawnRequest
 			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) != nil {
 				s.reject(w, r, http.StatusBadRequest, "malformed_json")
@@ -121,7 +146,10 @@ func (s *Server) SetRelay(rl Relay) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
 			out, err := sr.SpawnAs(r.Context(), callerOf(r), req)
 			relayAnswer(w, out, err)
-		})
+		}
+		s.mux.HandleFunc("POST /relay/delegate", handleDelegate)
+		// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
+		s.mux.HandleFunc("POST /relay/spawn", handleDelegate)
 	}
 	if hasWS {
 		s.mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, r *http.Request) {

@@ -37,6 +37,9 @@ type Config struct {
 	PrefsPath         string
 	TriggersPath      string
 	ThreadsDir        string
+	// WakeSocket is the socket that starts this daemon when something connects.
+	// A timer connects to it when a held thread goes on. Empty sets no timer.
+	WakeSocket string
 	// AgentLoginTmuxSocket names the private tmux server for agent logins
 	// (tmux -L). cmd/repose-workspace resolves it with
 	// ResolveAgentLoginTmuxSocket; empty means a name derived from the
@@ -221,6 +224,28 @@ func NewServer(cfg Config) *Server {
 			}()
 		},
 	)
+	s.runner.SetTurnFailedHook(func(machine, threadID string) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = s.notifier.NotifyTurnFailed(ctx, machine, threadID)
+		}()
+	})
+	s.runner.waitAtLimit = func(machine string) bool { return s.notifier.GetPreferences(machine).WaitAtLimit }
+	s.runner.onTurnLimited = func(machine string, hold UsageHold) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = s.notifier.NotifyUsageLimit(ctx, machine, hold)
+		}()
+	}
+	if waker := newHoldWaker(cfg.HomeDir, cfg.WakeSocket); waker != nil {
+		s.runner.wakeHolds = func(ctx context.Context, next time.Time) {
+			if err := waker.wakeAt(ctx, next); err != nil {
+				log.Warn("no timer for the held threads", "event", "hold_wake_failed", "err", err)
+			}
+		}
+	}
 	s.runner.SetCommandActivityHook(s.TriggerPortsScan)
 	s.relayBridge = newRelayBridge(s, defaultWorkspaceRelaySocket(cfg))
 	s.runner.SetRelayBridge(s.relayBridge)
@@ -447,6 +472,8 @@ func (s *Server) StartWatchers(ctx context.Context) {
 	if s.relayBridge != nil {
 		s.relayBridge.Start(ctx)
 	}
+	go s.runner.ResumeQueuesAfterRestart(ctx)
+	go s.runner.watchHolds(ctx)
 
 	go func() {
 		sweepAttachments := func() {
@@ -484,6 +511,9 @@ func (s *Server) StartWatchers(ctx context.Context) {
 				due := s.gov.ClaimDueScheduledTriggers(lastScheduleCheck, now.UTC())
 				lastScheduleCheck = now.UTC()
 				for _, dt := range due {
+					if s.runner.scheduledRunWaits(dt.Machine, dt.Trigger) {
+						continue
+					}
 					go func(machine, triggerID string) {
 						_, _ = s.runner.FireTrigger(ctx, machine, triggerID, FireTriggerRequest{})
 					}(dt.Machine, dt.Trigger.ID)
@@ -565,11 +595,15 @@ func (s *Server) registerRoutes() {
 	// Threads & Composer
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/search", s.handleSearchThreads)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/batch", s.handleBatchThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}", s.handleGetThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/fork", s.handleForkThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/messages", s.handleSendMessage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/turns/{idx}/rerun", s.handleRerunTurn)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/continue", s.handleContinueThread)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/usage", s.handleUsage)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/usage/refresh", s.handleUsage)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/checkpoints", s.handleListCheckpoints)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/checkpoints/{ordinal}/diff", s.handleCheckpointDiff)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/rewind", s.handleRewindThread)
@@ -1225,11 +1259,7 @@ func (s *Server) handleCompactThread(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("view") == "delta" {
 		compact, err := s.runner.CompactThreadCompact(r.Context(), m, id, req.Instructions)
 		if err != nil {
-			status := http.StatusBadRequest
-			if errors.Is(err, errThreadNotFound) {
-				status = http.StatusNotFound
-			}
-			writeJSONError(w, status, err.Error())
+			writeCompactError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, compact)
@@ -1237,14 +1267,23 @@ func (s *Server) handleCompactThread(w http.ResponseWriter, r *http.Request) {
 	}
 	thread, err := s.runner.CompactThread(r.Context(), m, id, req.Instructions)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, errThreadNotFound) {
-			status = http.StatusNotFound
-		}
-		writeJSONError(w, status, err.Error())
+		writeCompactError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
+}
+
+func writeCompactError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errThreadNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errCompactUnsupported):
+		writeJSONErrorWithCode(w, http.StatusConflict, "compact_unsupported", err.Error())
+	case errors.Is(err, errRewindInProgress):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	}
 }
 
 func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
@@ -1327,6 +1366,8 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, errWorktreeLocked):
 			writeJSONErrorWithCode(w, http.StatusConflict, "worktree_locked", err.Error())
+		case errors.Is(err, errNotHeld), errors.Is(err, errNoReset):
+			writeJSONErrorWithCode(w, http.StatusConflict, "not_held", err.Error())
 		default:
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		}
@@ -1347,6 +1388,30 @@ func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBatchThreads(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) {
+		writeJSONError(w, http.StatusBadRequest, "invalid machine slug")
+		return
+	}
+	var req BatchThreadsRequest
+	if err := decodeJSON(w, r, &req, 32768); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.runner.BatchThreads(r.Context(), m, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, errInvalidBatchAction), errors.Is(err, errInvalidBatchSize):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
@@ -2128,6 +2193,9 @@ func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	updated.NotifyChannelsConfigured = s.notifyChannelsConfigured()
+	if req.WaitAtLimit != nil && *req.WaitAtLimit {
+		s.runner.endUnaskedWaits(m)
+	}
 
 	if req.NotifyWhenAway != nil {
 		if _, err := s.gov.SetPreferences(m, updated); err != nil {

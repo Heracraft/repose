@@ -45,7 +45,7 @@ const (
 
 var userEnvVars = []string{
 	envProject, envAPIURL, envTiming, envNoSpinner, envNoForward, envNoFastPath, envNoBrowser,
-	envInGuest, envXDGConfigHome, envClaudeConfigDir, envVisual, envEditor,
+	envInGuest, envXDGConfigHome, envClaudeConfigDir,
 	envWaylandDisplay, envDisplay, envNoInputProxy, envNoClipboardPath, envInputProxy, envClipboardPath,
 	envReposeEditor, envToken,
 }

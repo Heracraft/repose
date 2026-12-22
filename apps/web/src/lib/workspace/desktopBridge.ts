@@ -614,7 +614,9 @@ function parseDesktopError(status: number, bodyText: string): DesktopRequestErro
 					detail = errObj.detail as Record<string, unknown>;
 				}
 			} else if (typeof parsed.error === 'string' && parsed.error) {
+				// The workspace daemon's flat shape: {"error": "...", "code": "..."}.
 				message = parsed.error;
+				if (typeof parsed.code === 'string' && parsed.code) code = parsed.code;
 			} else if (typeof parsed.message === 'string' && parsed.message) {
 				message = parsed.message;
 			}

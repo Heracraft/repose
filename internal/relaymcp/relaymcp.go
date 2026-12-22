@@ -17,6 +17,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -207,55 +209,64 @@ func (s *Server) handle(m msg) {
 	}
 }
 
-// Tools are the four relay tools' definitions.
+// Tools are the four relay tools' definitions (DECISIONS I-1786, I-2645).
 func Tools() []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 	return []map[string]any{
 		{
-			"name":        "agents_list",
-			"description": "List coding agents and Workspace threads on this machine with their id, agent type, readable name, thread title, working dir, git branch, terminal (workspace/tmux/none), reach (workspace/typed/inbox/none), state (working/idle/needs_input), queued outbound count, and unread count on self.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			"name": "agents_list",
+			"description": "List coding agents, Workspace threads, and delegated subagents on this machine ordered by live state and recency (self, working/needs_input, unread/queued, threads you spawned, then recent idle threads). " +
+				"Returns id, agent, name, title, thread_id, parent_thread_id, is_subagent, role, dir, branch, state, reach, updated_at, spawned_by, queued, unread, plus total and omitted counts. " +
+				"Pass scope=\"all\" or query=\"...\" to search older parked threads; agent_send can message any open thread directly without listing it first.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+				"scope": str("optional; active (default: self, working, unread/queued, spawned by self, and peers active in the last 24h), working, spawned, or all"),
+				"query": str("optional case-insensitive substring filter across name, title, branch, dir, agent, thread_id, and id (searches all open threads)"),
+				"limit": map[string]any{"type": "integer", "description": "optional maximum peers to return (default 16 for active, 50 for all/query, max 128)"},
+			}},
 		},
 		{
 			"name": "agent_send",
-			"description": "Send a message or reply to another agent on this machine, or broadcast to \"@all\" or a list of targets. Delivered immediately when idle (including parked Workspace threads) or inside agent_wait; queued in FIFO order when busy (up to 16 per peer). " +
-				"Replies and turn ends arrive via agent_wait or wake you when you end your turn. Reply 1-to-1 to a broadcast instead of re-broadcasting. For handoffs over 4 KB, write a file in the checkout and send its path.",
+			"description": "Message another agent/subagent on this machine, or broadcast via \"@all\" (skips other threads' private subagents) or targets[]. " +
+				"Delivers immediately when idle, queues FIFO when busy. Reply 1-to-1 to broadcasts. For handoffs >4 KB, write a file and send its path.",
 			"inputSchema": map[string]any{"type": "object", "required": []string{"text"}, "properties": map[string]any{
-				"to":       str("peer id, 6+ char short id, name, thread_id, tmux pane (%N), unique dir/branch from agents_list, or \"@all\" to broadcast to all reachable peers"),
-				"targets":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional list of peer targets for a group send (alternative to to; at most 8)"},
-				"text":     str("the message, at most 3.8 KB"),
-				"reply_to": str("optional msg_id of the incoming message you are replying to"),
-				"msg_id":   str("optional idempotency key; a resend with the same msg_id is one message"),
+				"to":       str("peer id, short id, name, thread_id, pane (%N), unique dir/branch, or \"@all\""),
+				"targets":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional list of peer targets (at most 8)"},
+				"text":     str("message text, at most 3.8 KB"),
+				"reply_to": str("optional msg_id being replied to"),
+				"msg_id":   str("optional idempotency key"),
 			}},
 		},
 		{
 			"name": "agent_wait",
-			"description": "Receive the next reply, incoming peer message, turn end, question, or delivery update. Pass block=false for an immediate non-blocking inbox check. " +
-				"For long peer tasks, prefer ending your turn instead of looping on timeout: the relay wakes you when the peer replies or finishes.",
+			"description": "Receive the next reply, peer message, subagent completion, question, or delivery update. Pass block=false for a non-blocking inbox check. " +
+				"For long delegated tasks, end your turn instead of polling: the relay wakes you automatically.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"from":      str("optional; filter by peer id, short id, name, thread_id, pane, dir, or branch"),
-				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait when blocking; capped for this client"},
-				"block":     boolean("default true; set false to check unread messages without waiting"),
+				"from":      str("optional filter by peer id, short id, name, thread_id, pane, dir, or branch"),
+				"timeout_s": map[string]any{"type": "integer", "description": "blocking timeout in seconds (capped per client)"},
+				"block":     boolean("default true; false checks unread without blocking"),
 			}},
 		},
 		{
-			"name": "agent_spawn",
-			"description": "Start a new top-level Workspace thread on this machine. Omit prompt to open an idle thread. " +
-				"Pass new_worktree=true to create an isolated git worktree first. Pass notify=true to hear via agent_wait or a wake when the first turn ends (off by default). Cannot exceed your own access_mode.",
+			"name": "delegate_task",
+			"description": "Delegate a task to an isolated Workspace subagent (default) or start a top-level sidebar thread (top_level=true). " +
+				"Subagents stay tucked under your thread, keep running if your turn is steered or interrupted, bubble approvals to your thread, and wake you once on completion by default (notify=true). " +
+				"Use effort='low' for exploration/review to save tokens. End your turn after delegating instead of polling agent_wait. Cannot exceed your access_mode.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"agent":        str("optional; claude, codex, agy, gemini, opencode, or pi (defaults to caller agent)"),
-				"prompt":       str("optional initial task prompt, up to 16 KB; omit for an idle thread"),
-				"title":        str("optional thread title (derived from prompt if omitted)"),
-				"model":        str("optional model id (inherits caller model when same agent, else Workspace default)"),
-				"effort":       str("optional reasoning effort: low, medium, high, or max"),
-				"dir":          str("optional existing worktree name, branch, or directory path under /home/dev (defaults to caller directory; cannot combine with new_worktree)"),
-				"new_worktree": boolean("optional; create a new isolated sibling git worktree before starting the thread"),
-				"branch":       str("optional branch name when new_worktree=true (auto-generated if omitted)"),
-				"base_branch":  str("optional base branch when new_worktree=true (defaults to current HEAD)"),
-				"access_mode":  str("optional; plan, supervised, or full (defaults to caller access_mode; cannot exceed caller)"),
-				"notify":       boolean("optional; default false. Set true to subscribe once to the first turn ending (ignored without prompt)"),
-				"request_id":   str("optional idempotency key; retrying with the same request_id returns the same thread"),
+				"prompt":       str("task brief, up to 16 KB (required for subagents; optional when top_level=true for an idle thread)"),
+				"agent":        str("claude, codex, agy, gemini, opencode, or pi (defaults to caller)"),
+				"title":        str("short task title (derived from prompt if omitted)"),
+				"role":         str("short subagent role tag, e.g. researcher, reviewer, builder"),
+				"model":        str("model id (inherits caller model when same agent, else Workspace default)"),
+				"effort":       str("low, medium, high, or max (prefer low for reads/reviews)"),
+				"dir":          str("existing worktree name, branch, or dir under /home/dev (cannot combine with new_worktree)"),
+				"new_worktree": boolean("create an isolated sibling git worktree first"),
+				"branch":       str("branch name when new_worktree=true"),
+				"base_branch":  str("base branch when new_worktree=true (defaults to HEAD)"),
+				"access_mode":  str("plan, supervised, or full (defaults to caller; cannot exceed caller)"),
+				"top_level":    boolean("default false (child subagent hidden from top-level sidebar); set true for a standalone sidebar thread"),
+				"notify":       boolean("default true for subagents with a prompt, false for top_level threads; wakes caller once when first turn ends"),
+				"request_id":   str("idempotency key; retrying with same key returns same thread"),
 			}},
 		},
 	}
@@ -275,7 +286,27 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 	}
 	switch p.Name {
 	case "agents_list":
-		return s.forward(ctx, http.MethodGet, "/relay/agents", nil, 15*time.Second)
+		var l struct {
+			Scope string `json:"scope,omitempty"`
+			Query string `json:"query,omitempty"`
+			Limit int    `json:"limit,omitempty"`
+		}
+		_ = json.Unmarshal(p.Arguments, &l)
+		path := "/relay/agents"
+		vals := url.Values{}
+		if s := strings.TrimSpace(l.Scope); s != "" {
+			vals.Set("scope", s)
+		}
+		if q := strings.TrimSpace(l.Query); q != "" {
+			vals.Set("query", q)
+		}
+		if l.Limit > 0 {
+			vals.Set("limit", strconv.Itoa(l.Limit))
+		}
+		if enc := vals.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		return s.forward(ctx, http.MethodGet, path, nil, 15*time.Second)
 	case "agent_send":
 		return s.forward(ctx, http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
 	case "agent_wait":
@@ -299,10 +330,10 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agents_list to check peers", true)
 		}
 		return res
-	case "agent_spawn":
-		return s.forward(ctx, http.MethodPost, "/relay/spawn", p.Arguments, 45*time.Second)
+	case "delegate_task":
+		return s.forward(ctx, http.MethodPost, "/relay/delegate", p.Arguments, 45*time.Second)
 	}
-	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send, agent_wait and agent_spawn", p.Name), true)
+	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send, agent_wait and delegate_task", p.Name), true)
 }
 
 func (s *Server) forward(parent context.Context, method, path string, body []byte, limit time.Duration) map[string]any {
@@ -348,8 +379,8 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 		// A guestd before the relay takes the POST as a hook.
 		fallthrough
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
-		if path == "/relay/spawn" {
-			return toolText("this machine's base predates agent_spawn; it comes with the next base update", true)
+		if path == "/relay/delegate" {
+			return toolText("this machine's base predates delegate_task; it comes with the next base update", true)
 		}
 		return toolText("this machine's base is older than the agent relay; it comes with the next base update", true)
 	}

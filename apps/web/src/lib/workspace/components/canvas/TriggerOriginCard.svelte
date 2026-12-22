@@ -43,7 +43,7 @@
 		const name = origin.trigger_name || origin.route || (origin.kind === 'webhook' ? 'webhook' : 'schedule');
 		const parts = [`Triggered by ${name}`];
 		if (origin.wake_ms && origin.wake_ms > 0) {
-			parts.push(`Woke in ${formatWake(origin.wake_ms)}`);
+			parts.push(`Ready in ${formatWake(origin.wake_ms)}`);
 		}
 		const t = origin.received_at ? formatTime(origin.received_at) : '';
 		if (t) parts.push(t);
