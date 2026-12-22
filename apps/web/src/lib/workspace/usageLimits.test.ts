@@ -22,7 +22,11 @@ import {
 	readDismissedNotes,
 	readyAgents,
 	turnLimit,
-	usageRows,
+	formatAgeBrief,
+	meterWords,
+	rowFigures,
+	usageAgeMinutes,
+	usageSets,
 	withoutLimitError
 } from './usageLimits';
 
@@ -379,30 +383,188 @@ describe('an account before the limit', () => {
 		expect(limitCovers({ agent: 'claude', window: 'weekly' }, 'codex', 'gpt-5')).toBe(false);
 	});
 
-	it('lists what each agent said and marks the window that refuses work', () => {
-		const rows = usageRows(
+	it('shows a tab its own agent and no other', () => {
+		const accounts = [
+			acct({ windows: [{ window: 'weekly', used_percent: 31, resets_at: at(90) }] }),
+			acct({ agent: 'agy', provider: 'gemini', windows: [{ window: 'weekly', used_percent: 46, resets_at: at(8) }] }),
+			acct({ agent: 'opencode', provider: 'anthropic', limit: { agent: 'opencode', window: 'other' } })
+		];
+		const of = (agent: AgentKind, model?: string) => usageSets(accounts, agent, model, NOW, NY);
+		expect(of('claude').flatMap((s) => s.meters.map((m) => m.percent))).toEqual([31]);
+		expect(of('agy').map((s) => s.key)).toEqual(['gemini']);
+		expect(of('opencode').map((s) => s.key)).toEqual(['anthropic']);
+		// Agents that have said nothing: no placeholder.
+		expect(of('codex')).toEqual([]);
+		expect(of('pi')).toEqual([]);
+		expect(usageSets(accounts, undefined, undefined, NOW)).toEqual([]);
+	});
+
+	it("keeps Antigravity's two sets of models apart, and says the untouched one is free", () => {
+		const accounts = [
+			acct({ agent: 'agy', provider: 'claude_gpt', windows: [{ window: 'five_hour', used_percent: 0 }, { window: 'weekly', used_percent: 0 }] }),
+			acct({
+				agent: 'agy',
+				provider: 'gemini',
+				windows: [{ window: 'weekly', used_percent: 93, resets_at: at(8) }, { window: 'five_hour', used_percent: 4, resets_at: at(4) }]
+			})
+		];
+		const sets = (model: string) => usageSets(accounts, 'agy', model, NOW, NY);
+		const onGemini = sets('gemini-4-neon-high');
+		expect(onGemini.map((s) => [s.key, s.inPlay])).toEqual([['claude_gpt', false], ['gemini', true]]);
+		expect(onGemini[1].meters.map((m) => [m.percent, m.state])).toEqual([[93, 'near'], [4, 'plenty']]);
+		// Never one figure for both, never only the tighter set's.
+		expect(onGemini[0].meters.map((m) => m.percent)).toEqual([0]);
+		expect(sets('claude-opus-5-5-high').map((s) => s.inPlay)).toEqual([true, false]);
+		expect(sets('gemini-pro-orchestrator').map((s) => s.inPlay)).toEqual([false, true]);
+		expect(new Set(onGemini.map((s) => s.name)).size).toBe(2);
+	});
+
+	it('a Gemini limit in Antigravity does not stop its Claude models, here or on a held thread', () => {
+		const accounts = [acct({ agent: 'agy', provider: 'gemini', limit: { agent: 'agy', window: 'other', resets_at: at(5) } })];
+		expect(limitFor(accounts, 'agy', 'gemini-helium-high', NOW)).toBeTruthy();
+		expect(limitFor(accounts, 'agy', 'claude-sonnet-5-5-low', NOW)).toBeUndefined();
+		expect(note(accounts, 'agy', 'claude-sonnet-5-5-low')).toBeUndefined();
+		expect(note(accounts, 'agy', 'gemini-helium-high')?.kind).toBe('limit');
+		const held = { agent: 'agy' as const, window: 'other' as const, on_model: 'gemini-4-neon-high' };
+		expect(limitCovers(held, 'agy', 'gemini-4-carbon-low')).toBe(true);
+		expect(limitCovers(held, 'agy', 'claude-opus-5-5-high')).toBe(false);
+		// The nearly used note is the set's too.
+		const near = [acct({ agent: 'agy', provider: 'gemini', windows: [{ window: 'weekly', used_percent: 93, resets_at: at(8) }] })];
+		expect(note(near, 'agy', 'gemini-4-neon-high')?.kind).toBe('near');
+		expect(note(near, 'agy', 'claude-opus-5-5-high')).toBeUndefined();
+	});
+
+	it("counts a model's own window only for that model, and lets the fullest window lead", () => {
+		const accounts = [
+			acct({
+				windows: [
+					{ window: 'model', model: 'Fable', used_percent: 52, resets_at: at(90) },
+					{ window: 'weekly', used_percent: 31, resets_at: at(90) },
+					{ window: 'five_hour', used_percent: 0 }
+				]
+			})
+		];
+		const pcts = (model?: string) => usageSets(accounts, 'claude', model, NOW, NY)[0].meters.map((m) => m.percent);
+		expect(pcts('claude-opus-5-6')).toEqual([31]);
+		expect(pcts('claude-fable-5-2')).toEqual([52, 31]);
+		// A row can tell that its model draws on a limit of its own.
+		const own = (model: string) => usageSets(accounts, 'claude', model, NOW, NY)[0].meters.map((m) => m.own);
+		expect(own('claude-opus-5-6')).toEqual([false]);
+		expect(own('claude-fable-5-2')).toEqual([true, false]);
+	});
+
+	it('marks the window that refuses work, and says reached only on a limit the daemon sent', () => {
+		const stoppedSet = usageSets(
 			[
 				acct({
-					// Fullest first, as the daemon sends them.
 					windows: [
 						{ window: 'weekly', used_percent: 100, resets_at: at(90) },
-						{ window: 'model', model: 'Opus', used_percent: 60, resets_at: at(90) },
 						{ window: 'five_hour', used_percent: 41, resets_at: at(2) }
 					],
 					limit: { agent: 'claude', window: 'weekly', resets_at: at(90) }
-				}),
-				acct({ agent: 'gemini', limit: { agent: 'gemini', window: 'other' } }),
-				acct({ agent: 'codex' })
+				})
 			],
+			'claude',
+			undefined,
 			NOW,
 			NY
-		);
-		expect(rows.map((r) => r.agent)).toEqual(['claude', 'gemini']);
-		// One order whatever is fullest: 5-hour, weekly, model.
-		expect(rows[0].lines.map((l) => l.used)).toEqual(['41%', '100%', '60%']);
-		expect(rows[0].lines.map((l) => l.stopped)).toEqual([false, true, false]);
-		expect(rows[1].lines).toHaveLength(1);
-		expect(rows[1].lines[0].used).toBe('');
+		)[0];
+		expect(stoppedSet.meters.map((m) => m.state)).toEqual(['stopped', 'plenty']);
+		// A full window with no limit from the daemon is not a refusal.
+		const full = usageSets([acct({ windows: [{ window: 'weekly', used_percent: 100, resets_at: at(90) }] })], 'claude', undefined, NOW)[0];
+		expect(full.meters[0].state).not.toBe('stopped');
+		// opencode and pi give no figures: a provider shows only once it refused a request.
+		const providers = [
+			acct({ agent: 'opencode', provider: 'anthropic', limit: { agent: 'opencode', window: 'other' } }),
+			acct({ agent: 'opencode', provider: 'openai' }),
+			acct({ agent: 'opencode', provider: 'google', limit: { agent: 'opencode', window: 'other', resets_at: at(-1) } })
+		];
+		const shown = usageSets(providers, 'opencode', 'openai/gpt-5', NOW);
+		expect(shown.map((s) => [s.key, s.inPlay, s.meters[0].state, s.meters[0].percent])).toEqual([['anthropic', false, 'stopped', undefined]]);
+		// A model limit that names no model stays with its provider.
+		const unnamed = [acct({ agent: 'opencode', provider: 'anthropic', limit: { agent: 'opencode', window: 'model' } })];
+		expect(limitFor(unnamed, 'opencode', 'openai/gpt-5', NOW)).toBeUndefined();
+		expect(limitFor(unnamed, 'opencode', 'anthropic/claude-sonnet-4-5', NOW)).toBeTruthy();
+	});
+
+	it('gives a reset as few letters and keeps the whole time behind it', () => {
+		const m = (hours: number) =>
+			usageSets([acct({ windows: [{ window: 'weekly', used_percent: 40, resets_at: at(hours) }] })], 'claude', undefined, NOW, NY)[0].meters[0];
+		expect(m(0.3).resetShort).toMatch(/^\d+m$/);
+		expect(m(4).resetShort).toBe('4h');
+		expect(m(90).resetShort).not.toMatch(/\d/);
+		expect(m(90).resetFull.length).toBeGreaterThan(m(90).resetShort.length);
+		expect(m(90).full).toContain(m(90).resetFull);
+	});
+
+	it('says a figure as used, and the exact time in the open only near or at the limit', () => {
+		const one = (o: Partial<AccountUsage>) => usageSets([acct(o)], 'claude', undefined, NOW, NY)[0].meters[0];
+		const plenty = one({ windows: [{ window: 'weekly', used_percent: 31, resets_at: at(90) }] });
+		const near = one({ windows: [{ window: 'weekly', used_percent: 93, resets_at: at(90) }] });
+		const stopped = one({ windows: [], limit: { agent: 'claude', window: 'weekly', resets_at: at(90) } });
+		for (const m of [plenty, near]) expect(meterWords(m)).toContain(`${m.percent}% used`);
+		expect(meterWords(plenty)).not.toContain(plenty.resetExact);
+		expect(meterWords(near)).toContain(near.resetExact);
+		expect(meterWords(stopped)).toContain(stopped.resetExact);
+		expect(meterWords(stopped)).not.toContain('%');
+		// The whole time stays behind the figure.
+		expect(plenty.full).toContain(plenty.resetFull);
+		// A note on a phone never shows a bare figure.
+		const short = note([acct({ windows: [{ window: 'five_hour', used_percent: 92, resets_at: at(2) }] })])?.short;
+		expect(short).not.toMatch(/^\d+%$/);
+	});
+
+	it('shows each limit once in a tab: on the selected model that draws on it, else on the first that does', () => {
+		const week = at(90);
+		const claude = [
+			acct({
+				windows: [
+					{ window: 'model', model: 'Fable', used_percent: 64, resets_at: week },
+					{ window: 'weekly', used_percent: 37, resets_at: week }
+				]
+			})
+		];
+		const models = ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-6', 'claude-fable-5-1'];
+		const shown = (accounts: AccountUsage[], agent: AgentKind, ids: string[], selected?: string) => {
+			const figures = rowFigures(accounts, agent, ids.map((id) => ({ key: id, model: id, selected: id === selected })), NOW, NY);
+			return Object.fromEntries(Object.entries(figures).map(([row, f]) => [row, f.meter.percent]));
+		};
+		// Nothing selected here: the first row of each limit.
+		expect(shown(claude, 'claude', models)).toEqual({ 'claude-opus-5-6': 37, 'claude-fable-5-2': 64 });
+		// Sonnet shares the plan's limit with Opus: the figure moves to it, and Fable keeps its own.
+		expect(shown(claude, 'claude', models, 'claude-sonnet-5-6')).toEqual({ 'claude-sonnet-5-6': 37, 'claude-fable-5-2': 64 });
+		expect(shown(claude, 'claude', models, 'claude-fable-5-1')).toEqual({ 'claude-opus-5-6': 37, 'claude-fable-5-1': 64 });
+		// A filtered list: the same rule over the rows that are left.
+		expect(shown(claude, 'claude', ['claude-opus-5-5', 'claude-sonnet-5-6'])).toEqual({ 'claude-opus-5-5': 37 });
+
+		const agy = [
+			acct({ agent: 'agy', provider: 'claude_gpt', windows: [{ window: 'weekly', used_percent: 0 }] }),
+			acct({ agent: 'agy', provider: 'gemini', windows: [{ window: 'weekly', used_percent: 46, resets_at: at(8) }] })
+		];
+		const agyModels = ['gemini-4-neon-high', 'gemini-pro-orchestrator', 'gemini-4-carbon-medium', 'claude-opus-5-5-high', 'claude-sonnet-5-5-high'];
+		expect(shown(agy, 'agy', agyModels)).toEqual({ 'gemini-4-neon-high': 46, 'claude-opus-5-5-high': 0 });
+		expect(shown(agy, 'agy', agyModels, 'gemini-4-carbon-medium')).toEqual({ 'gemini-4-carbon-medium': 46, 'claude-opus-5-5-high': 0 });
+		expect(shown(agy, 'agy', agyModels, 'claude-sonnet-5-5-high')).toEqual({ 'gemini-4-neon-high': 46, 'claude-sonnet-5-5-high': 0 });
+
+		// An agent that said nothing, and a provider nobody refused: no row speaks.
+		expect(shown(claude, 'codex', ['gpt-6'])).toEqual({});
+		const refused = [acct({ agent: 'opencode', provider: 'anthropic', limit: { agent: 'opencode', window: 'other' } })];
+		expect(Object.keys(shown(refused, 'opencode', ['deepseek/flash', 'anthropic/a', 'anthropic/b'], 'deepseek/flash'))).toEqual(['anthropic/a']);
+	});
+
+	it('ages only an agent that gave a figure, and only its own', () => {
+		const accounts = [
+			acct({ said_at: at(-0.1), windows: [{ window: 'weekly', used_percent: 31, resets_at: at(90) }] }),
+			acct({ agent: 'codex', said_at: at(-3), windows: [{ window: 'weekly', used_percent: 3, resets_at: at(90) }] }),
+			acct({ agent: 'opencode', provider: 'anthropic', said_at: at(-1), limit: { agent: 'opencode', window: 'other' } })
+		];
+		expect(usageAgeMinutes(accounts, 'claude', NOW)).toBe(6);
+		expect(usageAgeMinutes(accounts, 'codex', NOW)).toBe(180);
+		expect(usageAgeMinutes(accounts, 'opencode', NOW)).toBeUndefined();
+		expect(usageAgeMinutes(accounts, 'pi', NOW)).toBeUndefined();
+		expect(formatAgeBrief(0)).toBe('');
+		expect(formatAgeBrief(6).length).toBeLessThanOrEqual(3);
+		expect(formatAgeBrief(180)).not.toBe(formatAgeBrief(6));
 	});
 
 	it('remembers a closed note and keeps the list short', () => {

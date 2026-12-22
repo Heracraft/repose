@@ -373,6 +373,7 @@ func TestAReadThatShowsRoomFreesTheThread(t *testing.T) {
 	g.send("send", "second")
 	g.idle()
 	g.r.readCodex = func(context.Context) (accountReport, bool) { return accountReport{}, false }
+	g.r.readAgy = func(context.Context, string) map[string]accountReport { return nil }
 	full := accountReport{windows: []UsageWindow{{Window: "five_hour", UsedPercent: 100}}}
 	g.r.readClaude = func(context.Context, string) (accountReport, bool) { return full, true }
 	g.r.RefreshUsage(t.Context(), g.m)
@@ -621,6 +622,7 @@ func TestWaitAtLimitEndsTheWaitsThatStand(t *testing.T) {
 func TestAReadFromBeforeALoginOrALimitSaysNothing(t *testing.T) {
 	g := newCompactionRig(t, "hold-first-request")
 	g.r.readCodex = func(context.Context) (accountReport, bool) { return accountReport{}, false }
+	g.r.readAgy = func(context.Context, string) map[string]accountReport { return nil }
 	room := accountReport{windows: []UsageWindow{{Window: "five_hour", UsedPercent: 1}}}
 	g.r.readClaude = func(context.Context, string) (accountReport, bool) {
 		g.send("send", "second")

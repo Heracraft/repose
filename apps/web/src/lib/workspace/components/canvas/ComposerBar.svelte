@@ -13,13 +13,17 @@
 	import {
 		accountNote,
 		dismissNote,
+		formatAgeBrief,
 		limitFor,
+		meterWords,
+		usageAgeMinutes,
+		rowFigures,
+		type UsageMeter,
 		holdQueues,
 		readDismissedNotes,
 		threadHold
 	} from '$lib/workspace/usageLimits';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
-	import AccountUsageList from './AccountUsageList.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
 	import { isMachineTransitional, machineWakeWords } from '$lib/workspace/machineState';
@@ -946,11 +950,22 @@
 		return { visible, total, hasMore: total > MAX_VISIBLE_MODELS };
 	});
 
-	let mobileVisibleModels = $derived(
-		trimmedModelQuery || mobModelsExpanded || filteredModels.visible.length <= MOB_INITIAL_MODELS
-			? filteredModels.visible
-			: filteredModels.visible.slice(0, MOB_INITIAL_MODELS)
-	);
+	let mobileVisibleModels = $derived.by(() => {
+		const all = filteredModels.visible;
+		if (trimmedModelQuery || mobModelsExpanded || all.length <= MOB_INITIAL_MODELS) return all;
+		const short = all.slice(0, MOB_INITIAL_MODELS);
+		// The short list keeps every row that says a figure, so the set that is
+		// free shows beside the one that runs low.
+		let at = short.length - 1;
+		for (const g of all.slice(MOB_INITIAL_MODELS)) {
+			if (!pickerRowFigures[g.key]) continue;
+			while (at > 0 && pickerRowFigures[short[at].key]) at -= 1;
+			if (at <= 0) break;
+			short[at] = g;
+			at -= 1;
+		}
+		return short;
+	});
 
 	let currentWorktree = $derived.by(() => {
 		const wtPath = activeThread?.worktree ?? workspaceStore.gitState?.active_worktree;
@@ -1795,6 +1810,10 @@
 		modelQuery = '';
 		modelHighlightIdx = 0;
 		modelListNavActive = false;
+		if (rootEl) {
+			const room = window.innerHeight - rootEl.getBoundingClientRect().bottom - 16;
+			rootEl.style.setProperty('--mp-room', `${Math.max(200, Math.floor(room))}px`);
+		}
 		openMenu = 'agent';
 		void workspaceStore.refreshAgents?.();
 		focusDesktopPicker();
@@ -2521,6 +2540,54 @@
 	});
 	// A tab's hover text: the model that would run on that agent is refused now.
 	// The dot stays the login's alone; the list under the models says the limit.
+	// Usage sits in the model's own row, so the picker is no taller than without
+	// it. Each limit shows once in a tab: on the chosen model when it draws on
+	// that limit, else on the first row that does. Antigravity's Gemini models
+	// and its Claude and GPT models are two limits, Claude's plan and its Fable
+	// limit are two. No other row says anything, pointed at or not.
+	let pickerAccounts = $derived(usageAccounts.list(machineSlug));
+	let pickerRowFigures = $derived.by(() => {
+		const ag = pickerAgent;
+		if (!ag) return {};
+		return rowFigures(
+			pickerAccounts,
+			ag.kind,
+			filteredModels.visible.map((g) => {
+				const selected = isGroupSelected(g, ag);
+				return { key: g.key, model: selected && currentModel ? currentModel : g.defaultModel.id, selected };
+			}),
+			limitNowMs
+		);
+	});
+	const USAGE_RING = 2 * Math.PI * 5;
+	function usageRingOffset(m: UsageMeter): number {
+		const used = m.state === 'stopped' ? 1 : Math.min(1, Math.max(0, (m.percent ?? 0) / 100));
+		return USAGE_RING * (1 - used);
+	}
+
+	// The age of the tab's figure and a way to read it again. Only the agents
+	// that can be asked have one: the others speak when a provider refuses.
+	let usageAgeMins = $derived(usageAgeMinutes(pickerAccounts, pickerAgent?.kind, limitNowMs));
+	let usagePressed = $state(false);
+	// The icon turns for a read the opening started too, and long enough to be
+	// seen when the daemon answers at once from a read seconds old.
+	let usageReading = $derived(usagePressed || usageAccounts.reading(machineSlug));
+	async function readUsageAgain(): Promise<void> {
+		if (usageReading) return;
+		usagePressed = true;
+		try {
+			await Promise.all([
+				usageAccounts.refresh(machineSlug, { pressed: true }),
+				new Promise((done) => setTimeout(done, 600))
+			]);
+		} finally {
+			usagePressed = false;
+		}
+	}
+	$effect(() => {
+		// Each opening asks for a fresh read, at most once a minute.
+		if (openMenu === 'agent' || openMenu === 'mobile_settings') void usageAccounts.refresh(machineSlug);
+	});
 	function agentAtLimit(ag: AgentOption): boolean {
 		const model = ag.kind === currentAgent ? currentModel : ag.default_model;
 		return Boolean(limitFor(usageAccounts.list(machineSlug), ag.kind, model, limitNowMs));
@@ -2586,6 +2653,50 @@
 </script>
 
 <svelte:window onclick={handleWindowClick} />
+
+{#snippet rowUsage(g: ModelVariantGroup)}
+	{@const f = pickerRowFigures[g.key]}
+	{#if f}
+		{@const m = f.meter}
+		<span class="mp-usage ws-tabular" data-usage data-state={m.state} title={f.full}>
+			<svg class="mp-usage-ring" viewBox="0 0 14 14" aria-hidden="true">
+				<circle class="mp-usage-ring-bg" cx="7" cy="7" r="5" />
+				{#if m.state === 'stopped' || (m.percent ?? 0) > 0}
+					<circle
+						class="mp-usage-ring-fg"
+						cx="7"
+						cy="7"
+						r="5"
+						stroke-dasharray={USAGE_RING}
+						stroke-dashoffset={usageRingOffset(m)}
+					/>
+				{/if}
+			</svg>
+			<span aria-hidden="true">{meterWords(m)}</span>
+			<span class="mp-usage-full">{f.full}</span>
+		</span>
+	{/if}
+{/snippet}
+
+{#snippet usageRead()}
+	{#if usageAgeMins !== undefined && pickerAgent}
+		{@const age = formatAgeBrief(usageAgeMins)}
+		{@const name = `Read ${shortAgentLabel(pickerAgent)} usage again${age ? `, last read ${age} ago` : ''}`}
+		<button
+			type="button"
+			class="mp-usage-read ws-interactive ws-tabular"
+			class:is-reading={usageReading}
+			data-testid="usage-read"
+			aria-label={name}
+			aria-busy={usageReading}
+			title={name}
+			onclick={() => void readUsageAgain()}
+		>
+			{#if age}<span>{age}</span>{/if}
+			<span class="mp-usage-read-ico" aria-hidden="true"><Icons name="refresh" size={11} /></span>
+		</button>
+	{/if}
+{/snippet}
 
 <div
 	class="composer-wrap"
@@ -3159,6 +3270,7 @@
 										<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
 									</span>
 									<span class="mp-trail">
+										{@render rowUsage(g)}
 										{#if g.isDefault}
 											<span class="mp-default-pill">Default</span>
 										{/if}
@@ -3188,6 +3300,7 @@
 								: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
 						<div class="mp-effort-footer">
 							<span class="mp-effort-label">Effort</span>
+							{@render usageRead()}
 							<div class="mp-effort-seg" role="group" aria-label="Reasoning effort">
 								{#each pickerEffortLevels as lvl (lvl)}
 									<button
@@ -3203,7 +3316,6 @@
 							</div>
 						</div>
 					{/if}
-					<AccountUsageList machine={machineSlug} />
 				{/if}
 			</div>
 		{/if}
@@ -3686,6 +3798,7 @@
 		<div class="mob-sheet-handle" aria-hidden="true"></div>
 		<div class="mob-sheet-head">
 			<span class="mob-sheet-title">Switch model</span>
+			{@render usageRead()}
 			<button
 				type="button"
 				class="mob-sheet-done ws-interactive"
@@ -3815,6 +3928,7 @@
 									<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
 								</span>
 								<span class="mp-trail">
+									{@render rowUsage(g)}
 									{#if g.isDefault}
 										<span class="mp-default-pill">Default</span>
 									{/if}
@@ -3855,7 +3969,6 @@
 					</div>
 				{/if}
 			{/if}
-			<AccountUsageList machine={machineSlug} />
 		</div>
 
 		<div class="mob-sheet-footer">
@@ -5071,7 +5184,8 @@
 	.composer-wrap.is-hero .mp-popover {
 		top: calc(100% + 8px);
 		bottom: auto;
-		max-height: min(416px, calc(100dvh - 280px));
+		/* The room under the composer, measured when the picker opens: it never runs off the screen. */
+		max-height: min(416px, var(--mp-room, calc(100dvh - 280px)));
 		transform-origin: top left;
 		animation-name: mp-pop-in-down;
 	}
@@ -5386,6 +5500,99 @@
 		gap: 6px;
 		flex: none;
 		min-width: 0;
+	}
+
+	.mp-usage {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		min-width: 0;
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		font-weight: 400;
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+	}
+	.mp-usage-ring {
+		width: 12px;
+		height: 12px;
+		transform: rotate(-90deg);
+		flex: none;
+	}
+	.mp-usage-ring-bg {
+		fill: none;
+		stroke: var(--ws-border-strong);
+		stroke-width: 2;
+	}
+	.mp-usage-ring-fg {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 2;
+	}
+	.mp-usage[data-state='near'],
+	.mp-usage[data-state='paying'] {
+		color: var(--ws-ink-2);
+	}
+	.mp-usage[data-state='near'] .mp-usage-ring-fg,
+	.mp-usage[data-state='stopped'] {
+		color: var(--ws-status-approval);
+	}
+	/* The whole sentence, for a screen reader: the short one beside it is hidden from it. */
+	.mp-usage-full {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+
+	.mp-usage-read {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 20px;
+		margin-left: auto;
+		padding: 0 4px;
+		border: 0;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		cursor: pointer;
+	}
+	.mp-usage-read-ico {
+		display: inline-flex;
+	}
+	.mp-usage-read.is-reading .mp-usage-read-ico {
+		animation: mp-usage-turn 900ms linear infinite;
+	}
+	@keyframes mp-usage-turn {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+	@media (hover: hover) {
+		.mp-usage-read:hover {
+			color: var(--ws-ink);
+			background: var(--ws-hover-canvas);
+		}
+	}
+	@media (pointer: coarse) {
+		.mp-usage-read::after {
+			content: '';
+			position: absolute;
+			inset: -12px -10px;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.mp-usage-read.is-reading .mp-usage-read-ico {
+			animation: none;
+			opacity: 0.5;
+		}
 	}
 
 	.mp-default-pill {

@@ -377,3 +377,39 @@ func TestRepairClaudeSessionJSONLTail(t *testing.T) {
 		t.Fatalf("dangling tool_use repair mismatch: got %q, want %q", string(gotDangle), validHead)
 	}
 }
+
+// A command that runs when the person steers finishes in the turn that
+// started it: its output shows and it stops reading as running.
+func TestSteeredTurnKeepsItsCommandsResult(t *testing.T) {
+	srv := NewServer(Config{Mode: "dev", HomeDir: t.TempDir(), ThreadsDir: t.TempDir(), NoGuestdRelay: true})
+	defer srv.Close()
+	r, local := srv.runner, srv.fleet.LocalSlug()
+	td, err := r.CreateThread(context.Background(), local, CreateThreadRequest{Title: "Steer", Agent: AgentClaude})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := threadKey(local, td.ID)
+	r.mu.Lock()
+	r.managed[k].Turns = []Turn{
+		{ID: "t1", Steps: []ToolStep{{ID: "cmd", Kind: "bash", Status: "running"}, {ID: "done", Kind: "bash", Status: "ok", Output: "kept"}}},
+		{ID: "t2", Streaming: true},
+	}
+	act := &activeRun{turnID: "t2"}
+	act.addOwnedTurn("t1")
+	r.active[k] = act
+	r.mu.Unlock()
+
+	r.emitStep(local, td.ID, "t1", ToolStep{ID: "cmd", Kind: "bash", Status: "ok", Output: "hey"})
+	r.emitStep(local, td.ID, "t1", ToolStep{ID: "done", Kind: "bash", Status: "error", Output: "late"})
+
+	r.mu.Lock()
+	steps := append([]ToolStep(nil), r.managed[k].Turns[0].Steps...)
+	delete(r.active, k)
+	r.mu.Unlock()
+	if steps[0].Status != "ok" || steps[0].Output != "hey" {
+		t.Fatalf("the command after the steer: %+v", steps[0])
+	}
+	if steps[1].Status != "ok" || steps[1].Output != "kept" {
+		t.Fatalf("a finished command changed: %+v", steps[1])
+	}
+}

@@ -215,7 +215,7 @@ thread(
 thread('Meter close to the automatic compaction', { context_window: 200_000, auto_compact_at: 167_000, can_compact: true, compact_focus: true, context_tokens: 161_500, model: 'claude-sonnet-4-5' }, [
 	turn(ask, [...work(), reply])
 ]);
-thread('Agent that cannot compact', { agent: 'pi', model: 'pi-default', context_window: 128_000, context_tokens: 74_000 }, [
+thread('Agent that cannot compact', { agent: 'pi', model: 'openrouter/pi-default', context_window: 128_000, context_tokens: 74_000 }, [
 	turn(ask, [...work(), reply])
 ]);
 thread('Agent that takes no focus', { agent: 'codex', model: 'gpt-5', context_window: 400_000, can_compact: true, context_tokens: 212_000 }, [
@@ -285,7 +285,7 @@ thread('Held: continues by itself', { ...NEW, context_tokens: 212_000, ...failed
 		limitedTurn('Now remove the cookie fallback.', none)
 	]);
 	const credits = { agent: 'pi', window: 'credits' };
-	thread('Held: credits spent', { agent: 'pi', model: 'pi-default', context_window: 128_000, context_tokens: 74_000, ...failed('credits'), hold: hold(credits, { on_model: 'pi-default' }) }, [
+	thread('Held: credits spent', { agent: 'pi', model: 'openrouter/pi-default', context_window: 128_000, context_tokens: 74_000, ...failed('credits'), hold: hold(credits, { on_model: 'openrouter/pi-default' }) }, [
 		turn(ask, [...work(), reply]),
 		limitedTurn('Now remove the cookie fallback.', credits, half)
 	]);
@@ -340,26 +340,42 @@ thread('Older daemon: the raw sentence', { context_tokens: 212_000, ...failed("Y
 // `limit` (the start), `alone`, `near`, `paying`, `plenty`.
 const prefs = { notify_when_away: false, notify_channels_configured: false, wait_at_limit: false };
 // A window's reset is one fixed time: a note the person closed stays closed until it passes.
-const RESETS = { weekly: inMs(90 * H), codexFive: inMs(2 * H), codexWeekly: inMs(120 * H) };
+const RESETS = { weekly: inMs(90 * H), codexFive: inMs(2 * H), codexWeekly: inMs(120 * H), agyFive: inMs(4.4 * H), agyWeekly: inMs(31 * H) };
 let scene = 'limit';
 function accounts() {
 	const heldOn = (agent) => [...threads.values()].filter((t) => t.hold?.agent === agent);
 	const counts = (agent) => ({ held: heldOn(agent).length, waiting: heldOn(agent).filter((t) => t.hold.continues_at).length });
+	// opencode and pi give no figures. Their account exists only while a thread
+	// a provider refused is held, and its limit is that thread's, as the daemon does it.
+	const refused = (agent) => {
+		const t = heldOn(agent).find((x) => !x.hold.lifted);
+		if (!t) return [];
+		const { agent: a, window, model, resets_at } = t.hold;
+		return [{ agent, provider: t.hold.on_model.split('/')[0], windows: [], limit: { agent: a, window, model, resets_at }, ...counts(agent) }];
+	};
 	const said_at = iso(3 * 60_000);
 	const weekly = { window: 'weekly', used_percent: 41, resets_at: RESETS.weekly };
+	// One model's own limit, counted apart from the plan's.
+	const quill = { window: 'model', model: 'Quill', used_percent: 57, resets_at: RESETS.weekly };
 	const codex = { agent: 'codex', windows: [{ window: 'five_hour', used_percent: scene === 'plenty' ? 12 : 92, resets_at: RESETS.codexFive }, { window: 'weekly', used_percent: 38, resets_at: RESETS.codexWeekly }], said_at: iso(9 * 60_000), ...counts('codex') };
+	// Antigravity reads both of its sets each time: its own models, and the outside ones, here untouched.
+	const agy = [
+		{ agent: 'agy', provider: 'claude_gpt', windows: [{ window: 'five_hour', used_percent: 0 }, { window: 'weekly', used_percent: 0 }], said_at, held: 0, waiting: 0 },
+		{ agent: 'agy', provider: 'gemini', windows: [{ window: 'weekly', used_percent: scene === 'near' ? 94 : 58, resets_at: RESETS.agyWeekly }, { window: 'five_hour', used_percent: 7, resets_at: RESETS.agyFive }], said_at, held: 0, waiting: 0 }
+	];
 	if (scene === 'paying') {
-		return [{ agent: 'claude', windows: [{ window: 'five_hour', used_percent: 104, resets_at: FIVE.resets_at }, weekly], extra: true, said_at, held: 0, waiting: 0 }, codex];
+		return [...agy, { agent: 'claude', windows: [{ window: 'five_hour', used_percent: 104, resets_at: FIVE.resets_at }, weekly, quill], extra: true, said_at, held: 0, waiting: 0 }, codex];
 	}
 	if (scene === 'near' || scene === 'plenty') {
-		return [{ agent: 'claude', windows: [{ window: 'five_hour', used_percent: scene === 'near' ? 86 : 22, resets_at: FIVE.resets_at }, weekly], said_at, held: 0, waiting: 0 }, codex];
+		return [...agy, { agent: 'claude', windows: [{ window: 'five_hour', used_percent: scene === 'near' ? 86 : 22, resets_at: FIVE.resets_at }, weekly, quill], said_at, held: 0, waiting: 0 }, codex];
 	}
 	return [
-		{ agent: 'claude', windows: [{ window: 'five_hour', used_percent: 100, resets_at: FIVE.resets_at }, weekly], limit: FIVE, said_at, ...counts('claude') },
+		...agy,
+		{ agent: 'claude', windows: [{ window: 'five_hour', used_percent: 100, resets_at: FIVE.resets_at }, weekly, quill], limit: FIVE, said_at, ...counts('claude') },
 		// `alone`: no other agent can take a thread, so a card keeps only its menu.
 		scene === 'alone' ? { ...codex, limit: { agent: 'codex', window: 'five_hour', resets_at: RESETS.codexFive } } : codex,
-		{ agent: 'opencode', provider: 'anthropic', windows: [], limit: { agent: 'opencode', window: 'other' }, said_at: iso(20 * 60_000), ...counts('opencode') },
-		{ agent: 'pi', provider: 'openrouter', windows: [], limit: { agent: 'pi', window: 'credits' }, said_at: iso(20 * 60_000), ...counts('pi') }
+		...refused('opencode'),
+		...refused('pi')
 	];
 }
 
@@ -472,11 +488,57 @@ const machine = () => ({
 	pending_approvals: 0,
 	active_threads: [...threads.values()].filter((t) => t.status === 'working').length
 });
+// Model lists the size and shape of real ones (15 to about 420 a tab, effort
+// variants, several providers): a one-model list hid a picker that ran off the
+// screen. Every name is invented.
+const EFFORTS = ['low', 'medium', 'high', 'max'];
+const withEffort = (m, section = 'main') => ({ ...m, section, effort_levels: EFFORTS, default_effort: 'high', supports_images: true });
+const CLAUDE_MODELS = [
+	...[['claude-opus-5', 'Opus 5'], ['claude-opus-4-9', 'Opus 4.9'], ['claude-quill-5', 'Quill 5'], ['claude-sonnet-5', 'Sonnet 5'], ['claude-sonnet-4-5', 'Sonnet 4.5'], ['claude-haiku-5', 'Haiku 5']].map(([id, label]) => withEffort({ id, label, provider: 'anthropic' })),
+	...[['claude-quill-4-9', 'Quill 4.9'], ['claude-haiku-4-5', 'Haiku 4.5'], ['claude-sonnet-4-4', 'Sonnet 4.4'], ['claude-opus-4-8', 'Opus 4.8'], ['claude-quill-4-8', 'Quill 4.8'], ['claude-opus-4-7', 'Opus 4.7'], ['claude-opus-4-6', 'Opus 4.6'], ['claude-opus-4-5', 'Opus 4.5']].map(([id, label]) => withEffort({ id, label, provider: 'anthropic' }, 'overflow')),
+	withEffort({ id: 'claude-sonnet-4-3', label: 'Sonnet 4.3', provider: 'anthropic' }, 'deprecated')
+];
+const CODEX_MODELS = ['gpt-5', 'gpt-5-vega', 'gpt-4.9-tera', 'gpt-4.9-vega', 'gpt-4.8-lyra', 'gpt-4.8-vega', 'gpt-4.8-mini', 'gpt-4.7-vega', 'gpt-4.7-tera', 'gpt-4.7-mini', 'gpt-4.6'].map((id) => ({
+	id,
+	label: id.replace('gpt', 'GPT').replace(/-([a-z])/g, (_, c) => `-${c.toUpperCase()}`),
+	provider: 'openai',
+	section: 'main',
+	effort_levels: ['low', 'medium', 'high'],
+	default_effort: 'medium',
+	supports_images: true
+}));
+// Antigravity lists an id per effort, and counts its own models apart from the outside ones.
+const tiers = (base, label, provider, levels) => levels.map((l) => ({ id: `${base}-${l}`, label: `${label} (${l === 'xhigh' ? 'XHigh' : l[0].toUpperCase() + l.slice(1)})`, provider, section: 'main' }));
+const AGY_MODELS = [
+	{ id: 'gemini-pro-conductor-onyx', label: 'Conductor (Onyx)', provider: 'google', section: 'main' },
+	{ id: 'gemini-pro-conductor', label: 'Conductor (Slate)', provider: 'google', section: 'main' },
+	...tiers('gemini-4-onyx', 'Gemini Onyx', 'google', ['high', 'xhigh', 'medium', 'low']),
+	...tiers('gemini-4-slate', 'Gemini Slate', 'google', ['medium', 'high', 'low']),
+	...tiers('gemini-flint', 'Gemini Flint', 'google', ['high', 'xhigh', 'medium', 'low']),
+	...tiers('gemini-4-chalk', 'Gemini Chalk', 'google', ['high', 'xhigh', 'medium', 'low']),
+	...tiers('claude-opus-4-9', 'Claude Opus 4.9', 'anthropic', ['low', 'medium', 'high']),
+	...tiers('claude-sonnet-4-5', 'Claude Sonnet 4.5', 'anthropic', ['low', 'medium', 'high'])
+];
+// opencode and pi name a model "provider/model", hundreds of them through a router.
+const MAKERS = ['~anthropic', 'aurora', 'basalt', 'cinder', 'deepfield', 'ember', 'fathom', 'glacier', 'harbor', 'ion', 'juniper', 'kestrel', 'lumen', 'meridian', 'nimbus', 'orchid', 'pinecone', 'quartz'];
+const SIZES = ['nano', 'mini', 'flash', 'base', 'pro', 'max', 'coder', 'vision', 'instruct', 'reasoner', 'preview-04-2026', 'thinking-preview'];
+const routed = (n) => Array.from({ length: n }, (_, i) => `${MAKERS[i % MAKERS.length]}/${MAKERS[i % MAKERS.length].replace('~', '')}-${1 + (Math.floor(i / MAKERS.length) % 4)}-${SIZES[Math.floor(i / MAKERS.length) % SIZES.length]}${i >= MAKERS.length * SIZES.length ? ':free' : ''}`);
+const provided = (provider, names) => names.map((name) => ({ id: `${provider}/${name}`, label: name, provider }));
+const OPENCODE_MODELS = [
+	...provided('deepfield', ['deepfield-flash', 'deepfield-v4-pro']),
+	...provided('anthropic', ['claude-sonnet-4-5', 'claude-opus-5', 'claude-opus-5-20261101-extended-thinking-preview']),
+	...provided('google', Array.from({ length: 20 }, (_, i) => `gemini-${3 + (i % 2)}-${SIZES[i % SIZES.length]}${i >= SIZES.length ? '-exp' : ''}`)),
+	...provided('openai', Array.from({ length: 22 }, (_, i) => `gpt-4.${9 - (i % 4)}-${SIZES[i % SIZES.length]}${i >= SIZES.length ? '-latest' : ''}`)),
+	...provided('opencode', ['auto', 'big-pickle', 'small-pickle', 'grok-free', 'nova-free', 'tide', 'tide-mini', 'kelp', 'kelp-coder', 'reef']),
+	...provided('openrouter', routed(352))
+];
+const PI_MODELS = [...provided('deepfield', ['deepfield-flash', 'deepfield-v4-pro']), ...provided('openrouter', ['pi-default', ...routed(420)])];
 const AGENTS = [
-	{ kind: 'claude', label: 'Claude', installed: true, default_model: 'claude-opus-5', models: [{ id: 'claude-opus-5', label: 'Opus 5' }, { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5' }] },
-	{ kind: 'codex', label: 'Codex', installed: true, default_model: 'gpt-5', models: [{ id: 'gpt-5', label: 'GPT-5' }] },
-	{ kind: 'pi', label: 'Pi', installed: true, default_model: 'pi-default', models: [{ id: 'pi-default', label: 'Pi' }] },
-	{ kind: 'opencode', label: 'opencode', installed: true, default_model: 'anthropic/claude-sonnet-4-5', models: [{ id: 'anthropic/claude-sonnet-4-5', label: 'Sonnet 4.5' }] }
+	{ kind: 'claude', label: 'Claude Code', installed: true, default_model: 'claude-opus-5', models: CLAUDE_MODELS },
+	{ kind: 'codex', label: 'Codex', installed: true, default_model: 'gpt-5', models: CODEX_MODELS },
+	{ kind: 'agy', label: 'Antigravity', installed: true, default_model: 'gemini-4-onyx-high', models: AGY_MODELS },
+	{ kind: 'opencode', label: 'opencode', installed: true, default_model: 'deepfield/deepfield-flash', models: OPENCODE_MODELS },
+	{ kind: 'pi', label: 'pi', installed: true, default_model: 'deepfield/deepfield-flash', models: PI_MODELS }
 ];
 
 http

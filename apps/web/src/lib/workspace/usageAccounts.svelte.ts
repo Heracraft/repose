@@ -2,7 +2,7 @@
 // (docs/interfaces/workspace-usage-limits.md, "Accounts"). One list per
 // machine, fed by GET usage and the `usage.updated` event, so every thread,
 // the new-thread composer and the picker say the same thing.
-import { SvelteMap } from 'svelte/reactivity';
+import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import * as api from './api';
 import type { AccountUsage, WorkspaceEvent } from './types';
 
@@ -24,7 +24,7 @@ const NONE: AccountUsage[] = [];
 class UsageAccountsState {
 	#machines = new SvelteMap<string, MachineUsage>();
 	#inflight = new Map<string, Promise<void>>();
-	#refreshing = new Set<string>();
+	#refreshing = new SvelteSet<string>();
 	/** When each machine's last `usage.updated` arrived: an answer asked for before it is older. */
 	#eventAt = new Map<string, number>();
 	/** The machine's clock minus this browser's, from the `now` the daemon sends. */
@@ -96,11 +96,12 @@ class UsageAccountsState {
 	 * Asks the agents that can say (it sends no prompt and costs no usage).
 	 * Call it when the person opens the place that shows usage.
 	 */
-	async refresh(machine: string | undefined): Promise<void> {
+	async refresh(machine: string | undefined, opts?: { pressed?: boolean }): Promise<void> {
 		if (!machine || this.#refreshing.has(machine)) return;
 		const known = this.#machines.get(machine);
 		if (known && !known.supported) return;
-		if (known && Date.now() - known.refreshedAt < REFRESH_EVERY_MS) return this.load(machine);
+		// Opening the picker asks at most once a minute; a press asks now, and the daemon keeps its own floor.
+		if (!opts?.pressed && known && Date.now() - known.refreshedAt < REFRESH_EVERY_MS) return this.load(machine);
 		this.#refreshing.add(machine);
 		const askedAt = Date.now();
 		try {
@@ -112,6 +113,11 @@ class UsageAccountsState {
 		} finally {
 			this.#refreshing.delete(machine);
 		}
+	}
+
+	/** True while the agents of a machine are being asked. */
+	reading(machine: string | undefined): boolean {
+		return Boolean(machine && this.#refreshing.has(machine));
 	}
 
 	/** The `usage.updated` event carries the whole list. */

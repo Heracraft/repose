@@ -155,6 +155,7 @@ type ThreadRunner struct {
 	usageLogins             int        // logins so far: a read from before one says nothing
 	readClaude              func(ctx context.Context, homeDir string) (accountReport, bool)
 	readCodex               func(ctx context.Context) (accountReport, bool)
+	readAgy                 func(ctx context.Context, homeDir string) map[string]accountReport
 	limitTold               map[string]time.Time // account and window -> when the person was last told
 	onTurnDone              func(machine, threadID, title string, dur time.Duration)
 	onApprovalNeeded        func(machine, threadID, kind, target string)
@@ -236,7 +237,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 	r.opencodeACP = newAgentACPManager(r, AgentOpenCode, homeDir)
 	r.codexApp = newCodexAppServerManager(r, homeDir)
 	r.piRPC = newPiRPCManager(r, homeDir)
-	r.readClaude, r.readCodex = readClaudeUsage, r.codexApp.readUsage
+	r.readClaude, r.readCodex, r.readAgy = readClaudeUsage, r.codexApp.readUsage, readAgyUsage
 	go r.persistLoop()
 	if demo {
 		r.seedDemoThreads()
@@ -5966,7 +5967,9 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 				found := false
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == step.ID {
-						if isPriorOwnedTurn && td.Turns[i].Steps[j].Kind != "subagent" && step.Kind != "subagent" {
+						// A steer moves the run to a new turn while a command of the
+						// turn before still runs. Its result belongs to that turn.
+						if isPriorOwnedTurn && td.Turns[i].Steps[j].Kind != "subagent" && step.Kind != "subagent" && td.Turns[i].Steps[j].Status != "running" {
 							r.mu.Unlock()
 							return
 						}

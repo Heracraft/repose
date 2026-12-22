@@ -172,11 +172,41 @@ function when(resetsAt: string | undefined, nowMs: number, opts: ClockOpts = {})
 	return Math.abs(days) === 1 || (days > 1 && days < 7) ? text : `on ${text}`;
 }
 
+/** agy counts its model families apart, as its own /usage does. */
+function agyFamily(model: string): string {
+	const low = model.toLowerCase();
+	return low.includes('claude') || low.includes('gpt') ? 'claude_gpt' : 'gemini';
+}
+
+/**
+ * The account a model draws on, as the daemon's `limitAccount`: agy's model
+ * family, the provider in an opencode or pi model's name, '' for an agent
+ * with one account. Undefined when the model is not known.
+ */
+export function accountScope(agent: AgentKind | undefined, model: string | undefined): string | undefined {
+	if (agent !== 'agy' && agent !== 'opencode' && agent !== 'pi') return '';
+	if (!model) return undefined;
+	return agent === 'agy' ? agyFamily(model) : model.split('/')[0];
+}
+
+/** A scope in words its users know: agy's own names for its families, a provider's as it is spelled. */
+function scopeName(agent: AgentKind | undefined, scope: string | undefined): string {
+	if (!scope) return '';
+	if (agent === 'agy') return scope === 'claude_gpt' ? 'Claude and GPT' : scope === 'gemini' ? 'Gemini' : scope;
+	return scope;
+}
+
+/** True when a model's own window counts for this model. One that names no model is taken to. */
+function modelWindowCovers(named: string | undefined, model: string | undefined): boolean {
+	return !named || !model || model.toLowerCase().includes(named.toLowerCase());
+}
+
 /**
  * Whether a limit refuses this agent and model, as the daemon decides it
- * (`covers` in usage_holds.go): the same agent; for opencode and pi the same
- * provider, the first part of the model's name; for one model's limit, that
- * model. A model limit that names no model is taken to cover.
+ * (`covers` in usage_holds.go): the same agent; for one model's limit, that
+ * model; for the rest the same account, which for agy is the model's family
+ * and for opencode and pi its provider. A Gemini limit in Antigravity does
+ * not stop its Claude models.
  */
 export function limitCovers(
 	limit: Pick<UsageHold, 'agent' | 'window' | 'model' | 'on_model'> & { provider?: string },
@@ -186,12 +216,13 @@ export function limitCovers(
 	if (limit.agent !== agent) return false;
 	const on = limit.on_model;
 	if (limit.window === 'model') {
-		if (limit.model && model) return model.toLowerCase().includes(limit.model.toLowerCase());
-		return on && model ? on === model : true;
+		if (limit.model && model && modelWindowCovers(limit.model, model)) return true;
+		if (on && model) return on === model;
+		if (limit.model && model) return false;
 	}
-	if (agent !== 'opencode' && agent !== 'pi') return true;
-	const provider = limit.provider ?? (on ? on.split('/')[0] : undefined);
-	return !provider || !model || provider === model.split('/')[0];
+	const scope = limit.provider ?? accountScope(agent, on);
+	const mine = accountScope(agent, model);
+	return !scope || mine === undefined || scope === mine;
 }
 
 /** The limit that refuses this agent and model now, from what the accounts last said. */
@@ -294,9 +325,20 @@ export interface HoldViewInput {
 	clock?: ClockOpts;
 }
 
-function limitSentence(limit: UsageLimit, agentLabel: string): string {
-	if (limit.window === 'credits') return `You spent your ${agentLabel} credits.`;
-	return `You reached ${agentLabel}'s ${limitWindowLabel(limit.window, limit.model)}.`;
+/** "Gemini weekly limit": the family or provider a limit belongs to goes before its name. A model's limit names the model. */
+function scopedLimitLabel(limit: Pick<UsageLimit, 'agent' | 'window' | 'model'>, scope: string | undefined): string {
+	const name = limitWindowLabel(limit.window, limit.model);
+	const who = limit.window === 'model' ? '' : scopeName(limit.agent, scope);
+	return who ? `${who} ${name}` : name;
+}
+
+function limitSentence(limit: UsageLimit & { on_model?: string }, agentLabel: string): string {
+	const scope = accountScope(limit.agent, limit.on_model);
+	if (limit.window === 'credits') {
+		const who = scopeName(limit.agent, scope);
+		return `You spent your ${who ? `${agentLabel} ${who}` : agentLabel} credits.`;
+	}
+	return `You reached ${agentLabel}'s ${scopedLimitLabel(limit, scope)}.`;
 }
 
 /** What the card on a turn that a limit ended says and offers. */
@@ -543,28 +585,35 @@ export function accountNote(
 	clock?: ClockOpts
 ): AccountNote | undefined {
 	const agentLabel = agentName(agent);
-	const refused = limitFor(accounts, agent, model, nowMs);
-	if (refused) {
+	const mine = accountScope(agent, model);
+	// Only the account this model draws on: another family's or provider's says nothing about it.
+	const own = accountsOf(accounts, agent).filter((acc) => !acc.provider || mine === undefined || acc.provider === mine);
+	for (const acc of own) {
+		const refused = acc.limit;
+		if (!refused || limitIsOver(refused.resets_at, nowMs)) continue;
+		if (!limitCovers({ ...refused, agent: acc.agent, provider: acc.provider }, acc.agent, model)) continue;
+		const who = scopeName(acc.agent, acc.provider);
 		if (refused.window === 'credits') {
-			return { kind: 'limit', text: `${agentLabel} credits spent`, short: 'No credits', key: `${agent}:credits` };
+			return {
+				kind: 'limit',
+				text: `${who ? `${agentLabel} ${who}` : agentLabel} credits spent`,
+				short: 'No credits',
+				key: `${agent}:${acc.provider ?? ''}:credits`
+			};
 		}
 		const reset = formatLimitReset(refused.resets_at, nowMs, clock);
-		const name = limitWindowLabel(refused.window, refused.model);
+		const name = scopedLimitLabel({ ...refused, agent: acc.agent }, acc.provider);
 		return {
 			kind: 'limit',
 			text: reset ? `${agentLabel}'s ${name} lasts until ${reset}` : `${agentLabel} is at its ${name}`,
 			short: reset ? `Limit until ${formatLimitResetShort(refused.resets_at, nowMs, clock)}` : 'At limit',
-			key: `${agent}:limit:${refused.window}:${refused.resets_at ?? ''}`
+			key: `${agent}:${acc.provider ?? ''}:limit:${refused.window}:${refused.resets_at ?? ''}`
 		};
 	}
-	// Only the account this model draws on: another provider's window says nothing about it.
-	const own = accountsOf(accounts, agent).filter(
-		(acc) => !acc.provider || !model || acc.provider === model.split('/')[0]
-	);
 	for (const acc of own) {
 		// Another model's window is not this model's.
 		const fullest = liveWindows(acc.windows, nowMs)
-			.filter((w) => w.window !== 'model' || !w.model || !model || model.toLowerCase().includes(w.model.toLowerCase()))
+			.filter((w) => w.window !== 'model' || modelWindowCovers(w.model, model))
 			.sort((a, b) => b.used_percent - a.used_percent)[0];
 		if (!fullest) continue;
 		if (acc.extra && fullest.used_percent >= 100) {
@@ -574,8 +623,9 @@ export function accountNote(
 			const pct = `${Math.round(fullest.used_percent)}%`;
 			return {
 				kind: 'near',
-				text: `${pct} of the ${limitWindowLabel(fullest.window, fullest.model)} used`,
-				short: pct,
+				text: `${pct} of the ${scopedLimitLabel({ ...fullest, agent: acc.agent }, acc.provider)} used`,
+				// A bare figure reads as used or as left: the word settles it.
+				short: `${pct} used`,
 				key: `${agent}:${acc.provider ?? ''}:${fullest.window}:${fullest.model ?? ''}:${fullest.resets_at ?? ''}`
 			};
 		}
@@ -583,83 +633,220 @@ export function accountNote(
 	return undefined;
 }
 
-export interface UsageRow {
+export type UsageMeterState =
+	/** Room left: said quietly. */
+	| 'plenty'
+	/** Nearly used. */
+	| 'near'
+	/** The plan is used and paid usage carries on. */
+	| 'paying'
+	/** The account refuses work on this window. */
+	| 'stopped';
+
+/** One window of an account, always as how much of it is used. */
+export interface UsageMeter {
 	key: string;
-	agent: AgentKind;
-	/** "Claude", or "opencode, anthropic" for a provider's account. */
+	/** "Weekly", "5-hour", "Fable"; '' for a limit the agent did not name. */
 	name: string;
-	lines: UsageRowLine[];
+	/** Whole percent used; undefined when the agent gave no figure. */
+	percent: number | undefined;
+	state: UsageMeterState;
+	/** One model's own window (Claude's Fable limit), counted apart from the plan's. */
+	own: boolean;
+	/** No clock lifts it. */
+	credits: boolean;
+	/** "4h", "20m", "Sun", "Dec 31": '' when the agent gave no time. */
+	resetShort: string;
+	/** The exact time in little room: "4:00 AM" today, "Sun 2:00 AM" after. */
+	resetExact: string;
+	/** "at 4:00 AM", "Sunday at 2:00 AM", as inside a sentence. */
+	resetFull: string;
+	/** All of it in one sentence, for hover and the accessible name. */
+	full: string;
 }
 
-export interface UsageRowLine {
-	/** "5-hour limit" */
-	label: string;
-	/** "86%", or '' when the agent gave no figure. */
-	used: string;
-	/** "resets 4:00 AM", "you pay for usage past it", or a limit with no time. */
-	note: string;
-	/** The account refuses work on this line. */
-	stopped: boolean;
+/**
+ * The windows that count together: an agent's one account, one of
+ * Antigravity's two sets of models, or one provider of opencode or pi.
+ */
+export interface UsageSet {
+	key: string;
+	/** "Gemini models", "Claude and GPT models", a provider's name; '' for an agent with one account. */
+	name: string;
+	/** The model in play draws on this set. */
+	inPlay: boolean;
+	/** Fullest first, the window that refuses work before all. Never empty. */
+	meters: UsageMeter[];
 }
 
-/** How much each agent's account has left, as the agents last said. */
-const WINDOW_ORDER: Record<string, number> = { five_hour: 0, weekly: 1, model: 2, other: 3, credits: 4 };
+const WINDOW_SHORT: Record<string, string> = { five_hour: '5-hour', weekly: 'Weekly', other: '', credits: 'Credits' };
 
-export function usageRows(accounts: readonly AccountUsage[], nowMs: number, clock?: ClockOpts): UsageRow[] {
-	const agentLabel = agentName;
-	const rows: UsageRow[] = [];
-	for (const acc of accounts) {
+/** The time left as few letters: minutes and hours today, the day this week, a date after. */
+export function formatResetBrief(resetsAt: string | undefined, nowMs: number, opts: ClockOpts = {}): string {
+	const ms = parseMs(resetsAt);
+	if (ms === undefined) return '';
+	const mins = Math.ceil((ms - nowMs) / 60_000);
+	if (mins <= 0) return '';
+	if (mins < 60) return `${mins}m`;
+	if (mins < 24 * 60) return `${Math.round(mins / 60)}h`;
+	return formatLimitResetShort(resetsAt, nowMs, opts);
+}
+
+function formatResetExact(resetsAt: string | undefined, nowMs: number, opts: ClockOpts = {}): string {
+	const ms = parseMs(resetsAt);
+	if (ms === undefined) return '';
+	const at = clockTime(ms, opts);
+	return daysUntil(resetsAt, nowMs, opts.timeZone) === 0 ? at : `${formatLimitResetShort(resetsAt, nowMs, opts)} ${at}`;
+}
+
+/** What a meter says in a model's row: the figure, always as used, and a reset only as long as it has to be. */
+export function meterWords(m: UsageMeter): string {
+	if (m.state === 'stopped') {
+		if (m.credits) return 'Credits spent';
+		return `Limit reached${m.resetExact ? `, resets ${m.resetExact}` : ''}`;
+	}
+	const used = `${m.percent}% used`;
+	if (m.state === 'paying') return `${used}, you pay for extra`;
+	// The exact time in the open only when it matters.
+	if (m.state === 'near') return m.resetExact ? `${used}, resets ${m.resetExact}` : used;
+	if (!m.resetShort) return used;
+	return `${used}, resets ${/^\d/.test(m.resetShort) ? 'in ' : ''}${m.resetShort}`;
+}
+
+/**
+ * What one agent's accounts say, a set per account, and nothing of any other
+ * agent. A model's own window (Claude's Fable limit) counts only while that
+ * model is in play. A window nothing was used of, with no reset, is left out;
+ * a set among several that is untouched says so in one meter, since "the
+ * other set is free" is what the person needs when one runs out.
+ */
+export function usageSets(
+	accounts: readonly AccountUsage[],
+	agent: AgentKind | undefined,
+	model: string | undefined,
+	nowMs: number,
+	clock?: ClockOpts
+): UsageSet[] {
+	const mine = accountScope(agent, model);
+	const sets: UsageSet[] = [];
+	for (const acc of accountsOf(accounts, agent)) {
+		const who = scopeName(acc.agent, acc.provider);
+		const setName = who && acc.agent === 'agy' ? `${who} models` : who;
 		const limit = acc.limit && !limitIsOver(acc.limit.resets_at, nowMs) ? acc.limit : undefined;
-		// The daemon sends the fullest first; a list read often keeps one order.
-		const ordered = liveWindows(acc.windows, nowMs).sort(
-			(a, b) => (WINDOW_ORDER[a.window] ?? 3) - (WINDOW_ORDER[b.window] ?? 3) || (a.model ?? '').localeCompare(b.model ?? '')
-		);
-		const lines: UsageRowLine[] = ordered.map((w) => {
-			const stopped = Boolean(limit && limit.window === w.window && (limit.model ?? '') === (w.model ?? ''));
-			const reset = when(w.resets_at, nowMs, clock);
-			const full = w.used_percent >= 100;
+		const meter = (
+			w: { window: string; model?: string; resets_at?: string },
+			percent: number | undefined,
+			state: UsageMeterState
+		): UsageMeter => {
+			const name = w.window === 'model' ? w.model || 'Model' : (WINDOW_SHORT[w.window] ?? '');
+			const credits = w.window === 'credits';
+			const resetFull = when(w.resets_at, nowMs, clock);
+			const used = `${percent}% used${state === 'paying' ? ', you pay for usage past it' : ''}`;
+			// "Weekly limit: 31% used", "Gemini models, weekly limit: 46% used", "anthropic: limit reached".
+			const what = credits ? 'credits' : name ? `${name} limit` : 'limit';
+			const said = state !== 'stopped' ? used : `${what} ${credits ? 'spent' : 'reached'}`;
+			const lower = (t: string) => t.charAt(0).toLowerCase() + t.slice(1);
+			const sentence =
+				state === 'stopped' || !name
+					? setName
+						? `${setName}: ${lower(said)}`
+						: capital(state === 'stopped' ? said : `Usage: ${said}`)
+					: setName
+						? `${setName}, ${lower(what)}: ${said}`
+						: `${capital(what)}: ${said}`;
 			return {
-				label: capital(limitWindowLabel(w.window, w.model)),
-				used: `${Math.round(w.used_percent)}%`,
-				note:
-					full && acc.extra && !stopped
-						? 'you pay for usage past it'
-						: reset
-							? `resets ${reset}`
-							: '',
-				stopped
+				key: `${w.window}:${w.model ?? ''}`,
+				name,
+				percent,
+				state,
+				own: w.window === 'model',
+				credits,
+				resetShort: formatResetBrief(w.resets_at, nowMs, clock),
+				resetExact: formatResetExact(w.resets_at, nowMs, clock),
+				resetFull,
+				full: `${sentence}${resetFull && !credits ? `, resets ${resetFull}` : ''}`
 			};
-		});
-		if (limit && !lines.some((l) => l.stopped)) {
-			const reset = when(limit.resets_at, nowMs, clock);
-			lines.unshift({
-				label: limit.window === 'credits' ? 'Credits' : capital(limitWindowLabel(limit.window, limit.model)),
-				used: '',
-				note: limit.window === 'credits' ? 'spent' : reset ? `reached, resets ${reset}` : 'reached',
-				stopped: true
-			});
+		};
+		const meters: UsageMeter[] = [];
+		const live = liveWindows(acc.windows, nowMs);
+		let named = false;
+		for (const w of live) {
+			if (w.window === 'model' && !modelWindowCovers(w.model, model)) continue;
+			const stopped = Boolean(limit && limit.window === w.window && (limit.model ?? '') === (w.model ?? ''));
+			named ||= stopped;
+			const percent = Math.round(w.used_percent);
+			if (!stopped && percent <= 0 && !w.resets_at) continue;
+			meters.push(
+				meter(w, percent, stopped ? 'stopped' : percent >= 100 ? (acc.extra ? 'paying' : 'near') : percent >= USAGE_NEAR_PERCENT ? 'near' : 'plenty')
+			);
 		}
-		if (lines.length === 0) continue;
-		const name = agentLabel(acc.agent);
-		rows.push({
-			key: `${acc.agent}:${acc.provider ?? ''}`,
-			agent: acc.agent,
-			name: acc.provider ? `${name}, ${acc.provider}` : name,
-			lines
+		if (limit && !named) meters.push(meter(limit, undefined, 'stopped'));
+		if (meters.length === 0 && acc.provider && live.length > 0) meters.push(meter({ window: 'other' }, 0, 'plenty'));
+		if (meters.length === 0) continue;
+		const rank = (m: UsageMeter) => (m.state === 'stopped' ? 1000 : 0) + (m.percent ?? 0);
+		sets.push({
+			key: acc.provider ?? '',
+			name: setName,
+			inPlay: !acc.provider || mine === undefined || acc.provider === mine,
+			meters: meters.sort((a, b) => rank(b) - rank(a))
 		});
 	}
-	return rows;
+	return sets;
 }
 
-/** "just now", "3 min ago", "2 h ago": when an agent last said something. */
-export function usageAge(accounts: readonly AccountUsage[], nowMs: number): string {
-	const said = accounts.map((a) => parseMs(a.said_at)).filter((ms): ms is number => ms !== undefined);
-	if (said.length === 0) return '';
-	const mins = Math.max(0, Math.floor((nowMs - Math.max(...said)) / 60_000));
-	if (mins < 1) return 'just now';
-	if (mins < 60) return `${mins} min ago`;
-	const hours = Math.floor(mins / 60);
-	return hours < 24 ? `${hours} h ago` : `${Math.floor(hours / 24)} d ago`;
+/** The figure one model row carries. */
+export interface RowFigure {
+	meter: UsageMeter;
+	/** Every window the row's model draws on, each a sentence, for the tooltip and the accessible name. */
+	full: string;
+}
+
+/**
+ * Which rows of a tab's model list say a figure. Each limit shows once: on
+ * the selected model when it draws on that limit, else on the first row that
+ * does. Antigravity's two sets are two limits, and so are Claude's plan and
+ * its Fable limit. Every other row says nothing.
+ */
+export function rowFigures(
+	accounts: readonly AccountUsage[],
+	agent: AgentKind | undefined,
+	rows: readonly { key: string; model: string; selected?: boolean }[],
+	nowMs: number,
+	clock?: ClockOpts
+): Record<string, RowFigure> {
+	const byLimit: Record<string, { row: string; selected: boolean; figure: RowFigure }> = {};
+	for (const row of rows) {
+		const set = usageSets(accounts, agent, row.model, nowMs, clock).find((x) => x.inPlay);
+		if (!set) continue;
+		const limit = [set.key, ...set.meters.filter((m) => m.own).map((m) => m.key)].join('|');
+		const held = byLimit[limit];
+		if (held && (held.selected || !row.selected)) continue;
+		byLimit[limit] = {
+			row: row.key,
+			selected: Boolean(row.selected),
+			figure: { meter: set.meters[0], full: set.meters.map((m) => m.full).join('. ') }
+		};
+	}
+	const out: Record<string, RowFigure> = {};
+	for (const pick of Object.values(byLimit)) out[pick.row] = pick.figure;
+	return out;
+}
+
+/** Minutes since one agent last said a figure; undefined when it has said none. */
+export function usageAgeMinutes(accounts: readonly AccountUsage[], agent: AgentKind | undefined, nowMs: number): number | undefined {
+	const said = accountsOf(accounts, agent)
+		.filter((a) => Array.isArray(a.windows) && a.windows.length > 0)
+		.map((a) => parseMs(a.said_at))
+		.filter((ms): ms is number => ms !== undefined);
+	if (said.length === 0) return undefined;
+	return Math.max(0, Math.floor((nowMs - Math.max(...said)) / 60_000));
+}
+
+/** "2m", "3h", "2d"; '' under a minute. */
+export function formatAgeBrief(mins: number | undefined): string {
+	if (!mins || mins < 1) return '';
+	if (mins < 60) return `${mins}m`;
+	return mins < 24 * 60 ? `${Math.floor(mins / 60)}h` : `${Math.floor(mins / (24 * 60))}d`;
 }
 
 /**

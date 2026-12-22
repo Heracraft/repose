@@ -13,14 +13,16 @@ import (
 	"time"
 )
 
-// Claude Code and codex can say how full the account is without a model call.
-// The daemon asks when a person looks (POST .../usage/refresh), and starts no
-// session for it. Neither answer costs usage. The other agents have no such
-// question.
+// Claude Code, codex and agy can say how full the account is without a model
+// call. The daemon asks when a person looks (POST .../usage/refresh), and
+// starts no session for it. No answer costs usage. The other agents have no
+// such question.
 
 const (
 	usageReadTimeout = 15 * time.Second
-	usageReadEvery   = time.Minute
+	// A person can press refresh, so a second read soon after the first is
+	// theirs to ask for. The floor stops a stuck button.
+	usageReadEvery = 10 * time.Second
 )
 
 // readClaudeUsage sends get_usage to a claude that gets no prompt. The CLI
@@ -156,8 +158,80 @@ func (m *codexAppServerManager) readUsage(ctx context.Context) (accountReport, b
 	return accountReport{windows: windows, extra: ans.Single.Credits != nil && ans.Single.Credits.HasCredits}, len(windows) > 0
 }
 
-// RefreshUsage asks each installed agent that can answer, at most once a
-// minute, and frees the threads whose limit lifted early.
+// readAgyUsage runs agy's own /usage command. It answers per model family, and
+// so does this, by account.
+func readAgyUsage(ctx context.Context, homeDir string) map[string]accountReport {
+	bin, err := exec.LookPath("agy")
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, usageReadTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-p", "/usage", "--output-format", "json")
+	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	env := withWorkspaceEnv(os.Environ())
+	if homeDir != "" {
+		env = replaceOrAppendEnv(env, "HOME", homeDir)
+	}
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	return parseAgyUsage(out)
+}
+
+func parseAgyUsage(raw []byte) map[string]accountReport {
+	var ans struct {
+		Command struct {
+			Name string `json:"name"`
+			Data struct {
+				Groups []struct {
+					Buckets []struct {
+						ID        string   `json:"id"`
+						Window    string   `json:"window"`
+						Remaining *float64 `json:"remaining_fraction"`
+						ResetTime string   `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if json.Unmarshal(raw, &ans) != nil || ans.Command.Name != "usage" {
+		return nil
+	}
+	windows := map[string]string{"5h": "five_hour", "weekly": "weekly"}
+	families := map[string]string{"gemini": agyFamilyGemini, "3p": agyFamilyOthers}
+	out := make(map[string]accountReport)
+	for _, g := range ans.Command.Data.Groups {
+		for _, b := range g.Buckets {
+			prefix, _, _ := strings.Cut(b.ID, "-")
+			window, family := windows[b.Window], families[prefix]
+			if window == "" || family == "" || b.Remaining == nil {
+				continue
+			}
+			w := UsageWindow{Window: window, UsedPercent: 100 * (1 - *b.Remaining)}
+			// An untouched window has no reset yet: agy sends the year 1970.
+			if at := parseRFC3339(b.ResetTime); at.Unix() > 0 {
+				w.ResetsAt = wallRFC3339(at)
+			}
+			account := string(AgentAgy) + "/" + family
+			rep := out[account]
+			rep.windows = append(rep.windows, w)
+			out[account] = rep
+		}
+	}
+	for _, rep := range out {
+		sortUsageWindows(rep.windows)
+	}
+	return out
+}
+
+// RefreshUsage asks each installed agent that can answer, at most once in
+// usageReadEvery, and frees the threads whose limit lifted early.
 func (r *ThreadRunner) RefreshUsage(ctx context.Context, machine string) {
 	if machine != r.fleet.LocalSlug() {
 		return
@@ -174,38 +248,45 @@ func (r *ThreadRunner) RefreshUsage(ctx context.Context, machine string) {
 	// A closed tab does not end the read: the next page wants the answer.
 	ctx = context.WithoutCancel(ctx)
 	asked := time.Now()
-	reads := make(chan struct{}, 2)
+	reads := make(chan struct{}, 3)
 	go func() {
 		defer func() { reads <- struct{}{} }()
 		if got, ok := r.readClaude(ctx, r.scanner.homeDir); ok {
-			r.keepRead(machine, AgentClaude, got, asked, logins)
+			r.keepRead(machine, string(AgentClaude), got, asked, logins)
 		}
 	}()
 	go func() {
 		defer func() { reads <- struct{}{} }()
 		if got, ok := r.readCodex(ctx); ok {
-			r.keepRead(machine, AgentCodex, got, asked, logins)
+			r.keepRead(machine, string(AgentCodex), got, asked, logins)
+		}
+	}()
+	go func() {
+		defer func() { reads <- struct{}{} }()
+		for account, got := range r.readAgy(ctx, r.scanner.homeDir) {
+			r.keepRead(machine, account, got, asked, logins)
 		}
 	}()
 	<-reads
 	<-reads
+	<-reads
 }
 
-func (r *ThreadRunner) keepRead(machine string, agent AgentKind, got accountReport, asked time.Time, logins int) {
+func (r *ThreadRunner) keepRead(machine, account string, got accountReport, asked time.Time, logins int) {
 	r.mu.Lock()
 	if r.usageLogins != logins {
 		r.mu.Unlock()
 		return // it can be the last account's
 	}
 	got.at = asked
-	r.accounts[string(agent)] = got
+	r.accounts[account] = got
 	r.markIndexDirtyLocked()
 	held := r.heldLocked(machine)
 	r.mu.Unlock()
 	for _, sum := range held {
 		h := sum.Hold
-		if h.Agent == agent && !h.Lifted && windowHasRoom(got.windows, h) {
-			r.liftHolds(machine, agent, &h.OnModel, asked)
+		if limitAccount(h.Agent, h.OnModel) == account && !h.Lifted && windowHasRoom(got.windows, h) {
+			r.liftHolds(machine, h.Agent, &h.OnModel, asked)
 		}
 	}
 	r.publishUsage(machine)
@@ -222,5 +303,6 @@ func windowHasRoom(windows []UsageWindow, h *UsageHold) bool {
 		}
 		found = found || mine
 	}
-	return found
+	// agy's refusal does not name its window, and its read names every one.
+	return found || (h.Agent == AgentAgy && h.Window == "other" && len(windows) > 0)
 }

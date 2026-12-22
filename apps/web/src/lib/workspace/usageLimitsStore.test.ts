@@ -237,6 +237,20 @@ describe('a held thread in the store', () => {
 		expect(calls.some((c) => c.url.includes('/turns/0/rerun'))).toBe(true);
 	});
 
+	it('asks the agents once a minute when the picker opens, and at once when the person presses', async () => {
+		usageAccounts.reset();
+		await usageAccounts.refresh('devbox');
+		calls = [];
+		await usageAccounts.refresh('devbox');
+		const asked = () => calls.filter((c) => JSON.stringify(c).includes('/usage/refresh')).length;
+		expect(asked()).toBe(0);
+		const read = usageAccounts.refresh('devbox', { pressed: true });
+		expect(usageAccounts.reading('devbox')).toBe(true);
+		await read;
+		expect(asked()).toBe(1);
+		expect(usageAccounts.reading('devbox')).toBe(false);
+	});
+
 	it('shows no accounts and asks for no read on a daemon without the route', async () => {
 		usageStatus = 404;
 		await usageAccounts.load('devbox', { force: true });

@@ -237,6 +237,21 @@ func acpErrorText(agent AgentKind, stderr string, err error) string {
 
 // ---------- agy ----------
 
+// The model families agy counts apart (its own /usage names them "Gemini
+// Models" and "Claude and GPT models").
+const (
+	agyFamilyGemini = "gemini"
+	agyFamilyOthers = "claude_gpt"
+)
+
+func agyFamily(model string) string {
+	low := strings.ToLower(model)
+	if strings.Contains(low, "claude") || strings.Contains(low, "gpt") {
+		return agyFamilyOthers
+	}
+	return agyFamilyGemini
+}
+
 var agyQuotaResetRe = regexp.MustCompile(`\bquotaResetTimeStamp:(\S+?)[\s\]]`)
 
 // agyErrorSentence cuts the provider's sentence out of agy's

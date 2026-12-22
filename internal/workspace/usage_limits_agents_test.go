@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -138,5 +139,37 @@ func TestResumedCodexExecDoesNotCountItsOutputAgain(t *testing.T) {
 		if got := rp.idle().OutputTokens; got != want {
 			t.Fatalf("after run %d output_tokens = %d, want %d", i+1, got, want)
 		}
+	}
+}
+
+// agy counts its model families apart, so a full Gemini window says nothing
+// about its Claude models.
+func TestAgyUsageIsPerModelFamily(t *testing.T) {
+	raw, err := os.ReadFile("testdata/compaction/agy-usage.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := parseAgyUsage(raw)
+	gemini, others := got["agy/gemini"].windows, got["agy/claude_gpt"].windows
+	if len(got) != 2 || len(gemini) != 2 || len(others) != 2 {
+		t.Fatalf("%+v", got)
+	}
+	if gemini[0].Window != "five_hour" || gemini[0].UsedPercent != 100 || gemini[0].ResetsAt == "" ||
+		gemini[1].Window != "weekly" || gemini[1].UsedPercent != 75 {
+		t.Fatalf("gemini %+v", gemini)
+	}
+	if others[0].UsedPercent != 0 || others[0].ResetsAt != "" {
+		t.Fatalf("others %+v", others)
+	}
+
+	hold := &UsageHold{UsageLimit: UsageLimit{Agent: AgentAgy, Window: "other"}, OnModel: "gemini-4-neon-high"}
+	if !hold.stops(AgentAgy, "gemini-4-carbon-low") || hold.stops(AgentAgy, "claude-opus-5-5-high") {
+		t.Fatal("a Gemini limit must hold agy's Gemini models and no others")
+	}
+	if windowHasRoom(gemini, hold) || !windowHasRoom(others, hold) {
+		t.Fatal("a read lifts the hold only when no window of the family is full")
+	}
+	if parseAgyUsage([]byte(`{"status":"ERROR"}`)) != nil {
+		t.Fatal("an answer it does not know counts as none")
 	}
 }

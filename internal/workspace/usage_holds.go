@@ -78,7 +78,12 @@ const holdSinceFormat = "2006-01-02T15:04:05.000000Z07:00"
 
 // limitAccount names the account a limit belongs to. opencode and pi hold one
 // per provider, and the provider is the first part of their model names.
+// agy's one login holds a limit per model family, so each family counts as an
+// account of its own.
 func limitAccount(agent AgentKind, model string) string {
+	if agent == AgentAgy {
+		return string(agent) + "/" + agyFamily(model)
+	}
 	if agent == AgentOpenCode || agent == AgentPi {
 		provider, _, _ := strings.Cut(model, "/")
 		return string(agent) + "/" + provider
