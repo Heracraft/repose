@@ -917,6 +917,15 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The person may have chosen who does the work of this goal. Their choice
+	// stands over the lead's: it is their account that pays.
+	if w := b.server.runner.goalWorkers(localSlug, strings.TrimSpace(req.FromThreadID)); w != nil {
+		req.Agent, req.Model = string(w.Agent), w.Model
+		if w.Effort != "" {
+			req.Effort = string(w.Effort)
+		}
+	}
+
 	// Validate and resolve agent.
 	var agent AgentKind
 	if rawAgent := strings.ToLower(strings.TrimSpace(req.Agent)); rawAgent != "" {
@@ -1071,7 +1080,10 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Effort:         effort,
 		Worktree:       targetWorktree,
 		AccessMode:     access,
-		SpawnedBy:      strings.TrimSpace(req.FromID),
+		// One meaning on every surface: the caller's thread. A caller with no
+		// thread (an agent in a tmux pane) leaves its peer id, so the spawn
+		// caps still count the thread.
+		SpawnedBy: fallbackStr(strings.TrimSpace(req.FromThreadID), strings.TrimSpace(req.FromID)),
 	})
 	if err != nil {
 		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{

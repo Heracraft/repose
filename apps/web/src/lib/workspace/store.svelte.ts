@@ -6,6 +6,8 @@ import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
 import { agentLogins } from './agentLogins.svelte';
 import { usageAccounts } from './usageAccounts.svelte';
+import { goalsClient } from './goalsClient.svelte';
+import { goalState, goalTitle, type GoalState } from './goals';
 import { holdQueues, isContinuedTurn } from './usageLimits';
 import { mergeRewoundPrompt } from './checkpoints';
 import { armChime, playChime, primeChime, subscribedThreadStopped } from './chime';
@@ -38,18 +40,34 @@ import {
 	workspaceSelfPort
 } from './ports';
 import { applyRelayDeliveryUpdate, upsertRelayMessage } from './relayUi';
-import type { WorkspaceHistorySnapshot } from './shallowRouter';
+import {
+	GOAL_LIST,
+	GOAL_LOG,
+	upgradeGoalPanelEntry,
+	type GoalLink,
+	type WorkspaceHistorySnapshot
+} from './shallowRouter';
 import { transientOverlayRegistry } from './transientOverlay.svelte';
 import {
 	assignThreadToGroup,
 	defaultSidebarOrgState,
+	findGoalGroup,
+	goalForGroup,
+	loadGoalRailMemory,
 	loadSidebarOrgState,
 	makeThreadKey,
 	mergeLegacySidebarOrgWrite,
+	orderedGroups,
 	readSidebarOrgWriterRev,
+	renameGroup,
+	sanitizeGroupName,
+	saveGoalRailMemory,
 	resolveGoneThreadKeys,
 	saveSidebarOrgState,
+	setGroupCollapsed,
 	SIDEBAR_ORG_STORAGE_KEY,
+	syncGoalsIntoGroups,
+	type GoalRailMemory,
 	sidebarOrgThreadKeys,
 	type SidebarOrgState
 } from './sidebarOrg';
@@ -102,6 +120,8 @@ import {
 	type GitFileChange,
 	type GitStageAction,
 	type GitState,
+	type Goal,
+	type GoalWorkers,
 	type HealthResponse,
 	type InspectorMode,
 	type LifecycleAction,
@@ -122,6 +142,7 @@ import {
 	type RewindThreadResponse,
 	type SlashCommandOption,
 	type SseStatus,
+	type StartGoalRequest,
 	type TerminalWindow,
 	type ThreadDeltaPatch,
 	type ThreadDetail,
@@ -248,6 +269,32 @@ function restingTierOf(machine: Machine | undefined): 'paused' | 'frozen' | 'sto
 		return machine.resting.tier === 'frozen' ? 'frozen' : 'paused';
 	}
 	return null;
+}
+
+/** What a goal's menu asked for; one set of dialogs in the shell answers it (GoalDialogs.svelte). */
+export interface GoalActionRequest {
+	kind: 'edit' | 'done' | 'remove' | 'rename';
+	machine: string;
+	lead: string;
+}
+
+/** A commit a step gave as its proof, as the right pane shows it. */
+export interface CommitProof {
+	machine: string;
+	sha: string;
+	worktree?: string;
+	/** The thread that made it, for the way from the diff to its thread. */
+	threadId: string;
+	/** Set when the pane shows all a goal changed: its lead. `sha` is then the goal's revision. */
+	goalLead?: string;
+}
+
+export interface StartGoalDialogState {
+	machine?: string;
+	groupId?: string;
+	threadId?: string;
+	/** Words to start from, as `/new-goal` carries them. */
+	text?: string;
 }
 
 export interface WorkspaceStoreAPI {
@@ -418,6 +465,62 @@ export interface WorkspaceStoreAPI {
 		failed: Array<{ machine: string; id: string; error: string }>;
 	}>;
 	openInspector(mode: InspectorMode): void;
+	// Goals (docs/interfaces/workspace-goals.md)
+	/** Every known goal, in the rail's order. */
+	readonly goals: Goal[];
+	/** True when a connected machine's daemon has goals; false on older daemons, where no goal control shows. */
+	readonly goalsSupported: boolean;
+	goalsSupportedOn(machine: string | undefined): boolean;
+	/** True once a machine has said which goals it has. Until then a thread that says it leads one waits for it. */
+	goalsAnsweredOn(machine: string | undefined): boolean;
+	/** The goal of a group (by group id) or of a thread (as its lead or one of its threads). */
+	goalFor(groupOrThreadId: string | undefined): Goal | undefined;
+	/** A goal's one name: its group's, which follows the lead's until the person renames it. */
+	goalNameOf(goal: Goal): string;
+	/** A goal's one state, from the same threads, accounts, approvals and reserve on every surface. */
+	goalStateOf(goal: Goal): GoalState;
+	/** The goal whose page is in the centre: the open thread leads it. Undefined on the list of all goals. */
+	readonly activeGoal: Goal | undefined;
+	/** The centre shows the list of all goals in the thread's place. */
+	readonly goalListOpen: boolean;
+	/** A goal's page shows its lead's log in place of the steps. */
+	readonly goalLogOpen: boolean;
+	/** What the centre shows in the thread's place, for history: GOAL_LIST, GOAL_LOG or null. */
+	readonly goalHistoryKey: string | null;
+	/** Opens a goal's page: its lead's thread, in the centre. */
+	openGoal(leadThreadId: string, opts?: { machine?: string }): void;
+	openGoalList(): void;
+	setGoalLog(open: boolean): void;
+	/** The commit the right pane shows as a step's proof; null when none is open. */
+	readonly commitProof: CommitProof | null;
+	openCommit(proof: CommitProof): void;
+	startGoal(req: StartGoalRequest, opts?: { machine?: string; groupId?: string }): Promise<Goal>;
+	editGoal(
+		leadThreadId: string,
+		change: { text?: string; workers?: GoalWorkers | null },
+		opts?: { machine?: string }
+	): Promise<Goal>;
+	pauseGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal>;
+	resumeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal>;
+	removeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<void>;
+	messageLead(leadThreadId: string, text: string, opts?: { machine?: string }): Promise<void>;
+	/** The goal a start just made: the rail brings its group into view. `n` goes up with each start. */
+	readonly goalReveal: { lead: string; n: number } | null;
+	/** The goal action whose dialog is open: Edit goal, Mark all done, Remove goal or Rename. */
+	readonly goalAction: GoalActionRequest | null;
+	openGoalAction(kind: GoalActionRequest['kind'], goal: Pick<Goal, 'machine' | 'lead_thread_id'>): void;
+	closeGoalAction(): void;
+	/** One name for a goal: its group and its lead's thread take it, so the rail, the header and the lists agree. */
+	renameGoal(leadThreadId: string, name: string, opts?: { machine?: string }): Promise<void>;
+	/** The open threads of a goal are marked done; the goal and its steps stay. */
+	markGoalThreadsDone(leadThreadId: string, opts?: { machine?: string }): Promise<void>;
+	/** The Start dialog: null while closed. `threadId` makes that thread the lead; `groupId` puts the goal in that group. */
+	readonly startGoalDialog: StartGoalDialogState | null;
+	openStartGoalDialog(opts?: StartGoalDialogState): void;
+	closeStartGoalDialog(): void;
+	/** Percent of each account's limit that goals leave for the person: 0, 10, 20 or 30. */
+	readonly usageReserve: number;
+	setUsageReserve(percent: number): Promise<void>;
 	toggleInspector(mode: InspectorMode): void;
 	toggleInspectorFullWidth(): void;
 	openBrowser(): void;
@@ -673,9 +776,18 @@ function readBoolMap(key: string): Record<string, boolean> {
 	}
 }
 
+/**
+ * Every key of ThreadSummary is required here, so a field added to the type and
+ * forgotten below does not compile. A dropped field overwrites the list's copy:
+ * without its parent, a delegated subagent you opened fell into the rail's Ungrouped
+ * section (DECISIONS I-2655).
+ */
 function extractSummary(detail: ThreadDetail): ThreadSummary {
-	return {
+	const summary: { [K in keyof Required<ThreadSummary>]: ThreadSummary[K] } = {
 		id: detail.id,
+		parent_thread_id: detail.parent_thread_id,
+		is_subagent: detail.is_subagent,
+		subagent_role: detail.subagent_role,
 		machine: detail.machine,
 		title: detail.title,
 		agent: detail.agent,
@@ -698,6 +810,9 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		context_tokens: detail.context_tokens,
 		usage: detail.usage,
 		hold: detail.hold,
+		spawned_by: detail.spawned_by,
+		goal_lead: detail.goal_lead,
+		goal_hold: detail.goal_hold,
 		context_window: detail.context_window,
 		auto_compact_at: detail.auto_compact_at,
 		can_compact: detail.can_compact,
@@ -706,8 +821,13 @@ function extractSummary(detail: ThreadDetail): ThreadSummary {
 		updated_at: detail.updated_at,
 		created_at: detail.created_at,
 		unsettled_at: detail.unsettled_at,
-		rail_position: detail.rail_position
+		rail_position: detail.rail_position,
+		last_error: detail.last_error,
+		pr_number: detail.pr_number,
+		pr_url: detail.pr_url,
+		pr_state: detail.pr_state
 	};
+	return summary;
 }
 
 const INTERNAL_PROMPT_RE =
@@ -1282,6 +1402,40 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#mobileTab = $state<MobileTab | 'diff'>('chat');
 	#draftNewThread = $state<boolean>(false);
 	#draftTargetGroupId = $state<string | null>(null);
+	#goalListOpen = $state(false);
+	#goalLog = $state(false);
+	#commitProof = $state<CommitProof | null>(null);
+	/** A link from when a goal was a panel named this thread: once its goal is known, its page opens. */
+	#goalLanding: string | null = null;
+	#startGoalDialog = $state<StartGoalDialogState | null>(null);
+	#goalReveal = $state<{ lead: string; n: number } | null>(null);
+	#goalStartsInFlight = 0;
+	#goalAction = $state<GoalActionRequest | null>(null);
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive "already said" set
+	#noGroupSaid = new Set<string>();
+	#goalRailMemory: GoalRailMemory | null = null;
+	#goalOrg = $derived.by(() => {
+		void this.#sidebarOrgNonce;
+		return this.readSidebarOrg();
+	});
+	#goalsInRailOrder = $derived.by(() => {
+		const groups = orderedGroups(this.#goalOrg.groups);
+		const rank = (g: Goal): number => {
+			const key = makeThreadKey(g.machine, g.lead_thread_id);
+			const at = groups.findIndex((group) => group.threadKeys.includes(key));
+			return at >= 0 ? at : groups.length;
+		};
+		return goalsClient
+			.all()
+			.map((goal) => ({ goal, rank: rank(goal) }))
+			.sort(
+				(a, b) =>
+					a.rank - b.rank ||
+					a.goal.created_at.localeCompare(b.goal.created_at) ||
+					a.goal.lead_thread_id.localeCompare(b.goal.lead_thread_id)
+			)
+			.map((entry) => entry.goal);
+	});
 	#sidebarOrgNonce = $state<number>(0);
 	#previewTarget = $state<PreviewTarget>({ kind: 'browser' });
 	#previewPortUserPicked = $state<boolean>(false);
@@ -1462,6 +1616,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return;
 		}
 		this.#queriedMachines = next;
+		this.#loadGoals();
 	}
 
 	#replaceQueriedMachines(slugs: Iterable<string>): void {
@@ -1482,6 +1637,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!this.#queriedMachines.includes(slug)) {
 			this.#queriedMachines = [...this.#queriedMachines, slug];
 		}
+		this.#loadGoals();
 	}
 
 	#dropQueriedMachine(slug: string): void {
@@ -2160,8 +2316,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (v === null) {
 			this.#inspectorFullWidth = false;
 		}
-		// Never persist 'file' across reloads without an open file tab.
-		if (v !== 'file') {
+		// Never persist 'file' across reloads without an open file tab, nor a commit's diff.
+		if (v !== 'file' && v !== 'commit') {
 			writeStorage('inspectorMode', v ?? 'none');
 		}
 	}
@@ -2435,6 +2591,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (rev > 0) this.#sidebarOrgWriterRev = rev;
 		this.#lastTrustedSidebarOrg = nextOrg;
 		this.#sidebarOrgNonce += 1;
+		// The account's groups just arrived: a goal may now have its group, or still need one.
+		queueMicrotask(() => this.#syncGoalGroups());
 
 		if (this.#railGroupMode !== synced.rail_group_mode) {
 			this.#railGroupMode = synced.rail_group_mode;
@@ -3294,6 +3452,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#threads = merged.threads;
 		this.#noteGoneThreads(keysBeforeList, liveThreads, merged.queried);
 		this.#replaceQueriedMachines(merged.queried);
+		// A hosted stream carries one machine's events: the others' goals are read again with their threads.
+		this.#loadGoals();
+		this.#syncGoalGroups();
 	}
 
 	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean {
@@ -3597,6 +3758,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		machine?: string;
 		threadId?: string;
 		inspector?: InspectorMode | null;
+		goal?: GoalLink;
 	}): Promise<void> {
 		const mode = await workspaceMode.detect();
 
@@ -3611,7 +3773,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (initial?.inspector !== undefined) {
 			this.inspectorMode = initial.inspector;
 		}
-
 		this.#error = null;
 		this.#workspaceUnavailable = null;
 		this.#wakeError = null;
@@ -3815,6 +3976,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 			}
 
+			// After the thread is chosen: choosing one puts the centre back on the thread.
+			this.#applyGoalLink(initial);
 			this.#scheduleComposerAttachmentHydration();
 			void resourcesPromise;
 		} catch (err) {
@@ -3829,6 +3992,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		machine?: string;
 		threadId?: string;
 		inspector?: InspectorMode | null;
+		goal?: GoalLink;
 	}): Promise<void> {
 		if (!this.#initialized) {
 			await this.init(params);
@@ -3849,6 +4013,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						this.openInspector(params.inspector);
 					}
 				}
+				this.#applyGoalLink(params);
 				return;
 			}
 		}
@@ -3867,13 +4032,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.openInspector(params.inspector);
 			}
 		}
+		this.#applyGoalLink(params);
 	}
 
 	applyHistorySnapshot(
-		snap: WorkspaceHistorySnapshot,
+		entry: WorkspaceHistorySnapshot,
 		opts?: { isMobile?: boolean }
 	): Promise<void> {
 		if (!this.#initialized) return Promise.resolve();
+		const snap = upgradeGoalPanelEntry(entry);
 		const mobile = opts?.isMobile ?? isMobileViewport();
 
 		// 1. Restore store-managed overlay flags synchronously.
@@ -3905,6 +4072,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else if (machineExists && targetMachine !== this.#activeMachineSlug) {
 			pendingLoad = this.selectMachine(targetMachine, { preserveDraft: false });
 		}
+		// What the centre showed in the thread's place. The selection above cleared both.
+		this.#goalListOpen = snap.goal === GOAL_LIST;
+		this.#goalLog = snap.goal === GOAL_LOG;
 
 		// 3. Restore file viewer & surface state synchronously for 0ms Back/Forward response.
 		const hasTargetFileTab = Boolean(
@@ -3923,7 +4093,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#mobileFileOpen = false;
 			}
 			this.#machineInspectorTab = snap.machineTab;
-			if (snap.mobileTab === 'project') {
+			if (snap.mobileTab === 'project' && snap.inspectorMode === 'commit') {
+				// A commit's diff the app no longer holds has nothing to show: its goal is one step back.
+				if (this.#commitProof) this.inspectorMode = 'commit';
+				else this.#mobileTab = 'chat';
+			} else if (snap.mobileTab === 'project') {
 				if (this.#inspectorMode !== 'machine') this.inspectorMode = 'machine';
 				void this.refreshGovernance();
 			} else if (snap.mobileTab === 'preview') {
@@ -3949,10 +4123,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#inspectorFullWidth = false;
 				}
 			} else {
-				if (this.#inspectorMode !== snap.inspectorMode) {
-					this.inspectorMode = snap.inspectorMode;
+				const mode = snap.inspectorMode === 'commit' && !this.#commitProof ? null : snap.inspectorMode;
+				if (this.#inspectorMode !== mode) {
+					this.inspectorMode = mode;
 				}
-				this.#inspectorFullWidth = snap.inspectorMode !== null ? snap.inspectorFullWidth : false;
+				this.#inspectorFullWidth = mode !== null ? snap.inspectorFullWidth : false;
 				if (snap.inspectorMode === 'preview') {
 					void this.refreshPorts({ fresh: true });
 				} else if (snap.inspectorMode === 'machine') {
@@ -3970,7 +4145,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			parts.push(`thread=${encodeURIComponent(this.#activeThreadId)}`);
 		}
 		// Never write file paths or inspector=file into window.location.search (analytics privacy).
-		if (this.#inspectorMode && this.#inspectorMode !== 'file' && !isMobileViewport()) {
+		// A goal's address is its lead's thread. The list of all goals, and the lead's log, are flags on it.
+		if (this.#goalListOpen) parts.push(`goal=${encodeURIComponent(GOAL_LIST)}`);
+		else if (this.goalLogOpen) parts.push('log=1');
+		// A commit's diff is not in the address either: a reload has no proof to show it for.
+		if (
+			this.#inspectorMode &&
+			this.#inspectorMode !== 'file' &&
+			this.#inspectorMode !== 'commit' &&
+			!isMobileViewport()
+		) {
 			parts.push(`inspector=${encodeURIComponent(this.#inspectorMode)}`);
 		}
 		return parts.length > 0 ? `?${parts.join('&')}` : '';
@@ -4000,6 +4184,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#mobileFileOpen = false;
 		fsBlobCache.clear();
 		transientOverlayRegistry.reset();
+		goalsClient.reset();
+		this.#goalListOpen = false;
+		this.#goalLog = false;
+		this.#commitProof = null;
+		this.#goalLanding = null;
 		if (isBrowser()) {
 			if (this.#pagehideHandler) {
 				window.removeEventListener('pagehide', this.#pagehideHandler);
@@ -4412,6 +4601,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	async #reconcileAll(forceResources = false): Promise<void> {
 		await this.refreshFleet({ passive: true });
+		// The stream was down: a goal may have changed or gone meanwhile.
+		this.#loadGoals({ force: true });
 		await Promise.all([
 			this.refreshThreads().then(() => this.#pullThreadIndex()),
 			this.#activeMachineSlug
@@ -4828,6 +5019,23 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					hosted ? { ...event, machine: this.#sseMachineSlug } : event,
 					this.#activeMachineSlug
 				);
+				break;
+			}
+
+			case 'goal.updated': {
+				const goal = api.normalizeGoal(event.payload, this.#goalEventMachine(event));
+				if (goal && goal.machine && goalsClient.apply(goal)) this.#syncGoalGroups();
+				break;
+			}
+
+			case 'goal.removed': {
+				const payload = isObject(event.payload) ? event.payload : {};
+				const lead = typeof payload.lead_thread_id === 'string' ? payload.lead_thread_id : '';
+				const machine =
+					this.#goalEventMachine(event) ||
+					(typeof payload.machine === 'string' ? payload.machine : '');
+				if (!lead || !machine) break;
+				this.#dropGoal(machine, lead);
 				break;
 			}
 
@@ -5928,6 +6136,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!slug) return;
 		++this.#navSeq;
 		const changed = slug !== this.#activeMachineSlug;
+		if (changed) {
+			this.#goalListOpen = false;
+			this.#goalLog = false;
+		}
 		this.#activeMachineSlug = slug;
 		this.#activeWorktreeOverride = undefined;
 		this.#wakingState = null;
@@ -5989,6 +6201,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	): Promise<void> {
 		if (!machine || !threadId) return;
 		this.#draftTargetGroupId = null;
+		// A thread takes the centre from the list of all goals, and another goal's page opens on the goal.
+		this.#goalListOpen = false;
+		if (threadId !== this.#activeThreadId || machine !== this.#activeMachineSlug) this.#goalLog = false;
 		const navSeq = ++this.#navSeq;
 		const targetMachineObj = this.#machines.find((m) => m.slug === machine);
 
@@ -6148,6 +6363,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	): void {
 		++this.#navSeq;
 		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
+		this.#goalListOpen = false;
+		this.#goalLog = false;
 		this.#draftNewThread = true;
 		this.#draftTargetGroupId = opts?.groupId ?? null;
 		if (!opts?.preserveSurface) {
@@ -6784,6 +7001,458 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	// ---------- Goals (docs/interfaces/workspace-goals.md, DECISIONS I-2650) ----------
+
+	get goals(): Goal[] {
+		return this.#goalsInRailOrder;
+	}
+
+	get goalsSupported(): boolean {
+		return goalsClient.anySupported;
+	}
+
+	goalsSupportedOn(machine: string | undefined): boolean {
+		return goalsClient.supported(machine);
+	}
+
+	goalsAnsweredOn(machine: string | undefined): boolean {
+		return goalsClient.answered(machine);
+	}
+
+	goalFor(groupOrThreadId: string | undefined): Goal | undefined {
+		if (!groupOrThreadId) return undefined;
+		const group = this.#goalOrg.groups.find((g) => g.id === groupOrThreadId);
+		if (group) return goalForGroup(group, goalsClient.all());
+		return goalsClient.byThread(groupOrThreadId);
+	}
+
+	goalNameOf(goal: Goal): string {
+		return findGoalGroup(this.#goalOrg.groups, goal)?.name || goalTitle(goal);
+	}
+
+	goalStateOf(goal: Goal): GoalState {
+		return goalState(goal, this.#threads, usageAccounts.list(goal.machine), {
+			approvals: this.allPendingApprovals,
+			reserve: this.usageReserve
+		});
+	}
+
+	get activeGoal(): Goal | undefined {
+		if (this.#goalListOpen || this.#draftNewThread || !this.#activeThreadId) return undefined;
+		return goalsClient.get(this.#activeMachineSlug, this.#activeThreadId);
+	}
+
+	get goalListOpen(): boolean {
+		return this.#goalListOpen;
+	}
+
+	get goalLogOpen(): boolean {
+		return this.#goalLog && !!this.activeGoal;
+	}
+
+	get goalHistoryKey(): string | null {
+		if (this.#goalListOpen) return GOAL_LIST;
+		// What was asked for, whether or not the machine's goals have answered yet: a goal that
+		// resolves a moment after the page loads must not read as a second step in history.
+		return this.#goalLog && this.#activeThreadId && !this.#draftNewThread ? GOAL_LOG : null;
+	}
+
+	/** What a link says about goals (`readGoalLink`). Called once the link's thread is chosen. */
+	#applyGoalLink(link?: { threadId?: string; goal?: GoalLink }): void {
+		const goal = link?.goal;
+		if (!goal) return;
+		if (goal.list) {
+			this.openGoalList();
+		} else if (goal.log) {
+			this.#goalLog = true;
+		} else if (goal.panel) {
+			// The named thread's goal, once the machine's goals have loaded; the list when no thread is named.
+			const thread = link?.threadId ?? this.#activeThreadId;
+			if (!thread) this.openGoalList();
+			else this.#goalLanding = thread;
+			this.#landOnGoal();
+		}
+	}
+
+	/** A worker's thread named by an old goal link gives way to its goal's page, once. */
+	#landOnGoal(): void {
+		const from = this.#goalLanding;
+		if (!from) return;
+		if (from !== this.#activeThreadId) {
+			this.#goalLanding = null;
+			return;
+		}
+		const goal = goalsClient.byThread(from);
+		if (!goal) return;
+		this.#goalLanding = null;
+		if (goal.lead_thread_id !== from) this.openGoal(goal.lead_thread_id, { machine: goal.machine });
+	}
+
+	openGoal(leadThreadId: string, opts?: { machine?: string }): void {
+		if (!leadThreadId) return;
+		const goal = goalsClient.byLead(leadThreadId, opts?.machine);
+		const machine = goal?.machine ?? opts?.machine ?? this.#activeMachineSlug;
+		if (!machine) return;
+		this.#goalListOpen = false;
+		if (this.#activeThreadId === leadThreadId && this.#activeMachineSlug === machine && !this.#draftNewThread) {
+			// Already its thread: the goal's name leads back from the log to the page.
+			this.#goalLog = false;
+			if (isMobileViewport()) {
+				this.#mobileTab = 'chat';
+				this.#mobileFileOpen = false;
+			}
+			return;
+		}
+		void this.selectThread(machine, leadThreadId);
+	}
+
+	openGoalList(): void {
+		this.#goalListOpen = true;
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+			this.#mobileFileOpen = false;
+		}
+	}
+
+	setGoalLog(open: boolean): void {
+		this.#goalLog = open;
+	}
+
+	get commitProof(): CommitProof | null {
+		return this.#commitProof;
+	}
+
+	openCommit(proof: CommitProof): void {
+		this.#commitProof = proof;
+		this.openInspector('commit');
+	}
+
+	#goalEventMachine(event: WorkspaceEvent): string {
+		if (this.#usesCloudMachineSemantics() && this.#sseMachineSlug) return this.#sseMachineSlug;
+		if (event.machine) return event.machine;
+		const payload = isObject(event.payload) ? event.payload : undefined;
+		return payload && typeof payload.machine === 'string' ? payload.machine : '';
+	}
+
+	#loadGoals(opts?: { force?: boolean }): void {
+		for (const slug of this.#queriedMachines) {
+			void goalsClient.load(slug, opts).then(() => {
+				this.#syncGoalGroups();
+				this.#landOnGoal();
+			});
+		}
+	}
+
+	#dropGoal(machine: string, lead: string): void {
+		goalsClient.remove(machine, lead);
+		this.#syncGoalGroups();
+	}
+
+	/**
+	 * Gives each goal its group, puts new workers in it once and lets the group
+	 * follow the lead's name (`syncGoalsIntoGroups`). The groups are the
+	 * account's, so in hosted mode nothing is made before they have arrived.
+	 */
+	#syncGoalGroups(): void {
+		const goals = goalsClient.all();
+		this.#goalRailMemory ??= loadGoalRailMemory();
+		if (goals.length === 0 && Object.keys(this.#goalRailMemory).length === 0) return;
+		const groupsArrived =
+			!this.#isWorkspaceStateSyncEnabled() || this.#lastWorkspaceStatePullAt > 0;
+		const createdMs = this.#threadCreatedMsLookup();
+		const open = (key: string) =>
+			this.#threads.some((t) => !t.settled && makeThreadKey(t.machine, t.id) === key);
+		const org = this.readSidebarOrg();
+		const result = syncGoalsIntoGroups(org, goals, this.#goalRailMemory, {
+			// A start of this browser's own is in flight: it places its goal itself, so an
+			// event that arrives before the answer makes no second group.
+			canCreate: (goal) =>
+				groupsArrived &&
+				this.#goalStartsInFlight === 0 &&
+				open(makeThreadKey(goal.machine, goal.lead_thread_id)),
+			threadCreatedMs: createdMs,
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
+			liveMachines: new Set(
+				goalsClient.listedMachines().filter((slug) => this.#queriedMachines.includes(slug))
+			)
+		});
+		this.#sayNoGroup(result.noGroupFor);
+		if (result.memory !== this.#goalRailMemory) {
+			this.#goalRailMemory = result.memory;
+			saveGoalRailMemory(result.memory);
+		}
+		if (result.state !== org) this.commitSidebarOrg(result.state);
+	}
+
+	get goalReveal(): { lead: string; n: number } | null {
+		return this.#goalReveal;
+	}
+
+	get goalAction(): GoalActionRequest | null {
+		return this.#goalAction;
+	}
+
+	openGoalAction(
+		kind: GoalActionRequest['kind'],
+		goal: Pick<Goal, 'machine' | 'lead_thread_id'>
+	): void {
+		this.#goalAction = { kind, machine: goal.machine, lead: goal.lead_thread_id };
+	}
+
+	closeGoalAction(): void {
+		this.#goalAction = null;
+	}
+
+	async renameGoal(leadThreadId: string, name: string, opts?: { machine?: string }): Promise<void> {
+		const next = sanitizeGroupName(name);
+		if (!next) return;
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		const org = this.readSidebarOrg();
+		const group = findGoalGroup(org.groups, { machine, lead_thread_id: leadThreadId });
+		if (group) {
+			const renamed = renameGroup(org, group.id, next);
+			if (renamed !== org) this.commitSidebarOrg(renamed);
+		}
+		const lead = this.#threads.find((t) => t.machine === machine && t.id === leadThreadId);
+		if (lead && lead.title !== next && !this.isThreadCachedResting(lead)) {
+			await this.updateThreadSettings({ title: next }, machine, leadThreadId);
+		}
+	}
+
+	async markGoalThreadsDone(leadThreadId: string, opts?: { machine?: string }): Promise<void> {
+		const { machine, goal } = this.#goalTarget(leadThreadId, opts?.machine);
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, never rendered
+		const ids = new Set(goal?.thread_ids ?? [leadThreadId]);
+		const open = this.#threads.filter(
+			(t) => t.machine === machine && ids.has(t.id) && !t.settled && !this.isThreadCachedResting(t)
+		);
+		if (open.length === 0) return;
+		// One batch, as the rail's own "Mark all done" sends it. The person asked to put the
+		// goal's threads away, not to go anywhere: the open thread stays open, as done.
+		const res = await this.batchThreads(
+			open.map((t) => ({ machine: t.machine, id: t.id })),
+			'settle',
+			{ stay: true }
+		);
+		if (res.failed.length > 0) {
+			throw new Error(
+				`${res.failed.length} ${res.failed.length === 1 ? 'thread was' : 'threads were'} not marked done. Try again.`
+			);
+		}
+	}
+
+	get startGoalDialog(): StartGoalDialogState | null {
+		return this.#startGoalDialog;
+	}
+
+	openStartGoalDialog(opts?: StartGoalDialogState): void {
+		this.#paletteOpen = false;
+		this.#startGoalDialog = { ...opts };
+	}
+
+	closeStartGoalDialog(): void {
+		this.#startGoalDialog = null;
+	}
+
+	#threadCreatedMsLookup(): (threadKey: string) => number | undefined {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup map
+		const byKey = new Map<string, number>();
+		for (const t of this.#threads) {
+			// A delegated child shows under its parent, never as a row: it takes no place in a group.
+			if (t.is_subagent && t.parent_thread_id) continue;
+			const ms = Date.parse(t.created_at || t.trigger_origin?.received_at || t.updated_at);
+			byKey.set(makeThreadKey(t.machine, t.id), Number.isFinite(ms) ? ms : Date.now());
+		}
+		return (key) => byKey.get(key);
+	}
+
+	/** Said once per goal: the account holds no more groups, so the goal has none. */
+	#sayNoGroup(leadKeys: readonly string[]): void {
+		for (const key of leadKeys) {
+			if (this.#noGroupSaid.has(key)) continue;
+			this.#noGroupSaid.add(key);
+			toast('This goal has no group, because you have 40 groups. Remove one, or find the goal in All goals.');
+		}
+	}
+
+	#goalTarget(lead: string, machine?: string): { machine: string; goal: Goal | undefined } {
+		const goal = goalsClient.byLead(lead, machine);
+		const slug = goal?.machine ?? machine ?? this.#activeMachineSlug;
+		if (!slug) throw new Error(NO_MACHINE_MESSAGE);
+		return { machine: slug, goal };
+	}
+
+	async startGoal(
+		req: StartGoalRequest,
+		opts?: { machine?: string; groupId?: string }
+	): Promise<Goal> {
+		const existing = req.thread_id
+			? this.#threads.find(
+					(t) => t.id === req.thread_id && (!opts?.machine || t.machine === opts.machine)
+				)
+			: undefined;
+		const machine = opts?.machine ?? existing?.machine ?? this.#activeMachineSlug;
+		if (!machine) throw new Error(NO_MACHINE_MESSAGE);
+		await this.#ensureHostedMachineAwake(machine);
+		// Until this start has placed its goal, an event for it makes no group of its own.
+		this.#goalStartsInFlight += 1;
+		let started: { goal: Goal; thread: ThreadDetail };
+		try {
+			started = await api.startGoal(machine, req);
+		} catch (err) {
+			this.#goalStartsInFlight -= 1;
+			throw err;
+		}
+		const { goal, thread } = started;
+		goalsClient.apply(goal);
+		this.#upsertThreadSummary(extractSummary(thread));
+
+		// The goal lives in a group: the one asked for, the one its lead is
+		// already in, or a new one named from the goal's first words.
+		const leadKey = makeThreadKey(machine, goal.lead_thread_id);
+		this.#goalRailMemory ??= loadGoalRailMemory();
+		let org = this.readSidebarOrg();
+		const asked = opts?.groupId ? org.groups.find((g) => g.id === opts.groupId) : undefined;
+		const current = findGoalGroup(org.groups, goal);
+		if (asked && !goalForGroup(asked, goalsClient.all().filter((g) => g !== goal))) {
+			org = assignThreadToGroup(org, leadKey, asked.id);
+			this.#goalRailMemory = {
+				...this.#goalRailMemory,
+				[leadKey]: { grouped: true, joined: [leadKey] }
+			};
+		} else if (current && goalForGroup(current, goalsClient.all()) !== goal) {
+			// Its group already carries another goal: this one gets its own.
+			org = assignThreadToGroup(org, leadKey, null);
+		}
+		const synced = syncGoalsIntoGroups(org, [goal], this.#goalRailMemory, {
+			threadCreatedMs: this.#threadCreatedMsLookup()
+		});
+		org = synced.state;
+		this.#goalRailMemory = synced.memory;
+		saveGoalRailMemory(synced.memory);
+		const group = findGoalGroup(org.groups, goal);
+		if (group) org = setGroupCollapsed(org, group.id, false);
+		this.commitSidebarOrg(org);
+		this.#goalStartsInFlight -= 1;
+		this.#sayNoGroup(synced.noGroupFor);
+
+		// The person is left looking at the goal: its group in the rail and its page in the centre.
+		this.railGroupMode = 'groups';
+		this.#goalListOpen = false;
+		this.#goalLog = false;
+		if (this.#activeThreadId !== goal.lead_thread_id || this.#activeMachineSlug !== machine) {
+			await this.selectThread(machine, goal.lead_thread_id);
+		} else {
+			void this.refreshActiveThread();
+		}
+		this.#goalReveal = { lead: goal.lead_thread_id, n: (this.#goalReveal?.n ?? 0) + 1 };
+		return goal;
+	}
+
+	async editGoal(
+		leadThreadId: string,
+		change: { text?: string; workers?: GoalWorkers | null },
+		opts?: { machine?: string }
+	): Promise<Goal> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		const goal = await api.editGoal(machine, leadThreadId, change);
+		goalsClient.apply(goal);
+		this.#syncGoalGroups();
+		return goal;
+	}
+
+	async #setGoalPaused(leadThreadId: string, paused: boolean, machineHint?: string): Promise<Goal> {
+		const { machine, goal: prev } = this.#goalTarget(leadThreadId, machineHint);
+		// Shown at once; the daemon's answer carries the next revision and replaces it.
+		if (prev) {
+			goalsClient.apply({ ...prev, paused_at: paused ? nowIsoString() : undefined });
+		}
+		try {
+			await this.#ensureHostedMachineAwake(machine);
+			const goal = paused
+				? await api.pauseGoal(machine, leadThreadId)
+				: await api.resumeGoal(machine, leadThreadId);
+			goalsClient.apply(goal);
+			return goal;
+		} catch (err) {
+			const held = goalsClient.get(machine, leadThreadId);
+			if (prev && held && held.revision === prev.revision) goalsClient.apply(prev);
+			throw err;
+		}
+	}
+
+	pauseGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal> {
+		return this.#setGoalPaused(leadThreadId, true, opts?.machine);
+	}
+
+	resumeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal> {
+		return this.#setGoalPaused(leadThreadId, false, opts?.machine);
+	}
+
+	async removeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<void> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		await api.removeGoal(machine, leadThreadId);
+		this.#dropGoal(machine, leadThreadId);
+	}
+
+	/** Sends the person's words to the goal's lead thread, queued while it works. */
+	async messageLead(leadThreadId: string, text: string, opts?: { machine?: string }): Promise<void> {
+		const trimmed = text.trim();
+		if (!trimmed) return;
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		const isActive = this.#activeThreadId === leadThreadId && this.#activeMachineSlug === machine;
+		const lead = isActive
+			? this.#activeThread
+			: this.#threads.find((t) => t.id === leadThreadId && t.machine === machine);
+		const busy = lead?.status === 'working' && !lead.waiting_background;
+		const mode =
+			busy || holdQueues(lead, usageAccounts.now(machine, Date.now())) ? 'queue' : 'send';
+		await this.#ensureHostedMachineAwake(machine);
+		const res = await api.sendMessage(machine, leadThreadId, { text: trimmed, mode });
+		if (this.#activeThreadId === leadThreadId && this.#activeMachineSlug === machine) {
+			this.#applyMutationResult(res);
+		} else {
+			this.#upsertThreadSummary(res.compact ? res.compact.summary : extractSummary(res.thread));
+		}
+	}
+
+	get usageReserve(): number {
+		const v = this.#preferences?.usage_reserve;
+		return v === 10 || v === 20 || v === 30 ? v : 0;
+	}
+
+	/**
+	 * One setting for the person, kept by each machine: it is written to every
+	 * connected machine that has goals, the open one first.
+	 */
+	async setUsageReserve(percent: number): Promise<void> {
+		const v = percent === 10 || percent === 20 || percent === 30 ? percent : 0;
+		const slug = this.#activeMachineSlug;
+		const prevPrefs = this.#preferences;
+		if (slug && prevPrefs) this.#preferences = { ...prevPrefs, usage_reserve: v };
+		const others = goalsClient
+			.supportedMachines()
+			.filter((m) => m !== slug && this.#queriedMachines.includes(m));
+		try {
+			if (slug) {
+				const updated = await api.updatePreferences(slug, { usage_reserve: v });
+				this.#patchResourceCache(slug, { preferences: updated });
+				if (slug === this.#activeMachineSlug) this.#preferences = updated;
+			}
+		} catch (err) {
+			if (slug === this.#activeMachineSlug) this.#preferences = prevPrefs;
+			throw err;
+		}
+		await Promise.allSettled(
+			others.map(async (m) => {
+				const updated = await api.updatePreferences(m, { usage_reserve: v });
+				this.#patchResourceCache(m, { preferences: updated });
+			})
+		);
+	}
+
 	get waitAtLimit(): boolean {
 		return this.#preferences?.wait_at_limit === true;
 	}
@@ -6881,7 +7550,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return false;
 		}
 		const targetThreadId = thread.id;
-		const latest = thread.queue[thread.queue.length - 1];
+		// Only what the person queued comes back to the composer: an agent's held message is not theirs to edit.
+		const latest = thread.queue.findLast((q) => !q.peer_origin);
 		if (!latest) return false;
 		try {
 			await this.deleteQueuedMessage(latest.id);
@@ -7394,7 +8064,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	 */
 	async batchThreads(
 		targets: Array<{ machine: string; id: string }>,
-		action: BatchThreadAction
+		action: BatchThreadAction,
+		/** `stay`: the open thread stays open when it is among those marked done. */
+		opts?: { stay?: boolean }
 	): Promise<{
 		succeeded: Array<{ machine: string; id: string }>;
 		failed: Array<{ machine: string; id: string; error: string }>;
@@ -7497,7 +8169,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (activePatched && this.#activeThread && this.#activeThread.id === activePatched.id) {
 			this.#setActiveThreadDetail({ ...this.#activeThread, ...activePatched }, false);
 		}
-		if (settled && activeHit && activeMachine) {
+		if (settled && activeHit && activeMachine && !opts?.stay) {
 			await this.#openNextThreadAfter(activeMachine, { settledOnPhone: true });
 		}
 		return { succeeded, failed };
@@ -7533,7 +8205,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	// ---------- Inspector, Preview & Composer Context ----------
 
 	openInspector(mode: InspectorMode): void {
-		const normalized = normalizeInspectorMode(mode) ?? 'machine';
+		// A commit's diff opens from a step's proof only, never from a link or from storage.
+		const normalized = mode === 'commit' ? mode : (normalizeInspectorMode(mode) ?? 'machine');
 		this.inspectorMode = normalized;
 		if (normalized === 'preview') {
 			void this.refreshPorts({ fresh: true });
@@ -7546,7 +8219,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#mobileTab = 'diff';
 			} else if (normalized === 'preview' || normalized === 'browser') {
 				this.#mobileTab = 'preview';
-			} else if (normalized === 'machine') {
+			} else if (normalized === 'machine' || normalized === 'commit') {
+				// A commit's diff is a pane on a phone, in the place the Machine panel has.
 				this.#mobileTab = 'project';
 			}
 		}
@@ -7593,7 +8267,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#openFileTabs = [];
 		this.#activeFileTabId = null;
 		this.#mobileFileOpen = false;
-		if (this.#inspectorMode === 'file') {
+		this.#commitProof = null;
+		if (this.#inspectorMode === 'file' || this.#inspectorMode === 'commit') {
 			this.#inspectorMode = null;
 			this.#inspectorFullWidth = false;
 		}
@@ -7901,9 +8576,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
 			]);
 		} catch (err) {
-			if (this.#reconcileClosedQuestionError(err, machine, approvalId, 'questionnaire')) {
-				return;
-			}
+			const closed = this.#reconcileClosedQuestionError(err, machine, approvalId, 'questionnaire');
+			// Closed elsewhere is no news. An agent that stopped is: the answer went nowhere.
+			if (closed && (err as { code?: unknown } | undefined)?.code !== 'question_gone') return;
 			throw err;
 		}
 	}

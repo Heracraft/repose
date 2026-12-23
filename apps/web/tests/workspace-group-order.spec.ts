@@ -420,7 +420,8 @@ async function desktopGroupNames(page: Page): Promise<string[]> {
 }
 
 async function createDesktopGroup(page: Page, name: string): Promise<void> {
-	await page.getByRole('button', { name: 'New group', exact: true }).click();
+	await page.getByRole('button', { name: 'View options' }).click();
+	await page.getByRole('menuitem', { name: 'New group', exact: true }).click();
 	const input = page.getByLabel('New group name');
 	await expect(input).toBeVisible();
 	await input.fill(name);
@@ -470,7 +471,6 @@ test.describe('Workspace stable group order & manual reordering (I-2351)', () =>
 		// Switch rail to Groups mode
 		await page.getByRole('button', { name: 'View options' }).click();
 		await page.getByRole('menuitemradio', { name: 'Groups' }).click();
-		await expect(page.getByRole('button', { name: 'New group', exact: true })).toBeVisible();
 
 		// 1. Create Alpha, Beta, Gamma -> rendered strictly in creation order.
 		await createDesktopGroup(page, 'Alpha');

@@ -54,7 +54,11 @@ type Config struct {
 	// daemon beside the production one sets it (--isolate-dir), since guestd
 	// holds one Workspace registration per machine.
 	NoGuestdRelay bool
-	Demo          bool
+	// GoalCommand is how an agent on this machine runs `repose-workspace goal`
+	// against this daemon, as the lead's brief prints it. Empty means
+	// "repose-workspace goal".
+	GoalCommand string
+	Demo        bool
 	Mode          string // "local" | "hosted"
 	Version       string
 	Logger        *slog.Logger
@@ -154,6 +158,7 @@ func NewServer(cfg Config) *Server {
 	scanner := NewTranscriptScanner(cfg.HomeDir)
 	scanner.SetModelDiscovery(models)
 	runner := NewThreadRunner(fleet, gov, scanner, broker, cfg.Demo)
+	runner.log, runner.goalCommand = log, cfg.GoalCommand
 	if cfg.ThreadsDir != "" {
 		runner.ConfigurePersistence(cfg.ThreadsDir)
 	}
@@ -210,6 +215,10 @@ func NewServer(cfg Config) *Server {
 	}
 	s.runner.SetNotifyHooks(
 		func(machine, threadID, _ string, dur time.Duration) {
+			// A turn that ends inside a goal is not news: the goal has its own.
+			if s.runner.inOpenGoal(machine, threadID) {
+				return
+			}
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -225,13 +234,24 @@ func NewServer(cfg Config) *Server {
 		},
 	)
 	s.runner.SetTurnFailedHook(func(machine, threadID string) {
+		if s.runner.inOpenGoal(machine, threadID) {
+			return // the lead hears of it, and a goal that stands still is one alert
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_, _ = s.notifier.NotifyTurnFailed(ctx, machine, threadID)
 		}()
 	})
+	s.runner.onGoalNews = func(machine, lead, news string) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, _ = s.notifier.NotifyGoal(ctx, machine, lead, news == "finished")
+		}()
+	}
 	s.runner.waitAtLimit = func(machine string) bool { return s.notifier.GetPreferences(machine).WaitAtLimit }
+	s.runner.usageReserve = func(machine string) int { return s.notifier.GetPreferences(machine).UsageReserve }
 	s.runner.onTurnLimited = func(machine string, hold UsageHold) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -474,6 +494,14 @@ func (s *Server) StartWatchers(ctx context.Context) {
 	}
 	go s.runner.ResumeQueuesAfterRestart(ctx)
 	go s.runner.watchHolds(ctx)
+	go func() {
+		// The relay's first sync gives the lead its tools back.
+		select {
+		case <-ctx.Done():
+		case <-time.After(goalRestartDelay):
+			s.runner.continueCutGoals(ctx)
+		}
+	}()
 
 	go func() {
 		sweepAttachments := func() {
@@ -602,6 +630,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/messages", s.handleSendMessage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/turns/{idx}/rerun", s.handleRerunTurn)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/continue", s.handleContinueThread)
+	s.registerGoalRoutes()
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/usage", s.handleUsage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/usage/refresh", s.handleUsage)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/checkpoints", s.handleListCheckpoints)
@@ -1225,11 +1254,15 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
 		return
 	}
+	leads := s.runner.leadRunning(m, id)
 	if r.URL.Query().Get("view") == "delta" {
 		compact, err := s.runner.CancelTurnCompact(r.Context(), m, id)
 		if err != nil {
 			writeJSONError(w, http.StatusNotFound, err.Error())
 			return
+		}
+		if leads {
+			s.runner.StopGoalLead(m, id)
 		}
 		writeJSON(w, http.StatusOK, compact)
 		return
@@ -1238,6 +1271,9 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
+	}
+	if leads {
+		s.runner.StopGoalLead(m, id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
@@ -2009,6 +2045,12 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if req.Kind == "questionnaire" || len(req.Answers) > 0 {
+		// Only an agent's own question carries these, and no agent waits on this
+		// one: its turn was stopped, or Workspace restarted under it.
+		writeJSON(w, http.StatusConflict, map[string]any{"error": questionGoneText, "code": "question_gone"})
+		return
+	}
 	res, err := s.gov.DecideApproval(m, aid, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -2195,6 +2237,9 @@ func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 	updated.NotifyChannelsConfigured = s.notifyChannelsConfigured()
 	if req.WaitAtLimit != nil && *req.WaitAtLimit {
 		s.runner.endUnaskedWaits(m)
+	}
+	if req.UsageReserve != nil {
+		s.runner.settleGoalHolds(r.Context(), m)
 	}
 
 	if req.NotifyWhenAway != nil {

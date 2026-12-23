@@ -23,8 +23,13 @@
 	import MobileNav from './MobileNav.svelte';
 	import MobileInboxView from './MobileInboxView.svelte';
 	import NewMachineModal from './NewMachineModal.svelte';
+	import StartGoalDialog from './StartGoalDialog.svelte';
+	import GoalDialogs from './GoalDialogs.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
+	import GoalsPage from '../goal/GoalsPage.svelte';
+	import GoalBeside from '../goal/GoalBeside.svelte';
+	import GoalStrip from '../goal/GoalStrip.svelte';
 	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
@@ -67,7 +72,7 @@
 		}
 		if (!prevIsMobile && mob) {
 			const mode = workspaceStore.inspectorMode;
-			if (mode === 'machine') {
+			if (mode === 'machine' || mode === 'commit') {
 				workspaceStore.mobileTab = 'project';
 			} else if (mode === 'preview' || mode === 'browser') {
 				workspaceStore.mobileTab = 'preview';
@@ -81,7 +86,7 @@
 			}
 		} else if (prevIsMobile && !mob) {
 			if (workspaceStore.mobileTab === 'project') {
-				if (workspaceStore.inspectorMode !== 'machine') {
+				if (workspaceStore.inspectorMode !== 'machine' && workspaceStore.inspectorMode !== 'commit') {
 					workspaceStore.openInspector('machine');
 				}
 			} else if (workspaceStore.mobileTab === 'preview') {
@@ -239,6 +244,27 @@
 	}
 </script>
 
+<!-- The centre: the list of all goals, or the open thread, under its goal's strip when it works for one. -->
+{#snippet centre()}
+	{#if workspaceStore.goalListOpen}
+		<section class="ws-canvas-slot" aria-label="Goals">
+			<GoalsPage />
+		</section>
+	{:else}
+		<!-- With room and no right pane, a worker's thread has its goal's steps beside it, and no strip. -->
+		{@const beside = !isMobile && workspaceStore.inspectorMode === null}
+		<div class="ws-centre">
+			<div class="ws-centre-main">
+				<GoalStrip givesWay={beside} />
+				<section class="ws-canvas-slot" aria-label="Agent conversation">
+					<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
+				</section>
+			</div>
+			{#if beside}<GoalBeside />{/if}
+		</div>
+	{/if}
+{/snippet}
+
 <div class="ws-shell" class:is-dragging={draggingRail || draggingInspector}>
 	{#if !isMobile && workspaceStore.railOpen && !isDrawerRail}
 		<div class="ws-rail-slot" style:width="{workspaceStore.railWidthPx}px">
@@ -308,9 +334,7 @@
 					{:else if mobileView === 'inbox'}
 						<MobileInboxView />
 					{:else if mobileView === 'chat'}
-						<section class="ws-canvas-slot" aria-label="Agent conversation">
-							<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
-						</section>
+						{@render centre()}
 					{:else if mobileView === 'preview'}
 						<div class="ws-mob-pane">
 							<div class="ws-slot-fill">
@@ -330,9 +354,7 @@
 					<MobileNav />
 				{/if}
 			{:else}
-				<section class="ws-canvas-slot" aria-label="Agent conversation">
-					<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
-				</section>
+				{@render centre()}
 			{/if}
 		</div>
 
@@ -374,6 +396,8 @@
 
 	<CommandPalette />
 	<NewMachineModal />
+	<StartGoalDialog />
+	<GoalDialogs />
 	<AgentLoginDialog />
 	<DesktopUpdatesDialog />
 	<DiagramLightbox />
@@ -493,6 +517,22 @@
 		text-underline-offset: 2px;
 	}
 
+	/* The centre measures itself: what stands beside a thread depends on its width, not the window's. */
+	.ws-centre {
+		display: flex;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: 0;
+		container-type: inline-size;
+		container-name: centre;
+	}
+	.ws-centre-main {
+		display: flex;
+		flex-direction: column;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: 0;
+	}
 	.ws-canvas-slot {
 		display: flex;
 		flex-direction: column;

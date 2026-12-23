@@ -106,8 +106,8 @@ In the app menu at the top of **Preview**, type a name or a port to find an app 
 ## Peer agents and subagents
 
 - **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click a row to read it, or the peer name to jump there.
-- **Outgoing sends, delegations and broadcasts:** `agent_send` shows recipients and delivery status; `delegate_task` links to the delegated subagent or thread.
-- **Subagents and steering:** active subagents appear in a **Subagents** strip with role, status and quick controls. Delegated subagents stay under their parent and bubble approvals up. Send **Steer** mid-turn on Claude Code, Codex, Antigravity, opencode or pi to guide a running turn; **Stop** interrupts cleanly without killing the session.
+- **Outgoing sends and broadcasts:** `agent_send` shows recipients and delivery status.
+- **Subagents and steering:** a turn lists its subagents and what each does now. Click one your agent delegated to open its thread. The sidebar shows it under its parent while it works, and its approvals reach you in the parent. Send **Steer** mid-turn on Claude Code, Codex, Antigravity, opencode or pi to guide a running turn; **Stop** interrupts it and keeps the session.
 
 ## Older machines
 

@@ -1424,9 +1424,11 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					}
 					if json.Unmarshal(line, &tn) == nil {
 						toolUseID := fallbackStr(tn.ToolUseID, taskToToolUse[tn.TaskID])
+						inBackground := asyncSubagents[toolUseID]
 						delete(asyncSubagents, toolUseID)
 						syncBGState()
-						if parent, ok := stepsByID[toolUseID]; ok {
+						// A command in the foreground ends with its tool_result.
+						if parent, ok := stepsByID[toolUseID]; ok && (parent.Kind == "subagent" || inBackground) {
 							stLow := strings.ToLower(strings.TrimSpace(tn.Status))
 							if stLow == "completed" || stLow == "ok" || stLow == "success" || stLow == "" {
 								parent.Status = "ok"
@@ -1439,7 +1441,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 								parent.DurationMs = tn.Usage.DurationMs
 							}
 							reply := strings.TrimSpace(fallbackStr(subagentText[toolUseID], cleanClaudeSubagentSummary(tn.Summary)))
-							if reply != "" {
+							// A command's summary is its description, not its output.
+							if reply != "" && parent.Kind == "subagent" {
 								parent.Output = truncateUTF8(reply, maxToolOutputLen)
 							}
 							if parent.Status == "error" && parent.ErrorMsg == "" {

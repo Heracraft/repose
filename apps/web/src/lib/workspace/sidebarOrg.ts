@@ -2,6 +2,7 @@ import { wakeWords, type WakeTier } from '$lib/frozen';
 import { isCompacting } from './compaction';
 import { heldRow } from './usageLimits';
 import type {
+	Goal,
 	Machine,
 	PendingApproval,
 	RailSortMode,
@@ -325,10 +326,15 @@ export function createGroup(
 	state: SidebarOrgState,
 	rawName: string,
 	initialThreadKeys: string[] = [],
-	nowMs = Date.now()
+	nowMs = Date.now(),
+	/** A caller that can name the same group from two browsers passes its id; a taken id makes nothing. */
+	id?: string
 ): { state: SidebarOrgState; group: ThreadGroup | null } {
 	const name = sanitizeGroupName(rawName);
 	if (!name || state.groups.length >= MAX_GROUPS) {
+		return { state, group: null };
+	}
+	if (id && state.groups.some((g) => g.id === id)) {
 		return { state, group: null };
 	}
 	const uniqueKeys = Array.from(new Set(initialThreadKeys.filter((k) => k.includes(':')))).slice(
@@ -338,7 +344,7 @@ export function createGroup(
 	const keySet = new Set(uniqueKeys);
 	const nowIso = new Date(nowMs).toISOString();
 	const group: ThreadGroup = {
-		id: generateGroupId(state.groups, nowMs),
+		id: id || generateGroupId(state.groups, nowMs),
 		name,
 		pinned: false,
 		collapsed: false,
@@ -804,12 +810,25 @@ export function resolveThreadStatus(
 	const visitedMs = ctx.visitedAt[key];
 	const isActive = ctx.activeThreadKey === key;
 
-	const hasPendingApproval = ctx.pendingApprovals.some(
+	const pendingHere = ctx.pendingApprovals.filter(
 		(a) => a.thread_id === thread.id && a.machine === thread.machine && a.status === 'pending'
 	);
+	const hasPendingApproval = pendingHere.length > 0;
+	// A question asks for an answer, not for leave to act: the row says which it is.
+	const onlyQuestions =
+		hasPendingApproval && pendingHere.every((a) => a.kind === 'question' || a.kind === 'questionnaire');
 
 	// 1. Approval needed (amber) or Awaiting input (indigo) -- never recedes
 	if (!isResting && !thread.settled) {
+		if (onlyQuestions) {
+			return {
+				kind: 'input',
+				priority: STATUS_PRIORITY.input,
+				recede: 'none',
+				label: 'Asks you something',
+				relativeLabel
+			};
+		}
 		if (hasPendingApproval) {
 			return {
 				kind: 'approval',
@@ -836,7 +855,7 @@ export function resolveThreadStatus(
 				kind: 'input',
 				priority: STATUS_PRIORITY.input,
 				recede: 'none',
-				label: 'Awaiting input',
+				label: 'Asks you something',
 				relativeLabel
 			};
 		}
@@ -1474,4 +1493,353 @@ export function resolveFocusRecovery(
 		return pool[clampedIdx].id;
 	}
 	return nextNodes[0].id;
+}
+
+// ---------------------------------------------------------------------------
+// Goals in the rail (docs/interfaces/workspace-goals.md, DECISIONS I-2650).
+//
+// A goal lives in an ordinary group: the group that holds its lead thread.
+// The group record carries nothing about the goal, so the account sync and
+// older clients see a plain group. What this browser did for a goal (made its
+// group, named it, put a worker in it) is remembered beside the groups, so
+// each of those happens once and a person's later change stands.
+
+export const GOAL_RAIL_STORAGE_KEY = 'repose.ws.goalRail.v1';
+export const MAX_GOAL_RAIL_ENTRIES = 200;
+export const MAX_GOAL_RAIL_JOINED = 300;
+/** A goal's group takes at most this many of the goal's first characters as its name. */
+export const GOAL_GROUP_NAME_CHARS = 32;
+
+/** A worker younger than this joins its goal's group whoever looks first. */
+export const GOAL_JOIN_YOUNG_MS = 10 * 60_000;
+
+/**
+ * The id of the group a goal gets by itself. It comes from the lead alone, so
+ * two browsers that both see a new goal make one group between them: the
+ * account's merge is by id.
+ */
+export function goalGroupId(machine: string, leadThreadId: string): string {
+	const text = `${machine}:${leadThreadId}`;
+	let a = 0x811c9dc5;
+	let b = 5381;
+	for (let i = 0; i < text.length; i += 1) {
+		const c = text.charCodeAt(i);
+		a = Math.imul(a ^ c, 0x01000193);
+		b = (Math.imul(b, 33) + c) | 0;
+	}
+	return `goal-${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
+}
+
+export interface GoalRailEntry {
+	/** This browser has seen the goal in a group, or made one for it. It makes no second one. */
+	grouped: boolean;
+	/** The name this browser gave the group. The group follows the lead's name while it still has it. */
+	autoName?: string;
+	/** Thread keys this browser has placed, or found placed. None joins a second time. */
+	joined: string[];
+}
+
+/** Keyed by the lead's thread key. */
+export type GoalRailMemory = Record<string, GoalRailEntry>;
+
+type RailGoal = Pick<Goal, 'machine' | 'lead_thread_id' | 'text' | 'name' | 'thread_ids'>;
+
+/** A goal's first words, cut at a word and marked as cut. */
+function firstWords(text: string, max: number): string {
+	const line = (text.trim().split(/\s*\n/, 1)[0] ?? '').replace(/\s+/g, ' ');
+	const clean = (v: string) => v.replace(/[\s,.;:!?]+$/, '');
+	if (line.length <= max) return clean(line);
+	const cut = line.slice(0, max + 1);
+	const space = cut.lastIndexOf(' ');
+	return `${clean(space > max * 0.5 ? cut.slice(0, space) : line.slice(0, max))}…`;
+}
+
+export function loadGoalRailMemory(storage?: Storage | null): GoalRailMemory {
+	const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+	if (!store) return {};
+	try {
+		const raw = store.getItem(GOAL_RAIL_STORAGE_KEY);
+		const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+		const out: GoalRailMemory = {};
+		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (!key.includes(':') || !value || typeof value !== 'object') continue;
+			const v = value as Partial<GoalRailEntry>;
+			out[key] = {
+				grouped: v.grouped === true,
+				autoName: typeof v.autoName === 'string' ? v.autoName : undefined,
+				joined: Array.isArray(v.joined)
+					? v.joined.filter((k): k is string => typeof k === 'string').slice(-MAX_GOAL_RAIL_JOINED)
+					: []
+			};
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+export function saveGoalRailMemory(memory: GoalRailMemory, storage?: Storage | null): void {
+	const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+	if (!store) return;
+	try {
+		const entries = Object.entries(memory);
+		const kept = entries.length > MAX_GOAL_RAIL_ENTRIES ? entries.slice(-MAX_GOAL_RAIL_ENTRIES) : entries;
+		store.setItem(GOAL_RAIL_STORAGE_KEY, JSON.stringify(Object.fromEntries(kept)));
+	} catch {
+		// A full or blocked storage: the rail still works, and a worker may join once more after a reload.
+	}
+}
+
+/** The first words of a goal, short enough for a group's row. A name that was cut ends with an ellipsis. */
+export function goalGroupName(text: string, max = GOAL_GROUP_NAME_CHARS): string {
+	return sanitizeGroupName(firstWords(text, max));
+}
+
+/** The group a goal lives in: the one that holds its lead. */
+export function findGoalGroup(
+	groups: readonly ThreadGroup[],
+	goal: Pick<Goal, 'machine' | 'lead_thread_id'>
+): ThreadGroup | undefined {
+	const leadKey = makeThreadKey(goal.machine, goal.lead_thread_id);
+	return groups.find((g) => g.threadKeys.includes(leadKey));
+}
+
+/**
+ * The goal a group carries: the goal whose lead is in it. With two leads in
+ * one group the one listed first in the group wins, so the answer holds still.
+ */
+export function goalForGroup<G extends Pick<Goal, 'machine' | 'lead_thread_id'>>(
+	group: Pick<ThreadGroup, 'threadKeys'> | undefined,
+	goals: readonly G[]
+): G | undefined {
+	if (!group || goals.length === 0) return undefined;
+	let best: G | undefined;
+	let bestAt = Infinity;
+	for (const goal of goals) {
+		const at = group.threadKeys.indexOf(makeThreadKey(goal.machine, goal.lead_thread_id));
+		if (at >= 0 && at < bestAt) {
+			best = goal;
+			bestAt = at;
+		}
+	}
+	return best;
+}
+
+export interface GoalRailSync {
+	state: SidebarOrgState;
+	memory: GoalRailMemory;
+	/** Groups made in this pass, for the caller to show. */
+	createdGroupIds: string[];
+	/** Leads (as thread keys) whose goal got no group in this pass: the account holds no more groups. */
+	noGroupFor: string[];
+}
+
+/**
+ * Brings the groups in line with the goals, once per fact:
+ *
+ * - a goal whose lead is in no group gets a group, the first time this
+ *   browser sees it and only while `canCreate` says its lead is an open thread;
+ * - each thread in `thread_ids` that is in no group joins the goal's group the
+ *   first time it is seen. A thread the person moved out stays out;
+ * - the group takes the lead's `name` while it still has the name it was given
+ *   here (or the goal's first words, which another browser gives it).
+ *
+ * Entries of goals that are gone are dropped for the machines in `liveMachines`.
+ */
+export function syncGoalsIntoGroups(
+	state: SidebarOrgState,
+	goals: readonly RailGoal[],
+	memory: GoalRailMemory,
+	opts: {
+		canCreate?: (goal: RailGoal) => boolean;
+		/**
+		 * When a thread was made, in epoch ms; undefined for a thread the rail
+		 * does not hold yet, which is asked about again on the next pass.
+		 * Without this function every thread counts as new.
+		 */
+		threadCreatedMs?: (threadKey: string) => number | undefined;
+		/** Machines whose whole list of goals has been read: only their gone goals are forgotten. */
+		liveMachines?: ReadonlySet<string>;
+		nowMs?: number;
+	} = {}
+): GoalRailSync {
+	const nowMs = opts.nowMs ?? Date.now();
+	let next = state;
+	let mem = memory;
+	const createdGroupIds: string[] = [];
+	const noGroupFor: string[] = [];
+	const setEntry = (key: string, entry: GoalRailEntry) => {
+		mem = { ...mem, [key]: entry };
+	};
+
+	for (const goal of goals) {
+		if (!goal.machine || !goal.lead_thread_id) continue;
+		const leadKey = makeThreadKey(goal.machine, goal.lead_thread_id);
+		let entry = mem[leadKey];
+		let group = findGoalGroup(next.groups, goal);
+
+		if (!group) {
+			if (entry?.grouped) continue;
+			if (opts.canCreate && !opts.canCreate(goal)) continue;
+			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
+			// Another browser may have made the goal's group and lost its lead to a stale list.
+			const theirs = next.groups.find(
+				(g) => g.id === goalGroupId(goal.machine, goal.lead_thread_id)
+			);
+			if (theirs) {
+				next = assignThreadToGroup(next, leadKey, theirs.id, nowMs);
+				group = next.groups.find((g) => g.id === theirs.id) ?? theirs;
+				entry = { grouped: true, autoName: theirs.name === name ? name : undefined, joined: [leadKey] };
+				setEntry(leadKey, entry);
+			}
+		}
+		if (!group) {
+			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
+			const made = createGroup(
+				next,
+				name,
+				[leadKey],
+				nowMs,
+				goalGroupId(goal.machine, goal.lead_thread_id)
+			);
+			if (!made.group) {
+				noGroupFor.push(leadKey);
+				continue;
+			}
+			next = made.state;
+			group = made.group;
+			createdGroupIds.push(group.id);
+			entry = { grouped: true, autoName: group.name, joined: [leadKey] };
+			setEntry(leadKey, entry);
+		} else if (!entry) {
+			entry = { grouped: true, joined: [leadKey] };
+			setEntry(leadKey, entry);
+		} else if (!entry.grouped) {
+			entry = { ...entry, grouped: true };
+			setEntry(leadKey, entry);
+		}
+
+		const joined = new Set(entry.joined);
+		let joinedChanged = false;
+		// The group as it stood before this pass: its last change is the account's
+		// only trace of what another browser did to it.
+		// A group made in this pass was touched by nobody: every thread of the goal is new to it.
+		const touchedMs = createdGroupIds.includes(group.id) ? NaN : Date.parse(group.updatedAt);
+		for (const threadId of goal.thread_ids) {
+			const key = makeThreadKey(goal.machine, threadId);
+			if (joined.has(key)) continue;
+			const createdMs = opts.threadCreatedMs ? opts.threadCreatedMs(key) : nowMs;
+			if (createdMs === undefined) continue;
+			if (!findGroupForThread(next.groups, key)) {
+				// Only a new thread joins. One that is neither young nor newer than the
+				// group's last change may have been moved out in another browser: it stays out.
+				const isNew =
+					nowMs - createdMs <= GOAL_JOIN_YOUNG_MS ||
+					!Number.isFinite(touchedMs) ||
+					createdMs > touchedMs;
+				if (!isNew) {
+					joined.add(key);
+					joinedChanged = true;
+					continue;
+				}
+				const after = assignThreadToGroup(next, key, group.id, nowMs);
+				// A full group takes no more; the thread stays where it is and is asked about again.
+				if (after === next) continue;
+				next = after;
+			}
+			joined.add(key);
+			joinedChanged = true;
+		}
+		if (joinedChanged) {
+			entry = { ...entry, joined: Array.from(joined).slice(-MAX_GOAL_RAIL_JOINED) };
+			setEntry(leadKey, entry);
+		}
+
+		const leadName = sanitizeGroupName(goal.name);
+		const current = next.groups.find((g) => g.id === group!.id);
+		if (leadName && current) {
+			if (current.name === leadName) {
+				if (entry.autoName !== leadName) setEntry(leadKey, { ...entry, autoName: leadName });
+			} else if (current.name === entry.autoName || current.name === goalGroupName(goal.text)) {
+				next = renameGroup(next, current.id, leadName, nowMs);
+				setEntry(leadKey, { ...entry, autoName: leadName });
+			}
+		}
+	}
+
+	if (opts.liveMachines && opts.liveMachines.size > 0) {
+		const live = new Set(goals.map((g) => makeThreadKey(g.machine, g.lead_thread_id)));
+		let pruned: GoalRailMemory | null = null;
+		for (const [key, entry] of Object.entries(mem)) {
+			const at = key.indexOf(':');
+			const machine = key.slice(0, at);
+			if (live.has(key) || !opts.liveMachines.has(machine)) continue;
+			// The goal is gone. The group this browser made and named for it goes too once
+			// it is empty; while it still holds threads it is remembered, so it can go later.
+			const own = next.groups.find(
+				(g) => g.id === goalGroupId(machine, key.slice(at + 1)) && g.name === entry.autoName
+			);
+			if (own && own.threadKeys.length > 0) continue;
+			if (own) next = ungroupGroup(next, own.id);
+			pruned ??= { ...mem };
+			delete pruned[key];
+		}
+		if (pruned) mem = pruned;
+	}
+
+	return { state: next, memory: mem, createdGroupIds, noGroupFor };
+}
+
+/**
+ * A goal group's rows: its workers in the rail's own order, with those that
+ * have nothing going on folded behind one row. The lead has no row: the
+ * group's own row is the lead, and opens the goal. A row is never folded
+ * while it is open, pinned or held.
+ */
+export function foldGoalRows(
+	threads: readonly ThreadSummary[],
+	leadKey: string,
+	opts: {
+		activeThreadKey?: string;
+		isQuiet: (thread: ThreadSummary) => boolean;
+		/** Fewer quiet workers than this stay as rows: one fold row for one thread saves nothing. */
+		minFold?: number;
+	}
+): { rows: ThreadSummary[]; folded: ThreadSummary[] } {
+	const rest = threads.filter((t) => threadKeyOf(t) !== leadKey);
+	const folded = rest.filter(
+		(t) =>
+			!t.pinned &&
+			threadKeyOf(t) !== opts.activeThreadKey &&
+			!t.hold &&
+			!t.goal_hold &&
+			opts.isQuiet(t)
+	);
+	if (folded.length < (opts.minFold ?? 2)) return { rows: rest, folded: [] };
+	const hide = new Set(folded);
+	return { rows: rest.filter((t) => !hide.has(t)), folded };
+}
+
+/**
+ * Groups that have left the lists: each holds the lead of a goal that is over
+ * (finished, or closed by marking its lead done) and no open thread. All goals
+ * still shows the goal.
+ */
+export function finishedGoalGroupIds<G extends Pick<Goal, 'machine' | 'lead_thread_id' | 'finished_at'>>(
+	groups: readonly ThreadGroup[],
+	goals: readonly G[],
+	openThreads: readonly Pick<ThreadSummary, 'machine' | 'id'>[],
+	/** True for a goal that is over without `finished_at`: its lead was marked done. */
+	isClosed?: (goal: G) => boolean
+): Set<string> {
+	const out = new Set<string>();
+	if (goals.length === 0) return out;
+	const open = new Set(openThreads.map(threadKeyOf));
+	for (const group of groups) {
+		const goal = goalForGroup(group, goals);
+		if (!goal || !(goal.finished_at || isClosed?.(goal))) continue;
+		if (!group.threadKeys.some((k) => open.has(k))) out.add(group.id);
+	}
+	return out;
 }

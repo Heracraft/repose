@@ -337,4 +337,14 @@ describe('insertDollarSkillToken and removeDollarSkillToken', () => {
 			'Keep `$audit` and remove'
 		);
 	});
+
+	it('finds a command by a token it only answers in the menu, and leaves that token to the agent once sent', () => {
+		const cmds: SlashCommandMeta[] = [
+			{ name: '/new-goal', matches: ['/goal'], description: 'x', category: 'workspace' },
+			{ name: '/goal', description: 'x', category: 'agent' }
+		];
+		expect(matchSlashCommands(cmds, '/goal').map((c) => c.name)).toEqual(['/new-goal', '/goal']);
+		expect(findExactSlashCommand(cmds, '/goal')?.category).toBe('agent');
+		expect(findExactSlashCommand(cmds.slice(0, 1), '/goal')).toBeUndefined();
+	});
 });

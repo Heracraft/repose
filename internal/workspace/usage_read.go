@@ -283,6 +283,7 @@ func (r *ThreadRunner) keepRead(machine, account string, got accountReport, aske
 	r.markIndexDirtyLocked()
 	held := r.heldLocked(machine)
 	r.mu.Unlock()
+	r.usageChangedForGoals(machine)
 	for _, sum := range held {
 		h := sum.Hold
 		if limitAccount(h.Agent, h.OnModel) == account && !h.Lifted && windowHasRoom(got.windows, h) {

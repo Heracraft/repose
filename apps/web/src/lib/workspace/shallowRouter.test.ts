@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
 	canonicalizeSnapshot,
 	classifyHistoryTransition,
+	GOAL_LIST,
+	GOAL_LOG,
 	isWorkspaceHistoryEntry,
 	MAX_SHALLOW_HISTORY_ENTRIES,
+	readGoalLink,
 	ShallowHistoryStack,
 	type WorkspaceHistorySnapshot
 } from './shallowRouter';
@@ -172,6 +175,72 @@ describe('Workspace shallow routing classifier', () => {
 		expect(c.machineTab).toBe('overview');
 		expect(c.fileTabId).toBeNull();
 		expect(c.inspectorFullWidth).toBe(false);
+	});
+});
+
+describe('goals in history', () => {
+	it('pushes when a goal’s page opens from a thread, as any thread does', () => {
+		const thread = snap();
+		const page = snap({ threadId: 'lead' });
+		expect(classifyHistoryTransition(thread, page, null, false)).toBe('push');
+		expect(classifyHistoryTransition(page, thread, thread, false)).toBe('back');
+	});
+
+	it('puts the list of all goals one step above what the centre showed', () => {
+		const page = snap({ threadId: 'lead' });
+		const list = snap({ threadId: 'lead', goal: GOAL_LIST });
+		expect(classifyHistoryTransition(page, list, null, false)).toBe('push');
+		expect(classifyHistoryTransition(list, page, page, false)).toBe('back');
+		// A row of the list opens another goal: Back returns to the list.
+		expect(classifyHistoryTransition(list, snap({ threadId: 'lead-2' }), page, false)).toBe('push');
+	});
+
+	it('puts the lead’s log one step above the goal’s page, on the same thread', () => {
+		const page = snap({ threadId: 'lead' });
+		const log = snap({ threadId: 'lead', goal: GOAL_LOG });
+		expect(classifyHistoryTransition(page, log, null, false)).toBe('push');
+		expect(classifyHistoryTransition(log, page, page, false)).toBe('back');
+		// A link straight to the log has no page under it.
+		expect(classifyHistoryTransition(log, page, null, false)).toBe('replace');
+		// A draft has no thread, so no log.
+		expect(canonicalizeSnapshot(snap({ draft: true, goal: GOAL_LOG }), false).goal).toBeNull();
+	});
+
+	it('opens a commit beside the page and closes it with Back', () => {
+		const page = snap({ threadId: 'lead' });
+		const proof = snap({ threadId: 'lead', inspectorMode: 'commit' });
+		expect(classifyHistoryTransition(page, proof, null, false)).toBe('push');
+		expect(classifyHistoryTransition(proof, page, page, false)).toBe('back');
+		// On a phone the diff is a pane.
+		const pane = snap({ threadId: 'lead', inspectorMode: 'commit', mobileTab: 'project' });
+		expect(canonicalizeSnapshot(pane, true).inspectorMode).toBe('commit');
+		expect(canonicalizeSnapshot(snap({ mobileTab: 'project' }), true).inspectorMode).toBe('machine');
+	});
+
+	it('reads an entry from when a goal was a panel as that goal’s page', () => {
+		const old = { ...snap({ threadId: 'th-2' }), inspectorMode: 'goal', goal: 'kanali:lead', v: 1, id: 4 } as unknown;
+		expect(isWorkspaceHistoryEntry(old)).toBe(true);
+		const page = canonicalizeSnapshot(old as WorkspaceHistorySnapshot, false);
+		expect(page).toMatchObject({ machine: 'kanali', threadId: 'lead', inspectorMode: null, goal: null });
+		const list = canonicalizeSnapshot({ ...(old as WorkspaceHistorySnapshot), goal: GOAL_LIST }, false);
+		expect(list).toMatchObject({ threadId: 'th-2', inspectorMode: null, goal: GOAL_LIST });
+	});
+
+	it('accepts an entry written before goals', () => {
+		const old = { ...canonicalizeSnapshot(snap(), false), v: 1, id: 3 } as Record<string, unknown>;
+		delete old.goal;
+		expect(isWorkspaceHistoryEntry(old)).toBe(true);
+		expect(isWorkspaceHistoryEntry({ ...old, goal: 7 })).toBe(false);
+	});
+
+	it('reads a link: today’s shape, and the Goal panel’s', () => {
+		const read = (q: string) => readGoalLink(new URLSearchParams(q));
+		expect(read('thread=lead')).toEqual({});
+		expect(read('thread=lead&log=1')).toEqual({ goal: { log: true } });
+		expect(read('goal=*')).toEqual({ goal: { list: true } });
+		expect(read('thread=w1&inspector=goal&goal=lead')).toEqual({ threadId: 'lead' });
+		expect(read('thread=w1&inspector=goal')).toEqual({ goal: { panel: true } });
+		expect(read('inspector=goal&goal=*')).toEqual({ goal: { list: true } });
 	});
 });
 

@@ -255,6 +255,7 @@ func (r *ThreadRunner) startCompaction(machine, threadID, turnID, trigger, focus
 
 func (r *ThreadRunner) finishCompaction(machine, threadID, turnID string, res compactionResult) {
 	r.withLiveTurn(machine, threadID, turnID, func(td *ThreadDetail, turn *Turn) bool {
+		r.recapGoalLocked(machine, threadID)
 		return finishCompactionLocked(td, turn, res)
 	})
 }
@@ -462,6 +463,7 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 			st.Compaction.State = CompactionRunning
 		}
 		finishCompactionLocked(td, &td.Turns[idx], out.Result)
+		r.recapGoalLocked(machine, threadID)
 		applyContextLocked(td, &td.Turns[idx], out.Context)
 		r.markPersistDirtyLocked(machine, threadID)
 		patch := buildCompactMutationLocked(td, idx)
@@ -495,6 +497,9 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 	}
 	idx := turnIndexByID(td, turnID)
 	closeCompactionTurnLocked(td, &td.Turns[idx], out, time.Since(start).Milliseconds())
+	if out.Err == "" && !out.Cancelled {
+		r.recapGoalLocked(machine, threadID)
+	}
 	prevTop := r.activeTops[k]
 	delete(r.active, k)
 	delete(r.activeTops, k)

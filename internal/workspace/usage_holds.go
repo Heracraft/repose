@@ -300,7 +300,9 @@ func (r *ThreadRunner) watchHolds(ctx context.Context) {
 	tick := time.NewTicker(holdTick)
 	defer tick.Stop()
 	for {
+		r.settleGoalHolds(ctx, r.fleet.LocalSlug())
 		r.continueDueHolds(ctx, time.Now())
+		r.watchGoalStalls(ctx, time.Now())
 		select {
 		case <-ctx.Done():
 			return
@@ -312,6 +314,20 @@ func (r *ThreadRunner) watchHolds(ctx context.Context) {
 func (r *ThreadRunner) continueDueHolds(ctx context.Context, now time.Time) {
 	machine := r.fleet.LocalSlug()
 	now = now.Round(0)
+	// Whether a thread at a goal's gate goes on depends on its queue, so a due
+	// one that nobody loaded is loaded first.
+	r.mu.Lock()
+	var gated []string
+	for _, sum := range r.heldLocked(machine) {
+		if holdWaits(&sum) && r.managed[threadKey(machine, sum.ID)] == nil && r.goalGateLocked(&sum) != "" &&
+			!parseRFC3339(sum.Hold.ContinuesAt).After(now) {
+			gated = append(gated, sum.ID)
+		}
+	}
+	r.mu.Unlock()
+	for _, id := range gated {
+		_, _ = r.ensureManagedThread(ctx, machine, id)
+	}
 	r.mu.Lock()
 	var due []ThreadSummary
 	var next time.Time
@@ -322,6 +338,18 @@ func (r *ThreadRunner) continueDueHolds(ctx context.Context, now time.Time) {
 	for _, sum := range r.heldLocked(machine) {
 		if !holdWaits(&sum) {
 			continue
+		}
+		// A thread whose goal is paused, or keeps the person's part of the
+		// limit, stays due and goes on when that gate opens. What the person
+		// typed while it waited always runs, so that takes it through.
+		if r.goalGateLocked(&sum) != "" {
+			td := r.managed[threadKey(machine, sum.ID)]
+			if td == nil || td.Hold == nil {
+				continue
+			}
+			if typed, _ := typedWhileHeld(td); len(typed) == 0 {
+				continue
+			}
 		}
 		at := parseRFC3339(sum.Hold.ContinuesAt)
 		if !at.After(now) {

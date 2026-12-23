@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -411,5 +412,77 @@ func TestSteeredTurnKeepsItsCommandsResult(t *testing.T) {
 	}
 	if steps[1].Status != "ok" || steps[1].Output != "kept" {
 		t.Fatalf("a finished command changed: %+v", steps[1])
+	}
+}
+
+// A command shows what it printed, never its description. The fake sends what
+// Claude Code 2.1.332 sent for a command in the foreground that a steer
+// arrived beside, and for one started in the background.
+func TestACommandShowsItsOutputAndNotItsDescription(t *testing.T) {
+	outFile := filepath.Join(t.TempDir(), "task.output")
+	script := `#!/usr/bin/env python3
+import json, sys
+OUT = ` + strconv.Quote(outFile) + `
+def emit(o):
+    o["session_id"] = "sess-out"
+    print(json.dumps(o), flush=True)
+def bash(i, d, bg):
+    emit({"type": "assistant", "message": {"id": "m-" + i, "content": [{"type": "tool_use", "id": i, "name": "Bash", "input": {"command": "sleep 1 && echo x", "description": d}}]}})
+    emit({"type": "system", "subtype": "task_started", "task_id": "task-" + i, "tool_use_id": i, "description": d, "is_backgrounded": bg, "task_type": "local_bash"})
+def result(i, text, **extra):
+    emit(dict({"type": "user", "message": {"role": "user", "content": [{"tool_use_id": i, "type": "tool_result", "content": text, "is_error": False}]}}, **extra))
+n = 0
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") != "user":
+        continue
+    n += 1
+    if n == 1:
+        bash("fg", "Sleep then echo hey2", False)
+        continue
+    emit({"type": "system", "subtype": "task_notification", "task_id": "task-fg", "tool_use_id": "fg", "status": "completed", "output_file": "", "summary": "Sleep then echo hey2"})
+    result("fg", "hey2", tool_use_result={"stdout": "hey2"})
+    bash("bg", "Sleep then echo hey3", True)
+    result("bg", "Command running in background with ID: task-bg. Output is being written to: " + OUT, tool_use_result={"stdout": "", "backgroundTaskId": "task-bg"})
+    open(OUT, "w").write("hey3\n")
+    emit({"type": "system", "subtype": "task_notification", "task_id": "task-bg", "tool_use_id": "bg", "status": "completed", "output_file": OUT, "summary": "Background command \"Sleep then echo hey3\" completed (exit code 0)"})
+    emit({"type": "assistant", "message": {"id": "m-end", "content": [{"type": "text", "text": "both ran"}]}})
+    emit({"type": "result", "is_error": False, "result": "both ran"})
+`
+	installFakePersistentClaude(t, script)
+	repoDir, homeDir := t.TempDir(), t.TempDir()
+	broker := NewEventBroker()
+	fleet := NewFleetManager(repoDir, homeDir, false, broker)
+	runner := NewThreadRunner(fleet, NewGovernanceManager(fleet.LocalSlug(), false, broker), NewTranscriptScanner(homeDir), broker, false)
+	t.Cleanup(runner.Close)
+	ctx, machine := context.Background(), fleet.LocalSlug()
+	td, err := runner.CreateThread(ctx, machine, CreateThreadRequest{Agent: AgentClaude, AccessMode: AccessFull, Worktree: repoDir, Prompt: "run both"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() ThreadDetail {
+		t.Helper()
+		d, err := runner.GetThread(ctx, machine, td.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(get().Turns[0].Steps) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the command never started")
+		}
+	}
+	if _, err := runner.SendMessage(ctx, machine, td.ID, SendMessageRequest{Text: "and this", Mode: "steer"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRunnerThreadIdle(t, runner, machine, td.ID, 10*time.Second)
+	steps := get().Turns[0].Steps
+	if len(steps) != 1 || steps[0].Status != "ok" || steps[0].Output != "hey2" {
+		t.Fatalf("the command beside the steer: %+v", steps)
+	}
+	later := get().Turns[1].Steps
+	if len(later) != 1 || later[0].Status != "ok" || later[0].Output != "hey3" {
+		t.Fatalf("the command in the background: %+v", later)
 	}
 }

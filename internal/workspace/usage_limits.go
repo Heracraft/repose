@@ -173,6 +173,7 @@ func (r *ThreadRunner) reportUsage(machine, threadID string, agent AgentKind, wi
 	r.mu.Unlock()
 	if changed {
 		r.publishUsage(machine)
+		r.usageChangedForGoals(machine)
 	}
 }
 

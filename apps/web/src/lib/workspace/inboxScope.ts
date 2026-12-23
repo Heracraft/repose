@@ -16,9 +16,12 @@ export type InboxScope =
 export function resolveInboxScope(
 	scope: InboxScope,
 	groups: readonly ThreadGroup[],
-	machineSlugs: readonly string[]
+	machineSlugs: readonly string[],
+	/** Groups that have left the lists (a finished goal with every thread done). */
+	leftGroupIds?: ReadonlySet<string>
 ): InboxScope {
 	if (scope.kind === 'group' && !groups.some((g) => g.id === scope.id)) return { kind: 'all' };
+	if (scope.kind === 'group' && leftGroupIds?.has(scope.id)) return { kind: 'all' };
 	// An empty fleet means it has not loaded yet, so keep the saved machine.
 	if (scope.kind === 'machine' && machineSlugs.length > 0 && !machineSlugs.includes(scope.slug)) {
 		return { kind: 'all' };

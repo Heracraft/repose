@@ -449,11 +449,7 @@
 					onclick={() =>
 						void workspaceStore.selectThread(approval.machine, approval.subagent_thread_id!)}
 				>
-					Subagent: {approval.subagent_role || approval.subagent_title || 'subagent'}{approval.subagent_title &&
-					approval.subagent_role &&
-					approval.subagent_title.toLowerCase() !== approval.subagent_role.toLowerCase()
-						? ` · ${approval.subagent_title}`
-						: ''}
+					From: {approval.subagent_title || approval.subagent_role || 'subagent'}
 				</button>
 			{:else if source}
 				{#if source.onopen}

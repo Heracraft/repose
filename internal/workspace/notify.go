@@ -144,6 +144,15 @@ func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePrefe
 		p.WaitAtLimit = *patch.WaitAtLimit
 		changed = true
 	}
+	if patch.UsageReserve != nil {
+		if v := *patch.UsageReserve; v != 0 && v != 10 && v != 20 && v != 30 {
+			return MachinePreferences{}, errors.New("invalid usage_reserve: use 0, 10, 20 or 30")
+		}
+		if p.UsageReserve != *patch.UsageReserve {
+			p.UsageReserve = *patch.UsageReserve
+			changed = true
+		}
+	}
 	if patch.DefaultAgent != nil {
 		ag := AgentKind(strings.ToLower(strings.TrimSpace(string(*patch.DefaultAgent))))
 		if ag != "" && !isValidAgentKind(ag) {
@@ -221,6 +230,20 @@ func (n *WorkspaceNotifier) NotifyTurnFailed(ctx context.Context, machine, threa
 	}
 	msg := fmt.Sprintf("Repose Workspace: %s stopped a run on an error", safeMachine)
 	return n.dispatchIfEligible(ctx, machine, threadID, []string{msg})
+}
+
+// NotifyGoal is the one alert a goal sends for itself: it finished, or it
+// stands still with steps open. A question has its own alert. The goal's words
+// stay out of it.
+func (n *WorkspaceNotifier) NotifyGoal(ctx context.Context, machine, lead string, finished bool) (bool, error) {
+	safeMachine := sanitizeNotifyMachine(machine)
+	if safeMachine == "" {
+		return false, nil
+	}
+	if finished {
+		return n.dispatchIfEligible(ctx, machine, "goal finished "+lead, []string{"--done", fmt.Sprintf("Repose Workspace: a goal on %s is finished", safeMachine)})
+	}
+	return n.dispatchIfEligible(ctx, machine, "goal stopped "+lead, []string{fmt.Sprintf("Repose Workspace: a goal on %s stopped with steps open", safeMachine)})
 }
 
 // NotifyUsageLimit sends an away notification when an account ran out. It names
@@ -392,6 +415,9 @@ func (n *WorkspaceNotifier) loadPrefsLocked() {
 			p.DefaultModel = ""
 		}
 		p.DefaultEffort = normalizeEffort(p.DefaultEffort)
+		if v := p.UsageReserve; v != 10 && v != 20 && v != 30 {
+			p.UsageReserve = 0
+		}
 		n.prefs[slug] = p
 	}
 }

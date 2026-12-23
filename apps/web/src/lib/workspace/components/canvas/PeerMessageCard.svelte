@@ -34,11 +34,18 @@
 		return undefined;
 	});
 
-	let senderName = $derived(
-		origin.from_name || matchedPeer?.name || origin.from_id || 'Peer agent'
-	);
 	let senderBranch = $derived(origin.from_branch || matchedPeer?.branch || '');
 	let senderThreadId = $derived(origin.from_thread_id || matchedPeer?.thread_id || '');
+	// A thread is called by its title, as in the rail; the relay's name is a cut slug of it.
+	let senderTitle = $derived(
+		senderThreadId
+			? workspaceStore.threads.find((t) => t.id === senderThreadId && (!machine || t.machine === machine))
+					?.title
+			: undefined
+	);
+	let senderName = $derived(
+		senderTitle || origin.from_name || matchedPeer?.name || origin.from_id || 'Peer agent'
+	);
 
 	let verb = $derived(
 		origin.is_spawn

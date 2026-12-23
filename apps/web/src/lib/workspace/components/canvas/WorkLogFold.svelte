@@ -1,14 +1,18 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { toast } from 'svelte-sonner';
+	import * as api from '$lib/workspace/api';
 	import {
 		computeInlineEditDiff,
 		renderDiffLineHtml,
 		type ComputedDiff
 	} from '$lib/workspace/diff';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { highlightCode, highlightLine } from '$lib/workspace/highlight';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
+	import { goalCommandLine } from '$lib/workspace/goalTranscript';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { ListeningPort, ToolStep } from '$lib/workspace/types';
+	import type { ListeningPort, ThreadSummary, ToolStep } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
 	let {
@@ -238,8 +242,45 @@
 		return pick.length > 140 ? `${pick.slice(0, 140)}…` : pick;
 	}
 
+	/** The thread a delegated subagent runs in, as the list has it now. */
+	function delegatedThread(step: ToolStep): ThreadSummary | undefined {
+		if (!step.thread_id) return undefined;
+		const machine = workspaceStore.activeMachineSlug;
+		return workspaceStore.threads.find((t) => t.id === step.thread_id && t.machine === machine);
+	}
+
 	function effectiveSubagentStatus(step: ToolStep): 'running' | 'ok' | 'error' {
+		const t = delegatedThread(step);
+		if (t) {
+			if (t.status === 'working' || t.status === 'needs_you') return 'running';
+			return t.status === 'error' ? 'error' : 'ok';
+		}
 		return step.subagent_status ?? step.status;
+	}
+
+	/** How long its first turn ran. A thread you wrote to later has no one duration. */
+	function delegatedDuration(t: ThreadSummary | undefined): number | undefined {
+		if (!t?.created_at || t.turn_count > 1) return undefined;
+		return Date.parse(t.updated_at) - Date.parse(t.created_at);
+	}
+
+	function openDelegated(step: ToolStep): void {
+		const machine = workspaceStore.activeMachineSlug;
+		if (step.thread_id && machine) void workspaceStore.selectThread(machine, step.thread_id);
+	}
+
+	let stopping = $state<Record<string, boolean>>({});
+	async function stopDelegated(threadId: string): Promise<void> {
+		const machine = workspaceStore.activeMachineSlug;
+		if (!machine || stopping[threadId]) return;
+		stopping = { ...stopping, [threadId]: true };
+		try {
+			await api.cancelTurn(machine, threadId);
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'Could not stop the subagent'));
+		} finally {
+			stopping = { ...stopping, [threadId]: false };
+		}
 	}
 
 	function flattenSubsteps(substeps?: ToolStep[]): (ToolStep & { _rolePrefix?: string })[] {
@@ -440,6 +481,15 @@
 			case 'bash': {
 				const summary = (step.summary ?? '').trim();
 				const cmd = bashCommandText(step);
+				// The lead's own goal commands read as what they did; the goal's page shows the rest.
+				const goalLine = goalCommandLine(cmd || step.label, isRunning);
+				if (goalLine) {
+					// Quiet, like "Ran 2 commands": only a decision's own words stand out.
+					const at = goalLine.indexOf(': ');
+					return at > 0
+						? { verb: goalLine.slice(0, at), primary: goalLine.slice(at + 2), meta: '', fullTitle: goalLine }
+						: { verb: goalLine, primary: '', meta: '', fullTitle: goalLine };
+				}
 				if (summary) {
 					return {
 						verb: '',
@@ -553,7 +603,25 @@
 			}
 		}
 
-		const running = streaming && !paused ? list.find((s) => s.status === 'running') : undefined;
+		const live = streaming && !paused;
+		const running = live
+			? list.find((s) => s.status === 'running' && s.kind !== 'subagent')
+			: undefined;
+		// Their rows name them, so the head counts them.
+		const subsRunning = live
+			? list.filter((s) => s.kind === 'subagent' && effectiveSubagentStatus(s) === 'running').length
+			: 0;
+		if (!running && subsRunning > 0) {
+			return {
+				verb: `${subsRunning} ${subsRunning === 1 ? 'subagent' : 'subagents'} working`,
+				primary: '',
+				tail: `${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
+				deltaAdd,
+				deltaDel,
+				hasError: failCount > 0,
+				shimmer: true
+			};
+		}
 		if (running) {
 			const rt = stepRowTitle(running, duplicateBasenames);
 			const activeText =
@@ -955,7 +1023,10 @@
 {/snippet}
 
 {#snippet renderStepItem(step: ToolStep & { _rolePrefix?: string }, nested: boolean, standalone: boolean)}
-	{@const expandable = hasDetail(step)}
+	{@const child = delegatedThread(step)}
+	{@const opensThread = Boolean(child)}
+	{@const expandable = !opensThread && hasDetail(step)}
+	{@const durMs = child ? delegatedDuration(child) : step.duration_ms}
 	{@const diffStep = isDiffStep(step)}
 	{@const stepDiff = diffStep ? getStepDiff(step) : null}
 	{@const stepOpen = Boolean(openSteps[step.id])}
@@ -982,17 +1053,21 @@
 			<button
 				type="button"
 				class="step-trigger ws-interactive"
-				disabled={!expandable}
+				disabled={!expandable && !opensThread}
 				aria-expanded={expandable ? stepOpen : undefined}
-				title={titleParts.fullTitle}
+				title={opensThread ? 'Open its thread' : titleParts.fullTitle}
+				data-testid={opensThread ? 'delegated-subagent-row' : undefined}
 				onclick={() => {
-					if (expandable) toggleStep(step.id);
+					if (opensThread) openDelegated(step);
+					else if (expandable) toggleStep(step.id);
 				}}
 			>
 				{#if !standalone || isSubagent || isThink}
 					<span class="step-icon" class:is-running={isRunning}>
 						{#if subStatus === 'error'}
 							<span class="step-err-icon"><Icons name="alert" size={13} /></span>
+						{:else if child?.status === 'needs_you'}
+							<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
 						{:else if isSubagent && isRunning}
 							<span class="ws-arc-spinner" aria-hidden="true"></span>
 						{:else}
@@ -1009,9 +1084,9 @@
 						<span class="think-preview">{thinkPreview}</span>
 					{/if}
 				{:else if isSubagent}
-					{@const liveSubHint = isRunning && !stepOpen ? (step.summary || (latestSub?.label ? formatStepLabel(latestSub.label) : '')) : ''}
+					{@const liveSubHint = isRunning && !stepOpen ? (child ? (child.status === 'needs_you' ? 'Asks you' : (child.status_line ?? '')) : step.summary || (latestSub?.label ? formatStepLabel(latestSub.label) : '')) : ''}
 					<span class="step-primary" class:ws-text-shimmer={isRunning}>
-						{formatStepLabel(step.label)}
+						{child?.title || formatStepLabel(step.label)}
 					</span>
 					{#if step.subagent_role}
 						<span class="subagent-role">{step.subagent_role}</span>
@@ -1061,16 +1136,32 @@
 					<span class="step-failed">Failed</span>
 				{/if}
 
-				{#if step.duration_ms && step.duration_ms > 0 && (!standalone || isSubagent)}
-					<span class="step-dur ws-tabular">{formatDuration(step.duration_ms)}</span>
+				{#if durMs && durMs > 0 && (!standalone || isSubagent)}
+					<span class="step-dur ws-tabular">{formatDuration(durMs)}</span>
 				{/if}
 
 				{#if expandable}
 					<span class="step-chev" aria-hidden="true">
 						<Icons name={stepOpen ? 'chevron-down' : 'chevron-right'} size={12} />
 					</span>
+				{:else if opensThread}
+					<!-- Goes to its thread; a chevron opens a row in place. -->
+					<span class="step-chev" aria-hidden="true"><Icons name="arrow-right" size={12} /></span>
 				{/if}
 			</button>
+
+			{#if child && child.status === 'working'}
+				<button
+					type="button"
+					class="step-stop ws-interactive"
+					title="Stop"
+					aria-label={`Stop ${child.title}`}
+					disabled={stopping[child.id]}
+					onclick={() => void stopDelegated(child.id)}
+				>
+					<Icons name="stop" size={11} />
+				</button>
+			{/if}
 
 			{@render appChips(ports)}
 		</div>
@@ -1473,6 +1564,56 @@
 		white-space: pre-wrap;
 		overflow-wrap: anywhere;
 		word-break: break-word;
+	}
+
+	/* Stop shows with the pointer or the keyboard on the row; its thread has it always. */
+	.step-row {
+		position: relative;
+	}
+	.step-stop {
+		position: absolute;
+		top: 50%;
+		right: 30px;
+		transform: translateY(-50%);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 24px;
+		height: 24px;
+		flex: none;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		cursor: pointer;
+		opacity: 0;
+	}
+	/* It takes the duration's place, so nothing in the row moves. */
+	.step-row:hover .step-stop,
+	.step-stop:focus-visible {
+		opacity: 1;
+	}
+	.step-row:has(.step-stop):hover .step-dur,
+	.step-row:has(.step-stop:focus-visible) .step-dur {
+		visibility: hidden;
+	}
+	.step-stop:focus-visible {
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.step-stop:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	@media (hover: none) {
+		.step-stop {
+			display: none;
+		}
+		.step-row:has(.step-stop):hover .step-dur {
+			visibility: visible;
+		}
 	}
 
 	/* Subagent metadata */

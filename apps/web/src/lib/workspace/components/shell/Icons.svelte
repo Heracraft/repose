@@ -55,6 +55,7 @@
 		| 'info'
 		| 'compass'
 		| 'layers'
+		| 'flag'
 		| 'link'
 		| 'clipboard'
 		| 'maximize'
@@ -270,6 +271,9 @@
 	{:else if name === 'compass'}
 		<circle cx="8" cy="8" r="5.75" />
 		<polygon points="10.5,5.5 9,9 5.5,10.5 7,7" />
+	{:else if name === 'flag'}
+		<path d="M3.75 14V2.5" />
+		<path d="M3.75 3h8l-1.9 2.75L11.75 8.5h-8" />
 	{:else if name === 'layers'}
 		<path d="M8 2.25 13.5 5.5 8 8.75 2.5 5.5 8 2.25Z" />
 		<path d="M2.5 8.5 8 11.75 13.5 8.5" />

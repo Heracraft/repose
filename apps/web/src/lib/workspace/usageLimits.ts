@@ -197,7 +197,7 @@ function scopeName(agent: AgentKind | undefined, scope: string | undefined): str
 }
 
 /** True when a model's own window counts for this model. One that names no model is taken to. */
-function modelWindowCovers(named: string | undefined, model: string | undefined): boolean {
+export function modelWindowCovers(named: string | undefined, model: string | undefined): boolean {
 	return !named || !model || model.toLowerCase().includes(named.toLowerCase());
 }
 
@@ -503,12 +503,14 @@ export interface HeldRow {
 
 /** How a row says that its thread is held. Undefined when no hold is on the summary. */
 export function heldRow(
-	thread: Pick<ThreadSummary, 'hold' | 'status' | 'agent' | 'model'>,
+	thread: Pick<ThreadSummary, 'hold' | 'status' | 'agent' | 'model'> & Pick<Partial<ThreadSummary>, 'goal_hold'>,
 	nowMs: number,
 	opts: { clock?: ClockOpts; machineStopped?: boolean } = {}
 ): HeldRow | undefined {
 	const hold = threadHold(thread);
-	if (!hold || thread.status === 'working') return undefined;
+	if (thread.status === 'working') return undefined;
+	// A limit that refused the work says more than a goal's own gate, so it goes first.
+	if (!hold) return goalHeldRow(thread.goal_hold);
 	const { clock } = opts;
 	// A row has no room for a model's name; the card gives it.
 	const name = hold.window === 'model' ? 'Model limit' : capital(limitWindowLabel(hold.window));
@@ -538,6 +540,21 @@ export function heldRow(
 		};
 	}
 	return { short: 'Limit', line: `${name}, waiting for you`, needsPerson: true };
+}
+
+/**
+ * A thread in a goal whose next turn waits at one of the goal's gates
+ * (docs/interfaces/workspace-goals.md). Nothing refused the work, and it
+ * goes on by itself when the gate opens, so the row carries no mark.
+ */
+export function goalHeldRow(goalHold: ThreadSummary['goal_hold']): HeldRow | undefined {
+	if (goalHold === 'paused') {
+		return { short: 'Paused', line: 'Paused with its goal', needsPerson: false };
+	}
+	if (goalHold === 'reserve') {
+		return { short: 'Held', line: 'Held, because you keep part of this limit for yourself', needsPerson: false };
+	}
+	return undefined;
 }
 
 // ---------- Accounts, before the limit ----------

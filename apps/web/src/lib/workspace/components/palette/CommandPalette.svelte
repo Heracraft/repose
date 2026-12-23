@@ -14,6 +14,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { compactSnippetSegments, type HighlightSegment } from '$lib/workspace/threadSearch';
 	import type { Machine, MachineInspectorTab, ThreadSearchResult } from '$lib/workspace/types';
+	import { goalTitle } from '$lib/workspace/goals';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
 	type PaletteGroup =
@@ -237,8 +238,10 @@
 		}
 
 		// 3. Threads (non-internal, sorted most recent first with open threads prioritized)
+		// A goal's lead is listed as the goal, below, and not a second time as a thread.
+		const leads = new Set(workspaceStore.goals.map((g) => `${g.machine}:${g.lead_thread_id}`));
 		const recentThreads = workspaceStore.threads
-			.filter((th) => !isInternalSubagentThread(th.title))
+			.filter((th) => !isInternalSubagentThread(th.title) && !leads.has(`${th.machine}:${th.id}`))
 			.sort((a, b) => {
 				if (a.settled !== b.settled) return a.settled ? 1 : -1;
 				const aTs = Date.parse(a.updated_at);
@@ -318,6 +321,41 @@
 				icon: 'square-pen',
 				run: () => workspaceStore.startDraftThread()
 			},
+			...(workspaceStore.goalsSupportedOn(activeSlug)
+				? [
+						{
+							id: 'act:new-goal',
+							group: 'Actions' as const,
+							title: 'New goal',
+							subtitle: 'Hand an agent the work',
+							keywords: 'create start goal lead manager workstream delegate plan',
+							icon: 'flag' as const,
+							run: () => workspaceStore.openStartGoalDialog()
+						}
+					]
+				: []),
+			...(workspaceStore.goalsSupported
+				? [
+						{
+							id: 'act:goals',
+							group: 'Actions' as const,
+							title: 'All goals',
+							subtitle: 'Where each goal stands',
+							keywords: 'goals list overview progress steps keep usage reserve',
+							icon: 'flag' as const,
+							run: () => workspaceStore.openGoalList()
+						}
+					]
+				: []),
+			...workspaceStore.goals.map((goal) => ({
+				id: `goal:${goal.machine}:${goal.lead_thread_id}`,
+				group: 'Actions' as const,
+				title: workspaceStore.goalNameOf(goal) || goalTitle(goal),
+				subtitle: goal.now || 'Goal',
+				keywords: `goal ${goal.name} ${workspaceStore.goalNameOf(goal)} ${goal.text.slice(0, 200)}`,
+				icon: 'flag' as const,
+				run: () => workspaceStore.openGoal(goal.lead_thread_id, { machine: goal.machine })
+			})),
 			{
 				id: 'act:new-machine',
 				group: 'Actions',

@@ -76,6 +76,11 @@ function parseCssBlocks(css) {
 				i += 1;
 				continue;
 			}
+			// An escaped quote in a class name (`.\[data-x\=\"y\"\]`, which Tailwind writes) opens no string.
+			if (ch === '\\') {
+				i += 2;
+				continue;
+			}
 			if (ch === '/' && css[i + 1] === '*') {
 				const end = css.indexOf('*/', i + 2);
 				i = end === -1 ? n : end + 2;
@@ -107,6 +112,10 @@ function parseCssBlocks(css) {
 				}
 				if (ch === inStr) inStr = null;
 				i += 1;
+				continue;
+			}
+			if (ch === '\\') {
+				i += 2;
 				continue;
 			}
 			if (ch === '/' && css[i + 1] === '*') {
@@ -161,6 +170,11 @@ function splitSelectorList(prelude) {
 			} else if (ch === inStr) {
 				inStr = null;
 			}
+			continue;
+		}
+		if (ch === '\\' && i + 1 < prelude.length) {
+			i += 1;
+			cur += ch + prelude[i];
 			continue;
 		}
 		if (ch === '"' || ch === "'") {
@@ -520,6 +534,9 @@ async function main() {
 		}
 	}
 	const prunedCss = pruneUnreachableCss(rawCss, jsCorpus);
+	if (!prunedCss.css.includes('.ws-shell')) {
+		throw new Error('The pruned stylesheet has no .ws-shell rule; the CSS was not parsed to its end');
+	}
 	const minifiedCss = await esbuild.transform(prunedCss.css, {
 		loader: 'css',
 		minify: true,

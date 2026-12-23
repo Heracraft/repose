@@ -764,7 +764,8 @@ test.describe('Workspace inline thought-style peer disclosures (I-2347)', () => 
 			await expect(page.getByTestId('peer-fold-body')).toHaveCount(0);
 
 			await expect(msgDisclosure).toContainText('Message from');
-			await expect(msgDisclosure).toContainText('auth-builder');
+			// The sender's thread is called by its title, as in the rail (I-2655).
+			await expect(msgDisclosure).toContainText('Fix OAuth token refresh race');
 			await expect(sendCards.nth(0)).toContainText('Sent to');
 			await expect(sendCards.nth(0)).toContainText('auth-builder');
 			await expect(sendCards.nth(0)).toContainText('Queued');
@@ -853,7 +854,7 @@ test.describe('Workspace inline thought-style peer disclosures (I-2347)', () => 
 			await expect(page.getByTestId('peer-message-card')).toContainText('Reply from', {
 				timeout: 10_000
 			});
-			await expect(page.getByTestId('peer-message-card')).toContainText('conductor');
+			await expect(page.getByTestId('peer-message-card')).toContainText('Coordinate OAuth token refresh fix');
 			// Verify turn_ended agent_wait renders as quiet 1-line muted row, while timeout stays in WorkLogFold.
 			await expect(page.getByTestId('peer-wait-card')).toHaveCount(1);
 			await expect(page.getByTestId('peer-wait-card')).toContainText('perf-profiler');

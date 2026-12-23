@@ -173,7 +173,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-seg-thumb-border: rgba(17, 17, 19, 0.06);
 	--ws-selected-row-bg: #f2f4f7;
 	/* Select mode (I-2632): a selected row's fill, and the group a dragged thread will land in. */
-	--ws-bulk-row-bg: #e5e8ee;
+	--ws-bulk-row-bg: var(--ws-hover-rail);
 	--ws-drop-target-bg: rgba(17, 17, 19, 0.05);
 	--ws-drop-target-edge: rgba(17, 17, 19, 0.3);
 	--ws-user-bg: #f2f4f7;
@@ -456,7 +456,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-seg-thumb-bg: #22222b;
 		--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
 		--ws-selected-row-bg: #1e1e26;
-		--ws-bulk-row-bg: var(--ws-selected-row-bg);
+		--ws-bulk-row-bg: var(--ws-hover-rail);
 		--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
 		--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
 		--ws-user-bg: #191920;
@@ -692,7 +692,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-seg-thumb-bg: #22222b;
 	--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
 	--ws-selected-row-bg: #1e1e26;
-	--ws-bulk-row-bg: var(--ws-selected-row-bg);
+	--ws-bulk-row-bg: var(--ws-hover-rail);
 	--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
 	--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
 	--ws-user-bg: #191920;
@@ -3060,7 +3060,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	top: 11px;
 	left: 5px;
 	padding: 0;
-	background: var(--ws-bulk-row-bg);
+	background: var(--ws-pop-bg);
 }
 .ws-root .ws-bulk-drag-ghost-title {
 	min-width: 0;

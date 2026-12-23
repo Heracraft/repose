@@ -2,6 +2,8 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import FileInspector from './FileInspector.svelte';
+	import { getGitCommitShow, getGoalChanges } from '$lib/workspace/api';
+	import GoalCommit from '../goal/GoalCommit.svelte';
 	import MachineBrowserView from './MachineBrowserView.svelte';
 	import MachineInspector from './MachineInspector.svelte';
 	import PreviewInspector from './PreviewInspector.svelte';
@@ -17,6 +19,11 @@
 	const isPreview = $derived(rawMode === 'preview');
 	const isBrowser = $derived(rawMode === 'browser');
 	const isFile = $derived(rawMode === 'file');
+	// A step's proof that is a commit (goal/GoalPage.svelte). With none held, the pane has nothing to show.
+	const commit = $derived(rawMode === 'commit' ? workspaceStore.commitProof : null);
+	$effect(() => {
+		if (rawMode === 'commit' && !workspaceStore.commitProof) workspaceStore.inspectorMode = null;
+	});
 	const isDiff = $derived(workspaceStore.inspectorMode === 'diff');
 
 	// Diff inspector is intentionally hidden from workspace chrome; close quietly if ever triggered.
@@ -43,7 +50,7 @@
 	<aside
 		class="ws-inspector"
 		class:is-full={isFullWidth}
-		class:is-machine={!isPreview && !isBrowser && !isFile}
+		class:is-machine={!isPreview && !isBrowser && !isFile && !commit}
 		aria-label="Workspace inspector"
 		data-inspector-mode={rawMode}
 	>
@@ -66,6 +73,22 @@
 					fullWidth={isFullWidth}
 					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
 					onClose={showClose && !isMobile ? closeInspector : undefined}
+				/>
+			{:else if commit}
+				{@const c = commit}
+				<GoalCommit
+					sha={c.sha}
+					all={!!c.goalLead}
+					nowMs={workspaceStore.nowMs}
+					load={() =>
+						c.goalLead
+							? getGoalChanges(c.machine, c.goalLead)
+							: getGitCommitShow(c.machine, { sha: c.sha, worktree: c.worktree })}
+					{isMobile}
+					fullWidth={isFullWidth}
+					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
+					onClose={showClose && !isMobile ? closeInspector : undefined}
+					onOpenThread={() => void workspaceStore.selectThread(c.machine, c.threadId)}
 				/>
 			{:else}
 				<MachineInspector

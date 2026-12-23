@@ -124,32 +124,36 @@ type TriggerOrigin struct {
 }
 
 type ThreadSummary struct {
-	ID                string         `json:"id"`
-	ParentThreadID    string         `json:"parent_thread_id,omitempty"`
-	IsSubagent        bool           `json:"is_subagent,omitempty"`
-	SubagentRole      string         `json:"subagent_role,omitempty"`
-	Machine           string         `json:"machine"`
-	Title             string         `json:"title"`
-	Agent             AgentKind      `json:"agent"`
-	Model             string         `json:"model"`
-	Effort            EffortLevel    `json:"effort,omitempty"`
-	Worktree          string         `json:"worktree"`
-	Branch            string         `json:"branch"`
-	AccessMode        AccessMode     `json:"access_mode"`
-	Bucket            ThreadBucket   `json:"bucket"`
-	Status            string         `json:"status"`
-	StatusLine        string         `json:"status_line,omitempty"`
-	WaitingBackground bool           `json:"waiting_background,omitempty"`
-	Pinned            bool           `json:"pinned"`
-	Subscribed        bool           `json:"subscribed,omitempty"`
-	Settled           bool           `json:"settled"`
-	SpawnedBy         string         `json:"spawned_by,omitempty"`
-	TriggerOrigin     *TriggerOrigin `json:"trigger_origin,omitempty"`
-	DiffAdditions     int            `json:"diff_additions"`
-	DiffDeletions     int            `json:"diff_deletions"`
-	TurnCount         int            `json:"turn_count"`
-	ContextTokens     int64          `json:"context_tokens"`
-	OutputTokens      int64          `json:"output_tokens"`
+	ID                string       `json:"id"`
+	ParentThreadID    string       `json:"parent_thread_id,omitempty"`
+	IsSubagent        bool         `json:"is_subagent,omitempty"`
+	SubagentRole      string       `json:"subagent_role,omitempty"`
+	Machine           string       `json:"machine"`
+	Title             string       `json:"title"`
+	Agent             AgentKind    `json:"agent"`
+	Model             string       `json:"model"`
+	Effort            EffortLevel  `json:"effort,omitempty"`
+	Worktree          string       `json:"worktree"`
+	Branch            string       `json:"branch"`
+	AccessMode        AccessMode   `json:"access_mode"`
+	Bucket            ThreadBucket `json:"bucket"`
+	Status            string       `json:"status"`
+	StatusLine        string       `json:"status_line,omitempty"`
+	WaitingBackground bool         `json:"waiting_background,omitempty"`
+	Pinned            bool         `json:"pinned"`
+	Subscribed        bool         `json:"subscribed,omitempty"`
+	Settled           bool         `json:"settled"`
+	// SpawnedBy is the thread whose agent started this one, by thread id
+	// (thr-...). An agent outside Workspace, in a tmux pane, has no thread: its
+	// relay peer id stands there. Empty on a thread a person started. The
+	// spawn caps count it (I-2632), and a goal finds its workers by it (I-2650).
+	SpawnedBy     string         `json:"spawned_by,omitempty"`
+	TriggerOrigin *TriggerOrigin `json:"trigger_origin,omitempty"`
+	DiffAdditions int            `json:"diff_additions"`
+	DiffDeletions int            `json:"diff_deletions"`
+	TurnCount     int            `json:"turn_count"`
+	ContextTokens int64          `json:"context_tokens"`
+	OutputTokens  int64          `json:"output_tokens"`
 	// These four are always sent: 0 or false means the agent has not said or
 	// cannot, a missing field means an older daemon
 	// (docs/interfaces/workspace-compaction.md).
@@ -161,8 +165,13 @@ type ThreadSummary struct {
 	Usage []UsageWindow `json:"usage,omitempty"`
 	// Hold is set while a usage limit keeps the thread waiting
 	// (docs/interfaces/workspace-usage-limits.md).
-	Hold      *UsageHold `json:"hold,omitempty"`
-	UpdatedAt string     `json:"updated_at"`
+	Hold *UsageHold `json:"hold,omitempty"`
+	// GoalLead is the lead of the goal the thread belongs to, its own id on
+	// the lead. GoalHold is "paused" or "reserve" while a turn waits at the
+	// goal's gate (docs/interfaces/workspace-goals.md).
+	GoalLead  string `json:"goal_lead,omitempty"`
+	GoalHold  string `json:"goal_hold,omitempty"`
+	UpdatedAt string `json:"updated_at"`
 	// CreatedAt, UnsettledAt and RailPosition place the thread in the
 	// Workspace rail; agent activity never changes them (DECISIONS I-2621).
 	CreatedAt    string  `json:"created_at,omitempty"`
@@ -644,7 +653,8 @@ type CreateThreadRequest struct {
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
 	// SpawnedBy is set only by the internal relay bridge (never trusted from
 	// browser HTTP callers) so delegate_task can bound agent-spawned threads
-	// independently of user-created sidebar threads (I-2632).
+	// independently of user-created sidebar threads (I-2632). It is the
+	// caller's thread id, or its relay peer id when the caller has no thread.
 	SpawnedBy string `json:"-"`
 }
 
@@ -828,9 +838,13 @@ type MachinePreferences struct {
 	DefaultAgent             AgentKind   `json:"default_agent,omitempty"`
 	DefaultModel             string      `json:"default_model,omitempty"`
 	DefaultEffort            EffortLevel `json:"default_effort,omitempty"`
+	// UsageReserve is the percent of each account's limit that goals leave for
+	// the person: 0, 10, 20 or 30 (docs/interfaces/workspace-goals.md).
+	UsageReserve int `json:"usage_reserve"`
 }
 
 type MachinePreferencesPatch struct {
+	UsageReserve   *int         `json:"usage_reserve,omitempty"`
 	NotifyWhenAway *bool        `json:"notify_when_away,omitempty"`
 	WaitAtLimit    *bool        `json:"wait_at_limit,omitempty"`
 	DefaultAgent   *AgentKind   `json:"default_agent,omitempty"`

@@ -25,7 +25,7 @@ export type ApprovalDecision =
 	| 'submit'
 	| 'cancel';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
-export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff';
+export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff' | 'commit';
 export type RailGroupMode = 'machine' | 'groups' | 'recent';
 export type RailSortMode = 'updated_at' | 'created_at';
 export type MobileTab = 'inbox' | 'chat' | 'preview' | 'project';
@@ -70,6 +70,8 @@ export interface MachinePreferences {
 	default_effort?: EffortLevel | '';
 	/** Threads a usage limit stopped wait for the person. Absent from an older daemon. */
 	wait_at_limit?: boolean;
+	/** Percent of each account's limit that goals leave for the person: 0, 10, 20 or 30. */
+	usage_reserve?: number;
 }
 
 export interface ThreadSummary {
@@ -107,6 +109,12 @@ export interface ThreadSummary {
 	/** Set while a usage limit holds the thread (docs/interfaces/workspace-usage-limits.md). */
 	hold?: UsageHold;
 	compact_focus?: boolean;
+	/** The id of the thread that started this one through the agent relay, when one did. */
+	spawned_by?: string;
+	/** The lead of the goal this thread belongs to; its own id on the lead. */
+	goal_lead?: string;
+	/** A turn waits because the goal is paused, or because of the part of the limit kept for the person. */
+	goal_hold?: 'paused' | 'reserve';
 	output_tokens: number;
 	updated_at: string;
 	created_at?: string;
@@ -118,8 +126,6 @@ export interface ThreadSummary {
 	pr_number?: number;
 	pr_url?: string;
 	pr_state?: 'open' | 'draft' | 'merged' | 'closed';
-	/** The thread that spawned this one through the agent relay, when one did. */
-	spawned_by?: string;
 }
 
 export type BatchThreadAction = 'settle' | 'reopen' | 'delete';
@@ -127,6 +133,78 @@ export type BatchThreadAction = 'settle' | 'reopen' | 'delete';
 export interface BatchThreadsResponse {
 	succeeded: string[];
 	failed?: Array<{ id: string; error: string }>;
+}
+
+/** docs/interfaces/workspace-goals.md (DECISIONS I-2650). */
+export type GoalStepState = 'todo' | 'doing' | 'done' | 'blocked';
+
+export interface GoalStep {
+	id: string;
+	title: string;
+	state: GoalStepState;
+	thread_id?: string;
+	/** A commit, PR, URL or path. Always there on a done step. */
+	proof?: string;
+	/** On a done step: what the person now has, in plain words. On an open one: what it waits for. */
+	note?: string;
+	changed_at: string;
+}
+
+/** Something the person can open and look at, as the lead names it: the running page, a report. */
+export interface GoalOpenLink {
+	label: string;
+	url: string;
+}
+
+export interface GoalDecision {
+	id: string;
+	at: string;
+	what: string;
+	why: string;
+}
+
+/** Who does the work of a goal, when the person chose it (DECISIONS I-2653). */
+export interface GoalWorkers {
+	agent: AgentKind;
+	model?: string;
+	effort?: EffortLevel;
+}
+
+export interface Goal {
+	lead_thread_id: string;
+	machine: string;
+	text: string;
+	name: string;
+	now: string;
+	now_at?: string;
+	steps: GoalStep[];
+	/** Newest first. */
+	decisions: GoalDecision[];
+	/** The lead, then every thread it or its threads started. */
+	thread_ids: string[];
+	/** Absent while workers take after the lead. */
+	workers?: GoalWorkers;
+	/** What the lead says to look at, at most 3. */
+	links?: GoalOpenLink[];
+	/** Said by the lead as it finishes: what it ran, and what it did not do. */
+	tested?: string;
+	left_out?: string;
+	paused_at?: string;
+	finished_at?: string;
+	created_at: string;
+	updated_at: string;
+	revision: number;
+}
+
+export interface StartGoalRequest {
+	text: string;
+	agent?: AgentKind;
+	model?: string;
+	effort?: EffortLevel;
+	access_mode?: AccessMode;
+	worktree?: string;
+	thread_id?: string;
+	workers?: GoalWorkers;
 }
 
 export interface TriggerOrigin {
@@ -170,6 +248,8 @@ export interface ToolStep {
 	subagent_id?: string;
 	subagent_role?: string;
 	subagent_status?: 'running' | 'ok' | 'error';
+	/** Set in the browser on a delegated subagent's step: the thread it runs in. */
+	thread_id?: string;
 	substeps?: ToolStep[];
 	/** Set when kind is 'compaction'. */
 	compaction?: Compaction;
@@ -291,6 +371,8 @@ export interface QueuedMessage {
 	text: string;
 	attachments?: AttachmentRef[];
 	created_at: string;
+	/** Set on a message an agent sent: it waits here while a goal's gate is shut, and is not the person's to send or edit. */
+	peer_origin?: PeerOrigin;
 }
 
 export interface ThreadDetail extends ThreadSummary {
@@ -883,6 +965,8 @@ export interface WorkspaceEvent {
 		| 'ports.updated'
 		| 'agent_login.updated'
 		| 'usage.updated'
+		| 'goal.updated'
+		| 'goal.removed'
 		| 'daemon.restarting'
 		| 'resync.required'
 		| 'relay.message'

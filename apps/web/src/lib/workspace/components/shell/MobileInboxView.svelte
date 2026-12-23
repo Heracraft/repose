@@ -52,7 +52,10 @@
 		settleThreadsInBulk,
 		ThreadBulkSelect
 	} from '$lib/workspace/bulkSelect.svelte';
+	import { threadsWithoutSubagents } from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { goalProgress } from '$lib/workspace/goals';
+	import { finishedGoalGroupIds, goalForGroup } from '$lib/workspace/sidebarOrg';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
@@ -202,8 +205,10 @@
 		return 4;
 	}
 
+	let inboxThreads = $derived(threadsWithoutSubagents(workspaceStore.threads));
+
 	function threadsForMachine(slug: string): ThreadSummary[] {
-		const raw = workspaceStore.threads.filter(
+		const raw = inboxThreads.filter(
 			(t) => t.machine === slug && !t.settled && t.bucket !== 'settled'
 		);
 		return sortThreadsForRail(raw);
@@ -236,7 +241,7 @@
 	let stoppedMachines = $derived(splitMachines.stopped);
 
 	let allOpenThreads = $derived(
-		workspaceStore.threads.filter((t) => !t.settled && t.bucket !== 'settled')
+		inboxThreads.filter((t) => !t.settled && t.bucket !== 'settled')
 	);
 	let groupsView = $derived(
 		buildGroupsView(orgState.groups, allOpenThreads, '', statusCtx)
@@ -251,19 +256,63 @@
 		return menuGroups[targetIdx].pinned === menuGroups[idx].pinned;
 	}
 	// One attention-first list, narrowed from the header's title menu.
+	// A finished goal whose threads are all done has left the lists, as in the rail.
+	let leftGroups = $derived(
+		finishedGoalGroupIds(
+			orgState.groups,
+			workspaceStore.goals,
+			allOpenThreads,
+			(g) => workspaceStore.goalStateOf(g).kind === 'closed'
+		)
+	);
 	let scope = $derived(
 		resolveInboxScope(
 			inboxScope.scope,
 			orgState.groups,
-			workspaceStore.machines.map((m) => m.slug)
+			workspaceStore.machines.map((m) => m.slug),
+			leftGroups
 		)
 	);
-	let listThreads = $derived(threadsInScope(scope, workspaceStore.threads, orgState.groups));
+	// The inbox was on that group: it turns to All threads, and the title says so.
+	$effect(() => {
+		const saved = inboxScope.scope;
+		if (saved.kind === 'group' && leftGroups.has(saved.id)) setInboxScope({ kind: 'all' });
+	});
+
+	let listThreads = $derived(threadsInScope(scope, inboxThreads, orgState.groups));
+	// A group that holds a goal's lead carries the goal: one row above the list is the lead, and opens the goal.
+	let scopedGoal = $derived(
+		scope.kind === 'group'
+			? goalForGroup(
+					orgState.groups.find((g) => g.id === scope.id),
+					workspaceStore.goals
+				)
+			: undefined
+	);
+	let scopedLeadKey = $derived(
+		scopedGoal ? makeThreadKey(scopedGoal.machine, scopedGoal.lead_thread_id) : ''
+	);
+	let scopedGoalProgress = $derived(scopedGoal ? goalProgress(scopedGoal) : undefined);
+	let scopedGoalState = $derived(scopedGoal ? workspaceStore.goalStateOf(scopedGoal) : undefined);
+	let actionGroupGoal = $derived(
+		actionGroupId
+			? goalForGroup(
+					orgState.groups.find((g) => g.id === actionGroupId),
+					workspaceStore.goals
+				)
+			: undefined
+	);
 	let scopedMachine = $derived(scope.kind === 'machine' ? machineBySlug(scope.slug) : undefined);
 	let inboxAttention = $derived(
 		resolveCollapsedAttention(allOpenThreads, statusCtx, orphanApprovals.length)
 	);
-	let inboxShelves = $derived(buildInboxShelves(listThreads, statusCtx));
+	// In its goal's scope the lead has no row: the goal's row above the list is the lead.
+	let inboxShelves = $derived(
+		buildInboxShelves(
+			scopedLeadKey ? listThreads.filter((t) => threadKeyOf(t) !== scopedLeadKey) : listThreads,
+			statusCtx
+		)
+	);
 	let narrowed = $derived(scope.kind !== 'all');
 	// An approval with no thread belongs to a machine, so no group can claim it. All
 	// threads shows every card and a machine scope shows its own; any other scope keeps
@@ -911,6 +960,33 @@
 		onscroll={syncOverflow}
 	>
 		<div class="mob-inbox-body" class:has-bulk-bar={bulk.active && bulk.count > 0}>
+			{#if scopedGoal}
+				<button
+					type="button"
+					class="mob-goal-row ws-interactive"
+					data-testid="mob-goal-row"
+					aria-label={`Open goal ${workspaceStore.goalNameOf(scopedGoal)}`}
+					onclick={() =>
+						workspaceStore.openGoal(scopedGoal.lead_thread_id, { machine: scopedGoal.machine })}
+				>
+					<span class="mob-goal-glyph" aria-hidden="true"><Icons name="flag" size={14} /></span>
+					<span class="mob-goal-main">
+						<span class="mob-goal-state" data-attention={scopedGoalState?.attention ? 'true' : undefined}
+							>{scopedGoalState?.label}</span
+						>
+						{#if scopedGoal.now}
+							<span class="mob-goal-now">{scopedGoal.now}</span>
+						{/if}
+					</span>
+					{#if scopedGoalProgress?.label}
+						<span class="mob-goal-meta ws-tabular" data-testid="mob-goal-progress">
+							<span aria-hidden="true">{scopedGoalProgress.label}</span>
+							<span class="mob-vh">{scopedGoalProgress.spoken}</span>
+						</span>
+					{/if}
+					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
+				</button>
+			{/if}
 			{#if approvalsElsewhere > 0}
 				<button
 					type="button"
@@ -1069,7 +1145,7 @@
 						/>
 					</form>
 				{/if}
-				{#each groupsView.sections as sec (sec.group.id)}
+				{#each groupsView.sections.filter((s) => !leftGroups.has(s.group.id)) as sec (sec.group.id)}
 					<div
 						class="mob-scope-line"
 						class:is-current={sameScope(scope, { kind: 'group', id: sec.group.id })}
@@ -1299,6 +1375,20 @@
 							<Icons name={actionThread.settled ? 'refresh' : 'check'} size={15} />
 							<span>{actionThread.settled ? 'Reopen' : 'Mark done'}</span>
 						</button>
+						{#if !actionThread.settled && workspaceStore.goalsSupportedOn(actionThread.machine) && !workspaceStore.goalFor(actionThread.id)}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => {
+									const t = actionThread;
+									closeActionSheet();
+									workspaceStore.openStartGoalDialog({ threadId: t.id, machine: t.machine });
+								}}
+							>
+								<Icons name="flag" size={15} />
+								<span>Give it a goal</span>
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="mob-sheet-item ws-interactive"
@@ -1398,6 +1488,35 @@
 					</form>
 				{:else}
 					<div class="mob-sheet-list">
+						{#if actionGroupGoal}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => {
+									const goal = actionGroupGoal;
+									actionGroupId = null;
+									inboxScope.menuOpen = false;
+									workspaceStore.openGoal(goal.lead_thread_id, { machine: goal.machine });
+								}}
+							>
+								<Icons name="flag" size={15} />
+								<span>Open goal</span>
+							</button>
+						{:else if workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => {
+									const groupId = actionGroup.id;
+									actionGroupId = null;
+									inboxScope.menuOpen = false;
+									workspaceStore.openStartGoalDialog({ groupId });
+								}}
+							>
+								<Icons name="flag" size={15} />
+								<span>Give this group a goal</span>
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="mob-sheet-item ws-interactive"
@@ -1666,6 +1785,57 @@
 		flex: 1 1 auto;
 	}
 
+	/* The goal of the group the inbox shows: where it stands, and the way to its page. */
+	.mob-goal-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-height: 48px;
+		padding: 8px 16px;
+		border: 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 14px;
+		line-height: 1.35;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mob-goal-glyph,
+	.mob-goal-meta {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		color: var(--ws-ink-3);
+	}
+	.mob-goal-meta {
+		font-size: 12px;
+	}
+	.mob-goal-main {
+		flex: 1 1 auto;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+	}
+	.mob-goal-state {
+		font-weight: 600;
+	}
+	.mob-goal-state[data-attention='true'] {
+		color: var(--ws-status-approval);
+	}
+	.mob-goal-now {
+		color: var(--ws-ink-2);
+		font-size: 13px;
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+	}
+
 	.mob-cards {
 		display: flex;
 		flex-direction: column;
@@ -1728,7 +1898,6 @@
 	}
 	.mob-row-wrap.is-bulk-selected {
 		background: var(--ws-bulk-row-bg);
-		box-shadow: inset 2px 0 0 var(--ws-invert-bg);
 	}
 	.mob-row-wrap.is-selecting .mob-card-title {
 		transition: color 120ms var(--ws-ease-crisp);

@@ -538,6 +538,14 @@ func parseClaudeAskUserQuestion(rawInput json.RawMessage) ([]QuestionItem, error
 	return items, nil
 }
 
+// questionGoneText is what the person reads when they answer a question whose
+// agent no longer waits.
+const questionGoneText = "The agent that asked this has stopped, so your answer did not reach it. Tell it in the thread."
+
+// questionDismissedText is what an agent reads when the person closes its
+// question. No answer is not consent.
+const questionDismissedText = "The person closed the question without an answer. That is not a yes. Take the choice that can be undone, or leave that part out, and say which you did."
+
 // buildClaudeAskUserQuestionResponse constructs Claude Code's control_response
 // for AskUserQuestion, preserving origInput fields alongside `updatedInput.answers`.
 func buildClaudeAskUserQuestionResponse(
@@ -548,7 +556,7 @@ func buildClaudeAskUserQuestionResponse(
 	cancelled bool,
 ) []byte {
 	if cancelled || len(answers) == 0 {
-		return buildClaudeControlResponse(requestID, false, origInput, "Cancelled by user")
+		return buildClaudeControlResponse(requestID, false, origInput, questionDismissedText)
 	}
 	updatedInput := make(map[string]any)
 	if len(bytes.TrimSpace(origInput)) > 0 {

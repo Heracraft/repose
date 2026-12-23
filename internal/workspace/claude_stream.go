@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -531,22 +532,33 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 			}
 		case "task_notification":
 			var tn struct {
-				TaskID    string `json:"task_id"`
-				ToolUseID string `json:"tool_use_id"`
-				Status    string `json:"status"`
-				Summary   string `json:"summary"`
-				Usage     *struct {
+				TaskID     string `json:"task_id"`
+				ToolUseID  string `json:"tool_use_id"`
+				Status     string `json:"status"`
+				Summary    string `json:"summary"`
+				OutputFile string `json:"output_file"`
+				Usage      *struct {
 					DurationMs int64 `json:"duration_ms"`
 				} `json:"usage"`
 			}
 			if json.Unmarshal(line, &tn) == nil {
 				var emitStep *ToolStep
 				var ownerTID string
+				// A background command's output is in the file the CLI names
+				// here, and nowhere in the stream.
+				taskOutput := readClaudeTaskOutput(tn.OutputFile)
 				s.mu.Lock()
 				toolUseID := fallbackStr(tn.ToolUseID, s.taskToToolUse[tn.TaskID])
+				inBackground := s.asyncSubagents[toolUseID] || s.asyncBashTasks[toolUseID]
 				delete(s.asyncSubagents, toolUseID)
 				delete(s.asyncBashTasks, toolUseID)
-				if parent, ok := s.stepsByID[toolUseID]; ok {
+				parent, ok := s.stepsByID[toolUseID]
+				if ok && parent.Kind != "subagent" && !inBackground {
+					// A command in the foreground: its tool_result follows and
+					// holds the output. The summary here is its description.
+					ok = false
+				}
+				if ok {
 					stLow := strings.ToLower(strings.TrimSpace(tn.Status))
 					if stLow == "completed" || stLow == "ok" || stLow == "success" || stLow == "" {
 						parent.Status = "ok"
@@ -561,7 +573,12 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 						parent.DurationMs = tn.Usage.DurationMs
 					}
 					reply := strings.TrimSpace(fallbackStr(s.subagentText[toolUseID], cleanClaudeSubagentSummary(tn.Summary)))
-					if reply != "" {
+					if parent.Kind != "subagent" {
+						// The summary says that the command ended, not what it printed.
+						if taskOutput != "" {
+							parent.Output = taskOutput
+						}
+					} else if reply != "" {
 						parent.Output = truncateUTF8(reply, maxToolOutputLen)
 					}
 					if parent.Status == "error" && parent.ErrorMsg == "" {
@@ -923,6 +940,21 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		if json.Unmarshal(msg.Content, &blocks) != nil {
 			return
 		}
+		// The CLI can move a running command to the background. Its
+		// tool_result is then a note that it still runs, not its output.
+		var moved struct {
+			Result struct {
+				BackgroundTaskID string `json:"backgroundTaskId"`
+			} `json:"tool_use_result"`
+		}
+		if len(blocks) == 1 && json.Unmarshal(line, &moved) == nil && moved.Result.BackgroundTaskID != "" {
+			s.mu.Lock()
+			if step, ok := s.stepsByID[blocks[0].ToolUseID]; ok && step.Kind == "bash" {
+				s.asyncBashTasks[blocks[0].ToolUseID] = true
+				s.taskToToolUse[moved.Result.BackgroundTaskID] = blocks[0].ToolUseID
+			}
+			s.mu.Unlock()
+		}
 		for _, b := range blocks {
 			if b.Type != "tool_result" {
 				continue
@@ -1187,6 +1219,24 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		s.askContextUsage(s.endReqID)
 		s.endTimer = time.AfterFunc(claudeContextUsageTimeout, func() { s.finish(doneErr, false) })
 	}
+}
+
+// readClaudeTaskOutput reads what a background command printed from the file
+// a task_notification names. Anything but a plain file reads as nothing.
+func readClaudeTaskOutput(path string) string {
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	buf, _ := io.ReadAll(io.LimitReader(f, maxToolOutputLen))
+	return truncateUTF8(strings.TrimRight(string(buf), "\n"), maxToolOutputLen)
 }
 
 // claudeStreamProc owns one long-lived `claude -p --input-format stream-json --output-format stream-json`

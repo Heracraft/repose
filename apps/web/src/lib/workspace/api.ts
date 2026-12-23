@@ -22,6 +22,7 @@ import {
 } from './hosted';
 import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
+import type { CommitProof } from './goals';
 import type {
 	AccountUsage,
 	AgentKind,
@@ -61,6 +62,9 @@ import type {
 	GitShipResponse,
 	GitStageAction,
 	GitState,
+	Goal,
+	GoalWorkers,
+	GoalStepState,
 	HealthResponse,
 	LifecycleAction,
 	ListeningPort,
@@ -86,6 +90,7 @@ import type {
 	SlashCommandOption,
 	Snapshot,
 	SseStatus,
+	StartGoalRequest,
 	TerminalWindow,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
@@ -1777,6 +1782,142 @@ export function refreshUsage(machine: string): Promise<UsageAnswer | null> {
 	return usageRequest(machine, 'usage/refresh', 'POST');
 }
 
+// ---------- Goals (docs/interfaces/workspace-goals.md, DECISIONS I-2650) ----------
+
+/** Reads what a daemon sent as a goal; null when it is not one. */
+export function normalizeGoal(raw: unknown, machine?: string): Goal | null {
+	if (!raw || typeof raw !== 'object') return null;
+	const g = raw as Partial<Goal>;
+	if (typeof g.lead_thread_id !== 'string' || !g.lead_thread_id) return null;
+	const threadIds = coerceArray(g.thread_ids).filter((id): id is string => typeof id === 'string');
+	return {
+		...(g as Goal),
+		machine: machine || (typeof g.machine === 'string' ? g.machine : ''),
+		text: typeof g.text === 'string' ? g.text : '',
+		name: typeof g.name === 'string' ? g.name : '',
+		now: typeof g.now === 'string' ? g.now : '',
+		steps: coerceArray(g.steps).filter((s) => !!s && typeof s === 'object'),
+		decisions: coerceArray(g.decisions).filter((d) => !!d && typeof d === 'object'),
+		thread_ids: threadIds.includes(g.lead_thread_id) ? threadIds : [g.lead_thread_id, ...threadIds],
+		revision: typeof g.revision === 'number' ? g.revision : 0
+	};
+}
+
+function goalPath(machine: string, lead?: string, rest = ''): string {
+	return `/machines/${enc(machine)}/goals${lead ? `/${enc(lead)}` : ''}${rest}`;
+}
+
+async function goalWrite(
+	machine: string,
+	path: string,
+	method: 'POST' | 'PATCH' | 'PUT',
+	body?: unknown
+): Promise<Goal> {
+	const res = await machineRequest<{ goal?: unknown }>(machine, path, {
+		method,
+		body: body === undefined ? undefined : JSON.stringify(body),
+		timeoutMs: WRITE_REQUEST_TIMEOUT_MS
+	});
+	const goal = normalizeGoal(res?.goal, machine);
+	if (!goal) throw new WorkspaceApiError(502, 'The machine sent no goal back.', 'bad_goal');
+	return goal;
+}
+
+/** The machine's goals, or null from a daemon without them (404 or 405). */
+export async function listGoals(machine: string, signal?: AbortSignal): Promise<Goal[] | null> {
+	try {
+		const res = await machineRequest<{ goals?: unknown[] }>(machine, goalPath(machine), { signal });
+		// A stand-in or a proxy that answers `{}` to every GET is not a daemon with goals.
+		if (!res || !Array.isArray(res.goals)) return null;
+		return res.goals
+			.map((g) => normalizeGoal(g, machine))
+			.filter((g): g is Goal => g !== null);
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) return null;
+		throw err;
+	}
+}
+
+/** Starts a goal. With `thread_id` that thread leads it; without, the daemon makes the lead. */
+export async function startGoal(
+	machine: string,
+	body: StartGoalRequest
+): Promise<{ goal: Goal; thread: ThreadDetail }> {
+	const res = await machineRequest<{ goal?: unknown; thread: ThreadDetail }>(
+		machine,
+		goalPath(machine),
+		{ method: 'POST', body: JSON.stringify(body), timeoutMs: WRITE_REQUEST_TIMEOUT_MS }
+	);
+	const goal = normalizeGoal(res?.goal, machine);
+	if (!goal || !res?.thread) {
+		throw new WorkspaceApiError(502, 'The machine sent no goal back.', 'bad_goal');
+	}
+	return {
+		goal,
+		thread: applyCachedHostedImagePreviewsToThread(machine, normalizeThreadDetail(res.thread))
+	};
+}
+
+/** Left out, `workers` stays as it is; null lets workers take after the lead. */
+export function editGoal(
+	machine: string,
+	lead: string,
+	change: { text?: string; workers?: GoalWorkers | null }
+): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead), 'PATCH', change);
+}
+
+/** Everything committed in the lead's checkout since the goal began. */
+export function getGoalChanges(machine: string, lead: string): Promise<CommitProof> {
+	return machineRequest<CommitProof>(machine, goalPath(machine, lead, '/changes'));
+}
+
+export function pauseGoal(machine: string, lead: string): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/pause'), 'POST');
+}
+
+export function resumeGoal(machine: string, lead: string): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/resume'), 'POST');
+}
+
+/** Removes the goal. Its threads stay. */
+export async function removeGoal(machine: string, lead: string): Promise<void> {
+	await machineRequest<unknown>(machine, goalPath(machine, lead), {
+		method: 'DELETE',
+		timeoutMs: WRITE_REQUEST_TIMEOUT_MS
+	});
+}
+
+export interface GoalStepsWrite {
+	name?: string;
+	now: string;
+	steps: {
+		id?: string;
+		title: string;
+		state: GoalStepState;
+		thread_id?: string;
+		proof?: string;
+		note?: string;
+	}[];
+}
+
+/** The lead's own writes. The app has no control that calls them; they are here for tools and tests. */
+export function putGoalSteps(machine: string, lead: string, body: GoalStepsWrite): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/steps'), 'PUT', body);
+}
+
+export function addGoalDecision(
+	machine: string,
+	lead: string,
+	body: { what: string; why: string }
+): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/decisions'), 'POST', body);
+}
+
+export function finishGoal(machine: string, lead: string, now: string): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/finish'), 'POST', { now });
+}
+
 /** Goes on now from a usage limit, on the named agent or the thread's own. */
 export async function continueThread(
 	machine: string,
@@ -2056,6 +2197,19 @@ export async function getGitState(
 		{ signal }
 	);
 	return normalizeGitState(res);
+}
+
+/** One commit, for a goal step's proof (docs/interfaces/workspace-goals.md, "A commit as proof"). */
+export function getGitCommitShow(
+	machine: string,
+	params: { sha: string; worktree?: string },
+	signal?: AbortSignal
+): Promise<CommitProof> {
+	return machineRequest<CommitProof>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/git/commits/${enc(params.sha)}`, { worktree: params.worktree }),
+		{ signal }
+	);
 }
 
 export function getGitDiff(
@@ -2989,6 +3143,8 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'ports.updated',
 	'agent_login.updated',
 	'usage.updated',
+	'goal.updated',
+	'goal.removed',
 	'daemon.restarting',
 	'resync.required',
 	'relay.message',

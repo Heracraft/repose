@@ -71,3 +71,13 @@ describe('phone inbox scope', () => {
 		});
 	});
 });
+
+describe('a goal’s group that has left the lists', () => {
+	it('turns the inbox to every thread', () => {
+		const groups = [group('g1', [makeThreadKey('kanali', 'lead')]), group('g2', [])];
+		const scope = { kind: 'group' as const, id: 'g1' };
+		expect(resolveInboxScope(scope, groups, ['kanali'], new Set(['g1']))).toEqual({ kind: 'all' });
+		expect(resolveInboxScope(scope, groups, ['kanali'], new Set(['g2']))).toEqual(scope);
+		expect(resolveInboxScope(scope, groups, ['kanali'])).toEqual(scope);
+	});
+});

@@ -14,7 +14,7 @@ import {
 	applyRelayDeliveryUpdate,
 	canSteerPeer,
 	extractTurnSubagents,
-	formatDelegatedSubagentsHeading,
+	delegatedSubagentStep,
 	formatRelaySendError,
 	formatRelayTimestamp,
 	formatSubagentDuration,
@@ -29,11 +29,12 @@ import {
 	peerReachLabel,
 	peerStateLabel,
 	RELAY_TEXT_MAX_BYTES,
-	selectDelegatedSubagents,
+	railChildThreads,
+	threadsWithoutSubagents,
 	upsertRelayMessage,
 	validateRelaySendDraft
 } from './relayUi';
-import type { RelayMessage, RelayPeerAgent, ThreadSummary, Turn } from './types';
+import type { RelayMessage, RelayPeerAgent, ThreadSummary, Turn, ToolStep } from './types';
 
 function makeTurn(steps: Turn['steps']): Turn {
 	return {
@@ -653,14 +654,18 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 		expect(parsed?.body).toBe('Investigate refresh race and add tests.');
 	});
 
-	it('selects and summarizes active delegated subagents for a parent thread', () => {
-		const base: Omit<ThreadSummary, 'id' | 'title' | 'status' | 'bucket' | 'updated_at'> = {
+	describe('delegated subagents (I-2655)', () => {
+		const make = (id: string, over: Partial<ThreadSummary> = {}): ThreadSummary => ({
+			id,
+			title: id,
 			machine: 'alpha',
 			agent: 'codex',
 			model: 'gpt-5',
 			worktree: '/home/dev/repo',
 			branch: 'main',
 			access_mode: 'full',
+			status: 'idle',
+			bucket: 'ready',
 			pinned: false,
 			settled: false,
 			diff_additions: 0,
@@ -668,63 +673,72 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 			turn_count: 1,
 			context_tokens: 0,
 			output_tokens: 0,
-			parent_thread_id: 'thr-parent',
-			is_subagent: true,
-			subagent_role: 'research'
-		};
-		const threads: ThreadSummary[] = [
-			{
-				...base,
-				id: 'thr-done',
-				title: 'Done check',
-				status: 'idle',
-				bucket: 'ready',
-				updated_at: '2026-12-22T00:01:00Z'
-			},
-			{
-				...base,
-				id: 'thr-work',
-				title: 'Running tests',
-				status: 'working',
-				bucket: 'active',
-				subagent_role: 'tester',
-				updated_at: '2026-12-22T00:02:00Z'
-			},
-			{
-				...base,
-				id: 'thr-need',
-				title: 'Needs approval',
-				status: 'needs_you',
-				bucket: 'needs_you',
-				subagent_role: 'builder',
-				updated_at: '2026-12-22T00:00:30Z'
-			},
-			{
-				...base,
-				id: 'thr-settled',
-				title: 'Settled child',
-				status: 'idle',
-				bucket: 'settled',
-				settled: true,
-				updated_at: '2026-12-22T00:03:00Z'
-			},
-			{
-				...base,
-				id: 'thr-other-parent',
-				parent_thread_id: 'thr-other',
-				title: 'Unrelated child',
-				status: 'working',
-				bucket: 'active',
-				updated_at: '2026-12-22T00:04:00Z'
-			}
-		];
+			created_at: '2026-12-22T00:00:00Z',
+			updated_at: '2026-12-22T00:01:00Z',
+			...over
+		});
+		const child = (id: string, over: Partial<ThreadSummary> = {}) =>
+			make(id, { parent_thread_id: 'parent', is_subagent: true, ...over });
+		const working = { status: 'working', bucket: 'active' } as const;
+		const keyOf = (machine: string, id: string) => `${machine}:${id}`;
+		const ids = (list: ThreadSummary[] | undefined) => (list ?? []).map((t) => t.id);
 
-		const selected = selectDelegatedSubagents(threads, 'alpha', 'thr-parent');
-		expect(selected.map((t) => t.id)).toEqual(['thr-need', 'thr-work', 'thr-done']);
-		expect(formatDelegatedSubagentsHeading(selected)).toBe('1 subagent working · 1 needs you');
-		expect(formatDelegatedSubagentsHeading([threads[1], threads[0]])).toBe(
-			'1 subagent working · 1 done'
-		);
-		expect(formatDelegatedSubagentsHeading([threads[0]])).toBe('1 subagent done');
+		it('nests what works or waits, and the open one, oldest first', () => {
+			const threads = [
+				make('parent'),
+				child('late', { ...working, created_at: '2026-12-22T00:05:00Z' }),
+				child('asks', { status: 'needs_you', bucket: 'needs_you' }),
+				child('done'),
+				child('settled', { settled: true, bucket: 'settled' })
+			];
+			expect(ids(railChildThreads(threads, keyOf, 'alpha:parent')['alpha:parent'])).toEqual([
+				'asks',
+				'late'
+			]);
+			expect(ids(railChildThreads(threads, keyOf, 'alpha:done')['alpha:parent'])).toEqual([
+				'asks',
+				'done',
+				'late'
+			]);
+		});
+
+		it('keeps them out of a flat list, where an idle parent reads as working', () => {
+			const list = threadsWithoutSubagents([
+				make('parent'),
+				make('other'),
+				child('a', working),
+				child('b')
+			]);
+			expect(list.map((t) => [t.id, t.status])).toEqual([
+				['parent', 'working'],
+				['other', 'idle']
+			]);
+		});
+
+		it('turns a delegate_task call into a subagent step, except for a top-level thread', () => {
+			const call = (output: object | undefined, input: object = {}): ToolStep => ({
+				id: 's1',
+				kind: 'other',
+				label: 'repose-agents: Delegate task',
+				status: 'ok',
+				detail: JSON.stringify(input),
+				output: output && JSON.stringify(output)
+			});
+			expect(
+				delegatedSubagentStep(
+					call({ thread_id: 'thr-1', subagent: true, title: 'Review', agent: 'agy' })
+				)
+			).toMatchObject({
+				kind: 'subagent',
+				label: 'Review',
+				thread_id: 'thr-1',
+				subagent_role: 'Antigravity'
+			});
+			expect(delegatedSubagentStep(call({ thread_id: 'thr-2', title: 'Own thread' }))).toBeUndefined();
+			expect(delegatedSubagentStep(call(undefined, { top_level: true }))).toBeUndefined();
+			expect(
+				delegatedSubagentStep({ ...call(undefined), status: 'error', output: 'limit reached' })
+			).toMatchObject({ kind: 'subagent', subagent_status: 'error', error_msg: 'limit reached' });
+		});
 	});
 });

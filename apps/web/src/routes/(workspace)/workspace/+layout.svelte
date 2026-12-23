@@ -13,6 +13,7 @@
 		classifyHistoryTransition,
 		isWorkspaceHistoryEntry,
 		normalizeMobileTab,
+		readGoalLink,
 		ShallowHistoryStack,
 		type WorkspaceHistoryEntry,
 		type WorkspaceHistorySnapshot,
@@ -109,7 +110,8 @@
 				inspectorFullWidth: workspaceStore.inspectorFullWidth,
 				overlay,
 				transientId,
-				transientDepth
+				transientDepth,
+				goal: workspaceStore.goalHistoryKey
 			},
 			mobileQuery.current
 		);
@@ -221,7 +223,10 @@
 			if (disposed) return;
 			const initialPopout = workspaceHost.getPopoutTarget();
 			const initialMachine = initialPopout?.machine || page.params.machine || undefined;
-			const initialThread = initialPopout ? undefined : page.url.searchParams.get('thread') || undefined;
+			const initialGoal = initialPopout ? {} : readGoalLink(page.url.searchParams);
+			const initialThread = initialPopout
+				? undefined
+				: initialGoal.threadId || page.url.searchParams.get('thread') || undefined;
 			const initialInspector = initialPopout
 				? undefined
 				: normalizeInspectorMode(page.url.searchParams.get('inspector'));
@@ -246,7 +251,8 @@
 			void workspaceStore.init({
 				machine: initialMachine,
 				threadId: initialThread,
-				inspector: initialInspector
+				inspector: initialInspector,
+				goal: initialGoal.goal
 			});
 
 			const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts();
@@ -351,12 +357,13 @@
 		if (currentUrl === lastWrittenUrl) return;
 
 		const machine = nav.to?.params?.machine || undefined;
-		const threadId = url.searchParams.get('thread') || undefined;
+		const goalLink = readGoalLink(url.searchParams);
+		const threadId = goalLink.threadId || url.searchParams.get('thread') || undefined;
 		const inspector = normalizeInspectorMode(url.searchParams.get('inspector'));
 		lastWrittenUrl = currentUrl;
 
-		if (machine || threadId || inspector) {
-			void workspaceStore.syncFromUrl({ machine, threadId, inspector }).then(() => {
+		if (machine || threadId || inspector || goalLink.goal) {
+			void workspaceStore.syncFromUrl({ machine, threadId, inspector, goal: goalLink.goal }).then(() => {
 				const snap = captureSnapshot();
 				if (snap.machine) {
 					const entry = historyStack.reset(snap, undefined, mobileQuery.current);
@@ -379,6 +386,7 @@
 		void workspaceStore.machineInspectorTab;
 		void workspaceStore.activeFileTabId;
 		void workspaceStore.inspectorFullWidth;
+		void workspaceStore.goalHistoryKey;
 		void workspaceStore.paletteOpen;
 		void workspaceStore.projectSwitcherOpen;
 		void workspaceStore.newMachineModalOpen;

@@ -22,6 +22,9 @@ import (
 var version = "dev" // set by -ldflags at release
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "goal" {
+		os.Exit(runGoal(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	var (
 		addr              = flag.String("addr", "127.0.0.1:4173", "HTTP listen address (empty to disable TCP)")
 		previewAddr       = flag.String("preview-addr", "127.0.0.1:4174", "Origin-isolated preview server listen address (empty to disable)")
@@ -171,8 +174,9 @@ func main() {
 	// Only the daemon on the machine's own socket takes the name
 	// "repose-agent-login". Any other daemon gets a name of its own, so its
 	// kill-server at start cannot end the production daemon's live logins.
-	loginTmuxSocket, err := workspace.ResolveAgentLoginTmuxSocket(agentLoginSocketSource(
-		*loginSocket, explicit["agent-login-tmux-socket"], isolated, *socketFD, fdListener, *socketPath, *addr, *previewAddr))
+	loginSource := agentLoginSocketSource(
+		*loginSocket, explicit["agent-login-tmux-socket"], isolated, *socketFD, fdListener, *socketPath, *addr, *previewAddr)
+	loginTmuxSocket, err := workspace.ResolveAgentLoginTmuxSocket(loginSource)
 	if err != nil {
 		logger.Error("invalid --agent-login-tmux-socket", "event", "flag_invalid", "err", err)
 		os.Exit(1)
@@ -203,6 +207,7 @@ func main() {
 		AgentLoginTmuxSocket: loginTmuxSocket,
 		NoGuestdRelay:        isolated != "",
 		WakeSocket:           wakeSocket,
+		GoalCommand:          goalCommandFor(loginSource.MachineSocket, goalSocketPath(fdListener, *socketPath), *addr),
 	})
 
 	// No login attempt survives a restart: end the panes a previous daemon
@@ -417,4 +422,15 @@ func agentLoginSocketSource(flagValue string, flagSet bool, isolateDir string, s
 		MachineSocket: workspace.IsMachineWorkspaceSocket(unixPath) || (socketFD && fdPath == ""),
 		Listener:      workspace.AgentLoginListenerIdentity(unixPath, addr, previewAddr),
 	}
+}
+
+// goalSocketPath is the Unix socket an agent on this machine can reach the
+// daemon on, or "" when it has none.
+func goalSocketPath(fdListener net.Listener, socketPath string) string {
+	if fdListener != nil && fdListener.Addr() != nil && fdListener.Addr().Network() == "unix" {
+		if p := strings.TrimSpace(fdListener.Addr().String()); filepath.IsAbs(p) {
+			return p
+		}
+	}
+	return strings.TrimSpace(socketPath)
 }

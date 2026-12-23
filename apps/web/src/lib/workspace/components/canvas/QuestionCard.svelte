@@ -384,8 +384,13 @@
 			return;
 		}
 		if (e.key === 'Enter' && insideCard) {
-			// Let explicit buttons handle their own Enter click.
-			if (target instanceof HTMLButtonElement) return;
+			// Enter on the option already chosen confirms it: the next question, or the
+			// answer when the card is complete. On any other button Enter is that button's click.
+			if (target instanceof HTMLButtonElement) {
+				const chosen =
+					target.classList.contains('q-opt') && target.getAttribute('aria-checked') === 'true';
+				if (!chosen) return;
+			}
 			e.preventDefault();
 			e.stopPropagation();
 			advanceOrSubmit();
@@ -399,6 +404,9 @@
 				e.preventDefault();
 				e.stopPropagation();
 				selectOption(q, opts[idx]);
+				// Focus goes with the choice, so Enter confirms what the digit picked
+				// and not the option focus happened to rest on.
+				cardEl?.querySelectorAll<HTMLButtonElement>('.q-options .q-opt')[idx]?.focus();
 				return;
 			}
 			if (idx === opts.length && q.allow_other && opts.length > 0) {
@@ -749,6 +757,8 @@
 		min-width: 0;
 		max-width: 100%;
 		box-sizing: border-box;
+		container-type: inline-size;
+		container-name: qcard;
 	}
 
 	.q-head {
@@ -906,6 +916,15 @@
 		flex-direction: column;
 		gap: 5px;
 		min-width: 0;
+	}
+
+	/* A wide card (a goal's page) lays its options side by side, so a question is a few lines tall. */
+	@container qcard (min-width: 760px) {
+		.q-options {
+			display: grid;
+			grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+			gap: 6px;
+		}
 	}
 
 	.q-opt {

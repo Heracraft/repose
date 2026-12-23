@@ -5,6 +5,8 @@ export type SlashCommandCategory = 'thread' | 'mode' | 'workspace' | 'command' |
 export interface SlashCommandMeta {
 	name: string;
 	aliases?: string[];
+	/** Other tokens that find this in the menu and do not run it when they are sent. */
+	matches?: string[];
 	description: string;
 	category: SlashCommandCategory;
 	argHint?: string;
@@ -124,7 +126,7 @@ export function matchSlashCommands<T extends SlashCommandMeta>(
 	for (let i = 0; i < commands.length; i += 1) {
 		const c = commands[i];
 		const bare = c.name.slice(1).toLowerCase();
-		const aliases = (c.aliases ?? []).map((a) => a.slice(1).toLowerCase());
+		const aliases = [...(c.aliases ?? []), ...(c.matches ?? [])].map((a) => a.slice(1).toLowerCase());
 		const desc = c.description.toLowerCase();
 		const cat = c.category.toLowerCase();
 

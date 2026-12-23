@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { leadName } from '$lib/workspace/goals';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
@@ -1181,6 +1182,15 @@
 			run: () => workspaceStore.startDraftThread()
 		},
 		{
+			// `/goal` itself stays the agent's own: Claude and Codex each have one. Typing it finds this too.
+			name: '/new-goal',
+			matches: ['/goal'],
+			description: 'Start a goal, with steps and workers',
+			category: 'workspace',
+			argHint: '[what should get done]',
+			run: (arg) => workspaceStore.openStartGoalDialog({ text: arg.trim() || undefined })
+		},
+		{
 			name: '/done',
 			aliases: ['/settle'],
 			description: 'Mark current thread done',
@@ -1345,7 +1355,9 @@
 	// `/compact` is listed only for a thread whose agent can compact; typed anyway, it answers why not.
 	let slashMatches = $derived(
 		matchSlashCommands(allSlashCommands, workspaceStore.composerDraft).filter(
-			(c) => c.name !== '/compact' || offersCompact(activeThread)
+			(c) =>
+				(c.name !== '/compact' || offersCompact(activeThread)) &&
+				(c.name !== '/new-goal' || workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug))
 		)
 	);
 
@@ -2220,7 +2232,7 @@
 			e.key === 'ArrowUp' &&
 			workspaceStore.composerDraft.trim() === '' &&
 			attachments.length === 0 &&
-			(activeThread?.queue.length ?? 0) > 0
+			(activeThread?.queue.some((q) => !q.peer_origin) ?? false)
 		) {
 			e.preventDefault();
 			e.stopPropagation();
@@ -2501,6 +2513,8 @@
 		if (isWaitingBackground) return 'Message while background tasks run…';
 		if (manualCompacting) return 'Send next…';
 		if (queuesAtLimit) return 'Add to the queue…';
+		// A goal's page has this one field, and it goes to the goal's lead.
+		if (activeThread && workspaceStore.activeGoal) return `Message ${leadName(activeThread)}`;
 		if (isStreaming) return supportsLiveSteer || hasRunningBackgroundSubagents ? 'Send next or steer…' : 'Send next or interrupt…';
 		if (isTransitionalMachine && machineSlug) return `Draft a prompt while ${machineSlug} starts…`;
 		if (isRestingMachine && machineSlug)

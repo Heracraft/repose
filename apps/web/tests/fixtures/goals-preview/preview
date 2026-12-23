@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Goals in the real Workspace UI, on localhost, against a stand-in daemon.
+#
+#   preview up [--web PORT]     default 5790
+#   preview down [--web PORT]
+#
+#   http://localhost:PORT/            the journey: a strip of ten chapters
+#                                     above the app; each moves the stand-in's
+#                                     story to that point (strip.html)
+#   http://localhost:PORT/#all        the same frame on every state at once
+#   http://localhost:PORT/#heavy      one goal at its limits: 4000 characters,
+#                                     20 steps, 14 workers
+#   http://localhost:PORT/workspace   the app alone, on whatever the stand-in
+#                                     holds now (every state, when it starts)
+#
+# Three servers, each a systemd user unit, so they outlive the shell and the
+# Workspace thread that started them: the strip and proxy on PORT (front.mjs),
+# the dev server on PORT+1, the stand-in daemon on PORT+5 (daemon.mjs).
+#
+# Groups live in the browser in local mode. The strip writes them before the
+# app loads; a test does the same with what POST /api/v1/__chapter {n} answers
+# under `storage` (daemon.mjs).
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+WEB_ROOT=$(cd "$HERE/../../.." && pwd)
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+web=5790
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--web) web=$2; shift ;;
+	*) echo "preview: unknown argument: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+app=$((web + 1))
+daemon=$((web + 5))
+unit_front=goals-preview-front-$web
+unit_web=goals-preview-web-$web
+unit_daemon=goals-preview-daemon-$web
+
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+
+down() {
+	systemctl --user stop "$unit_front" "$unit_web" "$unit_daemon" 2>/dev/null || true
+	systemctl --user reset-failed "$unit_front" "$unit_web" "$unit_daemon" 2>/dev/null || true
+}
+
+wait_for() {
+	for _ in $(seq 300); do
+		curl -s -o /dev/null -m 2 "$1" && return 0
+		sleep 0.2
+	done
+	echo "preview: $1 did not answer. See: journalctl --user -u $unit_front -u $unit_web -u $unit_daemon" >&2
+	return 1
+}
+
+case "$cmd" in
+up)
+	down
+	systemd-run --user --quiet --unit="$unit_daemon" -p WorkingDirectory="$HERE" \
+		--setenv=PATH="$PATH" node "$HERE/daemon.mjs" "$daemon"
+	wait_for "http://127.0.0.1:$daemon/api/v1/health"
+	systemd-run --user --quiet --unit="$unit_web" -p WorkingDirectory="$WEB_ROOT" \
+		--setenv=PATH="$PATH" \
+		--setenv=REPOSE_WEB_DEV_PORT="$app" \
+		--setenv=REPOSE_WORKSPACE_PROXY_TARGET="http://127.0.0.1:$daemon" \
+		--setenv=PUBLIC_WORKSPACE_MODE=local \
+		/bin/bash -lc 'exec pnpm dev'
+	wait_for "http://127.0.0.1:$app/"
+	systemd-run --user --quiet --unit="$unit_front" -p WorkingDirectory="$HERE" \
+		--setenv=PATH="$PATH" node "$HERE/front.mjs" "$web"
+	wait_for "http://127.0.0.1:$web/"
+	echo "http://localhost:$web/"
+	;;
+down)
+	down
+	echo "preview: stopped"
+	;;
+*)
+	sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+	;;
+esac

@@ -197,6 +197,31 @@ export function isPeerSpawnToolStep(step: ToolStep | null | undefined): boolean 
 	);
 }
 
+/**
+ * A `delegate_task` call as a subagent's step, so the turn draws it as it draws the
+ * agent's own subagents: one kind of row for one kind of thing (DECISIONS I-2655).
+ * Undefined for a call that started a thread of its own (`top_level`).
+ */
+export function delegatedSubagentStep(step: ToolStep): ToolStep | undefined {
+	if (!isPeerSpawnToolStep(step)) return undefined;
+	const input = tryParseJSONRecord(step.detail) ?? tryParseJSONRecord(step.summary);
+	const result = tryParseJSONRecord(step.output);
+	if (input?.top_level === true || (result && result.subagent !== true)) return undefined;
+	const agent = pickStr(result, ['agent']) || pickStr(input, ['agent']);
+	return {
+		...step,
+		kind: 'subagent',
+		label: pickStr(result, ['title']) || pickStr(input, ['title']) || 'Subagent',
+		summary: undefined,
+		detail: pickStr(input, ['prompt']) || undefined,
+		output: undefined,
+		error_msg: step.status === 'error' ? step.error_msg || step.output : undefined,
+		subagent_role: agent ? formatPeerAgentKind(agent) : undefined,
+		subagent_status: step.status,
+		thread_id: pickStr(result, ['thread_id']) || undefined
+	};
+}
+
 export function isPeerWaitToolStep(step: ToolStep | null | undefined): boolean {
 	if (!step) return false;
 	if (step.kind && step.kind !== 'other') return false;
@@ -945,67 +970,60 @@ export function formatPeerAgentKind(kind: AgentKind | string): string {
 	return agentLabel(kind);
 }
 
-function delegatedSubagentRank(t: ThreadSummary): number {
-	if (t.status === 'needs_you' || t.bucket === 'needs_you') return 0;
-	if (t.status === 'working' || t.bucket === 'active') return 1;
-	if (t.status === 'error') return 2;
-	return 3;
+function isWorkingThread(t: ThreadSummary): boolean {
+	return t.status === 'working' || t.bucket === 'active';
 }
 
 /**
- * Selects active (non-settled) delegated child threads owned by `parentId` on
- * `machine`, ordered with needs-you and working subagents first, then most
- * recently updated.
+ * The delegated subagents the rail nests under each parent thread, by parent key: those that work
+ * or wait for the person, and the open one. A finished one stays in the turn that
+ * started it, so rows do not pile up. Oldest first, so a row keeps its place while its
+ * state changes.
  */
-export function selectDelegatedSubagents(
+export function railChildThreads(
 	threads: readonly ThreadSummary[],
-	machine: string | undefined,
-	parentId: string | undefined
-): ThreadSummary[] {
-	if (!machine || !parentId) return [];
-	return threads
-		.filter(
-			(t) =>
-				t.machine === machine &&
-				Boolean(t.is_subagent) &&
-				t.parent_thread_id === parentId &&
-				!t.settled &&
-				t.bucket !== 'settled'
-		)
-		.sort((a, b) => {
-			const ra = delegatedSubagentRank(a);
-			const rb = delegatedSubagentRank(b);
-			if (ra !== rb) return ra - rb;
-			return (b.updated_at || '').localeCompare(a.updated_at || '');
-		});
+	keyOf: (machine: string, threadId: string) => string,
+	activeKey: string | null | undefined
+): Record<string, ThreadSummary[]> {
+	const out: Record<string, ThreadSummary[]> = {};
+	for (const t of threads) {
+		if (!t.is_subagent || !t.parent_thread_id) continue;
+		const open = keyOf(t.machine, t.id) === activeKey;
+		const settled = t.settled || t.bucket === 'settled';
+		const live = isWorkingThread(t) || t.status === 'needs_you' || t.bucket === 'needs_you';
+		if (!open && (settled || !live)) continue;
+		(out[keyOf(t.machine, t.parent_thread_id)] ??= []).push(t);
+	}
+	for (const list of Object.values(out)) {
+		list.sort(
+			(a, b) =>
+				(a.created_at || '').localeCompare(b.created_at || '') || a.id.localeCompare(b.id)
+		);
+	}
+	return out;
 }
 
-export function formatDelegatedSubagentsHeading(children: readonly ThreadSummary[]): string {
-	const total = children.length;
-	if (total === 0) return '';
-	let working = 0;
-	let needsYou = 0;
-	let errored = 0;
-	for (const c of children) {
-		if (c.status === 'needs_you' || c.bucket === 'needs_you') needsYou++;
-		else if (c.status === 'working' || c.bucket === 'active') working++;
-		else if (c.status === 'error') errored++;
+/**
+ * The threads a flat list shows: delegated subagents stay with their parent, and a
+ * parent whose turn has ended reads as working while one of them does.
+ */
+export function threadsWithoutSubagents(threads: readonly ThreadSummary[]): ThreadSummary[] {
+	const working: Record<string, number> = {};
+	for (const t of threads) {
+		if (!t.is_subagent || !t.parent_thread_id || t.settled || !isWorkingThread(t)) continue;
+		const key = `${t.machine}:${t.parent_thread_id}`;
+		working[key] = (working[key] ?? 0) + 1;
 	}
-	const noun = (n: number) => (n === 1 ? 'subagent' : 'subagents');
-	if (needsYou > 0 && working > 0) {
-		return `${working} ${noun(working)} working · ${needsYou} needs you`;
+	const out: ThreadSummary[] = [];
+	for (const t of threads) {
+		if (t.is_subagent && t.parent_thread_id) continue;
+		const n = working[`${t.machine}:${t.id}`] ?? 0;
+		if (n === 0 || t.settled || t.status !== 'idle') {
+			out.push(t);
+			continue;
+		}
+		const status_line = `${n} ${n === 1 ? 'subagent' : 'subagents'} working`;
+		out.push({ ...t, status: 'working', bucket: 'active', status_line });
 	}
-	if (needsYou > 0) {
-		return `${needsYou} ${noun(needsYou)} needs you`;
-	}
-	if (working > 0) {
-		const done = total - working - errored;
-		return done > 0
-			? `${working} ${noun(working)} working · ${done} done`
-			: `${working} ${noun(working)} working`;
-	}
-	if (errored > 0) {
-		return `${total} ${noun(total)} · ${errored} failed`;
-	}
-	return `${total} ${noun(total)} done`;
+	return out;
 }

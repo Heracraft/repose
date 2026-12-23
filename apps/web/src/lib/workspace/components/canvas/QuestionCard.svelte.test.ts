@@ -257,6 +257,49 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 		cleanup();
 	});
 
+	it('a digit moves focus to the option it picks, and Enter there submits that option', async () => {
+		const approval = makeQuestionnaire({
+			id: 'apr-q-single',
+			questions: [makeQuestionnaire().questions![0]]
+		});
+		const { target, unmount: cleanup } = mountApproval(approval, true);
+		const options = () => Array.from(target.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
+
+		// Focus rests on the first option, as after tabbing into the card.
+		options()[0].focus();
+		options()[0].dispatchEvent(new KeyboardEvent('keydown', { key: '2', bubbles: true }));
+		flushSync();
+		expect(options()[1].getAttribute('aria-checked')).toBe('true');
+		expect(document.activeElement).toBe(options()[1]);
+
+		const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		options()[1].dispatchEvent(enter);
+		await Promise.resolve();
+		flushSync();
+		// The key was taken: it is not also a click that would pick again.
+		expect(enter.defaultPrevented).toBe(true);
+		expect(mockStore.submitQuestionnaire).toHaveBeenCalledWith('kanali', 'apr-q-single', {
+			q1: { selected: ['2'] }
+		});
+		cleanup();
+	});
+
+	it('leaves Enter on an option that is not chosen to pick it', () => {
+		const approval = makeQuestionnaire({
+			id: 'apr-q-single',
+			questions: [makeQuestionnaire().questions![0]]
+		});
+		const { target, unmount: cleanup } = mountApproval(approval, true);
+		const first = target.querySelector<HTMLButtonElement>('[role="radio"]')!;
+		first.focus();
+		const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+		first.dispatchEvent(enter);
+		flushSync();
+		expect(enter.defaultPrevented).toBe(false);
+		expect(mockStore.submitQuestionnaire).not.toHaveBeenCalled();
+		cleanup();
+	});
+
 	it('ignores global Option+Y / Option+N workspace shortcuts for pending questionnaires', () => {
 		const approval = makeQuestionnaire({ id: 'apr-q-single' });
 		mockStore.activePendingApprovals = [approval];

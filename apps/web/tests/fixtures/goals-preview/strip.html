@@ -1,0 +1,285 @@
+<!doctype html>
+<!--
+	The journey's strip. It sits above the app and is no part of it: it names
+	ten chapters, asks the stand-in daemon to move its story to one, writes the
+	groups that chapter's rail holds (they live in the browser in local mode),
+	and loads the real Workspace in the frame below. Nothing in the frame is
+	changed, so everything in it can be used by hand at every chapter.
+
+	A chapter is a link, /#4, so one can be sent to somebody. Each browser has
+	its own story: the strip keeps an id in a cookie, and the stand-in holds
+	one world per id, so a second viewer never moves the first one's chapter.
+-->
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>Goals</title>
+		<style>
+			:root {
+				color-scheme: light dark;
+				--bar: #f6f6f4;
+				--stage: #e4e4e0;
+				--ink: #1b1b19;
+				--muted: #6c6c66;
+				--line: #d6d6d0;
+				--hover: #e8e8e4;
+			}
+			@media (prefers-color-scheme: dark) {
+				:root {
+					--bar: #191918;
+					--stage: #0c0c0c;
+					--ink: #ecece8;
+					--muted: #96968f;
+					--line: #2d2d2b;
+					--hover: #262624;
+				}
+			}
+			html,
+			body {
+				height: 100%;
+				margin: 0;
+			}
+			body {
+				display: grid;
+				grid-template-rows: auto minmax(0, 1fr);
+				background: var(--stage);
+				color: var(--ink);
+				font: 13px/1 system-ui, -apple-system, 'Segoe UI', sans-serif;
+			}
+			nav {
+				display: flex;
+				align-items: center;
+				gap: 2px;
+				height: 38px;
+				padding: 0 8px;
+				background: var(--bar);
+				border-bottom: 1px solid var(--line);
+				white-space: nowrap;
+				overflow: hidden;
+			}
+			button,
+			nav a {
+				display: inline-flex;
+				align-items: center;
+				justify-content: center;
+				box-sizing: border-box;
+				text-decoration: none;
+				font: inherit;
+				color: var(--muted);
+				background: none;
+				border: 0;
+				border-radius: 4px;
+				height: 26px;
+				min-width: 26px;
+				padding: 0 7px;
+				cursor: pointer;
+				font-variant-numeric: tabular-nums;
+			}
+			button:hover,
+			nav a:hover {
+				background: var(--hover);
+				color: var(--ink);
+			}
+			button:focus-visible,
+			nav a:focus-visible {
+				outline: 2px solid var(--ink);
+				outline-offset: -2px;
+			}
+			nav a[aria-current='step'] {
+				background: var(--ink);
+				color: var(--bar);
+				font-weight: 600;
+				padding: 0 10px;
+			}
+			nav a span {
+				font-weight: 500;
+				margin-left: 7px;
+			}
+			/* Every chapter is named where there is room for ten names; below that, the current one. */
+			@media (max-width: 1199px) {
+				nav a:not([aria-current]) span {
+					display: none;
+				}
+			}
+			.arrow {
+				font-size: 15px;
+			}
+			#copy {
+				margin-left: auto;
+			}
+			#copy[hidden] {
+				display: none;
+			}
+			main {
+				display: grid;
+				min-height: 0;
+			}
+			iframe {
+				width: 100%;
+				height: 100%;
+				border: 0;
+				background: var(--bar);
+			}
+			main.phone {
+				place-items: center;
+				overflow: auto;
+			}
+			main.phone iframe {
+				width: 390px;
+				height: 844px;
+				outline: 1px solid var(--line);
+			}
+			@media (max-width: 720px) {
+				nav a:not([aria-current]) {
+					display: none;
+				}
+				nav a[aria-current='step'] {
+					flex: 1;
+					overflow: hidden;
+					text-overflow: ellipsis;
+				}
+				#copy {
+					display: none;
+				}
+				main.phone iframe {
+					width: 100%;
+					height: 100%;
+					outline: 0;
+				}
+			}
+		</style>
+	</head>
+	<body>
+		<nav aria-label="Chapters">
+			<button class="arrow" id="back" aria-label="Chapter before">&#8249;</button>
+			<span id="chapters" style="display: contents"></span>
+			<button class="arrow" id="next" aria-label="Next chapter">&#8250;</button>
+			<button id="copy" hidden>Copy the story's goal</button>
+		</nav>
+		<main id="stage"></main>
+		<script>
+			const stage = document.getElementById('stage');
+			const list = document.getElementById('chapters');
+			const copy = document.getElementById('copy');
+			let chapters = [];
+			let current = 0;
+			let storyGoal = '';
+
+			// This browser's own story: the stand-in keeps one world per id.
+			if (!/(?:^|;\s*)goals_story=/.test(document.cookie)) {
+				const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => (b % 36).toString(36)).join('');
+				document.cookie = `goals_story=${id}; path=/; max-age=2592000; SameSite=Lax`;
+			}
+			const api = (path, init) => fetch('/api/v1' + path, init).then((r) => r.json());
+
+			function mark(n) {
+				current = n;
+				for (const b of list.children) {
+					if (Number(b.dataset.n) === n) b.setAttribute('aria-current', 'step');
+					else b.removeAttribute('aria-current');
+				}
+				copy.hidden = n !== 2;
+				history.replaceState(null, '', '#' + n);
+			}
+
+			/** What the last chapter's app left in this browser must not reach the next one. */
+			async function forget() {
+				for (const store of [localStorage, sessionStorage]) {
+					for (const k of Object.keys(store)) if (k.startsWith('repose.ws.')) store.removeItem(k);
+				}
+				try {
+					const dbs = (await indexedDB.databases?.()) ?? [];
+					await Promise.race([
+						Promise.all(
+							dbs.map(
+								(d) =>
+									new Promise((done) => {
+										const req = indexedDB.deleteDatabase(d.name);
+										req.onsuccess = req.onerror = req.onblocked = () => done();
+									})
+							)
+						),
+						new Promise((done) => setTimeout(done, 400))
+					]);
+				} catch {
+					// A browser without databases() keeps its cache; the app reconciles it.
+				}
+			}
+
+			async function go(n) {
+				// The old app goes first, so its event stream closes before the story moves.
+				stage.replaceChildren();
+				await forget();
+				const j = await api('/__chapter', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ n })
+				});
+				for (const [k, v] of Object.entries(j.storage)) localStorage.setItem(k, v);
+				storyGoal = j.goal;
+				mark(j.chapter);
+				const frame = document.createElement('iframe');
+				frame.title = 'Workspace';
+				frame.src = j.url;
+				stage.className = j.frame;
+				stage.append(frame);
+			}
+
+			function step(by) {
+				const i = chapters.findIndex((c) => c.n === current);
+				const to = chapters[Math.min(chapters.length - 1, Math.max(0, (i < 0 ? 0 : i) + by))];
+				if (to && to.n !== current) location.hash = '#' + to.n;
+			}
+
+			document.getElementById('back').onclick = () => step(-1);
+			document.getElementById('next').onclick = () => step(1);
+			copy.onclick = async () => {
+				await navigator.clipboard?.writeText(storyGoal).catch(() => {});
+				copy.textContent = 'Copied';
+				setTimeout(() => (copy.textContent = "Copy the story's goal"), 1500);
+			};
+			document.querySelector('nav').addEventListener('keydown', (e) => {
+				if (e.key === 'ArrowLeft') step(-1);
+				if (e.key === 'ArrowRight') step(1);
+			});
+
+			(async () => {
+				const j = await api('/__journey');
+				chapters = j.chapters;
+				for (const c of chapters) {
+					const a = document.createElement('a');
+					a.href = '#' + c.n;
+					a.dataset.n = c.n;
+					a.title = c.title;
+					a.append(String(c.n));
+					const s = document.createElement('span');
+					s.textContent = c.title;
+					a.append(s);
+					// The link moves the hash; a click on the chapter you are in starts it again.
+					a.onclick = (e) => {
+						if (c.n !== current) return;
+						e.preventDefault();
+						go(c.n);
+					};
+					list.append(a);
+				}
+				const wanted = () => {
+					const want = location.hash.slice(1);
+					return want === 'all' || want === 'heavy' ? want : chapters.some((c) => c.n === Number(want)) ? Number(want) : 1;
+				};
+				await go(wanted());
+				// A chapter typed into the address bar.
+				window.addEventListener('hashchange', () => {
+					if (wanted() !== current) go(wanted());
+				});
+				// The story moves by itself when you start a goal in chapter 2.
+				const events = new EventSource('/api/v1/events/stream?journey=1');
+				events.addEventListener('journey.chapter', (e) => {
+					const n = JSON.parse(e.data).payload?.chapter;
+					if (n) mark(n);
+				});
+			})();
+		</script>
+	</body>
+</html>

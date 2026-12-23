@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { leadName } from '$lib/workspace/goals';
 	import { tick, untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
@@ -28,6 +29,13 @@
 		withoutLimitError,
 		type HoldAction
 	} from '$lib/workspace/usageLimits';
+	import {
+		heldMessagesLine,
+		isGoalNoteTurn,
+		lastExchange,
+		queuedSender,
+		splitQueue
+	} from '$lib/workspace/goalTranscript';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import { isComposerLocked } from '$lib/workspace/newMachine';
@@ -56,6 +64,7 @@
 	} from '$lib/workspace/markdown';
 	import {
 		isPeerSendToolStep,
+		delegatedSubagentStep,
 		isPeerSpawnToolStep,
 		parsePeerWaitStep,
 		parseTurnPeerMessage
@@ -85,7 +94,6 @@
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
 	import ComposerBar from './ComposerBar.svelte';
 	import CompactionRow from './CompactionRow.svelte';
-	import DelegatedSubagentsBar from './DelegatedSubagentsBar.svelte';
 	import UsageLimitCard from './UsageLimitCard.svelte';
 	import PeerMessageCard from './PeerMessageCard.svelte';
 	import PeerSendCard from './PeerSendCard.svelte';
@@ -107,6 +115,7 @@
 		withoutLoginError
 	} from '$lib/workspace/agentLogins';
 	import WorkLogFold from './WorkLogFold.svelte';
+	import GoalPage from '../goal/GoalPage.svelte';
 
 	let { onOpenSetupGuide }: { onOpenSetupGuide?: () => void } = $props();
 
@@ -260,7 +269,70 @@
 		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
 	);
 	let turns = $derived(Array.isArray(thread?.turns) ? thread.turns : []);
-	let queue = $derived(Array.isArray(thread?.queue) ? thread.queue : []);
+	let wholeQueue = $derived(Array.isArray(thread?.queue) ? thread.queue : []);
+	// What the person queued is theirs to send, edit or remove. What agents sent while a
+	// goal's gate was shut keeps its sender, and the person can only remove it.
+	let queueParts = $derived(splitQueue(wholeQueue));
+	let queue = $derived(queueParts.mine);
+	let heldFromAgents = $derived(queueParts.fromAgents);
+	let heldOpen = $state(false);
+	// The thread of a goal's lead is the goal's page (goal/GoalPage.svelte): the goal on
+	// top, and under it the steps, or this timeline as the lead's log. One composer for both.
+	let leadGoal = $derived(thread ? workspaceStore.activeGoal : undefined);
+	let threadLeadsGoal = $derived(Boolean(leadGoal));
+	let goalClosed = $derived(Boolean(leadGoal && workspaceStore.goalStateOf(leadGoal).kind === 'closed'));
+	// The thread says it leads a goal and the machine's goals have not arrived: the
+	// timeline waits a moment, so the page does not open on a transcript and then change.
+	// A machine that does not answer must not leave the thread blank, so the wait is short.
+	let leadWaitOver = $state(false);
+	$effect(() => {
+		void thread?.id;
+		leadWaitOver = false;
+		const timer = setTimeout(() => (leadWaitOver = true), 1500);
+		return () => clearTimeout(timer);
+	});
+	let leadGoalPending = $derived(
+		Boolean(
+			thread &&
+				thread.goal_lead === thread.id &&
+				!leadGoal &&
+				!leadWaitOver &&
+				!workspaceStore.goalsAnsweredOn(thread.machine)
+		)
+	);
+	// Until the lead has written steps, its live work is what there is to see. A search
+	// in the thread is a search in the log.
+	let goalView = $derived<'page' | 'log' | null>(
+		!leadGoal
+			? null
+			: workspaceStore.goalLogOpen || workspaceStore.findInThreadOpen || leadGoal.steps.length === 0
+				? 'log'
+				: 'page'
+	);
+	let goalExchange = $derived(
+		goalView === 'page' ? lastExchange(turns, (t) => Boolean(parseTurnPeerMessage(t))) : undefined
+	);
+	let goalExchangeLive = $derived(
+		Boolean(
+			goalExchange &&
+				(goalExchange.streaming ||
+					(goalExchange === turns[turns.length - 1] && thread?.status === 'working'))
+		)
+	);
+	// The log opens where a thread does: at its newest turn.
+	let shownGoalView: typeof goalView = null;
+	$effect(() => {
+		const view = goalView;
+		const was = shownGoalView;
+		shownGoalView = view;
+		if (view !== 'log' || was !== 'page') return;
+		void tick().then(() => {
+			if (!scrollEl) return;
+			pinnedToBottom = true;
+			showJump = false;
+			scrollEl.scrollTop = scrollEl.scrollHeight;
+		});
+	});
 	let machine = $derived(workspaceStore.activeMachine);
 	let wakingState = $derived(workspaceStore.wakingState);
 	let wakeError = $derived(workspaceStore.wakeError);
@@ -937,6 +1009,8 @@
 				// A compaction is a line of its own where it ran, never a row folded into work.
 				flushSteps();
 				segments.push({ kind: 'compaction', id: `${turn.id}-cmp-${st.id}`, step: st });
+			} else if (isPeerSpawnToolStep(st) && delegatedSubagentStep(st)) {
+				pendingSteps.push(delegatedSubagentStep(st)!);
 			} else if (isPeerSendToolStep(st) || isPeerSpawnToolStep(st)) {
 				flushSteps();
 				segments.push({
@@ -1107,7 +1181,7 @@
 		const last = turns[turns.length - 1];
 		const lastSteps = Array.isArray(last?.steps) ? last.steps.length : 0;
 		const bannerState = isStopped ? 'stopped' : isFrozen ? 'frozen' : isPaused ? 'paused' : 'awake';
-		return `${thread.id}:${turns.length}:${last?.assistant_md?.length ?? 0}:${lastSteps}:${bannerState}:${showDockApproval}:${queue.length}`;
+		return `${thread.id}:${turns.length}:${last?.assistant_md?.length ?? 0}:${lastSteps}:${bannerState}:${showDockApproval}:${wholeQueue.length}:${heldOpen}`;
 	});
 
 	let lastThreadId = $state<string | undefined>(undefined);
@@ -1556,6 +1630,14 @@
 		void workspaceStore.deleteQueuedMessage(q.id);
 	}
 
+	// An agent's held message is the only copy of what it reported: removing it asks first.
+	let pendingHeldRemoval = $state<QueuedMessage | null>(null);
+	$effect(() => {
+		// The message went on, or was removed elsewhere: the question goes with it.
+		const asked = pendingHeldRemoval;
+		if (asked && !heldFromAgents.some((q) => q.id === asked.id)) pendingHeldRemoval = null;
+	});
+
 	function startQuickPrompt(prompt: string): void {
 		if (machine && isMachineTransitional(machine)) {
 			workspaceStore.composerDraft = prompt;
@@ -1648,7 +1730,34 @@
 	/>
 {/snippet}
 
-<div class="canvas">
+{#snippet goalExchangeRows()}
+	{#if goalExchange}
+		{@const reply = goalExchange.assistant_md.trim()}
+		<dl class="goal-said">
+			<dt>You</dt>
+			<dd class="goal-said-you">{goalExchange.prompt.trim()}</dd>
+			<dt>{leadName(thread, { start: true })}</dt>
+			<dd>
+				{#if reply}
+					<div class="ws-md">
+						{#each splitAssistantMarkdownBlocks(reply) as block, blockIdx (blockIdx)}
+							<div class="ws-md-block">
+								<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+								{@html renderAssistantMarkdown(block, !goalExchangeLive)}
+							</div>
+						{/each}
+					</div>
+				{:else if goalExchangeLive}
+					<span class="ws-text-shimmer">Working</span>
+				{:else}
+					<span class="goal-said-none">No answer in words.</span>
+				{/if}
+			</dd>
+		</dl>
+	{/if}
+{/snippet}
+
+<div class="canvas" class:is-goal={Boolean(leadGoal)}>
 	{#if unavailable && machine}
 		<div class="start-scroll ws-scroll">
 			<section class="unavailable-card" aria-labelledby="ws-unavailable-heading">
@@ -2024,7 +2133,11 @@
 			</div>
 		</div>
 	{:else}
-		{#if thread?.trigger_origin && showStickyTrigger}
+		{#if leadGoal && goalView}
+			<GoalPage goal={leadGoal} view={goalView} exchange={goalExchange ? goalExchangeRows : undefined} />
+		{/if}
+
+		{#if thread?.trigger_origin && showStickyTrigger && goalView !== 'page'}
 			<div class="sticky-trigger-bar">
 				<span class="sticky-trigger-info">
 					<Icons name={thread.trigger_origin.kind === 'webhook' ? 'bolt' : 'clock'} size={13} />
@@ -2040,7 +2153,11 @@
 			</div>
 		{/if}
 
-		<div class="timeline-stage" style:--ws-chat-font-size={`${workspaceStore.chatFontSize}px`}>
+		<div
+			class="timeline-stage"
+			class:is-under-goal={goalView === 'page' || leadGoalPending}
+			style:--ws-chat-font-size={`${workspaceStore.chatFontSize}px`}
+		>
 			{#if workspaceStore.findInThreadOpen}
 				{@render findBar()}
 				{#if findLive && findTicks.length > 0}
@@ -2124,8 +2241,9 @@
 							{/if}
 						{/if}
 						<!-- The turn that went on after a limit carries what the person wrote
-						     meanwhile: their bubble, under the note. -->
-						{#if turn.system_note && !(isContinuedTurn(turn) && turn.prompt)}
+						     meanwhile, and the turn that took a goal to its lead carries the goal:
+						     their bubble, under the note. -->
+						{#if turn.system_note && !((isContinuedTurn(turn) || isGoalNoteTurn(turn)) && turn.prompt)}
 							<!-- the note stands alone -->
 						{:else if peerTurn}
 							<PeerMessageCard {turn} peer={peerTurn} machine={thread?.machine} />
@@ -2600,9 +2718,10 @@
 		</div>
 
 		<div class="dock-outer">
-			<div class="dock-fade" aria-hidden="true"></div>
+			<!-- A goal's page ends above the dock: nothing of it shows through a fade. -->
+			{#if goalView !== 'page'}<div class="dock-fade" aria-hidden="true"></div>{/if}
 
-			{#if showJump && thread && turns.length > 0}
+			{#if showJump && thread && turns.length > 0 && goalView !== 'page'}
 				<div class="jump-wrap">
 					<button type="button" class="jump-pill ws-interactive" onclick={jumpToLatest}>
 						<Icons name="arrow-down" size={13} />
@@ -2612,9 +2731,51 @@
 			{/if}
 
 			<div class="dock-inner">
-				{#if showDockApproval && firstPending}
+				<!-- A goal's page shows what waits on the person itself, the lead's own question included. -->
+				{#if showDockApproval && firstPending && goalView !== 'page'}
 					<div class="dock-approval-card">
 						<ApprovalCard approval={firstPending} showShortcuts={false} />
+					</div>
+				{/if}
+
+				{#if thread && heldFromAgents.length > 0}
+					<div class="queue-stack" aria-label="Messages from agents that wait" data-testid="held-agent-messages">
+						{#if heldFromAgents.length > 1}
+							<button
+								type="button"
+								class="queue-head queue-held-toggle ws-interactive"
+								aria-expanded={heldOpen}
+								onclick={() => (heldOpen = !heldOpen)}
+							>
+								<span>{heldMessagesLine(heldFromAgents.length, threadLeadsGoal ? leadName(thread) : undefined)}</span>
+								<Icons name={heldOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+							</button>
+						{:else}
+							<div class="queue-head">
+								<span>{heldMessagesLine(1, threadLeadsGoal ? leadName(thread) : undefined)}</span>
+							</div>
+						{/if}
+						{#if heldFromAgents.length === 1 || heldOpen}
+							{#each heldFromAgents as item (item.id)}
+								<div class="queue-row">
+									<span class="queue-text queue-text--held" title={item.text}>
+										<span class="queue-sender">{queuedSender(item)}</span>
+										{item.text}
+									</span>
+									<div class="queue-actions">
+										<button
+											type="button"
+											class="queue-icon-btn ws-interactive"
+											aria-label={`Remove the message from ${queuedSender(item)}`}
+											title="Remove"
+											onclick={() => (pendingHeldRemoval = item)}
+										>
+											<Icons name="x" size={13} />
+										</button>
+									</div>
+								</div>
+							{/each}
+						{/if}
 					</div>
 				{/if}
 
@@ -2813,9 +2974,11 @@
 					</div>
 				{/if}
 
-				<DelegatedSubagentsBar />
-				<AsideCard />
-				<ComposerBar onPreviewImage={openLightbox} />
+				<!-- A closed goal's lead is done: nothing to write to until the goal is opened again. -->
+				{#if !goalClosed}
+					<AsideCard />
+					<ComposerBar onPreviewImage={openLightbox} />
+				{/if}
 			</div>
 		</div>
 	{/if}
@@ -2843,6 +3006,22 @@
 />
 
 <ConfirmDialog
+	open={pendingHeldRemoval !== null}
+	title={threadLeadsGoal ? 'Remove this report?' : 'Remove this message?'}
+	description={pendingHeldRemoval
+		? `${queuedSender(pendingHeldRemoval)} sent it. ${threadLeadsGoal ? leadName(thread, { start: true }) : 'This thread'} will not see it.`
+		: undefined}
+	confirmLabel="Remove"
+	tone="danger"
+	onconfirm={() => {
+		const item = pendingHeldRemoval;
+		pendingHeldRemoval = null;
+		if (item) removeQueued(item);
+	}}
+	onclose={() => (pendingHeldRemoval = null)}
+/>
+
+<ConfirmDialog
 	open={pendingRestartMachine !== null}
 	title={pendingRestartMachine
 		? `Restart ${pendingRestartMachine.name || pendingRestartMachine.slug}?`
@@ -2865,6 +3044,10 @@
 />
 
 <style>
+	/* A goal's page, its log and its composer stand on one frame, wider than a thread's. */
+	.canvas.is-goal {
+		--ws-prose-max: 960px;
+	}
 	.canvas {
 		position: relative;
 		display: flex;
@@ -3179,6 +3362,43 @@
 		flex: 1;
 		min-height: 0;
 		min-width: 0;
+	}
+
+	/* A goal's page stands in the timeline's place. The timeline stays mounted, so the log is there at once. */
+	.timeline-stage.is-under-goal {
+		display: none;
+	}
+
+	/* What the person last said to the lead and its answer, at the foot of a goal's page. */
+	.goal-said {
+		display: grid;
+		grid-template-columns: max-content minmax(0, 1fr);
+		gap: 6px 12px;
+		margin: 0;
+		font-size: var(--ws-text-md);
+		line-height: 20px;
+	}
+	.goal-said dt {
+		color: var(--ws-ink-3);
+	}
+	.goal-said dd {
+		min-width: 0;
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	.goal-said-you {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 3;
+		line-clamp: 3;
+		overflow: hidden;
+		white-space: pre-wrap;
+	}
+	.goal-said-none {
+		color: var(--ws-ink-3);
+	}
+	.goal-said .ws-md {
+		font-size: var(--ws-text-md);
 	}
 
 	.timeline-top-fade {
@@ -3932,6 +4152,24 @@
 		border-top: 1px solid var(--ws-border-soft);
 		font-size: var(--ws-text-md);
 	}
+	.queue-held-toggle {
+		width: 100%;
+		border: 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-rail-bg);
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.queue-text--held {
+		cursor: default;
+	}
+	.queue-sender {
+		margin-right: 6px;
+		color: var(--ws-ink-2);
+		font-weight: 600;
+	}
+
 	.queue-row:first-of-type {
 		border-top: 0;
 	}

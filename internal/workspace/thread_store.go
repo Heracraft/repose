@@ -197,6 +197,26 @@ func (s *ThreadStore) compactingThreadIDs() []string {
 	return ids
 }
 
+// runningThreadIDs lists the threads whose turn the last exit cut. It reads
+// the index as that exit left it, so it runs before LoadIndex settles them.
+func (s *ThreadStore) runningThreadIDs() []string {
+	raw, err := os.ReadFile(s.indexPath())
+	if err != nil {
+		return nil
+	}
+	var idx persistedThreadIndex
+	if json.Unmarshal(raw, &idx) != nil {
+		return nil
+	}
+	var ids []string
+	for _, sum := range idx.Threads {
+		if (sum.Status == "working" || sum.Status == "needs_you") && isSafeThreadID(sum.ID) {
+			ids = append(ids, sum.ID)
+		}
+	}
+	return ids
+}
+
 // LoadThread loads and crash-reconciles one persisted thread file.
 func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord, bool) {
 	p, err := s.threadPath(id)

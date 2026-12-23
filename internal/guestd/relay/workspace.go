@@ -74,7 +74,7 @@ type WorkspacePeer struct {
 	AccessMode     string `json:"access_mode,omitempty"` // plan | supervised | full (I-2604)
 	State          string `json:"state"`                 // idle | working | needs_input
 	UpdatedAt      string `json:"updated_at,omitempty"`  // RFC3339 last activity timestamp (I-2632)
-	SpawnedBy      string `json:"spawned_by,omitempty"`  // peer ID that created this thread via delegate_task (I-2632)
+	SpawnedBy      string `json:"spawned_by,omitempty"`  // thread ID of the caller that created this thread via delegate_task, or its peer ID when the caller has no thread (I-2632, I-2650)
 	ActivePIDs     []int  `json:"active_pids,omitempty"`
 	Token          string `json:"token,omitempty"`
 	SpawnGen       uint64 `json:"-"`
