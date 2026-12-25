@@ -1,0 +1,65 @@
+# The core layer: what repose ships into a running machine (DECISIONS
+# I-2687, docs/interfaces/guest-layer.md).
+#
+# On a tag `layer-<version>`, <version> as a base's, YYYY.MM.DD.N:
+#   builds both architectures twice, compares the two, signs the manifests
+#   with REPOSE_RELEASE_SIGNING_KEY, and publishes a --latest=false release.
+# It publishes nothing while the second trusted key is not in the code, or
+# when the key it signs with is not one the code trusts.
+name: layer-release
+on:
+  push:
+    tags: ["layer-[0-9]*"]
+permissions: {}
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/layer-')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      RELEASE_REPO: Heracraft/repose
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: build twice and sign
+        env:
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          v=${TAG#layer-}
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; nothing is published"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          unset REPOSE_RELEASE_SIGNING_KEY
+          for n in 1 2; do
+            GOCACHE="$RUNNER_TEMP/cache-$n" images/guest/build-layer.sh --version "$v" --trusted --key "$key" --out "$RUNNER_TEMP/layer-$n"
+          done
+          mkdir -p dist
+          for a in amd64 arm64; do
+            cmp "$RUNNER_TEMP/layer-1/$a/manifest.json" "$RUNNER_TEMP/layer-2/$a/manifest.json"
+            mv "$RUNNER_TEMP/layer-1/$a/layer-$a.pack" dist/
+            mv "$RUNNER_TEMP/layer-1/$a/manifest.json" "dist/manifest-layer-$a.json"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+        run: |
+          gh release create "$TAG" --repo "$RELEASE_REPO" --target main --latest=false \
+            --title "Core layer ${TAG#layer-}" \
+            --notes "What repose ships into a machine, for amd64 and arm64: signed packs, and the list of files in each." \
+            dist/*
+          for a in amd64 arm64; do
+            curl -fsSL -o "$RUNNER_TEMP/check" "https://github.com/$RELEASE_REPO/releases/download/$TAG/layer-$a.pack"
+            cmp "$RUNNER_TEMP/check" "dist/layer-$a.pack"
+          done
