@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/heracraft/repose/internal/testagents"
 )
 
 // TestMain points HOME (and XDG_CONFIG_HOME) at a throwaway directory for
@@ -28,6 +30,11 @@ func TestMain(m *testing.M) {
 	}
 	closeInheritedFDs()
 	realHome = os.Getenv("HOME")
+	showAgents, err := testagents.Shadow()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	home, err := os.MkdirTemp("", "repose-cli-test-home-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -61,6 +68,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	code := m.Run()
+	showAgents()
 	removeFixtureDir()
 	_ = os.RemoveAll(home)
 	os.Exit(code)

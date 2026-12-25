@@ -17,12 +17,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/heracraft/repose/internal/hostd/shell"
 )
@@ -204,6 +206,97 @@ func (n *Real) AddGuestRules(ctx context.Context, guestID, ip, mac, tap string) 
 		}
 	}
 	return nil
+}
+
+// The rules of OpenDNS carry dnsComment; dnsTable is its own table, which
+// no reload of the host's ruleset flushes.
+const (
+	dnsComment = "repose-dns"
+	dnsRateSet = "guest_dns_rate"
+	dnsTable   = "repose_dns"
+)
+
+// OpenDNS sends what the guests ask on port 53 of the gateway address to
+// hostd's own port, UDP and TCP (DECISIONS I-2680), on a host its user owns. The
+// host may run a DNS server of its own on port 53, for its own network:
+// hostd takes the port from nobody, and no guest's question reaches that
+// server. The rules are hostd's; the two in chains of the static ruleset
+// go with its reload, so OpenDNS is run again on a timer and adds only
+// what is missing.
+//
+// A machine's packets over 200 a second are dropped here, by its address:
+// they all arrive on hostd's one socket, and a flood of 250,000 a second
+// filled it, so another machine's lookups waited 5 s (lab, 2026-12-24).
+//
+// The last rule drops the kernel's "port unreachable" from the gateway.
+// While hostd restarts nobody listens, and that answer fails a lookup at
+// once; silence makes the machine's resolver ask again a moment later.
+func (n *Real) OpenDNS(ctx context.Context, gateway string, port int) error {
+	to := func(proto string) string {
+		return fmt.Sprintf("iifname %q ip daddr %s %s dport 53 redirect to :%d", n.Bridge, gateway, proto, port)
+	}
+	res, err := n.R.Run(ctx, "nft", "list", "table", "inet", dnsTable)
+	var ee *shell.ExitError
+	if err != nil && !errors.As(err, &ee) {
+		return err
+	}
+	if err != nil || !strings.Contains(string(res.Stdout), to("udp")) || !strings.Contains(string(res.Stdout), to("tcp")) {
+		// One transaction. Before dstnat, where a container that publishes
+		// port 53 has its rule.
+		if _, err := n.R.Run(ctx, "nft", "add table inet "+dnsTable+"; delete table inet "+dnsTable+"; add table inet "+dnsTable+
+			"; add chain inet "+dnsTable+" pre { type nat hook prerouting priority dstnat - 10; policy accept; }"+
+			"; add rule inet "+dnsTable+" pre "+to("udp")+"; add rule inet "+dnsTable+" pre "+to("tcp")); err != nil {
+			return err
+		}
+	}
+	if _, err := n.R.Run(ctx, "nft", "add", "set", n.Family, n.Table, dnsRateSet, "{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }"); err != nil {
+		return err // adding a set that is there is no error
+	}
+	asked := "iifname " + n.Bridge + " ip daddr " + gateway + " meta l4proto { tcp, udp } ct status dnat ct original proto-dst 53 "
+	// Each goes in front of the one before it: the limit is read first.
+	rules := []struct{ chain, tag, rule string }{
+		{"guest_in", dnsComment + "-accept", asked + "accept"},
+		{"guest_in", dnsComment + "-limit", asked + "update @" + dnsRateSet + " { ip saddr limit rate over 200/second burst 1000 packets } counter drop"},
+		{"output", dnsComment + "-late", "oifname " + n.Bridge + " ip saddr " + gateway + " icmp type destination-unreachable icmp code port-unreachable drop"},
+	}
+	have := map[string]string{}
+	for _, r := range rules {
+		if _, ok := have[r.chain]; !ok {
+			res, err := n.R.Run(ctx, "nft", "list", "chain", n.Family, n.Table, r.chain)
+			if err != nil {
+				return err
+			}
+			have[r.chain] = string(res.Stdout)
+		}
+		if strings.Contains(have[r.chain], `"`+r.tag+`"`) {
+			continue
+		}
+		args := append([]string{"nft", "insert", "rule", n.Family, n.Table, r.chain}, strings.Fields(r.rule)...)
+		if _, err := n.R.Run(ctx, append(args, "comment", `"`+r.tag+`"`)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var dnsPortRe = regexp.MustCompile(`udp dport 53 redirect to :(\d+)`)
+
+// DNSPort is the port OpenDNS last sent the guests' questions to, 0 for
+// none. A hostd that starts takes it again: the host's connection tracking
+// sends a question that is asked again where the first one went, and with
+// a new port each restart cost the machines their names for as long as
+// they kept asking (lab, 2026-12-24).
+func (n *Real) DNSPort(ctx context.Context) int {
+	res, err := n.R.Run(ctx, "nft", "list", "table", "inet", dnsTable)
+	if err != nil {
+		return 0 // the first start
+	}
+	m := dnsPortRe.FindStringSubmatch(string(res.Stdout))
+	if m == nil {
+		return 0
+	}
+	p, _ := strconv.Atoi(m[1]) // digits, by the pattern
+	return p
 }
 
 // ruleHandles lists the handles of the rules in chain that name counter.
@@ -495,6 +588,18 @@ type Fake struct {
 	Stats    map[string][2]uint64         // tap -> rx, tx (guest view)
 	FailOn   map[string]error             // "tap", "rules", "shape"
 	Ops      []string
+	// NoSSH: no guest answers on port 22.
+	NoSSH atomic.Bool
+}
+
+// DialGuestSSH is a guest's sshd.
+func (f *Fake) DialGuestSSH(context.Context, string) (net.Conn, error) {
+	if f.NoSSH.Load() {
+		return nil, errors.New("connection refused")
+	}
+	a, b := net.Pipe()
+	go func() { _, _ = b.Write([]byte("SSH-2.0-fake\r\n")); _ = b.Close() }()
+	return a, nil
 }
 
 // NewFake returns an empty fake network.

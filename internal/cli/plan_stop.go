@@ -112,7 +112,7 @@ func machinesToStop(me *Me, projects []Project, except, class, selfID, selfSlug 
 	var cands []*Project
 	for i := range projects {
 		p := &projects[i]
-		if p.ID == except || p.Slug == except || !memoryStates[p.State] {
+		if p.ID == except || p.Slug == except || !holdsPlanMemory(p) {
 			continue
 		}
 		if frozenTier(p) || p.Freezing || p.HostName != "" {

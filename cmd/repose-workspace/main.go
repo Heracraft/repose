@@ -25,6 +25,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "goal" {
 		os.Exit(runGoal(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "codex-hook" {
+		os.Exit(workspace.RunCodexHook(os.Args[2:], os.Stdin, os.Stdout))
+	}
 	var (
 		addr              = flag.String("addr", "127.0.0.1:4173", "HTTP listen address (empty to disable TCP)")
 		previewAddr       = flag.String("preview-addr", "127.0.0.1:4174", "Origin-isolated preview server listen address (empty to disable)")
@@ -186,6 +189,17 @@ func main() {
 	if modeVal == "hosted" && isolated == "" && fdListener != nil && fdListener.Addr().Network() == "unix" {
 		wakeSocket = fdListener.Addr().String()
 	}
+	if wakeSocket != "" {
+		if left, err := workspace.EndLeftAgents(filepath.Join(filepath.Dir(wakeSocket), "agents")); err != nil {
+			logger.Error("cannot write down the agents", "event", "left_agents_fail", "err", err)
+		} else if left > 0 {
+			logger.Info("ended agents of the last daemon", "event", "left_agents_ended", "count", left)
+		}
+	}
+	holdBin, holdDir := "", ""
+	if wakeSocket != "" {
+		holdBin, holdDir = holderBeside(), filepath.Join(filepath.Dir(wakeSocket), "hold")
+	}
 	srv := workspace.NewServer(workspace.Config{
 		Addr:              *addr,
 		PreviewAddr:       *previewAddr,
@@ -207,6 +221,8 @@ func main() {
 		AgentLoginTmuxSocket: loginTmuxSocket,
 		NoGuestdRelay:        isolated != "",
 		WakeSocket:           wakeSocket,
+		HoldBin:              holdBin,
+		HoldDir:              holdDir,
 		GoalCommand:          goalCommandFor(loginSource.MachineSocket, goalSocketPath(fdListener, *socketPath), *addr),
 	})
 
@@ -224,6 +240,7 @@ func main() {
 	signal.Notify(usr1Ch, syscall.SIGUSR1)
 	defer signal.Stop(usr1Ch)
 
+	srv.TakeOver()
 	srv.StartWatchers(ctx)
 
 	var idleShutdown atomic.Bool
@@ -356,6 +373,22 @@ func main() {
 		break
 	}
 
+	// The next daemon goes on with the agents. Only a daemon that leaves because
+	// nothing goes on takes its warm ones with it.
+	if srv.Holding() && !idleShutdown.Load() {
+		turns := srv.Leave(6 * time.Second)
+		srv.NotifyRestarting()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), time.Second)
+		defer shutCancel()
+		for _, hs := range servers {
+			_ = hs.Shutdown(shutCtx)
+		}
+		logger.Info("agents work on", "event", "held_leave", "turns", turns, "version", version)
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+		return
+	}
 	shutTimeout := 5 * time.Second
 	if drainShutdown {
 		// Give in-flight read-only HTTP calls (such as cold /agents model
@@ -380,6 +413,20 @@ func main() {
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+// holderBeside is the repose-hold of this daemon's own version, "" when there is
+// none.
+func holderBeside() string {
+	self, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	bin := filepath.Join(filepath.Dir(self), "repose-hold")
+	if _, err := os.Stat(bin); err != nil {
+		return ""
+	}
+	return bin
 }
 
 // resolveRelayBridgeSocket returns the explicit --relay-bridge-socket flag if

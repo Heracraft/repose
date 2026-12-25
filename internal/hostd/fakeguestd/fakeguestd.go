@@ -5,6 +5,7 @@
 package fakeguestd
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,6 +39,8 @@ type Options struct {
 	FreezeWatchdog time.Duration
 	// NeedsReboot lists closures whose Switch answers needs_reboot.
 	NeedsReboot map[string]bool
+	// SayState is the state SayToAgent answers; empty is delivered.
+	SayState string
 	// Fail makes a request kind answer with the given error.
 	Fail map[string]*guestdv1.Error
 	// FailOnce answers the first request of that kind with the error and
@@ -98,7 +101,7 @@ type Options struct {
 	// installing ApplyMenu starts, letting a test deterministically hold
 	// or observe the call without wall-clock sleeps.
 	MenuWork, MenuKeepalive, MenuKeepaliveFor time.Duration
-	OnApplyMenu func(ctx context.Context, r *guestdv1.ApplyMenu)
+	OnApplyMenu                               func(ctx context.Context, r *guestdv1.ApplyMenu)
 	// NoWorkspaceSwap omits "workspace_swap" from PingResult.Features even on
 	// an erofs guest, modeling an older guestd before DECISIONS I-2096.
 	NoWorkspaceSwap bool
@@ -809,7 +812,7 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		if window == "" {
 			window = "claude"
 		}
-		ok.Result = &guestdv1.Response_Say{Say: &guestdv1.SayResult{State: "delivered", Window: window}}
+		ok.Result = &guestdv1.Response_Say{Say: &guestdv1.SayResult{State: cmp.Or(s.opts.SayState, "delivered"), Window: window}}
 	case *guestdv1.Request_SetTriggers:
 		// The set is state the api owns; the fake keeps the last one so a
 		// test can read what hostd relayed (DECISIONS I-1248).

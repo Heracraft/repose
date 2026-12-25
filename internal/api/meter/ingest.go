@@ -276,6 +276,12 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 		batch.Queue(`update projects set vm_size = $2::jsonb where id = $1 and state = 'running' and vm_size is distinct from $2::jsonb
 			and exists (select 1 from hosts where id = $3 and owner_account_id is not null)`, pid, string(vj), hostID)
 	}
+	if g.NamesFailed != nil && g.State == "running" {
+		// Whether the machine can look up names (DECISIONS I-2680); a
+		// sample without it leaves what the start's result said.
+		batch.Queue(`update projects set names_failed = $2 where id = $1 and state = 'running' and names_failed is distinct from $2
+			and exists (select 1 from hosts where id = $3 and owner_account_id is not null)`, pid, g.GetNamesFailed(), hostID)
+	}
 	if guestFields {
 		// guestd sends its top storedProcs by CPU first, then the
 		// watched names, then more by CPU for the abuse check to read

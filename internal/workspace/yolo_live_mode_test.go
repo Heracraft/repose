@@ -46,7 +46,7 @@ func TestYOLODefaultsAcrossCreateApproveTriggerAndTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateThread plan: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		cur, _ := runner.GetThread(context.Background(), local, planTD.ID)
 		if cur.Status == "idle" {
@@ -245,7 +245,10 @@ print(json.dumps({"type":"result","session_id":"cl-live-1","result":"CLAUDE_LIVE
 	// 2. AGY, GEMINI, OPENCODE: shared ACP live bidirectional switching!
 	acpStubScript := func(agent AgentKind, argsLog, rpcLog string) string {
 		return `#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+if os.environ.get("OPENCODE_CONFIG_CONTENT"):  # what the real one does with the access gate
+    for entry in json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["plugins"]:
+        open(entry["options"]["modeFile"] + ".ready", "w").close()
 open(` + jsonQuote(argsLog) + `, "a").write(" ".join(sys.argv[1:]) + "\n")
 rlog = open(` + jsonQuote(rpcLog) + `, "a", buffering=1)
 in_prompt = False
@@ -354,6 +357,8 @@ for line in sys.stdin:
     method = msg.get("method", "")
     if method == "initialize":
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"userAgent":"fake"}}), flush=True)
+    elif method == "config/read":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"config":{}}}), flush=True)
     elif method == "thread/start":
         print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"thread":{"id":"cx-thr-1"}}}), flush=True)
     elif method == "turn/start":

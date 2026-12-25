@@ -85,6 +85,22 @@ var questionReasons = map[string]bool{"terminal": true, "withdrawn": true, "inte
 // an agent with no turn hooks whose process is alive (I-694).
 var agentStates = map[string]bool{"working": true, "idle": true, "needs_input": true, "unknown": true, "running": true}
 
+// guestAgents are the names guestd reports an agent or a sender by.
+var guestAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true, "shell": true}
+
+// sayStates are the states guestd answers SayToAgent with.
+var sayStates = map[string]bool{"delivered": true, "waiting": true}
+
+// logWord is word when it is one of known, "other" for anything else. A
+// machine's root can answer any text where guestd answers one of a few
+// words, and no log line carries it (DECISIONS I-2685).
+func logWord(known map[string]bool, word string) string {
+	if known[word] {
+		return word
+	}
+	return "other"
+}
+
 // cleanText makes s valid UTF-8 with no control characters other than
 // newline and tab, and at most n bytes, cut on a rune boundary.
 func cleanText(s string, n int) string {

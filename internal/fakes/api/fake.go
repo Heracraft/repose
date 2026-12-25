@@ -847,6 +847,7 @@ func (f *Fake) register() {
 	f.handle("PUT /v1/hosts/{id}/update-hold", f.setUpdateHold)
 	f.handle("DELETE /v1/hosts/{id}/update-hold", f.clearUpdateHold)
 	f.handle("GET /v1/public/hostd-channel", f.hostdChannel)
+	f.handle("GET /v1/public/base", f.publicBase)
 	f.handle("GET /v1/hosts/{id}/ops/{op_id}", f.getHostOp)
 	f.handle("GET /v1/projects", f.listProjects)
 	f.handle("POST /v1/projects", f.createProject)

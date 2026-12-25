@@ -151,6 +151,8 @@ type Fake struct {
 	guests   map[string]*Guest
 	results  map[string]*hostdv1.Result
 	failMsg  map[string]string
+	baseWait time.Duration // SetBaseDownload
+	baseFail string
 	refuse   string
 	draining bool
 	nextIP   int
@@ -200,7 +202,8 @@ type Fake struct {
 	menuFailMsg  string
 	// stopSnapErr is the snapshot_error every stop that snapshots
 	// answers instead of a blob (SetStopSnapshotError, DECISIONS I-1636).
-	stopSnapErr string
+	stopSnapErr  string
+	stopPowerCut bool // SetStopPowerCut
 	// freezeRefuse is the why_not FreezeGuest answers (SetFreezeRefuse, I-2581).
 	freezeRefuse string
 	// freezeDelay simulates slow encrypted disk snapshots in FreezeGuest without
@@ -242,6 +245,14 @@ func (f *Fake) SetStopSnapshotError(msg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopSnapErr = msg
+}
+
+// SetStopPowerCut makes every stop end as hostd's does for a guest that
+// shut down neither for guestd nor for its power button (I-2717).
+func (f *Fake) SetStopPowerCut(cut bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopPowerCut = cut
 }
 
 // Reboot models a host restart under hostd (DECISIONS I-645): the boot id
@@ -435,6 +446,38 @@ func (f *Fake) SetFailMessage(kind, msg string) {
 		f.failMsg = map[string]string{}
 	}
 	f.failMsg[kind] = msg
+}
+
+// SetBaseDownload makes each create and start with a base image wait d for it,
+// saying how much is there as hostd does, and fail with code when it is set:
+// before anything of a new guest exists, as on a host (DECISIONS I-2677).
+func (f *Fake) SetBaseDownload(d time.Duration, code string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.baseWait, f.baseFail = d, code
+}
+
+func (f *Fake) waitBase(id string) *hostdv1.Result {
+	f.mu.Lock()
+	d, code, send := f.baseWait, f.baseFail, f.send
+	f.mu.Unlock()
+	if d <= 0 || send == nil {
+		return nil
+	}
+	line := func(seq int, l string) {
+		_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Log{Log: &hostdv1.BuildLog{CommandId: id, Seq: uint64(seq), Line: l}}}) // dead stream ends Recv
+	}
+	const steps = 25
+	for i := range steps {
+		if code != "" && i == steps/2 {
+			line(steps+1, "downloading the base 100%")
+			return errResult(id, code, "the base did not arrive")
+		}
+		line(i+1, fmt.Sprintf("downloading the base %d%%", i*100/steps))
+		time.Sleep(d / steps)
+	}
+	line(steps+1, "downloading the base 100%")
+	return nil
 }
 
 // fakeTmuxAgentID is the tmux claude's process key in the fake's samples,
@@ -889,9 +932,17 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			f.mu.Unlock()
 			return errResult(id, "insufficient_capacity", "host draining")
 		}
-		if _, exists := f.guests[c.CreateGuest.GuestId]; exists {
+		// A create goes on with what an earlier one left, as hostd's does.
+		if was, exists := f.guests[c.CreateGuest.GuestId]; exists && was.State != "error" && was.State != "creating" {
 			f.mu.Unlock()
 			return errResult(id, "already_exists", "guest exists")
+		}
+		if c.CreateGuest.GetBaseImage() != nil {
+			f.mu.Unlock()
+			if r := f.waitBase(id); r != nil {
+				return r
+			}
+			f.mu.Lock()
 		}
 		f.nextIP++
 		g := &Guest{GuestID: c.CreateGuest.GuestId, ProjectID: c.CreateGuest.ProjectId, Class: c.CreateGuest.Class, State: "creating",
@@ -931,6 +982,11 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			return e
 		}
 		if g.State != "running" {
+			if c.StartGuest.GetBaseImage() != nil {
+				if r := f.waitBase(id); r != nil {
+					return r
+				}
+			}
 			f.mu.Lock()
 			g.GuestdDead = false // a boot brings a fresh guestd
 			if len(c.StartGuest.ProjectJson) > 0 {
@@ -1004,7 +1060,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			return unresponsive(id, g)
 		}
 		f.mu.Lock()
-		failSnap := f.stopSnapErr
+		failSnap, cut := f.stopSnapErr, f.stopPowerCut
 		f.mu.Unlock()
 		if c.StopGuest.SnapshotFirst && f.stateOf(g) == "running" && failSnap != "" {
 			snapErr = failSnap
@@ -1016,10 +1072,10 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		f.setState(g, "stopped", "")
 		return ok(func(r *hostdv1.Result) {
 			if snapErr != "" {
-				r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{SnapshotError: snapErr}}
+				r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{SnapshotError: snapErr, PowerCut: cut}}
 				return
 			}
-			r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion}}
+			r.Payload = &hostdv1.Result_Stop{Stop: &hostdv1.StopResult{BlobPath: blob, Bytes: 1 << 30, Sha256: f.sum(blob), BaseVersion: g.BaseVersion, PowerCut: cut}}
 		})
 	case *hostdv1.Command_DestroyGuest:
 		f.mu.Lock()

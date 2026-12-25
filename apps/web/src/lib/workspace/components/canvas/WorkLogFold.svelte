@@ -1693,7 +1693,7 @@
 	.subagent-steps {
 		display: flex;
 		flex-direction: column;
-		background: var(--ws-elevated-bg);
+		background: transparent;
 	}
 	.subagent-steps > :global(.step-item + .step-item) {
 		border-top: 1px solid var(--ws-border-soft);
@@ -1726,7 +1726,7 @@
 		justify-content: space-between;
 		padding: 4px 8px 4px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-card-head-bg);
 	}
 	.subagent-output {
 		padding: 8px 10px;
@@ -1748,7 +1748,7 @@
 		margin-right: 6px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: 4px;
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-xs);
 		cursor: pointer;
@@ -1812,7 +1812,7 @@
 		padding: 0 7px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-3);
 		font: inherit;
 		font-size: var(--ws-text-xs);
@@ -1848,6 +1848,7 @@
 			color: var(--ws-ink);
 		}
 		.chip-btn:hover {
+			background: var(--ws-control-hover-bg);
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
 		}
@@ -1855,6 +1856,7 @@
 			text-decoration-color: currentColor;
 		}
 		.l2-copy:hover {
+			background: var(--ws-control-hover-bg);
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
 		}
@@ -1917,7 +1919,7 @@
 		justify-content: space-between;
 		padding: 4px 8px 4px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-card-head-bg);
 	}
 	.l2-out-label {
 		font-size: var(--ws-text-xs);

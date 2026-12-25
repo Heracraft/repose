@@ -84,6 +84,7 @@ import { inboxBulkSelect } from './bulkSelect.svelte';
 import LeftRail from './components/shell/LeftRail.svelte';
 import MobileInboxView from './components/shell/MobileInboxView.svelte';
 import type { SidebarOrgState } from './sidebarOrg';
+import { forgetDaemon } from './daemonFeatures';
 
 type Target = { machine: string; id: string };
 type BatchResult = { succeeded: Target[]; failed: Array<Target & { error: string }> };
@@ -260,6 +261,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	forgetDaemon();
 	document.body.innerHTML = '';
 });
 
@@ -1015,6 +1017,7 @@ describe('api.batchThreads', () => {
 	it('posts one batch request and returns its answer', async () => {
 		const calls: Array<{ url: string; method: string; body: unknown }> = [];
 		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith('/health')) return json(200, { ok: true });
 			calls.push({
 				url: String(input),
 				method: init?.method ?? 'GET',
@@ -1058,7 +1061,7 @@ describe('api.batchThreads', () => {
 			expect(typeof settled.failed![0].error).toBe('string');
 			expect(peak).toBeGreaterThan(1);
 			expect(peak).toBeLessThanOrEqual(4);
-			const perThread = calls.filter((c) => !c.url.endsWith('/threads/batch'));
+			const perThread = calls.filter((c) => !/\/(threads\/batch|health)$/.test(c.url));
 			expect(perThread).toHaveLength(ids.length);
 			expect(perThread.every((c) => c.method === 'PATCH')).toBe(true);
 			expect(perThread[0].body).toEqual({ settled: true });
@@ -1076,10 +1079,13 @@ describe('api.batchThreads', () => {
 	);
 
 	it('does not fall back on other errors', async () => {
-		globalThis.fetch = vi.fn(async () => json(500, { error: 'boom' })) as typeof fetch;
+		const batch = vi.fn(async () => json(500, { error: 'boom' }));
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+			String(input).endsWith('/health') ? json(200, { ok: true }) : batch()
+		) as typeof fetch;
 		await expect(api.batchThreads('kanali', 'delete', ['t1'])).rejects.toBeInstanceOf(
 			api.WorkspaceApiError
 		);
-		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+		expect(batch).toHaveBeenCalledTimes(1);
 	});
 });

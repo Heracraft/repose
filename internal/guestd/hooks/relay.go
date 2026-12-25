@@ -127,10 +127,12 @@ func (s *Server) SetRelay(rl Relay) {
 			out relay.Event
 			err error
 		)
+		ctx, end := s.waiting(r)
+		defer end()
 		if hasCaller {
-			out, err = cr.WaitAs(r.Context(), callerOf(r), req)
+			out, err = cr.WaitAs(ctx, callerOf(r), req)
 		} else {
-			out, err = rl.Wait(r.Context(), peerOf(r), req)
+			out, err = rl.Wait(ctx, peerOf(r), req)
 		}
 		relayAnswer(w, out, err)
 	})

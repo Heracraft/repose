@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -109,6 +110,9 @@ func TestCloseWithUnreadBytesResetsThePeer(t *testing.T) {
 // is mid-burst reads everything the hypervisor sent before it closes, so
 // the hypervisor's side sees EOF, never ECONNRESET (I-186).
 func TestRunDrainsBeforeClosing(t *testing.T) {
+	// The peer here never closes, as a hypervisor without its thread.
+	defer func(d time.Duration) { DetachMax = d }(DetachMax)
+	DetachMax = 300 * time.Millisecond
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "console.sock")
 	ln, err := net.Listen("unix", sock)
@@ -160,6 +164,86 @@ func TestRunDrainsBeforeClosing(t *testing.T) {
 	if st.Size() != 4096*1024 {
 		t.Fatalf("console.log has %d bytes, want every byte written (%d)", st.Size(), 4096*1024)
 	}
+}
+
+// TestDetachReadsUpToThePeersClose: the hypervisor sees the end while it
+// may still write, sends what it has and closes; all of it is in the log
+// and Run waits for exactly that (I-2713).
+func TestDetachReadsUpToThePeersClose(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("a Mac's launcher drops a reader that is gone; capture there just closes")
+	}
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "console.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	tl := New(sock, filepath.Join(dir, "console.log"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- tl.Run(ctx) }()
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if n, err := c.Read(make([]byte, 64)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("the hypervisor's side: n=%d err=%v, want EOF", n, err)
+	}
+	time.Sleep(200 * time.Millisecond) // longer than any quiet a reader might wait for
+	if _, err := c.Write([]byte("the last line\n")); err != nil {
+		t.Fatalf("a write after the end was announced: %v", err)
+	}
+	_ = c.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(tl.Log); !bytes.HasSuffix(b, []byte("the last line\n")) {
+		t.Fatalf("log: %q", b)
+	}
+}
+
+// TestAFailedReleaseIsToldOnceAndLate (I-2714): hostd starts before it can
+// reach a machine, so the first failures say nothing; one that lasts is
+// told once, and a release that works later is told too.
+func TestAFailedReleaseIsToldOnceAndLate(t *testing.T) {
+	defer func(f func(int) bool) { threadGone = f }(threadGone)
+	threadGone = func(int) bool { return true }
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var tries int
+		var told []time.Duration
+		var works bool
+		tl := &Tailer{
+			Release: func(context.Context) error {
+				tries++
+				if works {
+					return nil
+				}
+				return errors.New("no answer")
+			},
+			Released: func(error) { told = append(told, time.Since(start)) },
+		}
+		var g goneReader
+		for time.Since(start) < 30*time.Minute {
+			time.Sleep(g.look(context.Background(), tl, 1))
+		}
+		if len(told) != 1 || told[0] < 5*time.Minute || told[0] > 7*time.Minute {
+			t.Fatalf("told at %v", told)
+		}
+		if tries < 50 || tries > 70 {
+			t.Fatalf("%d tries in 30 minutes", tries)
+		}
+		works = true
+		for range 5 {
+			time.Sleep(g.look(context.Background(), tl, 1))
+		}
+		if len(told) != 2 {
+			t.Fatalf("after it worked: told at %v", told)
+		}
+	})
 }
 
 // A guest printing without pause gets Burst bytes, then Rate a second; the

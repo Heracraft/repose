@@ -26,6 +26,7 @@ var (
 	errInvalidPosition  = errors.New("rail_position must be zero or a positive number")
 	errInvalidForkTurn  = errors.New("invalid turn_index for fork")
 	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
+	errPersistFailed    = errors.New("could not save thread state to disk")
 )
 
 type liveMessageInput struct {
@@ -51,6 +52,12 @@ type activeRun struct {
 	consumedWithdrawn    bool // the prompt carries withdrawnMessageNote
 	compacting           bool // a manual compaction: steers wait for it
 	heldSteers           int  // steers at the head of the queue that wait for it
+
+	io     *agentIO        // the agent process of this turn, once the provider has one
+	replay *heldReplay     // set while the turn is read again from the journal (held_resume.go)
+	told   map[string]bool // what went out about this run, by id
+
+	backgroundCount int // what the person was last told runs in the background
 }
 
 func (a *activeRun) ownsTurn(turnID string) bool {
@@ -107,6 +114,7 @@ type ThreadRunner struct {
 	titleGenTimeout time.Duration
 	titleExecFn     func(context.Context, asideRunSpec) (asideExecResult, error)
 	titleSem        chan struct{}
+	startTool       startTool
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
 	worktreesCache  *Coalescer
@@ -151,18 +159,18 @@ type ThreadRunner struct {
 	accounts                map[string]accountReport                  // account -> its usage as the agent last said
 	wakeHolds               func(ctx context.Context, next time.Time) // has something wake this daemon when the next held thread goes on
 	onTurnLimited           func(machine string, hold UsageHold)
-	goals                   map[string]*goalRecord   // threadKey of the lead -> its goal
-	goalStalls              map[string]*goalStall    // threadKey of the lead -> since when nothing runs in its goal
-	goalsWatched            bool                     // the stall watch has looked once since the start
+	goals                   map[string]*goalRecord // threadKey of the lead -> its goal
+	goalStalls              map[string]*goalStall  // threadKey of the lead -> since when nothing runs in its goal
+	goalsWatched            bool                   // the stall watch has looked once since the start
 	goalNudgeAfter          time.Duration
 	goalAlertAfter          time.Duration
-	cutAtExit               []string                              // threads the last exit cut in the middle of a turn
+	cutAtExit               []string                                // threads the last exit cut in the middle of a turn
 	onGoalNews              func(machine, lead string, news string) // "finished" or "stopped"
-	goalsDir                string                   // where the goal files are; empty keeps them in memory
-	goalIO                  sync.Mutex               // one goal file write at a time; taken before mu
-	usageReserve            func(machine string) int // the machine's usage_reserve; nil means none
-	goalCommand             string                   // how an agent on this machine reaches `repose-workspace goal`
-	goalStagger             time.Duration            // how far apart an opened gate starts one account's threads
+	goalsDir                string                                  // where the goal files are; empty keeps them in memory
+	goalIO                  sync.Mutex                              // one goal file write at a time; taken before mu
+	usageReserve            func(machine string) int                // the machine's usage_reserve; nil means none
+	goalCommand             string                                  // how an agent on this machine reaches `repose-workspace goal`
+	goalStagger             time.Duration                           // how far apart an opened gate starts one account's threads
 	log                     *slog.Logger
 	usageReadMu             sync.Mutex // one read at a time
 	usageReadAt             time.Time  // guarded by usageReadMu
@@ -177,9 +185,14 @@ type ThreadRunner struct {
 	relayBridge             atomic.Pointer[relayBridge]
 	checkpoints             *checkpointManager
 	checkpointWG            sync.WaitGroup
-	rewindingWorktrees      map[string]bool   // canonical git top -> true while RevertFiles rewind is in flight
-	activeTops              map[string]string // threadKey -> canonical git top of running turn
-	threadGen               map[string]uint64 // threadKey -> generation incremented on rewind/rerun/delete
+	rewindingWorktrees      map[string]bool          // canonical git top -> true while RevertFiles rewind is in flight
+	activeTops              map[string]string        // threadKey -> canonical git top of running turn
+	threadGen               map[string]uint64        // threadKey -> generation incremented on rewind/rerun/delete
+	held                    *heldAgents              // nil: agents are the daemon's own children (held.go)
+	starting                atomic.Int32             // turns whose message is not with their agent yet
+	unsent                  map[string]*startingTurn // threadKey -> a message the last daemon did not get to its agent
+	recoveredDeliveries     map[string]bool          // delivery keys recovered on TakeOver for crash-retry dedup
+	unsaved                 map[string]bool          // threadKey -> its file could not be written
 }
 
 func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *TranscriptScanner, broker *EventBroker, demo bool) *ThreadRunner {
@@ -245,6 +258,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		rewindingWorktrees:    make(map[string]bool),
 		activeTops:            make(map[string]string),
 		threadGen:             make(map[string]uint64),
+		unsaved:               make(map[string]bool),
 	}
 	homeDir := ""
 	if scanner != nil {
@@ -288,6 +302,9 @@ func (r *ThreadRunner) ConfigurePersistence(dir string) {
 		}
 		sum.CanCompact = r.canCompact(sum.Machine, sum.Agent)
 		sum.CompactFocus = sum.CanCompact && takesCompactFocus(sum.Agent)
+		if m, ok := r.strictModeFor(k); ok && accessModeStrictness(m) > accessModeStrictness(sum.AccessMode) {
+			sum.AccessMode = m
+		}
 		r.persistedIndex[k] = sum
 	}
 	r.accounts = store.LoadAccounts()
@@ -543,11 +560,15 @@ func (r *ThreadRunner) revokeRelayThreads(machine string, threadIDs []string) {
 }
 
 func (r *ThreadRunner) notifyRelayTurn(machine, threadID, kind, state, summary string) {
+	r.notifyRelayTurnWithID(machine, threadID, "", kind, state, summary)
+}
+
+func (r *ThreadRunner) notifyRelayTurnWithID(machine, threadID, noticeID, kind, state, summary string) {
 	if r == nil || !r.fleet.IsLocal(machine) {
 		return
 	}
 	if b := r.getRelayBridge(); b != nil {
-		b.NotifyTurnLifecycle(threadID, kind, state, summary)
+		b.NotifyTurnLifecycleWithID(noticeID, threadID, kind, state, summary)
 	}
 }
 
@@ -936,11 +957,14 @@ func (r *ThreadRunner) setActiveWaitingBackground(machine, threadID, turnID stri
 		return
 	}
 
+	act.backgroundCount = bgCount
 	if waiting {
 		act.hasBackgroundWork = true
 		// If the user already queued a follow-up while the parent was finishing,
-		// drain and inject it immediately into the live session.
-		if len(td.Queue) > 0 && act.injectLive != nil && act.limited == nil && !r.closed && !r.deleted[k] &&
+		// drain and inject it immediately into the live session — unless it was
+		// explicitly queued with mode="queue" after the turn was already waiting
+		// on background work (WaitForTurnEnd).
+		if len(td.Queue) > 0 && !td.Queue[0].WaitForTurnEnd && act.replay == nil && act.injectLive != nil && act.limited == nil && !r.closed && !r.deleted[k] &&
 			(td.Queue[0].PeerOrigin == nil || r.goalGateLocked(&td.ThreadSummary) == "") {
 			drainQueuedMsg = td.Queue[0]
 			td.Queue = td.Queue[1:]
@@ -1256,11 +1280,24 @@ func (r *ThreadRunner) drainPersistBatch() {
 			}
 			r.mu.Unlock()
 			if hasRec {
-				_ = store.SaveThread(rec)
+				err := store.SaveThread(rec)
+				r.mu.Lock()
+				if err != nil {
+					r.unsaved[k] = true
+				} else {
+					delete(r.unsaved, k)
+					if m, ok := r.strictModeFor(k); ok && accessModeStrictness(rec.Detail.AccessMode) >= accessModeStrictness(m) {
+						r.clearStrictMode(k)
+					}
+				}
+				r.mu.Unlock()
 			}
 		}
 		for _, id := range deletedIDs {
 			store.DeleteThread(id)
+			r.mu.Lock()
+			delete(r.unsaved, threadKey(r.fleet.LocalSlug(), id))
+			r.mu.Unlock()
 		}
 		r.mu.Lock()
 		summaries := make([]ThreadSummary, 0, len(r.persistedIndex))
@@ -1322,6 +1359,7 @@ func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
 		delete(r.skipPriorContext, c.key)
 		delete(r.withdrawnMessage, c.key)
 		delete(r.sessionAllowedTools, c.key)
+		r.carryAllowedLocked(c.key)
 		delete(r.titleManual, c.key)
 		delete(r.holdTries, c.key)
 		delete(r.titleNeedsRefine, c.key)
@@ -1943,6 +1981,7 @@ func (r *ThreadRunner) ActiveCounts(ctx context.Context) (byMachine map[string]i
 // per-thread disk store.
 func (r *ThreadRunner) GetThread(ctx context.Context, machine, id string) (ThreadDetail, error) {
 	k := threadKey(machine, id)
+	r.waitReplayed(ctx, k)
 
 	r.mu.Lock()
 	if r.deleted[k] {
@@ -1993,6 +2032,10 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	td.CanCompact = r.canCompact(machine, td.Agent)
 	td.CompactFocus = td.CanCompact && takesCompactFocus(td.Agent)
 	td.Usage = r.accounts[limitAccount(threadAgent(&td), td.Model)].windows
+	if m, ok := r.strictModeFor(k); ok && accessModeStrictness(m) > accessModeStrictness(td.AccessMode) {
+		td.AccessMode = m
+		r.markPersistDirtyLocked(machine, id)
+	}
 	r.managed[k] = &td
 	r.persistedIndex[k] = td.ThreadSummary
 	if len(rec.ProviderSessions) > 0 {
@@ -2362,6 +2405,8 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	delete(r.skipPriorContext, k)
 	delete(r.withdrawnMessage, k)
 	delete(r.sessionAllowedTools, k)
+	r.carryAllowedLocked(k)
+	r.clearStrictMode(k)
 	delete(r.titleManual, k)
 	delete(r.titleNeedsRefine, k)
 	delete(r.holdTries, k)
@@ -2577,6 +2622,7 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 		delete(r.withdrawnMessage, k)
 		delete(r.holdTries, k)
 		delete(r.sessionAllowedTools, k)
+		r.carryAllowedLocked(k)
 		delete(r.titleManual, k)
 		delete(r.titleNeedsRefine, k)
 		r.deleted[k] = true
@@ -2754,6 +2800,34 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	if wtTop != "" && r.rewindingWorktrees[wtTop] {
 		r.mu.Unlock()
 		return ThreadDetail{}, CompactMutationResponse{}, false, errRewindInProgress
+	}
+	// Crash-retry deduplication for guestd /internal/relay/deliver: if an earlier
+	// daemon persisted the turn/queue entry and crashed before HTTP 200 reached
+	// guestd, treat guestd's retry as already delivered instead of starting a duplicate.
+	if deliverIfIdle && req.PeerOrigin != nil {
+		if dk := peerDeliveryKey(machine, id, req.PeerOrigin, text); dk != "" {
+			if r.recoveredDeliveries[dk] {
+				delete(r.recoveredDeliveries, dk)
+				r.mu.Unlock()
+				return ThreadDetail{}, CompactMutationResponse{}, false, nil
+			}
+			if n := len(td.Turns); n > 0 && td.Turns[n-1].Streaming && peerDeliveryKey(machine, id, td.Turns[n-1].PeerOrigin, td.Turns[n-1].Prompt) == dk {
+				r.mu.Unlock()
+				return ThreadDetail{}, CompactMutationResponse{}, false, nil
+			}
+		}
+		if msgID := strings.TrimSpace(req.PeerOrigin.MsgID); msgID != "" {
+			for i := range td.Queue {
+				if td.Queue[i].PeerOrigin != nil && strings.TrimSpace(td.Queue[i].PeerOrigin.MsgID) == msgID {
+					r.mu.Unlock()
+					return ThreadDetail{}, CompactMutationResponse{}, false, nil
+				}
+			}
+			if n := len(td.Turns); n > 0 && td.Turns[n-1].PeerOrigin != nil && strings.TrimSpace(td.Turns[n-1].PeerOrigin.MsgID) == msgID {
+				r.mu.Unlock()
+				return ThreadDetail{}, CompactMutationResponse{}, false, nil
+			}
+		}
 	}
 	prevAct, isRunning := r.active[k]
 	if deliverIfIdle && isRunning {
@@ -2992,13 +3066,14 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	holdSteer := isRunning && mode == "steer" && prevAct != nil && prevAct.compacting && !req.FreshSession && !req.ApprovePlan
 	if held || isRunning && (mode == "queue" || mode == "send" || holdSteer) {
 		qm := QueuedMessage{
-			ID:          "q-" + shortRandHex(4),
-			Text:        text,
-			Mentions:    cloneSlice(req.Mentions),
-			Effort:      normalizeEffort(req.Effort),
-			Attachments: atts,
-			PeerOrigin:  clonePeerOrigin(req.PeerOrigin),
-			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+			ID:             "q-" + shortRandHex(4),
+			Text:           text,
+			Mentions:       cloneSlice(req.Mentions),
+			Effort:         normalizeEffort(req.Effort),
+			Attachments:    atts,
+			PeerOrigin:     clonePeerOrigin(req.PeerOrigin),
+			WaitForTurnEnd: isRunning && mode == "queue" && prevAct != nil && prevAct.waitingBackground,
+			CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		}
 		if holdSteer {
 			at := min(prevAct.heldSteers, len(td.Queue))
@@ -3161,9 +3236,10 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		r.publishUsage(machine) // it counts the threads that wait
 	}
 
-	// Dispatch the agent turn immediately before SSE fanout so agent startup
-	// overlaps with client notification and HTTP response writes.
-	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts, runDone, prevDone)
+	// Record starting/<turn>.json synchronously before spawning executeTurn so
+	// handleDeliver / handleSendMessage / Leave never race with goroutine startup.
+	startRef := r.turnStarts(machine, id, turnID, text, req.Mentions)
+	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts, runDone, prevDone, startRef)
 	if shouldAutoTitle {
 		go r.maybeGenerateInitialTitle(machine, id, initialExpectedTitle, text, atts)
 	}
@@ -3554,7 +3630,7 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 			AccessMode:  td.AccessMode,
 			WorkDir:     firstNonEmpty(td.Worktree, r.fleet.LocalRepo()),
 			HomeDir:     r.scanner.homeDir,
-			SurfaceHint: workspaceSurfaceHint,
+			SurfaceHint: surfaceHint(r.startTool.known()),
 			Prompt:      prompt,
 			RawPrompt:   prompt,
 		},
@@ -3905,6 +3981,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	if resolvedBranch != nil {
 		td.Branch = *resolvedBranch
 	}
+	oldMode := td.AccessMode
 	if req.AccessMode != nil {
 		td.AccessMode = *req.AccessMode
 	}
@@ -3913,6 +3990,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		// Keep r.providerSessions[k] intact so switching providers and switching
 		// back before sending a message preserves the native CLI session.
 		delete(r.sessionAllowedTools, k)
+		r.carryAllowedLocked(k)
 		td.ContextTokens = r.sessionContextTokensLocked(k, td)
 		td.Usage = r.accounts[limitAccount(threadAgent(td), td.Model)].windows
 	}
@@ -3931,19 +4009,30 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		// Clear prior session-wide tool allowances when switching out of YOLO
 		// into Ask first or Plan so subsequent tool calls actually pause/gate.
 		delete(r.sessionAllowedTools, k)
+		r.carryAllowedLocked(k)
 	}
 
 	var autoApproved []PendingApproval
 	var pendingWakes []chan toolApprovalDecision
 	var liveSetMode func(AccessMode)
+	var activeCancel context.CancelFunc
 	var newMode AccessMode
-	if modeChanged {
+	tightening := false
+	loosening := false
+	needModeSave := false
+	if req.AccessMode != nil && *req.AccessMode != "" {
 		newMode = *req.AccessMode
-		if newMode == AccessFull {
-			autoApproved, pendingWakes = r.autoApproveThreadToolApprovalsLocked(machine, id)
+		if newMode != oldMode {
+			modeChanged = true
 		}
-		if act, ok := r.active[k]; ok && act != nil && act.setMode != nil {
+		if modeChanged || r.unsaved[k] {
+			needModeSave = true
+			tightening = accessModeStrictness(newMode) > accessModeStrictness(oldMode)
+			loosening = !tightening && modeChanged
+		}
+		if act, ok := r.active[k]; ok && act != nil {
 			liveSetMode = act.setMode
+			activeCancel = act.cancel
 		}
 	}
 
@@ -3958,6 +4047,68 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		}
 	}
 	r.mu.Unlock()
+	if modeChanged && newMode != AccessFull && r.codexApp != nil {
+		r.codexApp.stopUnheldSubagents(machine, id) // also when the thread's own turn is over
+	}
+	// When tightening permissions (YOLO -> Ask first / Plan, Ask first -> Plan),
+	// push the stricter mode to the live agent BEFORE returning so an immediate
+	// crash cannot leave Claude or Pi still running in the looser mode.
+	tightenedLive := false
+	if tightening && liveSetMode != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			liveSetMode(newMode)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		tightenedLive = true
+	}
+	if needModeSave {
+		// Before the person hears that it is done: a daemon that dies now must
+		// not go on in YOLO in a thread they have just taken out of it, and must
+		// never report HTTP 200 when disk failed to persist access_mode.
+		if r.savedNow(machine, id) {
+			r.clearStrictMode(k)
+		} else if loosening {
+			r.mu.Lock()
+			if cur, ok := r.managed[k]; ok && cur != nil && cur.AccessMode == newMode {
+				cur.AccessMode = oldMode
+				r.markPersistDirtyLocked(machine, id)
+			}
+			r.mu.Unlock()
+			return ThreadSummary{}, errPersistFailed
+		} else {
+			// Tightening or retrying an unsaved strict mode on a full disk:
+			// keep the stricter mode active and write it to /run/repose/workspace/modes.json
+			// so a daemon crash or restart stays fail-closed. If /run is full too,
+			// stop the active turn so it cannot execute unasked across a crash.
+			savedTmpfs := r.saveStrictMode(k, newMode)
+			if !savedTmpfs && activeCancel != nil {
+				activeCancel()
+			}
+			if r.broker != nil {
+				r.broker.Publish(WorkspaceEvent{
+					Type:     "thread.updated",
+					Machine:  machine,
+					ThreadID: id,
+					Payload:  summary,
+				})
+			}
+			r.triggerRelaySync()
+			return ThreadSummary{}, errPersistFailed
+		}
+	}
+	if modeChanged && newMode == AccessFull {
+		r.mu.Lock()
+		if cur, ok := r.managed[k]; ok && cur != nil && cur.AccessMode == AccessFull {
+			autoApproved, pendingWakes = r.autoApproveThreadToolApprovalsLocked(machine, id)
+			summary = cur.ThreadSummary
+		}
+		r.mu.Unlock()
+	}
 
 	if len(childSettleIDs) > 0 {
 		settledTrue := true
@@ -3984,13 +4135,13 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		})
 	}
 	r.triggerRelaySync()
-	if liveSetMode != nil || len(pendingWakes) > 0 {
+	if (!tightenedLive && liveSetMode != nil) || len(pendingWakes) > 0 {
 		// Apply the live mode switch BEFORE unblocking any waiting approval
 		// callback so the agent observes the new mode (e.g. Claude
 		// set_permission_mode, ACP set_mode, Pi mode file) before issuing its
 		// very next tool call.
 		go func() {
-			if liveSetMode != nil {
+			if !tightenedLive && liveSetMode != nil {
 				liveSetMode(newMode)
 			}
 			for _, ch := range pendingWakes {
@@ -4123,9 +4274,10 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 	// immediately open GET /machines/{m}/threads/{thread_id} with zero race.
 	r.publishThread(cp)
 	r.gov.RecordTriggerRun(machine, run)
+	startRef := r.turnStarts(machine, threadID, turnID, prompt, nil)
 	go func(runRec TriggerRun) {
 		start := time.Now()
-		r.executeTurn(runCtx, machine, threadID, turnID, prompt, nil, nil, runDone, nil)
+		r.executeTurn(runCtx, machine, threadID, turnID, prompt, nil, nil, runDone, nil, startRef)
 		runRec.DurationMs = time.Since(start).Milliseconds()
 		runRec.Status = "ok"
 		r.mu.Lock()
@@ -4198,6 +4350,50 @@ func (r *ThreadRunner) PendingToolApprovals(machine string) []PendingApproval {
 		}
 	}
 	return out
+}
+
+// carryAllowedLocked keeps what the person allowed for a session for the next
+// daemon, and as surely what they took back.
+func (r *ThreadRunner) carryAllowedLocked(k string) {
+	if r.held == nil {
+		return
+	}
+	tools := slices.Sorted(maps.Keys(r.sessionAllowedTools[k]))
+	r.held.state.setAllowed(k, tools)
+}
+
+func accessModeStrictness(m AccessMode) int {
+	switch m {
+	case AccessPlan:
+		return 2
+	case AccessSupervised:
+		return 1
+	case AccessFull:
+		return 0
+	default:
+		return 1
+	}
+}
+
+func (r *ThreadRunner) strictModeFor(k string) (AccessMode, bool) {
+	if r == nil || r.held == nil {
+		return "", false
+	}
+	return r.held.state.strictMode(k)
+}
+
+func (r *ThreadRunner) saveStrictMode(k string, m AccessMode) bool {
+	if r == nil || r.held == nil {
+		return false
+	}
+	return r.held.state.setStrictMode(k, m)
+}
+
+func (r *ThreadRunner) clearStrictMode(k string) {
+	if r == nil || r.held == nil {
+		return
+	}
+	r.held.state.clearStrictMode(k)
 }
 
 func (r *ThreadRunner) isToolAllowedForSession(machine, threadID, toolName string) bool {
@@ -4866,7 +5062,7 @@ func (r *ThreadRunner) requestQuestionnaire(
 		reasonText = clonedQuestions[0].Question
 	}
 
-	approvalID := "apr-q-" + shortRandHex(6)
+	approvalID := "apr-q-" + lineKey([]byte(threadID+" "+approvalSuffix))
 	ap := PendingApproval{
 		ID:        approvalID,
 		Machine:   machine,
@@ -4948,7 +5144,7 @@ func (r *ThreadRunner) requestQuestionnaire(
 	if r.gov != nil {
 		r.gov.PublishState(machine)
 	}
-	if onBlocked != nil {
+	if onBlocked != nil && r.tellOnce(machine, threadID, approvalID) {
 		onBlocked(machine, threadID, "questionnaire", string(agent))
 	}
 
@@ -5120,9 +5316,11 @@ func (r *ThreadRunner) requestToolExecApproval(
 	if r.gov != nil {
 		r.gov.PublishState(machine)
 	}
-	r.notifyRelayTurn(machine, threadID, "needs_input", "needs_input", "")
-	if onBlocked != nil {
-		onBlocked(machine, threadID, "tool_exec", toolName)
+	if r.tellOnce(machine, threadID, approvalID) {
+		r.notifyRelayTurn(machine, threadID, "needs_input", "needs_input", "")
+		if onBlocked != nil {
+			onBlocked(machine, threadID, "tool_exec", toolName)
+		}
 	}
 
 	select {
@@ -5181,6 +5379,31 @@ func (r *ThreadRunner) requestToolExecApproval(
 		}
 		return toolApprovalDecision{Allow: false}, true
 	}
+}
+
+// tellOnce reports whether nobody outside has heard of id yet, and notes that
+// they have now. The note comes first: a daemon that dies in between has told
+// nobody, and the card is there; the other way round it would tell twice.
+func (r *ThreadRunner) tellOnce(machine, threadID, id string) bool {
+	r.mu.Lock()
+	act := r.active[threadKey(machine, threadID)]
+	if act == nil {
+		r.mu.Unlock()
+		return true
+	}
+	if act.told[id] {
+		r.mu.Unlock()
+		return false
+	}
+	if act.told == nil {
+		act.told = make(map[string]bool)
+	}
+	act.told[id] = true
+	io := act.io
+	r.mu.Unlock()
+	// With no room for the note, or another daemon on the agent, it says nothing:
+	// the one that has the agent tells.
+	return io.keep(heldNote{K: noteTold, ID: id}) == nil || !io.lost()
 }
 
 // ResolveToolApproval resolves a pending mid-turn tool_exec approval.
@@ -5267,6 +5490,7 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 			r.sessionAllowedTools[tk] = make(map[string]bool)
 		}
 		r.sessionAllowedTools[tk][strings.ToLower(pa.toolName)] = true
+		r.carryAllowedLocked(tk)
 	}
 
 	var parentID string
@@ -5574,7 +5798,7 @@ func (r *ThreadRunner) attachRelay(ctx context.Context, machine, threadID string
 	}
 }
 
-func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef, runDone, prevDone chan struct{}) {
+func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef, runDone, prevDone chan struct{}, startRef *turnStartRef) {
 	defer func() {
 		if runDone != nil {
 			close(runDone)
@@ -5587,6 +5811,11 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 	}()
 	start := time.Now()
+	if startRef == nil {
+		startRef = r.turnStarts(machine, threadID, turnID, prompt, mentions)
+	}
+	saveStart, sent := startRef.save, startRef.sent
+	defer sent()
 
 	// If this turn superseded or followed a cancelled/steered turn, wait briefly
 	// for the interrupted turn's teardown so its session ID is persisted and its
@@ -5691,6 +5920,11 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		delete(r.pendingPriorContext, k)
 		actCur.consumedPendingPrior = consumedPendingPrior
 		actCur.consumedSkipPrior = skipPrior
+		if consumedPendingPrior != "" || skipPrior || withdrawn {
+			saveStart(func(st *startingTurn) {
+				st.PendingPrior, st.SkipPrior, st.Withdrawn = consumedPendingPrior, skipPrior, withdrawn
+			})
+		}
 		priorCtx := consumedPendingPrior
 		fallbackPriorCtx := ""
 		var fallbackPriorCtxFn func() string
@@ -5741,48 +5975,6 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			priorCtx = ""
 		}
 
-		// Record the native session ID eagerly as soon as the provider emits it
-		// so even a cancelled or steered Turn 1 preserves its warm session.
-		onSessionID := func(sid string) {
-			if !isSafeSessionID(sid) {
-				return
-			}
-			r.mu.Lock()
-			tdCur := r.managed[k]
-			if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch {
-				r.mu.Unlock()
-				return
-			}
-			turnPos := -1
-			for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
-				if tdCur.Turns[idx].ID == turnID {
-					turnPos = idx + 1
-					break
-				}
-			}
-			if turnPos < 0 {
-				r.mu.Unlock()
-				return
-			}
-			// Record a brand-new session eagerly (including after cross-provider
-			// invalidation where sessID == ""), or update sessionID if the provider
-			// forked/rotated it, without advancing TurnCount past unacknowledged !cmd
-			// or interrupted turns until this turn actually completes.
-			cur, exists := r.providerSessions[k][agent]
-			if !exists || cur.SessionID == "" || (sessID == "" && cur.TurnCount <= turnPos) {
-				r.setProviderSessionLocked(k, agent, sid, turnPos)
-				if sid != sessID {
-					delete(r.forkNext, k)
-				}
-				r.markPersistDirtyLocked(machine, threadID)
-			} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
-				r.setProviderSessionLocked(k, agent, sid, cur.TurnCount)
-				delete(r.forkNext, k)
-				r.markPersistDirtyLocked(machine, threadID)
-			}
-			r.mu.Unlock()
-		}
-
 		var peerOrigin *PeerOrigin
 		if td != nil {
 			for i := len(td.Turns) - 1; i >= 0; i-- {
@@ -5814,6 +6006,10 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 				}
 			}
 		}
+		goalTold := ""
+		if rec := r.goals[k]; rec != nil && rec.Tell != "" && rec.toldIn == turnID {
+			goalTold = goalTellKey(rec)
+		}
 
 		spec := cliRunSpec{
 			Agent:             agent,
@@ -5824,10 +6020,10 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			RawPrompt:         modelPrompt,
 			PriorContext:      fallbackPriorCtx,
 			PriorContextFn:    fallbackPriorCtxFn,
-			OnSessionID:       onSessionID,
+			OnSessionID:       r.sessionKeeper(machine, threadID, turnID, agent, sessID, startEpoch),
 			Mentions:          mentions,
 			Attachments:       attachments,
-			SurfaceHint:       workspaceSurfaceHint,
+			SurfaceHint:       surfaceHint(r.startTool.find()),
 			InlineSurfaceHint: !agentUsesNativeSurfaceHint(agent) && (sessID == "" || !sessSurfaceHintSent) && shouldPrependInlineSurfaceHint(modelPrompt),
 		}
 		if td != nil {
@@ -5883,129 +6079,15 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 		spec.Skills = resolvedSkills
 
-		restorePendingLocked := func(tdCur *ThreadDetail) {
-			if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch || len(tdCur.Turns) == 0 || tdCur.Turns[len(tdCur.Turns)-1].ID != turnID {
-				return
-			}
-			if r.restoreConsumedContextLocked(k, tdCur, &activeRun{
-				agent: spec.Agent, turnID: turnID, consumedPendingPrior: consumedPendingPrior, consumedSkipPrior: skipPrior, consumedWithdrawn: withdrawn,
-			}) {
-				r.markPersistDirtyLocked(machine, threadID)
-			}
-		}
-
+		spec.run = &turnRun{runner: r, start: turnStart{
+			Machine: machine, Thread: threadID, Turn: turnID, At: start, Agent: spec.Agent,
+			WorkDir: spec.WorkDir, HomeDir: spec.HomeDir, Model: spec.Model, Effort: spec.Effort, Access: spec.AccessMode,
+			SessionID: sessID, Fork: forkSess, PriorCount: priorCount,
+			PendingPrior: consumedPendingPrior, SkipPrior: skipPrior, Withdrawn: withdrawn, HoldDelta: holdDeltaNote,
+			GoalTold: goalTold,
+		}, onSent: sent}
 		res := r.runLocalAgentCLI(ctx, machine, threadID, turnID, spec)
-		if res.Cancelled {
-			r.mu.Lock()
-			tdCur := r.managed[k]
-			// Keep provider session synchronized across clean cancel/steer so the
-			// next turn resumes the warm native session instead of dropping cold.
-			// Never resurrect a session after a reset boundary (epoch change) or
-			// after RerunTurn truncated this turn out of tdCur.Turns.
-			if tdCur != nil && !r.deleted[k] && r.sessionEpochs[k] == startEpoch {
-				sid := firstNonEmpty(res.SessionID, spec.SessionID)
-				if isSafeSessionID(sid) {
-					turnPos := -1
-					for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
-						if tdCur.Turns[idx].ID == turnID {
-							turnPos = idx + 1
-							break
-						}
-					}
-					if turnPos > 0 {
-						cur, exists := r.providerSessions[k][spec.Agent]
-						if !exists || cur.SessionID == "" || (spec.SessionID == "" && cur.TurnCount <= turnPos) {
-							// Fresh session was cancelled: keep its session ID at turnPos
-							// so the next turn resumes it instead of going cold or inheriting
-							// an older invalidated session's TurnCount.
-							r.setProviderSessionLocked(k, spec.Agent, sid, turnPos)
-							if sid != spec.SessionID {
-								delete(r.forkNext, k)
-							}
-							r.markPersistDirtyLocked(machine, threadID)
-						} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
-							// Provider rotated/forked the session before cancel: preserve the
-							// new session ID while keeping cur.TurnCount at the last completed
-							// turn so any intervening !cmd or interrupted edits stay visible.
-							r.setProviderSessionLocked(k, spec.Agent, sid, cur.TurnCount)
-							delete(r.forkNext, k)
-							r.markPersistDirtyLocked(machine, threadID)
-						}
-						if res.SurfaceHintSent {
-							r.markProviderSurfaceHintSentLocked(k, spec.Agent, sid)
-							r.markPersistDirtyLocked(machine, threadID)
-						}
-					}
-				}
-			}
-			restorePendingLocked(tdCur)
-			superseded := r.active[k] != nil && ((runDone != nil && r.active[k].done != runDone) || (runDone == nil && r.active[k].turnID != turnID))
-			r.mu.Unlock()
-			if !superseded {
-				r.notifyRelayTurn(machine, threadID, "error", "idle", "cancelled")
-			}
-			return
-		}
-		r.mu.Lock()
-		// Guard against a superseded/cancelled goroutine racing past res.Cancelled
-		// and mutating a newer turn's provider session or forkNext state.
-		act := r.active[k]
-		if act == nil || (runDone != nil && act.done != runDone) || (runDone == nil && act.turnID != turnID) {
-			r.mu.Unlock()
-			return
-		}
-		finalTurnID := act.turnID
-		completedTurns := priorCount + 1
-		tdCur := r.managed[k]
-		if tdCur != nil && len(tdCur.Turns) > 0 {
-			completedTurns = len(tdCur.Turns)
-		}
-		if holdDeltaNote {
-			completedTurns = min(completedTurns, r.providerSessions[k][spec.Agent].TurnCount)
-		}
-		if res.ErrMsg == "" && res.SessionID != "" {
-			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
-			if res.SurfaceHintSent {
-				r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
-			}
-			delete(r.forkNext, k)
-		} else if res.ErrMsg != "" && res.SessionInvalid {
-			// Only drop the provider session when the provider explicitly reported
-			// a stale/missing/corrupt session — never on transient 429/5xx/timeouts.
-			if spec.SessionID != "" || res.SessionID == "" || r.providerSessions[k][spec.Agent].SessionID == res.SessionID {
-				delete(r.providerSessions[k], spec.Agent)
-				delete(r.forkNext, k)
-			}
-		} else if res.SessionID != "" && res.SessionID != spec.SessionID {
-			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
-			if res.SurfaceHintSent {
-				r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
-			}
-			delete(r.forkNext, k)
-		}
-		if res.ErrMsg != "" {
-			restorePendingLocked(tdCur)
-		}
-		r.mu.Unlock()
-		durMs := time.Since(start).Milliseconds()
-		if res.ErrMsg != "" {
-			errorCode := turnLoginErrorCode(spec.Agent, res)
-			if errorCode == "" && res.Limit != nil {
-				errorCode = turnErrorCodeUsageLimit
-				r.holdThread(machine, threadID, finalTurnID, spec.Model, res.Limit)
-			}
-			r.finishTurnErrorCode(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg, errorCode)
-			if errorCode == turnErrorCodeNotLoggedIn {
-				r.noteAgentTurnLogin(spec.Agent, true)
-			}
-			return
-		}
-		r.noteAgentTurnLogin(spec.Agent, false)
-		r.mu.Lock()
-		delete(r.holdTries, k)
-		r.mu.Unlock()
-		r.liftHolds(machine, spec.Agent, &spec.Model, start)
-		r.finishTurn(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ExecutedModel)
+		r.settleTurn(spec, res, runDone, startEpoch)
 		return
 	}
 
@@ -6058,11 +6140,187 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 	r.finishTurn(machine, threadID, turnID, time.Since(start).Milliseconds(), 24800, 480, "")
 }
 
+// sessionKeeper records the native session ID as soon as the provider emits
+// it, so even a cancelled or steered first turn keeps its warm session.
+func (r *ThreadRunner) sessionKeeper(machine, threadID, turnID string, agent AgentKind, sessID string, startEpoch uint64) func(string) {
+	k := threadKey(machine, threadID)
+	return func(sid string) {
+		if !isSafeSessionID(sid) {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		tdCur := r.managed[k]
+		if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch {
+			return
+		}
+		turnPos := turnIndexByID(tdCur, turnID) + 1
+		if turnPos == 0 {
+			return
+		}
+		// Record a brand-new session at once (also after another provider
+		// invalidated it, sessID == ""), or take the ID when the provider
+		// forked or rotated it, without moving TurnCount past shell commands or
+		// interrupted turns the agent has not seen until this turn completes.
+		cur, exists := r.providerSessions[k][agent]
+		if !exists || cur.SessionID == "" || (sessID == "" && cur.TurnCount <= turnPos) {
+			r.setProviderSessionLocked(k, agent, sid, turnPos)
+			if sid != sessID {
+				delete(r.forkNext, k)
+			}
+			r.markPersistDirtyLocked(machine, threadID)
+		} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
+			r.setProviderSessionLocked(k, agent, sid, cur.TurnCount)
+			delete(r.forkNext, k)
+			r.markPersistDirtyLocked(machine, threadID)
+		}
+	}
+}
+
+// settleTurn ends a turn whose agent is done, from what the turn began with
+// and what the agent's reader made of it. The daemon that began the turn can
+// be another one (held.go).
+func (r *ThreadRunner) settleTurn(spec cliRunSpec, res cliRunResult, runDone chan struct{}, startEpoch uint64) {
+	st := &spec.run.start
+	machine, threadID, turnID := st.Machine, st.Thread, st.Turn
+	k := threadKey(machine, threadID)
+	defer spec.run.ended()
+
+	restorePendingLocked := func(tdCur *ThreadDetail) {
+		if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch || len(tdCur.Turns) == 0 || tdCur.Turns[len(tdCur.Turns)-1].ID != turnID {
+			return
+		}
+		if r.restoreConsumedContextLocked(k, tdCur, &activeRun{
+			agent: spec.Agent, turnID: turnID, consumedPendingPrior: st.PendingPrior, consumedSkipPrior: st.SkipPrior, consumedWithdrawn: st.Withdrawn,
+		}) {
+			r.markPersistDirtyLocked(machine, threadID)
+		}
+	}
+
+	if res.Cancelled {
+		r.mu.Lock()
+		tdCur := r.managed[k]
+		// Keep provider session synchronized across clean cancel/steer so the
+		// next turn resumes the warm native session instead of dropping cold.
+		// Never resurrect a session after a reset boundary (epoch change) or
+		// after RerunTurn truncated this turn out of tdCur.Turns.
+		if tdCur != nil && !r.deleted[k] && r.sessionEpochs[k] == startEpoch {
+			sid := firstNonEmpty(res.SessionID, spec.SessionID)
+			if isSafeSessionID(sid) {
+				turnPos := -1
+				for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
+					if tdCur.Turns[idx].ID == turnID {
+						turnPos = idx + 1
+						break
+					}
+				}
+				if turnPos > 0 {
+					cur, exists := r.providerSessions[k][spec.Agent]
+					if !exists || cur.SessionID == "" || (spec.SessionID == "" && cur.TurnCount <= turnPos) {
+						// Fresh session was cancelled: keep its session ID at turnPos
+						// so the next turn resumes it instead of going cold or inheriting
+						// an older invalidated session's TurnCount.
+						r.setProviderSessionLocked(k, spec.Agent, sid, turnPos)
+						if sid != spec.SessionID {
+							delete(r.forkNext, k)
+						}
+						r.markPersistDirtyLocked(machine, threadID)
+					} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
+						// Provider rotated/forked the session before cancel: preserve the
+						// new session ID while keeping cur.TurnCount at the last completed
+						// turn so any intervening !cmd or interrupted edits stay visible.
+						r.setProviderSessionLocked(k, spec.Agent, sid, cur.TurnCount)
+						delete(r.forkNext, k)
+						r.markPersistDirtyLocked(machine, threadID)
+					}
+					if res.SurfaceHintSent {
+						r.markProviderSurfaceHintSentLocked(k, spec.Agent, sid)
+						r.markPersistDirtyLocked(machine, threadID)
+					}
+				}
+			}
+		}
+		restorePendingLocked(tdCur)
+		superseded := r.active[k] != nil && ((runDone != nil && r.active[k].done != runDone) || (runDone == nil && r.active[k].turnID != turnID))
+		r.mu.Unlock()
+		if !superseded {
+			r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", "cancelled")
+			if r.held != nil {
+				r.FlushPersistence()
+			}
+			r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", "cancelled")
+		}
+		return
+	}
+	r.mu.Lock()
+	// Guard against a superseded/cancelled goroutine racing past res.Cancelled
+	// and mutating a newer turn's provider session or forkNext state.
+	act := r.active[k]
+	if act == nil || (runDone != nil && act.done != runDone) || (runDone == nil && act.turnID != turnID) {
+		r.mu.Unlock()
+		return
+	}
+	finalTurnID := act.turnID
+	completedTurns := st.PriorCount + 1
+	tdCur := r.managed[k]
+	if tdCur != nil && len(tdCur.Turns) > 0 {
+		completedTurns = len(tdCur.Turns)
+	}
+	if st.HoldDelta {
+		completedTurns = min(completedTurns, r.providerSessions[k][spec.Agent].TurnCount)
+	}
+	if res.ErrMsg == "" && res.SessionID != "" {
+		r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
+		if res.SurfaceHintSent {
+			r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
+		}
+		delete(r.forkNext, k)
+	} else if res.ErrMsg != "" && res.SessionInvalid {
+		// Only drop the provider session when the provider explicitly reported
+		// a stale/missing/corrupt session — never on transient 429/5xx/timeouts.
+		if spec.SessionID != "" || res.SessionID == "" || r.providerSessions[k][spec.Agent].SessionID == res.SessionID {
+			delete(r.providerSessions[k], spec.Agent)
+			delete(r.forkNext, k)
+		}
+	} else if res.SessionID != "" && res.SessionID != spec.SessionID {
+		r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
+		if res.SurfaceHintSent {
+			r.markProviderSurfaceHintSentLocked(k, spec.Agent, res.SessionID)
+		}
+		delete(r.forkNext, k)
+	}
+	if res.ErrMsg != "" {
+		restorePendingLocked(tdCur)
+	}
+	r.mu.Unlock()
+	durMs := time.Since(st.At).Milliseconds()
+	if res.ErrMsg != "" {
+		errorCode := turnLoginErrorCode(spec.Agent, res)
+		if errorCode == "" && res.Limit != nil {
+			errorCode = turnErrorCodeUsageLimit
+			r.holdThread(machine, threadID, finalTurnID, spec.Model, res.Limit)
+		}
+		r.finishTurnErrorCode(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg, errorCode)
+		if errorCode == turnErrorCodeNotLoggedIn {
+			r.noteAgentTurnLogin(spec.Agent, true)
+		}
+		return
+	}
+	r.noteAgentTurnLogin(spec.Agent, false)
+	r.mu.Lock()
+	delete(r.holdTries, k)
+	r.mu.Unlock()
+	r.liftHolds(machine, spec.Agent, &spec.Model, st.At)
+	r.finishTurn(machine, threadID, finalTurnID, durMs, res.ContextTokens, res.OutputTokens, res.ExecutedModel)
+}
+
 func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep) {
 	step = normalizeToolStep(step)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	r.addReplayedLocked(k)
 	act := r.active[k]
+	replayed := act != nil && act.replay != nil
 	if act != nil && !act.ownsTurn(turnID) {
 		r.mu.Unlock()
 		return
@@ -6134,7 +6392,7 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 			Step:     &stCopy,
 		})
 	}
-	if (step.Kind == "bash" || step.Kind == "shell" || step.Kind == "command") &&
+	if !replayed && (step.Kind == "bash" || step.Kind == "shell" || step.Kind == "command") &&
 		step.Status != "" && step.Status != "running" {
 		r.notifyCommandActivity()
 	}
@@ -6193,6 +6451,7 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 	substep = normalizeToolStep(substep)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	r.addReplayedLocked(k)
 	act := r.active[k]
 	if act != nil && !act.ownsTurn(turnID) {
 		r.mu.Unlock()
@@ -6246,6 +6505,11 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.replay != nil && act.turnID == turnID {
+		act.replay.text.WriteString(delta)
+		r.mu.Unlock()
+		return
+	}
 	if act := r.active[k]; act != nil && act.turnID != turnID {
 		r.mu.Unlock()
 		return
@@ -6424,7 +6688,9 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishEvents(stopped)
 	r.publishThreadPatch(compact)
-	r.notifyCommandActivity()
+	if next != nil && act.io.held() {
+		r.writeStarting(machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions)
+	}
 	turnSummary := ""
 	if compact.Turn != nil {
 		turnSummary = strings.TrimSpace(compact.Turn.AssistantMD)
@@ -6433,7 +6699,10 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	if next != nil {
 		nextState = "working"
 	}
-	r.notifyRelayTurn(machine, threadID, "completed", nextState, turnSummary)
+	r.savePendingTurnNotice(machine, threadID, turnID, "completed", nextState, turnSummary)
+	r.saveBeforeTelling(act)
+	r.notifyCommandActivity()
+	r.notifyRelayTurnWithID(machine, threadID, turnID, "completed", nextState, turnSummary)
 	if shouldRefineTitle {
 		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
 	}
@@ -6535,8 +6804,18 @@ func (r *ThreadRunner) promoteQueuedLocked(k string, td *ThreadDetail, prevTop s
 }
 
 func (r *ThreadRunner) runPromotedTurn(machine, threadID string, next *promotedTurn) {
-	go r.executeTurn(next.ctx, machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions, next.msg.Attachments, next.done, next.prevDone)
+	startRef := r.turnStarts(machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions)
+	go r.executeTurn(next.ctx, machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions, next.msg.Attachments, next.done, next.prevDone, startRef)
 	r.publishThreadPatch(next.patch)
+}
+
+// saveBeforeTelling puts the end of a held turn on disk before anybody outside
+// hears of it. The other way round, a daemon that dies in between would leave a
+// turn that the next one ends, and tells of, once more.
+func (r *ThreadRunner) saveBeforeTelling(act *activeRun) {
+	if act.io.held() {
+		r.FlushPersistence()
+	}
 }
 
 func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, errMsg string) {
@@ -6642,12 +6921,16 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishEvents(stopped)
 	r.publishThreadPatch(compact)
+	relaySummary := errMsg
 	if hold != nil {
-		r.notifyRelayTurn(machine, threadID, "error", "idle", holdRelayText(hold))
+		relaySummary = holdRelayText(hold)
+	}
+	r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", relaySummary)
+	r.saveBeforeTelling(act)
+	r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", relaySummary)
+	if hold != nil {
 		r.publishUsage(machine)
 		r.notifyLimited(machine, *hold)
-	} else {
-		r.notifyRelayTurn(machine, threadID, "error", "idle", errMsg)
 	}
 	if queueWaits && hold == nil {
 		r.notifyTurnFailed(machine, threadID)

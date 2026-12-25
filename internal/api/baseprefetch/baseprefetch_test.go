@@ -15,6 +15,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/apitest"
 	"github.com/heracraft/repose/internal/api/baseprefetch"
+	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db/testdb"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
@@ -171,4 +172,38 @@ func TestDeliveryOnHelloNotifyAndFailureRetry(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// Only a host its user owns hears of an image's block list, and only while
+// the switch is on; turning it off reaches a host that has heard of it.
+func TestBlockListOnlyForOwnedHostsWhileOn(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	insertErofsBase(t, h, "2026.12.25.1", time.Now().UTC().Add(-time.Minute))
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := h.Pool.Exec(h.Ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("update base_versions set blocks_amd64_url = 'https://example.com/rootfs.blocks', blocks_amd64_sha256 = $1", sha("list"))
+	exec("update hosts set arch = 'x86_64', state = 'ready', draining = false, features = $1 where id = $2", []string{"erofs", baseprefetch.FeatureBasePrefetch}, h.HostID)
+	for _, c := range []struct {
+		setting string
+		owned   bool
+		want    string
+	}{{"", true, ""}, {"on", false, ""}, {"on", true, sha("list")}, {"off", true, ""}} {
+		if c.setting != "" {
+			if err := store.SetSetting(h.Ctx, h.Pool, store.SettingBaseInParts, c.setting); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exec("update hosts set owner_account_id = case when $1 then (select id from users limit 1) end where id = $2", c.owned, h.HostID)
+		snd := &fakeSender{}
+		svc := &baseprefetch.Service{Pool: h.Pool, Send: snd, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		svc.OnHello(h.Ctx, h.HostID, &hostdv1.Hello{Features: []string{baseprefetch.FeatureBasePrefetch}})
+		sent := snd.all()
+		if len(sent) != 1 || sent[0].cmd.GetPrefetchBase().GetBaseImage().GetBlocksSha256() != c.want {
+			t.Errorf("setting %q, owned %v: %+v", c.setting, c.owned, sent)
+		}
+	}
 }

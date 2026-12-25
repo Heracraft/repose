@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,6 +132,7 @@ type acpToolUpdate struct {
 
 type acpTurnSink struct {
 	ctx        context.Context
+	procName   string // of the process, for the ids of its cards
 	mgr        *agyACPManager
 	runner     *ThreadRunner
 	machine    string
@@ -262,7 +264,10 @@ func (s *acpTurnSink) tickBackgroundWait() {
 
 type agyACPProcess struct {
 	agent   AgentKind
-	cmd     *exec.Cmd
+	io      *agentIO
+	key     string   // opencode only: the thread it is for
+	askArgs []string // gemini only: the policy it was started with
+	folders []string // gemini only: the folders that policy is for
 	pid     int
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
@@ -283,6 +288,7 @@ type agyACPProcess struct {
 	canFork           bool                         // server advertised sessionCapabilities.fork
 	canClose          bool                         // server advertised sessionCapabilities.close
 	canSteer          bool                         // server advertised _meta.steering.supported (e.g. opencode v2.4+, I-2649)
+	gate              *openCodeGate                // opencode only: holds its tools to the thread's access mode
 	canChildUpdates   bool                         // server advertised agentCapabilities._meta["opencode/child-session-updates"] (I-2649)
 	deadCh            chan struct{}
 	closeErr          error
@@ -291,9 +297,6 @@ type agyACPProcess struct {
 func (p *agyACPProcess) binLabel() string {
 	if p != nil && p.agent != "" {
 		return string(p.agent)
-	}
-	if p != nil && p.cmd != nil && p.cmd.Path != "" {
-		return filepath.Base(p.cmd.Path)
 	}
 	return "acp"
 }
@@ -309,7 +312,10 @@ type agyACPManager struct {
 	agent               AgentKind
 	homeDir             string
 	idleTimeout         time.Duration
-	maxWarmIdleSessions int // overridable in tests; <= 0 uses defaultMaxWarmIdleSessions()
+	folders             []string      // gemini only: where its turns worked, guarded by mu like askArgs
+	askArgs             []string      // gemini only: the policy that makes the process ask
+	gateWait            time.Duration // opencode only: how long its access gate may take to load
+	maxWarmIdleSessions int           // overridable in tests; <= 0 uses defaultMaxWarmIdleSessions()
 
 	mu                  sync.Mutex
 	closed              bool
@@ -338,6 +344,7 @@ func newAgentACPManager(r *ThreadRunner, agent AgentKind, homeDir string) *agyAC
 		agent:          agent,
 		homeDir:        homeDir,
 		idleTimeout:    defaultAgyACPIdleTimeout,
+		gateWait:       agyACPRPCTimeout,
 		threadProcs:    make(map[string]*agyACPProcess),
 		threadLastUsed: make(map[string]time.Time),
 		threadActive:   make(map[string]int),
@@ -542,6 +549,7 @@ func (p *agyACPProcess) evictSession(sessionID string) {
 		p.closing[sessionID] = doneCh
 	}
 	p.mu.Unlock()
+	p.keepPin()
 	if doneCh != nil {
 		go func() {
 			defer func() {
@@ -610,6 +618,7 @@ func (p *agyACPProcess) evictIdleSessions(ctx context.Context, keepMax int, excl
 		entries = append(entries, closingEntry{sid: e.sid, ch: ch})
 	}
 	p.mu.Unlock()
+	p.keepPin()
 
 	closeAll := func() {
 		for _, ent := range entries {
@@ -846,10 +855,12 @@ func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPat
 		m.mu.Unlock()
 
 		m.evictIdleThreadProcs(max(0, m.warmIdleLimit()-1), tKey)
-		proc, err := startACPProcess(ctx, m.agent, binPath, m.acpArgs(false, false), m.homeDir)
+		proc, err := startACPProcess(ctx, m.runner, m.agent, binPath, m.acpArgs(false, false), m.homeDir)
 		if err != nil {
 			return nil, err
 		}
+		proc.key = tKey
+		proc.keepPin()
 
 		m.mu.Lock()
 		if m.closed {
@@ -894,20 +905,23 @@ func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPat
 		m.proc = nil
 	}
 	wantProcessPerSession := m.agent == AgentAgy && !m.noProcessPerSession
+	askArgs, folders := m.askArgs, slices.Clone(m.folders)
 	m.mu.Unlock()
 
-	proc, err := startACPProcess(ctx, m.agent, binPath, m.acpArgs(useSupervisedSlot, wantProcessPerSession), m.homeDir)
+	proc, err := startACPProcess(ctx, m.runner, m.agent, binPath, append(m.acpArgs(useSupervisedSlot, wantProcessPerSession), askArgs...), m.homeDir)
 	if err != nil && wantProcessPerSession && errors.Is(err, errACPUnsupported) && isUnsupportedProcessPerSessionErr(err) {
 		m.mu.Lock()
 		m.noProcessPerSession = true
 		m.mu.Unlock()
 		wantProcessPerSession = false
-		proc, err = startACPProcess(ctx, m.agent, binPath, m.acpArgs(useSupervisedSlot, false), m.homeDir)
+		proc, err = startACPProcess(ctx, m.runner, m.agent, binPath, m.acpArgs(useSupervisedSlot, false), m.homeDir)
 	}
 	if err != nil {
 		return nil, err
 	}
 	proc.processPerSession = wantProcessPerSession
+	proc.askArgs, proc.folders = askArgs, folders
+	proc.keepPin()
 
 	m.mu.Lock()
 	if m.closed {
@@ -955,47 +969,13 @@ func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
 	m.mu.Unlock()
 }
 
-func startACPProcess(ctx context.Context, agent AgentKind, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
-	cmd := exec.Command(binPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	env := withWorkspaceEnv(os.Environ())
-	if homeDir != "" {
-		env = replaceOrAppendEnv(env, "HOME", homeDir)
-	}
-	cmd.Env = env
-
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return nil, fmt.Errorf("open %s acp stdout: %w", filepath.Base(binPath), err)
-	}
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		return nil, fmt.Errorf("open %s acp stdin: %w", filepath.Base(binPath), err)
-	}
-	stderrBuf := &cliStderrBuffer{max: 8192}
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stdinPipe.Close()
-		return nil, fmt.Errorf("start %s acp: %w", filepath.Base(binPath), err)
-	}
-	_ = stdoutW.Close()
-
-	pid := 0
-	if cmd.Process != nil {
-		pid = cmd.Process.Pid
-	}
+func newACPProcess(agent AgentKind, io *agentIO, stderr *cliStderrBuffer, gate *openCodeGate) *agyACPProcess {
 	p := &agyACPProcess{
 		agent:      agent,
-		cmd:        cmd,
-		pid:        pid,
-		stdin:      stdinPipe,
-		stderr:     stderrBuf,
+		io:         io,
+		pid:        io.pid,
+		stdin:      io.in,
+		stderr:     stderr,
 		pending:    make(map[string]chan acpRPCMessage),
 		sinks:      make(map[string]*acpTurnSink),
 		loaded:     make(map[string]bool),
@@ -1003,9 +983,36 @@ func startACPProcess(ctx context.Context, agent AgentKind, binPath string, args 
 		closing:    make(map[string]chan struct{}),
 		configOpts: make(map[string][]acpConfigOption),
 		deadCh:     make(chan struct{}),
+		gate:       gate,
 	}
+	p.nextID.Store(firstRPCID(io))
+	return p
+}
 
-	go p.readLoop(stdoutR)
+func startACPProcess(ctx context.Context, r *ThreadRunner, agent AgentKind, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
+	cmd := exec.Command(binPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	env := withWorkspaceEnv(os.Environ())
+	if homeDir != "" {
+		env = replaceOrAppendEnv(env, "HOME", homeDir)
+	}
+	var gate *openCodeGate
+	if agent == AgentOpenCode {
+		var err error
+		if gate, env, err = newOpenCodeGate(env, AccessSupervised); err != nil {
+			return nil, err
+		}
+	}
+	cmd.Env = env
+
+	stderrBuf := &cliStderrBuffer{max: 8192}
+	child, err := r.startAgentIO(agent, cmd, stderrBuf)
+	if err != nil {
+		return nil, fmt.Errorf("start %s acp: %w", filepath.Base(binPath), err)
+	}
+	p := newACPProcess(agent, child, stderrBuf, gate)
+
+	go p.readLoop(child.out)
 	go p.waitLoop()
 
 	initCtx, cancel := context.WithTimeout(ctx, agyACPInitTimeout)
@@ -1105,11 +1112,17 @@ func (p *agyACPProcess) isAlive() bool {
 }
 
 func (p *agyACPProcess) waitLoop() {
-	err := p.cmd.Wait()
+	err := p.io.wait()
 	p.markDead(err)
+	if p.gate != nil {
+		p.gate.remove()
+	}
 }
 
 func (p *agyACPProcess) markDead(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		err = errAgentGone
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -1144,6 +1157,9 @@ func (p *agyACPProcess) shutdown() {
 		}
 	}
 	p.markDead(io.EOF)
+	if p.gate != nil {
+		p.gate.remove()
+	}
 	p.writeMu.Lock()
 	if p.stdin != nil {
 		_ = p.stdin.Close()
@@ -1151,7 +1167,9 @@ func (p *agyACPProcess) shutdown() {
 	p.writeMu.Unlock()
 }
 
-func (p *agyACPProcess) sendJSON(v any) error {
+func (p *agyACPProcess) sendJSON(v any) error { return p.sendNoted(v, nil) }
+
+func (p *agyACPProcess) sendNoted(v any, note *heldNote) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -1162,8 +1180,7 @@ func (p *agyACPProcess) sendJSON(v any) error {
 	if !p.isAlive() {
 		return io.ErrClosedPipe
 	}
-	_, err = p.stdin.Write(b)
-	return err
+	return p.io.writeNoted(note, b)
 }
 
 func (p *agyACPProcess) notify(method string, params any) error {
@@ -1175,7 +1192,15 @@ func (p *agyACPProcess) notify(method string, params any) error {
 }
 
 func (p *agyACPProcess) call(ctx context.Context, method string, params any, out any) error {
+	return p.callNoted(ctx, method, params, out, nil, nil)
+}
+
+// callNoted makes a request that a note goes with; sent runs when it is out.
+func (p *agyACPProcess) callNoted(ctx context.Context, method string, params any, out any, note *heldNote, sent func()) error {
 	idNum := p.nextID.Add(1)
+	if note != nil {
+		note.RPC = idNum
+	}
 	idKey := fmt.Sprintf("%d", idNum)
 	ch := make(chan acpRPCMessage, 1)
 
@@ -1193,14 +1218,17 @@ func (p *agyACPProcess) call(ctx context.Context, method string, params any, out
 		p.mu.Unlock()
 	}
 
-	if err := p.sendJSON(map[string]any{
+	if err := p.sendNoted(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      idNum,
 		"method":  method,
 		"params":  params,
-	}); err != nil {
+	}, note); err != nil {
 		cleanup()
 		return err
+	}
+	if sent != nil {
+		sent()
 	}
 
 	select {
@@ -1210,7 +1238,7 @@ func (p *agyACPProcess) call(ctx context.Context, method string, params any, out
 			if stderrTxt != "" {
 				return fmt.Errorf("%s acp exited: %s", p.binLabel(), conciseCLIError(stderrTxt, "", p.closeErr))
 			}
-			return io.EOF
+			return errAgentGone
 		}
 		if msg.Error != nil {
 			return msg.Error
@@ -1230,7 +1258,7 @@ func (p *agyACPProcess) call(ctx context.Context, method string, params any, out
 		if stderrTxt != "" {
 			return fmt.Errorf("agy acp exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
 		}
-		return io.EOF
+		return errAgentGone
 	}
 }
 
@@ -1416,7 +1444,7 @@ func (s *acpTurnSink) handleElicitationRequest(reqID string, parsed acpElicitati
 	if s.mgr != nil && s.mgr.agent != "" {
 		agent = s.mgr.agent
 	}
-	suffix := fmt.Sprintf("acp-%s-%s", shortRandHex(3), reqID)
+	suffix := fmt.Sprintf("acp-%s-%s", s.procName, reqID)
 	dec, cancelled := s.runner.requestQuestionnaire(
 		s.ctx,
 		s.machine,
@@ -1430,15 +1458,8 @@ func (s *acpTurnSink) handleElicitationRequest(reqID string, parsed acpElicitati
 	return buildACPElicitationResult(parsed, dec.Answers, cancelled || !dec.Allow)
 }
 
-func pickACPPermissionOption(opts []acpPermissionOption, allow, allowSession bool) string {
+func pickACPPermissionOption(opts []acpPermissionOption, allow bool) string {
 	if allow {
-		if allowSession {
-			for _, o := range opts {
-				if o.Kind == "allow_always" && o.OptionID != "" {
-					return o.OptionID
-				}
-			}
-		}
 		for _, o := range opts {
 			if o.Kind == "allow_once" && o.OptionID != "" {
 				return o.OptionID
@@ -1477,14 +1498,14 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 	if liveAccess == AccessFull {
 		return map[string]any{
 			"outcome":  "selected",
-			"optionId": pickACPPermissionOption(req.Options, true, false),
+			"optionId": pickACPPermissionOption(req.Options, true),
 		}
 	}
 	// AccessPlan rejects mutating permission prompts immediately.
 	if liveAccess == AccessPlan {
 		return map[string]any{
 			"outcome":  "selected",
-			"optionId": pickACPPermissionOption(req.Options, false, false),
+			"optionId": pickACPPermissionOption(req.Options, false),
 		}
 	}
 
@@ -1495,11 +1516,17 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 	}
 	rawInput, _ := json.Marshal(normalizeAgyArgs(args))
 	desc := strings.TrimSpace(req.ToolCall.Title)
+	if name, _, ok := strings.Cut(req.ToolCall.ToolCallID, "__"); ok && req.ToolCall.Name == "" && len(args) == 0 && s.mgr != nil && s.mgr.agent == AgentGemini {
+		// Gemini CLI names the tool only in the call's id, and what it does only
+		// in the title. "Allow for this session" is about the tool.
+		toolName = name
+		rawInput, _ = json.Marshal(map[string]any{toolPreviewKey: desc})
+	}
 	if desc == "" || strings.EqualFold(desc, toolName) {
 		desc = "Allow " + toolName
 	}
 
-	suffix := fmt.Sprintf("acp-%s-%s", shortRandHex(3), reqID)
+	suffix := fmt.Sprintf("acp-%s-%s", s.procName, reqID)
 	dec, cancelled := s.runner.requestToolExecApproval(
 		s.ctx,
 		s.machine,
@@ -1513,9 +1540,12 @@ func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionPar
 	if cancelled {
 		return map[string]any{"outcome": "cancelled"}
 	}
+	// Always for this call alone. The runner remembers "for this session" and
+	// forgets it on a switch out of YOLO; OpenCode would keep it for the
+	// project, in terminals too, and Gemini CLI for each thread of its process.
 	return map[string]any{
 		"outcome":  "selected",
-		"optionId": pickACPPermissionOption(req.Options, dec.Allow, dec.AllowSession),
+		"optionId": pickACPPermissionOption(req.Options, dec.Allow),
 	}
 }
 
@@ -2671,7 +2701,30 @@ func resolveOpenCodeACPMode(access AccessMode) string {
 	return "build"
 }
 
-func (m *agyACPManager) applyModeLive(proc *agyACPProcess, sessionID string, next AccessMode) {
+// holdCommandShell asks about the shell commands inside a slash command, which
+// OpenCode runs as soon as it gets the prompt.
+func (m *agyACPManager) holdCommandShell(s *acpTurnSink, workDir, prompt string) (errMsg string, cancelled bool) {
+	access := m.runner.currentAccessMode(s.machine, s.threadID, s.access)
+	if access == AccessFull {
+		return "", false
+	}
+	commands := openCodeCommandShell(workDir, s.homeDir, prompt)
+	if len(commands) == 0 {
+		return "", false
+	}
+	if access == AccessPlan {
+		return "This command runs shell commands, which Plan only does not allow.", false
+	}
+	input, _ := json.Marshal(map[string]any{"command": strings.Join(commands, "\n")})
+	dec, cancelled := m.runner.requestToolExecApproval(s.ctx, s.machine, s.threadID, s.currentTurnID(),
+		"slash-"+shortRandHex(6), "shell", input, "Run "+strings.Fields(prompt)[0])
+	if !cancelled && !dec.Allow {
+		errMsg = "You denied the command's shell commands, so it did not run."
+	}
+	return errMsg, cancelled
+}
+
+func (m *agyACPManager) applyModeLive(proc *agyACPProcess, machine, threadID, sessionID string, next AccessMode) {
 	if proc == nil || !proc.isAlive() || sessionID == "" {
 		return
 	}
@@ -2686,6 +2739,16 @@ func (m *agyACPManager) applyModeLive(proc *agyACPProcess, sessionID string, nex
 			"modeId":    resolveGeminiACPMode(next),
 		}, nil)
 	case AgentOpenCode:
+		if proc.gate.set(next) != nil || (next != AccessFull && !proc.gate.ready()) {
+			// Nothing would hold the turn to its new mode, so it ends.
+			_ = proc.notify("session/cancel", map[string]any{"sessionId": sessionID})
+			return
+		}
+		if live := m.runner.currentAccessMode(machine, threadID, next); live != next {
+			// Two quick switches can get here in the wrong order.
+			m.applyModeLive(proc, machine, threadID, sessionID, live)
+			return
+		}
 		_ = proc.call(callCtx, "session/set_mode", map[string]any{
 			"sessionId": sessionID,
 			"modeId":    resolveOpenCodeACPMode(next),
@@ -2737,8 +2800,21 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}()
 	}
 
+	if m.agent == AgentGemini && spec.run.resumed() == nil {
+		if err := m.askInFolder(spec.WorkDir); err != nil {
+			res.ErrMsg = err.Error()
+			return res, nil
+		}
+	}
 	useSupervisedProc := m.agent == AgentAgy && spec.AccessMode == AccessSupervised
-	proc, err := m.ensureProcessForThread(ctx, tKey, binPath, useSupervisedProc)
+	resume := spec.run.resumed()
+	var proc *agyACPProcess
+	if resume != nil {
+		proc = resume.host.(*agyACPProcess)
+		spec.SessionID, spec.ForkSession = "", false // its session is open
+	} else {
+		proc, err = m.ensureProcessForThread(ctx, tKey, binPath, useSupervisedProc)
+	}
 	if err != nil {
 		if errors.Is(err, errACPUnsupported) {
 			return res, errACPUnsupported
@@ -2766,7 +2842,11 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	if m.agent != AgentGemini { // to gemini /compact is a message
 		_, compacting = compactCommand(spec.Prompt)
 	}
-	if compacting && !isSafeSessionID(spec.SessionID) {
+	if resume != nil {
+		sessionID = resume.note.Session
+		res.SurfaceHintSent = resume.note.Hint
+	}
+	if compacting && resume == nil && !isSafeSessionID(spec.SessionID) {
 		res.ErrMsg = errTooLittleToCompact
 		return res, nil
 	}
@@ -2990,8 +3070,9 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}
 	}
 
-	switch m.agent {
-	case AgentGemini:
+	switch {
+	case resume != nil: // set before the message went
+	case m.agent == AgentGemini:
 		if model := strings.TrimSpace(spec.Model); model != "" {
 			mCtx, cancelM := context.WithTimeout(ctx, agyACPRPCTimeout)
 			_ = proc.call(mCtx, "session/set_model", map[string]any{
@@ -3007,7 +3088,15 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}, nil)
 		cancelMode()
 
-	case AgentOpenCode:
+	case m.agent == AgentOpenCode:
+		if proc.gate.set(spec.AccessMode) != nil || (spec.AccessMode != AccessFull && !proc.gate.waitReady(ctx, m.gateWait)) {
+			if ctx.Err() != nil {
+				res.Cancelled = true
+				return res, nil
+			}
+			res.ErrMsg = errCannotAsk
+			return res, nil
+		}
 		setOpt("model", strings.TrimSpace(spec.Model))
 		if eff := normalizeEffort(spec.Effort); eff != "" {
 			setOpt("effort", string(eff))
@@ -3040,8 +3129,11 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		subagentStartOffset = len(hydrator.subagentConvIDs)
 	}
 
+	spec.run.uses(proc.io)
+	proc.keepPin()
 	sink := &acpTurnSink{
 		ctx:                 ctx,
+		procName:            proc.io.name(),
 		mgr:                 m,
 		runner:              m.runner,
 		machine:             machine,
@@ -3058,13 +3150,22 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		subagentOrdinal:     make(map[string]int),
 	}
 
-	proc.mu.Lock()
-	proc.sinks[sessionID] = sink
-	proc.mu.Unlock()
+	attach := func() {
+		proc.mu.Lock()
+		proc.sinks[sessionID] = sink
+		proc.mu.Unlock()
+	}
+	if resume == nil { // else where the turn begins in the journal
+		attach()
+	}
 	if m.runner != nil {
 		m.runner.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
-			m.applyModeLive(proc, sessionID, next)
+			m.applyModeLive(proc, machine, threadID, sessionID, next)
 		})
+		// A switch made while the session was opening had no hook to call.
+		if live := m.runner.currentAccessMode(machine, threadID, spec.AccessMode); resume == nil && live != spec.AccessMode {
+			m.applyModeLive(proc, machine, threadID, sessionID, live)
+		}
 	}
 	defer func() {
 		if m.runner != nil {
@@ -3098,6 +3199,12 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		res acpPromptResult
 		err error
 	}
+	if m.agent == AgentOpenCode && resume == nil && !compacting {
+		if msg, cancelled := m.holdCommandShell(sink, workDir, promptText); cancelled || msg != "" {
+			res.Cancelled, res.ErrMsg = cancelled, msg
+			return res, nil
+		}
+	}
 	promptBlocks := buildACPPromptBlocks(promptText, spec.Mentions, spec.Attachments)
 	promptResultCh := make(chan acpPromptOutcome, 8)
 	var promptRes acpPromptResult
@@ -3112,13 +3219,13 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	var promptMu sync.Mutex
 	promptGen := 1
 	promptClosed := false
-	launchPrompt := func(gen int, blocks []map[string]any) {
+	launchPrompt := func(gen int, blocks []map[string]any, note *heldNote) {
 		go func() {
 			var pr acpPromptResult
-			perr := proc.call(rpcCtx, "session/prompt", map[string]any{
+			perr := proc.callNoted(rpcCtx, "session/prompt", map[string]any{
 				"sessionId": sessionID,
 				"prompt":    blocks,
-			}, &pr)
+			}, &pr, note, spec.run.sent)
 			promptResultCh <- acpPromptOutcome{gen: gen, res: pr, err: perr}
 		}()
 	}
@@ -3136,7 +3243,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 			sink.switchTurn(in.TurnID)
 			blocks := buildACPPromptBlocks(in.Text, in.Mentions, in.Attachments)
-			launchPrompt(nextGen, blocks)
+			launchPrompt(nextGen, blocks, nil)
 			return nil
 		})
 	} else if m.runner != nil && m.agent == AgentOpenCode && proc.canSteer && !compacting {
@@ -3161,10 +3268,10 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				Outcome string `json:"outcome"`
 				Reason  string `json:"reason"`
 			}
-			if err := proc.call(steerCtx, "_session/steering", map[string]any{
+			if err := proc.callNoted(steerCtx, "_session/steering", map[string]any{
 				"sessionId": sessionID,
 				"prompt":    blocks,
-			}, &steerRes); err != nil {
+			}, &steerRes, spec.run.steerNote(in.TurnID, sessionID, 0), nil); err != nil {
 				sink.switchTurn(prevTurnID)
 				return err
 			}
@@ -3176,7 +3283,41 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		})
 	}
 
-	launchPrompt(1, promptBlocks)
+	if resume != nil {
+		resume.await(heldHooks{
+			start: func() {
+				attach()
+				answer := make(chan acpRPCMessage, 1)
+				proc.mu.Lock()
+				proc.pending[strconv.FormatInt(resume.note.RPC, 10)] = answer
+				proc.mu.Unlock()
+				go func() {
+					out := acpPromptOutcome{gen: 1}
+					select {
+					case msg, ok := <-answer:
+						if !ok {
+							out.err = errAgentGone
+						} else if msg.Error != nil {
+							out.err = msg.Error
+						} else {
+							_ = json.Unmarshal(msg.Result, &out.res)
+						}
+					case <-rpcCtx.Done():
+						return
+					}
+					promptResultCh <- out
+				}()
+			},
+			steer: func(n *heldNote) { sink.switchTurn(n.Turn) },
+			mode:  func(mode AccessMode) { m.applyModeLive(proc, machine, threadID, sessionID, mode) },
+		})
+	} else {
+		note := spec.run.note(sessionID, 0)
+		if note != nil {
+			note.Hint = res.SurfaceHintSent
+		}
+		launchPrompt(1, promptBlocks, note)
+	}
 
 	bgTicker := time.NewTicker(600 * time.Millisecond)
 	defer bgTicker.Stop()
@@ -3321,10 +3462,12 @@ promptLoop:
 			res.ErrMsg = compactErr
 		}
 	} else {
-		if promptRes.StopReason == "cancelled" {
+		if promptRes.StopReason == "cancelled" && ctx.Err() != nil {
 			res.Cancelled = true
 			return res, nil
 		}
+		// Otherwise the agent stopped by itself, as OpenCode does when a person
+		// denies a tool. The runner finishes that turn like any other.
 		// A failed /compact ends the turn as cleanly as one that worked, and
 		// so does an answer to it.
 		if compacting && !compactDone {

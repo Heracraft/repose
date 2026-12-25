@@ -29,6 +29,9 @@ type buildView struct {
 	// built, when set, runs at the build's "built" line in place of ending
 	// the step: a create's boot follows its build (DECISIONS I-708).
 	built func()
+	// base, when set, gets how much of the machine's Ubuntu is on its host,
+	// in percent, while a create or start waits for it (I-2677).
+	base func(percent int)
 
 	fetchN, fetchDone int
 	fetchSize         string
@@ -70,6 +73,12 @@ func countOf(s string) int {
 // and showed each step twice, the raw copy first (I-755). Nix's own
 // output goes to raw behind the step it belongs to.
 func (v *buildView) Line(line string) {
+	if pct, ok := basePercent(line); ok {
+		if v.base != nil {
+			v.base(pct)
+		}
+		return
+	}
 	if v.menu || isMenuStart(line) {
 		v.menu = true
 		v.menuLine(line)
@@ -82,6 +91,16 @@ func (v *buildView) Line(line string) {
 	if v.raw != nil {
 		_, _ = fmt.Fprintf(v.raw, "nix › %s\n", line) // a gone terminal is noticed by ctx
 	}
+}
+
+// basePercent reads hostd's "downloading the base 62%".
+func basePercent(line string) (int, bool) {
+	n, ok := strings.CutPrefix(line, "downloading the base ")
+	if !ok {
+		return 0, false
+	}
+	pct, err := strconv.Atoi(strings.TrimSuffix(n, "%"))
+	return pct, err == nil
 }
 
 // isBuildStep reports whether line is one of repose's own step lines

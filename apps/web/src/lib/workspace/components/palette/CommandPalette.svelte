@@ -1284,21 +1284,7 @@
 
 	.pal-item.is-selected,
 	.ws-palette-row[data-selected='true'] {
-		background: var(--ws-surface-muted);
-	}
-
-	@media (prefers-color-scheme: dark) {
-		:global(:root:not(.light):not([data-theme='light'])) .pal-item.is-selected,
-		:global(:root:not(.light):not([data-theme='light'])) .ws-palette-row[data-selected='true'] {
-			background: rgba(255, 255, 255, 0.08);
-		}
-	}
-
-	:global(:root[data-theme='dark']) .pal-item.is-selected,
-	:global(:root[data-theme='dark']) .ws-palette-row[data-selected='true'],
-	:global(:root.dark) .pal-item.is-selected,
-	:global(:root.dark) .ws-palette-row[data-selected='true'] {
-		background: rgba(255, 255, 255, 0.08);
+		background: var(--ws-palette-row-active-bg);
 	}
 
 	.ws-palette-lead {

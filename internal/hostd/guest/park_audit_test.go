@@ -110,8 +110,8 @@ func TestUnparkAndThawPropagateUnwrapAuditContext(t *testing.T) {
 	}
 	capThaw.mu.Unlock()
 
-	// 3. Verify gRPC NotFound classifies as KeyGone and discards the unreadable
-	// frozen save (booting cold) instead of sticking forever.
+	// 3. A key the control plane says it no longer has keeps the save too
+	// (I-2733).
 	gid3 := "33333333-3333-4333-8333-333333333333"
 	fh.create(gid3)
 	fh.pauseOK(gid3)
@@ -122,10 +122,10 @@ func TestUnparkAndThawPropagateUnwrapAuditContext(t *testing.T) {
 	capThaw.mu.Lock()
 	capThaw.err = status.Error(codes.NotFound, "kms key deleted")
 	capThaw.mu.Unlock()
-	if _, err := fh.m.WakeGuest(ctx, gid3, "ssh"); err == nil || !strings.Contains(err.Error(), ReasonRestSaveLost) {
-		t.Fatalf("WakeGuest on KeyGone NotFound err = %v, want %q", err, ReasonRestSaveLost)
+	if _, err := fh.m.WakeGuest(ctx, gid3, "ssh"); err == nil {
+		t.Fatal("WakeGuest with no key answered ok")
 	}
-	if rec, err := fh.m.restRecords().Get(gid3); err == nil && rec != nil {
-		t.Fatalf("frozen save was not discarded on gRPC NotFound KeyGone: %+v", rec)
+	if !fh.m.restSaved(fh.guest(gid3)) {
+		t.Fatal("the save went with its key")
 	}
 }

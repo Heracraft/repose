@@ -147,7 +147,8 @@ func (r *ThreadRunner) reportUsage(machine, threadID string, agent AgentKind, wi
 	now := time.Now()
 	r.mu.Lock()
 	td := r.managed[threadKey(machine, threadID)]
-	if td == nil {
+	act := r.active[threadKey(machine, threadID)]
+	if td == nil || (act != nil && act.replay != nil) { // the past, and on disk since then
 		r.mu.Unlock()
 		return
 	}

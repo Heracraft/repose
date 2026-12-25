@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // goalRig is a real Server on a scripted Claude. The person's side goes
@@ -235,7 +236,7 @@ func TestAGoalGivesItsLeadTheBriefOnce(t *testing.T) {
 		t.Fatalf("the lead did not get its brief and the goal")
 	}
 	// Counted with the longest command a daemon prints: its own path and address.
-	if n := len(strings.Fields(goalBrief("/usr/local/bin/repose-workspace goal --addr 127.0.0.1:4173", lead))); n >= 480 {
+	if n := len(strings.Fields(goalBrief("/usr/local/bin/repose-workspace goal --addr 127.0.0.1:4173", lead, relaymcp.ToolDelegate))); n >= 480 {
 		t.Fatalf("the brief has %d words", n)
 	}
 

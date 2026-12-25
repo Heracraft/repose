@@ -31,6 +31,15 @@ if [ -z "${__repose_bash_env_line+set}" ] && [ -r /run/repose/secrets.refresh ];
   fi
   unset __repose_bash_env_line
 fi
+# guestd gives tmux, herdr and the agents -800, so the kernel kills them last
+# when memory runs out, and what they start is born with it. Every shell takes
+# it off itself before it runs anything (DECISIONS I-2701): guestd's next pass
+# is up to 5 s away, and a runaway program fills a small machine in 4.
+if { IFS= read -r __repose_bash_env_line; } 2>/dev/null </proc/self/oom_score_adj &&
+  [ "$__repose_bash_env_line" -lt 0 ] 2>/dev/null; then
+  { echo 0 >/proc/self/oom_score_adj; } 2>/dev/null || :
+fi
+unset __repose_bash_env_line
 # A `bash -c` string (how an agent runs each command) gets the same
 # command-not-found hint as an interactive shell (DECISIONS I-219, I-516),
 # unless something already defined a handler. A script file and sh keep

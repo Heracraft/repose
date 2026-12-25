@@ -1,0 +1,19 @@
+#!/bin/sh
+# repose-dpkg-durable on|off: while dpkg runs, the volume allocates a file's
+# blocks at once and commits each second, so a new name reaches the disk only
+# after the file's content (DECISIONS I-2706). Package scripts rename files
+# without a sync, and /etc/pam.d is among them: with ext4's usual delay a
+# machine that died within half a minute kept empty files there and never
+# started again. auto_da_alloc does not help, since a file of the base has no
+# older copy on the volume to replace.
+m=/run/repose/rw
+mountpoint -q "$m" || exit 0
+case ${1-} in
+on) mount -o remount,nodelalloc,commit=1 "$m" ;;
+off)
+  sync -f "$m"
+  mount -o remount,delalloc,commit=5 "$m"
+  ;;
+esac
+# Never a reason to stop dpkg.
+exit 0

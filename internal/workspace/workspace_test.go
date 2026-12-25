@@ -1569,6 +1569,7 @@ exit 1
 		Demo:     true,
 	})
 	defer srv.Close()
+	srv.runner.titleExecFn = noTitle
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

@@ -300,6 +300,27 @@
 		word-break: break-word;
 	}
 
+	.peer-fold-body :global(.ws-md) {
+		font-size: var(--ws-text-sm);
+		line-height: 18px;
+		color: var(--ws-ink-2);
+	}
+
+	.peer-fold-body :global(.ws-md p) {
+		margin: 0 0 6px;
+		font-size: inherit;
+		line-height: inherit;
+		color: inherit;
+	}
+
+	.peer-fold-body :global(.ws-md p:last-child) {
+		margin-bottom: 0;
+	}
+
+	.peer-fold-body :global(.ws-md code) {
+		font-size: var(--ws-text-xs);
+	}
+
 	@media (hover: hover) and (pointer: fine) {
 		.peer-fold-row.is-expandable:hover {
 			background: var(--ws-hover-canvas);

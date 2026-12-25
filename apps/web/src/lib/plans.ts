@@ -26,13 +26,19 @@ export const MEMORY_STATES: ReadonlySet<Project['state']> = new Set([
 	'building'
 ]);
 
+/** A crashed machine that its host boots again by itself: it is down and
+ * keeps its place in the plan (internal/billing ComesBackSQL). */
+const comesBack = (p: { state: Project['state']; last_error?: string | null }) =>
+	p.state === 'error' && !!p.last_error?.startsWith('machine_crashed:');
+
 /** Whether a machine is holding the plan's memory right now. */
-export const holdsMemory = (p: Pick<Project, 'state'>) => MEMORY_STATES.has(p.state);
+export const holdsMemory = (p: { state: Project['state']; last_error?: string | null }) =>
+	MEMORY_STATES.has(p.state) || comesBack(p);
 
 /** Whether a machine counts against the plan's memory: a frozen machine
  * gave its memory back and counts for none, as the api's figure does
  * (internal/billing RunningMemory, I-1934). */
-export const holdsPlanMemory = (p: Pick<Project, 'state' | 'resting'>) =>
+export const holdsPlanMemory = (p: Pick<Project, 'state' | 'resting' | 'last_error'>) =>
 	holdsMemory(p) && !frozenSince(p);
 
 export interface PlanFigures {

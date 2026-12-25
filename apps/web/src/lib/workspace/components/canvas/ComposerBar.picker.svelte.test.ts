@@ -35,7 +35,9 @@ const SAMPLE_AGENTS: AgentOption[] = [
 		models: [
 			{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', provider: 'google', section: 'main' },
 			{ id: 'gemini-4-neon-low', label: 'Gemini Neon (Low)', provider: 'google', section: 'main' },
-			{ id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)', provider: 'google', section: 'main' }
+			{ id: 'orchestrator', label: 'Orchestrator', provider: 'google', section: 'main' },
+			{ id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)', provider: 'google', section: 'main' },
+			{ id: 'gpt-oss-120b', label: 'GPT-OSS 120B', provider: 'openai', section: 'main' }
 		]
 	},
 	{
@@ -72,7 +74,7 @@ const mockStore = vi.hoisted(() => ({
 	activeThread: undefined as unknown,
 	activeThreadId: undefined as string | undefined,
 	draftNewThread: true,
-	draftAgent: 'agy' as const,
+	draftAgent: 'agy' as AgentOption['kind'],
 	draftModel: 'gemini-4-neon-high',
 	draftEffort: undefined as unknown,
 	activeEffort: undefined as unknown,
@@ -122,6 +124,8 @@ describe('ComposerBar model picker & Antigravity icon', () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		mockStore.agents = SAMPLE_AGENTS;
+		mockStore.draftAgent = 'agy';
+		mockStore.draftModel = 'gemini-4-neon-high';
 		mockStore.refreshAgents.mockClear();
 		Object.defineProperty(window, 'matchMedia', {
 			writable: true,
@@ -172,6 +176,96 @@ describe('ComposerBar model picker & Antigravity icon', () => {
 
 		const agyTabPath = target.querySelector('.mp-popover .mp-agent-tab.is-active svg.is-antigravity path');
 		expect(agyTabPath?.getAttribute('d')).toBe(brandMarks.antigravity.d);
+
+		unmount(comp);
+	});
+
+	it('keeps Antigravity effort footer stable on hover when browsing from another agent', () => {
+		// Reproduces the exact hover oscillation bug: active agent is Claude, user switches to the
+		// Antigravity tab which mixes effort-variant models (Gemini Neon High/Low) and non-effort
+		// models (Orchestrator, GPT-OSS). Hovering rows must never mount/unmount .mp-effort-footer.
+		mockStore.draftAgent = 'claude';
+		mockStore.draftModel = 'claude-opus-5-5';
+
+		const comp = mount(ComposerBar, { target });
+		flushSync();
+
+		const pickerBtn = target.querySelector<HTMLButtonElement>('button.ctrl-pill--model');
+		pickerBtn!.click();
+		flushSync();
+
+		const tabs = Array.from(target.querySelectorAll<HTMLButtonElement>('.mp-popover .mp-agent-tab'));
+		const agyTab = tabs.find((t) => t.textContent?.trim() === 'Antigravity');
+		expect(agyTab).toBeDefined();
+		agyTab!.click();
+		flushSync();
+
+		const rows = Array.from(target.querySelectorAll<HTMLButtonElement>('.mp-popover .mp-row'));
+		expect(rows.length).toBeGreaterThanOrEqual(4);
+
+		// Footer binds to Antigravity's default model and must never mount/unmount while hovering
+		// across alternating effort-variant and non-effort model rows.
+		const initialFooter = target.querySelector('.mp-effort-footer');
+		expect(initialFooter).not.toBeNull();
+		for (let pass = 0; pass < 2; pass++) {
+			for (const row of rows) {
+				row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+				flushSync();
+				expect(target.querySelector('.mp-effort-footer')).toBe(initialFooter);
+			}
+		}
+
+		unmount(comp);
+	});
+
+	it('does not mount effort footer on hover when browsing an agent whose default model has no effort variants', () => {
+		mockStore.draftAgent = 'claude';
+		mockStore.draftModel = 'claude-opus-5-5';
+		mockStore.agents = SAMPLE_AGENTS.map((a) =>
+			a.kind === 'agy' ? { ...a, default_model: 'orchestrator' } : a
+		);
+
+		const comp = mount(ComposerBar, { target });
+		flushSync();
+
+		target.querySelector<HTMLButtonElement>('button.ctrl-pill--model')!.click();
+		flushSync();
+
+		const tabs = Array.from(target.querySelectorAll<HTMLButtonElement>('.mp-popover .mp-agent-tab'));
+		const agyTab = tabs.find((t) => t.textContent?.trim() === 'Antigravity');
+		agyTab!.click();
+		flushSync();
+
+		const rows = Array.from(target.querySelectorAll<HTMLButtonElement>('.mp-popover .mp-row'));
+		expect(target.querySelector('.mp-effort-footer')).toBeNull();
+		for (const row of rows) {
+			row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+			flushSync();
+			expect(target.querySelector('.mp-effort-footer')).toBeNull();
+		}
+
+		unmount(comp);
+	});
+
+	it('keeps Antigravity effort footer mounted while hovering non-effort models when an effort model is active', () => {
+		mockStore.draftAgent = 'agy';
+		mockStore.draftModel = 'gemini-4-neon-high';
+
+		const comp = mount(ComposerBar, { target });
+		flushSync();
+
+		target.querySelector<HTMLButtonElement>('button.ctrl-pill--model')!.click();
+		flushSync();
+
+		const rows = Array.from(target.querySelectorAll<HTMLButtonElement>('.mp-popover .mp-row'));
+		expect(rows.length).toBeGreaterThanOrEqual(4);
+		expect(target.querySelector('.mp-effort-footer')).not.toBeNull();
+
+		for (const row of rows) {
+			row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+			flushSync();
+			expect(target.querySelector('.mp-effort-footer')).not.toBeNull();
+		}
 
 		unmount(comp);
 	});

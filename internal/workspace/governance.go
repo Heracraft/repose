@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/heracraft/repose/internal/keepjson"
 )
 
 type machineGovState struct {
@@ -96,6 +98,7 @@ type GovernanceManager struct {
 	mu                sync.RWMutex
 	machines          map[string]*machineGovState
 	triggersPath      string
+	triggersExtra     *keepjson.Extra // what a newer daemon wrote there and this one does not know
 	persistedTriggers map[string][]TriggerDef
 	lastFiredMinute   map[string]time.Time // key: machine + "\x00" + triggerID
 
@@ -147,9 +150,11 @@ func (g *GovernanceManager) loadPersistedTriggersLocked() {
 		return
 	}
 	var doc persistedWorkspaceTriggers
-	if json.Unmarshal(raw, &doc) != nil || doc.Machines == nil {
+	extra, err := keepjson.Decode(raw, &doc)
+	if err != nil || doc.Machines == nil {
 		return
 	}
+	g.triggersExtra = extra
 	droppedSeeds := false
 	for machine, mt := range doc.Machines {
 		if !isSafeSlug(machine) {
@@ -195,7 +200,7 @@ func (g *GovernanceManager) savePersistedTriggersLocked() {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	data, err := keepjson.EncodeIndent(doc, g.triggersExtra)
 	if err != nil {
 		return
 	}

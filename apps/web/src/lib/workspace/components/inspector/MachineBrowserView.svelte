@@ -3,12 +3,15 @@
 	import { untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
+	import { errorText } from '$lib/api/errors';
+	import { VIEW_RETRIES, viewEnded } from '$lib/browserView';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import CopyButton from '$lib/hk/CopyButton.svelte';
 	import * as api from '$lib/workspace/api';
 	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { machineWakeWords } from '$lib/workspace/machineState';
+	import { RECONNECT_DELAYS_MS } from '$lib/workspace/reconnect';
 	import Icons from '../shell/Icons.svelte';
 
 	type Phase = 'idle' | 'connecting' | 'watching' | 'disconnected';
@@ -52,6 +55,7 @@
 
 	let phase = $state<Phase>('idle');
 	let statusNote = $state<string>('Connecting to browser...');
+	let resumeAction = $state<boolean>(false);
 	let browserAvailable = $state<boolean | null>(null);
 	let viewOnly = $state<boolean>(false);
 	let panMode = $state<boolean>(false);
@@ -95,6 +99,8 @@
 	}
 
 	function teardown(): void {
+		clearTimeout(retryTimer);
+		retryTimer = undefined;
 		clearTimeout(sentTimer);
 		sentFlash = false;
 		connectAbort?.abort();
@@ -130,10 +136,31 @@
 		);
 	}
 
-	async function connect(targetMachine = machine): Promise<void> {
+	let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/**
+	 * Opens the stream again after a dropped socket. Hosted streams ride the control-plane API
+	 * and follow I-1216 (at most three retries via VIEW_RETRIES, each with a fresh mint); local
+	 * and desktop streams ride the daemon and wait out a replacement (~15 s). The last picture
+	 * stays until the next one is there. Returns false after the last try.
+	 */
+	function retryLater(seq: number, targetMachine: string, tries: number, hosted: boolean): boolean {
+		const delays = hosted ? VIEW_RETRIES : RECONNECT_DELAYS_MS;
+		const delay = delays[tries];
+		if (delay === undefined) return false;
+		clearTimeout(retryTimer);
+		retryTimer = setTimeout(() => {
+			if (seq === connectSeq) void connect(targetMachine, tries + 1, hosted);
+		}, delay);
+		return true;
+	}
+
+	/** `tries` counts the tries since the stream last worked; 0 is the person's own. */
+	async function connect(targetMachine = machine, tries = 0, forceMint = false): Promise<void> {
 		if (!targetMachine || !screenEl) return;
 		const seq = ++connectSeq;
 		teardown();
+		if (tries === 0) dropPicture();
 
 		if (isUnavailable) {
 			phase = 'disconnected';
@@ -153,31 +180,74 @@
 			return;
 		}
 
-		phase = 'connecting';
-		statusNote = 'Connecting to browser...';
+		const hostedStream = api.isHostedBrowserStream();
+		if (tries === 0) {
+			phase = 'connecting';
+			statusNote = 'Connecting to browser...';
+			resumeAction = hostedStream;
+		}
 		const ac = new AbortController();
 		connectAbort = ac;
 
 		// Eliminate the 3-step sequential waterfall (especially on mobile):
 		// load @novnc/novnc and prepare the stream/ticket in parallel, never
 		// blocking WebSocket open on secondary guest tab metadata probes.
-		const [novncResult, prep] = await Promise.all([
+		const [novncResult, prepOutcome] = await Promise.all([
 			api.preloadNoVNC().catch(() => null),
-			api.prepareBrowserStream(targetMachine, ac.signal).catch(() => ({
-				available: false,
-				bridge_active: false
-			}))
+			api.prepareBrowserStream(targetMachine, ac.signal, { force: forceMint || tries > 0 }).then(
+				(prep) => ({ ok: true as const, prep }),
+				(err: unknown) => ({ ok: false as const, err })
+			)
 		]);
 		if (seq !== connectSeq || !screenEl) return;
+		if (!prepOutcome.ok) {
+			if (hostedStream) {
+				// Never retry a refused hosted mint (rate limit, view_busy, wake failed):
+				// show the API's own sentence and Resume view instead of "no live browser".
+				dropPicture();
+				bridgeActive = false;
+				browserAvailable = null;
+				phase = 'disconnected';
+				resumeAction = true;
+				statusNote = errorText(prepOutcome.err, 'The view could not be opened.');
+				return;
+			}
+			if (tries > 0 && retryLater(seq, targetMachine, tries, false)) return;
+			dropPicture();
+			if (tries > 0) {
+				phase = 'disconnected';
+				resumeAction = false;
+				statusNote = 'Browser disconnected.';
+			} else {
+				bridgeActive = false;
+				browserAvailable = false;
+				phase = 'disconnected';
+				statusNote = '';
+			}
+			return;
+		}
+
+		const prep = prepOutcome.prep;
+		if (prep.resting) {
+			dropPicture();
+			bridgeActive = false;
+			browserAvailable = null;
+			phase = 'disconnected';
+			resumeAction = true;
+			statusNote = `${activeMachine?.name || targetMachine} is ${isFrozen ? 'frozen' : 'paused'}, so its screen is off.`;
+			return;
+		}
 
 		bridgeActive = prep.bridge_active;
 		browserAvailable = prep.available;
 		if (!prep.available) {
+			dropPicture();
 			phase = 'disconnected';
 			statusNote = '';
 			return;
 		}
 		if (!novncResult) {
+			dropPicture();
 			phase = 'disconnected';
 			statusNote = 'Browser viewer failed to load.';
 			return;
@@ -190,14 +260,52 @@
 		}
 
 		const url = api.browserWsUrl(targetMachine);
+		if (!url) {
+			dropPicture();
+			phase = 'disconnected';
+			resumeAction = hostedStream;
+			statusNote = hostedStream ? 'The view could not be opened.' : 'Browser stream unavailable.';
+			return;
+		}
 		const ws = new WebSocket(url);
 		sock = ws;
+		let closeReason: string | undefined;
+		let streamEnded = false;
+		let picture: Element | null = null;
+
+		function onStreamEnd(reason: string | undefined): void {
+			if (streamEnded || seq !== connectSeq) return;
+			streamEnded = true;
+			rfb = undefined;
+			if (hostedStream) {
+				api.clearHostedBrowserViewCache(targetMachine);
+			}
+			const end = viewEnded(reason);
+			if (!end.retry) {
+				// Deliberate API close (idle, cap, budget, too_large, error): stop and show
+				// Resume view so we never mint again or wake a resting machine (I-1216).
+				dropPicture();
+				phase = 'disconnected';
+				resumeAction = true;
+				statusNote = end.note ?? 'The view stopped.';
+				return;
+			}
+			const mayRetry = hostedStream || phase === 'watching' || tries > 0;
+			if (mayRetry && retryLater(seq, targetMachine, tries, hostedStream)) {
+				if (phase === 'watching' && !lastPicture) showPicture(picture);
+				return;
+			}
+			dropPicture();
+			phase = 'disconnected';
+			resumeAction = hostedStream;
+			statusNote = hostedStream ? 'The view could not be reached.' : 'Browser disconnected.';
+		}
 
 		ws.addEventListener('close', (ev) => {
 			if (seq !== connectSeq || ws !== sock) return;
+			closeReason = ev.reason;
 			if (!rfb) {
-				phase = 'disconnected';
-				statusNote = ev.reason || 'Browser stream unavailable.';
+				onStreamEnd(ev.reason);
 			}
 		});
 
@@ -206,12 +314,15 @@
 			instance = new RFB(screenEl, ws, { credentials: {}, shared: true });
 		} catch {
 			if (seq !== connectSeq) return;
+			dropPicture();
 			phase = 'disconnected';
+			resumeAction = hostedStream;
 			statusNote = 'Browser stream could not start.';
 			return;
 		}
 
 		rfb = instance;
+		picture = screenEl.lastElementChild;
 		const tuning = pickVncTuning(isMobile);
 		instance.scaleViewport = !panMode;
 		instance.resizeSession = !isMobile && !panMode;
@@ -226,6 +337,8 @@
 
 		instance.addEventListener('connect', () => {
 			if (seq !== connectSeq || rfb !== instance) return;
+			dropPictureOnceDrawn(seq);
+			tries = 0;
 			phase = 'watching';
 			statusNote = '';
 		});
@@ -240,10 +353,39 @@
 
 		instance.addEventListener('disconnect', () => {
 			if (seq !== connectSeq || rfb !== instance) return;
-			rfb = undefined;
-			phase = 'disconnected';
-			statusNote = 'Browser disconnected.';
+			onStreamEnd(closeReason);
 		});
+	}
+
+	let lastPicture: Element | null = null;
+
+	/**
+	 * noVNC takes its element away when the stream ends. It goes back in as the still last
+	 * picture, and leaves once the next stream has drawn.
+	 */
+	function showPicture(el: Element | null): void {
+		if (!el || !screenEl) return;
+		el.classList.add('ws-browser-still');
+		// eslint-disable-next-line svelte/no-dom-manipulating -- what is in this element is noVNC's, and nothing of Svelte's
+		screenEl.append(el);
+		lastPicture = el;
+	}
+
+	function dropPicture(): void {
+		lastPicture?.remove();
+		lastPicture = null;
+	}
+
+	function dropPictureOnceDrawn(seq: number, looks = 120): void {
+		if (!lastPicture || seq !== connectSeq) return;
+		const next = screenEl?.querySelector<HTMLCanvasElement>(':scope > :not(.ws-browser-still) canvas');
+		const drawn =
+			next &&
+			next.width > 0 &&
+			next.height > 0 &&
+			next.getContext('2d')?.getImageData(next.width >> 1, next.height >> 1, 1, 1).data[3];
+		if (drawn || looks === 0) dropPicture();
+		else requestAnimationFrame(() => dropPictureOnceDrawn(seq, looks - 1));
 	}
 
 	function togglePan(): void {
@@ -263,7 +405,7 @@
 		statusNote = isStopped ? `Starting ${machine}…` : `${actionWords.doing} ${machine}…`;
 		try {
 			await workspaceStore.runLifecycle(machine, isStopped ? 'start' : 'wake');
-			await connect(machine);
+			await connect(machine, 0, true);
 		} catch (err) {
 			phase = 'disconnected';
 			statusNote = err instanceof Error ? err.message : `Could not ${actionWords.verb.toLowerCase()} machine.`;
@@ -382,6 +524,7 @@
 		if (unavailable) {
 			connectSeq += 1;
 			teardown();
+			dropPicture();
 			phase = 'disconnected';
 			browserAvailable = null;
 			bridgeActive = false;
@@ -391,6 +534,7 @@
 		if (remoteUnavailable) {
 			connectSeq += 1;
 			teardown();
+			dropPicture();
 			phase = 'disconnected';
 			browserAvailable = false;
 			bridgeActive = false;
@@ -406,6 +550,7 @@
 		return () => {
 			connectSeq += 1;
 			teardown();
+			dropPicture();
 		};
 	});
 
@@ -593,7 +738,7 @@
 					title="Reload browser stream"
 					aria-label="Reload browser stream"
 					onclick={() => {
-						void connect(machine);
+						void connect(machine, 0, true);
 					}}
 				>
 					<svg
@@ -735,7 +880,7 @@
 					<button
 						type="button"
 						class="ws-state-btn ws-interactive"
-						onclick={() => void connect(machine)}
+						onclick={() => void connect(machine, 0, true)}
 					>
 						Check again
 					</button>
@@ -748,9 +893,9 @@
 					<button
 						type="button"
 						class="ws-dark-btn ws-interactive"
-						onclick={() => void connect(machine)}
+						onclick={() => void connect(machine, 0, true)}
 					>
-						Reconnect browser
+						{resumeAction ? 'Resume view' : 'Reconnect browser'}
 					</button>
 				{/if}
 			</div>
@@ -1000,7 +1145,7 @@
 		padding: 8px 10px;
 		border: 1px solid var(--hk-border);
 		border-radius: 6px;
-		background: var(--hk-surface);
+		background: var(--ws-control-bg);
 		color: var(--hk-text);
 		font-family: var(--hk-font-mono);
 		font-size: 12px;
@@ -1088,6 +1233,13 @@
 		max-height: 100% !important;
 		object-fit: contain;
 		box-shadow: 0 0 0 1px var(--ws-border-soft);
+	}
+
+	.ws-browser-canvas :global(> .ws-browser-still) {
+		position: absolute;
+		inset: 0;
+		z-index: 1;
+		pointer-events: none;
 	}
 
 	.ws-browser-state-card {
@@ -1206,14 +1358,14 @@
 
 	@media (hover: hover) and (pointer: fine) {
 		.ws-control-pill:hover {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
 		}
 		.ws-ask-btn:hover:not(:disabled),
 		.ws-dark-btn:hover {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 		}
 		.ws-btext-btn:hover {
 			color: var(--ws-ink);
@@ -1348,6 +1500,9 @@
 			border: 1px solid var(--ws-border-strong);
 			background: var(--ws-elevated-bg);
 			color: var(--ws-ink-2);
+		}
+		.ws-clip-close {
+			background: var(--ws-control-bg);
 		}
 		.ws-bicon::after,
 		.ws-clip-close::after {

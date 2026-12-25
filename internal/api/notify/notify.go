@@ -844,8 +844,12 @@ func Title(m Message) string {
 var platformSubjects = map[string]string{
 	"billing_stopped":        "Your machines were stopped: a payment failed",
 	"abuse_stopped":          "Your machine was stopped: a cryptocurrency miner was running",
+	"power_cut":              "Your machine did not shut down, so repose cut its power",
 	"oom_stopped":            "Your machine was stopped: your host ran out of memory",
 	"disk_stopped":           "Your machine was stopped: your host's disk is nearly full",
+	"machine_crashed":        "Your machine keeps crashing",
+	"wake_failed":            "Your frozen machine did not wake",
+	"console_blocked":        "Your machine hangs and needs a restart",
 	"disk_errors":            "Your machine's disk may be read-only: your host's disk filled up",
 	"host_disk_high":         "Your host's disk is filling up",
 	"host_offline":           "Your host is offline",
@@ -1037,7 +1041,7 @@ func ntfyPriority(kind string) string {
 	switch kind {
 	case "agent_question":
 		return "5"
-	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "freeze_failed", "abuse_stopped", "oom_stopped", "oom_killed", "disk_stopped", "disk_errors", "host_disk_high", "host_offline", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
+	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "power_cut", "freeze_failed", "abuse_stopped", "oom_stopped", "oom_killed", "machine_crashed", "wake_failed", "disk_stopped", "disk_errors", "console_blocked", "host_disk_high", "host_offline", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
 		return "4"
 	}
 	return "3"

@@ -23,6 +23,34 @@ const EventBootFailed = "boot_failed"
 // `repose stop` no longer waits for it (DECISIONS I-710).
 const EventStopFailed = "stop_failed"
 
+// EventPowerCut is a machine that did not shut down when asked, so its
+// host cut its power (DECISIONS I-2717): the code of last_error too.
+const EventPowerCut = "power_cut"
+
+// PowerCutMessage is the sentence the owner reads.
+func PowerCutMessage(slug string) string {
+	return slug + " did not shut down when asked, so repose cut its power. Files it wrote in the last seconds may be lost."
+}
+
+// powerCut tells the owner. The CLI returned when the stop began (I-710),
+// so it is a notification; and in a restart it is the op's warning, which
+// the start keeps on the project (I-590).
+func (e *Engine) powerCut(ctx context.Context, op *store.Op, p *store.Project) error {
+	msg := PowerCutMessage(p.Slug)
+	if op.Params == nil {
+		op.Params = map[string]any{}
+	}
+	op.Params["warning"] = warning(EventPowerCut, msg)
+	if _, err := e.pool.Exec(ctx, "update ops set params = $2 where id = $1", op.ID, op.Params); err != nil {
+		return err
+	}
+	if _, err := e.pool.Exec(ctx, "update projects set last_error = $2 where id = $1", p.ID, EventPowerCut+": "+msg); err != nil {
+		return err
+	}
+	e.notifyPlatform(ctx, p.ID, EventPowerCut, msg)
+	return nil
+}
+
 // EventFreezeFailed is the platform event a freeze op that failed records:
 // `repose freeze` and swap-freeze run asynchronously (DECISIONS I-2587).
 const EventFreezeFailed = "freeze_failed"

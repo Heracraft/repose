@@ -85,7 +85,9 @@
 		| 'slash-cmd'
 		| 'dollar-skill'
 		| 'square-pen'
-		| 'filter';
+		| 'filter'
+		| 'fit-width'
+		| 'smartphone';
 </script>
 
 <script lang="ts">
@@ -382,6 +384,11 @@
 		<path d="M11.6 2.55a1.25 1.25 0 0 1 1.85 1.7L8 9.75l-2.35.6.6-2.35 5.35-5.45Z" />
 	{:else if name === 'filter'}
 		<path d="M2.5 3.5h11L9.25 8.5v4l-2.5 1.25V8.5L2.5 3.5Z" />
+	{:else if name === 'fit-width'}
+		<path d="M2.5 3.5v9M13.5 3.5v9M5 8h6M6.8 6.2 5 8l1.8 1.8M9.2 6.2 11 8l-1.8 1.8" />
+	{:else if name === 'smartphone'}
+		<rect x="4.5" y="1.75" width="7" height="12.5" rx="1.4" />
+		<path d="M7.25 11.75h1.5" />
 	{/if}
 </svg>
 

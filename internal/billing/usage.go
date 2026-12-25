@@ -48,8 +48,12 @@ type RunningProject struct {
 // Running as 8 GB a machine (pass2-dash N4, I-1658). Nor does a frozen
 // machine (FrozenSQL, I-1934): its memory is on disk until a thaw, which
 // passes the gate as a start does (Gate.Thaw).
+//
+// A machine that keeps crashing counts too, though it is down: hostd boots
+// it again within ten minutes by itself (I-2683), past every gate. Two
+// larges ran on an 8 GB plan that way (review of PR 211).
 func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID) ([]RunningProject, int, error) {
-	out, err := fleetMachines(ctx, q, userID, except, "(p.state in ("+memoryStates+") and not ("+FrozenSQL+" or "+FreezingSQL+") or "+startingSQL+")")
+	out, err := fleetMachines(ctx, q, userID, except, "(p.state in ("+memoryStates+") and not ("+FrozenSQL+" or "+FreezingSQL+") or "+startingSQL+" or "+ComesBackSQL+")")
 	gb := 0
 	for _, p := range out {
 		gb += ClassMemoryGB(p.Class)
@@ -64,6 +68,10 @@ func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, excep
 func FrozenMachines(ctx context.Context, q store.Querier, userID uuid.UUID) ([]RunningProject, error) {
 	return fleetMachines(ctx, q, userID, uuid.Nil, "p.state in ("+memoryStates+") and "+FrozenSQL)
 }
+
+// ComesBackSQL is a crashed machine that its host will boot again by
+// itself (store.Project.ComesBack in Go).
+const ComesBackSQL = "(p.state = 'error' and starts_with(p.last_error, '" + store.CrashRetryCode + ":'))"
 
 // startingSQL is a stopped or failed machine whose start is queued: the
 // start passed the gate and holds the memory from then, not from the

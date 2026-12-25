@@ -215,7 +215,7 @@ func TestAgyACPIdleReaperClosesProcess(t *testing.T) {
 		t.Fatalf("start sleep: %v", err)
 	}
 	proc := &agyACPProcess{
-		cmd:     cmd,
+		io:      &agentIO{wait: cmd.Wait},
 		pid:     cmd.Process.Pid,
 		pending: make(map[string]chan acpRPCMessage),
 		sinks:   make(map[string]*acpTurnSink),
@@ -255,6 +255,10 @@ if reject_pps and "--process-per-session" in sys.argv:
     sys.stderr.write("unknown flag: --process-per-session\n")
     sys.stderr.flush()
     sys.exit(2)
+
+if os.environ.get("OPENCODE_CONFIG_CONTENT"):  # what the real one does with the access gate
+    for entry in json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["plugins"]:
+        open(entry["options"]["modeFile"] + ".ready", "w").close()
 
 def record(ev):
     with open(log_path, "a") as f:

@@ -97,3 +97,8 @@ func (f *Fake) clearUpdateHold(w http.ResponseWriter, r *http.Request) *apiError
 func (f *Fake) hostdChannel(w http.ResponseWriter, r *http.Request) *apiError {
 	return notFound("hostd rollout channel")
 }
+
+// publicBase is GET /v1/public/base (I-2676): the fake publishes no image.
+func (f *Fake) publicBase(w http.ResponseWriter, r *http.Request) *apiError {
+	return notFound("base image")
+}

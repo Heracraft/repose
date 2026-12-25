@@ -14,11 +14,11 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
-// The BASH_ENV loader of nix/guest/base/bash-env.sh (DECISIONS I-475), run by
+// The BASH_ENV loader of images/guest/rootfs/etc/repose/bash-env.sh (DECISIONS I-475), run by
 // a real bash against a secrets.refresh in a temp dir. The copy has the
 // file's path replaced; nothing else in it changes.
 
-const loaderSource = "../../../nix/guest/base/bash-env.sh"
+const loaderSource = "../../../images/guest/rootfs/etc/repose/bash-env.sh"
 
 func loaderFor(t *testing.T, refreshPath string) string {
 	t.Helper()

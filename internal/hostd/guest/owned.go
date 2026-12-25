@@ -48,35 +48,30 @@ const OwnedStartFreeBytes = 1 << 30
 // side in the sharing program, 2026-11-25).
 const ReasonOOMKilled = "oom_killed"
 
-// The OOM order on an owned host (DECISIONS I-1626). The kernel picks the
-// process with the highest oom_score, which is its share of the host's
-// memory in thousandths plus oom_score_adj. The newest guest gets
-// OOMAdjNewest and each older one OOMAdjStep less, down to OOMAdjFloor:
-// the newest goes first unless an older guest holds more than a quarter
-// of the host's memory more per place between them. Every guest stays
-// above the appliance's services, which keep systemd's 0 and, for hostd,
-// -900, and hold a few percent of the host at most.
-const (
-	OOMAdjNewest = 1000
-	OOMAdjStep   = 250
-	OOMAdjFloor  = 100
-)
+// OOMAdj is every owned guest's oom_score_adj. The kernel picks the process
+// with the highest oom_score, its share of the host's memory in thousandths
+// plus this: with one number for all, the guest that holds the most goes
+// first (DECISIONS I-2696). The newest went first until then (I-1626), and
+// a neighbour with 10 GB died for one that had taken 20 (lab, 2026-12-25).
+// Every guest stays above the host's services, which keep systemd's 0 and,
+// for hostd, -900.
+const OOMAdj = 1000
 
 // Reclaim on an owned host. A guest is idle when its hypervisor's unit
 // used under IdleCPUShare of one vCPU over a sample, host-side: an idle
 // 8-vCPU guest on the M4 appliance costs 4.7 percent of one there (the
 // lab, 2026-11-25 19:01Z; 1.3 percent inside the guest), and a build or
 // an agent at work costs whole vCPUs, so a tenth sits between them; IdleSamples such samples in a
-// row drop its page cache once, until it is busy again. FreeMemBytes
-// under PressureFreeBytes drops the page cache of every running guest,
-// at most once per PressureEvery.
+// row drop its page cache once, until it is busy again. A host short of
+// memory is cachepress.go's.
 const (
-	IdleCPUShare      = 0.10
-	IdleSamples       = 5
+	IdleCPUShare = 0.10
+	IdleSamples  = 5
+	// PressureFreeBytes free is when every machine of a Mac wipes.
 	PressureFreeBytes = 1 << 30
 )
 
-// PressureEvery bounds how often the pressure drop runs.
+// PressureEvery bounds how often that runs.
 var PressureEvery = 5 * time.Minute
 
 // dropScript is what dropGuestCache runs in the guest. compact_memory
@@ -120,8 +115,17 @@ type ownedState struct {
 	cgroups                    map[string]string
 	unchecked                  map[string]time.Time
 	lastUnattributed           time.Time
-	oomSeen                    uint64
-	rankMu                     sync.Mutex
+	// The memory guard's on a Mac (pressureguard.go): its last look, the
+	// swap written over SwapWindow, since when macOS says critical, and
+	// whether that was logged with no guest to stop.
+	lastPressLook, criticalSince time.Time
+	swapHist                     []memSample
+	criticalTold                 bool
+	oomSeen                      uint64
+	// cacheNext is when each guest may be asked for its page cache again
+	// (cachepress.go), and cacheTurn until when nobody else is.
+	cacheNext map[string]cacheAsk
+	cacheTurn time.Time
 }
 
 // classOf is the shape a guest of class boots with on this host: the
@@ -203,6 +207,25 @@ func (m *Manager) ownedRoom() *Error {
 	return m.ownedCPURoom()
 }
 
+// OwnedThawFreeBytes is what a thaw leaves free on an owned host. A thaw
+// takes all of a guest's memory within a second, where a start grows.
+const OwnedThawFreeBytes = 512 << 20
+
+// ownedThawFits reports whether a guest that held need bytes when it was
+// saved fits beside what the host runs and the thaws under way. admitMu is
+// held. A host whose memory cannot be read lets it through, as before: the
+// guard and the OOM order are still there.
+func (m *Manager) ownedThawFits(need uint64) bool {
+	free, ok := m.ownedFree()
+	if !ok {
+		return true
+	}
+	for _, b := range m.thawing {
+		need += b
+	}
+	return free >= need+OwnedThawFreeBytes
+}
+
 // ownedCPURoom refuses a start or a create on a nested owned host when the
 // guests that hold vCPUs (every one not stopped, failed or destroyed)
 // and the new one would boot with more vCPUs than the host has: on the
@@ -255,31 +278,22 @@ func (m *Manager) memRoomWait(ctx context.Context, class string) *Error {
 	return m.memRoom(class)
 }
 
-// rankOOM sets each running guest's hypervisor oom_score_adj by start
-// order, newest highest (OOMAdjNewest, OOMAdjStep, OOMAdjFloor). A guest
-// starts with OOMAdjNewest from its unit; this lowers the older ones.
-// hostd is root, so the kernel also raises each process's floor to what
-// is written and the unprivileged hypervisor cannot lower itself.
-func (m *Manager) rankOOM(ctx context.Context) {
+// levelOOM gives each running guest's hypervisor OOMAdj. A unit starts with
+// it; this is for the guests an older hostd put in an order.
+func (m *Manager) levelOOM(ctx context.Context) {
 	if !m.cfg.Owned || m.d.SetOOMScoreAdj == nil {
 		return
 	}
-	m.owned.rankMu.Lock()
-	defer m.owned.rankMu.Unlock()
-	run := m.runningByAge(ctx)
-	for i, r := range run {
-		adj := max(OOMAdjFloor, OOMAdjNewest-i*OOMAdjStep)
-		if err := m.d.SetOOMScoreAdj(r.pid, adj); err != nil {
-			m.d.Log.Warn("oom order not set", "event", "guest_oom_order", "guest_id", r.id, "err", err.Error())
-			continue
+	for _, r := range m.runningByAge(ctx) {
+		if err := m.d.SetOOMScoreAdj(r.pid, OOMAdj); err != nil {
+			m.d.Log.Warn("oom score not set", "event", "guest_oom_order", "guest_id", r.id, "err", err.Error())
 		}
-		m.d.Log.Debug("oom order set", "event", "guest_oom_order", "guest_id", r.id, "oom_score_adj", adj)
 	}
 }
 
-// ownedReclaim drops page caches on an owned host after a sample: once
-// for a guest idle IdleSamples samples in a row, and for every running
-// guest when the host's free memory is under PressureFreeBytes. cpu is
+// ownedReclaim drops the page cache of a guest of an owned host once it
+// was idle for IdleSamples samples in a row, and has every machine of a Mac
+// that is short of memory wipe what it freed. cpu is
 // each sampled guest's CPU time since the last sample, for the running
 // guests that answered one. Each drop runs on its own goroutine: the
 // sampler never waits on a guest.
@@ -289,7 +303,9 @@ func (m *Manager) ownedReclaim(ctx context.Context, cpu map[string]uint64) {
 	}
 	o := &m.owned
 	now := m.d.Now()
-	press := m.FreeMemBytes() < PressureFreeBytes
+	// A Mac's machines wipe what they freed when the Mac is short (wipe.go);
+	// on Linux the page cache under pressure is cachepress.go's.
+	press := m.cfg.WipeFreed && (m.FreeMemBytes() < PressureFreeBytes || (m.d.MemoryTight != nil && m.d.MemoryTight()))
 	o.mu.Lock()
 	secs := now.Sub(o.lastSample).Seconds()
 	first := o.lastSample.IsZero()
@@ -343,8 +359,13 @@ func (m *Manager) ownedReclaim(ctx context.Context, cpu map[string]uint64) {
 // large guest idle after builds held 6.28 GiB on the host, 4.24 after the
 // drop and 1.82 after the compaction (the lab, 2026-11-25). A guest
 // without the balloon keeps its cache: its dropped pages would stay with
-// the hypervisor anyway.
+// the hypervisor anyway. On a Mac the guest wipes its free memory instead
+// (wipe.go).
 func (m *Manager) dropGuestCache(ctx context.Context, id, why string) {
+	if m.cfg.WipeFreed {
+		m.wipeByID(ctx, id, why, 0, 1, wipeLeaveWorkMiB, wipeMinMiB)
+		return
+	}
 	if !m.argsHaveBalloon(id) || m.restingMark(id) != nil {
 		return
 	}
@@ -413,12 +434,16 @@ func (m *Manager) initOOMSeen() {
 // down like any dead guest, and `stopped` with ReasonOOMKilled rather
 // than `error`, since nothing is wrong with it and a start brings it back.
 func (m *Manager) oomStopped(ctx context.Context, id string) {
-	m.guardStopped(ctx, id, ReasonOOMKilled)
+	m.guardStoppedUnit(ctx, id, ReasonOOMKilled, GuestUnit(id))
 }
 
 // guardStopped is oomStopped with the reason of the guard that stopped
 // it: ReasonOOMKilled, or ReasonDiskFull for the disk guard (I-1992).
 func (m *Manager) guardStopped(ctx context.Context, id, reason string) {
+	m.guardStoppedUnit(ctx, id, reason, "")
+}
+
+func (m *Manager) guardStoppedUnit(ctx context.Context, id, reason, exitedUnit string) {
 	g, err := m.d.State.GetGuest(id)
 	if err != nil || g.State != StateRunning {
 		return
@@ -426,6 +451,9 @@ func (m *Manager) guardStopped(ctx context.Context, id, reason string) {
 	if m.Stopping(ctx) {
 		m.log(g).Warn("guest stopped by the host shutdown", "event", "guest_interrupted")
 		return
+	}
+	if m.staleOrUndoneExit(ctx, g, exitedUnit, reason == ReasonOOMKilled) {
+		return // already frozen, superseded by an active unit, or woken into a full host and rolled back
 	}
 	msg := "guest stopped by the OOM killer"
 	if reason == ReasonDiskFull {
@@ -486,9 +514,16 @@ func (m *Manager) guardTick(ctx context.Context) {
 		return
 	}
 	m.diskGuardTick(ctx)
+	if m.d.MemPressure != nil {
+		m.pressureGuardTick(ctx)
+		return
+	}
 	now := m.d.Now()
 	m.recordGuestMemory(now)
 	free, ok := m.ownedFree()
+	if ok {
+		m.cacheTick(now, free)
+	}
 	o := &m.owned
 	o.mu.Lock()
 	if !ok || free >= OwnedGuardFloorBytes {
@@ -504,10 +539,15 @@ func (m *Manager) guardTick(ctx context.Context) {
 		return
 	}
 	o.mu.Unlock()
-	id, why, grew := m.guardVictim(ctx)
-	if id == "" {
-		return
+	if id, why, grew := m.guardVictim(ctx); id != "" {
+		m.guardOOMStop(ctx, now, id, why, grew)
 	}
+}
+
+// guardOOMStop stops guest id for the memory guard; why and grew are how
+// it was chosen.
+func (m *Manager) guardOOMStop(ctx context.Context, now time.Time, id, why string, grew uint64) {
+	o := &m.owned
 	o.mu.Lock()
 	o.lastGuard = now
 	if o.guarding == nil {
@@ -516,7 +556,7 @@ func (m *Manager) guardTick(ctx context.Context) {
 	o.guarding[id] = true
 	o.mu.Unlock()
 	if g, err := m.d.State.GetGuest(id); err == nil {
-		m.log(g).Warn("guest stopped: the host is out of memory", "event", "guest_memory_guard", "free_bytes", free, "chosen", why, "grew_bytes", grew)
+		m.log(g).Warn("guest stopped: the host is out of memory", "event", "guest_memory_guard", "free_bytes", m.FreeMemBytes(), "chosen", why, "grew_bytes", grew)
 	}
 	m.guardStop(ctx, id, ReasonOOMKilled)
 }
@@ -540,15 +580,9 @@ func (m *Manager) recordGuestMemory(now time.Time) {
 	if m.d.GuestMemory == nil {
 		return
 	}
-	gs, err := m.d.State.ListGuests()
+	running, err := m.guestsWithMemory()
 	if err != nil {
 		return
-	}
-	running := map[string]bool{}
-	for _, g := range gs {
-		if g.State == StateRunning && !m.restSaved(g) {
-			running[g.GuestID] = true
-		}
 	}
 	read := map[string]uint64{}
 	for id := range running {
@@ -556,23 +590,50 @@ func (m *Manager) recordGuestMemory(now time.Time) {
 			read[id] = b
 		}
 	}
+	m.recordUse(now, running, read)
+}
+
+// guestsWithMemory are the guests that run and are not saved.
+func (m *Manager) guestsWithMemory() (map[string]bool, error) {
+	gs, err := m.d.State.ListGuests()
+	if err != nil {
+		return nil, err
+	}
+	running := map[string]bool{}
+	for _, g := range gs {
+		if g.State == StateRunning && !m.restSaved(g) {
+			running[g.GuestID] = true
+		}
+	}
+	return running, nil
+}
+
+// recordUse adds one reading of the guests' memory to their windows,
+// drops samples older than OwnedGuardWindow, and forgets the guests
+// that no longer run.
+func (m *Manager) recordUse(now time.Time, running map[string]bool, read map[string]uint64) {
 	o := &m.owned
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.memHist == nil {
 		o.memHist = map[string][]memSample{}
 	}
-	for id := range o.memHist {
-		if !running[id] {
-			delete(o.memHist, id)
+	maps.DeleteFunc(o.memHist, func(id string, _ []memSample) bool { return !running[id] })
+	maps.DeleteFunc(o.guarding, func(id string, _ bool) bool { return !running[id] })
+	for id, h := range o.memHist {
+		for len(h) > 0 && now.Sub(h[0].at) > OwnedGuardWindow {
+			h = h[1:]
 		}
-	}
-	for id := range o.guarding {
-		if !running[id] {
-			delete(o.guarding, id)
+		if len(h) == 0 {
+			delete(o.memHist, id)
+		} else {
+			o.memHist[id] = h
 		}
 	}
 	for id, b := range read {
+		if !running[id] {
+			continue
+		}
 		h := append(o.memHist[id], memSample{now, b})
 		for len(h) > 0 && now.Sub(h[0].at) > OwnedGuardWindow {
 			h = h[1:]
@@ -581,36 +642,58 @@ func (m *Manager) recordGuestMemory(now time.Time) {
 	}
 }
 
+// grewIn is how much a guest's memory grew over its window: the newest
+// reading less the lowest.
+func grewIn(h []memSample) uint64 {
+	low := h[0].bytes
+	for _, s := range h {
+		low = min(low, s.bytes)
+	}
+	return h[len(h)-1].bytes - low
+}
+
 // guardVictim is the guest the guard stops: the one whose memory grew most
 // over the window (its newest reading less its lowest), when that is at
 // least OwnedGuardGrowthBytes, else the newest running guest. A guest
 // already being stopped is never chosen again.
 func (m *Manager) guardVictim(ctx context.Context) (id, why string, grew uint64) {
-	o := &m.owned
-	o.mu.Lock()
-	for gid, h := range o.memHist {
-		if o.guarding[gid] || len(h) == 0 {
-			continue
-		}
-		low := h[0].bytes
-		for _, s := range h {
-			low = min(low, s.bytes)
-		}
-		if g := h[len(h)-1].bytes - low; g > grew || (g == grew && gid < id) {
-			id, grew = gid, g
-		}
-	}
-	guarding := maps.Clone(o.guarding)
-	o.mu.Unlock()
-	if id != "" && grew >= OwnedGuardGrowthBytes {
+	if id, grew := m.grewMost(m.d.Now()); id != "" && grew >= OwnedGuardGrowthBytes {
 		return id, "grew", grew
 	}
+	m.owned.mu.Lock()
+	guarding := maps.Clone(m.owned.guarding)
+	m.owned.mu.Unlock()
 	for _, r := range m.runningByAge(ctx) {
 		if !guarding[r.id] {
 			return r.id, "newest", 0
 		}
 	}
 	return "", "", 0
+}
+
+// grewMost is the guest whose memory grew most over the window and is not
+// being stopped already, "" when there is no reading.
+func (m *Manager) grewMost(now time.Time) (id string, grew uint64) {
+	o := &m.owned
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for gid, h := range o.memHist {
+		for len(h) > 0 && now.Sub(h[0].at) > OwnedGuardWindow {
+			h = h[1:]
+		}
+		if len(h) == 0 {
+			delete(o.memHist, gid)
+			continue
+		}
+		o.memHist[gid] = h
+		if o.guarding[gid] {
+			continue
+		}
+		if g := grewIn(h); g > grew || (g == grew && gid < id) {
+			id, grew = gid, g
+		}
+	}
+	return id, grew
 }
 
 // ranked is a running guest with its hypervisor's pid and start.

@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/obs"
 )
 
 // MaxFrame bounds a single frame. Exec output is capped at 64 KB per stream
@@ -104,7 +105,9 @@ func (c *Conn) Close() error {
 	return c.c.Close()
 }
 
-// RemoteError is a Response with ok=false.
+// RemoteError is a Response with ok=false. Code is one guestd uses or
+// obs.GuestCodeUnknown; Message is the machine's own text, for the user's
+// result and never for a log (obs cuts it there).
 type RemoteError struct {
 	Code    string
 	Message string
@@ -255,7 +258,7 @@ func (cl *Client) CallStream(ctx context.Context, req *guestdv1.Request, progres
 		if !resp.Ok {
 			code, msg := "internal", "no error detail"
 			if resp.Error != nil {
-				code, msg = resp.Error.Code, resp.Error.Message
+				code, msg = obs.GuestCode(resp.Error.Code), resp.Error.Message
 			}
 			return resp, &RemoteError{Code: code, Message: msg}
 		}

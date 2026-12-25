@@ -278,6 +278,9 @@ func KeyGone(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, ErrKeyReplaced) {
+		return true
+	}
 	if st, ok := status.FromError(err); ok {
 		return st.Code() == codes.NotFound
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -255,9 +256,14 @@ func (r *ThreadRunner) startCompaction(machine, threadID, turnID, trigger, focus
 
 func (r *ThreadRunner) finishCompaction(machine, threadID, turnID string, res compactionResult) {
 	r.withLiveTurn(machine, threadID, turnID, func(td *ThreadDetail, turn *Turn) bool {
-		r.recapGoalLocked(machine, threadID)
+		// A turn read again: the lead was owed its reminder then, and the goal's
+		// file has it (saveRecap).
+		if act := r.active[threadKey(machine, threadID)]; act == nil || act.replay == nil {
+			r.recapGoalLocked(machine, threadID)
+		}
 		return finishCompactionLocked(td, turn, res)
 	})
+	r.saveRecap(machine, threadID)
 }
 
 func finishCompactionLocked(td *ThreadDetail, turn *Turn, res compactionResult) bool {
@@ -416,6 +422,9 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 		r.mu.Unlock()
 	}()
 	start := time.Now()
+	r.starting.Add(1)
+	sent := sync.OnceFunc(func() { r.starting.Add(-1) })
+	defer sent()
 	if !waitTurnTeardown(ctx, prevDone) {
 		return
 	}
@@ -440,16 +449,35 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 	}
 	r.attachRelay(ctx, machine, threadID, &run.Spec)
 	r.triggerRelaySync()
+	run.Spec.run = &turnRun{runner: r, start: turnStart{
+		Machine: machine, Thread: threadID, Turn: turnID, At: start, Agent: agent, Compact: true, Focus: run.Focus,
+		WorkDir: run.Spec.WorkDir, HomeDir: run.Spec.HomeDir, Model: run.Spec.Model, Effort: run.Spec.Effort, Access: run.Spec.AccessMode,
+		SessionID: run.Spec.SessionID, Fork: run.Spec.ForkSession,
+	}, onSent: sent}
 
-	out := compact(r, ctx, run)
+	r.settleCompaction(run, compact(r, ctx, run), epoch)
+}
+
+// settleCompaction ends the turn of a manual compaction from its outcome. The
+// daemon that began it can be another one (held_resume.go).
+func (r *ThreadRunner) settleCompaction(run compactionRun, out compactionOutcome, epoch uint64) {
+	machine, threadID, turnID := run.Machine, run.ThreadID, run.TurnID
+	k := threadKey(machine, threadID)
+	agent := run.Spec.Agent
+	defer func() {
+		r.saveRecap(machine, threadID)
+		run.Spec.run.ended()
+	}()
 
 	r.mu.Lock()
-	act, td = r.active[k], r.managed[k]
+	act, td := r.active[k], r.managed[k]
 	if td == nil || r.deleted[k] || turnIndexByID(td, turnID) < 0 || r.sessionEpochs[k] != epoch {
 		// The thread was reset or rewound: there is nothing left to report on.
 		r.mu.Unlock()
 		return
 	}
+	ps := r.providerSessions[k][agent]
+	worktree := td.Worktree
 	worked := out.Err == "" && !out.Cancelled
 	if act == nil || act.turnID != turnID {
 		// Stopped, and cancelTurn closed the turn. When the agent finished in
@@ -496,7 +524,7 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 		delete(r.holdTries, k)
 	}
 	idx := turnIndexByID(td, turnID)
-	closeCompactionTurnLocked(td, &td.Turns[idx], out, time.Since(start).Milliseconds())
+	closeCompactionTurnLocked(td, &td.Turns[idx], out, time.Since(run.Spec.run.start.At).Milliseconds())
 	if out.Err == "" && !out.Cancelled {
 		r.recapGoalLocked(machine, threadID)
 	}
@@ -515,12 +543,16 @@ func (r *ThreadRunner) executeCompaction(ctx context.Context, compact nativeComp
 	r.mu.Unlock()
 
 	r.publishThreadPatch(patch)
+	if next != nil && act.io.held() {
+		r.writeStarting(machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions)
+	}
+	r.saveBeforeTelling(act)
 	r.triggerRelaySync()
 	if out.NotLoggedIn || worked {
 		r.noteAgentTurnLogin(agent, out.NotLoggedIn)
 	}
 	if worked {
-		r.liftHolds(machine, agent, &run.Spec.Model, start)
+		r.liftHolds(machine, agent, &run.Spec.Model, run.Spec.run.start.At)
 	}
 	if next == nil {
 		if out.Limit != nil && out.Err != "" {

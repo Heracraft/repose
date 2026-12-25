@@ -45,18 +45,26 @@ var Verbs = map[string]string{
 	// A connector's auto-read approved a safe read-only narrow grant
 	// without waking the owner (DECISIONS I-2344).
 	"grant_auto_read": "read grant approved",
+	// It did not shut down when asked (DECISIONS I-2717).
+	"power_cut": "power cut",
 	// A host of the user's own ran out of memory and the kernel stopped
 	// this machine (DECISIONS I-1632).
 	"oom_stopped": "stopped, host out of memory",
 	// The machine ran out of memory and the kernel killed a process in
 	// it, at most once an hour (DECISIONS I-1943).
 	"oom_killed": "out of memory",
+	// A machine whose quick restarts did not help (DECISIONS I-2683).
+	"machine_crashed": "keeps crashing",
+	// A frozen machine whose memory is kept (DECISIONS I-2733).
+	"wake_failed": "did not wake",
 	// A host of the user's own whose disk pool filled (DECISIONS I-1992):
 	// the machine repose stopped for filling it, a machine that ran while
 	// it was full, and the owner's notice before it fills.
 	"disk_stopped":   "stopped, host disk nearly full",
 	"disk_errors":    "disk errors, host disk full",
 	"host_disk_high": "host disk filling up",
+	// The machine hangs and only a restart helps (DECISIONS I-2714).
+	"console_blocked": "hangs, needs a restart",
 	// A host of the user's own stopped answering for five minutes, and
 	// answers again (DECISIONS I-2058).
 	"host_offline": "host offline",

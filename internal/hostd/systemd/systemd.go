@@ -64,6 +64,13 @@ func (s *Real) IsActive(ctx context.Context, unit string) (bool, error) {
 	state := strings.TrimSpace(string(res.Stdout))
 	var ee *shell.ExitError
 	if errors.As(err, &ee) {
+		if state == "" {
+			// is-active prints a state for each unit, one it does not know
+			// included. Nothing printed is a systemctl that was killed, by
+			// hostd's own stop for one, and says nothing of the unit: read
+			// as "inactive" it cost frozen machines their saves (I-2733).
+			return false, fmt.Errorf("systemctl is-active %s: no answer: %w", unit, err)
+		}
 		return state == "activating" || state == "deactivating", nil
 	}
 	if err != nil {
@@ -84,10 +91,15 @@ func (s *Real) Stop(ctx context.Context, unit string) error {
 
 // Kill implements Systemd.
 func (s *Real) Kill(ctx context.Context, unit string) error {
-	_, err := s.R.Run(ctx, "systemctl", "kill", "-s", "SIGKILL", unit)
+	// Target MainPID so systemd v255 does not return EINVAL trying to signal
+	// auxiliary processes on a transient unit; KillMode=mixed ends any rest.
+	_, err := s.R.Run(ctx, "systemctl", "kill", "--kill-who=main", "-s", "SIGKILL", unit)
 	var ee *shell.ExitError
-	if errors.As(err, &ee) && strings.Contains(string(ee.Result.Stderr), "not loaded") {
-		return nil
+	if errors.As(err, &ee) {
+		msg := string(ee.Result.Stderr)
+		if strings.Contains(msg, "not loaded") || strings.Contains(msg, "No process to kill") {
+			return nil
+		}
 	}
 	return err
 }

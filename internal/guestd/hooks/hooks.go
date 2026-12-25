@@ -20,11 +20,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heracraft/repose/internal/agentproc"
 	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
+	"github.com/heracraft/repose/internal/handover"
 	"github.com/heracraft/repose/internal/multiplexer"
 	"golang.org/x/sys/unix"
 )
@@ -134,6 +136,8 @@ type Server struct {
 	log      *slog.Logger
 	gid      int
 	srv      *http.Server
+	left     bool // the path is the next guestd's
+	closing  chan struct{}
 	mux      *http.ServeMux
 	listener net.Listener
 	// questions backs /notify and /ask once EnableAsk is called (I-244).
@@ -218,6 +222,8 @@ func NewServer(path string, gid int, sink Sink, resolve WindowResolver, log *slo
 		WriteTimeout:      WriteWait,
 		ConnContext:       s.connContext,
 	}
+	s.closing = make(chan struct{})
+	s.srv.RegisterOnShutdown(sync.OnceFunc(func() { close(s.closing) }))
 	return s
 }
 
@@ -253,6 +259,49 @@ func (s *Server) Listen() error {
 	return nil
 }
 
+// SocketName is the hook socket's name between two guestds.
+const SocketName = "hooks"
+
+// Adopt serves on the socket of the guestd before this one.
+func (s *Server) Adopt(l net.Listener) {
+	if u, ok := l.(*net.UnixListener); ok {
+		u.SetUnlinkOnClose(false)
+	}
+	s.listener = l
+}
+
+// HandOver returns the socket for the next guestd. Close leaves its path from
+// then on.
+func (s *Server) HandOver() (handover.Socket, error) {
+	u, ok := s.listener.(*net.UnixListener)
+	if !ok {
+		return handover.Socket{}, errors.New("the hook socket cannot be passed on")
+	}
+	return handover.Pass(SocketName, u)
+}
+
+// Leave says that the socket's path is the next guestd's.
+func (s *Server) Leave() {
+	if u, ok := s.listener.(*net.UnixListener); ok {
+		u.SetUnlinkOnClose(false)
+	}
+	s.left = true
+}
+
+// waiting is the context of a long poll. The end of this guestd ends the poll as
+// its time would, with nothing yet, and the caller asks the next one.
+func (s *Server) waiting(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(r.Context())
+	go func() {
+		select {
+		case <-s.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // Addr is the socket path, after Listen.
 func (s *Server) Addr() string { return s.path }
 
@@ -271,6 +320,9 @@ func (s *Server) Serve() error {
 // Close stops the server and removes the socket.
 func (s *Server) Close(ctx context.Context) error {
 	err := s.srv.Shutdown(ctx)
+	if s.left {
+		return err
+	}
 	if rmErr := os.Remove(s.path); rmErr != nil && !os.IsNotExist(rmErr) && err == nil {
 		err = fmt.Errorf("remove the hook socket: %w", rmErr)
 	}

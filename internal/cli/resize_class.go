@@ -52,6 +52,20 @@ var planSpecs = []struct {
 // api's gate counts them (internal/billing/usage.go memoryStates).
 var memoryStates = map[string]bool{"running": true, "starting": true, "restoring": true, "creating": true, "building": true}
 
+// holdsPlanMemory is whether p counts as running for the plan. A machine
+// that keeps crashing does while it is down: its host boots it again
+// (internal/billing ComesBackSQL).
+func holdsPlanMemory(p *Project) bool {
+	if memoryStates[p.State] {
+		return true
+	}
+	if p.State != "error" || p.LastError == nil {
+		return false
+	}
+	code, _ := splitLastError(*p.LastError)
+	return code == "machine_crashed"
+}
+
 // planName is "Solo" for the plan id "solo"; "" for one the CLI does not
 // know.
 func planName(id string) string {
@@ -127,7 +141,7 @@ func planMemoryRefusalOf(me *Me, list func() ([]Project, error), ask planAsk) st
 	used := 0
 	var slugs []string
 	for _, p := range projects {
-		if p.ID == ask.Except || !memoryStates[p.State] {
+		if p.ID == ask.Except || !holdsPlanMemory(&p) {
 			continue
 		}
 		used += classSpecs[p.Class].MemGB

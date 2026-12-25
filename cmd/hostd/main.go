@@ -20,7 +20,9 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/heracraft/repose/internal/basefetch"
 	"github.com/heracraft/repose/internal/hostd/app"
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 	"github.com/heracraft/repose/internal/hostd/baseimg"
 	"github.com/heracraft/repose/internal/hostd/control"
 	"github.com/heracraft/repose/internal/hostd/guest"
@@ -75,6 +77,7 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.StringVar(&o.APIAddr, "api-addr", "api.repose.herakraft.co:443", "api gRPC address")
 	fs.StringVar(&o.APIServerName, "api-server-name", "", "TLS server name when it differs from the address")
 	fs.StringVar(&o.APICA, "api-ca", "", "PEM bundle to trust instead of system roots (hostdev)")
+	fs.StringVar(&o.PublicAPI, "public-api", basefetch.PublicAPI, "with --owned-host, the api over the ordinary internet, which names the first base image before the host has joined (DECISIONS I-2676); empty waits for the join")
 	fs.StringVar(&o.TokenPath, "join-token", "/run/repose/join-token", "one-shot join token")
 	fs.StringVar(&o.MetricsAddr, "metrics-addr", "", "Prometheus listen address (default: WireGuard address:9101)")
 	fs.StringVar(&o.ControlSock, "control-sock", "/run/repose/hostd.sock", "operator control socket")
@@ -218,6 +221,15 @@ func dispatch(cmd string, args []string, o *app.Options) int {
 			return 1
 		}
 		fmt.Printf("selftest ok: %d checks\n", len(cs))
+		return 0
+	case "base-disk":
+		// The unit repose-base-<image> (DECISIONS I-2678), never typed.
+		if len(args) != 1 {
+			return fail(errors.New("base-disk <directory>"))
+		}
+		if err := basedisk.Serve(ctx, args[0], log); err != nil && ctx.Err() == nil {
+			return fail(err)
+		}
 		return 0
 	case "run":
 		if err := app.Run(ctx, *o, log); err != nil {

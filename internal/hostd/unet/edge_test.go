@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -122,6 +123,26 @@ func TestEdgeSSHReachesTheGuestFromTheGatewayAddress(t *testing.T) {
 	}
 	if v, _ := n.CounterBytes(ctx, gA); v != 0 {
 		t.Fatalf("edge traffic counted as egress: %d", v)
+	}
+	// hostd's own look at the same port comes from there too.
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			got <- c.RemoteAddr().String()
+			_, _ = c.Write([]byte("SSH-"))
+			_ = c.Close()
+		}
+	}()
+	hc, err := n.DialGuestSSH(ctx, ipA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := make([]byte, 4)
+	if _, err := io.ReadFull(hc, b); err != nil || string(b) != "SSH-" {
+		t.Fatalf("%q, %v", b, err)
+	}
+	_ = hc.Close()
+	if r := <-got; !strings.HasPrefix(r, "10.255.0.1:") {
+		t.Fatalf("guest saw hostd as %s", r)
 	}
 	// Only port 22.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)

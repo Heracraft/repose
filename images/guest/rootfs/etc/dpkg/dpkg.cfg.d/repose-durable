@@ -1,0 +1,4 @@
+# A machine that dies while packages are written has to start again. dpkg runs
+# these around each of its runs, apt's included (DECISIONS I-2706).
+pre-invoke=/usr/local/libexec/repose/repose-dpkg-durable on
+post-invoke=/usr/local/libexec/repose/repose-dpkg-durable off

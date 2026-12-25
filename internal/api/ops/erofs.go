@@ -89,7 +89,7 @@ func (e *Engine) erofsBase(ctx context.Context, op *store.Op, p *store.Project, 
 		}
 		if bi, ok := baseImage(b, arch); ok {
 			op.Params["base_image_version"] = bi.Version
-			return bi, nil
+			return bi, e.partsOnly(ctx, hostID, bi)
 		}
 	}
 	b, err := store.LatestErofsBase(ctx, e.pool, arch)
@@ -104,7 +104,30 @@ func (e *Engine) erofsBase(ctx context.Context, op *store.Op, p *store.Project, 
 		return nil, &opError{code: "internal", msg: "base " + b.Version + " has no " + arch + " image"}
 	}
 	op.Params["base_image_version"] = bi.Version
-	return bi, nil
+	return bi, e.partsOnly(ctx, hostID, bi)
+}
+
+// partsOnly leaves bi's block list in it only for a host its user owns, and
+// while the switch is on (I-2693): on repose's own hosts every machine waits
+// for the whole image, which their line brings in seconds.
+func (e *Engine) partsOnly(ctx context.Context, hostID uuid.UUID, bi *hostdv1.BaseImage) error {
+	if bi.BlocksUrl == "" {
+		return nil
+	}
+	on, err := store.BaseInParts(ctx, e.pool)
+	if err != nil {
+		return err
+	}
+	owned := false
+	if on {
+		if err := e.pool.QueryRow(ctx, "select owner_account_id is not null from hosts where id = $1", hostID).Scan(&owned); err != nil {
+			return err
+		}
+	}
+	if !owned {
+		bi.BlocksUrl, bi.BlocksSha256 = "", ""
+	}
+	return nil
 }
 
 // baseImage is the wire form of an erofs row's files for arch.
@@ -124,6 +147,7 @@ func baseImage(b *store.BaseVersion, arch string) (*hostdv1.BaseImage, bool) {
 		Version: b.Version, Url: f.RootfsURL, Sha256: f.RootfsSHA256, KernelVersion: kv,
 		InitramfsUrl: f.InitramfsURL, InitramfsSha256: f.InitramfsSHA256,
 		KernelUrl: f.KernelURL, KernelSha256: f.KernelSHA256,
+		BlocksUrl: f.BlocksURL, BlocksSha256: f.BlocksSHA256,
 	}, true
 }
 
@@ -191,7 +215,12 @@ func (e *Engine) onErofsBooted(ctx context.Context, op *store.Op, p *store.Proje
 		booted, _ = op.Params["base_image_version"].(string)
 	}
 	if booted != "" {
-		if _, err := e.pool.Exec(ctx, `update projects set base_version = $2,
+		// A new base is a new root, without the layer the machine had: what
+		// its host says next is what counts (I-2689).
+		if _, err := e.pool.Exec(ctx, `update projects set
+			layer_version = case when base_version is distinct from $2 then null else layer_version end,
+			layer_features = case when base_version is distinct from $2 then '{}' else layer_features end,
+			base_version = $2,
 			pending_base_version = case when pending_base_version = $2 then null else pending_base_version end where id = $1`, p.ID, booted); err != nil {
 			return err
 		}

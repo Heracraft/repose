@@ -3,7 +3,6 @@ package workspace
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/heracraft/repose/internal/keepjson"
 )
 
 const (
@@ -40,6 +41,7 @@ type WorkspaceNotifier struct {
 
 	mu              sync.Mutex
 	prefs           map[string]MachinePreferences
+	prefsExtra      *keepjson.Extra // what a newer daemon wrote there and this one does not know
 	cachedPresence  string
 	cachedAt        time.Time
 	hasPresence     bool
@@ -399,9 +401,11 @@ func (n *WorkspaceNotifier) loadPrefsLocked() {
 		return
 	}
 	var doc persistedWorkspacePrefs
-	if json.Unmarshal(raw, &doc) != nil || doc.Machines == nil {
+	extra, err := keepjson.Decode(raw, &doc)
+	if err != nil || doc.Machines == nil {
 		return
 	}
+	n.prefsExtra = extra
 	for slug, p := range doc.Machines {
 		if !isSafeSlug(slug) {
 			continue
@@ -430,7 +434,7 @@ func (n *WorkspaceNotifier) savePrefsLocked() error {
 	doc := persistedWorkspacePrefs{
 		Machines: n.prefs,
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	data, err := keepjson.EncodeIndent(doc, n.prefsExtra)
 	if err != nil {
 		return err
 	}

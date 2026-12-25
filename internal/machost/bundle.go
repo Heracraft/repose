@@ -91,7 +91,17 @@ func ExtractBundle(r io.Reader, dest string) (version string, err error) {
 			_ = os.RemoveAll(dest)
 		}
 	}()
-	if err := os.Mkdir(filepath.Join(dest, "bin"), 0o755); err != nil {
+	// Set modes explicitly so a caller's strict umask (such as 077)
+	// never leaves the bundle or repose-vm unreadable to the non-root
+	// user that runs VMs on a Mac (DECISIONS I-2735).
+	if err := os.Chmod(dest, 0o755); err != nil {
+		return "", err
+	}
+	binDir := filepath.Join(dest, "bin")
+	if err := os.Mkdir(binDir, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(binDir, 0o755); err != nil {
 		return "", err
 	}
 	gz, err := gzip.NewReader(r)
@@ -128,7 +138,11 @@ func ExtractBundle(r io.Reader, dest string) (version string, err error) {
 			if !ValidVersion(version) {
 				return "", fmt.Errorf("bundle: VERSION %q", version)
 			}
-			if err := os.WriteFile(filepath.Join(dest, "VERSION"), []byte(version+"\n"), 0o644); err != nil {
+			vPath := filepath.Join(dest, "VERSION")
+			if err := os.WriteFile(vPath, []byte(version+"\n"), 0o644); err != nil {
+				return "", err
+			}
+			if err := os.Chmod(vPath, 0o644); err != nil {
 				return "", err
 			}
 		case strings.HasPrefix(name, "bin/") && slices.Contains(BundleFiles, strings.TrimPrefix(name, "bin/")):
@@ -142,6 +156,9 @@ func ExtractBundle(r io.Reader, dest string) (version string, err error) {
 				return "", err
 			}
 			_, err = io.Copy(f, io.LimitReader(tr, maxBundleFile))
+			if err == nil {
+				err = f.Chmod(0o755)
+			}
 			if cerr := f.Close(); err == nil {
 				err = cerr
 			}

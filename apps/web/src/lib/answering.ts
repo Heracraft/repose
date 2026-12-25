@@ -30,6 +30,13 @@ export function sizedDownText(p: Pick<Project, 'state' | 'vm'>): string {
 	return `Runs with ${cpus} and ${bytes(v.mem_bytes)} of its ${v.full_vcpus} and ${bytes(v.full_mem_bytes)}: the machines running beside it held the rest when it started. A start after one of them stops gives it all.`;
 }
 
+/** The line for a running machine that can look up no name (I-2680): its
+ * host's own resolver gives it no answer. */
+export function namesFailedText(p: Pick<Project, 'state' | 'names_failed' | 'host_name'>): string {
+	if (p.state !== 'running' || !p.names_failed) return '';
+	return `Can't open websites, so agents, git and npm fail. Check that ${p.host_name || 'its host'} can open a website.`;
+}
+
 /** A short form of the sized-down fact for a row or a header (I-1680,
  * review-dash P3 #8): "2 of 5 vCPUs · 3.9 of 8 GB". */
 export function sizedDownShort(p: Pick<Project, 'state' | 'vm'>): string {

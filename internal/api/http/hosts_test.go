@@ -1,7 +1,10 @@
 package httpapi_test
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -637,6 +640,214 @@ func TestPlacementField(t *testing.T) {
 	r = e.do(t, tok, "POST", "/projects", map[string]any{"name": "three", "class": "small", "placement": "somewhere"})
 	if r.status != 400 || detailOf(t, r)["reason"] != "placement" {
 		t.Fatalf("a bad placement: %d %s, want invalid placement", r.status, r.raw)
+	}
+}
+
+// TestEdgeAskForItsPeersIsHeldUntilTheyChange: an ask that names the
+// version the edge has is answered when a host is added or removed, and
+// at the end of its wait when nothing happened (DECISIONS I-2734).
+func TestEdgeAskForItsPeersIsHeldUntilTheyChange(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-held", "held")
+	e.exempt(t, "sub-held")
+	for k, v := range map[string]string{
+		hostmgr.SettingEdgeWGPubkey:   "dyP2l2byrPpr9ehOwYga0Ya9/qkUChpSCR0vJVRa0f8=",
+		hostmgr.SettingEdgeWGEndpoint: "edge.example:51820",
+	} {
+		if err := store.SetSetting(e.h.Ctx, e.h.Pool, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(since, wait string) (version string, names string) {
+		r := e.internalDo(t, "GET", "/internal/hosts?since="+since+"&wait="+wait, nil)
+		if r.status != 200 {
+			t.Errorf("ask: %d %s", r.status, r.raw)
+		}
+		version, _ = r.body["version"].(string)
+		rows, _ := r.body["hosts"].([]any)
+		for _, row := range rows {
+			if m, _ := row.(map[string]any); m["state"] != "retired" {
+				names += m["name"].(string) + " "
+			}
+		}
+		return version, names
+	}
+	version, _ := ask("", "20s")
+	start := time.Now()
+	if v, _ := ask(version, "300ms"); v != version || time.Since(start) < 300*time.Millisecond {
+		t.Fatalf("nothing changed: version %s after %s, want %s after 300 ms", v, time.Since(start), version)
+	}
+	var id string
+	for _, step := range []struct {
+		do   func()
+		here bool
+	}{
+		{func() {
+			r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-held"})
+			if r.status != 201 {
+				t.Fatalf("add: %d %s", r.status, r.raw)
+			}
+			id = r.body["id"].(string)
+		}, true},
+		{func() {
+			if r := e.do(t, tok, "DELETE", "/hosts/"+id, nil); r.status/100 != 2 {
+				t.Fatalf("remove: %d %s", r.status, r.raw)
+			}
+		}, false},
+	} {
+		type answer struct {
+			version, names string
+			at             time.Time
+		}
+		got := make(chan answer, 1)
+		go func() {
+			v, n := ask(version, "20s")
+			got <- answer{v, n, time.Now()}
+		}()
+		time.Sleep(200 * time.Millisecond) // the ask is held
+		done := time.Now()
+		step.do()
+		a := <-got
+		if a.version == version || strings.Contains(a.names, "mac-held") != step.here {
+			t.Fatalf("answer %+v, want the host there: %v", a, step.here)
+		}
+		if d := a.at.Sub(done); d > 5*time.Second {
+			t.Fatalf("answered %s after the change", d)
+		}
+		version = a.version
+	}
+	// Bad wait is refused with 400 invalid.
+	if bad := e.internalDo(t, "GET", "/internal/hosts?wait=nope", nil); bad.status != 400 {
+		t.Fatalf("bad wait: %d %s, want 400", bad.status, bad.raw)
+	}
+	// Without wait, an older edge still gets the bare JSON array.
+	if bare := e.internalDo(t, "GET", "/internal/hosts", nil); bare.status != 200 || bare.list == nil {
+		t.Fatalf("bare /internal/hosts: status %d list=%v raw=%s", bare.status, bare.list != nil, bare.raw)
+	}
+	// Two accounts with the same host name keep a stable version across
+	// row updates (ListHosts orders by name, id).
+	tok2 := e.signIn(t, "sub-held-2", "held2")
+	e.exempt(t, "sub-held-2")
+	r1 := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"})
+	r2 := e.do(t, tok2, "POST", "/hosts", map[string]any{"name": "mac-mini"})
+	if r1.status != 201 || r2.status != 201 {
+		t.Fatalf("same-name hosts: %d, %d", r1.status, r2.status)
+	}
+	vBefore, _ := ask("", "5s")
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set last_heartbeat_at = now() where id = $1", r1.body["id"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set last_heartbeat_at = now() where id = $1", r2.body["id"]); err != nil {
+		t.Fatal(err)
+	}
+	vAfter, _ := ask("", "5s")
+	if vAfter != vBefore {
+		t.Fatalf("version moved across heartbeats of two same-named hosts: %s -> %s", vBefore, vAfter)
+	}
+	// Draining (SetReady(false)) wakes a held ask at once with 200 so
+	// shutdown does not wait 25 s.
+	e.srv.SetReady(true)
+	drainDone := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		v, _ := ask(vAfter, "20s")
+		if v != vAfter {
+			t.Errorf("drain answer version %s, want %s", v, vAfter)
+		}
+		drainDone <- time.Since(t0)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	drainStart := time.Now()
+	e.srv.SetReady(false)
+	select {
+	case <-drainDone:
+		if d := time.Since(drainStart); d > 2*time.Second {
+			t.Fatalf("drain took %s to release held peer wait", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("held peer wait did not wake on SetReady(false)")
+	}
+	// Waiter cap: with 4 asks held, a 5th answers at once without blocking
+	// or exhausting the pool.
+	e.srv.SetReady(true)
+	var wgWaiters [4]chan struct{}
+	for i := range wgWaiters {
+		ch := make(chan struct{})
+		wgWaiters[i] = ch
+		go func() {
+			defer close(ch)
+			_, _ = ask(vAfter, "20s")
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	tCap := time.Now()
+	vCap, _ := ask(vAfter, "20s")
+	if vCap != vAfter || time.Since(tCap) > 2*time.Second {
+		t.Fatalf("5th concurrent waiter: version=%s after %s, want fast %s", vCap, time.Since(tCap), vAfter)
+	}
+	e.srv.SetReady(false)
+	for _, ch := range wgWaiters {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal("capped peer waiters did not wake on SetReady(false)")
+		}
+	}
+}
+
+// TestEdgePeerWaitBeforeSetReadyStillWakesOnDrain: a held /internal/hosts
+// ask that connects between internalSrv bind and SetReady(true) must still
+// wake immediately when SetReady(false) drains the server (DECISIONS I-2734).
+func TestEdgePeerWaitBeforeSetReadyStillWakesOnDrain(t *testing.T) {
+	e := newEnv(t)
+	// newEnv calls SetReady(true) in its helper; build a fresh httpapi.Server
+	// (ready=false, draining=false) matching real startup before SetReady(true).
+	fresh := httpapi.New(httpapi.Deps{Pool: e.h.Pool, Log: e.h.Log, Metrics: e.h.Metrics})
+	srv := httptest.NewServer(fresh.InternalHandler())
+	defer srv.Close()
+	do := func(path string) (int, string) {
+		res, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Errorf("GET %s: %v", path, err)
+			return 0, ""
+		}
+		defer func() { _ = res.Body.Close() }()
+		var body struct {
+			Version string `json:"version"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		return res.StatusCode, body.Version
+	}
+	st, ver := do("/v1/internal/hosts?wait=5s")
+	if st != 200 || ver == "" {
+		t.Fatalf("initial ask: status=%d version=%q", st, ver)
+	}
+	type result struct {
+		status  int
+		version string
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, v := do("/v1/internal/hosts?since=" + ver + "&wait=20s")
+		done <- result{s, v}
+	}()
+	time.Sleep(150 * time.Millisecond)
+	// Startup finishes and marks the server ready; the pre-ready waiter must
+	// not be orphaned on a replaced drainCh.
+	fresh.SetReady(true)
+	time.Sleep(50 * time.Millisecond)
+	drainStart := time.Now()
+	fresh.SetReady(false)
+	select {
+	case r := <-done:
+		if r.status != 200 || r.version != ver {
+			t.Fatalf("pre-ready waiter answered %d version=%q, want 200 %q", r.status, r.version, ver)
+		}
+		if d := time.Since(drainStart); d > 2*time.Second {
+			t.Fatalf("pre-ready waiter took %s after SetReady(false)", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pre-ready waiter was orphaned across SetReady(true) -> SetReady(false)")
 	}
 }
 

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -2941,15 +2942,22 @@ func (f *Fake) internalSessions(w http.ResponseWriter, r *http.Request) *apiErro
 	return nil
 }
 
+// internalHosts answers an ask with `wait` in the versioned shape at once:
+// like the webhook table's, this fake holds none.
 func (f *Fake) internalHosts(w http.ResponseWriter, r *http.Request) *apiError {
-	if f.hosts != nil {
-		writeJSON(w, http.StatusOK, f.hosts)
+	hosts := f.hosts
+	if hosts == nil {
+		hosts = []Host{{
+			HostID: hostID, WGPubkey: "fakewgpubkey0000000000000000000000000000000=", WGIP: "10.64.0.1",
+			GuestCIDR: "10.64.4.0/22", State: "ready",
+		}}
+	}
+	if r.URL.Query().Get("wait") == "" {
+		writeJSON(w, http.StatusOK, hosts)
 		return nil
 	}
-	writeJSON(w, http.StatusOK, []Host{{
-		HostID: hostID, WGPubkey: "fakewgpubkey0000000000000000000000000000000=", WGIP: "10.64.0.1",
-		GuestCIDR: "10.64.4.0/22", State: "ready",
-	}})
+	b, _ := json.Marshal(hosts) // plain strings
+	writeJSON(w, http.StatusOK, map[string]any{"version": fmt.Sprintf("%x", sha256.Sum256(b))[:16], "hosts": hosts})
 	return nil
 }
 

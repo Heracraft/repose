@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // What a goal needs to keep going without anyone at the screen: a chain of
@@ -75,7 +76,7 @@ func (r *ThreadRunner) restartGoalChain(machine, threadID, turnID string, origin
 		own := ok && known && lead.GoalLead == threadID && from.GoalLead == threadID &&
 			act != nil && act.turnID == turnID && !r.closed
 		r.mu.Unlock()
-		if own {
+		if own && r.tellOnce(machine, threadID, "hops-"+turnID) {
 			r.notifyRelayTurn(machine, threadID, "prompt", "working", "")
 		}
 	})
@@ -191,7 +192,7 @@ func (r *ThreadRunner) goalTellWordsLocked(rec *goalRecord, cmd, lead string) (t
 		if len(rec.Cut) > 0 {
 			words += " Cut in the middle: " + strings.Join(rec.Cut, ", ") + ". A question one of them had asked is gone too."
 		}
-		return words + " " + show + " Check what is committed, send each cut worker on with agent_send or start it again, and go on. Do not redo work that is done.", goalRestartedNote
+		return words + " " + show + " Check what is committed, send each cut worker on with " + relaymcp.ToolSend + " or start it again, and go on. Do not redo work that is done.", goalRestartedNote
 	case goalTellNudge:
 		return "[Repose] Nothing runs in this goal and steps are open. " + show +
 			" Go on with the next one. If you need the person, ask with your question tool. If a step cannot be done, mark it blocked and say in note what it needs.", goalNudgeNote
@@ -207,6 +208,17 @@ func (r *ThreadRunner) goalTellWordsLocked(rec *goalRecord, cmd, lead string) (t
 func (r *ThreadRunner) recapGoalLocked(machine, threadID string) {
 	if rec := r.goals[threadKey(machine, threadID)]; rec != nil && rec.Tell == "" && rec.Goal.FinishedAt == "" {
 		rec.Tell, rec.toldIn = goalTellRecap, ""
+	}
+}
+
+// saveRecap keeps an owed reminder where the next daemon finds it.
+func (r *ThreadRunner) saveRecap(machine, threadID string) {
+	r.mu.Lock()
+	rec := r.goals[threadKey(machine, threadID)]
+	owed := r.held != nil && rec != nil && rec.Tell == goalTellRecap
+	r.mu.Unlock()
+	if owed {
+		r.saveGoal(machine, threadID)
 	}
 }
 

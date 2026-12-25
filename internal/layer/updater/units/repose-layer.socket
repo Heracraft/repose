@@ -1,0 +1,11 @@
+[Unit]
+Description=repose: the host's way to the updater
+
+[Socket]
+ListenStream=vsock::5010
+Accept=yes
+MaxConnections=16
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target

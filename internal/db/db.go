@@ -24,13 +24,20 @@ type Tx = pgx.Tx
 // ErrNotFound is returned by lookups that found no row.
 var ErrNotFound = errors.New("not found")
 
+// DefaultMaxConns is the minimum shared pool size for Connect, leaving
+// headroom above permanent leader advisory locks and LISTEN connections in
+// API_MODE=grpc and API_MODE=all.
+const DefaultMaxConns = 32
+
 // Connect opens a pool and pings it.
 func Connect(ctx context.Context, url string) (*Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("database url: %w", err)
 	}
-	cfg.MaxConns = 16
+	if cfg.MaxConns < DefaultMaxConns {
+		cfg.MaxConns = DefaultMaxConns
+	}
 	cfg.MaxConnLifetime = time.Hour
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -43,6 +50,12 @@ func Connect(ctx context.Context, url string) (*Pool, error) {
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 	return pool, nil
+}
+
+// ConnectDedicated opens one standalone connection outside the shared pool,
+// for long-lived LISTEN loops that must never pin a pool slot.
+func ConnectDedicated(ctx context.Context, pool *Pool) (*pgx.Conn, error) {
+	return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
 }
 
 // InTx runs fn inside a transaction, committing when it returns nil.

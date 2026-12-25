@@ -69,6 +69,9 @@ type Config struct {
 	// shape before I-1668's amendment: for the tests and the lab's
 	// before-and-after, never a host.
 	PlainFIFO bool
+	// DNS answers the guests' name lookups on the gateway's port 53; nil
+	// leaves the port closed.
+	DNS DNS
 	// CounterFile keeps the counters across a hostd restart; empty keeps
 	// them in memory only.
 	CounterFile string
@@ -78,6 +81,13 @@ type Config struct {
 	OnWake   func(tap string)
 	WakeWait time.Duration
 	Log      *slog.Logger
+}
+
+// DNS serves one guest's connection or datagram socket to the gateway's
+// port 53 and closes it (hostdns.Proxy).
+type DNS interface {
+	ServeStream(ctx context.Context, guest netip.Addr, c net.Conn)
+	ServePackets(ctx context.Context, guest netip.Addr, c net.Conn)
 }
 
 // Pinger sends one ICMP echo request to dst and returns the reply's
@@ -145,6 +155,10 @@ func (c *ifaceAddrs) get() []netip.Addr {
 // edgeNIC is the tunnel's NIC; guests' NICs start after it.
 const edgeNIC tcpip.NICID = 1
 
+// keptRTO is the longest the stack waits before it sends again what a
+// guest has not acknowledged (DECISIONS I-2681).
+const keptRTO = 3 * time.Second
+
 // New builds the stack and starts the attach loop.
 func New(cfg Config) (*Net, error) {
 	if cfg.Gateway.IsValid() && !cfg.Gateway.Is4() {
@@ -178,6 +192,21 @@ func New(cfg Config) (*Net, error) {
 	// connection's first leg.
 	sack := tcpip.TCPSACKEnabled(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack) // a supported option; the default is the fallback
+	// A guest saved with data on its way to it gets that data again when
+	// the stack next tries, and TCP waits twice as long after each try, up
+	// to two minutes: after two minutes in a save a stream was still silent
+	// 50 s after the wake (the owner's Mac mini, 2026-12-25). So the stack tries
+	// every keptRTO at the latest, as often as gives a guest that does not
+	// come back the 13 minutes the defaults do.
+	rto, tries := tcpip.TCPMaxRTOOption(keptRTO), tcpip.TCPMaxRetriesOption(13*time.Minute/keptRTO)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rto)   // same
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &tries) // same
+	// Without RACK's tail loss probe: the probe takes the place of the
+	// resend timer, and a stream of small writes put it off for as long as
+	// it wrote, so nothing was ever sent again (0 timeouts in 60 s). Three
+	// duplicate acknowledgements and SACK still find a lost segment.
+	rack := tcpip.TCPRecovery(0)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rack) // same
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Net{cfg: cfg, rules: r, mtu: cfg.MTU, s: s, log: lg, dial: dial,
 		ports: map[string]*port{}, byIP: map[netip.Addr]*port{}, nextNIC: edgeNIC + 1,
@@ -437,6 +466,7 @@ func (n *Net) DelTap(_ context.Context, tap string) error {
 		return nil
 	}
 	p.close()
+	p.endConns()
 	_ = n.s.RemoveNIC(p.nic) // the NIC exists; nothing else holds it
 	return nil
 }

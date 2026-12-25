@@ -843,7 +843,7 @@
 		max-height: 68vh;
 		border-radius: var(--ws-radius-md);
 		border: 1px solid var(--ws-border-soft);
-		background: #09090b;
+		background: var(--ws-canvas-bg);
 	}
 
 	.fm-audio {
@@ -866,7 +866,7 @@
 		gap: 6px;
 		padding: 8px 10px;
 		border-top: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
+		background: var(--ws-elevated-bg);
 		flex: none;
 		min-width: 0;
 	}
@@ -1048,7 +1048,7 @@
 			justify-content: center;
 			padding: 4px 12px;
 			border-top: 1px solid var(--ws-border-soft);
-			background: var(--ws-rail-bg);
+			background: var(--ws-elevated-bg);
 			font-size: var(--ws-text-xs);
 			color: var(--ws-ink-3);
 			flex: none;

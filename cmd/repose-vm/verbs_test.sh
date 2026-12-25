@@ -102,5 +102,24 @@ check "SIGTERM ends the process" yes "$ok"
 has "SIGTERM parks a running VM" "event=parked" "$(cat "$X/c.log")"
 check "the park's save" yes "$([ -s "$X/park/vz.state" ] && echo yes || echo no)"
 
+# The power button, by the verb and by SIGTERM without --park-dir: the
+# guest shuts down in order and the process ends by itself (I-2719).
+for by in verb sigterm; do
+  mkdir -p "$X/$by"
+  S=$X/$by/ch.sock
+  ( "$VM" --api-socket "$S" --restore "source_url=file://$X/s1,memory_restore_mode=copy" > "$X/$by.log" 2>&1 < /dev/null & )
+  waitsock "$S"
+  r=$(api "$S" PUT vm.power-button); check "PUT vm.power-button of a paused VM refused" 500 "$(code "$r")"
+  api "$S" PUT vm.resume > /dev/null
+  if [ "$by" = verb ]; then
+    r=$(api "$S" PUT vm.power-button); check "PUT vm.power-button" 204 "$(code "$r")"
+  else
+    pkill -TERM -f "api-socket $S"
+  fi
+  gone "$S" && ok=yes || ok=no
+  check "the button by $by ends the process" yes "$ok"
+  has "the guest shut down by itself, by $by" "event=guest_stopped" "$(cat "$X/$by.log")"
+done
+
 if [ "$fails" -gt 0 ]; then echo "$fails failed"; exit 1; fi
 echo "all passed"

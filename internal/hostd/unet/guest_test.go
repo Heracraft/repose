@@ -33,7 +33,8 @@ type testGuest struct {
 	s    *stack.Stack
 	ip   netip.Addr
 	mac  string
-	conn net.Conn // the guest's end of the pair
+	conn net.Conn // the guest's end of the pair, under mu
+	mu   sync.Mutex
 	ep   *channel.Endpoint
 	done chan struct{}
 }
@@ -104,13 +105,29 @@ func bootGuest(t *testing.T, conn net.Conn, ip, mac, gw string) *testGuest {
 				return
 			}
 			b := pkt.ToView().AsSlice()
-			_, err := conn.Write(b)
+			g.mu.Lock()
+			c := g.conn
+			g.mu.Unlock()
+			_, _ = c.Write(b) // a VM that is gone sends nothing
 			pkt.DecRef()
-			if err != nil {
-				return
-			}
 		}
 	}()
+	g.readFrom(conn)
+	t.Cleanup(func() { _ = conn.Close(); ep.Close(); s.Close() })
+	return g
+}
+
+// rewire gives the guest a new NIC socket, as a VM restored from a save
+// has; its connections are as they were.
+func (g *testGuest) rewire(c net.Conn) {
+	g.mu.Lock()
+	g.conn = c
+	g.mu.Unlock()
+	g.readFrom(c)
+}
+
+func (g *testGuest) readFrom(conn net.Conn) {
+	ep := g.ep
 	go func() { // frames into the guest
 		buf := make([]byte, 65536)
 		for {
@@ -123,8 +140,6 @@ func bootGuest(t *testing.T, conn net.Conn, ip, mac, gw string) *testGuest {
 			pkt.DecRef()
 		}
 	}()
-	t.Cleanup(func() { _ = conn.Close(); ep.Close(); s.Close() })
-	return g
 }
 
 // dial opens a TCP connection from the guest.

@@ -118,7 +118,7 @@ func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 	if s.Send == nil || s.Pool == nil {
 		return
 	}
-	rows, err := s.Pool.Query(ctx, `select id, coalesce(arch, '') from hosts
+	rows, err := s.Pool.Query(ctx, `select id, coalesce(arch, ''), owner_account_id is not null from hosts
 		where state = 'ready' and not draining and $1 = any(features)
 		and ($2::uuid is null or id = $2)`,
 		FeatureBasePrefetch, only)
@@ -127,13 +127,14 @@ func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 		return
 	}
 	type targetHost struct {
-		id   uuid.UUID
-		arch string
+		id    uuid.UUID
+		arch  string
+		owned bool
 	}
 	var targets []targetHost
 	for rows.Next() {
 		var th targetHost
-		if rows.Scan(&th.id, &th.arch) == nil {
+		if rows.Scan(&th.id, &th.arch, &th.owned) == nil {
 			if imgArch := store.ImageArch(th.arch); imgArch != "" {
 				th.arch = imgArch
 				targets = append(targets, th)
@@ -145,12 +146,24 @@ func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 		return
 	}
 
-	byArch := map[string]*archBundle{}
+	// Only a host its user owns hears of the block list, while the switch is
+	// on (I-2693).
+	parts, err := store.BaseInParts(ctx, s.Pool)
+	if err != nil {
+		s.log().Error("base prefetch setting not read", "event", "base_prefetch", "err", err.Error())
+		return
+	}
+	type want struct {
+		arch  string
+		parts bool
+	}
+	byArch := map[want]*archBundle{}
 	for _, th := range targets {
-		ab, cached := byArch[th.arch]
+		w := want{th.arch, parts && th.owned}
+		ab, cached := byArch[w]
 		if !cached {
-			ab = s.loadLatestForArch(ctx, th.arch)
-			byArch[th.arch] = ab
+			ab = s.loadLatestForArch(ctx, w.arch, w.parts)
+			byArch[w] = ab
 		}
 		if ab == nil {
 			continue
@@ -183,7 +196,7 @@ func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 	}
 }
 
-func (s *Service) loadLatestForArch(ctx context.Context, arch string) *archBundle {
+func (s *Service) loadLatestForArch(ctx context.Context, arch string, parts bool) *archBundle {
 	b, err := store.LatestErofsBase(ctx, s.Pool, arch)
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
@@ -196,9 +209,12 @@ func (s *Service) loadLatestForArch(ctx context.Context, arch string) *archBundl
 	if !ok {
 		return nil
 	}
+	if !parts {
+		img.BlocksUrl, img.BlocksSha256 = "", ""
+	}
 	return &archBundle{
 		img: img,
-		key: fmt.Sprintf("%s|%s|%s", img.GetVersion(), arch, img.GetSha256()),
+		key: fmt.Sprintf("%s|%s|%s|%s", img.GetVersion(), arch, img.GetSha256(), img.GetBlocksSha256()),
 	}
 }
 
@@ -223,6 +239,8 @@ func baseImage(b *store.BaseVersion, arch string) (*hostdv1.BaseImage, bool) {
 		InitramfsSha256: f.InitramfsSHA256,
 		KernelUrl:       f.KernelURL,
 		KernelSha256:    f.KernelSHA256,
+		BlocksUrl:       f.BlocksURL,
+		BlocksSha256:    f.BlocksSHA256,
 	}, true
 }
 

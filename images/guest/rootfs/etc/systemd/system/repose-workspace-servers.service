@@ -1,0 +1,20 @@
+# The servers that agents started stay when the Workspace daemon ends
+# (KillMode=process, DECISIONS I-2671). When the machine stops, this ends them,
+# or one that ignores SIGTERM would hold the stop for 90 s, and the host waits
+# 60. The shutdown itself starts it, after the daemon has stopped
+# (shutdown.target.d/repose-workspace-servers.conf). At any other time it is not
+# running, and the script does nothing when the machine is not stopping.
+#
+# No [Install] on purpose: something that enables units also starts them, and
+# systemd takes a start that is still under way for the one the shutdown wants.
+[Unit]
+Description=repose: end the servers of Workspace agents at shutdown
+DefaultDependencies=no
+StartLimitIntervalSec=0
+After=repose-workspace.service
+Before=shutdown.target umount.target final.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/repose/repose-workspace-servers-end
+TimeoutStartSec=20

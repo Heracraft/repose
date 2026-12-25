@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/hostd/state"
 )
 
 const (
@@ -167,5 +168,34 @@ func TestReportedFreeIsWhatTheNextMachineGets(t *testing.T) {
 	}
 	if got := h.m.Hello().GetFreeMemBytes(); got != 0 {
 		t.Fatalf("a full commit reports %d MiB free", got>>20)
+	}
+}
+
+// A paused machine is free memory only where it can be saved to make room
+// (I-2684): a locked Mac cannot, and reported room it then refused.
+func TestReportedFreeAsksWhetherAPausedGuestCanBeSaved(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.CommitMemMiB, c.PauseIdle = 12288, true })
+	h.m.d.MemInfo = func() (uint64, uint64, error) { return 64 << 30, 60 << 30, nil }
+	can := true
+	h.m.d.RestBySave = func(context.Context, string) bool { return can }
+	h.create(gid1)
+	h.setResting(t, gid1)
+	if got := h.m.ReportedFreeBytes(); got != 12288<<20 {
+		t.Fatalf("unlocked: %d MiB", got>>20)
+	}
+	can = false
+	if got := h.m.ReportedFreeBytes(); got != (12288-8192)<<20 {
+		t.Fatalf("locked: %d MiB", got>>20)
+	}
+}
+
+func (h *harness) setResting(t *testing.T, id string) {
+	t.Helper()
+	g, err := h.m.d.State.GetGuest(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.setResting(g, &state.Resting{Since: h.m.d.Now(), Reason: "idle"}, "test"); err != nil {
+		t.Fatal(err)
 	}
 }

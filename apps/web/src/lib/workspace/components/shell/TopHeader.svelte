@@ -3,7 +3,6 @@
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
 	import { preloadNoVNC } from '$lib/workspace/api';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
@@ -16,13 +15,13 @@
 	} from '$lib/workspace/inboxScope.svelte';
 	import { inboxBulkSelect } from '$lib/workspace/bulkSelect.svelte';
 	import { wakeWords } from '$lib/frozen';
-	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
+	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import SegmentedControl from './SegmentedControl.svelte';
 
@@ -712,17 +711,7 @@
 								workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
 							}}
 						>
-							{#if isFrozen}
-								<span class="pill-ice"><Snowflake size={10} /></span>
-							{:else if isPaused}
-								<span class="ws-dot-paused"></span>
-							{:else if isStopped}
-								<span class="ws-dot-stopped"></span>
-							{:else if isError}
-								<span class="ws-dot-err"></span>
-							{:else if isMachineTransitional(machine)}
-								<span class="ws-arc-spinner"></span>
-							{/if}
+							<MachineStatusGlyph {machine} snowflakeSize={10} />
 							<span class="mob-machine-slug ws-mono">{machine.slug}</span>
 							<span class="mob-machine-chev" aria-hidden="true">
 								<Icons name="chevron-down" size={10} />
@@ -1031,17 +1020,7 @@
 							switcherOpen = !switcherOpen;
 						}}
 					>
-						{#if isFrozen}
-							<span class="pill-ice"><Snowflake size={12} /></span>
-						{:else if isPaused}
-							<span class="ws-dot-paused"></span>
-						{:else if isStopped}
-							<span class="ws-dot-stopped"></span>
-						{:else if isError}
-							<span class="ws-dot-err"></span>
-						{:else if isMachineTransitional(machine)}
-							<span class="ws-arc-spinner"></span>
-						{/if}
+						<MachineStatusGlyph {machine} snowflakeSize={12} />
 						<span class="machine-slug ws-mono">{machine.slug}</span>
 						<span class="pill-chev"><Icons name="chevron-down" size={12} /></span>
 					</button>
@@ -1428,12 +1407,6 @@
 		color: var(--ws-ink-2);
 	}
 
-	.pill-ice {
-		display: inline-flex;
-		flex: none;
-		color: var(--hk-ice-ink);
-	}
-
 	.pill-chev {
 		display: inline-flex;
 		color: var(--hk-text-3);
@@ -1512,7 +1485,7 @@
 		padding: 0 8px;
 		border: 1px solid var(--ws-accent);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-base);
@@ -1652,7 +1625,7 @@
 		padding: 0 10px;
 		border: 1px solid var(--ws-accent);
 		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: 16px;

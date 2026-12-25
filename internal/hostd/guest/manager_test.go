@@ -57,9 +57,10 @@ func TestEveryCommandKindIsHandled(t *testing.T) {
 	// (I-1636), 22 before RestartHost (I-1690), 23 before StartAgent
 	// (I-1702), 24 before UpdateConnectors (I-1860), 25 before
 	// SetUpdateHold (I-2066), 26 before SetWorkspaceBinary (I-2096),
-	// 27 before PrefetchBase (I-2108), 28 before FreezeGuest (I-2581).
-	if seen != 29 {
-		t.Fatalf("expected 29 commands in the contract, saw %d", seen)
+	// 27 before PrefetchBase (I-2108), 28 before FreezeGuest (I-2581),
+	// 29 before SetLayer (I-2688).
+	if seen != 30 {
+		t.Fatalf("expected 30 commands in the contract, saw %d", seen)
 	}
 }
 
@@ -1068,4 +1069,18 @@ func TestTapCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.mustFail(cmd(&hostdv1.CreateGuest{ProjectId: "proj-b", GuestId: b, Class: "small", VolumeBytes: 20 << 30, SystemClosure: h.closure}), CodeAlreadyExists)
+}
+
+// TestEveryEventKindIsForwarded: newEvent drops a kind it has no case for, and
+// both ends' tests pass all the while. It has happened twice.
+func TestEveryEventKindIsForwarded(t *testing.T) {
+	h := newHarness(t, nil)
+	kinds := (&hostdv1.Event{}).ProtoReflect().Descriptor().Oneofs().ByName("ev").Fields()
+	for i := range kinds.Len() {
+		e := &hostdv1.Event{}
+		e.ProtoReflect().Set(kinds.Get(i), e.ProtoReflect().NewField(kinds.Get(i)))
+		if h.m.newEvent(e.Ev).Ev == nil && kinds.Get(i).Name() != "operator_login" { // app.go sends that one itself
+			t.Errorf("newEvent has no case for %s", kinds.Get(i).Name())
+		}
+	}
 }

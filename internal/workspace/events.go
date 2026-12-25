@@ -25,7 +25,23 @@ type sseClient struct {
 type EventBroker struct {
 	mu      sync.RWMutex
 	clients map[*sseClient]struct{}
+	muted   map[string]bool // threads whose events nobody gets now
 	closed  bool
+}
+
+// mute holds back the events of a thread while its turn is read again. What a
+// client missed comes as the whole turn afterwards.
+func (b *EventBroker) mute(threadID string, on bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !on {
+		delete(b.muted, threadID)
+		return
+	}
+	if b.muted == nil {
+		b.muted = make(map[string]bool)
+	}
+	b.muted[threadID] = true
 }
 
 func NewEventBroker() *EventBroker {
@@ -74,7 +90,7 @@ func (b *EventBroker) Publish(ev WorkspaceEvent) {
 	ev = normalizeWorkspaceEvent(ev)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	if b.closed {
+	if b.closed || b.muted[ev.ThreadID] {
 		return
 	}
 	for c := range b.clients {

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/heracraft/repose/internal/guestd/sample"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // SpawnRequest is the JSON input for POST /relay/delegate (delegate_task, I-2604, I-2645).
@@ -262,7 +263,7 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		}
 		if r.spawnInFlight[idKey] {
 			r.mu.Unlock()
-			return SpawnResult{}, refuseHint(CodeBusy, "wait for the first delegate_task call to finish before retrying",
+			return SpawnResult{}, refuseHint(CodeBusy, "wait for the first "+relaymcp.ToolDelegate+" call to finish before retrying",
 				"a delegation with request_id %s is already in flight", req.RequestID)
 		}
 	}
@@ -674,8 +675,8 @@ func (r *Relay) spawnWorkspace(ctx context.Context, req WorkspaceSpawnRequest) (
 		var out WorkspaceSpawnResponse
 		_ = json.Unmarshal(body, &out)
 		if resp.StatusCode == http.StatusNotFound {
-			return out, refuseHint(CodeNoReach, "update repose-workspace on this machine to support delegate_task",
-				"workspace bridge on this machine does not support delegate_task yet")
+			return out, refuseHint(CodeNoReach, "update repose-workspace on this machine to support "+relaymcp.ToolDelegate,
+				"workspace bridge on this machine does not support "+relaymcp.ToolDelegate+" yet")
 		}
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusForbidden {
 			code := out.Code

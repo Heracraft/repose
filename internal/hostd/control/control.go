@@ -200,12 +200,25 @@ func (c *Client) doBody(ctx context.Context, method, path string, in io.Reader, 
 	return json.Unmarshal(body, out)
 }
 
+// StatusLimit and GuestsLimit end the two questions a watcher asks. A
+// hostd that hangs accepts the connection and never answers; hostd's
+// updater then waited on `status` for ever, and the release that hung was
+// never taken back (DECISIONS I-2684).
+var (
+	StatusLimit = 10 * time.Second
+	GuestsLimit = 30 * time.Second
+)
+
 func (c *Client) Status(ctx context.Context) (*StatusReply, error) {
+	ctx, cancel := context.WithTimeout(ctx, StatusLimit)
+	defer cancel()
 	var s StatusReply
 	return &s, c.do(ctx, http.MethodGet, "/status", &s)
 }
 
 func (c *Client) Guests(ctx context.Context) ([]guest.Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, GuestsLimit)
+	defer cancel()
 	var g []guest.Status
 	return g, c.do(ctx, http.MethodGet, "/guests", &g)
 }

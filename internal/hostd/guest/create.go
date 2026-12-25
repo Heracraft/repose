@@ -14,6 +14,7 @@ import (
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 	"github.com/heracraft/repose/internal/hostd/baseimg"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/lvm"
@@ -186,7 +187,7 @@ func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.Creat
 	var baseFetch time.Duration
 	if erofs {
 		fetchStart := m.d.Now()
-		if err := m.ensureBase(ctx, base); err != nil {
+		if err := m.ensureBase(ctx, commandID, base); err != nil {
 			return nil, err
 		}
 		baseFetch = m.d.Now().Sub(fetchStart)
@@ -269,10 +270,10 @@ func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.Creat
 		return nil, m.fail(g, stepSecrets, err)
 	}
 
-	if err := m.boot(ctx, g, stepRunner, "create", bootOpts{volume: volume, baseFetch: baseFetch, commandID: commandID}); err != nil {
+	if err := m.bootPart(ctx, g, "create", bootOpts{volume: volume, baseFetch: baseFetch, commandID: commandID}); err != nil {
 		return nil, err
 	}
-	return &hostdv1.CreateResult{GuestIp: g.IP, VsockCid: g.CID, Boot: m.lastBoot(g.GuestID), MenuError: m.lastMenuErr(g.GuestID), Vm: m.vmSize(g)}, nil
+	return &hostdv1.CreateResult{GuestIp: g.IP, VsockCid: g.CID, Boot: m.lastBoot(g.GuestID), MenuError: m.lastMenuErr(g.GuestID), Vm: m.vmSize(g), NamesFailed: m.namesFailed(g.GuestID)}, nil
 }
 
 // bootOpts carries per-command context into boot for timings and create
@@ -360,12 +361,22 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 		FreePageReporting: m.cfg.FreePageReporting,
 		NoTHP:             m.cfg.Owned && m.cfg.OwnedGuestNoTHP,
 	}
+	bundle := m.unitBundle(g)
 	if erofs {
 		// The bundle from the image cache: vda the rootfs.erofs, the
 		// kernel and initramfs beside it (I-1480).
 		b, err := m.bundleFor(g)
 		if err != nil {
 			return m.fail(g, stepRunner, err)
+		}
+		// What an earlier start on part of an image left says nothing about
+		// this one (onArriving).
+		_ = os.Remove(filepath.Join(dir, basedisk.RootNode))
+		if b.Arriving {
+			if b, bundle.RootDev, err = m.arrivingRoot(ctx, g, dir, b); err != nil {
+				return m.fail(g, stepRunner, err)
+			}
+			spec.Arriving = b.Arriving
 		}
 		spec.Kernel, spec.Initrd, spec.RootImage = b.Kernel, b.Initrd, b.Rootfs
 	} else {
@@ -438,7 +449,7 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	if err := m.setState(g, StateStarting, ""); err != nil {
 		return m.fail(g, stepHypervisr, err)
 	}
-	props := GuestUnitProps(class, m.cfg.GuestUser, m.cfg.GuestsDir, dir, spec.VolumeDev, m.unitBundle(g))
+	props := GuestUnitProps(class, m.cfg.GuestUser, m.cfg.GuestsDir, dir, spec.VolumeDev, bundle)
 	// This boot's console starts here in the log, which earlier boots
 	// wrote too (I-592).
 	consoleFrom := m.consoleSize(g.GuestID)
@@ -466,16 +477,22 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	}
 	mon := m.startMonitor(g)
 	wctx, ended := m.watchBootExit(ctx, g)
-	sess, err := mon.waitReady(wctx, m.cfg.ReadyTimeout)
+	sess, err := m.waitBoot(wctx, mon, g, bo.commandID)
+	exited := false
 	if why := ended(); err != nil && why != "" {
 		err = errors.New(why)
+		exited = true
 	}
 	if err != nil {
 		// The console is read before capture ends; what a boot that
 		// failed early printed is in the log long before the wait ends.
 		rf := m.readyFailure(g, consoleFrom, err)
+		rf.exited = exited
 		mon.stop()
 		m.removeMonitor(g.GuestID)
+		if op == opCrashBoot && m.ctx.Err() != nil {
+			return m.crashBootCut(g, false)
+		}
 		return m.fail(g, stepReady, rf)
 	}
 	readyAt := m.d.Now()
@@ -483,6 +500,9 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	if err != nil {
 		mon.stop()
 		m.removeMonitor(g.GuestID)
+		if op == opCrashBoot && m.ctx.Err() != nil {
+			return m.crashBootCut(g, dt.phase != phaseIdentity)
+		}
 		// Where the time went, on a boot that failed as much as on one
 		// that reached running. Without this line nobody could say which
 		// phase a failed start had run out of, which is how nine starts
@@ -515,9 +535,6 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	if err := m.setState(g, StateRunning, ""); err != nil {
 		return m.fail(g, stepReady, err)
 	}
-	// The newest guest is the OOM killer's first choice on an owned host;
-	// the older ones move down (I-1626).
-	m.rankOOM(ctx)
 	// A volume grown while the guest was stopped is filled out now.
 	m.wg.Add(1)
 	go m.growFsAfterBoot(g.GuestID)
@@ -538,6 +555,7 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	bt := &hostdv1.BootTimings{
 		VolumeMs: ms(volume), PrepareMs: ms(chStart.Sub(bootStart)), ReadyMs: ms(readyAt.Sub(chStart)),
 		PathsMs: ms(dt.paths), SetupMs: ms(dt.setup), TotalMs: ms(volume + done.Sub(bootStart)),
+		BaseFetchMs: ms(bo.baseFetch),
 	}
 	m.mu.Lock()
 	m.boots[g.GuestID] = bt
@@ -546,8 +564,8 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	// Where the boot's time went, as "stop timings" says for a stop
 	// (DECISIONS I-707); the same numbers go back in the result.
 	m.log(g).Info("boot timings", "event", "guest_start", "op", op, "result", "running", "identity_ms", ms(dt.identity),
-		"base_fetch_ms", ms(bo.baseFetch), "volume_ms", bt.VolumeMs, "prepare_ms", bt.PrepareMs,
-		"ready_ms", bt.ReadyMs, "paths_ms", bt.PathsMs, "setup_ms", bt.SetupMs, "menu_ms", ms(menuDur), "total_ms", bt.TotalMs)
+		"base_fetch_ms", bt.BaseFetchMs, "volume_ms", bt.VolumeMs, "prepare_ms", bt.PrepareMs,
+		"ready_ms", bt.ReadyMs, "paths_ms", bt.PathsMs, "setup_ms", bt.SetupMs, "names_wait_ms", ms(dt.names), "menu_ms", ms(menuDur), "total_ms", bt.TotalMs)
 	return nil
 }
 
@@ -588,8 +606,11 @@ const (
 // which phase failed and what deadline that phase had.
 type deliverTimings struct {
 	identity, paths, setup time.Duration
-	phase                  string
-	limit                  time.Duration
+	// names is what the boot waited for the name lookup beyond the
+	// project's setup, a part of setup.
+	names time.Duration
+	phase string
+	limit time.Duration
 }
 
 // deliver sends the machine's ssh identity, the closure's registration,
@@ -624,6 +645,7 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 		}
 	}
 	t.identity = m.d.Now().Sub(start)
+	namesDone := m.bootNames(ctx, g, sess)
 
 	// The booted closure is on disk in the guest but unknown to its nix
 	// database until registered (DECISIONS I-67).
@@ -675,6 +697,9 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 		t.phase, t.limit = phaseSetup, m.cfg.SetupTimeout
 		return t, fmt.Errorf("SetupProject: %w", err)
 	}
+	namesStart := m.d.Now()
+	namesDone()
+	t.names = m.d.Now().Sub(namesStart)
 	t.setup = m.d.Now().Sub(setupStart)
 	return t, nil
 }
@@ -684,13 +709,17 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 // The tap's counters are read once more after the hypervisor is gone and
 // before the tap is (finalSample).
 func (m *Manager) teardown(ctx context.Context, g *state.Guest) {
+	// The machine goes down: a save it was read from is worth nothing.
+	m.dropWokenSave(g.GuestID)
 	if mon := m.removeMonitor(g.GuestID); mon != nil {
 		mon.stop()
 	}
 	// The next boot writes the connector set it starts with; a retry of
 	// this boot's ends here (DECISIONS I-1950).
 	m.connWritten(g.GuestID)
+	m.forgetNames(g.GuestID)
 	m.teardownHypervisor(ctx, g, true)
+	m.forgetWipes(g.GuestID)
 }
 
 // teardownHypervisor is teardown without the monitor: what a frozen
@@ -700,15 +729,31 @@ func (m *Manager) teardown(ctx context.Context, g *state.Guest) {
 // machine stays running and a `stopping` row would read as one that
 // went down.
 func (m *Manager) teardownHypervisor(ctx context.Context, g *state.Guest, final bool) {
+	m.teardownHypervisorKeep(ctx, g, final, false)
+}
+
+// teardownHypervisorKeep is teardownHypervisor; keepNet leaves the guest's
+// port, its rules and its open connections for the restore that follows a
+// park, on a host whose network holds one end of each connection (a Mac's
+// unet, DECISIONS I-2681). On Linux nothing is held, and the tap goes and
+// is made again as always.
+func (m *Manager) teardownHypervisorKeep(ctx context.Context, g *state.Guest, final, keepNet bool) {
+	if final {
+		m.dropArriving(ctx, g)
+	}
 	_ = m.d.Systemd.Stop(ctx, GuestUnit(g.GuestID)) // best effort in reverse order; each step's absence is fine
 	if final {
 		m.finalSample(g)
 	}
-	_ = virtiofs.Stop(ctx, m.d.Systemd, g.GuestID)                // same
-	_ = virtiofs.StopAuth(ctx, m.d.Systemd, g.GuestID)            // same
-	_ = m.d.Net.Unshape(ctx, g.Tap)                               // same
-	_ = m.d.Net.DelGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap) // same
-	_ = m.d.Net.DelTap(ctx, g.Tap)                                // same
+	_ = virtiofs.Stop(ctx, m.d.Systemd, g.GuestID)     // same
+	_ = virtiofs.StopAuth(ctx, m.d.Systemd, g.GuestID) // same
+	if d, ok := m.d.Net.(interface{ Detach(tap string) }); ok && keepNet {
+		d.Detach(g.Tap)
+	} else {
+		_ = m.d.Net.Unshape(ctx, g.Tap)                               // same
+		_ = m.d.Net.DelGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap) // same
+		_ = m.d.Net.DelTap(ctx, g.Tap)                                // same
+	}
 	for _, s := range []string{"ch.sock", "vsock.sock", "console.sock", filepath.Join("virtiofsd", "virtiofsd.sock"), filepath.Join("virtiofsd-auth", "virtiofsd.sock")} {
 		_ = os.Remove(filepath.Join(m.guestDir(g.GuestID), s)) // stale sockets confuse the next boot only if left behind
 	}
@@ -860,14 +905,14 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 				return nil, perr
 			}
 			fetchStart := m.d.Now()
-			if err := m.ensureBase(ctx, base); err != nil {
+			if err := m.ensureBase(ctx, commandID, base); err != nil {
 				return nil, err
 			}
 			baseFetch = m.d.Now().Sub(fetchStart)
 			if base.Version != g.BaseVersion {
 				newBase = base.Version
 			}
-		case m.d.Images == nil || !m.d.Images.Has(g.BaseVersion):
+		case m.d.Images == nil || !m.d.Images.Has(g.BaseVersion) && !m.d.Images.Arriving(g.BaseVersion):
 			return nil, errf(CodeNotFound, "base image %s missing from the host; api must resend base_image", g.BaseVersion)
 		}
 	} else {
@@ -970,6 +1015,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 			g.BaseVersion = newBase
 		}
 	}
+	m.forgetCrashes(g)
 	// An UpdateSecrets since hostd restarted brings the named set but no
 	// sshd material, so the host key is what says the api sent a delivery.
 	if !m.cachedHostKey(g.GuestID) {
@@ -978,7 +1024,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	if resent != nil {
 		// The record already names the closure the fallback chose; boot
 		// it, and answer with the fallback this command made.
-		if err := m.boot(ctx, g, stepRunner, "start", bootOpts{baseFetch: baseFetch}); err != nil {
+		if err := m.bootPart(ctx, g, "start", bootOpts{baseFetch: baseFetch, commandID: commandID}); err != nil {
 			return nil, err
 		}
 		r := startResult(g, resent, "", m.lastBoot(g.GuestID))
@@ -995,6 +1041,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	r := startResult(g, fb, tail, m.lastBoot(g.GuestID))
 	r.MenuError = m.lastMenuErr(g.GuestID)
 	r.Vm = m.vmSize(g)
+	r.NamesFailed = m.namesFailed(g.GuestID)
 	return r, nil
 }
 
@@ -1246,6 +1293,11 @@ func (m *Manager) watchBootExit(ctx context.Context, g *state.Guest) (context.Co
 	}
 }
 
+// noReadyError is a guest that was silent for as long as it had.
+type noReadyError struct{ after time.Duration }
+
+func (e noReadyError) Error() string { return fmt.Sprintf("no Ready from guestd within %s", e.after) }
+
 func (mon *monitor) waitReady(ctx context.Context, timeout time.Duration) (vsockclient.Session, error) {
 	t := time.NewTimer(timeout)
 	defer t.Stop()
@@ -1256,7 +1308,7 @@ func (mon *monitor) waitReady(ctx context.Context, timeout time.Duration) (vsock
 		}
 		return nil, fmt.Errorf("guestd connection dropped after ready")
 	case <-t.C:
-		return nil, fmt.Errorf("no Ready from guestd within %s", timeout)
+		return nil, noReadyError{timeout}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -1329,6 +1381,10 @@ func (mon *monitor) run() {
 				if p, err := s.Ping(pctx); err == nil {
 					mon.setPing(p)
 					mon.markReady()
+					if _, due := m.nudgeDue.LoadAndDelete(mon.g.GuestID); due {
+						m.nudge(mon.g, s, nudgeNetGone)
+					}
+					m.readBackDue(mon.g, s)
 					m.enqueueWorkspaceReconcile(mon.g.GuestID)
 				}
 			}()
@@ -1448,7 +1504,7 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 		}
 		ev.LinkUrl, ev.LinkLabel = cleanLink(ae.LinkUrl, ae.LinkLabel)
 		ev.AgentId = cleanAgentID(ae.AgentId)
-		m.log(mon.g).Info("agent event", "event", "agent_event", "agent", ev.Agent, "kind", ev.Kind)
+		m.log(mon.g).Info("agent event", "event", "agent_event", "agent", logWord(guestAgents, ev.Agent), "kind", ev.Kind)
 		m.emitGuestEvent(&hostdv1.Event_AgentEvent{AgentEvent: ev})
 		if ev.Kind == "completed" {
 			m.pokeWorkspaceRetry(mon.g.GuestID)
@@ -1467,11 +1523,11 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 			mon.opened.open(aq.QuestionId, m.d.Now())
 		}
 		// The text is tenant content: counted, never logged.
-		m.log(mon.g).Info("agent question", "event", "agent_question", "agent", aq.Agent, "question_id", aq.QuestionId, "state", aq.State, "reason", aq.Reason, "text_bytes", len(q.Text))
+		m.log(mon.g).Info("agent question", "event", "agent_question", "agent", logWord(guestAgents, aq.Agent), "question_id", aq.QuestionId, "state", aq.State, "reason", aq.Reason, "text_bytes", len(q.Text))
 		m.emitGuestEvent(&hostdv1.Event_AgentQuestion{AgentQuestion: aq})
 	case *guestdv1.Notify_AgentState:
 		st := cleanToken(v.AgentState.State, capAgent)
-		m.log(mon.g).Debug("agent state", "event", "agent_state", "agent", cleanToken(v.AgentState.Agent, capAgent), "state", st)
+		m.log(mon.g).Debug("agent state", "event", "agent_state", "agent", logWord(guestAgents, v.AgentState.Agent), "state", logWord(agentStates, st))
 		if st == "idle" {
 			m.pokeWorkspaceRetry(mon.g.GuestID)
 		}
@@ -1508,15 +1564,22 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 // command.
 func (mon *monitor) checkUnits() {
 	m := mon.m
+	l := m.wakeLock(mon.g.GuestID)
+	if !l.TryLock() {
+		return // a wake, freeze or settle owns this guest's hypervisor right now
+	}
 	g, err := m.d.State.GetGuest(mon.g.GuestID)
 	if err != nil || g.State != StateRunning {
+		l.Unlock()
 		return
 	}
 	active, err := m.d.Systemd.IsActive(mon.ctx, GuestUnit(g.GuestID))
 	if err != nil {
+		l.Unlock()
 		return
 	}
 	if !active && m.restSaved(g) {
+		l.Unlock()
 		return // resting as a save file (restsave.go): no hypervisor is expected
 	}
 	if !active {
@@ -1525,6 +1588,7 @@ func (mon *monitor) checkUnits() {
 			// when memory truly runs out; it is stopped, not broken
 			// (DECISIONS I-1626).
 			mon.cancel()
+			l.Unlock()
 			m.enqueue(g.GuestID, job{internal: func(ctx context.Context) { m.oomStopped(ctx, g.GuestID) }})
 			return
 		}
@@ -1533,80 +1597,22 @@ func (mon *monitor) checkUnits() {
 			code = props["ExecMainStatus"]
 		}
 		mon.cancel()
-		m.enqueue(g.GuestID, job{internal: func(ctx context.Context) { m.unexpectedExit(ctx, g.GuestID, "hypervisor exited "+code) }})
+		l.Unlock()
+		m.enqueue(g.GuestID, job{noSlot: true, internal: func(ctx context.Context) { m.unexpectedExit(ctx, g.GuestID, "hypervisor exited "+code) }})
 		return
 	}
 	if isErofs(g) {
+		l.Unlock()
 		return // no store share to watch (I-1480)
 	}
 	vActive, err := m.d.Systemd.IsActive(mon.ctx, virtiofs.Unit(g.GuestID))
 	if err == nil && !vActive {
 		mon.cancel()
-		m.enqueue(g.GuestID, job{internal: func(ctx context.Context) { m.unexpectedExit(ctx, g.GuestID, "virtiofsd exited") }})
-	}
-}
-
-func (m *Manager) unexpectedExit(ctx context.Context, id, reason string) {
-	g, err := m.d.State.GetGuest(id)
-	if err != nil || g.State != StateRunning {
+		l.Unlock()
+		m.enqueue(g.GuestID, job{noSlot: true, internal: func(ctx context.Context) { m.unexpectedExit(ctx, g.GuestID, ReasonVirtiofsdExited) }})
 		return
 	}
-	if m.Stopping(ctx) {
-		// The host is shutting down and stopped the guest's units; the
-		// guest was running and stays recorded so, closure and all, for
-		// the next boot to find (DECISIONS I-650, I-645).
-		m.log(g).Warn("guest stopped by the host shutdown", "event", "guest_interrupted")
-		return
-	}
-	m.log(g).Error("guest died", "event", "guest_state", "reason", reason)
-	m.teardown(ctx, g)
-	if m.d.RestartOnExit && m.mayRestart(id) {
-		// A Mac's VM is one process; one that ends under a running
-		// machine (killed, crashed) is booted again at once, as D1's
-		// launcher relaunched its VM (DECISIONS I-1664). What was in its
-		// memory is gone, and the state says so.
-		_ = m.setState(g, StateStarting, ReasonRestartedAfterExit) // boot writes the state from here
-		if err := m.boot(ctx, g, stepRunner, "restart", bootOpts{}); err == nil {
-			m.log(g).Warn("guest booted again after its hypervisor exited; its memory was lost", "event", "guest_start", "reason", reason)
-			return
-		}
-		return // boot set the error state and logged why
-	}
-	_ = m.setState(g, StateError, reason) // the failure is already logged above; the state write is best effort here
-}
-
-// ReasonRestartedAfterExit is the state reason of a machine booted again
-// because its hypervisor process ended while it ran.
-const ReasonRestartedAfterExit = "its process ended unexpectedly; it is starting again, and what was in its memory is lost"
-
-// restartBudget bounds RestartOnExit: a machine whose process ends this
-// many times inside restartWindow stays in error, so one that cannot run
-// is not booted for ever.
-const (
-	restartBudget = 3
-	restartWindow = 10 * time.Minute
-)
-
-// mayRestart counts a restart of id against the budget.
-func (m *Manager) mayRestart(id string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.restarts == nil {
-		m.restarts = map[string][]time.Time{}
-	}
-	now := m.d.Now()
-	kept := m.restarts[id][:0]
-	for _, t := range m.restarts[id] {
-		if now.Sub(t) < restartWindow {
-			kept = append(kept, t)
-		}
-	}
-	if len(kept) >= restartBudget {
-		m.restarts[id] = kept
-		return false
-	}
-	m.restarts[id] = append(kept, now)
-	return true
+	l.Unlock()
 }
 
 // flushNeigh removes the host's neighbour entry for g's address on the

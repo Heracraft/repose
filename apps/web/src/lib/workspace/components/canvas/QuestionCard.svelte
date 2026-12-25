@@ -1082,7 +1082,7 @@
 		padding: 7px 10px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
@@ -1137,7 +1137,7 @@
 		padding: 0;
 		border: 1px solid var(--ws-approval-secondary-border);
 		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-approval-secondary-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-approval-secondary-ink);
 		cursor: pointer;
 		transition:
@@ -1182,7 +1182,7 @@
 	}
 	.q-btn--secondary {
 		border: 1px solid var(--ws-approval-secondary-border);
-		background: var(--ws-approval-secondary-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-approval-secondary-ink);
 	}
 	.q-btn--primary {
@@ -1207,7 +1207,7 @@
 		.q-step-btn:hover:not(:disabled),
 		.q-btn--secondary:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-approval-secondary-bg-hover);
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 		}
 		.q-btn--primary:hover:not(:disabled) {

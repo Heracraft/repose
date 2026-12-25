@@ -9,6 +9,7 @@ import (
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/state"
+	"github.com/heracraft/repose/internal/hostd/vsockclient"
 )
 
 func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.StopResult, *Error) {
@@ -35,9 +36,11 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		return nil, errf(CodeInvalidArgument, "guest is %s; stop needs running", g.State)
 	}
 	if !c.SnapshotFirst || g.State != StateRunning {
-		if err := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave); err != nil {
+		cut, err := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave)
+		if err != nil {
 			return nil, err
 		}
+		res.PowerCut = cut
 		return res, nil
 	}
 	// The snapshot is fixed once taken, so the guest shuts down while it
@@ -59,8 +62,9 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 		sr, err := m.uploadSnapshot(ctx, &gSnap, t)
 		up <- upload{sr, err}
 	}()
-	stopErr := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave)
+	cut, stopErr := m.stopGuest(ctx, g, c.TimeoutS, c.DiscardRestSave)
 	down := m.d.Now().Sub(start)
+	res.PowerCut = cut
 	u := <-up
 	// What the stop waited for: the shutdown and the snapshot overlap, so
 	// the later of down_ms and the snapshot is total_ms (I-404); "guest
@@ -91,14 +95,64 @@ func (m *Manager) stopCmd(ctx context.Context, c *hostdv1.StopGuest) (*hostdv1.S
 	return res, nil
 }
 
-// stopGuest shuts a guest down: guestd Shutdown, then the CH API, then
-// SIGKILL, then teardown. The volume, root and address remain.
+// StopGuestdWait is how long a stop waits for a guestd that is away, one
+// that restarts for an update most often, before it asks another way.
+// ButtonWait is how long the guest has to shut down after its power button
+// was pressed (DECISIONS I-2717).
+const (
+	StopGuestdWait = 5 * time.Second
+	ButtonWait     = 30 * time.Second
+)
+
 // errNotAsked stands in for the wait that is skipped when no shutdown
-// request reached guestd, so the escalation below runs unchanged
-// (I-950).
+// request reached guestd (I-950).
 var errNotAsked = errors.New("no shutdown request was delivered")
 
-func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32, discardRestSave bool) *Error {
+// askGuestd asks guestd to shut the guest down and reports whether it took
+// the request. A guestd that is away, or goes away with the request, has
+// StopGuestdWait to come back. The guest's monitor must still run: it is
+// what dials guestd again.
+func (m *Manager) askGuestd(ctx context.Context, g *state.Guest, timeoutS uint32) bool {
+	if m.monitorOf(g.GuestID) == nil {
+		return false // nobody dials
+	}
+	end := time.Now().Add(m.cfg.StopGuestdWait)
+	var gone vsockclient.Session
+	for {
+		sess, err := m.awaitSession(ctx, g.GuestID, time.Until(end), gone)
+		if err != nil {
+			return false
+		}
+		serr := sess.Shutdown(ctx, timeoutS)
+		if serr == nil {
+			return true
+		}
+		m.log(g).Warn("guestd shutdown request failed", "event", "guest_stop", "err", serr.Error())
+		gone = sess
+	}
+}
+
+// pressPower presses the guest's power button and waits for the guest to
+// shut itself down. A paused guest cannot hear it.
+func (m *Manager) pressPower(ctx context.Context, g *state.Guest) bool {
+	sock := ch.APISocket(m.guestDir(g.GuestID))
+	if info, err := m.d.CH.Info(ctx, sock); err != nil || ch.VMState(info) != ch.StateRunning {
+		return false
+	}
+	if err := m.d.CH.PowerButton(ctx, sock); err != nil {
+		m.log(g).Warn("power button not pressed", "event", "guest_stop", "err", err.Error())
+		return false
+	}
+	wctx, cancel := context.WithTimeout(ctx, m.cfg.ButtonWait)
+	defer cancel()
+	return m.d.Systemd.WaitInactive(wctx, GuestUnit(g.GuestID)) == nil
+}
+
+// stopGuest shuts a guest down: guestd's Shutdown, else its power button,
+// and only when neither brings it down the power is cut, by the hypervisor
+// and then with SIGKILL. It reports that cut: what the guest had not yet
+// written to its disk is lost then. The volume, root and address remain.
+func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32, discardRestSave bool) (cut bool, err *Error) {
 	if timeoutS == 0 {
 		timeoutS = m.cfg.StopTimeoutS
 	}
@@ -125,7 +179,7 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 				// A frozen machine whose save could not be read back was
 				// stopped by the wake (ReasonRestSaveLost): the stop is done.
 				*g = *cur
-				return nil
+				return false, nil
 			}
 			if m.restSaved(g) {
 				// Frozen, and the thaw failed: the stop goes on without its
@@ -138,11 +192,11 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 		}
 	}
 	if err := m.setState(g, StateStopping, ""); err != nil {
-		return errf(CodeInternal, "%v", err)
+		return cut, errf(CodeInternal, "%v", err)
 	}
 	m.log(g).Info("stopping guest", "event", "guest_stop", "timeout_s", timeoutS)
 	start := m.d.Now()
-	escalated := "none" // or "hypervisor", "kill": how the guest went down
+	escalated := "none" // or "button", "hypervisor", "kill": how the guest went down
 	unit := GuestUnit(g.GuestID)
 	// The monitor must not mistake this for an unexpected exit. Console
 	// capture stays until the hypervisor is gone: ending it while the guest
@@ -154,14 +208,10 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 	// timeout for a graceful power-off nobody was asked for is 60
 	// seconds of nothing (I-950).
 	asked := false
+	if active, _ := m.d.Systemd.IsActive(ctx, unit); active {
+		asked = m.askGuestd(ctx, g, timeoutS)
+	}
 	if mon := m.removeMonitor(g.GuestID); mon != nil {
-		if sess := mon.current(); sess != nil {
-			if err := sess.Shutdown(ctx, timeoutS); err != nil {
-				m.log(g).Warn("guestd shutdown request failed", "event", "guest_stop", "err", err.Error())
-			} else {
-				asked = true
-			}
-		}
 		stopConsole = mon.stopKeepConsole()
 	}
 	defer func() {
@@ -170,31 +220,29 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 		}
 	}()
 	if active, _ := m.d.Systemd.IsActive(ctx, unit); active {
-		// A guest that was never asked goes straight to the power
-		// button. The wait exists to let a guest shut itself down
-		// cleanly after guestd passed the request on; with no session
-		// to pass it -- guestd dead, or a wake whose `guestd` phase
-		// failed and left the VM running without it -- there is
-		// nothing to wait for, and the button works perfectly well
-		// (I-950).
-		wait := time.Duration(timeoutS) * time.Second
-		if !asked {
-			m.log(g).Info("no shutdown request reached guestd; asking the hypervisor now", "event", "guest_stop")
-			wait = 0
-		}
-		var err error
-		if wait > 0 {
-			wctx, cancel := context.WithTimeout(ctx, wait)
+		err := errNotAsked
+		if asked {
+			wctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutS)*time.Second)
 			err = m.d.Systemd.WaitInactive(wctx, unit)
 			cancel()
-		} else {
-			err = errNotAsked
 		}
 		if err != nil {
-			if asked {
-				m.log(g).Warn("guest did not power off; asking the hypervisor", "event", "guest_stop")
+			// Also when guestd took the request: one that was replaced a
+			// moment later never passed it on.
+			m.log(g).Info("pressing the guest's power button", "event", "guest_stop", "asked", asked)
+			escalated = "button"
+			if m.pressPower(ctx, g) {
+				err = nil
 			}
+		}
+		if err != nil && ctx.Err() != nil {
+			return false, interrupted("stop")
+		}
+		if err != nil {
+			cut = true
+			m.log(g).Warn("guest did not shut down; cutting its power", "event", "guest_stop")
 			escalated = "hypervisor"
+			m.dropArriving(ctx, g)
 			_ = m.d.CH.Shutdown(ctx, ch.APISocket(m.guestDir(g.GuestID))) // the next step kills the unit if this did nothing
 			wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			err = m.d.Systemd.WaitInactive(wctx, unit)
@@ -208,9 +256,9 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 						// update): the kill never ran. Not a failure of
 						// the stop; the api resends it to the next hostd
 						// (review-cli R2).
-						return interrupted("stop")
+						return cut, interrupted("stop")
 					}
-					return errf(CodeInternal, "systemctl kill: %v", err)
+					return cut, errf(CodeInternal, "systemctl kill: %v", err)
 				}
 			}
 		}
@@ -222,11 +270,11 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 	powerOff := m.d.Now().Sub(start)
 	m.teardown(ctx, g)
 	if err := m.setState(g, StateStopped, ""); err != nil {
-		return errf(CodeInternal, "%v", err)
+		return cut, errf(CodeInternal, "%v", err)
 	}
 	m.log(g).Info("guest stopped", "event", "guest_stop", "power_off_ms", powerOff.Milliseconds(),
 		"duration_ms", m.d.Now().Sub(start).Milliseconds(), "escalated", escalated)
-	return nil
+	return cut, nil
 }
 
 func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
@@ -238,7 +286,7 @@ func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
 	// first, and the stop below finds no hypervisor (DECISIONS I-1818).
 	m.dropRestSave(ctx, g)
 	if g.State == StateRunning || g.State == StateStarting || g.State == StateStopping {
-		if err := m.stopGuest(ctx, g, 0, false); err != nil {
+		if _, err := m.stopGuest(ctx, g, 0, false); err != nil {
 			return err
 		}
 	}
@@ -278,6 +326,7 @@ func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
 	if err := m.d.State.ReleaseIndex(g.GuestID); err != nil {
 		return errf(CodeInternal, "release address: %v", err)
 	}
+	m.waitDiscardRest(ctx, g.GuestID) // the teardown may still be unmounting a save in it
 	if err := os.RemoveAll(m.guestDir(g.GuestID)); err != nil {
 		return errf(CodeInternal, "remove guest dir: %v", err)
 	}

@@ -247,11 +247,12 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 			}
 		}
 	}
+	wsChanged := pid != r.wsPID || wsStart != r.wsStart
 	digest := workspacePeersFingerprint(peers)
 	peerCount := len(peers)
 	for tid, p := range peers {
 		prev, existed := r.wsPeers[tid]
-		if p.State != sample.StateWorking && (!existed || prev.State == sample.StateWorking) {
+		if p.State != sample.StateWorking && (!existed || prev.State == sample.StateWorking || wsChanged) {
 			becameIdle = append(becameIdle, "ws:"+tid)
 		}
 	}

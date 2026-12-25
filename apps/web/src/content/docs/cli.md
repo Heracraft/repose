@@ -423,12 +423,12 @@ An account holds 20 live tokens. These commands need a login, not `REPOSE_TOKEN`
 
 ## Your own hardware
 
-A Linux x86 box or Mac mini of yours joins your account as a host, and your machines run on it: [Your own hardware](/docs/own-hardware).
+A Linux x86 machine or Mac mini of yours joins your account as a host, and your machines run on it: [Your own hardware](/docs/own-hardware).
 
 | Command                  | What it does |
 | ------------------------ | ------------ |
 | `repose host list`       | Your hosts: state, memory, disk pool, machines and when each last answered. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for names. |
-| `repose host rm [NAME]`  | Take it off your account. Its snapshots are deleted, and repose keeps no copy. Asks first; `-y`/`--yes` doesn't. A host that has stopped answering goes with its machines. Run on that Mac, it also removes repose and every machine on it, and it still does after you removed the host from another computer. For a Linux box it prints the uninstall line. `--local` leaves your account alone: on a Mac it removes repose and every machine's disk; on Linux it prints the uninstall line. |
+| `repose host rm [NAME]`  | Take it off your account. Its snapshots are deleted, and repose keeps no copy. Asks first; `-y`/`--yes` doesn't. A host that has stopped answering goes with its machines. Run on that Mac, it also removes repose and every machine on it, and it still does after you removed the host from another computer. For a Linux machine it prints the uninstall line. `--local` leaves your account alone: on a Mac it removes repose and every machine's disk; on Linux it prints the uninstall line. |
 | `repose host restart`    | On a Mac that is your host: save every machine's memory, restart the Mac, and bring them back. Asks first; `-y`/`--yes` doesn't. `--force` restarts even if a machine can't be saved; it starts fresh. A machine that stopped during the save is named as lost. If you aren't logged in at the Mac's screen, nothing can be saved: it asks whether to restart anyway. `--json` prints each machine's outcome. |
 | `repose host hold NAME`  | Hold updates on NAME for `--hours` (default 24, at most 168), except security releases. `--clear` ends the hold. `--json` for JSON. |
 
@@ -438,8 +438,8 @@ These commands need a login, not `REPOSE_TOKEN`; `repose host ls` also takes a t
 
 Add a machine of yours as a host.
 
-- **On a Linux x86_64 box:** prints the installer line to run there as root. Its join token works once, within 24 hours.
-- **On a Mac with Apple silicon** (macOS 14 or later, 8 GB): installs repose on this Mac and waits until it joins. sudo asks for your password once.
+- **On a Linux x86_64 machine:** prints the installer line to run there as root. Its join token works once, within 24 hours.
+- **On a Mac with Apple silicon** (macOS 14 or later, 8 GB): installs repose on this Mac and waits until it joins. You enter your Mac password once.
 - **Anywhere else:** prints the `repose host add --join` line to run on the machine you're adding.
 
 | Flag                  | What it does |

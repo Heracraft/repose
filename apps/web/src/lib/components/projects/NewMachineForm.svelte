@@ -604,7 +604,7 @@
 			<div class="nmroom" data-testid="nm-no-host">
 				<p>You have no host of your own yet.</p>
 				<div class="nmstops">
-					<a {...link('/hosts')} class="hk-btn-secondary hk-btn-sm">Add a Linux box or Mac mini</a>
+					<a {...link('/hosts')} class="hk-btn-secondary hk-btn-sm">Add a Linux machine or Mac mini</a>
 				</div>
 			</div>
 		{/if}

@@ -379,6 +379,7 @@ func writeProjectsTableHere(w io.Writer, projects []Project, here string, own ma
 		_, _ = fmt.Fprintln(tw, row)
 	}
 	_ = tw.Flush()
+	noNames := namesFailedByHost(projects)
 	for i := range projects {
 		p := &projects[i]
 		if r := abuseStopReason(p); r != "" {
@@ -395,6 +396,12 @@ func writeProjectsTableHere(w io.Writer, projects []Project, here string, own ma
 		}
 		if l := waitingStateLine(p); l != "" {
 			_, _ = fmt.Fprintf(w, "%s: %s\n", p.Slug, l)
+		}
+		if slugs := noNames[p.HostName]; namesFailedNote(p) != "" && slugs != nil {
+			// Once a host: it is the host that cannot, and one line for each
+			// of its machines says the same thing over and over.
+			_, _ = fmt.Fprintf(w, "%s: %s\n", someNames(slugs), namesFailedNote(p))
+			delete(noNames, p.HostName)
 		}
 		if l := sizedDownLine(p); l != "" {
 			_, _ = fmt.Fprintf(w, "%s: %s\n", p.Slug, l)
@@ -584,6 +591,9 @@ func writeStatus(w io.Writer, v statusView) {
 	}
 	running := p.State == "running"
 	if l := waitingStateLine(p); l != "" {
+		_, _ = fmt.Fprintf(w, "  %s\n", l)
+	}
+	if l := namesFailedNote(p); l != "" {
 		_, _ = fmt.Fprintf(w, "  %s\n", l)
 	}
 	if l := sizedDownLine(p); l != "" {

@@ -16,10 +16,13 @@ type Host struct {
 	// Locked is set while the host is a Mac logged in with its screen
 	// locked: resting machines keep their memory until the unlock
 	// (DECISIONS I-1726). Absent from older apis and other hosts.
-	Locked bool   `json:"locked,omitempty"`
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	State  string `json:"state"`
+	Locked bool `json:"locked,omitempty"`
+	// MemoryShort is set while the host is a Mac that swaps for want of
+	// memory (DECISIONS I-2698).
+	MemoryShort *HostMemoryShort `json:"memory_short,omitempty"`
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	State       string           `json:"state"`
 	// Provider is where it runs (`mac`, `metal`): what `repose host add`
 	// said, then what the host says it runs once it registers (I-1746).
 	// Arch is its machine architecture (`aarch64`, `x86_64`), empty until
@@ -64,6 +67,15 @@ type Host struct {
 	JoinToken          string     `json:"join_token,omitempty"`
 	JoinTokenExpiresAt *time.Time `json:"join_token_expires_at,omitempty"`
 	Install            *Install   `json:"install,omitempty"`
+}
+
+// HostMemoryShort names the machine that holds the most of a short host's
+// memory, or, when its other programs hold more, what they do; empty when
+// nobody knows.
+type HostMemoryShort struct {
+	OtherProgramsBytes int64  `json:"other_programs_bytes,omitempty"`
+	MostHeldBy         string `json:"most_held_by,omitempty"`
+	MostHeldBytes      int64  `json:"most_held_bytes,omitempty"`
 }
 
 // Install is the step the user runs on the machine itself. The api

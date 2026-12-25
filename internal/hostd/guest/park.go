@@ -178,9 +178,17 @@ type ParkImage interface {
 // ParkDeps are the park's host facilities.
 type ParkDeps struct {
 	Sealer park.Sealer
-	Image  ParkImage
+	// ReadOnly is a host that holds the key to saves and makes none: it
+	// thaws a frozen guest and restores a parked one that another hostd
+	// saved here, and refuses a freeze as a host without a key does
+	// (DECISIONS I-2721).
+	ReadOnly bool
+	Image    ParkImage
 	// Fingerprint hashes the start of a guest volume (park.Fingerprint).
 	Fingerprint func(dev string) (string, error)
+	// DiskMark counts the writes to a guest volume (park.DiskMark); nil,
+	// on a Mac, when they are not to be known.
+	DiskMark func(dev string) (string, error)
 	// BootID returns the host's boot id; nil reads the kernel's.
 	BootID func() string
 	// ImageBytes returns what an image directory holds on disk; nil
@@ -191,6 +199,11 @@ type ParkDeps struct {
 	// RestoreHeld finds it true: a Mac restores a save file only in the
 	// user's unlocked session (DECISIONS I-1662, I-1666). Nil is always.
 	CanRestore func(ctx context.Context) bool
+	// SaveFailed is told of a save that was not written and of one that
+	// did not come up again, before CanRestore is asked whether it may be
+	// good all the same: a Mac that found both work with the screen locked
+	// takes that back (DECISIONS I-2700). Nil elsewhere.
+	SaveFailed func(ctx context.Context)
 	// CanPark reports whether a running guest can be parked, with a fixed
 	// reason when not: a Mac VM started with nobody logged in cannot
 	// (I-1664). Nil is always.
@@ -257,6 +270,11 @@ const (
 // unlocks it (lab Mac, 2026-11-27; DECISIONS I-1682).
 const SkipLocked = "this Mac's screen is locked"
 
+// SkipArriving is a park result's reason for a guest that reads a base image
+// still on its way to the host (DECISIONS I-2678): a hypervisor with a read
+// that waits cannot be paused. It starts fresh after a restart.
+const SkipArriving = "Ubuntu is still downloading to this host"
+
 // ReasonHeldForUnlock is an unpark result's reason (outcome "held") for a
 // guest whose restore the Mac refused because its session could not
 // restore a save file at that moment; it is restored at the unlock.
@@ -299,6 +317,12 @@ func (m *Manager) bootID() string {
 // ParkEnabled reports whether this host parks guests.
 func (m *Manager) ParkEnabled() bool {
 	return m.cfg.Park.Enabled && m.cfg.Park.RecordDir != "" && m.d.Park.Sealer != nil && m.d.Park.Image != nil
+}
+
+// restoresParks reports whether this host brings parked guests back,
+// whoever parked them.
+func (m *Manager) restoresParks() bool {
+	return m.ParkEnabled() || (m.d.Park.ReadOnly && m.cfg.Park.RecordDir != "" && m.d.Park.Sealer != nil && m.d.Park.Image != nil)
 }
 
 // ParkAll parks every running guest, smallest first, within the
@@ -404,7 +428,7 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 	for i, g := range run {
 		drop := take[i] && m.argsHaveBalloon(g.GuestID)
 		wg.Add(1)
-		go func(g *state.Guest, drop bool) {
+		go func(i int, g *state.Guest, drop bool) {
 			defer wg.Done()
 			// A resting guest (I-818) synced, and dropped its cache when
 			// it has the balloon, at its pause: it cannot answer now, and
@@ -415,6 +439,10 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 			}
 			sess, serr := m.session(g.GuestID)
 			if serr != nil {
+				return
+			}
+			if take[i] && m.cfg.WipeFreed {
+				m.wipe(ctx, g, sess, "park", 0, 3, wipeLeaveRestMiB, wipeMinMiB)
 				return
 			}
 			dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
@@ -428,7 +456,7 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 			} else if drop {
 				dropped.Store(true)
 			}
-		}(g, drop)
+		}(i, g, drop)
 	}
 	wg.Wait()
 	if fc.Settle > 0 && dropped.Load() {
@@ -656,6 +684,8 @@ func skippedReason(r ParkResult) string {
 			return "deadline"
 		case "snapshot would outlast the deadline":
 			return "estimate"
+		case SkipArriving:
+			return "image_arriving"
 		case SkipLocked:
 			return "locked"
 		case SkipNoLogin:
@@ -924,6 +954,12 @@ func (m *Manager) memoryBytes(ctx context.Context, g *state.Guest) uint64 {
 	return n
 }
 
+func (m *Manager) saveFailed(ctx context.Context) {
+	if f := m.d.Park.SaveFailed; f != nil {
+		f(ctx)
+	}
+}
+
 // argsHaveBalloon reports whether the guest's hypervisor was started with
 // the free page reporting balloon, from the argv hostd wrote at its boot.
 // pausedAlready reports whether the guest's vCPUs are already stopped, so
@@ -994,6 +1030,10 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 		res.Outcome, res.Reason = "skipped", SkipNotRunning
 		return res
 	}
+	if m.onArriving(id) {
+		res.Outcome, res.Reason = "skipped", SkipArriving
+		return res
+	}
 	if r, _ := m.records().Get(id); r != nil {
 		// Its hypervisor runs, so this record is not a finished park: a
 		// park whose save failed and whose VM did not resume (the image
@@ -1027,10 +1067,10 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 		m.log(g).Warn("park failed", "event", "guest_park", "reason", res.Reason, "err", err.Error())
 		return res
 	}
-	chv, _ := m.d.CH.Version(ctx) // empty is recorded as unknown and compared as such
+	chv := m.saveVersion(ctx, g, sock)
 	rec := &park.Record{
 		GuestID: id, State: park.StateWriting, Reason: reason, CreatedAt: m.d.Now().UTC(), HostBootID: m.bootID(),
-		Closure: g.SystemClosure, BaseVersion: g.BaseVersion, Class: g.Class, VolumeBytes: g.VolumeBytes, CHVersion: chv, FS: m.d.Park.Image.FS(),
+		Closure: g.SystemClosure, BaseVersion: g.BaseVersion, Class: g.Class, VolumeBytes: g.VolumeBytes, Hypervisor: chv, FS: m.d.Park.Image.FS(),
 		AuthShare: m.argsHaveAuthShare(id), KeyID: keyID, WrappedKey: wrapped, KeyCheck: park.KeyCheck(key),
 	}
 	if err := recs.Put(rec); err != nil {
@@ -1091,6 +1131,7 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 	err = fz.Snapshot(sctx, sock, m.snapDir(id))
 	scancel()
 	if err != nil {
+		m.saveFailed(ctx)
 		if !m.resumeAfterFailedSnapshot(context.WithoutCancel(ctx), g, sock, wall) {
 			if m.endIfVMEnded(context.WithoutCancel(ctx), g, sock) {
 				// The VM is gone, so nothing writes into the image: the
@@ -1155,7 +1196,8 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 	if stopConsole != nil {
 		stopConsole()
 	}
-	m.teardown(ctx, g)
+	m.connWritten(id)
+	m.teardownHypervisorKeep(ctx, g, true, true)
 	if m.cutPark != nil && m.cutPark(id, "stopped") {
 		res.Reason = "cut"
 		return res
@@ -1250,6 +1292,10 @@ func until(now time.Time, wall time.Time, d, floor time.Duration) time.Duration 
 // or finishes it.
 func (m *Manager) resumeAfterFailedSnapshot(ctx context.Context, g *state.Guest, sock string, wall time.Time) bool {
 	deadline := m.d.Now().Add(until(m.d.Now(), wall, m.fcfg().ResumeWait, 0))
+	if err := m.lettingGo(g.GuestID); err != nil {
+		m.log(g).Error("guest left paused after a park that did not finish", "event", "guest_park", "err", err.Error())
+		return false
+	}
 	var last error
 	for m.d.Now().Before(deadline) {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1487,12 +1533,20 @@ func (m *Manager) UnparkAll(ctx context.Context) []ParkResult {
 			select {
 			case sem <- struct{}{}:
 			case <-window.Done():
+				if m.keptForNextHostd(ctx, &results[i]) {
+					results[i].GuestID = p.g.GuestID
+					return
+				}
 				m.discardImage(ctx, p.g.GuestID, "restore window passed")
 				results[i] = ParkResult{GuestID: p.g.GuestID, Outcome: "discarded", Reason: "restore window passed"}
 				return
 			}
 			defer func() { <-sem }()
 			if window.Err() != nil {
+				if m.keptForNextHostd(ctx, &results[i]) {
+					results[i].GuestID = p.g.GuestID
+					return
+				}
 				m.discardImage(ctx, p.g.GuestID, "restore window passed")
 				results[i] = ParkResult{GuestID: p.g.GuestID, Outcome: "discarded", Reason: "restore window passed"}
 				return
@@ -1631,6 +1685,9 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 		return nil, res
 	}
 	discard := func(why string) (*unparkPrep, ParkResult) {
+		if m.keptForNextHostd(ctx, &res) {
+			return nil, res
+		}
 		m.discardImage(ctx, id, why)
 		res.Reason = why
 		res.Ms = m.d.Now().Sub(start).Milliseconds()
@@ -1649,8 +1706,15 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	// snapshot and the guest restored below. Only when that cannot be
 	// done is it resumed; the image is removed once the guest runs, and
 	// otherwise kept with its record for the next start to try again.
-	reparked := gerr == nil && m.ParkEnabled() && m.reparkPaused(ctx, g, rec)
-	if a, _ := m.d.Systemd.IsActive(ctx, GuestUnit(id)); a && !reparked {
+	reparked := gerr == nil && m.restoresParks() && m.reparkPaused(ctx, g, rec)
+	if a, aerr := m.d.Systemd.IsActive(ctx, GuestUnit(id)); aerr != nil {
+		if m.keptForNextHostd(ctx, &res) {
+			return nil, res
+		}
+		res.Outcome, res.Reason = "skipped", "unit status unreadable; image kept"
+		res.Ms = m.d.Now().Sub(start).Milliseconds()
+		return nil, res
+	} else if a && !reparked {
 		sock := ch.APISocket(m.guestDir(id))
 		if !m.resumeAfterFailedSnapshot(ctx, g, sock, time.Time{}) {
 			if m.endIfVMEnded(ctx, g, sock) {
@@ -1664,7 +1728,7 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 		}
 		return discard("guest already running")
 	}
-	if gerr == nil && rec.State == park.StateWritten && m.ParkEnabled() {
+	if gerr == nil && rec.State == park.StateWritten && m.restoresParks() {
 		if why := m.finishWrittenImage(ctx, g, rec); why != "" {
 			return discard(why)
 		}
@@ -1672,7 +1736,7 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	switch {
 	case gerr != nil:
 		return discard("guest no longer on this host")
-	case !m.ParkEnabled():
+	case !m.restoresParks():
 		return discard("park turned off")
 	case rec.State != park.StateComplete:
 		return discard("image incomplete")
@@ -1685,7 +1749,19 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	case rec.Fingerprint == "":
 		return discard("no volume fingerprint")
 	}
-	if why := m.imageStale(ctx, g, rec, phase); why != "" {
+	why, serr := m.imageStale(ctx, g, rec, phase)
+	for try := 0; serr != nil && try < 2 && ctx.Err() == nil; try++ {
+		select {
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+		}
+		why, serr = m.imageStale(ctx, g, rec, phase)
+	}
+	if serr != nil {
+		m.log(g).Warn("image not checked", "event", "guest_unpark", "err", serr.Error())
+		why = volumeUnavailable
+	}
+	if why != "" {
 		return discard(why)
 	}
 	if _, ok := m.d.CH.(ch.Parker); !ok {
@@ -1704,54 +1780,88 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	return &unparkPrep{g: g, rec: rec, key: key, start: start, phases: phases}, ParkResult{}
 }
 
+// staleHypervisor is imageStale's word for a save a newer hypervisor
+// wrote than this host now has.
+const staleHypervisor = "written by a newer hypervisor"
+
+// saveVersion is the version of the hypervisor that is about to write g's
+// save, for its record.
+func (m *Manager) saveVersion(ctx context.Context, g *state.Guest, sock string) string {
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	v, err := m.d.CH.RunningVersion(vctx, sock)
+	if err != nil {
+		// Unknown is written as the installed one, and never left out: a
+		// record with no version reads as the oldest.
+		m.log(g).Warn("the running hypervisor did not say its version", "event", "guest_resting", "err", err.Error())
+		v, _ = m.d.CH.Version(ctx)
+	}
+	return v
+}
+
+// opensSave reports whether the hypervisor this host starts reads rec's
+// save (DECISIONS I-2695).
+func (m *Manager) opensSave(ctx context.Context, rec *park.Record) bool {
+	v, err := m.d.CH.Version(ctx)
+	return err != nil || v == "" || ch.Opens(v, rec.Hypervisor)
+}
+
 // imageStale is the check a memory image passes before it is restored
 // into a guest, shared by the park's restore and a frozen guest's thaw
 // (DECISIONS I-1818): the guest's closure, base, base image, class and
 // volume size are what they were when the image was written, the
-// hypervisor is the same version, and the guest's volume is there with
+// hypervisor reads the version that wrote it, and the guest's volume is there with
 // the fingerprint the image recorded (an empty one is not checked; the
 // park refuses that before). It returns why the image cannot be used, or
 // "". phase, when not nil, is told "activate" and "fingerprint".
-func (m *Manager) imageStale(ctx context.Context, g *state.Guest, rec *park.Record, phase func(string)) string {
+//
+// An error is a check that gave no answer, which says nothing of the image.
+func (m *Manager) imageStale(ctx context.Context, g *state.Guest, rec *park.Record, phase func(string)) (string, error) {
 	if phase == nil {
 		phase = func(string) {}
 	}
 	id := g.GuestID
 	switch {
 	case rec.Closure != g.SystemClosure:
-		return "closure changed since the park"
+		return "closure changed since the park", nil
 	case rec.BaseVersion != g.BaseVersion:
-		return "base changed since the park"
+		return "base changed since the park", nil
 	case isErofs(g) && (m.d.Images == nil || !m.d.Images.Has(g.BaseVersion)):
 		// The hypervisor's image names the bundle's files; without them
 		// the restore cannot open its disks (I-1480).
-		return "base image missing since the park"
+		return "base image missing since the park", nil
 	case rec.Class != g.Class:
-		return "class changed since the park"
+		return "class changed since the park", nil
 	case rec.VolumeBytes != g.VolumeBytes:
-		return "volume resized since the park"
+		return "volume resized since the park", nil
 	}
-	if chv, _ := m.d.CH.Version(ctx); chv != rec.CHVersion {
-		return "hypervisor version changed since the park"
+	if !m.opensSave(ctx, rec) {
+		return staleHypervisor, nil
 	}
-	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil || !ok {
-		return "guest volume unavailable"
+	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil {
+		return "", err
+	} else if !ok {
+		return volumeUnavailable, nil
 	}
 	if err := m.d.LVM.Activate(ctx, VolumeName(id)); err != nil {
-		return "guest volume unavailable"
+		return "", err
 	}
 	phase("activate")
 	if rec.Fingerprint != "" {
 		if m.d.Park.Fingerprint == nil {
-			return "no volume fingerprint"
+			return "no volume fingerprint", nil
 		}
-		if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil || fp != rec.Fingerprint {
-			return "guest volume changed since the park"
+		if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil {
+			return "", err
+		} else if fp != rec.Fingerprint {
+			return "guest volume changed since the park", nil
 		}
 		phase("fingerprint")
 	}
-	return ""
+	return "", nil
 }
+
+const volumeUnavailable = "guest volume unavailable"
 
 // reparkPaused finishes the park of a guest whose hypervisor outlived
 // hostd mid-park with the VM paused: it snapshots again into the image
@@ -1810,6 +1920,7 @@ func (m *Manager) reparkPaused(ctx context.Context, g *state.Guest, rec *park.Re
 	err = fz.Snapshot(sctx, sock, m.snapDir(id))
 	scancel()
 	if err != nil {
+		m.saveFailed(ctx)
 		m.log(g).Warn("snapshot after a park cut short failed", "event", "guest_unpark", "err", err.Error())
 		return false
 	}
@@ -1877,11 +1988,24 @@ func syncDir(dir string) error {
 	return syncfs(f)
 }
 
+// keptForNextHostd reports whether hostd is being stopped: whatever failed
+// then failed for that, and the next hostd restores the image (I-2733).
+func (m *Manager) keptForNextHostd(ctx context.Context, res *ParkResult) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	res.Outcome, res.Reason = "skipped", "hostd is stopping; image kept"
+	return true
+}
+
 // unparkGuest restores one checked image, or discards it.
 func (m *Manager) unparkGuest(ctx context.Context, p *unparkPrep) ParkResult {
 	g, rec, id := p.g, p.rec, p.g.GuestID
 	res := ParkResult{GuestID: id, Outcome: "discarded"}
 	discard := func(why string) ParkResult {
+		if m.keptForNextHostd(ctx, &res) {
+			return res
+		}
 		m.discardImage(ctx, id, why)
 		res.Reason = why
 		res.Ms = m.d.Now().Sub(p.start).Milliseconds()
@@ -1900,7 +2024,11 @@ func (m *Manager) unparkGuest(ctx context.Context, p *unparkPrep) ParkResult {
 	}
 	phase("image_open")
 	if err := m.restoreGuest(ctx, g, rec); err != nil {
+		if m.keptForNextHostd(ctx, &res) {
+			return res // its hypervisor too: the next hostd settles both (prepareUnpark)
+		}
 		m.teardown(context.WithoutCancel(ctx), g)
+		m.saveFailed(ctx)
 		if cr := m.d.Park.CanRestore; cr != nil && !cr(ctx) {
 			// A Mac whose session locked after it was read: VZ refuses the
 			// save file until the unlock (I-1662). The image is as good as
@@ -1926,6 +2054,7 @@ func (m *Manager) unparkGuest(ctx context.Context, p *unparkPrep) ParkResult {
 	phase("restore")
 	m.discardImage(ctx, id, "restored")
 	phase("discard")
+	m.zeroRestored(id)
 	res.OK, res.Outcome, res.Reason = true, "unparked", ""
 	res.Ms = m.d.Now().Sub(p.start).Milliseconds()
 	m.log(g).Info("guest restored from its parked image", append([]any{"event", "guest_unpark", "class", g.Class,
@@ -1986,7 +2115,7 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 		if _, err := m.d.CH.Info(rctx, sock); err == nil {
 			break
 		}
-		if a, _ := m.d.Systemd.IsActive(rctx, GuestUnit(g.GuestID)); !a {
+		if a, aerr := m.d.Systemd.IsActive(rctx, GuestUnit(g.GuestID)); aerr == nil && !a {
 			return errors.New("hypervisor exited during the restore")
 		}
 		select {
@@ -2000,6 +2129,9 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 	// its key leaves the kernel before the guest runs again.
 	if err := m.d.Park.Image.Close(ctx, g.GuestID, m.imageMount(g.GuestID)); err != nil {
 		m.log(g).Warn("image not closed after the restore", "event", "guest_unpark", "err", err.Error())
+	}
+	if err := m.lettingGo(g.GuestID); err != nil {
+		return err
 	}
 	if err := m.d.CH.Resume(ctx, sock); err != nil {
 		return fmt.Errorf("resume: %w", err)
@@ -2019,6 +2151,7 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 	if r, err := sess.Exec(ctx, []string{"date", "-u", "-s", "@" + sec}, 10, ""); err != nil || r.ExitCode != 0 {
 		m.log(g).Warn("guest clock not set after the restore", "event", "guest_unpark")
 	}
+	m.nudge(g, sess, nudgeUnpark)
 	m.rebindAuthShare(ctx, g, sess)
 	phase("guestd")
 	m.log(g).Info("restore phases", append([]any{"event", "guest_unpark"}, phases...)...)
@@ -2026,7 +2159,6 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 	if err := m.setState(g, StateRunning, "restored from a parked image"); err != nil {
 		return err
 	}
-	m.rankOOM(ctx)
 	return nil
 }
 
@@ -2053,6 +2185,9 @@ func (m *Manager) restoreSurroundingsPrepared(ctx context.Context, g *state.Gues
 		return fmt.Errorf("tap: %w", err)
 	}
 	m.resetCursor(g.GuestID)
+	// A port the park kept has its counters, and the park's final sample
+	// has sent them; a new tap's start at zero.
+	_, _, _ = m.advanceNet(g.GuestID, g.Tap)
 	if err := m.d.Net.AddGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap); err != nil {
 		return fmt.Errorf("guest rules: %w", err)
 	}

@@ -94,9 +94,8 @@ type LogOptions struct {
 	Component Component
 	// Level defaults to slog.LevelInfo. Use ParseLevel for a flag value.
 	Level slog.Level
-	// Writer defaults to os.Stdout. guestd passes os.Stderr, which is the
-	// serial console hostd captures, so that logging keeps working while the
-	// guest's root filesystem is frozen for a snapshot.
+	// Writer defaults to os.Stdout. guestd passes os.Stderr and the console
+	// hostd captures (guestd.ConsoleTee).
 	Writer io.Writer
 	// OnViolation, when set, is called with a description of every line that
 	// breaks the §5 rules (no event field, or a field name that must never
@@ -191,7 +190,7 @@ func replaceAttr(groups []string, a slog.Attr) slog.Attr {
 	if IsForbidden(a.Key) {
 		return slog.String(a.Key, Redacted)
 	}
-	return a
+	return withoutGuestText(a)
 }
 
 // handler adds `component` to every line, redacts the never-log fields that

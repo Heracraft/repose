@@ -1,12 +1,15 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,18 +41,24 @@ func TestPrefetchBaseWarmsCacheAndDedupesMidFlightCreate(t *testing.T) {
 	var kernelHits, initrdHits, rootfsHits atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" { // how large the file is
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", map[string]int{"/vmlinuz": len(kernel), "/initramfs.img": len(initrd), "/rootfs.erofs": len(rootfs)}[r.URL.Path]))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{0})
+			return
+		}
 		switch r.URL.Path {
 		case "/vmlinuz":
 			kernelHits.Add(1)
-			_, _ = w.Write(kernel)
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(kernel))
 		case "/initramfs.img":
 			initrdHits.Add(1)
-			_, _ = w.Write(initrd)
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(initrd))
 		case "/rootfs.erofs":
 			rootfsHits.Add(1)
 			startOnce.Do(func() { close(rootfsStarted) })
 			<-releaseRootfs
-			_, _ = w.Write(rootfs)
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(rootfs))
 		default:
 			http.NotFound(w, r)
 		}
@@ -187,5 +196,58 @@ func TestPrefetchBaseValidationAndSkipsDraining(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if hits.Load() != 0 {
 		t.Fatalf("draining host should not fetch base image, got %d requests", hits.Load())
+	}
+}
+
+// A create that waits says how far the base is, in its own log, and one that
+// finds it there says nothing (DECISIONS I-2677).
+func TestAWaitingCreateSaysHowFarTheBaseIs(t *testing.T) {
+	kernel, initrd, rootfs := []byte("the kernel"), []byte("the initrd"), bytes.Repeat([]byte("r"), 1<<20)
+	hold := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := map[string][]byte{"/k": kernel, "/i": initrd, "/r": rootfs}[r.URL.Path]
+		if r.URL.Path == "/r" && r.Header.Get("Range") != "bytes=0-0" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(b)-1, len(b)))
+			w.Header().Set("Content-Length", fmt.Sprint(len(b)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(b[:len(b)/2])
+			w.(http.Flusher).Flush()
+			<-hold
+			_, _ = w.Write(b[len(b)/2:])
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+	}))
+	defer srv.Close()
+	h := newHarness(t, nil)
+	bi := &hostdv1.BaseImage{Version: "2026.12.24.1", KernelUrl: srv.URL + "/k", KernelSha256: sha256Hex(kernel),
+		InitramfsUrl: srv.URL + "/i", InitramfsSha256: sha256Hex(initrd), Url: srv.URL + "/r", Sha256: sha256Hex(rootfs)}
+	lines := func() (n []string) {
+		h.rec.mu.Lock()
+		defer h.rec.mu.Unlock()
+		for _, l := range h.rec.logs {
+			if strings.HasPrefix(l, "downloading the base ") {
+				n = append(n, l)
+			}
+		}
+		return n
+	}
+	go func() {
+		for i := 0; i < 500 && len(lines()) == 0; i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		close(hold)
+	}()
+	c := h.erofsCreate(gid1, bi.Version, menu())
+	c.BaseImage = bi
+	h.mustOK(cmd(c))
+	if got := lines(); len(got) != 2 || got[0] != "downloading the base 50%" || got[1] != "downloading the base 100%" {
+		t.Fatalf("the create's log: %q", got)
+	}
+	c = h.erofsCreate(gid2, bi.Version, menu())
+	c.BaseImage = bi
+	h.mustOK(cmd(c))
+	if got := lines(); len(got) != 2 {
+		t.Fatalf("a create on a warm host said %q", got[2:])
 	}
 }

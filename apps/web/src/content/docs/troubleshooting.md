@@ -27,35 +27,37 @@ Add `-v` to any command for more detail. Its request IDs are what support looks 
 
 ## Machine state
 
-**A machine stopped and you didn't stop it.** Its server restarted, or its host ran out of memory. `repose events todo-app` says which. Start it (**Start** on its page, or `repose start todo-app`).
+**A machine stopped and you didn't stop it.** Its server restarted, or its host ran out of memory. `repose events todo-app` says which. Start it (**Start**, or `repose start todo-app`).
 
 **`repose ls` shows `running not answering`.** The machine is hung: its memory is full, or a program took every core. Restart it (**Restart** on its page, or `repose start todo-app`). What was in its memory is lost; its disk is kept.
 
-**`todo-app is in an error state: ...`.** Start it (**Start** on its page, or `repose start todo-app`) to try again. `repose logs todo-app --kind console` shows what the machine printed while it booted.
+**`todo-app is in an error state: ...`.** Start it (**Start**, or `repose start todo-app`) to try again. `repose logs todo-app --kind console` shows what the machine printed while it booted.
 
 **`error while loading shared libraries`** from a program you built on the machine. A [base update](/docs/machine) brought newer libraries. Build the program again.
 
-**`Could not create todo-app: no host with capacity`.** repose's servers are full. Once there is room, start it (**Start** on its page, or `repose start todo-app`).
+**`Could not create todo-app: no host with capacity`.** repose's servers are full. Once room opens, start it (**Start**, or `repose start todo-app`).
 
 **`repose is full right now`.** Every seat is taken, and you are on the [waitlist](/docs/limits#when-repose-is-full).
 
 ## Your own hardware
 
-**A Mac install stopped** (`Repose for this Mac did not install`, or `sudo did not install`). Fix the cause, then run the command the failure printed, `repose host add --join-file ~/.config/repose/join-NAME`. To start over, run `repose host rm NAME`.
+**A Mac install stopped** (`Repose did not install`, or `Repose for this Mac did not install`). Fix the cause, then run the command the failure printed, `repose host add --join-file ~/.config/repose/join-NAME`. To start over, run `repose host rm NAME`.
 
-**A host stays `waiting`.** It needs outbound UDP 51820 and TCP 443. Read its log: `journalctl -u hostd` on a Linux box, `/Library/Logs/repose/hostd.log` on a Mac. After 24 hours, run `repose host rm box`, then `repose host add`.
+**A host stays `waiting`.** It needs outbound UDP 51820 and TCP 443. Read its log: `journalctl -u hostd` on a Linux machine, `/Library/Logs/repose/hostd.log` on a Mac. After 24 hours, run `repose host rm home-server`, then `repose host add`.
 
-**A host is `offline`.** It is off, asleep or off the network, or hostd stopped. If it is gone for good, run `repose host rm box`, and its machines go with it ([taking it off](/docs/own-hardware#taking-it-off)). If it comes back later, run that command on a Mac, or the uninstall line it printed on a Linux box.
+**A host is `offline`.** It is off, asleep or off the network, or hostd stopped. If it is gone, run `repose host rm home-server` ([taking it off](/docs/own-hardware#taking-it-off)). If it returns, run that on a Mac, or the printed uninstall line on Linux.
+
+**A machine `can't open websites`.** Open one on its host. If that fails, fix its DNS or connection.
 
 **`is out of disk space`.** Stopping a machine frees no disk. Delete files inside a machine and run `sudo fstrim -a` there, `repose rm` a machine you don't need, or run the installer again with a larger `--size` ([where the disks go](/docs/own-hardware#where-your-machines-disks-go)).
 
-On a nearly full disk, `repose rm` may keep no final snapshot, and says so.
+**A notification says your machine hangs.** Run `repose restart todo-app`; programs in it end.
 
 **A machine's disk is read-only, or the kernel asks for e2fsck.** Your host's disk filled while it ran. `repose restart todo-app` checks and repairs the disk before the machine boots.
 
 **Machines on your Mac started cold after a restart.** Only a [restart through repose](/docs/own-hardware#restart-a-mac) keeps their memory.
 
-**Your own hardware trial or plan ended.** Your machines were snapshotted and stopped, and nothing was deleted. Choose a plan on **Billing**, then start each machine.
+**Your own hardware trial or plan ended.** repose snapshotted and stopped your machines, and deleted nothing. Choose a plan on **Billing**, then start each machine.
 
 ## Sync
 
@@ -122,4 +124,4 @@ $ repose notify test
 
 ## Something else
 
-Post a bug or an idea on the [feedback board](https://repose.fider.io). Sign in with your repose account. Posts are public, so leave out secrets, tokens and private code.
+Post a bug or an idea on the [feedback board](https://repose.fider.io). Sign in with your repose account. Posts are public: leave out secrets, tokens and private code.

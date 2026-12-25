@@ -13,11 +13,11 @@ import (
 // Agents outlive dev servers under memory pressure (DECISIONS I-200).
 // oom_score_adj is inherited on fork, so a value set once on an agent
 // would also protect every dev server the agent starts; and the `dev`
-// user can raise its own value but never lower it. So guestd (root) owns
+// user can raise its own value and never go below what root gave it. So guestd (root) owns
 // it and re-applies it on every refresh: OOMProtected for the tmux server,
 // the keystroke path (I-576: dev's sshd-session, the tmux and herdr
-// clients) and each agent window's agent process, OOMUserManager for dev's
-// user manager, and 0 for any other process of dev's that inherited a
+// clients), each agent window's agent process and the Workspace daemon with
+// its agents, OOMUserManager for dev's user manager, and 0 for any other process of dev's that inherited a
 // negative value, so a vite an agent started, or a command run over SSH,
 // is back to the kernel's ordinary choice within one refresh. Nothing is
 // killed or stopped on this path; the kernel's OOM killer decides, and
@@ -77,12 +77,45 @@ func (r *procReader) agentPIDs(children map[int][]int, panes map[int]string) map
 			comm, _, _, ok := r.readStat(strconv.Itoa(pid))
 			if ok && (matchesBinary(wants, comm) || matchesBinary(wants, r.readExeBase(pid))) {
 				out[pid] = true
+				for _, again := range r.startedAgain(pid, children) {
+					out[again] = true
+				}
 				continue // its descendants are its work, not the agent
 			}
 			stack = append(stack, children[pid]...)
 		}
 	}
 	return out
+}
+
+// startedAgain returns the child in which an agent runs itself a second time.
+// Gemini CLI starts as a small node that waits for the real one, and OpenCode
+// keeps its server in a child. What an agent starts for its work is a child of
+// a shell, or another program; an MCP server can be a node too, so for a node
+// the child must also have its parent's own stdin.
+func (r *procReader) startedAgain(pid int, children map[int][]int) []int {
+	exe := r.readExeBase(pid)
+	if exe == "" {
+		return nil
+	}
+	var out []int
+	for _, child := range children[pid] {
+		if r.readExeBase(child) != exe {
+			continue
+		}
+		if stdin := r.readStdin(pid); exe != "node" || stdin != "" && r.readStdin(child) == stdin {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+func (r *procReader) readStdin(pid int) string {
+	target, err := os.Readlink(filepath.Join(r.paths.ProcPID(strconv.Itoa(pid)), "fd", "0"))
+	if err != nil || target == "/dev/null" {
+		return ""
+	}
+	return target
 }
 
 // oomChange is one write applyOOM made, for tests and the debug log.
@@ -185,12 +218,12 @@ func (r *procReader) herdrServers(devUID int) map[int]bool {
 	return out
 }
 
-// herdrAgentWants is every agent's binary but node: under herdr guestd has
+// treeAgentWants is every agent's binary but node: under herdr guestd has
 // no pane-to-agent map (it never asks herdr for pane pids, which come with
 // argv and cwd), and a `node` dev server in a shell pane looks the same as
 // Gemini CLI, so Gemini under herdr is protected only through a binary
 // named gemini.
-func herdrAgentWants() []string {
+func treeAgentWants() []string {
 	var out []string
 	for _, a := range Agents {
 		for _, b := range binaries[a] {
@@ -202,14 +235,15 @@ func herdrAgentWants() []string {
 	return out
 }
 
-// herdrAgentPIDs walks each herdr server's tree and returns, per branch,
-// the shallowest process whose name or executable is an agent's binary.
-func (r *procReader) herdrAgentPIDs(children map[int][]int, servers map[int]bool) map[int]bool {
+// treeAgentPIDs walks the tree of each root, a herdr server or the
+// Workspace daemon, and returns, per branch, the shallowest process whose
+// name or executable is an agent's binary.
+func (r *procReader) treeAgentPIDs(children map[int][]int, roots map[int]bool) map[int]bool {
 	out := map[int]bool{}
-	wants := herdrAgentWants()
-	for server := range servers {
-		stack := append([]int(nil), children[server]...)
-		seen := map[int]bool{server: true}
+	wants := treeAgentWants()
+	for root := range roots {
+		stack := append([]int(nil), children[root]...)
+		seen := map[int]bool{root: true}
 		for len(stack) > 0 {
 			pid := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
@@ -220,12 +254,65 @@ func (r *procReader) herdrAgentPIDs(children map[int][]int, servers map[int]bool
 			comm, _, _, ok := r.readStat(strconv.Itoa(pid))
 			if ok && (matchesBinary(wants, comm) || matchesBinary(wants, r.readExeBase(pid))) {
 				out[pid] = true
+				for _, again := range r.startedAgain(pid, children) {
+					out[again] = true
+				}
 				continue
 			}
 			stack = append(stack, children[pid]...)
 		}
 	}
 	return out
+}
+
+// workspaceComm is the Workspace daemon's process name: repose-workspace,
+// cut to the 15 bytes the kernel keeps. holderComm is a process that keeps one
+// agent for it across the daemon's updates.
+const (
+	workspaceComm = "repose-workspac"
+	holderComm    = "repose-hold"
+)
+
+// workspacePIDs returns the Workspace daemon (repose-workspace.service, so
+// its parent is pid 1), the holders, and the agents they run (DECISIONS
+// I-2625). All come from /proc, so they are protected whether or not a hook or
+// the relay has reported them. The daemon and a holder start each agent
+// themselves: a node that is their own child is Gemini CLI, and a node deeper
+// down is a dev server, unless it is Gemini CLI once more (startedAgain).
+func (r *procReader) workspacePIDs(devUID int, children map[int][]int) map[int]bool {
+	roots := map[int]bool{}
+	for ppid, pids := range children {
+		for _, pid := range pids {
+			comm, _, ok := r.commAndParent(strconv.Itoa(pid))
+			if !ok || procUID(filepath.Join(r.paths.ProcPID(strconv.Itoa(pid)), "status")) != devUID {
+				continue
+			}
+			if comm == workspaceComm && ppid == 1 || comm == holderComm && agentCgroup(readCgroup(r.paths, pid)) {
+				roots[pid] = true
+			}
+		}
+	}
+	out := r.treeAgentPIDs(children, roots)
+	for root := range roots {
+		out[root] = true
+		for _, pid := range children[root] {
+			if matchesBinary(binaries["gemini"], r.readExeBase(pid)) {
+				out[pid] = true
+				for _, again := range r.startedAgain(pid, children) {
+					out[again] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// agentCgroup reports whether a cgroup path is where a holder runs: a scope of
+// its own under dev's user manager, or the daemon's service when that manager
+// did not answer.
+func agentCgroup(path string) bool {
+	last := path[strings.LastIndexByte(path, '/')+1:]
+	return last == "repose-workspace.service" || strings.HasPrefix(last, "repose-agent-") && strings.HasSuffix(last, ".scope")
 }
 
 // applyNice sets HerdrServerNice on every thread of each herdr server that

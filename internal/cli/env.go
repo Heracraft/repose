@@ -66,6 +66,9 @@ type Env struct {
 	// to after asking (adoptByName, I-2072), so the run adds its
 	// `repose` remote; "" otherwise.
 	adopted string
+	// macBase is `repose host add`'s early download, nil in every other
+	// command (I-2676).
+	macBase *macBase
 
 	Dir     string // ~/.config/repose
 	Cfg     Config

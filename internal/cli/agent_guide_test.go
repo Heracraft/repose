@@ -15,7 +15,7 @@ import (
 
 // The machine guide agents in the guest read (DECISIONS I-243) is
 // images/guest/agent-guide.md, the Ubuntu base's (I-1492), which
-// images/guest/scripts/configure.sh renders into /etc/repose/AGENTS.md,
+// images/guest/scripts/agent-files.sh renders into /etc/repose/AGENTS.md,
 // the file every agent's instructions name (I-1758). These tests keep it in step
 // with the user docs and the guest: every section of the machine, agents
 // and limits pages is summarised by a guide line (or listed below with why
@@ -367,7 +367,7 @@ func TestAgentGuideCommandsExist(t *testing.T) {
 	}
 }
 
-// TestAgentGuideReachesEveryAgent checks that configure.sh renders the
+// TestAgentGuideReachesEveryAgent checks that agent-files.sh renders the
 // guide once, as /etc/repose/AGENTS.md, and that every agent's
 // instructions name that file or a link to it (I-1758): no agent reads a
 // copy that can fall out of step.
@@ -379,14 +379,14 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 		}
 		return string(b)
 	}
-	conf := read("scripts/configure.sh")
+	conf := strings.ReplaceAll(read("scripts/agent-files.sh"), `"$root"/`, "/") // what a machine sees
 	pi := read("rootfs/etc/repose/pi-extension.js")
 	setup := read("rootfs/usr/local/bin/repose-agent-setup")
 	hooks := read("rootfs/etc/systemd/user/repose-agent-hooks.service")
 	install := read("scripts/install-agents.sh")
 	const guide = "/etc/repose/AGENTS.md"
 	for _, c := range []struct{ what, in, want string }{
-		{"the guide rendered to " + guide, conf, `"s/@playwrightVersion@/$pwv/g" > ` + guide + "\n"},
+		{"the guide rendered to " + guide, conf, "> " + guide + "\n"},
 		{"Claude Code's managed memory a link to it", conf, "ln -sfn " + guide + " /etc/claude-code/CLAUDE.md\n"},
 		{"agent-guide.md a link to it for one release", conf, "ln -sfn AGENTS.md /etc/repose/agent-guide.md\n"},
 		{"Codex developer_instructions rendered from it", conf, "printf 'developer_instructions = '; jq -Rs . " + guide + "\n"},
@@ -421,7 +421,7 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 	// (I-243): ~/.gemini/config/{AGENTS,GEMINI}.md, ~/.gemini/{AGENTS,
 	// GEMINI}.md and ~/.gemini/config/rules/*.md.
 	userFiles := regexp.MustCompile(`\.gemini/(config/)?(AGENTS|GEMINI)\.md|\.gemini/config/rules/`)
-	for name, src := range map[string]string{"configure.sh": conf, "repose-agent-setup": setup, "install-agents.sh": install} {
+	for name, src := range map[string]string{"agent-files.sh": conf, "configure.sh": read("scripts/configure.sh"), "repose-agent-setup": setup, "install-agents.sh": install} {
 		if m := userFiles.FindString(src); m != "" {
 			t.Errorf("%s names %q, a file of the user's Antigravity setup", name, m)
 		}
@@ -430,7 +430,7 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 	// is a link, and nothing writes into one.
 	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+|repose/antigravity-plugin/rules/[^ \n]+)\.md`, `gemini-extension/GEMINI\.md`} {
 		if m := regexp.MustCompile(re).FindString(conf); m != "" {
-			t.Errorf("configure.sh writes a copy of the guide: %q", m)
+			t.Errorf("agent-files.sh writes a copy of the guide: %q", m)
 		}
 	}
 }

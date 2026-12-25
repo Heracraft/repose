@@ -498,3 +498,35 @@ func TestPublicExportRefusesBareMainAndStaleRefs(t *testing.T) {
 		t.Errorf("--ref %s --onto: exit %d:\n%s", newSHA, code, out)
 	}
 }
+
+// fish reads no ~/.profile, so the PATH line goes where fish looks, in
+// fish's own words, once (DECISIONS I-2659).
+func TestInstallShPutsFishOnThePath(t *testing.T) {
+	need(t, "sh", "curl", "tar", "openssl")
+	base, pub := signedRelease(t, "v9.0.1")
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "SHELL=/usr/bin/fish", "PATH=/usr/bin:/bin", "TERM=xterm",
+		"REPOSE_INSTALL_BASE_URL=" + base, "REPOSE_INSTALL_PUBKEY=" + pub}
+	for i := 0; i < 2; i++ {
+		cmd := exec.Command("sh", filepath.Join(repoRoot(t), "install.sh"), "--version", "v9.0.1")
+		cmd.Env = env
+		if o, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("install: %v\n%s", err, o)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".config/fish/conf.d/repose.fish"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), "set -gx PATH"); n != 1 {
+		t.Errorf("the PATH line is there %d times:\n%s", n, b)
+	}
+	if _, err := exec.LookPath("fish"); err != nil {
+		t.Skip("no fish here to start")
+	}
+	cmd := exec.Command("fish", "-c", "command -v repose")
+	cmd.Env = env
+	if o, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(o)) != filepath.Join(home, ".local/bin/repose") {
+		t.Errorf("a new fish does not find repose: %v\n%s", err, o)
+	}
+}

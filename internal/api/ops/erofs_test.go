@@ -115,6 +115,16 @@ func TestErofsCreateMenuAndStart(t *testing.T) {
 		return err == nil && hr.Arch != nil && *hr.Arch == "x86_64"
 	})
 	publishErofs(t, h, "2026.11.22.1")
+	listed := func() {
+		t.Helper()
+		if _, err := h.Pool.Exec(h.Ctx, "update base_versions set blocks_amd64_url = 'https://x.test/rootfs.blocks', blocks_amd64_sha256 = $1", sumA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed()
+	if err := store.SetSetting(h.Ctx, h.Pool, store.SettingBaseInParts, "on"); err != nil {
+		t.Fatal(err)
+	}
 	u := h.NewUser("erin")
 	p := newErofsProject(t, h, u, "ubu")
 	pid := p.ID
@@ -138,6 +148,9 @@ func TestErofsCreateMenuAndStart(t *testing.T) {
 	if bi.Version != "2026.11.22.1" || bi.Sha256 != sumA || bi.KernelSha256 != sumB || bi.InitramfsSha256 != sumC ||
 		!strings.HasSuffix(bi.Url, "rootfs.erofs") || !strings.HasSuffix(bi.KernelUrl, "vmlinuz") || bi.KernelVersion != "6.8.0-49-generic" {
 		t.Fatalf("BaseImage: %+v", bi)
+	}
+	if bi.BlocksUrl != "" {
+		t.Error("a host of repose's own heard of the block list")
 	}
 	if create.Menu == nil || create.Menu.RevisionId != p.ConfigRevisionID.String() {
 		t.Fatalf("CreateGuest.menu: %+v", create.Menu)
@@ -180,6 +193,10 @@ func TestErofsCreateMenuAndStart(t *testing.T) {
 	// A newer base, marked pending as the bump does; the next start boots
 	// it and clears the mark.
 	publishErofs(t, h, "2026.11.29.1")
+	listed()
+	if _, err := h.Pool.Exec(h.Ctx, "update hosts set owner_account_id = $1 where id = $2", u.ID, h.HostID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.Pool.Exec(h.Ctx, "update projects set pending_base_version = '2026.11.29.1' where id = $1", pid); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +219,9 @@ func TestErofsCreateMenuAndStart(t *testing.T) {
 	}
 	if start == nil || start.BaseImage == nil || start.BaseImage.Version != "2026.11.29.1" || start.Menu == nil || start.Menu.RevisionId != rid.String() {
 		t.Fatalf("StartGuest: %+v", start)
+	}
+	if start.BaseImage.BlocksUrl == "" {
+		t.Error("a host its user owns did not hear of the block list")
 	}
 	p = h.Project(pid)
 	if p.BaseVersion == nil || *p.BaseVersion != "2026.11.29.1" || p.PendingBaseVersion != nil {

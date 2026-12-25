@@ -185,6 +185,9 @@ func (s *Server) registerUserRoutes() {
 	// The signed hostd rollout channel every owned host reads, no token
 	// (DECISIONS I-2064).
 	s.route(m, "GET /v1/public/hostd-channel", s.publicHostdChannel)
+	// The base image a new host starts with before it has joined, no token
+	// (DECISIONS I-2676).
+	s.route(m, "GET /v1/public/base", s.publicBase)
 	// Polar authenticates itself with the Standard Webhooks headers, so the
 	// webhook carries no bearer token.
 	s.route(m, "POST /v1/billing/webhook", s.billingWebhook)

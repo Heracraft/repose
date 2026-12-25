@@ -71,6 +71,7 @@
 	import type { Snippet } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import Icons from '../shell/Icons.svelte';
+	import ToggleSwitch from '../shell/ToggleSwitch.svelte';
 
 	let {
 		listeningPorts = [],
@@ -116,19 +117,12 @@
 			{#if onToggleAutoForward}
 				<div class="mp-autofwd">
 					<span class="mp-autofwd-label" aria-hidden="true">Auto-forward</span>
-					<button
-						type="button"
-						role="switch"
-						class="mp-switch-btn ws-interactive"
-						aria-checked={tunnels.autoForwardEnabled}
-						aria-label="Auto-forward ports"
+					<ToggleSwitch
+						checked={tunnels.autoForwardEnabled}
 						disabled={busyAutoForward}
-						onclick={onToggleAutoForward}
-					>
-						<span class="ws-switch" class:is-on={tunnels.autoForwardEnabled} aria-hidden="true">
-							<span class="ws-switch-thumb"></span>
-						</span>
-					</button>
+						ariaLabel="Auto-forward ports"
+						onchange={() => onToggleAutoForward?.()}
+					/>
 				</div>
 			{/if}
 		</div>
@@ -234,22 +228,6 @@
 		color: var(--ws-ink-3);
 		white-space: nowrap;
 		user-select: none;
-	}
-
-	.mp-switch-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		cursor: pointer;
-		flex: none;
-	}
-	.mp-switch-btn:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
 	}
 
 	.mp-list {
@@ -393,11 +371,6 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767.98px) {
-		.mp-switch-btn::after {
-			content: '';
-			position: absolute;
-			inset: -13px -7px;
-		}
 		.mp-preview-btn::after,
 		.mp-addr-btn::after {
 			content: '';

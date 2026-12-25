@@ -177,6 +177,9 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		// start boots, null when none.
 		"guest_runtime":        store.NormalizeRuntime(p.GuestRuntime),
 		"pending_base_version": p.PendingBaseVersion,
+		// The core layer the machine runs and what it can do (I-2689);
+		// null and [] on the base image's own files.
+		"layer_version": p.LayerVersion, "layer_features": append([]string{}, p.LayerFeatures...),
 		// The checkout's name under /home/dev (I-1610): "" for none,
 		// null until a CLI has said.
 		"checkout": p.Checkout,
@@ -224,6 +227,16 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			return nil, err
 		}
 	}
+	if (p.State == "creating" || p.State == "starting") && p.HostID != nil {
+		// Only a host without the base waits for it (I-2677).
+		percent, ok, err := ops.BaseDownload(ctx, s.d.Pool, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out["base_download"] = map[string]any{"percent": percent}
+		}
+	}
 	sized, err := s.projectSized(ctx, p, onShared)
 	if err != nil {
 		return nil, err
@@ -262,6 +275,9 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		v := p.VMSize
 		out["vm"] = map[string]any{"vcpus": v.VCPUs, "mem_bytes": v.MemMiB << 20, "full_vcpus": v.FullVCPUs, "full_mem_bytes": v.FullMemMiB << 20, "sized_down": v.SizedDown()}
 	}
+	if p.State == "running" && p.NamesFailed {
+		out["names_failed"] = true
+	}
 	if x.idleSince != nil {
 		// A running machine unused for a day, still holding the plan's
 		// memory (I-262). hourly_cents is 0 since I-289, kept one release.
@@ -288,7 +304,11 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// pages in the footprint at their full size, and a machine
 			// cannot hold more of the Mac than its VM was given (12.0 GB
 			// read for an 8 GB machine, I-1690 amendment).
-			out["mem_used_bytes"] = min(x.latest.MemRss, int64(p.VMSize.MemMiB)<<20)
+			held := min(x.latest.MemRss, int64(p.VMSize.MemMiB)<<20)
+			if r, ok := out["resting"].(map[string]any); ok && r["tier"] == "frozen" {
+				held = 0 // saved since its last sample, up to a minute old
+			}
+			out["mem_used_bytes"] = held
 		} else if p.State == "running" && x.latest.MemUsed > 0 && !sampleBeforeStart(p, x.latest) {
 			// What the machine uses now, as the guest sees it (I-1632):
 			// on a host the user owns it is what the clients show in

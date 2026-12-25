@@ -39,11 +39,11 @@ func GuestUnitProps(class Class, user, guestsDir, dir, volumeDev string, bundle 
 	if class.Shared {
 		// An owned host's guest (DECISIONS I-1626): no quota, since it
 		// may use every core; the weight every other guest and its own
-		// virtiofsd have, so guests share the cores equally; and the OOM
-		// killer's first choice until a newer guest starts (rankOOM).
+		// virtiofsd have, so guests share the cores equally; and one OOM
+		// score for all (OOMAdj).
 		// Its memory caps are the host's placeable memory, which
 		// guests.slice also holds them all to together.
-		p = append(p, "CPUWeight=100", fmt.Sprintf("OOMScoreAdjust=%d", OOMAdjNewest))
+		p = append(p, "CPUWeight=100", fmt.Sprintf("OOMScoreAdjust=%d", OOMAdj))
 	} else {
 		p = append(p,
 			// Both from MilliVCPUs, the CPU the class sells: a quota in
@@ -97,6 +97,10 @@ func GuestUnitProps(class Class, user, guestsDir, dir, volumeDev string, bundle 
 			out = append(out, "TemporaryFileSystem="+bundle.ImagesDir, "BindReadOnlyPaths="+bundle.Dir)
 		}
 	}
+	if bundle.RootDev != "" {
+		// The image is still arriving (DECISIONS I-2678).
+		out = append(out, "DeviceAllow="+bundle.RootDev+" r")
+	}
 	return out
 }
 
@@ -105,6 +109,9 @@ func GuestUnitProps(class Class, user, guestsDir, dir, volumeDev string, bundle 
 type UnitBundle struct {
 	ImagesDir string
 	Dir       string
+	// RootDev is the device the machine reads its root from while the image
+	// arrives.
+	RootDev string
 }
 
 // LookupUser returns a user's uid and primary gid.

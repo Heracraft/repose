@@ -37,6 +37,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/trigger"
 	"github.com/heracraft/repose/internal/guestd/warn"
 	gworkspace "github.com/heracraft/repose/internal/guestd/workspace"
+	"github.com/heracraft/repose/internal/handover"
 	"github.com/heracraft/repose/internal/msglink"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
@@ -81,6 +82,11 @@ const ReadyPollInterval = 100 * time.Millisecond
 // Config builds a Server. The zero value is a real guest; tests fill in Root,
 // the dev socket and the fakes.
 type Config struct {
+	// Inherited are the listeners of the guestd before this one, by name, and
+	// Serving is called when this one serves on all of them (internal/handover).
+	Inherited map[string]net.Listener
+	Serving   func()
+
 	// Root prefixes every path, for tests. Empty on a real guest.
 	Root string
 	// DevSocket, when set, serves the protocol on that unix socket instead of
@@ -361,7 +367,11 @@ func (s *Server) Run(ctx context.Context) error {
 	// The connectors' set comes back off the tmpfs, so a guestd restart
 	// answers on 9228 as before (proposal §4.6).
 	s.conns.Restore()
-	if err := s.hooks.Listen(); err != nil {
+	s.conns.Inherit(s.cfg.Inherited)
+	s.triggers.Inherited = s.cfg.Inherited[trigger.SocketName]
+	if ln := s.cfg.Inherited[hooks.SocketName]; ln != nil {
+		s.hooks.Adopt(ln)
+	} else if err := s.hooks.Listen(); err != nil {
 		return err
 	}
 	go func() {
@@ -369,6 +379,10 @@ func (s *Server) Run(ctx context.Context) error {
 			s.log.Error("the hook socket stopped serving", "event", "hook_bad_payload", "error", err.Error())
 		}
 	}()
+	// What agents have sent each other and nobody has yet outlives this guestd,
+	// a restart included. Saved after the hook socket has closed: until then a
+	// message can come in or be fetched.
+	defer s.relay.Save()
 	defer func() {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer shutCancel()
@@ -447,6 +461,9 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
+	if s.cfg.Serving != nil {
+		s.cfg.Serving()
+	}
 	for {
 		c, err := l.Accept()
 		if err != nil {
@@ -463,6 +480,41 @@ func (s *Server) Run(ctx context.Context) error {
 		s.serve(ctx, c)
 	}
 }
+
+// Sockets are the listeners that the next guestd serves on. The control port is
+// not among them: hostd dials again.
+func (s *Server) Sockets() ([]handover.Socket, error) {
+	out, err := s.conns.Sockets()
+	if err != nil {
+		return nil, err
+	}
+	for _, get := range []func() (handover.Socket, error){s.hooks.HandOver, s.triggers.Socket} {
+		var sock handover.Socket
+		if sock, err = get(); err != nil {
+			break
+		}
+		if sock.File != nil {
+			out = append(out, sock)
+		}
+	}
+	if err != nil {
+		for _, sock := range out {
+			_ = sock.File.Close()
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// Leave says that the sockets are the next guestd's. End Run after it, and then
+// Drain.
+func (s *Server) Leave() {
+	s.hooks.Leave()
+	s.conns.HandOver()
+}
+
+// Drain returns when the connector calls that are open have ended.
+func (s *Server) Drain(ctx context.Context) error { return s.conns.Drain(ctx) }
 
 func (s *Server) transport() string {
 	if s.cfg.DevSocket != "" {

@@ -294,13 +294,14 @@ type Turn struct {
 }
 
 type QueuedMessage struct {
-	ID          string          `json:"id"`
-	Text        string          `json:"text"`
-	Mentions    []string        `json:"mentions,omitempty"`
-	Effort      EffortLevel     `json:"effort,omitempty"`
-	Attachments []AttachmentRef `json:"attachments,omitempty"`
-	PeerOrigin  *PeerOrigin     `json:"peer_origin,omitempty"`
-	CreatedAt   string          `json:"created_at"`
+	ID             string          `json:"id"`
+	Text           string          `json:"text"`
+	Mentions       []string        `json:"mentions,omitempty"`
+	Effort         EffortLevel     `json:"effort,omitempty"`
+	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	PeerOrigin     *PeerOrigin     `json:"peer_origin,omitempty"`
+	WaitForTurnEnd bool            `json:"wait_for_turn_end,omitempty"`
+	CreatedAt      string          `json:"created_at"`
 }
 
 type ThreadDetail struct {
@@ -588,7 +589,22 @@ type HealthResponse struct {
 	BrowserSessions     int64 `json:"browser_sessions"`
 	Draining            bool  `json:"draining"`
 	SupportsDrainSignal bool  `json:"supports_drain_signal"`
+	// Handover says that agents outlive this daemon, and HandoverBlockedBy names
+	// what a restart would cut all the same, "" when nothing. HandoverWaitS is
+	// the longest that can last, 0 when nobody can say
+	// (docs/interfaces/guest-layer.md, "Busy").
+	Handover          bool   `json:"handover"`
+	HandoverBlockedBy string `json:"handover_blocked_by"`
+	HandoverWaitS     int    `json:"handover_wait_s,omitempty"`
+	// Features are words for what this daemon can do beyond its first version.
+	// The page asks for a word before it calls a route that came later
+	// (docs/interfaces/guest-conventions.md, "Workspace daemon").
+	Features []string `json:"features"`
 }
+
+// daemonFeatures grows with each group of routes that a page may call. A word
+// is never taken back while a page in use asks for it.
+var daemonFeatures = []string{"agent_logins", "batch", "goals", "usage"}
 
 type FleetResponse struct {
 	Machines      []Machine `json:"machines"`

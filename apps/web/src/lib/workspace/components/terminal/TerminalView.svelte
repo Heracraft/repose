@@ -636,7 +636,7 @@
 		height: 44px;
 		flex: none;
 		padding: 0 10px;
-		background: var(--ws-rail-bg);
+		background: var(--ws-elevated-bg);
 		border-bottom: 1px solid var(--ws-border-soft);
 	}
 
@@ -792,8 +792,13 @@
 	}
 
 	.ws-ticon.is-active {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		border-color: var(--ws-border-soft);
+		color: var(--ws-ink);
+	}
+
+	.ws-ticon.is-active:hover:not(:disabled) {
+		background: var(--ws-control-hover-bg);
 		color: var(--ws-ink);
 	}
 

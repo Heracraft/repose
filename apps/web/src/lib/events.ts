@@ -67,13 +67,17 @@ export const EVENT_FILTERS = {
 		'snapshot_failed',
 		'destroy_failed',
 		'stop_failed',
+		'power_cut',
 		'freeze_failed',
 		'personal_failed',
 		'boot_failed',
 		'abuse_stopped',
 		'oom_stopped',
+		'machine_crashed',
+		'wake_failed',
 		'disk_stopped',
 		'disk_errors',
+		'console_blocked',
 		// The whole machine ran out of memory and the kernel killed a
 		// process in it, at most one an hour (I-1943).
 		'oom_killed',
@@ -163,6 +167,8 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	host_disk_high: { label: 'host disk high', tone: 'attention' },
 	// A machine ran while its owned host's disk pool filled (I-1992); matches eventverbs.go.
 	disk_errors: { label: 'disk errors, host disk full', tone: 'error' },
+	// The machine hangs and only a restart helps (I-2714); matches eventverbs.go.
+	console_blocked: { label: 'hangs, needs a restart', tone: 'error' },
 	// The kernel killed a process because the machine ran out of memory
 	// (I-1943); the CLI's words (eventverbs).
 	oom_killed: { label: 'out of memory', tone: 'error' },
@@ -257,6 +263,16 @@ export function eventKind(kind: string, agent?: string, open = false): EventKind
 		// CLI's words (eventverbs), amber, still under Errors. It read
 		// "failed" in red (pass2-dash N6, I-1658).
 		return { label: 'stopped, host out of memory', tone: 'attention', group: 'error' };
+	}
+	if (kind === 'wake_failed') {
+		return { label: 'did not wake', tone: 'error', group: 'error' };
+	}
+	if (kind === 'machine_crashed') {
+		return { label: 'keeps crashing', tone: 'error', group: 'error' };
+	}
+	if (kind === 'power_cut') {
+		// It did not shut down when asked (I-2717).
+		return { label: 'power cut', tone: 'attention', group: 'error' };
 	}
 	if (kind === 'disk_stopped') {
 		// repose stopped it because its owned host's disk pool filled (I-1992).

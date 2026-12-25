@@ -227,3 +227,73 @@ func TestMacRolloutHardeningRegressions(t *testing.T) {
 		t.Fatalf("failed version dir still exists after rollback: %v", err)
 	}
 }
+
+// `repose host add` installs what the updater would choose for the new
+// host, so the updater has nothing to replace once it runs (I-2674).
+func TestANewMacGetsTheVersionItsUpdaterWouldChoose(t *testing.T) {
+	f := newFakeMac(t, "")
+	f.publish("2026.12.3", "vm")
+	m, err := f.updater().ForNewHost(context.Background(), "")
+	if err != nil || m.Version != "2026.12.3" {
+		t.Fatalf("no channel: %s, %v; want the newest release", m.Version, err)
+	}
+
+	k := f.withChannel(t)
+	f.publish("2026.12.1", "vm")
+	f.sign(t, k, hostrollout.Channel{Seq: 1, Target: "2026.12.3", Percent: 10, Previous: "2026.12.1", Floor: "2026.12.1"})
+	for id, want := range map[string]string{macHostID(t, 10, true): "2026.12.3", macHostID(t, 10, false): "2026.12.1", "": "2026.12.1"} {
+		if m, err := f.updater().ForNewHost(context.Background(), id); err != nil || m.Version != want {
+			t.Errorf("host %q: %s, %v; want %s", id, m.Version, err, want)
+		}
+	}
+}
+
+// launchd runs the updater as the install loads it (I-2674). A join token
+// works once, so hostd is left alone until it has used it.
+func TestTheUpdaterWaitsForTheFirstJoin(t *testing.T) {
+	f := newFakeMac(t, "2026.12.1")
+	f.publish("2026.12.2", "vm")
+	if err := os.MkdirAll(f.p.State(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.p.JoinToken(), []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(want string) {
+		t.Helper()
+		if err := f.updater().Run(context.Background()); err != nil || f.p.CurrentVersion() != want {
+			t.Fatalf("%v, current %s, want %s", err, f.p.CurrentVersion(), want)
+		}
+	}
+	run("2026.12.1")
+	if f.kicks != 0 {
+		t.Fatal("hostd was restarted while it joined")
+	}
+	// A hostd that has not joined after joinGrace may need the update.
+	old := time.Now().Add(-joinGrace - time.Minute)
+	if err := os.Chtimes(f.p.JoinToken(), old, old); err != nil {
+		t.Fatal(err)
+	}
+	run("2026.12.2")
+}
+
+// At a boot launchd starts hostd and the updater together. The updater
+// waits for hostd to connect, or a new hostd that never reconnects would
+// count as good.
+func TestAtBootTheUpdaterWaitsForHostdToConnect(t *testing.T) {
+	f := newFakeMac(t, "2026.12.1")
+	f.publish("2026.12.2", "vm-2026.12.1")
+	f.disconnected["2026.12.2"] = true
+	u := f.updater()
+	u.HealthWait = 3 * time.Second
+	status, asked := u.Status, 0
+	u.Status = func(ctx context.Context) (StatusAnswer, error) {
+		if asked++; asked == 1 {
+			return StatusAnswer{}, errors.New("hostd has not started")
+		}
+		return status(ctx)
+	}
+	if err := u.Run(context.Background()); !errors.Is(err, ErrRolledBack) {
+		t.Fatalf("Run = %v, want ErrRolledBack", err)
+	}
+}

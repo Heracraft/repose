@@ -49,7 +49,7 @@
 	</p>
 	<div class="o-body">
 		<p class="o-what">
-			Any number of Linux x86 boxes or Mac minis you own. Included in Solo, Plus and Pro.
+			Any number of Linux x86 machines or Mac minis you own. Included in Solo, Plus and Pro.
 		</p>
 		{#if trialDays > 0 && variant === 'app'}
 			<p class="o-trial" data-testid="own-trial">

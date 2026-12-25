@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"github.com/heracraft/repose/internal/api/store"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -76,12 +77,12 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 	// relays it, on a host whose forward reaches the proxy with a push's
 	// body (DECISIONS I-1982). Anywhere else the machine gets the token,
 	// never not_on_this_host.
-	ghRelay := forward && hostRelaysGitHub && s.githubRelays(ctx, base)
+	ghRelay := forward && hostRelaysGitHub && s.githubRelays(ctx, projectID, base)
 	// Azure is relayed only where both ends can: a base whose guestd serves
 	// the loopback MSI endpoint and management.azure.com CONNECT proxy, on a
 	// host with connector_forward (DECISIONS I-2338). Older bases keep legacy
 	// federation tokens for viewer/editor presets and refuse narrow scopes.
-	azRelay := forward && s.azureRelays(ctx, base)
+	azRelay := forward && s.azureRelays(ctx, projectID, base)
 	appMode := false
 	if m, err := githubMode(ctx, s.Pool, userID); err == nil {
 		appMode = m == GitHubModeApp
@@ -473,11 +474,21 @@ func SetAzureRelayMinBase(v string) func() {
 	return func() { azureRelayMin.Store(old) }
 }
 
+// layerHas reports whether the machine's core layer names the word
+// (DECISIONS I-2689); without a layer the base's version decides.
+func (s *Service) layerHas(ctx context.Context, projectID uuid.UUID, word string) bool {
+	has, _, err := store.LayerHas(ctx, s.Pool, projectID, word)
+	return err == nil && has
+}
+
 // azureRelays reports whether a machine on base relays Azure: its base was
 // released no earlier than AzureRelayMinBase. No base, or one with no row,
 // is older.
-func (s *Service) azureRelays(ctx context.Context, base *string) bool {
+func (s *Service) azureRelays(ctx context.Context, projectID uuid.UUID, base *string) bool {
 	needs := *azureRelayMin.Load()
+	if needs != "" && s.layerHas(ctx, projectID, "azure_relay") {
+		return true
+	}
 	if needs == "" || base == nil || *base == "" {
 		return false
 	}
@@ -509,7 +520,7 @@ func (s *Service) projectAzureRelays(ctx context.Context, projectID uuid.UUID) b
 			break
 		}
 	}
-	return forward && s.azureRelays(ctx, base)
+	return forward && s.azureRelays(ctx, projectID, base)
 }
 
 // SetGitHubRelayMinBase replaces GitHubRelayMinBase for a test and
@@ -527,8 +538,11 @@ func githubRelayOn() bool { return *githubRelayMin.Load() != "" }
 // githubRelays reports whether a machine on base relays GitHub: its base
 // was released no earlier than GitHubRelayMinBase. No base, or one with no
 // row, is older.
-func (s *Service) githubRelays(ctx context.Context, base *string) bool {
+func (s *Service) githubRelays(ctx context.Context, projectID uuid.UUID, base *string) bool {
 	needs := *githubRelayMin.Load()
+	if needs != "" && s.layerHas(ctx, projectID, "github_relay") {
+		return true
+	}
 	if needs == "" || base == nil || *base == "" {
 		return false
 	}

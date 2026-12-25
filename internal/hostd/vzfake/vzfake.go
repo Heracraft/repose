@@ -343,6 +343,13 @@ func (h *Host) handler(v *vm) http.Handler {
 			}
 			h.setState(v, Running)
 			w.WriteHeader(204)
+		case "PUT vm.power-button":
+			if s := h.stateOf(v); s != Running {
+				h.fail(w, verb, 500, "the VM is "+s)
+				return
+			}
+			w.WriteHeader(204) // and the guest shuts down
+			h.end(v.sock, ExitOK)
 		case "PUT vm.shutdown":
 			h.setState(v, Shutdown)
 			w.WriteHeader(204)

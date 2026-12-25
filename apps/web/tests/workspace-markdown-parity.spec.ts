@@ -636,14 +636,14 @@ test.describe('Workspace Markdown viewer parity & contrast (I-2345)', () => {
 			const fmvDark = await auditCodeBlockContrast(page, '.fmv-root', '.fmv-md');
 			expect(fmvDark.codeLum).toBeGreaterThan(fmvDark.pageLum); // Lifted above dark canvas, never pitch-black sink!
 			expect(fmvDark.codeLum - fmvDark.pageLum).toBeGreaterThan(0.004);
-			expect(fmvDark.headLum).toBeLessThanOrEqual(fmvDark.codeLum); // Header never awkwardly brighter than body!
+			expect(fmvDark.headLum).toBeGreaterThanOrEqual(fmvDark.codeLum); // Header steps up cleanly above code body in dark mode (I-2623).
 			expect(fmvDark.copyContrast).toBeGreaterThanOrEqual(4.5);
 			expect(fmvDark.codeTextContrast).toBeGreaterThanOrEqual(7.0);
 			expect(fmvDark.copyHeadDiff).toBeGreaterThan(0.004);
 
 			const chatDark = await auditCodeBlockContrast(page, '.canvas', '.timeline-scroll .ws-md');
 			expect(chatDark.codeLum).toBeGreaterThan(chatDark.pageLum);
-			expect(chatDark.headLum).toBeLessThanOrEqual(chatDark.codeLum);
+			expect(chatDark.headLum).toBeGreaterThanOrEqual(chatDark.codeLum);
 			expect(chatDark.copyContrast).toBeGreaterThanOrEqual(4.5);
 			expect(chatDark.codeTextContrast).toBeGreaterThanOrEqual(7.0);
 

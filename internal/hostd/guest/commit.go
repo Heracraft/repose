@@ -138,7 +138,9 @@ func (m *Manager) ReportedFreeBytes() uint64 {
 }
 
 // pausedRestMiB is the memory of the guests resting by pause that a start
-// would save to make room (saveRests' choice, short of asking the session).
+// would save to make room: saveRests' choice, the session included. A
+// locked Mac saves nothing, and counting those guests as free told the
+// user of 7.2 GB while every start was refused (Mac mini, 2026-12-24).
 func (m *Manager) pausedRestMiB() uint64 {
 	gs, err := m.d.State.ListGuests()
 	if err != nil {
@@ -150,7 +152,7 @@ func (m *Manager) pausedRestMiB() uint64 {
 		if _, held := res[g.GuestID]; held {
 			continue
 		}
-		if g.Resting == nil || g.Resting.StayPaused || g.State != StateRunning || m.restSaved(g) {
+		if g.Resting == nil || g.Resting.StayPaused || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(context.Background(), g.GuestID) {
 			continue
 		}
 		n += m.guestMemMiB(g)

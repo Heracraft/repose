@@ -265,8 +265,12 @@
 		color: var(--hk-err);
 	}
 	@media (hover: hover) and (pointer: fine) {
-		.gm-button:hover {
+		.gm-button:hover:not(.is-open) {
 			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+		.gm-button.is-open:hover {
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 		}
 		.gm-item:hover:not(:disabled) {

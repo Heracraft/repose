@@ -1,13 +1,9 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
-	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor, parseMarkdownFrontmatter } from '$lib/workspace/fs';
-	import {
-		handleMarkdownClick,
-		renderMarkdown,
-		type MarkdownFileClick
-	} from '$lib/workspace/markdown';
+	import { renderMarkdown, type MarkdownFileClick } from '$lib/workspace/markdown';
 	import type { FsResponse } from '$lib/workspace/types';
+	import { workspaceMarkdown } from '../../canvas/MarkdownContent.svelte';
 
 	let {
 		machine,
@@ -44,28 +40,10 @@
 		}
 		onOpenPath(click.path, { startLine: click.startLine, endLine: click.endLine });
 	}
-
-	function markdownDelegate(
-		node: HTMLElement,
-		opts?: EnhanceMarkdownOptions
-	): { update: (next?: EnhanceMarkdownOptions) => void; destroy: () => void } {
-		const onClick = (e: MouseEvent) => handleMarkdownClick(e, handleFileLink);
-		node.addEventListener('click', onClick);
-		const enhanced = enhanceMarkdown(node, opts);
-		return {
-			update(next?: EnhanceMarkdownOptions) {
-				enhanced.update(next);
-			},
-			destroy() {
-				node.removeEventListener('click', onClick);
-				enhanced.destroy();
-			}
-		};
-	}
 </script>
 
 <div class="fmv-root ws-scroll" bind:this={containerEl}>
-	<article class="fmv-article" use:markdownDelegate={{ machine }}>
+	<article class="fmv-article" use:workspaceMarkdown={{ machine, onFileClick: handleFileLink }}>
 		{#if parsed.entries.length > 0}
 			<dl class="fmv-frontmatter" aria-label="Document properties">
 				{#each parsed.entries as entry (entry.key)}

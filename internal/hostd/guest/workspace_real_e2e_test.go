@@ -374,6 +374,12 @@ func startRealGuestNode(t *testing.T, id, sockDir, initialBinPath string) *realG
 		}
 	}
 
+	t.Cleanup(func() {
+		// The terminal the test opens starts a tmux server, which outlives it.
+		cmd := exec.Command("tmux", "kill-server")
+		cmd.Env = filteredEnv(homeDir, tmuxTmpDir)
+		_ = cmd.Run()
+	})
 	activator := newRealSocketActivator(t, wsSock, ep.WorkspaceBinary(), threadsDir, repoDir, homeDir, tmuxTmpDir)
 
 	guestLog := obs.NewTestLogger(t, obs.ComponentGuestd, io.Discard)

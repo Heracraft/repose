@@ -61,6 +61,19 @@ const (
 	SettingLokiURL        = "loki_url"
 )
 
+// PeersChannel is the Postgres channel that wakes the edge's held ask for
+// its peers (GET /internal/hosts, DECISIONS I-2734).
+const PeersChannel = "host_peers"
+
+// NotifyPeers tells the edge that a host's key, address or place on the
+// hub changed, at the commit when q is a transaction. Every writer of
+// those calls it; a change by one that does not is found when the held
+// ask ends, 25 s at most.
+func NotifyPeers(ctx context.Context, q store.Querier) error {
+	_, err := q.Exec(ctx, "select pg_notify($1, '')", PeersChannel)
+	return err
+}
+
 // Handlers are called for incoming messages. Every handler is optional.
 type Handlers struct {
 	// Hello may refuse the message: the stream then closes, and hostd
@@ -250,8 +263,16 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 			registered_at = null, state = 'registering', draining = false,
 			cert_serial = null, prev_cert_serial = null, provider = coalesce($4, provider)
 			where id = $1`, h.ID, hash, expires, nilIfEmpty(req.Provider))
-		if err != nil || req.Owner == nil || (h.State != "retired" && h.State != "lost") {
-			return token, h.ID, err
+		if err != nil {
+			return "", uuid.Nil, err
+		}
+		if h.WGPubkey != nil {
+			if err := NotifyPeers(ctx, tx); err != nil {
+				return "", uuid.Nil, err
+			}
+		}
+		if req.Owner == nil || (h.State != "retired" && h.State != "lost") {
+			return token, h.ID, nil
 		}
 		// A removed host of an account's takes the name for whatever
 		// machine joins under it next (POST /hosts, I-1366), and that
@@ -264,7 +285,7 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 		_, err = tx.Exec(ctx, `update hosts set provider = $2, sku = $3, region = $4,
 			hostname = null, mem_bytes = 0, vcpus = 0, cores = 0, pool_bytes = 0, free_mem_bytes = 0, pool_free_bytes = 0,
 			pool_unavailable = false, load1 = 0, running_guests = 0, last_heartbeat_at = null, nixos_system = null,
-			arch = null, cpu_model = null, ch_version = null, features = '{}', session_locked = false,
+			arch = null, cpu_model = null, ch_version = null, features = '{}', session_locked = false, memory_short = false, other_programs_bytes = 0,
 			hostd_version = null, update_outcome = null, update_version = null, update_from = null, update_at = null,
 			update_hold_until = null, update_hold_sent = null, created_at = now()
 			where id = $1`, h.ID, nilIfEmpty(req.Provider), nilIfEmpty(req.SKU), nilIfEmpty(req.Region))
@@ -281,8 +302,8 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 // settling what I-92 and I-1382 left open): its own private key, its hub
 // address, and the edge's public key and endpoint. The api mints it at
 // `repose host add`, stores the public half on the host's row, and the
-// edge's wgsync peers the host from GET /internal/hosts within its next
-// pass, so the tunnel exists before the machine first boots. Register then
+// edge's wgsync peers the host from GET /internal/hosts at once
+// (NotifyPeers), so the tunnel exists before the machine first boots. Register then
 // travels over it, to the api's gRPC at the control plane's hub address
 // (I-1382), and mints a fresh key pair as it always has: the key that
 // passed through the user's terminal in the install step is dead after
@@ -385,6 +406,9 @@ func PrepareHub(ctx context.Context, tx db.Tx, hostID uuid.UUID) (*HubBootstrap,
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, "update hosts set guest_cidr = $2, wg_ip = $3, wg_pubkey = $4 where id = $1", hostID, *cidr, *wgIP, pub); err != nil {
+		return nil, err
+	}
+	if err := NotifyPeers(ctx, tx); err != nil {
 		return nil, err
 	}
 	return &HubBootstrap{PrivateKey: priv, Address: wgIP.String() + "/16", EdgePubkey: edgePub, EdgeEndpoint: edgeEndpoint}, nil
@@ -714,6 +738,9 @@ func (s *Server) Register(ctx context.Context, req *hostdv1.RegisterRequest) (*h
 			serial, time.Now().Add(pki.HostCertValidity), int32(info.Cores), nilIfEmpty(cleanArch(info.Arch)), cleanArch(info.Os)); err != nil {
 			return err
 		}
+		if err := NotifyPeers(ctx, tx); err != nil {
+			return err
+		}
 		if onRegisterHostFacts != nil {
 			if err := onRegisterHostFacts(ctx, tx, h.ID, info); err != nil {
 				return err
@@ -995,10 +1022,10 @@ func (s *Server) onHeartbeat(ctx context.Context, hostID uuid.UUID, serial strin
 	var state string
 	var certSerial, prevCertSerial *string
 	err := s.pool.QueryRow(ctx, `update hosts set free_mem_bytes = $2, pool_free_bytes = $3, load1 = $4, running_guests = $5, draining = $6,
-		pool_bytes = case when $7::bigint > 0 then $7::bigint else pool_bytes end, pool_unavailable = $8, session_locked = $9,
+		pool_bytes = case when $7::bigint > 0 then $7::bigint else pool_bytes end, pool_unavailable = $8, session_locked = $9, memory_short = $10, other_programs_bytes = $11,
 		state = case when state = 'unreachable' then 'ready' when $6 and state = 'ready' then 'draining' when not $6 and state = 'draining' then 'ready' else state end,
 		last_heartbeat_at = now() where id = $1 returning state, cert_serial, prev_cert_serial`,
-		hostID, int64(hb.FreeMemBytes), int64(hb.PoolFreeBytes), hb.Load1, int32(hb.RunningGuests), hb.Draining, int64(hb.PoolBytes), hb.PoolUnavailable, hb.SessionLocked).Scan(&state, &certSerial, &prevCertSerial)
+		hostID, int64(hb.FreeMemBytes), int64(hb.PoolFreeBytes), hb.Load1, int32(hb.RunningGuests), hb.Draining, int64(hb.PoolBytes), hb.PoolUnavailable, hb.SessionLocked, hb.MemoryShort, int64(hb.OtherProgramsBytes)).Scan(&state, &certSerial, &prevCertSerial)
 	if err != nil {
 		s.log.Error("heartbeat update failed", "event", "heartbeat", "host_id", hostID.String(), "err", err.Error())
 		return nil
@@ -1101,6 +1128,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetUpdateHold"
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return "SetWorkspaceBinary"
+	case *hostdv1.Command_SetLayer:
+		return "SetLayer"
 	case *hostdv1.Command_PrefetchBase:
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:

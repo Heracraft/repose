@@ -44,6 +44,8 @@ type port struct {
 	dispat  stack.NetworkDispatcher
 	closed  bool
 	txq     *txQueue
+	// conns ends each TCP connection of the guest's that the stack holds.
+	conns map[*func()]bool
 
 	rx, tx  atomic.Uint64 // guest view: rx what it received, tx what it sent
 	drops   atomic.Uint64 // frames refused before the rules: spoofed, not IPv4/ARP
@@ -295,6 +297,37 @@ func (p *port) inbound(frame []byte) {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(buffer.NewViewWithData(payload))})
 	d.DeliverNetworkPacket(eth.Type(), pkt)
 	pkt.DecRef()
+}
+
+// track keeps the way to end one of the guest's connections until the
+// returned func is called.
+func (p *port) track(end func()) (untrack func()) {
+	k := &end
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		go end() // the port went away while the far side was dialled
+		return func() {}
+	}
+	if p.conns == nil {
+		p.conns = map[*func()]bool{}
+	}
+	p.conns[k] = true
+	return func() { p.mu.Lock(); delete(p.conns, k); p.mu.Unlock() }
+}
+
+// endConns ends every connection of a port that goes away. The stack
+// holds a connection by its addresses on any NIC, so one left behind took
+// what a later port brought for the same addresses, answered on the NIC
+// that was gone, and left the guest with silence (DECISIONS I-2681).
+func (p *port) endConns() {
+	p.mu.Lock()
+	conns := p.conns
+	p.conns = nil
+	p.mu.Unlock()
+	for end := range conns {
+		(*end)()
+	}
 }
 
 func (p *port) guestIDLocked() string { p.mu.Lock(); defer p.mu.Unlock(); return p.guestID }

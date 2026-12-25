@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -136,6 +137,10 @@ type Project struct {
 	// base its next start boots, set by the base bump; nil when none.
 	GuestRuntime       string  `db:"guest_runtime"`
 	PendingBaseVersion *string `db:"pending_base_version"`
+	// LayerVersion and LayerFeatures are the core layer all of the machine
+	// runs, and what it can do (I-2689).
+	LayerVersion  *string  `db:"layer_version"`
+	LayerFeatures []string `db:"layer_features"`
 	// DiskHeldBytes is the bytes the project's volume holds, the figure
 	// the plan's disk counts (0019, DECISIONS I-585): the thin volume's
 	// allocated blocks from the newest sample, or the estimate a new
@@ -172,6 +177,10 @@ type Project struct {
 	// class. Written from the create's and the start's result and from
 	// samples; read only while the project is running.
 	VMSize *VMSize `db:"vm_size"`
+	// NamesFailed is whether the running machine could look up no name,
+	// as its host, one the account owns, last said (0093, DECISIONS
+	// I-2680). False whenever the project is not running.
+	NamesFailed bool `db:"names_failed"`
 	// CloneRepository is the GitHub repository the machine clones at its
 	// first start, owner/repo as GitHub spells it (0076, DECISIONS
 	// I-1968); nil for a machine whose checkout comes from a laptop.
@@ -195,6 +204,17 @@ func (v *VMSize) SizedDown() bool {
 	return v != nil && (v.VCPUs < v.FullVCPUs || v.MemMiB < v.FullMemMiB)
 }
 
+// CrashRetryCode is the last_error code of a crashed machine that its
+// host boots again by itself (DECISIONS I-2683).
+const CrashRetryCode = "machine_crashed"
+
+// ComesBack reports whether p is down and will run again without anybody
+// starting it: it keeps its place in the plan, and what stops machines
+// stops it (billing.ComesBackSQL).
+func (p *Project) ComesBack() bool {
+	return p.State == "error" && p.LastError != nil && strings.HasPrefix(*p.LastError, CrashRetryCode+":")
+}
+
 // HeldBytes is the bytes the plan's disk counts for p: the measured or
 // estimated figure, else the volume's size (DECISIONS I-585).
 func (p *Project) HeldBytes() int64 {
@@ -204,7 +224,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay, clone_repository, workspace_active_at`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, names_failed, agent_relay, clone_repository, workspace_active_at, layer_version, layer_features`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,
@@ -447,11 +467,16 @@ type BaseVersion struct {
 	KernelArm64SHA256    *string `db:"kernel_arm64_sha256"`
 	InitramfsArm64URL    *string `db:"initramfs_arm64_url"`
 	InitramfsArm64SHA256 *string `db:"initramfs_arm64_sha256"`
-	KernelVersion        *string `db:"kernel_version"`
-	ManifestURL          *string `db:"manifest_url"`
+	// The image's block list, on a base that has one (0096, I-2678).
+	BlocksAmd64URL    *string `db:"blocks_amd64_url"`
+	BlocksAmd64SHA256 *string `db:"blocks_amd64_sha256"`
+	BlocksArm64URL    *string `db:"blocks_arm64_url"`
+	BlocksArm64SHA256 *string `db:"blocks_arm64_sha256"`
+	KernelVersion     *string `db:"kernel_version"`
+	ManifestURL       *string `db:"manifest_url"`
 }
 
-const baseVersionCols = `version, nix_rev, changelog, released_at, security, created_at, format, image_amd64_url, image_amd64_sha256, kernel_amd64_url, kernel_amd64_sha256, initramfs_amd64_url, initramfs_amd64_sha256, image_arm64_url, image_arm64_sha256, kernel_arm64_url, kernel_arm64_sha256, initramfs_arm64_url, initramfs_arm64_sha256, kernel_version, manifest_url`
+const baseVersionCols = `version, nix_rev, changelog, released_at, security, created_at, format, image_amd64_url, image_amd64_sha256, kernel_amd64_url, kernel_amd64_sha256, initramfs_amd64_url, initramfs_amd64_sha256, image_arm64_url, image_arm64_sha256, kernel_arm64_url, kernel_arm64_sha256, initramfs_arm64_url, initramfs_arm64_sha256, blocks_amd64_url, blocks_amd64_sha256, blocks_arm64_url, blocks_arm64_sha256, kernel_version, manifest_url`
 
 // Guest runtimes (DECISIONS I-1462).
 const (
@@ -460,6 +485,10 @@ const (
 	// SettingDefaultGuestRuntime is the settings key a project create
 	// reads when the request names no runtime; absent means nix.
 	SettingDefaultGuestRuntime = "default_guest_runtime"
+	// SettingBaseInParts is the switch for a host's first machine starting on
+	// the part of its base image that is there (I-2693): "on", and off when
+	// absent or anything else.
+	SettingBaseInParts = "base_in_parts"
 )
 
 // NormalizeRuntime is the runtime a row carries, nix for anything but
@@ -483,11 +512,13 @@ func ImageArch(hostArch string) string {
 	return ""
 }
 
-// BaseFiles is one architecture's three files of an erofs base.
+// BaseFiles is one architecture's three files of an erofs base, and the
+// image's block list, which a base may lack.
 type BaseFiles struct {
 	RootfsURL, RootfsSHA256       string
 	KernelURL, KernelSHA256       string
 	InitramfsURL, InitramfsSHA256 string
+	BlocksURL, BlocksSHA256       string
 }
 
 // Files returns the base's files for an image arch (amd64, arm64), and
@@ -502,9 +533,9 @@ func (b *BaseVersion) Files(arch string) (BaseFiles, bool) {
 	var f BaseFiles
 	switch arch {
 	case "amd64":
-		f = BaseFiles{s(b.ImageAmd64URL), s(b.ImageAmd64SHA256), s(b.KernelAmd64URL), s(b.KernelAmd64SHA256), s(b.InitramfsAmd64URL), s(b.InitramfsAmd64SHA256)}
+		f = BaseFiles{s(b.ImageAmd64URL), s(b.ImageAmd64SHA256), s(b.KernelAmd64URL), s(b.KernelAmd64SHA256), s(b.InitramfsAmd64URL), s(b.InitramfsAmd64SHA256), s(b.BlocksAmd64URL), s(b.BlocksAmd64SHA256)}
 	case "arm64":
-		f = BaseFiles{s(b.ImageArm64URL), s(b.ImageArm64SHA256), s(b.KernelArm64URL), s(b.KernelArm64SHA256), s(b.InitramfsArm64URL), s(b.InitramfsArm64SHA256)}
+		f = BaseFiles{s(b.ImageArm64URL), s(b.ImageArm64SHA256), s(b.KernelArm64URL), s(b.KernelArm64SHA256), s(b.InitramfsArm64URL), s(b.InitramfsArm64SHA256), s(b.BlocksArm64URL), s(b.BlocksArm64SHA256)}
 	default:
 		return BaseFiles{}, false
 	}
@@ -671,12 +702,13 @@ const projectStateSet = `state = $2,
 		resting_since = case when $2 = 'running' then resting_since else null end,
 		resting_tier = case when $2 = 'running' then resting_tier else null end,
 		resting_tier_at = case when $2 = 'running' then resting_tier_at else null end,
-		vm_size = case when $2 = 'running' then vm_size else null end`
+		vm_size = case when $2 = 'running' then vm_size else null end,
+		names_failed = $2 = 'running' and names_failed`
 
 // SetProjectState updates state and the matching timestamp. With
 // SetProjectStateIfIdle it is the one place a project's state is
-// written, so it is the one place the resting marker and vm_size have to
-// be cleared.
+// written, so it is the one place the resting marker, vm_size and
+// names_failed have to be cleared.
 func SetProjectState(ctx context.Context, q Querier, id uuid.UUID, state string) error {
 	_, err := q.Exec(ctx, `update projects set `+projectStateSet+` where id = $1`, id, state)
 	return err
@@ -750,7 +782,7 @@ func GetAccountHostByName(ctx context.Context, q Querier, owner uuid.UUID, name 
 
 // ListHosts lists hosts in name order.
 func ListHosts(ctx context.Context, q Querier) ([]Host, error) {
-	return many[Host](ctx, q, "select "+hostCols+" from hosts order by name")
+	return many[Host](ctx, q, "select "+hostCols+" from hosts order by name, id")
 }
 
 // ListAccountHosts lists the hosts one account owns, oldest first, so a
@@ -772,6 +804,10 @@ type OpMark struct {
 	State        string
 	Step         int
 	ProjectState string
+	// BaseLine is the newest log line of a running start, which says how
+	// much of the machine's base image is on its host while the start waits
+	// for it (I-2677); "" for any other op. A create's lines are its log's.
+	BaseLine string
 }
 
 // GetOpMark reads an op's OpMark in one small query; the long-poll calls
@@ -779,7 +815,9 @@ type OpMark struct {
 func GetOpMark(ctx context.Context, q Querier, id uuid.UUID) (OpMark, error) {
 	var m OpMark
 	var ps *string
-	err := q.QueryRow(ctx, "select o.state, o.step, p.state from ops o left join projects p on p.id = o.project_id where o.id = $1", id).Scan(&m.State, &m.Step, &ps)
+	err := q.QueryRow(ctx, `select o.state, o.step, p.state,
+			case when o.kind = 'start' and o.state = 'running' then coalesce((select line from build_logs where op_id = o.id order by seq desc limit 1), '') else '' end
+		from ops o left join projects p on p.id = o.project_id where o.id = $1`, id).Scan(&m.State, &m.Step, &ps, &m.BaseLine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, db.ErrNotFound
 	}
@@ -969,6 +1007,12 @@ func Setting(ctx context.Context, q Querier, key string) (string, error) {
 	return v, err
 }
 
+// BaseInParts reports whether hosts are told of block lists now.
+func BaseInParts(ctx context.Context, q Querier) (bool, error) {
+	v, err := Setting(ctx, q, SettingBaseInParts)
+	return v == "on", err
+}
+
 // SetSetting upserts a settings value.
 func SetSetting(ctx context.Context, q Querier, key, value string) error {
 	_, err := q.Exec(ctx, "insert into settings (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value", key, value)
@@ -1043,4 +1087,13 @@ func ListWaiting(ctx context.Context, q Querier, now time.Time) ([]WaitlistEntry
 // newest invitation first.
 func ListWaitlist(ctx context.Context, q Querier) ([]WaitlistEntry, error) {
 	return many[WaitlistEntry](ctx, q, waitlistSQL+" order by q.position nulls last, w.invited_at desc nulls last, w.joined_at")
+}
+
+// LayerHas reports whether a machine's core layer names a feature word
+// (DECISIONS I-2689). known is false for a machine that runs its base's own
+// files, or of which no host has said: there the base's version decides.
+func LayerHas(ctx context.Context, q Querier, projectID uuid.UUID, word string) (has, known bool, err error) {
+	err = q.QueryRow(ctx, `select $2 = any(layer_features), layer_version is not null and layer_version not like 'base-%'
+		from projects where id = $1`, projectID, word).Scan(&has, &known)
+	return has && known, known, err
 }

@@ -7,24 +7,30 @@
 #   <out>/<version>/<arch>/rootfs.erofs   the Dockerfile's root, lz4hc level 9
 #   <out>/<version>/<arch>/manifest.json  version, arch, kernel_version,
 #                                         git_sha, sizes, sha256 of each file
+#   <out>/<version>/<arch>/rootfs.blocks  the hash of every block of rootfs.erofs
+#   <out>/<version>/<arch>/hot-*.zst      the blocks a boot and each agent read,
+#                                         so a host's first machine starts before
+#                                         it has the rest (--hot; DECISIONS I-2678)
 #   <out>/<version>/<arch>/SHA256SUMS
 #
-# guestd, repose-hook and repose-workspace are built from this checkout (CGO_ENABLED=0) and
+# guestd, repose-hook, repose-workspace and repose-hold are built from this checkout (CGO_ENABLED=0) and
 # stamped with its git SHA. The root is exported with buildx's tar output,
 # so no image is loaded into the Docker daemon.
 #
 # usage: build.sh [--arch amd64|arm64]... [--version YYYY.MM.DD.N] [--out DIR]
-#                 [--builder NAME]
+#                 [--builder NAME] [--hot]
 #   --arch     repeat for both; default both
 #   --version  default today's date, .1
 #   --out      default /mnt/nixstore/tmp/nonix-guest/out when that exists,
 #              else images/guest/out
+#   --hot      boot the image under QEMU, some minutes, and write rootfs.blocks
+#              and the packs; needs qemu-system-x86 and qemu-system-arm
 #   --builder  a buildx builder (a container builder whose state lives off
 #              the root disk, on a small dev box); default the current one
 # Needs: docker with buildx (binfmt for a foreign arch), go, mkfs.erofs,
 # fsck.erofs and dump.erofs (erofs-utils 1.9.4 or later: 1.7.1 writes an
 # image the guest kernel cannot read, DECISIONS I-1556), python3, jq,
-# sha256sum.
+# openssl, sha256sum.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,11 +39,13 @@ archs=()
 version=$(date -u +%Y.%m.%d).1
 out=""
 builder=()
+hot=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch) archs+=("$2"); shift ;;
     --version) version=$2; shift ;;
     --out) out=$2; shift ;;
+    --hot) hot=1 ;;
     --builder) builder=(--builder "$2"); shift ;;
     -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 64 ;;
@@ -87,8 +95,8 @@ for arch in "${archs[@]}"; do
   rm -rf "$work" "$dest"
   mkdir -p "$work/bin" "$dest"
 
-  echo "== $arch: guestd, repose-hook and repose-workspace ($sha)"
-  for b in guestd repose-hook repose-workspace; do
+  echo "== $arch: guestd, repose-hook, repose-workspace and repose-hold ($sha)"
+  for b in guestd repose-hook repose-workspace repose-hold; do
     (cd "$repo" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
       go build -trimpath -ldflags "-s -w -X main.version=$version+$sha" -o "$work/bin/$b" "./cmd/$b")
   done
@@ -109,6 +117,12 @@ for arch in "${archs[@]}"; do
   docker buildx build "${common[@]}" --target bundle --output "type=local,dest=$work/bundle" "$here"
   echo "== $arch: root filesystem"
   docker buildx build "${common[@]}" --target rootfs --output "type=tar,dest=$work/rootfs.tar" "$here"
+
+  # The core layer of this checkout says the same as the base (I-2687).
+  # The key is thrown away: nothing of this layer is published.
+  openssl ecparam -name prime256v1 -genkey -noout -out "$work/key.pem"
+  "$here/build-layer.sh" --version "$version" --arch "$arch" --key "$work/key.pem" --out "$work/layer" >/dev/null
+  python3 "$here/scripts/layer-same.py" "$work/rootfs.tar" "$work/layer/$arch/manifest.json"
 
   echo "== $arch: rootfs.erofs"
   # BuildKit's tar has no entry for the root directory, and mkfs.erofs then
@@ -164,6 +178,22 @@ for arch in "${archs[@]}"; do
     fi
     files=$(jq --arg f "$f" --argjson e "$entry" '. + {($f): $e}' <<<"$files")
   done
+  if [ "$hot" = 1 ]; then
+    echo "== $arch: what a first machine reads"
+    # A list only makes a first machine faster, so an image that cannot be
+    # recorded goes out without one, and the job says so.
+    if (cd "$repo" && go run ./images/guest/hot -arch "$arch" "$dest"); then
+      for p in "$dest"/rootfs.blocks "$dest"/hot-*.zst; do
+        f=${p##*/}
+        psum=$(sha256sum "$p" | cut -d' ' -f1)
+        printf '%s  %s\n' "$psum" "$f" >> "$dest/SHA256SUMS"
+        files=$(jq --arg f "$f" --arg s "$psum" --argjson z "$(stat -c %s "$p")" '. + {($f): {sha256: $s, size: $z}}' <<<"$files")
+      done
+    else
+      rm -f "$dest"/rootfs.blocks "$dest"/hot-*.zst
+      echo "::warning::$arch: no block list; a host's first machine waits for the whole image"
+    fi
+  fi
   jq -n --arg version "$version" --arg arch "$arch" --arg kv "$kv" --arg sha "$sha" --argjson files "$files" \
     '{version: $version, arch: $arch, kernel_version: $kv, git_sha: $sha, files: $files}' > "$dest/manifest.json"
   (cd "$dest" && sha256sum manifest.json >> SHA256SUMS)

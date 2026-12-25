@@ -1,0 +1,12 @@
+[Unit]
+Description=repose: one call from the host
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/run/repose/rw/services/.layer/port serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+OOMScoreAdjust=-900
+RuntimeMaxSec=180
+TimeoutStopSec=5

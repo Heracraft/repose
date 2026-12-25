@@ -13,7 +13,7 @@ The CLI runs on Linux and macOS, x86-64 or ARM64. On Windows, install it inside 
 curl -fsSL https://repose.run/install.sh | sh
 ```
 
-- It installs `~/.local/bin/repose` and adds that folder to your `PATH` if needed. Open a new terminal afterwards.
+- It installs `~/.local/bin/repose` and adds that folder to your `PATH` in bash, zsh or fish if needed. Then open a new terminal, or run the line it prints.
 - The script checks each release's signature and installs nothing if it doesn't match.
 
 To install it for every user, in `/usr/local/bin`:
@@ -60,7 +60,7 @@ Stop at any step that fails and tell me what it printed.
 
 The agent never sees a key.
 
-The install line that the dashboard's **Add a host** shows carries a key. Paste it into a terminal, never into an agent.
+The line that the dashboard's **Add a host** shows for a Linux machine carries a key. Paste it into a terminal, never into an agent.
 
 ## Shell completion
 
@@ -104,7 +104,7 @@ rm ~/.local/bin/repose
 
 `repose logout --purge` removes this laptop's login, SSH key and files, and revokes this laptop's SSH certificate. Your other devices stay logged in.
 
-On a host you own (a Mac mini or Linux box):
+On a host you own (a Mac mini or Linux machine):
 
 ```
 repose host rm NAME

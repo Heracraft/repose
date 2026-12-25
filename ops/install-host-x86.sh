@@ -54,6 +54,10 @@
 #   --force                with --uninstall, do it although it is
 #   --dry-run              print every step and change nothing
 set -euo pipefail
+# Do not inherit a strict shell umask (such as 077) through sudo: system
+# directories and installed helpers need 0755/0644, while secrets below
+# set 0700/0600 or `(umask 077 && ...)` explicitly (DECISIONS I-2735).
+umask 022
 
 # Cloud Hypervisor: the hosts' version, the upstream static build.
 CH_VERSION=53.0
@@ -222,7 +226,7 @@ kernel_fix_status() {
 # one too, and repose's x86 hosts were measured on 6.8 only.
 kernel_note() {
   local kver=$1 osid=$2 status=$3 note remedy
-  local what="through which code in one of your machines could take over this box"
+  local what="through which code in one of your machines could take over this machine"
   case $status in
     fixed) return ;;
     unfixed) note="warning: kernel $kver does not carry the fix for CVE-2026-99999, $what." ;;
@@ -247,7 +251,7 @@ kernel_note() {
 memory_note() {
   local mem=${1:-0}
   [ "$mem" -gt 0 ] && [ "$mem" -lt $((14 * 1024 * 1024 * 1024)) ] || return 0
-  echo "warning: this box has $(( (mem + 512 * 1024 * 1024) / 1024 / 1024 / 1024 )) GB of memory. Your machines will be slow; repose needs 16 GB."
+  echo "warning: this machine has $(( (mem + 512 * 1024 * 1024) / 1024 / 1024 / 1024 )) GB of memory. Your machines will be slow; repose needs 16 GB."
 }
 # ---- end of kernel check -------------------------------------------------
 
@@ -1237,7 +1241,7 @@ fi
 registered=0
 [ -s /var/lib/repose/hostd/host.json ] && registered=1
 if [ "$registered" = 1 ] && [ "$dry" = 0 ] && registration_stale /var/lib/repose/hostd/host.json "$join"; then
-  die "this box is still set up as the repose host you removed, so it cannot join as a new one. Run this installer with --uninstall, then this same line again."
+  die "this machine is still set up as the repose host you removed, so it cannot join as a new one. Run this installer with --uninstall, then this same line again."
 fi
 if [ -z "$join" ] && [ "$registered" = 0 ]; then
   die "--join is missing: pass the argument \`repose host add\` printed."
@@ -1310,6 +1314,71 @@ else
 fi
 say "machine: $PRETTY_NAME, kernel $kver, uplink $uplink, guests on $pool_where"
 
+# ---- the first machine's Ubuntu ------------------------------------------
+# It is 3 GB and the first machine waits for it, so it starts here, beside
+# everything below (DECISIONS I-2676). hostd copies what has arrived into
+# files of its own, checks what it wrote and downloads the rest, so nothing
+# here is checked, and nothing that fails here stops the install.
+PUBLIC_API=https://api.repose.run/v1
+base_seed=/var/lib/repose/base-seed
+base_seed_pid=""
+start_base_seed() {
+  local json url sha blocks bsum free
+  if [ "$dry" = 1 ]; then
+    echo "would: start to download the first machine's Ubuntu to $base_seed"
+    return 0
+  fi
+  compgen -G "/var/lib/repose/images/*/rootfs.erofs" >/dev/null && return 0
+  json=$(curl -fsS --max-time 10 "$PUBLIC_API/public/base?arch=amd64" 2>/dev/null | tr -d '\n') || return 0
+  url=$(sed -nE 's/.*"url": *"(https:[^"]+)".*/\1/p' <<<"$json")
+  sha=$(sed -nE 's/.*"sha256": *"([0-9a-f]{64})".*/\1/p' <<<"$json")
+  [ -n "$url" ] && [ -n "$sha" ] || return 0
+  blocks=$(sed -nE 's/.*"blocks_url": *"(https:[^"]+rootfs[.]blocks)".*/\1/p' <<<"$json")
+  bsum=$(sed -nE 's/.*"blocks_sha256": *"([0-9a-f]{64})".*/\1/p' <<<"$json")
+  install -d -m 0755 /var/lib/repose
+  # A copy here and one in hostd's own files, for a minute.
+  free=$(df --output=avail -BG /var/lib/repose | tail -1 | tr -dc 0-9)
+  [ "${free:-0}" -ge 12 ] || return 0
+  install -d -m 0700 "$base_seed"
+  # hostd deletes it when it has a base. Should this install be given up, or
+  # hostd be an older one, systemd's daily clean-up does after a day.
+  printf 'e %s 0700 root root 1d\n' "$base_seed" >/etc/tmpfiles.d/repose-base-seed.conf
+  # One connection, so the file is at any moment a start of the whole one.
+  # Over the size of a release asset it is published in parts, and a part
+  # that breaks off ends it: the next must not follow a hole.
+  (
+    c=""
+    trap '[ -z "$c" ] || kill "$c" 2>/dev/null; exit 0' TERM
+    get() { curl -fsSL "$1" >>"$base_seed/$2.pieces" 2>/dev/null & c=$!; wait "$c"; }
+    # First what a machine reads first: the block list's first line names a
+    # pack for a boot and one for each agent (DECISIONS I-2678).
+    if [ -n "$blocks" ] && [ -n "$bsum" ]; then
+      : >"$base_seed/$bsum.pieces"
+      if get "$blocks" "$bsum"; then
+        while read -r file sum; do
+          : >"$base_seed/$sum.pieces"
+          get "${blocks%rootfs.blocks}$file" "$sum" || true
+        done < <(head -n 1 "$base_seed/$bsum.pieces" | grep -aoE '"file":"[A-Za-z0-9._-]+","sha256":"[0-9a-f]{64}"' | sed -E 's/"file":"([^"]+)","sha256":"([^"]+)"/\1 \2/' | head -n 8)
+      fi
+    fi
+    : >"$base_seed/$sha.pieces"
+    if ! get "$url" "$sha" && [ ! -s "$base_seed/$sha.pieces" ]; then
+      n=0
+      while get "$url.part$n" "$sha"; do n=$((n + 1)); done
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  base_seed_pid=$!
+}
+stop_base_seed() {
+  [ -n "$base_seed_pid" ] || return 0
+  kill "$base_seed_pid" 2>/dev/null || true
+  wait "$base_seed_pid" 2>/dev/null || true
+  base_seed_pid=""
+}
+if [ "$fleet" = 0 ] && [ "$registered" = 0 ]; then
+  start_base_seed
+fi
+
 # ---- packages ------------------------------------------------------------
 if [ "$fleet" = 1 ]; then
   if ! [[ $park_write_rate =~ ^[0-9]+$ ]] || [ "$park_write_rate" -lt 10 ] || [ "$park_write_rate" -gt 5000 ]; then
@@ -1318,8 +1387,14 @@ if [ "$fleet" = 1 ]; then
 fi
 packages=(lvm2 thin-provisioning-tools nftables wireguard-tools iproute2 util-linux
   e2fsprogs zstd curl ca-certificates jq openssl unzip)
+# What a frozen machine's memory is saved with (DECISIONS I-2721).
+packages+=(cryptsetup-bin btrfs-progs)
 if [ "$fleet" = 1 ]; then
-  packages+=(cryptsetup btrfs-progs ethtool gnupg)
+  packages+=(cryptsetup ethtool gnupg)
+elif [ "$(cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null)" = 2 ]; then
+  # The library systemd-creds reaches a TPM 2.0 with; on Debian and Ubuntu
+  # alike this package brings it.
+  packages+=(tpm2-tools)
 fi
 missing=()
 for p in "${packages[@]}"; do
@@ -1349,8 +1424,9 @@ memory_note=""
 [ "$uninstall" = 1 ] || prepare_install
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'stop_base_seed; rm -rf "$tmp"' EXIT
 
+# ---- file and loop helpers (ops/install-host-x86-test sources this block) ---
 # install_file MODE DEST: stdin to DEST when it differs; prints which.
 changed=()
 skip_fleet_overrides=0
@@ -1369,12 +1445,24 @@ fleet_override_dest() {
   return 1
 }
 install_file() {
-  local mode=$1 dest=$2 new=$tmp/new
+  local mode=$1 dest=$2 new=$tmp/new dir dir_mode
   if [ "$skip_fleet_overrides" = 1 ] && fleet_override_dest "$dest"; then
     cat > /dev/null
     return 0
   fi
   cat > "$new"
+  dir=$(dirname "$dest")
+  if [ -d "$dir" ]; then
+    dir_mode=$(stat -c %a "$dir")
+    if [ $(( 8#$dir_mode & 8#055 )) -ne $(( 8#055 )) ]; then
+      if [ "$dry" = 1 ]; then
+        echo "would: chmod 0755 $dir"
+      else
+        echo "==> chmod 0755 $dir"
+        chmod 0755 "$dir"
+      fi
+    fi
+  fi
   if [ -f "$dest" ] && cmp -s "$new" "$dest" && [ "$(stat -c %a "$dest")" = "${mode#0}" ]; then
     return 0
   fi
@@ -1384,10 +1472,28 @@ install_file() {
     return 0
   fi
   echo "==> write $dest"
-  mkdir -p "$(dirname "$dest")"
+  install -d -m 0755 "$dir"
   install -m "$mode" "$new" "$dest.repose-new"
   mv -f "$dest.repose-new" "$dest"
 }
+# tighten_loop_file PATH: guests.img backs vg-guests (every guest's disk), so
+# it must stay 0600 even under global umask 022 (DECISIONS I-2735).
+tighten_loop_file() {
+  local path=$1
+  if [ -f "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %a "$path")" != 600 ]; then
+    step "restrict $path to 0600" -- chmod 0600 "$path"
+  fi
+}
+create_loop_file() {
+  local path=$1 gib=$2
+  if [ ! -e "$path" ]; then
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    step "make $path, ${gib} GiB, sparse" -- bash -c 'mkdir -p "$(dirname "$1")" && (umask 077 && truncate -s "$2G" "$1") && chmod 0600 "$1"' _ "$path" "$gib"
+  else
+    tighten_loop_file "$path"
+  fi
+}
+# ---- end of file and loop helpers ----------------------------------------
 # fetch_verified URL SHA256 DEST MODE
 fetch_verified() {
   local url=$1 sum=$2 dest=$3 mode=$4
@@ -1426,7 +1532,10 @@ sock=/var/lib/repose/guests/$id/ch.sock
 # A guest whose memory a freeze is saving, or has saved, is never
 # resumed: a snapshotted VM's virtio-fs stops answering (I-652, I-1818).
 # Its hypervisor ends as it is, and the save holds its memory.
-[ -e "/var/lib/repose/hostd/rest/$id.json" ] && exit 0
+# One whose save it was woken from and has not answered yet runs, and is
+# asked to power off like any other (I-2733).
+rec=/var/lib/repose/hostd/rest/$id.json
+[ -e "$rec" ] && ! grep -q '"state": "resumed"' "$rec" && exit 0
 # A guest the idle pause left resting cannot service the ACPI event
 # (I-818, I-824): resume it first; on a running VM this is refused and
 # harmless.
@@ -3440,6 +3549,12 @@ uninstall_host() {
     # shellcheck disable=SC2086 # one unit name a word
     step "stop the machines on this host" -- quiet systemctl stop $guests
   fi
+  # After them, what served an Ubuntu image that was still arriving.
+  guests=$(systemctl list-units --all --plain --no-legend 'repose-base-*' 2>/dev/null | awk '{ print $1 }')
+  if [ -n "$guests" ]; then
+    # shellcheck disable=SC2086 # one unit name a word
+    step "stop the download of Ubuntu" -- quiet systemctl stop $guests
+  fi
   local mounts
   mounts=$(findmnt -rn -o TARGET 2>/dev/null | grep -E '^(/var/lib/repose|/run/repose)(/|$)' | sort -r || true)
   for f in $mounts; do
@@ -3465,7 +3580,7 @@ uninstall_host() {
       done
       ip link del br-guests'
   fi
-  for f in "inet repose" "bridge repose"; do
+  for f in "inet repose" "bridge repose" "inet repose_dns"; do
     # shellcheck disable=SC2086 # family and name, two words
     if command -v nft >/dev/null && nft list table $f >/dev/null 2>&1; then
       # shellcheck disable=SC2086
@@ -3498,6 +3613,7 @@ uninstall_host() {
     step "unload /etc/apparmor.d/repose-virtiofsd" -- quiet apparmor_parser -R /etc/apparmor.d/repose-virtiofsd
   fi
   local gone=()
+  files+=(/etc/tmpfiles.d/repose-base-seed.conf)
   for f in "${files[@]}"; do
     [ -e "$f" ] && gone+=("$f")
   done
@@ -3757,6 +3873,7 @@ fi
 if vgs vg-guests >/dev/null 2>&1 && lvs vg-guests/thin >/dev/null 2>&1; then
   say "guest pool: vg-guests/thin present"
   if [ -n "$loop_file" ] && [ -e "$loop_file" ]; then
+    tighten_loop_file "$loop_file"
     printf 'REPOSE_POOL_FILE=%s\n' "$loop_file" | install_file 0644 /etc/repose/pool.env
     step "enable the pool's loop device at boot" -- systemctl enable repose-guest-loop.service
     if [ -n "$size" ] && [ "$size" -gt "$(gib_of "$(stat -c %s "$loop_file")")" ]; then
@@ -3770,10 +3887,7 @@ if vgs vg-guests >/dev/null 2>&1 && lvs vg-guests/thin >/dev/null 2>&1; then
 elif [ -n "$device" ]; then
   step "make vg-guests and its thin pool on $device" -- /usr/local/lib/repose/repose-pool-create "$device"
 else
-  if [ ! -e "$loop_file" ]; then
-    # shellcheck disable=SC2016 # expanded by the inner bash
-    step "make $loop_file, ${size} GiB, sparse" -- bash -c 'mkdir -p "$(dirname "$1")" && truncate -s "$2G" "$1"' _ "$loop_file" "$size"
-  fi
+  create_loop_file "$loop_file" "$size"
   printf 'REPOSE_POOL_FILE=%s\n' "$loop_file" | install_file 0644 /etc/repose/pool.env
   step "attach $loop_file at every boot" -- systemctl enable --now repose-guest-loop.service
   if [ "$dry" = 1 ]; then
@@ -3827,6 +3941,17 @@ else
   else
     systemctl start repose-zram.service || say "warning: no compressed swap (zram): guests that overflow memory are stopped rather than slowed"
     systemctl start repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service repose-host-net.service
+  fi
+  # hostd goes on from what has arrived, and deletes it. One that does not
+  # know how leaves it, so then it goes here.
+  stop_base_seed
+  if [ -d "$base_seed" ]; then
+    if /usr/local/bin/hostd --max-ops=invalid 2>&1 | grep -qE '^[[:space:]]+-public-api([[:space:]]|$)'; then
+      install -d -m 0700 /var/lib/repose/hostd
+      (umask 077 && printf '{"dir":"%s","uid":0}\n' "$base_seed" >/var/lib/repose/hostd/base-seed.json)
+    else
+      rm -rf -- "$base_seed"
+    fi
   fi
   systemctl start --no-block repose-register.service
   restart_hostd=0

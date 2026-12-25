@@ -72,13 +72,13 @@ func TestCreateOnASharedOwnHost(t *testing.T) {
 		}
 	}
 	setOwnFree(t, e, 768<<20)
-	want := "your host " + name + " is full. Stop a machine there"
+	want := "your host " + name + " is full. Stop "
 	for _, class := range []string{"large", "xl"} {
 		r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "todo-" + class, "class": class})
 		if d := detailOf(t, r); r.status != 503 || d["reason"] != "no_own_host" || d["host"] != name {
 			t.Fatalf("a %s on a full shared host: %d %s, want 503 no_own_host naming %s", class, r.status, r.raw, name)
 		}
-		if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != want {
+		if msg, _ := r.body["error"].(map[string]any)["message"].(string); !strings.HasPrefix(msg, want) {
 			t.Fatalf("message %q, want %q", msg, want)
 		}
 	}

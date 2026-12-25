@@ -2,13 +2,17 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/api/hostmgr"
 	"github.com/heracraft/repose/internal/api/resting"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/ca/sshca"
@@ -238,12 +242,115 @@ func (s *Server) internalSessions(w http.ResponseWriter, r *http.Request) error 
 	return nil
 }
 
+// internalHosts is the edge's WireGuard peer list. With `wait` the answer
+// also names a version, and an ask whose `since` is that version is held
+// until the list changes or wait passes, so the edge knows a host at once
+// (DECISIONS I-2734). Without it, as an older edge asks, it is the bare
+// list.
 func (s *Server) internalHosts(w http.ResponseWriter, r *http.Request) error {
-	hosts, err := store.ListHosts(r.Context(), s.d.Pool)
+	v := r.URL.Query().Get("wait")
+	if v == "" {
+		rows, _, err := s.edgePeers(r.Context(), s.d.Pool)
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, rows)
+		return nil
+	}
+	wait, err := time.ParseDuration(v)
+	if err != nil || wait < 0 {
+		return errf("invalid", "wait is not a duration")
+	}
+	rows, version, err := s.waitEdgePeers(r.Context(), r.URL.Query().Get("since"), min(wait, edgePeersWaitMax))
 	if err != nil {
 		return err
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"version": version, "hosts": rows})
+	return nil
+}
+
+// edgePeersWaitMax caps how long one ask is held. A change nobody
+// announced (a join token that ran out) is found when it ends.
+// edgePeersWaitersMax caps concurrent held asks so a burst of edge
+// requests cannot exhaust the Postgres pool (MaxConns = 16).
+const (
+	edgePeersWaitMax    = 25 * time.Second
+	edgePeersWaitersMax = 4
+)
+
+// waitEdgePeers reads the list, and while it is the one since names, waits
+// for hostmgr.NotifyPeers. It listens before it reads, so a change between
+// the two is not missed. The connection is closed at the end, because one
+// given back would go on listening or carry buffered notifications.
+func (s *Server) waitEdgePeers(ctx context.Context, since string, wait time.Duration) ([]map[string]any, string, error) {
+	if since == "" || wait == 0 || s.draining.Load() {
+		return s.edgePeers(ctx, s.d.Pool)
+	}
+	if s.peerWaiters.Add(1) > edgePeersWaitersMax {
+		s.peerWaiters.Add(-1)
+		return s.edgePeers(ctx, s.d.Pool)
+	}
+	defer s.peerWaiters.Add(-1)
+	end := time.Now().Add(wait)
+	conn, err := s.d.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer ccancel()
+		_ = conn.Conn().Close(cctx) // it only listened
+		conn.Release()
+	}()
+	if _, err := conn.Exec(ctx, "listen "+hostmgr.PeersChannel); err != nil {
+		return nil, "", err
+	}
+	drain := s.drainSignal()
+	for {
+		rows, version, err := s.edgePeers(ctx, conn)
+		if err != nil || version != since || s.draining.Load() || !time.Now().Before(end) {
+			return rows, version, err
+		}
+		wctx, cancel := context.WithDeadline(ctx, end)
+		stopDrain := make(chan struct{})
+		if drain != nil {
+			go func() {
+				select {
+				case <-drain:
+					cancel()
+				case <-wctx.Done():
+				}
+				close(stopDrain)
+			}()
+		} else {
+			close(stopDrain)
+		}
+		_, err = conn.Conn().WaitForNotification(wctx)
+		cancel()
+		<-stopDrain
+		if err != nil {
+			if s.draining.Load() && ctx.Err() == nil {
+				return rows, version, nil
+			}
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+				// Re-read once at the deadline so an unannounced change
+				// (an expired join token) leaves at 25 s instead of 50.
+				return s.edgePeers(ctx, conn)
+			}
+			return nil, "", err
+		}
+	}
+}
+
+// edgePeers is the list and its version, which moves with what the edge
+// acts on and not with a host's heartbeats.
+func (s *Server) edgePeers(ctx context.Context, q store.Querier) ([]map[string]any, string, error) {
+	hosts, err := store.ListHosts(ctx, q)
+	if err != nil {
+		return nil, "", err
+	}
 	out := []map[string]any{}
+	sum := sha256.New()
 	now := time.Now()
 	for _, h := range hosts {
 		// A host with a public key is a peer, registered or not: a host
@@ -267,9 +374,9 @@ func (s *Server) internalHosts(w http.ResponseWriter, r *http.Request) error {
 			row["guest_cidr"] = h.GuestCIDR.String()
 		}
 		out = append(out, row)
+		_, _ = fmt.Fprintln(sum, h.ID, *h.WGPubkey, row["wg_ip"], row["guest_cidr"], h.State == "retired") // a hash never fails
 	}
-	writeJSON(w, http.StatusOK, out)
-	return nil
+	return out, hex.EncodeToString(sum.Sum(nil)[:8]), nil
 }
 
 func (s *Server) internalGatewayCerts(w http.ResponseWriter, r *http.Request) error {

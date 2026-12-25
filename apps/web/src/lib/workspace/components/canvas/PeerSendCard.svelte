@@ -110,27 +110,6 @@
 		gap: 6px;
 	}
 
-	.peer-send-md {
-		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--ws-ink-2);
-	}
-
-	.peer-send-md :global(p) {
-		margin: 0 0 6px;
-		font-size: inherit;
-		line-height: inherit;
-		color: inherit;
-	}
-
-	.peer-send-md :global(p:last-child) {
-		margin-bottom: 0;
-	}
-
-	.peer-send-md :global(code) {
-		font-size: var(--ws-text-xs);
-	}
-
 	.peer-send-error {
 		margin: 0;
 		color: var(--hk-err);

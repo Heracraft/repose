@@ -26,6 +26,7 @@
 		GitFileChange,
 		ThreadCheckpointsResponse
 	} from '$lib/workspace/types';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 
 	interface TreeFolderNode {
 		kind: 'dir';
@@ -1134,24 +1135,17 @@
 			{/if}
 
 			{#if canSplit}
-				<div class="ws-seg-mini" role="group" aria-label="Diff layout">
-					<button
-						type="button"
-						class="ws-seg-mini-btn ws-interactive"
-						aria-pressed={effectiveViewMode === 'unified'}
-						onclick={() => (viewMode = 'unified')}
-					>
-						Unified
-					</button>
-					<button
-						type="button"
-						class="ws-seg-mini-btn ws-interactive"
-						aria-pressed={effectiveViewMode === 'split'}
-						onclick={() => (viewMode = 'split')}
-					>
-						Split
-					</button>
-				</div>
+				<SegmentedControl
+					size="sm"
+					role="group"
+					ariaLabel="Diff layout"
+					value={effectiveViewMode}
+					options={[
+						{ value: 'unified' as const, label: 'Unified' },
+						{ value: 'split' as const, label: 'Split' }
+					]}
+					onchange={(v) => (viewMode = v)}
+				/>
 			{/if}
 
 			<button
@@ -2062,42 +2056,15 @@
 		color: var(--ws-toggle-active-ink, var(--ws-ink));
 	}
 
-	.ws-seg-mini {
-		display: inline-flex;
-		align-items: center;
-		height: var(--ws-btn-sm-h, 28px);
-		box-sizing: border-box;
-		padding: 2px;
-		gap: 2px;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-hairline);
-	}
-
-	.ws-seg-mini-btn {
-		height: calc(var(--ws-btn-sm-h, 28px) - 4px);
-		padding: 0 8px;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		cursor: pointer;
-	}
-
-	.ws-seg-mini-btn[aria-pressed='true'] {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	@media (hover: hover) and (pointer: fine) {
-		.ws-tool-icon:hover,
+		.ws-tool-icon:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+			border-color: var(--ws-border-hover);
+		}
 		.ws-files-trigger:hover,
 		.ws-diff-picker-btn:hover {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 			border-color: var(--ws-border-hover);
 		}
@@ -2110,9 +2077,6 @@
 		}
 		.ws-wrap-btn[aria-pressed='true']:hover {
 			border-color: var(--ws-accent);
-		}
-		.ws-seg-mini-btn:hover {
-			color: var(--ws-ink);
 		}
 	}
 
@@ -2852,7 +2816,7 @@
 		padding: 10px 12px;
 		border: 1px solid var(--hk-border);
 		border-radius: 10px;
-		background: var(--ws-chrome-bg);
+		background: var(--ws-elevated-bg);
 		font-family: var(--hk-font-sans);
 		z-index: 2;
 	}

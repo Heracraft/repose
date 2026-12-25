@@ -252,6 +252,10 @@ type Project struct {
 	// of the account's own to finish installing (DECISIONS I-1700).
 	// Absent from older apis, which refused the create instead.
 	WaitingForHost *ProjectWaitingForHost `json:"waiting_for_host,omitempty"`
+	// NamesFailed is set while a running machine on a host of the account's
+	// own can look up no name (DECISIONS I-2680). Absent from older apis,
+	// and from hosts whose hostd does not look.
+	NamesFailed bool `json:"names_failed,omitempty"`
 	// VM is what a running machine's VM got and what it gets with its
 	// host to itself, from a host that sizes each start to what its
 	// running machines leave (a Mac, DECISIONS I-1680). Absent from older
@@ -371,6 +375,11 @@ type Op struct {
 	Version      string `json:"version,omitempty"`
 	Phase        string `json:"phase,omitempty"`
 	ProjectState string `json:"project_state,omitempty"`
+	// BaseDownload is how much of the machine's Ubuntu is on its host while
+	// a start waits for it (I-2677); a create says it in its log.
+	BaseDownload *struct {
+		Percent int `json:"percent"`
+	} `json:"base_download,omitempty"`
 	// RebootRequired is set on a config op whose revision changes the
 	// kernel of a running machine: built, not switched to.
 	RebootRequired bool `json:"reboot_required,omitempty"`

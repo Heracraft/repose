@@ -218,6 +218,9 @@ func newRootCmd(version string) *cobra.Command {
 		if g.verbose {
 			setVerbose(os.Stderr)
 		}
+		if onAppleSilicon() {
+			sweepMacBase()
+		}
 		if err := refuseProjectFlag(cmd); err != nil {
 			return err
 		}

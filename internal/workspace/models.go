@@ -55,6 +55,8 @@ const (
 	// agyDirectLibexecBin is the guest image's direct agy shim that skips bash
 	// wrapper setup and devshell loading when running non-interactive probes.
 	agyDirectLibexecBin = "/usr/local/libexec/repose/agents/agy"
+	// agyWrapperBin is that wrapper, the agy a guest's PATH finds.
+	agyWrapperBin = "/usr/local/bin/agy"
 )
 
 type agentSpec struct {
@@ -145,6 +147,14 @@ func (md *ModelDiscovery) Warm(ctx context.Context) {
 		ctx = context.Background()
 	}
 	_ = md.Discover(ctx)
+}
+
+// saved reports whether an earlier daemon left its list on the disk.
+func (md *ModelDiscovery) saved() bool {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	md.loadDiskCacheLocked(md.nowFn())
+	return md.hasCached || md.seededFromDisk && len(md.lastGood) > 0
 }
 
 // Invalidate clears the cached model snapshot so the next Discover re-probes
@@ -644,7 +654,9 @@ func (md *ModelDiscovery) probeOpenCode(ctx context.Context) ([]AgentModelOption
 	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
 	defer cancel()
 
-	out, err := md.runCmdFn(probeCtx, "opencode", "models")
+	// A private server: without the flag this leaves OpenCode's background
+	// service running, which goes on with sessions it finds unfinished (I-2669).
+	out, err := md.runCmdFn(probeCtx, "opencode", "--standalone", "models")
 	if err != nil {
 		return nil, cfgModel, false
 	}
@@ -1380,6 +1392,10 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 func resolveProbeBin(bin string) string {
 	if bin == "agy" {
+		// Another agy earlier on the PATH is the one a turn runs.
+		if found, err := exec.LookPath(bin); err == nil && found != agyWrapperBin {
+			return bin
+		}
 		if st, err := os.Stat(agyDirectLibexecBin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 			return agyDirectLibexecBin
 		}

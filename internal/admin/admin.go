@@ -45,6 +45,8 @@ type Env struct {
 	// WorkspacePubKeyPEM overrides workspaceupdate.ReleasePubKeyPEM for
 	// `workspace publish` signature verification (tests).
 	WorkspacePubKeyPEM string
+	// LayerKeys overrides layer.TrustedKeys for `layer publish` (tests).
+	LayerKeys []string
 	// HTTPClient overrides the HTTP client used by `workspace publish` (tests).
 	HTTPClient *http.Client
 	pool       *db.Pool
@@ -81,7 +83,8 @@ const Usage = `repose-admin <command> [args]
   base      publish --rev SHA40 --changelog TEXT [--version V] [--security] [--repo URL] [--branch main] [--unverified-rev] | release ... | list | status V | rollback V
             publish --format erofs --amd64-url U --amd64-sha256 H --amd64-kernel-url U --amd64-kernel-sha256 H --amd64-initramfs-url U --amd64-initramfs-sha256 H
                     [the same six for arm64] --kernel-version K --manifest-url U --changelog TEXT [--version V] [--security] (I-1464)
-  settings  get KEY | set KEY VALUE | list   (default_guest_runtime nix|erofs, I-1462)
+  settings  get KEY | set KEY VALUE | list   (default_guest_runtime nix|erofs, I-1462;
+            base_in_parts on|off: a customer host's first machine starts on part of its image, I-2693)
   ca        init | show | rotate [--user] [--host] | sign-host --principal P... --pubkey FILE | sign-client --name NAME [--operator] [--csr FILE] [--out DIR]
             sign-server --name NAME[,NAME...] [--ttl 43800h] [--csr FILE] [--out DIR]
   operator-cert --pubkey FILE [--ttl 8h] [--name NAME]
@@ -95,6 +98,8 @@ const Usage = `repose-admin <command> [args]
             (the signed channel owned hosts update from, I-2064)
   workspace publish --manifest-url URL [--percent 100] [--security] [--allow-downgrade] | status
             (zero-restart repose-workspace binary hot-swaps, I-2096)
+  layer     first HANDLE... | publish VERSION [--security] [--force-after 24h] | everyone [--now] | revert | halt REASON | resume | floor VERSION | status
+            (what repose ships into running machines: the first accounts for 24 h, then everyone, I-2689)
   version
 `
 
@@ -162,6 +167,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.settingsCmd(ctx, rest)
 	case "rollout":
 		return e.rolloutCmd(ctx, rest)
+	case "layer":
+		return e.layerCmd(ctx, rest)
 	case "workspace":
 		return e.workspaceCmd(ctx, rest)
 	}

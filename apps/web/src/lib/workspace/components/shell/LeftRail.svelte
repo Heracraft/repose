@@ -5,6 +5,7 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Logo from '$lib/components/Logo.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
 	import {
 		countActiveThreadsForMachine,
@@ -2493,21 +2494,13 @@
 			}}
 			onclick={() => handleMachineHeaderClick(machine, mSlice.totalCount)}
 		>
-			{#if frozen || stateTag === 'Thawing' || paused || stateTag === 'Resuming' || stopped || machine.state === 'error' || machine.state !== 'running'}
-				<span class="rail-machine-glyph" aria-hidden="true">
-					{#if frozen || stateTag === 'Thawing'}
-						<span class="rail-ice"><Snowflake size={12} /></span>
-					{:else if paused || stateTag === 'Resuming'}
-						<span class="ws-dot-paused"></span>
-					{:else if stopped}
-						<span class="ws-dot-stopped"></span>
-					{:else if machine.state === 'error'}
-						<span class="ws-dot-err"></span>
-					{:else}
-						<span class="ws-arc-spinner"></span>
-					{/if}
-				</span>
-			{/if}
+			<MachineStatusGlyph
+				{machine}
+				snowflakeSize={12}
+				override={stateTag === 'Thawing' ? 'frozen' : stateTag === 'Resuming' ? 'paused' : undefined}
+				iceClass="rail-ice"
+				class="rail-machine-glyph"
+			/>
 
 			<span class="rail-machine-name" class:is-muted={frozen || paused || stopped}>
 				{machine.slug}
@@ -4876,7 +4869,7 @@
 		padding: 0 6px;
 		border: 1px solid var(--ws-accent);
 		border-radius: 4px;
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);

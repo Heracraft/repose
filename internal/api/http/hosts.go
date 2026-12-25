@@ -172,6 +172,9 @@ func (s *Server) hostRoom(r *http.Request, h *store.Host, row map[string]any) er
 	if err := s.d.Pool.QueryRow(r.Context(), "select session_locked from hosts where id = $1", h.ID).Scan(&locked); err == nil && locked {
 		row["locked"] = true
 	}
+	if err := s.hostMemoryShort(r, h.ID, row); err != nil {
+		return err
+	}
 	if hostArch(h) == "aarch64" && h.VCPUs > 0 && !own {
 		row["running_limit"] = max((h.VCPUs-2)/nestedOwnedVCPUs, 1)
 	}
@@ -192,6 +195,38 @@ func (s *Server) hostRoom(r *http.Request, h *store.Host, row map[string]any) er
 		}
 		row["room_bytes"] = max(h.MemBytes-macReserveBytes-held, 0)
 	}
+	return nil
+}
+
+// hostMemoryShort adds `memory_short` to a Mac that is swapping for want
+// of memory (DECISIONS I-2698), with the machine that holds the most of it
+// by its newest sample: what a user can stop to get the Mac back. One
+// frozen since that sample holds nothing and is left out. When the Mac's
+// other programs hold more than any machine, it says that instead:
+// stopping a machine is then not the way out.
+func (s *Server) hostMemoryShort(r *http.Request, hostID uuid.UUID, row map[string]any) error {
+	var short bool
+	var slug *string
+	var held *int64
+	var others int64
+	err := s.d.Pool.QueryRow(r.Context(), `select h.memory_short, h.other_programs_bytes, m.slug, m.held from hosts h
+		  left join lateral (select p.slug, least(l.mem_rss, (p.vm_size->>'mem_mib')::bigint << 20) held from projects p
+		    join lateral (select mem_rss from meter_samples where project_id = p.id order by ts desc limit 1) l on true
+		   where p.host_id = h.id and p.destroyed_at is null and p.state = 'running' and l.mem_rss > 0
+		     and not (p.resting_since is not null and coalesce(p.resting_tier, '') = 'frozen' and p.resting_tier_at >= p.resting_since)
+		   order by 2 desc, 1 limit 1) m on true
+		 where h.id = $1`, hostID).Scan(&short, &others, &slug, &held)
+	if err != nil || !short {
+		return err
+	}
+	v := map[string]any{}
+	switch {
+	case held != nil && slug != nil && *held >= others:
+		v["most_held_by"], v["most_held_bytes"] = *slug, *held
+	case others > 0:
+		v["other_programs_bytes"] = others
+	}
+	row["memory_short"] = v
 	return nil
 }
 
@@ -276,7 +311,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 	}
 	name := strings.TrimSpace(body.Name)
 	if name != "" && !hostNameRe.MatchString(name) {
-		return withDetail(errf("invalid", "a host name is lower-case letters, digits and dashes, at most 32 characters, like home-box"),
+		return withDetail(errf("invalid", "a host name is lower-case letters, digits and dashes, at most 32 characters, like home-server"),
 			map[string]any{"reason": "name"})
 	}
 	allowed, err := s.hostsAllowed(r, u)
@@ -479,6 +514,9 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 		if _, err := tx.Exec(r.Context(), `update hosts set state = 'retired', draining = true,
 		    cert_serial = null, prev_cert_serial = null, join_token_hash = null, running_guests = 0
 		  where id = $1`, h.ID); err != nil {
+			return err
+		}
+		if err := hostmgr.NotifyPeers(r.Context(), tx); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(r.Context(), `update snapshots set gone_with_host = $2

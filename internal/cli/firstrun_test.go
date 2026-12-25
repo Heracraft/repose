@@ -65,10 +65,10 @@ func firstRunStubs(t *testing.T, answers ...string) (asked *[]string, opened *[]
 const firstRunQuestionToday = "Where should todo-app run?\n" +
 	"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
 	"  2. Your own hardware: $10/month\n" +
-	"     on a Linux box or Mac mini you leave on\n"
+	"     on a Linux machine or Mac mini you leave on\n"
 
 // The second choice's step, today.
-const firstRunOwnStep = "Choose Own hardware at https://repose.run/billing. Then, on your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n"
+const firstRunOwnStep = "Choose Own hardware at https://repose.run/billing. Then, on your Linux machine or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n"
 
 // ENG-289, I-1750: the first run of an account with no plan and no host
 // asks where the machine runs, cloud first, and choice 1 waits for the
@@ -142,7 +142,7 @@ func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
 	}
 	want := firstRunQuestionToday + "Choose 1 or 2: 1\n" +
 		"Waiting for a plan at " + billingURL + "...\n" +
-		"Own hardware runs machines on a host of your own. On your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
+		"Own hardware runs machines on a host of your own. On your Linux machine or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
 		"Waiting for a host to join your account...\n"
 	if errOut.String() != want {
 		t.Fatalf("stderr %q, want %q", errOut.String(), want)
@@ -314,7 +314,7 @@ func TestFirstRunWordsFollowTheApi(t *testing.T) {
 	if got, want := trial.question("todo-app"), "Where should todo-app run?\n"+
 		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n"+
 		"  2. Your own hardware: 14 days free, then $10/month\n"+
-		"     on a Linux box or Mac mini you leave on\n"; got != want {
+		"     on a Linux machine or Mac mini you leave on\n"; got != want {
 		t.Errorf("trial question %q, want %q", got, want)
 	}
 	var out strings.Builder
@@ -548,9 +548,9 @@ func TestFirstRunOffersTheOwnTrial(t *testing.T) {
 	want := "Where should todo-app run?\n" +
 		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
 		"  2. Your own hardware: 14 days free, then $10/month\n" +
-		"     on a Linux box or Mac mini you leave on\n" +
+		"     on a Linux machine or Mac mini you leave on\n" +
 		"Choose 1 or 2: 2\n" +
-		"On your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
+		"On your Linux machine or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
 		"Waiting for a host to join your account...\n"
 	if errOut.String() != want {
 		t.Fatalf("stderr %q, want %q", errOut.String(), want)

@@ -584,7 +584,7 @@
 	@media (hover: hover) and (pointer: fine) {
 		.gsc-diff-pill:hover {
 			border-color: var(--ws-border-strong);
-			background: var(--ws-elevated-bg);
+			background: var(--ws-control-hover-bg);
 		}
 		.gsc-diff-pill.is-active:hover {
 			border-color: var(--ws-diff-pill-active-border);

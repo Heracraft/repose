@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -211,7 +212,7 @@ func TestAsidePromptRecencyFirstFreshSessionAndOpenCodeReadOnly(t *testing.T) {
 		t.Fatalf("/btw prompt should not emit alarming 'truncated' marker:\n%s", prompt)
 	}
 
-	// OpenCode /btw MUST enforce read-only plan mode + deny permissions.
+	// OpenCode /btw runs its plan agent; the gate refuses its tools.
 	ocInv := buildAsideCommand(asideRunSpec{Agent: AgentOpenCode, Prompt: "hello"})
 	hasPlan := false
 	for i := 0; i < len(ocInv.Args)-1; i++ {
@@ -222,16 +223,6 @@ func TestAsidePromptRecencyFirstFreshSessionAndOpenCodeReadOnly(t *testing.T) {
 	}
 	if !hasPlan {
 		t.Fatalf("expected opencode aside command to pass --agent plan, got args: %v", ocInv.Args)
-	}
-	hasDenyEnv := false
-	for _, kv := range ocInv.Env {
-		if strings.HasPrefix(kv, "OPENCODE_PERMISSION=") && strings.Contains(kv, "deny") {
-			hasDenyEnv = true
-			break
-		}
-	}
-	if !hasDenyEnv {
-		t.Fatalf("expected opencode aside command to set OPENCODE_PERMISSION deny env, got: %v", ocInv.Env)
 	}
 }
 
@@ -734,7 +725,14 @@ func newTestRunnerForHardening(t *testing.T, simulateLocal bool) *ThreadRunner {
 	r := NewThreadRunner(fleet, gov, scanner, broker, false)
 	r.simulateLocal = simulateLocal
 	r.streamStepDelay = 10 * time.Millisecond
+	r.titleExecFn = noTitle
 	return r
+}
+
+// noTitle leaves the test's fake agent to the turns: without it the thread's
+// title is a second run of the same program, at a moment of its own.
+func noTitle(context.Context, asideRunSpec) (asideExecResult, error) {
+	return asideExecResult{}, errors.New("no title in this test")
 }
 
 func waitForRunnerThreadIdle(t *testing.T, r *ThreadRunner, machine, id string, timeout time.Duration) {
@@ -1071,6 +1069,8 @@ for line in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "fake-codex"}}}), flush=True)
+    elif method == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"config": {}}}), flush=True)
     elif method == "thread/resume":
         tid = msg["params"]["threadId"]
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": tid}}}), flush=True)

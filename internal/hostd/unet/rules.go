@@ -58,6 +58,9 @@ type Rules struct {
 	Private []netip.Prefix
 	// HostEchoRate: ICMP echo to the gateway address, 5/second (guest_in).
 	HostEchoRate float64
+	// HostDNS: port 53 of the gateway address answers, UDP and TCP, with
+	// the host's own resolver (Config.DNS, DECISIONS I-2680).
+	HostDNS bool
 	// Martian: addresses no packet is forwarded to (the Linux kernel
 	// never routes a guest's packet to them): this host, unspecified,
 	// multicast, reserved, broadcast. On macOS the forwarder dials with
@@ -72,6 +75,8 @@ type Rules struct {
 	// sources the download shaper does not shape (hnet.ShapeExempt).
 	ShapeExempt []netip.Prefix
 }
+
+const dnsPort = 53
 
 func mustPrefixes(ss ...string) []netip.Prefix {
 	out := make([]netip.Prefix, len(ss))
@@ -160,7 +165,18 @@ func (g *Gate) Check(p Packet, now time.Time) (Verdict, string, Dest) {
 	r := g.r
 	if p.Dst == g.host {
 		// guest_in: nothing a guest opens reaches the host, ICMP echo
-		// excepted, at 5/second.
+		// excepted, at 5/second, and name lookups on an owned host.
+		if r.HostDNS && p.DstPort == dnsPort && (p.Proto == 6 || p.Proto == 17) {
+			if p.New {
+				g.mu.Lock()
+				over := g.conns >= r.ConnCap || !g.flows.take(now, 1)
+				g.mu.Unlock()
+				if over {
+					return Drop, hnet.BlockedFlows, DestHost
+				}
+			}
+			return Accept, "", DestHost
+		}
 		if p.Proto == 1 && p.Echo {
 			g.mu.Lock()
 			ok := g.echo.take(now, 1)

@@ -524,23 +524,67 @@ func (e *Engine) ownHostMemoryRefusal(ctx context.Context, hostID, projectID uui
 // ownHostFullRefusal is the sentence for a host of the user's own that
 // had no room for a start (its memory, or on a Mac the memory its
 // running machines hold, I-1666): the host as the user knows it, that it
-// is full, and the machines to stop (I-1724). ok is false for a host
-// repose runs and when the rows cannot be read.
+// is full, and the machines to stop (I-1724). On a Mac, where each machine
+// holds the memory its start gave it, the sentence says how much, and it
+// names a paused machine as the one to stop before one that works
+// (I-2699). ok is false for a host repose runs, when nothing runs there
+// and when the rows cannot be read.
 func (e *Engine) ownHostFullRefusal(ctx context.Context, hostID, projectID uuid.UUID) (string, bool) {
-	name, arch, slugs, resting, ok := e.ownHostRunning(ctx, hostID, projectID)
+	name, arch, on, ok := e.ownHostRunning(ctx, hostID, projectID)
 	if !ok {
 		return "", false
 	}
-	// Machines that rest still hold their memory on a Mac until they are
-	// saved (a locked Mac keeps them paused, I-1666): "running" was false
-	// there and named nothing to stop (review pass 2, P1-2).
-	if len(resting) > 0 && len(resting) == len(slugs) {
-		if len(resting) == 1 {
-			return ownLabel(name, arch) + " is full: " + resting[0] + " is paused there and holds its memory. Stop it", true
-		}
-		return ownLabel(name, arch) + " is full: " + andWords(resting) + " are paused there and hold its memory. Stop one of them", true
+	return ownLabel(name, arch) + " " + fullWhy(on), true
+}
+
+// hostMachine is a machine on a host of the user's own that a start there
+// competes with.
+type hostMachine struct {
+	slug   string
+	paused bool
+	// mem is what its start gave it, 0 on a host that does not size each
+	// start.
+	mem int64
+}
+
+// fullWhy is the words after a full host's name. on has the paused ones
+// first.
+func fullWhy(on []hostMachine) string {
+	if len(on) == 0 || len(on) > 5 { // past five the names are a list to read, not an answer
+		return "is full. Stop a machine there"
 	}
-	return ownLabel(name, arch) + " is full. " + stopWhich(slugs), true
+	var all, paused, holds []string
+	sized := true
+	for _, m := range on {
+		all = append(all, m.slug)
+		sized = sized && m.mem > 0
+		h := gbText(m.mem)
+		if m.paused {
+			paused = append(paused, m.slug)
+			h = "paused, " + h
+		}
+		holds = append(holds, m.slug+" ("+h+")")
+	}
+	stop := all
+	if len(paused) > 0 {
+		stop = paused
+	}
+	verb := "hold"
+	if len(on) == 1 {
+		verb = "holds"
+	}
+	switch {
+	case sized:
+		return "is full: " + andWords(holds) + " " + verb + " its memory. Stop " + orList(stop)
+	case len(paused) == len(on) && len(on) == 1:
+		return "is full: " + all[0] + " is paused there and holds its memory. Stop it"
+	case len(paused) == len(on):
+		// Machines that rest still hold their memory on a Mac until they
+		// are saved (a locked Mac keeps them paused, I-1666): "running" was
+		// false there and named nothing to stop (review pass 2, P1-2).
+		return "is full: " + andWords(all) + " are paused there and hold its memory. Stop one of them"
+	}
+	return "is full. " + stopWhich(all)
 }
 
 // andWords is "a and b", "a, b and c".
@@ -552,32 +596,29 @@ func andWords(s []string) string {
 }
 
 // ownHostRunning is a host of the user's own's name and arch and the
-// other machines running there.
-func (e *Engine) ownHostRunning(ctx context.Context, hostID, projectID uuid.UUID) (name string, arch *string, slugs, resting []string, ok bool) {
+// other machines that hold its memory: the paused ones first, then the
+// largest. One resting as a save holds none and is left out.
+func (e *Engine) ownHostRunning(ctx context.Context, hostID, projectID uuid.UUID) (name string, arch *string, on []hostMachine, ok bool) {
 	err := e.pool.QueryRow(ctx, "select name, arch from hosts where id = $1 and owner_account_id is not null", hostID).Scan(&name, &arch)
 	if err != nil {
-		return "", nil, nil, nil, false
+		return "", nil, nil, false
 	}
-	rows, err := e.pool.Query(ctx, `select slug, resting_since is not null from projects
+	rows, err := e.pool.Query(ctx, `select slug, resting_since is not null, coalesce((vm_size->>'mem_mib')::bigint, 0) << 20 from projects
 		 where host_id = $1 and id <> $2 and destroyed_at is null and state in ('creating', 'building', 'starting', 'running', 'restoring')
-		 order by slug`, hostID, projectID)
+		   and not (resting_since is not null and coalesce(resting_tier, '') = 'frozen' and resting_tier_at >= resting_since)
+		 order by 2 desc, 3 desc, slug`, hostID, projectID)
 	if err != nil {
-		return "", nil, nil, nil, false
+		return "", nil, nil, false
 	}
+	defer rows.Close()
 	for rows.Next() {
-		var slug string
-		var rests bool
-		if err := rows.Scan(&slug, &rests); err != nil {
-			rows.Close()
-			return "", nil, nil, nil, false
+		var m hostMachine
+		if err := rows.Scan(&m.slug, &m.paused, &m.mem); err != nil {
+			return "", nil, nil, false
 		}
-		slugs = append(slugs, slug)
-		if rests {
-			resting = append(resting, slug)
-		}
+		on = append(on, m)
 	}
-	rows.Close()
-	return name, arch, slugs, resting, rows.Err() == nil
+	return name, arch, on, rows.Err() == nil
 }
 
 // stopWhich is the action for a full host: stop the machine running
@@ -605,9 +646,13 @@ func orList(s []string) string {
 // the machines running there, which are what a user stops to make room.
 // ok is false for a host repose runs and when the rows cannot be read.
 func (e *Engine) ownHostCPURefusal(ctx context.Context, hostID, projectID uuid.UUID) (string, bool) {
-	name, arch, slugs, _, ok := e.ownHostRunning(ctx, hostID, projectID)
+	name, arch, on, ok := e.ownHostRunning(ctx, hostID, projectID)
 	if !ok {
 		return "", false
+	}
+	slugs := make([]string, len(on))
+	for i, m := range on {
+		slugs[i] = m.slug
 	}
 	return ownLabel(name, arch) + " is running as many machines as it can. " + stopWhich(slugs), true
 }
@@ -1361,7 +1406,11 @@ func (e *Engine) failWithLines(ctx context.Context, op *store.Op, code, msg stri
 		}
 	}
 	hostMsg := msg
-	if human, ok := humanError(op.Kind, currentPhase(op), code, msg, gone); ok {
+	human, ok := e.baseError(ctx, op, code, msg)
+	if !ok {
+		human, ok = humanError(op.Kind, currentPhase(op), code, msg, gone)
+	}
+	if ok {
 		errObj["message"], errObj["detail"] = human, msg
 		msg = human
 	}
@@ -1573,7 +1622,8 @@ func (e *Engine) finishedHook() func(ctx context.Context, op *store.Op) {
 // log: a build's Nix output, and an apply_config's, which on an erofs
 // guest carries guestd's ApplyMenu lines (DECISIONS I-1536). Without the
 // binding the store refuses every line, and a menu change showed nothing
-// between its start and its end.
+// between its start and its end. A create and a start also say how much of
+// the base image is there while they wait for it (I-2677).
 func logsLines(phase string) bool {
-	return phase == PhaseBuild || phase == PhaseApplyConfig || phase == PhaseCreateGuest
+	return phase == PhaseBuild || phase == PhaseApplyConfig || phase == PhaseCreateGuest || phase == PhaseStartGuest
 }

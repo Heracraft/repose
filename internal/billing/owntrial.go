@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/heracraft/repose/internal/api/events"
+	"github.com/heracraft/repose/internal/api/hostmgr"
 	"github.com/heracraft/repose/internal/obs"
 )
 
@@ -171,6 +172,11 @@ func (d *Dunning) ownTrials(ctx context.Context, now time.Time) OwnTrialResult {
 		for _, id := range released {
 			d.log.Info("host of a lapsed account removed after 30 days offline", "event", "host_lapsed", "host_id", id.String())
 		}
+		if len(released) > 0 {
+			if err := hostmgr.NotifyPeers(ctx, d.pool); err != nil {
+				fail("release_notify", uuid.Nil, err)
+			}
+		}
 		res.Released = released
 	}
 	return res
@@ -214,7 +220,7 @@ func (d *Dunning) endOwnTrial(ctx context.Context, userID uuid.UUID, handle stri
 		}
 		st = &Stopped{UserID: userID, Handle: handle, Projects: stopped}
 		var left int
-		if err := d.pool.QueryRow(ctx, `select count(*) from projects p where p.user_id = $1 and p.destroyed_at is null and p.state in ('running', 'starting')
+		if err := d.pool.QueryRow(ctx, `select count(*) from projects p where p.user_id = $1 and p.destroyed_at is null and (p.state in ('running', 'starting') or `+ComesBackSQL+`)
 			and not exists (select 1 from ops o where o.project_id = p.id and o.kind = 'stop' and o.state in ('pending', 'running'))`, userID).Scan(&left); err != nil {
 			return st, false, err
 		}

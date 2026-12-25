@@ -40,6 +40,10 @@ type Config struct {
 	// WakeSocket is the socket that starts this daemon when something connects.
 	// A timer connects to it when a held thread goes on. Empty sets no timer.
 	WakeSocket string
+	// HoldBin is repose-hold, and HoldDir where its journals are. With both,
+	// agents outlive this daemon. Empty for a daemon beside the machine's own.
+	HoldBin string
+	HoldDir string
 	// AgentLoginTmuxSocket names the private tmux server for agent logins
 	// (tmux -L). cmd/repose-workspace resolves it with
 	// ResolveAgentLoginTmuxSocket; empty means a name derived from the
@@ -122,6 +126,9 @@ type Server struct {
 	checkoutFn      func(context.Context) string
 	lastCheckoutAsk atomic.Int64 // UnixNano of the last ask
 
+	uploads         atomic.Int32
+	asides          atomic.Int32
+	shells          atomic.Int32
 	ptySessions     atomic.Int64
 	browserSessions atomic.Int64
 	draining        atomic.Bool
@@ -159,6 +166,7 @@ func NewServer(cfg Config) *Server {
 	scanner.SetModelDiscovery(models)
 	runner := NewThreadRunner(fleet, gov, scanner, broker, cfg.Demo)
 	runner.log, runner.goalCommand = log, cfg.GoalCommand
+	runner.takeHeldState(newHeldAgents(cfg.HoldBin, cfg.HoldDir, cfg.Version, log))
 	if cfg.ThreadsDir != "" {
 		runner.ConfigurePersistence(cfg.ThreadsDir)
 	}
@@ -487,13 +495,30 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 // state changes, emitting SSE events only when state actually changes.
 func (s *Server) StartWatchers(ctx context.Context) {
 	// Pre-warm live CLI model discovery asynchronously so the first /agents
-	// request returns from cache in <1ms.
-	go s.models.Warm(ctx)
+	// request returns from cache in <1ms. Beside agents that run on, six CLIs
+	// at once take the processor and the memory that they need: the list the
+	// last daemon saved does until a page asks.
+	go func() {
+		if !s.runner.held.hasAgents() || !s.models.saved() {
+			s.models.Warm(ctx)
+		}
+	}()
+	if s.runner.store != nil {
+		go func() {
+			if err := endOldOpenCodeTurns(ctx, s.homeDir, s.runner.store.openCodeSessionIDs()); err != nil {
+				// sqlite3's exit status or why it did not start; what it
+				// printed is not in err.
+				s.log.Warn("old opencode turns not ended", "event", "opencode_old_turns_fail", "err", err)
+			}
+		}()
+	}
 	if s.relayBridge != nil {
 		s.relayBridge.Start(ctx)
 	}
+	s.runner.openOutside(ctx)
 	go s.runner.ResumeQueuesAfterRestart(ctx)
 	go s.runner.watchHolds(ctx)
+	go s.runner.startTool.find()
 	go func() {
 		// The relay's first sync gives the lead its tools back.
 		select {
@@ -739,7 +764,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		sseClients = s.broker.ClientCount()
 	}
 	liveLogins := s.agentLogins.LiveAttempts()
+	blocked, wait := s.handoverBlocked()
 	writeJSON(w, http.StatusOK, HealthResponse{
+		Handover:            s.runner != nil && s.runner.held != nil,
+		HandoverBlockedBy:   blocked,
+		HandoverWaitS:       wait,
+		Features:            daemonFeatures,
 		OK:                  true,
 		Mode:                s.cfg.Mode,
 		Version:             ver,
@@ -984,6 +1014,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.keepWord()
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
@@ -1026,6 +1057,15 @@ func (s *Server) handleForkThread(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
+// keepWord puts what a request changed on disk before its answer goes out, so a
+// daemon that dies a moment later has lost nothing that the person was told is
+// done. The agent does not wait for it.
+func (s *Server) keepWord() {
+	if s.Holding() {
+		s.runner.FlushPersistence()
+	}
+}
+
 func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	m := r.PathValue("m")
 	id := r.PathValue("id")
@@ -1053,6 +1093,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		s.keepWord()
 		writeJSON(w, http.StatusOK, compact)
 		return
 	}
@@ -1061,6 +1102,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.keepWord()
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
@@ -1132,6 +1174,8 @@ func (s *Server) hydrateAttachments(machine string, refs []AttachmentRef) ([]Att
 }
 
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	s.uploads.Add(1)
+	defer s.uploads.Add(-1)
 	m := r.PathValue("m")
 	if !isSafeSlug(m) || !s.fleet.Exists(m) {
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
@@ -1264,6 +1308,7 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		if leads {
 			s.runner.StopGoalLead(m, id)
 		}
+		s.keepWord()
 		writeJSON(w, http.StatusOK, compact)
 		return
 	}
@@ -1275,6 +1320,7 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	if leads {
 		s.runner.StopGoalLead(m, id)
 	}
+	s.keepWord()
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
@@ -1323,6 +1369,8 @@ func writeCompactError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
+	s.shells.Add(1)
+	defer s.shells.Add(-1)
 	m := r.PathValue("m")
 	id := r.PathValue("id")
 	if !isSafeSlug(m) || !isSafeThreadID(id) {
@@ -1404,6 +1452,8 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 			writeJSONErrorWithCode(w, http.StatusConflict, "worktree_locked", err.Error())
 		case errors.Is(err, errNotHeld), errors.Is(err, errNoReset):
 			writeJSONErrorWithCode(w, http.StatusConflict, "not_held", err.Error())
+		case errors.Is(err, errPersistFailed):
+			writeJSONErrorWithCode(w, http.StatusInsufficientStorage, "storage_full", err.Error())
 		default:
 			writeJSONError(w, http.StatusNotFound, err.Error())
 		}

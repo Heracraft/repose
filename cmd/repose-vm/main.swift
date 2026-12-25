@@ -32,7 +32,8 @@
 //   --net-dir DIR --net-mtu N   the switch's sockets and the NIC's MTU
 //   --park-dir DIR      on SIGTERM a running VM is paused and saved to DIR
 //                       before the process exits (a launcher upgrade, a
-//                       park repose starts); without it SIGTERM stops the VM.
+//                       park repose starts); without it SIGTERM presses the
+//                       guest's power button, and cuts its power 20 s later.
 //
 // The save file is encrypted by VZ with a Secure Enclave key of the logged-in
 // user: it must run as that user, in that user's session, and a restore
@@ -448,6 +449,14 @@ func onMain<T>(_ f: @escaping (@escaping (T) -> Void) -> Void) -> T {
   return out!
 }
 
+// pressPower presses the guest's power button (the virtual machine's
+// gpio-keys on arm64). On the main queue only.
+func pressPower() -> String? {
+  guard vm.canRequestStop else { return "the VM is \(stateName())" }
+  do { try vm.requestStop() } catch { return error.localizedDescription }
+  return nil
+}
+
 // save writes the paused VM to dir: VZ's state file and the argv and
 // machine identifier a restore needs.
 func save(_ dir: String, _ done: @escaping (String?) -> Void) {
@@ -559,6 +568,11 @@ func handleAPI(_ fd: Int32) {
   case ("PUT", "vm.net-reconnect"):
     if netFd < 0 { respond(fd, 500, "{\"error\":\"this VM has no switch port\"}"); return }
     if netConnect() { say("event=net_reconnected by=api"); respond(fd, 204) } else { respond(fd, 500, "{\"error\":\"connect to the switch port failed\"}") }
+  case ("PUT", "vm.power-button"):
+    // The guest's power button: its systemd shuts down in order. The
+    // answer says it was pressed; the process ends when the guest has.
+    let e: String? = onMain { k in k(pressPower()) }
+    if let e = e { respond(fd, 500, "{\"error\":\(jsonString(e))}") } else { say("event=power_button by=api"); respond(fd, 204) }
   case ("PUT", "vm.resize"):
     // Cloud Hypervisor's balloon resize: desired_balloon bytes taken back
     // from the guest, through VZ's traditional balloon.
@@ -722,6 +736,12 @@ func startSockets() {
 
 signal(SIGPIPE, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
+// SIGTERM is the Mac shutting down, its user logging out, or hostd ending
+// the job: the guest shuts down in order if it can within powerWait, which
+// is well inside the 60 s launchd gives the job (DECISIONS I-2719).
+let powerWait = 20.0
+var ending = false
+var lateCut: DispatchSourceTimer?
 let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 term.setEventHandler {
   let t = now()
@@ -733,7 +753,22 @@ term.setEventHandler {
     if vm.state == .paused { go() } else { vm.pause { _ in go() } }
     return
   }
-  if vm.canStop { vm.stop { _ in exit(0) } } else { exit(0) }
+  let cut = { if vm.canStop { vm.stop { _ in exit(0) } } else { exit(0) } }
+  // A paused guest wrote its files out before it was paused, and cannot
+  // hear the button. A second SIGTERM does not wait either.
+  if vm.state != .running || ending { cut(); return }
+  if let e = pressPower() { say("event=power_button_failed err=\(jsonString(e))"); cut(); return }
+  ending = true
+  say("event=power_button by=sigterm")
+  // Strict: a plain asyncAfter came 2 s late.
+  let late = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+  late.schedule(deadline: .now() + powerWait, leeway: .milliseconds(100))
+  late.setEventHandler {
+    say(String(format: "event=power_cut after_s=%.1f", now() - t))
+    cut()
+  }
+  late.resume()
+  lateCut = late
 }
 term.resume()
 

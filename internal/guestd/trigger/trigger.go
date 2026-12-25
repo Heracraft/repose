@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +41,7 @@ import (
 	"github.com/heracraft/repose/internal/agentwindow"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
+	"github.com/heracraft/repose/internal/handover"
 	"github.com/heracraft/repose/internal/multiplexer"
 	"github.com/heracraft/repose/internal/triggerrun"
 )
@@ -169,6 +171,10 @@ type Project struct {
 
 // Runner owns the set, the runs and the receiver.
 type Runner struct {
+	// Inherited is the receiver's listener of the guestd before this one.
+	Inherited net.Listener
+	serving   atomic.Pointer[net.Listener]
+
 	paths sysdep.Paths
 	run   sysdep.Runner
 	log   *slog.Logger
@@ -2215,22 +2221,44 @@ func (r *Runner) Serve(ctx context.Context) error {
 	// Both loopbacks: the edge opens its channel to 127.0.0.1 or ::1
 	// depending on what the guest's sshd resolves, and the convention
 	// doc names both (guest-conventions.md "Ports").
-	ln, err := net.Listen("tcp", "localhost:"+strconv.Itoa(ReceiverPort))
-	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(ReceiverPort))
-		if err != nil {
-			return err
+	ln := r.Inherited
+	if ln == nil {
+		var err error
+		if ln, err = net.Listen("tcp", "localhost:"+strconv.Itoa(ReceiverPort)); err != nil {
+			if ln, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(ReceiverPort)); err != nil {
+				return err
+			}
 		}
 	}
+	r.serving.Store(&ln)
 	go func() {
 		<-ctx.Done()
-		_ = srv.Close()
+		// A delivery in hand ends first: its sender may not try again.
+		end, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(end)
 	}()
 	r.log.Info("trigger receiver listening", "event", "listen", "listener", "triggers")
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// SocketName is the receiver's name between two guestds.
+const SocketName = "triggers"
+
+// Socket is the receiver's listener for the next guestd, without a file when it has none.
+func (r *Runner) Socket() (handover.Socket, error) {
+	ln := r.serving.Load()
+	if ln == nil {
+		return handover.Socket{}, nil
+	}
+	t, ok := (*ln).(*net.TCPListener)
+	if !ok {
+		return handover.Socket{}, nil
+	}
+	return handover.Pass(SocketName, t)
 }
 
 // handle takes one delivery. The status is what the edge passes back to

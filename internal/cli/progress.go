@@ -48,6 +48,9 @@ type progress struct {
 	barStart    time.Time
 	barLastDraw time.Time
 	barLastPct  int
+
+	// under is the phase a Download stands in front of, "" with none.
+	under string
 }
 
 // uploadBarMinBytes and uploadBarDelay decide when the upload progress
@@ -105,7 +108,7 @@ func (p *progress) phase(label, done string, announce bool) {
 		return
 	}
 	p.mu.Lock()
-	same := p.label != "" && p.label == label
+	same := p.label != "" && (p.label == label || p.under == label)
 	p.mu.Unlock()
 	if same {
 		// The same phase announced again (run's "Creating x" and then the
@@ -118,7 +121,7 @@ func (p *progress) phase(label, done string, announce bool) {
 	p.resetBarLocked()
 	if !p.tty {
 		if announce {
-			_, _ = fmt.Fprintf(p.w, "%s...\n", label)
+			_, _ = fmt.Fprintf(p.w, "%s...\n", strings.TrimSuffix(label, "."))
 		}
 		if p.heartbeat <= 0 {
 			p.mu.Unlock()
@@ -172,7 +175,7 @@ func (p *progress) beat(stop, stopped chan struct{}, every time.Duration) {
 					p.barShown = true
 					_, _ = fmt.Fprintf(p.w, "%s... %d%% (%s)\n", p.label, p.barPctLocked(), fmtElapsed(p.now().Sub(p.phaseStart)))
 				} else {
-					_, _ = fmt.Fprintf(p.w, "%s... %s\n", p.label, fmtElapsed(p.now().Sub(p.phaseStart)))
+					_, _ = fmt.Fprintf(p.w, "%s... %s\n", strings.TrimSuffix(p.label, "."), fmtElapsed(p.now().Sub(p.phaseStart)))
 				}
 			}
 			p.mu.Unlock()
@@ -246,6 +249,38 @@ func (p *progress) SetUpload(done int64) {
 	}
 }
 
+// Download shows label and a bar in place of the running phase, which waits
+// for it, and gives the phase its line back at 100 percent (DECISIONS
+// I-2677). The phase keeps its clock and its ✓.
+func (p *progress) Download(label string, percent int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.label == "" {
+		return
+	}
+	if percent >= 100 {
+		if p.under == "" {
+			return
+		}
+		p.label, p.under = p.under, ""
+		p.resetBarLocked()
+		p.drawLocked()
+		return
+	}
+	if p.under == "" {
+		p.under, p.label = p.label, label
+		p.barTotal, p.barLastPct, p.barShown = 100, -1, true
+		if !p.tty {
+			_, _ = fmt.Fprintf(p.w, "%s...\n", label)
+		}
+	}
+	p.barDone = int64(max(percent, 0))
+	p.drawLocked()
+}
+
 // ClearUpload removes the bar from the running phase (back to the plain
 // spinner).
 func (p *progress) ClearUpload() {
@@ -266,6 +301,7 @@ func (p *progress) resetBarLocked() {
 	p.barTotal = 0
 	p.barShown = false
 	p.barLastPct = -1
+	p.under = ""
 }
 
 func (p *progress) barPctLocked() int {
@@ -378,18 +414,53 @@ func (p *progress) drawLocked() {
 		return
 	}
 	frame := spinnerFrames[p.frame%len(spinnerFrames)]
+	took := fmtElapsed(p.now().Sub(p.phaseStart))
+	cols := p.cols()
 	if p.barShown && p.barTotal > 0 {
 		pct := p.barPctLocked()
 		filled := (pct * uploadBarWidth) / 100
 		bar := strings.Repeat("█", filled) + strings.Repeat("░", uploadBarWidth-filled)
 		p.barLastPct = pct
 		p.barLastDraw = p.now()
-		_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  [%s] %3d%%  %s", frame, p.label, bar, pct, fmtElapsed(p.now().Sub(p.phaseStart)))
 		p.drawn = true
+		if beside := uploadBarWidth + len(took) + 15; cols == 0 || len([]rune(p.label)) <= cols-beside {
+			_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  [%s] %3d%%  %s", frame, p.label, bar, pct, took)
+			return
+		}
+		// In a narrow window the bar goes before the words do.
+		_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  %d%%  %s", frame, clipLabel(p.label, cols, len(took)+11), pct, took)
 		return
 	}
-	_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  %s", frame, p.label, fmtElapsed(p.now().Sub(p.phaseStart)))
+	_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  %s", frame, clipLabel(p.label, cols, len(took)+5), took)
 	p.drawn = true
+}
+
+// cols is the terminal's width, 0 when w is not one.
+func (p *progress) cols() int {
+	f, ok := p.w.(*os.File)
+	if !ok {
+		return 0
+	}
+	w, _, err := term.GetSize(int(f.Fd()))
+	if err != nil {
+		return 0
+	}
+	return w
+}
+
+// clipLabel cuts label with an ellipsis to what beside leaves of a window of
+// cols columns: a line that wraps is not cleared by the next frame, so a
+// narrow window filled with copies. With no width known (0) it stays whole.
+func clipLabel(label string, cols, beside int) string {
+	r := []rune(label)
+	width := cols - beside
+	switch {
+	case cols == 0 || len(r) <= width:
+		return label
+	case width < 2:
+		return ""
+	}
+	return string(r[:width-1]) + "…"
 }
 
 func (p *progress) clearLocked() {

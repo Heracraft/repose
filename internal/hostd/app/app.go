@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 	"github.com/heracraft/repose/internal/hostd/baseimg"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/console"
@@ -36,6 +37,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/mount"
 	hnet "github.com/heracraft/repose/internal/hostd/net"
 	"github.com/heracraft/repose/internal/hostd/nixbuild"
+	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/register"
 	"github.com/heracraft/repose/internal/hostd/shell"
 	"github.com/heracraft/repose/internal/hostd/snapshot"
@@ -67,8 +69,10 @@ type Options struct {
 	// the Session): on macOS through hostd's WireGuard netstack
 	// (unet.Edge.DialContext, DECISIONS I-1670). Nil on Linux, where
 	// wg0 is the kernel's.
-	APIDial     func(ctx context.Context, addr string) (net.Conn, error)
-	TokenPath   string
+	APIDial   func(ctx context.Context, addr string) (net.Conn, error)
+	TokenPath string
+	// PublicAPI is the api over the ordinary internet (I-2676).
+	PublicAPI   string
 	MetricsAddr string
 	ControlSock string
 	GuestdUnix  bool
@@ -370,6 +374,10 @@ func (l *lateHost) Hello() *hello {
 func (l *lateHost) Heartbeat() *heartbeat { return l.m.Heartbeat() }
 func (l *lateHost) Dispatch(c *command)   { l.m.Dispatch(c) }
 
+// wholeImageFile is there when the host's owner wants no machine to start on
+// part of its image (DECISIONS I-2678).
+const wholeImageFile = "/etc/repose/whole-image"
+
 // Run starts everything and blocks until ctx ends. Guests keep running
 // across a return; only hostd's goroutines stop.
 func Run(ctx context.Context, o Options, log *slog.Logger) error {
@@ -397,6 +405,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	defer func() { _ = st.Close() }() // read-only at exit; a close error changes nothing
 	r := shell.Exec{}
+	consoles := &consoleSet{log: log, store: console.OpenStore(ctx, r, log)}
+	defer consoles.stopAll() // for a start that fails below
 	// An appliance or installer host set up before its host files existed
 	// gets them here, before anything writes a snapshot (DECISIONS
 	// I-1638). The state lock above makes this the only hostd doing it.
@@ -421,6 +431,26 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if plat.volumes != nil {
 		l = plat.volumes(r)
 	}
+	m := newMetrics(o)
+	var images *baseimg.Cache
+	parts := &basedisk.Host{Units: systemd.NewReal(r)}
+	if o.ImagesDir != "" {
+		if err := os.MkdirAll(o.ImagesDir, 0o755); err != nil {
+			return fmt.Errorf("images dir: %w", err)
+		}
+		images = &baseimg.Cache{Dir: o.ImagesDir, Arch: hostinfo.Arch(), Store: st, Metrics: m, Log: log, Life: ctx}
+		// A customer's host has its first machine start before all of its
+		// image is here. A host of ours serves many people and has a line that
+		// brings the image in seconds, so there every machine waits for it.
+		images.Parts, images.StateDir = parts, o.StateDir
+		images.PartsOff = func() bool {
+			_, err := os.Stat(wholeImageFile)
+			return !o.OwnedHost || err == nil
+		}
+		images.Adopt()
+		// Before the join, which takes half a minute and more.
+		firstBase(ctx, o, images, log)
+	}
 	id, err := EnsureIdentity(ctx, o, log, r, l)
 	if err != nil {
 		return err
@@ -429,7 +459,6 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	m := newMetrics(o)
 	total, _, _ := hostinfo.MemInfo() // an unreadable meminfo means no memory accounting; Defaults() copes with zero
 	d := &Daemon{o: o, log: log, st: st, metrics: m, id: id, start: time.Now()}
 	d.dialer = &rotatingDialer{inner: stream.GRPCDialer{Addr: o.APIAddr, TLS: id.TLSConfig(roots, o.APIServerName), NetDial: o.APIDial}}
@@ -492,13 +521,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		log.Info("nix guests off", "event", "start", "part", "nix", "reason", why)
 	}
 	m.SetHostInfo(nixOn, o.ImagesDir != "", o.Version)
-	var images *baseimg.Cache
 	var workspaceCache *workspaceimg.Cache
 	if o.ImagesDir != "" {
-		if err := os.MkdirAll(o.ImagesDir, 0o755); err != nil {
-			return fmt.Errorf("images dir: %w", err)
-		}
-		images = &baseimg.Cache{Dir: o.ImagesDir, Arch: hostinfo.Arch(), Store: st, Metrics: m, Log: log}
 		workspaceCache = &workspaceimg.Cache{Dir: filepath.Join(o.ImagesDir, "workspace"), Log: log}
 	}
 	// An owned host's kernel under a hypervisor (the Mac appliance) runs
@@ -539,7 +563,6 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		// fakes the guest directory is chowned to hostd's own ids.
 		cfg.Lookup = func(string) (int, int, error) { return os.Getuid(), os.Getgid(), nil }
 	}
-	consoles := &consoleSet{log: log}
 	sdr := systemd.NewReal(r)
 	resetOn, err := cpureset.Enabled(o.CPUReset, cpureset.SysRoot)
 	if err != nil {
@@ -553,8 +576,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		view = &storeview.Real{SD: sdr}
 	}
 	deps := guest.Deps{
-		State: st, LVM: l, Mount: &mount.Real{R: r}, View: view, Net: hnet.NewReal(r), Systemd: sdr, CH: &ch.HTTP{}, Guestd: dialer, Nix: nix,
-		Roots: gcRoots, Images: images, WorkspaceCache: workspaceCache, Blob: blob, Stream: &snapshot.Pipeline{R: r, Sandbox: true, ReplayJournal: true}, Emit: d.strm, Metrics: m, Log: log,
+		State: st, LVM: l, Mount: &mount.Real{R: r}, View: view, Net: hnet.NewReal(r), Systemd: sdr, CH: &ch.HTTP{VersionFn: hypervisorVersion(r)}, Guestd: dialer, Nix: nix,
+		Roots: gcRoots, Images: images, Arriving: parts, WorkspaceCache: workspaceCache, Blob: blob, Stream: &snapshot.Pipeline{R: r, Sandbox: true, ReplayJournal: true}, Emit: d.strm, Metrics: m, Log: log,
 		MemInfo: hostinfo.MemInfo, Load1: hostinfo.Load1, CgroupCPUPressure: hostinfo.CgroupCPUPressure, CgroupIOWritten: hostinfo.CgroupIOWritten, StoreStat: hostinfo.StoreStat, ConsoleStart: consoles.start,
 		CgroupCPUUsage: hostinfo.CgroupCPUUsage, SetCgroupCPUMax: hostinfo.SetCgroupCPUMax, CgroupCPUMax: hostinfo.CgroupCPUMax,
 		SystemStopping: systemStopping(r),
@@ -565,6 +588,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		GuestMemory:         hostinfo.GuestMemory,
 		SliceOOMKills:       hostinfo.SliceOOMKills,
 		SetOOMScoreAdj:      hostinfo.SetOOMScoreAdj,
+		RestartOnExit:       true,
 	}
 	freezing := freezeSetup(o, plat.park != nil, &cfg, &deps, log)
 	if plat.adapt != nil {
@@ -580,22 +604,31 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		defer fwd.Close()
 		deps.ConnFwd = fwd
 	}
+	names := hostNames(o)
+	if names != nil {
+		deps.HostDNS = names
+	}
 	mgr, err := guest.New(cfg, deps)
 	if err != nil {
 		return err
 	}
 	lh.m = mgr
 	d.mgr = mgr
+	consoles.mgr = mgr
 	if images != nil {
-		images.Refs = mgr.BaseRefs
+		images.SetRefs(mgr.BaseRefs)
 	}
-	refreshKeyAtStart(ctx, fdeps.Sealer, log)
+	ownKey, _ := fdeps.Sealer.(*park.HostKey)
+	if ownKey == nil {
+		refreshKeyAtStart(ctx, fdeps.Sealer, log)
+	}
 	if o.OwnedHost && !plat.noSlice {
 		ownedSlice(ctx, r, total, nested, log)
 	}
 	if err := mgr.Reconcile(ctx); err != nil {
 		return fmt.Errorf("reconcile: %w", err)
 	}
+	go consoles.store.Detach() // what no guest's capture took
 	// Deferred first, so it runs after Close: a guest exit the monitors
 	// saw while the host shut down comes before it (DECISIONS I-645).
 	defer mgr.RecordStop()
@@ -622,10 +655,15 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		run("freeze", func() { freezeLoop(ctx, mgr, log) })
 	}
 	run("metrics", func() { d.serveMetrics(ctx) })
+	if names != nil && runtime.GOOS == "linux" { // a Mac's own network hands the proxy its lookups
+		run("dns", func() { serveNames(ctx, names, hnet.NewReal(r), mgr.Gateway(), log) })
+	}
 	if resetter != nil {
 		run("cpu-reset", func() { resetter.Run(ctx) })
 	}
-	if fdeps.Sealer != nil && fcfg.Enabled {
+	if ownKey != nil {
+		run("host-key", func() { hostKeyLoop(ctx, ownKey, log) })
+	} else if fdeps.Sealer != nil && fcfg.Enabled {
 		run("park-key", func() { parkKeyLoop(ctx, fdeps.Sealer, log) })
 	}
 	if o.Burst {
@@ -829,41 +867,76 @@ func (d *Daemon) ExportState(w io.Writer) error { return d.st.Export(w) }
 // --- console capture --------------------------------------------------
 
 type consoleSet struct {
-	log *slog.Logger
-	mu  sync.Mutex
-	run map[string]context.CancelFunc
+	log   *slog.Logger
+	store *console.Store
+	mgr   *guest.Manager // set before the first start
+	mu    sync.Mutex
+	run   map[string]*capture
+}
+
+// capture is one guest's; done closes when it let go of the connection.
+type capture struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (c *consoleSet) start(guestID, dir string) func() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.run == nil {
-		c.run = map[string]context.CancelFunc{}
+		c.run = map[string]*capture{}
 	}
-	if cancel, ok := c.run[guestID]; ok {
-		cancel()
+	old := c.run[guestID]
+	if old != nil {
+		old.cancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c.run[guestID] = cancel
-	c.mu.Unlock()
+	cur := &capture{cancel: cancel, done: make(chan struct{})}
+	c.run[guestID] = cur
 	t := console.New(ch.ConsoleSocket(dir), filepath.Join(dir, "console.log"))
+	t.ID, t.Store = guestID, c.store
+	t.Conn = c.store.Take(guestID) // here, before Detach ends what nobody took
+	if m := c.mgr; m != nil {
+		t.Release = func(ctx context.Context) error { return m.ReleaseConsole(ctx, guestID) }
+		t.Released = func(err error) {
+			if err != nil {
+				c.log.Error("guest waits on its console and was not released", "event", "console", "guest_id", guestID, "outcome", "blocked", "err", err.Error())
+				m.ConsoleBlocked(guestID)
+				return
+			}
+			c.log.Warn("guest waited on its console; released", "event", "console", "guest_id", guestID, "outcome", "released")
+		}
+	}
 	go func() {
+		defer close(cur.done)
+		if old != nil {
+			<-old.done // one connection a guest: the store knows it by the guest's id
+		}
 		if err := t.Run(ctx); err != nil {
 			c.log.Warn("console capture ended", "event", "console", "guest_id", guestID, "err", err.Error())
 		}
-	}()
-	return func() {
-		cancel()
 		c.mu.Lock()
-		delete(c.run, guestID)
+		if c.run[guestID] == cur {
+			delete(c.run, guestID)
+		}
 		c.mu.Unlock()
-	}
+	}()
+	return cancel
 }
 
+// stopAll ends every capture and waits until each let go of its
+// connection: one cut with bytes unread leaves its machine waiting on its
+// console (DECISIONS I-2713).
 func (c *consoleSet) stopAll() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, cancel := range c.run {
-		cancel()
+	var all []*capture
+	for _, r := range c.run {
+		r.cancel()
+		all = append(all, r)
+	}
+	c.mu.Unlock()
+	for _, r := range all {
+		<-r.done
 	}
 }
 

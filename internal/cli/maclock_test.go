@@ -50,7 +50,7 @@ func TestMacHostAddAsksToTurnTheAutomaticLockOff(t *testing.T) {
 		offs          int
 		says, saysNot string
 	}{
-		{name: "yes", lock: lockMac{state: macLockOn, terminal: true, answer: true}, asks: true, offs: 1, says: "This Mac no longer locks by itself.\nNew projects run on mac-mini.\n"},
+		{name: "yes", lock: lockMac{state: macLockOn, terminal: true, answer: true}, asks: true, offs: 1, says: "This Mac no longer locks by itself.\nYour new projects run on this Mac.\n"},
 		{name: "yes, status unknown", lock: lockMac{state: macLockUnknown, terminal: true, answer: true}, asks: true, offs: 1, says: "This Mac no longer locks by itself.\n"},
 		// A refusal (a Mac whose user has no password, review-mac
 		// 2026-12-06) names the command, which works over ssh.
@@ -58,9 +58,9 @@ func TestMacHostAddAsksToTurnTheAutomaticLockOff(t *testing.T) {
 		// Nobody logged in at the Mac (I-2002): there is no session to
 		// lock, so no question and no sysadminctl, and one line on what
 		// the machines cannot do.
-		{name: "nobody logged in", lock: lockMac{noLogin: true, state: macLockOn, terminal: true, answer: true}, says: macNoLoginNotice + "\nNew projects run on mac-mini.\n"},
-		{name: "no", lock: lockMac{state: macLockOn, terminal: true, answer: false}, asks: true, says: "joined your account in", saysNot: "lock"},
-		{name: "no terminal", lock: lockMac{state: macLockOn}, says: macLockNotice + "\nNew projects run on mac-mini.\n"},
+		{name: "nobody logged in", lock: lockMac{noLogin: true, state: macLockOn, terminal: true, answer: true}, says: macNoLoginNotice + "\nYour new projects run on this Mac.\n"},
+		{name: "no", lock: lockMac{state: macLockOn, terminal: true, answer: false}, asks: true, says: "Connected.", saysNot: "lock"},
+		{name: "no terminal", lock: lockMac{state: macLockOn}, says: macLockNotice + "\nYour new projects run on this Mac.\n"},
 		{name: "a profile sets it", lock: lockMac{state: macLockManaged, terminal: true, answer: true}, saysNot: "lock"},
 		{name: "already off", lock: lockMac{state: macLockOff, terminal: true, answer: true}, saysNot: "lock"},
 	} {
@@ -85,11 +85,11 @@ func TestMacHostAddAsksToTurnTheAutomaticLockOff(t *testing.T) {
 				t.Fatalf("stderr does not say %q:\n%s", tc.says, said)
 			}
 			// Whatever the answer, the add ends with where new projects go.
-			if !strings.HasSuffix(said, "New projects run on mac-mini.\n") {
+			if !strings.HasSuffix(said, "Your new projects run on this Mac.\n") {
 				t.Fatalf("host add does not end with the placement line:\n%s", said)
 			}
 			if tc.saysNot != "" {
-				after := said[strings.Index(said, "joined your account in"):]
+				after := said[strings.Index(said, "Connected."):]
 				if strings.Contains(strings.ToLower(after), tc.saysNot) {
 					t.Fatalf("after the join, stderr mentions %q:\n%s", tc.saysNot, after)
 				}

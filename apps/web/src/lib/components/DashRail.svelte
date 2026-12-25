@@ -134,7 +134,7 @@
 	let runningGB = $derived(
 		projectsStore.list
 			? projectsStore.list.filter(holdsPlanMemory).reduce((n, p) => n + planMemoryGB(p), 0)
-			: Math.round((billingStore.info?.usage.running_gb ?? 0) * 10) / 10
+			: Math.round((billingStore.info?.usage?.running_gb ?? 0) * 10) / 10
 	);
 	let facts = $derived({ me: billingStore.me, billing: billingStore.info, off: billingStore.off });
 	let onBilling = $derived(under(path, resolve('/billing')));

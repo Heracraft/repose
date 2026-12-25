@@ -41,14 +41,13 @@ const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "read_fil
 
 function currentMode() {
   const f = process.env.REPOSE_WORKSPACE_MODE_FILE;
-  if (!f) return "full";
   try {
     const raw = fs.readFileSync(f, "utf8").trim();
-    if (raw === "supervised" || raw === "plan" || raw === "full") return raw;
+    if (raw === "plan" || raw === "full") return raw;
   } catch {
-    // Fall back to full when mode file is transiently unreadable.
+    // fall through to asking
   }
-  return "full";
+  return "supervised";
 }
 
 export default function (pi) {
@@ -65,12 +64,13 @@ export default function (pi) {
       }
       return;
     }
-    if (mode === "supervised" && ctx?.hasUI) {
-      const payload = JSON.stringify({ tool: toolName, input: event?.input ?? {} });
-      const ok = await ctx.ui.confirm("repose:tool_approval", payload);
-      if (!ok) {
-        return { block: true, reason: "Denied by user" };
-      }
+    if (!ctx?.hasUI) {
+      return { block: true, reason: "Nobody can approve this tool here." };
+    }
+    const payload = JSON.stringify({ tool: toolName, input: event?.input ?? {} });
+    const ok = await ctx.ui.confirm("repose:tool_approval", payload);
+    if (!ok) {
+      return { block: true, reason: "Denied by user" };
     }
   });
 }
@@ -224,8 +224,12 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		return res, errPiRPCUnsupported
 	}
 
+	resume := spec.run.resumed()
 	modeFile := filepath.Join(os.TempDir(), fmt.Sprintf("repose-ws-pi-mode-%s-%s.txt", shortRandHex(4), turnID))
-	if err := writeAtomicModeFile(modeFile, spec.AccessMode); err != nil {
+	if resume != nil {
+		modeFile = resume.note.File // pi reads it by this name
+		_ = writeAtomicModeFile(modeFile, spec.AccessMode)
+	} else if err := writeAtomicModeFile(modeFile, spec.AccessMode); err != nil {
 		return res, errPiRPCUnsupported
 	}
 	defer func() { _ = os.Remove(modeFile) }()
@@ -265,36 +269,22 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	env = replaceOrAppendEnv(env, "REPOSE_WORKSPACE_MODE_FILE", modeFile)
 	cmd.Env = env
 
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return cliRunResult{ErrMsg: fmt.Sprintf("open pi rpc stdout: %v", err)}, nil
-	}
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		return cliRunResult{ErrMsg: fmt.Sprintf("open pi rpc stdin: %v", err)}, nil
-	}
 	stderrBuf := &cliStderrBuffer{max: 8192}
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stdinPipe.Close()
+	var child *agentIO
+	if resume != nil {
+		child = resume.io
+	} else if child, err = m.runner.startAgentIO(AgentPi, cmd, stderrBuf); err != nil {
 		return cliRunResult{ErrMsg: fmt.Sprintf("start pi rpc: %v", err)}, nil
 	}
-	_ = stdoutW.Close()
+	child.setPin(map[string]any{"agent": AgentPi})
+	spec.run.uses(child)
+	stdoutR := child.out
 	var closeStdoutOnce sync.Once
 	closeStdoutR := func() { closeStdoutOnce.Do(func() { _ = stdoutR.Close() }) }
 	defer closeStdoutR()
 
-	stdinWriter := &safeStdinWriter{w: stdinPipe}
-	pid := 0
-	if cmd.Process != nil {
-		pid = cmd.Process.Pid
-	}
+	stdinWriter := &safeStdinWriter{w: child.in}
+	pid := child.pid
 	if spec.OnProcessPID != nil && pid > 1 {
 		spec.OnProcessPID(pid)
 		defer spec.OnProcessPID(0)
@@ -303,7 +293,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	waitDone := make(chan struct{})
 	var waitErr error
 	go func() {
-		waitErr = cmd.Wait()
+		waitErr = child.wait()
 		close(waitDone)
 	}()
 
@@ -329,28 +319,38 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		stdinWriter.Close()
 	}
 
+	setMode := func(next AccessMode) { _ = writeAtomicModeFile(modeFile, next) }
 	// Register live mode-switch hook so switching YOLO <-> Ask first <-> Plan
 	// mid-turn atomically updates the file checked on every Pi tool_call.
 	if m.runner != nil {
-		m.runner.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
-			_ = writeAtomicModeFile(modeFile, next)
-		})
+		m.runner.setActiveModeHook(machine, threadID, turnID, setMode)
 		defer m.runner.setActiveModeHook(machine, threadID, turnID, nil)
 	}
 
 	// Handshake via get_state to confirm RPC mode and capture sessionId.
-	initCmd, _ := json.Marshal(map[string]any{"id": "ws-init", "type": "get_state"})
-	if err := stdinWriter.WriteLine(initCmd); err != nil {
-		shutdownChild()
-		return res, errPiRPCUnsupported
+	if resume == nil {
+		initCmd, _ := json.Marshal(map[string]any{"id": "ws-init", "type": "get_state"})
+		if err := stdinWriter.WriteLine(initCmd); err != nil {
+			shutdownChild()
+			return res, errPiRPCUnsupported
+		}
 	}
 
 	br := bufio.NewReaderSize(stdoutR, 256<<10)
 	linesCh := make(chan []byte, 64)
 	readDone := make(chan struct{})
+	live := make(chan struct{}) // closed when what a daemon before this one had read is over
+	if resume == nil {
+		close(live)
+	}
 	go func() {
 		defer close(readDone)
 		defer close(linesCh)
+		select {
+		case <-live:
+		case <-stopRead:
+			return
+		}
 		for {
 			rawLine, truncated, rerr := readJSONLine(br)
 			if !truncated {
@@ -378,7 +378,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	}()
 
 	initTimer := time.NewTimer(piRPCInitTimeout)
-	initOK := false
+	initOK := resume != nil
 	for !initOK {
 		select {
 		case line, ok := <-linesCh:
@@ -460,10 +460,19 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		}
 	}
 	promptBytes, _ := json.Marshal(promptPayload)
-	if err := stdinWriter.WriteLine(promptBytes); err != nil {
-		shutdownChild()
-		res.ErrMsg = fmt.Sprintf("send pi prompt: %v", err)
-		return res, nil
+	if resume != nil {
+		res.SessionID = resume.note.Session
+	} else {
+		note := spec.run.note(res.SessionID, 0)
+		if note != nil {
+			note.File = modeFile
+		}
+		if err := stdinWriter.writeNoted(child, note, promptBytes); err != nil {
+			shutdownChild()
+			res.ErrMsg = fmt.Sprintf("send pi prompt: %v", err)
+			return res, nil
+		}
+		spec.run.sent()
 	}
 
 	stepsByID := make(map[string]ToolStep)
@@ -521,7 +530,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 			prevTID := curTurnID
 			curTurnID = in.TurnID
 			curTurnMu.Unlock()
-			if err := stdinWriter.WriteLine(b); err != nil {
+			if err := stdinWriter.writeNoted(child, spec.run.steerNote(in.TurnID, "", 0), b); err != nil {
 				curTurnMu.Lock()
 				if curTurnID == in.TurnID {
 					curTurnID = prevTID
@@ -536,8 +545,221 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		}()
 	}
 
-	// Consume Pi RPC events until agent_settled or cancellation.
 	settled := false
+	take := func(line []byte) {
+		lineNum++
+		var ev struct {
+			ID                    string          `json:"id"`
+			Type                  string          `json:"type"`
+			Command               string          `json:"command"`
+			Success               bool            `json:"success"`
+			Error                 string          `json:"error"`
+			ErrorMessage          string          `json:"errorMessage"`
+			Aborted               bool            `json:"aborted"`
+			Method                string          `json:"method"`
+			Title                 string          `json:"title"`
+			ToolCallID            string          `json:"toolCallId"`
+			ToolName              string          `json:"toolName"`
+			Args                  map[string]any  `json:"args"`
+			PartialResult         json.RawMessage `json:"partialResult"`
+			Result                json.RawMessage `json:"result"`
+			IsError               bool            `json:"isError"`
+			AssistantMessageEvent *struct {
+				Type  string `json:"type"`
+				Delta string `json:"delta"`
+			} `json:"assistantMessageEvent"`
+			RawMessage json.RawMessage `json:"message"`
+			Data       struct {
+				Disposition string `json:"disposition"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			return
+		}
+
+		activeTID := getCurTurnID()
+		switch ev.Type {
+		case "auto_retry_start":
+			if isPiBusyError(ev.ErrorMessage) {
+				m.runner.showAgentRetry(machine, threadID, activeTID)
+			}
+
+		case "compaction_start", "compaction_end":
+			compacted, errText := m.runner.notePiCompaction(machine, threadID, activeTID, line)
+			if compacted {
+				res.ContextTokens = 0 // unknown until the next model call
+			}
+			if compacting && errText != "" {
+				compactErr = errText
+			}
+
+		case "response":
+			if ev.ID == "ws-prompt" && compacting {
+				compactAnswered = true
+				if strings.Contains(strings.ToLower(ev.Error), "compaction cancelled") {
+					res.Cancelled = true
+				} else if !ev.Success {
+					res.Limit, _ = piUsageLimit(ev.Error)
+					res.ErrMsg = firstNonEmpty(compactErr, ev.Error, compactionErrorText(AgentPi, ""))
+				}
+				settled = true
+			} else if ev.ID == "ws-prompt" && !ev.Success {
+				res.ErrMsg = fallbackStr(strings.TrimSpace(ev.Error), "pi prompt rejected")
+				settled = true
+			} else if ev.ID == "ws-prompt" && ev.Data.Disposition == "handled" {
+				settled = true
+			}
+
+		case "extension_ui_request":
+			reqID := ev.ID
+			method := ev.Method
+			title := ev.Title
+			uiTID := activeTID
+			var bodyStr string
+			_ = json.Unmarshal(ev.RawMessage, &bodyStr)
+			// Handle asynchronously so stdout never stalls while awaiting user approval.
+			uiWG.Add(1)
+			go func() {
+				defer uiWG.Done()
+				m.handleExtensionUIRequest(ctx, machine, threadID, uiTID, spec.AccessMode, reqID, method, title, bodyStr, stdinWriter)
+			}()
+
+		case "message_update":
+			if ev.AssistantMessageEvent == nil {
+				return
+			}
+			switch ev.AssistantMessageEvent.Type {
+			case "text_delta":
+				if ev.AssistantMessageEvent.Delta != "" {
+					res.EmittedText = true
+					m.runner.emitDelta(machine, threadID, activeTID, ev.AssistantMessageEvent.Delta)
+				}
+			case "thinking_start":
+				activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
+				st := ToolStep{ID: activeThinkID, Kind: "think", Label: "Thinking", Status: "running"}
+				stepsByID[activeThinkID] = st
+				stepTurnID[activeThinkID] = activeTID
+				m.runner.emitStep(machine, threadID, activeTID, st)
+			case "thinking_delta":
+				if ev.AssistantMessageEvent.Delta != "" {
+					if activeThinkID == "" {
+						activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
+						st := ToolStep{
+							ID:     activeThinkID,
+							Kind:   "think",
+							Label:  "Thinking",
+							Output: truncateUTF8(ev.AssistantMessageEvent.Delta, maxToolOutputLen),
+							Status: "running",
+						}
+						stepsByID[activeThinkID] = st
+						stepTurnID[activeThinkID] = activeTID
+						m.runner.emitStep(machine, threadID, activeTID, st)
+					} else {
+						st := stepsByID[activeThinkID]
+						st.Output = truncateUTF8(st.Output+ev.AssistantMessageEvent.Delta, maxToolOutputLen)
+						stepsByID[activeThinkID] = st
+						m.runner.emitStepDelta(machine, threadID, stepOwnerTurn(activeThinkID), activeThinkID, ev.AssistantMessageEvent.Delta)
+					}
+				}
+			case "thinking_end":
+				if activeThinkID != "" {
+					st := stepsByID[activeThinkID]
+					st.Label = "Thought"
+					st.Status = "ok"
+					stepsByID[activeThinkID] = st
+					m.runner.emitStep(machine, threadID, stepOwnerTurn(activeThinkID), st)
+					activeThinkID = ""
+				}
+			}
+
+		case "tool_execution_start":
+			callID := fallbackStr(ev.ToolCallID, fmt.Sprintf("pi-tool-%d", lineNum))
+			st := buildSemanticToolStep(callID, ev.ToolName, ev.Args, "", spec.WorkDir, spec.HomeDir, true)
+			stepsByID[callID] = st
+			stepTurnID[callID] = activeTID
+			if st.Kind == "subagent" && m.runner != nil {
+				n := runningSubagents()
+				m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
+			}
+			m.runner.emitStep(machine, threadID, activeTID, st)
+
+		case "tool_execution_update":
+			if st, ok := stepsByID[ev.ToolCallID]; ok {
+				if txt := extractPiResultText(ev.PartialResult); txt != "" {
+					st.Output = truncateUTF8(txt, maxToolOutputLen)
+					stepsByID[ev.ToolCallID] = st
+					m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
+				}
+			}
+
+		case "tool_execution_end":
+			if st, ok := stepsByID[ev.ToolCallID]; ok {
+				if txt := extractPiResultText(ev.Result); txt != "" {
+					st.Output = truncateUTF8(txt, maxToolOutputLen)
+				}
+				if ev.IsError {
+					st.Status = "error"
+				} else {
+					st.Status = "ok"
+				}
+				if st.Kind == "subagent" {
+					st.SubagentStatus = st.Status
+				}
+				stepsByID[ev.ToolCallID] = st
+				if st.Kind == "subagent" && m.runner != nil {
+					n := runningSubagents()
+					m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
+				}
+				m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
+			}
+
+		case "message_end":
+			var msgObj struct {
+				StopReason   string   `json:"stopReason"`
+				ErrorMessage string   `json:"errorMessage"`
+				Usage        *piUsage `json:"usage"`
+			}
+			if json.Unmarshal(ev.RawMessage, &msgObj) == nil {
+				if msgObj.Usage != nil {
+					if c := msgObj.Usage.contextSize(); c > 0 {
+						res.ContextTokens = c
+						m.runner.reportContext(machine, threadID, activeTID, contextReport{Tokens: c})
+					}
+					res.OutputTokens += msgObj.Usage.Output
+				}
+				if msgObj.StopReason != "" && msgObj.StopReason != "error" {
+					res.ErrMsg, res.Limit = "", nil // pi tried again and it worked
+				}
+				if msgObj.StopReason == "error" && strings.TrimSpace(msgObj.ErrorMessage) != "" && res.ErrMsg == "" {
+					res.ErrMsg = strings.TrimSpace(msgObj.ErrorMessage)
+					if limit, said := piUsageLimit(msgObj.ErrorMessage); limit != nil {
+						res.Limit, res.ErrMsg = limit, firstNonEmpty(said, res.ErrMsg)
+					}
+				}
+			}
+
+		case "agent_settled":
+			if ev.Aborted {
+				res.Cancelled = true
+			}
+			settled = true
+		}
+	}
+	if resume != nil {
+		resume.await(heldHooks{
+			line: func(line []byte) {
+				if line = bytes.TrimSpace(line); len(line) > 0 && line[0] == '{' && !settled {
+					take(line)
+				}
+			},
+			steer: func(n *heldNote) { curTurnMu.Lock(); curTurnID = n.Turn; curTurnMu.Unlock() },
+			mode:  setMode,
+		})
+		close(live)
+	}
+
+	// Consume Pi RPC events until agent_settled or cancellation.
+	gone := false // it ended first
 	for !settled {
 		select {
 		case <-ctx.Done():
@@ -574,206 +796,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 
 		case line, ok := <-linesCh:
 			if !ok {
-				settled = true
+				settled, gone = true, true
 				break
 			}
-			lineNum++
-			var ev struct {
-				ID                    string          `json:"id"`
-				Type                  string          `json:"type"`
-				Command               string          `json:"command"`
-				Success               bool            `json:"success"`
-				Error                 string          `json:"error"`
-				ErrorMessage          string          `json:"errorMessage"`
-				Aborted               bool            `json:"aborted"`
-				Method                string          `json:"method"`
-				Title                 string          `json:"title"`
-				ToolCallID            string          `json:"toolCallId"`
-				ToolName              string          `json:"toolName"`
-				Args                  map[string]any  `json:"args"`
-				PartialResult         json.RawMessage `json:"partialResult"`
-				Result                json.RawMessage `json:"result"`
-				IsError               bool            `json:"isError"`
-				AssistantMessageEvent *struct {
-					Type  string `json:"type"`
-					Delta string `json:"delta"`
-				} `json:"assistantMessageEvent"`
-				RawMessage json.RawMessage `json:"message"`
-				Data       struct {
-					Disposition string `json:"disposition"`
-				} `json:"data"`
-			}
-			if json.Unmarshal(line, &ev) != nil {
-				continue
-			}
-
-			activeTID := getCurTurnID()
-			switch ev.Type {
-			case "auto_retry_start":
-				if isPiBusyError(ev.ErrorMessage) {
-					m.runner.showAgentRetry(machine, threadID, activeTID)
-				}
-
-			case "compaction_start", "compaction_end":
-				compacted, errText := m.runner.notePiCompaction(machine, threadID, activeTID, line)
-				if compacted {
-					res.ContextTokens = 0 // unknown until the next model call
-				}
-				if compacting && errText != "" {
-					compactErr = errText
-				}
-
-			case "response":
-				if ev.ID == "ws-prompt" && compacting {
-					compactAnswered = true
-					if strings.Contains(strings.ToLower(ev.Error), "compaction cancelled") {
-						res.Cancelled = true
-					} else if !ev.Success {
-						res.Limit, _ = piUsageLimit(ev.Error)
-						res.ErrMsg = firstNonEmpty(compactErr, ev.Error, compactionErrorText(AgentPi, ""))
-					}
-					settled = true
-				} else if ev.ID == "ws-prompt" && !ev.Success {
-					res.ErrMsg = fallbackStr(strings.TrimSpace(ev.Error), "pi prompt rejected")
-					settled = true
-				} else if ev.ID == "ws-prompt" && ev.Data.Disposition == "handled" {
-					settled = true
-				}
-
-			case "extension_ui_request":
-				reqID := ev.ID
-				method := ev.Method
-				title := ev.Title
-				uiTID := activeTID
-				var bodyStr string
-				_ = json.Unmarshal(ev.RawMessage, &bodyStr)
-				// Handle asynchronously so stdout never stalls while awaiting user approval.
-				uiWG.Add(1)
-				go func() {
-					defer uiWG.Done()
-					m.handleExtensionUIRequest(ctx, machine, threadID, uiTID, spec.AccessMode, reqID, method, title, bodyStr, stdinWriter)
-				}()
-
-			case "message_update":
-				if ev.AssistantMessageEvent == nil {
-					continue
-				}
-				switch ev.AssistantMessageEvent.Type {
-				case "text_delta":
-					if ev.AssistantMessageEvent.Delta != "" {
-						res.EmittedText = true
-						m.runner.emitDelta(machine, threadID, activeTID, ev.AssistantMessageEvent.Delta)
-					}
-				case "thinking_start":
-					activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
-					st := ToolStep{ID: activeThinkID, Kind: "think", Label: "Thinking", Status: "running"}
-					stepsByID[activeThinkID] = st
-					stepTurnID[activeThinkID] = activeTID
-					m.runner.emitStep(machine, threadID, activeTID, st)
-				case "thinking_delta":
-					if ev.AssistantMessageEvent.Delta != "" {
-						if activeThinkID == "" {
-							activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
-							st := ToolStep{
-								ID:     activeThinkID,
-								Kind:   "think",
-								Label:  "Thinking",
-								Output: truncateUTF8(ev.AssistantMessageEvent.Delta, maxToolOutputLen),
-								Status: "running",
-							}
-							stepsByID[activeThinkID] = st
-							stepTurnID[activeThinkID] = activeTID
-							m.runner.emitStep(machine, threadID, activeTID, st)
-						} else {
-							st := stepsByID[activeThinkID]
-							st.Output = truncateUTF8(st.Output+ev.AssistantMessageEvent.Delta, maxToolOutputLen)
-							stepsByID[activeThinkID] = st
-							m.runner.emitStepDelta(machine, threadID, stepOwnerTurn(activeThinkID), activeThinkID, ev.AssistantMessageEvent.Delta)
-						}
-					}
-				case "thinking_end":
-					if activeThinkID != "" {
-						st := stepsByID[activeThinkID]
-						st.Label = "Thought"
-						st.Status = "ok"
-						stepsByID[activeThinkID] = st
-						m.runner.emitStep(machine, threadID, stepOwnerTurn(activeThinkID), st)
-						activeThinkID = ""
-					}
-				}
-
-			case "tool_execution_start":
-				callID := fallbackStr(ev.ToolCallID, fmt.Sprintf("pi-tool-%d", lineNum))
-				st := buildSemanticToolStep(callID, ev.ToolName, ev.Args, "", spec.WorkDir, spec.HomeDir, true)
-				stepsByID[callID] = st
-				stepTurnID[callID] = activeTID
-				if st.Kind == "subagent" && m.runner != nil {
-					n := runningSubagents()
-					m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
-				}
-				m.runner.emitStep(machine, threadID, activeTID, st)
-
-			case "tool_execution_update":
-				if st, ok := stepsByID[ev.ToolCallID]; ok {
-					if txt := extractPiResultText(ev.PartialResult); txt != "" {
-						st.Output = truncateUTF8(txt, maxToolOutputLen)
-						stepsByID[ev.ToolCallID] = st
-						m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
-					}
-				}
-
-			case "tool_execution_end":
-				if st, ok := stepsByID[ev.ToolCallID]; ok {
-					if txt := extractPiResultText(ev.Result); txt != "" {
-						st.Output = truncateUTF8(txt, maxToolOutputLen)
-					}
-					if ev.IsError {
-						st.Status = "error"
-					} else {
-						st.Status = "ok"
-					}
-					if st.Kind == "subagent" {
-						st.SubagentStatus = st.Status
-					}
-					stepsByID[ev.ToolCallID] = st
-					if st.Kind == "subagent" && m.runner != nil {
-						n := runningSubagents()
-						m.runner.setActiveBackgroundWork(machine, threadID, activeTID, n > 0, n)
-					}
-					m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
-				}
-
-			case "message_end":
-				var msgObj struct {
-					StopReason   string   `json:"stopReason"`
-					ErrorMessage string   `json:"errorMessage"`
-					Usage        *piUsage `json:"usage"`
-				}
-				if json.Unmarshal(ev.RawMessage, &msgObj) == nil {
-					if msgObj.Usage != nil {
-						if c := msgObj.Usage.contextSize(); c > 0 {
-							res.ContextTokens = c
-							m.runner.reportContext(machine, threadID, activeTID, contextReport{Tokens: c})
-						}
-						res.OutputTokens += msgObj.Usage.Output
-					}
-					if msgObj.StopReason != "" && msgObj.StopReason != "error" {
-						res.ErrMsg, res.Limit = "", nil // pi tried again and it worked
-					}
-					if msgObj.StopReason == "error" && strings.TrimSpace(msgObj.ErrorMessage) != "" && res.ErrMsg == "" {
-						res.ErrMsg = strings.TrimSpace(msgObj.ErrorMessage)
-						if limit, said := piUsageLimit(msgObj.ErrorMessage); limit != nil {
-							res.Limit, res.ErrMsg = limit, firstNonEmpty(said, res.ErrMsg)
-						}
-					}
-				}
-
-			case "agent_settled":
-				if ev.Aborted {
-					res.Cancelled = true
-				}
-				settled = true
-			}
+			take(line)
 		}
 	}
 
@@ -788,6 +814,9 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		if s := strings.TrimSpace(stderrBuf.String()); s != "" {
 			res.ErrMsg = conciseCLIError(s, "", waitErr)
 		}
+	}
+	if gone && res.ErrMsg == "" && !res.Cancelled {
+		res.ErrMsg = errHeldLost // half an answer must not look like a whole one
 	}
 	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
 		res.SessionInvalid = true
@@ -838,7 +867,7 @@ func (m *piRPCManager) handleExtensionUIRequest(
 		toolName := fallbackStr(strings.TrimSpace(payload.Tool), "tool")
 		dec, cancelled := m.runner.requestToolExecApproval(
 			ctx, machine, threadID, turnID,
-			fmt.Sprintf("pi-%s-%s", shortRandHex(3), reqID),
+			"pi-"+lineKey([]byte(threadID))+"-"+reqID,
 			toolName, payload.Input, "Allow "+toolName,
 		)
 		if cancelled {

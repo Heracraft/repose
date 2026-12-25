@@ -104,7 +104,7 @@
 	   so the rules below keep their names. */
 	.hk-code.cl {
 		--hk-code-bg: var(--hk-surface-2);
-		--hk-code-bar: var(--hk-surface);
+		--hk-code-bar: var(--hk-field);
 		--hk-code-border: var(--hk-border);
 		--hk-code-border-outer: transparent;
 		--hk-code-text: var(--hk-text);

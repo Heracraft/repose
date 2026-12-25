@@ -99,6 +99,8 @@ func parkReasonWords(r string) string {
 		return r
 	case "an earlier park of this machine did not finish":
 		return "an earlier save of it did not finish"
+	case "Ubuntu is still downloading to this host":
+		return "Ubuntu is still downloading to the host, a few minutes more"
 	case "pool has no room for the image":
 		return "the disk has no room for its memory"
 	case "deadline passed", "snapshot would outlast the deadline":

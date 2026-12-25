@@ -52,16 +52,21 @@ func (h *Handler) DiscoveryHits() int64 { return h.discovery.n.Load() }
 // listenRetry is how often a failed bind of 9228 is tried again.
 var listenRetry = 5 * time.Second
 
+var loopbacks = []string{"127.0.0.1", "::1"}
+
 // Serve listens on 127.0.0.1:9228 and [::1]:9228 until ctx ends. A bind
 // that fails (the port held for a moment, no IPv6 loopback yet) is tried
 // again every listenRetry rather than given up until guestd restarts.
 func (h *Handler) Serve(ctx context.Context) error {
 	errs := make(chan error, 2)
-	for _, addr := range []string{"127.0.0.1", "::1"} {
+	for _, addr := range loopbacks {
 		go func(addr string) {
 			warned := false
 			for {
-				ln, err := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(connectors.GuestPort)))
+				ln, err := h.inherited(addr), error(nil)
+				if ln == nil {
+					ln, err = net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(connectors.GuestPort)))
+				}
 				if err == nil {
 					errs <- h.ServeListener(ctx, ln)
 					return
@@ -122,9 +127,12 @@ func fromABrowser(r *http.Request) bool {
 // ServeListener serves the HTTP path on ln (tests pass their own).
 func (h *Handler) ServeListener(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	h.serving(ln, srv)
 	go func() {
 		<-ctx.Done()
-		_ = srv.Close()
+		if !h.handedOver() { // else Drain ends it, once its calls are over
+			_ = srv.Close()
+		}
 	}()
 	h.log.Info("connector listener up", "event", "listen", "listener", "connectors")
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -149,6 +157,8 @@ func answer(w http.ResponseWriter, e Entry, code, host string) {
 // ServeHTTP is /<name>/<path>, plus HTTP CONNECT for the GitHub multi-org proxy.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
+		h.handed.tunnels.Add(1)
+		defer h.handed.tunnels.Done()
 		h.serveConnect(w, r)
 		return
 	}

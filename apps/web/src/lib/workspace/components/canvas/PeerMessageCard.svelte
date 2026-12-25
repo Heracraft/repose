@@ -86,32 +86,9 @@
 	ariaLabel={`${verb} ${senderName}`}
 >
 	{#if renderedBody}
-		<div class="peer-msg-prose ws-md">
+		<div class="ws-md">
 			<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes raw HTML -->
 			{@html renderedBody}
 		</div>
 	{/if}
 </PeerDisclosure>
-
-<style>
-	.peer-msg-prose {
-		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--ws-ink-2);
-	}
-
-	.peer-msg-prose :global(p) {
-		margin: 0 0 6px;
-		font-size: inherit;
-		line-height: inherit;
-		color: inherit;
-	}
-
-	.peer-msg-prose :global(p:last-child) {
-		margin-bottom: 0;
-	}
-
-	.peer-msg-prose :global(code) {
-		font-size: var(--ws-text-xs);
-	}
-</style>

@@ -222,6 +222,22 @@ func UnfinishedRestore(ctx context.Context, q store.Querier, projectID uuid.UUID
 	return u.unfinished, err
 }
 
+// NeverCreated is whether no machine of the project ever ran: a create
+// failed, or its host never answered it, and nothing has made or started one
+// since. The project may name a guest id all the same, which it gets when the
+// create is sent. A CreateGuest with that id is the way on, whatever its host
+// has of it: nothing, a record without a system, or a create still under way
+// (DECISIONS I-2677).
+func NeverCreated(ctx context.Context, q store.Querier, p *store.Project) (bool, error) {
+	if p.State != "error" || p.GuestIP != nil {
+		return false, nil
+	}
+	var never bool
+	err := q.QueryRow(ctx, `select coalesce(bool_or(kind = 'create' and state = 'error'), false) and not coalesce(bool_or(state = 'done' or kind = 'restore'), false)
+		from ops where project_id = $1 and kind in ('create', 'restore', 'start')`, p.ID).Scan(&never)
+	return never, err
+}
+
 // restoreFailure is what a project's newest failed restore says.
 type restoreFailure struct {
 	unfinished bool
@@ -1545,6 +1561,9 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 			if err := setVMSize(ctx, e.pool, p.ID, c.GetVm()); err != nil {
 				return err
 			}
+			if err := setNamesFailed(ctx, e.pool, p.ID, c.GetNamesFailed()); err != nil {
+				return err
+			}
 		}
 		if err := e.resignHostCert(ctx, p, u, c.GuestIp); err != nil {
 			return err
@@ -1625,6 +1644,9 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		if err := setVMSize(ctx, e.pool, p.ID, res.GetStart().GetVm()); err != nil {
 			return err
 		}
+		if err := setNamesFailed(ctx, e.pool, p.ID, res.GetStart().GetNamesFailed()); err != nil {
+			return err
+		}
 		// StartResult is the only result of a start, and until I-720 it
 		// carried no address: a start after a create that failed past the
 		// guest's own boot left the project running and unroutable, which
@@ -1683,6 +1705,11 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		}
 		if op.Kind == KindDestroy {
 			return nil
+		}
+		if res.GetStop().GetPowerCut() {
+			if err := e.powerCut(ctx, op, p); err != nil {
+				return err
+			}
 		}
 		return e.setState(ctx, p, "stopped")
 	case PhaseSnapshot:
@@ -1982,6 +2009,15 @@ func setVMSize(ctx context.Context, q store.Querier, id uuid.UUID, v *hostdv1.Vm
 	return err
 }
 
+// setNamesFailed records whether a machine that just started could look up
+// no name (DECISIONS I-2680). Only a host the account owns is believed: a
+// host of repose's never asks.
+func setNamesFailed(ctx context.Context, q store.Querier, id uuid.UUID, failed bool) error {
+	_, err := q.Exec(ctx, `update projects p set names_failed = $2 and exists
+		(select 1 from hosts h where h.id = p.host_id and h.owner_account_id is not null) where p.id = $1`, id, failed)
+	return err
+}
+
 // vmSizeOf is hostd's VmSize as the column stores it; nil for none.
 func vmSizeOf(v *hostdv1.VmSize) *store.VMSize {
 	if v == nil || v.Vcpus == 0 || v.MemMib == 0 {
@@ -2086,7 +2122,7 @@ func (e *Engine) markDestroyed(ctx context.Context, op *store.Op, projectID uuid
 	// snapshot a restore counts (restore.go), and the plan's disk reads
 	// live projects only.
 	tag, err := e.pool.Exec(ctx, `update projects set state = 'destroyed', destroyed_at = now(), host_id = null, guest_id = null, guest_ip = null, vsock_cid = null,
-		last_error = null, host_unreachable = false, resting_since = null, resting_tier = null, resting_tier_at = null, vm_size = null
+		last_error = null, host_unreachable = false, resting_since = null, resting_tier = null, resting_tier_at = null, vm_size = null, names_failed = false
 		where id = $1 and destroyed_at is null`, projectID)
 	if err != nil {
 		return err
@@ -2129,7 +2165,7 @@ func bootTimings(b *hostdv1.BootTimings) map[string]any {
 		return nil
 	}
 	return map[string]any{"volume_ms": b.VolumeMs, "prepare_ms": b.PrepareMs, "ready_ms": b.ReadyMs,
-		"paths_ms": b.PathsMs, "setup_ms": b.SetupMs, "total_ms": b.TotalMs}
+		"paths_ms": b.PathsMs, "setup_ms": b.SetupMs, "total_ms": b.TotalMs, "base_fetch_ms": b.BaseFetchMs}
 }
 
 // ownHostRefusal is the error a placement that only the account's own
@@ -2190,6 +2226,12 @@ func (e *Engine) ownHostRefusalDetail(ctx context.Context, p *store.Project, pin
 	detail["host"], detail["host_state"], detail["host_count"] = live[0].Name, live[0].State, len(live)
 	if len(live) == 1 {
 		h := live[0]
+		if r, ok := rooms[h.ID]; ok && h.State == "ready" && r.Shares && r.FreeBytes < scheduler.OwnedStartFreeBytes && r.Guests > 0 {
+			// Full: with the machines to stop, as a start there is told.
+			if full, ok := e.ownHostFullRefusal(ctx, h.ID, p.ID); ok {
+				return full, detail
+			}
+		}
 		return ownLabel(h.Name, h.Arch) + " " + e.ownHostWhy(h, p.Class, false, rooms), detail
 	}
 	why := make([]string, len(live))

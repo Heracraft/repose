@@ -526,5 +526,63 @@ STUB
   check hn_sshd_listen 1 "$(grep -cx 'ListenAddress 10.255.0.5' "$hn_dir/run/sshd.conf")"
 fi
 
+# ---- file modes and loop file permissions (DECISIONS I-2735) -------------
+flblock=$(sed -n '/^# ---- file and loop helpers /,/^# ---- end of file and loop helpers/p' "$installer")
+if [ -z "$flblock" ]; then
+  fail=$((fail + 1))
+  echo "FAIL: no file and loop helpers block in $installer"
+else
+  mroot=$world/modes
+  mkdir -p "$mroot/tmp"
+  step() {
+    local what=$1; shift
+    [ "${1:-}" = -- ] && shift
+    if [ "$dry" = 1 ]; then
+      echo "would: $what"
+      return 0
+    fi
+    "$@"
+  }
+  # shellcheck disable=SC2034 # used by sourced install_file
+  tmp=$mroot/tmp
+  dry=0
+  # shellcheck source=/dev/null
+  . <(printf '%s\n' "$flblock")
+
+  # Under umask 022 (the installer's global umask), guests.img must be 0600
+  # on creation and an existing 0644 file must be tightened to 0600 on re-run.
+  old_umask=$(umask)
+  umask 022
+  loop_new=$mroot/var/lib/repose/guests.img
+  create_loop_file "$loop_new" 1 >/dev/null
+  check loop_created_0600 600 "$(stat -c %a "$loop_new")"
+  chmod 0644 "$loop_new"
+  dry=1
+  dry_out=$(tighten_loop_file "$loop_new")
+  check loop_dry_keeps_mode 644 "$(stat -c %a "$loop_new")"
+  check loop_dry_prints 1 "$(grep -c 'would: restrict .* to 0600' <<< "$dry_out")"
+  dry=0
+  tighten_loop_file "$loop_new" >/dev/null
+  check loop_tightened_0600 600 "$(stat -c %a "$loop_new")"
+
+  # install_file under umask 077 still creates 0755 dir + 0644 file.
+  umask 077
+  printf 'same\n' | install_file 0644 "$mroot/etc/repose/conf" >/dev/null
+  check install_file_dir_0755 755 "$(stat -c %a "$mroot/etc/repose")"
+  check install_file_mode_0644 644 "$(stat -c %a "$mroot/etc/repose/conf")"
+
+  # Pre-existing 0700 dir with an already-matching file must still be repaired
+  # to 0755 on re-run (dry=0), and left alone under dry=1.
+  chmod 0700 "$mroot/etc/repose"
+  dry=1
+  dry_dir=$(printf 'same\n' | install_file 0644 "$mroot/etc/repose/conf")
+  check install_file_dry_dir_kept 700 "$(stat -c %a "$mroot/etc/repose")"
+  check install_file_dry_dir_prints 1 "$(grep -c 'would: chmod 0755 ' <<< "$dry_dir")"
+  dry=0
+  printf 'same\n' | install_file 0644 "$mroot/etc/repose/conf" >/dev/null
+  check install_file_repairs_0700_same_content 755 "$(stat -c %a "$mroot/etc/repose")"
+  umask "$old_umask"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

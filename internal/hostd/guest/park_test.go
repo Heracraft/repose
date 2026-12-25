@@ -323,7 +323,7 @@ func TestParkThenUnparkRestoresTheGuest(t *testing.T) {
 		t.Fatalf("state %s after the park, want running", g.State)
 	}
 	rec := fh.record(gid1)
-	if rec == nil || rec.State != park.StateComplete || rec.Fingerprint != "sb-1" || rec.CHVersion == "" || len(rec.WrappedKey) != park.KeyBytes {
+	if rec == nil || rec.State != park.StateComplete || rec.Fingerprint != "sb-1" || rec.Hypervisor == "" || rec.CHVersion != "" || len(rec.WrappedKey) != park.KeyBytes {
 		t.Fatalf("record %+v", rec)
 	}
 	calls := fh.chCalls()
@@ -376,7 +376,7 @@ func TestUnparkDiscardsAStaleImage(t *testing.T) {
 			g.VolumeBytes += 1 << 30
 			_ = fh.st.PutGuest(g)
 		},
-		"chver": func(fh *parkHarness) { fh.chc.Ver = "cloud-hypervisor v54.0.0" },
+		"chver": func(fh *parkHarness) { fh.chc.Ver = "cloud-hypervisor v52.0" },
 		"partial": func(fh *parkHarness) {
 			r := fh.record(gid1)
 			r.State = park.StateWriting

@@ -2,7 +2,8 @@ package workspace
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/heracraft/repose/internal/keepjson"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // A goal is what one person wants done, in their words, and the thread that
@@ -115,6 +119,8 @@ type Goal struct {
 
 // goalRecord is a goal as the file holds it.
 type goalRecord struct {
+	extra *keepjson.Extra // what a newer daemon wrote and this one does not know
+
 	Version int  `json:"version"`
 	Goal    Goal `json:"goal"`
 	// Tell is what the lead's next turn carries from the daemon: the brief, or
@@ -257,9 +263,11 @@ func readGoalFile(path, lead string) (*goalRecord, string) {
 		return nil, "unreadable"
 	}
 	var rec goalRecord
-	if json.Unmarshal(raw, &rec) != nil {
+	extra, err := keepjson.Decode(raw, &rec)
+	if err != nil {
 		return nil, "corrupt"
 	}
+	rec.extra = extra
 	g := &rec.Goal
 	if rec.Version != goalStoreVersion || g.LeadThreadID != lead || strings.TrimSpace(g.Text) == "" ||
 		utf8.RuneCountInString(g.Text) > maxGoalText || len(g.Steps) > maxGoalSteps {
@@ -299,7 +307,7 @@ func (r *ThreadRunner) saveGoal(machine, lead string) {
 	dir := r.goalsDir
 	var data []byte
 	if rec := r.goals[threadKey(machine, lead)]; rec != nil {
-		data, _ = json.Marshal(rec)
+		data, _ = keepjson.Encode(rec, rec.extra)
 	}
 	local := machine == r.fleet.LocalSlug()
 	r.mu.Unlock()
@@ -1346,7 +1354,7 @@ func (r *ThreadRunner) goalTurnPromptLocked(machine, threadID, turnID, prompt st
 	var b strings.Builder
 	switch tell {
 	case goalTellBrief:
-		b.WriteString(goalBrief(cmd, threadID))
+		b.WriteString(goalBrief(cmd, threadID, r.startTool.known()))
 		b.WriteString(goalText)
 		note = goalStartedNote
 	case goalTellText:
@@ -1368,6 +1376,13 @@ func (r *ThreadRunner) goalTurnPromptLocked(machine, threadID, turnID, prompt st
 		b.WriteString(prompt)
 	}
 	return b.String(), note
+}
+
+// goalTellKey names what the lead is owed: another note, or other words of the
+// goal, have another key.
+func goalTellKey(rec *goalRecord) string {
+	sum := sha256.Sum256([]byte(rec.Tell + "\x00" + rec.Goal.Text))
+	return hex.EncodeToString(sum[:8])
 }
 
 // goalToldLocked is a turn of the lead ending well. It reports whether the
@@ -1395,7 +1410,14 @@ const goalChangedBrief = `[Repose] The person changed the words of the goal you 
 
 // goalBrief is the daemon's note to a new lead. It goes out once, ahead of
 // the person's words, and the thread shows it as the daemon's.
-func goalBrief(cmd, threadID string) string {
+func goalBrief(cmd, threadID, startTool string) string {
+	worker := "Do big and parallel work yourself too, one step after the other: nothing on this machine starts another thread."
+	switch startTool {
+	case relaymcp.ToolDelegate:
+		worker = "Start a worker only for big or parallel work: " + startTool + " with top_level true and notify true, and new_worktree true when another thread writes at the same time. Give a new job to a new worker, two or three at once."
+	case relaymcp.ToolSpawn:
+		worker = "Start a worker only for big or parallel work: " + startTool + " with notify true, and new_worktree true when another thread writes at the same time. Give a new job to a new worker, two or three at once."
+	}
 	c := cmd + " %s --thread " + threadID
 	return `[Repose] You lead a goal in this thread. The goal is at the end of this note, in the person's words; you never change them. The person reads your steps and decisions, not this thread, so keep them true.
 
@@ -1415,7 +1437,7 @@ A step has a title, a state (todo, doing, done or blocked) and, optionally, thre
 How to lead:
 
 1. Read first, in this project only. If the goal does not say what done means, decide it, record it, and keep it small. Then publish the steps: results the person gets, not chores. A small goal is one or two steps you do yourself.
-2. Start a worker only for big or parallel work: delegate_task with top_level true and notify true (an older machine has agent_spawn), and new_worktree true when another thread writes at the same time. Give a new job to a new worker, two or three at once.
+2. ` + worker + `
 3. A worker knows only what you write: the job, what done means, how to prove it, to commit, and to report to you, not the person, in under 3000 characters. Put its thread id on its step.
 4. End your turn; a report wakes you. Never wait in a loop.
 5. Merge the work yourself, run the tests, and remove merged worktrees. Keep this checkout on its branch.
@@ -1423,8 +1445,6 @@ How to lead:
 7. Update steps and now when a fact changes and after an answer.
 8. Choose where a sensible default exists, and record it with decide. Ask, with your question tool, where the goal says to ask, and before lost data, a secret, money, a public or irreversible change, or a change to the goal. Run show first. Never pass on an approval as the person's.
 9. When all steps are done, run finish, in plain words.
-
-With no tool that starts another thread, do the steps yourself.
 
 The goal, in the person's words:
 

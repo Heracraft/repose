@@ -77,8 +77,15 @@ func (d *Daemon) parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logge
 	deps := guest.ParkDeps{
 		Image:       &park.Image{R: r, LVM: l, Mount: &mount.Real{R: r}},
 		Fingerprint: park.Fingerprint,
+		DiskMark:    park.DiskMark,
 	}
 	if !o.Park.Enabled {
+		if o.OwnedHost {
+			// A server of the account's own keeps the key itself. It makes
+			// no save yet and reads one that a newer hostd made: a rollback
+			// must not leave a frozen machine asleep (DECISIONS I-2721).
+			deps.Sealer, deps.ReadOnly = hostKey(o.StateDir), true
+		}
 		return cfg, deps
 	}
 	switch {
@@ -118,6 +125,57 @@ func (d *Daemon) parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logge
 		cfg.Enabled = false
 	}
 	return cfg, deps
+}
+
+// HostKeyFile is an owned x86 host's own wrapping key, in hostd's state
+// directory.
+const HostKeyFile = "park-key.json"
+
+// hostKey is an owned host's key. A key that wrapped a save on this host
+// is in use until that save is gone; records that cannot be read count as
+// saves.
+func hostKey(stateDir string) *park.HostKey {
+	return &park.HostKey{Path: filepath.Join(stateDir, HostKeyFile), InUse: func(id string) bool {
+		for _, dir := range []string{"rest", "freeze"} {
+			recs := park.Store{Dir: filepath.Join(stateDir, dir)}
+			ids, err := recs.List()
+			if err != nil {
+				return true
+			}
+			for _, g := range ids {
+				if r, err := recs.Get(g); err != nil || r == nil || r.KeyID == id {
+					return true
+				}
+			}
+		}
+		return false
+	}}
+}
+
+// hostKeyLoop makes or reads the host's own key at hostd's start, moves it
+// into a TPM that can be reached later, and says each time where it is. A
+// key that does not open is tried again hourly.
+func hostKeyLoop(ctx context.Context, k *park.HostKey, log *slog.Logger) {
+	kind := ""
+	for {
+		wait := time.Minute // after a run of the installer
+		err := k.Refresh(ctx)
+		switch now := k.Kind(); {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			wait = time.Hour
+			log.Warn("host key not ready; a frozen machine waits for it", "event", "guest_park", "err", err.Error())
+		case now != kind:
+			kind = now
+			log.Info("host key ready", "event", "guest_park", "kept_in", kind)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 // parkKeyLoop keeps the wrap key's public half fresh, so a park at

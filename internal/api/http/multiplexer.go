@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"github.com/google/uuid"
 	"sync/atomic"
 
 	"github.com/heracraft/repose/internal/api/store"
@@ -52,8 +53,12 @@ func herdrGate(ctx context.Context, q store.Querier, slug string, base *string, 
 
 // headlessGate refuses a headless trigger on a machine whose base
 // predates it (I-1941). Turning headless off is never gated; the caller
-// checks the value first.
-func headlessGate(ctx context.Context, q store.Querier, slug string, base *string) error {
+// checks the value first. A machine with a core layer is asked for the word
+// and not for its base (I-2689).
+func headlessGate(ctx context.Context, q store.Querier, id uuid.UUID, slug string, base *string) error {
+	if has, _, err := store.LayerHas(ctx, q, id, "headless_trigger"); err != nil || has {
+		return err
+	}
 	return baseGate(ctx, q, "a headless trigger", *headlessMin.Load(), slug, base, false)
 }
 

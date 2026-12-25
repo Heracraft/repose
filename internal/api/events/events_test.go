@@ -1321,3 +1321,81 @@ func TestDiskNoticesTellTheTruthOnce(t *testing.T) {
 		t.Fatalf("a Mac's notice names the guard: %q", summary)
 	}
 }
+
+// TestACrashingMachineIsToldOnce (DECISIONS I-2683): the first crash_loop
+// notifies, a later try that did not last changes the sentence only, a
+// resend of the same event adds nothing, and running again clears it.
+func TestACrashingMachineIsToldOnce(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pid, gid, hid := seedOn(t, pool)
+	say := func(id, state, reason string) {
+		t.Helper()
+		ev := &hostdv1.Event{EventId: id, Ts: time.Now().Unix(), Ev: &hostdv1.Event_GuestStateChanged{GuestStateChanged: &hostdv1.GuestStateChanged{GuestId: gid.String(), State: state, Reason: reason}}}
+		if !ing.OnEvent(ctx, hid, ev) {
+			t.Fatalf("%s %s not acked", state, reason)
+		}
+	}
+	check := func(when string, told int, lastError bool) {
+		t.Helper()
+		var n int
+		_ = pool.QueryRow(ctx, "select count(*) from events where project_id = $1 and kind = $2", pid, events.MachineCrashedKind).Scan(&n)
+		p, err := store.GetProject(ctx, pool, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has := p.LastError != nil && (strings.HasPrefix(*p.LastError, events.MachineCrashedKind+": ") || strings.HasPrefix(*p.LastError, events.CrashedDownCode+": ")); n != told || has != lastError {
+			t.Fatalf("%s: told %d times, last_error %q", when, n, derefStr(p.LastError))
+		}
+	}
+	say("c1", "error", events.CrashLoopReason)
+	say("c1", "error", events.CrashLoopReason)
+	check("three quick crashes", 1, true)
+	say("c2", "starting", "")
+	say("c3", "error", "create: step 10 (ready) failed")
+	say("c4", "error", events.CrashedAgainReason)
+	check("a later try", 1, true)
+	say("c5", "running", "")
+	check("running again", 1, false)
+	// Later, past the window that joins two events of one kind.
+	if _, err := pool.Exec(ctx, "update events set ts = ts - interval '1 hour' where project_id = $1", pid); err != nil {
+		t.Fatal(err)
+	}
+	say("c6", "error", events.CrashGaveUpReason)
+	check("no more tries", 2, true)
+}
+
+// TestABlockedMachineIsToldOnceADay (DECISIONS I-2714): hostd says it again
+// after each of its own restarts; the owner hears it once a day.
+func TestABlockedMachineIsToldOnceADay(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	pid, gid, hid := seedOn(t, pool)
+	told := func(id string) (n int) {
+		t.Helper()
+		if !ing.OnEvent(ctx, hid, &hostdv1.Event{EventId: id, Ts: time.Now().Unix(), Ev: &hostdv1.Event_HostWarning{HostWarning: &hostdv1.HostWarning{Kind: events.ConsoleBlockedKind, GuestId: gid.String()}}}) {
+			t.Fatalf("%s not acked", id)
+		}
+		if err := pool.QueryRow(ctx, "select count(*) from events where project_id = $1 and kind = $2 and summary like '%repose restart%'", pid, events.ConsoleBlockedKind).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := told("b1"); n != 1 {
+		t.Fatalf("told %d times", n)
+	}
+	if _, err := pool.Exec(ctx, "update events set ts = ts - interval '2 hours' where project_id = $1", pid); err != nil {
+		t.Fatal(err)
+	}
+	if n := told("b2"); n != 1 {
+		t.Fatalf("two hours later: told %d times", n)
+	}
+	if _, err := pool.Exec(ctx, "update events set ts = ts - interval '1 day' where project_id = $1", pid); err != nil {
+		t.Fatal(err)
+	}
+	if n := told("b3"); n != 2 {
+		t.Fatalf("a day later: told %d times", n)
+	}
+}

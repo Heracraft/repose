@@ -182,3 +182,39 @@ func TestMacFullOfRestingMachinesSaysSo(t *testing.T) {
 		t.Fatalf("Mac full of resting machines: %+v\nwant message %q", op.Error, want)
 	}
 }
+
+// I-2699: on a Mac that sizes each start, the refusal says what each
+// machine holds and names the paused one to stop, never the one at work;
+// one saved to disk holds nothing and is not named.
+func TestMacFullRefusalNamesTheMachineToStop(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	u := h.NewUser("owner")
+	if _, err := h.Pool.Exec(h.Ctx, "update hosts set name = 'mini', arch = 'aarch64', owner_account_id = $1 where id = $2", u.ID, h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	add := func(slug string, mib int, rest string) {
+		t.Helper()
+		if _, err := h.Pool.Exec(h.Ctx, `insert into projects (id, user_id, name, slug, class, state, host_id, volume_bytes, started_at, vm_size, resting_since, resting_tier, resting_tier_at)
+			values ($1, $2, $3, $3, 'large', 'running', $4, 1, now(), jsonb_build_object('mem_mib', $5::int), case when $6 <> '' then now() end, nullif($6, ''), case when $6 <> '' then now() end)`,
+			store.NewID(), u.ID, slug, h.HostID, mib, rest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refusal := func(name string) any {
+		t.Helper()
+		p := h.NewProject(u, name, "small")
+		return h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindCreate, ProjectID: &p.ID, Phases: ops.PlanCreate()})).Error["message"]
+	}
+	h.Fake.SetFail("CreateGuest", "insufficient_capacity")
+	h.Fake.SetFailMessage("CreateGuest", "the machines running on this host hold 12288 of the 12288 MiB it gives its machines, and one starts with at least 2048 MiB: stop one first")
+	const elsewhere = ", or run it on repose's servers: repose run --host repose"
+	add("web", 8192, "")
+	add("old", 6144, "frozen")
+	if got, want := refusal("one"), "your Mac mini is full: web (8 GB) holds its memory. Stop web"+elsewhere; got != want {
+		t.Fatalf("one at work: %q, want %q", got, want)
+	}
+	add("api", 4096, "paused")
+	if got, want := refusal("two"), "your Mac mini is full: api (paused, 4 GB) and web (8 GB) hold its memory. Stop api"+elsewhere; got != want {
+		t.Fatalf("one paused: %q, want %q", got, want)
+	}
+}

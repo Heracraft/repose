@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heracraft/repose/internal/basefetch"
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 	"github.com/heracraft/repose/internal/machost"
 )
@@ -48,6 +49,7 @@ type d2Mac struct {
 	jobs    map[string]bool // "<domain>/<label>" launchd has loaded
 	srv     *httptest.Server
 	served  int
+	base    *basefetch.Base // what /public/base names; nil is 404
 }
 
 // mapped puts an absolute path of the Mac's under the test's root.
@@ -97,6 +99,7 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 		return nil, nil
 	}
 	macSudo = m.doSudo
+	macFreeBytes = func(string) int64 { return 0 } // no early download
 	// The lock as a Mac at its defaults has it, and nobody at a
 	// terminal (I-1738); maclock_test.go answers otherwise.
 	oldLock, oldCan, oldNoLogin := macScreenLockState, macCanAsk, macNobodyLoggedIn
@@ -116,6 +119,7 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 		macFS = func(p string) string { return p }
 		macExec = func(string, ...string) ([]byte, error) { return nil, nil }
 		macSudo = func(...string) error { return errors.New("sudo in a test") }
+		macFreeBytes = func(string) int64 { return 0 }
 	})
 
 	// A release: the bundle and its manifest, signed by a key of the
@@ -153,6 +157,14 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 			sig, _ := ecdsa.SignASN1(rand.Reader, key, d[:])
 			man.Signature = base64.StdEncoding.EncodeToString(sig)
 			_ = json.NewEncoder(w).Encode(man)
+		case "/public/base":
+			if m.base == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(m.base)
+		case "/rootfs", "/kernel", "/initramfs":
+			http.ServeContent(w, r, "", time.Time{}, strings.NewReader("the "+r.URL.Path))
 		case "/bundle":
 			m.served++
 			_, _ = w.Write(bundle.Bytes())
@@ -164,7 +176,7 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 	t.Setenv(envMacHostManifestURL, m.srv.URL+"/manifest")
 	t.Setenv(envMacHostPubKey, pubPath)
 
-	e := &Env{HomeDir: home}
+	e := &Env{HomeDir: home, Cfg: Config{APIURL: m.srv.URL}} // not production's public base
 	errOut := &bytes.Buffer{}
 	e.Out, e.ErrOut = &bytes.Buffer{}, errOut
 	return e, errOut, m
@@ -210,13 +222,70 @@ func (m *d2Mac) doSudo(args ...string) error {
 		if err := os.MkdirAll(filepath.Dir(a[len(a)-1]), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(a[len(a)-1], b, mode)
+		if err := os.WriteFile(a[len(a)-1], b, mode); err != nil {
+			return err
+		}
+		return os.Chmod(a[len(a)-1], mode)
+	case "chmod":
+		return applyFakeChmod(a[1:])
 	case "launchctl":
 		if len(a) == 3 && a[1] == "bootout" {
 			delete(m.jobs, a[2])
 		}
 	}
-	return nil // chmod, chown, hdiutil, true
+	return nil // chown, hdiutil, true
+}
+
+func applyFakeChmod(args []string) error {
+	recursive := false
+	if len(args) > 0 && args[0] == "-R" {
+		recursive = true
+		args = args[1:]
+	}
+	if len(args) < 2 {
+		return nil
+	}
+	spec, targets := args[0], args[1:]
+	applyOne := func(p string, info os.FileInfo) error {
+		cur := info.Mode().Perm()
+		switch spec {
+		case "0755":
+			return os.Chmod(p, 0o755)
+		case "0700":
+			return os.Chmod(p, 0o700)
+		case "go-w":
+			return os.Chmod(p, cur&^0o022)
+		case "a+rX,go-w":
+			next := (cur | 0o444) &^ 0o022
+			if info.IsDir() || cur&0o111 != 0 {
+				next |= 0o111
+			}
+			return os.Chmod(p, next)
+		default:
+			return fmt.Errorf("fake chmod: unsupported mode %q", spec)
+		}
+	}
+	for _, t := range targets {
+		if !recursive {
+			st, err := os.Stat(t)
+			if err != nil {
+				return err
+			}
+			if err := applyOne(t, st); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := filepath.Walk(t, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			return applyOne(p, info)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // printDomain is `launchctl print <domain>`: its services block, one
@@ -326,7 +395,7 @@ func TestMacHostAddInstallsDesign2(t *testing.T) {
 		t.Errorf("the binaries are not root's: %v", m.sudo)
 	}
 	said := errOut.String()
-	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", macLockNotice + "\nNew projects run on mac-mini.\n"} {
+	for _, w := range []string{"mac-mini: installing repose on this Mac.", "Downloading repose " + d2TestVersion, "Connecting this Mac to your account", "Connected.\n", macLockNotice + "\nYour new projects run on this Mac.\n"} {
 		if !strings.Contains(said, w) {
 			t.Errorf("progress does not say %q:\n%s", w, said)
 		}
@@ -335,6 +404,40 @@ func TestMacHostAddInstallsDesign2(t *testing.T) {
 		if strings.Contains(said, not) {
 			t.Errorf("design 2's install talks of %q:\n%s", not, said)
 		}
+	}
+}
+
+// The first base starts with the command and is there for hostd, which
+// launchd starts after it; the user's copy goes once the Mac has joined.
+func TestMacHostAddStartsTheFirstBase(t *testing.T) {
+	e, errOut, m := newD2Mac(t)
+	macFreeBytes = func(string) int64 { return 100e9 }
+	d := func(p string) string { s := sha256.Sum256([]byte("the " + p)); return hex.EncodeToString(s[:]) }
+	m.base = &basefetch.Base{Version: "2026.12.22.1", URL: m.srv.URL + "/rootfs", SHA256: d("/rootfs"), KernelURL: m.srv.URL + "/kernel", KernelSHA256: d("/kernel"),
+		InitramfsURL: m.srv.URL + "/initramfs", InitramfsSHA256: d("/initramfs")}
+	var seed map[string]*os.File
+	sudo := macSudo
+	macSudo = func(args ...string) error {
+		<-e.macBase.done // a password takes longer than three small files
+		if len(args) > 1 && args[1] == "bootstrap" && seed == nil {
+			seed = basefetch.OpenSeed(m.mapped(macHostPaths.State())) // hostd's start
+		}
+		return sudo(args...)
+	}
+	if _, err := addOnD2Mac(t, e); err != nil {
+		t.Fatalf("host add: %v\n%s", err, errOut)
+	}
+	for _, p := range []string{"/kernel", "/initramfs", "/rootfs"} {
+		f := seed[d(p)]
+		if f == nil {
+			t.Fatalf("hostd finds %d files and not %s", len(seed), p)
+		}
+		if b, _ := io.ReadAll(f); string(b) != "the "+p {
+			t.Errorf("%s holds %q", p, b)
+		}
+	}
+	if _, err := os.Stat(macBaseDir()); err == nil {
+		t.Error("the user's copy outlived the join")
 	}
 }
 
@@ -396,7 +499,7 @@ func TestMacHostAddSaysWhenTheMacDoesNotJoin(t *testing.T) {
 	e, _, m := newD2Mac(t)
 	m.joinErr = errors.New("hostd runs and has not reached repose yet")
 	_, err := addOnD2Mac(t, e)
-	if err == nil || !strings.Contains(err.Error(), "has not joined your account") || !strings.Contains(err.Error(), machost.HostdLog()) {
+	if err == nil || !strings.Contains(err.Error(), "hasn't connected to your account") || !strings.Contains(err.Error(), machost.HostdLog()) {
 		t.Fatalf("host add = %v", err)
 	}
 }

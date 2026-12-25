@@ -43,6 +43,10 @@ var (
 	// (DECISIONS I-2096) so hostd restarts reconcile booting/waking guests
 	// immediately before api OnHello arrives. Additive in bucketMeta.
 	keyWorkspaceBinary = []byte("workspace_binary")
+	// bucketLayer holds the last SetLayer, what hostd knows of each
+	// guest's layer, and the versions that failed (DECISIONS I-2688).
+	// Additive: an older hostd never opens it.
+	bucketLayer = []byte("guest_layer")
 )
 
 // ErrNotFound is returned for a missing guest or command.
@@ -110,6 +114,10 @@ type Guest struct {
 	// the guest next reaches running, and by a stop, a destroy or a
 	// restore. Hello carries it, so the api restarts the guest once.
 	Interrupted *Interrupted `json:"interrupted,omitempty"`
+	// Crashed is set while hostd brings back a machine whose hypervisor
+	// kept ending, with the next try's time (guest/crash.go, DECISIONS
+	// I-2683). A stop, a start or an hour of running clears it.
+	Crashed *Crashed `json:"crashed,omitempty"`
 	// Resting is set while the guest's vCPUs are stopped and its memory
 	// stays resident on the host (DECISIONS I-818): an idle pause. It is
 	// a marker on a guest whose State stays `running`, never a state of
@@ -165,6 +173,13 @@ type Interrupted struct {
 	PrevState string    `json:"prev_state"`
 }
 
+// Crashed records a machine that used up its quick restarts at Since and
+// is booted again at Next (DECISIONS I-2683).
+type Crashed struct {
+	Since time.Time `json:"since"`
+	Next  time.Time `json:"next"`
+}
+
 // Resting records an idle pause (DECISIONS I-818). Since is when the
 // hypervisor was paused; Reason is the lower_snake word the pause was
 // asked for with (`idle`, `operator`); NextTimer is the next user timer
@@ -195,6 +210,10 @@ type BaseImage struct {
 	Bytes             uint64    `json:"bytes"`
 	FetchedAt         time.Time `json:"fetched_at"`
 	UnreferencedSince time.Time `json:"unreferenced_since,omitempty"`
+	// Digests are the SHA-256 of the kernel, initramfs and rootfs the
+	// bundle was checked against, separated by spaces (DECISIONS I-2675);
+	// empty on a record from before that.
+	Digests string `json:"digests,omitempty"`
 }
 
 // WorkspaceBinary is the persisted target for zero-restart repose-workspace
@@ -786,5 +805,39 @@ func (d *DB) PutWorkspaceBinary(w *WorkspaceBinary) error {
 func (d *DB) DeleteWorkspaceBinary() error {
 	return d.db.Update(func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketMeta).Delete(keyWorkspaceBinary)
+	})
+}
+
+// GetLayer reads one value of the layer bucket into v; ErrNotFound when
+// there is none.
+func (d *DB) GetLayer(key string, v any) error {
+	return d.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketLayer)
+		if b == nil {
+			return ErrNotFound
+		}
+		raw := b.Get([]byte(key))
+		if raw == nil {
+			return ErrNotFound
+		}
+		return json.Unmarshal(raw, v)
+	})
+}
+
+// PutLayer writes one value of the layer bucket; nil removes it.
+func (d *DB) PutLayer(key string, v any) error {
+	return d.db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(bucketLayer)
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			return b.Delete([]byte(key))
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte(key), raw)
 	})
 }

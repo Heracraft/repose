@@ -9,6 +9,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { GitBranchInfo, Worktree } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 
 	let {
 		embedded = false,
@@ -295,31 +296,18 @@
 				role="dialog"
 				aria-label={activePopup === 'worktree' ? 'Switch worktree' : 'Switch or create branch'}
 			>
-				<div class="ccs-pop-tabs" role="tablist" aria-label="Git context">
-					{#if isGitRepo}
-						<button
-							type="button"
-							role="tab"
-							aria-selected={activePopup === 'branch'}
-							class="ccs-pop-tab ws-interactive"
-							class:is-active={activePopup === 'branch'}
-							onclick={() => switchPopupTab('branch')}
-						>
-							<Icons name="git-branch" size={12} />
-							<span>Branches</span>
-						</button>
-					{/if}
-					<button
-						type="button"
-						role="tab"
-						aria-selected={activePopup === 'worktree'}
-						class="ccs-pop-tab ws-interactive"
-						class:is-active={activePopup === 'worktree'}
-						onclick={() => switchPopupTab('worktree')}
-					>
-						<Icons name="layers" size={12} />
-						<span>Worktrees</span>
-					</button>
+				<div class="ccs-pop-head">
+					<SegmentedControl
+						options={[
+							...(isGitRepo ? [{ value: 'branch' as const, label: 'Branches', icon: 'git-branch' as const }] : []),
+							{ value: 'worktree' as const, label: 'Worktrees', icon: 'layers' as const }
+						]}
+						value={activePopup}
+						ariaLabel="Git context"
+						role="tablist"
+						size="xs"
+						onchange={(next) => switchPopupTab(next)}
+					/>
 					{#if activeWorktreePath}
 						<button
 							type="button"
@@ -694,44 +682,12 @@
 		}
 	}
 
-	.ccs-pop-tabs {
+	.ccs-pop-head {
 		display: flex;
 		align-items: center;
 		gap: 4px;
 		padding: 7px 8px 6px;
 		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.ccs-pop-tab {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		height: 26px;
-		padding: 0 9px;
-		border: 0;
-		border-radius: 7px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		cursor: pointer;
-		transition:
-			background-color 120ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1)),
-			color 120ms var(--ws-ease, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-
-	@media (hover: hover) and (pointer: fine) {
-		.ccs-pop-tab:hover {
-			color: var(--ws-ink);
-			background: var(--ws-hover-canvas);
-		}
-	}
-
-	.ccs-pop-tab.is-active {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
 	}
 
 	.ccs-copy-path {
@@ -894,7 +850,7 @@
 		padding: 0 9px;
 		border-radius: 8px;
 		border: 1px solid var(--ws-border-strong);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: 12.5px;
 	}

@@ -2,6 +2,7 @@ import * as apiClient from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
 import { getAccessToken } from '$lib/auth.svelte';
 import {
+	clearHostedBrowserViewCache,
 	createHostedMachine,
 	decideHostedControlPlaneQuestion,
 	decideHostedControlPlaneQuestionFallback,
@@ -12,6 +13,7 @@ import {
 	holdHostedControlPlaneQuestion,
 	mapApiTriggerRunToWorkspaceRun,
 	mapApiTriggerToWorkspaceTrigger,
+	mintHostedBrowserView,
 	mintHostedBrowserViewUrl,
 	parseWorkspaceErrorBody,
 	projectToMachine,
@@ -22,6 +24,7 @@ import {
 } from './hosted';
 import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
+import { daemonCan, daemonLacks, forgetDaemon, type DaemonFeature } from './daemonFeatures';
 import type { CommitProof } from './goals';
 import type {
 	AccountUsage,
@@ -519,6 +522,11 @@ async function machineRequest<T>(
 		return hostedGuestRequest<T>(machine, path, init);
 	}
 	return localRequest<T>(path, init);
+}
+
+/** Whether the machine's daemon has what a later page asks for (daemonFeatures.ts). */
+function can(machine: string, feature: DaemonFeature): Promise<boolean> {
+	return daemonCan(machine, feature, () => machineRequest<HealthResponse>(machine, '/health'));
 }
 
 // ---------- Hosted Image Attachment Preview Hydration (CSP-safe: img-src 'self' data: blob: https:) ----------
@@ -1512,6 +1520,12 @@ export async function batchThreads(
 	for (let start = 0; start < ids.length; start += BATCH_THREADS_MAX) {
 		const chunk = ids.slice(start, start + BATCH_THREADS_MAX);
 		let res: BatchThreadsResponse;
+		if (!(await can(machine, 'batch'))) {
+			res = await batchThreadsOneByOne(machine, action, chunk);
+			if (Array.isArray(res.succeeded)) succeeded.push(...res.succeeded);
+			if (Array.isArray(res.failed)) failed.push(...res.failed);
+			continue;
+		}
 		try {
 			res = await machineRequest<BatchThreadsResponse>(
 				machine,
@@ -1522,6 +1536,7 @@ export async function batchThreads(
 			if (!(err instanceof WorkspaceApiError) || (err.status !== 404 && err.status !== 405)) {
 				throw err;
 			}
+			daemonLacks(machine, 'batch');
 			res = await batchThreadsOneByOne(machine, action, chunk);
 		}
 		if (Array.isArray(res?.succeeded)) succeeded.push(...res.succeeded);
@@ -1732,6 +1747,7 @@ export async function getAgentLogins(
 	machine: string,
 	signal?: AbortSignal
 ): Promise<{ agents: AgentLogin[] } | null> {
+	if (!(await can(machine, 'agent_logins'))) return null;
 	try {
 		const res = await machineRequest<{ agents: AgentLogin[] }>(
 			machine,
@@ -1740,7 +1756,10 @@ export async function getAgentLogins(
 		);
 		return { agents: coerceArray(res?.agents).map(normalizeAgentLogin) };
 	} catch (err) {
-		if (err instanceof WorkspaceApiError && err.status === 404) return null;
+		if (err instanceof WorkspaceApiError && err.status === 404) {
+			daemonLacks(machine, 'agent_logins');
+			return null;
+		}
 		throw err;
 	}
 }
@@ -1759,6 +1778,7 @@ export interface UsageAnswer {
 }
 
 async function usageRequest(machine: string, path: string, method: 'GET' | 'POST'): Promise<UsageAnswer | null> {
+	if (!(await can(machine, 'usage'))) return null;
 	try {
 		const res = await machineRequest<UsageAnswer>(
 			machine,
@@ -1767,7 +1787,10 @@ async function usageRequest(machine: string, path: string, method: 'GET' | 'POST
 		);
 		return { accounts: normalizeAccounts(res?.accounts), now: typeof res?.now === 'string' ? res.now : undefined };
 	} catch (err) {
-		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) return null;
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) {
+			daemonLacks(machine, 'usage');
+			return null;
+		}
 		throw err;
 	}
 }
@@ -1825,6 +1848,7 @@ async function goalWrite(
 
 /** The machine's goals, or null from a daemon without them (404 or 405). */
 export async function listGoals(machine: string, signal?: AbortSignal): Promise<Goal[] | null> {
+	if (!(await can(machine, 'goals'))) return null;
 	try {
 		const res = await machineRequest<{ goals?: unknown[] }>(machine, goalPath(machine), { signal });
 		// A stand-in or a proxy that answers `{}` to every GET is not a daemon with goals.
@@ -1833,7 +1857,10 @@ export async function listGoals(machine: string, signal?: AbortSignal): Promise<
 			.map((g) => normalizeGoal(g, machine))
 			.filter((g): g is Goal => g !== null);
 	} catch (err) {
-		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) return null;
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) {
+			daemonLacks(machine, 'goals');
+			return null;
+		}
 		throw err;
 	}
 }
@@ -2452,6 +2479,20 @@ export function preloadNoVNC(): Promise<typeof import('@novnc/novnc')> {
 	return noVncModulePromise;
 }
 
+export interface PreparedBrowserStream {
+	available: boolean;
+	bridge_active: boolean;
+	/** Hosted mint answered that the machine is resting; do not open the stream. */
+	resting?: boolean;
+}
+
+/** True when the browser stream rides the control-plane API view route (ticket mint + close reasons). */
+export function isHostedBrowserStream(): boolean {
+	return !workspaceHost.transport?.api?.browserWsUrl && workspaceMode.isHosted;
+}
+
+export { clearHostedBrowserViewCache };
+
 /**
  * Fast-path stream preparation for MachineBrowserView:
  * - Desktop: returns immediately (0ms) because desktopd's /browser/rfb endpoint
@@ -2459,11 +2500,14 @@ export function preloadNoVNC(): Promise<typeof import('@novnc/novnc')> {
  * - Hosted/Mobile: only awaits the control-plane view-ticket mint (never blocks
  *   on a secondary guest HTTP /browser/tabs round-trip).
  * - Local: probes local /browser/tabs directly.
+ * Throws on transport/API failures so callers distinguish an unreachable daemon or
+ * refused mint from an explicit `available: false` answer.
  */
 export async function prepareBrowserStream(
 	machine: string,
-	signal?: AbortSignal
-): Promise<{ available: boolean; bridge_active: boolean }> {
+	signal?: AbortSignal,
+	opts?: { force?: boolean }
+): Promise<PreparedBrowserStream> {
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.browserWsUrl) {
 		const bridgeActive = Boolean(
@@ -2472,22 +2516,14 @@ export async function prepareBrowserStream(
 		return { available: true, bridge_active: bridgeActive };
 	}
 	if (workspaceMode.isHosted) {
-		try {
-			await mintHostedBrowserViewUrl(machine);
-			return { available: true, bridge_active: false };
-		} catch {
-			return { available: false, bridge_active: false };
-		}
+		const minted = await mintHostedBrowserView(machine, { force: opts?.force });
+		return { available: true, bridge_active: false, resting: minted.resting };
 	}
-	try {
-		const res = await localRequest<BrowserTabsResponse>(
-			`/machines/${enc(machine)}/browser/tabs`,
-			{ signal }
-		);
-		return { available: Boolean(res.available), bridge_active: Boolean(res.bridge_active) };
-	} catch {
-		return { available: false, bridge_active: false };
-	}
+	const res = await localRequest<BrowserTabsResponse>(
+		`/machines/${enc(machine)}/browser/tabs`,
+		{ signal }
+	);
+	return { available: Boolean(res.available), bridge_active: Boolean(res.bridge_active) };
 }
 
 /** Non-blocking background check for whether the laptop Chrome bridge is active on machine. */
@@ -3177,7 +3213,16 @@ export function connectEvents(
 ): EventStreamHandle {
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.connectEvents) {
-		return hostApi.connectEvents(handlers, opts);
+		return hostApi.connectEvents(
+			{
+				...handlers,
+				onReconnect: () => {
+					forgetDaemon(opts?.machine);
+					handlers.onReconnect?.();
+				}
+			},
+			opts
+		);
 	}
 	if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
 		return { close: () => {} };
@@ -3236,8 +3281,10 @@ export function connectEvents(
 	const scheduleReconnect = () => {
 		if (closed) return;
 		clearTimer();
-		const baseMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt, 4)));
-		const jitter = Math.floor(Math.random() * 400);
+		// The first try is quick: most often the daemon was replaced, and the next one is there.
+		const quick = attempt === 0 && hasConnectedOnce;
+		const baseMs = quick ? 150 : Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt, 4)));
+		const jitter = Math.floor(Math.random() * (quick ? 150 : 400));
 		attempt += 1;
 		handlers.onStatus?.(attempt > 4 ? 'offline' : 'reconnecting');
 		retryTimer = setTimeout(() => {
@@ -3286,6 +3333,7 @@ export function connectEvents(
 			attempt = 0;
 			handlers.onStatus?.('connected');
 			if (wasReconnect) {
+				forgetDaemon(targetMachine);
 				handlers.onReconnect?.();
 			}
 		};

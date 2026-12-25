@@ -63,6 +63,7 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 			"--allow-dangerously-skip-permissions",
 			"--permission-prompt-tool", "stdio",
 			"--permission-mode", "default",
+			"--settings", claudeAskSettings("", ""),
 		}
 		if !reflect.DeepEqual(inv.Args, wantArgs) {
 			t.Fatalf("claude args mismatch:\n got=%#v\nwant=%#v", inv.Args, wantArgs)

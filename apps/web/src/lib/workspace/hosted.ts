@@ -805,14 +805,29 @@ export async function restartHostedMachine(machineSlug: string): Promise<{ machi
 	return { machine: projectToMachine(updated, pending) };
 }
 
+export interface MintedHostedBrowserView {
+	wsUrl: string;
+	resting: boolean;
+}
+
+export function clearHostedBrowserViewCache(machineSlug?: string): void {
+	if (!machineSlug || lastBrowserView?.slug === machineSlug) {
+		lastBrowserView = null;
+	}
+}
+
 /** Mints a browser view ticket via control-plane API and caches only the active repose_view slug. */
-export async function mintHostedBrowserViewUrl(machineSlug: string): Promise<string> {
+export async function mintHostedBrowserView(
+	machineSlug: string,
+	opts?: { force?: boolean }
+): Promise<MintedHostedBrowserView> {
 	if (
+		!opts?.force &&
 		lastBrowserView &&
 		lastBrowserView.slug === machineSlug &&
 		Date.now() - lastBrowserView.mintedAt < BROWSER_TICKET_FRESH_MS
 	) {
-		return lastBrowserView.wsUrl;
+		return { wsUrl: lastBrowserView.wsUrl, resting: false };
 	}
 	if (lastBrowserView && lastBrowserView.slug !== machineSlug) {
 		lastBrowserView = null;
@@ -823,8 +838,18 @@ export async function mintHostedBrowserViewUrl(machineSlug: string): Promise<str
 	}
 	const ticket = await apiClient.mintBrowserView(projectId);
 	const wsUrl = apiClient.viewStreamUrl(ticket.stream_path);
+	if (ticket.resting) {
+		lastBrowserView = null;
+		return { wsUrl, resting: true };
+	}
 	lastBrowserView = { slug: machineSlug, wsUrl, mintedAt: Date.now() };
-	return wsUrl;
+	return { wsUrl, resting: false };
+}
+
+/** Mints a browser view ticket via control-plane API and caches only the active repose_view slug. */
+export async function mintHostedBrowserViewUrl(machineSlug: string): Promise<string> {
+	const res = await mintHostedBrowserView(machineSlug);
+	return res.wsUrl;
 }
 
 export function getCachedHostedBrowserWsUrl(machineSlug: string): string {

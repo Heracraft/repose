@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/hostd/ch"
+	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/hostd/storeview"
 	"github.com/heracraft/repose/internal/hostd/virtiofs"
@@ -37,7 +38,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	// guests are listed: settling ends hypervisors and may stop a guest,
 	// and restSaved below then reads only saves that are whole
 	// (DECISIONS I-1818).
-	m.settleRestSaves(ctx)
+	unsettled := m.settleRestSaves(ctx)
 	units, err := m.d.Systemd.ListUnits(ctx, "guest@*")
 	if err != nil {
 		return err
@@ -64,6 +65,28 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	known := map[string]bool{}
 	for _, g := range gs {
 		known[g.GuestID] = true
+		if unsettled[g.GuestID] {
+			if g.State == StateRunning {
+				if g.Resting != nil {
+					m.noteResting(g.GuestID, g.Resting)
+					m.armTimerWake(g)
+				}
+				if !m.encryptedRests() {
+					m.reshape(ctx, g)
+				}
+				if st, err := m.saveState(g.GuestID); err == nil {
+					if st == saveRead || st == saveResumed {
+						m.awaitAnswer(g.GuestID)
+						m.rebindDue.Store(g.GuestID, true)
+					}
+					if st == saveRead || st == saveResumed || st == park.StateComplete {
+						m.ensureMonitor(g)
+					}
+				}
+			}
+			m.log(g).Warn("skipping guest reconcile: rest save was not settled", "event", "guest_resting")
+			continue
+		}
 		if m.restSaved(g) {
 			// Resting as a save file (restsave.go): its hypervisor is
 			// meant to be gone, and the wake restores it.
@@ -109,7 +132,7 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	}
 	m.SweepAuthShares(ctx)
 	m.refreshGuestGauge()
-	m.rankOOM(ctx)
+	m.levelOOM(ctx)
 	return nil
 }
 
@@ -312,8 +335,9 @@ func (m *Manager) reconcileGuest(ctx context.Context, g *state.Guest, unitActive
 				_ = m.setState(g, StateRunning, "reconciled: hypervisor running") // logged inside; nothing else to do on failure
 			}
 			m.reconcileResting(ctx, g)
-			if !m.restSaved(g) {
-				m.reshape(ctx, g)
+			m.reshape(ctx, g)
+			if m.d.NetInHostd && m.monitorOf(g.GuestID) == nil {
+				m.nudgeDue.Store(g.GuestID, true)
 			}
 			m.startMonitor(g)
 			return
@@ -457,9 +481,12 @@ func (m *Manager) reconcileGood(g *state.Guest, running bool) {
 // counters (DECISIONS I-238..I-240) is counted without a restart; the
 // blocks themselves are the host's and apply to it already.
 func (m *Manager) reshape(ctx context.Context, g *state.Guest) {
-	if m.restSaved(g) {
+	if m.restSaved(g) && m.encryptedRests() {
 		// A frozen guest has no tap or bridge rules until its thaw
 		// recreates them via restoreSurroundings (DECISIONS I-1818, I-2098).
+		// A Mac's guest keeps its port through the save, and the port is in
+		// hostd's own process: a new hostd makes it here, or the wake finds
+		// none (DECISIONS I-2731).
 		return
 	}
 	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {

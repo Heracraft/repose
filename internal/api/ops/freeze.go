@@ -213,6 +213,8 @@ func freezeRefusalMessage(why string) string {
 		return "this host is restarting; try again shortly"
 	case "guest_unreachable":
 		return "this machine is not answering; stop it instead"
+	case "image_arriving":
+		return "Ubuntu is still downloading to this machine's host; try again in a few minutes"
 	case "parked":
 		return "this machine is being parked for a host restart; try again shortly"
 	default:

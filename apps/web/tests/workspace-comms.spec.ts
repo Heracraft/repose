@@ -534,15 +534,34 @@ async function startInlinePeerHarness(): Promise<InlinePeerHarness> {
 			sendJSON(req, res, 200, { questions: [] });
 			return;
 		}
+		if (pathname === '/v1/billing') {
+			sendJSON(req, res, 200, {
+				subscription: {
+					plan: 'pro',
+					status: 'active',
+					seats: 4,
+					period_start: iso(-86400),
+					period_end: iso(86400 * 29),
+					next_billed_at: iso(86400 * 29),
+					trial_end: null,
+					cancel_at: null,
+					scheduled_plan: null
+				},
+				usage: { running_gb: 2, memory_gb: 32 },
+				plans: [{ id: 'pro', name: 'Pro', available: true }],
+				seats: { total: 30, held: 4, free: 26, waiting: 0 },
+				waitlist: null
+			});
+			return;
+		}
 		if (
-			pathname === '/v1/billing' ||
 			pathname === '/v1/hosts' ||
 			pathname === '/v1/connectors' ||
 			/^\/v1\/projects\/[^/]+\/(connectors|grants|webhooks|triggers|trigger-runs|snapshots)$/.test(
 				pathname
 			)
 		) {
-			sendJSON(req, res, 200, pathname === '/v1/billing' ? { plan: 'pro' } : []);
+			sendJSON(req, res, 200, []);
 			return;
 		}
 

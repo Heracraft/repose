@@ -114,7 +114,7 @@
 				<span class="name">Your own hardware</span>
 				<span class="note"
 					>{#if waitingHost}Your host {waitingHost} has not joined yet. Run the join command on that machine.{:else}Linux
-						x86 box or Mac mini you own{ownTrialDays > 0 ? `, ${ownTrialDays} days free` : ''}.{/if}</span
+						x86 machine or Mac mini you own{ownTrialDays > 0 ? `, ${ownTrialDays} days free` : ''}.{/if}</span
 				>
 			</span>
 			<a class="hk-btn-secondary hk-btn-sm" data-testid="no-plan-add-host" {...link('/hosts')}

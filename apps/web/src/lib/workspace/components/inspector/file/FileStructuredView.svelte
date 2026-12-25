@@ -543,7 +543,7 @@
 		padding: 1px 7px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
@@ -683,7 +683,7 @@
 		position: sticky;
 		top: 0;
 		z-index: 3;
-		background: var(--ws-rail-bg);
+		background: var(--ws-table-head-bg);
 		border-bottom: 1px solid var(--ws-border-strong);
 		padding: 0;
 		text-align: left;

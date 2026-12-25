@@ -15,6 +15,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/guestd/system"
 	"github.com/heracraft/repose/internal/guestd/trigger"
+	"github.com/heracraft/repose/internal/layer"
 	"github.com/heracraft/repose/internal/vsockrpc"
 	"github.com/heracraft/repose/internal/workspaceupdate"
 )
@@ -106,7 +107,11 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 			ClockSet: clockSet,
 		}
 		if s.paths.Erofs {
-			res.Features = []string{workspaceupdate.FeatureWorkspaceSwap}
+			// A machine with a layer has one updater: naming the swap would
+			// let an older hostd replace one file of a release (I-2688).
+			if res.LayerVersion = layer.RunningVersion(); res.LayerVersion == "" {
+				res.Features = []string{workspaceupdate.FeatureWorkspaceSwap}
+			}
 			res.WorkspaceVersion, res.WorkspaceSha256 = s.workspace.Info()
 		}
 		return ok(&guestdv1.Response_Ping{Ping: res})

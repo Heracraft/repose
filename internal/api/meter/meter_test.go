@@ -396,7 +396,7 @@ func TestIngestKeepsParkedWaitingOnlyFromAnOwnedHost(t *testing.T) {
 	sample := func(host uuid.UUID, gid uuid.UUID) {
 		ing.OnSamples(ctx, host, &hostdv1.Samples{Ts: now.Unix(), Guests: []*hostdv1.GuestSample{
 			{GuestId: gid.String(), State: "running", Class: "large", Signals: &hostdv1.GuestSignals{}, ParkedWaitingSince: parkedAt.Unix(),
-				WaitsFor: "unlock", Vm: &hostdv1.VmSize{Vcpus: 2, MemMib: 4096, FullVcpus: 5, FullMemMib: 8192}},
+				WaitsFor: "unlock", Vm: &hostdv1.VmSize{Vcpus: 2, MemMib: 4096, FullVcpus: 5, FullMemMib: 8192}, NamesFailed: proto.Bool(true)},
 		}})
 	}
 	sample(testHost, gidFleet)
@@ -418,6 +418,16 @@ func TestIngestKeepsParkedWaitingOnlyFromAnOwnedHost(t *testing.T) {
 		if got := p.VMSize != nil && p.VMSize.SizedDown() && p.VMSize.MemMiB == 4096; got != want {
 			t.Fatalf("project %s vm_size %+v, want kept %v", pid, p.VMSize, want)
 		}
+		if p.NamesFailed != want { // likewise (I-2680)
+			t.Fatalf("project %s names_failed %v, want %v", pid, p.NamesFailed, want)
+		}
+	}
+	// It goes with the running machine.
+	if err := store.SetProjectState(ctx, pool, pidMac, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := store.GetProject(ctx, pool, pidMac); err != nil || p.NamesFailed {
+		t.Fatalf("a stopped machine kept names_failed: %v", err)
 	}
 }
 

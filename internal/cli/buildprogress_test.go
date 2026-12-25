@@ -364,3 +364,39 @@ func TestStepLinesAreNotPrintedAsNixOutput(t *testing.T) {
 		t.Errorf("Nix's fetch list does not follow its step:\n%s", got)
 	}
 }
+
+// The first machine on a new host waits for Ubuntu (I-2677): one line stands
+// in for the phase that waits, and is gone when the download is done.
+func TestTheBaseDownloadStandsInForItsPhase(t *testing.T) {
+	out := &discardWriter{}
+	pr := newProgress(out, true)
+	pr.Phase("Creating app", "Created app")
+	v := &buildView{pr: pr, base: func(pct int) { pr.Download("Downloading Ubuntu to mini", pct) }}
+	v.Line("downloading the base 61%")
+	v.Line("downloading the base 62%")
+	pr.Phase("Creating app", "Created app") // the project's state, read meanwhile
+	if s := out.buf.String(); !strings.Contains(s, "Downloading Ubuntu to mini  [") || !strings.Contains(s, " 62%") || strings.Contains(s, "✓") {
+		t.Fatalf("while it downloads:\n%q", s)
+	}
+	v.Line("downloading the base 100%")
+	out.buf.Reset()
+	pr.End()
+	if s := out.buf.String(); !strings.Contains(s, "✓ Created app") || strings.Contains(s, "Ubuntu") {
+		t.Fatalf("after it:\n%q", s)
+	}
+}
+
+func TestAMachineThatLooksUpNoNamesIsNotReady(t *testing.T) {
+	p := &Project{Slug: "app", State: "running", HostName: "mini"}
+	if namesFailedLines(p) != "" || namesFailedNote(p) != "" {
+		t.Error("a machine nobody looked at is said to fail")
+	}
+	p.NamesFailed = true
+	if l := namesFailedLines(p); !strings.Contains(l, "app") || !strings.Contains(l, "mini") {
+		t.Errorf("%q names neither the machine nor its host", l)
+	}
+	p.State = "stopped"
+	if namesFailedLines(p) != "" {
+		t.Error("said of a machine that does not run")
+	}
+}

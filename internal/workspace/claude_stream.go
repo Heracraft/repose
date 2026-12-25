@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -272,6 +273,9 @@ func (s *claudeTurnSink) endedAlready() bool {
 }
 
 func (s *claudeTurnSink) askContextUsage(id string) {
+	if !s.runner.tellOnce(s.machine, s.threadID, id) {
+		return // a daemon before this one asked: the answer is in the journal, or comes
+	}
 	// The pipe can be full while the child is busy: never block the reader.
 	go func() { _ = s.stdin.WriteLine(buildClaudeContextUsageRequest(id)) }()
 }
@@ -928,7 +932,7 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		}
 		if ev.IsSynthetic && ev.ParentToolUseID == "" && compaction.summary(msg.Content) {
 			if s.stdin != nil && !compaction.manualRun {
-				s.sizeReqID = "ctx-" + shortRandHex(4)
+				s.sizeReqID = "ctx-" + lineKey(rawLine)
 				s.askContextUsage(s.sizeReqID)
 			}
 			return
@@ -1215,7 +1219,7 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 			s.finish(doneErr, interrupted)
 			return
 		}
-		s.endReqID = "ctx-" + shortRandHex(4)
+		s.endReqID = "ctx-" + lineKey(rawLine)
 		s.askContextUsage(s.endReqID)
 		s.endTimer = time.AfterFunc(claudeContextUsageTimeout, func() { s.finish(doneErr, false) })
 	}
@@ -1249,14 +1253,15 @@ type claudeStreamProc struct {
 	threadID  string
 	runner    *ThreadRunner
 	state     *claudeProcState // read loop only
+	past      bool             // read loop only: the lines are the journal's
 	workDir   string
 	homeDir   string
 	model     string
 	effort    EffortLevel
-	cmd       *exec.Cmd
+	io        *agentIO
 	pid       int
 	stdin     *safeStdinWriter
-	stdout    *os.File
+	stdout    io.ReadCloser
 	stderr    *cliStderrBuffer
 	onExitPID func(int)
 
@@ -1264,6 +1269,7 @@ type claudeStreamProc struct {
 	closed          bool
 	sessionID       string
 	accessMode      AccessMode
+	askSettings     string // the rules to ask that it was started with
 	surfaceHintSent bool
 	sink            *claudeTurnSink
 	active          bool
@@ -1288,12 +1294,16 @@ func (p *claudeStreamProc) isAlive() bool {
 }
 
 func (p *claudeStreamProc) writeLineTimed(line []byte, timeout time.Duration) error {
+	return p.writeNotedTimed(nil, line, timeout)
+}
+
+func (p *claudeStreamProc) writeNotedTimed(n *heldNote, line []byte, timeout time.Duration) error {
 	if p == nil || p.stdin == nil {
 		return errors.New("claude stdin closed")
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- p.stdin.WriteLine(line)
+		errCh <- p.stdin.writeNoted(p.io, n, line)
 	}()
 	select {
 	case err := <-errCh:
@@ -1306,7 +1316,7 @@ func (p *claudeStreamProc) writeLineTimed(line []byte, timeout time.Duration) er
 func (p *claudeStreamProc) readLoop() {
 	defer func() {
 		_ = p.stdout.Close()
-		werr := p.cmd.Wait()
+		werr := p.io.wait()
 		p.mu.Lock()
 		p.closed = true
 		p.closeErr = werr
@@ -1335,31 +1345,110 @@ func (p *claudeStreamProc) readLoop() {
 	br := bufio.NewReaderSize(p.stdout, 128<<10)
 	for {
 		rawLine, truncated, readErr := readJSONLine(br)
-		if !truncated && len(bytes.TrimSpace(rawLine)) > 0 {
-			// Track session_id at process level even when no sink is attached.
-			if bytes.Contains(rawLine, []byte(`"session_id"`)) {
-				var sidEv struct {
-					SessionID string `json:"session_id"`
-				}
-				if json.Unmarshal(rawLine, &sidEv) == nil && isSafeSessionID(sidEv.SessionID) {
-					p.mu.Lock()
-					p.sessionID = sidEv.SessionID
-					p.mu.Unlock()
-				}
-			}
-			p.mu.Lock()
-			sink := p.sink
-			p.mu.Unlock()
-			if sink != nil {
-				sink.handleLine(rawLine)
-			} else {
-				p.handleIdleLine(rawLine)
-			}
+		if !truncated {
+			p.takeLine(rawLine)
 		}
 		if readErr != nil {
 			break
 		}
 	}
+}
+
+func (p *claudeStreamProc) takeLine(rawLine []byte) {
+	if len(bytes.TrimSpace(rawLine)) == 0 {
+		return
+	}
+	// Track session_id at process level even when no sink is attached.
+	if bytes.Contains(rawLine, []byte(`"session_id"`)) {
+		var sidEv struct {
+			SessionID string `json:"session_id"`
+		}
+		if json.Unmarshal(rawLine, &sidEv) == nil && isSafeSessionID(sidEv.SessionID) {
+			p.mu.Lock()
+			p.sessionID = sidEv.SessionID
+			p.mu.Unlock()
+		}
+	}
+	p.mu.Lock()
+	sink := p.sink
+	p.mu.Unlock()
+	if sink != nil {
+		sink.handleLine(rawLine)
+	} else {
+		p.handleIdleLine(rawLine)
+	}
+	for _, news := range []string{`"rate_limit_event"`, `"type":"result"`, `"subtype":"init"`} {
+		if bytes.Contains(rawLine, []byte(news)) {
+			p.keepPin()
+			break
+		}
+	}
+}
+
+// claudePin is what the next daemon needs to use the process again.
+type claudePin struct {
+	Agent       AgentKind           `json:"agent"`
+	Machine     string              `json:"machine"`
+	Thread      string              `json:"thread"`
+	WorkDir     string              `json:"work_dir,omitempty"`
+	HomeDir     string              `json:"home_dir,omitempty"`
+	Model       string              `json:"model,omitempty"`
+	Effort      EffortLevel         `json:"effort,omitempty"`
+	AskSettings string              `json:"ask_settings,omitempty"`
+	Session     string              `json:"session,omitempty"`
+	RateLimit   claudeRateLimitInfo `json:"rate_limit"`
+	Windows     map[string]int64    `json:"windows,omitempty"`
+}
+
+// keepPin runs where the lines are read, which alone touches p.state.
+func (p *claudeStreamProc) keepPin() {
+	p.mu.Lock()
+	session := p.sessionID
+	p.mu.Unlock()
+	p.io.setPin(claudePin{Agent: AgentClaude, Machine: p.machine, Thread: p.threadID, WorkDir: p.workDir, HomeDir: p.homeDir,
+		Model: p.model, Effort: p.effort, AskSettings: p.askSettings, Session: session, RateLimit: p.state.rateLimit, Windows: p.state.modelWindows})
+}
+
+func (m *claudeStreamManager) adoptHeld(io *agentIO, stderr *cliStderrBuffer) heldHost {
+	var pin claudePin
+	_ = json.Unmarshal(io.hold.pin, &pin)
+	state := newClaudeProcState()
+	state.rateLimit = pin.RateLimit
+	if pin.Windows != nil {
+		state.modelWindows = pin.Windows
+	}
+	p := &claudeStreamProc{
+		key: threadKey(pin.Machine, pin.Thread), machine: pin.Machine, threadID: pin.Thread, runner: m.runner, state: state,
+		workDir: pin.WorkDir, homeDir: pin.HomeDir, model: pin.Model, effort: pin.Effort, askSettings: pin.AskSettings, sessionID: pin.Session,
+		io: io, pid: io.pid, stdin: &safeStdinWriter{w: io.in}, stdout: io.out, stderr: stderr,
+		// accessMode stays empty, so the next turn tells the mode whatever it is:
+		// the daemon before can have died between telling it and noting that.
+		surfaceHintSent: true, lastUsed: time.Now(), deadCh: make(chan struct{}),
+	}
+	p.trackPID()
+	m.mu.Lock()
+	m.procs[p.key] = p
+	m.scheduleIdleReapLocked()
+	m.mu.Unlock()
+	return p
+}
+
+// trackPID tells guestd which thread the process is, until it ends.
+func (p *claudeStreamProc) trackPID() {
+	if p.runner == nil || p.pid <= 1 {
+		return
+	}
+	if b := p.runner.getRelayBridge(); b != nil {
+		b.TrackThreadPID(p.threadID, p.pid)
+		p.onExitPID = func(int) { b.UntrackThreadPID(p.threadID, p.pid) }
+	}
+}
+
+func (p *claudeStreamProc) heldLine(line []byte) { p.takeLine(line) }
+func (p *claudeStreamProc) heldLive()            { go p.readLoop() }
+func (p *claudeStreamProc) heldDrop(*heldNote) {
+	b, _ := json.Marshal(map[string]any{"type": "control_request", "request_id": "int-" + shortRandHex(4), "request": map[string]any{"subtype": "interrupt"}})
+	_ = p.writeLineTimed(b, claudeStdinWriteTimeout)
 }
 
 // handleIdleLine takes a line that came between turns. The account can say
@@ -1375,6 +1464,9 @@ func (p *claudeStreamProc) handleIdleLine(rawLine []byte) {
 		return
 	}
 	info := p.state.noteRateLimit(rawLine)
+	if p.past {
+		return
+	}
 	p.runner.reportUsage(p.machine, p.threadID, AgentClaude, info.windows(), info.UsingOverage)
 }
 
@@ -1672,6 +1764,9 @@ func (m *claudeStreamManager) canReuseProc(p *claudeStreamProc, spec cliRunSpec)
 	if normalizeEffort(p.effort) != normalizeEffort(spec.Effort) {
 		return false
 	}
+	if p.askSettings != claudeAskSettings(spec.HomeDir, spec.WorkDir) {
+		return false // the person changed what they allow
+	}
 	p.mu.Lock()
 	procSID := p.sessionID
 	p.mu.Unlock()
@@ -1703,41 +1798,10 @@ func (m *claudeStreamManager) startProc(key, machine, threadID string, spec cliR
 	}
 	cmd.Env = env
 
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return nil, fmt.Errorf("failed to open claude output: %w", err)
-	}
-	cmd.Stdout = stdoutW
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		return nil, fmt.Errorf("failed to open claude stdin: %w", err)
-	}
 	stderrBuf := &cliStderrBuffer{max: 8192}
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
+	child, err := m.runner.startAgentIO(AgentClaude, cmd, stderrBuf)
+	if err != nil {
 		return nil, fmt.Errorf("failed to start claude: %w", err)
-	}
-	_ = stdoutW.Close()
-
-	pid := 0
-	if cmd.Process != nil {
-		pid = cmd.Process.Pid
-	}
-	var onExitPID func(int)
-	if m.runner != nil {
-		if b := m.runner.getRelayBridge(); b != nil && pid > 1 {
-			b.TrackThreadPID(threadID, pid)
-			tracked := pid
-			onExitPID = func(int) {
-				b.UntrackThreadPID(threadID, tracked)
-			}
-		}
 	}
 
 	proc := &claudeStreamProc{
@@ -1750,19 +1814,21 @@ func (m *claudeStreamManager) startProc(key, machine, threadID string, spec cliR
 		homeDir:         spec.HomeDir,
 		model:           strings.TrimSpace(spec.Model),
 		effort:          normalizeEffort(spec.Effort),
-		cmd:             cmd,
-		pid:             pid,
-		stdin:           &safeStdinWriter{w: stdinPipe},
-		stdout:          stdoutR,
+		io:              child,
+		pid:             child.pid,
+		stdin:           &safeStdinWriter{w: child.in},
+		stdout:          child.out,
 		stderr:          stderrBuf,
-		onExitPID:       onExitPID,
 		sessionID:       spec.SessionID,
 		accessMode:      spec.AccessMode,
+		askSettings:     inv.Args[slices.Index(inv.Args, "--settings")+1],
 		surfaceHintSent: true,
 		active:          true,
 		lastUsed:        time.Now(),
 		deadCh:          make(chan struct{}),
 	}
+	proc.trackPID()
+	proc.keepPin()
 	// The caller starts readLoop once a sink is attached. A CLI that fails at
 	// once says why before it reads anything, and that must reach the turn.
 	return proc, nil
@@ -1915,6 +1981,9 @@ func (m *claudeStreamManager) RunTurn(ctx context.Context, machine, threadID, tu
 	if ctx.Err() != nil {
 		return cliRunResult{Cancelled: true}
 	}
+	if spec.run.resumed() != nil {
+		return m.runTurnOnce(ctx, machine, threadID, turnID, spec)
+	}
 
 	// Guard against Turn-1 phantom --resume IDs and crash-damaged JSONL tails:
 	// when starting cold against an existing session ID, surgically repair any
@@ -1979,7 +2048,7 @@ func (m *claudeStreamManager) RunCompaction(ctx context.Context, machine, thread
 	m.mu.Lock()
 	cur := m.procs[key]
 	m.mu.Unlock()
-	if spec.SessionID != "" && !m.canReuseProc(cur, spec) {
+	if spec.run.resumed() == nil && spec.SessionID != "" && !m.canReuseProc(cur, spec) {
 		_ = repairClaudeSessionJSONLTail(spec.HomeDir, spec.WorkDir, spec.SessionID)
 	}
 	return m.runTurnOnce(ctx, machine, threadID, turnID, spec)
@@ -1998,7 +2067,13 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		m.mu.Unlock()
 		return cliRunResult{ErrMsg: "workspace is shutting down"}
 	}
-	if cur := m.procs[key]; cur != nil {
+	resume := spec.run.resumed()
+	if resume != nil {
+		proc, reused = resume.host.(*claudeStreamProc), true
+		proc.mu.Lock()
+		proc.active = true
+		proc.mu.Unlock()
+	} else if cur := m.procs[key]; cur != nil {
 		if m.canReuseProc(cur, spec) {
 			proc = cur
 			reused = true
@@ -2046,8 +2121,11 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 	// the sink is attached below.
 	sink.state = proc.state
 	sink.compaction.manualRun = m.runner.isCompactionTurn(machine, threadID, turnID)
+	spec.run.uses(proc.io)
 	proc.mu.Lock()
-	proc.sink = sink
+	if resume == nil { // else it is attached where the turn begins in the journal
+		proc.sink = sink
+	}
 	curAccess := proc.accessMode
 	proc.mu.Unlock()
 	if !reused {
@@ -2078,7 +2156,7 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 
 	// Live permission-mode sync when reusing a warm Claude process across
 	// Plan <-> Ask first <-> YOLO mode switches (zero restart).
-	if reused && curAccess != spec.AccessMode {
+	if reused && resume == nil && curAccess != spec.AccessMode {
 		req := buildClaudeSetPermissionModeRequest("mode-"+shortRandHex(4), spec.AccessMode)
 		if err := proc.writeLineTimed(req, claudeStdinWriteTimeout); err == nil {
 			proc.mu.Lock()
@@ -2088,7 +2166,7 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 	}
 
 	// Register live permission mode hook and non-destructive live Steer injector.
-	m.runner.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
+	setMode := func(next AccessMode) {
 		if !proc.isAlive() {
 			return
 		}
@@ -2098,7 +2176,8 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 			proc.accessMode = next
 			proc.mu.Unlock()
 		}
-	})
+	}
+	m.runner.setActiveModeHook(machine, threadID, turnID, setMode)
 	defer m.runner.setActiveModeHook(machine, threadID, sink.currentTurnID(), nil)
 
 	m.runner.setActiveLiveInjector(machine, threadID, turnID, func(in liveMessageInput) error {
@@ -2116,7 +2195,7 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		effective := formatPromptWithAttachments(in.Text, in.Mentions, fileAtts, false)
 		payload := buildClaudeStreamInputMessage(effective, imageAtts)
 		prevID := sink.switchTurn(in.TurnID)
-		if err := proc.writeLineTimed(payload, claudeStdinWriteTimeout); err != nil {
+		if err := proc.writeNotedTimed(spec.run.steerNote(in.TurnID, "", 0), payload, claudeStdinWriteTimeout); err != nil {
 			sink.switchTurn(prevID)
 			return err
 		}
@@ -2130,7 +2209,13 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 	imageAtts, fileAtts := splitAttachments(spec.Attachments)
 	effectivePrompt := formatPromptWithAttachments(spec.Prompt, spec.Mentions, fileAtts, false)
 	payload := buildClaudeStreamInputMessage(effectivePrompt, imageAtts)
-	if err := proc.writeLineTimed(payload, claudeStdinWriteTimeout); err != nil {
+	if resume != nil {
+		resume.await(heldHooks{
+			start: func() { proc.mu.Lock(); proc.sink = sink; proc.mu.Unlock() },
+			steer: func(n *heldNote) { sink.switchTurn(n.Turn) },
+			mode:  setMode,
+		})
+	} else if err := proc.writeNotedTimed(spec.run.note(spec.SessionID, 0), payload, claudeStdinWriteTimeout); err != nil {
 		// Warm process died right before write: evict and retry once cold if reused.
 		m.dropProc(key, proc)
 		if reused && ctx.Err() == nil {
@@ -2149,6 +2234,8 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		}
 		return cliRunResult{ErrMsg: fmt.Sprintf("failed to write prompt to claude: %v", err)}
 	}
+
+	spec.run.sent()
 
 	// Wait for clean turn completion (`result`), process exit, or cancellation.
 	select {

@@ -219,3 +219,32 @@ func TestSetTriggersCarriesTheRelaySwitch(t *testing.T) {
 		t.Fatalf("guestd got %+v", got)
 	}
 }
+
+// A machine's root can answer any word where guestd answers one of a few.
+// The words reach no log line (I-2685).
+func TestAMachinesWordsReachNoLog(t *testing.T) {
+	const word = "acme-merger-friday"
+	h := newHarness(t, nil)
+	h.gopts.SayState = word
+	h.create(gid1)
+	h.mustOK(cmd(&hostdv1.SayToAgent{GuestId: gid1, SayId: "0199aaaa-0000-7000-8000-00000000001c", Text: "hello"}))
+	for _, n := range []*guestdv1.Notify{
+		{N: &guestdv1.Notify_AgentEvent{AgentEvent: &guestdv1.AgentEvent{Agent: word, Kind: "completed"}}},
+		{N: &guestdv1.Notify_AgentState{AgentState: &guestdv1.AgentState{Agent: word, State: word}}},
+		{N: &guestdv1.Notify_Question{Question: &guestdv1.Question{QuestionId: "0199aaaa-0000-7000-8000-00000000000a", Agent: word, Text: "go?"}}},
+	} {
+		if err := h.guestd(gid1).Notify(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(h.logs.String(), `"agent_question"`) {
+		if time.Now().After(deadline) {
+			t.Fatal("the question was not logged")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(h.logs.String(), word) {
+		t.Fatalf("a machine's word is in the log:\n%s", h.logs.String())
+	}
+}

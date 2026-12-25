@@ -174,6 +174,9 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 		if _, err := e.pool.Exec(ctx, "update hosts set state = 'retired', draining = true, cert_serial = null, prev_cert_serial = null, running_guests = 0 where id = $1", h.ID); err != nil {
 			return err
 		}
+		if err := hostmgr.NotifyPeers(ctx, e.pool); err != nil {
+			return err
+		}
 		_, err = e.audited(ctx, "host_retire", h.Name, nil)
 		_, _ = fmt.Fprintf(e.Stdout, "%s retired\n", h.Name)
 		return err
@@ -327,10 +330,13 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 		if _, err := e.pool.Exec(ctx, "update hosts set wg_pubkey = $2 where id = $1", h.ID, base64.StdEncoding.EncodeToString(pub)); err != nil {
 			return err
 		}
+		if err := hostmgr.NotifyPeers(ctx, e.pool); err != nil {
+			return err
+		}
 		if _, err := e.audited(ctx, "host_rotate_wg", h.Name, nil); err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(e.Stderr, "new public key stored; the edge's wgsync picks it up within 30 s. Put this private key in host.json wg.private_key on %s and systemctl restart repose-host-net:\n", h.Name)
+		_, _ = fmt.Fprintf(e.Stderr, "new public key stored; the edge takes it at once and drops the old one within 30 s. Put this private key in host.json wg.private_key on %s and systemctl restart repose-host-net:\n", h.Name)
 		_, _ = fmt.Fprintln(e.Stdout, base64.StdEncoding.EncodeToString(k[:])) // stdout
 		return nil
 	case "smoke":
@@ -1559,6 +1565,23 @@ func (e *Env) publishErofs(ctx context.Context, fs *flag.FlagSet) error {
 	if err := checkErofsFiles(ctx, files, manifestURL, version); err != nil {
 		return err
 	}
+	// The block lists are the release's own business: a release that has one
+	// lists it, and nobody types it.
+	blocks := map[string]any{}
+	for _, f := range files {
+		if f.label != "amd64" && f.label != "arm64" {
+			continue
+		}
+		b, err := e.blockList(ctx, f)
+		if err != nil {
+			return err
+		}
+		if b != nil {
+			blocks[f.label+"_url"], blocks[f.label+"_sha256"] = b.url, b.sha256
+		} else {
+			_, _ = fmt.Fprintf(e.Stdout, "%s has no block list: a first machine waits for the whole image\n", f.label)
+		}
+	}
 	val := func(i int) any {
 		if i >= len(files) {
 			return nil
@@ -1583,9 +1606,10 @@ func (e *Env) publishErofs(ctx context.Context, fs *flag.FlagSet) error {
 	if _, err := e.pool.Exec(ctx, `insert into base_versions (version, nix_rev, changelog, security, format,
 		image_amd64_url, image_amd64_sha256, kernel_amd64_url, kernel_amd64_sha256, initramfs_amd64_url, initramfs_amd64_sha256,
 		image_arm64_url, image_arm64_sha256, kernel_arm64_url, kernel_arm64_sha256, initramfs_arm64_url, initramfs_arm64_sha256,
-		kernel_version, manifest_url)
-		values ($1, '', $2, $3, 'erofs', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-		version, changelog, security, val(0), sum(0), val(1), sum(1), val(2), sum(2), val(3), sum(3), val(4), sum(4), val(5), sum(5), kernel, manifestURL); err != nil {
+		kernel_version, manifest_url, blocks_amd64_url, blocks_amd64_sha256, blocks_arm64_url, blocks_arm64_sha256)
+		values ($1, '', $2, $3, 'erofs', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+		version, changelog, security, val(0), sum(0), val(1), sum(1), val(2), sum(2), val(3), sum(3), val(4), sum(4), val(5), sum(5), kernel, manifestURL,
+		blocks["amd64_url"], blocks["amd64_sha256"], blocks["arm64_url"], blocks["arm64_sha256"]); err != nil {
 		return err
 	}
 	// Wake api-grpc so connected erofs hosts warm the new base bundle in the background (DECISIONS I-2108).

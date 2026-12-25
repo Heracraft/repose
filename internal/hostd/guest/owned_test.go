@@ -300,33 +300,24 @@ func TestOwnedOOMKillWhileHostdWasDown(t *testing.T) {
 	}
 }
 
-// The newest guest is the OOM killer's first choice; each older one sits a
-// step lower, and none below the floor.
-func TestOwnedOOMOrderNewestFirst(t *testing.T) {
+// Every guest has one OOM score, so the kernel takes the one that holds the
+// most; a hostd that starts gives it to the guests an older one ranked.
+func TestOwnedGuestsHaveOneOOMScore(t *testing.T) {
 	o := newOwnedHarness(t)
 	o.createClass(gid1, "large")
-	if a := o.adjOf(gid1); a != OOMAdjNewest {
-		t.Fatalf("lone guest adj %d", a)
+	if argv, props := o.unitOf(gid1); !strings.Contains(strings.Join(props, " "), "OOMScoreAdjust=1000") {
+		t.Fatalf("unit %q %q", argv, props)
 	}
-	o.createClass(gid2, "tiny")
-	if a, b := o.adjOf(gid2), o.adjOf(gid1); a != 1000 || b != 750 {
-		t.Fatalf("newest %d, older %d; want 1000 and 750", a, b)
+	o.restart()
+	if err := o.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	// A restart of the older guest makes it the newest.
-	o.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1}))
-	o.mustOK(cmd(&hostdv1.StartGuest{GuestId: gid1}))
-	if a, b := o.adjOf(gid1), o.adjOf(gid2); a != 1000 || b != 750 {
-		t.Fatalf("after the restart: gid1 %d, gid2 %d", a, b)
-	}
-	for i, want := range map[int]int{0: 1000, 1: 750, 2: 500, 3: 250, 4: 100, 9: 100} {
-		if got := max(OOMAdjFloor, OOMAdjNewest-i*OOMAdjStep); got != want {
-			t.Fatalf("place %d: %d, want %d", i, got, want)
-		}
+	if a := o.adjOf(gid1); a != OOMAdj {
+		t.Fatalf("after a hostd start: %d", a)
 	}
 }
 
-// An idle guest's page cache is dropped once, until it is busy again; a
-// host under pressure drops every guest's, at most once per PressureEvery.
+// An idle guest's page cache is dropped once, until it is busy again.
 func TestOwnedReclaim(t *testing.T) {
 	o := newOwnedHarness(t)
 	var drops atomic.Int32
@@ -369,15 +360,6 @@ func TestOwnedReclaim(t *testing.T) {
 		tick(0)
 	}
 	waitDrops(2)
-
-	o.avail.Store(512 << 20)
-	tick(30e9)
-	waitDrops(3)
-	tick(30e9)
-	waitDrops(3) // inside PressureEvery
-	now = now.Add(PressureEvery)
-	tick(30e9)
-	waitDrops(4)
 }
 
 // The owned reserve replaces the fleet's eighth (I-1628), and burst is off

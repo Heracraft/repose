@@ -212,11 +212,11 @@ func TestHostAddBesideAnotherHostSaysTheRule(t *testing.T) {
 	defer fake.Close()
 	f := newRunFixture(t, fake)
 	e, _, _ := freshEnv(f.env, f.local)
-	if got := newProjectsLine(ctx, e, "box-a", ""); got != "New projects run on box-a." {
+	if got := newProjectsLine(ctx, e, "box-a", ""); got != "Your new projects run on box-a." {
 		t.Fatalf("no host yet: %q", got)
 	}
 	fake.AddOwnedHost("box-a")
-	if got := newProjectsLine(ctx, e, "box-a", ""); got != "New projects run on box-a." {
+	if got := newProjectsLine(ctx, e, "box-a", ""); got != "Your new projects run on box-a." {
 		t.Fatalf("its only host: %q", got)
 	}
 	fake.AddOwnedHost("box-b")

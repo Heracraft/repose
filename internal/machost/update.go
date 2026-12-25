@@ -132,6 +132,10 @@ func (u *Updater) Run(ctx context.Context) error {
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
 	cur := u.Paths.CurrentVersion()
+	if !u.Force && u.joining() {
+		u.log("joining", "version", cur)
+		return nil
+	}
 	m, down, err := u.pick(ctx, cur)
 	if err != nil || m == nil {
 		return err
@@ -141,6 +145,14 @@ func (u *Updater) Run(ctx context.Context) error {
 		return nil
 	}
 	if err := os.MkdirAll(u.Paths.Versions(), 0o755); err != nil {
+		return err
+	}
+	// Repair modes on root and versions/ so a Mac installed under a
+	// strict umask recovers on its next update (DECISIONS I-2735).
+	if err := os.Chmod(u.Paths.Root, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(u.Paths.Versions(), 0o755); err != nil {
 		return err
 	}
 	tmp := filepath.Join(u.Paths.UpdateState(), "bundle.tmp")
@@ -202,12 +214,7 @@ func (u *Updater) Run(ctx context.Context) error {
 	if err := os.Rename(staged, dest); err != nil {
 		return err
 	}
-	wasConnected := false
-	if u.Status != nil {
-		if st, err := u.Status(ctx); err == nil {
-			wasConnected = st.Connected
-		}
-	}
+	wasConnected := u.connected(ctx)
 	prev := u.Paths.currentDir()
 	prevLauncher, _ := FileSHA256(u.Paths.Bin("repose-vm"))
 	if err := u.swap(filepath.Base(dest)); err != nil {
@@ -253,6 +260,37 @@ func (u *Updater) Run(ctx context.Context) error {
 	}
 	u.log("updated", "version", m.Version, "direction", dir)
 	return nil
+}
+
+// joining is a Mac whose first hostd has yet to register: its join token
+// works once, and a hostd replaced between using it and writing host.json
+// would leave a Mac that can never join. After joinGrace the update goes
+// ahead, since a hostd that cannot join may need it.
+func (u *Updater) joining() bool {
+	if _, err := os.Stat(filepath.Join(u.Paths.State(), "host.json")); err == nil {
+		return false
+	}
+	st, err := os.Stat(u.Paths.JoinToken())
+	return err == nil && time.Since(st.ModTime()) < joinGrace
+}
+
+const joinGrace = 10 * time.Minute
+
+// ForNewHost is the signed manifest of the hostd a Mac with none should
+// install: what the rollout channel names for hostID ("" is a host whose
+// id is not known here), or the newest release while there is no channel.
+// It keeps the updater's files under u.Paths, which the CLI points at a
+// directory of the user's.
+func (u *Updater) ForNewHost(ctx context.Context, hostID string) (Manifest, error) {
+	u.Status = func(context.Context) (StatusAnswer, error) { return StatusAnswer{HostID: hostID}, nil }
+	m, _, err := u.pick(ctx, "")
+	if err != nil {
+		return Manifest{}, err
+	}
+	if m == nil {
+		return Manifest{}, errors.New("the rollout channel names no version for a new host")
+	}
+	return *m, nil
 }
 
 // pick is the manifest to install, nil for nothing to do, and whether it
@@ -498,16 +536,44 @@ func (u *Updater) restartHostd(ctx context.Context) error {
 	return err
 }
 
+// connected is whether the running hostd holds its stream to the api, the
+// thing the new one must do too or be rolled back. launchd starts the
+// updater and hostd together when the Mac boots, so a hostd that is not
+// connected yet gets up to two minutes before the answer is no.
+func (u *Updater) connected(ctx context.Context) bool {
+	if u.Status == nil {
+		return false
+	}
+	deadline := time.Now().Add(min(u.healthWait(), 2*time.Minute))
+	for {
+		if st, err := u.Status(ctx); err == nil && st.Connected {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (u *Updater) healthWait() time.Duration {
+	if u.HealthWait == 0 {
+		return 5 * time.Minute
+	}
+	return u.HealthWait
+}
+
 // waitHealthy waits for the restarted hostd to answer with version and,
 // when the old one held its stream to the api, to hold it again stably.
 func (u *Updater) waitHealthy(ctx context.Context, version string, connected bool) error {
 	if u.Status == nil {
 		return nil
 	}
-	wait := u.HealthWait
-	if wait == 0 {
-		wait = 5 * time.Minute
-	}
+	wait := u.healthWait()
 	stable := u.HealthStable
 	if stable == 0 && wait >= 15*time.Second {
 		stable = 5 * time.Second

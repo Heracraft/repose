@@ -348,11 +348,10 @@ func TestStartSavesRestingMachinesForRoom(t *testing.T) {
 	}
 }
 
-// cr-idle P2-7: with no age limit on a rest save (DECISIONS I-1818), a save
-// the unlocked Mac cannot restore (its VM ends during the read) is
-// removed and the machine stopped with the reason, rather than failing
-// every wake until someone stops it.
-func TestRestSaveThatCannotBeRestoredIsLost(t *testing.T) {
+// A save the unlocked Mac does not take (its VM ends during the read) is
+// kept, tried again at each wake and named to the owner; the owner's stop
+// removes it (I-2733).
+func TestRestSaveThatCannotBeRestoredIsKept(t *testing.T) {
 	fh := newParkHarness(t, nil)
 	fh.m.d.CH = saveCH{parkCH{Fake: fh.chc, h: fh.harness}}
 	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
@@ -386,11 +385,11 @@ func TestRestSaveThatCannotBeRestoredIsLost(t *testing.T) {
 	if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
 		t.Fatal("wake answered ok for a save that cannot be restored")
 	}
-	g := fh.guest(gid1)
-	if g.State != StateStopped || g.Reason != ReasonRestSaveLost {
-		t.Fatalf("state %s %q", g.State, g.Reason)
+	if g := fh.guest(gid1); g.State != StateRunning || !fh.m.restSaved(g) || fh.unwokenTold(gid1) != 1 {
+		t.Fatalf("state %s %q, told %d times", g.State, g.Reason, fh.unwokenTold(gid1))
 	}
-	if _, err := os.Stat(fh.m.restDir(gid1)); !os.IsNotExist(err) {
-		t.Fatal("the unrestorable save was kept")
+	fh.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1, TimeoutS: 1}))
+	if fh.m.restSaved(fh.guest(gid1)) {
+		t.Fatal("the save outlived its owner's stop")
 	}
 }

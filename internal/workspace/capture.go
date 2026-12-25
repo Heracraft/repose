@@ -182,7 +182,7 @@ func (c *ScreenshotCapturer) CapturePreviewScreenshotSized(ctx context.Context, 
 	cmd.Stderr = io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	if err := cmd.Start(); err != nil {
+	if err := startAgent(cmd); err != nil {
 		return nil, "", "", fmt.Errorf("start headless browser: %w", err)
 	}
 

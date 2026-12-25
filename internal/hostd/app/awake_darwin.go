@@ -8,7 +8,8 @@ import (
 )
 
 // keepAwake holds the Mac awake while any machine on it runs, resting
-// ones included, and lets it sleep when none does: a Mac asleep answers
+// ones included, or its first base downloads (I-2675), and lets it sleep
+// when none does: a Mac asleep answers
 // no ssh, and nothing through the edge wakes it. D1's launcher held the
 // same assertion for as long as its appliance ran (`caffeinate -s -i`,
 // documented "While the machine runs, the Mac does not sleep"); design 2
@@ -41,12 +42,12 @@ func (k *keepAwake) set(running bool, log *slog.Logger) {
 		if c.Process != nil {
 			go func() { _ = c.Wait() }()
 		}
-		log.Info("machines running: the Mac is held awake", "event", "keep_awake")
+		log.Info("machines running, or the first base on its way: the Mac is held awake", "event", "keep_awake")
 	case !running && k.cmd != nil:
 		if k.cmd.Process != nil {
 			_ = k.cmd.Process.Kill()
 		}
 		k.cmd = nil
-		log.Info("no machine running: the Mac may sleep", "event", "keep_awake")
+		log.Info("no machine running and no first base on its way: the Mac may sleep", "event", "keep_awake")
 	}
 }

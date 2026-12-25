@@ -28,6 +28,7 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import Icons from '../shell/Icons.svelte';
+	import ToggleSwitch from '../shell/ToggleSwitch.svelte';
 
 	let {
 		slug,
@@ -244,24 +245,13 @@
 			{/if}
 		</div>
 
-		<button
-			type="button"
-			role="switch"
-			class="cb-switch-btn ws-interactive"
-			aria-checked={isOn}
-			aria-label="Chrome bridge"
+		<ToggleSwitch
+			class={isPending ? 'cb-switch-pending' : ''}
+			checked={isOn}
 			disabled={busyStop || (!isOn && !onStart) || (isOn && !onStop)}
-			onclick={() => void toggleBridge()}
-		>
-			<span
-				class="ws-switch"
-				class:is-on={isOn}
-				class:cb-switch-pending={isPending}
-				aria-hidden="true"
-			>
-				<span class="ws-switch-thumb"></span>
-			</span>
-		</button>
+			ariaLabel="Chrome bridge"
+			onchange={() => void toggleBridge()}
+		/>
 	</div>
 
 	{#if showAllowedSites}
@@ -377,23 +367,7 @@
 		color: var(--hk-err);
 	}
 
-	.cb-switch-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		cursor: pointer;
-		flex: none;
-	}
-	.cb-switch-btn:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-
-	.cb-switch-pending {
+	.cb-row :global(.cb-switch-pending .ws-switch) {
 		opacity: 0.72;
 	}
 
@@ -508,7 +482,7 @@
 		box-sizing: border-box;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-sm);
 		outline: none;
@@ -571,7 +545,7 @@
 		}
 		.cb-add-btn:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 		}
 	}
 
@@ -582,11 +556,6 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767.98px) {
-		.cb-switch-btn::after {
-			content: '';
-			position: absolute;
-			inset: -13px -7px;
-		}
 		.cb-disc-btn::after {
 			content: '';
 			position: absolute;

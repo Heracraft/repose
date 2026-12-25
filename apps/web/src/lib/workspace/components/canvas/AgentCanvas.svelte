@@ -41,7 +41,6 @@
 	import { isComposerLocked } from '$lib/workspace/newMachine';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
-	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import {
 		applyCssHighlights,
 		clearCssHighlights,
@@ -49,7 +48,6 @@
 		scrollRangeIntoView,
 		type DomSearchRange
 	} from '$lib/workspace/domHighlight';
-	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { wakeWords } from '$lib/frozen';
 	import {
 		isMachineTransitional,
@@ -57,10 +55,8 @@
 		transitionalBannerText
 	} from '$lib/workspace/machineState';
 	import {
-		handleMarkdownClick,
 		renderMarkdown,
-		renderUserPromptHtml,
-		type MarkdownFileClick
+		renderUserPromptHtml
 	} from '$lib/workspace/markdown';
 	import {
 		isPeerSendToolStep,
@@ -92,8 +88,10 @@
 	import ApprovalCard from './ApprovalCard.svelte';
 	import AsideCard from './AsideCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
+	import CollapsibleCard from './CollapsibleCard.svelte';
 	import ComposerBar from './ComposerBar.svelte';
 	import CompactionRow from './CompactionRow.svelte';
+	import { workspaceMarkdown } from './MarkdownContent.svelte';
 	import UsageLimitCard from './UsageLimitCard.svelte';
 	import PeerMessageCard from './PeerMessageCard.svelte';
 	import PeerSendCard from './PeerSendCard.svelte';
@@ -1583,11 +1581,13 @@
 	const FIRST_TEXT_HOLD_MS = 450;
 	let firstText = $state<{ id: string; at: number } | null>(null);
 	let firstTextTick = $state(0);
-	let lastTurnHasText = $derived(Boolean(lastTurn?.assistant_md));
+	// The id alone: a turn that is fetched again, as after each reconnect, is a
+	// new object, and what it shows must not go away for another wait.
+	let turnWithText = $derived(lastTurn?.assistant_md ? lastTurn.id : undefined);
 
 	$effect(() => {
-		const id = lastTurn?.id;
-		if (!id || !lastTurnHasText) return;
+		const id = turnWithText;
+		if (!id) return;
 		firstText = { id, at: Date.now() };
 		const timer = setTimeout(() => (firstTextTick += 1), FIRST_TEXT_HOLD_MS + 20);
 		return () => clearTimeout(timer);
@@ -1671,44 +1671,141 @@
 			window.removeEventListener('keydown', onCaptureEscape, true);
 		};
 	});
-
-	function handleMarkdownFileLink(click: MarkdownFileClick): void {
-		if (!click.path) return;
-		if (click.altKey) {
-			const formatted = formatFileAnchor(click.path, click.startLine, click.endLine);
-			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-				void navigator.clipboard.writeText(formatted).then(() => {
-					toast(`Copied ${formatted}`);
-				});
-			}
-			return;
-		}
-		workspaceStore.openFile(click.path, {
-			startLine: click.startLine,
-			endLine: click.endLine
-		});
-	}
-
-	function markdownCopyDelegate(
-		node: HTMLElement,
-		opts?: EnhanceMarkdownOptions
-	): { update: (next?: EnhanceMarkdownOptions) => void; destroy: () => void } {
-		const handler = (ev: MouseEvent) => handleMarkdownClick(ev, handleMarkdownFileLink);
-		node.addEventListener('click', handler);
-		const enhanced = enhanceMarkdown(node, opts);
-		return {
-			update(next?: EnhanceMarkdownOptions) {
-				enhanced.update(next);
-			},
-			destroy() {
-				node.removeEventListener('click', handler);
-				enhanced.destroy();
-			}
-		};
-	}
 </script>
 
 <svelte:window onclick={handleWindowClick} />
+
+{#snippet machineRestBanner()}
+	{#if wakeError}
+		<div class="rest-banner rest-banner--error" role="alert">
+			<span class="rest-info">
+				<Icons name="alert" size={14} />
+				<span>{wakeError.message}</span>
+			</span>
+			<div class="rest-banner-actions">
+				{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
+					{#each wakeError.swapOptions as opt (opt.key)}
+						<button
+							type="button"
+							class="rest-wake rest-wake--primary ws-interactive"
+							onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
+						>
+							{opt.label}
+						</button>
+					{/each}
+				{/if}
+				{#if wakeError.isMemoryFull}
+					{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+						<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+							Manage machines
+						</a>
+					{:else}
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+						<a
+							href={hostedDashboardUrl('/projects')}
+							target="_blank"
+							rel="noopener noreferrer"
+							class="rest-wake wake-card-link ws-interactive"
+							onclick={(e) => {
+								e.preventDefault();
+								void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+							}}
+						>
+							Manage machines
+						</a>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{/if}
+				{/if}
+				<button
+					type="button"
+					class="rest-wake {wakeError.isMemoryFull && wakeError.swapOptions?.length
+						? ''
+						: 'rest-wake--primary'} ws-interactive"
+					onclick={() => void workspaceStore.retryWake()}
+				>
+					Retry
+				</button>
+			</div>
+		</div>
+	{:else if wakingState}
+		<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+			<span class="rest-info">
+				{#if wakingState.tier === 'frozen'}
+					<Snowflake size={13} />
+				{:else}
+					<span class="ws-arc-spinner"></span>
+				{/if}
+				<span class="ws-text-shimmer">
+					{wakingState.tier === 'frozen'
+						? `Thawing ${wakingState.slug} from saved memory…`
+						: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
+				</span>
+				{#if wakeElapsedSec >= 3}
+					<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
+				{/if}
+			</span>
+			<button
+				type="button"
+				class="rest-wake ws-interactive"
+				onclick={() => workspaceStore.cancelWakeView()}
+			>
+				Cancel
+			</button>
+		</div>
+	{:else if isStopped && machine}
+		<div class="rest-banner rest-banner--stopped">
+			<span class="rest-info">
+				<span class="ws-dot-stopped"></span>
+				<span>{machine.slug} is stopped</span>
+			</span>
+			<button
+				type="button"
+				class="rest-wake rest-wake--primary ws-interactive"
+				disabled={waking}
+				onclick={() => void wakeMachine()}
+			>
+				{waking ? 'Starting…' : 'Start'}
+			</button>
+		</div>
+	{:else if isFrozen && machine}
+		<div class="rest-banner rest-banner--frozen">
+			<span class="rest-info">
+				<Snowflake size={13} />
+				<span>{machine.slug} is frozen</span>
+			</span>
+			<button
+				type="button"
+				class="rest-wake ws-interactive"
+				disabled={waking}
+				onclick={() => void wakeMachine()}
+			>
+				{waking ? 'Thawing…' : 'Thaw'}
+			</button>
+		</div>
+	{:else if isPaused && machine}
+		<div class="rest-banner rest-banner--paused">
+			<span class="rest-info">
+				<span class="ws-dot-paused"></span>
+				<span>{machine.slug} is paused</span>
+			</span>
+			<button
+				type="button"
+				class="rest-wake ws-interactive"
+				disabled={waking}
+				onclick={() => void wakeMachine()}
+			>
+				{waking ? 'Resuming…' : 'Resume'}
+			</button>
+		</div>
+	{:else if machine && isMachineTransitional(machine)}
+		<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+			<span class="rest-info">
+				<span class="ws-arc-spinner"></span>
+				<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
+			</span>
+		</div>
+	{/if}
+{/snippet}
 
 {#snippet findBar()}
 	<ThreadSearchBar
@@ -1933,135 +2030,7 @@
 					{/if}
 				</div>
 
-				{#if wakeError}
-					<div class="rest-banner rest-banner--error" role="alert">
-						<span class="rest-info">
-							<Icons name="alert" size={14} />
-							<span>{wakeError.message}</span>
-						</span>
-						<div class="rest-banner-actions">
-							{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
-								{#each wakeError.swapOptions as opt (opt.key)}
-									<button
-										type="button"
-										class="rest-wake rest-wake--primary ws-interactive"
-										onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
-									>
-										{opt.label}
-									</button>
-								{/each}
-							{/if}
-							{#if wakeError.isMemoryFull}
-								{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
-									<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
-										Manage machines
-									</a>
-								{:else}
-									<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
-									<a
-										href={hostedDashboardUrl('/projects')}
-										target="_blank"
-										rel="noopener noreferrer"
-										class="rest-wake wake-card-link ws-interactive"
-										onclick={(e) => {
-											e.preventDefault();
-											void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
-										}}
-									>
-										Manage machines
-									</a>
-									<!-- eslint-enable svelte/no-navigation-without-resolve -->
-								{/if}
-							{/if}
-							<button
-								type="button"
-								class="rest-wake {wakeError.isMemoryFull && wakeError.swapOptions?.length
-									? ''
-									: 'rest-wake--primary'} ws-interactive"
-								onclick={() => void workspaceStore.retryWake()}
-							>
-								Retry
-							</button>
-						</div>
-					</div>
-				{:else if wakingState}
-					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
-						<span class="rest-info">
-							{#if wakingState.tier === 'frozen'}
-								<Snowflake size={13} />
-							{:else}
-								<span class="ws-arc-spinner"></span>
-							{/if}
-							<span class="ws-text-shimmer">
-								{wakingState.tier === 'frozen'
-									? `Thawing ${wakingState.slug} from saved memory…`
-									: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
-							</span>
-							{#if wakeElapsedSec >= 3}
-								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
-							{/if}
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							onclick={() => workspaceStore.cancelWakeView()}
-						>
-							Cancel
-						</button>
-					</div>
-				{:else if isStopped && machine}
-					<div class="rest-banner rest-banner--stopped">
-						<span class="rest-info">
-							<span class="ws-dot-stopped"></span>
-							<span>{machine.slug} is stopped</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake rest-wake--primary ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Starting…' : 'Start'}
-						</button>
-					</div>
-				{:else if isFrozen && machine}
-					<div class="rest-banner rest-banner--frozen">
-						<span class="rest-info">
-							<Snowflake size={13} />
-							<span>{machine.slug} is frozen</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Thawing…' : 'Thaw'}
-						</button>
-					</div>
-				{:else if isPaused && machine}
-					<div class="rest-banner rest-banner--paused">
-						<span class="rest-info">
-							<span class="ws-dot-paused"></span>
-							<span>{machine.slug} is paused</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Resuming…' : 'Resume'}
-						</button>
-					</div>
-				{:else if machine && isMachineTransitional(machine)}
-					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
-						<span class="rest-info">
-							<span class="ws-arc-spinner"></span>
-							<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
-						</span>
-					</div>
-				{/if}
+				{@render machineRestBanner()}
 
 				{#if composerLocked}
 					<div class="start-setup" data-testid="ws-locked-composer">
@@ -2175,7 +2144,7 @@
 				class="timeline-scroll ws-scroll"
 				bind:this={scrollEl}
 				onscroll={handleScroll}
-				use:markdownCopyDelegate={{
+				use:workspaceMarkdown={{
 					machine: thread?.machine || machine?.slug || '',
 					worktree: thread?.worktree || workspaceStore.activeWorktreePath || undefined
 				}}
@@ -2739,49 +2708,41 @@
 				{/if}
 
 				{#if thread && heldFromAgents.length > 0}
-					<div class="queue-stack" aria-label="Messages from agents that wait" data-testid="held-agent-messages">
-						{#if heldFromAgents.length > 1}
-							<button
-								type="button"
-								class="queue-head queue-held-toggle ws-interactive"
-								aria-expanded={heldOpen}
-								onclick={() => (heldOpen = !heldOpen)}
-							>
-								<span>{heldMessagesLine(heldFromAgents.length, threadLeadsGoal ? leadName(thread) : undefined)}</span>
-								<Icons name={heldOpen ? 'chevron-down' : 'chevron-right'} size={12} />
-							</button>
-						{:else}
-							<div class="queue-head">
-								<span>{heldMessagesLine(1, threadLeadsGoal ? leadName(thread) : undefined)}</span>
-							</div>
-						{/if}
-						{#if heldFromAgents.length === 1 || heldOpen}
-							{#each heldFromAgents as item (item.id)}
-								<div class="queue-row">
-									<span class="queue-text queue-text--held" title={item.text}>
-										<span class="queue-sender">{queuedSender(item)}</span>
-										{item.text}
-									</span>
-									<div class="queue-actions">
-										<button
-											type="button"
-											class="queue-icon-btn ws-interactive"
-											aria-label={`Remove the message from ${queuedSender(item)}`}
-											title="Remove"
-											onclick={() => (pendingHeldRemoval = item)}
-										>
-											<Icons name="x" size={13} />
-										</button>
-									</div>
+					<CollapsibleCard
+						bind:open={heldOpen}
+						collapsible={heldFromAgents.length > 1}
+						ariaLabel="Messages from agents that wait"
+						testId="held-agent-messages"
+						chevronPosition="end"
+					>
+						{#snippet header()}
+							<span>{heldMessagesLine(heldFromAgents.length, threadLeadsGoal ? leadName(thread) : undefined)}</span>
+						{/snippet}
+						{#each heldFromAgents as item (item.id)}
+							<div class="queue-row">
+								<span class="queue-text queue-text--held" title={item.text}>
+									<span class="queue-sender">{queuedSender(item)}</span>
+									{item.text}
+								</span>
+								<div class="queue-actions">
+									<button
+										type="button"
+										class="queue-icon-btn ws-interactive"
+										aria-label={`Remove the message from ${queuedSender(item)}`}
+										title="Remove"
+										onclick={() => (pendingHeldRemoval = item)}
+									>
+										<Icons name="x" size={13} />
+									</button>
 								</div>
-							{/each}
-						{/if}
-					</div>
+							</div>
+						{/each}
+					</CollapsibleCard>
 				{/if}
 
 				{#if thread && queue.length > 0}
-					<div class="queue-stack" aria-label="Queued follow-up messages">
-						<div class="queue-head">
+					<CollapsibleCard collapsible={false} ariaLabel="Queued follow-up messages">
+						{#snippet header()}
 							<span>
 								{queueHeld
 									? queueGoesItself
@@ -2789,8 +2750,10 @@
 										: `Waiting for you to continue (${queue.length})`
 									: `Up next (${queue.length})`}
 							</span>
+						{/snippet}
+						{#snippet headerTrail()}
 							<span class="queue-recall-hint">{formatShortcut('⌥↑')} edit latest</span>
-						</div>
+						{/snippet}
 						{#each queue as item (item.id)}
 							<div class="queue-row">
 								<button
@@ -2841,138 +2804,10 @@
 								</div>
 							</div>
 						{/each}
-					</div>
+					</CollapsibleCard>
 				{/if}
 
-				{#if wakeError}
-					<div class="rest-banner rest-banner--error" role="alert">
-						<span class="rest-info">
-							<Icons name="alert" size={14} />
-							<span>{wakeError.message}</span>
-						</span>
-						<div class="rest-banner-actions">
-							{#if wakeError.isMemoryFull && wakeError.swapOptions?.length}
-								{#each wakeError.swapOptions as opt (opt.key)}
-									<button
-										type="button"
-										class="rest-wake rest-wake--primary ws-interactive"
-										onclick={() => void workspaceStore.swapFreezeAndOpen(opt.ids, opt.slugs)}
-									>
-										{opt.label}
-									</button>
-								{/each}
-							{/if}
-							{#if wakeError.isMemoryFull}
-								{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
-									<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
-										Manage machines
-									</a>
-								{:else}
-									<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
-									<a
-										href={hostedDashboardUrl('/projects')}
-										target="_blank"
-										rel="noopener noreferrer"
-										class="rest-wake wake-card-link ws-interactive"
-										onclick={(e) => {
-											e.preventDefault();
-											void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
-										}}
-									>
-										Manage machines
-									</a>
-									<!-- eslint-enable svelte/no-navigation-without-resolve -->
-								{/if}
-							{/if}
-							<button
-								type="button"
-								class="rest-wake {wakeError.isMemoryFull && wakeError.swapOptions?.length
-									? ''
-									: 'rest-wake--primary'} ws-interactive"
-								onclick={() => void workspaceStore.retryWake()}
-							>
-								Retry
-							</button>
-						</div>
-					</div>
-				{:else if wakingState}
-					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
-						<span class="rest-info">
-							{#if wakingState.tier === 'frozen'}
-								<Snowflake size={13} />
-							{:else}
-								<span class="ws-arc-spinner"></span>
-							{/if}
-							<span class="ws-text-shimmer">
-								{wakingState.tier === 'frozen'
-									? `Thawing ${wakingState.slug} from saved memory…`
-									: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
-							</span>
-							{#if wakeElapsedSec >= 3}
-								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
-							{/if}
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							onclick={() => workspaceStore.cancelWakeView()}
-						>
-							Cancel
-						</button>
-					</div>
-				{:else if isStopped && machine}
-					<div class="rest-banner rest-banner--stopped">
-						<span class="rest-info">
-							<span class="ws-dot-stopped"></span>
-							<span>{machine.slug} is stopped</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake rest-wake--primary ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Starting…' : 'Start'}
-						</button>
-					</div>
-				{:else if isFrozen && machine}
-					<div class="rest-banner rest-banner--frozen">
-						<span class="rest-info">
-							<Snowflake size={13} />
-							<span>{machine.slug} is frozen</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Thawing…' : 'Thaw'}
-						</button>
-					</div>
-				{:else if isPaused && machine}
-					<div class="rest-banner rest-banner--paused">
-						<span class="rest-info">
-							<span class="ws-dot-paused"></span>
-							<span>{machine.slug} is paused</span>
-						</span>
-						<button
-							type="button"
-							class="rest-wake ws-interactive"
-							disabled={waking}
-							onclick={() => void wakeMachine()}
-						>
-							{waking ? 'Resuming…' : 'Resume'}
-						</button>
-					</div>
-				{:else if machine && isMachineTransitional(machine)}
-					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
-						<span class="rest-info">
-							<span class="ws-arc-spinner"></span>
-							<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
-						</span>
-					</div>
-				{/if}
+				{@render machineRestBanner()}
 
 				<!-- A closed goal's lead is done: nothing to write to until the goal is opened again. -->
 				{#if !goalClosed}
@@ -3598,7 +3433,7 @@
 		padding: 0;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		overflow: hidden;
 		cursor: zoom-in;
 	}
@@ -3631,7 +3466,7 @@
 		height: 72px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-3);
 	}
 	.user-att-img-loading.is-single-img {
@@ -3648,7 +3483,7 @@
 		padding: 4px 9px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-sm);
 	}
@@ -3668,7 +3503,7 @@
 		padding: 4px 9px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		text-decoration: none;
 		font-size: var(--ws-text-sm);
@@ -4114,29 +3949,7 @@
 		min-width: 0;
 	}
 
-	/* Queued follow-ups */
-	.queue-stack {
-		display: flex;
-		flex-direction: column;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-elevated-bg);
-		overflow: hidden;
-	}
-
-	.queue-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		padding: 6px 12px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
-		font-size: var(--ws-text-sm);
-		font-weight: 600;
-		color: var(--ws-ink-2);
-	}
-
+	/* Queued follow-up rows inside CollapsibleCard */
 	.queue-recall-hint {
 		font-size: var(--ws-text-xs);
 		font-weight: 400;
@@ -4151,15 +3964,6 @@
 		padding: 7px 12px;
 		border-top: 1px solid var(--ws-border-soft);
 		font-size: var(--ws-text-md);
-	}
-	.queue-held-toggle {
-		width: 100%;
-		border: 0;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
-		font: inherit;
-		text-align: left;
-		cursor: pointer;
 	}
 	.queue-text--held {
 		cursor: default;
@@ -4379,10 +4183,9 @@
 		position: relative;
 		height: 28px;
 		padding: 0 11px;
-		border: 0;
+		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
-		box-shadow: var(--ws-seg-shadow);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
@@ -4511,9 +4314,6 @@
 			position: absolute;
 			inset: -5px 0;
 		}
-		.queue-head {
-			padding: 5px 12px;
-		}
 		.queue-row {
 			height: 44px;
 			padding: 0 2px 0 12px;
@@ -4620,7 +4420,7 @@
 			color: var(--hk-text);
 		}
 		.rest-wake:hover:not(:disabled) {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 		}
 		.rest-wake--primary:hover:not(:disabled) {
 			background: var(--hk-invert-bg);

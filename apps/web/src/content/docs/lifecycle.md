@@ -20,7 +20,7 @@ $ repose run
 **Projects** → **New project** → **Create**
 
 - **Options** sets the size, the agent, how long to keep it and the repository.
-- The machine starts with no checkout. `repose sync` in your checkout sends one. It finds the machine by the repository you gave, or asks when the folder has the machine's name.
+- The machine starts empty. `repose sync` sends your checkout, matching by repository or asking when the folder shares the machine's name.
 :::
 
 ## See what's running
@@ -50,6 +50,7 @@ $ repose start todo-app
 :::
 
 - A stop ends every process on the machine. It asks first when an agent is working or waiting on you.
+- If the machine doesn't shut down when asked, repose cuts its power and notifies you. You may lose files it wrote in the last seconds.
 - A stop takes a snapshot. Untick **Snapshot on stop**, or pass `--no-snapshot`, to stop faster without one.
 - The disk stays, and your plan's memory is free at once. A stopped project still counts toward your plan's disk.
 - At the next start, each agent's window opens again with its conversation. `repose run`, `attach` and `ssh` start a stopped machine too.
@@ -90,7 +91,7 @@ $ repose snapshots restore SNAPSHOT_ID --as todo-app-old
 
 A restore into a new project brings neither the project's own secrets nor its triggers. In the CLI, `repose snapshots restore --as` names each one when it ends.
 
-A restore over the project loses what changed since the snapshot. A stop with its snapshot keeps that state, so the restore can be undone. After `repose stop --no-snapshot`, it can't.
+Restoring over the project loses changes since the snapshot. Stopping with a snapshot lets you undo it; `repose stop --no-snapshot` does not.
 
 ## Paused and frozen machines
 
@@ -99,9 +100,9 @@ A machine never rests while an agent is working. Once nobody is using it for abo
 - **Paused**: its cores stop and its memory stays.
 - **Frozen**: after an hour paused, its memory is saved to disk, encrypted.
 
-A machine on a Linux host of your own stays paused and does not freeze, because that host has no key to encrypt saved memory with.
+A machine on your own Linux host stays paused because that host has no key to encrypt saved memory.
 
-repose also keeps a machine paused when its host's disk has no room for the save, or when the save would take over a minute to write. After a failed save, it tries again 10 minutes later.
+repose keeps a machine paused when its host lacks disk space or a save would take over a minute, retrying after 10 minutes.
 
 `repose status` tells you why a paused machine has not frozen. `repose events` lists a missing key once, and any other reason once per rest.
 
@@ -109,13 +110,19 @@ Nothing ends. A paused machine resumes and a frozen one thaws with every process
 
 To thaw a frozen machine or start a stopped one, you need room in your plan. When other machines fill your plan, `repose run`, `repose start`, the dashboard, and Workspace offer to freeze one and open the target. If freezing fails, that machine stays intact and you can stop it instead.
 
-Anything that reaches the machine brings it back: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest.
+Anything that reaches the machine brings it back: an attach, SSH, a forwarded port, a webhook, a scheduled job. A far server can give up on a connection while the machine is frozen. Your agents and tools then get an error at the thaw and retry.
 
-If a host is short on free memory during a thaw, repose freezes eligible paused neighbors first or asks you to retry shortly (`host_busy`) with your saved memory intact.
+If a host is short on free memory during a thaw, repose freezes eligible paused neighbors first or asks you to retry (`host_busy`).
+
+When a frozen machine doesn't wake, repose keeps its saved memory and notifies you. Each wake tries again. `repose restart` starts it without that memory.
 
 <a id="unused-machines"></a>repose never stops an active or paused machine for you. After 24 hours with no SSH session, no attached terminal and no agent working, `repose ls`, the dashboard and one notification say it is unused. Until you freeze or stop it, it counts against your plan's memory.
 
-On repose's servers, a machine frozen for 14 days is snapshotted and stopped so its saved memory volume does not fill the host disk. Start it anytime to boot from that snapshot.
+On repose's servers, repose snapshots and stops a machine frozen for 14 days.
+
+## When a machine crashes
+
+repose restarts it at once; what it held in memory is lost. After three crashes in 10 minutes you get a notification, and repose then tries every 10 minutes. It keeps its place in your plan until you stop it. On a Linux host, a machine you shut down from inside stays down.
 
 ## When a machine's server restarts
 

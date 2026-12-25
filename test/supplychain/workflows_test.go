@@ -259,6 +259,49 @@ func TestReleaseIsSignedBeforePublishing(t *testing.T) {
 	}
 }
 
+// A core layer runs as root in every machine. Its workflow signs only where
+// the signing key lives and publishes only what machines trust, and the key
+// a lab build adds is set by nothing in this repository (DECISIONS I-2687).
+func TestLayerReleaseTrustsNoLabKey(t *testing.T) {
+	w, ok := loadWorkflows(t)["layer-release.yml"]
+	if !ok {
+		t.Fatal("layer-release.yml missing")
+	}
+	builds := false
+	for jn, j := range w.Jobs {
+		if j.Environment != "release" {
+			t.Errorf("job %s is outside the release environment", jn)
+		}
+		for _, s := range j.Steps {
+			if strings.Contains(s.Run, "build-layer.sh") {
+				builds = true
+				if !strings.Contains(s.Run, "--trusted") {
+					t.Error("the layer is built without --trusted")
+				}
+			}
+		}
+	}
+	if !builds {
+		t.Error("no step builds the layer")
+	}
+	root := repoRoot(t)
+	for _, d := range []string{".github", "ops", "images", "nix", ".goreleaser.yaml", "justfile"} {
+		err := filepath.WalkDir(filepath.Join(root, d), func(p string, e os.DirEntry, err error) error {
+			if err != nil || !e.Type().IsRegular() {
+				return err
+			}
+			b, err := os.ReadFile(p)
+			if err == nil && strings.Contains(string(b), "labKeyB64") {
+				t.Errorf("%s sets the lab key", p)
+			}
+			return err
+		})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // ALWAYS_RUN are the steps that must keep running when an earlier step in
 // their job has failed, keyed "<workflow> <job> <step name or run>". Each one
 // is here because it was SKIPPED for sixteen days and nobody could see it:

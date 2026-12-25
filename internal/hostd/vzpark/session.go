@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/heracraft/repose/internal/hostd/guest"
@@ -16,13 +17,28 @@ type Session struct {
 	LoggedIn  bool
 	OnConsole bool
 	Locked    bool
+	// LockID is when macOS says it locked the screen, as it says it, so
+	// two readings of one lock are the same; "" where it says nothing.
+	LockID string
+	// ReadsLocked and SavesLocked are a Mac on which hostd's own trial VM
+	// was saved and restored with the screen locked (DECISIONS I-2700):
+	// what hostd then does behind the lock.
+	ReadsLocked, SavesLocked bool
 }
 
-// Unlocked is the state in which VZ can restore a save file: its Secure
-// Enclave key is usable only while the user's session is unlocked
-// (DECISIONS I-1662; restores failed "permission denied" n=5 while
-// locked).
-func (s Session) Unlocked() bool { return s.LoggedIn && s.OnConsole && !s.Locked }
+// Unlocked is the state in which hostd saves a VM: on macOS 15 the Secure
+// Enclave key VZ makes for a save is usable only while the user's session
+// is unlocked (DECISIONS I-1662).
+func (s Session) Unlocked() bool {
+	return s.LoggedIn && s.OnConsole && (!s.Locked || s.SavesLocked)
+}
+
+// CanRestore is the state in which VZ can read a save file: unlocked
+// (restores failed "permission denied" n=5 while locked, I-1662), or
+// locked on a Mac whose trial read one.
+func (s Session) CanRestore() bool {
+	return s.Unlocked() || (s.LoggedIn && s.OnConsole && s.ReadsLocked)
+}
 
 // CanSave is whether VZ can save a running VM now, and the park's fixed
 // reason when it cannot. With nobody logged in a save ends the VM in
@@ -77,7 +93,11 @@ func ParseSession(b []byte, uid int) (Session, error) {
 		done, _ := u["kCGSessionLoginDoneKey"].(bool)
 		on, _ := u["kCGSSessionOnConsoleKey"].(bool)
 		locked, _ := u["CGSSessionScreenIsLocked"].(bool)
-		return Session{LoggedIn: done, OnConsole: on, Locked: locked}, nil
+		s := Session{LoggedIn: done, OnConsole: on, Locked: locked}
+		if at, ok := u["CGSSessionScreenLockedTime"]; ok {
+			s.LockID = fmt.Sprint(at)
+		}
+		return s, nil
 	}
 	return Session{}, nil
 }

@@ -17,13 +17,13 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "host",
 		Short: "Add hardware of your own, list it or take it off",
-		Long: "A Linux x86 box or a Mac mini of yours joins your account as a host, and\n" +
+		Long: "A Linux x86 machine or a Mac mini of yours joins your account as a host, and\n" +
 			"from then on your projects run on it instead of repose's servers. Alone,\n" +
 			"list them.\n\n" +
 			"Snapshots of the machines on it stay on its disk, so a dead disk loses them.",
 		Example: "  repose host add\n" +
 			"  repose host ls\n" +
-			"  repose host rm box",
+			"  repose host rm home-server",
 		SuggestFor: []string{"hosts", "hardware", "machine"},
 	}
 
@@ -31,17 +31,17 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add := &cobra.Command{
 		Use:   "add [NAME]",
 		Short: "Add a machine of your own",
-		Long: "Add a machine of yours. On a Linux x86 box it prints, on stdout alone so\n" +
+		Long: "Add a machine of yours. On a Linux x86 machine it prints, on stdout alone so\n" +
 			"it pipes, the installer to run there as root; the token it needs, which\n" +
 			"works once, goes in a file only you can read. On a Mac with Apple silicon\n" +
 			"it installs repose here and waits for the Mac to join your account: hostd,\n" +
 			"which starts when the Mac boots and runs each machine as a virtual machine\n" +
-			"of its own once you log in; sudo asks for your password once to install\n" +
+			"of its own once you log in. You enter your Mac password once, to install\n" +
 			"it. Anywhere else it prints the one step to run on the machine\n" +
 			"being added. Without NAME, repose names it.\n\n" +
 			"https://repose.run/docs/own-hardware has what the machine needs first.",
-		Example: "  repose host add                          # on the box or Mac being added\n" +
-			"  repose host add box\n" +
+		Example: "  repose host add                          # on the machine being added\n" +
+			"  repose host add home-server\n" +
 			"  repose host add --join-file ~/join.txt   # on a Mac, step made elsewhere\n" +
 			"  pbpaste | repose host add --join -       # the same, from the clipboard",
 		Args: argsN(0, 1, "at most one NAME"),
@@ -62,7 +62,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return macHostInstall(cmd.Context(), e, argument, "", joinFile)
+				return macHostInstall(cmd.Context(), e, argument, nil, joinFile)
 			}
 			if name != "" {
 				if err := checkHostName(name); err != nil {
@@ -75,15 +75,19 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				if err := macHostCanInstall(); err != nil {
 					return err
 				}
+				// Before the login, which can take a minute.
+				e.startMacBase(cmd.Context())
 			}
 			// A new user's first command may be this one, on the box
 			// that becomes the host (I-1750).
 			if again, err := loginFirst(cmd.Context(), e); err != nil {
 				return err
 			} else if again {
+				early := e.macBase
 				if e, err = env(); err != nil {
 					return err
 				}
+				e.macBase = early
 			}
 			return HostAddCmd(cmd.Context(), e, name)
 		},
@@ -147,9 +151,9 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"snapshots are kept on it: removing the host deletes them, and repose has\n" +
 			"no copy. A host that is answering and still holds machines is refused;\n" +
 			"`repose rm` them first. One that has stopped answering is removed with\n" +
-			"its machines. For a Linux box it prints the line that takes repose off\n" +
-			"the box; on the Mac that is NAME, repose is removed from it too. --local\n" +
-			"touches nothing on your account: it prints that line on a Linux box and\n" +
+			"its machines. For a Linux machine it prints the line that takes repose off\n" +
+			"it; on the Mac that is NAME, repose is removed from it too. --local\n" +
+			"touches nothing on your account: it prints that line on a Linux machine and\n" +
 			"removes repose from this Mac.",
 		Args: argsN(0, 1, "one NAME, or --local"),
 		RunE: func(cmd *cobra.Command, args []string) error {

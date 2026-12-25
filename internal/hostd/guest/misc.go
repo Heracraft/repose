@@ -148,7 +148,7 @@ func (m *Manager) sayToAgent(ctx context.Context, c *hostdv1.SayToAgent) (*hostd
 	if res == nil {
 		res = &guestdv1.SayResult{}
 	}
-	m.log(g).Info("message for an agent", "event", "agent_prompted", "say_id", c.SayId, "state", res.GetState())
+	m.log(g).Info("message for an agent", "event", "agent_prompted", "say_id", c.SayId, "state", logWord(sayStates, res.GetState()))
 	return &hostdv1.SayResult{State: res.GetState(), Window: res.GetWindow(), Replaced: res.GetReplaced()}, nil
 }
 

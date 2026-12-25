@@ -19,7 +19,8 @@ import (
 type Client struct {
 	base string
 	http *http.Client
-	// long has no timeout of its own: the wake's (I-1696).
+	// long has no client-level timeout of its own: each caller (Wake,
+	// WebhookRoutesWait, HostsWait) bounds its own request context.
 	long *http.Client
 }
 
@@ -264,6 +265,41 @@ func (c *Client) Hosts(ctx context.Context) ([]Host, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// hostsWaitGrace bounds the round trip and query past the api's held
+// wait window in HostsWait.
+const hostsWaitGrace = 10 * time.Second
+
+// HostsWait is Hosts with the ask held at the api for up to wait while
+// the list is the one version since names (DECISIONS I-2734). An older
+// api ignores both, answers at once with the bare list, and version is
+// then empty.
+func (c *Client) HostsWait(ctx context.Context, since string, wait time.Duration) (hosts []Host, version string, err error) {
+	wctx, cancel := context.WithTimeout(ctx, wait+hostsWaitGrace)
+	defer cancel()
+	var raw json.RawMessage
+	path := "/hosts?since=" + url.QueryEscape(since) + "&wait=" + url.QueryEscape(wait.String())
+	if err := c.doWith(wctx, c.long, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, "", err
+	}
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+		err = json.Unmarshal(raw, &hosts)
+		return hosts, "", err
+	}
+	var out struct {
+		Version string  `json:"version"`
+		Hosts   *[]Host `json:"hosts"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, "", fmt.Errorf("api: GET /hosts: decode: %w", err)
+	}
+	// A list that is not there is no empty list: that one removes every
+	// host's peer.
+	if out.Hosts == nil || out.Version == "" {
+		return nil, "", errors.New("api: /internal/hosts answered without a list or a version")
+	}
+	return *out.Hosts, out.Version, nil
 }
 
 // GatewayCert asks for a five-minute certificate for the gateway's key

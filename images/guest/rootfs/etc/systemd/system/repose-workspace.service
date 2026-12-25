@@ -2,6 +2,7 @@
 Description=repose: workspace daemon (socket-activated)
 Requires=repose-workspace.socket
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,6 +16,13 @@ ExecStart=/usr/local/bin/repose-workspace --mode=hosted --demo=false --socket-fd
 # Every Workspace agent and what it starts runs in this unit. systemd's default,
 # stop, ends them all when the kernel kills one test or browser (I-2626).
 OOMPolicy=continue
-Restart=no
+# A new daemon, the idle exit and a crash leave the servers an agent started
+# running. The next daemon ends the agents themselves, so it follows a crash at
+# once (I-2671).
+KillMode=process
+Restart=on-failure
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=5
 TimeoutStopSec=10
 SuccessExitStatus=0 15 SIGTERM

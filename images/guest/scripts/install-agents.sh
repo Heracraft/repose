@@ -60,6 +60,32 @@ if [ -r /etc/profile.d/repose.sh ]; then
 fi
 export REPOSE_HOOK_AGENT=$name
 export HERDR_AGENT=$name
+# In a host's first machine the agent itself may still be on its way: a line
+# in place of an empty screen (DECISIONS I-2693). For half an hour after an
+# arriving boot, check when it has not answered after a second and the root
+# disk has reads that wait.
+if [ -t 2 ] && [ -r /sys/block/vda/stat ] && [ -r /proc/uptime ] && [[ \$(</proc/cmdline) == *" repose.arriving=1"* ]]; then
+  read -r _repose_up _ </proc/uptime || _repose_up=9999
+  if [[ "\${_repose_up%%.*}" =~ ^[0-9]+$ ]] && [ "\${_repose_up%%.*}" -le 1800 ]; then
+    (
+      $real --version >/dev/null 2>&1 </dev/null &
+      waits=0
+      for i in {1..20}; do
+        sleep 0.1
+        kill -0 \$! 2>/dev/null || exit 0
+        read -ra disk </sys/block/vda/stat
+        if [ "\${disk[8]}" -gt 0 ]; then waits=\$((waits + 1)); else waits=0; fi
+        if [ "\$i" -ge 10 ] && [ "\$waits" -ge 5 ]; then
+          echo "Still downloading $name to this machine. It opens by itself." >&2
+          break
+        fi
+        [ "\$i" -lt 10 ] || [ "\$waits" -gt 0 ] || break
+      done
+      kill -9 \$! 2>/dev/null || true
+    ) || true
+  fi
+  unset _repose_up
+fi
 # Setup only when it is due: not yet run this boot, or an input changed
 # since (DECISIONS I-1892, /etc/repose/agent-setup-due.sh).
 if [ ! -r /etc/repose/agent-setup-due.sh ] ||

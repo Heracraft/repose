@@ -145,6 +145,8 @@ $ repose restart todo-app
 
 To keep a project on its base: **Projects** → your project → **Config** → **Hold base updates**. A held project misses what new bases add.
 
+You get fixes to repose's own programs and to your agents' guide while the machine runs, once your Workspace agents finish their turns. An update replaces files of repose's that you edited and keeps your version in `/var/lib/repose/services/.layer/edits`. It leaves your `/etc/tmux.conf`, `/etc/gitconfig` and `/etc/docker/daemon.json` alone.
+
 A new base keeps your home directory and Docker's images, containers and volumes, and reinstalls what you installed with `apt-get` in the background once the machine starts. Everything else starts clean.
 
 <a id="databases"></a>A database installed with `apt-get` loses its data at a base update. Run it in Docker instead:

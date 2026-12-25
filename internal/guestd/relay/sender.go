@@ -9,6 +9,7 @@ import (
 
 	"github.com/heracraft/repose/internal/agentproc"
 	"github.com/heracraft/repose/internal/guestd/sample"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // The sender (I-1786 "The sender"): the hook socket's peer credentials
@@ -130,7 +131,7 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 			if nestedAgent != "" {
 				return nil, refuseHint(
 					CodeNoSender,
-					"use delegate_task instead of shelling out to "+nestedAgent+" in bash",
+					"use "+relaymcp.ToolDelegate+" instead of shelling out to "+nestedAgent+" in bash",
 					"nested %s subprocess cannot use the parent Workspace thread's relay identity", nestedAgent,
 				)
 			}

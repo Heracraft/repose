@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/heracraft/repose/internal/relaymcp"
 )
+
+var workspaceSurfaceHint = surfaceHint(relaymcp.ToolDelegate)
 
 func TestWorkspaceSurfaceHintContentAndExclusions(t *testing.T) {
 	for _, want := range []string{
@@ -284,6 +290,8 @@ for raw in sys.stdin:
             f.write(json.dumps({"method": method, "developerInstructions": params.get("developerInstructions", "")}) + "\n")
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"config": {}}}), flush=True)
     elif method in ("thread/start", "thread/resume", "thread/fork"):
         tid = params.get("threadId") or "thr-codex-1"
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": tid}}}), flush=True)
@@ -587,4 +595,25 @@ func TestProviderSessionPreservesAndResetsSurfaceHintSent(t *testing.T) {
 		t.Fatal("new session ID must reset SurfaceHintSent=false")
 	}
 	runner.mu.Unlock()
+}
+
+// A command of an agent reads BASH_ENV, which brings the machine's current
+// secrets, also when the agent gives it a socket as stdin.
+func TestAnAgentsShellReadsBashEnv(t *testing.T) {
+	bashEnv := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(bashEnv, []byte("LATE=yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, other := os.NewFile(uintptr(pair[0]), "stdin"), os.NewFile(uintptr(pair[1]), "other")
+	defer func() { _ = stdin.Close(); _ = other.Close() }()
+	cmd := exec.Command("bash", "-c", "echo $LATE")
+	cmd.Env = withWorkspaceEnv([]string{"PATH=" + os.Getenv("PATH"), "BASH_ENV=" + bashEnv})
+	cmd.Stdin = stdin
+	if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "yes" {
+		t.Errorf("bash read no BASH_ENV: %q %v", out, err)
+	}
 }

@@ -153,7 +153,7 @@
 				src="/landing/hero/linear/projects-light.webp"
 				width="1200"
 				height="723"
-				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 box; one of them paused and two frozen."
+				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 machine; one of them paused and two frozen."
 				fetchpriority="high"
 			/>
 			<img

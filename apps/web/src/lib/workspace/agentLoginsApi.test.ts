@@ -13,6 +13,7 @@ vi.mock('$lib/auth.svelte', () => ({
 
 import * as api from './api';
 import { workspaceMode } from './mode.svelte';
+import { forgetDaemon } from './daemonFeatures';
 
 const CODE = 'canary-code-0123456789';
 
@@ -43,12 +44,14 @@ describe('agent login client', () => {
 		workspaceMode.setModeForTest('local');
 		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input);
+			if (url.endsWith('/health')) return jsonResponse({ ok: true });
 			calls.push({ url, init });
 			return respond(url, init);
 		}) as typeof fetch;
 	});
 
 	afterEach(() => {
+		forgetDaemon();
 		globalThis.fetch = origFetch;
 	});
 

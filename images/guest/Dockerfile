@@ -11,7 +11,7 @@
 #           and kernel-version
 #
 # Named build contexts build.sh passes:
-#   bin     guestd, repose-hook and repose-workspace, CGO_ENABLED=0, for TARGETARCH
+#   bin     guestd, repose-hook, repose-workspace and repose-hold, CGO_ENABLED=0, for TARGETARCH
 #   viewer  nix/guest/base/desktop/viewer (the desktop viewer page)
 #   nixbase nix/guest/base, for the scripts both bases share
 
@@ -128,7 +128,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
     bash /tmp/install-agents.sh "${TARGETARCH}" /usr/local/share/repose/versions.json && rm /tmp/install-agents.sh /tmp/codex-daemon.sh
 
 COPY --from=tmux-build /out/usr/local/ /usr/local/
-COPY --from=bin --chmod=0755 guestd repose-hook repose-workspace /usr/local/bin/
+COPY --from=bin --chmod=0755 guestd repose-hook repose-workspace repose-hold /usr/local/bin/
 RUN for n in repose-notify repose-ask repose-mcp repose-presence; do ln -s repose-hook "/usr/local/bin/$n"; done
 
 COPY --from=viewer . /usr/local/share/repose/desktop-viewer/
@@ -141,8 +141,8 @@ COPY rootfs/ /
 COPY terminfo/ghostty.terminfo /tmp/ghostty.terminfo
 RUN tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo && rm -f /tmp/ghostty.terminfo
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
-COPY scripts/configure.sh /tmp/configure.sh
-RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh
+COPY scripts/configure.sh scripts/agent-files.sh /tmp/
+RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh /tmp/agent-files.sh
 
 # --- the kernel and initramfs, from the kernel package installed above
 FROM base AS bundle-build

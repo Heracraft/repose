@@ -1,14 +1,9 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
-	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
-	import { formatFileAnchor } from '$lib/workspace/fs';
-	import {
-		handleMarkdownClick,
-		renderMarkdown,
-		type MarkdownFileClick
-	} from '$lib/workspace/markdown';
+	import { renderMarkdown } from '$lib/workspace/markdown';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons from '../shell/Icons.svelte';
+	import { workspaceMarkdown } from './MarkdownContent.svelte';
 
 	let aside = $derived(workspaceStore.activeAside);
 	let activeThread = $derived(
@@ -79,43 +74,6 @@
 			branching = false;
 		}
 	}
-
-	function handleAsideFileLink(click: MarkdownFileClick): void {
-		if (!click.path) return;
-		if (click.altKey) {
-			const formatted = formatFileAnchor(click.path, click.startLine, click.endLine);
-			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-				void navigator.clipboard.writeText(formatted).then(() => {
-					toast(`Copied ${formatted}`);
-				});
-			}
-			return;
-		}
-		workspaceStore.openFile(click.path, {
-			startLine: click.startLine,
-			endLine: click.endLine
-		});
-	}
-
-	function markdownCopyDelegate(
-		node: HTMLElement,
-		opts?: EnhanceMarkdownOptions
-	): { update: (next?: EnhanceMarkdownOptions) => void; destroy: () => void } {
-		const onClick = (e: MouseEvent) => {
-			handleMarkdownClick(e, handleAsideFileLink);
-		};
-		node.addEventListener('click', onClick);
-		const enhanced = enhanceMarkdown(node, opts);
-		return {
-			update(next?: EnhanceMarkdownOptions) {
-				enhanced.update(next);
-			},
-			destroy() {
-				node.removeEventListener('click', onClick);
-				enhanced.destroy();
-			}
-		};
-	}
 </script>
 
 {#if aside}
@@ -149,7 +107,7 @@
 
 		<div
 			class="aside-body ws-scroll"
-			use:markdownCopyDelegate={{ machine: asideMachine, worktree: asideWorktree }}
+			use:workspaceMarkdown={{ machine: asideMachine, worktree: asideWorktree }}
 		>
 			{#if aside.status === 'loading'}
 				<div class="aside-loading" role="status">
@@ -248,7 +206,7 @@
 		gap: 8px;
 		padding: 7px 8px 7px 12px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		background: transparent;
+		background: var(--ws-card-head-bg);
 	}
 
 	.aside-head-lead {

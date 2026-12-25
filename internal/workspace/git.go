@@ -818,8 +818,13 @@ func demoFilesForMachine(machine string) []string {
 
 // ---------- Git Helpers ----------
 
+// noGitLock keeps `git status` from writing back what it learned about the
+// index. That write holds the repository's index.lock: a commit at the same
+// moment fails, and a status that is killed leaves the lock for good.
+const noGitLock = "--no-optional-locks"
+
 func runGitCapped(ctx context.Context, dir string, maxBytes int, args ...string) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{noGitLock, "-C", dir}, args...)...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &cappedBuffer{buf: &out, max: maxBytes + 1}
 	cmd.Stderr = &cappedBuffer{buf: &stderr, max: 8192}
@@ -842,7 +847,7 @@ func runGitCapped(ctx context.Context, dir string, maxBytes int, args ...string)
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{noGitLock, "-C", dir}, args...)...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr

@@ -215,7 +215,7 @@ func Tools() []map[string]any {
 	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
 	return []map[string]any{
 		{
-			"name": "agents_list",
+			"name": ToolList,
 			"description": "List coding agents, Workspace threads, and delegated subagents on this machine ordered by live state and recency (self, working/needs_input, unread/queued, threads you spawned, then recent idle threads). " +
 				"Returns id, agent, name, title, thread_id, parent_thread_id, is_subagent, role, dir, branch, state, reach, updated_at, spawned_by, queued, unread, plus total and omitted counts. " +
 				"Pass scope=\"all\" or query=\"...\" to search older parked threads; agent_send can message any open thread directly without listing it first.",
@@ -226,7 +226,7 @@ func Tools() []map[string]any {
 			}},
 		},
 		{
-			"name": "agent_send",
+			"name": ToolSend,
 			"description": "Message another agent/subagent on this machine, or broadcast via \"@all\" (skips other threads' private subagents) or targets[]. " +
 				"Delivers immediately when idle, queues FIFO when busy. Reply 1-to-1 to broadcasts. For handoffs >4 KB, write a file and send its path.",
 			"inputSchema": map[string]any{"type": "object", "required": []string{"text"}, "properties": map[string]any{
@@ -238,7 +238,7 @@ func Tools() []map[string]any {
 			}},
 		},
 		{
-			"name": "agent_wait",
+			"name": ToolWait,
 			"description": "Receive the next reply, peer message, subagent completion, question, or delivery update. Pass block=false for a non-blocking inbox check. " +
 				"For long delegated tasks, end your turn instead of polling: the relay wakes you automatically.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
@@ -248,7 +248,7 @@ func Tools() []map[string]any {
 			}},
 		},
 		{
-			"name": "delegate_task",
+			"name": ToolDelegate,
 			"description": "Delegate a task to an isolated Workspace subagent (default) or start a top-level sidebar thread (top_level=true). " +
 				"Subagents stay tucked under your thread, keep running if your turn is steered or interrupted, bubble approvals to your thread, and wake you once on completion by default (notify=true). " +
 				"Use effort='low' for exploration/review to save tokens. End your turn after delegating instead of polling agent_wait. Cannot exceed your access_mode.",
@@ -285,7 +285,7 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		p.Arguments = json.RawMessage("{}")
 	}
 	switch p.Name {
-	case "agents_list":
+	case ToolList:
 		var l struct {
 			Scope string `json:"scope,omitempty"`
 			Query string `json:"query,omitempty"`
@@ -307,9 +307,9 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 			path += "?" + enc
 		}
 		return s.forward(ctx, http.MethodGet, path, nil, 15*time.Second)
-	case "agent_send":
+	case ToolSend:
 		return s.forward(ctx, http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
-	case "agent_wait":
+	case ToolWait:
 		var w struct {
 			From     string `json:"from,omitempty"`
 			TimeoutS int    `json:"timeout_s,omitempty"`
@@ -330,10 +330,10 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agents_list to check peers", true)
 		}
 		return res
-	case "delegate_task":
+	case ToolDelegate:
 		return s.forward(ctx, http.MethodPost, "/relay/delegate", p.Arguments, 45*time.Second)
 	}
-	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send, agent_wait and delegate_task", p.Name), true)
+	return toolText(fmt.Sprintf("no tool %s; the tools are %s, %s, %s and %s", p.Name, ToolList, ToolSend, ToolWait, ToolDelegate), true)
 }
 
 func (s *Server) forward(parent context.Context, method, path string, body []byte, limit time.Duration) map[string]any {
@@ -380,7 +380,7 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 		fallthrough
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
 		if path == "/relay/delegate" {
-			return toolText("this machine's base predates delegate_task; it comes with the next base update", true)
+			return toolText("this machine's base predates "+ToolDelegate+"; it comes with the next base update", true)
 		}
 		return toolText("this machine's base is older than the agent relay; it comes with the next base update", true)
 	}

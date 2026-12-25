@@ -463,7 +463,12 @@ func (w *Watcher) refreshProcs() {
 	// walked whatever project.json says: a server started by hand is
 	// protected the same way.
 	servers := w.procs.herdrServers(devUID)
-	for pid := range w.procs.herdrAgentPIDs(children, servers) {
+	for pid := range w.procs.treeAgentPIDs(children, servers) {
+		agents[pid] = true
+	}
+	// The Workspace daemon and its agents. The registry below leaves them
+	// out, because Workspace reports its own threads (I-2584).
+	for pid := range w.procs.workspacePIDs(devUID, children) {
 		agents[pid] = true
 	}
 	// The agents with no terminal (DECISIONS I-1676): Claude Desktop's

@@ -62,6 +62,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config liblz4-dev uuid-dev
+          # images/guest/hot boots the image, under emulation where there is no KVM.
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ipxe-qemu seabios
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
           cd "$RUNNER_TEMP"
           curl -fsSL -o erofs-utils.tar.gz "https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-$EROFS_UTILS_VERSION.tar.gz"
           echo "$EROFS_UTILS_SHA256  erofs-utils.tar.gz" | sha256sum -c -
@@ -83,7 +86,7 @@ jobs:
             [0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9]*) ;;
             *) echo "::error::version must be YYYY.MM.DD.N, not $VERSION"; exit 1 ;;
           esac
-          images/guest/build.sh --arch "$ARCH" --version "$VERSION" --out "$RUNNER_TEMP/out"
+          images/guest/build.sh --arch "$ARCH" --version "$VERSION" --hot --out "$RUNNER_TEMP/out"
           mkdir -p "$RUNNER_TEMP/assets"
           # What SHA256SUMS lists is what is published: a file over 1900 MiB
           # as its .partN files (DECISIONS I-1504, I-1506), and manifest.json.

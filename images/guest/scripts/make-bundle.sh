@@ -68,7 +68,15 @@ done
 install -m 0755 "$init" "$root/init"
 
 : > "$root/modules"
-for m in virtio_pci virtio_blk erofs ext4 overlay; do
+# An arm64 machine's clock is a module. Without it the kernel runs on its own
+# build date until systemd loads the driver, and each log line and file from
+# that time says so (DECISIONS I-2726). amd64 has its clock built in.
+clock=""
+if [ "$(dpkg --print-architecture)" = arm64 ]; then
+  clock=rtc-pl031
+  modprobe -S "$kv" --show-depends "$clock" > /dev/null || { echo "make-bundle: this kernel has no $clock" >&2; exit 1; }
+fi
+for m in $clock virtio_pci virtio_blk erofs ext4 overlay; do
   if grep -qE "/$m\.ko" "/lib/modules/$kv/modules.builtin"; then
     echo "make-bundle: $m is built in"
     continue

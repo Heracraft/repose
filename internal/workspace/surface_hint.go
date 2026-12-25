@@ -3,6 +3,8 @@ package workspace
 import (
 	"strconv"
 	"strings"
+
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 const (
@@ -14,20 +16,34 @@ const (
 	// harnesses that lack a native system-prompt append channel. Transcript
 	// readers strip this tag so it never appears in user bubbles or titles.
 	workspaceSurfaceHintTag = "repose-workspace-context"
-
-	// workspaceSurfaceHint tells agents running inside a Repose Workspace
-	// thread what the browser/mobile Workspace UI renders. Injected strictly by
-	// repose-workspace (never in global guest AGENTS.md) so terminal/tmux
-	// sessions stay unaffected (DECISIONS I-2350).
-	workspaceSurfaceHint = "You are responding inside Repose Workspace (a browser and mobile UI), not a plain terminal.\n" +
-		"- Diagrams: Workspace renders fenced `mermaid` and `pele` blocks (flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, classDiagram, pie, xychart-beta, timeline, gantt, gitGraph, mindmap, journey) as interactive pan/zoom SVG with lightbox, both inline in chat and in `.md`/`.mmd` files. Prefer Mermaid over ASCII art for visual explanations unless the user asks for another format.\n" +
-		"- Rich Markdown & files: Workspace renders GFM tables, GitHub alerts (`[!NOTE]`..`[!CAUTION]`), `carousel` slide blocks, `<details>`, local guest images, and clickable `file:///abs/path#L10-L20` links that open in its split File Viewer (Markdown preview, CSV tables, JSON trees, SVG, and sandboxed HTML).\n" +
-		"- Subagents & delegation: Use your native subagent tool for quick same-provider subtasks. For parallel, isolated-worktree, or cross-agent (`claude`, `codex`, `agy`, `opencode`, `pi`) subagents, call `delegate_task` on `repose-agents` (tucks under this thread, survives turn steer/interrupt, bubbles approvals here, and wakes you once on completion; use `effort: \"low\"` for read/review tasks and end your turn instead of polling `agent_wait`). Avoid shelling out to `claude -p` or `codex exec` in bash when `delegate_task` fits."
 )
+
+// surfaceHint tells agents running inside a Repose Workspace thread what the
+// browser/mobile Workspace UI renders, and how to start another agent here:
+// startTool is the tool this machine has for that, "" for none. Injected
+// strictly by repose-workspace (never in global guest AGENTS.md) so terminal
+// and tmux sessions stay unaffected (DECISIONS I-2350, I-2704).
+func surfaceHint(startTool string) string {
+	hint := "You are responding inside Repose Workspace (a browser and mobile UI), not a plain terminal.\n" +
+		"- Diagrams: Workspace renders fenced `mermaid` and `pele` blocks (flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, classDiagram, pie, xychart-beta, timeline, gantt, gitGraph, mindmap, journey) as interactive pan/zoom SVG with lightbox, both inline in chat and in `.md`/`.mmd` files. Prefer Mermaid over ASCII art for visual explanations unless the user asks for another format.\n" +
+		"- Rich Markdown & files: Workspace renders GFM tables, GitHub alerts (`[!NOTE]`..`[!CAUTION]`), `carousel` slide blocks, `<details>`, local guest images, and clickable `file:///abs/path#L10-L20` links that open in its split File Viewer (Markdown preview, CSV tables, JSON trees, SVG, and sandboxed HTML).\n"
+	switch startTool {
+	case relaymcp.ToolDelegate:
+		hint += "- Subagents & delegation: Use your native subagent tool for quick same-provider subtasks. For parallel, isolated-worktree, or cross-agent (`claude`, `codex`, `agy`, `opencode`, `pi`) subagents, call `" + relaymcp.ToolDelegate + "` on `repose-agents` (tucks under this thread, survives turn steer/interrupt, bubbles approvals here, and wakes you once on completion; use `effort: \"low\"` for read/review tasks and end your turn instead of polling `" + relaymcp.ToolWait + "`). Avoid shelling out to `claude -p` or `codex exec` in bash when `" + relaymcp.ToolDelegate + "` fits."
+	case relaymcp.ToolSpawn:
+		hint += "- Subagents & delegation: Use your native subagent tool for quick same-provider subtasks. For parallel, isolated-worktree, or cross-agent (`claude`, `codex`, `agy`, `opencode`, `pi`) work, call `" + relaymcp.ToolSpawn + "` on `repose-agents` (starts a thread of its own; with `notify: true` you wake when its first turn ends, so end your turn instead of polling `" + relaymcp.ToolWait + "`). Avoid shelling out to `claude -p` or `codex exec` in bash when `" + relaymcp.ToolSpawn + "` fits."
+	}
+	return hint
+}
 
 // withWorkspaceEnv ensures child agent processes spawned by repose-workspace
 // carry REPOSE_WORKSPACE=1 in their environment.
 func withWorkspaceEnv(env []string) []string {
+	// Bash takes a command whose stdin is a socket, at shell level 1, for one
+	// that rshd or sshd started, and then reads no BASH_ENV. Claude Code runs
+	// its commands so, and a machine's current secrets come in by that file. An
+	// agent in a terminal has a shell above it; the daemon has none.
+	env = replaceOrAppendEnv(env, "SHLVL", "1")
 	return replaceOrAppendEnv(env, workspaceEnvVar, "1")
 }
 

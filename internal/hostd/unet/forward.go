@@ -80,6 +80,20 @@ func (n *Net) fromGuestTCP(r *tcp.ForwarderRequest, p *port, dst netip.AddrPort)
 		r.Complete(true)
 		return
 	}
+	if n.isDNS(dst) {
+		var wq waiter.Queue
+		ep, terr := r.CreateEndpoint(&wq)
+		r.Complete(false)
+		if terr != nil {
+			return // the guest went away during the handshake
+		}
+		gate.ConnOpened()
+		go func() {
+			defer gate.ConnClosed()
+			n.cfg.DNS.ServeStream(n.ctx, src, gonet.NewTCPConn(&wq, ep))
+		}()
+		return
+	}
 	ctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
 	defer cancel()
 	var out net.Conn
@@ -115,10 +129,22 @@ func (n *Net) fromGuestTCP(r *tcp.ForwarderRequest, p *port, dst netip.AddrPort)
 		return
 	}
 	gate.ConnOpened()
+	untrack := p.track(func() { ep.Abort(); _ = out.Close() })
 	go func() {
 		defer gate.ConnClosed()
-		splice(gonet.NewTCPConn(&wq, ep), out)
+		defer untrack()
+		splice(gonet.NewTCPConn(&wq, ep), out, ep.Abort)
 	}()
+}
+
+// isDNS reports whether dst is the gateway's own resolver port.
+func (n *Net) isDNS(dst netip.AddrPort) bool {
+	if n.cfg.DNS == nil || dst.Port() != dnsPort {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return dst.Addr() == n.cfg.Gateway
 }
 
 // fromEdgeTCP admits the gateway's SSH to a guest and nothing else, and
@@ -156,17 +182,65 @@ func (n *Net) fromEdgeTCP(r *tcp.ForwarderRequest, src netip.Addr, dst netip.Add
 		_ = out.Close() // the gateway went away during the handshake
 		return
 	}
-	go splice(gonet.NewTCPConn(&wq, ep), out)
+	untrack := p.track(func() { ep.Abort(); _ = out.Close() })
+	go func() {
+		defer untrack()
+		splice(gonet.NewTCPConn(&wq, ep), out, ep.Abort)
+	}()
+}
+
+// DialGuestSSH opens a guest's ssh port from the edge's address, as fromEdgeTCP
+// does for a person: hostd looks whether one could still come in.
+func (n *Net) DialGuestSSH(ctx context.Context, ip string) (net.Conn, error) {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return nil, err
+	}
+	p := n.portByIP(a)
+	if p == nil {
+		return nil, errors.New("no guest has this address")
+	}
+	return gonet.DialTCPWithBind(ctx, n.s,
+		tcpip.FullAddress{NIC: p.nic, Addr: tcpipAddr(n.rules.Edge)},
+		tcpip.FullAddress{NIC: p.nic, Addr: tcpipAddr(a), Port: GuestSSHPort}, ipv4.ProtocolNumber)
 }
 
 type closeWriter interface{ CloseWrite() error }
 
+// brokenRead is a read that ended in an error and not at the end of the
+// stream: the side it reads was reset or timed out.
+type brokenRead struct{ error }
+
+type readSide struct{ net.Conn }
+
+func (r readSide) Read(b []byte) (int, error) {
+	n, err := r.Conn.Read(b)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = brokenRead{err}
+	}
+	return n, err
+}
+
 // splice copies both ways, half-closing each side when the other ends.
-func splice(a, b net.Conn) {
+// A side that breaks breaks the other: a download whose server resets
+// must reach the guest as a reset, since an end of file reads as a whole
+// file (DECISIONS I-2681). resetA ends a, the netstack's own connection,
+// with a reset.
+func splice(a, b net.Conn, resetA func()) {
+	resetB := func() {
+		if l, ok := b.(interface{ SetLinger(int) error }); ok { // a socket of the host's
+			_ = l.SetLinger(0) // its close is then a reset
+		}
+		_ = b.Close() // broken already
+	}
 	var wg sync.WaitGroup
-	cp := func(dst, src net.Conn) {
+	cp := func(dst, src net.Conn, reset func()) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src) // ends at EOF or either side's error
+		_, err := io.Copy(dst, readSide{src}) // ends at EOF or either side's error
+		if br := (brokenRead{}); errors.As(err, &br) {
+			reset()
+			return
+		}
 		if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite() // the peer may be gone already
 		} else {
@@ -174,8 +248,8 @@ func splice(a, b net.Conn) {
 		}
 	}
 	wg.Add(2)
-	go cp(a, b)
-	go cp(b, a)
+	go cp(a, b, resetA)
+	go cp(b, a, resetB)
 	wg.Wait()
 	_ = a.Close() // both directions are done
 	_ = b.Close() // same
@@ -213,6 +287,15 @@ func (n *Net) handleUDP(r *udp.ForwarderRequest) {
 		return
 	}
 	in := gonet.NewUDPConn(&wq, ep)
+	if n.isDNS(dst) {
+		gate.ConnOpened()
+		go func() {
+			defer gate.ConnClosed()
+			defer n.dropUDP(k)
+			n.cfg.DNS.ServePackets(n.ctx, src.Addr(), in)
+		}()
+		return
+	}
 	out, err := n.dial(n.ctx, "udp4", net.JoinHostPort(dst.Addr().String(), strconv.Itoa(int(dst.Port()))))
 	if err != nil {
 		_ = in.Close() // nothing to relay to

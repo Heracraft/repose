@@ -143,17 +143,20 @@ var hostNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // of the fleet and a different thing entirely.
 type OwnedHost struct {
 	// Locked: a Mac logged in with its screen locked (I-1726); SetHostLocked.
-	Locked          bool   `json:"locked,omitempty"`
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	State           string `json:"state"`
-	Provider        string `json:"provider,omitempty"`
-	Arch            string `json:"arch,omitempty"`
-	MemBytes        int64  `json:"mem_bytes"`
-	VCPUs           int    `json:"vcpus"`
-	Cores           int    `json:"cores"`
-	Projects        int    `json:"projects"`
-	RunningProjects int    `json:"running_projects"`
+	Locked bool `json:"locked,omitempty"`
+	// MemoryShort: a Mac that swaps for want of memory (I-2698);
+	// SetHostMemoryShort.
+	MemoryShort     map[string]any `json:"memory_short,omitempty"`
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	State           string         `json:"state"`
+	Provider        string         `json:"provider,omitempty"`
+	Arch            string         `json:"arch,omitempty"`
+	MemBytes        int64          `json:"mem_bytes"`
+	VCPUs           int            `json:"vcpus"`
+	Cores           int            `json:"cores"`
+	Projects        int            `json:"projects"`
+	RunningProjects int            `json:"running_projects"`
 	// FreeMemBytes and RunningLimit are a sharing host's room (I-1654):
 	// what it reports free, and on a Mac the machines its cores run at
 	// once. The listing fills them in.
@@ -569,7 +572,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	name := strings.TrimSpace(body.Name)
 	if name != "" && !hostNameRe.MatchString(name) {
-		return invalid("a host name is lower-case letters, digits and dashes, at most 32 characters, like home-box").
+		return invalid("a host name is lower-case letters, digits and dashes, at most 32 characters, like home-server").
 			withDetail(map[string]any{"reason": "name"})
 	}
 	u := userFrom(r)
@@ -782,6 +785,23 @@ func (f *Fake) SetHostLocked(id string, locked bool) {
 	}
 }
 
+// SetHostMemoryShort marks an owned host a Mac that swaps for want of
+// memory, with the machine that holds the most of it (DECISIONS I-2698).
+// slug is "" when the Mac's other programs hold the most.
+func (f *Fake) SetHostMemoryShort(id, slug string, held int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	short := map[string]any{"most_held_by": slug, "most_held_bytes": held}
+	if slug == "" {
+		short = map[string]any{"other_programs_bytes": held}
+	}
+	for _, h := range f.ownedHosts {
+		if h.ID == id {
+			h.MemoryShort = short
+		}
+	}
+}
+
 func (f *Fake) AddOwnedHost(name string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -795,7 +815,7 @@ func (f *Fake) AddOwnedHost(name string) string {
 	return h.ID
 }
 
-// AddOwnedLinuxHost is AddOwnedHost for a Linux x86 box: provider
+// AddOwnedLinuxHost is AddOwnedHost for a Linux x86 machine: provider
 // metal, its disks thin volumes in one pool (DECISIONS I-1992).
 func (f *Fake) AddOwnedLinuxHost(name string) string {
 	id := f.AddOwnedHost(name)

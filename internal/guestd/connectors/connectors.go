@@ -113,6 +113,7 @@ func (e *Entry) relayed() bool {
 
 // Handler writes the set and serves 9228.
 type Handler struct {
+	handed handed
 	paths sysdep.Paths
 	run   sysdep.Runner
 	log   *slog.Logger

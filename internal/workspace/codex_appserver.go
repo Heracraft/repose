@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,7 @@ type codexRPCMessage struct {
 
 type codexTurnSink struct {
 	ctx           context.Context
+	procName      string // of the process, for the ids of its cards
 	runner        *ThreadRunner
 	machine       string
 	threadID      string
@@ -54,12 +56,15 @@ type codexTurnSink struct {
 	homeDir       string
 	access        AccessMode
 	compacting    bool // the prompt of this turn is /compact
+	over          bool // the turn has ended; kept for the subagents that go on
 
 	mu                sync.Mutex
 	turnID            string
 	stepsByID         map[string]ToolStep
 	stepTurnID        map[string]string
 	emittedDelta      map[string]bool
+	hookAllowed       map[string]bool     // commands the person allowed in the hook, by item id
+	changedFiles      map[string][]string // a patch by its item id, for the card that asks about it
 	hadBackgroundWork bool
 	contextTokens     int64
 	outputTokens      int64
@@ -151,7 +156,7 @@ func (s *codexTurnSink) finish(errMsg string, cancelled bool) {
 }
 
 type codexAppServerProcess struct {
-	cmd     *exec.Cmd
+	io      *agentIO
 	pid     int
 	stdin   io.WriteCloser
 	writeMu sync.Mutex
@@ -163,6 +168,12 @@ type codexAppServerProcess struct {
 	closed     bool
 	pending    map[string]chan codexRPCMessage
 	sinks      map[string]*codexTurnSink // key: codex threadId
+	ended      map[string]*codexTurnSink // the thread's last turn, for subagents that outlive it
+	parents    map[string]string         // a subagent's codex threadId -> the thread that started it
+	running    map[string]string         // a codex threadId -> codex's own turn that runs in it
+	hook       []any                     // our command hook, nil without a bridge socket
+	hooked     map[string]bool           // the codex threads open here, and whether each has the hook
+	hookSaid   map[string]bool           // commands decided in the hook, by item id, until they have run
 	deadCh     chan struct{}
 	closeErr   error
 	rateLimits codexRateLimits // guarded by mu
@@ -329,7 +340,7 @@ func (m *codexAppServerManager) ensureProcess(ctx context.Context, binPath strin
 	m.proc = nil
 	m.mu.Unlock()
 
-	proc, err := startCodexAppServerProcess(ctx, binPath, m.homeDir)
+	proc, err := startCodexAppServerProcess(ctx, m.runner, binPath, m.homeDir, codexHookConfig(m.hookSocket()))
 	if err != nil {
 		return nil, err
 	}
@@ -368,8 +379,34 @@ func (m *codexAppServerManager) PIDs() []int {
 	return nil
 }
 
-func startCodexAppServerProcess(ctx context.Context, binPath, homeDir string) (*codexAppServerProcess, error) {
-	cmd := exec.Command(binPath, "app-server", "--stdio")
+func newCodexProcess(io *agentIO, stderr *cliStderrBuffer, hook []any) *codexAppServerProcess {
+	p := &codexAppServerProcess{
+		io:       io,
+		pid:      io.pid,
+		stdin:    io.in,
+		stderr:   stderr,
+		pending:  make(map[string]chan codexRPCMessage),
+		sinks:    make(map[string]*codexTurnSink),
+		ended:    make(map[string]*codexTurnSink),
+		parents:  make(map[string]string),
+		hook:     hook,
+		hooked:   make(map[string]bool),
+		hookSaid: make(map[string]bool),
+		running:  make(map[string]string),
+		deadCh:   make(chan struct{}),
+	}
+	p.nextID.Store(firstRPCID(io))
+	return p
+}
+
+func startCodexAppServerProcess(ctx context.Context, r *ThreadRunner, binPath, homeDir string, hook []any) (*codexAppServerProcess, error) {
+	args := []string{"app-server", "--stdio"}
+	if len(hook) > 0 {
+		// Here only so that hooks/list can hash it: no thread runs it from
+		// here, since it is not trusted.
+		args = append(args, "-c", "hooks."+codexHookEvent+"="+tomlInline(hook))
+	}
+	cmd := exec.Command(binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	env := withWorkspaceEnv(os.Environ())
 	if homeDir != "" {
@@ -377,43 +414,14 @@ func startCodexAppServerProcess(ctx context.Context, binPath, homeDir string) (*
 	}
 	cmd.Env = env
 
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		return nil, fmt.Errorf("open codex app-server stdout: %w", err)
-	}
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		return nil, fmt.Errorf("open codex app-server stdin: %w", err)
-	}
 	stderrBuf := &cliStderrBuffer{max: 8192}
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stdinPipe.Close()
+	child, err := r.startAgentIO(AgentCodex, cmd, stderrBuf)
+	if err != nil {
 		return nil, fmt.Errorf("start codex app-server: %w", err)
 	}
-	_ = stdoutW.Close()
+	p := newCodexProcess(child, stderrBuf, hook)
 
-	pid := 0
-	if cmd.Process != nil {
-		pid = cmd.Process.Pid
-	}
-	p := &codexAppServerProcess{
-		cmd:     cmd,
-		pid:     pid,
-		stdin:   stdinPipe,
-		stderr:  stderrBuf,
-		pending: make(map[string]chan codexRPCMessage),
-		sinks:   make(map[string]*codexTurnSink),
-		deadCh:  make(chan struct{}),
-	}
-
-	go p.readLoop(stdoutR)
+	go p.readLoop(child.out)
 	go p.waitLoop()
 
 	initCtx, cancel := context.WithTimeout(ctx, codexAppServerInitTimeout)
@@ -435,6 +443,7 @@ func startCodexAppServerProcess(ctx context.Context, binPath, homeDir string) (*
 		p.shutdown()
 		return nil, fmt.Errorf("%w: %v", errCodexAppServerUnsupported, err)
 	}
+	p.keepPin()
 	return p, nil
 }
 
@@ -448,11 +457,14 @@ func (p *codexAppServerProcess) isAlive() bool {
 }
 
 func (p *codexAppServerProcess) waitLoop() {
-	err := p.cmd.Wait()
+	err := p.io.wait()
 	p.markDead(err)
 }
 
 func (p *codexAppServerProcess) markDead(err error) {
+	if err == nil || errors.Is(err, io.EOF) {
+		err = errAgentGone
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -501,7 +513,9 @@ func (p *codexAppServerProcess) shutdown() {
 	p.writeMu.Unlock()
 }
 
-func (p *codexAppServerProcess) sendJSON(v any) error {
+func (p *codexAppServerProcess) sendJSON(v any) error { return p.sendNoted(v, nil) }
+
+func (p *codexAppServerProcess) sendNoted(v any, note *heldNote) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -512,8 +526,7 @@ func (p *codexAppServerProcess) sendJSON(v any) error {
 	if !p.isAlive() {
 		return io.ErrClosedPipe
 	}
-	_, err = p.stdin.Write(b)
-	return err
+	return p.io.writeNoted(note, b)
 }
 
 func (p *codexAppServerProcess) notify(method string, params any) error {
@@ -525,7 +538,15 @@ func (p *codexAppServerProcess) notify(method string, params any) error {
 }
 
 func (p *codexAppServerProcess) call(ctx context.Context, method string, params any, out any) error {
+	return p.callNoted(ctx, method, params, out, nil, nil)
+}
+
+// callNoted makes a request that a note goes with; sent runs when it is out.
+func (p *codexAppServerProcess) callNoted(ctx context.Context, method string, params any, out any, note *heldNote, sent func()) error {
 	idNum := p.nextID.Add(1)
+	if note != nil {
+		note.RPC = idNum
+	}
 	idKey := fmt.Sprintf("%d", idNum)
 	ch := make(chan codexRPCMessage, 1)
 
@@ -543,14 +564,17 @@ func (p *codexAppServerProcess) call(ctx context.Context, method string, params 
 		p.mu.Unlock()
 	}
 
-	if err := p.sendJSON(map[string]any{
+	if err := p.sendNoted(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      idNum,
 		"method":  method,
 		"params":  params,
-	}); err != nil {
+	}, note); err != nil {
 		cleanup()
 		return err
+	}
+	if sent != nil {
+		sent()
 	}
 
 	select {
@@ -560,7 +584,7 @@ func (p *codexAppServerProcess) call(ctx context.Context, method string, params 
 			if stderrTxt != "" {
 				return fmt.Errorf("codex app-server exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
 			}
-			return io.EOF
+			return errAgentGone
 		}
 		if msg.Error != nil {
 			return msg.Error
@@ -580,7 +604,7 @@ func (p *codexAppServerProcess) call(ctx context.Context, method string, params 
 		if stderrTxt != "" {
 			return fmt.Errorf("codex app-server exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
 		}
-		return io.EOF
+		return errAgentGone
 	}
 }
 
@@ -636,6 +660,7 @@ func (p *codexAppServerProcess) dispatchMessage(msg codexRPCMessage) {
 			sinks = append(sinks, s)
 		}
 		p.mu.Unlock()
+		p.keepPin()
 		for _, s := range sinks {
 			if changed && s != nil {
 				s.runner.reportUsage(s.machine, s.threadID, AgentCodex, windows, extra)
@@ -646,6 +671,9 @@ func (p *codexAppServerProcess) dispatchMessage(msg codexRPCMessage) {
 	if msg.Method != "" && len(msg.Params) > 0 {
 		var head struct {
 			ThreadID string `json:"threadId"`
+			Turn     struct {
+				ID string `json:"id"`
+			} `json:"turn"`
 		}
 		if json.Unmarshal(msg.Params, &head) != nil || head.ThreadID == "" {
 			return
@@ -653,6 +681,12 @@ func (p *codexAppServerProcess) dispatchMessage(msg codexRPCMessage) {
 		p.mu.Lock()
 		sink := p.sinks[head.ThreadID]
 		p.mu.Unlock()
+		switch msg.Method {
+		case "item/started", "item/completed":
+			p.noteSubagentItem(head.ThreadID, sink == nil, msg.Params)
+		case "turn/started", "turn/completed":
+			p.noteTurn(head.ThreadID, msg.Method == "turn/started", msg.Params)
+		}
 		if sink != nil {
 			sink.handleNotification(msg.Method, msg.Params)
 		}
@@ -668,10 +702,7 @@ func (p *codexAppServerProcess) handleServerRequest(msg codexRPCMessage) {
 	}
 	_ = json.Unmarshal(msg.Params, &head)
 
-	p.mu.Lock()
-	sink := p.sinks[head.ThreadID]
-	p.mu.Unlock()
-
+	sink := p.sinkFor(head.ThreadID)
 	if sink == nil {
 		_ = p.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
@@ -681,6 +712,13 @@ func (p *codexAppServerProcess) handleServerRequest(msg codexRPCMessage) {
 		return
 	}
 
+	p.mu.Lock()
+	said := p.hookSaid[head.ItemID]
+	delete(p.hookSaid, head.ItemID)
+	p.mu.Unlock()
+	if said { // allowed in the hook, in the daemon before this one
+		sink.hookReply(head.ItemID, true)
+	}
 	result := sink.handleApprovalRequest(normalizeRPCIDKey(msg.ID), msg.Method, msg.Params)
 	_ = p.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
@@ -695,6 +733,17 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 	liveAccess := s.access
 	if s.runner != nil {
 		liveAccess = s.runner.currentAccessMode(s.machine, s.threadID, s.access)
+	}
+	if s.over && liveAccess != AccessFull {
+		liveAccess = AccessPlan // a subagent asks after its turn: no card can reach the person
+	}
+
+	var item struct {
+		ID string `json:"itemId"`
+	}
+	_ = json.Unmarshal(params, &item)
+	if s.takeHookAllowed(item.ID) && liveAccess != AccessPlan {
+		return map[string]any{"decision": "accept"} // the same call, asked about in the hook
 	}
 
 	switch method {
@@ -720,7 +769,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 		}
 		dec, cancelled := s.runner.requestToolExecApproval(
 			s.ctx, s.machine, s.threadID, s.currentTurnID(),
-			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
+			fmt.Sprintf("codex-%s-%s", s.procName, reqID),
 			"bash", rawIn, desc,
 		)
 		if cancelled {
@@ -742,18 +791,22 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			return map[string]any{"decision": "decline"}
 		}
 		var req struct {
+			ItemID    string `json:"itemId"`
 			GrantRoot string `json:"grantRoot"`
 			Reason    string `json:"reason"`
 		}
 		_ = json.Unmarshal(params, &req)
-		rawIn, _ := json.Marshal(map[string]any{"path": req.GrantRoot})
+		s.mu.Lock()
+		files := s.changedFiles[req.ItemID] // the request itself names no file
+		s.mu.Unlock()
+		rawIn, _ := json.Marshal(map[string]any{"path": firstNonEmpty(strings.Join(files, ", "), req.GrantRoot)})
 		desc := strings.TrimSpace(req.Reason)
 		if desc == "" {
 			desc = "Modify workspace files"
 		}
 		dec, cancelled := s.runner.requestToolExecApproval(
 			s.ctx, s.machine, s.threadID, s.currentTurnID(),
-			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
+			fmt.Sprintf("codex-%s-%s", s.procName, reqID),
 			"edit", rawIn, desc,
 		)
 		if cancelled {
@@ -783,7 +836,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 		desc := fallbackStr(strings.TrimSpace(req.Reason), "Grant additional tool permissions")
 		dec, cancelled := s.runner.requestToolExecApproval(
 			s.ctx, s.machine, s.threadID, s.currentTurnID(),
-			fmt.Sprintf("codex-perm-%s-%s", shortRandHex(3), reqID),
+			fmt.Sprintf("codex-perm-%s-%s", s.procName, reqID),
 			"permissions", rawIn, desc,
 		)
 		if cancelled || !dec.Allow {
@@ -794,6 +847,9 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			scope = "session"
 		}
 		return map[string]any{"permissions": req.Permissions, "scope": scope}
+
+	case "mcpServer/elicitation/request":
+		return s.handleElicitation(reqID, params, liveAccess)
 
 	case "item/tool/requestUserInput":
 		parsed, err := parseCodexUserInputRequest(params)
@@ -809,7 +865,7 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			s.machine,
 			s.threadID,
 			s.currentTurnID(),
-			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
+			fmt.Sprintf("codex-%s-%s", s.procName, reqID),
 			AgentCodex,
 			reason,
 			parsed.Questions,
@@ -819,6 +875,58 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 	default:
 		return map[string]any{"decision": "decline"}
 	}
+}
+
+// handleElicitation answers what Codex asks for an MCP server: whether a tool
+// may run, which it marks in _meta, or a form of the server's own.
+func (s *codexTurnSink) handleElicitation(reqID string, params json.RawMessage, access AccessMode) map[string]any {
+	reply := func(action string) map[string]any {
+		return map[string]any{"action": action, "content": nil, "_meta": nil}
+	}
+	var req struct {
+		Server  string `json:"serverName"`
+		Message string `json:"message"`
+		Meta    struct {
+			Kind  string          `json:"codex_approval_kind"`
+			Tool  string          `json:"tool_name"`
+			Input json.RawMessage `json:"tool_params"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(params, &req) != nil || s.runner == nil {
+		return reply("cancel")
+	}
+	if req.Meta.Kind != "mcp_tool_call" {
+		parsed, err := parseACPElicitationRequest(params)
+		if err != nil || len(parsed.Questions) == 0 {
+			return reply("decline")
+		}
+		dec, cancelled := s.runner.requestQuestionnaire(
+			s.ctx, s.machine, s.threadID, s.currentTurnID(),
+			fmt.Sprintf("codex-%s-%s", s.procName, reqID),
+			AgentCodex, parsed.Message, parsed.Questions,
+		)
+		return buildACPElicitationResult(parsed, dec.Answers, cancelled || !dec.Allow)
+	}
+	if access == AccessFull {
+		return reply("accept")
+	}
+	if access == AccessPlan {
+		return reply("decline")
+	}
+	dec, cancelled := s.runner.requestToolExecApproval(
+		s.ctx, s.machine, s.threadID, s.currentTurnID(),
+		fmt.Sprintf("codex-mcp-%s-%s", s.procName, reqID),
+		"mcp__"+req.Server+"__"+req.Meta.Tool, req.Meta.Input, strings.TrimSpace(req.Message),
+	)
+	if cancelled {
+		return reply("cancel")
+	}
+	if !dec.Allow {
+		return reply("decline")
+	}
+	// Accepted for this call alone. The runner remembers "for this session", so
+	// a switch out of YOLO asks again.
+	return reply("accept")
 }
 
 func (s *codexTurnSink) handleNotification(method string, params json.RawMessage) {
@@ -904,7 +1012,6 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 				Server           string `json:"server"`
 				Changes          []struct {
 					Path string `json:"path"`
-					Kind string `json:"kind"`
 				} `json:"changes"`
 			} `json:"item"`
 		}
@@ -974,9 +1081,12 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 					status = "error"
 				}
 			}
-			fp := ""
-			if len(it.Changes) > 0 {
-				fp = relativizeToolPath(it.Changes[0].Path, s.workDir, s.homeDir)
+			fp, files := "", make([]string, 0, len(it.Changes))
+			for _, c := range it.Changes {
+				files = append(files, relativizeToolPath(c.Path, s.workDir, s.homeDir))
+			}
+			if len(files) > 0 {
+				fp = files[0]
 			}
 			st := ToolStep{
 				ID:       it.ID,
@@ -988,6 +1098,14 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 			s.mu.Lock()
 			if prev, ok := s.stepsByID[it.ID]; ok && st.Output == "" {
 				st.Output = prev.Output
+			}
+			if completed {
+				delete(s.changedFiles, it.ID)
+			} else if len(files) > 0 {
+				if s.changedFiles == nil {
+					s.changedFiles = make(map[string][]string)
+				}
+				s.changedFiles[it.ID] = files
 			}
 			s.recordStepTurnLocked(it.ID)
 			ownerTID := s.stepOwnerTurnLocked(it.ID)
@@ -1250,6 +1368,74 @@ func codexAppServerPolicies(access AccessMode) (sandboxMode string, sandboxPolic
 	return "danger-full-access", map[string]any{"type": "dangerFullAccess"}, "untrusted"
 }
 
+// askConfig reads Codex's settings for a folder and returns the overrides that
+// make it ask for every MCP call and run our command hook. By itself it asks for none that a server
+// calls read-only, nor for one that the person allowed for their terminal.
+// The mode of the thread wins, and the daemon answers in YOLO.
+func (p *codexAppServerProcess) askConfig(ctx context.Context, workDir string, withHook bool) (map[string]any, error) {
+	callCtx, cancel := context.WithTimeout(ctx, codexAppServerRPCTimeout)
+	defer cancel()
+	var read struct {
+		Config map[string]any `json:"config"`
+	}
+	if err := p.call(callCtx, "config/read", map[string]any{"cwd": workDir}, &read); err != nil {
+		return nil, err
+	}
+	out := codexAskOverrides(read.Config)
+	if withHook {
+		hook, err := p.hookOverrides(ctx, workDir)
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range hook {
+			out[key] = value
+		}
+	}
+	return out, nil
+}
+
+func codexAskOverrides(config map[string]any) map[string]any {
+	const ask = "prompt"
+	// Every approval the person set, wherever it stands, and nothing else.
+	var turn func(any) any
+	turn = func(v any) any {
+		from, _ := v.(map[string]any)
+		out := map[string]any{}
+		for key, value := range from {
+			if (key == "approval_mode" || key == "default_tools_approval_mode") && value != nil {
+				out[key] = ask
+			} else if inner := turn(value); inner != nil {
+				out[key] = inner
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	child := func(of map[string]any, key string) map[string]any {
+		c, _ := of[key].(map[string]any)
+		if c == nil {
+			c = map[string]any{}
+			of[key] = c
+		}
+		return c
+	}
+	out := map[string]any{}
+	for _, key := range []string{"mcp_servers", "apps", "plugins"} {
+		if section, ok := turn(config[key]).(map[string]any); ok {
+			out[key] = section
+		}
+	}
+	servers, _ := config["mcp_servers"].(map[string]any)
+	for name := range servers {
+		child(child(out, "mcp_servers"), name)["default_tools_approval_mode"] = ask
+	}
+	child(child(out, "apps"), "_default")["default_tools_approval_mode"] = ask
+	out["approvals_reviewer"] = "user" // for the subagents too
+	return out
+}
+
 // RunTurn executes a single Codex turn over the shared `codex app-server --stdio`
 // server. Returns (result, errCodexAppServerUnsupported) if the installed codex
 // binary does not support app-server so the caller falls back to `codex exec`.
@@ -1267,7 +1453,13 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	sessMu.Lock()
 	defer sessMu.Unlock()
 
-	proc, err := m.ensureProcess(ctx, binPath)
+	resume := spec.run.resumed()
+	var proc *codexAppServerProcess
+	if resume != nil {
+		proc = resume.host.(*codexAppServerProcess)
+	} else {
+		proc, err = m.ensureProcess(ctx, binPath)
+	}
 	if err != nil {
 		if errors.Is(err, errCodexAppServerUnsupported) {
 			return res, errCodexAppServerUnsupported
@@ -1289,6 +1481,21 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	}
 
 	sandboxMode, sandboxPolicy, approvalPolicy := codexAppServerPolicies(spec.AccessMode)
+	// Codex starts a hook in a login shell, 30 ms for each command. Only a
+	// thread that must ask, beside rules that would let it not ask, pays that.
+	wantHook := len(proc.hook) > 0 && spec.AccessMode != AccessFull && codexRulesExist(m.homeDir, workDir)
+	var askConfig map[string]any
+	if resume == nil {
+		askConfig, err = proc.askConfig(ctx, workDir, wantHook)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			res.Cancelled = true
+			return res, nil
+		}
+		res.ErrMsg = conciseCLIError(proc.stderr.String(), "", err)
+		return res, nil
+	}
 	promptText := spec.Prompt
 	codexThreadID := ""
 	_, compacting := compactCommand(spec.Prompt)
@@ -1305,16 +1512,29 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 
 	// 1. Resume/fork existing Codex thread or start a fresh one.
 	sessionInvalidFallback := false
-	if isSafeSessionID(spec.SessionID) {
+	if resume != nil {
+		codexThreadID = resume.note.Session
+	} else if isSafeSessionID(spec.SessionID) {
 		method := "thread/resume"
 		if spec.ForkSession {
 			method = "thread/fork"
+		}
+		proc.mu.Lock()
+		if hooked, loaded := proc.hooked[spec.SessionID]; loaded && hooked != wantHook && !compacting {
+			// Codex takes no new config for a thread it has open. A copy of the
+			// thread gets it.
+			method = "thread/fork"
+		}
+		proc.mu.Unlock()
+		if wantHook {
+			m.stopUnheldSubagents(machine, threadID)
 		}
 		params := map[string]any{
 			"threadId":       spec.SessionID,
 			"cwd":            workDir,
 			"sandbox":        sandboxMode,
 			"approvalPolicy": approvalPolicy,
+			"config":         askConfig,
 		}
 		if isSafeModelArg(spec.Model) {
 			params["model"] = strings.TrimSpace(spec.Model)
@@ -1377,6 +1597,7 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			"cwd":            workDir,
 			"sandbox":        sandboxMode,
 			"approvalPolicy": approvalPolicy,
+			"config":         askConfig,
 		}
 		if isSafeModelArg(spec.Model) {
 			params["model"] = strings.TrimSpace(spec.Model)
@@ -1404,10 +1625,20 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	}
 	res.SessionID = codexThreadID
 	spec.notifySessionID(codexThreadID)
+	proc.mu.Lock()
+	hooked, loaded := proc.hooked[codexThreadID]
+	if !loaded {
+		hooked = wantHook
+		proc.hooked[codexThreadID] = hooked
+	}
+	proc.mu.Unlock()
+	proc.keepPin()
+	spec.run.uses(proc.io)
 
 	// 2. Attach turn sink before calling turn/start so no early notifications drop.
 	sink := &codexTurnSink{
 		ctx:           ctx,
+		procName:      proc.io.name(),
 		runner:        m.runner,
 		machine:       machine,
 		threadID:      threadID,
@@ -1423,8 +1654,22 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		doneCh:        make(chan struct{}),
 	}
 
+	unheld := make(chan struct{})
+	if len(proc.hook) > 0 && !hooked {
+		var once sync.Once
+		stop := func(next AccessMode) {
+			if next != AccessFull && codexRulesExist(m.homeDir, workDir) {
+				once.Do(func() { close(unheld) })
+			}
+		}
+		m.runner.setActiveModeHook(machine, threadID, turnID, stop)
+		defer func() { m.runner.setActiveModeHook(machine, threadID, sink.currentTurnID(), nil) }()
+		stop(m.runner.currentAccessMode(machine, threadID, spec.AccessMode))
+	}
 	proc.mu.Lock()
-	proc.sinks[codexThreadID] = sink
+	if resume == nil { // else it is attached where the turn begins in the journal
+		proc.sinks[codexThreadID] = sink
+	}
 	usage, extra := proc.rateLimits.windows(), proc.rateLimits.credits()
 	proc.mu.Unlock()
 	m.runner.reportUsage(machine, threadID, AgentCodex, usage, extra)
@@ -1435,8 +1680,15 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		proc.mu.Lock()
 		if proc.sinks[codexThreadID] == sink {
 			delete(proc.sinks, codexThreadID)
+			over, end := context.WithCancel(context.Background())
+			end()
+			proc.ended[codexThreadID] = &codexTurnSink{
+				ctx: over, over: true, runner: m.runner, machine: machine, threadID: threadID, turnID: turnID, procName: sink.procName,
+				codexThreadID: codexThreadID, workDir: workDir, homeDir: spec.HomeDir, access: spec.AccessMode,
+			}
 		}
 		proc.mu.Unlock()
+		proc.keepPin()
 	}()
 
 	// 3. Start the turn.
@@ -1446,6 +1698,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		"cwd":            workDir,
 		"approvalPolicy": approvalPolicy,
 		"sandboxPolicy":  sandboxPolicy,
+		// Not a model of Codex's own, which the person may have set to answer
+		// for them in a terminal (approvals_reviewer).
+		"approvalsReviewer": "user",
 	}
 	if isSafeModelArg(spec.Model) {
 		turnParams["model"] = strings.TrimSpace(spec.Model)
@@ -1480,7 +1735,31 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		}
 	}
 	startCtx, cancelStart := context.WithTimeout(ctx, codexAppServerRPCTimeout)
-	startErr := proc.call(startCtx, startMethod, turnParams, &startRes)
+	var startErr error
+	if resume != nil {
+		resume.await(heldHooks{
+			start: func() {
+				answer := make(chan codexRPCMessage, 1)
+				proc.mu.Lock()
+				proc.sinks[codexThreadID] = sink
+				proc.pending[strconv.FormatInt(resume.note.RPC, 10)] = answer
+				proc.mu.Unlock()
+				go func() { // codex can have refused the turn meanwhile
+					select {
+					case msg := <-answer:
+						if msg.Error != nil {
+							sink.finish(msg.Error.Error(), false)
+						}
+					case <-sink.doneCh:
+					}
+				}()
+			},
+			steer: func(n *heldNote) { sink.switchTurn(n.Turn) },
+		})
+		startRes.Turn.ID = sink.awaitCodexTurnID("", 5*time.Second)
+	} else {
+		startErr = proc.callNoted(startCtx, startMethod, turnParams, &startRes, spec.run.note(codexThreadID, 0), spec.run.sent)
+	}
 	cancelStart()
 	if startErr != nil {
 		if !proc.isAlive() {
@@ -1520,11 +1799,11 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			sink.switchTurn(in.TurnID)
 			steerCtx, cancelSteer := context.WithTimeout(ctx, codexAppServerRPCTimeout)
 			defer cancelSteer()
-			if err := proc.call(steerCtx, "turn/steer", map[string]any{
+			if err := proc.callNoted(steerCtx, "turn/steer", map[string]any{
 				"threadId":       codexThreadID,
 				"expectedTurnId": activeCodexTurnID,
 				"input":          buildCodexTurnInput(in.Text, in.Mentions, in.Attachments),
-			}, nil); err != nil {
+			}, nil, spec.run.steerNote(in.TurnID, codexThreadID, 0), nil); err != nil {
 				sink.switchTurn(prevTID)
 				return err
 			}
@@ -1535,6 +1814,10 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	// 4. Wait for turn/completed or cancellation.
 	select {
 	case <-sink.doneCh:
+	case <-unheld:
+		interrupt(startRes.Turn.ID)
+		proc.stopSubagents(codexThreadID)
+		res.ErrMsg = "Your own Codex rules allow some commands without a question, so the turn stopped at the switch. Send a message to go on."
 	case <-ctx.Done():
 		interrupt(startRes.Turn.ID)
 		res.Cancelled = true
@@ -1544,8 +1827,10 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	sink.mu.Lock()
 	res.ContextTokens = sink.contextTokens
 	res.OutputTokens = sink.outputTokens
-	res.ErrMsg = sink.errMsg
-	res.Cancelled = sink.cancelled
+	if res.ErrMsg == "" {
+		res.ErrMsg = sink.errMsg
+		res.Cancelled = sink.cancelled
+	}
 	stepsSnapshot := sink.stepsByID
 	stepTurnSnapshot := make(map[string]string, len(sink.stepTurnID))
 	for k, v := range sink.stepTurnID {

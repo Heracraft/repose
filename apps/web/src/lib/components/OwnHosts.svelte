@@ -3,12 +3,13 @@
   your projects. Add, list, remove, which is the whole of it and the same
   three `repose host` has (the dashboard parity rule).
 
-  Add mints a single-use join token and shows the step that uses it once,
-  as the API tokens tab shows a token once: the deployment's own installer
-  line when it has recorded one, and `repose host add --join <bundle>`
-  otherwise, which is every deployment today. Remove is the two-step the
-  other tabs use, and a host still holding machines is refused by the api
-  with their names.
+  Add asks which machine it is (I-2659). A Linux machine gets a single-use
+  join token and the installer line that carries it, shown once, as the
+  API tokens tab shows a token once. A Mac gets one line that installs the
+  CLI and runs `repose host add` there: you log in on the Mac, so the line
+  holds no key, and the CLI makes the host, so this dialog makes none.
+  Remove is the two-step the other tabs use, and a host still holding
+  machines is refused by the api with their names.
 
   Restart (I-1690) is `repose host restart` for a Mac that parks its
   machines (`can_restart`): every machine is saved with its memory, the
@@ -35,6 +36,7 @@
 	import ActionMenu from '$lib/components/ActionMenu.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
+	import Segmented from '$lib/hk/Segmented.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { focusAfterRender } from '$lib/focus';
 	import { tabStopWhenScrolls } from '$lib/scroller';
@@ -45,14 +47,18 @@
 	import { pollUntilDone } from '$lib/poll';
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-	/** What a Mac downloads and the free disk `repose host add` asks for
-	 * (I-1684): repose installed (49 MB unpacked, review-mac), the
-	 * erofs base the first machine fetches, and the 10 GB refusal. The
-	 * api's install answer carries none of them, so they are
-	 * own-hardware.md's figures. */
-	const MAC_DOWNLOAD = 'about 50 MB';
-	const MAC_BASE = 'about 3 GB';
-	const MAC_FREE_DISK = '10 GB';
+	/** A Mac that swaps for want of memory, and the machine to stop (I-2698). */
+	function memoryShortText(h: OwnedHost): string {
+		const {
+			most_held_by: slug,
+			most_held_bytes: held,
+			other_programs_bytes: others
+		} = h.memory_short ?? {};
+		const line = `${h.name} is short of memory, so your machines there run slowly.`;
+		if (others)
+			return `${line} Its other programs hold the most, ${gb(others)}. Activity Monitor on the Mac shows which.`;
+		return slug ? `${line} ${slug} holds the most, ${gb(held ?? 0)}. Stop it to free that.` : line;
+	}
 	/** What takes repose off an x86 box again (I-1590); `repose host rm` prints it too. */
 	const X86_UNINSTALL =
 		'curl -fsSL https://repose.run/install-host.sh | sudo bash -s -- --uninstall';
@@ -88,6 +94,12 @@
 	// The sheet: the name, then the one view of the join token.
 	/** The Add a host sheet is open; the page's title row opens it. */
 	let { open = $bindable(false) }: { open?: boolean } = $props();
+	/** The machine being added; a Mac's host is made by the CLI on it. */
+	let kind = $state<'linux' | 'mac'>('linux');
+	const KINDS = [
+		{ value: 'linux' as const, label: 'Linux machine' },
+		{ value: 'mac' as const, label: 'Mac mini' }
+	];
 	let name = $state('');
 	let saving = $state(false);
 	let nameError = $state<string | undefined>(undefined);
@@ -114,9 +126,18 @@
 	// Read and written only by load(), never by the markup, so a plain record.
 	const seenInstalling: Record<string, true> = {};
 	let cameOnline = $state<Record<string, boolean>>({});
+	/** The hosts there were when the Mac's line was put on screen; one that
+	 * is ready and not among them is the Mac that just joined. */
+	let before = $state<string[]>([]);
+	let macShown = $derived(open && !made && kind === 'mac');
+	let macJoined = $derived(
+		macShown ? live.find((h) => h.state === 'ready' && !before.includes(h.id)) : undefined
+	);
 	/** A host here can still join: the page reads the list again until it
 	 * has, so the line comes when it does. */
-	let installing = $derived(live.some((h) => h.state === 'registering' && !expired(h)));
+	let installing = $derived(
+		(macShown && !macJoined) || live.some((h) => h.state === 'registering' && !expired(h))
+	);
 
 	$effect(() => {
 		if (!installing) return;
@@ -138,8 +159,8 @@
 	 * (I-1584), so the line says that instead (I-1742). */
 	function newProjectsLine(name: string): string {
 		return live.length > 1
-			? 'New projects run on whichever of your hosts has the most room.'
-			: `New projects run on ${name}.`;
+			? 'Your new projects run on whichever of your hosts has the most room.'
+			: `Your new projects run on ${name}.`;
 	}
 
 	async function load() {
@@ -174,6 +195,7 @@
 	}
 
 	function reset() {
+		kind = 'linux';
 		name = '';
 		saving = false;
 		nameError = undefined;
@@ -186,11 +208,17 @@
 		void focusAfterRender('host-add-open');
 	}
 
+	function pickKind(k: 'linux' | 'mac') {
+		if (k === 'mac') before = live.filter((h) => h.state === 'ready').map((h) => h.id);
+		nameError = undefined;
+		addError = undefined;
+	}
+
 	async function add() {
 		if (saving) return;
 		const n = name.trim();
 		if (n && !NAME_RE.test(n)) {
-			nameError = '1 to 32 of a-z, 0-9 and -, starting with a letter or digit.';
+			nameError = NAME_RULE;
 			return;
 		}
 		nameError = undefined;
@@ -412,6 +440,15 @@
 		reissuing = h.id;
 		try {
 			await deleteHost(h.id);
+			if (h.provider === 'mac') {
+				// The Mac makes its own host again, under the same name.
+				await load();
+				open = true;
+				name = h.name;
+				kind = 'mac';
+				pickKind('mac');
+				return;
+			}
 			const next = await createHost({ name: h.name });
 			made = next;
 			open = true;
@@ -592,45 +629,32 @@
 	}
 
 	/**
-	 * The one step a user runs on the machine they are adding, from the
-	 * answer to the mint (DECISIONS I-1366, I-1380). The same ladder
-	 * `repose host add` prints, in the same order, because one answer
-	 * read two ways is how the dialog came to show a value nobody could
-	 * use:
+	 * The one step a user runs on the Linux machine they are adding, from the
+	 * answer to the mint: the host installer's line with the join bundle
+	 * (I-1490). The argument goes through a file so sudo's log keeps no
+	 * copy (ENG-206, I-1592); the same line `repose host add` prints.
 	 *
-	 * 1. `install.command`, the deployment's own installer line, run as
-	 *    it is. Empty until an operator records one with `repose-admin
-	 *    hosts install-command`, which no deployment has, so 2 is the
-	 *    normal case rather than the edge case.
-	 * 2. `install.argument`, the join bundle, in the command that takes
-	 *    it. The CLI prints the argument bare because it pipes; nobody
-	 *    pipes a dialog, so this shows the line to paste.
-	 * 3. Nothing, for an api that sent neither.
-	 *
-	 * Never the bare `join_token`: it is an input to the api, not
-	 * something a user runs, and a 43-character value that looks
-	 * runnable is worse than no value, because the dialog is one-shot
-	 * and remove-and-add hands out the same wrong thing again.
+	 * `install.command`, a line the operator recorded, comes second: the
+	 * one the runbook records is the Mac's (`repose host add --join`),
+	 * which a Linux machine cannot run (I-2659).
 	 */
 	let step = $derived(
-		made?.install?.command
-			? made.install.command
-			: made?.install?.argument
-				? `repose host add --join ${made.install.argument}`
-				: ''
-	);
-
-	/**
-	 * The same argument for an x86 box, which runs the host installer
-	 * instead of the CLI (I-1490; own-hardware.md "Adding it"). Shown only
-	 * when the api sent the argument, since the line is nothing without it.
-	 * The argument goes through a file so sudo's log keeps no copy
-	 * (ENG-206, I-1592); the same line `repose host add` prints.
-	 */
-	let x86Step = $derived(
 		made?.install?.argument
 			? `printf '%s\\n' ${made.install.argument} > repose-join && curl -fsSL https://repose.run/install-host.sh | sudo bash -s -- --join-file repose-join`
-			: ''
+			: (made?.install?.command ?? '')
+	);
+
+	/** The Mac's one line (I-2659). The CLI runs by its path, because the
+	 * terminal it was just installed from does not have it on PATH yet. */
+	const NAME_RULE = '1 to 32 of a-z, 0-9 and -, starting with a letter or digit.';
+	/** A Mac's name is never sent from here, so it is checked as you type. */
+	let nameProblem = $derived(
+		nameError ??
+			(kind === 'mac' && name.trim() && !NAME_RE.test(name.trim()) ? NAME_RULE : undefined)
+	);
+	let macStep = $derived(
+		'curl -fsSL https://repose.run/install.sh | sh && ~/.local/bin/repose host add' +
+			(NAME_RE.test(name.trim()) ? ` ${name.trim()}` : '')
 	);
 </script>
 
@@ -651,7 +675,7 @@
 					>
 				</div>
 				<p class="empty-copy">
-					Run projects on a Linux x86 box or Mac mini you own.
+					Run projects on a Linux x86 machine or Mac mini you own.
 				</p>
 				<CodeCopy command="repose host add" what="the add host command" prompt />
 			</div>
@@ -802,6 +826,16 @@
 									</td>
 								</tr>
 							{/if}
+							{#if h.memory_short}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted disk-risk" data-testid="host-memory-short">
+											<span class="hk-dot hk-dot--warn disk-dot" aria-hidden="true"
+											></span>{memoryShortText(h)}
+										</p>
+									</td>
+								</tr>
+							{/if}
 							{#if expired(h)}
 								<tr class="note-row">
 									<td colspan={colCount}>
@@ -872,40 +906,58 @@
 	bind:open
 	title={made ? made.name : 'Add a host'}
 	size="md"
-	onsubmit={made ? undefined : add}
-	submitLabel={made ? undefined : 'Add'}
+	onsubmit={made || kind === 'mac' ? undefined : add}
+	submitLabel={made || kind === 'mac' ? undefined : 'Add'}
 	busy={saving}
 	busyLabel="Adding…"
-	footer={made ? doneFooter : undefined}
+	footer={made || kind === 'mac' ? doneFooter : undefined}
 	testid="host-dialog"
 	onclose={close}
 >
 	{#if !made}
+		<div class="hdlg-kind">
+			<Segmented
+				options={KINDS}
+				bind:value={kind}
+				name="host-kind"
+				label="The machine you are adding"
+				onchange={pickKind}
+			/>
+		</div>
 		<div class="h-field">
-			<label for="hdlg-name" class="hk-field-label">Name</label>
+			<label for="hdlg-name" class="hk-field-label">Name (optional)</label>
 			<input
 				id="hdlg-name"
 				class="hk-input"
 				bind:value={name}
 				autocomplete="off"
 				spellcheck="false"
-				placeholder="home-box"
+				placeholder="home-server"
 				data-autofocus
-				aria-invalid={nameError ? 'true' : undefined}
-				aria-describedby={nameError ? 'hdlg-name-error' : 'hdlg-name-note'}
+				aria-invalid={nameProblem ? 'true' : undefined}
+				aria-describedby={nameProblem ? 'hdlg-name-error' : undefined}
 			/>
-			{#if nameError}
-				<p id="hdlg-name-error" class="hk-field-error">{nameError}</p>
-			{:else}
-				<p id="hdlg-name-note" class="hk-field-note">
-					Leave this blank and you get a generated name.
-				</p>
+			{#if nameProblem}
+				<p id="hdlg-name-error" class="hk-field-error">{nameProblem}</p>
 			{/if}
 		</div>
 		{#if addError}
 			<p class="hdlg-refusal hk-field-error" role="alert" data-testid="host-add-error">
 				{addError}
 			</p>
+		{/if}
+		{#if kind === 'mac'}
+			<p class="hdlg-once hdlg-mac">
+				Run this on the Mac, then log in.
+			</p>
+			<div data-testid="host-install-mac">
+				<CodeCopy command={macStep} what="the Mac install step" oneLine />
+			</div>
+			{#if macJoined}
+				<p class="hdlg-online hdlg-mac" role="status" data-testid="host-dialog-online">
+					Connected. {newProjectsLine(macJoined.name)}
+				</p>
+			{/if}
 		{/if}
 	{:else}
 		{#if cameOnline[made.id]}
@@ -914,35 +966,10 @@
 			</p>
 		{/if}
 		{#if step}
-			<p class="hdlg-once">
-				Run this on the machine you are adding. You see it once, and it works once.
-			</p>
-			{#if x86Step}
-				<h3 class="hdlg-where">On a Linux x86 box</h3>
-				<div data-testid="host-install-x86">
-					<CodeCopy command={x86Step} what="the x86 install step" />
-				</div>
-				<p class="hdlg-facts" data-testid="host-x86-disk">
-					You keep your machines' disks in /var/lib/repose/guests.img, or pass --device to use a
-					whole empty disk.
-				</p>
-				<h3 class="hdlg-where">On a Mac mini</h3>
-			{/if}
-			{#if step.startsWith('repose ')}
-				<p class="hdlg-facts hdlg-first" data-testid="host-mac-cli">
-					Install the repose CLI on the Mac first:
-					<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'cli' })}>Install</a>.
-				</p>
-			{/if}
+			<p class="hdlg-once">Run this on the Linux machine. You see it once, and it works once.</p>
 			<div data-testid="host-install">
-				<CodeCopy command={step} what="the install step" />
+				<CodeCopy command={step} what="the install step" oneLine />
 			</div>
-			{#if x86Step}
-				<p class="hdlg-facts" data-testid="host-mac-size">
-					Repose takes {MAC_DOWNLOAD} on the Mac, and the first machine downloads {MAC_BASE} more; you
-					need {MAC_FREE_DISK} of free disk.
-				</p>
-			{/if}
 			<p class="hdlg-facts">
 				<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'own-hardware' })}
 					>What this does</a
@@ -1064,14 +1091,14 @@
 	>
 		{#if confirmingHost.arch === 'x86_64'}
 			<p class="cdlg-note" data-testid="host-uninstall-x86">
-				Repose keeps running on the box until you run this there as root:
+				Repose keeps running on it until you run this there as root:
 			</p>
-			<CodeCopy command={X86_UNINSTALL} what="the uninstall step" wrap />
+			<CodeCopy command={X86_UNINSTALL} what="the uninstall step" oneLine />
 		{:else if confirmingHost.arch === 'aarch64'}
 			<p class="cdlg-note" data-testid="host-uninstall-mac">
 				Repose keeps running on the Mac, with its disks, until you run this there:
 			</p>
-			<CodeCopy command="repose host rm --local" what="the Mac's uninstall step" wrap />
+			<CodeCopy command="repose host rm --local" what="the Mac's uninstall step" oneLine />
 		{/if}
 	</ConfirmDialog>
 {/if}
@@ -1217,27 +1244,21 @@
 		font-size: 0.875rem;
 		color: var(--hk-text);
 	}
+	.hdlg-kind {
+		margin-bottom: 1rem;
+	}
+	.hdlg-mac {
+		margin-top: 1rem;
+	}
 	.hdlg-refusal {
 		margin: 0.75rem 0 0;
 		line-height: 1.25rem;
 		text-wrap: pretty;
 	}
-	.hdlg-where {
-		margin: 1rem 0 0.375rem;
-		font-size: 0.8125rem;
-		font-weight: 500;
-		color: var(--hk-text-2);
-	}
-	.hdlg-where:first-of-type {
-		margin-top: 0;
-	}
 	.hdlg-facts {
 		margin: 0.75rem 0 0;
 		font-size: 0.8125rem;
 		color: var(--hk-text-3);
-	}
-	.hdlg-first {
-		margin: 0 0 0.5rem;
 	}
 	.low-mem {
 		color: var(--hk-warn);

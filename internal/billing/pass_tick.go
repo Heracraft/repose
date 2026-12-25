@@ -167,7 +167,7 @@ func (d *Dunning) endPass(ctx context.Context, passID, userID uuid.UUID, handle,
 		}
 		st = &Stopped{UserID: userID, Handle: handle, Projects: stopped}
 		var left int
-		leftSQL := `select count(*) from projects p where p.user_id = $1 and p.destroyed_at is null and p.state in ('running', 'starting')
+		leftSQL := `select count(*) from projects p where p.user_id = $1 and p.destroyed_at is null and (p.state in ('running', 'starting') or `+ComesBackSQL+`)
 			and not exists (select 1 from ops o where o.project_id = p.id and o.kind = 'stop' and o.state in ('pending', 'running'))`
 		if fleetOnly {
 			leftSQL += ` and (p.host_id is null or not exists (select 1 from hosts h where h.id = p.host_id and h.owner_account_id = $1))`

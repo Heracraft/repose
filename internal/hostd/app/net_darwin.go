@@ -148,7 +148,13 @@ func prepareMacNet(ctx context.Context, o Options, log *slog.Logger) (Options, e
 	defer macNet.mu.Unlock()
 	if macNet.n == nil {
 		guests := o.GuestsDir
+		rules := unet.DefaultRules()
+		var dns unet.DNS
+		if p := hostNames(o); p != nil {
+			rules.HostDNS, dns = true, p
+		}
 		n, err := unet.New(unet.Config{
+			Rules: &rules, DNS: dns,
 			MTU: uint32(m.NetMTU), SocketDir: m.NetDir, Log: log,
 			// The counters outlive a hostd restart, as nft's do (I-1668).
 			CounterFile: filepath.Join(o.StateDir, "unet-counters.json"),

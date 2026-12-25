@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/netip"
 	"runtime"
 	"testing"
@@ -454,3 +455,51 @@ func TestGateOrderMatchesNftables(t *testing.T) {
 func mustAddr(s string) netip.Addr { return netip.MustParseAddr(s) }
 
 func mustAddrPort(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+// upperDNS answers what it is asked in capitals, on both kinds of conn.
+type upperDNS struct{}
+
+func (upperDNS) serve(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	b := make([]byte, 64)
+	if n, err := c.Read(b); err == nil {
+		_, _ = c.Write(bytes.ToUpper(b[:n]))
+	}
+}
+func (d upperDNS) ServeStream(_ context.Context, _ netip.Addr, c net.Conn)  { d.serve(c) }
+func (d upperDNS) ServePackets(_ context.Context, _ netip.Addr, c net.Conn) { d.serve(c) }
+
+// I-2680: on an owned host the gateway answers port 53, both ways, and
+// nothing else of the host or its network opens with it.
+func TestGatewayAnswersLookups(t *testing.T) {
+	in := newInternet(t)
+	r := DefaultRules()
+	r.HostDNS = true
+	n, err := New(Config{Gateway: netip.MustParseAddr(testGW), Dial: in.dial, Rules: &r, DNS: upperDNS{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.Close)
+	g := newTestGuest(t, n, "tap-aaaaaaaa", gA, ipA, macA, testGW)
+	u, err := g.udp(testGW + ":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := g.dial(context.Background(), testGW+":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, conn := range []net.Conn{u, c} {
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+		if _, err := conn.Write([]byte("name")); err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 8)
+		if k, err := conn.Read(b); err != nil || string(b[:k]) != "NAME" {
+			t.Fatalf("reply %q %v", b[:k], err)
+		}
+	}
+	for _, to := range []string{testGW + ":22", testGW + ":5353", "192.168.1.1:53", "10.0.0.53:53"} {
+		mustNotConnect(t, g, in, to)
+	}
+}

@@ -164,6 +164,7 @@ func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) boo
 	t0 := m.d.Now()
 	dir := m.restDir(g.GuestID)
 	_ = os.RemoveAll(dir) // a leftover of a rest that never woke; this save replaces it
+	m.dropWokenSave(g.GuestID)
 	lookup := m.cfg.Lookup
 	if lookup == nil {
 		lookup = LookupUser
@@ -173,10 +174,18 @@ func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) boo
 		err = ensureDir(dir, 0o700, uid, gid)
 	}
 	if err == nil {
-		err = fz.Snapshot(ctx, sock, dir)
+		if err = fz.Snapshot(ctx, sock, dir); err != nil {
+			m.saveFailed(ctx)
+		}
 	}
 	if err != nil {
 		_ = os.RemoveAll(dir) // a partial save is no rest; the guest stays paused
+		if m.endIfVMEnded(context.WithoutCancel(ctx), g, sock) {
+			// VZ ended the VM under the save: the monitor takes the exit
+			// and boots the guest again, rather than a wake finding it dead.
+			m.log(g).Error("rest by save ended the VM; its memory is lost", "event", "guest_resting", "err", err.Error())
+			return false
+		}
 		m.log(g).Warn("rest by save failed; the guest rests paused", "event", "guest_resting", "err", err.Error())
 		return false
 	}
@@ -187,13 +196,50 @@ func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) boo
 		_ = m.d.Systemd.Kill(ctx, GuestUnit(g.GuestID))
 	}
 	cancel()
-	if d, ok := m.d.Net.(interface{ Detach(tap string) }); ok {
-		d.Detach(g.Tap)
-	}
+	m.detachNet(g)
 	m.log(g).Info("guest rested by save", "event", "guest_resting", "save_ms", saved.Sub(t0).Milliseconds(),
 		"total_ms", m.d.Now().Sub(t0).Milliseconds(), "image_bytes", m.imageBytes(dir))
 	m.emitRestTier(g, TierFrozen, "frozen")
 	return true
+}
+
+// detachNet tells the Mac userspace switch that a guest's VM is gone so
+// incoming connections trigger OnWake while keeping the port and its rules.
+func (m *Manager) detachNet(g *state.Guest) {
+	if d, ok := m.d.Net.(interface{ Detach(tap string) }); ok {
+		d.Detach(g.Tap)
+	}
+}
+
+// endMacFrozenHypervisor ends a Mac launcher still running beside a whole
+// rest save (StateComplete) — left by a hostd restart mid-freeze or
+// mid-restore, or by a restore try that timed out — without removing the
+// guest's switch port (unlike teardownHypervisor).
+func (m *Manager) endMacFrozenHypervisor(ctx context.Context, g *state.Guest, sock string) error {
+	unit := GuestUnit(g.GuestID)
+	sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
+	serr := m.d.CH.Shutdown(sctx, sock)
+	scancel()
+	var werr error
+	if serr == nil {
+		wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
+		werr = m.d.Systemd.WaitInactive(wctx, unit)
+		wcancel()
+	}
+	if serr != nil || werr != nil {
+		_ = m.d.Systemd.Kill(ctx, unit) // paused and saved, or still restoring; wait below confirms exit
+		kctx, kcancel := context.WithTimeout(ctx, 10*time.Second)
+		werr = m.d.Systemd.WaitInactive(kctx, unit)
+		kcancel()
+		if werr != nil {
+			return fmt.Errorf("frozen guest's hypervisor did not end: %w", werr)
+		}
+	}
+	m.detachNet(g)
+	for _, s := range []string{"ch.sock", "vsock.sock"} {
+		_ = os.Remove(filepath.Join(m.guestDir(g.GuestID), s))
+	}
+	return nil
 }
 
 // restResume is the wake's hypervisor step: a guest resting as a save
@@ -208,6 +254,9 @@ func (m *Manager) restResume(ctx context.Context, g *state.Guest, sock string) e
 	}
 	t0 := m.d.Now()
 	if err := m.resumeVM(ctx, g, sock); err != nil {
+		// If the hypervisor died before writing to disk, put the save back to
+		// complete so the next wake attempt can re-thaw immediately.
+		m.undoWake(ctx, g)
 		return err
 	}
 	m.log(g).Info("guest restored from its rest save", "event", "guest_resting",
@@ -225,6 +274,18 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 	if m.encryptedRests() {
 		return m.thawRest(ctx, g, sock)
 	}
+	if a, err := m.d.Systemd.IsActive(ctx, GuestUnit(g.GuestID)); err != nil {
+		return 0, err
+	} else if a {
+		// A launcher still running beside a complete save (from a hostd
+		// restart mid-freeze or mid-restore, or an earlier restore try that
+		// timed out) must end before ch.sock is removed; otherwise
+		// launchd.Run sees j.running == true and leaves the old process
+		// running with its socket unlinked.
+		if err := m.endMacFrozenHypervisor(ctx, g, sock); err != nil {
+			return 0, err
+		}
+	}
 	t0 := m.d.Now()
 	dir := m.guestDir(g.GuestID)
 	for _, s := range []string{"ch.sock", "vsock.sock"} {
@@ -237,6 +298,7 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 	// and 3.2-4.9 s when it was cached (DECISIONS I-1682).
 	readAhead(m.restDir(g.GuestID))
 	if err := m.d.Systemd.Run(ctx, GuestUnit(g.GuestID), props, ch.RestoreArgs(dir, m.restDir(g.GuestID))); err != nil {
+		m.detachNet(g)
 		return 0, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, m.fcfg().RestoreTimeout)
@@ -245,41 +307,67 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 		if _, err := m.d.CH.Info(rctx, sock); err == nil {
 			break
 		}
-		if a, _ := m.d.Systemd.IsActive(rctx, GuestUnit(g.GuestID)); !a {
+		if a, aerr := m.d.Systemd.IsActive(rctx, GuestUnit(g.GuestID)); aerr == nil && !a {
+			// repose-vm registers its frame peer on the Mac switch before
+			// attempting restore; detach it so future connections still
+			// trigger OnWake.
+			m.detachNet(g)
+			if code := m.exitCode(ctx, g); !saveRefused(code) {
+				// It ended for a reason of its own, a missing switch port
+				// for one: that says nothing of the save, which stays for
+				// the next wake (DECISIONS I-2731).
+				return 0, fmt.Errorf("the hypervisor ended before the save was read (exit %s)", code)
+			}
 			// The save file stays: a wake once the session is unlocked
 			// can still read it (a locked restore fails, I-1662).
+			m.saveFailed(ctx)
 			if cr := m.d.Park.CanRestore; cr != nil && !cr(ctx) {
 				m.wakeAtUnlock.Store(g.GuestID, true)
 				return 0, ErrLockedRestore
 			}
-			// The session could read it and the VM still ended: the save
-			// is unusable, and with no age limit on it (DECISIONS
-			// I-1818) nothing else would ever clear it. It goes, and the
-			// wake stops the machine with ReasonRestSaveLost.
-			_ = os.RemoveAll(m.restDir(g.GuestID))
-			m.log(g).Error("rest save lost", "event", "guest_resting", "reason", "the hypervisor exited during the restore")
-			return 0, ErrRestSaveLost
+			// macOS refused it. Once says little: a screen unlocked since
+			// would do that. It stays, each wake tries it, and the owner is
+			// told (I-2733).
+			return 0, errors.New("macOS did not take the save")
 		}
 		select {
 		case <-rctx.Done():
+			if ctx.Err() != nil {
+				// hostd is stopping; the next start settles any active launcher.
+				return 0, ctx.Err()
+			}
+			_ = m.endMacFrozenHypervisor(context.WithoutCancel(ctx), g, sock)
 			return 0, errors.New("the rest save was not restored in time")
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
 	took := m.d.Now().Sub(t0)
-	// Rename restDir out of the way synchronously so restSaved reads false at
-	// once and a future freeze gets a fresh dir, then unlink the multi-GB save
-	// file asynchronously off the wake critical path (DECISIONS I-2353).
-	restDir := m.restDir(g.GuestID)
-	removing := filepath.Join(dir, fmt.Sprintf("rest.removing-%d", m.d.Now().UnixNano()))
-	if err := os.Rename(restDir, removing); err == nil {
-		m.startAsyncRemoveDir(g.GuestID, removing)
-	} else {
-		_ = os.RemoveAll(restDir)
+	// Renamed, so restSaved reads false at once and a future freeze gets a
+	// fresh directory (I-2353); removed once the machine has answered.
+	if err := m.setSaveState(g.GuestID, park.StateComplete, saveRead); err != nil {
+		_ = m.endMacFrozenHypervisor(context.WithoutCancel(ctx), g, sock)
+		return 0, err
 	}
+	m.zeroRestored(g.GuestID)
+	m.awaitAnswer(g.GuestID)
 	// The login file's bind is renewed at the wake that resumes it (I-1666).
 	m.rebindDue.Store(g.GuestID, true)
 	return took, nil
+}
+
+// saveRefused is whether the Mac launcher's exit code speaks of the save:
+// 3, VZ did not take it or there is none, and 1, the VM ended with an error
+// under it (cmd/repose-vm main.swift). 2 and 4 are a launcher that never
+// came to read it, and a signal's code is whoever sent it.
+func saveRefused(code string) bool { return code == "3" || code == "1" }
+
+// exitCode is how a guest's last hypervisor process ended, "" unknown.
+func (m *Manager) exitCode(ctx context.Context, g *state.Guest) string {
+	props, err := m.d.Systemd.Show(ctx, GuestUnit(g.GuestID), "ExecMainStatus")
+	if err != nil {
+		return ""
+	}
+	return props["ExecMainStatus"]
 }
 
 // ErrLockedRestore is a wake refused because the Mac's screen is locked:
@@ -426,6 +514,9 @@ func (m *Manager) WakeRefusedAtLock(ctx context.Context) int {
 // in one and nobody is logged in, "" otherwise and on every other host.
 func (m *Manager) waitsFor(ctx context.Context, g *state.Guest) string {
 	if m.d.Park.CanRestore == nil || m.d.SessionState == nil || (!m.restSaved(g) && !m.isHeld(g.GuestID)) {
+		return ""
+	}
+	if m.d.Park.CanRestore(ctx) {
 		return ""
 	}
 	switch m.d.SessionState(ctx) {

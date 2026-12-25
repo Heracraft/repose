@@ -529,7 +529,9 @@ type desktopdMacRecord struct{ Host string }
 func macRecord() *desktopdMacRecord { return nil }
 func macHostPresent() bool          { return false }
 func macHostCanInstall() error      { return errors.New("not supported in desktopd") }
-func macHostInstall(_ context.Context, _ *Env, _, _, _ string) error {
+type macBase struct{}
+
+func macHostInstall(_ context.Context, _ *Env, _ string, _ *Host, _ string) error {
 	return errors.New("not supported in desktopd")
 }
 func macHostRemove(_ *Env) error { return errors.New("not supported in desktopd") }

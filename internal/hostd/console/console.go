@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -26,12 +27,20 @@ const (
 	BurstBytes  = 1 << 20
 )
 
-// DrainQuiet and DrainMax bound the read-out before capture closes the
-// socket (see Run): close once nothing arrived for DrainQuiet, and never
-// later than DrainMax after capture was asked to end.
-var (
-	DrainQuiet = 100 * time.Millisecond
-	DrainMax   = 2 * time.Second
+// DetachMax bounds how long an ending capture waits for the hypervisor to
+// let go of the connection (see detach).
+var DetachMax = 2 * time.Second
+
+// checkEvery is how often a capture looks whether its machine can still
+// write to its console (see check).
+const (
+	checkEvery = time.Minute
+	checkAgain = 2 * time.Second
+	// hostd's own start needs a moment to reach the machine, so a release
+	// that fails is tried each checkAgain for checkFast, and is a failure
+	// worth telling after blockedAfter.
+	checkFast    = time.Minute
+	blockedAfter = 5 * time.Minute
 )
 
 // Tailer copies one guest's console socket into its log.
@@ -50,6 +59,18 @@ type Tailer struct {
 	Burst int64
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// ID names the guest in Store, which holds a copy of the connection
+	// while hostd is away; a nil Store holds none.
+	ID    string
+	Store *Store
+	// Conn is the connection the last hostd left for this guest, if any
+	// (Store.Take); Run reads on from it.
+	Conn *net.UnixConn
+	// Release has the machine let go of a console its hypervisor no longer
+	// reads (I-2714); nil leaves it. Released hears of a success, and once
+	// of a failure that lasted blockedAfter. It is tried on either way.
+	Release  func(context.Context) error
+	Released func(err error)
 
 	mu      sync.Mutex
 	written int64
@@ -94,6 +115,13 @@ func (t *Tailer) allow(n int) bool {
 	return true
 }
 
+// ErrNotNow is Release's answer for a machine that nobody waits in now.
+var ErrNotNow = errors.New("not now")
+
+// NotCaptured is the last line in the log of a machine that was released:
+// it has no console from here to its next start.
+const NotCaptured = "[repose: no console from here to the next start]"
+
 // droppedLine is the line the log gets in place of output over the limit.
 func (t *Tailer) droppedLine() []byte {
 	return []byte(fmt.Sprintf("\n[repose: %d bytes of console output dropped, over the limit of %d bytes a second]\n", t.dropped, t.Rate))
@@ -137,6 +165,9 @@ func (t *Tailer) rotate() error {
 func (t *Tailer) Write(p []byte) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.Log == "" {
+		return len(p), nil // read only to end a connection (Store.Detach)
+	}
 	if !t.allow(len(p)) {
 		t.dropped += int64(len(p))
 		return len(p), nil
@@ -194,73 +225,153 @@ func (t *Tailer) Run(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(t.Log), 0o750); err != nil {
 		return err
 	}
+	c := t.Conn
 	for {
-		var d net.Dialer
-		c, err := d.DialContext(ctx, "unix", t.Socket)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(t.Retry):
-				continue
-			}
+		if c == nil {
+			c, _ = t.Store.dial(t.ID, t.Socket) // the hypervisor is not there yet
 		}
-		done := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				// Unblock the read loop without closing: it drains first.
-				_ = c.SetReadDeadline(time.Now())
-			case <-done:
+		if c != nil {
+			if err := t.copy(ctx, c); err != nil {
+				return err
 			}
-		}()
-		buf := make([]byte, 32<<10)
-		var drainUntil, lastData time.Time
-		for {
-			n, rerr := c.Read(buf)
-			if n > 0 {
-				if _, werr := t.Write(buf[:n]); werr != nil {
-					close(done)
-					_ = c.Close() // giving up on this connection; the write error is returned
-					return werr
-				}
-				lastData = time.Now()
-			}
-			if ctx.Err() == nil {
-				if rerr != nil {
-					break
-				}
-				continue
-			}
-			// Capture is ending while the hypervisor may still be writing.
-			// Closing a unix socket with bytes unread in its receive queue
-			// hands the peer ECONNRESET, and Cloud Hypervisor 53's serial
-			// thread exits on that read error without detaching the dead
-			// socket: every later byte the guest writes fails, the UART's
-			// transmit-empty interrupt never comes, and the guest's tty
-			// output stalls for good. PID 1 then blocks on its next console
-			// line and the guest never powers off (DECISIONS I-186). So read
-			// until the socket has been quiet for DrainQuiet, for at most
-			// DrainMax, and close right after an empty read.
-			var ne net.Error
-			if rerr != nil && (!errors.As(rerr, &ne) || !ne.Timeout()) {
-				break // EOF or a real error: nothing is left unread
-			}
-			now := time.Now()
-			if drainUntil.IsZero() {
-				drainUntil, lastData = now.Add(DrainMax), now
-			}
-			if now.After(drainUntil) || (n == 0 && now.Sub(lastData) >= DrainQuiet) {
-				break
-			}
-			_ = c.SetReadDeadline(now.Add(DrainQuiet))
+			c = nil
 		}
-		close(done)
-		_ = c.Close() // the read loop ended; the socket is reconnected or ctx is done
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(t.Retry):
+		}
+	}
+}
+
+// copy reads one connection into the log until either side ends it. Its
+// error is the log's.
+func (t *Tailer) copy(ctx context.Context, c *net.UnixConn) error {
+	buf := make([]byte, 32<<10)
+	cut := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cut)
+		_ = c.SetReadDeadline(time.Now()) // ends the read below
+	})
+	detach := func() error {
+		if !stop() {
+			<-cut // or its deadline would end detach's reading too
+		}
+		return t.detach(c, buf)
+	}
+	defer stop()
+	pid := peerPID(c)
+	var gone goneReader
+	check := time.Now() // the first look is at once: the last hostd may have left the machine waiting
+	for {
+		if !time.Now().Before(check) {
+			check = time.Now().Add(gone.look(ctx, t, pid))
+		}
+		_ = c.SetReadDeadline(check) // a closed connection says so on the read
+		if ctx.Err() != nil {
+			return detach()
+		}
+		n, rerr := c.Read(buf)
+		if n > 0 {
+			if _, werr := t.Write(buf[:n]); werr != nil {
+				return errors.Join(werr, detach()) // giving up on the log, not on the machine
+			}
+		}
+		if rerr != nil && !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			_ = c.Close() // the hypervisor closed it, so nothing is unread
+			t.Store.drop(t.ID)
+			return nil
+		}
+	}
+}
+
+// detach ends a connection while the hypervisor may still be writing.
+// Closing a unix socket with bytes unread hands the peer ECONNRESET, and
+// Cloud Hypervisor 53's serial thread exits on that error with the dead
+// connection still in place: every later byte the guest writes fails, the
+// UART's transmit-empty interrupt never comes, and whoever writes to the
+// console in the guest waits for good (I-186, I-2713). So this side only
+// says it is done writing. The hypervisor reads that as the end, lets go
+// of the connection and keeps further output in its own buffer; everything
+// it had sent is read here up to its close.
+//
+// A hypervisor that does not close in time leaves a copy in the Store,
+// which the next hostd takes over.
+func (t *Tailer) detach(c *net.UnixConn, buf []byte) error {
+	defer func() { _ = c.Close() }() // read to the end, or the Store has a copy
+	if runtime.GOOS == "darwin" {
+		return nil // a Mac's launcher drops a reader that is gone
+	}
+	_ = c.CloseWrite() // fails only on a connection that is gone, and the read then says so
+	_ = c.SetReadDeadline(time.Now().Add(DetachMax))
+	var werr error
+	for {
+		n, rerr := c.Read(buf)
+		if n > 0 && werr == nil {
+			_, werr = t.Write(buf[:n])
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrDeadlineExceeded) {
+				t.Store.drop(t.ID)
+			}
+			return werr
+		}
+	}
+}
+
+// threadGone is readerGone; tests replace it.
+var threadGone = readerGone
+
+// goneReader is what one connection's looks at its hypervisor found.
+type goneReader struct {
+	since          time.Time // the first look that found the thread gone
+	released, told bool
+}
+
+// look has the machine release its console when the hypervisor lost the
+// thread that reads it, and says when to look again. It acts from the
+// second look on: a hypervisor that starts has no such thread yet.
+func (g *goneReader) look(ctx context.Context, t *Tailer, pid int) time.Duration {
+	if t.Release == nil || g.released || pid == 0 || !threadGone(pid) {
+		g.since = time.Time{}
+		return checkEvery
+	}
+	if g.since.IsZero() {
+		g.since = time.Now()
+		return checkAgain
+	}
+	err := t.Release(ctx)
+	switch {
+	case err == nil:
+		g.released = true
+		_, _ = t.Write([]byte("\n" + NotCaptured + "\n")) // the log says itself why it ends here
+		if t.Released != nil {
+			t.Released(nil)
+		}
+		return checkEvery
+	case errors.Is(err, ErrNotNow):
+		g.since = time.Time{}
+		return checkEvery
+	}
+	if time.Since(g.since) > blockedAfter && !g.told && ctx.Err() == nil {
+		g.told = true
+		if t.Released != nil {
+			t.Released(err)
+		}
+	}
+	if time.Since(g.since) < checkFast {
+		return checkAgain
+	}
+	return checkEvery
+}
+
+// Detach ends every connection the last hostd left that no capture took:
+// its machine is gone, or hostd no longer runs it.
+func (s *Store) Detach() {
+	for _, id := range s.left() {
+		if c := s.Take(id); c != nil {
+			t := &Tailer{ID: id, Store: s}
+			_ = t.detach(c, make([]byte, 32<<10)) // nothing is written
 		}
 	}
 }

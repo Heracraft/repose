@@ -1,0 +1,21 @@
+#!/bin/sh
+# repose-workspace-servers-end: SIGTERM to what is left in the Workspace
+# service, and SIGKILL after 10 s (repose-workspace-servers.service, which a
+# shutdown starts). Run in a machine that stays up, it does nothing.
+[ "$(systemctl is-system-running)" = stopping ] || exit 0
+g=/sys/fs/cgroup/system.slice/repose-workspace.service
+left() { cat "$g"/cgroup.procs "$g"/*/cgroup.procs 2>/dev/null; }
+pids=$(left)
+[ -n "$pids" ] || exit 0
+# shellcheck disable=SC2086 # one word a process
+kill -TERM $pids 2>/dev/null
+n=0
+while [ -n "$(left)" ]; do
+  n=$((n + 1))
+  if [ "$n" -gt 100 ]; then
+    echo 1 > "$g/cgroup.kill"
+    break
+  fi
+  sleep 0.1
+done
+exit 0

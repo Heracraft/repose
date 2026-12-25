@@ -774,6 +774,8 @@ export interface HealthResponse {
 	mode: 'local' | 'hosted';
 	local_machine: string;
 	preview_origin: string;
+	/** Words for what the daemon can do; absent from a daemon before them. */
+	features?: string[];
 }
 
 export interface FleetResponse {

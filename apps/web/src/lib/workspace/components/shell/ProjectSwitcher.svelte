@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
-	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { machineStateLabel, machineWakeWords } from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine } from '$lib/workspace/types';
+	import BottomSheet from './BottomSheet.svelte';
 	import Icons from './Icons.svelte';
+	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 
 	let {
 		open = false,
@@ -122,111 +123,117 @@
 	});
 </script>
 
-{#if open}
-	{#if mode === 'sheet'}
-		<button
-			type="button"
-			class="ps-scrim"
-			aria-label="Close machine switcher"
-			onclick={onClose}
-		></button>
-		<div class="ps-sheet" role="dialog" aria-label="Switch machine">
-			<div class="ps-sheet-handle" aria-hidden="true"></div>
-			<div class="ps-sheet-head">
-				<span class="ps-title">Switch machine</span>
-				<button type="button" class="ps-close ws-interactive" aria-label="Close" onclick={onClose}>
-					<Icons name="x" size={16} />
-				</button>
-			</div>
-			<div class="ps-list ws-scroll" role="menu">
-				{#each visibleMachines as m (m.slug)}
-					{@const active = m.slug === workspaceStore.activeMachineSlug}
-					{@const frozen = isFrozen(m)}
-					{@const paused = isPaused(m)}
-					<div
-						class="ps-row ps-row--sheet ws-interactive"
-						class:is-active={active}
-						role="menuitemradio"
-						aria-checked={active}
-						tabindex="0"
-						onclick={() => chooseMachine(m)}
-						onkeydown={(e) => {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								chooseMachine(m);
-							}
-						}}
-					>
-						{#if frozen || paused || m.state !== 'running'}
-							<span class="ps-glyph" aria-hidden="true">
-								{#if frozen}
-									<span class="ps-ice"><Snowflake size={14} /></span>
-								{:else if paused}
-									<span class="ws-dot-paused"></span>
-								{:else if m.state === 'stopped' || m.state === 'destroyed'}
-									<span class="ws-dot-stopped"></span>
-								{:else if m.state === 'error'}
-									<span class="ws-dot-err"></span>
-								{:else}
-									<span class="ws-arc-spinner"></span>
-								{/if}
-							</span>
+{#snippet machineList(isSheet: boolean)}
+	{#each visibleMachines as m (m.slug)}
+		{@const active = m.slug === workspaceStore.activeMachineSlug}
+		{@const frozen = isFrozen(m)}
+		<div
+			class="ps-row ws-interactive"
+			class:ps-row--sheet={isSheet}
+			class:is-active={active}
+			role="menuitemradio"
+			aria-checked={active}
+			tabindex="0"
+			onclick={() => chooseMachine(m)}
+			onkeydown={(e) => {
+				if (e.key === 'Enter' || e.key === ' ') {
+					e.preventDefault();
+					chooseMachine(m);
+				}
+			}}
+		>
+			<MachineStatusGlyph machine={m} snowflakeSize={isSheet ? 14 : 12} class="ps-glyph" />
+			{#if isSheet}
+				<div class="ps-info">
+					<span class="ps-slug ws-mono">{m.slug}</span>
+					<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
+						<span>{stateLabel(m)}</span>
+						{#if m.size}
+							<span class="ps-state-sep" aria-hidden="true">·</span>
+							<span class="ws-mono">{m.size}</span>
 						{/if}
-						<div class="ps-info">
-							<span class="ps-slug ws-mono">{m.slug}</span>
-							<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
-								<span>{stateLabel(m)}</span>
-								{#if m.size}
-									<span class="ps-state-sep" aria-hidden="true">·</span>
-									<span class="ws-mono">{m.size}</span>
-								{/if}
-							</span>
-						</div>
-						{#if m.pending_approvals > 0}
-							<span class="ps-warn ws-tabular">{m.pending_approvals}</span>
-						{/if}
-						{#if canWake(m)}
-							{@const isStopped = m.state === 'stopped' || m.state === 'destroyed'}
-							<button
-								type="button"
-								class="ps-wake-hit ws-interactive"
-								disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
-								onclick={(e) => void wakeMachine(e, m)}
-							>
-								<span class="ps-wake-pill">
-									{wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
-										? isStopped
-											? 'Starting…'
-											: frozen
-												? 'Thawing…'
-												: 'Resuming…'
-										: isStopped
-											? 'Start'
-											: frozen
-												? 'Thaw'
-												: 'Resume'}
-								</span>
-							</button>
-						{:else if active}
-							<span class="ps-check"><Icons name="check" size={14} /></span>
-						{/if}
-					</div>
-				{/each}
-				{#if stoppedMachines.length > 0 && primaryMachines.length > 0}
+					</span>
+				</div>
+			{:else}
+				<span class="ps-slug ws-mono">{m.slug}</span>
+				<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
+					<span>{stateLabel(m)}</span>
+					{#if m.size}
+						<span class="ps-state-sep" aria-hidden="true">·</span>
+						<span class="ws-mono">{m.size}</span>
+					{/if}
+				</span>
+			{/if}
+			{#if m.pending_approvals > 0}
+				<span class="ps-warn ws-tabular">{m.pending_approvals}</span>
+			{/if}
+			{#if canWake(m)}
+				{@const isStopped = m.state === 'stopped' || m.state === 'destroyed'}
+				{@const wakeLabel =
+					wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
+						? isStopped
+							? 'Starting…'
+							: frozen
+								? 'Thawing…'
+								: 'Resuming…'
+						: isStopped
+							? 'Start'
+							: frozen
+								? 'Thaw'
+								: 'Resume'}
+				{#if isSheet}
 					<button
 						type="button"
-						class="ps-stopped-toggle ps-stopped-toggle--sheet ws-interactive ws-tabular"
-						aria-expanded={showStopped}
-						onclick={() => {
-							showStopped = !showStopped;
-						}}
+						class="ps-wake-hit ws-interactive"
+						disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
+						onclick={(e) => void wakeMachine(e, m)}
 					>
-						<Icons name={showStopped ? 'chevron-down' : 'chevron-right'} size={13} />
-						<span>{showStopped ? 'Hide stopped' : `Stopped (${stoppedMachines.length})`}</span>
+						<span class="ps-wake-pill">{wakeLabel}</span>
+					</button>
+				{:else}
+					<button
+						type="button"
+						class="ps-wake ws-interactive"
+						disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
+						onclick={(e) => void wakeMachine(e, m)}
+					>
+						{wakeLabel}
 					</button>
 				{/if}
+			{:else if active}
+				<span class="ps-check"><Icons name="check" size={isSheet ? 14 : 13} /></span>
+			{/if}
+		</div>
+	{/each}
+	{#if stoppedMachines.length > 0 && primaryMachines.length > 0}
+		<button
+			type="button"
+			class="ps-stopped-toggle ws-interactive ws-tabular"
+			class:ps-stopped-toggle--sheet={isSheet}
+			aria-expanded={showStopped}
+			onclick={() => {
+				showStopped = !showStopped;
+			}}
+		>
+			<Icons name={showStopped ? 'chevron-down' : 'chevron-right'} size={isSheet ? 13 : 12} />
+			<span>{showStopped ? 'Hide stopped' : `Stopped (${stoppedMachines.length})`}</span>
+		</button>
+	{/if}
+{/snippet}
+
+{#if open}
+	{#if mode === 'sheet'}
+		<BottomSheet
+			{open}
+			title="Switch machine"
+			closeAriaLabel="Close machine switcher"
+			maxHeight="78dvh"
+			{onClose}
+		>
+			<div class="ps-list" role="menu">
+				{@render machineList(true)}
 			</div>
-			<div class="ps-sheet-foot">
+			{#snippet footer()}
 				<button
 					type="button"
 					class="ps-new-btn ps-new-btn--sheet ws-interactive"
@@ -238,93 +245,12 @@
 					<Icons name="plus" size={15} />
 					<span>New machine</span>
 				</button>
-			</div>
-		</div>
+			{/snippet}
+		</BottomSheet>
 	{:else}
 		<div class="ps-pop ws-scroll" role="menu" aria-label="Switch machine">
 			<div class="ps-pop-head">Machines</div>
-			{#each visibleMachines as m (m.slug)}
-				{@const active = m.slug === workspaceStore.activeMachineSlug}
-				{@const frozen = isFrozen(m)}
-				{@const paused = isPaused(m)}
-				<div
-					class="ps-row ws-interactive"
-					class:is-active={active}
-					role="menuitemradio"
-					aria-checked={active}
-					tabindex="0"
-					onclick={() => chooseMachine(m)}
-					onkeydown={(e) => {
-						if (e.key === 'Enter' || e.key === ' ') {
-							e.preventDefault();
-							chooseMachine(m);
-						}
-					}}
-				>
-					{#if frozen || paused || m.state !== 'running'}
-						<span class="ps-glyph" aria-hidden="true">
-							{#if frozen}
-								<span class="ps-ice"><Snowflake size={12} /></span>
-							{:else if paused}
-								<span class="ws-dot-paused"></span>
-							{:else if m.state === 'stopped' || m.state === 'destroyed'}
-								<span class="ws-dot-stopped"></span>
-							{:else if m.state === 'error'}
-								<span class="ws-dot-err"></span>
-							{:else}
-								<span class="ws-arc-spinner"></span>
-							{/if}
-						</span>
-					{/if}
-					<span class="ps-slug ws-mono">{m.slug}</span>
-					<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
-						<span>{stateLabel(m)}</span>
-						{#if m.size}
-							<span class="ps-state-sep" aria-hidden="true">·</span>
-							<span class="ws-mono">{m.size}</span>
-						{/if}
-					</span>
-					{#if m.pending_approvals > 0}
-						<span class="ps-warn ws-tabular">{m.pending_approvals}</span>
-					{/if}
-					{#if canWake(m)}
-						{@const isStopped = m.state === 'stopped' || m.state === 'destroyed'}
-						<button
-							type="button"
-							class="ps-wake ws-interactive"
-							disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
-							onclick={(e) => void wakeMachine(e, m)}
-						>
-							{wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
-								? isStopped
-									? 'Starting…'
-									: frozen
-										? 'Thawing…'
-										: 'Resuming…'
-								: isStopped
-									? 'Start'
-									: frozen
-										? 'Thaw'
-										: 'Resume'}
-						</button>
-					{:else if active}
-						<span class="ps-check"><Icons name="check" size={13} /></span>
-					{/if}
-				</div>
-			{/each}
-			{#if stoppedMachines.length > 0 && primaryMachines.length > 0}
-				<button
-					type="button"
-					class="ps-stopped-toggle ws-interactive ws-tabular"
-					aria-expanded={showStopped}
-					onclick={() => {
-						showStopped = !showStopped;
-					}}
-				>
-					<Icons name={showStopped ? 'chevron-down' : 'chevron-right'} size={12} />
-					<span>{showStopped ? 'Hide stopped' : `Stopped (${stoppedMachines.length})`}</span>
-				</button>
-			{/if}
+			{@render machineList(false)}
 			<div class="ps-pop-div"></div>
 			<button
 				type="button"
@@ -402,11 +328,6 @@
 		background: var(--ws-border-soft);
 	}
 
-	.ps-sheet-foot {
-		padding: 8px 12px 0;
-		border-top: 1px solid var(--ws-border-soft);
-	}
-
 	.ps-new-btn {
 		display: flex;
 		align-items: center;
@@ -434,72 +355,6 @@
 		height: 44px;
 		padding: 0 12px;
 		font-size: var(--ws-text-base);
-	}
-
-	.ps-scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 115;
-		border: 0;
-		background: var(--ws-modal-scrim);
-		cursor: default;
-	}
-
-	.ps-sheet {
-		position: fixed;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		z-index: 120;
-		display: flex;
-		flex-direction: column;
-		max-height: 75dvh;
-		padding-bottom: calc(20px + env(safe-area-inset-bottom));
-		border-top: 1px solid var(--ws-border-soft);
-		border-radius: 16px 16px 0 0;
-		background: var(--ws-pop-bg);
-		box-shadow: var(--ws-pop-shadow);
-	}
-
-	.ps-sheet-handle {
-		width: 36px;
-		height: 4px;
-		margin: 8px auto 2px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-sheet-handle-bg, var(--hk-border-strong));
-	}
-
-	.ps-sheet-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: 4px 12px 8px 16px;
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.ps-title {
-		font-size: var(--ws-text-base);
-		font-weight: 600;
-		color: var(--hk-text);
-	}
-
-	.ps-close {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 44px;
-		height: 44px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-text-2);
-		cursor: pointer;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.ps-close:hover {
-			background: var(--hk-hover);
-			color: var(--hk-text);
-		}
 	}
 
 	.ps-list {
@@ -532,19 +387,6 @@
 		min-height: 52px;
 		padding: 6px 12px;
 		gap: 10px;
-	}
-
-	.ps-glyph {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 14px;
-		flex: none;
-	}
-
-	.ps-ice {
-		display: inline-flex;
-		color: var(--hk-ice-ink);
 	}
 
 	.ps-info {
@@ -613,9 +455,9 @@
 	.ps-wake {
 		height: 26px;
 		padding: 0 10px;
-		border: 1px solid transparent;
+		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
+		background: var(--ws-wake-pill-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
@@ -626,7 +468,7 @@
 	@media (hover: hover) and (pointer: fine) {
 		.ps-wake:hover:not(:disabled) {
 			border-color: var(--ws-border-strong);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-wake-pill-hover-bg);
 		}
 	}
 	.ps-wake:disabled {
@@ -661,7 +503,7 @@
 		padding: 0 14px;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
+		background: var(--ws-wake-pill-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-md);
 		font-weight: 500;
@@ -672,43 +514,12 @@
 	@media (hover: hover) and (pointer: fine) {
 		.ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
 			border-color: var(--ws-border-strong);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-wake-pill-hover-bg);
 		}
 	}
 	.ps-wake-hit:active:not(:disabled) .ps-wake-pill {
 		border-color: var(--ws-border-strong);
-		background: var(--ws-hover-canvas);
-	}
-
-	@media (prefers-color-scheme: dark) {
-		:global(:root:not(.light):not([data-theme='light'])) .ps-wake,
-		:global(:root:not(.light):not([data-theme='light'])) .ps-wake-pill {
-			background: rgba(255, 255, 255, 0.08);
-		}
-	}
-
-	:global(:root[data-theme='dark']) .ps-wake,
-	:global(:root.dark) .ps-wake,
-	:global(:root[data-theme='dark']) .ps-wake-pill,
-	:global(:root.dark) .ps-wake-pill {
-		background: rgba(255, 255, 255, 0.08);
-	}
-
-	@media (hover: hover) and (pointer: fine) {
-		@media (prefers-color-scheme: dark) {
-			:global(:root:not(.light):not([data-theme='light'])) .ps-wake:hover:not(:disabled),
-			:global(:root:not(.light):not([data-theme='light']))
-				.ps-wake-hit:hover:not(:disabled)
-				.ps-wake-pill {
-				background: rgba(255, 255, 255, 0.13);
-			}
-		}
-		:global(:root[data-theme='dark']) .ps-wake:hover:not(:disabled),
-		:global(:root.dark) .ps-wake:hover:not(:disabled),
-		:global(:root[data-theme='dark']) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
-		:global(:root.dark) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
-			background: rgba(255, 255, 255, 0.13);
-		}
+		background: var(--ws-wake-pill-hover-bg);
 	}
 
 	.ps-check {

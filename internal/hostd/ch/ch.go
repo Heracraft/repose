@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +34,10 @@ type Spec struct {
 	// rootfs.erofs (DECISIONS I-1458, I-1480): set, it is vda and the
 	// guest's volume is vdb, both with explicit ids, there is no store
 	// share, and the kernel line carries no init=. Empty is a Nix guest.
-	RootImage    string
+	RootImage string
+	// Arriving says that part of RootImage is still on its way to the host
+	// (DECISIONS I-2678); the machine's agent wrappers read it.
+	Arriving     bool
 	KernelParams string // contents of <closure>/kernel-params
 	IP           string
 	Gateway      string
@@ -147,6 +152,9 @@ func (s Spec) Cmdline() string {
 	if s.RootImage != "" {
 		parts = append(parts, "panic=-1", "reboot=t")
 	}
+	if s.Arriving {
+		parts = append(parts, "repose.arriving=1")
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -240,6 +248,11 @@ func (s Spec) Args() []string {
 
 // Client is the API-socket side.
 type Client interface {
+	// PowerButton presses the guest's ACPI power button: its systemd shuts
+	// down in order, disks synced, with no guestd needed.
+	PowerButton(ctx context.Context, sock string) error
+	// Shutdown ends the VM at once, as a power cut does: what the guest had
+	// not written to its disk is lost.
 	Shutdown(ctx context.Context, sock string) error
 	Pause(ctx context.Context, sock string) error
 	Resume(ctx context.Context, sock string) error
@@ -247,7 +260,12 @@ type Client interface {
 	// ResizeDisk tells the hypervisor a disk's backing device grew, so the
 	// guest's virtio-blk reports the new capacity (vm.resize-disk).
 	ResizeDisk(ctx context.Context, sock, id string, newSize uint64) error
+	// Version is the version of the hypervisor this host starts now,
+	// "53.0", or "" where versions are not compared (a Mac).
 	Version(ctx context.Context) (string, error)
+	// RunningVersion is the version of the hypervisor behind sock: a guest
+	// started before an update runs on the one it was started with.
+	RunningVersion(ctx context.Context, sock string) (string, error)
 }
 
 // DiskID is the identifier Cloud Hypervisor gives a Nix guest's volume
@@ -397,6 +415,12 @@ func (h *HTTP) Shutdown(ctx context.Context, sock string) error {
 	return err
 }
 
+// PowerButton implements Client.
+func (h *HTTP) PowerButton(ctx context.Context, sock string) error {
+	_, err := h.put(ctx, sock, "vm.power-button")
+	return err
+}
+
 func (h *HTTP) Pause(ctx context.Context, sock string) error {
 	_, err := h.put(ctx, sock, "vm.pause")
 	return err
@@ -441,7 +465,58 @@ func (h *HTTP) Version(ctx context.Context) (string, error) {
 	if h.VersionFn == nil {
 		return "", nil
 	}
-	return h.VersionFn(ctx)
+	s, err := h.VersionFn(ctx)
+	return ShortVersion(s), err
+}
+
+// RunningVersion implements Client.
+func (h *HTTP) RunningVersion(ctx context.Context, sock string) (string, error) {
+	if h.VersionFn == nil {
+		return "", nil
+	}
+	b, err := h.get(ctx, sock, "vmm.ping")
+	if err != nil {
+		return "", err
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return "", err
+	}
+	return ShortVersion(v.Version), nil
+}
+
+var versionRe = regexp.MustCompile(`(\d+)\.(\d+)`)
+
+// ShortVersion is the first MAJOR.MINOR in s ("cloud-hypervisor v53.0",
+// "53.0.0"), "" when there is none.
+func ShortVersion(s string) string { return versionRe.FindString(s) }
+
+// UnnamedSaveVersion is what wrote a save that names no version: hostd did
+// not fill it in before DECISIONS I-2695, and each host ran this one.
+const UnnamedSaveVersion = "53.0"
+
+// Opens reports whether hypervisor version v reads a save that version
+// saved wrote: its own and an older one's (53 to 54 and 55, and 54 to 55,
+// measured; 54 refuses what 55 wrote, and 53 what either did). A version
+// that cannot be told opens it: the hypervisor itself then says.
+func Opens(v, saved string) bool {
+	if saved == "" {
+		saved = UnnamedSaveVersion
+	}
+	a, b := versionRe.FindStringSubmatch(v), versionRe.FindStringSubmatch(saved)
+	if a == nil || b == nil {
+		return true
+	}
+	for i := 1; i <= 2; i++ {
+		x, _ := strconv.Atoi(a[i]) // digits, by the pattern
+		y, _ := strconv.Atoi(b[i])
+		if x != y {
+			return x > y
+		}
+	}
+	return true
 }
 
 // Fake records API calls.
@@ -450,9 +525,11 @@ type Fake struct {
 	Calls []string
 	// ResizeIDs is the disk id of every ResizeDisk, in order.
 	ResizeIDs []string
-	Fail      map[string]error
-	Ver       string
-	paused    map[string]bool // vm.info says Paused between a pause and a resume
+	// OnPowerButton runs at each PowerButton that did not fail.
+	OnPowerButton func(sock string)
+	Fail          map[string]error
+	Ver           string
+	paused        map[string]bool // vm.info says Paused between a pause and a resume
 }
 
 func (f *Fake) record(op, sock string) error {
@@ -460,6 +537,15 @@ func (f *Fake) record(op, sock string) error {
 	defer f.mu.Unlock()
 	f.Calls = append(f.Calls, op+" "+sock)
 	return f.Fail[op]
+}
+
+// PowerButton is recorded; OnPowerButton is the guest that hears it.
+func (f *Fake) PowerButton(_ context.Context, sock string) error {
+	err := f.record("power-button", sock)
+	if err == nil && f.OnPowerButton != nil {
+		f.OnPowerButton(sock)
+	}
+	return err
 }
 
 func (f *Fake) Shutdown(_ context.Context, sock string) error {
@@ -525,4 +611,7 @@ func (f *Fake) Info(_ context.Context, sock string) (json.RawMessage, error) {
 	}
 	return json.RawMessage(`{"state":"Running"}`), nil
 }
-func (f *Fake) Version(context.Context) (string, error) { return f.Ver, nil }
+func (f *Fake) Version(context.Context) (string, error) { return ShortVersion(f.Ver), nil }
+func (f *Fake) RunningVersion(context.Context, string) (string, error) {
+	return ShortVersion(f.Ver), nil
+}

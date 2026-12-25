@@ -17,19 +17,21 @@ Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-froze
 
 You see a paused or frozen machine's threads in the rail, mobile inbox and command palette on every device. Selecting one or `/workspace/<machine>?thread=<id>` brings that machine back. You see **Resume** on a paused machine, **Thaw** on a frozen one and **Start** on a stopped one.
 
-Click **New machine** to get the Projects page's form: you pick a name and size, and a [GitHub](/docs/connectors-github) repository to clone.
+Click **New machine** to get the Projects page's form: a name, a size, and a [GitHub](/docs/connectors-github) repository to clone.
 
-You get Workspace updates without a restart once turns, terminals and browser views finish, or when a paused or frozen machine comes back.
+You get Workspace updates while your agents work: turns, cards and queued messages go on, and your agents' servers stay up. An Antigravity turn finishes first.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**, and filter inline. On a phone, the title lists one group or machine.
 
-A row keeps its place while its agent works; drag to move it. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click`, or **Select** to mark done, group, or delete several at once. Drag a selection onto a group to move all of it there.
+A row keeps its place while its agent works; drag to move it. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click`, or **Select** to mark done, group, or delete several at once. Drag a selection onto a group.
 
-Pick **Subscribe** in a thread's menu for a chime when it stops or waits for you; it sends no [notification](/docs/notifications).
+Pick **Subscribe** in a thread's menu for a chime when it stops or waits for you, without a [notification](/docs/notifications).
 
-Your groups, sidebar view, read status, chat font size and default model sync across your devices; prompt drafts and panel widths stay on each device.
+Your groups, sidebar view, read status, chat font size and default model sync across your devices; drafts and panel widths stay on each.
 
-New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** and **Plan only** anytime, including mid-turn.
+New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** (edits, commands, fetches, MCP calls) and **Plan only**, even mid-turn.
+
+In Claude Code, Codex, Gemini CLI and OpenCode, the mode wins over what you allowed there. What you denied stays denied, in **YOLO** too.
 
 **Regenerate title** refreshes a generated title; your renames stay.
 
@@ -37,11 +39,11 @@ You attach up to 50 MB per file and 512 MB per machine in chat; unreferenced fil
 
 ## Context and compaction
 
-You see how full the agent's context is in the composer, as the agent reports it. Click it to compact, when the agent can; `/compact` does the same.
+The composer shows how full the context is; click it, or send `/compact`, to compact.
 
 While an agent compacts, the thread says so. You keep typing and queueing; **Stop** ends it with the context unchanged.
 
-After it, you find a line in the thread where it happened, with the sizes and the summary when the agent gives them. A failed or stopped compaction says so there.
+After it, you find a line in the thread with the sizes and summary the agent gives, or that it failed or stopped.
 
 ## Usage limits
 
@@ -87,7 +89,7 @@ Click any `file://` link, tool path, edited-file pill or repo path (or press `�
 
 You answer, hold or dismiss `repose-ask` questions, secret prompts and [connector](/docs/connectors) grants in the inbox.
 
-Structured mid-turn questions from `agy`, `claude`, `codex`, `gemini` or `opencode` open an interactive card in the thread, mobile inbox and Machine Access tab.
+Questions in mid-turn from `agy`, `claude`, `codex`, `gemini` or `opencode` open an interactive card in the thread, mobile inbox and Machine Access tab.
 
 Questions pause even in **YOLO** mode.
 

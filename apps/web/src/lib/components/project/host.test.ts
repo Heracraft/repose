@@ -12,6 +12,7 @@ import {
 	ownHostName,
 	projectHostLabel,
 	projectRowReason,
+	baseDownloadText,
 	waitingForHostText
 } from './host';
 
@@ -88,6 +89,22 @@ describe('offlineHostText', () => {
 		expect(fleet).toBeTruthy();
 		expect(fleet).not.toContain('host-02');
 		expect(fleet).not.toMatch(/\d/);
+	});
+});
+
+describe('a create waiting for Ubuntu to reach its host (I-2677)', () => {
+	it('names the host and how far it is, on the row too, and only while it waits', () => {
+		const p = {
+			state: 'creating' as const,
+			last_error: null,
+			host_name: 'mini',
+			base_download: { percent: 62 }
+		};
+		expect(baseDownloadText(p)).toContain('mini');
+		expect(baseDownloadText(p)).toContain('62%');
+		expect(projectRowReason(p)).toBe(baseDownloadText(p));
+		expect(baseDownloadText({ ...p, state: 'running' })).toBe('');
+		expect(baseDownloadText({ state: 'creating' })).toBe('');
 	});
 });
 
@@ -217,7 +234,8 @@ describe('isProjectUUID and disk pool row reasons (ENG-432, ENG-448)', () => {
 		expect(
 			projectRowReason({
 				state: 'stopped',
-				last_error: 'disk_stopped: your host box ran out of disk space. `repose start app` starts it'
+				last_error:
+					'disk_stopped: your host box ran out of disk space. `repose start app` starts it'
 			})
 		).toContain('out of disk space');
 	});

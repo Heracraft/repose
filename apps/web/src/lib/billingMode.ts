@@ -45,7 +45,7 @@ export interface BillingFacts {
 export function billingMode({ me, billing, off }: BillingFacts, now = Date.now()): BillingMode {
 	if (off) return 'off';
 	if (!billing || !me) return 'unknown';
-	const status = me.billing.status;
+	const status = me.billing?.status;
 	if (status === 'exempt') return 'exempt';
 	if (status === 'suspended') return 'suspended';
 	const sub = billing.subscription;
@@ -56,12 +56,13 @@ export function billingMode({ me, billing, off }: BillingFacts, now = Date.now()
 		if (sub.status === 'trialing') return 'trial';
 		return 'active';
 	}
-	const pass = billing.pass ?? me.billing.pass;
+	const pass = billing.pass ?? me.billing?.pass;
 	if (pass?.active && new Date(pass.ends_at).getTime() > now) return 'pass';
 	const w = billing.waitlist;
 	if (w?.hold_until && new Date(w.hold_until).getTime() > now) return 'held';
 	if (w) return 'waitlist';
-	if (billing.plans.length > 0 && !billing.plans.some((p) => p.available)) return 'full';
+	const plans = Array.isArray(billing.plans) ? billing.plans : [];
+	if (plans.length > 0 && !plans.some((p) => p.available)) return 'full';
 	return 'none';
 }
 
@@ -71,7 +72,8 @@ const utcShortDay = (iso: string) =>
 /** The plan's name, "Pro", from the api's plans. */
 function planName(billing: Billing, id: string | null | undefined): string {
 	if (!id) return '';
-	return billing.plans.find((p) => p.id === id)?.name ?? id.charAt(0).toUpperCase() + id.slice(1);
+	const plans = Array.isArray(billing.plans) ? billing.plans : [];
+	return plans.find((p) => p.id === id)?.name ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
 
 export interface FooterLines {
@@ -148,7 +150,7 @@ export function footerLines(
 		case 'suspended':
 			return plan('Suspended', true, 'err');
 		case 'active': {
-			const limit = billing.usage.memory_gb;
+			const limit = billing.usage?.memory_gb;
 			if (!limit) return plan(`${sizeGB(runningGB)} running`);
 			const over = runningGB > limit ? ' · over' : '';
 			return plan(`${sizeGB(runningGB)} of ${sizeGB(limit)} running${over}`);

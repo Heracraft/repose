@@ -27,6 +27,7 @@ import (
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	gworkspace "github.com/heracraft/repose/internal/guestd/workspace"
+	"github.com/heracraft/repose/internal/testagents"
 	"github.com/heracraft/repose/internal/workspaceupdate"
 )
 
@@ -141,7 +142,7 @@ func main() {
 }
 
 func TestMain(m *testing.M) {
-	code := m.Run()
+	code := testagents.Run(m)
 	if bins.dir != "" {
 		_ = os.RemoveAll(bins.dir)
 	}

@@ -205,9 +205,9 @@ func TestThawKeepsTheSaveWhenTheKeyIsNotUnwrapped(t *testing.T) {
 	}
 }
 
-// A save whose key does not match its record can never be read: the wake
-// removes it and stops the machine, said why, so its next start boots it.
-func TestThawOfAnUnreadableSaveStopsTheMachine(t *testing.T) {
+// A save hostd cannot read is kept and named to the owner, whose stop
+// removes it (I-2733).
+func TestThawOfAnUnreadableSaveKeepsIt(t *testing.T) {
 	fh := newFreezeHarness(t)
 	fh.create(gid1)
 	fh.pauseOK(gid1)
@@ -221,12 +221,15 @@ func TestThawOfAnUnreadableSaveStopsTheMachine(t *testing.T) {
 	if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
 		t.Fatal("wake answered ok for an unreadable save")
 	}
-	g := fh.guest(gid1)
-	if g.State != StateStopped || g.Reason != ReasonRestSaveLost || g.Resting != nil {
+	if g := fh.guest(gid1); g.State != StateRunning || !fh.m.restSaved(g) || !fh.img.has(restImageName(gid1)) {
 		t.Fatalf("state %s reason %q resting %v", g.State, g.Reason, g.Resting)
 	}
+	if n := fh.unwokenTold(gid1); n != 1 {
+		t.Fatalf("the owner was told %d times", n)
+	}
+	fh.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1, TimeoutS: 1}))
 	if fh.img.has(restImageName(gid1)) || fh.restRecord(gid1) != nil {
-		t.Fatal("the unreadable save was left behind")
+		t.Fatal("the save outlived its owner's stop")
 	}
 }
 
@@ -507,11 +510,45 @@ func TestSnapshotOfAFrozenMachineDoesNotThaw(t *testing.T) {
 	}
 }
 
-// cr-idle P2-2: the thaw makes the park's checks. A hypervisor that
-// changed version since the freeze, or a guest volume that changed, loses
-// the save and stops the machine rather than restoring old memory.
+// A save opens on the hypervisor that wrote it and on a newer one. An
+// older one keeps the save until the host has the newer one again. A
+// record that names no version is 53.0's, so filling the version in loses
+// no machine that was frozen before (I-2695).
+func TestThawByHypervisorVersion(t *testing.T) {
+	for _, c := range []struct {
+		wrote, now string
+		opens      bool
+	}{{"v53.0", "v53.0", true}, {"v53.0", "v54.1", true}, {"", "v53.0", true}, {"", "v55.0", true}, {"v54.0", "v53.0", false}, {"", "v52.0", false}} {
+		fh := newFreezeHarness(t)
+		fh.chc.Ver = "cloud-hypervisor " + c.wrote
+		fh.create(gid1)
+		fh.pauseOK(gid1)
+		fh.pastFreezeLine(gid1)
+		fh.m.SaveRests(context.Background())
+		if r := fh.restRecord(gid1); r.Hypervisor != strings.TrimPrefix(c.wrote, "v") || r.CHVersion != "" { // the old field would cost a rolled back hostd the save
+			t.Fatalf("recorded %q and %q for %q", r.Hypervisor, r.CHVersion, c.wrote)
+		}
+		fh.chc.Ver = "cloud-hypervisor " + c.now
+		r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+		if r.GetOk() != c.opens {
+			t.Fatalf("%q by %q: ok %v", c.wrote, c.now, r.GetOk())
+		}
+		if c.opens {
+			continue
+		}
+		if !strings.Contains(r.GetError().GetMessage(), errNewerSave.Error()) || !fh.m.restSaved(fh.guest(gid1)) {
+			t.Fatalf("%q by %q: %q, save kept %v", c.wrote, c.now, r.GetError().GetMessage(), fh.m.restSaved(fh.guest(gid1)))
+		}
+		fh.chc.Ver = "cloud-hypervisor v54.0"
+		fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+	}
+}
+
+// cr-idle P2-2: the thaw makes the park's checks. A guest volume that
+// changed since the freeze is not given its old memory, which would break
+// the disk. The save is kept: its owner decides.
 func TestThawRefusesAStaleSave(t *testing.T) {
-	for _, change := range []string{"hypervisor", "volume"} {
+	for _, change := range []string{"volume"} {
 		fh := newFreezeHarness(t)
 		fh.create(gid1)
 		fh.pauseOK(gid1)
@@ -521,30 +558,26 @@ func TestThawRefusesAStaleSave(t *testing.T) {
 			t.Fatal("no volume fingerprint recorded at the freeze")
 		}
 		switch change {
-		case "hypervisor":
-			fh.chc.Ver = "cloud-hypervisor v54.0.0"
 		case "volume":
 			fh.setFingerprint(gid1, "sb-2")
 		}
 		if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
 			t.Fatalf("%s changed: the thaw went ahead", change)
 		}
-		if g := fh.guest(gid1); g.State != StateStopped || g.Reason != ReasonRestSaveLost {
+		if g := fh.guest(gid1); !fh.m.restSaved(g) || fh.unitActive(gid1) {
 			t.Fatalf("%s changed: %s %q", change, g.State, g.Reason)
 		}
 	}
 }
 
-// cr-idle P2-6 and pass 2 P2-B: only a key Key Vault no longer has (404)
-// or has disabled loses the save, at once, with the reason. A 403 or 400
-// (often a missing access policy for the host's identity, which an
-// operator can fix) and a wrong key file keep the save, and the wake
-// says plainly that it waits for its server's key.
-func TestThawKeepsOrLosesTheSaveByTheKeyError(t *testing.T) {
+// No answer about a save's key loses the save (I-2733): a disabled or
+// deleted key can be given back too. Where an operator can fix it the wake
+// says that it waits for its server's key (cr-idle P2-6).
+func TestThawKeepsTheSaveWhateverTheKeyError(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		err  error
-		lost bool
+		gone bool
 	}{
 		{"404", &azcore.ResponseError{StatusCode: 404, ErrorCode: "KeyNotFound"}, true},
 		{"403 disabled", &azcore.ResponseError{StatusCode: 403, ErrorCode: "Forbidden", RawResponse: &http.Response{StatusCode: 403, Status: "403 Operation unwrapKey is not allowed on a disabled key"}}, true},
@@ -552,16 +585,16 @@ func TestThawKeepsOrLosesTheSaveByTheKeyError(t *testing.T) {
 		{"400", &azcore.ResponseError{StatusCode: 400, ErrorCode: "BadParameter"}, false},
 		{"wrong key file", rsa.ErrDecryption, false},
 	} {
-		t.Run(c.name, func(t *testing.T) { thawWithKeyError(t, c.err, c.lost) })
+		t.Run(c.name, func(t *testing.T) { thawWithKeyError(t, c.err, c.gone) })
 	}
 }
 
-func thawWithKeyError(t *testing.T, keyErr error, lost bool) {
+func thawWithKeyError(t *testing.T, keyErr error, gone bool) {
 	c := struct {
 		name string
 		err  error
-		lost bool
-	}{t.Name(), keyErr, lost}
+		gone bool
+	}{t.Name(), keyErr, gone}
 	{
 		fh := newFreezeHarness(t)
 		fh.create(gid1)
@@ -574,16 +607,10 @@ func thawWithKeyError(t *testing.T, keyErr error, lost bool) {
 			t.Fatalf("%s: wake answered ok", c.name)
 		}
 		g := fh.guest(gid1)
-		if c.lost {
-			if g.State != StateStopped || g.Reason != ReasonRestSaveLost || fh.img.has(restImageName(gid1)) {
-				t.Fatalf("%s: state %s %q, volume left %v; want the save lost", c.name, g.State, g.Reason, fh.img.has(restImageName(gid1)))
-			}
-			return
-		}
 		if g.State != StateRunning || !fh.m.restSaved(g) || !fh.img.has(restImageName(gid1)) {
 			t.Fatalf("%s: state %s %q, saved %v; want the save kept", c.name, g.State, g.Reason, fh.m.restSaved(g))
 		}
-		if msg := r.GetError().GetMessage(); !strings.Contains(msg, "waits for its server's key") {
+		if msg := r.GetError().GetMessage(); !c.gone && !strings.Contains(msg, "waits for its server's key") {
 			t.Fatalf("%s: message %q", c.name, msg)
 		}
 	}
@@ -592,14 +619,14 @@ func thawWithKeyError(t *testing.T, keyErr error, lost bool) {
 // cr-idle P2-3: hostd gone during vm.snapshot. The VM was snapshotted and
 // must not be resumed (I-652): at the next start the freeze is finished
 // into the still-mounted volume, or, where that cannot be done, the
-// machine stops.
+// machine rests paused and its wake saves it anew first.
 func TestSettleFinishesAFreezeCutShort(t *testing.T) {
 	for _, mounted := range []bool{true, false} {
 		fh := newFreezeHarness(t)
 		fh.create(gid1)
 		fh.pauseOK(gid1)
 		rec := &park.Record{GuestID: gid1, State: restSnapshotting, Class: fh.guest(gid1).Class,
-			Closure: fh.guest(gid1).SystemClosure, VolumeBytes: fh.guest(gid1).VolumeBytes, CHVersion: fh.chc.Ver,
+			Closure: fh.guest(gid1).SystemClosure, VolumeBytes: fh.guest(gid1).VolumeBytes, Hypervisor: fh.chc.Ver,
 			KeyID: "v1", WrappedKey: []byte{1}, KeyCheck: "x"}
 		if err := fh.m.restRecords().Put(rec); err != nil {
 			t.Fatal(err)
@@ -620,8 +647,15 @@ func TestSettleFinishesAFreezeCutShort(t *testing.T) {
 		if mounted && (!fh.m.restSaved(g) || fh.unitActive(gid1) || g.State != StateRunning) {
 			t.Fatalf("finished freeze: state %s saved %v active %v", g.State, fh.m.restSaved(g), fh.unitActive(gid1))
 		}
-		if !mounted && (g.State != StateStopped || g.Reason != ReasonFreezeFailed) {
+		if mounted {
+			continue
+		}
+		if g.State != StateRunning || g.Resting == nil || !fh.unitActive(gid1) {
 			t.Fatalf("unfinishable freeze: state %s %q", g.State, g.Reason)
+		}
+		fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+		if argv := strings.Join(fh.unitArgv(gid1), " "); !strings.Contains(argv, "--restore") || fh.guest(gid1).Resting != nil {
+			t.Fatalf("woken without its save: %s", argv)
 		}
 	}
 }
@@ -1281,5 +1315,40 @@ func TestTightHostThawWaitsForInFlightFreeze(t *testing.T) {
 	}
 	if !fh.unitActive(gid1) || fh.unitActive(gid2) {
 		t.Fatalf("post-swap units: gid1=%v gid2=%v, want true/false", fh.unitActive(gid1), fh.unitActive(gid2))
+	}
+}
+
+// I-2679: a machine whose nudge hangs holds neither its own thaw nor
+// another machine's.
+func TestHungNudgeHoldsNoThaw(t *testing.T) {
+	fh := newFreezeHarness(t)
+	release := make(chan struct{})
+	defer close(release)
+	hung := make(chan struct{}, 2)
+	fh.gopts.OnExec = func(argv []string) *guestdv1.ExecResult {
+		if argv[0] == "python3" {
+			hung <- struct{}{}
+			<-release
+		}
+		return &guestdv1.ExecResult{}
+	}
+	for _, id := range []string{gid1, gid2} {
+		fh.create(id)
+		fh.mustOK(cmd(&hostdv1.FreezeGuest{GuestId: id, Reason: "user"}))
+	}
+	for _, id := range []string{gid1, gid2} {
+		done := make(chan *hostdv1.Result, 1)
+		go func() {
+			done <- fh.m.Execute(context.Background(), cmd(&hostdv1.WakeGuest{GuestId: id, Reason: "cli"}))
+		}()
+		select {
+		case r := <-done:
+			if !r.Ok {
+				t.Fatalf("thaw of %s: %+v", id, r.Error)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the thaw of %s waits for a hung nudge", id)
+		}
+		<-hung
 	}
 }

@@ -2006,8 +2006,11 @@ type PingResult struct {
 	WorkspaceVersion string                 `protobuf:"bytes,5,opt,name=workspace_version,json=workspaceVersion,proto3" json:"workspace_version,omitempty"` // installed repose-workspace version
 	WorkspaceSha256  string                 `protobuf:"bytes,6,opt,name=workspace_sha256,json=workspaceSha256,proto3" json:"workspace_sha256,omitempty"`    // hex SHA-256 of /usr/local/bin/repose-workspace
 	ClockSet         bool                   `protobuf:"varint,7,opt,name=clock_set,json=clockSet,proto3" json:"clock_set,omitempty"`                        // true when Ping.clock_unix_ns was applied (I-2353)
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The core layer this guestd was started from (DECISIONS I-2688): empty
+	// when it runs from the base image's own files.
+	LayerVersion  string `protobuf:"bytes,8,opt,name=layer_version,json=layerVersion,proto3" json:"layer_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PingResult) Reset() {
@@ -2087,6 +2090,13 @@ func (x *PingResult) GetClockSet() bool {
 		return x.ClockSet
 	}
 	return false
+}
+
+func (x *PingResult) GetLayerVersion() string {
+	if x != nil {
+		return x.LayerVersion
+	}
+	return ""
 }
 
 type SwitchResult struct {
@@ -3912,7 +3922,7 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x0fdrain_timeout_s\x18\x03 \x01(\rR\rdrainTimeoutS\"5\n" +
 	"\x05Error\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xeb\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\x90\x02\n" +
 	"\n" +
 	"PingResult\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x19\n" +
@@ -3921,7 +3931,8 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\bfeatures\x18\x04 \x03(\tR\bfeatures\x12+\n" +
 	"\x11workspace_version\x18\x05 \x01(\tR\x10workspaceVersion\x12)\n" +
 	"\x10workspace_sha256\x18\x06 \x01(\tR\x0fworkspaceSha256\x12\x1b\n" +
-	"\tclock_set\x18\a \x01(\bR\bclockSet\"e\n" +
+	"\tclock_set\x18\a \x01(\bR\bclockSet\x12#\n" +
+	"\rlayer_version\x18\b \x01(\tR\flayerVersion\"e\n" +
 	"\fSwitchResult\x12\x1a\n" +
 	"\brebooted\x18\x01 \x01(\bR\brebooted\x12!\n" +
 	"\fneeds_reboot\x18\x02 \x01(\bR\vneedsReboot\x12\x16\n" +

@@ -1,11 +1,10 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
-	import { restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type { AttachmentRef } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import LightboxShell from '../shell/LightboxShell.svelte';
 
 	let {
 		images,
@@ -19,26 +18,6 @@
 		onClose: () => void;
 	} = $props();
 
-	let previouslyFocusedEl: HTMLElement | null =
-		typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-			? document.activeElement
-			: null;
-
-	function closeWithFocusRestore(): void {
-		const target = previouslyFocusedEl;
-		previouslyFocusedEl = null;
-		onClose();
-		requestAnimationFrame(() => {
-			restoreOverlayFocus(target);
-		});
-	}
-
-	$effect(() => {
-		return transientOverlayRegistry.register(() => closeWithFocusRestore());
-	});
-
-	let closeBtnEl = $state<HTMLButtonElement | null>(null);
-	let dialogEl = $state<HTMLDivElement | null>(null);
 	let imgError = $state(false);
 
 	let safeIndex = $derived(
@@ -103,210 +82,99 @@
 		index = (safeIndex + delta + images.length) % images.length;
 	}
 
-	function handleCaptureKeyDown(e: KeyboardEvent): void {
-		if (e.key === 'Escape') {
-			e.preventDefault();
-			e.stopImmediatePropagation();
-			closeWithFocusRestore();
-			return;
-		}
+	function handleKeyDown(e: KeyboardEvent): void {
 		if (e.key === 'ArrowLeft') {
 			e.preventDefault();
 			e.stopImmediatePropagation();
 			step(-1);
-			return;
-		}
-		if (e.key === 'ArrowRight') {
+		} else if (e.key === 'ArrowRight') {
 			e.preventDefault();
 			e.stopImmediatePropagation();
 			step(1);
-			return;
-		}
-		if (e.key === 'Tab' && dialogEl) {
-			const focusables = Array.from(
-				dialogEl.querySelectorAll<HTMLElement>(
-					'a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])'
-				)
-			).filter((el) => el.offsetParent !== null);
-			if (focusables.length === 0) return;
-			const first = focusables[0];
-			const last = focusables[focusables.length - 1];
-			const active = document.activeElement as HTMLElement | null;
-			if (e.shiftKey) {
-				if (!active || active === first || !dialogEl.contains(active)) {
-					e.preventDefault();
-					last.focus();
-				}
-			} else if (!active || active === last || !dialogEl.contains(active)) {
-				e.preventDefault();
-				first.focus();
-			}
 		}
 	}
-
-	$effect(() => {
-		if (typeof window === 'undefined') return;
-		window.addEventListener('keydown', handleCaptureKeyDown, true);
-		return () => {
-			window.removeEventListener('keydown', handleCaptureKeyDown, true);
-		};
-	});
-
-	$effect(() => {
-		requestAnimationFrame(() => {
-			closeBtnEl?.focus();
-		});
-	});
 </script>
 
 {#if current}
-	<div class="lb-backdrop" role="presentation">
-		<button
-			type="button"
-			class="lb-scrim"
-			aria-label="Close image preview"
-			onclick={closeWithFocusRestore}
-		></button>
+	<LightboxShell
+		ariaLabel={current.name}
+		closeAriaLabel="Close image preview"
+		{onClose}
+		onKeyDown={handleKeyDown}
+		class="lb-dialog"
+	>
+		{#snippet title()}
+			<span class="lb-name">{current.name}</span>
+			{#if metaText}
+				<span class="lb-meta ws-tabular">{metaText}</span>
+			{/if}
+		{/snippet}
 
-		<div
-			bind:this={dialogEl}
-			class="lb-dialog"
-			role="dialog"
-			aria-modal="true"
-			aria-label={current.name}
-		>
-			<header class="lb-head">
-				<div class="lb-title-group">
-					<span class="lb-name">{current.name}</span>
-					{#if metaText}
-						<span class="lb-meta ws-tabular">{metaText}</span>
-					{/if}
+		{#snippet actions()}
+			{#if downloadHref}
+				<!-- eslint-disable svelte/no-navigation-without-resolve -- attachment API download URL, not an app route -->
+				<a
+					class="lb-icon-btn ws-interactive"
+					href={downloadHref}
+					download={current.name}
+					title="Download"
+					aria-label={`Download ${current.name}`}
+					onclick={handleDownloadClick}
+				>
+					<Icons name="download" size={14} />
+				</a>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			{/if}
+		{/snippet}
+
+		<div class="lb-stage-inner">
+			{#if images.length > 1}
+				<button
+					type="button"
+					class="lb-nav lb-nav--prev ws-interactive"
+					aria-label="Previous image"
+					onclick={() => step(-1)}
+				>
+					<Icons name="chevron-left" size={16} />
+				</button>
+			{/if}
+
+			{#if src && !imgError}
+				<img
+					class="lb-img"
+					{src}
+					alt={current.name}
+					onerror={() => {
+						imgError = true;
+					}}
+				/>
+			{:else}
+				<div class="lb-unavailable" role="status">
+					<Icons name="file" size={20} />
+					<span>Image unavailable</span>
 				</div>
+			{/if}
 
-				<div class="lb-actions">
-					{#if downloadHref}
-						<!-- eslint-disable svelte/no-navigation-without-resolve -- attachment API download URL, not an app route -->
-						<a
-							class="lb-icon-btn ws-interactive"
-							href={downloadHref}
-							download={current.name}
-							title="Download"
-							aria-label={`Download ${current.name}`}
-							onclick={handleDownloadClick}
-						>
-							<Icons name="download" size={14} />
-						</a>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
-					{/if}
-					<button
-						bind:this={closeBtnEl}
-						type="button"
-						class="lb-icon-btn ws-interactive"
-						title="Close (Esc)"
-						aria-label="Close"
-						onclick={closeWithFocusRestore}
-					>
-						<Icons name="x" size={15} />
-					</button>
-				</div>
-			</header>
-
-			<div class="lb-stage">
-				{#if images.length > 1}
-					<button
-						type="button"
-						class="lb-nav lb-nav--prev ws-interactive"
-						aria-label="Previous image"
-						onclick={() => step(-1)}
-					>
-						<Icons name="chevron-left" size={16} />
-					</button>
-				{/if}
-
-				{#if src && !imgError}
-					<img
-						class="lb-img"
-						{src}
-						alt={current.name}
-						onerror={() => {
-							imgError = true;
-						}}
-					/>
-				{:else}
-					<div class="lb-unavailable" role="status">
-						<Icons name="file" size={20} />
-						<span>Image unavailable</span>
-					</div>
-				{/if}
-
-				{#if images.length > 1}
-					<button
-						type="button"
-						class="lb-nav lb-nav--next ws-interactive"
-						aria-label="Next image"
-						onclick={() => step(1)}
-					>
-						<Icons name="chevron-right" size={16} />
-					</button>
-				{/if}
-			</div>
+			{#if images.length > 1}
+				<button
+					type="button"
+					class="lb-nav lb-nav--next ws-interactive"
+					aria-label="Next image"
+					onclick={() => step(1)}
+				>
+					<Icons name="chevron-right" size={16} />
+				</button>
+			{/if}
 		</div>
-	</div>
+	</LightboxShell>
 {/if}
 
 <style>
-	.lb-backdrop {
-		position: fixed;
-		inset: 0;
-		z-index: 90;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 20px;
-	}
-
-	.lb-scrim {
-		position: fixed;
-		inset: 0;
-		border: 0;
-		padding: 0;
-		background: var(--ws-modal-scrim);
-		cursor: default;
-	}
-
-	.lb-dialog {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
+	:global(.lb-dialog) {
+		width: auto;
 		max-width: min(92vw, 1080px);
 		max-height: 88dvh;
 		min-width: min(320px, 92vw);
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-lg);
-		background: var(--ws-elevated-bg);
-		box-shadow: var(--ws-pop-shadow);
-		overflow: hidden;
-	}
-
-	.lb-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-		height: 44px;
-		padding: 0 10px 0 14px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-elevated-bg);
-		flex: none;
-	}
-
-	.lb-title-group {
-		display: flex;
-		align-items: baseline;
-		gap: 8px;
-		min-width: 0;
-		flex: 1 1 auto;
 	}
 
 	.lb-name {
@@ -325,19 +193,13 @@
 		flex: none;
 	}
 
-	.lb-actions {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		flex: none;
-	}
-
 	.lb-icon-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 32px;
-		height: 32px;
+		width: 30px;
+		height: 30px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -346,16 +208,15 @@
 		cursor: pointer;
 	}
 
-	.lb-stage {
+	.lb-stage-inner {
 		position: relative;
 		display: flex;
 		align-items: center;
 		justify-content: center;
+		width: 100%;
 		min-height: 200px;
 		padding: 12px;
-		border: 0;
-		background: var(--ws-elevated-bg);
-		overflow: hidden;
+		box-sizing: border-box;
 	}
 
 	.lb-img {
@@ -388,21 +249,24 @@
 		height: 36px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		box-shadow: var(--ws-elevated-shadow);
 		cursor: pointer;
 		z-index: 2;
 	}
+
 	@media (hover: hover) and (pointer: fine) {
 		.lb-icon-btn:hover {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 		}
 		.lb-nav:hover {
+			background: var(--ws-control-hover-bg);
 			border-color: var(--ws-border-hover);
 		}
 	}
+
 	.lb-nav--prev {
 		left: 12px;
 	}
@@ -410,23 +274,13 @@
 		right: 12px;
 	}
 
-	@media (max-width: 767.98px) {
-		.lb-backdrop {
-			padding: 10px;
-		}
-		.lb-head {
-			height: 52px;
-			padding: 0 6px 0 12px;
-		}
-		.lb-icon-btn {
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
+	@media (pointer: coarse) {
+		.lb-icon-btn::after {
+			content: '';
+			position: absolute;
+			inset: -7px;
 		}
 		.lb-nav {
-			min-width: 44px;
-			min-height: 44px;
 			width: 44px;
 			height: 44px;
 		}

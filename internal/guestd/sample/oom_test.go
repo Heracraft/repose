@@ -135,6 +135,115 @@ func TestOOMKeystrokePath(t *testing.T) {
 	}
 }
 
+// I-2625 on a fixture /proc: the Workspace daemon and each agent it runs get
+// OOMProtected, Gemini CLI's node and an agent under a shell included; what
+// an agent started (an MCP server, a test, a second claude), a command the
+// daemon ran, and a node dev server under a shell go back to 0; a value
+// Chromium raised is kept; a repose-workspace that is not the service's is
+// not protected; a second pass writes nothing.
+func TestOOMWorkspace(t *testing.T) {
+	procs := []fakeProc{
+		{pid: 10, ppid: 1, comm: "systemd", uid: 1000},
+		{pid: 20, ppid: 1, comm: "repose-workspac", uid: 1000, exe: "repose-workspace"},
+		{pid: 30, ppid: 20, comm: "claude", uid: 1000, exe: "claude"},
+		{pid: 31, ppid: 30, comm: "repose-mcp", uid: 1000, exe: "repose-hook"},
+		{pid: 32, ppid: 30, comm: "bash", uid: 1000},
+		{pid: 33, ppid: 32, comm: "guest.test", uid: 1000},
+		{pid: 34, ppid: 32, comm: "chrome-headless", uid: 1000},
+		{pid: 35, ppid: 32, comm: "claude", uid: 1000, exe: "claude"},
+		{pid: 40, ppid: 20, comm: "codex", uid: 1000, exe: "codex"},
+		{pid: 50, ppid: 20, comm: "MainThread", uid: 1000, exe: "node"},
+		{pid: 51, ppid: 50, comm: "MainThread", uid: 1000, exe: "node"},
+		{pid: 60, ppid: 20, comm: "bash", uid: 1000},
+		{pid: 61, ppid: 60, comm: "MainThread", uid: 1000, exe: "node"},
+		{pid: 62, ppid: 60, comm: "opencode", uid: 1000, exe: "opencode"},
+		{pid: 63, ppid: 62, comm: "opencode", uid: 1000, exe: "opencode"}, // its server
+		{pid: 64, ppid: 63, comm: "bash", uid: 1000},
+		{pid: 65, ppid: 64, comm: "opencode", uid: 1000, exe: "opencode"}, // one its command started
+		{pid: 70, ppid: 20, comm: "git", uid: 1000, exe: "git"},
+		{pid: 80, ppid: 10, comm: "repose-workspac", uid: 1000, exe: "repose-workspace"},
+		{pid: 81, ppid: 80, comm: "claude", uid: 1000, exe: "claude"},
+		// Gemini CLI again under a holder: 91 waits for 92, which is the real
+		// one, and 93 is a node MCP server of its own.
+		{pid: 90, ppid: 10, comm: "repose-hold", uid: 1000, exe: "repose-hold"},
+		{pid: 91, ppid: 90, comm: "MainThread", uid: 1000, exe: "node"},
+		{pid: 92, ppid: 91, comm: "MainThread", uid: 1000, exe: "node"},
+		{pid: 93, ppid: 92, comm: "MainThread", uid: 1000, exe: "node"},
+		// A program of the person's with a holder's name.
+		{pid: 95, ppid: 60, comm: "repose-hold", uid: 1000},
+	}
+	r, p := newProcFixture(t, procs)
+	const user = "0::/user.slice/user-1000.slice/user@1000.service/"
+	for pid, cgroup := range map[int]string{90: user + "repose.slice/repose-agents.slice/repose-agent-gemini-1a2b.scope", 95: user + "tmux.service"} {
+		if err := os.WriteFile(filepath.Join(p.ProcPID(fmt.Sprint(pid)), "cgroup"), []byte(cgroup+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pid, stdin := range map[int]string{91: "pipe:[7]", 92: "pipe:[7]", 93: "pipe:[8]"} {
+		fd := filepath.Join(p.ProcPID(fmt.Sprint(pid)), "fd")
+		if err := os.Mkdir(fd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(stdin, filepath.Join(fd, "0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Everything forked from the daemon inherited its -800.
+	want := map[int]int{10: OOMUserManager, 20: OOMProtected, 30: OOMProtected, 31: 0, 32: 0, 33: 0, 34: 300, 35: 0,
+		40: OOMProtected, 50: OOMProtected, 51: 0, 60: 0, 61: 0, 62: OOMProtected, 63: OOMProtected, 64: 0, 65: 0, 70: 0, 80: 0, 81: 0,
+		90: OOMProtected, 91: OOMProtected, 92: OOMProtected, 93: 0, 95: 0}
+	for pid := range want {
+		v := "-800\n"
+		switch pid {
+		case 20, 30:
+			v = "0\n" // as on a machine whose guestd did not do this yet
+		case 34:
+			v = "300\n"
+		}
+		if err := os.WriteFile(filepath.Join(p.ProcPID(fmt.Sprint(pid)), "oom_score_adj"), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	children, ok := r.childIndex()
+	if !ok {
+		t.Fatal("no child index")
+	}
+	r.applyOOM(1000, r.workspacePIDs(1000, children), nil)
+	for pid, w := range want {
+		b, _ := os.ReadFile(filepath.Join(p.ProcPID(fmt.Sprint(pid)), "oom_score_adj"))
+		if got := strings.TrimSpace(string(b)); got != fmt.Sprint(w) {
+			t.Errorf("pid %d oom_score_adj = %s, want %d", pid, got, w)
+		}
+	}
+	if again := r.applyOOM(1000, r.workspacePIDs(1000, children), nil); len(again) != 0 {
+		t.Errorf("second pass wrote %+v", again)
+	}
+}
+
+// A refresh protects a Workspace agent that no window and no registry
+// record knows (I-2625): I-2584 took Workspace out of the registry, and
+// with it the agents' protection.
+func TestRefreshProtectsWorkspaceAgents(t *testing.T) {
+	uid, _ := sysdep.DevIdentity()
+	w, _, _, _, p := newWatcherFixture(t, []fakeProc{
+		{pid: 20, ppid: 1, comm: "repose-workspac", uid: uid},
+		{pid: 30, ppid: 20, comm: "claude", uid: uid},
+		{pid: 31, ppid: 30, comm: "guest.test", uid: uid},
+	})
+	for _, pid := range []string{"20", "30", "31"} {
+		if err := os.WriteFile(filepath.Join(p.ProcPID(pid), "oom_score_adj"), []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Refresh(t.Context())
+	for pid, want := range map[string]int{"20": OOMProtected, "30": OOMProtected, "31": 0} {
+		b, _ := os.ReadFile(filepath.Join(p.ProcPID(pid), "oom_score_adj"))
+		if got := strings.TrimSpace(string(b)); got != fmt.Sprint(want) {
+			t.Errorf("pid %s oom_score_adj = %s, want %d", pid, got, want)
+		}
+	}
+}
+
 // writeTasks gives a fixture process threads with nice values: tid -> nice.
 func writeTasks(t *testing.T, p sysdep.Paths, pid int, comm string, tasks map[int]int) {
 	t.Helper()
@@ -215,7 +324,7 @@ func TestHerdrServerOOMAndNice(t *testing.T) {
 		t.Fatalf("servers = %v, want 20 only (61 is a client under sshd, 71's systemd is root's)", servers)
 	}
 	children, _ := r.childIndex()
-	agents := r.herdrAgentPIDs(children, servers)
+	agents := r.treeAgentPIDs(children, servers)
 	if len(agents) != 2 || !agents[31] || !agents[51] {
 		t.Fatalf("agents = %v, want 31 (claude) and 51 (gemini), not the node processes", agents)
 	}

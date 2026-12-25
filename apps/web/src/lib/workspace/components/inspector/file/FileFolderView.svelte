@@ -850,7 +850,7 @@
 		height: 24px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-2);
 		cursor: pointer;
 		opacity: 0;

@@ -166,6 +166,25 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-invert-ink: #ffffff;
 	--ws-surface-subtle: #f2f4f7;
 	--ws-surface-muted: #f2f4f7;
+	/* Depth-invariant nested surface & control fills (I-2623 extended to Workspace).
+	   Light stays crisp alabaster/white; dark uses white washes so nested headers,
+	   cards, inputs, chips, and buttons always step UP above their container. */
+	--ws-step-bg: rgba(17, 17, 19, 0.03);
+	--ws-step-bg-strong: rgba(17, 17, 19, 0.055);
+	--ws-card-head-bg: rgba(17, 17, 19, 0.03);
+	--ws-card-head-hover-bg: rgba(17, 17, 19, 0.055);
+	--ws-control-bg: #ffffff;
+	--ws-control-hover-bg: #f2f4f7;
+	--ws-table-head-bg: #f5f6f8;
+	--ws-tab-active-bg: #ffffff;
+	--ws-tab-active-shadow:
+		0 0 0 1px rgba(17, 17, 19, 0.08),
+		0 1px 2px rgba(17, 17, 19, 0.06);
+	--ws-chip-tonal-bg: rgba(17, 17, 19, 0.045);
+	--ws-chip-tonal-hover-bg: rgba(17, 17, 19, 0.08);
+	--ws-palette-row-active-bg: rgba(17, 17, 19, 0.06);
+	--ws-wake-pill-bg: rgba(17, 17, 19, 0.06);
+	--ws-wake-pill-hover-bg: rgba(17, 17, 19, 0.11);
 	--ws-panel-card-bg: #ffffff;
 	--ws-track-bg: #f2f4f7;
 	--ws-seg-track-bg: #f2f4f7;
@@ -450,6 +469,22 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-invert-ink: #08080b;
 		--ws-surface-subtle: #191920;
 		--ws-surface-muted: #191920;
+		--ws-step-bg: rgba(255, 255, 255, 0.035);
+		--ws-step-bg-strong: rgba(255, 255, 255, 0.065);
+		--ws-card-head-bg: rgba(255, 255, 255, 0.04);
+		--ws-card-head-hover-bg: rgba(255, 255, 255, 0.075);
+		--ws-control-bg: rgba(255, 255, 255, 0.045);
+		--ws-control-hover-bg: rgba(255, 255, 255, 0.09);
+		--ws-table-head-bg: #1b1b24;
+		--ws-tab-active-bg: rgba(255, 255, 255, 0.09);
+		--ws-tab-active-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.06),
+			0 1px 2px rgba(0, 0, 0, 0.24);
+		--ws-chip-tonal-bg: rgba(255, 255, 255, 0.06);
+		--ws-chip-tonal-hover-bg: rgba(255, 255, 255, 0.11);
+		--ws-palette-row-active-bg: rgba(255, 255, 255, 0.08);
+		--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
+		--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
 		--ws-panel-card-bg: #131318;
 		--ws-track-bg: #191920;
 		--ws-seg-track-bg: #191920;
@@ -511,16 +546,16 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-inline-code-border: rgba(255, 255, 255, 0.11);
 		--ws-inline-code-ink: #f4f4f6;
 
-		/* Unified theme-adaptive Markdown code block tokens (Dark — lifted cleanly above #0d0d11) */
+		/* Unified theme-adaptive Markdown code block tokens (Dark — body above #0d0d11, header steps UP above body) */
 		--ws-code-bg: #16171e;
-		--ws-code-head-bg: #121319;
+		--ws-code-head-bg: #1d1f28;
 		--ws-code-border: rgba(255, 255, 255, 0.11);
 		--ws-code-head-border: rgba(255, 255, 255, 0.08);
 		--ws-code-lang: #9496a4;
-		--ws-code-copy-bg: #1e2029;
+		--ws-code-copy-bg: #262834;
 		--ws-code-copy-border: rgba(255, 255, 255, 0.15);
 		--ws-code-copy-ink: #d8d9e2;
-		--ws-code-copy-hover-bg: #282b37;
+		--ws-code-copy-hover-bg: #303342;
 		--ws-code-copy-hover-border: rgba(255, 255, 255, 0.25);
 		--ws-code-copy-hover-ink: #f4f4f6;
 
@@ -556,10 +591,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-approval-secondary-ink: #d4d4dc;
 		--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
 		--ws-approval-kbd-ink: #08080b;
-		--ws-approval-seg-bg: #0d0d11;
-		--ws-approval-seg-border: rgba(255, 255, 255, 0.065);
+		--ws-approval-seg-bg: #1a1a22;
+		--ws-approval-seg-border: rgba(255, 255, 255, 0.075);
 		--ws-modal-scrim: rgba(0, 0, 0, 0.66);
-		--ws-modal-track-bg: #0d0d11;
+		--ws-modal-track-bg: #1b1b23;
 		--ws-modal-thumb-bg: #22222b;
 		--ws-modal-thumb-border: var(--ws-border-strong);
 		--ws-switch-off-bg: #262630;
@@ -592,7 +627,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--hk-invert-bg-hover: #dcdce2;
 		--hk-invert-text: #08080b;
 		--hk-code-bg: #16171e;
-		--hk-code-bar: #121319;
+		--hk-code-bar: #1d1f28;
 		--hk-code-border: rgba(255, 255, 255, 0.11);
 		--hk-shadow-pop:
 			0 22px 60px rgba(0, 0, 0, 0.7),
@@ -638,7 +673,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-tree-rail: rgba(255, 255, 255, 0.105);
 		--ws-rail-action-bg: #131318;
 		--ws-rail-action-active-bg: #1e1e26;
-		--ws-glass-bg: rgba(17, 17, 23, 0.9);
+		--ws-glass-bg: rgba(22, 22, 29, 0.92);
 		--ws-glass-blur: blur(20px) saturate(150%);
 		--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
 		--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
@@ -686,6 +721,22 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-invert-ink: #08080b;
 	--ws-surface-subtle: #191920;
 	--ws-surface-muted: #191920;
+	--ws-step-bg: rgba(255, 255, 255, 0.035);
+	--ws-step-bg-strong: rgba(255, 255, 255, 0.065);
+	--ws-card-head-bg: rgba(255, 255, 255, 0.04);
+	--ws-card-head-hover-bg: rgba(255, 255, 255, 0.075);
+	--ws-control-bg: rgba(255, 255, 255, 0.045);
+	--ws-control-hover-bg: rgba(255, 255, 255, 0.09);
+	--ws-table-head-bg: #1b1b24;
+	--ws-tab-active-bg: rgba(255, 255, 255, 0.09);
+	--ws-tab-active-shadow:
+		inset 0 1px 0 rgba(255, 255, 255, 0.06),
+		0 1px 2px rgba(0, 0, 0, 0.24);
+	--ws-chip-tonal-bg: rgba(255, 255, 255, 0.06);
+	--ws-chip-tonal-hover-bg: rgba(255, 255, 255, 0.11);
+	--ws-palette-row-active-bg: rgba(255, 255, 255, 0.08);
+	--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
+	--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
 	--ws-panel-card-bg: #131318;
 	--ws-track-bg: #191920;
 	--ws-seg-track-bg: #191920;
@@ -747,16 +798,16 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-inline-code-border: rgba(255, 255, 255, 0.11);
 	--ws-inline-code-ink: #f4f4f6;
 
-	/* Unified theme-adaptive Markdown code block tokens (Dark — lifted cleanly above #0d0d11) */
+	/* Unified theme-adaptive Markdown code block tokens (Dark — body above #0d0d11, header steps UP above body) */
 	--ws-code-bg: #16171e;
-	--ws-code-head-bg: #121319;
+	--ws-code-head-bg: #1d1f28;
 	--ws-code-border: rgba(255, 255, 255, 0.11);
 	--ws-code-head-border: rgba(255, 255, 255, 0.08);
 	--ws-code-lang: #9496a4;
-	--ws-code-copy-bg: #1e2029;
+	--ws-code-copy-bg: #262834;
 	--ws-code-copy-border: rgba(255, 255, 255, 0.15);
 	--ws-code-copy-ink: #d8d9e2;
-	--ws-code-copy-hover-bg: #282b37;
+	--ws-code-copy-hover-bg: #303342;
 	--ws-code-copy-hover-border: rgba(255, 255, 255, 0.25);
 	--ws-code-copy-hover-ink: #f4f4f6;
 
@@ -792,10 +843,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-approval-secondary-ink: #d4d4dc;
 	--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
 	--ws-approval-kbd-ink: #08080b;
-	--ws-approval-seg-bg: #0d0d11;
-	--ws-approval-seg-border: rgba(255, 255, 255, 0.065);
+	--ws-approval-seg-bg: #1a1a22;
+	--ws-approval-seg-border: rgba(255, 255, 255, 0.075);
 	--ws-modal-scrim: rgba(0, 0, 0, 0.66);
-	--ws-modal-track-bg: #0d0d11;
+	--ws-modal-track-bg: #1b1b23;
 	--ws-modal-thumb-bg: #22222b;
 	--ws-modal-thumb-border: var(--ws-border-strong);
 	--ws-switch-off-bg: #262630;
@@ -828,7 +879,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--hk-invert-bg-hover: #dcdce2;
 	--hk-invert-text: #08080b;
 	--hk-code-bg: #16171e;
-	--hk-code-bar: #121319;
+	--hk-code-bar: #1d1f28;
 	--hk-code-border: rgba(255, 255, 255, 0.11);
 	--hk-shadow-pop:
 		0 22px 60px rgba(0, 0, 0, 0.7),
@@ -874,7 +925,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-tree-rail: rgba(255, 255, 255, 0.105);
 	--ws-rail-action-bg: #131318;
 	--ws-rail-action-active-bg: #1e1e26;
-	--ws-glass-bg: rgba(17, 17, 23, 0.9);
+	--ws-glass-bg: rgba(22, 22, 29, 0.92);
 	--ws-glass-blur: blur(20px) saturate(150%);
 	--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
 	--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
@@ -936,7 +987,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	padding: 0 5px;
 	border: 1px solid var(--ws-border-soft);
 	border-radius: var(--ws-radius-sm);
-	background: var(--ws-elevated-bg);
+	background: var(--ws-control-bg);
 	font-family: var(--hk-font-mono);
 	font-size: var(--ws-text-xs);
 	line-height: 14px;
@@ -1091,7 +1142,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	margin-top: 0.24em;
 	border: 1px solid var(--ws-border-strong);
 	border-radius: 4px;
-	background: var(--ws-canvas-bg);
+	background: var(--ws-control-bg);
 	color: var(--ws-invert-ink);
 	box-sizing: border-box;
 }
@@ -1796,53 +1847,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	transform: translateX(12px);
 }
 
-@media (prefers-color-scheme: dark) {
-	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch {
-		background: var(--ws-switch-off-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
-	}
-	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch.is-on {
-		background: var(--ws-switch-on-bg);
-		box-shadow: none;
-	}
-	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch .mi-switch-thumb {
-		background: var(--ws-switch-thumb-off);
-		box-shadow: var(--ws-switch-thumb-shadow);
-	}
-	:root:not(.light):not([data-theme='light'])
-		.ws-root
-		[role='switch']
-		.mi-switch.is-on
-		.mi-switch-thumb {
-		background: var(--ws-switch-thumb-on);
-		box-shadow: var(--ws-switch-thumb-shadow);
-	}
-}
-
-:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch,
-:root.dark .ws-root [role='switch'] .mi-switch {
-	background: var(--ws-switch-off-bg);
-	box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
-}
-
-:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch.is-on,
-:root.dark .ws-root [role='switch'] .mi-switch.is-on {
-	background: var(--ws-switch-on-bg);
-	box-shadow: none;
-}
-
-:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch .mi-switch-thumb,
-:root.dark .ws-root [role='switch'] .mi-switch .mi-switch-thumb {
-	background: var(--ws-switch-thumb-off);
-	box-shadow: var(--ws-switch-thumb-shadow);
-}
-
-:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch.is-on .mi-switch-thumb,
-:root.dark .ws-root [role='switch'] .mi-switch.is-on .mi-switch-thumb {
-	background: var(--ws-switch-thumb-on);
-	box-shadow: var(--ws-switch-thumb-shadow);
-}
-
 .ws-root .ws-dot-stopped {
 	display: inline-block;
 	width: 7px;
@@ -1890,10 +1894,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 /* Dark-mode elevated segmented thumbs & selected rows on dark sheets (never sink darker than tracks) */
 @media (prefers-color-scheme: dark) {
-	:root:not(.light):not([data-theme='light']) .ws-root .steer-btn.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .mp-effort-btn.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .mob-perm-btn.is-selected,
-	:root:not(.light):not([data-theme='light']) .ws-root .ws-vp-btn[aria-pressed='true'] {
+	:root:not(.light):not([data-theme='light']) .ws-root .mob-perm-btn.is-selected {
 		background: var(--ws-seg-thumb-bg);
 		box-shadow: var(--ws-seg-shadow);
 	}
@@ -1903,14 +1904,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	}
 }
 
-:root[data-theme='dark'] .ws-root .steer-btn.is-selected,
-:root.dark .ws-root .steer-btn.is-selected,
-:root[data-theme='dark'] .ws-root .mp-effort-btn.is-selected,
-:root.dark .ws-root .mp-effort-btn.is-selected,
 :root[data-theme='dark'] .ws-root .mob-perm-btn.is-selected,
-:root.dark .ws-root .mob-perm-btn.is-selected,
-:root[data-theme='dark'] .ws-root .ws-vp-btn[aria-pressed='true'],
-:root.dark .ws-root .ws-vp-btn[aria-pressed='true'] {
+:root.dark .ws-root .mob-perm-btn.is-selected {
 	background: var(--ws-seg-thumb-bg);
 	box-shadow: var(--ws-seg-shadow);
 }
@@ -1934,6 +1929,14 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 /* Harmonize frozen machine snowflake icons with Dashboard frost-blue (--hk-ice-ink). */
 .hk .ws-root :is(.rail-ice, .mob-m-ice, .pill-ice, .ps-ice, .ws-ice-icon) {
 	color: var(--hk-ice-ink);
+}
+
+/* Secondary buttons inside Workspace approval cards step up cleanly in dark mode (I-2623). */
+.hk .ws-root .approval-card .hk-btn-secondary:not(:disabled, [aria-disabled='true']) {
+	background: var(--hk-field);
+}
+.hk .ws-root .approval-card .hk-btn-secondary:not(:disabled, [aria-disabled='true']):hover {
+	background: var(--hk-field-on);
 }
 
 /* Harmonized disabled primary buttons across Workspace: preserve unmistakable
@@ -1985,6 +1988,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 /* Translucent glass backdrop on floating popovers, pickers, palettes, mobile headers & sheets. */
 .hk .ws-root :is(
+		.ws-popover-surface,
+		.ws-bottom-sheet,
 		.composer-pop,
 		.picker-menu,
 		.mp-popover,
@@ -2086,7 +2091,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	margin: 12px 0 14px;
 	border: 1px solid var(--ws-border-soft);
 	border-radius: var(--ws-radius-md);
-	background: var(--ws-canvas-bg);
+	background: var(--ws-elevated-bg);
 	overflow: hidden;
 }
 
@@ -2116,7 +2121,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 }
 
 .ws-root .ws-md th {
-	background: var(--ws-rail-bg);
+	background: var(--ws-card-head-bg);
 	font-size: var(--ws-text-sm);
 	font-weight: 600;
 	color: var(--ws-ink-2);
@@ -2147,7 +2152,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	width: 28px;
 	pointer-events: none;
 	z-index: 2;
-	background: linear-gradient(to right, transparent, var(--ws-canvas-bg));
+	background: linear-gradient(to right, transparent, var(--ws-elevated-bg));
 }
 
 @media (max-width: 767.98px) {
@@ -2229,7 +2234,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	height: 34px;
 	padding: 0 8px 0 12px;
 	border-bottom: 1px solid var(--ws-border-soft);
-	background: var(--ws-rail-bg);
+	background: var(--ws-card-head-bg);
 }
 
 .ws-root .ws-diagram-lang {
@@ -2372,7 +2377,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	-webkit-overflow-scrolling: touch;
 	padding: 16px;
 	box-sizing: border-box;
-	background: var(--ws-canvas-bg);
+	background: transparent;
 }
 
 .ws-root .ws-diagram-canvas {
@@ -2577,7 +2582,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	margin: 12px 0 16px;
 	border: 1px solid var(--ws-code-border);
 	border-radius: var(--ws-radius-md);
-	background: var(--ws-code-bg);
+	background: var(--ws-elevated-bg);
 	overflow: hidden;
 	outline: none;
 }
@@ -2593,7 +2598,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	gap: 10px;
 	min-height: 36px;
 	padding: 0 8px 0 12px;
-	background: var(--ws-code-head-bg);
+	background: var(--ws-card-head-bg);
 	border-bottom: 1px solid var(--ws-code-head-border);
 }
 
@@ -2689,7 +2694,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 .ws-root .ws-md .ws-carousel-stage {
 	padding: 14px;
-	background: var(--ws-code-bg);
+	background: transparent;
 }
 
 .ws-root .ws-md .ws-carousel-slide[hidden] {
@@ -2785,7 +2790,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	margin: 12px 0 14px;
 	border: 1px solid var(--ws-border-soft);
 	border-radius: var(--ws-radius-sm);
-	background: var(--ws-code-bg);
+	background: var(--ws-elevated-bg);
 	overflow: hidden;
 }
 
@@ -2794,6 +2799,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	align-items: center;
 	gap: 8px;
 	padding: 8px 12px;
+	background: var(--ws-card-head-bg);
 	font-size: var(--ws-text-md);
 	font-weight: 500;
 	line-height: 1.45;
@@ -2833,7 +2839,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 .ws-root .ws-md .ws-md-details-body {
 	padding: 10px 12px;
-	background: var(--ws-canvas-bg);
+	background: transparent;
 }
 
 .ws-root .ws-md .ws-md-details-body > :first-child {
@@ -2914,7 +2920,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		border-color: var(--ws-border-hover);
 	}
 	.ws-root .ws-md .ws-md-summary:hover {
-		background: var(--ws-hover-canvas);
+		background: var(--ws-card-head-hover-bg);
 	}
 }
 

@@ -93,6 +93,18 @@ export function waitingForHostText(p: Pick<Project, 'state' | 'waiting_for_host'
 	return `Waiting for ${who} to finish installing. This project starts there when it's ready.`;
 }
 
+/**
+ * What a project says while its create or start waits for Ubuntu to reach its
+ * host (DECISIONS I-2677), in the words `repose run` shows; "" otherwise.
+ */
+export function baseDownloadText(
+	p: Pick<Project, 'state'> & Partial<Pick<Project, 'host_name' | 'base_download'>>
+): string {
+	if (!p.base_download || (p.state !== 'creating' && p.state !== 'starting')) return '';
+	const to = p.host_name ? ` to ${p.host_name}` : '';
+	return `Downloading Ubuntu${to}: ${p.base_download.percent}%`;
+}
+
 const PROJECT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Whether a `/projects/[id]` route parameter is already a canonical UUID (ENG-432). */
@@ -106,9 +118,10 @@ export function isProjectUUID(v: string): boolean {
  * or an error's sentence.
  */
 export function projectRowReason(
-	p: Pick<Project, 'state' | 'last_error'> & Partial<Pick<Project, 'waiting_for_host'>>
+	p: Pick<Project, 'state' | 'last_error'> &
+		Partial<Pick<Project, 'waiting_for_host' | 'host_name' | 'base_download'>>
 ): string {
-	const waiting = waitingForHostText(p);
+	const waiting = waitingForHostText(p) || baseDownloadText(p);
 	if (waiting) return waiting;
 	const abuse = platformStopReason(p);
 	if (abuse) return abuse;

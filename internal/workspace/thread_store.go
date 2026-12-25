@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/heracraft/repose/internal/keepjson"
 )
 
 const (
@@ -59,8 +62,39 @@ func DefaultWorkspaceThreadsDir() string {
 // summary index (index.json) plus one atomic 0600 JSON file per thread
 // (<thread-id>.json). This keeps sidebar loads O(1) without rewriting large
 // thread bodies on unrelated mutations or growing an unbounded event log.
+//
+// Each file keeps the fields of a newer daemon that this one does not know, so
+// going back a version loses nothing (DECISIONS I-2705).
 type ThreadStore struct {
 	dir string
+
+	mu    sync.Mutex
+	extra map[string]*keepjson.Extra // by file name, only where there is any
+}
+
+func (s *ThreadStore) decode(path string, raw []byte, v any) error {
+	extra, err := keepjson.Decode(raw, v)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if extra == nil {
+		delete(s.extra, filepath.Base(path))
+		return nil
+	}
+	if s.extra == nil {
+		s.extra = map[string]*keepjson.Extra{}
+	}
+	s.extra[filepath.Base(path)] = extra
+	return nil
+}
+
+func (s *ThreadStore) encode(path string, v any) ([]byte, error) {
+	s.mu.Lock()
+	extra := s.extra[filepath.Base(path)]
+	s.mu.Unlock()
+	return keepjson.Encode(v, extra)
 }
 
 func NewThreadStore(dir string) *ThreadStore {
@@ -95,7 +129,7 @@ func (s *ThreadStore) LoadIndex(localMachine string) []ThreadSummary {
 	raw, err := os.ReadFile(s.indexPath())
 	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		var idx persistedThreadIndex
-		if json.Unmarshal(raw, &idx) == nil {
+		if s.decode(s.indexPath(), raw, &idx) == nil {
 			out := make([]ThreadSummary, 0, len(idx.Threads))
 			seen := make(map[string]bool, len(idx.Threads))
 			dirty := false
@@ -217,6 +251,32 @@ func (s *ThreadStore) runningThreadIDs() []string {
 	return ids
 }
 
+// streamingTurns says of each turn on disk whether it was running, as the file
+// has it. ok is false when there is no such thread.
+func (s *ThreadStore) streamingTurns(id string) (streaming map[string]bool, ok bool) {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return nil, false
+	}
+	raw, err := os.ReadFile(p)
+	var rec struct {
+		Detail struct {
+			Turns []struct {
+				ID        string `json:"id"`
+				Streaming bool   `json:"streaming"`
+			} `json:"turns"`
+		} `json:"detail"`
+	}
+	if err != nil || json.Unmarshal(raw, &rec) != nil {
+		return nil, false
+	}
+	streaming = make(map[string]bool, len(rec.Detail.Turns))
+	for _, t := range rec.Detail.Turns {
+		streaming[t.ID] = t.Streaming
+	}
+	return streaming, true
+}
+
 // LoadThread loads and crash-reconciles one persisted thread file.
 func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord, bool) {
 	p, err := s.threadPath(id)
@@ -228,7 +288,7 @@ func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord
 		return persistedThreadRecord{}, false
 	}
 	var rec persistedThreadRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
+	if err := s.decode(p, raw, &rec); err != nil {
 		return persistedThreadRecord{}, false
 	}
 	if rec.Detail.ID == "" {
@@ -250,7 +310,7 @@ func (s *ThreadStore) SaveThread(rec persistedThreadRecord) error {
 	}
 	rec.Version = threadStoreVersion
 	rec.Detail = normalizeThreadDetail(rec.Detail)
-	data, err := json.Marshal(rec)
+	data, err := s.encode(p, rec)
 	if err != nil {
 		return err
 	}
@@ -274,7 +334,7 @@ func (s *ThreadStore) SaveIndex(summaries []ThreadSummary) error {
 		Version: threadStoreVersion,
 		Threads: sorted,
 	}
-	data, err := json.Marshal(idx)
+	data, err := s.encode(s.indexPath(), idx)
 	if err != nil {
 		return err
 	}
@@ -288,6 +348,9 @@ func (s *ThreadStore) DeleteThread(id string) {
 		return
 	}
 	_ = os.Remove(p)
+	s.mu.Lock()
+	delete(s.extra, filepath.Base(p))
+	s.mu.Unlock()
 }
 
 type threadAttachmentScan struct {
@@ -303,6 +366,31 @@ type threadAttachmentScan struct {
 			} `json:"attachments"`
 		} `json:"queue"`
 	} `json:"detail"`
+}
+
+// openCodeSessionIDs lists the OpenCode session of each saved thread.
+func (s *ThreadStore) openCodeSessionIDs() []string {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	files, _ := filepath.Glob(filepath.Join(s.dir, "*.json"))
+	var ids []string
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil || !bytes.Contains(raw, []byte(`"ses_`)) {
+			continue
+		}
+		var rec struct {
+			ProviderSessions map[AgentKind]providerSession `json:"provider_sessions"`
+		}
+		if json.Unmarshal(raw, &rec) != nil {
+			continue
+		}
+		if id := rec.ProviderSessions[AgentOpenCode].SessionID; isSafeSessionID(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // CollectReferencedAttachmentIDs scans persisted per-thread JSON files on disk
@@ -425,7 +513,7 @@ func reconcilePersistedDetail(td *ThreadDetail) {
 		endCompactionStep(runningCompactionStep(turn), CompactionStopped, -1, "")
 		if turn.Streaming {
 			turn.Streaming = false
-			if strings.TrimSpace(turn.AssistantMD) == "" && strings.TrimSpace(turn.SystemNote) == "" {
+			if strings.TrimSpace(turn.SystemNote) == "" { // with text in it too: a cut answer looks like a whole one
 				turn.SystemNote = "Interrupted when workspace restarted."
 			}
 		}

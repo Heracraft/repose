@@ -502,7 +502,7 @@
 
 	.ws-trial-strip.is-ended {
 		color: var(--hk-err);
-		background: var(--ws-surface);
+		background: var(--ws-elevated-bg);
 	}
 
 	.ws-trial-strip-text {

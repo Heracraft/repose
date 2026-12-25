@@ -151,6 +151,25 @@ message GuestStatus {
   // I-2098). Empty when resting_at is 0 or from a hostd older than I-2098,
   // which the api reads as "paused" until a sample says "frozen".
   string resting_tier = 11;
+  // Unset from an older hostd and before this one has looked.
+  GuestLayer layer = 12;  // DECISIONS I-2688
+}
+
+// GuestLayer is a guest's core layer as hostd knows it: in Hello, and as an
+// event when it changes (DECISIONS I-2688).
+message GuestLayer {
+  string guest_id = 1;
+  // The version all of the guest runs, "base-..." for its own files. A
+  // release on trial, or one whose Workspace daemon still waits, is not it.
+  string version = 2;
+  // What it should run; empty for "leave it".
+  string target = 3;
+  // How the newest attempt ended: good, went_back or refused, and why.
+  string attempt_version = 4;
+  string result = 5;
+  string reason = 6;
+  // What a machine on version can do, from its signed manifest.
+  repeated string features = 7;
 }
 
 message Hello {
@@ -250,6 +269,14 @@ message Heartbeat {
   // after Hello) reach the api on the next tick instead of waiting for a
   // reconnect. Unset from an older hostd or a host repose runs.
   UpdateReport last_update = 9;
+  // A Mac that is short of memory (DECISIONS I-2698): macOS reports
+  // pressure and has written at least 512 MiB to swap over the last
+  // minute, so programs and machines there run slowly. False from every
+  // other hostd.
+  bool memory_short = 10;
+  // While memory_short: what the Mac's programs other than its machines
+  // hold, packed and swapped memory at its full size.
+  uint64 other_programs_bytes = 11;
 }
 
 message Secret { string name = 1; bytes value = 2; }
@@ -355,6 +382,10 @@ message BaseImage {
   string initramfs_sha256 = 6;
   string kernel_url = 7;
   string kernel_sha256 = 8;
+  // The image's block list (DECISIONS I-2678): with it a machine can start
+  // on the part of the image that is here. Empty: the image comes whole.
+  string blocks_url = 9;
+  string blocks_sha256 = 10;
 }
 // MenuItem is one element of the project's menu selection
 // (config_revisions.menu, docs/interfaces/api.md MenuSelection): exactly
@@ -696,6 +727,7 @@ message Command {
     SetWorkspaceBinary set_workspace_binary = 36; // DECISIONS I-2096
     PrefetchBase prefetch_base = 37; // DECISIONS I-2108
     FreezeGuest freeze_guest = 38; // DECISIONS I-2581
+    SetLayer set_layer = 39; // DECISIONS I-2688
   }
 }
 
@@ -705,6 +737,37 @@ message Command {
 // Only sent to hosts advertising "base_prefetch" in Hello.features.
 message PrefetchBase {
   BaseImage base_image = 1;
+}
+
+// SetLayer says which core layer each erofs guest of the host should run
+// (DECISIONS I-2688, docs/interfaces/guest-layer.md). It is the whole wish,
+// not a change: a guest not in `guests` gets `version`, an empty version is
+// "leave it", "base" is the machine's own files with no layer, and a version
+// older than what a guest runs is a revert. hostd
+// keeps it in bbolt and works towards it while guests run; it never wakes
+// one. Only sent to hosts advertising "guest_layer" in Hello.features.
+message SetLayer {
+  repeated LayerRelease releases = 1;
+  string version = 2;
+  map<string, string> guests = 3;  // guest id to version
+  // An owner's update hold does not stop a revert (DECISIONS I-2688).
+  bool revert = 4;
+  // The oldest layer a guest of this host may get. hostd keeps the highest
+  // it was ever told and never lowers it, so an api that is not ours any
+  // more cannot send a signed layer with a known hole.
+  string floor = 5;
+}
+
+// LayerRelease is where a host gets a layer. The pack carries its signed
+// manifest, so the address needs no trust.
+message LayerRelease {
+  string version = 1;
+  string amd64_url = 2;
+  string arm64_url = 3;
+  // A security release passes an owner's hold, and may end a turn that
+  // keeps the Workspace daemon busy after force_after_s; 0 never does.
+  bool security = 4;
+  uint32 force_after_s = 5;
 }
 
 // SetWorkspaceBinary delivers a signed manifest-workspace.json for
@@ -786,13 +849,18 @@ message RestartResult { uint32 parked = 1; repeated string not_parked = 2; bool 
 // prepare (the hypervisor's argv, the network and virtiofsd), ready (the
 // hypervisor started to guestd's Ready), paths (RegisterPaths), setup
 // (secrets, principals and SetupProject), total (all of it).
-message BootTimings { uint32 volume_ms = 1; uint32 prepare_ms = 2; uint32 ready_ms = 3; uint32 paths_ms = 4; uint32 setup_ms = 5; uint32 total_ms = 6; }
+message BootTimings { uint32 volume_ms = 1; uint32 prepare_ms = 2; uint32 ready_ms = 3; uint32 paths_ms = 4; uint32 setup_ms = 5; uint32 total_ms = 6; uint32 base_fetch_ms = 7; }
 // menu_error (DECISIONS I-1458) is set when the guest booted and the
 // first boot's menu did not apply: the guest runs, and the error is the
 // ApplyMenu's code (menu_failed, invalid_argument) and last line.
 // vm (DECISIONS I-1680) is what the booted guest's VM got, as on
 // StartResult.
-message CreateResult { string guest_ip = 1; uint32 vsock_cid = 2; BootTimings boot = 3; Error menu_error = 4; VmSize vm = 5; }
+message CreateResult { string guest_ip = 1; uint32 vsock_cid = 2; BootTimings boot = 3; Error menu_error = 4; VmSize vm = 5; optional bool names_failed = 6; }
+// names_failed, here, in StartResult and in GuestSample (DECISIONS
+// I-2680): true when the running machine could look up no name, asked for
+// two names each second for three seconds. Only a host its user owns
+// asks; absent from every other host, and while hostd does not know,
+// which the api reads as "unchanged".
 // VmSize is the vCPUs and memory a guest's VM was booted with, and what it
 // gets with the host to itself, on a host that sizes each start to what
 // its running machines leave (a Mac without the appliance: DECISIONS
@@ -807,7 +875,7 @@ message VmSize { uint32 vcpus = 1; uint64 mem_mib = 2; uint32 full_vcpus = 3; ui
 // be written (`<code>: <message>`, hostd's words; DECISIONS I-1636): the
 // stop is ok, the guest is stopped with its volume intact, and there is no
 // blob. Empty from a hostd before it, which failed the whole stop instead.
-message StopResult { string snapshot_id = 1; string blob_path = 2; uint64 bytes = 3; string sha256 = 4; string base_version = 5; string snapshot_error = 6; }
+message StopResult { string snapshot_id = 1; string blob_path = 2; uint64 bytes = 3; string sha256 = 4; string base_version = 5; string snapshot_error = 6; bool power_cut = 7; }
 message BuildResult { string system_closure = 1; uint64 closure_bytes = 2; bool kernel_changed = 3; }
 message ApplyResult { bool rebooted = 1; bool reboot_required = 2; }
 // StartResult says which system a started guest runs. failed_closure is
@@ -833,6 +901,7 @@ message StartResult {
   // What the started guest's VM got (DECISIONS I-1680); absent where a
   // machine is its class.
   VmSize vm = 9;
+  optional bool names_failed = 10;  // as CreateResult's
 }
 message SnapshotResult { string snapshot_id = 1; string blob_path = 2; uint64 bytes = 3; string sha256 = 4; string base_version = 5; }  // sha256: hex SHA-256 of the uploaded blob (I-462); base_version as StopResult's (I-1458)
 // PauseResult answers a PauseGuest. paused is false with why_not set
@@ -998,6 +1067,9 @@ message GuestSample {
   // ten minutes later). Empty while it is not resting, before the line,
   // once frozen, and from a hostd older than I-2022.
   string freeze_held = 25;
+  // As CreateResult.names_failed; hostd asks a machine that failed again
+  // about once a minute and never wakes a resting one for it.
+  optional bool names_failed = 26;
 }
 message HostSample { uint64 mem_free = 1; uint64 pool_free = 2; double load1 = 3; uint32 builds_running = 4; }
 message Samples { int64 ts = 1; repeated GuestSample guests = 2; HostSample host = 3; }
@@ -1133,6 +1205,7 @@ message Event {
     GuestResting guest_resting = 16;
     TriggerRunEvent trigger_run = 17;  // DECISIONS I-1256
     ConnectorAuthFailed connector_auth_failed = 18; // DECISIONS I-1850
+    GuestLayer guest_layer = 19; // DECISIONS I-2688
   }
 }
 

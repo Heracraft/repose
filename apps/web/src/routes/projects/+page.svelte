@@ -34,6 +34,7 @@
 	import { clock } from '$lib/clock.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
 	import StateDot from '$lib/components/StateDot.svelte';
+	import InfoTooltip from '$lib/components/InfoTooltip.svelte';
 	import Frost from '$lib/components/Frost.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import CommandList from '$lib/hk/CommandList.svelte';
@@ -81,14 +82,9 @@
 		type Filter
 	} from '$lib/projectList';
 	import type { DestroyedProject, OwnedHost, Project, Question } from '$lib/api/types';
-	import { frozenSince, notFrozenText, restingSince, restTier } from '$lib/frozen';
-	import {
-		notAnsweringSince,
-		notAnsweringText,
-		parkedText,
-		restingWaitText,
-		sizedDownShort
-	} from '$lib/answering';
+	import { frozenSince, restingSince, restTier } from '$lib/frozen';
+	import { notAnsweringSince, notAnsweringText, sizedDownShort } from '$lib/answering';
+	import { stateNotes } from '$lib/stateNote';
 	import { stopWarning } from '$lib/busyAgents';
 	import { focusAfterRender } from '$lib/focus';
 	import { tabStopWhenScrolls } from '$lib/scroller';
@@ -564,12 +560,27 @@
 {#snippet stateCell(p: Project)}
 	{@const frozen = restingSince(p)}
 	{@const tier = restTier(p)}
-	<StateDot
-		state={p.state}
-		frozen={tier === 'frozen'}
-		paused={tier === 'paused'}
-		silent={!!notAnsweringSince(p)}
-	/>
+	{@const notes = stateNotes(p)}
+	<span class="state-head">
+		<StateDot
+			state={p.state}
+			frozen={tier === 'frozen'}
+			paused={tier === 'paused'}
+			silent={!!notAnsweringSince(p)}
+		/>
+		{#if notes.length > 0}
+			<!-- Long resting/parked explanations stay behind a quiet info icon
+			     in the list so rows keep uniform height (I-2743, amending I-1682
+			     and I-2022); MachineCard still shows the full sentence. -->
+			<InfoTooltip
+				lines={notes.map((n) => n.text)}
+				label={`State details for ${p.name}`}
+				testid="row-state-note"
+				waits={p.resting?.waits_for ?? p.parked?.waits_for}
+				notFrozen={p.resting?.not_frozen}
+			/>
+		{/if}
+	</span>
 	{#if frozen}
 		<span class="sub">{sinceLabel(frozen, 'for', clock.now)}</span>
 	{:else if p.state === 'running' && !p.idle}
@@ -602,22 +613,6 @@
 	{#if sizedDownShort(p)}
 		<!-- Started smaller than its size on a Mac (I-1680, review-dash P3 #8). -->
 		<span class="sub" data-testid="row-sized-down">started at {sizedDownShort(p)}</span>
-	{/if}
-	{#if restingWaitText(p)}
-		<!-- Resting as a save a locked Mac cannot read (I-1682). -->
-		<span class="sub" data-testid="row-resting-waits">{restingWaitText(p)}</span>
-	{/if}
-	{#if notFrozenText(p)}
-		<!-- Paused past the freeze line and kept paused (I-2022, ENG-448). -->
-		<span class="sub" data-testid="row-not-frozen" data-not-frozen={p.resting?.not_frozen}
-			>{notFrozenText(p)}</span
-		>
-	{/if}
-	{#if parkedText(p)}
-		<!-- Parked on a Mac, waiting for its user to log in (I-1672). -->
-		<span class="sub" data-testid="row-parked" data-waits={p.parked?.waits_for}
-			>{parkedText(p)}</span
-		>
 	{/if}
 	{#if notAnsweringSince(p)}
 		<!-- Its guestd has been silent for about three minutes (I-1652):
@@ -818,15 +813,15 @@
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
 							>{#if cardless}Your first cloud machine starts a {cardless.days}-day free trial with no
-								card{#if freeHosts > 0}, or run on a Linux x86 box or Mac mini you own, {trialDays
+								card{#if freeHosts > 0}, or run on a Linux x86 machine or Mac mini you own, {trialDays
 										? `${trialDays} days free`
 										: 'in your trial'}{/if}.{:else if freeHosts > 0}Your first machine runs on
 								repose's servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or on
-								a Linux x86 box or Mac mini you own, {trialDays
+								a Linux x86 machine or Mac mini you own, {trialDays
 									? `${trialDays} days free`
 									: 'in your trial'}.{:else if own}Your first machine needs a plan: repose's
 								servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or Own hardware
-								at {price(own.price_cents)} a month for a Linux x86 box or Mac mini you own.{:else}Choose
+								at {price(own.price_cents)} a month for a Linux x86 machine or Mac mini you own.{:else}Choose
 								a plan before your first machine can start. Seven days free, card at checkout.{/if}</span
 						>
 						<span class="no-plan-actions">
@@ -849,7 +844,7 @@
 							{/if}
 							{#if freeHosts > 0}
 								<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
-									>Add a Linux box or Mac mini</a
+									>Add a Linux machine or Mac mini</a
 								>
 							{/if}
 						</span>
@@ -858,7 +853,7 @@
 					<div class="hk-empty-row" data-testid="own-no-host">
 						<span>Own hardware runs your machines on a host of your own.</span>
 						<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
-							>Add a Linux box or Mac mini</a
+							>Add a Linux machine or Mac mini</a
 						>
 					</div>
 				{/if}
@@ -876,7 +871,7 @@
 								{
 									command: 'repose host add',
 									what: 'repose host add',
-									note: 'on the Linux box or Mac mini'
+									note: 'on the Linux machine or Mac mini'
 								},
 								{ command: 'cd <your-project>', what: 'your project folder', copy: false },
 								{ command: 'repose run', what: 'repose run' }
@@ -1107,6 +1102,7 @@
 											{@const frozen = restingSince(p)}
 											{@const frost = frozenSince(p)}
 											{@const tier = restTier(p)}
+											{@const notes = stateNotes(p)}
 											{@const d = disk(p)}
 											{@const h = showHost ? hostCell(p, ownHosts) : ''}
 											{@const facts = [
@@ -1137,12 +1133,23 @@
 													<span class="premote">{normalizeRemoteDisplay(p.remote_url)}</span>
 												{/if}
 												<div class="mrow-meta">
-													<StateDot
-														state={p.state}
-														frozen={tier === 'frozen'}
-														paused={tier === 'paused'}
-														silent={!!notAnsweringSince(p)}
-													/>
+													<span class="state-head">
+														<StateDot
+															state={p.state}
+															frozen={tier === 'frozen'}
+															paused={tier === 'paused'}
+															silent={!!notAnsweringSince(p)}
+														/>
+														{#if notes.length > 0}
+															<InfoTooltip
+																lines={notes.map((n) => n.text)}
+																label={`State details for ${p.name}`}
+																testid="mrow-state-note"
+																waits={p.resting?.waits_for ?? p.parked?.waits_for}
+																notFrozen={p.resting?.not_frozen}
+															/>
+														{/if}
+													</span>
 													{#if h}
 														<span aria-hidden="true">·</span><span
 															class={h === '-' ? '' : 'hk-mono'}
@@ -1156,19 +1163,12 @@
 												<!-- A temporary machine's countdown and the unused warning
 												     are losses the reader cannot undo, so the stacked row
 												     carries them as the table's state cell does. -->
-												{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || parkedText(p) || sizedDownShort(p) || restingWaitText(p) || notFrozenText(p)}
+												{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || sizedDownShort(p)}
 													<div class="mrow-sub">
 														<!-- The phone row carries the Mac's facts the table's state
 														     cell does (review-dash-2 P3 7). -->
 														{#if sizedDownShort(p)}<span data-testid="mrow-sized-down"
 																>started at {sizedDownShort(p)}</span
-															>{/if}
-														{#if restingWaitText(p)}<span>{restingWaitText(p)}</span>{/if}
-														{#if notFrozenText(p)}<span
-																data-testid="mrow-not-frozen"
-																data-not-frozen={p.resting?.not_frozen}>{notFrozenText(p)}</span
-															>{/if}
-														{#if parkedText(p)}<span data-testid="row-parked">{parkedText(p)}</span
 															>{/if}
 														{#if notAnsweringSince(p)}<span data-testid="row-not-answering"
 																>{notAnsweringText(p, clock.now)}</span
@@ -1497,6 +1497,12 @@
 		font-family: var(--hk-font-mono);
 		font-size: 0.75rem;
 		color: var(--hk-text-3);
+	}
+	.state-head {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.3125rem;
+		max-width: 100%;
 	}
 	.c-state :global(.state) {
 		font-size: 0.875rem;

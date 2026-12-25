@@ -20,7 +20,7 @@ func TestCreateAndStartKeepBootTimings(t *testing.T) {
 		t.Fatalf("create: %s %+v", op.State, op.Error)
 	}
 	b, ok := op.Result["boot"].(map[string]any)
-	if !ok || b["total_ms"] == nil || b["ready_ms"] == nil || b["volume_ms"] == nil {
+	if !ok || b["total_ms"] == nil || b["ready_ms"] == nil || b["volume_ms"] == nil || b["base_fetch_ms"] == nil {
 		t.Fatalf("create result %v has no boot timings", op.Result)
 	}
 	if op.Result["guest_ip"] == nil {

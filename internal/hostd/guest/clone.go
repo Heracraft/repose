@@ -67,6 +67,9 @@ func (m *Manager) Features() []string {
 	if m.canFreeze() {
 		f = append(f, FeatureFreeze)
 	}
+	if m.layerOn() {
+		f = append(f, FeatureGuestLayer)
+	}
 	return f
 }
 

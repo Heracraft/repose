@@ -1,0 +1,17 @@
+# Before any daemon: undoes an update that a stop or a crash cut in half
+# (docs/interfaces/guest-layer.md).
+[Unit]
+Description=repose: puts the last good layer in place
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/repose/services
+After=local-fs.target
+Before=sysinit.target guestd.service repose-workspace.socket ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/run/repose/rw/services/.layer/boot start
+TimeoutStartSec=20
+
+[Install]
+WantedBy=sysinit.target

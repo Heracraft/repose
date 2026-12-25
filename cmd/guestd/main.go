@@ -19,6 +19,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
+	"github.com/heracraft/repose/internal/handover"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
 )
@@ -52,6 +53,8 @@ func run() error {
 				return err
 			}
 			return nil
+		case "handover":
+			return handoverMain()
 		case sample.InboxSubcommand:
 			os.Exit(runClaudeInbox(os.Stdin))
 		}
@@ -82,23 +85,38 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// Logs go to stderr, which is the serial console in a guest. Nothing is
-	// written to a file, so logging keeps working while the root filesystem is
-	// frozen for a snapshot.
-	log := obs.NewLogger(obs.LogOptions{Component: obs.ComponentGuestd, Level: level, Writer: os.Stderr})
+	// Logs go to stderr, the journal in a guest, and to the console its unit
+	// names, which hostd captures.
+	log := obs.NewLogger(obs.LogOptions{Component: obs.ComponentGuestd, Level: level, Writer: guestd.ConsoleTee(os.Stderr, os.Getenv("REPOSE_GUESTD_CONSOLE"))})
 
-	srv, err := guestd.New(guestd.Config{
+	in, err := handover.FromParent()
+	if err != nil {
+		return err
+	}
+	cfg := guestd.Config{
 		Root:       *root,
 		DevSocket:  *devSocket,
 		VsockPort:  uint32(*port),
 		HookSocket: *hookSock,
 		Log:        log,
-	})
+	}
+	if in != nil {
+		// The guestd before this one stops its work first. New reads what it
+		// leaves, so it comes after.
+		if err := in.Await(); err != nil {
+			return err
+		}
+		cfg.Inherited, cfg.Serving = in.Listeners, in.Serving
+	}
+	srv, err := guestd.New(cfg)
 	if err != nil {
 		return err
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return srv.Run(ctx)
+	if *devSocket != "" {
+		return srv.Run(ctx)
+	}
+	return runWithHandover(ctx, srv, log)
 }

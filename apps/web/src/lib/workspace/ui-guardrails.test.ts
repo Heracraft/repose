@@ -66,15 +66,10 @@ const SELECTION_SELECTOR_RE =
 // Ratchet caps for pre-existing legacy violations only (DECISIONS I-2346).
 // Never add new files or increase numbers here; only lower or remove entries as code is cleaned up.
 const LEGACY_RAW_COLOR_CAP: Record<string, number> = {
-	'components/canvas/AgentCanvas.svelte': 3,
-	'components/canvas/ComposerBar.svelte': 7,
+	'components/canvas/ComposerBar.svelte': 1,
 	'components/canvas/WorkLogFold.svelte': 6,
-	'components/inspector/DiffInspector.svelte': 1,
 	'components/inspector/PreviewInspector.svelte': 2,
-	'components/inspector/file/FileMediaView.svelte': 1,
-	'components/inspector/file/FileStructuredView.svelte': 1,
-	'components/palette/CommandPalette.svelte': 2,
-	'components/shell/ProjectSwitcher.svelte': 4
+	'components/inspector/file/FileStructuredView.svelte': 1
 };
 
 const LEGACY_ACCENT_MIX_CAP: Record<string, number> = {
@@ -93,7 +88,8 @@ describe('Workspace UI guardrails', () => {
 
 	it('forbids hand-rolled segmented control classes outside SegmentedControl.svelte', () => {
 		const violations: string[] = [];
-		const bannedClassRe = /\.[a-z0-9_-]*seg-(?:btn|track|pill|hit|inline)\b/g;
+		const bannedClassRe =
+			/\.(?:[a-z0-9_-]*seg-(?:btn|track|pill|hit|inline|mini)|(?:mp-effort|steer|ws-vp)-seg|ccs-pop-tabs)\b/g;
 
 		for (const file of files) {
 			const rel = relative(WORKSPACE_ROOT, file);
@@ -284,6 +280,49 @@ describe('Workspace UI guardrails', () => {
 		expect(
 			violations,
 			'Healthy running machines are the quiet baseline state and must not render .ws-dot-ok status dots; reserve indicators for non-running/abnormal states (frozen, paused, stopped, error, transitional).'
+		).toEqual([]);
+	});
+
+	it('forbids dark-mode step-down backgrounds (--ws-rail-bg / --ws-chrome-bg) inside chat cards, accordions, popovers, and dialogs', () => {
+		const ALLOWED_CHROME_SURFACES = new Set([
+			'components/inspector/DiffInspector.svelte::.ws-diff-toolbar',
+			'components/inspector/DiffInspector.svelte::.ws-diff-tree',
+			'components/inspector/DiffInspector.svelte::.ws-commit-bar',
+			'components/inspector/FileInspector.svelte::.fi-head',
+			'components/inspector/MachineBrowserView.svelte::.ws-browser-header',
+			'components/inspector/MachineBrowserView.svelte::.ws-browser-stage',
+			'components/inspector/MachineInspector.svelte::.mi-root',
+			'components/inspector/MachineInspector.svelte::.mi-header',
+			'components/inspector/PreviewInspector.svelte::.ws-omnibox',
+			'components/inspector/RightInspector.svelte::.ws-inspector.is-machine',
+			'components/inspector/file/FileTreeDrawer.svelte::.ftd-root',
+			'components/shell/LeftRail.svelte::.rail',
+			'components/shell/WorkspaceShell.svelte::.ws-shell'
+		]);
+		const violations: string[] = [];
+
+		for (const file of files) {
+			const rel = relative(WORKSPACE_ROOT, file);
+			const css = extractStyle(readFileSync(file, 'utf8'));
+			if (!css) continue;
+			for (const rule of extractCssRules(css)) {
+				for (const { prop, val } of parseDeclarations(rule.body)) {
+					if (
+						(prop === 'background' || prop === 'background-color') &&
+						/var\(--ws-(?:rail-bg|chrome-bg)\)/.test(val)
+					) {
+						const key = `${rel}::${rule.selector}`;
+						if (!ALLOWED_CHROME_SURFACES.has(key)) {
+							violations.push(`${key} { ${prop}: ${val} }`);
+						}
+					}
+				}
+			}
+		}
+
+		expect(
+			violations,
+			'Never paint --ws-rail-bg or --ws-chrome-bg on nested cards, headers, accordions, inputs, or popovers: in dark mode they step down darker than the canvas/body (DECISIONS I-2623). Use --ws-card-head-bg, --ws-control-bg, or --ws-elevated-bg.'
 		).toEqual([]);
 	});
 

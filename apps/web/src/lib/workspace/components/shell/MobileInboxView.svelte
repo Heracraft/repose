@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import Snowflake from '$lib/components/Snowflake.svelte';
+	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import {
 		isTransitionalStateLabel,
@@ -716,20 +716,8 @@
 {/snippet}
 
 {#snippet machineGlyph(m?: Machine)}
-	{#if isFrozen(m) || isPaused(m) || isStopped(m) || m?.state === 'error' || (m && m.state !== 'running')}
-		<span class="mob-m-glyph" aria-hidden="true">
-			{#if isFrozen(m)}
-				<span class="mob-m-ice"><Snowflake size={11} /></span>
-			{:else if isPaused(m)}
-				<span class="ws-dot-paused"></span>
-			{:else if isStopped(m)}
-				<span class="ws-dot-stopped"></span>
-			{:else if m?.state === 'error'}
-				<span class="ws-dot-err"></span>
-			{:else}
-				<span class="ws-arc-spinner"></span>
-			{/if}
-		</span>
+	{#if m}
+		<MachineStatusGlyph machine={m} snowflakeSize={11} class="mob-m-glyph" />
 	{/if}
 {/snippet}
 
@@ -1730,7 +1718,7 @@
 		padding: 0 12px;
 		border: 1px solid var(--ws-accent);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: 16px;

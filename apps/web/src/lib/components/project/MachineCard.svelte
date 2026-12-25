@@ -34,7 +34,7 @@
 	} from '$lib/format';
 	import type { Project } from '$lib/api/types';
 	import { frozenSince, notFrozenText, restingSince, restTier } from '$lib/frozen';
-	import { notAnsweringSince, parkedText, restingWaitText, sizedDownText } from '$lib/answering';
+	import { notAnsweringSince, parkedText, restingWaitText, namesFailedText, sizedDownText } from '$lib/answering';
 	import { onMount } from 'svelte';
 	import { clock } from '$lib/clock.svelte';
 	import { recentOOM } from '$lib/events';
@@ -286,6 +286,10 @@
 			<p class="sized-down" data-testid="parked" data-waits={project.parked?.waits_for}>
 				{parkedText(project)}
 			</p>
+		{/if}
+
+		{#if namesFailedText(project)}
+			<p class="sized-down" data-testid="names-failed">{namesFailedText(project)}</p>
 		{/if}
 
 		{#if sizedDownText(project)}

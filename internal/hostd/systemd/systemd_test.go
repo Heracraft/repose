@@ -28,3 +28,21 @@ func TestRunRendersSystemdRun(t *testing.T) {
 		t.Fatalf("units %v %v", units, err)
 	}
 }
+
+func TestKillTargetsMainProcess(t *testing.T) {
+	r := &shell.Fake{Scripts: []shell.Script{
+		{Prefix: []string{"systemctl", "kill", "--kill-who=main", "-s", "SIGKILL", "unit-ok"}},
+		{Prefix: []string{"systemctl", "kill", "--kill-who=main", "-s", "SIGKILL", "unit-gone"},
+			Result: shell.Result{Stderr: []byte("Unit unit-gone.service not loaded.\n"), ExitCode: 5},
+			Err:    &shell.ExitError{Result: shell.Result{Stderr: []byte("Unit unit-gone.service not loaded.\n"), ExitCode: 5}}},
+		{Prefix: []string{"systemctl", "kill", "--kill-who=main", "-s", "SIGKILL", "unit-noproc"},
+			Result: shell.Result{Stderr: []byte("Failed to kill unit unit-noproc.service: No process to kill\n"), ExitCode: 1},
+			Err:    &shell.ExitError{Result: shell.Result{Stderr: []byte("Failed to kill unit unit-noproc.service: No process to kill\n"), ExitCode: 1}}},
+	}}
+	s := NewReal(r)
+	for _, u := range []string{"unit-ok", "unit-gone", "unit-noproc"} {
+		if err := s.Kill(context.Background(), u); err != nil {
+			t.Fatalf("Kill(%s): %v", u, err)
+		}
+	}
+}

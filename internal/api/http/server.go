@@ -323,10 +323,13 @@ type Server struct {
 	viewConns     *viewLimiter
 	wsStreamFails *workspaceFailLimiter
 	sessions      *sessionTracker
-	seats         seatsCache // GET /public/seats, a minute old at most
+	seats         seatsCache  // GET /public/seats, a minute old at most
+	bases         publicBases // GET /public/base, the same
 	ready         bool
-	waiters       opWaiters   // held op reads (I-236)
-	draining      atomic.Bool // SetReady(false): held op reads answer now
+	waiters       opWaiters     // held op reads (I-236)
+	draining      atomic.Bool   // SetReady(false): held op and peer reads answer now
+	drainCh       chan struct{} // closed while draining; replaced on SetReady(true) when closed
+	peerWaiters   atomic.Int32  // concurrent held GET /internal/hosts waits
 	mu            sync.Mutex
 }
 
@@ -349,7 +352,8 @@ func New(d Deps) *Server {
 		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), passes: ratelimit.New(PassLookupRate), passRedeem: ratelimit.New(PassRedeemRate), azureTemplate: ratelimit.New(AzureTemplateRate), azureCallback: ratelimit.New(AzureCallbackRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
 		viewConns:     newViewLimiter(viewMaxPerSource, viewMaxStreams, nil),
 		wsStreamFails: newWorkspaceFailLimiter(workspaceFailMaxPerMin, workspaceFailWindow, workspaceFailMaxEntries, nil),
-		sessions:      newSessionTracker(d.Pool)}
+		sessions:      newSessionTracker(d.Pool),
+		drainCh:       make(chan struct{})}
 	s.registerUserRoutes()
 	s.registerInternalRoutes()
 	s.route(s.user, "GET /v1/notify/unsubscribe", s.unsubscribeGet)
@@ -402,12 +406,39 @@ func (s *Server) Routes() []string {
 }
 
 // SetReady flips /readyz. false is the start of a drain: held op reads
-// (I-236) answer at their next check instead of holding the shutdown.
+// (I-236) and held edge peer reads (I-2734) answer at once instead of
+// holding the shutdown.
 func (s *Server) SetReady(v bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ready = v
 	s.draining.Store(!v)
+	if !v {
+		if s.drainCh != nil {
+			select {
+			case <-s.drainCh:
+			default:
+				close(s.drainCh)
+			}
+		}
+		return
+	}
+	if s.drainCh == nil {
+		s.drainCh = make(chan struct{})
+		return
+	}
+	select {
+	case <-s.drainCh:
+		s.drainCh = make(chan struct{})
+	default:
+	}
+}
+
+func (s *Server) drainSignal() <-chan struct{} {
+	s.mu.Lock()
+	ch := s.drainCh
+	s.mu.Unlock()
+	return ch
 }
 
 type handler func(w http.ResponseWriter, r *http.Request) error

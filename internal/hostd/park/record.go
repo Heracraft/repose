@@ -49,7 +49,14 @@ type Record struct {
 	BaseVersion string `json:"base_version,omitempty"`
 	Class       string `json:"class"`
 	VolumeBytes uint64 `json:"volume_bytes"`
-	CHVersion   string `json:"ch_version"`
+	// CHVersion stays empty. A hostd from before DECISIONS I-2695 compares
+	// it with its own, which it never filled in, and takes any difference
+	// for a save it must throw away: a version here would cost every
+	// frozen machine its memory when hostd goes back to that one.
+	CHVersion string `json:"ch_version"`
+	// Hypervisor is the version that wrote the save, "53.0". Empty is a
+	// record from before it: ch.UnnamedSaveVersion.
+	Hypervisor string `json:"hypervisor,omitempty"`
 	// FS is the image volume's filesystem (I-685). Empty means ext4, what
 	// a record written before I-685 has.
 	FS string `json:"fs,omitempty"`
@@ -58,10 +65,16 @@ type Record struct {
 	AuthShare bool `json:"auth_share"`
 	// Fingerprint of the guest volume when the hypervisor had exited.
 	Fingerprint string `json:"fingerprint,omitempty"`
-	ImageBytes  uint64 `json:"image_bytes,omitempty"`
+	// DiskMark is DiskMark of the guest volume when the machine read from
+	// this save was let go.
+	DiskMark   string `json:"disk_mark,omitempty"`
+	ImageBytes uint64 `json:"image_bytes,omitempty"`
 	KeyID       string `json:"key_id"`
 	WrappedKey  []byte `json:"wrapped_key"`
 	KeyCheck    string `json:"key_check"`
+	// MemoryBytes is what the guest's memory took on the host when it was
+	// saved, which a thaw needs again; 0 in a record from before I-2721.
+	MemoryBytes uint64 `json:"memory_bytes,omitempty"`
 }
 
 // Store keeps records as <dir>/<guest_id>.json.

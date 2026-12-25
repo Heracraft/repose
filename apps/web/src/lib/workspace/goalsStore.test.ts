@@ -12,6 +12,7 @@ import { goalsClient } from './goalsClient.svelte';
 import { GOAL_LIST, GOAL_LOG } from './shallowRouter';
 import { createGroup, GOAL_RAIL_STORAGE_KEY, makeThreadKey, SIDEBAR_ORG_STORAGE_KEY } from './sidebarOrg';
 import type { Goal, ThreadDetail } from './types';
+import { forgetDaemon } from './daemonFeatures';
 
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(status === 204 ? null : JSON.stringify(body), {
@@ -168,6 +169,7 @@ describe('goals in the store', () => {
 	});
 
 	afterEach(() => {
+		forgetDaemon();
 		store.dispose();
 		globalThis.fetch = originalFetch;
 		(globalThis as unknown as { EventSource: unknown }).EventSource = originalEventSource;

@@ -277,7 +277,9 @@ func (s *Server) handleAskWait(w http.ResponseWriter, r *http.Request) {
 	}
 	// The server's write timeout is shorter than a long poll.
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d + 5*time.Second))
-	ctx, cancel := context.WithTimeout(r.Context(), d)
+	open, end := s.waiting(r)
+	defer end()
+	ctx, cancel := context.WithTimeout(open, d)
 	defer cancel()
 	q, err := s.questions.Wait(ctx, id)
 	if errors.Is(err, questions.ErrNotFound) {

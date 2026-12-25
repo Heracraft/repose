@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,13 +18,17 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/hostd/apfsvol"
+	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/guest"
+	"github.com/heracraft/repose/internal/hostd/hostinfo"
 	"github.com/heracraft/repose/internal/hostd/launchd"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	hnet "github.com/heracraft/repose/internal/hostd/net"
 	"github.com/heracraft/repose/internal/hostd/shell"
 	"github.com/heracraft/repose/internal/hostd/snapshot"
 	"github.com/heracraft/repose/internal/hostd/vzpark"
+	"github.com/heracraft/repose/internal/machost"
+	"golang.org/x/sys/unix"
 )
 
 // NewMacNet builds the Mac's userspace network (hnet.Net on gVisor's
@@ -101,9 +106,13 @@ func platformFor(o Options) platform {
 					return
 				case <-t.C:
 				}
-				awake.set(mgr.AnyRunning(), log)
+				awake.set(mgr.AnyRunning() || mgr.FetchingFirstBase(), log)
 				if r, ok := macSession.Load().(*sessionReader); ok && r != nil {
-					lw.step(ctx, r.read(ctx), time.Now(), mgr, log)
+					s := r.read(ctx)
+					if l := macLocked.Load(); l != nil {
+						l.step(ctx, s.LoggedIn && s.OnConsole && s.Locked, time.Now())
+					}
+					lw.step(ctx, s, time.Now(), mgr, log)
 				}
 				if tick%30 == 0 {
 					// The second step of a rest: a machine paused long
@@ -219,6 +228,13 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 				return fmt.Errorf("hostd: %s, where the machines' files are, is out of reach of the user %s: %s does not let them pass (it needs o+x, or the user or its group as owner)", d, u.name, blocked)
 			}
 		}
+		// Every VM runs repose-vm as the Mac user; check both the
+		// symlink's path and the resolved target so a 0700 versions/
+		// directory or launcher fails fast at start instead of timing
+		// out every machine create after 5 minutes (DECISIONS I-2735).
+		if blocked := machost.UnreachableExecutable(m.Launcher, uid, gid); blocked != "" {
+			return fmt.Errorf("hostd: %s, the VM launcher, is out of reach of the user %s: %s does not let them pass or run (it needs o+x, or the user or its group as owner)", m.Launcher, u.name, blocked)
+		}
 	}
 	cfg.Lookup = func(string) (int, int, error) { return uid, gid, nil }
 	cfg.GuestUser, cfg.VirtiofsUser = u.name, u.name
@@ -232,6 +248,8 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 	}
 	// VZ's balloon has no free page reporting (proposal section 2.5).
 	cfg.FreePageReporting = false
+	cfg.WipeFreed = true
+	d.MemPressure = hostinfo.MemPressure
 	// macOS itself, its compressor and the user's apps keep more than
 	// the 512 MiB a Linux owned host keeps (OwnedReserveBytes).
 	cfg.HostReserveBytes = macReserveBytes
@@ -242,9 +260,9 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 	if cfg.TotalMemBytes > cfg.HostReserveBytes && m.MemoryCommitPct > 0 {
 		cfg.CommitMemMiB = (cfg.TotalMemBytes - cfg.HostReserveBytes) >> 20 * uint64(m.MemoryCommitPct) / 100
 	}
-	// A VM is one process: one that ends under a running machine is
-	// booted again (I-1664).
-	d.RestartOnExit = true
+	d.NetInHostd = true
+	// macOS's own hypervisor: its saves carry no version of ours.
+	d.CH = &ch.HTTP{}
 	// Half the Mac's cores a machine by default (--owned-vcpus to change
 	// it): one machine builds Go in 29.3-29.6 s at 5 vCPUs on the 10-core
 	// M4 against ~25 s at 10, and two fit the cores (I-1666).
@@ -288,6 +306,9 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		// Attaching a disk image at the share needs root (I-1666).
 		d.BoundAuthShare = boundShare(r)
 	}
+	osBuild, _ := unix.Sysctl("kern.osversion") // unreadable: no trial, and a locked Mac saves nothing
+	probeDir := filepath.Join(o.StateDir, "lock-probe")
+	locked := newLockedSaves(filepath.Join(o.StateDir, "locked-saves"), savesOn(osBuild, m.Launcher), func() bool { return memoryTight(pressureLevel) }, log)
 	session := func(ctx context.Context) vzpark.Session {
 		s, err := vzpark.ReadSession(ctx, r, uid)
 		if err != nil {
@@ -295,6 +316,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 			// tries, as before this check existed.
 			return vzpark.Session{LoggedIn: true, OnConsole: true}
 		}
+		s.ReadsLocked = locked.works.Load()
 		return s
 	}
 	ld := &launchd.Launchd{
@@ -303,15 +325,14 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		ChownLog:   u.chown,
 		// launchd opens a job's log as the user, and a root hostd's
 		// launchd directory is under its 0700 state directory: a VM's log
-		// goes in its guest directory, which the VM already reaches.
-		LogFor: func(unit string) string {
-			if id, ok := strings.CutPrefix(unit, "guest@"); ok && id != "" && !strings.ContainsAny(id, "/.") {
-				return filepath.Join(cfg.GuestsDir, id, "vm.log")
-			}
-			return ""
-		},
+		// goes in its guest directory, which the VM already reaches, and
+		// the trial VM's in its own.
+		LogFor: func(unit string) string { return vmLog(cfg.GuestsDir, probeDir, unit) },
 		ExitTimeOut: 60 * time.Second,
 		ExtraArgs: func(unit string, _ []string) []string {
+			if unit == lockProbeUnit {
+				return []string{"--net-dir", probeDir}
+			}
 			// The volume's VZ caching and synchronization modes (I-1666).
 			args := []string{"--disk-cache", m.DiskCache, "--disk-sync", m.DiskSync}
 			if m.NetDir == "" {
@@ -324,7 +345,22 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		ld.UserName = u.name
 	}
 	d.Systemd = ld
-	d.Park.CanRestore = func(ctx context.Context) bool { return session(ctx).Unlocked() }
+	if vz, ok := d.CH.(interface {
+		ch.Client
+		ch.Parker
+	}); ok {
+		probe := lockProbe{dir: probeDir, images: o.ImagesDir, units: ld, ch: vz, own: u.chown}
+		locked.try = probe.run
+		probe.end(ctx) // what a hostd killed during a trial left
+		locked.lock = func(ctx context.Context) (bool, string) {
+			// Unreadable is not locked: the trial then shows nothing.
+			s, err := vzpark.ReadSession(ctx, r, uid)
+			return err == nil && s.LoggedIn && s.OnConsole && s.Locked, s.LockID
+		}
+		macLocked.Store(locked)
+	}
+	d.Park.SaveFailed = func(ctx context.Context) { locked.failed(session(ctx).Locked) }
+	d.Park.CanRestore = func(ctx context.Context) bool { return session(ctx).CanRestore() }
 	// A park image is the guest's touched memory: asked of the guest
 	// first, since after a restore the VM's footprint is its whole
 	// configured memory (ENG-263); the footprint when the guest does not
@@ -421,6 +457,18 @@ func (noNet) DelCounter(context.Context, string) error   { return nil }
 func (noNet) TapStats(string) (uint64, uint64, error)    { return 0, 0, nil }
 func (noNet) ListTaps(context.Context) ([]string, error) { return nil, nil }
 func (noNet) FlushNeigh(context.Context, string) error   { return nil }
+
+// savesOn names the macOS build and the launcher a trial is good for.
+func savesOn(osBuild, launcher string) string {
+	b, err := os.ReadFile(launcher)
+	if err != nil || osBuild == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s %x", osBuild, sha256.Sum256(b))
+}
+
+// macLocked is what this Mac does with its screen locked, for the loop.
+var macLocked atomic.Pointer[lockedSaves]
 
 // macMgr is the running manager, for MacWake.
 var macMgr atomic.Pointer[guest.Manager]
@@ -568,27 +616,10 @@ func macGuestVCPUs(flag uint, cores uint32) uint32 {
 	return max(cores/2, 2)
 }
 
-// unreachable is the first directory on the way to path (path included,
-// where it exists) that uid, whose group is gid, cannot pass through; ""
-// when every one lets it, or path is empty. A directory not made yet is
-// hostd's to make, and is not checked.
+// unreachable delegates to machost.Unreachable so the same check runs in
+// Linux CI and on macOS.
 func unreachable(path string, uid, gid int) string {
-	if path == "" {
-		return ""
-	}
-	p := filepath.Clean(path)
-	for {
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			if !canPass(st, uid, gid) {
-				return p
-			}
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return ""
-		}
-		p = parent
-	}
+	return machost.Unreachable(path, uid, gid)
 }
 
 // memoryTight reports whether macOS says its memory is under pressure:

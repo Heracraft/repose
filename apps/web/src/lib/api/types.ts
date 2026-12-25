@@ -457,6 +457,9 @@ export interface Project {
 	 * own to finish installing (I-1700): the machine starts there once it
 	 * registers. `provider` is `mac` for a Mac added from that Mac. */
 	waiting_for_host?: { name: string; provider: string; hosted_allowed?: boolean } | null;
+	/** How much of the machine's Ubuntu is on its host while its create or
+	 * start waits for the download (I-2677). Absent on a host that has it. */
+	base_download?: { percent: number } | null;
 	/** On a running machine of a host that sizes each start (a Mac), the
 	 * size its VM got and its size with the host to itself (I-1680). */
 	vm?: {
@@ -466,6 +469,8 @@ export interface Project {
 		full_mem_bytes: number;
 		sized_down: boolean;
 	} | null;
+	/** The running machine could look up no name (I-2680). Absent otherwise. */
+	names_failed?: boolean;
 	/** The machine never rests while idle, paused or frozen (I-818, I-826, I-1818); the switch
 	 * is on its Config page. Absent from an older api, which means off. */
 	keep_awake?: boolean;
@@ -522,6 +527,10 @@ export interface OwnedHost {
 	/** What a host whose hostd shares it last reported free (I-1654); a
 	 * machine starts there at 1 GB free (I-1630). */
 	free_mem_bytes?: number;
+	/** A Mac that swaps for want of memory, and the machine that holds the
+	 * most of it, or what the Mac's other programs hold when that is more
+	 * (I-2698). */
+	memory_short?: { most_held_by?: string; most_held_bytes?: number; other_programs_bytes?: number };
 	/** On a Mac, the machines its cores run at once (I-1640, I-1654). */
 	running_limit?: number;
 	/** Snapshots kept on its disk, which removing it deletes (I-1542). */

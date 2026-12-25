@@ -3,6 +3,8 @@ package obs
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -279,4 +281,26 @@ func TestUnknownComponentPanics(t *testing.T) {
 		}
 	}()
 	NewLogger(LogOptions{Component: Component("worker")})
+}
+
+// What guestd answers is the machine's text: the code stays in the line,
+// the message does not, however the error was wrapped (DECISIONS I-2685).
+func TestNoTextFromAMachine(t *testing.T) {
+	var buf bytes.Buffer
+	log := NewLogger(LogOptions{Component: ComponentHostd, Writer: &buf})
+	log.Warn("x", "event", "x",
+		"err", "create: step 10 (ready) failed: SetupProject: guestd: internal: TENANT TEXT",
+		"reason", "guestd Exec: not_found: TENANT TEXT",
+		"wrapped", fmt.Errorf("SetupProject: %w", errors.New("guestd: unknown: TENANT TEXT")),
+		"own", "guestd did not answer after the resume: EOF")
+	got := line(t, &buf)
+	if strings.Contains(buf.String(), "TENANT") {
+		t.Fatalf("logged: %s", buf.String())
+	}
+	if got["err"] != "create: step 10 (ready) failed: SetupProject: guestd: internal" || got["own"] != "guestd did not answer after the resume: EOF" {
+		t.Fatalf("cut too much: %v", got)
+	}
+	if GuestCode("TENANT TEXT") != GuestCodeUnknown || GuestCode("not_found") != "not_found" {
+		t.Fatal("codes")
+	}
 }

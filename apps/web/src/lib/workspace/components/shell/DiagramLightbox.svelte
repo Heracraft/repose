@@ -8,9 +8,8 @@
 		subscribeDiagramLightbox,
 		type DiagramLightboxPayload
 	} from '$lib/workspace/diagrams';
-	import { restoreOverlayFocus } from '$lib/workspace/shortcuts';
-	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import Icons from './Icons.svelte';
+	import LightboxShell from './LightboxShell.svelte';
 
 	let payload = $state<DiagramLightboxPayload | null>(null);
 	let svgHtml = $state('');
@@ -21,22 +20,9 @@
 	let unsubscribe: (() => void) | null = null;
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 	let renderToken = 0;
-	let previouslyFocusedEl: HTMLElement | null = null;
-
-	function closeWithFocusRestore(): void {
-		const target = previouslyFocusedEl;
-		previouslyFocusedEl = null;
-		closeDiagramLightbox();
-		requestAnimationFrame(() => {
-			restoreOverlayFocus(target);
-		});
-	}
 
 	onMount(() => {
 		unsubscribe = subscribeDiagramLightbox((next) => {
-			if (next && !payload && typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-				previouslyFocusedEl = document.activeElement;
-			}
 			payload = next;
 		});
 	});
@@ -46,11 +32,6 @@
 		zoomCtrl?.destroy();
 		zoomCtrl = null;
 		if (copyTimer) clearTimeout(copyTimer);
-	});
-
-	$effect(() => {
-		if (!payload) return;
-		return transientOverlayRegistry.register(closeWithFocusRestore);
 	});
 
 	$effect(() => {
@@ -98,29 +79,18 @@
 		};
 	});
 
-	$effect(() => {
-		if (!payload || typeof window === 'undefined') return;
-		const onCaptureKeydown = (e: KeyboardEvent) => {
-			if (e.key === 'Escape') {
-				e.preventDefault();
-				e.stopImmediatePropagation();
-				closeWithFocusRestore();
-			} else if (e.key === '+' || e.key === '=') {
-				e.preventDefault();
-				zoomCtrl?.zoomBy(1.25);
-			} else if (e.key === '-') {
-				e.preventDefault();
-				zoomCtrl?.zoomBy(0.8);
-			} else if (e.key === '0') {
-				e.preventDefault();
-				zoomCtrl?.reset();
-			}
-		};
-		window.addEventListener('keydown', onCaptureKeydown, true);
-		return () => {
-			window.removeEventListener('keydown', onCaptureKeydown, true);
-		};
-	});
+	function handleKeyDown(e: KeyboardEvent): void {
+		if (e.key === '+' || e.key === '=') {
+			e.preventDefault();
+			zoomCtrl?.zoomBy(1.25);
+		} else if (e.key === '-') {
+			e.preventDefault();
+			zoomCtrl?.zoomBy(0.8);
+		} else if (e.key === '0') {
+			e.preventDefault();
+			zoomCtrl?.reset();
+		}
+	}
 
 	function copySource(): void {
 		if (!payload || typeof navigator === 'undefined' || !navigator.clipboard) return;
@@ -147,138 +117,82 @@
 </script>
 
 {#if payload}
-	<div class="dlb-overlay" role="dialog" aria-modal="true" aria-label={`Expanded ${payload.label} diagram`}>
-		<button
-			type="button"
-			class="dlb-scrim"
-			aria-label="Close diagram preview"
-			onclick={closeWithFocusRestore}
-		></button>
+	<LightboxShell
+		ariaLabel={`Expanded ${payload.label} diagram`}
+		closeAriaLabel="Close diagram preview"
+		onClose={closeDiagramLightbox}
+		onKeyDown={handleKeyDown}
+		class="dlb-panel"
+	>
+		{#snippet title()}
+			<span class="dlb-title ws-mono">{payload?.label}</span>
+		{/snippet}
 
-		<div class="dlb-panel">
-			<header class="dlb-head">
-				<span class="dlb-title ws-mono">{payload.label}</span>
+		{#snippet actions()}
+			<button
+				type="button"
+				class="dlb-icon-btn ws-interactive"
+				aria-label="Zoom out"
+				title="Zoom out (-)"
+				onclick={() => zoomCtrl?.zoomBy(0.8)}
+			>
+				<Icons name="minus" size={14} />
+			</button>
+			<button
+				type="button"
+				class="dlb-text-btn ws-interactive"
+				aria-label="Reset zoom"
+				title="Reset zoom (0)"
+				onclick={() => zoomCtrl?.reset()}
+			>
+				Fit
+			</button>
+			<button
+				type="button"
+				class="dlb-icon-btn ws-interactive"
+				aria-label="Zoom in"
+				title="Zoom in (+)"
+				onclick={() => zoomCtrl?.zoomBy(1.25)}
+			>
+				<Icons name="plus" size={14} />
+			</button>
 
-				<div class="dlb-controls">
-					<button
-						type="button"
-						class="dlb-icon-btn ws-interactive"
-						aria-label="Zoom out"
-						title="Zoom out (-)"
-						onclick={() => zoomCtrl?.zoomBy(0.8)}
-					>
-						<Icons name="minus" size={14} />
-					</button>
-					<button
-						type="button"
-						class="dlb-text-btn ws-interactive"
-						aria-label="Reset zoom"
-						title="Reset zoom (0)"
-						onclick={() => zoomCtrl?.reset()}
-					>
-						Fit
-					</button>
-					<button
-						type="button"
-						class="dlb-icon-btn ws-interactive"
-						aria-label="Zoom in"
-						title="Zoom in (+)"
-						onclick={() => zoomCtrl?.zoomBy(1.25)}
-					>
-						<Icons name="plus" size={14} />
-					</button>
+			<span class="dlb-sep" aria-hidden="true"></span>
 
-					<span class="dlb-sep" aria-hidden="true"></span>
+			<button
+				type="button"
+				class="dlb-text-btn ws-interactive"
+				onclick={copySource}
+			>
+				<Icons name={copied ? 'check' : 'copy'} size={12} />
+				<span>{copied ? 'Copied' : 'Copy'}</span>
+			</button>
+			{#if svgHtml}
+				<button
+					type="button"
+					class="dlb-icon-btn ws-interactive"
+					aria-label="Download SVG"
+					title="Download SVG"
+					onclick={downloadSvg}
+				>
+					<Icons name="download" size={14} />
+				</button>
+			{/if}
+		{/snippet}
 
-					<button
-						type="button"
-						class="dlb-text-btn ws-interactive"
-						onclick={copySource}
-					>
-						<Icons name={copied ? 'check' : 'copy'} size={12} />
-						<span>{copied ? 'Copied' : 'Copy'}</span>
-					</button>
-					{#if svgHtml}
-						<button
-							type="button"
-							class="dlb-icon-btn ws-interactive"
-							aria-label="Download SVG"
-							title="Download SVG"
-							onclick={downloadSvg}
-						>
-							<Icons name="download" size={14} />
-						</button>
-					{/if}
-					<button
-						type="button"
-						class="dlb-icon-btn ws-interactive"
-						aria-label="Close"
-						title="Close (Esc)"
-						onclick={closeWithFocusRestore}
-					>
-						<Icons name="x" size={15} />
-					</button>
-				</div>
-			</header>
-
-			<div class="dlb-stage">
-				{#if errMsg}
-					<div class="dlb-err" role="alert">{errMsg}</div>
-				{:else if !svgHtml}
-					<div class="dlb-loading" role="status">Rendering diagram…</div>
-				{/if}
-				<div class="dlb-canvas" bind:this={canvasHost} hidden={!svgHtml}></div>
-			</div>
-		</div>
-	</div>
+		{#if errMsg}
+			<div class="dlb-err" role="alert">{errMsg}</div>
+		{:else if !svgHtml}
+			<div class="dlb-loading" role="status">Rendering diagram…</div>
+		{/if}
+		<div class="dlb-canvas" bind:this={canvasHost} hidden={!svgHtml}></div>
+	</LightboxShell>
 {/if}
 
 <style>
-	.dlb-overlay {
-		position: fixed;
-		inset: 0;
-		z-index: 95;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 16px;
-		box-sizing: border-box;
-	}
-
-	.dlb-scrim {
-		position: fixed;
-		inset: 0;
-		border: 0;
-		background: var(--ws-modal-scrim);
-		backdrop-filter: blur(6px);
-		-webkit-backdrop-filter: blur(6px);
-		cursor: default;
-	}
-
-	.dlb-panel {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		flex-direction: column;
-		width: min(1160px, 100%);
+	:global(.dlb-panel) {
+		width: min(1160px, calc(100vw - 32px));
 		height: min(86vh, 840px);
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-lg);
-		background: var(--ws-canvas-bg);
-		box-shadow: var(--ws-pop-shadow);
-		overflow: hidden;
-	}
-
-	.dlb-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-		height: 44px;
-		padding: 0 10px 0 14px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-elevated-bg);
-		flex: none;
 	}
 
 	.dlb-title {
@@ -286,12 +200,6 @@
 		font-weight: 500;
 		color: var(--ws-ink-2);
 		text-transform: lowercase;
-	}
-
-	.dlb-controls {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
 	}
 
 	.dlb-sep {
@@ -338,20 +246,9 @@
 	@media (hover: hover) and (pointer: fine) {
 		.dlb-icon-btn:hover,
 		.dlb-text-btn:hover {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 		}
-	}
-
-	.dlb-stage {
-		position: relative;
-		flex: 1 1 auto;
-		min-height: 0;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		overflow: hidden;
-		background: var(--ws-canvas-bg);
 	}
 
 	.dlb-canvas {
@@ -382,14 +279,5 @@
 
 	.dlb-err {
 		color: var(--hk-err);
-	}
-
-	@media (max-width: 767.98px) {
-		.dlb-overlay {
-			padding: 8px;
-		}
-		.dlb-panel {
-			height: min(88dvh, 840px);
-		}
 	}
 </style>

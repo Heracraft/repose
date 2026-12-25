@@ -54,7 +54,7 @@ An invite link (`/try/<code>`) gives you a hosted trial pass on Solo, Plus or Pr
 
 ## Your own hardware
 
-If the machines are yours, Linux x86 boxes or Mac minis, the Your own hardware plan is **$10 a month** for any number of hosts you own, with **14 days free and no card** first. [Your own hardware](/docs/own-hardware) has the rest.
+If the machines are yours, Linux x86 machines or Mac minis, the Your own hardware plan is **$10 a month** for any number of hosts you own, with **14 days free and no card** first. [Your own hardware](/docs/own-hardware) has the rest.
 
 - You can't switch between Your own hardware and a hosted plan. Cancel one, and choose the other when it ends.
 

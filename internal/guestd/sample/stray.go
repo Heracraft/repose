@@ -297,7 +297,7 @@ func (s *strayWatcher) candidates(devUID, manager int) []int {
 		// 2. A pane's or a session's scope, or herdr's unit, whose panes
 		// share it. Any other .service is a browser someone ran on
 		// purpose, and a container is outside dev's slice altogether.
-		if !strayCgroup(s.readCgroup(pid), devUID) {
+		if !strayCgroup(readCgroup(s.paths, pid), devUID) {
 			continue
 		}
 		// 4. Nobody is connected to it.
@@ -341,8 +341,8 @@ func strayCgroup(path string, devUID int) bool {
 }
 
 // readCgroup reads the cgroup v2 path of a process, "" when it has none.
-func (s *strayWatcher) readCgroup(pid int) string {
-	b, err := os.ReadFile(filepath.Join(s.paths.ProcPID(strconv.Itoa(pid)), "cgroup"))
+func readCgroup(paths sysdep.Paths, pid int) string {
+	b, err := os.ReadFile(filepath.Join(paths.ProcPID(strconv.Itoa(pid)), "cgroup"))
 	if err != nil {
 		return ""
 	}

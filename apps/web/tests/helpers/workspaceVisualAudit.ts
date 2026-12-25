@@ -90,7 +90,8 @@ export interface WorkspaceVisualAuditFinding {
 		| 'broken-image'
 		| 'code-surface-separation'
 		| 'button-contrast'
-		| 'control-fill-step-down';
+		| 'control-fill-step-down'
+		| 'surface-fill-step-down';
 	detail: string;
 }
 
@@ -206,7 +207,56 @@ export async function auditWorkspaceVisualHealth(
 				controls.push({ label, bgStack: effectiveBg(el), parentBgStack });
 			}
 
-			return { overflow, brokenImages, codeBlocks, buttons, controls };
+			// Card/accordion/table/code/diagram headers and nested chrome surfaces
+			// that must never step down darker than their container or sibling body in dark mode.
+			const nestedSurfaces: {
+				label: string;
+				bgStack: string[];
+				parentBgStack: string[];
+				siblingBodyBgStack?: string[];
+			}[] = [];
+			const seenSurface = new Set<string>();
+			const headerSelectors =
+				'.ws-cc-head, .queue-head, .l2-out-head, .subagent-reply-head, .aside-head, ' +
+				'.md-code-head, .ws-code-head, .ws-carousel-head, .ws-diagram-head, .ws-md-summary';
+			const surfaceSelectors =
+				headerSelectors +
+				', .ws-cc-body, .ws-code-foot, .ws-md-details-body, .ws-md th, .fsv-table th, ' +
+				'.approval-cmd, .ws-inline-comment, .dlb-stage, .ws-lb-stage, .ws-term-head, ' +
+				'.fdv-toolbar, .fsv-sandbox-bar > *, .user-bubble > *, .rest-banner > *';
+
+			for (const el of Array.from(root.querySelectorAll(surfaceSelectors))) {
+				const rect = el.getBoundingClientRect();
+				if (rect.width < 14 || rect.height < 14) continue;
+				const cs = getComputedStyle(el);
+				if (cs.visibility === 'hidden' || Number.parseFloat(cs.opacity) < 0.5) continue;
+				const own = cs.backgroundColor;
+				if (!own || own === 'rgba(0, 0, 0, 0)' || own === 'transparent') continue;
+				const classes = Array.from(el.classList)
+					.filter((c) => !/^(s-|svelte-)/.test(c))
+					.slice(0, 3)
+					.join('.');
+				const label = el.tagName.toLowerCase() + (classes ? `.${classes}` : '');
+				const parentBgStack = effectiveBg(el.parentElement);
+				let siblingBodyBgStack: string[] | undefined;
+				if (el.matches(headerSelectors) && el.nextElementSibling) {
+					const sibRect = el.nextElementSibling.getBoundingClientRect();
+					if (sibRect.width >= 14 && sibRect.height >= 14) {
+						siblingBodyBgStack = effectiveBg(el.nextElementSibling);
+					}
+				}
+				const key = `${label}|${own}|${parentBgStack.join('|')}|${siblingBodyBgStack?.join('|') ?? ''}`;
+				if (seenSurface.has(key)) continue;
+				seenSurface.add(key);
+				nestedSurfaces.push({
+					label,
+					bgStack: effectiveBg(el),
+					parentBgStack,
+					siblingBodyBgStack
+				});
+			}
+
+			return { overflow, brokenImages, codeBlocks, buttons, controls, nestedSurfaces };
 		},
 		{ sel: rootSelector }
 	);
@@ -276,8 +326,27 @@ export async function auditWorkspaceVisualHealth(
 		if (isFillStepDown(own, behind)) {
 			findings.push({
 				rule: 'control-fill-step-down',
-				detail: `${control.label} is ${hex(own)} on ${hex(behind)}: darker than what it sits on. In the dark a control steps up; use var(--hk-field) (Workspace: var(--ws-surface-subtle)), not a page or chrome colour.`
+				detail: `${control.label} is ${hex(own)} on ${hex(behind)}: darker than what it sits on. In the dark a control steps up; use var(--hk-field) (Workspace: var(--ws-control-bg)), not a page or chrome colour.`
 			});
+		}
+	}
+
+	for (const surface of raw.nestedSurfaces) {
+		const own = resolveStack(surface.bgStack);
+		const behind = resolveStack(surface.parentBgStack);
+		if (isFillStepDown(own, behind)) {
+			findings.push({
+				rule: 'surface-fill-step-down',
+				detail: `${surface.label} is ${hex(own)} on ${hex(behind)}: darker than its container. In the dark nested headers and surfaces step up (use var(--ws-card-head-bg) or var(--ws-control-bg)), never var(--ws-rail-bg) or var(--ws-canvas-bg).`
+			});
+		} else if (surface.siblingBodyBgStack) {
+			const body = resolveStack(surface.siblingBodyBgStack);
+			if (isFillStepDown(own, body)) {
+				findings.push({
+					rule: 'surface-fill-step-down',
+					detail: `${surface.label} header is ${hex(own)} above a lighter body ${hex(body)}: an accordion or card header must not step down darker than its body in dark mode.`
+				});
+			}
 		}
 	}
 

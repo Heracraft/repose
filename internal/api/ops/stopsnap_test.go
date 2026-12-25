@@ -46,3 +46,40 @@ func TestStopWithoutItsSnapshotLeavesProjectStopped(t *testing.T) {
 		t.Fatalf("start: %+v", op.Error)
 	}
 }
+
+// I-2717: a machine that did not shut down when asked had its power cut.
+// The owner is told once, a restart keeps saying it on the machine it
+// started again, and the next stop and start clear it.
+func TestAPowerCutIsTold(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	u := h.NewUser("ines")
+	p := h.CreateRunning(u, "todo-app")
+	pid := p.ID
+	run := func(kind string, phases []string) {
+		t.Helper()
+		if op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: kind, ProjectID: &pid, Phases: phases})); op.State != "done" {
+			t.Fatalf("%s: %+v", kind, op.Error)
+		}
+	}
+	told := func() (n int) {
+		evs, _ := store.ListEvents(h.Ctx, h.Pool, pid, time.Time{}, 50)
+		for _, e := range evs {
+			if e.Kind == ops.EventPowerCut {
+				n++
+			}
+		}
+		return n
+	}
+	h.Fake.SetStopPowerCut(true)
+	run(ops.KindStart, ops.PlanRestart(false))
+	p = h.Project(pid)
+	if p.State != "running" || p.LastError == nil || !strings.HasPrefix(*p.LastError, "power_cut: todo-app ") || told() != 1 {
+		t.Fatalf("project %s %v, %d events", p.State, p.LastError, told())
+	}
+	h.Fake.SetStopPowerCut(false)
+	run(ops.KindStop, ops.PlanStop())
+	run(ops.KindStart, ops.PlanStart(false))
+	if p = h.Project(pid); p.LastError != nil || told() != 1 {
+		t.Fatalf("after an orderly stop: %v, %d events", p.LastError, told())
+	}
+}

@@ -481,7 +481,7 @@ func (m *Manager) reconcileWorkspaceGuest(ctx context.Context, id string) {
 		return
 	}
 	// CRITICAL: Never wake or dial resting, paused, frozen, saved, held, or non-erofs guests.
-	if !m.canReconcileWorkspace(g) {
+	if !m.canReconcileWorkspace(g) || m.hasLayerWish(id) {
 		return
 	}
 
@@ -642,7 +642,7 @@ func (m *Manager) reconcileWorkspaceGuest(ctx context.Context, id string) {
 		mon.updateWorkspacePing(ver, sha)
 		m.clearWorkspaceGuestPending(id)
 		m.countWorkspaceSwap(stateStr)
-		m.log(g).Info("workspace binary reconciled", "event", "workspace_swap", "outcome", stateStr, "version", ver)
+		m.log(g).Info("workspace binary reconciled", "event", "workspace_swap", "outcome", stateStr, "version", target.manifest.Version, "active", ver == target.manifest.Version)
 	case "deferred_busy":
 		m.scheduleWorkspaceBusyRetry(id)
 		m.countWorkspaceSwap("deferred_busy")
@@ -654,7 +654,7 @@ func (m *Manager) reconcileWorkspaceGuest(ctx context.Context, id string) {
 		m.markWorkspaceVersionBad(g, target.manifest.Version, "rolled_back")
 	default:
 		m.countWorkspaceSwap("error")
-		m.log(g).Warn("workspace swap unexpected state", "event", "workspace_swap", "outcome", "error", "version", target.manifest.Version, "state", stateStr)
+		m.log(g).Warn("workspace swap unexpected state", "event", "workspace_swap", "outcome", "error", "version", target.manifest.Version)
 		m.scheduleWorkspaceErrorRetry(id)
 	}
 }

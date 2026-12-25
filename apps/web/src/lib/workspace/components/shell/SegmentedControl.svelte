@@ -1,7 +1,11 @@
 <script lang="ts" module>
+	import type { IconName } from './Icons.svelte';
+
 	export interface SegmentedOption<T extends string = string> {
 		value: T;
 		label: string;
+		icon?: IconName;
+		iconOnly?: boolean;
 		badge?: number | string | null;
 		title?: string;
 		disabled?: boolean;
@@ -12,18 +16,19 @@
 	/**
 	 * Canonical Workspace segmented control.
 	 *
-	 * Visual height stays compact at every viewport width (28px for `sm`, 32px for `md`);
-	 * touch targets expand invisibly to 44px vertically via `::after` so mobile controls
-	 * never inflate into oversized bricks.
+	 * Visual height stays compact at every viewport width (26px for `xs`, 28px for `sm`,
+	 * 32px for `md`); touch targets expand invisibly to 44px vertically via `::after`
+	 * so mobile controls never inflate into oversized bricks.
 	 */
 	import { onMount } from 'svelte';
+	import Icons from './Icons.svelte';
 
 	interface Props {
 		options: readonly SegmentedOption<T>[];
 		value: T;
 		ariaLabel: string;
 		role?: 'tablist' | 'radiogroup' | 'group';
-		size?: 'sm' | 'md';
+		size?: 'xs' | 'sm' | 'md';
 		fullWidth?: boolean;
 		equalWidth?: boolean;
 		onchange?: (value: T) => void;
@@ -111,6 +116,7 @@
 <div
 	bind:this={trackEl}
 	class="ws-sc {klass}"
+	class:is-xs={size === 'xs'}
 	class:is-md={size === 'md'}
 	class:is-grid={useGrid}
 	class:is-full={fullWidth}
@@ -130,17 +136,24 @@
 			type="button"
 			class="ws-sc-btn ws-interactive"
 			class:is-selected={selected}
+			class:is-icon-only={Boolean(opt.iconOnly && opt.icon)}
 			role={role === 'tablist' ? 'tab' : role === 'radiogroup' ? 'radio' : undefined}
 			aria-selected={role === 'tablist' ? selected : undefined}
 			aria-checked={role === 'radiogroup' ? selected : undefined}
 			aria-pressed={role === 'group' ? selected : undefined}
+			aria-label={opt.iconOnly ? opt.label : undefined}
 			tabindex={role === 'tablist' || role === 'radiogroup' ? (selected ? 0 : -1) : undefined}
-			title={opt.title}
+			title={opt.title ?? (opt.iconOnly ? opt.label : undefined)}
 			disabled={opt.disabled}
 			onclick={() => select(opt)}
 			onkeydown={(e) => handleKeydown(e, idx)}
 		>
-			<span class="ws-sc-label">{opt.label}</span>
+			{#if opt.icon}
+				<Icons name={opt.icon} size={size === 'xs' ? 12 : 13} />
+			{/if}
+			{#if !opt.iconOnly}
+				<span class="ws-sc-label">{opt.label}</span>
+			{/if}
 			{#if opt.badge !== undefined && opt.badge !== null && opt.badge !== ''}
 				<span class="ws-sc-badge ws-tabular">{opt.badge}</span>
 			{/if}
@@ -165,6 +178,11 @@
 		box-sizing: border-box;
 		overflow: visible;
 		flex: none;
+	}
+
+	.ws-sc.is-xs {
+		height: 26px;
+		border-radius: 6px;
 	}
 
 	.ws-sc.is-md {
@@ -234,6 +252,20 @@
 			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
 			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
 			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+
+	.ws-sc.is-xs .ws-sc-btn {
+		padding: 0 7px;
+		border-radius: 4px;
+		font-size: 11.5px;
+	}
+
+	.ws-sc.is-xs .ws-sc-btn.is-icon-only {
+		padding: 0 6px;
+	}
+
+	.ws-sc .ws-sc-btn.is-icon-only {
+		padding: 0 7px;
 	}
 
 	.ws-sc.is-md .ws-sc-btn {

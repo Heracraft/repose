@@ -15,7 +15,7 @@ import (
 // The first `repose run` of an account with no plan and no host of its
 // own asks where the machine should run instead of opening the billing
 // page (DECISIONS I-1750, ENG-289): repose's servers on a trial, or a
-// Linux box or Mac mini the user leaves on. It never suggests the laptop
+// Linux machine or Mac mini the user leaves on. It never suggests the laptop
 // the command runs on: a closed lid sleeps every machine on it, which is
 // the one thing repose is for (DESIGN.md §1).
 //
@@ -33,7 +33,7 @@ var firstRunAsk = func(ctx context.Context, e *Env, prompt string) (answer strin
 
 // hostPoll is how often the wait for a first host reads the account. The
 // wait has no end of its own: it lasts while the person keeps the
-// terminal open, and Ctrl-C ends it, because a Linux box's install takes
+// terminal open, and Ctrl-C ends it, because a Linux machine's install takes
 // as long as its download and its owner's walk to it.
 var hostPoll = 3 * time.Second
 
@@ -199,7 +199,7 @@ func (f firstRun) question(slug string) string {
 	return "Where should " + slug + " run?\n" +
 		"  1. Repose cloud: " + f.cloudTerms() + "\n" +
 		"  2. Your own hardware: " + f.ownTerms() + "\n" +
-		"     on a Linux box or Mac mini you leave on\n"
+		"     on a Linux machine or Mac mini you leave on\n"
 }
 
 const firstRunPrompt = "Choose 1 or 2: "
@@ -306,15 +306,15 @@ func waitForFirstHost(ctx context.Context, e *Env, f firstRun, planned bool, pr 
 	step := "install repose (" + cliInstallLine + "), then run repose host add."
 	switch {
 	case planned:
-		_, _ = fmt.Fprintln(e.ErrOut, "Own hardware runs machines on a host of your own. On your Linux box or Mac mini, "+step)
+		_, _ = fmt.Fprintln(e.ErrOut, "Own hardware runs machines on a host of your own. On your Linux machine or Mac mini, "+step)
 	case f.hostsNow == 0:
 		opts := loginOptsFromEnv(false, false)
 		if browserAvailable(opts.NoBrowser, opts.GuestEnv, opts.Display, opts.GOOS) {
 			_ = openForPlan(billingURL)
 		}
-		_, _ = fmt.Fprintf(e.ErrOut, "Choose Own hardware at %s. Then, on your Linux box or Mac mini, %s\n", billingURL, step)
+		_, _ = fmt.Fprintf(e.ErrOut, "Choose Own hardware at %s. Then, on your Linux machine or Mac mini, %s\n", billingURL, step)
 	default:
-		_, _ = fmt.Fprintln(e.ErrOut, "On your Linux box or Mac mini, "+step)
+		_, _ = fmt.Fprintln(e.ErrOut, "On your Linux machine or Mac mini, "+step)
 	}
 	if l := thisComputerLine(); l != "" {
 		_, _ = fmt.Fprintln(e.ErrOut, l)

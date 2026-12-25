@@ -341,7 +341,8 @@ type sub struct {
 
 // queuedSend is one outbound relay message waiting in a target's FIFO queue
 // while the target works, has a pending say, or is in tmux copy-mode (I-2090).
-// Kept in guestd memory only; never written to disk or logged.
+// Kept in memory, and between two guestds on the tmpfs (save.go); never on the
+// disk, never logged.
 type queuedSend struct {
 	from, to     string // keys
 	fromID       string
@@ -485,6 +486,7 @@ func New(cfg Config) *Relay {
 		wsSyncCh: make(chan struct{}),
 		drainCh:  make(chan struct{}, 1), wakeCh: make(chan struct{}, 1), feedCh: make(chan RelayFeedEvent, feedQueueCap)}
 	r.loadIDs()
+	r.loadSaved()
 	return r
 }
 

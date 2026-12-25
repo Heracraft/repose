@@ -42,7 +42,7 @@
 			ariaLabel={`${parsed.fromName} finished turn`}
 		>
 			{#if renderedBody}
-				<div class="peer-wait-prose ws-md">
+				<div class="ws-md">
 					<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes raw HTML -->
 					{@html renderedBody}
 				</div>
@@ -67,7 +67,7 @@
 			ariaLabel={`${verb} ${parsed.fromName}`}
 		>
 			{#if renderedBody}
-				<div class="peer-wait-prose ws-md">
+				<div class="ws-md">
 					<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderMarkdown escapes raw HTML -->
 					{@html renderedBody}
 				</div>
@@ -75,26 +75,3 @@
 		</PeerDisclosure>
 	{/if}
 {/if}
-
-<style>
-	.peer-wait-prose {
-		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--ws-ink-2);
-	}
-
-	.peer-wait-prose :global(p) {
-		margin: 0 0 6px;
-		font-size: inherit;
-		line-height: inherit;
-		color: inherit;
-	}
-
-	.peer-wait-prose :global(p:last-child) {
-		margin-bottom: 0;
-	}
-
-	.peer-wait-prose :global(code) {
-		font-size: var(--ws-text-xs);
-	}
-</style>

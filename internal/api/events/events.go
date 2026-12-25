@@ -41,6 +41,7 @@ var notifyKinds = map[string]bool{
 	"destroy_failed": true,
 	// A stop or freeze that failed; the CLI returned when it began (I-710, I-2587).
 	"stop_failed":          true,
+	"power_cut":            true, // a machine that did not shut down when asked (I-2717)
 	"freeze_failed":        true,
 	"notifications_paused": true,
 	// A guest stopped because a miner was running (DECISIONS I-239).
@@ -55,6 +56,11 @@ var notifyKinds = map[string]bool{
 	// was filling the host's disk pool, and the machines that ran while
 	// the pool was out of space (DECISIONS I-1992).
 	DiskStoppedKind: true, DiskErrorsKind: true,
+	// A frozen machine that did not wake, its memory kept (I-2733).
+	WakeFailedKind: true,
+	// A machine that keeps crashing, once (DECISIONS I-2683).
+	MachineCrashedKind: true,
+	ConsoleBlockedKind: true,
 	// repose-notify, repose-notify --done and repose-ask (DECISIONS
 	// I-244, I-688).
 	"agent_message": true, "agent_question": true, "agent_done": true,
@@ -134,6 +140,9 @@ var warningKinds = map[string]bool{
 	// A guest that ran while an owned host's pool was out of space
 	// (DECISIONS I-1992); the owner hears it as disk_errors.
 	"disk_errors": true,
+	// A guest that hangs on its console (DECISIONS I-2714); the owner
+	// hears it.
+	ConsoleBlockedKind: true,
 }
 
 // MaxWarningDetail caps a host warning's detail in the api log.
@@ -698,6 +707,18 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 				}
 			}
 		}
+		if len(open) == 0 && st == "error" && p.State != "destroyed" {
+			// Outside the change above: a try that failed at its boot has
+			// said `error` once already.
+			if _, err := i.crashed(ctx, hostID, p, e.GuestStateChanged.Reason, ev.EventId); err != nil {
+				i.log.Error("crashed machine", "event", "guest_state", "project_id", p.ID.String(), "err", err.Error())
+				return false
+			}
+		}
+		if st == "running" {
+			// It lasts no longer than the crash does.
+			_, _ = i.pool.Exec(ctx, "update projects set last_error = null where id = $1 and last_error like $2", p.ID, MachineCrashedKind+":%") // best effort; the next start clears it too
+		}
 		// A restore over the project replaces its guest: the old one is
 		// destroyed on the host, and the project lives on. "machine
 		// destroyed" in the project's history then reads as the project
@@ -900,6 +921,28 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			}
 			if err := i.diskErrors(ctx, hostID, p, e.HostWarning.Detail == DiskCheckTimedOut); err != nil {
 				i.log.Error("disk errors notice", "event", "guest_disk_fault", "project_id", p.ID.String(), "err", err.Error())
+				return false
+			}
+		}
+		if kind == "guest_wake_failed" && e.HostWarning.GetGuestId() != "" {
+			// A frozen machine whose memory hostd keeps and could not wake.
+			// An older hostd names no guest here.
+			p, err := i.projectOnHost(ctx, hostID, e.HostWarning.GetGuestId())
+			if err != nil {
+				return i.lookupSettled(err)
+			}
+			if err := i.wakeFailed(ctx, p); err != nil {
+				i.log.Error("failed wake notice", "event", "guest_wake_fail", "project_id", p.ID.String(), "err", err.Error())
+				return false
+			}
+		}
+		if kind == ConsoleBlockedKind && e.HostWarning.GetGuestId() != "" {
+			p, err := i.projectOnHost(ctx, hostID, e.HostWarning.GetGuestId())
+			if err != nil {
+				return i.lookupSettled(err)
+			}
+			if err := i.consoleBlocked(ctx, p); err != nil {
+				i.log.Error("console notice", "event", "host_warning", "kind", kind, "project_id", p.ID.String(), "err", err.Error())
 				return false
 			}
 		}

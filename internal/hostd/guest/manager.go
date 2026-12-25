@@ -194,6 +194,9 @@ type Error struct {
 	// console was classified as.
 	NoReady bool
 	Reason  string
+	// exited marks a boot whose hypervisor process exited before Ready:
+	// bootPart does not wait for the whole image and retry it.
+	exited bool
 	// interrupted marks a failure caused by the host shutting down
 	// (I-650): run neither stores nor sends it.
 	interrupted bool
@@ -255,7 +258,9 @@ type Config struct {
 	// later (DECISIONS I-62).
 	VirtiofsSocketWait time.Duration
 	StopTimeoutS       uint32
-	EgressMbit         int
+	// StopGuestdWait and ButtonWait are stop.go's; 0 is their default.
+	StopGuestdWait, ButtonWait time.Duration
+	EgressMbit                 int
 	// DownloadMbit limits what a guest receives from outside the host
 	// (DECISIONS I-451); EgressMbit what it sends (I-217).
 	DownloadMbit int
@@ -327,6 +332,10 @@ type Config struct {
 	// unit holds what the guest uses. Guests started before keep their
 	// devices until their next start.
 	FreePageReporting bool
+	// WipeFreed has guests write zeros over the memory they freed
+	// (wipe.go, DECISIONS I-2697): a host whose hypervisor keeps what a
+	// guest frees, a Mac.
+	WipeFreed bool
 	// PauseIdle lets this host rest an idle guest: it is what puts
 	// `pause` in Hello.features, so an api places no pause and no wake
 	// here without it (DECISIONS I-818). Off by default, because a plain
@@ -375,6 +384,9 @@ type Config struct {
 	WorkspaceArch string
 	// WorkspaceRetryBase and WorkspaceDebounce tune workspace hot-swap
 	// retry backoff and idle-event debounce (I-2096); zero takes defaults.
+	// LayerSecond is how long a second of the layer's rules takes; 0 is a
+	// second (tests).
+	LayerSecond        time.Duration
 	WorkspaceRetryBase time.Duration
 	WorkspaceDebounce  time.Duration
 }
@@ -399,6 +411,12 @@ func (c Config) Defaults() Config {
 	}
 	if c.SetupTimeout == 0 {
 		c.SetupTimeout = vsockclient.SetupTimeout
+	}
+	if c.StopGuestdWait == 0 {
+		c.StopGuestdWait = StopGuestdWait
+	}
+	if c.ButtonWait == 0 {
+		c.ButtonWait = ButtonWait
 	}
 	if c.StopTimeoutS == 0 {
 		c.StopTimeoutS = 60
@@ -530,6 +548,9 @@ type Deps struct {
 	// Images is the erofs base image cache (DECISIONS I-1478); nil on a
 	// host without --images-dir, which boots no erofs guest.
 	Images *baseimg.Cache
+	// Arriving gives a machine its root while its base image arrives
+	// (DECISIONS I-2678); nil makes every start wait for the whole image.
+	Arriving ArrivingDisks
 	// WorkspaceCache is the verified Linux repose-workspace binary cache
 	// (DECISIONS I-2096); nil falls back to <Images.Dir>/workspace when
 	// Images is set.
@@ -537,11 +558,18 @@ type Deps struct {
 	// WorkspacePubKeyPEM overrides workspaceupdate.ReleasePubKeyPEM for
 	// verifying SetWorkspaceBinary manifests (tests).
 	WorkspacePubKeyPEM string
-	Blob               snapshot.Blob
-	Stream             snapshot.Streamer
-	Emit               Emitter
-	Metrics            *metrics.M
-	Log                *slog.Logger
+	// LayerKeys overrides layer.TrustedKeys (tests).
+	LayerKeys []string
+	Blob      snapshot.Blob
+	Stream    snapshot.Streamer
+	Emit      Emitter
+	Metrics   *metrics.M
+	Log       *slog.Logger
+	// MemPressure is macOS's memory pressure level, the bytes it has
+	// written to swap since it booted, and what all programs on the Mac
+	// hold, machines included; set on a Mac alone, where the guard goes by
+	// it and not by free memory (pressureguard.go).
+	MemPressure func() (level int, swappedOut, held uint64, err error)
 	// MemInfo returns total and available host memory.
 	MemInfo func() (total, avail uint64, err error)
 	// Load1 returns the one-minute load average.
@@ -584,7 +612,7 @@ type Deps struct {
 	Park ParkDeps
 	// GuestsSliceMemory returns guests.slice's memory.current, and
 	// SetOOMScoreAdj writes a process's oom_score_adj: an owned host's
-	// free memory and OOM order (owned.go, DECISIONS I-1626). Nil in
+	// free memory and the kernel's choice (owned.go, DECISIONS I-1626). Nil in
 	// either leaves that part out (tests that do not exercise it).
 	GuestsSliceMemory func() (uint64, error)
 	SetOOMScoreAdj    func(pid, adj int) error
@@ -605,10 +633,18 @@ type Deps struct {
 	// snapshot's size (DECISIONS I-1666). False on Linux.
 	FileVolumes bool
 	// RestartOnExit boots a running machine again when its hypervisor
-	// process ends unexpectedly (create.go unexpectedExit), within a
-	// budget: a Mac, where a VM is one process and D1's launcher
-	// relaunched its VM. False on Linux: the machine goes to error.
+	// process ends unexpectedly (crash.go). hostd sets it on every host;
+	// false (a test) leaves the machine in error.
 	RestartOnExit bool
+	// HostDNS answers the machines' lookups with the host's own resolver
+	// (names.go, DECISIONS I-2680). Nil leaves every machine with what its
+	// base image names: repose's servers.
+	HostDNS HostDNS
+	// NetInHostd says the guests' TCP connections to the outside end in
+	// hostd's own process (unet, a Mac), so each hostd start finds running
+	// guests whose connections are all gone. False on Linux, where the
+	// kernel forwards them.
+	NetInHostd bool
 	// RestartHost restarts the machine hostd runs on, for RestartHost
 	// after every guest is parked (DECISIONS I-1690). Nil on Linux, where
 	// RestartHost is refused.
@@ -744,6 +780,12 @@ type Manager struct {
 	// held are parked guests whose restore waits for Park.CanRestore
 	// (park.go); guarded by mu.
 	held map[string]bool
+	// crashBoots holds the boots of crashed machines, crashQueued the
+	// machines whose next try is queued (crash.go).
+	crashBoots  chan struct{}
+	crashQueued sync.Map
+	// names is each machine's state of names.go; under mu.
+	names map[string]*guestNames
 	// restarts are RestartOnExit's recent restarts per guest; under mu.
 	restarts map[string][]time.Time
 	// boots is each guest's last boot that reached running, step by step
@@ -765,6 +807,10 @@ type Manager struct {
 	// command, so the queue's line and the build's own share one sequence.
 	buildBusy int
 	buildSeq  map[string]uint64
+	// leave ends the wait of a guest's create or start for its base image, and
+	// leaving counts the stops and destroys that wait for it (arriving.go).
+	leave   map[string]context.CancelFunc
+	leaving map[string]int
 
 	cidr        *net.IPNet
 	base        net.IP
@@ -801,6 +847,10 @@ type Manager struct {
 	// (I-1682).
 	wakeAtUnlock sync.Map // guest id -> true
 	rebindDue    sync.Map // guest id -> true
+	// nudgeDue are the guests found running at hostd's start on a host
+	// whose network ended with the last hostd (Deps.NetInHostd): their
+	// monitor nudges them at its first session (nudge.go).
+	nudgeDue sync.Map // guest id -> true
 	// commitMu makes one boot's sizing at a time; reserved holds each
 	// boot's share until its record counts it (commit.go, I-1712).
 	commitMu sync.Mutex
@@ -838,6 +888,9 @@ type Manager struct {
 	// failed after retries so SaveRests reaps them on a later tick without
 	// waiting for a hostd restart (DECISIONS I-2353). Under restMu.
 	retryDiscard map[string]bool
+	// awaited are the guests woken from a save that have not answered yet
+	// (savekeep.go); under restMu.
+	awaited map[string]bool
 	// bgWG tracks detached background post-thaw goroutines (async discardRest
 	// and async rebindAuthShare) so Manager.Close waits for them cleanly.
 	bgWG sync.WaitGroup
@@ -877,6 +930,12 @@ type Manager struct {
 	// owned is the reclaim's state between samples and the OOM order's
 	// lock on a host its user owns (owned.go, DECISIONS I-1626).
 	owned ownedState
+	wiped wipeState
+	// memoryShort is what the guard on a Mac last found (MemoryShort).
+	memoryShort atomic.Bool
+	// vmsHeld is what the Mac held for all VMs at the last sample, and
+	// othersHeld what its other programs held at the guard's last look.
+	vmsHeld, othersHeld atomic.Uint64
 
 	// tallyOnce publishes the host's park and unpark totals at the first
 	// unpark of this process, which is hostd's start: adding them again at
@@ -885,7 +944,8 @@ type Manager struct {
 	tallyOnce sync.Once
 
 	// ws holds zero-restart repose-workspace binary hot-swap state (I-2096).
-	ws *wsState
+	ws  *wsState
+	lay *layerState
 }
 
 // New builds a Manager; Run must be called before commands are dispatched.
@@ -918,10 +978,12 @@ func New(cfg Config, d Deps) (*Manager, error) {
 		last:      map[string]sampleCursor{},
 		lastGuest: map[string]guestFigures{},
 		buildSeq:  map[string]uint64{},
-		ops:       make(chan struct{}, cfg.MaxOps),
-		buildCh:   make(chan job, cfg.MaxBuildQueue),
-		cidr:      ipn, base: ipn.IP.To4(), maxIndex: size - 4,
+		leave:     map[string]context.CancelFunc{}, leaving: map[string]int{},
+		ops: make(chan struct{}, cfg.MaxOps), crashBoots: make(chan struct{}, cfg.MaxOps),
+		buildCh: make(chan job, cfg.MaxBuildQueue),
+		cidr:    ipn, base: ipn.IP.To4(), maxIndex: size - 4,
 		owned: ownedState{idle: map[string]int{}, dropped: map[string]bool{}},
+		wiped: wipeState{busy: map[string]chan struct{}{}, zero: map[string]uint64{}, restored: map[string]uint64{}},
 		ws:    newWSState(),
 	}
 	if cfg.Burst {
@@ -929,6 +991,7 @@ func New(cfg Config, d Deps) (*Manager, error) {
 	}
 	m.ctx, m.stop = context.WithCancel(context.Background())
 	m.loadWorkspaceTarget()
+	m.loadLayers()
 	return m, nil
 }
 
@@ -938,9 +1001,15 @@ func (m *Manager) Run() {
 		m.wg.Add(1)
 		go m.buildWorker()
 	}
+	// On every host: a kill from before this start is not the next crash's
+	// cause (I-2683).
+	m.initOOMSeen()
+	if m.layerOn() {
+		m.wg.Add(1)
+		go m.layerLoop()
+	}
 	if m.cfg.Owned {
 		// The memory guard (DECISIONS I-1650).
-		m.initOOMSeen()
 		m.wg.Add(1)
 		go m.guardLoop()
 	}
@@ -1026,6 +1095,9 @@ func (m *Manager) ipForIndex(i uint32) string {
 	return fmt.Sprintf("%d.%d.%d.%d", n>>24, n>>16&255, n>>8&255, n&255)
 }
 
+// Gateway is the guests' gateway address on this host.
+func (m *Manager) Gateway() string { return m.gateway() }
+
 func (m *Manager) gateway() string {
 	ip := make(net.IP, 4)
 	copy(ip, m.base)
@@ -1066,6 +1138,11 @@ func (m *Manager) setState(g *state.Guest, st, reason string) error {
 	switch st {
 	case StateRunning, StateStopping, StateDestroying, StateRestoring:
 		g.Interrupted = nil
+	}
+	// A machine its owner stops, restores or destroys is not tried again.
+	switch st {
+	case StateStopping, StateStopped, StateDestroying, StateRestoring:
+		g.Crashed = nil
 	}
 	// A guest whose state changes is not resting (I-818): whatever moved
 	// it -- a stop, a restore, a reconcile, an unpark's resume -- left its
@@ -1174,6 +1251,8 @@ func (m *Manager) newEvent(ev any) *hostdv1.Event {
 	case *hostdv1.Event_TriggerRun:
 		e.Ev = v
 	case *hostdv1.Event_ConnectorAuthFailed:
+		e.Ev = v
+	case *hostdv1.Event_GuestLayer:
 		e.Ev = v
 	default:
 		// An event kind nobody added here is an event with no payload,
@@ -1346,6 +1425,7 @@ func (m *Manager) Hello() *hostdv1.Hello {
 		// does not hand an account past its allowance its cores again
 		// (DECISIONS I-1128).
 		gst.BurstDenied = g.BurstDenied
+		gst.Layer = m.layerReport(g)
 		h.Guests = append(h.Guests, gst)
 	}
 	return h
@@ -1380,6 +1460,9 @@ func (m *Manager) Heartbeat() *hostdv1.Heartbeat {
 		hb.Load1 = m.d.Load1()
 	}
 	hb.LastUpdate = m.readLastUpdate()
+	if hb.MemoryShort = m.MemoryShort(); hb.MemoryShort {
+		hb.OtherProgramsBytes = m.othersHeld.Load()
+	}
 	gs, _ := m.d.State.ListGuests() // see Hello
 	for _, g := range gs {
 		if g.State == StateRunning {
@@ -1519,6 +1602,7 @@ func (m *Manager) forgetSecrets(guestID string) {
 	delete(m.connPending, guestID)
 	m.mu.Unlock()
 	m.forgetWorkspace(guestID)
+	m.forgetLayer(guestID)
 }
 
 // --- dispatch ---------------------------------------------------------
@@ -1580,6 +1664,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetUpdateHold"
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return "SetWorkspaceBinary"
+	case *hostdv1.Command_SetLayer:
+		return "SetLayer"
 	case *hostdv1.Command_PrefetchBase:
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:
@@ -1674,6 +1760,9 @@ func (m *Manager) Dispatch(cmd *hostdv1.Command) {
 	key := Target(cmd)
 	if key == "" {
 		key = "host"
+	}
+	if ends(cmd) {
+		m.leaves(key)
 	}
 	// A wake is milliseconds and is what a user is waiting for, so it
 	// takes no op slot: with every slot held by builds it would otherwise
@@ -1868,13 +1957,14 @@ func (m *Manager) run(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Result
 	kind := Kind(cmd)
 	m.d.Log.Info("command start", "event", "command_start", "command_id", cmd.CommandId, "kind", kind, "guest_id", Target(cmd))
 	res := m.execute(ctx, cmd)
-	if wasInterrupted(res) && (m.hostDown.Load() || m.shuttingDown.Load() && (kind == "StopGuest" || kind == "DestroyGuest")) {
+	if wasInterrupted(res) && (m.hostDown.Load() || m.shuttingDown.Load() && (kind == "StopGuest" || kind == "DestroyGuest" || kind == "WakeGuest")) {
 		// Not stored: a resend after the restart runs the command again.
-		// A stop or destroy cut off by a plain hostd restart is resent
+		// A stop, destroy or wake cut off by a plain hostd restart is resent
 		// too: run again, it finds the guest as the cut left it and
-		// finishes, where a stored failure left the machine in error
-		// (review-cli R2). A boot cut off that way is still answered
-		// (I-650): nothing else would settle its half-started units.
+		// finishes, where a stored failure left the machine in error or
+		// refused the next wake (review-cli R2, I-2733). A boot cut off
+		// that way is still answered (I-650): nothing else would settle
+		// its half-started units.
 		m.d.Log.Warn("command interrupted by the shutdown", "event", "command_result", "command_id", cmd.CommandId, "kind", kind, "result", "interrupted", "guest_id", Target(cmd))
 		return nil
 	}
@@ -1908,15 +1998,23 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 	id := cmd.CommandId
 	switch c := cmd.Cmd.(type) {
 	case *hostdv1.Command_CreateGuest:
+		ctx, done := m.leaveable(ctx, Target(cmd))
+		defer done()
 		r, err := m.create(ctx, id, c.CreateGuest)
+		m.endLog(id)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Create{Create: r} })
 	case *hostdv1.Command_StartGuest:
+		ctx, done := m.leaveable(ctx, Target(cmd))
+		defer done()
 		r, err := m.start(ctx, id, c.StartGuest)
+		m.endLog(id)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Start{Start: r} })
 	case *hostdv1.Command_StopGuest:
+		m.left(Target(cmd))
 		r, err := m.stopCmd(ctx, c.StopGuest)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Stop{Stop: r} })
 	case *hostdv1.Command_DestroyGuest:
+		m.left(Target(cmd))
 		err := m.destroy(ctx, c.DestroyGuest)
 		return payloadOrErr(id, err, nil)
 	case *hostdv1.Command_ResizeVolume:
@@ -1932,6 +2030,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		r, err := m.snapshotCmd(ctx, c.Snapshot)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Snapshot{Snapshot: r} })
 	case *hostdv1.Command_Restore:
+		ctx, done := m.leaveable(ctx, Target(cmd))
+		defer done()
 		r, err := m.restore(ctx, c.Restore)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Create{Create: r} })
 	case *hostdv1.Command_UpdateSecrets:
@@ -1975,6 +2075,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.updateConnectors(ctx, c.UpdateConnectors), nil)
 	case *hostdv1.Command_SetUpdateHold:
 		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
+	case *hostdv1.Command_SetLayer:
+		return payloadOrErr(id, m.setLayer(c.SetLayer), nil)
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return payloadOrErr(id, m.setWorkspaceBinary(ctx, c.SetWorkspaceBinary), nil)
 	case *hostdv1.Command_PrefetchBase:

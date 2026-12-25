@@ -38,7 +38,6 @@ type asideRunSpec struct {
 type asideInvocation struct {
 	Bin      string
 	Args     []string
-	Env      []string
 	Protocol string
 }
 
@@ -87,6 +86,8 @@ func (s *Server) serveAside(w http.ResponseWriter, r *http.Request, machine, thr
 	}
 	req.Question = question
 
+	s.asides.Add(1)
+	defer s.asides.Add(-1)
 	if s.asideSem != nil {
 		select {
 		case s.asideSem <- struct{}{}:
@@ -505,6 +506,7 @@ func buildAsideCommand(spec asideRunSpec) asideInvocation {
 	case AgentOpenCode:
 		args := []string{
 			"run",
+			"--standalone", // the shared server would not load the gate
 			"--archived",
 			"--agent", "plan",
 			"--format", "json",
@@ -516,7 +518,6 @@ func buildAsideCommand(spec asideRunSpec) asideInvocation {
 		return asideInvocation{
 			Bin:      "opencode",
 			Args:     args,
-			Env:      []string{`OPENCODE_PERMISSION={"*":"deny"}`},
 			Protocol: "opencode",
 		}
 
@@ -563,8 +564,14 @@ func execAsideCLI(ctx context.Context, spec asideRunSpec) (asideExecResult, erro
 	if spec.HomeDir != "" {
 		env = replaceOrAppendEnv(env, "HOME", spec.HomeDir)
 	}
-	if len(inv.Env) > 0 {
-		env = append(env, inv.Env...)
+	if inv.Protocol == "opencode" {
+		// OpenCode 2 ignores OPENCODE_PERMISSION, and its plan agent runs commands.
+		gate, gated, err := newOpenCodeGate(env, openCodeNoTools)
+		if err != nil {
+			return asideExecResult{}, err
+		}
+		defer gate.remove()
+		env = gated
 	}
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -574,7 +581,7 @@ func execAsideCLI(ctx context.Context, spec asideRunSpec) (asideExecResult, erro
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	if err := startAgent(cmd); err != nil {
 		return asideExecResult{}, fmt.Errorf("failed to start %s: %w", inv.Bin, err)
 	}
 

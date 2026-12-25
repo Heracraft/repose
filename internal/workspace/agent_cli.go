@@ -29,6 +29,8 @@ type ResolvedSkillRef struct {
 }
 
 type cliRunSpec struct {
+	run *turnRun // what a daemon that takes the turn over needs (held.go)
+
 	Agent             AgentKind
 	Model             string
 	Effort            EffortLevel
@@ -209,15 +211,21 @@ func (s *safeStdinWriter) WriteLine(data []byte) error {
 	if s.closed {
 		return io.ErrClosedPipe
 	}
-	if _, err := s.w.Write(data); err != nil {
-		return err
-	}
 	if len(data) == 0 || data[len(data)-1] != '\n' {
-		if _, err := s.w.Write([]byte{'\n'}); err != nil {
-			return err
-		}
+		data = append(data[:len(data):len(data)], '\n') // in one write: a line is whole or absent
 	}
-	return nil
+	_, err := s.w.Write(data)
+	return err
+}
+
+// writeNoted sends the line that n is about, in one step with n.
+func (s *safeStdinWriter) writeNoted(c *agentIO, n *heldNote, line []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return io.ErrClosedPipe
+	}
+	return c.writeNoted(n, line)
 }
 
 func (s *safeStdinWriter) Close() {
@@ -606,6 +614,7 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 			"--allow-dangerously-skip-permissions",
 			"--permission-prompt-tool", "stdio",
 			"--permission-mode", claudePermissionModeArg(spec.AccessMode),
+			"--settings", claudeAskSettings(spec.HomeDir, spec.WorkDir),
 		)
 		if hint := strings.TrimSpace(spec.SurfaceHint); hint != "" {
 			args = append(args, "--append-system-prompt", hint)
@@ -886,6 +895,10 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 		return cliRunResult{ErrMsg: noNativeCompactionText(spec.Agent)}
 	}
 
+	if access := r.currentAccessMode(machine, threadID, spec.AccessMode); !printModeKeepsAccess(spec.Agent, access) {
+		return cliRunResult{ErrMsg: errCannotAsk}
+	}
+
 	res := r.runStructuredAgentCLIOnce(ctx, machine, threadID, turnID, spec)
 	// Stale/corrupted session auto-recovery for CLI providers (Claude Code and
 	// CLI fallbacks): if resume/fork failed before emitting assistant prose,
@@ -912,7 +925,22 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 	return res
 }
 
+// printModeKeepsAccess reports whether an agent's print mode, which nobody can
+// answer, still holds back what the access mode holds back. OpenCode and pi run
+// every tool there unless told which tools exist.
+func printModeKeepsAccess(agent AgentKind, access AccessMode) bool {
+	switch agent {
+	case AgentOpenCode, AgentGemini: // gemini runs what its settings allow
+		return access == AccessFull
+	case AgentPi:
+		return access != AccessSupervised
+	default:
+		return true
+	}
+}
+
 func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) cliRunResult {
+	defer spec.run.sent() // the message is in its arguments
 	inv := buildStructuredAgentCommand(spec)
 	binPath, err := exec.LookPath(inv.Bin)
 	if err != nil {
@@ -952,7 +980,7 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 	stderrBuf := &cliStderrBuffer{max: 8192}
 	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	if err := startAgent(cmd); err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		return cliRunResult{ErrMsg: fmt.Sprintf("failed to start %s: %v", inv.Bin, err)}
@@ -1943,9 +1971,15 @@ func cleanClaudeSubagentSummary(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+// toolPreviewKey holds the line for the card when an agent sends no input.
+const toolPreviewKey = "_preview"
+
 func formatToolApprovalPreview(toolName string, rawInput json.RawMessage) string {
 	var inMap map[string]any
 	if json.Unmarshal(rawInput, &inMap) == nil {
+		if line := strMapVal(inMap, toolPreviewKey); line != "" {
+			return truncateUTF8(line, 1024)
+		}
 		lower := strings.ToLower(toolName)
 		switch lower {
 		case "bash", "run_command", "shell", "exec":

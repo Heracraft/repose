@@ -263,7 +263,7 @@ func (s *Server) putTrigger(w http.ResponseWriter, r *http.Request) error {
 	// An older guestd ignores headless and opens an interactive window,
 	// so the api refuses it there (I-1941). Turning it off is never gated.
 	if body.Headless != nil && *body.Headless {
-		if err := headlessGate(r.Context(), s.d.Pool, p.Slug, p.BaseVersion); err != nil {
+		if err := headlessGate(r.Context(), s.d.Pool, p.ID, p.Slug, p.BaseVersion); err != nil {
 			return err
 		}
 	}

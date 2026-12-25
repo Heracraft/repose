@@ -1470,7 +1470,7 @@
 		padding: 0 10px 0 6px;
 		box-sizing: border-box;
 		border-bottom: 1px solid var(--ws-hairline);
-		background: var(--ws-header-glass, var(--ws-canvas-bg));
+		background: var(--ws-header-glass-bg);
 		backdrop-filter: blur(16px);
 		-webkit-backdrop-filter: blur(16px);
 		flex: none;

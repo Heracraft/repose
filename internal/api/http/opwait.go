@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/api/ops"
 	"github.com/heracraft/repose/internal/api/store"
 )
 
@@ -91,8 +92,12 @@ func parseWait(v string) (time.Duration, error) {
 func opFinished(state string) bool { return state == "done" || state == "error" }
 
 // opVersion is the opaque `version` of an op read: it changes when the
-// op's state or step or its project's state does.
+// op's state or step or its project's state does, and with each percent of a
+// base image a start waits for.
 func opVersion(m store.OpMark) string {
+	if percent, ok := ops.BasePercent(m.BaseLine); ok {
+		return fmt.Sprintf("%s.%d.%s.%d", m.State, m.Step, m.ProjectState, percent)
+	}
 	return fmt.Sprintf("%s.%d.%s", m.State, m.Step, m.ProjectState)
 }
 
@@ -119,6 +124,11 @@ func (s *Server) getOp(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	mark := store.OpMark{State: op.State, Step: op.Step, ProjectState: p.State}
+	if op.Kind == ops.KindStart && !opFinished(op.State) {
+		if mark, err = store.GetOpMark(r.Context(), s.d.Pool, op.ID); err != nil {
+			return err
+		}
+	}
 	if wait > 0 {
 		seen := r.URL.Query().Get("seen")
 		switch {
@@ -153,6 +163,9 @@ func (s *Server) getOp(w http.ResponseWriter, r *http.Request) error {
 	if ph := opPhase(op); ph != "" {
 		out["phase"] = ph
 	}
+	if percent, ok := ops.BasePercent(mark.BaseLine); ok {
+		out["base_download"] = map[string]any{"percent": percent}
+	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
 }
@@ -185,7 +198,7 @@ func (s *Server) holdOp(r *http.Request, opID uuid.UUID, base store.OpMark, wait
 			}
 			return base, false, err
 		}
-		if m != base || opFinished(m.State) {
+		if opVersion(m) != opVersion(base) || opFinished(m.State) {
 			return m, true, nil
 		}
 	}

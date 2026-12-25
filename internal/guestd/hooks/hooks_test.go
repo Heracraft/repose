@@ -564,3 +564,33 @@ func TestHookSinkReceivesSessionID(t *testing.T) {
 		t.Fatalf("claude|conv-start recorded %d times in sessionSink (%v), want 1", countStart, sessGot)
 	}
 }
+
+// TestAWaitingAskDoesNotHoldTheEnd: the next guestd serves only when this one has
+// ended, so a poll of 25 s would leave the machine without one for as long.
+func TestAWaitingAskDoesNotHoldTheEnd(t *testing.T) {
+	s, _, client := newHookServer(t, nil)
+	store := questions.New(t.TempDir(), func(questions.Question) {}, quietLog(), nil)
+	s.EnableAsk(store, func(string, string, string, string) {})
+	q, err := store.Open("claude", "", "", "Drop the legacy table?", nil, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan AskState, 1)
+	go func() {
+		var st AskState
+		if resp, err := client.Get("http://guestd/ask/" + q.ID + "?wait=25"); err == nil {
+			_ = json.NewDecoder(resp.Body).Decode(&st)
+			_ = resp.Body.Close()
+		}
+		got <- st
+	}()
+	time.Sleep(200 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal("the poll held the end:", err)
+	}
+	if st := <-got; st.State != questions.StateOpen {
+		t.Fatalf("the asker heard %+v", st)
+	}
+}

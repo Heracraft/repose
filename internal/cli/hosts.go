@@ -180,11 +180,11 @@ func newProjectsLine(ctx context.Context, e *Env, name, orElse string) string {
 			}
 		}
 	}
-	return "New projects run on " + name + "."
+	return "Your new projects run on " + name + "."
 }
 
 // newProjectsSeveral is that line for an account with more than one host.
-const newProjectsSeveral = "New projects run on whichever of your hosts has the most room."
+const newProjectsSeveral = "Your new projects run on whichever of your hosts has the most room."
 
 // hostInstallHere installs repose on this Mac for h, the host just
 // made. The argument goes into a file first, so a failed install names
@@ -199,7 +199,7 @@ func hostInstallHere(ctx context.Context, e *Env, h *Host) error {
 		return exitf(ExitGeneric, "%s was added, but its join file could not be written: %v", h.Name, err)
 	}
 	_, _ = fmt.Fprintf(e.ErrOut, "%s: installing repose on this Mac.\n", h.Name)
-	return macHostInstall(ctx, e, argument, h.Name, path)
+	return macHostInstall(ctx, e, argument, h, path)
 }
 
 // joinArgument is the argument the install takes: the bundle the api
@@ -395,6 +395,9 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 		if h.Locked {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
 		}
+		if h.MemoryShort != nil {
+			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, hostShortLine(h.MemoryShort))
+		}
 		if h.UpdateHoldUntil != nil && h.UpdateHoldUntil.After(now) {
 			_, _ = fmt.Fprintf(e.Out, "%s: updates held until %s\n", h.Name, h.UpdateHoldUntil.Local().Format("Mon 2 Jan 15:04 MST"))
 		}
@@ -412,6 +415,19 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 		}
 	}
 	return nil
+}
+
+// hostShortLine is `repose host ls`'s line for a Mac that swaps for want
+// of memory (DECISIONS I-2698).
+func hostShortLine(s *HostMemoryShort) string {
+	line := "short of memory, so your machines there run slowly."
+	switch {
+	case s.OtherProgramsBytes > 0:
+		line += fmt.Sprintf(" Its other programs hold the most, %s. Activity Monitor on the Mac shows which.", humanBytes(s.OtherProgramsBytes))
+	case s.MostHeldBy != "":
+		line += fmt.Sprintf(" %s holds the most, %s. Stop it to free that.", s.MostHeldBy, humanBytes(s.MostHeldBytes))
+	}
+	return line
 }
 
 // hostMemory is the host's memory, "" before it has registered and said
@@ -1013,6 +1029,52 @@ func sizeCell(p *Project) string {
 		return usedCell(p)
 	}
 	return p.Class
+}
+
+// namesFailedLines is what a command says about a running machine that can
+// look up no name (DECISIONS I-2677, I-2680): what does not work, and the one
+// thing to do. "" for any other, and for one whose host's hostd does not
+// look, about which nothing is known.
+func namesFailedLines(p *Project) string {
+	if p.State != "running" || !p.NamesFailed {
+		return ""
+	}
+	return fmt.Sprintf("%s is running, but it can't open websites, so agents, git and npm will fail.\n%s", p.Slug, namesFailedAction(p))
+}
+
+func namesFailedAction(p *Project) string {
+	host := p.HostName
+	if host == "" {
+		host = "its host"
+	}
+	return "Check that " + host + " can open a website."
+}
+
+// namesFailedNote is the same for a listing that names the machine already.
+func namesFailedNote(p *Project) string {
+	if namesFailedLines(p) == "" {
+		return ""
+	}
+	return "can't open websites, so agents, git and npm fail. " + namesFailedAction(p)
+}
+
+// namesFailedByHost is the machines that can look up no name, by their host.
+func namesFailedByHost(projects []Project) map[string][]string {
+	by := map[string][]string{}
+	for i := range projects {
+		if p := &projects[i]; namesFailedNote(p) != "" {
+			by[p.HostName] = append(by[p.HostName], p.Slug)
+		}
+	}
+	return by
+}
+
+// someNames is "a, b and c", and "a, b and 9 more" past three.
+func someNames(names []string) string {
+	if len(names) > 3 {
+		return fmt.Sprintf("%s, %s and %d more", names[0], names[1], len(names)-2)
+	}
+	return joinNames(names)
 }
 
 // sizedDownLine is the line for a running machine whose VM got less than

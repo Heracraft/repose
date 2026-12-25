@@ -3,6 +3,7 @@ package admin
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/heracraft/repose/internal/api/baseprefetch"
 	"github.com/heracraft/repose/internal/api/store"
+	"github.com/heracraft/repose/internal/basefetch"
+	"github.com/heracraft/repose/internal/hostd/basedisk"
 )
 
 // An erofs base row names files every host fetches anonymously (DECISIONS
@@ -117,6 +121,64 @@ func checkErofsFiles(ctx context.Context, files []erofsFile, manifestURL, versio
 		}
 	}
 	return nil
+}
+
+// blockList is the block list of image's release (DECISIONS I-2678), nil when
+// the release has none. Its digest is the one SHA256SUMS lists, and the file
+// and every pack it names must be there and right, and so must each hash be
+// the image's own: a host checks each block and would only find out by being
+// slow. The image is read once for that, 3 GB.
+func (e *Env) blockList(ctx context.Context, image erofsFile) (*erofsFile, error) {
+	dir, name := dirOf(image.url), path.Base(urlPath(image.url))
+	pre, ok := strings.CutSuffix(name, "rootfs.erofs")
+	if !ok {
+		return nil, nil
+	}
+	sums, err := fetchSums(ctx, dir+"SHA256SUMS")
+	if err != nil {
+		return nil, nil // nothing says that there is one
+	}
+	want, ok := sums[pre+basedisk.IndexFile]
+	if !ok {
+		return nil, nil
+	}
+	b := &erofsFile{label: image.label + "-blocks", url: dir + pre + basedisk.IndexFile, sha256: want}
+	raw, err := fetchSmall(ctx, b.url)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %s: %w", b.label, b.url, err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want {
+		return nil, fmt.Errorf("%s: %s is %s, SHA256SUMS says %s", b.label, b.url, got, want)
+	}
+	ix, err := basedisk.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", b.label, err)
+	}
+	for _, p := range ix.Packs {
+		if sums[pre+p.File] != p.SHA256 {
+			return nil, fmt.Errorf("%s: SHA256SUMS does not list %s as the list has it", b.label, pre+p.File)
+		}
+		if err := reachable(ctx, dir+pre+p.File); err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", b.label, pre+p.File, err)
+		}
+	}
+	f := &basefetch.Fetcher{}
+	lay, err := f.Layout(ctx, image.url)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", b.label, err)
+	}
+	_, _ = fmt.Fprintf(e.Stdout, "reading the %s image, %d MB, to compare it with its block list\n", image.label, lay.Size/1_000_000)
+	c, h := ix.Checker(), sha256.New()
+	if _, err := f.Stream(ctx, lay, 0, io.MultiWriter(c, h)); err != nil {
+		return nil, fmt.Errorf("%s: %w", b.label, err)
+	}
+	if err := c.Close(); err != nil {
+		return nil, fmt.Errorf("%s: %w", b.label, err)
+	}
+	if got := fmt.Sprintf("%x", h.Sum(nil)); got != image.sha256 {
+		return nil, fmt.Errorf("%s: %s is %s, --%s-sha256 says %s", b.label, image.url, got, image.label, image.sha256)
+	}
+	return b, nil
 }
 
 // reachable asks for url anonymously: a HEAD, following redirects, must
@@ -273,7 +335,7 @@ func fetchSmall(ctx context.Context, u string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New(resp.Status)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 }
 
 // settableSettings are the keys `settings set` writes, each with the
@@ -281,6 +343,7 @@ func fetchSmall(ctx context.Context, u string) ([]byte, error) {
 // init, edge loki, hosts install-command), which validate what they write.
 var settableSettings = map[string][]string{
 	store.SettingDefaultGuestRuntime: {store.RuntimeNix, store.RuntimeErofs},
+	store.SettingBaseInParts:         {"on", "off"},
 }
 
 // settingsCmd is `repose-admin settings get KEY | set KEY VALUE | list`
@@ -322,6 +385,11 @@ func (e *Env) settingsCmd(ctx context.Context, args []string) error {
 		}
 		if err := store.SetSetting(ctx, e.pool, key, val); err != nil {
 			return err
+		}
+		if key == store.SettingBaseInParts {
+			// Every connected host hears of it now, and one that is in the
+			// middle of a download goes on the other way.
+			_, _ = e.pool.Exec(ctx, "select pg_notify($1, '')", baseprefetch.NotifyChannel)
 		}
 		if _, err := e.audited(ctx, "settings_set", key, map[string]any{"old": old, "new": val}); err != nil {
 			return err

@@ -134,7 +134,7 @@
 		height: 36px;
 		padding: 0 12px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
+		background: var(--ws-elevated-bg);
 		flex: none;
 	}
 

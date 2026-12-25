@@ -441,6 +441,27 @@ func TestHostListSaysAMacIsLocked(t *testing.T) {
 	}
 }
 
+// I-2698: `repose host ls` says when a Mac swaps for want of memory, and
+// names the machine to stop.
+func TestHostListNamesTheMachineToStopOnAShortMac(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	out := &discardWriter{}
+	e.Out, e.ErrOut = out, &discardWriter{}
+	id := fake.AddOwnedHost("mac-mini")
+	for slug, want := range map[string]string{"web": "web holds the most, 6.0 GB", "": "other programs hold the most, 6.0 GB"} {
+		fake.SetHostMemoryShort(id, slug, 6<<30)
+		out.buf.Reset()
+		if err := HostLsCmd(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.buf.String(); !strings.Contains(got, want) {
+			t.Fatalf("host ls:\n%s", got)
+		}
+	}
+}
+
 // ENG-420: a parked machine's memory is kept for the park's six hours,
 // and the line says until when: a clock time today, with the date on
 // another day.

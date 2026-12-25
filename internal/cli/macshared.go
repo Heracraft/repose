@@ -487,6 +487,18 @@ var macSudo = func(args ...string) error {
 	return cmd.Run()
 }
 
+// macSudoAsk has sudo ask for the password in repose's words, in place of
+// its bare "Password:"; sudo then holds it for the steps that follow.
+// Tests replace it.
+var macSudoAsk = func(prompt string) error {
+	cmd := exec.Command("sudo", "-p", prompt, "/usr/bin/true")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stderr, os.Stderr
+	return cmd.Run()
+}
+
+// errMacPassword is a password sudo did not take, or none given.
+var errMacPassword = errors.New("the Mac did not accept the password")
+
 // macSudoAsks reports whether sudo would ask for a password now: not on
 // a Mac whose sudo needs none (every EC2 Mac) or whose sudo still holds
 // the last one, where the line saying it asks was false (review-mac,

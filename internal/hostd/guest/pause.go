@@ -92,6 +92,9 @@ const (
 	whyAlreadyResting  = "already_resting"
 	whyCommandInFlight = "command_in_flight"
 	whyHostStopping    = "host_stopping"
+	// whyImageArriving is a guest whose base image is still on its way to
+	// the host (DECISIONS I-2678).
+	whyImageArriving = "image_arriving"
 	// whyParked is the host-restart park (I-652), not the idle pause: a
 	// guest with a park record is mid-park or waiting for an unpark. The
 	// word a USER reads for an idle pause is "frozen" (I-826); these are
@@ -231,8 +234,10 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 		return refuse(whyNotRunning)
 	case g.Resting != nil:
 		return refuse(whyAlreadyResting)
-	case m.commandInFlight(g.GuestID, commandID):
+	case m.commandInFlight(g.GuestID, commandID) || reason == PauseReasonIdle && m.layerOnTrial(g.GuestID):
 		return refuse(whyCommandInFlight)
+	case m.onArriving(g.GuestID):
+		return refuse(whyImageArriving)
 	}
 	// A guest with a park record is mid-park or waiting for an unpark;
 	// its hypervisor is paused or gone and the park owns it (S7).
@@ -277,31 +282,15 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// and compacts fragmented free pages into pageblock-order runs so
 	// virtio-balloon free-page reporting punches those pages out of host
 	// memfd before vm.pause freezes the vCPUs (DECISIONS I-2353).
-	hasBalloon := m.argsHaveBalloon(g.GuestID)
-	var memBefore uint64
-	var haveMemBefore bool
-	script := "sync"
-	if hasBalloon {
-		memBefore, haveMemBefore = m.readMemoryCurrent(ctx, g)
-		script = "sync; echo 3 > /proc/sys/vm/drop_caches; [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
-	}
-	dctx, dcancel := context.WithTimeout(ctx, PrepareTimeout)
-	r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
-	dcancel()
-	if err != nil || r.GetExitCode() != 0 {
-		// The same treatment the park gives it: the pause is worth
-		// having without the write-back, since nothing is written to
-		// disk and the guest keeps running.
-		m.log(g).Warn("guest cache write-back failed before the pause", "event", "guest_resting")
-	} else if hasBalloon && m.cfg.Park.Settle >= 0 {
-		m.settleBalloon(ctx, g, commandID, memBefore, haveMemBefore)
-		// Several seconds may have passed while the balloon drained; re-check
+	// A Mac's guest writes zeros over that memory instead (wipe.go).
+	if m.writeBackForRest(ctx, commandID, g, sess, "pause") {
+		// Several seconds may have passed while the memory went back; re-check
 		// stopping, in-flight commands and active user sessions before pausing
 		// so a user who connected during the settle is never frozen mid-keystroke.
 		switch {
 		case m.Stopping(ctx):
 			return refuse(whyHostStopping)
-		case m.commandInFlight(g.GuestID, commandID):
+		case m.commandInFlight(g.GuestID, commandID) || reason == PauseReasonIdle && m.layerOnTrial(g.GuestID):
 			return refuse(whyCommandInFlight)
 		}
 		if sr, serr := sess.Sample(ctx); serr == nil && sr != nil {
@@ -349,6 +338,40 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	m.armTimerWake(g)
 	m.countPause(reason, "paused")
 	return &hostdv1.PauseResult{Paused: true, At: at.Unix()}, nil
+}
+
+// writeBackForRest has a guest write its dirty pages to its volume before
+// its vCPUs stop, and give back the memory it does not use where the host
+// has a way to: free page reporting, or the wipe. A failure is logged and
+// stops nothing: the rest is worth having without it, since nothing is
+// written to disk and the guest keeps running. It reports whether memory
+// was given back, which takes long enough for the guest to be in use
+// again.
+func (m *Manager) writeBackForRest(ctx context.Context, commandID string, g *state.Guest, sess vsockclient.Session, step string) bool {
+	if m.cfg.WipeFreed {
+		m.wipe(ctx, g, sess, step, 0, 3, wipeLeaveRestMiB, wipeMinMiB)
+		return true
+	}
+	hasBalloon := m.argsHaveBalloon(g.GuestID)
+	var before uint64
+	var haveBefore bool
+	script := "sync"
+	if hasBalloon {
+		before, haveBefore = m.readMemoryCurrent(ctx, g)
+		script = "sync; echo 3 > /proc/sys/vm/drop_caches; [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true"
+	}
+	dctx, cancel := context.WithTimeout(ctx, PrepareTimeout)
+	defer cancel()
+	r, err := sess.Exec(dctx, []string{"/bin/sh", "-c", script}, uint32(PrepareTimeout/time.Second), "")
+	if err != nil || r.GetExitCode() != 0 {
+		m.log(g).Warn("guest cache write-back failed before the "+step, "event", "guest_resting")
+		return false
+	}
+	if !hasBalloon || m.cfg.Park.Settle < 0 {
+		return false
+	}
+	m.settleBalloon(ctx, g, commandID, before, haveBefore)
+	return true
 }
 
 func (m *Manager) countPause(reason, result string) {
@@ -573,6 +596,33 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 	}
 	start := m.d.Now()
 	sock := ch.APISocket(m.guestDir(id))
+	if st, _ := m.saveState(id); st == restSnapshotting {
+		// A freeze hostd was cut off from and could not finish: finished
+		// now, since its VM must not run on as it is (I-652).
+		rec, _ := m.restRecords().Get(id)
+		done := rec != nil && m.resnapshotRest(ctx, g, rec, sock)
+		if !done {
+			done, _, _ = m.freezeRestWith(ctx, g, sock, true)
+		}
+		if !done {
+			if ctx.Err() != nil || m.Stopping(ctx) {
+				return nil, interrupted("wake")
+			}
+			m.countWakeFailed("unfinished_save")
+			m.tellUnwoken(id, "its freeze was cut short and did not finish")
+			return nil, errf(CodeGuestUnresponsive, "%v", errSnapshotted)
+		}
+	} else if st == saveRead || st == saveResumed {
+		// A woken save left unsettled by a transient error at Reconcile: if
+		// its hypervisor is gone and the save still fits, take it back to
+		// complete so the wake below thaws it cleanly. Otherwise keep it
+		// awaiting guestd's answer and rebind.
+		m.undoWake(ctx, g)
+		if !m.restSaved(g) {
+			m.awaitAnswer(id)
+			m.rebindDue.Store(id, true)
+		}
+	}
 	fromSave := m.restSaved(g)
 	if w := m.waitsFor(ctx, g); fromSave && w != "" {
 		// A save the locked Mac cannot read (DECISIONS I-1712): the wake
@@ -591,7 +641,21 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 	if fromSave {
 		stale, _ = m.session(id)
 	}
-	if err := m.restResume(ctx, g, sock); err != nil {
+	err := m.restResume(ctx, g, sock)
+	for try := 1; err != nil && fromSave && m.restSaved(g) && try < thawTries && m.passing(ctx, err) && m.d.Now().Sub(start) < thawTryFor; try++ {
+		m.log(g).Warn("thaw failed; trying again", "event", "guest_resting", "err", err.Error())
+		select {
+		case <-time.After(thawPause):
+		case <-ctx.Done():
+			return nil, interrupted("wake")
+		}
+		err = m.restResume(ctx, g, sock)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			// hostd is being stopped; the api sends WakeGuest to the next one.
+			return nil, interrupted("wake")
+		}
 		if errors.Is(err, ErrRestSaveLost) {
 			// The frozen machine's save is gone for good (DECISIONS
 			// I-1818): it is stopped, said why, and its next start boots
@@ -601,7 +665,7 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 			m.Warn("guest_wake_failed", "guest "+id+": its saved memory could not be read back")
 			return nil, errf(CodeGuestUnresponsive, "%s", ReasonRestSaveLost)
 		}
-		if fromSave {
+		if fromSave && m.restSaved(g) {
 			// Host RAM full during thaw: save stays intact and the caller
 			// gets a retryable insufficient_capacity answer (DECISIONS I-2582).
 			if errors.Is(err, ErrThawHostBusy) {
@@ -612,12 +676,19 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 			// The thaw failed and the save is kept for the next wake
 			// (restfreeze.go): said as the thaw it was, not a resume.
 			m.countWakeFailed("thaw")
-			m.Warn("guest_wake_failed", "guest "+id+": the frozen machine did not thaw")
 			m.log(g).Error("wake failed", "event", "guest_resting", "phase", "thaw", "err", err.Error())
-			if errors.Is(err, errNoKey) {
-				return nil, errf(CodeGuestUnresponsive, "%v", errNoKey)
+			for _, e := range []error{ErrLockedRestore, ErrNoRoomToRestore} { // it waits for somebody, who reads why
+				if errors.Is(err, e) {
+					return nil, errf(CodeGuestUnresponsive, "%v", e)
+				}
 			}
-			return nil, errf(CodeGuestUnresponsive, "thaw: %v", err)
+			m.tellUnwoken(id, "the frozen machine did not thaw")
+			for _, e := range []error{errNoKey, errNewerSave} {
+				if errors.Is(err, e) {
+					return nil, errf(CodeGuestUnresponsive, "%v", e)
+				}
+			}
+			return nil, errf(CodeGuestUnresponsive, "%s", MsgSaveNotRead)
 		}
 		m.countWakeFailed("resume")
 		m.Warn("guest_wake_failed", "guest "+id+": the hypervisor did not resume")
@@ -645,9 +716,15 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		m.log(g).Warn("resting mark not cleared after the resume", "event", "guest_resting", "err", err.Error())
 	}
 	// The monitor dials nothing while the mark stands (I-1228); now it may.
+	// Ensure one is running in case Reconcile skipped this guest due to a
+	// transient IsActive error on an unsettled woken save.
+	m.ensureMonitor(g)
 	m.pokeMonitor(id)
 	sess, serr := m.awaitSession(ctx, id, WakeGuestdWait, stale)
 	if serr != nil {
+		if ctx.Err() != nil {
+			return nil, interrupted("wake")
+		}
 		m.countWakeFailed("guestd")
 		m.Warn("guest_wake_failed", "guest "+id+": no answer from the guest after the resume")
 		m.log(g).Error("wake failed", "event", "guest_resting", "phase", "guestd")
@@ -666,12 +743,18 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		}
 	}
 	if perr != nil {
+		if ctx.Err() != nil {
+			return nil, interrupted("wake")
+		}
 		m.countWakeFailed("guestd")
 		m.Warn("guest_wake_failed", "guest "+id+": no answer from the guest after the resume")
 		m.log(g).Error("wake failed", "event", "guest_resting", "phase", "guestd", "err", perr.Error())
 		return nil, errf(CodeGuestUnresponsive, "guestd did not answer after the resume: %v", perr)
 	}
 	if _, due := m.rebindDue.LoadAndDelete(id); fromSave || due {
+		if cur, err := m.session(id); err == nil {
+			m.nudge(g, cur, nudgeThaw)
+		}
 		// Restored from a save, here or at a lock (UnsaveRests). Runs
 		// asynchronously off the wake critical path (DECISIONS I-2353); on
 		// Linux DirectAuthShare is false so no goroutine is spawned.
@@ -693,8 +776,31 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		m.d.Metrics.GuestWakeSeconds.Observe(took.Seconds())
 	}
 	m.log(g).Info("guest woken", "event", "guest_resting", "reason", reason, "wake_ms", took.Milliseconds())
+	m.guestAnswered(id)
 	m.enqueueWorkspaceReconcile(id)
 	return &hostdv1.WakeResult{WasResting: true, WakeMs: uint32(took.Milliseconds())}, nil
+}
+
+// A thaw that failed for a passing reason is tried again at once, while
+// the one who asked still waits.
+const (
+	thawTries  = 3
+	thawTryFor = 15 * time.Second
+	thawPause  = 500 * time.Millisecond
+)
+
+// MsgSaveNotRead is a wake whose save was not read. The save is kept.
+const MsgSaveNotRead = "repose could not read its saved memory, and keeps it. Each wake tries again, and `repose restart` starts the machine without it"
+
+// passing reports whether a thaw's error may be gone at the next try. One
+// that names what it waits for is not.
+func (m *Manager) passing(ctx context.Context, err error) bool {
+	for _, e := range []error{ErrRestSaveLost, errSaveMismatch, errNoKey, errNewerSave, ErrThawHostBusy, ErrLockedRestore, ErrNoRoomToRestore} {
+		if errors.Is(err, e) {
+			return false
+		}
+	}
+	return ctx.Err() == nil && !m.Stopping(ctx)
 }
 
 // settleGuestd is the wake's guest side on one session: synchronously steps
@@ -780,6 +886,9 @@ func (m *Manager) resumeVM(ctx context.Context, g *state.Guest, sock string) err
 	deadline := m.d.Now().Add(WakeResumeWait)
 	rctx, cancel := context.WithTimeout(ctx, WakeResumeWait)
 	defer cancel()
+	if err := m.lettingGo(g.GuestID); err != nil {
+		return err
+	}
 	last := m.d.CH.Resume(rctx, sock)
 	wait := wakeResumePoll
 	for {
@@ -794,6 +903,11 @@ func (m *Manager) resumeVM(ctx context.Context, g *state.Guest, sock string) err
 			// slot. Stop at once and say so (I-920).
 			if isConnCapFull(ierr) {
 				return errf(CodeGuestUnresponsive, "the hypervisor's API is out of connections: %v", ierr)
+			}
+			// If the hypervisor died during resume, return at once rather
+			// than polling a dead socket for WakeResumeWait.
+			if a, aerr := m.d.Systemd.IsActive(rctx, GuestUnit(g.GuestID)); aerr == nil && !a {
+				return errf(CodeGuestUnresponsive, "the hypervisor ended during resume: %v", ierr)
 			}
 		}
 		if !m.d.Now().Before(deadline) {

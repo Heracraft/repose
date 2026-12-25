@@ -2,6 +2,7 @@
 	import { highlightCode } from '$lib/workspace/highlight';
 	import type { TriggerOrigin } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import CollapsibleCard from './CollapsibleCard.svelte';
 
 	let {
 		origin,
@@ -61,26 +62,16 @@
 	}
 </script>
 
-<article class="origin-card" aria-label="Trigger origin">
-	<div class="origin-line">
-		<span class="origin-icon" aria-hidden="true">
-			<Icons name={origin.kind === 'webhook' ? 'bolt' : 'clock'} size={13} />
-		</span>
-		<span class="origin-summary ws-tabular">{summaryLine}</span>
-		<button
-			type="button"
-			class="origin-toggle ws-interactive"
-			aria-expanded={expanded}
-			onclick={() => {
-				expanded = !expanded;
-			}}
-		>
-			<span>{expanded ? 'Hide details' : 'View details'}</span>
-			<Icons name={expanded ? 'chevron-down' : 'chevron-right'} size={12} />
-		</button>
-	</div>
+<article class="origin-wrap" aria-label="Trigger origin">
+	<CollapsibleCard bind:open={expanded} chevronPosition="end">
+		{#snippet header()}
+			<span class="origin-icon" aria-hidden="true">
+				<Icons name={origin.kind === 'webhook' ? 'bolt' : 'clock'} size={13} />
+			</span>
+			<span class="origin-summary ws-tabular">{summaryLine}</span>
+			<span class="origin-toggle-label">{expanded ? 'Hide details' : 'View details'}</span>
+		{/snippet}
 
-	{#if expanded}
 		<div class="origin-details">
 			<div class="origin-meta-row">
 				<span class="origin-kv">
@@ -108,25 +99,12 @@
 				</div>
 			{/if}
 		</div>
-	{/if}
+	</CollapsibleCard>
 </article>
 
 <style>
-	/* Calm neutral hairline card — zero rainbow borders or competing pills */
-	.origin-card {
-		display: flex;
-		flex-direction: column;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-elevated-bg);
-	}
-
-	.origin-line {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		min-height: 38px;
-		padding: 4px 8px 4px 12px;
+	.origin-wrap {
+		min-width: 0;
 	}
 
 	.origin-icon {
@@ -140,6 +118,7 @@
 		flex: 1;
 		min-width: 0;
 		font-size: var(--ws-text-sm);
+		font-weight: 400;
 		line-height: 18px;
 		color: var(--hk-text-2);
 		white-space: nowrap;
@@ -147,20 +126,10 @@
 		text-overflow: ellipsis;
 	}
 
-	.origin-toggle {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		height: 28px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-text-2);
-		font: inherit;
+	.origin-toggle-label {
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
-		cursor: pointer;
+		color: var(--hk-text-2);
 		flex: none;
 		white-space: nowrap;
 	}
@@ -170,7 +139,6 @@
 		flex-direction: column;
 		gap: 8px;
 		padding: 10px 12px 12px;
-		border-top: 1px solid var(--ws-border-soft);
 	}
 
 	.origin-meta-row {
@@ -204,7 +172,7 @@
 		padding: 0 8px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: transparent;
+		background: var(--ws-control-bg);
 		color: var(--hk-text-2);
 		font: inherit;
 		font-size: var(--ws-text-sm);
@@ -212,21 +180,13 @@
 	}
 
 	@media (hover: hover) and (pointer: fine) {
-		.origin-toggle:hover,
 		.origin-copy:hover {
-			background: var(--hk-hover);
+			background: var(--ws-control-hover-bg);
 			color: var(--hk-text);
 		}
 	}
 
 	.origin-payload {
 		margin-top: 2px;
-	}
-
-	@media (max-width: 767.98px) {
-		.origin-toggle {
-			min-height: 44px;
-			height: 44px;
-		}
 	}
 </style>

@@ -66,6 +66,9 @@ while [ ! -b /dev/vda ] || [ ! -b /dev/vdb ]; do
   [ "$n" -le 500 ] || fail "no /dev/vda and /dev/vdb after 5 s"
   sleep 0.01
 done
+# The kernel's own 128 KB, whatever the host's device says it likes best: over
+# nbd it would be 256, past what the packs of a first machine hold (I-2693).
+echo 128 > /sys/block/vda/queue/read_ahead_kb 2>/dev/null
 mount -t erofs -o ro /dev/vda "$ro" || fail "cannot mount the base (/dev/vda, erofs)"
 mount -t ext4 -o rw,noatime,discard /dev/vdb "$rw" || fail "cannot mount the volume (/dev/vdb, ext4)"
 

@@ -35,6 +35,7 @@
 	import { tabOf, type ProjectTab } from './tabs';
 	import { splitTicks } from './ticks';
 	import {
+		baseDownloadText,
 		errorBannerText,
 		isProjectUUID,
 		offlineHostText,
@@ -125,6 +126,8 @@
 	let errorReason = $derived(project ? errorBannerText(project) : '');
 	/** The create waits for the account's host to finish installing (I-1700). */
 	let waitingReason = $derived(project ? waitingForHostText(project) : '');
+	/** Its host has no Ubuntu yet, and the create waits for it (I-2677). */
+	let downloading = $derived(project ? baseDownloadText(project) : '');
 	let abuseReason = $derived(project ? platformStopReason(project) : '');
 	let diskErrors = $derived(project ? diskErrorsReason(project) : '');
 	let bootReason = $derived(project ? bootFallbackReason(project) : '');
@@ -316,6 +319,7 @@
 			showCapacityBanner ||
 			!!errorReason ||
 			!!waitingReason ||
+			!!downloading ||
 			!!project?.host_unreachable ||
 			!!abuseReason ||
 			!!diskErrors ||
@@ -490,6 +494,12 @@
 				{#if waitingReason}
 					<div class="hk-banner" role="status" data-testid="waiting-for-host">
 						<p>{waitingReason}</p>
+					</div>
+				{/if}
+				{#if downloading}
+					<!-- No live region: it changes every few seconds. -->
+					<div class="hk-banner hk-banner--info" data-testid="base-download">
+						<p>{downloading}</p>
 					</div>
 				{/if}
 				{#if project?.host_unreachable}

@@ -17,6 +17,7 @@
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type { ListeningPort } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 
 	type ViewportPreset = 'fill' | 'desktop' | 'mobile';
 
@@ -639,76 +640,18 @@
 
 		<div class="ws-omnibox-right">
 			{#if !isMobile && hasLivePreview}
-				<div class="ws-vp-seg" role="group" aria-label="Viewport size">
-					<button
-						type="button"
-						class="ws-vp-btn ws-interactive"
-						aria-pressed={effectiveViewport === 'fill'}
-						title="Fit width"
-						aria-label="Fit width"
-						onclick={() => (viewport = 'fill')}
-					>
-						<svg
-							viewBox="0 0 16 16"
-							width="14"
-							height="14"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.4"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-							aria-hidden="true"
-						>
-							<path d="M2.5 3.5v9M13.5 3.5v9M5 8h6M6.8 6.2 5 8l1.8 1.8M9.2 6.2 11 8l-1.8 1.8" />
-						</svg>
-					</button>
-					<button
-						type="button"
-						class="ws-vp-btn ws-interactive"
-						aria-pressed={effectiveViewport === 'desktop'}
-						title="Desktop 1440px"
-						aria-label="Desktop 1440px"
-						onclick={() => (viewport = 'desktop')}
-					>
-						<svg
-							viewBox="0 0 16 16"
-							width="14"
-							height="14"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.4"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-							aria-hidden="true"
-						>
-							<rect x="2" y="2.5" width="12" height="8.5" rx="1.2" />
-							<path d="M5.5 13.5h5M8 11v2.5" />
-						</svg>
-					</button>
-					<button
-						type="button"
-						class="ws-vp-btn ws-interactive"
-						aria-pressed={effectiveViewport === 'mobile'}
-						title="Mobile 390px"
-						aria-label="Mobile 390px"
-						onclick={() => (viewport = 'mobile')}
-					>
-						<svg
-							viewBox="0 0 16 16"
-							width="14"
-							height="14"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.4"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-							aria-hidden="true"
-						>
-							<rect x="4.5" y="1.75" width="7" height="12.5" rx="1.4" />
-							<path d="M7.25 11.75h1.5" />
-						</svg>
-					</button>
-				</div>
+				<SegmentedControl
+					size="sm"
+					role="group"
+					ariaLabel="Viewport size"
+					value={effectiveViewport}
+					options={[
+						{ value: 'fill' as const, label: 'Fit width', title: 'Fit width', icon: 'fit-width', iconOnly: true },
+						{ value: 'desktop' as const, label: 'Desktop 1440px', title: 'Desktop 1440px', icon: 'monitor', iconOnly: true },
+						{ value: 'mobile' as const, label: 'Mobile 390px', title: 'Mobile 390px', icon: 'smartphone', iconOnly: true }
+					]}
+					onchange={(v) => (viewport = v)}
+				/>
 			{/if}
 
 			{#if hasLivePreview}
@@ -1203,7 +1146,7 @@
 		padding: 0 9px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-sm);
 		outline: none;
@@ -1286,37 +1229,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-
-	.ws-vp-seg {
-		display: inline-flex;
-		align-items: center;
-		height: var(--ws-btn-sm-h, 28px);
-		box-sizing: border-box;
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-seg-track-bg);
-	}
-
-	.ws-vp-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 26px;
-		height: calc(var(--ws-btn-sm-h, 28px) - 4px);
-		padding: 0;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-3);
-		cursor: pointer;
-	}
-
-	.ws-vp-btn[aria-pressed='true'] {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
 	}
 
 	.ws-ask-btn {
@@ -1477,7 +1389,6 @@
 	}
 
 	.ws-port-trigger:active:not(:disabled),
-	.ws-vp-btn:active:not(:disabled),
 	.ws-ask-btn:active:not(:disabled),
 	.ws-omni-icon:active:not(:disabled),
 	.ws-primary-btn:active:not(:disabled),
@@ -1497,13 +1408,10 @@
 		.ws-port-more:hover {
 			color: var(--ws-ink-2);
 		}
-		.ws-vp-btn:hover {
-			color: var(--ws-ink);
-		}
 		.ws-ask-btn:hover:not(:disabled),
 		.ws-tonal-btn:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 		}
 		.ws-omni-icon:hover:not(:disabled),
 		.ws-empty-link:hover:not(:disabled) {

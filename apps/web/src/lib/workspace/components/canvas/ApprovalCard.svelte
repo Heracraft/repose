@@ -857,7 +857,7 @@
 		padding: 6px 10px;
 		border: 1px solid var(--ws-approval-secondary-border);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-md);

@@ -1,5 +1,5 @@
 <!-- The machine guide every agent on a repose machine reads (DECISIONS I-243).
-images/guest/scripts/configure.sh renders it (agent-guide.nix on a NixOS guest): HTML comments are dropped, and a line marked
+images/guest/scripts/agent-files.sh renders it (agent-guide.nix on a NixOS guest): HTML comments are dropped, and a line marked
 "needs: CMD" is dropped while the guest has no CMD. Each line names the /docs
 section it summarises. internal/cli/agent_guide_test.go fails when a section
 of machine.md, agents.md or limits.md is referenced by no line here, when a
@@ -63,7 +63,7 @@ The user may have added other repositories to this machine as folders beside it,
 
 ## Browser
 
-- Drive a browser with the `playwright` or `chrome-devtools` MCP tools, which every agent here has (Codex not while `~/.codex/config.toml` is a symlink), or with Playwright from code. Playwright @playwrightVersion@'s Chromium is installed; for another Playwright release, or for Firefox, run `npx playwright install chromium` or `npx playwright install firefox` once, without `--with-deps`. WebKit does not run here. <!-- /docs/machine#browser -->
+- Drive a browser with the `playwright` or `chrome-devtools` MCP tools, which every agent here has (Codex not while `~/.codex/config.toml` is a symlink), or with Playwright from code. The Chromium of the Playwright release in `/usr/local/share/repose/playwright-version` is installed; for another release, or for Firefox, run `npx playwright install chromium` or `npx playwright install firefox` once, without `--with-deps`. WebKit does not run here. <!-- /docs/machine#browser -->
 - The `playwright` and `chrome-devtools` tools share one browser, which the user sees live when they run `repose browser` on their laptop. For a step only a person can do (a captcha, a passkey, a login), ask them to run `repose browser` and do it in that browser; its logins are kept. <!-- /docs/machine#browser -->
 - While the user runs `repose browser bridge` on their laptop, those same two tools drive the user's own Chrome there instead, with their logins and extensions; the switch happens on your next call, nothing restarts. `repose-guest-profile browser bridge status` prints on while it does, off otherwise. A site the user is logged in to on their laptop needs that; ask them for the bridge rather than for their password. <!-- /docs/machine#use-your-own-chrome --> <!-- needs: repose-guest-profile -->
 - The user may open the bridge with an allowlist. Then a site off the list fails: navigating there returns an error saying it is not on the bridge's allowlist, and pages there fail to load with net::ERR_BLOCKED_BY_CLIENT. Ask the user to add the site; don't try to reach it another way. Tabs of theirs on other sites are hidden from you. <!-- /docs/your-chrome#keep-the-agents-to-some-sites -->

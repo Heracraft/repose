@@ -184,4 +184,14 @@ describe('billing mode, footer and plan line', () => {
 		expect(suspended.foot).toMatchObject({ name: 'Pro', link: true, tone: 'err' });
 		expect(suspended.line?.tone).toBe('err');
 	});
+
+	it('handles partial billing payloads without plans or usage arrays without throwing', () => {
+		const partial = { subscription: null } as unknown as Billing;
+		expect(view(facts(me('active'), partial)).mode).toBe('none');
+		const partialActive = { subscription: sub() } as unknown as Billing;
+		expect(view(facts(me('active'), partialActive), 12).foot).toMatchObject({
+			name: 'Pro',
+			state: '12 GB running'
+		});
+	});
 });

@@ -180,6 +180,13 @@ func Start(ctx context.Context, tx db.Tx, d Deps, u *store.User, projectID uuid.
 			}
 		}
 	}
+	if !o.Resume {
+		if never, err := ops.NeverCreated(ctx, tx, p); err != nil {
+			return nil, err
+		} else if never {
+			return create(ctx, tx, d, p)
+		}
+	}
 	pending := false
 	if !o.Resume {
 		if pending, err = ops.PendingRevision(ctx, tx, p); err != nil {
@@ -226,26 +233,28 @@ func stateRefusal(p *store.Project) *Refusal {
 	return &Refusal{Code: "conflict", Reason: ReasonState, Message: fmt.Sprintf("%s is %s; wait for it to settle", p.Slug, p.State)}
 }
 
-// create runs the create again for a project whose create failed before
-// CreateGuest (no host with capacity, a failed build): it has no guest,
+// create runs the create again for a project no machine of which ever ran
+// (ops.NeverCreated), or whose create failed before CreateGuest (no host with
+// capacity, a failed build): it has no guest,
 // a restart has nothing to stop or boot, and nothing else could create it,
 // so `repose start`, `repose run` and the dashboard went on answering
 // "create it first" (dogfood 2026-10-01, I-406). The placement is redone
-// when the host it had cannot take it.
+// when the host it had cannot take it, unless that host was sent the create:
+// what it has of the machine is there.
 func create(ctx context.Context, tx db.Tx, d Deps, p *store.Project) (*Result, error) {
 	replace := false
-	if p.HostID != nil {
+	if p.HostID != nil && p.GuestID == nil {
 		h, err := store.GetHost(ctx, tx, *p.HostID)
 		replace = err != nil || h.State != "ready" || h.Draining
 	}
 	pid := p.ID
-	id, err := d.Engine.Enqueue(ctx, tx, ops.NewOp{Kind: ops.KindCreate, ProjectID: &pid, Phases: ops.PlanCreate()}, false)
+	id, err := d.Engine.Enqueue(ctx, tx, ops.NewOp{Kind: ops.KindCreate, ProjectID: &pid, Phases: ops.PlanCreateFor(p.GuestRuntime)}, false)
 	if err != nil {
 		return nil, err
 	}
 	// "creating", as a fresh create reads, so every list stops showing
 	// the old error the moment the create is accepted.
-	if _, err := tx.Exec(ctx, "update projects set state = 'creating', host_id = case when $2 then null else host_id end where id = $1 and guest_id is null", pid, replace); err != nil {
+	if _, err := tx.Exec(ctx, "update projects set state = 'creating', host_id = case when $2 then null else host_id end where id = $1", pid, replace); err != nil {
 		return nil, err
 	}
 	return &Result{OpID: id, Create: true}, nil

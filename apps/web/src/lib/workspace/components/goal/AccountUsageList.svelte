@@ -140,7 +140,7 @@
 	}
 	@media (hover: hover) {
 		.aul-lines:not(.is-static):hover {
-			background: var(--ws-hover);
+			background: var(--ws-hover-canvas);
 		}
 	}
 	.aul-line {

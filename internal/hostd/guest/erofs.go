@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/heracraft/repose/internal/basefetch"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/baseimg"
@@ -81,27 +83,103 @@ func parseBase(b *hostdv1.BaseImage) (baseimg.Spec, *Error) {
 	return s, nil
 }
 
-// ensureBase fetches spec's bundle into the cache when it is not there.
-// A fetch that fails answers `internal` with the contract's wording for
-// a file whose digest differs ("base image checksum mismatch"), and the
-// caller has touched nothing yet (I-1482).
-func (m *Manager) ensureBase(ctx context.Context, spec baseimg.Spec) *Error {
+// CodeBaseDownload is a create or start whose base image did not arrive,
+// and CodeBaseNoRoom one whose host has no disk space for it (I-2677). The
+// message is a sentence for the user; the api puts the host's name in it.
+const (
+	CodeBaseDownload = "base_download_failed"
+	CodeBaseNoRoom   = "base_no_room"
+)
+
+// baseTick is how often a waiting command's log says how far the base is.
+const baseTick = time.Second
+
+// ensureBase fetches spec's bundle into the cache when it is not there, and
+// tells commandID's log how far it is while it waits. The caller has touched
+// nothing yet when it fails (I-1482).
+func (m *Manager) ensureBase(ctx context.Context, commandID string, spec baseimg.Spec) *Error {
 	if m.d.Images == nil {
 		return errf(CodeInvalidArgument, "this host boots no erofs guests (no --images-dir)")
 	}
-	if _, err := m.d.Images.Ensure(ctx, spec); err != nil {
-		if baseimg.IsChecksum(err) {
-			return errf(CodeInternal, "base image checksum mismatch: %v", err)
-		}
+	done := m.tellBase(commandID, spec.Version)
+	ectx, stopLeft := untilLeft(ctx)
+	_, err := m.d.Images.Ensure(ectx, spec)
+	stopLeft()
+	done()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() == nil && wasLeft(ctx) {
+		return errLeft()
+	}
+	return baseErr(err)
+}
+
+// baseErr is what a user reads of a base that did not arrive.
+func baseErr(err error) *Error {
+	var room *baseimg.RoomError
+	switch {
+	case baseimg.IsChecksum(err):
+		return errf(CodeInternal, "base image checksum mismatch: %v", err)
+	case errors.As(err, &room):
+		return errf(CodeBaseNoRoom, "This host has no room for Ubuntu: %d GB is free and it needs %d GB. Free some disk space there, then try again.", room.Free/1_000_000_000, (room.Need+999_999_999)/1_000_000_000)
+	}
+	switch basefetch.Reason(err) {
+	case "network", "stall":
+	default:
+		// The source refused, or this host's own disk did: not the line.
 		return errf(CodeInternal, "base image fetch failed: %v", err)
 	}
-	return nil
+	// The cause names an address of ours, which helps nobody who reads it;
+	// the host's log has the reason.
+	return errf(CodeBaseDownload, "Ubuntu did not download to this host. Check its internet connection, then try again.")
+}
+
+// tellBase writes "downloading the base N%" to commandID's log while the
+// base of version downloads, one line per percent, and 100% when the wait
+// ends. A base that is there, or arrives within a second, says nothing.
+func (m *Manager) tellBase(commandID, version string) (done func()) {
+	if commandID == "" {
+		return func() {}
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		t := time.NewTicker(baseTick)
+		defer t.Stop()
+		last := int64(-1)
+		for {
+			select {
+			case <-stop:
+				if last >= 0 {
+					m.buildLog(commandID, "downloading the base 100%")
+				}
+				return
+			case <-t.C:
+			}
+			if got, total, ok := m.d.Images.Progress(version); ok && total > 0 {
+				if pct := min(got*100/total, 99); pct > last {
+					last = pct
+					m.buildLog(commandID, fmt.Sprintf("downloading the base %d%%", pct))
+				}
+			}
+		}
+	}()
+	return func() { close(stop); <-stopped }
+}
+
+// endLog forgets how many log lines commandID has had.
+func (m *Manager) endLog(commandID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.buildSeq, commandID)
 }
 
 // prefetchBase warms an erofs base bundle into the host's image cache in the
 // background so the first CreateGuest or StartGuest after a base publish pays
 // zero download time (DECISIONS I-2108). It validates the command and returns
-// immediately; a boot arriving mid-prefetch shares the in-flight Ensure call.
+// immediately; a boot arriving mid-prefetch shares the download, and a failed
+// one is tried again by the cache (I-2675).
 func (m *Manager) prefetchBase(ctx context.Context, c *hostdv1.PrefetchBase) *Error {
 	if m.d.Images == nil {
 		return errf(CodeInvalidArgument, "this host boots no erofs guests (no --images-dir)")
@@ -113,9 +191,6 @@ func (m *Manager) prefetchBase(ctx context.Context, c *hostdv1.PrefetchBase) *Er
 	if m.HostStopping(ctx) || m.Draining() {
 		return nil
 	}
-	if m.d.Images.Has(spec.Version) || m.d.Images.Fetching(spec.Version) {
-		return nil
-	}
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
@@ -123,11 +198,8 @@ func (m *Manager) prefetchBase(ctx context.Context, c *hostdv1.PrefetchBase) *Er
 		if bg == nil {
 			bg = context.Background()
 		}
-		if _, err := m.d.Images.Ensure(bg, spec); err != nil {
-			if bg.Err() == nil {
-				m.d.Log.Warn("base image prefetch failed", "event", "base_image_fetch", "base_version", spec.Version)
-			}
-			return
+		if err := m.d.Images.Prefetch(bg, spec); err != nil && bg.Err() == nil {
+			m.d.Log.Warn("base image prefetch given up", "event", "base_image_fetch", "base_version", spec.Version, "reason", basefetch.Reason(err))
 		}
 	}()
 	return nil
@@ -175,11 +247,6 @@ func (m *Manager) replayMenu(ctx context.Context, commandID string, g *state.Gue
 	var line func(string)
 	if commandID != "" && len(menu.GetItems()) > 0 {
 		line = func(l string) { m.buildLog(commandID, l) }
-		defer func() {
-			m.mu.Lock()
-			delete(m.buildSeq, commandID)
-			m.mu.Unlock()
-		}()
 	}
 	res, err := sess.ApplyMenu(ctx, &guestdv1.ApplyMenu{Menu: menu, ReplayAfterBaseUpgrade: true}, line)
 	if err == nil {
@@ -263,11 +330,7 @@ func (m *Manager) applyMenu(ctx context.Context, commandID string, g *state.Gues
 	if serr != nil {
 		return nil, serr
 	}
-	defer func() {
-		m.mu.Lock()
-		delete(m.buildSeq, commandID)
-		m.mu.Unlock()
-	}()
+	defer m.endLog(commandID)
 	res, err := sess.ApplyMenu(ctx, &guestdv1.ApplyMenu{Menu: menu}, func(line string) { m.buildLog(commandID, line) })
 	if err != nil {
 		code, msg := CodeGuestUnresponsive, err.Error()
@@ -349,7 +412,7 @@ func (m *Manager) markBaseMissing(g *state.Guest) {
 	if !isErofs(g) || m.d.Images == nil {
 		return
 	}
-	missing := !m.d.Images.Has(g.BaseVersion)
+	missing := !m.d.Images.Has(g.BaseVersion) && !m.d.Images.Arriving(g.BaseVersion)
 	if missing == g.BaseNeedsFetch {
 		return
 	}
@@ -366,13 +429,23 @@ func (m *Manager) markBaseMissing(g *state.Guest) {
 
 var errNoBundle = errors.New("base image not in the host's cache")
 
-// bundleFor is the bundle g boots, which must be in the cache.
+// bundleFor is the bundle g boots, which must be in the cache or arriving.
 func (m *Manager) bundleFor(g *state.Guest) (baseimg.Bundle, error) {
 	if m.d.Images == nil {
 		return baseimg.Bundle{}, fmt.Errorf("%w: this host has no image cache", errNoBundle)
 	}
 	if !m.d.Images.Has(g.BaseVersion) {
+		if m.d.Images.Arriving(g.BaseVersion) {
+			b := m.d.Images.Paths(g.BaseVersion)
+			b.Arriving = true
+			return b, nil
+		}
 		return baseimg.Bundle{}, fmt.Errorf("%w: %s", errNoBundle, g.BaseVersion)
 	}
 	return m.d.Images.Paths(g.BaseVersion), nil
+}
+
+// FetchingFirstBase is whether this host's first base is on its way.
+func (m *Manager) FetchingFirstBase() bool {
+	return m.d.Images != nil && m.d.Images.FetchingFirst()
 }

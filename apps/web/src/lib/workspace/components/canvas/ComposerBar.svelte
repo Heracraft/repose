@@ -339,8 +339,11 @@
 			const match = groupedPickerModels.find((g) => g.members.some((m) => m.id === currentModel));
 			if (match) return match;
 		}
+		// Never follow hover (`modelHighlightIdx`): toggling `.mp-effort-footer`
+		// inside the bottom-anchored `.mp-popover` shifts rows under the pointer
+		// and causes an oscillation loop on agents with mixed effort/non-effort
+		// models (Antigravity).
 		return (
-			filteredModels.visible[modelHighlightIdx] ??
 			groupedPickerModels.find((g) => g.isDefault) ??
 			groupedPickerModels[0]
 		);
@@ -3315,19 +3318,17 @@
 						<div class="mp-effort-footer">
 							<span class="mp-effort-label">Effort</span>
 							{@render usageRead()}
-							<div class="mp-effort-seg" role="group" aria-label="Reasoning effort">
-								{#each pickerEffortLevels as lvl (lvl)}
-									<button
-										type="button"
-										class="mp-effort-btn ws-interactive"
-										class:is-selected={activeEff === lvl}
-										aria-pressed={activeEff === lvl}
-										onclick={() => void pickEffort(lvl)}
-									>
-										{formatPickerEffortLabel(lvl, pickerEffortGroup)}
-									</button>
-								{/each}
-							</div>
+							<SegmentedControl
+								options={pickerEffortLevels.map((lvl) => ({
+									value: lvl,
+									label: formatPickerEffortLabel(lvl, pickerEffortGroup)
+								}))}
+								value={activeEff}
+								ariaLabel="Reasoning effort"
+								role="group"
+								size="xs"
+								onchange={(lvl) => void pickEffort(lvl)}
+							/>
 						</div>
 					{/if}
 				{/if}
@@ -3674,31 +3675,27 @@
 				{#if isStreaming}
 					{#if hasDraft}
 						{#if !armedAside && !isWaitingBackground && !manualCompacting}
-							<div class="steer-seg" role="group" aria-label="Follow-up mode">
-								<button
-									type="button"
-									class="steer-btn ws-interactive"
-									class:is-selected={submitStrategy === 'queue'}
-									onclick={() => {
-										submitStrategy = 'queue';
-									}}
-								>
-									{isMobile ? 'Queue' : 'Send next'}
-								</button>
-								<button
-									type="button"
-									class="steer-btn ws-interactive"
-									class:is-selected={submitStrategy === 'steer'}
-									title={supportsLiveSteer || hasRunningBackgroundSubagents
-										? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
-										: `Interrupt current turn (${formatShortcut('⌘↵')})`}
-									onclick={() => {
-										submitStrategy = 'steer';
-									}}
-								>
-									{supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt'}
-								</button>
-							</div>
+							<SegmentedControl
+								options={[
+									{ value: 'queue', label: isMobile ? 'Queue' : 'Send next' },
+									{
+										value: 'steer',
+										label:
+											supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt',
+										title:
+											supportsLiveSteer || hasRunningBackgroundSubagents
+												? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
+												: `Interrupt current turn (${formatShortcut('⌘↵')})`
+									}
+								]}
+								value={submitStrategy}
+								ariaLabel="Follow-up mode"
+								role="group"
+								size="xs"
+								onchange={(next) => {
+									submitStrategy = next;
+								}}
+							/>
 						{/if}
 
 						<button
@@ -4339,7 +4336,7 @@
 		padding: 1px 6px;
 		border: 0;
 		border-radius: 4px;
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-xs);
 		font-weight: 600;
@@ -4410,7 +4407,7 @@
 		padding: 2px 7px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: 5px;
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-xs);
@@ -4419,7 +4416,7 @@
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.composer-fresh-undo:hover {
-			background: var(--hk-hover);
+			background: var(--ws-control-hover-bg);
 		}
 	}
 
@@ -4600,7 +4597,7 @@
 		height: 48px;
 		border-radius: 4px;
 		object-fit: cover;
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		flex: none;
 	}
 	.att-chip.is-uploading .att-thumb {
@@ -4616,7 +4613,7 @@
 		margin-left: 4px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink-2);
 		flex: none;
 	}
@@ -5290,12 +5287,10 @@
 		transform: scale(0.97);
 	}
 	.mp-agent-tab.is-active {
-		background: #ffffff;
+		background: var(--ws-tab-active-bg);
 		color: var(--ws-ink);
 		font-weight: 550;
-		box-shadow:
-			0 0 0 1px rgba(17, 17, 19, 0.08),
-			0 1px 2px rgba(17, 17, 19, 0.06);
+		box-shadow: var(--ws-tab-active-shadow);
 	}
 	.mp-agent-tab.is-active :global(.mp-brand-ico) {
 		opacity: 1;
@@ -5663,45 +5658,6 @@
 		color: var(--ws-ink-3);
 	}
 
-	.mp-effort-seg {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: 7px;
-		background: var(--ws-seg-track-bg);
-	}
-
-	.mp-effort-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 24px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 11.5px;
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.mp-effort-btn:hover {
-			color: var(--ws-ink);
-		}
-	}
-	.mp-effort-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	.mp-empty {
 		padding: 16px 12px;
 		font-size: var(--ws-text-sm);
@@ -5932,39 +5888,6 @@
 		background: var(--ws-border-soft);
 	}
 
-	/* Streaming follow-up & Stop separation */
-	.steer-seg {
-		display: inline-flex;
-		padding: 2px;
-		gap: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-	}
-
-	.steer-btn {
-		height: 26px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: calc(var(--ws-radius-sm) - 1px);
-		background: transparent;
-		color: var(--ws-ink-3);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.steer-btn:hover {
-			color: var(--ws-ink);
-		}
-	}
-	.steer-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	.send-btn {
 		display: inline-flex;
 		align-items: center;
@@ -6077,7 +6000,7 @@
 		padding: 0 10px 0 9px;
 		border: 0;
 		border-radius: 999px;
-		background: rgba(17, 17, 19, 0.045);
+		background: var(--ws-chip-tonal-bg);
 		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: 12.5px;
@@ -6098,12 +6021,12 @@
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.mob-settings-chip:hover {
-			background: var(--ws-hover-canvas);
+			background: var(--ws-chip-tonal-hover-bg);
 			color: var(--ws-ink);
 		}
 	}
 	.mob-settings-chip:active {
-		background: var(--ws-hover-canvas);
+		background: var(--ws-chip-tonal-hover-bg);
 		color: var(--ws-ink);
 		transform: scale(0.97);
 	}
@@ -6346,33 +6269,6 @@
 		box-shadow: var(--ws-focus-ring);
 	}
 
-	/* Dark theme elevated active pills & whisper-tonal mobile model chip */
-	@media (prefers-color-scheme: dark) {
-		:global(:root:not(.light):not([data-theme='light'])) .mp-agent-tab.is-active {
-			background: rgba(255, 255, 255, 0.09);
-			color: var(--ws-ink);
-			box-shadow:
-				inset 0 1px 0 rgba(255, 255, 255, 0.06),
-				0 1px 2px rgba(0, 0, 0, 0.24);
-		}
-		:global(:root:not(.light):not([data-theme='light'])) .mob-settings-chip {
-			background: rgba(255, 255, 255, 0.045);
-		}
-	}
-
-	:global(:root[data-theme='dark']) .mp-agent-tab.is-active,
-	:global(:root.dark) .mp-agent-tab.is-active {
-		background: rgba(255, 255, 255, 0.09);
-		color: var(--ws-ink);
-		box-shadow:
-			inset 0 1px 0 rgba(255, 255, 255, 0.06),
-			0 1px 2px rgba(0, 0, 0, 0.24);
-	}
-	:global(:root[data-theme='dark']) .mob-settings-chip,
-	:global(:root.dark) .mob-settings-chip {
-		background: rgba(255, 255, 255, 0.045);
-	}
-
 	@media (pointer: coarse) {
 		.composer-input,
 		.mp-search-input {
@@ -6447,21 +6343,6 @@
 			content: '';
 			position: absolute;
 			inset: -6px;
-		}
-		.steer-seg {
-			padding: 2px;
-		}
-		.steer-btn {
-			position: relative;
-			min-height: 30px;
-			height: 30px;
-			padding: 0 7px;
-			font-size: var(--ws-text-xs);
-		}
-		.steer-btn::after {
-			content: '';
-			position: absolute;
-			inset: -7px 0;
 		}
 		.picker-item,
 		.pop-row {

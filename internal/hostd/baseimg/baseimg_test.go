@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,14 +31,15 @@ func sum(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
-// server serves three files per version and counts GETs per path. stallAt,
-// when set for a path, makes the first full request for it send that many
-// bytes and then hang; a Range request is served from the offset.
+// server serves three files per version and counts, per path, the requests
+// for more than its size. stallAt, when set for a path, makes the first of
+// them send that many bytes and then hang.
 type server struct {
 	t       *testing.T
+	mu      sync.Mutex
 	files   map[string][]byte
 	gets    sync.Map // path -> *atomic.Int64
-	ranges  sync.Map // path -> *atomic.Int64
+	ranges  sync.Map // the Range asked for after a stall -> *atomic.Int64
 	stallAt map[string]int
 	stalled sync.Map // path -> bool
 	hold    chan struct{}
@@ -57,8 +59,13 @@ func (s *server) count(m *sync.Map, path string) *atomic.Int64 {
 }
 
 func (s *server) serve(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.file(r.URL.Path)
+	rg := r.Header.Get("Range")
+	if ok && rg == "bytes=0-0" { // how large the file is
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+		return
+	}
 	s.count(&s.gets, r.URL.Path).Add(1)
-	b, ok := s.files[r.URL.Path]
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -66,38 +73,46 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request) {
 	if s.hold != nil {
 		<-s.hold
 	}
-	if rg := r.Header.Get("Range"); rg != "" {
-		s.count(&s.ranges, r.URL.Path).Add(1)
-		off, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rg, "bytes="), "-"))
-		if err != nil || off > len(b) {
-			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-			return
-		}
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, len(b)-1, len(b)))
-		w.WriteHeader(http.StatusPartialContent)
-		_, _ = w.Write(b[off:])
-		return
-	}
 	if at, ok := s.stallAt[r.URL.Path]; ok {
 		if _, done := s.stalled.LoadOrStore(r.URL.Path, true); !done {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(b)-1, len(b)))
 			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(b[:at])
 			w.(http.Flusher).Flush()
 			<-r.Context().Done() // the stall: nothing more until the client gives up
 			return
 		}
+		s.count(&s.ranges, rg).Add(1)
 	}
-	_, _ = w.Write(b)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+}
+
+func (s *server) file(path string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.files[path]
+	return b, ok
+}
+
+// put serves b at path; nil takes the path away.
+func (s *server) put(path string, b []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b == nil {
+		delete(s.files, path)
+		return
+	}
+	s.files[path] = b
 }
 
 // publish puts version's three files on the server and returns its BaseImage.
 func (s *server) publish(version string, rootfs []byte) *hostdv1.BaseImage {
 	k := []byte("kernel " + version)
 	i := []byte("initramfs " + version)
-	s.files["/"+version+"/vmlinuz"] = k
-	s.files["/"+version+"/initramfs.img"] = i
-	s.files["/"+version+"/rootfs.erofs"] = rootfs
+	s.put("/"+version+"/vmlinuz", k)
+	s.put("/"+version+"/initramfs.img", i)
+	s.put("/"+version+"/rootfs.erofs", rootfs)
 	u := s.srv.URL + "/" + version
 	return &hostdv1.BaseImage{Version: version, Url: u + "/rootfs.erofs", Sha256: sum(rootfs),
 		KernelUrl: u + "/vmlinuz", KernelSha256: sum(k), InitramfsUrl: u + "/initramfs.img", InitramfsSha256: sum(i), KernelVersion: "6.8.0-generic"}
@@ -193,9 +208,13 @@ func TestChecksumMismatchRefusedAndRemoved(t *testing.T) {
 	if v := testutil.ToFloat64(m.BaseImageFetchErrors.WithLabelValues("checksum")); v != 1 {
 		t.Fatalf("checksum errors %v", v)
 	}
-	// One attempt only: a fresh download that is the wrong file is not retried.
-	if n := srv.count(&srv.gets, "/v-bad/rootfs.erofs").Load(); n != 1 {
+	// Once more and no further.
+	if n := srv.n("/v-bad/rootfs.erofs"); n != 2 {
 		t.Fatalf("rootfs fetched %d times", n)
+	}
+	// A warm-up leaves a file that was wrong twice alone.
+	if err := c.Prefetch(context.Background(), spec(t, bi)); !IsChecksum(err) || srv.n("/v-bad/rootfs.erofs") != 2 {
+		t.Fatalf("warm-up: %v after %d downloads", err, srv.n("/v-bad/rootfs.erofs"))
 	}
 }
 
@@ -213,8 +232,8 @@ func TestStallResumesWithRange(t *testing.T) {
 	if !bytes.Equal(got, rootfs) {
 		t.Fatalf("rootfs is %d bytes, want %d", len(got), len(rootfs))
 	}
-	if n := srv.count(&srv.ranges, "/v-stall/rootfs.erofs").Load(); n != 1 {
-		t.Fatalf("%d Range requests, want 1", n)
+	if n := srv.count(&srv.ranges, "bytes=30000-99999").Load(); n != 1 {
+		t.Fatalf("%d requests for what the stall left, want 1", n)
 	}
 	if v := testutil.ToFloat64(m.BaseImageFetchErrors.WithLabelValues("stall")); v != 0 {
 		// A stall that the retry recovers from is not a failed fetch.
@@ -353,13 +372,13 @@ func TestFromProtoRefuses(t *testing.T) {
 // leaves that part out.
 func (s *server) publishSplit(version string, rootfs []byte, size int, skip int) *hostdv1.BaseImage {
 	bi := s.publish(version, rootfs)
-	delete(s.files, "/"+version+"/rootfs.erofs")
+	s.put("/"+version+"/rootfs.erofs", nil)
 	for i := 0; i*size < len(rootfs); i++ {
 		if i == skip {
 			continue
 		}
 		end := min((i+1)*size, len(rootfs))
-		s.files[fmt.Sprintf("/%s/rootfs.erofs.part%d", version, i)] = rootfs[i*size : end]
+		s.put(fmt.Sprintf("/%s/rootfs.erofs.part%d", version, i), rootfs[i*size:end])
 	}
 	return bi
 }
@@ -396,7 +415,7 @@ func TestFetchParts(t *testing.T) {
 	}
 	for path, want := range map[string]int64{
 		"/v-parts/rootfs.erofs": 1, "/v-parts/rootfs.erofs.part0": 1, "/v-parts/rootfs.erofs.part1": 1,
-		"/v-parts/rootfs.erofs.part2": 1, "/v-parts/rootfs.erofs.part3": 1, "/v-parts/vmlinuz.part0": 0,
+		"/v-parts/rootfs.erofs.part2": 1, "/v-parts/vmlinuz.part0": 0,
 	} {
 		if n := srv.n(path); n != want {
 			t.Errorf("%s asked %d times, want %d", path, n, want)
@@ -449,22 +468,21 @@ func TestFetchPartsStallResumes(t *testing.T) {
 	if !bytes.Equal(got, rootfs) {
 		t.Fatalf("rootfs %d bytes, want %d", len(got), len(rootfs))
 	}
-	if n := srv.count(&srv.ranges, "/v-pstall/rootfs.erofs.part1").Load(); n != 1 {
-		t.Fatalf("%d Range requests for part1, want 1", n)
+	if n := srv.count(&srv.ranges, "bytes=4000-9999").Load(); n != 1 {
+		t.Fatalf("%d requests for what part1's stall left, want 1", n)
 	}
 	if srv.n("/v-pstall/rootfs.erofs.part0") != 1 {
 		t.Fatal("part0 fetched again after part1's stall")
 	}
 }
 
-// A fetch a hostd restart cut off after part0 continues at part1: the
-// sidecar says how far the part file got.
+// A fetch an older hostd was cut off in goes on from its file.
 func TestFetchPartsContinueAfterRestart(t *testing.T) {
 	srv := newServer(t)
 	c, _, _ := newCache(t)
 	rootfs := bytes.Repeat([]byte("uvwxyz0123"), 2500)
 	bi := srv.publishSplit("v-again", rootfs, 10000, -1)
-	tmp := c.tmpDir("v-again")
+	tmp := filepath.Join(c.Dir, ".tmp-v-again-x86_64") // the older hostd's
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +490,7 @@ func TestFetchPartsContinueAfterRestart(t *testing.T) {
 	if err := os.WriteFile(dest+".part", rootfs[:10000], 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeParts(dest, 1, 10000); err != nil {
+	if err := os.WriteFile(dest+".parts", []byte("1 10000\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	b, err := c.Ensure(context.Background(), spec(t, bi))
@@ -485,6 +503,9 @@ func TestFetchPartsContinueAfterRestart(t *testing.T) {
 	}
 	if srv.n("/v-again/rootfs.erofs.part0") != 0 || srv.n("/v-again/rootfs.erofs.part1") != 1 {
 		t.Fatalf("part0 %d part1 %d", srv.n("/v-again/rootfs.erofs.part0"), srv.n("/v-again/rootfs.erofs.part1"))
+	}
+	if des, _ := os.ReadDir(b.Dir); len(des) != 3 {
+		t.Fatalf("bundle dir holds %d entries (the older hostd's files left?)", len(des))
 	}
 }
 
@@ -511,5 +532,201 @@ func TestFetchPartsFromDisk(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(b.Rootfs); !bytes.Equal(got, rootfs) {
 		t.Fatal("rootfs differs")
+	}
+}
+
+// A run's base comes before the warm-up of another, which goes on after it.
+func TestARunComesBeforeAnotherWarmUp(t *testing.T) {
+	srv := newServer(t)
+	c, _, _ := newCache(t)
+	c.StallWindow = 0
+	next := spec(t, srv.publish("next", bytes.Repeat([]byte("n"), 200000)))
+	now := spec(t, srv.publish("now", bytes.Repeat([]byte("w"), 100000)))
+	srv.stallAt["/next/rootfs.erofs"] = 50000 // hangs until its request ends
+	srv.stallAt["/now/rootfs.erofs"] = 10
+	life, end := context.WithCancel(context.Background())
+	t.Cleanup(end)
+	c.Life = life
+	warm := make(chan error, 1)
+	go func() { warm <- c.Prefetch(context.Background(), next) }()
+	for srv.n("/next/rootfs.erofs") == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	// While a run waits for something slow, the warm-up asks for nothing.
+	run := make(chan error, 1)
+	rctx, stop := context.WithCancel(context.Background())
+	go func() { _, err := c.Ensure(rctx, now); run <- err }()
+	for srv.n("/now/rootfs.erofs") == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := srv.n("/next/rootfs.erofs"); n != 1 {
+		t.Fatalf("the warm-up made %d requests while a run waited", n)
+	}
+	// The run goes away: the warm-up has the line again, from where it was.
+	stop()
+	if err := <-run; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := <-warm; err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.count(&srv.ranges, "bytes=50000-199999").Load(); n != 1 {
+		t.Fatal("the warm-up did not go on from what it had")
+	}
+}
+
+// A run that waits for a warm-up is not failed by the warm-up's failure.
+func TestARunTriesItselfWhenTheWarmUpFails(t *testing.T) {
+	srv := newServer(t)
+	c, _, _ := newCache(t)
+	bi := srv.publish("v", []byte("the rootfs"))
+	good, _ := srv.file("/v/rootfs.erofs")
+	srv.put("/v/rootfs.erofs", []byte("the rootfs?"))
+	srv.hold = make(chan struct{})
+	warm := make(chan error, 1)
+	go func() { warm <- c.Prefetch(context.Background(), spec(t, bi)) }()
+	for !c.Fetching("v") {
+		time.Sleep(time.Millisecond)
+	}
+	run := make(chan error, 1)
+	go func() { _, err := c.Ensure(context.Background(), spec(t, bi)); run <- err }()
+	time.Sleep(20 * time.Millisecond)
+	close(srv.hold)
+	if err := <-warm; !IsChecksum(err) {
+		t.Fatalf("warm-up: %v", err)
+	}
+	if err := <-run; !IsChecksum(err) || srv.n("/v/rootfs.erofs") != 4 {
+		t.Fatalf("run: %v after %d downloads, want its own two", err, srv.n("/v/rootfs.erofs"))
+	}
+	srv.put("/v/rootfs.erofs", good)
+	if _, err := c.Ensure(context.Background(), spec(t, bi)); err != nil {
+		t.Fatalf("after the source was put right: %v", err)
+	}
+}
+
+func TestAWarmUpIsTriedAgainAndGivesWayToANewerBase(t *testing.T) {
+	srv := newServer(t)
+	c, _, _ := newCache(t)
+	c.WarmWait = 10 * time.Millisecond
+	old := spec(t, srv.publish("old", []byte("old rootfs")))
+	late, _ := srv.file("/old/vmlinuz")
+	srv.put("/old/vmlinuz", nil)
+	first := make(chan error, 1)
+	go func() { first <- c.Prefetch(context.Background(), old) }()
+	for srv.n("/old/vmlinuz") < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	if err := c.Prefetch(context.Background(), spec(t, srv.publish("new", []byte("new rootfs")))); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-first; err == nil {
+		t.Fatal("the older base's warm-up did not end")
+	}
+	srv.put("/old/vmlinuz", late)
+	if err := c.Prefetch(context.Background(), old); err != nil || !c.Has("old") {
+		t.Fatal(err)
+	}
+}
+
+// What the api names decides, whatever put the bundle there.
+func TestABundleWithOtherDigestsIsFetchedAgain(t *testing.T) {
+	srv := newServer(t)
+	c, st, _ := newCache(t)
+	refs := map[string]bool{}
+	c.Refs = func() (map[string]bool, error) { return refs, nil }
+	if _, err := c.Ensure(context.Background(), spec(t, srv.publish("v", []byte("one")))); err != nil {
+		t.Fatal(err)
+	}
+	b, err := c.Ensure(context.Background(), spec(t, srv.publish("v", []byte("two"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(b.Rootfs); string(got) != "two" {
+		t.Fatalf("the cache kept %q", got)
+	}
+	// A machine's disk is not pulled from under it.
+	refs["v"] = true
+	if _, err := c.Ensure(context.Background(), spec(t, srv.publish("v", []byte("six")))); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(b.Rootfs); string(got) != "two" {
+		t.Fatalf("a machine's base became %q", got)
+	}
+	// A record from before digests: a warm-up reads the bundle through.
+	delete(refs, "v")
+	r, _ := st.GetBaseImage("v-x86_64")
+	r.Digests = ""
+	_ = st.PutBaseImage(r)
+	if err := c.Prefetch(context.Background(), spec(t, srv.publish("v", []byte("six")))); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(b.Rootfs); string(got) != "six" {
+		t.Fatalf("an unchecked bundle was kept: %q", got)
+	}
+}
+
+func TestNoWarmUpFillsTheDisk(t *testing.T) {
+	srv := newServer(t)
+	c, _, _ := newCache(t)
+	c.WarmWait = time.Hour
+	free := uint64(5 << 30)
+	c.Free = func() (uint64, error) { return free, nil }
+	if err := c.Prefetch(context.Background(), spec(t, srv.publish("first", []byte("r")))); err != nil {
+		t.Fatalf("the first base, 5 GB free: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	later := spec(t, srv.publish("later", []byte("r")))
+	if err := c.Prefetch(ctx, later); err == nil || c.Has("later") {
+		t.Fatal("a later base was fetched with 5 GB free")
+	}
+	if _, err := c.Ensure(context.Background(), later); err != nil {
+		t.Fatalf("a run that needs it: %v", err)
+	}
+	// An x86 host keeps its images on a 16 GB volume of their own.
+	c.Alone = func() bool { return true }
+	if err := c.Prefetch(context.Background(), spec(t, srv.publish("own", []byte("r")))); err != nil {
+		t.Fatalf("a later base on a volume of its own, 5 GB free: %v", err)
+	}
+	c.Alone = nil
+	free = 1 << 20
+	var re *RoomError
+	if _, err := c.Ensure(context.Background(), spec(t, srv.publish("full", []byte("r")))); !errors.As(err, &re) {
+		t.Fatalf("a full disk: %v", err)
+	}
+}
+
+// A Mac that slept between two tries would go on only when it wakes; one
+// whose line stays dead is let go after half an hour.
+func TestTheFirstBaseHoldsAMacAwakeBetweenTries(t *testing.T) {
+	srv := newServer(t)
+	c, _, _ := newCache(t)
+	c.WarmWait = time.Hour
+	bi := srv.publish("v", []byte("the rootfs"))
+	k, _ := srv.file("/v/vmlinuz")
+	srv.put("/v/vmlinuz", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ended := make(chan struct{})
+	go func() { _ = c.Prefetch(ctx, spec(t, bi)); close(ended) }()
+	for srv.n("/v/vmlinuz") == 0 || c.Fetching("v") {
+		time.Sleep(time.Millisecond)
+	}
+	if !c.FetchingFirst() {
+		t.Fatal("between two tries the Mac may sleep")
+	}
+	c.heard.Store(time.Now().Add(-awakeFor - time.Minute).Unix())
+	if c.FetchingFirst() {
+		t.Fatal("a dead line holds the Mac awake for ever")
+	}
+	cancel()
+	<-ended
+	srv.put("/v/vmlinuz", k)
+	if _, err := c.Ensure(context.Background(), spec(t, bi)); err != nil {
+		t.Fatal(err)
+	}
+	if c.FetchingFirst() {
+		t.Fatal("a host with a base is held awake")
 	}
 }

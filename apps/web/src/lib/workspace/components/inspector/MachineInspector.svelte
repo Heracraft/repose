@@ -4,7 +4,6 @@
 	import { resolve } from '$app/paths';
 	import { MediaQuery } from 'svelte/reactivity';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
 	import {
 		countActiveThreadsForMachine,
@@ -33,7 +32,9 @@
 	} from '$lib/workspace/types';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from '../shell/Icons.svelte';
+	import MachineStatusGlyph from '../shell/MachineStatusGlyph.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
+	import ToggleSwitch from '../shell/ToggleSwitch.svelte';
 	import MachineChromeBridgeSection from './MachineChromeBridgeSection.svelte';
 	import MachinePortsSection from './MachinePortsSection.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
@@ -180,8 +181,6 @@
 		}
 	}
 
-	const isFrozen = $derived(machine?.state === 'running' && machine?.resting?.tier === 'frozen');
-	const isPaused = $derived(machine?.state === 'running' && machine?.resting?.tier === 'paused');
 	const isResting = $derived(Boolean(machine?.resting));
 	const wakeCopy = $derived(machineWakeWords(machine));
 	const isAwake = $derived(machine?.state === 'running' && !machine?.resting);
@@ -1090,21 +1089,7 @@
 			<section class="mi-overview-stack" aria-label="Machine summary">
 				<div class="mi-state-summary">
 					<div class="mi-state-lead">
-						{#if isFrozen || isPaused || isStopped || machine.state === 'error' || !isAwake}
-							<span class="mi-status-glyph" class:is-frozen={isFrozen} aria-hidden="true">
-								{#if isFrozen}
-									<Snowflake size={12} />
-								{:else if isPaused}
-									<span class="ws-dot-paused"></span>
-								{:else if isStopped}
-									<span class="ws-dot-stopped"></span>
-								{:else if machine.state === 'error'}
-									<span class="ws-dot-err"></span>
-								{:else}
-									<span class="ws-arc-spinner"></span>
-								{/if}
-							</span>
-						{/if}
+						<MachineStatusGlyph {machine} snowflakeSize={12} />
 						<span class="mi-state-name">{machine.name}</span>
 						<span class="mi-status-sep" aria-hidden="true">·</span>
 						<span class="mi-status-text" class:is-err={machine.state === 'error'}>
@@ -1464,19 +1449,12 @@
 									<!-- eslint-enable svelte/no-navigation-without-resolve -->
 								{/if}
 							</span>
-							<button
-								type="button"
-								role="switch"
-								class="mi-switch-btn ws-interactive"
-								aria-checked={workspaceStore.notifyWhenAway}
-								aria-label="Notify when away"
+							<ToggleSwitch
+								checked={workspaceStore.notifyWhenAway}
+								ariaLabel="Notify when away"
 								disabled={busyNotify}
-								onclick={() => void toggleNotifyWhenAway()}
-							>
-								<span class="mi-switch" class:is-on={workspaceStore.notifyWhenAway} aria-hidden="true">
-									<span class="mi-switch-thumb"></span>
-								</span>
-							</button>
+								onchange={() => void toggleNotifyWhenAway()}
+							/>
 						</div>
 
 						{#if workspaceStore.waitAtLimitKnown}
@@ -1485,19 +1463,12 @@
 									<span class="mi-kv-k mi-kv-k--ink">Continue after a usage limit</span>
 									<span class="mi-kv-hint">When the limit lifts within 12 hours</span>
 								</span>
-								<button
-									type="button"
-									role="switch"
-									class="mi-switch-btn ws-interactive"
-									aria-checked={!workspaceStore.waitAtLimit}
-									aria-label="Continue after a usage limit"
+								<ToggleSwitch
+									checked={!workspaceStore.waitAtLimit}
+									ariaLabel="Continue after a usage limit"
 									disabled={busyWaitAtLimit}
-									onclick={() => void toggleWaitAtLimit()}
-								>
-									<span class="mi-switch" class:is-on={!workspaceStore.waitAtLimit} aria-hidden="true">
-										<span class="mi-switch-thumb"></span>
-									</span>
-								</button>
+									onchange={() => void toggleWaitAtLimit()}
+								/>
 							</div>
 						{/if}
 
@@ -1941,21 +1912,12 @@
 										{trig.name}
 									</span>
 									<div class="mi-auto-controls">
-										<button
-											type="button"
-											role="switch"
-											class="mi-switch-btn ws-interactive"
-											aria-checked={enabled}
-											aria-label={enabled
-												? `Pause ${trig.name}`
-												: `Enable ${trig.name}`}
+										<ToggleSwitch
+											checked={enabled}
+											ariaLabel={enabled ? `Pause ${trig.name}` : `Enable ${trig.name}`}
 											disabled={busyToggleTriggerId === trig.id}
-											onclick={() => void toggleTriggerEnabled(trig)}
-										>
-											<span class="mi-switch" class:is-on={enabled} aria-hidden="true">
-												<span class="mi-switch-thumb"></span>
-											</span>
-										</button>
+											onchange={() => void toggleTriggerEnabled(trig)}
+										/>
 									</div>
 								</div>
 
@@ -2066,21 +2028,12 @@
 										{trig.name}
 									</span>
 									<div class="mi-auto-controls">
-										<button
-											type="button"
-											role="switch"
-											class="mi-switch-btn ws-interactive"
-											aria-checked={enabled}
-											aria-label={enabled
-												? `Pause ${trig.name}`
-												: `Enable ${trig.name}`}
+										<ToggleSwitch
+											checked={enabled}
+											ariaLabel={enabled ? `Pause ${trig.name}` : `Enable ${trig.name}`}
 											disabled={busyToggleTriggerId === trig.id}
-											onclick={() => void toggleTriggerEnabled(trig)}
-										>
-											<span class="mi-switch" class:is-on={enabled} aria-hidden="true">
-												<span class="mi-switch-thumb"></span>
-											</span>
-										</button>
+											onchange={() => void toggleTriggerEnabled(trig)}
+										/>
 									</div>
 								</div>
 
@@ -2421,17 +2374,6 @@
 	}
 	.mi-head-tabs::-webkit-scrollbar {
 		display: none;
-	}
-
-	.mi-status-glyph {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		color: var(--ws-ink-2);
-		flex: none;
-	}
-	.mi-status-glyph.is-frozen {
-		color: var(--hk-ice-ink);
 	}
 
 	.mi-title {
@@ -2978,55 +2920,6 @@
 		color: var(--ws-ink-3);
 	}
 
-	.mi-switch-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		cursor: pointer;
-		flex: none;
-	}
-
-	.mi-switch {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		width: 30px;
-		height: 18px;
-		padding: 2px;
-		box-sizing: border-box;
-		border: 0;
-		border-radius: 9999px;
-		background: var(--ws-switch-off-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
-		flex: none;
-		transition:
-			background-color 140ms var(--ws-ease),
-			box-shadow 140ms var(--ws-ease);
-	}
-	.mi-switch.is-on {
-		background: var(--ws-switch-on-bg);
-		box-shadow: none;
-	}
-
-	.mi-switch-thumb {
-		width: 14px;
-		height: 14px;
-		border-radius: 9999px;
-		background: var(--ws-switch-thumb-off);
-		box-shadow: var(--ws-switch-thumb-shadow);
-		transform: translateX(0);
-		transition:
-			transform 140ms var(--ws-ease),
-			background-color 140ms var(--ws-ease);
-	}
-	.mi-switch.is-on .mi-switch-thumb {
-		background: var(--ws-switch-thumb-on);
-		transform: translateX(12px);
-	}
-
 	/* Flat Hairline Lists (One Surface Rule — Zero Nested Boxes) */
 	.mi-sched-filters {
 		display: flex;
@@ -3272,6 +3165,9 @@
 		justify-content: flex-end;
 		gap: 6px;
 	}
+	.mi-reconnect-help .mi-subtle-btn {
+		background: var(--ws-control-bg);
+	}
 
 	/* Automations & Webhooks */
 	.mi-kv-switch-row {
@@ -3321,7 +3217,7 @@
 		box-sizing: border-box;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-md);
@@ -3516,7 +3412,7 @@
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-md);
@@ -3611,7 +3507,7 @@
 		.mi-tonal-btn:hover:not(:disabled),
 		.mi-subtle-btn:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 			color: var(--ws-ink);
 		}
 		.mi-tab:hover,
@@ -3806,30 +3702,6 @@
 			width: 44px;
 			height: 44px;
 			margin-right: -8px;
-		}
-
-		.mi-switch-btn {
-			box-sizing: border-box;
-			justify-content: flex-end;
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
-		}
-
-		.mi-switch {
-			width: 34px;
-			height: 20px;
-			padding: 2px;
-		}
-
-		.mi-switch-thumb {
-			width: 16px;
-			height: 16px;
-		}
-
-		.mi-switch.is-on .mi-switch-thumb {
-			transform: translateX(14px);
 		}
 
 		.mi-footer-link {

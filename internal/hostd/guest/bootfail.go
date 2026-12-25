@@ -200,7 +200,7 @@ func (m *Manager) fallbackTarget(ctx context.Context, g *state.Guest) string {
 // command in the "boot timings" line: "start", or "apply" for an apply's
 // forced reboot (I-707).
 func (m *Manager) bootOrFallBack(ctx context.Context, g *state.Guest, commandID, op string, baseFetch time.Duration) (fb *state.BootFallback, tail string, err *Error) {
-	err = m.boot(ctx, g, stepRunner, op, bootOpts{baseFetch: baseFetch})
+	err = m.bootPart(ctx, g, op, bootOpts{baseFetch: baseFetch, commandID: commandID})
 	if err == nil {
 		return nil, "", nil
 	}

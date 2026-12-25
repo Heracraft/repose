@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/heracraft/repose/internal/basefetch"
 	"github.com/heracraft/repose/internal/hostd/control"
 	"github.com/heracraft/repose/internal/machost"
 )
@@ -33,10 +34,11 @@ import (
 // first. Then hostd registers with the join bundle over the edge tunnel,
 // and the command returns when it has joined the account.
 
-// macHostVersion is the hostd-<version> release `repose host add` installs
-// on a Mac. The release must be published before a CLI that pins it
-// (TestReleaseAssetsAnswerAnonymously checks it answers).
-const macHostVersion = "2026.12.11.1"
+// macHostVersion is the oldest hostd-<version> `repose host add` installs
+// on a Mac, and the one it installs when it cannot learn the newest
+// (DECISIONS I-2674). The release must be published before a CLI that
+// names it (TestReleaseAssetsAnswerAnonymously checks it answers).
+const macHostVersion = "2026.12.22.1"
 
 // The Mac's lab knobs: a manifest to install from and the key it is
 // signed with, for the Mac days before a release exists. No Mac owner
@@ -122,7 +124,7 @@ func lowMemoryLine(memBytes int64) string {
 // is minted (the mint is not free to undo, I-1422).
 func macHostCanInstall() error {
 	if os.Geteuid() == 0 {
-		return exitf(ExitUsage, "Run `repose host add` as yourself, not as root; it asks sudo for the one step that needs it.")
+		return exitf(ExitUsage, "Run `repose host add` as yourself, not as root; it asks for your password when it needs it.")
 	}
 	facts, err := readMacFacts()
 	if err != nil {
@@ -173,9 +175,13 @@ func decodeMacJoin(s string) (macJoin, error) {
 }
 
 // macHostInstall installs repose on this Mac with the argument and waits
-// for hostd to join. hostName is the host the api just made, or "" on the
+// for hostd to join. h is the host the api just made, or nil on the
 // --join path; argumentPath is where the argument is kept for a retry.
-func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPath string) error {
+func macHostInstall(ctx context.Context, e *Env, argument string, h *Host, argumentPath string) error {
+	hostName, hostID := "", ""
+	if h != nil {
+		hostName, hostID = h.Name, h.ID
+	}
 	if !onAppleSilicon() {
 		return exitf(ExitGeneric, "repose installs on a Mac with Apple silicon; `repose host add` elsewhere prints the step for the machine being added.")
 	}
@@ -197,7 +203,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 		return err
 	}
 	uid := os.Getuid()
-	t0 := time.Now()
+	e.startMacBase(ctx)
 
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -212,13 +218,16 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 		return exitf(ExitGeneric, "%s", macInstallFailed(what, err, argumentPath, hostName))
 	}
 
-	m, err := macHostManifest(ctx, e)
+	m, err := macHostManifest(ctx, e, stage, hostID)
 	if err != nil {
 		return failed("Repose for this Mac", err)
 	}
-	_, _ = fmt.Fprintf(e.ErrOut, "fetching repose %s for this Mac\n", m.Version)
+	_, _ = fmt.Fprintf(e.ErrOut, "Downloading repose %s\n", m.Version)
 	bundle := filepath.Join(stage, machost.Bundle)
-	if _, err := fetchTo(ctx, e.downloadHTTP(), e.ErrOut, m.Darwin.ARM64.URL, bundle, m.Darwin.ARM64.SHA256); err != nil {
+	resume := e.macBase.pause()
+	_, err = fetchTo(ctx, e.downloadHTTP(), e.ErrOut, m.Darwin.ARM64.URL, bundle, m.Darwin.ARM64.SHA256)
+	resume()
+	if err != nil {
 		return failed("Repose for this Mac", err)
 	}
 	unpacked := filepath.Join(stage, m.Version)
@@ -258,6 +267,13 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 		"join-token":     {[]byte(join.Token + "\n"), "0600", p.JoinToken()},
 		"hub.json":       {append([]byte(join.Hub), '\n'), "0600", p.HubJSON()},
 	}
+	if b := e.macBase.info(); b != nil {
+		files[basefetch.SeedFile] = struct {
+			body []byte
+			mode string
+			dest string
+		}{b, "0600", filepath.Join(p.State(), basefetch.SeedFile)}
+	}
 	if k := os.Getenv(envMacHostPubKey); k != "" {
 		b, err := os.ReadFile(k)
 		if err != nil {
@@ -269,7 +285,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 			dest string
 		}{b, "0644", filepath.Join(p.Root, "update.pub")}
 	}
-	order := []string{"api-ca.pem", "install.json", "join-token", "hub.json", "newsyslog.conf", "update.pub", "hostd.plist", "update.plist"}
+	order := []string{"api-ca.pem", "install.json", "join-token", "hub.json", basefetch.SeedFile, "newsyslog.conf", "update.pub", "hostd.plist", "update.plist"}
 	for _, name := range order {
 		fl, ok := files[name]
 		if !ok {
@@ -287,17 +303,22 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	}()
 
 	if term.IsTerminal(int(os.Stdin.Fd())) && macSudoAsks() {
-		_, _ = fmt.Fprintln(e.ErrOut, "sudo asks for your password to install repose's service, which starts when this Mac boots")
+		if err := macSudoAsk("Enter your Mac password to install repose: "); err != nil {
+			return exitf(ExitGeneric, "%s", macInstallFailed("Repose", errMacPassword, argumentPath, hostName))
+		}
 	}
 	ver := p.Version(m.Version)
 	steps := [][]string{
 		{"/bin/mkdir", "-p", p.Versions(), p.State(), machost.LogDir, filepath.Dir(machost.NewsyslogConf)},
-		{"/bin/chmod", "0755", p.Root},
+		// Set modes explicitly so a shell's strict umask (such as 077)
+		// never leaves versions/, the log directory, or repose-vm
+		// unreadable to the non-root Mac user (DECISIONS I-2735).
+		{"/bin/chmod", "0755", p.Root, p.Versions(), machost.LogDir, filepath.Dir(machost.NewsyslogConf)},
 		{"/bin/chmod", "0700", p.State()},
 		{"/bin/rm", "-rf", ver},
 		{"/usr/bin/ditto", unpacked, ver},
 		{"/usr/sbin/chown", "-R", "root:wheel", ver},
-		{"/bin/chmod", "-R", "go-w", ver},
+		{"/bin/chmod", "-R", "a+rX,go-w", ver},
 		{"/bin/ln", "-sfhn", filepath.Join("versions", m.Version), p.Current()},
 	}
 	for _, name := range order {
@@ -309,7 +330,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	}
 	for _, s := range steps {
 		if err := macSudo(s...); err != nil {
-			return exitf(ExitGeneric, "%s", macInstallFailed("sudo", fmt.Errorf("%s: %v", filepath.Base(s[0]), err), argumentPath, hostName))
+			return exitf(ExitGeneric, "%s", macInstallFailed("Repose", fmt.Errorf("%s: %v", filepath.Base(s[0]), err), argumentPath, hostName))
 		}
 	}
 	if leftovers {
@@ -320,6 +341,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 			_ = macSudo("/bin/launchctl", "bootout", j)
 		}
 	}
+	e.macBase.handOver() // hostd goes on from here
 	for _, job := range []struct{ label, plist string }{{machost.HostdLabel, machost.HostdPlist()}, {machost.UpdateLabel, machost.UpdatePlist()}} {
 		if err := macSudo("/bin/launchctl", "bootstrap", "system", job.plist); err != nil {
 			// Loaded already: a retry. kickstart -k runs the new files.
@@ -330,21 +352,26 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	}
 	macFileVaultLine(e)
 
-	who := hostName
-	if who == "" {
-		who = "This Mac"
-	}
-	_, _ = fmt.Fprintf(e.ErrOut, "waiting for %s to join your account\n", who)
+	// The live line and its clock say that this works and that nothing is
+	// left to do on the dashboard: a line that stood still for 40 s read
+	// as stuck (I-2659).
+	pr := e.newProgress()
+	pr.Phase("Connecting this Mac to your account. You don't need to do anything.", "")
 	if _, err := macWaitJoined(ctx, p.ControlSock()); err != nil {
-		return exitf(ExitGeneric, "%s has not joined your account after %s: %v. hostd keeps trying; its log is %s.", who, macJoinWait, err, machost.HostdLog())
+		pr.Fail()
+		return exitf(ExitGeneric, "This Mac hasn't connected to your account after %d minutes: %v. repose keeps trying; its log is %s.", int(macJoinWait.Minutes()), err, machost.HostdLog())
 	}
+	pr.End()
 	_ = os.RemoveAll(unpacked)
 	_ = os.Remove(bundle)
+	// hostd opened the files when it started; their space is free once it
+	// has read them.
+	_ = os.RemoveAll(macBaseDir())
 	if argumentPath != "" && hostName != "" {
 		// The argument is spent: the registration used its token.
 		_ = os.Remove(argumentPath)
 	}
-	_, _ = fmt.Fprintf(e.ErrOut, "%s joined your account in %ds.\n", who, int(time.Since(t0).Seconds()+0.5))
+	_, _ = fmt.Fprintln(e.ErrOut, "Connected.")
 	if facts, err := readMacFacts(); err == nil {
 		if line := lowMemoryLine(facts.MemBytes); line != "" {
 			_, _ = fmt.Fprintln(e.ErrOut, line)
@@ -354,17 +381,17 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	// memory back on this Mac (DECISIONS I-1738, amending I-1726).
 	macAskLock(ctx, e, user)
 	// The last line: where new projects go from now on (I-1740).
-	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, hostName, "this Mac"))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, "", "this Mac"))
 	return nil
 }
 
-// macHostManifest is the pinned release's manifest, checked against the
-// release key, or the lab's from envMacHostManifestURL with its key.
-func macHostManifest(ctx context.Context, e *Env) (machost.Manifest, error) {
-	url, pub, pinned := machost.ManifestURL(macHostVersion), machost.ReleasePubKeyPEM, true
-	if u := os.Getenv(envMacHostManifestURL); u != "" {
-		url, pinned = u, false
-	}
+// macHostManifest is the manifest of the hostd this Mac gets, checked
+// against the release key: the one the updater would choose for it, so
+// nothing replaces hostd in the user's first half hour, and never one
+// older than macHostVersion (DECISIONS I-2674). A lab names its own with
+// envMacHostManifestURL and its key.
+func macHostManifest(ctx context.Context, e *Env, stage, hostID string) (machost.Manifest, error) {
+	pub := machost.ReleasePubKeyPEM
 	if k := os.Getenv(envMacHostPubKey); k != "" {
 		b, err := os.ReadFile(k)
 		if err != nil {
@@ -372,18 +399,36 @@ func macHostManifest(ctx context.Context, e *Env) (machost.Manifest, error) {
 		}
 		pub = string(b)
 	}
-	body, err := fetchText(ctx, e.downloadHTTP(), url)
-	if err != nil {
-		return machost.Manifest{}, err
+	at := func(url string) (machost.Manifest, error) {
+		body, err := fetchText(ctx, e.downloadHTTP(), url)
+		if err != nil {
+			return machost.Manifest{}, err
+		}
+		return machost.ParseManifest([]byte(body), pub)
 	}
-	m, err := machost.ParseManifest([]byte(body), pub)
-	if err != nil {
-		return machost.Manifest{}, err
+	if u := os.Getenv(envMacHostManifestURL); u != "" {
+		return at(u)
 	}
-	if pinned && m.Version != macHostVersion {
-		return machost.Manifest{}, fmt.Errorf("the release names %s, not %s", m.Version, macHostVersion)
+	if m, err := macNewestHostd(ctx, e, stage, hostID); err == nil && machost.CompareVersions(m.Version, macHostVersion) >= 0 {
+		return m, nil
 	}
-	return m, nil
+	m, err := at(machost.ManifestURL(macHostVersion))
+	if err == nil && m.Version != macHostVersion {
+		err = fmt.Errorf("the release names %s, not %s", m.Version, macHostVersion)
+	}
+	return m, err
+}
+
+// macNewestHostd asks what the updater asks: the rollout channel, or the
+// newest release. GitHub answers 60 such questions an hour to an address,
+// so a refusal is normal and macHostVersion stands in.
+var macNewestHostd = func(ctx context.Context, e *Env, stage, hostID string) (machost.Manifest, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	dir := filepath.Join(stage, "pick")
+	defer func() { _ = os.RemoveAll(dir) }()
+	u := &machost.Updater{Paths: machost.Paths{Root: dir}, HTTP: e.downloadHTTP()}
+	return u.ForNewHost(ctx, hostID)
 }
 
 // macWaitJoined waits for hostd's control socket to say it is registered
@@ -439,11 +484,14 @@ func macInstallFailed(what string, err error, argumentPath, hostName string) str
 func macHostRemove(e *Env) error {
 	p := macHostPaths
 	if term.IsTerminal(int(os.Stdin.Fd())) && macSudoAsks() {
-		_, _ = fmt.Fprintln(e.ErrOut, "sudo asks for your password to remove repose's service")
+		if err := macSudoAsk("Enter your Mac password to remove repose: "); err != nil {
+			return fmt.Errorf("%w, so repose is still on it", errMacPassword)
+		}
 	}
 	if err := macSudo("/usr/bin/true"); err != nil {
 		return fmt.Errorf("removing repose takes sudo, which refused: %v", err)
 	}
+	_ = os.RemoveAll(macBaseDir())
 	// Not loaded is done already; every step below is best effort but the
 	// last, which says whether the files went.
 	_ = macSudo("/bin/launchctl", "bootout", "system/"+machost.UpdateLabel)

@@ -30,6 +30,7 @@ import (
 	"github.com/heracraft/repose/internal/api/hostupdate"
 	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/api/idle"
+	"github.com/heracraft/repose/internal/api/layerrollout"
 	"github.com/heracraft/repose/internal/api/lifecycle"
 	"github.com/heracraft/repose/internal/api/meter"
 	"github.com/heracraft/repose/internal/api/metrics"
@@ -79,6 +80,7 @@ type App struct {
 	blob             snapshots.BlobStore
 	hostUpdates      *hostupdate.Service
 	workspaceUpdates *workspaceupdate.Service
+	layers           *layerrollout.Service
 	basePrefetch     *baseprefetch.Service
 	cliLatest        *clirelease.Latest // nil reads no release (I-626)
 	engine           *ops.Engine
@@ -219,6 +221,14 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.hostUpdates = &hostupdate.Service{Pool: a.pool, Send: a.hostMgr, Rollbacks: a.m.HostdUpdatesRefusedTotal, Log: log.With("component", "api")}
 	// Zero-restart repose-workspace binary hot-swaps (DECISIONS I-2096).
 	a.workspaceUpdates = &workspaceupdate.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
+	// What repose ships into a running machine (DECISIONS I-2689).
+	a.layers = &layerrollout.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api"),
+		Halted: func(string) { a.m.LayerHaltsTotal.Inc() },
+		Counted: func(c layerrollout.Counts) {
+			for state, n := range map[string]int{"on_target": c.Total - c.Behind, "behind": c.Behind, "failed": c.Failed} {
+				a.m.LayerGuests.WithLabelValues(state).Set(float64(n))
+			}
+		}}
 	// Proactive erofs base image prefetch onto ready hosts (DECISIONS I-2108).
 	a.basePrefetch = &baseprefetch.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	a.say = say.New(a.pool, a.hostMgr, log)
@@ -293,6 +303,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.hostUpdates.OnHello(ctx, hostID, h)
 			// Active zero-restart workspace binary rollout (DECISIONS I-2096).
 			a.workspaceUpdates.OnHello(ctx, hostID, h)
+			a.layers.OnHello(ctx, hostID, h) // DECISIONS I-2689
 			// Warm the latest erofs base bundle in the background (DECISIONS I-2108).
 			a.basePrefetch.OnHello(ctx, hostID, h)
 			return nil
@@ -317,6 +328,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			if a.workspaceUpdates.OnResult(ctx, hostID, r) { // a SetWorkspaceBinary (I-2096)
 				return
 			}
+			if a.layers.OnResult(ctx, hostID, r) { // a SetLayer (I-2689)
+				return
+			}
 			if a.basePrefetch.OnResult(ctx, hostID, r) { // a PrefetchBase (I-2108)
 				return
 			}
@@ -326,7 +340,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.meterIn.OnSamples(ctx, hostID, s)
 			a.abuse.OnSamples(ctx, hostID, s) // DECISIONS I-239: a miner stops its guest
 		},
-		Event: a.events.OnEvent,
+		Event: func(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Event) bool {
+			if a.layers.OnEvent(ctx, hostID, ev) { // a machine's layer (I-2689)
+				return true
+			}
+			return a.events.OnEvent(ctx, hostID, ev)
+		},
 		BuildLog: func(ctx context.Context, hostID uuid.UUID, l *hostdv1.BuildLog) {
 			a.logs.AppendFrom(hostID, l.CommandId, int64(l.Seq), l.Line) // a line from another host is refused (I-1368)
 		},
@@ -659,6 +678,7 @@ func (a *App) Run(ctx context.Context) error {
 		go a.hostUpdates.Run(bg)
 		// Zero-restart workspace daemon rollout delivery (DECISIONS I-2096).
 		go a.workspaceUpdates.Run(bg)
+		go a.layers.Run(bg)
 		// Proactive erofs base image prefetch delivery (DECISIONS I-2108).
 		go a.basePrefetch.Run(bg)
 		go a.loops(bg)

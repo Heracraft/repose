@@ -23,6 +23,7 @@
 	import type { MCPServerItem } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
+	import ToggleSwitch from '../shell/ToggleSwitch.svelte';
 
 	let {
 		machineSlug,
@@ -669,19 +670,12 @@
 
 								<div class="mcp-row-controls">
 									{#if srv.editable}
-										<button
-											type="button"
-											role="switch"
-											aria-checked={srv.enabled}
-											aria-label={srv.enabled ? `Disable ${srv.name}` : `Enable ${srv.name}`}
-											class="mcp-switch-btn ws-interactive"
+										<ToggleSwitch
+											checked={srv.enabled}
 											disabled={isBusy}
-											onclick={() => void toggleServer(srv)}
-										>
-											<span class="mcp-switch" class:is-on={srv.enabled} aria-hidden="true">
-												<span class="mcp-switch-thumb"></span>
-											</span>
-										</button>
+											ariaLabel={srv.enabled ? `Disable ${srv.name}` : `Enable ${srv.name}`}
+											onchange={() => void toggleServer(srv)}
+										/>
 										<button
 											type="button"
 											class="mcp-ghost-btn ws-interactive"
@@ -941,7 +935,7 @@
 		padding: 0 9px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-sm);
 	}
@@ -1181,61 +1175,6 @@
 		cursor: pointer;
 	}
 
-	.mcp-switch-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		cursor: pointer;
-		flex: none;
-	}
-	.mcp-switch-btn:disabled {
-		opacity: 0.5;
-		cursor: not-allowed;
-	}
-
-	/* Compact switch using workspace.css switch tokens */
-	.mcp-switch {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		width: 30px;
-		height: 18px;
-		padding: 2px;
-		box-sizing: border-box;
-		border: 0;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-switch-off-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
-		flex: none;
-		transition:
-			background-color 140ms var(--ws-ease),
-			box-shadow 140ms var(--ws-ease);
-	}
-	.mcp-switch.is-on {
-		background: var(--ws-switch-on-bg);
-		box-shadow: none;
-	}
-
-	.mcp-switch-thumb {
-		width: 14px;
-		height: 14px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-switch-thumb-off);
-		box-shadow: var(--ws-switch-thumb-shadow);
-		transform: translateX(0);
-		transition:
-			transform 140ms var(--ws-ease),
-			background-color 140ms var(--ws-ease);
-	}
-	.mcp-switch.is-on .mcp-switch-thumb {
-		background: var(--ws-switch-thumb-on);
-		transform: translateX(12px);
-	}
-
 	.mcp-secret-bar {
 		display: flex;
 		flex-wrap: wrap;
@@ -1264,7 +1203,7 @@
 		padding: 0 7px;
 		border: 1px solid var(--ws-warn-border);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-control-bg);
 		color: var(--hk-warn);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
@@ -1324,7 +1263,7 @@
 	@media (hover: hover) and (pointer: fine) {
 		.mcp-add-btn:hover {
 			border-color: var(--ws-border-hover);
-			background: var(--ws-hover-canvas);
+			background: var(--ws-control-hover-bg);
 		}
 		.mcp-kind-btn:hover {
 			color: var(--ws-ink);
@@ -1383,11 +1322,6 @@
 			content: '';
 			position: absolute;
 			inset: -10px -8px;
-		}
-		.mcp-switch-btn::after {
-			content: '';
-			position: absolute;
-			inset: -13px -7px;
 		}
 		.mcp-icon-btn {
 			position: relative;

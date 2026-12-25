@@ -1,13 +1,8 @@
 package hostinfo
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/binary"
-	"errors"
 	"os/exec"
-	"strconv"
-	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -30,8 +25,11 @@ func BootTime() (time.Time, error) {
 	return time.Unix(tv.Sec, int64(tv.Usec)*1000).UTC(), nil
 }
 
-// MemInfo returns hw.memsize and what macOS can give without paging out:
-// free, inactive, speculative and purgeable pages, as vm_stat counts them.
+// MemInfo returns hw.memsize and what macOS can give without compressing
+// or swapping: free, file-backed, purgeable and reusable pages. Inactive
+// pages are not that: macOS files a VM's quiet memory under them, and
+// counting them hid 1.7 GB of machines as free while the Mac swapped
+// (DECISIONS I-2698).
 func MemInfo() (total, avail uint64, err error) {
 	total, err = unix.SysctlUint64("hw.memsize")
 	if err != nil {
@@ -41,39 +39,33 @@ func MemInfo() (total, avail uint64, err error) {
 	if err != nil {
 		return total, 0, err
 	}
-	avail, err = vmStatAvail(out)
-	return total, avail, err
+	v, err := parseVMStat(out)
+	if err != nil {
+		return total, 0, err
+	}
+	avail = v.free + v.fileBacked + v.purgeable
+	if n, err := unix.SysctlUint32("vm.page_reusable_count"); err == nil {
+		avail += uint64(n) * v.page
+	}
+	return total, avail, nil
 }
 
-func vmStatAvail(out []byte) (uint64, error) {
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	var page uint64
-	var pages uint64
-	for sc.Scan() {
-		l := sc.Text()
-		if strings.HasPrefix(l, "Mach Virtual Memory Statistics:") {
-			if i := strings.Index(l, "page size of "); i >= 0 {
-				f := strings.Fields(l[i+len("page size of "):])
-				page, _ = strconv.ParseUint(f[0], 10, 64)
-			}
-			continue
-		}
-		k, v, ok := strings.Cut(l, ":")
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(k) {
-		case "Pages free", "Pages inactive", "Pages speculative", "Pages purgeable":
-			n, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), "."), 10, 64)
-			if err == nil {
-				pages += n
-			}
-		}
+// MemPressure reads macOS's own memory pressure level
+// (kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical), the
+// bytes it has written to swap since it booted, and what all programs on
+// the Mac hold, machines included, packed and swapped memory at its full
+// size.
+func MemPressure() (level int, swappedOut, held uint64, err error) {
+	n, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	if page == 0 {
-		return 0, errors.New("hostinfo: vm_stat printed no page size")
+	out, err := exec.Command("/usr/bin/vm_stat").Output()
+	if err != nil {
+		return int(n), 0, 0, err
 	}
-	return pages * page, nil
+	v, err := parseVMStat(out)
+	return int(n), v.swapOuts, v.anonymous + v.packed, err
 }
 
 // Load1 reads vm.loadavg.

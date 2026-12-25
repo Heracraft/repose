@@ -60,7 +60,7 @@ func stopUserMachinesOn(ctx context.Context, pool *db.Pool, stop Stopper, m *met
 	var stopped []uuid.UUID
 	for i := range projects {
 		p := &projects[i]
-		if p.State != "running" && p.State != "starting" {
+		if p.State != "running" && p.State != "starting" && !p.ComesBack() {
 			continue
 		}
 		if p.HostID != nil && keep[*p.HostID] {

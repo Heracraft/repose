@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/ch"
+	hnet "github.com/heracraft/repose/internal/hostd/net"
 	"github.com/heracraft/repose/internal/hostd/vzfake"
 )
 
@@ -194,6 +196,84 @@ func TestVZRestWakeOnALockedSessionKeepsTheSave(t *testing.T) {
 	w := vh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "ssh"})).GetWake()
 	if w == nil || !w.WasResting || vh.vz.State(vh.sock(gid1)) != vzfake.Running {
 		t.Fatalf("wake after the unlock: %+v state %q", w, vh.vz.State(vh.sock(gid1)))
+	}
+}
+
+// hostd restarts, as each update does, while a machine rests as a save: a
+// Mac's switch is in hostd's process, so the new one makes the machine's
+// port again, or the wake finds none (DECISIONS I-2731).
+func TestVZRestSaveOutlivesARestartOfHostd(t *testing.T) {
+	vh := newVZHarness(t)
+	vh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	vh.create(gid1)
+	vh.pauseOK(gid1)
+	net := hnet.NewFake() // the new process's switch, empty
+	vh.m.d.Net = net
+	vh.nextStart("boot-a")
+	if err := vh.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := net.Elements[gid1]; !ok {
+		t.Fatalf("a frozen machine has no port after hostd's restart: %v", net.Ops)
+	}
+	vh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "ssh"}))
+	if s := vh.vz.State(vh.sock(gid1)); s != vzfake.Running {
+		t.Fatalf("state %q after the wake", s)
+	}
+}
+
+// A launcher that ends before it read the save says nothing of the save:
+// it stays, and the next wake reads it.
+func TestVZWakeThatFailsBesideTheSaveKeepsIt(t *testing.T) {
+	vh := newVZHarness(t)
+	vh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	vh.create(gid1)
+	vh.pauseOK(gid1)
+	run := vh.sd.OnRun
+	vh.sd.OnRun = func(unit string, _ []string) error {
+		time.AfterFunc(20*time.Millisecond, func() { vh.sd.Exit(unit, 4) }) // "the switch port is not there"
+		return nil
+	}
+	if res := vh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "ssh"})); res.Ok {
+		t.Fatalf("woken without a hypervisor: %+v", res)
+	}
+	if g := vh.guest(gid1); g.State != StateRunning || g.Resting == nil || !vh.m.restSaved(g) {
+		t.Fatalf("the save went with the failed wake: %s, resting %v", g.State, g.Resting)
+	}
+	vh.sd.OnRun = run
+	vh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "ssh"}))
+}
+
+// A Mac's machine whose guestd is gone shuts down by its power button and
+// keeps what it wrote (DECISIONS I-2719).
+func TestVZStopWithoutGuestdPressesTheLaunchersButton(t *testing.T) {
+	vh := newVZHarness(t)
+	vh.create(gid1)
+	vh.m.removeMonitor(gid1)
+	res := vh.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1}))
+	if n := vh.vz.Count("PUT vm.power-button"); n != 1 || res.GetStop().GetPowerCut() || vh.vz.Count("PUT vm.shutdown") != 0 {
+		t.Fatalf("%d presses, %+v\n%s", n, res.GetStop(), strings.Join(vh.vz.Calls(), "\n"))
+	}
+	assertNoRefusal(t, vh)
+}
+
+// A rest's save that VZ ends the VM under: hostd hears that a save failed,
+// which on a locked Mac takes the trial back (I-2700), and the machine is
+// booted again at once instead of resting on a VM that is gone.
+func TestVZRestSaveThatEndsTheVMBootsItAgain(t *testing.T) {
+	vh := newVZHarness(t)
+	vh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	var failed atomic.Int32
+	vh.m.d.Park.SaveFailed = func(context.Context) { failed.Add(1) }
+	vh.create(gid1)
+	vh.vz.FailNextSave(vh.sock(gid1))
+	vh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid1, Reason: PauseReasonIdle}))
+	waitFor(t, func() bool {
+		g := vh.guest(gid1)
+		return vh.vz.State(vh.sock(gid1)) == vzfake.Running && g.State == StateRunning && g.Resting == nil
+	})
+	if failed.Load() != 1 {
+		t.Fatalf("told of %d failed saves, want 1", failed.Load())
 	}
 }
 

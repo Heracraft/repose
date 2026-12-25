@@ -983,3 +983,73 @@ func TestDrainOutboxAndWakePreserveAndRecoverIdleWorkspace(t *testing.T) {
 			delivered.Load(), wakeCount.Load())
 	}
 }
+
+func TestSyncWorkspaceReplacementPIDImmediatelyWakesPendingMail(t *testing.T) {
+	tmp := t.TempDir()
+	procDir := procTree(t, map[int]proc{
+		400: {comm: "repose-workspace", ppid: 1},
+		401: {comm: "repose-workspace", ppid: 1},
+	})
+
+	deliveredCh := make(chan WorkspaceDeliverRequest, 4)
+	rl := New(Config{
+		Source:                  &fakeSource{},
+		ProcRoot:                procDir,
+		AllowedWorkspaceSockDir: tmp,
+		VerifyWorkspaceCaller:   func(pid int) bool { return pid == 400 || pid == 401 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			deliveredCh <- req
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+
+	// Initial daemon (PID 400) registers parent as idle.
+	if err := rl.SyncWorkspace(400, WorkspaceSyncRequest{
+		CallbackSocket: filepath.Join(tmp, "relay.sock"),
+		Peers: []WorkspacePeer{
+			{ID: "ws-parent", ThreadID: "thr-parent", Name: "parent", Agent: "codex", State: sample.StateIdle},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace 400: %v", err)
+	}
+
+	// Simulate unread turn_ended mail left in r.mail after old daemon returned 503/EOF,
+	// while r.wsPeers still holds the parent as idle before reap runs.
+	rl.mu.Lock()
+	rl.postLocked("ws:thr-parent", &Event{
+		Kind:         KindTurnEnded,
+		From:         "ws-child",
+		FromName:     "child",
+		fromThreadID: "thr-child",
+		ReplyTo:      "msg-sub-1",
+		Text:         "child finished",
+		at:           rl.now(),
+	})
+	rl.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go rl.Run(ctx)
+
+	// Drain any wakeup signal from postLocked? Wait: postLocked does not signalWake.
+	// Replacement daemon (PID 401) connects and syncs the same idle parent:
+	// SyncWorkspace must treat wsChanged as wake-eligible and fire immediately (< 1s,
+	// well under Tick = 5s).
+	if err := rl.SyncWorkspace(401, WorkspaceSyncRequest{
+		CallbackSocket: filepath.Join(tmp, "relay.sock"),
+		Peers: []WorkspacePeer{
+			{ID: "ws-parent", ThreadID: "thr-parent", Name: "parent", Agent: "codex", State: sample.StateIdle},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace 401: %v", err)
+	}
+
+	select {
+	case req := <-deliveredCh:
+		if req.ThreadID != "thr-parent" || !req.IsWake {
+			t.Fatalf("unexpected delivery: %+v", req)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for immediate wake after replacement Workspace PID synced")
+	}
+}

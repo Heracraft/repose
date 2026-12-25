@@ -179,10 +179,13 @@ func HostdPlistText(p Paths, user string, api API) string {
 `)
 }
 
-// UpdatePlistText is the updater, every 30 minutes as on Linux (I-1496).
+// UpdatePlistText is the updater, every 30 minutes as on Linux (I-1496)
+// and when launchd loads it, so a Mac that was off takes a new hostd as
+// it starts (I-2674).
 // args are its flags beyond the defaults (a lab's manifest and key).
 func UpdatePlistText(p Paths, args []string) string {
-	return plist(UpdateLabel, append([]string{p.Bin("repose-hostd-update")}, args...), binPath(p), UpdateLog(), `  <key>StartInterval</key><integer>1800</integer>
+	return plist(UpdateLabel, append([]string{p.Bin("repose-hostd-update")}, args...), binPath(p), UpdateLog(), `  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>1800</integer>
   <key>ProcessType</key><string>Background</string>
 `)
 }

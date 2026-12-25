@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 const (
@@ -38,6 +40,11 @@ const (
 
 type bridgePeerKey struct{}
 
+type turnEvItem struct {
+	noticeID string // non-empty when backed by /run/repose/workspace/notices/<id>.json
+	ev       relay.WorkspaceTurnEvent
+}
+
 // relayBridge maintains the local Unix-socket bridge between repose-workspace
 // and guestd's agent relay (DECISIONS I-2340, I-2342).
 type relayBridge struct {
@@ -52,10 +59,12 @@ type relayBridge struct {
 	bound      bool
 	boundInfo  os.FileInfo
 	hasSynced  bool
+	leaving    bool
 	closed     bool
 
 	// Per-thread ephemeral 256-bit random capability tokens, revoked on
-	// thread delete, archive eviction, or server shutdown. Never logged or persisted.
+	// thread delete or archive eviction. Never logged, and kept only on the
+	// tmpfs, for the agents that outlive this daemon (held.go).
 	tokens map[string]string
 	// Live per-turn subprocess PIDs per thread_id.
 	activePIDs map[string]map[int]struct{}
@@ -66,21 +75,33 @@ type relayBridge struct {
 	// Optional extra daemon PIDs for package tests simulating shared daemons.
 	testDaemonPIDs []relay.WorkspaceDaemonPID
 
-	syncCh   chan struct{}
-	turnEvCh chan relay.WorkspaceTurnEvent
-	stateGen atomic.Uint64
+	syncCh        chan struct{}
+	turnEvCh      chan turnEvItem
+	turnStopCh    chan struct{}
+	turnDone      chan struct{}
+	turnStopOnce  sync.Once
+	retryNoticeCh chan struct{}
+	deliverWG     sync.WaitGroup
+	stateGen      atomic.Uint64
 }
 
 func newRelayBridge(s *Server, socketPath string) *relayBridge {
+	tokens := make(map[string]string)
+	if h := s.runner.held; h != nil {
+		maps.Copy(tokens, h.state.doc.Tokens)
+	}
 	return &relayBridge{
 		server:        s,
 		socketPath:    strings.TrimSpace(socketPath),
-		tokens:        make(map[string]string),
+		tokens:        tokens,
 		activePIDs:    make(map[string]map[int]struct{}),
 		syncedThreads: make(map[string]bool),
 		syncedTokens:  make(map[string]string),
 		syncCh:        make(chan struct{}, 1),
-		turnEvCh:      make(chan relay.WorkspaceTurnEvent, 64),
+		turnEvCh:      make(chan turnEvItem, 64),
+		turnStopCh:    make(chan struct{}),
+		turnDone:      make(chan struct{}),
+		retryNoticeCh: make(chan struct{}, 1),
 	}
 }
 
@@ -120,7 +141,7 @@ func (b *relayBridge) Start(ctx context.Context) {
 		)
 	}
 	go b.syncLoop(ctx)
-	go b.turnEventLoop(ctx)
+	go b.turnEventLoop()
 }
 
 func (b *relayBridge) startSocket() error {
@@ -164,6 +185,7 @@ func (b *relayBridge) startSocketLocked() error {
 	// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
+	mux.HandleFunc("POST "+codexHookPath, b.handleCodexHook)
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -339,6 +361,8 @@ func (b *relayBridge) Close() {
 		return
 	}
 	b.closed = true
+	b.leaving = true
+	wasStarted := b.started
 	srv := b.httpSrv
 	sock := b.socketPath
 	wasBound := b.bound
@@ -351,6 +375,15 @@ func (b *relayBridge) Close() {
 	clear(b.activePIDs)
 	clear(b.syncedTokens)
 	b.mu.Unlock()
+
+	b.stopTurnLoop()
+	if wasStarted {
+		select {
+		case <-b.turnDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	b.deliverWG.Wait()
 
 	if srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -407,9 +440,21 @@ func (b *relayBridge) TokenForThread(threadID string) string {
 	}
 	tok := newRelayCapabilityToken()
 	b.tokens[threadID] = tok
+	b.carryTokensLocked()
 	b.mu.Unlock()
 	b.TriggerSync()
 	return tok
+}
+
+// carryTokensLocked keeps the tokens for the next daemon: an agent that runs on
+// has its own in its environment.
+func (b *relayBridge) carryTokensLocked() {
+	h := b.server.runner.held
+	if h == nil {
+		return
+	}
+	tokens := maps.Clone(b.tokens)
+	h.state.change(func(d *carriedDoc) { d.Tokens = tokens })
 }
 
 // SyncIfStarted synchronously flushes current Workspace peers, tokens, and
@@ -477,6 +522,9 @@ func (b *relayBridge) RevokeThreads(threadIDs []string) {
 	}
 	b.mu.Unlock()
 	if changed {
+		b.mu.Lock()
+		b.carryTokensLocked()
+		b.mu.Unlock()
 		b.TriggerSync()
 	}
 }
@@ -596,6 +644,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	activeSet := make(map[string]bool, len(active))
 	sentTokens := make(map[string]string, len(active))
 	peers := make([]relay.WorkspacePeer, 0, len(active))
+	known := len(b.tokens)
 	for _, th := range active {
 		activeSet[th.ID] = true
 		tok := b.tokens[th.ID]
@@ -629,10 +678,15 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		})
 	}
 	// Prune tokens, PIDs, and sync state for settled or deleted threads so nothing accumulates.
+	changed := len(b.tokens) != known
 	for tid := range b.tokens {
 		if !activeSet[tid] {
 			delete(b.tokens, tid)
+			changed = true
 		}
+	}
+	if changed {
+		b.carryTokensLocked()
 	}
 	for tid := range b.activePIDs {
 		if !activeSet[tid] {
@@ -677,13 +731,105 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 			}
 		}
 		b.mu.Unlock()
+		if b.server != nil && b.server.runner != nil && b.server.runner.held != nil {
+			if len(b.server.runner.held.listNotices()) > 0 {
+				b.scheduleNoticeRetry()
+			}
+		}
+	}
+}
+
+func (b *relayBridge) stopTurnLoop() {
+	if b == nil {
+		return
+	}
+	b.turnStopOnce.Do(func() {
+		close(b.turnStopCh)
+	})
+}
+
+// StopAccepting rejects new /internal/relay/deliver calls (returning 503
+// no_reach so guestd retries on the replacement daemon) and waits for any
+// in-flight deliveries to finish persisting before Leave() exits.
+func (b *relayBridge) StopAccepting() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.leaving = true
+	b.mu.Unlock()
+	b.deliverWG.Wait()
+}
+
+// DrainTurns stops the turn event loop after flushing buffered events and any
+// persisted pending notices to guestd while this process's /proc/<pid>/exe is
+// still live.
+func (b *relayBridge) DrainTurns(wait time.Duration) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	started := b.started
+	b.mu.Unlock()
+	b.stopTurnLoop()
+	if !started {
+		return
+	}
+	if wait <= 0 {
+		wait = 2 * time.Second
+	}
+	select {
+	case <-b.turnDone:
+	case <-time.After(wait):
+	}
+}
+
+func (b *relayBridge) enterDeliver() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.leaving {
+		return false
+	}
+	b.deliverWG.Add(1)
+	return true
+}
+
+func (b *relayBridge) scheduleNoticeRetry() {
+	if b == nil {
+		return
+	}
+	select {
+	case b.retryNoticeCh <- struct{}{}:
+	default:
 	}
 }
 
 // NotifyTurnLifecycle enqueues a Workspace thread turn event (prompt, completed,
 // error, needs_input) onto an ordered worker so lifecycle transitions never race.
 func (b *relayBridge) NotifyTurnLifecycle(threadID, kind, state, summary string) {
+	b.NotifyTurnLifecycleWithID("", threadID, kind, state, summary)
+}
+
+// NotifyTurnLifecycleWithID enqueues a turn lifecycle event; when noticeID is
+// non-empty, notices/<noticeID>.json is removed only after guestd accepts the
+// POST so a SIGTERM or SIGKILL before 200 OK never loses the notification.
+func (b *relayBridge) NotifyTurnLifecycleWithID(noticeID, threadID, kind, state, summary string) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	b.enqueueTurnEvent(turnEvItem{
+		noticeID: noticeID,
+		ev: relay.WorkspaceTurnEvent{
+			ThreadID: threadID,
+			Kind:     kind,
+			State:    state,
+			Summary:  truncateUTF8(strings.TrimSpace(summary), 256),
+		},
+	})
+}
+
+func (b *relayBridge) enqueueTurnEvent(item turnEvItem) {
+	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(item.ev.ThreadID) == "" {
 		return
 	}
 	b.mu.Lock()
@@ -692,50 +838,194 @@ func (b *relayBridge) NotifyTurnLifecycle(threadID, kind, state, summary string)
 	if !running {
 		return
 	}
-	ev := relay.WorkspaceTurnEvent{
-		ThreadID: threadID,
-		Kind:     kind,
-		State:    state,
-		Summary:  truncateUTF8(strings.TrimSpace(summary), 256),
-	}
 	select {
-	case b.turnEvCh <- ev:
+	case b.turnEvCh <- item:
 	default:
-		// Queue saturated under heavy burst: drop oldest or trigger reconcile sync.
+		// Queue saturated under heavy burst: trigger reconcile sync and let
+		// the notice retry loop pick up any persisted pending notice.
 		b.TriggerSync()
+		if item.noticeID != "" {
+			b.scheduleNoticeRetry()
+		}
 	}
 }
 
-func (b *relayBridge) turnEventLoop(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case ev := <-b.turnEvCh:
-			b.mu.Lock()
-			known := b.syncedThreads[ev.ThreadID]
-			b.mu.Unlock()
-			if !known || ev.Kind == "prompt" {
-				// Ensure guestd knows about newly created threads before /turn.
-				if !known {
-					b.SyncNow(ctx)
+func (b *relayBridge) removePendingNotice(noticeID string) {
+	if noticeID == "" || b == nil || b.server == nil || b.server.runner == nil || b.server.runner.held == nil {
+		return
+	}
+	b.server.runner.held.removeNotice(noticeID)
+}
+
+func (b *relayBridge) threadIsActive(threadID string) bool {
+	if b == nil || b.server == nil || b.server.runner == nil {
+		return false
+	}
+	localSlug := b.server.fleet.LocalSlug()
+	if localSlug == "" {
+		return false
+	}
+	for _, th := range b.server.runner.ListThreads(context.Background(), localSlug, "") {
+		if th.ID == threadID {
+			return !th.Settled
+		}
+	}
+	return false
+}
+
+func (b *relayBridge) sendTurnEvent(ctx context.Context, item turnEvItem) bool {
+	ev := item.ev
+	b.mu.Lock()
+	known := b.syncedThreads[ev.ThreadID]
+	b.mu.Unlock()
+	if !known {
+		b.SyncNow(ctx)
+	}
+	status, ok := b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
+	if ok {
+		b.removePendingNotice(item.noticeID)
+		return true
+	}
+	if status == http.StatusNotFound {
+		// guestd may have restarted and dropped its in-memory peer table:
+		// re-sync once and retry immediately.
+		b.SyncNow(ctx)
+		status, ok = b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
+		if ok {
+			b.removePendingNotice(item.noticeID)
+			return true
+		}
+		if status == http.StatusNotFound && !b.threadIsActive(ev.ThreadID) {
+			b.removePendingNotice(item.noticeID)
+			return true
+		}
+	}
+	return false
+}
+
+func (b *relayBridge) turnEventLoop() {
+	defer close(b.turnDone)
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	retryDelay := 100 * time.Millisecond
+	armRetry := func() {
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(retryDelay)
+		} else {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
 				}
 			}
-			b.postToGuestd(ctx, "/relay/workspace/turn", ev)
+			retryTimer.Reset(retryDelay)
+		}
+		retryC = retryTimer.C
+		if retryDelay < time.Second {
+			retryDelay = min(retryDelay*2, time.Second)
+		}
+	}
+	resetRetry := func() {
+		retryDelay = 100 * time.Millisecond
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryC = nil
+		}
+	}
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+
+	drainOne := func(item turnEvItem) {
+		if b.sendTurnEvent(context.Background(), item) {
+			if b.server == nil || b.server.runner == nil || b.server.runner.held == nil || len(b.server.runner.held.listNotices()) == 0 {
+				resetRetry()
+			}
+		} else if item.noticeID != "" {
+			armRetry()
+		}
+	}
+	retryDisk := func() {
+		if b.server == nil || b.server.runner == nil {
+			resetRetry()
+			return
+		}
+		items := b.server.runner.collectPendingNotices()
+		if len(items) == 0 {
+			resetRetry()
+			return
+		}
+		allOK := true
+		for _, it := range items {
+			if !b.sendTurnEvent(context.Background(), it) {
+				allOK = false
+			}
+		}
+		if allOK {
+			resetRetry()
+		} else {
+			armRetry()
+		}
+	}
+
+	for {
+		select {
+		case item := <-b.turnEvCh:
+			drainOne(item)
+		case <-b.retryNoticeCh:
+			armRetry()
+		case <-retryC:
+			retryC = nil
+			retryDisk()
+		case <-b.turnStopCh:
+			// Drain buffered events and any surviving tmpfs notices with a bounded
+			// context so SIGTERM / Leave() delivers settled turns before exit.
+			drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			for {
+				select {
+				case item := <-b.turnEvCh:
+					if drainCtx.Err() == nil {
+						b.sendTurnEvent(drainCtx, item)
+					}
+				default:
+					if b.server != nil && b.server.runner != nil {
+						for _, it := range b.server.runner.collectPendingNotices() {
+							if drainCtx.Err() != nil {
+								break
+							}
+							b.sendTurnEvent(drainCtx, it)
+						}
+					}
+					cancel()
+					return
+				}
+			}
 		}
 	}
 }
 
 func (b *relayBridge) postToGuestd(ctx context.Context, path string, payload any) bool {
+	_, ok := b.postToGuestdStatus(ctx, path, payload)
+	return ok
+}
+
+func (b *relayBridge) postToGuestdStatus(ctx context.Context, path string, payload any) (int, bool) {
 	// With no hooks socket (Config.NoGuestdRelay, a daemon beside the machine's
 	// own one) nothing goes to guestd: hooksUnixClient would fall back to the
 	// machine's real socket.
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
-		return false
+		return 0, false
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, relayBridgeSyncTimeout)
 	defer cancel()
@@ -744,16 +1034,16 @@ func (b *relayBridge) postToGuestd(ctx context.Context, path string, payload any
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://guestd"+path, bytes.NewReader(raw))
 	if err != nil {
-		return false
+		return 0, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	return resp.StatusCode, resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
@@ -764,6 +1054,14 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if !b.enterDeliver() {
+		writeJSON(w, http.StatusServiceUnavailable, relay.WorkspaceDeliverResponse{
+			Code:   relay.CodeNoReach,
+			Reason: "workspace daemon is restarting",
+		})
+		return
+	}
+	defer b.deliverWG.Done()
 	var req relay.WorkspaceDeliverRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, relay.WorkspaceDeliverResponse{
@@ -821,6 +1119,12 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 			Reason: err.Error(),
 		})
 		return
+	}
+	// Persist the accepted turn / queue entry before returning 200 OK so guestd
+	// never deletes wake mail before starting/<turn>.json and the thread record
+	// are durable on disk.
+	if state == "delivered" {
+		b.server.keepWord()
 	}
 	writeJSON(w, http.StatusOK, relay.WorkspaceDeliverResponse{State: state})
 }
@@ -904,7 +1208,7 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
 			Code:   relay.CodeSpawnLimit,
 			Reason: fmt.Sprintf("this machine already has %d open agent-spawned Workspace threads (limit %d for this machine size)", spawnedOpenCount, maxSpawnedOpen),
-			Hint:   "reuse an existing thread with agent_send or mark finished threads done",
+			Hint:   "reuse an existing thread with " + relaymcp.ToolSend + " or mark finished threads done",
 		})
 		return
 	}
@@ -1144,6 +1448,7 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Unlock()
 	b.TriggerSync()
+	b.server.keepWord()
 
 	writeJSON(w, http.StatusOK, relay.WorkspaceSpawnResponse{
 		Peer:       peer,
@@ -1447,13 +1752,13 @@ func formatPeerModelPrompt(text string, origin *PeerOrigin) string {
 		if origin.IsBroadcast {
 			b.WriteString("\n\n(broadcast from ")
 			b.WriteString(fallbackStr(origin.FromName, origin.FromID))
-			b.WriteString("; reply 1-to-1 with agent_send to=")
+			b.WriteString("; reply 1-to-1 with " + relaymcp.ToolSend + " to=")
 			b.WriteString(origin.FromID)
 			b.WriteString(" reply_to=")
 			b.WriteString(origin.MsgID)
 			b.WriteString(")")
 		} else {
-			b.WriteString("\n\n(reply with agent_send to=")
+			b.WriteString("\n\n(reply with " + relaymcp.ToolSend + " to=")
 			b.WriteString(origin.FromID)
 			b.WriteString(" reply_to=")
 			b.WriteString(origin.MsgID)

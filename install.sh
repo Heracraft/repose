@@ -220,6 +220,9 @@ case ":$PATH:" in
     case "${SHELL:-}" in
       */zsh) shell_rc="$HOME/.zshrc" fallback_rc="$HOME/.zprofile" ;;
       */bash) shell_rc="$HOME/.bashrc" ;;
+      # fish reads no ~/.profile: the line there left fish users with
+      # "command not found" in every new terminal (DECISIONS I-2659).
+      */fish) shell_rc="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/repose.fish" ;;
       *) shell_rc="$HOME/.profile" ;;
     esac
     # An rc file this script cannot append to is not fought: on a
@@ -239,15 +242,34 @@ case ":$PATH:" in
     # (the folder is not on PATH yet) finds it there (DECISIONS I-2074).
     # shellcheck disable=SC2016 # $PATH is for the rc file to expand
     path_line=$(printf 'export PATH="%s:$PATH"' "$INSTALL_DIR")
+    now_line="$path_line"
+    case "${SHELL:-}" in
+      */fish)
+        # shellcheck disable=SC2016 # $PATH is for fish to expand
+        now_line=$(printf 'set -gx PATH "%s" $PATH' "$INSTALL_DIR")
+        # shellcheck disable=SC2016 # $PATH is for fish to expand
+        path_line=$(printf 'contains -- "%s" $PATH; or %s' "$INSTALL_DIR" "$now_line")
+        mkdir -p "$(dirname "$shell_rc")" 2>/dev/null || true
+        ;;
+    esac
+    # The command stands on a line of its own: at the end of the line that
+    # says what was added, a new user read past it twice (I-2659).
+    run_now() {
+      echo "To use repose in this terminal, run:"
+      echo "    $now_line"
+    }
     if grep -qxF "$path_line" "$shell_rc" 2>/dev/null; then
-      echo "$shell_rc already adds $INSTALL_DIR to PATH; restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\""
+      echo "$shell_rc already adds $INSTALL_DIR to your PATH."
+      run_now
     elif [ -n "$fallback_rc" ] && grep -qxF "$path_line" "$fallback_rc" 2>/dev/null; then
-      echo "$fallback_rc already adds $INSTALL_DIR to PATH; open a new terminal or run: export PATH=\"$INSTALL_DIR:\$PATH\""
-    # shellcheck disable=SC2016 # $PATH is for the rc file to expand
-    elif ( exec 2>/dev/null; printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$shell_rc" ); then
-      echo "Added $INSTALL_DIR to PATH in $shell_rc; restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\""
-    elif [ -n "$fallback_rc" ] && ( exec 2>/dev/null; printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$fallback_rc" ); then
-      echo "Added $INSTALL_DIR to PATH in $fallback_rc, as $shell_rc is not writable; open a new terminal or run: export PATH=\"$INSTALL_DIR:\$PATH\""
+      echo "$fallback_rc already adds $INSTALL_DIR to your PATH."
+      run_now
+    elif ( exec 2>/dev/null; printf '\n%s\n' "$path_line" >> "$shell_rc" ); then
+      echo "Added $INSTALL_DIR to your PATH in $shell_rc."
+      run_now
+    elif [ -n "$fallback_rc" ] && ( exec 2>/dev/null; printf '\n%s\n' "$path_line" >> "$fallback_rc" ); then
+      echo "Added $INSTALL_DIR to your PATH in $fallback_rc, as $shell_rc is not writable."
+      run_now
     else
       generated=""
       # Only a file linked into /nix/store is home-manager's to write.
@@ -255,7 +277,7 @@ case ":$PATH:" in
         /nix/store/*) generated=" Add it where that file is generated (home-manager: home.sessionPath = [ \"$INSTALL_DIR\" ];), or run:" ;;
       esac
       echo "$shell_rc is not writable, so $INSTALL_DIR is not on your PATH.${generated:- Run:}"
-      echo "    export PATH=\"$INSTALL_DIR:\$PATH\""
+      echo "    $now_line"
     fi
     ;;
 esac

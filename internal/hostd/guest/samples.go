@@ -354,6 +354,9 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 	// Each answering guest's CPU over the sample, for an owned host's
 	// reclaim (I-1626).
 	awake := map[string]uint64{}
+	m.retryCrashed(gs)
+	held := map[string]uint64{} // of the same guests, on a host that wipes
+	var vms uint64              // held for every VM, resting ones too
 	for _, g := range gs {
 		gsm := &hostdv1.GuestSample{GuestId: g.GuestID, State: g.State, Class: g.Class, DiskAllocBytes: g.VolumeBytes, Signals: &hostdv1.GuestSignals{}}
 		if size, used, err := m.d.LVM.VolumeStats(ctx, VolumeName(g.GuestID)); err == nil {
@@ -400,6 +403,7 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 				}
 			}
 			gsm.Vm = m.vmSize(g)
+			gsm.NamesFailed = m.namesFailed(g.GuestID)
 			gsm.WaitsFor = m.waitsFor(ctx, g)
 			if since := m.heldSince(g.GuestID); since > 0 {
 				// Parked and held until its Mac's user logs in (park.go,
@@ -446,11 +450,20 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 					gsm.RootUsedBytes, gsm.RootSizeBytes = boundRootFS(sr.GetRootUsedBytes(), sr.GetRootSizeBytes(), gsm.DiskAllocBytes)
 					m.keepGuestFigures(g.GuestID, gsm)
 					awake[g.GuestID] = gsm.CpuNsDelta
+					m.namesTick(g, sess)
+					m.guestAnsweredNow(g.GuestID) // a wake that had given up on it
 				} else {
 					lost++
 				}
 			} else {
 				lost++
+			}
+			if m.cfg.WipeFreed && gsm.MemRssBytes > 0 {
+				if _, ok := awake[g.GuestID]; ok {
+					held[g.GuestID] = gsm.MemRssBytes
+				}
+				gsm.MemRssBytes = m.heldNow(g, gsm.MemRssBytes, gsm.GuestMemUsedBytes)
+				vms += gsm.MemRssBytes
 			}
 			if m.d.Metrics != nil {
 				m.d.Metrics.GuestCPUSecondsTotal.WithLabelValues(g.Class).Add(float64(gsm.CpuNsDelta) / 1e9)
@@ -487,6 +500,8 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 		}
 	}
 	m.ownedReclaim(m.ctx, awake)
+	m.vmsHeld.Store(vms)
+	m.wipeWorking(m.ctx, held)
 	m.sampleBlocked(ctx)
 	m.poolWarning()
 	return s

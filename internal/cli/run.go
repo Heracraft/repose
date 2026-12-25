@@ -796,7 +796,11 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 
 	if !opts.Sync {
 		// `repose sync` ends on its sync line (DECISIONS I-628).
-		_, _ = fmt.Fprintf(e.ErrOut, "Ready in %s.\n", fmtElapsed(pr.Total()))
+		if l := namesFailedLines(project); l != "" {
+			_, _ = fmt.Fprintln(e.ErrOut, l)
+		} else {
+			_, _ = fmt.Fprintf(e.ErrOut, "Ready in %s.\n", fmtElapsed(pr.Total()))
+		}
 	}
 	if l := sizedDownLine(project); l != "" {
 		// Started smaller than it would be on its own (I-1680).
@@ -2012,10 +2016,26 @@ func waitState(ctx context.Context, e *Env, project *Project, pr *progress) erro
 // "Booting": the state's one label covered build and boot before
 // (DECISIONS I-708).
 func waitOpPhased(ctx context.Context, e *Env, project *Project, opID string, pr *progress, byState bool) (*Op, error) {
-	var w *opWatch
+	label := ""
+	base := func(percent int) {
+		if label == "" {
+			// A new project had no host yet when it was read.
+			if project.HostName == "" {
+				if p, err := e.Client.GetProject(ctx, project.ID); err == nil {
+					project.HostName = p.HostName
+				}
+			}
+			label = "Downloading Ubuntu"
+			if project.HostName != "" {
+				label += " to " + project.HostName
+			}
+		}
+		pr.Download(label, percent)
+	}
+	w := &opWatch{base: base}
 	if byState {
 		last := ""
-		v := &buildView{pr: pr}
+		v := &buildView{pr: pr, base: base}
 		switch {
 		case pr == nil:
 			v.raw = e.ErrOut
@@ -2024,6 +2044,7 @@ func waitOpPhased(ctx context.Context, e *Env, project *Project, opID string, pr
 		}
 		v.built = func() { pr.Phase("Booting "+project.Slug, "Booted "+project.Slug) }
 		w = &opWatch{
+			base: base,
 			line: v.Line,
 			show: func(state string) {
 				if state == "" || state == last {
@@ -2091,6 +2112,9 @@ type opWatch struct {
 	// steps, I-320).
 	line  func(line string)
 	phase func(phase string)
+	// base gets each read's percentage of the Ubuntu a start waits for, and
+	// 100 once it no longer does (I-2677).
+	base func(percent int)
 }
 
 // opWaitHold is how long one op read asks the api to hold (I-236; the api
@@ -2175,6 +2199,13 @@ func waitOpWith(ctx context.Context, c *Client, projectID, opID string, out io.W
 		failingSince = time.Time{}
 		if w != nil && w.show != nil {
 			w.show(op.ProjectState)
+		}
+		if w != nil && w.base != nil {
+			if op.BaseDownload != nil {
+				w.base(op.BaseDownload.Percent)
+			} else if prev != nil && prev.BaseDownload != nil {
+				w.base(100)
+			}
 		}
 		if w != nil && w.phase != nil && op.State != "done" && op.State != "error" {
 			w.phase(op.Phase)
