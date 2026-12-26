@@ -58,9 +58,11 @@ type relayBridge struct {
 	started    bool
 	bound      bool
 	boundInfo  os.FileInfo
-	hasSynced  bool
-	leaving    bool
-	closed     bool
+	hasSynced     bool
+	syncFailing   bool
+	syncFailLogAt time.Time
+	leaving       bool
+	closed        bool
 
 	// Per-thread ephemeral 256-bit random capability tokens, revoked on
 	// thread delete or archive eviction. Never logged, and kept only on the
@@ -603,19 +605,22 @@ func (b *relayBridge) syncLoop(ctx context.Context) {
 
 // SyncNow pushes the current snapshot of active Workspace threads, tokens,
 // and daemon PIDs to guestd over /run/repose/hooks.sock.
-func (b *relayBridge) SyncNow(ctx context.Context) {
+// It reports whether guestd accepted the sync.
+func (b *relayBridge) SyncNow(ctx context.Context) bool {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
-		return
+		return false
 	}
 	b.ensureSocketHealthy()
 	localSlug := b.server.fleet.LocalSlug()
 	if localSlug == "" {
-		return
+		return false
 	}
 	syncGen := b.stateGen.Load()
 	threads := b.server.runner.ListThreads(ctx, localSlug, "")
 	active := make([]ThreadSummary, 0, len(threads))
+	held := make(map[string]bool, len(threads))
 	for _, th := range threads {
+		held[th.ID] = true
 		if th.Settled {
 			continue
 		}
@@ -639,7 +644,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	activeSet := make(map[string]bool, len(active))
 	sentTokens := make(map[string]string, len(active))
@@ -677,10 +682,12 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 			SpawnedBy:      th.SpawnedBy,
 		})
 	}
-	// Prune tokens, PIDs, and sync state for settled or deleted threads so nothing accumulates.
+	// Prune what belongs to threads that are gone so nothing accumulates. A
+	// settled thread keeps its token and its processes here, unsent: its agent
+	// can still be up, and is the same process when the thread reopens (I-2736).
 	changed := len(b.tokens) != known
 	for tid := range b.tokens {
-		if !activeSet[tid] {
+		if !held[tid] {
 			delete(b.tokens, tid)
 			changed = true
 		}
@@ -689,7 +696,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		b.carryTokensLocked()
 	}
 	for tid := range b.activePIDs {
-		if !activeSet[tid] {
+		if !held[tid] {
 			delete(b.activePIDs, tid)
 		}
 	}
@@ -721,9 +728,11 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 		Peers:          peers,
 		DaemonPIDs:     daemons,
 	}
-	if b.postToGuestd(ctx, "/relay/workspace/sync", reqBody) {
+	status, code, ok := b.postToGuestdStatus(ctx, "/relay/workspace/sync", reqBody)
+	if ok {
 		b.mu.Lock()
 		b.hasSynced = true
+		b.syncFailing = false
 		for tid, tok := range sentTokens {
 			b.syncedThreads[tid] = true
 			if b.tokens[tid] == tok {
@@ -736,7 +745,25 @@ func (b *relayBridge) SyncNow(ctx context.Context) {
 				b.scheduleNoticeRetry()
 			}
 		}
+		return true
 	}
+	now := time.Now()
+	b.mu.Lock()
+	shouldLog := !b.syncFailing || now.Sub(b.syncFailLogAt) >= time.Minute
+	if shouldLog {
+		b.syncFailing = true
+		b.syncFailLogAt = now
+	}
+	b.mu.Unlock()
+	if shouldLog && b.server != nil && b.server.log != nil {
+		b.server.log.Warn("workspace relay sync failed",
+			"event", "workspace_relay_bridge",
+			"outcome", "sync_failed",
+			"status", status,
+			"code", code,
+		)
+	}
+	return false
 }
 
 func (b *relayBridge) stopTurnLoop() {
@@ -873,29 +900,45 @@ func (b *relayBridge) threadIsActive(threadID string) bool {
 	return false
 }
 
+func isRelayNotFound(status int, code string) bool {
+	return status == http.StatusNotFound || code == relay.CodeNotFound
+}
+
 func (b *relayBridge) sendTurnEvent(ctx context.Context, item turnEvItem) bool {
+	return b.sendTurnEventWithSync(ctx, item, false)
+}
+
+func (b *relayBridge) sendTurnEventWithSync(ctx context.Context, item turnEvItem, alreadySynced bool) bool {
 	ev := item.ev
+	synced := alreadySynced
 	b.mu.Lock()
 	known := b.syncedThreads[ev.ThreadID]
 	b.mu.Unlock()
-	if !known {
-		b.SyncNow(ctx)
+	if !known && !synced {
+		if !b.SyncNow(ctx) {
+			return false
+		}
+		synced = true
 	}
-	status, ok := b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
+	status, code, ok := b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
 	if ok {
 		b.removePendingNotice(item.noticeID)
 		return true
 	}
-	if status == http.StatusNotFound {
-		// guestd may have restarted and dropped its in-memory peer table:
-		// re-sync once and retry immediately.
-		b.SyncNow(ctx)
-		status, ok = b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
-		if ok {
-			b.removePendingNotice(item.noticeID)
-			return true
+	if isRelayNotFound(status, code) {
+		if !synced {
+			// guestd may have restarted and dropped its in-memory peer table:
+			// re-sync once and retry immediately.
+			if !b.SyncNow(ctx) {
+				return false
+			}
+			status, code, ok = b.postToGuestdStatus(ctx, "/relay/workspace/turn", ev)
+			if ok {
+				b.removePendingNotice(item.noticeID)
+				return true
+			}
 		}
-		if status == http.StatusNotFound && !b.threadIsActive(ev.ThreadID) {
+		if isRelayNotFound(status, code) && !b.threadIsActive(ev.ThreadID) {
 			b.removePendingNotice(item.noticeID)
 			return true
 		}
@@ -903,8 +946,15 @@ func (b *relayBridge) sendTurnEvent(ctx context.Context, item turnEvItem) bool {
 	return false
 }
 
+func (b *relayBridge) isSyncFailing() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.syncFailing
+}
+
 func (b *relayBridge) turnEventLoop() {
 	defer close(b.turnDone)
+	const noticeRetryMaxDelay = 10 * time.Second
 	var retryTimer *time.Timer
 	var retryC <-chan time.Time
 	retryDelay := 100 * time.Millisecond
@@ -921,8 +971,8 @@ func (b *relayBridge) turnEventLoop() {
 			retryTimer.Reset(retryDelay)
 		}
 		retryC = retryTimer.C
-		if retryDelay < time.Second {
-			retryDelay = min(retryDelay*2, time.Second)
+		if retryDelay < noticeRetryMaxDelay {
+			retryDelay = min(retryDelay*2, noticeRetryMaxDelay)
 		}
 	}
 	resetRetry := func() {
@@ -962,10 +1012,28 @@ func (b *relayBridge) turnEventLoop() {
 			resetRetry()
 			return
 		}
+		needSync := false
+		b.mu.Lock()
+		for _, it := range items {
+			if !b.syncedThreads[it.ev.ThreadID] {
+				needSync = true
+				break
+			}
+		}
+		b.mu.Unlock()
+		syncedPass := false
+		if needSync {
+			if !b.SyncNow(context.Background()) {
+				armRetry()
+				return
+			}
+			syncedPass = true
+		}
 		allOK := true
 		for _, it := range items {
-			if !b.sendTurnEvent(context.Background(), it) {
+			if !b.sendTurnEventWithSync(context.Background(), it, syncedPass) {
 				allOK = false
+				break
 			}
 		}
 		if allOK {
@@ -980,7 +1048,12 @@ func (b *relayBridge) turnEventLoop() {
 		case item := <-b.turnEvCh:
 			drainOne(item)
 		case <-b.retryNoticeCh:
-			armRetry()
+			if !b.isSyncFailing() {
+				retryDelay = 100 * time.Millisecond
+				armRetry()
+			} else if retryC == nil {
+				armRetry()
+			}
 		case <-retryC:
 			retryC = nil
 			retryDisk()
@@ -1000,7 +1073,9 @@ func (b *relayBridge) turnEventLoop() {
 							if drainCtx.Err() != nil {
 								break
 							}
-							b.sendTurnEvent(drainCtx, it)
+							if !b.sendTurnEvent(drainCtx, it) {
+								break
+							}
 						}
 					}
 					cancel()
@@ -1011,21 +1086,61 @@ func (b *relayBridge) turnEventLoop() {
 	}
 }
 
+// turnRetry spaces the attempts of a turn event guestd did not take.
+var turnRetry = []time.Duration{100 * time.Millisecond, time.Second, 3 * time.Second, 5 * time.Second}
+
+// reportTurn hands one turn event to guestd. An agent that waits for this
+// thread hears its end from this event alone, so one that guestd did not take
+// (it restarts, or its thread list lacks the thread) is sent again after a sync
+// (I-2736). It gives up on a thread that is no longer open, and where no guestd
+// ever answered.
+func (b *relayBridge) reportTurn(ctx context.Context, ev relay.WorkspaceTurnEvent) {
+	for _, wait := range turnRetry {
+		if b.postToGuestd(ctx, "/relay/workspace/turn", ev) {
+			return
+		}
+		b.mu.Lock()
+		answered := b.hasSynced && !b.closed
+		b.mu.Unlock()
+		if !answered {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		if !b.SyncNow(ctx) {
+			continue
+		}
+		b.mu.Lock()
+		open := b.syncedThreads[ev.ThreadID]
+		b.mu.Unlock()
+		if !open {
+			return
+		}
+	}
+	if b.postToGuestd(ctx, "/relay/workspace/turn", ev) || b.server.log == nil {
+		return
+	}
+	b.server.log.Warn("guestd did not take a turn event", "event", "workspace_relay_bridge", "outcome", "turn_lost", "kind", ev.Kind)
+}
+
 func (b *relayBridge) postToGuestd(ctx context.Context, path string, payload any) bool {
-	_, ok := b.postToGuestdStatus(ctx, path, payload)
+	_, _, ok := b.postToGuestdStatus(ctx, path, payload)
 	return ok
 }
 
-func (b *relayBridge) postToGuestdStatus(ctx context.Context, path string, payload any) (int, bool) {
+func (b *relayBridge) postToGuestdStatus(ctx context.Context, path string, payload any) (int, string, bool) {
 	// With no hooks socket (Config.NoGuestdRelay, a daemon beside the machine's
 	// own one) nothing goes to guestd: hooksUnixClient would fall back to the
 	// machine's real socket.
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" {
-		return 0, false
+		return 0, "", false
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, relayBridgeSyncTimeout)
 	defer cancel()
@@ -1034,16 +1149,23 @@ func (b *relayBridge) postToGuestdStatus(ctx context.Context, path string, paylo
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://guestd"+path, bytes.NewReader(raw))
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
-	return resp.StatusCode, resp.StatusCode >= 200 && resp.StatusCode < 300
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, "", true
+	}
+	var ref struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &ref)
+	return resp.StatusCode, strings.TrimSpace(ref.Code), false
 }
 
 func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {

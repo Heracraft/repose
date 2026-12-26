@@ -163,3 +163,61 @@ func TestAgentLoginSocketNameFollowsTheListener(t *testing.T) {
 		t.Errorf("an explicit name: %q", got)
 	}
 }
+
+func runMainWithOutput(t *testing.T, extraEnv []string, args ...string) (int, string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcessMain$")
+	cmd.Env = append(os.Environ(), "REPOSE_WORKSPACE_TEST_MAIN=1", "REPOSE_WORKSPACE_TEST_ARGS="+strings.Join(args, "\x1f"))
+	cmd.Env = append(cmd.Env, extraEnv...)
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, string(out)
+	case errors.As(err, &exitErr):
+		return exitErr.ExitCode(), string(out)
+	}
+	t.Fatalf("run main %v: %v", args, err)
+	return -1, ""
+}
+
+// TestDaemonRefusesUnknownCommand verifies DECISIONS I-2736: an unknown
+// positional word (such as `repose-workspace ls`) exits 2 naming what it got
+// instead of starting a second daemon.
+func TestDaemonRefusesUnknownCommand(t *testing.T) {
+	code, out := runMainWithOutput(t, nil, "ls")
+	if code != 2 {
+		t.Fatalf("repose-workspace ls exited %d, want 2 (output: %q)", code, out)
+	}
+	if !strings.Contains(out, `unknown command "ls"`) || !strings.Contains(out, "repose-workspace goal --help") {
+		t.Fatalf("unexpected stderr: %q", out)
+	}
+}
+
+// TestHomeIsAccountsMatchesOnlyPasswdHome verifies that homeIsAccounts distinguishes
+// the account's real home directory from a test HOME or empty HOME.
+func TestHomeIsAccountsMatchesOnlyPasswdHome(t *testing.T) {
+	passwd := filepath.Join(t.TempDir(), "passwd")
+	content := "root:x:0:0:root:/root:/bin/bash\ndev:x:1000:1000::/home/dev:/bin/bash\n"
+	if err := os.WriteFile(passwd, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !homeIsAccounts("/home/dev", passwd, 1000) {
+		t.Fatal("expected exact account home to match")
+	}
+	if !homeIsAccounts("/home/dev/", passwd, 1000) {
+		t.Fatal("expected trailing-slash account home to match")
+	}
+	if homeIsAccounts("/tmp/test-home", passwd, 1000) {
+		t.Fatal("custom test HOME must not match account home")
+	}
+	if homeIsAccounts("", passwd, 1000) {
+		t.Fatal("empty HOME must not match account home")
+	}
+	if homeIsAccounts("/home/dev", passwd, 2000) {
+		t.Fatal("missing uid must not match")
+	}
+	if homeIsAccounts("/home/dev", filepath.Join(t.TempDir(), "missing"), 1000) {
+		t.Fatal("missing passwd file must return false")
+	}
+}

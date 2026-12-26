@@ -235,8 +235,7 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	// Wake repose-workspace on demand (even if nobody opened Workspace yet).
 	r.ensureWorkspaceAwake(ctx, true)
 
-	all := r.allAgents()
-	fromp, err := r.senderOfCaller(caller, all)
+	fromp, all, err := r.callerAgent(ctx, caller)
 	if err != nil {
 		return SpawnResult{}, err
 	}

@@ -267,3 +267,60 @@ func TestTheClientsEndEndsAWait(t *testing.T) {
 	}
 	<-served
 }
+
+// TestUnknownToolFieldsAreNamedOnRefusal verifies DECISIONS I-2736: when a
+// refused agent_send or delegate_task call carries unknown fields, the error
+// names those fields and the accepted ones; valid refusals and successful calls
+// with extra fields are left unchanged.
+func TestUnknownToolFieldsAreNamedOnRefusal(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if txt, _ := body["text"].(string); strings.TrimSpace(txt) == "" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"invalid_argument","message":"a message with nothing in it"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"msg_id":"m1","state":"delivered"}`))
+	})
+	mux.HandleFunc("POST /relay/delegate", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"invalid_argument","message":"prompt is required"}`))
+	})
+	call := session(t, guestd(t, mux))
+
+	out, isErr := text(t, call(1, "tools/call", map[string]any{
+		"name":      "agent_send",
+		"arguments": map[string]any{"to": "b", "message": "hi"},
+	}))
+	if !isErr || !strings.Contains(out, "agent_send does not take message; it takes ") || !strings.Contains(out, "text") {
+		t.Fatalf("wrong-field agent_send = %q (err=%v)", out, isErr)
+	}
+
+	out, isErr = text(t, call(2, "tools/call", map[string]any{
+		"name":      "delegate_task",
+		"arguments": map[string]any{"model_name": "claude"},
+	}))
+	if !isErr || !strings.Contains(out, "delegate_task does not take model_name; it takes ") {
+		t.Fatalf("wrong-field delegate_task = %q (err=%v)", out, isErr)
+	}
+
+	// Valid field names on refusal: no unknown-field suffix.
+	out, isErr = text(t, call(3, "tools/call", map[string]any{
+		"name":      "agent_send",
+		"arguments": map[string]any{"to": "b", "text": ""},
+	}))
+	if !isErr || strings.Contains(out, "does not take") {
+		t.Fatalf("known-field refusal should not append unknown fields: %q (err=%v)", out, isErr)
+	}
+
+	// Successful call with an extra client field: left untouched.
+	out, isErr = text(t, call(4, "tools/call", map[string]any{
+		"name":      "agent_send",
+		"arguments": map[string]any{"to": "b", "text": "hello", "client_meta": "x"},
+	}))
+	if isErr || strings.Contains(out, "does not take") {
+		t.Fatalf("successful call with extra field should pass untouched: %q (err=%v)", out, isErr)
+	}
+}

@@ -88,7 +88,10 @@ var (
 	guestFiles  = []string{"vmlinuz", "initramfs.img", "rootfs.erofs", "manifest.json"}
 )
 
-var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	hex64     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	hotPackRe = regexp.MustCompile(`^[a-z0-9-]+$`)
+)
 
 func TestReleaseAssetsAnswerAnonymously(t *testing.T) {
 	if os.Getenv(envReleaseAssets) != "1" {
@@ -193,6 +196,9 @@ func (c *releaseAssetCheck) guestRelease(ctx context.Context, version string) {
 	fix := "publish it: .github/workflows/guest-image.yml builds and uploads guest-" + version
 	// parts[name] is the part numbers SHA256SUMS lists for a bundle file.
 	parts := map[string][]int{}
+	// optional holds partial-boot assets (<arch>-rootfs.blocks, <arch>-hot-<name>.zst)
+	// listed in SHA256SUMS (DECISIONS I-2693).
+	var optional []string
 	if sums, ok := c.get(ctx, base+"SHA256SUMS", "the guest release's SHA256SUMS", fix); ok {
 		listed := map[string]bool{}
 		for _, line := range strings.Split(strings.TrimSpace(string(sums)), "\n") {
@@ -235,10 +241,17 @@ func (c *releaseAssetCheck) guestRelease(ctx context.Context, version string) {
 		}
 		var extra []string
 		for l := range listed {
-			if !known[l] {
-				extra = append(extra, l)
+			if known[l] {
+				continue
 			}
+			if isGuestOptionalAsset(l) {
+				known[l] = true
+				optional = append(optional, l)
+				continue
+			}
+			extra = append(extra, l)
 		}
+		sort.Strings(optional)
 		sort.Strings(extra)
 		if len(missing) > 0 {
 			c.fail("%s does not list %v, whole or as .part0, .part1, ...", base+"SHA256SUMS", missing)
@@ -289,6 +302,36 @@ func (c *releaseAssetCheck) guestRelease(ctx context.Context, version string) {
 			}
 		}
 	}
+	for _, name := range optional {
+		if n, ok := c.head(ctx, base+name, "guest partial-boot asset "+name, fix); ok {
+			if n == 0 {
+				c.fail("%s is empty", base+name)
+			} else if n > guestPartMaxBytes {
+				c.fail("%s is %d bytes, over the %d an asset may be; GitHub refuses an asset over 2 GiB", base+name, n, guestPartMaxBytes)
+			}
+		}
+	}
+}
+
+// isGuestOptionalAsset reports whether asset is a partial-boot block map
+// (<arch>-rootfs.blocks) or hot pack (<arch>-hot-<name>.zst) emitted by
+// guest-image.yml alongside the core bundle files (DECISIONS I-2693).
+func isGuestOptionalAsset(asset string) bool {
+	for _, a := range guestArches {
+		rest, ok := strings.CutPrefix(asset, a+"-")
+		if !ok {
+			continue
+		}
+		if rest == "rootfs.blocks" {
+			return true
+		}
+		if pack, ok := strings.CutPrefix(rest, "hot-"); ok {
+			if name, ok := strings.CutSuffix(pack, ".zst"); ok && hotPackRe.MatchString(name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // partNumber is N when asset is name.partN.
@@ -679,6 +722,26 @@ func TestReleaseAssetsCheckGuestAndHostd(t *testing.T) {
 	errs = run(func(c *releaseAssetCheck) { c.guestRelease(ctx, version) })
 	if len(errs) == 0 || !strings.Contains(errs[0], "does not list ["+rootfs+"]") {
 		t.Errorf("SHA256SUMS listing neither: %v, want %s named", errs, rootfs)
+	}
+
+	// Partial-boot block map and hot packs (I-2693) are optional in SHA256SUMS
+	// and checked when listed; unrelated files remain rejected.
+	files["/guest-"+version+"/amd64-rootfs.blocks"] = "blocks"
+	files["/guest-"+version+"/amd64-hot-boot.zst"] = "zstd"
+	withSums(rootfs+".part0", rootfs+".part1", "amd64-rootfs.blocks", "amd64-hot-boot.zst")
+	if errs := run(func(c *releaseAssetCheck) { c.guestRelease(ctx, version) }); len(errs) != 0 {
+		t.Errorf("a release with partial-boot assets failed: %v", errs)
+	}
+	delete(files, "/guest-"+version+"/amd64-hot-boot.zst")
+	errs = run(func(c *releaseAssetCheck) { c.guestRelease(ctx, version) })
+	if len(errs) != 1 || !strings.Contains(errs[0], "404") || !strings.Contains(errs[0], "amd64-hot-boot.zst") {
+		t.Errorf("a missing listed hot pack: %v, want one 404 naming amd64-hot-boot.zst", errs)
+	}
+	files["/guest-"+version+"/amd64-hot-boot.zst"] = "zstd"
+	withSums(rootfs+".part0", rootfs+".part1", "stray.bin")
+	errs = run(func(c *releaseAssetCheck) { c.guestRelease(ctx, version) })
+	if len(errs) == 0 || !strings.Contains(errs[0], "not files of a guest release") {
+		t.Errorf("an unknown asset in SHA256SUMS: %v, want it rejected", errs)
 	}
 
 	errs = run(func(c *releaseAssetCheck) { c.hostdRelease(ctx, "2026.11.22.1") })

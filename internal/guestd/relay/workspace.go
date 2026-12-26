@@ -48,6 +48,17 @@ const (
 	// wsEventTimeout bounds pushing one live relay.message / relay.delivery / relay.peers
 	// event to repose-workspace's in-memory SSE broker.
 	wsEventTimeout = 1500 * time.Millisecond
+	// wsMainTimeout bounds asking systemd for the unit's main process, inside
+	// the 2.5 s the daemon waits for its sync.
+	wsMainTimeout = 2 * time.Second
+	// wsOtherFor is how long a daemon that is not the unit's own is refused
+	// without asking systemd again.
+	wsOtherFor = time.Minute
+	// workspaceUnit is the unit every Workspace agent runs in.
+	workspaceUnit = "repose-workspace.service"
+	// wsHealthSync asks the daemon for its thread list at once; an older one
+	// answers as to any health check.
+	wsHealthSync = "/api/v1/health?relay_sync=1"
 )
 
 // Caller identifies who invoked a relay route on /run/repose/hooks.sock.
@@ -180,8 +191,8 @@ type RelayFeedEvent struct {
 // SyncWorkspace registers or refreshes the active Workspace threads, shared daemon PIDs,
 // per-thread capability tokens, and local delivery callback socket from repose-workspace.
 func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
-	if !r.verifyWorkspaceCaller(pid) {
-		r.log.Warn("relay workspace sync rejected", "event", "relay_workspace_rejected", "code", "unauthorized")
+	if ok, reason := r.machineWorkspaceReason(pid); !ok {
+		r.log.Warn("relay workspace sync rejected", "event", "relay_workspace_rejected", "code", "unauthorized", "reason", reason)
 		return refuse(CodeNoSender, "only repose-workspace may register workspace threads")
 	}
 	sock := strings.TrimSpace(req.CallbackSocket)
@@ -234,8 +245,9 @@ func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
 	r.mu.Lock()
 	// Preserve any thread spawned at a newer state generation than this sync
 	// snapshot so an in-flight SyncNow started before handleSpawn cannot erase
-	// a newly spawned peer or its capability token (I-2604).
-	if req.SyncGen > 0 || len(r.wsPeers) > 0 {
+	// a newly spawned peer or its capability token (I-2604). Generations count
+	// within one daemon: the next one starts at 0 and lists what it loaded.
+	if r.wsPID == pid && r.wsStart == wsStart {
 		for tid, prev := range r.wsPeers {
 			if prev.SpawnGen > req.SyncGen {
 				if _, exists := peers[tid]; !exists && len(peers) < MaxWorkspacePeers {
@@ -344,8 +356,8 @@ func workspacePeersFingerprint(peers map[string]WorkspacePeer) string {
 // (prompt, completed, error, needs_input), updating its live state, notifying
 // subscribers, and draining any queued peer messages or reactive wakes.
 func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
-	if !r.verifyWorkspaceCaller(pid) {
-		r.log.Warn("relay workspace turn rejected", "event", "relay_workspace_rejected", "code", "unauthorized")
+	if ok, reason := r.machineWorkspaceReason(pid); !ok {
+		r.log.Warn("relay workspace turn rejected", "event", "relay_workspace_rejected", "code", "unauthorized", "reason", reason)
 		return refuse(CodeNoSender, "only repose-workspace may report workspace turn events")
 	}
 	tid := strings.TrimSpace(ev.ThreadID)
@@ -389,35 +401,100 @@ func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
 	return nil
 }
 
+// machineWorkspaceReason reports whether pid is the machine's own Workspace daemon
+// and returns a fixed, privacy-safe rejection reason on failure.
+// Its binary and its cgroup do not tell: an agent of a thread runs in the
+// daemon's unit, and a repose-workspace it starts has both (I-2736). systemd
+// knows the unit's one main process.
+func (r *Relay) machineWorkspaceReason(pid int) (bool, string) {
+	if ok, reason := r.verifyWorkspaceCallerReason(pid); !ok {
+		return false, reason
+	}
+	if r.cfg.WorkspaceMainPID == nil {
+		return true, ""
+	}
+	_, _, start, ok := procStat(r.cfg.ProcRoot, pid)
+	if !ok {
+		return false, "proc_stat_failed"
+	}
+	proc := strconv.Itoa(pid) + ":" + start
+	r.mu.Lock()
+	switch {
+	case proc == r.wsMain:
+		r.mu.Unlock()
+		return true, ""
+	case proc == r.wsOther && r.now().Sub(r.wsOtherAt) < wsOtherFor:
+		r.mu.Unlock()
+		return false, "second_daemon"
+	}
+	r.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), wsMainTimeout)
+	defer cancel()
+	main, err := r.cfg.WorkspaceMainPID(ctx)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		// No answer from systemd: the daemon that is registered stays.
+		r.reapDeadWorkspaceLocked()
+		if r.wsPID <= 1 || r.wsPID == pid {
+			return true, ""
+		}
+		return false, "second_daemon"
+	}
+	if main == pid {
+		r.wsMain = proc
+		return true, ""
+	}
+	if proc != r.wsOther {
+		r.log.Warn("a second workspace daemon is not registered", "event", "relay_workspace_rejected", "code", "second_daemon")
+	}
+	r.wsOther, r.wsOtherAt = proc, r.now()
+	return false, "second_daemon"
+}
+
 func (r *Relay) verifyWorkspaceCaller(pid int) bool {
+	ok, _ := r.verifyWorkspaceCallerReason(pid)
+	return ok
+}
+
+// verifyWorkspaceCallerReason checks whether pid is an authentic installed
+// repose-workspace binary inside repose-workspace.service's cgroup and returns
+// a fixed, privacy-safe rejection reason on failure (never paths or tenant text).
+func (r *Relay) verifyWorkspaceCallerReason(pid int) (bool, string) {
 	if r.cfg.VerifyWorkspaceCaller != nil {
-		return r.cfg.VerifyWorkspaceCaller(pid)
+		if r.cfg.VerifyWorkspaceCaller(pid) {
+			return true, ""
+		}
+		return false, "override"
 	}
 	if pid <= 1 {
-		return false
+		return false, "invalid_pid"
 	}
-	exe := exePath(r.cfg.ProcRoot, pid)
-	if exe == "" || strings.HasSuffix(exe, " (deleted)") {
-		return false
+	rawExe := exePath(r.cfg.ProcRoot, pid)
+	if rawExe == "" {
+		return false, "missing_exe"
 	}
-	if filepath.Base(exe) != "repose-workspace" {
-		return false
+	exe := cleanWorkspaceExe(rawExe)
+	if exe == "" {
+		return false, "wrong_basename"
 	}
 	fi, err := os.Stat(filepath.Join(r.cfg.ProcRoot, strconv.Itoa(pid), "exe"))
 	if err != nil {
-		return false
+		return false, "stat_failed"
 	}
 	if !isTrustedWorkspaceExe(exe, fi) {
-		return false
+		return false, "untrusted_exe"
 	}
 	if cgroupPath := r.cfg.WorkspaceCgroupProcs; cgroupPath != "" {
 		b, err := os.ReadFile(cgroupPath)
 		if err != nil {
-			return false
+			return false, "cgroup_missing"
 		}
 		trimmed := strings.TrimSpace(string(b))
 		if trimmed == "" {
-			return false
+			return false, "cgroup_empty"
 		}
 		want := strconv.Itoa(pid)
 		found := false
@@ -428,28 +505,25 @@ func (r *Relay) verifyWorkspaceCaller(pid int) bool {
 			}
 		}
 		if !found {
-			return false
+			return false, "cgroup_mismatch"
 		}
 	}
-	return true
+	return true, ""
+}
+
+// cleanWorkspaceExe strips Linux's single trailing " (deleted)" suffix from
+// /proc/<pid>/exe so a running repose-workspace draining turns after a live
+// layer switch or binary swap still verifies against its root-owned open inode (I-2736).
+func cleanWorkspaceExe(raw string) string {
+	exe := strings.TrimSuffix(raw, " (deleted)")
+	if exe == "" || filepath.Base(exe) != "repose-workspace" {
+		return ""
+	}
+	return exe
 }
 
 func isTrustedWorkspaceExe(exe string, fi os.FileInfo) bool {
-	if !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
-		return false
-	}
-	trustedPrefix := strings.HasPrefix(exe, "/usr/local/bin/") ||
-		strings.HasPrefix(exe, "/opt/repose/") ||
-		strings.HasPrefix(exe, "/nix/store/") ||
-		strings.HasPrefix(exe, "/usr/")
-	if !trustedPrefix {
-		return false
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
-		return false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == 0
+	return isTrustedSystemExe(exe, fi)
 }
 
 func (r *Relay) allowedWorkspaceSocket(sock string) bool {
@@ -929,7 +1003,7 @@ func (r *Relay) recoverWorkspaceBridge(ctx context.Context, prevPID int, prevSyn
 	defer cancel()
 	client, cleanup := r.workspaceHTTPClient(2*time.Second, actSock, 0, false)
 	defer cleanup()
-	req, err := http.NewRequestWithContext(pokeCtx, http.MethodGet, "http://workspace/api/v1/health", nil)
+	req, err := http.NewRequestWithContext(pokeCtx, http.MethodGet, "http://workspace"+wsHealthSync, nil)
 	if err != nil {
 		return false
 	}

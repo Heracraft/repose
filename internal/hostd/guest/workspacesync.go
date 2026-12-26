@@ -547,6 +547,10 @@ func (m *Manager) reconcileWorkspaceGuest(ctx context.Context, id string) {
 	}
 
 	guestVer := strings.TrimSpace(ping.GetWorkspaceVersion())
+	// Base builds embed "+<git-sha>" in main.version (images/guest/build.sh).
+	if baseVer, _, ok := strings.Cut(guestVer, "+"); ok {
+		guestVer = baseVer
+	}
 	if !target.allowDowngrade && guestVer != "" && workspaceupdate.ValidVersion(guestVer) &&
 		workspaceupdate.CompareVersions(target.manifest.Version, guestVer) < 0 {
 		// Never downgrade a guest booted from a newer erofs base unless explicitly requested.

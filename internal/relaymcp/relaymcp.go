@@ -15,9 +15,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -308,7 +310,7 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		}
 		return s.forward(ctx, http.MethodGet, path, nil, 15*time.Second)
 	case ToolSend:
-		return s.forward(ctx, http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
+		return nameUnknown(p.Name, p.Arguments, s.forward(ctx, http.MethodPost, "/relay/send", p.Arguments, 30*time.Second))
 	case ToolWait:
 		var w struct {
 			From     string `json:"from,omitempty"`
@@ -331,9 +333,46 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		}
 		return res
 	case ToolDelegate:
-		return s.forward(ctx, http.MethodPost, "/relay/delegate", p.Arguments, 45*time.Second)
+		return nameUnknown(p.Name, p.Arguments, s.forward(ctx, http.MethodPost, "/relay/delegate", p.Arguments, 45*time.Second))
 	}
 	return toolText(fmt.Sprintf("no tool %s; the tools are %s, %s, %s and %s", p.Name, ToolList, ToolSend, ToolWait, ToolDelegate), true)
+}
+
+// nameUnknown adds to a refusal the arguments the tool does not take: "a
+// message with nothing in it" says little to an agent that wrote its message
+// under another name. A call that went through is left alone, since some
+// clients send fields of their own.
+func nameUnknown(tool string, args json.RawMessage, res map[string]any) map[string]any {
+	if res["isError"] != true {
+		return res
+	}
+	var got map[string]json.RawMessage
+	if json.Unmarshal(args, &got) != nil {
+		return res
+	}
+	var takes []string
+	for _, t := range Tools() {
+		if t["name"] == tool {
+			for f := range t["inputSchema"].(map[string]any)["properties"].(map[string]any) {
+				takes = append(takes, f)
+				delete(got, f)
+			}
+		}
+	}
+	if len(got) == 0 {
+		return res
+	}
+	unknown := slices.Sorted(maps.Keys(got))
+	slices.Sort(takes)
+	content, ok := res["content"].([]map[string]any)
+	if !ok || len(content) == 0 {
+		return res
+	}
+	text, ok := content[0]["text"].(string)
+	if !ok {
+		return res
+	}
+	return toolText(fmt.Sprintf("%s (%s does not take %s; it takes %s)", text, tool, strings.Join(unknown, ", "), strings.Join(takes, ", ")), true)
 }
 
 func (s *Server) forward(parent context.Context, method, path string, body []byte, limit time.Duration) map[string]any {

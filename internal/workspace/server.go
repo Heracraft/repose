@@ -204,7 +204,9 @@ func NewServer(cfg Config) *Server {
 		relayHistory:    make(map[string][]RelayMessage),
 		mux:             http.NewServeMux(),
 	}
-	if cfg.NoGuestdRelay {
+	// Demo servers and secondary/isolated daemons must never register threads
+	// with guestd's real agent relay (DECISIONS I-2736).
+	if cfg.NoGuestdRelay || cfg.Demo {
 		s.hooksSocketPath = ""
 	}
 	if !testing.Testing() {
@@ -741,9 +743,13 @@ func (s *Server) registerRoutes() {
 
 // ---------- HTTP Handlers ----------
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if !s.IsDraining() && s.relayBridge != nil {
 		s.relayBridge.TriggerRepairIfUnhealthy()
+		if r.URL.Query().Get("relay_sync") != "" {
+			// guestd met an agent of a thread it does not know (I-2736).
+			s.relayBridge.TriggerSync()
+		}
 	}
 	previewOrigin := ""
 	if s.cfg.PreviewOrigin != "" {

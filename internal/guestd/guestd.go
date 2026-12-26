@@ -323,12 +323,17 @@ func New(cfg Config) (*Server, error) {
 	s.watcher.SetDoneWindows(s.triggers.DoneWindows)
 	// The agent relay delivers through say and the Workspace bridge, so it reads
 	// the watcher, and its switch is project.json's (DECISIONS I-1786, I-2340).
+	var wsMainPID func(context.Context) (int, error)
+	if cfg.VerifyWorkspaceCaller == nil {
+		wsMainPID = workspaceMainPID(paths, runner)
+	}
 	s.relay = relay.New(relay.Config{Source: s.watcher, ProcRoot: paths.Proc(),
 		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
 		WorkspaceCgroupProcs:    paths.WorkspaceCgroupProcs(),
 		AllowedWorkspaceSockDir: filepath.Dir(paths.WorkspaceSocket()),
 		WorkspaceActivateSocket: paths.WorkspaceSocket(),
 		VerifyWorkspaceCaller:   cfg.VerifyWorkspaceCaller,
+		WorkspaceMainPID:        wsMainPID,
 		Emit: func(agent, window, agentID, summary string) {
 			if strings.HasPrefix(agentID, "ws:") {
 				agentID = s.watcher.WireID(agentID)
@@ -342,6 +347,14 @@ func New(cfg Config) (*Server, error) {
 		s.relay.ObserveHook(pid, window, "", kind, summary)
 	})
 	return s, nil
+}
+
+// workspaceMainPID asks systemd for the machine's own Workspace daemon.
+func workspaceMainPID(paths sysdep.Paths, runner sysdep.Runner) func(context.Context) (int, error) {
+	return func(ctx context.Context) (int, error) {
+		_, pid, err := gworkspace.ServiceState(ctx, paths, runner)
+		return pid, err
+	}
 }
 
 // Runtime is the runtime the server was built for.

@@ -199,6 +199,10 @@ type Config struct {
 	WorkspaceActivateSocket string
 	// VerifyWorkspaceCaller overrides /proc+cgroup verification in tests.
 	VerifyWorkspaceCaller func(pid int) bool
+	// WorkspaceMainPID is the main process of repose-workspace.service, 0 when
+	// none runs. Only that process registers threads (I-2736). Nil accepts any
+	// process that passes the verification above.
+	WorkspaceMainPID func(ctx context.Context) (int, error)
 	// WorkspaceDeliver overrides Unix socket POST /internal/relay/deliver in tests.
 	WorkspaceDeliver func(ctx context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error)
 	// WorkspaceSpawn overrides Unix socket POST /internal/relay/spawn in tests (I-2604).
@@ -455,6 +459,9 @@ type Relay struct {
 	wsPeersDigest  string
 	wsSyncedAt     time.Time
 	wsHadPeers     bool
+	wsMain         string // "pid:starttime" systemd named as the unit's main process
+	wsOther        string // the last one that was not
+	wsOtherAt      time.Time
 	wsSyncCh       chan struct{}
 	wsWakeLastFail time.Time
 	wsWakeMu       sync.Mutex
@@ -637,8 +644,7 @@ func (r *Relay) ListFiltered(caller Caller, req ListRequest) (ListResult, error)
 	}
 
 	r.ensureWorkspaceAwake(context.Background(), false)
-	all := r.allAgents()
-	self, _ := r.senderOfCaller(caller, all)
+	self, all, _ := r.callerAgent(context.Background(), caller)
 	now := r.now()
 
 	r.mu.Lock()
@@ -1039,8 +1045,7 @@ func (r *Relay) send(ctx context.Context, caller Caller, req SendRequest) (SendR
 		return SendResult{}, refuse(CodeInvalidArg, "invalid reply_to; use the msg_id from an incoming message")
 	}
 	r.ensureWorkspaceAwake(ctx, false)
-	all := r.allAgents()
-	fromp, err := r.senderOfCaller(caller, all)
+	fromp, all, err := r.callerAgent(ctx, caller)
 	if err != nil {
 		return SendResult{MsgID: req.MsgID}, err
 	}
@@ -1972,8 +1977,7 @@ func (r *Relay) wait(ctx context.Context, caller Caller, req WaitRequest) (Event
 	if !r.enabled() {
 		return Event{}, errOff()
 	}
-	all := r.allAgents()
-	from, err := r.senderOfCaller(caller, all)
+	from, all, err := r.callerAgent(ctx, caller)
 	if err != nil {
 		return Event{}, err
 	}
@@ -2125,6 +2129,7 @@ func (r *Relay) expireOutboxLocked(k string, now time.Time) {
 // targets and brings unread mailboxes to idle senders. A wake is not a hop.
 func (r *Relay) Run(ctx context.Context) {
 	go r.runFeedLoop(ctx)
+	go r.askForThreads(ctx)
 	t := time.NewTicker(Tick)
 	defer t.Stop()
 	for {

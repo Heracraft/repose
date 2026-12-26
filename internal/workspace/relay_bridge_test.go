@@ -1263,3 +1263,237 @@ func TestRelayBridgeLiveMCPBinarySpawnE2E(t *testing.T) {
 	t.Logf("LIVE MCP BINARY E2E PASSED: delegated=%s (branch=%s), planChild=%s, watched=%s (turn_ended=%s)",
 		sr.ThreadID, sr.Branch, planSR.ThreadID, watchSR.ThreadID, waitOut)
 }
+
+// TestSettledThreadKeepsTokenAndPIDUntilDeleted verifies DECISIONS I-2736
+// (reopened scenario): settling a thread omits it from guestd sync while
+// keeping its capability token and live agent PIDs in memory so reopening it
+// restores identity; deleting the thread prunes both.
+func TestSettledThreadKeepsTokenAndPIDUntilDeleted(t *testing.T) {
+	tmp := t.TempDir()
+	hooksSock := filepath.Join(tmp, "hooks.sock")
+
+	var mu sync.Mutex
+	var lastSync relay.WorkspaceSyncRequest
+	ln, err := net.Listen("unix", hooksSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/relay/workspace/sync" {
+			var req relay.WorkspaceSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			lastSync = req
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = hs.Serve(ln) }()
+	t.Cleanup(func() { _ = hs.Close(); _ = ln.Close() })
+
+	srv := NewServer(Config{
+		RepoRoot:      tmp,
+		HomeDir:       tmp,
+		ThreadsDir:    filepath.Join(tmp, "threads"),
+		AttachmentDir: filepath.Join(tmp, "att"),
+		Demo:          false,
+		Mode:          "local",
+	})
+	srv.hooksSocketPath = hooksSock
+	defer srv.Close()
+
+	ctx := context.Background()
+	localSlug := srv.fleet.LocalSlug()
+	th, err := srv.runner.CreateThread(ctx, localSlug, CreateThreadRequest{
+		Title: "Reopenable",
+		Agent: AgentClaude,
+		Model: "claude-opus-5-6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.relayBridge.TrackThreadPID(th.ID, 4242)
+	if !srv.relayBridge.SyncNow(ctx) {
+		t.Fatal("initial SyncNow returned false")
+	}
+	origTok := srv.relayBridge.TokenForThread(th.ID)
+	if origTok == "" {
+		t.Fatal("expected non-empty token")
+	}
+
+	// Settle the thread: omitted from sync, but token + PID stay retained.
+	settled := true
+	if _, err := srv.runner.UpdateThread(ctx, localSlug, th.ID, UpdateThreadRequest{Settled: &settled}); err != nil {
+		t.Fatal(err)
+	}
+	if !srv.relayBridge.SyncNow(ctx) {
+		t.Fatal("settled SyncNow returned false")
+	}
+	mu.Lock()
+	if len(lastSync.Peers) != 0 {
+		mu.Unlock()
+		t.Fatalf("settled thread should be omitted from sync, got %+v", lastSync.Peers)
+	}
+	mu.Unlock()
+
+	// Reopen the thread: same token and PID 4242 are sent back to guestd.
+	settled = false
+	if _, err := srv.runner.UpdateThread(ctx, localSlug, th.ID, UpdateThreadRequest{Settled: &settled}); err != nil {
+		t.Fatal(err)
+	}
+	if !srv.relayBridge.SyncNow(ctx) {
+		t.Fatal("reopened SyncNow returned false")
+	}
+	mu.Lock()
+	peers := append([]relay.WorkspacePeer(nil), lastSync.Peers...)
+	mu.Unlock()
+	if len(peers) != 1 || peers[0].ThreadID != th.ID || peers[0].Token != origTok || len(peers[0].ActivePIDs) != 1 || peers[0].ActivePIDs[0] != 4242 {
+		t.Fatalf("reopened peer lost token or PID: %+v (want token=%q pid=4242)", peers, origTok)
+	}
+
+	// Delete the thread: token and PID are pruned on next sync.
+	if err := srv.runner.DeleteThread(ctx, localSlug, th.ID); err != nil {
+		t.Fatal(err)
+	}
+	srv.relayBridge.SyncNow(ctx)
+	srv.relayBridge.mu.Lock()
+	_, hasTok := srv.relayBridge.tokens[th.ID]
+	_, hasPID := srv.relayBridge.activePIDs[th.ID]
+	srv.relayBridge.mu.Unlock()
+	if hasTok || hasPID {
+		t.Fatalf("deleted thread retained state: hasTok=%v hasPID=%v", hasTok, hasPID)
+	}
+}
+
+// TestReportTurnRetriesAfterSyncAndHealthQueryTriggersSync verifies DECISIONS
+// I-2736: a turn event that guestd rejects transiently is re-sent after a sync,
+// and GET /api/v1/health?relay_sync=1 triggers an immediate sync.
+func TestReportTurnRetriesAfterSyncAndHealthQueryTriggersSync(t *testing.T) {
+	origRetry := turnRetry
+	turnRetry = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { turnRetry = origRetry })
+
+	tmp := t.TempDir()
+	hooksSock := filepath.Join(tmp, "hooks.sock")
+
+	var mu sync.Mutex
+	syncCount := 0
+	turnAttempts := 0
+	syncCh := make(chan struct{}, 8)
+
+	ln, err := net.Listen("unix", hooksSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/relay/workspace/sync":
+			syncCount++
+			select {
+			case syncCh <- struct{}{}:
+			default:
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/relay/workspace/turn":
+			turnAttempts++
+			if turnAttempts == 1 {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = hs.Serve(ln) }()
+	t.Cleanup(func() { _ = hs.Close(); _ = ln.Close() })
+
+	srv := NewServer(Config{
+		RepoRoot:      tmp,
+		HomeDir:       tmp,
+		ThreadsDir:    filepath.Join(tmp, "threads"),
+		AttachmentDir: filepath.Join(tmp, "att"),
+		Demo:          false,
+		Mode:          "local",
+	})
+	srv.hooksSocketPath = hooksSock
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv.relayBridge.Start(ctx)
+
+	localSlug := srv.fleet.LocalSlug()
+	th, err := srv.runner.CreateThread(ctx, localSlug, CreateThreadRequest{
+		Title: "TurnRetry",
+		Agent: AgentClaude,
+		Model: "claude-opus-5-6",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !srv.relayBridge.SyncNow(ctx) {
+		t.Fatal("SyncNow failed")
+	}
+
+	// First /relay/workspace/turn returns 409; reportTurn re-syncs and retries.
+	mu.Lock()
+	syncsBefore := syncCount
+	mu.Unlock()
+	srv.relayBridge.reportTurn(ctx, relay.WorkspaceTurnEvent{
+		ThreadID: th.ID,
+		Kind:     "completed",
+		State:    sample.StateIdle,
+	})
+	mu.Lock()
+	gotAttempts := turnAttempts
+	gotSyncs := syncCount
+	mu.Unlock()
+	if gotAttempts != 2 {
+		t.Fatalf("turnAttempts = %d, want 2", gotAttempts)
+	}
+	if gotSyncs <= syncsBefore {
+		t.Fatalf("expected SyncNow before retry: before=%d after=%d", syncsBefore, gotSyncs)
+	}
+
+	// Drain syncCh then hit GET /api/v1/health?relay_sync=1.
+	for len(syncCh) > 0 {
+		<-syncCh
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/v1/health?relay_sync=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	select {
+	case <-syncCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("GET /api/v1/health?relay_sync=1 did not trigger a relay sync")
+	}
+}
+
+// TestDemoServerNeverConnectsToGuestdRelay verifies DECISIONS I-2736: a server
+// with Demo=true clears hooksSocketPath so demo threads can never reach a real
+// guestd relay even if NoGuestdRelay was not set explicitly.
+func TestDemoServerNeverConnectsToGuestdRelay(t *testing.T) {
+	tmp := t.TempDir()
+	srv := NewServer(Config{
+		RepoRoot:      tmp,
+		HomeDir:       tmp,
+		ThreadsDir:    filepath.Join(tmp, "threads"),
+		AttachmentDir: filepath.Join(tmp, "att"),
+		Demo:          true,
+		Mode:          "local",
+	})
+	defer srv.Close()
+	if srv.hooksSocketPath != "" {
+		t.Fatalf("demo server hooksSocketPath = %q, want empty", srv.hooksSocketPath)
+	}
+	if srv.relayBridge.SyncNow(context.Background()) {
+		t.Fatal("demo server SyncNow returned true, want false")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -47,6 +48,12 @@ func main() {
 		selfcheck         = flag.Bool("selfcheck", false, "Validate flags and server initialization without binding sockets or mutating disk")
 	)
 	flag.Parse()
+	// A word this program does not know must not start a daemon: an agent that
+	// tried `repose-workspace ls` got a second one, with demo threads (I-2736).
+	if flag.NArg() > 0 {
+		_, _ = fmt.Fprintf(os.Stderr, "repose-workspace: unknown command %q. The one command is goal: repose-workspace goal --help\n", flag.Arg(0))
+		os.Exit(2)
+	}
 
 	if *showVersion {
 		fmt.Printf("repose-workspace %s\n", version)
@@ -117,6 +124,13 @@ func main() {
 		srv.Close()
 		fmt.Printf("repose-workspace %s ok\n", version)
 		os.Exit(0)
+	}
+
+	// Two daemons on the same threads write over each other and fire each
+	// trigger twice.
+	if !*socketFD && strings.TrimSpace(*isolateDir) == "" && machineDaemonHere() {
+		_, _ = fmt.Fprintln(os.Stderr, "repose-workspace: Workspace already runs on this machine. To start another one beside it, pass --isolate-dir DIR.")
+		os.Exit(1)
 	}
 
 	// Adopt systemd socket activation first so invalid LISTEN_FDS/LISTEN_PID
@@ -219,7 +233,7 @@ func main() {
 
 		RepoRootPinned:       strings.TrimSpace(*repoPath) != "",
 		AgentLoginTmuxSocket: loginTmuxSocket,
-		NoGuestdRelay:        isolated != "",
+		NoGuestdRelay:        isolated != "" || (!loginSource.MachineSocket && machineSocketHere()),
 		WakeSocket:           wakeSocket,
 		HoldBin:              holdBin,
 		HoldDir:              holdDir,
@@ -427,6 +441,37 @@ func holderBeside() string {
 		return ""
 	}
 	return bin
+}
+
+// machineSocketHere reports whether this is a repose machine: systemd holds the
+// socket of the machine's own daemon.
+func machineSocketHere() bool {
+	fi, err := os.Lstat(workspace.MachineWorkspaceSocketPath)
+	return err == nil && fi.Mode()&os.ModeSocket != 0
+}
+
+// machineDaemonHere reports whether the machine's own daemon keeps its threads
+// in this process's home directory. A test with a HOME of its own shares
+// nothing with it.
+func machineDaemonHere() bool {
+	return machineSocketHere() && homeIsAccounts(os.Getenv("HOME"), "/etc/passwd", os.Getuid())
+}
+
+// homeIsAccounts reports whether home is the home directory passwd gives uid.
+func homeIsAccounts(home, passwd string, uid int) bool {
+	if strings.TrimSpace(home) == "" {
+		return false
+	}
+	b, err := os.ReadFile(passwd)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Split(line, ":"); len(f) >= 6 && f[2] == strconv.Itoa(uid) {
+			return filepath.Clean(home) == filepath.Clean(f[5])
+		}
+	}
+	return false
 }
 
 // resolveRelayBridgeSocket returns the explicit --relay-bridge-socket flag if

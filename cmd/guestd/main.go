@@ -75,6 +75,12 @@ func run() error {
 		return err
 	}
 
+	// A word guestd does not know must not start a second one: it would take the
+	// running one's hook socket away (DECISIONS I-2736).
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unknown command %q", fs.Arg(0))
+	}
+
 	// guestd must not compete with the agent for the guest's two to eight
 	// vCPUs; one thread is more than it needs (docs/workstreams/04-guestd.md).
 	if _, set := os.LookupEnv("GOMAXPROCS"); !set {

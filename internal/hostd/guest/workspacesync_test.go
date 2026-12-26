@@ -159,6 +159,36 @@ func TestWorkspaceSwapChunkedAndDowngradeProtection(t *testing.T) {
 	})
 }
 
+func TestWorkspaceSwapDoesNotDowngradeNewerBaseWithBuildMetadata(t *testing.T) {
+	signer := newWSTestSigner(t)
+	bin := bytes.Repeat([]byte("O"), 16*1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bin)
+	}))
+	defer srv.Close()
+
+	h := newHarnessWith(t, func(c *Config) {
+		c.WorkspaceArch = "x86_64"
+		c.WorkspaceDebounce = 25 * time.Millisecond
+		c.WorkspaceRetryBase = 30 * time.Millisecond
+	}, func(d *Deps) {
+		d.WorkspacePubKeyPEM = signer.pubPEM
+	})
+
+	// Base images embed "+<git-sha>" in repose-workspace's version string.
+	h.gopts.WorkspaceVersion = "2026.12.25.1+1152c15ccce1b3745fe520640058327336fcdb50"
+	h.gopts.WorkspaceSHA256 = "0000000000000000000000000000000000000000000000000000000000000002"
+	h.mustOK(cmd(h.erofsCreate(gid1, "2026.12.25.1", nil)))
+
+	rawOld, _, _ := signer.signedManifestJSON(t, "2026.12.23.1", srv.URL+"/old-amd64", bin, srv.URL+"/old-arm64", bin)
+	h.mustOK(wsCmd(rawOld, false, false))
+	time.Sleep(150 * time.Millisecond)
+
+	if v, _, stages, swaps := h.guestd(gid1).WorkspaceState(); v != h.gopts.WorkspaceVersion || stages != 0 || swaps != 0 {
+		t.Fatalf("unexpected downgrade of newer base with +sha metadata: ver=%s stages=%d swaps=%d", v, stages, swaps)
+	}
+}
+
 func TestWorkspaceSwapDeferredBusyRetriesOnAgentCompletedWithoutReStaging(t *testing.T) {
 	signer := newWSTestSigner(t)
 	bin := bytes.Repeat([]byte("B"), 300*1024) // 2 chunks

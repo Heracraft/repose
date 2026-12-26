@@ -113,7 +113,7 @@ In the app menu at the top of **Preview**, type a name or a port to find an app 
 
 ## Older machines
 
-Machines created before Workspace shipped prompt you to restart for the latest [base update](/docs/machine#base-updates). You restart an older base to get **Agent logins**.
+Machines from before Workspace prompt for a [base update](/docs/machine#base-updates) to get **Agent logins**.
 
 ::: tabs
 === Dashboard
@@ -126,10 +126,10 @@ $ repose restart todo-app
 
 ## Local daemon mode
 
-Run `repose-workspace` locally without control-plane auth:
+Run `repose-workspace` without control-plane auth:
 
 ```
 $ repose-workspace --mode=local --addr=127.0.0.1:4173
 ```
 
-`--demo=false` hides sample machines; `--idle-timeout=30m` exits when idle.
+`--demo=false` hides sample machines; `--idle-timeout=30m` exits idle; `--isolate-dir DIR` runs a second daemon on a repose machine.

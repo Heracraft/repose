@@ -1143,9 +1143,15 @@ func (s *Swapper) defaultProcessAlive(pid int) bool {
 }
 
 func (s *Swapper) defaultServiceState(ctx context.Context) (string, int, error) {
-	res, err := s.runner.Run(ctx, sysdep.RunSpec{
+	return ServiceState(ctx, s.paths, s.runner)
+}
+
+// ServiceState is what systemd says of repose-workspace.service: its state and
+// its main process, 0 when none runs.
+func ServiceState(ctx context.Context, paths sysdep.Paths, runner sysdep.Runner) (string, int, error) {
+	res, err := runner.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"systemctl", "show", serviceUnit, "-p", "ActiveState", "-p", "MainPID"},
-		Env:       sysdep.DevEnv(s.paths, "root"),
+		Env:       sysdep.DevEnv(paths, "root"),
 		MaxOutput: 4 << 10,
 	})
 	if err != nil {

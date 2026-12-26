@@ -1,11 +1,13 @@
 package relay
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/heracraft/repose/internal/agentproc"
 	"github.com/heracraft/repose/internal/guestd/sample"
@@ -38,6 +40,77 @@ var stopAt = map[string]bool{
 
 // agentNames are the agents a process may be (agentproc.Binaries).
 var agentNames = []string{"claude", "codex", "opencode", "gemini", "pi", "agy"}
+
+const noneAbove = "only an agent on this machine can use the agent relay, and repose found none above this process"
+
+// callerAgent resolves the caller against the agents of the machine, and
+// returns both. A process of the Workspace unit that no thread owns is not
+// taken at its word: guestd's thread list can be older than the thread (it
+// starts empty with guestd, and a sync can be lost), so the daemon is asked for
+// the list once and the caller is resolved again (I-2736). What identifies a
+// thread stays senderOfCaller's: this only makes the list current.
+func (r *Relay) callerAgent(ctx context.Context, caller Caller) (*sample.RelayAgent, []sample.RelayAgent, error) {
+	all := r.allAgents()
+	a, err := r.senderOfCaller(caller, all)
+	var ref *Refusal
+	if err != nil {
+		ref = AsRefusal(err)
+	}
+	unknown := ref != nil && ref.Code == CodeNoSender && !strings.HasPrefix(ref.Message, "nested ")
+	noThread := err == nil && a.ThreadID == "" && a.Terminal == "none" && !a.Trigger
+	if (!unknown && !noThread) || !r.inWorkspaceUnit(caller.PID) {
+		return a, all, err
+	}
+	r.mu.Lock()
+	pid, at := r.wsPID, r.wsSyncedAt
+	r.mu.Unlock()
+	if !r.recoverWorkspaceBridge(ctx, pid, at) {
+		if unknown && ref.Message == noneAbove {
+			err = refuseHint(CodeNoSender, "try again in a few seconds",
+				"repose does not know yet which Workspace thread this agent runs")
+		}
+		return a, all, err
+	}
+	all = r.allAgents()
+	a, err = r.senderOfCaller(caller, all)
+	return a, all, err
+}
+
+// askForThreads fetches the thread list of a Workspace daemon that already runs
+// when guestd starts. It starts none.
+func (r *Relay) askForThreads(ctx context.Context) {
+	if r.cfg.WorkspaceMainPID == nil || strings.TrimSpace(r.cfg.WorkspaceActivateSocket) == "" {
+		return
+	}
+	if _, err := os.Stat(r.cfg.WorkspaceActivateSocket); err != nil {
+		return
+	}
+	askCtx, cancel := context.WithTimeout(ctx, wsMainTimeout)
+	pid, err := r.cfg.WorkspaceMainPID(askCtx)
+	cancel()
+	if err != nil || pid <= 1 {
+		return
+	}
+	r.recoverWorkspaceBridge(ctx, 0, time.Time{})
+}
+
+// inWorkspaceUnit reports whether a process runs in the Workspace daemon's
+// unit, as each Workspace agent does. A tmux pane and an ssh session have
+// scopes of their own.
+func (r *Relay) inWorkspaceUnit(pid int) bool {
+	b, err := os.ReadFile(filepath.Join(r.cfg.ProcRoot, strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		for _, part := range strings.Split(line, "/") {
+			if part == workspaceUnit {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.RelayAgent, error) {
 	byProc := map[string]int{}
@@ -179,7 +252,7 @@ func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.
 		if found != nil {
 			return found, nil
 		}
-		return nil, refuse(CodeNoSender, "only an agent on this machine can use the agent relay, and repose found none above this process")
+		return nil, refuse(CodeNoSender, noneAbove)
 	}
 	// Under a process that serves several sessions, even when a window's
 	// agent is further up (a daemon its first TUI started): named only
@@ -328,7 +401,9 @@ func (r *Relay) verifyHookCaller(pid int, target sample.RelayAgent, all []sample
 //  1. When target.Proc is known, /proc/<sharedPID>/exe matches
 //     /proc/<targetPID>/exe (same device + inode).
 //  2. Otherwise (or additionally), /proc/<sharedPID>/exe resolves to a clean
-//     absolute path under /opt/repose/, /nix/store/, or /usr/ backed by a
+//     absolute path under /opt/repose/, /nix/store/, /usr/, the read-only
+//     base erofs mount (/run/repose/ro), or a read-only core layer version
+//     subtree (/var/lib/repose/services/.layer/versions/<ver>/) backed by a
 //     regular file owned by root (UID 0) that is not group- or world-writable.
 func (r *Relay) trustedSharedDaemonExe(sharedPID int, target sample.RelayAgent, exe string) bool {
 	sharedLink := filepath.Join(r.cfg.ProcRoot, strconv.Itoa(sharedPID), "exe")
@@ -349,14 +424,42 @@ func (r *Relay) trustedSharedDaemonExe(sharedPID int, target sample.RelayAgent, 
 	return isTrustedSystemExe(exe, fiShared)
 }
 
+const (
+	layerVersionsPrefix = "/var/lib/repose/services/.layer/versions/"
+	baseLowerMountRoot  = "/run/repose/ro"
+)
+
+func hasTrustedSystemExePrefix(exe string) bool {
+	if strings.HasPrefix(exe, "/opt/repose/") ||
+		strings.HasPrefix(exe, "/nix/store/") ||
+		strings.HasPrefix(exe, "/usr/") {
+		return true
+	}
+	// Read-only base erofs lower mount: core layer capture symlinks base-image
+	// binaries to /run/repose/ro/..., so /proc/<pid>/exe resolves there on rollback.
+	if sub, ok := strings.CutPrefix(exe, baseLowerMountRoot); ok && strings.HasPrefix(sub, "/") {
+		return strings.HasPrefix(sub, "/opt/repose/") || strings.HasPrefix(sub, "/usr/")
+	}
+	// Core layer store (/var/lib/repose/services/.layer/versions/<ver>/...):
+	// bind-mounted read-only by repose-layer. Restrict strictly to version
+	// subtrees under /usr/ or /opt/repose/ so .layer/edits/, .layer/blobs/,
+	// and /run/repose/rw/ are never trusted.
+	if rest, ok := strings.CutPrefix(exe, layerVersionsPrefix); ok {
+		ver, sub, ok := strings.Cut(rest, "/")
+		if !ok || ver == "" || ver == "." || ver == ".." {
+			return false
+		}
+		sub = "/" + sub
+		return strings.HasPrefix(sub, "/usr/") || strings.HasPrefix(sub, "/opt/repose/")
+	}
+	return false
+}
+
 func isTrustedSystemExe(exe string, fi os.FileInfo) bool {
 	if !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
 		return false
 	}
-	trustedPrefix := strings.HasPrefix(exe, "/opt/repose/") ||
-		strings.HasPrefix(exe, "/nix/store/") ||
-		strings.HasPrefix(exe, "/usr/")
-	if !trustedPrefix {
+	if !hasTrustedSystemExePrefix(exe) {
 		return false
 	}
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
