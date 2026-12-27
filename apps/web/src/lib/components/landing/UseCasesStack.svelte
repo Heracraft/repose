@@ -584,13 +584,14 @@
 		fill: var(--pic-ink);
 	}
 
-	/* 1.3: the question as Slack shows it. */
+	/* 1.3: the question as Slack shows it, harmonized to the unified Neutral Zinc ladder. */
 	.sk {
-		--sk-bg: #fff;
-		--sk-fg: #1d1c1d;
-		--sk-dim: #616061;
-		--sk-line: #dddddd;
-		--sk-soft: #f0f0f0;
+		--sk-bg: var(--hk-surface, #ffffff);
+		--sk-card: var(--hk-surface-2, #f4f4f5);
+		--sk-fg: var(--hk-text, #18181b);
+		--sk-dim: var(--hk-text-2, #52525b);
+		--sk-line: var(--hk-border, #e4e4e7);
+		--sk-soft: var(--hk-surface-2, #f4f4f5);
 		position: relative;
 		display: flex;
 		gap: 0.6rem;
@@ -600,26 +601,28 @@
 		border-radius: 8px;
 		background: var(--sk-bg);
 		color: var(--sk-fg);
-		font-family: Lato, 'Helvetica Neue', Helvetica, Arial, sans-serif;
+		font-family: var(--hk-font-sans);
 		font-size: 0.8125rem;
 		line-height: 1.4;
 	}
 	@media (prefers-color-scheme: dark) {
 		:global(:root:not(.light):not([data-theme='light'])) .sk {
-			--sk-bg: #1a1d21;
-			--sk-fg: #d1d2d3;
-			--sk-dim: #ababad;
-			--sk-line: #35373b;
-			--sk-soft: #2c2d30;
+			--sk-bg: #111113;
+			--sk-card: #18181b;
+			--sk-fg: #f4f4f5;
+			--sk-dim: #a1a1aa;
+			--sk-line: #27272a;
+			--sk-soft: #27272a;
 		}
 	}
 	:global(:root[data-theme='dark']) .sk,
 	:global(:root.dark) .sk {
-		--sk-bg: #1a1d21;
-		--sk-fg: #d1d2d3;
-		--sk-dim: #ababad;
-		--sk-line: #35373b;
-		--sk-soft: #2c2d30;
+		--sk-bg: #111113;
+		--sk-card: #18181b;
+		--sk-fg: #f4f4f5;
+		--sk-dim: #a1a1aa;
+		--sk-line: #27272a;
+		--sk-soft: #27272a;
 	}
 	.sk p {
 		margin: 0;
@@ -679,6 +682,7 @@
 		padding: 0.5rem 0.65rem;
 		border: 1px solid var(--sk-line);
 		border-radius: 6px;
+		background: var(--sk-card);
 	}
 	.sk-cf {
 		flex: none;
@@ -781,21 +785,24 @@
 	}
 	.blk.laid rect {
 		fill: var(--blk-fill);
-		stroke: var(--blk-fill);
+		stroke: var(--blk-edge);
 		stroke-dasharray: none;
 	}
 	.nm {
-		--blk-fill: var(--sh-light);
+		--blk-fill: #f4f4f5;
+		--blk-edge: #e4e4e7;
 	}
-	/* Dark: a filled block a step above the sandbox, not a light grey. */
+	/* Dark: clean one-step-up zinc surface (#18181b on #111113) with #27272a hairline (I-2623). */
 	@media (prefers-color-scheme: dark) {
 		:global(:root:not(.light):not([data-theme='light'])) .nm {
-			--blk-fill: var(--rule-strong);
+			--blk-fill: #18181b;
+			--blk-edge: #27272a;
 		}
 	}
 	:global(:root[data-theme='dark']) .nm,
 	:global(:root.dark) .nm {
-		--blk-fill: var(--rule-strong);
+		--blk-fill: #18181b;
+		--blk-edge: #27272a;
 	}
 	.blk.laid text {
 		opacity: 1;

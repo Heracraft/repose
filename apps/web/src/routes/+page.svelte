@@ -13,7 +13,6 @@
 	import { OWN_HARDWARE, PLANS } from '$lib/plans';
 	import PlanCells from '$lib/components/PlanCells.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
-	import CopyButton from '$lib/hk/CopyButton.svelte';
 	// import HeroVisual from '$lib/components/landing/HeroVisual.svelte';
 	import UseCasesStack from '$lib/components/landing/UseCasesStack.svelte';
 	import MacFigures from '$lib/components/landing/MacFigures.svelte';
@@ -21,6 +20,7 @@
 	import { MAC_DESIGN2_LIVE } from '$lib/data/mac-figures';
 	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
 	import AttachHub from '$lib/components/landing/AttachHub.svelte';
+	import VideoDemoDialog from '$lib/components/landing/VideoDemoDialog.svelte';
 	import ShareMeta from '$lib/components/ShareMeta.svelte';
 	import { homeJsonLd } from '$lib/seo';
 	// import { loadHero } from '$lib/components/landing/heroes';
@@ -36,6 +36,7 @@
 
 	/** GET /public/seats (I-290); undefined until it answers, and if it never does. */
 	let seats = $state<PublicSeats | undefined>(undefined);
+	let demoOpen = $state(false);
 
 	onMount(() => {
 		publicSeats()
@@ -115,34 +116,40 @@
 
 <main id="main" tabindex="-1" class="frame landing">
 	<section class="band hero hero--linear" aria-labelledby="hero-h">
-		<!-- Linear's hero composition (owner, 2026-11-29): a left headline, the
-		     lead with the ways in beside it, and the product itself under them,
-		     running past the fold. The product is the real dashboard, captured
-		     whole from the app with a made-up account's data. -->
+		<!-- Linear's hero composition: a left headline, the lead with the ways in
+		     beside it, and the real Workspace product stage running edge-to-edge
+		     under them in matched light and dark zinc themes. -->
 		<div class="lh-head">
 			<h1 class="hk-h1 lh-title" id="hero-h">
 				Zero-trust dev environments <span class="muted">for any agent</span>
 			</h1>
 			<div class="lh-row">
 				<p class="hk-lead lh-lead">
-					Delegate work end to end in isolated Linux microVMs with zero-trust cloud access,
-					schedules, and webhooks, on our cloud or your x86 server or Mac mini.
+					Run Claude Code, Codex, and your own CLIs in isolated Linux microVMs with snapshot undo,
+					scoped cloud grants, schedules, and webhooks, on our cloud or your x86 server or Mac mini.
 				</p>
 				<div class="lh-act">
 					<div class="hero-btns">
 						{@render authAction('Get started', 'Open the dashboard')}
-						<CopyButton text={INSTALL_COMMAND} label="Copy install command" size="lg" />
+						<a
+							class="hk-btn-secondary hk-btn-lg hk-btn--touch lh-dl"
+							href={resolve('/download')}>Download desktop</a
+						>
+						<button
+							type="button"
+							class="lh-demo"
+							onclick={() => (demoOpen = true)}
+							aria-haspopup="dialog"
+						>
+							<span class="lh-demo-play" aria-hidden="true"></span>
+							<span>51s demo</span>
+						</button>
 					</div>
 
 					<p class="hero-meta">
-						<span class="nw">{solo.trialDays} days free on cloud</span>
-						<span class="sep" aria-hidden="true">·</span>
-						<a class="meta-link nw" href="#pricing">14 days free on your own host (no card)</a>
-						<span class="sep" aria-hidden="true">·</span>
-						<!-- eslint-disable svelte/no-navigation-without-resolve -- external GitHub URL (lib/links) -->
-						<a class="meta-link nw" href={SOURCE_URL} target="_blank" rel="noreferrer">Apache 2.0</a
+						<a class="meta-link nw" href="#pricing"
+							>{solo.trialDays} days free on Solo (no card with GitHub)</a
 						>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</p>
 				</div>
 			</div>
@@ -150,31 +157,31 @@
 		<div class="lh-shot">
 			<img
 				class="lh-img lh-wide lh-light"
-				src="/landing/hero/linear/projects-light.webp"
-				width="1200"
-				height="723"
-				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 machine; one of them paused and two frozen."
+				src="/landing/workspace-hero-light.webp"
+				width="2048"
+				height="1180"
+				alt="Repose Workspace in light mode: multi-project sidebar with a frozen microVM, an active agent running Go tests and requesting a 1-hour scoped AWS S3 grant, and a live localhost:3000 app preview."
 				fetchpriority="high"
 			/>
 			<img
 				class="lh-img lh-wide lh-dark"
-				src="/landing/hero/linear/projects-dark.webp"
-				width="1200"
-				height="723"
+				src="/landing/workspace-hero-dark.webp"
+				width="2048"
+				height="1180"
 				alt=""
 			/>
 			<img
 				class="lh-img lh-phone lh-light"
-				src="/landing/hero/linear/projects-phone-light.webp"
-				width="390"
-				height="704"
+				src="/landing/workspace-mobile-light-clean.webp"
+				width="840"
+				height="940"
 				alt=""
 			/>
 			<img
 				class="lh-img lh-phone lh-dark"
-				src="/landing/hero/linear/projects-phone-dark.webp"
-				width="390"
-				height="704"
+				src="/landing/workspace-mobile-dark-clean.webp"
+				width="840"
+				height="940"
 				alt=""
 			/>
 		</div>
@@ -315,3 +322,5 @@
 		</div>
 	</section>
 </main>
+
+<VideoDemoDialog bind:open={demoOpen} />

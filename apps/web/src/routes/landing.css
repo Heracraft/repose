@@ -516,16 +516,13 @@ main.landing .plans .p-name {
 }
 .landing .hero-meta .meta-link {
 	color: var(--hk-text-2);
-	text-decoration: underline;
-	text-decoration-color: var(--hk-border-strong);
-	text-underline-offset: 3px;
-	transition:
-		color var(--hk-dur-fast) var(--hk-ease),
-		text-decoration-color var(--hk-dur-fast) var(--hk-ease);
+	text-decoration: none;
+	transition: color var(--hk-dur-fast) var(--hk-ease);
 }
 .landing .hero-meta .meta-link:hover {
 	color: var(--hk-text);
-	text-decoration-color: currentColor;
+	text-decoration: underline;
+	text-underline-offset: 3px;
 }
 
 .landing .hero-pane {
@@ -1229,74 +1226,109 @@ main.landing #pricing .hw-what a:hover {
 	padding-top: 0;
 }
 .landing .lh-head {
-	padding: 4.5rem 0 2.5rem;
+	padding: 2rem 0 1.5rem;
 }
 .landing .lh-title.hk-h1 {
 	max-width: 24ch;
 	margin: 0;
 	text-align: left;
-	font-size: clamp(2.5rem, 1.2rem + 4.2vw, 4.25rem);
-	line-height: 1.04;
-	letter-spacing: -0.02em;
+	font-size: clamp(2.125rem, 1.2rem + 3vw, 3.65rem);
+	line-height: 1.05;
+	letter-spacing: -0.025em;
 }
 .landing .lh-row {
 	display: flex;
 	flex-direction: column;
-	gap: 1.5rem;
-	margin-top: 1.5rem;
+	gap: 1.125rem;
+	margin-top: 1.125rem;
 }
 .landing .hero .lh-lead {
-	max-width: 38rem;
+	max-width: 36rem;
 	margin: 0;
+	font-size: 0.96875rem;
+	line-height: 1.52;
 }
 .landing .lh-act {
 	display: flex;
 	flex-direction: column;
 	align-items: flex-start;
-	gap: 0.875rem;
+	gap: 0.75rem;
 	min-width: 0;
 }
 .landing .lh-act .hero-btns {
-	gap: 0.75rem;
+	gap: 0.625rem;
 }
 .landing .lh-act .hero-meta {
 	margin: 0;
 }
+.landing .lh-demo {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	min-height: 2.75rem;
+	padding: 0 0.875rem;
+	border: 1px solid transparent;
+	border-radius: var(--hk-radius);
+	background: transparent;
+	font-family: var(--hk-font-sans);
+	font-size: 0.875rem;
+	font-weight: 500;
+	color: var(--hk-text);
+	cursor: pointer;
+	transition:
+		background-color var(--hk-dur-fast) var(--hk-ease),
+		border-color var(--hk-dur-fast) var(--hk-ease);
+}
+.landing .lh-demo:hover {
+	background: var(--hk-hover);
+	border-color: var(--hk-border);
+}
+.landing .lh-demo:focus-visible {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: 2px;
+}
+.landing .lh-demo-play {
+	width: 0;
+	height: 0;
+	border-top: 5px solid transparent;
+	border-bottom: 5px solid transparent;
+	border-left: 8px solid var(--hk-accent);
+	flex: none;
+}
 @media (min-width: 1024px) {
 	.landing .lh-head {
-		padding: 6.5rem 0 3.5rem;
+		padding: 2.5rem 0 1.75rem;
 	}
 	.landing .lh-row {
 		flex-direction: row;
 		align-items: flex-end;
 		justify-content: space-between;
-		gap: 3rem;
+		gap: 2.5rem;
 	}
 	.landing .lh-act {
 		flex: none;
-		align-items: flex-end;
+		align-items: flex-start;
 	}
 }
 
-/* The product window: the real dashboard, wider than the text column, cut
-   by the fold and fading out at its foot. */
+/* The product window: real Workspace, full width across the ruled sheet,
+   matched to the unified Dashboard + Workspace zinc palette in both schemes. */
 .landing .lh-shot {
 	position: relative;
 	margin-inline: calc(-1 * var(--edge));
-	max-height: 34rem;
+	max-height: 44rem;
 	overflow: hidden;
 	border: 1px solid var(--hk-border);
 	border-bottom: 0;
-	border-radius: 16px 16px 0 0;
-	/* A step off the page, as Linear frames its app: padding round the
-	   dashboard and a faint tint, so the product reads apart from the hero. */
-	padding: 0.75rem 0.75rem 0;
-	background: color-mix(in srgb, var(--hk-text) 7%, var(--hk-bg));
+	border-radius: 14px 14px 0 0;
+	padding: 0.625rem 0.625rem 0;
+	background: var(--stage);
 	box-shadow:
-		inset 0 1px 0 color-mix(in srgb, var(--hk-text) 6%, transparent),
+		inset 0 1px 0 var(--stage-top),
 		0 -24px 80px -48px rgb(0 0 0 / 0.35);
-	mask-image: linear-gradient(#000 70%, transparent);
-	-webkit-mask-image: linear-gradient(#000 70%, transparent);
+	mask-image: linear-gradient(#000 90%, transparent);
+	-webkit-mask-image: linear-gradient(#000 90%, transparent);
 }
 .landing .lh-img {
 	display: block;
@@ -1304,7 +1336,7 @@ main.landing #pricing .hw-what a:hover {
 	height: auto;
 	border: 1px solid var(--hk-border);
 	border-bottom: 0;
-	border-radius: 9px 9px 0 0;
+	border-radius: 8px 8px 0 0;
 }
 .landing .lh-dark,
 .landing .lh-phone {
@@ -1318,18 +1350,22 @@ main.landing #pricing .hw-what a:hover {
 		display: block;
 	}
 }
-:root[data-theme='dark'] .landing .lh-wide.lh-light {
+:root[data-theme='dark'] .landing .lh-wide.lh-light,
+:root.dark .landing .lh-wide.lh-light {
 	display: none;
 }
-:root[data-theme='dark'] .landing .lh-wide.lh-dark {
+:root[data-theme='dark'] .landing .lh-wide.lh-dark,
+:root.dark .landing .lh-wide.lh-dark {
 	display: block;
 }
 @media (max-width: 719.98px) {
 	.landing .lh-shot {
-		max-height: 26rem;
+		max-height: 29rem;
 		margin-inline: 0;
 		padding: 0.5rem 0.5rem 0;
 		border-radius: 12px 12px 0 0;
+		mask-image: linear-gradient(#000 92%, transparent);
+		-webkit-mask-image: linear-gradient(#000 92%, transparent);
 	}
 	.landing .lh-wide {
 		display: none !important;
@@ -1345,10 +1381,12 @@ main.landing #pricing .hw-what a:hover {
 			display: block;
 		}
 	}
-	:root[data-theme='dark'] .landing .lh-phone.lh-light {
+	:root[data-theme='dark'] .landing .lh-phone.lh-light,
+	:root.dark .landing .lh-phone.lh-light {
 		display: none;
 	}
-	:root[data-theme='dark'] .landing .lh-phone.lh-dark {
+	:root[data-theme='dark'] .landing .lh-phone.lh-dark,
+	:root.dark .landing .lh-phone.lh-dark {
 		display: block;
 	}
 }
@@ -1357,8 +1395,17 @@ main.landing #pricing .hw-what a:hover {
 	.landing .lh-act .hero-btns {
 		width: 100%;
 	}
-	.landing .lh-act .hero-btns > * {
-		flex: 1 1 100%;
-		justify-content: center;
+}
+@media (max-width: 639.98px) {
+	.landing .lh-dl {
+		display: none;
+	}
+	.landing .lh-act .hero-btns {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+	.landing .lh-demo {
+		border-color: var(--hk-border);
+		background: var(--hk-surface);
 	}
 }
