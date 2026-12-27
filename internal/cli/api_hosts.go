@@ -59,6 +59,9 @@ type Host struct {
 	HostdVersion    string      `json:"hostd_version,omitempty"`
 	LastUpdate      *HostUpdate `json:"last_update,omitempty"`
 	UpdateHoldUntil *time.Time  `json:"update_hold_until,omitempty"`
+	// Freeze is whether a Linux host saves machines' memory (DECISIONS
+	// I-2722); nil from a Mac and from an older host or api.
+	Freeze *HostFreeze `json:"freeze,omitempty"`
 	LastHeartbeatAt *time.Time  `json:"last_heartbeat_at"`
 	RegisteredAt    *time.Time  `json:"registered_at"`
 	CreatedAt       time.Time   `json:"created_at"`

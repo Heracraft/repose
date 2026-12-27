@@ -17,7 +17,7 @@ import (
 
 const (
 	Version     = "v1"
-	DefaultTTL  = 15 * time.Minute
+	DefaultTTL  = 60 * time.Minute
 	MaxTTL      = 60 * time.Minute
 	MinKeyBytes = 32
 
@@ -133,6 +133,38 @@ func (s *Signer) Sign(claims Claims, ttl time.Duration) (string, time.Time, erro
 }
 
 func (s *Signer) Verify(token string, now time.Time) (Claims, error) {
+	claims, err := s.verifyMACAndDecode(token)
+	if err != nil {
+		return Claims{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if now.Unix() >= claims.Exp {
+		return Claims{}, ErrExpired
+	}
+	if err := validateClaims(claims); err != nil {
+		return Claims{}, err
+	}
+	return claims, nil
+}
+
+// VerifyAllowExpired verifies the token's MAC and claim validity without
+// checking expiry. Callers use it only to confirm that an expired Referer
+// token belongs to the same (ProjectID, Port) as a freshly minted cookie token
+// during silent background refresh (DECISIONS I-2750).
+func (s *Signer) VerifyAllowExpired(token string) (Claims, error) {
+	claims, err := s.verifyMACAndDecode(token)
+	if err != nil {
+		return Claims{}, err
+	}
+	if err := validateClaims(claims); err != nil {
+		return Claims{}, err
+	}
+	return claims, nil
+}
+
+func (s *Signer) verifyMACAndDecode(token string) (Claims, error) {
 	if s == nil || len(s.key) < MinKeyBytes {
 		return Claims{}, ErrUnconfigured
 	}
@@ -171,15 +203,6 @@ func (s *Signer) Verify(token string, now time.Time) (Claims, error) {
 	}
 	if claims.Exp <= 0 {
 		return Claims{}, ErrInvalidClaim
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if now.Unix() >= claims.Exp {
-		return Claims{}, ErrExpired
-	}
-	if err := validateClaims(claims); err != nil {
-		return Claims{}, err
 	}
 	return claims, nil
 }

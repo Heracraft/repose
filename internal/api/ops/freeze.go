@@ -103,7 +103,7 @@ func (e *Engine) WaitFreezePreflight(ctx context.Context, projectID, opID uuid.U
 			return nil, err
 		}
 		if op.State == "error" {
-			return op, FreezeOpError(projectID, op)
+			return op, e.FreezeOpError(ctx, projectID, op)
 		}
 		if op.State == "done" {
 			return op, nil
@@ -145,7 +145,7 @@ func (e *Engine) WaitFreezePreflight(ctx context.Context, projectID, opID uuid.U
 }
 
 // FreezeOpError converts a failed KindFreeze op into a *FreezeRefused.
-func FreezeOpError(projectID uuid.UUID, op *store.Op) error {
+func (e *Engine) FreezeOpError(ctx context.Context, projectID uuid.UUID, op *store.Op) error {
 	if op == nil || op.State != "error" {
 		return nil
 	}
@@ -155,7 +155,7 @@ func FreezeOpError(projectID uuid.UUID, op *store.Op) error {
 		return &FreezeRefused{
 			ProjectID: projectID,
 			WhyNot:    msg,
-			Message:   freezeRefusalMessage(msg),
+			Message:   freezeRefusalMessage(msg, e.ownHostName(ctx, projectID)),
 		}
 	}
 	if msg == "" {
@@ -188,17 +188,31 @@ func (e *Engine) Freeze(ctx context.Context, projectID uuid.UUID, reason string)
 		return FreezeOutcome{}, err
 	}
 	if op.State == "error" {
-		return FreezeOutcome{}, FreezeOpError(projectID, op)
+		return FreezeOutcome{}, e.FreezeOpError(ctx, projectID, op)
 	}
 	already, _ := op.Result["already_frozen"].(bool)
 	atF, _ := op.Result["at"].(float64)
 	return FreezeOutcome{AlreadyFrozen: already, At: int64(atF)}, nil
 }
 
-func freezeRefusalMessage(why string) string {
+// ownHostName is the account's own host that a project runs on, for a
+// sentence that names a command on it.
+func (e *Engine) ownHostName(ctx context.Context, projectID uuid.UUID) string {
+	name := "NAME"
+	_ = e.pool.QueryRow(ctx, "select h.name from projects p join hosts h on h.id = p.host_id where p.id = $1 and h.owner_account_id is not null", projectID).Scan(&name) // a host of repose's own gets none of these sentences
+	return name
+}
+
+func freezeRefusalMessage(why, host string) string {
 	switch why {
 	case "no_key":
 		return "this host cannot freeze machines because no encryption key is configured"
+	case "no_tpm":
+		return host + " has no TPM chip, so anyone with its disk could read what a frozen machine had in memory, secrets included; `repose host set " + host + " --freeze on` freezes machines there anyway"
+	case "no_tools":
+		return host + " lacks a package that freezing needs; run repose's installer on it again"
+	case "off":
+		return "you turned freezing off on " + host + "; `repose host set " + host + " --freeze on` turns it on"
 	case "no_room":
 		return "this host's disk pool has no room for a freeze save right now"
 	case "too_large":

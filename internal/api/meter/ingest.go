@@ -313,7 +313,7 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 // FreezeHolds are the words GuestSample.freeze_held may carry (ENG-402,
 // DECISIONS I-2022): why a machine resting paused past the freeze line
 // is not frozen.
-var FreezeHolds = map[string]bool{"webhook": true, "no_key": true, "too_large": true, "no_room": true, "failed": true}
+var FreezeHolds = map[string]bool{"webhook": true, "no_key": true, "too_large": true, "no_room": true, "failed": true, "off": true, "no_tpm": true, "no_tools": true}
 
 // FreezeHeld is the sample's freeze_held to keep: one of FreezeHolds, on
 // a paused resting minute only; nil otherwise, as from a hostd older

@@ -170,11 +170,21 @@ func notFrozenLine(p *Project) string {
 	if !resting(p) || frozenTier(p) {
 		return ""
 	}
+	host := p.HostName
+	if host == "" {
+		host = "its host"
+	}
 	switch p.Resting.NotFrozen {
 	case "webhook":
 		return "paused, not frozen: it has a webhook URL, so repose keeps it paused."
 	case "no_key":
 		return "paused, not frozen: its host can't encrypt a saved memory, so repose keeps it paused."
+	case "no_tpm":
+		return "paused, not frozen: " + host + " has no TPM chip, so you decide whether to freeze there: `repose host set " + host + " --freeze on`."
+	case "no_tools":
+		return "paused, not frozen: " + host + " lacks a package. Run repose's installer on it again."
+	case "off":
+		return "paused, not frozen: you turned freezing off on " + host + "."
 	case "too_large":
 		return "paused, not frozen: its memory takes over a minute to save on this host."
 	case "no_room":

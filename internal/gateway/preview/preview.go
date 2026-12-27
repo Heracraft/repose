@@ -10,7 +10,9 @@ package preview
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -39,18 +41,33 @@ const (
 	// CookieName stores the active preview token for root-relative subresources
 	// and WebSocket upgrades (e.g. Vite HMR) loaded from an embedded preview.
 	CookieName = "repose_preview_token"
+	// RefreshPath is handled directly at the edge to rotate repose_preview_token
+	// without dialing the guest or remounting the embedded preview iframe (DECISIONS I-2750).
+	RefreshPath = "/_repose_preview_refresh"
 
 	// DefaultIdleTimeout closes idle preview WebSockets after this duration.
 	DefaultIdleTimeout = 10 * time.Minute
-	// DefaultMaxWSLifetime is the hard cap on any preview WebSocket session.
+	// DefaultMaxWSLifetime is the hard cap on any preview WebSocket or HTTP stream session.
 	DefaultMaxWSLifetime = 4 * time.Hour
 	// DefaultMaxBytes caps bytes transferred by a single preview request or WebSocket.
 	DefaultMaxBytes int64 = 256 << 20
 
-	maxRequestBodyBytes   int64 = 64 << 20
-	dialTimeout                 = 10 * time.Second
-	wsHandshakeTimeout          = 15 * time.Second
-	responseHeaderTimeout       = 30 * time.Second
+	maxRequestBodyBytes int64 = 64 << 20
+	// dialTimeout bounds opening a single guest direct-tcpip stream on Proxy.transport
+	// and proxyWebSocket.
+	dialTimeout = 10 * time.Second
+	// wsHandshakeTimeout bounds reading the upstream 101 response during proxyWebSocket.
+	wsHandshakeTimeout = 15 * time.Second
+	// responseHeaderTimeout bounds waiting for initial upstream HTTP response headers
+	// on Proxy.transport (covers slow Next.js/Vite cold compiles and slow API calls).
+	responseHeaderTimeout = 60 * time.Second
+	// idleConnTimeout bounds idle upstream keep-alive connections held in Proxy.transport,
+	// staying below webhook.IdleReuse (30s) so idle SSH sessions reap cleanly.
+	idleConnTimeout = 20 * time.Second
+	// httpsCacheTTL remembers that a guest port serves TLS so subsequent requests do not
+	// pay a plain-HTTP probe round trip (DECISIONS I-2750).
+	httpsCacheTTL   = 60 * time.Second
+	maxHTTPSTargets = 1024
 )
 
 // Target is a parsed legacy preview host: the guest port and the label that
@@ -137,6 +154,14 @@ type DedicatedGuestDialer interface {
 	DialGuestPortDedicated(ctx context.Context, projectID, login, guestIP string, port int) (net.Conn, error)
 }
 
+// ProjectPinner is optionally implemented by a GuestDialer (such as
+// *gateway.Gateway) to pin a project's pooled SSH client while an HTTP or SSE
+// preview request is in flight so idle cache sweeps cannot sever streaming
+// responses (DECISIONS I-2750).
+type ProjectPinner interface {
+	PinProject(projectID string) (release func())
+}
+
 // ProxyConfig configures the Option A1 edge preview proxy.
 type ProxyConfig struct {
 	Signer         *previewtoken.Signer // nil = fail-closed (503 disabled page)
@@ -149,17 +174,45 @@ type ProxyConfig struct {
 	MaxBytes       int64         // optional; defaults to DefaultMaxBytes
 }
 
-// Proxy verifies signed preview tokens offline and proxies HTTP/1.1 and
-// WebSocket traffic to the target guest loopback port (DECISIONS I-2087).
+// Proxy verifies signed preview tokens offline and proxies HTTP/1.1, HTTP/2,
+// SSE, and WebSocket traffic to the target guest loopback port (DECISIONS I-2087, I-2750).
 type Proxy struct {
 	signer         *previewtoken.Signer
 	dial           GuestDialer
 	frameAncestors string
+	allowedOrigins map[string]struct{}
 	log            *slog.Logger
 	clock          func() time.Time
 	idleTimeout    time.Duration
 	maxWSLifetime  time.Duration
 	maxBytes       int64
+
+	transport *http.Transport
+
+	httpsMu      sync.RWMutex
+	httpsTargets map[string]time.Time
+}
+
+type dialClaimsKey struct{}
+
+func dialPoolAddr(claims previewtoken.Claims) string {
+	return net.JoinHostPort(claims.ProjectID+"."+claims.GuestIP, strconv.Itoa(claims.Port))
+}
+
+func targetSchemeKey(claims previewtoken.Claims) string {
+	return claims.ProjectID + "|" + claims.GuestIP + "|" + strconv.Itoa(claims.Port)
+}
+
+func parseAllowedOrigins(frameAncestors string) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, field := range strings.Fields(frameAncestors) {
+		u, err := url.Parse(field)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			continue
+		}
+		out[strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host)] = struct{}{}
+	}
+	return out
 }
 
 // NewProxy constructs an Option A1 isolated preview proxy.
@@ -188,16 +241,101 @@ func NewProxy(cfg ProxyConfig) *Proxy {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
-	return &Proxy{
+	p := &Proxy{
 		signer:         cfg.Signer,
 		dial:           cfg.Dial,
 		frameAncestors: fa,
+		allowedOrigins: parseAllowedOrigins(fa),
 		log:            log,
 		clock:          clock,
 		idleTimeout:    idle,
 		maxWSLifetime:  maxWSLifetime,
 		maxBytes:       maxBytes,
+		httpsTargets:   make(map[string]time.Time),
 	}
+	p.transport = &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			claims, ok := ctx.Value(dialClaimsKey{}).(previewtoken.Claims)
+			if !ok || addr != dialPoolAddr(claims) {
+				return nil, errors.New("preview dial target mismatch")
+			}
+			dctx, cancel := context.WithTimeout(ctx, dialTimeout)
+			defer cancel()
+			return p.dial.DialGuestPort(dctx, claims.ProjectID, claims.Login, claims.GuestIP, claims.Port)
+		},
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       idleConnTimeout,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		TLSClientConfig: &tls.Config{
+			// Loopback-only connection to a self-signed dev server inside the
+			// tenant's guest over authenticated WireGuard + Host-CA-pinned SSH.
+			InsecureSkipVerify: true, //nolint:gosec
+		},
+	}
+	return p
+}
+
+func (p *Proxy) isAllowedAncestorOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return false
+	}
+	_, ok := p.allowedOrigins[strings.ToLower(u.Scheme)+"://"+strings.ToLower(u.Host)]
+	return ok
+}
+
+func (p *Proxy) isTargetHTTPS(claims previewtoken.Claims) bool {
+	key := targetSchemeKey(claims)
+	now := p.now()
+	p.httpsMu.RLock()
+	exp, ok := p.httpsTargets[key]
+	p.httpsMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		p.httpsMu.Lock()
+		if cur, exists := p.httpsTargets[key]; exists && !now.Before(cur) {
+			delete(p.httpsTargets, key)
+		}
+		p.httpsMu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (p *Proxy) markTargetHTTPS(claims previewtoken.Claims) {
+	key := targetSchemeKey(claims)
+	now := p.now()
+	p.httpsMu.Lock()
+	for k, exp := range p.httpsTargets {
+		if !now.Before(exp) {
+			delete(p.httpsTargets, k)
+		}
+	}
+	if len(p.httpsTargets) >= maxHTTPSTargets {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, exp := range p.httpsTargets {
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(p.httpsTargets, oldestKey)
+		}
+	}
+	p.httpsTargets[key] = now.Add(httpsCacheTTL)
+	p.httpsMu.Unlock()
+}
+
+func (p *Proxy) clearTargetHTTPS(claims previewtoken.Claims) {
+	key := targetSchemeKey(claims)
+	p.httpsMu.Lock()
+	delete(p.httpsTargets, key)
+	p.httpsMu.Unlock()
 }
 
 func (p *Proxy) now() time.Time {
@@ -247,13 +385,30 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := p.now()
-	tok, subpath, fromPathPrefix, needsSlashRedirect := extractTokenAndPath(r)
+	tok, subpath, fromPathPrefix, fromReferer, needsSlashRedirect := extractTokenAndPath(r)
 	if tok == "" {
 		p.writeErrorPage(w, http.StatusUnauthorized, expiredPage)
 		return
 	}
 
 	claims, err := p.signer.Verify(tok, start)
+	if err != nil && fromReferer && errors.Is(err, previewtoken.ErrExpired) {
+		// An embedded iframe stays on its initial /p/<oldTok>/ URL after a
+		// silent background cookie refresh. Allow continuity only when the
+		// expired Referer token has a valid MAC and the refreshed cookie
+		// carries a valid non-expired token for the exact same (ProjectID, Port).
+		if oldClaims, oldErr := p.signer.VerifyAllowExpired(tok); oldErr == nil {
+			if c, cerr := r.Cookie(CookieName); cerr == nil && c.Value != "" {
+				if cookieClaims, verr := p.signer.Verify(c.Value, start); verr == nil &&
+					cookieClaims.ProjectID == oldClaims.ProjectID &&
+					cookieClaims.Port == oldClaims.Port {
+					claims = cookieClaims
+					tok = c.Value
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		p.log.Info("preview token rejected", "event", "preview_auth_fail", "status", http.StatusUnauthorized)
 		p.writeErrorPage(w, http.StatusUnauthorized, expiredPage)
@@ -271,6 +426,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if fromPathPrefix && subpath == RefreshPath {
+		p.serveRefreshCookie(w, r, claims, tok, start)
+		return
+	}
+
 	if isWebSocketUpgrade(r) {
 		p.proxyWebSocket(w, r, claims, subpath, start)
 		return
@@ -279,24 +439,53 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.proxyHTTP(w, r, claims, tok, subpath, fromPathPrefix, start)
 }
 
+func (p *Proxy) serveRefreshCookie(w http.ResponseWriter, r *http.Request, claims previewtoken.Claims, tok string, now time.Time) {
+	p.setSecurityHeaders(w.Header())
+	w.Header().Set("Cache-Control", "no-store")
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && p.isAllowedAncestorOrigin(origin) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Add("Vary", "Origin")
+	}
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	maxAge := int(claims.Exp - now.Unix())
+	if maxAge < 1 {
+		maxAge = 1
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // extractTokenAndPath resolves the preview token and upstream subpath.
 //
 // Paths under /p/<token>/... carry the token directly. Non-/p/ paths (such as
 // root-relative assets, /@vite/client, and HMR WebSockets) extract the token
 // from the Referer header's /p/<token>/... prefix first, then fall back to the
 // repose_preview_token cookie.
-func extractTokenAndPath(r *http.Request) (token, subpath string, fromPathPrefix, needsSlashRedirect bool) {
+func extractTokenAndPath(r *http.Request) (token, subpath string, fromPathPrefix, fromReferer, needsSlashRedirect bool) {
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/p/") {
 		rest := path[len("/p/"):]
 		tok, tail, hasSlash := strings.Cut(rest, "/")
 		if tok == "" {
-			return "", "", true, false
+			return "", "", true, false, false
 		}
 		if !hasSlash {
-			return tok, "/", true, true
+			return tok, "/", true, false, true
 		}
-		return tok, "/" + tail, true, false
+		return tok, "/" + tail, true, false, false
 	}
 
 	if path == "" {
@@ -304,13 +493,13 @@ func extractTokenAndPath(r *http.Request) (token, subpath string, fromPathPrefix
 	}
 	if ref := r.Header.Get("Referer"); ref != "" {
 		if refTok := tokenFromReferer(ref); refTok != "" {
-			return refTok, path, false, false
+			return refTok, path, false, true, false
 		}
 	}
 	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" {
-		return c.Value, path, false, false
+		return c.Value, path, false, false, false
 	}
-	return "", path, false, false
+	return "", path, false, false, false
 }
 
 func tokenFromReferer(ref string) string {
@@ -384,7 +573,7 @@ func rewritePreviewLocation(loc, tok string, port int) string {
 		return prefix + trimmed
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
 		return loc
 	}
 	host := strings.ToLower(u.Hostname())
@@ -408,11 +597,61 @@ func rewritePreviewLocation(loc, tok string, port int) string {
 	return out
 }
 
-func sanitizeRequestHeaders(h http.Header, targetHost string) {
-	h.Del("Referer")
+func rewriteSameOriginReferer(rawRef, incomingHost, scheme, targetHost string) string {
+	if rawRef == "" || incomingHost == "" {
+		return ""
+	}
+	u, err := url.Parse(rawRef)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if !strings.EqualFold(stripDefaultPort(u.Host), stripDefaultPort(incomingHost)) {
+		return ""
+	}
+	cleanPath := u.Path
+	if strings.HasPrefix(cleanPath, "/p/") {
+		rest := cleanPath[len("/p/"):]
+		if _, tail, hasSlash := strings.Cut(rest, "/"); hasSlash {
+			cleanPath = "/" + tail
+		} else {
+			cleanPath = "/"
+		}
+	}
+	if cleanPath == "" {
+		cleanPath = "/"
+	}
+	out := scheme + "://" + targetHost + cleanPath
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
+}
+
+func stripDefaultPort(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if strings.HasSuffix(h, ":443") {
+		return strings.TrimSuffix(h, ":443")
+	}
+	if strings.HasSuffix(h, ":80") {
+		return strings.TrimSuffix(h, ":80")
+	}
+	return h
+}
+
+func sanitizeRequestHeaders(h http.Header, incomingHost, scheme, targetHost string) {
+	if scheme == "" {
+		scheme = "http"
+	}
+	rewrittenRef := rewriteSameOriginReferer(h.Get("Referer"), incomingHost, scheme, targetHost)
+	if rewrittenRef != "" {
+		h.Set("Referer", rewrittenRef)
+	} else {
+		h.Del("Referer")
+	}
 	h.Del("Host")
+	h.Set("X-Forwarded-Proto", "https")
 	if h.Get("Origin") != "" {
-		h.Set("Origin", "http://"+targetHost)
+		h.Set("Origin", scheme+"://"+targetHost)
 	}
 	stripReposeCookies(h)
 }
@@ -446,29 +685,63 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims preview
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	}
 
+	maxLifetime := p.maxWSLifetime
+	if claims.Exp > 0 {
+		untilExp := time.Unix(claims.Exp, 0).Sub(start)
+		if untilExp <= 0 {
+			p.writeErrorPage(w, http.StatusUnauthorized, expiredPage)
+			return
+		}
+		if maxLifetime <= 0 || untilExp < maxLifetime {
+			maxLifetime = untilExp
+		}
+	}
+
+	if pinner, ok := p.dial.(ProjectPinner); ok {
+		release := pinner.PinProject(claims.ProjectID)
+		defer release()
+	}
+
+	// Clear sideServer's 60s/90s read/write deadlines after token verification
+	// so authenticated SSE and streaming HTTP responses survive past 90s while
+	// still bounded by token expiry / maxWSLifetime (DECISIONS I-2750).
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	_ = rc.SetReadDeadline(time.Time{})
+
+	streamCtx := r.Context()
+	var cancelStream context.CancelFunc
+	if maxLifetime > 0 {
+		streamCtx, cancelStream = context.WithTimeout(streamCtx, maxLifetime)
+		defer cancelStream()
+	}
+	streamCtx = context.WithValue(streamCtx, dialClaimsKey{}, claims)
+	r = r.WithContext(streamCtx)
+
 	targetHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(claims.Port))
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			dctx, cancel := context.WithTimeout(ctx, dialTimeout)
-			defer cancel()
-			return p.dial.DialGuestPort(dctx, claims.ProjectID, claims.Login, claims.GuestIP, claims.Port)
-		},
-		DisableKeepAlives:     true,
-		ResponseHeaderTimeout: responseHeaderTimeout,
+	poolHost := dialPoolAddr(claims)
+	incomingHost := r.Host
+	initialScheme := "http"
+	if p.isTargetHTTPS(claims) {
+		initialScheme = "https"
 	}
 
 	var statusCode int
 	rp := &httputil.ReverseProxy{
-		Transport:     transport,
+		Transport: &schemeFallbackRoundTripper{
+			proxy:      p,
+			claims:     claims,
+			targetHost: targetHost,
+		},
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.Out.URL.Scheme = "http"
-			pr.Out.URL.Host = targetHost
+			pr.Out.URL.Scheme = initialScheme
+			pr.Out.URL.Host = poolHost
 			pr.Out.URL.Path = subpath
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = r.URL.RawQuery
 			pr.Out.Host = targetHost
-			sanitizeRequestHeaders(pr.Out.Header, targetHost)
+			sanitizeRequestHeaders(pr.Out.Header, incomingHost, initialScheme, targetHost)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			statusCode = resp.StatusCode
@@ -527,6 +800,127 @@ func (p *Proxy) proxyHTTP(w http.ResponseWriter, r *http.Request, claims preview
 	)
 }
 
+type schemeFallbackRoundTripper struct {
+	proxy      *Proxy
+	claims     previewtoken.Claims
+	targetHost string
+}
+
+func (rt *schemeFallbackRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := rt.proxy.transport.RoundTrip(req)
+	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+
+	if req.URL.Scheme == "http" {
+		shouldTryHTTPS := false
+		if err != nil && replayable && isLikelyHTTPSMismatchErr(err) {
+			shouldTryHTTPS = true
+		} else if err == nil && replayable && resp.StatusCode == http.StatusBadRequest && isHTTPToHTTPS400(resp) {
+			_ = resp.Body.Close()
+			shouldTryHTTPS = true
+		}
+		if shouldTryHTTPS {
+			retryReq, rerr := cloneRequestWithScheme(req, "https", rt.targetHost)
+			if rerr == nil {
+				resp2, err2 := rt.proxy.transport.RoundTrip(retryReq)
+				if err2 == nil {
+					rt.proxy.markTargetHTTPS(rt.claims)
+					return resp2, nil
+				}
+				if err == nil {
+					return nil, err2
+				}
+			}
+		}
+		return resp, err
+	}
+
+	if req.URL.Scheme == "https" && err != nil && replayable && isHTTPResponseToHTTPSClientErr(err) {
+		rt.proxy.clearTargetHTTPS(rt.claims)
+		retryReq, rerr := cloneRequestWithScheme(req, "http", rt.targetHost)
+		if rerr == nil {
+			return rt.proxy.transport.RoundTrip(retryReq)
+		}
+	}
+	return resp, err
+}
+
+func cloneRequestWithScheme(req *http.Request, scheme, targetHost string) (*http.Request, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = scheme
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		clone.Body = body
+	}
+	if clone.Header.Get("Origin") != "" {
+		clone.Header.Set("Origin", scheme+"://"+targetHost)
+	}
+	if ref := clone.Header.Get("Referer"); ref != "" {
+		if strings.HasPrefix(ref, "http://"+targetHost) {
+			clone.Header.Set("Referer", scheme+"://"+strings.TrimPrefix(ref, "http://"))
+		} else if strings.HasPrefix(ref, "https://"+targetHost) {
+			clone.Header.Set("Referer", scheme+"://"+strings.TrimPrefix(ref, "https://"))
+		}
+	}
+	return clone, nil
+}
+
+func isLikelyHTTPSMismatchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "malformed http response") ||
+		strings.Contains(msg, "malformed http status code") ||
+		strings.Contains(msg, "malformed http version")
+}
+
+func isHTTPResponseToHTTPSClientErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http response to https client") ||
+		strings.Contains(msg, "first record does not look like a tls handshake")
+}
+
+// isHTTPToHTTPS400 checks if a 400 Bad Request body is a server telling us
+// plain HTTP was sent to an HTTPS port (Go net/http, nginx, Caddy, Apache).
+// Non-matching 400 bodies are restored intact.
+func isHTTPToHTTPS400(resp *http.Response) bool {
+	if resp == nil || resp.Body == nil {
+		return false
+	}
+	peek, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if err != nil && len(peek) == 0 {
+		return false
+	}
+	lower := strings.ToLower(string(peek))
+	if strings.Contains(lower, "http request to an https") ||
+		strings.Contains(lower, "http request was sent to https") ||
+		strings.Contains(lower, "plain http request was sent to https") ||
+		strings.Contains(lower, "speaking plain http to an ssl-enabled") {
+		return true
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{
+		Reader: io.MultiReader(bytes.NewReader(peek), resp.Body),
+		Closer: resp.Body,
+	}
+	return false
+}
+
 func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims previewtoken.Claims, subpath string, start time.Time) {
 	maxLifetime := p.maxWSLifetime
 	if claims.Exp > 0 {
@@ -565,6 +959,12 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims pr
 	}
 	defer func() { _ = guestConn.Close() }()
 
+	useTLS := p.isTargetHTTPS(claims)
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+	}
+
 	targetHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(claims.Port))
 	upReq := r.Clone(context.Background())
 	upReq.Proto = "HTTP/1.1"
@@ -576,7 +976,7 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims pr
 		Path:     subpath,
 		RawQuery: r.URL.RawQuery,
 	}
-	sanitizeRequestHeaders(upReq.Header, targetHost)
+	sanitizeRequestHeaders(upReq.Header, r.Host, scheme, targetHost)
 
 	// Enforce a bounded handshake timeout via timer because SSH direct-tcpip
 	// channels do not implement SetDeadline.
@@ -594,6 +994,21 @@ func (p *Proxy) proxyWebSocket(w http.ResponseWriter, r *http.Request, claims pr
 		handshakeMu.Lock()
 		handshakeDone = true
 		handshakeMu.Unlock()
+	}
+
+	if useTLS {
+		tlsConn := tls.Client(guestConn, &tls.Config{
+			// Loopback-only TLS connection to a self-signed dev server inside the guest.
+			InsecureSkipVerify: true, //nolint:gosec
+		})
+		if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+			stopHandshakeTimer()
+			p.clearTargetHTTPS(claims)
+			body := fmt.Sprintf("<!doctype html>\n<title>Preview error</title>\n<h1>WebSocket upgrade failed</h1>\n<p>Port %d did not complete the TLS WebSocket handshake.</p>\n", claims.Port)
+			p.writeErrorPage(w, http.StatusBadGateway, body)
+			return
+		}
+		guestConn = tlsConn
 	}
 
 	if err := upReq.Write(guestConn); err != nil {

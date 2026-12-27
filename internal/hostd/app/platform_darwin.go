@@ -317,6 +317,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 			return vzpark.Session{LoggedIn: true, OnConsole: true}
 		}
 		s.ReadsLocked = locked.works.Load()
+		s.SavesLocked = s.ReadsLocked
 		return s
 	}
 	ld := &launchd.Launchd{

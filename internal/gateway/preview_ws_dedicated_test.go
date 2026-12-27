@@ -170,3 +170,106 @@ func TestPreviewWebSocketSurvivesWebhookCacheSweepAndClosesDedicatedSSH(t *testi
 		t.Fatalf("open SSH conns after WS close = %d, want 0 (leaked dedicated SSH client)", got)
 	}
 }
+
+// TestPreviewHTTPStreamSurvivesWebhookCacheSweepAndReleasesWhenDone proves
+// DECISIONS I-2750: Gateway.PinProject protects a project's pooled SSH client
+// from webhookConnCache.sweep() while an HTTP/SSE preview stream is active,
+// and releases it to sweep cleanly once the stream finishes.
+func TestPreviewHTTPStreamSurvivesWebhookCacheSweepAndReleasesWhenDone(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+
+	var openSSH atomic.Int32
+	origDial := h.gw.cfg.Dial
+	h.gw.cfg.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := origDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		openSSH.Add(1)
+		return &trackedConn{Conn: nc, onClose: func() { openSSH.Add(-1) }}, nil
+	}
+
+	releaseChunk2 := make(chan struct{})
+	chunk1Sent := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: first\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(chunk1Sent)
+		<-releaseChunk2
+		_, _ = io.WriteString(w, "data: second\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+	_, portStr, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 20)
+	}
+	signer, err := previewtoken.NewSigner(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := signer.Sign(previewtoken.Claims{
+		ProjectID: h.project.ID,
+		Login:     h.login,
+		GuestIP:   h.project.GuestIP,
+		Port:      port,
+	}, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy := preview.NewProxy(preview.ProxyConfig{
+		Signer: signer,
+		Dial:   h.gw,
+	})
+	edgeSrv := httptest.NewServer(proxy)
+	defer edgeSrv.Close()
+
+	res, err := http.Get(edgeSrv.URL + "/p/" + tok + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-chunk1Sent
+	if got := openSSH.Load(); got != 1 {
+		t.Fatalf("open SSH conns during SSE = %d, want 1", got)
+	}
+
+	// Advance clock past webhook.IdleReuse (30s) and sweep while SSE is active.
+	h.offset.Add(int64(webhook.IdleReuse.Seconds()) + 5)
+	h.gw.webhookConns.sweep()
+	if got := openSSH.Load(); got != 1 {
+		t.Fatalf("open SSH conns after sweep during active SSE = %d, want 1", got)
+	}
+
+	// Finish stream and read remaining body.
+	close(releaseChunk2)
+	body, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		t.Fatalf("SSE read after sweep failed: %v", err)
+	}
+	if !strings.Contains(string(body), "data: first") || !strings.Contains(string(body), "data: second") {
+		t.Fatalf("SSE body = %q, want both chunks", string(body))
+	}
+
+	// Once the request returns and idle window elapses, sweep closes the pooled SSH client.
+	h.offset.Add(int64(webhook.IdleReuse.Seconds()) + 5)
+	h.gw.webhookConns.sweep()
+	deadline := time.Now().Add(2 * time.Second)
+	for openSSH.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := openSSH.Load(); got != 0 {
+		t.Fatalf("open SSH conns after idle post-SSE sweep = %d, want 0", got)
+	}
+}

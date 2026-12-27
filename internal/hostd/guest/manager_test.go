@@ -58,9 +58,9 @@ func TestEveryCommandKindIsHandled(t *testing.T) {
 	// (I-1702), 24 before UpdateConnectors (I-1860), 25 before
 	// SetUpdateHold (I-2066), 26 before SetWorkspaceBinary (I-2096),
 	// 27 before PrefetchBase (I-2108), 28 before FreezeGuest (I-2581),
-	// 29 before SetLayer (I-2688).
-	if seen != 30 {
-		t.Fatalf("expected 30 commands in the contract, saw %d", seen)
+	// 29 before SetLayer (I-2688), 30 before SetHostFreeze (I-2722).
+	if seen != 31 {
+		t.Fatalf("expected 31 commands in the contract, saw %d", seen)
 	}
 }
 

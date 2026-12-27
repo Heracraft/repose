@@ -336,3 +336,57 @@ func TestFreshSSEPublishesFirstZeroToOnePortTransition(t *testing.T) {
 		t.Fatalf("timed out waiting for ports.updated SSE event for port %d on fresh connection", appPort)
 	}
 }
+
+func TestProbeCandidateHTTPDetectsSelfSignedHTTPSAndPreviewProxiesIt(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/go" {
+			http.Redirect(w, r, fmt.Sprintf("https://localhost:%d/app", r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr).Port), http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<!doctype html><title>HTTPS Dev App</title><h1>secure ok</h1>")
+	}))
+	defer tlsSrv.Close()
+
+	tlsPort := tlsSrv.Listener.Addr().(*net.TCPAddr).Port
+	cand := &portCandidate{
+		port:  ListeningPort{Port: tlsPort, Host: "127.0.0.1"},
+		hasV4: true,
+	}
+	probeCandidateHTTP(context.Background(), cand)
+	if !cand.port.HTTPOK || cand.port.Title != "HTTPS Dev App" {
+		t.Fatalf("HTTPS probe got %+v, want HTTPOK=true Title='HTTPS Dev App'", cand.port)
+	}
+
+	ps := NewPreviewServer("http://127.0.0.1:4174", nil)
+	minted, err := ps.Mint("kanali", tlsPort)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	previewTS := httptest.NewServer(ps)
+	defer previewTS.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(previewTS.URL + "/p/" + minted.Token + "/")
+	if err != nil {
+		t.Fatalf("GET HTTPS preview: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "secure ok") {
+		t.Fatalf("HTTPS preview response = %d %q", resp.StatusCode, string(body))
+	}
+
+	redir, err := client.Get(previewTS.URL + "/p/" + minted.Token + "/go")
+	if err != nil {
+		t.Fatalf("GET HTTPS preview redirect: %v", err)
+	}
+	_ = redir.Body.Close()
+	if gotLoc := redir.Header.Get("Location"); gotLoc != "/p/"+minted.Token+"/app" {
+		t.Fatalf("HTTPS redirect Location = %q, want /p/%s/app", gotLoc, minted.Token)
+	}
+}

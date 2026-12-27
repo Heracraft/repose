@@ -26,6 +26,7 @@
 		deleteHost,
 		restartHost,
 		getHostOp,
+		setHostFreeze,
 		setHostUpdateHold,
 		clearHostUpdateHold
 	} from '$lib/api/client';
@@ -44,6 +45,7 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import { notAnsweringSince } from '$lib/answering';
 	import { restTier } from '$lib/frozen';
+	import { freezeNote, freezeTo, freezeWarning } from '$lib/hostFreeze';
 	import { pollUntilDone } from '$lib/poll';
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -118,6 +120,11 @@
 	let colCount = $derived(hasDisk ? 7 : 6);
 	let confirmingHost = $derived(live.find((h) => h.id === confirming));
 	let restartingHost = $derived(live.find((h) => h.id === restartFor));
+	/** The host whose freeze question is open, and the answer it would give (I-2722). */
+	let freezeFor = $state<{ id: string; to: 'on' | 'off' } | undefined>(undefined);
+	let freezing = $state(false);
+	let freezeError = $state<string | undefined>(undefined);
+	let freezeHost = $derived(live.find((h) => h.id === freezeFor?.id));
 	let holdingHost = $derived(live.find((h) => h.id === holdFor));
 
 	/** Hosts seen still installing on this page, and the ones of them
@@ -273,6 +280,28 @@
 		holdFor = undefined;
 		holdError = undefined;
 		void focusAfterRender(`host-hold-${id}`);
+	}
+
+	async function onFreeze(h: OwnedHost, to: 'on' | 'off') {
+		if (freezing) return;
+		freezing = true;
+		freezeError = undefined;
+		try {
+			const res = await setHostFreeze(h.id, to);
+			freezeFor = undefined;
+			if (hosts) {
+				const nextFreeze = res?.freeze ?? (h.freeze ? { ...h.freeze, choice: to } : undefined);
+				if (nextFreeze) {
+					hosts = hosts.map((x) => (x.id === h.id ? { ...x, freeze: nextFreeze } : x));
+				}
+			}
+			await load();
+			void focusAfterRender(`host-freeze-${h.id}`);
+		} catch (err) {
+			freezeError = withPeriod(errorText(err, `Could not change ${h.name}.`));
+		} finally {
+			freezing = false;
+		}
 	}
 
 	function hasHold(h: OwnedHost): boolean {
@@ -767,6 +796,25 @@
 												onclick={() => openHold(h.id)}>Hold updates…</button
 											>
 										{/if}
+										{#if freezeTo(h)}
+											<button
+												type="button"
+												id={`host-freeze-${h.id}`}
+												class="hk-btn-ghost hk-btn-sm"
+												aria-haspopup="dialog"
+												aria-label={freezeTo(h) === 'on'
+													? `Turn on freezing on ${h.name}…`
+													: `Turn off freezing on ${h.name}…`}
+												onclick={() => {
+													confirming = undefined;
+													restartFor = undefined;
+													holdFor = undefined;
+													freezeError = undefined;
+													freezeFor = { id: h.id, to: freezeTo(h)! };
+												}}
+												>{freezeTo(h) === 'on' ? 'Turn on freezing…' : 'Turn off freezing…'}</button
+											>
+										{/if}
 										{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
 											<button
 												type="button"
@@ -860,6 +908,13 @@
 										<p class="restarted" role="status" data-testid="host-restarted">
 											{restarted[h.id]}
 										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if freezeNote(h)}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" data-testid="host-freeze-note">{freezeNote(h)}</p>
 									</td>
 								</tr>
 							{/if}
@@ -1053,6 +1108,31 @@
 			</div>
 		</div>
 	</Dialog>
+{/if}
+
+{#if freezeHost && freezeFor}
+	<ConfirmDialog
+		open={!!freezeHost}
+		title={freezeFor.to === 'on'
+			? `Freeze idle machines on ${freezeHost.name}?`
+			: `Stop freezing machines on ${freezeHost.name}?`}
+		description={freezeWarning(freezeHost, freezeFor.to)}
+		confirmLabel={freezeFor.to === 'on' ? 'Turn on' : 'Turn off'}
+		tone="primary"
+		busy={freezing}
+		busyLabel="Saving…"
+		testid="confirm-freeze-host"
+		onconfirm={() => freezeHost && freezeFor && onFreeze(freezeHost, freezeFor.to)}
+		onclose={() => {
+			const id = freezeFor?.id;
+			freezeFor = undefined;
+			if (id) void focusAfterRender(`host-freeze-${id}`);
+		}}
+	>
+		{#if freezeError}
+			<p class="hk-field-error" role="alert" data-testid="host-freeze-error">{freezeError}</p>
+		{/if}
+	</ConfirmDialog>
 {/if}
 
 {#if restartingHost}

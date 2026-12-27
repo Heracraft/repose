@@ -2,8 +2,10 @@ package workspace
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,9 +22,10 @@ import (
 )
 
 const (
-	previewTokenTTL   = 30 * time.Minute
-	previewCookieName = "repose_preview_token"
-	maxPreviewTokens  = 256
+	previewTokenTTL    = 60 * time.Minute
+	previewCookieName  = "repose_preview_token"
+	previewRefreshPath = "/_repose_preview_refresh"
+	maxPreviewTokens   = 256
 )
 
 type previewToken struct {
@@ -84,7 +87,11 @@ func NewPreviewServer(origin string, isExcludedFn func(port int) bool) *PreviewS
 			},
 			MaxIdleConns:          64,
 			IdleConnTimeout:       60 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			TLSClientConfig: &tls.Config{
+				// Loopback-only connection to a local self-signed dev server (DECISIONS I-2750).
+				InsecureSkipVerify: true, //nolint:gosec
+			},
 		},
 	}
 }
@@ -211,7 +218,39 @@ func (p *PreviewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	entry, ok := p.lookup(tok)
 	if !ok {
-		http.Error(w, "preview token expired or unknown", http.StatusNotFound)
+		// Allow an expired Referer token to continue seamlessly when the
+		// isolated preview cookie carries a fresh valid token.
+		if !fromPrefix {
+			if c, err := r.Cookie(previewCookieName); err == nil && c.Value != "" {
+				if cookieEntry, cok := p.lookup(c.Value); cok {
+					entry = cookieEntry
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			http.Error(w, "preview token expired or unknown", http.StatusNotFound)
+			return
+		}
+	}
+
+	if fromPrefix && subPath == previewRefreshPath {
+		w.Header().Set("Cache-Control", "no-store")
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if u, err := url.Parse(origin); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Add("Vary", "Origin")
+			}
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     previewCookieName,
+			Value:    entry.Token,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -226,7 +265,7 @@ func (p *PreviewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy := &httputil.ReverseProxy{
-		Transport:     p.transport,
+		Transport:     &localHTTPSFallbackTransport{base: p.transport},
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
@@ -357,7 +396,7 @@ func rewriteLocalPreviewLocation(loc, tok string, port int) string {
 		return prefix + trimmed
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
 		return loc
 	}
 	host := strings.ToLower(u.Hostname())
@@ -409,4 +448,57 @@ func stripWorkspaceCookies(req *http.Request) {
 		}
 		req.AddCookie(c)
 	}
+}
+
+type localHTTPSFallbackTransport struct {
+	base *http.Transport
+}
+
+func (t *localHTTPSFallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	if req.URL.Scheme != "http" || !replayable {
+		return resp, err
+	}
+	shouldRetry := false
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(msg, "malformed http") {
+			shouldRetry = true
+		}
+	} else if resp.StatusCode == http.StatusBadRequest && resp.Body != nil {
+		peek, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if isPlainHTTPToHTTPSHint(peek) {
+			_ = resp.Body.Close()
+			shouldRetry = true
+		} else {
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peek), resp.Body),
+				Closer: resp.Body,
+			}
+		}
+	}
+	if !shouldRetry {
+		return resp, err
+	}
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = "https"
+	if req.GetBody != nil {
+		body, berr := req.GetBody()
+		if berr != nil {
+			return resp, err
+		}
+		clone.Body = body
+	}
+	resp2, err2 := t.base.RoundTrip(clone)
+	if err2 == nil {
+		return resp2, nil
+	}
+	if err == nil {
+		return nil, err2
+	}
+	return resp, err
 }

@@ -145,6 +145,9 @@ describe('PreviewInspector host preview resolution', () => {
 		expect(mintSpy).toHaveBeenCalledWith('kanali', 5173);
 		const iframe = target.querySelector<HTMLIFrameElement>('iframe.ws-preview-iframe');
 		expect(iframe?.getAttribute('src')).toBe('https://preview.repose.run/p/v1.tok/');
+		expect(iframe?.getAttribute('sandbox')).toContain('allow-modals');
+		expect(iframe?.getAttribute('sandbox')).toContain('allow-popups-to-escape-sandbox');
+		expect(iframe?.getAttribute('allow')).toContain('clipboard-write');
 
 		const externalLink = target.querySelector<HTMLAnchorElement>(
 			'a[aria-label="Open preview in new tab"]'
@@ -156,6 +159,63 @@ describe('PreviewInspector host preview resolution', () => {
 			'_blank',
 			'noopener,noreferrer'
 		);
+	});
+
+	it('silently rotates expiring web preview cookies without remounting the iframe and offers Browser/Desktop fallbacks in the port menu', async () => {
+		const mintSpy = vi
+			.spyOn(api, 'mintPreview')
+			.mockResolvedValueOnce({
+				url: 'https://preview.repose.run/p/v1.initial/',
+				token: 'v1.initial',
+				expires_at: new Date(Date.now() + 120_000).toISOString()
+			})
+			.mockResolvedValueOnce({
+				url: 'https://preview.repose.run/p/v1.refreshed/',
+				token: 'v1.refreshed',
+				expires_at: new Date(Date.now() + 3_600_000).toISOString()
+			});
+		const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+
+		instance = mount(PreviewInspector, { target });
+		await settleMicrotasks();
+
+		const initialIframe = target.querySelector<HTMLIFrameElement>('iframe.ws-preview-iframe');
+		expect(initialIframe?.getAttribute('src')).toBe('https://preview.repose.run/p/v1.initial/');
+
+		// Trigger tab return while inside the 5-minute silent refresh lead window.
+		Object.defineProperty(document, 'visibilityState', {
+			configurable: true,
+			value: 'visible'
+		});
+		document.dispatchEvent(new Event('visibilitychange'));
+		await settleMicrotasks();
+
+		expect(mintSpy).toHaveBeenCalledTimes(2);
+		expect(fetchSpy).toHaveBeenCalledWith(
+			'https://preview.repose.run/p/v1.refreshed/_repose_preview_refresh',
+			expect.objectContaining({ credentials: 'include' })
+		);
+		// Same iframe node stays mounted (no SPA state wipe), while pop-out href uses the fresh token.
+		const afterIframe = target.querySelector<HTMLIFrameElement>('iframe.ws-preview-iframe');
+		expect(afterIframe).toBe(initialIframe);
+		const externalLink = target.querySelector<HTMLAnchorElement>(
+			'a[aria-label="Open preview in new tab"]'
+		);
+		expect(externalLink?.getAttribute('href')).toBe('https://preview.repose.run/p/v1.refreshed/');
+
+		// Port menu exposes Open in Browser and Desktop app fallback links on web.
+		const trigger = target.querySelector<HTMLButtonElement>('button.ws-port-trigger');
+		expect(trigger).not.toBeNull();
+		trigger!.click();
+		flushSync();
+		const browserBtn = Array.from(target.querySelectorAll<HTMLButtonElement>('.ws-port-foot button')).find(
+			(b) => b.textContent?.includes('Browser')
+		);
+		expect(browserBtn).not.toBeUndefined();
+		const desktopLink = target.querySelector<HTMLAnchorElement>('.ws-port-foot a');
+		expect(desktopLink?.getAttribute('href')).toBe('https://repose.run/docs/desktop');
+		browserBtn!.click();
+		expect(mockStore.openBrowser).toHaveBeenCalledTimes(1);
 	});
 
 	it('loads local localhost:PORT/path on desktop host without token minting and stays reachable when health.mode is local', async () => {

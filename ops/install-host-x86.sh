@@ -1200,7 +1200,7 @@ select_units() {
   else
     units=(systemd-networkd.service repose-nftables.service repose-fault-around.service repose-zram.service
       repose-guests-slice.service repose-guest-pool.service repose-images-volume.service repose-snapshots-volume.service repose-launcher-join.service
-      repose-host-net.service repose-register.service hostd.service
+      repose-host-net.service repose-register.service hostd.service repose-guest-park.service
       repose-snapshot.timer repose-wg-watchdog.timer)
   fi
   if [ -z "${hostd_binary:-}" ]; then
@@ -2896,8 +2896,9 @@ WantedBy=multi-user.target
 REPOSE_HOST_FILE
   install_file 0644 /etc/systemd/system/repose-guest-park.service <<'REPOSE_HOST_FILE'
 # Park running guests before the host shuts down (DECISIONS I-652, I-1386;
-# nix/hosts/park.nix). Enabled only where hostd.env turns the park on: the
-# Mac appliance, whose launcher wraps the image keys. Its ExecStop runs at
+# nix/hosts/park.nix). Enabled on the Mac appliance and on an x86 server its
+# user owns, where hostd says at each shutdown whether it may (DECISIONS
+# I-1386, I-2722). Its ExecStop runs at
 # shutdown before any guest stops (the guest@, virtiofsd@ and
 # virtiofsd-auth@ drop-ins order them before it). TimeoutStopSec is the
 # park deadline plus 150 s (park.nix).
@@ -3963,8 +3964,8 @@ else
   else
     systemctl start hostd.service
   fi
+  systemctl start repose-guest-park.service
   if [ "$fleet" = 1 ]; then
-    systemctl start repose-guest-park.service
     systemctl start prometheus-node-exporter.service || true
     systemctl start fluent-bit.service || true
     systemctl start repose-kernel-check.service || true

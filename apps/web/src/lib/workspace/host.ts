@@ -547,6 +547,14 @@ export const webHost: WorkspaceHost = {
 		if (this.previewTarget === 'local') {
 			return handleLocalhostMarkdownLink(this, url, event, actions);
 		}
+		const localTarget = parseLocalhostPreviewUrl(url);
+		if (localTarget && !event.metaKey && !event.ctrlKey && actions?.openPortPreview) {
+			actions.openPortPreview(localTarget.port, {
+				path: localTarget.path || undefined,
+				userPicked: true
+			});
+			return true;
+		}
 		return false;
 	},
 

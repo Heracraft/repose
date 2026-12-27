@@ -48,7 +48,11 @@ let
           "images/hostd-bundle/host/etc/repose/channel.pub"
           "images/hostd-bundle/host/bin/repose-wg-watchdog"
           "images/hostd-bundle/host/systemd/repose-wg-watchdog.service"
-          "images/hostd-bundle/host/systemd/repose-wg-watchdog.timer" ];
+          "images/hostd-bundle/host/systemd/repose-wg-watchdog.timer"
+          "images/hostd-bundle/host/systemd/repose-guest-park.service"
+          "images/hostd-bundle/host/systemd/guest@.service.d/10-repose.conf"
+          "images/hostd-bundle/host/systemd/virtiofsd@.service.d/10-repose.conf"
+          "images/hostd-bundle/host/systemd/virtiofsd-auth@.service.d/10-repose.conf" ];
   };
 
   bufTemplate = pkgs.writeText "buf.gen.nix.yaml" (builtins.toJSON {

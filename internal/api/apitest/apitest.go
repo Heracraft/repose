@@ -26,6 +26,7 @@ import (
 	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/hostmgr"
+	"github.com/heracraft/repose/internal/api/hostupdate"
 	"github.com/heracraft/repose/internal/api/meter"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/ops"
@@ -76,8 +77,9 @@ type Harness struct {
 	// Connectors is the account's connectors (DECISIONS I-1834), on the
 	// fake proxy ConnProxy, ungated. Its tick does not run unless a test
 	// drives it (Connectors.Tick).
-	Connectors *connectors.Service
-	ConnProxy  *connproxy.Fake
+	Connectors  *connectors.Service
+	ConnProxy   *connproxy.Fake
+	HostUpdates *hostupdate.Service
 
 	engine       atomic.Pointer[ops.Engine]
 	saysCancel   context.CancelFunc
@@ -165,6 +167,7 @@ func New(t *testing.T, o Options) *Harness {
 	}
 	h.Questions.Grants = h.Connectors
 	h.Events.SetConnectorAuth(h.Connectors.GuestAuthFailed)
+	h.HostUpdates = &hostupdate.Service{Pool: pool, Send: h.HostMgr, Log: log, ChannelCacheTTL: -1, Interval: 50 * time.Millisecond}
 	h.HostMgr.SetHandlers(hostmgr.Handlers{
 		Hello: func(ctx context.Context, hostID uuid.UUID, hl *hostdv1.Hello) error {
 			if f := h.helloHook.Load(); f != nil {
@@ -177,9 +180,16 @@ func New(t *testing.T, o Options) *Harness {
 			}
 			h.Resting.OnHello(ctx, hostID, hl)
 			h.Connectors.OnHello(ctx, hostID)
+			h.HostUpdates.OnHello(ctx, hostID, hl)
 			return nil
 		},
+		Heartbeat: func(ctx context.Context, hostID uuid.UUID, hb *hostdv1.Heartbeat) {
+			h.HostUpdates.OnHeartbeat(ctx, hostID, hb)
+		},
 		Result: func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result) {
+			if h.HostUpdates.OnResult(ctx, hostID, r) {
+				return
+			}
 			if h.Resting.OnResult(ctx, hostID, r) {
 				return
 			}

@@ -531,14 +531,21 @@ type Emitter interface {
 
 // Deps are the host facilities, all behind interfaces with fakes.
 type Deps struct {
-	State   *state.DB
-	LVM     lvm.LVM
-	Mount   mount.Mounter
-	View    storeview.View
-	Net     hnet.Net
-	Systemd systemd.Systemd
-	CH      ch.Client
-	Guestd  vsockclient.Dialer
+	// PoolFile reports, for a thin pool that is a file, what is free on the
+	// disk it lies on and how much of the file has no blocks there yet
+	// (DECISIONS I-2722); nil on a pool with a device of its own.
+	PoolFile func() (free, unwritten uint64, ok bool)
+	// HeartbeatKick asks the stream to send a Heartbeat right away when host
+	// state (such as freeze_state) changes outside the periodic tick.
+	HeartbeatKick func()
+	State    *state.DB
+	LVM      lvm.LVM
+	Mount    mount.Mounter
+	View     storeview.View
+	Net      hnet.Net
+	Systemd  systemd.Systemd
+	CH       ch.Client
+	Guestd   vsockclient.Dialer
 	// Nix, Roots and View are the Nix machinery: nil Nix (and View, and
 	// a Roots with no Dir) on a host with --nix-mode=off or no nix on
 	// PATH, which then answers nix_unsupported for a Nix guest
@@ -736,6 +743,8 @@ type worker struct {
 type Manager struct {
 	cfg Config
 	d   Deps
+	// ownRate is how fast a server of the account's own saves (I-2722).
+	ownRate saveRate
 	// cutPark, in tests, ends a park as a hostd killed at that point
 	// would: at "snapshot" (the snapshot written, the VM still paused) or
 	// "stopped" (the hypervisor gone, the image not closed). Nil outside
@@ -967,7 +976,7 @@ func New(cfg Config, d Deps) (*Manager, error) {
 		d.Log = obs.Nop(obs.ComponentHostd)
 	}
 	m := &Manager{
-		cfg: cfg, d: d,
+		cfg: cfg, d: d, ownRate: saveRate{path: filepath.Join(cfg.Park.RestRecordDir, ".rate")},
 		workers: map[string]*worker{}, inflight: map[string]bool{}, inflightTarget: map[string]string{}, parkMu: make(chan struct{}, 1),
 		restingNow: map[string]*state.Resting{}, timerWakes: map[string]*time.Timer{}, freezeHolds: map[string]freezeHold{},
 		restDiscard: map[string]chan struct{}{}, retryDiscard: map[string]bool{},
@@ -1407,6 +1416,9 @@ func (m *Manager) Hello() *hostdv1.Hello {
 		h.Features = append(h.Features, connectors.FeatureForward, connectors.FeatureGitHubRelay)
 	}
 	m.updateHello(h)
+	if h.FreezeState, h.FreezeChoice, h.FreezeTpm = m.hostFreeze(); h.FreezeState != "" {
+		h.Features = append(h.Features, FeatureHostFreeze)
+	}
 	gs, _ := m.d.State.ListGuests() // an unreadable table yields an empty Hello; the api reconciles from later samples
 	for _, g := range gs {
 		gst := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.SystemClosure, BaseVersion: g.BaseVersion}
@@ -1460,6 +1472,7 @@ func (m *Manager) Heartbeat() *hostdv1.Heartbeat {
 		hb.Load1 = m.d.Load1()
 	}
 	hb.LastUpdate = m.readLastUpdate()
+	hb.FreezeState, hb.FreezeChoice, hb.FreezeTpm = m.hostFreeze()
 	if hb.MemoryShort = m.MemoryShort(); hb.MemoryShort {
 		hb.OtherProgramsBytes = m.othersHeld.Load()
 	}
@@ -1662,6 +1675,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "StartAgent"
 	case *hostdv1.Command_SetUpdateHold:
 		return "SetUpdateHold"
+	case *hostdv1.Command_SetHostFreeze:
+		return "SetHostFreeze"
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return "SetWorkspaceBinary"
 	case *hostdv1.Command_SetLayer:
@@ -2075,6 +2090,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.updateConnectors(ctx, c.UpdateConnectors), nil)
 	case *hostdv1.Command_SetUpdateHold:
 		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
+	case *hostdv1.Command_SetHostFreeze:
+		return payloadOrErr(id, m.setHostFreeze(ctx, c.SetHostFreeze), nil)
 	case *hostdv1.Command_SetLayer:
 		return payloadOrErr(id, m.setLayer(c.SetLayer), nil)
 	case *hostdv1.Command_SetWorkspaceBinary:

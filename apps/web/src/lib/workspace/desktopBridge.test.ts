@@ -237,11 +237,18 @@ describe('desktopBridge', () => {
 		extAnchor.href = 'https://repose.run/docs';
 		document.body.appendChild(extAnchor);
 
-		// Web mode: does NOT preventDefault
-		const webEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
-		Object.defineProperty(webEvent, 'target', { value: localAnchor });
-		handleMarkdownClick(webEvent);
-		expect(webEvent.defaultPrevented).toBe(false);
+		// Web mode: plain localhost click opens split PreviewInspector; external links leave default navigation
+		const webOpenPreview = vi.fn();
+		const webLocalEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
+		Object.defineProperty(webLocalEvent, 'target', { value: localAnchor });
+		handleMarkdownClick(webLocalEvent, undefined, webOpenPreview);
+		expect(webLocalEvent.defaultPrevented).toBe(true);
+		expect(webOpenPreview).toHaveBeenCalledWith(5173, { path: '/dashboard', userPicked: true });
+
+		const webExtEvent = new MouseEvent('click', { bubbles: true, cancelable: true });
+		Object.defineProperty(webExtEvent, 'target', { value: extAnchor });
+		handleMarkdownClick(webExtEvent, undefined, webOpenPreview);
+		expect(webExtEvent.defaultPrevented).toBe(false);
 
 		// Desktop mode: plain click on localhost opens split PreviewInspector on port + path
 		const openExternal = vi.fn(async () => ({ ok: true }));

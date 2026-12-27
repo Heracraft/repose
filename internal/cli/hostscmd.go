@@ -273,7 +273,33 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	hold.Flags().BoolVar(&holdClear, "clear", false, "end the hold")
 	hold.Flags().BoolVar(&g.json, "json", false, "print the hold as JSON")
 
-	root.AddCommand(add, run, list, rm, restart, hold)
+	var setFreeze string
+	var setYes bool
+	set := &cobra.Command{
+		Use:   "set NAME",
+		Short: "Change a Linux host's settings",
+		Long: "--freeze says whether NAME saves idle machines' memory to its disk,\n" +
+			"encrypted. A host with a TPM chip does so by itself. One without asks you\n" +
+			"first, because anyone with its disk could then read that memory.",
+		Example: "  repose host set box --freeze on\n" +
+			"  repose host set box --freeze off",
+		Args: argsN(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !cmd.Flags().Changed("freeze") {
+				return exitf(ExitUsage, "Pass --freeze on or --freeze off.")
+			}
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return HostSetCmd(cmd.Context(), e, args[0], setFreeze, setYes)
+		},
+	}
+	set.Flags().StringVar(&setFreeze, "freeze", "", "freeze idle machines on this host: on or off")
+	set.Flags().BoolVarP(&setYes, "yes", "y", false, "skip the confirmation")
+	set.Flags().BoolVar(&g.json, "json", false, "print the setting as JSON")
+
+	root.AddCommand(add, run, list, rm, restart, hold, set)
 	bareRuns(root, list)
 	return root
 }

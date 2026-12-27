@@ -71,12 +71,18 @@ var files = []file{
 	{"host/bin/repose-wg-watchdog", "/usr/local/lib/repose/repose-wg-watchdog", 0o755},
 	{"host/systemd/repose-wg-watchdog.service", "/etc/systemd/system/repose-wg-watchdog.service", 0o644},
 	{"host/systemd/repose-wg-watchdog.timer", "/etc/systemd/system/repose-wg-watchdog.timer", 0o644},
+	// The park at a restart (DECISIONS I-2722), and what has it run before
+	// the machines stop.
+	{"host/systemd/repose-guest-park.service", "/etc/systemd/system/repose-guest-park.service", 0o644},
+	{"host/systemd/guest@.service.d/10-repose.conf", "/etc/systemd/system/guest@.service.d/10-repose.conf", 0o644},
+	{"host/systemd/virtiofsd@.service.d/10-repose.conf", "/etc/systemd/system/virtiofsd@.service.d/10-repose.conf", 0o644},
+	{"host/systemd/virtiofsd-auth@.service.d/10-repose.conf", "/etc/systemd/system/virtiofsd-auth@.service.d/10-repose.conf", 0o644},
 }
 
 // units are enabled and started once their files are in place: the
 // snapshot volume moves what the root holds onto it before hostd writes
 // another snapshot (hostd has started nothing yet when Ensure runs).
-var units = []string{"repose-zram.service", "repose-snapshots-volume.service", "repose-wg-watchdog.timer"}
+var units = []string{"repose-zram.service", "repose-snapshots-volume.service", "repose-wg-watchdog.timer", "repose-guest-park.service"}
 
 // Ensurer is Ensure's surroundings; Root prefixes every path (tests).
 type Ensurer struct {
@@ -179,7 +185,7 @@ func (e *Ensurer) Ensure(ctx context.Context) (Result, error) {
 			return res, fmt.Errorf("host file %s: %w", f.dst, err)
 		}
 		res.Written = append(res.Written, f.dst)
-		if strings.HasSuffix(f.dst, ".service") || strings.HasSuffix(f.dst, ".timer") {
+		if strings.HasSuffix(f.dst, ".service") || strings.HasSuffix(f.dst, ".timer") || strings.HasSuffix(f.dst, ".conf") {
 			changedUnits = true
 		}
 		e.Log.Info("host file written", "event", "host_file", "part", filepath.Base(f.dst), "bytes", len(want))

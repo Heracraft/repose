@@ -158,6 +158,7 @@ var tokenNever = map[string]string{
 	"DELETE /v1/projects/{id}/connector-grants/{grant_id}": "connector grants",
 	"DELETE /v1/hosts/{id}":                                "your hosts",
 	"POST /v1/hosts/{id}/restart":                          "your hosts",
+	"PUT /v1/hosts/{id}/freeze":                            "your hosts",
 	"PUT /v1/hosts/{id}/update-hold":                       "your hosts",
 	"DELETE /v1/hosts/{id}/update-hold":                    "your hosts",
 	"GET /v1/me/tokens":                                    "API tokens",

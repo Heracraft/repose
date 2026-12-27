@@ -70,7 +70,7 @@ const macNoLoginNotice = "You aren't logged in at this Mac's screen, so you can'
 
 // macLockedLine is `repose host ls`'s line for a Mac logged in with its
 // screen locked (I-1726).
-const macLockedLine = "locked: resting machines keep their memory until you unlock it."
+const macLockedLine = "locked: paused machines freeze once you unlock it."
 
 // macScreenLockState reads the automatic lock; tests replace it.
 var macScreenLockState = func(user string) macLock {

@@ -7,7 +7,7 @@ order: 14.3
 
 Use a [connector](/docs/connectors) first. For anything without one yet, such as an SMTP password or a database URL, store a secret. Missing a connector? [Ask for it or add it on GitHub](https://github.com/Heracraft/repose/issues/new).
 
-A secret is the simpler, less safe fallback. Every agent on the machine reads it as an environment variable, and it stays there as a file any process can read until you remove it. It lives in memory only: never on disk, never in snapshots.
+A secret is the simpler, less safe fallback. Every agent on the machine reads it as an environment variable, and it stays there as a file any process can read until you remove it. It lives in memory and never in snapshots. While the machine is [frozen](/docs/lifecycle#paused-and-frozen-machines) or its server restarts, that memory is on the server's disk, encrypted.
 
 ## Store an API key
 
@@ -110,4 +110,25 @@ Your global git settings and gitignore are copied, without credential helpers, s
 Never stored ([full list](/privacy)): your code, prompts, terminal contents, or files on the machine.
 
 While a machine is frozen or its server restarts, its memory, secrets included, stays encrypted on that server. The server wraps each memory image key offline with our KMS public key bound to that host, and our control plane unwraps the key over mTLS when the machine thaws or restarts without storing the key or the memory image.
+
+## Frozen machines on your own Linux server
+
+An idle machine pauses, and after an hour its memory is saved to the server's disk, encrypted, and freed. Only the server's own key opens it, and repose never has that key.
+
+- **With a TPM 2.0 chip**, the key is sealed to that chip. The disk alone doesn't open it; the whole server does.
+- **Without one**, the key is on the same disk, so anyone with that disk can read what a frozen machine had in memory, secrets included. Machines there only pause until you turn freezing on.
+
+::: tabs
+=== Dashboard
+**Hosts** → **Turn on freezing…**
+=== CLI
+```
+$ repose host set box --freeze on
+```
+:::
+
+- `--freeze off` keeps idle machines paused. Machines already frozen still thaw.
+- A server set up by an older installer may lack a package. `repose status` says so; run the installer again.
+- If the chip is cleared or replaced, a frozen machine's memory is lost. `repose stop` and `repose start` boot it from its disk.
+- A machine stays paused while the disk under the pool has less than 10 GB to spare.
 

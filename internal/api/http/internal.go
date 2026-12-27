@@ -142,7 +142,7 @@ func (s *Server) internalWake(w http.ResponseWriter, r *http.Request) error {
 		return rerr
 	}
 	if isHostBusy(err) {
-		return withDetail(errf("host_busy", "%s could not thaw right now because its host is busy; try again shortly", p.Slug),
+		return withDetail(errf("host_busy", "%s could not thaw: its host has too little free memory. Try again shortly; on your own server, freeze or stop another machine first", p.Slug),
 			map[string]any{"reason": "host_busy", "retry_after_s": hostBusyRetryAfterS})
 	}
 	if err != nil {

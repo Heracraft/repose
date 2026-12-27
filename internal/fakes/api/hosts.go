@@ -181,6 +181,8 @@ type OwnedHost struct {
 	LastUpdate   *HostUpdateReport `json:"last_update,omitempty"`
 	// UpdateHoldUntil is the owner's hold on new hostd releases (I-2066).
 	UpdateHoldUntil *time.Time `json:"update_hold_until,omitempty"`
+	// Freeze is a Linux host's setting for saving memory (I-2722).
+	Freeze *HostFreeze `json:"freeze,omitempty"`
 	// RestartingSince is set while the host restarts through repose
 	// (I-1690 amendment).
 	RestartingSince *time.Time `json:"restarting_since,omitempty"`

@@ -473,11 +473,11 @@ func phaseTimeout(phase string) time.Duration {
 	}
 }
 
-// hostFreezes reports whether a host's Hello named the freeze feature
-// (DECISIONS I-2581).
+// hostFreezes reports whether a host's Hello named the freeze or host_freeze
+// feature (DECISIONS I-2581, I-2722).
 func (e *Engine) hostFreezes(ctx context.Context, hostID uuid.UUID) (bool, error) {
 	var ok bool
-	err := e.pool.QueryRow(ctx, "select 'freeze' = any(features) from hosts where id = $1", hostID).Scan(&ok)
+	err := e.pool.QueryRow(ctx, "select 'freeze' = any(features) or 'host_freeze' = any(features) from hosts where id = $1", hostID).Scan(&ok)
 	if db.IsNoRows(err) {
 		return false, nil
 	}

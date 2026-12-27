@@ -79,16 +79,20 @@ func (d *Daemon) parkSetup(o Options, r shell.Runner, l lvm.LVM, log *slog.Logge
 		Fingerprint: park.Fingerprint,
 		DiskMark:    park.DiskMark,
 	}
-	if !o.Park.Enabled {
-		if o.OwnedHost {
-			// A server of the account's own keeps the key itself. It makes
-			// no save yet and reads one that a newer hostd made: a rollback
-			// must not leave a frozen machine asleep (DECISIONS I-2721).
-			deps.Sealer, deps.ReadOnly = hostKey(o.StateDir), true
-		}
+	if !o.Park.Enabled && o.OwnedHost {
+		// A server of the account's own keeps the key itself (DECISIONS
+		// I-2721), and saves when its key is in a TPM or its owner said so
+		// (I-2722).
+		key := hostKey(o.StateDir)
+		deps.Sealer = key
+		deps.Own = &guest.OwnFreeze{Key: key, Path: filepath.Join(o.StateDir, "freeze-choice")}
+		cfg.Enabled = true
+	}
+	if !cfg.Enabled {
 		return cfg, deps
 	}
 	switch {
+	case deps.Own != nil:
 	case o.Park.KeyVsockPort != 0:
 		deps.Sealer = parkkey.NewClient(parkkey.VsockDialer(parkkey.HostCID, uint32(o.Park.KeyVsockPort)))
 	case o.Park.KeyFile != "":
@@ -155,8 +159,15 @@ func hostKey(stateDir string) *park.HostKey {
 // hostKeyLoop makes or reads the host's own key at hostd's start, moves it
 // into a TPM that can be reached later, and says each time where it is. A
 // key that does not open is tried again hourly.
-func hostKeyLoop(ctx context.Context, k *park.HostKey, log *slog.Logger) {
-	kind := ""
+func hostKeyLoop(ctx context.Context, k *park.HostKey, onChange func(), log *slog.Logger) {
+	kind := k.Kind()
+	if kind != "" {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Minute):
+		}
+	}
 	for {
 		wait := time.Minute // after a run of the installer
 		err := k.Refresh(ctx)
@@ -169,6 +180,9 @@ func hostKeyLoop(ctx context.Context, k *park.HostKey, log *slog.Logger) {
 		case now != kind:
 			kind = now
 			log.Info("host key ready", "event", "guest_park", "kept_in", kind)
+			if onChange != nil {
+				onChange()
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -292,9 +306,8 @@ func (d *Daemon) WakeOne(ctx context.Context, guestID, reason string) (*hostdv1.
 // reachable) keeps every frozen machine frozen; a thaw with no key on
 // the host fails its wake with a plain message and keeps the save. New
 // freezes need the idle pause, a freeze line and the park's key to wrap
-// each save's key with: a host with no such key (an x86 host of the
-// account's own) keeps every rest a pause, and a guest's memory is never
-// written to disk in the clear. A Mac's own rest by save (macPark) is
+// each save's key with, and a guest's memory is never written to disk in
+// the clear. A server of the account's own asks its OwnFreeze at each save. A Mac's own rest by save (macPark) is
 // untouched. It reports whether the freeze loop should run.
 func freezeSetup(o Options, mac bool, cfg *guest.Config, d *guest.Deps, log *slog.Logger) bool {
 	if mac || d.Park.Image == nil {
@@ -314,6 +327,10 @@ func freezeSetup(o Options, mac bool, cfg *guest.Config, d *guest.Deps, log *slo
 	}
 	d.RestBySave = func(context.Context, string) bool { return true }
 	d.RestSaveAfter = o.FreezeAfter
+	if own := d.Park.Own; own != nil {
+		log.Info("resting machines freeze when this server may", "event", "guest_resting", "freeze_after_s", int64(o.FreezeAfter.Seconds()), "state", own.State())
+		return true
+	}
 	log.Info("freeze on", "event", "guest_resting", "freeze_after_s", int64(o.FreezeAfter.Seconds()))
 	return true
 }

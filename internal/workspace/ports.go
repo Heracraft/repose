@@ -3,6 +3,7 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -450,6 +451,10 @@ func probeCandidateHTTP(ctx context.Context, c *portCandidate) {
 		}).DialContext,
 		ResponseHeaderTimeout: 1500 * time.Millisecond,
 		DisableKeepAlives:     true,
+		TLSClientConfig: &tls.Config{
+			// Loopback-only probe for local self-signed HTTPS dev servers (DECISIONS I-2750).
+			InsecureSkipVerify: true, //nolint:gosec
+		},
 	}
 	defer tr.CloseIdleConnections()
 
@@ -461,51 +466,69 @@ func probeCandidateHTTP(ctx context.Context, c *portCandidate) {
 	}
 
 	for _, host := range hosts {
-		probeCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		target := "http://" + net.JoinHostPort(host, strconv.Itoa(c.port.Port)) + "/"
-		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			continue
-		}
-
-		c.port.HTTPOK = true
-		if xpb := resp.Header.Get("X-Powered-By"); xpb != "" && c.port.Framework == "" {
-			c.port.Framework = xpb
-		}
-		if srv := resp.Header.Get("Server"); srv != "" && c.port.Framework == "" {
-			if len(srv) > 28 {
-				srv = srv[:28]
+		for _, scheme := range []string{"http", "https"} {
+			probeCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+			target := scheme + "://" + net.JoinHostPort(host, strconv.Itoa(c.port.Port)) + "/"
+			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
+			if err != nil {
+				cancel()
+				continue
 			}
-			c.port.Framework = srv
-		}
+			resp, err := client.Do(req)
+			if err != nil {
+				cancel()
+				continue
+			}
 
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		shouldReadTitle := !strings.Contains(ct, "text/event-stream") &&
-			(ct == "" || strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml"))
-		if shouldReadTitle {
-			readTimer := time.AfterFunc(250*time.Millisecond, func() {
-				_ = resp.Body.Close()
-			})
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-			readTimer.Stop()
-			if m := htmlTitleRe.FindSubmatch(body); m != nil {
-				title := strings.Join(strings.Fields(strings.TrimSpace(string(m[1]))), " ")
-				if len(title) > 60 {
-					title = title[:57] + "..."
+			var body []byte
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			shouldReadTitle := !strings.Contains(ct, "text/event-stream") &&
+				(ct == "" || strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") || resp.StatusCode == http.StatusBadRequest)
+			if shouldReadTitle {
+				readTimer := time.AfterFunc(250*time.Millisecond, func() {
+					_ = resp.Body.Close()
+				})
+				body, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+				readTimer.Stop()
+			}
+			_ = resp.Body.Close()
+			cancel()
+
+			if scheme == "http" && resp.StatusCode == http.StatusBadRequest && isPlainHTTPToHTTPSHint(body) {
+				continue
+			}
+
+			c.port.HTTPOK = true
+			if xpb := resp.Header.Get("X-Powered-By"); xpb != "" && c.port.Framework == "" {
+				c.port.Framework = xpb
+			}
+			if srv := resp.Header.Get("Server"); srv != "" && c.port.Framework == "" {
+				if len(srv) > 28 {
+					srv = srv[:28]
 				}
-				c.port.Title = title
+				c.port.Framework = srv
 			}
+			if !strings.Contains(ct, "text/event-stream") &&
+				(ct == "" || strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")) {
+				if m := htmlTitleRe.FindSubmatch(body); m != nil {
+					title := strings.Join(strings.Fields(strings.TrimSpace(string(m[1]))), " ")
+					if len(title) > 60 {
+						title = title[:57] + "..."
+					}
+					c.port.Title = title
+				}
+			}
+			return
 		}
-		_ = resp.Body.Close()
-		cancel()
-		return
 	}
+}
+
+func isPlainHTTPToHTTPSHint(body []byte) bool {
+	lower := strings.ToLower(string(body))
+	return strings.Contains(lower, "http request to an https") ||
+		strings.Contains(lower, "http request was sent to https") ||
+		strings.Contains(lower, "plain http request was sent to https") ||
+		strings.Contains(lower, "speaking plain http to an ssl-enabled")
 }
 
 func probeHostsForCandidate(c *portCandidate) []string {

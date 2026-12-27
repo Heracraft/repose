@@ -256,6 +256,25 @@ func TestHeartbeatAheadOfEveryResult(t *testing.T) {
 	}
 }
 
+func TestKickHeartbeat(t *testing.T) {
+	ln := bufconn.Listen(1 << 20)
+	stub := newStub()
+	gs := grpc.NewServer()
+	hostdv1.RegisterHostServiceServer(gs, stub)
+	go func() { _ = gs.Serve(ln) }()
+	defer gs.Stop()
+	host := &hostStub{}
+	s := New(Config{HeartbeatInterval: time.Hour}, bufDialer{ln}, host, nil, nil)
+	host.s = s
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	<-stub.sessions
+	waitFor(t, "hello", func() bool { stub.mu.Lock(); defer stub.mu.Unlock(); return stub.hellos == 1 })
+	s.KickHeartbeat()
+	waitFor(t, "kicked heartbeat", func() bool { stub.mu.Lock(); defer stub.mu.Unlock(); return len(stub.order) == 1 && stub.order[0] == "hb" })
+}
+
 // TestGuestEventsCannotEvictOrBlockHostEvents: guest-raised events wait in
 // their own capped list. A flood while the api is away never blocks the
 // caller, drops only older guest events, and leaves the host's own events

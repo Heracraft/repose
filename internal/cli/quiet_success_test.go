@@ -18,6 +18,7 @@ import (
 // a repose command, each with why (DECISIONS I-484). The key is
 // file:function:the string's first 40 characters.
 var quietAllowed = map[string]string{
+	"frozen.go:notFrozenLine: has no TPM chip, so you decide whether ":            "unblocks: the machine keeps its memory until its owner makes this choice, and nothing else on the screen names it (I-2722)",
 	"connectors.go:nextLine:`repose connectors check ":                            "the connector does not work until its setup at the provider is made and checked; the api's next step names the setup (rv-cli P2-3)",
 	"frozen.go:notAnsweringLine:not answering for %s. `repose start %s` ":         "a failure: the machine has hung, and the restart that brings it back loses its memory, which the user decides (I-1652)",
 	"helptopics.go:unknownTopicMessage:\n`repose help` lists the commands and to": "a refusal: exit 2, no command or help topic of that name (I-635)",

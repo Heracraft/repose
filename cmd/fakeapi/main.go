@@ -298,7 +298,10 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			AddressesFull *bool `json:"addresses_full"`
 			// HostdVersion, LastUpdate, NoHold: hostd rollout fields (I-2065, I-2066).
 			HostdVersion string `json:"hostd_version"`
-			LastUpdate   *struct {
+			// Freeze is what a Linux host says about saving memory (I-2722).
+			Freeze     string `json:"freeze"`
+			FreezeTPM  *bool  `json:"freeze_tpm"`
+			LastUpdate *struct {
 				Outcome    string `json:"outcome"`
 				Version    string `json:"version"`
 				From       string `json:"from"`
@@ -355,6 +358,13 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			hostName = body.Name
 		}
 		if hostName != "" {
+			if body.Freeze != "" {
+				if body.FreezeTPM != nil {
+					f.SetOwnedHostFreezeTPM(hostName, body.Freeze, *body.FreezeTPM)
+				} else {
+					f.SetOwnedHostFreeze(hostName, body.Freeze)
+				}
+			}
 			if body.HostdVersion != "" {
 				f.SetOwnedHostVersion(hostName, body.HostdVersion)
 			}

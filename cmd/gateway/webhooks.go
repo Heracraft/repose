@@ -44,8 +44,9 @@ func webhookTLS(log *slog.Logger, hosts []string, mgr *autocert.Manager, certFil
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if mgr != nil {
 		// acme-tls/1 issues certificates on this listener without a DNS
-		// token or a second port.
-		cfg.NextProtos = []string{acme.ALPNProto, "http/1.1"}
+		// token or a second port; h2 multiplexes preview subresources on :443
+		// while http/1.1 stays available for WebSocket upgrades (DECISIONS I-2750).
+		cfg.NextProtos = []string{acme.ALPNProto, "h2", "http/1.1"}
 	}
 	cfg.GetCertificate = func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if mgr != nil && (serverNameIn(hi.ServerName, hosts) || isALPNChallenge(hi)) {

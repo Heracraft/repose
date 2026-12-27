@@ -23,7 +23,7 @@ const (
 	githubConnectURL    = "https://repose.run/connectors/connect/github"
 	triggerReceiverPort = 9227
 	desktopPort         = 6080
-	macLockedLine       = "locked: resting machines keep their memory until you unlock it."
+	macLockedLine       = "locked: paused machines freeze once you unlock it."
 	machineNixFile      = "machine.nix"
 	sshWaitTimeout      = 60 * time.Second
 	sshWaitShort        = 15 * time.Second

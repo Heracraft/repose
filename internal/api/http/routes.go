@@ -68,6 +68,7 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "POST /v1/hosts/{id}/restart", a(s.restartHost))
 	s.route(m, "GET /v1/hosts/{id}/ops/{op_id}", a(s.getHostOp))
 	// The owner's update hold (DECISIONS I-2066).
+	s.route(m, "PUT /v1/hosts/{id}/freeze", a(s.setHostFreeze))
 	s.route(m, "PUT /v1/hosts/{id}/update-hold", a(s.setUpdateHold))
 	s.route(m, "DELETE /v1/hosts/{id}/update-hold", a(s.clearUpdateHold))
 	// Projects

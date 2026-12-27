@@ -48,17 +48,26 @@ const FeatureFreeze = "freeze"
 // (DECISIONS I-2582). The save is kept intact and the caller may retry.
 var ErrThawHostBusy = errors.New("not enough free memory on host to thaw guest; try again shortly")
 
-// canFreeze reports whether this host can freeze a running guest on demand
-// (Linux with an encrypted rest save sealer and image volume, or Mac with
-// VZ rest saves). Own x86 hosts with no key return false.
-func (m *Manager) canFreeze() bool {
-	if _, ok := m.d.CH.(ch.Parker); !ok || m.d.Park.ReadOnly {
+// takesFreeze reports whether this hostd accepts FreezeGuest commands
+// (Hello.features FeatureFreeze). On an owned x86 server with OwnFreeze it
+// stays true even while saves are held (no_tpm, no_tools, off, no_key) so
+// FreezeGuest reaches hostd for its real refusal reason and works at once
+// after SetHostFreeze("on") without waiting for a reconnect (DECISIONS I-2722).
+func (m *Manager) takesFreeze() bool {
+	if _, ok := m.d.CH.(ch.Parker); !ok {
 		return false
 	}
 	if m.encryptedRests() {
 		return m.d.Park.Sealer != nil && m.d.Park.Image != nil && m.restRecordDir() != ""
 	}
 	return m.d.RestBySave != nil
+}
+
+// canFreeze reports whether this host can freeze a running guest right now
+// (Linux with an encrypted rest save sealer and image volume, or Mac with
+// VZ rest saves). Own x86 hosts whose saves are held return false.
+func (m *Manager) canFreeze() bool {
+	return m.takesFreeze() && m.savesHeld() == ""
 }
 
 // ErrRestSaveLost is a thaw that found nothing to thaw: the save's volume
@@ -141,14 +150,25 @@ func (m *Manager) freezeRoom(ctx context.Context, except string) int64 {
 				if g.GuestID == except || g.State != StateRunning || m.restSaved(g) {
 					continue
 				}
-				parkNeed += int64(m.classOf(g.Class).MemMiB) << 20
+				if m.cfg.Owned {
+					// On an owned host every guest's class is the host's whole
+					// RAM (ownedClass), so summing class sizes across 3-4
+					// machines over-reserves tens of GB (DECISIONS I-2722).
+					// Use each running guest's actual RSS, matching ParkAll.
+					parkNeed += int64(m.memoryBytes(ctx, g))
+				} else {
+					parkNeed += int64(m.classOf(g.Class).MemMiB) << 20
+				}
 			}
+		}
+		if m.cfg.Owned && m.cfg.TotalMemBytes > 0 && parkNeed > int64(m.cfg.TotalMemBytes) {
+			parkNeed = int64(m.cfg.TotalMemBytes)
 		}
 		if r := int64(float64(size)*m.cfg.PoolRefusePct/100) - int64(used) - parkNeed; r < room {
 			room = r
 		}
 	}
-	return max(room, 0)
+	return max(min(room, m.underRoom()), 0)
 }
 
 // tryLockPark takes the park lock only when it is free: a freeze never
@@ -183,7 +203,11 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 func (m *Manager) freezeRestWith(ctx context.Context, g *state.Guest, sock string, explicit bool) (bool, string, bool) {
 	fz, ok := m.d.CH.(ch.Parker)
 	id := g.GuestID
-	if !ok || m.d.Park.ReadOnly || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
+	if why := m.savesHeld(); why != "" {
+		m.hold(id, why)
+		return false, why, false
+	}
+	if !ok || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
 		m.hold(id, HeldNoKey)
 		return false, HeldNoKey, false
 	}
@@ -352,6 +376,7 @@ func (m *Manager) freezeRestWith(ctx context.Context, g *state.Guest, sock strin
 		return fail("snapshot failed", err)
 	}
 	saved := m.d.Now()
+	m.ownRate.saw(need, saved.Sub(t0))
 	if why, err := m.completeRest(ctx, g, rec, sock); why != "" {
 		// The machine is still whole in its hypervisor, which must not run
 		// on (I-652): it rests paused, its record says so, and the next
@@ -1201,6 +1226,8 @@ func (m *Manager) freezeHeld(g *state.Guest) string {
 	switch {
 	case g.Resting.StayPaused:
 		return HeldWebhook
+	case m.savesHeld() != "":
+		return m.savesHeld()
 	case m.d.RestBySave == nil:
 		return HeldNoKey
 	}
@@ -1498,6 +1525,9 @@ func (m *Manager) freezeCmd(ctx context.Context, commandID string, c *hostdv1.Fr
 	wasAwake := g.Resting == nil
 	hasBalloon := m.argsHaveBalloon(id)
 	if m.encryptedRests() {
+		if why := m.savesHeld(); why != "" {
+			return refuse(why)
+		}
 		if _, ok := m.d.CH.(ch.Parker); !ok || m.d.Park.Sealer == nil || m.d.Park.Image == nil || m.restRecordDir() == "" {
 			return refuse(HeldNoKey)
 		}

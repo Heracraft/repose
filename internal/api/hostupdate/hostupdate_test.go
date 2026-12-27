@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -198,5 +199,66 @@ func TestFleetHostHoldDeliveryFollowsFeature(t *testing.T) {
 
 	if holds := snd.holds(); len(holds) != 1 || holds[0] != until.Unix() {
 		t.Fatalf("delivered holds = %v, want [%d] for unified fleet host only", holds, until.Unix())
+	}
+}
+
+// The owner's freeze setting reaches the host once, is sent again when the
+// host could not keep it, and what the host says is what the api shows
+// (DECISIONS I-2722).
+func TestTheFreezeSettingIsDelivered(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	u := h.NewUser("freezer")
+	if _, err := h.Pool.Exec(h.Ctx, "update hosts set owner_account_id = $1, features = '{host_freeze}' where id = $2", u.ID, h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	snd := &sender{}
+	s := &hostupdate.Service{Pool: h.Pool, Send: snd, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	hello := func(state, choice string, tpm bool) {
+		s.OnHello(h.Ctx, h.HostID, &hostdv1.Hello{Features: []string{hostupdate.FeatureHostFreeze}, FreezeState: state, FreezeChoice: choice, FreezeTpm: tpm})
+	}
+	sent := func(want ...string) {
+		t.Helper()
+		snd.mu.Lock()
+		defer snd.mu.Unlock()
+		var got []string
+		for _, c := range snd.sent {
+			got = append(got, c.GetSetHostFreeze().GetFreeze())
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("sent %v, want %v", got, want)
+		}
+	}
+	state := func() (st string, tpm bool) {
+		t.Helper()
+		if err := h.Pool.QueryRow(h.Ctx, "select freeze_state, freeze_tpm from hosts where id = $1", h.HostID).Scan(&st, &tpm); err != nil {
+			t.Fatal(err)
+		}
+		return st, tpm
+	}
+	hello("no_tpm", "", false)
+	sent()
+	if err := s.SetFreeze(h.Ctx, h.HostID, "on"); err != nil {
+		t.Fatal(err)
+	}
+	hello("no_tpm", "", false)
+	sent("on")
+	s.OnHeartbeat(h.Ctx, h.HostID, &hostdv1.Heartbeat{FreezeState: "on", FreezeChoice: "on", FreezeTpm: false})
+	if st, tpm := state(); st != "on" || tpm {
+		t.Fatalf("state %q tpm %v, want on/false", st, tpm)
+	}
+	hello("on", "on", false)
+	sent("on")
+	if !s.OnResult(h.Ctx, h.HostID, &hostdv1.Result{CommandId: hostupdate.FreezePrefix + "x", Error: &hostdv1.Error{Code: "internal"}}) {
+		t.Fatal("not this package's result")
+	}
+	hello("no_tpm", "", false) // it lost the setting
+	sent("on", "on")
+	hello("rubbish", "on", true)
+	if st, tpm := state(); st != "no_tpm" || tpm {
+		t.Fatalf("a word nobody knows was stored: %q tpm=%v", st, tpm)
+	}
+	s.OnHeartbeat(h.Ctx, h.HostID, &hostdv1.Heartbeat{FreezeState: "on", FreezeChoice: "on", FreezeTpm: true})
+	if st, tpm := state(); st != "on" || !tpm {
+		t.Fatalf("after TPM heartbeat: state %q tpm %v, want on/true", st, tpm)
 	}
 }

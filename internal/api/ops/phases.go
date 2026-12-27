@@ -1990,7 +1990,7 @@ func (e *Engine) onFail(ctx context.Context, op *store.Op, code, msg string, lin
 		// notify so a background refusal never vanishes in silence.
 		reason := short
 		if code == "freeze_refused" {
-			reason = freezeRefusalMessage(msg)
+			reason = freezeRefusalMessage(msg, e.ownHostName(ctx, p.ID))
 		}
 		e.notifyPlatform(ctx, p.ID, EventFreezeFailed, fmt.Sprintf("freezing %s failed: %s.", p.Slug, strings.TrimSuffix(reason, ".")))
 	case op.Kind == KindSnapshot:

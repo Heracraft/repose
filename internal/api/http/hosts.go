@@ -274,6 +274,11 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 		if err := s.hostUpdateFields(r, hosts[i].ID, row); err != nil {
 			return err
 		}
+		if f, err := s.hostFreeze(r, hosts[i].ID); err != nil {
+			return err
+		} else if f != nil {
+			row["freeze"] = f
+		}
 		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, out)

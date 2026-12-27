@@ -216,11 +216,28 @@ describe('WorkspaceHost abstraction', () => {
 		);
 
 		try {
-			// webHost leaves both links to default browser navigation.
+			// webHost opens plain localhost clicks in split PreviewInspector and leaves Cmd/Ctrl+click and external links to the browser.
 			const webLocalEv = new MouseEvent('click', { bubbles: true, cancelable: true });
 			localAnchor.dispatchEvent(webLocalEv);
-			expect(webLocalEv.defaultPrevented).toBe(false);
+			expect(webLocalEv.defaultPrevented).toBe(true);
+			expect(openPreviewSpy).toHaveBeenCalledWith(3000, {
+				path: '/settings?tab=keys',
+				userPicked: true
+			});
+
+			openPreviewSpy.mockClear();
+			const webCmdLocalEv = new MouseEvent('click', {
+				bubbles: true,
+				cancelable: true,
+				metaKey: true
+			});
+			localAnchor.dispatchEvent(webCmdLocalEv);
+			expect(webCmdLocalEv.defaultPrevented).toBe(false);
 			expect(openPreviewSpy).not.toHaveBeenCalled();
+
+			const webDocsEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+			docsAnchor.dispatchEvent(webDocsEv);
+			expect(webDocsEv.defaultPrevented).toBe(false);
 
 			// Desktop host (previewTarget === 'local') opens localhost links in split PreviewInspector.
 			const nativeOpen = vi.fn();

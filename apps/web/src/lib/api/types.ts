@@ -443,7 +443,15 @@ export interface Project {
 		 * read: it wakes once its user unlocks it (I-1682). */
 		waits_for?: 'unlock' | 'login';
 		/** Why a machine resting paused past the freeze line stays paused (I-2022). */
-		not_frozen?: 'webhook' | 'no_key' | 'too_large' | 'no_room' | 'failed';
+		not_frozen?:
+			| 'webhook'
+			| 'no_key'
+			| 'no_tpm'
+			| 'no_tools'
+			| 'off'
+			| 'too_large'
+			| 'no_room'
+			| 'failed';
 	} | null;
 	/** Set while a running machine's guestd has not answered for about
 	 * three minutes (I-1652): hung, its memory full or its kernel stuck.
@@ -504,6 +512,15 @@ export type GuestRuntime = 'nix' | 'erofs';
 
 export type Placement = 'own' | 'hosted';
 
+/** Whether a Linux host of the account saves machines' memory to its disk
+ * (I-2722): on, or why not, the owner's choice, and whether its wrapping key
+ * is sealed to a TPM 2.0. */
+export interface HostFreeze {
+	state: 'on' | 'off' | 'no_tpm' | 'no_tools' | 'no_key';
+	choice?: 'on' | 'off';
+	tpm?: boolean;
+}
+
 /**
  * One host the account owns, of GET /hosts (DECISIONS I-1366): a machine
  * of their own that runs their projects and nobody else's. `mem_bytes`,
@@ -544,6 +561,9 @@ export interface OwnedHost {
 	last_update?: HostUpdateReport;
 	/** When the owner's update hold ends, while active (I-2066). */
 	update_hold_until?: string;
+	/** Whether a Linux host saves machines' memory to its disk, or why not,
+	 * and the owner's choice (I-2722). Absent on a Mac and an older hostd. */
+	freeze?: HostFreeze;
 	/** Total bytes in the host's guest disk pool, once reported (I-1992). */
 	disk_bytes?: number;
 	/** Free bytes left in the host's guest disk pool, once reported (I-1992). */

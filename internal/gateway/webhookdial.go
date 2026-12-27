@@ -171,14 +171,25 @@ func (g *Gateway) dialGuestSSH(ctx context.Context, projectID, login, guestIP st
 	return ssh.NewClient(c, chans, reqs), nil
 }
 
+// PinProject increments the in-flight request count for projectID so
+// webhookConnCache.sweep never closes a pooled SSH client while an HTTP or SSE
+// preview stream is running over it (DECISIONS I-2750). The returned release
+// function is idempotent and refreshes the entry's idle timestamp when the last
+// in-flight request completes.
+func (g *Gateway) PinProject(projectID string) func() {
+	return g.webhookConns.pin(projectID)
+}
+
 var _ webhook.Dialer = (*Gateway)(nil)
 var _ preview.DedicatedGuestDialer = (*Gateway)(nil)
+var _ preview.ProjectPinner = (*Gateway)(nil)
 
 // webhookConnCache holds one SSH connection per project for
 // webhook.IdleReuse after its last use.
 type webhookConnCache struct {
 	mu      sync.Mutex
 	entries map[string]*webhookConn
+	pins    map[string]int
 	clock   func() time.Time
 }
 
@@ -191,7 +202,36 @@ func newWebhookConnCache(clock func() time.Time) *webhookConnCache {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &webhookConnCache{entries: map[string]*webhookConn{}, clock: clock}
+	return &webhookConnCache{
+		entries: map[string]*webhookConn{},
+		pins:    map[string]int{},
+		clock:   clock,
+	}
+}
+
+func (c *webhookConnCache) pin(projectID string) func() {
+	if c == nil || projectID == "" {
+		return func() {}
+	}
+	c.mu.Lock()
+	c.pins[projectID]++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			now := c.clock()
+			c.mu.Lock()
+			if n := c.pins[projectID]; n <= 1 {
+				delete(c.pins, projectID)
+			} else {
+				c.pins[projectID] = n - 1
+			}
+			if e, ok := c.entries[projectID]; ok {
+				e.last = now
+			}
+			c.mu.Unlock()
+		})
+	}
 }
 
 func (c *webhookConnCache) get(projectID string) *ssh.Client {
@@ -205,7 +245,7 @@ func (c *webhookConnCache) get(projectID string) *ssh.Client {
 	if !ok {
 		return nil
 	}
-	if now.Sub(e.last) > webhook.IdleReuse {
+	if c.pins[projectID] == 0 && now.Sub(e.last) > webhook.IdleReuse {
 		delete(c.entries, projectID)
 		go func() { _ = e.client.Close() }()
 		return nil
@@ -243,7 +283,8 @@ func (c *webhookConnCache) drop(projectID string, client *ssh.Client) {
 	_ = client.Close()
 }
 
-// sweep closes every connection idle longer than webhook.IdleReuse.
+// sweep closes every connection idle longer than webhook.IdleReuse that has no
+// pinned in-flight HTTP/SSE streams.
 func (c *webhookConnCache) sweep() {
 	if c == nil {
 		return
@@ -252,6 +293,9 @@ func (c *webhookConnCache) sweep() {
 	c.mu.Lock()
 	var stale []*ssh.Client
 	for id, e := range c.entries {
+		if c.pins[id] > 0 {
+			continue
+		}
 		if now.Sub(e.last) > webhook.IdleReuse {
 			stale = append(stale, e.client)
 			delete(c.entries, id)

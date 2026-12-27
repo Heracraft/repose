@@ -529,6 +529,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	// nested guests: two vCPUs each and no more than the host's together
 	// (DECISIONS I-1640).
 	nested := o.OwnedHost && hostinfo.UnderHypervisor()
+	if o.OwnedHost && runtime.GOOS == "linux" {
+		o.PauseIdle = true // no flag: an older hostd ends on one it does not know (I-2722)
+	}
 	cfg := guest.Config{
 		HostID: id.Host.HostID, GuestsDir: o.GuestsDir, GuestCIDR: id.Host.GuestCIDR, TotalMemBytes: total,
 		Version: o.Version, UpdateStateDir: updateStateDir(o),
@@ -588,6 +591,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		GuestMemory:         hostinfo.GuestMemory,
 		SliceOOMKills:       hostinfo.SliceOOMKills,
 		SetOOMScoreAdj:      hostinfo.SetOOMScoreAdj,
+		PoolFile:            poolFile(poolEnv),
+		HeartbeatKick:       d.strm.KickHeartbeat,
 		RestartOnExit:       true,
 	}
 	freezing := freezeSetup(o, plat.park != nil, &cfg, &deps, log)
@@ -619,7 +624,20 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		images.SetRefs(mgr.BaseRefs)
 	}
 	ownKey, _ := fdeps.Sealer.(*park.HostKey)
-	if ownKey == nil {
+	if ownKey != nil {
+		// Load or seal the host's own key before Hello so a healthy TPM
+		// server does not advertise freeze_state="no_key" on startup while
+		// systemd-creds is still running (DECISIONS I-2722). Bounded so a
+		// wedged TPM never blocks startup; hostKeyLoop keeps retrying and
+		// pushes an immediate heartbeat once the key changes.
+		kctx, kcancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := ownKey.Refresh(kctx); err != nil && ctx.Err() == nil {
+			log.Warn("host key not ready at start; retrying in background", "event", "guest_park", "err", err.Error())
+		} else if kind := ownKey.Kind(); kind != "" {
+			log.Info("host key ready", "event", "guest_park", "kept_in", kind)
+		}
+		kcancel()
+	} else {
 		refreshKeyAtStart(ctx, fdeps.Sealer, log)
 	}
 	if o.OwnedHost && !plat.noSlice {
@@ -662,7 +680,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		run("cpu-reset", func() { resetter.Run(ctx) })
 	}
 	if ownKey != nil {
-		run("host-key", func() { hostKeyLoop(ctx, ownKey, log) })
+		run("host-key", func() { hostKeyLoop(ctx, ownKey, d.strm.KickHeartbeat, log) })
 	} else if fdeps.Sealer != nil && fcfg.Enabled {
 		run("park-key", func() { parkKeyLoop(ctx, fdeps.Sealer, log) })
 	}

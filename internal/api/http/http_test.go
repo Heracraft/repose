@@ -27,7 +27,6 @@ import (
 	"github.com/heracraft/repose/internal/api/auth"
 	"github.com/heracraft/repose/internal/api/config"
 	"github.com/heracraft/repose/internal/api/events"
-	"github.com/heracraft/repose/internal/api/hostupdate"
 	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/api/store"
@@ -118,7 +117,7 @@ func newEnvOpts(t *testing.T, limits *httpapi.RateLimits, tweak func(*httpapi.De
 		Say:         h.Say,
 		Triggers:    h.Triggers,
 		Connectors:  h.Connectors,
-		HostUpdates: &hostupdate.Service{Pool: h.Pool, Log: log, ChannelCacheTTL: -1},
+		HostUpdates: h.HostUpdates,
 		Tokens:      e.tokens,
 		Resting:     h.Resting,
 		// hooks.test keeps the URLs in these tests short and names the

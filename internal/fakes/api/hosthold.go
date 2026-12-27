@@ -92,6 +92,62 @@ func (f *Fake) clearUpdateHold(w http.ResponseWriter, r *http.Request) *apiError
 	return nil
 }
 
+// HostFreeze is OwnedHost.freeze (I-2722).
+type HostFreeze struct {
+	State  string `json:"state"`
+	Choice string `json:"choice,omitempty"`
+	TPM    bool   `json:"tpm"`
+}
+
+// SetOwnedHostFreeze sets what the host says about saving memory.
+func (f *Fake) SetOwnedHostFreeze(name, state string) {
+	f.SetOwnedHostFreezeTPM(name, state, state == "on")
+}
+
+// SetOwnedHostFreezeTPM sets the host's freeze state and whether its key is
+// sealed to a TPM 2.0 (I-2722).
+func (f *Fake) SetOwnedHostFreezeTPM(name, state string, tpm bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.Name == name {
+			h.Freeze = &HostFreeze{State: state, TPM: tpm}
+		}
+	}
+}
+
+// setHostFreeze is PUT /v1/hosts/{id}/freeze (I-2722).
+func (f *Fake) setHostFreeze(w http.ResponseWriter, r *http.Request) *apiError {
+	h := f.accountOwnedHost(userFrom(r).ID, r.PathValue("id"))
+	if h == nil || h.State == "retired" || h.State == "lost" {
+		return notFound("host " + r.PathValue("id"))
+	}
+	var body struct {
+		Freeze string `json:"freeze"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return invalid("malformed body: %v", err)
+	}
+	if body.Freeze != "on" && body.Freeze != "off" {
+		return invalid("freeze is on or off").withDetail(map[string]any{"reason": "freeze"})
+	}
+	if h.State == "registering" {
+		return errf("conflict", "%s has not joined yet.", h.Name).withDetail(map[string]any{"reason": "host_not_registered"})
+	}
+	if h.Freeze == nil {
+		return errf("conflict", "%s has no freeze setting; a Linux host has one after its next update.", h.Name).
+			withDetail(map[string]any{"reason": "freeze_setting_unsupported"})
+	}
+	h.Freeze.Choice = body.Freeze
+	if body.Freeze == "off" || h.Freeze.State == "off" || h.Freeze.State == "no_tpm" {
+		h.Freeze.State = body.Freeze
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"freeze": h.Freeze})
+	return nil
+}
+
 // hostdChannel is GET /v1/public/hostd-channel (I-2064): the fake
 // publishes no channel.
 func (f *Fake) hostdChannel(w http.ResponseWriter, r *http.Request) *apiError {

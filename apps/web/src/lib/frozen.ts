@@ -41,6 +41,12 @@ export function notFrozenText(p: Rest): string {
 			return 'Paused, not frozen: it has a webhook URL, so repose keeps it paused.';
 		case 'no_key':
 			return "Paused, not frozen: its host can't encrypt a saved memory, so repose keeps it paused.";
+		case 'no_tpm':
+			return 'Paused, not frozen: its host has no TPM chip. You decide under Hosts whether it freezes machines.';
+		case 'no_tools':
+			return "Paused, not frozen: its host lacks a package. Run repose's installer on it again.";
+		case 'off':
+			return 'Paused, not frozen: you turned freezing off on its host.';
 		case 'too_large':
 			return 'Paused, not frozen: its memory takes over a minute to save on this host.';
 		case 'no_room':

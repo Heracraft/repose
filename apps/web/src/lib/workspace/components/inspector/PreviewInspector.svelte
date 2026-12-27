@@ -3,7 +3,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
-	import { workspaceHost } from '$lib/workspace/host';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import {
 		NON_HTTP_PREVIEW_PORTS,
 		filterPreviewablePorts,
@@ -63,8 +63,10 @@
 	const effectiveViewport = $derived<ViewportPreset>(isMobile ? 'fill' : viewport);
 
 	let previewUrl = $state<string | null>(null);
-	let previewExpires = false;
-	let previewExpiresAt = 0;
+	let externalPreviewUrl = $state<string | null>(null);
+	let previewExpires = $state<boolean>(false);
+	let previewExpiresAt = $state<number>(0);
+	let silentRefreshing = false;
 	let lastPortSnap: PortSnapshot | null = null;
 	let mintLoading = $state<boolean>(false);
 	let mintError = $state<string | null>(null);
@@ -74,6 +76,53 @@
 	let capturing = $state<boolean>(false);
 	let stoppingPort = $state<number | null>(null);
 	const canStopPorts = $derived(Boolean(workspaceStore.health?.features?.includes('stop_port')));
+
+	const SILENT_REFRESH_LEAD_MS = 5 * 60_000;
+	const DESKTOP_DOCS_URL = hostedDashboardUrl('/docs/desktop');
+
+	function buildPreviewRefreshUrl(rawUrl: string): string | null {
+		try {
+			const u = new URL(rawUrl);
+			const match = /^\/p\/([^/]+)\//.exec(u.pathname);
+			if (!match) return null;
+			return `${u.origin}/p/${match[1]}/_repose_preview_refresh`;
+		} catch {
+			return null;
+		}
+	}
+
+	async function refreshPreviewTokenSilently(): Promise<void> {
+		if (silentRefreshing) return;
+		const currentMachine = machine;
+		const portNum = activePortNum;
+		const portPath = activePortPath;
+		if (!currentMachine || portNum === null || !previewUrl || !previewExpires) return;
+		silentRefreshing = true;
+		try {
+			const res = await workspaceHost.resolvePreview(currentMachine, portNum, portPath);
+			if (machine !== currentMachine || activePortNum !== portNum || activePortPath !== portPath) {
+				return;
+			}
+			externalPreviewUrl = res.url;
+			previewExpires = res.expires;
+			const parsedExp = res.expires && res.expiresAt ? Date.parse(res.expiresAt) : NaN;
+			previewExpiresAt = Number.isFinite(parsedExp) ? parsedExp : 0;
+			const refreshUrl = buildPreviewRefreshUrl(res.url);
+			if (refreshUrl && typeof fetch === 'function') {
+				try {
+					await fetch(refreshUrl, { method: 'GET', credentials: 'include', mode: 'cors' });
+				} catch {
+					await fetch(refreshUrl, { method: 'GET', credentials: 'include', mode: 'no-cors' }).catch(
+						() => {}
+					);
+				}
+			}
+		} catch {
+			// Leave the current preview mounted; visibilitychange or manual reload will recover.
+		} finally {
+			silentRefreshing = false;
+		}
+	}
 
 	let stageEl: HTMLDivElement | undefined = $state();
 	let stageWidth = $state<number>(0);
@@ -209,6 +258,7 @@
 		customPortError = '';
 		userPickedPort = false;
 		forceLoadPort = null;
+		externalPreviewUrl = null;
 		previewExpires = false;
 		previewExpiresAt = 0;
 		lastPortSnap = null;
@@ -330,13 +380,14 @@
 	}
 
 	function handleOpenExternalPreview(e: MouseEvent): void {
-		if (!previewUrl) return;
+		const targetUrl = externalPreviewUrl ?? previewUrl;
+		if (!targetUrl) return;
 		if (
 			workspaceHost.capabilities.externalLinks ||
 			(e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey)
 		) {
 			e.preventDefault();
-			void workspaceHost.openExternal(previewUrl);
+			void workspaceHost.openExternal(targetUrl);
 		}
 	}
 
@@ -386,18 +437,52 @@
 		}
 	});
 
-	// Re-mint an expired preview token automatically when returning to the tab.
+	// Rotate the preview cookie silently before expiry so active sessions and
+	// pop-out links stay live without remounting the iframe or losing SPA state.
+	$effect(() => {
+		if (
+			!machine ||
+			activePortNum === null ||
+			!previewUrl ||
+			!previewExpires ||
+			previewExpiresAt <= 0 ||
+			isResting ||
+			isStopped ||
+			isRemoteUnavailable ||
+			isNonHttpPort
+		) {
+			return;
+		}
+		const remainingMs = previewExpiresAt - Date.now();
+		if (remainingMs <= 0) return;
+		const delayMs =
+			remainingMs > SILENT_REFRESH_LEAD_MS
+				? remainingMs - SILENT_REFRESH_LEAD_MS
+				: Math.max(5_000, Math.floor(remainingMs * 0.8));
+		const timer = setTimeout(() => {
+			void refreshPreviewTokenSilently();
+		}, delayMs);
+		return () => clearTimeout(timer);
+	});
+
+	// Refresh approaching-expiry preview cookies silently on tab return; only
+	// remount the iframe if the token already expired while the tab was hidden.
 	$effect(() => {
 		if (typeof document === 'undefined') return;
 		const onVis = () => {
 			if (
-				document.visibilityState === 'visible' &&
-				previewUrl &&
-				previewExpires &&
-				previewExpiresAt > 0 &&
-				Date.now() >= previewExpiresAt - 30_000
+				document.visibilityState !== 'visible' ||
+				!previewUrl ||
+				!previewExpires ||
+				previewExpiresAt <= 0
 			) {
+				return;
+			}
+			const now = Date.now();
+			if (now >= previewExpiresAt) {
 				reloadNonce += 1;
+			} else if (now >= previewExpiresAt - SILENT_REFRESH_LEAD_MS) {
+				void refreshPreviewTokenSilently();
 			}
 		};
 		document.addEventListener('visibilitychange', onVis);
@@ -462,6 +547,7 @@
 
 		if (!currentMachine || portNum === null || resting || stopped || remoteUnavail || nonHttp) {
 			previewUrl = null;
+			externalPreviewUrl = null;
 			previewExpires = false;
 			previewExpiresAt = 0;
 			mintError = null;
@@ -478,6 +564,7 @@
 			.then((res) => {
 				if (cancelled) return;
 				previewUrl = res.url;
+				externalPreviewUrl = res.url;
 				previewExpires = res.expires;
 				const parsedExp = res.expires && res.expiresAt ? Date.parse(res.expiresAt) : NaN;
 				previewExpiresAt = Number.isFinite(parsedExp) ? parsedExp : 0;
@@ -486,6 +573,7 @@
 			.catch((err) => {
 				if (cancelled) return;
 				previewUrl = null;
+				externalPreviewUrl = null;
 				previewExpires = false;
 				previewExpiresAt = 0;
 				mintError = err instanceof Error ? err.message : 'Preview unavailable';
@@ -663,6 +751,31 @@
 							{/if}
 						</div>
 					{/if}
+					<div class="ws-port-foot">
+						<button
+							type="button"
+							class="ws-port-foot-link ws-interactive"
+							onclick={() => {
+								portMenuOpen = false;
+								switchToBrowser();
+							}}
+						>
+							Open in Browser
+						</button>
+						{#if workspaceHost.kind === 'web'}
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- external docs URL -->
+							<a
+								class="ws-port-foot-link ws-interactive"
+								href={DESKTOP_DOCS_URL}
+								target="_blank"
+								rel="noopener noreferrer"
+								onclick={() => (portMenuOpen = false)}
+							>
+								Desktop app
+							</a>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{/if}
+					</div>
 				</div>
 			{/if}
 		</div>
@@ -749,7 +862,7 @@
 				<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
 				<a
 					class="ws-omni-icon ws-interactive"
-					href={previewUrl}
+					href={externalPreviewUrl ?? previewUrl}
 					target="_blank"
 					rel="noopener noreferrer"
 					title="Open in new tab"
@@ -934,6 +1047,13 @@
 						<button
 							type="button"
 							class="ws-empty-link ws-interactive"
+							onclick={switchToBrowser}
+						>
+							Open Browser
+						</button>
+						<button
+							type="button"
+							class="ws-empty-link ws-interactive"
 							onclick={() => void askAgentAboutPreview()}
 						>
 							Ask agent
@@ -963,7 +1083,8 @@
 								class:ws-preview-iframe--fill={isFill}
 								class:ws-preview-iframe--scaled={!isFill}
 								src={previewUrl}
-								sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+								sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads"
+								allow="clipboard-read; clipboard-write; fullscreen"
 								title={activePortObj ? portLabel(activePortObj) : 'App preview'}
 								style:width={isFill ? undefined : `${frameSpec.width}px`}
 								style:height={isFill ? undefined : `${frameSpec.height}px`}
@@ -1253,6 +1374,35 @@
 		margin: 0;
 		font-size: var(--ws-text-xs);
 		color: var(--hk-err);
+	}
+
+	.ws-port-foot {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding-top: 6px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-port-foot-link {
+		display: inline-flex;
+		align-items: center;
+		height: var(--ws-btn-sm-h, 28px);
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		text-decoration: none;
+		cursor: pointer;
+	}
+
+	.ws-port-foot-link:hover {
+		color: var(--ws-ink);
 	}
 
 	.ws-empty-port-form {

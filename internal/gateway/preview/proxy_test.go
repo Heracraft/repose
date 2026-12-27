@@ -836,3 +836,280 @@ func TestProxyBodyCapReturns413AndHardenedLocationRewrite(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyHTTPStreamsPastServerWriteTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: chunk1\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// Hold open past sideServer's aggressive WriteTimeout (120ms).
+		time.Sleep(220 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: chunk2\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer upstream.Close()
+
+	signer := testSigner(t)
+	tok, _, err := signer.Sign(sampleClaims(), 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProxy(ProxyConfig{
+		Signer: signer,
+		Dial:   &fakeDialer{target: upstream.Listener.Addr().String()},
+	})
+
+	srv := &http.Server{
+		Handler:      p,
+		ReadTimeout:  120 * time.Millisecond,
+		WriteTimeout: 120 * time.Millisecond,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	res, err := http.Get("http://" + ln.Addr().String() + "/p/" + tok + "/events")
+	if err != nil {
+		t.Fatalf("SSE request failed: %v", err)
+	}
+	body, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil {
+		t.Fatalf("SSE body read failed after WriteTimeout: %v", err)
+	}
+	if !strings.Contains(string(body), "data: chunk1") || !strings.Contains(string(body), "data: chunk2") {
+		t.Fatalf("SSE body = %q, want both chunk1 and chunk2", string(body))
+	}
+}
+
+func TestProxyHTTPReusesConnectionsPerProjectAndIsolatesTenants(t *testing.T) {
+	upA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "tenant-A")
+	}))
+	defer upA.Close()
+	upB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "tenant-B")
+	}))
+	defer upB.Close()
+
+	claimsA := sampleClaims()
+	claimsB := sampleClaims()
+	claimsB.ProjectID = "0193f0c8-2c5a-7000-8000-000000009999"
+	claimsB.GuestIP = "10.64.2.11"
+
+	dialer := &fakeDialer{
+		dialFn: func(ctx context.Context, projectID, _, _ string, _ int) (net.Conn, error) {
+			if projectID == claimsA.ProjectID {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", upA.Listener.Addr().String())
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", upB.Listener.Addr().String())
+		},
+	}
+
+	signer := testSigner(t)
+	tokA, _, err := signer.Sign(claimsA, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, _, err := signer.Sign(claimsB, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProxy(ProxyConfig{Signer: signer, Dial: dialer})
+
+	// Two sequential requests for tenant A reuse one pooled keep-alive connection.
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest("GET", "/p/"+tokA+"/", nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "tenant-A" {
+			t.Fatalf("tenant A req %d: %d %q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if dialer.callCount() != 1 {
+		t.Fatalf("expected 1 pooled dial for two tenant-A requests, got %d", dialer.callCount())
+	}
+
+	// Tenant B on the same port 3000 must dial its own isolated upstream, never tenant A's.
+	recB := httptest.NewRecorder()
+	p.ServeHTTP(recB, httptest.NewRequest("GET", "/p/"+tokB+"/", nil))
+	if recB.Code != http.StatusOK || recB.Body.String() != "tenant-B" {
+		t.Fatalf("tenant B req: %d %q", recB.Code, recB.Body.String())
+	}
+	if dialer.callCount() != 2 {
+		t.Fatalf("expected 2 total dials across tenant A and tenant B, got %d", dialer.callCount())
+	}
+}
+
+func TestProxyRefreshEndpointRefererRewriteAndExpiredRefererContinuity(t *testing.T) {
+	var gotReferer, gotXFP string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Header.Get("Referer")
+		gotXFP = r.Header.Get("X-Forwarded-Proto")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	signer := testSigner(t)
+	claims := sampleClaims()
+	oldTok, oldExp, err := signer.Sign(claims, 2*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTok, _, err := signer.Sign(claims, 60*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPortClaims := claims
+	otherPortClaims.Port = 5173
+	otherPortTok, _, err := signer.Sign(otherPortClaims, 60*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Clock is past oldTok expiry, while newTok and otherPortTok remain valid.
+	dialer := &fakeDialer{target: upstream.Listener.Addr().String()}
+	p := NewProxy(ProxyConfig{
+		Signer:         signer,
+		Dial:           dialer,
+		FrameAncestors: "https://repose.run https://www.repose.run",
+		Clock:          func() time.Time { return oldExp.Add(5 * time.Second) },
+	})
+
+	// 1. Silent refresh endpoint sets cookie + CORS for allowed ancestor with 0 guest dials.
+	reqRefresh := httptest.NewRequest("GET", "/p/"+newTok+RefreshPath, nil)
+	reqRefresh.Host = "preview.repose.run"
+	reqRefresh.Header.Set("Origin", "https://repose.run")
+	recRefresh := httptest.NewRecorder()
+	p.ServeHTTP(recRefresh, reqRefresh)
+	if recRefresh.Code != http.StatusNoContent {
+		t.Fatalf("refresh status = %d, want 204", recRefresh.Code)
+	}
+	if dialer.callCount() != 0 {
+		t.Fatalf("refresh endpoint dialed guest %d times, want 0", dialer.callCount())
+	}
+	if recRefresh.Header().Get("Access-Control-Allow-Origin") != "https://repose.run" ||
+		recRefresh.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("refresh CORS headers = %v", recRefresh.Header())
+	}
+	var refreshed *http.Cookie
+	for _, c := range recRefresh.Result().Cookies() {
+		if c.Name == CookieName {
+			refreshed = c
+		}
+	}
+	if refreshed == nil || refreshed.Value != newTok || !refreshed.HttpOnly || !refreshed.Secure {
+		t.Fatalf("refresh Set-Cookie = %+v", refreshed)
+	}
+
+	// 2. Expired Referer token + valid refreshed cookie for same (ProjectID, Port) succeeds,
+	// rewrites same-origin Referer without leaking token, and sets X-Forwarded-Proto: https.
+	reqSub := httptest.NewRequest("POST", "/api/save", nil)
+	reqSub.Host = "preview.repose.run"
+	reqSub.Header.Set("Referer", "https://preview.repose.run/p/"+oldTok+"/settings?tab=1")
+	reqSub.Header.Set("Cookie", CookieName+"="+newTok)
+	recSub := httptest.NewRecorder()
+	p.ServeHTTP(recSub, reqSub)
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("expired Referer + matching cookie status = %d, want 200", recSub.Code)
+	}
+	if gotReferer != "http://127.0.0.1:3000/settings?tab=1" {
+		t.Fatalf("rewritten same-origin Referer = %q, want http://127.0.0.1:3000/settings?tab=1", gotReferer)
+	}
+	if strings.Contains(gotReferer, oldTok) || strings.Contains(gotReferer, newTok) {
+		t.Fatalf("Referer leaked token: %q", gotReferer)
+	}
+	if gotXFP != "https" {
+		t.Fatalf("X-Forwarded-Proto = %q, want https", gotXFP)
+	}
+
+	// 3. Expired Referer token + valid cookie for a DIFFERENT port must still be rejected 401.
+	reqMismatch := httptest.NewRequest("GET", "/api/save", nil)
+	reqMismatch.Host = "preview.repose.run"
+	reqMismatch.Header.Set("Referer", "https://preview.repose.run/p/"+oldTok+"/settings")
+	reqMismatch.Header.Set("Cookie", CookieName+"="+otherPortTok)
+	recMismatch := httptest.NewRecorder()
+	p.ServeHTTP(recMismatch, reqMismatch)
+	if recMismatch.Code != http.StatusUnauthorized {
+		t.Fatalf("expired Referer + different-port cookie status = %d, want 401", recMismatch.Code)
+	}
+}
+
+func TestProxyUpstreamHTTPSFallbackAndRecoveryToHTTP(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			w.Header().Set("Location", "https://localhost:3000/app")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<h1>https-guest-ok</h1>")
+	}))
+	defer tlsSrv.Close()
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<h1>plain-http-guest-ok</h1>")
+	}))
+	defer httpSrv.Close()
+
+	var mu sync.Mutex
+	curTarget := tlsSrv.Listener.Addr().String()
+	dialer := &fakeDialer{
+		dialFn: func(ctx context.Context, _, _, _ string, _ int) (net.Conn, error) {
+			mu.Lock()
+			target := curTarget
+			mu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, "tcp", target)
+		},
+	}
+
+	signer := testSigner(t)
+	tok, _, err := signer.Sign(sampleClaims(), 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProxy(ProxyConfig{Signer: signer, Dial: dialer})
+
+	// 1. Plain HTTP hits self-signed HTTPS dev server -> falls back to HTTPS and caches it.
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/p/"+tok+"/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https-guest-ok") {
+		t.Fatalf("HTTPS fallback status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if !p.isTargetHTTPS(sampleClaims()) {
+		t.Fatal("expected target to be cached as HTTPS after fallback")
+	}
+
+	// 2. https://localhost:<port> Location header is rewritten under /p/<tok>.
+	recRedir := httptest.NewRecorder()
+	p.ServeHTTP(recRedir, httptest.NewRequest("GET", "/p/"+tok+"/redir", nil))
+	if loc := recRedir.Header().Get("Location"); loc != "/p/"+tok+"/app" {
+		t.Fatalf("HTTPS loopback redirect Location = %q, want /p/%s/app", loc, tok)
+	}
+
+	// 3. When user stops the HTTPS server and starts a plain HTTP server on the same port,
+	// cached HTTPS recovers cleanly to HTTP.
+	tlsSrv.Close()
+	mu.Lock()
+	curTarget = httpSrv.Listener.Addr().String()
+	mu.Unlock()
+
+	recHTTP := httptest.NewRecorder()
+	p.ServeHTTP(recHTTP, httptest.NewRequest("GET", "/p/"+tok+"/", nil))
+	if recHTTP.Code != http.StatusOK || !strings.Contains(recHTTP.Body.String(), "plain-http-guest-ok") {
+		t.Fatalf("HTTP recovery status=%d body=%q", recHTTP.Code, recHTTP.Body.String())
+	}
+	if p.isTargetHTTPS(sampleClaims()) {
+		t.Fatal("expected HTTPS cache entry cleared after recovering to plain HTTP")
+	}
+}

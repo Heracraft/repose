@@ -162,6 +162,13 @@ func TestWebhookManagerAndTLSIncludePreviewHost(t *testing.T) {
 	if tlsCfg == nil {
 		t.Fatal("expected tls.Config")
 	}
+	wantProtos := map[string]bool{"acme-tls/1": true, "h2": true, "http/1.1": true}
+	for _, p := range tlsCfg.NextProtos {
+		delete(wantProtos, p)
+	}
+	if len(wantProtos) != 0 {
+		t.Fatalf("tlsCfg.NextProtos = %v, missing %v", tlsCfg.NextProtos, wantProtos)
+	}
 	if _, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "evil.example.com"}); err == nil || !strings.Contains(err.Error(), "no certificate") {
 		t.Fatalf("unknown SNI err = %v, want no certificate error", err)
 	}

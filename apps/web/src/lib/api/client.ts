@@ -672,6 +672,12 @@ export const setHostUpdateHold = (id: string, hours: number) =>
 		method: 'PUT',
 		body: { hours }
 	});
+/** Whether a Linux host saves machines' memory to its disk (I-2722). */
+export const setHostFreeze = (id: string, freeze: 'on' | 'off') =>
+	request<{ freeze: import('./types').HostFreeze }>(`/hosts/${encodeURIComponent(id)}/freeze`, {
+		method: 'PUT',
+		body: { freeze }
+	});
 /** Ends an update hold on an owned host (I-2066). */
 export const clearHostUpdateHold = (id: string) =>
 	request<void>(`/hosts/${encodeURIComponent(id)}/update-hold`, { method: 'DELETE' });

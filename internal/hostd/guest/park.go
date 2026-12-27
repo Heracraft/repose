@@ -178,12 +178,11 @@ type ParkImage interface {
 // ParkDeps are the park's host facilities.
 type ParkDeps struct {
 	Sealer park.Sealer
-	// ReadOnly is a host that holds the key to saves and makes none: it
-	// thaws a frozen guest and restores a parked one that another hostd
-	// saved here, and refuses a freeze as a host without a key does
-	// (DECISIONS I-2721).
-	ReadOnly bool
-	Image    ParkImage
+	// Own is a server of the account's own, which may save, wait for its
+	// owner's word or not be able to (DECISIONS I-2722); nil elsewhere. It
+	// thaws and restores what it saved whatever Own says now.
+	Own   *OwnFreeze
+	Image ParkImage
 	// Fingerprint hashes the start of a guest volume (park.Fingerprint).
 	Fingerprint func(dev string) (string, error)
 	// DiskMark counts the writes to a guest volume (park.DiskMark); nil,
@@ -299,7 +298,16 @@ func (m *Manager) imageMount(id string) string { return filepath.Join(m.guestDir
 // snapDir is the snapshot directory inside the image.
 func (m *Manager) snapDir(id string) string { return filepath.Join(m.imageMount(id), "snap") }
 
-func (m *Manager) fcfg() ParkConfig { return m.cfg.Park.withDefaults() }
+func (m *Manager) fcfg() ParkConfig {
+	c := m.cfg.Park.withDefaults()
+	if m.d.Park.Own != nil {
+		c.WriteRate = ownRateUnmeasured
+		if r := m.ownRate.get(); r > 0 {
+			c.WriteRate = r
+		}
+	}
+	return c
+}
 
 func (m *Manager) records() park.Store { return park.Store{Dir: m.fcfg().RecordDir} }
 
@@ -316,13 +324,12 @@ func (m *Manager) bootID() string {
 
 // ParkEnabled reports whether this host parks guests.
 func (m *Manager) ParkEnabled() bool {
-	return m.cfg.Park.Enabled && m.cfg.Park.RecordDir != "" && m.d.Park.Sealer != nil && m.d.Park.Image != nil
+	return m.restoresParks() && m.savesHeld() == ""
 }
 
-// restoresParks reports whether this host brings parked guests back,
-// whoever parked them.
+// restoresParks reports whether this host brings parked guests back.
 func (m *Manager) restoresParks() bool {
-	return m.ParkEnabled() || (m.d.Park.ReadOnly && m.cfg.Park.RecordDir != "" && m.d.Park.Sealer != nil && m.d.Park.Image != nil)
+	return m.cfg.Park.Enabled && m.cfg.Park.RecordDir != "" && m.d.Park.Sealer != nil && m.d.Park.Image != nil
 }
 
 // ParkAll parks every running guest, smallest first, within the
@@ -393,6 +400,9 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 	// Room in the pool: an image takes at most the class's memory; stop
 	// adding guests once the pool would pass the refuse threshold.
 	room := m.parkRoom(ctx)
+	if room >= 0 {
+		room = max(min(room, m.underRoom()), 0)
+	}
 	results := make([]ParkResult, len(run))
 	take := make([]bool, len(run))
 	touched := m.touchedBytes(ctx, run)

@@ -221,6 +221,21 @@ func TestVerifyRejectsTamperingVersionAndExpiry(t *testing.T) {
 	if _, err := s.Verify(tok, exp.Add(time.Second)); !errors.Is(err, ErrExpired) {
 		t.Fatalf("Verify at exp+1s err = %v, want ErrExpired", err)
 	}
+
+	// VerifyAllowExpired accepts valid-MAC expired token and still rejects tampered or wrong-key tokens.
+	gotExpired, err := s.VerifyAllowExpired(tok)
+	if err != nil {
+		t.Fatalf("VerifyAllowExpired(valid expired) err = %v", err)
+	}
+	if gotExpired.ProjectID != validClaims().ProjectID || gotExpired.Port != 3000 {
+		t.Fatalf("VerifyAllowExpired claims = %+v", gotExpired)
+	}
+	if _, err := otherSigner.VerifyAllowExpired(tok); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("VerifyAllowExpired(wrong key) err = %v, want ErrInvalidToken", err)
+	}
+	if _, err := s.VerifyAllowExpired(parts[0] + "." + parts[1] + "." + string(badSig)); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("VerifyAllowExpired(tampered sig) err = %v, want ErrInvalidToken", err)
+	}
 }
 
 func TestSignAndVerifyRejectInvalidClaims(t *testing.T) {

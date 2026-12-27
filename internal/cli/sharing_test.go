@@ -436,7 +436,7 @@ func TestHostListSaysAMacIsLocked(t *testing.T) {
 	if err := HostLsCmd(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.Contains(got, "mac-mini: locked: resting machines keep their memory until you unlock it.\n") {
+	if got := out.buf.String(); !strings.Contains(got, "mac-mini: locked: paused machines freeze once you unlock it.\n") {
 		t.Fatalf("host ls:\n%s", got)
 	}
 }

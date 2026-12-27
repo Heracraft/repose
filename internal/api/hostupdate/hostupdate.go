@@ -64,6 +64,7 @@ type Service struct {
 	Log             *slog.Logger
 	Interval        time.Duration // the delivery loop's tick; 0 is a minute
 	ChannelCacheTTL time.Duration // <0 disables caching; 0 uses defaultChannelCacheTTL
+	FreezeApplyWait time.Duration // <0 disables waiting after SetFreeze; 0 uses defaultFreezeApplyWait
 
 	chanMu   sync.Mutex
 	chanAt   time.Time
@@ -166,6 +167,12 @@ func (s *Service) OnHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hell
 		}
 		s.deliver(ctx, &hostID)
 	}
+	if hasFeature(h.GetFeatures(), FeatureHostFreeze) {
+		s.recordFreeze(ctx, hostID, h.GetFreezeState(), h.GetFreezeChoice(), h.GetFreezeTpm())
+		if s.Send != nil {
+			s.deliverFreeze(ctx, &hostID)
+		}
+	}
 }
 
 // OnHeartbeat records any newer last-result.json reported on a Heartbeat
@@ -176,6 +183,7 @@ func (s *Service) OnHeartbeat(ctx context.Context, hostID uuid.UUID, hb *hostdv1
 		return
 	}
 	s.recordUpdate(ctx, hostID, hb.GetLastUpdate())
+	s.recordFreeze(ctx, hostID, hb.GetFreezeState(), hb.GetFreezeChoice(), hb.GetFreezeTpm())
 }
 
 // SetHold stores the owner's hold (nil clears it) and wakes the loop.
@@ -191,6 +199,10 @@ func (s *Service) SetHold(ctx context.Context, hostID uuid.UUID, until *time.Tim
 // When the host refuses or fails to persist the hold, update_hold_sent is
 // cleared so the next delivery tick retries it.
 func (s *Service) OnResult(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result) bool {
+	if isFreezeResult(r) {
+		s.onFreezeResult(ctx, hostID, r)
+		return true
+	}
 	if !strings.HasPrefix(r.GetCommandId(), HoldPrefix) {
 		return false
 	}
@@ -231,6 +243,9 @@ func (s *Service) Run(ctx context.Context) {
 func (s *Service) deliver(ctx context.Context, only *uuid.UUID) {
 	if s.Send == nil {
 		return
+	}
+	if only == nil {
+		s.deliverFreeze(ctx, nil)
 	}
 	rows, err := s.Pool.Query(ctx, `select id, case when update_hold_until > now() then extract(epoch from update_hold_until)::bigint else 0 end from hosts
 		where state in ('ready','draining') and $1 = any(features)

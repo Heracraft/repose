@@ -457,7 +457,7 @@ func (m *Manager) SaveRests(ctx context.Context) int {
 // whatever its rest's length (saveForRoom).
 func (m *Manager) saveRests(ctx context.Context, force bool) int {
 	m.retryFailedRestDiscards(ctx)
-	if m.d.RestBySave == nil {
+	if m.d.RestBySave == nil || m.savesHeld() != "" {
 		return 0
 	}
 	gs, err := m.d.State.ListGuests()

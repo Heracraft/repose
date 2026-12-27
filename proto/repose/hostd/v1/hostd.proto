@@ -230,6 +230,14 @@ message Hello {
   string hostd_version = 15;
   UpdateReport last_update = 16;
   int64 update_hold_until = 17;
+  // On an x86 server of the account's own: whether it saves machines'
+  // memory to its disk (`on`), or why not (`off`, `no_tpm`, `no_tools`,
+  // `no_key`), its owner's choice as the host keeps it (`on`, `off`,
+  // empty for none), and whether its wrapping key is sealed to a TPM 2.0.
+  // Empty and false from every other host (DECISIONS I-2722).
+  string freeze_state = 30;
+  string freeze_choice = 31;
+  bool freeze_tpm = 32;
   // HostInfo's provider, region, sku and cpu_model at this hostd's start so
   // already-registered hosts populate hosts.{provider,region,sku,cpu_model}
   // on reconnect without re-registering (DECISIONS I-2592). Empty from an
@@ -277,6 +285,10 @@ message Heartbeat {
   // While memory_short: what the Mac's programs other than its machines
   // hold, packed and swapped memory at its full size.
   uint64 other_programs_bytes = 11;
+  // Hello's, as they are now (DECISIONS I-2722).
+  string freeze_state = 30;
+  string freeze_choice = 31;
+  bool freeze_tpm = 32;
 }
 
 message Secret { string name = 1; bytes value = 2; }
@@ -728,6 +740,7 @@ message Command {
     PrefetchBase prefetch_base = 37; // DECISIONS I-2108
     FreezeGuest freeze_guest = 38; // DECISIONS I-2581
     SetLayer set_layer = 39; // DECISIONS I-2688
+    SetHostFreeze set_host_freeze = 45; // DECISIONS I-2722
   }
 }
 
@@ -794,6 +807,12 @@ message RestartHost { bool force = 1; }
 // repose-hostd-update reads it. A host without UpdateStateDir (such as a
 // NixOS fleet host) answers invalid_argument.
 message SetUpdateHold { int64 until_unix = 1; }
+
+// SetHostFreeze is the owner's word on whether an x86 server of theirs
+// saves machines' memory to its disk, `on` or `off` (DECISIONS I-2722). The
+// host keeps it. Only a hostd that names `host_freeze` in Hello.features
+// takes it; any other answers invalid_argument.
+message SetHostFreeze { string freeze = 1; }
 
 // DeleteSnapshot removes one snapshot a host keeps on its own disk (an
 // owned host's --snapshot-dir, DECISIONS I-1372, I-1636): the api's

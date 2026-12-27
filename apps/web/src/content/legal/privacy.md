@@ -129,7 +129,9 @@ and Amazon S3 (US East, `us-east-1`) with server-side encryption. When a
 machine freezes or its host restarts, its encrypted memory image stays on
 that host's disk; the host wraps each image key offline with our KMS public
 key bound to that host, and our control plane unwraps the key over mTLS
-when the machine wakes without storing the key or the memory image. Our
+when the machine wakes without storing the key or the memory image. On a
+Linux server of your own, that image is encrypted with a key the server
+keeps itself, sealed to its TPM chip when it has one; we hold neither. Our
 database runs on a virtual machine in Microsoft Azure (East US) and is
 backed up nightly to Cloudflare R2. Identity is handled by a Logto instance we run
 ourselves; GitHub sees only the sign-in. Payments are handled by Polar,

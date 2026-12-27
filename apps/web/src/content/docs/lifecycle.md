@@ -100,11 +100,11 @@ A machine never rests while an agent is working. Once nobody is using it for abo
 - **Paused**: its cores stop and its memory stays.
 - **Frozen**: after an hour paused, its memory is saved to disk, encrypted.
 
-A machine on your own Linux host stays paused because that host has no key to encrypt saved memory.
+On a Linux host of your own without a TPM chip, machines stay paused until you [turn freezing on](/docs/secrets#frozen-machines-on-your-own-linux-server).
 
 repose keeps a machine paused when its host lacks disk space or a save would take over a minute, retrying after 10 minutes.
 
-`repose status` tells you why a paused machine has not frozen. `repose events` lists a missing key once, and any other reason once per rest.
+`repose status` tells you why a paused machine has not frozen. `repose events` lists it too.
 
 Nothing ends. A paused machine resumes and a frozen one thaws with every process still there. A paused machine counts against your plan's memory; a frozen one does not. Freeze a running machine on demand with `repose freeze` or from Workspace.
 

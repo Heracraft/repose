@@ -121,6 +121,7 @@ type Stream struct {
 	guestKick chan struct{}
 	samples   []*hostdv1.Samples
 	kick      chan struct{}
+	hbKick    chan struct{}
 	connected bool
 	reconnect chan struct{}
 	dropped   uint64
@@ -146,8 +147,16 @@ func New(cfg Config, dialer Dialer, host Host, m *metrics.M, log *slog.Logger) *
 	return &Stream{
 		cfg: cfg, dialer: dialer, host: host, metrics: m, log: log,
 		out: make(chan *hostdv1.HostMessage, 8192), events: map[string]*hostdv1.Event{},
-		kick: make(chan struct{}, 1), reconnect: make(chan struct{}, 1),
+		kick: make(chan struct{}, 1), hbKick: make(chan struct{}, 1), reconnect: make(chan struct{}, 1),
 		guestSent: map[string]bool{}, guestKick: make(chan struct{}, 1),
+	}
+}
+
+// KickHeartbeat requests an immediate Heartbeat on the active session.
+func (s *Stream) KickHeartbeat() {
+	select {
+	case s.hbKick <- struct{}{}:
+	default:
 	}
 }
 
@@ -415,6 +424,10 @@ func (s *Stream) sender(ctx context.Context, sess hostdv1.HostService_SessionCli
 		case <-ctx.Done():
 			return nil
 		case <-hb.C:
+			if err := sess.Send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: s.host.Heartbeat()}}); err != nil {
+				return err
+			}
+		case <-s.hbKick:
 			if err := sess.Send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: s.host.Heartbeat()}}); err != nil {
 				return err
 			}

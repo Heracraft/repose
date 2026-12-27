@@ -97,9 +97,9 @@ Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/S
 
 ## Isolated port previews
 
-Open **Preview** on a running machine for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 15-minute signed `https://preview.repose.run/p/TOKEN/` link on an isolated origin with HTTP and WebSocket forwarding.
+Open **Preview** for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 60-minute `https://preview.repose.run/p/TOKEN/` link with HTTP/2, SSE, WebSocket and self-signed HTTPS support, refreshing its cookie without reloading.
 
-In **Preview**, search by name or port, see which thread owns a server, or stop it. Agent servers stay up while their thread is open and stop on done or delete.
+Click `http://localhost:<port>` in chat to open it in **Preview**, or use its menu to pick a port, stop a thread's server, or open **Browser**. Agent servers stay up while their thread is open and stop on done or delete.
 
 ## Shared browser and schedules
 

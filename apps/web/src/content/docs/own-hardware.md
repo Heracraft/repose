@@ -131,7 +131,7 @@ To free space, delete files in a machine and run `sudo fstrim -a`, remove a mach
 A host that is off, asleep or off the network shows `offline` after 90 seconds, in `repose host ls`, `repose ls` and the dashboard.
 
 - Off the network: your machines keep running.
-- Shut down or restarted: repose starts the machines that were running once the host is back. They lose their memory and keep their disks.
+- Shut down or restarted: repose starts the machines that ran, from disk. A Linux machine that [freezes machines](/docs/secrets#frozen-machines-on-your-own-linux-server) keeps memory for 6 hours, not through power cuts.
 - A Mac with FileVault on waits at its unlock screen, and nothing starts until you unlock it.
 
 After 5 minutes offline you get a [notification](/docs/notifications), and one when it's back.

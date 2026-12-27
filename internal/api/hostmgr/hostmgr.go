@@ -287,7 +287,7 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 			pool_unavailable = false, load1 = 0, running_guests = 0, last_heartbeat_at = null, nixos_system = null,
 			arch = null, cpu_model = null, ch_version = null, features = '{}', session_locked = false, memory_short = false, other_programs_bytes = 0,
 			hostd_version = null, update_outcome = null, update_version = null, update_from = null, update_at = null,
-			update_hold_until = null, update_hold_sent = null, created_at = now()
+			update_hold_until = null, update_hold_sent = null, freeze_state = null, freeze_choice = null, freeze_sent = null, created_at = now()
 			where id = $1`, h.ID, nilIfEmpty(req.Provider), nilIfEmpty(req.SKU), nilIfEmpty(req.Region))
 		return token, h.ID, err
 	}
@@ -1134,6 +1134,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:
 		return "FreezeGuest"
+	case *hostdv1.Command_SetHostFreeze:
+		return "SetHostFreeze"
 	}
 	return "unknown"
 }

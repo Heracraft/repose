@@ -1540,7 +1540,7 @@ func (s *Server) freezeProject(w http.ResponseWriter, r *http.Request) error {
 	}
 	var canFreeze bool
 	if p.HostID != nil {
-		_ = s.d.Pool.QueryRow(r.Context(), `select state = 'ready' and 'freeze' = any(features) from hosts where id = $1`, *p.HostID).Scan(&canFreeze)
+		_ = s.d.Pool.QueryRow(r.Context(), `select state = 'ready' and ('freeze' = any(features) or 'host_freeze' = any(features)) from hosts where id = $1`, *p.HostID).Scan(&canFreeze)
 	}
 	if !canFreeze {
 		return withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", p.Slug),
@@ -1628,7 +1628,7 @@ func (s *Server) swapFreezeProjects(r *http.Request, u *store.User, targetID uui
 		if !alreadyFrozen {
 			var canFreeze bool
 			if vp.HostID != nil {
-				_ = s.d.Pool.QueryRow(ctx, `select state = 'ready' and 'freeze' = any(features) from hosts where id = $1`, *vp.HostID).Scan(&canFreeze)
+				_ = s.d.Pool.QueryRow(ctx, `select state = 'ready' and ('freeze' = any(features) or 'host_freeze' = any(features)) from hosts where id = $1`, *vp.HostID).Scan(&canFreeze)
 			}
 			if !canFreeze {
 				return nil, nil, withDetail(errf("conflict", "could not freeze %s: this host does not support freezing", vp.Slug),

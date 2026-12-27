@@ -141,6 +141,10 @@ type Options struct {
 	// NotParkedReason is the park's reason for each of NotParked;
 	// "" is "started with nobody logged in".
 	NotParkedReason string
+	// OwnFreezeState, when non-empty, makes this fake act as an owned x86
+	// server with host_freeze (on, off, no_tpm, no_tools, no_key; I-2722).
+	OwnFreezeState string
+	OwnFreezeTPM   bool
 }
 
 // Fake is one fake host.
@@ -212,6 +216,10 @@ type Fake struct {
 	// wakeHostBusy makes WakeGuest of a frozen guest fail with
 	// insufficient_capacity while keeping the guest frozen (I-2582).
 	wakeHostBusy bool
+	// ownFreezeState/Choice/TPM simulate an owned x86 server's OwnFreeze (I-2722).
+	ownFreezeState  string
+	ownFreezeChoice string
+	ownFreezeTPM    bool
 }
 
 // SetFreezeRefuse makes later FreezeGuest commands refuse with why_not.
@@ -337,7 +345,11 @@ func New(opts Options) *Fake {
 	if opts.Fail == nil {
 		opts.Fail = map[string]string{}
 	}
-	return &Fake{opts: opts, guests: map[string]*Guest{}, results: map[string]*hostdv1.Result{}, asks: map[string]*hostdv1.AnswerQuestion{}, holds: map[string]*hostdv1.AnswerQuestion{}}
+	return &Fake{
+		opts: opts, guests: map[string]*Guest{}, results: map[string]*hostdv1.Result{},
+		asks: map[string]*hostdv1.AnswerQuestion{}, holds: map[string]*hostdv1.AnswerQuestion{},
+		ownFreezeState: opts.OwnFreezeState, ownFreezeTPM: opts.OwnFreezeTPM,
+	}
 }
 
 // Ask emits an AgentQuestion as a guest's repose-ask would, and makes the
@@ -665,6 +677,12 @@ func (f *Fake) Hello() *hostdv1.Hello {
 			h.Features = append(h.Features, "connector_forward")
 		}
 	}
+	if f.ownFreezeState != "" {
+		h.Features = append(h.Features, "host_freeze")
+		h.FreezeState = f.ownFreezeState
+		h.FreezeChoice = f.ownFreezeChoice
+		h.FreezeTpm = f.ownFreezeTPM
+	}
 	if f.poolDown {
 		h.PoolFreeBytes, h.PoolBytes, h.PoolUnavailable = 0, 0, true
 	}
@@ -720,20 +738,7 @@ func (f *Fake) Run(ctx context.Context, conn grpc.ClientConnInterface) error {
 			case <-sctx.Done():
 				return
 			case <-hb.C:
-				f.mu.Lock()
-				running := uint32(0)
-				for _, g := range f.guests {
-					if g.State == "running" {
-						running++
-					}
-				}
-				dr := f.draining
-				hb := &hostdv1.Heartbeat{FreeMemBytes: f.freeMemLocked(), PoolFreeBytes: f.poolFreeLocked(), PoolBytes: 1 << 40, Load1: 0.1, RunningGuests: running, Draining: dr}
-				if f.poolDown {
-					hb.PoolFreeBytes, hb.PoolBytes, hb.PoolUnavailable = 0, 0, true
-				}
-				f.mu.Unlock()
-				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: hb}}) // a dead stream ends Recv
+				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: f.heartbeat()}}) // a dead stream ends Recv
 			case <-sm.C:
 				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Samples{Samples: f.Samples()}}) // same
 			}
@@ -750,10 +755,39 @@ func (f *Fake) Run(ctx context.Context, conn grpc.ClientConnInterface) error {
 		if c, ok := msg.Msg.(*hostdv1.ApiMessage_Command); ok {
 			go func(cmd *hostdv1.Command) {
 				res := f.Execute(cmd)
+				// Mirror real hostd stream: send a fresh Heartbeat right ahead
+				// of every Result so freeze_state/memory updates land immediately.
+				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: f.heartbeat()}})
 				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Result{Result: res}}) // same
 			}(c.Command)
 		}
 	}
+}
+
+func (f *Fake) heartbeat() *hostdv1.Heartbeat {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	running := uint32(0)
+	for _, g := range f.guests {
+		if g.State == "running" {
+			running++
+		}
+	}
+	hb := &hostdv1.Heartbeat{
+		FreeMemBytes:  f.freeMemLocked(),
+		PoolFreeBytes: f.poolFreeLocked(),
+		PoolBytes:     1 << 40,
+		Load1:         0.1,
+		RunningGuests: running,
+		Draining:      f.draining,
+		FreezeState:   f.ownFreezeState,
+		FreezeChoice:  f.ownFreezeChoice,
+		FreezeTpm:     f.ownFreezeTPM,
+	}
+	if f.poolDown {
+		hb.PoolFreeBytes, hb.PoolBytes, hb.PoolUnavailable = 0, 0, true
+	}
+	return hb
 }
 
 // Samples builds one Samples message with a busy fake guest.
@@ -868,6 +902,8 @@ func kind(cmd *hostdv1.Command) string {
 		return "DeleteSnapshot"
 	case *hostdv1.Command_RestartHost:
 		return "RestartHost"
+	case *hostdv1.Command_SetHostFreeze:
+		return "SetHostFreeze"
 	}
 	return ""
 }
@@ -1369,7 +1405,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			r.Payload = &hostdv1.Result_Wake{Wake: &hostdv1.WakeResult{WasResting: true, WakeMs: 40}}
 		})
 	case *hostdv1.Command_FreezeGuest:
-		if f.opts.NoPause || f.opts.NoFreeze {
+		if f.opts.NoPause || (f.opts.NoFreeze && f.opts.OwnFreezeState == "") {
 			return errResult(id, "invalid_argument", "unknown command")
 		}
 		f.mu.Lock()
@@ -1386,6 +1422,12 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		if g.Resting && g.RestingTier == "frozen" {
 			return ok(func(r *hostdv1.Result) {
 				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: true, AlreadyFrozen: true, At: g.RestingAt.Unix()}}
+			})
+		}
+		if f.ownFreezeState != "" && f.ownFreezeState != "on" {
+			why := f.ownFreezeState
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_Freeze{Freeze: &hostdv1.FreezeResult{Frozen: false, WhyNot: why}}
 			})
 		}
 		if f.freezeRefuse != "" {
@@ -1441,6 +1483,23 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		f.mu.Lock()
 		f.draining = true
 		f.mu.Unlock()
+		return ok(nil)
+	case *hostdv1.Command_SetHostFreeze:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.ownFreezeState == "" {
+			return errResult(id, "invalid_argument", "this host takes no freeze setting")
+		}
+		choice := c.SetHostFreeze.GetFreeze()
+		if choice != "on" && choice != "off" {
+			return errResult(id, "invalid_argument", "freeze is on or off")
+		}
+		f.ownFreezeChoice = choice
+		if choice == "off" {
+			f.ownFreezeState = "off"
+		} else if f.ownFreezeState == "off" || f.ownFreezeState == "no_tpm" {
+			f.ownFreezeState = "on"
+		}
 		return ok(nil)
 	case *hostdv1.Command_RestartHost:
 		// hostd's RestartHost (DECISIONS I-1690): refused on a host that
