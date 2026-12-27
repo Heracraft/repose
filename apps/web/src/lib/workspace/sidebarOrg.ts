@@ -1,5 +1,6 @@
 import { wakeWords, type WakeTier } from '$lib/frozen';
 import { isCompacting } from './compaction';
+import { isPromptDerivedGoalTitle, isUsableGoalLeadTitle } from './goals';
 import { heldRow } from './usageLimits';
 import type {
 	Goal,
@@ -1699,6 +1700,8 @@ export function syncGoalsIntoGroups(
 		isOpenThread?: (threadKey: string) => boolean;
 		/** True when a goal is closed/settled even without `finished_at` (e.g., its lead thread was marked done). */
 		isSettledGoal?: (goal: RailGoal) => boolean;
+		/** The lead thread's current title, so an auto-named goal group follows generated thread titles too. */
+		leadTitle?: (goal: RailGoal) => string | undefined;
 		nowMs?: number;
 	} = {}
 ): GoalRailSync {
@@ -1724,6 +1727,12 @@ export function syncGoalsIntoGroups(
 		const ownId = goalGroupId(goal.machine, goal.lead_thread_id);
 		const settledGoal = Boolean(goal.finished_at) || Boolean(opts.isSettledGoal?.(goal));
 		const ownGroup = next.groups.find((g) => g.id === ownId);
+		const leadName = sanitizeGroupName(goal.name);
+		const rawLeadTitle = opts.leadTitle?.(goal);
+		const generatedTitle = isUsableGoalLeadTitle(rawLeadTitle, goal.text)
+			? sanitizeGroupName(rawLeadTitle!)
+			: '';
+		const derivedName = leadName || generatedTitle;
 
 		// Day-2 cleanup (UX-24): prune empty/settled auto-named `goal-*` groups for finished or closed
 		// goals so historical goals do not accumulate indefinitely. If the goal is reopened later, its
@@ -1736,7 +1745,9 @@ export function syncGoalsIntoGroups(
 				!entry?.userNamed &&
 				(ownGroup.name === entry?.autoName ||
 					ownGroup.name === goalGroupName(goal.text) ||
-					(Boolean(goal.name) && ownGroup.name === sanitizeGroupName(goal.name)));
+					isPromptDerivedGoalTitle(ownGroup.name, goal.text) ||
+					(Boolean(leadName) && ownGroup.name === leadName) ||
+					(Boolean(generatedTitle) && ownGroup.name === generatedTitle));
 			if (!hasOpen && isAutoNamed) {
 				next = ungroupGroup(next, ownGroup.id);
 				deleteEntry(leadKey);
@@ -1750,7 +1761,7 @@ export function syncGoalsIntoGroups(
 			if (entry?.grouped) continue;
 			if (settledGoal && opts.isOpenThread && !opts.isOpenThread(leadKey)) continue;
 			if (opts.canCreate && !opts.canCreate(goal)) continue;
-			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
+			const name = derivedName || goalGroupName(goal.text);
 			// Another browser may have made the goal's group and lost its lead to a stale list.
 			const theirs = next.groups.find((g) => g.id === ownId);
 			if (theirs) {
@@ -1761,7 +1772,7 @@ export function syncGoalsIntoGroups(
 			}
 		}
 		if (!group) {
-			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
+			const name = derivedName || goalGroupName(goal.text);
 			const made = createGroup(next, name, [leadKey], nowMs, ownId);
 			if (!made.group) {
 				noGroupFor.push(leadKey);
@@ -1816,16 +1827,21 @@ export function syncGoalsIntoGroups(
 			setEntry(leadKey, entry);
 		}
 
-		const leadName = sanitizeGroupName(goal.name);
 		const current = next.groups.find((g) => g.id === group!.id);
 		if (current && !entry.userNamed) {
 			const isAutoNamed =
 				(entry.autoName !== undefined && current.name === entry.autoName) ||
-				(entry.autoName === undefined && current.name === goalGroupName(goal.text));
+				(entry.autoName === undefined &&
+					(current.name === goalGroupName(goal.text) ||
+						isPromptDerivedGoalTitle(current.name, goal.text) ||
+						(Boolean(leadName) && current.name === leadName) ||
+						(Boolean(generatedTitle) && current.name === generatedTitle)));
 			if (isAutoNamed) {
-				if (leadName && current.name !== leadName) {
-					next = renameGroup(next, current.id, leadName, nowMs);
-					setEntry(leadKey, { ...entry, autoName: leadName });
+				if (derivedName && current.name !== derivedName) {
+					next = renameGroup(next, current.id, derivedName, nowMs);
+					setEntry(leadKey, { ...entry, autoName: derivedName });
+				} else if (entry.autoName === undefined) {
+					setEntry(leadKey, { ...entry, autoName: current.name });
 				}
 			} else if (current.name !== entry.autoName) {
 				setEntry(leadKey, { ...entry, autoName: undefined, userNamed: true });

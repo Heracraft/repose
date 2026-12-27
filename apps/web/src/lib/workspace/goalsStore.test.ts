@@ -379,6 +379,24 @@ describe('goals in the store', () => {
 		// The person named it: the lead's later name for the goal does not replace theirs.
 		emit('goal.updated', goal({ revision: 3, name: 'Stripe checkout' }));
 		expect(groups()[0].name).toBe('Card payments');
+		expect(store.goalNameOf(store.goals[0])).toBe('Card payments');
+	});
+
+	it('updates both goalNameOf and the sidebar group when the lead thread auto-generates a title', async () => {
+		const spacedPrompt = 'Let   customers   pay invoices by card without leaving checkout';
+		goals = [goal({ text: spacedPrompt, name: '' })];
+		threads = [thread('lead', { title: 'Let customers pay invoices by card without leaving checkout' })];
+		await boot();
+		await vi.waitFor(() => expect(groups()).toHaveLength(1));
+		expect(groups()[0].name).toBe('Let customers pay invoices by…');
+
+		emit('thread.updated', thread('lead', { title: 'Card invoice payments' }));
+		expect(store.goalNameOf(store.goals[0])).toBe('Card invoice payments');
+		expect(groups()[0].name).toBe('Card invoice payments');
+
+		emit('goal.updated', goal({ revision: 2, text: spacedPrompt, name: 'Card checkout' }));
+		expect(store.goalNameOf(store.goals[0])).toBe('Card checkout');
+		expect(groups()[0].name).toBe('Card checkout');
 	});
 
 	it('shows the list of all goals in the centre until a thread is chosen', async () => {

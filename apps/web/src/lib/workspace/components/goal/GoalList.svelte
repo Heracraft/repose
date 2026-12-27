@@ -2,7 +2,7 @@
   Every goal, sorted attention-first: waiting, failed, blocked, stalled,
   working, held, paused, then finished under their own heading.
   Direction 3 — Focus-First prioritization:
-  - Open goals stand out at full contrast on elevated cards with live state and
+  - Open goals use clean, borderless hover-tinted rows with live state and
     outcome summary.
   - Finished goals recede into sleek compact single-line summary rows with
     zero repetitive checkmarks or 4/4 fractions.
@@ -328,7 +328,7 @@
 	.gl-open-cards {
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 2px;
 		margin: 0;
 		padding: 0;
 		list-style: none;
@@ -337,14 +337,14 @@
 		position: relative;
 		display: grid;
 		grid-template-columns: 14px minmax(0, 1fr) auto;
-		column-gap: 12px;
+		column-gap: 10px;
 		align-items: start;
-		width: 100%;
-		padding: 14px 16px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md, 10px);
-		background: var(--ws-panel-card-bg);
-		box-shadow: var(--ws-elevated-shadow);
+		width: calc(100% + 20px);
+		margin: 0 -10px;
+		padding: 9px 10px;
+		border: 0;
+		border-radius: var(--ws-radius-sm, 6px);
+		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
 		line-height: 20px;
@@ -352,34 +352,7 @@
 		cursor: pointer;
 		overflow: hidden;
 		box-sizing: border-box;
-		transition: border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
-	}
-	.gl-card[data-attention='true']:not([data-state='failed'])::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 2px;
-		background: var(--ws-status-approval);
-	}
-	.gl-card[data-state='failed']::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 2px;
-		background: var(--ws-status-failed);
-	}
-	.gl-card[data-state='working']::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 2px;
-		background: var(--ws-status-working);
+		transition: background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
 	}
 	.gl-card:focus-visible,
 	.gl-row-done:focus-visible {
@@ -452,12 +425,9 @@
 		display: inline-flex;
 		align-items: center;
 		height: 20px;
-		padding: 0 7px;
-		border-radius: var(--ws-radius-sm, 6px);
-		background: var(--ws-surface-subtle);
 		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-ink-2);
+		font-weight: 450;
+		color: var(--ws-ink-3);
 		white-space: nowrap;
 	}
 
@@ -586,7 +556,7 @@
 
 	@media (hover: hover) and (pointer: fine) {
 		.gl-card:hover {
-			border-color: var(--ws-border-strong);
+			background: var(--ws-hover-canvas);
 		}
 		.gl-row-done:hover {
 			background: var(--ws-hover-canvas);

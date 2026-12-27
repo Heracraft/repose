@@ -36,8 +36,8 @@ const mockStore = vi.hoisted(() => ({
 		pending_approvals: 0,
 		active_threads: 1
 	} as Machine | undefined,
-	health: { ok: true, mode: 'hosted', local_machine: '', preview_origin: '' } as
-		| { ok: boolean; mode: 'local' | 'hosted'; local_machine: string; preview_origin: string }
+	health: { ok: true, mode: 'hosted', local_machine: '', preview_origin: '', features: [] as string[] } as
+		| { ok: boolean; mode: 'local' | 'hosted'; local_machine: string; preview_origin: string; features?: string[] }
 		| undefined,
 	ports: [
 		{ port: 5173, host: '127.0.0.1', pid: 1234, process: 'vite', title: 'App', http_ok: true }
@@ -201,5 +201,51 @@ describe('PreviewInspector host preview resolution', () => {
 		);
 		externalLink!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
 		expect(nativeOpen).toHaveBeenCalledWith('http://localhost:3000/settings?tab=keys');
+	});
+
+	it('renders thread title and Stop button only when stop_port feature and can_stop are present', async () => {
+		const stopSpy = vi.spyOn(api, 'stopPort').mockResolvedValue({ ok: true, port: 5173 });
+		vi.spyOn(api, 'mintPreview').mockResolvedValue({
+			url: 'https://preview.repose.run/p/v1.tok/',
+			token: 'v1.tok',
+			expires_at: new Date(Date.now() + 900_000).toISOString()
+		});
+		mockStore.health = {
+			ok: true,
+			mode: 'hosted',
+			local_machine: '',
+			preview_origin: '',
+			features: ['stop_port']
+		};
+		mockStore.ports = [
+			{
+				port: 5173,
+				host: '127.0.0.1',
+				pid: 1234,
+				process: 'vite',
+				title: 'App',
+				thread_id: 'thr-1',
+				thread_title: 'Landing polish',
+				can_stop: true,
+				http_ok: true
+			}
+		];
+
+		instance = mount(PreviewInspector, { target });
+		await settleMicrotasks();
+
+		const trigger = target.querySelector<HTMLButtonElement>('button.ws-port-trigger');
+		expect(trigger).not.toBeNull();
+		trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		await settleMicrotasks();
+
+		expect(target.querySelector('.ws-port-opt-thread')?.textContent).toBe('Landing polish');
+		const stopBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Stop server on :5173"]');
+		expect(stopBtn).not.toBeNull();
+		stopBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		await settleMicrotasks();
+
+		expect(stopSpy).toHaveBeenCalledWith('kanali', 5173);
+		expect(mockStore.refreshPorts).toHaveBeenCalledWith({ fresh: true });
 	});
 });

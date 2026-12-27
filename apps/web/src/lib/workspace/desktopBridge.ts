@@ -386,6 +386,7 @@ export function subscribeDesktopState(
 export function resetDesktopStateForTest(): void {
 	unbindUpdateStatus?.();
 	unbindUpdateStatus = null;
+	activeCloseBrowserInspector = null;
 	updateStatus = null;
 	updatesDialogOpen = false;
 	stateSnapshot = { health: null, tunnels: null, bridges: {}, asks: [] };
@@ -576,11 +577,17 @@ export async function desktopOpenPortInBrowser(machine: string, guestPort: numbe
 	return desktopOpenExternal(url);
 }
 
+let activeCloseBrowserInspector: ((machine: string) => void) | null = null;
+
 export async function desktopPopOutBrowser(machine: string): Promise<boolean> {
 	const bridge = getDesktopBridge();
 	if (!bridge || !machine) return false;
 	const res = await bridge.popOutBrowser(machine);
-	return Boolean(res?.ok);
+	const ok = Boolean(res?.ok);
+	if (ok) {
+		activeCloseBrowserInspector?.(machine);
+	}
+	return ok;
 }
 
 // ---------- Authenticated Daemon Request Layer ----------
@@ -2654,6 +2661,9 @@ function bindDesktopLifecycle(ctx: WorkspaceHostLifecycleContext): () => void {
 	const bridge = getDesktopBridge();
 	if (!bridge) return () => {};
 
+	const closeBrowserInspector = ctx.closeBrowserInspector ?? null;
+	activeCloseBrowserInspector = closeBrowserInspector;
+
 	const unbindMenu = bridge.onMenuAction((action) => {
 		switch (action) {
 			case 'new-thread':
@@ -2717,6 +2727,9 @@ function bindDesktopLifecycle(ctx: WorkspaceHostLifecycleContext): () => void {
 		: () => {};
 
 	return () => {
+		if (activeCloseBrowserInspector === closeBrowserInspector) {
+			activeCloseBrowserInspector = null;
+		}
 		unbindMenu();
 		unbindFocus();
 		unbindBeforeClose();

@@ -11,15 +11,15 @@ Open **Workspace** (`/workspace`) in a browser or [Repose Desktop](/docs/desktop
 
 The left rail lists every machine and its state. Pick a machine to view threads, open a terminal, inspect git diffs or start a thread with any installed agent.
 
-On a project's page you open its machine here with **Open in Workspace**, and a thread from **Threads**, which lists up to five, the ones that need you first. With messages from terminal agents too, you switch between **Threads** and **Messages**.
+On a project's page, **Open in Workspace** opens its machine, and **Threads** lists up to five threads needing you first. Switch between **Threads** and **Messages** when terminal agents message you.
 
-Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines as they are.
+Opening `/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting.
 
-You see a paused or frozen machine's threads in the rail, mobile inbox and command palette on every device. Selecting one or `/workspace/<machine>?thread=<id>` brings that machine back. You see **Resume** on a paused machine, **Thaw** on a frozen one and **Start** on a stopped one.
+Paused and frozen machines' threads stay visible in the rail, mobile inbox and command palette; selecting one wakes that machine. Actions show **Resume** (paused), **Thaw** (frozen) and **Start** (stopped).
 
 Click **New machine** to get the Projects page's form: a name, a size, and a [GitHub](/docs/connectors-github) repository to clone.
 
-You get Workspace updates while your agents work: turns, cards and queued messages go on, and your agents' servers stay up.
+Workspace updates run while agents work; turns, cards, queued messages and agent servers stay up.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**, and filter inline. On a phone, the title lists one group or machine.
 
@@ -27,7 +27,7 @@ A row keeps its place while its agent works; drag to move it. Pin threads, renam
 
 Pick **Subscribe** in a thread's menu for a chime when it stops or waits for you, without a [notification](/docs/notifications).
 
-Your groups, sidebar view, read status, chat font size and default model sync across your devices; drafts and panel widths stay on each.
+Your groups, sidebar view, read status, chat font size and default model sync across devices; last thread, drafts and panel widths stay local.
 
 New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** (edits, commands, fetches, MCP calls) and **Plan only**, even mid-turn.
 
@@ -99,7 +99,7 @@ Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/S
 
 Open **Preview** on a running machine for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 15-minute signed `https://preview.repose.run/p/TOKEN/` link on an isolated origin with HTTP and WebSocket forwarding.
 
-In the **Preview** menu, type a name or port to find an app or open a port.
+In **Preview**, search by name or port, see which thread owns a server, or stop it. Agent servers stay up while their thread is open and stop on done or delete.
 
 ## Shared browser and schedules
 
@@ -109,7 +109,7 @@ In the **Preview** menu, type a name or port to find an app or open a port.
 
 - **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click a row to read it, or the peer name to jump there.
 - **Outgoing sends and broadcasts:** `agent_send` shows recipients and delivery status.
-- **Subagents:** a turn lists its subagents; click one to open it. Subagents stay under their parent until marked done or cleared (`repose-workspace subagent clear --all`), and route approvals there. **Stop** keeps the session.
+- **Subagents:** a turn lists its subagents; click one to open it. Completed subagents fold under their parent until you open it or clear them (`repose-workspace subagent clear --all`), and route approvals there. **Stop** keeps the session.
 - **Mid-turn messages:** what you send steers the running turn at the next step. Pick **Send next** (**Queue** on a phone) to hold it until the turn ends. On Gemini CLI it waits, or pick **Interrupt**.
 
 ## Older machines

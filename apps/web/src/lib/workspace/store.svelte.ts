@@ -9,7 +9,7 @@ import { agentLogins } from './agentLogins.svelte';
 import { usageAccounts } from './usageAccounts.svelte';
 import { goalsClient } from './goalsClient.svelte';
 import { goalUiState } from './goalUiState.svelte';
-import { goalState, goalTitle, type GoalState } from './goals';
+import { goalState, goalTitle, isPromptDerivedGoalTitle, type GoalState } from './goals';
 import { followUpFor } from './followUp';
 import { holdQueues, isContinuedTurn } from './usageLimits';
 import { mergeRewoundPrompt } from './checkpoints';
@@ -94,6 +94,14 @@ import {
 	isThreadDetailEquivalent,
 	workspaceThreadCache
 } from './threadCache';
+import {
+	getLastOpenThreadForMachine,
+	loadLastOpenThreads,
+	pruneLastOpenMachines,
+	pruneLastOpenThread,
+	recordLastOpenThread,
+	resolveInitialWorkspaceTarget
+} from './lastOpenThread';
 import { isCompactionTurn } from './compaction';
 import {
 	mergeIndexIntoSummaries,
@@ -1515,7 +1523,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#goalAction = $state<GoalActionRequest | null>(null);
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- non-reactive "already said" set
 	#noGroupSaid = new Set<string>();
-	#goalRailMemory: GoalRailMemory | null = null;
+	#goalRailMemory = $state.raw<GoalRailMemory | null>(null);
 	#goalOrg = $derived.by(() => {
 		void this.#sidebarOrgNonce;
 		return this.readSidebarOrg();
@@ -4300,10 +4308,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#syncFleetPollTimer();
 
 			const usesCloud = this.#usesCloudMachineSemantics();
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
+			const liveMachineSlugs = new Set(this.#machines.map((m) => m.slug));
+			pruneLastOpenMachines(liveMachineSlugs);
 
 			if (usesCloud) {
-				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
-				workspaceThreadCache.pruneMachines(new Set(this.#machines.map((m) => m.slug)));
+				workspaceThreadCache.pruneMachines(liveMachineSlugs);
 				// Hydrate cached summaries immediately so paused/frozen & recent threads paint without waiting.
 				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
 				const restingSlugs = new Set(
@@ -4375,48 +4385,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				: await api.listThreads();
 			this.#applyMergedThreads(keysBeforeList, threadsRes.threads, threadsRes.queried_machines);
 
-			let targetThread: ThreadSummary | undefined;
-			if (requestedThreadId) {
-				targetThread = this.#threads.find(
-					(t) =>
-						t.id === requestedThreadId &&
-						(!requestedMachine || t.machine === requestedMachine)
-				);
-				if (targetThread) {
-					targetMachine = targetThread.machine;
-				}
-			}
-
-			const targetObj = this.#machines.find((m) => m.slug === targetMachine);
-			const targetReachable = !this.#usesCloudMachineSemantics() || isMachineReachable(targetObj);
-
-			if (!targetThread) {
-				if (requestedMachine) {
-					if (targetReachable) {
-						const machineThreads = this.#threads.filter(
-							(t) => t.machine === targetMachine && !t.settled
-						);
-						targetThread = machineThreads[0];
-					}
-				} else {
-					// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
-					const reachableSlugs = new Set(
-						this.#machines
-							.filter((m) => !this.#usesCloudMachineSemantics() || isMachineReachable(m))
-							.map((m) => m.slug)
-					);
-					const machineThreads = this.#threads.filter(
-						(t) => t.machine === targetMachine && !t.settled && reachableSlugs.has(t.machine)
-					);
-					targetThread =
-						machineThreads[0] ??
-						this.#threads.find((t) => !t.settled && reachableSlugs.has(t.machine)) ??
-						this.#threads.find((t) => reachableSlugs.has(t.machine));
-					if (targetThread) {
-						targetMachine = targetThread.machine;
-					}
-				}
-			}
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
+			const reachableSlugs = new Set(
+				this.#machines
+					.filter((m) => !this.#usesCloudMachineSemantics() || isMachineReachable(m))
+					.map((m) => m.slug)
+			);
+			const resolvedInitial = resolveInitialWorkspaceTarget({
+				requestedMachine,
+				requestedThreadId,
+				defaultMachine: targetMachine,
+				machines: this.#machines,
+				threads: this.#threads,
+				reachableSlugs,
+				saved: loadLastOpenThreads()
+			});
+			targetMachine = resolvedInitial.targetMachine;
+			const targetThread = resolvedInitial.targetThread;
+			const preservedRestingSaved = resolvedInitial.preservedRestingSaved;
 
 			if (targetMachine) {
 				this.#activeMachineSlug = targetMachine;
@@ -4446,7 +4432,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#activeThreadId = openId;
 				this.#draftNewThread = false;
 				this.#initialized = true;
-				await this.selectThread(targetMachine, openId, { skipMachineResources: true });
+				await this.selectThread(targetMachine, openId, {
+					skipMachineResources: true,
+					recordLastOpen: !preservedRestingSaved
+				});
 			} else if (
 				targetMachine &&
 				requestedThreadId &&
@@ -5409,6 +5398,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							this.#notifyGuestFilesChanged(summary.machine || this.#activeMachineSlug);
 						}
 					}
+					const nextSummary = this.#threads.find(
+						(t) => t.id === payload.id && (!payload.machine || t.machine === payload.machine)
+					);
+					if (
+						nextSummary &&
+						prevSummary?.title !== nextSummary.title &&
+						goalsClient.byLead(nextSummary.id, nextSummary.machine)
+					) {
+						this.#syncGoalGroups();
+					}
 					this.#chimeIfStopped(
 						prevSummary,
 						this.#threads.find((t) => t.id === payload.id && t.machine === prevSummary?.machine)
@@ -5438,6 +5437,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					);
 					if (delMachine) {
 						workspaceThreadCache.removeThread(delMachine, delId);
+						pruneLastOpenThread(delMachine, delId);
 						this.#noteLiveThreadIndex(delMachine);
 					}
 					if (this.#activeThreadId === delId && (!delMachine || this.#activeMachineSlug === delMachine)) {
@@ -6669,6 +6669,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (navSeq !== this.#navSeq) return;
 				this.#wakingState = null;
 				this.#wakeError = null;
+				recordLastOpenThread(machine, threadId);
 				this.#setActiveThreadDetail(res.thread, false);
 				this.#upsertThreadSummary(extractSummary(res.thread));
 				void listPromise;
@@ -6680,6 +6681,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (err instanceof api.WorkspaceApiError && err.status === 404) {
 					// Cached thread was deleted on disk while the machine rested: reconcile calmly.
 					workspaceThreadCache.removeThread(machine, threadId);
+					pruneLastOpenThread(machine, threadId);
 					this.#threads = this.#threads.filter(
 						(t) => !(t.machine === machine && t.id === threadId)
 					);
@@ -6844,9 +6846,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		this.#draftNewThread = false;
 		const machineThreads = this.#threads.filter((t) => t.machine === slug && !t.settled);
+		const savedThreadId = getLastOpenThreadForMachine(slug);
 		const candidate =
 			machineThreads.find((t) => t.id === this.#activeThreadId) ??
+			(savedThreadId ? machineThreads.find((t) => t.id === savedThreadId) : undefined) ??
 			machineThreads[0] ??
+			(savedThreadId
+				? this.#threads.find((t) => t.machine === slug && t.id === savedThreadId)
+				: undefined) ??
 			this.#threads.find((t) => t.machine === slug);
 
 		const resPromise = this.#loadMachineResources(slug, candidate?.worktree);
@@ -6867,7 +6874,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async selectThread(
 		machine: string,
 		threadId: string,
-		opts?: { skipMachineResources?: boolean; preserveSurface?: boolean }
+		opts?: {
+			skipMachineResources?: boolean;
+			preserveSurface?: boolean;
+			recordLastOpen?: boolean;
+		}
 	): Promise<void> {
 		if (!machine || !threadId) return;
 		this.#draftTargetGroupId = null;
@@ -6931,6 +6942,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#error = null;
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		if (opts?.recordLastOpen !== false) {
+			recordLastOpenThread(machine, threadId);
+		}
 		this.#scheduleComposerAttachmentHydration();
 		this.#selectedCheckpointOrdinal = null;
 		this.#clearSettledAttachmentsForThread(machine, threadId);
@@ -7007,6 +7021,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 		} catch (err) {
 			if (seq === this.#threadLoadSeq && navSeq === this.#navSeq) {
+				if (err instanceof api.WorkspaceApiError && err.status === 404) {
+					pruneLastOpenThread(machine, threadId);
+				}
 				if (err instanceof api.WorkspaceApiError && err.code === 'machine_not_running') {
 					// Machine paused/froze between fleet refresh and click: refresh fleet and wake seamlessly.
 					await this.refreshFleet();
@@ -7318,6 +7335,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (this.#activeThreadId === tempThreadId) {
 				this.#activeMachineSlug = machine;
 				this.#activeThreadId = thread.id;
+				recordLastOpenThread(machine, thread.id);
 				// A turn that fails at once (an agent that is logged out) can end
 				// before this response lands. Its final event then named a thread
 				// this tab did not know, and left only a summary behind.
@@ -7400,6 +7418,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const machine = active?.machine ?? target?.machine ?? '';
 		const threadId = active?.id ?? target?.threadId ?? '';
 		if (!machine || !threadId) return;
+		if (!target) {
+			recordLastOpenThread(machine, threadId);
+		}
 
 		if (this.#usesCloudMachineSemantics()) {
 			const mObj = this.#machines.find((m) => m.slug === machine);
@@ -7760,12 +7781,22 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	goalNameOf(goal: Goal): string {
+		const leadKey = makeThreadKey(goal.machine, goal.lead_thread_id);
 		const lead = this.#threads.find(
 			(t) => t.machine === goal.machine && t.id === goal.lead_thread_id
 		);
 		const groupName = findGoalGroup(this.#goalOrg.groups, goal)?.name;
+		const mem = this.#goalRailMemory?.[leadKey];
+		const leadTitle = lead?.title?.trim() ?? '';
+		const isKnownAutoName =
+			!groupName ||
+			(mem?.autoName !== undefined && groupName === mem.autoName) ||
+			isPromptDerivedGoalTitle(groupName, goal.text) ||
+			(Boolean(goal.name.trim()) && groupName === sanitizeGroupName(goal.name)) ||
+			(Boolean(leadTitle) && groupName === sanitizeGroupName(leadTitle));
+		const userNamedGroup = Boolean(groupName && (mem?.userNamed || !isKnownAutoName));
+		if (userNamedGroup && groupName) return groupName;
 		if (goal.name.trim()) return goal.name.trim();
-		if (groupName && !goal.text.trim().startsWith(groupName.replace(/…$/, ''))) return groupName;
 		return goalTitle(goal, 48, lead?.title) || groupName || goalTitle(goal);
 	}
 
@@ -8043,6 +8074,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					: !open(makeThreadKey(goal.machine, goal.lead_thread_id));
 			},
 			threadCreatedMs: createdMs,
+			leadTitle: (goal) =>
+				this.#threads.find((t) => t.machine === goal.machine && t.id === goal.lead_thread_id)?.title,
 			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
 			liveMachines: new Set(
 				goalsClient.listedMachines().filter((slug) => this.#queriedMachines.includes(slug))
@@ -8081,16 +8114,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
 		const leadKey = makeThreadKey(machine, leadThreadId);
 		this.#goalRailMemory ??= loadGoalRailMemory();
+		const org = this.readSidebarOrg();
+		const group = findGoalGroup(org.groups, { machine, lead_thread_id: leadThreadId });
 		const prevMem = this.#goalRailMemory[leadKey];
-		if (prevMem && (!prevMem.userNamed || prevMem.autoName !== undefined)) {
+		if (!prevMem || !prevMem.userNamed || prevMem.autoName !== undefined) {
 			this.#goalRailMemory = {
 				...this.#goalRailMemory,
-				[leadKey]: { ...prevMem, autoName: undefined, userNamed: true }
+				[leadKey]: {
+					grouped: prevMem?.grouped ?? Boolean(group),
+					autoName: undefined,
+					userNamed: true,
+					joined: prevMem?.joined ?? [leadKey]
+				}
 			};
 			saveGoalRailMemory(this.#goalRailMemory);
 		}
-		const org = this.readSidebarOrg();
-		const group = findGoalGroup(org.groups, { machine, lead_thread_id: leadThreadId });
 		if (group) {
 			const renamed = renameGroup(org, group.id, next);
 			if (renamed !== org) this.commitSidebarOrg(renamed);
@@ -8505,6 +8543,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#syncGoalGroups();
 
 		if (settled) {
+			pruneLastOpenThread(targetMachine, targetId);
 			toast('Marked done', {
 				action: {
 					label: 'Undo',
@@ -8692,6 +8731,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#findInThreadOpen = false;
 		this.#activeMachineSlug = thread.machine;
 		this.#activeThreadId = thread.id;
+		recordLastOpenThread(thread.machine, thread.id);
 		this.#setActiveThreadDetail(thread, false);
 		this.#upsertThreadSummary(extractSummary(thread));
 		if (isMobileViewport()) {
@@ -8953,6 +8993,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 				this.#draftNewThread = false;
 				this.#activeThreadId = created.id;
+				recordLastOpenThread(machine, created.id);
 				this.#setActiveThreadDetail(created, false);
 				this.#upsertThreadSummary(extractSummary(created));
 				threadId = created.id;
@@ -8988,6 +9029,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		try {
 			const { thread } = await api.regenerateThreadTitle(targetMachine, targetId);
 			this.#upsertThreadSummary(thread);
+			if (goalsClient.byLead(targetId, targetMachine)) {
+				this.#syncGoalGroups();
+			}
 			if (
 				this.#activeThread &&
 				this.#activeThread.id === targetId &&
@@ -9018,6 +9062,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		await api.deleteThread(targetMachine, targetId);
 		this.#clearDraftKey(`${targetMachine}::${targetId}`);
 		workspaceThreadCache.removeThread(targetMachine, targetId);
+		pruneLastOpenThread(targetMachine, targetId);
 		this.#threads = this.#threads.filter(
 			(t) => !(t.id === targetId && t.machine === targetMachine)
 		);
@@ -9122,6 +9167,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			for (const t of succeeded) {
 				this.#clearDraftKey(`${t.machine}::${t.id}`);
 				workspaceThreadCache.removeThread(t.machine, t.id);
+				pruneLastOpenThread(t.machine, t.id);
 			}
 			this.#threads = this.#threads.filter((t) => !done.has(`${t.machine}::${t.id}`));
 			for (const machine of touchedMachines) this.#noteLiveThreadIndex(machine);
@@ -9150,6 +9196,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		let splitPatched: ThreadSummary | undefined;
 		const next = this.#threads.map((t) => {
 			if (!done.has(`${t.machine}::${t.id}`)) return t;
+			if (settled && !(opts?.stay && activeHit && t.id === activeId && t.machine === activeMachine)) {
+				pruneLastOpenThread(t.machine, t.id);
+			}
 			const patched: ThreadSummary = settled
 				? { ...t, settled: true, bucket: 'settled' }
 				: {

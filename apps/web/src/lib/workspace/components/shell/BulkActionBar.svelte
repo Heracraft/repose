@@ -92,6 +92,7 @@
 								type="button"
 								role="menuitem"
 								class="ws-bulk-pop-item ws-interactive"
+								title={grp.name}
 								onclick={() => bulk.moveToGroup(grp.id)}
 							>
 								<Icons name="layers" size={12} />

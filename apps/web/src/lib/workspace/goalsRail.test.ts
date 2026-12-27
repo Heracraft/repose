@@ -253,6 +253,40 @@ describe('a goal and its group', () => {
 		expect(out.state.groups[0].name).toBe('Billing');
 	});
 
+	it('updates an auto-named group when the lead thread generates a title, then follows goal.name', () => {
+		const start = syncGoalsIntoGroups(defaultSidebarOrgState(), [goal()], {});
+		expect(start.state.groups[0].name).toBe(goalGroupName(goal().text));
+
+		const generated = syncGoalsIntoGroups(start.state, [goal()], start.memory, {
+			leadTitle: () => 'Sessions table migration'
+		});
+		expect(generated.state.groups[0].name).toBe('Sessions table migration');
+
+		const named = syncGoalsIntoGroups(
+			generated.state,
+			[goal({ name: 'Zero-downtime sessions' })],
+			generated.memory,
+			{ leadTitle: () => 'Sessions table migration' }
+		);
+		expect(named.state.groups[0].name).toBe('Zero-downtime sessions');
+
+		// A fresh browser with no local memory still recognizes a synced auto-name and keeps following updates.
+		const freshBrowser = syncGoalsIntoGroups(
+			named.state,
+			[goal({ name: 'Zero-downtime sessions' })],
+			{},
+			{ leadTitle: () => 'Sessions table migration' }
+		);
+		expect(freshBrowser.memory[key('lead')]?.userNamed).toBeUndefined();
+		const later = syncGoalsIntoGroups(
+			freshBrowser.state,
+			[goal({ name: 'Sessions migration v2' })],
+			freshBrowser.memory,
+			{ leadTitle: () => 'Sessions table migration' }
+		);
+		expect(later.state.groups[0].name).toBe('Sessions migration v2');
+	});
+
 	it('forgets a goal that is gone, on machines whose list was read', () => {
 		const start = syncGoalsIntoGroups(defaultSidebarOrgState(), [goal()], {});
 		const away = syncGoalsIntoGroups(start.state, [], start.memory, { liveMachines: new Set(['m2']) });

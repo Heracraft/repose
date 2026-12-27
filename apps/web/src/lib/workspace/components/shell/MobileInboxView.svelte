@@ -5,6 +5,7 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
+	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import {
 		isTransitionalStateLabel,
 		machineStateLabel as sharedMachineStateLabel,
@@ -53,7 +54,12 @@
 		settleThreadsInBulk,
 		ThreadBulkSelect
 	} from '$lib/workspace/bulkSelect.svelte';
-	import { railChildThreads, threadsWithoutSubagents } from '$lib/workspace/relayUi';
+	import {
+		partitionSubthreads,
+		railChildThreads,
+		threadsWithoutSubagents,
+		type SubthreadPartition
+	} from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { goalProgress } from '$lib/workspace/goals';
 	import { finishedGoalGroupIds, goalForGroup } from '$lib/workspace/sidebarOrg';
@@ -77,7 +83,7 @@
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let idleLimit = $state(INBOX_IDLE_INITIAL_PAGE);
 	let stoppedExpanded = $state(false);
-	let collapsedSubthreads = $state<Record<string, boolean>>({});
+	let subthreadFoldRevealed = $state<Record<string, boolean>>({});
 	let scrollEl = $state<HTMLElement | null>(null);
 	let hasBottomOverflow = $state(false);
 
@@ -218,15 +224,23 @@
 		railChildThreads(workspaceStore.threads, makeThreadKey, activeThreadKey)
 	);
 
-	function isMobSubthreadsCollapsed(parentKey: string): boolean {
-		return Boolean(collapsedSubthreads[parentKey]);
+	function isMobLiveSubagent(sub: ThreadSummary): boolean {
+		const kind = resolveThreadStatus(sub, statusCtx).kind;
+		return kind === 'approval' || kind === 'input' || kind === 'failed' || kind === 'working';
 	}
 
-	function toggleMobSubthreadsCollapsed(parentKey: string): void {
-		collapsedSubthreads = {
-			...collapsedSubthreads,
-			[parentKey]: !collapsedSubthreads[parentKey]
-		};
+	function mobSubthreadPartitionFor(parentKey: string): SubthreadPartition {
+		const subs = childrenByParent[parentKey] ?? [];
+		return partitionSubthreads(subs, {
+			isParentEngaged: false,
+			isLive: isMobLiveSubagent,
+			foldedRevealed: Boolean(subthreadFoldRevealed[parentKey]),
+			allowChipCollapse: false
+		});
+	}
+
+	function revealMobFoldedSubthreads(parentKey: string): void {
+		subthreadFoldRevealed = { ...subthreadFoldRevealed, [parentKey]: true };
 	}
 
 	function idleSubagentsOf(parentKey: string): ThreadSummary[] {
@@ -502,7 +516,8 @@
 		actionThreadKey = null;
 		actionGroupId = group.id;
 		sheetRenaming = false;
-		sheetRenameDraft = group.name;
+		const goal = goalForGroup(group, workspaceStore.goals);
+		sheetRenameDraft = goal ? workspaceStore.goalNameOf(goal) : group.name;
 	}
 
 	function closeActionSheet(): void {
@@ -600,7 +615,20 @@
 	function commitSheetGroupRename(group: ThreadGroup): void {
 		const trimmed = sheetRenameDraft.trim();
 		sheetRenaming = false;
-		if (!trimmed || trimmed === group.name) return;
+		if (!trimmed) return;
+		const goal = goalForGroup(group, workspaceStore.goals);
+		if (goal) {
+			if (trimmed === workspaceStore.goalNameOf(goal) && trimmed === group.name) {
+				closeActionSheet();
+				return;
+			}
+			void workspaceStore
+				.renameGoal(goal.lead_thread_id, trimmed, { machine: goal.machine })
+				.catch((err) => toast.error(formatWorkspaceError(err, 'The goal was not renamed. Try again.')));
+			closeActionSheet();
+			return;
+		}
+		if (trimmed === group.name) return;
 		const current = freshOrg();
 		const next = renameGroup(current, group.id, trimmed);
 		if (next !== current) commitOrg(next);
@@ -784,7 +812,11 @@
 	{/if}
 {/snippet}
 
-{#snippet threadStatusGlyph(thread: ThreadSummary, hidePromotedWork = false)}
+{#snippet threadStatusGlyph(
+	thread: ThreadSummary,
+	hidePromotedWork = false,
+	collapsedSubAttn: CollapsedAttention | null = null
+)}
 	{@const st = resolveThreadStatus(thread, statusCtx)}
 	{#if st.held}
 		{#if st.held.needsPerson}
@@ -802,6 +834,14 @@
 		{/if}
 	{:else if st.kind === 'unread_done'}
 		<span class="ws-status-check" aria-hidden="true"><Icons name="check" size={12} /></span>
+	{:else if collapsedSubAttn}
+		{#if collapsedSubAttn.kind === 'working'}
+			<WorkMark thread />
+		{:else if collapsedSubAttn.kind === 'unread_done'}
+			<span class="ws-status-check" aria-hidden="true"><Icons name="check" size={12} /></span>
+		{:else}
+			<span class="ws-status-dot ws-status-dot--{collapsedSubAttn.kind}" aria-hidden="true"></span>
+		{/if}
 	{:else if thread.is_subagent}
 		<span class="mob-trig-icon" aria-hidden="true"><Icons name="fork" size={12} /></span>
 	{:else if thread.trigger_origin}
@@ -811,11 +851,12 @@
 	{/if}
 {/snippet}
 
-{#snippet mobSubagentRow(sub: ThreadSummary)}
+{#snippet mobSubagentRow(sub: ThreadSummary, isLast = false)}
 	{@const status = resolveThreadStatus(sub, statusCtx)}
 	{@const detail = resolveThreadDetailLine(sub, status)}
 	<div
 		class="mob-sub-item"
+		class:is-last={isLast}
 		class:mob-sub-item--done={sub.settled}
 		data-testid="mob-subagent-row"
 	>
@@ -891,16 +932,17 @@
 	{@const resting = selecting && workspaceStore.isThreadCachedResting(thread)}
 	{@const bulkSelected = selecting && bulk.isSelected(key)}
 	{@const subs = selecting ? [] : (childrenByParent[key] ?? [])}
-	{@const subCollapsed = subs.length > 0 && isMobSubthreadsCollapsed(key)}
+	{@const subPartition = subs.length > 0 ? mobSubthreadPartitionFor(key) : null}
+	{@const subShowTray = Boolean(subPartition?.showTray)}
 	{@const rawThread = rawThreadByKey.get(key)}
 	{@const promotedBySubagent =
-		subs.length > 0 && !subCollapsed && rawThread?.status !== 'working' && thread.status === 'working'}
+		subShowTray && rawThread?.status !== 'working' && thread.status === 'working'}
 	{@const displayDetail = promotedBySubagent ? '' : detail}
 	<div class="mob-thread-group">
 		<div
 			class="mob-row-wrap"
 			class:mob-row-wrap--done={thread.settled}
-			class:mob-row-wrap--has-subs={subs.length > 0 && !subCollapsed}
+			class:mob-row-wrap--has-subs={subShowTray}
 			class:is-selecting={selecting}
 			class:is-bulk-selected={bulkSelected}
 			class:is-unselectable={resting}
@@ -955,25 +997,6 @@
 					</span>
 				{/if}
 			</button>
-			{#if !selecting && subs.length > 0}
-				<button
-					type="button"
-					class="mob-sub-toggle ws-interactive ws-tabular"
-					data-testid="mob-sub-toggle"
-					aria-expanded={!subCollapsed}
-					aria-label={subCollapsed
-						? `Show ${subs.length} ${subs.length === 1 ? 'subagent' : 'subagents'}`
-						: `Hide ${subs.length} ${subs.length === 1 ? 'subagent' : 'subagents'}`}
-					onclick={(e) => {
-						e.stopPropagation();
-						toggleMobSubthreadsCollapsed(key);
-					}}
-				>
-					<Icons name="fork" size={11} />
-					<span>{subs.length}</span>
-					<Icons name={subCollapsed ? 'chevron-right' : 'chevron-down'} size={10} />
-				</button>
-			{/if}
 			<button
 				type="button"
 				class="mob-row-more ws-interactive"
@@ -986,11 +1009,28 @@
 				<Icons name="more" size={15} />
 			</button>
 		</div>
-		{#if subs.length > 0 && !subCollapsed}
+		{#if subPartition && subPartition.showTray}
 			<div class="mob-subthreads" role="group" aria-label="Subagents" data-testid="mob-subagents">
-				{#each subs as sub (threadKeyOf(sub))}
-					{@render mobSubagentRow(sub)}
+				{#each subPartition.visible as sub, idx (threadKeyOf(sub))}
+					{@render mobSubagentRow(sub, idx === subPartition.visible.length - 1)}
 				{/each}
+				{#if subPartition.folded.length > 0 && subPartition.foldLabel}
+					<button
+						type="button"
+						class="mob-sub-fold ws-interactive"
+						data-testid="mob-sub-fold"
+						aria-expanded="false"
+						onclick={(e) => {
+							e.stopPropagation();
+							revealMobFoldedSubthreads(key);
+						}}
+					>
+						<span class="mob-sub-fold-chev" aria-hidden="true">
+							<Icons name="chevron-right" size={11} />
+						</span>
+						<span class="ws-tabular">{subPartition.foldLabel}</span>
+					</button>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -1365,13 +1405,15 @@
 					</form>
 				{/if}
 				{#each groupsView.sections.filter((s) => !leftGroups.has(s.group.id)) as sec (sec.group.id)}
+					{@const secGoal = goalForGroup(sec.group, workspaceStore.goals)}
+					{@const secName = secGoal ? workspaceStore.goalNameOf(secGoal) : sec.group.name}
 					<div
 						class="mob-scope-line"
 						class:is-current={sameScope(scope, { kind: 'group', id: sec.group.id })}
 					>
 						{@render scopeRow(
 							{ kind: 'group', id: sec.group.id },
-							sec.group.name,
+							secName,
 							sec.threads.length,
 							sec.attention,
 							{ hasActions: true }
@@ -1379,7 +1421,7 @@
 						<button
 							type="button"
 							class="mob-machine-add ws-interactive"
-							aria-label={`Group actions for ${sec.group.name}`}
+							aria-label={`Group actions for ${secName}`}
 							onclick={(e) => {
 								closeScopeMenu();
 								openGroupSheet(e, sec.group);
@@ -2159,7 +2201,7 @@
 
 	.mob-row-wrap {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		width: 100%;
 		padding-right: 10px;
 		box-sizing: border-box;
@@ -2168,57 +2210,28 @@
 		opacity: 0.72;
 	}
 
-	.mob-sub-toggle {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		gap: 3px;
-		height: 24px;
-		padding: 0 7px;
-		margin-right: 2px;
-		border: 0;
-		border-radius: 9999px;
-		background: var(--ws-subthread-badge-bg);
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 11.5px;
-		font-weight: 500;
-		line-height: 1;
-		cursor: pointer;
-		flex: none;
-	}
-	.mob-sub-toggle::after {
-		content: '';
-		position: absolute;
-		inset: -10px -4px;
-	}
-	.mob-sub-toggle:active {
-		background: var(--ws-subthread-badge-bg-hover);
-		color: var(--ws-ink);
-	}
-
 	.mob-subthreads {
 		display: flex;
 		flex-direction: column;
-		margin: 0 12px 10px 22px;
-		padding: 3px 2px 3px 12px;
-		border-radius: 8px;
-		background: var(--ws-subthread-bg);
+		margin: 0 10px 8px 26px;
+		padding: 0;
 	}
 	.mob-sub-item {
 		position: relative;
 		padding-left: 11px;
 	}
+	/* Vertical continuation starts at y=13px (where the 6px elbow radius leaves x=0) so it never double-draws. */
 	.mob-sub-item::before {
 		content: '';
 		position: absolute;
 		left: 0;
-		top: 0;
+		top: 13px;
 		bottom: 0;
 		width: 1.5px;
 		background: var(--ws-subthread-rail);
 	}
-	.mob-sub-item:last-child::before {
+	.mob-sub-item.is-last::before,
+	.mob-sub-item:last-of-type::before {
 		display: none;
 	}
 	.mob-sub-item::after {
@@ -2227,31 +2240,35 @@
 		left: 0;
 		top: 0;
 		width: 10px;
-		height: 22px;
+		height: 19px;
 		border-left: 1.5px solid var(--ws-subthread-rail);
 		border-bottom: 1.5px solid var(--ws-subthread-rail);
 		border-bottom-left-radius: 6px;
 		box-sizing: border-box;
 		pointer-events: none;
 	}
+	.mob-subthreads > .mob-sub-item:first-child::after {
+		top: 6px;
+		height: 13px;
+	}
 	.mob-sub-item--done {
 		opacity: 0.72;
 	}
 	.mob-sub-row-wrap {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		width: 100%;
 		min-width: 0;
 	}
 	.mob-sub-row {
 		display: flex;
 		flex-direction: column;
-		justify-content: center;
+		justify-content: flex-start;
 		gap: 2px;
 		flex: 1 1 auto;
 		min-width: 0;
-		min-height: 44px;
-		padding: 6px 4px 6px 6px;
+		min-height: 38px;
+		padding: 10px 4px 10px 6px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -2259,6 +2276,10 @@
 		font: inherit;
 		text-align: left;
 		cursor: pointer;
+	}
+	.mob-sub-row-wrap > .mob-row-more {
+		height: 38px;
+		min-height: 38px;
 	}
 	.mob-sub-row:active {
 		background: var(--ws-hover-canvas);
@@ -2277,7 +2298,10 @@
 		align-items: center;
 		justify-content: center;
 		color: var(--ws-ink-3);
-		opacity: 0.78;
+		opacity: 0.55;
+	}
+	.mob-sub-row .ws-status-check {
+		color: var(--ws-ink);
 	}
 	.mob-sub-title {
 		flex: 1 1 auto;
@@ -2293,6 +2317,9 @@
 	.mob-sub-row.is-recede-muted .mob-sub-title {
 		font-weight: 400;
 		color: var(--ws-ink-2);
+	}
+	.mob-sub-row .mob-row-trail {
+		padding-left: 8px;
 	}
 	.mob-sub-role {
 		flex: none;
@@ -2316,16 +2343,45 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
+	.mob-sub-fold {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-height: 34px;
+		padding: 4px 8px 4px 17px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: 12.5px;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mob-sub-fold-chev {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 13px;
+		height: 13px;
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+	.mob-sub-fold:active {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink-2);
+	}
 
 	.mob-row {
 		display: flex;
 		flex-direction: column;
-		justify-content: center;
+		justify-content: flex-start;
 		gap: 2px;
 		flex: 1 1 auto;
 		min-width: 0;
-		min-height: 48px;
-		padding: 7px 4px 7px 16px;
+		min-height: 44px;
+		padding: 10px 4px 10px 16px;
 		border: 0;
 		border-radius: 0;
 		background: transparent;
@@ -2437,9 +2493,9 @@
 		align-items: center;
 		justify-content: center;
 		width: 32px;
-		height: 44px;
+		height: 40px;
 		min-width: 32px;
-		min-height: 44px;
+		min-height: 40px;
 		padding: 0;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
@@ -2451,7 +2507,7 @@
 	.mob-row-more::after {
 		content: '';
 		position: absolute;
-		inset: 0 -6px;
+		inset: -2px -6px;
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.mob-row-more:hover {

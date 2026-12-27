@@ -176,8 +176,103 @@ function renderRail(): HTMLDivElement {
 	return host;
 }
 
-describe('LeftRail subthread persistence, collapse, and filtering', () => {
-	it('keeps finished subagents visible under their parent and lets the user toggle collapse', () => {
+describe('LeftRail subthread auto-fold, active reveal, and filtering', () => {
+	it('hides completed subagents while inactive, shows a single quiet fold row when active, reveals on trigger, and hides on click away', () => {
+		mockStore.threads = [
+			makeThread({ id: 'parent', title: 'Cutroom video quality leap' }),
+			makeThread({
+				id: 'sub-done-1',
+				title: 'StartCard Tomi Example',
+				parent_thread_id: 'parent',
+				is_subagent: true,
+				subagent_role: 'researcher',
+				status: 'idle',
+				bucket: 'ready',
+				created_at: '2026-12-20T09:50:00Z',
+				updated_at: '2026-12-20T10:00:00Z'
+			}),
+			makeThread({
+				id: 'sub-done-2',
+				title: 'Audio loudness pass',
+				parent_thread_id: 'parent',
+				is_subagent: true,
+				subagent_role: 'builder',
+				status: 'idle',
+				bucket: 'ready',
+				created_at: '2026-12-20T09:55:00Z',
+				updated_at: '2026-12-20T10:02:00Z'
+			}),
+			makeThread({ id: 'other', title: 'Bold tweet (branch)' })
+		];
+		mockStore.activeThreadId = 'other';
+
+		const root = renderRail();
+		// Inactive parent with only completed subagents starts folded with no count badge clutter.
+		expect(root.querySelector('[data-testid="rail-subagents"]')).toBeNull();
+		expect(root.querySelector('[data-testid="rail-sub-toggle"]')).toBeNull();
+
+		// Clicking onto the parent shows one quiet "2 done" trigger without shifting the rail by multiple rows.
+		mockStore.activeThreadId = 'parent';
+		flushSync();
+		const foldBtn = root.querySelector<HTMLButtonElement>('[data-testid="rail-sub-fold"]');
+		expect(foldBtn?.textContent).toContain('2 done');
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).not.toContain(
+			'StartCard Tomi Example'
+		);
+
+		// Triggering "2 done" reveals them and keeps them visible while navigating into a subagent.
+		foldBtn!.click();
+		flushSync();
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).toContain(
+			'StartCard Tomi Example'
+		);
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).toContain(
+			'Audio loudness pass'
+		);
+
+		mockStore.activeThreadId = 'sub-done-1';
+		flushSync();
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).toContain(
+			'Audio loudness pass'
+		);
+
+		// Clicking away to an unrelated thread hides the completed subagents again and resets the reveal.
+		mockStore.activeThreadId = 'other';
+		flushSync();
+		expect(root.querySelector('[data-testid="rail-subagents"]')).toBeNull();
+
+		mockStore.activeThreadId = 'parent';
+		flushSync();
+		expect(root.querySelector('[data-testid="rail-sub-fold"]')?.textContent).toContain('2 done');
+	});
+
+	it('shows a single completed subagent directly when its parent is active', () => {
+		mockStore.threads = [
+			makeThread({ id: 'parent', title: 'Single child parent' }),
+			makeThread({
+				id: 'sub-only',
+				title: 'Only finished child',
+				parent_thread_id: 'parent',
+				is_subagent: true,
+				status: 'idle',
+				bucket: 'ready'
+			}),
+			makeThread({ id: 'other', title: 'Other thread' })
+		];
+		mockStore.activeThreadId = 'other';
+
+		const root = renderRail();
+		expect(root.querySelector('[data-testid="rail-subagents"]')).toBeNull();
+
+		mockStore.activeThreadId = 'parent';
+		flushSync();
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).toContain(
+			'Only finished child'
+		);
+		expect(root.querySelector('[data-testid="rail-sub-fold"]')).toBeNull();
+	});
+
+	it('keeps live working subagents visible while folding completed siblings behind an inline trigger', () => {
 		mockStore.threads = [
 			makeThread({ id: 'parent', title: 'Cutroom video quality leap' }),
 			makeThread({
@@ -185,39 +280,38 @@ describe('LeftRail subthread persistence, collapse, and filtering', () => {
 				title: 'StartCard Tomi Example',
 				parent_thread_id: 'parent',
 				is_subagent: true,
-				subagent_role: 'researcher',
 				status: 'idle',
-				bucket: 'ready'
+				bucket: 'ready',
+				created_at: '2026-12-20T09:50:00Z',
+				updated_at: '2026-12-20T10:00:00Z'
 			}),
 			makeThread({
 				id: 'sub-working',
 				title: 'Render comparison pass',
 				parent_thread_id: 'parent',
 				is_subagent: true,
-				subagent_role: 'builder',
 				status: 'working',
-				bucket: 'active'
-			})
+				bucket: 'active',
+				created_at: '2026-12-20T09:58:00Z',
+				updated_at: '2026-12-20T10:04:00Z'
+			}),
+			makeThread({ id: 'other', title: 'Bold tweet (branch)' })
 		];
-		mockStore.activeThreadId = 'parent';
+		mockStore.activeThreadId = 'other';
 
 		const root = renderRail();
 		const subList = root.querySelector('[data-testid="rail-subagents"]');
 		expect(subList).not.toBeNull();
-		expect(subList?.textContent).toContain('StartCard Tomi Example');
 		expect(subList?.textContent).toContain('Render comparison pass');
+		expect(subList?.textContent).not.toContain('StartCard Tomi Example');
 
-		const toggle = root.querySelector<HTMLButtonElement>('[data-testid="rail-sub-toggle"]');
-		expect(toggle).not.toBeNull();
-		expect(toggle?.textContent).toContain('2');
-
-		toggle!.click();
+		const foldBtn = root.querySelector<HTMLButtonElement>('[data-testid="rail-sub-fold"]');
+		expect(foldBtn?.textContent).toContain('1 done');
+		foldBtn!.click();
 		flushSync();
-		expect(root.querySelector('[data-testid="rail-subagents"]')).toBeNull();
-
-		toggle!.click();
-		flushSync();
-		expect(root.querySelector('[data-testid="rail-subagents"]')).not.toBeNull();
+		expect(root.querySelector('[data-testid="rail-subagents"]')?.textContent).toContain(
+			'StartCard Tomi Example'
+		);
 	});
 
 	it('matches nested subthreads when filtering in the rail search box', () => {

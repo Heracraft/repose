@@ -1,11 +1,11 @@
 <!--
-  A goal's steps, in the lead's order, with ruthless visual prioritization:
-  - Active, waiting, blocked, stalled, or failed steps render as prominent
-    elevated focus cards with a semantic left bar and full notes visible.
-  - Completed steps recede into airy single-line summary rows: title on the
-    left, subtle inline commit SHA + Thread link + note disclosure chevron on
-    the right. Clicking the row opens its worker thread directly; clicking the
-    chevron reveals the full step note on demand.
+  A goal's steps, in the lead's order:
+  - Every step state (working, doing, waiting, blocked, failed, todo, done)
+    shares one calm, borderless single-line row anatomy with subtle hover
+    elevation, quiet inline metadata, and an on-demand chevron to reveal the
+    full note or verification detail.
+  - Visual hierarchy comes from typographic weight and semantic marks rather
+    than card boxes or left border stripes.
   - With `compact` (inside the standing right sidebar GoalBeside), the open
     worker step stands out on an elevated card while completed sibling steps
     recede cleanly with zero duplicate checkmarks.
@@ -31,11 +31,11 @@
 	let {
 		views,
 		agents = [],
+		defaultModelBadge = '',
 		goalKind,
 		nowMs,
 		seenAt,
 		compact = false,
-		lead = 'the agent',
 		activeThreadId,
 		sideThreadId,
 		openStepIds,
@@ -50,6 +50,8 @@
 	}: {
 		views: StepView[];
 		agents?: readonly AgentOption[];
+		/** Lead/default model badge for the goal; step rows only show a model cue when a worker differs. */
+		defaultModelBadge?: string;
 		/** The goal's state, so an idle thread in a paused or held goal says that and not "Idle". */
 		goalKind?: GoalStateKind;
 		nowMs: number;
@@ -57,13 +59,11 @@
 		seenAt?: string;
 		/** A narrow list beside a thread: titles lead to threads, and no inline actions render. */
 		compact?: boolean;
-		/** What the person calls the agent that leads. */
-		lead?: string;
 		/** The thread in the centre, beside these steps: its step is marked. */
 		activeThreadId?: string;
 		/** The thread currently open in the side split pane beside the goal. */
 		sideThreadId?: string;
-		/** Controlled set of expanded completed step IDs. */
+		/** Controlled set of expanded step IDs. */
 		openStepIds?: readonly string[];
 		onToggleStep?: (stepId: string) => void;
 		/** Controlled open state of the leading done-steps fold. */
@@ -141,8 +141,9 @@
 		);
 	}
 
-	function isFeaturedLook(look: StepLook): boolean {
-		return isActiveLook(look) || look === 'blocked';
+	function shouldOpenProofInApp(proof: Proof | undefined): boolean {
+		if (!proof || !onOpenProof) return false;
+		return proof.kind === 'commit' || proof.kind === 'file';
 	}
 
 	function hasActionableProof(proof: Proof | undefined): boolean {
@@ -163,15 +164,34 @@
 	function openProofDirect(v: StepView, event: MouseEvent): void {
 		const proof = v.proof;
 		if (!proof) return;
+		if (shouldOpenProofInApp(proof)) {
+			onOpenProof?.(proof, v);
+			return;
+		}
 		if (proofOpensOutside(proof) && 'href' in proof && proof.href) {
 			if (!onOutsideLink?.(proof.href, event) && typeof window !== 'undefined') {
 				window.open(proof.href, '_blank', 'noopener,noreferrer');
 			}
-			return;
 		}
-		if (proof.kind === 'commit' || proof.kind === 'file') {
-			onOpenProof?.(proof, v);
-		}
+	}
+
+	/** Show a native title tooltip only when text actually clips, never covering adjacent rows. */
+	function overflowTitle(el: HTMLElement, text: string) {
+		let current = text;
+		const sync = () => {
+			const target = el.querySelector<HTMLElement>('.gs-row-title-text, .gs-beside-title') ?? el;
+			el.title = target.scrollWidth > target.clientWidth + 1 ? current : '';
+		};
+		el.addEventListener('mouseenter', sync);
+		return {
+			update(next: string) {
+				current = next;
+				if (el.title) sync();
+			},
+			destroy() {
+				el.removeEventListener('mouseenter', sync);
+			}
+		};
 	}
 
 	let lastSideOpenClick = { id: '', at: 0 };
@@ -218,44 +238,79 @@
 		onOpenThread(v.thread.id);
 	}
 
-	/** The line under a title: the thread's own state, said once. */
-	function factLine(v: StepView): string {
+	/** Quiet inline status cue: omit generic "Working" (the mark already says it). */
+	function inlineStatus(v: StepView): string {
 		if (v.look === 'done') return '';
-		if (v.look === 'working') return v.fact?.line ?? 'Working';
-		if (v.look === 'waiting') return 'Waiting on you';
-		if (v.look === 'failed') return v.fact?.line || 'Failed';
-		if (v.reportWaits) return `Its report waits for ${lead}`;
+		if (v.look === 'working') {
+			const line = v.fact?.line?.trim() ?? '';
+			if (!line || /^working\.?$/i.test(line)) return '';
+			return line;
+		}
+		if (v.look === 'waiting') return 'Waiting';
+		if (v.look === 'failed') return 'Failed';
+		if (v.reportWaits) return 'Report ready';
 		switch (v.fact?.kind) {
 			case 'paused':
 				return 'Paused';
 			case 'kept':
 			case 'limit':
 				return 'Held';
-			case 'settled':
-				return 'Thread done';
 			case 'gone':
-				return 'Thread deleted';
+				return 'Deleted';
 			case 'idle': {
 				if (v.look !== 'stalled') return '';
 				if (goalKind === 'paused') return 'Paused';
 				if (goalKind === 'held') return 'Held';
 				const age = shortAge(v.fact.at, nowMs);
-				return age && age !== 'now' ? `Idle for ${age}` : 'Idle';
+				return age && age !== 'now' ? `Idle ${age}` : 'Idle';
 			}
 			default:
 				return v.look === 'blocked' ? 'Blocked' : '';
 		}
 	}
+
+	function detailErrorLine(v: StepView): string {
+		if (v.look === 'failed' && v.fact?.line && !/^failed\.?$/i.test(v.fact.line.trim())) {
+			return v.fact.line.trim();
+		}
+		return '';
+	}
+
+	function stepModelCue(v: StepView): string {
+		const badge = formatThreadModelBadge(v.thread, agents);
+		if (!badge) return '';
+		const base = badge.split(' · ')[0].trim();
+		const defBase = defaultModelBadge.split(' · ')[0].trim();
+		if (defBase && base.toLowerCase() === defBase.toLowerCase()) return '';
+		return base || badge;
+	}
 </script>
 
-{#snippet proofAction(v: StepView, inlineQuiet: boolean)}
+{#snippet proofAction(v: StepView)}
 	{@const proof = v.proof}
 	{#if proof && proof.kind !== 'text' && proof.kind !== 'verified'}
-		{#if proofOpensOutside(proof) && 'href' in proof && proof.href}
+		{#if shouldOpenProofInApp(proof)}
+			<button
+				type="button"
+				class="gs-action is-quiet ws-interactive"
+				title={proof.kind === 'file' ? `Open ${proof.path}` : `View changes in ${proof.label}`}
+				data-testid="goal-step-proof"
+				onclick={(e) => {
+					e.stopPropagation();
+					onOpenProof?.(proof, v);
+				}}
+			>
+				{#if proof.kind === 'file'}
+					<Icons name="file-text" size={11} />
+				{/if}
+				<span class="gs-action-text">
+					{#if proof.kind === 'commit'}<span class="gs-sha">{proof.label}</span>{:else}{proof.label}{/if}
+				</span>
+			</button>
+		{:else if proofOpensOutside(proof) && 'href' in proof && proof.href}
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- a proof outside this app -->
 			<a
-				class="gs-action ws-interactive"
-				class:is-quiet={inlineQuiet}
+				class="gs-action is-quiet ws-interactive"
 				href={proof.href}
 				target="_blank"
 				rel="noopener noreferrer"
@@ -268,87 +323,59 @@
 			>
 				{#if proof.kind === 'pr'}
 					<Icons name="git-pr" size={11} />
-				{:else if proof.kind === 'commit' && !inlineQuiet}
-					<Icons name="diff" size={11} />
 				{/if}
 				<span class="gs-action-text">
-					{#if proof.kind === 'pr'}PR {proof.label}{:else if proof.kind === 'commit'}{#if inlineQuiet}<span class="gs-sha">{proof.label}</span>{:else}Commit <span class="gs-sha">{proof.label}</span>{/if}{:else}{proof.label}{/if}
+					{#if proof.kind === 'pr'}PR {proof.label}{:else if proof.kind === 'commit'}<span class="gs-sha">{proof.label}</span>{:else}{proof.label}{/if}
 				</span>
 				<Icons name="external" size={10} />
 			</a>
 			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		{:else if proof.kind === 'pr'}
-			<span class="gs-proof-static" class:is-quiet={inlineQuiet} data-testid="goal-step-proof">
+			<span class="gs-proof-static is-quiet" data-testid="goal-step-proof">
 				<Icons name="git-pr" size={11} />
 				<span>PR {proof.label}</span>
 			</span>
-		{:else if onOpenProof}
-			<button
-				type="button"
-				class="gs-action ws-interactive"
-				class:is-quiet={inlineQuiet}
-				title={proof.kind === 'file'
-					? `Open ${proof.path}`
-					: proof.kind === 'commit'
-						? `View changes in ${proof.label}`
-						: undefined}
-				data-testid="goal-step-proof"
-				onclick={(e) => {
-					e.stopPropagation();
-					onOpenProof?.(proof, v);
-				}}
-			>
-				{#if proof.kind === 'commit' && !inlineQuiet}
-					<Icons name="diff" size={11} />
-				{:else if proof.kind === 'file'}
-					<Icons name="file-text" size={11} />
-				{/if}
-				<span class="gs-action-text">
-					{#if proof.kind === 'commit'}{#if inlineQuiet}<span class="gs-sha">{proof.label}</span>{:else}Changes <span class="gs-sha">{proof.label}</span>{/if}{:else if inlineQuiet}{proof.label}{:else}Open {proof.label}{/if}
-				</span>
-			</button>
 		{/if}
 	{/if}
 {/snippet}
 
 {#snippet stepRow(v: StepView)}
-	{@const fact = factLine(v)}
+	{@const statusCue = inlineStatus(v)}
+	{@const errDetail = detailErrorLine(v)}
 	{@const action = compact ? null : primaryAction(v)}
 	{@const canNavigate = !compact && action !== null}
 	{@const hasThread = Boolean(v.thread && onOpenThread)}
-	{@const isLeadActive = !v.thread && isActiveLook(v.look) && Boolean(onOpenLeadLog)}
 	{@const proofActionable = hasActionableProof(v.proof)}
 	{@const hasStaticPr = v.proof?.kind === 'pr' && !v.proof.href}
 	{@const isDone = v.look === 'done'}
-	{@const featured = !compact && isFeaturedLook(v.look)}
+	{@const isTodo = v.look === 'todo'}
 	{@const isCurrentBeside = Boolean(compact && activeThreadId && v.thread?.id === activeThreadId)}
 	{@const isSideOpen = Boolean(!compact && sideThreadId && v.thread?.id === sideThreadId)}
 	{@const fresh = isNewlyDone(v.step, seenAt)}
 	{@const hasDetail = Boolean(
 		!compact &&
-			isDone &&
-			(v.step.note?.trim() || v.proof?.kind === 'verified' || v.proof?.kind === 'text')
+			(v.step.note?.trim() ||
+				errDetail ||
+				v.proof?.kind === 'verified' ||
+				v.proof?.kind === 'text')
 	)}
 	{@const detailOpen = hasDetail && isStepNoteOpen(v.step.id)}
-	{@const modelBadge = formatThreadModelBadge(v.thread, agents)}
-	{@const showFeaturedActions = !compact && !isDone && (proofActionable || hasStaticPr)}
-	{@const showDoneTrailing =
+	{@const modelCue = stepModelCue(v)}
+	{@const statusTone =
+		v.look === 'waiting' || v.look === 'stalled' || v.look === 'blocked'
+			? 'wait'
+			: v.look === 'failed'
+				? 'fail'
+				: undefined}
+	{@const showTrailing =
 		!compact &&
-		isDone &&
-		(Boolean(modelBadge) ||
+		(Boolean(statusCue) ||
+			Boolean(modelCue) ||
 			proofActionable ||
 			hasStaticPr ||
 			hasThread ||
 			v.proof?.kind === 'verified' ||
 			hasDetail)}
-	{@const affordance =
-		!compact && !isDone && !showFeaturedActions
-			? action === 'thread'
-				? 'Open thread'
-				: action === 'lead-log'
-					? 'View log'
-					: ''
-			: ''}
 
 	{#if compact}
 		<li
@@ -362,7 +389,7 @@
 					type="button"
 					class="gs-beside-btn ws-interactive"
 					aria-current={isCurrentBeside ? 'true' : undefined}
-					title={isDone ? v.step.title : `Open ${v.thread.title}`}
+					use:overflowTitle={v.step.title}
 					onclick={() => v.thread && onOpenThread?.(v.thread.id)}
 				>
 					<span class="gs-beside-mark">
@@ -389,11 +416,14 @@
 				</div>
 			{/if}
 		</li>
-	{:else if isDone}
-		<!-- Deprioritized completed step: sleek compact single-line summary row with on-demand note reveal -->
+	{:else}
+		<!-- Unified sleek single-line row across ALL step states (done, working, waiting, blocked, failed, todo) -->
 		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 		<li
-			class="gs-row gs-row--done"
+			class="gs-row"
+			class:gs-row--done={isDone}
+			class:gs-row--todo={isTodo}
+			class:gs-row--active={!isDone && !isTodo}
 			class:can-open={canNavigate}
 			class:is-fresh={fresh}
 			class:is-expanded={detailOpen}
@@ -403,23 +433,23 @@
 			onclick={canNavigate ? (e) => handleRowClick(v, e) : undefined}
 			ondblclick={hasThread ? (e) => handleRowDblClick(v, e) : undefined}
 		>
-			<div class="gs-done-bar">
+			<div class="gs-row-bar">
 				<span class="gs-mark">
-					{#if goalKind === 'finished'}
+					{#if isDone}
 						<span class="gs-dot" aria-hidden="true"></span>
 						<span class="hk-sr">Done</span>
 					{:else}
-						<StepMark look="done" label="Done" />
+						<StepMark look={v.look} label={WORD[v.look]} />
 					{/if}
 				</span>
 
-				<div class="gs-done-title-wrap">
+				<div class="gs-row-title-wrap">
 					{#if canNavigate}
 						<button
 							type="button"
-							class="gs-title gs-done-title ws-interactive"
+							class="gs-title gs-row-title ws-interactive"
 							data-testid="goal-step-primary"
-							title={action === 'thread' && v.thread ? `Open ${v.thread.title}` : v.step.title}
+							use:overflowTitle={v.step.title}
 							onclick={(e) => {
 								e.stopPropagation();
 								runPrimary(v, e);
@@ -431,22 +461,25 @@
 								}
 							}}
 						>
-							<span class="gs-done-title-text">
+							<span class="gs-row-title-text">
 								{v.step.title}{#if fresh}<span class="hk-sr">, new since you looked</span>{/if}
 							</span>
 						</button>
 					{:else}
-						<span class="gs-title gs-done-title" title={v.step.title}>
-							<span class="gs-done-title-text">{v.step.title}</span>
+						<span class="gs-title gs-row-title" use:overflowTitle={v.step.title}>
+							<span class="gs-row-title-text">{v.step.title}</span>
 						</span>
 					{/if}
 				</div>
 
-				{#if showDoneTrailing}
-					<div class="gs-done-trail" data-testid="goal-step-actions">
-						{#if modelBadge}
-							<span class="gs-model-tag is-quiet" data-testid="goal-step-model" title={v.thread?.model || modelBadge}>
-								{modelBadge}
+				{#if showTrailing}
+					<div class="gs-row-trail" data-testid="goal-step-actions">
+						{#if statusCue}
+							<span class="gs-status-cue" data-tone={statusTone}>{statusCue}</span>
+						{/if}
+						{#if modelCue}
+							<span class="gs-model-tag is-quiet" data-testid="goal-step-model">
+								{modelCue}
 							</span>
 						{/if}
 						{#if v.proof?.kind === 'verified'}
@@ -457,13 +490,12 @@
 								{/if}
 							</span>
 						{/if}
-						{@render proofAction(v, true)}
+						{@render proofAction(v)}
 						{#if hasThread && v.thread}
 							<button
 								type="button"
 								class="gs-action is-quiet ws-interactive"
 								data-testid="goal-step-thread"
-								title={`Open ${v.thread.title} in side pane (double-click for full view)`}
 								onclick={(e) => {
 									e.stopPropagation();
 									if (v.thread) openThreadDefault(v.thread.id);
@@ -482,7 +514,6 @@
 								class="gs-note-toggle ws-interactive"
 								aria-expanded={detailOpen}
 								aria-label={detailOpen ? 'Hide step note' : 'Show step note'}
-								title={detailOpen ? 'Hide note' : 'Show note'}
 								data-testid="goal-step-note-toggle"
 								onclick={(e) => {
 									e.stopPropagation();
@@ -499,7 +530,10 @@
 			</div>
 
 			{#if detailOpen}
-				<div class="gs-done-detail" data-testid="goal-step-detail">
+				<div class="gs-row-detail" data-testid="goal-step-detail">
+					{#if errDetail}
+						<p class="gs-note" data-tone="fail">{errDetail}</p>
+					{/if}
 					{#if v.step.note}
 						<p class="gs-note is-got"><GoalText text={v.step.note} {onOutsideLink} /></p>
 					{/if}
@@ -512,126 +546,6 @@
 					{/if}
 				</div>
 			{/if}
-		</li>
-	{:else}
-		<!-- Active/waiting/blocked featured card or quiet upcoming todo row -->
-		<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-		<li
-			class="gs-row"
-			class:gs-row--featured={featured}
-			class:gs-row--todo={v.look === 'todo'}
-			class:can-open={canNavigate}
-			class:is-side-open={isSideOpen}
-			data-look={v.look}
-			data-testid="goal-step"
-			onclick={canNavigate ? (e) => handleRowClick(v, e) : undefined}
-			ondblclick={hasThread ? (e) => handleRowDblClick(v, e) : undefined}
-		>
-			<span class="gs-mark"><StepMark look={v.look} label={WORD[v.look]} /></span>
-			<div class="gs-main">
-				{#if canNavigate}
-					<button
-						type="button"
-						class="gs-title is-press ws-interactive"
-						data-testid="goal-step-primary"
-						title={action === 'thread' && v.thread
-							? `Open ${v.thread.title}`
-							: action === 'lead-log'
-								? `View ${lead} log`
-								: v.step.title}
-						onclick={(e) => {
-							e.stopPropagation();
-							runPrimary(v, e);
-						}}
-					>
-						<span class="gs-title-text">{v.step.title}</span>
-						{#if affordance}
-							<span class="gs-affordance" class:is-active={isActiveLook(v.look)} aria-hidden="true">
-								<span>{affordance}</span>
-								<Icons name="arrow-right" size={11} />
-							</span>
-						{/if}
-					</button>
-				{:else}
-					<span class="gs-title">
-						<span class="gs-title-text">{v.step.title}</span>
-					</span>
-				{/if}
-
-				{#if fact || modelBadge}
-					<div class="gs-meta-row">
-						{#if modelBadge}
-							<span class="gs-model-tag" data-testid="goal-step-model" title={v.thread?.model || modelBadge}>
-								{modelBadge}
-							</span>
-						{/if}
-						{#if fact}
-							<p
-								class="gs-fact"
-								data-tone={v.look === 'waiting' || v.look === 'stalled' || v.look === 'blocked'
-									? 'wait'
-									: v.look === 'failed'
-										? 'fail'
-										: undefined}
-							>
-								{fact}
-							</p>
-						{/if}
-					</div>
-				{/if}
-
-				{#if v.step.note}
-					<p class="gs-note"><GoalText text={v.step.note} {onOutsideLink} /></p>
-				{/if}
-
-				{#if v.proof?.kind === 'verified'}
-					<p class="gs-verified" data-testid="goal-step-verified">
-						<span class="gs-verified-tag">{v.proof.label}</span>
-						<span class="gs-verified-detail"><GoalText text={v.proof.detail} {onOutsideLink} /></span>
-					</p>
-				{:else if v.proof?.kind === 'text'}
-					<p class="gs-note"><GoalText text={v.proof.label} {onOutsideLink} /></p>
-				{/if}
-
-				{#if showFeaturedActions}
-					<div class="gs-actions" data-testid="goal-step-actions">
-						{@render proofAction(v, false)}
-						{#if hasThread && v.thread}
-							<button
-								type="button"
-								class="gs-action gs-action-muted ws-interactive"
-								data-testid="goal-step-thread"
-								title={`Open ${v.thread.title} in side pane (double-click for full view)`}
-								onclick={(e) => {
-									e.stopPropagation();
-									if (v.thread) openThreadDefault(v.thread.id);
-								}}
-								ondblclick={(e) => {
-									e.stopPropagation();
-									if (v.thread) onOpenThread?.(v.thread.id);
-								}}
-							>
-								<Icons name="message" size={11} />
-								<span>Thread</span>
-							</button>
-						{:else if isLeadActive}
-							<button
-								type="button"
-								class="gs-action gs-action-muted ws-interactive"
-								data-testid="goal-step-log"
-								title={`View ${lead} log`}
-								onclick={(e) => {
-									e.stopPropagation();
-									onOpenLeadLog?.();
-								}}
-							>
-								<Icons name="align-left" size={11} />
-								<span>View log</span>
-							</button>
-						{/if}
-					</div>
-				{/if}
-			</div>
 		</li>
 	{/if}
 {/snippet}
@@ -747,140 +661,6 @@
 		background: var(--ws-ink);
 	}
 
-	/* ---- Base Overview step row */
-	.gs-row {
-		position: relative;
-		display: grid;
-		grid-template-columns: 14px minmax(0, 1fr);
-		column-gap: 10px;
-		align-items: start;
-		padding: 6px 0;
-		font-size: var(--ws-text-md);
-		line-height: 20px;
-	}
-
-	/* ---- Featured Elevated Card (Active / Waiting / Blocked / Stalled / Failed) */
-	.gs-row--featured {
-		margin: 5px 0;
-		padding: 13px 16px 13px 15px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md, 10px);
-		background: var(--ws-panel-card-bg);
-		box-shadow: var(--ws-elevated-shadow);
-		overflow: hidden;
-	}
-	.gs-row--featured::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 2px;
-		background: var(--ws-status-working);
-	}
-	.gs-row--featured[data-look='waiting']::before,
-	.gs-row--featured[data-look='blocked']::before,
-	.gs-row--featured[data-look='stalled']::before {
-		background: var(--ws-status-approval);
-	}
-	.gs-row--featured[data-look='failed']::before {
-		background: var(--ws-status-failed);
-	}
-	.gs-row--featured.can-open {
-		cursor: pointer;
-		transition:
-			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out),
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
-	}
-	.gs-row--featured .gs-title {
-		font-size: var(--ws-text-base);
-		font-weight: 600;
-		line-height: 21px;
-		letter-spacing: -0.01em;
-		color: var(--ws-ink);
-	}
-	.gs-row--featured .gs-note {
-		margin-top: 4px;
-		color: var(--ws-ink-2);
-		line-height: 19px;
-	}
-
-	/* ---- Deprioritized Single-Line Completed Row */
-	.gs-row--done {
-		display: flex;
-		flex-direction: column;
-		gap: 0;
-		margin: 0 -10px;
-		padding: 5px 10px;
-		border-radius: var(--ws-radius-sm, 6px);
-		transition: background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
-	}
-	.gs-row--done.can-open {
-		cursor: pointer;
-	}
-	.gs-done-bar {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		min-height: 26px;
-		min-width: 0;
-	}
-	.gs-done-title-wrap {
-		flex: 1 1 0;
-		min-width: 0;
-		display: flex;
-		align-items: center;
-	}
-	.gs-done-title {
-		display: inline-flex;
-		align-items: center;
-		max-width: 100%;
-		min-width: 0;
-		font-size: var(--ws-text-md);
-		font-weight: 400;
-		line-height: 20px;
-		color: var(--ws-ink-2);
-		cursor: inherit;
-		border-radius: 3px;
-	}
-	.gs-row--done.is-fresh .gs-done-title {
-		color: var(--ws-ink);
-		font-weight: 500;
-	}
-	.gs-done-title-text {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.gs-done-trail {
-		display: inline-flex;
-		align-items: center;
-		gap: 3px;
-		flex: none;
-		margin-left: auto;
-	}
-	.gs-done-detail {
-		padding: 4px 8px 6px 24px;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	/* ---- Upcoming Todo Row */
-	.gs-row--todo {
-		margin: 0 -10px;
-		padding: 5px 10px;
-		border-radius: var(--ws-radius-sm, 6px);
-	}
-	.gs-row--todo.can-open {
-		cursor: pointer;
-	}
-	.gs-row--todo .gs-title {
-		color: var(--ws-ink-3);
-		font-weight: 400;
-	}
-
 	.gs-mark {
 		display: inline-flex;
 		align-items: center;
@@ -888,20 +668,6 @@
 		width: 14px;
 		height: 20px;
 		flex: none;
-	}
-	.gs-main {
-		display: flex;
-		flex-direction: column;
-		align-items: stretch;
-		min-width: 0;
-	}
-	.gs-title-text {
-		display: -webkit-box;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 3;
-		line-clamp: 3;
-		overflow: hidden;
-		min-width: 0;
 	}
 	.gs-title {
 		display: block;
@@ -917,38 +683,101 @@
 		overflow-wrap: anywhere;
 		user-select: text;
 	}
-	.gs-title.is-press {
+
+	/* ---- Unified sleek single-line Overview step row (all states) */
+	.gs-row {
+		position: relative;
 		display: flex;
-		align-items: flex-start;
-		justify-content: space-between;
-		gap: 10px;
-		width: 100%;
-		margin: 0;
-		padding: 0;
-		border-radius: 3px;
+		flex-direction: column;
+		gap: 0;
+		margin: 0 -10px;
+		padding: 5px 10px;
+		border-radius: var(--ws-radius-sm, 6px);
+		font-size: var(--ws-text-md);
+		line-height: 20px;
+		transition: background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
+	}
+	.gs-row.can-open {
 		cursor: pointer;
 	}
-	.gs-affordance {
+	.gs-row-bar {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: 26px;
+		min-width: 0;
+	}
+	.gs-row-title-wrap {
+		flex: 0 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		display: flex;
+		align-items: center;
+	}
+	.gs-row-title {
 		display: inline-flex;
 		align-items: center;
-		gap: 3px;
-		flex: none;
-		height: 20px;
-		font-size: var(--ws-text-xs);
+		max-width: 100%;
+		min-width: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 400;
+		line-height: 20px;
+		color: var(--ws-ink-2);
+		cursor: inherit;
+		border-radius: 3px;
+	}
+	.gs-row--active .gs-row-title {
+		color: var(--ws-ink);
 		font-weight: 500;
+	}
+	.gs-row--done.is-fresh .gs-row-title {
+		color: var(--ws-ink);
+		font-weight: 500;
+	}
+	.gs-row--todo .gs-row-title {
+		color: var(--ws-ink-3);
+		font-weight: 400;
+	}
+	.gs-row-title-text {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.gs-row-trail {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: 0 1 auto;
+		min-width: 0;
+		max-width: 55%;
+		overflow: hidden;
+	}
+	.gs-row-detail {
+		padding: 4px 8px 6px 24px;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+	.gs-status-cue {
+		flex: 0 1 auto;
+		min-width: 0;
+		font-size: var(--ws-text-xs);
+		font-weight: 450;
+		line-height: 16px;
 		color: var(--ws-ink-3);
 		white-space: nowrap;
-		opacity: 0;
-		transition:
-			opacity var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		max-width: 180px;
 	}
-	.gs-affordance.is-active {
-		opacity: 0.85;
+	.gs-status-cue[data-tone='wait'] {
+		color: var(--ws-status-approval);
+		font-weight: 500;
 	}
-	.gs-row.can-open:focus-within .gs-affordance {
-		opacity: 1;
-		color: var(--ws-ink-2);
+	.gs-status-cue[data-tone='fail'] {
+		color: var(--ws-status-failed);
+		font-weight: 500;
 	}
 	.gs-title:focus-visible,
 	.gs-beside-btn:focus-visible,
@@ -958,7 +787,6 @@
 		outline: none;
 		box-shadow: var(--ws-focus-ring);
 	}
-	.gs-fact,
 	.gs-note,
 	.gs-verified-line {
 		margin: 2px 0 0;
@@ -969,59 +797,26 @@
 		text-wrap: pretty;
 		user-select: text;
 	}
+	.gs-note[data-tone='fail'] {
+		color: var(--ws-status-failed);
+	}
 	.gs-note:not(.is-got) {
 		color: var(--ws-ink-3);
-	}
-	.gs-fact {
-		font-weight: 500;
-	}
-	.gs-meta-row {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 6px;
-		margin-top: 3px;
-	}
-	.gs-meta-row .gs-fact {
-		margin-top: 0;
 	}
 	.gs-model-tag {
 		display: inline-flex;
 		align-items: center;
-		height: 19px;
-		padding: 0 6px;
-		border: 1px solid var(--ws-border-soft);
+		height: 18px;
+		padding: 0 5px;
+		border: 0;
 		border-radius: var(--ws-radius-pill, 999px);
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
+		background: transparent;
+		color: var(--ws-ink-3);
 		font-size: var(--ws-text-xs);
-		font-weight: 500;
+		font-weight: 450;
 		line-height: 1;
 		white-space: nowrap;
 		flex: none;
-	}
-	.gs-model-tag.is-quiet {
-		height: 18px;
-		border-color: transparent;
-		color: var(--ws-ink-3);
-		font-weight: 450;
-	}
-	.gs-fact[data-tone='wait'] {
-		color: var(--ws-status-approval);
-	}
-	.gs-fact[data-tone='fail'] {
-		color: var(--ws-status-failed);
-	}
-	.gs-verified {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: baseline;
-		gap: 6px;
-		margin: 4px 0 0;
-		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--ws-ink-2);
-		user-select: text;
 	}
 	.gs-verified-tag {
 		display: inline-flex;
@@ -1035,51 +830,28 @@
 		font-weight: 500;
 		flex: none;
 	}
-	.gs-verified-detail {
-		min-width: 0;
-		overflow-wrap: anywhere;
-		color: var(--ws-ink-2);
-	}
 
-	/* ---- Actions: subtle ghost tokens on done rows, clean soft pills on featured cards */
-	.gs-actions {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 6px;
-		margin-top: 8px;
-	}
+	/* ---- Quiet borderless inline step actions */
 	.gs-action {
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
-		height: 24px;
-		padding: 0 8px;
+		flex: none;
+		height: 22px;
+		padding: 0 6px;
 		min-width: 0;
 		max-width: 100%;
-		border: 1px solid var(--ws-border-soft);
+		border: 1px solid transparent;
 		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
+		background: transparent;
+		color: var(--ws-ink-3);
 		font: inherit;
 		font-size: var(--ws-text-xs);
-		font-weight: 500;
+		font-weight: 450;
 		line-height: 1;
 		text-decoration: none;
 		cursor: pointer;
 		box-sizing: border-box;
-	}
-	.gs-action-muted {
-		background: transparent;
-		color: var(--ws-ink-3);
-	}
-	.gs-action.is-quiet {
-		height: 22px;
-		padding: 0 6px;
-		border-color: transparent;
-		background: transparent;
-		color: var(--ws-ink-3);
-		font-weight: 450;
 	}
 	.gs-proof-static {
 		display: inline-flex;
@@ -1088,14 +860,11 @@
 		height: 22px;
 		padding: 0 6px;
 		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-surface-subtle);
+		background: transparent;
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		box-sizing: border-box;
-	}
-	.gs-proof-static.is-quiet {
-		background: transparent;
 	}
 	.gs-action-text {
 		min-width: 0;
@@ -1131,27 +900,27 @@
 	}
 
 	.gs-fold-row {
-		padding: 2px 0;
+		padding: 0;
 	}
 	.gs-fold {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
-		height: 28px;
-		margin: 0 0 0 -8px;
-		padding: 0 8px;
+		gap: 10px;
+		min-height: 26px;
+		margin: 0 -10px;
+		padding: 5px 10px;
 		border: 0;
-		border-radius: var(--ws-radius-btn-sm, 6px);
+		border-radius: var(--ws-radius-sm, 6px);
 		background: none;
 		color: var(--ws-ink-3);
 		font: inherit;
 		font-size: var(--ws-text-sm);
-		font-weight: 500;
+		font-weight: 450;
 		cursor: pointer;
 	}
 	.gs-fold-chev {
 		display: inline-flex;
-		margin-left: -2px;
+		margin-left: -4px;
 		transition: transform var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease-out);
 	}
 	.gs-fold-chev.is-open {
@@ -1163,26 +932,13 @@
 			background: var(--ws-hover-rail);
 			color: var(--ws-ink);
 		}
-		.gs-row--featured.can-open:hover {
-			border-color: var(--ws-border-strong);
-		}
-		.gs-row--done.can-open:hover,
-		.gs-row--todo.can-open:hover {
+		.gs-row.can-open:hover {
 			background: var(--ws-hover-canvas);
 		}
-		.gs-row--done.can-open:hover .gs-done-title {
+		.gs-row.can-open:hover .gs-row-title {
 			color: var(--ws-ink);
 		}
-		.gs-row.can-open:hover .gs-affordance {
-			opacity: 1;
-			color: var(--ws-ink-2);
-		}
-		.gs-action:hover {
-			border-color: var(--ws-border-strong);
-			background: var(--ws-surface-subtle);
-			color: var(--ws-ink);
-		}
-		.gs-action.is-quiet:hover,
+		.gs-action:hover,
 		.gs-note-toggle:hover {
 			border-color: transparent;
 			background: var(--ws-surface-subtle);
@@ -1195,7 +951,6 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.gs-affordance,
 		.gs-note-chev,
 		.gs-fold-chev {
 			transition: none;
@@ -1203,52 +958,49 @@
 	}
 
 	@container goal (max-width: 620px) {
-		.gs-done-bar {
+		.gs-row-bar {
 			flex-wrap: wrap;
 			row-gap: 3px;
 		}
-		.gs-done-title-wrap {
+		.gs-row-title-wrap {
 			flex: 1 1 calc(100% - 28px);
 		}
-		.gs-done-title-text {
+		.gs-row-title-text {
 			white-space: normal;
 			display: -webkit-box;
 			-webkit-box-orient: vertical;
 			-webkit-line-clamp: 2;
 			line-clamp: 2;
 		}
-		.gs-done-trail {
+		.gs-row-trail {
 			width: 100%;
+			max-width: 100%;
 			padding-left: 24px;
-			margin-left: 0;
 		}
 	}
 
 	@media (max-width: 767.98px) {
-		.gs-done-bar {
+		.gs-row-bar {
 			flex-wrap: wrap;
 			row-gap: 4px;
 		}
-		.gs-done-title-wrap {
+		.gs-row-title-wrap {
 			flex: 1 1 calc(100% - 28px);
 		}
-		.gs-done-title-text {
+		.gs-row-title-text {
 			white-space: normal;
 			display: -webkit-box;
 			-webkit-box-orient: vertical;
 			-webkit-line-clamp: 2;
 			line-clamp: 2;
 		}
-		.gs-done-trail {
+		.gs-row-trail {
 			width: 100%;
+			max-width: 100%;
 			padding-left: 24px;
-			margin-left: 0;
-		}
-		.gs-affordance {
-			opacity: 0.75;
 		}
 		.gs-fold {
-			height: 34px;
+			min-height: 34px;
 		}
 	}
 </style>

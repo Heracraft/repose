@@ -700,6 +700,10 @@ export interface ListeningPort {
 	framework?: string;
 	tmux_window?: string;
 	agent?: AgentKind;
+	thread_id?: string;
+	thread_title?: string;
+	scope?: string;
+	can_stop?: boolean;
 	http_ok: boolean;
 }
 

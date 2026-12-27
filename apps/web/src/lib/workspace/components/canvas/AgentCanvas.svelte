@@ -2993,10 +2993,6 @@
 />
 
 <style>
-	/* A goal's page, its log and its composer stand on one frame, wider than a thread's. */
-	.canvas.is-goal {
-		--ws-prose-max: 960px;
-	}
 	.canvas {
 		position: relative;
 		display: flex;

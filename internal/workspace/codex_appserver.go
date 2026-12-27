@@ -253,8 +253,40 @@ func (m *codexAppServerManager) Close() {
 	m.proc, m.retired = nil, nil
 	m.mu.Unlock()
 	for _, proc := range procs {
-		proc.shutdown()
+		proc.shutdownPreservingServers(m.runner)
 	}
+}
+
+func (m *codexAppServerManager) reapIdleUntethered(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.activeTurns > 0 || m.proc == nil {
+		m.mu.Unlock()
+		return
+	}
+	proc := m.proc
+	m.mu.Unlock()
+
+	if m.runner != nil && m.runner.servers != nil {
+		m.runner.servers.EvacuateForAgent(ctx, proc.pid, "")
+		if m.runner.servers.IsAgentTethered(ctx, proc.pid) {
+			return
+		}
+	}
+	m.mu.Lock()
+	if m.activeTurns > 0 || m.proc != proc {
+		m.mu.Unlock()
+		return
+	}
+	m.proc = nil
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.mu.Unlock()
+	proc.shutdownPreservingServers(m.runner)
 }
 
 func (m *codexAppServerManager) beginTurn() {
@@ -274,7 +306,7 @@ func (m *codexAppServerManager) endTurn() {
 	}
 	if m.activeTurns == 0 {
 		for _, old := range m.retired {
-			go old.shutdown()
+			go old.shutdownPreservingServers(m.runner)
 		}
 		m.retired = nil
 	}
@@ -297,13 +329,38 @@ func (m *codexAppServerManager) reapIfIdle() {
 		return
 	}
 	proc := m.proc
+	m.mu.Unlock()
+
+	ctx := context.Background()
+	if m.runner != nil && m.runner.servers != nil {
+		m.runner.servers.EvacuateForAgent(ctx, proc.pid, "")
+		if m.runner.servers.IsAgentTethered(ctx, proc.pid) {
+			m.mu.Lock()
+			if m.activeTurns == 0 && !m.closed && m.proc == proc && m.idleTimeout > 0 {
+				if m.idleTimer != nil {
+					m.idleTimer.Stop()
+				}
+				m.idleTimer = time.AfterFunc(m.idleTimeout, func() {
+					m.reapIfIdle()
+				})
+			}
+			m.mu.Unlock()
+			return
+		}
+	}
+
+	m.mu.Lock()
+	if m.activeTurns > 0 || m.proc != proc {
+		m.mu.Unlock()
+		return
+	}
 	m.proc = nil
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
 	}
 	m.mu.Unlock()
-	proc.shutdown()
+	proc.shutdownPreservingServers(m.runner)
 }
 
 // retire has the next turn start a new process, which reads the login just
@@ -488,6 +545,29 @@ func (p *codexAppServerProcess) markDead(err error) {
 			s.finish(errTxt, false)
 		}
 	}
+}
+
+func (p *codexAppServerProcess) shutdownPreservingServers(r *ThreadRunner) {
+	if r == nil || r.servers == nil || p.pid <= 1 {
+		p.shutdown()
+		return
+	}
+	r.servers.EvacuateForAgent(context.Background(), p.pid, "")
+	if !r.servers.HasEvacuatedServerInPGID(p.pid) {
+		p.shutdown()
+		return
+	}
+	r.servers.KillAgentPreservingServers(p.pid, false)
+	select {
+	case <-p.deadCh:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	p.markDead(io.EOF)
+	p.writeMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.writeMu.Unlock()
 }
 
 func (p *codexAppServerProcess) shutdown() {

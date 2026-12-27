@@ -10,7 +10,6 @@
 		goalProgress,
 		goalThreads,
 		inferGoalRepo,
-		leadName,
 		reportsWaiting,
 		stepView
 	} from '$lib/workspace/goals';
@@ -75,6 +74,10 @@
 				(state.attention || state.kind === 'paused' || state.kind === 'held' || state.kind === 'closed')
 		)
 	);
+	function syncOverflowTitle(el: HTMLElement, text: string): void {
+		const target = el.querySelector<HTMLElement>('.gb-name') ?? el;
+		el.title = target.scrollWidth > target.clientWidth + 1 ? text : '';
+	}
 </script>
 
 {#if goal && state && !goalUiState.besideCollapsed}
@@ -86,7 +89,7 @@
 				type="button"
 				class="gb-head ws-interactive"
 				aria-label={`Back to the goal ${name}`}
-				title={name}
+				onmouseenter={(e) => syncOverflowTitle(e.currentTarget, name)}
 				onclick={() => workspaceStore.openGoal(g.lead_thread_id, { machine: g.machine })}
 			>
 				<span class="gb-chev" aria-hidden="true"><Icons name="chevron-left" size={14} /></span>
@@ -136,7 +139,6 @@
 				goalKind={state.kind}
 				nowMs={workspaceStore.nowMs}
 				compact
-				lead={leadName(leadThread)}
 				activeThreadId={thread?.id}
 				onOpenThread={(id) => void workspaceStore.selectThread(g.machine, id)}
 				onOutsideLink={(href, event) =>

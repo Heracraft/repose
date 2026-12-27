@@ -3,6 +3,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
+	import type { DesktopOs } from '$lib/desktopDownload';
 	import { trialOffer } from '$lib/components/projects/startOptions';
 	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
 	import {
@@ -13,9 +14,10 @@
 		writeSeen
 	} from '$lib/components/project/onboarding';
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
-	import { workspaceHost } from '$lib/workspace/host';
+	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import DesktopNudge from './DesktopNudge.svelte';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
 	import DesktopUpdatesDialog from './DesktopUpdatesDialog.svelte';
@@ -35,7 +37,28 @@
 	import CommandPalette from '../palette/CommandPalette.svelte';
 	import AgentLoginDialog from '../logins/AgentLoginDialog.svelte';
 
-	let { children }: { children?: Snippet } = $props();
+	let {
+		children,
+		desktopNudgePreviewOpen,
+		desktopNudgeOs,
+		onDesktopNudgeDismiss
+	}: {
+		children?: Snippet;
+		desktopNudgePreviewOpen?: boolean;
+		desktopNudgeOs?: DesktopOs;
+		onDesktopNudgeDismiss?: () => void;
+	} = $props();
+
+	let hostTick = $state(0);
+	$effect(() => {
+		return subscribeWorkspaceHost(() => {
+			hostTick += 1;
+		});
+	});
+	let hostKind = $derived.by(() => {
+		void hostTick;
+		return workspaceHost.kind;
+	});
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
 	const tabletQuery = new MediaQuery('max-width: 1023.98px');
@@ -207,6 +230,29 @@
 					: 'chat'
 	);
 
+	let goalBesideVisible = $derived.by(() => {
+		if (!showGoalBeside || workspaceStore.draftNewThread) return false;
+		const thread = workspaceStore.activeThread;
+		if (!thread) return false;
+		const goal = workspaceStore.goalFor(thread.id);
+		return Boolean(goal && goal.machine === thread.machine && goal.lead_thread_id !== thread.id);
+	});
+
+	let desktopNudgeVisible = $state(false);
+	let desktopNudgePaused = $derived(
+		workspaceGuideOpen ||
+			workspaceStore.inspectorMode !== null ||
+			goalBesideVisible ||
+			workspaceStore.paletteOpen ||
+			workspaceStore.newMachineModalOpen ||
+			workspaceStore.projectSwitcherOpen ||
+			workspaceStore.findInThreadOpen ||
+			workspaceStore.startGoalDialog !== null ||
+			workspaceStore.goalAction !== null ||
+			(isDrawerRail && workspaceStore.railOpen) ||
+			(isMobile && (workspaceStore.mobileFileOpen || mobileView !== 'chat'))
+	);
+
 	let inspectorWidthStyle = $derived.by(() => {
 		if (isInspectorFull) return undefined;
 		if (isMachineInspector) return `${workspaceStore.machineInspectorWidthPx}px`;
@@ -346,40 +392,59 @@
 				{/if}
 			{/if}
 
-			{#if isMobile}
-				<div class="ws-mob-body">
-					{#if workspaceStore.mobileFileOpen}
-						<div class="ws-mob-pane">
-							<FileInspector
-								isMobile={true}
-								onClose={() => workspaceStore.closeFileViewer()}
-							/>
-						</div>
-					{:else if mobileView === 'inbox'}
-						<MobileInboxView />
-					{:else if mobileView === 'chat'}
-						{@render centre()}
-					{:else if mobileView === 'preview'}
-						<div class="ws-mob-pane">
-							<div class="ws-slot-fill">
-								<RightInspector showClose={false} />
-							</div>
-						</div>
-					{:else if mobileView === 'project'}
-						<div class="ws-mob-pane">
-							<div class="ws-slot-fill">
-								<RightInspector showClose={false} />
-							</div>
-						</div>
-					{/if}
-				</div>
+			<div
+				class="ws-main-body"
+				class:has-desktop-nudge={desktopNudgeVisible}
+				class:is-draft-nudge={workspaceStore.draftNewThread}
+				data-testid="ws-main-body"
+			>
+				<DesktopNudge
+					bind:visible={desktopNudgeVisible}
+					previewOpen={desktopNudgePreviewOpen}
+					isHosted={workspaceMode.isHosted}
+					initialized={workspaceStore.initialized}
+					machineCount={workspaceStore.machines.length}
+					desktopOs={desktopNudgeOs}
+					paused={desktopNudgePaused}
+					machineSlug={workspaceStore.activeMachineSlug}
+					onDismiss={onDesktopNudgeDismiss}
+				/>
 
-				{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox' && workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
-					<MobileNav />
+				{#if isMobile}
+					<div class="ws-mob-body">
+						{#if workspaceStore.mobileFileOpen}
+							<div class="ws-mob-pane">
+								<FileInspector
+									isMobile={true}
+									onClose={() => workspaceStore.closeFileViewer()}
+								/>
+							</div>
+						{:else if mobileView === 'inbox'}
+							<MobileInboxView />
+						{:else if mobileView === 'chat'}
+							{@render centre()}
+						{:else if mobileView === 'preview'}
+							<div class="ws-mob-pane">
+								<div class="ws-slot-fill">
+									<RightInspector showClose={false} />
+								</div>
+							</div>
+						{:else if mobileView === 'project'}
+							<div class="ws-mob-pane">
+								<div class="ws-slot-fill">
+									<RightInspector showClose={false} />
+								</div>
+							</div>
+						{/if}
+					</div>
+
+					{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox' && workspaceMode.isHosted && hostKind !== 'desktop'}
+						<MobileNav />
+					{/if}
+				{:else}
+					{@render centre()}
 				{/if}
-			{:else}
-				{@render centre()}
-			{/if}
+			</div>
 		</div>
 
 		{#if showGoalBeside}
@@ -503,6 +568,7 @@
 	}
 
 	.ws-main-col {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		flex: 1 1 auto;
@@ -513,6 +579,54 @@
 
 	.ws-main-col.is-hidden {
 		display: none;
+	}
+
+	.ws-main-body {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: 0;
+		overflow: hidden;
+		background: var(--ws-canvas-bg);
+	}
+
+	@media (min-width: 1180px) {
+		.ws-main-body.has-desktop-nudge:not(.is-draft-nudge) :global(.timeline-inner) {
+			max-width: min(var(--ws-prose-max, 720px), calc(100cqi - 344px));
+			margin-left: max(14px, min(calc((100cqi - 720px) / 2), calc(100cqi - 720px - 330px)));
+			margin-right: auto;
+		}
+		.ws-main-body.has-desktop-nudge:not(.is-draft-nudge) :global(.dock-inner) {
+			max-width: min(var(--ws-prose-max, 720px), calc(100cqi - 344px));
+			margin-left: max(-10px, min(calc((100cqi - 768px) / 2), calc(100cqi - 720px - 354px)));
+			margin-right: auto;
+		}
+		.ws-main-body.has-desktop-nudge:not(.is-draft-nudge) :global(.dock-inner > .composer-wrap) {
+			max-width: min(calc(var(--ws-prose-max, 720px) - 20px), calc(100% - 20px));
+		}
+	}
+
+	@media (min-width: 1180px) and (max-height: 779.98px) {
+		.ws-main-body.has-desktop-nudge.is-draft-nudge :global(.start-center),
+		.ws-main-body.has-desktop-nudge :global(.start-center) {
+			max-width: min(660px, calc(100cqi - 352px));
+			margin-left: max(4px, min(calc((100cqi - 700px) / 2), calc(100cqi - 660px - 348px)));
+			margin-right: auto;
+		}
+	}
+
+	@media (max-width: 1179.98px) {
+		.ws-main-body.has-desktop-nudge :global(.timeline-top-fade) {
+			height: 12px;
+		}
+		.ws-main-body.has-desktop-nudge
+			:global(.timeline-inner:not(.has-rest-banner):not(.has-find)) {
+			padding-top: 12px;
+			padding-bottom: 12px;
+			gap: 14px;
+		}
 	}
 
 	.ws-trial-strip {

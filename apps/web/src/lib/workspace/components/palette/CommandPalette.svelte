@@ -1183,7 +1183,7 @@
 		align-items: flex-start;
 		justify-content: center;
 		padding: min(10vh, 72px) 12px 24px;
-		background: var(--ws-modal-scrim);
+		background: var(--hk-scrim);
 		animation: none;
 		transition: none;
 	}
@@ -1195,15 +1195,20 @@
 		width: 100%;
 		max-width: 560px;
 		max-height: min(560px, 76dvh);
-		background: var(--ws-pop-bg);
-		-webkit-backdrop-filter: var(--ws-glass-blur);
-		backdrop-filter: var(--ws-glass-blur);
-		border: 1px solid var(--ws-border-strong);
+		background: var(--hk-surface);
+		color: var(--hk-text);
+		border: 0;
 		border-radius: var(--ws-radius-lg);
-		box-shadow: var(--ws-pop-shadow);
+		box-shadow: var(--hk-shadow-dialog);
 		overflow: hidden;
 		animation: none;
 		transition: none;
+	}
+
+	.ws-palette-modal .ws-kbd {
+		border-color: var(--hk-border);
+		background: var(--hk-field);
+		color: var(--hk-text-3);
 	}
 
 	.ws-palette-input-row {
@@ -1300,7 +1305,7 @@
 		padding: 5px 10px 3px;
 		font-size: 12px;
 		font-weight: 600;
-		color: var(--ws-ink-2);
+		color: var(--hk-text-2);
 	}
 
 	.ws-palette-row {
@@ -1320,7 +1325,7 @@
 
 	.pal-item.is-selected,
 	.ws-palette-row[data-selected='true'] {
-		background: var(--ws-palette-row-active-bg);
+		background: var(--hk-field-on);
 	}
 
 	.ws-palette-lead {
@@ -1335,7 +1340,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		color: var(--ws-ink-3);
+		color: var(--hk-text-3);
 	}
 
 	.ws-palette-esc {
@@ -1344,15 +1349,15 @@
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.ws-palette-esc:hover {
-			border-color: var(--ws-border-strong);
-			color: var(--ws-ink);
+			border-color: var(--hk-border-strong);
+			color: var(--hk-text);
 		}
 	}
 
 	.ws-palette-meta {
 		flex: none;
 		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
+		color: var(--hk-text-3);
 		white-space: nowrap;
 	}
 
@@ -1364,8 +1369,8 @@
 	}
 
 	.ws-palette-enter {
-		border-color: var(--ws-border-strong);
-		color: var(--ws-ink-2);
+		border-color: var(--hk-border-strong);
+		color: var(--hk-text-2);
 	}
 
 	.ws-palette-footer {
@@ -1376,9 +1381,9 @@
 		box-sizing: border-box;
 		flex: none;
 		padding: 0 14px;
-		border-top: 1px solid var(--ws-border-soft);
+		border-top: 1px solid var(--hk-hairline);
 		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
+		color: var(--hk-text-3);
 	}
 
 	.ws-palette-hint {
@@ -1389,7 +1394,7 @@
 	}
 
 	.ws-palette-hint-sep {
-		color: var(--ws-ink-muted);
+		color: var(--hk-text-4);
 	}
 
 	.ws-ice-icon {

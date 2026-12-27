@@ -15,6 +15,7 @@ func TestEachFeatureHasItsRoute(t *testing.T) {
 		"agent_logins": {"GET", m + "/agent-logins"},
 		"batch":        {"POST", m + "/threads/batch"},
 		"goals":        {"GET", m + "/goals"},
+		"stop_port":    {"POST", m + "/ports/3000/stop"},
 		"usage":        {"GET", m + "/usage"},
 	}
 	if len(routes) != len(daemonFeatures) {

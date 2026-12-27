@@ -395,4 +395,125 @@ describe('LeftRail settle focus recovery', () => {
 		flushSync();
 		expect(mockStore.openGoal).toHaveBeenCalledWith('lead-1', { machine: 'kanali' });
 	});
+
+	it('shows the updated goal title in Groups mode and settled lead rows even if group.name still holds the prompt', () => {
+		const goal: Goal = {
+			lead_thread_id: 'lead-1',
+			machine: 'kanali',
+			text: 'Investigate why the left sidebar still shows the prompt text',
+			name: 'Sync sidebar goal titles',
+			now: 'Updating left rail',
+			steps: [],
+			decisions: [],
+			thread_ids: ['lead-1'],
+			created_at: '2026-12-20T09:00:00Z',
+			updated_at: '2026-12-20T10:01:00Z',
+			revision: 2
+		};
+		const groupOrg = {
+			...defaultSidebarOrgState(),
+			groups: [
+				{
+					id: 'goal-kanali-lead-1',
+					name: 'Investigate why the left…',
+					pinned: false,
+					collapsed: false,
+					threadKeys: ['kanali:lead-1'],
+					createdAt: '2026-12-20T09:00:00Z',
+					updatedAt: '2026-12-20T09:00:00Z'
+				}
+			]
+		};
+		let currentOrg = groupOrg;
+		mockStore.railGroupMode = 'groups';
+		mockStore.goalsSupported = true;
+		mockStore.goalsSupportedOn.mockReturnValue(true);
+		mockStore.goals = [goal];
+		mockStore.threads = [makeThread({ id: 'lead-1', title: 'Investigate why the left sidebar...' })];
+		mockStore.readSidebarOrg.mockImplementation(() => currentOrg);
+		mockStore.commitSidebarOrg.mockImplementation((next) => {
+			currentOrg = next as typeof groupOrg;
+		});
+		localStorage.setItem('repose.ws.sidebarOrg.v1', JSON.stringify(groupOrg));
+
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(LeftRail, { target });
+		flushSync();
+
+		const groupNameEl = target.querySelector<HTMLElement>('[data-testid="rail-goal-row"] .rail-group-name');
+		expect(groupNameEl?.textContent?.trim()).toBe('Sync sidebar goal titles');
+		expect(groupNameEl?.getAttribute('title')).toBe('Sync sidebar goal titles');
+
+		// Settled goal leads rendered in the Done shelf also show the goal's current title.
+		mockStore.threads = [
+			makeThread({ id: 'lead-1', title: 'Investigate why the left sidebar...', settled: true, bucket: 'settled' })
+		];
+		flushSync();
+		const doneToggle = target.querySelector<HTMLButtonElement>('[data-nav-id="shelf:settled"]')!;
+		doneToggle.click();
+		flushSync();
+		const settledTitleEl = target.querySelector<HTMLElement>('.rail-shelf-rows .rail-thread-title');
+		expect(settledTitleEl?.textContent?.trim()).toBe('Sync sidebar goal titles');
+	});
+
+	it('uses resolved goal titles with ellipsis and full-title tooltip in the thread Move to group menu', () => {
+		const longTitle = 'Compare Repose Workspace vs T3 Code: 10 real workflows & UX gap audit';
+		const goal: Goal = {
+			lead_thread_id: 'lead-1',
+			machine: 'kanali',
+			text: 'Old prompt text that never synced into group name',
+			name: longTitle,
+			now: '',
+			steps: [],
+			decisions: [],
+			thread_ids: ['lead-1'],
+			created_at: '2026-12-20T09:00:00Z',
+			updated_at: '2026-12-20T10:01:00Z',
+			revision: 2
+		};
+		const groupOrg = {
+			...defaultSidebarOrgState(),
+			groups: [
+				{
+					id: 'goal-kanali-lead-1',
+					name: 'Old prompt text that never…',
+					pinned: false,
+					collapsed: false,
+					threadKeys: ['kanali:lead-1'],
+					createdAt: '2026-12-20T09:00:00Z',
+					updatedAt: '2026-12-20T09:00:00Z'
+				}
+			]
+		};
+		let currentOrg = groupOrg;
+		mockStore.railGroupMode = 'machine';
+		mockStore.goalsSupported = true;
+		mockStore.goalsSupportedOn.mockReturnValue(true);
+		mockStore.goals = [goal];
+		mockStore.threads = [
+			makeThread({ id: 'lead-1', title: longTitle }),
+			makeThread({ id: 'th-1', title: 'Fix subthread spacing' })
+		];
+		mockStore.readSidebarOrg.mockImplementation(() => currentOrg);
+		mockStore.commitSidebarOrg.mockImplementation((next) => {
+			currentOrg = next as typeof groupOrg;
+		});
+		localStorage.setItem('repose.ws.sidebarOrg.v1', JSON.stringify(groupOrg));
+
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(LeftRail, { target });
+		flushSync();
+
+		const threadRow = target.querySelector<HTMLElement>('[data-nav-id="thread:kanali:th-1"]')!;
+		const menuBtn = threadRow.querySelector<HTMLButtonElement>('button[aria-label="Thread actions"]')!;
+		menuBtn.click();
+		flushSync();
+
+		const groupItem = target.querySelector<HTMLButtonElement>('.rail-pop [role="menuitemradio"]')!;
+		expect(groupItem).toBeTruthy();
+		expect(groupItem.getAttribute('title')).toBe(longTitle);
+		expect(groupItem.querySelector('.rail-pop-ellipsis')?.textContent?.trim()).toBe(longTitle);
+	});
 });

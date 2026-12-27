@@ -271,6 +271,14 @@
 							},
 							toggleInspector: (mode) => workspaceStore.toggleInspector(mode),
 							openInspector: (mode) => workspaceStore.openInspector(mode),
+							closeBrowserInspector: (slug) => {
+								if (
+									workspaceStore.inspectorMode === 'browser' &&
+									workspaceStore.activeMachineSlug === slug
+								) {
+									workspaceStore.inspectorMode = null;
+								}
+							},
 							selectMachine: (slug) => workspaceStore.selectMachine(slug),
 							selectThread: (machine, threadId) => workspaceStore.selectThread(machine, threadId),
 							openMachineAccess: (slug) => workspaceStore.openMachineAccess(slug),

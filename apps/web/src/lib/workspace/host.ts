@@ -338,6 +338,7 @@ export interface WorkspaceHostLifecycleContext {
 	togglePalette: () => void;
 	toggleInspector: (mode: InspectorMode) => void;
 	openInspector: (mode: InspectorMode) => void;
+	closeBrowserInspector?: (machine: string) => void;
 	selectMachine: (slug: string) => Promise<void>;
 	selectThread: (machine: string, threadId: string) => Promise<void>;
 	openMachineAccess: (slug: string) => Promise<void>;

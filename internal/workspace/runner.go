@@ -192,6 +192,7 @@ type ThreadRunner struct {
 	activeTops              map[string]string        // threadKey -> canonical git top of running turn
 	threadGen               map[string]uint64        // threadKey -> generation incremented on rewind/rerun/delete
 	held                    *heldAgents              // nil: agents are the daemon's own children (held.go)
+	servers                 *threadServerManager     // live server evacuation + Done/Delete cleanup (I-2755)
 	starting                atomic.Int32             // turns whose message is not with their agent yet
 	unsent                  map[string]*startingTurn // threadKey -> a message the last daemon did not get to its agent
 	recoveredDeliveries     map[string]bool          // delivery keys recovered on TakeOver for crash-retry dedup
@@ -274,6 +275,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 	r.opencodeACP = newAgentACPManager(r, AgentOpenCode, homeDir)
 	r.codexApp = newCodexAppServerManager(r, homeDir)
 	r.piRPC = newPiRPCManager(r, homeDir)
+	r.servers = newThreadServerManager(r)
 	r.readClaude, r.readCodex, r.readAgy = readClaudeUsage, r.codexApp.readUsage, readAgyUsage
 	go r.persistLoop()
 	if demo {
@@ -849,6 +851,254 @@ func (r *ThreadRunner) Close() {
 	if r.codexApp != nil {
 		r.codexApp.Close()
 	}
+	if r.piRPC != nil {
+		r.piRPC.Close()
+	}
+}
+
+func (r *ThreadRunner) allManagedAgentPIDs() []int {
+	if r == nil {
+		return nil
+	}
+	var out []int
+	add := func(pids []int) {
+		for _, pid := range pids {
+			if pid > 1 {
+				out = append(out, pid)
+			}
+		}
+	}
+	add(r.claudeStream.PIDs())
+	add(r.agyACP.PIDs())
+	add(r.geminiACP.PIDs())
+	add(r.opencodeACP.PIDs())
+	add(r.codexApp.PIDs())
+	add(r.piRPC.PIDs())
+	return out
+}
+
+func (r *ThreadRunner) threadIDForAgentProcess(srvProc *procSnapshotEntry, procs map[int]*procSnapshotEntry) string {
+	if r == nil || srvProc == nil {
+		return ""
+	}
+	// Check ancestors first (covers both scoped and noScope trees).
+	cur := srvProc.ppid
+	for hops := 0; hops < 16 && cur > 1; hops++ {
+		if tid := r.claudeStream.ThreadForPID(cur); tid != "" {
+			return tid
+		}
+		if tid := r.opencodeACP.ThreadForPID(cur); tid != "" {
+			return tid
+		}
+		if tid := r.piRPC.ThreadForPID(cur); tid != "" {
+			return tid
+		}
+		p := procs[cur]
+		if p == nil || p.ppid <= 1 || p.ppid == cur {
+			break
+		}
+		cur = p.ppid
+	}
+	// When an intermediate shell exited, ppid became 1 while staying inside the
+	// agent's scope (`repose-agent-<id>.scope`). Match any per-thread agent PID
+	// sharing that scope.
+	if strings.HasPrefix(srvProc.unit, "repose-agent-") && strings.HasSuffix(srvProc.unit, ".scope") {
+		for pid, p := range procs {
+			if p.unit != srvProc.unit {
+				continue
+			}
+			if tid := r.claudeStream.ThreadForPID(pid); tid != "" {
+				return tid
+			}
+			if tid := r.opencodeACP.ThreadForPID(pid); tid != "" {
+				return tid
+			}
+			if tid := r.piRPC.ThreadForPID(pid); tid != "" {
+				return tid
+			}
+		}
+	}
+	return ""
+}
+
+func (r *ThreadRunner) activeTurnThreadForDir(dir string) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var fallback string
+	for k, act := range r.active {
+		if act == nil {
+			continue
+		}
+		_, tid, ok := splitThreadKey(k)
+		if !ok || tid == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = tid
+		}
+		if dir == "" {
+			continue
+		}
+		if top := r.activeTops[k]; top != "" && pathWithinOrEqual(dir, top) {
+			return tid
+		}
+		if td := r.managed[k]; td != nil && td.Worktree != "" && pathWithinOrEqual(dir, td.Worktree) {
+			return tid
+		}
+	}
+	if len(r.active) == 1 {
+		return fallback
+	}
+	return ""
+}
+
+func (r *ThreadRunner) isThreadSettledOrDeleted(threadID string) bool {
+	if r == nil || threadID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k := range r.deleted {
+		if _, tid, ok := splitThreadKey(k); ok && tid == threadID {
+			return true
+		}
+	}
+	for k, td := range r.managed {
+		if _, tid, ok := splitThreadKey(k); ok && tid == threadID && td != nil {
+			return td.Settled
+		}
+	}
+	for k, sum := range r.persistedIndex {
+		if _, tid, ok := splitThreadKey(k); ok && tid == threadID {
+			return sum.Settled
+		}
+	}
+	return false
+}
+
+func (r *ThreadRunner) threadTitleByID(threadID string) string {
+	if r == nil || threadID == "" {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, td := range r.managed {
+		if _, tid, ok := splitThreadKey(k); ok && tid == threadID && td != nil {
+			return td.Title
+		}
+	}
+	for k, sum := range r.persistedIndex {
+		if _, tid, ok := splitThreadKey(k); ok && tid == threadID {
+			return sum.Title
+		}
+	}
+	return ""
+}
+
+func (r *ThreadRunner) tetheredAgySessionIDs(ctx context.Context, agyFrontPID int) map[string]bool {
+	if r == nil || r.servers == nil || agyFrontPID <= 1 {
+		return nil
+	}
+	tids := r.servers.TetheredAgyThreads(ctx, agyFrontPID)
+	if len(tids) == 0 {
+		return nil
+	}
+	out := make(map[string]bool)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, ps := range r.providerSessions {
+		_, tid, ok := splitThreadKey(k)
+		if !ok || !tids[tid] {
+			continue
+		}
+		if sid := ps[AgentAgy].SessionID; sid != "" {
+			out[sid] = true
+		}
+	}
+	return out
+}
+
+func (r *ThreadRunner) evacuateTurnServers(machine, threadID, workDir string) {
+	if r == nil || r.servers == nil || !r.fleet.IsLocal(machine) || threadID == "" {
+		return
+	}
+	k := threadKey(machine, threadID)
+	var agentPID int
+	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.io != nil && act.io.pid > 1 {
+		agentPID = act.io.pid
+	}
+	if workDir == "" {
+		if td := r.managed[k]; td != nil {
+			workDir = td.Worktree
+		}
+	}
+	r.mu.Unlock()
+	if agentPID > 1 {
+		r.servers.EvacuateForTurn(context.Background(), threadID, agentPID, workDir)
+	} else {
+		r.servers.EvacuateAll(context.Background())
+	}
+}
+
+// stopThreadServers stops all dev servers owned by threadID and releases any
+// idle harness session held open for them (DECISIONS I-2755).
+func (r *ThreadRunner) stopThreadServers(ctx context.Context, machine, threadID string, forgetIdleHarness bool) {
+	if r == nil || r.servers == nil || !r.fleet.IsLocal(machine) || threadID == "" {
+		return
+	}
+	// Evacuate first so a server still in the thread's agent scope is swept up too.
+	r.evacuateTurnServers(machine, threadID, "")
+	stopped := r.servers.StopThreadServers(ctx, threadID)
+	if forgetIdleHarness {
+		k := threadKey(machine, threadID)
+		r.mu.Lock()
+		isActive := r.active[k] != nil
+		var psMap map[AgentKind]providerSession
+		if !isActive {
+			if ps := r.providerSessions[k]; len(ps) > 0 {
+				psMap = make(map[AgentKind]providerSession, len(ps))
+				for ag, sess := range ps {
+					psMap[ag] = sess
+				}
+			}
+		}
+		r.mu.Unlock()
+		if !isActive {
+			r.forgetHarnessThreadAsync(k, psMap)
+		}
+	}
+	if stopped > 0 {
+		r.notifyCommandActivity()
+	}
+}
+
+// ReapIdleForShutdown evacuates all listening dev servers into
+// repose-services.slice and reaps idle agent CLIs that are not FD-tethered to
+// an active Open thread server (DECISIONS I-2755).
+func (r *ThreadRunner) ReapIdleForShutdown(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	if r.servers != nil {
+		r.servers.EvacuateAll(ctx)
+	}
+	r.claudeStream.reapIdleUntethered(ctx)
+	r.agyACP.reapIdleUntethered(ctx)
+	r.geminiACP.reapIdleUntethered(ctx)
+	r.opencodeACP.reapIdleUntethered(ctx)
+	r.codexApp.reapIdleUntethered(ctx)
+	r.piRPC.reapIdleUntethered(ctx)
+}
+
+func (r *ThreadRunner) HasTetheredAgents(ctx context.Context) bool {
+	if r == nil || r.servers == nil {
+		return false
+	}
+	return r.servers.HasAnyTetheredAgent(ctx)
 }
 
 // setActiveModeHook registers (or clears when fn is nil) a live mode-switch
@@ -1458,6 +1708,10 @@ func (r *ThreadRunner) forgetHarnessThreadAsync(key string, sessions map[AgentKi
 
 func threadKey(machine, id string) string {
 	return machine + "\x00" + id
+}
+
+func splitThreadKey(k string) (machine, id string, ok bool) {
+	return strings.Cut(k, "\x00")
 }
 
 func (r *ThreadRunner) seedDemoThreads() {
@@ -2573,6 +2827,7 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	r.deleted[k] = true
 	r.mu.Unlock()
 
+	r.stopThreadServers(ctx, machine, id, false)
 	r.forgetHarnessThreadAsync(k, psMap)
 	r.revokeRelayThread(machine, id)
 	r.forgetGoalThread(machine, id, existing.GoalLead)
@@ -2706,6 +2961,9 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 			r.triggerRelaySync()
 		}
 		if wantSettled {
+			for _, id := range resolvedIDs {
+				r.stopThreadServers(ctx, machine, id, true)
+			}
 			// A parent marked done takes its idle subagents (and any nested descendants)
 			// with it, as UpdateThread does for one thread (DECISIONS I-2645).
 			settled := true
@@ -2801,6 +3059,7 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 	r.mu.Unlock()
 
 	for _, se := range sideEffects {
+		r.stopThreadServers(ctx, machine, se.id, false)
 		r.forgetHarnessThreadAsync(se.key, se.psMap)
 	}
 	r.revokeRelayThreads(machine, succeeded)
@@ -3903,7 +4162,7 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 	}
 	r.mu.Unlock()
 
-	out, code, durMs := execInlineShellCommand(ctx, workDir, cmdText)
+	out, code, durMs := execInlineShellCommandWithOwner(ctx, workDir, cmdText, r.servers, id)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	status := "ok"
 	errMsg := ""
@@ -4336,6 +4595,9 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 
 	if recapGoal {
 		r.saveGoal(machine, id)
+	}
+	if req.Settled != nil && *req.Settled {
+		r.stopThreadServers(ctx, machine, id, true)
 	}
 	if len(childSettleIDs) > 0 {
 		settledTrue := true
@@ -6507,6 +6769,7 @@ func (r *ThreadRunner) settleTurn(spec cliRunSpec, res cliRunResult, runDone cha
 	st := &spec.run.start
 	machine, threadID, turnID := st.Machine, st.Thread, st.Turn
 	k := threadKey(machine, threadID)
+	r.evacuateTurnServers(machine, threadID, spec.WorkDir)
 	defer spec.run.ended()
 
 	restorePendingLocked := func(tdCur *ThreadDetail) {
@@ -6718,6 +6981,7 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 	}
 	if !replayed && (step.Kind == "bash" || step.Kind == "shell" || step.Kind == "command") &&
 		step.Status != "" && step.Status != "running" {
+		go r.evacuateTurnServers(machine, threadID, "")
 		r.notifyCommandActivity()
 	}
 }

@@ -71,6 +71,45 @@ function hideNotice() {
   notice.hidden = true;
 }
 
+// noVNC 1.7.0 compares raw fractional getBoundingClientRect() floats against
+// integer _fbWidth/_fbHeight before sending Math.floor() in SetDesktopSize,
+// causing an infinite 10 Hz resize loop on fractional DPI displays and split
+// panes (or whenever Xvnc clamps a requested size).
+function stabilizeRemoteResize(instance) {
+  if (!instance || typeof instance._requestRemoteResize !== 'function' || typeof instance._screenSize !== 'function') {
+    return;
+  }
+  const origRequest = instance._requestRemoteResize.bind(instance);
+  const origScreenSize = instance._screenSize.bind(instance);
+  let lastW = -1;
+  let lastH = -1;
+  instance._requestRemoteResize = function () {
+    if (!instance._resizeSession || instance._viewOnly || !instance._supportsSetDesktopSize || instance._pendingRemoteResize) {
+      return;
+    }
+    const raw = origScreenSize();
+    const w = Math.floor(raw.w);
+    const h = Math.floor(raw.h);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+    if (w === instance._fbWidth && h === instance._fbHeight) {
+      lastW = w;
+      lastH = h;
+      return;
+    }
+    if (w === lastW && h === lastH) return;
+    instance._screenSize = () => ({ w, h });
+    try {
+      origRequest();
+    } finally {
+      instance._screenSize = origScreenSize;
+    }
+    if (instance._pendingRemoteResize) {
+      lastW = w;
+      lastH = h;
+    }
+  };
+}
+
 function connect() {
   clearTimeout(retryTimer);
   retryTimer = null;
@@ -81,6 +120,7 @@ function connect() {
   screen.replaceChildren();
   setState('connecting', everConnected ? 'reconnecting' : 'connecting');
   rfb = new RFB(screen, wsUrl, { credentials: { password }, shared: true });
+  stabilizeRemoteResize(rfb);
   // The screen takes the tab's size (SetDesktopSize, which Xvnc honours),
   // and whatever fraction is left is scaled; nothing is clipped.
   rfb.scaleViewport = true;

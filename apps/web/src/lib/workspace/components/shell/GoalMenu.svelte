@@ -259,6 +259,8 @@
 		right: 0;
 		z-index: 60;
 		min-width: 176px;
+		max-width: min(220px, calc(100vw - 16px));
+		box-sizing: border-box;
 		padding: 4px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-md);

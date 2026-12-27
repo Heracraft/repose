@@ -6,9 +6,9 @@
   - Overview opens with an unmistakable 24px Goal Title hero, a clean outcome
     summary right beneath it, ONE high-contrast primary link CTA, and receded
     ghost disclosures (All changes, Prompt, Completion notes).
-  - Active/waiting work rises on elevated cards while completed steps recede
-    into compact single-line rows and Decisions sit quietly below with generous
-    clearance above the composer.
+  - Every step state uses one calm, borderless single-line row anatomy with
+    subtle hover elevation and an on-demand chevron for notes, while Decisions
+    sit quietly below with generous clearance above the composer.
 -->
 <script lang="ts" module>
 	let lastInput: 'keyboard' | 'pointer' | undefined;
@@ -33,7 +33,6 @@
 		decisionWindow,
 		goalMark,
 		goalOpens,
-		goalProgress,
 		goalState,
 		goalThreads,
 		goalTitle,
@@ -45,10 +44,8 @@
 		shortAge,
 		spokenAge,
 		stepView,
-		threadFact,
 		type GoalOpen,
 		type Proof,
-		type StepLook,
 		type StepView
 	} from '$lib/workspace/goals';
 	import type { GoalDecisionFilter, GoalViewMode } from '$lib/workspace/goalUiState.svelte';
@@ -63,7 +60,6 @@
 	import { agentName, formatLimitReset } from '$lib/workspace/usageLimits';
 	import {
 		countGoalContextItems,
-		formatGoalModelSummary,
 		formatThreadModelBadge,
 		poolEntryBrandKind,
 		poolEntryLabel,
@@ -178,7 +174,6 @@
 	let openThreads = $derived(mine.filter((t) => !t.settled));
 	let status = $derived(goalState(goal, threads, accounts, { approvals, reserve }));
 	let waiting = $derived(goalWaiting(goal, threads, approvals));
-	let progress = $derived(goalProgress(goal));
 	let newlyDone = $derived(goal.steps.filter((s) => isNewlyDone(s, seenAt)).length);
 	let toOpen = $derived(goalOpens(goal, 12, repo ? { repo } : undefined));
 	let tested = $derived(goal.finished_at ? (goal.tested?.trim() ?? '') : '');
@@ -193,8 +188,20 @@
 		)
 	);
 
-	// ---- Bar status mark & Overview/Log switcher (omit duplicate tick & 4/4 on finished goals)
-	let barMark = $derived(status.kind === 'finished' ? 'none' : goalMark(status));
+	let hasWait = $derived(waiting.approvals.length + waiting.asking.length + waiting.failed.length > 0);
+	let hasSide = $derived(goal.decisions.length > 0);
+
+	// ---- Bar status mark & Overview/Log switcher: avoid duplicating spinners when Overview already shows a live mark.
+	let hasVisibleWorkingMark = $derived(
+		view === 'page' &&
+			(views.some((v) => v.look === 'working' || v.look === 'doing') ||
+				(views.length === 0 && !hasWait && !hasSide && status.kind === 'working' && Boolean(lead?.status_line?.trim())))
+	);
+	let barMark = $derived(
+		status.kind === 'finished' || (status.kind === 'working' && hasVisibleWorkingMark)
+			? 'none'
+			: goalMark(status)
+	);
 
 	const viewOptions: readonly SegmentedOption<GoalViewMode>[] = [
 		{ value: 'page', label: 'Overview' },
@@ -219,67 +226,7 @@
 		else onOpenThread(threadId);
 	}
 
-	// ---- Active workers strip (non-lead, non-subagent worker threads)
-	const WORKER_SORT: Record<StepLook, number> = {
-		waiting: 0,
-		failed: 1,
-		working: 2,
-		stalled: 3,
-		blocked: 4,
-		doing: 5,
-		todo: 6,
-		done: 7
-	};
-
-	let workerThreads = $derived.by(() => {
-		const doneThreadIds = new Set(
-			goal.steps.filter((s) => s.state === 'done' && s.thread_id).map((s) => s.thread_id!)
-		);
-		return mine
-			.filter((t) => t.id !== goal.lead_thread_id && !(t.is_subagent && t.parent_thread_id))
-			.map((thread, idx) => {
-				const fact = threadFact(thread, approvals);
-				let look: StepLook = 'todo';
-				let statusTip = thread.title;
-				switch (fact.kind) {
-					case 'waiting':
-						look = 'waiting';
-						statusTip = `${thread.title} · Waiting on you`;
-						break;
-					case 'failed':
-						look = 'failed';
-						statusTip = `${thread.title} · Failed`;
-						break;
-					case 'working':
-						look = 'working';
-						statusTip = fact.line ? `${thread.title} · ${fact.line}` : `${thread.title} · Working`;
-						break;
-					case 'paused':
-						look = 'todo';
-						statusTip = `${thread.title} · Paused`;
-						break;
-					case 'kept':
-					case 'limit':
-						look = 'blocked';
-						statusTip = `${thread.title} · Held`;
-						break;
-					case 'settled':
-						look = 'done';
-						statusTip = `${thread.title} · Done`;
-						break;
-					default:
-						look = doneThreadIds.has(thread.id) ? 'done' : 'todo';
-						statusTip = `${thread.title} · Idle`;
-						break;
-				}
-				return { idx, thread, look, fact, statusTip };
-			})
-			.sort((a, b) => WORKER_SORT[a.look] - WORKER_SORT[b.look] || a.idx - b.idx);
-	});
-
-	let activeWorkerThreads = $derived(
-		workerThreads.filter((w) => !w.thread.settled && w.look !== 'done')
-	);
+	let leadModelBadge = $derived(formatThreadModelBadge(lead, agents));
 
 	// ---- Mutually-exclusive hero disclosures (Context | Prompt | Completion notes)
 	type HeroDisclosure = 'context' | 'prompt' | 'notes';
@@ -398,7 +345,6 @@
 				workerPoolEntries.length > 0
 		)
 	);
-	let modelSummary = $derived(formatGoalModelSummary(goal, mine, agents));
 
 	let activeDisclosure = $derived.by<HeroDisclosure | null>(() => {
 		if (activeLocalDisclosure === 'context' && hasContextPanel) return 'context';
@@ -649,7 +595,7 @@
 
 	let attributionMeta = $derived.by(() => {
 		const age = shortAge(goal.now_at || goal.updated_at, nowMs);
-		const who = modelSummary || (lead ? leadName(lead, { start: true }) : '');
+		const who = leadModelBadge || (lead ? leadName(lead, { start: true }) : '');
 		const ageStr = !age ? '' : age === 'now' ? 'just now' : `${age} ago`;
 		if (who && ageStr) return `${who} · ${ageStr}`;
 		return who || ageStr;
@@ -730,8 +676,6 @@
 		return () => clearTimeout(timer);
 	});
 
-	let hasWait = $derived(waiting.approvals.length + waiting.asking.length + waiting.failed.length > 0);
-	let hasSide = $derived(goal.decisions.length > 0);
 	let hasHeroPrimaryActions = $derived(Boolean(toOpen.length > 0 || (hasCodeProofs && onOpenChanges)));
 	let hasHeroDisclosures = $derived(Boolean(hasContextPanel || canTogglePrompt || hasCompletionNotes));
 	let hasHeroActions = $derived(
@@ -912,9 +856,6 @@
 					{#if barMark !== 'none'}<StepMark look={barMark} />{/if}
 					<span class="gp-state-label">{status.label}</span>
 				</p>
-				{#if progress.label && status.kind !== 'finished' && status.kind !== 'closed'}
-					<span class="gp-prog ws-tabular" aria-label={progress.spoken}>{progress.label}</span>
-				{/if}
 				{#if attributionMeta}
 					<span class="gp-bar-meta" title={fullTime(goal.now_at || goal.updated_at)}>
 						{attributionMeta}
@@ -1350,29 +1291,6 @@
 							{/if}
 						</div>
 					{/if}
-
-					{#if activeWorkerThreads.length > 0}
-						<div class="gp-workers" role="group" aria-label="Active workers" data-testid="goal-workers">
-							<span class="gp-workers-label">Active</span>
-							{#each activeWorkerThreads as w (w.thread.id)}
-								{@const wBadge = formatThreadModelBadge(w.thread, agents)}
-								<button
-									type="button"
-									class="gp-worker ws-interactive"
-									data-look={w.look}
-									title={`${w.statusTip} (double-click for full thread)`}
-									onclick={() => openThreadDefault(w.thread.id)}
-									ondblclick={() => onOpenThread(w.thread.id)}
-								>
-									<StepMark look={w.look} />
-									<span class="gp-worker-name">{w.thread.title}</span>
-									{#if wBadge}
-										<span class="gp-worker-model">{wBadge}</span>
-									{/if}
-								</button>
-							{/each}
-						</div>
-					{/if}
 				</header>
 
 				<div class="gp-col">
@@ -1436,9 +1354,6 @@
 						<section class="gp-sec gp-steps" aria-labelledby="gp-steps-h">
 							<h3 class="gp-h" id="gp-steps-h">
 								<span>Steps</span>
-								{#if progress.label && status.kind !== 'finished' && status.kind !== 'closed'}
-									<span class="gp-count ws-tabular" aria-label={progress.spoken}>{progress.label}</span>
-								{/if}
 								{#if newlyDone > 0}
 									<span class="gp-fresh" data-testid="goal-newly-done">{newlyDone} done since you looked</span>
 								{/if}
@@ -1446,10 +1361,10 @@
 							<GoalSteps
 								{views}
 								{agents}
+								defaultModelBadge={leadModelBadge}
 								goalKind={status.kind}
 								{nowMs}
 								{seenAt}
-								lead={leadName(lead)}
 								{openStepIds}
 								{onToggleStep}
 								{doneFoldOpen}
@@ -1705,14 +1620,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.gp-prog {
-		display: inline-flex;
-		align-items: center;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-ink-3);
-		flex: none;
 	}
 	.gp-bar-meta {
 		font-size: var(--ws-text-xs);
@@ -2082,46 +1989,6 @@
 		transform: rotate(90deg);
 	}
 
-	/* ---- Active workers strip */
-	.gp-workers {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 6px;
-		margin-top: 2px;
-	}
-	.gp-workers-label {
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-ink-3);
-		margin-right: 2px;
-	}
-	.gp-worker {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		height: 26px;
-		max-width: min(100%, 340px);
-		padding: 0 9px 0 7px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm, 6px);
-		background: var(--ws-panel-card-bg);
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.gp-worker[data-look='todo'] {
-		color: var(--ws-ink-2);
-	}
-	.gp-worker-name {
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.gp-worker-model,
 	.gp-inline-model {
 		flex: none;
 		padding: 1px 6px;
@@ -2614,7 +2481,6 @@
 	.gp-link-caret:focus-visible,
 	.gp-link-item:focus-visible,
 	.gp-sec-toggle:focus-visible,
-	.gp-worker:focus-visible,
 	.gp-ctx-edit:focus-visible,
 	.gp-ctx-chip.is-btn:focus-visible,
 	.gp-media-card:focus-visible,
@@ -2722,7 +2588,6 @@
 			color: var(--ws-ink);
 		}
 		.gp-secondary-btn:hover,
-		.gp-worker:hover,
 		.gp-reply-log:hover,
 		.gp-reply-icon:hover {
 			border-color: var(--ws-border-hover);
@@ -2781,9 +2646,6 @@
 	}
 
 	@container goal (max-width: 479.98px) {
-		.gp-prog {
-			display: none;
-		}
 		.gp-mark-done-bar {
 			display: none;
 		}

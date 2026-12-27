@@ -96,7 +96,7 @@ describe('GoalSteps', () => {
 		expect(onOpenProof).not.toHaveBeenCalled();
 	});
 
-	it('elevates active steps with full notes visible and navigates lead/worker actions directly', () => {
+	it('renders active steps with the same sleek single-line row anatomy, on-demand note chevron, and direct navigation', () => {
 		const onOpenThread = vi.fn();
 		const onOpenLeadLog = vi.fn();
 		const steps: GoalStep[] = [
@@ -119,27 +119,70 @@ describe('GoalSteps', () => {
 		const list = steps.map((s) => stepView(s, [activeWorker], [], 'm'));
 		app = mount(GoalSteps, {
 			target: document.body,
-			props: { views: list, nowMs: NOW, onOpenThread, onOpenLeadLog }
+			props: {
+				views: list,
+				defaultModelBadge: 'x',
+				nowMs: NOW,
+				onOpenThread,
+				onOpenLeadLog
+			}
 		});
 		flushSync();
 
 		const rows = [...document.querySelectorAll<HTMLLIElement>('[data-testid="goal-step"]')];
 		expect(rows).toHaveLength(3);
 
-		// Active step renders full note immediately and opens lead log directly.
+		// Active steps share the sleek single-line row silhouette without card chrome, generic "Working", or "Open thread" / "View log" spam.
+		expect(rows[0].textContent).not.toContain('Writing SQL migration.');
+		expect(rows[0].textContent).not.toContain('View log');
+		expect(rows[1].textContent).not.toContain('Open thread');
+		expect(rows[1].textContent).not.toContain('Working');
+		// Worker matching the goal's default model does not repeat the model badge inline.
+		expect(rows[1].querySelector('[data-testid="goal-step-model"]')).toBeNull();
+
+		// Expanding the chevron reveals the active step's note on demand without navigating.
+		const noteToggle = rows[0].querySelector<HTMLButtonElement>('[data-testid="goal-step-note-toggle"]')!;
+		noteToggle.click();
+		flushSync();
 		expect(rows[0].textContent).toContain('Writing SQL migration.');
-		expect(rows[0].textContent).toContain('View log');
+		expect(onOpenLeadLog).not.toHaveBeenCalled();
+
+		// Clicking the active lead step opens the lead log directly.
 		rows[0].querySelector<HTMLButtonElement>('[data-testid="goal-step-primary"]')!.click();
 		expect(onOpenLeadLog).toHaveBeenCalledTimes(1);
 		expect(onOpenThread).not.toHaveBeenCalled();
 
-		// Active worker-owned step shows Open thread affordance and opens worker thread directly.
-		expect(rows[1].textContent).toContain('Open thread');
+		// Clicking the active worker step opens its worker thread directly.
 		rows[1].querySelector<HTMLButtonElement>('[data-testid="goal-step-primary"]')!.click();
 		expect(onOpenThread).toHaveBeenCalledWith('w2');
 
 		// Plain todo step with no thread or proof is non-interactive.
 		expect(rows[2].querySelector('button')).toBeNull();
+	});
+
+	it('opens commit proofs in-app even when a GitHub repo href exists, and omits external link icon', () => {
+		const onOpenProof = vi.fn();
+		const steps: GoalStep[] = [
+			{
+				id: 's-commit',
+				title: 'Publish walkthrough',
+				state: 'done',
+				proof: SHA,
+				changed_at: '2026-12-22T06:00:00Z'
+			}
+		];
+		const list = steps.map((s) => stepView(s, [], [], 'm', { repo: 'Heracraft/repose' }));
+		app = mount(GoalSteps, {
+			target: document.body,
+			props: { views: list, nowMs: NOW, onOpenProof }
+		});
+		flushSync();
+
+		const proofEl = document.querySelector<HTMLElement>('[data-testid="goal-step-proof"]')!;
+		expect(proofEl.tagName).toBe('BUTTON');
+		expect(proofEl.textContent?.trim()).toBe(SHA);
+		proofEl.click();
+		expect(onOpenProof).toHaveBeenCalledTimes(1);
 	});
 
 	it('opens proof directly on primary click when a step has a proof and no thread', () => {

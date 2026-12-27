@@ -1238,6 +1238,10 @@ func joinEditedFilesBounded(files []string, maxBytes int) string {
 const inlineShellCommandTimeout = 50 * time.Second
 
 func execInlineShellCommand(ctx context.Context, workDir, command string) (output string, exitCode int, durationMs int64) {
+	return execInlineShellCommandWithOwner(ctx, workDir, command, nil, "")
+}
+
+func execInlineShellCommandWithOwner(ctx context.Context, workDir, command string, servers *threadServerManager, threadID string) (output string, exitCode int, durationMs int64) {
 	start := time.Now()
 	runCtx, cancel := context.WithTimeout(ctx, inlineShellCommandTimeout)
 	defer cancel()
@@ -1246,6 +1250,7 @@ func execInlineShellCommand(ctx context.Context, workDir, command string) (outpu
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
+	cmd.Env = withWorkspaceEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Kill the entire process group on timeout/cancel and cap pipe drain wait so
 	// orphaned background children never hold stdout/stderr open and hang cmd.Run.
@@ -1260,7 +1265,19 @@ func execInlineShellCommand(ctx context.Context, workDir, command string) (outpu
 	cmd.Stdout = limited
 	cmd.Stderr = limited
 
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return truncateUTF8(err.Error(), maxToolOutputLen), 1, time.Since(start).Milliseconds()
+	}
+	shellPID := cmd.Process.Pid
+	if servers != nil && threadID != "" && shellPID > 1 {
+		servers.RecordShellOwner(shellPID, threadID)
+		defer func() {
+			servers.EvacuateForTurn(context.Background(), threadID, shellPID, workDir)
+			servers.ForgetShellOwner(shellPID)
+		}()
+	}
+
+	err := cmd.Wait()
 	dur := time.Since(start).Milliseconds()
 	out := strings.TrimRight(limited.buf.String(), "\r\n")
 	if err == nil {

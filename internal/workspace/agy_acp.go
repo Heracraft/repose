@@ -264,6 +264,7 @@ func (s *acpTurnSink) tickBackgroundWait() {
 
 type agyACPProcess struct {
 	agent   AgentKind
+	runner  *ThreadRunner
 	io      *agentIO
 	key     string   // opencode only: the thread it is for
 	askArgs []string // gemini only: the policy it was started with
@@ -583,6 +584,10 @@ func (p *agyACPProcess) evictIdleSessions(ctx context.Context, keepMax int, excl
 		sid string
 		ch  chan struct{}
 	}
+	var tetheredSIDs map[string]bool
+	if p.agent == AgentAgy && p.runner != nil && p.runner.servers != nil && p.pid > 1 {
+		tetheredSIDs = p.runner.tetheredAgySessionIDs(ctx, p.pid)
+	}
 	p.mu.Lock()
 	if p.closed || !p.canClose {
 		p.mu.Unlock()
@@ -590,7 +595,7 @@ func (p *agyACPProcess) evictIdleSessions(ctx context.Context, keepMax int, excl
 	}
 	var idle []idleEntry
 	for sid := range p.loaded {
-		if sid == excludeSID || p.sinks[sid] != nil {
+		if sid == excludeSID || p.sinks[sid] != nil || tetheredSIDs[sid] {
 			continue
 		}
 		idle = append(idle, idleEntry{sid: sid, used: p.lastUsed[sid]})
@@ -651,15 +656,33 @@ func (m *agyACPManager) evictIdleThreadProcs(keepMax int, excludeKey string) {
 		proc *agyACPProcess
 	}
 	m.mu.Lock()
-	var idle []idleProc
+	var cands []idleProc
 	for k, p := range m.threadProcs {
 		if k == excludeKey || m.threadActive[k] > 0 {
 			continue
 		}
-		idle = append(idle, idleProc{key: k, used: m.threadLastUsed[k], proc: p})
+		cands = append(cands, idleProc{key: k, used: m.threadLastUsed[k], proc: p})
+	}
+	m.mu.Unlock()
+	if len(cands) <= keepMax {
+		return
+	}
+	ctx := context.Background()
+	var idle []idleProc
+	for _, c := range cands {
+		if c.proc != nil && m.runner != nil && m.runner.servers != nil {
+			fallbackTID := ""
+			if _, tid, ok := splitThreadKey(c.key); ok {
+				fallbackTID = tid
+			}
+			m.runner.servers.EvacuateForAgent(ctx, c.proc.pid, fallbackTID)
+			if m.runner.servers.IsAgentTethered(ctx, c.proc.pid) {
+				continue
+			}
+		}
+		idle = append(idle, c)
 	}
 	if len(idle) <= keepMax {
-		m.mu.Unlock()
 		return
 	}
 	sort.Slice(idle, func(i, j int) bool {
@@ -670,15 +693,18 @@ func (m *agyACPManager) evictIdleThreadProcs(keepMax int, excludeKey string) {
 	})
 	toEvict := idle[:len(idle)-keepMax]
 	procs := make([]*agyACPProcess, 0, len(toEvict))
+	m.mu.Lock()
 	for _, e := range toEvict {
-		delete(m.threadProcs, e.key)
-		delete(m.threadLastUsed, e.key)
-		procs = append(procs, e.proc)
+		if m.threadActive[e.key] == 0 && m.threadProcs[e.key] == e.proc {
+			delete(m.threadProcs, e.key)
+			delete(m.threadLastUsed, e.key)
+			procs = append(procs, e.proc)
+		}
 	}
 	m.mu.Unlock()
 	for _, p := range procs {
 		if p != nil {
-			p.shutdown()
+			p.shutdownPreservingServers(m.runner)
 		}
 	}
 }
@@ -705,13 +731,97 @@ func (m *agyACPManager) Close() {
 	clear(m.threadActive)
 	m.mu.Unlock()
 	if proc != nil {
-		proc.shutdown()
+		proc.shutdownPreservingServers(m.runner)
 	}
 	if supProc != nil {
-		supProc.shutdown()
+		supProc.shutdownPreservingServers(m.runner)
 	}
 	for _, p := range threadProcs {
-		p.shutdown()
+		p.shutdownPreservingServers(m.runner)
+	}
+}
+
+func (m *agyACPManager) ThreadForPID(pid int) string {
+	if m == nil || pid <= 1 {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, p := range m.threadProcs {
+		if p != nil && p.pid == pid {
+			if _, tid, ok := splitThreadKey(k); ok {
+				return tid
+			}
+			return k
+		}
+	}
+	return ""
+}
+
+func (m *agyACPManager) reapIdleUntethered(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.activeTurns > 0 {
+		m.mu.Unlock()
+		return
+	}
+	proc := m.proc
+	supProc := m.supervisedProc
+	tpSnap := make(map[string]*agyACPProcess, len(m.threadProcs))
+	for k, p := range m.threadProcs {
+		if p != nil && m.threadActive[k] == 0 {
+			tpSnap[k] = p
+		}
+	}
+	m.mu.Unlock()
+
+	canReap := func(p *agyACPProcess, threadKeyStr string) bool {
+		if p == nil || !p.isAlive() {
+			return true
+		}
+		if m.runner == nil || m.runner.servers == nil {
+			return true
+		}
+		fallbackTID := ""
+		if _, tid, ok := splitThreadKey(threadKeyStr); ok {
+			fallbackTID = tid
+		}
+		m.runner.servers.EvacuateForAgent(ctx, p.pid, fallbackTID)
+		return !m.runner.servers.IsAgentTethered(ctx, p.pid)
+	}
+
+	var toShutdown []*agyACPProcess
+	if proc != nil && canReap(proc, "") {
+		m.mu.Lock()
+		if m.activeTurns == 0 && m.proc == proc {
+			m.proc = nil
+			toShutdown = append(toShutdown, proc)
+		}
+		m.mu.Unlock()
+	}
+	if supProc != nil && canReap(supProc, "") {
+		m.mu.Lock()
+		if m.activeTurns == 0 && m.supervisedProc == supProc {
+			m.supervisedProc = nil
+			toShutdown = append(toShutdown, supProc)
+		}
+		m.mu.Unlock()
+	}
+	for k, p := range tpSnap {
+		if canReap(p, k) {
+			m.mu.Lock()
+			if m.threadActive[k] == 0 && m.threadProcs[k] == p {
+				delete(m.threadProcs, k)
+				delete(m.threadLastUsed, k)
+				toShutdown = append(toShutdown, p)
+			}
+			m.mu.Unlock()
+		}
+	}
+	for _, p := range toShutdown {
+		p.shutdownPreservingServers(m.runner)
 	}
 }
 
@@ -801,37 +911,22 @@ func (m *agyACPManager) endTurn() {
 }
 
 func (m *agyACPManager) reapIfIdle() {
+	m.reapIdleUntethered(context.Background())
 	m.mu.Lock()
-	if m.activeTurns > 0 || (m.proc == nil && m.supervisedProc == nil && len(m.threadProcs) == 0) {
-		m.mu.Unlock()
-		return
-	}
-	proc := m.proc
-	m.proc = nil
-	supProc := m.supervisedProc
-	m.supervisedProc = nil
-	threadProcs := make([]*agyACPProcess, 0, len(m.threadProcs))
-	for k, p := range m.threadProcs {
-		if p != nil {
-			threadProcs = append(threadProcs, p)
+	hasLiveProc := m.proc != nil || m.supervisedProc != nil || len(m.threadProcs) > 0
+	if m.activeTurns == 0 && !m.closed && hasLiveProc && m.idleTimeout > 0 {
+		if m.idleTimer != nil {
+			m.idleTimer.Stop()
 		}
-		delete(m.threadProcs, k)
-	}
-	clear(m.threadLastUsed)
-	if m.idleTimer != nil {
+		timeout := m.idleTimeout
+		m.idleTimer = time.AfterFunc(timeout, func() {
+			m.reapIfIdle()
+		})
+	} else if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
 	}
 	m.mu.Unlock()
-	if proc != nil {
-		proc.shutdown()
-	}
-	if supProc != nil {
-		supProc.shutdown()
-	}
-	for _, p := range threadProcs {
-		p.shutdown()
-	}
 }
 
 func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, supervised bool) (*agyACPProcess, error) {
@@ -1013,6 +1108,7 @@ func startACPProcess(ctx context.Context, r *ThreadRunner, agent AgentKind, binP
 		return nil, fmt.Errorf("start %s acp: %w", filepath.Base(binPath), err)
 	}
 	p := newACPProcess(agent, child, stderrBuf, gate)
+	p.runner = r
 
 	go p.readLoop(child.out)
 	go p.waitLoop()
@@ -1140,6 +1236,39 @@ func (p *agyACPProcess) markDead(err error) {
 	for _, ch := range pending {
 		close(ch)
 	}
+}
+
+func (p *agyACPProcess) shutdownPreservingServers(r *ThreadRunner) {
+	if r == nil {
+		r = p.runner
+	}
+	if r == nil || r.servers == nil || p.pid <= 1 {
+		p.shutdown()
+		return
+	}
+	fallbackTID := ""
+	if _, tid, ok := splitThreadKey(p.key); ok {
+		fallbackTID = tid
+	}
+	r.servers.EvacuateForAgent(context.Background(), p.pid, fallbackTID)
+	if !r.servers.HasEvacuatedServerInPGID(p.pid) && (fallbackTID == "" || !r.servers.HasEvacuatedServerForThread(context.Background(), fallbackTID)) {
+		p.shutdown()
+		return
+	}
+	r.servers.KillAgentPreservingServers(p.pid, false)
+	select {
+	case <-p.deadCh:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	p.markDead(io.EOF)
+	if p.gate != nil {
+		p.gate.remove()
+	}
+	p.writeMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.writeMu.Unlock()
 }
 
 func (p *agyACPProcess) shutdown() {

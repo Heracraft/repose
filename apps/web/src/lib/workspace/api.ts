@@ -2437,6 +2437,14 @@ export async function getPorts(
 	return { ports: coerceArray(res.ports) };
 }
 
+export async function stopPort(machine: string, port: number): Promise<{ ok: boolean; port: number }> {
+	return machineRequest<{ ok: boolean; port: number }>(
+		machine,
+		`/machines/${enc(machine)}/ports/${port}/stop`,
+		{ method: 'POST' }
+	);
+}
+
 export async function mintPreview(machine: string, port: number): Promise<PreviewMintResponse> {
 	if (workspaceMode.isHosted) {
 		const projectId = requireHostedProjectId(machine);

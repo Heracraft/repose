@@ -43,11 +43,11 @@ A goal has one state across the rail, its page and the list of goals:
 
 Each goal row in the rail shows its status mark and done count (`3/7`) in both **By machine** and **Groups** modes. Click anywhere on the row, or press `Enter`, to open the goal.
 
-- A single top bar holds the goal's state, active model mix, the **Overview / Log** switch, and the lifecycle action (**Pause**, **Resume**, **Continue**, or **Mark all done**).
+- A single top bar holds the goal's state, lead model, the **Overview / Log** switch, and the lifecycle action (**Pause**, **Resume**, **Continue**, or **Mark all done**).
 - **Overview** opens with the goal's title, outcome summary, a single link button (with a dropdown when the lead gives several links), and quiet disclosures for **All changes**, **Context**, **Prompt**, and **Completion notes**, followed by **Waiting on you** cards, **Steps**, and **Decided**.
 - **Log** shows the lead's transcript under the same bar. Workspace syncs each goal's **Overview** or **Log** view, fold states, and decision filter across devices.
 - **Waiting on you** lists approvals and questions from the goal's threads under each agent's name. Answer in place; unfinished drafts stay intact when you visit another thread.
-- **Steps** highlights active or waiting steps with each worker's model and effort badge, while completed steps sit as compact rows you can expand on demand. Single-click a step or nested worker thread to open the live thread and composer in a 50/50 split beside the goal; double-click to open it full-screen. Click inline proofs to open commits, files, or localhost previews inside Workspace (`⌘/Ctrl+click` or the dropdown `↗` opens a new window). Drag to copy text without navigating.
+- **Steps** uses one single-line row layout across active and completed steps, with an expand chevron for notes and an inline model tag when a worker uses a different model from the lead. Single-click a step or nested worker thread to open the live thread and composer in a 50/50 split beside the goal; double-click to open it full-screen. Click inline proofs to open commits, files, or localhost previews inside Workspace (`⌘/Ctrl+click` or the dropdown `↗` opens a new window). Drag to copy text without navigating.
 - **Decided** lists what the lead chose without asking, plus answers you gave, under **Steps** with **All**, **You**, or **Agent** filters. Dismissing a question tells the agent no answer is not a yes.
 
 Write to the lead in the field at the bottom to ask a question or add more work to the goal. The latest exchange sits in a slim expandable and dismissible strip above it with **View in Log**. The lead answers while paused too.

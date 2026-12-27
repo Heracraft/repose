@@ -1,0 +1,6 @@
+[Unit]
+Description=repose: dev servers and background services
+
+[Slice]
+CPUWeight=50
+OOMPolicy=continue

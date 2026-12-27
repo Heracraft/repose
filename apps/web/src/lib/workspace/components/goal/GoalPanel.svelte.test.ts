@@ -402,4 +402,79 @@ describe('GoalPanel (Direction 3 — Focus-First Outcome Canvas)', () => {
 			'blob:http://localhost/hydrated-wireframe'
 		);
 	});
+
+	it('keeps running goals calm: omits 4/8 counts, running-agent chip strip, and duplicate top-bar spinner', () => {
+		const activeLead = {
+			...leadThread,
+			status: 'working',
+			model: 'gemini-4-neon-high'
+		} as unknown as ThreadSummary;
+		const workerA = {
+			...workerThread,
+			id: 'worker-a',
+			title: 'Backend worker',
+			status: 'working',
+			model: 'gemini-4-neon-high'
+		} as unknown as ThreadSummary;
+		const workerB = {
+			...workerThread,
+			id: 'worker-b',
+			title: 'Frontend worker',
+			status: 'working',
+			agent: 'pi',
+			model: 'deepseek/deepseek-flash'
+		} as unknown as ThreadSummary;
+
+		const runningGoal: Goal = {
+			...finishedGoal,
+			finished_at: undefined,
+			tested: undefined,
+			left_out: undefined,
+			now: 'Building the billing ledger endpoints and UI in parallel.',
+			steps: [
+				{ id: 's1', title: 'Audit schema', state: 'done', proof: '270055a', changed_at: '2026-12-24T14:20:00Z' },
+				{ id: 's2', title: 'Fix API precision', state: 'done', proof: '4c1e9a7', changed_at: '2026-12-24T14:30:00Z' },
+				{ id: 's3', title: 'Build CSV export', state: 'done', proof: '7d46a44', changed_at: '2026-12-24T14:35:00Z' },
+				{ id: 's4', title: 'Harden auth middleware', state: 'done', proof: '8e12b0c', changed_at: '2026-12-24T14:40:00Z' },
+				{ id: 's5', title: 'Update billing routes', state: 'doing', thread_id: 'worker-a', note: 'Wiring webhooks.', changed_at: '2026-12-24T14:55:00Z' },
+				{ id: 's6', title: 'Polish invoice drawer', state: 'doing', thread_id: 'worker-b', changed_at: '2026-12-24T14:56:00Z' },
+				{ id: 's7', title: 'Run end-to-end suite', state: 'todo', changed_at: '2026-12-24T14:57:00Z' },
+				{ id: 's8', title: 'Deploy preview build', state: 'todo', changed_at: '2026-12-24T14:58:00Z' }
+			],
+			thread_ids: ['lead-1', 'worker-a', 'worker-b']
+		};
+
+		app = mount(GoalPanel, {
+			target: document.body,
+			props: {
+				goal: runningGoal,
+				threads: [activeLead, workerA, workerB],
+				approvals: [],
+				agents: testAgents,
+				nowMs: NOW,
+				onPause: async () => {},
+				onResume: async () => {},
+				onMarkAllDone: vi.fn(),
+				onContinue: async () => {},
+				onReserve: async () => {},
+				onOpenThread: vi.fn(),
+				onOpenProof: vi.fn(),
+				onOpenChanges: vi.fn()
+			}
+		});
+		flushSync();
+
+		// No redundant 4/8 fraction anywhere on the page.
+		expect(document.body.textContent).not.toContain('4/8');
+		// No redundant Active running-workers chip strip.
+		expect(document.querySelector('[data-testid="goal-workers"]')).toBeNull();
+		// Top bar avoids duplicating the spinner while active steps already show live marks.
+		const stateEl = document.querySelector('[data-testid="goal-state"]')!;
+		expect(stateEl.textContent?.trim()).toBe('3 threads working');
+		expect(stateEl.querySelector('.sm')).toBeNull();
+		// Step using the same model as the lead omits a redundant model tag; a different worker model shows quietly.
+		const modelTags = [...document.querySelectorAll('[data-testid="goal-step-model"]')];
+		expect(modelTags).toHaveLength(1);
+		expect(modelTags[0].textContent?.trim()).toBe('DeepSeek Flash');
+	});
 });

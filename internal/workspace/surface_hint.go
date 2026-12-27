@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -44,6 +46,20 @@ func withWorkspaceEnv(env []string) []string {
 	// its commands so, and a machine's current secrets come in by that file. An
 	// agent in a terminal has a shell above it; the daemon has none.
 	env = replaceOrAppendEnv(env, "SHLVL", "1")
+	if runtime.GOOS == "linux" {
+		runtimeDir := "/run/user/" + strconv.Itoa(os.Getuid())
+		if !hasEnv(env, "XDG_RUNTIME_DIR") {
+			if st, err := os.Stat(runtimeDir); err == nil && st.IsDir() {
+				env = append(env, "XDG_RUNTIME_DIR="+runtimeDir)
+			}
+		}
+		if !hasEnv(env, "DBUS_SESSION_BUS_ADDRESS") {
+			busPath := runtimeDir + "/bus"
+			if _, err := os.Stat(busPath); err == nil {
+				env = append(env, "DBUS_SESSION_BUS_ADDRESS=unix:path="+busPath)
+			}
+		}
+	}
 	return replaceOrAppendEnv(env, workspaceEnvVar, "1")
 }
 

@@ -23,7 +23,7 @@ body:has(.ws-root) {
 @media (prefers-color-scheme: dark) {
 	html:not(.light):not([data-theme='light']):has(.ws-root),
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) {
-		--ws-root-bg: #08080b;
+		--ws-root-bg: #09090b;
 	}
 }
 
@@ -31,7 +31,7 @@ html[data-theme='dark']:has(.ws-root),
 html.dark:has(.ws-root),
 html[data-theme='dark'] body:has(.ws-root),
 html.dark body:has(.ws-root) {
-	--ws-root-bg: #08080b;
+	--ws-root-bg: #09090b;
 }
 
 /* Keep layout.css's open-dialog rule from re-adding scrollbar-gutter or overriding
@@ -73,14 +73,14 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 @media (prefers-color-scheme: dark) {
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] {
-		background: #17171f;
-		border: 1px solid rgba(255, 255, 255, 0.12);
-		color: #f4f4f6;
+		background: #111113;
+		border: 1px solid #27272a;
+		color: #f4f4f5;
 	}
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-close-button] {
-		background: #17171f;
-		border-color: rgba(255, 255, 255, 0.18);
-		color: #f4f4f6;
+		background: #111113;
+		border-color: #3f3f46;
+		color: #f4f4f5;
 	}
 	html:not(.light):not([data-theme='light']) body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'][data-type='error'] {
 		background: #281418;
@@ -91,16 +91,16 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 html[data-theme='dark'] body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'],
 html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] {
-	background: #17171f;
-	border: 1px solid rgba(255, 255, 255, 0.12);
-	color: #f4f4f6;
+	background: #111113;
+	border: 1px solid #27272a;
+	color: #f4f4f5;
 }
 
 html[data-theme='dark'] body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-close-button],
 html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-close-button] {
-	background: #17171f;
-	border-color: rgba(255, 255, 255, 0.18);
-	color: #f4f4f6;
+	background: #111113;
+	border-color: #3f3f46;
+	color: #f4f4f5;
 }
 
 html[data-theme='dark'] body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'][data-type='error'],
@@ -385,6 +385,17 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		0 10px 28px rgba(17, 17, 19, 0.11),
 		0 2px 6px rgba(17, 17, 19, 0.05),
 		0 0 0 1px rgba(17, 17, 19, 0.04);
+	--ws-browser-dock-bg: rgba(252, 252, 253, 0.96);
+	--ws-browser-dock-border: rgba(17, 17, 19, 0.17);
+	--ws-browser-dock-shadow:
+		0 0 0 0.5px rgba(17, 17, 19, 0.06),
+		0 1px 2px rgba(17, 17, 19, 0.09),
+		0 3px 8px -2px rgba(17, 17, 19, 0.07),
+		inset 0 1px 0 rgba(255, 255, 255, 0.95);
+	--ws-browser-dock-ink: #27272a;
+	--ws-browser-dock-btn-hover: rgba(17, 17, 19, 0.07);
+	--ws-browser-dock-btn-active: rgba(17, 17, 19, 0.11);
+	--ws-browser-dock-sep: rgba(17, 17, 19, 0.14);
 
 	/* Syntax-legible semantic code-diff tokens (Light — >= 6.4:1 AA on wash & chips) */
 	--ws-diff-add-bg: rgba(22, 163, 74, 0.1);
@@ -468,55 +479,55 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	}
 }
 
-/* ---------- Dark Tokens (Sleek Modern Obsidian Glass + Repose Blue DNA) ---------- */
+/* ---------- Dark Tokens (Dashboard Neutral Zinc Obsidian + Preserved Composer) ---------- */
 
 @media (prefers-color-scheme: dark) {
 	:root:not(.light):not([data-theme='light']) .ws-root {
 		color-scheme: dark;
 
-		--ws-bg: #0d0d11;
-		--ws-rail-bg: #08080b;
-		--ws-chrome-bg: #08080b;
-		--ws-canvas-bg: #0d0d11;
-		--ws-elevated-bg: #131318;
-		--ws-invert-bg: #f4f4f6;
-		--ws-invert-ink: #08080b;
-		--ws-surface-subtle: #191920;
-		--ws-surface-muted: #191920;
-		--ws-step-bg: rgba(255, 255, 255, 0.035);
-		--ws-step-bg-strong: rgba(255, 255, 255, 0.065);
-		--ws-card-head-bg: rgba(255, 255, 255, 0.04);
-		--ws-card-head-hover-bg: rgba(255, 255, 255, 0.075);
-		--ws-control-bg: rgba(255, 255, 255, 0.045);
-		--ws-control-hover-bg: rgba(255, 255, 255, 0.09);
-		--ws-table-head-bg: #1b1b24;
-		--ws-tab-active-bg: rgba(255, 255, 255, 0.09);
+		--ws-bg: #09090b;
+		--ws-rail-bg: #0c0c0e;
+		--ws-chrome-bg: #0c0c0e;
+		--ws-canvas-bg: #09090b;
+		--ws-elevated-bg: #111113;
+		--ws-invert-bg: #f4f4f5;
+		--ws-invert-ink: #09090b;
+		--ws-surface-subtle: #18181b;
+		--ws-surface-muted: #18181b;
+		--ws-step-bg: rgba(250, 250, 250, 0.035);
+		--ws-step-bg-strong: rgba(250, 250, 250, 0.065);
+		--ws-card-head-bg: rgba(250, 250, 250, 0.04);
+		--ws-card-head-hover-bg: rgba(250, 250, 250, 0.075);
+		--ws-control-bg: rgba(250, 250, 250, 0.045);
+		--ws-control-hover-bg: rgba(250, 250, 250, 0.09);
+		--ws-table-head-bg: #18181b;
+		--ws-tab-active-bg: rgba(250, 250, 250, 0.09);
 		--ws-tab-active-shadow:
-			inset 0 1px 0 rgba(255, 255, 255, 0.06),
+			inset 0 1px 0 rgba(255, 255, 255, 0.05),
 			0 1px 2px rgba(0, 0, 0, 0.24);
-		--ws-chip-tonal-bg: rgba(255, 255, 255, 0.06);
-		--ws-chip-tonal-hover-bg: rgba(255, 255, 255, 0.11);
-		--ws-palette-row-active-bg: rgba(255, 255, 255, 0.08);
-		--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
-		--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
-		--ws-panel-card-bg: #131318;
-		--ws-disclosure-bg: #15151b;
-		--ws-track-bg: #191920;
-		--ws-seg-track-bg: #191920;
-		--ws-seg-thumb-bg: #22222b;
-		--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
-		--ws-selected-row-bg: #1e1e26;
+		--ws-chip-tonal-bg: rgba(250, 250, 250, 0.06);
+		--ws-chip-tonal-hover-bg: rgba(250, 250, 250, 0.11);
+		--ws-palette-row-active-bg: rgba(250, 250, 250, 0.09);
+		--ws-wake-pill-bg: rgba(250, 250, 250, 0.08);
+		--ws-wake-pill-hover-bg: rgba(250, 250, 250, 0.13);
+		--ws-panel-card-bg: #111113;
+		--ws-disclosure-bg: #111113;
+		--ws-track-bg: #18181b;
+		--ws-seg-track-bg: #18181b;
+		--ws-seg-thumb-bg: #27272a;
+		--ws-seg-thumb-border: rgba(250, 250, 250, 0.08);
+		--ws-selected-row-bg: #202024;
 		--ws-bulk-row-bg: var(--ws-hover-rail);
-		--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
-		--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
-		--ws-user-bg: #191920;
-		--ws-pop-bg: #15151c;
-		--ws-term-bg: #0b0b0f;
-		--ws-term-fg: #e8e8ec;
+		--ws-drop-target-bg: rgba(250, 250, 250, 0.06);
+		--ws-drop-target-edge: rgba(250, 250, 250, 0.32);
+		--ws-user-bg: #18181b;
+		--ws-pop-bg: #111113;
+		--ws-term-bg: #09090b;
+		--ws-term-fg: #e4e4e7;
 
-		--ws-hover-canvas: rgba(255, 255, 255, 0.038);
-		--ws-hover-rail: rgba(255, 255, 255, 0.045);
-		--ws-selected-rail-bg: rgba(255, 255, 255, 0.065);
+		--ws-hover-canvas: rgba(250, 250, 250, 0.04);
+		--ws-hover-rail: rgba(250, 250, 250, 0.045);
+		--ws-selected-rail-bg: rgba(250, 250, 250, 0.065);
 		--ws-selected-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
 		--ws-elevated-shadow:
@@ -524,7 +535,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 			inset 0 1px 0 rgba(255, 255, 255, 0.04);
 		--ws-seg-shadow:
 			inset 0 0 0 1px rgba(255, 255, 255, 0.08),
-			inset 0 1px 0 rgba(255, 255, 255, 0.06),
+			inset 0 1px 0 rgba(255, 255, 255, 0.05),
 			0 1px 3px rgba(0, 0, 0, 0.44);
 		--ws-composer-bg:
 			linear-gradient(180deg, rgba(255, 255, 255, 0.032) 0%, rgba(255, 255, 255, 0.008) 100%),
@@ -539,125 +550,119 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 			0 12px 34px rgba(0, 0, 0, 0.5),
 			inset 0 1px 0 rgba(255, 255, 255, 0.07);
 		--ws-pop-shadow:
-			0 22px 60px rgba(0, 0, 0, 0.7),
-			0 4px 16px rgba(0, 0, 0, 0.38),
-			0 0 0 1px rgba(255, 255, 255, 0.09),
-			inset 0 1px 0 rgba(255, 255, 255, 0.06);
-		--ws-border-soft: rgba(255, 255, 255, 0.065);
-		--ws-hairline: rgba(255, 255, 255, 0.065);
-		--ws-border-strong: rgba(255, 255, 255, 0.105);
-		--ws-border-hover: rgba(255, 255, 255, 0.18);
-		--ws-accent: #5b9bff;
-		--ws-accent-wash: rgba(91, 155, 255, 0.12);
-		--ws-focus-ring: 0 0 0 2px rgba(91, 155, 255, 0.24);
+			0 0 0 1px #27272a,
+			0 20px 52px -12px rgba(0, 0, 0, 0.72);
+		--ws-border-soft: rgba(250, 250, 250, 0.07);
+		--ws-hairline: rgba(250, 250, 250, 0.07);
+		--ws-border-strong: rgba(250, 250, 250, 0.12);
+		--ws-border-hover: rgba(250, 250, 250, 0.2);
+		--ws-accent: #60a5fa;
+		--ws-accent-wash: rgba(96, 165, 250, 0.1);
+		--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.26);
 		--ws-meter-fill: var(--ws-accent);
 		--ws-meter-track: color-mix(in srgb, var(--ws-accent) 16%, transparent);
 
-		--ws-ink: #f4f4f6;
-		--ws-ink-2: #a0a0ac;
-		--ws-ink-3: #7e7e8c;
-		--ws-ink-muted: #565664;
-		--ws-inline-code-bg: rgba(255, 255, 255, 0.075);
-		--ws-inline-code-border: rgba(255, 255, 255, 0.11);
-		--ws-inline-code-ink: #f4f4f6;
+		--ws-ink: #f4f4f5;
+		--ws-ink-2: #a1a1aa;
+		--ws-ink-3: #8b8b94;
+		--ws-ink-muted: #5f5f68;
+		--ws-inline-code-bg: rgba(250, 250, 250, 0.075);
+		--ws-inline-code-border: rgba(250, 250, 250, 0.11);
+		--ws-inline-code-ink: #f4f4f5;
 
-		/* Unified theme-adaptive Markdown code block tokens (Dark — body above #0d0d11, header steps UP above body) */
-		--ws-code-bg: #16171e;
-		--ws-code-head-bg: #1d1f28;
-		--ws-code-border: rgba(255, 255, 255, 0.11);
-		--ws-code-head-border: rgba(255, 255, 255, 0.08);
-		--ws-code-lang: #9496a4;
-		--ws-code-copy-bg: #262834;
-		--ws-code-copy-border: rgba(255, 255, 255, 0.15);
-		--ws-code-copy-ink: #d8d9e2;
-		--ws-code-copy-hover-bg: #303342;
-		--ws-code-copy-hover-border: rgba(255, 255, 255, 0.25);
-		--ws-code-copy-hover-ink: #f4f4f6;
+		/* Unified theme-adaptive Markdown code block tokens (Dark — neutral zinc-900 body above #09090b/#0c0c0e/#111113, header steps UP) */
+		--ws-code-bg: #18181b;
+		--ws-code-head-bg: #202024;
+		--ws-code-border: #27272a;
+		--ws-code-head-border: rgba(250, 250, 250, 0.08);
+		--ws-code-lang: #a1a1aa;
+		--ws-code-copy-bg: #27272a;
+		--ws-code-copy-border: #3f3f46;
+		--ws-code-copy-ink: #e4e4e7;
+		--ws-code-copy-hover-bg: #323236;
+		--ws-code-copy-hover-border: #52525b;
+		--ws-code-copy-hover-ink: #f4f4f5;
 
-		--ws-btn-disabled-bg: #1e1e26;
-		--ws-btn-disabled-ink: #a0a0ac;
-		--ws-btn-disabled-border: rgba(255, 255, 255, 0.12);
-		--ws-primary-disabled-bg: #888896;
-		--ws-primary-disabled-ink: #08080b;
+		--ws-btn-disabled-bg: #202024;
+		--ws-btn-disabled-ink: #a1a1aa;
+		--ws-btn-disabled-border: #27272a;
+		--ws-primary-disabled-bg: #8b8b94;
+		--ws-primary-disabled-ink: #09090b;
 		--ws-primary-disabled-border: transparent;
-		--ws-badge-count-bg: #1e1e26;
-		--ws-toggle-active-bg: rgba(91, 155, 255, 0.14);
-		--ws-toggle-active-border: rgba(91, 155, 255, 0.42);
+		--ws-badge-count-bg: #202024;
+		--ws-toggle-active-bg: rgba(96, 165, 250, 0.14);
+		--ws-toggle-active-border: rgba(96, 165, 250, 0.42);
 		--ws-toggle-active-ink: #93c5fd;
-		--ws-sheet-handle-bg: rgba(255, 255, 255, 0.28);
-		--ws-sheet-selected-bg: #22222b;
-		--ws-sheet-selected-border: rgba(255, 255, 255, 0.1);
+		--ws-sheet-handle-bg: rgba(250, 250, 250, 0.28);
+		--ws-sheet-selected-bg: #27272a;
+		--ws-sheet-selected-border: rgba(250, 250, 250, 0.1);
 		--ws-badge-warn-bg: rgba(245, 158, 11, 0.14);
 		--ws-badge-warn-ink: #fbbf24;
 		--ws-badge-warn-border: rgba(245, 158, 11, 0.28);
-		--ws-approval-bg: #131318;
-		--ws-approval-border: rgba(255, 255, 255, 0.095);
-		--ws-approval-chip-bg: rgba(255, 255, 255, 0.05);
-		--ws-approval-chip-border: rgba(255, 255, 255, 0.085);
-		--ws-approval-chip-ink: #d4d4dc;
-		--ws-approval-primary-bg: #f4f4f6;
-		--ws-approval-primary-bg-hover: #dcdce2;
+		--ws-approval-bg: #111113;
+		--ws-approval-border: #27272a;
+		--ws-approval-chip-bg: rgba(250, 250, 250, 0.05);
+		--ws-approval-chip-border: rgba(250, 250, 250, 0.09);
+		--ws-approval-chip-ink: #d4d4d8;
+		--ws-approval-primary-bg: #f4f4f5;
+		--ws-approval-primary-bg-hover: #d4d4d8;
 		--ws-approval-primary-border: transparent;
-		--ws-approval-primary-ink: #08080b;
+		--ws-approval-primary-ink: #09090b;
 		--ws-approval-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 		--ws-approval-secondary-bg: transparent;
-		--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
-		--ws-approval-secondary-border: rgba(255, 255, 255, 0.11);
-		--ws-approval-secondary-ink: #d4d4dc;
-		--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
-		--ws-approval-kbd-ink: #08080b;
-		--ws-approval-seg-bg: #1a1a22;
-		--ws-approval-seg-border: rgba(255, 255, 255, 0.075);
-		--ws-modal-scrim: rgba(0, 0, 0, 0.66);
-		--ws-modal-track-bg: #1b1b23;
-		--ws-modal-thumb-bg: #22222b;
+		--ws-approval-secondary-bg-hover: rgba(250, 250, 250, 0.06);
+		--ws-approval-secondary-border: #27272a;
+		--ws-approval-secondary-ink: #d4d4d8;
+		--ws-approval-kbd-bg: rgba(9, 9, 11, 0.14);
+		--ws-approval-kbd-ink: #09090b;
+		--ws-approval-seg-bg: #18181b;
+		--ws-approval-seg-border: rgba(250, 250, 250, 0.08);
+		--ws-modal-scrim: rgba(0, 0, 0, 0.6);
+		--ws-modal-track-bg: #18181b;
+		--ws-modal-thumb-bg: #27272a;
 		--ws-modal-thumb-border: var(--ws-border-strong);
-		--ws-switch-off-bg: #262630;
-		--ws-switch-off-border: rgba(255, 255, 255, 0.22);
-		--ws-switch-on-bg: #f4f4f6;
-		--ws-switch-thumb-off: #d4d4dc;
-		--ws-switch-thumb-on: #08080b;
+		--ws-switch-off-bg: #27272a;
+		--ws-switch-off-border: rgba(250, 250, 250, 0.22);
+		--ws-switch-on-bg: #f4f4f5;
+		--ws-switch-thumb-off: #d4d4d8;
+		--ws-switch-thumb-on: #09090b;
 		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
-		--hk-rail-bg: #08080b;
-		--hk-bg: #0d0d11;
-		--hk-surface: #131318;
-		--hk-surface-2: #191920;
-		--hk-seg-track: #191920;
-		--hk-disabled-bg: #191920;
-		--hk-disabled-text: #7e7e8c;
-		--hk-disabled-border: rgba(255, 255, 255, 0.1);
-		--hk-hover: rgba(255, 255, 255, 0.045);
-		--hk-active: rgba(255, 255, 255, 0.085);
-		--hk-hairline: rgba(255, 255, 255, 0.065);
-		--hk-border: rgba(255, 255, 255, 0.105);
-		--hk-border-strong: rgba(255, 255, 255, 0.18);
-		--hk-text: #f4f4f6;
-		--hk-text-2: #a0a0ac;
-		--hk-text-3: #7e7e8c;
-		--hk-text-4: #565664;
-		--hk-accent: #5b9bff;
-		--hk-accent-wash: rgba(91, 155, 255, 0.12);
-		--hk-invert-bg: #f4f4f6;
-		--hk-invert-bg-hover: #dcdce2;
-		--hk-invert-text: #08080b;
-		--hk-code-bg: #16171e;
-		--hk-code-bar: #1d1f28;
-		--hk-code-border: rgba(255, 255, 255, 0.11);
-		--hk-shadow-pop:
-			0 22px 60px rgba(0, 0, 0, 0.7),
-			0 4px 16px rgba(0, 0, 0, 0.38),
-			0 0 0 1px rgba(255, 255, 255, 0.09),
-			inset 0 1px 0 rgba(255, 255, 255, 0.06);
+		--hk-rail-bg: #0c0c0e;
+		--hk-bg: #09090b;
+		--hk-surface: #111113;
+		--hk-surface-2: #18181b;
+		--hk-seg-track: #18181b;
+		--hk-disabled-bg: #27272a;
+		--hk-disabled-text: #a1a1aa;
+		--hk-disabled-border: #27272a;
+		--hk-hover: rgb(250 250 250 / 0.04);
+		--hk-active: rgb(250 250 250 / 0.08);
+		--hk-hairline: #1c1c1f;
+		--hk-border: #27272a;
+		--hk-border-strong: #3f3f46;
+		--hk-text: #f4f4f5;
+		--hk-text-2: #a1a1aa;
+		--hk-text-3: #8b8b94;
+		--hk-text-4: #5f5f68;
+		--hk-accent: #60a5fa;
+		--hk-accent-wash: rgb(96 165 250 / 0.08);
+		--hk-invert-bg: #f4f4f5;
+		--hk-invert-bg-hover: #d4d4d8;
+		--hk-invert-text: #09090b;
+		--hk-code-bg: #18181b;
+		--hk-code-bar: #202024;
+		--hk-code-border: #27272a;
+		--hk-shadow-pop: 0 0 0 1px #27272a, 0 12px 32px -8px rgb(0 0 0 / 0.6);
 		--hk-busy: var(--ws-accent);
 
 		--hk-ok: var(--ws-ink);
 		--hk-ok-dot: var(--ws-ink);
-		--hk-ok-wash: rgb(255 255 255 / 0.075);
+		--hk-ok-wash: rgb(250 250 250 / 0.075);
 		--hk-ice-ink: #a1c1de;
 		--ws-active-dot: var(--ws-ink);
 		--ws-webhook: var(--ws-ink-2);
-		--ws-webhook-wash: rgb(255 255 255 / 0.065);
+		--ws-webhook-wash: rgb(250 250 250 / 0.065);
 		--ws-warn-bg: rgba(245, 158, 11, 0.1);
 		--ws-warn-border: rgba(245, 158, 11, 0.24);
 		/* Find: word-level match highlights and the overview ruler */
@@ -672,7 +677,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--hk-err: #f87171;
 		--hk-err-dot: #f87171;
 		--hk-err-wash: rgba(239, 68, 68, 0.12);
-		--hk-on-err: #08080b;
+		--hk-on-err: #09090b;
 
 		/* Sidebar status tokens — disciplined palette (Dark) */
 		--ws-status-approval: #fbbf24;
@@ -682,26 +687,34 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-status-failed: #f87171;
 		--ws-status-failed-wash: rgba(239, 68, 68, 0.12);
 		--ws-status-working: var(--ws-accent);
-		--ws-status-working-wash: rgba(91, 155, 255, 0.12);
-		--ws-status-done: #a0a0ac;
-		--ws-status-done-wash: rgba(255, 255, 255, 0.065);
-		--ws-tree-rail: rgba(255, 255, 255, 0.105);
-		--ws-subthread-rail: rgba(255, 255, 255, 0.24);
-		--ws-subthread-bg: rgba(255, 255, 255, 0.032);
-		--ws-subthread-badge-bg: rgba(255, 255, 255, 0.08);
-		--ws-subthread-badge-bg-hover: rgba(255, 255, 255, 0.14);
-		--ws-rail-action-bg: #131318;
-		--ws-rail-action-active-bg: #1e1e26;
-		--ws-glass-bg: rgba(22, 22, 29, 0.92);
-		--ws-glass-blur: blur(20px) saturate(150%);
-		--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
-		--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
-		--ws-glass-border: rgba(255, 255, 255, 0.09);
+		--ws-status-working-wash: rgba(96, 165, 250, 0.12);
+		--ws-status-done: #a1a1aa;
+		--ws-status-done-wash: rgba(250, 250, 250, 0.065);
+		--ws-tree-rail: rgba(250, 250, 250, 0.105);
+		--ws-subthread-rail: rgba(250, 250, 250, 0.24);
+		--ws-subthread-bg: rgba(250, 250, 250, 0.032);
+		--ws-subthread-badge-bg: rgba(250, 250, 250, 0.08);
+		--ws-subthread-badge-bg-hover: rgba(250, 250, 250, 0.14);
+		--ws-rail-action-bg: #141417;
+		--ws-rail-action-active-bg: #202024;
+		--ws-glass-bg: rgba(17, 17, 19, 0.94);
+		--ws-glass-blur: blur(20px) saturate(140%);
+		--ws-header-glass-bg: rgba(9, 9, 11, 0.86);
+		--ws-nav-glass-bg: rgba(12, 12, 14, 0.88);
+		--ws-glass-border: #27272a;
 		--ws-glass-shadow:
-			0 22px 60px rgba(0, 0, 0, 0.7),
-			0 4px 16px rgba(0, 0, 0, 0.38),
-			0 0 0 1px rgba(255, 255, 255, 0.09),
-			inset 0 1px 0 rgba(255, 255, 255, 0.06);
+			0 0 0 1px #27272a,
+			0 20px 52px -12px rgba(0, 0, 0, 0.72);
+		--ws-browser-dock-bg: rgba(24, 24, 31, 0.95);
+		--ws-browser-dock-border: rgba(255, 255, 255, 0.19);
+		--ws-browser-dock-shadow:
+			0 0 0 1px rgba(0, 0, 0, 0.52),
+			0 2px 6px rgba(0, 0, 0, 0.36),
+			inset 0 1px 0 rgba(255, 255, 255, 0.08);
+		--ws-browser-dock-ink: #e8e8ef;
+		--ws-browser-dock-btn-hover: rgba(255, 255, 255, 0.1);
+		--ws-browser-dock-btn-active: rgba(255, 255, 255, 0.16);
+		--ws-browser-dock-sep: rgba(255, 255, 255, 0.16);
 
 		/* Syntax-legible semantic code-diff tokens (Dark — >= 7.2:1 AA on cards/chips) */
 		--ws-diff-add-bg: rgba(34, 197, 94, 0.13);
@@ -720,19 +733,19 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-diff-calm-del-gutter: rgba(248, 113, 113, 0.085);
 		--ws-diff-calm-del-stripe: rgba(248, 113, 113, 0.72);
 		--ws-diff-calm-del-word: rgba(248, 113, 113, 0.2);
-		--ws-diff-hunk-bg: #111217;
+		--ws-diff-hunk-bg: #111113;
 		--ws-syn-text: var(--hk-code-text, #e4e4e7);
-		--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
-		--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
-		--ws-syn-fn: var(--hk-code-fn, #f4f4f6);
-		--ws-syn-key: var(--hk-code-key, #d4d4dc);
-		--ws-syn-punct: var(--hk-code-punct, #a0a0ac);
+		--ws-syn-comment: var(--hk-code-comment, #8b8b94);
+		--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
+		--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
+		--ws-syn-key: var(--hk-code-key, #d4d4d8);
+		--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
 		--ws-syn-string: var(--hk-code-string, #93c5fd);
 		--ws-syn-number: var(--hk-code-number, #fcd34d);
 		--ws-syn-add: #4ade80;
 		--ws-syn-del: #ff8080;
-		--ws-scroll-thumb: rgb(244 244 246 / 0.13);
-		--ws-scroll-thumb-hover: rgb(244 244 246 / 0.25);
+		--ws-scroll-thumb: rgb(244 244 245 / 0.13);
+		--ws-scroll-thumb-hover: rgb(244 244 245 / 0.25);
 	}
 }
 
@@ -740,49 +753,49 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 :root.dark .ws-root {
 	color-scheme: dark;
 
-	--ws-bg: #0d0d11;
-	--ws-rail-bg: #08080b;
-	--ws-chrome-bg: #08080b;
-	--ws-canvas-bg: #0d0d11;
-	--ws-elevated-bg: #131318;
-	--ws-invert-bg: #f4f4f6;
-	--ws-invert-ink: #08080b;
-	--ws-surface-subtle: #191920;
-	--ws-surface-muted: #191920;
-	--ws-step-bg: rgba(255, 255, 255, 0.035);
-	--ws-step-bg-strong: rgba(255, 255, 255, 0.065);
-	--ws-card-head-bg: rgba(255, 255, 255, 0.04);
-	--ws-card-head-hover-bg: rgba(255, 255, 255, 0.075);
-	--ws-control-bg: rgba(255, 255, 255, 0.045);
-	--ws-control-hover-bg: rgba(255, 255, 255, 0.09);
-	--ws-table-head-bg: #1b1b24;
-	--ws-tab-active-bg: rgba(255, 255, 255, 0.09);
+	--ws-bg: #09090b;
+	--ws-rail-bg: #0c0c0e;
+	--ws-chrome-bg: #0c0c0e;
+	--ws-canvas-bg: #09090b;
+	--ws-elevated-bg: #111113;
+	--ws-invert-bg: #f4f4f5;
+	--ws-invert-ink: #09090b;
+	--ws-surface-subtle: #18181b;
+	--ws-surface-muted: #18181b;
+	--ws-step-bg: rgba(250, 250, 250, 0.035);
+	--ws-step-bg-strong: rgba(250, 250, 250, 0.065);
+	--ws-card-head-bg: rgba(250, 250, 250, 0.04);
+	--ws-card-head-hover-bg: rgba(250, 250, 250, 0.075);
+	--ws-control-bg: rgba(250, 250, 250, 0.045);
+	--ws-control-hover-bg: rgba(250, 250, 250, 0.09);
+	--ws-table-head-bg: #18181b;
+	--ws-tab-active-bg: rgba(250, 250, 250, 0.09);
 	--ws-tab-active-shadow:
-		inset 0 1px 0 rgba(255, 255, 255, 0.06),
+		inset 0 1px 0 rgba(255, 255, 255, 0.05),
 		0 1px 2px rgba(0, 0, 0, 0.24);
-	--ws-chip-tonal-bg: rgba(255, 255, 255, 0.06);
-	--ws-chip-tonal-hover-bg: rgba(255, 255, 255, 0.11);
-	--ws-palette-row-active-bg: rgba(255, 255, 255, 0.08);
-	--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
-	--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
-	--ws-panel-card-bg: #131318;
-	--ws-disclosure-bg: #15151b;
-	--ws-track-bg: #191920;
-	--ws-seg-track-bg: #191920;
-	--ws-seg-thumb-bg: #22222b;
-	--ws-seg-thumb-border: rgba(255, 255, 255, 0.08);
-	--ws-selected-row-bg: #1e1e26;
+	--ws-chip-tonal-bg: rgba(250, 250, 250, 0.06);
+	--ws-chip-tonal-hover-bg: rgba(250, 250, 250, 0.11);
+	--ws-palette-row-active-bg: rgba(250, 250, 250, 0.09);
+	--ws-wake-pill-bg: rgba(250, 250, 250, 0.08);
+	--ws-wake-pill-hover-bg: rgba(250, 250, 250, 0.13);
+	--ws-panel-card-bg: #111113;
+	--ws-disclosure-bg: #111113;
+	--ws-track-bg: #18181b;
+	--ws-seg-track-bg: #18181b;
+	--ws-seg-thumb-bg: #27272a;
+	--ws-seg-thumb-border: rgba(250, 250, 250, 0.08);
+	--ws-selected-row-bg: #202024;
 	--ws-bulk-row-bg: var(--ws-hover-rail);
-	--ws-drop-target-bg: rgba(255, 255, 255, 0.06);
-	--ws-drop-target-edge: rgba(255, 255, 255, 0.32);
-	--ws-user-bg: #191920;
-	--ws-pop-bg: #15151c;
-	--ws-term-bg: #0b0b0f;
-	--ws-term-fg: #e8e8ec;
+	--ws-drop-target-bg: rgba(250, 250, 250, 0.06);
+	--ws-drop-target-edge: rgba(250, 250, 250, 0.32);
+	--ws-user-bg: #18181b;
+	--ws-pop-bg: #111113;
+	--ws-term-bg: #09090b;
+	--ws-term-fg: #e4e4e7;
 
-	--ws-hover-canvas: rgba(255, 255, 255, 0.038);
-	--ws-hover-rail: rgba(255, 255, 255, 0.045);
-	--ws-selected-rail-bg: rgba(255, 255, 255, 0.065);
+	--ws-hover-canvas: rgba(250, 250, 250, 0.04);
+	--ws-hover-rail: rgba(250, 250, 250, 0.045);
+	--ws-selected-rail-bg: rgba(250, 250, 250, 0.065);
 	--ws-selected-rail-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 
 	--ws-elevated-shadow:
@@ -790,7 +803,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		inset 0 1px 0 rgba(255, 255, 255, 0.04);
 	--ws-seg-shadow:
 		inset 0 0 0 1px rgba(255, 255, 255, 0.08),
-		inset 0 1px 0 rgba(255, 255, 255, 0.06),
+		inset 0 1px 0 rgba(255, 255, 255, 0.05),
 		0 1px 3px rgba(0, 0, 0, 0.44);
 	--ws-composer-bg:
 		linear-gradient(180deg, rgba(255, 255, 255, 0.032) 0%, rgba(255, 255, 255, 0.008) 100%),
@@ -805,125 +818,119 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		0 12px 34px rgba(0, 0, 0, 0.5),
 		inset 0 1px 0 rgba(255, 255, 255, 0.07);
 	--ws-pop-shadow:
-		0 22px 60px rgba(0, 0, 0, 0.7),
-		0 4px 16px rgba(0, 0, 0, 0.38),
-		0 0 0 1px rgba(255, 255, 255, 0.09),
-		inset 0 1px 0 rgba(255, 255, 255, 0.06);
-	--ws-border-soft: rgba(255, 255, 255, 0.065);
-	--ws-hairline: rgba(255, 255, 255, 0.065);
-	--ws-border-strong: rgba(255, 255, 255, 0.105);
-	--ws-border-hover: rgba(255, 255, 255, 0.18);
-	--ws-accent: #5b9bff;
-	--ws-accent-wash: rgba(91, 155, 255, 0.12);
-	--ws-focus-ring: 0 0 0 2px rgba(91, 155, 255, 0.24);
+		0 0 0 1px #27272a,
+		0 20px 52px -12px rgba(0, 0, 0, 0.72);
+	--ws-border-soft: rgba(250, 250, 250, 0.07);
+	--ws-hairline: rgba(250, 250, 250, 0.07);
+	--ws-border-strong: rgba(250, 250, 250, 0.12);
+	--ws-border-hover: rgba(250, 250, 250, 0.2);
+	--ws-accent: #60a5fa;
+	--ws-accent-wash: rgba(96, 165, 250, 0.1);
+	--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.26);
 	--ws-meter-fill: var(--ws-accent);
 	--ws-meter-track: color-mix(in srgb, var(--ws-accent) 16%, transparent);
 
-	--ws-ink: #f4f4f6;
-	--ws-ink-2: #a0a0ac;
-	--ws-ink-3: #7e7e8c;
-	--ws-ink-muted: #565664;
-	--ws-inline-code-bg: rgba(255, 255, 255, 0.075);
-	--ws-inline-code-border: rgba(255, 255, 255, 0.11);
-	--ws-inline-code-ink: #f4f4f6;
+	--ws-ink: #f4f4f5;
+	--ws-ink-2: #a1a1aa;
+	--ws-ink-3: #8b8b94;
+	--ws-ink-muted: #5f5f68;
+	--ws-inline-code-bg: rgba(250, 250, 250, 0.075);
+	--ws-inline-code-border: rgba(250, 250, 250, 0.11);
+	--ws-inline-code-ink: #f4f4f5;
 
-	/* Unified theme-adaptive Markdown code block tokens (Dark — body above #0d0d11, header steps UP above body) */
-	--ws-code-bg: #16171e;
-	--ws-code-head-bg: #1d1f28;
-	--ws-code-border: rgba(255, 255, 255, 0.11);
-	--ws-code-head-border: rgba(255, 255, 255, 0.08);
-	--ws-code-lang: #9496a4;
-	--ws-code-copy-bg: #262834;
-	--ws-code-copy-border: rgba(255, 255, 255, 0.15);
-	--ws-code-copy-ink: #d8d9e2;
-	--ws-code-copy-hover-bg: #303342;
-	--ws-code-copy-hover-border: rgba(255, 255, 255, 0.25);
-	--ws-code-copy-hover-ink: #f4f4f6;
+	/* Unified theme-adaptive Markdown code block tokens (Dark — neutral zinc-900 body above #09090b/#0c0c0e/#111113, header steps UP) */
+	--ws-code-bg: #18181b;
+	--ws-code-head-bg: #202024;
+	--ws-code-border: #27272a;
+	--ws-code-head-border: rgba(250, 250, 250, 0.08);
+	--ws-code-lang: #a1a1aa;
+	--ws-code-copy-bg: #27272a;
+	--ws-code-copy-border: #3f3f46;
+	--ws-code-copy-ink: #e4e4e7;
+	--ws-code-copy-hover-bg: #323236;
+	--ws-code-copy-hover-border: #52525b;
+	--ws-code-copy-hover-ink: #f4f4f5;
 
-	--ws-btn-disabled-bg: #1e1e26;
-	--ws-btn-disabled-ink: #a0a0ac;
-	--ws-btn-disabled-border: rgba(255, 255, 255, 0.12);
-	--ws-primary-disabled-bg: #888896;
-	--ws-primary-disabled-ink: #08080b;
+	--ws-btn-disabled-bg: #202024;
+	--ws-btn-disabled-ink: #a1a1aa;
+	--ws-btn-disabled-border: #27272a;
+	--ws-primary-disabled-bg: #8b8b94;
+	--ws-primary-disabled-ink: #09090b;
 	--ws-primary-disabled-border: transparent;
-	--ws-badge-count-bg: #1e1e26;
-	--ws-toggle-active-bg: rgba(91, 155, 255, 0.14);
-	--ws-toggle-active-border: rgba(91, 155, 255, 0.42);
+	--ws-badge-count-bg: #202024;
+	--ws-toggle-active-bg: rgba(96, 165, 250, 0.14);
+	--ws-toggle-active-border: rgba(96, 165, 250, 0.42);
 	--ws-toggle-active-ink: #93c5fd;
-	--ws-sheet-handle-bg: rgba(255, 255, 255, 0.28);
-	--ws-sheet-selected-bg: #22222b;
-	--ws-sheet-selected-border: rgba(255, 255, 255, 0.1);
+	--ws-sheet-handle-bg: rgba(250, 250, 250, 0.28);
+	--ws-sheet-selected-bg: #27272a;
+	--ws-sheet-selected-border: rgba(250, 250, 250, 0.1);
 	--ws-badge-warn-bg: rgba(245, 158, 11, 0.14);
 	--ws-badge-warn-ink: #fbbf24;
 	--ws-badge-warn-border: rgba(245, 158, 11, 0.28);
-	--ws-approval-bg: #131318;
-	--ws-approval-border: rgba(255, 255, 255, 0.095);
-	--ws-approval-chip-bg: rgba(255, 255, 255, 0.05);
-	--ws-approval-chip-border: rgba(255, 255, 255, 0.085);
-	--ws-approval-chip-ink: #d4d4dc;
-	--ws-approval-primary-bg: #f4f4f6;
-	--ws-approval-primary-bg-hover: #dcdce2;
+	--ws-approval-bg: #111113;
+	--ws-approval-border: #27272a;
+	--ws-approval-chip-bg: rgba(250, 250, 250, 0.05);
+	--ws-approval-chip-border: rgba(250, 250, 250, 0.09);
+	--ws-approval-chip-ink: #d4d4d8;
+	--ws-approval-primary-bg: #f4f4f5;
+	--ws-approval-primary-bg-hover: #d4d4d8;
 	--ws-approval-primary-border: transparent;
-	--ws-approval-primary-ink: #08080b;
+	--ws-approval-primary-ink: #09090b;
 	--ws-approval-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 	--ws-approval-secondary-bg: transparent;
-	--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
-	--ws-approval-secondary-border: rgba(255, 255, 255, 0.11);
-	--ws-approval-secondary-ink: #d4d4dc;
-	--ws-approval-kbd-bg: rgba(8, 8, 11, 0.14);
-	--ws-approval-kbd-ink: #08080b;
-	--ws-approval-seg-bg: #1a1a22;
-	--ws-approval-seg-border: rgba(255, 255, 255, 0.075);
-	--ws-modal-scrim: rgba(0, 0, 0, 0.66);
-	--ws-modal-track-bg: #1b1b23;
-	--ws-modal-thumb-bg: #22222b;
+	--ws-approval-secondary-bg-hover: rgba(250, 250, 250, 0.06);
+	--ws-approval-secondary-border: #27272a;
+	--ws-approval-secondary-ink: #d4d4d8;
+	--ws-approval-kbd-bg: rgba(9, 9, 11, 0.14);
+	--ws-approval-kbd-ink: #09090b;
+	--ws-approval-seg-bg: #18181b;
+	--ws-approval-seg-border: rgba(250, 250, 250, 0.08);
+	--ws-modal-scrim: rgba(0, 0, 0, 0.6);
+	--ws-modal-track-bg: #18181b;
+	--ws-modal-thumb-bg: #27272a;
 	--ws-modal-thumb-border: var(--ws-border-strong);
-	--ws-switch-off-bg: #262630;
-	--ws-switch-off-border: rgba(255, 255, 255, 0.22);
-	--ws-switch-on-bg: #f4f4f6;
-	--ws-switch-thumb-off: #d4d4dc;
-	--ws-switch-thumb-on: #08080b;
+	--ws-switch-off-bg: #27272a;
+	--ws-switch-off-border: rgba(250, 250, 250, 0.22);
+	--ws-switch-on-bg: #f4f4f5;
+	--ws-switch-thumb-off: #d4d4d8;
+	--ws-switch-thumb-on: #09090b;
 	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
 
-	--hk-rail-bg: #08080b;
-	--hk-bg: #0d0d11;
-	--hk-surface: #131318;
-	--hk-surface-2: #191920;
-	--hk-seg-track: #191920;
-	--hk-disabled-bg: #191920;
-	--hk-disabled-text: #7e7e8c;
-	--hk-disabled-border: rgba(255, 255, 255, 0.1);
-	--hk-hover: rgba(255, 255, 255, 0.045);
-	--hk-active: rgba(255, 255, 255, 0.085);
-	--hk-hairline: rgba(255, 255, 255, 0.065);
-	--hk-border: rgba(255, 255, 255, 0.105);
-	--hk-border-strong: rgba(255, 255, 255, 0.18);
-	--hk-text: #f4f4f6;
-	--hk-text-2: #a0a0ac;
-	--hk-text-3: #7e7e8c;
-	--hk-text-4: #565664;
-	--hk-accent: #5b9bff;
-	--hk-accent-wash: rgba(91, 155, 255, 0.12);
-	--hk-invert-bg: #f4f4f6;
-	--hk-invert-bg-hover: #dcdce2;
-	--hk-invert-text: #08080b;
-	--hk-code-bg: #16171e;
-	--hk-code-bar: #1d1f28;
-	--hk-code-border: rgba(255, 255, 255, 0.11);
-	--hk-shadow-pop:
-		0 22px 60px rgba(0, 0, 0, 0.7),
-		0 4px 16px rgba(0, 0, 0, 0.38),
-		0 0 0 1px rgba(255, 255, 255, 0.09),
-		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	--hk-rail-bg: #0c0c0e;
+	--hk-bg: #09090b;
+	--hk-surface: #111113;
+	--hk-surface-2: #18181b;
+	--hk-seg-track: #18181b;
+	--hk-disabled-bg: #27272a;
+	--hk-disabled-text: #a1a1aa;
+	--hk-disabled-border: #27272a;
+	--hk-hover: rgb(250 250 250 / 0.04);
+	--hk-active: rgb(250 250 250 / 0.08);
+	--hk-hairline: #1c1c1f;
+	--hk-border: #27272a;
+	--hk-border-strong: #3f3f46;
+	--hk-text: #f4f4f5;
+	--hk-text-2: #a1a1aa;
+	--hk-text-3: #8b8b94;
+	--hk-text-4: #5f5f68;
+	--hk-accent: #60a5fa;
+	--hk-accent-wash: rgb(96 165 250 / 0.08);
+	--hk-invert-bg: #f4f4f5;
+	--hk-invert-bg-hover: #d4d4d8;
+	--hk-invert-text: #09090b;
+	--hk-code-bg: #18181b;
+	--hk-code-bar: #202024;
+	--hk-code-border: #27272a;
+	--hk-shadow-pop: 0 0 0 1px #27272a, 0 12px 32px -8px rgb(0 0 0 / 0.6);
 	--hk-busy: var(--ws-accent);
 
 	--hk-ok: var(--ws-ink);
 	--hk-ok-dot: var(--ws-ink);
-	--hk-ok-wash: rgb(255 255 255 / 0.075);
+	--hk-ok-wash: rgb(250 250 250 / 0.075);
 	--hk-ice-ink: #a1c1de;
 	--ws-active-dot: var(--ws-ink);
 	--ws-webhook: var(--ws-ink-2);
-	--ws-webhook-wash: rgb(255 255 255 / 0.065);
+	--ws-webhook-wash: rgb(250 250 250 / 0.065);
 	--ws-warn-bg: rgba(245, 158, 11, 0.1);
 	--ws-warn-border: rgba(245, 158, 11, 0.24);
 	/* Find: word-level match highlights and the overview ruler */
@@ -938,7 +945,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--hk-err: #f87171;
 	--hk-err-dot: #f87171;
 	--hk-err-wash: rgba(239, 68, 68, 0.12);
-	--hk-on-err: #08080b;
+	--hk-on-err: #09090b;
 
 	/* Sidebar status tokens — disciplined palette (Dark) */
 	--ws-status-approval: #fbbf24;
@@ -948,26 +955,34 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-status-failed: #f87171;
 	--ws-status-failed-wash: rgba(239, 68, 68, 0.12);
 	--ws-status-working: var(--ws-accent);
-	--ws-status-working-wash: rgba(91, 155, 255, 0.12);
-	--ws-status-done: #a0a0ac;
-	--ws-status-done-wash: rgba(255, 255, 255, 0.065);
-	--ws-tree-rail: rgba(255, 255, 255, 0.105);
-	--ws-subthread-rail: rgba(255, 255, 255, 0.24);
-	--ws-subthread-bg: rgba(255, 255, 255, 0.032);
-	--ws-subthread-badge-bg: rgba(255, 255, 255, 0.08);
-	--ws-subthread-badge-bg-hover: rgba(255, 255, 255, 0.14);
-	--ws-rail-action-bg: #131318;
-	--ws-rail-action-active-bg: #1e1e26;
-	--ws-glass-bg: rgba(22, 22, 29, 0.92);
-	--ws-glass-blur: blur(20px) saturate(150%);
-	--ws-header-glass-bg: rgba(13, 13, 17, 0.84);
-	--ws-nav-glass-bg: rgba(8, 8, 11, 0.86);
-	--ws-glass-border: rgba(255, 255, 255, 0.09);
+	--ws-status-working-wash: rgba(96, 165, 250, 0.12);
+	--ws-status-done: #a1a1aa;
+	--ws-status-done-wash: rgba(250, 250, 250, 0.065);
+	--ws-tree-rail: rgba(250, 250, 250, 0.105);
+	--ws-subthread-rail: rgba(250, 250, 250, 0.24);
+	--ws-subthread-bg: rgba(250, 250, 250, 0.032);
+	--ws-subthread-badge-bg: rgba(250, 250, 250, 0.08);
+	--ws-subthread-badge-bg-hover: rgba(250, 250, 250, 0.14);
+	--ws-rail-action-bg: #141417;
+	--ws-rail-action-active-bg: #202024;
+	--ws-glass-bg: rgba(17, 17, 19, 0.94);
+	--ws-glass-blur: blur(20px) saturate(140%);
+	--ws-header-glass-bg: rgba(9, 9, 11, 0.86);
+	--ws-nav-glass-bg: rgba(12, 12, 14, 0.88);
+	--ws-glass-border: #27272a;
 	--ws-glass-shadow:
-		0 22px 60px rgba(0, 0, 0, 0.7),
-		0 4px 16px rgba(0, 0, 0, 0.38),
-		0 0 0 1px rgba(255, 255, 255, 0.09),
-		inset 0 1px 0 rgba(255, 255, 255, 0.06);
+		0 0 0 1px #27272a,
+		0 20px 52px -12px rgba(0, 0, 0, 0.72);
+	--ws-browser-dock-bg: rgba(24, 24, 31, 0.95);
+	--ws-browser-dock-border: rgba(255, 255, 255, 0.19);
+	--ws-browser-dock-shadow:
+		0 0 0 1px rgba(0, 0, 0, 0.52),
+		0 2px 6px rgba(0, 0, 0, 0.36),
+		inset 0 1px 0 rgba(255, 255, 255, 0.08);
+	--ws-browser-dock-ink: #e8e8ef;
+	--ws-browser-dock-btn-hover: rgba(255, 255, 255, 0.1);
+	--ws-browser-dock-btn-active: rgba(255, 255, 255, 0.16);
+	--ws-browser-dock-sep: rgba(255, 255, 255, 0.16);
 
 	/* Syntax-legible semantic code-diff tokens (Dark — >= 7.2:1 AA on cards/chips) */
 	--ws-diff-add-bg: rgba(34, 197, 94, 0.13);
@@ -986,19 +1001,19 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-diff-calm-del-gutter: rgba(248, 113, 113, 0.085);
 	--ws-diff-calm-del-stripe: rgba(248, 113, 113, 0.72);
 	--ws-diff-calm-del-word: rgba(248, 113, 113, 0.2);
-	--ws-diff-hunk-bg: #111217;
+	--ws-diff-hunk-bg: #111113;
 	--ws-syn-text: var(--hk-code-text, #e4e4e7);
-	--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
-	--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
-	--ws-syn-fn: var(--hk-code-fn, #f4f4f6);
-	--ws-syn-key: var(--hk-code-key, #d4d4dc);
-	--ws-syn-punct: var(--hk-code-punct, #a0a0ac);
+	--ws-syn-comment: var(--hk-code-comment, #8b8b94);
+	--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
+	--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
+	--ws-syn-key: var(--hk-code-key, #d4d4d8);
+	--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
 	--ws-syn-string: var(--hk-code-string, #93c5fd);
 	--ws-syn-number: var(--hk-code-number, #fcd34d);
 	--ws-syn-add: #4ade80;
 	--ws-syn-del: #ff8080;
-	--ws-scroll-thumb: rgb(244 244 246 / 0.13);
-	--ws-scroll-thumb-hover: rgb(244 244 246 / 0.25);
+	--ws-scroll-thumb: rgb(244 244 245 / 0.13);
+	--ws-scroll-thumb-hover: rgb(244 244 245 / 0.25);
 }
 
 /* ---------- Workspace Typography Restraint ---------- */
@@ -1035,6 +1050,100 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	line-height: 14px;
 	color: var(--hk-text-3);
 	white-space: nowrap;
+}
+
+/* Canonical modal dialog & command-palette palette inside Workspace:
+   Keep every <Dialog> (New machine, New goal, Edit goal, Confirm, Agent login)
+   and the Command Palette on the exact Dashboard Herakraft dialog tones
+   (tokens.css / repose.css) rather than Workspace's lighter blue-slate
+   --hk-surface (#131318) or --ws-pop-bg (#15151c), so Create machine in
+   Desktop/Workspace matches /projects pixel-for-pixel and New goal + Command
+   Palette share the same calm obsidian/white modal surface. */
+.ws-root :is(dialog.hk-dialog, .ws-palette-modal) {
+	--hk-surface: #ffffff;
+	--hk-surface-2: #f4f4f5;
+	--hk-hover: rgb(24 24 27 / 0.04);
+	--hk-active: rgb(24 24 27 / 0.08);
+	--hk-hairline: #ececee;
+	--hk-border: #e4e4e7;
+	--hk-border-strong: #d4d4d8;
+	--hk-text: #18181b;
+	--hk-text-2: #52525b;
+	--hk-text-3: #636369;
+	--hk-text-4: #a1a1aa;
+	--hk-accent: #1d4ed8;
+	--hk-accent-wash: rgb(29 78 216 / 0.06);
+	--hk-invert-bg: #18181b;
+	--hk-invert-bg-hover: #3f3f46;
+	--hk-invert-text: #fafafa;
+	--hk-disabled-bg: #e4e4e7;
+	--hk-disabled-text: #71717a;
+	--hk-disabled-border: #e4e4e7;
+	--hk-field: var(--hk-surface);
+	--hk-field-on: var(--hk-surface-2);
+	--hk-field-off: var(--hk-surface-2);
+	--hk-field-solid: var(--hk-surface);
+	--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 16px 48px -16px rgb(0 0 0 / 0.22);
+	--hk-shadow-pop: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px -6px rgb(0 0 0 / 0.12);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .ws-root :is(dialog.hk-dialog, .ws-palette-modal) {
+		--hk-surface: #111113;
+		--hk-surface-2: #18181b;
+		--hk-hover: rgb(250 250 250 / 0.04);
+		--hk-active: rgb(250 250 250 / 0.08);
+		--hk-hairline: #1c1c1f;
+		--hk-border: #27272a;
+		--hk-border-strong: #3f3f46;
+		--hk-text: #f4f4f5;
+		--hk-text-2: #a1a1aa;
+		--hk-text-3: #8b8b94;
+		--hk-text-4: #5f5f68;
+		--hk-accent: #60a5fa;
+		--hk-accent-wash: rgb(96 165 250 / 0.08);
+		--hk-invert-bg: #f4f4f5;
+		--hk-invert-bg-hover: #d4d4d8;
+		--hk-invert-text: #09090b;
+		--hk-disabled-bg: #27272a;
+		--hk-disabled-text: #a1a1aa;
+		--hk-disabled-border: #27272a;
+		--hk-field: rgb(250 250 250 / 0.03);
+		--hk-field-on: rgb(250 250 250 / 0.09);
+		--hk-field-off: transparent;
+		--hk-field-solid: var(--hk-surface-2);
+		--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
+		--hk-shadow-pop: 0 0 0 1px #27272a, 0 12px 32px -8px rgb(0 0 0 / 0.6);
+	}
+}
+
+:root[data-theme='dark'] .ws-root :is(dialog.hk-dialog, .ws-palette-modal),
+:root.dark .ws-root :is(dialog.hk-dialog, .ws-palette-modal) {
+	--hk-surface: #111113;
+	--hk-surface-2: #18181b;
+	--hk-hover: rgb(250 250 250 / 0.04);
+	--hk-active: rgb(250 250 250 / 0.08);
+	--hk-hairline: #1c1c1f;
+	--hk-border: #27272a;
+	--hk-border-strong: #3f3f46;
+	--hk-text: #f4f4f5;
+	--hk-text-2: #a1a1aa;
+	--hk-text-3: #8b8b94;
+	--hk-text-4: #5f5f68;
+	--hk-accent: #60a5fa;
+	--hk-accent-wash: rgb(96 165 250 / 0.08);
+	--hk-invert-bg: #f4f4f5;
+	--hk-invert-bg-hover: #d4d4d8;
+	--hk-invert-text: #09090b;
+	--hk-disabled-bg: #27272a;
+	--hk-disabled-text: #a1a1aa;
+	--hk-disabled-border: #27272a;
+	--hk-field: rgb(250 250 250 / 0.03);
+	--hk-field-on: rgb(250 250 250 / 0.09);
+	--hk-field-off: transparent;
+	--hk-field-solid: var(--hk-surface-2);
+	--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
+	--hk-shadow-pop: 0 0 0 1px #27272a, 0 12px 32px -8px rgb(0 0 0 / 0.6);
 }
 
 @media (max-width: 767.98px), (hover: none) {
@@ -1971,7 +2080,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		.fi-toc-pop,
 		.ws-popover,
 		.ws-port-pop,
-		.ws-palette-modal,
 		.mob-settings-sheet,
 		.mob-action-sheet,
 		.ps-sheet,
@@ -3281,10 +3389,12 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 .ws-root .ws-bulk-pop {
 	position: absolute;
 	left: 0;
+	box-sizing: border-box;
 	min-width: 172px;
-	max-width: 240px;
+	max-width: min(240px, calc(100vw - 16px));
 	bottom: calc(100% + 6px);
 	max-height: min(320px, 50vh);
+	overflow-x: hidden;
 	overflow-y: auto;
 	overscroll-behavior: contain;
 	padding: 4px;
@@ -3328,6 +3438,9 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	text-align: left;
 	white-space: nowrap;
 	cursor: pointer;
+}
+.ws-root .ws-bulk-pop-item > svg {
+	flex: none;
 }
 .ws-root .ws-bulk-pop-item > span {
 	min-width: 0;

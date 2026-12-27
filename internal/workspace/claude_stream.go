@@ -1668,6 +1668,44 @@ func (m *claudeStreamManager) sessionLock(key string) *sync.Mutex {
 	return lk
 }
 
+func (p *claudeStreamProc) closePreservingServers() {
+	if p == nil {
+		return
+	}
+	if p.runner == nil || p.runner.servers == nil || p.pid <= 1 {
+		p.closeGracefully()
+		return
+	}
+	ctx := context.Background()
+	p.runner.servers.EvacuateForAgent(ctx, p.pid, p.threadID)
+	hasSrv := p.runner.servers.HasEvacuatedServerForThread(ctx, p.threadID) ||
+		p.runner.servers.HasEvacuatedServerInPGID(p.pid)
+	if !hasSrv {
+		p.closeGracefully()
+		return
+	}
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	p.closed = true
+	pid := p.pid
+	p.mu.Unlock()
+	if alreadyClosed {
+		return
+	}
+	// On SIGTERM or clean stdin EOF, Claude Code tears down background servers
+	// it started (I-2671). Because this process is idle with no turn in flight,
+	// SIGKILL to the agent PIDs alone frees Claude without killing evacuated
+	// dev servers in repose-services.slice (I-2755).
+	p.runner.servers.KillAgentPreservingServers(pid, true)
+	if p.stdin != nil {
+		p.stdin.Close()
+	}
+	select {
+	case <-p.deadCh:
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
 func (m *claudeStreamManager) PIDs() []int {
 	if m == nil {
 		return nil
@@ -1681,6 +1719,20 @@ func (m *claudeStreamManager) PIDs() []int {
 		}
 	}
 	return out
+}
+
+func (m *claudeStreamManager) ThreadForPID(pid int) string {
+	if m == nil || pid <= 1 {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range m.procs {
+		if p != nil && p.pid == pid {
+			return p.threadID
+		}
+	}
+	return ""
 }
 
 func (m *claudeStreamManager) ForgetThread(key string) {
@@ -1713,7 +1765,52 @@ func (m *claudeStreamManager) Close() {
 	}
 	m.mu.Unlock()
 	for _, p := range procs {
-		p.closeGracefully()
+		p.closePreservingServers()
+	}
+}
+
+func (m *claudeStreamManager) reapIdleUntethered(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	cands := make(map[string]*claudeStreamProc, len(m.procs))
+	for k, p := range m.procs {
+		if p == nil || !p.isAlive() {
+			delete(m.procs, k)
+			continue
+		}
+		p.mu.Lock()
+		active := p.active
+		p.mu.Unlock()
+		if !active {
+			cands[k] = p
+		}
+	}
+	m.mu.Unlock()
+
+	var toClose []*claudeStreamProc
+	for k, p := range cands {
+		if m.runner != nil && m.runner.servers != nil {
+			m.runner.servers.EvacuateForAgent(ctx, p.pid, p.threadID)
+			if m.runner.servers.IsAgentTethered(ctx, p.pid) {
+				continue
+			}
+		}
+		m.mu.Lock()
+		if cur := m.procs[k]; cur == p {
+			p.mu.Lock()
+			active := p.active
+			p.mu.Unlock()
+			if !active {
+				delete(m.procs, k)
+				toClose = append(toClose, p)
+			}
+		}
+		m.mu.Unlock()
+	}
+	for _, p := range toClose {
+		p.closePreservingServers()
 	}
 }
 
@@ -1738,7 +1835,7 @@ func (m *claudeStreamManager) reapIfIdle() {
 	}
 	m.mu.Unlock()
 	for _, p := range toClose {
-		go p.closeGracefully()
+		go p.closePreservingServers()
 	}
 }
 
@@ -1759,7 +1856,8 @@ func (m *claudeStreamManager) reapExpiredIdle() {
 		return
 	}
 	now := time.Now()
-	var toClose []*claudeStreamProc
+	var expired []*claudeStreamProc
+	expiredKeys := make(map[*claudeStreamProc]string)
 	hasIdle := false
 
 	m.mu.Lock()
@@ -1776,29 +1874,58 @@ func (m *claudeStreamManager) reapExpiredIdle() {
 			continue
 		}
 		if now.Sub(last) >= m.idleTimeout {
-			delete(m.procs, k)
-			toClose = append(toClose, p)
+			expired = append(expired, p)
+			expiredKeys[p] = k
 		} else {
 			hasIdle = true
 		}
 	}
-	if hasIdle && !m.closed {
-		m.scheduleIdleReapLocked()
-	}
 	m.mu.Unlock()
 
+	ctx := context.Background()
+	var toClose []*claudeStreamProc
+	keptTethered := false
+	for _, p := range expired {
+		if m.runner != nil && m.runner.servers != nil {
+			m.runner.servers.EvacuateForAgent(ctx, p.pid, p.threadID)
+			if m.runner.servers.IsAgentTethered(ctx, p.pid) {
+				keptTethered = true
+				continue
+			}
+		}
+		k := expiredKeys[p]
+		m.mu.Lock()
+		if cur := m.procs[k]; cur == p {
+			p.mu.Lock()
+			active := p.active
+			p.mu.Unlock()
+			if !active {
+				delete(m.procs, k)
+				toClose = append(toClose, p)
+			}
+		}
+		m.mu.Unlock()
+	}
+
+	if (hasIdle || keptTethered) && !m.closed {
+		m.mu.Lock()
+		m.scheduleIdleReapLocked()
+		m.mu.Unlock()
+	}
+
 	for _, p := range toClose {
-		go p.closeGracefully()
+		go p.closePreservingServers()
 	}
 }
 
-func (m *claudeStreamManager) evictExcessIdleLocked(keepKey string) []*claudeStreamProc {
+func (m *claudeStreamManager) evictExcessIdle(keepKey string) []*claudeStreamProc {
 	limit := m.warmIdleLimit()
 	type idleEntry struct {
 		key      string
 		proc     *claudeStreamProc
 		lastUsed time.Time
 	}
+	m.mu.Lock()
 	var idles []idleEntry
 	for k, p := range m.procs {
 		if k == keepKey || p == nil || !p.isAlive() {
@@ -1815,23 +1942,50 @@ func (m *claudeStreamManager) evictExcessIdleLocked(keepKey string) []*claudeStr
 			idles = append(idles, idleEntry{key: k, proc: p, lastUsed: last})
 		}
 	}
+	m.mu.Unlock()
 	if len(idles) <= limit {
 		return nil
 	}
-	// Sort oldest first and evict excess idle Claude processes.
-	for i := 0; i < len(idles); i++ {
-		for j := i + 1; j < len(idles); j++ {
-			if idles[j].lastUsed.Before(idles[i].lastUsed) {
-				idles[i], idles[j] = idles[j], idles[i]
+	// Check FD tethers OUTSIDE m.mu so slow /proc or ss scans never block
+	// other Claude threads.
+	ctx := context.Background()
+	untethered := make([]idleEntry, 0, len(idles))
+	for _, e := range idles {
+		if m.runner != nil && m.runner.servers != nil {
+			m.runner.servers.EvacuateForAgent(ctx, e.proc.pid, e.proc.threadID)
+			if m.runner.servers.IsAgentTethered(ctx, e.proc.pid) {
+				continue
+			}
+		}
+		untethered = append(untethered, e)
+	}
+	if len(untethered) <= limit {
+		return nil
+	}
+	// Sort oldest first and evict excess idle untethered Claude processes.
+	for i := 0; i < len(untethered); i++ {
+		for j := i + 1; j < len(untethered); j++ {
+			if untethered[j].lastUsed.Before(untethered[i].lastUsed) {
+				untethered[i], untethered[j] = untethered[j], untethered[i]
 			}
 		}
 	}
-	dropN := len(idles) - limit
+	dropN := len(untethered) - limit
 	evicted := make([]*claudeStreamProc, 0, dropN)
+	m.mu.Lock()
 	for i := 0; i < dropN; i++ {
-		delete(m.procs, idles[i].key)
-		evicted = append(evicted, idles[i].proc)
+		e := untethered[i]
+		if cur := m.procs[e.key]; cur == e.proc {
+			e.proc.mu.Lock()
+			active := e.proc.active
+			e.proc.mu.Unlock()
+			if !active {
+				delete(m.procs, e.key)
+				evicted = append(evicted, e.proc)
+			}
+		}
 	}
+	m.mu.Unlock()
 	return evicted
 }
 
@@ -2199,10 +2353,10 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 			return cliRunResult{ErrMsg: "workspace is shutting down"}
 		}
 		m.procs[key] = proc
-		evicted = m.evictExcessIdleLocked(key)
 		m.mu.Unlock()
+		evicted = m.evictExcessIdle(key)
 		for _, ev := range evicted {
-			go ev.closeGracefully()
+			go ev.closePreservingServers()
 		}
 	}
 

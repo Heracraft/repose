@@ -700,6 +700,7 @@ func (s *Server) registerRoutes() {
 
 	// Ports, Preview & Browser
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/ports", s.handlePorts)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/ports/{port}/stop", s.handleStopPort)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/preview/mint", s.handlePreviewMint)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/preview/screenshot", s.handlePreviewScreenshot)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/browser/tabs", s.handleBrowserTabs)
@@ -1836,6 +1837,46 @@ func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
 		ports = s.ListPorts(r.Context(), m)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ports": normalizePorts(ports)})
+}
+
+func (s *Server) handleStopPort(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	if !s.fleet.IsLocal(m) {
+		writeJSONError(w, http.StatusBadRequest, "stopping ports is only supported on the local machine")
+		return
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(r.PathValue("port")))
+	if err != nil || port < 1024 || port > 65535 {
+		writeJSONError(w, http.StatusBadRequest, "invalid port")
+		return
+	}
+	if err := s.StopPort(r.Context(), port); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "port": port})
+}
+
+// ReapIdleForShutdown evacuates listening dev servers and reaps idle agent
+// processes that are not FD-tethered to an Open thread's server.
+func (s *Server) ReapIdleForShutdown(ctx context.Context) {
+	if s == nil || s.runner == nil {
+		return
+	}
+	s.runner.ReapIdleForShutdown(ctx)
+}
+
+// HasTetheredAgents reports whether any held agent process is currently
+// FD-tethered to a live listening dev server of an Open thread.
+func (s *Server) HasTetheredAgents(ctx context.Context) bool {
+	if s == nil || s.runner == nil {
+		return false
+	}
+	return s.runner.HasTetheredAgents(ctx)
 }
 
 func (s *Server) handlePreviewMint(w http.ResponseWriter, r *http.Request) {

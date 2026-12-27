@@ -32,6 +32,7 @@
 	import { mintBrowserView, viewStreamUrl } from '$lib/api/client';
 	import { errorText } from '$lib/api/errors';
 	import { VIEW_RETRIES, viewEnded } from '$lib/browserView';
+	import { stabilizeNoVncRemoteResize } from '$lib/novncResize';
 	import type { Project } from '$lib/api/types';
 	import { restTier, wakeWords } from '$lib/frozen';
 
@@ -314,6 +315,7 @@
 			ended(reason);
 			return;
 		}
+		stabilizeNoVncRemoteResize(r);
 		rfb = r;
 		const rect = screen?.getBoundingClientRect();
 		const desktopStage = (rect?.width ?? 0) >= 900 && (rect?.height ?? 0) >= 480;

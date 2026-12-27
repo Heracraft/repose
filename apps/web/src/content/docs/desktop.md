@@ -20,6 +20,8 @@ The installer checks the release signature and archive SHA-256, then installs un
 `.deb`, `.rpm` and `.tar.gz` packages are on [repose.run/download](/download) and [GitHub Releases](https://github.com/Heracraft/repose-desktop/releases).
 :::
 
+In hosted Web Workspace on macOS and Linux, a dismissible card in the top-right corner links to `/download` for your platform and active machine. You can also open `/download` from the rail footer or the command palette.
+
 ## Sign in
 
 If you already ran `repose login`, you are signed in as soon as the app opens. Otherwise, sign in inside the app; your browser opens to approve the login and your system keychain stores the token.

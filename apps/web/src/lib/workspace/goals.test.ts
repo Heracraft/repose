@@ -17,6 +17,8 @@ import {
 	inlineParts,
 	isNewDecision,
 	isNewlyDone,
+	isPromptDerivedGoalTitle,
+	isUsableGoalLeadTitle,
 	newSinceSeen,
 	normalizeReserve,
 	parseProof,
@@ -107,6 +109,36 @@ describe('goalTitle', () => {
 	});
 	it('keeps a short goal whole', () => {
 		expect(goalTitle({ name: '  ', text: 'Fix the login bug' })).toBe('Fix the login bug');
+	});
+	it('uses a generated lead title and ignores raw or ASCII-ellipsis prompt excerpts', () => {
+		const prompt =
+			'Investigate why the left sidebar keeps the old prompt text after the lead thread generates a much cleaner summary title';
+		const rawExcerpt =
+			'Investigate why the left sidebar keeps the old prompt text after the lead...';
+		expect(isPromptDerivedGoalTitle(rawExcerpt, prompt)).toBe(true);
+		expect(isUsableGoalLeadTitle(rawExcerpt, prompt)).toBe(false);
+		expect(isUsableGoalLeadTitle('New thread', prompt)).toBe(false);
+		expect(isUsableGoalLeadTitle('Untitled thread', prompt)).toBe(false);
+		expect(goalTitle({ name: '', text: prompt }, 48, rawExcerpt)).toBe(
+			'Investigate why the left sidebar keeps the old…'
+		);
+		expect(goalTitle({ name: '', text: prompt }, 48, 'Fix left sidebar goal titles')).toBe(
+			'Fix left sidebar goal titles'
+		);
+	});
+	it('recognizes prompt-derived titles with collapsed whitespace or stripped markdown', () => {
+		const spaced = 'Fix   the   sidebar   title\nwith extra details';
+		expect(isPromptDerivedGoalTitle('Fix the sidebar title', spaced)).toBe(true);
+		expect(isPromptDerivedGoalTitle('Fix the sidebar…', spaced)).toBe(true);
+		expect(isPromptDerivedGoalTitle('Refactor auth middleware', '# Refactor auth middleware')).toBe(true);
+		expect(isPromptDerivedGoalTitle('Sidebar goal titles', spaced)).toBe(false);
+		// A concise generated title that shares opening words with a longer prompt is still usable.
+		expect(
+			isUsableGoalLeadTitle(
+				'Card payments',
+				'Card payments are failing on Safari when 3DS redirects back'
+			)
+		).toBe(true);
 	});
 });
 

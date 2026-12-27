@@ -76,12 +76,20 @@ export default function (pi) {
 }
 `
 
+type parkedPiProc struct {
+	pid      int
+	threadID string
+	shutdown func()
+}
+
 type piRPCManager struct {
 	runner  *ThreadRunner
 	homeDir string
 
-	mu        sync.Mutex
-	sessLocks map[string]*sync.Mutex
+	mu         sync.Mutex
+	sessLocks  map[string]*sync.Mutex
+	activePIDs map[int]string             // active pi pid -> threadID
+	parked     map[string][]*parkedPiProc // threadKey -> FD-tethered idle pi procs kept alive for Open thread servers
 
 	extMu   sync.Mutex
 	extPath string
@@ -89,10 +97,53 @@ type piRPCManager struct {
 
 func newPiRPCManager(r *ThreadRunner, homeDir string) *piRPCManager {
 	return &piRPCManager{
-		runner:    r,
-		homeDir:   homeDir,
-		sessLocks: make(map[string]*sync.Mutex),
+		runner:     r,
+		homeDir:    homeDir,
+		sessLocks:  make(map[string]*sync.Mutex),
+		activePIDs: make(map[int]string),
+		parked:     make(map[string][]*parkedPiProc),
 	}
+}
+
+func (m *piRPCManager) PIDs() []int {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]int, 0, len(m.activePIDs)+len(m.parked))
+	for pid := range m.activePIDs {
+		if pid > 1 {
+			out = append(out, pid)
+		}
+	}
+	for _, list := range m.parked {
+		for _, p := range list {
+			if p != nil && p.pid > 1 && pidAlive(p.pid) {
+				out = append(out, p.pid)
+			}
+		}
+	}
+	return out
+}
+
+func (m *piRPCManager) ThreadForPID(pid int) string {
+	if m == nil || pid <= 1 {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if tid, ok := m.activePIDs[pid]; ok {
+		return tid
+	}
+	for _, list := range m.parked {
+		for _, p := range list {
+			if p != nil && p.pid == pid {
+				return p.threadID
+			}
+		}
+	}
+	return ""
 }
 
 func (m *piRPCManager) sessionMutex(key string) *sync.Mutex {
@@ -112,7 +163,71 @@ func (m *piRPCManager) ForgetThread(key string) {
 	}
 	m.mu.Lock()
 	delete(m.sessLocks, key)
+	parked := m.parked[key]
+	delete(m.parked, key)
 	m.mu.Unlock()
+	for _, p := range parked {
+		if p != nil && p.shutdown != nil {
+			go p.shutdown()
+		}
+	}
+}
+
+func (m *piRPCManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	var all []*parkedPiProc
+	for k, list := range m.parked {
+		all = append(all, list...)
+		delete(m.parked, k)
+	}
+	m.mu.Unlock()
+	for _, p := range all {
+		if p != nil && p.shutdown != nil {
+			p.shutdown()
+		}
+	}
+}
+
+func (m *piRPCManager) reapIdleUntethered(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	snapshot := make(map[string][]*parkedPiProc, len(m.parked))
+	for k, list := range m.parked {
+		snapshot[k] = append([]*parkedPiProc(nil), list...)
+	}
+	m.mu.Unlock()
+
+	for k, list := range snapshot {
+		var keep []*parkedPiProc
+		var drop []*parkedPiProc
+		for _, p := range list {
+			if p == nil || !pidAlive(p.pid) {
+				continue
+			}
+			if m.runner != nil && m.runner.servers != nil && m.runner.servers.IsAgentTethered(ctx, p.pid) {
+				keep = append(keep, p)
+			} else {
+				drop = append(drop, p)
+			}
+		}
+		m.mu.Lock()
+		if len(keep) == 0 {
+			delete(m.parked, k)
+		} else {
+			m.parked[k] = keep
+		}
+		m.mu.Unlock()
+		for _, p := range drop {
+			if p.shutdown != nil {
+				p.shutdown()
+			}
+		}
+	}
 }
 
 func (m *piRPCManager) ensureGateExtension() (string, error) {
@@ -294,6 +409,16 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 
 	stdinWriter := &safeStdinWriter{w: child.in}
 	pid := child.pid
+	if pid > 1 {
+		m.mu.Lock()
+		m.activePIDs[pid] = threadID
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			delete(m.activePIDs, pid)
+			m.mu.Unlock()
+		}()
+	}
 	if spec.OnProcessPID != nil && pid > 1 {
 		spec.OnProcessPID(pid)
 		defer spec.OnProcessPID(0)
@@ -326,6 +451,84 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 			}
 		}
 		stdinWriter.Close()
+	}
+
+	shutdownChildPreservingServers := func() {
+		if m.runner == nil || m.runner.servers == nil || pid <= 1 {
+			shutdownChild()
+			return
+		}
+		evacCtx := context.Background()
+		m.runner.servers.EvacuateForTurn(evacCtx, threadID, pid, spec.WorkDir)
+		if m.runner.servers.IsAgentTethered(evacCtx, pid) {
+			// A live server's stdout/stderr is still tethered to this pi process
+			// (e.g. bare `cmd &` without log redirection). Park pi until the
+			// server stops or the thread is marked Done/Deleted (I-2755).
+			closeStopRead()
+			parkedKey := threadKey(machine, threadID)
+			parked := &parkedPiProc{
+				pid:      pid,
+				threadID: threadID,
+				shutdown: func() {
+					m.runner.servers.KillAgentPreservingServers(pid, false)
+					select {
+					case <-waitDone:
+					case <-time.After(piRPCShutdownGrace):
+					}
+					stdinWriter.Close()
+				},
+			}
+			m.mu.Lock()
+			m.parked[parkedKey] = append(m.parked[parkedKey], parked)
+			m.mu.Unlock()
+			go func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-waitDone:
+						return
+					case <-ticker.C:
+						if !m.runner.servers.IsAgentTethered(context.Background(), pid) {
+							m.reapIdleUntethered(context.Background())
+							return
+						}
+					}
+				}
+			}()
+			return
+		}
+		if m.runner.servers.HasEvacuatedServerInPGID(pid) || m.runner.servers.HasEvacuatedServerForThread(evacCtx, threadID) {
+			closeStopRead()
+			m.runner.servers.KillAgentPreservingServers(pid, false)
+			select {
+			case <-waitDone:
+			case <-time.After(piRPCShutdownGrace):
+			}
+			stdinWriter.Close()
+			return
+		}
+		// Even if a freshly backgrounded dev server (e.g. `pnpm dev &`) has not
+		// bound its port yet at the millisecond the turn ends, closing stdin
+		// first lets pi exit cleanly without blasting `-pid` and killing the
+		// server during startup (I-2755).
+		closeStopRead()
+		stdinWriter.Close()
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(400 * time.Millisecond):
+		}
+		if pid > 0 {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+			select {
+			case <-waitDone:
+				return
+			case <-time.After(piRPCShutdownGrace):
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				<-waitDone
+			}
+		}
 	}
 
 	setMode := func(next AccessMode) { _ = writeAtomicModeFile(modeFile, next) }
@@ -816,7 +1019,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		m.runner.setActiveLiveInjector(machine, threadID, getCurTurnID(), nil)
 		m.runner.setActiveBackgroundWork(machine, threadID, getCurTurnID(), false, 0)
 	}
-	shutdownChild()
+	shutdownChildPreservingServers()
 	uiWG.Wait()
 	if waitErr != nil && res.ErrMsg == "" && !res.Cancelled {
 		// Pi may exit non-zero only if it crashed before settling.

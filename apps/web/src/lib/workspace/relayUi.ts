@@ -1097,3 +1097,137 @@ export function threadsWithoutSubagents(threads: readonly ThreadSummary[]): Thre
 	}
 	return out;
 }
+
+export type SubthreadFoldState = 'auto' | 'expanded' | 'collapsed';
+
+export interface SubthreadPartition {
+	/** Subagents rendered immediately as rows under the parent. */
+	visible: ThreadSummary[];
+	/** Subagents tucked behind the inline fold row (when open) or hidden while parent is inactive. */
+	folded: ThreadSummary[];
+	/** True when the subthread list container should render (visible rows or an inline fold trigger). */
+	showTray: boolean;
+	/** True when every subagent is hidden behind the inactive/collapsed parent row. */
+	collapsed: boolean;
+	/** Short label for the inline fold row, e.g. "2 done". */
+	foldLabel: string;
+}
+
+export interface PartitionSubthreadsOptions {
+	isParentEngaged: boolean;
+	isLive: (sub: ThreadSummary) => boolean;
+	searchActive?: boolean;
+	manualState?: SubthreadFoldState;
+	foldedRevealed?: boolean;
+	/** False when inactive parents should keep a quiet "N done" row reachable (e.g. mobile inbox or goal lead). */
+	allowChipCollapse?: boolean;
+}
+
+/**
+ * Splits a parent thread's subagents into immediately visible rows and folded rows.
+ *
+ * - Live subagents (working, waiting on approval/input, failed, or currently open)
+ *   stay visible even when another thread is active.
+ * - Completed subagents hide completely while their parent is inactive (or show a
+ *   quiet "N done" trigger when mixed with live siblings or when `allowChipCollapse` is false).
+ * - Clicking into a parent reveals a single completed subagent directly, or shows one
+ *   quiet "N done" trigger for multiple completed subagents so clicking between threads
+ *   never jumps the list. Triggering "N done" appends them in place and keeps them open
+ *   for as long as that parent tree stays active; clicking away folds them back.
+ */
+export function partitionSubthreads(
+	subs: readonly ThreadSummary[],
+	opts: PartitionSubthreadsOptions
+): SubthreadPartition {
+	if (subs.length === 0) {
+		return { visible: [], folded: [], showTray: false, collapsed: false, foldLabel: '' };
+	}
+
+	if (opts.searchActive) {
+		return { visible: [...subs], folded: [], showTray: true, collapsed: false, foldLabel: '' };
+	}
+
+	const manual = opts.manualState ?? 'auto';
+	const allowChipCollapse = opts.allowChipCollapse !== false;
+
+	if (manual === 'collapsed' && allowChipCollapse) {
+		return { visible: [], folded: [...subs], showTray: false, collapsed: true, foldLabel: '' };
+	}
+
+	if (manual === 'expanded') {
+		return { visible: [...subs], folded: [], showTray: true, collapsed: false, foldLabel: '' };
+	}
+
+	const live: ThreadSummary[] = [];
+	const done: ThreadSummary[] = [];
+	for (const s of subs) {
+		if (opts.isLive(s)) live.push(s);
+		else done.push(s);
+	}
+
+	if (!opts.isParentEngaged) {
+		if (live.length === 0) {
+			if (allowChipCollapse) {
+				return { visible: [], folded: done, showTray: false, collapsed: true, foldLabel: '' };
+			}
+			if (opts.foldedRevealed) {
+				return { visible: [...done], folded: [], showTray: true, collapsed: false, foldLabel: '' };
+			}
+			return {
+				visible: [],
+				folded: done,
+				showTray: true,
+				collapsed: false,
+				foldLabel: `${done.length} done`
+			};
+		}
+		if (done.length === 0) {
+			return { visible: live, folded: [], showTray: true, collapsed: false, foldLabel: '' };
+		}
+		if (opts.foldedRevealed) {
+			return {
+				visible: [...live, ...done],
+				folded: [],
+				showTray: true,
+				collapsed: false,
+				foldLabel: ''
+			};
+		}
+		return {
+			visible: live,
+			folded: done,
+			showTray: true,
+			collapsed: false,
+			foldLabel: `${done.length} done`
+		};
+	}
+
+	// Parent (or one of its subagents) is active.
+	if (done.length === 0) {
+		return { visible: live, folded: [], showTray: true, collapsed: false, foldLabel: '' };
+	}
+
+	// A single completed subagent with no live siblings shows directly (one fold row for one thread saves nothing).
+	if (live.length === 0 && done.length === 1) {
+		return { visible: done, folded: [], showTray: true, collapsed: false, foldLabel: '' };
+	}
+
+	if (opts.foldedRevealed) {
+		// Append revealed completed rows in place below live rows so rows above never jump.
+		return {
+			visible: [...live, ...done],
+			folded: [],
+			showTray: true,
+			collapsed: false,
+			foldLabel: ''
+		};
+	}
+
+	return {
+		visible: live,
+		folded: done,
+		showTray: true,
+		collapsed: false,
+		foldLabel: `${done.length} done`
+	};
+}

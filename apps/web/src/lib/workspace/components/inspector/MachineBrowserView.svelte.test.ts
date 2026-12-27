@@ -12,7 +12,7 @@ import * as apiClient from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
 import { VIEW_RETRIES } from '$lib/browserView';
 import * as api from '$lib/workspace/api';
-import { resetWorkspaceHost } from '$lib/workspace/host';
+import { registerWorkspaceHost, resetWorkspaceHost, webHost } from '$lib/workspace/host';
 import { workspaceMode } from '$lib/workspace/mode.svelte';
 import { RECONNECT_DELAYS_MS } from '$lib/workspace/reconnect';
 import type { Machine } from '$lib/workspace/types';
@@ -90,7 +90,11 @@ class FakeRFB extends EventTarget {
 		this.dispatchEvent(new CustomEvent('disconnect', { detail: { clean: code === 1000 } }));
 	}
 
-	clipboardPasteFrom(): void {}
+	clipboardPasted: string[] = [];
+
+	clipboardPasteFrom(text: string): void {
+		this.clipboardPasted.push(text);
+	}
 	sendKey(): void {}
 }
 
@@ -634,5 +638,347 @@ describe('MachineBrowserView hosted and local reconnect policy', () => {
 		await vi.advanceTimersByTimeAsync(20_000);
 		flushSync();
 		expect(tabsCalls).toBe(2);
+	});
+});
+
+describe('MachineBrowserView headerless floating controls', () => {
+	let target: HTMLDivElement;
+	let instance: Record<string, unknown> | null = null;
+	const origWebSocket = globalThis.WebSocket;
+
+	beforeEach(() => {
+		FakeWebSocket.instances = [];
+		FakeRFB.instances = [];
+		FakeRFB.autoConnect = true;
+		api.clearHostedBrowserViewCache();
+		workspaceMode.setModeForTest('detecting');
+		mockStore = createReactiveStore();
+		Object.defineProperty(globalThis, 'WebSocket', {
+			writable: true,
+			configurable: true,
+			value: FakeWebSocket
+		});
+		Object.defineProperty(window, 'matchMedia', {
+			writable: true,
+			configurable: true,
+			value: vi.fn((query: string) => ({
+				matches: false,
+				media: query,
+				onchange: null,
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+				addListener: vi.fn(),
+				removeListener: vi.fn(),
+				dispatchEvent: vi.fn(() => false)
+			}))
+		});
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		resetWorkspaceHost();
+	});
+
+	afterEach(() => {
+		if (instance) {
+			unmount(instance);
+			instance = null;
+		}
+		target.remove();
+		resetWorkspaceHost();
+		api.clearHostedBrowserViewCache();
+		workspaceMode.setModeForTest('detecting');
+		FakeRFB.autoConnect = true;
+		vi.restoreAllMocks();
+		Object.defineProperty(globalThis, 'WebSocket', {
+			writable: true,
+			configurable: true,
+			value: origWebSocket
+		});
+	});
+
+	it('renders headerless with always-interactive RFB (viewOnly = false) and compact icon-only controls', async () => {
+		vi.spyOn(api, 'prepareBrowserStream').mockResolvedValue({
+			available: true,
+			bridge_active: true
+		});
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(true);
+		vi.spyOn(api, 'browserWsUrl').mockImplementation(
+			(m) => `ws://127.0.0.1:4173/ws/v1/browser?machine=${m}`
+		);
+		const onClose = vi.fn();
+		const onToggleFullWidth = vi.fn();
+
+		instance = mount(MachineBrowserView, {
+			target,
+			props: { onClose, onToggleFullWidth, fullWidth: false }
+		});
+		await settle();
+
+		// Truly headerless: no slab header, no "Browser" title, no "Take control" / "You're controlling" toggle.
+		expect(target.querySelector('.ws-browser-header')).toBeNull();
+		expect(target.querySelector('.ws-browser-title')).toBeNull();
+		expect(target.querySelector('.ws-control-pill')).toBeNull();
+		expect(target.textContent).not.toContain('Take control');
+		expect(target.textContent).not.toContain("You're controlling");
+
+		// RFB is always interactive.
+		expect(FakeRFB.instances).toHaveLength(1);
+		expect(FakeRFB.instances[0].viewOnly).toBe(false);
+
+		// Floating group renders compact icon-only controls + subtle Bridge badge.
+		const dock = target.querySelector('[role="group"][aria-label="Browser controls"]');
+		expect(dock).not.toBeNull();
+		expect(target.querySelector('.ws-bridge-badge')?.textContent?.trim()).toBe('Bridge');
+
+		const screenshotBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Capture screenshot and ask agent"]'
+		);
+		const clipboardBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Clipboard"]');
+		const reloadBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Reload browser stream"]'
+		);
+		const fullscreenBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Fullscreen browser"]'
+		);
+		const tuckBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Minimize browser controls"]'
+		);
+		const expandBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Expand panel width"]'
+		);
+		const closeBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]');
+
+		expect(screenshotBtn).not.toBeNull();
+		expect(screenshotBtn?.textContent?.trim()).toBe('');
+		expect(clipboardBtn).not.toBeNull();
+		expect(clipboardBtn?.textContent?.trim()).toBe('');
+		expect(reloadBtn).not.toBeNull();
+		expect(fullscreenBtn).not.toBeNull();
+		expect(tuckBtn).not.toBeNull();
+		expect(expandBtn).not.toBeNull();
+		expect(closeBtn).not.toBeNull();
+		expect(expandBtn?.getAttribute('title')).toBe('Expand panel width');
+		expect(closeBtn?.getAttribute('title')).toBe('Close panel');
+
+		expandBtn!.click();
+		expect(onToggleFullWidth).toHaveBeenCalledTimes(1);
+		closeBtn!.click();
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it('tucks dock to bottom-right corner pill clearing bottom-center and keeps Close 1 click away', async () => {
+		vi.spyOn(api, 'prepareBrowserStream').mockResolvedValue({
+			available: true,
+			bridge_active: true
+		});
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(true);
+		vi.spyOn(api, 'browserWsUrl').mockImplementation(
+			(m) => `ws://127.0.0.1:4173/ws/v1/browser?machine=${m}`
+		);
+		const onClose = vi.fn();
+
+		instance = mount(MachineBrowserView, {
+			target,
+			props: { onClose, onToggleFullWidth: vi.fn(), fullWidth: false }
+		});
+		await settle();
+
+		// Open clipboard first to verify tucking also dismisses the popover cleanly.
+		target.querySelector<HTMLButtonElement>('button[aria-label="Clipboard"]')!.click();
+		flushSync();
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).not.toBeNull();
+
+		const tuckBtn = target.querySelector<HTMLButtonElement>(
+			'button[aria-label="Minimize browser controls"]'
+		)!;
+		tuckBtn.click();
+		flushSync();
+
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).toBeNull();
+		const wrap = target.querySelector('.ws-browser-dock-wrap');
+		expect(wrap?.classList.contains('is-tucked')).toBe(true);
+
+		// Only Restore + Close remain inside the tucked inline pill.
+		const dockButtons = Array.from(target.querySelectorAll('.ws-browser-dock button'));
+		expect(dockButtons.map((b) => b.getAttribute('aria-label'))).toEqual([
+			'Restore browser controls',
+			'Close panel'
+		]);
+		expect(target.querySelector('.ws-bridge-badge')).toBeNull();
+
+		// Close stays 1 click away while tucked.
+		dockButtons[1].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		// Clicking Restore brings back the full bottom-center dock.
+		dockButtons[0].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		flushSync();
+		expect(wrap?.classList.contains('is-tucked')).toBe(false);
+		expect(target.querySelector('button[aria-label="Capture screenshot and ask agent"]')).not.toBeNull();
+		expect(target.querySelector('.ws-bridge-badge')).not.toBeNull();
+	});
+
+	it('renders quiet top-right Close instead of stranded bottom dock when paused, unavailable, or disconnected', async () => {
+		mockStore.machines = [
+			makeMachine('kanali', { resting: { tier: 'paused', since: '2026-12-27T01:00:00Z' } })
+		];
+		const onClose = vi.fn();
+		const onToggleFullWidth = vi.fn();
+
+		instance = mount(MachineBrowserView, {
+			target,
+			props: { onClose, onToggleFullWidth, fullWidth: false }
+		});
+		await settle();
+
+		expect(target.querySelector('.ws-browser-state-card')).not.toBeNull();
+		expect(target.querySelector('.ws-browser-dock')).toBeNull();
+		expect(target.querySelector('button[aria-label="Expand panel width"]')).toBeNull();
+
+		const stageCloseBtn = target.querySelector<HTMLButtonElement>(
+			'.ws-stage-close[aria-label="Close panel"]'
+		);
+		expect(stageCloseBtn).not.toBeNull();
+		expect(stageCloseBtn?.getAttribute('title')).toBe('Close panel');
+		stageCloseBtn!.click();
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		// In pop-out / mobile without onClose, neither bottom dock nor top-right Close renders when paused.
+		unmount(instance);
+		instance = mount(MachineBrowserView, { target });
+		await settle();
+		expect(target.querySelector('.ws-browser-dock')).toBeNull();
+		expect(target.querySelector('.ws-stage-close')).toBeNull();
+	});
+
+	it('auto-focuses Clipboard textarea, submits on Cmd/Ctrl+Enter, blocks canvas click-through via backdrop, and restores trigger focus on close/Escape', async () => {
+		vi.spyOn(api, 'prepareBrowserStream').mockResolvedValue({
+			available: true,
+			bridge_active: false
+		});
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(false);
+		vi.spyOn(api, 'browserWsUrl').mockImplementation(
+			(m) => `ws://127.0.0.1:4173/ws/v1/browser?machine=${m}`
+		);
+
+		instance = mount(MachineBrowserView, {
+			target,
+			props: { onClose: vi.fn() }
+		});
+		await settle();
+
+		const clipboardBtn = target.querySelector<HTMLButtonElement>('button[aria-label="Clipboard"]')!;
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).toBeNull();
+
+		// Incoming machine clipboard marks unread dot (aria-hidden) and updates button aria-label.
+		FakeRFB.instances[0].dispatchEvent(
+			new CustomEvent('clipboard', { detail: { text: 'copied-from-vm' } })
+		);
+		flushSync();
+		const dot = clipboardBtn.querySelector('.ws-clip-dot');
+		expect(dot).not.toBeNull();
+		expect(dot?.getAttribute('aria-hidden')).toBe('true');
+		expect(clipboardBtn.getAttribute('aria-label')).toBe('Clipboard (text copied from machine)');
+
+		// Opening clears unread notice and auto-focuses #ws-browser-send-clip.
+		clipboardBtn.click();
+		flushSync();
+		expect(clipboardBtn.querySelector('.ws-clip-dot')).toBeNull();
+		expect(clipboardBtn.getAttribute('aria-label')).toBe('Clipboard');
+
+		const dialog = target.querySelector('[role="dialog"][aria-label="Machine clipboard"]');
+		expect(dialog).not.toBeNull();
+		expect(dialog?.textContent).toContain('copied-from-vm');
+
+		const textarea = target.querySelector<HTMLTextAreaElement>('#ws-browser-send-clip')!;
+		expect(document.activeElement).toBe(textarea);
+
+		// Cmd/Ctrl+Enter submits clipboard text to machine.
+		textarea.value = 'hello-machine';
+		textarea.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		const sendBtn = target.querySelector<HTMLButtonElement>('.ws-clip-send-btn')!;
+		expect(sendBtn.textContent?.trim()).toBe('Send');
+
+		textarea.dispatchEvent(
+			new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true })
+		);
+		flushSync();
+		expect(FakeRFB.instances[0].clipboardPasted).toEqual(['hello-machine']);
+		expect(sendBtn.textContent?.trim()).toBe('Sent');
+
+		// Escape dismisses and returns focus to Clipboard button.
+		window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+		flushSync();
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).toBeNull();
+		expect(document.activeElement).toBe(clipboardBtn);
+
+		// Reopen and verify × button returns focus to Clipboard button.
+		clipboardBtn.click();
+		flushSync();
+		target.querySelector<HTMLButtonElement>('.ws-clip-close')!.click();
+		flushSync();
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).toBeNull();
+		expect(document.activeElement).toBe(clipboardBtn);
+
+		// Reopen and verify clicking the transparent backdrop dismisses without bubbling to stage.
+		const stageClicks = vi.fn();
+		target.querySelector('.ws-browser-stage')!.addEventListener('click', stageClicks);
+		clipboardBtn.click();
+		flushSync();
+		const backdrop = target.querySelector<HTMLDivElement>('[data-testid="ws-clip-backdrop"]');
+		expect(backdrop).not.toBeNull();
+		backdrop!.click();
+		flushSync();
+		expect(target.querySelector('[role="dialog"][aria-label="Machine clipboard"]')).toBeNull();
+		expect(stageClicks).not.toHaveBeenCalled();
+	});
+
+	it('renders 28px macOS frameless drag strip ONLY in macOS pop-out browser windows', async () => {
+		vi.spyOn(api, 'prepareBrowserStream').mockResolvedValue({
+			available: true,
+			bridge_active: false
+		});
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(false);
+		vi.spyOn(api, 'browserWsUrl').mockImplementation(
+			(m) => `ws://127.0.0.1:4173/ws/v1/browser?machine=${m}`
+		);
+
+		instance = mount(MachineBrowserView, { target });
+		await settle();
+
+		// 1. Default web host: headerless.
+		expect(target.querySelector('[data-testid="ws-browser-mac-drag"]')).toBeNull();
+
+		// 2. macOS inline Workspace pane (macTitlebar: true, popout: null): headerless.
+		registerWorkspaceHost({
+			...webHost,
+			kind: 'desktop',
+			capabilities: { ...webHost.capabilities, browserPopout: true, macTitlebar: true },
+			getPopoutTarget: () => null
+		});
+		flushSync();
+		expect(target.querySelector('[data-testid="ws-browser-mac-drag"]')).toBeNull();
+
+		// 3. Linux/Windows pop-out window (macTitlebar: false, popout set): headerless.
+		registerWorkspaceHost({
+			...webHost,
+			kind: 'desktop',
+			capabilities: { ...webHost.capabilities, browserPopout: true, macTitlebar: false },
+			getPopoutTarget: () => ({ kind: 'browser', machine: 'kanali' })
+		});
+		flushSync();
+		expect(target.querySelector('[data-testid="ws-browser-mac-drag"]')).toBeNull();
+
+		// 4. macOS pop-out window (macTitlebar: true, popout set): renders 28px drag strip with zero text.
+		registerWorkspaceHost({
+			...webHost,
+			kind: 'desktop',
+			capabilities: { ...webHost.capabilities, browserPopout: true, macTitlebar: true },
+			getPopoutTarget: () => ({ kind: 'browser', machine: 'kanali' })
+		});
+		flushSync();
+		const strip = target.querySelector<HTMLElement>('[data-testid="ws-browser-mac-drag"]');
+		expect(strip).not.toBeNull();
+		expect(strip?.textContent).toBe('');
 	});
 });

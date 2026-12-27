@@ -390,9 +390,17 @@ func main() {
 		break
 	}
 
+	// On idle shutdown, evacuate all dev servers to repose-services.slice and
+	// reap idle agent CLIs that are not FD-tethered to an Open thread's server.
+	// If any held agent still owns a PTY/socketpair tether to a live server,
+	// leave via Leave() so the daemon exits cleanly while the tethered holder
+	// keeps the server alive until the thread is marked Done (DECISIONS I-2755).
+	if idleShutdown.Load() {
+		srv.ReapIdleForShutdown(context.Background())
+	}
 	// The next daemon goes on with the agents. Only a daemon that leaves because
 	// nothing goes on takes its warm ones with it.
-	if srv.Holding() && !idleShutdown.Load() {
+	if srv.Holding() && (!idleShutdown.Load() || srv.HasTetheredAgents(context.Background())) {
 		turns := srv.Leave(6 * time.Second)
 		srv.NotifyRestarting()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), time.Second)

@@ -518,15 +518,19 @@ type GitCommitResponse struct {
 }
 
 type ListeningPort struct {
-	Port       int       `json:"port"`
-	Host       string    `json:"host"`
-	PID        int       `json:"pid"`
-	Process    string    `json:"process"`
-	Title      string    `json:"title,omitempty"`
-	Framework  string    `json:"framework,omitempty"`
-	TmuxWindow string    `json:"tmux_window,omitempty"`
-	Agent      AgentKind `json:"agent,omitempty"`
-	HTTPOK     bool      `json:"http_ok"`
+	Port        int       `json:"port"`
+	Host        string    `json:"host"`
+	PID         int       `json:"pid"`
+	Process     string    `json:"process"`
+	Title       string    `json:"title,omitempty"`
+	Framework   string    `json:"framework,omitempty"`
+	TmuxWindow  string    `json:"tmux_window,omitempty"`
+	Agent       AgentKind `json:"agent,omitempty"`
+	ThreadID    string    `json:"thread_id,omitempty"`
+	ThreadTitle string    `json:"thread_title,omitempty"`
+	Scope       string    `json:"scope,omitempty"`
+	CanStop     bool      `json:"can_stop,omitempty"`
+	HTTPOK      bool      `json:"http_ok"`
 }
 
 type PreviewMintResponse struct {
@@ -614,7 +618,7 @@ type HealthResponse struct {
 
 // daemonFeatures grows with each group of routes that a page may call. A word
 // is never taken back while a page in use asks for it.
-var daemonFeatures = []string{"agent_logins", "batch", "goals", "usage"}
+var daemonFeatures = []string{"agent_logins", "batch", "goals", "stop_port", "usage"}
 
 type FleetResponse struct {
 	Machines      []Machine `json:"machines"`

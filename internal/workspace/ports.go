@@ -182,7 +182,26 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 
 	winners := selectBestPortCandidates(candidates)
 	result := make([]ListeningPort, 0, len(winners))
+	needsEvac := false
 	for _, c := range winners {
+		if c.port.PID > 1 {
+			if s.runner != nil && s.runner.servers != nil {
+				tid, scope := s.runner.servers.LookupPortOwner(c.port.PID)
+				if tid != "" {
+					c.port.ThreadID = tid
+					c.port.ThreadTitle = s.runner.threadTitleByID(tid)
+				}
+				if scope != "" {
+					c.port.Scope = scope
+				} else if unit := readProcCgroupUnit(c.port.PID); unit != "" && unit != readProcCgroupUnit(os.Getpid()) &&
+					strings.HasPrefix(unit, "repose-agent-") && strings.HasSuffix(unit, ".scope") {
+					needsEvac = true
+				}
+			}
+			if !isProtectedStopProcess(c.port.PID, c.port.Process) && pidOwnedByCurrentUser(c.port.PID) {
+				c.port.CanStop = true
+			}
+		}
 		if c.port.Title == "" {
 			switch {
 			case c.port.Framework != "" && c.cwd != "":
@@ -196,6 +215,14 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 			}
 		}
 		result = append(result, c.port)
+	}
+	if needsEvac && s.runner != nil && s.runner.servers != nil {
+		go func() {
+			if s.runner.servers.EvacuateAll(context.Background()) > 0 {
+				s.portsCache.Forget(s.fleet.LocalSlug())
+				s.TriggerPortsScan()
+			}
+		}()
 	}
 
 	sort.Slice(result, func(i, j int) bool {

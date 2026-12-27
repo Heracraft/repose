@@ -72,6 +72,8 @@
 	let iframeKey = $state<number>(0);
 	let waking = $state<boolean>(false);
 	let capturing = $state<boolean>(false);
+	let stoppingPort = $state<number | null>(null);
+	const canStopPorts = $derived(Boolean(workspaceStore.health?.features?.includes('stop_port')));
 
 	let stageEl: HTMLDivElement | undefined = $state();
 	let stageWidth = $state<number>(0);
@@ -131,7 +133,9 @@
 		if (portQuery) {
 			return orderedPorts.filter(
 				(p) =>
-					String(p.port).includes(portQuery) || portName(p).toLowerCase().includes(portQuery)
+					String(p.port).includes(portQuery) ||
+					portName(p).toLowerCase().includes(portQuery) ||
+					(p.thread_title?.toLowerCase().includes(portQuery) ?? false)
 			);
 		}
 		return showQuietPorts ? orderedPorts : orderedPorts.filter((p) => !quietPorts.includes(p));
@@ -169,6 +173,21 @@
 		userPickedPort = true;
 		forceLoadPort = null;
 		workspaceStore.openPortPreview(port, { userPicked: true });
+	}
+
+	async function handleStopPort(port: number): Promise<void> {
+		if (!machine || stoppingPort !== null) return;
+		stoppingPort = port;
+		try {
+			await api.stopPort(machine, port);
+			toast(`Stopped :${port}`);
+			await workspaceStore.refreshPorts({ fresh: true });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : `Could not stop :${port}`;
+			toast.error(msg);
+		} finally {
+			stoppingPort = null;
+		}
 	}
 
 	function autofocusInput(node: HTMLElement): void {
@@ -585,27 +604,50 @@
 							{#each listedPorts as p (p.port)}
 								{@const name = portName(p)}
 								{@const selected = p.port === activePortNum}
-								<button
-									type="button"
-									role="option"
-									aria-selected={selected}
-									class="ws-port-opt ws-interactive"
+								<div
+									class="ws-port-row"
 									class:is-selected={selected}
 									class:is-quiet={!p.http_ok}
-									onclick={() => selectDetectedPort(p.port)}
 								>
-									<span class="ws-port-opt-left">
-										<span class="ws-mono ws-tabular">:{p.port}</span>
-										{#if name}
-											<span class="ws-port-opt-name">{name}</span>
-										{/if}
-									</span>
-									{#if selected}
-										<span class="ws-port-check" aria-hidden="true">
-											<Icons name="check" size={13} />
+									<button
+										type="button"
+										role="option"
+										aria-selected={selected}
+										class="ws-port-opt ws-interactive"
+										class:is-selected={selected}
+										class:is-quiet={!p.http_ok}
+										onclick={() => selectDetectedPort(p.port)}
+									>
+										<span class="ws-port-opt-main">
+											<span class="ws-port-opt-left">
+												<span class="ws-mono ws-tabular">:{p.port}</span>
+												{#if name}
+													<span class="ws-port-opt-name">{name}</span>
+												{/if}
+											</span>
+											{#if p.thread_title}
+												<span class="ws-port-opt-thread">{p.thread_title}</span>
+											{/if}
 										</span>
+										{#if selected}
+											<span class="ws-port-check" aria-hidden="true">
+												<Icons name="check" size={13} />
+											</span>
+										{/if}
+									</button>
+									{#if canStopPorts && p.can_stop}
+										<button
+											type="button"
+											class="ws-port-stop ws-interactive"
+											disabled={stoppingPort === p.port}
+											aria-label={`Stop server on :${p.port}`}
+											title="Stop server"
+											onclick={() => void handleStopPort(p.port)}
+										>
+											<Icons name="stop" size={11} />
+										</button>
 									{/if}
-								</button>
+								</div>
 							{/each}
 							{#if !portQuery && quietPorts.length > 0}
 								<button
@@ -1089,14 +1131,27 @@
 		cursor: pointer;
 	}
 
+	.ws-port-row {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+		border-radius: var(--ws-radius-sm);
+		flex: none;
+	}
+
+	.ws-port-row.is-selected {
+		background: var(--ws-selected-row-bg);
+	}
+
 	.ws-port-opt {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
-		width: 100%;
+		flex: 1 1 auto;
+		min-width: 0;
 		min-height: 32px;
-		padding: 0 8px;
+		padding: 4px 8px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -1108,8 +1163,12 @@
 		cursor: pointer;
 	}
 
-	.ws-port-opt.is-selected {
-		background: var(--ws-selected-row-bg);
+	.ws-port-opt-main {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+		overflow: hidden;
 	}
 
 	.ws-port-opt-left {
@@ -1126,6 +1185,35 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.ws-port-opt-thread {
+		font-size: var(--ws-text-xs);
+		font-weight: 400;
+		color: var(--ws-ink-3);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.ws-port-stop {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: none;
+		width: 26px;
+		height: 26px;
+		margin-right: 4px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+
+	.ws-port-stop:disabled {
+		opacity: 0.4;
+		cursor: progress;
 	}
 
 	.ws-port-check {
@@ -1405,7 +1493,11 @@
 			border-color: var(--ws-border-soft);
 			background: var(--ws-hover-canvas);
 		}
-		.ws-port-opt:hover {
+		.ws-port-row:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.ws-port-stop:hover:not(:disabled) {
+			color: var(--hk-err);
 			background: var(--ws-hover-canvas);
 		}
 		.ws-port-more:hover {
@@ -1545,6 +1637,11 @@
 
 		.ws-port-opt {
 			min-height: 44px;
+		}
+
+		.ws-port-stop {
+			width: 34px;
+			height: 34px;
 		}
 
 		.ws-port-input {

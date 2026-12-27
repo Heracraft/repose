@@ -362,19 +362,23 @@
 		box-sizing: border-box;
 		min-height: 2.375rem;
 		padding: 0.3125rem 0.5rem;
-		border: 1px solid var(--hk-border);
-		border-radius: var(--hk-radius-6);
+		border: 1px solid var(--hk-control-edge);
+		border-radius: var(--hk-radius);
 		background: var(--hk-field);
 		cursor: text;
-		transition: border-color 120ms ease;
+		transition:
+			border-color 120ms ease,
+			box-shadow 120ms ease;
 	}
 	.wp-box:hover {
-		background: var(--hk-field-on);
+		border-color: var(--hk-border-strong);
 	}
 	.wp-box.is-open,
 	.wp-box:focus-within {
-		border-color: var(--ws-accent);
-		background: var(--hk-field-on);
+		border-color: var(--hk-accent);
+		box-shadow:
+			0 0 0 1px var(--hk-accent),
+			0 0 0 4px var(--hk-ring);
 	}
 	.wp-chip {
 		display: inline-flex;
@@ -382,9 +386,9 @@
 		gap: 0.35rem;
 		max-width: 100%;
 		padding: 0.2rem 0.45rem;
-		border-radius: var(--ws-radius-sm, 6px);
+		border-radius: var(--hk-radius-6);
 		border: 1px solid var(--hk-border);
-		background: var(--ws-approval-chip-bg);
+		background: var(--hk-field-on);
 		color: var(--hk-text);
 		font-size: 0.75rem;
 		line-height: 1.25;
@@ -464,9 +468,8 @@
 		overflow-x: hidden;
 		padding: 0.3125rem;
 		border: 1px solid var(--hk-border);
-		border-radius: var(--hk-radius-6);
-		background: var(--ws-pop-bg);
-		box-shadow: var(--ws-pop-shadow);
+		border-radius: var(--hk-radius);
+		background: var(--hk-field);
 	}
 	.wp-group-label {
 		padding: 0.35rem 0.5rem 0.2rem;
@@ -494,7 +497,7 @@
 		background: var(--hk-field-on);
 	}
 	.wp-opt.is-selected {
-		background: var(--ws-selected-row-bg);
+		background: var(--hk-field-on);
 	}
 	.wp-opt-check {
 		display: inline-flex;

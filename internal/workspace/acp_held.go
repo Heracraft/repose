@@ -86,6 +86,7 @@ func (m *agyACPManager) adoptHeld(io *agentIO, stderr *cliStderrBuffer) heldHost
 		}
 	}
 	p := newACPProcess(m.agent, io, stderr, gate)
+	p.runner = m.runner
 	p.key, p.askArgs, p.folders = pin.Key, pin.AskArgs, pin.Folders
 	p.supervised, p.processPerSession = pin.Supervised, pin.ProcessPerSession
 	if m.agent == AgentAgy && io.pid > 0 && (!p.supervised || !p.processPerSession) {

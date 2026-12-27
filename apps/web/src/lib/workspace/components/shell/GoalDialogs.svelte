@@ -9,7 +9,7 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
-	import { findGoalGroup, MAX_GROUP_NAME_CHARS } from '$lib/workspace/sidebarOrg';
+	import { MAX_GROUP_NAME_CHARS } from '$lib/workspace/sidebarOrg';
 	import { leadName } from '$lib/workspace/goals';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
@@ -113,9 +113,7 @@
 			}
 		}
 		if (request.kind === 'rename') {
-			name =
-				findGoalGroup(workspaceStore.readSidebarOrg().groups, goal)?.name ||
-				workspaceStore.goalNameOf(goal);
+			name = workspaceStore.goalNameOf(goal);
 		}
 	});
 

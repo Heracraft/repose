@@ -24,6 +24,7 @@ import {
 	isPeerSpawnToolStep,
 	isPeerWaitToolStep,
 	nestedSubagentKeys,
+	partitionSubthreads,
 	parsePeerSendStep,
 	parsePeerWaitStep,
 	parseTurnPeerMessage,
@@ -785,6 +786,72 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 			expect(
 				delegatedSubagentStep({ ...call(undefined), status: 'error', output: 'limit reached' })
 			).toMatchObject({ kind: 'subagent', subagent_status: 'error', error_msg: 'limit reached' });
+		});
+
+		it('hides completed subagents while inactive, shows one quiet trigger on active parents, and reveals in place until click away', () => {
+			const isLive = (t: ThreadSummary) => t.status === 'working' || t.status === 'error';
+
+			const doneA = child('done-a', { created_at: '2026-12-27T11:40:00Z' });
+			const doneB = child('done-b', { created_at: '2026-12-27T11:45:00Z' });
+			const workingSub = child('work-1', { ...working, created_at: '2026-12-27T11:52:00Z' });
+
+			// Inactive parent with only completed subagents: hidden completely.
+			const inactiveAllDone = partitionSubthreads([doneA, doneB], {
+				isParentEngaged: false,
+				isLive
+			});
+			expect(inactiveAllDone.collapsed).toBe(true);
+			expect(inactiveAllDone.showTray).toBe(false);
+			expect(ids(inactiveAllDone.visible)).toEqual([]);
+			expect(ids(inactiveAllDone.folded)).toEqual(['done-a', 'done-b']);
+
+			// Inactive parent with mixed live + done: live stays visible, done folds into "2 done".
+			const inactiveMixed = partitionSubthreads([doneA, doneB, workingSub], {
+				isParentEngaged: false,
+				isLive
+			});
+			expect(inactiveMixed.collapsed).toBe(false);
+			expect(inactiveMixed.showTray).toBe(true);
+			expect(ids(inactiveMixed.visible)).toEqual(['work-1']);
+			expect(ids(inactiveMixed.folded)).toEqual(['done-a', 'done-b']);
+			expect(inactiveMixed.foldLabel).toBe('2 done');
+
+			// Active parent with a single completed subagent shows it directly.
+			const activeSingle = partitionSubthreads([doneA], {
+				isParentEngaged: true,
+				isLive
+			});
+			expect(ids(activeSingle.visible)).toEqual(['done-a']);
+			expect(activeSingle.folded).toEqual([]);
+
+			// Active parent with multiple completed subagents shows one quiet "2 done" trigger (no big jump on click).
+			const activeMulti = partitionSubthreads([doneA, doneB], {
+				isParentEngaged: true,
+				isLive
+			});
+			expect(activeMulti.showTray).toBe(true);
+			expect(ids(activeMulti.visible)).toEqual([]);
+			expect(ids(activeMulti.folded)).toEqual(['done-a', 'done-b']);
+			expect(activeMulti.foldLabel).toBe('2 done');
+
+			// Triggering "2 done" appends completed rows in place below live rows so rows above do not jump.
+			const activeRevealed = partitionSubthreads([doneA, doneB, workingSub], {
+				isParentEngaged: true,
+				isLive,
+				foldedRevealed: true
+			});
+			expect(ids(activeRevealed.visible)).toEqual(['work-1', 'done-a', 'done-b']);
+			expect(activeRevealed.folded).toEqual([]);
+
+			// Search always reveals every matching subagent regardless of collapsed state.
+			const searchResult = partitionSubthreads([doneA, doneB], {
+				isParentEngaged: false,
+				isLive,
+				manualState: 'collapsed',
+				searchActive: true
+			});
+			expect(searchResult.collapsed).toBe(false);
+			expect(ids(searchResult.visible)).toEqual(['done-a', 'done-b']);
 		});
 	});
 });

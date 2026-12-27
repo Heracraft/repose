@@ -18,17 +18,58 @@ type GoalThread = Pick<
 // ---------------------------------------------------------------------------
 // Names and progress
 
+function cleanPromptForTitleMatch(text: string): string {
+	let joined = text.replace(/\s+/g, ' ').trim();
+	joined = joined.replace(/\*\*/g, '').replace(/__/g, '').replace(/`/g, '');
+	joined = joined.replace(/^[ \t#>*_-]+/, '');
+	return joined.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * True when `candidate` is still a prefix or truncation of `goalText`
+ * (from `goalGroupName` or the daemon's initial `cleanThreadTitle`)
+ * rather than a generated or person-given title.
+ */
+export function isPromptDerivedGoalTitle(candidate: string | undefined, goalText: string): boolean {
+	const raw = candidate?.trim() ?? '';
+	if (!raw) return false;
+	const normPrompt = goalText.replace(/\s+/g, ' ').trim();
+	if (!normPrompt) return false;
+	const cleanedPrompt = cleanPromptForTitleMatch(goalText);
+	const normFirstLine = (goalText.trim().split(/\s*\n/, 1)[0] ?? '').replace(/\s+/g, ' ').trim();
+	const normCand = raw.replace(/\s+/g, ' ').trim();
+	const truncated = /(?:…|\.{3})$/.test(normCand);
+	const base = normCand.replace(/(?:…|\.{3})$/, '').replace(/[\s,.;:!?]+$/, '');
+	if (!base) return false;
+	if (truncated) {
+		return normPrompt.startsWith(base) || cleanedPrompt.startsWith(base);
+	}
+	const stripTrail = (s: string) => s.replace(/[\s,.;:!?]+$/, '');
+	return (
+		normCand === normPrompt ||
+		normCand === cleanedPrompt ||
+		normCand === normFirstLine ||
+		base === stripTrail(normPrompt) ||
+		base === stripTrail(cleanedPrompt) ||
+		base === stripTrail(normFirstLine)
+	);
+}
+
+/** True when a lead thread's title is a real title rather than a placeholder or raw prompt excerpt. */
+export function isUsableGoalLeadTitle(leadTitle: string | undefined, goalText: string): boolean {
+	const clean = leadTitle?.trim() ?? '';
+	if (!clean) return false;
+	const lower = clean.toLowerCase();
+	if (lower === 'new thread' || lower === 'untitled thread') return false;
+	return !isPromptDerivedGoalTitle(clean, goalText);
+}
+
 /** The lead's short name, generated thread title, or the goal's first words until named. */
 export function goalTitle(goal: Pick<Goal, 'name' | 'text'>, max = 40, leadTitle?: string): string {
 	const name = goal.name.trim();
 	if (name) return name;
 	const cleanLead = leadTitle?.trim() ?? '';
-	if (
-		cleanLead &&
-		cleanLead.toLowerCase() !== 'new thread' &&
-		cleanLead.toLowerCase() !== 'untitled thread' &&
-		!goal.text.trim().startsWith(cleanLead.replace(/…$/, ''))
-	) {
+	if (isUsableGoalLeadTitle(cleanLead, goal.text)) {
 		if (cleanLead.length <= max) return cleanLead;
 		return `${cleanLead.slice(0, max).replace(/[\s,.;:]+$/, '')}…`;
 	}

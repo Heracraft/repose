@@ -73,8 +73,11 @@
 	} from '$lib/workspace/crossThreadSearch';
 	import {
 		nestedSubagentKeys,
+		partitionSubthreads,
 		railChildThreads,
-		resolveRootParentThread
+		resolveRootParentThread,
+		type SubthreadFoldState,
+		type SubthreadPartition
 	} from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
@@ -125,7 +128,10 @@
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let stoppedExpanded = $state(false);
 	let showMoreMachines = $state<Record<string, boolean>>({});
-	let collapsedSubthreads = $state<Record<string, boolean>>({});
+	let subthreadFoldOverride = $state<Record<string, SubthreadFoldState>>({});
+	let subthreadFoldRevealed = $state<Record<string, boolean>>({});
+	let prevSubActiveKey: string | undefined = undefined;
+	let prevSubSideKey: string | undefined = undefined;
 	let optionsMenuOpen = $state(false);
 	let openMachineMenu = $state<string | null>(null);
 	let openThreadMenu = $state<string | null>(null);
@@ -541,24 +547,93 @@
 		return counts;
 	});
 
-	function isSubthreadsCollapsed(parentKey: string): boolean {
-		if (trimmedQuery) return false;
-		const subs = childrenByParent[parentKey];
-		if (!subs || subs.length === 0) return false;
-		if (
-			(activeThreadKey && subs.some((s) => threadKeyOf(s) === activeThreadKey)) ||
-			(sideThreadKey && subs.some((s) => threadKeyOf(s) === sideThreadKey))
-		) {
-			return false;
+	// Parents currently open in the main canvas or split pane (either directly or via a subagent).
+	let engagedParentKeys = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup set inside derived
+		const set = new Set<string>();
+		for (const key of [activeThreadKey, sideThreadKey]) {
+			if (!key) continue;
+			if ((childrenByParent[key]?.length ?? 0) > 0) set.add(key);
+			const t = threadByKey.get(key);
+			if (t) {
+				const root = resolveRootParentThread(t, threadByKey, makeThreadKey);
+				if (root) set.add(threadKeyOf(root));
+			}
 		}
-		return Boolean(collapsedSubthreads[parentKey]);
+		return set;
+	});
+
+	// When switching away from a parent thread tree, clear transient fold overrides and
+	// revealed older/done subagents so completed subthreads fold back cleanly.
+	$effect(() => {
+		const activeKey = activeThreadKey;
+		const sideKey = sideThreadKey;
+		const changed = activeKey !== prevSubActiveKey || sideKey !== prevSubSideKey;
+		prevSubActiveKey = activeKey;
+		prevSubSideKey = sideKey;
+		if (!changed) return;
+
+		const engaged = untrack(() => engagedParentKeys);
+		const curOverride = untrack(() => subthreadFoldOverride);
+		let nextOverride: Record<string, SubthreadFoldState> | null = null;
+		for (const [pk, state] of Object.entries(curOverride)) {
+			// Drop overrides for parents we clicked away from, and drop manual collapse when
+			// switching onto a parent or its subagent so clicking into it opens cleanly.
+			if (!engaged.has(pk) || state === 'collapsed') {
+				nextOverride ??= { ...curOverride };
+				delete nextOverride[pk];
+			}
+		}
+		if (nextOverride) subthreadFoldOverride = nextOverride;
+
+		const curRevealed = untrack(() => subthreadFoldRevealed);
+		let nextRevealed: Record<string, boolean> | null = null;
+		for (const pk of Object.keys(curRevealed)) {
+			if (!engaged.has(pk)) {
+				nextRevealed ??= { ...curRevealed };
+				delete nextRevealed[pk];
+			}
+		}
+		if (nextRevealed) subthreadFoldRevealed = nextRevealed;
+	});
+
+	function isLiveSubagent(sub: ThreadSummary): boolean {
+		const key = threadKeyOf(sub);
+		if (key === activeThreadKey || key === sideThreadKey) return true;
+		const kind = resolveThreadStatus(sub, statusCtx).kind;
+		return kind === 'approval' || kind === 'input' || kind === 'failed' || kind === 'working';
 	}
 
-	function toggleSubthreadsCollapsed(parentKey: string): void {
-		collapsedSubthreads = {
-			...collapsedSubthreads,
-			[parentKey]: !collapsedSubthreads[parentKey]
+	function subthreadPartitionFor(
+		parentKey: string,
+		parent?: ThreadSummary,
+		allowChipCollapse = true
+	): SubthreadPartition {
+		const subs = visibleChildrenForParent(parentKey, parent);
+		return partitionSubthreads(subs, {
+			isParentEngaged: engagedParentKeys.has(parentKey),
+			isLive: isLiveSubagent,
+			searchActive: Boolean(trimmedQuery),
+			manualState: subthreadFoldOverride[parentKey],
+			foldedRevealed: Boolean(subthreadFoldRevealed[parentKey]),
+			allowChipCollapse
+		});
+	}
+
+	function setSubthreadsExpanded(parentKey: string, expand: boolean): void {
+		subthreadFoldOverride = {
+			...subthreadFoldOverride,
+			[parentKey]: expand ? 'expanded' : 'collapsed'
 		};
+		if (!expand && subthreadFoldRevealed[parentKey]) {
+			const next = { ...subthreadFoldRevealed };
+			delete next[parentKey];
+			subthreadFoldRevealed = next;
+		}
+	}
+
+	function revealFoldedSubthreads(parentKey: string): void {
+		subthreadFoldRevealed = { ...subthreadFoldRevealed, [parentKey]: true };
 	}
 
 	function visibleChildrenForParent(parentKey: string, parent?: ThreadSummary): ThreadSummary[] {
@@ -690,12 +765,28 @@
 
 	let menuGroups = $derived(orderedGroups(orgState.groups));
 
+	function groupDisplayName(group: ThreadGroup): string {
+		const goal = goalForGroup(group, workspaceStore.goals);
+		return goal ? workspaceStore.goalNameOf(goal) : group.name;
+	}
+
+	let bulkMenuGroups = $derived(
+		menuGroups.map((grp) => {
+			const name = groupDisplayName(grp);
+			return name === grp.name ? grp : { ...grp, name };
+		})
+	);
+
 	// A group that holds a goal's lead carries the goal: the group's row is the lead, and
 	// opens the goal. Its workers are the rows, and those with nothing going on fold behind one.
 	let collapsedGoalKeys = $state<Record<string, boolean>>({});
-	let goalLeadKeys = $derived(
-		new Set(workspaceStore.goals.map((g) => makeThreadKey(g.machine, g.lead_thread_id)))
-	);
+	let goalByLeadKey = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- derived lookup map
+		const map = new Map<string, Goal>();
+		for (const g of workspaceStore.goals) map.set(makeThreadKey(g.machine, g.lead_thread_id), g);
+		return map;
+	});
+	let goalLeadKeys = $derived(new Set(goalByLeadKey.keys()));
 
 	function toggleGoalCollapsed(groupId: string | undefined, leadKey: string): void {
 		if (groupId) {
@@ -833,6 +924,7 @@
 			if (!goal) {
 				return {
 					...sec,
+					displayName: sec.group.name,
 					goal: undefined,
 					leadKey: undefined,
 					leadChildren: 0,
@@ -852,6 +944,7 @@
 			});
 			return {
 				...sec,
+				displayName: workspaceStore.goalNameOf(goal),
 				goal,
 				leadKey,
 				leadChildren: childrenByParent[leadKey]?.length ?? 0,
@@ -974,16 +1067,31 @@
 	// Ordered list of navigable tree nodes for keyboard traversal & focus recovery
 	let navNodes = $derived.by<SidebarNavNode[]>(() => {
 		const nodes: SidebarNavNode[] = [];
-		const pushChildren = (parentKey: string, parentId: string, parent?: ThreadSummary) => {
-			if (isSubthreadsCollapsed(parentKey)) return;
-			for (const t of visibleChildrenForParent(parentKey, parent)) {
+		const pushChildren = (
+			parentKey: string,
+			parentId: string,
+			parent?: ThreadSummary,
+			allowChipCollapse = true
+		) => {
+			const part = subthreadPartitionFor(parentKey, parent, allowChipCollapse);
+			if (part.collapsed) return;
+			for (const t of part.visible) {
 				const key = threadKeyOf(t);
 				nodes.push({ id: `thread:${key}`, kind: 'thread', parentId, threadKey: key });
 			}
 		};
 		const pushThread = (t: ThreadSummary, parentId?: string) => {
 			const key = threadKeyOf(t);
-			nodes.push({ id: `thread:${key}`, kind: 'thread', parentId, threadKey: key });
+			const subCount = childrenByParent[key]?.length ?? 0;
+			const expanded = subCount > 0 ? !subthreadPartitionFor(key, t).collapsed : undefined;
+			nodes.push({
+				id: `thread:${key}`,
+				kind: 'thread',
+				parentId,
+				threadKey: key,
+				expandable: subCount > 0 ? true : undefined,
+				expanded
+			});
 			pushChildren(key, `thread:${key}`, t);
 		};
 		for (const apr of orphanApprovals) {
@@ -1003,7 +1111,7 @@
 						groupId: item.group?.id
 					});
 					if (!item.collapsed) {
-						pushChildren(item.leadKey, headerId);
+						pushChildren(item.leadKey, headerId, undefined, false);
 						const shown = goalUiState.getGoalFoldOpen(item.foldKey)
 							? [...item.rows, ...item.folded]
 							: item.rows;
@@ -1063,7 +1171,7 @@
 					groupId: sec.group.id
 				});
 				if (!collapsed) {
-					if (sec.leadKey) pushChildren(sec.leadKey, headerId);
+					if (sec.leadKey) pushChildren(sec.leadKey, headerId, undefined, false);
 					const shown = goalUiState.getGoalFoldOpen(sec.group.id)
 						? [...sec.rows, ...sec.folded]
 						: sec.rows;
@@ -1399,6 +1507,11 @@
 				settledExpanded = expand;
 			} else if (action.nodeId === 'shelf:stopped') {
 				stoppedExpanded = expand;
+			} else if (action.nodeId.startsWith('thread:')) {
+				const key = action.nodeId.slice('thread:'.length);
+				if ((childrenByParent[key]?.length ?? 0) > 0) {
+					setSubthreadsExpanded(key, expand);
+				}
 			}
 			return;
 		}
@@ -2013,21 +2126,24 @@
 		closeMenus();
 		clearHoverCard();
 		renamingGroupId = group.id;
-		renameDraft = group.name;
+		const goal = goalForGroup(group, workspaceStore.goals);
+		renameDraft = goal ? workspaceStore.goalNameOf(goal) : group.name;
 	}
 
 	function commitRenameGroup(group: ThreadGroup): void {
 		const trimmed = renameDraft.trim();
 		renamingGroupId = null;
-		if (!trimmed || trimmed === group.name) return;
+		if (!trimmed) return;
 		// A goal has one name: its group and its lead's thread take it together.
 		const goal = goalForGroup(group, workspaceStore.goals);
 		if (goal) {
+			if (trimmed === workspaceStore.goalNameOf(goal) && trimmed === group.name) return;
 			void workspaceStore
 				.renameGoal(goal.lead_thread_id, trimmed, { machine: goal.machine })
 				.catch((err) => toast.error(formatWorkspaceError(err, 'The goal was not renamed. Try again.')));
 			return;
 		}
+		if (trimmed === group.name) return;
 		const current = freshOrg();
 		const next = renameGroup(current, group.id, trimmed);
 		if (next !== current) commitOrg(next);
@@ -2065,12 +2181,34 @@
 		beginRenameGroup(res.group);
 	}
 
+	function anchorRowAfterUpdate(navId: string): void {
+		const body = railBodyEl;
+		if (!body) return;
+		const escaped =
+			typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+				? CSS.escape(navId)
+				: navId.replace(/"/g, '\\"');
+		const rowEl = body.querySelector<HTMLElement>(`[data-nav-id="${escaped}"]`);
+		if (!rowEl) return;
+		const beforeTop = rowEl.getBoundingClientRect().top;
+		void tick().then(() => {
+			if (!railBodyEl) return;
+			const afterEl = railBodyEl.querySelector<HTMLElement>(`[data-nav-id="${escaped}"]`);
+			if (!afterEl) return;
+			const delta = afterEl.getBoundingClientRect().top - beforeTop;
+			if (Math.abs(delta) > 1) {
+				railBodyEl.scrollTop = Math.max(0, railBodyEl.scrollTop + delta);
+			}
+		});
+	}
+
 	function handleSelectThread(thread: ThreadSummary): void {
 		if (renamingThreadKey === threadKeyOf(thread)) return;
 		closeMenus();
 		clearHoverCard();
 		const current = freshOrg();
 		const key = threadKeyOf(thread);
+		anchorRowAfterUpdate(`thread:${key}`);
 		const prevVisited = current.visitedAt[key];
 		const updatedMs = thread.updated_at ? Date.parse(thread.updated_at) : NaN;
 		const needsRemoteSync =
@@ -2080,6 +2218,11 @@
 		const next = markThreadVisited(current, key, workspaceStore.nowMs, thread.updated_at);
 		if (next !== current) {
 			commitOrg(next, needsRemoteSync ? 'passive' : 'local_only');
+		}
+		if (subthreadFoldOverride[key] === 'collapsed') {
+			const nextOv = { ...subthreadFoldOverride };
+			delete nextOv[key];
+			subthreadFoldOverride = nextOv;
 		}
 		void workspaceStore.selectThread(thread.machine, thread.id);
 		onSelect?.();
@@ -2361,8 +2504,10 @@
 	{@const workingChildCount = workingSubagentsByParent[key] ?? 0}
 	{@const subChildren = opts.nested ? [] : (childrenByParent[key] ?? [])}
 	{@const subCount = subChildren.length}
-	{@const subCollapsed = subCount > 0 && isSubthreadsCollapsed(key)}
-	{@const collapsedSubAttn = subCollapsed ? resolveCollapsedAttention(subChildren, statusCtx) : null}
+	{@const subPartition = subCount > 0 ? subthreadPartitionFor(key, thread) : null}
+	{@const subCollapsed = Boolean(subPartition?.collapsed)}
+	{@const subShowTray = Boolean(subPartition?.showTray)}
+	{@const collapsedSubAttn = subCollapsed && subPartition ? resolveCollapsedAttention(subPartition.folded, statusCtx) : null}
 	{@const idleChildCount = subCount > 0 ? idleSubagentsOf(key).length : 0}
 	{@const isMenuOpen = openThreadMenu === key}
 	{@const isRenaming = renamingThreadKey === key}
@@ -2379,7 +2524,7 @@
 		class:is-indented={opts.indented}
 		class:is-tree-child={opts.treeChild}
 		class:is-nested={opts.nested}
-		class:has-subthreads={subCount > 0 && !subCollapsed}
+		class:has-subthreads={subShowTray}
 		class:is-active={active || sideOpen}
 		class:is-settled={thread.settled}
 		class:is-resting={isRestingThread}
@@ -2500,36 +2645,14 @@
 				onblur={() => void commitRename(thread)}
 			/>
 		{:else}
+			{@const leadGoal = goalByLeadKey.get(key)}
 			<span class="rail-thread-title">
-				{thread.title || 'Untitled thread'}
+				{leadGoal ? workspaceStore.goalNameOf(leadGoal) : thread.title || 'Untitled thread'}
 			</span>
 
 			<span class="rail-meta-slot">
 				{#if opts.showMachineTag && hasMultipleMachines && thread.machine !== workspaceStore.activeMachineSlug}
 					<span class="rail-inline-machine ws-mono">{thread.machine}</span>
-				{/if}
-
-				{#if !opts.nested && !selecting && subCount > 0}
-					<button
-						type="button"
-						class="rail-sub-toggle ws-interactive ws-tabular"
-						data-testid="rail-sub-toggle"
-						aria-expanded={!subCollapsed}
-						aria-label={subCollapsed
-							? `Show ${subCount} ${subCount === 1 ? 'subagent' : 'subagents'}`
-							: `Hide ${subCount} ${subCount === 1 ? 'subagent' : 'subagents'}`}
-						title={subCollapsed
-							? `Show ${subCount} ${subCount === 1 ? 'subagent' : 'subagents'}`
-							: `Hide ${subCount} ${subCount === 1 ? 'subagent' : 'subagents'}`}
-						onclick={(e) => {
-							e.stopPropagation();
-							toggleSubthreadsCollapsed(key);
-						}}
-					>
-						<Icons name="fork" size={9} />
-						<span>{subCount}</span>
-						<Icons name={subCollapsed ? 'chevron-right' : 'chevron-down'} size={9} />
-					</button>
 				{/if}
 
 				{#if goalLeadKeys.has(key) && !opts.underGoal}
@@ -2587,14 +2710,14 @@
 					<button
 						type="button"
 						class="rail-micro-btn ws-interactive"
-						title={thread.settled ? 'Reopen thread' : 'Mark done'}
-						aria-label={thread.settled ? 'Reopen thread' : 'Mark done'}
+						title={thread.settled ? 'Reopen thread' : opts.nested ? 'Clear subagent' : 'Mark done'}
+						aria-label={thread.settled ? 'Reopen thread' : opts.nested ? 'Clear subagent' : 'Mark done'}
 						onclick={(e) => {
 							e.stopPropagation();
 							toggleSettle(thread);
 						}}
 					>
-						<Icons name={thread.settled ? 'refresh' : 'check'} size={11} />
+						<Icons name={thread.settled ? 'refresh' : opts.nested ? 'archive' : 'check'} size={11} />
 					</button>
 				{/if}
 				<button
@@ -2650,15 +2773,17 @@
 								<div class="rail-pop-heading">Move to group</div>
 								{#each menuGroups as grp (grp.id)}
 									{@const inGroup = currentGroup?.id === grp.id}
+									{@const grpName = groupDisplayName(grp)}
 									<button
 										type="button"
 										role="menuitemradio"
 										aria-checked={inGroup}
 										class="rail-pop-item ws-interactive"
+										title={grpName}
 										onclick={() => handleMoveThreadToGroup(key, inGroup ? null : grp.id)}
 									>
 										<Icons name="layers" size={12} />
-										<span class="rail-pop-ellipsis">{grp.name}</span>
+										<span class="rail-pop-ellipsis">{grpName}</span>
 										{#if inGroup}
 											<span class="rail-pop-check"><Icons name="check" size={12} /></span>
 										{/if}
@@ -2801,15 +2926,17 @@
 								<div class="rail-pop-heading">Move to group</div>
 								{#each menuGroups as grp (grp.id)}
 									{@const inGroup = currentGroup?.id === grp.id}
+									{@const grpName = groupDisplayName(grp)}
 									<button
 										type="button"
 										role="menuitemradio"
 										aria-checked={inGroup}
 										class="rail-pop-item ws-interactive"
+										title={grpName}
 										onclick={() => handleMoveThreadToGroup(key, inGroup ? null : grp.id)}
 									>
 										<Icons name="layers" size={12} />
-										<span class="rail-pop-ellipsis">{grp.name}</span>
+										<span class="rail-pop-ellipsis">{grpName}</span>
 										{#if inGroup}
 											<span class="rail-pop-check"><Icons name="check" size={12} /></span>
 										{/if}
@@ -2856,20 +2983,43 @@
 	</div>
 {/snippet}
 
-{#snippet childItems(parentKey: string, underGoal: boolean, parent?: ThreadSummary)}
-	{#each visibleChildrenForParent(parentKey, parent) as sub (threadKeyOf(sub))}
-		<div class="rail-sub-item">
+{#snippet childItems(
+	parentKey: string,
+	underGoal: boolean,
+	parent?: ThreadSummary,
+	allowChipCollapse = true
+)}
+	{@const part = subthreadPartitionFor(parentKey, parent, allowChipCollapse)}
+	{#each part.visible as sub, idx (threadKeyOf(sub))}
+		<div class="rail-sub-item" class:is-last={idx === part.visible.length - 1}>
 			{@render threadRow(sub, { treeChild: true, nested: true, underGoal })}
 		</div>
 	{/each}
+	{#if part.folded.length > 0 && part.foldLabel}
+		<button
+			type="button"
+			class="rail-sub-fold ws-interactive"
+			data-testid="rail-sub-fold"
+			aria-expanded="false"
+			onclick={(e) => {
+				e.stopPropagation();
+				revealFoldedSubthreads(parentKey);
+			}}
+		>
+			<span class="rail-sub-fold-chev" aria-hidden="true">
+				<Icons name="chevron-right" size={10} />
+			</span>
+			<span class="ws-tabular">{part.foldLabel}</span>
+		</button>
+	{/if}
 {/snippet}
 
-<!-- A thread's row, and under it every open subagent (plus a settled one while open). -->
+<!-- A thread's row, and under it any live or active-parent subagents (with folded done/older rows behind one trigger). -->
 {#snippet threadRows(thread: ThreadSummary, opts: Parameters<typeof threadRow>[1])}
 	{@const parentKey = threadKeyOf(thread)}
-	{@const subs = visibleChildrenForParent(parentKey, thread)}
+	{@const part = subthreadPartitionFor(parentKey, thread)}
 	{@render threadRow(thread, opts)}
-	{#if subs.length > 0 && !isSubthreadsCollapsed(parentKey)}
+	{#if part.showTray}
 		<div
 			class="rail-subthreads"
 			class:rail-subthreads--indented={opts.indented}
@@ -2971,7 +3121,7 @@
 
 		{#if !item.collapsed && item.hasRows}
 			<div class="rail-tree-list">
-				{@render childItems(item.leadKey, true)}
+				{@render childItems(item.leadKey, true, undefined, false)}
 				{#each item.rows as thread (threadKeyOf(thread))}
 					<div class="rail-tree-item">
 						{@render threadRows(thread, {
@@ -3781,7 +3931,7 @@
 										type="button"
 										class="rail-goal-fold-btn ws-interactive"
 										data-testid="rail-goal-fold-btn"
-										aria-label={collapsed ? `Expand ${sec.group.name}` : `Collapse ${sec.group.name}`}
+										aria-label={collapsed ? `Expand ${sec.displayName}` : `Collapse ${sec.displayName}`}
 										aria-expanded={!collapsed}
 										onclick={(e) => {
 											e.stopPropagation();
@@ -3822,7 +3972,7 @@
 										onblur={() => commitRenameGroup(sec.group)}
 									/>
 								{:else}
-									<span class="rail-group-name" title={sec.group.name}>{sec.group.name}</span>
+									<span class="rail-group-name" title={sec.displayName}>{sec.displayName}</span>
 
 									{#if sec.group.pinned}
 										<span class="rail-pin-mark" title="Pinned group" aria-label="Pinned group">
@@ -3868,7 +4018,7 @@
 										<span class="rail-machine-actions">
 											<GoalMenu
 												{goal}
-												label={`${sec.group.name} actions`}
+												label={`${sec.displayName} actions`}
 												bind:open={
 													() => isMenuOpen,
 													(v) => {
@@ -4031,7 +4181,7 @@
 
 							{#if !collapsed && hasRows}
 								<div class="rail-tree-list">
-									{#if sec.leadKey}{@render childItems(sec.leadKey, true)}{/if}
+									{#if sec.leadKey}{@render childItems(sec.leadKey, true, undefined, false)}{/if}
 									{#each sec.rows as thread (threadKeyOf(thread))}
 										<div class="rail-tree-item">
 											{@render threadRows(thread, {
@@ -4194,7 +4344,7 @@
 		{/if}
 	</div>
 
-	<BulkActionBar {bulk} groups={menuGroups} />
+	<BulkActionBar {bulk} groups={bulkMenuGroups} />
 
 	<DesktopUpdateTrigger part="row" />
 
@@ -4973,37 +5123,37 @@
 		pointer-events: none;
 	}
 
-	/* Dedicated nested subthread cluster: distinct tonal tray + crisp 1.5px spine */
+	/* Nested subthreads: plain tree indentation with a clean single-stroke spine (no box fill or border) */
 	.rail-subthreads {
 		position: relative;
 		display: flex;
 		flex-direction: column;
 		gap: 1px;
-		margin: 2px 2px 5px 12px;
-		padding: 3px 3px 3px 7px;
-		border-radius: 7px;
-		background: var(--ws-subthread-bg);
+		margin: 1px 0 3px 14px;
+		padding: 0;
 	}
 	.rail-subthreads--indented {
-		margin-left: 18px;
+		margin-left: 20px;
 	}
 	.rail-subthreads--in-tree {
-		margin-left: 8px;
+		margin-left: 10px;
 	}
 	.rail-sub-item {
 		position: relative;
 		padding-left: 9px;
 	}
+	/* Vertical continuation starts at y=8px (where the 5px radius leaves x=0) so it never double-draws over ::after. */
 	.rail-sub-item::before {
 		content: '';
 		position: absolute;
 		left: 0;
-		top: 0;
+		top: 8px;
 		bottom: -1px;
 		width: 1.5px;
 		background: var(--ws-subthread-rail);
 	}
-	.rail-sub-item:last-child::before {
+	.rail-sub-item.is-last::before,
+	.rail-sub-item:last-of-type::before {
 		display: none;
 	}
 	.rail-sub-item::after {
@@ -5011,13 +5161,18 @@
 		position: absolute;
 		left: 0;
 		top: 0;
-		width: 9px;
-		height: 14px;
+		width: 8px;
+		height: 13px;
 		border-left: 1.5px solid var(--ws-subthread-rail);
 		border-bottom: 1.5px solid var(--ws-subthread-rail);
 		border-bottom-left-radius: 5px;
 		box-sizing: border-box;
 		pointer-events: none;
+	}
+	/* Give the first child stem clean top breathing room inside the tray border. */
+	.rail-subthreads > .rail-sub-item:first-child::after {
+		top: 4px;
+		height: 9px;
 	}
 	/* Inside a goal's .rail-tree-list (lead's direct subagents), keep spacing aligned. */
 	.rail-tree-list > .rail-sub-item {
@@ -5219,31 +5374,40 @@
 		color: var(--ws-ink-2);
 		opacity: 1;
 	}
-	.rail-sub-toggle {
+	.rail-sub-fold {
+		display: flex;
+		align-items: center;
+		gap: 5px;
+		width: 100%;
+		box-sizing: border-box;
+		height: 22px;
+		padding: 0 7px 0 14px;
+		border: 0;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		text-align: left;
+		cursor: pointer;
+	}
+	.rail-sub-fold-chev {
 		display: inline-flex;
 		align-items: center;
-		gap: 2px;
-		height: 17px;
-		padding: 0 4px;
-		border: 0;
-		border-radius: 9999px;
-		background: var(--ws-subthread-badge-bg);
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 10.5px;
-		font-weight: 500;
-		line-height: 1;
-		cursor: pointer;
+		justify-content: center;
+		width: 12px;
+		height: 12px;
+		color: var(--ws-ink-muted);
 		flex: none;
 	}
-	.rail-sub-toggle:focus-visible {
+	.rail-sub-fold:focus-visible {
 		outline: 2px solid var(--ws-accent);
-		outline-offset: 1px;
+		outline-offset: -2px;
 	}
 	@media (hover: hover) and (pointer: fine) {
-		.rail-sub-toggle:hover {
-			background: var(--ws-subthread-badge-bg-hover);
-			color: var(--ws-ink);
+		.rail-sub-fold:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink-2);
 		}
 	}
 	.rail-thread.has-menu-open {
@@ -5642,9 +5806,13 @@
 		position: absolute;
 		top: calc(100% + 4px);
 		right: 0;
+		width: max-content;
 		min-width: 184px;
+		max-width: min(232px, calc(var(--ws-rail-w, 264px) - 24px), calc(100vw - 16px));
 		max-height: 320px;
+		overflow-x: hidden;
 		overflow-y: auto;
+		box-sizing: border-box;
 		padding: 4px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-md);
@@ -5686,7 +5854,10 @@
 		display: flex;
 		align-items: center;
 		gap: 8px;
+		box-sizing: border-box;
 		width: 100%;
+		min-width: 0;
+		max-width: 100%;
 		height: 30px;
 		padding: 0 8px;
 		border: 0;
@@ -5699,6 +5870,13 @@
 		cursor: pointer;
 		text-align: left;
 		white-space: nowrap;
+		overflow: hidden;
+	}
+	.rail-pop-item :global(svg),
+	.rail-pop-check,
+	.rail-pop-kbd,
+	.rail-hdr-icon {
+		flex: none;
 	}
 	@media (hover: hover) and (pointer: fine) {
 		.rail-pop-item:hover {
@@ -5721,6 +5899,7 @@
 	}
 
 	.rail-pop-check {
+		flex: none;
 		margin-left: auto;
 		display: inline-flex;
 		color: var(--ws-accent);

@@ -1383,6 +1383,11 @@ function shutdown(): Promise<void> {
 		watcher?.stop();
 		tray?.destroy();
 		rendererStore.releaseWarmCache();
+		try {
+			session.defaultSession.flushStorageData();
+		} catch {
+			// Best-effort DOMStorage flush before app.exit(0).
+		}
 		// Give renderer close/pagehide workspace-state PUT (and deferred port1.close) a brief
 		// tick to arrive over IPC, then wait up to 1.5s for any in-flight PUT to finish
 		// before closing the IPC socket and sending SIGTERM to repose-desktopd.

@@ -694,6 +694,7 @@ describe('desktopBridge', () => {
 		// Lifecycle wiring handles menu + focus targets (including preview inspector)
 		const openInspector = vi.fn();
 		const toggleInspector = vi.fn();
+		const closeBrowserInspector = vi.fn();
 		const selectMachine = vi.fn(async () => {});
 		const host = createDesktopHost();
 		const unbind = host.bindLifecycle!({
@@ -702,6 +703,7 @@ describe('desktopBridge', () => {
 			togglePalette: vi.fn(),
 			toggleInspector,
 			openInspector,
+			closeBrowserInspector,
 			selectMachine,
 			selectThread: vi.fn(async () => {}),
 			openMachineAccess: vi.fn(async () => {}),
@@ -711,6 +713,14 @@ describe('desktopBridge', () => {
 		});
 		menuCb?.('popout-browser');
 		expect(popOutBrowser).toHaveBeenCalledWith('kanali');
+		await Promise.resolve();
+		expect(closeBrowserInspector).toHaveBeenCalledWith('kanali');
+
+		closeBrowserInspector.mockClear();
+		popOutBrowser.mockResolvedValueOnce({ ok: false });
+		await host.popOutBrowser('kanali');
+		expect(closeBrowserInspector).not.toHaveBeenCalled();
+
 		focusCb?.({ machine: 'kanali', inspector: 'preview' });
 		expect(selectMachine).toHaveBeenCalledWith('kanali');
 		expect(openInspector).toHaveBeenCalledWith('preview');

@@ -289,7 +289,7 @@ describe('Workspace UI guardrails', () => {
 			'components/inspector/DiffInspector.svelte::.ws-diff-tree',
 			'components/inspector/DiffInspector.svelte::.ws-commit-bar',
 			'components/inspector/FileInspector.svelte::.fi-head',
-			'components/inspector/MachineBrowserView.svelte::.ws-browser-header',
+			'components/inspector/MachineBrowserView.svelte::.ws-browser-mac-drag',
 			'components/inspector/MachineBrowserView.svelte::.ws-browser-stage',
 			'components/inspector/MachineInspector.svelte::.mi-root',
 			'components/inspector/MachineInspector.svelte::.mi-header',
