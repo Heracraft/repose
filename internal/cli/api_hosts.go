@@ -81,6 +81,15 @@ type HostMemoryShort struct {
 	MostHeldBytes      int64  `json:"most_held_bytes,omitempty"`
 }
 
+// HostFreeze is OwnedHost.freeze: on, or why the host saves no machine's
+// memory (off, no_tpm, no_tools, no_key), the owner's choice, and whether its
+// wrapping key is sealed to a TPM 2.0.
+type HostFreeze struct {
+	State  string `json:"state"`
+	Choice string `json:"choice,omitempty"`
+	TPM    bool   `json:"tpm"`
+}
+
 // Install is the step the user runs on the machine itself. The api
 // composes it, token included, so the install path can change without a
 // CLI release. Command is empty while no install line is recorded for

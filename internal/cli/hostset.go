@@ -8,15 +8,6 @@ import (
 	"net/url"
 )
 
-// HostFreeze is OwnedHost.freeze: on, or why the host saves no machine's
-// memory (off, no_tpm, no_tools, no_key), the owner's choice, and whether its
-// wrapping key is sealed to a TPM 2.0.
-type HostFreeze struct {
-	State  string `json:"state"`
-	Choice string `json:"choice,omitempty"`
-	TPM    bool   `json:"tpm"`
-}
-
 // SetHostFreeze is PUT /hosts/{id}/freeze (DECISIONS I-2722).
 func (c *Client) SetHostFreeze(ctx context.Context, id, freeze string) (*HostFreeze, error) {
 	var out struct {
