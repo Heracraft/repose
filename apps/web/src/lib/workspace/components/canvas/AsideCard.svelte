@@ -112,7 +112,6 @@
 			{#if aside.status === 'loading'}
 				<div class="aside-loading" role="status">
 					<span class="aside-loading-lead">
-						<span class="ws-work-bars" aria-hidden="true"><span></span><span></span><span></span></span>
 						<span class="ws-text-shimmer">
 							{isMainThreadWorking
 								? 'Answering without interrupting thread…'

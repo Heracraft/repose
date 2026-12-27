@@ -232,6 +232,7 @@ func TestAutoTitleInitialAndManualRenameProtection(t *testing.T) {
 	}
 
 	// 4. TitleManual persists across ThreadStore reload.
+	srv.runner.FlushPersistence()
 	store := NewThreadStore(threadsDir)
 	rec, ok := store.LoadThread(tdRace.ID, machine)
 	if !ok {

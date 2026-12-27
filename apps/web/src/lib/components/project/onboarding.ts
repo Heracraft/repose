@@ -24,13 +24,19 @@ export const ONBOARDING_MODES: readonly OnboardingMode[] = [
 export const ONBOARDING_STEPS: readonly { key: string; label: string; title: string }[] = [
 	{ key: 'cli', label: 'CLI', title: 'Bring your existing setup' },
 	{ key: 'connect', label: 'Connect', title: 'Come back with attach' },
-	{ key: 'workspace', label: 'Workspace', title: 'Try Workspace after setup' }
+	{ key: 'workspace', label: 'Desktop', title: 'Try Repose Desktop after setup' }
 ];
 
 export const LAST_STEP: OnboardingStep = 2;
 
-/** The nudge's title: the CLI has reached the machine, so Workspace works now. */
-export const NUDGE_TITLE = 'Try Workspace';
+/** Step 3 title on devices without a native Desktop build (mobile, Windows). */
+export const WEB_LAST_STEP_TITLE = 'Try Workspace after setup';
+
+/** The nudge's title on supported desktop OSes (macOS and Linux). */
+export const NUDGE_TITLE = 'Get Repose Desktop';
+
+/** The nudge's title on devices without a native Desktop build. */
+export const WEB_NUDGE_TITLE = 'Try Workspace';
 
 /** Title when opening Workspace directly before starting a machine. */
 export const WORKSPACE_FIRST_TITLE = 'Bring your existing setup';

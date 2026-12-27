@@ -7,6 +7,8 @@ import { CONTINUED_NOTE } from './usageLimits';
 /** The daemon's notes on the turn that carried its words to the lead. The turn's `prompt` holds only the person's. */
 export const GOAL_STARTED_NOTE = 'Goal started';
 export const GOAL_CHANGED_NOTE = 'Goal changed';
+/** Synthetic prompt sent when the user clicks Continue on a stalled goal; omitted from the latest reply strip. */
+export const GOAL_CONTINUE_PROMPT = 'Continue with the goal.';
 
 /** True for a turn whose prompt is the person's own goal: it shows as theirs, with the note beside it. */
 export function isGoalNoteTurn(turn: Pick<Turn, 'system_note'> | undefined): boolean {
@@ -29,11 +31,17 @@ function flagValue(command: string, name: string): string {
  */
 export function goalCommandLine(command: string | undefined, running = false): string | undefined {
 	if (!command) return undefined;
-	const m = command.match(/(?:^|[\s;&|/(])repose-workspace\s+goal\s+(show|steps|decide|finish)\b/);
+	const m = command.match(
+		/(?:^|[\s;&|/(])repose-workspace\s+goal(?:\s+(?:--(?:socket|addr|thread)(?:=|\s+)\S+))*\s+(show|steps|step|now|decide|finish|settle-worker)\b/
+	);
 	if (!m) return undefined;
 	switch (m[1]) {
 		case 'steps':
 			return running ? 'Updating the steps' : 'Updated the steps';
+		case 'step':
+			return running ? 'Updating a step' : 'Updated a step';
+		case 'now':
+			return running ? 'Updating status' : 'Updated status';
 		case 'decide': {
 			const what = flagValue(command, 'what');
 			if (running) return 'Writing down a decision';
@@ -41,6 +49,8 @@ export function goalCommandLine(command: string | undefined, running = false): s
 		}
 		case 'finish':
 			return running ? 'Finishing the goal' : 'Finished the goal';
+		case 'settle-worker':
+			return running ? 'Closing a worker thread' : 'Closed a worker thread';
 		default:
 			return running ? 'Reading the goal' : 'Read the goal';
 	}
@@ -84,9 +94,12 @@ export function lastExchange<T extends Pick<Turn, 'prompt' | 'system_note' | 'pe
 	turns: readonly T[],
 	fromAgent: (turn: T) => boolean = () => false
 ): T | undefined {
+	const syntheticContinue = GOAL_CONTINUE_PROMPT.toLowerCase().replace(/\.$/, '');
 	for (let i = turns.length - 1; i >= 0; i -= 1) {
 		const turn = turns[i];
-		if (!turn.prompt.trim() || turn.peer_origin || fromAgent(turn)) continue;
+		const prompt = turn.prompt.trim();
+		if (!prompt || turn.peer_origin || fromAgent(turn)) continue;
+		if (prompt.toLowerCase().replace(/\.$/, '') === syntheticContinue) continue;
 		const note = (turn.system_note ?? '').trim();
 		if (note === GOAL_STARTED_NOTE) return undefined;
 		// A note with no words of the person's (a compaction, a continue) is the daemon's turn.

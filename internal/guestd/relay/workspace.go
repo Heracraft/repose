@@ -142,9 +142,10 @@ type WorkspaceDeliverRequest struct {
 
 // WorkspaceDeliverResponse is the JSON answer from POST /internal/relay/deliver.
 type WorkspaceDeliverResponse struct {
-	State  string `json:"state"` // delivered | waiting
-	Code   string `json:"code,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	State    string `json:"state"` // delivered | waiting
+	ResetHop bool   `json:"reset_hop,omitempty"`
+	Code     string `json:"code,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // RelayFeedRecipient records one recipient's delivery state inside a grouped broadcast feed event.

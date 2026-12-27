@@ -26,6 +26,7 @@
 			<nav aria-label="Footer">
 				<ul class="inline">
 					<li><a href={resolve('/docs')}>Docs</a></li>
+					<li><a href={resolve('/download')}>Download</a></li>
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- off-site -->
 					<li><a href={FEEDBACK_URL}>Feedback</a></li>
 					<li><a href={resolve('/terms')}>Terms</a></li>
@@ -45,6 +46,7 @@
 						<ul>
 							<!-- eslint-disable svelte/no-navigation-without-resolve -- pricingHref() builds it with resolve(); llms.txt is a file route; the rest are off-site -->
 							<li><a href={resolve('/docs')}>Docs</a></li>
+							<li><a href={resolve('/download')}>Download</a></li>
 							<li><a href={pricingHref()}>Pricing</a></li>
 							<li><a href="/llms.txt">llms.txt</a></li>
 							<li><a href={SOURCE_URL}>GitHub</a></li>

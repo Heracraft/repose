@@ -26,8 +26,10 @@
   no gap: the picture takes the room.
 -->
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import Dialog from '$lib/components/Dialog.svelte';
+	import { detectDesktopOs, type ClientUaSource, type DesktopOs } from '$lib/desktopDownload';
 	import CommandList from '$lib/hk/CommandList.svelte';
 	import { INSTALL_COMMAND } from '$lib/links';
 	import OnboardingTerminal from './OnboardingTerminal.svelte';
@@ -37,6 +39,8 @@
 		LAST_STEP,
 		NUDGE_TITLE,
 		ONBOARDING_STEPS,
+		WEB_LAST_STEP_TITLE,
+		WEB_NUDGE_TITLE,
 		WORKSPACE_FIRST_TITLE,
 		stepBy,
 		type OnboardingMode,
@@ -48,6 +52,7 @@
 		mode,
 		step = $bindable(0),
 		slug = '',
+		desktopOs,
 		primaryLabel,
 		secondaryLabel,
 		secondaryHref,
@@ -60,6 +65,8 @@
 		step?: OnboardingStep;
 		/** The machine's slug, as the commands name it (unused in workspace-first). */
 		slug?: string;
+		/** Optional OS override for previews and tests; auto-detected in the browser. */
+		desktopOs?: DesktopOs;
 		/** Override for the primary button label in workspace-first mode. */
 		primaryLabel?: string;
 		/** Optional secondary link in workspace-first mode (e.g. GitHub free trial). */
@@ -71,6 +78,24 @@
 		onclose: () => void;
 	} = $props();
 
+	let detectedOs = $state<DesktopOs | undefined>(undefined);
+	onMount(() => {
+		if (typeof navigator === 'undefined') return;
+		detectedOs = detectDesktopOs(navigator as unknown as ClientUaSource);
+	});
+
+	let activeOs = $derived<DesktopOs>(desktopOs ?? detectedOs ?? 'macos-arm64');
+	// Only nudge toward Repose Desktop on platforms with a native build (macOS and Linux x64).
+	// Mobile and Windows visitors stay in the browser with no dead-end download button.
+	let desktopSupported = $derived(activeOs !== 'other');
+	let desktopCtaLabel = $derived(
+		activeOs === 'linux-x64'
+			? 'Install for Linux'
+			: activeOs === 'macos-arm64' || activeOs === 'macos-x64'
+				? 'Download for Mac'
+				: 'Download Desktop'
+	);
+
 	const uid = $props.id();
 	const sayId = `${uid}-say`;
 	const nudgeTitleId = `${uid}-nudge`;
@@ -81,18 +106,32 @@
 	let workspace = $derived(
 		slug ? resolve('/(workspace)/workspace/[machine]', { machine: slug }) : resolve('/(workspace)/workspace')
 	);
-	let dialogTitle = $derived(workspaceFirst ? WORKSPACE_FIRST_TITLE : ONBOARDING_STEPS[step].title);
+	let downloadHref = $derived(
+		slug ? `${resolve('/download')}?machine=${encodeURIComponent(slug)}` : resolve('/download')
+	);
+	let nudgeTitle = $derived(desktopSupported ? NUDGE_TITLE : WEB_NUDGE_TITLE);
+	let dialogTitle = $derived(
+		workspaceFirst
+			? WORKSPACE_FIRST_TITLE
+			: step === LAST_STEP && !desktopSupported
+				? WEB_LAST_STEP_TITLE
+				: ONBOARDING_STEPS[step].title
+	);
 
 	/** What a scene's picture cannot say: why this step, in a line or two. */
 	let say = $derived(
 		nudge
-			? 'Start threads you can pick up from anywhere over web or desktop, and switch agents mid-thread.'
+			? desktopSupported
+				? 'Pick up threads, switch agents mid-thread, and get native alerts on your desktop.'
+				: 'Start threads you can pick up from anywhere, and switch agents mid-thread.'
 			: workspaceFirst
 				? 'Start a machine from your project folder to bring your code, MCP servers, CLIs and skills. Then run claude inside and sign in once.'
 				: [
 						'Run one command in your project folder to bring your code, MCP servers, CLIs and skills. Then open Claude Code and sign in once.',
 						"Run repose attach to return to your agents' terminal. Use ssh for a plain shell.",
-						'After you sign in from the CLI, open Workspace in a browser or on your phone. You can switch agents mid-thread.'
+						desktopSupported
+							? 'After you sign in from the CLI, pick up threads, switch agents mid-thread, and forward localhost ports in the app.'
+							: 'After you sign in from the CLI, open Workspace in a browser or on your phone. You can switch agents mid-thread.'
 					][scene]
 	);
 
@@ -134,21 +173,38 @@
 			data-scene="workspace"
 		>
 			<div class="nudge-head">
-				<h2 id={nudgeTitleId} class="nudge-title">{NUDGE_TITLE}</h2>
+				<h2 id={nudgeTitleId} class="nudge-title">{nudgeTitle}</h2>
 				<button type="button" class="nudge-close" aria-label="Dismiss" onclick={close}>
 					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
 				</button>
 			</div>
 			<p class="say">{say}</p>
 			<div class="nudge-stage"><OnboardingWorkspace {slug} compact /></div>
-			<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
-			<a
-				class="hk-btn hk-btn-sm nudge-go"
-				href={workspace}
-				data-testid="onboarding-open-workspace"
-				onclick={close}>Open Workspace</a
-			>
-			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			<div class="nudge-actions">
+				<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
+				{#if desktopSupported}
+					<a
+						class="hk-btn-ghost hk-btn-sm"
+						href={workspace}
+						data-testid="onboarding-open-workspace"
+						onclick={close}>Open in browser</a
+					>
+					<a
+						class="hk-btn hk-btn-sm"
+						href={downloadHref}
+						data-testid="onboarding-download-desktop"
+						onclick={close}>{desktopCtaLabel}</a
+					>
+				{:else}
+					<a
+						class="hk-btn hk-btn-sm"
+						href={workspace}
+						data-testid="onboarding-open-workspace"
+						onclick={close}>Open Workspace</a
+					>
+				{/if}
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			</div>
 		</aside>
 	{/if}
 {:else}
@@ -178,7 +234,7 @@
 						{:else if scene === 1}
 							<OnboardingConnect {slug} />
 						{:else}
-							<OnboardingWorkspace {slug} />
+							<OnboardingWorkspace {slug} desktop={desktopSupported} />
 						{/if}
 					</div>
 				{/key}
@@ -233,29 +289,51 @@
 					>{primaryLabel ?? 'Done'}</button
 				>
 			{:else}
-				{#if step > 0}
-					<button type="button" class="hk-btn-ghost" onclick={() => (step = stepBy(step, -1))}
-						>Back</button
-					>
-				{/if}
-				{#if step === LAST_STEP}
-					<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
-						>Done</button
-					>
-				{:else}
-					{#if quick}
-						<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
-						<a
-							class="hk-btn-ghost"
-							href={workspace}
-							data-testid="onboarding-quick-start"
-							onclick={close}>Or start in Workspace</a
+				<div class="ob-foot-actions" class:ob-foot-actions--final={step === LAST_STEP}>
+					{#if step > 0}
+						<button type="button" class="hk-btn-ghost" onclick={() => (step = stepBy(step, -1))}
+							>Back</button
 						>
-						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					{/if}
-					<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}>Next</button
-					>
-				{/if}
+					{#if step === LAST_STEP}
+						{#if desktopSupported}
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
+							<a
+								class="hk-btn-ghost"
+								href={workspace}
+								data-testid="onboarding-open-workspace"
+								onclick={close}
+								><span class="lbl-wide">Open in browser</span><span class="lbl-narrow">Use web</span
+								></a
+							>
+							<a
+								class="hk-btn"
+								href={downloadHref}
+								data-testid="onboarding-download-desktop"
+								onclick={close}>{desktopCtaLabel}</a
+							>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{:else}
+							<button type="button" class="hk-btn" data-testid="onboarding-done" onclick={close}
+								>Done</button
+							>
+						{/if}
+					{:else}
+						{#if quick}
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved above -->
+							<a
+								class="hk-btn-ghost"
+								href={workspace}
+								data-testid="onboarding-quick-start"
+								onclick={close}>Or start in Workspace</a
+							>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{/if}
+						<button type="button" class="hk-btn" onclick={() => (step = stepBy(step, 1))}
+							>Next</button
+						>
+					{/if}
+				</div>
 			{/if}
 		{/snippet}
 	</Dialog>
@@ -351,6 +429,7 @@
 		flex-direction: column;
 		width: 20rem;
 		padding: var(--hk-s4);
+		border: 1px solid var(--hk-border);
 		border-radius: var(--hk-radius-lg);
 		background: var(--hk-surface);
 		box-shadow: var(--hk-shadow-dialog);
@@ -410,8 +489,20 @@
 		height: 7rem;
 		margin-bottom: var(--hk-s3);
 	}
-	.nudge-go {
-		align-self: flex-end;
+	.nudge-actions {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: var(--hk-s2);
+	}
+	.ob-foot-actions {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: var(--hk-s2);
+	}
+	.lbl-narrow {
+		display: none;
 	}
 	@keyframes nudge-in {
 		from {
@@ -426,6 +517,15 @@
 	@media (max-width: 639.98px) {
 		.ob {
 			height: 27.25rem;
+		}
+		.lbl-wide {
+			display: none;
+		}
+		.lbl-narrow {
+			display: inline;
+		}
+		.ob-foot-actions--final {
+			gap: var(--hk-s1);
 		}
 		.view :global(.cl .line) {
 			overflow-x: visible;

@@ -24,16 +24,22 @@ import (
 // every agent with a shell can use it. It prints one line on success, and the
 // reason on stderr with exit 1 otherwise.
 
-const goalUsage = `usage: repose-workspace goal [--socket PATH | --addr HOST:PORT] COMMAND --thread ID
+const goalUsage = `usage: repose-workspace goal [--socket PATH | --addr HOST:PORT] COMMAND [--thread ID]
 
-  show    print the goal as JSON
-  steps   replace the steps with the JSON on standard input:
-          {"name": "...", "now": "...", "steps": [{"title": "...", "state": "todo|doing|done|blocked",
-           "thread_id": "...", "proof": "...", "note": "..."}],
-           "links": [{"label": "...", "url": "..."}]}
-  decide  --what TEXT --why TEXT   record a choice you made without asking
-  finish  --now TEXT [--tested TEXT] [--left-out TEXT]
-          say the goal is done; every step must be done
+  show          [--pretty] print the goal (JSON by default, scannable summary with --pretty)
+  steps         replace the steps with the JSON on standard input:
+                {"name": "...", "now": "...", "steps": [{"title": "...", "state": "todo|doing|done|blocked",
+                 "thread_id": "...", "proof": "...", "note": "..."}],
+                 "links": [{"label": "...", "url": "..."}]}
+  step          [ID|TITLE] [--id ID] [--title TITLE] [--state todo|doing|done|blocked]
+                [--thread-id ID] [--proof PROOF] [--note NOTE] [--now TEXT]
+                update one step or add a new step without wiping other steps
+  now           [--now TEXT | TEXT] update the one-line status
+  settle-worker [--worker ID | ID] settle a finished idle worker of this goal
+  roster        [--json] print live healthy worker harnesses, models, and effort tiers
+  decide        --what TEXT --why TEXT   record a choice you made without asking
+  finish        --now TEXT [--tested TEXT] [--left-out TEXT]
+                say the goal is done; every step must be done
 `
 
 // goalDaemon is where the daemon listens: a Unix socket, or a TCP address.
@@ -56,11 +62,61 @@ func (d goalDaemon) base() string {
 	return "http://" + d.addr
 }
 
+var goalValueFlags = map[string]bool{
+	"socket":    true,
+	"addr":      true,
+	"thread":    true,
+	"what":      true,
+	"why":       true,
+	"now":       true,
+	"tested":    true,
+	"left-out":  true,
+	"id":        true,
+	"title":     true,
+	"state":     true,
+	"thread-id": true,
+	"proof":     true,
+	"note":      true,
+	"worker":    true,
+	"worker-id": true,
+}
+
+// reorderGoalFlags moves flags ahead of positional arguments so callers can
+// pass flags like --socket, --addr, --thread, or --state anywhere after the verb.
+func reorderGoalFlags(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			flags = append(flags, arg)
+			name := strings.TrimLeft(arg, "-")
+			if !strings.Contains(name, "=") && goalValueFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		pos = append(pos, arg)
+	}
+	return append(flags, pos...)
+}
+
+func defaultGoalThreadID() string {
+	if id := strings.TrimSpace(os.Getenv("REPOSE_GOAL_LEAD")); id != "" {
+		return id
+	}
+	return strings.TrimSpace(os.Getenv("REPOSE_THREAD_ID"))
+}
+
 func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	top := flag.NewFlagSet("goal", flag.ContinueOnError)
 	top.SetOutput(io.Discard)
-	socket := top.String("socket", os.Getenv("REPOSE_WORKSPACE_SOCKET"), "")
-	addr := top.String("addr", os.Getenv("REPOSE_WORKSPACE_ADDR"), "")
+	topSocket := top.String("socket", os.Getenv("REPOSE_WORKSPACE_SOCKET"), "")
+	topAddr := top.String("addr", os.Getenv("REPOSE_WORKSPACE_ADDR"), "")
 	if err := top.Parse(args); err != nil || top.NArg() == 0 {
 		_, _ = fmt.Fprint(stderr, goalUsage)
 		return 1
@@ -68,13 +124,40 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	verb := top.Arg(0)
 	fs := flag.NewFlagSet("goal "+verb, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	thread := fs.String("thread", "", "")
+	socket := fs.String("socket", *topSocket, "")
+	addr := fs.String("addr", *topAddr, "")
+	thread := fs.String("thread", defaultGoalThreadID(), "")
+	pretty := fs.Bool("pretty", false, "")
+	jsonOut := fs.Bool("json", false, "")
 	what := fs.String("what", "", "")
 	why := fs.String("why", "", "")
 	now := fs.String("now", "", "")
 	tested := fs.String("tested", "", "")
 	leftOut := fs.String("left-out", "", "")
-	if err := fs.Parse(top.Args()[1:]); err != nil || fs.NArg() > 0 {
+	stepID := fs.String("id", "", "")
+	stepTitle := fs.String("title", "", "")
+	stepState := fs.String("state", "", "")
+	stepThreadID := fs.String("thread-id", "", "")
+	stepProof := fs.String("proof", "", "")
+	stepNote := fs.String("note", "", "")
+	worker := fs.String("worker", "", "")
+	workerID := fs.String("worker-id", "", "")
+
+	if err := fs.Parse(reorderGoalFlags(top.Args()[1:])); err != nil {
+		_, _ = fmt.Fprint(stderr, goalUsage)
+		return 1
+	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	allowPos := verb == "now" || verb == "step" || verb == "settle-worker"
+	if !allowPos && fs.NArg() > 0 {
+		_, _ = fmt.Fprint(stderr, goalUsage)
+		return 1
+	}
+	switch verb {
+	case "show", "steps", "step", "now", "settle-worker", "roster", "decide", "finish":
+	default:
 		_, _ = fmt.Fprint(stderr, goalUsage)
 		return 1
 	}
@@ -99,6 +182,14 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var goal goalView
 	switch verb {
 	case "show":
+		if *pretty {
+			live, reason := d.callLive(path + "?live=1")
+			if reason != "" {
+				return fail(reason)
+			}
+			_, _ = fmt.Fprint(stdout, formatPrettyGoal(live))
+			return 0
+		}
 		raw, reason := d.call(http.MethodGet, path, nil, &goal)
 		if reason != "" {
 			return fail(reason)
@@ -114,6 +205,106 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(reason)
 		}
 		_, _ = fmt.Fprintf(stdout, "Steps saved: %d of %d done.\n", goal.done(), len(goal.Steps))
+	case "step":
+		req := workspace.PatchGoalStepRequest{
+			ID:    strings.TrimSpace(*stepID),
+			Title: strings.TrimSpace(*stepTitle),
+			State: strings.TrimSpace(*stepState),
+		}
+		if fs.NArg() > 1 {
+			_, _ = fmt.Fprint(stderr, goalUsage)
+			return 1
+		}
+		if fs.NArg() == 1 {
+			pos := strings.TrimSpace(fs.Arg(0))
+			switch {
+			case req.ID == "" && strings.HasPrefix(pos, "st-"):
+				req.ID = pos
+			case req.Title == "":
+				req.Title = pos
+			default:
+				_, _ = fmt.Fprint(stderr, goalUsage)
+				return 1
+			}
+		}
+		if setFlags["thread-id"] {
+			v := *stepThreadID
+			req.ThreadID = &v
+		}
+		if setFlags["proof"] {
+			v := *stepProof
+			req.Proof = &v
+		}
+		if setFlags["note"] {
+			v := *stepNote
+			req.Note = &v
+		}
+		if setFlags["now"] {
+			v := *now
+			req.Now = &v
+		}
+		body, _ := json.Marshal(req)
+		if _, reason := d.call(http.MethodPatch, path+"/step", body, &goal); reason != "" {
+			return fail(reason)
+		}
+		_, _ = fmt.Fprintf(stdout, "Step saved: %d of %d done.\n", goal.done(), len(goal.Steps))
+	case "now":
+		nowText := strings.TrimSpace(*now)
+		if nowText == "" && fs.NArg() > 0 {
+			nowText = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		}
+		body, _ := json.Marshal(map[string]string{"now": nowText})
+		if _, reason := d.call(http.MethodPatch, path+"/now", body, &goal); reason != "" {
+			return fail(reason)
+		}
+		_, _ = fmt.Fprintln(stdout, "Status updated.")
+	case "settle-worker":
+		target := strings.TrimSpace(*worker)
+		if target == "" {
+			target = strings.TrimSpace(*workerID)
+		}
+		if target == "" && fs.NArg() == 1 {
+			target = strings.TrimSpace(fs.Arg(0))
+		} else if fs.NArg() > 1 {
+			_, _ = fmt.Fprint(stderr, goalUsage)
+			return 1
+		}
+		body, _ := json.Marshal(map[string]string{"thread_id": target})
+		if _, reason := d.call(http.MethodPost, path+"/settle-worker", body, &goal); reason != "" {
+			return fail(reason)
+		}
+		_, _ = fmt.Fprintln(stdout, "Worker settled.")
+	case "roster":
+		req, err := http.NewRequest(http.MethodGet, d.base()+path+"/roster", nil)
+		if err != nil {
+			return fail(goalNoDaemon)
+		}
+		resp, err := d.client().Do(req)
+		if err != nil {
+			return fail(goalNoDaemon)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode >= 300 {
+			var e struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(raw, &e)
+			if e.Error == "" {
+				e.Error = fmt.Sprintf("Workspace answered %d.", resp.StatusCode)
+			}
+			return fail(e.Error)
+		}
+		if *jsonOut {
+			_, _ = fmt.Fprintln(stdout, string(bytes.TrimSpace(raw)))
+			return 0
+		}
+		var out workspace.GoalRoster
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return fail("Workspace returned an invalid roster.")
+		}
+		_, _ = fmt.Fprint(stdout, strings.TrimLeft(out.Text, "\n"))
+		return 0
 	case "decide":
 		body, _ := json.Marshal(map[string]string{"what": *what, "why": *why})
 		if _, reason := d.call(http.MethodPost, path+"/decisions", body, &goal); reason != "" {
@@ -126,11 +317,211 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(reason)
 		}
 		_, _ = fmt.Fprintln(stdout, "Goal finished.")
-	default:
-		_, _ = fmt.Fprint(stderr, goalUsage)
-		return 1
 	}
 	return 0
+}
+
+type goalLiveResponse struct {
+	Goal        workspace.Goal             `json:"goal"`
+	WorkersLive []workspace.GoalWorkerLive `json:"workers_live"`
+	BaseBranch  string                     `json:"base_branch"`
+	BaseCommit  string                     `json:"base_commit"`
+	Error       string                     `json:"error"`
+}
+
+func (d goalDaemon) callLive(path string) (goalLiveResponse, string) {
+	req, err := http.NewRequest(http.MethodGet, d.base()+path, nil)
+	if err != nil {
+		return goalLiveResponse{}, goalNoDaemon
+	}
+	resp, err := d.client().Do(req)
+	if err != nil {
+		return goalLiveResponse{}, goalNoDaemon
+	}
+	defer func() { _ = resp.Body.Close() }()
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var out goalLiveResponse
+	_ = json.Unmarshal(answer, &out)
+	if resp.StatusCode >= 300 {
+		if out.Error == "" {
+			out.Error = fmt.Sprintf("Workspace answered %d.", resp.StatusCode)
+		}
+		return goalLiveResponse{}, out.Error
+	}
+	return out, ""
+}
+
+func formatPrettyGoal(resp goalLiveResponse) string {
+	g := resp.Goal
+	var b strings.Builder
+	name := g.Name
+	if name == "" {
+		name = "(unnamed)"
+	}
+	state := "active"
+	if g.FinishedAt != "" {
+		state = "finished"
+	} else if g.PausedAt != "" {
+		state = "paused"
+	}
+	fmt.Fprintf(&b, "Goal: %s (%s) [%s]\n", name, g.LeadThreadID, state)
+	if resp.BaseBranch != "" || resp.BaseCommit != "" {
+		base := resp.BaseBranch
+		if base == "" {
+			base = "(detached)"
+		}
+		if len(resp.BaseCommit) > 7 {
+			base += " @ " + resp.BaseCommit[:7]
+		} else if resp.BaseCommit != "" {
+			base += " @ " + resp.BaseCommit
+		}
+		fmt.Fprintf(&b, "Base: %s\n", base)
+	}
+	if g.Workers != nil {
+		mode := "default"
+		if g.Workers.Strict {
+			mode = "strict"
+		}
+		desc := string(g.Workers.Agent)
+		if g.Workers.Model != "" {
+			desc += "/" + g.Workers.Model
+		}
+		if g.Workers.Effort != "" {
+			desc += " (" + string(g.Workers.Effort) + " effort)"
+		}
+		fmt.Fprintf(&b, "Worker policy: %s [%s]\n", desc, mode)
+	}
+	if g.Text != "" {
+		fmt.Fprintf(&b, "Prompt: %s\n", g.Text)
+	}
+	if g.Now != "" {
+		fmt.Fprintf(&b, "Now: %s\n", g.Now)
+	}
+
+	var personDecisions, leadDecisions []workspace.GoalDecision
+	for _, d := range g.Decisions {
+		if d.By == "you" {
+			personDecisions = append(personDecisions, d)
+		} else {
+			leadDecisions = append(leadDecisions, d)
+		}
+	}
+	if len(personDecisions) > 0 {
+		fmt.Fprintf(&b, "\nDecisions by you (%d):\n", len(personDecisions))
+		for _, d := range personDecisions {
+			fmt.Fprintf(&b, "  - %s (question: %s)\n", d.What, d.Why)
+		}
+	}
+
+	workersByID := make(map[string]workspace.GoalWorkerLive, len(resp.WorkersLive))
+	for _, w := range resp.WorkersLive {
+		workersByID[w.ThreadID] = w
+	}
+	assigned := make(map[string]bool)
+	doneCount := 0
+	for _, s := range g.Steps {
+		if s.State == "done" {
+			doneCount++
+		}
+		if s.ThreadID != "" {
+			assigned[s.ThreadID] = true
+		}
+	}
+	fmt.Fprintf(&b, "\nSteps (%d/%d done):\n", doneCount, len(g.Steps))
+	if len(g.Steps) == 0 {
+		b.WriteString("  (none published yet)\n")
+	}
+	for _, s := range g.Steps {
+		fmt.Fprintf(&b, "  [%s] %s  %s\n", s.State, s.ID, s.Title)
+		if s.ThreadID != "" {
+			if w, ok := workersByID[s.ThreadID]; ok {
+				fmt.Fprintf(&b, "      worker: %s\n", formatWorkerLiveLine(w))
+			} else {
+				fmt.Fprintf(&b, "      worker: %s\n", s.ThreadID)
+			}
+		}
+		if s.Proof != "" {
+			fmt.Fprintf(&b, "      proof: %s\n", s.Proof)
+		}
+		if s.Note != "" {
+			fmt.Fprintf(&b, "      note: %s\n", s.Note)
+		}
+	}
+
+	var unassigned []workspace.GoalWorkerLive
+	for _, w := range resp.WorkersLive {
+		if !w.IsLead && !assigned[w.ThreadID] {
+			unassigned = append(unassigned, w)
+		}
+	}
+	if len(unassigned) > 0 {
+		fmt.Fprintf(&b, "\nUnassigned workers (%d):\n", len(unassigned))
+		for _, w := range unassigned {
+			fmt.Fprintf(&b, "  - %s\n", formatWorkerLiveLine(w))
+		}
+	}
+
+	if len(leadDecisions) > 0 {
+		limit := min(len(leadDecisions), 10)
+		fmt.Fprintf(&b, "\nLead decisions (%d):\n", len(leadDecisions))
+		for _, d := range leadDecisions[:limit] {
+			fmt.Fprintf(&b, "  - %s (why: %s)\n", d.What, d.Why)
+		}
+		if len(leadDecisions) > limit {
+			fmt.Fprintf(&b, "  ... and %d more\n", len(leadDecisions)-limit)
+		}
+	}
+	if len(g.Links) > 0 {
+		b.WriteString("\nLinks:\n")
+		for _, l := range g.Links {
+			fmt.Fprintf(&b, "  - %s: %s\n", l.Label, l.URL)
+		}
+	}
+	if g.Tested != "" {
+		fmt.Fprintf(&b, "\nTested: %s\n", g.Tested)
+	}
+	if g.LeftOut != "" {
+		fmt.Fprintf(&b, "Left out: %s\n", g.LeftOut)
+	}
+	return b.String()
+}
+
+func formatWorkerLiveLine(w workspace.GoalWorkerLive) string {
+	var parts []string
+	head := w.ThreadID
+	if w.Title != "" {
+		head += " (" + w.Title + ")"
+	}
+	parts = append(parts, head)
+	if w.Status != "" {
+		st := w.Status
+		if w.Settled {
+			st += ", settled"
+		}
+		parts = append(parts, "status="+st)
+	} else if w.Settled {
+		parts = append(parts, "settled")
+	}
+	if w.Agent != "" {
+		ag := w.Agent
+		if w.Model != "" {
+			ag += "/" + w.Model
+		}
+		parts = append(parts, ag)
+	}
+	if w.Branch != "" {
+		parts = append(parts, "branch="+w.Branch)
+	}
+	if w.GoalHold != "" {
+		parts = append(parts, "hold="+w.GoalHold)
+	}
+	if w.PendingApprovals > 0 {
+		parts = append(parts, fmt.Sprintf("approvals=%d", w.PendingApprovals))
+	}
+	if w.LastError != "" {
+		parts = append(parts, "error="+w.LastError)
+	}
+	return strings.Join(parts, " | ")
 }
 
 type goalView struct {

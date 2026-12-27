@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
@@ -8,6 +9,7 @@
 		type ComputedDiff
 	} from '$lib/workspace/diff';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { highlightCode, highlightLine } from '$lib/workspace/highlight';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { goalCommandLine } from '$lib/workspace/goalTranscript';
@@ -17,6 +19,7 @@
 
 	let {
 		steps,
+		machine,
 		streaming = false,
 		paused = false,
 		durationMs,
@@ -24,12 +27,15 @@
 		focusStepRequest = null
 	}: {
 		steps?: ToolStep[] | null;
+		machine?: string;
 		streaming?: boolean;
 		paused?: boolean;
 		durationMs?: number;
 		focusFileRequest?: { filePath: string; nonce: number } | null;
 		focusStepRequest?: { stepId: string; parentStepId?: string; nonce: number } | null;
 	} = $props();
+
+	let targetMachine = $derived(machine || workspaceStore.activeMachineSlug);
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
 	// A folded group still says which of its commands left an app running.
@@ -245,8 +251,8 @@
 	/** The thread a delegated subagent runs in, as the list has it now. */
 	function delegatedThread(step: ToolStep): ThreadSummary | undefined {
 		if (!step.thread_id) return undefined;
-		const machine = workspaceStore.activeMachineSlug;
-		return workspaceStore.threads.find((t) => t.id === step.thread_id && t.machine === machine);
+		const m = targetMachine;
+		return workspaceStore.threads.find((t) => t.id === step.thread_id && t.machine === m);
 	}
 
 	function effectiveSubagentStatus(step: ToolStep): 'running' | 'ok' | 'error' {
@@ -265,17 +271,30 @@
 	}
 
 	function openDelegated(step: ToolStep): void {
-		const machine = workspaceStore.activeMachineSlug;
-		if (step.thread_id && machine) void workspaceStore.selectThread(machine, step.thread_id);
+		const m = targetMachine;
+		if (!step.thread_id || !m) return;
+		if (
+			isWorkspaceFeatureEnabled('nestedThreadSplit') &&
+			typeof workspaceStore.openSideThread === 'function'
+		) {
+			workspaceStore.openSideThread(m, step.thread_id);
+		} else {
+			void workspaceStore.selectThread(m, step.thread_id);
+		}
+	}
+
+	function openDelegatedFull(step: ToolStep): void {
+		const m = targetMachine;
+		if (step.thread_id && m) void workspaceStore.selectThread(m, step.thread_id);
 	}
 
 	let stopping = $state<Record<string, boolean>>({});
 	async function stopDelegated(threadId: string): Promise<void> {
-		const machine = workspaceStore.activeMachineSlug;
-		if (!machine || stopping[threadId]) return;
+		const m = targetMachine;
+		if (!m || stopping[threadId]) return;
 		stopping = { ...stopping, [threadId]: true };
 		try {
-			await api.cancelTurn(machine, threadId);
+			await api.cancelTurn(m, threadId);
 		} catch (err) {
 			toast.error(formatWorkspaceError(err, 'Could not stop the subagent'));
 		} finally {
@@ -813,8 +832,7 @@
 
 			{#if flatSubs.length === 0 && subStatus === 'running'}
 				<div class="subagent-starting">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
-					<span>{step.summary ? step.summary : 'Running in background…'}</span>
+					<span class="ws-text-shimmer">{step.summary ? step.summary : 'Running in background…'}</span>
 				</div>
 			{:else if flatSubs.length > 0}
 				<div class="subagent-steps">
@@ -1061,6 +1079,9 @@
 					if (opensThread) openDelegated(step);
 					else if (expandable) toggleStep(step.id);
 				}}
+				ondblclick={() => {
+					if (opensThread) openDelegatedFull(step);
+				}}
 			>
 				{#if !standalone || isSubagent || isThink}
 					<span class="step-icon" class:is-running={isRunning}>
@@ -1069,7 +1090,7 @@
 						{:else if child?.status === 'needs_you'}
 							<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
 						{:else if isSubagent && isRunning}
-							<span class="ws-arc-spinner" aria-hidden="true"></span>
+							<WorkMark />
 						{:else}
 							<Icons name={stepIcon(step.kind)} size={13} />
 						{/if}

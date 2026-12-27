@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
@@ -666,7 +667,7 @@
 					title="Capture screenshot and ask agent"
 				>
 					{#if capturing}
-						<span class="ws-arc-spinner" aria-hidden="true"></span>
+						<WorkMark />
 						{#if !compactToolbar}
 							<span>Capturing…</span>
 						{/if}
@@ -839,9 +840,10 @@
 		>
 			{#if isNonHttpPort && activePortObj}
 				<div class="ws-preview-empty" role="status">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
 					<p class="ws-preview-empty-title">
-						Waiting for <span class="ws-mono ws-tabular">:{activePortObj.port}</span> to answer
+						<span class="ws-text-shimmer">
+							Waiting for <span class="ws-mono ws-tabular">:{activePortObj.port}</span> to answer
+						</span>
 					</p>
 					<div class="ws-preview-empty-actions">
 						<button
@@ -866,9 +868,10 @@
 				</div>
 			{:else if mintLoading && !previewUrl}
 				<div class="ws-preview-state">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
 					<p class="ws-tabular">
-						Loading {activePortObj ? portLabel(activePortObj) : `:${activePortNum}`}…
+						<span class="ws-text-shimmer">
+							Loading {activePortObj ? portLabel(activePortObj) : `:${activePortNum}`}…
+						</span>
 					</p>
 				</div>
 			{:else if mintError}

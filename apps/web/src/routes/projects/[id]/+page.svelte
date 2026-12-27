@@ -660,6 +660,9 @@
 						><span aria-hidden="true">·</span><a
 							class="hk-link"
 							href={resolve('/docs/[slug]', { slug: 'install' })}>Install the CLI</a
+						><span aria-hidden="true">·</span><a
+							class="hk-link"
+							href={resolve('/download')}>Desktop app</a
 						>
 					</p>
 				</section>
@@ -872,6 +875,7 @@
 	   underline a link in running text has. */
 	.connect-sub {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--hk-s2);
 		margin-top: var(--hk-s3);

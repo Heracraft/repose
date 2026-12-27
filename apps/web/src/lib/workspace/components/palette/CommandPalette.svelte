@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme } from '$lib/theme.svelte';
@@ -8,6 +11,7 @@
 	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
@@ -240,6 +244,11 @@
 		// 3. Threads (non-internal, sorted most recent first with open threads prioritized)
 		// A goal's lead is listed as the goal, below, and not a second time as a thread.
 		const leads = new Set(workspaceStore.goals.map((g) => `${g.machine}:${g.lead_thread_id}`));
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup map inside derived
+		const titleByThreadKey = new Map<string, string>();
+		for (const th of workspaceStore.threads) {
+			titleByThreadKey.set(`${th.machine}:${th.id}`, cleanThreadTitle(th.title));
+		}
 		const recentThreads = workspaceStore.threads
 			.filter((th) => !isInternalSubagentThread(th.title) && !leads.has(`${th.machine}:${th.id}`))
 			.sort((a, b) => {
@@ -259,19 +268,33 @@
 						? 'Frozen'
 						: 'Paused'
 					: '';
+			const isSub = Boolean(th.is_subagent && th.parent_thread_id);
+			const parentTitle =
+				isSub && th.parent_thread_id
+					? titleByThreadKey.get(`${th.machine}:${th.parent_thread_id}`) || 'Parent thread'
+					: '';
 			const threadIcon: IconName =
-				th.trigger_origin?.kind === 'webhook'
-					? 'bolt'
-					: th.trigger_origin?.kind === 'schedule'
-						? 'clock'
-						: 'message';
+				isSub
+					? 'fork'
+					: th.trigger_origin?.kind === 'webhook'
+						? 'bolt'
+						: th.trigger_origin?.kind === 'schedule'
+							? 'clock'
+							: 'message';
+			const subParts = isSub
+				? [
+						`Subagent${th.subagent_role ? ` (${th.subagent_role})` : ''}`,
+						parentTitle,
+						restTag || th.machine
+					].filter(Boolean)
+				: [th.machine, restTag || (th.branch ? th.branch : '')].filter(Boolean);
 			items.push({
 				id: `thread:${th.machine}:${th.id}`,
 				group: 'Threads',
 				title,
-				subtitle: `${th.machine}${restTag ? ` · ${restTag}` : th.branch ? ` · ${th.branch}` : ''}`,
+				subtitle: subParts.join(' · '),
 				meta: formatRelative(th.updated_at, workspaceStore.nowMs),
-				keywords: `${title} ${th.machine} ${restTag} ${th.branch} ${th.agent} ${th.status_line ?? ''}`,
+				keywords: `${title} ${th.machine} ${restTag} ${th.branch} ${th.agent} ${th.subagent_role ?? ''} ${isSub ? `subagent subthread ${parentTitle}` : ''} ${th.status_line ?? ''}`,
 				tone:
 					restTag === 'Frozen'
 						? 'ice'
@@ -438,6 +461,19 @@
 				icon: nextTheme === 'dark' ? 'moon' : 'sun',
 				run: () => setTheme(nextTheme)
 			},
+			...(workspaceMode.isHosted && workspaceHost.kind !== 'desktop'
+				? [
+						{
+							id: 'act:download-desktop',
+							group: 'Actions' as const,
+							title: 'Download Repose Desktop',
+							subtitle: 'Native app for macOS and Linux',
+							keywords: 'desktop app macos linux dmg download native',
+							icon: 'download' as const,
+							run: () => goto(resolve('/download'))
+						}
+					]
+				: []),
 			// Secondary actions available when searching
 			{
 				id: 'act:browse-files',
@@ -1082,7 +1118,7 @@
 											{:else if item.tone === 'stopped'}
 												<span class="ws-dot-stopped"></span>
 											{:else if item.tone === 'busy'}
-												<span class="ws-arc-spinner"></span>
+												<WorkMark />
 											{:else if item.tone === 'idle'}
 												<span class="ws-dot-paused"></span>
 											{:else if item.icon}

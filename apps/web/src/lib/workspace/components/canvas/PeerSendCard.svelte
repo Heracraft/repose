@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { renderMarkdown } from '$lib/workspace/markdown';
 	import { parsePeerSendStep, relayStatusLabel } from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -43,6 +44,18 @@
 
 	function openRecipientThread(threadId?: string): void {
 		if (!threadId || !targetMachine) return;
+		if (
+			isWorkspaceFeatureEnabled('nestedThreadSplit') &&
+			typeof workspaceStore.openSideThread === 'function'
+		) {
+			workspaceStore.openSideThread(targetMachine, threadId);
+		} else {
+			void workspaceStore.selectThread(targetMachine, threadId);
+		}
+	}
+
+	function openRecipientThreadFull(threadId?: string): void {
+		if (!threadId || !targetMachine) return;
 		void workspaceStore.selectThread(targetMachine, threadId);
 	}
 </script>
@@ -86,6 +99,7 @@
 									class="peer-send-rec-link ws-interactive"
 									title={`Open ${rec.name || rec.id} thread`}
 									onclick={() => openRecipientThread(rec.thread_id)}
+									ondblclick={() => openRecipientThreadFull(rec.thread_id)}
 								>
 									{rec.name || rec.id}
 								</button>

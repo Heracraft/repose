@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	GOAL_CHANGED_NOTE,
+	GOAL_CONTINUE_PROMPT,
 	GOAL_STARTED_NOTE,
 	goalCommandLine,
 	heldMessagesLine,
@@ -87,5 +88,15 @@ describe('the last exchange with the lead', () => {
 		expect(lastExchange([said])).toBe(said);
 		const legacy = turn('[from worker] done');
 		expect(lastExchange([said, legacy], (t) => t === legacy)).toBe(said);
+	});
+
+	it('skips synthetic Continue prompts and parses incremental goal CLI subcommands', () => {
+		const real = turn('Use Neon for workers.');
+		const synth = turn(GOAL_CONTINUE_PROMPT);
+		expect(lastExchange([real, synth])).toBe(real);
+		expect(lastExchange([synth])).toBeUndefined();
+		expect(goalCommandLine('repose-workspace goal --socket /tmp/w.sock now --now "Testing"')).toBe('Updated status');
+		expect(goalCommandLine('repose-workspace goal step --title "Auth" --state done')).toBe('Updated a step');
+		expect(goalCommandLine('repose-workspace goal settle-worker --thread-id thr-1')).toBe('Closed a worker thread');
 	});
 });

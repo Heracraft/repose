@@ -43,6 +43,9 @@ const DefaultSocket = "/run/repose/hooks.sock"
 const Timeout = 3 * time.Second
 
 func main() {
+	if args, ok := isBrowserProxy(os.Args); ok {
+		os.Exit(runBrowserProxy(args, os.Stderr))
+	}
 	if args, ok := isMCP(os.Args); ok {
 		os.Exit(runMCP(args, os.Stdin, os.Stdout, os.Stderr))
 	}

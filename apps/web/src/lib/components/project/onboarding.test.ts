@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	FRESH_MS,
+	NUDGE_TITLE,
 	ONBOARDING_KEY,
 	ONBOARDING_STEPS,
 	autoMode,
@@ -51,8 +52,14 @@ describe('query params', () => {
 });
 
 describe('steps', () => {
-	it('has a step per pip', () => {
+	it('has a step per pip and names Desktop on the final step and nudge', () => {
 		expect(ONBOARDING_STEPS).toHaveLength(3);
+		expect(ONBOARDING_STEPS[2]).toEqual({
+			key: 'workspace',
+			label: 'Desktop',
+			title: 'Try Repose Desktop after setup'
+		});
+		expect(NUDGE_TITLE).toBe('Get Repose Desktop');
 	});
 	it('moves one step and stops at both ends', () => {
 		expect(stepBy(0, 1)).toBe(1);

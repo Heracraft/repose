@@ -1125,8 +1125,10 @@ func (s *Server) RewindThread(ctx context.Context, machine, threadID string, req
 	cancelledApprovals := s.runner.cancelThreadToolApprovalsLocked(machine, threadID, true)
 	droppedApprovalIDs := make(map[string]bool)
 	for i := req.TurnIndex; i < len(td.Turns); i++ {
-		if td.Turns[i].Approval != nil && td.Turns[i].Approval.Kind == "tool_exec" {
-			droppedApprovalIDs[td.Turns[i].Approval.ID] = true
+		for _, ap := range turnApprovalList(td.Turns[i]) {
+			if isMidTurnApprovalKind(ap.Kind) {
+				droppedApprovalIDs[ap.ID] = true
+			}
 		}
 	}
 	if len(droppedApprovalIDs) > 0 {

@@ -1,5 +1,5 @@
 <!--
-  All goals, in the centre (DECISIONS I-2650). The header's "Goals" opens it;
+  All goals, in the centre (DECISIONS I-2650). The rail's "Goals" entry opens it;
   a row opens that goal's page. This file reads the store; GoalList takes
   what it shows as props.
 -->
@@ -29,5 +29,6 @@
 	{titles}
 	{machineNames}
 	onOpenGoal={(g) => workspaceStore.openGoal(g.lead_thread_id, { machine: g.machine })}
+	onNewGoal={workspaceStore.goalsSupported ? () => workspaceStore.openStartGoalDialog() : undefined}
 	onReserve={(percent) => workspaceStore.setUsageReserve(percent)}
 />

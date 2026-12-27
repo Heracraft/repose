@@ -49,8 +49,9 @@ type cliRunSpec struct {
 	Mentions          []string
 	Attachments       []AttachmentRef
 	Skills            []ResolvedSkillRef
-	SurfaceHint       string // Repose Workspace rendering hint injected only by repose-workspace (I-2350)
-	InlineSurfaceHint bool   // true on Turn 1 / fresh session for harnesses without native system-prompt append
+	SurfaceHint       string   // Repose Workspace rendering hint injected only by repose-workspace (I-2350)
+	InlineSurfaceHint bool     // true on Turn 1 / fresh session for harnesses without native system-prompt append
+	ExtraEnv          []string // KEY=VAL pairs injected into child agent process env (REPOSE_THREAD_ID, REPOSE_GOAL_LEAD, etc.)
 }
 
 func (s cliRunSpec) resolvePriorContext() string {
@@ -315,7 +316,9 @@ func formatPromptWithAttachments(prompt string, mentions []string, atts []Attach
 	return fmt.Sprintf("Attached files:\n- %s\n\n%s", strings.Join(paths, "\n- "), base)
 }
 
-func buildClaudeStreamInputMessage(prompt string, imageAtts []AttachmentRef) []byte {
+// buildClaudeStreamInputMessage writes one user message for Claude's stdin. With
+// an id, Claude repeats that id on stdout when it reads the message.
+func buildClaudeStreamInputMessage(prompt string, imageAtts []AttachmentRef, id ...string) []byte {
 	if strings.TrimSpace(prompt) == "" && len(imageAtts) > 0 {
 		prompt = "Please inspect the attached image."
 	}
@@ -362,6 +365,9 @@ func buildClaudeStreamInputMessage(prompt string, imageAtts []AttachmentRef) []b
 			"role":    "user",
 			"content": blocks,
 		},
+	}
+	if len(id) > 0 {
+		envelope["uuid"] = id[0]
 	}
 	b, _ := json.Marshal(envelope)
 	return b
@@ -576,6 +582,14 @@ func buildClaudeSetPermissionModeRequest(requestID string, access AccessMode) []
 // invocation for all 6 CLIs (including effort, multi-turn resume, attachments,
 // true YOLO flags, and Claude's live bidirectional stdio permission protocol).
 func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
+	inv := buildStructuredAgentCommandCore(spec)
+	if len(spec.ExtraEnv) > 0 {
+		inv.Env = append(append([]string(nil), inv.Env...), spec.ExtraEnv...)
+	}
+	return inv
+}
+
+func buildStructuredAgentCommandCore(spec cliRunSpec) cliInvocation {
 	agent := spec.Agent
 	if agent == "" {
 		agent = AgentClaude
@@ -595,6 +609,7 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 			"-p",
 			"--input-format", "stream-json",
 			"--output-format", "stream-json",
+			"--replay-user-messages",
 			"--verbose",
 		}
 		if isSafeModelArg(spec.Model) {
@@ -690,13 +705,19 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 			effectivePrompt, inlineApplied = prependInlineSurfaceHint(effectivePrompt, spec.SurfaceHint)
 		}
 		modelTrimmed := strings.TrimSpace(spec.Model)
+		// agy rejects --effort on Orchestrator models ("does not support --effort")
+		// and rejects --effort when --model already has an effort suffix ("conflicts with --effort").
+		// When an effort-suffixed model is paired with a different explicit effort
+		// (for example delegate_task inheriting gemini-4-neon-high with effort="low"),
+		// strip the embedded suffix and pass --effort so CLI fallback matches ACP.
+		baseModel, embeddedEff, hasEmbeddedEffort := parseAgyEffortVariant(modelTrimmed)
+		if hasEmbeddedEffort && effort != "" && effort != embeddedEff && !isAgyOrchestratorModel(modelTrimmed) {
+			modelTrimmed = baseModel
+			hasEmbeddedEffort = false
+		}
 		if isSafeModelArg(modelTrimmed) {
 			args = append(args, "--model", modelTrimmed)
 		}
-		// agy 1.5.20 rejects --effort on Orchestrator models ("does not support --effort"),
-		// rejects --effort when --model already has an effort suffix ("conflicts with --effort"),
-		// and uses "xhigh" (not "max") for highest effort.
-		_, _, hasEmbeddedEffort := parseAgyEffortVariant(modelTrimmed)
 		if effort != "" && !isAgyOrchestratorModel(modelTrimmed) && !hasEmbeddedEffort {
 			agyEffort := string(effort)
 			if effort == EffortMax {

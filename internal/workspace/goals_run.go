@@ -2,10 +2,14 @@ package workspace
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,18 +27,16 @@ const (
 	goalRestartedNote = "Goal goes on after a restart"
 	goalNudgeNote     = "Repose asked it to go on"
 
-	goalTellResumed   = "resumed"
-	goalTellRestarted = "restarted"
-	goalTellNudge     = "nudge"
-	goalTellRecap     = "recap"
+	goalTellResumed    = "resumed"
+	goalTellRestarted  = "restarted"
+	goalTellNudge      = "nudge"
+	goalTellRecap      = "recap"
+	goalTellPostFinish = "post_finish"
 
-	// goalHopReset is how long after a report the lead's chain starts anew:
-	// guestd counts the report's hop once its delivery has returned.
-	goalHopReset = time.Second
 	// goalNudgeAfter and goalAlertAfter are how long a goal with open steps has
 	// nothing running before the lead is asked to go on, and before the person
 	// hears of it.
-	goalNudgeAfter = 30 * time.Second
+	goalNudgeAfter = 60 * time.Second
 	goalAlertAfter = 90 * time.Second
 	// goalRestartDelay is how long after a start the cut goals go on.
 	goalRestartDelay = 5 * time.Second
@@ -46,7 +48,7 @@ const (
 // isDaemonNote reports whether a turn's words are the daemon's alone, so its
 // prompt is empty and the note stands in its place.
 func isDaemonNote(note string) bool {
-	return note == continueTurnNote || note == goalResumedNote || note == goalRestartedNote || note == goalNudgeNote
+	return note == continueTurnNote || note == goalResumedNote || note == goalRestartedNote || note == goalNudgeNote || note == goalChangedNote
 }
 
 // goalStall is what the watch knows about a goal in which nothing runs.
@@ -58,34 +60,65 @@ type goalStall struct {
 
 // ---------- the chain of reports ----------
 
-// restartGoalChain tells guestd that the lead's turn starts a new chain of
-// messages. guestd counts each delivery as a hop and refuses the seventh, so
-// that two agents cannot talk for ever; a lead that hears from its own workers
-// would run into that after three reports. What bounds a goal is the relay's
-// messages and spawns an hour, the pause and the reserve.
+// isGoalInternalToLead reports whether origin came from another thread of the
+// same goal and targets that goal's lead thread.
+func (r *ThreadRunner) isGoalInternalToLead(machine, threadID string, origin *PeerOrigin) bool {
+	if origin == nil || strings.TrimSpace(origin.FromThreadID) == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	lead, ok := r.summaryLocked(threadKey(machine, threadID))
+	from, known := r.summaryLocked(threadKey(machine, origin.FromThreadID))
+	return ok && known && lead.GoalLead == threadID && from.GoalLead == threadID
+}
+
+// restartGoalChain immediately resets the lead's relay hop chain when a
+// goal-internal message starts a turn on the lead (no racy delay, AX-9).
+// Combined with WorkspaceDeliverResponse.ResetHop on direct delivery, fast
+// models never race guestd's MaxHops counter.
 func (r *ThreadRunner) restartGoalChain(machine, threadID, turnID string, origin *PeerOrigin) {
 	if origin == nil {
 		return
 	}
-	time.AfterFunc(goalHopReset, func() {
-		k := threadKey(machine, threadID)
-		r.mu.Lock()
-		act := r.active[k]
-		lead, ok := r.summaryLocked(k)
-		from, known := r.summaryLocked(threadKey(machine, origin.FromThreadID))
-		own := ok && known && lead.GoalLead == threadID && from.GoalLead == threadID &&
-			act != nil && act.turnID == turnID && !r.closed
-		r.mu.Unlock()
-		if own && r.tellOnce(machine, threadID, "hops-"+turnID) {
-			r.notifyRelayTurn(machine, threadID, "prompt", "working", "")
-		}
-	})
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	act := r.active[k]
+	lead, ok := r.summaryLocked(k)
+	from, known := r.summaryLocked(threadKey(machine, origin.FromThreadID))
+	own := ok && known && lead.GoalLead == threadID && from.GoalLead == threadID &&
+		act != nil && act.turnID == turnID && !r.closed
+	r.mu.Unlock()
+	if own && r.tellOnce(machine, threadID, "hops-"+turnID) {
+		r.notifyRelayTurn(machine, threadID, "prompt", "working", "")
+	}
+}
+
+// recordGoalReportToLeadLocked structurally records that a goal thread sent a
+// direct (non-wake) message to its goal's lead during its current/latest turn
+// (AX-11), so emptyGoalWakeLocked does not rely solely on scraping tool labels.
+func (r *ThreadRunner) recordGoalReportToLeadLocked(td *ThreadDetail, origin *PeerOrigin) {
+	if td == nil || origin == nil || origin.IsWake || strings.TrimSpace(origin.FromThreadID) == "" {
+		return
+	}
+	if td.GoalLead == "" || td.GoalLead != td.ID || origin.FromThreadID == td.ID {
+		return
+	}
+	fromKey := threadKey(td.Machine, origin.FromThreadID)
+	from := r.managed[fromKey]
+	if from == nil || from.GoalLead != td.ID || len(from.Turns) == 0 {
+		return
+	}
+	r.reportedToLead[fromKey] = from.Turns[len(from.Turns)-1].ID
 }
 
 // emptyGoalWakeLocked reports whether the news of an ended turn tells a
 // goal's thread nothing: the lead's own turn ended, or the thread that ended
-// has just sent its report. An error, a question and a turn that ended with no
-// report still wake.
+// already sent its report to the lead during that turn. An error, a question
+// and a turn that ended with no report still wake.
 func (r *ThreadRunner) emptyGoalWakeLocked(td *ThreadDetail, origin *PeerOrigin) bool {
 	if origin == nil || !origin.IsWake || origin.WakeKind != relay.KindTurnEnded || td.GoalLead == "" {
 		return false
@@ -99,11 +132,18 @@ func (r *ThreadRunner) emptyGoalWakeLocked(td *ThreadDetail, origin *PeerOrigin)
 	if td.GoalLead == origin.FromThreadID && td.ID != td.GoalLead {
 		return true
 	}
-	from := r.managed[threadKey(td.Machine, origin.FromThreadID)]
+	fromKey := threadKey(td.Machine, origin.FromThreadID)
+	from := r.managed[fromKey]
 	if from == nil || from.GoalLead == "" || len(from.Turns) == 0 {
 		return false
 	}
 	last := from.Turns[len(from.Turns)-1]
+	// Structural check (AX-11): if this worker already delivered an agent_send
+	// message to the goal lead during its latest turn, suppress the redundant
+	// turn_ended wake regardless of trailing cleanup commands or tool label format.
+	if td.ID == td.GoalLead && r.reportedToLead[fromKey] == last.ID {
+		return true
+	}
 	if !endsWithReport(last) {
 		return false // it went on working after it wrote, or never wrote
 	}
@@ -169,7 +209,7 @@ func (r *ThreadRunner) tellLead(ctx context.Context, machine, lead, tell, note s
 		r.mu.Unlock()
 		return
 	}
-	if rec.Tell == "" || rec.Tell == goalTellRecap {
+	if rec.Tell == "" || rec.Tell == goalTellRecap || rec.Tell == goalTellPostFinish {
 		rec.Tell, rec.toldIn = tell, ""
 	}
 	busy := r.active[k] != nil
@@ -183,7 +223,7 @@ func (r *ThreadRunner) tellLead(ctx context.Context, machine, lead, tell, note s
 // goalTellWordsLocked is what the lead reads for a note that is not the brief
 // and not the goal's new words.
 func (r *ThreadRunner) goalTellWordsLocked(rec *goalRecord, cmd, lead string) (text, note string) {
-	show := "Run `" + cmd + " show --thread " + lead + "` to read the goal, your steps and what was decided."
+	show := "Run `" + cmd + " show --pretty --thread " + lead + "` to read the goal, your steps and what was decided."
 	switch rec.Tell {
 	case goalTellResumed:
 		return "[Repose] The person stopped you and has now resumed the goal. " + show + " Then go on with it.", goalResumedNote
@@ -197,17 +237,24 @@ func (r *ThreadRunner) goalTellWordsLocked(rec *goalRecord, cmd, lead string) (t
 		return "[Repose] Nothing runs in this goal and steps are open. " + show +
 			" Go on with the next one. If you need the person, ask with your question tool. If a step cannot be done, mark it blocked and say in note what it needs.", goalNudgeNote
 	case goalTellRecap:
-		return "[Repose] Your context was compacted. You lead a goal in this thread. " + show +
-			" Report with steps, decide and finish, mark a step done only with proof you checked, and leave the work of a big step to a worker.", ""
+		return "[Repose] Your context was compacted or reset. You lead a goal in this thread. " + show +
+			" Report with steps, step, now, decide and finish, mark a step done only with proof you checked, and leave the work of a big step to a worker. To expand a goal, append step(s) with `" + cmd + ` step --title "..." --state doing` + "` and finish again.", ""
+	case goalTellPostFinish:
+		if rec.Goal.FinishedAt == "" {
+			return "", ""
+		}
+		return "[Repose] This goal is finished. If the person asks to expand or add more work, append new step(s) with `" + cmd + ` step --title "..." --state doing` + "` (which reopens the goal automatically), complete them with proof, and run finish again. If they ask a follow-up question without asking for new work, answer concisely without touching steps so the finished state stays intact.", ""
 	}
 	return "", ""
 }
 
 // recapGoalLocked owes the lead a short reminder once its context has been
-// compacted: the brief went with the context, the goal did not.
+// compacted or reset (FreshSession / agent switch): the brief went with the
+// context, the goal did not. Persists asynchronously so a restart keeps it (AX-13).
 func (r *ThreadRunner) recapGoalLocked(machine, threadID string) {
 	if rec := r.goals[threadKey(machine, threadID)]; rec != nil && rec.Tell == "" && rec.Goal.FinishedAt == "" {
 		rec.Tell, rec.toldIn = goalTellRecap, ""
+		go r.saveGoal(machine, threadID)
 	}
 }
 
@@ -321,7 +368,14 @@ func (r *ThreadRunner) watchGoalStalls(ctx context.Context, now time.Time) {
 		}
 		quiet := now.Sub(st.since)
 		open := len(rec.Goal.Steps) - done
-		if quiet >= r.goalNudgeAfter && st.nudged != done+1 && !st.alerted && (open == 0 || open > blocked) {
+		// Never nudge or alert when every published step is already done (AX-7).
+		if len(rec.Goal.Steps) > 0 && open == 0 {
+			st.since, st.alerted = time.Time{}, false
+			continue
+		}
+		leadSum, _ := r.summaryLocked(k)
+		// Never auto-nudge an errored lead into crashing again (AX-8); still alert after goalAlertAfter.
+		if leadSum.Status != "error" && quiet >= r.goalNudgeAfter && st.nudged != done+1 && !st.alerted && (open == 0 || open > blocked) {
 			st.nudged = done + 1
 			st.since = now
 			nudge = append(nudge, rec.Goal.LeadThreadID)
@@ -362,16 +416,19 @@ func (r *ThreadRunner) inOpenGoal(machine, threadID string) bool {
 // ---------- proof ----------
 
 var (
-	proofCommitRe = regexp.MustCompile(`\b[0-9a-f]{7,40}\b`)
-	proofURLRe    = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
-	proofPRRe     = regexp.MustCompile(`(?i)(?:^|\s|\(|pr\s?|pull request\s?)#(\d{1,7})\b`)
+	proofCommitRe    = regexp.MustCompile(`\b[0-9a-f]{7,40}\b`)
+	proofURLRe       = regexp.MustCompile(`https?://[^\s<>"'` + "`" + `]+`)
+	proofPRRe        = regexp.MustCompile(`(?i)(?:^|\s|\(|pr\s?|pull request\s?)#(\d{1,7})\b`)
+	proofHashLineRe  = regexp.MustCompile(`^(.*?)(#L\d+(?:-L?\d+)?)$`)
+	proofColonLineRe = regexp.MustCompile(`^(.*?)(:\d+(?:-\d+)?(?::\d+)?)$`)
 )
 
 // checkGoalProofs reads the proof of each done step and leaves what the person
-// can open: a commit this project has, a pull request, a URL, or a file that
-// changed since the goal began. What else the lead wrote there becomes the
-// step's note. Proof that names none of them is refused: "tests pass" is a
-// claim, and the page would show it as evidence.
+// can open: a commit from this goal, a pull request (resolved to its canonical
+// GitHub/GitLab URL when origin matches), a URL, a file changed or deleted since
+// the goal began (preserving :line / #L anchors), or a non-code verification
+// proof prefixed with verified:, report:, or decision:. What else the lead wrote
+// there becomes the step's note.
 func (r *ThreadRunner) checkGoalProofs(ctx context.Context, machine, lead string, steps []GoalStepInput) error {
 	r.mu.Lock()
 	rec := r.goals[threadKey(machine, lead)]
@@ -380,6 +437,7 @@ func (r *ThreadRunner) checkGoalProofs(ctx context.Context, machine, lead string
 		return nil
 	}
 	began := parseRFC3339(rec.Goal.CreatedAt)
+	base := rec.Base
 	known := make(map[string]bool, len(rec.Goal.Steps))
 	for _, s := range rec.Goal.Steps {
 		if s.State == "done" {
@@ -392,6 +450,10 @@ func (r *ThreadRunner) checkGoalProofs(ctx context.Context, machine, lead string
 		if ok && sum.Worktree != "" && !slices.Contains(dirs, sum.Worktree) {
 			dirs = append(dirs, sum.Worktree)
 		}
+	}
+	homeDir := ""
+	if r.scanner != nil {
+		homeDir = r.scanner.homeDir
 	}
 	r.mu.Unlock()
 	if root := r.fleet.LocalRepo(); root != "" && !slices.Contains(dirs, root) {
@@ -406,10 +468,10 @@ func (r *ThreadRunner) checkGoalProofs(ctx context.Context, machine, lead string
 		if !strings.EqualFold(strings.TrimSpace(s.State), "done") || proof == "" || known[proof] {
 			continue
 		}
-		found := findProof(ctx, proof, dirs, began)
+		found := findProof(ctx, proof, dirs, began, base, homeDir)
 		if found == "" {
 			title, _ := oneLine(s.Title)
-			return refuseGoal("The proof of step %q names nothing the person can open. Give one commit id this project has, one pull request, one URL, or the path of a file that changed since the goal began. Put anything else in note.", title)
+			return refuseGoal("The proof of step %q names nothing verifiable. Give a commit from this goal, a pull request, a URL, a file changed or deleted since the goal began, or start a non-code proof with verified:, report:, or decision:. Put anything else in note.", title)
 		}
 		if found != proof && strings.TrimSpace(s.Note) == "" && len(strings.Fields(proof)) > 2 {
 			s.Note = cutRunes(proof, maxGoalNote)
@@ -419,45 +481,236 @@ func (r *ThreadRunner) checkGoalProofs(ctx context.Context, machine, lead string
 	return nil
 }
 
-func findProof(ctx context.Context, proof string, dirs []string, began time.Time) string {
+func findProof(ctx context.Context, proof string, dirs []string, began time.Time, base, homeDir string) string {
+	if nonCode := parseNonCodeProof(proof); nonCode != "" {
+		return nonCode
+	}
 	if u := proofURLRe.FindString(proof); u != "" {
 		return strings.TrimRight(u, ".,;)")
 	}
 	for _, sha := range proofCommitRe.FindAllString(strings.ToLower(proof), 8) {
 		for _, dir := range dirs {
 			if out, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "--short", sha+"^{commit}"); err == nil {
+				if isAncientPreGoalCommit(ctx, dir, sha, base, began) {
+					continue
+				}
 				return strings.TrimSpace(out)
 			}
 		}
 	}
 	if m := proofPRRe.FindStringSubmatch(proof); m != nil {
+		for _, dir := range dirs {
+			if remote, err := runGit(ctx, dir, "remote", "get-url", "origin"); err == nil {
+				if canonical := prURLForRemote(strings.TrimSpace(remote), m[1]); canonical != "" {
+					return canonical
+				}
+			}
+		}
 		return "#" + m[1]
 	}
-	for _, word := range strings.Fields(proof) {
-		word = strings.Trim(word, "`'\"(),;")
-		if i := strings.IndexByte(word, ':'); i > 0 {
-			word = word[:i] // path:line
-		}
-		if word == "" || !strings.ContainsAny(word, "./") {
+	for _, tok := range proofTokens(proof) {
+		pathPart, anchor := splitProofAnchor(tok)
+		if pathPart == "" || !strings.ContainsAny(pathPart, "./") {
 			continue
 		}
-		for _, dir := range dirs {
-			full := word
-			if !filepath.IsAbs(full) {
-				full = filepath.Join(dir, word)
+		candidates := []string{pathPart}
+		if trimmed := strings.TrimRight(pathPart, "."); trimmed != "" && trimmed != pathPart && strings.ContainsAny(trimmed, "./") {
+			candidates = append(candidates, trimmed)
+		}
+		for _, cand := range candidates {
+			for _, dir := range dirs {
+				full := cand
+				if !filepath.IsAbs(full) {
+					full = filepath.Join(dir, cand)
+				}
+				rel, err := filepath.Rel(dir, full)
+				if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+					continue
+				}
+				st, err := os.Stat(full)
+				// A second of slack: the file system's clock and the goal's are read apart.
+				if err == nil && st.Mode().IsRegular() && !st.ModTime().Before(began.Add(-time.Second)) {
+					return rel + anchor
+				}
+				if errors.Is(err, os.ErrNotExist) && isDeletedGitFile(ctx, dir, rel, base) {
+					return rel + anchor
+				}
 			}
-			rel, err := filepath.Rel(dir, full)
-			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-				continue
-			}
-			st, err := os.Stat(full)
-			// A second of slack: the file system's clock and the goal's are read apart.
-			if err == nil && st.Mode().IsRegular() && !st.ModTime().Before(began.Add(-time.Second)) {
-				return rel
+			if filepath.IsAbs(cand) {
+				clean := filepath.Clean(cand)
+				if isAllowedExternalProofPath(clean, homeDir) {
+					if st, err := os.Lstat(clean); err == nil && st.Mode().IsRegular() && !st.ModTime().Before(began.Add(-time.Second)) {
+						return clean + anchor
+					}
+				}
 			}
 		}
 	}
 	return ""
+}
+
+func parseNonCodeProof(proof string) string {
+	low := strings.ToLower(proof)
+	for _, prefix := range []string{"verified:", "report:", "decision:"} {
+		if strings.HasPrefix(low, prefix) {
+			rest := strings.TrimSpace(proof[len(prefix):])
+			if rest == "" {
+				return ""
+			}
+			if u := proofURLRe.FindString(rest); u != "" && strings.TrimRight(u, ".,;)") == strings.TrimRight(rest, ".,;)") {
+				return strings.TrimRight(u, ".,;)")
+			}
+			return cutRunes(prefix+" "+rest, maxGoalProof)
+		}
+	}
+	return ""
+}
+
+func isAncientPreGoalCommit(ctx context.Context, dir, sha, base string, began time.Time) bool {
+	if base == "" || began.IsZero() {
+		return false
+	}
+	if _, err := runGit(ctx, dir, "merge-base", "--is-ancestor", sha+"^{commit}", base); err != nil {
+		return false
+	}
+	tsOut, err := runGit(ctx, dir, "show", "-s", "--format=%ct", sha+"^{commit}")
+	if err != nil {
+		return false
+	}
+	unixSec, err := strconv.ParseInt(strings.TrimSpace(tsOut), 10, 64)
+	if err != nil {
+		return false
+	}
+	return time.Unix(unixSec, 0).Before(began.Add(-5 * time.Second))
+}
+
+// prURLForRemote converts a GitHub or GitLab origin remote URL and PR/MR number
+// into a canonical HTTPS pull/merge request URL, stripping any embedded credentials.
+func prURLForRemote(remoteURL, prNum string) string {
+	raw := strings.TrimSpace(remoteURL)
+	if raw == "" || prNum == "" {
+		return ""
+	}
+	var host, repoPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		host = strings.ToLower(u.Hostname())
+		repoPath = u.Path
+	} else if at := strings.IndexByte(raw, '@'); at >= 0 {
+		rest := raw[at+1:]
+		h, p, ok := strings.Cut(rest, ":")
+		if !ok || h == "" || p == "" {
+			return ""
+		}
+		host = strings.ToLower(strings.TrimSpace(h))
+		repoPath = p
+	} else {
+		return ""
+	}
+	repoPath = strings.Trim(strings.TrimSuffix(strings.TrimSpace(repoPath), ".git"), "/")
+	if repoPath == "" || !strings.Contains(repoPath, "/") || strings.Contains(repoPath, "..") || strings.ContainsAny(repoPath, " \t\r\n") {
+		return ""
+	}
+	switch {
+	case host == "github.com":
+		return fmt.Sprintf("https://%s/%s/pull/%s", host, repoPath, prNum)
+	case host == "gitlab.com" || strings.HasPrefix(host, "gitlab."):
+		return fmt.Sprintf("https://%s/%s/-/merge_requests/%s", host, repoPath, prNum)
+	default:
+		return ""
+	}
+}
+
+// proofTokens splits proof into candidate file tokens while keeping quoted
+// paths containing spaces intact (including any immediately attached :line or #L anchor).
+func proofTokens(proof string) []string {
+	var out []string
+	i, n := 0, len(proof)
+	for i < n {
+		for i < n && (proof[i] == ' ' || proof[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if q := proof[i]; q == '"' || q == '\'' || q == '`' {
+			i++
+			start := i
+			for i < n && proof[i] != q {
+				i++
+			}
+			tok := proof[start:i]
+			if i < n && proof[i] == q {
+				i++
+			}
+			// Keep an anchor attached immediately after closing quote, e.g. "my file.md":10-20.
+			if i < n && (proof[i] == ':' || proof[i] == '#') {
+				aStart := i
+				for i < n && proof[i] != ' ' && proof[i] != '\t' && proof[i] != ',' && proof[i] != ';' && proof[i] != ')' {
+					i++
+				}
+				tok += proof[aStart:i]
+			}
+			if tok = strings.TrimSpace(tok); tok != "" {
+				out = append(out, tok)
+			}
+			continue
+		}
+		start := i
+		for i < n && proof[i] != ' ' && proof[i] != '\t' {
+			i++
+		}
+		tok := strings.Trim(proof[start:i], "`'\"(),;")
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func splitProofAnchor(tok string) (pathPart, anchor string) {
+	if m := proofHashLineRe.FindStringSubmatch(tok); m != nil {
+		return m[1], m[2]
+	}
+	if m := proofColonLineRe.FindStringSubmatch(tok); m != nil {
+		return m[1], m[2]
+	}
+	return strings.TrimRight(tok, ":"), ""
+}
+
+func isDeletedGitFile(ctx context.Context, dir, rel, base string) bool {
+	if out, err := runGit(ctx, dir, "status", "--porcelain", "--", rel); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			if len(line) >= 2 && (line[0] == 'D' || line[1] == 'D') {
+				return true
+			}
+		}
+	}
+	if base != "" {
+		if out, err := runGit(ctx, dir, "diff", "--name-status", "--diff-filter=D", base, "HEAD", "--", rel); err == nil && strings.TrimSpace(out) != "" {
+			return true
+		}
+	}
+	if out, err := runGit(ctx, dir, "diff", "--name-status", "--diff-filter=D", "HEAD", "--", rel); err == nil && strings.TrimSpace(out) != "" {
+		return true
+	}
+	return false
+}
+
+func isAllowedExternalProofPath(clean, homeDir string) bool {
+	if strings.HasPrefix(clean, "/tmp/") || strings.HasPrefix(clean, "/home/dev/.gemini/") {
+		return true
+	}
+	if homeDir != "" {
+		gem := filepath.Join(filepath.Clean(homeDir), ".gemini") + string(os.PathSeparator)
+		if strings.HasPrefix(clean, gem) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkoutHead is the commit a checkout is at, or "" when it has none.
@@ -472,16 +725,33 @@ func checkoutHead(ctx context.Context, dir string) string {
 	return strings.TrimSpace(out)
 }
 
-// goalRange is the checkout of a goal's lead and the commit it began at.
-func (r *ThreadRunner) goalRange(machine, lead string) (dir, base string, err error) {
+// goalChangeTargets returns the lead checkout, base commit, step commit proofs,
+// and active worker worktree paths so handleGoalChanges can inspect PR branches
+// and in-flight worker worktrees when the lead checkout HEAD equals base (AX-3).
+func (r *ThreadRunner) goalChangeTargets(machine, lead string) (leadDir, base string, stepSHAs, workerDirs []string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rec := r.goals[threadKey(machine, lead)]
 	if rec == nil {
-		return "", "", errGoalNotFound
+		return "", "", nil, nil, errGoalNotFound
 	}
-	sum, _ := r.summaryLocked(threadKey(machine, lead))
-	return sum.Worktree, rec.Base, nil
+	leadSum, _ := r.summaryLocked(threadKey(machine, lead))
+	leadDir = leadSum.Worktree
+	base = rec.Base
+	for _, s := range rec.Goal.Steps {
+		if isCommitSHA(strings.TrimSpace(s.Proof)) && !slices.Contains(stepSHAs, strings.TrimSpace(s.Proof)) {
+			stepSHAs = append(stepSHAs, strings.TrimSpace(s.Proof))
+		}
+	}
+	for _, id := range rec.Goal.ThreadIDs {
+		if id == lead {
+			continue
+		}
+		if sum, ok := r.summaryLocked(threadKey(machine, id)); ok && sum.Worktree != "" && sum.Worktree != leadDir && !slices.Contains(workerDirs, sum.Worktree) {
+			workerDirs = append(workerDirs, sum.Worktree)
+		}
+	}
+	return leadDir, base, stepSHAs, workerDirs, nil
 }
 
 // checkoutBranch is the branch a checkout is on, or "" on none.

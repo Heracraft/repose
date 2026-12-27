@@ -67,6 +67,7 @@ func (g *goalRig) start() {
 	})
 	g.srv.runner.streamStepDelay = time.Millisecond
 	g.srv.runner.goalStagger = 0
+	g.srv.runner.models = nil
 	g.m = g.srv.fleet.LocalSlug()
 	g.t.Cleanup(g.srv.Close)
 }
@@ -236,8 +237,24 @@ func TestAGoalGivesItsLeadTheBriefOnce(t *testing.T) {
 		t.Fatalf("the lead did not get its brief and the goal")
 	}
 	// Counted with the longest command a daemon prints: its own path and address.
-	if n := len(strings.Fields(goalBrief("/usr/local/bin/repose-workspace goal --addr 127.0.0.1:4173", lead, relaymcp.ToolDelegate))); n >= 480 {
+	fullBrief := goalBrief("/usr/local/bin/repose-workspace goal --addr 127.0.0.1:4173", lead, relaymcp.ToolDelegate, nil)
+	if n := len(strings.Fields(fullBrief)); n >= 480 {
 		t.Fatalf("the brief has %d words", n)
+	}
+	for _, want := range []string{
+		"Leave finished workers open under the goal",
+		`step --title "..." --state doing`,
+		"without touching steps so the finished state stays intact",
+	} {
+		if !strings.Contains(fullBrief, want) {
+			t.Fatalf("brief missing %q", want)
+		}
+	}
+	if b := goalBrief("repose-workspace goal", lead, relaymcp.ToolDelegate, &GoalWorkers{Agent: AgentClaude, Model: "claude-haiku-5-5", Effort: EffortLow}); !strings.Contains(b, "Worker default:") {
+		t.Fatalf("brief missing worker default note")
+	}
+	if b := goalBrief("repose-workspace goal", lead, relaymcp.ToolDelegate, &GoalWorkers{Agent: AgentClaude, Model: "claude-haiku-5-5", Strict: true}); !strings.Contains(b, "Worker policy (strict):") {
+		t.Fatalf("brief missing strict worker policy note")
 	}
 
 	g.say(lead, "how is it going")
@@ -246,21 +263,34 @@ func TestAGoalGivesItsLeadTheBriefOnce(t *testing.T) {
 		t.Fatalf("the brief went out a second time")
 	}
 
-	// New words reach the lead with its next turn, and start none.
+	// New words on an active, unpaused, idle goal wake the lead immediately (AX-12).
 	edited := g.goal("PATCH", "/goals/"+lead, map[string]string{"text": "Make the parser twice as fast"})
-	if edited.Text != "Make the parser twice as fast" || len(g.thread(lead).Turns) != 2 {
-		t.Fatalf("edit: %q, %d turns", edited.Text, len(g.thread(lead).Turns))
+	if edited.Text != "Make the parser twice as fast" {
+		t.Fatalf("edit: %q", edited.Text)
 	}
-	g.say(lead, "go on")
 	td = g.ran(lead, 3)
 	third := g.c.call(2).Text
-	if !strings.Contains(third, "twice as fast") || !strings.Contains(third, "go on") || td.Turns[2].Prompt != "go on" || td.Turns[2].SystemNote != goalChangedNote {
-		t.Fatalf("the lead was not told the new words")
+	if !strings.Contains(third, "twice as fast") || td.Turns[2].Prompt != "" || td.Turns[2].SystemNote != goalChangedNote {
+		t.Fatalf("the idle lead did not wake with the new words: turn=%+v text=%q", td.Turns[2], third)
 	}
 	g.say(lead, "and now")
 	g.ran(lead, 4)
 	if strings.Contains(g.c.call(3).Text, "twice as fast") {
 		t.Fatalf("the new words went out a second time")
+	}
+
+	// While paused, editing text waits for the next turn without auto-waking.
+	g.goal("POST", "/goals/"+lead+"/pause", nil)
+	g.goal("PATCH", "/goals/"+lead, map[string]string{"text": "Make the parser three times as fast"})
+	time.Sleep(50 * time.Millisecond)
+	if len(g.thread(lead).Turns) != 4 {
+		t.Fatalf("paused edit started a turn: %d turns", len(g.thread(lead).Turns))
+	}
+	g.say(lead, "go on")
+	td = g.ran(lead, 5)
+	fifth := g.c.call(4).Text
+	if !strings.Contains(fifth, "three times as fast") || !strings.Contains(fifth, "go on") || td.Turns[4].Prompt != "go on" || td.Turns[4].SystemNote != goalChangedNote {
+		t.Fatalf("the paused lead was not told the new words on its next turn")
 	}
 }
 
@@ -422,11 +452,16 @@ func TestAGoalKeepsTheLinksItsLeadNames(t *testing.T) {
 	if got := g.goal("PUT", path, put(nil)).Links; len(got) != 1 {
 		t.Fatalf("links after a write without them: %+v", got)
 	}
+	// Up to maxGoalLinks (6) are accepted; maxGoalLinks+1 is refused.
+	six := slices.Repeat([]GoalLink{page}, maxGoalLinks)
+	if got := g.goal("PUT", path, put(six)).Links; len(got) != maxGoalLinks {
+		t.Fatalf("links after maxGoalLinks write: %+v", got)
+	}
 	for _, bad := range [][]GoalLink{
 		{{Label: "", URL: page.URL}},
 		{{Label: "run", URL: "javascript:alert(1)"}},
 		{{Label: "file", URL: "/home/dev/a.html"}},
-		{page, page, page, page},
+		slices.Repeat([]GoalLink{page}, maxGoalLinks+1),
 	} {
 		g.refused("PUT", path, put(bad))
 	}
@@ -842,22 +877,47 @@ func TestWorkAfterTheFinishOpensTheGoalAgain(t *testing.T) {
 	g := newGoalRig(t)
 	lead := g.startGoal("finish, then more")
 	worker := g.spawn(lead)
-	g.finish(lead)
+	g.goal("PUT", "/goals/"+lead+"/steps", steps(GoalStepInput{Title: "only", State: "done", Proof: "https://example.com/c/1"}))
+	g.goal("POST", "/goals/"+lead+"/finish", map[string]string{"now": "done", "tested": "go test", "left_out": "none"})
 
-	// The person asks for more: the goal is open, and a worker's ended turn wakes the lead.
-	g.say(lead, "one more thing")
-	g.ran(lead, 2)
-	if goal := g.goal("GET", "/goals/"+lead, nil); goal.FinishedAt != "" {
-		t.Fatal("the goal still says finished after the person asked for more")
+	// A casual user follow-up does NOT wipe finished_at, tested, or left_out (AX-7),
+	// and delivers the one-shot post-finish guidance without adding a system note.
+	g.say(lead, "quick question: why SQLite?")
+	td := g.ran(lead, 2)
+	if td.Turns[1].Prompt != "quick question: why SQLite?" || td.Turns[1].SystemNote != "" {
+		t.Fatalf("post-finish follow-up turn: %+v", td.Turns[1])
+	}
+	if callText := g.c.call(1).Text; !strings.Contains(callText, "This goal is finished") || !strings.Contains(callText, `step --title "..." --state doing`) || !strings.Contains(callText, "quick question: why SQLite?") {
+		t.Fatalf("post-finish guidance missing: %q", callText)
+	}
+	if goal := g.goal("GET", "/goals/"+lead, nil); goal.FinishedAt == "" || goal.Tested != "go test" || goal.LeftOut != "none" {
+		t.Fatalf("casual follow-up wiped finished metadata: %+v", goal)
+	}
+	// A second follow-up on the finished goal does not repeat the guidance.
+	g.say(lead, "one more question")
+	g.ran(lead, 3)
+	if callText := g.c.call(2).Text; callText != "one more question" {
+		t.Fatalf("post-finish guidance repeated: %q", callText)
+	}
+
+	// Publishing an open step reopens the goal so a worker's ended turn wakes the lead.
+	g.goal("PATCH", "/goals/"+lead+"/step", map[string]any{"title": "follow-up fix", "state": "todo"})
+	if goal := g.goal("GET", "/goals/"+lead, nil); goal.FinishedAt != "" || goal.Tested != "" || goal.LeftOut != "" {
+		t.Fatalf("open step did not reopen finished goal: %+v", goal)
 	}
 	g.turnEnded(lead, worker)
-	g.ran(lead, 3)
+	g.ran(lead, 4)
 
-	// A new worker opens it too.
+	// A new worker joining opens it too, and suppresses any armed post-finish reminder.
 	g.finish(lead)
 	g.spawn(lead)
 	if goal := g.goal("GET", "/goals/"+lead, nil); goal.FinishedAt != "" {
 		t.Fatal("the goal still says finished after a new worker joined")
+	}
+	g.say(lead, "carry on")
+	g.ran(lead, 5)
+	if strings.Contains(g.c.call(4).Text, "This goal is finished") {
+		t.Fatalf("reopened goal still received post-finish reminder: %q", g.c.call(4).Text)
 	}
 }
 
@@ -881,6 +941,8 @@ func TestWhatThePersonTypedRunsWhenTheLimitLiftsInAPausedGoal(t *testing.T) {
 func TestASlashCommandGoesOutBareAndTheGoalsNoteWaits(t *testing.T) {
 	g := newGoalRig(t)
 	lead := g.startGoal("old words")
+	// Pause first so PATCH queues the note for the next turn without auto-waking (AX-12).
+	g.goal("POST", "/goals/"+lead+"/pause", nil)
 	g.goal("PATCH", "/goals/"+lead, map[string]string{"text": "brand new words"})
 	g.say(lead, "/review the diff")
 	td := g.ran(lead, 2)
@@ -1330,5 +1392,255 @@ func TestAHeldTurnEndedWakeIsDroppedOnceTheGoalIsFinished(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if td := g.thread(lead); prompts(td) != "finish with a wake in the queue|report" || len(td.Queue) != 0 || td.GoalHold != "" {
 		t.Fatalf("ran %q, %d queued, goal_hold %q", prompts(td), len(td.Queue), td.GoalHold)
+	}
+}
+
+// ---------- UX-20, UX-22, AX-4, AX-5, AX-6 ----------
+
+func TestRemovedWorkerWorktreeCommitFallback(t *testing.T) {
+	g := newGoalRig(t)
+	repo := filepath.Join(g.dir, "repo")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git(repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(repo, "add", ".")
+	git(repo, "commit", "-q", "-m", "base")
+
+	// Create a sibling worktree, commit on its branch, merge to main, and remove it (Rule 5).
+	wt := filepath.Join(g.dir, "repo-step-1")
+	git(repo, "worktree", "add", "-q", "-b", "step-1", wt)
+	if err := os.WriteFile(filepath.Join(wt, "worker.txt"), []byte("done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(wt, "add", ".")
+	git(wt, "commit", "-q", "-m", "worker step 1")
+	sha := git(wt, "rev-parse", "HEAD")
+	git(repo, "merge", "-q", "--no-ff", "step-1", "-m", "merge step 1")
+	git(repo, "worktree", "remove", wt)
+
+	get := func(path string) (int, GitCommitView) {
+		rec := httptest.NewRecorder()
+		g.srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/machines/"+g.m+path, nil))
+		var c GitCommitView
+		_ = json.Unmarshal(rec.Body.Bytes(), &c)
+		return rec.Code, c
+	}
+
+	// Removed sibling worktree falls back cleanly to repoRoot (UX-20).
+	if code, c := get("/git/commits/" + sha[:7] + "?worktree=" + wt); code != http.StatusOK || c.SHA != sha {
+		t.Fatalf("removed sibling worktree: %d %+v", code, c)
+	}
+
+	// A recorded thread worktree at a custom removed path also falls back to repoRoot.
+	lead := g.startGoal("inspect removed thread wt")
+	customRemoved := filepath.Join(t.TempDir(), "deleted-worker-wt")
+	g.srv.runner.mu.Lock()
+	g.srv.runner.managed[threadKey(g.m, lead)].Worktree = customRemoved
+	g.srv.runner.mu.Unlock()
+	if code, c := get("/git/commits/" + sha[:7] + "?worktree=" + customRemoved); code != http.StatusOK || c.SHA != sha {
+		t.Fatalf("recorded removed thread worktree: %d %+v", code, c)
+	}
+
+	// Malicious or unrelated paths still return 400.
+	for _, bad := range []string{t.TempDir(), "/etc", "../../etc", filepath.Join(g.dir, "repo-step-1/../etc")} {
+		if code, _ := get("/git/commits/" + sha[:7] + "?worktree=" + bad); code != http.StatusBadRequest {
+			t.Fatalf("bad worktree %q: got %d, want 400", bad, code)
+		}
+	}
+}
+
+func TestRenameGoalUpdatesNameAuthoritatively(t *testing.T) {
+	g := newGoalRig(t)
+	lead := g.startGoal("speed up indexing")
+
+	renamed := g.goal("PATCH", "/goals/"+lead, map[string]any{"name": "Index speed"})
+	if renamed.Name != "Index speed" || renamed.Text != "speed up indexing" {
+		t.Fatalf("rename: %+v", renamed)
+	}
+	// Combined name + workers patch works atomically on valid inputs.
+	combined := g.goal("PATCH", "/goals/"+lead, map[string]any{
+		"name":    strings.Repeat("n", maxGoalName),
+		"workers": GoalWorkers{Agent: AgentClaude, Model: "claude-haiku-5-5"},
+	})
+	if len([]rune(combined.Name)) != maxGoalName || combined.Workers == nil || combined.Workers.Model != "claude-haiku-5-5" {
+		t.Fatalf("combined patch: %+v", combined)
+	}
+	// Too-long name fails 400 and does NOT mutate workers.
+	if code, _ := g.call("PATCH", "/goals/"+lead, map[string]any{
+		"name":    strings.Repeat("x", maxGoalName+1),
+		"workers": nil,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("too-long name: %d, want 400", code)
+	}
+	if cur := g.goal("GET", "/goals/"+lead, nil); cur.Workers == nil {
+		t.Fatalf("invalid name partially cleared workers")
+	}
+}
+
+func TestGoalNowStepSettleWorkerAndLiveEndpoint(t *testing.T) {
+	g := newGoalRig(t, "ok", "hang", "ok")
+	lead := g.startGoal("ship incremental cli")
+	idleWorker := g.spawn(lead)
+	busyWorker := g.spawn(lead)
+
+	// Relaxed character caps (AX-5).
+	longName := strings.Repeat("a", 75)
+	longNow := strings.Repeat("b", 300)
+	longTitle := strings.Repeat("c", 150)
+	longNote := strings.Repeat("d", 300)
+	first := g.goal("PUT", "/goals/"+lead+"/steps", PutGoalStepsRequest{
+		Name: &longName,
+		Now:  longNow,
+		Steps: []GoalStepInput{
+			{Title: longTitle, State: "doing", ThreadID: idleWorker, Note: longNote},
+		},
+	})
+	if first.Name != longName || first.Now != longNow || first.Steps[0].Title != longTitle || first.Steps[0].Note != longNote {
+		t.Fatalf("relaxed caps failed: %+v", first)
+	}
+	step1ID := first.Steps[0].ID
+
+	// PATCH /step appends a second step without wiping the first.
+	added := g.goal("PATCH", "/goals/"+lead+"/step", map[string]any{
+		"title": "verify live endpoint",
+		"state": "todo",
+		"now":   "added second step",
+	})
+	if len(added.Steps) != 2 || added.Steps[0].ID != step1ID || added.Now != "added second step" {
+		t.Fatalf("patch append: %+v", added)
+	}
+
+	// PATCH /step by id updates only specified fields (keeps note & thread_id!).
+	patched := g.goal("PATCH", "/goals/"+lead+"/step", map[string]any{
+		"id":    step1ID,
+		"state": "done",
+		"proof": "verified: unit tests pass",
+	})
+	if patched.Steps[0].State != "done" || patched.Steps[0].Proof != "verified: unit tests pass" ||
+		patched.Steps[0].Note != longNote || patched.Steps[0].ThreadID != idleWorker || len(patched.Steps) != 2 {
+		t.Fatalf("patch by id: %+v", patched.Steps)
+	}
+	// Unknown id without title is refused (422).
+	g.refused("PATCH", "/goals/"+lead+"/step", map[string]any{"id": "st-missing", "state": "doing"})
+
+	// Complete step 2 and finish with relaxed tested/left_out (550 chars).
+	g.goal("PATCH", "/goals/"+lead+"/step", map[string]any{
+		"title": "verify live endpoint",
+		"state": "done",
+		"proof": "report: checked JSON schema",
+	})
+	longTested := strings.Repeat("t", 550)
+	finished := g.goal("POST", "/goals/"+lead+"/finish", map[string]string{
+		"now":      "all done",
+		"tested":   longTested,
+		"left_out": strings.Repeat("l", 550),
+	})
+	if finished.FinishedAt == "" || finished.Tested != longTested {
+		t.Fatalf("finish relaxed account: %+v", finished)
+	}
+	// Finishing a goal leaves idle worker threads open and nested under the goal
+	// until the person archives the goal or explicitly calls settle-worker.
+	if g.thread(idleWorker).Settled || g.thread(busyWorker).Settled {
+		t.Fatalf("finish unexpectedly settled worker threads: idle=%v busy=%v", g.thread(idleWorker).Settled, g.thread(busyWorker).Settled)
+	}
+
+	// PATCH /now updates now without clearing finished_at or touching steps!
+	afterNow := g.goal("PATCH", "/goals/"+lead+"/now", map[string]string{"now": "awaiting review"})
+	if afterNow.Now != "awaiting review" || afterNow.FinishedAt == "" || len(afterNow.Steps) != 2 {
+		t.Fatalf("patch now broke finished goal: %+v", afterNow)
+	}
+	// Patching a done step's note on a finished goal keeps finished_at intact.
+	afterNote := g.goal("PATCH", "/goals/"+lead+"/step", map[string]any{"id": step1ID, "note": "updated summary"})
+	if afterNote.FinishedAt == "" || afterNote.Steps[0].Note != "updated summary" {
+		t.Fatalf("patching done step note wiped finished_at: %+v", afterNote)
+	}
+
+	// POST /settle-worker (AX-6): refuses lead, refuses outsider, refuses working worker, settles idle worker.
+	g.refused("POST", "/goals/"+lead+"/settle-worker", map[string]string{"thread_id": lead})
+	outsider, err := g.srv.runner.CreateThread(t.Context(), g.m, CreateThreadRequest{Agent: AgentClaude})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.refused("POST", "/goals/"+lead+"/settle-worker", map[string]string{"thread_id": outsider.ID})
+
+	g.deliver(busyWorker, lead, "hang on this")
+	g.c.hanging()
+	g.refused("POST", "/goals/"+lead+"/settle-worker", map[string]string{"thread_id": busyWorker})
+
+	code, out := g.call("POST", "/goals/"+lead+"/settle-worker", map[string]string{"thread_id": wsPeerID(idleWorker)})
+	if code != http.StatusOK || string(out["settled"]) != "true" {
+		t.Fatalf("settle idle worker: %d %s", code, out["error"])
+	}
+	if !g.thread(idleWorker).Settled {
+		t.Fatalf("idle worker was not settled")
+	}
+	if !slices.Contains(g.goal("GET", "/goals/"+lead, nil).ThreadIDs, idleWorker) {
+		t.Fatalf("settled worker should remain in thread_ids for step inspection")
+	}
+
+	// GET /goals/{lead}?live=1 includes workers_live while default GET omits it (AX-4).
+	_, plainOut := g.call("GET", "/goals/"+lead, nil)
+	if _, has := plainOut["workers_live"]; has {
+		t.Fatalf("plain GET should stay backwards-compatible without workers_live")
+	}
+	code, liveOut := g.call("GET", "/goals/"+lead+"?live=1", nil)
+	if code != http.StatusOK {
+		t.Fatalf("live GET: %d %s", code, liveOut["error"])
+	}
+	var liveWorkers []GoalWorkerLive
+	if err := json.Unmarshal(liveOut["workers_live"], &liveWorkers); err != nil || len(liveWorkers) != 3 {
+		t.Fatalf("workers_live: %v %s", err, liveOut["workers_live"])
+	}
+	foundSettled := false
+	foundWorking := false
+	for _, w := range liveWorkers {
+		if w.ThreadID == idleWorker && w.Settled {
+			foundSettled = true
+		}
+		if w.ThreadID == busyWorker && w.Status == "working" {
+			foundWorking = true
+		}
+	}
+	if !foundSettled || !foundWorking {
+		t.Fatalf("unexpected workers_live: %+v", liveWorkers)
+	}
+}
+
+func TestGoalThreadExtraEnvInjection(t *testing.T) {
+	g := newGoalRig(t)
+	g.srv.runner.goalCommand = "repose-workspace goal --socket /tmp/test-ws.sock"
+	lead := g.startGoal("inject env vars")
+	worker := g.spawn(lead)
+
+	g.srv.runner.mu.Lock()
+	leadTD := g.srv.runner.managed[threadKey(g.m, lead)]
+	workerTD := g.srv.runner.managed[threadKey(g.m, worker)]
+	leadEnv := g.srv.runner.threadExtraEnvLocked(leadTD, lead)
+	workerEnv := g.srv.runner.threadExtraEnvLocked(workerTD, worker)
+	g.srv.runner.mu.Unlock()
+
+	for _, want := range []string{"REPOSE_THREAD_ID=" + lead, "REPOSE_GOAL_LEAD=" + lead, "REPOSE_WORKSPACE_SOCKET=/tmp/test-ws.sock"} {
+		if !slices.Contains(leadEnv, want) {
+			t.Fatalf("lead env missing %q: %v", want, leadEnv)
+		}
+	}
+	for _, want := range []string{"REPOSE_THREAD_ID=" + worker, "REPOSE_GOAL_LEAD=" + lead, "REPOSE_WORKSPACE_SOCKET=/tmp/test-ws.sock"} {
+		if !slices.Contains(workerEnv, want) {
+			t.Fatalf("worker env missing %q: %v", want, workerEnv)
+		}
+	}
+	inv := buildStructuredAgentCommand(cliRunSpec{Agent: AgentClaude, Prompt: "hi", ExtraEnv: leadEnv})
+	if !slices.Contains(inv.Env, "REPOSE_GOAL_LEAD="+lead) {
+		t.Fatalf("buildStructuredAgentCommand dropped ExtraEnv: %v", inv.Env)
 	}
 }

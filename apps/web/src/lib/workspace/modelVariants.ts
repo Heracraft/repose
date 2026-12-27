@@ -21,10 +21,32 @@ export interface ModelVariantGroup {
 	members: AgentModelOption[];
 }
 
-const EFFORT_ORDER: EffortLevel[] = ['low', 'medium', 'high', 'max'];
+const EFFORT_ORDER: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const EFFORT_LABELS: Record<EffortLevel, string> = {
+	low: 'Low',
+	medium: 'Med',
+	high: 'High',
+	xhigh: 'XHigh',
+	max: 'Max'
+};
+
+const EFFORT_FULL_LABELS: Record<EffortLevel, string> = {
+	low: 'Low',
+	medium: 'Medium',
+	high: 'High',
+	xhigh: 'Extra high',
+	max: 'Max'
+};
+
+export function formatEffortLabel(effort?: EffortLevel, opts?: { full?: boolean }): string {
+	if (!effort) return '';
+	const table = opts?.full ? EFFORT_FULL_LABELS : EFFORT_LABELS;
+	return table[effort] ?? effort;
+}
 
 const ID_EFFORT_RE = /-(low|medium|high|xhigh|max)$/i;
-const LABEL_EFFORT_RE = /\s*\((low|med|medium|high|xhigh|max)\)\s*$/i;
+const LABEL_EFFORT_RE = /\s*\((low|med|medium|high|xhigh|extra\s*high|extra|max)\)\s*$/i;
 
 function parseIdEffort(id: string): { baseId: string; effort: EffortLevel; rawToken: string } | null {
 	const match = ID_EFFORT_RE.exec(id.trim());
@@ -32,10 +54,7 @@ function parseIdEffort(id: string): { baseId: string; effort: EffortLevel; rawTo
 	const rawToken = match[1].toLowerCase();
 	const baseId = id.trim().slice(0, match.index);
 	if (!baseId) return null;
-	const effort: EffortLevel =
-		rawToken === 'xhigh' || rawToken === 'max'
-			? 'max'
-			: (rawToken as 'low' | 'medium' | 'high');
+	const effort = rawToken as EffortLevel;
 	return { baseId, effort, rawToken };
 }
 
@@ -59,7 +78,7 @@ function cleanSingleLabel(m: AgentModelOption): string {
 function effortLabelForVariant(rawToken: string, modelLabel: string): string | undefined {
 	if (rawToken === 'xhigh') return 'XHigh';
 	const m = LABEL_EFFORT_RE.exec(modelLabel);
-	if (m && m[1].toLowerCase() === 'xhigh') return 'XHigh';
+	if (m && (m[1].toLowerCase() === 'xhigh' || m[1].toLowerCase().startsWith('extra'))) return 'XHigh';
 	return undefined;
 }
 
@@ -203,11 +222,60 @@ export function resolveVariantForEffort(
 		if (preferredEffort && group.variants[preferredEffort]) {
 			return { model: group.variants[preferredEffort]!, effort: preferredEffort };
 		}
+		// Legacy clients saved 'max' for -xhigh variants before 'xhigh' became first-class.
+		if (preferredEffort === 'max' && !group.variants.max && group.variants.xhigh) {
+			return { model: group.variants.xhigh, effort: 'xhigh' };
+		}
 		return { model: group.defaultModel, effort: group.defaultEffort };
 	}
 	const effort =
 		preferredEffort && group.effortLevels.includes(preferredEffort)
 			? preferredEffort
-			: group.defaultEffort;
+			: preferredEffort === 'max' &&
+				  !group.effortLevels.includes('max') &&
+				  group.effortLevels.includes('xhigh')
+				? 'xhigh'
+				: (group.defaultEffort ?? group.effortLevels[0]);
 	return { model: group.defaultModel, effort };
+}
+
+/**
+ * Reconciles an agent's model ID and effort against its grouped model list so
+ * effort-suffixed families (e.g. Antigravity's `gemini-4-neon-xhigh`) always
+ * carry a matching model ID and effort level, never a conflicting pair.
+ */
+export function resolveAgentModelChoice(
+	agent: AgentOption | undefined,
+	modelId?: string,
+	preferredEffort?: EffortLevel
+): { model?: string; effort?: EffortLevel; group?: ModelVariantGroup } {
+	if (!agent) return { model: modelId, effort: preferredEffort };
+	const groups = groupModelVariants(agent.models, agent.default_model);
+	if (groups.length === 0) return { model: modelId || agent.default_model || undefined, effort: undefined };
+
+	const targetId = modelId || agent.default_model || groups[0].defaultModel.id;
+	if (targetId) {
+		const hit = findModelVariantGroup(agent, targetId);
+		if (hit) {
+			if (hit.group.variants) {
+				// Embedded effort on a concrete variant model ID wins when no conflicting
+				// effort was requested; if a legacy 'max' was saved on '-xhigh', heal it.
+				const resolved = resolveVariantForEffort(
+					hit.group,
+					hit.effort ?? preferredEffort
+				);
+				return { model: resolved.model.id, effort: resolved.effort, group: hit.group };
+			}
+			const resolved = resolveVariantForEffort(hit.group, preferredEffort);
+			return { model: resolved.model.id, effort: resolved.effort, group: hit.group };
+		}
+		// Unknown or historical model ID not in current discovery list: preserve it.
+		if (modelId) {
+			return { model: modelId, effort: preferredEffort };
+		}
+	}
+
+	const defGroup = groups.find((g) => g.isDefault) ?? groups[0];
+	const resolved = resolveVariantForEffort(defGroup, preferredEffort);
+	return { model: resolved.model.id, effort: resolved.effort, group: defGroup };
 }

@@ -27,6 +27,14 @@ export const SUPPORT_MAILTO = `mailto:${SUPPORT_EMAIL}`;
  */
 export const INSTALL_COMMAND = 'curl -fsSL https://repose.run/install.sh | sh';
 
+/** Public releases repository for Repose Desktop (macOS and Linux). */
+export const DESKTOP_RELEASES_URL = 'https://github.com/Heracraft/repose-desktop/releases';
+export const DESKTOP_LATEST_RELEASE_URL =
+	'https://github.com/Heracraft/repose-desktop/releases/latest';
+
+/** Portable Linux installer for Repose Desktop (no root, self-updating). */
+export const DESKTOP_INSTALL_COMMAND = 'curl -fsSL https://repose.run/install-desktop.sh | bash';
+
 /** The landing's pricing section, from any page. */
 export function pricingHref(): string {
 	return `${resolve('/')}#pricing`;

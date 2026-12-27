@@ -95,7 +95,7 @@ export function scenarioStatus(scenario: Scenario, now: number): HostDesktopUpda
 				currentVersion: '0.9.2',
 				installMode: 'homebrew',
 				selfUpdatable: false,
-				upgradeHint: 'brew upgrade --cask repose',
+				upgradeHint: 'brew upgrade --cask repose-desktop',
 				checkedAt
 			};
 		case 'available-dmg':

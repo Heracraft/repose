@@ -184,6 +184,7 @@
 
 		<div class="acct-group">
 			<a href={resolve('/docs')} class="acct-item">Docs</a>
+			<a href={resolve('/download')} class="acct-item">Desktop app</a>
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- off-site links -->
 			<a
 				href={FEEDBACK_URL}

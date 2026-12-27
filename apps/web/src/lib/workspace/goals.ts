@@ -13,15 +13,25 @@ type GoalThread = Pick<
 	'id' | 'machine' | 'title' | 'agent' | 'model' | 'status' | 'status_line' | 'settled' | 'hold' | 'goal_hold' | 'updated_at'
 > &
 	// A delegated child is hidden from the rail and bubbles its approvals to its parent (I-2645).
-	Pick<Partial<ThreadSummary>, 'is_subagent' | 'parent_thread_id'>;
+	Pick<Partial<ThreadSummary>, 'is_subagent' | 'parent_thread_id' | 'effort' | 'last_error'>;
 
 // ---------------------------------------------------------------------------
 // Names and progress
 
-/** The lead's short name, or the goal's first words until it gives one. */
-export function goalTitle(goal: Pick<Goal, 'name' | 'text'>, max = 40): string {
+/** The lead's short name, generated thread title, or the goal's first words until named. */
+export function goalTitle(goal: Pick<Goal, 'name' | 'text'>, max = 40, leadTitle?: string): string {
 	const name = goal.name.trim();
 	if (name) return name;
+	const cleanLead = leadTitle?.trim() ?? '';
+	if (
+		cleanLead &&
+		cleanLead.toLowerCase() !== 'new thread' &&
+		cleanLead.toLowerCase() !== 'untitled thread' &&
+		!goal.text.trim().startsWith(cleanLead.replace(/…$/, ''))
+	) {
+		if (cleanLead.length <= max) return cleanLead;
+		return `${cleanLead.slice(0, max).replace(/[\s,.;:]+$/, '')}…`;
+	}
 	const line = goal.text.trim().split(/\s*\n/, 1)[0] ?? '';
 	if (line.length <= max) return line;
 	const cut = line.slice(0, max + 1);
@@ -164,7 +174,9 @@ export function threadFact(thread: GoalThread | undefined, approvals: readonly P
 	const at = thread.updated_at;
 	if (thread.settled) return { kind: 'settled', at };
 	if (thread.status === 'needs_you' || hasPending(thread, approvals)) return { kind: 'waiting', at };
-	if (thread.status === 'error') return { kind: 'failed', at };
+	if (thread.status === 'error') {
+		return { kind: 'failed', line: thread.last_error?.trim() || undefined, at };
+	}
 	// A turn that already runs finishes through a pause, so it still reads as working.
 	if (thread.status === 'working') return { kind: 'working', line: thread.status_line?.trim() || undefined, at };
 	if (thread.goal_hold === 'paused') return { kind: 'paused', at };
@@ -399,6 +411,29 @@ export function goalMark(state: GoalState): GoalMark {
 	return state.kind;
 }
 
+/** Attention-first sort rank for open goals: needs you, failed, blocked, stalled, working, held, paused, idle. */
+export function goalSortRank(state: GoalState): number {
+	switch (state.kind) {
+		case 'waiting':
+			return 0;
+		case 'failed':
+			return 1;
+		case 'blocked':
+			return 2;
+		case 'idle':
+			return state.attention ? 3 : 7;
+		case 'working':
+			return 4;
+		case 'held':
+			return 5;
+		case 'paused':
+			return 6;
+		case 'finished':
+		case 'closed':
+			return 8;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Steps
 
@@ -438,11 +473,15 @@ export function stepView(
 	threads: readonly GoalThread[],
 	approvals: readonly PendingApproval[],
 	machine: string,
-	opts: { reportsFrom?: readonly string[] } = {}
+	opts: { reportsFrom?: readonly string[]; repo?: string } = {}
 ): StepView {
 	const thread = step.thread_id ? threads.find((t) => t.id === step.thread_id && t.machine === machine) : undefined;
-	const fact = step.thread_id ? threadFact(thread, approvals) : undefined;
-	const proof = step.proof?.trim() ? parseProof(step.proof) : undefined;
+	let fact = step.thread_id ? threadFact(thread, approvals) : undefined;
+	// A step still pointing at a settled failed retry shows Failed instead of "Thread done".
+	if (step.state !== 'done' && thread?.settled && thread.status === 'error') {
+		fact = { kind: 'failed', line: thread.last_error?.trim() || undefined, at: thread.updated_at };
+	}
+	const proof = step.proof?.trim() ? parseProof(step.proof, opts.repo ? { repo: opts.repo } : undefined) : undefined;
 	let look: StepLook;
 	if (step.state === 'done') look = 'done';
 	else if (fact?.kind === 'waiting') look = 'waiting';
@@ -485,6 +524,7 @@ export function foldSteps(
  * - `pr`: a pull or merge request; `href` when it can be built
  * - `url`: any other web address
  * - `file`: a path on the machine, with its lines when given
+ * - `verified`: a non-code verification proof (`verified:`, `report:`, `decision:`)
  * - `text`: none of those; shown as the lead wrote it
  */
 export type Proof =
@@ -492,10 +532,49 @@ export type Proof =
 	| { kind: 'pr'; label: string; number: number; href?: string }
 	| { kind: 'url'; label: string; href: string }
 	| { kind: 'file'; label: string; path: string; startLine?: number; endLine?: number }
+	| { kind: 'verified'; tag: 'verified' | 'report' | 'decision'; label: string; detail: string }
 	| { kind: 'text'; label: string };
 
 const SHA = /^[0-9a-f]{7,40}$/i;
 const FILE_EXT = /\.[A-Za-z0-9]{1,8}$/;
+const REPO_SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
+const GITHUB_URL_REPO_RE = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)(?:\/|$)/i;
+
+const VERIFIED_TAG_LABELS: Record<'verified' | 'report' | 'decision', string> = {
+	verified: 'Verified',
+	report: 'Report',
+	decision: 'Decision'
+};
+
+/** Derives a GitHub "owner/repo" slug from explicit metadata, PR links, or goal links/proofs. */
+export function inferGoalRepo(
+	goal: Pick<Goal, 'machine' | 'steps' | 'links'>,
+	threads: readonly Pick<ThreadSummary, 'machine' | 'pr_url'>[] = [],
+	opts: { repo?: string; defaultRepo?: string } = {}
+): string | undefined {
+	if (opts.repo && REPO_SLUG_RE.test(opts.repo.trim())) return opts.repo.trim();
+	const fromUrl = (raw: string | undefined): string | undefined => {
+		if (!raw) return undefined;
+		const m = GITHUB_URL_REPO_RE.exec(raw.trim());
+		return m && REPO_SLUG_RE.test(m[1]) ? m[1] : undefined;
+	};
+	for (const link of goal.links ?? []) {
+		const hit = fromUrl(link.url);
+		if (hit) return hit;
+	}
+	for (const step of goal.steps) {
+		const hit = fromUrl(step.proof);
+		if (hit) return hit;
+	}
+	for (const t of threads) {
+		if (t.machine !== goal.machine) continue;
+		const hit = fromUrl(t.pr_url);
+		if (hit) return hit;
+	}
+	const def = opts.defaultRepo?.trim();
+	if (def && !def.startsWith('/') && REPO_SLUG_RE.test(def)) return def;
+	return undefined;
+}
 
 function trimUrlLabel(u: URL): string {
 	const host = u.host.replace(/^www\./, '');
@@ -572,6 +651,15 @@ export function parseProof(raw: string, opts: { repo?: string } = {}): Proof {
 		};
 	}
 
+	const verified = /^(verified|report|decision):\s*(.+)$/i.exec(text);
+	if (verified) {
+		const tag = verified[1].toLowerCase() as 'verified' | 'report' | 'decision';
+		const detail = verified[2].trim();
+		if (detail) {
+			return { kind: 'verified', tag, label: VERIFIED_TAG_LABELS[tag], detail };
+		}
+	}
+
 	return parseFile(text) ?? { kind: 'text', label: text };
 }
 
@@ -638,7 +726,11 @@ const LOCAL_HOST = /^(?:localhost|127\.0\.0\.1|\[::1\])$/i;
  * order, then the newest pull requests its done steps carry as proof. Nothing
  * here is worked out from ports or commits.
  */
-export function goalOpens(goal: Pick<Goal, 'steps' | 'links'>, max = 3): GoalOpen[] {
+export function goalOpens(
+	goal: Pick<Goal, 'steps' | 'links'>,
+	max = 3,
+	opts: { repo?: string } = {}
+): GoalOpen[] {
 	const out: GoalOpen[] = [];
 	const add = (item: GoalOpen) => {
 		if (out.length < max && !out.some((o) => o.href === item.href)) out.push(item);
@@ -656,7 +748,7 @@ export function goalOpens(goal: Pick<Goal, 'steps' | 'links'>, max = 3): GoalOpe
 		add({ kind: pr ? 'pr' : LOCAL_HOST.test(u.hostname) && u.port ? 'page' : 'link', label, href: l.url });
 	}
 	const prs = goal.steps.flatMap((s) => {
-		const proof = s.state === 'done' && s.proof ? parseProof(s.proof) : undefined;
+		const proof = s.state === 'done' && s.proof ? parseProof(s.proof, opts.repo ? { repo: opts.repo } : undefined) : undefined;
 		return proof?.kind === 'pr' && proof.href ? [{ kind: 'pr' as const, label: `Pull request ${proof.label}`, href: proof.href }] : [];
 	});
 	for (const pr of prs.slice(-max)) add(pr);

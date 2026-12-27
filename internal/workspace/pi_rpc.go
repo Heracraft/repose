@@ -267,12 +267,21 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		env = replaceOrAppendEnv(env, "HOME", m.homeDir)
 	}
 	env = replaceOrAppendEnv(env, "REPOSE_WORKSPACE_MODE_FILE", modeFile)
+	for _, kv := range spec.ExtraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+			env = replaceOrAppendEnv(env, k, v)
+		}
+	}
 	cmd.Env = env
 
 	stderrBuf := &cliStderrBuffer{max: 8192}
 	var child *agentIO
 	if resume != nil {
 		child = resume.io
+		if child == nil {
+			res.ErrMsg = errHeldLost
+			return res, nil
+		}
 	} else if child, err = m.runner.startAgentIO(AgentPi, cmd, stderrBuf); err != nil {
 		return cliRunResult{ErrMsg: fmt.Sprintf("start pi rpc: %v", err)}, nil
 	}

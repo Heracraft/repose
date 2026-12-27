@@ -274,8 +274,7 @@
 		<div class="fcv-scroll ws-scroll">
 			{#if diffLoading}
 				<div class="fcv-state">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
-					<span>Loading diff…</span>
+					<span class="ws-text-shimmer">Loading diff…</span>
 				</div>
 			{:else if diffError}
 				<div class="fcv-state fcv-state--err">{diffError}</div>

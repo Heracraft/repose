@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import type { ResolvedThreadStatus } from '$lib/workspace/sidebarOrg';
 	import { formatRepoBreadcrumb } from '$lib/workspace/sidebarOrg';
 	import type { Machine, ThreadSummary } from '$lib/workspace/types';
@@ -11,7 +12,9 @@
 		anchorRect,
 		terminalCount = 0,
 		approvalSummary = '',
-		groupName = ''
+		groupName = '',
+		parentTitle = '',
+		subagentSummary = ''
 	}: {
 		thread: ThreadSummary | null;
 		machine?: Machine;
@@ -20,6 +23,8 @@
 		terminalCount?: number;
 		approvalSummary?: string;
 		groupName?: string;
+		parentTitle?: string;
+		subagentSummary?: string;
 	} = $props();
 
 	const CARD_WIDTH = 288;
@@ -81,7 +86,7 @@
 			{#if status && status.kind !== 'idle'}
 				<span class="hc-status hc-status--{status.kind}">
 					{#if status.kind === 'working'}
-						<span class="ws-status-dot ws-status-dot--working" aria-hidden="true"></span>
+						<WorkMark thread size={11} />
 						<span class="ws-tabular">{status.elapsedLabel ? `Working · ${status.elapsedLabel}` : 'Working'}</span>
 					{:else if status.kind === 'unread_done'}
 						<span class="ws-status-dot ws-status-dot--unread_done" aria-hidden="true"></span>
@@ -103,6 +108,26 @@
 		</div>
 
 		<div class="hc-meta">
+			{#if parentTitle}
+				<span class="hc-chip">
+					<Icons name="fork" size={11} />
+					<span class="hc-chip-text">Subagent of {parentTitle}</span>
+				</span>
+			{/if}
+
+			{#if thread.subagent_role}
+				<span class="hc-chip ws-mono">
+					<span class="hc-chip-text">{thread.subagent_role}</span>
+				</span>
+			{/if}
+
+			{#if subagentSummary}
+				<span class="hc-chip ws-tabular">
+					<Icons name="fork" size={11} />
+					<span class="hc-chip-text">{subagentSummary}</span>
+				</span>
+			{/if}
+
 			{#if thread.branch}
 				<span class="hc-chip ws-mono">
 					<Icons name="git-branch" size={11} />

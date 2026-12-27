@@ -59,11 +59,13 @@
 	import { toast } from 'svelte-sonner';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type {
+		AgentKind,
 		PendingApproval,
 		QuestionAnswer,
 		QuestionItem,
 		QuestionOption
 	} from '$lib/workspace/types';
+	import { agentName } from '$lib/workspace/usageLimits';
 	import Icons from '../shell/Icons.svelte';
 
 	let {
@@ -162,8 +164,83 @@
 			missingRequiredIndex === -1
 	);
 
+	let allAnswered = $derived(questions.length > 0 && answeredCount === questions.length);
+	let currentAnswered = $derived(currentQuestion ? isQuestionAnswered(currentQuestion) : false);
+	let hasNextQuestion = $derived(clampedIndex < questions.length - 1);
+
+	type PrimaryAction =
+		| {
+				kind: 'next';
+				targetIndex: number;
+				label: string;
+				arrow: 'right' | 'none';
+				emphasized: boolean;
+				disabled: boolean;
+		  }
+		| {
+				kind: 'submit';
+				label: string;
+				emphasized: boolean;
+				disabled: boolean;
+		  };
+
+	let primaryAction = $derived.by<PrimaryAction>(() => {
+		if (!isMultiQuestion) {
+			return {
+				kind: 'submit',
+				label: 'Submit answer',
+				emphasized: true,
+				disabled: !canSubmit
+			};
+		}
+		if (allAnswered) {
+			return {
+				kind: 'submit',
+				label: 'Submit answers',
+				emphasized: true,
+				disabled: !canSubmit
+			};
+		}
+		if (hasNextQuestion) {
+			return {
+				kind: 'next',
+				targetIndex: clampedIndex + 1,
+				label: 'Next',
+				arrow: 'right',
+				emphasized: currentAnswered,
+				disabled: false
+			};
+		}
+		if (missingRequiredIndex !== -1 && missingRequiredIndex !== clampedIndex) {
+			return {
+				kind: 'next',
+				targetIndex: missingRequiredIndex,
+				label: `Answer Q${missingRequiredIndex + 1}`,
+				arrow: 'none',
+				emphasized: currentAnswered,
+				disabled: false
+			};
+		}
+		if (canSubmit) {
+			return {
+				kind: 'submit',
+				label: currentAnswered
+					? `Submit (${answeredCount} of ${questions.length})`
+					: 'Skip & submit',
+				emphasized: currentAnswered,
+				disabled: false
+			};
+		}
+		return {
+			kind: 'submit',
+			label: 'Submit answers',
+			emphasized: true,
+			disabled: true
+		};
+	});
+
 	let title = $derived.by(() => {
-		if (approval.agent) return `${approval.agent} asks`;
+		if (approval.agent) return `${agentName(approval.agent as AgentKind)} asks`;
 		return questions.length > 1 ? 'Questions' : 'Question';
 	});
 
@@ -223,8 +300,29 @@
 
 	function goToQuestion(idx: number): void {
 		if (idx < 0 || idx >= questions.length) return;
+		const wasInsideCard =
+			typeof document !== 'undefined' &&
+			document.activeElement instanceof Node &&
+			cardEl !== undefined &&
+			cardEl.contains(document.activeElement);
 		activeIndex = idx;
 		persistDraft();
+		if (wasInsideCard) {
+			const targetQ = questions[idx];
+			void tick().then(() => {
+				if ((targetQ?.options?.length ?? 0) === 0 && otherInputEl) {
+					otherInputEl.focus();
+					return;
+				}
+				if (
+					typeof document !== 'undefined' &&
+					cardEl &&
+					!(document.activeElement instanceof Node && cardEl.contains(document.activeElement))
+				) {
+					cardEl.focus({ preventScroll: true });
+				}
+			});
+		}
 	}
 
 	function buildAnswerPayload(): Record<string, QuestionAnswer> {
@@ -255,10 +353,12 @@
 			toast.error('Select an answer before submitting.');
 			return;
 		}
+		const machine = approval.machine;
+		const id = approval.id;
 		busy = 'submit';
 		try {
-			await workspaceStore.submitQuestionnaire(approval.machine, approval.id, payload);
-			clearQuestionDraft(approval.id);
+			await workspaceStore.submitQuestionnaire(machine, id, payload);
+			clearQuestionDraft(id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not submit answers');
 		} finally {
@@ -268,10 +368,12 @@
 
 	async function cancel(): Promise<void> {
 		if (busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
 		busy = 'cancel';
 		try {
-			await workspaceStore.cancelQuestionnaire(approval.machine, approval.id);
-			clearQuestionDraft(approval.id);
+			await workspaceStore.cancelQuestionnaire(machine, id);
+			clearQuestionDraft(id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not dismiss question');
 		} finally {
@@ -279,23 +381,17 @@
 		}
 	}
 
-	function advanceOrSubmit(): void {
-		const q = currentQuestion;
-		if (!q) return;
-		if (isMultiQuestion) {
-			// If there is a later question and either we're not at the end or a required question is unanswered, step there.
-			if (clampedIndex < questions.length - 1) {
-				goToQuestion(clampedIndex + 1);
-				return;
-			}
-			if (missingRequiredIndex !== -1) {
-				goToQuestion(missingRequiredIndex);
-				return;
-			}
+	function runPrimaryAction(fromKeyboard = false): void {
+		if (busy || approval.status !== 'pending') return;
+		const action = primaryAction;
+		if (action.disabled) return;
+		if (action.kind === 'next') {
+			if (fromKeyboard && !currentAnswered) return;
+			goToQuestion(action.targetIndex);
+			return;
 		}
-		if (canSubmit) {
-			void submit();
-		}
+		if (fromKeyboard && isMultiQuestion && !allAnswered && !currentAnswered) return;
+		void submit();
 	}
 
 	function isTextInputTarget(target: EventTarget | null): boolean {
@@ -335,11 +431,7 @@
 			if (e.key === 'Enter' && insideCard) {
 				e.preventDefault();
 				e.stopPropagation();
-				if (canSubmit) {
-					void submit();
-				} else {
-					advanceOrSubmit();
-				}
+				runPrimaryAction(true);
 			}
 			return;
 		}
@@ -366,7 +458,7 @@
 			if (e.key === 'Enter' && target instanceof HTMLInputElement) {
 				e.preventDefault();
 				e.stopPropagation();
-				advanceOrSubmit();
+				runPrimaryAction(true);
 			}
 			return;
 		}
@@ -393,7 +485,7 @@
 			}
 			e.preventDefault();
 			e.stopPropagation();
-			advanceOrSubmit();
+			runPrimaryAction(true);
 			return;
 		}
 
@@ -441,28 +533,114 @@
 		return parts.join(', ');
 	}
 
-	let settledRows = $derived.by(() => {
+	interface SettledQuestionRow {
+		id: string;
+		shortHeader: string;
+		header: string;
+		question: string;
+		value: string;
+	}
+
+	interface SettledPreviewSegment {
+		prefix: string;
+		value: string;
+		suffix?: string;
+	}
+
+	const SEP_DOT = ' · ';
+
+	let settledBodyId = $derived(`q-settled-body-${approval.id}`);
+
+	let settledRows = $derived.by<SettledQuestionRow[]>(() => {
 		const answers = approval.answers ?? {};
-		const rows: { id: string; label: string; value: string }[] = [];
+		const rows: SettledQuestionRow[] = [];
 		for (let i = 0; i < questions.length; i++) {
 			const q = questions[i];
 			const val = formatSettledAnswer(q, answers[q.id]);
 			if (!val) continue;
+			const header = (q.header ?? '').trim();
+			const question = (q.question ?? '').trim();
+			const shortHeader =
+				header.length > 0 && header.length <= 28 && header !== question ? header : '';
 			rows.push({
 				id: q.id,
-				label: q.header || q.question || `Q${i + 1}`,
+				shortHeader,
+				header,
+				question: question || header || `Question ${i + 1}`,
 				value: val
 			});
+		}
+		if (rows.length === 0 && approval.status === 'granted') {
+			const fallbackVal = (approval.answer ?? '').trim();
+			if (fallbackVal) {
+				if (questions.length === 1) {
+					const q = questions[0];
+					const header = (q.header ?? '').trim();
+					const question = (q.question ?? '').trim();
+					const shortHeader =
+						header.length > 0 && header.length <= 28 && header !== question ? header : '';
+					rows.push({
+						id: q.id || 'q-0',
+						shortHeader,
+						header,
+						question: question || header,
+						value: fallbackVal
+					});
+				} else {
+					const promptText = (approval.reason ?? '').trim();
+					if (promptText && promptText !== fallbackVal) {
+						rows.push({
+							id: approval.id || 'q-0',
+							shortHeader: '',
+							header: '',
+							question: promptText,
+							value: fallbackVal
+						});
+					}
+				}
+			}
 		}
 		return rows;
 	});
 
-	let settledInlineSummary = $derived.by(() => {
-		if (settledRows.length === 1) return settledRows[0].value;
-		if (settledRows.length > 1) {
-			return settledRows.map((r) => `${r.label}: ${r.value}`).join(' · ');
+	let canExpandSettled = $derived(
+		approval.status === 'granted' &&
+			settledRows.length > 0 &&
+			settledRows.some((r) => r.question.length > 0 && r.question !== r.value)
+	);
+
+	let settledPreviewSegments = $derived.by<SettledPreviewSegment[]>(() => {
+		if (settledRows.length === 1) {
+			const only = settledRows[0];
+			return [
+				{
+					prefix: isMultiQuestion && only.shortHeader ? only.shortHeader : '',
+					value: only.value
+				}
+			];
 		}
-		return approval.answer ?? '';
+		if (settledRows.length > 1) {
+			const hasAnyShortHeader = settledRows.some((r) => r.shortHeader.length > 0);
+			if (hasAnyShortHeader) {
+				return settledRows.map((r) => ({
+					prefix: r.shortHeader,
+					value: r.value
+				}));
+			}
+			const uniqueValues = Array.from(new Set(settledRows.map((r) => r.value)));
+			if (uniqueValues.length === 1) {
+				return [
+					{
+						prefix: '',
+						value: uniqueValues[0],
+						suffix: `${settledRows.length} questions`
+					}
+				];
+			}
+			return settledRows.map((r) => ({ prefix: '', value: r.value }));
+		}
+		const raw = (approval.answer ?? '').trim();
+		return raw ? [{ prefix: '', value: raw }] : [];
 	});
 </script>
 
@@ -471,26 +649,56 @@
 		class="q-settled-wrap"
 		class:is-granted={approval.status === 'granted'}
 		class:is-denied={approval.status === 'denied'}
-		data-approval-kind="questionnaire"
+		class:is-open={settledExpanded && canExpandSettled}
+		data-approval-kind={approval.kind}
 	>
-		{#if approval.status === 'granted' && settledRows.length > 1}
+		{#if approval.status === 'denied'}
+			<div class="q-settled-dismissed">
+				<span class="q-settled-dismissed-icon" aria-hidden="true">
+					<Icons name="x" size={12} />
+				</span>
+				<span>Dismissed</span>
+			</div>
+		{:else if canExpandSettled}
 			<button
 				type="button"
 				class="q-settled-toggle ws-interactive"
 				aria-expanded={settledExpanded}
+				aria-controls={settledExpanded ? settledBodyId : undefined}
 				onclick={() => (settledExpanded = !settledExpanded)}
 			>
-				<Icons name="check" size={13} />
+				<span class="q-settled-icon" aria-hidden="true">
+					<Icons name="check" size={13} strokeWidth={1.75} />
+				</span>
 				<span class="q-settled-title">Answered</span>
-				<span aria-hidden="true">·</span>
-				<span class="q-settled-preview">{settledInlineSummary}</span>
-				<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+				{#if settledExpanded}
+					{#if settledRows.length > 1}
+						<span class="q-settled-sep" aria-hidden="true">·</span>
+						<span class="q-settled-count ws-tabular">{settledRows.length} questions</span>
+					{/if}
+				{:else if settledPreviewSegments.length > 0}
+					<span class="q-settled-sep" aria-hidden="true">·</span>
+					<span class="q-settled-preview">
+						{#each settledPreviewSegments as seg, idx (idx)}{#if idx > 0}<span class="q-settled-dot">{SEP_DOT}</span>{/if}{#if seg.prefix}<span class="q-settled-k">{`${seg.prefix}: `}</span>{/if}<span class="q-settled-v">{seg.value}</span>{#if seg.suffix}<span class="q-settled-dot">{SEP_DOT}</span><span class="q-settled-k">{seg.suffix}</span>{/if}{/each}
+					</span>
+				{/if}
+				<span class="q-settled-chev" aria-hidden="true">
+					<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+				</span>
 			</button>
 			{#if settledExpanded}
-				<dl class="q-settled-list">
+				<dl class="q-settled-list" id={settledBodyId}>
 					{#each settledRows as row (row.id)}
 						<div class="q-settled-row">
-							<dt class="q-settled-dt">{row.label}</dt>
+							<dt class="q-settled-dt">
+								{#if row.shortHeader}
+									<span class="q-settled-topic">{row.shortHeader}</span><span
+										class="q-settled-topic-sep"
+										aria-hidden="true">·</span
+									>
+								{/if}
+								<span>{row.question}</span>
+							</dt>
 							<dd class="q-settled-dd">{row.value}</dd>
 						</div>
 					{/each}
@@ -498,13 +706,13 @@
 			{/if}
 		{:else}
 			<div class="q-settled-inline">
-				<Icons name={approval.status === 'granted' ? 'check' : 'x'} size={13} />
-				<span class="q-settled-title">
-					{approval.status === 'granted' ? 'Answered' : 'Dismissed'}
+				<span class="q-settled-icon" aria-hidden="true">
+					<Icons name="check" size={13} strokeWidth={1.75} />
 				</span>
-				{#if approval.status === 'granted' && settledInlineSummary}
-					<span aria-hidden="true">·</span>
-					<span class="q-settled-value">{settledInlineSummary}</span>
+				<span class="q-settled-title">Answered</span>
+				{#if settledPreviewSegments.length > 0}
+					<span class="q-settled-sep" aria-hidden="true">·</span>
+					<span class="q-settled-value">{settledPreviewSegments[0].value}</span>
 				{/if}
 			</div>
 		{/if}
@@ -519,6 +727,7 @@
 	<section
 		bind:this={cardEl}
 		class="q-card"
+		tabindex="-1"
 		data-approval-kind="questionnaire"
 		aria-label={title}
 		onkeydown={(e) => handleKeyboardEvent(e, false)}
@@ -554,14 +763,25 @@
 						aria-selected={active}
 						onclick={() => goToQuestion(idx)}
 					>
-						<span class="q-tab-num ws-tabular">
-							{#if answered}
-								<Icons name="check" size={11} />
-							{:else}
+						{#if answered}
+							<span class="q-tab-badge is-answered" class:is-active={active} aria-hidden="true">
+								<Icons name="check" size={10} strokeWidth={2.2} />
+							</span>
+						{:else if item.header}
+							<span
+								class="q-tab-badge ws-tabular"
+								class:is-active={active}
+								aria-hidden="true"
+							>
 								{idx + 1}
-							{/if}
-						</span>
-						<span class="q-tab-label">{item.header || `Q${idx + 1}`}</span>
+							</span>
+						{:else}
+							<span class="q-tab-pip" class:is-active={active} aria-hidden="true"></span>
+						{/if}
+						<span class="q-tab-label">{item.header || `Question ${idx + 1}`}</span>
+						{#if answered}
+							<span class="q-sr-only"> (answered)</span>
+						{/if}
 					</button>
 				{/each}
 			</div>
@@ -700,42 +920,34 @@
 			</button>
 
 			<div class="q-footer-right">
-				{#if isMultiQuestion}
-					<div class="q-step-nav">
-						<button
-							type="button"
-							class="q-step-btn ws-interactive"
-							disabled={clampedIndex === 0 || busy !== null}
-							aria-label="Previous question"
-							onclick={() => goToQuestion(clampedIndex - 1)}
-						>
-							<Icons name="chevron-left" size={14} />
-						</button>
-						<button
-							type="button"
-							class="q-step-btn ws-interactive"
-							disabled={clampedIndex >= questions.length - 1 || busy !== null}
-							aria-label="Next question"
-							onclick={() => goToQuestion(clampedIndex + 1)}
-						>
-							<Icons name="chevron-right" size={14} />
-						</button>
-					</div>
+				{#if isMultiQuestion && clampedIndex > 0}
+					<button
+						type="button"
+						class="q-btn q-btn--secondary ws-interactive"
+						disabled={busy !== null}
+						onclick={() => goToQuestion(clampedIndex - 1)}
+					>
+						<Icons name="arrow-left" size={13} />
+						<span>Back</span>
+					</button>
 				{/if}
 
 				<button
 					type="button"
-					class="q-btn q-btn--primary ws-interactive"
-					disabled={busy !== null || !canSubmit}
+					class="q-btn ws-interactive"
+					class:q-btn--primary={primaryAction.emphasized}
+					class:q-btn--secondary={!primaryAction.emphasized}
+					disabled={busy !== null || primaryAction.disabled}
 					aria-busy={busy === 'submit'}
-					onclick={() => void submit()}
+					onclick={() => runPrimaryAction(false)}
 				>
 					{#if busy === 'submit'}
-						Submitting…
-					{:else if isMultiQuestion}
-						Submit answers
+						<span>Submitting…</span>
 					{:else}
-						Submit answer
+						<span>{primaryAction.label}</span>
+						{#if primaryAction.kind === 'next' && primaryAction.arrow === 'right'}
+							<Icons name="arrow-right" size={13} />
+						{/if}
 					{/if}
 				</button>
 			</div>
@@ -759,6 +971,10 @@
 		box-sizing: border-box;
 		container-type: inline-size;
 		container-name: qcard;
+	}
+
+	.q-card:focus:not(:focus-visible) {
+		outline: none;
 	}
 
 	.q-head {
@@ -793,7 +1009,7 @@
 	.q-counter {
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
-		color: var(--ws-ink-3);
+		color: var(--ws-ink-2);
 	}
 
 	.q-machine {
@@ -806,7 +1022,7 @@
 		align-items: center;
 		align-self: flex-start;
 		gap: 2px;
-		padding: 2px;
+		padding: 3px;
 		border-radius: var(--ws-radius-sm);
 		background: var(--ws-seg-track-bg);
 		box-shadow: inset 0 0 0 1px var(--ws-approval-seg-border);
@@ -824,8 +1040,8 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		min-height: 26px;
-		padding: 0 9px 0 6px;
+		min-height: 28px;
+		padding: 0 10px 0 8px;
 		border: 0;
 		border-radius: calc(var(--ws-radius-sm) - 2px);
 		background: transparent;
@@ -848,28 +1064,54 @@
 	.q-tab.is-active {
 		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
+		font-weight: 600;
 		box-shadow: var(--ws-seg-shadow);
 	}
+	.q-tab.is-answered:not(.is-active) {
+		color: var(--ws-ink);
+	}
 
-	.q-tab-num {
+	.q-tab-badge {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		width: 16px;
 		height: 16px;
 		border-radius: 999px;
+		border: 1px solid var(--ws-border-strong);
 		background: transparent;
-		color: var(--ws-ink-3);
-		font-size: 11px;
+		color: var(--ws-ink-2);
+		font-size: 10px;
 		font-weight: 600;
+		line-height: 1;
 		flex: none;
+		box-sizing: border-box;
+		transition:
+			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease);
 	}
-	.q-tab.is-active .q-tab-num {
+	.q-tab-badge.is-active {
+		border-color: var(--ws-invert-bg);
 		background: var(--ws-invert-bg);
 		color: var(--ws-invert-ink);
 	}
-	.q-tab.is-answered:not(.is-active) .q-tab-num {
+	.q-tab-badge.is-answered:not(.is-active) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-approval-chip-bg);
 		color: var(--ws-ink);
+	}
+
+	.q-tab-pip {
+		width: 6px;
+		height: 6px;
+		border-radius: 999px;
+		background: var(--ws-ink-3);
+		flex: none;
+		transition: background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease);
+	}
+	.q-tab-pip.is-active {
+		background: var(--ws-ink);
 	}
 
 	.q-tab-label {
@@ -877,6 +1119,18 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.q-sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		margin: -1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+		border: 0;
 	}
 
 	.q-body {
@@ -918,12 +1172,12 @@
 		min-width: 0;
 	}
 
-	/* A wide card (a goal's page) lays its options side by side, so a question is a few lines tall. */
+	/* A wide card (a goal's page) uses at most 2 generous columns so multi-word options stay legible. */
 	@container qcard (min-width: 760px) {
 		.q-options {
 			display: grid;
-			grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-			gap: 6px;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: 8px;
 		}
 	}
 
@@ -933,10 +1187,10 @@
 		gap: 10px;
 		width: 100%;
 		min-width: 0;
-		padding: 9px 11px;
+		padding: 10px 12px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: transparent;
+		background: var(--hk-field);
 		color: var(--ws-ink);
 		font: inherit;
 		text-align: left;
@@ -956,7 +1210,7 @@
 	}
 	.q-opt.is-selected {
 		border-color: var(--ws-border-hover);
-		background: var(--ws-selected-row-bg);
+		background: var(--hk-field-on);
 	}
 
 	.q-indicator {
@@ -967,7 +1221,7 @@
 		height: 15px;
 		margin-top: 2px;
 		border-radius: 999px;
-		border: 1.5px solid var(--ws-border-hover);
+		border: 1.5px solid var(--ws-ink-3);
 		background: transparent;
 		color: var(--ws-invert-ink);
 		flex: none;
@@ -1028,6 +1282,10 @@
 		line-height: 1;
 		white-space: nowrap;
 	}
+	.q-opt.is-selected .q-rec-badge {
+		border-color: var(--ws-border-strong);
+		background: var(--ws-control-bg);
+	}
 
 	.q-opt-desc {
 		font-size: var(--ws-text-xs);
@@ -1047,7 +1305,7 @@
 		flex-direction: column;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: transparent;
+		background: var(--hk-field);
 		overflow: hidden;
 		transition:
 			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
@@ -1055,7 +1313,7 @@
 	}
 	.q-other-wrap.is-selected {
 		border-color: var(--ws-border-hover);
-		background: var(--ws-selected-row-bg);
+		background: var(--hk-field-on);
 	}
 	.q-opt--other {
 		border: 0;
@@ -1122,38 +1380,6 @@
 		margin-left: auto;
 	}
 
-	.q-step-nav {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-	}
-
-	.q-step-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 28px;
-		height: var(--ws-btn-sm-h, 28px);
-		padding: 0;
-		border: 1px solid var(--ws-approval-secondary-border);
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-control-bg);
-		color: var(--ws-approval-secondary-ink);
-		cursor: pointer;
-		transition:
-			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, ease),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, ease);
-	}
-	.q-step-btn:active:not(:disabled) {
-		transform: scale(0.96);
-	}
-	.q-step-btn:disabled {
-		opacity: 0.4;
-		cursor: not-allowed;
-	}
-
 	.q-btn {
 		display: inline-flex;
 		align-items: center;
@@ -1191,6 +1417,13 @@
 		color: var(--ws-approval-primary-ink);
 		box-shadow: var(--ws-approval-primary-shadow);
 	}
+	.q-btn--primary:disabled {
+		opacity: 1;
+		border-color: var(--ws-border-soft);
+		background: var(--hk-field);
+		color: var(--ws-ink-3);
+		box-shadow: none;
+	}
 
 	@media (hover: hover) and (pointer: fine) {
 		.q-tab:hover:not(.is-active) {
@@ -1198,13 +1431,12 @@
 		}
 		.q-opt:hover:not(:disabled):not(.is-selected) {
 			border-color: var(--ws-border-strong);
-			background: var(--ws-hover-canvas);
+			background: var(--hk-field-on);
 		}
 		.q-other-wrap:hover:not(.is-selected) {
 			border-color: var(--ws-border-strong);
-			background: var(--ws-hover-canvas);
+			background: var(--hk-field-on);
 		}
-		.q-step-btn:hover:not(:disabled),
 		.q-btn--secondary:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
 			background: var(--ws-control-hover-bg);
@@ -1217,99 +1449,220 @@
 
 	@media (prefers-reduced-motion: reduce) {
 		.q-tab,
+		.q-tab-badge,
+		.q-tab-pip,
 		.q-opt,
 		.q-indicator,
 		.q-other-wrap,
 		.q-other-input,
 		.q-textarea,
-		.q-step-btn,
 		.q-btn {
 			transition: none;
 		}
 		.q-tab:active,
 		.q-opt:active,
-		.q-step-btn:active,
 		.q-btn:active {
 			transform: none;
 		}
 	}
 
-	/* Settled collapsed summary */
+	/* Settled collapsed summary & expandable Q&A card */
 	.q-settled-wrap {
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
 		align-self: flex-start;
+		width: fit-content;
 		max-width: 100%;
 		min-width: 0;
 		font-size: var(--ws-text-sm);
 		line-height: 18px;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-2);
+		box-sizing: border-box;
 	}
-	.q-settled-wrap.is-granted {
-		color: var(--ws-ink);
+	.q-settled-wrap.is-open {
+		width: 100%;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		overflow: hidden;
 	}
+
+	.q-settled-dismissed {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 26px;
+		color: var(--ws-ink-3);
+	}
+	.q-settled-dismissed-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-muted);
+		flex: none;
+	}
+
 	.q-settled-inline,
 	.q-settled-toggle {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		min-height: 30px;
 		min-width: 0;
 		max-width: 100%;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		color: var(--hk-text-2);
+		padding: 5px 10px 5px 9px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-step-bg);
+		color: var(--ws-ink-2);
 		font: inherit;
+		font-size: var(--ws-text-sm);
+		line-height: 18px;
 		text-align: left;
 		cursor: default;
+		box-sizing: border-box;
 	}
 	.q-settled-toggle {
 		cursor: pointer;
 	}
+	.q-settled-toggle:active {
+		transform: scale(0.992);
+	}
+	.q-settled-toggle:focus-visible {
+		outline: none;
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+	.q-settled-wrap.is-open > .q-settled-toggle {
+		display: flex;
+		width: 100%;
+		padding: 6px 12px 6px 11px;
+		border: 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+		border-radius: 0;
+		background: var(--ws-card-head-bg);
+	}
+	.q-settled-wrap.is-open > .q-settled-toggle:active {
+		transform: none;
+	}
+	.q-settled-wrap.is-open > .q-settled-toggle:focus-visible {
+		box-shadow: inset 0 0 0 2px var(--ws-accent);
+	}
+
+	.q-settled-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-2);
+		flex: none;
+	}
 	.q-settled-title {
 		font-weight: 500;
-		color: var(--hk-text);
+		color: var(--ws-ink-2);
 		white-space: nowrap;
+		flex: none;
+	}
+	.q-settled-sep {
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+	.q-settled-count {
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+		flex: none;
 	}
 	.q-settled-value,
 	.q-settled-preview {
-		color: var(--hk-text-2);
+		display: block;
+		flex: 1 1 auto;
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-		min-width: 0;
+		color: var(--ws-ink);
+	}
+	.q-settled-value {
+		font-weight: 500;
+	}
+	.q-settled-k {
+		font-weight: 400;
+		color: var(--ws-ink-2);
+	}
+	.q-settled-v {
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+	.q-settled-dot {
+		color: var(--ws-ink-3);
+	}
+	.q-settled-chev {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+		flex: none;
+		margin-left: 2px;
+	}
+	.q-settled-wrap.is-open > .q-settled-toggle .q-settled-chev {
+		margin-left: auto;
 	}
 
 	.q-settled-list {
 		margin: 0;
-		padding: 8px 10px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-approval-seg-bg);
+		padding: 0;
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
 		min-width: 0;
 	}
 	.q-settled-row {
 		display: flex;
-		flex-wrap: wrap;
-		gap: 4px 8px;
-		align-items: baseline;
+		flex-direction: column;
+		gap: 3px;
+		padding: 10px 12px;
 		min-width: 0;
 	}
+	.q-settled-row + .q-settled-row {
+		border-top: 1px solid var(--ws-border-soft);
+	}
 	.q-settled-dt {
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-		color: var(--ws-ink-2);
 		margin: 0;
+		font-size: var(--ws-text-sm);
+		font-weight: 400;
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+		overflow-wrap: anywhere;
+	}
+	.q-settled-topic {
+		font-weight: 500;
+		color: var(--ws-ink-2);
+	}
+	.q-settled-topic-sep {
+		margin: 0 5px;
+		color: var(--ws-ink-3);
 	}
 	.q-settled-dd {
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink);
 		margin: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		line-height: 1.45;
+		color: var(--ws-ink);
+		white-space: pre-wrap;
 		overflow-wrap: anywhere;
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.q-settled-wrap:not(.is-open) > .q-settled-toggle:hover {
+			background: var(--ws-step-bg-strong);
+			border-color: var(--ws-border-strong);
+		}
+		.q-settled-wrap.is-open > .q-settled-toggle:hover {
+			background: var(--ws-card-head-hover-bg);
+		}
+		.q-settled-toggle:hover .q-settled-chev,
+		.q-settled-toggle:hover .q-settled-title,
+		.q-settled-toggle:hover .q-settled-icon {
+			color: var(--ws-ink);
+		}
 	}
 
 	@media (pointer: coarse) {
@@ -1357,20 +1710,16 @@
 		.q-footer-right {
 			gap: 6px;
 		}
-		.q-step-btn {
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
-		}
 		.q-btn {
 			min-height: 44px;
 			height: 44px;
-			padding: 0 10px;
+			padding: 0 12px;
 			font-size: var(--ws-text-sm);
 		}
-		.q-settled-toggle {
+		.q-settled-toggle,
+		.q-settled-wrap.is-open > .q-settled-toggle {
 			min-height: 44px;
+			padding: 8px 12px 8px 11px;
 		}
 	}
 </style>

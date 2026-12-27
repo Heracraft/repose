@@ -1,5 +1,6 @@
 import type { FindOptions, ThreadSearchScope, ToolStep, Turn } from './types';
 import { compactionSearchFields, showsSystemNote } from './compaction';
+import { getTurnApprovals } from './turnSegments';
 
 export type MatchSource = 'prompt' | 'reply' | 'tool' | 'system';
 
@@ -366,9 +367,9 @@ export function searchTurns(
 					scanStep(turn.id, turnIdx, st);
 				}
 			}
-			if (turn.approval) {
-				if (turn.approval.command) {
-					scanField(turn.approval.command, {
+			for (const ap of getTurnApprovals(turn)) {
+				if (ap.command) {
+					scanField(ap.command, {
 						turnId: turn.id,
 						turnIdx,
 						source: 'tool',
@@ -377,8 +378,8 @@ export function searchTurns(
 						inWorkLog: false
 					});
 				}
-				if (turn.approval.reason) {
-					scanField(turn.approval.reason, {
+				if (ap.reason) {
+					scanField(ap.reason, {
 						turnId: turn.id,
 						turnIdx,
 						source: 'tool',

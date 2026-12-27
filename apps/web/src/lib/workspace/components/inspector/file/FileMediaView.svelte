@@ -479,8 +479,7 @@
 		>
 			{#if loading}
 				<div class="fm-state">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
-					<span>Loading image…</span>
+					<span class="ws-text-shimmer">Loading image…</span>
 				</div>
 			{:else if loadError || !blobUrl}
 				<div class="fm-card">
@@ -569,8 +568,7 @@
 		<div class="fm-stage fm-stage--fill">
 			{#if loading}
 				<div class="fm-state">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
-					<span>Verifying PDF…</span>
+					<span class="ws-text-shimmer">Verifying PDF…</span>
 				</div>
 			{:else if !isMobile && pdfVerified && blobUrl}
 				<iframe src={blobUrl} title={data.name} class="fm-pdf-frame"></iframe>
@@ -601,8 +599,7 @@
 		<div class="fm-stage">
 			{#if loading}
 				<div class="fm-state">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
-					<span>Loading media…</span>
+					<span class="ws-text-shimmer">Loading media…</span>
 				</div>
 			{:else if oversized || loadError || !blobUrl}
 				<div class="fm-card">

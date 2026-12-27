@@ -259,8 +259,7 @@
 
 		{#if shipping}
 			<div class="gsc-status-pill ws-tabular" role="status" aria-live="polite">
-				<span class="ws-arc-spinner" aria-hidden="true"></span>
-				<span>{shipPhase}</span>
+				<span class="ws-text-shimmer">{shipPhase}</span>
 				<span class="gsc-elapsed">{elapsedSec}s</span>
 			</div>
 		{:else if successResult}

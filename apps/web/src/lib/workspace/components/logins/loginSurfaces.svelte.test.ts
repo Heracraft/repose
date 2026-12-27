@@ -82,7 +82,7 @@ describe('AgentLoginsSection', () => {
 		expect(onLogin).toHaveBeenLastCalledWith('agy');
 
 		const waiting = row('in_progress');
-		expect(waiting.querySelector('.ws-arc-spinner')).toBeNull();
+		expect(waiting.querySelector('.ws-work-mark')).toBeNull();
 		waiting.querySelector('button')!.click();
 		expect(onLogin).toHaveBeenLastCalledWith('codex');
 	});
@@ -132,7 +132,7 @@ describe('TurnLoginCard', () => {
 	it('continues an open login with one button and no spinner', () => {
 		const onLogin = vi.fn();
 		const el = render(TurnLoginCard, { ...base, last: true, loggedIn: false, inProgress: true, onLogin });
-		expect(el.querySelector('.ws-arc-spinner')).toBeNull();
+		expect(el.querySelector('.ws-work-mark')).toBeNull();
 		const buttons = el.querySelectorAll('button');
 		expect(buttons).toHaveLength(1);
 		expect(buttons[0].getAttribute('aria-label')).toContain('Claude Code');

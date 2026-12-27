@@ -1275,7 +1275,11 @@ func (r *Relay) send(ctx context.Context, caller Caller, req SendRequest) (SendR
 			emitMessage("queued", pos)
 			return res, nil
 		}
-		r.hops[tk] = hop
+		if wsRes.ResetHop {
+			r.hops[tk] = 0
+		} else {
+			r.hops[tk] = hop
+		}
 		r.fromBroadcast[tk] = false
 		r.subs[tk] = append(r.subs[tk], sub{key: fk, msgID: req.MsgID})
 		if p, ok := r.wsPeers[to.ThreadID]; ok {
@@ -2288,7 +2292,11 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 				r.mu.Unlock()
 				continue
 			}
-			r.hops[tk] = q.hop
+			if wsRes.ResetHop {
+				r.hops[tk] = 0
+			} else {
+				r.hops[tk] = q.hop
+			}
 			r.fromBroadcast[tk] = q.isBroadcast
 			r.subs[tk] = append(r.subs[tk], sub{key: q.from, msgID: q.msgID})
 			if p, ok := r.wsPeers[to.ThreadID]; ok {

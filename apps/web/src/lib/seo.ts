@@ -6,7 +6,7 @@ import { DOCS, docBySlug, type Doc } from './docs';
 import { FEEDBACK_URL, ORIGIN, SOURCE_URL, SUPPORT_EMAIL } from './links';
 import { OWN_HARDWARE, PLANS } from './plans';
 
-const PUBLIC_STATIC_PATHS = ['/', '/docs', '/terms', '/privacy', '/refunds'] as const;
+const PUBLIC_STATIC_PATHS = ['/', '/download', '/docs', '/terms', '/privacy', '/refunds'] as const;
 
 /** Private, ephemeral, dev-only or internal paths kept out of search indexes. */
 export const ROBOTS_DISALLOW_PATHS = [
@@ -56,7 +56,7 @@ export function isPublicIndexablePath(pathname: string): boolean {
 /** Public HTML URLs included in /sitemap.xml (never moved stubs or .md alternates). */
 export function sitemapUrls(): string[] {
 	const docPaths = DOCS.filter((d) => d.slug !== 'index').map((d) => `/docs/${d.slug}`);
-	return ['/', '/docs', ...docPaths, '/terms', '/privacy', '/refunds'].map((p) =>
+	return ['/', '/download', '/docs', ...docPaths, '/terms', '/privacy', '/refunds'].map((p) =>
 		canonicalUrl(p)
 	);
 }

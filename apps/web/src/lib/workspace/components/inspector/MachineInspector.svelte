@@ -3223,6 +3223,10 @@
 		font-size: var(--ws-text-md);
 		outline: none;
 	}
+	.mi-select option {
+		background-color: var(--hk-field-solid);
+		color: var(--hk-text);
+	}
 	.mi-input {
 		height: 34px;
 		padding: 0 10px;

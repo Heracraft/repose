@@ -54,7 +54,7 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 		wantArgs := []string{
 			"-p",
 			"--input-format", "stream-json",
-			"--output-format", "stream-json",
+			"--output-format", "stream-json", "--replay-user-messages",
 			"--verbose",
 			"--model", "claude-opus-5-5",
 			"--effort", "max",
@@ -165,7 +165,16 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 			t.Fatalf("agy AccessFull must pass --dangerously-skip-permissions: %#v", orch.Args)
 		}
 
-		// Bare family model maps EffortMax -> --effort xhigh.
+		// Bare family model maps EffortXHigh and legacy EffortMax -> --effort xhigh.
+		bareXHigh := buildStructuredAgentCommand(cliRunSpec{
+			Agent:  AgentAgy,
+			Model:  "gemini-4-neon",
+			Effort: EffortXHigh,
+			Prompt: "Hi",
+		})
+		if !strings.Contains(strings.Join(bareXHigh.Args, " "), "--effort xhigh") {
+			t.Fatalf("agy bare model EffortXHigh must pass --effort xhigh: %#v", bareXHigh.Args)
+		}
 		bare := buildStructuredAgentCommand(cliRunSpec{
 			Agent:  AgentAgy,
 			Model:  "gemini-4-neon",
@@ -174,6 +183,19 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 		})
 		if !strings.Contains(strings.Join(bare.Args, " "), "--effort xhigh") {
 			t.Fatalf("agy bare model EffortMax must pass --effort xhigh: %#v", bare.Args)
+		}
+
+		// Effort-suffixed model with a DIFFERENT explicit effort (e.g. delegate_task
+		// inheriting gemini-4-neon-high with effort="low") strips the suffix and passes --effort.
+		overridden := buildStructuredAgentCommand(cliRunSpec{
+			Agent:  AgentAgy,
+			Model:  "gemini-4-neon-high",
+			Effort: EffortLow,
+			Prompt: "Read files",
+		})
+		overriddenJoined := strings.Join(overridden.Args, " ")
+		if !strings.Contains(overriddenJoined, "--model gemini-4-neon --effort low") {
+			t.Fatalf("agy overridden effort must strip embedded suffix and pass --effort: %#v", overridden.Args)
 		}
 	})
 
@@ -840,24 +862,27 @@ func TestModelEffortLevelsAndNormalization(t *testing.T) {
 	gemini := applyModelCapabilities(AgentGemini, []AgentModelOption{{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro"}})
 	oc := applyModelCapabilities(AgentOpenCode, []AgentModelOption{{ID: "openai/gpt-5", Label: "gpt-5"}})
 
-	want4 := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
-	want3 := []EffortLevel{EffortLow, EffortMedium, EffortHigh}
-	if !reflect.DeepEqual(claude[0].EffortLevels, want4) || claude[0].DefaultEffort != EffortHigh {
+	want5 := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
+	want4XHigh := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}
+	if !reflect.DeepEqual(claude[0].EffortLevels, want5) || claude[0].DefaultEffort != EffortHigh {
 		t.Fatalf("unexpected claude effort: %+v", claude[0])
 	}
-	if !reflect.DeepEqual(codex[0].EffortLevels, want3) || codex[0].DefaultEffort != EffortMedium {
+	if !reflect.DeepEqual(codex[0].EffortLevels, want4XHigh) || codex[0].DefaultEffort != EffortMedium {
 		t.Fatalf("unexpected codex effort: %+v", codex[0])
 	}
 	if len(agy[0].EffortLevels) != 0 || agy[0].DefaultEffort != "" {
 		t.Fatalf("expected empty effort levels for agy orchestrator: %+v", agy[0])
 	}
-	if !reflect.DeepEqual(agy[2].EffortLevels, want4) || agy[2].DefaultEffort != EffortMedium {
+	if !reflect.DeepEqual(agy[2].EffortLevels, want4XHigh) || agy[2].DefaultEffort != EffortMedium {
 		t.Fatalf("unexpected agy neon effort: %+v", agy[2])
+	}
+	if agy[4].DefaultEffort != EffortXHigh {
+		t.Fatalf("expected agy neon-xhigh default effort xhigh, got %+v", agy[4])
 	}
 	if !reflect.DeepEqual(agy[5].EffortLevels, []EffortLevel{EffortLow, EffortHigh}) || agy[5].DefaultEffort != EffortLow {
 		t.Fatalf("unexpected agy carbon effort: %+v", agy[5])
 	}
-	if !reflect.DeepEqual(pi[0].EffortLevels, want4) || pi[0].DefaultEffort != EffortMedium {
+	if !reflect.DeepEqual(pi[0].EffortLevels, want5) || pi[0].DefaultEffort != EffortMedium {
 		t.Fatalf("unexpected pi effort: %+v", pi[0])
 	}
 	if len(gemini[0].EffortLevels) != 0 || len(oc[0].EffortLevels) != 0 {

@@ -238,6 +238,7 @@
 				<span
 					class="cb-sub"
 					class:is-pending={isPending}
+					class:ws-text-shimmer={effectiveState === 'starting'}
 					class:is-err={effectiveState === 'error'}
 				>
 					{statusSubline}
@@ -361,7 +362,6 @@
 	}
 	.cb-sub.is-pending {
 		color: var(--ws-ink-2);
-		animation: cb-pulse 1.6s ease-in-out infinite;
 	}
 	.cb-sub.is-err {
 		color: var(--hk-err);
@@ -517,22 +517,6 @@
 	.cb-add-btn:disabled {
 		opacity: 0.45;
 		cursor: not-allowed;
-	}
-
-	@keyframes cb-pulse {
-		0%,
-		100% {
-			opacity: 1;
-		}
-		50% {
-			opacity: 0.55;
-		}
-	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.cb-sub.is-pending {
-			animation: none;
-		}
 	}
 
 	@media (hover: hover) and (pointer: fine) {

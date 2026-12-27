@@ -34,7 +34,7 @@
 	);
 
 	// Routes reachable while signed out: these, /docs and /try (pass links).
-	const PUBLIC_PATHS = new Set(['/', '/callback', '/terms', '/privacy', '/refunds']);
+	const PUBLIC_PATHS = new Set(['/', '/download', '/callback', '/terms', '/privacy', '/refunds']);
 	function isPublic(path: string): boolean {
 		return (
 			PUBLIC_PATHS.has(path) ||

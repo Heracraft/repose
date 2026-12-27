@@ -12,12 +12,21 @@
 	import { findGoalGroup, MAX_GROUP_NAME_CHARS } from '$lib/workspace/sidebarOrg';
 	import { leadName } from '$lib/workspace/goals';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { GoalWorkers } from '$lib/workspace/types';
-	import AgentPick from './AgentPick.svelte';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
+	import {
+		poolEntriesToWorkers,
+		sameGoalContext,
+		sameGoalWorkers,
+		workersToPoolEntries
+	} from '$lib/workspace/workerPool';
+	import type { GoalContext, GoalWorkerPoolEntry } from '$lib/workspace/types';
+	import GoalContextComposer from './GoalContextComposer.svelte';
+	import WorkerPoolPicker from './WorkerPoolPicker.svelte';
 
 	const request = $derived(workspaceStore.goalAction);
 	const goal = $derived(
-		request ? workspaceStore.goals.find(
+		request
+			? workspaceStore.goals.find(
 					(g) => g.machine === request.machine && g.lead_thread_id === request.lead
 				)
 			: undefined
@@ -41,13 +50,46 @@
 	let error = $state('');
 	let text = $state('');
 	let name = $state('');
-	let workers = $state<GoalWorkers | null>(null);
-	const agents = $derived(workspaceStore.agents.filter((a) => a.installed));
-	const sameWorkers = $derived(
-		workers?.agent === goal?.workers?.agent &&
-			(workers?.model ?? '') === (goal?.workers?.model ?? '') &&
-			(workers?.effort ?? '') === (goal?.workers?.effort ?? '')
+	let context = $state<GoalContext>({});
+	let workerPool = $state<GoalWorkerPoolEntry[]>([]);
+	let lockSingle = $state(false);
+	let restrictToPool = $state(false);
+
+	const agents = $derived(workspaceStore.agentsForMachine(goal?.machine).filter((a) => a.installed));
+	const accounts = $derived(usageAccounts.list(goal?.machine));
+
+	const draftWorkers = $derived(
+		poolEntriesToWorkers(workerPool, {
+			lockSingle,
+			allowFallback: !restrictToPool
+		})
 	);
+	const sameWorkers = $derived(sameGoalWorkers(draftWorkers, goal?.workers));
+	const sameContext = $derived(sameGoalContext(context, goal?.context));
+	const unchangedEdit = $derived(
+		text.trim() === (goal?.text.trim() ?? '') && sameWorkers && sameContext
+	);
+
+	function cloneContext(c: GoalContext | undefined): GoalContext {
+		if (!c) return {};
+		return {
+			instructions: c.instructions ?? '',
+			skills: c.skills ? [...c.skills] : [],
+			files: c.files ? [...c.files] : [],
+			attachments: c.attachments ? c.attachments.map((a) => ({ ...a })) : [],
+			thread_ids: c.thread_ids ? [...c.thread_ids] : []
+		};
+	}
+
+	function cleanContextForSave(c: GoalContext): GoalContext | null {
+		const instructions = c.instructions?.trim() || undefined;
+		const skills = c.skills && c.skills.length > 0 ? [...c.skills] : undefined;
+		const files = c.files && c.files.length > 0 ? [...c.files] : undefined;
+		const attachments = c.attachments && c.attachments.length > 0 ? [...c.attachments] : undefined;
+		const thread_ids = c.thread_ids && c.thread_ids.length > 0 ? [...c.thread_ids] : undefined;
+		if (!instructions && !skills && !files && !attachments && !thread_ids) return null;
+		return { instructions, skills, files, attachments, thread_ids };
+	}
 
 	// Each opening starts from what the goal holds now.
 	let shown: string | null = null;
@@ -60,10 +102,20 @@
 		if (!goal || !request) return;
 		if (request.kind === 'edit') {
 			text = goal.text;
-			workers = goal.workers ?? null;
+			context = cloneContext(goal.context);
+			workerPool = workersToPoolEntries(goal.workers, agents);
+			lockSingle = Boolean(
+				goal.workers?.strict && (!goal.workers.pool || goal.workers.pool.length === 0)
+			);
+			restrictToPool = Boolean(goal.workers?.pool?.length && goal.workers.allow_fallback === false);
+			if (goal.machine !== workspaceStore.activeMachineSlug) {
+				void workspaceStore.refreshAgents({ machine: goal.machine });
+			}
 		}
 		if (request.kind === 'rename') {
-			name = findGoalGroup(workspaceStore.readSidebarOrg().groups, goal)?.name ?? '';
+			name =
+				findGoalGroup(workspaceStore.readSidebarOrg().groups, goal)?.name ||
+				workspaceStore.goalNameOf(goal);
 		}
 	});
 
@@ -94,8 +146,12 @@
 		const next = text.trim();
 		if (!next) return;
 		const sameText = next === goal.text.trim();
-		if (sameText && sameWorkers) return close();
-		const change = { text: sameText ? undefined : next, workers: sameWorkers ? undefined : workers };
+		if (sameText && sameWorkers && sameContext) return close();
+		const change = {
+			text: sameText ? undefined : next,
+			workers: sameWorkers ? undefined : draftWorkers,
+			context: sameContext ? undefined : cleanContextForSave(context)
+		};
 		const g = goal;
 		void run('The goal did not change. Try again.', true, () =>
 			workspaceStore.editGoal(g.lead_thread_id, change, { machine: g.machine })
@@ -113,14 +169,20 @@
 		);
 	}
 
-	const leadOf = $derived(goal ? workspaceStore.threads.find((t) => t.machine === goal.machine && t.id === goal.lead_thread_id) : undefined);
+	const leadOf = $derived(
+		goal
+			? workspaceStore.threads.find((t) => t.machine === goal.machine && t.id === goal.lead_thread_id)
+			: undefined
+	);
 	const openSteps = $derived(goal ? goal.steps.filter((s) => s.state !== 'done').length : 0);
 	// Marking done with work in flight or steps open is said before it is done.
 	const doneSays = $derived.by(() => {
 		const parts: string[] = [];
 		if (workingCount > 0) {
 			parts.push(
-				workingCount === 1 ? '1 thread is working and stops.' : `${workingCount} threads are working and stop.`
+				workingCount === 1
+					? '1 thread is working and stops.'
+					: `${workingCount} threads are working and stop.`
 			);
 		}
 		if (openSteps > 0) {
@@ -139,35 +201,42 @@
 <Dialog
 	open={kind === 'edit'}
 	title="Edit goal"
-	description={`${leadName(leadOf, { start: true })} reads the new words on its next turn.`}
-	size="md"
+	description={`${leadName(leadOf, { start: true })} reads the updated goal and context on its next turn.`}
+	size="lg"
 	onsubmit={saveEdit}
 	submitLabel="Save"
 	{busy}
 	busyLabel="Saving…"
 	submitDisabled={!text.trim()}
-	backdropCloses={text.trim() === (goal?.text.trim() ?? '') && sameWorkers}
+	backdropCloses={unchangedEdit}
 	testid="goal-edit-dialog"
 	onclose={close}
 >
 	<div class="hk-fields">
-		<div class="gd-field">
-			<label for="goal-edit-text" class="hk-field-label">What should get done?</label>
-			<textarea
-				id="goal-edit-text"
-				class="hk-textarea gd-text"
-				rows="8"
-				maxlength="4000"
-				data-autofocus
-				aria-invalid={error ? 'true' : undefined}
-				aria-describedby={error ? 'goal-edit-error' : undefined}
-				bind:value={text}
-			></textarea>
-			{#if error}<p class="hk-field-error" id="goal-edit-error" role="alert">{error}</p>{/if}
-		</div>
-		{#if agents.length > 0 && goal?.machine === workspaceStore.activeMachineSlug}
-			<AgentPick id="goal-edit-workers" label="New workers" inherit="Same as the lead" {agents} bind:value={workers} />
+		<GoalContextComposer
+			id="goal-edit"
+			machine={goal?.machine}
+			threads={workspaceStore.threads}
+			allowName={false}
+			{error}
+			bind:text
+			bind:context
+		/>
+
+		{#if agents.length > 0}
+			<WorkerPoolPicker
+				id="goal-edit-workers"
+				label="New workers"
+				{agents}
+				{accounts}
+				nowMs={workspaceStore.nowMs}
+				bind:entries={workerPool}
+				bind:lockSingle
+				bind:restrictToPool
+			/>
 		{/if}
+
+		{#if error}<p class="hk-field-error" id="goal-edit-error" role="alert">{error}</p>{/if}
 	</div>
 </Dialog>
 
@@ -240,9 +309,5 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
-	}
-	.gd-text {
-		min-height: 10rem;
-		resize: vertical;
 	}
 </style>

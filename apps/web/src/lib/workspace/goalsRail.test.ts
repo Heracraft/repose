@@ -170,12 +170,55 @@ describe('a goal and its group', () => {
 		expect(out.noGroupFor).toEqual([]);
 	});
 
-	it('says which goal got no group when the account holds no more', () => {
+	it('exempts auto-managed goal groups from the MAX_GROUPS user budget (UX-24)', () => {
 		let state = defaultSidebarOrgState();
 		for (let i = 0; i < MAX_GROUPS; i += 1) state = createGroup(state, `g${i}`).state;
 		const out = syncGoalsIntoGroups(state, [goal()], {});
-		expect(out.state.groups).toHaveLength(MAX_GROUPS);
-		expect(out.noGroupFor).toEqual([key('lead')]);
+		expect(out.state.groups).toHaveLength(MAX_GROUPS + 1);
+		expect(out.noGroupFor).toEqual([]);
+		expect(findGoalGroup(out.state.groups, goal())?.id).toBe(goalGroupId('m1', 'lead'));
+
+		// Goal groups do not consume user MAX_GROUPS slots either.
+		const goalsOnly = defaultSidebarOrgState();
+		const manyGoals = Array.from({ length: MAX_GROUPS + 5 }, (_, i) =>
+			goal({ lead_thread_id: `lead-${i}`, thread_ids: [`lead-${i}`] })
+		);
+		const syncedMany = syncGoalsIntoGroups(goalsOnly, manyGoals, {});
+		expect(syncedMany.state.groups).toHaveLength(MAX_GROUPS + 5);
+		const userGroup = createGroup(syncedMany.state, 'My personal group');
+		expect(userGroup.group?.name).toBe('My personal group');
+	});
+
+	it('prunes settled finished auto-named goal groups and recreates on reopen while keeping renamed ones (UX-24)', () => {
+		const start = syncGoalsIntoGroups(defaultSidebarOrgState(), [goal()], {});
+		expect(start.state.groups).toHaveLength(1);
+
+		// While an open thread remains, keep the finished goal's group.
+		const finished = goal({ finished_at: '2026-12-22T12:00:00Z' });
+		const stillOpen = syncGoalsIntoGroups(start.state, [finished], start.memory, {
+			isOpenThread: (k) => k === key('lead')
+		});
+		expect(stillOpen.state.groups).toHaveLength(1);
+
+		// Once all threads are settled, prune the auto-named goal group.
+		const pruned = syncGoalsIntoGroups(stillOpen.state, [finished], stillOpen.memory, {
+			isOpenThread: () => false
+		});
+		expect(pruned.state.groups).toHaveLength(0);
+
+		// If the lead thread is reopened later, recreate the group on demand.
+		const reopened = syncGoalsIntoGroups(pruned.state, [finished], pruned.memory, {
+			isOpenThread: (k) => k === key('lead')
+		});
+		expect(reopened.state.groups).toHaveLength(1);
+
+		// A user-renamed group is never auto-pruned even when finished and settled.
+		const custom = renameGroup(reopened.state, reopened.state.groups[0].id, 'Keep forever');
+		const kept = syncGoalsIntoGroups(custom, [finished], reopened.memory, {
+			isOpenThread: () => false
+		});
+		expect(kept.state.groups).toHaveLength(1);
+		expect(kept.state.groups[0].name).toBe('Keep forever');
 	});
 
 	it('marks a name that was cut', () => {

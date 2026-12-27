@@ -48,7 +48,11 @@ function walk(dir: string, out: string[] = []): string[] {
 describe('the page colour stays on the page', () => {
 	it('forbids background: var(--hk-bg) in a component outside page chrome', () => {
 		const offenders: string[] = [];
-		const files = [...walk(join(SRC, 'lib/components')), ...walk(join(SRC, 'routes'))];
+		const files = [
+			...walk(join(SRC, 'lib/components')),
+			...walk(join(SRC, 'lib/workspace')),
+			...walk(join(SRC, 'routes'))
+		];
 		for (const file of files) {
 			const rel = relative(SRC, file);
 			const style = readFileSync(file, 'utf8').match(/<style[^>]*>([\s\S]*?)<\/style>/)?.[1];

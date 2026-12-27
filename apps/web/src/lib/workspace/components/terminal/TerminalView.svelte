@@ -596,8 +596,7 @@
 			</div>
 		{:else if socketState === 'connecting'}
 			<div class="ws-term-pill" role="status" aria-live="polite">
-				<span class="ws-arc-spinner" aria-hidden="true"></span>
-				<span>Connecting…</span>
+				<span class="ws-text-shimmer">Connecting…</span>
 			</div>
 		{:else if socketState === 'disconnected'}
 			<div class="ws-term-pill ws-term-pill--action" role="status">

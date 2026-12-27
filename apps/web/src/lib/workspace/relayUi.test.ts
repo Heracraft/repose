@@ -23,6 +23,7 @@ import {
 	isPeerSendToolStep,
 	isPeerSpawnToolStep,
 	isPeerWaitToolStep,
+	nestedSubagentKeys,
 	parsePeerSendStep,
 	parsePeerWaitStep,
 	parseTurnPeerMessage,
@@ -683,23 +684,68 @@ describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard 
 		const keyOf = (machine: string, id: string) => `${machine}:${id}`;
 		const ids = (list: ThreadSummary[] | undefined) => (list ?? []).map((t) => t.id);
 
-		it('nests what works or waits, and the open one, oldest first', () => {
+		it('keeps every open subagent (working, waiting, failed, finished) under its parent until settled', () => {
 			const threads = [
 				make('parent'),
 				child('late', { ...working, created_at: '2026-12-22T00:05:00Z' }),
-				child('asks', { status: 'needs_you', bucket: 'needs_you' }),
-				child('done'),
-				child('settled', { settled: true, bucket: 'settled' })
+				child('asks', { status: 'needs_you', bucket: 'needs_you', created_at: '2026-12-22T00:01:00Z' }),
+				child('done', { status: 'idle', bucket: 'ready', created_at: '2026-12-22T00:02:00Z' }),
+				child('failed', { status: 'error', bucket: 'ready', created_at: '2026-12-22T00:03:00Z' }),
+				child('settled', { settled: true, bucket: 'settled', created_at: '2026-12-22T00:04:00Z' })
 			];
 			expect(ids(railChildThreads(threads, keyOf, 'alpha:parent')['alpha:parent'])).toEqual([
 				'asks',
+				'done',
+				'failed',
 				'late'
 			]);
-			expect(ids(railChildThreads(threads, keyOf, 'alpha:done')['alpha:parent'])).toEqual([
+			// A settled subagent shows while open in the main canvas or split pane.
+			expect(ids(railChildThreads(threads, keyOf, 'alpha:settled')['alpha:parent'])).toEqual([
 				'asks',
 				'done',
+				'failed',
+				'settled',
 				'late'
 			]);
+			expect(
+				ids(railChildThreads(threads, keyOf, 'alpha:parent', 'alpha:settled')['alpha:parent'])
+			).toEqual(['asks', 'done', 'failed', 'settled', 'late']);
+		});
+
+		it('flattens depth-2 nested subagents under their root parent and never hides orphans or open children of settled parents', () => {
+			const threads = [
+				make('parent'),
+				child('sub-1', { created_at: '2026-12-22T00:01:00Z' }),
+				make('grandchild', {
+					parent_thread_id: 'sub-1',
+					is_subagent: true,
+					created_at: '2026-12-22T00:02:00Z'
+				}),
+				make('orphan', { parent_thread_id: 'missing-parent', is_subagent: true }),
+				make('settled-parent', { settled: true, bucket: 'settled' }),
+				make('open-child-of-settled', {
+					parent_thread_id: 'settled-parent',
+					is_subagent: true,
+					status: 'idle'
+				})
+			];
+
+			expect(ids(railChildThreads(threads, keyOf, 'alpha:parent')['alpha:parent'])).toEqual([
+				'sub-1',
+				'grandchild'
+			]);
+
+			const nested = nestedSubagentKeys(threads, keyOf);
+			expect(nested.has('alpha:sub-1')).toBe(true);
+			expect(nested.has('alpha:grandchild')).toBe(true);
+			expect(nested.has('alpha:orphan')).toBe(false);
+			expect(nested.has('alpha:open-child-of-settled')).toBe(false);
+
+			const flat = threadsWithoutSubagents(threads);
+			expect(flat.map((t) => t.id)).toContain('orphan');
+			expect(flat.map((t) => t.id)).toContain('open-child-of-settled');
+			expect(flat.map((t) => t.id)).not.toContain('sub-1');
+			expect(flat.map((t) => t.id)).not.toContain('grandchild');
 		});
 
 		it('keeps them out of a flat list, where an idle parent reads as working', () => {

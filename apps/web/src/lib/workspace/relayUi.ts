@@ -974,25 +974,85 @@ function isWorkingThread(t: ThreadSummary): boolean {
 	return t.status === 'working' || t.bucket === 'active';
 }
 
+function isSettledThread(t: ThreadSummary): boolean {
+	return Boolean(t.settled || t.bucket === 'settled');
+}
+
 /**
- * The delegated subagents the rail nests under each parent thread, by parent key: those that work
- * or wait for the person, and the open one. A finished one stays in the turn that
- * started it, so rows do not pile up. Oldest first, so a row keeps its place while its
- * state changes.
+ * Walks `parent_thread_id` links (with cycle protection) to find the top-level
+ * ancestor thread in `byKey`. Returns undefined when the parent does not exist
+ * in the current thread list (orphan subagent).
+ */
+export function resolveRootParentThread(
+	t: ThreadSummary,
+	byKey: ReadonlyMap<string, ThreadSummary>,
+	keyOf: (machine: string, threadId: string) => string
+): ThreadSummary | undefined {
+	if (!t.is_subagent || !t.parent_thread_id) return undefined;
+	const seen = new Set<string>([keyOf(t.machine, t.id)]);
+	let cur: ThreadSummary | undefined = byKey.get(keyOf(t.machine, t.parent_thread_id));
+	if (!cur) return undefined;
+	while (cur.is_subagent && cur.parent_thread_id) {
+		const ck = keyOf(cur.machine, cur.id);
+		if (seen.has(ck)) break;
+		seen.add(ck);
+		const parent = byKey.get(keyOf(cur.machine, cur.parent_thread_id));
+		if (!parent) break;
+		cur = parent;
+	}
+	return keyOf(cur.machine, cur.id) === keyOf(t.machine, t.id) ? undefined : cur;
+}
+
+/**
+ * Keys of delegated subagents that cleanly nest under an existing visible parent.
+ * An open subagent whose parent is missing (deleted/pruned) or settled stays out of
+ * this set so it surfaces in the rail/inbox instead of vanishing.
+ */
+export function nestedSubagentKeys(
+	threads: readonly ThreadSummary[],
+	keyOf: (machine: string, threadId: string) => string
+): Set<string> {
+	const byKey = new Map<string, ThreadSummary>();
+	for (const t of threads) byKey.set(keyOf(t.machine, t.id), t);
+	const nested = new Set<string>();
+	for (const t of threads) {
+		if (!t.is_subagent || !t.parent_thread_id) continue;
+		const root = resolveRootParentThread(t, byKey, keyOf);
+		if (!root) continue;
+		if (!isSettledThread(t) && isSettledThread(root)) continue;
+		nested.add(keyOf(t.machine, t.id));
+	}
+	return nested;
+}
+
+/**
+ * The delegated subagents nested under each root parent thread, by parent key.
+ * Every open (non-settled) subagent stays under its parent — working, waiting,
+ * failed, or finished — until settled individually, cleared by the parent agent,
+ * or settled with its parent. A settled subagent appears only while currently open
+ * in the main canvas or split pane. Oldest first, so rows hold their place.
  */
 export function railChildThreads(
 	threads: readonly ThreadSummary[],
 	keyOf: (machine: string, threadId: string) => string,
-	activeKey: string | null | undefined
+	activeKey: string | null | undefined,
+	sideKey?: string | null
 ): Record<string, ThreadSummary[]> {
+	const byKey = new Map<string, ThreadSummary>();
+	for (const t of threads) byKey.set(keyOf(t.machine, t.id), t);
+
 	const out: Record<string, ThreadSummary[]> = {};
 	for (const t of threads) {
 		if (!t.is_subagent || !t.parent_thread_id) continue;
-		const open = keyOf(t.machine, t.id) === activeKey;
-		const settled = t.settled || t.bucket === 'settled';
-		const live = isWorkingThread(t) || t.status === 'needs_you' || t.bucket === 'needs_you';
-		if (!open && (settled || !live)) continue;
-		(out[keyOf(t.machine, t.parent_thread_id)] ??= []).push(t);
+		const root = resolveRootParentThread(t, byKey, keyOf);
+		if (!root) continue;
+		const key = keyOf(t.machine, t.id);
+		const settled = isSettledThread(t);
+		if (!settled && isSettledThread(root)) continue;
+		const open = (activeKey && key === activeKey) || (sideKey && key === sideKey);
+		if (settled && !open) continue;
+		const rootKey = keyOf(root.machine, root.id);
+		(out[rootKey] ??= []).push(t);
 	}
 	for (const list of Object.values(out)) {
 		list.sort(
@@ -1004,21 +1064,31 @@ export function railChildThreads(
 }
 
 /**
- * The threads a flat list shows: delegated subagents stay with their parent, and a
- * parent whose turn has ended reads as working while one of them does.
+ * The top-level threads a flat list shows: delegated subagents with a visible parent
+ * stay nested under that parent (orphans and open children of settled parents stay
+ * visible so nothing vanishes), and an idle parent reads as working while one of its
+ * subagents does.
  */
 export function threadsWithoutSubagents(threads: readonly ThreadSummary[]): ThreadSummary[] {
+	const keyOf = (machine: string, id: string) => `${machine}:${id}`;
+	const byKey = new Map<string, ThreadSummary>();
+	for (const t of threads) byKey.set(keyOf(t.machine, t.id), t);
+	const nested = nestedSubagentKeys(threads, keyOf);
+
 	const working: Record<string, number> = {};
 	for (const t of threads) {
-		if (!t.is_subagent || !t.parent_thread_id || t.settled || !isWorkingThread(t)) continue;
-		const key = `${t.machine}:${t.parent_thread_id}`;
-		working[key] = (working[key] ?? 0) + 1;
+		const k = keyOf(t.machine, t.id);
+		if (!nested.has(k) || isSettledThread(t) || !isWorkingThread(t)) continue;
+		const root = resolveRootParentThread(t, byKey, keyOf);
+		if (!root) continue;
+		const rk = keyOf(root.machine, root.id);
+		working[rk] = (working[rk] ?? 0) + 1;
 	}
 	const out: ThreadSummary[] = [];
 	for (const t of threads) {
-		if (t.is_subagent && t.parent_thread_id) continue;
-		const n = working[`${t.machine}:${t.id}`] ?? 0;
-		if (n === 0 || t.settled || t.status !== 'idle') {
+		if (nested.has(keyOf(t.machine, t.id))) continue;
+		const n = working[keyOf(t.machine, t.id)] ?? 0;
+		if (n === 0 || isSettledThread(t) || t.status !== 'idle') {
 			out.push(t);
 			continue;
 		}

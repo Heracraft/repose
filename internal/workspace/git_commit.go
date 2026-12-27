@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -65,13 +67,19 @@ func (s *Server) GetGitCommit(ctx context.Context, machine, requestedWorktree, s
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	target := s.repoRootPath()
+	repoRoot := s.repoRootPath()
+	target := repoRoot
 	if wt := strings.TrimSpace(requestedWorktree); wt != "" {
-		matched, ok := matchStrictWorktree(wt, s.homeDir, DiscoverWorktrees(ctx, s.repoRootPath()))
-		if !ok {
+		matched, ok := matchStrictWorktree(wt, s.homeDir, DiscoverWorktrees(ctx, repoRoot))
+		if ok {
+			target = matched
+		} else if s.isRemovedProjectWorktree(machine, wt, repoRoot) {
+			// Merged and removed worker worktrees share the repo's object DB,
+			// so fall back to repoRoot rather than failing 400 on proof inspection.
+			target = repoRoot
+		} else {
 			return GitCommitView{}, errBadWorktree
 		}
-		target = matched
 	}
 	if target == "" {
 		return GitCommitView{}, errBadWorktree
@@ -91,6 +99,35 @@ func (s *Server) GetGitCommit(ctx context.Context, machine, requestedWorktree, s
 	// -m --first-parent shows a merge as what it brought to its first parent.
 	resp.readDiff(ctx, target, "show", "--format=", "-M", "-m", "--first-parent", commit)
 	return resp, nil
+}
+
+// isRemovedProjectWorktree reports whether query refers to a removed sibling
+// worktree of repoRoot (e.g. merged & removed per goal Rule 5) or a recorded
+// thread worktree on this machine. Malicious/traversal or unrelated paths return false.
+func (s *Server) isRemovedProjectWorktree(machine, query, repoRoot string) bool {
+	if repoRoot == "" {
+		return false
+	}
+	q := strings.TrimSpace(query)
+	if q == "" || strings.Contains(q, "..") {
+		return false
+	}
+	cleanRoot := filepath.Clean(repoRoot)
+	cleanAbs := filepath.Clean(expandHome(q))
+	if !filepath.IsAbs(cleanAbs) && s.homeDir != "" && !strings.HasPrefix(q, "~") {
+		cleanAbs = filepath.Clean(filepath.Join(s.homeDir, q))
+	}
+	repoParent := filepath.Dir(cleanRoot)
+	repoBase := filepath.Base(cleanRoot)
+	if filepath.Dir(cleanAbs) == repoParent && strings.HasPrefix(filepath.Base(cleanAbs), repoBase+"-") {
+		if _, err := os.Stat(cleanAbs); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	if s.runner != nil && s.runner.hasThreadWithWorktree(machine, q, cleanAbs) {
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleGitCommitShow(w http.ResponseWriter, r *http.Request) {

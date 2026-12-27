@@ -22,6 +22,7 @@ import {
 	detectInstallMode,
 	MAX_INSTALLED_VERSIONS,
 	scanInstalledVersions,
+	upgradeHintFor,
 	type MacSquirrelBridge
 } from './updater';
 
@@ -540,6 +541,7 @@ describe('DesktopUpdater', () => {
 				arch: 'arm64',
 				isPackaged: true,
 				isMacCodeSigned: true,
+				caskroomDirs: [],
 				env: { REPOSE_DESKTOP_UPDATE_URL: feedBaseUrl },
 				pubKeyPem: publicKey,
 				macAutoUpdater: fakeSquirrel
@@ -1060,5 +1062,345 @@ describe('sign-manifest.mjs round-trip verification', () => {
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('macOS Homebrew Cask detection and template contract', () => {
+	it('detects Homebrew Cask installs when Caskroom symlinks to the running .app bundle', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-real-'));
+		try {
+			const installedApp = path.join(tmp, 'Applications', 'Repose.app');
+			const appRoot = path.join(installedApp, 'Contents', 'Resources', 'app');
+			const resourcesPath = path.join(installedApp, 'Contents', 'Resources');
+			const execPath = path.join(installedApp, 'Contents', 'MacOS', 'Repose');
+			fs.mkdirSync(appRoot, { recursive: true });
+			fs.mkdirSync(path.dirname(execPath), { recursive: true });
+			fs.writeFileSync(execPath, '#!/bin/sh\n', { mode: 0o755 });
+
+			const missingArmCaskroom = path.join(tmp, 'opt-homebrew', 'Caskroom');
+			const intelCaskroom = path.join(tmp, 'usr-local', 'Caskroom');
+			const caskVerDir = path.join(intelCaskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(path.join(intelCaskroom, 'repose-desktop', '.metadata', '0.2.0'), {
+				recursive: true
+			});
+			fs.mkdirSync(caskVerDir, { recursive: true });
+			fs.symlinkSync(installedApp, path.join(caskVerDir, 'Repose.app'));
+
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				appRoot,
+				resourcesPath,
+				execPath,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [missingArmCaskroom, intelCaskroom]
+			});
+			expect(ownership).toEqual({
+				managedBy: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+
+			const updater = new DesktopUpdater({
+				currentVersion: '0.2.0',
+				userDataDir: path.join(tmp, 'userData'),
+				appRoot,
+				resourcesPath,
+				execPath,
+				platform: 'darwin',
+				arch: 'arm64',
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [missingArmCaskroom, intelCaskroom],
+				env: {}
+			});
+			expect(updater.getStatus()).toMatchObject({
+				installMode: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('does not misclassify a separate DMG copy of Repose.app when Homebrew also installed the cask', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-dmg-copy-'));
+		try {
+			const brewApp = path.join(tmp, 'Applications', 'Repose.app');
+			const downloadsApp = path.join(tmp, 'Downloads', 'Repose.app');
+			const downloadsAppRoot = path.join(downloadsApp, 'Contents', 'Resources', 'app');
+			const downloadsExec = path.join(downloadsApp, 'Contents', 'MacOS', 'Repose');
+			fs.mkdirSync(path.join(brewApp, 'Contents', 'MacOS'), { recursive: true });
+			fs.mkdirSync(downloadsAppRoot, { recursive: true });
+			fs.mkdirSync(path.dirname(downloadsExec), { recursive: true });
+			fs.writeFileSync(downloadsExec, '#!/bin/sh\n', { mode: 0o755 });
+
+			const caskroom = path.join(tmp, 'Caskroom');
+			const caskVerDir = path.join(caskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(caskVerDir, { recursive: true });
+			fs.symlinkSync(brewApp, path.join(caskVerDir, 'Repose.app'));
+
+			const signed = detectInstallMode({
+				platform: 'darwin',
+				appRoot: downloadsAppRoot,
+				execPath: downloadsExec,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [caskroom]
+			});
+			expect(signed).toEqual({
+				managedBy: 'dmg',
+				selfUpdatable: true,
+				upgradeHint: undefined
+			});
+
+			const unsigned = detectInstallMode({
+				platform: 'darwin',
+				appRoot: downloadsAppRoot,
+				execPath: downloadsExec,
+				isPackaged: true,
+				isMacCodeSigned: false,
+				caskroomDirs: [caskroom]
+			});
+			expect(unsigned).toEqual({
+				managedBy: 'dmg',
+				selfUpdatable: false,
+				upgradeHint: 'Download the latest release from GitHub Releases'
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('ignores .metadata, broken symlinks, missing Caskroom dirs, and unreadable dirs without throwing', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-edge-'));
+		const unreadableDir = path.join(tmp, 'Caskroom', 'repose-desktop', '0.1.9');
+		try {
+			const runningApp = path.join(tmp, 'Applications', 'Repose.app');
+			const appRoot = path.join(runningApp, 'Contents', 'Resources', 'app');
+			const execPath = path.join(runningApp, 'Contents', 'MacOS', 'Repose');
+			fs.mkdirSync(appRoot, { recursive: true });
+			fs.mkdirSync(path.dirname(execPath), { recursive: true });
+			fs.writeFileSync(execPath, '#!/bin/sh\n', { mode: 0o755 });
+
+			const caskroom = path.join(tmp, 'Caskroom');
+			const metadataDir = path.join(caskroom, 'repose-desktop', '.metadata');
+			const brokenVerDir = path.join(caskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(metadataDir, { recursive: true });
+			fs.mkdirSync(brokenVerDir, { recursive: true });
+			fs.mkdirSync(unreadableDir, { recursive: true });
+
+			// Even if .metadata contained a .app symlink to the running bundle, it must be ignored.
+			fs.symlinkSync(runningApp, path.join(metadataDir, 'Repose.app'));
+			// Broken symlink inside a real version directory.
+			fs.symlinkSync(path.join(tmp, 'nonexistent', 'Repose.app'), path.join(brokenVerDir, 'Repose.app'));
+			// Unreadable version directory (skip chmod assertion when running as root).
+			if (process.getuid?.() !== 0) {
+				fs.chmodSync(unreadableDir, 0o000);
+			}
+
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				appRoot,
+				execPath,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [path.join(tmp, 'missing-caskroom'), caskroom]
+			});
+			expect(ownership).toEqual({
+				managedBy: 'dmg',
+				selfUpdatable: true,
+				upgradeHint: undefined
+			});
+		} finally {
+			try {
+				fs.chmodSync(unreadableDir, 0o755);
+			} catch {
+				// Ignore cleanup errors.
+			}
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('keeps direct /opt/homebrew, /Caskroom, and /Cellar path fallback detection', () => {
+		for (const execPath of [
+			'/opt/homebrew/Caskroom/repose-desktop/0.2.0/Repose.app/Contents/MacOS/Repose',
+			'/usr/local/Caskroom/repose-desktop/0.2.0/Repose.app/Contents/MacOS/Repose',
+			'/usr/local/Cellar/repose-desktop/0.2.0/Repose.app/Contents/MacOS/Repose'
+		]) {
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				execPath,
+				caskroomDirs: []
+			});
+			expect(ownership).toEqual({
+				managedBy: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+		}
+	});
+
+	it('resolves nested helper .app paths to the outer Repose.app bundle', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-helper-'));
+		try {
+			const installedApp = path.join(tmp, 'Applications', 'Repose.app');
+			const helperExec = path.join(
+				installedApp,
+				'Contents',
+				'Frameworks',
+				'Repose Helper.app',
+				'Contents',
+				'MacOS',
+				'Repose Helper'
+			);
+			fs.mkdirSync(path.dirname(helperExec), { recursive: true });
+			fs.writeFileSync(helperExec, '#!/bin/sh\n', { mode: 0o755 });
+
+			const caskroom = path.join(tmp, 'Caskroom');
+			const caskVerDir = path.join(caskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(caskVerDir, { recursive: true });
+			fs.symlinkSync(installedApp, path.join(caskVerDir, 'Repose.app'));
+
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				execPath: helperExec,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [caskroom]
+			});
+			expect(ownership).toEqual({
+				managedBy: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('handles symlinked parent dirs, chained symlinks, non-.app files, and multiple version dirs', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-chain-'));
+		try {
+			const realAppsDir = path.join(tmp, 'real-apps');
+			const aliasAppsDir = path.join(tmp, 'alias-apps');
+			const installedApp = path.join(realAppsDir, 'Repose.app');
+			const unrelatedApp = path.join(tmp, 'Other', 'Repose.app');
+			const execPath = path.join(aliasAppsDir, 'Repose.app', 'Contents', 'MacOS', 'Repose');
+			fs.mkdirSync(path.join(installedApp, 'Contents', 'MacOS'), { recursive: true });
+			fs.writeFileSync(path.join(installedApp, 'Contents', 'MacOS', 'Repose'), '#!/bin/sh\n', {
+				mode: 0o755
+			});
+			fs.mkdirSync(unrelatedApp, { recursive: true });
+			fs.symlinkSync(realAppsDir, aliasAppsDir);
+
+			// Chained symlink target: Caskroom/0.2.0/Repose.app -> hopLink -> installedApp
+			const hopLink = path.join(tmp, 'hop-repose.app');
+			fs.symlinkSync(installedApp, hopLink);
+
+			const caskroom = path.join(tmp, 'Caskroom');
+			const vOldBroken = path.join(caskroom, 'repose-desktop', '0.1.0');
+			const vMidMismatch = path.join(caskroom, 'repose-desktop', '0.1.5');
+			const vNewMatch = path.join(caskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(vOldBroken, { recursive: true });
+			fs.mkdirSync(vMidMismatch, { recursive: true });
+			fs.mkdirSync(vNewMatch, { recursive: true });
+
+			fs.symlinkSync(path.join(tmp, 'deleted', 'Repose.app'), path.join(vOldBroken, 'Repose.app'));
+			fs.writeFileSync(path.join(vMidMismatch, 'README.txt'), 'not an app');
+			fs.symlinkSync(unrelatedApp, path.join(vMidMismatch, 'Repose.app'));
+			fs.writeFileSync(path.join(vNewMatch, 'notes.txt'), 'non-.app file');
+			fs.symlinkSync(hopLink, path.join(vNewMatch, 'Repose.app'));
+
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				execPath,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: [caskroom]
+			});
+			expect(ownership).toEqual({
+				managedBy: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('respects install-meta.json precedence on darwin for both homebrew and dmg overrides', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-brew-meta-'));
+		try {
+			const brewMetaApp = path.join(tmp, 'MetaBrew', 'Repose.app');
+			const brewResources = path.join(brewMetaApp, 'Contents', 'Resources');
+			fs.mkdirSync(brewResources, { recursive: true });
+			fs.writeFileSync(
+				path.join(brewResources, 'install-meta.json'),
+				JSON.stringify({ managedBy: 'homebrew' })
+			);
+
+			expect(
+				detectInstallMode({
+					platform: 'darwin',
+					resourcesPath: brewResources,
+					execPath: path.join(brewMetaApp, 'Contents', 'MacOS', 'Repose'),
+					caskroomDirs: []
+				})
+			).toEqual({
+				managedBy: 'homebrew',
+				selfUpdatable: false,
+				upgradeHint: 'brew upgrade --cask repose-desktop'
+			});
+
+			const dmgMetaApp = path.join(tmp, 'Applications', 'Repose.app');
+			const dmgResources = path.join(dmgMetaApp, 'Contents', 'Resources');
+			fs.mkdirSync(dmgResources, { recursive: true });
+			fs.writeFileSync(
+				path.join(dmgResources, 'install-meta.json'),
+				JSON.stringify({ managedBy: 'dmg' })
+			);
+
+			const caskroom = path.join(tmp, 'Caskroom');
+			const caskVerDir = path.join(caskroom, 'repose-desktop', '0.2.0');
+			fs.mkdirSync(caskVerDir, { recursive: true });
+			fs.symlinkSync(dmgMetaApp, path.join(caskVerDir, 'Repose.app'));
+
+			expect(
+				detectInstallMode({
+					platform: 'darwin',
+					resourcesPath: dmgResources,
+					execPath: path.join(dmgMetaApp, 'Contents', 'MacOS', 'Repose'),
+					isPackaged: true,
+					isMacCodeSigned: true,
+					caskroomDirs: [caskroom]
+				})
+			).toEqual({
+				managedBy: 'dmg',
+				selfUpdatable: true,
+				upgradeHint: undefined
+			});
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('keeps packaging/homebrew/repose-desktop.rb aligned with upgradeHintFor(homebrew)', () => {
+		const caskFile = path.resolve(__dirname, '../../../packaging/homebrew/repose-desktop.rb');
+		const caskFileName = path.basename(caskFile, '.rb');
+		const content = fs.readFileSync(caskFile, 'utf8');
+
+		const tokenMatch = content.match(/^cask\s+"([^"]+)"\s+do\b/m);
+		expect(tokenMatch).not.toBeNull();
+		const token = tokenMatch![1];
+
+		expect(token).toBe('repose-desktop');
+		expect(token).toBe(caskFileName);
+		expect(content).toMatch(/^\s*name\s+"Repose"\s*$/m);
+		expect(content).toMatch(/^\s*app\s+"Repose\.app"\s*$/m);
+
+		const hint = upgradeHintFor('homebrew');
+		expect(hint).toBe(`brew upgrade --cask ${token}`);
 	});
 });

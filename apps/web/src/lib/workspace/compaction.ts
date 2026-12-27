@@ -2,6 +2,7 @@
 // meter (docs/interfaces/workspace-compaction.md, DECISIONS I-2646). The row in
 // the thread, the rail and find-in-thread all read from here, so they agree.
 import type { Compaction, ThreadSummary, ToolStep, Turn } from './types';
+import { turnHasSettledApproval } from './turnSegments';
 
 /** The thread status line the daemon sets while a compaction runs. */
 export const COMPACTING_STATUS_LINE = 'Compacting context';
@@ -46,7 +47,7 @@ export function isCompactionTurn(turn: Turn | undefined | null): boolean {
 export function showsSystemNote(turn: Turn, prevTurn?: Turn): boolean {
 	if (!turn.system_note) return false;
 	if (isCompactionNote(turn.system_note)) return !turnHasCompactionStep(turn);
-	return !(prevTurn?.approval && prevTurn.approval.status !== 'pending');
+	return !(prevTurn && turnHasSettledApproval(prevTurn));
 }
 
 export function formatTokenCount(n: number): string {

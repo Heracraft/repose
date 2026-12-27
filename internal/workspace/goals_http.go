@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // The routes of docs/interfaces/workspace-goals.md. The person's client and
@@ -13,34 +16,85 @@ import (
 
 func (s *Server) registerGoalRoutes() {
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/git/commits/{sha}", s.handleGitCommitShow)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/skills", s.handleListSkills)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals", s.handleListGoals)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals", s.handleStartGoal)
-	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals/{lead}", s.goalRoute(func(m, lead string, _ *http.Request, _ http.ResponseWriter) (Goal, error) {
-		return s.runner.GetGoal(m, lead)
-	}))
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals/{lead}", s.handleGetGoal)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals/{lead}/roster", s.handleGetGoalRoster)
 	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/goals/{lead}", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
 		var req struct {
 			Text *string `json:"text"`
-			// Workers left out changes nothing; null lets workers take after the lead.
+			Name *string `json:"name"`
+			// Workers left out changes nothing; null lets workers choose dynamically.
 			Workers json.RawMessage `json:"workers"`
+			// Context left out changes nothing; null clears goal context.
+			Context json.RawMessage `json:"context"`
 		}
-		if err := decodeJSON(w, r, &req, 64<<10); err != nil || (req.Text == nil && req.Workers == nil) {
+		if err := decodeJSON(w, r, &req, 128<<10); err != nil || (req.Text == nil && req.Name == nil && req.Workers == nil && req.Context == nil) {
 			return Goal{}, &goalBadRequest{"malformed request"}
 		}
-		if req.Workers != nil {
-			var workers *GoalWorkers
+		// Validate all supplied fields upfront so a bad field never partially applies another.
+		var workers *GoalWorkers
+		hasWorkers := req.Workers != nil
+		if hasWorkers {
 			if json.Unmarshal(req.Workers, &workers) != nil {
 				return Goal{}, &goalBadRequest{"malformed request"}
 			}
 			if err := checkGoalWorkers(workers); err != nil {
 				return Goal{}, err
 			}
-			g, err := s.runner.SetGoalWorkers(m, lead, workers)
-			if err != nil || req.Text == nil {
-				return g, err
+		}
+		var goalCtx *GoalContext
+		hasContext := req.Context != nil
+		if hasContext {
+			if json.Unmarshal(req.Context, &goalCtx) != nil {
+				return Goal{}, &goalBadRequest{"malformed request"}
+			}
+			var err error
+			goalCtx, err = checkGoalContext(goalCtx)
+			if err != nil {
+				return Goal{}, err
 			}
 		}
-		return s.runner.EditGoal(m, lead, *req.Text)
+		if req.Name != nil {
+			if _, n := oneLine(*req.Name); n > maxGoalName {
+				return Goal{}, &goalBadRequest{"a goal name has at most 80 characters"}
+			}
+		}
+		if req.Text != nil {
+			if n := utf8.RuneCountInString(strings.TrimSpace(*req.Text)); n == 0 || n > maxGoalText {
+				return Goal{}, &goalBadRequest{"a goal has 1 to 4000 characters"}
+			}
+		}
+		var (
+			g   Goal
+			err error
+		)
+		if hasWorkers {
+			g, err = s.runner.SetGoalWorkers(m, lead, workers)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
+		if hasContext {
+			g, err = s.runner.SetGoalContext(m, lead, goalCtx)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
+		if req.Name != nil {
+			g, err = s.runner.RenameGoal(m, lead, *req.Name)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
+		if req.Text != nil {
+			g, err = s.runner.EditGoal(m, lead, *req.Text)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
+		return g, nil
 	}))
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals/{lead}/changes", s.handleGoalChanges)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/pause", s.goalRoute(func(m, lead string, _ *http.Request, _ http.ResponseWriter) (Goal, error) {
@@ -56,6 +110,23 @@ func (s *Server) registerGoalRoutes() {
 		}
 		return s.runner.PutGoalSteps(m, lead, req)
 	}))
+	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/goals/{lead}/now", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
+		var req struct {
+			Now string `json:"now"`
+		}
+		if err := decodeJSON(w, r, &req, 16<<10); err != nil {
+			return Goal{}, &goalBadRequest{"malformed request"}
+		}
+		return s.runner.SetGoalNow(m, lead, req.Now)
+	}))
+	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/goals/{lead}/step", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
+		var req PatchGoalStepRequest
+		if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+			return Goal{}, refuseGoal("The step is not valid JSON: send {\"id\", \"title\", \"state\", \"thread_id\", \"proof\", \"note\", \"now\"}.")
+		}
+		return s.runner.PatchGoalStep(m, lead, req)
+	}))
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/settle-worker", s.handleSettleGoalWorker)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/decisions", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
 		var req struct {
 			What string `json:"what"`
@@ -85,6 +156,89 @@ func (s *Server) registerGoalRoutes() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+}
+
+func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	if !s.fleet.IsLocal(m) {
+		writeJSON(w, http.StatusOK, map[string]any{"skills": []SkillOption{}})
+		return
+	}
+	skills := DiscoverAllSkills(s.repoRootPath(), s.homeDir)
+	writeJSON(w, http.StatusOK, map[string]any{"skills": skills})
+}
+
+func (s *Server) handleGetGoalRoster(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	roster, err := s.runner.GetGoalRoster(r.Context(), m, lead)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, roster)
+}
+
+func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	live := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("live")))
+	if live == "1" || live == "true" {
+		g, info, err := s.runner.GetGoalLive(m, lead)
+		if err != nil {
+			writeGoalError(w, err)
+			return
+		}
+		resp := map[string]any{
+			"goal":         g,
+			"workers_live": info.WorkersLive,
+		}
+		if info.BaseBranch != "" {
+			resp["base_branch"] = info.BaseBranch
+		}
+		if info.BaseCommit != "" {
+			resp["base_commit"] = info.BaseCommit
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	g, err := s.runner.GetGoal(m, lead)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"goal": g})
+}
+
+func (s *Server) handleSettleGoalWorker(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	var req struct {
+		ThreadID string `json:"thread_id"`
+	}
+	if err := decodeJSON(w, r, &req, 8<<10); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	g, err := s.runner.SettleGoalWorker(r.Context(), m, lead, req.ThreadID)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"goal": g, "settled": true})
 }
 
 func (s *Server) goalRoute(do func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error)) http.HandlerFunc {
@@ -138,7 +292,7 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req StartGoalRequest
-	if err := decodeJSON(w, r, &req, 64<<10); err != nil {
+	if err := decodeJSON(w, r, &req, 128<<10); err != nil {
 		writeDecodeJSONError(w, err)
 		return
 	}
@@ -151,6 +305,10 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := checkGoalWorkers(req.Workers); err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	if _, err := checkGoalContext(req.Context); err != nil {
 		writeGoalError(w, err)
 		return
 	}
@@ -183,25 +341,128 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleGoalChanges answers everything committed in the lead's checkout since
-// the goal began, as one diff.
+// the goal began, falling back to step commit proofs and active worker branches
+// when the lead checkout HEAD equals base (e.g. PR-branch or in-flight worktrees, AX-3).
 func (s *Server) handleGoalChanges(w http.ResponseWriter, r *http.Request) {
 	m, lead := r.PathValue("m"), r.PathValue("lead")
 	if !isSafeSlug(m) || !isSafeThreadID(lead) {
 		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
 		return
 	}
-	dir, base, err := s.runner.goalRange(m, lead)
+	leadDir, base, stepSHAs, workerDirs, err := s.runner.goalChangeTargets(m, lead)
 	if err != nil {
 		writeGoalError(w, err)
 		return
 	}
 	resp := GitCommitView{Files: []GitCommitFile{}}
-	if base != "" && dir != "" && s.fleet.IsLocal(m) {
+	if s.fleet.IsLocal(m) {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		if head := checkoutHead(ctx, dir); head != "" && head != base {
-			resp.SHA = head
-			resp.readDiff(ctx, dir, "diff", "-M", base, head)
+		if base != "" && leadDir != "" {
+			if head := checkoutHead(ctx, leadDir); head != "" && head != base {
+				resp.SHA = head
+				resp.readDiff(ctx, leadDir, "diff", "-M", base, head)
+				writeJSON(w, http.StatusOK, resp)
+				return
+			}
+		}
+		repoDir := leadDir
+		if repoDir == "" {
+			repoDir = s.repoRootPath()
+		}
+		if repoDir != "" {
+			var candidates []string
+			addCand := func(sha string) {
+				if sha != "" && sha != base && !slices.Contains(candidates, sha) {
+					candidates = append(candidates, sha)
+				}
+			}
+			for _, wdir := range workerDirs {
+				if whead := checkoutHead(ctx, wdir); whead != "" && whead != base {
+					addCand(whead)
+				}
+			}
+			for _, sha := range stepSHAs {
+				if full, err := runGit(ctx, repoDir, "rev-parse", "--verify", "--quiet", sha+"^{commit}"); err == nil {
+					addCand(strings.TrimSpace(full))
+				}
+			}
+			// Prune commits that are ancestors of another candidate so a linear
+			// PR branch yields one clean base..tip diff without duplicate hunks.
+			var tips []string
+			for i, a := range candidates {
+				shadowed := false
+				for j, b := range candidates {
+					if i == j {
+						continue
+					}
+					if _, err := runGit(ctx, repoDir, "merge-base", "--is-ancestor", a, b); err == nil {
+						shadowed = true
+						break
+					}
+				}
+				if !shadowed {
+					tips = append(tips, a)
+				}
+			}
+			if len(tips) == 1 {
+				tip := tips[0]
+				resp.SHA = tip
+				if base != "" {
+					if mb, err := runGit(ctx, repoDir, "merge-base", base, tip); err == nil && strings.TrimSpace(mb) != "" {
+						resp.readDiff(ctx, repoDir, "diff", "-M", strings.TrimSpace(mb), tip)
+					} else {
+						resp.readDiff(ctx, repoDir, "show", "--format=", "-M", "-m", "--first-parent", tip)
+					}
+				} else {
+					resp.readDiff(ctx, repoDir, "show", "--format=", "-M", "-m", "--first-parent", tip)
+				}
+			} else if len(tips) > 1 {
+				resp.SHA = tips[0]
+				fileIdx := make(map[string]int)
+				var patchBuf strings.Builder
+				for _, tip := range tips {
+					part := GitCommitView{Files: []GitCommitFile{}}
+					if base != "" {
+						if mb, err := runGit(ctx, repoDir, "merge-base", base, tip); err == nil && strings.TrimSpace(mb) != "" {
+							part.readDiff(ctx, repoDir, "diff", "-M", strings.TrimSpace(mb), tip)
+						} else {
+							part.readDiff(ctx, repoDir, "show", "--format=", "-M", "-m", "--first-parent", tip)
+						}
+					} else {
+						part.readDiff(ctx, repoDir, "show", "--format=", "-M", "-m", "--first-parent", tip)
+					}
+					if part.Truncated {
+						resp.Truncated = true
+					}
+					for _, f := range part.Files {
+						if idx, ok := fileIdx[f.Path]; ok {
+							resp.Files[idx].Additions += f.Additions
+							resp.Files[idx].Deletions += f.Deletions
+							resp.Files[idx].Binary = resp.Files[idx].Binary || f.Binary
+						} else if len(resp.Files) >= maxCommitFiles {
+							resp.Truncated = true
+						} else {
+							fileIdx[f.Path] = len(resp.Files)
+							resp.Files = append(resp.Files, f)
+						}
+						resp.Additions += f.Additions
+						resp.Deletions += f.Deletions
+					}
+					if part.Patch != "" {
+						rem := maxCommitPatchBytes - patchBuf.Len()
+						if rem <= 0 {
+							resp.Truncated = true
+						} else if len(part.Patch) > rem {
+							patchBuf.WriteString(part.Patch[:rem])
+							resp.Truncated = true
+						} else {
+							patchBuf.WriteString(part.Patch)
+						}
+					}
+				}
+				resp.Patch = patchBuf.String()
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

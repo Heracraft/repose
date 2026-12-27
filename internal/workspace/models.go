@@ -188,6 +188,25 @@ func (md *ModelDiscovery) DiscoverSWR(ctx context.Context) []AgentOption {
 	return md.discover(ctx, true)
 }
 
+// Snapshot returns the currently cached or disk-seeded agent catalog without
+// blocking on CLI subprocess probes, safe to invoke from lock-sensitive paths.
+func (md *ModelDiscovery) Snapshot() []AgentOption {
+	if md == nil {
+		return nil
+	}
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	now := md.nowFn()
+	if md.hasCached && len(md.cached) > 0 {
+		return normalizeAgents(cloneAgentOptions(md.cached))
+	}
+	md.loadDiskCacheLocked(now)
+	if md.seededFromDisk && len(md.lastGood) > 0 {
+		return normalizeAgents(md.buildFallbackFromLastGoodLocked())
+	}
+	return nil
+}
+
 func (md *ModelDiscovery) discover(ctx context.Context, allowStale bool) []AgentOption {
 	if md == nil {
 		return normalizeAgents(nil)
@@ -721,12 +740,47 @@ type claudeCatalogFile struct {
 				Runtime   struct {
 					Family string `json:"family"`
 				} `json:"runtime"`
+				Thinking struct {
+					Type          string `json:"type"`
+					EffortOptions []struct {
+						ID string `json:"id"`
+					} `json:"effort_options"`
+				} `json:"thinking"`
 			} `json:"models"`
 			ProviderAliasTargets map[string]struct {
 				Default string `json:"default"`
 			} `json:"provider_alias_targets"`
 		} `json:"config"`
 	} `json:"catalog"`
+}
+
+func canonicalizeEffortSlice(raw []string) []EffortLevel {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[EffortLevel]bool, len(raw))
+	for _, s := range raw {
+		if eff := normalizeEffort(EffortLevel(s)); eff != "" {
+			seen[eff] = true
+		}
+	}
+	canonical := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
+	var out []EffortLevel
+	for _, lvl := range canonical {
+		if seen[lvl] {
+			out = append(out, lvl)
+		}
+	}
+	return out
+}
+
+func containsEffort(levels []EffortLevel, want EffortLevel) bool {
+	for _, lvl := range levels {
+		if lvl == want {
+			return true
+		}
+	}
+	return false
 }
 
 func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, error) {
@@ -763,6 +817,16 @@ func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, err
 			Label:    label,
 			Provider: "anthropic",
 			Section:  sec,
+		}
+		thinkType := strings.ToLower(strings.TrimSpace(m.Thinking.Type))
+		if thinkType == "none" {
+			opt.noEffort = true
+		} else if len(m.Thinking.EffortOptions) > 0 {
+			rawEfforts := make([]string, 0, len(m.Thinking.EffortOptions))
+			for _, eo := range m.Thinking.EffortOptions {
+				rawEfforts = append(rawEfforts, eo.ID)
+			}
+			opt.EffortLevels = canonicalizeEffortSlice(rawEfforts)
 		}
 		if sec == "main" {
 			mainModels = append(mainModels, opt)
@@ -869,10 +933,14 @@ func parseClaudeAdditionalModels(data []byte) []AgentModelOption {
 func parseCodexModels(data []byte) ([]AgentModelOption, error) {
 	var doc struct {
 		Models []struct {
-			Slug        string `json:"slug"`
-			DisplayName string `json:"display_name"`
-			Visibility  string `json:"visibility"`
-			Priority    int    `json:"priority"`
+			Slug                     string `json:"slug"`
+			DisplayName              string `json:"display_name"`
+			Visibility               string `json:"visibility"`
+			Priority                 int    `json:"priority"`
+			DefaultReasoningLevel    string `json:"default_reasoning_level"`
+			SupportedReasoningLevels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
 		} `json:"models"`
 	}
 	payload := extractJSONPayload(data, '{', '}')
@@ -892,12 +960,26 @@ func parseCodexModels(data []byte) ([]AgentModelOption, error) {
 		if slug == "" {
 			continue
 		}
+		var efforts []EffortLevel
+		if len(m.SupportedReasoningLevels) > 0 {
+			rawEfforts := make([]string, 0, len(m.SupportedReasoningLevels))
+			for _, lvl := range m.SupportedReasoningLevels {
+				rawEfforts = append(rawEfforts, lvl.Effort)
+			}
+			efforts = canonicalizeEffortSlice(rawEfforts)
+		}
+		defEff := normalizeEffort(EffortLevel(m.DefaultReasoningLevel))
+		if defEff != "" && len(efforts) > 0 && !containsEffort(efforts, defEff) {
+			defEff = ""
+		}
 		e := entry{
 			opt: AgentModelOption{
-				ID:       slug,
-				Label:    firstNonEmpty(strings.TrimSpace(m.DisplayName), slug),
-				Provider: "openai",
-				Section:  "main",
+				ID:            slug,
+				Label:         firstNonEmpty(strings.TrimSpace(m.DisplayName), slug),
+				Provider:      "openai",
+				Section:       "main",
+				EffortLevels:  efforts,
+				DefaultEffort: defEff,
 			},
 			priority: m.Priority,
 			vis:      strings.ToLower(strings.TrimSpace(m.Visibility)),
@@ -1555,7 +1637,7 @@ func parseAgyEffortVariant(modelID string) (baseID string, effort EffortLevel, o
 		suffix string
 		eff    EffortLevel
 	}{
-		{"-xhigh", EffortMax},
+		{"-xhigh", EffortXHigh},
 		{"-max", EffortMax},
 		{"-high", EffortHigh},
 		{"-medium", EffortMedium},
@@ -1578,7 +1660,7 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 	}
 	// Pre-index discovered agy sibling effort variants so each model only advertises
 	// the effort levels it actually supports (Orchestrator models support NONE;
-	// Carbon/Claude support low/medium/high; Neon/Hydrogen support low/medium/high/xhigh).
+	// Carbon/Claude support low/medium/high; Neon/Helium/Hydrogen support low/medium/high/xhigh).
 	agyFamilyEfforts := make(map[string]map[EffortLevel]bool)
 	if agent == AgentAgy {
 		for _, m := range models {
@@ -1590,21 +1672,38 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 			}
 		}
 	}
-	canonicalEfforts := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+	canonicalEfforts := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
 
 	out := make([]AgentModelOption, len(models))
 	for i, m := range models {
 		m.SupportsImages = true
 		switch agent {
 		case AgentClaude:
-			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
-			if m.DefaultEffort == "" {
-				m.DefaultEffort = EffortHigh
+			if m.noEffort {
+				m.EffortLevels = nil
+				m.DefaultEffort = ""
+			} else {
+				if len(m.EffortLevels) == 0 {
+					m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
+				}
+				if m.DefaultEffort == "" || !containsEffort(m.EffortLevels, m.DefaultEffort) {
+					if containsEffort(m.EffortLevels, EffortHigh) {
+						m.DefaultEffort = EffortHigh
+					} else {
+						m.DefaultEffort = m.EffortLevels[0]
+					}
+				}
 			}
 		case AgentCodex:
-			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh}
-			if m.DefaultEffort == "" {
-				m.DefaultEffort = EffortMedium
+			if len(m.EffortLevels) == 0 {
+				m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}
+			}
+			if m.DefaultEffort == "" || !containsEffort(m.EffortLevels, m.DefaultEffort) {
+				if containsEffort(m.EffortLevels, EffortMedium) {
+					m.DefaultEffort = EffortMedium
+				} else {
+					m.DefaultEffort = m.EffortLevels[0]
+				}
 			}
 		case AgentAgy:
 			if isAgyOrchestratorModel(m.ID) {
@@ -1621,9 +1720,9 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 					}
 					m.EffortLevels = levels
 				} else {
-					m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+					m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}
 				}
-				if m.DefaultEffort == "" {
+				if m.DefaultEffort == "" || !containsEffort(m.EffortLevels, m.DefaultEffort) {
 					m.DefaultEffort = eff
 				}
 			} else {
@@ -1632,8 +1731,10 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 				m.DefaultEffort = ""
 			}
 		case AgentPi:
-			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
-			if m.DefaultEffort == "" {
+			if len(m.EffortLevels) == 0 {
+				m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
+			}
+			if m.DefaultEffort == "" || !containsEffort(m.EffortLevels, m.DefaultEffort) {
 				m.DefaultEffort = EffortMedium
 			}
 		case AgentGemini, AgentOpenCode:

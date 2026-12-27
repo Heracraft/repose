@@ -1,4 +1,6 @@
 import { allowChoice } from './approvalChoice.svelte';
+import { findModelVariantGroup } from './modelVariants';
+import { goalWaiting } from './goals';
 import { workspaceStore } from './store.svelte';
 
 /**
@@ -201,7 +203,13 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			(code === 'KeyY' || key === 'y' || code === 'KeyN' || key === 'n')
 		) {
 			if (inTerminal || isApprovalInputTarget(e.target)) return;
-			const pending = workspaceStore.activePendingApprovals[0];
+			const pending = workspaceStore.activeGoal
+				? goalWaiting(
+						workspaceStore.activeGoal,
+						workspaceStore.threads,
+						workspaceStore.allPendingApprovals
+					).approvals[0]
+				: workspaceStore.activePendingApprovals[0];
 			if (
 				!pending ||
 				pending.kind === 'question' ||
@@ -251,7 +259,20 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 		// mod+Shift+E: Cycle reasoning effort when active model supports effort levels.
 		if ((code === 'KeyE' || key === 'e') && e.shiftKey) {
 			if (inTerminal) return;
-			if ((workspaceStore.currentModelOption?.effort_levels?.length ?? 0) > 1) {
+			const agentKind =
+				!workspaceStore.draftNewThread && workspaceStore.activeThread
+					? workspaceStore.activeThread.agent
+					: workspaceStore.draftAgent;
+			const modelId =
+				!workspaceStore.draftNewThread && workspaceStore.activeThread
+					? workspaceStore.activeThread.model
+					: workspaceStore.draftModel;
+			const agentOpt = workspaceStore.agents.find((a) => a.kind === agentKind);
+			const variantHit = findModelVariantGroup(agentOpt, modelId);
+			const levels = variantHit?.group.variants
+				? variantHit.group.effortLevels
+				: workspaceStore.currentModelOption?.effort_levels;
+			if ((levels?.length ?? 0) > 1) {
 				e.preventDefault();
 				void workspaceStore.cycleEffort();
 			}

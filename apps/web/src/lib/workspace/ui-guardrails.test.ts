@@ -326,6 +326,33 @@ describe('Workspace UI guardrails', () => {
 		).toEqual([]);
 	});
 
+	it('forbids form controls in Workspace components from painting the canvas ground (I-2623)', () => {
+		const violations: string[] = [];
+		const fieldSelectorRe = /(?:^|[\s>+~,])(?:\.[a-z0-9_-]*(?:input|textarea|select)[a-z0-9_-]*|input|textarea|select)\b/i;
+
+		for (const file of files) {
+			const rel = relative(WORKSPACE_ROOT, file);
+			const css = extractStyle(readFileSync(file, 'utf8'));
+			if (!css) continue;
+			for (const rule of extractCssRules(css)) {
+				if (!fieldSelectorRe.test(rule.selector)) continue;
+				for (const { prop, val } of parseDeclarations(rule.body)) {
+					if (
+						(prop === 'background' || prop === 'background-color') &&
+						/var\(--(?:ws-canvas-bg|ws-bg|hk-bg)\)/.test(val)
+					) {
+						violations.push(`${rel} -> ${rule.selector} { ${prop}: ${val} }`);
+					}
+				}
+			}
+		}
+
+		expect(
+			violations,
+			'Form controls inside Workspace surfaces must step up in dark mode using var(--hk-field), never var(--ws-canvas-bg) or var(--hk-bg) (DECISIONS I-2623).'
+		).toEqual([]);
+	});
+
 	it('keeps Workspace root background rules free of mixed :has(dialog) specificity traps', () => {
 		const wsCss = readFileSync(join(WORKSPACE_ROOT, 'workspace.css'), 'utf8');
 		const rules = extractCssRules(wsCss);

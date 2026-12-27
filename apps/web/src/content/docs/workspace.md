@@ -5,7 +5,7 @@ section: Using repose
 order: 12.2
 ---
 
-Open **Workspace** (`/workspace`) to run agents across every project in your account from a browser. Click the **Workspace** logo in the left rail to return to **Projects**.
+Open **Workspace** (`/workspace`) in a browser or [Repose Desktop](/docs/desktop) to run agents across your projects. Click the **Workspace** logo in the rail to return to **Projects**.
 
 ## Threads and machines
 
@@ -19,7 +19,7 @@ You see a paused or frozen machine's threads in the rail, mobile inbox and comma
 
 Click **New machine** to get the Projects page's form: a name, a size, and a [GitHub](/docs/connectors-github) repository to clone.
 
-You get Workspace updates while your agents work: turns, cards and queued messages go on, and your agents' servers stay up. An Antigravity turn finishes first.
+You get Workspace updates while your agents work: turns, cards and queued messages go on, and your agents' servers stay up.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**, and filter inline. On a phone, the title lists one group or machine.
 
@@ -99,7 +99,7 @@ Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/S
 
 Open **Preview** on a running machine for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 15-minute signed `https://preview.repose.run/p/TOKEN/` link on an isolated origin with HTTP and WebSocket forwarding.
 
-In the app menu at the top of **Preview**, type a name or a port to find an app or open a port.
+In the **Preview** menu, type a name or port to find an app or open a port.
 
 ## Shared browser and schedules
 
@@ -109,7 +109,8 @@ In the app menu at the top of **Preview**, type a name or a port to find an app 
 
 - **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click a row to read it, or the peer name to jump there.
 - **Outgoing sends and broadcasts:** `agent_send` shows recipients and delivery status.
-- **Subagents and steering:** a turn lists its subagents and what each does now. Click one your agent delegated to open its thread. The sidebar shows it under its parent while it works, and its approvals reach you in the parent. Send **Steer** mid-turn on Claude Code, Codex, Antigravity, opencode or pi to guide a running turn; **Stop** interrupts it and keeps the session.
+- **Subagents:** a turn lists its subagents; click one to open it. Subagents stay under their parent until marked done or cleared (`repose-workspace subagent clear --all`), and route approvals there. **Stop** keeps the session.
+- **Mid-turn messages:** what you send steers the running turn at the next step. Pick **Send next** (**Queue** on a phone) to hold it until the turn ends. On Gemini CLI it waits, or pick **Interrupt**.
 
 ## Older machines
 

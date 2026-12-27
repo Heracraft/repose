@@ -42,6 +42,7 @@ vi.mock('svelte-sonner', () => ({
 	}
 }));
 
+import { toast } from 'svelte-sonner';
 import { bindWorkspaceShortcuts } from '$lib/workspace/shortcuts';
 import ApprovalCard from './ApprovalCard.svelte';
 
@@ -465,5 +466,211 @@ describe('ApprovalCard', () => {
 		const labels = Array.from(target.querySelectorAll('button')).map((b) => b.textContent?.trim());
 		expect(labels).toEqual(['yes', 'no', 'Dismiss']);
 		cleanup();
+	});
+
+	it('renders settled repose-ask questions with expandable question & answer and calm Dismissed state', () => {
+		const settledAsk = makeApproval({
+			id: 'q-settled-ask',
+			status: 'granted',
+			reason: 'Which environment should I deploy to?',
+			answer: 'staging'
+		});
+		const { target, unmount: cleanup } = mountCard(settledAsk);
+		const wrap = target.querySelector('[data-approval-kind="question"]');
+		expect(wrap).not.toBeNull();
+		const toggle = target.querySelector<HTMLButtonElement>('.q-settled-toggle')!;
+		expect(toggle).not.toBeNull();
+		expect(toggle.getAttribute('aria-expanded')).toBe('false');
+		expect(toggle.textContent).toContain('Answered');
+		expect(toggle.textContent).toContain('staging');
+		expect(toggle.textContent).not.toContain('Which environment should I deploy to?');
+
+		toggle.click();
+		flushSync();
+		expect(toggle.getAttribute('aria-expanded')).toBe('true');
+		const list = target.querySelector('dl.q-settled-list')!;
+		expect(list).not.toBeNull();
+		expect(list.textContent).toContain('Which environment should I deploy to?');
+		expect(list.textContent).toContain('staging');
+		cleanup();
+
+		const dismissedAsk = makeApproval({
+			id: 'q-dismissed-ask',
+			status: 'denied'
+		});
+		const { target: t2, unmount: cleanup2 } = mountCard(dismissedAsk);
+		expect(t2.textContent).toContain('Dismissed');
+		expect(t2.querySelector('.q-settled-toggle')).toBeNull();
+		cleanup2();
+	});
+
+	it('snapshots secret connector before await when dock approval clears or shifts on submit', async () => {
+		// 1. Clearing the last pending dock approval makes the reactive getter return undefined
+		let current: PendingApproval | undefined = makeApproval({
+			id: 'q-secret-clear',
+			kind: 'secret',
+			connector: 'STRIPE_KEY',
+			reason: 'Need STRIPE_KEY'
+		});
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const instance = mount(ApprovalCard, {
+			target,
+			props: {
+				get approval() {
+					return current as PendingApproval;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.submitSecretPrompt.mockImplementationOnce(async () => {
+			current = undefined;
+			unmount(instance);
+		});
+
+		const input = target.querySelector<HTMLInputElement>('input[type="password"]')!;
+		input.value = 'sk_live_test';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		const saveBtn = Array.from(target.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Save'
+		)!;
+		saveBtn.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		expect(toast.success).toHaveBeenCalledWith('Saved STRIPE_KEY');
+
+		target.remove();
+
+		// 2. Shifting to a second pending secret toasts the submitted secret name, not the next one
+		vi.clearAllMocks();
+		let shifted: PendingApproval = makeApproval({
+			id: 'q-secret-first',
+			kind: 'secret',
+			connector: 'FIRST_SECRET',
+			reason: 'Need FIRST_SECRET'
+		});
+		const nextSecret = makeApproval({
+			id: 'q-secret-second',
+			kind: 'secret',
+			connector: 'SECOND_SECRET',
+			reason: 'Need SECOND_SECRET'
+		});
+		const target2 = document.createElement('div');
+		document.body.appendChild(target2);
+		const instance2 = mount(ApprovalCard, {
+			target: target2,
+			props: {
+				get approval() {
+					return shifted;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.submitSecretPrompt.mockImplementationOnce(async () => {
+			shifted = nextSecret;
+		});
+
+		const input2 = target2.querySelector<HTMLInputElement>('input[type="password"]')!;
+		input2.value = 'secret-val-1';
+		input2.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		const saveBtn2 = Array.from(target2.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Save'
+		)!;
+		saveBtn2.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		expect(toast.success).toHaveBeenCalledWith('Saved FIRST_SECRET');
+
+		unmount(instance2);
+		target2.remove();
+	});
+
+	it('does not throw when dock question clears on free-text submit or dismiss', async () => {
+		let current: PendingApproval | undefined = makeApproval({
+			id: 'q-free-clear',
+			kind: 'question',
+			options: [],
+			reason: 'Continue?'
+		});
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const instance = mount(ApprovalCard, {
+			target,
+			props: {
+				get approval() {
+					return current as PendingApproval;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.answerQuestion.mockImplementationOnce(async () => {
+			current = undefined;
+			unmount(instance);
+		});
+
+		const textarea = target.querySelector<HTMLTextAreaElement>('textarea')!;
+		textarea.value = 'go ahead';
+		textarea.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		const sendBtn = Array.from(target.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Send'
+		)!;
+		sendBtn.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		target.remove();
+
+		// Dismissing when approval clears to undefined
+		vi.clearAllMocks();
+		let dismissTarget: PendingApproval | undefined = makeApproval({
+			id: 'q-dismiss-clear',
+			kind: 'question',
+			options: [],
+			reason: 'Dismiss me?'
+		});
+		const target2 = document.createElement('div');
+		document.body.appendChild(target2);
+		const instance2 = mount(ApprovalCard, {
+			target: target2,
+			props: {
+				get approval() {
+					return dismissTarget as PendingApproval;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.dismissQuestion.mockImplementationOnce(async () => {
+			dismissTarget = undefined;
+			unmount(instance2);
+		});
+
+		const dismissBtn = Array.from(target2.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Dismiss'
+		)!;
+		dismissBtn.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		target2.remove();
 	});
 });

@@ -545,3 +545,104 @@ func TestBroadcastAllSkipsOtherThreadsPrivateSubagents(t *testing.T) {
 		t.Fatalf("expected @all to reach thr-b and own thr-sub-a only, got %v", delivered)
 	}
 }
+
+func TestGoalLeadDefaultNotifyHintAndSyncHopReset(t *testing.T) {
+	proc := procTree(t, map[int]proc{
+		910: {ppid: 1, comm: "agy"},
+		911: {ppid: 910, comm: "repose-hook"},
+	})
+	tokLead := strings.Repeat("d", 64)
+	tokChild := strings.Repeat("e", 64)
+
+	rl := New(Config{
+		Source:                &fakeSource{},
+		ProcRoot:              proc,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 900 },
+		WorkspaceSpawn: func(_ context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error) {
+			return WorkspaceSpawnResponse{
+				Peer: WorkspacePeer{
+					ID:       "ws-worker-1",
+					ThreadID: "thr-worker-1",
+					Name:     "worker-1",
+					Title:    req.Title,
+					Agent:    "agy",
+					State:    sample.StateIdle,
+					Token:    tokChild,
+				},
+				Model:         "claude-haiku-5-5",
+				AccessMode:    "full",
+				DefaultNotify: true,
+				Hint:          "Goal worker policy (strict) selected claude/claude-haiku-5-5.",
+			}, nil
+		},
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			return WorkspaceDeliverResponse{
+				State:    sample.SayDelivered,
+				ResetHop: req.ThreadID == "thr-lead",
+			}, nil
+		},
+	})
+
+	if err := rl.SyncWorkspace(900, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-lead", ThreadID: "thr-lead", Name: "lead", Agent: "agy", AccessMode: "full", State: sample.StateWorking, Token: tokLead},
+		},
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 910, Agent: "agy"}},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	// DefaultNotify=true subscribes a TopLevel spawn when Notify is omitted and propagates Hint.
+	res, err := rl.SpawnAs(context.Background(), Caller{PID: 911, Token: tokLead}, SpawnRequest{
+		Title:    "worker",
+		Prompt:   "build feature",
+		TopLevel: true,
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs: %v", err)
+	}
+	if !res.Subscribed || !strings.Contains(res.Hint, "strict") {
+		t.Fatalf("expected DefaultNotify subscription and Hint propagation, got %+v", res)
+	}
+
+	// Explicit notify=false still overrides DefaultNotify=true.
+	notifyFalse := false
+	resNoNotify, err := rl.SpawnAs(context.Background(), Caller{PID: 911, Token: tokLead}, SpawnRequest{
+		Title:    "worker-quiet",
+		Prompt:   "quiet task",
+		TopLevel: true,
+		Notify:   &notifyFalse,
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs notify=false: %v", err)
+	}
+	if resNoNotify.Subscribed {
+		t.Fatalf("explicit notify=false was ignored: %+v", resNoNotify)
+	}
+
+	// ResetHop=true synchronously resets lead hop count to 0 on direct worker->lead delivery!
+	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-lead", Kind: sample.KindCompleted}); err != nil {
+		t.Fatalf("ObserveWorkspaceTurn lead idle: %v", err)
+	}
+	rl.mu.Lock()
+	rl.hops["ws:thr-worker-1"] = 5
+	rl.hops["ws:thr-lead"] = 5
+	rl.mu.Unlock()
+	sendRes, err := rl.SendAs(context.Background(), Caller{PID: 911, Token: tokChild}, SendRequest{
+		To:   "ws-lead",
+		Text: "step done",
+	})
+	if err != nil {
+		t.Fatalf("SendAs worker->lead: %v", err)
+	}
+	if sendRes.State != sample.SayDelivered {
+		t.Fatalf("expected direct delivery to idle lead, got %+v", sendRes)
+	}
+	rl.mu.Lock()
+	leadHop := rl.hops["ws:thr-lead"]
+	rl.mu.Unlock()
+	if leadHop != 0 {
+		t.Fatalf("expected ResetHop to set lead hop=0 synchronously, got %d", leadHop)
+	}
+}

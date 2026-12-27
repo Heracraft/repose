@@ -225,7 +225,6 @@ describe('WorkspaceStore cross-device state sync', () => {
 		const legacyPayload = JSON.stringify({
 			version: 1,
 			sortMode: 'updated_at',
-			showWorkingShelf: false,
 			groups: initial.state.groups,
 			visitedAt: { 'kanali:t1': 999_999 },
 			workingSince: {},
@@ -370,7 +369,6 @@ describe('WorkspaceStore cross-device state sync', () => {
 		const legacyRaw = JSON.stringify({
 			version: 1,
 			sortMode: 'updated_at',
-			showWorkingShelf: false,
 			groups: initial.state.groups,
 			visitedAt: { 'kanali:t1': 777_777 },
 			workingSince: {},

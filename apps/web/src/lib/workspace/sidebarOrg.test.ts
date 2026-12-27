@@ -298,7 +298,6 @@ describe('sidebarOrg custom groups CRUD, persistence & stale pruning', () => {
 		const storage = makeMemoryStorage();
 		let state = defaultSidebarOrgState();
 		state.sortMode = 'created_at';
-		state.showWorkingShelf = true;
 
 		for (let i = 0; i < MAX_GROUPS + 10; i++) {
 			state = createGroup(state, `Group ${i}`, [], 1000 + i).state;
@@ -312,7 +311,6 @@ describe('sidebarOrg custom groups CRUD, persistence & stale pruning', () => {
 
 		const loaded = loadSidebarOrgState(storage);
 		expect(loaded.sortMode).toBe('created_at');
-		expect(loaded.showWorkingShelf).toBe(true);
 		expect(loaded.groups.length).toBe(MAX_GROUPS);
 		expect(Object.keys(loaded.visitedAt).length).toBe(MAX_VISITED_ENTRIES);
 
@@ -570,7 +568,7 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 		]);
 	});
 
-	it('builds Most recent shelves (Pinned, Active, optional Working, Settled)', () => {
+	it('builds Most recent shelves (Pinned, Active, Settled), with a working thread in Active', () => {
 		const threads = [
 			makeThread({ id: 'pin1', pinned: true, status: 'idle' }),
 			makeThread({ id: 'act1', status: 'idle' }),
@@ -578,15 +576,10 @@ describe('sidebarOrg sorting, grouping modes & pagination', () => {
 			makeThread({ id: 'done1', settled: true, bucket: 'settled' })
 		];
 
-		const withoutWorkingShelf = buildRecentShelves(threads, false, '', statusCtx);
-		expect(withoutWorkingShelf.pinned.map((t) => t.id)).toEqual(['pin1']);
-		expect(withoutWorkingShelf.active.map((t) => t.id)).toEqual(['act1', 'wrk1']);
-		expect(withoutWorkingShelf.working).toEqual([]);
-		expect(withoutWorkingShelf.settled.map((t) => t.id)).toEqual(['done1']);
-
-		const withWorkingShelf = buildRecentShelves(threads, true, '', statusCtx);
-		expect(withWorkingShelf.working.map((t) => t.id)).toEqual(['wrk1']);
-		expect(withWorkingShelf.active.map((t) => t.id)).toEqual(['act1']);
+		const shelves = buildRecentShelves(threads, '');
+		expect(shelves.pinned.map((t) => t.id)).toEqual(['pin1']);
+		expect(shelves.active.map((t) => t.id)).toEqual(['act1', 'wrk1']);
+		expect(shelves.settled.map((t) => t.id)).toEqual(['done1']);
 	});
 
 	it('paginates settled shelf 10 + 25 and always renders the active route thread', () => {
@@ -1026,7 +1019,6 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		const legacyRaw = JSON.stringify({
 			version: 1,
 			sortMode: 'created_at',
-			showWorkingShelf: false,
 			groups: g1.state.groups,
 			visitedAt: { 'm1:t1': 5000 },
 			workingSince: { 'm1:t2': 6000 },

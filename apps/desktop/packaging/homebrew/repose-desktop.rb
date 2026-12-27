@@ -1,4 +1,4 @@
-cask "repose" do
+cask "repose-desktop" do
   arch arm: "arm64", intel: "x64"
 
   version "0.1.0"

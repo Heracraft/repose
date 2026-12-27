@@ -186,6 +186,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-wake-pill-bg: rgba(17, 17, 19, 0.06);
 	--ws-wake-pill-hover-bg: rgba(17, 17, 19, 0.11);
 	--ws-panel-card-bg: #ffffff;
+	--ws-disclosure-bg: #f7f8fa;
 	--ws-track-bg: #f2f4f7;
 	--ws-seg-track-bg: #f2f4f7;
 	--ws-seg-thumb-bg: #ffffff;
@@ -369,6 +370,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-status-done: #52555e;
 	--ws-status-done-wash: #f2f4f7;
 	--ws-tree-rail: rgba(17, 17, 19, 0.11);
+	--ws-subthread-rail: rgba(17, 17, 19, 0.24);
+	--ws-subthread-bg: rgba(17, 17, 19, 0.028);
+	--ws-subthread-badge-bg: rgba(17, 17, 19, 0.065);
+	--ws-subthread-badge-bg-hover: rgba(17, 17, 19, 0.11);
 	--ws-rail-action-bg: #eef0f3;
 	--ws-rail-action-active-bg: #ffffff;
 	--ws-glass-bg: rgba(255, 255, 255, 0.92);
@@ -390,6 +395,15 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-diff-del-ink: #b91c1c;
 	--ws-diff-pill-active-bg: rgba(22, 163, 74, 0.1);
 	--ws-diff-pill-active-border: rgba(21, 128, 61, 0.3);
+	--ws-diff-calm-add-bg: rgba(22, 163, 74, 0.045);
+	--ws-diff-calm-add-gutter: rgba(22, 163, 74, 0.085);
+	--ws-diff-calm-add-stripe: #16a34a;
+	--ws-diff-calm-add-word: rgba(22, 163, 74, 0.17);
+	--ws-diff-calm-del-bg: rgba(220, 38, 38, 0.042);
+	--ws-diff-calm-del-gutter: rgba(220, 38, 38, 0.08);
+	--ws-diff-calm-del-stripe: #dc2626;
+	--ws-diff-calm-del-word: rgba(220, 38, 38, 0.16);
+	--ws-diff-hunk-bg: #f7f8fa;
 
 	/* Light-surface syntax tokens for inline diffs */
 	--ws-syn-text: #111113;
@@ -486,6 +500,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
 		--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
 		--ws-panel-card-bg: #131318;
+		--ws-disclosure-bg: #15151b;
 		--ws-track-bg: #191920;
 		--ws-seg-track-bg: #191920;
 		--ws-seg-thumb-bg: #22222b;
@@ -671,6 +686,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-status-done: #a0a0ac;
 		--ws-status-done-wash: rgba(255, 255, 255, 0.065);
 		--ws-tree-rail: rgba(255, 255, 255, 0.105);
+		--ws-subthread-rail: rgba(255, 255, 255, 0.24);
+		--ws-subthread-bg: rgba(255, 255, 255, 0.032);
+		--ws-subthread-badge-bg: rgba(255, 255, 255, 0.08);
+		--ws-subthread-badge-bg-hover: rgba(255, 255, 255, 0.14);
 		--ws-rail-action-bg: #131318;
 		--ws-rail-action-active-bg: #1e1e26;
 		--ws-glass-bg: rgba(22, 22, 29, 0.92);
@@ -693,6 +712,15 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-diff-del-ink: #ff8080;
 		--ws-diff-pill-active-bg: rgba(34, 197, 94, 0.14);
 		--ws-diff-pill-active-border: rgba(74, 222, 128, 0.35);
+		--ws-diff-calm-add-bg: rgba(34, 197, 94, 0.045);
+		--ws-diff-calm-add-gutter: rgba(34, 197, 94, 0.085);
+		--ws-diff-calm-add-stripe: rgba(74, 222, 128, 0.72);
+		--ws-diff-calm-add-word: rgba(34, 197, 94, 0.2);
+		--ws-diff-calm-del-bg: rgba(248, 113, 113, 0.045);
+		--ws-diff-calm-del-gutter: rgba(248, 113, 113, 0.085);
+		--ws-diff-calm-del-stripe: rgba(248, 113, 113, 0.72);
+		--ws-diff-calm-del-word: rgba(248, 113, 113, 0.2);
+		--ws-diff-hunk-bg: #111217;
 		--ws-syn-text: var(--hk-code-text, #e4e4e7);
 		--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
 		--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
@@ -738,6 +766,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-wake-pill-bg: rgba(255, 255, 255, 0.08);
 	--ws-wake-pill-hover-bg: rgba(255, 255, 255, 0.13);
 	--ws-panel-card-bg: #131318;
+	--ws-disclosure-bg: #15151b;
 	--ws-track-bg: #191920;
 	--ws-seg-track-bg: #191920;
 	--ws-seg-thumb-bg: #22222b;
@@ -923,6 +952,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-status-done: #a0a0ac;
 	--ws-status-done-wash: rgba(255, 255, 255, 0.065);
 	--ws-tree-rail: rgba(255, 255, 255, 0.105);
+	--ws-subthread-rail: rgba(255, 255, 255, 0.24);
+	--ws-subthread-bg: rgba(255, 255, 255, 0.032);
+	--ws-subthread-badge-bg: rgba(255, 255, 255, 0.08);
+	--ws-subthread-badge-bg-hover: rgba(255, 255, 255, 0.14);
 	--ws-rail-action-bg: #131318;
 	--ws-rail-action-active-bg: #1e1e26;
 	--ws-glass-bg: rgba(22, 22, 29, 0.92);
@@ -945,6 +978,15 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-diff-del-ink: #ff8080;
 	--ws-diff-pill-active-bg: rgba(34, 197, 94, 0.14);
 	--ws-diff-pill-active-border: rgba(74, 222, 128, 0.35);
+	--ws-diff-calm-add-bg: rgba(34, 197, 94, 0.045);
+	--ws-diff-calm-add-gutter: rgba(34, 197, 94, 0.085);
+	--ws-diff-calm-add-stripe: rgba(74, 222, 128, 0.72);
+	--ws-diff-calm-add-word: rgba(34, 197, 94, 0.2);
+	--ws-diff-calm-del-bg: rgba(248, 113, 113, 0.045);
+	--ws-diff-calm-del-gutter: rgba(248, 113, 113, 0.085);
+	--ws-diff-calm-del-stripe: rgba(248, 113, 113, 0.72);
+	--ws-diff-calm-del-word: rgba(248, 113, 113, 0.2);
+	--ws-diff-hunk-bg: #111217;
 	--ws-syn-text: var(--hk-code-text, #e4e4e7);
 	--ws-syn-comment: var(--hk-code-comment, #7e7e8c);
 	--ws-syn-keyword: var(--hk-code-keyword, #a0a0ac);
@@ -1613,43 +1655,18 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 /* ---------- Activity & Status Indicators (Non-Universal, Zero Pulsing Halos) ---------- */
 
-@keyframes ws-spin {
-	to {
-		transform: rotate(360deg);
-	}
-}
-
-.ws-root .ws-spin {
-	animation: ws-spin 0.75s linear infinite;
-}
-
-/* 1. Hairline partial-arc spinner: compact list rows, inline captures, reconnects. */
-.ws-root .ws-arc-spinner {
-	display: inline-block;
-	width: 11px;
-	height: 11px;
-	border-radius: 999px;
-	border: 1.5px solid var(--ws-border-strong);
-	border-top-color: var(--ws-ink);
-	box-sizing: border-box;
-	flex: none;
-	animation: ws-spin 0.8s linear infinite;
-}
-
-/* 1b. Brand-accent blue dashed spinner for working sidebar thread rows. */
-.ws-root .ws-working-spinner {
+/* 1. The still mark for work under way (components/shell/WorkMark.svelte). Blue is a
+   thread at work, in the rail and the inbox; ink is a subagent, a machine, a file or a
+   message on its way. Never animated. */
+.ws-root .ws-work-mark {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	width: 12px;
-	height: 12px;
-	color: var(--ws-accent);
 	flex: none;
-	animation: ws-spin 1.4s linear infinite;
+	color: var(--ws-ink-2);
 }
-.ws-root .ws-working-spinner svg circle {
-	stroke: currentColor;
-	stroke-width: 1.85;
+.ws-root .ws-work-mark--thread {
+	color: var(--ws-accent);
 }
 
 .ws-root .ws-status-dot {
@@ -1718,45 +1735,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	animation: ws-shimmer 2.1s linear infinite;
 }
 
-/* 3. Stepped cadence bars: turn-level Working footer (distinct from list spinners & shimmers). */
-@keyframes ws-bar-cadence {
-	0%,
-	100% {
-		transform: scaleY(0.38);
-		opacity: 0.42;
-	}
-	45% {
-		transform: scaleY(1);
-		opacity: 0.95;
-	}
-}
-
-.ws-root .ws-work-bars {
-	display: inline-flex;
-	align-items: center;
-	gap: 2px;
-	height: 11px;
-	flex: none;
-}
-
-.ws-root .ws-work-bars > span {
-	display: block;
-	width: 1.5px;
-	height: 10px;
-	border-radius: 1px;
-	background: var(--ws-ink-2);
-	transform-origin: center;
-	animation: ws-bar-cadence 1.05s ease-in-out infinite;
-}
-
-.ws-root .ws-work-bars > span:nth-child(2) {
-	animation-delay: 160ms;
-}
-
-.ws-root .ws-work-bars > span:nth-child(3) {
-	animation-delay: 320ms;
-}
-
 /* Static semantic dots — strictly non-animated, reserved for exceptions & non-running state. */
 .ws-root .ws-dot-warn {
 	display: inline-block;
@@ -1788,21 +1766,11 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.ws-root .ws-arc-spinner,
-	.ws-root .ws-working-spinner,
-	.ws-root .ws-spin {
-		animation: none;
-	}
 	.ws-root .ws-text-shimmer {
 		animation: none;
 		background: none;
 		-webkit-text-fill-color: var(--ws-ink-2);
 		color: var(--ws-ink-2);
-	}
-	.ws-root .ws-work-bars > span {
-		animation: none;
-		transform: scaleY(0.7);
-		opacity: 0.7;
 	}
 }
 
@@ -2090,7 +2058,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	width: 100%;
 	margin: 12px 0 14px;
 	border: 1px solid var(--ws-border-soft);
-	border-radius: var(--ws-radius-md);
+	border-radius: var(--ws-radius-sm);
 	background: var(--ws-elevated-bg);
 	overflow: hidden;
 }
@@ -2221,7 +2189,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	position: relative;
 	margin: 12px 0 14px;
 	border: 1px solid var(--ws-border-soft);
-	border-radius: var(--ws-radius-md);
+	border-radius: var(--ws-radius-sm);
 	background: var(--ws-elevated-bg);
 	overflow: hidden;
 }
@@ -2423,7 +2391,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	background: var(--ws-code-bg);
 	color: var(--ws-syn-text);
 	border: 1px solid var(--ws-code-border);
-	border-radius: var(--ws-radius-md);
+	border-radius: var(--ws-radius-sm);
 	overflow: hidden;
 }
 
@@ -2581,7 +2549,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 .ws-root .ws-md .ws-carousel {
 	margin: 12px 0 16px;
 	border: 1px solid var(--ws-code-border);
-	border-radius: var(--ws-radius-md);
+	border-radius: var(--ws-radius-sm);
 	background: var(--ws-elevated-bg);
 	overflow: hidden;
 	outline: none;

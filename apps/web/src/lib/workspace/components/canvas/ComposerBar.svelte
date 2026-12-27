@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { leadName } from '$lib/workspace/goals';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
@@ -24,6 +25,7 @@
 		readDismissedNotes,
 		threadHold
 	} from '$lib/workspace/usageLimits';
+	import { followUpFor, takesSteer } from '$lib/workspace/followUp';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
@@ -53,7 +55,8 @@
 	import {
 		formatEffortLabel,
 		formatModelName,
-		workspaceStore
+		workspaceStore,
+		type ThreadTarget
 	} from '$lib/workspace/store.svelte';
 	import type {
 		AccessMode,
@@ -74,15 +77,60 @@
 
 	let {
 		hero = false,
+		threadTarget,
+		pane = 'main',
 		onPreviewImage
 	}: {
 		hero?: boolean;
+		threadTarget?: ThreadTarget;
+		pane?: 'main' | 'split';
 		onPreviewImage?: (
 			images: AttachmentRef[],
 			clicked: AttachmentRef,
 			triggerEl: HTMLElement
 		) => void;
 	} = $props();
+
+	let target = $derived(threadTarget);
+	let isSplit = $derived(pane === 'split');
+	let isFocusedPane = $derived((workspaceStore.focusedPane ?? 'main') === pane);
+	let isDraft = $derived(isSplit ? false : workspaceStore.draftNewThread);
+	let draft = $derived(
+		target ? workspaceStore.getComposerDraft(target) : workspaceStore.composerDraft
+	);
+	let sendingMessage = $derived(
+		target ? workspaceStore.isSendingMessage(target) : workspaceStore.sendingMessage
+	);
+	let freshSessionArmed = $derived(
+		target ? workspaceStore.isFreshSessionArmed(target) : workspaceStore.freshSessionArmed
+	);
+
+	function setDraft(value: string): void {
+		if (target) {
+			workspaceStore.setComposerDraft(value, target);
+		} else {
+			workspaceStore.composerDraft = value;
+		}
+	}
+
+	function addAttachmentToStore(att: ComposerAttachment): void {
+		if (target) workspaceStore.addComposerAttachment(att, target);
+		else workspaceStore.addComposerAttachment(att);
+	}
+
+	function updateAttachmentInStore(localId: string, patch: Partial<ComposerAttachment>): void {
+		if (target) workspaceStore.updateComposerAttachment(localId, patch, target);
+		else workspaceStore.updateComposerAttachment(localId, patch);
+	}
+
+	function removeAttachmentFromStore(localId: string): void {
+		if (target) workspaceStore.removeComposerAttachment(localId, target);
+		else workspaceStore.removeComposerAttachment(localId);
+	}
+
+	function currentStoreAttachments(): ComposerAttachment[] {
+		return target ? workspaceStore.getComposerAttachments(target) : workspaceStore.composerAttachments;
+	}
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
 	let isMobile = $derived(mobileQuery.current);
@@ -174,7 +222,9 @@
 		return Boolean(att.is_image || att.kind === 'image');
 	}
 
-	let attachments = $derived(workspaceStore.composerAttachments);
+	let attachments = $derived(
+		target ? workspaceStore.getComposerAttachments(target) : workspaceStore.composerAttachments
+	);
 	let readyAttachments = $derived(attachments.filter((a) => a.upload_state === 'ready'));
 	let hasUploadingAttachment = $derived(attachments.some((a) => a.upload_state === 'uploading'));
 	let hasErrorAttachment = $derived(attachments.some((a) => a.upload_state === 'error'));
@@ -185,15 +235,16 @@
 		null
 	);
 	let contextPopup = $state<'branch' | 'worktree' | null>(null);
-	let submitStrategy = $state<'queue' | 'steer'>('queue');
+	// What the person picked for this thread; null is the default (followUp.ts).
+	let submitStrategy = $state<'queue' | 'steer' | null>(null);
+	$effect(() => {
+		void workspaceStore.activeThreadId;
+		submitStrategy = null;
+	});
 	// A manual compaction takes no steer: a follow-up waits for it, and Stop ends it.
 	let manualCompacting = $derived.by(() => {
 		const last = activeThread?.turns[activeThread.turns.length - 1];
 		return Boolean(isStreaming && last?.streaming && isCompactionTurn(last));
-	});
-	let followUp = $derived.by((): 'queue' | 'steer' | 'interrupt' => {
-		if (manualCompacting || submitStrategy === 'queue') return 'queue';
-		return supportsLiveSteer ? 'steer' : 'interrupt';
 	});
 	let mentionedFiles = $state<string[]>([]);
 
@@ -287,7 +338,11 @@
 	// Local override for permissions when composing before a thread exists
 	let draftAccess = $state<AccessMode>('full');
 
-	let availableAgents = $derived(workspaceStore.agents);
+	let availableAgents = $derived(
+		target
+			? (workspaceStore.agentsForMachine?.(target.machine) ?? workspaceStore.agents)
+			: workspaceStore.agents
+	);
 	// Gemini CLI is omitted from the Workspace composer picker while backend/CLI
 	// support and existing Gemini threads keep working via availableAgents.
 	let pickerAgents = $derived<AgentOption[]>(
@@ -295,9 +350,16 @@
 	);
 
 	let activeThread = $derived(
-		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
+		target
+			? workspaceStore.getThreadDetail(target)
+			: workspaceStore.draftNewThread
+				? undefined
+				: workspaceStore.activeThread
 	);
-	let isStreaming = $derived(activeThread?.status === 'working');
+	let threadSummary = $derived(
+		target ? workspaceStore.getThreadSummary(target) : workspaceStore.activeThreadSummary
+	);
+	let isStreaming = $derived((activeThread?.status ?? threadSummary?.status) === 'working');
 	let isWaitingBackground = $derived(
 		Boolean(activeThread?.status === 'working' && activeThread?.waiting_background)
 	);
@@ -316,21 +378,42 @@
 		}
 		return false;
 	});
-	let currentAgent = $derived<AgentKind>(activeThread?.agent ?? workspaceStore.draftAgent);
-	let supportsLiveSteer = $derived(
-		currentAgent === 'claude' ||
-			currentAgent === 'codex' ||
-			currentAgent === 'agy' ||
-			currentAgent === 'opencode' ||
-			currentAgent === 'pi'
+	let currentAgent = $derived<AgentKind>(
+		target
+			? workspaceStore.getAgentFor(target)
+			: (activeThread?.agent ?? workspaceStore.draftAgent)
 	);
-	let currentModel = $derived<string>(activeThread?.model ?? workspaceStore.draftModel);
-	let currentAccess = $derived<AccessMode>(activeThread?.access_mode ?? draftAccess);
-	let currentEffort = $derived<EffortLevel | undefined>(workspaceStore.activeEffort);
+	let supportsLiveSteer = $derived(takesSteer(currentAgent));
+	let followUp = $derived(followUpFor(currentAgent, activeThread, submitStrategy));
+	let currentModel = $derived<string>(
+		target
+			? workspaceStore.getModelFor(target)
+			: (activeThread?.model ?? workspaceStore.draftModel)
+	);
+	let currentAccess = $derived<AccessMode>(
+		activeThread?.access_mode ?? threadSummary?.access_mode ?? draftAccess
+	);
+	let currentEffort = $derived<EffortLevel | undefined>(
+		target ? workspaceStore.getEffortFor(target) : workspaceStore.activeEffort
+	);
 	let currentModelOption = $derived<AgentModelOption | undefined>(
-		workspaceStore.currentModelOption
+		target ? workspaceStore.getModelOptionFor(target) : workspaceStore.currentModelOption
 	);
-	let machineSlug = $derived(workspaceStore.activeMachineSlug);
+	let machineSlug = $derived(target?.machine ?? workspaceStore.activeMachineSlug);
+	let pendingApprovals = $derived(
+		target
+			? workspaceStore.getPendingApprovals(target)
+			: workspaceStore.draftNewThread
+				? []
+				: workspaceStore.activePendingApprovals
+	);
+	let targetLeadGoal = $derived(
+		target
+			? workspaceStore.goals?.find(
+					(g) => g.machine === target.machine && g.lead_thread_id === target.threadId
+				)
+			: workspaceStore.activeGoal
+	);
 
 	let pickerEffortGroup = $derived.by<ModelVariantGroup | undefined>(() => {
 		const ag = pickerAgent;
@@ -473,12 +556,12 @@
 			const msg = 'File is empty.';
 			delete retryFilesById[localId];
 			if (existingLocalId) {
-				workspaceStore.updateComposerAttachment(localId, {
+				updateAttachmentInStore(localId, {
 					upload_state: 'error',
 					error_message: msg
 				});
 			} else {
-				workspaceStore.addComposerAttachment({
+				addAttachmentToStore({
 					local_id: localId,
 					name: file.name,
 					kind: 'file',
@@ -499,7 +582,7 @@
 			if (imgErr) {
 				delete retryFilesById[localId];
 				if (existingLocalId) {
-					workspaceStore.updateComposerAttachment(localId, {
+					updateAttachmentInStore(localId, {
 						is_image: false,
 						object_url: undefined,
 						data_url: undefined,
@@ -507,7 +590,7 @@
 						error_message: imgErr
 					});
 				} else {
-					workspaceStore.addComposerAttachment({
+					addAttachmentToStore({
 						local_id: localId,
 						name: file.name,
 						kind: 'image',
@@ -533,7 +616,7 @@
 
 		let createdObjectUrl: string | undefined;
 		if (existingLocalId) {
-			workspaceStore.updateComposerAttachment(localId, {
+			updateAttachmentInStore(localId, {
 				upload_state: 'uploading',
 				error_message: undefined
 			});
@@ -556,7 +639,7 @@
 				object_url: createdObjectUrl,
 				upload_state: 'uploading'
 			};
-			workspaceStore.addComposerAttachment(optimistic);
+			addAttachmentToStore(optimistic);
 
 			if (
 				!createdObjectUrl &&
@@ -567,11 +650,11 @@
 				const reader = new FileReader();
 				reader.onload = () => {
 					if (typeof reader.result !== 'string') return;
-					const current = workspaceStore.composerAttachments.find(
+					const current = currentStoreAttachments().find(
 						(a) => a.local_id === localId
 					);
 					if (current && current.upload_state === 'uploading') {
-						workspaceStore.updateComposerAttachment(localId, {
+						updateAttachmentInStore(localId, {
 							data_url: reader.result
 						});
 					}
@@ -593,7 +676,7 @@
 			}
 			if (controller.signal.aborted) return;
 			delete retryFilesById[localId];
-			workspaceStore.updateComposerAttachment(localId, {
+			updateAttachmentInStore(localId, {
 				...attachment,
 				data_url: undefined,
 				object_url: undefined,
@@ -612,7 +695,7 @@
 				return;
 			}
 			const msg = formatWorkspaceError(err, 'Upload failed');
-			workspaceStore.updateComposerAttachment(localId, {
+			updateAttachmentInStore(localId, {
 				upload_state: 'error',
 				error_message: msg
 			});
@@ -622,7 +705,7 @@
 
 	function enqueueFiles(files: File[]): void {
 		if (files.length === 0) return;
-		let remainingSlots = MAX_ATTACHMENTS - workspaceStore.composerAttachments.length;
+		let remainingSlots = MAX_ATTACHMENTS - currentStoreAttachments().length;
 		if (remainingSlots <= 0) {
 			showComposerAlert('Attach up to 8 files per message.');
 			return;
@@ -729,7 +812,7 @@
 	function retryAttachment(att: ComposerAttachment): void {
 		const file = retryFilesById[att.local_id];
 		if (!file) {
-			workspaceStore.removeComposerAttachment(att.local_id);
+			removeAttachmentFromStore(att.local_id);
 			return;
 		}
 		void uploadSingleFile(file, att.local_id);
@@ -747,7 +830,7 @@
 			delete next[att.local_id];
 			failedThumbIds = next;
 		}
-		workspaceStore.removeComposerAttachment(att.local_id);
+		removeAttachmentFromStore(att.local_id);
 	}
 
 	function handleThumbError(att: ComposerAttachment): void {
@@ -769,14 +852,21 @@
 		const resolved = targetGroup ? resolveVariantForEffort(targetGroup, level) : null;
 		const targetModel = resolved?.model;
 		if (targetAg && targetModel && (targetAg.kind !== currentAgent || targetModel.id !== currentModel)) {
-			workspaceStore.setDraftAgentModel(targetAg.kind, targetModel.id, level);
-			if (activeThread) {
+			if (!target) {
+				workspaceStore.setDraftAgentModel(targetAg.kind, targetModel.id, level);
+			}
+			if (activeThread || target) {
 				try {
-					await workspaceStore.updateThreadSettings({
+					const patch = {
 						agent: targetAg.kind,
 						model: targetModel.id,
 						effort: level
-					});
+					};
+					if (target) {
+						await workspaceStore.updateThreadSettings(patch, target);
+					} else {
+						await workspaceStore.updateThreadSettings(patch);
+					}
 					return;
 				} catch (err) {
 					toast.error(err instanceof Error ? err.message : 'Failed to update effort');
@@ -785,7 +875,11 @@
 			}
 			return;
 		}
-		await workspaceStore.setEffort(level);
+		if (target) {
+			await workspaceStore.setEffort(level, target);
+		} else {
+			await workspaceStore.setEffort(level);
+		}
 	}
 
 	let pickerAgent = $derived.by<AgentOption | undefined>(() => {
@@ -1007,7 +1101,7 @@
 		const label = ACCESS_MODES.find((m) => m.id === mode)?.label ?? mode;
 		await pickAccess(mode);
 		if (trimmed) {
-			if (!activeThread) {
+			if (!activeThread && !target) {
 				await workspaceStore.createThread({
 					agent: currentAgent,
 					model: currentModel || undefined,
@@ -1017,10 +1111,15 @@
 					prompt: trimmed
 				});
 			} else {
-				await workspaceStore.sendMessage(trimmed, {
-					mode: isStreaming && !isWaitingBackground ? followUp : 'send',
+				const sendOpts = {
+					mode: isStreaming && !isWaitingBackground ? followUp : ('send' as const),
 					effort: currentEffort
-				});
+				};
+				if (target) {
+					await workspaceStore.sendMessage(trimmed, sendOpts, target);
+				} else {
+					await workspaceStore.sendMessage(trimmed, sendOpts);
+				}
 			}
 			return;
 		}
@@ -1028,7 +1127,10 @@
 	}
 
 	async function handleEffortSlash(arg: string): Promise<void> {
-		const levels = currentModelOption?.effort_levels ?? [];
+		const hit = currentVariantHit;
+		const levels = hit?.group.variants
+			? hit.group.effortLevels
+			: (currentModelOption?.effort_levels ?? []);
 		if (levels.length === 0) {
 			toast('Active model manages effort automatically');
 			return;
@@ -1041,9 +1143,11 @@
 					? 'medium'
 					: norm === 'high'
 						? 'high'
-						: norm === 'max' || norm === 'xhigh'
-							? 'max'
-							: undefined;
+						: norm === 'xhigh' || norm === 'extra' || norm === 'extra-high' || norm === 'extra high'
+							? 'xhigh'
+							: norm === 'max'
+								? 'max'
+								: undefined;
 		if (!mapped) {
 			toggleAgentPicker();
 			return;
@@ -1052,8 +1156,12 @@
 			toast.error(`Supported effort for this model: ${levels.join(', ')}`);
 			return;
 		}
-		await workspaceStore.setEffort(mapped);
-		toast(`Effort: ${formatEffortLabel(mapped)}`);
+		if (target) {
+			await workspaceStore.setEffort(mapped, target);
+		} else {
+			await workspaceStore.setEffort(mapped);
+		}
+		toast(`Effort: ${formatPickerEffortLabel(mapped, hit?.group)}`);
 	}
 
 	const builtinSlashCommands: SlashCommand[] = [
@@ -1070,10 +1178,10 @@
 					if (workspaceStore.reopenLastAside()) {
 						return;
 					}
-					workspaceStore.composerDraft = '/btw ';
+					setDraft('/btw ');
 					requestAnimationFrame(() => {
 						if (!textareaEl) return;
-						const len = workspaceStore.composerDraft.length;
+						const len = draft.length;
 						textareaEl.focus();
 						textareaEl.setSelectionRange(len, len);
 					});
@@ -1106,11 +1214,12 @@
 			description: 'Start a fresh session on next message',
 			category: 'thread',
 			run: () => {
-				if (!activeThread) {
+				if (!activeThread && !target) {
 					toast('Start a thread before using /clear');
 					return;
 				}
-				workspaceStore.armFreshSession();
+				if (target) workspaceStore.armFreshSession(target);
+				else workspaceStore.armFreshSession();
 				textareaEl?.focus();
 			}
 		},
@@ -1121,7 +1230,8 @@
 			argHint: '[what to keep]',
 			insertOnPick: true,
 			run: async (arg) => {
-				await workspaceStore.compactThread(arg);
+				if (target) await workspaceStore.compactThread(arg, target);
+				else await workspaceStore.compactThread(arg);
 			}
 		},
 		{
@@ -1149,7 +1259,7 @@
 		},
 		{
 			name: '/effort',
-			description: 'Set reasoning effort (low, medium, high, max)',
+			description: 'Set reasoning effort (low, medium, high, xhigh, max)',
 			category: 'mode',
 			argHint: '<level>',
 			insertOnPick: true,
@@ -1199,11 +1309,13 @@
 			description: 'Mark current thread done',
 			category: 'workspace',
 			run: async () => {
-				if (!activeThread) {
+				const m = activeThread?.machine ?? target?.machine;
+				const id = activeThread?.id ?? target?.threadId;
+				if (!m || !id) {
 					toast('No active thread');
 					return;
 				}
-				await workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
+				await workspaceStore.settleThread(m, id, true);
 			}
 		},
 		{
@@ -1235,7 +1347,7 @@
 			description: 'Save a snapshot',
 			category: 'workspace',
 			run: async () => {
-				const slug = workspaceStore.activeMachineSlug;
+				const slug = machineSlug;
 				if (!slug) return;
 				await workspaceStore.createSnapshot(slug);
 			}
@@ -1246,7 +1358,7 @@
 			description: 'Resume or thaw this machine',
 			category: 'workspace',
 			run: async () => {
-				const slug = workspaceStore.activeMachineSlug;
+				const slug = machineSlug;
 				if (slug) await workspaceStore.runLifecycle(slug, 'wake');
 			}
 		},
@@ -1255,7 +1367,7 @@
 			description: 'Freeze this machine',
 			category: 'workspace',
 			run: async () => {
-				const slug = workspaceStore.activeMachineSlug;
+				const slug = machineSlug;
 				if (slug) await workspaceStore.runLifecycle(slug, 'freeze');
 			}
 		}
@@ -1326,7 +1438,7 @@
 				insertOnPick: true,
 				run: async (arg) => {
 					const prompt = arg.trim() ? `${slashName} ${arg.trim()}` : slashName;
-					if (!activeThread) {
+					if (!activeThread && !target) {
 						await workspaceStore.createThread({
 							agent: currentAgent,
 							model: currentModel || undefined,
@@ -1336,10 +1448,15 @@
 							prompt
 						});
 					} else {
-						await workspaceStore.sendMessage(prompt, {
-							mode: isStreaming && !isWaitingBackground ? followUp : 'send',
+						const sendOpts = {
+							mode: isStreaming && !isWaitingBackground ? followUp : ('send' as const),
 							effort: currentEffort
-						});
+						};
+						if (target) {
+							await workspaceStore.sendMessage(prompt, sendOpts, target);
+						} else {
+							await workspaceStore.sendMessage(prompt, sendOpts);
+						}
 					}
 				}
 			});
@@ -1348,34 +1465,33 @@
 	});
 
 	$effect(() => {
-		const machine = workspaceStore.activeMachineSlug;
+		const machine = machineSlug;
 		const agent = currentAgent;
 		const worktree = currentWorktree?.path;
 		if (!machine || !agent) return;
+		if (target && machine !== workspaceStore.activeMachineSlug) return;
 		void workspaceStore.refreshCommandsForAgent(agent, worktree);
 	});
 
 	// `/compact` is listed only for a thread whose agent can compact; typed anyway, it answers why not.
 	let slashMatches = $derived(
-		matchSlashCommands(allSlashCommands, workspaceStore.composerDraft).filter(
+		matchSlashCommands(allSlashCommands, draft).filter(
 			(c) =>
 				(c.name !== '/compact' || offersCompact(activeThread)) &&
-				(c.name !== '/new-goal' || workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug))
+				(c.name !== '/new-goal' || workspaceStore.goalsSupportedOn(machineSlug))
 		)
 	);
 
 	let slashOpen = $derived(
-		slashMatches.length > 0 &&
-			!mentionActive &&
-			slashDismissedDraft !== workspaceStore.composerDraft
+		slashMatches.length > 0 && !mentionActive && slashDismissedDraft !== draft
 	);
 
 	let showSlashCategories = $derived.by(() => {
-		const parsed = parseSlashInput(workspaceStore.composerDraft);
+		const parsed = parseSlashInput(draft);
 		return Boolean(parsed && !parsed.hasSpace && parsed.bare === '');
 	});
 
-	let skillTrigger = $derived(parseDollarSkillTrigger(workspaceStore.composerDraft, caretPos));
+	let skillTrigger = $derived(parseDollarSkillTrigger(draft, caretPos));
 
 	let skillMatches = $derived(
 		skillTrigger ? matchDollarSkills(availableSkills, skillTrigger.query) : []
@@ -1386,21 +1502,19 @@
 			skillMatches.length > 0 &&
 			!mentionActive &&
 			!slashOpen &&
-			skillDismissedDraft !== workspaceStore.composerDraft
+			skillDismissedDraft !== draft
 	);
 
-	let referencedSkills = $derived(
-		extractActiveDollarSkills(workspaceStore.composerDraft, availableSkills)
-	);
+	let referencedSkills = $derived(extractActiveDollarSkills(draft, availableSkills));
 
-	let armedAside = $derived(getArmedAsideDraft(workspaceStore.composerDraft));
+	let armedAside = $derived(getArmedAsideDraft(draft));
 
 	function syncCaret(): void {
 		if (!textareaEl) {
-			caretPos = workspaceStore.composerDraft.length;
+			caretPos = draft.length;
 			return;
 		}
-		caretPos = textareaEl.selectionStart ?? workspaceStore.composerDraft.length;
+		caretPos = textareaEl.selectionStart ?? draft.length;
 	}
 
 	function scrollActiveSlashIntoView(): void {
@@ -1422,12 +1536,12 @@
 		mentionActive = false;
 		slashDismissedDraft = null;
 		skillDismissedDraft = null;
-		if (workspaceStore.composerDraft.trim() === '/') {
-			workspaceStore.composerDraft = '';
+		if (draft.trim() === '/') {
+			setDraft('');
 			caretPos = 0;
 			return;
 		}
-		workspaceStore.composerDraft = '/';
+		setDraft('/');
 		caretPos = 1;
 		slashIndex = 0;
 		requestAnimationFrame(() => {
@@ -1444,7 +1558,7 @@
 		skillDismissedDraft = null;
 		const q = initialQuery.trim().replace(/^\$/, '');
 		const next = q ? `$${q}` : '$';
-		workspaceStore.composerDraft = next;
+		setDraft(next);
 		caretPos = next.length;
 		skillIndex = 0;
 		requestAnimationFrame(() => {
@@ -1459,11 +1573,11 @@
 		mentionActive = false;
 		slashDismissedDraft = null;
 		skillDismissedDraft = null;
-		const draft = workspaceStore.composerDraft;
-		const active = parseDollarSkillTrigger(draft, caretPos);
+		const currentDraft = draft;
+		const active = parseDollarSkillTrigger(currentDraft, caretPos);
 		if (active && active.query === '') {
-			const next = draft.slice(0, active.start) + draft.slice(active.end);
-			workspaceStore.composerDraft = next;
+			const next = currentDraft.slice(0, active.start) + currentDraft.slice(active.end);
+			setDraft(next);
 			caretPos = active.start;
 			requestAnimationFrame(() => {
 				if (!textareaEl) return;
@@ -1474,15 +1588,15 @@
 		}
 		const pos =
 			textareaEl && typeof document !== 'undefined' && document.activeElement === textareaEl
-				? (textareaEl.selectionStart ?? draft.length)
-				: draft.length;
-		const before = draft.slice(0, pos);
-		const after = draft.slice(pos);
+				? (textareaEl.selectionStart ?? currentDraft.length)
+				: currentDraft.length;
+		const before = currentDraft.slice(0, pos);
+		const after = currentDraft.slice(pos);
 		const needsSpace = before.length > 0 && !/[\s([{,:;]$/.test(before);
 		const insert = needsSpace ? ' $' : '$';
 		const next = `${before}${insert}${after}`;
 		const nextPos = before.length + insert.length;
-		workspaceStore.composerDraft = next;
+		setDraft(next);
 		caretPos = nextPos;
 		skillIndex = 0;
 		requestAnimationFrame(() => {
@@ -1495,12 +1609,8 @@
 	function insertDollarSkill(skill: SlashCommandOption): void {
 		const trigger = skillTrigger;
 		if (!trigger) return;
-		const { nextDraft, nextCaret } = insertDollarSkillToken(
-			workspaceStore.composerDraft,
-			trigger,
-			skill.name
-		);
-		workspaceStore.composerDraft = nextDraft;
+		const { nextDraft, nextCaret } = insertDollarSkillToken(draft, trigger, skill.name);
+		setDraft(nextDraft);
 		caretPos = nextCaret;
 		skillDismissedDraft = null;
 		skillIndex = 0;
@@ -1512,8 +1622,8 @@
 	}
 
 	function removeReferencedSkill(skillName: string): void {
-		const next = removeDollarSkillToken(workspaceStore.composerDraft, skillName);
-		workspaceStore.composerDraft = next;
+		const next = removeDollarSkillToken(draft, skillName);
+		setDraft(next);
 		caretPos = next.length;
 		requestAnimationFrame(() => {
 			if (!textareaEl) return;
@@ -1525,7 +1635,7 @@
 	function clearArmedAside(): void {
 		const armed = armedAside;
 		if (!armed) return;
-		workspaceStore.composerDraft = armed.question;
+		setDraft(armed.question);
 		caretPos = armed.question.length;
 		requestAnimationFrame(() => textareaEl?.focus());
 	}
@@ -1554,14 +1664,14 @@
 	}
 
 	$effect(() => {
-		void workspaceStore.composerDraft;
+		void draft;
 		void hero;
 		syncHeight();
 	});
 
 	let activeDecisionKey = $derived.by(() => {
-		if (!activeThread || workspaceStore.draftNewThread) return '';
-		const pending = workspaceStore.activePendingApprovals[0];
+		if (!activeThread || isDraft) return '';
+		const pending = pendingApprovals[0];
 		if (pending) return `${activeThread.id}:apr:${pending.id}`;
 		const turns = activeThread.turns ?? [];
 		const last = turns.length > 0 ? turns[turns.length - 1] : undefined;
@@ -1593,7 +1703,7 @@
 				textareaEl &&
 				typeof document !== 'undefined' &&
 				document.activeElement === textareaEl &&
-				workspaceStore.composerDraft.trim() === '' &&
+				draft.trim() === '' &&
 				attachments.length === 0
 			) {
 				textareaEl.blur();
@@ -1602,13 +1712,17 @@
 	});
 
 	$effect(() => {
-		void workspaceStore.activeThreadId;
-		void workspaceStore.draftNewThread;
+		void (target?.threadId ?? workspaceStore.activeThreadId);
+		void isDraft;
 		dismissComposerAlert();
 	});
 
+	let seenFocusNonce = workspaceStore.composerFocusNonce;
 	$effect(() => {
-		if (workspaceStore.composerFocusNonce > 0 && textareaEl) {
+		const nonce = workspaceStore.composerFocusNonce;
+		if (nonce === seenFocusNonce) return;
+		seenFocusNonce = nonce;
+		if (nonce > 0 && isFocusedPane && textareaEl) {
 			textareaEl.focus();
 			const len = textareaEl.value.length;
 			textareaEl.setSelectionRange(len, len);
@@ -1840,6 +1954,7 @@
 		const nonce = workspaceStore.modelPickerNonce;
 		if (nonce === seenPickerNonce) return;
 		seenPickerNonce = nonce;
+		if (!isFocusedPane) return;
 		// After the click that asked: a click outside the composer closes its menus.
 		const timer = setTimeout(() => {
 			if (isMobile) {
@@ -1890,12 +2005,13 @@
 		if (openMenu === 'mobile_settings') return; // Handled by sheet scrim
 		if (rootEl && e.target instanceof Node && !rootEl.contains(e.target)) {
 			closeAllPopovers();
-			if (slashOpen) slashDismissedDraft = workspaceStore.composerDraft;
-			if (skillOpen) skillDismissedDraft = workspaceStore.composerDraft;
+			if (slashOpen) slashDismissedDraft = draft;
+			if (skillOpen) skillDismissedDraft = draft;
 		}
 	}
 
 	function handleWindowKeyDown(e: KeyboardEvent): void {
+		if (!isFocusedPane) return;
 		if (openMenu === 'agent') {
 			const items = filteredModels.visible;
 			if (e.key === 'ArrowDown') {
@@ -1990,7 +2106,7 @@
 	function checkMentionTrigger(): void {
 		if (!textareaEl) return;
 		const pos = textareaEl.selectionStart ?? 0;
-		const before = workspaceStore.composerDraft.slice(0, pos);
+		const before = draft.slice(0, pos);
 		const match = /(^|\s)@([^\s@]*)$/.exec(before);
 		if (!match) {
 			mentionActive = false;
@@ -2011,7 +2127,7 @@
 	}
 
 	async function fetchFiles(q: string): Promise<void> {
-		const slug = workspaceStore.activeMachineSlug;
+		const slug = machineSlug;
 		if (!slug) return;
 		mentionAbort?.abort();
 		mentionAbort = new AbortController();
@@ -2033,12 +2149,12 @@
 
 	function triggerMentionFromButton(): void {
 		openMenu = null;
-		const current = workspaceStore.composerDraft;
+		const current = draft;
 		const needsSpace = current.length > 0 && !/\s$/.test(current);
-		workspaceStore.composerDraft = `${current}${needsSpace ? ' ' : ''}@`;
+		setDraft(`${current}${needsSpace ? ' ' : ''}@`);
 		requestAnimationFrame(() => {
 			if (!textareaEl) return;
-			const len = workspaceStore.composerDraft.length;
+			const len = draft.length;
 			textareaEl.focus();
 			textareaEl.setSelectionRange(len, len);
 			checkMentionTrigger();
@@ -2047,11 +2163,11 @@
 
 	function insertMention(filePath: string): void {
 		if (!textareaEl || mentionStart < 0) return;
-		const pos = textareaEl.selectionStart ?? workspaceStore.composerDraft.length;
-		const before = workspaceStore.composerDraft.slice(0, mentionStart);
-		const after = workspaceStore.composerDraft.slice(pos);
+		const pos = textareaEl.selectionStart ?? draft.length;
+		const before = draft.slice(0, mentionStart);
+		const after = draft.slice(pos);
 		const insertion = `@${filePath} `;
-		workspaceStore.composerDraft = `${before}${insertion}${after}`;
+		setDraft(`${before}${insertion}${after}`);
 		if (!mentionedFiles.includes(filePath)) {
 			mentionedFiles = [...mentionedFiles, filePath];
 		}
@@ -2068,24 +2184,24 @@
 	async function executeSlash(cmd: SlashCommand, arg = '', fromMenu = false): Promise<void> {
 		slashDismissedDraft = null;
 		if (fromMenu && cmd.insertOnPick && !arg.trim()) {
-			workspaceStore.composerDraft = `${cmd.name} `;
+			setDraft(`${cmd.name} `);
 			requestAnimationFrame(() => {
 				if (!textareaEl) return;
-				const len = workspaceStore.composerDraft.length;
+				const len = draft.length;
 				textareaEl.focus();
 				textareaEl.setSelectionRange(len, len);
 			});
 			return;
 		}
 		openMenu = null;
-		const typed = workspaceStore.composerDraft;
-		workspaceStore.composerDraft = '';
+		const typed = draft;
+		setDraft('');
 		try {
 			await cmd.run(arg);
 		} catch (err) {
 			// The command did not run: hand back what the person typed.
-			if (typed.trim() && !workspaceStore.composerDraft) {
-				workspaceStore.composerDraft = typed;
+			if (typed.trim() && !draft) {
+				setDraft(typed);
 				slashDismissedDraft = typed;
 			}
 			toast.error(formatWorkspaceError(err, `Command ${cmd.name} failed`));
@@ -2094,7 +2210,7 @@
 
 	async function submit(forcedMode?: 'send' | 'steer' | 'interrupt' | 'queue'): Promise<void> {
 		if (isTransitionalMachine) return;
-		const raw = workspaceStore.composerDraft.trim();
+		const raw = draft.trim();
 		const outgoingAtts: AttachmentRef[] = readyAttachments.map((a) => {
 			const canonicalUrl = a.url && !api.isEphemeralPreviewUrl(a.url) ? a.url : undefined;
 			return {
@@ -2122,7 +2238,7 @@
 		}
 
 		// No machine can receive this: say so instead of dropping the task.
-		if (!workspaceStore.activeMachine && workspaceStore.machines.length === 0) {
+		if (!activeMachine && workspaceStore.machines.length === 0) {
 			showComposerAlert(NO_MACHINE_MESSAGE);
 			return;
 		}
@@ -2156,12 +2272,7 @@
 			return;
 		}
 
-		if (
-			workspaceStore.sendingMessage ||
-			isActiveMachineWaking ||
-			hasActiveMachineWakeError
-		)
-			return;
+		if (sendingMessage || isActiveMachineWaking || hasActiveMachineWakeError) return;
 
 		closeAllPopovers();
 
@@ -2169,9 +2280,10 @@
 			if (raw.startsWith('!') && raw.length > 1) {
 				const shellCmd = raw.slice(1).trim();
 				if (shellCmd) {
-					workspaceStore.composerDraft = '';
+					setDraft('');
 					try {
-						await workspaceStore.runShellCommand(shellCmd);
+						if (target) await workspaceStore.runShellCommand(shellCmd, target);
+						else await workspaceStore.runShellCommand(shellCmd);
 					} catch (err) {
 						toast.error(err instanceof Error ? err.message : 'Shell command failed');
 					}
@@ -2191,7 +2303,7 @@
 		const mode = forcedMode ?? (isStreaming && !isWaitingBackground ? followUp : 'send');
 		const mentions = mentionedFiles.filter((f) => raw.includes(`@${f}`));
 		try {
-			if (!activeThread) {
+			if (!activeThread && !target) {
 				await workspaceStore.createThread({
 					agent: currentAgent,
 					model: currentModel || undefined,
@@ -2203,12 +2315,17 @@
 					attachments: outgoingAtts.length > 0 ? outgoingAtts : undefined
 				});
 			} else {
-				await workspaceStore.sendMessage(raw, {
+				const sendOpts = {
 					mode,
 					effort: currentEffort,
 					mentions: mentions.length > 0 ? mentions : undefined,
 					attachments: outgoingAtts.length > 0 ? outgoingAtts : undefined
-				});
+				};
+				if (target) {
+					await workspaceStore.sendMessage(raw, sendOpts, target);
+				} else {
+					await workspaceStore.sendMessage(raw, sendOpts);
+				}
 			}
 			mentionedFiles = [];
 			mentionActive = false;
@@ -2217,7 +2334,7 @@
 			const msg = err instanceof Error ? err.message : 'Failed to send message';
 			if (/attachment.*(?:not found|expired)/i.test(msg)) {
 				for (const att of readyAttachments) {
-					workspaceStore.removeComposerAttachment(att.local_id);
+					removeAttachmentFromStore(att.local_id);
 				}
 				showComposerAlert('Attachments expired after 24 hours and were removed. Re-attach to send.');
 			} else {
@@ -2233,13 +2350,14 @@
 			!e.ctrlKey &&
 			!e.shiftKey &&
 			e.key === 'ArrowUp' &&
-			workspaceStore.composerDraft.trim() === '' &&
+			draft.trim() === '' &&
 			attachments.length === 0 &&
 			(activeThread?.queue.some((q) => !q.peer_origin) ?? false)
 		) {
 			e.preventDefault();
 			e.stopPropagation();
-			void workspaceStore.recallLatestQueued();
+			if (target) void workspaceStore.recallLatestQueued(target);
+			else void workspaceStore.recallLatestQueued();
 			return;
 		}
 		if (mentionActive && mentionResults.length > 0) {
@@ -2281,11 +2399,11 @@
 			}
 			if (e.key === 'Escape') {
 				e.preventDefault();
-				if (workspaceStore.composerDraft.trim() === '/') {
-					workspaceStore.composerDraft = '';
+				if (draft.trim() === '/') {
+					setDraft('');
 					caretPos = 0;
 				} else {
-					slashDismissedDraft = workspaceStore.composerDraft;
+					slashDismissedDraft = draft;
 				}
 				return;
 			}
@@ -2295,7 +2413,7 @@
 				if (cmd) {
 					slashDismissedDraft = null;
 					const next = cmd.insertOnPick || cmd.argHint ? `${cmd.name} ` : cmd.name;
-					workspaceStore.composerDraft = next;
+					setDraft(next);
 					caretPos = next.length;
 				}
 				return;
@@ -2323,7 +2441,7 @@
 			}
 			if (e.key === 'Escape') {
 				e.preventDefault();
-				skillDismissedDraft = workspaceStore.composerDraft;
+				skillDismissedDraft = draft;
 				return;
 			}
 			if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
@@ -2344,11 +2462,7 @@
 			e.preventDefault();
 			void submit(
 				isStreaming && !isWaitingBackground
-					? manualCompacting
-						? 'queue'
-						: supportsLiveSteer
-							? 'steer'
-							: 'interrupt'
+					? followUpFor(currentAgent, activeThread, 'steer')
 					: 'send'
 			);
 			return;
@@ -2368,14 +2482,21 @@
 			modelQuery = '';
 			modelListNavActive = false;
 		}
-		workspaceStore.setDraftAgentModel(agent, resolved.model.id, resolved.effort);
-		if (activeThread) {
+		if (!target) {
+			workspaceStore.setDraftAgentModel(agent, resolved.model.id, resolved.effort);
+		}
+		if (activeThread || target) {
 			try {
-				await workspaceStore.updateThreadSettings({
+				const patch = {
 					agent,
 					model: resolved.model.id,
 					...(resolved.effort ? { effort: resolved.effort } : {})
-				});
+				};
+				if (target) {
+					await workspaceStore.updateThreadSettings(patch, target);
+				} else {
+					await workspaceStore.updateThreadSettings(patch);
+				}
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : 'Failed to switch model');
 			}
@@ -2384,9 +2505,13 @@
 
 	async function pickWorktree(path: string): Promise<void> {
 		if (openMenu !== 'mobile_settings') openMenu = null;
-		if (activeThread) {
+		if (activeThread || target) {
 			try {
-				await workspaceStore.updateThreadSettings({ worktree: path });
+				if (target) {
+					await workspaceStore.updateThreadSettings({ worktree: path }, target);
+				} else {
+					await workspaceStore.updateThreadSettings({ worktree: path });
+				}
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : 'Failed to switch branch');
 			}
@@ -2398,9 +2523,13 @@
 	async function pickAccess(mode: AccessMode): Promise<void> {
 		if (openMenu !== 'mobile_settings') openMenu = null;
 		draftAccess = mode;
-		if (activeThread) {
+		if (activeThread || target) {
 			try {
-				await workspaceStore.updateThreadSettings({ access_mode: mode });
+				if (target) {
+					await workspaceStore.updateThreadSettings({ access_mode: mode }, target);
+				} else {
+					await workspaceStore.updateThreadSettings({ access_mode: mode });
+				}
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : 'Failed to update mode');
 			}
@@ -2500,7 +2629,11 @@
 			: (workspaceStore.gitState?.worktrees?.length ?? 0) > 0
 	);
 
-	let activeMachine = $derived(workspaceStore.activeMachine);
+	let activeMachine = $derived(
+		target
+			? workspaceStore.machines.find((m) => m.slug === target.machine)
+			: workspaceStore.activeMachine
+	);
 	let isRestingMachine = $derived(
 		Boolean(activeMachine && activeMachine.state === 'running' && activeMachine.resting)
 	);
@@ -2517,8 +2650,12 @@
 		if (manualCompacting) return 'Send next…';
 		if (queuesAtLimit) return 'Add to the queue…';
 		// A goal's page has this one field, and it goes to the goal's lead.
-		if (activeThread && workspaceStore.activeGoal) return `Message ${leadName(activeThread)}`;
-		if (isStreaming) return supportsLiveSteer || hasRunningBackgroundSubagents ? 'Send next or steer…' : 'Send next or interrupt…';
+		if (activeThread && targetLeadGoal) {
+			return targetLeadGoal.finished_at
+				? 'Ask a question or add more to this goal…'
+				: `Add work or message ${leadName(activeThread)}…`;
+		}
+		if (isStreaming) return supportsLiveSteer ? 'Steer or send next…' : 'Send next or interrupt…';
 		if (isTransitionalMachine && machineSlug) return `Draft a prompt while ${machineSlug} starts…`;
 		if (isRestingMachine && machineSlug)
 			return `Send to ${machineWakeWords(activeMachine).verb.toLowerCase()} ${machineSlug}…`;
@@ -2527,7 +2664,7 @@
 		return 'Ask anything…';
 	});
 
-	let isShellDraft = $derived(workspaceStore.composerDraft.trimStart().startsWith('!'));
+	let isShellDraft = $derived(draft.trimStart().startsWith('!'));
 
 	// The meter shows what the agent reported and nothing guessed
 	// (docs/interfaces/workspace-compaction.md).
@@ -2633,9 +2770,15 @@
 		if (compacting) return;
 		compacting = true;
 		try {
-			await workspaceStore.compactThread(compactTakesFocus ? compactFocus : undefined);
+			const instructions = compactTakesFocus ? compactFocus : undefined;
+			if (target) {
+				await workspaceStore.compactThread(instructions, target);
+			} else {
+				await workspaceStore.compactThread(instructions);
+			}
 			compactFocus = '';
 			openMenu = null;
+			workspaceStore.setFocusedPane?.(pane);
 			workspaceStore.focusComposer();
 		} catch (err) {
 			toast.error(formatWorkspaceError(err, 'Compaction did not start.'));
@@ -2644,9 +2787,7 @@
 		}
 	}
 
-	let hasDraft = $derived(
-		workspaceStore.composerDraft.trim().length > 0 || attachments.length > 0
-	);
+	let hasDraft = $derived(draft.trim().length > 0 || attachments.length > 0);
 
 	let isActiveMachineWaking = $derived(
 		Boolean(machineSlug && workspaceStore.wakingState?.slug === machineSlug)
@@ -2661,10 +2802,10 @@
 			return armedAside.question.length > 0;
 		}
 		return (
-			(workspaceStore.composerDraft.trim().length > 0 || readyAttachments.length > 0) &&
+			(draft.trim().length > 0 || readyAttachments.length > 0) &&
 			!hasUploadingAttachment &&
 			!hasErrorAttachment &&
-			!workspaceStore.sendingMessage
+			!sendingMessage
 		);
 	});
 </script>
@@ -2718,8 +2859,11 @@
 <div
 	class="composer-wrap"
 	class:is-hero={hero}
+	data-pane={pane}
 	bind:this={rootEl}
 	role="presentation"
+	onpointerdown={() => workspaceStore.setFocusedPane?.(pane)}
+	onfocusin={() => workspaceStore.setFocusedPane?.(pane)}
 	ondragenter={handleDragEnter}
 	ondragover={handleDragOver}
 	ondragleave={handleDragLeave}
@@ -2907,7 +3051,7 @@
 		</div>
 	{/if}
 
-	{#if workspaceStore.freshSessionArmed}
+	{#if freshSessionArmed}
 		<div class="composer-fresh" role="status">
 			<span class="composer-fresh-lead">
 				<Icons name="refresh" size={12} />
@@ -2916,7 +3060,8 @@
 			<button
 				type="button"
 				class="composer-fresh-undo ws-interactive"
-				onclick={() => workspaceStore.clearFreshSession()}
+				onclick={() =>
+					target ? workspaceStore.clearFreshSession(target) : workspaceStore.clearFreshSession()}
 			>
 				Keep session
 			</button>
@@ -3043,7 +3188,7 @@
 					class="picker-item ws-interactive"
 					onclick={() => {
 						openMenu = null;
-						const slug = workspaceStore.activeMachineSlug;
+						const slug = machineSlug;
 						if (slug) {
 							void workspaceStore.createSnapshot(slug);
 						}
@@ -3054,14 +3199,18 @@
 						<span>Save snapshot</span>
 					</span>
 				</button>
-				{#if activeThread}
+				{#if activeThread || target}
 					<button
 						type="button"
 						role="menuitem"
 						class="picker-item ws-interactive"
 						onclick={() => {
 							openMenu = null;
-							void workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
+							const m = activeThread?.machine ?? target?.machine;
+							const id = activeThread?.id ?? target?.threadId;
+							if (m && id) {
+								void workspaceStore.settleThread(m, id, true);
+							}
 						}}
 					>
 						<span class="picker-item-lead">
@@ -3146,7 +3295,9 @@
 			<div class="mp-popover" role="dialog" aria-label="Choose agent and model">
 				{#if pickerAgents.length === 0}
 					<div class="mp-empty">
-						{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
+						<span class:ws-text-shimmer={!workspaceStore.initialized}>
+							{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
+						</span>
 					</div>
 				{:else}
 					<!-- Zone 1: Compact pill agent switcher strip with tiny brand logos -->
@@ -3445,7 +3596,10 @@
 										{/if}
 									</span>
 								{:else if sizeLabel}
-									<span class="att-size ws-tabular">{sizeLabel}</span>
+									<span class="att-size ws-tabular">
+										{#if att.upload_state === 'uploading'}<WorkMark size={11} />{/if}
+										{sizeLabel}
+									</span>
 								{/if}
 							</div>
 							<button
@@ -3456,9 +3610,6 @@
 							>
 								<Icons name="x" size={12} />
 							</button>
-							{#if att.upload_state === 'uploading'}
-								<span class="att-progress" aria-hidden="true"></span>
-							{/if}
 						</div>
 					{/each}
 				</div>
@@ -3471,18 +3622,18 @@
 			rows="1"
 			spellcheck="true"
 			placeholder={placeholderText}
-			value={workspaceStore.composerDraft}
+			value={draft}
 			onfocus={() => {
 				openMenu = null;
 				contextPopup = null;
 				syncCaret();
 			}}
 			oninput={(e) => {
-				workspaceStore.composerDraft = e.currentTarget.value;
+				setDraft(e.currentTarget.value);
 				caretPos = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
 				slashDismissedDraft = null;
 				skillDismissedDraft = null;
-				if (workspaceStore.composerDraft.trimStart().startsWith('/')) {
+				if (e.currentTarget.value.trimStart().startsWith('/')) {
 					openMenu = null;
 				}
 				checkMentionTrigger();
@@ -3675,20 +3826,21 @@
 				{#if isStreaming}
 					{#if hasDraft}
 						{#if !armedAside && !isWaitingBackground && !manualCompacting}
+							{@const steerOpt = {
+								value: 'steer' as const,
+								label: supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt',
+								title:
+									supportsLiveSteer || hasRunningBackgroundSubagents
+										? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
+										: `Interrupt current turn (${formatShortcut('⌘↵')})`
+							}}
+							{@const queueOpt = {
+								value: 'queue' as const,
+								label: isMobile ? 'Queue' : 'Send next'
+							}}
 							<SegmentedControl
-								options={[
-									{ value: 'queue', label: isMobile ? 'Queue' : 'Send next' },
-									{
-										value: 'steer',
-										label:
-											supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt',
-										title:
-											supportsLiveSteer || hasRunningBackgroundSubagents
-												? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
-												: `Interrupt current turn (${formatShortcut('⌘↵')})`
-									}
-								]}
-								value={submitStrategy}
+								options={supportsLiveSteer ? [steerOpt, queueOpt] : [queueOpt, steerOpt]}
+								value={followUp === 'queue' ? 'queue' : 'steer'}
 								ariaLabel="Follow-up mode"
 								role="group"
 								size="xs"
@@ -3707,7 +3859,8 @@
 							aria-label={hasRunningBackgroundSubagents
 								? 'Stop turn and background tasks'
 								: 'Stop generation'}
-							onclick={() => void workspaceStore.cancelTurn()}
+							onclick={() =>
+								void (target ? workspaceStore.cancelTurn(target) : workspaceStore.cancelTurn())}
 						>
 							<Icons name="stop" size={isMobile ? 19 : 17} />
 						</button>
@@ -3715,21 +3868,21 @@
 						<button
 							type="button"
 							class="send-btn ws-interactive"
-							class:is-sending={workspaceStore.sendingMessage}
+							class:is-sending={sendingMessage}
 							disabled={!canSubmit}
-							aria-busy={workspaceStore.sendingMessage ? 'true' : undefined}
-							aria-label={workspaceStore.sendingMessage
+							aria-busy={sendingMessage ? 'true' : undefined}
+							aria-label={sendingMessage
 								? 'Sending message'
 								: armedAside
 									? 'Ask side question'
 									: isWaitingBackground
 										? 'Send message'
 										: followUp !== 'queue'
-											? supportsLiveSteer || hasRunningBackgroundSubagents
+											? supportsLiveSteer
 												? 'Steer turn'
 												: 'Interrupt turn'
 											: 'Send next'}
-							title={workspaceStore.sendingMessage
+							title={sendingMessage
 								? 'Sending...'
 								: armedAside
 									? 'Ask side question (Enter)'
@@ -3738,8 +3891,8 @@
 										: 'Send follow-up'}
 							onclick={() => void submit()}
 						>
-							{#if workspaceStore.sendingMessage}
-								<span class="send-spinner" aria-hidden="true"></span>
+							{#if sendingMessage}
+								<WorkMark size={isMobile ? 16 : 14} />
 							{:else}
 								<Icons name="send" size={isMobile ? 16 : 14} />
 							{/if}
@@ -3754,7 +3907,8 @@
 							aria-label={hasRunningBackgroundSubagents
 								? 'Stop turn and background tasks'
 								: 'Stop generation'}
-							onclick={() => void workspaceStore.cancelTurn()}
+							onclick={() =>
+								void (target ? workspaceStore.cancelTurn(target) : workspaceStore.cancelTurn())}
 						>
 							<Icons name="stop" size={isMobile ? 19 : 17} />
 						</button>
@@ -3763,23 +3917,23 @@
 					<button
 						type="button"
 						class="send-btn ws-interactive"
-						class:is-sending={workspaceStore.sendingMessage}
+						class:is-sending={sendingMessage}
 						disabled={!canSubmit}
-						aria-busy={workspaceStore.sendingMessage ? 'true' : undefined}
-						aria-label={workspaceStore.sendingMessage
+						aria-busy={sendingMessage ? 'true' : undefined}
+						aria-label={sendingMessage
 							? 'Sending message'
 							: armedAside
 								? 'Ask side question'
 								: 'Send message'}
-						title={workspaceStore.sendingMessage
+						title={sendingMessage
 							? 'Sending...'
 							: armedAside
 								? 'Ask side question (Enter)'
 								: 'Send (Enter)'}
 						onclick={() => void submit('send')}
 					>
-						{#if workspaceStore.sendingMessage}
-							<span class="send-spinner" aria-hidden="true"></span>
+						{#if sendingMessage}
+							<WorkMark size={isMobile ? 16 : 14} />
 						{:else}
 							<Icons name="send" size={isMobile ? 16 : 14} />
 						{/if}
@@ -3790,6 +3944,8 @@
 	</div>
 	{#if !isMobile}
 		<ComposerContextStrip
+			{threadTarget}
+			{pane}
 			externalPopup={contextPopup}
 			onCloseExternal={() => {
 				contextPopup = null;
@@ -3900,7 +4056,9 @@
 		>
 			{#if pickerAgents.length === 0}
 				<div class="mp-empty">
-					{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
+					<span class:ws-text-shimmer={!workspaceStore.initialized}>
+							{workspaceStore.initialized ? 'No agents available' : 'Loading models…'}
+						</span>
 				</div>
 			{:else}
 				<div
@@ -4687,30 +4845,6 @@
 		.att-remove:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
-		}
-	}
-
-	.att-progress {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: 2px;
-		background: var(--ws-ink);
-		opacity: 0.65;
-		transform-origin: left center;
-		animation: ws-att-indeterminate 1.1s ease-in-out infinite;
-	}
-
-	@keyframes ws-att-indeterminate {
-		0% {
-			transform: scaleX(0.15) translateX(0);
-		}
-		50% {
-			transform: scaleX(0.55) translateX(45%);
-		}
-		100% {
-			transform: scaleX(0.15) translateX(520%);
 		}
 	}
 
@@ -5577,12 +5711,7 @@
 		display: inline-flex;
 	}
 	.mp-usage-read.is-reading .mp-usage-read-ico {
-		animation: mp-usage-turn 900ms linear infinite;
-	}
-	@keyframes mp-usage-turn {
-		to {
-			transform: rotate(360deg);
-		}
+		opacity: 0.5;
 	}
 	@media (hover: hover) {
 		.mp-usage-read:hover {
@@ -5595,12 +5724,6 @@
 			content: '';
 			position: absolute;
 			inset: -12px -10px;
-		}
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.mp-usage-read.is-reading .mp-usage-read-ico {
-			animation: none;
-			opacity: 0.5;
 		}
 	}
 
@@ -5925,19 +6048,8 @@
 	.send-btn.is-sending:disabled {
 		cursor: progress;
 	}
-	.send-spinner {
-		width: 13px;
-		height: 13px;
-		border: 1.75px solid currentColor;
-		border-right-color: transparent;
-		border-radius: 999px;
-		box-sizing: border-box;
-		animation: send-spin 0.7s linear infinite;
-	}
-	@keyframes send-spin {
-		to {
-			transform: rotate(360deg);
-		}
+	.send-btn :global(.ws-work-mark) {
+		color: inherit;
 	}
 
 	.stop-btn {
@@ -6414,11 +6526,6 @@
 		.mob-sheet-scrim,
 		.mob-settings-sheet {
 			animation: none;
-		}
-		.send-spinner {
-			animation: none;
-			border-right-color: currentColor;
-			opacity: 0.65;
 		}
 		.send-btn:active:not(:disabled),
 		.stop-btn:active,

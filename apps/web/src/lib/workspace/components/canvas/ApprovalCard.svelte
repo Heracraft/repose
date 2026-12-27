@@ -1,7 +1,40 @@
+<script lang="ts" module>
+	// Bounded in-memory draft cache for non-secret free-text questions so toggling
+	// Goal Log <-> Overview or visiting a worker thread never wipes half-typed text.
+	// Secret drafts are NEVER stored here and always cleared on unmount.
+	const MAX_ANSWER_DRAFTS = 64;
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain module memo cache, never rendered directly
+	const answerDraftCache = new Map<string, string>();
+
+	function readAnswerDraft(id: string): string {
+		return id ? (answerDraftCache.get(id) ?? '') : '';
+	}
+
+	function writeAnswerDraft(id: string, value: string): void {
+		if (!id) return;
+		if (!value) {
+			answerDraftCache.delete(id);
+			return;
+		}
+		if (answerDraftCache.has(id)) answerDraftCache.delete(id);
+		answerDraftCache.set(id, value);
+		while (answerDraftCache.size > MAX_ANSWER_DRAFTS) {
+			const oldest = answerDraftCache.keys().next().value;
+			if (oldest === undefined) break;
+			answerDraftCache.delete(oldest);
+		}
+	}
+
+	export function clearApprovalAnswerDraft(id: string): void {
+		if (id) answerDraftCache.delete(id);
+	}
+</script>
+
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import { agentLink } from '$lib/agent-link';
+	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import {
 		allowChoice,
 		grantDuration,
@@ -63,14 +96,24 @@
 				secretFieldEl?.blur();
 				secretAreaEl?.blur();
 			}
-			answerDraft = '';
+			if (approval.status === 'pending' && approval.kind === 'question') {
+				answerDraft = readAnswerDraft(nextId);
+			} else {
+				clearApprovalAnswerDraft(nextId);
+				answerDraft = '';
+			}
 			secretDraft = '';
 			secretMultiline = false;
 			showSecret = false;
 			fieldFocused = false;
 			if (answerFieldEl) {
 				answerFieldEl.style.height = '';
+				if (answerDraft) {
+					void tick().then(() => growAnswerField());
+				}
 			}
+		} else if (approval.status !== 'pending') {
+			clearApprovalAnswerDraft(nextId);
 		}
 	});
 
@@ -139,15 +182,18 @@
 
 	async function decide(action: 'deny' | 'allow'): Promise<void> {
 		if (busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
+		const scope = approval.scope;
 		const choice = action === 'deny' ? { decision: 'deny' as const } : allowChoice(approval);
 		busy = action;
 		try {
 			await workspaceStore.decideApproval(
-				approval.machine,
-				approval.id,
+				machine,
+				id,
 				choice.decision,
 				'durationS' in choice ? choice.durationS : undefined,
-				approval.scope
+				scope
 			);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Approval request failed');
@@ -159,11 +205,16 @@
 	async function submitFreeTextAnswer(): Promise<void> {
 		const trimmed = answerDraft.trim();
 		if (!trimmed || busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
 		busy = 'send';
 		try {
-			await workspaceStore.answerQuestion(approval.machine, approval.id, trimmed);
-			answerDraft = '';
-			if (answerFieldEl) answerFieldEl.style.height = '';
+			await workspaceStore.answerQuestion(machine, id, trimmed);
+			clearApprovalAnswerDraft(id);
+			if (approval?.id === id) {
+				answerDraft = '';
+				if (answerFieldEl) answerFieldEl.style.height = '';
+			}
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not send answer');
 		} finally {
@@ -173,9 +224,11 @@
 
 	async function submitOptionAnswer(option: string): Promise<void> {
 		if (!option || busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
 		busy = `opt:${option}`;
 		try {
-			await workspaceStore.answerQuestion(approval.machine, approval.id, option);
+			await workspaceStore.answerQuestion(machine, id, option);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not send answer');
 		} finally {
@@ -186,13 +239,16 @@
 	async function submitSecret(): Promise<void> {
 		const normalized = secretDraft.replace(/\r?\n$/, '');
 		if (!normalized || busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
+		const secretName = approval.connector;
 		busy = 'save';
 		try {
-			await workspaceStore.submitSecretPrompt(approval.machine, approval.id, normalized);
+			await workspaceStore.submitSecretPrompt(machine, id, normalized);
 			secretDraft = '';
 			secretMultiline = false;
 			showSecret = false;
-			toast.success(approval.connector ? `Saved ${approval.connector}` : 'Secret saved');
+			toast.success(secretName ? `Saved ${secretName}` : 'Secret saved');
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not save secret');
 		} finally {
@@ -202,6 +258,8 @@
 
 	async function dismissCurrent(kind: 'question' | 'secret'): Promise<void> {
 		if (busy || approval.status !== 'pending') return;
+		const machine = approval.machine;
+		const id = approval.id;
 		if (kind === 'secret') {
 			secretDraft = '';
 			secretMultiline = false;
@@ -209,7 +267,13 @@
 		}
 		busy = 'dismiss';
 		try {
-			await workspaceStore.dismissQuestion(approval.machine, approval.id, kind);
+			await workspaceStore.dismissQuestion(machine, id, kind);
+			if (kind === 'question') {
+				clearApprovalAnswerDraft(id);
+				if (approval?.id === id) {
+					answerDraft = '';
+				}
+			}
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not dismiss');
 		} finally {
@@ -371,7 +435,7 @@
 	});
 </script>
 
-{#if approval.kind === 'questionnaire'}
+{#if approval.kind === 'questionnaire' || (approval.kind === 'question' && approval.status !== 'pending')}
 	<QuestionCard {approval} {showShortcuts} {showMachine} />
 {:else if approval.status !== 'pending'}
 	<div
@@ -446,7 +510,17 @@
 				<button
 					type="button"
 					class="approval-source ws-interactive"
-					onclick={() =>
+					onclick={() => {
+						if (
+							isWorkspaceFeatureEnabled('nestedThreadSplit') &&
+							typeof workspaceStore.openSideThread === 'function'
+						) {
+							workspaceStore.openSideThread(approval.machine, approval.subagent_thread_id!);
+						} else {
+							void workspaceStore.selectThread(approval.machine, approval.subagent_thread_id!);
+						}
+					}}
+					ondblclick={() =>
 						void workspaceStore.selectThread(approval.machine, approval.subagent_thread_id!)}
 				>
 					From: {approval.subagent_title || approval.subagent_role || 'subagent'}
@@ -506,7 +580,10 @@
 					bind:this={answerFieldEl}
 					bind:value={answerDraft}
 					disabled={busy !== null}
-					oninput={growAnswerField}
+					oninput={() => {
+						writeAnswerDraft(approval.id, answerDraft);
+						growAnswerField();
+					}}
 					onfocus={() => {
 						fieldFocused = true;
 					}}

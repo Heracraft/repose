@@ -1,4 +1,6 @@
 import {
+	isGoalGroupId,
+	MAX_GOAL_GROUPS,
 	MAX_GROUPS,
 	MAX_MEMBERS_PER_GROUP,
 	MAX_VISITED_ENTRIES,
@@ -13,8 +15,23 @@ export const WORKSPACE_SYNC_META_KEY = 'repose.ws.syncMeta.v1';
 
 const MAX_COLLAPSED_MACHINES = 200;
 const MAX_DEFAULT_MODEL_MACHINES = 64;
+const MAX_GOAL_UI_ENTRIES = 200;
 const VALID_AGENTS = new Set<string>(['claude', 'codex', 'opencode', 'gemini', 'agy', 'pi']);
-const VALID_EFFORTS = new Set<string>(['low', 'medium', 'high', 'max']);
+const VALID_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max']);
+
+export interface SyncedGoalUiPrefs {
+	view: 'page' | 'log';
+	words_open?: boolean;
+	done_fold_open?: boolean;
+	decision_filter?: 'all' | 'you' | 'agent';
+	fold_open?: boolean;
+	updated_at: number;
+}
+
+export interface SyncedGoalUiState {
+	beside_collapsed?: boolean;
+	by_goal: Record<string, SyncedGoalUiPrefs>;
+}
 
 export interface SyncedThreadGroup {
 	id: string;
@@ -41,7 +58,6 @@ export interface SyncedWorkspaceState {
 	version: 1;
 	rail_group_mode: RailGroupMode;
 	sort_mode: RailSortMode;
-	show_working_shelf: boolean;
 	groups: SyncedThreadGroup[];
 	collapsed_machines: Record<string, boolean>;
 	visited_at: Record<string, number>;
@@ -49,6 +65,7 @@ export interface SyncedWorkspaceState {
 	always_expand_thinking: boolean;
 	chat_font_size: number;
 	default_model: SyncedDefaultModelStore;
+	goal_ui?: SyncedGoalUiState;
 }
 
 export interface WorkspaceStateEnvelope {
@@ -81,7 +98,6 @@ export function defaultSyncedWorkspaceState(): SyncedWorkspaceState {
 		version: 1,
 		rail_group_mode: 'machine',
 		sort_mode: 'updated_at',
-		show_working_shelf: false,
 		groups: [],
 		collapsed_machines: {},
 		visited_at: {},
@@ -188,14 +204,22 @@ function normalizeGroups(raw: unknown): SyncedThreadGroup[] {
 	const claimedThreads = new Set<string>();
 	const groups: SyncedThreadGroup[] = [];
 	const fallbackIso = '1970-01-01T00:00:00.000Z';
+	let userCount = 0;
+	let goalCount = 0;
 
 	for (const item of raw) {
-		if (groups.length >= MAX_GROUPS) break;
 		if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
 		const rec = item as Record<string, unknown>;
 		const id = typeof rec.id === 'string' ? rec.id.trim() : '';
 		const name = typeof rec.name === 'string' ? sanitizeGroupName(rec.name) : '';
 		if (!id || id.length > 64 || !name || seenIds.has(id)) continue;
+		if (isGoalGroupId(id)) {
+			if (goalCount >= MAX_GOAL_GROUPS) continue;
+			goalCount += 1;
+		} else {
+			if (userCount >= MAX_GROUPS) continue;
+			userCount += 1;
+		}
 		seenIds.add(id);
 
 		const rawKeys = Array.isArray(rec.thread_keys)
@@ -238,6 +262,142 @@ function normalizeGroups(raw: unknown): SyncedThreadGroup[] {
 	return groups;
 }
 
+function normalizeGoalUiPrefs(raw: unknown): SyncedGoalUiPrefs | undefined {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const view: 'page' | 'log' = rec.view === 'log' ? 'log' : 'page';
+	const updated_at =
+		typeof rec.updated_at === 'number' && Number.isFinite(rec.updated_at) && rec.updated_at >= 0
+			? Math.trunc(rec.updated_at)
+			: 0;
+	const out: SyncedGoalUiPrefs = { view, updated_at };
+	if (rec.words_open === true) out.words_open = true;
+	if (rec.done_fold_open === true) out.done_fold_open = true;
+	if (rec.decision_filter === 'you' || rec.decision_filter === 'agent') {
+		out.decision_filter = rec.decision_filter;
+	}
+	if (rec.fold_open === true) out.fold_open = true;
+	return out;
+}
+
+function normalizeGoalUiState(raw: unknown): SyncedGoalUiState | undefined {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const beside_collapsed = rec.beside_collapsed === true;
+	const rawByGoal = rec.by_goal;
+	const entries: [string, SyncedGoalUiPrefs][] = [];
+	if (rawByGoal && typeof rawByGoal === 'object' && !Array.isArray(rawByGoal)) {
+		for (const [k, v] of Object.entries(rawByGoal as Record<string, unknown>)) {
+			const key = k.trim();
+			if (!key || key.length > 256) continue;
+			const norm = normalizeGoalUiPrefs(v);
+			if (norm) entries.push([key, norm]);
+		}
+	}
+	if (entries.length > MAX_GOAL_UI_ENTRIES) {
+		entries.sort((a, b) =>
+			b[1].updated_at !== a[1].updated_at
+				? b[1].updated_at - a[1].updated_at
+				: a[0].localeCompare(b[0])
+		);
+		entries.length = MAX_GOAL_UI_ENTRIES;
+	}
+	entries.sort((a, b) => a[0].localeCompare(b[0]));
+	if (!beside_collapsed && entries.length === 0) return undefined;
+	const by_goal = Object.fromEntries(entries);
+	return beside_collapsed ? { beside_collapsed: true, by_goal } : { by_goal };
+}
+
+function goalUiPrefsEqual(
+	a: SyncedGoalUiPrefs | undefined,
+	b: SyncedGoalUiPrefs | undefined
+): boolean {
+	if (!a && !b) return true;
+	if (!a || !b) return false;
+	return (
+		a.view === b.view &&
+		Boolean(a.words_open) === Boolean(b.words_open) &&
+		Boolean(a.done_fold_open) === Boolean(b.done_fold_open) &&
+		(a.decision_filter ?? 'all') === (b.decision_filter ?? 'all') &&
+		Boolean(a.fold_open) === Boolean(b.fold_open) &&
+		a.updated_at === b.updated_at
+	);
+}
+
+function mergeGoalUiFirstSync(
+	local: SyncedGoalUiState | undefined,
+	server: SyncedGoalUiState | undefined
+): SyncedGoalUiState | undefined {
+	const beside_collapsed = Boolean(server?.beside_collapsed || local?.beside_collapsed);
+	const localMap = local?.by_goal ?? {};
+	const serverMap = server?.by_goal ?? {};
+	const keys = new Set([...Object.keys(localMap), ...Object.keys(serverMap)]);
+	const by_goal: Record<string, SyncedGoalUiPrefs> = {};
+	for (const k of keys) {
+		const l = localMap[k];
+		const s = serverMap[k];
+		if (l && s) {
+			by_goal[k] = l.updated_at > s.updated_at ? { ...l } : { ...s };
+		} else if (l) {
+			by_goal[k] = { ...l };
+		} else if (s) {
+			by_goal[k] = { ...s };
+		}
+	}
+	return normalizeGoalUiState({
+		...(beside_collapsed ? { beside_collapsed: true } : {}),
+		by_goal
+	});
+}
+
+function mergeGoalUiThreeWay(
+	base: SyncedGoalUiState | undefined,
+	local: SyncedGoalUiState | undefined,
+	server: SyncedGoalUiState | undefined,
+	pickScalar: <T>(b: T, l: T, s: T) => T
+): SyncedGoalUiState | undefined {
+	const beside_collapsed = pickScalar(
+		Boolean(base?.beside_collapsed),
+		Boolean(local?.beside_collapsed),
+		Boolean(server?.beside_collapsed)
+	);
+	const baseMap = base?.by_goal ?? {};
+	const localMap = local?.by_goal ?? {};
+	const serverMap = server?.by_goal ?? {};
+	const keys = new Set([
+		...Object.keys(baseMap),
+		...Object.keys(localMap),
+		...Object.keys(serverMap)
+	]);
+	const by_goal: Record<string, SyncedGoalUiPrefs> = {};
+	for (const k of keys) {
+		const b = baseMap[k];
+		const l = localMap[k];
+		const s = serverMap[k];
+		if (l && s) {
+			if (l.updated_at !== s.updated_at) {
+				by_goal[k] = l.updated_at > s.updated_at ? { ...l } : { ...s };
+			} else if (b && goalUiPrefsEqual(b, s) && !goalUiPrefsEqual(b, l)) {
+				by_goal[k] = { ...l };
+			} else {
+				by_goal[k] = { ...s };
+			}
+		} else if (l) {
+			if (!b || l.updated_at > b.updated_at || !goalUiPrefsEqual(b, l)) {
+				by_goal[k] = { ...l };
+			}
+		} else if (s) {
+			if (!b || s.updated_at > b.updated_at || !goalUiPrefsEqual(b, s)) {
+				by_goal[k] = { ...s };
+			}
+		}
+	}
+	return normalizeGoalUiState({
+		...(beside_collapsed ? { beside_collapsed: true } : {}),
+		by_goal
+	});
+}
+
 export function normalizeSyncedWorkspaceState(raw: unknown): SyncedWorkspaceState {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
 		return defaultSyncedWorkspaceState();
@@ -258,19 +418,20 @@ export function normalizeSyncedWorkspaceState(raw: unknown): SyncedWorkspaceStat
 			delete completed_unseen_at[k];
 		}
 	}
+	const goal_ui = normalizeGoalUiState(rec.goal_ui);
 
 	return {
 		version: 1,
 		rail_group_mode,
 		sort_mode,
-		show_working_shelf: Boolean(rec.show_working_shelf),
 		groups: normalizeGroups(rec.groups),
 		collapsed_machines: normalizeCollapsedMachines(rec.collapsed_machines),
 		visited_at,
 		completed_unseen_at,
 		always_expand_thinking: Boolean(rec.always_expand_thinking),
 		chat_font_size,
-		default_model: normalizeDefaultModelStore(rec.default_model)
+		default_model: normalizeDefaultModelStore(rec.default_model),
+		...(goal_ui ? { goal_ui } : {})
 	};
 }
 
@@ -308,12 +469,12 @@ export function buildSyncedWorkspaceState(input: {
 		global?: SyncedDefaultModelEntry;
 		byMachine: Record<string, SyncedDefaultModelEntry>;
 	};
+	goalUi?: SyncedGoalUiState;
 }): SyncedWorkspaceState {
 	return normalizeSyncedWorkspaceState({
 		version: 1,
 		rail_group_mode: input.railGroupMode,
 		sort_mode: input.org.sortMode,
-		show_working_shelf: input.org.showWorkingShelf,
 		groups: threadGroupsToSyncedGroups(input.org.groups),
 		collapsed_machines: input.collapsedMachines,
 		visited_at: input.org.visitedAt,
@@ -323,7 +484,8 @@ export function buildSyncedWorkspaceState(input: {
 		default_model: {
 			...(input.defaultModel.global ? { global: input.defaultModel.global } : {}),
 			by_machine: input.defaultModel.byMachine
-		}
+		},
+		...(input.goalUi ? { goal_ui: input.goalUi } : {})
 	});
 }
 
@@ -334,7 +496,6 @@ export function applySyncedStateToSidebarOrg(
 	return {
 		version: 1,
 		sortMode: synced.sort_mode,
-		showWorkingShelf: synced.show_working_shelf,
 		groups: syncedGroupsToThreadGroups(synced.groups),
 		visitedAt: { ...synced.visited_at },
 		workingSince: { ...localWorkingSince },
@@ -351,7 +512,6 @@ export function hasNonDefaultWorkspaceState(state: SyncedWorkspaceState): boolea
 	if (norm.groups.length > 0) return true;
 	if (norm.rail_group_mode !== 'machine') return true;
 	if (norm.sort_mode !== 'updated_at') return true;
-	if (norm.show_working_shelf) return true;
 	if (norm.always_expand_thinking) return true;
 	if (norm.chat_font_size !== 14) return true;
 	if (norm.default_model.global) return true;
@@ -359,6 +519,8 @@ export function hasNonDefaultWorkspaceState(state: SyncedWorkspaceState): boolea
 	if (Object.keys(norm.collapsed_machines).length > 0) return true;
 	if (Object.keys(norm.visited_at).length > 0) return true;
 	if (Object.keys(norm.completed_unseen_at).length > 0) return true;
+	if (norm.goal_ui?.beside_collapsed) return true;
+	if (norm.goal_ui && Object.keys(norm.goal_ui.by_goal).length > 0) return true;
 	return false;
 }
 
@@ -565,10 +727,16 @@ export function mergeFirstSyncState(
 			updated_at: localNewer ? lg.updated_at : sg.updated_at
 		});
 	}
+	let mergedUserCount = mergedGroups.filter((g) => !isGoalGroupId(g.id)).length;
+	let mergedGoalCount = mergedGroups.length - mergedUserCount;
 	for (const lg of local.groups) {
-		if (included.has(lg.id) || mergedGroups.length >= MAX_GROUPS) continue;
+		if (included.has(lg.id)) continue;
+		const isGoal = isGoalGroupId(lg.id);
+		if (isGoal ? mergedGoalCount >= MAX_GOAL_GROUPS : mergedUserCount >= MAX_GROUPS) continue;
 		if (!serverById.has(lg.id)) {
 			mergedGroups.push({ ...lg, thread_keys: [...lg.thread_keys] });
+			if (isGoal) mergedGoalCount += 1;
+			else mergedUserCount += 1;
 		}
 	}
 
@@ -589,13 +757,13 @@ export function mergeFirstSyncState(
 		...server.default_model.by_machine
 	};
 	const globalModel = server.default_model.global ?? local.default_model.global;
+	const goal_ui = mergeGoalUiFirstSync(local.goal_ui, server.goal_ui);
 
 	return normalizeSyncedWorkspaceState({
 		version: 1,
 		rail_group_mode:
 			server.rail_group_mode !== 'machine' ? server.rail_group_mode : local.rail_group_mode,
 		sort_mode: server.sort_mode !== 'updated_at' ? server.sort_mode : local.sort_mode,
-		show_working_shelf: server.show_working_shelf || local.show_working_shelf,
 		groups: enforceExclusiveGroupMembership(mergedGroups),
 		collapsed_machines,
 		visited_at,
@@ -605,7 +773,8 @@ export function mergeFirstSyncState(
 		default_model: {
 			...(globalModel ? { global: globalModel } : {}),
 			by_machine
-		}
+		},
+		...(goal_ui ? { goal_ui } : {})
 	});
 }
 
@@ -849,16 +1018,12 @@ export function threeWayMergeWorkspaceState(
 		server.completed_unseen_at,
 		visited_at
 	);
+	const goal_ui = mergeGoalUiThreeWay(base.goal_ui, local.goal_ui, server.goal_ui, pickScalar);
 
 	return normalizeSyncedWorkspaceState({
 		version: 1,
 		rail_group_mode: pickScalar(base.rail_group_mode, local.rail_group_mode, server.rail_group_mode),
 		sort_mode: pickScalar(base.sort_mode, local.sort_mode, server.sort_mode),
-		show_working_shelf: pickScalar(
-			base.show_working_shelf,
-			local.show_working_shelf,
-			server.show_working_shelf
-		),
 		groups: enforceExclusiveGroupMembership(mergedGroups, preferredOwner),
 		collapsed_machines,
 		visited_at,
@@ -872,7 +1037,8 @@ export function threeWayMergeWorkspaceState(
 		default_model: {
 			...(globalModel ? { global: globalModel } : {}),
 			by_machine
-		}
+		},
+		...(goal_ui ? { goal_ui } : {})
 	});
 }
 

@@ -5,7 +5,7 @@ section: Start here
 order: 2
 ---
 
-The CLI runs on Linux and macOS, x86-64 or ARM64. On Windows, install it inside WSL. It needs `git` and the OpenSSH client.
+The CLI runs on Linux and macOS, x86-64 or ARM64. On Windows, install it inside WSL. It needs `git` and the OpenSSH client. For the native desktop app, see [Desktop app](/docs/desktop) or [repose.run/download](/download).
 
 ## Install
 

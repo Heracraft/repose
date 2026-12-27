@@ -183,7 +183,7 @@
 		{#if errMsg}
 			<div class="dlb-err" role="alert">{errMsg}</div>
 		{:else if !svgHtml}
-			<div class="dlb-loading" role="status">Rendering diagram…</div>
+			<div class="dlb-loading" role="status"><span class="ws-text-shimmer">Rendering diagram…</span></div>
 		{/if}
 		<div class="dlb-canvas" bind:this={canvasHost} hidden={!svgHtml}></div>
 	</LightboxShell>

@@ -364,8 +364,12 @@
 	let canLeadGoal = $derived(
 		Boolean(thread) &&
 			!thread?.settled &&
+			!(thread?.is_subagent && thread?.parent_thread_id) &&
 			!threadGoal &&
 			workspaceStore.goalsSupportedOn(thread?.machine)
+	);
+	let isActiveSubagent = $derived(
+		Boolean(thread?.is_subagent && thread?.parent_thread_id)
 	);
 
 	function openThreadGoal(): void {
@@ -382,12 +386,33 @@
 		if (leadGoal) workspaceStore.openGoalAction(kind, leadGoal);
 	}
 
+	async function setGoalPaused(paused: boolean): Promise<void> {
+		closeMenu();
+		if (!leadGoal) return;
+		try {
+			if (paused) await workspaceStore.pauseGoal(leadGoal.lead_thread_id, { machine: leadGoal.machine });
+			else await workspaceStore.resumeGoal(leadGoal.lead_thread_id, { machine: leadGoal.machine });
+		} catch (err) {
+			toast.error(
+				formatWorkspaceError(err, paused ? 'The goal did not pause.' : 'The goal did not resume.')
+			);
+		}
+	}
+
+	function openFindInGoalLog(): void {
+		closeMenu();
+		if (compact) {
+			workspaceStore.mobileTab = 'chat';
+		}
+		workspaceStore.setGoalLog(true);
+		workspaceStore.openFindInThread({ mode: 'thread' });
+	}
+
 	/** Everything the goal committed, in the right pane. Only here: nobody has to read it (DECISIONS I-2653). */
 	function openGoalChanges(): void {
 		closeMenu();
 		if (!leadGoal) return;
-		const { machine, revision, lead_thread_id: lead } = leadGoal;
-		workspaceStore.openCommit({ machine, sha: `r${revision}`, threadId: lead, goalLead: lead });
+		workspaceStore.openGoalChanges(leadGoal);
 	}
 
 	/** The centre shows the lead's own thread. Before the lead has written steps it does so by itself. */
@@ -450,6 +475,11 @@
 	);
 
 	function handleMobileBack(): void {
+		if (goalsOpen && mobileView === 'chat') {
+			workspaceStore.closeGoalList();
+			setMobileView('inbox');
+			return;
+		}
 		if (backToGoal) {
 			closeGoalLog();
 			return;
@@ -536,16 +566,30 @@
 {#snippet goalMenu()}
 	{#if thread && leadGoal}
 		{@render menuRow('edit', 'Edit goal', () => goalAction('edit'))}
+		{#if !leadGoal.finished_at}
+			{#if leadGoal.paused_at}
+				{@render menuRow('play', 'Resume', () => void setGoalPaused(false))}
+			{:else}
+				{@render menuRow('pause', 'Pause', () => void setGoalPaused(true))}
+			{/if}
+		{/if}
 		{@render menuRow('square-pen', 'Rename', () => goalAction('rename'))}
 		{@render menuRow('link', 'Copy link', copyLink)}
 		<!-- A goal alerts by itself and has its place in the rail. What the thread had before it led one can be taken off. -->
 		{#if thread.subscribed}{@render menuRow('bell', 'Unsubscribe', toggleSubscribed)}{/if}
 		{#if thread.pinned}{@render menuRow('pin', 'Unpin', togglePin)}{/if}
 		{@render menuRule()}
-		{@render menuRow('search', 'Find in log', openFind)}
+		{@render menuRow('search', 'Find in log', openFindInGoalLog)}
 		{@render menuRow('diff', 'All changes', openGoalChanges, { testid: 'goal-changes' })}
 		{@render menuRule()}
-		{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark all done', () => (thread.settled ? handleMarkDone() : goalAction('done')))}
+		{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark all done', () => {
+			if (thread.settled) {
+				closeMenu();
+				void workspaceStore.reopenGoalThread(leadGoal);
+			} else {
+				goalAction('done');
+			}
+		})}
 		{@render menuRow('trash', 'Remove goal', () => goalAction('remove'), { danger: true })}
 	{/if}
 {/snippet}
@@ -824,7 +868,7 @@
 					{@render menuRule()}
 					{@render menuRow('flag', 'All goals', openAllGoals)}
 				{/if}
-				{#if !isPreUpdate && workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug) && (mobileView === 'inbox' || isDraft)}
+				{#if !isPreUpdate && (workspaceStore.goalsSupported || workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)) && (mobileView === 'inbox' || isDraft || goalsOpen)}
 					<button
 						type="button"
 						role="menuitem"
@@ -838,6 +882,9 @@
 						<Icons name="flag" size={16} />
 						<span>New goal</span>
 					</button>
+				{/if}
+				{#if !isPreUpdate && mobileView === 'inbox' && (workspaceStore.goalsSupported || workspaceStore.goals.length > 0)}
+					{@render menuRow('flag', 'All goals', openAllGoals)}
 				{/if}
 				{#if !isPreUpdate && mobileView !== 'inbox'}
 					<button
@@ -890,10 +937,12 @@
 							<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
 						</button>
 					{/if}
-					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={togglePin}>
-						<Icons name="pin" size={16} />
-						<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-					</button>
+					{#if !isActiveSubagent}
+						<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={togglePin}>
+							<Icons name="pin" size={16} />
+							<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+						</button>
+					{/if}
 					<button
 						type="button"
 						role="menuitem"
@@ -952,6 +1001,15 @@
 					<span>Theme: {themeLabel}</span>
 				</button>
 				{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+					<a
+						href={resolve('/download')}
+						role="menuitem"
+						class="mob-sheet-item ws-interactive"
+						onclick={closeMenu}
+					>
+						<Icons name="download" size={16} />
+						<span>Desktop app</span>
+					</a>
 					<a
 						href={resolve('/projects')}
 						role="menuitem"
@@ -1197,15 +1255,17 @@
 									<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
 								</button>
 							{/if}
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={togglePin}
-							>
-								<Icons name="pin" size={13} />
-								<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-							</button>
+							{#if !isActiveSubagent}
+								<button
+									type="button"
+									role="menuitem"
+									class="menu-item ws-interactive"
+									onclick={togglePin}
+								>
+									<Icons name="pin" size={13} />
+									<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								role="menuitem"

@@ -283,6 +283,7 @@ type agyACPProcess struct {
 	lastUsed          map[string]time.Time         // last turn activity per loaded sessionID (for LRU eviction)
 	closing           map[string]chan struct{}     // in-flight session/close notifications so resume waits for close
 	configOpts        map[string][]acpConfigOption // cached config options per loaded sessionID
+	supervised        bool                         // agy only: non-bypass ACP process for Ask first turns
 	processPerSession bool                         // agy --process-per-session isolated worker mode (I-2588)
 	canResume         bool                         // server advertised sessionCapabilities.resume
 	canFork           bool                         // server advertised sessionCapabilities.fork
@@ -919,6 +920,7 @@ func (m *agyACPManager) ensureProcessForThread(ctx context.Context, tKey, binPat
 	if err != nil {
 		return nil, err
 	}
+	proc.supervised = useSupervisedSlot
 	proc.processPerSession = wantProcessPerSession
 	proc.askArgs, proc.folders = askArgs, folders
 	proc.keepPin()
@@ -2590,14 +2592,14 @@ func resolveAgyACPConfig(modelID string, effort EffortLevel, access AccessMode) 
 		if eff == "" {
 			eff = embeddedEff
 		}
-		if eff == EffortMax {
+		if eff == EffortMax || eff == EffortXHigh {
 			acpThought = "xhigh"
 		} else {
 			acpThought = string(eff)
 		}
 	} else if m != "" {
 		acpModel = m
-		if eff == EffortMax {
+		if eff == EffortMax || eff == EffortXHigh {
 			acpThought = "xhigh"
 		} else if eff != "" {
 			acpThought = string(eff)
@@ -2810,7 +2812,12 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	resume := spec.run.resumed()
 	var proc *agyACPProcess
 	if resume != nil {
-		proc = resume.host.(*agyACPProcess)
+		var ok bool
+		proc, ok = resume.host.(*agyACPProcess)
+		if !ok || proc == nil {
+			res.ErrMsg = errHeldLost
+			return res, nil
+		}
 		spec.SessionID, spec.ForkSession = "", false // its session is open
 	} else {
 		proc, err = m.ensureProcessForThread(ctx, tKey, binPath, useSupervisedProc)
@@ -3243,7 +3250,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 			sink.switchTurn(in.TurnID)
 			blocks := buildACPPromptBlocks(in.Text, in.Mentions, in.Attachments)
-			launchPrompt(nextGen, blocks, nil)
+			launchPrompt(nextGen, blocks, spec.run.steerNote(in.TurnID, sessionID, 0))
 			return nil
 		})
 	} else if m.runner != nil && m.agent == AgentOpenCode && proc.canSteer && !compacting {
@@ -3284,32 +3291,48 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	}
 
 	if resume != nil {
+		awaitRPCAnswer := func(gen int, rpcID int64) {
+			if rpcID <= 0 {
+				promptResultCh <- acpPromptOutcome{gen: gen, err: errAgentGone}
+				return
+			}
+			answer := make(chan acpRPCMessage, 1)
+			proc.mu.Lock()
+			proc.pending[strconv.FormatInt(rpcID, 10)] = answer
+			proc.mu.Unlock()
+			go func() {
+				out := acpPromptOutcome{gen: gen}
+				select {
+				case msg, ok := <-answer:
+					if !ok {
+						out.err = errAgentGone
+					} else if msg.Error != nil {
+						out.err = msg.Error
+					} else {
+						_ = json.Unmarshal(msg.Result, &out.res)
+					}
+				case <-rpcCtx.Done():
+					return
+				}
+				promptResultCh <- out
+			}()
+		}
 		resume.await(heldHooks{
 			start: func() {
 				attach()
-				answer := make(chan acpRPCMessage, 1)
-				proc.mu.Lock()
-				proc.pending[strconv.FormatInt(resume.note.RPC, 10)] = answer
-				proc.mu.Unlock()
-				go func() {
-					out := acpPromptOutcome{gen: 1}
-					select {
-					case msg, ok := <-answer:
-						if !ok {
-							out.err = errAgentGone
-						} else if msg.Error != nil {
-							out.err = msg.Error
-						} else {
-							_ = json.Unmarshal(msg.Result, &out.res)
-						}
-					case <-rpcCtx.Done():
-						return
-					}
-					promptResultCh <- out
-				}()
+				awaitRPCAnswer(1, resume.note.RPC)
 			},
-			steer: func(n *heldNote) { sink.switchTurn(n.Turn) },
-			mode:  func(mode AccessMode) { m.applyModeLive(proc, machine, threadID, sessionID, mode) },
+			steer: func(n *heldNote) {
+				if m.agent == AgentAgy && n.RPC > 0 {
+					promptMu.Lock()
+					promptGen++
+					nextGen := promptGen
+					promptMu.Unlock()
+					awaitRPCAnswer(nextGen, n.RPC)
+				}
+				sink.switchTurn(n.Turn)
+			},
+			mode: func(mode AccessMode) { m.applyModeLive(proc, machine, threadID, sessionID, mode) },
 		})
 	} else {
 		note := spec.run.note(sessionID, 0)

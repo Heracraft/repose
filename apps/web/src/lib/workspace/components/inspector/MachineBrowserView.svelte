@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import type RFBClass from '@novnc/novnc';
 	import { untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
@@ -638,7 +639,7 @@
 						onclick={() => void askAgentAboutBrowser()}
 					>
 						{#if capturing}
-							<span class="ws-arc-spinner" aria-hidden="true"></span>
+							<WorkMark />
 							<span>Capturing…</span>
 						{:else}
 							<Icons name="camera" size={13} />
@@ -888,7 +889,9 @@
 			</div>
 		{:else if phase !== 'watching'}
 			<div class="ws-browser-overlay">
-				<p class="ws-browser-status" role="status">{statusNote}</p>
+				<p class="ws-browser-status" role="status">
+					<span class:ws-text-shimmer={phase === 'connecting' || waking}>{statusNote}</span>
+				</p>
 				{#if phase !== 'connecting' && !waking}
 					<button
 						type="button"

@@ -260,7 +260,7 @@ func Tools() []map[string]any {
 				"title":        str("short task title (derived from prompt if omitted)"),
 				"role":         str("short subagent role tag, e.g. researcher, reviewer, builder"),
 				"model":        str("model id (inherits caller model when same agent, else Workspace default)"),
-				"effort":       str("low, medium, high, or max (prefer low for reads/reviews)"),
+				"effort":       str("low, medium, high, xhigh, or max (prefer low for reads/reviews)"),
 				"dir":          str("existing worktree name, branch, or dir under /home/dev (cannot combine with new_worktree)"),
 				"new_worktree": boolean("create an isolated sibling git worktree first"),
 				"branch":       str("branch name when new_worktree=true"),

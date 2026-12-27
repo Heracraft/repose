@@ -1237,7 +1237,6 @@ function storage() {
 	const org = {
 		version: 1,
 		sortMode: 'updated_at',
-		showWorkingShelf: false,
 		groups: S.groups.map((g) => ({
 			id: g.id,
 			name: g.name,
@@ -1310,8 +1309,47 @@ const fleet = () => ({
 });
 const governance = () => ({ machine: MACHINE, connectors: [], pending_approvals: pendingApprovals(), mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [], notify_when_away: false });
 const AGENTS = [
-	{ kind: 'claude', label: 'Claude', installed: true, default_model: 'claude-opus-5', models: [{ id: 'claude-opus-5', label: 'Opus 5', effort_levels: ['low', 'medium', 'high', 'max'], default_effort: 'high' }, { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', effort_levels: ['low', 'medium', 'high'], default_effort: 'medium' }] },
-	{ kind: 'codex', label: 'Codex', installed: true, default_model: 'gpt-5', models: [{ id: 'gpt-5', label: 'GPT-5', effort_levels: ['low', 'medium', 'high'], default_effort: 'medium' }] }
+	{
+		kind: 'agy',
+		label: 'Antigravity',
+		installed: true,
+		default_model: 'gemini-4-neon-high',
+		models: [
+			{ id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', provider: 'google', section: 'main' },
+			{ id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', provider: 'google', section: 'main' },
+			{ id: 'gemini-4-neon-high', label: 'Gemini Neon (High)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh'], default_effort: 'high' },
+			{ id: 'gemini-4-neon-xhigh', label: 'Gemini Neon (XHigh)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh'], default_effort: 'xhigh' },
+			{ id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh'], default_effort: 'medium' },
+			{ id: 'gemini-4-neon-low', label: 'Gemini Neon (Low)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh'], default_effort: 'low' },
+			{ id: 'gemini-4-carbon-high', label: 'Gemini Carbon (High)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'high' },
+			{ id: 'gemini-4-carbon-medium', label: 'Gemini Carbon (Medium)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'medium' },
+			{ id: 'gemini-4-carbon-low', label: 'Gemini Carbon (Low)', provider: 'google', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'low' },
+			{ id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)', provider: 'anthropic', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'high' },
+			{ id: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium)', provider: 'anthropic', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'medium' },
+			{ id: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)', provider: 'anthropic', section: 'main', effort_levels: ['low', 'medium', 'high'], default_effort: 'low' }
+		]
+	},
+	{
+		kind: 'claude',
+		label: 'Claude Code',
+		installed: true,
+		default_model: 'claude-opus-5-6',
+		models: [
+			{ id: 'claude-opus-5-6', label: 'Opus 5.6', provider: 'anthropic', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'high' },
+			{ id: 'claude-sonnet-5-6', label: 'Sonnet 5.6', provider: 'anthropic', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'high' },
+			{ id: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5', provider: 'anthropic', section: 'overflow' }
+		]
+	},
+	{
+		kind: 'codex',
+		label: 'Codex',
+		installed: true,
+		default_model: 'gpt-6.2-sol',
+		models: [
+			{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', provider: 'openai', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: 'low' },
+			{ id: 'gpt-5.5', label: 'GPT-5.5', provider: 'openai', section: 'main', effort_levels: ['low', 'medium', 'high', 'xhigh'], default_effort: 'medium' }
+		]
+	}
 ];
 
 /** A file a proof points at, so the app can open it. */

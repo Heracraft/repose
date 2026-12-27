@@ -48,7 +48,7 @@ for arch in "${archs[@]}"; do
     (cd "$repo" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
       go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$version $extra" -o "$bin/$c" "./cmd/$c")
   done
-  for n in repose-notify repose-ask repose-mcp repose-presence; do ln -s repose-hook "$bin/$n"; done
+  for n in repose-notify repose-ask repose-mcp repose-presence repose-browser-proxy; do ln -s repose-hook "$bin/$n"; done
   cp "$repo/nix/guest/base/remote-control.sh" "$root/usr/local/libexec/repose/"
   "$here/scripts/agent-files.sh" "$root" "$here/agent-guide.md"
   # git keeps no modes but the execute bit, and a checkout's umask is

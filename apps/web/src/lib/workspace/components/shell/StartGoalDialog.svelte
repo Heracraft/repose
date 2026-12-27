@@ -1,42 +1,66 @@
 <!--
-  Starts a goal (docs/interfaces/workspace-goals.md, DECISIONS I-2650): the
-  person's words, the agent and model that lead it, Start. Opened from the
-  rail, the command palette, a group's menu and a thread's "Give it a goal";
-  the store holds what it was opened for.
-
-  The lead starts from the composer's agent, model and effort. The workers take
-  after the lead until the person picks another; that pick is remembered in
-  this browser (DECISIONS I-2653).
+  Starts a goal (docs/interfaces/workspace-goals.md, DECISIONS I-2650, I-2742):
+  1. Unified prompt + progressive Repose-native Context (paste/drop images &
+     files, skills, repo files, prior threads, standing instructions, optional name).
+  2. Quota-aware Lead picker (defaults to a healthy installed agent when the
+     composer's draft agent hit its usage limit).
+  3. Multi-select Workers tag picker (defaults to "Any available" dynamic
+     routing across healthy families, models, and effort levels).
 -->
 <script lang="ts">
 	import Dialog from '$lib/components/Dialog.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
-	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { workspaceStore, type StartGoalDialogState } from '$lib/workspace/store.svelte';
 	import { setInboxScope } from '$lib/workspace/inboxScope.svelte';
 	import { findGoalGroup } from '$lib/workspace/sidebarOrg';
-	import type { Goal, GoalWorkers } from '$lib/workspace/types';
+	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
+	import {
+		accountHealthFor,
+		countGoalContextItems,
+		pickHealthyDefaultLead,
+		poolEntriesToWorkers
+	} from '$lib/workspace/workerPool';
+	import type {
+		Goal,
+		GoalContext,
+		GoalWorkerPoolEntry,
+		GoalWorkers
+	} from '$lib/workspace/types';
 	import AgentPick from './AgentPick.svelte';
+	import GoalContextComposer from './GoalContextComposer.svelte';
+	import WorkerPoolPicker from './WorkerPoolPicker.svelte';
 
-	const MAX_GOAL_CHARS = 4000;
-	const WORKERS_KEY = 'repose.ws.goalWorkers.v1';
+	const MAX_DRAFT_KEYS = 50;
 
-	function rememberedWorkers(): GoalWorkers | null {
-		try {
-			const w = JSON.parse(localStorage.getItem(WORKERS_KEY) ?? 'null') as GoalWorkers | null;
-			// An agent or a model that is gone since is no pick.
-			const a = agents.find((x) => x.kind === w?.agent);
-			return w && a && (!w.model || a.models.some((m) => m.id === w.model)) ? w : null;
-		} catch {
-			return null;
+	const draftsByTarget: Record<string, string> = {};
+
+	function draftTargetKey(req: StartGoalDialogState | null): string {
+		if (!req) return 'new';
+		if (req.threadId) return `thread:${req.machine ?? workspaceStore.activeMachineSlug ?? ''}:${req.threadId}`;
+		if (req.groupId) return `group:${req.groupId}`;
+		return 'new';
+	}
+
+	function saveDraft(key: string, value: string): void {
+		if (!value) {
+			delete draftsByTarget[key];
+			return;
+		}
+		draftsByTarget[key] = value;
+		const keys = Object.keys(draftsByTarget);
+		if (keys.length > MAX_DRAFT_KEYS) {
+			delete draftsByTarget[keys[0]];
 		}
 	}
-	function rememberWorkers(w: GoalWorkers | null): void {
-		try {
-			if (w) localStorage.setItem(WORKERS_KEY, JSON.stringify(w));
-			else localStorage.removeItem(WORKERS_KEY);
-		} catch {
-			// A browser that stores nothing asks again next time.
-		}
+
+	function cleanContext(c: GoalContext): GoalContext | undefined {
+		const instructions = c.instructions?.trim() || undefined;
+		const skills = c.skills && c.skills.length > 0 ? [...c.skills] : undefined;
+		const files = c.files && c.files.length > 0 ? [...c.files] : undefined;
+		const attachments = c.attachments && c.attachments.length > 0 ? [...c.attachments] : undefined;
+		const thread_ids = c.thread_ids && c.thread_ids.length > 0 ? [...c.thread_ids] : undefined;
+		if (!instructions && !skills && !files && !attachments && !thread_ids) return undefined;
+		return { instructions, skills, files, attachments, thread_ids };
 	}
 
 	const request = $derived(workspaceStore.startGoalDialog);
@@ -49,45 +73,93 @@
 				)
 			: undefined
 	);
+	const targetMachine = $derived(
+		leadThread?.machine ?? request?.machine ?? workspaceStore.activeMachineSlug
+	);
 	const group = $derived.by(() => {
 		if (!request?.groupId) return undefined;
 		void workspaceStore.sidebarOrgNonce;
 		return workspaceStore.readSidebarOrg().groups.find((g) => g.id === request.groupId);
 	});
 
-	const agents = $derived(workspaceStore.agents.filter((a) => a.installed));
+	const agents = $derived(workspaceStore.agentsForMachine(targetMachine).filter((a) => a.installed));
+	const accounts = $derived(usageAccounts.list(targetMachine));
 
 	let text = $state('');
+	let goalName = $state('');
+	let context = $state<GoalContext>({});
 	let lead = $state<GoalWorkers | null>(null);
-	let workers = $state<GoalWorkers | null>(null);
+	let autoLeadAgent = $state<string | null>(null);
+	let workerPool = $state<GoalWorkerPoolEntry[]>([]);
+	let lockSingle = $state(false);
+	let restrictToPool = $state(false);
 	let busy = $state(false);
 	let error = $state('');
+	let activeTargetKey = $state('new');
 
-	// What the person typed stays through Escape and Cancel until a goal starts with it.
-	// Each opening picks up the agent and model the composer would use.
-	let wasOpen = false;
+	function pickInitialLead(): GoalWorkers | null {
+		const picked = pickHealthyDefaultLead(
+			agents,
+			accounts,
+			workspaceStore.draftAgent,
+			workspaceStore.draftModel,
+			workspaceStore.draftEffort,
+			workspaceStore.nowMs
+		);
+		autoLeadAgent = picked?.agent ?? null;
+		return picked;
+	}
+
+	// Draft text is keyed per target (new, group, or thread) so cancelling one target never leaks into another.
+	let openedKey: string | null = null;
 	$effect(() => {
 		if (!open) {
-			wasOpen = false;
+			openedKey = null;
 			return;
 		}
-		if (wasOpen) return;
-		wasOpen = true;
+		const key = draftTargetKey(request);
+		if (openedKey === key) return;
+		openedKey = key;
+		activeTargetKey = key;
 		error = '';
 		busy = false;
-		const draft = agents.find((a) => a.kind === workspaceStore.draftAgent) ?? agents[0];
-		const own = draft && draft.kind === workspaceStore.draftAgent && !!workspaceStore.draftModel;
-		const model = own ? workspaceStore.draftModel : draft?.default_model;
-		const option = draft?.models.find((m) => m.id === model);
-		const levels = option?.effort_levels ?? [];
-		const drafted = own ? workspaceStore.draftEffort : undefined;
-		const effort = drafted && levels.includes(drafted) ? drafted : (option?.default_effort ?? levels[0]);
-		lead = draft ? { agent: draft.kind, model, effort } : null;
-		workers = rememberedWorkers();
-		if (request?.text) text = request.text;
+		if (targetMachine && targetMachine !== workspaceStore.activeMachineSlug) {
+			void workspaceStore.refreshAgents({ machine: targetMachine });
+		}
+		if (targetMachine && accounts.length === 0) {
+			void usageAccounts.refresh(targetMachine);
+		}
+		lead = pickInitialLead();
+		workerPool = [];
+		lockSingle = false;
+		restrictToPool = false;
+		goalName = '';
+		context = {};
+		text = request?.text ?? draftsByTarget[key] ?? '';
+	});
+
+	// Populate default lead once target machine agents finish loading asynchronously,
+	// or auto-switch away from an untouched auto-picked lead when fresh usage shows it hit a limit.
+	$effect(() => {
+		if (!open || leadThread || agents.length === 0) return;
+		if (!lead) {
+			lead = pickInitialLead();
+			return;
+		}
+		if (
+			autoLeadAgent &&
+			lead.agent === autoLeadAgent &&
+			accounts.length > 0 &&
+			accountHealthFor(accounts, lead.agent, undefined, workspaceStore.nowMs).limited
+		) {
+			lead = pickInitialLead();
+		}
 	});
 
 	const trimmed = $derived(text.trim());
+	const hasDraftContent = $derived(
+		Boolean(trimmed || goalName.trim() || countGoalContextItems(context) > 0 || workerPool.length > 0)
+	);
 	const title = $derived(
 		leadThread ? 'Give it a goal' : group ? `New goal in ${group.name}` : 'New goal'
 	);
@@ -97,12 +169,13 @@
 
 	// The phone has no rail: its inbox shows one group at a time, so it turns to the goal's.
 	function showGroupOnPhone(goal: Goal): void {
-		const group = findGoalGroup(workspaceStore.readSidebarOrg().groups, goal);
-		if (group) setInboxScope({ kind: 'group', id: group.id });
+		const g = findGoalGroup(workspaceStore.readSidebarOrg().groups, goal);
+		if (g) setInboxScope({ kind: 'group', id: g.id });
 	}
 
 	function close(): void {
 		if (busy) return;
+		saveDraft(activeTargetKey, text);
 		workspaceStore.closeStartGoalDialog();
 	}
 
@@ -111,22 +184,46 @@
 		if (!trimmed || busy || !request) return;
 		busy = true;
 		error = '';
+		const workersPayload =
+			poolEntriesToWorkers(workerPool, {
+				lockSingle,
+				allowFallback: !restrictToPool
+			}) ?? undefined;
+		const contextPayload = cleanContext(context);
+		const trimmedName = goalName.trim() || undefined;
 		try {
 			let made: Goal;
 			if (leadThread) {
 				made = await workspaceStore.startGoal(
-					{ text: trimmed, thread_id: leadThread.id, workers: workers ?? undefined },
+					{
+						text: trimmed,
+						name: trimmedName,
+						thread_id: leadThread.id,
+						workers: workersPayload,
+						context: contextPayload
+					},
 					{ machine: leadThread.machine }
 				);
 			} else {
 				made = await workspaceStore.startGoal(
-					{ text: trimmed, agent: lead?.agent, model: lead?.model, effort: lead?.effort, workers: workers ?? undefined },
+					{
+						text: trimmed,
+						name: trimmedName,
+						agent: lead?.agent,
+						model: lead?.model,
+						effort: lead?.effort,
+						workers: workersPayload,
+						context: contextPayload
+					},
 					{ machine: request.machine, groupId: request.groupId }
 				);
 			}
-			rememberWorkers(workers);
 			busy = false;
 			text = '';
+			goalName = '';
+			context = {};
+			workerPool = [];
+			saveDraft(activeTargetKey, '');
 			workspaceStore.closeStartGoalDialog();
 			showGroupOnPhone(made);
 		} catch (err) {
@@ -140,40 +237,51 @@
 	{open}
 	{title}
 	{description}
-	size="md"
+	size="lg"
 	onsubmit={start}
 	submitLabel="Start"
 	{busy}
 	busyLabel="Starting…"
 	submitDisabled={!trimmed}
+	backdropCloses={!hasDraftContent}
 	submitTestId="start-goal-submit"
 	testid="start-goal-dialog"
 	onclose={close}
 >
 	<div class="hk-fields">
-		<div class="sg-field">
-			<label for="start-goal-text" class="hk-field-label">What should get done?</label>
-			<textarea
-				id="start-goal-text"
-				class="hk-textarea sg-text"
-				rows="5"
-				maxlength={MAX_GOAL_CHARS}
-				data-autofocus
-				aria-invalid={error ? 'true' : undefined}
-				aria-describedby={error ? 'start-goal-error' : undefined}
-				bind:value={text}
-				onkeydown={(e) => {
-					if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-						e.preventDefault();
-						e.currentTarget.form?.requestSubmit();
-					}
-				}}
-			></textarea>
-		</div>
+		<GoalContextComposer
+			id="start-goal"
+			machine={targetMachine}
+			threads={workspaceStore.threads}
+			allowName={!leadThread}
+			{error}
+			bind:text
+			bind:name={goalName}
+			bind:context
+			onInputText={(val) => saveDraft(activeTargetKey, val)}
+		/>
 
 		{#if agents.length > 0}
-			{#if !leadThread}<AgentPick id="start-goal" label="Lead" {agents} bind:value={lead} />{/if}
-			<AgentPick id="start-goal-workers" label="Workers" inherit={leadThread ? 'Same as this thread' : 'Same as the lead'} {agents} bind:value={workers} />
+			{#if !leadThread}
+				<AgentPick
+					id="start-goal"
+					label="Lead"
+					{agents}
+					{accounts}
+					nowMs={workspaceStore.nowMs}
+					bind:value={lead}
+				/>
+			{/if}
+			<WorkerPoolPicker
+				id="start-goal-workers"
+				label="Workers"
+				{agents}
+				{accounts}
+				nowMs={workspaceStore.nowMs}
+				bind:entries={workerPool}
+				bind:lockSingle
+				bind:restrictToPool
+			/>
 		{/if}
 
 		{#if error}
@@ -181,16 +289,3 @@
 		{/if}
 	</div>
 </Dialog>
-
-<style>
-	.sg-field {
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-		flex: 1 1 0;
-	}
-	.sg-text {
-		min-height: 7.5rem;
-		resize: vertical;
-	}
-</style>

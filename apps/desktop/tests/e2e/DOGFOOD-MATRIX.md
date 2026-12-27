@@ -238,7 +238,7 @@ Coverage states: `covered` (verified end-to-end or complete unit gate), `partial
 | --- | --- | --- | --- | --- |
 | `DF-071` | Custom groups create, rename, pin, collapse, reorder, and delete | `A-PR` | `partial` | Creation order stays stable; drag and menu reorder persist across reload; exclusive thread membership enforced |
 | `DF-072` | Group `+` new thread creation and `opt-thr-*` migration | `A-PR` | `partial` | New draft thread assigns to target group; real thread ID replaces optimistic key in one state update |
-| `DF-073` | Rail modes, sort modes, working shelf, and unread dots | `A-PR` | `partial` | `machine`/`groups`/`recent` modes and `updated_at`/`created_at` sort work; visiting thread clears `completed_unseen_at` dot |
+| `DF-073` | Rail modes, sort modes, and unread dots | `A-PR` | `partial` | `machine`/`groups`/`recent` modes and `updated_at`/`created_at` sort work; visiting thread clears `completed_unseen_at` dot |
 | `DF-074` | Stopped and frozen machine group non-wipe guarantee | `A-PR` | `partial` | Unqueried stopped/frozen machines preserve all custom group memberships while deleted threads on awake machines still prune |
 | `DF-075` | Sidebar group scale limits and 128 KiB sync ceiling | `B-Nightly` | `partial` | Enforces `MAX_GROUPS = 40`, `MAX_MEMBERS_PER_GROUP = 100`, `MAX_VISITED_ENTRIES = 500`, and `<= 128 KiB` serialized PUT |
 

@@ -1,0 +1,55 @@
+---
+title: Desktop app
+description: Run Workspace as a native app on macOS and Linux with localhost port forwarding, Chrome bridge and system notifications.
+section: Start here
+order: 2.5
+---
+
+## Install
+
+::: tabs
+=== macOS
+Download the disk image for Apple Silicon or Intel from [repose.run/download](/download), open it and drag **Repose** to **Applications**. Requires macOS 13 or later.
+=== Linux
+```
+curl -fsSL https://repose.run/install-desktop.sh | bash
+```
+
+The installer checks the release signature and archive SHA-256, then installs under `~/.local/opt/repose-desktop` with a launcher at `~/.local/bin/repose-desktop` and no root access.
+
+`.deb`, `.rpm` and `.tar.gz` packages are on [repose.run/download](/download) and [GitHub Releases](https://github.com/Heracraft/repose-desktop/releases).
+:::
+
+## Sign in
+
+If you already ran `repose login`, you are signed in as soon as the app opens. Otherwise, sign in inside the app; your browser opens to approve the login and your system keychain stores the token.
+
+## What Desktop adds
+
+- **Localhost ports:** reach dev servers on a running machine at `http://localhost:PORT` on your laptop, or lend local ports such as `adb` (`5037`) and `ollama` (`11434`) back into a machine from the Machine inspector.
+- **Chrome bridge:** toggle **Bridge my Chrome** in one click to let agents use your laptop's Chrome logins and extensions behind a host allowlist.
+- **Pop-out browser:** open a machine's shared Chromium in its own floating window.
+- **Tray and alerts:** check active machines and pending asks in the menu bar or system tray, and get native notifications when an agent asks a question or pings you.
+- **Local editors:** open VS Code, Cursor or Zed on a machine's checkout from the app.
+
+## Updates
+
+Portable Linux installs and signed macOS builds verify updates against the pinned release key and install them in place. Switch between **Stable** and **Nightly** in the app's Updates dialog.
+
+If you installed with a package manager (`.deb`, `.rpm` or `pacman`), the app tells you when a new version is out and shows the upgrade command.
+
+## Uninstall
+
+::: tabs
+=== macOS
+Quit Repose and move **Repose** from **Applications** to Trash.
+=== Linux
+Remove the portable install and desktop entry:
+
+```
+rm -rf ~/.local/opt/repose-desktop ~/.local/bin/repose-desktop
+rm -f ~/.local/share/applications/repose-desktop.desktop
+```
+
+If you installed with a package manager, remove `repose-desktop` with `apt`, `dnf` or `pacman`.
+:::

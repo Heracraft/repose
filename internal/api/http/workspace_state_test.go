@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -256,6 +257,180 @@ func TestWorkspaceStateSync(t *testing.T) {
 	for _, secret := range []string{"Core Frontend", "Backend", "m1:t1", "m2:t3"} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("workspace state privacy leak: %q appeared in logs", secret)
+		}
+	}
+}
+
+func TestWorkspaceStateGoalUI(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-ws-goal-ui", "wsgoal")
+
+	// 1. Omitting goal_ui keeps it absent in the stored/returned JSON.
+	r0 := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 0,
+		"state": map[string]any{
+			"version":         1,
+			"rail_group_mode": "machine",
+		},
+	})
+	if r0.status != http.StatusOK || r0.body["revision"] != float64(1) {
+		t.Fatalf("initial PUT status=%d body=%s", r0.status, r0.raw)
+	}
+	st0 := r0.body["state"].(map[string]any)
+	if _, hasGoalUI := st0["goal_ui"]; hasGoalUI {
+		t.Fatalf("expected goal_ui omitted when nil, got %v", st0["goal_ui"])
+	}
+
+	// 2. Round-trip + normalization/validation of goal_ui.
+	tooLongKey := "m1:" + strings.Repeat("a", 260)
+	r1 := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 1,
+		"state": map[string]any{
+			"version":         1,
+			"rail_group_mode": "machine",
+			"goal_ui": map[string]any{
+				"beside_collapsed": true,
+				"by_goal": map[string]any{
+					"m1:thr-log": map[string]any{
+						"view":            "log",
+						"words_open":      true,
+						"done_fold_open":  true,
+						"decision_filter": "you",
+						"fold_open":       true,
+						"updated_at":      1735000000123,
+					},
+					"m1:thr-norm": map[string]any{
+						"view":            "bogus",
+						"decision_filter": "all",
+						"updated_at":      -42,
+					},
+					"m2:thr-agent": map[string]any{
+						"view":            "page",
+						"decision_filter": "agent",
+						"updated_at":      500,
+					},
+					"no-colon-key": map[string]any{
+						"view":       "log",
+						"updated_at": 999,
+					},
+					"   ": map[string]any{
+						"view":       "log",
+						"updated_at": 999,
+					},
+					tooLongKey: map[string]any{
+						"view":       "log",
+						"updated_at": 999,
+					},
+				},
+			},
+		},
+	})
+	if r1.status != http.StatusOK || r1.body["revision"] != float64(2) {
+		t.Fatalf("goal_ui PUT status=%d body=%s", r1.status, r1.raw)
+	}
+	st1 := r1.body["state"].(map[string]any)
+	gui := st1["goal_ui"].(map[string]any)
+	if gui["beside_collapsed"] != true {
+		t.Fatalf("beside_collapsed=%v, want true", gui["beside_collapsed"])
+	}
+	byGoal := gui["by_goal"].(map[string]any)
+	if len(byGoal) != 3 {
+		t.Fatalf("expected 3 valid goal_ui entries, got %d: %v", len(byGoal), byGoal)
+	}
+	logEntry := byGoal["m1:thr-log"].(map[string]any)
+	if logEntry["view"] != "log" || logEntry["words_open"] != true || logEntry["done_fold_open"] != true ||
+		logEntry["decision_filter"] != "you" || logEntry["fold_open"] != true || logEntry["updated_at"] != float64(1735000000123) {
+		t.Fatalf("unexpected m1:thr-log entry: %+v", logEntry)
+	}
+	normEntry := byGoal["m1:thr-norm"].(map[string]any)
+	if normEntry["view"] != "page" || normEntry["updated_at"] != float64(0) {
+		t.Fatalf("unexpected normalized m1:thr-norm entry: %+v", normEntry)
+	}
+	if _, hasFilter := normEntry["decision_filter"]; hasFilter {
+		t.Fatalf("expected decision_filter 'all' normalized to omitted, got %v", normEntry["decision_filter"])
+	}
+	agentEntry := byGoal["m2:thr-agent"].(map[string]any)
+	if agentEntry["view"] != "page" || agentEntry["decision_filter"] != "agent" || agentEntry["updated_at"] != float64(500) {
+		t.Fatalf("unexpected m2:thr-agent entry: %+v", agentEntry)
+	}
+
+	// GET round-trips identically and idempotent PUT does not bump revision.
+	rGet := e.do(t, tok, http.MethodGet, "/me/workspace-state", nil)
+	if rGet.status != http.StatusOK || rGet.body["revision"] != float64(2) {
+		t.Fatalf("GET status=%d body=%s", rGet.status, rGet.raw)
+	}
+	rNoop := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 2,
+		"state":         rGet.body["state"],
+	})
+	if rNoop.status != http.StatusOK || rNoop.body["revision"] != float64(2) {
+		t.Fatalf("expected idempotent rev 2, got status=%d body=%s", rNoop.status, rNoop.raw)
+	}
+
+	// 3. Capping at 200 entries retains the highest updated_at with key tie-break.
+	many := make(map[string]any, 225)
+	// 25 old entries with updated_at 1..25 (should be evicted)
+	for i := 1; i <= 25; i++ {
+		many[fmt.Sprintf("m1:old-%03d", i)] = map[string]any{
+			"view":       "page",
+			"updated_at": i,
+		}
+	}
+	// 195 newer entries with updated_at 1001..1195 (all kept)
+	for i := 1; i <= 195; i++ {
+		many[fmt.Sprintf("m1:new-%03d", i)] = map[string]any{
+			"view":       "log",
+			"updated_at": 1000 + i,
+		}
+	}
+	// 10 tied entries at updated_at 500 -> lexicographically first 5 (tie-01..tie-05) kept, tie-06..tie-10 evicted
+	for i := 1; i <= 10; i++ {
+		many[fmt.Sprintf("m1:tie-%02d", i)] = map[string]any{
+			"view":       "page",
+			"updated_at": 500,
+		}
+	}
+	rCap := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 2,
+		"state": map[string]any{
+			"version":         1,
+			"rail_group_mode": "machine",
+			"goal_ui": map[string]any{
+				"by_goal": many,
+			},
+		},
+	})
+	if rCap.status != http.StatusOK || rCap.body["revision"] != float64(3) {
+		t.Fatalf("capped PUT status=%d body=%s", rCap.status, rCap.raw)
+	}
+	capped := rCap.body["state"].(map[string]any)["goal_ui"].(map[string]any)["by_goal"].(map[string]any)
+	if len(capped) != 200 {
+		t.Fatalf("expected 200 capped goal_ui entries, got %d", len(capped))
+	}
+	if _, ok := capped["m1:old-025"]; ok {
+		t.Fatalf("expected m1:old-025 to be evicted")
+	}
+	if _, ok := capped["m1:new-001"]; !ok {
+		t.Fatalf("expected m1:new-001 to be kept")
+	}
+	for i := 1; i <= 5; i++ {
+		k := fmt.Sprintf("m1:tie-%02d", i)
+		if _, ok := capped[k]; !ok {
+			t.Fatalf("expected tie-break winner %s to be kept", k)
+		}
+	}
+	for i := 6; i <= 10; i++ {
+		k := fmt.Sprintf("m1:tie-%02d", i)
+		if _, ok := capped[k]; ok {
+			t.Fatalf("expected tie-break loser %s to be evicted", k)
+		}
+	}
+
+	// 4. Privacy invariant: goal keys must never appear in logs.
+	logs := e.logText()
+	for _, secret := range []string{"m1:thr-log", "m1:thr-norm", "m2:thr-agent", "m1:new-001"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("goal_ui privacy leak: %q appeared in logs", secret)
 		}
 	}
 }

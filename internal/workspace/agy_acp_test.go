@@ -42,6 +42,15 @@ func TestResolveAgyACPConfig(t *testing.T) {
 		{
 			name:        "neon xhigh variant splits into base model + xhigh thought_level",
 			model:       "gemini-4-neon-xhigh",
+			effort:      EffortXHigh,
+			access:      AccessSupervised,
+			wantModel:   "gemini-4-neon",
+			wantThought: "xhigh",
+			wantMode:    "default",
+		},
+		{
+			name:        "neon xhigh variant keeps legacy EffortMax compatible",
+			model:       "gemini-4-neon-xhigh",
 			effort:      EffortMax,
 			access:      AccessSupervised,
 			wantModel:   "gemini-4-neon",

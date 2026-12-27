@@ -194,6 +194,13 @@ func (r *ThreadRunner) publishUsage(machine string) {
 // Usage lists the accounts the machine's agents have said something about.
 func (r *ThreadRunner) Usage(machine string) []AccountUsage {
 	now := time.Now()
+	r.mu.Lock()
+	out := r.usageLocked(machine, now)
+	r.mu.Unlock()
+	return out
+}
+
+func (r *ThreadRunner) usageLocked(machine string, now time.Time) []AccountUsage {
 	byAccount := make(map[string]*AccountUsage)
 	entry := func(account string) *AccountUsage {
 		u := byAccount[account]
@@ -204,8 +211,7 @@ func (r *ThreadRunner) Usage(machine string) []AccountUsage {
 		}
 		return u
 	}
-	r.mu.Lock()
-	if machine == r.fleet.LocalSlug() {
+	if r.fleet != nil && machine == r.fleet.LocalSlug() {
 		for account, rep := range r.accounts {
 			u := entry(account)
 			u.SaidAt, u.Extra = wallRFC3339(rep.at), rep.extra
@@ -231,7 +237,6 @@ func (r *ThreadRunner) Usage(machine string) []AccountUsage {
 			u.Limit = &limit
 		}
 	}
-	r.mu.Unlock()
 	out := make([]AccountUsage, 0, len(byAccount))
 	for _, u := range byAccount {
 		out = append(out, *u)

@@ -110,9 +110,199 @@ func normalizeTurn(t Turn) Turn {
 	} else {
 		t.Blocks = nil
 	}
+	if len(t.Approvals) > 0 {
+		aps := make([]PendingApproval, len(t.Approvals))
+		for i, ap := range t.Approvals {
+			aps[i] = clonePendingApproval(ap)
+		}
+		t.Approvals = aps
+	} else {
+		t.Approvals = nil
+	}
 	t.EditedFiles = nonNilSlice(t.EditedFiles)
 	t.Attachments = normalizeAttachmentRefs(t.Attachments)
 	return t
+}
+
+const maxTurnApprovals = 32
+
+// upsertTurnApproval records or updates an approval/questionnaire on a turn and,
+// when appendBlock is true, appends a chronological TurnBlock{Kind:"approval"}
+// at the current end of Turn.Blocks so later steps and prose render after it.
+// Turn.Approval stays mirrored to the latest approval for one-release backwards
+// compatibility with older clients.
+func upsertTurnApproval(t *Turn, ap PendingApproval, appendBlock bool) {
+	if t == nil || ap.ID == "" {
+		return
+	}
+	cp := clonePendingApproval(ap)
+	if appendBlock && len(t.Blocks) == 0 && (len(t.Steps) > 0 || t.AssistantMD != "") {
+		seeded := make([]TurnBlock, 0, len(t.Steps)+2)
+		for _, st := range t.Steps {
+			seeded = append(seeded, TurnBlock{Kind: "step", StepID: st.ID})
+		}
+		if t.AssistantMD != "" {
+			seeded = append(seeded, TurnBlock{Kind: "text", Text: t.AssistantMD})
+		}
+		t.Blocks = seeded
+	}
+	found := false
+	for i := range t.Approvals {
+		if t.Approvals[i].ID == cp.ID {
+			t.Approvals[i] = clonePendingApproval(cp)
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Approvals = append(t.Approvals, clonePendingApproval(cp))
+	}
+	if appendBlock || t.Approval == nil || t.Approval.ID == cp.ID {
+		latest := clonePendingApproval(cp)
+		t.Approval = &latest
+	}
+	if appendBlock {
+		hasBlock := false
+		for _, blk := range t.Blocks {
+			if blk.Kind == "approval" && blk.ApprovalID == cp.ID {
+				hasBlock = true
+				break
+			}
+		}
+		if !hasBlock {
+			t.Blocks = append(t.Blocks, TurnBlock{
+				Kind:       "approval",
+				ApprovalID: cp.ID,
+			})
+		}
+	}
+	// Cap per-turn approval history so long supervised turns stay bounded on disk and SSE.
+	for len(t.Approvals) > maxTurnApprovals {
+		dropIdx := -1
+		for i, item := range t.Approvals {
+			if item.Status != "pending" {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx < 0 {
+			dropIdx = 0
+		}
+		droppedID := t.Approvals[dropIdx].ID
+		t.Approvals = append(t.Approvals[:dropIdx], t.Approvals[dropIdx+1:]...)
+		if len(t.Blocks) > 0 {
+			kept := t.Blocks[:0]
+			for _, blk := range t.Blocks {
+				if blk.Kind == "approval" && blk.ApprovalID == droppedID {
+					continue
+				}
+				kept = append(kept, blk)
+			}
+			t.Blocks = kept
+		}
+		if t.Approval != nil && t.Approval.ID == droppedID {
+			if len(t.Approvals) > 0 {
+				latest := clonePendingApproval(t.Approvals[len(t.Approvals)-1])
+				t.Approval = &latest
+			} else {
+				t.Approval = nil
+			}
+		}
+	}
+}
+
+// updateTurnApproval updates an approval already recorded on t (in either
+// Turn.Approvals or legacy Turn.Approval) without changing its block position.
+func updateTurnApproval(t *Turn, ap PendingApproval) bool {
+	if t == nil || ap.ID == "" {
+		return false
+	}
+	matched := false
+	for i := range t.Approvals {
+		if t.Approvals[i].ID == ap.ID {
+			t.Approvals[i] = clonePendingApproval(ap)
+			matched = true
+		}
+	}
+	if t.Approval != nil && t.Approval.ID == ap.ID {
+		cp := clonePendingApproval(ap)
+		t.Approval = &cp
+		matched = true
+	}
+	return matched
+}
+
+// turnApprovalList returns all unique approvals recorded on t (Approvals plus
+// legacy Approval if not already present).
+func turnApprovalList(t Turn) []PendingApproval {
+	if len(t.Approvals) == 0 {
+		if t.Approval == nil {
+			return nil
+		}
+		return []PendingApproval{*t.Approval}
+	}
+	out := make([]PendingApproval, 0, len(t.Approvals)+1)
+	seen := make(map[string]bool, len(t.Approvals)+1)
+	for _, ap := range t.Approvals {
+		if ap.ID != "" && !seen[ap.ID] {
+			seen[ap.ID] = true
+			out = append(out, ap)
+		}
+	}
+	if t.Approval != nil && t.Approval.ID != "" && !seen[t.Approval.ID] {
+		out = append(out, *t.Approval)
+	}
+	return out
+}
+
+// reconcilePendingTurnApprovals drops pending approvals (and their matching
+// approval blocks) after a workspace daemon restart while retaining settled
+// answers and decisions in their chronological blocks.
+func reconcilePendingTurnApprovals(t *Turn) {
+	if t == nil {
+		return
+	}
+	var dropped map[string]bool
+	if len(t.Approvals) > 0 {
+		kept := make([]PendingApproval, 0, len(t.Approvals))
+		for _, ap := range t.Approvals {
+			if ap.Status == "pending" {
+				if dropped == nil {
+					dropped = make(map[string]bool)
+				}
+				dropped[ap.ID] = true
+				continue
+			}
+			kept = append(kept, ap)
+		}
+		if len(kept) == 0 {
+			t.Approvals = nil
+		} else {
+			t.Approvals = kept
+		}
+	}
+	if t.Approval != nil && t.Approval.Status == "pending" {
+		if dropped == nil {
+			dropped = make(map[string]bool)
+		}
+		dropped[t.Approval.ID] = true
+		if len(t.Approvals) > 0 {
+			latest := clonePendingApproval(t.Approvals[len(t.Approvals)-1])
+			t.Approval = &latest
+		} else {
+			t.Approval = nil
+		}
+	}
+	if len(dropped) > 0 && len(t.Blocks) > 0 {
+		kept := make([]TurnBlock, 0, len(t.Blocks))
+		for _, blk := range t.Blocks {
+			if blk.Kind == "approval" && dropped[blk.ApprovalID] {
+				continue
+			}
+			kept = append(kept, blk)
+		}
+		t.Blocks = kept
+	}
 }
 
 func normalizeQueuedMessage(q QueuedMessage) QueuedMessage {

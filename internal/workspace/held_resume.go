@@ -293,7 +293,7 @@ func (r *ThreadRunner) readHolder(p *hold.Proc, stderr *cliStderrBuffer) (int, e
 	var dropped []*heldNote
 	from := p.Hello.Head
 	for _, n := range t.open {
-		whole := t.gap < t.seq[n.Turn] && pin.Agent != ""
+		whole := t.gap < t.seq[n.Turn] && pin.Agent != "" && (host != nil || pin.Agent == AgentPi)
 		if !r.openHeldTurn(n, t.steers[n.Turn], whole) {
 			dropped = append(dropped, n) // over, and saved
 			from = min(from, t.seq[n.Turn])
@@ -347,7 +347,9 @@ func (r *ThreadRunner) readHolder(p *hold.Proc, stderr *cliStderrBuffer) (int, e
 			return
 		}
 		for _, h := range hooks {
-			h.line(b)
+			if h.line != nil {
+				h.line(b)
+			}
 		}
 	}
 	if c, ok := host.(*claudeStreamProc); ok {
@@ -373,7 +375,9 @@ func (r *ThreadRunner) readHolder(p *hold.Proc, stderr *cliStderrBuffer) (int, e
 			case noteSteer:
 				if h, ok := hooks[n.Of]; ok {
 					r.steerHeldTurn(&n, threadKeyOf(resumed, n.Of))
-					h.steer(&n)
+					if h.steer != nil {
+						h.steer(&n)
+					}
 				}
 			}
 		}
@@ -466,6 +470,8 @@ func (r *ThreadRunner) adoptHeld(agent AgentKind, io *agentIO, stderr *cliStderr
 		return r.claudeStream.adoptHeld(io, stderr)
 	case AgentCodex:
 		return r.codexApp.adoptHeld(io, stderr)
+	case AgentAgy:
+		return r.agyACP.adoptHeld(io, stderr)
 	case AgentGemini:
 		return r.geminiACP.adoptHeld(io, stderr)
 	case AgentOpenCode:
@@ -524,7 +530,9 @@ func (r *ThreadRunner) openHeldTurn(n *heldNote, steers []*heldNote, empty bool)
 		}
 		t := &td.Turns[j]
 		if empty {
-			t.Steps, t.Blocks, t.AssistantMD, t.EditedFiles = []ToolStep{}, nil, "", []string{}
+			t.Steps, t.Blocks, t.AssistantMD, t.Approvals, t.EditedFiles = []ToolStep{}, nil, "", nil, []string{}
+		} else {
+			reconcilePendingTurnApprovals(t)
 		}
 		t.Approval, t.Streaming = nil, i == 0
 		if s.Rec != nil {
@@ -592,8 +600,10 @@ func (r *ThreadRunner) startHeldTurn(res *heldResume, t *takenHeld) {
 		spec.Prompt = strings.TrimSpace("/compact " + st.Focus)
 	}
 	go func() {
+		var goneOnce sync.Once
+		markGone := func() { goneOnce.Do(func() { close(res.gone) }) }
 		defer func() {
-			close(res.gone)
+			markGone()
 			close(done)
 			r.mu.Lock()
 			if r.cancelling[k] == done {
@@ -607,12 +617,21 @@ func (r *ThreadRunner) startHeldTurn(res *heldResume, t *takenHeld) {
 		}
 		if st.Compact {
 			run := compactionRun{Machine: st.Machine, ThreadID: st.Thread, TurnID: st.Turn, Focus: st.Focus, Spec: spec}
-			out := nativeCompactors[st.Agent](r, ctx, run)
+			var out compactionOutcome
+			if fn := nativeCompactors[st.Agent]; fn != nil {
+				out = fn(r, ctx, run)
+			} else {
+				out = compactionOutcome{Err: errHeldLost}
+			}
+			// Wake readHolder before waiting on outside if the turn exited before
+			// calling resume.await, so TakeOver never deadlocks.
+			markGone()
 			<-r.held.outside
 			r.settleCompaction(run, out, epoch)
 			return
 		}
 		out := r.runLocalAgentCLI(ctx, st.Machine, st.Thread, st.Turn, spec)
+		markGone()
 		<-r.held.outside
 		r.settleTurn(spec, out, done, epoch)
 	}()

@@ -14,11 +14,14 @@
 
 	let {
 		slug,
-		compact = false
+		compact = false,
+		desktop = false
 	}: {
 		slug: string;
 		/** The nudge's short stage: the turn's last line and the composer. */
 		compact?: boolean;
+		/** Draws a quiet 18px native window titlebar strip above the three panes. */
+		desktop?: boolean;
 	} = $props();
 
 	const mark = (name: string): Mark => agentMarks.find((m) => m.name === name) ?? agentMarks[0];
@@ -39,7 +42,13 @@
 	<svg class="chev" viewBox="0 0 12 12"><path d="M4.5 2.5L8 6l-3.5 3.5" /></svg>
 {/snippet}
 
-<div class="scene" class:compact aria-hidden="true">
+<div class="scene" class:compact class:desktop={desktop && !compact} aria-hidden="true">
+	{#if desktop && !compact}
+		<div class="winbar">
+			<span class="dots"><i></i><i></i><i></i></span>
+		</div>
+	{/if}
+	<div class="panes">
 	<!-- The sidebar: a group, its threads, then the ungrouped ones. -->
 	<div class="side">
 		<div class="group">
@@ -190,6 +199,7 @@
 			<span class="bar" style:width="54%"></span>
 		</div>
 	</div>
+	</div>
 </div>
 
 <style>
@@ -200,6 +210,7 @@
 	.scene {
 		container-type: inline-size;
 		display: flex;
+		flex-direction: column;
 		height: 100%;
 		min-height: 0;
 		border: 1px solid var(--hk-hairline);
@@ -210,6 +221,36 @@
 		line-height: 0.875rem;
 		white-space: nowrap;
 		color: var(--hk-text);
+	}
+	.scene.desktop {
+		border-color: var(--hk-border);
+	}
+	.winbar {
+		display: flex;
+		flex: none;
+		align-items: center;
+		height: 1.125rem;
+		padding: 0 0.5rem;
+		border-bottom: 1px solid var(--hk-border);
+		background: var(--hk-well);
+	}
+	.dots {
+		display: inline-flex;
+		flex: none;
+		gap: 0.25rem;
+	}
+	.dots i {
+		width: 0.375rem;
+		height: 0.375rem;
+		border: 1px solid var(--hk-text-4);
+		border-radius: var(--hk-radius-pill);
+		background: var(--hk-surface);
+	}
+	.panes {
+		display: flex;
+		flex: 1;
+		min-width: 0;
+		min-height: 0;
 	}
 	p {
 		margin: 0;

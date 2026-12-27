@@ -292,7 +292,6 @@ describe('workspaceStateSync', () => {
 			org: {
 				...defaultSidebarOrgState(),
 				sortMode: 'created_at',
-				showWorkingShelf: true,
 				visitedAt: { 'm1:t1': 1234 },
 				workingSince: { 'm1:t2': 9999 }
 			},
@@ -304,7 +303,6 @@ describe('workspaceStateSync', () => {
 		});
 		const applied = applySyncedStateToSidebarOrg(org, { 'm1:t2': 9999 });
 		expect(applied.sortMode).toBe('created_at');
-		expect(applied.showWorkingShelf).toBe(true);
 		expect(applied.workingSince).toEqual({ 'm1:t2': 9999 });
 	});
 
@@ -535,5 +533,133 @@ describe('workspaceStateSync', () => {
 			{ version: 1, userId: 'u1', revision: 5, etag: '"ws-rev-5"', dirty: true, baseState: baseA }
 		);
 		expect(mergedNoDowngrade.revision).toBe(6);
+	});
+
+	it('normalizes goal_ui with deterministic key order, 200-entry cap, and backwards compatibility', () => {
+		// Legacy payloads without goal_ui remain valid and default.
+		const legacy = normalizeSyncedWorkspaceState({ version: 1 });
+		expect(legacy.goal_ui).toBeUndefined();
+		expect(hasNonDefaultWorkspaceState(legacy)).toBe(false);
+
+		// Non-default goal_ui marks state as non-default.
+		const withBeside = normalizeSyncedWorkspaceState({
+			version: 1,
+			goal_ui: { beside_collapsed: true, by_goal: {} }
+		});
+		expect(withBeside.goal_ui).toEqual({ beside_collapsed: true, by_goal: {} });
+		expect(hasNonDefaultWorkspaceState(withBeside)).toBe(true);
+
+		// 205 entries cap to 200 highest updated_at entries with sorted keys.
+		const many: Record<string, { view: 'page' | 'log'; words_open?: boolean; updated_at: number }> = {};
+		for (let i = 0; i < 205; i += 1) {
+			many[`m1:goal-${String(i).padStart(3, '0')}`] = {
+				view: i % 2 === 0 ? 'log' : 'page',
+				words_open: i % 3 === 0,
+				updated_at: 1000 + i
+			};
+		}
+		const normalized = normalizeSyncedWorkspaceState({
+			version: 1,
+			goal_ui: { by_goal: many }
+		});
+		const keys = Object.keys(normalized.goal_ui?.by_goal ?? {});
+		expect(keys).toHaveLength(200);
+		expect(keys[0]).toBe('m1:goal-005');
+		expect(keys[199]).toBe('m1:goal-204');
+		expect(normalized.goal_ui?.by_goal['m1:goal-000']).toBeUndefined();
+		expect(normalized.goal_ui?.by_goal['m1:goal-004']).toBeUndefined();
+		expect(normalized.goal_ui?.by_goal['m1:goal-204']?.updated_at).toBe(1204);
+	});
+
+	it('merges goal_ui cleanly across mergeFirstSyncState and threeWayMergeWorkspaceState', () => {
+		const firstLocal: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			goal_ui: {
+				beside_collapsed: true,
+				by_goal: {
+					'm1:g1': { view: 'log', words_open: true, updated_at: 500 },
+					'm1:g2': { view: 'page', decision_filter: 'you', updated_at: 200 }
+				}
+			}
+		};
+		const firstServer: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			goal_ui: {
+				by_goal: {
+					'm1:g1': { view: 'page', updated_at: 300 },
+					'm1:g2': { view: 'log', done_fold_open: true, updated_at: 800 },
+					'm1:g3': { view: 'log', fold_open: true, updated_at: 400 }
+				}
+			}
+		};
+		const firstMerged = mergeFirstSyncState(firstLocal, firstServer);
+		expect(firstMerged.goal_ui?.beside_collapsed).toBe(true);
+		expect(firstMerged.goal_ui?.by_goal['m1:g1']).toEqual({
+			view: 'log',
+			words_open: true,
+			updated_at: 500
+		});
+		expect(firstMerged.goal_ui?.by_goal['m1:g2']).toEqual({
+			view: 'log',
+			done_fold_open: true,
+			updated_at: 800
+		});
+		expect(firstMerged.goal_ui?.by_goal['m1:g3']).toEqual({
+			view: 'log',
+			fold_open: true,
+			updated_at: 400
+		});
+
+		// 3-way merge: pickScalar on beside_collapsed + per-goal LWW on by_goal.
+		const base: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			goal_ui: {
+				beside_collapsed: true,
+				by_goal: {
+					'm1:g1': { view: 'page', updated_at: 100 },
+					'm1:g2': { view: 'page', updated_at: 100 }
+				}
+			}
+		};
+		const local: SyncedWorkspaceState = {
+			...base,
+			goal_ui: {
+				// Local uncollapsed beside panel while server kept it collapsed.
+				by_goal: {
+					'm1:g1': { view: 'log', words_open: true, updated_at: 300 },
+					'm1:g2': { view: 'page', decision_filter: 'agent', updated_at: 150 },
+					'm1:g-local': { view: 'log', updated_at: 250 }
+				}
+			}
+		};
+		const server: SyncedWorkspaceState = {
+			...base,
+			goal_ui: {
+				beside_collapsed: true,
+				by_goal: {
+					'm1:g1': { view: 'page', done_fold_open: true, updated_at: 200 },
+					'm1:g2': { view: 'log', updated_at: 400 },
+					'm1:g-remote': { view: 'page', fold_open: true, updated_at: 350 }
+				}
+			}
+		};
+
+		const merged = threeWayMergeWorkspaceState(base, local, server);
+		// Local changed beside_collapsed true -> false, server didn't -> false wins.
+		expect(merged.goal_ui?.beside_collapsed).toBeUndefined();
+		// g1: local updated_at 300 > server 200 -> local wins.
+		expect(merged.goal_ui?.by_goal['m1:g1']).toEqual({
+			view: 'log',
+			words_open: true,
+			updated_at: 300
+		});
+		// g2: server updated_at 400 > local 150 -> server wins.
+		expect(merged.goal_ui?.by_goal['m1:g2']).toEqual({
+			view: 'log',
+			updated_at: 400
+		});
+		// Newly added entries from both devices survive.
+		expect(merged.goal_ui?.by_goal['m1:g-local']?.view).toBe('log');
+		expect(merged.goal_ui?.by_goal['m1:g-remote']?.fold_open).toBe(true);
 	});
 });

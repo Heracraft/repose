@@ -30,6 +30,7 @@ describe('SEO technical guardrails (I-2601)', () => {
 
 	it('classifies only public HTML pages as indexable', () => {
 		expect(isPublicIndexablePath('/')).toBe(true);
+		expect(isPublicIndexablePath('/download')).toBe(true);
 		expect(isPublicIndexablePath('/docs')).toBe(true);
 		expect(isPublicIndexablePath('/docs/agents')).toBe(true);
 		expect(isPublicIndexablePath('/docs/connectors-aws')).toBe(true);
@@ -75,6 +76,7 @@ describe('SEO technical guardrails (I-2601)', () => {
 		const urls = sitemapUrls();
 		expect(new Set(urls).size).toBe(urls.length);
 		expect(urls).toContain(`${ORIGIN}/`);
+		expect(urls).toContain(`${ORIGIN}/download`);
 		expect(urls).toContain(`${ORIGIN}/docs`);
 		expect(urls).toContain(`${ORIGIN}/terms`);
 		expect(urls).toContain(`${ORIGIN}/privacy`);

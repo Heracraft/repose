@@ -167,6 +167,7 @@ func NewServer(cfg Config) *Server {
 	runner := NewThreadRunner(fleet, gov, scanner, broker, cfg.Demo)
 	runner.log, runner.goalCommand = log, cfg.GoalCommand
 	runner.takeHeldState(newHeldAgents(cfg.HoldBin, cfg.HoldDir, cfg.Version, log))
+	runner.workspaceSocket, runner.workspaceAddr = strings.TrimSpace(cfg.SocketPath), strings.TrimSpace(cfg.Addr)
 	if cfg.ThreadsDir != "" {
 		runner.ConfigurePersistence(cfg.ThreadsDir)
 	}
@@ -671,6 +672,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/aside", s.handleMachineAside)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/regenerate-title", s.handleRegenerateThreadTitle)
 	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/threads/{id}", s.handleUpdateThread)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/settle-subagents", s.handleSettleSubagents)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}", s.handleDeleteThread)
 
 	// Attachments
@@ -1466,6 +1468,35 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"thread": sum})
+}
+
+func (s *Server) handleSettleSubagents(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	var req SettleSubagentsRequest
+	if err := decodeJSON(w, r, &req, 8192); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.runner.SettleSubagents(r.Context(), m, id, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSubagentBadRequest):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, errSubagentWorking):
+			writeJSONErrorWithCode(w, http.StatusConflict, "subagent_working", err.Error())
+		case errors.Is(err, errSubagentNotFound):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		default:
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteThread(w http.ResponseWriter, r *http.Request) {

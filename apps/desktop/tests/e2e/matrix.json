@@ -1438,13 +1438,12 @@
     },
     {
       "id": "DF-073",
-      "title": "Rail modes, sort modes, working shelf, and unread dots",
+      "title": "Rail modes, sort modes, and unread dots",
       "surface": "sidebar",
       "tier": "A-PR",
       "combinations": [
         "mode:machine|groups|recent",
-        "sort:updated_at|created_at",
-        "shelf:on|off"
+        "sort:updated_at|created_at"
       ],
       "invariants": [
         "Switches modes and sort order without losing selection; visiting thread clears completed_unseen_at dot"

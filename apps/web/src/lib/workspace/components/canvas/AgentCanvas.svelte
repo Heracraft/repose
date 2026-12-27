@@ -1,6 +1,9 @@
 <script lang="ts">
-	import { leadName } from '$lib/workspace/goals';
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
+	import { goalProgress, leadName } from '$lib/workspace/goals';
+	import { goalUiKey, goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { tick, untrack } from 'svelte';
+	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
@@ -37,7 +40,10 @@
 		splitQueue
 	} from '$lib/workspace/goalTranscript';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
-	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import {
+		hostedDashboardUrl,
+		workspaceHost
+	} from '$lib/workspace/host';
 	import { isComposerLocked } from '$lib/workspace/newMachine';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
@@ -58,14 +64,19 @@
 		renderMarkdown,
 		renderUserPromptHtml
 	} from '$lib/workspace/markdown';
+	import { parseTurnPeerMessage } from '$lib/workspace/relayUi';
 	import {
-		isPeerSendToolStep,
-		delegatedSubagentStep,
-		isPeerSpawnToolStep,
-		parsePeerWaitStep,
-		parseTurnPeerMessage
-	} from '$lib/workspace/relayUi';
-	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
+		buildTurnSegments,
+		hasRealAssistantReply,
+		turnHasAnyApproval,
+		turnHasApprovalId,
+		turnHasPendingApproval
+	} from '$lib/workspace/turnSegments';
+	import {
+		formatModelName,
+		workspaceStore,
+		type ThreadTarget
+	} from '$lib/workspace/store.svelte';
 	import { splitAssistantMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
 	import {
 		searchTurns,
@@ -77,11 +88,11 @@
 	import type {
 		AgentKind,
 		AttachmentRef,
+		Goal,
 		Machine,
 		QueuedMessage,
 		ThreadCheckpointsResponse,
 		ThreadSearchScope,
-		ToolStep,
 		Turn
 	} from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -113,9 +124,45 @@
 		withoutLoginError
 	} from '$lib/workspace/agentLogins';
 	import WorkLogFold from './WorkLogFold.svelte';
+	import GoalHead from '../goal/GoalHead.svelte';
 	import GoalPage from '../goal/GoalPage.svelte';
 
-	let { onOpenSetupGuide }: { onOpenSetupGuide?: () => void } = $props();
+	let {
+		onOpenSetupGuide,
+		threadTarget,
+		pane = 'main',
+		fullWidth = false,
+		onOpenFull,
+		onToggleFullWidth,
+		onClose
+	}: {
+		onOpenSetupGuide?: () => void;
+		threadTarget?: ThreadTarget;
+		pane?: 'main' | 'split';
+		fullWidth?: boolean;
+		onOpenFull?: () => void;
+		onToggleFullWidth?: () => void;
+		onClose?: () => void;
+	} = $props();
+
+	const mobileQuery = new MediaQuery('max-width: 767.98px');
+	let isMobile = $derived(mobileQuery.current);
+	let isSplit = $derived(pane === 'split');
+	let isFocusedPane = $derived((workspaceStore.focusedPane ?? 'main') === pane);
+	let isDraft = $derived(isSplit ? false : workspaceStore.draftNewThread);
+	let loading = $derived(
+		isSplit ? workspaceStore.loadingSplitThread : workspaceStore.loadingThread
+	);
+	let canvasError = $derived(isSplit ? workspaceStore.splitThreadError : workspaceStore.error);
+	let rewinding = $derived(
+		threadTarget ? workspaceStore.isRewinding(threadTarget) : workspaceStore.rewinding
+	);
+	let machineSlug = $derived(threadTarget?.machine ?? workspaceStore.activeMachineSlug);
+	let availableAgents = $derived(
+		threadTarget
+			? (workspaceStore.agentsForMachine?.(threadTarget.machine) ?? workspaceStore.agents)
+			: workspaceStore.agents
+	);
 
 	const STARTER_CARDS = [
 		{
@@ -164,7 +211,7 @@
 	let rewindReqSeq = 0;
 
 	async function openRewindDialog(turn: Turn, turnIdx: number): Promise<void> {
-		if (!thread || thread.status === 'working' || workspaceStore.rewinding) return;
+		if (!thread || thread.status === 'working' || rewinding) return;
 		rewindTarget = { turn, turnIdx };
 		rewindCheckpoints = null;
 		rewindLoadingCp = true;
@@ -186,7 +233,7 @@
 	}
 
 	function closeRewindDialog(): void {
-		if (workspaceStore.rewinding) return;
+		if (rewinding) return;
 		rewindTarget = null;
 	}
 
@@ -194,7 +241,9 @@
 		const target = rewindTarget;
 		if (!target) return;
 		try {
-			const res = await workspaceStore.rewindThread(target.turnIdx, revertFiles);
+			const res = threadTarget
+				? await workspaceStore.rewindThread(target.turnIdx, revertFiles, threadTarget)
+				: await workspaceStore.rewindThread(target.turnIdx, revertFiles);
 			rewindTarget = null;
 			if (res) {
 				toast.success(
@@ -264,7 +313,16 @@
 	let lastFindStepNonce = workspaceStore.findStepRequest.nonce;
 
 	let thread = $derived(
-		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
+		threadTarget
+			? workspaceStore.getThreadDetail(threadTarget)
+			: isDraft
+				? undefined
+				: workspaceStore.activeThread
+	);
+	let summary = $derived(
+		threadTarget
+			? workspaceStore.getThreadSummary(threadTarget)
+			: workspaceStore.activeThreadSummary
 	);
 	let turns = $derived(Array.isArray(thread?.turns) ? thread.turns : []);
 	let wholeQueue = $derived(Array.isArray(thread?.queue) ? thread.queue : []);
@@ -276,7 +334,9 @@
 	let heldOpen = $state(false);
 	// The thread of a goal's lead is the goal's page (goal/GoalPage.svelte): the goal on
 	// top, and under it the steps, or this timeline as the lead's log. One composer for both.
-	let leadGoal = $derived(thread ? workspaceStore.activeGoal : undefined);
+	// Split panes always render the thread conversation + full composer, never GoalPage.
+	let activeGoal = $derived(isSplit ? undefined : workspaceStore.activeGoal);
+	let leadGoal = $derived(thread ? activeGoal : undefined);
 	let threadLeadsGoal = $derived(Boolean(leadGoal));
 	let goalClosed = $derived(Boolean(leadGoal && workspaceStore.goalStateOf(leadGoal).kind === 'closed'));
 	// The thread says it leads a goal and the machine's goals have not arrived: the
@@ -291,22 +351,67 @@
 	});
 	let leadGoalPending = $derived(
 		Boolean(
-			thread &&
+			!isSplit &&
+				thread &&
 				thread.goal_lead === thread.id &&
 				!leadGoal &&
 				!leadWaitOver &&
 				!workspaceStore.goalsAnsweredOn(thread.machine)
 		)
 	);
-	// Until the lead has written steps, its live work is what there is to see. A search
-	// in the thread is a search in the log.
-	let goalView = $derived<'page' | 'log' | null>(
-		!leadGoal
-			? null
-			: workspaceStore.goalLogOpen || workspaceStore.findInThreadOpen || leadGoal.steps.length === 0
-				? 'log'
-				: 'page'
-	);
+	// Track a goal opened in Log while it had 0 steps so the 0 -> N steps transition
+	// stays in Log instead of yanking the user mid-read (UX-2).
+	let stayInLogForKey = $state<string | null>(null);
+	$effect(() => {
+		const g = leadGoal;
+		if (!g) {
+			stayInLogForKey = null;
+			return;
+		}
+		const key = goalUiKey(g.machine, g.lead_thread_id);
+		const storedView = goalUiState.getView(g.machine, g.lead_thread_id);
+		const prefs = goalUiState.get(g.machine, g.lead_thread_id);
+		if (g.steps.length === 0 && !prefs.userPinnedView && storedView !== 'page') {
+			stayInLogForKey = key;
+		} else if (storedView === 'page' && prefs.userPinnedView) {
+			if (stayInLogForKey === key) stayInLogForKey = null;
+		} else if (stayInLogForKey !== null && stayInLogForKey !== key) {
+			stayInLogForKey = null;
+		}
+	});
+
+	let goalView = $derived.by<'page' | 'log' | null>(() => {
+		if (!leadGoal) return null;
+		if (workspaceStore.findInThreadOpen) return 'log';
+		const key = goalUiKey(leadGoal.machine, leadGoal.lead_thread_id);
+		const storedView = goalUiState.getView(leadGoal.machine, leadGoal.lead_thread_id);
+		const prefs = goalUiState.get(leadGoal.machine, leadGoal.lead_thread_id);
+		if (workspaceStore.goalLogOpen) return 'log';
+		if (storedView !== undefined && prefs.userPinnedView) return storedView;
+		if (storedView === 'log') return 'log';
+		if (leadGoal.steps.length === 0 || stayInLogForKey === key) return 'log';
+		return 'page';
+	});
+
+	let reopeningGoal = $state(false);
+	async function reopenClosedGoal(goal: Goal): Promise<void> {
+		if (reopeningGoal) return;
+		reopeningGoal = true;
+		try {
+			const storeExt = workspaceStore as typeof workspaceStore & {
+				reopenGoalThread?: (g: Pick<Goal, 'machine' | 'lead_thread_id'>) => Promise<void>;
+			};
+			if (storeExt.reopenGoalThread) {
+				await storeExt.reopenGoalThread(goal);
+			} else {
+				await workspaceStore.settleThread(goal.machine, goal.lead_thread_id, false);
+			}
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'Could not reopen the goal'));
+		} finally {
+			reopeningGoal = false;
+		}
+	}
 	let goalExchange = $derived(
 		goalView === 'page' ? lastExchange(turns, (t) => Boolean(parseTurnPeerMessage(t))) : undefined
 	);
@@ -331,14 +436,30 @@
 			scrollEl.scrollTop = scrollEl.scrollHeight;
 		});
 	});
-	let machine = $derived(workspaceStore.activeMachine);
-	let wakingState = $derived(workspaceStore.wakingState);
-	let wakeError = $derived(workspaceStore.wakeError);
-	let isBooting = $derived(!workspaceStore.initialized && !thread && !wakingState && !wakeError);
+	let machine = $derived(
+		threadTarget
+			? workspaceStore.machines.find((m) => m.slug === threadTarget.machine)
+			: workspaceStore.activeMachine
+	);
+	let wakingState = $derived(
+		isSplit
+			? workspaceStore.wakingState?.slug === machineSlug
+				? workspaceStore.wakingState
+				: null
+			: workspaceStore.wakingState
+	);
+	let wakeError = $derived(
+		isSplit
+			? workspaceStore.wakeError?.slug === machineSlug
+				? workspaceStore.wakeError
+				: null
+			: workspaceStore.wakeError
+	);
+	let isBooting = $derived(!isSplit && !workspaceStore.initialized && !thread && !wakingState && !wakeError);
 	let isLoadingUncachedThread = $derived(
-		workspaceStore.initialized &&
-			!workspaceStore.draftNewThread &&
-			workspaceStore.loadingThread &&
+		(isSplit || workspaceStore.initialized) &&
+			!isDraft &&
+			loading &&
 			!thread &&
 			!wakingState &&
 			!wakeError
@@ -348,18 +469,20 @@
 		wakingState ? Math.max(0, Math.floor((workspaceStore.nowMs - wakingState.startedAt) / 1000)) : 0
 	);
 	let isStartCanvas = $derived(
-		workspaceStore.initialized &&
+		!isSplit &&
+			workspaceStore.initialized &&
 			!isLoadingUncachedThread &&
 			!showCenteredWake &&
-			(workspaceStore.draftNewThread || !thread || (turns.length === 0 && !thread.trigger_origin))
+			(isDraft || !thread || (turns.length === 0 && !thread.trigger_origin))
 	);
 
 	// Nothing can receive a message: hide the composer and show the CLI setup commands.
 	let composerLocked = $derived(
-		isComposerLocked({
-			initialized: workspaceStore.initialized,
-			machineCount: workspaceStore.machines.length
-		})
+		!isSplit &&
+			isComposerLocked({
+				initialized: workspaceStore.initialized,
+				machineCount: workspaceStore.machines.length
+			})
 	);
 	// Agent logins: the start screen's step, and the card on a turn that failed
 	// logged out. Both need a machine whose daemon serves them and is awake.
@@ -382,7 +505,7 @@
 		return agentCliName(
 			kind,
 			agentLogins.find(machine?.slug, kind)?.label ??
-				workspaceStore.agents.find((a) => a.kind === kind)?.label
+				availableAgents.find((a) => a.kind === kind)?.label
 		);
 	}
 
@@ -425,7 +548,7 @@
 			threadAgent: thread.agent,
 			threadModel: thread.model,
 			others: readyAgents(
-				workspaceStore.agents,
+				availableAgents,
 				// One click must not start a turn that fails at the door: offer an
 				// agent the machine reports as logged in, and none the picker leaves out.
 				(kind) =>
@@ -443,13 +566,24 @@
 
 	async function runLimitAction(action: HoldAction, turn: Turn, turnIdx: number): Promise<void> {
 		if (action.id === 'rerun') return runTurnAgain(turn, turnIdx);
-		if (action.id === 'switch') return workspaceStore.openModelPicker();
+		if (action.id === 'switch') {
+			workspaceStore.setFocusedPane?.(pane);
+			return workspaceStore.openModelPicker();
+		}
 		if (limitActionBusy) return;
 		limitActionBusy = true;
 		try {
-			if (action.id === 'continue') await workspaceStore.continueThread();
-			else if (action.id === 'continue_with') await workspaceStore.continueThread(action.agent);
-			else await workspaceStore.setContinueAfterLimit(action.id === 'continue_then');
+			if (action.id === 'continue') {
+				if (threadTarget) await workspaceStore.continueThread(undefined, threadTarget);
+				else await workspaceStore.continueThread();
+			} else if (action.id === 'continue_with') {
+				if (threadTarget) await workspaceStore.continueThread(action.agent, threadTarget);
+				else await workspaceStore.continueThread(action.agent);
+			} else {
+				const on = action.id === 'continue_then';
+				if (threadTarget) await workspaceStore.setContinueAfterLimit(on, threadTarget);
+				else await workspaceStore.setContinueAfterLimit(on);
+			}
 		} catch (err) {
 			toast.error(formatWorkspaceError(err, 'The thread did not continue.'));
 		} finally {
@@ -461,7 +595,11 @@
 		if (rerunningTurnId) return;
 		rerunningTurnId = turn.id;
 		try {
-			await workspaceStore.rerunTurn(turnIdx, turn.prompt, turn.attachments);
+			if (threadTarget) {
+				await workspaceStore.rerunTurn(turnIdx, turn.prompt, turn.attachments, threadTarget);
+			} else {
+				await workspaceStore.rerunTurn(turnIdx, turn.prompt, turn.attachments);
+			}
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'The turn did not start.');
 		} finally {
@@ -514,9 +652,8 @@
 		}
 	});
 
-	let findLive = $derived(
-		workspaceStore.findInThreadOpen && workspaceStore.findMode === 'thread' && !isStartCanvas
-	);
+	let findOpen = $derived(isSplit ? false : workspaceStore.findInThreadOpen);
+	let findLive = $derived(findOpen && workspaceStore.findMode === 'thread' && !isStartCanvas);
 	let findModel = $derived(
 		findLive
 			? searchTurns(turns, findQuery, {
@@ -862,12 +999,14 @@
 		const req = workspaceStore.findStepRequest;
 		if (req.nonce === lastFindStepNonce) return;
 		lastFindStepNonce = req.nonce;
+		if (isSplit) return;
 		untrack(() => stepFind(req.direction));
 	});
 
 	// A hit opened from All threads, the palette or the sidebar: wait for the
 	// thread to load, then land on the word.
 	$effect(() => {
+		if (isSplit) return;
 		const target = workspaceStore.findJumpTarget;
 		if (!target) return;
 		if (workspaceStore.findMode === 'all') {
@@ -879,7 +1018,7 @@
 		}
 		if (isStartCanvas || turns.length === 0) return;
 		const loaded = target.turnId ? turns.some((t) => t.id === target.turnId) : true;
-		if (!loaded && workspaceStore.loadingThread) return;
+		if (!loaded && loading) return;
 		untrack(() => {
 			findQuery = target.query;
 			findCase = Boolean(target.caseSensitive);
@@ -903,12 +1042,16 @@
 	$effect(() => {
 		return () => {
 			if (findRefreshTimer) clearTimeout(findRefreshTimer);
-			clearCssHighlights();
+			if (!isSplit) clearCssHighlights();
 		};
 	});
 
 	let pendingApprovals = $derived(
-		workspaceStore.draftNewThread ? [] : workspaceStore.activePendingApprovals
+		threadTarget
+			? workspaceStore.getPendingApprovals(threadTarget)
+			: isDraft
+				? []
+				: workspaceStore.activePendingApprovals
 	);
 	let pinnedDockApprovalId = $state<string | null>(null);
 	let firstPending = $derived.by(() => {
@@ -926,7 +1069,7 @@
 		}
 	});
 	let hasInlineFirstPending = $derived(
-		Boolean(firstPending && turns.some((t) => t.approval?.id === firstPending.id))
+		Boolean(firstPending && turns.some((t) => turnHasApprovalId(t, firstPending.id)))
 	);
 	let showDockApproval = $derived(
 		Boolean(
@@ -950,156 +1093,6 @@
 	let manualCompacting = $derived.by(() =>
 		Boolean(thread?.status === 'working' && lastTurn?.streaming && isCompactionTurn(lastTurn))
 	);
-
-	function hasRealAssistantReply(turn: Turn): boolean {
-		const trimmed = (turn.assistant_md ?? '').trim();
-		if (!trimmed) return false;
-		if (!turn.streaming && (trimmed === '...' || trimmed === '…')) return false;
-		return true;
-	}
-
-	type TurnSegment =
-		| { kind: 'steps'; id: string; steps: ToolStep[] }
-		| { kind: 'peer_send'; id: string; step: ToolStep }
-		| { kind: 'peer_wait'; id: string; step: ToolStep }
-		| { kind: 'compaction'; id: string; step: ToolStep }
-		| { kind: 'text'; id: string; text: string };
-
-	const turnSegmentsCache = new WeakMap<
-		Turn,
-		{ stepsLen: number; blocksLen: number; mdLen: number; segments: TurnSegment[] }
-	>();
-
-	function buildTurnSegments(turn: Turn): TurnSegment[] {
-		const steps = Array.isArray(turn.steps) ? turn.steps : [];
-		const blocks = Array.isArray(turn.blocks) ? turn.blocks : [];
-		const mdLen = turn.assistant_md?.length ?? 0;
-
-		if (!turn.streaming) {
-			const cached = turnSegmentsCache.get(turn);
-			if (
-				cached &&
-				cached.stepsLen === steps.length &&
-				cached.blocksLen === blocks.length &&
-				cached.mdLen === mdLen
-			) {
-				return cached.segments;
-			}
-		}
-
-		let segIdx = 0;
-		const segments: TurnSegment[] = [];
-		let pendingSteps: ToolStep[] = [];
-
-		const flushSteps = () => {
-			if (pendingSteps.length > 0) {
-				segments.push({
-					kind: 'steps',
-					id: `${turn.id}-grp-${segIdx++}`,
-					steps: pendingSteps
-				});
-				pendingSteps = [];
-			}
-		};
-
-		const pushStep = (st: ToolStep) => {
-			if (st.kind === 'compaction') {
-				// A compaction is a line of its own where it ran, never a row folded into work.
-				flushSteps();
-				segments.push({ kind: 'compaction', id: `${turn.id}-cmp-${st.id}`, step: st });
-			} else if (isPeerSpawnToolStep(st) && delegatedSubagentStep(st)) {
-				pendingSteps.push(delegatedSubagentStep(st)!);
-			} else if (isPeerSendToolStep(st) || isPeerSpawnToolStep(st)) {
-				flushSteps();
-				segments.push({
-					kind: 'peer_send',
-					id: `${turn.id}-peer-${st.id}`,
-					step: st
-				});
-			} else if (parsePeerWaitStep(st)) {
-				flushSteps();
-				segments.push({
-					kind: 'peer_wait',
-					id: `${turn.id}-peerwait-${st.id}`,
-					step: st
-				});
-			} else {
-				pendingSteps.push(st);
-			}
-		};
-
-		if (blocks.length === 0) {
-			for (const st of steps) {
-				pushStep(st);
-			}
-			flushSteps();
-			if (hasRealAssistantReply(turn)) {
-				segments.push({ kind: 'text', id: `${turn.id}-text`, text: turn.assistant_md });
-			}
-			if (!turn.streaming) {
-				turnSegmentsCache.set(turn, {
-					stepsLen: steps.length,
-					blocksLen: blocks.length,
-					mdLen,
-					segments
-				});
-			}
-			return segments;
-		}
-
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup inside helper
-		const stepById = new Map<string, ToolStep>();
-		for (const s of steps) {
-			stepById.set(s.id, s);
-		}
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
-		const usedStepIds = new Set<string>();
-
-		for (const blk of blocks) {
-			if (blk.kind === 'step' && blk.step_id) {
-				const st = stepById.get(blk.step_id);
-				if (st && !usedStepIds.has(st.id)) {
-					usedStepIds.add(st.id);
-					pushStep(st);
-				}
-			} else if (blk.kind === 'text' && blk.text) {
-				const trimmed = blk.text.trim();
-				if (!trimmed) continue;
-				if (!turn.streaming && (trimmed === '...' || trimmed === '…')) continue;
-				flushSteps();
-				const prev = segments[segments.length - 1];
-				if (prev && prev.kind === 'text') {
-					prev.text += blk.text;
-				} else {
-					segments.push({
-						kind: 'text',
-						id: `${turn.id}-txt-${segIdx++}`,
-						text: blk.text
-					});
-				}
-			}
-		}
-
-		for (const s of steps) {
-			if (!usedStepIds.has(s.id)) {
-				pushStep(s);
-			}
-		}
-		flushSteps();
-
-		if (segments.length === 0 && hasRealAssistantReply(turn)) {
-			segments.push({ kind: 'text', id: `${turn.id}-fallback`, text: turn.assistant_md });
-		}
-		if (!turn.streaming) {
-			turnSegmentsCache.set(turn, {
-				stepsLen: steps.length,
-				blocksLen: blocks.length,
-				mdLen,
-				segments
-			});
-		}
-		return segments;
-	}
 
 	const MAX_RENDER_CACHE = 200;
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain memo cache, never rendered directly
@@ -1347,7 +1340,11 @@
 		if (forkingTurnId) return;
 		forkingTurnId = turn.id;
 		try {
-			await workspaceStore.forkThread(turnIdx);
+			if (threadTarget) {
+				await workspaceStore.forkThread(turnIdx, threadTarget.machine, threadTarget.threadId);
+			} else {
+				await workspaceStore.forkThread(turnIdx);
+			}
 		} catch (err) {
 			toast.error(formatWorkspaceError(err, 'Could not branch thread'));
 		} finally {
@@ -1447,34 +1444,70 @@
 
 	async function sendQueuedNow(q: QueuedMessage): Promise<void> {
 		try {
-			await workspaceStore.deleteQueuedMessage(q.id);
-			await workspaceStore.sendMessage(q.text, {
-				mode: 'steer',
-				attachments: q.attachments
-			});
+			if (threadTarget) {
+				await workspaceStore.deleteQueuedMessage(q.id, threadTarget);
+				await workspaceStore.sendMessage(
+					q.text,
+					{
+						mode: 'steer',
+						force: true,
+						attachments: q.attachments
+					},
+					threadTarget
+				);
+			} else {
+				await workspaceStore.deleteQueuedMessage(q.id);
+				await workspaceStore.sendMessage(q.text, {
+					mode: 'steer',
+					force: true,
+					attachments: q.attachments
+				});
+			}
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Failed to send queued prompt');
 		}
 	}
 
 	async function editQueued(q: QueuedMessage): Promise<void> {
-		const targetThreadId = thread?.id;
+		const targetThreadId = thread?.id ?? threadTarget?.threadId;
 		try {
-			await workspaceStore.deleteQueuedMessage(q.id);
-			if (workspaceStore.activeThreadId !== targetThreadId || workspaceStore.draftNewThread) {
-				return;
-			}
-			const existing = workspaceStore.composerDraft.trimEnd();
-			workspaceStore.composerDraft = existing ? `${existing}\n${q.text}` : q.text;
-			if (q.attachments && q.attachments.length > 0) {
-				for (const att of q.attachments) {
-					workspaceStore.attachToComposer(att);
+			if (threadTarget) {
+				await workspaceStore.deleteQueuedMessage(q.id, threadTarget);
+				if (
+					workspaceStore.sideThread?.machine !== threadTarget.machine ||
+					workspaceStore.sideThread?.threadId !== threadTarget.threadId
+				) {
+					return;
 				}
+				const existing = workspaceStore.getComposerDraft(threadTarget).trimEnd();
+				workspaceStore.setComposerDraft(existing ? `${existing}\n${q.text}` : q.text, threadTarget);
+				if (q.attachments && q.attachments.length > 0) {
+					for (const att of q.attachments) {
+						workspaceStore.attachToComposer(att, undefined, threadTarget);
+					}
+				}
+				workspaceStore.setFocusedPane?.(pane);
+				workspaceStore.focusComposer();
+			} else {
+				await workspaceStore.deleteQueuedMessage(q.id);
+				if (workspaceStore.activeThreadId !== targetThreadId || workspaceStore.draftNewThread) {
+					return;
+				}
+				const existing = workspaceStore.composerDraft.trimEnd();
+				workspaceStore.composerDraft = existing ? `${existing}\n${q.text}` : q.text;
+				if (q.attachments && q.attachments.length > 0) {
+					for (const att of q.attachments) {
+						workspaceStore.attachToComposer(att);
+					}
+				}
+				workspaceStore.setFocusedPane?.(pane);
+				workspaceStore.focusComposer();
 			}
-			workspaceStore.focusComposer();
 		} catch (err) {
 			if (err instanceof api.WorkspaceApiError && err.status === 404) {
-				void workspaceStore.refreshActiveThread();
+				void (threadTarget
+					? workspaceStore.refreshThread(threadTarget)
+					: workspaceStore.refreshActiveThread());
 				return;
 			}
 			toast.error(err instanceof Error ? err.message : 'Failed to edit queued prompt');
@@ -1562,7 +1595,11 @@
 		if (!trimmed && editAttachments.length === 0) return;
 		editBusy = true;
 		try {
-			await workspaceStore.rerunTurn(turnIdx, trimmed, editAttachments);
+			if (threadTarget) {
+				await workspaceStore.rerunTurn(turnIdx, trimmed, editAttachments, threadTarget);
+			} else {
+				await workspaceStore.rerunTurn(turnIdx, trimmed, editAttachments);
+			}
 			cancelEditTurn();
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Failed to rerun turn');
@@ -1618,7 +1655,11 @@
 		if (approvingPlan) return;
 		approvingPlan = true;
 		try {
-			await workspaceStore.approvePlanAndBuild();
+			if (threadTarget) {
+				await workspaceStore.approvePlanAndBuild(threadTarget);
+			} else {
+				await workspaceStore.approvePlanAndBuild();
+			}
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Could not start build');
 		} finally {
@@ -1627,7 +1668,11 @@
 	}
 
 	function removeQueued(q: QueuedMessage): void {
-		void workspaceStore.deleteQueuedMessage(q.id);
+		if (threadTarget) {
+			void workspaceStore.deleteQueuedMessage(q.id, threadTarget);
+		} else {
+			void workspaceStore.deleteQueuedMessage(q.id);
+		}
 	}
 
 	// An agent's held message is the only copy of what it reported: removing it asks first.
@@ -1733,7 +1778,7 @@
 				{#if wakingState.tier === 'frozen'}
 					<Snowflake size={13} />
 				{:else}
-					<span class="ws-arc-spinner"></span>
+					<WorkMark />
 				{/if}
 				<span class="ws-text-shimmer">
 					{wakingState.tier === 'frozen'
@@ -1800,7 +1845,7 @@
 	{:else if machine && isMachineTransitional(machine)}
 		<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
 			<span class="rest-info">
-				<span class="ws-arc-spinner"></span>
+				<WorkMark />
 				<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
 			</span>
 		</div>
@@ -1830,7 +1875,13 @@
 {#snippet goalExchangeRows()}
 	{#if goalExchange}
 		{@const reply = goalExchange.assistant_md.trim()}
-		<dl class="goal-said">
+		<dl
+			class="goal-said"
+			use:workspaceMarkdown={{
+				machine: thread?.machine || machine?.slug || '',
+				worktree: thread?.worktree || workspaceStore.activeWorktreePath || undefined
+			}}
+		>
 			<dt>You</dt>
 			<dd class="goal-said-you">{goalExchange.prompt.trim()}</dd>
 			<dt>{leadName(thread, { start: true })}</dt>
@@ -1854,7 +1905,26 @@
 	{/if}
 {/snippet}
 
-<div class="canvas" class:is-goal={Boolean(leadGoal)}>
+<div
+	class="canvas"
+	class:is-goal={Boolean(leadGoal)}
+	class:is-split={isSplit}
+	role="presentation"
+	data-testid={isSplit ? 'split-thread-canvas' : 'main-thread-canvas'}
+	onpointerdown={() => workspaceStore.setFocusedPane?.(pane)}
+	onfocusin={() => workspaceStore.setFocusedPane?.(pane)}
+>
+	{#if isSplit && !isMobile}
+		<GoalHead
+			title={thread?.title || summary?.title || 'Thread'}
+			{fullWidth}
+			refreshing={loading}
+			onRefresh={() => void workspaceStore.refreshThread(threadTarget)}
+			{onOpenFull}
+			{onToggleFullWidth}
+			{onClose}
+		/>
+	{/if}
 	{#if unavailable && machine}
 		<div class="start-scroll ws-scroll">
 			<section class="unavailable-card" aria-labelledby="ws-unavailable-heading">
@@ -1885,8 +1955,8 @@
 	{:else if isBooting || isLoadingUncachedThread}
 		<div class="start-scroll ws-scroll">
 			<div class="thread-skeleton" aria-busy="true" aria-label="Loading thread">
-				{#if workspaceStore.activeThreadSummary?.title}
-					<div class="thread-skeleton-title">{workspaceStore.activeThreadSummary.title}</div>
+				{#if summary?.title}
+					<div class="thread-skeleton-title">{summary.title}</div>
 				{/if}
 				<div class="skel-bar skel-bar--short"></div>
 				<div class="skel-bar skel-bar--wide"></div>
@@ -1975,7 +2045,7 @@
 							{#if wakingState.tier === 'frozen'}
 								<Snowflake size={16} />
 							{:else}
-								<span class="ws-arc-spinner"></span>
+								<WorkMark />
 							{/if}
 						</span>
 						<h2 class="wake-card-heading ws-text-shimmer">
@@ -2007,15 +2077,15 @@
 		</div>
 	{:else if isStartCanvas}
 		<!-- Centered Serene Start Canvas (Empty / Draft New Task) -->
-		{#if workspaceStore.findInThreadOpen && workspaceStore.findMode === 'all'}
+		{#if findOpen && workspaceStore.findMode === 'all'}
 			{@render findBar()}
 		{/if}
 		<div class="start-scroll ws-scroll">
 			<div class="start-center">
-				{#if workspaceStore.error && !thread}
+				{#if canvasError && !thread}
 					<div class="canvas-error">
 						<Icons name="alert" size={15} />
-						<span>{workspaceStore.error}</span>
+						<span>{canvasError}</span>
 					</div>
 				{/if}
 
@@ -2080,8 +2150,10 @@
 						</div>
 					{/if}
 					<div class="start-composer">
-						<AsideCard />
-						<ComposerBar hero={true} onPreviewImage={openLightbox} />
+						{#if isFocusedPane}
+							<AsideCard />
+						{/if}
+						<ComposerBar hero={true} {threadTarget} {pane} onPreviewImage={openLightbox} />
 					</div>
 
 					<div class="starter-grid">
@@ -2103,7 +2175,12 @@
 		</div>
 	{:else}
 		{#if leadGoal && goalView}
-			<GoalPage goal={leadGoal} view={goalView} exchange={goalExchange ? goalExchangeRows : undefined} />
+			<GoalPage
+				goal={leadGoal}
+				view={goalView}
+				exchange={goalExchange ? goalExchangeRows : undefined}
+				exchangeTurnId={goalExchange?.id}
+			/>
 		{/if}
 
 		{#if thread?.trigger_origin && showStickyTrigger && goalView !== 'page'}
@@ -2127,7 +2204,7 @@
 			class:is-under-goal={goalView === 'page' || leadGoalPending}
 			style:--ws-chat-font-size={`${workspaceStore.chatFontSize}px`}
 		>
-			{#if workspaceStore.findInThreadOpen}
+			{#if findOpen}
 				{@render findBar()}
 				{#if findLive && findTicks.length > 0}
 					<SearchOverviewRuler
@@ -2154,9 +2231,22 @@
 			>
 			<div
 				class="timeline-inner"
-				class:has-find={workspaceStore.findInThreadOpen}
+				class:has-find={findOpen}
 				class:has-rest-banner={Boolean(wakingState || wakeError || (machine && (isFrozen || isPaused || isStopped)))}
 			>
+				{#if isSplit && canvasError && !thread}
+					<div class="canvas-error">
+						<Icons name="alert" size={15} />
+						<span>{canvasError}</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							onclick={() => void workspaceStore.refreshThread(threadTarget)}
+						>
+							Try again
+						</button>
+					</div>
+				{/if}
 				{#if thread?.trigger_origin}
 					<div class="turn-origin">
 						<TriggerOriginCard origin={thread.trigger_origin} bind:expanded={originExpanded} />
@@ -2170,6 +2260,9 @@
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
 					)}
 					{@const turnSegments = buildTurnSegments(turn)}
+					{@const lastTurnSeg = turnSegments[turnSegments.length - 1]}
+					{@const waitingAfterSettledApproval =
+						lastTurnSeg?.kind === 'approval' && lastTurnSeg.approval.status !== 'pending'}
 					{@const loginAgent = loginsOn ? turnLoginAgent(turn, thread?.agent) : undefined}
 					{@const holdText = holdsFirstText(turn, isTurnActive)}
 					{@const limit = turnLimit(turn)}
@@ -2178,11 +2271,13 @@
 						!loginAgent &&
 						(!limit || Boolean(withoutLimitError(turn.assistant_md ?? '').trim()))}
 					{@const turnPausedForApproval = Boolean(
-						turn.approval?.status === 'pending' ||
+						turnHasPendingApproval(turn) ||
 							(turnIdx === turns.length - 1 &&
 								(thread?.status === 'needs_you' ||
 									pendingApprovals.some(
-										(a) => a.kind === 'tool_exec' && a.status === 'pending'
+										(a) =>
+											(a.kind === 'tool_exec' || a.kind === 'questionnaire') &&
+											a.status === 'pending'
 									)))
 					)}
 					{@const hasInfoMeta = Boolean(
@@ -2231,7 +2326,7 @@
 									{@const hasCurrentResponse =
 										(Array.isArray(turn.steps) && turn.steps.length > 0) ||
 										hasRealAssistantReply(turn) ||
-										Boolean(turn.approval)}
+										turnHasAnyApproval(turn)}
 									<div class="user-edit-box">
 										{#if editAttachments.length > 0}
 											<div class="edit-att-strip">
@@ -2349,7 +2444,7 @@
 																role="status"
 																aria-label={`Loading ${att.name}`}
 															>
-																<span class="ws-arc-spinner" aria-hidden="true"></span>
+																<WorkMark />
 															</span>
 														{:else}
 															<span
@@ -2418,8 +2513,7 @@
 									</div>
 
 									{#if longPrompt || (!turn.system_note && editingTurnId === null)}
-										{@const rewindDisabled =
-											thread?.status === 'working' || workspaceStore.rewinding}
+										{@const rewindDisabled = thread?.status === 'working' || rewinding}
 										<div class="user-turn-actions">
 											{#if longPrompt}
 												<button
@@ -2464,6 +2558,7 @@
 							{#if seg.kind === 'steps'}
 								<WorkLogFold
 									steps={seg.steps}
+									machine={thread?.machine || machineSlug}
 									streaming={isTurnActive &&
 										(segIdx === turnSegments.length - 1 ||
 											seg.steps.some((s) => s.status === 'running'))}
@@ -2492,6 +2587,16 @@
 								<PeerSendCard step={seg.step} machine={thread?.machine} />
 							{:else if seg.kind === 'peer_wait'}
 								<PeerWaitCard step={seg.step} machine={thread?.machine} />
+							{:else if seg.kind === 'approval'}
+								<div
+									class="inline-approval-wrap"
+									use:observeInlineApproval={{
+										id: seg.approval.id,
+										isPending: seg.approval.status === 'pending'
+									}}
+								>
+									<ApprovalCard approval={seg.approval} />
+								</div>
 							{:else}
 								{@const isStreamingSeg = isTurnActive && segIdx === turnSegments.length - 1}
 								{@const segText = holdText
@@ -2518,11 +2623,8 @@
 							{/if}
 						{/each}
 
-						{#if isTurnActive && !turnPausedForApproval && (holdText || (turnSegments.length === 0 && !showReply))}
+						{#if isTurnActive && !turnPausedForApproval && (holdText || waitingAfterSettledApproval || (turnSegments.length === 0 && !showReply))}
 							<div class="stream-wait">
-								<span class="ws-work-bars" aria-hidden="true">
-									<span></span><span></span><span></span>
-								</span>
 								<span class="ws-text-shimmer">Working</span>
 							</div>
 						{/if}
@@ -2555,7 +2657,10 @@
 									agent={limitAgent}
 									last
 									busy={limitActionBusy || rerunningTurnId === turn.id}
-									onShowUsage={() => workspaceStore.openModelPicker()}
+									onShowUsage={() => {
+										workspaceStore.setFocusedPane?.(pane);
+										workspaceStore.openModelPicker();
+									}}
 									onAction={(action) => void runLimitAction(action, turn, turnIdx)}
 								/>
 							{:else if !isLastTurn || thread?.status !== 'working'}
@@ -2565,18 +2670,6 @@
 									onAction={() => {}}
 								/>
 							{/if}
-						{/if}
-
-						{#if turn.approval}
-							<div
-								class="inline-approval-wrap"
-								use:observeInlineApproval={{
-									id: turn.approval.id,
-									isPending: turn.approval.status === 'pending'
-								}}
-							>
-								<ApprovalCard approval={turn.approval} />
-							</div>
 						{/if}
 
 						{#if !isTurnActive && showReply}
@@ -2666,7 +2759,10 @@
 								type="button"
 								class="plan-btn plan-btn--ghost ws-interactive"
 								disabled={approvingPlan}
-								onclick={() => workspaceStore.focusComposer()}
+								onclick={() => {
+									workspaceStore.setFocusedPane?.(pane);
+									workspaceStore.focusComposer();
+								}}
 							>
 								Revise
 							</button>
@@ -2809,10 +2905,28 @@
 
 				{@render machineRestBanner()}
 
-				<!-- A closed goal's lead is done: nothing to write to until the goal is opened again. -->
+				<!-- A closed goal's lead is done: offer a clear Reopen bar in place of the hidden composer. -->
 				{#if !goalClosed}
-					<AsideCard />
-					<ComposerBar onPreviewImage={openLightbox} />
+					{#if isFocusedPane}
+						<AsideCard />
+					{/if}
+					<ComposerBar {threadTarget} {pane} onPreviewImage={openLightbox} />
+				{:else if leadGoal}
+					{@const closedGoal = leadGoal}
+					{@const closedProg = goalProgress(closedGoal)}
+					<div class="goal-closed-bar" data-testid="goal-closed-bar">
+						<span class="goal-closed-text">
+							{closedProg.label ? `Goal closed at ${closedProg.label}` : 'Goal closed'}
+						</span>
+						<button
+							type="button"
+							class="goal-closed-btn ws-btn-sm ws-interactive"
+							disabled={reopeningGoal}
+							onclick={() => void reopenClosedGoal(closedGoal)}
+						>
+							{reopeningGoal ? 'Reopening…' : 'Reopen'}
+						</button>
+					</div>
 				{/if}
 			</div>
 		</div>
@@ -2834,7 +2948,7 @@
 	laterTurnsCount={rewindTarget ? Math.max(0, turns.length - 1 - rewindTarget.turnIdx) : 0}
 	checkpoints={rewindCheckpoints}
 	loadingCheckpoints={rewindLoadingCp}
-	busy={workspaceStore.rewinding}
+	busy={rewinding}
 	onCancel={closeRewindDialog}
 	onConfirm={(revertFiles) => void confirmRewind(revertFiles)}
 	onInspectDiff={(ordinal) => workspaceStore.openChanges({ turnOrdinal: ordinal })}
@@ -3234,6 +3348,39 @@
 	}
 	.goal-said .ws-md {
 		font-size: var(--ws-text-md);
+	}
+	.goal-closed-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 10px 14px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-md);
+	}
+	.goal-closed-text {
+		min-width: 0;
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+	.goal-closed-btn {
+		flex: none;
+		border: 1px solid transparent;
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
+		font-weight: 500;
+	}
+	.goal-closed-btn:focus-visible {
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.goal-closed-btn:hover:not(:disabled) {
+			opacity: 0.9;
+		}
 	}
 
 	.timeline-top-fade {

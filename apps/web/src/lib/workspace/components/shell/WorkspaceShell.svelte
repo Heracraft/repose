@@ -12,6 +12,7 @@
 		workspaceAutoOpen,
 		writeSeen
 	} from '$lib/components/project/onboarding';
+	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -29,7 +30,6 @@
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
 	import GoalsPage from '../goal/GoalsPage.svelte';
 	import GoalBeside from '../goal/GoalBeside.svelte';
-	import GoalStrip from '../goal/GoalStrip.svelte';
 	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
@@ -104,6 +104,7 @@
 	});
 
 	let workspaceAreaEl = $state<HTMLDivElement | null>(null);
+	let workspaceAreaWidth = $state(0);
 	let draggingRail = $state(false);
 	let draggingInspector = $state(false);
 
@@ -111,6 +112,20 @@
 		!isMobile && workspaceStore.inspectorMode !== null && workspaceStore.inspectorFullWidth
 	);
 	let isMachineInspector = $derived(workspaceStore.inspectorMode === 'machine');
+	let hasBesideRoom = $derived.by(() => {
+		if (isMobile || workspaceStore.goalListOpen || workspaceStore.inspectorMode !== null) {
+			return false;
+		}
+		if (workspaceAreaWidth > 0) {
+			return workspaceAreaWidth >= 960;
+		}
+		if (typeof window !== 'undefined') {
+			const railW = workspaceStore.railOpen && !isDrawerRail ? workspaceStore.railWidthPx : 0;
+			return window.innerWidth - railW >= 960;
+		}
+		return true;
+	});
+	let showGoalBeside = $derived(hasBesideRoom && !goalUiState.besideCollapsed);
 
 	let workspaceGuideOpen = $state(false);
 	let workspaceGuideChecked = false;
@@ -195,7 +210,17 @@
 	let inspectorWidthStyle = $derived.by(() => {
 		if (isInspectorFull) return undefined;
 		if (isMachineInspector) return `${workspaceStore.machineInspectorWidthPx}px`;
-		return `min(${workspaceStore.inspectorWidthPct}vw, calc(100% - 360px))`;
+		const pct = workspaceStore.inspectorWidthPct;
+		if (workspaceStore.inspectorMode === 'thread') {
+			// Balanced VS Code-style center split: equal 50/50 by default while remaining resizable.
+			const threadPct = pct < 42 ? 50 : pct;
+			return `min(${threadPct}%, calc(100% - 440px))`;
+		}
+		// Size relative to .ws-workspace-area (%) rather than viewport (vw) so GoalPanel keeps >= 480px on 1280/1440px screens (UX-10).
+		if (workspaceStore.inspectorMode === 'commit' && pct <= 40) {
+			return `min(${pct}%, 620px, calc(100% - 480px))`;
+		}
+		return `min(${pct}%, calc(100% - 480px))`;
 	});
 
 	function startRailResize(e: PointerEvent): void {
@@ -229,9 +254,8 @@
 			if (machineMode) {
 				workspaceStore.machineInspectorWidthPx = fromRight;
 			} else {
-				const basis = window.innerWidth || rect.width;
-				const pct = (fromRight / basis) * 100;
-				workspaceStore.inspectorWidthPct = Math.min(65, Math.max(30, pct));
+				const pct = (fromRight / rect.width) * 100;
+				workspaceStore.inspectorWidthPct = Math.min(60, Math.max(28, pct));
 			}
 		};
 		const onUp = () => {
@@ -251,16 +275,12 @@
 			<GoalsPage />
 		</section>
 	{:else}
-		<!-- With room and no right pane, a worker's thread has its goal's steps beside it, and no strip. -->
-		{@const beside = !isMobile && workspaceStore.inspectorMode === null}
 		<div class="ws-centre">
 			<div class="ws-centre-main">
-				<GoalStrip givesWay={beside} />
 				<section class="ws-canvas-slot" aria-label="Agent conversation">
 					<AgentCanvas onOpenSetupGuide={openWorkspaceGuide} />
 				</section>
 			</div>
-			{#if beside}<GoalBeside />{/if}
 		</div>
 	{/if}
 {/snippet}
@@ -301,7 +321,11 @@
 		</div>
 	{/if}
 
-	<div class="ws-workspace-area" bind:this={workspaceAreaEl}>
+	<div
+		class="ws-workspace-area"
+		bind:this={workspaceAreaEl}
+		bind:clientWidth={workspaceAreaWidth}
+	>
 		<div
 			class="ws-main-col"
 			class:is-hidden={isInspectorFull}
@@ -357,6 +381,10 @@
 				{@render centre()}
 			{/if}
 		</div>
+
+		{#if showGoalBeside}
+			<GoalBeside />
+		{/if}
 
 		{#if !isMobile && workspaceStore.inspectorMode !== null}
 			{#if !isInspectorFull}
@@ -562,8 +590,8 @@
 		display: flex;
 		flex-direction: column;
 		flex: none;
-		min-width: 380px;
-		max-width: calc(100% - 360px);
+		min-width: 340px;
+		max-width: calc(100% - 420px);
 		height: 100%;
 		background: var(--ws-canvas-bg);
 		overflow: hidden;

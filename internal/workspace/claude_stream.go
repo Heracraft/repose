@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -29,6 +32,9 @@ const (
 	// clean interrupts prevents orphaned tool_use JSONL corruption and preserves
 	// prompt caches (DECISIONS I-2644).
 	claudeInterruptGrace = 1500 * time.Millisecond
+	// claudeUnreadSteerTimeout ends a run whose turn is over when Claude does not
+	// go on to a steer it has not read. A real one starts on it within 100 ms.
+	claudeUnreadSteerTimeout = 10 * time.Second
 	// claudeStdinWriteTimeout prevents a wedged child with a full pipe buffer
 	// from deadlocking graceful interrupt or turn dispatch.
 	claudeStdinWriteTimeout = 1500 * time.Millisecond
@@ -82,6 +88,9 @@ type claudeTurnSink struct {
 	endErr                string
 	doneCh                chan struct{}
 	doneOnce              sync.Once
+	unread                map[string]bool // steers written to Claude that it has not read yet
+	receipts              bool            // Claude says when it reads a message; an older one does not
+	over                  bool            // the last result came: no steer goes in any more
 
 	// Read loop only.
 	state        *claudeProcState
@@ -90,6 +99,7 @@ type claudeTurnSink struct {
 	sizeReqID    string          // context usage asked after an automatic compaction
 	endReqID     string          // context usage asked when the turn is over
 	endTimer     *time.Timer
+	unreadTimer  *time.Timer // ends the run when Claude does not go on to an unread steer
 }
 
 // claudeProcState is what a Claude process said that the next turn on it
@@ -151,6 +161,7 @@ func newClaudeTurnSink(
 		streamedTextByMsgID:  make(map[string]bool),
 		streamedThinkByMsgID: make(map[string]bool),
 		doneCh:               make(chan struct{}),
+		unread:               make(map[string]bool),
 		state:                newClaudeProcState(),
 		compaction:           &claudeCompaction{r: runner, machine: machine, threadID: threadID},
 		limitedSteps:         make(map[string]bool),
@@ -163,12 +174,48 @@ func (s *claudeTurnSink) currentTurnID() string {
 	return s.curTurnID
 }
 
-func (s *claudeTurnSink) switchTurn(nextTurnID string) string {
+// steer moves the run to the steer's turn and notes the message as unread. It
+// reports false when the run is over: Claude would answer into nothing.
+func (s *claudeTurnSink) steer(turnID, msgID string) (prev string, ok bool) {
 	s.mu.Lock()
-	prev := s.curTurnID
-	s.curTurnID = nextTurnID
+	defer s.mu.Unlock()
+	if s.over {
+		return "", false
+	}
+	prev, s.curTurnID = s.curTurnID, turnID
+	s.unread[msgID] = true
+	return prev, true
+}
+
+func (s *claudeTurnSink) unsteer(prev, msgID string) {
+	s.mu.Lock()
+	delete(s.unread, msgID)
+	s.curTurnID = prev
 	s.mu.Unlock()
-	return prev
+}
+
+func (s *claudeTurnSink) replaySteer(turnID, msgID string) {
+	s.mu.Lock()
+	s.curTurnID = turnID
+	if msgID != "" {
+		s.unread[msgID] = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *claudeTurnSink) unreadIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Collect(maps.Keys(s.unread))
+}
+
+// hasUnread reports whether Claude still holds a steer it has not read. It
+// starts on that one by itself once the turn is over, so its process must not
+// serve another turn.
+func (s *claudeTurnSink) hasUnread() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.receipts && len(s.unread) > 0
 }
 
 func (s *claudeTurnSink) stepOwnerTurnLocked(stepID string) string {
@@ -330,6 +377,8 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		APIError        string          `json:"api_error"`
 		LocalCommand    string          `json:"local_command"`
 		IsSynthetic     bool            `json:"isSynthetic"`
+		IsReplay        bool            `json:"isReplay"`
+		UUID            string          `json:"uuid"`
 		Usage           *claudeUsage    `json:"usage"`
 		Message         json.RawMessage `json:"message"`
 		Event           json.RawMessage `json:"event"`
@@ -374,6 +423,11 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		tid := s.curTurnID
 		s.mu.Unlock()
 		s.runner.setActiveWaitingBackground(s.machine, s.threadID, tid, false, cnt)
+	}
+
+	if s.unreadTimer != nil && (ev.Type == "assistant" || ev.Type == "user" || ev.Type == "stream_event" || ev.Type == "system") {
+		s.unreadTimer.Stop()
+		s.unreadTimer = nil
 	}
 
 	compaction := s.compaction
@@ -924,6 +978,13 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		}
 
 	case "user":
+		if ev.IsReplay {
+			s.mu.Lock()
+			s.receipts = true
+			delete(s.unread, ev.UUID)
+			s.mu.Unlock()
+			return
+		}
 		var msg struct {
 			Content json.RawMessage `json:"content"`
 		}
@@ -1118,6 +1179,11 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		_ = json.Unmarshal(ev.Response, &resp)
 		reqID := fallbackStr(resp.RequestID, ev.RequestID)
 		s.mu.Lock()
+		// The answer to a withdrawal: the steer is out of Claude's queue, or it
+		// is the turn that the interrupt behind this request ends.
+		if resp.Subtype == "success" {
+			delete(s.unread, reqID)
+		}
 		matchedInterrupt := s.pendingInterruptID != "" && reqID == s.pendingInterruptID
 		wasWaitingBG := s.waitingForBG
 		if matchedInterrupt && wasWaitingBG {
@@ -1172,6 +1238,26 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 		if !ev.IsError {
 			s.res.Limit = nil
 		}
+		// A steer that came during the last words of a reply is still unread
+		// here. Claude answers it next, with a result of its own.
+		if s.receipts && len(s.unread) > 0 && !interrupted && s.ctx.Err() == nil {
+			errText := ""
+			if ev.IsError {
+				errText = strings.TrimSpace(fallbackStr(ev.Result, ev.Error))
+			}
+			s.mu.Unlock()
+			if limit != nil && !ev.IsError {
+				s.runner.setActiveLimited(s.machine, s.threadID, nil)
+			}
+			s.unreadTimer = time.AfterFunc(claudeUnreadSteerTimeout, func() {
+				s.mu.Lock()
+				s.over = true
+				s.mu.Unlock()
+				s.runner.setActiveLiveInjector(s.machine, s.threadID, s.currentTurnID(), nil)
+				s.finish(errText, false)
+			})
+			return
+		}
 		if ev.IsError && !interrupted {
 			doneErr = strings.TrimSpace(fallbackStr(ev.Result, ev.Error))
 			if ev.TerminalReason == "rapid_refill_breaker" {
@@ -1192,6 +1278,7 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 			s.waitingForBG = true
 			waitBG = true
 		}
+		s.over = !waitBG
 		// Ask how full the context is before the turn ends. The process
 		// stays for the next turn, so only the turn waits for the answer.
 		askSize := !waitBG && !interrupted && s.stdin != nil && s.ctx.Err() == nil && s.endReqID == ""
@@ -2069,7 +2156,13 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 	}
 	resume := spec.run.resumed()
 	if resume != nil {
-		proc, reused = resume.host.(*claudeStreamProc), true
+		var ok bool
+		proc, ok = resume.host.(*claudeStreamProc)
+		if !ok || proc == nil {
+			m.mu.Unlock()
+			return cliRunResult{ErrMsg: errHeldLost}
+		}
+		reused = true
 		proc.mu.Lock()
 		proc.active = true
 		proc.mu.Unlock()
@@ -2193,10 +2286,14 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		}
 		imageAtts, fileAtts := splitAttachments(in.Attachments)
 		effective := formatPromptWithAttachments(in.Text, in.Mentions, fileAtts, false)
-		payload := buildClaudeStreamInputMessage(effective, imageAtts)
-		prevID := sink.switchTurn(in.TurnID)
-		if err := proc.writeNotedTimed(spec.run.steerNote(in.TurnID, "", 0), payload, claudeStdinWriteTimeout); err != nil {
-			sink.switchTurn(prevID)
+		msgID := uuid.NewString()
+		payload := buildClaudeStreamInputMessage(effective, imageAtts, msgID)
+		prevID, ok := sink.steer(in.TurnID, msgID)
+		if !ok {
+			return errors.New("claude turn already completed")
+		}
+		if err := proc.writeNotedTimed(spec.run.steerNote(in.TurnID, msgID, 0), payload, claudeStdinWriteTimeout); err != nil {
+			sink.unsteer(prevID, msgID)
 			return err
 		}
 		return nil
@@ -2212,7 +2309,7 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 	if resume != nil {
 		resume.await(heldHooks{
 			start: func() { proc.mu.Lock(); proc.sink = sink; proc.mu.Unlock() },
-			steer: func(n *heldNote) { sink.switchTurn(n.Turn) },
+			steer: func(n *heldNote) { sink.replaySteer(n.Turn, n.Session) },
 			mode:  setMode,
 		})
 	} else if err := proc.writeNotedTimed(spec.run.note(spec.SessionID, 0), payload, claudeStdinWriteTimeout); err != nil {
@@ -2251,6 +2348,17 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		// Protocol-first graceful interrupt: send `control_request: interrupt`
 		// and wait up to claudeInterruptGrace for Claude to unwind tools and
 		// emit a clean `result` frame while keeping the session alive!
+		//
+		// The steers it has not read go first: after an interrupt Claude starts
+		// on them by itself, and nobody would see or stop that work.
+		for _, id := range sink.unreadIDs() {
+			drop, _ := json.Marshal(map[string]any{
+				"type":       "control_request",
+				"request_id": id,
+				"request":    map[string]any{"subtype": "cancel_async_message", "message_uuid": id},
+			})
+			_ = proc.writeLineTimed(drop, claudeStdinWriteTimeout)
+		}
 		intReqID := "int-" + shortRandHex(4)
 		sink.setPendingInterruptID(intReqID)
 		intReq, _ := json.Marshal(map[string]any{
@@ -2270,9 +2378,10 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 			}
 			graceTimer.Stop()
 		}
-		if !acked {
-			// Process did not acknowledge interrupt cleanly in time: evict and
-			// escalate SIGINT -> SIGTERM -> SIGKILL cleanly.
+		if !acked || sink.hasUnread() {
+			// Process did not acknowledge interrupt cleanly in time, or goes on
+			// to a steer it had not read: evict and escalate SIGINT -> SIGTERM ->
+			// SIGKILL cleanly.
 			m.dropProc(key, proc)
 			proc.forceKill()
 		}
@@ -2299,6 +2408,10 @@ func (m *claudeStreamManager) runTurnOnce(ctx context.Context, machine, threadID
 		spec.notifySessionID(res.SessionID)
 	}
 	res.SurfaceHintSent = true
+	if sink.hasUnread() {
+		m.dropProc(key, proc)
+		proc.forceKill()
+	}
 	if res.AuthFailed {
 		// Evict warm process that observed an auth failure so after the user logs
 		// in and reruns, a fresh Claude process picks up the new credentials.

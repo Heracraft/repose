@@ -19,10 +19,10 @@ import (
 	"github.com/heracraft/repose/internal/hold"
 )
 
-// On a machine, Claude Code, Codex, OpenCode, Gemini CLI and pi run under
-// repose-hold (docs/interfaces/agent-holder.md, DECISIONS I-2708). The daemon
-// can be replaced or crash; the next one reads the open turns again from the
-// holders' journals with its own code (held_resume.go).
+// On a machine, Claude Code, Codex, OpenCode, Gemini CLI, Antigravity and pi
+// run under repose-hold (docs/interfaces/agent-holder.md, DECISIONS I-2708,
+// I-2747). The daemon can be replaced or crash; the next one reads the open
+// turns again from the holders' journals with its own code (held_resume.go).
 //
 // Two daemons, maybe of different versions, share the notes below and the pin.
 // Both are JSON whose unknown fields and kinds are skipped, and a field's
@@ -218,7 +218,7 @@ func (r *ThreadRunner) bareTurn(machine, threadID, turnID string) *Turn {
 		return nil
 	}
 	t := td.Turns[i]
-	t.Steps, t.Blocks, t.AssistantMD, t.Approval, t.EditedFiles = []ToolStep{}, nil, "", nil, []string{}
+	t.Steps, t.Blocks, t.AssistantMD, t.Approval, t.Approvals, t.EditedFiles = []ToolStep{}, nil, "", nil, nil, []string{}
 	return &t
 }
 
@@ -878,7 +878,7 @@ func (s *Server) handoverBlocked() (string, int) {
 		switch {
 		case act == nil:
 		case !act.io.held():
-			return "not_held", 0 // Antigravity, or an agent whose holder did not start
+			return "not_held", 0 // print-mode fallback, or an agent whose holder did not start
 		case act.io.hold.broken():
 			return "journal_full", 0
 		}

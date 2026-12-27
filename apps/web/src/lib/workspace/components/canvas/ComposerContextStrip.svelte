@@ -6,7 +6,7 @@
 		safeHttpUrl,
 		sanitizeBranchInput
 	} from '$lib/workspace/checkpoints';
-	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { workspaceStore, type ThreadTarget } from '$lib/workspace/store.svelte';
 	import type { GitBranchInfo, Worktree } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
@@ -14,11 +14,15 @@
 	let {
 		embedded = false,
 		externalPopup = null,
-		onCloseExternal
+		onCloseExternal,
+		threadTarget,
+		pane = 'main'
 	}: {
 		embedded?: boolean;
 		externalPopup?: 'worktree' | 'branch' | null;
 		onCloseExternal?: () => void;
+		threadTarget?: ThreadTarget;
+		pane?: 'main' | 'split';
 	} = $props();
 
 	let rootEl = $state<HTMLDivElement | null>(null);
@@ -46,14 +50,20 @@
 	let branchBusy = $state(false);
 	let branchSearchEl = $state<HTMLInputElement | null>(null);
 
-	const machine = $derived(workspaceStore.activeMachineSlug);
+	const isSplit = $derived(pane === 'split');
+	const machine = $derived(threadTarget?.machine ?? workspaceStore.activeMachineSlug);
+	const sameMachineGit = $derived(!threadTarget || threadTarget.machine === workspaceStore.activeMachineSlug);
 	const activeThread = $derived(
-		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
+		threadTarget
+			? workspaceStore.getThreadDetail(threadTarget)
+			: workspaceStore.draftNewThread
+				? undefined
+				: workspaceStore.activeThread
 	);
 	const isLocked = $derived(Boolean(activeThread && (activeThread.turn_count ?? 0) > 0));
 	const isWorking = $derived(activeThread?.status === 'working');
-	const gitState = $derived(workspaceStore.gitState);
-	const gitBranches = $derived(workspaceStore.gitBranches);
+	const gitState = $derived(sameMachineGit ? workspaceStore.gitState : undefined);
+	const gitBranches = $derived(sameMachineGit ? workspaceStore.gitBranches : undefined);
 
 	const worktrees = $derived<Worktree[]>(
 		gitBranches?.worktrees?.length ? gitBranches.worktrees : (gitState?.worktrees ?? [])
@@ -61,7 +71,7 @@
 
 	const activeWorktreePath = $derived(
 		activeThread?.worktree ||
-			workspaceStore.activeWorktreePath ||
+			(sameMachineGit ? workspaceStore.activeWorktreePath : '') ||
 			gitBranches?.worktree ||
 			gitState?.active_worktree ||
 			''
@@ -185,9 +195,13 @@
 	async function selectExistingWorktree(path: string): Promise<void> {
 		closeAll();
 		try {
-			if (activeThread && !workspaceStore.draftNewThread) {
-				await workspaceStore.updateThreadSettings({ worktree: path });
-			} else {
+			if (activeThread && (threadTarget || !workspaceStore.draftNewThread)) {
+				if (threadTarget) {
+					await workspaceStore.updateThreadSettings({ worktree: path }, threadTarget);
+				} else {
+					await workspaceStore.updateThreadSettings({ worktree: path });
+				}
+			} else if (!isSplit) {
 				await workspaceStore.setDraftWorktree(path);
 			}
 		} catch (err) {

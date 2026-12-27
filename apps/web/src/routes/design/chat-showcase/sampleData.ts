@@ -379,6 +379,62 @@ export const SAMPLE_QUESTION_APPROVAL: PendingApproval = {
 	]
 };
 
+export const SAMPLE_SETTLED_MIDTURN_QUESTION: PendingApproval = {
+	id: 'apr-download-q',
+	machine: SAMPLE_MACHINE_SLUG,
+	thread_id: 'thr-showcase',
+	kind: 'questionnaire',
+	agent: 'agy',
+	reason: 'Choose how /download should position Repose surfaces.',
+	status: 'granted',
+	created_at: MIN_AGO(3),
+	questions: [
+		{
+			id: 'q-position',
+			header: 'Layout',
+			question: "How should /download position Repose's surfaces after the research?",
+			allow_other: true,
+			options: [
+				{
+					value: 'lean-hub',
+					label: 'Lean surface hub (Desktop + CLI + Web/Own Hardware)',
+					recommended: true
+				},
+				{
+					value: 'card-hub',
+					label: 'Three-surface card hub + macOS/Linux package table'
+				}
+			]
+		},
+		{
+			id: 'q-hero',
+			header: 'Hero',
+			question: 'How should we treat the hero visual on the lean /download page?',
+			allow_other: true,
+			options: [
+				{
+					value: 'workspace-hero',
+					label: 'Breathable unchromed Workspace hero',
+					recommended: true
+				},
+				{
+					value: 'no-hero',
+					label: 'No full-width hero screenshot'
+				}
+			]
+		}
+	],
+	answers: {
+		'q-position': {
+			other_text: 'Build both as separate preview URLs'
+		},
+		'q-hero': {
+			selected: ['workspace-hero']
+		}
+	},
+	answer: 'Layout: Build both as separate preview URLs · Hero: Breathable unchromed Workspace hero'
+};
+
 export const SAMPLE_ASIDE: AsideEntry = {
 	id: 'aside-1',
 	machine: SAMPLE_MACHINE_SLUG,
@@ -618,7 +674,97 @@ export function createSampleThread(opts: {
 			],
 			assistant_md:
 				'All peer relay handoffs, compaction strips, and subagent reply cards share the same upward dark-mode elevation ladder.',
-			approval: opts.includeQuestionCard ? SAMPLE_QUESTION_APPROVAL : undefined
+			approval: opts.includeQuestionCard ? SAMPLE_QUESTION_APPROVAL : undefined,
+			approvals: opts.includeQuestionCard ? [SAMPLE_QUESTION_APPROVAL] : undefined
+		},
+		{
+			id: 'turn-midturn-answer',
+			index: 2,
+			prompt:
+				'Promote the desktop app on /download. Research how Linear, OrbStack, Zed, Tailscale, and Cursor structure their download pages, ask me before committing to a layout, then build the chosen variants.',
+			access_mode: 'full',
+			created_at: MIN_AGO(4),
+			duration_ms: 19400,
+			executed_model: 'gemini-4-neon-high',
+			agent: 'agy',
+			streaming: false,
+			edited_files: [
+				'apps/web/src/routes/design/download-v1/+page.server.ts',
+				'apps/web/src/routes/design/download-v2/+page.server.ts'
+			],
+			context_tokens: 58900,
+			output_tokens: 1320,
+			steps: [
+				{
+					id: 'step-dl-1',
+					kind: 'think',
+					label: 'Thought',
+					detail:
+						'Comparing Linear (119 words), OrbStack (80 words), Zed (166 words), Tailscale (319 words), and Cursor /download pages before archiving the previous showcase.',
+					status: 'ok',
+					duration_ms: 1200
+				},
+				{
+					id: 'step-dl-2',
+					kind: 'bash',
+					label: 'Archive full showcase UI for future reuse',
+					command: 'cp apps/web/src/routes/download/+page.svelte apps/web/src/routes/design/download-showcase-archive.svelte',
+					status: 'ok',
+					duration_ms: 180
+				},
+				{
+					id: 'step-dl-3',
+					kind: 'other',
+					label: 'Ask question',
+					summary: "How should /download position Repose's surfaces after the research?",
+					status: 'ok',
+					duration_ms: 420
+				},
+				{
+					id: 'step-dl-4',
+					kind: 'think',
+					label: 'Thought',
+					detail:
+						'User asked to build both alternative journeys in parallel as two separate preview URLs.',
+					status: 'ok',
+					duration_ms: 850
+				},
+				{
+					id: 'step-dl-5',
+					kind: 'write',
+					label: 'Created +page.server.ts',
+					file_path: 'apps/web/src/routes/design/download-v1/+page.server.ts',
+					new_string: 'export const prerender = false;\nexport function load() {\n  return { variant: "v1" };\n}\n',
+					status: 'ok',
+					duration_ms: 140
+				},
+				{
+					id: 'step-dl-6',
+					kind: 'write',
+					label: 'Created +page.server.ts',
+					file_path: 'apps/web/src/routes/design/download-v2/+page.server.ts',
+					new_string: 'export const prerender = false;\nexport function load() {\n  return { variant: "v2" };\n}\n',
+					status: 'ok',
+					duration_ms: 155
+				}
+			],
+			blocks: [
+				{ kind: 'step', step_id: 'step-dl-1' },
+				{ kind: 'step', step_id: 'step-dl-2' },
+				{ kind: 'step', step_id: 'step-dl-3' },
+				{ kind: 'approval', approval_id: SAMPLE_SETTLED_MIDTURN_QUESTION.id },
+				{ kind: 'step', step_id: 'step-dl-4' },
+				{ kind: 'step', step_id: 'step-dl-5' },
+				{ kind: 'step', step_id: 'step-dl-6' },
+				{
+					kind: 'text',
+					text: 'Done with the live research (Linear `119 words`, OrbStack `80 words`, Zed `166 words`, Tailscale `319 words`, Cursor `Desktop | Terminal | Web` + package table — none of them pitch the platform on `/download`). I also archived the previous showcase UI for future reuse.\n\nThree parallel builds are now ready:\n\n1. **Preview upgrade** — crisp live web page inside the Workspace hero.\n2. **Journey 1 (`/design/download-v1`)** — lean surface hub with unchromed Workspace hero.\n3. **Journey 2 (`/design/download-v2`)** — three-surface card hub with macOS/Linux package table.\n\nYour answered card now stays right where the question happened, with the follow-up edits and this reply flowing underneath it.'
+				}
+			],
+			assistant_md:
+				'Done with the live research (Linear `119 words`, OrbStack `80 words`, Zed `166 words`, Tailscale `319 words`, Cursor `Desktop | Terminal | Web` + package table — none of them pitch the platform on `/download`). I also archived the previous showcase UI for future reuse.\n\nThree parallel builds are now ready:\n\n1. **Preview upgrade** — crisp live web page inside the Workspace hero.\n2. **Journey 1 (`/design/download-v1`)** — lean surface hub with unchromed Workspace hero.\n3. **Journey 2 (`/design/download-v2`)** — three-surface card hub with macOS/Linux package table.\n\nYour answered card now stays right where the question happened, with the follow-up edits and this reply flowing underneath it.',
+			approval: SAMPLE_SETTLED_MIDTURN_QUESTION,
+			approvals: [SAMPLE_SETTLED_MIDTURN_QUESTION]
 		}
 	];
 

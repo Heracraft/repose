@@ -639,7 +639,7 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 			await expect(mobileIzma.locator('.mob-scope-state')).toHaveText('Stopping', {
 				timeout: 8_000
 			});
-			await expect(mobileIzma.locator('.ws-arc-spinner')).toBeVisible();
+			await expect(mobileIzma.locator('.ws-work-mark')).toBeVisible();
 			if (shotDir) {
 				await page.screenshot({ path: path.join(shotDir, 'mobile-390-light.png') });
 				await page.emulateMedia({ colorScheme: 'dark' });

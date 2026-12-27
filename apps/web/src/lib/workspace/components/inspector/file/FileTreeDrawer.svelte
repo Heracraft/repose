@@ -155,7 +155,7 @@
 
 			{#if isDir && isOpen}
 				{#if loadingDir[entry.path]}
-					<div class="ftd-loading" style:padding-left={`${26 + depth * 14}px`}>Loading…</div>
+					<div class="ftd-loading" style:padding-left={`${26 + depth * 14}px`}><span class="ws-text-shimmer">Loading…</span></div>
 				{:else}
 					{@const kids = filterList(childrenByPath[entry.path] ?? [], normalizedFilter)}
 					{#if kids.length > 0}
@@ -189,7 +189,7 @@
 
 	<div class="ftd-body ws-scroll">
 		{#if loadingRoot && rootEntries.length === 0}
-			<div class="ftd-loading ftd-loading--root">Loading files…</div>
+			<div class="ftd-loading ftd-loading--root"><span class="ws-text-shimmer">Loading files…</span></div>
 		{:else if visibleRoot.length === 0}
 			<div class="ftd-loading ftd-loading--root">No matching files</div>
 		{:else}

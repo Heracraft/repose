@@ -1456,7 +1456,12 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	resume := spec.run.resumed()
 	var proc *codexAppServerProcess
 	if resume != nil {
-		proc = resume.host.(*codexAppServerProcess)
+		var ok bool
+		proc, ok = resume.host.(*codexAppServerProcess)
+		if !ok || proc == nil {
+			res.ErrMsg = errHeldLost
+			return res, nil
+		}
 	} else {
 		proc, err = m.ensureProcess(ctx, binPath)
 	}

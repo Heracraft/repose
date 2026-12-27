@@ -171,6 +171,81 @@ func TestParseCodexModelsAndConfig(t *testing.T) {
 		t.Fatalf("expected all models fallback sorted by priority, got err=%v models=%+v", err, allModels)
 	}
 
+	// Discovered reasoning levels and default_reasoning_level are preserved per model.
+	effortPayload := `{
+		"models": [
+			{
+				"slug": "gpt-6.2-sol",
+				"display_name": "GPT-6.2-Sol",
+				"visibility": "list",
+				"priority": 1,
+				"default_reasoning_level": "low",
+				"supported_reasoning_levels": [
+					{"effort": "low"},
+					{"effort": "medium"},
+					{"effort": "high"},
+					{"effort": "xhigh"},
+					{"effort": "max"},
+					{"effort": "ultra"}
+				]
+			},
+			{
+				"slug": "gpt-5.5",
+				"display_name": "GPT-5.5",
+				"visibility": "list",
+				"priority": 2,
+				"default_reasoning_level": "medium",
+				"supported_reasoning_levels": [
+					{"effort": "low"},
+					{"effort": "medium"},
+					{"effort": "high"},
+					{"effort": "xhigh"}
+				]
+			}
+		]
+	}`
+	codexParsed, err := parseCodexModels([]byte(effortPayload))
+	if err != nil {
+		t.Fatalf("parseCodexModels efforts: %v", err)
+	}
+	codexCapped := applyModelCapabilities(AgentCodex, codexParsed)
+	wantSol := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}
+	want55 := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh}
+	if !reflect.DeepEqual(codexCapped[0].EffortLevels, wantSol) || codexCapped[0].DefaultEffort != EffortLow {
+		t.Fatalf("unexpected codex gpt-6.2-sol efforts: %+v", codexCapped[0])
+	}
+	if !reflect.DeepEqual(codexCapped[1].EffortLevels, want55) || codexCapped[1].DefaultEffort != EffortMedium {
+		t.Fatalf("unexpected codex gpt-5.5 efforts: %+v", codexCapped[1])
+	}
+
+	// Claude per-model thinking catalog: 5 levels, 4 levels, and thinking.type == "none".
+	claudeThinkingCatalog := `{
+		"version": 2,
+		"catalog": {
+			"config": {
+				"models": [
+					{"id": "claude-opus-5-6", "name": "Opus 5.6", "section": "main", "thinking": {"type": "effort", "effort_options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "xhigh"}, {"id": "max"}]}},
+					{"id": "claude-opus-4-6", "name": "Opus 4.6", "section": "overflow", "thinking": {"type": "effort", "effort_options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}, {"id": "max"}]}},
+					{"id": "claude-haiku-4-5-20251001", "name": "Haiku 4.5", "section": "overflow", "thinking": {"type": "none", "effort_options": []}}
+				]
+			}
+		}
+	}`
+	claudeParsed, _, err := parseClaudeCatalog([]byte(claudeThinkingCatalog))
+	if err != nil {
+		t.Fatalf("parseClaudeCatalog thinking: %v", err)
+	}
+	claudeCapped := applyModelCapabilities(AgentClaude, claudeParsed)
+	if !reflect.DeepEqual(claudeCapped[0].EffortLevels, []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax}) {
+		t.Fatalf("unexpected claude-opus-5-6 efforts: %+v", claudeCapped[0])
+	}
+	if !reflect.DeepEqual(claudeCapped[1].EffortLevels, []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}) {
+		t.Fatalf("unexpected claude-opus-4-6 efforts: %+v", claudeCapped[1])
+	}
+	if len(claudeCapped[2].EffortLevels) != 0 || claudeCapped[2].DefaultEffort != "" {
+		t.Fatalf("expected no efforts for claude-haiku-4-5 thinking=none, got %+v", claudeCapped[2])
+	}
+
 	// config.toml top-level vs profile section.
 	tomlTop := "# comment\nmodel = \"gpt-6.2-astra\" # inline\n[profiles.fast]\nmodel = \"o4-mini\"\n"
 	if got := parseCodexConfigModel([]byte(tomlTop)); got != "gpt-6.2-astra" {

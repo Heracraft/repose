@@ -112,3 +112,127 @@ describe('OnboardingOverlay quick start', () => {
 		expect(quick(el)).toBeNull();
 	});
 });
+
+describe('OnboardingOverlay Desktop CTAs', () => {
+	it('walkthrough step 3 makes OS-specific Desktop download primary and Open in browser secondary', () => {
+		const onclose = vi.fn();
+		const el = render({
+			mode: 'walkthrough',
+			step: 2,
+			slug: 'acme-api',
+			desktopOs: 'macos-arm64',
+			onclose
+		});
+
+		expect(el.querySelector('[data-scene="workspace"]')).not.toBeNull();
+		expect(el.querySelector('.winbar')).not.toBeNull();
+
+		const download = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-download-desktop"]'
+		)!;
+		const openBrowser = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-open-workspace"]'
+		)!;
+		expect(download).not.toBeNull();
+		expect(openBrowser).not.toBeNull();
+		expect(download.textContent?.trim()).toBe('Download for Mac');
+		expect(download.classList.contains('hk-btn')).toBe(true);
+		expect(openBrowser.classList.contains('hk-btn-ghost')).toBe(true);
+		expect(download.getAttribute('href')).toBe('/download?machine=acme-api');
+		expect(openBrowser.getAttribute('href')).toContain('/workspace/acme-api');
+
+		const buttons = [...el.querySelectorAll('footer button')].map((b) => b.textContent?.trim());
+		expect(buttons).toContain('Back');
+
+		download.addEventListener('click', (e) => e.preventDefault());
+		download.click();
+		flushSync();
+		expect(onclose).toHaveBeenCalledTimes(1);
+	});
+
+	it('adapts the primary CTA label on Linux desktop', () => {
+		const el = render({
+			mode: 'walkthrough',
+			step: 2,
+			slug: 'acme-api',
+			desktopOs: 'linux-x64'
+		});
+		const download = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-download-desktop"]'
+		)!;
+		expect(download.textContent?.trim()).toBe('Install for Linux');
+	});
+
+	it('omits ?machine= query parameter when slug is empty', () => {
+		const el = render({ mode: 'walkthrough', step: 2, slug: '', desktopOs: 'macos-arm64' });
+		const download = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-download-desktop"]'
+		)!;
+		const openBrowser = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-open-workspace"]'
+		)!;
+		expect(download.getAttribute('href')).toBe('/download');
+		expect(openBrowser.getAttribute('href')).toBe('/workspace');
+	});
+
+	it('post-CLI corner nudge offers OS-specific Desktop download primary and Open in browser secondary', () => {
+		const onclose = vi.fn();
+		const el = render({
+			mode: 'workspace-nudge',
+			slug: 'acme-api',
+			desktopOs: 'macos-arm64',
+			onclose
+		});
+
+		expect(el.querySelector('.nudge-title')?.textContent?.trim()).toBe('Get Repose Desktop');
+		expect(el.querySelector('.winbar')).toBeNull();
+
+		const download = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-download-desktop"]'
+		)!;
+		const openBrowser = el.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-open-workspace"]'
+		)!;
+		expect(download).not.toBeNull();
+		expect(openBrowser).not.toBeNull();
+		expect(download.textContent?.trim()).toBe('Download for Mac');
+		expect(download.classList.contains('hk-btn')).toBe(true);
+		expect(openBrowser.classList.contains('hk-btn-ghost')).toBe(true);
+		expect(download.getAttribute('href')).toBe('/download?machine=acme-api');
+		expect(openBrowser.getAttribute('href')).toContain('/workspace/acme-api');
+
+		openBrowser.addEventListener('click', (e) => e.preventDefault());
+		openBrowser.click();
+		flushSync();
+		expect(onclose).toHaveBeenCalledTimes(1);
+	});
+
+	it('falls back to web Workspace without a dead-end Desktop CTA on mobile or unsupported OS', () => {
+		const step3 = render({
+			mode: 'walkthrough',
+			step: 2,
+			slug: 'acme-api',
+			desktopOs: 'other'
+		});
+		expect(step3.querySelector('[data-testid="onboarding-download-desktop"]')).toBeNull();
+		expect(step3.querySelector('[data-testid="onboarding-done"]')).not.toBeNull();
+		expect(step3.querySelector('.winbar')).toBeNull();
+		unmount(comp!);
+		target?.remove();
+		comp = undefined;
+
+		const nudge = render({
+			mode: 'workspace-nudge',
+			slug: 'acme-api',
+			desktopOs: 'other'
+		});
+		expect(nudge.querySelector('.nudge-title')?.textContent?.trim()).toBe('Try Workspace');
+		expect(nudge.querySelector('[data-testid="onboarding-download-desktop"]')).toBeNull();
+		const openWs = nudge.querySelector<HTMLAnchorElement>(
+			'[data-testid="onboarding-open-workspace"]'
+		)!;
+		expect(openWs).not.toBeNull();
+		expect(openWs.classList.contains('hk-btn')).toBe(true);
+		expect(openWs.textContent?.trim()).toBe('Open Workspace');
+	});
+});

@@ -27,7 +27,7 @@ func TestAgentsHearOnlyOfToolsTheMachineHas(t *testing.T) {
 		if got := tool.find(); got != extra {
 			t.Fatalf("found %q, want %q", got, extra)
 		}
-		text := surfaceHint(tool.known()) + goalBrief("repose-workspace goal", "thr", tool.known())
+		text := surfaceHint(tool.known()) + goalBrief("repose-workspace goal", "thr", tool.known(), nil)
 		for _, name := range named.FindAllString(text, -1) {
 			if !have[name] {
 				t.Errorf("a machine with %q hears of %s", extra, name)

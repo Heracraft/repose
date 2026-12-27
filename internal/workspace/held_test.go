@@ -104,10 +104,12 @@ func (b *heldBench) crash(s *Server) {
 	for _, act := range r.active {
 		all = append(all, act.io)
 	}
+	r.mu.Unlock()
+	r.claudeStream.mu.Lock()
 	for _, p := range r.claudeStream.procs {
 		all = append(all, p.io)
 	}
-	r.mu.Unlock()
+	r.claudeStream.mu.Unlock()
 	for _, io := range all {
 		if io.held() {
 			io.hold.p.Leave()

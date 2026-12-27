@@ -27,6 +27,7 @@ import (
 const (
 	workspaceStateMaxBodyBytes     = 128 << 10 // 128 KiB raw JSON body cap
 	workspaceStateMaxGroups        = 40
+	workspaceStateMaxGoalGroups    = 200
 	workspaceStateMaxGroupIDChars  = 64
 	workspaceStateMaxGroupName     = 48
 	workspaceStateMaxGroupMembers  = 100
@@ -40,6 +41,8 @@ const (
 	workspaceStateMinFontPx        = 12
 	workspaceStateMaxFontPx        = 22
 	workspaceStateDefaultFontPx    = 14
+	workspaceStateMaxGoalUIEntries = 200
+	workspaceStateMaxGoalKeyChars  = 256
 )
 
 type workspaceThreadGroup struct {
@@ -63,6 +66,20 @@ type workspaceDefaultModelStore struct {
 	ByMachine map[string]workspaceDefaultModelEntry `json:"by_machine"`
 }
 
+type workspaceGoalUIPrefs struct {
+	View           string `json:"view"`                      // "page" or "log"
+	WordsOpen      bool   `json:"words_open,omitempty"`
+	DoneFoldOpen   bool   `json:"done_fold_open,omitempty"`
+	DecisionFilter string `json:"decision_filter,omitempty"` // "", "all", "you", "agent"
+	FoldOpen       bool   `json:"fold_open,omitempty"`
+	UpdatedAt      int64  `json:"updated_at"` // epoch ms >= 0
+}
+
+type workspaceGoalUIState struct {
+	BesideCollapsed bool                            `json:"beside_collapsed,omitempty"`
+	ByGoal          map[string]workspaceGoalUIPrefs `json:"by_goal,omitempty"`
+}
+
 type workspaceSyncedState struct {
 	Version              int                        `json:"version"`
 	RailGroupMode        string                     `json:"rail_group_mode"`
@@ -75,6 +92,7 @@ type workspaceSyncedState struct {
 	AlwaysExpandThinking bool                       `json:"always_expand_thinking"`
 	ChatFontSize         int                        `json:"chat_font_size"`
 	DefaultModel         workspaceDefaultModelStore `json:"default_model"`
+	GoalUI               *workspaceGoalUIState      `json:"goal_ui,omitempty"`
 }
 
 var (
@@ -309,13 +327,12 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 	}
 
 	nowISO := now.UTC().Format(time.RFC3339Nano)
-	groups := make([]workspaceThreadGroup, 0, min(len(in.Groups), workspaceStateMaxGroups))
+	groups := make([]workspaceThreadGroup, 0, min(len(in.Groups), workspaceStateMaxGroups+workspaceStateMaxGoalGroups))
 	seenGroupIDs := make(map[string]struct{}, len(in.Groups))
 	claimedThreads := make(map[string]struct{})
+	userGroupCount := 0
+	goalGroupCount := 0
 	for _, g := range in.Groups {
-		if len(groups) >= workspaceStateMaxGroups {
-			break
-		}
 		id := strings.TrimSpace(g.ID)
 		if id == "" || len(id) > workspaceStateMaxGroupIDChars {
 			continue
@@ -326,6 +343,17 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 		name := sanitizeWorkspaceGroupName(g.Name)
 		if name == "" {
 			continue
+		}
+		if strings.HasPrefix(id, "goal-") {
+			if goalGroupCount >= workspaceStateMaxGoalGroups {
+				continue
+			}
+			goalGroupCount++
+		} else {
+			if userGroupCount >= workspaceStateMaxGroups {
+				continue
+			}
+			userGroupCount++
 		}
 		seenGroupIDs[id] = struct{}{}
 		keys := make([]string, 0, min(len(g.ThreadKeys), workspaceStateMaxGroupMembers))
@@ -394,6 +422,7 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 	}
 
 	defaultModel := normalizeWorkspaceDefaultModel(in.DefaultModel)
+	goalUI := normalizeWorkspaceGoalUI(in.GoalUI)
 
 	return workspaceSyncedState{
 		Version:              1,
@@ -407,6 +436,7 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 		AlwaysExpandThinking: in.AlwaysExpandThinking,
 		ChatFontSize:         fontSize,
 		DefaultModel:         defaultModel,
+		GoalUI:               goalUI,
 	}, nil
 }
 
@@ -512,5 +542,87 @@ func normalizeWorkspaceDefaultModel(in workspaceDefaultModelStore) workspaceDefa
 			out.ByMachine[strings.TrimSpace(slug)] = *norm
 		}
 	}
+	return out
+}
+
+func normalizeWorkspaceGoalUI(in *workspaceGoalUIState) *workspaceGoalUIState {
+	if in == nil {
+		return nil
+	}
+	out := &workspaceGoalUIState{
+		BesideCollapsed: in.BesideCollapsed,
+	}
+	if len(in.ByGoal) == 0 {
+		if !out.BesideCollapsed {
+			return nil
+		}
+		return out
+	}
+	rawKeys := make([]string, 0, len(in.ByGoal))
+	for rawKey := range in.ByGoal {
+		rawKeys = append(rawKeys, rawKey)
+	}
+	sort.Strings(rawKeys)
+
+	dedup := make(map[string]workspaceGoalUIPrefs, len(in.ByGoal))
+	for _, rawKey := range rawKeys {
+		raw := in.ByGoal[rawKey]
+		k := strings.TrimSpace(rawKey)
+		if len(k) == 0 || len(k) > workspaceStateMaxGoalKeyChars || !strings.Contains(k, ":") {
+			continue
+		}
+		view := "page"
+		if strings.TrimSpace(raw.View) == "log" {
+			view = "log"
+		}
+		filter := ""
+		switch strings.TrimSpace(raw.DecisionFilter) {
+		case "you", "agent":
+			filter = strings.TrimSpace(raw.DecisionFilter)
+		}
+		updatedAt := raw.UpdatedAt
+		if updatedAt < 0 {
+			updatedAt = 0
+		}
+		norm := workspaceGoalUIPrefs{
+			View:           view,
+			WordsOpen:      raw.WordsOpen,
+			DoneFoldOpen:   raw.DoneFoldOpen,
+			DecisionFilter: filter,
+			FoldOpen:       raw.FoldOpen,
+			UpdatedAt:      updatedAt,
+		}
+		if prev, exists := dedup[k]; !exists || norm.UpdatedAt > prev.UpdatedAt {
+			dedup[k] = norm
+		}
+	}
+	if len(dedup) == 0 {
+		if !out.BesideCollapsed {
+			return nil
+		}
+		return out
+	}
+	type item struct {
+		k string
+		v workspaceGoalUIPrefs
+	}
+	items := make([]item, 0, len(dedup))
+	for k, v := range dedup {
+		items = append(items, item{k: k, v: v})
+	}
+	if len(items) > workspaceStateMaxGoalUIEntries {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].v.UpdatedAt != items[j].v.UpdatedAt {
+				return items[i].v.UpdatedAt > items[j].v.UpdatedAt
+			}
+			return items[i].k < items[j].k
+		})
+		items = items[:workspaceStateMaxGoalUIEntries]
+	}
+	byGoal := make(map[string]workspaceGoalUIPrefs, len(items))
+	for _, it := range items {
+		byGoal[it.k] = it.v
+	}
+	out.ByGoal = byGoal
 	return out
 }

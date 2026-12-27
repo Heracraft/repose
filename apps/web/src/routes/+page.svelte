@@ -200,8 +200,8 @@
 				Mix any agent. <span class="muted">Keep your tools.</span>
 			</h2>
 			<p class="copy side">
-				Run Claude Code, Codex, Gemini, OpenCode, and local models in one machine from your
-				terminal, Cursor, or phone.
+				Run Claude Code, Codex, Gemini, OpenCode, and local models in one machine from the desktop
+				app, your terminal, Cursor, or phone.
 			</p>
 		</div>
 		<AttachHub />

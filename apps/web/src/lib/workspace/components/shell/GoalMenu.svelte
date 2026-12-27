@@ -39,6 +39,7 @@
 		icon: IconName;
 		danger?: boolean;
 		disabled?: boolean;
+		testid?: string;
 		run: () => void;
 	}
 
@@ -48,6 +49,9 @@
 			(t) => t.machine === goal.machine && ids.has(t.id) && !t.settled
 		).length;
 	});
+	let leadThread = $derived(
+		workspaceStore.threads.find((t) => t.machine === goal.machine && t.id === goal.lead_thread_id)
+	);
 	let hasGroup = $derived.by(() => {
 		void workspaceStore.sidebarOrgNonce;
 		return Boolean(findGoalGroup(workspaceStore.readSidebarOrg().groups, goal));
@@ -64,6 +68,11 @@
 		}
 	}
 
+	function findInLog(): void {
+		workspaceStore.openGoal(goal.lead_thread_id, { machine: goal.machine, view: 'log' });
+		workspaceStore.openFindInThread({ mode: 'thread' });
+	}
+
 	let items = $derived<Item[]>([
 		{ id: 'edit', label: 'Edit goal', icon: 'edit', run: () => workspaceStore.openGoalAction('edit', goal) },
 		...(goal.finished_at
@@ -74,22 +83,38 @@
 						: { id: 'pause', label: 'Pause', icon: 'pause' as const, run: () => void setPaused(true) }
 				]),
 		{
-			id: 'done',
-			label: 'Mark all done',
-			icon: 'check',
-			disabled: openThreads === 0,
-			run: () => workspaceStore.openGoalAction('done', goal)
+			id: 'changes',
+			label: 'All changes',
+			icon: 'diff',
+			testid: 'goal-changes',
+			run: () => workspaceStore.openGoalChanges(goal)
 		},
-		...(hasGroup
-			? [
-					{
-						id: 'rename',
-						label: 'Rename',
-						icon: 'edit' as const,
-						run: () => (onRename ? onRename() : workspaceStore.openGoalAction('rename', goal))
-					}
-				]
-			: []),
+		{
+			id: 'find',
+			label: 'Find in log',
+			icon: 'search',
+			run: findInLog
+		},
+		leadThread?.settled
+			? {
+					id: 'reopen',
+					label: 'Reopen',
+					icon: 'check',
+					run: () => void workspaceStore.reopenGoalThread(goal)
+				}
+			: {
+					id: 'done',
+					label: 'Mark all done',
+					icon: 'check',
+					disabled: openThreads === 0,
+					run: () => workspaceStore.openGoalAction('done', goal)
+				},
+		{
+			id: 'rename',
+			label: 'Rename',
+			icon: 'edit',
+			run: () => (onRename && hasGroup ? onRename() : workspaceStore.openGoalAction('rename', goal))
+		},
 		{
 			id: 'remove',
 			label: 'Remove goal',
@@ -186,6 +211,7 @@
 					class="gm-item ws-interactive"
 					class:is-danger={item.danger}
 					disabled={item.disabled}
+					data-testid={item.testid}
 					onclick={() => {
 						close();
 						item.run();

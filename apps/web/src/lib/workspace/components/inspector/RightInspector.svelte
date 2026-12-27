@@ -3,6 +3,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import FileInspector from './FileInspector.svelte';
 	import { getGitCommitShow, getGoalChanges } from '$lib/workspace/api';
+	import AgentCanvas from '../canvas/AgentCanvas.svelte';
 	import GoalCommit from '../goal/GoalCommit.svelte';
 	import MachineBrowserView from './MachineBrowserView.svelte';
 	import MachineInspector from './MachineInspector.svelte';
@@ -23,6 +24,11 @@
 	const commit = $derived(rawMode === 'commit' ? workspaceStore.commitProof : null);
 	$effect(() => {
 		if (rawMode === 'commit' && !workspaceStore.commitProof) workspaceStore.inspectorMode = null;
+	});
+	// A worker thread opened in the balanced side split (single-click from goal/rail).
+	const sideThread = $derived(rawMode === 'thread' ? workspaceStore.sideThread : null);
+	$effect(() => {
+		if (rawMode === 'thread' && !workspaceStore.sideThread) workspaceStore.inspectorMode = null;
 	});
 	const isDiff = $derived(workspaceStore.inspectorMode === 'diff');
 
@@ -50,7 +56,7 @@
 	<aside
 		class="ws-inspector"
 		class:is-full={isFullWidth}
-		class:is-machine={!isPreview && !isBrowser && !isFile && !commit}
+		class:is-machine={!isPreview && !isBrowser && !isFile && !commit && !sideThread}
 		aria-label="Workspace inspector"
 		data-inspector-mode={rawMode}
 	>
@@ -74,22 +80,36 @@
 					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
 					onClose={showClose && !isMobile ? closeInspector : undefined}
 				/>
+			{:else if sideThread}
+				{@const st = sideThread}
+				{#key `${st.machine}:${st.threadId}`}
+					<AgentCanvas
+						threadTarget={st}
+						pane="split"
+						fullWidth={isFullWidth}
+						onOpenFull={() => workspaceStore.promoteSideThread()}
+						onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
+						onClose={showClose && !isMobile ? closeInspector : undefined}
+					/>
+				{/key}
 			{:else if commit}
 				{@const c = commit}
-				<GoalCommit
-					sha={c.sha}
-					all={!!c.goalLead}
-					nowMs={workspaceStore.nowMs}
-					load={() =>
-						c.goalLead
-							? getGoalChanges(c.machine, c.goalLead)
-							: getGitCommitShow(c.machine, { sha: c.sha, worktree: c.worktree })}
-					{isMobile}
-					fullWidth={isFullWidth}
-					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
-					onClose={showClose && !isMobile ? closeInspector : undefined}
-					onOpenThread={() => void workspaceStore.selectThread(c.machine, c.threadId)}
-				/>
+				{#key `${c.machine}:${c.goalLead ?? ''}:${c.sha}:${c.worktree ?? ''}`}
+					<GoalCommit
+						sha={c.sha}
+						all={!!c.goalLead}
+						nowMs={workspaceStore.nowMs}
+						load={() =>
+							c.goalLead
+								? getGoalChanges(c.machine, c.goalLead)
+								: getGitCommitShow(c.machine, { sha: c.sha, worktree: c.worktree })}
+						{isMobile}
+						fullWidth={isFullWidth}
+						onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
+						onClose={showClose && !isMobile ? closeInspector : undefined}
+						onOpenThread={() => void workspaceStore.selectThread(c.machine, c.threadId)}
+					/>
+				{/key}
 			{:else}
 				<MachineInspector
 					fullWidth={isFullWidth}

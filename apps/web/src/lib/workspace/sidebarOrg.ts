@@ -11,6 +11,7 @@ import type {
 
 export const SIDEBAR_ORG_STORAGE_KEY = 'repose.ws.sidebarOrg.v1';
 export const MAX_GROUPS = 40;
+export const MAX_GOAL_GROUPS = 200;
 export const MAX_GROUP_NAME_CHARS = 48;
 export const MAX_MEMBERS_PER_GROUP = 100;
 export const MAX_VISITED_ENTRIES = 500;
@@ -33,7 +34,6 @@ export interface SidebarOrgState {
 	version: 1;
 	/** Round-trips for older clients; the rail no longer reads it (DECISIONS I-2621). */
 	sortMode: RailSortMode;
-	showWorkingShelf: boolean;
 	groups: ThreadGroup[];
 	/** Maps threadKey -> epoch ms when the user last visited/opened the thread. */
 	visitedAt: Record<string, number>;
@@ -114,7 +114,6 @@ export function defaultSidebarOrgState(): SidebarOrgState {
 	return {
 		version: 1,
 		sortMode: 'updated_at',
-		showWorkingShelf: false,
 		groups: [],
 		visitedAt: {},
 		workingSince: {},
@@ -154,18 +153,30 @@ export function sanitizeGroupName(name: string): string {
 	return name.replace(/\s+/g, ' ').trim().slice(0, MAX_GROUP_NAME_CHARS);
 }
 
+export function isGoalGroupId(id: string): boolean {
+	return id.startsWith('goal-');
+}
+
 function sanitizeGroups(raw: unknown): ThreadGroup[] {
 	if (!Array.isArray(raw)) return [];
 	const seenIds = new Set<string>();
 	const claimedThreads = new Set<string>();
 	const groups: ThreadGroup[] = [];
+	let userCount = 0;
+	let goalCount = 0;
 	for (const item of raw) {
-		if (groups.length >= MAX_GROUPS) break;
 		if (!item || typeof item !== 'object') continue;
 		const rec = item as Record<string, unknown>;
 		const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
 		const name = typeof rec.name === 'string' ? sanitizeGroupName(rec.name) : '';
 		if (!id || !name || seenIds.has(id)) continue;
+		if (isGoalGroupId(id)) {
+			if (goalCount >= MAX_GOAL_GROUPS) continue;
+			goalCount += 1;
+		} else {
+			if (userCount >= MAX_GROUPS) continue;
+			userCount += 1;
+		}
 		seenIds.add(id);
 
 		const threadKeys: string[] = [];
@@ -222,7 +233,7 @@ export function readSidebarOrgWriterRev(rawOrStorage?: string | Storage | null):
 
 /**
  * Merges a stale/legacy cross-tab write into our trusted structural sidebar org
- * state. Preserves `groups`, `sortMode`, and `showWorkingShelf` from `trusted`
+ * state. Preserves `groups` and `sortMode` from `trusted`
  * so an older unrefreshed browser window cannot wipe newly created groups when
  * it flushes passive `visitedAt` / `workingSince` updates to `localStorage`.
  */
@@ -275,7 +286,6 @@ export function loadSidebarOrgState(storage?: Storage | null): SidebarOrgState {
 		return {
 			version: 1,
 			sortMode,
-			showWorkingShelf: Boolean(parsed.showWorkingShelf),
 			groups: sanitizeGroups(parsed.groups),
 			visitedAt: clampTimestampRecord(parsed.visitedAt, MAX_VISITED_ENTRIES),
 			workingSince: clampTimestampRecord(parsed.workingSince, MAX_WORKING_SINCE_ENTRIES),
@@ -297,7 +307,6 @@ export function saveSidebarOrgState(
 	const bounded: SidebarOrgState & { _writerRev: number } = {
 		version: 1,
 		sortMode: state.sortMode === 'created_at' ? 'created_at' : 'updated_at',
-		showWorkingShelf: Boolean(state.showWorkingShelf),
 		groups: sanitizeGroups(state.groups),
 		visitedAt: clampTimestampRecord(state.visitedAt, MAX_VISITED_ENTRIES),
 		workingSince: clampTimestampRecord(state.workingSince, MAX_WORKING_SINCE_ENTRIES),
@@ -331,7 +340,13 @@ export function createGroup(
 	id?: string
 ): { state: SidebarOrgState; group: ThreadGroup | null } {
 	const name = sanitizeGroupName(rawName);
-	if (!name || state.groups.length >= MAX_GROUPS) {
+	if (!name) {
+		return { state, group: null };
+	}
+	// Auto-managed goal groups (`goal-*`) do not consume the user's MAX_GROUPS budget (UX-24).
+	const isGoal = Boolean(id && isGoalGroupId(id));
+	const count = state.groups.filter((g) => isGoalGroupId(g.id) === isGoal).length;
+	if (count >= (isGoal ? MAX_GOAL_GROUPS : MAX_GROUPS)) {
 		return { state, group: null };
 	}
 	if (id && state.groups.some((g) => g.id === id)) {
@@ -794,7 +809,7 @@ export function formatElapsedShort(startedAtMs: number, nowMs: number): string {
  * Strict single-status winner per thread row:
  * 1. Approval needed (amber) / Awaiting input (indigo) -- never recedes
  * 2. Failed / unseen error (red, clears once visited) -- never recedes
- * 3. Working / Preparing (blue dashed spinner + elapsed timer) -- subtle recede (opacity-75)
+ * 3. Working / Preparing (blue half-full ring, still + elapsed timer) -- subtle recede (opacity-75)
  * 4. Unread completion (emerald check when completed after last visit) -- never recedes
  * 5. Ready / idle & read (compact relative time) -- muted recede
  */
@@ -896,7 +911,7 @@ export function resolveThreadStatus(
 		}
 	}
 
-	// 3. Working / Preparing (blue dashed spinner + elapsed timer) -- subtle recede
+	// 3. Working / Preparing (blue half-full ring, still + elapsed timer) -- subtle recede
 	if (isWaking || (!isResting && !thread.settled && thread.status === 'working')) {
 		const startedAt =
 			ctx.workingSince[key] ??
@@ -1083,6 +1098,7 @@ export function matchesThreadSearch(
 		thread.worktree,
 		thread.agent,
 		thread.model,
+		thread.subagent_role,
 		thread.status_line,
 		groupName
 	]
@@ -1156,7 +1172,8 @@ export function buildGroupsView(
 	groups: ThreadGroup[],
 	openThreads: ThreadSummary[],
 	query: string,
-	statusCtx: StatusContext
+	statusCtx: StatusContext,
+	extraMatch?: (thread: ThreadSummary, query: string, groupName?: string) => boolean
 ): {
 	sections: GroupSection[];
 	ungrouped: ThreadSummary[];
@@ -1182,7 +1199,11 @@ export function buildGroupsView(
 			}
 		}
 		const filteredMembers = trimmedQuery
-			? members.filter((t) => matchesThreadSearch(t, trimmedQuery, group.name))
+			? members.filter(
+					(t) =>
+						matchesThreadSearch(t, trimmedQuery, group.name) ||
+						Boolean(extraMatch?.(t, trimmedQuery, group.name))
+				)
 			: members;
 		const groupNameMatches = trimmedQuery ? group.name.toLowerCase().includes(trimmedQuery) : true;
 		if (trimmedQuery && filteredMembers.length === 0 && !groupNameMatches) {
@@ -1198,7 +1219,9 @@ export function buildGroupsView(
 
 	const ungroupedRaw = openThreads.filter((t) => !assigned.has(threadKeyOf(t)));
 	const ungroupedFiltered = trimmedQuery
-		? ungroupedRaw.filter((t) => matchesThreadSearch(t, trimmedQuery))
+		? ungroupedRaw.filter(
+				(t) => matchesThreadSearch(t, trimmedQuery) || Boolean(extraMatch?.(t, trimmedQuery))
+			)
 		: ungroupedRaw;
 
 	return {
@@ -1210,23 +1233,23 @@ export function buildGroupsView(
 export interface RecentShelves {
 	pinned: ThreadSummary[];
 	active: ThreadSummary[];
-	working: ThreadSummary[];
 	settled: ThreadSummary[];
 }
 
 export function buildRecentShelves(
 	allThreads: ThreadSummary[],
-	showWorkingShelf: boolean,
 	query: string,
-	statusCtx: StatusContext
+	extraMatch?: (thread: ThreadSummary, query: string) => boolean
 ): RecentShelves {
-	const filtered = query.trim()
-		? allThreads.filter((t) => matchesThreadSearch(t, query))
+	const trimmedQuery = query.trim();
+	const filtered = trimmedQuery
+		? allThreads.filter(
+				(t) => matchesThreadSearch(t, trimmedQuery) || Boolean(extraMatch?.(t, trimmedQuery))
+			)
 		: allThreads;
 
 	const pinned: ThreadSummary[] = [];
 	const active: ThreadSummary[] = [];
-	const working: ThreadSummary[] = [];
 	const settled: ThreadSummary[] = [];
 
 	for (const thread of filtered) {
@@ -1238,18 +1261,12 @@ export function buildRecentShelves(
 			pinned.push(thread);
 			continue;
 		}
-		const st = resolveThreadStatus(thread, statusCtx);
-		if (showWorkingShelf && st.kind === 'working') {
-			working.push(thread);
-			continue;
-		}
 		active.push(thread);
 	}
 
 	return {
 		pinned: sortThreadsForRail(pinned),
 		active: sortThreadsForRail(active),
-		working: sortThreadsForRail(working),
 		settled: sortThreadsForRail(settled)
 	};
 }
@@ -1294,7 +1311,8 @@ export interface InboxShelves {
  */
 export function buildInboxShelves(
 	allThreads: ThreadSummary[],
-	statusCtx: StatusContext
+	statusCtx: StatusContext,
+	childThreadsByParent?: Record<string, ThreadSummary[]>
 ): InboxShelves {
 	const pinned: ThreadSummary[] = [];
 	const working: ThreadSummary[] = [];
@@ -1315,7 +1333,18 @@ export function buildInboxShelves(
 		if (st.kind === 'working') {
 			working.push(thread);
 		} else if (st.kind === 'idle') {
-			idle.push(thread);
+			const children = childThreadsByParent?.[threadKeyOf(thread)];
+			const childAttn =
+				children && children.length > 0
+					? resolveCollapsedAttention(children, statusCtx)
+					: null;
+			if (childAttn?.kind === 'working') {
+				working.push(thread);
+			} else if (childAttn) {
+				unread.push({ thread, priority: childAttn.priority });
+			} else {
+				idle.push(thread);
+			}
 		} else {
 			unread.push({ thread, priority: st.priority });
 		}
@@ -1353,6 +1382,8 @@ export function resolveThreadDetailLine(
 // ---------- Keyboard Tree Navigation & Focus Recovery ----------
 
 export type SidebarNodeKind =
+	| 'goals-entry'
+	| 'goal-header'
 	| 'machine-header'
 	| 'group-header'
 	| 'shelf-header'
@@ -1535,6 +1566,8 @@ export interface GoalRailEntry {
 	grouped: boolean;
 	/** The name this browser gave the group. The group follows the lead's name while it still has it. */
 	autoName?: string;
+	/** True once the person explicitly named the group or placed the goal in their own group. */
+	userNamed?: boolean;
 	/** Thread keys this browser has placed, or found placed. None joins a second time. */
 	joined: string[];
 }
@@ -1542,7 +1575,7 @@ export interface GoalRailEntry {
 /** Keyed by the lead's thread key. */
 export type GoalRailMemory = Record<string, GoalRailEntry>;
 
-type RailGoal = Pick<Goal, 'machine' | 'lead_thread_id' | 'text' | 'name' | 'thread_ids'>;
+type RailGoal = Pick<Goal, 'machine' | 'lead_thread_id' | 'text' | 'name' | 'thread_ids' | 'finished_at'>;
 
 /** A goal's first words, cut at a word and marked as cut. */
 function firstWords(text: string, max: number): string {
@@ -1568,6 +1601,7 @@ export function loadGoalRailMemory(storage?: Storage | null): GoalRailMemory {
 			out[key] = {
 				grouped: v.grouped === true,
 				autoName: typeof v.autoName === 'string' ? v.autoName : undefined,
+				userNamed: v.userNamed === true ? true : undefined,
 				joined: Array.isArray(v.joined)
 					? v.joined.filter((k): k is string => typeof k === 'string').slice(-MAX_GOAL_RAIL_JOINED)
 					: []
@@ -1661,6 +1695,10 @@ export function syncGoalsIntoGroups(
 		threadCreatedMs?: (threadKey: string) => number | undefined;
 		/** Machines whose whole list of goals has been read: only their gone goals are forgotten. */
 		liveMachines?: ReadonlySet<string>;
+		/** True while a thread key is open (not settled). Used to prune finished auto-named goal groups (UX-24). */
+		isOpenThread?: (threadKey: string) => boolean;
+		/** True when a goal is closed/settled even without `finished_at` (e.g., its lead thread was marked done). */
+		isSettledGoal?: (goal: RailGoal) => boolean;
 		nowMs?: number;
 	} = {}
 ): GoalRailSync {
@@ -1672,21 +1710,49 @@ export function syncGoalsIntoGroups(
 	const setEntry = (key: string, entry: GoalRailEntry) => {
 		mem = { ...mem, [key]: entry };
 	};
+	const deleteEntry = (key: string) => {
+		if (!(key in mem)) return;
+		const copy = { ...mem };
+		delete copy[key];
+		mem = copy;
+	};
 
 	for (const goal of goals) {
 		if (!goal.machine || !goal.lead_thread_id) continue;
 		const leadKey = makeThreadKey(goal.machine, goal.lead_thread_id);
 		let entry = mem[leadKey];
+		const ownId = goalGroupId(goal.machine, goal.lead_thread_id);
+		const settledGoal = Boolean(goal.finished_at) || Boolean(opts.isSettledGoal?.(goal));
+		const ownGroup = next.groups.find((g) => g.id === ownId);
+
+		// Day-2 cleanup (UX-24): prune empty/settled auto-named `goal-*` groups for finished or closed
+		// goals so historical goals do not accumulate indefinitely. If the goal is reopened later, its
+		// group is recreated on demand. User-renamed groups and groups holding open threads stay untouched.
+		if (settledGoal && ownGroup) {
+			const hasOpen = opts.isOpenThread
+				? ownGroup.threadKeys.some((k) => opts.isOpenThread!(k))
+				: ownGroup.threadKeys.length > 0;
+			const isAutoNamed =
+				!entry?.userNamed &&
+				(ownGroup.name === entry?.autoName ||
+					ownGroup.name === goalGroupName(goal.text) ||
+					(Boolean(goal.name) && ownGroup.name === sanitizeGroupName(goal.name)));
+			if (!hasOpen && isAutoNamed) {
+				next = ungroupGroup(next, ownGroup.id);
+				deleteEntry(leadKey);
+				continue;
+			}
+		}
+
 		let group = findGoalGroup(next.groups, goal);
 
 		if (!group) {
 			if (entry?.grouped) continue;
+			if (settledGoal && opts.isOpenThread && !opts.isOpenThread(leadKey)) continue;
 			if (opts.canCreate && !opts.canCreate(goal)) continue;
 			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
 			// Another browser may have made the goal's group and lost its lead to a stale list.
-			const theirs = next.groups.find(
-				(g) => g.id === goalGroupId(goal.machine, goal.lead_thread_id)
-			);
+			const theirs = next.groups.find((g) => g.id === ownId);
 			if (theirs) {
 				next = assignThreadToGroup(next, leadKey, theirs.id, nowMs);
 				group = next.groups.find((g) => g.id === theirs.id) ?? theirs;
@@ -1696,13 +1762,7 @@ export function syncGoalsIntoGroups(
 		}
 		if (!group) {
 			const name = sanitizeGroupName(goal.name) || goalGroupName(goal.text);
-			const made = createGroup(
-				next,
-				name,
-				[leadKey],
-				nowMs,
-				goalGroupId(goal.machine, goal.lead_thread_id)
-			);
+			const made = createGroup(next, name, [leadKey], nowMs, ownId);
 			if (!made.group) {
 				noGroupFor.push(leadKey);
 				continue;
@@ -1758,12 +1818,17 @@ export function syncGoalsIntoGroups(
 
 		const leadName = sanitizeGroupName(goal.name);
 		const current = next.groups.find((g) => g.id === group!.id);
-		if (leadName && current) {
-			if (current.name === leadName) {
-				if (entry.autoName !== leadName) setEntry(leadKey, { ...entry, autoName: leadName });
-			} else if (current.name === entry.autoName || current.name === goalGroupName(goal.text)) {
-				next = renameGroup(next, current.id, leadName, nowMs);
-				setEntry(leadKey, { ...entry, autoName: leadName });
+		if (current && !entry.userNamed) {
+			const isAutoNamed =
+				(entry.autoName !== undefined && current.name === entry.autoName) ||
+				(entry.autoName === undefined && current.name === goalGroupName(goal.text));
+			if (isAutoNamed) {
+				if (leadName && current.name !== leadName) {
+					next = renameGroup(next, current.id, leadName, nowMs);
+					setEntry(leadKey, { ...entry, autoName: leadName });
+				}
+			} else if (current.name !== entry.autoName) {
+				setEntry(leadKey, { ...entry, autoName: undefined, userNamed: true });
 			}
 		}
 	}

@@ -81,7 +81,7 @@ reverse = [5037, 11434]
 
 ## Browser
 
-Every agent has its own Chromium: it navigates, fills forms, takes screenshots and keeps its logins.
+The machine runs one Chromium that your agents share: parallel agents get isolated tabs and windows while sharing your logins, navigating, filling forms and taking screenshots.
 
 To watch it, or to use it yourself for a captcha or a passkey:
 

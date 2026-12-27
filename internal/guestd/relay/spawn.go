@@ -81,15 +81,16 @@ type WorkspaceSpawnRequest struct {
 
 // WorkspaceSpawnResponse is the JSON answer from POST /internal/relay/spawn.
 type WorkspaceSpawnResponse struct {
-	Peer       WorkspacePeer `json:"peer"`
-	SyncGen    uint64        `json:"sync_gen,omitempty"`
-	Model      string        `json:"model,omitempty"`
-	AccessMode string        `json:"access_mode,omitempty"`
-	Dir        string        `json:"dir,omitempty"`
-	Branch     string        `json:"branch,omitempty"`
-	Code       string        `json:"code,omitempty"`
-	Reason     string        `json:"reason,omitempty"`
-	Hint       string        `json:"hint,omitempty"`
+	Peer          WorkspacePeer `json:"peer"`
+	SyncGen       uint64        `json:"sync_gen,omitempty"`
+	Model         string        `json:"model,omitempty"`
+	AccessMode    string        `json:"access_mode,omitempty"`
+	Dir           string        `json:"dir,omitempty"`
+	Branch        string        `json:"branch,omitempty"`
+	DefaultNotify bool          `json:"default_notify,omitempty"`
+	Code          string        `json:"code,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Hint          string        `json:"hint,omitempty"`
 }
 
 type spawnRecord struct {
@@ -135,7 +136,7 @@ func validSpawnAgent(agent string) bool {
 
 func validSpawnEffort(effort string) bool {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "", "low", "medium", "high", "max":
+	case "", "low", "medium", "high", "xhigh", "max":
 		return true
 	default:
 		return false
@@ -217,7 +218,7 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		return SpawnResult{}, refuse(CodeInvalidArg, "unknown agent %q; use claude, codex, agy, gemini, opencode, or pi", req.Agent)
 	}
 	if !validSpawnEffort(req.Effort) {
-		return SpawnResult{}, refuse(CodeInvalidArg, "unknown effort %q; use low, medium, high, or max", req.Effort)
+		return SpawnResult{}, refuse(CodeInvalidArg, "unknown effort %q; use low, medium, high, xhigh, or max", req.Effort)
 	}
 	if req.AccessMode != "" && AccessModeRank(req.AccessMode) < 0 {
 		return SpawnResult{}, refuse(CodeInvalidArg, "unknown access_mode %q; use plan, supervised, or full", req.AccessMode)
@@ -403,7 +404,7 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	childKey := key(childAgent)
 	spawnMsgID := newID()
 	sayID := "spawn-" + newID()
-	wantNotify := !req.TopLevel // subagents default to notify=true; top-level threads default to false (I-2645)
+	wantNotify := !req.TopLevel || wsResp.DefaultNotify // subagents and goal-lead spawns default to notify=true; other top-level threads default to false (I-2645, I-2716)
 	if req.Notify != nil {
 		wantNotify = *req.Notify
 	}
@@ -521,6 +522,13 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	}
 	if subscribed && peer.IsSubagent {
 		out.Hint = "End turn; wake is automatic."
+	}
+	if h := strings.TrimSpace(wsResp.Hint); h != "" {
+		if out.Hint != "" {
+			out.Hint += " " + h
+		} else {
+			out.Hint = h
+		}
 	}
 
 	if idKey != "" {

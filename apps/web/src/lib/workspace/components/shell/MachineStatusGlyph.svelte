@@ -2,10 +2,11 @@
   Canonical non-running machine status indicator across Workspace.
   Healthy running machines render nothing (quiet baseline state, DECISIONS I-2346).
   Frozen = snowflake (`--hk-ice-ink`), paused = hollow ring, stopped = square,
-  error = red dot, transitional = hairline arc spinner.
+  error = red dot, transitional = still half-full work mark.
 -->
 <script lang="ts">
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import WorkMark from './WorkMark.svelte';
 	import type { Machine } from '$lib/workspace/types';
 
 	let {
@@ -45,7 +46,7 @@
 		{:else if errored}
 			<span class="ws-dot-err"></span>
 		{:else}
-			<span class="ws-arc-spinner"></span>
+			<WorkMark />
 		{/if}
 	</span>
 {/if}

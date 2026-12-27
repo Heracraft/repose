@@ -108,7 +108,7 @@
 
 	<div class="fdv-stage">
 		{#if loading}
-			<div class="fdv-status" role="status">Rendering diagram…</div>
+			<div class="fdv-status" role="status"><span class="ws-text-shimmer">Rendering diagram…</span></div>
 		{:else if errMsg}
 			<div class="fdv-err" role="alert">{errMsg}</div>
 		{/if}

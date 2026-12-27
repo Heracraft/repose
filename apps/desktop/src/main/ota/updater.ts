@@ -140,6 +140,7 @@ export interface DesktopUpdaterOptions {
 	arch?: string;
 	isPackaged?: boolean;
 	isMacCodeSigned?: boolean;
+	caskroomDirs?: readonly string[];
 	env?: NodeJS.ProcessEnv;
 	pubKeyPem?: string;
 	diagLog?: DiagLogger;
@@ -251,7 +252,13 @@ function isDirWritable(dir: string): boolean {
 	}
 }
 
-function upgradeHintFor(managedBy: InstallManagedBy): string | undefined {
+const DEFAULT_HOMEBREW_CASKROOM_DIRS: readonly string[] = [
+	'/opt/homebrew/Caskroom',
+	'/usr/local/Caskroom'
+];
+const HOMEBREW_CASK_TOKEN = 'repose-desktop';
+
+export function upgradeHintFor(managedBy: InstallManagedBy): string | undefined {
 	switch (managedBy) {
 		case 'pacman':
 			return 'yay -Syu repose-desktop-bin';
@@ -260,12 +267,71 @@ function upgradeHintFor(managedBy: InstallManagedBy): string | undefined {
 		case 'rpm':
 			return 'sudo dnf upgrade repose-desktop';
 		case 'homebrew':
-			return 'brew upgrade --cask repose';
+			return `brew upgrade --cask ${HOMEBREW_CASK_TOKEN}`;
 		case 'dmg':
 			return 'Download the latest release from GitHub Releases';
 		default:
 			return undefined;
 	}
+}
+
+function readDirEntries(dir: string) {
+	try {
+		return fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+}
+
+function findMacAppBundleRoot(candidatePath: string): string | null {
+	const normalized = candidatePath.replace(/\/+$/, '');
+	if (!normalized) return null;
+	const contentsMatch = normalized.match(/^((?:.*?\/)?[^/]+\.app)\/Contents(?:\/|$)/);
+	if (contentsMatch?.[1]) {
+		return contentsMatch[1];
+	}
+	if (/(?:^|\/)[^/]+\.app$/.test(normalized)) {
+		return normalized;
+	}
+	return null;
+}
+
+function isMacHomebrewCaskInstall(
+	probePaths: readonly string[],
+	caskroomDirs: readonly string[]
+): boolean {
+	const runningBundleRealpaths = new Set<string>();
+	for (const p of probePaths) {
+		const bundleRoot = findMacAppBundleRoot(p);
+		if (!bundleRoot) continue;
+		try {
+			runningBundleRealpaths.add(fs.realpathSync(bundleRoot));
+		} catch {
+			// Ignore missing or unreadable bundle paths.
+		}
+	}
+	if (runningBundleRealpaths.size === 0) return false;
+
+	for (const caskroomDir of caskroomDirs) {
+		const caskDir = path.join(caskroomDir, HOMEBREW_CASK_TOKEN);
+		for (const versionEntry of readDirEntries(caskDir)) {
+			if (versionEntry.name.startsWith('.')) continue;
+			if (!versionEntry.isDirectory() && !versionEntry.isSymbolicLink()) continue;
+			const versionDir = path.join(caskDir, versionEntry.name);
+			for (const appEntry of readDirEntries(versionDir)) {
+				if (!appEntry.name.endsWith('.app')) continue;
+				const candidate = path.join(versionDir, appEntry.name);
+				try {
+					if (runningBundleRealpaths.has(fs.realpathSync(candidate))) {
+						return true;
+					}
+				} catch {
+					// Ignore broken symlinks or unreadable entries.
+				}
+			}
+		}
+	}
+	return false;
 }
 
 function readInstallMeta(candidates: string[]): InstallMetaFile | null {
@@ -293,6 +359,7 @@ export function detectInstallMode(opts: {
 	homeDir?: string;
 	pacmanLocalDir?: string;
 	dpkgInfoDir?: string;
+	caskroomDirs?: readonly string[];
 }): InstallOwnership {
 	const platform = opts.platform ?? process.platform;
 	const execPath = opts.execPath ?? process.execPath;
@@ -349,13 +416,15 @@ export function detectInstallMode(opts: {
 	});
 
 	if (platform === 'darwin') {
+		const caskroomDirs = opts.caskroomDirs ?? DEFAULT_HOMEBREW_CASKROOM_DIRS;
 		if (
 			probePaths.some(
 				(p) =>
 					p.startsWith('/opt/homebrew/') ||
 					p.includes('/Caskroom/') ||
 					p.includes('/Cellar/')
-			)
+			) ||
+			isMacHomebrewCaskInstall(probePaths, caskroomDirs)
 		) {
 			return {
 				managedBy: 'homebrew',
@@ -616,7 +685,8 @@ export class DesktopUpdater {
 			appRoot: opts.appRoot,
 			resourcesPath: opts.resourcesPath,
 			isPackaged: opts.isPackaged,
-			isMacCodeSigned: opts.isMacCodeSigned
+			isMacCodeSigned: opts.isMacCodeSigned,
+			caskroomDirs: opts.caskroomDirs
 		});
 
 		this.runningChannel =

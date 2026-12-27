@@ -13,7 +13,7 @@
 		type WorkspaceHost
 	} from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { AgentKind, EffortLevel, ThreadDetail } from '$lib/workspace/types';
+	import type { AgentKind, EffortLevel, ThreadDetail, TurnBlock } from '$lib/workspace/types';
 	import AgentCanvas from '$lib/workspace/components/canvas/AgentCanvas.svelte';
 	import DiagramLightbox from '$lib/workspace/components/shell/DiagramLightbox.svelte';
 	import Icons from '$lib/workspace/components/shell/Icons.svelte';
@@ -209,29 +209,78 @@
 						body.decision === 'deny' || body.decision === 'cancel' ? 'denied' : 'granted';
 					const found =
 						currentDetail.pending_approvals.find((a) => a.id === approvalId) ??
-						currentDetail.turns.find((t) => t.approval?.id === approvalId)?.approval;
+						currentDetail.turns.find(
+							(t) =>
+								t.approval?.id === approvalId ||
+								(Array.isArray(t.approvals) && t.approvals.some((a) => a.id === approvalId))
+						)?.approval;
+					const resolved = found
+						? {
+								...found,
+								status: status as 'granted' | 'denied',
+								answers: body.answers ?? found.answers
+							}
+						: {
+								id: approvalId,
+								machine: SAMPLE_MACHINE_SLUG,
+								thread_id: currentDetail.id,
+								kind: 'tool_exec' as const,
+								reason: '',
+								status: status as 'granted' | 'denied',
+								created_at: new Date().toISOString()
+							};
 					currentDetail = {
 						...currentDetail,
-						turns: currentDetail.turns.map((t) =>
-							t.approval?.id === approvalId ? { ...t, approval: { ...t.approval, status } } : t
-						),
+						turns: currentDetail.turns.map((t) => {
+							const matches =
+								t.approval?.id === approvalId ||
+								(Array.isArray(t.approvals) && t.approvals.some((a) => a.id === approvalId));
+							if (!matches) return t;
+							const nextApprovals = Array.isArray(t.approvals)
+								? t.approvals.map((a) => (a.id === approvalId ? resolved : a))
+								: [resolved];
+							const seededBlocks: TurnBlock[] = Array.isArray(t.blocks)
+								? [...t.blocks]
+								: [
+										...t.steps.map((s) => ({ kind: 'step' as const, step_id: s.id })),
+										...(t.assistant_md ? [{ kind: 'text' as const, text: t.assistant_md }] : [])
+									];
+							if (!seededBlocks.some((b) => b.kind === 'approval' && b.approval_id === approvalId)) {
+								seededBlocks.push({ kind: 'approval', approval_id: approvalId });
+							}
+							const followStepId = `step-after-${approvalId}`;
+							const nextSteps = t.steps.some((s) => s.id === followStepId)
+								? t.steps
+								: [
+										...t.steps,
+										{
+											id: followStepId,
+											kind: 'write' as const,
+											label: 'Applied your answer',
+											status: 'ok' as const,
+											duration_ms: 210
+										}
+									];
+							if (!seededBlocks.some((b) => b.kind === 'step' && b.step_id === followStepId)) {
+								seededBlocks.push({ kind: 'step', step_id: followStepId });
+								seededBlocks.push({
+									kind: 'text',
+									text: 'Continued with your selection below the settled answer.'
+								});
+							}
+							return {
+								...t,
+								approval: t.approval?.id === approvalId ? resolved : t.approval,
+								approvals: nextApprovals,
+								steps: nextSteps,
+								blocks: seededBlocks
+							};
+						}),
 						pending_approvals: currentDetail.pending_approvals.filter((a) => a.id !== approvalId)
 					};
 					void workspaceStore.refreshActiveThread();
 					toast(`Recorded "${body.decision}" in showcase`);
-					return {
-						approval: found
-							? { ...found, status }
-							: {
-									id: approvalId,
-									machine: SAMPLE_MACHINE_SLUG,
-									thread_id: currentDetail.id,
-									kind: 'tool_exec',
-									reason: '',
-									status,
-									created_at: new Date().toISOString()
-								}
-					};
+					return { approval: resolved };
 				},
 				machineRequest: sampleMachineRequest,
 				connectEvents: () => ({ close() {} })

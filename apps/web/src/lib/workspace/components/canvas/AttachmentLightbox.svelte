@@ -224,7 +224,9 @@
 		max-width: 100%;
 		max-height: calc(88dvh - 72px);
 		object-fit: contain;
+		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
+		box-sizing: border-box;
 	}
 
 	.lb-unavailable {

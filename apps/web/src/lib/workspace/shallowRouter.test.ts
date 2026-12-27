@@ -202,6 +202,10 @@ describe('goals in history', () => {
 		expect(classifyHistoryTransition(log, page, page, false)).toBe('back');
 		// A link straight to the log has no page under it.
 		expect(classifyHistoryTransition(log, page, null, false)).toBe('replace');
+		// Switching from a goal in log mode to a worker and back keeps GOAL_LOG on the goal entry.
+		const worker = snap({ threadId: 'w1', goal: null });
+		expect(classifyHistoryTransition(log, worker, page, false)).toBe('push');
+		expect(classifyHistoryTransition(worker, log, log, false)).toBe('back');
 		// A draft has no thread, so no log.
 		expect(canonicalizeSnapshot(snap({ draft: true, goal: GOAL_LOG }), false).goal).toBeNull();
 	});

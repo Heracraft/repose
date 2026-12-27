@@ -129,7 +129,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
 
 COPY --from=tmux-build /out/usr/local/ /usr/local/
 COPY --from=bin --chmod=0755 guestd repose-hook repose-workspace repose-hold /usr/local/bin/
-RUN for n in repose-notify repose-ask repose-mcp repose-presence; do ln -s repose-hook "/usr/local/bin/$n"; done
+RUN for n in repose-notify repose-ask repose-mcp repose-presence repose-browser-proxy; do ln -s repose-hook "/usr/local/bin/$n"; done
 
 COPY --from=viewer . /usr/local/share/repose/desktop-viewer/
 RUN cp -r /usr/share/novnc/core /usr/share/novnc/vendor /usr/local/share/repose/desktop-viewer/

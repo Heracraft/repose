@@ -1,4 +1,5 @@
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -52,7 +53,7 @@
 		settleThreadsInBulk,
 		ThreadBulkSelect
 	} from '$lib/workspace/bulkSelect.svelte';
-	import { threadsWithoutSubagents } from '$lib/workspace/relayUi';
+	import { railChildThreads, threadsWithoutSubagents } from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { goalProgress } from '$lib/workspace/goals';
 	import { finishedGoalGroupIds, goalForGroup } from '$lib/workspace/sidebarOrg';
@@ -76,6 +77,7 @@
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let idleLimit = $state(INBOX_IDLE_INITIAL_PAGE);
 	let stoppedExpanded = $state(false);
+	let collapsedSubthreads = $state<Record<string, boolean>>({});
 	let scrollEl = $state<HTMLElement | null>(null);
 	let hasBottomOverflow = $state(false);
 
@@ -205,7 +207,60 @@
 		return 4;
 	}
 
+	let rawThreadByKey = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup map inside derived
+		const map = new Map<string, ThreadSummary>();
+		for (const t of workspaceStore.threads) map.set(threadKeyOf(t), t);
+		return map;
+	});
 	let inboxThreads = $derived(threadsWithoutSubagents(workspaceStore.threads));
+	let childrenByParent: Record<string, ThreadSummary[]> = $derived(
+		railChildThreads(workspaceStore.threads, makeThreadKey, activeThreadKey)
+	);
+
+	function isMobSubthreadsCollapsed(parentKey: string): boolean {
+		return Boolean(collapsedSubthreads[parentKey]);
+	}
+
+	function toggleMobSubthreadsCollapsed(parentKey: string): void {
+		collapsedSubthreads = {
+			...collapsedSubthreads,
+			[parentKey]: !collapsedSubthreads[parentKey]
+		};
+	}
+
+	function idleSubagentsOf(parentKey: string): ThreadSummary[] {
+		return (childrenByParent[parentKey] ?? []).filter(
+			(sub) =>
+				!sub.settled &&
+				sub.bucket !== 'settled' &&
+				sub.status !== 'working' &&
+				sub.bucket !== 'active'
+		);
+	}
+
+	async function handleSheetClearSubagents(parent: ThreadSummary): Promise<void> {
+		closeActionSheet();
+		const idle = idleSubagentsOf(threadKeyOf(parent)).filter(
+			(sub) => !workspaceStore.isThreadCachedResting(sub)
+		);
+		if (idle.length === 0) return;
+		await settleThreadsInBulk(idle.map((sub) => ({ machine: sub.machine, id: sub.id })));
+	}
+
+	function openParentFromSheet(sub: ThreadSummary): void {
+		if (!sub.parent_thread_id) return;
+		const parent = workspaceStore.threads.find(
+			(t) => t.machine === sub.machine && t.id === sub.parent_thread_id
+		);
+		closeActionSheet();
+		if (parent) {
+			openThread(parent);
+		} else {
+			void workspaceStore.selectThread(sub.machine, sub.parent_thread_id);
+			workspaceStore.mobileTab = 'chat';
+		}
+	}
 
 	function threadsForMachine(slug: string): ThreadSummary[] {
 		const raw = inboxThreads.filter(
@@ -294,6 +349,25 @@
 	);
 	let scopedGoalProgress = $derived(scopedGoal ? goalProgress(scopedGoal) : undefined);
 	let scopedGoalState = $derived(scopedGoal ? workspaceStore.goalStateOf(scopedGoal) : undefined);
+	// Compact active goals surfaced at the top of All threads and in the scope menu (UX-19).
+	let activeMobileGoals = $derived.by(() => {
+		const openKeys = new Set(allOpenThreads.map(threadKeyOf));
+		return workspaceStore.goals
+			.map((goal) => {
+				const state = workspaceStore.goalStateOf(goal);
+				const hasOpen = goal.thread_ids.some((id) => openKeys.has(makeThreadKey(goal.machine, id)));
+				return {
+					goal,
+					leadKey: makeThreadKey(goal.machine, goal.lead_thread_id),
+					name: workspaceStore.goalNameOf(goal),
+					state,
+					progress: goalProgress(goal),
+					hasOpen
+				};
+			})
+			.filter((item) => item.hasOpen || (!item.goal.finished_at && item.state.kind !== 'closed'));
+	});
+	let activeMobileGoalLeadKeys = $derived(new Set(activeMobileGoals.map((item) => item.leadKey)));
 	let actionGroupGoal = $derived(
 		actionGroupId
 			? goalForGroup(
@@ -306,11 +380,16 @@
 	let inboxAttention = $derived(
 		resolveCollapsedAttention(allOpenThreads, statusCtx, orphanApprovals.length)
 	);
-	// In its goal's scope the lead has no row: the goal's row above the list is the lead.
+	// In its goal's scope (or All threads with the active Goals section above), the lead is shown as the goal row.
 	let inboxShelves = $derived(
 		buildInboxShelves(
-			scopedLeadKey ? listThreads.filter((t) => threadKeyOf(t) !== scopedLeadKey) : listThreads,
-			statusCtx
+			scopedLeadKey
+				? listThreads.filter((t) => threadKeyOf(t) !== scopedLeadKey)
+				: scope.kind === 'all' && activeMobileGoalLeadKeys.size > 0
+					? listThreads.filter((t) => !activeMobileGoalLeadKeys.has(threadKeyOf(t)))
+					: listThreads,
+			statusCtx,
+			childrenByParent
 		)
 	);
 	let narrowed = $derived(scope.kind !== 'all');
@@ -699,29 +778,13 @@
 
 <svelte:window onkeydown={handleWindowKey} />
 
-{#snippet workingSpinner()}
-	<span class="ws-working-spinner" aria-hidden="true">
-		<svg viewBox="0 0 14 14" width="12" height="12" fill="none">
-			<circle
-				cx="7"
-				cy="7"
-				r="5"
-				stroke="currentColor"
-				stroke-width="1.85"
-				stroke-dasharray="4 3"
-				stroke-linecap="round"
-			/>
-		</svg>
-	</span>
-{/snippet}
-
 {#snippet machineGlyph(m?: Machine)}
 	{#if m}
 		<MachineStatusGlyph machine={m} snowflakeSize={11} class="mob-m-glyph" />
 	{/if}
 {/snippet}
 
-{#snippet threadStatusGlyph(thread: ThreadSummary)}
+{#snippet threadStatusGlyph(thread: ThreadSummary, hidePromotedWork = false)}
 	{@const st = resolveThreadStatus(thread, statusCtx)}
 	{#if st.held}
 		{#if st.held.needsPerson}
@@ -734,9 +797,13 @@
 	{:else if st.kind === 'failed'}
 		<span class="ws-status-dot ws-status-dot--failed" aria-hidden="true"></span>
 	{:else if st.kind === 'working'}
-		{@render workingSpinner()}
+		{#if !hidePromotedWork}
+			<WorkMark thread />
+		{/if}
 	{:else if st.kind === 'unread_done'}
 		<span class="ws-status-check" aria-hidden="true"><Icons name="check" size={12} /></span>
+	{:else if thread.is_subagent}
+		<span class="mob-trig-icon" aria-hidden="true"><Icons name="fork" size={12} /></span>
 	{:else if thread.trigger_origin}
 		<span class="mob-trig-icon" aria-hidden="true">
 			<Icons name={thread.trigger_origin.kind === 'webhook' ? 'bolt' : 'clock'} size={13} />
@@ -744,10 +811,75 @@
 	{/if}
 {/snippet}
 
+{#snippet mobSubagentRow(sub: ThreadSummary)}
+	{@const status = resolveThreadStatus(sub, statusCtx)}
+	{@const detail = resolveThreadDetailLine(sub, status)}
+	<div
+		class="mob-sub-item"
+		class:mob-sub-item--done={sub.settled}
+		data-testid="mob-subagent-row"
+	>
+		<div class="mob-sub-row-wrap">
+			<button
+				type="button"
+				class="mob-sub-row ws-interactive"
+				class:is-recede-muted={status.recede === 'muted'}
+				onclick={() => openThread(sub)}
+			>
+				<span class="mob-row-main">
+					<span class="mob-sub-status-slot" aria-hidden="true">
+						{#if status.kind === 'approval'}
+							<span class="ws-status-dot ws-status-dot--approval"></span>
+						{:else if status.kind === 'input'}
+							<span class="ws-status-dot ws-status-dot--input"></span>
+						{:else if status.kind === 'failed'}
+							<span class="ws-status-dot ws-status-dot--failed"></span>
+						{:else if status.kind === 'working'}
+							<WorkMark thread size={12} />
+						{:else if status.kind === 'unread_done'}
+							<span class="ws-status-check"><Icons name="check" size={11} /></span>
+						{:else if (sub.turn_count ?? 0) > 0}
+							<span class="mob-sub-done-mark"><Icons name="check" size={11} /></span>
+						{:else}
+							<span class="mob-sub-fork-mark"><Icons name="fork" size={11} /></span>
+						{/if}
+					</span>
+					<span class="mob-sub-title">{sub.title || 'Untitled subagent'}</span>
+					{#if status.kind !== 'idle'}
+						<span class="mob-vh">{status.label}</span>
+					{/if}
+					<span class="mob-row-trail">
+						{#if sub.subagent_role}
+							<span class="mob-sub-role">{sub.subagent_role}</span>
+						{/if}
+						{#if status.kind === 'working' && status.elapsedLabel}
+							<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
+						{:else}
+							<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
+						{/if}
+					</span>
+				</span>
+				{#if detail}
+					<span class="mob-sub-detail">{detail}</span>
+				{/if}
+			</button>
+			<button
+				type="button"
+				class="mob-row-more ws-interactive"
+				aria-label={`Subagent actions for ${sub.title || 'Untitled subagent'}`}
+				onclick={(e) => openThreadSheet(e, sub)}
+			>
+				<Icons name="more" size={14} />
+			</button>
+		</div>
+	</div>
+{/snippet}
+
 {#snippet mobThreadRow(
 	thread: ThreadSummary,
 	opts: { indent?: boolean; showMachine?: boolean; underPinnedHeader?: boolean }
 )}
+	{@const key = threadKeyOf(thread)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
 	{@const detail = resolveThreadDetailLine(thread, status)}
 	{@const m = machineBySlug(thread.machine)}
@@ -757,75 +889,110 @@
 		thread.branch && thread.branch !== 'main' && thread.branch !== 'master' ? thread.branch : ''}
 	{@const selecting = bulk.active}
 	{@const resting = selecting && workspaceStore.isThreadCachedResting(thread)}
-	{@const bulkSelected = selecting && bulk.isSelected(threadKeyOf(thread))}
-	<div
-		class="mob-row-wrap"
-		class:mob-row-wrap--done={thread.settled}
-		class:is-selecting={selecting}
-		class:is-bulk-selected={bulkSelected}
-		class:is-unselectable={resting}
-	>
-		<button
-			type="button"
-			class="mob-row ws-interactive"
-			class:mob-row--indent={opts.indent}
-			class:is-recede-muted={status.recede === 'muted'}
-			aria-pressed={selecting && !resting ? bulkSelected : undefined}
-			aria-disabled={resting ? true : undefined}
-			title={resting ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
-			onclick={(e) => handleRowClick(e, thread)}
+	{@const bulkSelected = selecting && bulk.isSelected(key)}
+	{@const subs = selecting ? [] : (childrenByParent[key] ?? [])}
+	{@const subCollapsed = subs.length > 0 && isMobSubthreadsCollapsed(key)}
+	{@const rawThread = rawThreadByKey.get(key)}
+	{@const promotedBySubagent =
+		subs.length > 0 && !subCollapsed && rawThread?.status !== 'working' && thread.status === 'working'}
+	{@const displayDetail = promotedBySubagent ? '' : detail}
+	<div class="mob-thread-group">
+		<div
+			class="mob-row-wrap"
+			class:mob-row-wrap--done={thread.settled}
+			class:mob-row-wrap--has-subs={subs.length > 0 && !subCollapsed}
+			class:is-selecting={selecting}
+			class:is-bulk-selected={bulkSelected}
+			class:is-unselectable={resting}
 		>
-			<span class="mob-row-main">
-				<span class="mob-status-slot" aria-hidden="true">
-					{@render threadStatusGlyph(thread)}
+			<button
+				type="button"
+				class="mob-row ws-interactive"
+				class:mob-row--indent={opts.indent}
+				class:is-recede-muted={status.recede === 'muted'}
+				aria-pressed={selecting && !resting ? bulkSelected : undefined}
+				aria-disabled={resting ? true : undefined}
+				title={resting ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
+				onclick={(e) => handleRowClick(e, thread)}
+			>
+				<span class="mob-row-main">
+					<span class="mob-status-slot" aria-hidden="true">
+						{@render threadStatusGlyph(thread, promotedBySubagent)}
+					</span>
+					<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
+					{#if status.kind !== 'idle'}
+						<span class="mob-vh">{status.label}</span>
+					{/if}
+					<span class="mob-row-trail">
+						{#if showPin || thread.subscribed}
+							<span class="mob-pin-mark">
+								<ThreadMarks pinned={showPin} subscribed={thread.subscribed} size={11} />
+							</span>
+						{/if}
+						{#if status.compacting}
+							<!-- The line under the title says it; the thread keeps the clock. -->
+						{:else if status.kind === 'working' && status.elapsedLabel && !promotedBySubagent}
+							<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
+						{:else}
+							<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
+						{/if}
+					</span>
 				</span>
-				<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
-				{#if status.kind !== 'idle'}
-					<span class="mob-vh">{status.label}</span>
+				{#if machineTag || branch || displayDetail}
+					<span class="mob-row-sub">
+						{#if machineTag}
+							<span class="mob-machine-tag">
+								{@render machineGlyph(m)}
+								<span>{thread.machine}</span>
+							</span>
+						{/if}
+						{#if branch}
+							<span class="mob-branch ws-mono">{branch}</span>
+						{/if}
+						{#if displayDetail}
+							<span class="mob-row-detail">{displayDetail}</span>
+						{/if}
+					</span>
 				{/if}
-				<span class="mob-row-trail">
-					{#if showPin || thread.subscribed}
-						<span class="mob-pin-mark">
-							<ThreadMarks pinned={showPin} subscribed={thread.subscribed} size={11} />
-						</span>
-					{/if}
-					{#if status.compacting}
-						<!-- The line under the title says it; the thread keeps the clock. -->
-					{:else if status.kind === 'working' && status.elapsedLabel}
-						<span class="mob-card-elapsed ws-tabular">{status.elapsedLabel}</span>
-					{:else}
-						<span class="mob-card-age ws-tabular">{status.relativeLabel}</span>
-					{/if}
-				</span>
-			</span>
-			{#if machineTag || branch || detail}
-				<span class="mob-row-sub">
-					{#if machineTag}
-						<span class="mob-machine-tag">
-							{@render machineGlyph(m)}
-							<span>{thread.machine}</span>
-						</span>
-					{/if}
-					{#if branch}
-						<span class="mob-branch ws-mono">{branch}</span>
-					{/if}
-					{#if detail}
-						<span class="mob-row-detail">{detail}</span>
-					{/if}
-				</span>
+			</button>
+			{#if !selecting && subs.length > 0}
+				<button
+					type="button"
+					class="mob-sub-toggle ws-interactive ws-tabular"
+					data-testid="mob-sub-toggle"
+					aria-expanded={!subCollapsed}
+					aria-label={subCollapsed
+						? `Show ${subs.length} ${subs.length === 1 ? 'subagent' : 'subagents'}`
+						: `Hide ${subs.length} ${subs.length === 1 ? 'subagent' : 'subagents'}`}
+					onclick={(e) => {
+						e.stopPropagation();
+						toggleMobSubthreadsCollapsed(key);
+					}}
+				>
+					<Icons name="fork" size={11} />
+					<span>{subs.length}</span>
+					<Icons name={subCollapsed ? 'chevron-right' : 'chevron-down'} size={10} />
+				</button>
 			{/if}
-		</button>
-		<button
-			type="button"
-			class="mob-row-more ws-interactive"
-			class:mob-row-more--off={selecting}
-			aria-label={`Thread actions for ${thread.title || 'Untitled thread'}`}
-			aria-hidden={selecting ? true : undefined}
-			disabled={selecting}
-			onclick={(e) => openThreadSheet(e, thread)}
-		>
-			<Icons name="more" size={15} />
-		</button>
+			<button
+				type="button"
+				class="mob-row-more ws-interactive"
+				class:mob-row-more--off={selecting}
+				aria-label={`Thread actions for ${thread.title || 'Untitled thread'}`}
+				aria-hidden={selecting ? true : undefined}
+				disabled={selecting}
+				onclick={(e) => openThreadSheet(e, thread)}
+			>
+				<Icons name="more" size={15} />
+			</button>
+		</div>
+		{#if subs.length > 0 && !subCollapsed}
+			<div class="mob-subthreads" role="group" aria-label="Subagents" data-testid="mob-subagents">
+				{#each subs as sub (threadKeyOf(sub))}
+					{@render mobSubagentRow(sub)}
+				{/each}
+			</div>
+		{/if}
 	</div>
 {/snippet}
 
@@ -873,7 +1040,7 @@
 {#snippet attentionGlyph(attention: CollapsedAttention)}
 	<span class="mob-scope-attn" role="img" aria-label={attention.label}>
 		{#if attention.kind === 'working'}
-			{@render workingSpinner()}
+			<WorkMark thread />
 		{:else if attention.kind === 'unread_done'}
 			<span class="ws-status-check"><Icons name="check" size={12} /></span>
 		{:else}
@@ -975,6 +1142,51 @@
 					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
 				</button>
 			{/if}
+			{#if !scopedGoal && scope.kind === 'all' && activeMobileGoals.length > 0}
+				<section class="mob-section" aria-label="Goals" data-testid="mob-goals-section">
+					<div class="mob-sec-head mob-sec-head--flush">
+						<span class="mob-sec-label">Goals</span>
+						<span class="mob-sec-count ws-tabular">{activeMobileGoals.length}</span>
+						<button
+							type="button"
+							class="mob-sec-all ws-interactive"
+							onclick={() => workspaceStore.openGoalList()}
+						>
+							All goals
+						</button>
+					</div>
+					<div class="mob-list">
+						{#each activeMobileGoals as item (item.leadKey)}
+							<button
+								type="button"
+								class="mob-goal-row mob-goal-row--list ws-interactive"
+								data-testid="mob-goal-item"
+								aria-label={`Open goal ${item.name}`}
+								onclick={() =>
+									workspaceStore.openGoal(item.goal.lead_thread_id, { machine: item.goal.machine })}
+							>
+								<span class="mob-goal-glyph" aria-hidden="true"><Icons name="flag" size={14} /></span>
+								<span class="mob-goal-main">
+									<span class="mob-goal-name">{item.name}</span>
+									<span
+										class="mob-goal-sub"
+										data-attention={item.state.attention ? 'true' : undefined}
+									>
+										{item.state.label}
+									</span>
+								</span>
+								{#if item.progress.label}
+									<span class="mob-goal-meta ws-tabular" data-testid="mob-goal-progress">
+										<span aria-hidden="true">{item.progress.label}</span>
+										<span class="mob-vh">{item.progress.spoken}</span>
+									</span>
+								{/if}
+								<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
+							</button>
+						{/each}
+					</div>
+				</section>
+			{/if}
 			{#if approvalsElsewhere > 0}
 				<button
 					type="button"
@@ -1025,7 +1237,7 @@
 					{/if}
 				{/if}
 
-				{#if inboxShelves.pinned.length + inboxShelves.working.length + inboxShelves.unread.length + inboxShelves.idle.length === 0 && cardApprovals.length === 0}
+				{#if inboxShelves.pinned.length + inboxShelves.working.length + inboxShelves.unread.length + inboxShelves.idle.length === 0 && cardApprovals.length === 0 && !scopedGoal && !(scope.kind === 'all' && activeMobileGoals.length > 0)}
 					<div class="mob-empty">
 						<p>{narrowed ? 'No open threads.' : 'Nothing waiting on you.'}</p>
 						<button type="button" class="mob-new-btn ws-interactive" onclick={startNewTask}>
@@ -1091,6 +1303,25 @@
 			<div class="ws-sheet-handle"></div>
 			<div class="mob-sheet-list">
 				{@render scopeRow({ kind: 'all' }, 'All threads', allOpenThreads.length, inboxAttention, {})}
+				{#if workspaceStore.goalsSupported || workspaceStore.goals.length > 0}
+					<button
+						type="button"
+						class="mob-scope-row ws-interactive"
+						data-testid="mob-scope-goals"
+						onclick={() => {
+							closeScopeMenu();
+							workspaceStore.openGoalList();
+						}}
+					>
+						<span class="mob-scope-glyph" aria-hidden="true">
+							<Icons name="flag" size={14} />
+						</span>
+						<span class="mob-scope-name">Goals</span>
+						{#if activeMobileGoals.length > 0}
+							<span class="mob-sec-count ws-tabular">{activeMobileGoals.length}</span>
+						{/if}
+					</button>
+				{/if}
 
 				<div class="mob-scope-sec">
 					<span>Groups</span>
@@ -1255,10 +1486,21 @@
 			{#if actionThread}
 				{@const tKey = threadKeyOf(actionThread)}
 				{@const isResting = workspaceStore.isThreadCachedResting(actionThread)}
+				{@const isSubagentSheet = Boolean(actionThread.is_subagent && actionThread.parent_thread_id)}
+				{@const sheetParentTitle = isSubagentSheet
+					? workspaceStore.threads.find(
+							(p) => p.machine === actionThread.machine && p.id === actionThread.parent_thread_id
+						)?.title || 'Parent thread'
+					: ''}
+				{@const sheetIdleSubCount = isSubagentSheet ? 0 : idleSubagentsOf(tKey).length}
 				{@const currentGroup = findGroupForThread(orgState.groups, tKey)}
 				<div class="mob-sheet-head">
 					<span class="mob-sheet-title">{actionThread.title || 'Untitled thread'}</span>
-					<span class="mob-sheet-sub ws-mono">{actionThread.machine}</span>
+					<span class="mob-sheet-sub ws-mono">
+						{isSubagentSheet
+							? `Subagent of ${sheetParentTitle}`
+							: actionThread.machine}
+					</span>
 				</div>
 
 				{#if sheetRenaming}
@@ -1301,52 +1543,76 @@
 							<Icons name="play" size={15} />
 							<span>{machineWakeWords(machineBySlug(actionThread.machine)).verb} &amp; open</span>
 						</button>
-
-						<div class="mob-sheet-div"></div>
-						<div class="mob-sheet-sec">Move to group</div>
-						{#each menuGroups as grp (grp.id)}
-							{@const inGroup = currentGroup?.id === grp.id}
+						{#if isSubagentSheet && actionThread.parent_thread_id}
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"
-								onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
+								onclick={() => openParentFromSheet(actionThread)}
 							>
-								<Icons name="layers" size={15} />
-								<span class="mob-sheet-ellipsis">{grp.name}</span>
-								{#if inGroup}
-									<span class="mob-sheet-check"><Icons name="check" size={15} /></span>
-								{/if}
-							</button>
-						{/each}
-						{#if currentGroup}
-							<button
-								type="button"
-								class="mob-sheet-item ws-interactive"
-								onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
-							>
-								<Icons name="x" size={15} />
-								<span>Remove from group</span>
+								<Icons name="arrow-left" size={15} />
+								<span>Open parent thread</span>
 							</button>
 						{/if}
-						<button
-							type="button"
-							class="mob-sheet-item ws-interactive"
-							onclick={() => handleSheetCreateGroupWithThread(actionThread)}
-						>
-							<Icons name="plus" size={15} />
-							<span>New group…</span>
-						</button>
+
+						{#if !isSubagentSheet}
+							<div class="mob-sheet-div"></div>
+							<div class="mob-sheet-sec">Move to group</div>
+							{#each menuGroups as grp (grp.id)}
+								{@const inGroup = currentGroup?.id === grp.id}
+								<button
+									type="button"
+									class="mob-sheet-item ws-interactive"
+									onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
+								>
+									<Icons name="layers" size={15} />
+									<span class="mob-sheet-ellipsis">{grp.name}</span>
+									{#if inGroup}
+										<span class="mob-sheet-check"><Icons name="check" size={15} /></span>
+									{/if}
+								</button>
+							{/each}
+							{#if currentGroup}
+								<button
+									type="button"
+									class="mob-sheet-item ws-interactive"
+									onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
+								>
+									<Icons name="x" size={15} />
+									<span>Remove from group</span>
+								</button>
+							{/if}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => handleSheetCreateGroupWithThread(actionThread)}
+							>
+								<Icons name="plus" size={15} />
+								<span>New group…</span>
+							</button>
+						{/if}
 					</div>
 				{:else}
 					<div class="mob-sheet-list">
-						<button
-							type="button"
-							class="mob-sheet-item ws-interactive"
-							onclick={() => handleSheetTogglePin(actionThread)}
-						>
-							<Icons name="pin" size={15} />
-							<span>{actionThread.pinned ? 'Unpin' : 'Pin'}</span>
-						</button>
+						{#if isSubagentSheet && actionThread.parent_thread_id}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => openParentFromSheet(actionThread)}
+							>
+								<Icons name="arrow-left" size={15} />
+								<span>Open parent thread</span>
+							</button>
+						{/if}
+						{#if !isSubagentSheet}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => handleSheetTogglePin(actionThread)}
+							>
+								<Icons name="pin" size={15} />
+								<span>{actionThread.pinned ? 'Unpin' : 'Pin'}</span>
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="mob-sheet-item ws-interactive"
@@ -1363,7 +1629,19 @@
 							<Icons name={actionThread.settled ? 'refresh' : 'check'} size={15} />
 							<span>{actionThread.settled ? 'Reopen' : 'Mark done'}</span>
 						</button>
-						{#if !actionThread.settled && workspaceStore.goalsSupportedOn(actionThread.machine) && !workspaceStore.goalFor(actionThread.id)}
+						{#if !isSubagentSheet && sheetIdleSubCount > 0}
+							<button
+								type="button"
+								class="mob-sheet-item ws-interactive"
+								onclick={() => void handleSheetClearSubagents(actionThread)}
+							>
+								<Icons name="check-square" size={15} />
+								<span>
+									Clear {sheetIdleSubCount === 1 ? 'finished subagent' : `${sheetIdleSubCount} finished subagents`}
+								</span>
+							</button>
+						{/if}
+						{#if !isSubagentSheet && !actionThread.settled && workspaceStore.goalsSupportedOn(actionThread.machine) && !workspaceStore.goalFor(actionThread.id)}
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"
@@ -1389,40 +1667,42 @@
 							<span>Rename</span>
 						</button>
 
-						<div class="mob-sheet-div"></div>
-						<div class="mob-sheet-sec">Move to group</div>
-						{#each menuGroups as grp (grp.id)}
-							{@const inGroup = currentGroup?.id === grp.id}
+						{#if !isSubagentSheet}
+							<div class="mob-sheet-div"></div>
+							<div class="mob-sheet-sec">Move to group</div>
+							{#each menuGroups as grp (grp.id)}
+								{@const inGroup = currentGroup?.id === grp.id}
+								<button
+									type="button"
+									class="mob-sheet-item ws-interactive"
+									onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
+								>
+									<Icons name="layers" size={15} />
+									<span class="mob-sheet-ellipsis">{grp.name}</span>
+									{#if inGroup}
+										<span class="mob-sheet-check"><Icons name="check" size={15} /></span>
+									{/if}
+								</button>
+							{/each}
+							{#if currentGroup}
+								<button
+									type="button"
+									class="mob-sheet-item ws-interactive"
+									onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
+								>
+									<Icons name="x" size={15} />
+									<span>Remove from group</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								class="mob-sheet-item ws-interactive"
-								onclick={() => handleSheetMoveThreadToGroup(tKey, inGroup ? null : grp.id)}
+								onclick={() => handleSheetCreateGroupWithThread(actionThread)}
 							>
-								<Icons name="layers" size={15} />
-								<span class="mob-sheet-ellipsis">{grp.name}</span>
-								{#if inGroup}
-									<span class="mob-sheet-check"><Icons name="check" size={15} /></span>
-								{/if}
-							</button>
-						{/each}
-						{#if currentGroup}
-							<button
-								type="button"
-								class="mob-sheet-item ws-interactive"
-								onclick={() => handleSheetMoveThreadToGroup(tKey, null)}
-							>
-								<Icons name="x" size={15} />
-								<span>Remove from group</span>
+								<Icons name="plus" size={15} />
+								<span>New group…</span>
 							</button>
 						{/if}
-						<button
-							type="button"
-							class="mob-sheet-item ws-interactive"
-							onclick={() => handleSheetCreateGroupWithThread(actionThread)}
-						>
-							<Icons name="plus" size={15} />
-							<span>New group…</span>
-						</button>
 
 						<div class="mob-sheet-div"></div>
 						<button
@@ -1814,6 +2094,36 @@
 	.mob-goal-state[data-attention='true'] {
 		color: var(--ws-status-approval);
 	}
+	.mob-goal-row--list:last-child {
+		border-bottom: 0;
+	}
+	.mob-goal-name {
+		font-weight: 500;
+		color: var(--ws-ink);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.mob-goal-sub {
+		font-size: 12px;
+		color: var(--ws-ink-2);
+	}
+	.mob-goal-sub[data-attention='true'] {
+		color: var(--ws-status-approval);
+		font-weight: 500;
+	}
+	.mob-sec-all {
+		margin-left: auto;
+		border: 0;
+		padding: 2px 4px;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
 	.mob-goal-now {
 		color: var(--ws-ink-2);
 		font-size: 13px;
@@ -1838,19 +2148,173 @@
 		background: var(--ws-canvas-bg);
 	}
 
+	.mob-thread-group {
+		display: flex;
+		flex-direction: column;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+	.mob-thread-group:last-child {
+		border-bottom: 0;
+	}
+
 	.mob-row-wrap {
 		display: flex;
 		align-items: center;
 		width: 100%;
 		padding-right: 10px;
 		box-sizing: border-box;
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-	.mob-row-wrap:last-child {
-		border-bottom: 0;
 	}
 	.mob-row-wrap--done {
 		opacity: 0.72;
+	}
+
+	.mob-sub-toggle {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 3px;
+		height: 24px;
+		padding: 0 7px;
+		margin-right: 2px;
+		border: 0;
+		border-radius: 9999px;
+		background: var(--ws-subthread-badge-bg);
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 11.5px;
+		font-weight: 500;
+		line-height: 1;
+		cursor: pointer;
+		flex: none;
+	}
+	.mob-sub-toggle::after {
+		content: '';
+		position: absolute;
+		inset: -10px -4px;
+	}
+	.mob-sub-toggle:active {
+		background: var(--ws-subthread-badge-bg-hover);
+		color: var(--ws-ink);
+	}
+
+	.mob-subthreads {
+		display: flex;
+		flex-direction: column;
+		margin: 0 12px 10px 22px;
+		padding: 3px 2px 3px 12px;
+		border-radius: 8px;
+		background: var(--ws-subthread-bg);
+	}
+	.mob-sub-item {
+		position: relative;
+		padding-left: 11px;
+	}
+	.mob-sub-item::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 0;
+		bottom: 0;
+		width: 1.5px;
+		background: var(--ws-subthread-rail);
+	}
+	.mob-sub-item:last-child::before {
+		display: none;
+	}
+	.mob-sub-item::after {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 0;
+		width: 10px;
+		height: 22px;
+		border-left: 1.5px solid var(--ws-subthread-rail);
+		border-bottom: 1.5px solid var(--ws-subthread-rail);
+		border-bottom-left-radius: 6px;
+		box-sizing: border-box;
+		pointer-events: none;
+	}
+	.mob-sub-item--done {
+		opacity: 0.72;
+	}
+	.mob-sub-row-wrap {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		min-width: 0;
+	}
+	.mob-sub-row {
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		gap: 2px;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: 44px;
+		padding: 6px 4px 6px 6px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mob-sub-row:active {
+		background: var(--ws-hover-canvas);
+	}
+	.mob-sub-status-slot {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 13px;
+		height: 13px;
+		flex: none;
+	}
+	.mob-sub-done-mark,
+	.mob-sub-fork-mark {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+		opacity: 0.78;
+	}
+	.mob-sub-title {
+		flex: 1 1 auto;
+		min-width: 0;
+		font-size: 13.5px;
+		line-height: 18px;
+		font-weight: 500;
+		color: var(--ws-ink);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.mob-sub-row.is-recede-muted .mob-sub-title {
+		font-weight: 400;
+		color: var(--ws-ink-2);
+	}
+	.mob-sub-role {
+		flex: none;
+		max-width: 72px;
+		padding: 1px 5px;
+		border-radius: 4px;
+		background: var(--ws-subthread-badge-bg);
+		color: var(--ws-ink-3);
+		font-size: 11px;
+		line-height: 14px;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.mob-sub-detail {
+		padding-left: 21px;
+		font-size: 12px;
+		line-height: 16px;
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
 	}
 
 	.mob-row {

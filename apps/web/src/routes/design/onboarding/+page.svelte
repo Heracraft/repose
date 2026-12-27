@@ -20,6 +20,7 @@
 	import MachineCard from '$lib/components/project/MachineCard.svelte';
 	import DetailsList from '$lib/components/project/DetailsList.svelte';
 	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
+	import { parseDesktopOs } from '$lib/desktopDownload';
 	import {
 		initialStep,
 		parseMode,
@@ -168,6 +169,7 @@
 	{mode}
 	bind:step
 	slug={project.slug}
+	desktopOs={parseDesktopOs(query.get('os'))}
 	secondaryLabel={query.has('trial') ? 'Connect GitHub for a free trial' : undefined}
 	secondaryHref={query.has('trial') ? '/connectors/connect/github?return=/workspace' : undefined}
 	onquickstart={() => (said = 'Open the new machine form')}

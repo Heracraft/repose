@@ -44,6 +44,7 @@ vi.mock('svelte-sonner', () => ({
 	}
 }));
 
+import { toast } from 'svelte-sonner';
 import { bindWorkspaceShortcuts } from '$lib/workspace/shortcuts';
 import ApprovalCard from './ApprovalCard.svelte';
 import { clearQuestionDraft } from './QuestionCard.svelte';
@@ -125,43 +126,57 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 		clearQuestionDraft('apr-q-draft');
 		clearQuestionDraft('apr-q-kb');
 		clearQuestionDraft('apr-q-inflight');
+		clearQuestionDraft('apr-q-optional');
+		clearQuestionDraft('apr-q-skip-req');
+		clearQuestionDraft('apr-q-partial');
 	});
 
 	afterEach(() => {
 		document.body.innerHTML = '';
 	});
 
-	it('renders multi-question stepper, recommended badge, descriptions, multi-select + Other auto-focus, and submits structured answers', async () => {
+	it('defaults multi-question primary action to Next, promotes to Submit answers once complete, and submits structured answers', async () => {
 		const approval = makeQuestionnaire();
 		const { target, unmount: cleanup } = mountApproval(approval);
 
 		expect(target.querySelector('[data-approval-kind="questionnaire"]')).not.toBeNull();
-		expect(target.textContent).toContain('agy asks');
+		expect(target.textContent).toContain('Antigravity asks');
 		expect(target.textContent).toContain('Question 1 of 2');
 		expect(target.textContent).toContain('Which database should we target?');
 		expect(target.textContent).toContain('Recommended');
 		expect(target.textContent).toContain('Primary relational store');
 
-		const submitBtn = Array.from(target.querySelectorAll('button')).find((b) =>
-			b.textContent?.includes('Submit answers')
-		)!;
-		expect(submitBtn.disabled).toBe(true);
+		// On Q1, footer shows Next (quiet secondary until Q1 is answered) and never Submit answers.
+		const findBtn = (label: string) =>
+			Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === label);
+		expect(findBtn('Submit answers')).toBeUndefined();
+		expect(findBtn('Back')).toBeUndefined();
+		const nextBtn = findBtn('Next')!;
+		expect(nextBtn).toBeDefined();
+		expect(nextBtn.disabled).toBe(false);
+		expect(nextBtn.classList.contains('q-btn--secondary')).toBe(true);
 
-		// Pick option 1 (Postgres) on Q1.
+		// Pick option 1 (Postgres) on Q1: Next lights up as solid primary (still does not submit).
 		const radios = target.querySelectorAll<HTMLButtonElement>('[role="radio"]');
 		expect(radios.length).toBe(3); // Postgres, SQLite, Other…
 		radios[0].click();
 		flushSync();
 		expect(radios[0].getAttribute('aria-checked')).toBe('true');
-		expect(submitBtn.disabled).toBe(false); // q1 is required, q2 is optional
+		expect(findBtn('Submit answers')).toBeUndefined();
+		expect(nextBtn.classList.contains('q-btn--primary')).toBe(true);
 
-		// Switch to Q2 via tablist.
-		const tabs = target.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-		expect(tabs.length).toBe(2);
-		tabs[1].click();
+		// Click Next to step to Q2 without submitting.
+		nextBtn.click();
 		flushSync();
+		expect(mockStore.submitQuestionnaire).not.toHaveBeenCalled();
 		expect(target.textContent).toContain('Question 2 of 2');
 		expect(target.textContent).toContain('Select one or more');
+		expect(findBtn('Back')).toBeDefined();
+
+		// On optional unanswered Q2, footer shows quiet "Skip & submit" until Q2 is answered.
+		const partialSubmit = findBtn('Skip & submit')!;
+		expect(partialSubmit).toBeDefined();
+		expect(partialSubmit.classList.contains('q-btn--secondary')).toBe(true);
 
 		// Select checkbox 1 ("Unit tests") AND activate "Other…" with auto-focus.
 		const checkboxes = target.querySelectorAll<HTMLButtonElement>('[role="checkbox"]');
@@ -182,6 +197,10 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 		otherInput!.dispatchEvent(new Event('input', { bubbles: true }));
 		flushSync();
 
+		const submitBtn = findBtn('Submit answers')!;
+		expect(submitBtn).toBeDefined();
+		expect(submitBtn.classList.contains('q-btn--primary')).toBe(true);
+
 		submitBtn.click();
 		await Promise.resolve();
 		flushSync();
@@ -192,6 +211,137 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 			q2: { selected: ['unit'], other_text: 'Load test' }
 		});
 
+		cleanup();
+	});
+
+	it('prevents premature submit on optional ACP questions, labels headerless tabs clearly, and guards double-Enter on unanswered Q2', async () => {
+		const approval = makeQuestionnaire({
+			id: 'apr-q-optional',
+			questions: [
+				{
+					id: 'q1',
+					question: 'First optional question?',
+					required: false,
+					options: [{ value: 'a', label: 'Option A' }]
+				},
+				{
+					id: 'q2',
+					question: 'Second optional question?',
+					required: false,
+					options: [{ value: 'b', label: 'Option B' }]
+				}
+			]
+		});
+		const { target, unmount: cleanup } = mountApproval(approval, true);
+		const card = target.querySelector<HTMLElement>('[data-approval-kind="questionnaire"]')!;
+
+		// Headerless ACP tabs show "Question 1" and "Question 2" rather than duplicate "1 Q1".
+		const tabs = Array.from(target.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+		expect(tabs.map((t) => t.textContent?.trim())).toEqual(['Question 1', 'Question 2']);
+
+		// Select Option A on Q1, press Cmd+Enter -> advances to Q2 instead of submitting.
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+		card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }));
+		flushSync();
+		expect(mockStore.submitQuestionnaire).not.toHaveBeenCalled();
+		expect(target.textContent).toContain('Question 2 of 2');
+
+		// Pressing Enter on unanswered optional Q2 does NOT accidentally submit partial answers.
+		card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+		await Promise.resolve();
+		flushSync();
+		expect(mockStore.submitQuestionnaire).not.toHaveBeenCalled();
+
+		// Answer Q2, go Back to Q1 -> all questions answered, so Submit answers stays available on Q1.
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+		const backBtn = Array.from(target.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Back'
+		)!;
+		backBtn.click();
+		flushSync();
+		expect(target.textContent).toContain('Question 1 of 2');
+
+		const submitBtn = Array.from(target.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Submit answers'
+		)!;
+		expect(submitBtn).toBeDefined();
+		expect(submitBtn.classList.contains('q-btn--primary')).toBe(true);
+		submitBtn.click();
+		await Promise.resolve();
+		expect(mockStore.submitQuestionnaire).toHaveBeenCalledWith('kanali', 'apr-q-optional', {
+			q1: { selected: ['a'] },
+			q2: { selected: ['b'] }
+		});
+		cleanup();
+	});
+
+	it('guides user back to an earlier unanswered required question instead of showing a dead Submit button', async () => {
+		const approval = makeQuestionnaire({
+			id: 'apr-q-skip-req',
+			questions: [
+				{
+					id: 'q1',
+					header: 'Database',
+					question: 'Database?',
+					required: true,
+					options: [{ value: 'pg', label: 'Postgres' }]
+				},
+				{
+					id: 'q2',
+					header: 'Region',
+					question: 'Region?',
+					required: true,
+					options: [{ value: 'us', label: 'US East' }]
+				}
+			]
+		});
+		const { target, unmount: cleanup } = mountApproval(approval);
+		const findBtn = (label: string) =>
+			Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === label);
+
+		// Jump to Q2 without answering Q1, then answer Q2.
+		target.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1].click();
+		flushSync();
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+
+		const jumpBtn = findBtn('Answer Q1')!;
+		expect(jumpBtn).toBeDefined();
+		expect(jumpBtn.disabled).toBe(false);
+		expect(jumpBtn.classList.contains('q-btn--primary')).toBe(true);
+
+		jumpBtn.click();
+		flushSync();
+		expect(target.textContent).toContain('Question 1 of 2');
+
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+		const submitBtn = findBtn('Submit answers')!;
+		expect(submitBtn).toBeDefined();
+		expect(submitBtn.disabled).toBe(false);
+		cleanup();
+	});
+
+	it('allows explicitly submitting partial answers on the final optional question', async () => {
+		const approval = makeQuestionnaire({ id: 'apr-q-partial' });
+		const { target, unmount: cleanup } = mountApproval(approval);
+		const findBtn = (label: string) =>
+			Array.from(target.querySelectorAll('button')).find((b) => b.textContent?.trim() === label);
+
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+		findBtn('Next')!.click();
+		flushSync();
+
+		const partialBtn = findBtn('Skip & submit')!;
+		expect(partialBtn).toBeDefined();
+		partialBtn.click();
+		await Promise.resolve();
+		expect(mockStore.submitQuestionnaire).toHaveBeenCalledWith('kanali', 'apr-q-partial', {
+			q1: { selected: ['1'] }
+		});
 		cleanup();
 	});
 
@@ -356,7 +506,7 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 		cleanup();
 	});
 
-	it('renders compact collapsed Answered summary (expandable for multi-question) and Dismissed state', () => {
+	it('renders compact collapsed Answered summary (expandable for single and multi-question) and Dismissed state', () => {
 		const answered = makeQuestionnaire({
 			status: 'granted',
 			answers: {
@@ -367,20 +517,163 @@ describe('QuestionCard (via ApprovalCard delegation)', () => {
 		const { target, unmount: cleanup } = mountApproval(answered);
 
 		expect(target.textContent).toContain('Answered');
-		expect(target.textContent).toContain('Database: Postgres');
-		expect(target.textContent).toContain('Checks: Unit tests, Lint');
+		expect(target.textContent).toContain('Database: Postgres · Checks: Unit tests, Lint');
 
 		const toggle = target.querySelector<HTMLButtonElement>('.q-settled-toggle')!;
 		expect(toggle.getAttribute('aria-expanded')).toBe('false');
 		toggle.click();
 		flushSync();
 		expect(toggle.getAttribute('aria-expanded')).toBe('true');
-		expect(target.querySelector('dl.q-settled-list')).not.toBeNull();
+		expect(toggle.textContent).toContain('2 questions');
+		const list = target.querySelector('dl.q-settled-list')!;
+		expect(list).not.toBeNull();
+		expect(list.textContent).toContain('Which database should we target?');
+		expect(list.textContent).toContain('Postgres');
+		expect(list.textContent).toContain('Which verification checks should run?');
+		expect(list.textContent).toContain('Unit tests, Lint');
 		cleanup();
+
+		// Single-question settled card leads with the answer and expands to reveal the full question.
+		const singleAnswered = makeQuestionnaire({
+			id: 'apr-q-single-settled',
+			status: 'granted',
+			questions: [
+				{
+					id: 'q1',
+					question: "How should /download position Repose's surfaces after the research?",
+					options: [{ value: 'lean', label: 'Lean surface hub' }]
+				}
+			],
+			answers: {
+				q1: { selected: ['lean'] }
+			}
+		});
+		const { target: tSingle, unmount: cleanupSingle } = mountApproval(singleAnswered);
+		const singleToggle = tSingle.querySelector<HTMLButtonElement>('.q-settled-toggle')!;
+		expect(singleToggle).not.toBeNull();
+		expect(singleToggle.getAttribute('aria-expanded')).toBe('false');
+		expect(singleToggle.textContent).toContain('Lean surface hub');
+		expect(singleToggle.textContent).not.toContain('How should /download position');
+		singleToggle.click();
+		flushSync();
+		expect(singleToggle.getAttribute('aria-expanded')).toBe('true');
+		expect(tSingle.querySelector('dl.q-settled-list')?.textContent).toContain(
+			"How should /download position Repose's surfaces after the research?"
+		);
+		cleanupSingle();
+
+		// Headerless multi-question settled card leads with answers instead of 60-char question prefixes.
+		const headerlessMulti = makeQuestionnaire({
+			id: 'apr-q-headerless-settled',
+			status: 'granted',
+			questions: [
+				{
+					id: 'q1',
+					question: "How should /download position Repose's surfaces after the research?",
+					allow_other: true,
+					options: []
+				},
+				{
+					id: 'q2',
+					question: 'How should we treat the hero visual on the lean /download page?',
+					allow_other: true,
+					options: []
+				}
+			],
+			answers: {
+				q1: { other_text: 'Build both variants' },
+				q2: { other_text: 'Build both variants' }
+			}
+		});
+		const { target: tHeaderless, unmount: cleanupHeaderless } = mountApproval(headerlessMulti);
+		const hToggle = tHeaderless.querySelector<HTMLButtonElement>('.q-settled-toggle')!;
+		expect(hToggle.textContent).toContain('Build both variants');
+		expect(hToggle.textContent).toContain('2 questions');
+		expect(hToggle.textContent).not.toContain('How should /download position');
+		cleanupHeaderless();
 
 		const dismissed = makeQuestionnaire({ status: 'denied' });
 		const { target: t2, unmount: cleanup2 } = mountApproval(dismissed);
 		expect(t2.textContent).toContain('Dismissed');
+		expect(t2.querySelector('.q-settled-toggle')).toBeNull();
 		cleanup2();
+	});
+
+	it('does not throw when dock questionnaire clears on submit or cancel', async () => {
+		let current: PendingApproval | undefined = makeQuestionnaire({
+			id: 'apr-q-clear-submit',
+			questions: [
+				{
+					id: 'only',
+					header: 'Mode',
+					question: 'Pick one',
+					multi_select: false,
+					allow_other: false,
+					required: true,
+					options: [{ value: 'a', label: 'Alpha' }]
+				}
+			]
+		});
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const instance = mount(ApprovalCard, {
+			target,
+			props: {
+				get approval() {
+					return current as PendingApproval;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.submitQuestionnaire.mockImplementationOnce(async () => {
+			current = undefined;
+			unmount(instance);
+		});
+
+		target.querySelector<HTMLButtonElement>('[role="radio"]')!.click();
+		flushSync();
+		const submitBtn = Array.from(target.querySelectorAll('button')).find((b) =>
+			b.textContent?.includes('Submit answer')
+		)!;
+		submitBtn.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		target.remove();
+
+		vi.clearAllMocks();
+		let cancelCurrent: PendingApproval | undefined = makeQuestionnaire({
+			id: 'apr-q-clear-cancel'
+		});
+		const target2 = document.createElement('div');
+		document.body.appendChild(target2);
+		const instance2 = mount(ApprovalCard, {
+			target: target2,
+			props: {
+				get approval() {
+					return cancelCurrent as PendingApproval;
+				},
+				showShortcuts: false
+			}
+		});
+		flushSync();
+
+		mockStore.cancelQuestionnaire.mockImplementationOnce(async () => {
+			cancelCurrent = undefined;
+			unmount(instance2);
+		});
+
+		const dismissBtn = Array.from(target2.querySelectorAll('button')).find(
+			(b) => b.textContent?.trim() === 'Dismiss'
+		)!;
+		dismissBtn.click();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(toast.error).not.toHaveBeenCalled();
+		target2.remove();
 	});
 });

@@ -109,7 +109,7 @@ describe('updateView', () => {
 			['pacman', 'yay -Syu repose-desktop-bin'],
 			['apt', 'sudo apt update && sudo apt upgrade repose-desktop'],
 			['rpm', 'sudo dnf upgrade repose-desktop'],
-			['homebrew', 'brew upgrade --cask repose']
+			['homebrew', 'brew upgrade --cask repose-desktop']
 		]) {
 			const view = updateView(
 				status({

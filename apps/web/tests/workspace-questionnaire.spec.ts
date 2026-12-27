@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { auditWorkspaceVisualHealth } from './helpers/workspaceVisualAudit';
 
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -496,15 +497,20 @@ async function signIn(page: Page, webURL: string): Promise<void> {
 }
 
 async function captureThemePair(page: Page, shotDir: string | undefined, baseName: string): Promise<void> {
-	if (!shotDir) return;
-	fs.mkdirSync(shotDir, { recursive: true });
+	if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
 	await page.emulateMedia({ colorScheme: 'light' });
 	await page.evaluate(() => {
 		document.documentElement.classList.remove('dark');
 		document.documentElement.dataset.theme = 'light';
 	});
 	await page.waitForTimeout(120);
-	await page.screenshot({ path: path.join(shotDir, `${baseName}-light.png`) });
+	const lightFindings = await auditWorkspaceVisualHealth(page, {
+		rootSelector: '[data-approval-kind="questionnaire"]'
+	});
+	expect(lightFindings, `${baseName} light visual audit`).toEqual([]);
+	if (shotDir) {
+		await page.screenshot({ path: path.join(shotDir, `${baseName}-light.png`) });
+	}
 
 	await page.emulateMedia({ colorScheme: 'dark' });
 	await page.evaluate(() => {
@@ -512,7 +518,13 @@ async function captureThemePair(page: Page, shotDir: string | undefined, baseNam
 		document.documentElement.dataset.theme = 'dark';
 	});
 	await page.waitForTimeout(120);
-	await page.screenshot({ path: path.join(shotDir, `${baseName}-dark.png`) });
+	const darkFindings = await auditWorkspaceVisualHealth(page, {
+		rootSelector: '[data-approval-kind="questionnaire"]'
+	});
+	expect(darkFindings, `${baseName} dark visual audit`).toEqual([]);
+	if (shotDir) {
+		await page.screenshot({ path: path.join(shotDir, `${baseName}-dark.png`) });
+	}
 
 	// Restore light for subsequent interactions
 	await page.emulateMedia({ colorScheme: 'light' });
@@ -538,19 +550,32 @@ test.describe('Workspace structured questionnaire UI (I-2343)', () => {
 
 			const card = page.locator('[data-approval-kind="questionnaire"]').first();
 			await expect(card).toBeVisible({ timeout: 15_000 });
-			await expect(card).toContainText('agy asks');
+			await expect(card).toContainText('Antigravity asks');
 			await expect(card).toContainText('Question 1 of 2');
 			await expect(card).toContainText('Recommended');
 			await expect(card).toContainText('PostgreSQL 17');
 
 			// 1x Desktop Unanswered Multi-Question (Light + Dark)
+			await expect(card.getByRole('button', { name: 'Next', exact: true })).toBeVisible();
+			await expect(card.getByRole('button', { name: 'Submit answers' })).toHaveCount(0);
 			await captureThemePair(page, shotDir, 'desktop-1440-unanswered');
 
-			// Select Q1 option 1 ("PostgreSQL 17"), step to Q2, pick checkbox + Other…
+			// Select Q1 option 1 ("PostgreSQL 17") -> primary CTA stays "Next", never premature Submit.
 			await card.getByRole('radio', { name: /PostgreSQL 17/ }).click();
-			await card.getByRole('tab', { name: /Verification/ }).click();
+			await expect(card.getByRole('button', { name: 'Next', exact: true })).toHaveClass(
+				/q-btn--primary/
+			);
+			await expect(card.getByRole('button', { name: 'Submit answers' })).toHaveCount(0);
+			await captureThemePair(page, shotDir, 'desktop-1440-q1-answered-next');
+
+			// Clicking Next steps to Q2 instead of submitting.
+			await card.getByRole('button', { name: 'Next', exact: true }).click();
+			expect(h.submittedBodies.length).toBe(0);
 			await expect(card).toContainText('Question 2 of 2');
 			await expect(card).toContainText('Select one or more');
+			await expect(card.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
+			await expect(card.getByRole('button', { name: 'Skip & submit', exact: true })).toBeVisible();
+			await captureThemePair(page, shotDir, 'desktop-1440-q2-unanswered');
 
 			await card.getByRole('checkbox', { name: /Unit & race tests/ }).click();
 			await card.getByRole('checkbox', { name: /Other/ }).click();
@@ -617,9 +642,14 @@ test.describe('Workspace structured questionnaire UI (I-2343)', () => {
 
 			await captureThemePair(page, shotDir, 'mobile-390-inbox-unanswered');
 
-			// Complete multi-select + Other on mobile too
+			// Complete multi-select + Other on mobile via Next -> Back -> Submit answers
 			await mobileCard.getByRole('radio', { name: /PostgreSQL 17/ }).click();
-			await mobileCard.getByRole('tab', { name: /Verification/ }).click();
+			await expect(mobileCard.getByRole('button', { name: 'Next', exact: true })).toHaveClass(
+				/q-btn--primary/
+			);
+			await mobileCard.getByRole('button', { name: 'Next', exact: true }).click();
+			await expect(mobileCard).toContainText('Question 2 of 2');
+			await expect(mobileCard.getByRole('button', { name: 'Back', exact: true })).toBeVisible();
 			await mobileCard.getByRole('checkbox', { name: /Unit & race tests/ }).click();
 			await mobileCard.getByRole('checkbox', { name: /Other/ }).click();
 			const mobOther = mobileCard.getByRole('textbox', { name: 'Other answer' });

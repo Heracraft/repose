@@ -8,10 +8,12 @@ import {
 	goalMark,
 	goalOpens,
 	goalProgress,
+	goalSortRank,
 	goalState,
 	goalThreads,
 	goalTitle,
 	goalWaiting,
+	inferGoalRepo,
 	inlineParts,
 	isNewDecision,
 	isNewlyDone,
@@ -682,5 +684,66 @@ describe('a delegated child of a goal’s thread (I-2645)', () => {
 		const busy = [thread('lead'), thread('w1', { status: 'needs_you' }), child({ status: 'working' })];
 		expect(goalState(g(), busy).waiting).toBe(1);
 		expect(goalWaiting(g(), busy, []).asking.map((t) => t.id)).toEqual(['w1']);
+	});
+});
+
+describe('non-code verification proofs, repo inference, and attention sort', () => {
+	it('parses verified, report, and decision proofs without treating them as files', () => {
+		expect(parseProof('verified: all 42 tests passed')).toEqual({
+			kind: 'verified',
+			tag: 'verified',
+			label: 'Verified',
+			detail: 'all 42 tests passed'
+		});
+		expect(parseProof('report: benchmark summary in notes')).toMatchObject({
+			kind: 'verified',
+			tag: 'report',
+			label: 'Report',
+			detail: 'benchmark summary in notes'
+		});
+		expect(parseProof('decision: keep SQLite for local mode')).toMatchObject({
+			kind: 'verified',
+			tag: 'decision',
+			label: 'Decision',
+			detail: 'keep SQLite for local mode'
+		});
+		expect(proofOpensOutside(parseProof('verified: checked'))).toBe(false);
+	});
+
+	it('resolves bare PR proofs in stepView and goalOpens when repo is supplied', () => {
+		const prStep = step('p', 'done', { proof: '#412' });
+		const view = stepView(prStep, [], [], 'kanali', { repo: 'acme/app' });
+		expect(view.proof).toEqual({
+			kind: 'pr',
+			label: '#412',
+			number: 412,
+			href: 'https://github.com/acme/app/pull/412'
+		});
+		const opens = goalOpens({ steps: [prStep] }, 3, { repo: 'acme/app' });
+		expect(opens).toEqual([
+			{ kind: 'pr', label: 'Pull request #412', href: 'https://github.com/acme/app/pull/412' }
+		]);
+	});
+
+	it('infers GitHub repo slug from explicit option, PR URLs, or default_repo', () => {
+		const g = goal({ steps: [step('a', 'done', { proof: '#412' })] });
+		expect(inferGoalRepo(g, [], { repo: 'Heracraft/repose' })).toBe('Heracraft/repose');
+		expect(
+			inferGoalRepo(g, [thread('w1', { pr_url: 'https://github.com/acme/web/pull/9' })])
+		).toBe('acme/web');
+		expect(inferGoalRepo(g, [], { defaultRepo: '/home/dev/kanali' })).toBeUndefined();
+		expect(inferGoalRepo(g, [], { defaultRepo: 'acme/api' })).toBe('acme/api');
+	});
+
+	it('ranks open goals attention-first', () => {
+		const waiting = goalState(goal(), [thread('lead', { status: 'needs_you' })]);
+		const failed = goalState(goal(), [thread('lead', { status: 'error' })]);
+		const blocked = goalState(goal({ steps: [step('b', 'blocked')] }), [thread('lead')]);
+		const stalled = goalState(goal({ steps: [step('a', 'doing')] }), [thread('lead')]);
+		const working = goalState(goal(), [thread('lead', { status: 'working' })]);
+		const paused = goalState(goal({ paused_at: ago(1) }), [thread('lead')]);
+		const ranks = [waiting, failed, blocked, stalled, working, paused].map(goalSortRank);
+		expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+		expect(new Set(ranks).size).toBe(6);
 	});
 });

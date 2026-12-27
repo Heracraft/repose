@@ -387,12 +387,12 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 			for _, st := range turn.Steps {
 				scanStep(turn.ID, turnIdx, st)
 			}
-			if turn.Approval != nil {
-				if turn.Approval.Command != "" {
-					addFieldMatches(turn.ID, turnIdx, "tool", "", "approval", "Approval", turn.Approval.Command)
+			for _, ap := range turnApprovalList(turn) {
+				if ap.Command != "" {
+					addFieldMatches(turn.ID, turnIdx, "tool", "", "approval", "Approval", ap.Command)
 				}
-				if turn.Approval.Reason != "" {
-					addFieldMatches(turn.ID, turnIdx, "tool", "", "approval", "Approval", turn.Approval.Reason)
+				if ap.Reason != "" {
+					addFieldMatches(turn.ID, turnIdx, "tool", "", "approval", "Approval", ap.Reason)
 				}
 			}
 		}

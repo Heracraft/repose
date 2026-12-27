@@ -61,6 +61,7 @@ const (
 	EffortLow    EffortLevel = "low"
 	EffortMedium EffortLevel = "medium"
 	EffortHigh   EffortLevel = "high"
+	EffortXHigh  EffortLevel = "xhigh"
 	EffortMax    EffortLevel = "max"
 )
 
@@ -72,7 +73,9 @@ func normalizeEffort(e EffortLevel) EffortLevel {
 		return EffortMedium
 	case "high":
 		return EffortHigh
-	case "max", "xhigh":
+	case "xhigh", "extra_high", "extra-high", "extra high":
+		return EffortXHigh
+	case "max":
 		return EffortMax
 	default:
 		return EffortNone
@@ -230,13 +233,15 @@ type Compaction struct {
 	Error        string          `json:"error,omitempty"`
 }
 
-// TurnBlock records the chronological interleaving of assistant prose and tool
-// steps within a single turn. Step blocks reference Turn.Steps by StepID so
-// step updates never duplicate payloads across REST, SSE, or disk persistence.
+// TurnBlock records the chronological interleaving of assistant prose, tool
+// steps, and mid-turn approval/question cards within a single turn. Step and
+// approval blocks reference Turn.Steps / Turn.Approvals by ID so live updates
+// never duplicate payloads across REST, SSE, or disk persistence.
 type TurnBlock struct {
-	Kind   string `json:"kind"` // "text" | "step"
-	Text   string `json:"text,omitempty"`
-	StepID string `json:"step_id,omitempty"`
+	Kind       string `json:"kind"` // "text" | "step" | "approval"
+	Text       string `json:"text,omitempty"`
+	StepID     string `json:"step_id,omitempty"`
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 // PeerOrigin records structured provenance for a Workspace turn initiated by
@@ -283,7 +288,8 @@ type Turn struct {
 	OutputTokens  int64            `json:"output_tokens"`
 	ExecutedModel string           `json:"executed_model,omitempty"`
 	Agent         AgentKind        `json:"agent,omitempty"`
-	Approval      *PendingApproval `json:"approval,omitempty"`
+	Approval      *PendingApproval  `json:"approval,omitempty"`
+	Approvals     []PendingApproval `json:"approvals,omitempty"`
 	// ErrorCode names why the turn failed, when Workspace can act on it:
 	// "not_logged_in" (docs/interfaces/workspace-agent-logins.md) or
 	// "usage_limit" (docs/interfaces/workspace-usage-limits.md).
@@ -300,6 +306,7 @@ type QueuedMessage struct {
 	Effort         EffortLevel     `json:"effort,omitempty"`
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
 	PeerOrigin     *PeerOrigin     `json:"peer_origin,omitempty"`
+	Steer          bool            `json:"steer,omitempty"` // goes into the running turn as soon as the agent can take it
 	WaitForTurnEnd bool            `json:"wait_for_turn_end,omitempty"`
 	CreatedAt      string          `json:"created_at"`
 }
@@ -558,6 +565,9 @@ type AgentModelOption struct {
 	EffortLevels   []EffortLevel `json:"effort_levels,omitempty"`
 	DefaultEffort  EffortLevel   `json:"default_effort,omitempty"`
 	SupportsImages bool          `json:"supports_images,omitempty"`
+	// noEffort records an explicit "thinking: none" catalog entry so fallback
+	// capability defaults do not invent effort levels for non-thinking models.
+	noEffort bool
 }
 
 // ModelOption is an alias for AgentModelOption.
@@ -690,6 +700,18 @@ type BatchThreadsResponse struct {
 	Failed    []BatchThreadFailure `json:"failed,omitempty"`
 }
 
+// SettleSubagentsRequest settles one finished subagent (by thread_id or ws- peer id)
+// or all finished idle subagents tucked under a parent thread.
+type SettleSubagentsRequest struct {
+	ThreadID string `json:"thread_id,omitempty"`
+	All      bool   `json:"all,omitempty"`
+}
+
+type SettleSubagentsResponse struct {
+	Settled        []string `json:"settled"`
+	SkippedWorking []string `json:"skipped_working,omitempty"`
+}
+
 type ForkThreadRequest struct {
 	TurnIndex *int   `json:"turn_index,omitempty"`
 	TurnID    string `json:"turn_id,omitempty"`
@@ -698,10 +720,12 @@ type ForkThreadRequest struct {
 type SendMessageRequest struct {
 	Text           string          `json:"text"`
 	Mode           string          `json:"mode"`
+	SteerOrQueue   bool            `json:"steer_or_queue,omitempty"` // steer the running turn, or wait in the queue; never end the turn
 	Effort         EffortLevel     `json:"effort,omitempty"`
 	Mentions       []string        `json:"mentions,omitempty"`
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
 	PeerOrigin     *PeerOrigin     `json:"-"`
+	queuedID       string          // set by steerQueued: the queued message this one is
 	hold           *UsageHold      // set by continueHeld: start only while this hold stands
 	note           string          // the new turn's system note
 	taken          []string        // queued messages this one carries

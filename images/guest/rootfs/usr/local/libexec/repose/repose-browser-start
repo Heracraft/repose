@@ -28,5 +28,8 @@ exec /usr/local/bin/chromium \
   --password-store=basic \
   --hide-crash-restore-bubble \
   --disable-gpu --enable-unsafe-swiftshader \
+  --disable-backgrounding-occluded-windows \
+  --disable-background-timer-throttling \
+  --disable-renderer-backgrounding \
   --start-maximized --window-position=0,0 \
   "$@"

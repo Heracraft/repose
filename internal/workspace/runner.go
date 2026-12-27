@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -52,12 +53,11 @@ type activeRun struct {
 	consumedWithdrawn    bool // the prompt carries withdrawnMessageNote
 	compacting           bool // a manual compaction: steers wait for it
 	heldSteers           int  // steers at the head of the queue that wait for it
-
-	io     *agentIO        // the agent process of this turn, once the provider has one
-	replay *heldReplay     // set while the turn is read again from the journal (held_resume.go)
-	told   map[string]bool // what went out about this run, by id
-
-	backgroundCount int // what the person was last told runs in the background
+	steering        bool            // steerQueued is at work on this run
+	io              *agentIO        // the agent process of this turn, once the provider has one
+	replay          *heldReplay     // set while the turn is read again from the journal (held_resume.go)
+	told            map[string]bool // what went out about this run, by id
+	backgroundCount int             // what the person was last told runs in the background
 }
 
 func (a *activeRun) ownsTurn(turnID string) bool {
@@ -159,9 +159,10 @@ type ThreadRunner struct {
 	accounts                map[string]accountReport                  // account -> its usage as the agent last said
 	wakeHolds               func(ctx context.Context, next time.Time) // has something wake this daemon when the next held thread goes on
 	onTurnLimited           func(machine string, hold UsageHold)
-	goals                   map[string]*goalRecord // threadKey of the lead -> its goal
-	goalStalls              map[string]*goalStall  // threadKey of the lead -> since when nothing runs in its goal
-	goalsWatched            bool                   // the stall watch has looked once since the start
+	goals                   map[string]*goalRecord                  // threadKey of the lead -> its goal
+	goalStalls              map[string]*goalStall                   // threadKey of the lead -> since when nothing runs in its goal
+	reportedToLead          map[string]string                       // threadKey of worker -> turnID that already delivered a report to its goal lead (AX-11)
+	goalsWatched            bool                                    // the stall watch has looked once since the start
 	goalNudgeAfter          time.Duration
 	goalAlertAfter          time.Duration
 	cutAtExit               []string                                // threads the last exit cut in the middle of a turn
@@ -170,6 +171,8 @@ type ThreadRunner struct {
 	goalIO                  sync.Mutex                              // one goal file write at a time; taken before mu
 	usageReserve            func(machine string) int                // the machine's usage_reserve; nil means none
 	goalCommand             string                                  // how an agent on this machine reaches `repose-workspace goal`
+	workspaceSocket         string                                  // daemon unix socket path for REPOSE_WORKSPACE_SOCKET env injection
+	workspaceAddr           string                                  // daemon TCP listen address for REPOSE_WORKSPACE_ADDR env injection
 	goalStagger             time.Duration                           // how far apart an opened gate starts one account's threads
 	log                     *slog.Logger
 	usageReadMu             sync.Mutex // one read at a time
@@ -244,6 +247,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		holdTries:             make(map[string]int),
 		goals:                 make(map[string]*goalRecord),
 		goalStalls:            make(map[string]*goalStall),
+		reportedToLead:        make(map[string]string),
 		goalNudgeAfter:        goalNudgeAfter,
 		goalAlertAfter:        goalAlertAfter,
 		goalStagger:           holdStagger,
@@ -342,6 +346,16 @@ func (r *ThreadRunner) ReferencedAttachmentIDs() map[string]struct{} {
 				if aid := strings.TrimSpace(att.ID); aid != "" {
 					refs[aid] = struct{}{}
 				}
+			}
+		}
+	}
+	for _, rec := range r.goals {
+		if rec == nil || rec.Goal.Context == nil {
+			continue
+		}
+		for _, att := range rec.Goal.Context.Attachments {
+			if aid := strings.TrimSpace(att.ID); aid != "" {
+				refs[aid] = struct{}{}
 			}
 		}
 	}
@@ -855,8 +869,51 @@ func (r *ThreadRunner) setActiveLiveInjector(machine, threadID, turnID string, f
 	r.mu.Lock()
 	if act, ok := r.active[k]; ok && act != nil && act.ownsTurn(turnID) {
 		act.injectLive = fn
+		// Codex can answer before it is registered here.
+		if td := r.managed[k]; td != nil && fn != nil {
+			if i := turnIndexByID(td, act.turnID); i >= 0 && turnReachedAgent(td.Turns[i]) {
+				r.steerWaitingLocked(machine, threadID, act, td)
+			}
+		}
 	}
 	r.mu.Unlock()
+}
+
+// steerWaitingLocked sends the queued messages that wait to steer this run, once
+// it can take one. Output calls it, because an agent that says something has
+// read its prompt, and so does the answer to an approval.
+func (r *ThreadRunner) steerWaitingLocked(machine, threadID string, act *activeRun, td *ThreadDetail) {
+	if act == nil || act.steering || act.injectLive == nil || act.limited != nil || act.compacting || hasPendingApprovalLocked(td) ||
+		!slices.ContainsFunc(td.Queue, func(q QueuedMessage) bool { return q.Steer }) {
+		return
+	}
+	act.steering = true
+	go r.steerQueued(machine, threadID, act)
+}
+
+func (r *ThreadRunner) steerQueued(machine, threadID string, act *activeRun) {
+	k := threadKey(machine, threadID)
+	last := ""
+	for {
+		r.mu.Lock()
+		td := r.managed[k]
+		at := -1
+		if td != nil && r.active[k] == act && act.injectLive != nil && !r.closed {
+			at = slices.IndexFunc(td.Queue, func(q QueuedMessage) bool { return q.Steer })
+		}
+		if at < 0 || td.Queue[at].ID == last {
+			act.steering = false
+			r.mu.Unlock()
+			return
+		}
+		q := td.Queue[at]
+		r.mu.Unlock()
+		last = q.ID
+		_, _, _, _ = r.sendMessageWithOpts(context.Background(), machine, threadID, SendMessageRequest{
+			Text: q.Text, Mode: "steer", SteerOrQueue: true, queuedID: q.ID,
+			Effort: q.Effort, Mentions: q.Mentions, Attachments: q.Attachments,
+		}, false, false)
+	}
 }
 
 func waitingBackgroundStatusLine(bgCount int) string {
@@ -2258,8 +2315,20 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 			t.Index = i
 			t.Streaming = false
 			t.Approval = nil
+			t.Approvals = nil
 			t.Steps = cloneToolSteps(t.Steps)
-			t.Blocks = cloneSlice(t.Blocks)
+			if len(t.Blocks) > 0 {
+				kept := make([]TurnBlock, 0, len(t.Blocks))
+				for _, blk := range t.Blocks {
+					if blk.Kind == "approval" {
+						continue
+					}
+					kept = append(kept, blk)
+				}
+				t.Blocks = kept
+			} else {
+				t.Blocks = nil
+			}
 			t.EditedFiles = cloneSlice(t.EditedFiles)
 			t.Attachments = normalizeAttachmentRefs(t.Attachments)
 			endCompactionStep(runningCompactionStep(&t), CompactionStopped, 0, "")
@@ -2354,11 +2423,15 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 	return cp, nil
 }
 
-// subagentIDs returns the delegated subagent threads tucked under parentID
-// (DECISIONS I-2645).
+// subagentIDs returns the direct delegated subagent threads tucked under
+// parentID (DECISIONS I-2645).
 func (r *ThreadRunner) subagentIDs(machine, parentID string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.subagentIDsLocked(machine, parentID)
+}
+
+func (r *ThreadRunner) subagentIDsLocked(machine, parentID string) []string {
 	var ids []string
 	seen := map[string]bool{}
 	for ck, sum := range r.persistedIndex {
@@ -2373,6 +2446,92 @@ func (r *ThreadRunner) subagentIDs(machine, parentID string) []string {
 		}
 	}
 	return ids
+}
+
+// descendantSubagentIDs returns every delegated subagent nested under parentID
+// (direct children and any nested grandchildren) in breadth-first order.
+func (r *ThreadRunner) descendantSubagentIDs(machine, parentID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	visited := map[string]bool{parentID: true}
+	queue := []string{parentID}
+	var out []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, cid := range r.subagentIDsLocked(machine, cur) {
+			if visited[cid] {
+				continue
+			}
+			visited[cid] = true
+			out = append(out, cid)
+			queue = append(queue, cid)
+		}
+	}
+	return out
+}
+
+var (
+	errSubagentBadRequest = errors.New("pass a subagent thread_id or set all=true")
+	errSubagentNotFound   = errors.New("subagent not found under this parent thread")
+	errSubagentWorking    = errors.New("subagent is still working; wait for it to finish before clearing it")
+)
+
+// SettleSubagents lets a parent agent (or UI action) settle one finished
+// subagent or clear all finished idle subagents under parentID.
+func (r *ThreadRunner) SettleSubagents(ctx context.Context, machine, parentID string, req SettleSubagentsRequest) (SettleSubagentsResponse, error) {
+	if _, err := r.GetThread(ctx, machine, parentID); err != nil {
+		return SettleSubagentsResponse{}, err
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(req.ThreadID), "ws-")
+	if !req.All && target == "" {
+		return SettleSubagentsResponse{}, errSubagentBadRequest
+	}
+	descendants := r.descendantSubagentIDs(machine, parentID)
+	resp := SettleSubagentsResponse{Settled: []string{}}
+	settledTrue := true
+
+	if !req.All {
+		found := false
+		for _, cid := range descendants {
+			if cid == target {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return SettleSubagentsResponse{}, errSubagentNotFound
+		}
+		child, err := r.GetThread(ctx, machine, target)
+		if err != nil {
+			return SettleSubagentsResponse{}, err
+		}
+		if child.Status == "working" {
+			return SettleSubagentsResponse{}, errSubagentWorking
+		}
+		if !child.Settled {
+			if _, err := r.UpdateThread(ctx, machine, target, UpdateThreadRequest{Settled: &settledTrue}); err != nil {
+				return SettleSubagentsResponse{}, err
+			}
+		}
+		resp.Settled = append(resp.Settled, target)
+		return resp, nil
+	}
+
+	for _, cid := range descendants {
+		child, err := r.GetThread(ctx, machine, cid)
+		if err != nil || child.Settled {
+			continue
+		}
+		if child.Status == "working" {
+			resp.SkippedWorking = append(resp.SkippedWorking, cid)
+			continue
+		}
+		if _, err := r.UpdateThread(ctx, machine, cid, UpdateThreadRequest{Settled: &settledTrue}); err == nil {
+			resp.Settled = append(resp.Settled, cid)
+		}
+	}
+	return resp, nil
 }
 
 // DeleteThread deletes a managed thread or hides a local disk transcript cleanly.
@@ -2410,6 +2569,7 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	delete(r.titleManual, k)
 	delete(r.titleNeedsRefine, k)
 	delete(r.holdTries, k)
+	delete(r.reportedToLead, k)
 	r.deleted[k] = true
 	r.mu.Unlock()
 
@@ -2546,13 +2706,10 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 			r.triggerRelaySync()
 		}
 		if wantSettled {
-			// A parent marked done takes its idle subagents with it, as
-			// UpdateThread does for one thread (DECISIONS I-2645).
+			// A parent marked done takes its idle subagents (and any nested descendants)
+			// with it, as UpdateThread does for one thread (DECISIONS I-2645).
 			settled := true
-			for i, id := range resolvedIDs {
-				if summaries[i].IsSubagent {
-					continue
-				}
+			for _, id := range resolvedIDs {
 				for _, cid := range r.subagentIDs(machine, id) {
 					child, err := r.GetThread(ctx, machine, cid)
 					if err != nil || child.Settled || child.Status == "working" {
@@ -2746,10 +2903,18 @@ func (r *ThreadRunner) SendMessageCompact(ctx context.Context, machine, id strin
 // peer-origin turn. Returns ("waiting", nil) if a turn is already active,
 // ("delivered", nil) on dispatch, or errThreadNotFound for missing/settled threads (I-2340).
 func (r *ThreadRunner) DeliverPeerMessageIfIdle(ctx context.Context, machine, id, text string, origin *PeerOrigin) (string, error) {
+	var atts []AttachmentRef
+	if origin != nil && origin.IsSpawn {
+		if prefix, goalAtts := r.goalWorkerContextPrefix(machine, id); prefix != "" {
+			text = prefix + text
+			atts = goalAtts
+		}
+	}
 	_, _, waiting, err := r.sendMessageWithOpts(ctx, machine, id, SendMessageRequest{
-		Text:       text,
-		Mode:       "send",
-		PeerOrigin: origin,
+		Text:        text,
+		Mode:        "send",
+		Attachments: atts,
+		PeerOrigin:  origin,
 	}, false, true)
 	if err != nil {
 		return "", err
@@ -2843,6 +3008,23 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	// While its limit holds, a thread keeps new messages in the queue: sent now,
 	// the agent would refuse each of them. A steer goes through. So does a
 	// message when nobody knows how long the limit holds, unless a peer sent it.
+	//
+	// steer_or_queue (docs/interfaces/workspace-follow-ups.md) is a steer that
+	// never ends the turn. With no turn to steer it is an ordinary message.
+	soft := req.SteerOrQueue && isRunning && !req.FreshSession && !req.ApprovePlan
+	if soft {
+		mode = "steer"
+	} else if req.SteerOrQueue && !isRunning {
+		mode = "send"
+	}
+	queuedAt := -1
+	if req.queuedID != "" {
+		queuedAt = slices.IndexFunc(td.Queue, func(q QueuedMessage) bool { return q.ID == req.queuedID })
+		if queuedAt < 0 || !soft {
+			r.mu.Unlock()
+			return ThreadDetail{}, CompactMutationResponse{}, false, nil
+		}
+	}
 	held := !isRunning && req.hold == nil && req.again == nil && mode != "steer" && !req.FreshSession && !req.ApprovePlan &&
 		(holdWaits(&td.ThreadSummary) || (td.Hold.stops(threadAgent(td), td.Model) &&
 			(req.PeerOrigin != nil || parseRFC3339(td.Hold.ResetsAt).After(time.Now()))))
@@ -2871,6 +3053,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		// waits from a gate that has just opened, this one waits too, and the
 		// first of them starts now.
 		if !held && td.Hold == nil && queuedPeer(td) {
+			r.recordGoalReportToLeadLocked(td, req.PeerOrigin)
 			td.Queue = append(td.Queue, QueuedMessage{
 				ID:         "q-" + shortRandHex(4),
 				Text:       text,
@@ -2930,13 +3113,22 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		prevAct != nil &&
 		prevAct.injectLive != nil &&
 		!prevAct.compacting && // a steer waits for a manual compaction, below
-		(prevAct.limited == nil || mode == "steer") &&
+		(prevAct.limited == nil || (mode == "steer" && !soft)) &&
 		!req.FreshSession &&
 		!req.ApprovePlan &&
 		!hasPendingApprovalLocked(td) &&
 		((prevAct.waitingBackground && (mode == "send" || mode == "steer")) ||
 			mode == "steer")
+	if req.queuedID != "" && !canLiveInject {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, false, nil // it keeps its place in the queue
+	}
 	if canLiveInject {
+		var queued QueuedMessage
+		if queuedAt >= 0 {
+			queued = td.Queue[queuedAt]
+			td.Queue = append(slices.Clone(td.Queue[:queuedAt]), td.Queue[queuedAt+1:]...)
+		}
 		injectFn := prevAct.injectLive
 		prevTurnID := prevAct.turnID
 		prevWaitingBG := prevAct.waitingBackground
@@ -2983,9 +3175,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		}
 		td.Turns = append(td.Turns, newTurn)
 		td.TurnCount = len(td.Turns)
-		if req.PeerOrigin == nil && td.GoalLead == td.ID {
-			r.reopenGoalLocked(machine, id)
-		}
+		r.recordGoalReportToLeadLocked(td, req.PeerOrigin)
 		reopenSettled(&td.ThreadSummary)
 		td.Status = "working"
 		td.Bucket = BucketActive
@@ -3050,9 +3240,18 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 				tdCur.WaitingBackground = prevWaitingBG
 				tdCur.StatusLine = prevStatusLine
 			}
+			// Back to its place in the queue, which the end of the run drains. A
+			// run that is over drains nothing any more: the message is sent below.
+			if queuedAt >= 0 && r.active[k] != nil {
+				tdCur.Queue = slices.Insert(slices.Clone(tdCur.Queue), min(queuedAt, len(tdCur.Queue)), queued)
+				r.markPersistDirtyLocked(machine, id)
+				r.mu.Unlock()
+				return ThreadDetail{}, CompactMutationResponse{}, false, nil
+			}
 			r.markPersistDirtyLocked(machine, id)
 		}
 		r.mu.Unlock()
+		req.queuedID = ""
 		return r.sendMessageWithOpts(ctx, machine, id, req, wantFull, deliverIfIdle)
 	}
 
@@ -3064,7 +3263,8 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	// A steer during a manual compaction waits at the head of the queue: ending
 	// the compaction would throw its minutes away and leave the context full.
 	holdSteer := isRunning && mode == "steer" && prevAct != nil && prevAct.compacting && !req.FreshSession && !req.ApprovePlan
-	if held || isRunning && (mode == "queue" || mode == "send" || holdSteer) {
+	if held || isRunning && (mode == "queue" || mode == "send" || holdSteer || soft) {
+		r.recordGoalReportToLeadLocked(td, req.PeerOrigin)
 		qm := QueuedMessage{
 			ID:             "q-" + shortRandHex(4),
 			Text:           text,
@@ -3072,6 +3272,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 			Effort:         normalizeEffort(req.Effort),
 			Attachments:    atts,
 			PeerOrigin:     clonePeerOrigin(req.PeerOrigin),
+			Steer:          soft && !holdSteer,
 			WaitForTurnEnd: isRunning && mode == "queue" && prevAct != nil && prevAct.waitingBackground,
 			CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		}
@@ -3132,6 +3333,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	}
 
 	systemNote := req.note
+	recapGoal := false
 	if req.FreshSession {
 		r.sessionEpochs[k]++
 		delete(r.providerSessions, k)
@@ -3141,6 +3343,10 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 		r.skipPriorContext[k] = true
 		td.ContextTokens = 0
 		systemNote = "Fresh session"
+		if td.GoalLead == td.ID {
+			r.recapGoalLocked(machine, id)
+			recapGoal = true
+		}
 	}
 	if req.ApprovePlan {
 		nextMode := req.NextAccessMode
@@ -3178,9 +3384,7 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	}
 	td.Queue = dropQueued(td.Queue, taken)
 	td.Hold = nil
-	if req.PeerOrigin == nil && req.hold == nil && td.GoalLead == td.ID {
-		r.reopenGoalLocked(machine, id) // the person asked the lead for more
-	}
+	r.recordGoalReportToLeadLocked(td, req.PeerOrigin)
 	reopenSettled(&td.ThreadSummary)
 	td.Status = "working"
 	td.Bucket = BucketActive
@@ -3229,6 +3433,9 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 	initialExpectedTitle := td.Title
 	r.mu.Unlock()
 
+	if recapGoal {
+		r.saveGoal(machine, id)
+	}
 	if req.again != nil {
 		r.pruneTurnCheckpoints(machine, id, compact.Summary.Worktree, req.again.index)
 	}
@@ -3427,7 +3634,12 @@ func cutTurnsLocked(td *ThreadDetail, index int) {
 	// A tool approval goes with its turn.
 	td.PendingApprovals = slices.DeleteFunc(td.PendingApprovals, func(a PendingApproval) bool {
 		return slices.ContainsFunc(td.Turns[index:], func(t Turn) bool {
-			return t.Approval != nil && t.Approval.Kind == "tool_exec" && t.Approval.ID == a.ID
+			for _, ap := range turnApprovalList(t) {
+				if isMidTurnApprovalKind(ap.Kind) && ap.ID == a.ID {
+					return true
+				}
+			}
+			return false
 		})
 	})
 	td.Turns = append([]Turn{}, td.Turns[:index]...)
@@ -3986,6 +4198,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		td.AccessMode = *req.AccessMode
 	}
 
+	recapGoal := false
 	if agentChanged {
 		// Keep r.providerSessions[k] intact so switching providers and switching
 		// back before sending a message preserves the native CLI session.
@@ -3993,6 +4206,10 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		r.carryAllowedLocked(k)
 		td.ContextTokens = r.sessionContextTokensLocked(k, td)
 		td.Usage = r.accounts[limitAccount(threadAgent(td), td.Model)].windows
+		if td.GoalLead == td.ID {
+			r.recapGoalLocked(machine, id)
+			recapGoal = true
+		}
 	}
 	if h := td.Hold; h != nil && h.ContinuesAt != "" && !h.covers(threadAgent(td), td.Model) {
 		// The person picked an agent the limit does not stop. It starts when
@@ -4039,10 +4256,17 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	r.markPersistDirtyLocked(machine, id)
 	summary := td.ThreadSummary
 	var childSettleIDs []string
-	if req.Settled != nil && *req.Settled && !td.IsSubagent {
-		for ck, ctd := range r.managed {
-			if !r.deleted[ck] && ctd != nil && ctd.Machine == machine && ctd.IsSubagent && ctd.ParentThreadID == id && !ctd.Settled && ctd.Status != "working" {
-				childSettleIDs = append(childSettleIDs, ctd.ID)
+	if req.Settled != nil && *req.Settled {
+		for _, cid := range r.subagentIDsLocked(machine, id) {
+			ck := threadKey(machine, cid)
+			if ctd := r.managed[ck]; ctd != nil {
+				if !ctd.Settled && ctd.Status != "working" {
+					childSettleIDs = append(childSettleIDs, cid)
+				}
+				continue
+			}
+			if sum, ok := r.persistedIndex[ck]; ok && !sum.Settled && sum.Status != "working" {
+				childSettleIDs = append(childSettleIDs, cid)
 			}
 		}
 	}
@@ -4110,6 +4334,9 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		r.mu.Unlock()
 	}
 
+	if recapGoal {
+		r.saveGoal(machine, id)
+	}
 	if len(childSettleIDs) > 0 {
 		settledTrue := true
 		for _, cid := range childSettleIDs {
@@ -4436,6 +4663,15 @@ func (r *ThreadRunner) cancelThreadToolApprovalsLocked(machine, threadID string,
 					cancelled = append(cancelled, clonePendingApproval(*td.Turns[i].Approval))
 				}
 			}
+			for j := range td.Turns[i].Approvals {
+				if isMidTurnApprovalKind(td.Turns[i].Approvals[j].Kind) && td.Turns[i].Approvals[j].Status == "pending" {
+					td.Turns[i].Approvals[j].Status = "denied"
+					if !seen[td.Turns[i].Approvals[j].ID] {
+						seen[td.Turns[i].Approvals[j].ID] = true
+						cancelled = append(cancelled, clonePendingApproval(td.Turns[i].Approvals[j]))
+					}
+				}
+			}
 		}
 		if removeFromThread {
 			kept := make([]PendingApproval, 0, len(td.PendingApprovals))
@@ -4521,6 +4757,16 @@ func (r *ThreadRunner) autoApproveThreadToolApprovalsLocked(machine, threadID st
 					approved = append(approved, *td.Turns[i].Approval)
 				}
 			}
+			for j := range td.Turns[i].Approvals {
+				if td.Turns[i].Approvals[j].Kind == "tool_exec" && td.Turns[i].Approvals[j].Status == "pending" {
+					td.Turns[i].Approvals[j].Status = "granted"
+					td.Turns[i].Approvals[j].DecisionScope = "once"
+					if !seen[td.Turns[i].Approvals[j].ID] {
+						seen[td.Turns[i].Approvals[j].ID] = true
+						approved = append(approved, td.Turns[i].Approvals[j])
+					}
+				}
+			}
 		}
 		otherPending := false
 		for i := range td.PendingApprovals {
@@ -4574,8 +4820,15 @@ func markToolApprovalDeniedLocked(td *ThreadDetail, approvalID string) *PendingA
 	for i := range td.Turns {
 		if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID && td.Turns[i].Approval.Status == "pending" {
 			td.Turns[i].Approval.Status = "denied"
-			cp := *td.Turns[i].Approval
+			cp := clonePendingApproval(*td.Turns[i].Approval)
 			updated = &cp
+		}
+		for j := range td.Turns[i].Approvals {
+			if td.Turns[i].Approvals[j].ID == approvalID && td.Turns[i].Approvals[j].Status == "pending" {
+				td.Turns[i].Approvals[j].Status = "denied"
+				cp := clonePendingApproval(td.Turns[i].Approvals[j])
+				updated = &cp
+			}
 		}
 	}
 	for i := range td.PendingApprovals {
@@ -5101,8 +5354,7 @@ func (r *ThreadRunner) requestQuestionnaire(
 		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
-				apCopy := clonePendingApproval(ap)
-				td.Turns[i].Approval = &apCopy
+				upsertTurnApproval(&td.Turns[i], ap, true)
 				matchedTurnIdx = i
 				break
 			}
@@ -5277,8 +5529,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
-				apCopy := clonePendingApproval(ap)
-				td.Turns[i].Approval = &apCopy
+				upsertTurnApproval(&td.Turns[i], ap, true)
 				matchedTurnIdx = i
 				break
 			}
@@ -5502,9 +5753,7 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 		}
 		matchedIdx := -1
 		for i := range td.Turns {
-			if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID {
-				cp := clonePendingApproval(apCopy)
-				td.Turns[i].Approval = &cp
+			if updateTurnApproval(&td.Turns[i], apCopy) {
 				matchedIdx = i
 			}
 		}
@@ -5530,6 +5779,7 @@ func (r *ThreadRunner) ResolveMidTurnApproval(
 			} else {
 				td.StatusLine = "Tool denied, continuing"
 			}
+			r.steerWaitingLocked(machine, pa.approval.ThreadID, r.active[tk], td)
 		}
 		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		tdPatch = buildCompactMutationLocked(td, matchedIdx)
@@ -5604,10 +5854,7 @@ func (r *ThreadRunner) handleApprovalResolved(ap PendingApproval, grant *Connect
 		return
 	}
 	for i := range td.Turns {
-		if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == ap.ID {
-			cp := clonePendingApproval(ap)
-			td.Turns[i].Approval = &cp
-		}
+		updateTurnApproval(&td.Turns[i], ap)
 		for j := range td.Turns[i].Steps {
 			if td.Turns[i].Steps[j].Kind == "grant" && td.Turns[i].Steps[j].Status == "running" {
 				if ap.Status == "granted" {
@@ -5796,6 +6043,81 @@ func (r *ThreadRunner) attachRelay(ctx context.Context, machine, threadID string
 			trackedPID = 0
 		}
 	}
+}
+
+// hasThreadWithWorktree reports whether any thread on machine recorded raw or
+// cleanAbs as its worktree path (used to fall back to repoRoot when a merged
+// worker worktree has been removed, UX-20).
+func (r *ThreadRunner) hasThreadWithWorktree(machine, raw, cleanAbs string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	match := func(wt string) bool {
+		wt = strings.TrimSpace(wt)
+		if wt == "" {
+			return false
+		}
+		if wt == raw || filepath.Clean(wt) == cleanAbs {
+			return true
+		}
+		if cleanAbs != "" && filepath.Clean(expandHome(wt)) == cleanAbs {
+			return true
+		}
+		return false
+	}
+	for k, td := range r.managed {
+		if !r.deleted[k] && td != nil && td.Machine == machine && match(td.Worktree) {
+			return true
+		}
+	}
+	for k, sum := range r.persistedIndex {
+		if !r.deleted[k] && sum.Machine == machine && match(sum.Worktree) {
+			return true
+		}
+	}
+	return false
+}
+
+// threadExtraEnvLocked builds per-thread Workspace/Goal environment variables
+// injected into spawned agent processes so `repose-workspace goal` works with
+// zero flags (AX-4, AX-5).
+func (r *ThreadRunner) threadExtraEnvLocked(td *ThreadDetail, threadID string) []string {
+	var extra []string
+	if id := strings.TrimSpace(threadID); id != "" {
+		extra = append(extra, "REPOSE_THREAD_ID="+id)
+	}
+	if td != nil && strings.TrimSpace(td.GoalLead) != "" {
+		extra = append(extra, "REPOSE_GOAL_LEAD="+strings.TrimSpace(td.GoalLead))
+	}
+	sock, addr := r.workspaceEndpointLocked()
+	if sock != "" {
+		extra = append(extra, "REPOSE_WORKSPACE_SOCKET="+sock)
+	} else if addr != "" {
+		extra = append(extra, "REPOSE_WORKSPACE_ADDR="+addr)
+	}
+	return extra
+}
+
+func (r *ThreadRunner) workspaceEndpointLocked() (socket, addr string) {
+	fields := strings.Fields(r.goalCommand)
+	for i := 0; i < len(fields)-1; i++ {
+		switch fields[i] {
+		case "--socket":
+			if v := strings.TrimSpace(fields[i+1]); v != "" {
+				return v, ""
+			}
+		case "--addr":
+			if v := strings.TrimSpace(fields[i+1]); v != "" {
+				return "", v
+			}
+		}
+	}
+	if s := strings.TrimSpace(r.workspaceSocket); s != "" {
+		return s, ""
+	}
+	if a := strings.TrimSpace(r.workspaceAddr); a != "" {
+		return "", a
+	}
+	return "", ""
 }
 
 func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef, runDone, prevDone chan struct{}, startRef *turnStartRef) {
@@ -6034,6 +6356,7 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 				spec.WorkDir = td.Worktree
 			}
 		}
+		spec.ExtraEnv = r.threadExtraEnvLocked(td, threadID)
 		r.mu.Unlock()
 
 		r.attachRelay(ctx, machine, threadID, &spec)
@@ -6375,6 +6698,7 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 				td.StatusLine = step.Label
 			}
 			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			r.steerWaitingLocked(machine, threadID, act, td)
 		}
 	}
 	r.mu.Unlock()
@@ -6540,6 +6864,7 @@ func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 		}
 		if applied {
 			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			r.steerWaitingLocked(machine, threadID, r.active[k], td)
 		}
 	}
 	r.mu.Unlock()
@@ -6763,9 +7088,6 @@ func (r *ThreadRunner) promoteQueuedLocked(k string, td *ThreadDetail, prevTop s
 		td.Turns[len(td.Turns)-1].PlanReady = false
 	}
 	td.Hold = nil
-	if msg.PeerOrigin == nil && td.GoalLead == td.ID {
-		r.reopenGoalLocked(td.Machine, td.ID)
-	}
 	reopenSettled(&td.ThreadSummary)
 	td.Status = "working"
 	td.Bucket = BucketActive
@@ -7037,6 +7359,15 @@ func cloneTurn(t Turn) Turn {
 	if t.Approval != nil {
 		ap := clonePendingApproval(*t.Approval)
 		t.Approval = &ap
+	}
+	if len(t.Approvals) > 0 {
+		aps := make([]PendingApproval, len(t.Approvals))
+		for i, ap := range t.Approvals {
+			aps[i] = clonePendingApproval(ap)
+		}
+		t.Approvals = aps
+	} else {
+		t.Approvals = nil
 	}
 	return t
 }

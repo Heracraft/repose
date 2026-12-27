@@ -17,6 +17,7 @@
 	/** A signed-in dashboard page: no Pricing, and below sm Docs and Feedback move into the Account menu (I-679, I-841). */
 	let dash = $derived(dashboard && authState.authenticated);
 	let onDocs = $derived(page.url.pathname === '/docs' || page.url.pathname.startsWith('/docs/'));
+	let onDownload = $derived(page.url.pathname === '/download');
 	/** The landing plays the mark's division once, where a visitor meets the
 	    brand; every other page shows it still, and a pointer or keyboard
 	    focus replays it anywhere (DECISIONS I-779). */
@@ -66,6 +67,13 @@
 				aria-current={onDocs ? 'page' : undefined}
 				class="{LINK} {dash ? 'max-sm:hidden' : ''}">Docs</a
 			>
+			{#if !dash}
+				<a
+					href={resolve('/download')}
+					aria-current={onDownload ? 'page' : undefined}
+					class="{LINK} hidden sm:flex">Download</a
+				>
+			{/if}
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- pricingHref() builds it with resolve(); the other two are off-site -->
 			{#if !dash}
 				<a href={pricingHref()} class={LINK}>Pricing</a>

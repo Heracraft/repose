@@ -624,7 +624,7 @@
 		{/if}
 
 		{#if loading && servers.length === 0}
-			<p class="mcp-muted-line">Loading MCP servers…</p>
+			<p class="mcp-muted-line"><span class="ws-text-shimmer">Loading MCP servers…</span></p>
 		{:else}
 			{#if userAndCustomServers.length > 0}
 				<div class="mcp-list">

@@ -18,6 +18,7 @@
   its line, and the dialog never flips to "checking" and back.
 -->
 <script lang="ts">
+	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import CopyButton from '$lib/hk/CopyButton.svelte';
 	import {
@@ -208,8 +209,8 @@
 			</p>
 		{:else if view === 'starting'}
 			<p class="al-line">
-				<span class="ws-arc-spinner" aria-hidden="true"></span>
-				<span>Getting the sign-in page…</span>
+				<WorkMark />
+				<span class="ws-text-shimmer">Getting the sign-in page…</span>
 			</p>
 		{:else if view === 'paste_code'}
 			<div class="al-open">
@@ -278,15 +279,14 @@
 			>
 			{#if opened}
 				<p class="al-hint al-wait" data-testid="agent-login-waiting">
-					<span class="ws-arc-spinner" aria-hidden="true"></span>
 					<span>We are waiting for you to sign in there</span>
 				</p>
 			{/if}
 			<p class="al-hint">We got this code from {name} when you pressed Log in.</p>
 		{:else if view === 'checking'}
 			<p class="al-line">
-				<span class="ws-arc-spinner" aria-hidden="true"></span>
-				<span>Checking the login…</span>
+				<WorkMark />
+				<span class="ws-text-shimmer">Checking the login…</span>
 			</p>
 		{:else if view === 'done'}
 			<p class="al-line al-line--ok">

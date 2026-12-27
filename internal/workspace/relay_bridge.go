@@ -1248,7 +1248,11 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 	if state == "delivered" {
 		b.server.keepWord()
 	}
-	writeJSON(w, http.StatusOK, relay.WorkspaceDeliverResponse{State: state})
+	resetHop := state == "delivered" && b.server.runner.isGoalInternalToLead(localSlug, tid, origin)
+	writeJSON(w, http.StatusOK, relay.WorkspaceDeliverResponse{State: state, ResetHop: resetHop})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
@@ -1343,12 +1347,83 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The person may have chosen who does the work of this goal. Their choice
-	// stands over the lead's: it is their account that pays.
+	// Goal worker policy (AX-1, I-2742):
+	// - Strict pinned: enforces the configured agent/model/effort on every spawn,
+	//   clearing mismatched effort if agent changed and policy has no effort.
+	// - Pool mode: dynamically allows any entry in w.Pool (and fallback when allowed);
+	//   if the caller omitted agent/model, picks the first healthy entry in w.Pool.
+	// - Default pinned (non-strict): applies only where the caller omitted agent/model/effort,
+	//   so mixed-model workflows and low-effort read subagents are honored.
+	var workerPolicyNote string
+	var strictOverride bool
 	if w := b.server.runner.goalWorkers(localSlug, strings.TrimSpace(req.FromThreadID)); w != nil {
-		req.Agent, req.Model = string(w.Agent), w.Model
-		if w.Effort != "" {
-			req.Effort = string(w.Effort)
+		origAgent := strings.ToLower(strings.TrimSpace(req.Agent))
+		origModel := strings.TrimSpace(req.Model)
+		origEffort := strings.ToLower(strings.TrimSpace(req.Effort))
+		switch w.effectiveMode() {
+		case GoalWorkerModeAuto:
+			// Dynamic across all healthy harnesses: leave caller choice intact.
+		case GoalWorkerModePool:
+			if origAgent == "" && origModel == "" && len(w.Pool) > 0 {
+				// Pick first healthy entry in the pool (skipping currently rate-limited accounts).
+				accounts := b.server.runner.Usage(localSlug)
+				chosen := w.Pool[0]
+				now := time.Now()
+				for _, entry := range w.Pool {
+					if ok, _ := accountStatusFor(accounts, entry.Agent, entry.Family, now); ok {
+						chosen = entry
+						break
+					}
+				}
+				req.Agent = string(chosen.Agent)
+				if chosen.Model != "" {
+					req.Model = chosen.Model
+				} else if chosen.Family != "" {
+					req.Model = chosen.Family
+				}
+				if origEffort == "" && chosen.Effort != "" {
+					req.Effort = string(chosen.Effort)
+				}
+			}
+		default:
+			if w.Strict {
+				req.Agent, req.Model = string(w.Agent), w.Model
+				if w.Effort != "" {
+					req.Effort = string(w.Effort)
+				} else if origAgent != "" && origAgent != string(w.Agent) {
+					req.Effort = ""
+				}
+				if (origAgent != "" && origAgent != string(w.Agent)) ||
+					(origModel != "" && origModel != w.Model) ||
+					(origEffort != "" && w.Effort != "" && origEffort != string(w.Effort)) {
+					strictOverride = true
+					workerPolicyNote = fmt.Sprintf("Goal worker policy (strict) selected %s", w.Agent)
+					if w.Model != "" {
+						workerPolicyNote += "/" + w.Model
+					}
+					if w.Effort != "" {
+						workerPolicyNote += " (" + string(w.Effort) + " effort)"
+					}
+					workerPolicyNote += "."
+				}
+			} else {
+				if origAgent == "" && origModel == "" {
+					req.Agent = string(w.Agent)
+					req.Model = w.Model
+				} else if origAgent == string(w.Agent) && origModel == "" {
+					req.Model = w.Model
+				}
+				if origEffort == "" && w.Effort != "" {
+					resolvedAgent := strings.ToLower(strings.TrimSpace(req.Agent))
+					if resolvedAgent == "" {
+						resolvedAgent = string(callerAgent)
+					}
+					callerAskedPlanSubagent := !req.TopLevel && strings.EqualFold(strings.TrimSpace(req.AccessMode), string(AccessPlan))
+					if resolvedAgent == string(w.Agent) && !callerAskedPlanSubagent {
+						req.Effort = string(w.Effort)
+					}
+				}
+			}
 		}
 	}
 
@@ -1395,10 +1470,10 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 
 	// Validate effort.
 	effortStr := strings.ToLower(strings.TrimSpace(req.Effort))
-	if effortStr != "" && effortStr != "low" && effortStr != "medium" && effortStr != "high" && effortStr != "max" {
+	if effortStr != "" && effortStr != "low" && effortStr != "medium" && effortStr != "high" && effortStr != "xhigh" && effortStr != "max" {
 		writeJSON(w, http.StatusBadRequest, relay.WorkspaceSpawnResponse{
 			Code:   "invalid_argument",
-			Reason: fmt.Sprintf("unknown effort %q; use low, medium, high, or max", req.Effort),
+			Reason: fmt.Sprintf("unknown effort %q; use low, medium, high, xhigh, or max", req.Effort),
 		})
 		return
 	}
@@ -1414,6 +1489,14 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" && callerModel != "" && callerAgent == agent {
 		model = callerModel
+	}
+	// Resolve model aliases, repair conflicting effort suffixes (e.g.
+	// gemini-4-neon-high + effort=low -> gemini-4-neon-low), and map unknown
+	// tier names (e.g. gemini-3-flash on agy) against the live discovered catalog.
+	if b.server != nil && b.server.runner != nil && b.server.runner.models != nil {
+		if snap := b.server.runner.models.Snapshot(); len(snap) > 0 {
+			model, effort = resolveSpawnModelAndEffort(snap, agent, model, effort)
+		}
 	}
 
 	// Validate and resolve workspace directory / isolated git worktree BEFORE
@@ -1572,13 +1655,27 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	b.TriggerSync()
 	b.server.keepWord()
 
+	defaultNotify := req.TopLevel && strings.TrimSpace(req.PromptHint) != "" &&
+		b.server.runner.isGoalLead(localSlug, strings.TrimSpace(req.FromThreadID))
+	if strictOverride && b.server.log != nil {
+		b.server.log.Info("goal strict worker policy applied",
+			"event", "goal_worker_policy_override",
+			"thread_id", td.ID,
+			"agent", string(td.Agent),
+			"model", td.Model,
+			"effort", string(td.Effort),
+		)
+	}
+
 	writeJSON(w, http.StatusOK, relay.WorkspaceSpawnResponse{
-		Peer:       peer,
-		SyncGen:    spawnGen,
-		Model:      td.Model,
-		AccessMode: string(td.AccessMode),
-		Dir:        td.Worktree,
-		Branch:     td.Branch,
+		Peer:          peer,
+		SyncGen:       spawnGen,
+		Model:         td.Model,
+		AccessMode:    string(td.AccessMode),
+		Dir:           td.Worktree,
+		Branch:        td.Branch,
+		DefaultNotify: defaultNotify,
+		Hint:          workerPolicyNote,
 	})
 }
 

@@ -13,7 +13,7 @@ export type GuestState =
 export type RestTier = 'paused' | 'frozen';
 export type AgentKind = 'claude' | 'codex' | 'opencode' | 'gemini' | 'agy' | 'pi';
 export type AccessMode = 'supervised' | 'full' | 'plan';
-export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type ReasoningEffort = EffortLevel;
 export type ApprovalDecision =
 	| 'grant'
@@ -25,7 +25,7 @@ export type ApprovalDecision =
 	| 'submit'
 	| 'cancel';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
-export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff' | 'commit';
+export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff' | 'commit' | 'thread';
 export type RailGroupMode = 'machine' | 'groups' | 'recent';
 export type RailSortMode = 'updated_at' | 'created_at';
 export type MobileTab = 'inbox' | 'chat' | 'preview' | 'project';
@@ -161,13 +161,46 @@ export interface GoalDecision {
 	at: string;
 	what: string;
 	why: string;
+	by?: string;
 }
 
-/** Who does the work of a goal, when the person chose it (DECISIONS I-2653). */
-export interface GoalWorkers {
+/** How a goal's lead chooses worker models (DECISIONS I-2653, I-2742). */
+export type GoalWorkerMode = 'auto' | 'pool' | 'pinned';
+
+export interface GoalWorkerPoolEntry {
 	agent: AgentKind;
+	family?: string;
 	model?: string;
 	effort?: EffortLevel;
+	label?: string;
+}
+
+/** Shared context attached to a goal and inherited by the lead and every worker (DECISIONS I-2742). */
+export interface GoalContext {
+	instructions?: string;
+	skills?: string[];
+	files?: string[];
+	attachments?: AttachmentRef[];
+	thread_ids?: string[];
+}
+
+export interface SkillOption {
+	name: string;
+	description?: string;
+	source?: 'repo' | 'user' | string;
+	path?: string;
+}
+
+/** Who does the work of a goal, when the person chose it (DECISIONS I-2653, I-2742). */
+export interface GoalWorkers {
+	mode?: GoalWorkerMode;
+	pool?: GoalWorkerPoolEntry[];
+	allow_fallback?: boolean;
+	agent?: AgentKind;
+	model?: string;
+	effort?: EffortLevel;
+	/** Enforces this pick on every spawn; when false (default), acts as the default when caller omits agent/model/effort. */
+	strict?: boolean;
 }
 
 export interface Goal {
@@ -182,9 +215,11 @@ export interface Goal {
 	decisions: GoalDecision[];
 	/** The lead, then every thread it or its threads started. */
 	thread_ids: string[];
-	/** Absent while workers take after the lead. */
+	/** Absent while workers dynamically pick across healthy installed models. */
 	workers?: GoalWorkers;
-	/** What the lead says to look at, at most 3. */
+	/** Shared instructions, skills, focus files, attachments, and reference threads. */
+	context?: GoalContext;
+	/** What the lead says to look at, at most 6. */
 	links?: GoalOpenLink[];
 	/** Said by the lead as it finishes: what it ran, and what it did not do. */
 	tested?: string;
@@ -198,6 +233,7 @@ export interface Goal {
 
 export interface StartGoalRequest {
 	text: string;
+	name?: string;
 	agent?: AgentKind;
 	model?: string;
 	effort?: EffortLevel;
@@ -205,6 +241,7 @@ export interface StartGoalRequest {
 	worktree?: string;
 	thread_id?: string;
 	workers?: GoalWorkers;
+	context?: GoalContext;
 }
 
 export interface TriggerOrigin {
@@ -313,9 +350,10 @@ export interface Compaction {
 }
 
 export interface TurnBlock {
-	kind: 'text' | 'step';
+	kind: 'text' | 'step' | 'approval';
 	text?: string;
 	step_id?: string;
+	approval_id?: string;
 }
 
 export interface PeerOrigin {
@@ -364,6 +402,7 @@ export interface Turn {
 	context_tokens: number;
 	output_tokens: number;
 	approval?: PendingApproval;
+	approvals?: PendingApproval[];
 }
 
 export interface QueuedMessage {
@@ -855,6 +894,8 @@ export interface RerunTurnRequest {
 export interface SendMessageRequest {
 	text: string;
 	mode: 'send' | 'steer' | 'interrupt' | 'queue';
+	/** Steer the running turn, or wait in the queue; never end the turn. An older daemon goes by `mode`. */
+	steer_or_queue?: boolean;
 	effort?: EffortLevel;
 	mentions?: string[];
 	attachments?: AttachmentRef[];

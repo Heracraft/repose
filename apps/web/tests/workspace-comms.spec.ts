@@ -868,16 +868,17 @@ test.describe('Workspace inline thought-style peer disclosures (I-2347)', () => 
 			await expect(page.getByRole('menuitem', { name: 'Agents' })).toHaveCount(0);
 			await page.keyboard.press('Escape');
 
-			// 7. Click peer name link (`auth-builder`) to jump straight to their Workspace thread.
+			// 7. Click peer name link (`auth-builder`) to open their Workspace thread in the 50/50 split pane.
 			await msgDisclosure.getByTestId('peer-thread-link').click();
-			await expect(page.getByTestId('peer-message-card')).toContainText('Reply from', {
+			const splitCanvas = page.getByTestId('split-thread-canvas');
+			await expect(splitCanvas.getByTestId('peer-message-card')).toContainText('Reply from', {
 				timeout: 10_000
 			});
-			await expect(page.getByTestId('peer-message-card')).toContainText('Coordinate OAuth token refresh fix');
+			await expect(splitCanvas.getByTestId('peer-message-card')).toContainText('Coordinate OAuth token refresh fix');
 			// Verify turn_ended agent_wait renders as quiet 1-line muted row, while timeout stays in WorkLogFold.
-			await expect(page.getByTestId('peer-wait-card')).toHaveCount(1);
-			await expect(page.getByTestId('peer-wait-card')).toContainText('perf-profiler');
-			await expect(page.getByTestId('peer-wait-card')).toContainText('finished turn');
+			await expect(splitCanvas.getByTestId('peer-wait-card')).toHaveCount(1);
+			await expect(splitCanvas.getByTestId('peer-wait-card')).toContainText('perf-profiler');
+			await expect(splitCanvas.getByTestId('peer-wait-card')).toContainText('finished turn');
 
 			expect(pageErrors).toEqual([]);
 		} finally {

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
@@ -45,6 +46,18 @@
 
 	function openPeerThread(): void {
 		if (!peerThreadId || !targetMachine) return;
+		if (
+			isWorkspaceFeatureEnabled('nestedThreadSplit') &&
+			typeof workspaceStore.openSideThread === 'function'
+		) {
+			workspaceStore.openSideThread(targetMachine, peerThreadId);
+		} else {
+			void workspaceStore.selectThread(targetMachine, peerThreadId);
+		}
+	}
+
+	function openPeerThreadFull(): void {
+		if (!peerThreadId || !targetMachine) return;
 		void workspaceStore.selectThread(targetMachine, peerThreadId);
 	}
 </script>
@@ -80,6 +93,7 @@
 				title={`Open ${peerName} thread`}
 				data-testid="peer-thread-link"
 				onclick={openPeerThread}
+				ondblclick={openPeerThreadFull}
 			>
 				{peerName}
 			</button>

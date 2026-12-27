@@ -269,6 +269,8 @@ export function isThreadDetailEquivalent(
 			Boolean(lastA.plan_approved) !== Boolean(lastB.plan_approved) ||
 			(lastA.approval?.id ?? '') !== (lastB.approval?.id ?? '') ||
 			(lastA.approval?.status ?? '') !== (lastB.approval?.status ?? '') ||
+			(lastA.approvals?.length ?? 0) !== (lastB.approvals?.length ?? 0) ||
+			(lastA.blocks?.length ?? 0) !== (lastB.blocks?.length ?? 0) ||
 			(lastA.assistant_md?.length ?? 0) !== (lastB.assistant_md?.length ?? 0) ||
 			(lastA.steps?.length ?? 0) !== (lastB.steps?.length ?? 0) ||
 			(lastA.system_note ?? '') !== (lastB.system_note ?? '') ||

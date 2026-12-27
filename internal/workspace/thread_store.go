@@ -507,9 +507,7 @@ func reconcilePersistedDetail(td *ThreadDetail) {
 	td.PendingApprovals = []PendingApproval{}
 	for i := range td.Turns {
 		turn := &td.Turns[i]
-		if turn.Approval != nil && turn.Approval.Status == "pending" {
-			turn.Approval = nil
-		}
+		reconcilePendingTurnApprovals(turn)
 		endCompactionStep(runningCompactionStep(turn), CompactionStopped, -1, "")
 		if turn.Streaming {
 			turn.Streaming = false

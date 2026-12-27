@@ -68,9 +68,6 @@
 	<div class="step-item cmp" class:is-open={open && opens} data-step-id={step.id} data-state={c.state}>
 		{#if running}
 			<div class="cmp-line cmp-live">
-				<span class="ws-work-bars" aria-hidden="true">
-					<span></span><span></span><span></span>
-				</span>
 				<span class="ws-text-shimmer">{compactionHeadline(c)}</span>
 				{#if clock}
 					<span class="cmp-num ws-tabular" data-find-ignore aria-hidden="true">{clock}</span>

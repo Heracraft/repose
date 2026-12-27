@@ -66,6 +66,7 @@ import type {
 	GitStageAction,
 	GitState,
 	Goal,
+	GoalContext,
 	GoalWorkers,
 	GoalStepState,
 	HealthResponse,
@@ -90,6 +91,7 @@ import type {
 	ScreenshotCaptureRequest,
 	ScreenshotCaptureResponse,
 	SendMessageRequest,
+	SkillOption,
 	SlashCommandOption,
 	Snapshot,
 	SseStatus,
@@ -196,6 +198,7 @@ export function normalizeTurn(turn: Turn): Turn {
 		...turn,
 		steps: coerceArray(turn.steps).map(normalizeToolStep),
 		blocks: Array.isArray(turn.blocks) ? turn.blocks : undefined,
+		approvals: Array.isArray(turn.approvals) ? turn.approvals : undefined,
 		edited_files: coerceArray(turn.edited_files),
 		attachments: Array.isArray(turn.attachments)
 			? turn.attachments.map(normalizeAttachment)
@@ -1885,13 +1888,32 @@ export async function startGoal(
 	};
 }
 
-/** Left out, `workers` stays as it is; null lets workers take after the lead. */
+/** Left out, `workers` and `context` stay as they are; null resets them. */
 export function editGoal(
 	machine: string,
 	lead: string,
-	change: { text?: string; workers?: GoalWorkers | null }
+	change: { text?: string; name?: string; workers?: GoalWorkers | null; context?: GoalContext | null }
 ): Promise<Goal> {
 	return goalWrite(machine, goalPath(machine, lead), 'PATCH', change);
+}
+
+/** Portable repo and user skills installed on the machine for Start/Edit Goal context. */
+export async function listSkills(machine: string, signal?: AbortSignal): Promise<SkillOption[]> {
+	try {
+		const res = await machineRequest<{ skills?: unknown[] }>(
+			machine,
+			`/machines/${enc(machine)}/skills`,
+			{ signal }
+		);
+		if (!res || !Array.isArray(res.skills)) return [];
+		return res.skills.filter(
+			(s): s is SkillOption =>
+				Boolean(s && typeof s === 'object' && typeof (s as SkillOption).name === 'string')
+		);
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) return [];
+		throw err;
+	}
 }
 
 /** Everything committed in the lead's checkout since the goal began. */
