@@ -1,6 +1,6 @@
 <script lang="ts">
 	// The canonical, share and structured-data tags for prerendered public pages
-	// (DECISIONS I-2076, I-2601): crawlers read canonical + JSON-LD, and X, Slack,
+	// (DECISIONS I-2076, I-2601, I-2760): crawlers read canonical + JSON-LD, and X, Slack,
 	// LinkedIn and the rest unfurl links from og:/twitter: with static/og.png
 	// (scripts/og-image.mjs). URLs are built on ORIGIN because a prerendered
 	// page's own URL is the prerenderer's.
@@ -34,7 +34,10 @@
 	<meta property="og:image" content={image} />
 	<meta property="og:image:width" content="1200" />
 	<meta property="og:image:height" content="630" />
-	<meta property="og:image:alt" content="The repose logo" />
+	<meta
+		property="og:image:alt"
+		content="repose: Isolate agents. Automate runs. Scope cloud access. One full-stack ADE, on our cloud or your hardware."
+	/>
 	<meta name="twitter:card" content="summary_large_image" />
 	<meta name="twitter:title" content={title} />
 	<meta name="twitter:description" content={description} />
