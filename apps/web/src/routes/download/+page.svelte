@@ -9,8 +9,8 @@
 		parseDesktopOs,
 		parseMachineSlug,
 		platformTabForOs,
+		readClientUaSource,
 		refineDesktopOs,
-		type ClientUaSource,
 		type DesktopOs,
 		type DesktopPlatformTab
 	} from '$lib/desktopDownload';
@@ -50,11 +50,15 @@
 
 	onMount(() => {
 		if (typeof navigator === 'undefined') return;
-		const nav = navigator as unknown as ClientUaSource;
-		clientOs = detectDesktopOs(nav);
-		void refineDesktopOs(nav).then((refined) => {
-			clientOs = refined;
+		const src = readClientUaSource();
+		clientOs = detectDesktopOs(src);
+		let cancelled = false;
+		void refineDesktopOs(src).then((refined) => {
+			if (!cancelled) clientOs = refined;
 		});
+		return () => {
+			cancelled = true;
+		};
 	});
 
 	let effectiveOs = $derived<DesktopOs>(queryOs ?? clientOs);

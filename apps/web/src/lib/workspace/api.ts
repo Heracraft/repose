@@ -24,6 +24,7 @@ import {
 } from './hosted';
 import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
+import { ptyQuery } from './ptyQuery';
 import { daemonCan, daemonLacks, forgetDaemon, type DaemonFeature } from './daemonFeatures';
 import type { CommitProof } from './goals';
 import type {
@@ -97,6 +98,8 @@ import type {
 	SseStatus,
 	StartGoalRequest,
 	TerminalWindow,
+	WorkspaceScript,
+	DetectedScript,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
 	ThreadSearchResponse,
@@ -221,6 +224,8 @@ export function normalizeCompactMutation(
 	return {
 		summary: res.summary,
 		turn: res.turn ? normalizeTurn(res.turn) : undefined,
+		turn_id: res.turn_id,
+		step: res.step ? normalizeToolStep(res.step) : undefined,
 		queue: coerceArray(res.queue).map(normalizeQueuedMessage),
 		pending_approvals: coerceArray(res.pending_approvals)
 	};
@@ -369,6 +374,12 @@ export type WorkspaceRequestInit = RequestInit & {
 };
 
 const WRITE_REQUEST_TIMEOUT_MS = 45_000;
+/**
+ * An inline `!cmd`. The daemon ends it after 50 s and answers with what it printed
+ * (inlineShellCommandTimeout), and the hosted proxy waits 60 s: the page must not
+ * give up before either.
+ */
+export const SHELL_REQUEST_TIMEOUT_MS = 60_000;
 const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60_000;
 const ASIDE_REQUEST_TIMEOUT_MS = 65_000;
 const LIFECYCLE_REQUEST_TIMEOUT_MS = 90_000;
@@ -979,6 +990,8 @@ function parseThreadMutationResponse(machine: string, res: unknown): ThreadMutat
 			compact: applyCachedHostedImagePreviewsToMutation(machine, {
 				summary: raw.summary,
 				turn: raw.turn,
+				turn_id: raw.turn_id,
+				step: raw.step,
 				queue: coerceArray(raw.queue),
 				pending_approvals: coerceArray(raw.pending_approvals)
 			})
@@ -1576,7 +1589,8 @@ export async function runThreadShell(
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/shell?view=delta`,
 		{
 			method: 'POST',
-			body: JSON.stringify({ command })
+			body: JSON.stringify({ command }),
+			timeoutMs: SHELL_REQUEST_TIMEOUT_MS
 		}
 	);
 	return parseThreadMutationResponse(machine, res);
@@ -2650,7 +2664,7 @@ export async function getTerminals(
 
 export function createTerminal(
 	machine: string,
-	body?: { cwd?: string; name?: string }
+	body?: { cwd?: string; name?: string; command?: string }
 ): Promise<{ window: TerminalWindow }> {
 	return machineRequest<{ window: TerminalWindow }>(
 		machine,
@@ -2667,6 +2681,73 @@ export function deleteTerminal(machine: string, windowId: string): Promise<{ ok:
 		machine,
 		`/machines/${enc(machine)}/terminals/${enc(windowId)}`,
 		{ method: 'DELETE' }
+	);
+}
+
+// ---------- Scripts ----------
+
+export interface ScriptsResponse {
+	scripts: WorkspaceScript[];
+	detected: DetectedScript[];
+}
+
+/** null: the machine's daemon is from before scripts. */
+export async function getScripts(
+	machine: string,
+	worktree?: string
+): Promise<ScriptsResponse | null> {
+	if (!(await can(machine, 'scripts'))) return null;
+	const qs = worktree ? `?worktree=${encodeURIComponent(worktree)}` : '';
+	try {
+		const res = await machineRequest<ScriptsResponse>(
+			machine,
+			`/machines/${enc(machine)}/scripts${qs}`
+		);
+		if (!Array.isArray(res?.scripts)) return null; // something else answered for the route
+		return { scripts: res.scripts, detected: coerceArray(res.detected) };
+	} catch (err) {
+		if (err instanceof WorkspaceApiError && (err.status === 404 || err.status === 405)) {
+			daemonLacks(machine, 'scripts');
+			return null;
+		}
+		throw err;
+	}
+}
+
+/** Adds a script, or replaces the one with its id. */
+export async function saveScript(
+	machine: string,
+	script: Omit<WorkspaceScript, 'id'> & { id?: string },
+	worktree?: string
+): Promise<WorkspaceScript> {
+	const { id, ...body } = script;
+	const res = await machineRequest<{ script: WorkspaceScript }>(
+		machine,
+		`/machines/${enc(machine)}/scripts${id ? `/${enc(id)}` : ''}`,
+		{ method: id ? 'PUT' : 'POST', body: JSON.stringify({ ...body, worktree }) }
+	);
+	return res.script;
+}
+
+export async function deleteScript(machine: string, id: string, worktree?: string): Promise<void> {
+	const qs = worktree ? `?worktree=${encodeURIComponent(worktree)}` : '';
+	await machineRequest<{ ok: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/scripts/${enc(id)}${qs}`,
+		{ method: 'DELETE' }
+	);
+}
+
+/** Runs a script in its own window, or finds the one where it runs. */
+export function runScript(
+	machine: string,
+	id: string,
+	body: { worktree?: string; restart?: boolean }
+): Promise<{ window: TerminalWindow; already_running?: boolean }> {
+	return machineRequest<{ window: TerminalWindow; already_running?: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/scripts/${enc(id)}/run`,
+		{ method: 'POST', body: JSON.stringify(body) }
 	);
 }
 
@@ -3130,17 +3211,12 @@ export function ptyWsUrl(
 	if (hostApi?.ptyWsUrl) {
 		return hostApi.ptyWsUrl(machine, windowId, cols, rows);
 	}
-	const qs = new URLSearchParams({
-		machine,
-		window: windowId,
-		cols: String(Math.max(10, Math.floor(cols))),
-		rows: String(Math.max(4, Math.floor(rows)))
-	});
+	const qs = ptyQuery(machine, windowId, cols, rows);
 	if (workspaceMode.isHosted) {
 		const projectId = workspaceMode.projectIdForSlug(machine);
-		return apiClient.workspacePtyStreamUrl(`/v1/workspace/stream/pty?${qs.toString()}`, projectId);
+		return apiClient.workspacePtyStreamUrl(`/v1/workspace/stream/pty?${qs}`, projectId);
 	}
-	return `${wsOrigin()}/ws/v1/pty?${qs.toString()}`;
+	return `${wsOrigin()}/ws/v1/pty?${qs}`;
 }
 
 /** Mints a hosted stream ticket before returning the PTY WebSocket URL. */
@@ -3172,14 +3248,9 @@ export async function preparePtyWsUrl(
 			}
 			throw err;
 		}
-		const qs = new URLSearchParams({
-			machine,
-			window: windowId,
-			cols: String(Math.max(10, Math.floor(cols))),
-			rows: String(Math.max(4, Math.floor(rows)))
-		});
+		const qs = ptyQuery(machine, windowId, cols, rows);
 		const sep = ticket.pty_path.includes('?') ? '&' : '?';
-		return apiClient.workspacePtyStreamUrl(`${ticket.pty_path}${sep}${qs.toString()}`, projectId);
+		return apiClient.workspacePtyStreamUrl(`${ticket.pty_path}${sep}${qs}`, projectId);
 	}
 	return ptyWsUrl(machine, windowId, cols, rows);
 }
@@ -3207,6 +3278,7 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'governance.updated',
 	'git.updated',
 	'ports.updated',
+	'terminals.updated',
 	'agent_login.updated',
 	'usage.updated',
 	'goal.updated',

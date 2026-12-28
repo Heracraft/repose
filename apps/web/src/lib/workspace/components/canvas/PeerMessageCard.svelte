@@ -63,27 +63,30 @@
 		return renderMarkdown(body);
 	});
 
-	let meta = $derived.by(() => {
-		if (senderBranch) return senderBranch;
+	let receivedAt = $derived.by(() => {
 		const iso = origin.received_at || turn.created_at;
 		if (!iso) return '';
 		const d = new Date(iso);
 		if (Number.isNaN(d.getTime())) return '';
 		return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 	});
+
+	let meta = $derived(senderBranch || receivedAt);
 </script>
 
+<!-- A delegated thread's first message is its task: one row, one action. The header and the
+     subthread strip already name the parent and lead to it (DECISIONS I-2759). -->
 <PeerDisclosure
-	icon="message"
-	{verb}
-	peerName={senderName}
-	peerThreadId={senderThreadId}
+	icon={origin.is_spawn ? 'clipboard' : 'message'}
+	verb={origin.is_spawn ? 'Task brief' : verb}
+	peerName={origin.is_spawn ? '' : senderName}
+	peerThreadId={origin.is_spawn ? '' : senderThreadId}
 	{machine}
-	{meta}
+	meta={origin.is_spawn ? receivedAt : meta}
 	expandable={Boolean(renderedBody)}
 	testId="peer-message-card"
 	dataId={origin.msg_id || turn.id}
-	ariaLabel={`${verb} ${senderName}`}
+	ariaLabel={origin.is_spawn ? `Task brief from ${senderName}` : `${verb} ${senderName}`}
 >
 	{#if renderedBody}
 		<div class="ws-md">

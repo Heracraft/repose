@@ -1,925 +1,419 @@
+<!--
+  One terminal: a tmux window of the machine, drawn by xterm.js. The program runs on
+  the machine, so this view can come and go. It draws what the window has already
+  printed when it opens (docs/interfaces/workspace-terminal.md).
+-->
 <script lang="ts">
-	import type { FitAddon as FitAddonClass } from '@xterm/addon-fit';
-	import type { ITheme, Terminal as TerminalClass } from '@xterm/xterm';
+	import type { Terminal as TerminalClass } from '@xterm/xterm';
 	import { untrack } from 'svelte';
-	import { MediaQuery } from 'svelte/reactivity';
-	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
-	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import { machineWakeWords } from '$lib/workspace/machineState';
-	import type { TerminalWindow } from '$lib/workspace/types';
-	import Icons from '../shell/Icons.svelte';
-
-	type SocketState = 'idle' | 'connecting' | 'connected' | 'disconnected';
-
-	const DARK_TERM_THEME: ITheme = {
-		background: '#0E0E11',
-		foreground: '#E8E8E4',
-		cursor: '#E8E8E4',
-		cursorAccent: '#0E0E11',
-		selectionBackground: 'rgba(255, 255, 255, 0.14)',
-		selectionInactiveBackground: 'rgba(255, 255, 255, 0.08)',
-		black: '#1C1C21',
-		red: '#D97B73',
-		green: '#82B89A',
-		yellow: '#D6B372',
-		blue: '#7DA4D4',
-		magenta: '#B49ACA',
-		cyan: '#7AB3B8',
-		white: '#D4D4CE',
-		brightBlack: '#6E6E78',
-		brightRed: '#E69A93',
-		brightGreen: '#A3CEB6',
-		brightYellow: '#E5CA94',
-		brightBlue: '#A0BEE3',
-		brightMagenta: '#CBB6DC',
-		brightCyan: '#9CCACC',
-		brightWhite: '#F4F4F0'
-	};
-
-	const LIGHT_TERM_THEME: ITheme = {
-		background: '#FAF9F6',
-		foreground: '#191918',
-		cursor: '#191918',
-		cursorAccent: '#FAF9F6',
-		selectionBackground: 'rgba(24, 24, 22, 0.12)',
-		selectionInactiveBackground: 'rgba(24, 24, 22, 0.07)',
-		black: '#191918',
-		red: '#A63A32',
-		green: '#2D6A4F',
-		yellow: '#8C6218',
-		blue: '#2D5A88',
-		magenta: '#70477A',
-		cyan: '#2A6B70',
-		white: '#5C5A55',
-		brightBlack: '#78756E',
-		brightRed: '#BD463D',
-		brightGreen: '#377D5E',
-		brightYellow: '#A1721F',
-		brightBlue: '#3A6B9E',
-		brightMagenta: '#84558F',
-		brightCyan: '#347D82',
-		brightWhite: '#2B2A28'
-	};
+	import { isApplePlatform, isWorkspaceChordInTerminal } from '$lib/workspace/shortcuts';
+	import { leaveQuestionsToTmux, readTerminalTheme } from '$lib/workspace/terminalTheme';
+	import { workspaceHost } from '$lib/workspace/host';
+	import Icons, { type IconName } from '../shell/Icons.svelte';
 
 	let {
-		onClose,
-		fullWidth = false,
-		onToggleFullWidth
+		machine,
+		windowId,
+		focusNonce = 0,
+		touchKeys = false,
+		onEnded
 	}: {
-		onClose?: () => void;
-		fullWidth?: boolean;
-		onToggleFullWidth?: () => void;
+		machine: string;
+		windowId: string;
+		/** Counts up when the terminal must take the keyboard. */
+		focusNonce?: number;
+		/** Draws the keys a phone's keyboard lacks. */
+		touchKeys?: boolean;
+		/** The window's shell ended. */
+		onEnded?: (windowId: string) => void;
 	} = $props();
 
-	const mobileQuery = new MediaQuery('max-width: 767.98px');
-	const isMobile = $derived(mobileQuery.current);
+	type SocketState = 'connecting' | 'connected' | 'lost';
 
-	const machine = $derived(workspaceStore.activeMachineSlug);
-	const activeMachine = $derived(workspaceStore.activeMachine);
-	const machineName = $derived(activeMachine?.name || machine || 'Machine');
-	const isFrozen = $derived(activeMachine?.resting?.tier === 'frozen');
-	const isPaused = $derived(activeMachine?.resting?.tier === 'paused');
-	const isStopped = $derived(activeMachine?.state === 'stopped');
-	const words = $derived(machineWakeWords(activeMachine));
-	const isUnavailable = $derived(isFrozen || isPaused || isStopped);
-	const terminals = $derived(workspaceStore.terminals);
-	const termTheme = $derived<ITheme>(
-		theme.resolved === 'dark' ? DARK_TERM_THEME : LIGHT_TERM_THEME
-	);
-
-	const tabLabels = $derived.by<Record<string, string>>(() => {
-		const byBase: Record<string, { win: TerminalWindow; tail: string }[]> = {};
-		for (const win of terminals) {
-			const base = (win.name || 'shell').trim();
-			const tail = win.cwd ? (win.cwd.replace(/\/+$/, '').split('/').pop() ?? '') : '';
-			if (!byBase[base]) byBase[base] = [];
-			byBase[base].push({ win, tail });
-		}
-
-		const labels: Record<string, string> = {};
-		for (const [base, entries] of Object.entries(byBase)) {
-			if (entries.length === 1) {
-				labels[entries[0].win.id] = base;
-				continue;
-			}
-
-			const distinctTails = new Set(entries.map((e) => e.tail));
-			if (distinctTails.size === 1) {
-				entries.forEach((entry, idx) => {
-					labels[entry.win.id] = `${base} ${idx + 1}`;
-				});
-				continue;
-			}
-
-			const tailCounts: Record<string, number> = {};
-			for (const entry of entries) {
-				tailCounts[entry.tail] = (tailCounts[entry.tail] ?? 0) + 1;
-			}
-			const tailSeen: Record<string, number> = {};
-			for (const entry of entries) {
-				const showTail = Boolean(entry.tail && entry.tail !== base);
-				const stem = showTail ? `${base} · ${entry.tail}` : base;
-				if ((tailCounts[entry.tail] ?? 0) > 1) {
-					const idx = (tailSeen[entry.tail] ?? 0) + 1;
-					tailSeen[entry.tail] = idx;
-					labels[entry.win.id] = `${stem} ${idx}`;
-				} else {
-					labels[entry.win.id] = stem;
-				}
-			}
-		}
-
-		return labels;
-	});
-
-	const activeWindowId = $derived(
-		workspaceStore.activeTerminalId ??
-			terminals.find((w) => w.active)?.id ??
-			terminals[0]?.id ??
-			null
-	);
+	const RETRY_MS = [600, 1500, 4000, 8000];
+	const encoder = new TextEncoder();
+	const SCROLLBAR_PX = 7;
+	const apple = isApplePlatform();
 
 	let hostEl: HTMLDivElement | undefined = $state();
-	let tabsEl: HTMLDivElement | undefined = $state();
-	let tabsFadeLeft = $state<boolean>(false);
-	let tabsFadeRight = $state<boolean>(false);
-	let activeTerm = $state.raw<TerminalClass | undefined>(undefined);
-	let socketState = $state<SocketState>('idle');
-	let disconnectNote = $state<string>('');
-	let creatingTab = $state<boolean>(false);
-	let waking = $state<boolean>(false);
-	let reconnectNonce = $state<number>(0);
+	let term = $state.raw<TerminalClass | undefined>(undefined);
+	let socket = $state<SocketState>('connecting');
+	let lostNote = $state('');
+	/** "Connecting" shows only when it takes a while. */
+	let slow = $state(false);
+	let ctrlHeld = $state(false);
+	let send: ((data: string) => void) | null = null;
+	let reconnect: (() => void) | null = null;
 
-	let refitActive: (() => void) | null = null;
-
-	function updateTabFades(): void {
-		const el = tabsEl;
-		if (!el) {
-			tabsFadeLeft = false;
-			tabsFadeRight = false;
-			return;
-		}
-		const maxScroll = el.scrollWidth - el.clientWidth;
-		tabsFadeLeft = el.scrollLeft > 2;
-		tabsFadeRight = maxScroll - el.scrollLeft > 2;
-	}
-
-	function formatTabLabel(win: TerminalWindow): string {
-		return tabLabels[win.id] ?? (win.name || 'shell').trim();
-	}
-
-	function selectWindow(win: TerminalWindow): void {
-		workspaceStore.activeTerminalId = win.id;
-	}
-
-	function focusTerminal(): void {
-		activeTerm?.focus();
-	}
-
-	async function createShell(): Promise<void> {
-		if (creatingTab) return;
-		if (isUnavailable) {
-			await wakeAndOpenShell();
-			return;
-		}
-		creatingTab = true;
-		try {
-			await workspaceStore.createTerminalWindow({
-				cwd: workspaceStore.gitState?.active_worktree || undefined
-			});
-		} finally {
-			creatingTab = false;
-		}
-	}
-
-	async function wakeAndOpenShell(): Promise<void> {
-		if (!machine || waking) return;
-		waking = true;
-		try {
-			await workspaceStore.runLifecycle(machine, isStopped ? 'start' : 'wake');
-			await workspaceStore.refreshTerminals();
-			if (workspaceStore.terminals.length === 0) {
-				creatingTab = true;
-				try {
-					await workspaceStore.createTerminalWindow({
-						cwd: workspaceStore.gitState?.active_worktree || undefined
-					});
-				} finally {
-					creatingTab = false;
-				}
-			} else {
-				reconnectNonce += 1;
-			}
-		} finally {
-			waking = false;
-		}
-	}
-
-	async function closeShell(e: MouseEvent, windowId: string): Promise<void> {
-		e.stopPropagation();
-		await workspaceStore.closeTerminalWindow(windowId);
-	}
-
-	// Update xterm color theme live on Light <-> Dark switch without reconnecting PTY.
 	$effect(() => {
-		const nextTheme = termTheme;
-		if (activeTerm) {
-			activeTerm.options.theme = nextTheme;
-		}
-	});
-
-	// Track tab strip horizontal overflow for subtle edge fade masks.
-	$effect(() => {
-		const el = tabsEl;
-		void terminals.length;
-		void tabLabels;
-		void fullWidth;
-		void workspaceStore.inspectorFullWidth;
-		if (!el) return;
-		const raf = requestAnimationFrame(updateTabFades);
-		let ro: ResizeObserver | undefined;
-		if (typeof ResizeObserver !== 'undefined') {
-			ro = new ResizeObserver(updateTabFades);
-			ro.observe(el);
-		}
-		return () => {
-			cancelAnimationFrame(raf);
-			ro?.disconnect();
-		};
-	});
-
-	// Refit immediately when expanding or restoring Split <-> Full width.
-	$effect(() => {
-		void fullWidth;
-		void workspaceStore.inspectorFullWidth;
-		if (refitActive) {
-			refitActive();
-		}
-	});
-
-	// Connect xterm + FitAddon + PTY WebSocket for the active terminal window.
-	$effect(() => {
-		const currentMachine = machine;
-		const winId = activeWindowId;
+		void theme.resolved;
+		const t = term;
 		const el = hostEl;
-		const unavailable = isUnavailable;
-		const _nonce = reconnectNonce;
-		void _nonce;
+		if (!t || !el) return;
+		// The page's own colours change with this one: read them after it.
+		const raf = requestAnimationFrame(() => {
+			t.options.theme = readTerminalTheme(el);
+		});
+		return () => cancelAnimationFrame(raf);
+	});
 
-		if (!el || !currentMachine) return;
+	$effect(() => {
+		void focusNonce;
+		const t = term;
+		if (t && !document.querySelector('dialog[open], [data-holds-focus]')) t.focus();
+	});
 
-		if (unavailable) {
-			socketState = 'idle';
-			disconnectNote = '';
-			activeTerm = undefined;
-			refitActive = null;
-			return;
+	function copySelection(t: TerminalClass): void {
+		void navigator.clipboard?.writeText(t.getSelection()).catch(() => {});
+		t.clearSelection();
+	}
+
+	/** False leaves the key to the page or the browser. */
+	function takesKey(t: TerminalClass, e: KeyboardEvent): boolean {
+		if (isWorkspaceChordInTerminal(e, apple)) return false;
+		if (apple || !e.ctrlKey || e.altKey || e.metaKey) return true;
+		const key = e.key.toLowerCase();
+		if (key === 'v') return false; // the browser pastes
+		if (key === 'c' && t.hasSelection()) {
+			if (e.type === 'keydown') {
+				e.preventDefault();
+				copySelection(t);
+			}
+			return false;
 		}
+		return true;
+	}
 
-		if (!winId) {
-			socketState = 'idle';
-			disconnectNote = '';
-			activeTerm = undefined;
-			refitActive = null;
-			return;
-		}
+	// The xterm and its socket, for as long as this window is the one shown.
+	$effect(() => {
+		const el = hostEl;
+		const m = machine;
+		const id = windowId;
+		if (!el || !m || !id) return;
 
 		let disposed = false;
-		let term: TerminalClass | undefined;
-		let fitAddon: FitAddonClass | undefined;
 		let ws: WebSocket | undefined;
 		let ro: ResizeObserver | undefined;
-		let fitRaf = 0;
+		let fit: (() => void) | undefined;
+		let raf = 0;
+		let retry = 0;
+		let retryTimer: ReturnType<typeof setTimeout> | undefined;
+		let slowTimer: ReturnType<typeof setTimeout> | undefined;
+		let ackTimer: ReturnType<typeof setTimeout> | undefined;
+		/**
+		 * What this one socket is. pane is true once its daemon has said {"type":"pane"}.
+		 * Before that, and on a daemon that never says it, only keys and resize may go out:
+		 * a daemon from before the word types any other message into the shell.
+		 */
+		let link = { pane: false, drawn: 0 };
+		/** Typed before the socket was open. */
+		let early = '';
+		let t: TerminalClass | undefined;
+		/** Set while the pane keeps a size of its own, which a laptop chose. */
+		let paneSize = false;
 
-		socketState = 'connecting';
-		disconnectNote = '';
+		const say = (msg: object) => {
+			if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+		};
+		const ack = () => {
+			ackTimer = undefined;
+			if (link.pane && link.drawn > 0) say({ type: 'ack', bytes: link.drawn });
+			link.drawn = 0;
+		};
+		const unlink = () => {
+			clearTimeout(ackTimer);
+			ackTimer = undefined;
+			link = { pane: false, drawn: 0 };
+		};
+		const draw = (data: Uint8Array) => {
+			const from = link;
+			t?.write(data, () => {
+				// Drawn for a socket that is gone, or for a daemon that counts nothing.
+				if (from !== link || !link.pane) return;
+				link.drawn += data.length;
+				if (link.drawn > 64 * 1024) {
+					clearTimeout(ackTimer);
+					ack();
+				} else ackTimer ??= setTimeout(ack, 100);
+			});
+		};
 
-		const encoder = new TextEncoder();
+		const connect = async () => {
+			socket = 'connecting';
+			unlink();
+			clearTimeout(slowTimer);
+			slowTimer = setTimeout(() => (slow = true), 400);
+			try {
+				const url = await api.preparePtyWsUrl(m, id, t!.cols, t!.rows);
+				if (disposed) return;
+				ws = new WebSocket(url);
+			} catch (err) {
+				lose(err instanceof api.WorkspaceApiError ? err.message : '');
+				return;
+			}
+			ws.binaryType = 'arraybuffer';
+			ws.addEventListener('open', () => {
+				if (disposed) return;
+				clearTimeout(slowTimer);
+				slow = false;
+				socket = 'connected';
+				paneSize = false;
+				t?.reset();
+				say({ type: 'resize', cols: t!.cols, rows: t!.rows });
+				if (early) ws?.send(encoder.encode(early));
+				early = '';
+			});
+			ws.addEventListener('message', (ev) => {
+				if (disposed || !t) return;
+				retry = 0;
+				if (ev.data instanceof ArrayBuffer) {
+					draw(new Uint8Array(ev.data));
+					return;
+				}
+				let msg: { type?: string; cols?: number; rows?: number } = {};
+				try {
+					msg = JSON.parse(String(ev.data));
+				} catch {
+					return;
+				}
+				if (msg.type === 'pane') {
+					link.pane = true;
+				} else if (msg.type === 'size' && msg.cols && msg.rows) {
+					paneSize = true;
+					t.resize(msg.cols, msg.rows);
+				}
+			});
+			ws.addEventListener('close', (ev) => {
+				if (disposed) return;
+				if (ev.code === 1000 && ev.reason === 'session ended') {
+					onEnded?.(id);
+					return;
+				}
+				lose('');
+			});
+		};
 
-		const sendResize = () => {
-			if (!term || !ws || ws.readyState !== WebSocket.OPEN) return;
-			ws.send(
-				JSON.stringify({
-					type: 'resize',
-					cols: Math.max(10, term.cols),
-					rows: Math.max(4, term.rows)
-				})
-			);
+		const lose = (note: string) => {
+			if (disposed) return;
+			clearTimeout(slowTimer);
+			slow = false;
+			unlink();
+			ws = undefined;
+			early = '';
+			lostNote = note;
+			socket = 'lost';
+			const wait = RETRY_MS[retry++];
+			if (wait) retryTimer = setTimeout(() => void connect(), wait);
+		};
+		// A laptop that wakes has lost the socket and all its tries.
+		const wake = () => {
+			if (document.visibilityState !== 'visible' || disposed || socket !== 'lost') return;
+			clearTimeout(retryTimer);
+			retry = 0;
+			void connect();
 		};
 
 		const scheduleFit = () => {
-			if (disposed || fitRaf) return;
-			fitRaf = requestAnimationFrame(() => {
-				fitRaf = 0;
-				if (disposed || !fitAddon || !term) return;
-				try {
-					fitAddon.fit();
-					sendResize();
-				} catch {
-					// Ignore fit while container is collapsing.
-				}
+			if (raf || disposed) return;
+			raf = requestAnimationFrame(() => {
+				raf = 0;
+				if (!disposed && el.clientWidth > 40 && el.clientHeight > 20) fit?.();
 			});
 		};
 
-		refitActive = scheduleFit;
-
 		void (async () => {
+			const [{ Terminal }, { FitAddon }, { WebLinksAddon }, { WebglAddon }] = await Promise.all([
+				import('@xterm/xterm'),
+				import('@xterm/addon-fit'),
+				import('@xterm/addon-web-links'),
+				import('@xterm/addon-webgl'),
+				// xterm measures its cells once: with the fallback font they stay wrong.
+				document.fonts?.load("13px 'Geist Mono'").catch(() => [])
+			]);
+			if (disposed) return;
+			el.textContent = '';
+			t = new Terminal({
+				fontFamily: getComputedStyle(el).fontFamily,
+				fontSize: untrack(() => touchKeys) ? 12 : 13,
+				lineHeight: 1.2,
+				cursorBlink: true,
+				cursorStyle: 'bar',
+				cursorWidth: 2,
+				cursorInactiveStyle: 'outline',
+				scrollback: 10_000,
+				overviewRuler: { width: SCROLLBAR_PX },
+				macOptionIsMeta: true,
+				// A program that picks its own grey for a dark screen stays readable in the light.
+				minimumContrastRatio: 4.5,
+				theme: readTerminalTheme(el)
+			});
+			const fitAddon = new FitAddon();
+			t.loadAddon(fitAddon);
+			t.loadAddon(
+				new WebLinksAddon((e, uri) => {
+					e.preventDefault();
+					void workspaceHost.openExternal(uri);
+				})
+			);
+			t.open(el);
+			// It draws boxes, blocks and the prompt's branch mark itself, so the lines of a
+			// full-screen program meet. Without a GPU context the page draws text instead.
 			try {
-				const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
-					import('@xterm/xterm'),
-					import('@xterm/addon-fit'),
-					import('@xterm/addon-web-links')
-				]);
-
-				if (disposed) return;
-
-				el.textContent = '';
-
-				term = new Terminal({
-					fontFamily:
-						"'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-					fontSize: 13,
-					lineHeight: 1.52,
-					letterSpacing: 0,
-					cursorBlink: true,
-					cursorStyle: 'bar',
-					cursorWidth: 2,
-					scrollback: 5000,
-					convertEol: false,
-					theme: untrack(() => termTheme)
-				});
-
-				fitAddon = new FitAddon();
-				term.loadAddon(fitAddon);
-				term.loadAddon(new WebLinksAddon());
-				term.open(el);
-				activeTerm = term;
-
-				try {
-					fitAddon.fit();
-				} catch {
-					// Wait for ResizeObserver if layout has not settled yet.
-				}
-
-				const cols = Math.max(20, term.cols || 80);
-				const rows = Math.max(6, term.rows || 24);
-				const url = await api.preparePtyWsUrl(currentMachine, winId, cols, rows);
-				if (disposed) return;
-
-				ws = new WebSocket(url);
-				ws.binaryType = 'arraybuffer';
-
-				ws.addEventListener('open', () => {
-					if (disposed) return;
-					socketState = 'connected';
-					disconnectNote = '';
-					scheduleFit();
-					term?.focus();
-				});
-
-				ws.addEventListener('message', (ev) => {
-					if (disposed || !term) return;
-					if (ev.data instanceof ArrayBuffer) {
-						term.write(new Uint8Array(ev.data));
-					} else if (typeof ev.data === 'string') {
-						term.write(ev.data);
-					}
-				});
-
-				ws.addEventListener('close', (ev) => {
-					if (disposed) return;
-					socketState = 'disconnected';
-					disconnectNote = ev.reason || 'Session closed';
-				});
-
-				ws.addEventListener('error', () => {
-					if (disposed) return;
-					socketState = 'disconnected';
-					disconnectNote = 'Connection lost';
-				});
-
-				term.onData((data) => {
-					if (disposed || !ws || ws.readyState !== WebSocket.OPEN) return;
-					ws.send(encoder.encode(data));
-				});
-
-				term.onResize(({ cols: nextCols, rows: nextRows }) => {
-					if (disposed || !ws || ws.readyState !== WebSocket.OPEN) return;
-					ws.send(JSON.stringify({ type: 'resize', cols: nextCols, rows: nextRows }));
-				});
-
-				if (typeof ResizeObserver !== 'undefined') {
-					ro = new ResizeObserver(scheduleFit);
-					ro.observe(el);
-				}
-			} catch (err) {
-				if (!disposed) {
-					socketState = 'disconnected';
-					if (err instanceof api.WorkspaceApiError) {
-						if (err.code === 'machine_not_running') {
-							disconnectNote = 'Machine is not running';
-						} else if (err.code === 'workspace_unavailable') {
-							disconnectNote = 'Restart machine to enable Workspace';
-						} else {
-							disconnectNote = err.message || 'Terminal failed to start';
-						}
-					} else {
-						disconnectNote = 'Terminal failed to start';
-					}
-				}
+				const webgl = new WebglAddon();
+				webgl.onContextLoss(() => webgl.dispose());
+				t.loadAddon(webgl);
+			} catch {
+				// xterm goes on with its own renderer.
 			}
+			leaveQuestionsToTmux(t, () => link.pane);
+			t.attachCustomKeyEventHandler((e) => takesKey(t!, e));
+			fit = () => {
+				paneSize = false;
+				fitAddon.fit();
+			};
+			fit();
+			t.onResize(({ cols, rows }) => {
+				if (!paneSize) say({ type: 'resize', cols, rows });
+			});
+			const type = (data: string) => {
+				if (disposed) return;
+				if (ctrlHeld && data.length === 1) {
+					data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
+					ctrlHeld = false;
+				}
+				if (ws?.readyState === WebSocket.OPEN) ws.send(encoder.encode(data));
+				else if (socket === 'connecting' && early.length < 4096) early += data;
+			};
+			t.onData(type);
+			t.onBinary((data) => {
+				if (ws?.readyState !== WebSocket.OPEN) return;
+				ws.send(Uint8Array.from(data, (c) => c.charCodeAt(0)));
+			});
+			send = type;
+			term = t;
+			ro = new ResizeObserver(scheduleFit);
+			ro.observe(el);
+			document.addEventListener('visibilitychange', wake);
+			window.addEventListener('online', wake);
+			await connect();
 		})();
+
+		reconnect = () => {
+			clearTimeout(retryTimer);
+			retry = 0;
+			void connect();
+		};
 
 		return () => {
 			disposed = true;
-			refitActive = null;
-			activeTerm = undefined;
-			if (fitRaf) cancelAnimationFrame(fitRaf);
+			send = null;
+			reconnect = null;
+			term = undefined;
+			cancelAnimationFrame(raf);
+			clearTimeout(retryTimer);
+			clearTimeout(slowTimer);
+			unlink();
+			slow = false;
 			ro?.disconnect();
-			if (ws && ws.readyState < WebSocket.CLOSING) {
-				try {
-					ws.close();
-				} catch {
-					// Ignore close error.
-				}
-			}
-			try {
-				term?.dispose();
-			} catch {
-				// Ignore dispose error.
-			}
+			document.removeEventListener('visibilitychange', wake);
+			window.removeEventListener('online', wake);
+			ws?.close();
+			t?.dispose();
 		};
 	});
+	type Key = { label: string; name: string; data?: string; arrow?: string; icon?: IconName };
+	const KEYS: Key[] = [
+		{ label: 'esc', name: 'Escape', data: '\x1b' },
+		{ label: 'tab', name: 'Tab', data: '\t' },
+		{ label: '^C', name: 'Control C', data: '\x03' },
+		{ label: '', name: 'Up', arrow: 'A', icon: 'arrow-up' },
+		{ label: '', name: 'Down', arrow: 'B', icon: 'arrow-down' },
+		{ label: '', name: 'Left', arrow: 'D', icon: 'arrow-left' },
+		{ label: '', name: 'Right', arrow: 'C', icon: 'arrow-right' }
+	];
+
+	function press(key: Key): void {
+		// A program that asked for application cursor keys reads the arrows in another form.
+		const lead = term?.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+		send?.(key.arrow ? lead + key.arrow : (key.data ?? ''));
+	}
 </script>
 
-<section class="ws-term-root" aria-label="Terminal">
-	<header class="ws-term-head">
-		<div class="ws-term-left">
-			<div
-				class="ws-term-tabs"
-				class:has-fade-left={tabsFadeLeft}
-				class:has-fade-right={tabsFadeRight}
-				role="tablist"
-				aria-label="Terminal windows"
-				bind:this={tabsEl}
-				onscroll={updateTabFades}
-			>
-				{#each terminals as win (win.id)}
-					{@const isActive = win.id === activeWindowId}
-					<div class="ws-ttab" class:is-active={isActive}>
-						<button
-							type="button"
-							role="tab"
-							class="ws-ttab-main ws-interactive ws-mono"
-							aria-selected={isActive}
-							title={`${win.name || 'shell'}${win.cwd ? ` (${win.cwd})` : ''}`}
-							onclick={() => selectWindow(win)}
-						>
-							<span>{formatTabLabel(win)}</span>
-						</button>
-						{#if terminals.length > 1}
-							<button
-								type="button"
-								class="ws-ttab-close ws-interactive"
-								aria-label={`Close ${formatTabLabel(win)}`}
-								onclick={(e) => void closeShell(e, win.id)}
-							>
-								<Icons name="x" size={11} />
-							</button>
-						{/if}
-					</div>
-				{/each}
+<div class="tv-root">
+	<div class="tv-stage">
+		<div class="ws-xterm-host" bind:this={hostEl} data-testid="terminal-view"></div>
+	</div>
 
-				{#if terminals.length === 0}
-					<span class="ws-term-empty-label">Terminal</span>
-				{/if}
-			</div>
-
-			<button
-				type="button"
-				class="ws-ticon ws-interactive"
-				disabled={creatingTab}
-				onclick={() => void createShell()}
-				title="New shell"
-				aria-label="New shell"
-			>
-				<Icons name="plus" size={14} />
+	{#if socket === 'lost'}
+		<div class="tv-pill" role="status">
+			<span>{lostNote || 'Connection lost'}</span>
+			<button type="button" class="tv-pill-btn ws-interactive" onclick={() => reconnect?.()}>
+				Reconnect
 			</button>
 		</div>
+	{:else if slow}
+		<div class="tv-pill" role="status"><span class="ws-text-shimmer">Connecting…</span></div>
+	{/if}
 
-		<div class="ws-term-right">
-			{#if onToggleFullWidth && !isMobile}
+	{#if touchKeys}
+		<!-- Pressing a key must not take the focus, which would close the phone's keyboard. -->
+		<div class="tv-keys" role="toolbar" aria-label="Terminal keys">
+			<button
+				type="button"
+				class="tv-key ws-mono ws-interactive"
+				class:is-held={ctrlHeld}
+				aria-pressed={ctrlHeld}
+				aria-label="Control"
+				onpointerdown={(e) => e.preventDefault()}
+				onclick={() => (ctrlHeld = !ctrlHeld)}
+			>
+				ctrl
+			</button>
+			{#each KEYS as key (key.name)}
 				<button
 					type="button"
-					class="ws-ticon ws-interactive"
-					class:is-active={fullWidth}
-					aria-pressed={fullWidth}
-					onclick={onToggleFullWidth}
-					title={fullWidth ? 'Split view (Esc)' : 'Full width'}
-					aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+					class="tv-key ws-mono ws-interactive"
+					aria-label={key.name}
+					onpointerdown={(e) => e.preventDefault()}
+					onclick={() => press(key)}
 				>
-					<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+					{#if key.icon}<Icons name={key.icon} size={16} />{:else}{key.label}{/if}
 				</button>
-			{/if}
-
-			{#if onClose}
-				<button
-					type="button"
-					class="ws-ticon ws-interactive"
-					onclick={onClose}
-					title={isMobile ? 'Close terminal' : 'Close panel (Esc)'}
-					aria-label="Close terminal"
-				>
-					<Icons name="x" size={14} />
-				</button>
-			{/if}
+			{/each}
 		</div>
-	</header>
-
-	<!-- svelte-ignore a11y_click_events_have_key_events -->
-	<!-- svelte-ignore a11y_no_static_element_interactions -->
-	<div class="ws-term-body" onclick={focusTerminal}>
-		<div class="ws-term-stage">
-			<div class="ws-xterm-host" bind:this={hostEl}></div>
-		</div>
-
-		{#if isUnavailable}
-			<div class="ws-term-state-overlay">
-				<div class="ws-term-state-card">
-					<div class="ws-term-state-icon" aria-hidden="true">
-						{#if isFrozen}
-							<Snowflake size={18} />
-						{:else}
-							<span class="ws-term-state-dot"></span>
-						{/if}
-					</div>
-					<p class="ws-term-state-title">
-						{machineName} is {isStopped ? 'stopped' : isPaused ? 'paused' : 'frozen'}
-					</p>
-					<p class="ws-term-state-sub">
-						{isStopped
-							? 'Start the machine to open a terminal'
-							: `Opening a terminal ${words.verb.toLowerCase()}s it (~2s)`}
-					</p>
-					<button
-						type="button"
-						class="ws-term-primary-btn ws-interactive"
-						disabled={waking || creatingTab}
-						onclick={() => void wakeAndOpenShell()}
-					>
-						{waking
-							? isStopped
-								? 'Starting…'
-								: `${words.doing}…`
-							: isStopped
-								? 'Start & open terminal'
-								: `${words.verb} & open terminal`}
-					</button>
-				</div>
-			</div>
-		{:else if terminals.length === 0}
-			<div class="ws-term-state-overlay">
-				<div class="ws-term-state-card">
-					<p class="ws-term-state-title">No open shells</p>
-					<p class="ws-term-state-sub">Start a shell session on {machineName}</p>
-					<button
-						type="button"
-						class="ws-term-primary-btn ws-interactive"
-						disabled={creatingTab}
-						onclick={() => void createShell()}
-					>
-						{creatingTab ? 'Opening…' : 'New shell'}
-					</button>
-				</div>
-			</div>
-		{:else if socketState === 'connecting'}
-			<div class="ws-term-pill" role="status" aria-live="polite">
-				<span class="ws-text-shimmer">Connecting…</span>
-			</div>
-		{:else if socketState === 'disconnected'}
-			<div class="ws-term-pill ws-term-pill--action" role="status">
-				<span>{disconnectNote || 'Disconnected'}</span>
-				<button
-					type="button"
-					class="ws-term-pill-btn ws-interactive"
-					onclick={() => (reconnectNonce += 1)}
-				>
-					Reconnect
-				</button>
-			</div>
-		{/if}
-	</div>
-</section>
+	{/if}
+</div>
 
 <style>
-	.ws-term-root {
-		display: flex;
-		flex-direction: column;
-		flex: 1 1 auto;
-		height: 100%;
-		width: 100%;
-		min-height: 0;
-		min-width: 0;
-		background: var(--ws-term-bg);
-		overflow: hidden;
-	}
-
-	/* Unified 44px inspector header matching Preview, Browser, Machine */
-	.ws-term-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		height: 44px;
-		flex: none;
-		padding: 0 10px;
-		background: var(--ws-elevated-bg);
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.ws-term-left {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		min-width: 0;
-		flex: 1 1 auto;
-	}
-
-	.ws-term-tabs {
-		display: flex;
-		align-items: center;
-		gap: 2px;
-		min-width: 0;
-		overflow-x: auto;
-		scrollbar-width: none;
-	}
-
-	.ws-term-tabs.has-fade-right {
-		-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
-		mask-image: linear-gradient(to right, #000 calc(100% - 20px), transparent 100%);
-	}
-
-	.ws-term-tabs.has-fade-left {
-		-webkit-mask-image: linear-gradient(to right, transparent 0%, #000 16px, #000 100%);
-		mask-image: linear-gradient(to right, transparent 0%, #000 16px, #000 100%);
-	}
-
-	.ws-term-tabs.has-fade-left.has-fade-right {
-		-webkit-mask-image: linear-gradient(
-			to right,
-			transparent 0%,
-			#000 16px,
-			#000 calc(100% - 20px),
-			transparent 100%
-		);
-		mask-image: linear-gradient(
-			to right,
-			transparent 0%,
-			#000 16px,
-			#000 calc(100% - 20px),
-			transparent 100%
-		);
-	}
-
-	.ws-term-tabs::-webkit-scrollbar {
-		display: none;
-	}
-
-	.ws-term-empty-label {
-		padding: 0 4px;
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--ws-ink);
-		white-space: nowrap;
-	}
-
-	.ws-ttab {
-		display: inline-flex;
-		align-items: center;
-		flex: none;
-		height: 30px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		color: var(--ws-ink-3);
-	}
-
-	.ws-ttab:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
-	}
-
-	.ws-ttab.is-active {
-		background: var(--ws-elevated-bg);
-		border-color: var(--ws-border-soft);
-		box-shadow: var(--ws-seg-shadow);
-		color: var(--ws-ink);
-	}
-
-	.ws-ttab-main {
-		display: inline-flex;
-		align-items: center;
-		height: 100%;
-		padding: 0 9px;
-		border: 0;
-		background: transparent;
-		color: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-
-	.ws-ttab:has(.ws-ttab-close) .ws-ttab-main {
-		padding-right: 4px;
-	}
-
-	.ws-ttab-close {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 20px;
-		height: 20px;
-		margin-right: 4px;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-3);
-		opacity: 0;
-		cursor: pointer;
-	}
-
-	.ws-ttab.is-active .ws-ttab-close {
-		opacity: 0.55;
-	}
-
-	.ws-ttab:hover .ws-ttab-close,
-	.ws-ttab:focus-within .ws-ttab-close {
-		opacity: 1;
-	}
-
-	.ws-ttab-close:hover {
-		background: var(--hk-active);
-		color: var(--ws-ink);
-	}
-
-	.ws-term-right {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		flex: none;
-	}
-
-	.ws-ticon {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 30px;
-		height: 30px;
-		flex: none;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-3);
-		cursor: pointer;
-	}
-
-	.ws-ticon:hover:not(:disabled) {
-		background: var(--hk-hover);
-		color: var(--ws-ink);
-	}
-
-	.ws-ticon.is-active {
-		background: var(--ws-control-bg);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
-	}
-
-	.ws-ticon.is-active:hover:not(:disabled) {
-		background: var(--ws-control-hover-bg);
-		color: var(--ws-ink);
-	}
-
-	.ws-ticon:disabled {
-		opacity: 0.4;
-		cursor: not-allowed;
-	}
-
-	/* Generous, serene padded terminal stage */
-	.ws-term-body {
+	.tv-root {
 		position: relative;
 		display: flex;
 		flex-direction: column;
 		flex: 1 1 auto;
+		min-width: 0;
 		min-height: 0;
-		width: 100%;
 		background: var(--ws-term-bg);
 		overflow: hidden;
-		cursor: text;
 	}
 
-	.ws-term-stage {
+	.tv-stage {
 		flex: 1 1 auto;
 		min-height: 0;
-		width: 100%;
-		padding: 16px 20px 18px;
-		box-sizing: border-box;
+		padding: 8px 4px 6px 14px;
 		overflow: hidden;
 	}
 
-	/* Calm monochrome state overlay (asleep / stopped / no shells) */
-	.ws-term-state-overlay {
-		position: absolute;
-		inset: 0;
-		z-index: 4;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 24px;
-		background: var(--ws-term-bg);
-		cursor: default;
-	}
-
-	.ws-term-state-card {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 8px;
-		max-width: 300px;
-		text-align: center;
-	}
-
-	.ws-term-state-icon {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 36px;
-		height: 36px;
-		margin-bottom: 2px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink-2);
-	}
-
-	.ws-term-state-dot {
-		width: 8px;
-		height: 8px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-ink-3);
-	}
-
-	.ws-term-state-title {
-		margin: 0;
-		font-size: var(--ws-text-base);
-		font-weight: 600;
-		color: var(--ws-ink);
-	}
-
-	.ws-term-state-sub {
-		margin: 0;
-		font-size: var(--ws-text-md);
-		color: var(--ws-ink-3);
-	}
-
-	.ws-term-primary-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 32px;
-		margin-top: 6px;
-		padding: 0 14px;
-		border: 1px solid var(--hk-invert-bg);
-		border-radius: var(--ws-radius-sm);
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-	}
-
-	.ws-term-primary-btn:hover:not(:disabled) {
-		background: var(--hk-invert-bg-hover);
-		border-color: var(--hk-invert-bg-hover);
-	}
-
-	.ws-term-primary-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
-	}
-
-	/* Unobtrusive corner status pill */
-	.ws-term-pill {
+	.tv-pill {
 		position: absolute;
 		right: 16px;
-		bottom: 14px;
+		top: 10px;
 		z-index: 5;
 		display: inline-flex;
 		align-items: center;
 		gap: 8px;
-		height: 28px;
+		min-height: 30px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
@@ -927,69 +421,59 @@
 		box-shadow: var(--ws-elevated-shadow);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-sm);
-		cursor: default;
 	}
 
-	.ws-term-pill--action {
-		height: 32px;
-		padding: 0 6px 0 10px;
-	}
-
-	.ws-term-pill-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 22px;
-		padding: 0 8px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: 4px;
-		background: var(--ws-surface-muted);
+	.tv-pill-btn {
+		padding: 2px 0;
+		border: 0;
+		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-xs);
 		font-weight: 500;
+		text-decoration: underline;
+		text-underline-offset: 2px;
 		cursor: pointer;
 	}
 
-	.ws-term-pill-btn:hover {
-		background: var(--hk-hover);
-		border-color: var(--ws-border-strong);
+	.tv-keys {
+		display: flex;
+		flex: none;
+		gap: 3px;
+		padding: 6px 4px max(6px, env(safe-area-inset-bottom, 0px));
+		overflow-x: auto;
+		scrollbar-width: none;
+		border-top: 1px solid var(--ws-hairline);
+		background: var(--ws-elevated-bg);
+	}
+
+	.tv-key {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		flex: 1 0 44px;
+		min-width: 44px;
+		height: 44px;
+		padding: 0;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink);
+		font-size: 13px;
+		cursor: pointer;
+	}
+
+	.tv-key:active {
+		background: var(--hk-active);
+	}
+
+	.tv-key.is-held {
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 
 	@media (max-width: 767.98px) {
-		.ws-term-head {
-			height: 52px;
-			padding: 0 6px;
-		}
-
-		.ws-ttab {
-			height: 44px;
-		}
-
-		.ws-ttab-main {
-			padding: 0 12px;
-			font-size: 13px;
-		}
-
-		.ws-ttab-close {
-			width: 32px;
-			height: 32px;
-			opacity: 0.7;
-		}
-
-		.ws-ticon {
-			width: 44px;
-			height: 44px;
-		}
-
-		.ws-term-stage {
-			padding: 12px 14px;
-		}
-
-		.ws-term-primary-btn {
-			height: 44px;
-			padding: 0 16px;
-			font-size: 13px;
+		.tv-stage {
+			padding: 8px 2px 4px 10px;
 		}
 	}
 </style>

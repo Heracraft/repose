@@ -881,18 +881,24 @@
 			<div class="fi-head-actions">
 				<button
 					type="button"
-					class="fi-icon-btn ws-interactive"
+					class="ws-head-btn ws-interactive"
 					title="Browse files"
 					aria-label="Browse files"
-					onclick={() => workspaceStore.openFile('', { pin: true })}
+					onclick={() => {
+						if (activeTab && (!activeTab.path || data?.kind === 'dir')) {
+							treeOpen = !treeOpen;
+						} else {
+							workspaceStore.openFile('', { pin: true });
+						}
+					}}
 				>
 					<Icons name="plus" size={14} />
 				</button>
 				{#if !isResting && !isStopped && !isRemoteUnavailable}
 					<button
 						type="button"
-						class="fi-icon-btn ws-interactive"
-						class:is-active={treeOpen}
+						class="ws-head-btn ws-interactive"
+						class:is-on={treeOpen}
 						aria-pressed={treeOpen}
 						title={treeOpen ? 'Hide file tree' : 'Show file tree'}
 						aria-label={treeOpen ? 'Hide file tree' : 'Show file tree'}
@@ -906,21 +912,24 @@
 				{#if onToggleFullWidth}
 					<button
 						type="button"
-						class="fi-icon-btn ws-interactive"
-						title={fullWidth ? 'Show split view (Esc)' : 'Expand full width'}
-						aria-label={fullWidth ? 'Show split view' : 'Expand full width'}
+						class="ws-head-btn ws-interactive"
+						class:is-on={fullWidth}
+						aria-pressed={fullWidth}
+						title={fullWidth ? 'Restore' : 'Expand'}
+						aria-label={fullWidth ? 'Restore' : 'Expand'}
+						data-testid="pane-expand"
 						onclick={onToggleFullWidth}
 					>
-						<Icons name={fullWidth ? 'minimize' : 'maximize'} size={14} />
+						<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
 					</button>
 				{/if}
 				{#if onClose}
-					<span class="fi-head-sep" aria-hidden="true"></span>
 					<button
 						type="button"
-						class="fi-icon-btn ws-interactive"
-						title="Close (Esc)"
-						aria-label="Close file viewer"
+						class="ws-head-btn ws-interactive"
+						title="Close"
+						aria-label="Close"
+						data-testid="pane-close"
 						onclick={handleBackOrClose}
 					>
 						<Icons name="x" size={14} />
@@ -1323,17 +1332,18 @@
 		overflow: hidden;
 	}
 
-	/* Desktop 48px continuous header rail */
+	/* The shared pane head: tabs lead, the pane's actions, then Expand and Close. */
 	.fi-head {
+		position: relative;
+		z-index: 6;
 		display: flex;
 		align-items: stretch;
 		justify-content: space-between;
-		gap: 6px;
+		gap: 8px;
 		height: var(--ws-header-h, 48px);
 		box-sizing: border-box;
-		padding: 0 8px 0 6px;
-		border-bottom: 1px solid var(--ws-border-strong);
-		background: var(--ws-chrome-bg);
+		padding: 0 12px 0 10px;
+		border-bottom: 1px solid var(--ws-hairline);
 		flex: none;
 		min-width: 0;
 	}
@@ -1431,32 +1441,6 @@
 		align-items: center;
 		gap: 2px;
 		flex: none;
-	}
-
-	.fi-head-sep {
-		width: 1px;
-		height: 14px;
-		margin: 0 3px;
-		background: var(--ws-border-soft);
-		flex: none;
-	}
-
-	.fi-icon-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: var(--ws-btn-icon-size, 32px);
-		height: var(--ws-btn-icon-size, 32px);
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-	}
-	.fi-icon-btn.is-active {
-		background: var(--ws-surface-muted);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
 	}
 
 	/* Mobile 48px pushed navigation header (replaces TopHeader — matches TopHeader geometry) */
@@ -1927,7 +1911,6 @@
 	@media (hover: hover) and (pointer: fine) {
 		.fi-tab:hover,
 		.fi-tab-close:hover,
-		.fi-icon-btn:hover,
 		.fi-mob-sub--btn:hover,
 		.fi-crumb-btn:hover,
 		.fi-crumb-copy:hover,

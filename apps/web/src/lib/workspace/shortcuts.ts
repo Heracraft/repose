@@ -2,6 +2,8 @@ import { allowChoice } from './approvalChoice.svelte';
 import { findModelVariantGroup } from './modelVariants';
 import { goalWaiting } from './goals';
 import { workspaceStore } from './store.svelte';
+import { threadHistory } from './threadHistory.svelte';
+import type { WorkspaceScript } from './types';
 
 /**
  * Returns true when running on macOS/iOS so keyboard hints use Apple glyphs
@@ -21,27 +23,16 @@ export function isApplePlatform(): boolean {
  * for the active OS platform.
  */
 export function formatShortcut(combo: string, apple = isApplePlatform()): string {
-	if (apple) return combo;
-	const parts: string[] = [];
-	let rest = combo;
-	if (rest.includes('⌘')) {
-		parts.push('Ctrl');
-		rest = rest.replaceAll('⌘', '');
-	}
-	if (rest.includes('⌥')) {
-		parts.push('Alt');
-		rest = rest.replaceAll('⌥', '');
-	}
-	if (rest.includes('⇧')) {
-		parts.push('Shift');
-		rest = rest.replaceAll('⇧', '');
-	}
-	if (rest === '↵') {
-		parts.push('Enter');
-	} else if (rest) {
-		parts.push(rest);
-	}
-	return parts.join('+');
+	return apple ? combo : shortcutKeys(combo, false).join('+');
+}
+
+/** The keys of a combo, one cap each: "⌘⇧B" is Ctrl, Shift and B, or ⌘, ⇧ and B. */
+export function shortcutKeys(combo: string, apple = isApplePlatform()): string[] {
+	const rest = combo.replace(/[⌃⌘⌥⇧]/g, '');
+	const keys = ['⌃', '⌘', '⌥', '⇧'].filter((mod) => combo.includes(mod));
+	const names: Record<string, string> = { '⌃': 'Ctrl', '⌘': 'Ctrl', '⌥': 'Alt', '⇧': 'Shift' };
+	const label = rest === '↵' && !apple ? 'Enter' : rest;
+	return [...keys.map((k) => (apple ? k : names[k])), ...(label ? [label] : [])];
 }
 
 /**
@@ -72,6 +63,35 @@ function isTerminalTarget(target: EventTarget | null): boolean {
 	return Boolean(target.closest('.xterm, .ws-xterm-host'));
 }
 
+/**
+ * The digit of a saved script's shortcut. It is Ctrl on every platform: macOS keeps
+ * ⌘⇧3 to ⌘⇧5 for screenshots.
+ */
+export function scriptHotkey(e: KeyboardEvent): string | null {
+	if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return null;
+	return /^Digit([1-9])$/.exec(e.code)?.[1] ?? null;
+}
+
+/** The label of a script's shortcut. */
+export function formatScriptHotkey(digit: string, apple = isApplePlatform()): string {
+	return apple ? `⌃⇧${digit}` : `Ctrl+Shift+${digit}`;
+}
+
+/**
+ * The few chords that a focused terminal leaves to Workspace. All others, Escape
+ * too, are the program's.
+ */
+export function isWorkspaceChordInTerminal(e: KeyboardEvent, apple = isApplePlatform()): boolean {
+	if (e.altKey) return false;
+	const mod = e.metaKey || e.ctrlKey;
+	const key = e.key.toLowerCase();
+	if (!mod) return false;
+	if (e.shiftKey) return key === 'b' || key === 'i';
+	if (key === 'j') return true;
+	// On a Mac ⌘K is the palette, and Ctrl+K stays the shell's "cut to the end".
+	return key === 'k' && (e.metaKey || !apple);
+}
+
 function hasOpenModalDialog(target: EventTarget | null): boolean {
 	if (target instanceof Element && target.closest('dialog[open]')) return true;
 	if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return true;
@@ -83,6 +103,15 @@ function isEditableTarget(target: EventTarget | null): boolean {
 	if (target.isContentEditable) return true;
 	const tag = target.tagName;
 	return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function isEmptyComposer(target: EventTarget | null): boolean {
+	return (
+		target instanceof HTMLElement &&
+		target.classList.contains('composer-input') &&
+		!hasInputText(target) &&
+		!target.textContent?.trim()
+	);
 }
 
 function isApprovalInputTarget(target: EventTarget | null): boolean {
@@ -113,8 +142,29 @@ function jumpNeedsYou(direction: 1 | -1): void {
 	}
 }
 
+/**
+ * Back (-1) or Forward (1) through the threads the centre showed. A deleted
+ * thread is skipped. Returns false at either end of the history.
+ */
+export function stepThreadHistory(delta: 1 | -1): boolean {
+	const target = threadHistory.step(delta, (ref) =>
+		workspaceStore.threads.some((t) => t.machine === ref.machine && t.id === ref.threadId)
+	);
+	if (!target) return false;
+	void workspaceStore.selectThread(target.machine, target.threadId);
+	return true;
+}
+
 export interface ShortcutOptions {
 	onEscape?: () => boolean;
+	/** The Terminal panel (terminalPanel.svelte.ts). */
+	terminal?: {
+		readonly scripts: readonly WorkspaceScript[];
+		toggle(): void;
+		runScript(script: WorkspaceScript): Promise<void>;
+	};
+	/** The list of shortcuts (shortcutsDialog.svelte.ts). */
+	help?: { readonly open: boolean; toggle(): void };
 }
 
 /**
@@ -127,11 +177,51 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 	let lastEscapeAt = 0;
 
 	const onKeyDown = (e: KeyboardEvent) => {
-		if (hasOpenModalDialog(e.target)) return;
 		const mod = e.metaKey || e.ctrlKey;
 		const key = e.key.toLowerCase();
 		const code = e.code;
 		const inTerminal = isTerminalTarget(e.target);
+
+		// mod+/, or ? when nobody types: the list of shortcuts. mod+/ closes it again,
+		// which is the one chord that works while a dialog, this one, is open.
+		const help = opts?.help;
+		// Some layouts have "-" on that key, and mod+- is the browser's zoom.
+		const slash =
+			mod && !e.altKey && !e.shiftKey && (e.key === '/' || (code === 'Slash' && e.key !== '-'));
+		if (help && slash && !inTerminal && (help.open || !hasOpenModalDialog(e.target))) {
+			e.preventDefault();
+			if (!e.repeat) help.toggle();
+			return;
+		}
+
+		if (hasOpenModalDialog(e.target)) return;
+
+		if (help && e.key === '?' && !mod && !e.altKey) {
+			if (inTerminal || isEditableTarget(e.target)) return;
+			e.preventDefault();
+			if (!e.repeat) help.toggle();
+			return;
+		}
+
+		// mod+J: the terminal, from anywhere, the terminal itself included.
+		const terminal = opts?.terminal;
+		if (terminal && mod && key === 'j' && !e.altKey && !e.shiftKey) {
+			e.preventDefault();
+			if (!e.repeat) terminal.toggle();
+			return;
+		}
+
+		// Ctrl+Shift+1 to 9: a saved script, and never in the middle of typing. An empty
+		// composer has the focus whenever a thread opens, so it counts as not typing.
+		const digit = scriptHotkey(e);
+		if (digit && terminal) {
+			if (inTerminal || (isEditableTarget(e.target) && !isEmptyComposer(e.target))) return;
+			const script = terminal.scripts.find((s) => s.hotkey === digit);
+			if (!script) return;
+			e.preventDefault();
+			if (!e.repeat) void terminal.runScript(script);
+			return;
+		}
 
 		// Escape: let local popovers handle first, then close topmost workspace overlay
 		// (restoring split view from full-width before closing inspector), or double-Esc
@@ -182,6 +272,13 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			if (isEditableTarget(e.target)) return;
 			e.preventDefault();
 			jumpNeedsYou(e.key === 'ArrowDown' ? 1 : -1);
+			return;
+		}
+
+		// Alt+ArrowLeft / Alt+ArrowRight: back and forward through the threads you had open.
+		if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+			if (inTerminal || e.defaultPrevented || isEditableTarget(e.target)) return;
+			if (stepThreadHistory(e.key === 'ArrowLeft' ? -1 : 1)) e.preventDefault();
 			return;
 		}
 
@@ -281,6 +378,7 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 
 		// mod+K: Command Palette.
 		if (key === 'k' && !e.shiftKey) {
+			if (inTerminal && !isWorkspaceChordInTerminal(e)) return;
 			e.preventDefault();
 			workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
 			return;

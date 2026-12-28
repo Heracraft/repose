@@ -80,6 +80,8 @@
 		type SubthreadPartition
 	} from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { goalMark, goalProgress, type GoalState } from '$lib/workspace/goals';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
@@ -904,7 +906,6 @@
 	});
 
 	let activeGoalCount = $derived(activeRailGoals.length);
-	let goalsHaveAttention = $derived(activeRailGoals.some((item) => item.state.attention));
 
 	let activeGoalThreadKeys = $derived.by(() => {
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- derived return value, replaced on recompute
@@ -1344,13 +1345,16 @@
 			clearHoverCard();
 			return;
 		}
+		// Alt-click opens any thread beside the one in the centre (mod-click selects rows).
 		const openInSplit =
 			isWorkspaceFeatureEnabled('nestedThreadSplit') &&
-			((underGoal && Boolean(workspaceStore.activeGoal)) || nested);
+			((underGoal && Boolean(workspaceStore.activeGoal)) || nested || (e.altKey && !bulk.active));
 		if (openInSplit && typeof workspaceStore.openSideThread === 'function') {
 			closeMenus();
 			clearHoverCard();
-			workspaceStore.openSideThread(thread.machine, thread.id);
+			// Alt-click asks for this thread beside the centre: it stays until closed.
+			if (e.altKey) workspaceStore.openSideThread(thread.machine, thread.id, { pin: true });
+			else workspaceStore.openSideThread(thread.machine, thread.id);
 			return;
 		}
 		handleSelectThread(thread);
@@ -2673,7 +2677,7 @@
 				{#if status.compacting}
 					<span class="rail-elapsed">Compacting</span>
 				{:else if opts.underGoal && (status.kind === 'approval' || status.kind === 'input')}
-					<span class="rail-slot-asks" title={status.label}>Asks you</span>
+					<span class="rail-slot-asks" title={status.label}>Needs you</span>
 				{:else if status.kind === 'working' && status.elapsedLabel}
 					<span class="rail-elapsed ws-tabular">{status.elapsedLabel}</span>
 				{:else}
@@ -2820,6 +2824,23 @@
 								>
 									<Icons name="arrow-left" size={12} />
 									<span>Open parent thread</span>
+								</button>
+							{/if}
+							{#if isWorkspaceFeatureEnabled('nestedThreadSplit') && !(thread.machine === workspaceStore.activeMachineSlug && thread.id === workspaceStore.activeThreadId)}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									data-testid="rail-open-in-split"
+									onclick={() => {
+										closeMenus();
+										clearHoverCard();
+										workspaceStore.openSideThread(thread.machine, thread.id, { pin: true });
+									}}
+								>
+									<Icons name="thread-side" size={12} />
+									<span>Open in split</span>
+									<kbd class="rail-pop-kbd">{formatShortcut('⌥')} click</kbd>
 								</button>
 							{/if}
 							{#if !opts.nested}
@@ -3573,6 +3594,38 @@
 							<span>Command palette</span>
 							<kbd class="rail-pop-kbd">{formatShortcut('⌘K')}</kbd>
 						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							aria-label={terminalPanel.runningCount > 0
+								? `Terminal (${terminalPanel.runningCount} running)`
+								: 'Terminal'}
+							onclick={() => {
+								closeMenus();
+								terminalPanel.toggle();
+							}}
+						>
+							<Icons name="terminal" size={12} />
+							<span>Terminal</span>
+							{#if terminalPanel.runningCount > 0}
+								<span class="rail-pop-count ws-tabular">{terminalPanel.runningCount}</span>
+							{/if}
+							<kbd class="rail-pop-kbd">{formatShortcut('⌘J')}</kbd>
+						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => {
+								closeMenus();
+								shortcutsDialog.show();
+							}}
+						>
+							<Icons name="keyboard" size={12} />
+							<span>Keyboard shortcuts</span>
+							<kbd class="rail-pop-kbd">?</kbd>
+						</button>
 					</div>
 				{/if}
 			</div>
@@ -3585,6 +3638,21 @@
 					onclick={onClose}
 				>
 					<Icons name="x" size={14} />
+				</button>
+			{:else}
+				<!-- The rail's own toggle sits in the rail; the thread header shows it only while the rail is hidden. -->
+				<button
+					type="button"
+					class="rail-hdr-btn ws-interactive"
+					title={`Hide sidebar (${formatShortcut('⌘\\')})`}
+					aria-label="Hide sidebar"
+					data-testid="hide-sidebar"
+					onclick={() => {
+						closeMenus();
+						workspaceStore.railOpen = false;
+					}}
+				>
+					<Icons name="sidebar" size={14} />
 				</button>
 			{/if}
 		</div>
@@ -3756,13 +3824,6 @@
 							<Icons name="flag" size={12} />
 						</span>
 						<span class="rail-goals-label">Goals</span>
-						{#if goalsHaveAttention}
-							<span
-								class="ws-status-dot ws-status-dot--approval"
-								title="A goal needs your attention"
-								aria-label="Needs attention"
-							></span>
-						{/if}
 						{#if activeGoalCount > 0}
 							<span class="rail-sec-count ws-tabular">{activeGoalCount}</span>
 						{/if}
@@ -4348,7 +4409,10 @@
 
 	<DesktopUpdateTrigger part="row" />
 
-	<div class="rail-footer">
+	<div
+		class="rail-footer"
+		class:is-hosted={workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
+	>
 		<button
 			type="button"
 			class="rail-new-machine ws-interactive"
@@ -4489,6 +4553,8 @@
 		flex-direction: column;
 		height: 100%;
 		width: 100%;
+		container-type: inline-size;
+		container-name: rail;
 		background: var(--ws-rail-bg);
 		color: var(--ws-ink);
 		user-select: none;
@@ -4513,6 +4579,7 @@
 	.rail-logo-link {
 		display: inline-flex;
 		align-items: center;
+		flex: 0 1 auto;
 		gap: 6px;
 		min-width: 0;
 		text-decoration: none;
@@ -4520,34 +4587,38 @@
 	}
 
 	.rail-brand-title {
-		font-size: var(--ws-text-md);
+		font-size: 13.5px;
 		font-weight: 600;
-		line-height: 18px;
-		letter-spacing: -0.01em;
+		letter-spacing: -0.015em;
+		line-height: 1;
 		color: var(--ws-ink);
 		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
 	}
 
 	.rail-beta {
 		display: inline-flex;
 		align-items: center;
-		padding: 2px 6px;
-		border-radius: 9999px;
-		border: 1px solid var(--ws-border-strong);
-		background: var(--ws-surface-muted);
-		font-size: 11px;
+		height: 17px;
+		padding: 0 5px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 999px;
+		font-size: 10px;
 		font-weight: 500;
 		line-height: 1;
 		letter-spacing: 0.01em;
-		color: var(--ws-ink-2);
+		color: var(--ws-ink-3);
+		white-space: nowrap;
 		user-select: none;
-		pointer-events: none;
 	}
 
-	@media (max-width: 767.98px) {
+	@container rail (max-width: 259px) {
 		.rail-beta {
+			display: none;
+		}
+	}
+
+	@container rail (max-width: 224px) {
+		.rail-brand-title {
 			display: none;
 		}
 	}
@@ -4555,7 +4626,7 @@
 	.rail-brand-actions {
 		display: inline-flex;
 		align-items: center;
-		gap: 2px;
+		gap: 1px;
 		flex: none;
 	}
 
@@ -4563,8 +4634,8 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
-		height: 28px;
+		width: 26px;
+		height: 26px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -5822,14 +5893,20 @@
 	}
 
 	.rail-pop--right {
-		min-width: 184px;
-		max-height: 400px;
+		min-width: 212px;
+		max-height: min(480px, calc(100dvh - 64px));
 	}
 
 	.rail-pop-kbd {
 		margin-left: auto;
 		font-family: var(--hk-font-mono);
 		font-size: 11px;
+		color: var(--ws-ink-3);
+	}
+
+	.rail-pop-count {
+		flex: none;
+		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
 	}
 
@@ -5981,9 +6058,21 @@
 		justify-content: space-between;
 		gap: 4px;
 		height: 44px;
-		padding: 0 8px;
+		padding: 0 6px;
 		border-top: 1px solid var(--ws-border-soft);
 		flex: none;
+		container-type: inline-size;
+	}
+	/* Beta is the first thing to go on a narrow rail: nothing in the footer truncates for it. */
+	@container (max-width: 249px) {
+		.rail-beta {
+			display: none;
+		}
+	}
+	@container (max-width: 289px) {
+		.rail-footer.is-hosted .rail-beta {
+			display: none;
+		}
 	}
 
 	.rail-new-machine {
@@ -5992,7 +6081,7 @@
 		gap: 5px;
 		min-width: 0;
 		height: 28px;
-		padding: 0 6px;
+		padding: 0 5px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -6063,7 +6152,7 @@
 		align-items: center;
 		gap: 4px;
 		height: 28px;
-		padding: 0 6px;
+		padding: 0 4px;
 		border-radius: var(--ws-radius-sm);
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-sm);

@@ -2285,7 +2285,8 @@
 						if (target) await workspaceStore.runShellCommand(shellCmd, target);
 						else await workspaceStore.runShellCommand(shellCmd);
 					} catch (err) {
-						toast.error(err instanceof Error ? err.message : 'Shell command failed');
+						toast.error(formatWorkspaceError(err, 'The command did not run'));
+						if (!draft.trim()) setDraft(raw);
 					}
 					return;
 				}
@@ -2665,6 +2666,7 @@
 	});
 
 	let isShellDraft = $derived(draft.trimStart().startsWith('!'));
+	let runningShell = $derived(workspaceStore.runningShellCommand(target));
 
 	// The meter shows what the agent reported and nothing guessed
 	// (docs/interfaces/workspace-compaction.md).
@@ -3065,6 +3067,13 @@
 			>
 				Keep session
 			</button>
+		</div>
+	{/if}
+
+	{#if runningShell}
+		<div class="shell-run" role="status" data-testid="shell-running">
+			<span class="ws-text-shimmer">Running</span>
+			<code class="shell-run-cmd ws-mono">{runningShell.command}</code>
 		</div>
 	{/if}
 
@@ -4576,6 +4585,22 @@
 		.composer-fresh-undo:hover {
 			background: var(--ws-control-hover-bg);
 		}
+	}
+
+	.shell-run {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		padding: 2px 6px 6px;
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-sm);
+	}
+	.shell-run-cmd {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.composer-alert {

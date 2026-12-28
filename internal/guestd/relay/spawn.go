@@ -288,7 +288,8 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 			"cannot spawn a %s thread from a %s thread", effectiveAccess, callerAccess)
 	}
 
-	hop := r.hops[fk] + 1
+	callerDepth := r.spawnDepthLocked(from)
+	childDepth := callerDepth + 1
 	r.spawnSender[fk] = prune(r.spawnSender[fk], now, time.Minute)
 	r.spawnGlobal = prune(r.spawnGlobal, now, time.Hour)
 	maxWorking, maxSpawnedOpen := r.spawnCaps()
@@ -303,17 +304,22 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 		}
 	}
 	switch {
-	case hop > MaxHops:
+	case callerDepth >= MaxSpawnDepth:
 		r.mu.Unlock()
-		return SpawnResult{}, refuseHint(CodeHops, "stop and let the user send the next prompt to reset the chain",
-			"this chain of agent messages is %d long; a person has to start the next one", MaxHops)
+		return SpawnResult{}, refuseHint(CodeSpawnDepth,
+			"reply to your parent or do this step directly instead of delegating deeper",
+			"delegation depth limit reached (%d); cannot delegate from depth %d", MaxSpawnDepth, callerDepth)
 	case len(r.spawnSender[fk]) >= SpawnPerMinute:
+		wait := retryAfterSeconds(r.spawnSender[fk], now, time.Minute)
 		r.mu.Unlock()
-		return SpawnResult{}, refuseHint(CodeRate, "wait a minute before spawning more threads",
+		return SpawnResult{}, refuseRetry(CodeRate, wait,
+			fmt.Sprintf("wait %ds before spawning more threads", wait),
 			"this agent spawned %d threads in the last minute", SpawnPerMinute)
 	case len(r.spawnGlobal) >= SpawnPerHour:
+		wait := retryAfterSeconds(r.spawnGlobal, now, time.Hour)
 		r.mu.Unlock()
-		return SpawnResult{}, refuseHint(CodeRate, "reuse existing threads with agent_send or wait before spawning more",
+		return SpawnResult{}, refuseRetry(CodeRate, wait,
+			fmt.Sprintf("reuse existing threads with agent_send or wait %ds before spawning more", wait),
 			"this machine spawned %d threads in the last hour", SpawnPerHour)
 	case spawnedOpenThreads >= maxSpawnedOpen:
 		r.mu.Unlock()
@@ -420,15 +426,15 @@ func (r *Relay) spawn(ctx context.Context, caller Caller, req SpawnRequest) (Spa
 	r.wsPeersDigest = workspacePeersFingerprint(r.wsPeers)
 	r.wsHadPeers = true
 	r.names[childKey] = peerName{label: label(childAgent), id: childAgent.ID, window: name(childAgent), seen: now}
-	r.hops[childKey] = hop
-	r.fromBroadcast[childKey] = false
+	r.spawnDepth[childKey] = childDepth
+	r.fromBroadcast[childKey] = r.fromBroadcast[fk]
 	r.spawnSender[fk] = append(r.spawnSender[fk], now)
 	r.spawnGlobal = append(r.spawnGlobal, now)
 	if subscribed {
 		// repose-workspace omits KindPrompt for peer-origin turns (runner.go),
 		// so subscribe directly in r.subs BEFORE deliverWorkspace (avoiding a
 		// race with fast turn completion) and leave r.arms untouched so a later
-		// human prompt resets hop to 0.
+		// human prompt resets spawn depth and broadcast state cleanly.
 		r.subs[childKey] = append(r.subs[childKey], sub{key: fk, msgID: spawnMsgID})
 	}
 	r.mu.Unlock()
@@ -711,4 +717,75 @@ func (r *Relay) spawnWorkspace(ctx context.Context, req WorkspaceSpawnRequest) (
 
 	return WorkspaceSpawnResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
 		"workspace bridge did not answer")
+}
+
+// spawnDepthLocked returns the caller's current delegation depth (I-2758).
+// A human-started thread or tmux window is depth 0; each delegate_task adds 1.
+// An explicit entry in r.spawnDepth (including 0 after a human prompt) wins;
+// otherwise live WorkspacePeer parent/spawned_by ancestry is walked so depth
+// survives guestd restarts. Caller holds r.mu.
+func (r *Relay) spawnDepthLocked(from sample.RelayAgent) int {
+	fk := key(from)
+	if d, ok := r.spawnDepth[fk]; ok {
+		return d
+	}
+	if from.ThreadID == "" {
+		return 0
+	}
+	depth := 0
+	curTID := from.ThreadID
+	seen := map[string]bool{curTID: true}
+	for depth < MaxSpawnDepth+4 {
+		p, ok := r.wsPeers[curTID]
+		if !ok {
+			break
+		}
+		parentTID := strings.TrimSpace(p.ParentThreadID)
+		if parentTID == "" && strings.TrimSpace(p.SpawnedBy) != "" {
+			sb := strings.TrimSpace(p.SpawnedBy)
+			if _, exists := r.wsPeers[sb]; exists {
+				parentTID = sb
+			} else {
+				for tid, cand := range r.wsPeers {
+					if cand.ID == sb {
+						parentTID = tid
+						break
+					}
+				}
+			}
+		}
+		if parentTID == "" {
+			// Spawned by a tmux or external peer not in wsPeers.
+			if strings.TrimSpace(p.SpawnedBy) != "" {
+				depth++
+			}
+			break
+		}
+		depth++
+		if seen[parentTID] {
+			break
+		}
+		seen[parentTID] = true
+		if d, has := r.spawnDepth["ws:"+parentTID]; has {
+			return depth + d
+		}
+		curTID = parentTID
+	}
+	return depth
+}
+
+// hasSpawnParentLocked reports whether a has a parent/spawned_by link in
+// live Workspace peer metadata, so a human prompt on a delegated child records
+// an explicit depth-0 override instead of falling back to historical ancestry.
+// Caller holds r.mu.
+func (r *Relay) hasSpawnParentLocked(a sample.RelayAgent) bool {
+	if a.ParentThreadID != "" || a.SpawnedBy != "" {
+		return true
+	}
+	if a.ThreadID != "" {
+		if p, ok := r.wsPeers[a.ThreadID]; ok {
+			return strings.TrimSpace(p.ParentThreadID) != "" || strings.TrimSpace(p.SpawnedBy) != ""
+		}
+	}
+	return false
 }

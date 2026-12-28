@@ -18,6 +18,7 @@
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import DesktopNudge from './DesktopNudge.svelte';
+	import SurfaceRail from './SurfaceRail.svelte';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
 	import DesktopUpdatesDialog from './DesktopUpdatesDialog.svelte';
@@ -36,6 +37,9 @@
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
 	import AgentLoginDialog from '../logins/AgentLoginDialog.svelte';
+	import TerminalPanel from '../terminal/TerminalPanel.svelte';
+	import ShortcutsDialog from './ShortcutsDialog.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 
 	let {
 		children,
@@ -135,18 +139,23 @@
 		!isMobile && workspaceStore.inspectorMode !== null && workspaceStore.inspectorFullWidth
 	);
 	let isMachineInspector = $derived(workspaceStore.inspectorMode === 'machine');
+	// The goal column stands beside a thread when the width allows it, whatever the dock shows:
+	// opening Machine on a wide window no longer drops the goal (DECISIONS I-2759).
 	let hasBesideRoom = $derived.by(() => {
-		if (isMobile || workspaceStore.goalListOpen || workspaceStore.inspectorMode !== null) {
-			return false;
-		}
-		if (workspaceAreaWidth > 0) {
-			return workspaceAreaWidth >= 960;
-		}
-		if (typeof window !== 'undefined') {
+		if (isMobile || workspaceStore.goalListOpen || isInspectorFull) return false;
+		let area = workspaceAreaWidth;
+		if (area <= 0) {
+			if (typeof window === 'undefined') return true;
 			const railW = workspaceStore.railOpen && !isDrawerRail ? workspaceStore.railWidthPx : 0;
-			return window.innerWidth - railW >= 960;
+			area = window.innerWidth - railW - 44;
 		}
-		return true;
+		const mode = workspaceStore.inspectorMode;
+		if (mode === null) return area >= 960;
+		const dock =
+			mode === 'machine'
+				? workspaceStore.machineInspectorWidthPx
+				: Math.max(340, (area * workspaceStore.inspectorWidthPct) / 100);
+		return area - dock - 264 >= 480;
 	});
 	let showGoalBeside = $derived(hasBesideRoom && !goalUiState.besideCollapsed);
 
@@ -230,6 +239,19 @@
 					: 'chat'
 	);
 
+	// One pane fills the workspace area at a time: the one filled last wins, the other restores.
+	let wasTerminalMax = false;
+	$effect(() => {
+		const max = terminalPanel.open && terminalPanel.maximized;
+		const full = workspaceStore.inspectorFullWidth;
+		if (max && full) {
+			if (wasTerminalMax) terminalPanel.maximized = false;
+			else workspaceStore.inspectorFullWidth = false;
+		}
+		wasTerminalMax = terminalPanel.open && terminalPanel.maximized;
+	});
+	let terminalFills = $derived(!isMobile && terminalPanel.open && terminalPanel.maximized);
+
 	let goalBesideVisible = $derived.by(() => {
 		if (!showGoalBeside || workspaceStore.draftNewThread) return false;
 		const thread = workspaceStore.activeThread;
@@ -242,6 +264,7 @@
 	let desktopNudgePaused = $derived(
 		workspaceGuideOpen ||
 			workspaceStore.inspectorMode !== null ||
+			terminalPanel.open ||
 			goalBesideVisible ||
 			workspaceStore.paletteOpen ||
 			workspaceStore.newMachineModalOpen ||
@@ -367,8 +390,10 @@
 		</div>
 	{/if}
 
+	<div class="ws-stage">
 	<div
 		class="ws-workspace-area"
+		class:is-hidden={terminalFills}
 		bind:this={workspaceAreaEl}
 		bind:clientWidth={workspaceAreaWidth}
 	>
@@ -476,6 +501,14 @@
 		{/if}
 	</div>
 
+	<!-- The terminal sits under the thread and the dock, the full width of both. -->
+	<TerminalPanel mobile={isMobile} />
+	</div>
+
+	{#if !isMobile}
+		<SurfaceRail />
+	{/if}
+
 	{#if isMobile}
 		<ProjectSwitcher
 			open={workspaceStore.projectSwitcherOpen}
@@ -493,6 +526,7 @@
 	<GoalDialogs />
 	<AgentLoginDialog />
 	<DesktopUpdatesDialog />
+	<ShortcutsDialog />
 	<DiagramLightbox />
 	<MarkdownImageLightbox />
 	<OnboardingOverlay
@@ -558,13 +592,27 @@
 		box-shadow: var(--ws-pop-shadow);
 	}
 
-	.ws-workspace-area {
-		position: relative;
+	/* The stage: the pane row (thread, goal column, dock) over the terminal drawer. */
+	.ws-stage {
 		display: flex;
+		flex-direction: column;
 		flex: 1;
 		min-width: 0;
 		height: 100%;
 		overflow: hidden;
+	}
+
+	.ws-workspace-area {
+		position: relative;
+		display: flex;
+		flex: 1 1 auto;
+		min-width: 0;
+		min-height: 0;
+		overflow: hidden;
+	}
+
+	.ws-workspace-area.is-hidden {
+		display: none;
 	}
 
 	.ws-main-col {

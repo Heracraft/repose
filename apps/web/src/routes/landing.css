@@ -1225,16 +1225,21 @@ main.landing #pricing .hw-what a:hover {
 .landing .hero.hero--linear {
 	padding-top: 0;
 }
+/* The head's two blocks share one left measure: the title breaks into two
+   even lines over a lead of the same width, with the ways in on the right
+   text line. The headroom over the title is the band's own, twice the gap
+   under the lead. */
 .landing .lh-head {
-	padding: 2rem 0 1.5rem;
+	padding: 2.5rem 0 1.625rem;
 }
 .landing .lh-title.hk-h1 {
-	max-width: 24ch;
+	max-width: 13.5em;
 	margin: 0;
 	text-align: left;
-	font-size: clamp(2.125rem, 1.2rem + 3vw, 3.65rem);
-	line-height: 1.05;
+	font-size: clamp(2.125rem, 1.2rem + 3vw, 3.25rem);
+	line-height: 1.06;
 	letter-spacing: -0.025em;
+	text-wrap: balance;
 }
 .landing .lh-row {
 	display: flex;
@@ -1298,13 +1303,14 @@ main.landing #pricing .hw-what a:hover {
 }
 @media (min-width: 1024px) {
 	.landing .lh-head {
-		padding: 2.5rem 0 1.75rem;
+		padding: 3.5rem 0 1.75rem;
 	}
 	.landing .lh-row {
 		flex-direction: row;
 		align-items: flex-end;
 		justify-content: space-between;
 		gap: 2.5rem;
+		margin-top: 1.25rem;
 	}
 	.landing .lh-act {
 		flex: none;
@@ -1312,82 +1318,27 @@ main.landing #pricing .hw-what a:hover {
 	}
 }
 
-/* The product window: real Workspace, full width across the ruled sheet,
-   matched to the unified Dashboard + Workspace zinc palette in both schemes. */
-.landing .lh-shot {
-	position: relative;
+/* The stage: the sheet's own cell from rule to rule, on the stage fill, with
+   the composition standing in it (UnifiedStage.svelte). From 1024px the
+   window runs past the stage's foot and fades into the next band's rule. */
+.landing .lh-stage {
 	margin-inline: calc(-1 * var(--edge));
-	max-height: 44rem;
-	overflow: hidden;
-	border: 1px solid var(--hk-border);
-	border-bottom: 0;
-	border-radius: 14px 14px 0 0;
-	padding: 0.625rem 0.625rem 0;
+	padding: 0.75rem var(--edge) 1rem;
+	border-top: 1px solid var(--rule-in);
 	background: var(--stage);
-	box-shadow:
-		inset 0 1px 0 var(--stage-top),
-		0 -24px 80px -48px rgb(0 0 0 / 0.35);
-	mask-image: linear-gradient(#000 90%, transparent);
-	-webkit-mask-image: linear-gradient(#000 90%, transparent);
+	box-shadow: inset 0 1px 0 var(--stage-top);
 }
-.landing .lh-img {
-	display: block;
-	width: 100%;
-	height: auto;
-	border: 1px solid var(--hk-border);
-	border-bottom: 0;
-	border-radius: 8px 8px 0 0;
-}
-.landing .lh-dark,
-.landing .lh-phone {
-	display: none;
-}
-@media (prefers-color-scheme: dark) {
-	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-light {
-		display: none;
-	}
-	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-dark {
-		display: block;
+@media (min-width: 720px) {
+	.landing .lh-stage {
+		padding: 1.25rem var(--edge);
 	}
 }
-:root[data-theme='dark'] .landing .lh-wide.lh-light,
-:root.dark .landing .lh-wide.lh-light {
-	display: none;
-}
-:root[data-theme='dark'] .landing .lh-wide.lh-dark,
-:root.dark .landing .lh-wide.lh-dark {
-	display: block;
-}
-@media (max-width: 719.98px) {
-	.landing .lh-shot {
-		max-height: 29rem;
-		margin-inline: 0;
-		padding: 0.5rem 0.5rem 0;
-		border-radius: 12px 12px 0 0;
-		mask-image: linear-gradient(#000 92%, transparent);
-		-webkit-mask-image: linear-gradient(#000 92%, transparent);
-	}
-	.landing .lh-wide {
-		display: none !important;
-	}
-	.landing .lh-phone.lh-light {
-		display: block;
-	}
-	@media (prefers-color-scheme: dark) {
-		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-light {
-			display: none;
-		}
-		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-dark {
-			display: block;
-		}
-	}
-	:root[data-theme='dark'] .landing .lh-phone.lh-light,
-	:root.dark .landing .lh-phone.lh-light {
-		display: none;
-	}
-	:root[data-theme='dark'] .landing .lh-phone.lh-dark,
-	:root.dark .landing .lh-phone.lh-dark {
-		display: block;
+@media (min-width: 1024px) {
+	.landing .lh-stage {
+		padding: 0 var(--edge);
+		overflow: hidden;
+		mask-image: linear-gradient(#000 calc(100% - 3rem), transparent);
+		-webkit-mask-image: linear-gradient(#000 calc(100% - 3rem), transparent);
 	}
 }
 @media (max-width: 1023.98px) {

@@ -137,11 +137,13 @@ Agents on one machine can hand each other work across Workspace threads and tmux
 
 Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 live or recent peers) with loop protection. Messages stay on the machine, wait in order while a target works, wake idle Workspace threads, and never displace `repose say`.
 
+Loop protection caps rapid back-and-forth between two agents (10 messages in 5 minutes, 30 an hour), broadcasts (12 an hour), and total relay messages on the machine (120 an hour).
+
 `agents_list` sorts live and recent peers first and accepts `scope` (`active`, `working`, `spawned`, `all`) and `query` to find parked threads without flooding context.
 
 Agents delegate work with `delegate_task`, choosing a brand, role, effort or fresh git worktree (`new_worktree: true`). By default, it creates a subagent tucked under the caller's thread, bubbles approvals up, and wakes the caller on completion. Pass `top_level: true` for a standalone sidebar thread.
 
-Delegated threads respect the caller's access mode. How many can run at once scales with your machine's memory, and idle threads you opened by hand do not count.
+Delegated threads respect the caller's access mode. Nested delegation stops at depth 3; a top-level thread can spawn as many workers as the machine allows. How many can run at once scales with your machine's memory, and idle threads you opened by hand do not count.
 
 Peer turns, `agent_send` calls, `delegate_task` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
 

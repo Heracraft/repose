@@ -11,12 +11,13 @@ import (
 // messages that wait for an agent to be free, and what an agent has not read.
 // It is read once and then removed, so an older copy never comes back.
 type savedFile struct {
-	Version int                    `json:"version"`
-	At      time.Time              `json:"at"`
-	Outbox  map[string][]savedSend `json:"outbox,omitempty"`
-	Mail    map[string][]savedMail `json:"mail,omitempty"`
-	Subs    map[string][]savedSub  `json:"subs,omitempty"`
-	Hops    map[string]int         `json:"hops,omitempty"`
+	Version    int                    `json:"version"`
+	At         time.Time              `json:"at"`
+	Outbox     map[string][]savedSend `json:"outbox,omitempty"`
+	Mail       map[string][]savedMail `json:"mail,omitempty"`
+	Subs       map[string][]savedSub  `json:"subs,omitempty"`
+	Hops       map[string]int         `json:"hops,omitempty"` // retained for 1-release upgrade compatibility, ignored on load (I-2758)
+	SpawnDepth map[string]int         `json:"spawn_depth,omitempty"`
 }
 
 type savedSend struct {
@@ -26,7 +27,7 @@ type savedSend struct {
 	IsBroadcast, ToAll                                               bool
 	Recipients                                                       []string
 	Text                                                             string
-	Hop                                                              int
+	Hop                                                              int // retained for 1-release upgrade compatibility, ignored on load (I-2758)
 	IDKey                                                            string
 	At                                                               time.Time
 }
@@ -34,7 +35,7 @@ type savedSend struct {
 type savedMail struct {
 	Event         Event
 	At            time.Time
-	Hop           int
+	Hop           int // retained for 1-release upgrade compatibility, ignored on load (I-2758)
 	FromBroadcast bool
 	FromAgent     string
 	FromThreadID  string
@@ -58,20 +59,20 @@ func (r *Relay) Save() {
 		return
 	}
 	r.mu.Lock()
-	doc := savedFile{Version: 1, At: r.now(), Hops: r.hops, Outbox: map[string][]savedSend{}, Mail: map[string][]savedMail{}, Subs: map[string][]savedSub{}}
+	doc := savedFile{Version: 1, At: r.now(), SpawnDepth: r.spawnDepth, Outbox: map[string][]savedSend{}, Mail: map[string][]savedMail{}, Subs: map[string][]savedSub{}}
 	for k, qs := range r.outbox {
 		for _, q := range qs {
 			doc.Outbox[k] = append(doc.Outbox[k], savedSend{From: q.from, To: q.to, FromID: q.fromID, FromName: q.fromName, FromShort: q.fromShort,
 				FromAgent: q.fromAgent, FromThreadID: q.fromThreadID, FromBranch: q.fromBranch, ToID: q.toID, ToName: q.toName, MsgID: q.msgID,
 				ReplyTo: q.replyTo, BroadcastID: q.broadcastID, IsBroadcast: q.isBroadcast, ToAll: q.toAll, Recipients: q.recipients,
-				Text: q.text, Hop: q.hop, IDKey: q.idKey, At: q.at})
+				Text: q.text, IDKey: q.idKey, At: q.at})
 		}
 	}
 	for k, es := range r.mail {
 		for _, e := range es {
 			// A wake that was on its way brings the event again: better twice than
 			// never, and an agent that has read it says so.
-			doc.Mail[k] = append(doc.Mail[k], savedMail{Event: *e, At: e.at, Hop: e.hop, FromBroadcast: e.fromBroadcast,
+			doc.Mail[k] = append(doc.Mail[k], savedMail{Event: *e, At: e.at, FromBroadcast: e.fromBroadcast,
 				FromAgent: e.fromAgent, FromThreadID: e.fromThreadID, FromBranch: e.fromBranch, FromShort: e.fromShort})
 		}
 	}
@@ -108,21 +109,21 @@ func (r *Relay) loadSaved() {
 	if json.Unmarshal(b, &doc) != nil || doc.Version != 1 || r.now().Sub(doc.At) > EventTTL {
 		return
 	}
-	for k, n := range doc.Hops {
-		r.hops[k] = n
+	for k, n := range doc.SpawnDepth {
+		r.spawnDepth[k] = n
 	}
 	for k, qs := range doc.Outbox {
 		for _, q := range qs {
 			r.outbox[k] = append(r.outbox[k], &queuedSend{from: q.From, to: q.To, fromID: q.FromID, fromName: q.FromName, fromShort: q.FromShort,
 				fromAgent: q.FromAgent, fromThreadID: q.FromThreadID, fromBranch: q.FromBranch, toID: q.ToID, toName: q.ToName, msgID: q.MsgID,
 				replyTo: q.ReplyTo, broadcastID: q.BroadcastID, isBroadcast: q.IsBroadcast, toAll: q.ToAll, recipients: q.Recipients,
-				text: q.Text, hop: q.Hop, idKey: q.IDKey, at: q.At})
+				text: q.Text, idKey: q.IDKey, at: q.At})
 		}
 	}
 	for k, es := range doc.Mail {
 		for _, m := range es {
 			e := m.Event
-			e.at, e.hop, e.fromBroadcast, e.fromAgent, e.fromThreadID, e.fromBranch, e.fromShort = m.At, m.Hop, m.FromBroadcast, m.FromAgent, m.FromThreadID, m.FromBranch, m.FromShort
+			e.at, e.fromBroadcast, e.fromAgent, e.fromThreadID, e.fromBranch, e.fromShort = m.At, m.FromBroadcast, m.FromAgent, m.FromThreadID, m.FromBranch, m.FromShort
 			r.mail[k] = append(r.mail[k], &e)
 		}
 	}

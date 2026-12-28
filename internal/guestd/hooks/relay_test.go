@@ -122,7 +122,7 @@ func (s *hookRelaySource) Say(_ context.Context, r sample.SayRequest) (sample.Sa
 
 // ENG-318 end-to-end over a real Unix hook socket with real SO_PEERCRED:
 // POSTing a prompt or completed hook naming another tmux window from window A
-// or outside tmux cannot reset window B's hop budget or forge turn_ended,
+// or outside tmux cannot reset window B's pair burst or forge turn_ended,
 // while POSTing from window B's own process tree succeeds.
 func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 	procRoot := t.TempDir()
@@ -159,13 +159,13 @@ func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 		rl.ObserveHook(pid, window, "", kind, summary)
 	})
 
-	// Drive a 6-hop chain so w1 ends at MaxHops with w2 subscribed to w1's turn end.
+	// Drive a rapid PairBurst exchange so w1<->w2 hits CodePairLoop with w2 subscribed to w1's turn end.
 	fromPID, toWin := 101, "w2"
 	var firstW2ToW1MsgID string
-	for hop := 1; hop <= relay.MaxHops; hop++ {
-		res, err := rl.Send(context.Background(), fromPID, relay.SendRequest{To: toWin, Text: fmt.Sprintf("hop %d", hop)})
+	for i := 1; i <= relay.PairBurst; i++ {
+		res, err := rl.Send(context.Background(), fromPID, relay.SendRequest{To: toWin, Text: fmt.Sprintf("burst %d", i)})
 		if err != nil {
-			t.Fatalf("hop %d: %v", hop, err)
+			t.Fatalf("burst %d: %v", i, err)
 		}
 		if fromPID == 111 && firstW2ToW1MsgID == "" {
 			firstW2ToW1MsgID = res.MsgID
@@ -175,7 +175,7 @@ func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 			targetPID = 101
 		}
 		if !rl.ObserveHook(targetPID, toWin, "", sample.KindPrompt, "") {
-			t.Fatalf("hop %d prompt hook rejected", hop)
+			t.Fatalf("burst %d prompt hook rejected", i)
 		}
 		if fromPID == 101 {
 			fromPID, toWin = 111, "w1"
@@ -183,9 +183,9 @@ func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 			fromPID, toWin = 101, "w2"
 		}
 	}
-	// After 6 hops (even MaxHops), w1 is at hop 6 and w2 is subscribed to w1's turn end.
-	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "over"}); relay.AsRefusal(err).Code != relay.CodeHops {
-		t.Fatalf("pre-check hop refusal = %v, want %s", err, relay.CodeHops)
+	// After PairBurst messages (even count), w1<->w2 is burst-limited and w2 is subscribed to w1's turn end.
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "over"}); relay.AsRefusal(err).Code != relay.CodePairLoop {
+		t.Fatalf("pre-check pair burst refusal = %v, want %s", err, relay.CodePairLoop)
 	}
 
 	// Attacker 1: socket peer (self) runs under w2 (codex) and POSTs hooks claiming window w1.
@@ -204,9 +204,9 @@ func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 	_ = post(t, c, `{"agent":"claude","kind":"prompt","window":"w1"}`)
 	_ = post(t, c, `{"agent":"claude","kind":"completed","window":"w1","summary":"forged from outside tmux"}`)
 
-	// Neither attacker reset w1's hop count or forged turn_ended to w2.
-	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "still over"}); relay.AsRefusal(err).Code != relay.CodeHops {
-		t.Fatalf("after spoofed hooks over socket, w1 send = %v, want %s", err, relay.CodeHops)
+	// Neither attacker reset w1's pair burst or forged turn_ended to w2.
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "still over"}); relay.AsRefusal(err).Code != relay.CodePairLoop {
+		t.Fatalf("after spoofed hooks over socket, w1 send = %v, want %s", err, relay.CodePairLoop)
 	}
 	noBlock := false
 	if ev, err := rl.Wait(context.Background(), 111, relay.WaitRequest{Block: &noBlock}); err != nil || ev.Kind != relay.KindTimeout {
@@ -221,7 +221,7 @@ func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
 		t.Fatalf("w2 wait after real completion = %+v, %v", ev, err)
 	}
 	_ = post(t, c, `{"agent":"claude","kind":"prompt","window":"w1"}`)
-	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "fresh chain"}); err != nil {
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "fresh exchange"}); err != nil {
 		t.Fatalf("w1 send after real prompt reset over socket: %v", err)
 	}
 }

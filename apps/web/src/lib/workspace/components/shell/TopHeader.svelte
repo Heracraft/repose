@@ -1,13 +1,10 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import { resolve } from '$app/paths';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
 	import { preloadNoVNC } from '$lib/workspace/api';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
-	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
 	import {
 		inboxScope,
 		resolveInboxScope,
@@ -15,15 +12,24 @@
 	} from '$lib/workspace/inboxScope.svelte';
 	import { inboxBulkSelect } from '$lib/workspace/bulkSelect.svelte';
 	import { wakeWords } from '$lib/frozen';
-	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { machineStateLabel } from '$lib/workspace/machineState';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
-	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
+	import {
+		countRunningApps,
+		filterPreviewablePorts,
+		portName,
+		workspaceSelfPort
+	} from '$lib/workspace/ports';
+	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { surfaceCommands } from '$lib/workspace/surfaceCommands.svelte';
+	import { threadHistory } from '$lib/workspace/threadHistory.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
+	import BottomSheet from './BottomSheet.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
-	import SegmentedControl from './SegmentedControl.svelte';
 
 	let { compact = false }: { compact?: boolean } = $props();
 
@@ -53,7 +59,7 @@
 	let switcherBtnEl = $state<HTMLButtonElement | null>(null);
 	let menuEl = $state<HTMLDivElement | null>(null);
 	let menuBtnEl = $state<HTMLButtonElement | null>(null);
-	let headerWidth = $state(0);
+	let portSheetOpen = $state(false);
 
 	let machine = $derived(workspaceStore.activeMachine);
 	let thread = $derived(workspaceStore.activeThread);
@@ -65,20 +71,11 @@
 		Boolean(!workspaceStore.draftNewThread && (thread || workspaceStore.activeThreadId))
 	);
 	let isDraft = $derived(workspaceStore.draftNewThread || !hasThreadTarget);
-	let isUntouchedDraft = $derived(
-		workspaceStore.mobileTab === 'chat' && isDraft && !workspaceStore.composerDraft.trim()
-	);
-	let collapseInactivePills = $derived(
-		!compact &&
-			workspaceStore.inspectorMode !== null &&
-			(headerWidth === 0 || headerWidth < 680)
-	);
-	let hideThreadTitle = $derived(!compact && !renaming && headerWidth > 0 && headerWidth < 460);
-	let previewCompact = $derived(collapseInactivePills);
-	let browserCompact = $derived(collapseInactivePills);
-	let machineCompact = $derived(collapseInactivePills);
 
-	let mobileView = $derived<'inbox' | 'chat' | 'preview' | 'project'>(
+	type MobileView = 'inbox' | 'chat' | 'preview' | 'project';
+	/** The phone's Panels sheet. */
+	let panelsOpen = $state(false);
+	let mobileView = $derived<MobileView>(
 		workspaceStore.mobileTab === 'inbox'
 			? 'inbox'
 			: workspaceStore.mobileTab === 'preview'
@@ -124,11 +121,6 @@
 			? 0
 			: countRunningApps(workspaceStore.ports, workspaceSelfPort())
 	);
-	let pendingMachineCount = $derived(
-		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
-			machine?.pending_approvals ??
-			0
-	);
 	let hasBrokenConnector = $derived(workspaceStore.brokenConnectorsCount > 0);
 
 	let headerTitle = $derived.by(() => {
@@ -164,21 +156,6 @@
 		return transientOverlayRegistry.register(() => {
 			if (!busyDeleteThread) pendingDeleteThread = null;
 		});
-	});
-
-	let themeLabel = $derived(
-		theme.choice === 'light' ? 'Light' : theme.choice === 'dark' ? 'Dark' : 'System'
-	);
-
-	function cycleTheme(): void {
-		const order: readonly ThemeChoice[] = ['system', 'light', 'dark'];
-		const next = order[(order.indexOf(theme.choice) + 1) % order.length];
-		setTheme(next);
-	}
-
-	$effect(() => {
-		if (!compact || !menuOpen) return;
-		return transientOverlayRegistry.register(closeMenu);
 	});
 
 	function closeMenu(): void {
@@ -335,15 +312,6 @@
 		workspaceStore.inspectorMode === 'browser' ? 'browser' : 'preview'
 	);
 
-	function setMobilePreviewMode(mode: 'preview' | 'browser'): void {
-		if (mode === 'browser') {
-			void preloadNoVNC().catch(() => {});
-			workspaceStore.openBrowser();
-		} else {
-			workspaceStore.openInspector('preview');
-		}
-	}
-
 	// On mobile, preload the @novnc/novnc chunk as soon as the user opens the
 	// Preview surface (where the App | Browser switcher lives) so tapping Browser
 	// skips the cold JS fetch on cellular connections with zero API/mint cost.
@@ -464,15 +432,191 @@
 
 	let mobileDetailTitle = $derived(
 		mobileView === 'preview'
-			? 'Preview'
-			: mobileView === 'project'
-				? isCommitPane
-					? workspaceStore.commitProof?.goalLead ? 'All changes' : `Commit ${workspaceStore.commitProof?.sha.slice(0, 7) ?? ''}`
-					: isSecondaryMachineTab
-						? secondaryMachineTitle
-						: 'Machine'
-				: headerTitle || machine?.slug || 'Workspace'
+				? mobilePreviewMode === 'browser'
+					? 'Browser'
+					: 'Preview'
+				: mobileView === 'project'
+					? isCommitPane
+						? workspaceStore.commitProof?.goalLead ? 'All changes' : `Commit ${workspaceStore.commitProof?.sha.slice(0, 7) ?? ''}`
+						: isSecondaryMachineTab
+							? secondaryMachineTitle
+							: 'Machine'
+					: headerTitle || machine?.slug || 'Workspace'
 	);
+
+	// With a thread held beside the centre, the pane the keyboard is in reads in full ink.
+	let splitHasFocus = $derived(
+		workspaceStore.inspectorMode === 'thread' && workspaceStore.focusedPane === 'split'
+	);
+
+	// ---- The phone's header: what each view is called, its context line, and the panels ----
+
+	let previewPorts = $derived(
+		isFrozen || isPaused || isStopped
+			? []
+			: filterPreviewablePorts(workspaceStore.ports, workspaceSelfPort()).filter((p) => p.http_ok)
+	);
+	let activePort = $derived(
+		workspaceStore.previewTarget.kind === 'port' ? workspaceStore.previewTarget.port : null
+	);
+	let fileCount = $derived(workspaceStore.openFileTabs.length);
+	let terminalsRunning = $derived(
+		isFrozen || isPaused || isStopped ? 0 : terminalPanel.runningCount
+	);
+	let machineStateWord = $derived(
+		machine
+			? machineStateLabel(machine, isWakingActive ? workspaceStore.wakingState?.tier : null, {
+					includeRunning: true
+				})
+			: ''
+	);
+	let machineAlert = $derived(hasBrokenConnector || isError);
+	let heldThread = $derived.by(() => {
+		if (!workspaceStore.sideThread) return null;
+		const summary = workspaceStore.splitThreadSummary;
+		const status = workspaceStore.splitThread?.status ?? summary?.status;
+		return {
+			title: workspaceStore.splitThread?.title || summary?.title || 'Thread',
+			waiting: status === 'needs_you' || summary?.bucket === 'needs_you',
+			working: status === 'working'
+		};
+	});
+	let panelsLive = $derived(portsCount > 0 || terminalsRunning > 0);
+
+	let canStartGoalHere = $derived(
+		!isPreUpdate &&
+			(workspaceStore.goalsSupported ||
+				workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug))
+	);
+	let hasGoalList = $derived(
+		!isPreUpdate && (workspaceStore.goalsSupported || workspaceStore.goals.length > 0)
+	);
+	let hasChatMenu = $derived(
+		Boolean(thread && !isDraft && !goalsOpen) || canStartGoalHere || (hasGoalList && !goalsOpen)
+	);
+
+	// Back returns to the parent only when you came from it; the context line is the way there otherwise.
+	let cameFromParent = $derived.by(() => {
+		const prev = threadHistory.previous;
+		return Boolean(
+			parentThread && prev && prev.machine === parentThread.machine && prev.threadId === parentThread.id
+		);
+	});
+
+	let mobileBackLabel = $derived(
+		isSecondaryMachineTab
+				? 'Back to Machine overview'
+				: backToGoal || (isCommitPane && leadGoal)
+					? 'Back to the goal'
+					: mobileView === 'chat'
+						? parentThread && cameFromParent
+							? `Back to ${parentThread.title}`
+							: 'Back to Workspace inbox'
+						: 'Back to the thread'
+	);
+
+	interface MobileSub {
+		text: string;
+		aria?: string;
+		run?: () => void;
+		/** Opens a sheet or a menu: the line carries a chevron. */
+		popup?: boolean;
+		glyph?: boolean;
+		mono?: boolean;
+	}
+
+	function toggleMachineSwitcher(): void {
+		menuOpen = false;
+		workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
+	}
+
+	let mobileSub = $derived.by((): MobileSub | null => {
+		if (mobileView === 'chat') {
+			if (parentThread) {
+				return {
+					text: `in ${parentThread.title}`,
+					aria: `Open the parent thread, ${parentThread.title}`,
+					run: openParentThread
+				};
+			}
+			// A goal's worker sits under its goal, as a subagent sits under its parent.
+			if (threadGoal && !leadGoal && !isDraft && !goalsOpen) {
+				const name = workspaceStore.goalNameOf(threadGoal);
+				return { text: `in ${name}`, aria: `Open the goal, ${name}`, run: openThreadGoal };
+			}
+			if (!machine) return null;
+			return {
+				text: machine.slug,
+				aria: `Switch machine (${machine.slug})`,
+				run: toggleMachineSwitcher,
+				popup: true,
+				glyph: true,
+				mono: true
+			};
+		}
+		if (mobileView === 'preview') {
+			if (mobilePreviewMode === 'browser') {
+				return machine ? { text: machine.slug, mono: true } : null;
+			}
+			if (previewPorts.length === 0) return machine ? { text: machine.slug, mono: true } : null;
+			const current = previewPorts.find((p) => p.port === activePort);
+			const name = current ? portName(current) : '';
+			return {
+				text: current ? (name ? `:${current.port} · ${name}` : `:${current.port}`) : 'Choose a port',
+				aria: 'Choose a port',
+				run: () => {
+					portSheetOpen = true;
+					void workspaceStore.refreshPorts({ fresh: true });
+				},
+				popup: true
+			};
+		}
+		if (mobileView === 'project') {
+			if (isCommitPane || !machine) return null;
+			if (isSecondaryMachineTab) return { text: machine.slug, mono: true };
+			return {
+				text: machine.slug,
+				aria: `Switch machine (${machine.slug})`,
+				run: toggleMachineSwitcher,
+				popup: true,
+				glyph: true,
+				mono: true
+			};
+		}
+		return null;
+	});
+
+	type PanelTarget = 'chat' | 'terminal' | 'preview' | 'browser' | 'machine' | 'files' | 'held';
+
+	function goSurface(target: PanelTarget): void {
+		panelsOpen = false;
+		menuOpen = false;
+		if (target === 'terminal') {
+			// The terminal covers the screen on a phone and closes back to where you were.
+			terminalPanel.show();
+			return;
+		}
+		if (target === 'chat') {
+			setMobileView('chat');
+		} else if (target === 'preview') {
+			workspaceStore.openInspector('preview');
+			setMobileView('preview');
+		} else if (target === 'browser') {
+			void preloadNoVNC().catch(() => {});
+			workspaceStore.openBrowser();
+			setMobileView('preview');
+		} else if (target === 'machine') {
+			workspaceStore.openInspector('machine');
+			setMobileView('project');
+		} else if (target === 'files') {
+				const id = workspaceStore.activeFileTabId ?? workspaceStore.openFileTabs[0]?.id;
+			if (id) workspaceStore.selectFileTab(id);
+			else workspaceStore.openFile('', { pin: true });
+		} else if (target === 'held') {
+				const held = workspaceStore.sideThread;
+			if (held) void workspaceStore.selectThread(held.machine, held.threadId);
+		}
+	}
 
 	function handleMobileBack(): void {
 		if (goalsOpen && mobileView === 'chat') {
@@ -484,7 +628,7 @@
 			closeGoalLog();
 			return;
 		}
-		if (mobileView === 'chat' && parentThread) {
+		if (mobileView === 'chat' && parentThread && cameFromParent) {
 			openParentThread();
 			return;
 		}
@@ -514,22 +658,9 @@
 		);
 	}
 
-	function toggleBrowserSurface(): void {
-		if (workspaceStore.inspectorMode === 'browser') {
-			workspaceStore.inspectorMode = null;
-		} else {
-			workspaceStore.openBrowser();
-		}
-	}
-
 	function openSearch(): void {
 		closeMenu();
 		workspaceStore.paletteOpen = true;
-	}
-
-	function handleRefresh(): void {
-		closeMenu();
-		void workspaceStore.refreshAll(true);
 	}
 
 	function autofocusInput(node: HTMLInputElement): void {
@@ -542,7 +673,7 @@
 
 <svelte:window onclick={handleWindowClick} />
 
-{#snippet menuRow(icon: IconName, label: string, run: () => void, opts: { danger?: boolean; disabled?: boolean; testid?: string } = {})}
+{#snippet menuRow(icon: IconName, label: string, run: () => void, opts: { danger?: boolean; disabled?: boolean; testid?: string; keys?: string } = {})}
 	<button
 		type="button"
 		role="menuitem"
@@ -555,7 +686,23 @@
 	>
 		<Icons name={icon} size={compact ? 16 : 13} />
 		<span>{label}</span>
+		{#if opts.keys && !compact}<kbd class="menu-keys">{opts.keys}</kbd>{/if}
 	</button>
+{/snippet}
+
+<!-- The list of shortcuts, over the row that deletes. A phone has no keyboard to list. -->
+{#snippet shortcutsRow()}
+	{#if !compact}
+		{@render menuRow(
+			'keyboard',
+			'Keyboard shortcuts',
+			() => {
+				closeMenu();
+				shortcutsDialog.show();
+			},
+			{ keys: '?' }
+		)}
+	{/if}
 {/snippet}
 
 {#snippet menuRule()}
@@ -581,6 +728,7 @@
 		{@render menuRule()}
 		{@render menuRow('search', 'Find in log', openFindInGoalLog)}
 		{@render menuRow('diff', 'All changes', openGoalChanges, { testid: 'goal-changes' })}
+		{@render shortcutsRow()}
 		{@render menuRule()}
 		{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark all done', () => {
 			if (thread.settled) {
@@ -594,29 +742,48 @@
 	{/if}
 {/snippet}
 
+{#snippet sheetRow(icon: IconName, label: string, run: () => void, opts: { detail?: string; current?: boolean; disabled?: boolean; testid?: string } = {})}
+	<button
+		type="button"
+		role="menuitem"
+		class="mob-sheet-item ws-interactive"
+		class:is-current={opts.current}
+		aria-current={opts.current ? 'true' : undefined}
+		disabled={opts.disabled}
+		data-testid={opts.testid}
+		onclick={run}
+	>
+		<Icons name={icon} size={16} />
+		<span class="mob-sheet-label">{label}</span>
+		{#if opts.detail}
+			<span class="mob-sheet-detail">{opts.detail}</span>
+		{/if}
+		{#if opts.current}
+			<span class="mob-sheet-check" aria-hidden="true"><Icons name="check" size={14} /></span>
+		{/if}
+	</button>
+{/snippet}
+
 {#if compact}
 	{#if mobileView === 'inbox'}
 		<header class="mob-header mob-header--inbox">
-			<div class="mob-inbox-brand">
-				<h1 class="mob-inbox-title">
-					<button
-						type="button"
-						class="mob-view-btn ws-interactive"
-						aria-haspopup="dialog"
-						aria-expanded={inboxScope.menuOpen}
-						aria-label={`Showing ${inboxScopeTitle}. Choose what the inbox lists`}
-						onclick={() => {
-							workspaceStore.projectSwitcherOpen = false;
-							closeMenu();
-							inboxScope.menuOpen = true;
-						}}
-					>
-						<span class="mob-view-label">{inboxScopeTitle}</span>
-						<Icons name="chevron-down" size={13} />
-					</button>
-				</h1>
-				<span class="mob-beta-pill" aria-hidden="true">Beta</span>
-			</div>
+			<h1 class="mob-inbox-title">
+				<button
+					type="button"
+					class="mob-view-btn ws-interactive"
+					aria-haspopup="dialog"
+					aria-expanded={inboxScope.menuOpen}
+					aria-label={`Showing ${inboxScopeTitle}. Choose what the inbox lists`}
+					onclick={() => {
+						workspaceStore.projectSwitcherOpen = false;
+						closeMenu();
+						inboxScope.menuOpen = true;
+					}}
+				>
+					<span class="mob-view-label">{inboxScopeTitle}</span>
+					<Icons name="chevron-down" size={13} />
+				</button>
+			</h1>
 
 			<div class="mob-right">
 				{#if inboxSelect?.active}
@@ -629,221 +796,210 @@
 						Cancel
 					</button>
 				{:else}
-				{#if inboxSelect && workspaceStore.threads.length > 0}
-					<button
-						type="button"
-						class="mob-text-btn ws-interactive"
-						onclick={() => {
-							menuOpen = false;
-							workspaceStore.projectSwitcherOpen = false;
-							inboxSelect.enter();
-						}}
-					>
-						Select
-					</button>
-				{/if}
-				<button
-					type="button"
-					class="mob-icon-btn ws-interactive"
-					aria-label="Search workspace"
-					title="Search"
-					onclick={openSearch}
-				>
-					<Icons name="search" size={16} />
-				</button>
-
-				{#if !isPreUpdate}
 					<button
 						type="button"
 						class="mob-icon-btn ws-interactive"
-						aria-label="New thread"
-						onclick={() => {
-							menuOpen = false;
-							workspaceStore.projectSwitcherOpen = false;
-							startThreadInScope();
-						}}
+						aria-label="Search workspace"
+						title="Search"
+						onclick={openSearch}
 					>
-						<Icons name="square-pen" size={16} />
+						<Icons name="search" size={17} />
 					</button>
-				{/if}
 
-				<button
-					type="button"
-					class="mob-icon-btn ws-interactive"
-					aria-label="More actions"
-					aria-haspopup="menu"
-					aria-expanded={menuOpen}
-					onclick={() => {
-						workspaceStore.projectSwitcherOpen = false;
-						menuOpen = !menuOpen;
-					}}
-				>
-					<Icons name="more" size={16} />
-				</button>
+					{#if !isPreUpdate}
+						<button
+							type="button"
+							class="mob-icon-btn ws-interactive"
+							aria-label="New thread"
+							onclick={() => {
+								menuOpen = false;
+								workspaceStore.projectSwitcherOpen = false;
+								startThreadInScope();
+							}}
+						>
+							<Icons name="square-pen" size={17} />
+						</button>
+					{/if}
 				{/if}
 			</div>
 		</header>
 	{:else}
-		<header class="mob-header mob-header--detail">
+		<!-- One skeleton on every phone view: back, what you are looking at, its one action, the panels. -->
+		<header class="mob-header mob-header--detail" data-mobile-view={mobileView}>
 			<button
 				type="button"
 				class="mob-back-btn ws-interactive"
-				aria-label={isSecondaryMachineTab
-					? 'Back to Machine overview'
-					: backToGoal || (isCommitPane && leadGoal)
-						? 'Back to the goal'
-						: mobileView === 'chat'
-							? parentThread
-								? `Back to ${parentThread.title}`
-								: 'Back to Workspace inbox'
-							: 'Back to chat'}
+				aria-label={mobileBackLabel}
 				onclick={handleMobileBack}
 			>
 				<Icons name="chevron-left" size={18} />
 			</button>
 
-			{#if mobileView === 'preview'}
-				<div class="mob-detail-center mob-detail-center--seg">
-					<SegmentedControl
-						options={[
-							{ value: 'preview', label: 'App', badge: portsCount > 0 ? portsCount : null },
-							{ value: 'browser', label: 'Browser' }
-						]}
-						value={mobilePreviewMode}
-						ariaLabel="Preview mode"
-						role="tablist"
-						size="sm"
-						equalWidth={true}
-						onchange={(mode) => setMobilePreviewMode(mode)}
-					/>
-				</div>
-			{:else if mobileView === 'project' && !isSecondaryMachineTab && !isCommitPane}
-				<div class="mob-detail-center mob-detail-center--seg">
-					<SegmentedControl
-						options={[
-							{ value: 'overview', label: 'Overview' },
-							{
-								value: 'access',
-								label: 'Access',
-								badge: pendingMachineCount > 0 ? pendingMachineCount : null
-							}
-						]}
-						value={workspaceStore.machineInspectorTab === 'access' ? 'access' : 'overview'}
-						ariaLabel="Machine sections"
-						role="tablist"
-						size="sm"
-						equalWidth={true}
-						onchange={(tab) => {
-							workspaceStore.machineInspectorTab = tab;
-							workspaceStore.openInspector('machine');
-						}}
-					/>
-				</div>
-			{:else}
-				<div class="mob-detail-center">
-					<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
-					{#if machine && !isCommitPane}
+			<div class="mob-detail-center">
+				<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
+				{#if mobileSub}
+					{#if mobileSub.run}
 						<button
 							type="button"
-							class="mob-machine-trigger ws-interactive"
-							class:is-frozen={isFrozen}
-							aria-haspopup="menu"
-							aria-expanded={workspaceStore.projectSwitcherOpen}
-							aria-label={`Switch machine (${machine.slug})`}
-							onclick={() => {
-								menuOpen = false;
-								workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
-							}}
+							class="mob-sub mob-sub--btn ws-interactive"
+							class:is-frozen={mobileSub.glyph && isFrozen}
+							aria-label={mobileSub.aria}
+							aria-haspopup={mobileSub.popup ? 'dialog' : undefined}
+							data-testid="mob-header-sub"
+							onclick={mobileSub.run}
 						>
-							<MachineStatusGlyph {machine} snowflakeSize={10} />
-							<span class="mob-machine-slug ws-mono">{machine.slug}</span>
-							<span class="mob-machine-chev" aria-hidden="true">
-								<Icons name="chevron-down" size={10} />
-							</span>
+							{#if mobileSub.glyph && machine}
+								<MachineStatusGlyph {machine} snowflakeSize={10} />
+							{/if}
+							<span class="mob-sub-text" class:ws-mono={mobileSub.mono}>{mobileSub.text}</span>
+							{#if mobileSub.popup}
+								<span class="mob-sub-chev" aria-hidden="true">
+									<Icons name="chevron-down" size={10} />
+								</span>
+							{/if}
 						</button>
+					{:else}
+						<span class="mob-sub" data-testid="mob-header-sub">
+							<span class="mob-sub-text" class:ws-mono={mobileSub.mono}>{mobileSub.text}</span>
+						</span>
 					{/if}
-				</div>
-			{/if}
+				{/if}
+			</div>
 
 			<div class="mob-right">
-				{#if mobileView === 'chat' || (mobileView === 'project' && !isCommitPane)}
+				{#if mobileView === 'chat' && hasChatMenu}
 					<button
+						bind:this={menuBtnEl}
 						type="button"
 						class="mob-icon-btn ws-interactive"
-						aria-label={portsCount > 0 ? `Open preview (${portsCount})` : 'Open preview'}
-						title="Preview"
+						aria-label={leadGoal ? 'Goal actions' : 'Thread actions'}
+						aria-haspopup="menu"
+						aria-expanded={menuOpen}
 						onclick={() => {
-							workspaceStore.openInspector('preview');
-							setMobileView('preview');
+							workspaceStore.projectSwitcherOpen = false;
+							menuOpen = !menuOpen;
 						}}
 					>
-						<Icons name="globe" size={16} />
-						{#if portsCount > 0}
-							<span class="mob-icon-dot mob-icon-dot--ok" aria-hidden="true"></span>
-						{/if}
+						<Icons name="more" size={17} />
 					</button>
-
+				{:else if mobileView === 'preview'}
 					<button
 						type="button"
 						class="mob-icon-btn ws-interactive"
-						aria-label="Open browser"
-						title="Browser"
-						onclick={() => {
-							workspaceStore.openBrowser();
-							setMobileView('preview');
-						}}
+						aria-label="Reload"
+						onclick={() => surfaceCommands.reload()}
 					>
-						<Icons name="compass" size={16} />
-					</button>
-				{/if}
-
-				{#if mobileView === 'chat' || mobileView === 'preview'}
-					<button
-						type="button"
-						class="mob-icon-btn ws-interactive"
-						aria-label={pendingMachineCount > 0
-							? `Open machine (${pendingMachineCount} pending)`
-							: 'Open machine'}
-						title="Machine"
-						onclick={() => {
-							workspaceStore.openInspector('machine');
-							setMobileView('project');
-						}}
-					>
-						<Icons name="cpu" size={16} />
-						{#if hasBrokenConnector || isError}
-							<span class="mob-icon-dot mob-icon-dot--err" aria-hidden="true"></span>
-						{/if}
+						<Icons name="refresh" size={16} />
 					</button>
 				{/if}
 
 				<button
-					bind:this={menuBtnEl}
 					type="button"
 					class="mob-icon-btn ws-interactive"
-					aria-label="More actions"
-					aria-haspopup="menu"
-					aria-expanded={menuOpen}
+					aria-label="Panels"
+					aria-haspopup="dialog"
+					aria-expanded={panelsOpen}
+					data-testid="mob-panels"
 					onclick={() => {
+						menuOpen = false;
 						workspaceStore.projectSwitcherOpen = false;
-						menuOpen = !menuOpen;
+						panelsOpen = true;
 					}}
 				>
-					<Icons name="more" size={16} />
+					<Icons name="panels" size={17} />
+					{#if machineAlert}
+						<span class="mob-icon-dot mob-icon-dot--err" aria-hidden="true"></span>
+					{:else if panelsLive}
+						<span class="mob-icon-dot mob-icon-dot--live" aria-hidden="true"></span>
+					{/if}
 				</button>
 			</div>
 		</header>
 	{/if}
 
-	{#if menuOpen}
-		<button
-			type="button"
-			class="mob-sheet-scrim"
-			aria-label="Close actions"
-			onclick={closeMenu}
-		></button>
-		<div class="mob-action-sheet" role="menu" aria-label="Workspace actions">
-			<div class="mob-sheet-handle" aria-hidden="true"></div>
+	<!-- Panels: every surface beside the thread, each with what is live in it. -->
+	<BottomSheet
+		open={panelsOpen}
+		role="menu"
+		ariaLabel="Panels"
+		closeStyle="none"
+		onClose={() => (panelsOpen = false)}
+	>
+		<div class="mob-sheet-list" data-testid="mob-panels-sheet">
+			{@render sheetRow('message', 'Thread', () => goSurface('chat'), {
+				detail: goalsOpen ? 'Goals' : headerTitle || undefined,
+				current: mobileView === 'chat',
+				testid: 'panel-thread'
+			})}
+			{@render sheetRow('terminal', 'Terminal', () => goSurface('terminal'), {
+				detail: terminalsRunning > 0 ? `${terminalsRunning} running` : undefined,
+				testid: 'panel-terminal'
+			})}
+			{@render sheetRow('globe', 'Preview', () => goSurface('preview'), {
+				detail: portsCount > 0 ? `${portsCount} ${portsCount === 1 ? 'port' : 'ports'}` : undefined,
+				current: mobileView === 'preview' && mobilePreviewMode === 'preview',
+				testid: 'panel-preview'
+			})}
+			{@render sheetRow('compass', 'Browser', () => goSurface('browser'), {
+				current: mobileView === 'preview' && mobilePreviewMode === 'browser',
+				testid: 'panel-browser'
+			})}
+			{@render sheetRow('cpu', 'Machine', () => goSurface('machine'), {
+				detail: machineStateWord || undefined,
+				current: mobileView === 'project' && !isCommitPane,
+				testid: 'panel-machine'
+			})}
+			{@render sheetRow('folder', 'Files', () => goSurface('files'), {
+				detail: fileCount > 0 ? `${fileCount} open` : 'Browse',
+				testid: 'panel-files'
+			})}
+			{#if heldThread}
+				{@render sheetRow('thread-side', heldThread.title, () => goSurface('held'), {
+					detail: heldThread.waiting ? 'Needs you' : heldThread.working ? 'Working' : undefined,
+					testid: 'panel-held-thread'
+				})}
+			{/if}
+		</div>
+	</BottomSheet>
+
+	<BottomSheet
+		open={portSheetOpen}
+		role="menu"
+		title="Ports"
+		onClose={() => (portSheetOpen = false)}
+	>
+		<div class="mob-sheet-list">
+			{#each previewPorts as p (p.port)}
+				<button
+					type="button"
+					role="menuitemradio"
+					aria-checked={p.port === activePort}
+					class="mob-sheet-item ws-interactive"
+					class:is-current={p.port === activePort}
+					onclick={() => {
+						portSheetOpen = false;
+						workspaceStore.openPortPreview(p.port, { userPicked: true });
+					}}
+				>
+					<span class="mob-sheet-port ws-mono ws-tabular">:{p.port}</span>
+					<span class="mob-sheet-label">{portName(p)}</span>
+					{#if p.port === activePort}
+						<span class="mob-sheet-check" aria-hidden="true"><Icons name="check" size={14} /></span>
+					{/if}
+				</button>
+			{/each}
+		</div>
+	</BottomSheet>
+
+	<!-- The thread's own actions, and nothing else: no panel, theme or account rows. -->
+	<BottomSheet
+		open={menuOpen && mobileView === 'chat'}
+		role="menu"
+		ariaLabel={leadGoal ? 'Goal actions' : 'Thread actions'}
+		closeStyle="none"
+		onClose={closeMenu}
+	>
+		<div class="mob-sheet-list" data-testid="mob-thread-sheet">
 			{#if renaming && thread}
 				<form
 					class="mob-rename-form"
@@ -861,207 +1017,69 @@
 					/>
 					<button type="submit" class="mob-rename-save ws-interactive">Save</button>
 				</form>
+				{#if (thread.turn_count ?? 0) > 0}
+					{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
+					{@render menuRow(
+						'refresh',
+						regenerating ? 'Regenerating title…' : 'Regenerate title',
+						() => {
+							renaming = false;
+							void handleRegenerateTitle();
+						},
+						{ disabled: regenerating }
+					)}
+				{/if}
+			{:else if leadGoal && !goalsOpen}
+				{@render goalMenu()}
+				{@render menuRule()}
+				{@render menuRow('flag', 'All goals', openAllGoals)}
+			{:else if thread && !isDraft && !goalsOpen}
+				{@render menuRow('search', 'Find in thread', openFind)}
+				{@render menuRow('edit', 'Rename', startRename)}
+				{#if !isActiveSubagent}
+					{@render menuRow('pin', thread.pinned ? 'Unpin' : 'Pin', togglePin)}
+				{/if}
+				{@render menuRow('bell', thread.subscribed ? 'Unsubscribe' : 'Subscribe', toggleSubscribed)}
+				{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark done', handleMarkDone)}
+				{#if threadGoal || canLeadGoal}
+					{@render menuRow('flag', threadGoal ? 'Open goal' : 'Give it a goal', openThreadGoal)}
+				{/if}
+				{@render menuRow('link', 'Copy link', copyLink)}
+				{#if activeCheckoutPath}
+					{@render menuRow('copy', 'Copy checkout path', copyCheckoutPath)}
+				{/if}
+				{@render menuRule()}
+				{@render menuRow('trash', 'Delete', requestDeleteThread, { danger: true })}
 			{:else}
-				{#if leadGoal && mobileView !== 'inbox' && !goalsOpen}
-					<!-- The goal's own rows first, in the desktop menu's order; the app's follow. -->
-					{@render goalMenu()}
-					{@render menuRule()}
+				{#if canStartGoalHere}
+					{@render menuRow('flag', 'New goal', () => {
+						closeMenu();
+						workspaceStore.openStartGoalDialog();
+					}, { testid: 'mob-new-goal' })}
+				{/if}
+				{#if hasGoalList && !goalsOpen}
 					{@render menuRow('flag', 'All goals', openAllGoals)}
-				{/if}
-				{#if !isPreUpdate && (workspaceStore.goalsSupported || workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)) && (mobileView === 'inbox' || isDraft || goalsOpen)}
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						data-testid="mob-new-goal"
-						onclick={() => {
-							closeMenu();
-							workspaceStore.openStartGoalDialog();
-						}}
-					>
-						<Icons name="flag" size={16} />
-						<span>New goal</span>
-					</button>
-				{/if}
-				{#if !isPreUpdate && mobileView === 'inbox' && (workspaceStore.goalsSupported || workspaceStore.goals.length > 0)}
-					{@render menuRow('flag', 'All goals', openAllGoals)}
-				{/if}
-				{#if !isPreUpdate && mobileView !== 'inbox'}
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						disabled={isUntouchedDraft}
-						onclick={() => {
-							closeMenu();
-							if (workspaceStore.inspectorMode === 'diff') {
-								workspaceStore.inspectorMode = null;
-							}
-							workspaceStore.startDraftThread();
-							workspaceStore.mobileTab = 'chat';
-						}}
-					>
-						<Icons name="plus" size={16} />
-						<span>New thread</span>
-					</button>
-				{/if}
-				<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={handleRefresh}>
-					<Icons name="refresh" size={16} />
-					<span>Refresh</span>
-				</button>
-				{#if thread && !leadGoal && !isDraft && mobileView !== 'inbox' && !goalsOpen}
-					<div class="mob-sheet-div"></div>
-					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={openFind}>
-						<Icons name="search" size={16} />
-						<span>Find in thread</span>
-					</button>
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={startRename}
-					>
-						<Icons name="edit" size={16} />
-						<span>Rename</span>
-					</button>
-					{#if (thread.turn_count ?? 0) > 0}
-						{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
-						<button
-							type="button"
-							role="menuitem"
-							class="mob-sheet-item ws-interactive"
-							disabled={regenerating}
-							onclick={() => void handleRegenerateTitle()}
-						>
-							<Icons name="refresh" size={16} />
-							<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
-						</button>
-					{/if}
-					{#if !isActiveSubagent}
-						<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={togglePin}>
-							<Icons name="pin" size={16} />
-							<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-						</button>
-					{/if}
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={toggleSubscribed}
-					>
-						<Icons name="bell" size={16} />
-						<span>{thread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
-					</button>
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={handleMarkDone}
-					>
-						<Icons name="check" size={16} />
-						<span>{thread.settled ? 'Reopen' : 'Mark done'}</span>
-					</button>
-					{#if threadGoal || canLeadGoal}
-						<button
-							type="button"
-							role="menuitem"
-							class="mob-sheet-item ws-interactive"
-							onclick={openThreadGoal}
-						>
-							<Icons name="flag" size={16} />
-							<span>{threadGoal ? 'Open goal' : 'Give it a goal'}</span>
-						</button>
-					{/if}
-					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={copyLink}>
-						<Icons name="link" size={16} />
-						<span>Copy link</span>
-					</button>
-					{#if activeCheckoutPath}
-						<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={copyCheckoutPath}>
-							<Icons name="copy" size={16} />
-							<span>Copy checkout path</span>
-						</button>
-					{/if}
-					<button
-						type="button"
-						role="menuitem"
-						class="mob-sheet-item mob-sheet-item--danger ws-interactive"
-						onclick={requestDeleteThread}
-					>
-						<Icons name="trash" size={16} />
-						<span>Delete</span>
-					</button>
-				{/if}
-				<div class="mob-sheet-div"></div>
-				<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={cycleTheme}>
-					<Icons
-						name={theme.choice === 'light' ? 'sun' : theme.choice === 'dark' ? 'moon' : 'monitor'}
-						size={16}
-					/>
-					<span>Theme: {themeLabel}</span>
-				</button>
-				{#if workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
-					<a
-						href={resolve('/download')}
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={closeMenu}
-					>
-						<Icons name="download" size={16} />
-						<span>Desktop app</span>
-					</a>
-					<a
-						href={resolve('/projects')}
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={closeMenu}
-					>
-						<Icons name="grid" size={16} />
-						<span>Projects</span>
-					</a>
-				{:else}
-					<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
-					<a
-						href={hostedDashboardUrl('/projects')}
-						target="_blank"
-						rel="noopener noreferrer"
-						role="menuitem"
-						class="mob-sheet-item ws-interactive"
-						onclick={(e) => {
-							e.preventDefault();
-							closeMenu();
-							void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
-						}}
-					>
-						<Icons name="external" size={16} />
-						<span>Account &amp; Billing</span>
-					</a>
-					<!-- eslint-enable svelte/no-navigation-without-resolve -->
 				{/if}
 			{/if}
 		</div>
-	{/if}
+	</BottomSheet>
 {:else}
-	<header
-		class="top-header"
-		class:is-narrow={collapseInactivePills}
-		bind:clientWidth={headerWidth}
-	>
+	<header class="top-header">
 		<div class="top-left">
-			<button
-				type="button"
-				class="icon-btn ws-interactive"
-				title={workspaceStore.railOpen
-					? `Hide sidebar (${formatShortcut('⌘\\')})`
-					: `Show sidebar (${formatShortcut('⌘\\')})`}
-				aria-label={workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar'}
-				aria-pressed={workspaceStore.railOpen}
-				onclick={() => {
-					workspaceStore.railOpen = !workspaceStore.railOpen;
-				}}
-			>
-				<Icons name="sidebar" size={15} />
-			</button>
+			{#if !workspaceStore.railOpen}
+				<button
+					type="button"
+					class="ws-head-btn ws-interactive"
+					title={`Show sidebar (${formatShortcut('⌘\\')})`}
+					aria-label="Show sidebar"
+					data-testid="show-sidebar"
+					onclick={() => {
+						workspaceStore.railOpen = true;
+					}}
+				>
+					<Icons name="sidebar" size={15} />
+				</button>
+			{/if}
 
 			{#if machine}
 				<div class="switcher-anchor" bind:this={switcherEl}>
@@ -1093,7 +1111,7 @@
 				</div>
 			{/if}
 
-			{#if !isPreUpdate && (renaming || (!hideThreadTitle && headerTitle))}
+			{#if !isPreUpdate && (renaming || headerTitle)}
 				<span class="slash" aria-hidden="true">/</span>
 
 				{#if parentThread}
@@ -1136,78 +1154,31 @@
 						onblur={() => void commitRename()}
 					/>
 				{:else}
-					<h1 class="thread-title" title={headerTitle}>
+					<h1 class="thread-title" class:is-unfocused={splitHasFocus} title={headerTitle}>
 						{headerTitle}
 					</h1>
 				{/if}
 			{/if}
 		</div>
 
-		<div class="top-right">
-			<div class="inspector-seg" role="group" aria-label="Workspace panels">
+		{#if thread && !isDraft && !goalsOpen}
+			<div class="top-right">
 				<button
 					type="button"
-					class="seg-item ws-interactive"
-					class:is-active={workspaceStore.inspectorMode === 'preview'}
-					class:is-compact={previewCompact}
-					aria-pressed={workspaceStore.inspectorMode === 'preview'}
-					aria-label={portsCount > 0 ? `Preview (${portsCount})` : 'Preview'}
-					title={`App preview (${formatShortcut('⌘⇧B')})`}
-					onclick={() => workspaceStore.toggleInspector('preview')}
+					class="ws-head-btn ws-interactive"
+					title={`${leadGoal ? 'Find in log' : 'Find in thread'} (${formatShortcut('⌘F')})`}
+					aria-label={leadGoal ? 'Find in log' : 'Find in thread'}
+					data-testid="thread-find"
+					onclick={leadGoal ? openFindInGoalLog : openFind}
 				>
-					<Icons name="globe" size={13} />
-					{#if !previewCompact}
-						<span>Preview</span>
-					{/if}
-					{#if portsCount > 0}
-						<span class="seg-badge ws-tabular">{portsCount}</span>
-					{/if}
+					<Icons name="search" size={14} />
 				</button>
-
-				<button
-					type="button"
-					class="seg-item ws-interactive"
-					class:is-active={workspaceStore.inspectorMode === 'browser'}
-					class:is-compact={browserCompact}
-					aria-pressed={workspaceStore.inspectorMode === 'browser'}
-					aria-label="Browser"
-					title="Machine browser"
-					onpointerenter={() => void preloadNoVNC().catch(() => {})}
-					onpointerdown={() => void preloadNoVNC().catch(() => {})}
-					onclick={toggleBrowserSurface}
-				>
-					<Icons name="compass" size={13} />
-					{#if !browserCompact}
-						<span>Browser</span>
-					{/if}
-				</button>
-
-				<button
-					type="button"
-					class="seg-item ws-interactive"
-					class:is-active={workspaceStore.inspectorMode === 'machine'}
-					class:is-compact={machineCompact}
-					aria-pressed={workspaceStore.inspectorMode === 'machine'}
-					aria-label="Machine"
-					title={`Machine controls and access (${formatShortcut('⌘⇧I')})`}
-					onclick={() => workspaceStore.toggleInspector('machine')}
-				>
-					<Icons name="cpu" size={13} />
-					{#if !machineCompact}
-						<span>Machine</span>
-					{/if}
-					{#if hasBrokenConnector || isError}
-						<span class="ws-dot-err" aria-hidden="true"></span>
-					{/if}
-				</button>
-			</div>
-
-			{#if thread && !isDraft && !goalsOpen}
 				<div class="overflow-wrap" bind:this={menuEl}>
 					<button
 						bind:this={menuBtnEl}
 						type="button"
-						class="icon-btn ws-interactive"
+						class="ws-head-btn ws-interactive"
+						class:is-on={menuOpen}
 						aria-label={leadGoal ? 'Goal actions' : 'Thread actions'}
 						title={leadGoal ? 'Goal actions' : 'Thread actions'}
 						aria-haspopup="menu"
@@ -1224,101 +1195,34 @@
 							{#if leadGoal}
 								{@render goalMenu()}
 							{:else}
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={openFind}
-							>
-								<Icons name="search" size={13} />
-								<span>Find in thread</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={startRename}
-							>
-								<Icons name="edit" size={13} />
-								<span>Rename</span>
-							</button>
-							{#if (thread.turn_count ?? 0) > 0}
-								{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									disabled={regenerating}
-									onclick={() => void handleRegenerateTitle()}
-								>
-									<Icons name="refresh" size={13} />
-									<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
-								</button>
-							{/if}
-							{#if !isActiveSubagent}
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={togglePin}
-								>
-									<Icons name="pin" size={13} />
-									<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-								</button>
-							{/if}
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={toggleSubscribed}
-							>
-								<Icons name="bell" size={13} />
-								<span>{thread.subscribed ? 'Unsubscribe' : 'Subscribe'}</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={handleMarkDone}
-							>
-								<Icons name="check" size={13} />
-								<span>{thread.settled ? 'Reopen' : 'Mark done'}</span>
-							</button>
-							{#if threadGoal || canLeadGoal}
-								<button
-									type="button"
-									role="menuitem"
-									class="menu-item ws-interactive"
-									onclick={openThreadGoal}
-								>
-									<Icons name="flag" size={13} />
-									<span>{threadGoal ? 'Open goal' : 'Give it a goal'}</span>
-								</button>
-							{/if}
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item ws-interactive"
-								onclick={copyLink}
-							>
-								<Icons name="link" size={13} />
-								<span>Copy link</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="menu-item menu-item--danger ws-interactive"
-								onclick={requestDeleteThread}
-							>
-								<Icons name="trash" size={13} />
-								<span>Delete</span>
-							</button>
+								{@render menuRow('edit', 'Rename', startRename)}
+								{#if (thread.turn_count ?? 0) > 0}
+									{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
+									{@render menuRow(
+										'refresh',
+										regenerating ? 'Regenerating title…' : 'Regenerate title',
+										() => void handleRegenerateTitle(),
+										{ disabled: regenerating }
+									)}
+								{/if}
+								{#if !isActiveSubagent}
+									{@render menuRow('pin', thread.pinned ? 'Unpin' : 'Pin', togglePin)}
+								{/if}
+								{@render menuRow('bell', thread.subscribed ? 'Unsubscribe' : 'Subscribe', toggleSubscribed)}
+								{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark done', handleMarkDone)}
+								{#if threadGoal || canLeadGoal}
+									{@render menuRow('flag', threadGoal ? 'Open goal' : 'Give it a goal', openThreadGoal)}
+								{/if}
+								{@render menuRow('link', 'Copy link', copyLink)}
+								{@render shortcutsRow()}
+								{@render menuRule()}
+								{@render menuRow('trash', 'Delete', requestDeleteThread, { danger: true })}
 							{/if}
 						</div>
 					{/if}
 				</div>
-			{/if}
-		</div>
+			</div>
+		{/if}
 	</header>
 {/if}
 
@@ -1354,37 +1258,6 @@
 		min-width: 0;
 		z-index: 25;
 	}
-	.top-header.is-narrow {
-		gap: 6px;
-		padding: 0 12px;
-	}
-	.top-header.is-narrow .top-left {
-		gap: 4px;
-	}
-	.top-header.is-narrow .top-right {
-		gap: 6px;
-	}
-	.top-header.is-narrow .machine-pill {
-		padding: 0 6px;
-		gap: 5px;
-		max-width: 140px;
-	}
-	.top-header.is-narrow .seg-item {
-		padding: 0 7px;
-		gap: 4px;
-	}
-	.top-header.is-narrow .seg-item.is-compact {
-		min-width: 28px;
-		padding: 0 6px;
-	}
-	.top-header.is-narrow .seg-badge {
-		min-width: 16px;
-		padding: 0 4px;
-	}
-	.top-header.is-narrow .slash {
-		margin: 0 -1px;
-	}
-
 	.top-left {
 		display: flex;
 		align-items: center;
@@ -1397,42 +1270,13 @@
 	.top-right {
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 2px;
 		flex-shrink: 0;
 	}
 
 	.switcher-anchor {
 		position: relative;
 		flex: none;
-	}
-
-	.icon-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 28px;
-		height: 28px;
-		box-sizing: border-box;
-		padding: 0;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-		flex: none;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.icon-btn:hover {
-			background: var(--hk-hover);
-			color: var(--hk-text);
-		}
-	}
-	.icon-btn:active {
-		transform: scale(0.97);
 	}
 
 	.machine-pill {
@@ -1536,6 +1380,9 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
+	.thread-title.is-unfocused {
+		color: var(--ws-ink-2);
+	}
 
 	.header-rename-input {
 		flex: 1 1 0;
@@ -1554,70 +1401,6 @@
 		box-shadow: var(--ws-focus-ring);
 	}
 
-	.inspector-seg {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding-left: 6px;
-		border-left: 1px solid var(--ws-border-soft);
-	}
-
-	.seg-item {
-		display: inline-flex;
-		align-items: center;
-		gap: 5px;
-		height: 28px;
-		box-sizing: border-box;
-		padding: 0 9px;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-text-2);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			border-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.seg-item:hover {
-			background: var(--hk-hover);
-			color: var(--hk-text);
-		}
-	}
-	.seg-item:active {
-		transform: scale(0.97);
-	}
-	.seg-item.is-active {
-		background: var(--ws-surface-muted);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
-	}
-	.seg-item.is-compact {
-		min-width: 28px;
-		justify-content: center;
-		padding: 0 7px;
-	}
-
-	.seg-badge {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 18px;
-		height: 18px;
-		padding: 0 5px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-badge-count-bg, var(--ws-surface-muted));
-		color: var(--hk-text-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-	}
-
 	.overflow-wrap {
 		position: relative;
 	}
@@ -1626,7 +1409,7 @@
 		position: absolute;
 		top: calc(100% + 6px);
 		right: 0;
-		min-width: 184px;
+		min-width: 212px;
 		padding: 4px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-md);
@@ -1662,6 +1445,13 @@
 	}
 	.menu-item--danger {
 		color: var(--hk-err);
+	}
+	.menu-keys {
+		flex: none;
+		margin-left: auto;
+		font-family: var(--hk-font-mono);
+		font-size: 11px;
+		color: var(--ws-ink-3);
 	}
 	.menu-div {
 		height: 1px;
@@ -1728,13 +1518,6 @@
 		padding: 0 10px 0 16px;
 	}
 
-	.mob-inbox-brand {
-		display: inline-flex;
-		align-items: center;
-		gap: 7px;
-		min-width: 0;
-	}
-
 	.mob-inbox-title {
 		min-width: 0;
 		margin: 0;
@@ -1775,23 +1558,61 @@
 		inset: -12px -8px;
 	}
 
-	.mob-beta-pill {
-		display: inline-flex;
-		align-items: center;
-		padding: 2px 6px;
-		border-radius: 9999px;
-		border: 1px solid var(--ws-border-soft);
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink-2);
-		font-size: 10.5px;
-		font-weight: 500;
-		line-height: 1;
-		letter-spacing: 0.01em;
-	}
-
 	.mob-header--detail {
 		gap: 4px;
-		padding: 0 10px 0 6px;
+		padding: 0 8px 0 6px;
+	}
+
+	/* The context line under the title: the parent thread, the machine, the port. */
+	.mob-sub {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		max-width: 100%;
+		min-width: 0;
+		padding: 0;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 11.5px;
+		line-height: 14px;
+		text-align: left;
+	}
+	.mob-sub--btn {
+		cursor: pointer;
+	}
+	/* A 14px line with a 40px touch area that stops short of the title above it. */
+	.mob-sub--btn::after {
+		content: '';
+		position: absolute;
+		inset: -4px -8px -14px;
+	}
+	.mob-sub--btn:active {
+		color: var(--ws-ink);
+	}
+	.mob-sub--btn:focus-visible {
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
+	}
+	.mob-sub.is-frozen {
+		color: var(--ws-ink-3);
+	}
+	.mob-sub-text {
+		flex: 0 1 auto;
+		min-width: 0;
+		font-weight: 500;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mob-sub-chev {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+		color: var(--ws-ink-3);
 	}
 
 	.mob-back-btn {
@@ -1837,11 +1658,6 @@
 		padding-left: 2px;
 		gap: 1px;
 	}
-	.mob-detail-center--seg {
-		align-items: center;
-		padding-left: 0;
-	}
-
 	.mob-detail-title {
 		margin: 0;
 		max-width: 100%;
@@ -1855,53 +1671,10 @@
 		text-overflow: ellipsis;
 	}
 
-	.mob-machine-trigger {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		max-width: 100%;
-		min-width: 0;
-		padding: 0;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 11.5px;
-		line-height: 14px;
-		cursor: pointer;
-		overflow: hidden;
-		transition:
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.mob-machine-trigger:active {
-		transform: scale(0.97);
-	}
-	.mob-machine-trigger.is-frozen {
-		color: var(--ws-ink-3);
-	}
-	.mob-machine-slug {
-		flex: 0 1 auto;
-		min-width: 0;
-		font-size: 11.5px;
-		font-weight: 500;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-	.mob-machine-chev {
-		display: inline-flex;
-		align-items: center;
-		flex: none;
-		color: var(--ws-ink-3);
-	}
-
 	.mob-right {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: 8px;
 		flex: none;
 	}
 
@@ -1910,8 +1683,8 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 34px;
-		height: 34px;
+		width: 36px;
+		height: 36px;
 		padding: 0;
 		border: 0;
 		border-radius: var(--ws-radius-btn-md, 7px);
@@ -1960,10 +1733,11 @@
 		color: var(--ws-ink);
 	}
 
+	/* 36px drawn, 44px to touch; the 8px gap keeps neighbours' areas apart. */
 	.mob-icon-btn::after {
 		content: '';
 		position: absolute;
-		inset: -5px;
+		inset: -4px;
 	}
 	.mob-icon-btn:disabled {
 		opacity: 0.35;
@@ -1984,52 +1758,58 @@
 	.mob-icon-dot {
 		position: absolute;
 		top: 6px;
-		right: 6px;
-		width: 5px;
-		height: 5px;
+		right: 5px;
+		width: 6px;
+		height: 6px;
 		border-radius: 999px;
 		pointer-events: none;
 	}
-	.mob-icon-dot--ok {
-		background: var(--ws-accent);
+	.mob-icon-dot--live {
+		background: var(--ws-ink-3);
 	}
 	.mob-icon-dot--err {
 		background: var(--hk-err-dot);
 	}
 
-	.mob-sheet-scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 70;
-		border: 0;
-		background: var(--ws-modal-scrim);
-		cursor: default;
-	}
-
-	.mob-action-sheet {
-		position: fixed;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		z-index: 75;
+	.mob-sheet-list {
 		display: flex;
 		flex-direction: column;
-		max-height: calc(100dvh - 48px);
-		overflow-y: auto;
-		padding: 6px 10px max(14px, env(safe-area-inset-bottom));
-		border-top: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-lg) var(--ws-radius-lg) 0 0;
-		background: var(--ws-pop-bg);
-		box-shadow: var(--ws-pop-shadow);
-		overscroll-behavior: contain;
+		padding: 2px 10px max(14px, env(safe-area-inset-bottom));
 	}
-
-	.mob-sheet-handle {
-		width: 36px;
-		height: 4px;
-		margin: 4px auto 8px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-sheet-handle-bg, var(--hk-border-strong));
+	.mob-sheet-label {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mob-sheet-detail {
+		flex: 0 1 auto;
+		min-width: 0;
+		max-width: 55%;
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-md);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mob-sheet-check {
+		display: inline-flex;
+		flex: none;
+		color: var(--ws-ink-2);
+	}
+	.mob-sheet-port {
+		flex: none;
+		min-width: 52px;
+		font-size: var(--ws-text-md);
+		color: var(--ws-ink-2);
+	}
+	.mob-sheet-item.is-current {
+		background: var(--ws-selected-row-bg);
+	}
+	.mob-sheet-item:disabled {
+		opacity: 0.45;
+		cursor: default;
 	}
 
 	.mob-sheet-item {

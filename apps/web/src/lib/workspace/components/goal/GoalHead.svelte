@@ -1,7 +1,6 @@
 <!--
-  The 48px head every goal right pane has: delegates to the canonical
-  InspectorHead, adding optional Unified | Split diff mode switcher, Wrap
-  toggle, Refresh, and Open full thread controls.
+  The head a goal's right pane has: the shared InspectorHead with the diff's
+  own actions (Unified | Split, Wrap, Refresh, Open full thread).
 -->
 <script lang="ts">
 	import InspectorHead from '../inspector/InspectorHead.svelte';
@@ -57,7 +56,7 @@
 		{#if onToggleWrap}
 			<button
 				type="button"
-				class="gh-icon ws-interactive"
+				class="ws-head-btn ws-interactive"
 				class:is-on={wrapLines}
 				aria-pressed={wrapLines}
 				onclick={onToggleWrap}
@@ -71,69 +70,30 @@
 		{#if onRefresh}
 			<button
 				type="button"
-				class="gh-icon ws-interactive"
+				class="ws-head-btn ws-interactive"
 				disabled={refreshing}
 				onclick={onRefresh}
 				title="Refresh changes"
 				aria-label="Refresh changes"
 			>
 				{#if refreshing}
-					<WorkMark size={13} />
+					<WorkMark size={14} />
 				{:else}
-					<Icons name="refresh" size={13} />
+					<Icons name="refresh" size={14} />
 				{/if}
 			</button>
 		{/if}
 		{#if onOpenFull}
 			<button
 				type="button"
-				class="gh-icon ws-interactive"
+				class="ws-head-btn ws-interactive"
 				onclick={onOpenFull}
 				title="Open full thread"
 				aria-label="Open full thread"
 				data-testid="goal-head-open-full"
 			>
-				<Icons name="external" size={13} />
+				<Icons name="external" size={14} />
 			</button>
 		{/if}
 	{/snippet}
 </InspectorHead>
-
-<style>
-	.gh-icon {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: var(--ws-btn-icon-size, 32px);
-		height: var(--ws-btn-icon-size, 32px);
-		flex: none;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-	}
-	.gh-icon:disabled {
-		opacity: 0.5;
-		cursor: default;
-	}
-	.gh-icon.is-on {
-		background: var(--ws-surface-subtle);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
-	}
-	.gh-icon:focus-visible {
-		outline: none;
-		box-shadow: var(--ws-focus-ring);
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.gh-icon:hover:not(:disabled):not(.is-on) {
-			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-		}
-		.gh-icon.is-on:hover:not(:disabled) {
-			background: var(--ws-control-hover-bg);
-			color: var(--ws-ink);
-		}
-	}
-</style>

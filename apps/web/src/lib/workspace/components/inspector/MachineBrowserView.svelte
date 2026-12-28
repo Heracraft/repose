@@ -14,6 +14,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { RECONNECT_DELAYS_MS } from '$lib/workspace/reconnect';
+	import { surfaceCommands } from '$lib/workspace/surfaceCommands.svelte';
 	import Icons from '../shell/Icons.svelte';
 
 	type Phase = 'idle' | 'connecting' | 'watching' | 'disconnected';
@@ -116,6 +117,16 @@
 	});
 	const showBridgeBadge = $derived((hostBridgeActive ?? bridgeActive) && isLiveWatching);
 	const showDock = $derived(isLiveWatching);
+
+	// On a phone the shell's header holds Reload.
+	let seenReloadNonce = surfaceCommands.reloadNonce;
+	$effect(() => {
+		const nonce = surfaceCommands.reloadNonce;
+		if (nonce === seenReloadNonce) return;
+		seenReloadNonce = nonce;
+		if (untrack(() => isUnavailable)) return;
+		untrack(() => void connect(machine, 0, true));
+	});
 
 	function setDragViewport(r: RFBClass, on: boolean): void {
 		(r as RFBClass & { dragViewport: boolean }).dragViewport = on;

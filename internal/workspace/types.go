@@ -203,6 +203,9 @@ type ToolStep struct {
 	SubagentRole   string     `json:"subagent_role,omitempty"`
 	SubagentStatus string     `json:"subagent_status,omitempty"`
 	Substeps       []ToolStep `json:"substeps,omitempty"`
+	// ByUser marks a `!` command the person ran while the agent worked: it is a
+	// step of the running turn, and no tool of the agent's.
+	ByUser bool `json:"by_user,omitempty"`
 	// Compaction is set on a step whose Kind is "compaction"
 	// (docs/interfaces/workspace-compaction.md).
 	Compaction *Compaction `json:"compaction,omitempty"`
@@ -340,6 +343,10 @@ type ThreadPatchedEvent struct {
 type CompactMutationResponse struct {
 	Summary          ThreadSummary     `json:"summary"`
 	Turn             *Turn             `json:"turn,omitempty"`
+	// TurnID and Step are one step that a turn got while its agent writes. The whole
+	// turn in Turn would race the agent's words, which go out one by one.
+	TurnID           string            `json:"turn_id,omitempty"`
+	Step             *ToolStep         `json:"step,omitempty"`
 	Queue            []QueuedMessage   `json:"queue"`
 	PendingApprovals []PendingApproval `json:"pending_approvals"`
 }
@@ -525,6 +532,7 @@ type ListeningPort struct {
 	Title       string    `json:"title,omitempty"`
 	Framework   string    `json:"framework,omitempty"`
 	TmuxWindow  string    `json:"tmux_window,omitempty"`
+	TerminalID  string    `json:"terminal_id,omitempty"` // the TerminalWindow it was started in
 	Agent       AgentKind `json:"agent,omitempty"`
 	ThreadID    string    `json:"thread_id,omitempty"`
 	ThreadTitle string    `json:"thread_title,omitempty"`
@@ -559,6 +567,10 @@ type TerminalWindow struct {
 	CWD     string `json:"cwd"`
 	Command string `json:"command"`
 	Active  bool   `json:"active"`
+	// Running says that a program has the terminal, and not its shell.
+	Running bool `json:"running,omitempty"`
+	// ScriptID names the saved script this window was opened for.
+	ScriptID string `json:"script_id,omitempty"`
 }
 
 type AgentModelOption struct {
@@ -618,7 +630,7 @@ type HealthResponse struct {
 
 // daemonFeatures grows with each group of routes that a page may call. A word
 // is never taken back while a page in use asks for it.
-var daemonFeatures = []string{"agent_logins", "batch", "goals", "stop_port", "usage"}
+var daemonFeatures = []string{"agent_logins", "batch", "goals", "scripts", "stop_port", "usage"}
 
 type FleetResponse struct {
 	Machines      []Machine `json:"machines"`
@@ -821,6 +833,8 @@ type BrowserTabActionRequest struct {
 type CreateTerminalRequest struct {
 	CWD  string `json:"cwd,omitempty"`
 	Name string `json:"name,omitempty"`
+	// Command is typed at the new window's prompt.
+	Command string `json:"command,omitempty"`
 }
 
 type ApprovalDecisionRequest struct {

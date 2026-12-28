@@ -79,9 +79,10 @@ func newLocalBackend(version, workspaceURL, localDir string, hub *EventHub) (*lo
 	} else {
 		repoRoot := workspace.DetectLocalRepo(lb.localDir)
 		srv := workspace.NewServer(workspace.Config{
-			RepoRoot: repoRoot,
-			Mode:     "local",
-			Version:  version,
+			RepoRoot:    repoRoot,
+			ScriptsPath: workspace.DefaultWorkspaceScriptsPath(),
+			Mode:        "local",
+			Version:     version,
 		})
 		// End the login panes a previous run of this embedded server left. Its
 		// tmux socket name is derived from its mode, home and project root

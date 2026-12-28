@@ -3,7 +3,7 @@
 // replaced under an open page, so the page asks for a word before it calls a later route.
 import type { HealthResponse } from './types';
 
-export type DaemonFeature = 'agent_logins' | 'batch' | 'goals' | 'usage';
+export type DaemonFeature = 'agent_logins' | 'batch' | 'goals' | 'scripts' | 'usage';
 
 /** null: a daemon from before the list. It is asked, and a 404 is its no. */
 type Known = Set<string> | null;

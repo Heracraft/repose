@@ -79,6 +79,48 @@
 	--t-red: #b4403a;
 	--t-bar: #f0f0f2;
 	--t-bar-fg: #3f3f46;
+
+	/* The product surface, as Workspace and the Dashboard draw it (the
+	   hero's stage, 01's artifacts, the host telemetry). One ladder: the
+	   stage, a window on it, a card in the window, a field in the card.
+	   In the dark each step is lighter than its container (I-2623). */
+	--us-win: #ffffff;
+	--us-card: #ffffff;
+	--us-pop: #ffffff;
+	--us-field: #f4f4f5;
+	--us-field-on: #ffffff;
+	--us-line: #e4e4e7;
+	--us-line-2: #ececee;
+	--us-ink: #18181b;
+	--us-ink-2: #52525b;
+	--us-ink-3: #71717a;
+	--us-invert: #18181b;
+	--us-invert-ink: #ffffff;
+	--us-add: #15803d;
+	--us-del: #b91c1c;
+	--us-ice: #3b6ea8;
+	--us-ice-wash: #eef4fb;
+	--us-shadow-win: 0 1px 2px rgb(24 24 27 / 0.05), 0 28px 56px -28px rgb(24 24 27 / 0.28);
+	--us-shadow-pop:
+		0 1px 2px rgb(24 24 27 / 0.06), 0 16px 36px -14px rgb(24 24 27 / 0.3),
+		0 4px 10px -4px rgb(24 24 27 / 0.08);
+	--us-rim: rgb(255 255 255 / 0.9);
+	/* 01's bento tiles: the stage fill inside a quiet edge. */
+	--bt-edge: #e8e8eb;
+	/* A key: a raised tile inside a window (01's agent marks, the undo). */
+	--us-tile: #ffffff;
+	--us-shadow-key: 0 1px 2px rgb(24 24 27 / 0.08), 0 6px 14px -6px rgb(24 24 27 / 0.22);
+
+	/* The app the hero's preview renders (UnifiedStage.svelte): another
+	   product's page, so it wears its own warm paper and one brand colour,
+	   the only saturated fill on the stage. */
+	--lg-bg: #fdfcfa;
+	--lg-card: #ffffff;
+	--lg-line: #ebe7e2;
+	--lg-ink: #1c1917;
+	--lg-ink-2: #78716c;
+	--lg-brand: #c9432a;
+	--lg-on-brand: #ffffff;
 }
 @media (min-width: 640px) and (max-width: 1023.98px) {
 	.landing {
@@ -130,6 +172,34 @@
 		--t-red: #e48c86;
 		--t-bar: #18181b;
 		--t-bar-fg: #a1a1aa;
+		--us-win: #111113;
+		--us-card: #18181b;
+		--us-pop: #18181b;
+		--us-field: #27272a;
+		--us-field-on: #3f3f46;
+		--us-line: #27272a;
+		--us-line-2: #202024;
+		--us-ink: #f4f4f5;
+		--us-ink-2: #a1a1aa;
+		--us-ink-3: #8b8b94;
+		--us-invert: #f4f4f5;
+		--us-invert-ink: #09090b;
+		--us-add: #4ade80;
+		--us-del: #f87171;
+		--us-ice: #9cc3ee;
+		--us-ice-wash: #1b222c;
+		--us-shadow-win: 0 28px 56px -24px rgb(0 0 0 / 0.8);
+		--us-shadow-pop: 0 18px 40px -12px rgb(0 0 0 / 0.85), 0 4px 10px -4px rgb(0 0 0 / 0.5);
+		--us-rim: rgb(250 250 250 / 0.06);
+		--bt-edge: #1f1f23;
+		--us-tile: #27272a;
+		--us-shadow-key: 0 1px 2px rgb(0 0 0 / 0.5), 0 8px 16px -6px rgb(0 0 0 / 0.7);
+		--lg-bg: #1a1817;
+		--lg-card: #211f1d;
+		--lg-line: #2e2a27;
+		--lg-ink: #f5f5f4;
+		--lg-ink-2: #a8a29e;
+		--lg-brand: #d24b30;
 	}
 }
 :root[data-theme='dark'] .landing,
@@ -170,6 +240,34 @@
 	--t-red: #e48c86;
 	--t-bar: #18181b;
 	--t-bar-fg: #a1a1aa;
+	--us-win: #111113;
+	--us-card: #18181b;
+	--us-pop: #18181b;
+	--us-field: #27272a;
+	--us-field-on: #3f3f46;
+	--us-line: #27272a;
+	--us-line-2: #202024;
+	--us-ink: #f4f4f5;
+	--us-ink-2: #a1a1aa;
+	--us-ink-3: #8b8b94;
+	--us-invert: #f4f4f5;
+	--us-invert-ink: #09090b;
+	--us-add: #4ade80;
+	--us-del: #f87171;
+	--us-ice: #9cc3ee;
+	--us-ice-wash: #1b222c;
+	--us-shadow-win: 0 28px 56px -24px rgb(0 0 0 / 0.8);
+	--us-shadow-pop: 0 18px 40px -12px rgb(0 0 0 / 0.85), 0 4px 10px -4px rgb(0 0 0 / 0.5);
+	--us-rim: rgb(250 250 250 / 0.06);
+	--bt-edge: #1f1f23;
+	--us-tile: #27272a;
+	--us-shadow-key: 0 1px 2px rgb(0 0 0 / 0.5), 0 8px 16px -6px rgb(0 0 0 / 0.7);
+	--lg-bg: #1a1817;
+	--lg-card: #211f1d;
+	--lg-line: #2e2a27;
+	--lg-ink: #f5f5f4;
+	--lg-ink-2: #a8a29e;
+	--lg-brand: #d24b30;
 }
 /* ---------- The stage ----------
 
@@ -256,3 +354,166 @@
 
    The hero's figure stands on the plain stage, as every other picture
    does: one frame (the window) on one ground, no dot field between. */
+
+/* ---------- The product surface ----------
+
+   The hero's stage, 01's four artifacts and the host telemetry are drawn
+   in the product's own parts: a card, a floating card, a chip, a row, a
+   segmented control and a button, as Workspace's thread and the
+   Dashboard's lists draw them, at their real size (13px text, 28px
+   controls). Colour is the product's: zinc, the inverted primary button,
+   the frozen ice, and green and red on a diff alone. */
+.landing .us-card {
+	border: 1px solid var(--us-line);
+	border-radius: 10px;
+	background: var(--us-card);
+	color: var(--us-ink);
+}
+.landing .us-pop {
+	border: 1px solid var(--us-line);
+	border-radius: 12px;
+	background: var(--us-pop);
+	box-shadow:
+		inset 0 1px 0 var(--us-rim),
+		var(--us-shadow-pop);
+	color: var(--us-ink);
+}
+.landing :is(.us-card, .us-pop, .us-win) {
+	font-family: var(--hk-font-sans);
+	font-size: 0.8125rem;
+	line-height: 1.25rem;
+	text-align: left;
+}
+.landing :is(.us-card, .us-pop, .us-win) p {
+	margin: 0;
+}
+.landing .us-mono {
+	font-family: var(--hk-font-mono);
+	font-size: 0.71875rem;
+	letter-spacing: -0.01em;
+}
+.landing .us-dim {
+	color: var(--us-ink-3);
+}
+.landing .us-chip {
+	display: inline-flex;
+	align-items: center;
+	max-width: 100%;
+	padding: 1px 7px;
+	border: 1px solid var(--us-line);
+	border-radius: 6px;
+	background: var(--us-field);
+	font-family: var(--hk-font-mono);
+	font-size: 0.71875rem;
+	line-height: 1.125rem;
+	letter-spacing: -0.01em;
+	color: var(--us-ink);
+	white-space: nowrap;
+}
+.landing .us-h {
+	display: flex;
+	align-items: center;
+	gap: 0.4rem;
+	margin: 0;
+	font-size: 0.71875rem;
+	font-weight: 500;
+	line-height: 1rem;
+	color: var(--us-ink-3);
+}
+.landing .us-seg {
+	display: inline-flex;
+	gap: 1px;
+	padding: 2px;
+	border: 1px solid var(--us-line);
+	border-radius: 8px;
+	background: var(--us-field);
+}
+.landing .us-seg > button {
+	min-width: 2rem;
+	height: 1.5rem;
+	padding: 0 0.45rem;
+	border: 0;
+	border-radius: 6px;
+	background: none;
+	font: inherit;
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	color: var(--us-ink-2);
+	cursor: pointer;
+}
+.landing .us-seg > button[aria-pressed='true'] {
+	background: var(--us-field-on);
+	box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+	color: var(--us-ink);
+}
+.landing .us-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.4rem;
+	height: 1.75rem;
+	padding: 0 0.625rem;
+	border: 1px solid var(--us-line);
+	border-radius: 7px;
+	background: var(--us-field);
+	font: inherit;
+	font-size: 0.78125rem;
+	font-weight: 500;
+	color: var(--us-ink);
+	white-space: nowrap;
+	cursor: pointer;
+	transition: background-color var(--hk-dur-fast) var(--hk-ease);
+}
+.landing .us-btn:hover {
+	background: var(--us-field-on);
+}
+.landing .us-btn--primary {
+	border-color: transparent;
+	background: var(--us-invert);
+	color: var(--us-invert-ink);
+}
+.landing .us-btn--primary:hover {
+	background: var(--us-invert);
+	opacity: 0.88;
+}
+.landing :is(.us-btn, .us-seg > button):focus-visible {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: 2px;
+}
+.landing .us-kbd {
+	padding: 0 0.3rem;
+	border-radius: 4px;
+	background: color-mix(in srgb, currentColor 14%, transparent);
+	font-family: var(--hk-font-mono);
+	font-size: 0.625rem;
+	line-height: 1rem;
+}
+/* A state word with its mark: a dot for running, the flake for frozen. */
+.landing .us-state {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.35rem;
+	font-size: 0.75rem;
+	color: var(--us-ink-2);
+	white-space: nowrap;
+}
+.landing .us-state > i {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--us-ink-3);
+}
+.landing .us-state.live {
+	color: var(--pic-accent);
+}
+.landing .us-state.live > i {
+	background: var(--pic-accent);
+}
+.landing .us-state.ice {
+	color: var(--us-ice);
+}
+@media (prefers-reduced-motion: reduce) {
+	.landing .us-btn {
+		transition: none;
+	}
+}

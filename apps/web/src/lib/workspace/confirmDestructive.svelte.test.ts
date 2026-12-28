@@ -204,6 +204,7 @@ const mockStore = $state({
 	error: null as string | null,
 	ports: [] as { port: number; title?: string; framework?: string; process?: string }[],
 	terminals: [] as unknown[],
+	runningShellCommand: () => undefined,
 	agents: [] as { kind: string; label: string; installed: boolean }[],
 	governance: undefined as MachineGovernance | undefined,
 	gitBranches: undefined as { worktree?: string } | undefined,
@@ -1047,7 +1048,7 @@ describe('Workspace destructive ConfirmDialog gating', () => {
 		vi.mocked(mockStore.deleteThread).mockClear();
 		const mobile = mountInHk(TopHeader, { compact: true });
 		try {
-			mobile.target.querySelector<HTMLButtonElement>('button[aria-label="More actions"]')!.click();
+			mobile.target.querySelector<HTMLButtonElement>('button[aria-label="Thread actions"]')!.click();
 			flushSync();
 			[...mobile.target.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
 				.find((b) => b.textContent?.trim() === 'Delete')!

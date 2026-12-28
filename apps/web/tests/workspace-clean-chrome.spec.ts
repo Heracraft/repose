@@ -514,7 +514,7 @@ test.describe('Workspace clean chrome & flattened MachineInspector', () => {
 
 		// 2. Single 48px header with inline Overview / Access tabs — zero nested .mi-tabs bar
 		await expect(inspector.locator('.mi-tabs')).toHaveCount(0);
-		const header = inspector.locator('header.mi-header');
+		const header = inspector.locator('header.ws-ih');
 		await expect(header).toBeVisible();
 		const headerBox = await header.boundingBox();
 		expect(headerBox).not.toBeNull();

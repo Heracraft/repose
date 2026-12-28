@@ -36,6 +36,7 @@ type Config struct {
 	AttachmentDir     string
 	PrefsPath         string
 	TriggersPath      string
+	ScriptsPath       string
 	ThreadsDir        string
 	// WakeSocket is the socket that starts this daemon when something connects.
 	// A timer connects to it when a held thread goes on. Empty sets no timer.
@@ -49,6 +50,10 @@ type Config struct {
 	// ResolveAgentLoginTmuxSocket; empty means a name derived from the
 	// server's listener or, with none, from its mode, home and project root.
 	AgentLoginTmuxSocket string
+	// TerminalTmuxSocket names the tmux server of the Terminal panel (tmux -L).
+	// Empty is the user's own server. IsolatedTerminalTmuxSocket names one for a
+	// daemon beside the machine's own.
+	TerminalTmuxSocket string
 	// RepoRootPinned says RepoRoot came from a flag. An unpinned root that is
 	// the home directory is asked for again later: guestd clones a new
 	// machine's repository after the daemon may have started (I-1968).
@@ -95,8 +100,14 @@ type Server struct {
 	portsCache    *Coalescer
 	commandsCache *slashCommandsCache
 
+	term        *termTmux
+	termMu      sync.Mutex
+	scripts     *scriptStore
+	scriptRunMu sync.Mutex
+
 	portsWatchMu   sync.Mutex
 	lastPortsFP    string
+	lastTermsFP    string
 	portsTriggerCh chan struct{}
 
 	// Browser CDP/VNC loopback ports (overridable in tests).
@@ -198,6 +209,8 @@ func NewServer(cfg Config) *Server {
 		portsCache:      NewCoalescer(1 * time.Second),
 		commandsCache:   newSlashCommandsCache(),
 		portsTriggerCh:  make(chan struct{}, 1),
+		term:            &termTmux{socket: strings.TrimSpace(cfg.TerminalTmuxSocket)},
+		scripts:         &scriptStore{path: strings.TrimSpace(cfg.ScriptsPath)},
 		asideSem:        make(chan struct{}, maxConcurrentAsideRequests),
 		cdpPort:         defaultCDPPort,
 		vncPort:         defaultVNCPort,
@@ -475,9 +488,26 @@ func (s *Server) pollAndPublishPorts(ctx context.Context) {
 	if s == nil || s.broker == nil || s.broker.ClientCount() == 0 {
 		return
 	}
-	ports := normalizePorts(s.scanLocalPorts(ctx))
+	panes := s.listPanes(ctx)
+	ports := normalizePorts(s.scanPortsOf(ctx, panes))
 	if s.publishIfPortsChanged(ports) {
 		s.portsCache.Forget(s.fleet.LocalSlug())
+	}
+	s.publishIfTerminalsChanged(terminalWindows(windowsOfPanes(panes)))
+}
+
+func (s *Server) publishIfTerminalsChanged(list []TerminalWindow) {
+	fp := terminalsFingerprint(list)
+	s.portsWatchMu.Lock()
+	changed := fp != s.lastTermsFP
+	s.lastTermsFP = fp
+	s.portsWatchMu.Unlock()
+	if changed {
+		s.broker.Publish(WorkspaceEvent{
+			Type:    "terminals.updated",
+			Machine: s.fleet.LocalSlug(),
+			Payload: map[string]any{"windows": normalizeTerminals(list)},
+		})
 	}
 }
 
@@ -563,6 +593,7 @@ func (s *Server) StartWatchers(ctx context.Context) {
 				return
 			case <-attachSweepTick.C:
 				sweepAttachments()
+				ReapOrphanViews(s.term.socket, time.Minute)
 			case now := <-scheduleTick.C:
 				due := s.gov.ClaimDueScheduledTriggers(lastScheduleCheck, now.UTC())
 				lastScheduleCheck = now.UTC()
@@ -711,6 +742,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/terminals", s.handleListTerminals)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/terminals", s.handleCreateTerminal)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/terminals/{wid}", s.handleDeleteTerminal)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/scripts", s.handleListScripts)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/scripts", s.handleSaveScript)
+	s.mux.HandleFunc("PUT /api/v1/machines/{m}/scripts/{sid}", s.handleSaveScript)
+	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/scripts/{sid}", s.handleDeleteScript)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/scripts/{sid}/run", s.handleRunScript)
 
 	// Governance, Approvals, Grants, MCPs, Triggers, Preferences & Snapshots
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/governance", s.handleGovernance)
@@ -1397,6 +1433,8 @@ func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
 			status := http.StatusBadRequest
 			if errors.Is(err, errThreadNotFound) {
 				status = http.StatusNotFound
+			} else if errors.Is(err, errShellRunning) {
+				status = http.StatusConflict
 			}
 			writeJSONError(w, status, err.Error())
 			return
@@ -1409,6 +1447,8 @@ func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadRequest
 		if errors.Is(err, errThreadNotFound) {
 			status = http.StatusNotFound
+		} else if errors.Is(err, errShellRunning) {
+			status = http.StatusConflict
 		}
 		writeJSONError(w, status, err.Error())
 		return
@@ -1455,7 +1495,7 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 	sum, err := s.runner.UpdateThread(r.Context(), m, id, req)
 	if err != nil {
 		switch {
-		case errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidPosition):
+		case errors.Is(err, errInvalidTitle), errors.Is(err, errInvalidPosition), errors.Is(err, errUnknownWorktree):
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, errWorktreeLocked):
 			writeJSONErrorWithCode(w, http.StatusConflict, "worktree_locked", err.Error())
@@ -2077,7 +2117,7 @@ func (s *Server) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateTerminalRequest
-	if err := decodeJSON(w, r, &req, 4096); err != nil {
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			writeDecodeJSONError(w, err)
@@ -2104,6 +2144,105 @@ func (s *Server) handleDeleteTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// scriptsMachine reads the machine of a scripts route, or answers for it.
+func (s *Server) scriptsMachine(w http.ResponseWriter, r *http.Request) (string, bool) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return "", false
+	}
+	return m, true
+}
+
+func writeScriptError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, errScriptNotFound) {
+		status = http.StatusNotFound
+	}
+	writeJSONError(w, status, err.Error())
+}
+
+func (s *Server) handleListScripts(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.scriptsMachine(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.ListScripts(r.Context(), m, r.URL.Query().Get("worktree"))
+	if err != nil {
+		writeScriptError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// handleSaveScript adds a script (POST) or replaces the one in the path (PUT).
+func (s *Server) handleSaveScript(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.scriptsMachine(w, r)
+	if !ok {
+		return
+	}
+	var req SaveScriptRequest
+	if err := decodeJSON(w, r, &req, 16<<10); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	if !s.fleet.IsLocal(m) {
+		writeJSONError(w, http.StatusBadRequest, "scripts are saved on this project's own machine")
+		return
+	}
+	// The path says which script, never the body: a POST adds one.
+	req.ID = r.PathValue("sid")
+	_, repo, err := s.scriptRoot(r.Context(), req.Worktree)
+	if err != nil {
+		writeScriptError(w, err)
+		return
+	}
+	saved, err := s.scripts.save(repo, req.WorkspaceScript)
+	if err != nil {
+		writeScriptError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"script": saved})
+}
+
+func (s *Server) handleDeleteScript(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.scriptsMachine(w, r)
+	if !ok {
+		return
+	}
+	if !s.fleet.IsLocal(m) {
+		writeJSONError(w, http.StatusBadRequest, "scripts are saved on this project's own machine")
+		return
+	}
+	_, repo, err := s.scriptRoot(r.Context(), r.URL.Query().Get("worktree"))
+	if err == nil {
+		err = s.scripts.remove(repo, r.PathValue("sid"))
+	}
+	if err != nil {
+		writeScriptError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRunScript(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.scriptsMachine(w, r)
+	if !ok {
+		return
+	}
+	var req RunScriptRequest
+	if err := decodeJSON(w, r, &req, 4096); err != nil && !errors.Is(err, io.EOF) {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.RunScript(r.Context(), m, r.PathValue("sid"), req)
+	if err != nil {
+		writeScriptError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGovernance(w http.ResponseWriter, r *http.Request) {
@@ -2579,7 +2718,7 @@ func portFromAddr(addr string) int {
 func portsFingerprint(ports []ListeningPort) string {
 	var b strings.Builder
 	for _, p := range ports {
-		fmt.Fprintf(&b, "%d:%d:%v:%s:%s,", p.Port, p.PID, p.HTTPOK, p.Host, p.Title)
+		fmt.Fprintf(&b, "%d:%d:%v:%s:%s:%s,", p.Port, p.PID, p.HTTPOK, p.Host, p.Title, p.TerminalID)
 	}
 	return b.String()
 }

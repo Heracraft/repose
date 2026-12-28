@@ -13,26 +13,15 @@
 	import { OWN_HARDWARE, PLANS } from '$lib/plans';
 	import PlanCells from '$lib/components/PlanCells.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
-	// import HeroVisual from '$lib/components/landing/HeroVisual.svelte';
+	import UnifiedStage from '$lib/components/landing/UnifiedStage.svelte';
 	import UseCasesStack from '$lib/components/landing/UseCasesStack.svelte';
 	import MacFigures from '$lib/components/landing/MacFigures.svelte';
 	import YourHardware from '$lib/components/landing/YourHardware.svelte';
 	import { MAC_DESIGN2_LIVE } from '$lib/data/mac-figures';
-	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
 	import AttachHub from '$lib/components/landing/AttachHub.svelte';
 	import VideoDemoDialog from '$lib/components/landing/VideoDemoDialog.svelte';
 	import ShareMeta from '$lib/components/ShareMeta.svelte';
 	import { homeJsonLd } from '$lib/seo';
-	// import { loadHero } from '$lib/components/landing/heroes';
-
-	// /** Optional `?hero=` gallery candidate override; defaults to HeroVisual. */
-	// let HeroAlt = $state<Component | null>(null);
-	// onMount(async () => {
-	// 	const name = new URLSearchParams(window.location.search).get('hero');
-	// 	if (!name) return;
-	// 	const alt = await loadHero(name);
-	// 	if (alt) HeroAlt = alt;
-	// });
 
 	/** GET /public/seats (I-290); undefined until it answers, and if it never does. */
 	let seats = $state<PublicSeats | undefined>(undefined);
@@ -52,9 +41,9 @@
 	});
 
 	// The tab's title and the search and share description, one string each.
-	const TITLE = 'repose: dev environments for coding agents';
+	const TITLE = 'repose: the agentic development environment';
 	const DESCRIPTION =
-		'Run Claude, Codex, Gemini, and OpenCode inside isolated Linux microVMs with zero-trust cloud grants, schedules, and webhooks. On our cloud or your x86 server or Mac mini.';
+		'Run Claude Code, Codex, Antigravity, opencode and pi in isolated Linux microVMs with scoped cloud grants, webhooks and schedules. On our cloud, your Mac mini or your x86 server.';
 
 	let startMode = $state<'cloud' | 'own'>('cloud');
 
@@ -116,17 +105,16 @@
 
 <main id="main" tabindex="-1" class="frame landing">
 	<section class="band hero hero--linear" aria-labelledby="hero-h">
-		<!-- Linear's hero composition: a left headline, the lead with the ways in
-		     beside it, and the real Workspace product stage running edge-to-edge
-		     under them in matched light and dark zinc themes. -->
+		<!-- A left headline, the lead with the ways in beside it, and the stage
+		     under them from rule to rule: the product's three facets in one
+		     composition (UnifiedStage.svelte). -->
 		<div class="lh-head">
-			<h1 class="hk-h1 lh-title" id="hero-h">
-				Zero-trust dev environments <span class="muted">for any agent</span>
-			</h1>
+			<h1 class="hk-h1 lh-title" id="hero-h">The full-stack agentic development environment</h1>
 			<div class="lh-row">
 				<p class="hk-lead lh-lead">
-					Run Claude Code, Codex, and your own CLIs in isolated Linux microVMs with snapshot undo,
-					scoped cloud grants, schedules, and webhooks, on our cloud or your x86 server or Mac mini.
+					Run your agents in isolated Linux microVMs, approve scoped, short-lived cloud access, and
+					start them on schedules or webhooks. You get all of it in one package to self-host, run
+					on your Mac mini or x86 server, or use on our cloud.
 				</p>
 				<div class="lh-act">
 					<div class="hero-btns">
@@ -154,36 +142,8 @@
 				</div>
 			</div>
 		</div>
-		<div class="lh-shot">
-			<img
-				class="lh-img lh-wide lh-light"
-				src="/landing/workspace-hero-light.webp"
-				width="2048"
-				height="1180"
-				alt="Repose Workspace in light mode: multi-project sidebar with a frozen microVM, an active agent running Go tests and requesting a 1-hour scoped AWS S3 grant, and a live localhost:3000 app preview."
-				fetchpriority="high"
-			/>
-			<img
-				class="lh-img lh-wide lh-dark"
-				src="/landing/workspace-hero-dark.webp"
-				width="2048"
-				height="1180"
-				alt=""
-			/>
-			<img
-				class="lh-img lh-phone lh-light"
-				src="/landing/workspace-mobile-light-clean.webp"
-				width="840"
-				height="940"
-				alt=""
-			/>
-			<img
-				class="lh-img lh-phone lh-dark"
-				src="/landing/workspace-mobile-dark-clean.webp"
-				width="840"
-				height="940"
-				alt=""
-			/>
+		<div class="lh-stage">
+			<UnifiedStage />
 		</div>
 	</section>
 
@@ -191,9 +151,9 @@
 		<UseCasesStack>
 			{#snippet head()}
 				<div class="head">
-					{@render label('01', 'Zero trust')}
+					{@render label('01', 'One product')}
 					<h2 class="hk-h2" id="agents-h">
-						Give agents access, <span class="muted">zero trust</span>
+						The whole stack, <span class="muted">built in</span>
 					</h2>
 				</div>
 			{/snippet}
@@ -202,13 +162,13 @@
 
 	<section class="band" id="attach" aria-labelledby="attach-h">
 		<div class="head">
-			{@render label('02', 'No lock-in')}
+			{@render label('02', 'Attach')}
 			<h2 class="hk-h2" id="attach-h">
-				Mix any agent. <span class="muted">Keep your tools.</span>
+				Attach from anywhere. <span class="muted">Keep your tools.</span>
 			</h2>
 			<p class="copy side">
-				Run Claude Code, Codex, Gemini, OpenCode, and local models in one machine from the desktop
-				app, your terminal, Cursor, or phone.
+				Use the desktop app, your terminal, Cursor, JetBrains, or your phone with any model
+				provider.
 			</p>
 		</div>
 		<AttachHub />
@@ -229,13 +189,9 @@
 		{#if MAC_DESIGN2_LIVE}<MacFigures />{/if}
 	</section>
 
-	<section class="band" id="idle" aria-labelledby="idle-h">
-		<IdleTiers />
-	</section>
-
 	<section class="band" id="pricing" aria-labelledby="pricing-h">
 		<div class="head head--pricing">
-			{@render label('05', 'Pricing')}
+			{@render label('04', 'Pricing')}
 			<div class="pricing-title">
 				<h2 class="hk-h2" id="pricing-h">Pay for what runs at once</h2>
 				<p class="copy pricing-lead">
@@ -290,7 +246,7 @@
 
 	<section class="band install-band" id="install" aria-labelledby="install-h">
 		<div class="head">
-			{@render label('06', 'Start')}
+			{@render label('05', 'Start')}
 			<h2 class="hk-h2" id="install-h">Run it in your repo</h2>
 		</div>
 		<div class="start-tabs">

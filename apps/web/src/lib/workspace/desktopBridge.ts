@@ -7,6 +7,7 @@ import type {
 	WorkspaceThreadIndexEntry
 } from '$lib/api/types';
 import { setTheme, theme } from '$lib/theme.svelte';
+import { ptyQuery } from './ptyQuery';
 import { WORKSPACE_SSE_TYPES } from './api';
 import {
 	appendPreviewPath,
@@ -1374,7 +1375,7 @@ function workspaceProxyPath(machine: string, apiSubPath: string): string {
 const CLOUD_THREADS_TIMEOUT_MS = 8_000;
 const CLOUD_RESOURCE_TIMEOUT_MS = 15_000;
 const LIST_THREADS_CONCURRENCY = 6;
-const BOUNDED_RESOURCE_PATH_RE = /\/(?:git|ports|agents|commands|governance|terminals|preferences)(?:\/|\?|$)/;
+const BOUNDED_RESOURCE_PATH_RE = /\/(?:git|ports|agents|commands|governance|terminals|scripts|preferences)(?:\/|\?|$)/;
 
 function inferActiveMachineSlug(): string {
 	if (activeMachineHint) return activeMachineHint;
@@ -1713,13 +1714,8 @@ export function desktopPtyWsUrl(
 	cols: number,
 	rows: number
 ): string {
-	const qs = new URLSearchParams({
-		machine,
-		window: windowId,
-		cols: String(Math.max(10, Math.floor(cols))),
-		rows: String(Math.max(4, Math.floor(rows)))
-	});
-	return `${desktopDaemonWsOrigin()}/desktop/v1/machines/${enc(machine)}/workspace/ws/v1/pty?${qs.toString()}`;
+	const qs = ptyQuery(machine, windowId, cols, rows);
+	return `${desktopDaemonWsOrigin()}/desktop/v1/machines/${enc(machine)}/workspace/ws/v1/pty?${qs}`;
 }
 
 export async function desktopFetchFsRawBlob(

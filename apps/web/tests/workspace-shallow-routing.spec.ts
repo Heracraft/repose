@@ -419,33 +419,34 @@ test.describe('Workspace shallow routing (mobile & desktop Back/Forward)', () =>
 		expect(page.url()).toContain('/workspace/kanali');
 
 		// 2. Open Machine inspector -> switch to Access (sibling replace) -> open Snapshots (push)
-		await page.getByRole('button', { name: /Open machine/i }).click();
+		await page.getByTestId('mob-panels').click();
+		await page.getByTestId('panel-machine').click();
 		const inspector = page.locator('section.mi-root');
 		await expect(inspector).toBeVisible();
 
-		await page.locator('header.mob-header--detail').getByRole('tab', { name: 'Access' }).click();
+		await inspector.locator('.mi-subhead').getByRole('tab', { name: 'Access' }).click();
 		await expect(page.getByRole('heading', { name: 'Connectors' })).toBeVisible();
 
 		// Switch back to Overview and open Snapshots via machine actions menu
-		await page.locator('header.mob-header--detail').getByRole('tab', { name: 'Overview' }).click();
+		await inspector.locator('.mi-subhead').getByRole('tab', { name: 'Overview' }).click();
 		await inspector.getByRole('button', { name: 'Machine actions' }).click();
 		await inspector.getByRole('menuitem', { name: /Snapshots/ }).click();
 		await expect(page.getByRole('heading', { name: 'Snapshots', exact: true })).toBeVisible();
 
 		// Browser Back -> Snapshots returns to Machine Overview
 		await page.goBack();
-		await expect(page.locator('header.mob-header--detail').getByRole('tab', { name: 'Overview' })).toBeVisible();
+		await expect(inspector.locator('.mi-subhead').getByRole('tab', { name: 'Overview' })).toBeVisible();
 
 		// Browser Back -> Machine closes back to Beta thread
 		await page.goBack();
 		await expect(inspector).toHaveCount(0);
 		await expect(page.getByRole('heading', { name: 'Beta follow-up thread' })).toBeVisible();
 
-		// 3. Open mobile More actions sheet -> Browser Back dismisses sheet without leaving thread
-		await page.getByRole('button', { name: 'More actions' }).click();
-		await expect(page.getByRole('menu', { name: 'Workspace actions' })).toBeVisible();
+		// 3. Open mobile Thread actions sheet -> Browser Back dismisses sheet without leaving thread
+		await page.getByRole('button', { name: 'Thread actions' }).click();
+		await expect(page.getByRole('menu', { name: 'Thread actions' })).toBeVisible();
 		await page.goBack();
-		await expect(page.getByRole('menu', { name: 'Workspace actions' })).toHaveCount(0);
+		await expect(page.getByRole('menu', { name: 'Thread actions' })).toHaveCount(0);
 		await expect(page.getByRole('heading', { name: 'Beta follow-up thread' })).toBeVisible();
 
 		// 4. Open file preview -> close with in-app "← Chat" -> Browser Back goes to Inbox (never reopens file!)
@@ -482,7 +483,7 @@ test.describe('Workspace shallow routing (mobile & desktop Back/Forward)', () =>
 		await expect(page.getByRole('heading', { name: 'Design Notes' })).toBeVisible();
 		expect(page.url()).not.toContain('design-notes');
 
-		await page.getByRole('button', { name: 'Expand full width' }).click();
+		await page.getByTestId('pane-expand').click();
 		await expect(page.locator('aside.ws-inspector.is-full')).toBeVisible();
 
 		await page.goBack();

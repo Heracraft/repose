@@ -530,7 +530,7 @@ func (r *ThreadRunner) openHeldTurn(n *heldNote, steers []*heldNote, empty bool)
 		}
 		t := &td.Turns[j]
 		if empty {
-			t.Steps, t.Blocks, t.AssistantMD, t.Approvals, t.EditedFiles = []ToolStep{}, nil, "", nil, []string{}
+			emptyForReplay(t)
 		} else {
 			reconcilePendingTurnApprovals(t)
 		}
@@ -557,7 +557,7 @@ func (r *ThreadRunner) openHeldTurn(n *heldNote, steers []*heldNote, empty bool)
 		step := newCompactionStep(compactionManual, st.Focus, st.At)
 		step.Compaction.BeforeTokens = td.ContextTokens
 		t := &td.Turns[at]
-		t.Steps, t.Blocks = []ToolStep{step}, []TurnBlock{{Kind: "step", StepID: step.ID}}
+		t.Steps, t.Blocks = append([]ToolStep{step}, t.Steps...), append([]TurnBlock{{Kind: "step", StepID: step.ID}}, t.Blocks...)
 		td.StatusLine = compactionStatusLine
 	}
 	keep := func(ids []string) []string {
@@ -569,6 +569,16 @@ func (r *ThreadRunner) openHeldTurn(n *heldNote, steers []*heldNote, empty bool)
 	}
 	r.markPersistDirtyLocked(st.Machine, st.Thread)
 	return true
+}
+
+// emptyForReplay takes out of a turn what the journal brings back: all but the
+// commands the person ran, which the agent's journal does not have.
+func emptyForReplay(t *Turn) {
+	mine := slices.DeleteFunc(cloneToolSteps(t.Steps), func(st ToolStep) bool { return !st.ByUser })
+	t.Steps, t.Blocks, t.AssistantMD, t.Approvals, t.EditedFiles = mine, nil, "", nil, []string{}
+	for _, st := range mine {
+		t.Blocks = append(t.Blocks, TurnBlock{Kind: "step", StepID: st.ID})
+	}
 }
 
 // startHeldTurn goes on with a turn from its beginning in the journal.

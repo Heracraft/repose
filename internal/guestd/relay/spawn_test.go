@@ -133,13 +133,13 @@ func TestSpawnDefaultNoAutoSubscribeAndOptInNotify(t *testing.T) {
 	}
 
 	// Child 1 runs its spawned turn (repose-workspace omits KindPrompt for
-	// peer-origin turns) and finishes. Verify hop=1 during the turn, no
-	// notification when notify=false, and a subsequent human KindPrompt resets hop to 0.
+	// peer-origin turns) and finishes. Verify spawnDepth=1 during the turn, no
+	// notification when notify=false, and a subsequent human KindPrompt resets spawnDepth to 0.
 	rl.mu.Lock()
-	child1Hop := rl.hops["ws:thr-child-1"]
+	child1Depth := rl.spawnDepth["ws:thr-child-1"]
 	rl.mu.Unlock()
-	if child1Hop != 1 {
-		t.Fatalf("expected child 1 hop=1 during spawned turn, got %d", child1Hop)
+	if child1Depth != 1 {
+		t.Fatalf("expected child 1 spawnDepth=1 during spawned turn, got %d", child1Depth)
 	}
 	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-child-1", Kind: sample.KindCompleted}); err != nil {
 		t.Fatalf("ObserveWorkspaceTurn completed child 1: %v", err)
@@ -152,15 +152,15 @@ func TestSpawnDefaultNoAutoSubscribeAndOptInNotify(t *testing.T) {
 	if ev.Kind != KindTimeout {
 		t.Fatalf("expected no notification for notify=false spawn, got %+v", ev)
 	}
-	// A subsequent human prompt on child 1 must reset its hop back to 0.
+	// A subsequent human prompt on child 1 must reset its spawnDepth back to 0.
 	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-child-1", Kind: sample.KindPrompt}); err != nil {
 		t.Fatalf("ObserveWorkspaceTurn human prompt child 1: %v", err)
 	}
 	rl.mu.Lock()
-	humanHop := rl.hops["ws:thr-child-1"]
+	humanDepth := rl.spawnDepth["ws:thr-child-1"]
 	rl.mu.Unlock()
-	if humanHop != 0 {
-		t.Fatalf("expected human prompt on child 1 to reset hop to 0, got %d", humanHop)
+	if humanDepth != 0 {
+		t.Fatalf("expected human prompt on child 1 to reset spawnDepth to 0, got %d", humanDepth)
 	}
 
 	// 2. Default subagent delegation (TopLevel=false, Notify omitted -> defaults to true!):
@@ -327,25 +327,25 @@ func TestSpawnAccessModeCeilingHopBudgetIdempotencyAndCaps(t *testing.T) {
 		t.Fatalf("expected invalid_argument for oversized prompt, got %v", err)
 	}
 
-	// 5. Hop budget stops recursive spawn chains past MaxHops.
+	// 5. Delegation depth stops recursive spawn chains at MaxSpawnDepth (I-2758).
 	rl.mu.Lock()
-	rl.hops["ws:thr-full"] = MaxHops
+	rl.spawnDepth["ws:thr-full"] = MaxSpawnDepth
 	rl.mu.Unlock()
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{Prompt: "fork bomb"}); AsRefusal(err).Code != CodeHops {
-		t.Fatalf("expected hop_budget at MaxHops, got %v", err)
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{Prompt: "fork bomb"}); AsRefusal(err).Code != CodeSpawnDepth {
+		t.Fatalf("expected spawn_depth at MaxSpawnDepth, got %v", err)
 	}
 
-	// 6. Rate cap (SpawnPerMinute) stops burst storms.
+	// 6. Rate cap (SpawnPerMinute) stops burst storms and reports retry_after_s.
 	rl.mu.Lock()
-	rl.hops["ws:thr-full"] = 0
+	rl.spawnDepth["ws:thr-full"] = 0
 	now := rl.now()
 	rl.spawnSender["ws:thr-full"] = make([]time.Time, SpawnPerMinute)
 	for i := range rl.spawnSender["ws:thr-full"] {
 		rl.spawnSender["ws:thr-full"][i] = now
 	}
 	rl.mu.Unlock()
-	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{TopLevel: true}); AsRefusal(err).Code != CodeRate {
-		t.Fatalf("expected rate refusal at SpawnPerMinute, got %v", err)
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 501, Token: tokFull}, SpawnRequest{TopLevel: true}); AsRefusal(err).Code != CodeRate || AsRefusal(err).RetryAfterS <= 0 {
+		t.Fatalf("expected rate refusal with retry_after_s at SpawnPerMinute, got %+v", AsRefusal(err))
 	}
 
 	// 7. Manual human open threads never block agent_spawn; machine-scaled
@@ -621,14 +621,10 @@ func TestGoalLeadDefaultNotifyHintAndSyncHopReset(t *testing.T) {
 		t.Fatalf("explicit notify=false was ignored: %+v", resNoNotify)
 	}
 
-	// ResetHop=true synchronously resets lead hop count to 0 on direct worker->lead delivery!
+	// Worker replies never bump the lead's delegation depth or block future sends/spawns (I-2758).
 	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-lead", Kind: sample.KindCompleted}); err != nil {
 		t.Fatalf("ObserveWorkspaceTurn lead idle: %v", err)
 	}
-	rl.mu.Lock()
-	rl.hops["ws:thr-worker-1"] = 5
-	rl.hops["ws:thr-lead"] = 5
-	rl.mu.Unlock()
 	sendRes, err := rl.SendAs(context.Background(), Caller{PID: 911, Token: tokChild}, SendRequest{
 		To:   "ws-lead",
 		Text: "step done",
@@ -640,9 +636,151 @@ func TestGoalLeadDefaultNotifyHintAndSyncHopReset(t *testing.T) {
 		t.Fatalf("expected direct delivery to idle lead, got %+v", sendRes)
 	}
 	rl.mu.Lock()
-	leadHop := rl.hops["ws:thr-lead"]
+	leadDepth := rl.spawnDepthLocked(sample.RelayAgent{ThreadID: "thr-lead"})
 	rl.mu.Unlock()
-	if leadHop != 0 {
-		t.Fatalf("expected ResetHop to set lead hop=0 synchronously, got %d", leadHop)
+	if leadDepth != 0 {
+		t.Fatalf("expected lead spawnDepth to stay 0 after worker reply, got %d", leadDepth)
+	}
+
+	// Synthetic GoalChainReset prompt events (for pre-I-2758 guestd compat) must NOT clear PairBurst.
+	rl.mu.Lock()
+	pk := pairKey("ws:thr-lead", "ws:thr-worker-1")
+	rl.pairBurst[pk] = make([]time.Time, PairBurst)
+	for i := range rl.pairBurst[pk] {
+		rl.pairBurst[pk][i] = rl.now()
+	}
+	rl.mu.Unlock()
+	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{
+		ThreadID:       "thr-lead",
+		Kind:           sample.KindPrompt,
+		State:          sample.StateWorking,
+		GoalChainReset: true,
+	}); err != nil {
+		t.Fatalf("ObserveWorkspaceTurn GoalChainReset: %v", err)
+	}
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 911, Token: tokChild}, SendRequest{
+		To:   "ws-lead",
+		Text: "ping-pong after synthetic goal reset",
+	}); AsRefusal(err).Code != CodePairLoop {
+		t.Fatalf("GoalChainReset must not clear PairBurst, got %v", err)
+	}
+}
+
+func TestDelegationDepthAllowsManyWorkersAndStopsDeepNesting(t *testing.T) {
+	proc := procTree(t, map[int]proc{
+		920: {ppid: 1, comm: "agy"},
+		921: {ppid: 920, comm: "repose-hook"},
+	})
+	tokLead := strings.Repeat("1", 64)
+	c := &clock{t: time.Date(2026, 12, 27, 2, 0, 0, 0, time.UTC)}
+	var seq int
+	rl := New(Config{
+		Source:                &fakeSource{},
+		ProcRoot:              proc,
+		Now:                   c.now,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 900 },
+		WorkspaceSpawn: func(_ context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error) {
+			seq++
+			tid := fmt.Sprintf("thr-d-%d", seq)
+			tok := fmt.Sprintf("%064x", seq+10)
+			return WorkspaceSpawnResponse{
+				Peer: WorkspacePeer{
+					ID:             fmt.Sprintf("ws-d-%d", seq),
+					ThreadID:       tid,
+					ParentThreadID: req.FromThreadID,
+					IsSubagent:     !req.TopLevel,
+					Name:           tid,
+					Agent:          "agy",
+					AccessMode:     "full",
+					State:          sample.StateIdle,
+					SpawnedBy:      req.FromThreadID,
+					Token:          tok,
+				},
+			}, nil
+		},
+		WorkspaceDeliver: func(_ context.Context, _ WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	if err := rl.SyncWorkspace(900, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-lead", ThreadID: "thr-lead", Name: "lead", Agent: "agy", AccessMode: "full", State: sample.StateWorking, Token: tokLead},
+		},
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 920, Agent: "agy"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Depth-0 lead spawns 8 sequential workers and each replies via agent_send:
+	//    never hits a hop wall and lead remains at depth 0.
+	for i := range 8 {
+		res, err := rl.SpawnAs(context.Background(), Caller{PID: 921, Token: tokLead}, SpawnRequest{
+			Title:  fmt.Sprintf("w-%d", i),
+			Prompt: "do slice",
+		})
+		if err != nil {
+			t.Fatalf("sequential worker %d spawn: %v", i, err)
+		}
+		rl.mu.Lock()
+		wTok := rl.wsPeers[res.ThreadID].Token
+		rl.mu.Unlock()
+		if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: "thr-lead", Kind: sample.KindCompleted}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rl.SendAs(context.Background(), Caller{PID: 921, Token: wTok}, SendRequest{To: "ws-lead", Text: "slice done"}); err != nil {
+			t.Fatalf("sequential worker %d reply: %v", i, err)
+		}
+		if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: res.ThreadID, Kind: sample.KindCompleted}); err != nil {
+			t.Fatal(err)
+		}
+		c.add(15 * time.Second) // stay below SpawnPerMinute (6/m)
+	}
+
+	// 2. Recursive delegation chain: depth 0 -> 1 -> 2 -> 3 succeeds; depth 3 -> 4 refuses with spawn_depth.
+	curTok := tokLead
+	var leafTID string
+	for depth := 1; depth <= MaxSpawnDepth; depth++ {
+		res, err := rl.SpawnAs(context.Background(), Caller{PID: 921, Token: curTok}, SpawnRequest{
+			Title:  fmt.Sprintf("level-%d", depth),
+			Prompt: "go deeper",
+		})
+		if err != nil {
+			t.Fatalf("depth %d spawn failed: %v", depth, err)
+		}
+		leafTID = res.ThreadID
+		rl.mu.Lock()
+		curTok = rl.wsPeers[leafTID].Token
+		rl.mu.Unlock()
+		c.add(15 * time.Second)
+	}
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 921, Token: curTok}, SpawnRequest{
+		Title:  "too-deep",
+		Prompt: "fork bomb",
+	}); AsRefusal(err).Code != CodeSpawnDepth {
+		t.Fatalf("expected %s at depth %d, got %v", CodeSpawnDepth, MaxSpawnDepth, err)
+	}
+
+	// 3. Even after clearing in-memory spawnDepth (simulating guestd restart),
+	//    ancestry fallback from wsPeers still enforces MaxSpawnDepth.
+	rl.mu.Lock()
+	rl.spawnDepth = map[string]int{}
+	rl.mu.Unlock()
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 921, Token: curTok}, SpawnRequest{
+		Title:  "too-deep-after-restart",
+		Prompt: "still blocked",
+	}); AsRefusal(err).Code != CodeSpawnDepth {
+		t.Fatalf("after restart simulation, expected %s, got %v", CodeSpawnDepth, err)
+	}
+
+	// 4. A human prompt on the leaf thread resets its delegation depth to 0 so it can delegate again.
+	if err := rl.ObserveWorkspaceTurn(900, WorkspaceTurnEvent{ThreadID: leafTID, Kind: sample.KindPrompt}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 921, Token: curTok}, SpawnRequest{
+		Title:  "human-reset-child",
+		Prompt: "allowed after human prompt",
+	}); err != nil {
+		t.Fatalf("expected spawn to succeed after human prompt reset on leaf, got %v", err)
 	}
 }

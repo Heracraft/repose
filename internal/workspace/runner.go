@@ -136,6 +136,7 @@ type ThreadRunner struct {
 	persistedIndex          map[string]ThreadSummary                 // key: machine + "\x00" + threadID (reconciled summaries on disk)
 	managed                 map[string]*ThreadDetail                 // key: machine + "\x00" + threadID (loaded/active threads)
 	active                  map[string]*activeRun                    // key: machine + "\x00" + threadID
+	shelling                map[string]bool                          // threads where a `!` command runs
 	cancelling              map[string]chan struct{}                 // key: machine + "\x00" + threadID -> latest cancelled turn done chan
 	deleted                 map[string]bool                          // key: machine + "\x00" + threadID
 	providerSessions        map[string]map[AgentKind]providerSession // key: machine + "\x00" + threadID -> agent -> {sessionID, turnCount}
@@ -234,6 +235,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		persistedIndex:        make(map[string]ThreadSummary),
 		managed:               make(map[string]*ThreadDetail),
 		active:                make(map[string]*activeRun),
+		shelling:              make(map[string]bool),
 		cancelling:            make(map[string]chan struct{}),
 		deleted:               make(map[string]bool),
 		providerSessions:      make(map[string]map[AgentKind]providerSession),
@@ -577,6 +579,15 @@ func (r *ThreadRunner) revokeRelayThreads(machine string, threadIDs []string) {
 
 func (r *ThreadRunner) notifyRelayTurn(machine, threadID, kind, state, summary string) {
 	r.notifyRelayTurnWithID(machine, threadID, "", kind, state, summary)
+}
+
+func (r *ThreadRunner) notifyGoalChainReset(machine, threadID string) {
+	if r == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	if b := r.getRelayBridge(); b != nil {
+		b.NotifyGoalChainReset(threadID)
+	}
 }
 
 func (r *ThreadRunner) notifyRelayTurnWithID(machine, threadID, noticeID, kind, state, summary string) {
@@ -4122,9 +4133,12 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 	return cp, compact, nil
 }
 
+// errShellRunning answers a second `!` command in a thread with 409.
+var errShellRunning = errors.New("wait for the last command to finish, or run this one in a terminal")
+
 // RunThreadShell executes an inline `!cmd` shell command inside the thread's
-// active worktree and records it as a bash ToolStep turn visible to both the
-// user and subsequent agent turns.
+// active worktree and records it for the user and for the agent's next turn: as
+// a turn of its own, or, while the agent works, as a step of the running turn.
 func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command string) (ThreadDetail, error) {
 	detail, _, err := r.runThreadShell(ctx, machine, id, command, true)
 	return detail, err
@@ -4148,10 +4162,6 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 	k := threadKey(machine, id)
 
 	r.mu.Lock()
-	if _, running := r.active[k]; running {
-		r.mu.Unlock()
-		return ThreadDetail{}, CompactMutationResponse{}, errors.New("wait for the current turn to finish before running a shell command")
-	}
 	workDir := r.fleet.LocalRepo()
 	if td.Worktree != "" {
 		workDir = td.Worktree
@@ -4160,7 +4170,19 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 		r.mu.Unlock()
 		return ThreadDetail{}, CompactMutationResponse{}, errors.New("inline shell commands are only available on the local machine")
 	}
+	// One at a time: two would record and move each other's servers. The second is
+	// told so at once, since the page of a queued one would give up before its turn.
+	if r.shelling[k] {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, errShellRunning
+	}
+	r.shelling[k] = true
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.shelling, k)
+		r.mu.Unlock()
+	}()
 
 	out, code, durMs := execInlineShellCommandWithOwner(ctx, workDir, cmdText, r.servers, id)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
@@ -4193,32 +4215,57 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 	if td.Title == "" || td.Title == "New thread" {
 		td.Title = cleanThreadTitle("! " + cmdText)
 	}
-	turnID := "turn-" + shortRandHex(5)
-	shellTurn := Turn{
-		ID:          turnID,
-		Index:       len(td.Turns),
-		Prompt:      "! " + cmdText,
-		SystemNote:  "Shell command",
-		CreatedAt:   nowStr,
-		DurationMs:  durMs,
-		Steps:       []ToolStep{step},
-		Blocks:      []TurnBlock{{Kind: "step", StepID: step.ID}},
-		AssistantMD: "",
-		Streaming:   false,
-		EditedFiles: []string{},
-		AccessMode:  td.AccessMode,
+	// Decided now, not before the command ran: a turn can have begun or ended
+	// since. The running turn stays the last one, which its agent's output, Stop
+	// and the queue all go by.
+	turnIdx, live := -1, false
+	if act := r.active[k]; act != nil {
+		r.addReplayedLocked(k)
+		turnIdx = turnIndexByID(td, act.turnID)
 	}
-	td.Turns = append(td.Turns, shellTurn)
-	td.TurnCount = len(td.Turns)
+	if turnIdx >= 0 {
+		step.ByUser, live = true, td.Turns[turnIdx].Streaming
+		td.Turns[turnIdx].Steps = append(td.Turns[turnIdx].Steps, step)
+		td.Turns[turnIdx].Blocks = append(td.Turns[turnIdx].Blocks, TurnBlock{Kind: "step", StepID: step.ID})
+	} else {
+		turnIdx = len(td.Turns)
+		td.Turns = append(td.Turns, Turn{
+			ID:          "turn-" + shortRandHex(5),
+			Index:       turnIdx,
+			Prompt:      "! " + cmdText,
+			SystemNote:  "Shell command",
+			CreatedAt:   nowStr,
+			DurationMs:  durMs,
+			Steps:       []ToolStep{step},
+			Blocks:      []TurnBlock{{Kind: "step", StepID: step.ID}},
+			AssistantMD: "",
+			Streaming:   false,
+			EditedFiles: []string{},
+			AccessMode:  td.AccessMode,
+		})
+		td.TurnCount = len(td.Turns)
+	}
 	td.UpdatedAt = nowStr
 	r.markPersistDirtyLocked(machine, id)
-	compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+	turnID := td.Turns[turnIdx].ID
+	if live {
+		turnIdx = -1 // the step alone goes out, as the agent's own steps do
+	}
+	compact := buildCompactMutationLocked(td, turnIdx)
 	var cp ThreadDetail
 	if wantFull {
 		cp = cloneThreadDetail(td)
 	}
 	r.mu.Unlock()
 
+	if live {
+		sent := cloneToolStep(step)
+		compact.TurnID, compact.Step = turnID, &sent
+		if r.broker != nil {
+			told := cloneToolStep(step)
+			r.broker.Publish(WorkspaceEvent{Type: "thread.delta", Machine: machine, ThreadID: id, TurnID: turnID, Step: &told})
+		}
+	}
 	r.publishThreadPatch(compact)
 	r.notifyCommandActivity()
 	return cp, compact, nil
@@ -4379,15 +4426,32 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		fallbackModel = r.defaultModel(ctx, *req.Agent)
 	}
 	var resolvedBranch *string
-	if req.Worktree != nil && r.fleet.IsLocal(machine) {
-		wts := r.discoverWorktreesCached(ctx, r.fleet.LocalRepo())
-		_, br := ResolveWorktreeForPath(*req.Worktree, wts)
-		if br != "" {
-			resolvedBranch = &br
+	worktree, worktreeKnown := "", true
+	if req.Worktree != nil {
+		worktree = strings.TrimSpace(*req.Worktree)
+		if worktree != "" && r.fleet.IsLocal(machine) {
+			var wt Worktree
+			if wt, worktreeKnown = r.projectWorktree(ctx, worktree); worktreeKnown {
+				worktree = wt.Path
+				if wt.Branch != "" {
+					resolvedBranch = &wt.Branch
+				}
+			}
 		}
 	}
 
 	r.mu.Lock()
+	// Before anything changes: a refused request leaves the thread as it was.
+	if req.Worktree != nil && worktree != "" && canonicalRepoPath(worktree) != canonicalRepoPath(td.Worktree) {
+		if len(td.Turns) > 0 && td.Worktree != "" {
+			r.mu.Unlock()
+			return ThreadSummary{}, errWorktreeLocked
+		}
+		if !worktreeKnown {
+			r.mu.Unlock()
+			return ThreadSummary{}, errUnknownWorktree
+		}
+	}
 	if req.ContinueAfterLimit != nil {
 		if err := r.setHoldWaitsLocked(td, *req.ContinueAfterLimit); err != nil {
 			r.mu.Unlock()
@@ -4442,12 +4506,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		td.Effort = EffortNone
 	}
 	if req.Worktree != nil {
-		v := strings.TrimSpace(*req.Worktree)
-		if len(td.Turns) > 0 && v != "" && td.Worktree != "" && canonicalRepoPath(v) != canonicalRepoPath(td.Worktree) {
-			r.mu.Unlock()
-			return ThreadSummary{}, errWorktreeLocked
-		}
-		td.Worktree = v
+		td.Worktree = worktree
 	}
 	if resolvedBranch != nil {
 		td.Branch = *resolvedBranch
@@ -5207,12 +5266,41 @@ func providerSessionValidLocked(td *ThreadDetail, agent AgentKind, ps providerSe
 			return false, ""
 		}
 	}
-	if ps.TurnCount == priorCount {
-		return true, ""
-	}
-
 	var deltaBuf strings.Builder
 	const maxDeltaBytes = 2048
+	tellShell := func(st ToolStep, prompt string) {
+		cmd := collapseInlineWhitespace(firstNonEmpty(st.Command, strings.TrimPrefix(strings.TrimSpace(prompt), "! ")), 160)
+		if cmd == "" || deltaBuf.Len() >= maxDeltaBytes {
+			return
+		}
+		if deltaBuf.Len() == 0 {
+			deltaBuf.WriteString("Workspace activity since your last completed turn:\n")
+		}
+		if st.ExitCode != nil {
+			fmt.Fprintf(&deltaBuf, "- Shell `! %s` (exit %d)", cmd, *st.ExitCode)
+		} else {
+			fmt.Fprintf(&deltaBuf, "- Shell `! %s`", cmd)
+		}
+		if out := collapseInlineWhitespace(st.Output, 320); out != "" {
+			fmt.Fprintf(&deltaBuf, ": %s", out)
+		}
+		deltaBuf.WriteByte('\n')
+	}
+	tellUserSteps := func(t Turn) {
+		for _, st := range t.Steps {
+			if st.ByUser {
+				tellShell(st, "")
+			}
+		}
+	}
+	// What the person ran during the last turn the agent finished, it has not seen.
+	if n := ps.TurnCount; n > 0 && n <= len(td.Turns) {
+		tellUserSteps(td.Turns[n-1])
+	}
+	if ps.TurnCount == priorCount {
+		return true, strings.TrimSpace(deltaBuf.String())
+	}
+
 	for i := ps.TurnCount; i < priorCount; i++ {
 		t := td.Turns[i]
 		sysNote := strings.TrimSpace(t.SystemNote)
@@ -5244,24 +5332,11 @@ func providerSessionValidLocked(td *ThreadDetail, agent AgentKind, ps providerSe
 			continue
 		}
 		if isShell && len(t.Steps) > 0 {
-			st := t.Steps[0]
-			cmd := collapseInlineWhitespace(firstNonEmpty(st.Command, strings.TrimPrefix(strings.TrimSpace(t.Prompt), "! ")), 160)
-			out := collapseInlineWhitespace(st.Output, 320)
-			if cmd != "" {
-				if deltaBuf.Len() == 0 {
-					deltaBuf.WriteString("Workspace activity since your last completed turn:\n")
-				}
-				if st.ExitCode != nil {
-					fmt.Fprintf(&deltaBuf, "- Shell `! %s` (exit %d)", cmd, *st.ExitCode)
-				} else {
-					fmt.Fprintf(&deltaBuf, "- Shell `! %s`", cmd)
-				}
-				if out != "" {
-					fmt.Fprintf(&deltaBuf, ": %s", out)
-				}
-				deltaBuf.WriteByte('\n')
-			}
-		} else if len(t.EditedFiles) > 0 && isNonSubstantiveAssistant(t, strings.TrimSpace(t.AssistantMD)) {
+			tellShell(t.Steps[0], t.Prompt)
+			continue
+		}
+		tellUserSteps(t)
+		if len(t.EditedFiles) > 0 && isNonSubstantiveAssistant(t, strings.TrimSpace(t.AssistantMD)) {
 			edited := joinEditedFilesBounded(t.EditedFiles, 240)
 			if edited != "" {
 				if deltaBuf.Len() == 0 {
@@ -5448,6 +5523,15 @@ func buildPriorTurnsContextSummary(turns []Turn) string {
 				fmt.Fprintf(&scratch, "Shell output: %s\n", stepSummary)
 			} else {
 				fmt.Fprintf(&scratch, "Tools: %s\n", stepSummary)
+			}
+		}
+		for _, st := range t.Steps {
+			if st.ByUser {
+				code := 0
+				if st.ExitCode != nil {
+					code = *st.ExitCode
+				}
+				fmt.Fprintf(&scratch, "The user ran `! %s` (exit %d): %s\n", collapseInlineWhitespace(st.Command, 160), code, collapseInlineWhitespace(st.Output, 320))
 			}
 		}
 		if asstMsg != "" {
@@ -6337,6 +6421,32 @@ func (r *ThreadRunner) hasThreadWithWorktree(machine, raw, cleanAbs string) bool
 		}
 	}
 	return false
+}
+
+// errUnknownWorktree answers a thread that is sent to a folder that is no worktree
+// of the project.
+var errUnknownWorktree = errors.New("pick a worktree of this project")
+
+// projectWorktree finds the worktree that a request names by path, name or branch,
+// as CreateThread does. "" is the project's own checkout.
+func (r *ThreadRunner) projectWorktree(ctx context.Context, want string) (Worktree, bool) {
+	root := r.fleet.LocalRepo()
+	find := func() (Worktree, bool) {
+		clean := filepath.Clean(expandHome(want))
+		for _, wt := range r.discoverWorktreesCached(ctx, root) {
+			if canonicalRepoPath(wt.Path) == canonicalRepoPath(clean) || wt.Name == want || wt.Branch == want {
+				return wt, true
+			}
+		}
+		return Worktree{Path: root}, canonicalRepoPath(clean) == canonicalRepoPath(root) // no git here
+	}
+	if wt, ok := find(); ok {
+		return wt, true
+	}
+	if r.worktreesCache != nil {
+		r.worktreesCache.Forget(root) // git can have made it since
+	}
+	return find()
 }
 
 // threadExtraEnvLocked builds per-thread Workspace/Goal environment variables

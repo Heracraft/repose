@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	DESKTOP_TARGET_DEFS,
 	DESKTOP_TARGETS,
+	canRefineDesktopOs,
 	detectDesktopOs,
 	isDesktopTarget,
 	isMobileClient,
@@ -9,6 +10,7 @@ import {
 	parseDesktopOs,
 	parseMachineSlug,
 	platformTabForOs,
+	readClientUaSource,
 	refineDesktopOs
 } from './desktopDownload';
 
@@ -136,11 +138,193 @@ describe('desktopDownload', () => {
 		).toBe('other');
 	});
 
-	it('classifies Windows and Linux ARM64 as other', () => {
+	it('classifies Windows, ChromeOS, and non-x64 Linux as other', () => {
 		const win =
 			'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 		const linuxArm = 'Mozilla/5.0 (X11; Linux aarch64; rv:132.0) Gecko/20100101 Firefox/132.0';
+		const linux32 = 'Mozilla/5.0 (X11; Linux i686; rv:132.0) Gecko/20100101 Firefox/132.0';
+		const chromeOs =
+			'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 		expect(detectDesktopOs(win)).toBe('other');
 		expect(detectDesktopOs(linuxArm)).toBe('other');
+		expect(detectDesktopOs(linux32)).toBe('other');
+		expect(detectDesktopOs(chromeOs)).toBe('other');
+		expect(
+			detectDesktopOs({
+				userAgent:
+					'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+				userAgentData: { platform: 'Chrome OS', mobile: false }
+			})
+		).toBe('other');
+		expect(
+			detectDesktopOs({
+				userAgent:
+					'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+				platform: 'Linux armv81'
+			})
+		).toBe('other');
+		expect(
+			detectDesktopOs({
+				userAgent:
+					'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+				platform: 'Linux aarch64'
+			})
+		).toBe('other');
+	});
+
+	it('classifies Android phones and tablets in Desktop Site mode and Samsung/Fire tablets as other', async () => {
+		const desktopLinuxUa =
+			'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+		// Android tablet with Chrome automatic Desktop Site (coarse touch pointer, spoofed Linux x86_64 UA).
+		expect(
+			detectDesktopOs({
+				userAgent: desktopLinuxUa,
+				platform: 'Linux x86_64',
+				maxTouchPoints: 10,
+				coarsePointer: true,
+				finePointer: false,
+				noHover: true,
+				userAgentData: { platform: 'Linux', mobile: false }
+			})
+		).toBe('other');
+
+		// Android tablet reporting userAgentData.platform = Android with mobile = false.
+		expect(
+			detectDesktopOs({
+				userAgent: desktopLinuxUa,
+				platform: 'Linux x86_64',
+				userAgentData: { platform: 'Android', mobile: false }
+			})
+		).toBe('other');
+
+		// Samsung Internet on Galaxy Tab in desktop mode and Amazon Fire Silk tablet.
+		expect(
+			detectDesktopOs(
+				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Safari/537.36'
+			)
+		).toBe('other');
+		expect(
+			detectDesktopOs(
+				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Silk/120.0.0.0 like Chrome/120.0.0.0 Safari/537.36'
+			)
+		).toBe('other');
+
+		// Android tablet with external mouse attached: synchronous hints spoof Linux x86_64,
+		// but high-entropy hints expose tablet form factor / device model / ARM / Android platform.
+		const androidTabletWithMouse = {
+			userAgent: desktopLinuxUa,
+			platform: 'Linux x86_64',
+			maxTouchPoints: 10,
+			coarsePointer: false,
+			finePointer: true,
+			noHover: false,
+			userAgentData: {
+				platform: 'Linux',
+				mobile: false,
+				getHighEntropyValues: async () => ({
+					platform: 'Android',
+					architecture: 'arm',
+					model: 'SM-X910',
+					formFactors: ['Tablet']
+				})
+			}
+		};
+		expect(canRefineDesktopOs(androidTabletWithMouse)).toBe(true);
+		expect(await refineDesktopOs(androidTabletWithMouse)).toBe('other');
+
+		expect(
+			await refineDesktopOs({
+				userAgent: desktopLinuxUa,
+				platform: 'Linux x86_64',
+				userAgentData: {
+					platform: 'Linux',
+					mobile: false,
+					getHighEntropyValues: async () => ({
+						platform: 'Linux',
+						architecture: '',
+						model: '',
+						formFactors: ['Tablet']
+					})
+				}
+			})
+		).toBe('other');
+
+		expect(
+			await refineDesktopOs({
+				userAgent: desktopLinuxUa,
+				platform: 'Linux x86_64',
+				userAgentData: {
+					platform: 'Linux',
+					mobile: false,
+					getHighEntropyValues: async () => ({
+						platform: 'Linux',
+						architecture: 'arm',
+						bitness: '64',
+						model: '',
+						formFactors: ['Desktop']
+					})
+				}
+			})
+		).toBe('other');
+
+		expect(
+			await refineDesktopOs({
+				userAgent: desktopLinuxUa,
+				platform: 'Linux x86_64',
+				userAgentData: {
+					platform: 'Linux',
+					mobile: false,
+					getHighEntropyValues: async () => ({
+						platform: 'Linux',
+						architecture: 'x86',
+						bitness: '32',
+						model: '',
+						formFactors: ['Desktop']
+					})
+				}
+			})
+		).toBe('other');
+	});
+
+	it('keeps touchscreen Linux x64 laptops classified as linux-x64 when primary pointer is fine', async () => {
+		const linuxLaptop = {
+			userAgent:
+				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+			platform: 'Linux x86_64',
+			maxTouchPoints: 10,
+			coarsePointer: false,
+			finePointer: true,
+			noHover: false,
+			userAgentData: {
+				platform: 'Linux',
+				mobile: false,
+				getHighEntropyValues: async () => ({
+					platform: 'Linux',
+					architecture: 'x86',
+					bitness: '64',
+					mobile: false,
+					model: '',
+					formFactors: ['Desktop']
+				})
+			}
+		};
+		expect(detectDesktopOs(linuxLaptop)).toBe('linux-x64');
+		expect(await refineDesktopOs(linuxLaptop)).toBe('linux-x64');
+	});
+
+	it('reads pointer media queries in readClientUaSource', () => {
+		const src = readClientUaSource(
+			{
+				userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+				platform: 'Linux x86_64',
+				maxTouchPoints: 5
+			},
+			(q) => ({ matches: q === '(pointer: coarse)' || q === '(hover: none)' })
+		);
+		expect(src.coarsePointer).toBe(true);
+		expect(src.finePointer).toBe(false);
+		expect(src.noHover).toBe(true);
+		expect(detectDesktopOs(src)).toBe('other');
 	});
 });

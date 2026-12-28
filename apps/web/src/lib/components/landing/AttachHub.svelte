@@ -51,8 +51,9 @@
 		{ name: 'A local model with Ollama', brand: 'ollama' }
 	];
 	const [ANT, OAI, DS, GOO, LOCAL] = [0, 1, 2, 3, 4];
-	type Agent = { agent: string; label: string; by: number };
+	type Agent = { agent?: string; brand?: BrandMark; label: string; by: number };
 	const A = (agent: string, by: number, label = agent): Agent => ({ agent, label, by });
+	const AG = (by: number): Agent => ({ brand: 'antigravity', label: 'Antigravity', by });
 	const GH: Part = { name: 'GitHub', brand: 'github' };
 	type Setup = { front: number; head?: Agent; workers: Agent[]; tools: Part[] };
 	const setups: Setup[] = [
@@ -69,13 +70,13 @@
 		{
 			front: 0,
 			head: A('Codex', OAI),
-			workers: [A('opencode', DS), A('Gemini CLI', GOO, 'Gemini')],
+			workers: [A('opencode', DS), AG(GOO)],
 			tools: [GH, { name: 'Linear', brand: 'linear' }]
 		},
 		{
 			front: 4,
 			head: A('Claude Code', ANT),
-			workers: [A('Gemini CLI', GOO, 'Gemini'), A('pi', LOCAL)],
+			workers: [AG(GOO), A('pi', LOCAL)],
 			tools: [GH, { name: 'Sentry', brand: 'sentry' }]
 		},
 		{
@@ -280,7 +281,7 @@
 	{@const c = sp.c}
 	{@const r = sp.lead ? LEAD.s / 2 : CHIP_R}
 	<g class="ag" class:lead={sp.lead}>
-		{@render logo({ name: a.label, agent: a.agent }, c, sp.lead ? 34 : 24)}
+		{@render logo({ name: a.label, agent: a.agent, brand: a.brand }, c, sp.lead ? 34 : 24)}
 		<text
 			class="name"
 			x={sp.lead ? c.x : c.x + r + 6}
@@ -368,7 +369,7 @@
 	data-testid="attach-mix"
 	bind:this={root}
 	role="img"
-	aria-label="Attach to your machine from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Gemini; or three CLIs side by side."
+	aria-label="Attach to your machine from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Antigravity; or three CLIs side by side."
 >
 	{@render pic(wide)}
 	{@render pic(tall)}

@@ -12,16 +12,15 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
-// Broadcast & group messaging limits (DECISIONS I-2341).
+// Broadcast & group messaging limits (DECISIONS I-2341, I-2758).
 var (
 	// MaxBroadcastRecipients caps how many peers one broadcast or group send
 	// may fan out to, preventing unbounded amplification.
 	MaxBroadcastRecipients = 8
-	// BroadcastMaxHops bounds the hop depth at which a broadcast may occur.
-	// A human-started turn (hop 0) may broadcast (delivered at hop 1 with
-	// fromBroadcast=true); a turn triggered by a broadcast or already at hop >= 1
-	// must reply 1-to-1 instead of re-broadcasting.
-	BroadcastMaxHops = 2
+	// BroadcastPerHour bounds total broadcasts and group sends across the
+	// machine in a rolling hour so broadcast -> 1-to-1 -> broadcast cycles
+	// cannot spin unchecked (I-2758).
+	BroadcastPerHour = 12
 )
 
 // RecipientResult reports the delivery outcome for one recipient of a
@@ -141,18 +140,26 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 		}
 		return SendResult{MsgID: req.MsgID, To: rec.To, ToName: targetLabel, State: rec.State, Broadcast: true, Recipients: append([]RecipientResult(nil), rec.Recipients...)}, nil
 	}
-	// Storm & loop guard: a turn triggered by a broadcast or already at hop >= 1
-	// cannot re-broadcast to multiple peers.
-	curHop := r.hops[fk]
-	if r.fromBroadcast[fk] || curHop+1 >= BroadcastMaxHops {
+	// Storm & loop guard: a turn triggered by a broadcast cannot re-broadcast,
+	// and machine-wide broadcasts are bounded by BroadcastPerHour (I-2758).
+	if r.fromBroadcast[fk] {
 		r.mu.Unlock()
 		return SendResult{MsgID: req.MsgID, To: targetLabel, Broadcast: true}, refuseHint(
 			CodeBroadcastLoop,
 			"reply 1-to-1 to the original sender instead of broadcasting again",
-			"broadcasts cannot be chained from a relayed or broadcast turn",
+			"broadcasts cannot be chained from a broadcast turn",
 		)
 	}
-	hop := curHop + 1
+	r.broadcasts = prune(r.broadcasts, now, time.Hour)
+	if len(r.broadcasts) >= BroadcastPerHour {
+		wait := retryAfterSeconds(r.broadcasts, now, time.Hour)
+		r.mu.Unlock()
+		return SendResult{MsgID: req.MsgID, To: targetLabel, Broadcast: true}, refuseRetry(
+			CodeRate, wait,
+			fmt.Sprintf("wait %ds or message peers 1-to-1", wait),
+			"agents on this machine sent %d broadcasts this hour", BroadcastPerHour,
+		)
+	}
 	r.names[fk] = peerName{label: sender, id: from.ID, window: name(from), seen: now}
 	r.mu.Unlock()
 
@@ -265,6 +272,21 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 		recipientNames = append(recipientNames, name(a))
 	}
 
+	// Atomically claim one broadcast slot after validating recipients.
+	r.mu.Lock()
+	r.broadcasts = prune(r.broadcasts, now, time.Hour)
+	if len(r.broadcasts) >= BroadcastPerHour {
+		wait := retryAfterSeconds(r.broadcasts, now, time.Hour)
+		r.mu.Unlock()
+		return SendResult{MsgID: req.MsgID, To: targetLabel, Broadcast: true}, refuseRetry(
+			CodeRate, wait,
+			fmt.Sprintf("wait %ds or message peers 1-to-1", wait),
+			"agents on this machine sent %d broadcasts this hour", BroadcastPerHour,
+		)
+	}
+	r.broadcasts = append(r.broadcasts, now)
+	r.mu.Unlock()
+
 	results := make([]RecipientResult, 0, len(recipients)+len(skipped))
 	deliveredCount := 0
 	queuedCount := 0
@@ -272,7 +294,7 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 
 	for _, to := range recipients {
 		perMsgID := req.MsgID
-		rr, deliverErr := r.deliverBroadcastRecipient(ctx, from, to, req, perMsgID, hop, toAll, recipientNames, all)
+		rr, deliverErr := r.deliverBroadcastRecipient(ctx, from, to, req, perMsgID, toAll, recipientNames, all)
 		results = append(results, rr)
 		feedStatus := rr.State
 		if feedStatus == sample.SayWaiting {
@@ -301,9 +323,11 @@ func (r *Relay) sendBroadcast(ctx context.Context, from sample.RelayAgent, req S
 		if firstErr == nil {
 			firstErr = refuse(CodeNoReach, "no broadcast recipient accepted the message")
 		}
-		r.mu.Lock()
-		r.rememberLocked(idKey, req.MsgID, targetLabel, "", firstErr)
-		r.mu.Unlock()
+		if code := AsRefusal(firstErr).Code; code == CodeNotFound || code == CodeInvalidArg || code == CodeNoReach {
+			r.mu.Lock()
+			r.rememberLocked(idKey, req.MsgID, targetLabel, "", firstErr)
+			r.mu.Unlock()
+		}
 		return SendResult{
 			MsgID:      req.MsgID,
 			To:         targetLabel,
@@ -372,7 +396,6 @@ func (r *Relay) deliverBroadcastRecipient(
 	from, to sample.RelayAgent,
 	req SendRequest,
 	broadcastID string,
-	hop int,
 	toAll bool,
 	recipientNames []string,
 	all []sample.RelayAgent,
@@ -387,15 +410,37 @@ func (r *Relay) deliverBroadcastRecipient(
 	r.sends[fk] = prune(r.sends[fk], now, time.Minute)
 	pk := pairKey(fk, tk)
 	r.pairs[pk] = prune(r.pairs[pk], now, time.Hour)
+	r.pairBurst[pk] = prune(r.pairBurst[pk], now, PairBurstWindow)
+	r.machineSends = prune(r.machineSends, now, time.Hour)
 	switch {
+	case len(r.pairBurst[pk]) >= PairBurst:
+		wait := retryAfterSeconds(r.pairBurst[pk], now, PairBurstWindow)
+		r.mu.Unlock()
+		rr.State, rr.Reason = "skipped", CodePairLoop
+		return rr, refuseRetry(CodePairLoop, wait,
+			fmt.Sprintf("wait %ds or let the user send a prompt to either agent to continue", wait),
+			"%s and %s exchanged %d messages in %s", name(from), name(to), PairBurst, formatWindow(PairBurstWindow))
 	case len(r.pairs[pk]) >= PairPerHour:
+		wait := retryAfterSeconds(r.pairs[pk], now, time.Hour)
 		r.mu.Unlock()
 		rr.State, rr.Reason = "skipped", CodePair
-		return rr, refuse(CodePair, "%s and %s reached the hourly message limit", name(from), name(to))
+		return rr, refuseRetry(CodePair, wait,
+			fmt.Sprintf("wait %ds before messaging %s again", wait, name(to)),
+			"%s and %s reached the hourly message limit", name(from), name(to))
 	case len(r.sends[fk]) >= SenderPerMinute:
+		wait := retryAfterSeconds(r.sends[fk], now, time.Minute)
 		r.mu.Unlock()
 		rr.State, rr.Reason = "skipped", CodeRate
-		return rr, refuse(CodeRate, "this agent sent %d messages in the last minute; wait a minute", SenderPerMinute)
+		return rr, refuseRetry(CodeRate, wait,
+			fmt.Sprintf("wait %ds before sending more messages", wait),
+			"this agent sent %d messages in the last minute; wait a minute", SenderPerMinute)
+	case len(r.machineSends) >= MachinePerHour:
+		wait := retryAfterSeconds(r.machineSends, now, time.Hour)
+		r.mu.Unlock()
+		rr.State, rr.Reason = "skipped", CodeRate
+		return rr, refuseRetry(CodeRate, wait,
+			fmt.Sprintf("wait %ds for the hourly machine relay budget to reopen", wait),
+			"agents on this machine sent %d relay messages this hour", MachinePerHour)
 	}
 
 	ev := &Event{
@@ -408,14 +453,12 @@ func (r *Relay) deliverBroadcastRecipient(
 		IsBroadcast:   true,
 		Text:          req.Text,
 		at:            now,
-		hop:           hop,
 		fromBroadcast: true,
 	}
 
 	// 1. Target is currently inside agent_wait.
 	if w := r.waiters[tk]; w != nil && (w.from == "" || w.from == from.ID) {
-		r.sends[fk] = append(r.sends[fk], now)
-		r.pairs[pk] = append(r.pairs[pk], now)
+		r.recordDeliveryLocked(fk, pk, now)
 		r.postLocked(tk, ev)
 		r.mu.Unlock()
 		r.emit(to, sender)
@@ -438,14 +481,13 @@ func (r *Relay) deliverBroadcastRecipient(
 				rr.State, rr.Reason = "skipped", CodeQueueFull
 				return rr, refuse(CodeQueueFull, "%s queue is full", name(to))
 			}
-			r.sends[fk] = append(r.sends[fk], now)
-			r.pairs[pk] = append(r.pairs[pk], now)
+			r.recordDeliveryLocked(fk, pk, now)
 			r.outbox[tk] = append(r.outbox[tk], &queuedSend{
 				from: fk, to: tk, fromID: from.ID, fromName: sender, fromShort: name(from),
 				fromAgent: from.Agent, fromThreadID: from.ThreadID, fromBranch: from.Branch,
 				toID: to.ID, toName: name(to), msgID: broadcastID, replyTo: req.ReplyTo,
 				broadcastID: broadcastID, isBroadcast: true, toAll: toAll, recipients: recipientNames,
-				text: req.Text, hop: hop, at: now,
+				text: req.Text, at: now,
 			})
 			pos := len(r.outbox[tk])
 			r.mu.Unlock()
@@ -453,8 +495,7 @@ func (r *Relay) deliverBroadcastRecipient(
 			rr.QueuePosition = pos
 			return rr, nil
 		}
-		r.sends[fk] = append(r.sends[fk], now)
-		r.pairs[pk] = append(r.pairs[pk], now)
+		r.recordDeliveryLocked(fk, pk, now)
 		r.mu.Unlock()
 
 		sayID := "relay-ws-" + newID()
@@ -490,7 +531,7 @@ func (r *Relay) deliverBroadcastRecipient(
 					fromAgent: from.Agent, fromThreadID: from.ThreadID, fromBranch: from.Branch,
 					toID: to.ID, toName: name(to), msgID: broadcastID, replyTo: req.ReplyTo,
 					broadcastID: broadcastID, isBroadcast: true, toAll: toAll, recipients: recipientNames,
-					text: req.Text, hop: hop, at: now,
+					text: req.Text, at: now,
 				})
 				pos := len(r.outbox[tk])
 				r.mu.Unlock()
@@ -503,7 +544,6 @@ func (r *Relay) deliverBroadcastRecipient(
 			return rr, refuse(CodeQueueFull, "%s queue is full", name(to))
 		}
 		r.mu.Lock()
-		r.hops[tk] = hop
 		r.fromBroadcast[tk] = true
 		r.subs[tk] = append(r.subs[tk], sub{key: fk, msgID: broadcastID})
 		if p, ok := r.wsPeers[to.ThreadID]; ok {
@@ -528,14 +568,13 @@ func (r *Relay) deliverBroadcastRecipient(
 			rr.State, rr.Reason = "skipped", CodeQueueFull
 			return rr, refuse(CodeQueueFull, "%s queue is full", name(to))
 		}
-		r.sends[fk] = append(r.sends[fk], now)
-		r.pairs[pk] = append(r.pairs[pk], now)
+		r.recordDeliveryLocked(fk, pk, now)
 		r.outbox[tk] = append(r.outbox[tk], &queuedSend{
 			from: fk, to: tk, fromID: from.ID, fromName: sender, fromShort: name(from),
 			fromAgent: from.Agent, fromThreadID: from.ThreadID, fromBranch: from.Branch,
 			toID: to.ID, toName: name(to), msgID: broadcastID, replyTo: req.ReplyTo,
 			broadcastID: broadcastID, isBroadcast: true, toAll: toAll, recipients: recipientNames,
-			text: req.Text, hop: hop, at: now,
+			text: req.Text, at: now,
 		})
 		pos := len(r.outbox[tk])
 		if hasPending {
@@ -547,15 +586,14 @@ func (r *Relay) deliverBroadcastRecipient(
 		return rr, nil
 	}
 
-	r.sends[fk] = append(r.sends[fk], now)
-	r.pairs[pk] = append(r.pairs[pk], now)
+	r.recordDeliveryLocked(fk, pk, now)
 	sayID := "relay-" + newID()
 	r.pends[sayID] = pend{
 		from: fk, to: tk, fromID: from.ID, fromName: sender, fromShort: name(from),
 		fromAgent: from.Agent, fromThreadID: from.ThreadID, fromBranch: from.Branch,
 		toID: to.ID, msgID: broadcastID, replyTo: req.ReplyTo,
 		broadcastID: broadcastID, isBroadcast: true,
-		text: req.Text, hop: hop, targetName: name(to), at: now,
+		text: req.Text, targetName: name(to), at: now,
 	}
 	r.mu.Unlock()
 

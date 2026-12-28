@@ -852,8 +852,21 @@ describe('split thread live multi-pane state', () => {
 		expect(store.splitThread?.id).toBe('worker-2');
 		expect(store.sideThread?.threadId).toBe('worker-2');
 
-		// Closing inspector resets focusedPane and clears splitThread state.
+		// Another surface in the dock hides the side thread and keeps it held (I-2759).
+		store.openInspector('machine');
+		expect(store.focusedPane).toBe('main');
+		expect(store.sideThread).toEqual({ machine: 'devbox', threadId: 'worker-2' });
+		expect(store.splitThread?.id).toBe('worker-2');
+		store.showSideThread();
+		expect(store.inspectorMode).toBe('thread');
+		expect(store.focusedPane).toBe('split');
+
+		// Hiding the dock keeps it too; closing the side thread lets it go.
 		store.inspectorMode = null;
+		expect(store.sideThread?.threadId).toBe('worker-2');
+		store.showSideThread();
+		store.closeSideThread();
+		expect(store.inspectorMode).toBeNull();
 		expect(store.focusedPane).toBe('main');
 		expect(store.sideThread).toBeNull();
 		expect(store.splitThread).toBeUndefined();
@@ -869,6 +882,34 @@ describe('split thread live multi-pane state', () => {
 		expect(store.focusedPane).toBe('main');
 		expect(store.inspectorMode).toBeNull();
 		await vi.waitFor(() => expect(store.activeThreadId).toBe('worker-2'));
+	});
+
+	it('keeps a side thread within its family, closes it when the centre leaves, reopens it on return, and keeps a pinned one (I-2759)', async () => {
+		store.openSideThread('devbox', 'worker-1');
+		expect(store.sideThread?.threadId).toBe('worker-1');
+
+		// Another thread of the same goal in the centre: the side thread stays.
+		await store.selectThread('devbox', 'worker-2');
+		expect(store.sideThread?.threadId).toBe('worker-1');
+		expect(store.inspectorMode).toBe('thread');
+
+		// An unrelated thread in the centre: the side thread closes with its dock.
+		await store.selectThread('devbox', 'elsewhere');
+		expect(store.sideThread).toBeNull();
+		expect(store.inspectorMode).toBeNull();
+
+		// Back at the thread it was opened from: it reopens, and the keyboard stays in the centre.
+		await store.selectThread('devbox', 'lead');
+		expect(store.sideThread?.threadId).toBe('worker-1');
+		expect(store.inspectorMode).toBe('thread');
+		expect(store.focusedPane).toBe('main');
+
+		// A thread put beside the centre on purpose stays whatever the centre opens.
+		store.closeSideThread();
+		store.openSideThread('devbox', 'worker-1', { pin: true });
+		await store.selectThread('devbox', 'elsewhere');
+		expect(store.sideThread?.threadId).toBe('worker-1');
+		expect(store.inspectorMode).toBe('thread');
 	});
 
 	it('streams live SSE deltas, thread updates, approvals, and deletions to BOTH activeThread and splitThread', async () => {

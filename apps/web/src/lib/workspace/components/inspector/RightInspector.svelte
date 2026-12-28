@@ -89,7 +89,7 @@
 						fullWidth={isFullWidth}
 						onOpenFull={() => workspaceStore.promoteSideThread()}
 						onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
-						onClose={showClose && !isMobile ? closeInspector : undefined}
+						onClose={showClose && !isMobile ? () => workspaceStore.closeSideThread() : undefined}
 					/>
 				{/key}
 			{:else if commit}

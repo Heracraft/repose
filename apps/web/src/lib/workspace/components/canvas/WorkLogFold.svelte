@@ -14,28 +14,38 @@
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { goalCommandLine } from '$lib/workspace/goalTranscript';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
+	import { extractBinaryImageMime, isImageToolStep } from '$lib/workspace/toolImage';
 	import type { ListeningPort, ThreadSummary, ToolStep } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
+	import SplitCopy from './SplitCopy.svelte';
+	import ToolReadImage from './ToolReadImage.svelte';
 
 	let {
 		steps,
 		machine,
+		worktree,
 		streaming = false,
 		paused = false,
 		durationMs,
+		shell = false,
 		focusFileRequest = null,
 		focusStepRequest = null
 	}: {
 		steps?: ToolStep[] | null;
 		machine?: string;
+		worktree?: string;
 		streaming?: boolean;
 		paused?: boolean;
 		durationMs?: number;
+		/** A `!` command of the person's own: they ran it to read what it prints. */
+		shell?: boolean;
 		focusFileRequest?: { filePath: string; nonce: number } | null;
 		focusStepRequest?: { stepId: string; parentStepId?: string; nonce: number } | null;
 	} = $props();
 
 	let targetMachine = $derived(machine || workspaceStore.activeMachineSlug);
+	let targetWorktree = $derived(worktree || workspaceStore.activeWorktreePath || undefined);
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
 	// A folded group still says which of its commands left an app running.
@@ -47,13 +57,29 @@
 				.join('\n')
 		)
 	);
-	let subagentSteps = $derived(safeSteps.filter((s) => s.kind === 'subagent'));
-	let nonSubagentSteps = $derived(safeSteps.filter((s) => s.kind !== 'subagent'));
+	// A collapsed turn keeps the rows of its subagents and of what the person ran in it.
+	const isPinned = (s: ToolStep) => s.kind === 'subagent' || Boolean(s.by_user);
+	let pinnedSteps = $derived(safeSteps.filter(isPinned));
+	let foldedSteps = $derived(safeSteps.filter((s) => !isPinned(s)));
 	// Keep multi-step wrapper stable during streaming so Step 1 -> Step 2 never swaps DOM.
 	let isSingle = $derived(safeSteps.length === 1 && !streaming && !paused);
 
 	let manualOpen = $state<boolean | null>(null);
 	let openSteps = $state<Record<string, boolean>>({});
+	/** A `!` command. The person ran it to read what it prints, so it starts open. */
+	const isMine = (s: ToolStep) => s.kind === 'bash' && (shell || Boolean(s.by_user));
+	const isStepOpen = (s: ToolStep) => openSteps[s.id] ?? (shell || Boolean(s.by_user));
+	/** The `!` commands that their row cuts: those show whole below it. */
+	let cutRows = $state<Record<string, boolean>>({});
+	function watchCut(node: HTMLElement, id: string | null): { destroy(): void } | undefined {
+		if (id === null || typeof ResizeObserver === 'undefined') return undefined;
+		const ro = new ResizeObserver(() => {
+			const cut = node.scrollWidth > node.clientWidth;
+			if (Boolean(cutRows[id]) !== cut) cutRows[id] = cut;
+		});
+		ro.observe(node);
+		return { destroy: () => ro.disconnect() };
+	}
 	let copiedKey = $state<string | null>(null);
 	let cardEl = $state<HTMLDivElement | null>(null);
 	let cardPinnedToBottom = true;
@@ -67,13 +93,9 @@
 			? manualOpen
 			: streaming || paused || (workspaceStore.alwaysExpandThinking && hasThinking)
 	);
-	// When a turn with subagents collapses, collapse everything else while keeping subagent rows visible.
-	let showPinnedSubagents = $derived(!isExpanded && subagentSteps.length > 0);
-	let visibleSteps = $derived(
-		isExpanded ? safeSteps : showPinnedSubagents ? subagentSteps : []
-	);
+	let visibleSteps = $derived(isExpanded ? safeSteps : pinnedSteps);
 	let showFoldHead = $derived(
-		!isSingle && (streaming || paused || nonSubagentSteps.length > 0 || subagentSteps.length === 0)
+		!isSingle && (streaming || paused || foldedSteps.length > 0 || pinnedSteps.length === 0)
 	);
 
 	function handleCardScroll(): void {
@@ -166,7 +188,8 @@
 	}
 
 	function toggleStep(id: string): void {
-		openSteps = { ...openSteps, [id]: !openSteps[id] };
+		const step = safeSteps.find((s) => s.id === id);
+		openSteps = { ...openSteps, [id]: !(step ? isStepOpen(step) : openSteps[id]) };
 	}
 
 	function copyText(key: string, text: string): void {
@@ -197,8 +220,11 @@
 		return `…/${parts.slice(-2).join('/')}`;
 	}
 
-	function stepIcon(kind: ToolStep['kind']): IconName {
-		switch (kind) {
+	function stepIcon(step: ToolStep): IconName {
+		if (step.kind === 'read' && isImageToolStep(step)) {
+			return 'image';
+		}
+		switch (step.kind) {
 			case 'read':
 				return 'file';
 			case 'edit':
@@ -607,8 +633,8 @@
 	}
 
 	let groupSummary = $derived.by<GroupSummary>(() => {
-		const collapsedOthersOnly = showPinnedSubagents && nonSubagentSteps.length > 0;
-		const list = collapsedOthersOnly ? nonSubagentSteps : safeSteps;
+		const collapsedOthersOnly = !isExpanded && pinnedSteps.length > 0 && foldedSteps.length > 0;
+		const list = collapsedOthersOnly ? foldedSteps : safeSteps;
 		let deltaAdd = 0;
 		let deltaDel = 0;
 		let failCount = 0;
@@ -874,7 +900,8 @@
 							onclick={() =>
 								workspaceStore.openFile(step.file_path!, {
 									startLine: step.start_line,
-									endLine: step.end_line
+									endLine: step.end_line,
+									worktree: targetWorktree
 								})}
 						>
 							{step.file_path}
@@ -919,20 +946,21 @@
 			{:else if step.kind === 'bash'}
 				{@const cmd = bashCommandText(step)}
 				{#if cmd}
-					<div class="bash-cmd-box ws-code-block">
+					<div class="bash-cmd-box ws-code-block ws-cmd-strip">
 						<div class="bash-cmd-row">
 							<span class="bash-prompt ws-mono" aria-hidden="true">$</span>
 							<!-- eslint-disable-next-line svelte/no-at-html-tags -- highlightCode escapes all text -->
 							<code class="bash-cmd-code ws-mono">{@html highlightCode(cmd, 'bash').html}</code>
 							<button
 								type="button"
-								class="l2-copy l2-copy--dark ws-interactive"
+								class="l2-copy ws-interactive"
 								title="Copy command"
 								onclick={() => copyText(`cmd-${step.id}`, cmd)}
 							>
 								<Icons name={copiedKey === `cmd-${step.id}` ? 'check' : 'copy'} size={11} />
 								<span>{copiedKey === `cmd-${step.id}` ? 'Copied' : 'Copy'}</span>
 							</button>
+							{@render inTerminal(cmd)}
 						</div>
 					</div>
 				{/if}
@@ -961,6 +989,7 @@
 					</div>
 				{/if}
 			{:else if step.kind === 'read'}
+				{@const imageRead = isImageToolStep(step)}
 				{#if step.file_path}
 					<div class="l2-bar">
 						<button
@@ -970,7 +999,8 @@
 							onclick={() =>
 								workspaceStore.openFile(step.file_path!, {
 									startLine: step.start_line,
-									endLine: step.end_line
+									endLine: step.end_line,
+									worktree: targetWorktree
 								})}
 						>
 							{step.file_path}
@@ -978,7 +1008,12 @@
 						<button
 							type="button"
 							class="l2-copy ws-interactive"
-							onclick={() => copyText(`read-${step.id}`, step.output || step.file_path || '')}
+							title={imageRead ? 'Copy path' : 'Copy output'}
+							onclick={() =>
+								copyText(
+									`read-${step.id}`,
+									imageRead ? step.file_path || '' : step.output || step.file_path || ''
+								)}
 						>
 							<Icons name={copiedKey === `read-${step.id}` ? 'check' : 'copy'} size={11} />
 							<span>{copiedKey === `read-${step.id}` ? 'Copied' : 'Copy'}</span>
@@ -988,6 +1023,13 @@
 
 				{#if step.status === 'error'}
 					<div class="l2-err">{step.error_msg || step.output || 'File not found'}</div>
+				{:else if imageRead && step.file_path}
+					<ToolReadImage
+						machine={targetMachine}
+						filePath={step.file_path}
+						worktree={targetWorktree}
+						hintMime={extractBinaryImageMime(step.output)}
+					/>
 				{:else if step.output}
 					{@const codeLines = parseReadLines(step)}
 					<div class="read-card ws-diff-code ws-scroll">
@@ -1001,6 +1043,7 @@
 					</div>
 				{/if}
 			{:else}
+				{@const imageStep = isImageToolStep(step)}
 				{#if step.file_path || step.detail}
 					<div class="l2-bar">
 						{#if step.file_path}
@@ -1011,7 +1054,8 @@
 								onclick={() =>
 									workspaceStore.openFile(step.file_path!, {
 										startLine: step.start_line,
-										endLine: step.end_line
+										endLine: step.end_line,
+										worktree: targetWorktree
 									})}
 							>
 								{step.file_path}
@@ -1032,7 +1076,14 @@
 				{#if step.status === 'error' && step.error_msg}
 					<div class="l2-err">{step.error_msg}</div>
 				{/if}
-				{#if step.output}
+				{#if imageStep && step.file_path}
+					<ToolReadImage
+						machine={targetMachine}
+						filePath={step.file_path}
+						worktree={targetWorktree}
+						hintMime={extractBinaryImageMime(step.output)}
+					/>
+				{:else if step.output}
 					<pre class="l2-out ws-scroll ws-mono">{step.output}</pre>
 				{/if}
 			{/if}
@@ -1047,7 +1098,7 @@
 	{@const durMs = child ? delegatedDuration(child) : step.duration_ms}
 	{@const diffStep = isDiffStep(step)}
 	{@const stepDiff = diffStep ? getStepDiff(step) : null}
-	{@const stepOpen = Boolean(openSteps[step.id])}
+	{@const stepOpen = isStepOpen(step)}
 	{@const ports = step.kind === 'bash' ? liveAppPorts(step.output) : []}
 	{@const isThink = step.kind === 'think'}
 	{@const isSubagent = step.kind === 'subagent' && !nested}
@@ -1056,7 +1107,17 @@
 	{@const latestSub = flatSubs.length > 0 ? flatSubs[flatSubs.length - 1] : undefined}
 	{@const thinkPreview = isThink && !stepOpen ? thinkPreviewLine(step) : ''}
 	{@const isRunning = subStatus === 'running' && !paused}
-	{@const titleParts = stepRowTitle(step, duplicateBasenames)}
+	{@const mine = !nested && isMine(step)}
+	{@const titleParts = mine
+		? {
+				verb: isRunning ? 'Running' : 'You ran',
+				primary: bashCommandText(step) || step.label,
+				meta: '',
+				fullTitle: bashCommandText(step) || step.label,
+				isCodePrimary: true,
+				isFilePrimary: false
+			}
+		: stepRowTitle(step, duplicateBasenames)}
 
 	<div
 		class="step-item"
@@ -1066,6 +1127,7 @@
 		class:is-running={isRunning}
 		class:is-open={stepOpen}
 		data-step-id={step.id}
+		data-by-user={mine || undefined}
 	>
 		<div class="step-row" class:is-think={isThink} class:is-subagent={isSubagent}>
 			<button
@@ -1085,14 +1147,14 @@
 			>
 				{#if !standalone || isSubagent || isThink}
 					<span class="step-icon" class:is-running={isRunning}>
-						{#if subStatus === 'error'}
+						{#if subStatus === 'error' && !mine}
 							<span class="step-err-icon"><Icons name="alert" size={13} /></span>
 						{:else if child?.status === 'needs_you'}
 							<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
 						{:else if isSubagent && isRunning}
 							<WorkMark />
 						{:else}
-							<Icons name={stepIcon(step.kind)} size={13} />
+							<Icons name={stepIcon(step)} size={13} />
 						{/if}
 					</span>
 				{/if}
@@ -1133,6 +1195,7 @@
 							class:ws-mono={titleParts.isCodePrimary || titleParts.isFilePrimary}
 							class:is-file={titleParts.isFilePrimary}
 							class:ws-text-shimmer={isRunning && !titleParts.verb}
+							use:watchCut={mine ? step.id : null}
 						>
 							{titleParts.primary}
 						</span>
@@ -1154,7 +1217,9 @@
 				{/if}
 
 				{#if subStatus === 'error'}
-					<span class="step-failed">Failed</span>
+					<span class="step-failed ws-tabular">
+						{mine && step.exit_code ? `Exit ${step.exit_code}` : 'Failed'}
+					</span>
 				{/if}
 
 				{#if durMs && durMs > 0 && (!standalone || isSubagent)}
@@ -1188,9 +1253,70 @@
 		</div>
 
 		{#if stepOpen && expandable}
-			{@render renderLayer2(step, isThink, isSubagent, subStatus, flatSubs, stepDiff, standalone)}
+			{#if mine}
+				{@render mineBody(step)}
+			{:else}
+				{@render renderLayer2(step, isThink, isSubagent, subStatus, flatSubs, stepDiff, standalone)}
+			{/if}
 		{/if}
 	</div>
+{/snippet}
+
+<!-- What a `!` command printed, on the card itself: no box in the box. The buttons share
+     its line, and go below when the output needs the width. -->
+{#snippet mineBody(step: ToolStep)}
+	{@const cmd = bashCommandText(step)}
+	<div class="mine">
+		{#if cmd.includes('\n') || cutRows[step.id]}
+			<div class="mine-cmd ws-mono">
+				<span class="mine-prompt" aria-hidden="true">$</span><code>{cmd}</code>
+			</div>
+		{/if}
+		<!-- The row has the exit code already, and the daemon's words repeat it. -->
+		{#if step.status === 'error' && step.error_msg && step.exit_code === undefined}
+			<div class="l2-err">{step.error_msg}</div>
+		{/if}
+		{#if step.output}
+			<pre class="mine-out ws-scroll ws-mono">{step.output}</pre>
+		{:else if step.status !== 'running'}
+			<span class="l2-out-label">No output</span>
+		{/if}
+		<div class="mine-acts">
+			{@render inTerminal(cmd)}
+			{#if step.output}
+				<SplitCopy
+					copied={copiedKey === `out-${step.id}` || copiedKey === `cmd-${step.id}`}
+					onCopyOutput={() => copyText(`out-${step.id}`, step.output ?? '')}
+					onCopyCommand={() => copyText(`cmd-${step.id}`, cmd)}
+				/>
+			{:else}
+				<button
+					type="button"
+					class="l2-copy ws-interactive"
+					onclick={() => copyText(`cmd-${step.id}`, cmd)}
+				>
+					<Icons name={copiedKey === `cmd-${step.id}` ? 'check' : 'copy'} size={11} />
+					<span>{copiedKey === `cmd-${step.id}` ? 'Copied' : 'Copy command'}</span>
+				</button>
+			{/if}
+		</div>
+	</div>
+{/snippet}
+
+<!-- The command goes on in a terminal of the thread's checkout, with no 50 s limit. -->
+{#snippet inTerminal(cmd: string)}
+	{#if terminalPanel.scriptsSupported}
+		<button
+			type="button"
+			class="l2-copy ws-interactive"
+			title="Run this command in a terminal"
+			aria-label="Run in terminal"
+			onclick={() => void terminalPanel.runCommand(cmd)}
+		>
+			<Icons name="terminal" size={11} />
+			<span class="l2-long">Run in terminal</span><span class="l2-short">Terminal</span>
+		</button>
+	{/if}
 {/snippet}
 
 {#snippet appChips(apps: ListeningPort[])}
@@ -1210,7 +1336,12 @@
 {#if safeSteps.length > 0}
 	<div class="worklog" class:is-open={isExpanded} class:is-single={isSingle}>
 		{#if isSingle}
-			{@render renderStepItem(safeSteps[0], false, true)}
+			{#if isMine(safeSteps[0])}
+				<!-- Alone or in a turn, a `!` command is the same row in the same card. -->
+				<div class="worklog-card">{@render renderStepItem(safeSteps[0], false, false)}</div>
+			{:else}
+				{@render renderStepItem(safeSteps[0], false, true)}
+			{/if}
 		{:else}
 			{#if showFoldHead}
 				<div class="worklog-headrow">
@@ -1801,6 +1932,80 @@
 		min-width: 0;
 	}
 
+	.l2-short {
+		display: none;
+	}
+
+	.mine {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-start;
+		justify-content: flex-end;
+		gap: 6px 12px;
+		min-width: 0;
+		/* Under the words of its row, past the icon. */
+		padding: 2px 10px 8px 30px;
+	}
+
+	.mine > :global(.l2-err),
+	.mine-cmd {
+		flex: 1 0 100%;
+		min-width: 0;
+		max-width: 100%;
+	}
+
+	.mine-cmd {
+		display: flex;
+		gap: 8px;
+		color: var(--ws-ink);
+		font-size: 12.5px;
+		line-height: 19px;
+	}
+
+	.mine-prompt {
+		flex: none;
+		color: var(--ws-ink-3);
+		user-select: none;
+	}
+
+	.mine-cmd code {
+		min-width: 0;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.mine-out {
+		flex: 1 1 auto;
+		min-width: 0;
+		max-width: 100%;
+		max-height: 400px;
+		margin: 0;
+		padding: 1px 0;
+		overflow: hidden auto;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font-size: 12.5px;
+		line-height: 19px;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.mine > .l2-out-label {
+		flex: 1 1 auto;
+		line-height: 22px;
+	}
+
+	.mine-acts {
+		display: flex;
+		gap: 4px;
+		flex: none;
+	}
+
 	.l2-path {
 		min-width: 0;
 		flex: 1;
@@ -1841,11 +2046,6 @@
 		flex: none;
 		white-space: nowrap;
 	}
-	.l2-copy--dark {
-		border-color: rgb(255 255 255 / 0.12);
-		background: rgb(255 255 255 / 0.05);
-		color: var(--hk-code-comment, #a1a1aa);
-	}
 
 	.worklog-head:active,
 	.step-trigger:not(:disabled):active,
@@ -1880,10 +2080,6 @@
 			background: var(--ws-control-hover-bg);
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
-		}
-		.l2-copy--dark:hover {
-			border-color: rgb(255 255 255 / 0.24);
-			color: var(--hk-code-text, #f4f4f5);
 		}
 	}
 
@@ -2042,6 +2238,12 @@
 	}
 
 	@media (max-width: 640px) {
+		.l2-long {
+			display: none;
+		}
+		.l2-short {
+			display: inline;
+		}
 		.step-trigger {
 			padding: 6px 8px;
 		}

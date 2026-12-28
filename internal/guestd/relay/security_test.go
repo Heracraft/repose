@@ -31,7 +31,7 @@ func makeFakeBin(t *testing.T, name string) string {
 
 // ENG-318: a process in window A, an external shell outside tmux, a trigger
 // run, or a fake shared daemon under another agent cannot spoof prompt or
-// turn-end hooks for window B to reset B's hop budget or forge turn_ended.
+// turn-end hooks for window B to reset B's loop/depth state or forge turn_ended.
 func TestObserveHookRejectsCrossWindowAndExternalSpoofing(t *testing.T) {
 	src := &fakeSource{pending: map[string]string{}, agents: []sample.RelayAgent{
 		{Proc: pk(100), ID: "a1000000000000001", Agent: "claude", Window: "w1", WindowID: "@1", PanePID: 90, Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
@@ -68,7 +68,7 @@ func TestObserveHookRejectsCrossWindowAndExternalSpoofing(t *testing.T) {
 	r := New(Config{Source: src, ProcRoot: root, IDsFile: filepath.Join(t.TempDir(), "relay-ids.json"), Now: c.now})
 	src.obs = r
 
-	// w1 sends a task to w2 and w2 starts its turn legitimately; w2 is at MaxHops.
+	// w1 sends a task to w2 and w2 starts its turn legitimately; w1<->w2 pair burst is full.
 	res, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "run checks"})
 	if err != nil {
 		t.Fatal(err)
@@ -77,10 +77,14 @@ func TestObserveHookRejectsCrossWindowAndExternalSpoofing(t *testing.T) {
 		t.Fatal("legitimate w2 prompt hook was rejected")
 	}
 	r.mu.Lock()
-	r.hops[key(src.agents[1])] = MaxHops
+	pk := pairKey(key(src.agents[0]), key(src.agents[1]))
+	r.pairBurst[pk] = make([]time.Time, PairBurst)
+	for i := range r.pairBurst[pk] {
+		r.pairBurst[pk][i] = c.now()
+	}
 	r.mu.Unlock()
 
-	// Probes: none of these callers may reset w2's hop budget or forge turn_ended.
+	// Probes: none of these callers may reset w2's pair burst or forge turn_ended.
 	spoofers := []struct {
 		name string
 		pid  int
@@ -107,9 +111,9 @@ func TestObserveHookRejectsCrossWindowAndExternalSpoofing(t *testing.T) {
 		t.Fatal("w1 (claude) spoofed prompt hook for w4 (claude)")
 	}
 
-	// w2's hop budget is still exhausted: Send from w2 is refused with CodeHops.
-	if _, err := r.Send(context.Background(), 111, SendRequest{To: "w1", Text: "bypass"}); AsRefusal(err).Code != CodeHops {
-		t.Fatalf("after spoofed prompts, w2 send = %v, want %s", err, CodeHops)
+	// w2's pair burst is still exhausted: Send from w2 to w1 is refused with CodePairLoop.
+	if _, err := r.Send(context.Background(), 111, SendRequest{To: "w1", Text: "bypass"}); AsRefusal(err).Code != CodePairLoop {
+		t.Fatalf("after spoofed prompts, w2 send = %v, want %s", err, CodePairLoop)
 	}
 
 	// w1 received NO forged turn_ended.
@@ -127,11 +131,11 @@ func TestObserveHookRejectsCrossWindowAndExternalSpoofing(t *testing.T) {
 		t.Fatalf("w1 wait after real completion = %+v, %v", ev, err)
 	}
 
-	// Real w2 prompt resets w2's hop budget back to 0 so w2 can send again.
+	// Real w2 human prompt clears w2's pair burst so w2 can send again.
 	if !r.ObserveHook(111, "w2", "", sample.KindPrompt, "") {
 		t.Fatal("legitimate w2 prompt hook was rejected")
 	}
-	if _, err := r.Send(context.Background(), 111, SendRequest{To: "w1", Text: "new chain"}); err != nil {
+	if _, err := r.Send(context.Background(), 111, SendRequest{To: "w1", Text: "new exchange"}); err != nil {
 		t.Fatalf("w2 send after real prompt reset: %v", err)
 	}
 }
@@ -384,9 +388,9 @@ func TestObserveQuestionFailsClosedWhenTargetProcEmpty(t *testing.T) {
 	}
 }
 
-// ENG-319: renaming a tmux window preserves hop, pair, and per-minute rate
-// budgets as well as active turn subscriptions, because the relay keys tmux
-// windows by their immutable tmux window ID ("@N").
+// ENG-319: renaming a tmux window preserves pair burst, pair hourly, and
+// per-minute rate budgets as well as active turn subscriptions, because the
+// relay keys tmux windows by their immutable tmux window ID ("@N").
 func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 	newMachine := func() (*Relay, *fakeSource, *clock) {
 		r, src, c := machine(t)
@@ -396,16 +400,16 @@ func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 		return r, src, c
 	}
 
-	t.Run("hop budget survives rename", func(t *testing.T) {
+	t.Run("pair burst budget survives rename", func(t *testing.T) {
 		r, src, _ := newMachine()
 		from, to := 101, 111
-		for hop := 1; hop <= MaxHops; hop++ {
+		for i := 1; i <= PairBurst; i++ {
 			targetWin := src.agents[1].Window
 			if from == 111 {
 				targetWin = src.agents[0].Window
 			}
 			if _, err := r.Send(context.Background(), from, SendRequest{To: targetWin, Text: "pass"}); err != nil {
-				t.Fatalf("hop %d: %v", hop, err)
+				t.Fatalf("burst %d: %v", i, err)
 			}
 			r.Observe(targetWin, "", sample.KindPrompt, "")
 			from, to = to, from
@@ -417,8 +421,8 @@ func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 		if from == 111 {
 			targetWin = src.agents[0].Window
 		}
-		if _, err := r.Send(context.Background(), from, SendRequest{To: targetWin, Text: "bypass"}); AsRefusal(err).Code != CodeHops {
-			t.Fatalf("after rename, hop %d send = %v, want %s", MaxHops+1, err, CodeHops)
+		if _, err := r.Send(context.Background(), from, SendRequest{To: targetWin, Text: "bypass"}); AsRefusal(err).Code != CodePairLoop {
+			t.Fatalf("after rename, burst %d send = %v, want %s", PairBurst+1, err, CodePairLoop)
 		}
 	})
 
@@ -434,9 +438,6 @@ func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 			if _, err := r.Send(context.Background(), who, SendRequest{To: toWin, Text: "x"}); err != nil {
 				t.Fatalf("send %d: %v", i, err)
 			}
-			r.mu.Lock()
-			r.hops = map[string]int{}
-			r.mu.Unlock()
 			c.add(61 * time.Second)
 		}
 		// Rename both windows: pair budget must remain exhausted and display the new names.
@@ -451,19 +452,26 @@ func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 
 	t.Run("per-minute rate budget survives rename", func(t *testing.T) {
 		r, src, _ := newMachine()
-		// Alternate targets w2 and w3 so pair budget (30) is not hit before SenderPerMinute (30).
+		// Add a 4th target so cycling across w2, w3, w4 sends 10 to each
+		// (reaching SenderPerMinute=30 without hitting PairBurst=10 first).
+		src.agents = append(src.agents, sample.RelayAgent{
+			Proc: pk(130), ID: "a1300000000000001", Agent: "gemini", Window: "w4", WindowID: "@4",
+			Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped,
+		})
+		targets := []string{src.agents[1].Window, src.agents[2].Window, src.agents[3].Window}
 		for i := range SenderPerMinute {
-			toWin := src.agents[1].Window
-			if i%2 == 1 {
-				toWin = src.agents[2].Window
-			}
+			toWin := targets[i%len(targets)]
 			if _, err := r.Send(context.Background(), 101, SendRequest{To: toWin, Text: fmt.Sprintf("m%d", i)}); err != nil {
 				t.Fatalf("send %d: %v", i, err)
 			}
 		}
-		// Rename sender window: rate budget must remain exhausted.
+		// Rename sender window and send to a fresh target w5 so SenderPerMinute (not PairBurst) is checked.
+		src.agents = append(src.agents, sample.RelayAgent{
+			Proc: pk(140), ID: "a1400000000000001", Agent: "agy", Window: "w5", WindowID: "@5",
+			Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped,
+		})
 		src.agents[0].Window = "w1-fresh"
-		if _, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "bypass"}); AsRefusal(err).Code != CodeRate {
+		if _, err := r.Send(context.Background(), 101, SendRequest{To: "w5", Text: "bypass"}); AsRefusal(err).Code != CodeRate {
 			t.Fatalf("after rename, rate send = %v, want %s", err, CodeRate)
 		}
 	})
@@ -493,23 +501,28 @@ func TestRenamingTmuxWindowPreservesRelayBudgets(t *testing.T) {
 
 // ENG-319: a renamed window running a foreground command or focusing a split
 // shell pane can transiently vanish from RelayAgents() for one or several 5s
-// Wake ticks. Budgets (hops/sends/pairs), arms, subs, and unread mail must
-// survive transient misses and only reap after their TTLs / EventTTL.
+// Wake ticks. Budgets (spawnDepth/sends/pairs/pairBurst), arms, subs, and unread
+// mail must survive transient misses and only reap after their TTLs / EventTTL.
 func TestTransientWindowDisappearancePreservesBudgetsAndState(t *testing.T) {
 	r, src, c := machine(t)
 	src.agents[0].WindowID = "@1"
 	src.agents[1].WindowID = "@2"
 	src.agents[2].WindowID = "@3"
 
-	// Populate hops, sends, pairs, subs, arms, and unread mail on w1 (@1) and w2 (@2).
+	// Populate spawnDepth, sends, pairs, pairBurst, subs, arms, and unread mail on w1 (@1) and w2 (@2).
 	res, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "task"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Observe("w2", "", sample.KindPrompt, "")
 	r.mu.Lock()
-	r.hops["wid:@1"] = MaxHops
-	r.arms["wid:@1"] = []arm{{sub: "wid:@2", msgID: "arm-1", hop: 2, at: c.now()}}
+	r.spawnDepth["wid:@1"] = MaxSpawnDepth
+	pk := pairKey("wid:@1", "wid:@2")
+	r.pairBurst[pk] = make([]time.Time, PairBurst)
+	for i := range r.pairBurst[pk] {
+		r.pairBurst[pk][i] = c.now()
+	}
+	r.arms["wid:@1"] = []arm{{sub: "wid:@2", msgID: "arm-1", at: c.now()}}
 	r.mail["wid:@1"] = []*Event{{Kind: KindMessage, From: src.agents[1].ID, FromName: "codex w2", Text: "unread reply", at: c.now()}}
 	r.mu.Unlock()
 
@@ -524,22 +537,23 @@ func TestTransientWindowDisappearancePreservesBudgetsAndState(t *testing.T) {
 
 	// All budgets and in-flight state must still be intact.
 	r.mu.Lock()
-	if r.hops["wid:@1"] != MaxHops {
-		t.Fatalf("hops wiped on transient miss: got %d, want %d", r.hops["wid:@1"], MaxHops)
+	if r.spawnDepth["wid:@1"] != MaxSpawnDepth {
+		t.Fatalf("spawnDepth wiped on transient miss: got %d, want %d", r.spawnDepth["wid:@1"], MaxSpawnDepth)
 	}
-	if len(r.sends["wid:@1"]) == 0 || len(r.pairs[pairKey("wid:@1", "wid:@2")]) == 0 {
-		t.Fatalf("sends/pairs wiped on transient miss: sends=%d pairs=%d", len(r.sends["wid:@1"]), len(r.pairs[pairKey("wid:@1", "wid:@2")]))
+	if len(r.sends["wid:@1"]) == 0 || len(r.pairs[pk]) == 0 || len(r.pairBurst[pk]) != PairBurst {
+		t.Fatalf("sends/pairs/pairBurst wiped on transient miss: sends=%d pairs=%d burst=%d",
+			len(r.sends["wid:@1"]), len(r.pairs[pk]), len(r.pairBurst[pk]))
 	}
 	if len(r.arms["wid:@1"]) != 1 || len(r.subs["wid:@2"]) != 1 || len(r.mail["wid:@1"]) != 1 {
 		t.Fatalf("arms/subs/mail wiped on transient miss: arms=%d subs=%d mail=%d", len(r.arms["wid:@1"]), len(r.subs["wid:@2"]), len(r.mail["wid:@1"]))
 	}
 	r.mu.Unlock()
 
-	// Window @1 reappears under its renamed name "work": hop budget still holds,
+	// Window @1 reappears under its renamed name "work": pairBurst still holds,
 	// unread mail is still delivered, and w2's turn_ended still reaches @1.
 	src.agents = []sample.RelayAgent{savedW1, src.agents[0], src.agents[1]}
-	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "bypass"}); AsRefusal(err).Code != CodeHops {
-		t.Fatalf("after reappearing, send = %v, want %s", err, CodeHops)
+	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "bypass"}); AsRefusal(err).Code != CodePairLoop {
+		t.Fatalf("after reappearing, send = %v, want %s", err, CodePairLoop)
 	}
 	noBlock := false
 	ev, err := r.Wait(context.Background(), 101, WaitRequest{Block: &noBlock})
@@ -569,11 +583,14 @@ func TestDisappearedWindowsAreReapedWithoutUnboundedGrowth(t *testing.T) {
 		k := "wid:" + wid
 		now := c.now()
 		r.mu.Lock()
-		r.hops[k] = 3
-		r.arms[k] = []arm{{sub: "wid:@1", msgID: fmt.Sprintf("m-%d", i), hop: 1, at: now}}
+		r.spawnDepth[k] = 2
+		r.arms[k] = []arm{{sub: "wid:@1", msgID: fmt.Sprintf("m-%d", i), at: now}}
 		r.subs[k] = []sub{{key: "wid:@1", msgID: fmt.Sprintf("m-%d", i)}}
 		r.sends[k] = []time.Time{now}
 		r.pairs[pairKey("wid:@1", k)] = []time.Time{now}
+		r.pairBurst[pairKey("wid:@1", k)] = []time.Time{now}
+		r.machineSends = append(r.machineSends, now)
+		r.broadcasts = append(r.broadcasts, now)
 		r.mail[k] = []*Event{{Kind: KindMessage, From: "a1000000000000001", Text: "ephemeral", at: now}}
 		r.names[k] = peerName{label: fmt.Sprintf("codex eph-%d", i), id: fmt.Sprintf("ae%015d", i), window: fmt.Sprintf("eph-%d", i), seen: now}
 		r.mu.Unlock()
@@ -581,11 +598,11 @@ func TestDisappearedWindowsAreReapedWithoutUnboundedGrowth(t *testing.T) {
 	}
 	src.agents = baseAgents
 
-	// Even immediately (within TTL), non-live hops/subs are capped at IDsKept.
+	// Even immediately (within TTL), non-live spawnDepth/subs are capped at IDsKept.
 	r.Wake(context.Background())
 	r.mu.Lock()
-	if len(r.hops) > IDsKept || len(r.subs) > IDsKept {
-		t.Fatalf("uncapped churn within TTL: hops=%d subs=%d (cap %d)", len(r.hops), len(r.subs), IDsKept)
+	if len(r.spawnDepth) > IDsKept || len(r.subs) > IDsKept {
+		t.Fatalf("uncapped churn within TTL: spawnDepth=%d subs=%d (cap %d)", len(r.spawnDepth), len(r.subs), IDsKept)
 	}
 	r.mu.Unlock()
 
@@ -598,6 +615,15 @@ func TestDisappearedWindowsAreReapedWithoutUnboundedGrowth(t *testing.T) {
 	}
 	r.mu.Unlock()
 
+	// After PairBurstWindow: pairBurst entries are pruned to 0.
+	c.add(PairBurstWindow)
+	r.Wake(context.Background())
+	r.mu.Lock()
+	if len(r.pairBurst) != 0 {
+		t.Fatalf("after PairBurstWindow, r.pairBurst = %d, want 0", len(r.pairBurst))
+	}
+	r.mu.Unlock()
+
 	// After ArmTTL: arms are pruned to 0.
 	c.add(ArmTTL)
 	r.Wake(context.Background())
@@ -607,22 +633,23 @@ func TestDisappearedWindowsAreReapedWithoutUnboundedGrowth(t *testing.T) {
 	}
 	r.mu.Unlock()
 
-	// After EventTTL: hops, subs, mail, and names all reap to 0.
+	// After EventTTL: spawnDepth, subs, mail, and names all reap to 0.
 	c.add(EventTTL)
 	r.Wake(context.Background())
 	r.mu.Lock()
-	if len(r.hops) != 0 || len(r.subs) != 0 || len(r.mail) != 0 || len(r.names) != 0 {
-		t.Fatalf("after EventTTL, leaked entries: hops=%d subs=%d mail=%d names=%d",
-			len(r.hops), len(r.subs), len(r.mail), len(r.names))
+	if len(r.spawnDepth) != 0 || len(r.subs) != 0 || len(r.mail) != 0 || len(r.names) != 0 {
+		t.Fatalf("after EventTTL, leaked entries: spawnDepth=%d subs=%d mail=%d names=%d",
+			len(r.spawnDepth), len(r.subs), len(r.mail), len(r.names))
 	}
 	r.mu.Unlock()
 
-	// After 1 hour: pairs are pruned to 0.
+	// After 1 hour: pairs, machineSends, and broadcasts are pruned to 0.
 	c.add(time.Hour)
 	r.Wake(context.Background())
 	r.mu.Lock()
-	if len(r.pairs) != 0 {
-		t.Fatalf("after 1h, r.pairs = %d, want 0", len(r.pairs))
+	if len(r.pairs) != 0 || len(r.machineSends) != 0 || len(r.broadcasts) != 0 {
+		t.Fatalf("after 1h, leaked hourly slices: pairs=%d machineSends=%d broadcasts=%d",
+			len(r.pairs), len(r.machineSends), len(r.broadcasts))
 	}
 	r.mu.Unlock()
 }

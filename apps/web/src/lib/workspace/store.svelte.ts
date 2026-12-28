@@ -8,6 +8,7 @@ import { isWorkspaceFeatureEnabled } from './featureFlags';
 import { agentLogins } from './agentLogins.svelte';
 import { usageAccounts } from './usageAccounts.svelte';
 import { goalsClient } from './goalsClient.svelte';
+import { threadHistory } from './threadHistory.svelte';
 import { goalUiState } from './goalUiState.svelte';
 import { goalState, goalTitle, isPromptDerivedGoalTitle, type GoalState } from './goals';
 import { followUpFor } from './followUp';
@@ -335,6 +336,8 @@ export interface WorkspaceStoreAPI {
 	readonly splitThreadError: string | null;
 	readonly focusedPane: 'main' | 'split';
 	setFocusedPane(pane: 'main' | 'split'): void;
+	/** The pane Find in thread searches: the one that had focus when it opened. */
+	readonly findPane: 'main' | 'split';
 	getThreadDetail(target?: ThreadTarget): ThreadDetail | undefined;
 	getThreadSummary(target?: ThreadTarget): ThreadSummary | undefined;
 	getPendingApprovals(target?: ThreadTarget): PendingApproval[];
@@ -510,6 +513,7 @@ export interface WorkspaceStoreAPI {
 	branchAsideIntoThread(): Promise<void>;
 	compactThread(instructions?: string, target?: ThreadTarget): Promise<void>;
 	runShellCommand(command: string, target?: ThreadTarget): Promise<void>;
+	runningShellCommand(target?: ThreadTarget): RunningShellCommand | undefined;
 	armFreshSession(target?: ThreadTarget): void;
 	clearFreshSession(target?: ThreadTarget): void;
 	toggleAlwaysExpandThinking(): boolean;
@@ -577,8 +581,16 @@ export interface WorkspaceStoreAPI {
 	openGoalChanges(goal: Pick<Goal, 'machine' | 'lead_thread_id' | 'revision'>): void;
 	/** A worker thread opened in the balanced right split pane beside its goal; null when none is open. */
 	readonly sideThread: { machine: string; threadId: string } | null;
-	openSideThread(machine: string, threadId: string): void;
+	/**
+	 * Holds a thread beside the centre. Opened from the centre's own thread it follows that thread's
+	 * family and closes when the centre leaves it; `pin` keeps it across every thread (DECISIONS I-2759).
+	 */
+	openSideThread(machine: string, threadId: string, opts?: { pin?: boolean }): void;
 	promoteSideThread(): void;
+	/** Shows the held side thread in the dock again, after Preview or Machine took its place. */
+	showSideThread(): void;
+	/** Lets the held side thread go. Hiding the dock keeps it; only this, a promote or a delete drops it. */
+	closeSideThread(): void;
 	reopenGoalThread(goal: Pick<Goal, 'machine' | 'lead_thread_id'>): Promise<void>;
 	startGoal(req: StartGoalRequest, opts?: { machine?: string; groupId?: string }): Promise<Goal>;
 	editGoal(
@@ -689,6 +701,12 @@ export interface WorkspaceStoreAPI {
 	refreshPorts(opts?: { fresh?: boolean }): Promise<void>;
 	refreshGovernance(): Promise<void>;
 	refreshTerminals(): Promise<void>;
+}
+
+/** An inline `!` command that has not answered yet. */
+export interface RunningShellCommand {
+	command: string;
+	startedAt: number;
 }
 
 const STORAGE_PREFIX = 'repose.ws.';
@@ -1174,6 +1192,17 @@ function mergeLiveTurnState(machine: string, incoming: Turn, existing: Turn | un
 			? incoming
 			: { ...incoming, attachments: mergedAttachments };
 	}
+	// A `!` command the person ran reaches this page only with the turn. The turn can
+	// be older than the agent's words that came one by one, and brings it all the same.
+	const missed = incomingSteps.filter(
+		(s) => s.by_user && !existingSteps.some((e) => e.id === s.id)
+	);
+	for (const step of missed) {
+		existingSteps.splice(Math.min(incomingSteps.indexOf(step), existingSteps.length), 0, step);
+		const at = incomingBlocks.findIndex((b) => b.kind === 'step' && b.step_id === step.id);
+		if (at < 0) continue;
+		existingBlocks.splice(Math.min(at, existingBlocks.length), 0, incomingBlocks[at]);
+	}
 	const mergedApprovals = (() => {
 		if (incomingApprovals.length === 0 && existingApprovals.length === 0) return incoming.approvals;
 		const byId: Record<string, PendingApproval> = {};
@@ -1451,6 +1480,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#loadingSplitThread = $state<boolean>(false);
 	#splitThreadError = $state<string | null>(null);
 	#focusedPane = $state<'main' | 'split'>('main');
+	#findPane = $state<'main' | 'split'>('main');
 	#wakingState = $state<WakingState | null>(null);
 	#wakeError = $state<WakeErrorState | null>(null);
 	#wakingSlugs = $state<Record<string, 'paused' | 'frozen' | 'stopped'>>({});
@@ -1482,6 +1512,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#initialized = $state<boolean>(false);
 	#loadingThread = $state<boolean>(false);
 	#sendingTargets = $state<Record<string, number>>({});
+	#runningShells = $state<Record<string, RunningShellCommand>>({});
 	#regeneratingTitles = $state<Record<string, boolean>>({});
 	#refreshing = $state<boolean>(false);
 	#error = $state<string | null>(null);
@@ -1515,6 +1546,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#goalLog = $state(false);
 	#commitProof = $state<CommitProof | null>(null);
 	#sideThread = $state<{ machine: string; threadId: string } | null>(null);
+	/** The side thread was put there on purpose ("Open in split"): it stays whatever the centre opens. */
+	#sideThreadPinned = false;
+	/** The centre's thread when the side thread opened: the side thread belongs to its family. */
+	#sideThreadAnchor: { machine: string; threadId: string } | null = null;
+	/** The side thread each centre thread had when the centre left its family, to reopen on return. */
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a lookup the UI never reads
+	#sideThreadMemory = new Map<string, { machine: string; threadId: string }>();
 	/** A link from when a goal was a panel named this thread: once its goal is known, its page opens. */
 	#goalLanding: string | null = null;
 	#startGoalDialog = $state<StartGoalDialogState | null>(null);
@@ -1816,6 +1854,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#focusedPane = pane;
 	}
 
+	get findPane(): 'main' | 'split' {
+		return this.#findPane;
+	}
+
 	#isSplitTarget(machine: string, threadId: string): boolean {
 		return Boolean(
 			this.#splitThread &&
@@ -1832,8 +1874,37 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		);
 	}
 
+	/**
+	 * A side thread opened from the centre stays while the centre is its anchor, a thread with the
+	 * same parent as either, the parent itself, or a thread of the goal either works for.
+	 */
+	#inSideThreadFamily(machine: string, threadId: string): boolean {
+		const side = this.#sideThread;
+		if (!side) return false;
+		const anchor = this.#sideThreadAnchor;
+		if (anchor && anchor.machine === machine && anchor.threadId === threadId) return true;
+		const find = (m: string, id: string) => this.#threads.find((t) => t.machine === m && t.id === id);
+		const next = find(machine, threadId);
+		for (const ref of anchor ? [side, anchor] : [side]) {
+			if (ref.machine !== machine) continue;
+			const member = find(ref.machine, ref.threadId);
+			const parent = member?.is_subagent ? member.parent_thread_id : undefined;
+			if (parent && (parent === threadId || (next?.is_subagent && next.parent_thread_id === parent))) {
+				return true;
+			}
+			if (next?.is_subagent && next.parent_thread_id === ref.threadId) return true;
+			const goal = goalsClient.byThread(ref.threadId, ref.machine);
+			if (goal && (goal.lead_thread_id === threadId || goal.thread_ids.includes(threadId))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	#clearSplitThreadState(): void {
 		++this.#splitNavSeq;
+		this.#sideThreadPinned = false;
+		this.#sideThreadAnchor = null;
 		this.#sideThread = null;
 		this.#splitThread = undefined;
 		this.#loadingSplitThread = false;
@@ -2699,8 +2770,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (v === null) {
 			this.#inspectorFullWidth = false;
 		}
+		// Another surface in the dock hides the side thread and keeps it held (DECISIONS I-2759):
+		// the keyboard goes back to the main pane, the thread stays one click away on the surface rail.
 		if (prev === 'thread' && v !== 'thread') {
-			this.#clearSplitThreadState();
+			this.#focusedPane = 'main';
+			if (this.#findPane === 'split') {
+				this.#findPane = 'main';
+				this.#findInThreadOpen = false;
+			}
 		}
 		// Never persist 'file' across reloads without an open file tab, nor a commit's diff or side thread.
 		if (v !== 'file' && v !== 'commit' && v !== 'thread') {
@@ -3383,6 +3460,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	openFindInThread(opts?: { mode?: FindMode; query?: string }): void {
 		this.#findMode = opts?.mode ?? 'thread';
+		this.#findPane =
+			this.#findMode === 'thread' && this.#inspectorMode === 'thread' && this.#sideThread
+				? this.#focusedPane
+				: 'main';
 		if (opts?.query !== undefined) {
 			this.#findJumpTarget = {
 				query: opts.query,
@@ -3395,6 +3476,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	openGlobalSearch(query?: string): void {
 		this.#findMode = 'all';
+		this.#findPane = 'main';
 		if (query !== undefined) {
 			this.#findJumpTarget = {
 				query,
@@ -4696,6 +4778,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		fsBlobCache.clear();
 		transientOverlayRegistry.reset();
 		goalsClient.reset();
+		threadHistory.reset();
+		this.#sideThreadMemory.clear();
 		this.#goalListOpen = false;
 		this.#goalLog = false;
 		this.#commitProof = null;
@@ -5532,6 +5616,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				break;
 			}
 
+			case 'terminals.updated': {
+				const hostedStreamMatch =
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
+				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
+				if (isObject(event.payload) && Array.isArray(event.payload.windows)) {
+					this.#terminals = event.payload.windows as TerminalWindow[];
+					this.#applyTerminalSelection(this.#terminals);
+				}
+				break;
+			}
+
 			case 'relay.message': {
 				const hostedStreamMatch =
 					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
@@ -5794,7 +5889,18 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	): ThreadSummary {
 		if (res.compact) {
 			this.#applyCompactMutation(res.compact, opts);
-			return res.compact.summary;
+			const { summary, turn_id, step } = res.compact;
+			if (step && turn_id) {
+				// The event stream brings the same step, and its id keeps it single.
+				this.#enqueueThreadDelta({
+					type: 'thread.delta',
+					machine: summary.machine,
+					thread_id: summary.id,
+					turn_id,
+					step
+				});
+			}
+			return summary;
 		}
 		this.#commitThreadDetail(res.thread);
 		return extractSummary(res.thread);
@@ -6886,20 +6992,29 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#goalListOpen = false;
 		this.#goalLog = goalUiState.getView(machine, threadId) === 'log';
 		// Close stale commit/changes inspector when navigating away from that commit's goal context (UX-7).
-		if (this.#inspectorMode === 'thread' && this.#sideThread && !opts?.preserveSurface) {
+		// A side thread opened from the centre is a detail of that thread: it stays within the family
+		// and closes when the centre opens an unrelated thread or goal, to come back when the centre
+		// returns. One put there on purpose stays. Opening it in the centre takes it from the side.
+		if (this.#sideThread && !opts?.preserveSurface) {
 			const st = this.#sideThread;
-			const sameThread = st.machine === machine && st.threadId === threadId;
-			const stGoal = goalsClient.byThread(st.threadId, st.machine);
-			const sameGoalContext =
-				st.machine === machine &&
-				stGoal !== undefined &&
-				(stGoal.lead_thread_id === threadId || stGoal.thread_ids.includes(threadId));
-			if (sameThread || !sameGoalContext) {
+			const taken = st.machine === machine && st.threadId === threadId;
+			const leaves = !taken && !this.#sideThreadPinned && !this.#inSideThreadFamily(machine, threadId);
+			if (taken || leaves) {
+				if (leaves) {
+					const anchor = this.#sideThreadAnchor;
+					if (anchor) this.#rememberSideThread(anchor, st);
+				}
+				const shown = this.#inspectorMode === 'thread';
 				this.#clearSplitThreadState();
-				this.#inspectorMode = null;
+				if (shown) {
+					this.#inspectorMode = null;
+					this.#inspectorFullWidth = false;
+				}
+			} else if (this.#inspectorMode === 'thread') {
 				this.#inspectorFullWidth = false;
 			}
 		}
+		threadHistory.record(machine, threadId);
 		if (this.#inspectorMode === 'commit' && this.#commitProof && !opts?.preserveSurface) {
 			const proof = this.#commitProof;
 			const proofGoal = proof.goalLead
@@ -6942,6 +7057,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#error = null;
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		if (!opts?.preserveSurface) this.#restoreSideThreadFor(machine, threadId);
 		if (opts?.recordLastOpen !== false) {
 			recordLastOpenThread(machine, threadId);
 		}
@@ -7940,7 +8056,32 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#sideThread;
 	}
 
-	openSideThread(machine: string, threadId: string): void {
+	#rememberSideThread(
+		anchor: { machine: string; threadId: string },
+		side: { machine: string; threadId: string }
+	): void {
+		const key = `${anchor.machine}::${anchor.threadId}`;
+		this.#sideThreadMemory.delete(key);
+		this.#sideThreadMemory.set(key, { ...side });
+		if (this.#sideThreadMemory.size > 32) {
+			const oldest = this.#sideThreadMemory.keys().next().value;
+			if (oldest !== undefined) this.#sideThreadMemory.delete(oldest);
+		}
+	}
+
+	/** Back at a thread that had a side thread: it reopens beside it, when the dock is free. */
+	#restoreSideThreadFor(machine: string, threadId: string): void {
+		const key = `${machine}::${threadId}`;
+		const side = this.#sideThreadMemory.get(key);
+		if (!side || this.#sideThread || this.#inspectorMode !== null || isMobileViewport()) return;
+		this.#sideThreadMemory.delete(key);
+		if (!this.#threads.some((t) => t.machine === side.machine && t.id === side.threadId)) return;
+		this.openSideThread(side.machine, side.threadId);
+		// The centre is what was opened: the keyboard stays there.
+		if (this.#sideThread) this.#focusedPane = 'main';
+	}
+
+	openSideThread(machine: string, threadId: string, opts?: { pin?: boolean }): void {
 		if (!machine || !threadId) return;
 		if (!isWorkspaceFeatureEnabled('nestedThreadSplit')) {
 			void this.selectThread(machine, threadId);
@@ -7956,6 +8097,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			void this.selectThread(machine, threadId);
 			return;
 		}
+		// Changing the side thread keeps its anchor; a first one is anchored to the centre's thread.
+		if (!this.#sideThread || !this.#sideThreadAnchor) {
+			this.#sideThreadAnchor =
+				this.#activeThreadId && this.#activeMachineSlug && !this.#draftNewThread
+					? { machine: this.#activeMachineSlug, threadId: this.#activeThreadId }
+					: null;
+		}
+		this.#sideThreadPinned = Boolean(opts?.pin);
 		this.#sideThread = { machine, threadId };
 		this.#focusedPane = 'split';
 		this.#inspectorFullWidth = false;
@@ -8011,6 +8160,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#inspectorFullWidth = false;
 		}
 		void this.selectThread(target.machine, target.threadId);
+	}
+
+	showSideThread(): void {
+		if (!this.#sideThread || isMobileViewport()) return;
+		this.#focusedPane = 'split';
+		this.openInspector('thread');
+	}
+
+	closeSideThread(): void {
+		const shown = this.#inspectorMode === 'thread';
+		this.#clearSplitThreadState();
+		if (this.#findPane === 'split') {
+			this.#findPane = 'main';
+			this.#findInThreadOpen = false;
+		}
+		if (shown) {
+			this.inspectorMode = null;
+		}
 	}
 
 	async reopenGoalThread(goal: Pick<Goal, 'machine' | 'lead_thread_id'>): Promise<void> {
@@ -8967,12 +9134,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	/** The inline `!` command that runs for a thread now. */
+	runningShellCommand(target?: ThreadTarget): RunningShellCommand | undefined {
+		return this.#runningShells[this.#draftKeyFor(target)];
+	}
+
 	async runShellCommand(command: string, target?: ThreadTarget): Promise<void> {
 		const cmd = command.trim();
 		if (!cmd) return;
 		const targetKey = this.#draftKeyFor(target);
 		if (this.#sendingTargets[targetKey]) return;
-		const endSending = this.#beginSending(targetKey);
+		if (this.#runningShells[targetKey]) {
+			throw new Error('Wait for the last command to finish, or run this one in a terminal.');
+		}
+		// Beside a thread that is there, the composer stays free: a command can take
+		// 50 seconds, and the agent may need a message before that.
+		const beside = Boolean(target?.threadId ?? (!this.#draftNewThread && this.#activeThread?.id));
+		this.#runningShells = { ...this.#runningShells, [targetKey]: { command: cmd, startedAt: Date.now() } };
+		const endSending = beside ? () => {} : this.#beginSending(targetKey);
 		let endCreatedSending: (() => void) | null = null;
 		try {
 			const machine = target?.machine ?? this.#activeThread?.machine ?? this.#activeMachineSlug;
@@ -9000,8 +9179,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			const res = await api.runThreadShell(machine, threadId, cmd);
 			this.#applyMutationResult(res);
-			this.#clearDraftKey(`${machine}::${threadId}`, { flush: false });
+			if (!beside) this.#clearDraftKey(`${machine}::${threadId}`, { flush: false });
 		} finally {
+			const left = { ...this.#runningShells };
+			delete left[targetKey];
+			this.#runningShells = left;
 			endCreatedSending?.();
 			endSending();
 		}
@@ -9067,6 +9249,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			(t) => !(t.id === targetId && t.machine === targetMachine)
 		);
 		toast('Deleted');
+		threadHistory.forget(targetMachine, targetId);
 
 		if (
 			this.#matchesSideThread(targetMachine, targetId) ||
@@ -9328,11 +9511,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeFileTabId = null;
 		this.#mobileFileOpen = false;
 		this.#commitProof = null;
-		this.#clearSplitThreadState();
+		// A side thread on the machine being opened stays; one on a machine left behind goes.
+		const keepSide = this.#sideThread?.machine === this.#activeMachineSlug;
+		if (!keepSide) this.#clearSplitThreadState();
 		if (
 			this.#inspectorMode === 'file' ||
 			this.#inspectorMode === 'commit' ||
-			this.#inspectorMode === 'thread'
+			(this.#inspectorMode === 'thread' && !keepSide)
 		) {
 			this.#inspectorMode = null;
 			this.#inspectorFullWidth = false;
@@ -10156,21 +10341,37 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async createTerminalWindow(opts?: {
 		cwd?: string;
 		name?: string;
+		command?: string;
 	}): Promise<TerminalWindow | undefined> {
-		if (!this.#activeMachineSlug) return undefined;
-		const { window: win } = await api.createTerminal(this.#activeMachineSlug, opts);
-		this.#terminals = [...this.#terminals.filter((w) => w.id !== win.id), win];
-		this.#activeTerminalId = win.id;
+		const machine = this.#activeMachineSlug;
+		if (!machine) return undefined;
+		const { window: win } = await api.createTerminal(machine, opts);
+		if (this.#activeMachineSlug === machine) this.showTerminalWindow(win);
 		return win;
+	}
+
+	/** Puts a window that was just opened, or found, in front. */
+	showTerminalWindow(win: TerminalWindow): void {
+		this.#terminals = this.#terminals.some((w) => w.id === win.id)
+			? this.#terminals.map((w) => (w.id === win.id ? { ...w, ...win } : w))
+			: [...this.#terminals, win];
+		this.#activeTerminalId = win.id;
+	}
+
+	/** Takes a window whose shell ended off the list. */
+	forgetTerminalWindow(windowId: string): void {
+		const at = this.#terminals.findIndex((w) => w.id === windowId);
+		if (at < 0) return;
+		this.#terminals = this.#terminals.filter((w) => w.id !== windowId);
+		if (this.#activeTerminalId === windowId) {
+			this.#activeTerminalId = (this.#terminals[at] ?? this.#terminals[at - 1])?.id ?? null;
+		}
 	}
 
 	async closeTerminalWindow(windowId: string): Promise<void> {
 		if (!this.#activeMachineSlug) return;
 		await api.deleteTerminal(this.#activeMachineSlug, windowId);
-		this.#terminals = this.#terminals.filter((w) => w.id !== windowId);
-		if (this.#activeTerminalId === windowId) {
-			this.#activeTerminalId = this.#terminals[0]?.id ?? null;
-		}
+		this.forgetTerminalWindow(windowId);
 	}
 
 	// ---------- Explicit Refresh Helpers ----------

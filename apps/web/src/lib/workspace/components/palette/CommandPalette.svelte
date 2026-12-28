@@ -12,10 +12,12 @@
 	import { fileBaseName } from '$lib/workspace/fs';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
-	import { formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
+	import { formatScriptHotkey, formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { compactSnippetSegments, type HighlightSegment } from '$lib/workspace/threadSearch';
 	import type { Machine, MachineInspectorTab, ThreadSearchResult } from '$lib/workspace/types';
 	import { goalTitle } from '$lib/workspace/goals';
@@ -401,6 +403,57 @@
 				run: () => workspaceStore.toggleInspector('preview')
 			},
 			{
+				id: 'act:terminal',
+				group: 'Actions',
+				title: 'Toggle terminal',
+				keywords: 'terminal shell console tmux bash panel',
+				shortcut: formatShortcut('⌘J'),
+				icon: 'terminal',
+				run: () => terminalPanel.toggle()
+			},
+			{
+				id: 'act:terminal-new',
+				group: 'Actions',
+				title: 'New terminal',
+				keywords: 'terminal shell console tmux bash open',
+				icon: 'plus',
+				run: () => terminalPanel.newShell()
+			},
+			...(terminalPanel.scriptsSupported
+				? [
+						{
+							id: 'act:scripts',
+							group: 'Actions' as const,
+							title: 'Open scripts',
+							keywords: 'scripts script saved commands package.json makefile justfile dev server',
+							icon: 'scripts' as const,
+							run: () => terminalPanel.openScripts()
+						},
+						{
+							id: 'act:script-add',
+							group: 'Actions' as const,
+							title: 'Add script',
+							keywords: 'scripts script save new command',
+							icon: 'plus' as const,
+							searchOnly: true,
+							run: () => terminalPanel.addScript()
+						}
+					]
+				: []),
+			...terminalPanel.scripts.map(
+				(s): PaletteItem => ({
+					id: `script:${s.id}`,
+					group: 'Actions',
+					title: `Run ${s.name}`,
+					subtitle: s.command,
+					keywords: 'scripts script run command terminal',
+					shortcut: s.hotkey ? formatScriptHotkey(s.hotkey) : undefined,
+					icon: 'play',
+					searchOnly: true,
+					run: () => terminalPanel.runScript(s)
+				})
+			),
+			{
 				id: 'act:browser',
 				group: 'Actions',
 				title: 'Open browser',
@@ -451,6 +504,15 @@
 				keywords: 'automations webhooks triggers schedules cron',
 				icon: 'bolt',
 				run: () => openMachineTab('automations')
+			},
+			{
+				id: 'act:shortcuts',
+				group: 'Actions',
+				title: 'Keyboard shortcuts',
+				keywords: 'keyboard shortcuts keys hotkeys bindings help',
+				shortcut: '?',
+				icon: 'keyboard',
+				run: () => shortcutsDialog.show()
 			},
 			{
 				id: 'act:theme',

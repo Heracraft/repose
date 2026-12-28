@@ -1221,6 +1221,7 @@ describe('desktopBridge', () => {
 		await desktopGetPreferences('kanali');
 		await desktopWorkspaceRequest('kanali', '/machines/kanali/git/diff');
 		await desktopWorkspaceRequest('kanali', '/machines/kanali/ports');
+		await desktopWorkspaceRequest('kanali', '/machines/kanali/scripts?worktree=%2Fw');
 
 		for (const [p, ms] of seenTimeouts.entries()) {
 			expect(ms, `expected 15000ms timeout on ${p}`).toBe(15_000);

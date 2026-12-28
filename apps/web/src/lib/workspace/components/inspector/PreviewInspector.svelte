@@ -17,10 +17,18 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import type { ListeningPort } from '$lib/workspace/types';
+	import { surfaceCommands } from '$lib/workspace/surfaceCommands.svelte';
 	import Icons from '../shell/Icons.svelte';
-	import SegmentedControl from '../shell/SegmentedControl.svelte';
+	import SegmentedControl, { type SegmentedOption } from '../shell/SegmentedControl.svelte';
+	import InspectorHead from './InspectorHead.svelte';
 
 	type ViewportPreset = 'fill' | 'desktop' | 'mobile';
+
+	const VIEWPORT_OPTIONS: readonly SegmentedOption<ViewportPreset>[] = [
+		{ value: 'fill', label: 'Fit width', title: 'Fit width', icon: 'fit-width', iconOnly: true },
+		{ value: 'desktop', label: 'Desktop 1440px', title: 'Desktop 1440px', icon: 'monitor', iconOnly: true },
+		{ value: 'mobile', label: 'Mobile 390px', title: 'Mobile 390px', icon: 'smartphone', iconOnly: true }
+	];
 
 	let {
 		onClose,
@@ -127,9 +135,13 @@
 	let stageEl: HTMLDivElement | undefined = $state();
 	let stageWidth = $state<number>(0);
 	let stageHeight = $state<number>(0);
-	let omniboxEl: HTMLElement | undefined = $state();
-	let omniboxWidth = $state<number>(0);
-	const compactToolbar = $derived(!isMobile && omniboxWidth > 0 && omniboxWidth < 480);
+	// The head sizes itself by the pane's width: under 640px the viewport sizes and
+	// "Open in new tab" fold into one menu and the port shows its number only.
+	let rootEl: HTMLElement | undefined = $state();
+	let rootWidth = $state<number>(0);
+	const compactToolbar = $derived(!isMobile && rootWidth > 0 && rootWidth < 640);
+	let moreOpen = $state<boolean>(false);
+	let moreAnchorEl: HTMLDivElement | undefined = $state();
 
 	const isExplicitPortSelection = $derived(
 		userPickedPort || workspaceStore.previewPortUserPicked
@@ -246,9 +258,12 @@
 	let portAnchorEl: HTMLDivElement | undefined = $state();
 
 	function handleWindowPointerDown(e: PointerEvent): void {
-		if (!portMenuOpen) return;
-		if (portAnchorEl && e.target instanceof Node && !portAnchorEl.contains(e.target)) {
+		if (!(e.target instanceof Node)) return;
+		if (portMenuOpen && portAnchorEl && !portAnchorEl.contains(e.target)) {
 			portMenuOpen = false;
+		}
+		if (moreOpen && moreAnchorEl && !moreAnchorEl.contains(e.target)) {
+			moreOpen = false;
 		}
 	}
 
@@ -518,10 +533,10 @@
 	});
 
 	$effect(() => {
-		const el = omniboxEl;
+		const el = rootEl;
 		if (!el || typeof ResizeObserver === 'undefined') return;
 		const update = () => {
-			omniboxWidth = el.clientWidth;
+			rootWidth = el.clientWidth;
 		};
 		update();
 		const ro = new ResizeObserver(update);
@@ -533,6 +548,16 @@
 		await refreshPortsNow();
 		reloadPreview();
 	}
+
+	// On a phone this pane has no bar of its own: the shell's header menu holds Reload.
+	let seenReloadNonce = surfaceCommands.reloadNonce;
+	$effect(() => {
+		const nonce = surfaceCommands.reloadNonce;
+		if (nonce === seenReloadNonce) return;
+		seenReloadNonce = nonce;
+		if (isResting || isStopped) return;
+		void retryPreview();
+	});
 
 	$effect(() => {
 		const currentMachine = machine;
@@ -625,10 +650,6 @@
 						{/if}
 					</span>
 				{:else}
-					{#if !isMobile}
-						<span class="ws-source-title">Preview</span>
-						<span class="ws-source-sep" aria-hidden="true">·</span>
-					{/if}
 					<span class="ws-port-hint">Port</span>
 				{/if}
 				<span class="ws-source-chevron" aria-hidden="true">
@@ -639,7 +660,6 @@
 			{#if portMenuOpen}
 				<div
 					class="ws-port-pop"
-					class:is-right-aligned={compact}
 					role="dialog"
 					tabindex="-1"
 					aria-label="Choose or open preview port"
@@ -779,141 +799,162 @@
 				</div>
 			{/if}
 		</div>
-	{:else if !compact}
-		<span class="ws-source-title">Preview</span>
 	{/if}
 {/snippet}
 
-<section class="ws-preview-root" aria-label="App preview">
-	<header
-		class="ws-omnibox"
-		class:is-compact-toolbar={compactToolbar}
-		bind:this={omniboxEl}
+{#snippet reloadGlyph()}
+	<svg
+		viewBox="0 0 16 16"
+		width="14"
+		height="14"
+		fill="none"
+		stroke="currentColor"
+		stroke-width="1.5"
+		stroke-linecap="round"
+		stroke-linejoin="round"
+		aria-hidden="true"
 	>
-		<div class="ws-omnibox-left">
-			{@render portPicker(false)}
-		</div>
+		<path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55" />
+		<path d="M13.2 2.8v2.7h-2.7" />
+	</svg>
+{/snippet}
 
-		<div class="ws-omnibox-right">
-			{#if !isMobile && hasLivePreview}
-				<SegmentedControl
-					size="sm"
-					role="group"
-					ariaLabel="Viewport size"
-					value={effectiveViewport}
-					options={[
-						{ value: 'fill' as const, label: 'Fit width', title: 'Fit width', icon: 'fit-width', iconOnly: true },
-						{ value: 'desktop' as const, label: 'Desktop 1440px', title: 'Desktop 1440px', icon: 'monitor', iconOnly: true },
-						{ value: 'mobile' as const, label: 'Mobile 390px', title: 'Mobile 390px', icon: 'smartphone', iconOnly: true }
-					]}
-					onchange={(v) => (viewport = v)}
-				/>
-			{/if}
+<section class="ws-preview-root" aria-label="App preview" bind:this={rootEl}>
+	{#if !isMobile}
+		<InspectorHead {fullWidth} {onToggleFullWidth} {onClose}>
+			{#snippet left()}
+				{@render portPicker(compactToolbar)}
+			{/snippet}
+			{#snippet actions()}
+				{#if hasLivePreview && !compactToolbar}
+					<SegmentedControl
+						size="sm"
+						role="group"
+						ariaLabel="Viewport size"
+						value={effectiveViewport}
+						options={VIEWPORT_OPTIONS}
+						onchange={(v) => (viewport = v)}
+					/>
+				{/if}
 
-			{#if hasLivePreview}
-				<button
-					type="button"
-					class="ws-ask-btn ws-interactive"
-					class:is-icon-only={compactToolbar && !capturing}
-					disabled={capturing}
-					aria-busy={capturing}
-					aria-label={capturing ? 'Capturing screenshot' : 'Capture screenshot and ask agent'}
-					onclick={() => void askAgentAboutPreview()}
-					title="Capture screenshot and ask agent"
-				>
-					{#if capturing}
-						<WorkMark />
-						{#if !compactToolbar}
-							<span>Capturing…</span>
-						{/if}
-					{:else}
-						<Icons name="camera" size={13} />
-						{#if !compactToolbar}
-							<span>Ask agent</span>
-						{/if}
-					{/if}
-				</button>
-			{/if}
-
-			<button
-				type="button"
-				class="ws-omni-icon ws-interactive"
-				title={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
-				aria-label={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
-				disabled={isResting || isStopped || refreshingPorts}
-				onclick={() => void retryPreview()}
-			>
-				<svg
-					viewBox="0 0 16 16"
-					width="14"
-					height="14"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.5"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-				>
-					<path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55" />
-					<path d="M13.2 2.8v2.7h-2.7" />
-				</svg>
-			</button>
-
-			{#if hasLivePreview && previewUrl}
-				<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
-				<a
-					class="ws-omni-icon ws-interactive"
-					href={externalPreviewUrl ?? previewUrl}
-					target="_blank"
-					rel="noopener noreferrer"
-					title="Open in new tab"
-					aria-label="Open preview in new tab"
-					onclick={handleOpenExternalPreview}
-				>
-					<svg
-						viewBox="0 0 16 16"
-						width="14"
-						height="14"
-						fill="none"
-						stroke="currentColor"
-						stroke-width="1.5"
-						stroke-linecap="round"
-						stroke-linejoin="round"
+				{#if hasLivePreview}
+					<button
+						type="button"
+						class="ws-head-btn ws-interactive"
+						disabled={capturing}
+						aria-busy={capturing}
+						aria-label={capturing ? 'Capturing screenshot' : 'Capture screenshot and ask agent'}
+						onclick={() => void askAgentAboutPreview()}
+						title="Capture screenshot and ask agent"
 					>
-						<path d="M9.5 2.5h4v4" />
-						<path d="M13.5 2.5 7.5 8.5" />
-						<path d="M12.5 9.5v3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3" />
-					</svg>
-				</a>
-				<!-- eslint-enable svelte/no-navigation-without-resolve -->
-			{/if}
+						{#if capturing}
+							<WorkMark size={14} />
+						{:else}
+							<Icons name="camera" size={14} />
+						{/if}
+					</button>
+				{/if}
 
-			{#if onToggleFullWidth && !isMobile}
 				<button
 					type="button"
-					class="ws-omni-icon ws-interactive"
-					class:is-active={fullWidth}
-					aria-pressed={fullWidth}
-					onclick={onToggleFullWidth}
-					title={fullWidth ? 'Restore split view (Esc)' : 'Expand panel width'}
-					aria-label={fullWidth ? 'Restore split view' : 'Expand panel width'}
+					class="ws-head-btn ws-interactive"
+					title={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+					aria-label={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+					disabled={isResting || isStopped || refreshingPorts}
+					onclick={() => void retryPreview()}
 				>
-					<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
+					{@render reloadGlyph()}
 				</button>
-			{/if}
 
-			{#if onClose}
-				<button
-					type="button"
-					class="ws-omni-icon ws-interactive"
-					onclick={onClose}
-					title="Close panel (Esc)"
-					aria-label="Close panel"
-				>
-					<Icons name="x" size={14} />
-				</button>
-			{/if}
-		</div>
-	</header>
+				{#if hasLivePreview && previewUrl && !compactToolbar}
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
+					<a
+						class="ws-head-btn ws-interactive"
+						href={externalPreviewUrl ?? previewUrl}
+						target="_blank"
+						rel="noopener noreferrer"
+						title="Open in new tab"
+						aria-label="Open preview in new tab"
+						onclick={handleOpenExternalPreview}
+					>
+						<Icons name="external" size={14} />
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
+				{/if}
+
+				{#if hasLivePreview && compactToolbar}
+					<div class="ws-more-anchor" bind:this={moreAnchorEl}>
+						<button
+							type="button"
+							class="ws-head-btn ws-interactive"
+							class:is-on={moreOpen}
+							aria-haspopup="menu"
+							aria-expanded={moreOpen}
+							aria-label="More preview actions"
+							title="More"
+							onclick={() => (moreOpen = !moreOpen)}
+						>
+							<Icons name="more" size={14} />
+						</button>
+						{#if moreOpen}
+							<div
+								class="ws-more-pop"
+								role="menu"
+								tabindex="-1"
+								aria-label="Preview actions"
+								onkeydown={(e) => {
+									if (e.key === 'Escape') {
+										e.stopPropagation();
+										moreOpen = false;
+									}
+								}}
+							>
+								{#each VIEWPORT_OPTIONS as opt (opt.value)}
+									<button
+										type="button"
+										role="menuitemradio"
+										aria-checked={effectiveViewport === opt.value}
+										class="ws-more-item ws-interactive"
+										onclick={() => {
+											viewport = opt.value;
+											moreOpen = false;
+										}}
+									>
+										{#if opt.icon}<Icons name={opt.icon} size={13} />{/if}
+										<span>{opt.label}</span>
+										{#if effectiveViewport === opt.value}
+											<span class="ws-more-check" aria-hidden="true">
+												<Icons name="check" size={12} />
+											</span>
+										{/if}
+									</button>
+								{/each}
+								{#if previewUrl}
+									<div class="ws-more-div" role="separator"></div>
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
+									<a
+										role="menuitem"
+										class="ws-more-item ws-interactive"
+										href={externalPreviewUrl ?? previewUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										onclick={(e) => {
+											moreOpen = false;
+											handleOpenExternalPreview(e);
+										}}
+									>
+										<Icons name="external" size={13} />
+										<span>Open in new tab</span>
+									</a>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{/if}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{/snippet}
+		</InspectorHead>
+	{/if}
 
 	{#if isResting || isStopped}
 		<div class="ws-preview-empty">
@@ -979,13 +1020,6 @@
 			{#if customPortError}
 				<p class="ws-port-err">{customPortError}</p>
 			{/if}
-			<button
-				type="button"
-				class="ws-empty-link ws-interactive"
-				onclick={switchToBrowser}
-			>
-				Open Browser
-			</button>
 		</div>
 	{:else}
 		<div
@@ -1110,50 +1144,8 @@
 		background: var(--ws-canvas-bg);
 	}
 
-	/* Continuous 48px header rail */
-	.ws-omnibox {
-		position: relative;
-		z-index: 6;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		height: var(--ws-header-h, 48px);
-		box-sizing: border-box;
-		flex: none;
-		padding: 0 12px;
-		background: var(--ws-chrome-bg);
-		border-bottom: 1px solid var(--ws-border-strong);
-	}
-
-	.ws-omnibox.is-compact-toolbar {
-		padding: 0 8px;
-		gap: 6px;
-	}
-
-	.ws-omnibox.is-compact-toolbar .ws-omnibox-right {
-		gap: 4px;
-	}
-
-	.ws-omnibox-left,
-	.ws-omnibox-right {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-	}
-
-	.ws-omnibox-left {
-		flex: 1 1 auto;
-		min-width: 78px;
-	}
-
-	.ws-omnibox-right {
-		flex: none;
-	}
-
+	/* The port list hangs from the head's left edge, so it never runs past a narrow pane. */
 	.ws-port-anchor {
-		position: relative;
 		display: inline-flex;
 		align-items: center;
 		min-width: 0;
@@ -1197,9 +1189,9 @@
 
 	.ws-port-pop {
 		position: absolute;
-		top: calc(100% + 6px);
-		left: 0;
-		width: min(340px, calc(100vw - 24px));
+		top: calc(100% - 4px);
+		left: 12px;
+		width: min(340px, calc(100% - 24px));
 		padding: 8px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-md);
@@ -1210,12 +1202,6 @@
 		flex-direction: column;
 		gap: 8px;
 		transform-origin: top left;
-	}
-
-	.ws-port-pop.is-right-aligned {
-		left: auto;
-		right: 0;
-		transform-origin: top right;
 	}
 
 	.ws-port-list {
@@ -1411,7 +1397,58 @@
 		justify-content: center;
 		gap: 6px;
 		margin-top: 6px;
-		width: min(228px, 100%);
+		width: min(248px, 100%);
+	}
+	.ws-empty-port-form .ws-tonal-btn {
+		flex: none;
+		white-space: nowrap;
+	}
+
+	.ws-more-anchor {
+		position: relative;
+		display: inline-flex;
+		flex: none;
+	}
+	.ws-more-pop {
+		position: absolute;
+		top: calc(100% + 6px);
+		right: 0;
+		z-index: 30;
+		min-width: 188px;
+		padding: 4px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-pop-bg);
+		box-shadow: var(--ws-pop-shadow);
+	}
+	.ws-more-item {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		height: 32px;
+		box-sizing: border-box;
+		padding: 0 10px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		text-align: left;
+		text-decoration: none;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.ws-more-check {
+		display: inline-flex;
+		margin-left: auto;
+		color: var(--ws-ink-2);
+	}
+	.ws-more-div {
+		height: 1px;
+		margin: 4px 6px;
+		background: var(--ws-border-soft);
 	}
 
 	.ws-empty-port-input {
@@ -1460,72 +1497,6 @@
 		flex: 0 0 auto;
 		color: var(--ws-ink-3);
 		pointer-events: none;
-	}
-
-	.ws-source-title {
-		min-width: 0;
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--ws-ink);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.ws-ask-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 6px;
-		height: var(--ws-btn-sm-h, 28px);
-		padding: 0 10px;
-		flex: none;
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: var(--ws-elevated-bg);
-		color: var(--ws-ink);
-		font: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-
-	.ws-ask-btn.is-icon-only {
-		width: var(--ws-btn-sm-h, 28px);
-		padding: 0;
-	}
-
-	.ws-ask-btn:disabled {
-		opacity: 0.7;
-		cursor: progress;
-	}
-
-	.ws-omni-icon {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: var(--ws-btn-sm-h, 28px);
-		height: var(--ws-btn-sm-h, 28px);
-		box-sizing: border-box;
-		flex: none;
-		border: 1px solid transparent;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: transparent;
-		color: var(--ws-ink-2);
-		text-decoration: none;
-		cursor: pointer;
-	}
-
-	.ws-omni-icon.is-active {
-		background: var(--ws-elevated-bg);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
-	}
-
-	.ws-omni-icon:disabled {
-		opacity: 0.4;
-		cursor: not-allowed;
 	}
 
 	.ws-preview-empty,
@@ -1630,8 +1601,6 @@
 	}
 
 	.ws-port-trigger:active:not(:disabled),
-	.ws-ask-btn:active:not(:disabled),
-	.ws-omni-icon:active:not(:disabled),
 	.ws-primary-btn:active:not(:disabled),
 	.ws-tonal-btn:active:not(:disabled),
 	.ws-empty-link:active:not(:disabled) {
@@ -1646,6 +1615,9 @@
 		.ws-port-row:hover {
 			background: var(--ws-hover-canvas);
 		}
+		.ws-more-item:hover {
+			background: var(--ws-hover-canvas);
+		}
 		.ws-port-stop:hover:not(:disabled) {
 			color: var(--hk-err);
 			background: var(--ws-hover-canvas);
@@ -1653,12 +1625,10 @@
 		.ws-port-more:hover {
 			color: var(--ws-ink-2);
 		}
-		.ws-ask-btn:hover:not(:disabled),
 		.ws-tonal-btn:hover:not(:disabled) {
 			border-color: var(--ws-border-hover);
 			background: var(--ws-control-hover-bg);
 		}
-		.ws-omni-icon:hover:not(:disabled),
 		.ws-empty-link:hover:not(:disabled) {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
@@ -1751,39 +1721,6 @@
 	}
 
 	@media (max-width: 767.98px) {
-		.ws-omnibox {
-			height: 44px;
-			min-height: 44px;
-			padding: 0 16px;
-			gap: 8px;
-		}
-
-		.ws-omnibox-right {
-			gap: 6px;
-		}
-
-		.ws-port-trigger {
-			position: relative;
-			min-height: 36px;
-			height: 36px;
-			padding: 0 8px 0 0;
-			max-width: none;
-		}
-
-		.ws-port-trigger.is-compact {
-			min-height: 32px;
-			height: 32px;
-			padding: 0 8px 0 10px;
-			border: 1px solid var(--ws-border-strong);
-			border-radius: var(--ws-radius-btn-sm, 6px);
-			background: var(--ws-elevated-bg);
-		}
-
-		.ws-port-trigger.is-compact::after {
-			content: '';
-			position: absolute;
-			inset: -6px 0;
-		}
 
 		.ws-port-opt {
 			min-height: 44px;
@@ -1803,42 +1740,6 @@
 		.ws-source-port,
 		.ws-source-name {
 			font-size: 12px;
-		}
-
-		.ws-ask-btn {
-			position: relative;
-			box-sizing: border-box;
-			min-width: 32px;
-			min-height: 32px;
-			height: 32px;
-			padding: 0 10px;
-			border: 1px solid var(--ws-border-strong);
-			background: var(--ws-elevated-bg);
-			color: var(--ws-ink);
-			font-size: 12px;
-		}
-		.ws-ask-btn::after {
-			content: '';
-			position: absolute;
-			inset: -6px 0;
-		}
-
-		.ws-omni-icon {
-			position: relative;
-			box-sizing: border-box;
-			min-width: 32px;
-			min-height: 32px;
-			width: 32px;
-			height: 32px;
-			border: 1px solid var(--ws-border-strong);
-			border-radius: var(--ws-radius-btn-sm, 6px);
-			background: var(--ws-elevated-bg);
-			color: var(--ws-ink-2);
-		}
-		.ws-omni-icon::after {
-			content: '';
-			position: absolute;
-			inset: -6px;
 		}
 
 		.ws-primary-btn,

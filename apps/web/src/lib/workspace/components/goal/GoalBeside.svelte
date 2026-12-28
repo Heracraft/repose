@@ -6,7 +6,6 @@
 -->
 <script lang="ts">
 	import {
-		goalMark,
 		goalProgress,
 		goalThreads,
 		inferGoalRepo,
@@ -23,7 +22,6 @@
 	import { workspaceThreadCache } from '$lib/workspace/threadCache';
 	import Icons from '../shell/Icons.svelte';
 	import GoalSteps from './GoalSteps.svelte';
-	import StepMark from './StepMark.svelte';
 
 	let thread = $derived(workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread);
 	let goal = $derived.by(() => {
@@ -65,13 +63,10 @@
 				)
 			: []
 	);
-	let mark = $derived(state ? goalMark(state) : 'none');
 	let showAlertRow = $derived(
 		Boolean(
 			state &&
-				state.kind !== 'finished' &&
-				state.kind !== 'working' &&
-				(state.attention || state.kind === 'paused' || state.kind === 'held' || state.kind === 'closed')
+				(state.kind === 'paused' || state.kind === 'held' || state.kind === 'closed')
 		)
 	);
 	function syncOverflowTitle(el: HTMLElement, text: string): void {
@@ -97,7 +92,7 @@
 			</button>
 			<button
 				type="button"
-				class="gb-collapse ws-interactive"
+				class="ws-head-btn ws-interactive"
 				title="Hide goal sidebar"
 				aria-label="Hide goal sidebar"
 				data-testid="goal-beside-collapse"
@@ -117,19 +112,13 @@
 					<span
 						class="gb-progress-fill"
 						data-kind={state.kind}
-						data-attention={state.attention ? 'true' : undefined}
 						style:width="{progressPct}%"
 					></span>
 				</div>
 			{/if}
 		</header>
 		{#if showAlertRow}
-			<p
-				class="gb-state"
-				data-kind={state.kind}
-				data-attention={state.attention ? 'true' : undefined}
-			>
-				{#if mark !== 'none'}<StepMark look={mark} />{/if}
+			<p class="gb-state" data-kind={state.kind}>
 				<span class="gb-state-word">{state.label}</span>
 			</p>
 		{/if}
@@ -176,7 +165,7 @@
 		height: var(--ws-header-h, 48px);
 		min-height: var(--ws-header-h, 48px);
 		min-width: 0;
-		padding: 0 10px 0 8px;
+		padding: 0 12px 0 10px;
 		box-sizing: border-box;
 		border-bottom: 1px solid var(--ws-hairline);
 	}
@@ -199,20 +188,7 @@
 		text-align: left;
 		cursor: pointer;
 	}
-	.gb-collapse {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 28px;
-		height: 28px;
-		flex: none;
-		padding: 0;
-		border: 0;
-		border-radius: var(--ws-radius-btn-sm, 6px);
-		background: none;
-		color: var(--ws-ink-3);
-		cursor: pointer;
-	}
+
 	.gb-chev {
 		display: inline-flex;
 		flex: none;
@@ -237,18 +213,8 @@
 	.gb-progress-fill {
 		display: block;
 		height: 100%;
-		background: var(--ws-ink-2);
-		transition: width var(--ws-dur-pane, 200ms) var(--ws-ease-out, ease-out);
-	}
-	.gb-progress-fill[data-kind='finished'],
-	.gb-progress-fill[data-kind='closed'] {
 		background: var(--ws-border-strong);
-	}
-	.gb-progress-fill[data-attention='true']:not([data-kind='failed']) {
-		background: var(--ws-status-approval);
-	}
-	.gb-progress-fill[data-kind='failed'] {
-		background: var(--ws-status-failed);
+		transition: width var(--ws-dur-pane, 200ms) var(--ws-ease-out, ease-out);
 	}
 	.gb-state {
 		display: flex;
@@ -269,12 +235,6 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.gb-state[data-attention='true']:not([data-kind='failed']) .gb-state-word {
-		color: var(--ws-status-approval);
-	}
-	.gb-state[data-kind='failed'] .gb-state-word {
-		color: var(--ws-status-failed);
-	}
 	.gb-steps {
 		flex: 1 1 auto;
 		min-height: 0;
@@ -282,14 +242,12 @@
 		overscroll-behavior: contain;
 		padding: 12px 10px 20px;
 	}
-	.gb-head:focus-visible,
-	.gb-collapse:focus-visible {
+	.gb-head:focus-visible {
 		outline: none;
 		box-shadow: var(--ws-focus-ring);
 	}
 	@media (hover: hover) and (pointer: fine) {
-		.gb-head:hover,
-		.gb-collapse:hover {
+		.gb-head:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
 		}

@@ -849,11 +849,10 @@
 					class="gp-state"
 					data-testid="goal-state"
 					data-kind={status.kind}
-					data-attention={status.attention ? 'true' : undefined}
 					tabindex="-1"
 					bind:this={stateEl}
 				>
-					{#if barMark !== 'none'}<StepMark look={barMark} />{/if}
+					{#if barMark !== 'none' && barMark !== 'waiting'}<StepMark look={barMark} />{/if}
 					<span class="gp-state-label">{status.label}</span>
 				</p>
 				{#if attributionMeta}
@@ -1601,10 +1600,6 @@
 	}
 	.gp-state[data-kind='working'] {
 		color: var(--ws-ink);
-		font-weight: 600;
-	}
-	.gp-state[data-attention='true']:not([data-kind='failed']) {
-		color: var(--ws-status-approval);
 		font-weight: 600;
 	}
 	.gp-state[data-kind='failed'] {

@@ -252,4 +252,73 @@ describe('DesktopNudge.svelte', () => {
 		});
 		expect(alreadyDismissed.querySelector('[data-testid="ws-desktop-nudge"]')).toBeNull();
 	});
+
+	it('never shows or flashes on Android tablets in Desktop Site mode when high-entropy hints resolve to tablet', async () => {
+		const origUa = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+		const origPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+		const origUaData = Object.getOwnPropertyDescriptor(navigator, 'userAgentData');
+		let resolveHints!: (value: {
+			platform: string;
+			architecture: string;
+			model: string;
+			formFactors: string[];
+		}) => void;
+		const hintsPromise = new Promise<{
+			platform: string;
+			architecture: string;
+			model: string;
+			formFactors: string[];
+		}>((resolve) => {
+			resolveHints = resolve;
+		});
+
+		Object.defineProperty(navigator, 'userAgent', {
+			configurable: true,
+			value:
+				'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+		});
+		Object.defineProperty(navigator, 'platform', {
+			configurable: true,
+			value: 'Linux x86_64'
+		});
+		Object.defineProperty(navigator, 'userAgentData', {
+			configurable: true,
+			value: {
+				platform: 'Linux',
+				mobile: false,
+				getHighEntropyValues: () => hintsPromise
+			}
+		});
+
+		try {
+			const target = render(DesktopNudge, {
+				isHosted: true,
+				initialized: true,
+				machineCount: 2,
+				machineSlug: 'acme-api'
+			});
+
+			// Fail closed while high-entropy refinement is in flight (zero flash).
+			expect(target.querySelector('[data-testid="ws-desktop-nudge"]')).toBeNull();
+
+			resolveHints({
+				platform: 'Android',
+				architecture: 'arm',
+				model: 'SM-X910',
+				formFactors: ['Tablet']
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			flushSync();
+
+			expect(target.querySelector('[data-testid="ws-desktop-nudge"]')).toBeNull();
+		} finally {
+			if (origUa) Object.defineProperty(navigator, 'userAgent', origUa);
+			else delete (navigator as unknown as Record<string, unknown>).userAgent;
+			if (origPlatform) Object.defineProperty(navigator, 'platform', origPlatform);
+			else delete (navigator as unknown as Record<string, unknown>).platform;
+			if (origUaData) Object.defineProperty(navigator, 'userAgentData', origUaData);
+			else delete (navigator as unknown as Record<string, unknown>).userAgentData;
+		}
+	});
 });

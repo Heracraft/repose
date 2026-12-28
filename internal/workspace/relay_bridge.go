@@ -855,6 +855,23 @@ func (b *relayBridge) NotifyTurnLifecycleWithID(noticeID, threadID, kind, state,
 	})
 }
 
+// NotifyGoalChainReset sends a synthetic prompt event marked GoalChainReset so
+// older guestd builds reset legacy hop counters while post-I-2758 guestd keeps
+// PairBurst loop protection intact for Goals.
+func (b *relayBridge) NotifyGoalChainReset(threadID string) {
+	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	b.enqueueTurnEvent(turnEvItem{
+		ev: relay.WorkspaceTurnEvent{
+			ThreadID:       threadID,
+			Kind:           "prompt",
+			State:          "working",
+			GoalChainReset: true,
+		},
+	})
+}
+
 func (b *relayBridge) enqueueTurnEvent(item turnEvItem) {
 	if b == nil || b.server == nil || strings.TrimSpace(b.server.hooksSocketPath) == "" || strings.TrimSpace(item.ev.ThreadID) == "" {
 		return
@@ -1248,6 +1265,8 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 	if state == "delivered" {
 		b.server.keepWord()
 	}
+	// Retained for one release so a new Workspace daemon on an older guestd
+	// still resets Goal lead hops (DECISIONS I-2758).
 	resetHop := state == "delivered" && b.server.runner.isGoalInternalToLead(localSlug, tid, origin)
 	writeJSON(w, http.StatusOK, relay.WorkspaceDeliverResponse{State: state, ResetHop: resetHop})
 	if fl, ok := w.(http.Flusher); ok {

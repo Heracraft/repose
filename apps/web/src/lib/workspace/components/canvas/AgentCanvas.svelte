@@ -124,7 +124,8 @@
 		withoutLoginError
 	} from '$lib/workspace/agentLogins';
 	import WorkLogFold from './WorkLogFold.svelte';
-	import GoalHead from '../goal/GoalHead.svelte';
+	import { recallScroll, rememberScroll, scrollKey } from '$lib/workspace/scrollMemory';
+	import SplitThreadHead from './SplitThreadHead.svelte';
 	import GoalPage from '../goal/GoalPage.svelte';
 
 	let {
@@ -652,7 +653,9 @@
 		}
 	});
 
-	let findOpen = $derived(isSplit ? false : workspaceStore.findInThreadOpen);
+	// Find in thread searches the pane that had focus when it opened; search across threads stays in the centre.
+	let ownsFind = $derived((workspaceStore.findPane ?? 'main') === pane);
+	let findOpen = $derived(ownsFind && workspaceStore.findInThreadOpen);
 	let findLive = $derived(findOpen && workspaceStore.findMode === 'thread' && !isStartCanvas);
 	let findModel = $derived(
 		findLive
@@ -999,14 +1002,14 @@
 		const req = workspaceStore.findStepRequest;
 		if (req.nonce === lastFindStepNonce) return;
 		lastFindStepNonce = req.nonce;
-		if (isSplit) return;
+		if (!untrack(() => ownsFind)) return;
 		untrack(() => stepFind(req.direction));
 	});
 
 	// A hit opened from All threads, the palette or the sidebar: wait for the
 	// thread to load, then land on the word.
 	$effect(() => {
-		if (isSplit) return;
+		if (!ownsFind) return;
 		const target = workspaceStore.findJumpTarget;
 		if (!target) return;
 		if (workspaceStore.findMode === 'all') {
@@ -1042,7 +1045,7 @@
 	$effect(() => {
 		return () => {
 			if (findRefreshTimer) clearTimeout(findRefreshTimer);
-			if (!isSplit) clearCssHighlights();
+			if (!isSplit || untrack(() => ownsFind)) clearCssHighlights();
 		};
 	});
 
@@ -1114,6 +1117,13 @@
 		}
 		isScrolledFromTop = scrollEl.scrollTop > 4;
 		showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+		// Where this thread was left, for the next time it opens. Not while a restore is still settling.
+		if (thread && pendingScrollRestore === null) {
+			rememberScroll(scrollKey(thread.machine, thread.id), {
+				scrollTop: scrollEl.scrollTop,
+				pinnedToBottom
+			});
+		}
 	}
 
 	function pinOnResize(node: HTMLElement): { destroy: () => void } {
@@ -1176,6 +1186,8 @@
 	});
 
 	let lastThreadId = $state<string | undefined>(undefined);
+	// The place to put a thread back at, held until its turns are tall enough to scroll there.
+	let pendingScrollRestore: { id: string; top: number; tries: number } | null = null;
 
 	$effect(() => {
 		void scrollSignal;
@@ -1183,7 +1195,15 @@
 		const threadSwitched = currentId !== lastThreadId;
 		if (threadSwitched) {
 			lastThreadId = currentId;
-			pinnedToBottom = true;
+			// A thread opens where it was left; one never read from above opens at its last message.
+			const place = thread ? recallScroll(scrollKey(thread.machine, thread.id)) : undefined;
+			if (thread && place && !place.pinnedToBottom && !workspaceStore.findJumpTarget) {
+				pinnedToBottom = false;
+				pendingScrollRestore = { id: thread.id, top: place.scrollTop, tries: 0 };
+			} else {
+				pinnedToBottom = true;
+				pendingScrollRestore = null;
+			}
 			showJump = false;
 			isScrolledFromTop = false;
 			showStickyTrigger = false;
@@ -1193,6 +1213,28 @@
 			editingTurnId = null;
 			editText = '';
 			editAttachments = [];
+		}
+		if (pendingScrollRestore && pendingScrollRestore.id === currentId && !isStartCanvas) {
+			const restore = pendingScrollRestore;
+			let stale = false;
+			void tick().then(() => {
+				if (stale || !scrollEl || pendingScrollRestore !== restore) return;
+				const max = scrollEl.scrollHeight - scrollEl.clientHeight;
+				syncingScroll = true;
+				scrollEl.scrollTop = Math.min(restore.top, Math.max(0, max));
+				restore.tries += 1;
+				requestAnimationFrame(() => {
+					syncingScroll = false;
+					// Done once the timeline is tall enough, or the thread has loaded and is shorter than before.
+					if (pendingScrollRestore === restore && (max >= restore.top || (!loading && restore.tries > 2))) {
+						pendingScrollRestore = null;
+						handleScroll();
+					}
+				});
+			});
+			return () => {
+				stale = true;
+			};
 		}
 		if (editingTurnId !== null || !pinnedToBottom || isStartCanvas) return;
 		let cancelled = false;
@@ -1914,13 +1956,12 @@
 	onpointerdown={() => workspaceStore.setFocusedPane?.(pane)}
 	onfocusin={() => workspaceStore.setFocusedPane?.(pane)}
 >
-	{#if isSplit && !isMobile}
-		<GoalHead
-			title={thread?.title || summary?.title || 'Thread'}
+	{#if isSplit && !isMobile && threadTarget}
+		<SplitThreadHead
+			{threadTarget}
 			{fullWidth}
-			refreshing={loading}
-			onRefresh={() => void workspaceStore.refreshThread(threadTarget)}
-			{onOpenFull}
+			focused={isFocusedPane}
+			onPromote={onOpenFull}
 			{onToggleFullWidth}
 			{onClose}
 		/>
@@ -2293,7 +2334,8 @@
 						data-turn-id={turn.id}
 					>
 						{#if turn.system_note}
-							{#if showNote}
+							<!-- The card of a `!` command says itself what it is. -->
+							{#if showNote && turn.system_note !== 'Shell command'}
 								<div class="system-note-line">
 									{#if !isTurnActive && !isCompactionNote(turn.system_note)}
 										<span class="system-note-check" aria-hidden="true">
@@ -2559,11 +2601,13 @@
 								<WorkLogFold
 									steps={seg.steps}
 									machine={thread?.machine || machineSlug}
+									worktree={thread?.worktree || workspaceStore.activeWorktreePath || undefined}
 									streaming={isTurnActive &&
 										(segIdx === turnSegments.length - 1 ||
 											seg.steps.some((s) => s.status === 'running'))}
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
+									shell={turn.system_note === 'Shell command'}
 									focusStepRequest={foldFocus?.turnId === turn.id ? foldFocus : null}
 								/>
 							{:else if seg.kind === 'compaction'}

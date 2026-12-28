@@ -113,6 +113,10 @@ type WorkspaceTurnEvent struct {
 	Kind     string `json:"kind"` // prompt | completed | error | needs_input
 	State    string `json:"state,omitempty"`
 	Summary  string `json:"summary,omitempty"`
+	// GoalChainReset marks synthetic prompt events sent by repose-workspace's
+	// restartGoalChain for older guestd builds (pre-I-2758). New guestd ignores
+	// them for loop/depth resets so Goal threads keep PairBurst protection.
+	GoalChainReset bool `json:"goal_chain_reset,omitempty"`
 }
 
 // WorkspaceDeliverRequest is POST /internal/relay/deliver from guestd to repose-workspace.
@@ -142,7 +146,9 @@ type WorkspaceDeliverRequest struct {
 
 // WorkspaceDeliverResponse is the JSON answer from POST /internal/relay/deliver.
 type WorkspaceDeliverResponse struct {
-	State    string `json:"state"` // delivered | waiting
+	State string `json:"state"` // delivered | waiting
+	// ResetHop is retained on the wire for one release during rolling upgrades
+	// after I-2758 removed message hop budgets.
 	ResetHop bool   `json:"reset_hop,omitempty"`
 	Code     string `json:"code,omitempty"`
 	Reason   string `json:"reason,omitempty"`
@@ -390,7 +396,9 @@ func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
 	agent := workspacePeerToRelayAgent(p)
 	r.mu.Unlock()
 
-	r.observeAgent(agent, ev.Kind, ev.Summary)
+	if !ev.GoalChainReset {
+		r.observeAgent(agent, ev.Kind, ev.Summary)
+	}
 	if ev.Kind == sample.KindCompleted || ev.Kind == sample.KindError {
 		r.signalDrain()
 		r.signalWake()

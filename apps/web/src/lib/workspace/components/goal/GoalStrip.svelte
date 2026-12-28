@@ -49,7 +49,7 @@
 		>
 			<span class="gst-chev" aria-hidden="true"><Icons name="chevron-left" size={13} /></span>
 			<span class="gst-name">{name}</span>
-			{#if mark !== 'none'}<StepMark look={mark} />{/if}
+			{#if mark !== 'none' && mark !== 'waiting'}<StepMark look={mark} />{/if}
 			<span class="gst-state">{state.label}</span>
 			{#if progress?.label && state.kind !== 'finished' && state.kind !== 'closed'}
 				<span class="gst-count ws-tabular" aria-hidden="true">{progress.label}</span>
@@ -133,9 +133,6 @@
 		flex: none;
 		white-space: nowrap;
 		color: var(--ws-ink-3);
-	}
-	.gst[data-attention='true']:not([data-state='failed']) .gst-state {
-		color: var(--ws-status-approval);
 	}
 	.gst[data-state='failed'] .gst-state {
 		color: var(--ws-status-failed);

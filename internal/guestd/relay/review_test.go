@@ -46,26 +46,33 @@ func TestAnArmOutlivesALongBusyTurn(t *testing.T) {
 	}
 }
 
-func TestAWaitToWaitExchangeKeepsTheHopBudget(t *testing.T) {
+func TestAWaitToWaitExchangeIsBoundedByPairBurst(t *testing.T) {
 	r, _, _ := machine(t)
 	pids := [2]int{101, 111}
 	keys := [2]string{"w:w1", "w:w2"}
 	tos := [2]string{"w2", "w1"}
-	for i := 0; i < 2*MaxHops+2; i++ {
+	for i := 0; i < PairBurst+2; i++ {
 		me, other := i%2, 1-i%2
 		done := make(chan struct{})
 		go func() { _, _ = r.Wait(context.Background(), pids[other], WaitRequest{TimeoutS: 2}); close(done) }()
 		waitFor(t, r, keys[other])
 		_, err := r.Send(context.Background(), pids[me], SendRequest{To: tos[me], Text: "pass it on"})
-		<-done
 		if err != nil {
-			if AsRefusal(err).Code == CodeHops {
-				return // the budget held
+			// Cancel the waiter cleanly before asserting.
+			r.mu.Lock()
+			if w := r.waiters[keys[other]]; w != nil {
+				close(w.done)
+			}
+			r.mu.Unlock()
+			<-done
+			if AsRefusal(err).Code == CodePairLoop {
+				return // the pair burst loop guard held
 			}
 			t.Fatalf("send %d: %v", i, err)
 		}
+		<-done
 	}
-	t.Fatalf("%d messages between two waiting agents, no hop refusal (MaxHops %d)", 2*MaxHops+2, MaxHops)
+	t.Fatalf("%d rapid messages between two waiting agents, no pair_loop refusal (PairBurst %d)", PairBurst+2, PairBurst)
 }
 
 func TestMsgIDsAreTheSendersOwn(t *testing.T) {

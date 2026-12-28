@@ -370,11 +370,11 @@ func TestAWorkersReplyGoesToTheOpenWaitNotTheTerminal(t *testing.T) {
 	}
 }
 
-// cr-relay pass 2: an orchestrator woken by each worker's turn end, then
-// sending the next task, is never stopped by the hop budget.
+// cr-relay pass 2 & I-2758: an orchestrator woken by each worker's turn end,
+// then sending the next task, is never stopped by a chain limit.
 func TestWakesAreNotHops(t *testing.T) {
 	r, src, c := machine(t)
-	for task := range 2 * MaxHops {
+	for task := range 12 {
 		if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: fmt.Sprintf("task %d", task)}); err != nil {
 			t.Fatalf("task %d: %v", task, err)
 		}
@@ -388,28 +388,111 @@ func TestWakesAreNotHops(t *testing.T) {
 		}
 		r.Observe("w1", "", sample.KindPrompt, "") // the wake starts w1's turn
 		r.pairs = map[string][]time.Time{}         // the pair budget is its own test
+		r.pairBurst = map[string][]time.Time{}
 		r.sends = map[string][]time.Time{}
+		r.machineSends = nil
 	}
 }
 
-func TestAChainOfSendsStopsAtTheHopBudget(t *testing.T) {
-	r, _, _ := machine(t)
+func TestLongOrchestrationChainPassesPastSixMessages(t *testing.T) {
+	r, _, c := machine(t)
 	from, to := 101, 111
 	fw, tw := "w1", "w2"
-	for hop := 1; hop <= MaxHops; hop++ {
-		if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "pass it on"}); err != nil {
-			t.Fatalf("hop %d: %v", hop, err)
+	// 16 alternating agent_send exchanges paced 40s apart (under PairBurst 10/5m
+	// and PairPerHour 30/h) succeed with no human prompt in between (I-2758).
+	for i := 1; i <= 16; i++ {
+		if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: fmt.Sprintf("turn %d", i)}); err != nil {
+			t.Fatalf("message %d (%s->%s): %v", i, fw, tw, err)
+		}
+		r.Observe(tw, "", sample.KindPrompt, "")
+		from, to, fw, tw = to, from, tw, fw
+		c.add(40 * time.Second)
+	}
+}
+
+func TestPairBurstStopsFastPingPongAndRecovers(t *testing.T) {
+	r, _, c := machine(t)
+	from, to := 101, 111
+	fw, tw := "w1", "w2"
+	for i := 1; i <= PairBurst; i++ {
+		if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "ping"}); err != nil {
+			t.Fatalf("burst %d: %v", i, err)
 		}
 		r.Observe(tw, "", sample.KindPrompt, "")
 		from, to, fw, tw = to, from, tw, fw
 	}
-	_, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "pass it on"})
-	if AsRefusal(err).Code != CodeHops {
-		t.Fatalf("hop %d: err = %v", MaxHops+1, err)
+	_, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "ping over"})
+	ref := AsRefusal(err)
+	if ref.Code != CodePairLoop || ref.RetryAfterS <= 0 || !strings.Contains(ref.Hint, "wait ") {
+		t.Fatalf("over burst: ref = %+v, want %s with retry_after_s > 0", ref, CodePairLoop)
 	}
-	// A person's prompt starts a new chain.
+
+	// A human prompt on either peer clears the pair burst immediately.
 	r.Observe(fw, "", sample.KindPrompt, "")
-	_ = to
+	if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "after human prompt"}); err != nil {
+		t.Fatalf("after human prompt reset: %v", err)
+	}
+
+	// Refill the burst and verify the sliding window reopens after PairBurstWindow.
+	for i := 1; i < PairBurst; i++ {
+		if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "refill"}); err != nil {
+			t.Fatalf("refill %d: %v", i, err)
+		}
+	}
+	if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "blocked again"}); AsRefusal(err).Code != CodePairLoop {
+		t.Fatalf("expected second %s, got %v", CodePairLoop, err)
+	}
+	c.add(PairBurstWindow + time.Second)
+	if _, err := r.Send(context.Background(), from, SendRequest{To: tw, Text: "window reopened"}); err != nil {
+		t.Fatalf("after PairBurstWindow elapsed: %v", err)
+	}
+}
+
+func TestMachineHourlyCapBoundsMultiAgentRing(t *testing.T) {
+	src := &fakeSource{pending: map[string]string{}, agents: []sample.RelayAgent{
+		{Proc: pk(100), ID: "a1000000000000001", Agent: "claude", Window: "w1", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		{Proc: pk(110), ID: "a1100000000000001", Agent: "codex", Window: "w2", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		{Proc: pk(120), ID: "a1200000000000001", Agent: "opencode", Window: "w3", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		{Proc: pk(130), ID: "a1300000000000001", Agent: "gemini", Window: "w4", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		{Proc: pk(140), ID: "a1400000000000001", Agent: "agy", Window: "w5", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+	}}
+	root := procTree(t, map[int]proc{
+		50:  {comm: "tmux: server", ppid: 1},
+		100: {comm: "claude", ppid: 50}, 101: {comm: "repose-mcp", ppid: 100},
+		110: {comm: "codex", ppid: 50}, 111: {comm: "repose-mcp", ppid: 110},
+		120: {comm: "opencode", ppid: 50}, 121: {comm: "repose-mcp", ppid: 120},
+		130: {comm: "gemini", ppid: 50}, 131: {comm: "repose-mcp", ppid: 130},
+		140: {comm: "agy", ppid: 50}, 141: {comm: "repose-mcp", ppid: 140},
+	})
+	c := &clock{t: time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)}
+	r := New(Config{Source: src, ProcRoot: root, IDsFile: filepath.Join(t.TempDir(), "relay-ids.json"), Now: c.now})
+	src.obs = r
+
+	// Spread MachinePerHour (120) messages evenly across all 10 unordered pairs
+	// (12 per pair, 25s apart = 50 min total) so neither PairBurst (10/5m),
+	// PairPerHour (30/h), nor SenderPerMinute (30/m) fires first.
+	type edge struct {
+		fromPID int
+		toWin   string
+	}
+	edges := []edge{
+		{101, "w2"}, {101, "w3"}, {101, "w4"}, {101, "w5"},
+		{111, "w3"}, {111, "w4"}, {111, "w5"},
+		{121, "w4"}, {121, "w5"},
+		{131, "w5"},
+	}
+	for i := range MachinePerHour {
+		e := edges[i%len(edges)]
+		if _, err := r.Send(context.Background(), e.fromPID, SendRequest{To: e.toWin, Text: fmt.Sprintf("ring-%d", i)}); err != nil {
+			t.Fatalf("ring send %d: %v", i, err)
+		}
+		c.add(25 * time.Second)
+	}
+	_, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "over machine cap"})
+	ref := AsRefusal(err)
+	if ref.Code != CodeRate || ref.RetryAfterS <= 0 || !strings.Contains(ref.Message, "relay messages this hour") {
+		t.Fatalf("over machine cap: ref = %+v, want %s with retry_after_s > 0", ref, CodeRate)
+	}
 }
 
 func TestThePairBudgetBoundsTwoAgents(t *testing.T) {
@@ -423,12 +506,11 @@ func TestThePairBudgetBoundsTwoAgents(t *testing.T) {
 		if _, err := r.Send(context.Background(), who, SendRequest{To: to, Text: "x"}); err != nil {
 			t.Fatalf("send %d: %v", i, err)
 		}
-		r.hops = map[string]int{}
-		c.add(time.Second * 61) // under the per-minute rate
+		c.add(time.Second * 61) // under PairBurst (10/5m) and SenderPerMinute (30/m)
 	}
 	_, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "x"})
-	if ref := AsRefusal(err); ref.Code != CodePair || !strings.Contains(ref.Message, "w1 and w2 have sent each other 30 messages this hour") {
-		t.Fatalf("err = %v", err)
+	if ref := AsRefusal(err); ref.Code != CodePair || ref.RetryAfterS <= 0 || !strings.Contains(ref.Message, "w1 and w2 have sent each other 30 messages this hour") {
+		t.Fatalf("err = %+v", ref)
 	}
 	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "x"}); err != nil {
 		t.Fatalf("another pair: %v", err)

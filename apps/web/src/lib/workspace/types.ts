@@ -285,6 +285,8 @@ export interface ToolStep {
 	subagent_id?: string;
 	subagent_role?: string;
 	subagent_status?: 'running' | 'ok' | 'error';
+	/** A `!` command the person ran while the agent worked. */
+	by_user?: boolean;
 	/** Set in the browser on a delegated subagent's step: the thread it runs in. */
 	thread_id?: string;
 	substeps?: ToolStep[];
@@ -433,6 +435,9 @@ export interface ThreadPatchedEvent extends ThreadSummary {
 export interface CompactMutationResponse {
 	summary: ThreadSummary;
 	turn?: Turn;
+	/** One step that turn_id got while its agent writes, in place of the whole turn. */
+	turn_id?: string;
+	step?: ToolStep;
 	queue: QueuedMessage[];
 	pending_approvals: PendingApproval[];
 }
@@ -699,6 +704,8 @@ export interface ListeningPort {
 	title?: string;
 	framework?: string;
 	tmux_window?: string;
+	/** The TerminalWindow it was started in. */
+	terminal_id?: string;
 	agent?: AgentKind;
 	thread_id?: string;
 	thread_title?: string;
@@ -738,6 +745,30 @@ export interface TerminalWindow {
 	cwd: string;
 	command: string;
 	active: boolean;
+	/** A program has the terminal, and not its shell. */
+	running?: boolean;
+	/** The saved script this window was opened for. */
+	script_id?: string;
+}
+
+/** A command the user saved for a repository (docs/interfaces/workspace-terminal.md). */
+export interface WorkspaceScript {
+	id: string;
+	name: string;
+	command: string;
+	/** A folder inside the checkout; absent for its root. */
+	cwd?: string;
+	/** "1" to "9": Ctrl+Shift and that digit. */
+	hotkey?: string;
+	preview_port?: number;
+}
+
+/** A command the repository itself defines. */
+export interface DetectedScript {
+	name: string;
+	command: string;
+	cwd?: string;
+	source: string;
 }
 
 export interface AgentModelOption {
@@ -1010,6 +1041,7 @@ export interface WorkspaceEvent {
 		| 'governance.updated'
 		| 'git.updated'
 		| 'ports.updated'
+		| 'terminals.updated'
 		| 'agent_login.updated'
 		| 'usage.updated'
 		| 'goal.updated'

@@ -64,6 +64,7 @@ const SAMPLE_AGENTS: AgentOption[] = [
 ];
 
 const mockStore = vi.hoisted(() => ({
+	runningShellCommand: () => undefined,
 	initialized: true,
 	machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: true }],
 	activeMachineSlug: 'kanali',

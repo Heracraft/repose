@@ -2,7 +2,11 @@
 	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
+	import { resolve } from '$app/paths';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
+	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
@@ -406,6 +410,37 @@
 			childrenByParent
 		)
 	);
+	// What waits on the reader leads the inbox: an approval, a question or a failure, on
+	// the thread or on a subagent under it. Pinned threads join it while they wait.
+	function needsPerson(thread: ThreadSummary): boolean {
+		const kind = resolveThreadStatus(thread, statusCtx).kind;
+		if (kind === 'approval' || kind === 'input' || kind === 'failed') return true;
+		if (kind !== 'idle') return false;
+		const children = childrenByParent[threadKeyOf(thread)];
+		if (!children || children.length === 0) return false;
+		const attn = resolveCollapsedAttention(children, statusCtx)?.kind;
+		return attn === 'approval' || attn === 'input' || attn === 'failed';
+	}
+	let shelves = $derived.by(() => {
+		const needs: ThreadSummary[] = [];
+		const keep = (list: ThreadSummary[]): ThreadSummary[] =>
+			list.filter((t) => {
+				if (!needsPerson(t)) return true;
+				needs.push(t);
+				return false;
+			});
+		const unread = keep(inboxShelves.unread);
+		const pinned = keep(inboxShelves.pinned);
+		return {
+			needs,
+			pinned,
+			working: inboxShelves.working,
+			unread,
+			idle: inboxShelves.idle,
+			settled: inboxShelves.settled
+		};
+	});
+	let waitingGoals = $derived(activeMobileGoals.filter((item) => item.state.attention).length);
 	let narrowed = $derived(scope.kind !== 'all');
 	// An approval with no thread belongs to a machine, so no group can claim it. All
 	// threads shows every card and a machine scope shows its own; any other scope keeps
@@ -438,9 +473,10 @@
 		const allowed: Record<string, true> = {};
 		for (const t of bulkSelectable) allowed[threadKeyOf(t)] = true;
 		const rows = [
-			...inboxShelves.pinned,
-			...inboxShelves.working,
-			...inboxShelves.unread,
+			...shelves.needs,
+			...shelves.pinned,
+			...shelves.working,
+			...shelves.unread,
 			...idlePage.visible,
 			...(settledExpanded ? settledPage.visible : [])
 		];
@@ -503,8 +539,12 @@
 		commitOrg(res.state);
 	}
 
-	function openThreadSheet(e: MouseEvent, thread: ThreadSummary): void {
+	function openThreadSheet(e: Event, thread: ThreadSummary): void {
 		e.stopPropagation();
+		showThreadSheet(thread);
+	}
+
+	function showThreadSheet(thread: ThreadSummary): void {
 		actionGroupId = null;
 		actionThreadKey = threadKeyOf(thread);
 		sheetRenaming = false;
@@ -518,6 +558,78 @@
 		sheetRenaming = false;
 		const goal = goalForGroup(group, workspaceStore.goals);
 		sheetRenameDraft = goal ? workspaceStore.goalNameOf(goal) : group.name;
+	}
+
+	// A held row opens its actions; the tap that ends the hold must not also open the thread.
+	const LONG_PRESS_MS = 460;
+	const LONG_PRESS_SLOP_PX = 10;
+	let longPressAt = 0;
+
+	function consumeLongPress(): boolean {
+		const fired = longPressAt !== 0 && Date.now() - longPressAt < 900;
+		longPressAt = 0;
+		return fired;
+	}
+
+	function rowActions(node: HTMLElement, getThread: () => ThreadSummary) {
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		let startX = 0;
+		let startY = 0;
+
+		const clear = (): void => {
+			if (timer) clearTimeout(timer);
+			timer = null;
+		};
+		const open = (): void => {
+			if (bulk.active) return;
+			showThreadSheet(getThread());
+		};
+		const onDown = (e: PointerEvent): void => {
+			clear();
+			if (bulk.active || (e.pointerType === 'mouse' && e.button !== 0)) return;
+			startX = e.clientX;
+			startY = e.clientY;
+			timer = setTimeout(() => {
+				timer = null;
+				longPressAt = Date.now();
+				open();
+			}, LONG_PRESS_MS);
+		};
+		const onMove = (e: PointerEvent): void => {
+			if (!timer) return;
+			if (
+				Math.abs(e.clientX - startX) > LONG_PRESS_SLOP_PX ||
+				Math.abs(e.clientY - startY) > LONG_PRESS_SLOP_PX
+			) {
+				clear();
+			}
+		};
+		const onContext = (e: MouseEvent): void => {
+			if (bulk.active) return;
+			e.preventDefault();
+			clear();
+			// A touch browser sends this at the end of a hold; a keyboard sends it alone.
+			if ((e as PointerEvent).pointerType === 'touch') longPressAt = Date.now();
+			open();
+		};
+
+		node.addEventListener('pointerdown', onDown);
+		node.addEventListener('pointermove', onMove);
+		node.addEventListener('pointerup', clear);
+		node.addEventListener('pointercancel', clear);
+		node.addEventListener('pointerleave', clear);
+		node.addEventListener('contextmenu', onContext);
+		return {
+			destroy(): void {
+				clear();
+				node.removeEventListener('pointerdown', onDown);
+				node.removeEventListener('pointermove', onMove);
+				node.removeEventListener('pointerup', clear);
+				node.removeEventListener('pointercancel', clear);
+				node.removeEventListener('pointerleave', clear);
+				node.removeEventListener('contextmenu', onContext);
+			}
+		};
 	}
 
 	function closeActionSheet(): void {
@@ -558,6 +670,21 @@
 		inboxScope.menuOpen = false;
 		creatingGroup = false;
 		newGroupDraft = '';
+	}
+
+	// The picker is the inbox's one menu: what it lists, then what the app does.
+	let themeLabel = $derived(
+		theme.choice === 'light' ? 'Light' : theme.choice === 'dark' ? 'Dark' : 'System'
+	);
+	let canStartGoal = $derived(
+		workspaceStore.goalsSupported ||
+			workspaceStore.goalsSupportedOn(workspaceStore.activeMachineSlug)
+	);
+	let hostedWeb = $derived(workspaceMode.isHosted && workspaceHost.kind !== 'desktop');
+
+	function cycleTheme(): void {
+		const order: readonly ThemeChoice[] = ['system', 'light', 'dark'];
+		setTheme(order[(order.indexOf(theme.choice) + 1) % order.length]);
 	}
 
 	function pickScope(target: InboxScope): void {
@@ -742,6 +869,7 @@
 	});
 
 	function handleRowClick(e: MouseEvent, thread: ThreadSummary): void {
+		if (consumeLongPress()) return;
 		if (bulk.active) {
 			bulk.handleRowClick(e, threadKeyOf(thread), !workspaceStore.isThreadCachedResting(thread));
 			return;
@@ -865,7 +993,10 @@
 				type="button"
 				class="mob-sub-row ws-interactive"
 				class:is-recede-muted={status.recede === 'muted'}
-				onclick={() => openThread(sub)}
+				use:rowActions={() => sub}
+				onclick={() => {
+					if (!consumeLongPress()) openThread(sub);
+				}}
 			>
 				<span class="mob-row-main">
 					<span class="mob-sub-status-slot" aria-hidden="true">
@@ -907,6 +1038,7 @@
 			<button
 				type="button"
 				class="mob-row-more ws-interactive"
+				aria-haspopup="menu"
 				aria-label={`Subagent actions for ${sub.title || 'Untitled subagent'}`}
 				onclick={(e) => openThreadSheet(e, sub)}
 			>
@@ -955,6 +1087,7 @@
 				aria-pressed={selecting && !resting ? bulkSelected : undefined}
 				aria-disabled={resting ? true : undefined}
 				title={resting ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
+				use:rowActions={() => thread}
 				onclick={(e) => handleRowClick(e, thread)}
 			>
 				<span class="mob-row-main">
@@ -981,7 +1114,11 @@
 					</span>
 				</span>
 				{#if machineTag || branch || displayDetail}
+					<!-- Status first: it is the part that changes, so the branch is the part that clips. -->
 					<span class="mob-row-sub">
+						{#if displayDetail}
+							<span class="mob-row-detail">{displayDetail}</span>
+						{/if}
 						{#if machineTag}
 							<span class="mob-machine-tag">
 								{@render machineGlyph(m)}
@@ -991,9 +1128,6 @@
 						{#if branch}
 							<span class="mob-branch ws-mono">{branch}</span>
 						{/if}
-						{#if displayDetail}
-							<span class="mob-row-detail">{displayDetail}</span>
-						{/if}
 					</span>
 				{/if}
 			</button>
@@ -1001,6 +1135,7 @@
 				type="button"
 				class="mob-row-more ws-interactive"
 				class:mob-row-more--off={selecting}
+				aria-haspopup="menu"
 				aria-label={`Thread actions for ${thread.title || 'Untitled thread'}`}
 				aria-hidden={selecting ? true : undefined}
 				disabled={selecting}
@@ -1131,7 +1266,7 @@
 {/snippet}
 
 {#snippet threadShelf(label: string, threads: ThreadSummary[], total: number)}
-	<section class="mob-section">
+	<section class="mob-section" aria-label={label}>
 		<div class="mob-sec-head mob-sec-head--flush">
 			<span class="mob-sec-label">{label}</span>
 			<span class="mob-sec-count ws-tabular">{total}</span>
@@ -1182,49 +1317,26 @@
 					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
 				</button>
 			{/if}
-			{#if !scopedGoal && scope.kind === 'all' && activeMobileGoals.length > 0}
-				<section class="mob-section" aria-label="Goals" data-testid="mob-goals-section">
+			{#if shelves.needs.length + cardApprovals.length > 0}
+				<section class="mob-section" aria-label="Needs you" data-testid="mob-needs-you">
 					<div class="mob-sec-head mob-sec-head--flush">
-						<span class="mob-sec-label">Goals</span>
-						<span class="mob-sec-count ws-tabular">{activeMobileGoals.length}</span>
-						<button
-							type="button"
-							class="mob-sec-all ws-interactive"
-							onclick={() => workspaceStore.openGoalList()}
-						>
-							All goals
-						</button>
+						<span class="mob-sec-label">Needs you</span>
+						<span class="mob-sec-count ws-tabular">{shelves.needs.length + cardApprovals.length}</span>
 					</div>
-					<div class="mob-list">
-						{#each activeMobileGoals as item (item.leadKey)}
-							<button
-								type="button"
-								class="mob-goal-row mob-goal-row--list ws-interactive"
-								data-testid="mob-goal-item"
-								aria-label={`Open goal ${item.name}`}
-								onclick={() =>
-									workspaceStore.openGoal(item.goal.lead_thread_id, { machine: item.goal.machine })}
-							>
-								<span class="mob-goal-glyph" aria-hidden="true"><Icons name="flag" size={14} /></span>
-								<span class="mob-goal-main">
-									<span class="mob-goal-name">{item.name}</span>
-									<span
-										class="mob-goal-sub"
-										data-attention={item.state.attention ? 'true' : undefined}
-									>
-										{item.state.label}
-									</span>
-								</span>
-								{#if item.progress.label}
-									<span class="mob-goal-meta ws-tabular" data-testid="mob-goal-progress">
-										<span aria-hidden="true">{item.progress.label}</span>
-										<span class="mob-vh">{item.progress.spoken}</span>
-									</span>
-								{/if}
-								<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
-							</button>
-						{/each}
-					</div>
+					{#if cardApprovals.length > 0}
+						<div class="mob-cards mob-cards--inset">
+							{#each cardApprovals as apr (apr.id)}
+								<ApprovalCard approval={apr} showShortcuts={false} showMachine />
+							{/each}
+						</div>
+					{/if}
+					{#if shelves.needs.length > 0}
+						<div class="mob-list">
+							{#each shelves.needs as thread (threadKeyOf(thread))}
+								{@render mobThreadRow(thread, { showMachine: true })}
+							{/each}
+						</div>
+					{/if}
 				</section>
 			{/if}
 			{#if approvalsElsewhere > 0}
@@ -1238,14 +1350,26 @@
 					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
 				</button>
 			{/if}
-			{#if cardApprovals.length > 0}
-				<section class="mob-section mob-section--inset">
-					<div class="mob-cards">
-						{#each cardApprovals as apr (apr.id)}
-							<ApprovalCard approval={apr} showShortcuts={false} showMachine />
-						{/each}
-					</div>
-				</section>
+			{#if !scopedGoal && scope.kind === 'all' && activeMobileGoals.length > 0}
+				<!-- Every goal behind one row: how many there are, and how many wait on the reader. -->
+				<button
+					type="button"
+					class="mob-goals-row ws-interactive"
+					data-testid="mob-goals-row"
+					onclick={() => workspaceStore.openGoalList()}
+				>
+					<span class="mob-status-slot mob-goals-glyph" aria-hidden="true">
+						<Icons name="flag" size={13} />
+					</span>
+					<span class="mob-goals-line">
+						<span class="mob-goals-label">Goals</span>
+						<span class="mob-goals-count ws-tabular">{activeMobileGoals.length}</span>
+						{#if waitingGoals > 0}
+							<span class="mob-goals-wait ws-tabular">{waitingGoals} waiting</span>
+						{/if}
+					</span>
+					<span class="mob-m-chev" aria-hidden="true"><Icons name="chevron-right" size={12} /></span>
+				</button>
 			{/if}
 
 			{#if scopedMachine && isStopped(scopedMachine)}
@@ -1253,14 +1377,14 @@
 						{@render stoppedMachineRow(scopedMachine, () => openMachine(scopedMachine.slug))}
 					</div>
 				{/if}
-				{#if inboxShelves.pinned.length > 0}
-					{@render threadShelf('Pinned', inboxShelves.pinned, inboxShelves.pinned.length)}
+				{#if shelves.pinned.length > 0}
+					{@render threadShelf('Pinned', shelves.pinned, shelves.pinned.length)}
 				{/if}
-				{#if inboxShelves.working.length > 0}
-					{@render threadShelf('Working', inboxShelves.working, inboxShelves.working.length)}
+				{#if shelves.working.length > 0}
+					{@render threadShelf('Working', shelves.working, shelves.working.length)}
 				{/if}
-				{#if inboxShelves.unread.length > 0}
-					{@render threadShelf('Unread', inboxShelves.unread, inboxShelves.unread.length)}
+				{#if shelves.unread.length > 0}
+					{@render threadShelf('Unread', shelves.unread, shelves.unread.length)}
 				{/if}
 				{#if inboxShelves.idle.length > 0}
 					{@render threadShelf('Idle', idlePage.visible, inboxShelves.idle.length)}
@@ -1277,7 +1401,7 @@
 					{/if}
 				{/if}
 
-				{#if inboxShelves.pinned.length + inboxShelves.working.length + inboxShelves.unread.length + inboxShelves.idle.length === 0 && cardApprovals.length === 0 && !scopedGoal && !(scope.kind === 'all' && activeMobileGoals.length > 0)}
+				{#if shelves.needs.length + shelves.pinned.length + shelves.working.length + shelves.unread.length + shelves.idle.length === 0 && cardApprovals.length === 0 && !scopedGoal && !(scope.kind === 'all' && activeMobileGoals.length > 0)}
 					<div class="mob-empty">
 						<p>{narrowed ? 'No open threads.' : 'Nothing waiting on you.'}</p>
 						<button type="button" class="mob-new-btn ws-interactive" onclick={startNewTask}>
@@ -1346,14 +1470,14 @@
 				{#if workspaceStore.goalsSupported || workspaceStore.goals.length > 0}
 					<button
 						type="button"
-						class="mob-scope-row ws-interactive"
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
 						data-testid="mob-scope-goals"
 						onclick={() => {
 							closeScopeMenu();
 							workspaceStore.openGoalList();
 						}}
 					>
-						<span class="mob-scope-glyph" aria-hidden="true">
+						<span class="mob-scope-slot" aria-hidden="true">
 							<Icons name="flag" size={14} />
 						</span>
 						<span class="mob-scope-name">Goals</span>
@@ -1505,6 +1629,102 @@
 							</div>
 						{/each}
 					{/if}
+				{/if}
+
+				<div class="mob-sheet-div" role="separator"></div>
+				{#if workspaceStore.threads.length > 0}
+					<button
+						type="button"
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
+						data-testid="mob-menu-select"
+						onclick={() => {
+							closeScopeMenu();
+							inboxBulkSelect.current?.enter();
+						}}
+					>
+						<span class="mob-scope-slot" aria-hidden="true"><Icons name="check" size={14} /></span>
+						<span class="mob-scope-name">Select threads</span>
+					</button>
+				{/if}
+				{#if canStartGoal}
+					<button
+						type="button"
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
+						data-testid="mob-new-goal"
+						onclick={() => {
+							closeScopeMenu();
+							workspaceStore.openStartGoalDialog();
+						}}
+					>
+						<span class="mob-scope-slot" aria-hidden="true"><Icons name="flag" size={14} /></span>
+						<span class="mob-scope-name">New goal</span>
+					</button>
+				{/if}
+				<button
+					type="button"
+					class="mob-scope-item mob-scope-item--solo ws-interactive"
+					onclick={() => {
+						closeScopeMenu();
+						void workspaceStore.refreshAll(true);
+					}}
+				>
+					<span class="mob-scope-slot" aria-hidden="true"><Icons name="refresh" size={14} /></span>
+					<span class="mob-scope-name">Refresh</span>
+				</button>
+
+				<div class="mob-sheet-div" role="separator"></div>
+				<button
+					type="button"
+					class="mob-scope-item mob-scope-item--solo ws-interactive"
+					data-testid="mob-menu-theme"
+					onclick={cycleTheme}
+				>
+					<span class="mob-scope-slot" aria-hidden="true">
+						<Icons
+							name={theme.choice === 'light' ? 'sun' : theme.choice === 'dark' ? 'moon' : 'monitor'}
+							size={14}
+						/>
+					</span>
+					<span class="mob-scope-name">Theme: {themeLabel}</span>
+				</button>
+				{#if hostedWeb}
+					<a
+						href={resolve('/download')}
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
+						onclick={closeScopeMenu}
+					>
+						<span class="mob-scope-slot" aria-hidden="true"><Icons name="download" size={14} /></span>
+						<span class="mob-scope-name">Desktop app</span>
+					</a>
+					<a
+						href={resolve('/projects')}
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
+						data-testid="mob-menu-account"
+						onclick={closeScopeMenu}
+					>
+						<span class="mob-scope-slot" aria-hidden="true"><Icons name="grid" size={14} /></span>
+						<span class="mob-scope-name">Projects</span>
+						<span class="mob-beta">Beta</span>
+					</a>
+				{:else}
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+					<a
+						href={hostedDashboardUrl('/projects')}
+						target="_blank"
+						rel="noopener noreferrer"
+						class="mob-scope-item mob-scope-item--solo ws-interactive"
+						data-testid="mob-menu-account"
+						onclick={(e) => {
+							e.preventDefault();
+							closeScopeMenu();
+							void workspaceHost.openExternal(hostedDashboardUrl('/projects'));
+						}}
+					>
+						<span class="mob-scope-slot" aria-hidden="true"><Icons name="external" size={14} /></span>
+						<span class="mob-scope-name">Account &amp; Billing</span>
+						<span class="mob-beta">Beta</span>
+					</a>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
 				{/if}
 			</div>
 		</div>
@@ -1974,10 +2194,6 @@
 		gap: 6px;
 	}
 
-	.mob-section--inset {
-		padding: 0 16px;
-	}
-
 	.mob-section--disclosure {
 		gap: 4px;
 	}
@@ -2136,35 +2352,53 @@
 	.mob-goal-state[data-attention='true'] {
 		color: var(--ws-status-approval);
 	}
-	.mob-goal-row--list:last-child {
-		border-bottom: 0;
-	}
-	.mob-goal-name {
-		font-weight: 500;
-		color: var(--ws-ink);
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-	.mob-goal-sub {
-		font-size: 12px;
-		color: var(--ws-ink-2);
-	}
-	.mob-goal-sub[data-attention='true'] {
-		color: var(--ws-status-approval);
-		font-weight: 500;
-	}
-	.mob-sec-all {
-		margin-left: auto;
+	/* All goals behind one row, on the thread rows' columns: glyph slot, then the line. */
+	.mob-goals-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-height: 44px;
+		padding: 0 16px;
 		border: 0;
-		padding: 2px 4px;
-		border-radius: var(--ws-radius-sm);
+		border-top: 1px solid var(--ws-border-soft);
+		border-bottom: 1px solid var(--ws-border-soft);
 		background: transparent;
-		color: var(--ws-ink-2);
+		color: var(--ws-ink);
 		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
+		text-align: left;
 		cursor: pointer;
+	}
+	.mob-goals-row:active {
+		background: var(--ws-hover-canvas);
+	}
+	.mob-goals-glyph {
+		color: var(--ws-ink-3);
+	}
+	.mob-goals-line {
+		display: flex;
+		align-items: baseline;
+		gap: 6px;
+		flex: 1 1 auto;
+		min-width: 0;
+		font-size: 15px;
+		line-height: 20px;
+	}
+	.mob-goals-line > * + *::before {
+		content: '·';
+		margin-right: 6px;
+		color: var(--ws-ink-3);
+		font-weight: 400;
+	}
+	.mob-goals-label {
+		font-weight: 500;
+	}
+	.mob-goals-count {
+		color: var(--ws-ink-3);
+	}
+	.mob-goals-wait {
+		color: var(--ws-ink-2);
+		font-weight: 500;
 	}
 	.mob-goal-now {
 		color: var(--ws-ink-2);
@@ -2180,6 +2414,9 @@
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
+	}
+	.mob-cards--inset {
+		padding: 0 16px;
 	}
 
 	.mob-list {
@@ -2200,10 +2437,10 @@
 	}
 
 	.mob-row-wrap {
+		position: relative;
 		display: flex;
 		align-items: flex-start;
 		width: 100%;
-		padding-right: 10px;
 		box-sizing: border-box;
 	}
 	.mob-row-wrap--done {
@@ -2255,6 +2492,7 @@
 		opacity: 0.72;
 	}
 	.mob-sub-row-wrap {
+		position: relative;
 		display: flex;
 		align-items: flex-start;
 		width: 100%;
@@ -2268,7 +2506,9 @@
 		flex: 1 1 auto;
 		min-width: 0;
 		min-height: 38px;
-		padding: 10px 4px 10px 6px;
+		padding: 10px 16px 10px 6px;
+		-webkit-touch-callout: none;
+		user-select: none;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -2278,6 +2518,7 @@
 		cursor: pointer;
 	}
 	.mob-sub-row-wrap > .mob-row-more {
+		top: 0;
 		height: 38px;
 		min-height: 38px;
 	}
@@ -2381,7 +2622,9 @@
 		flex: 1 1 auto;
 		min-width: 0;
 		min-height: 44px;
-		padding: 10px 4px 10px 16px;
+		padding: 10px 16px;
+		-webkit-touch-callout: none;
+		user-select: none;
 		border: 0;
 		border-radius: 0;
 		background: transparent;
@@ -2460,10 +2703,14 @@
 	}
 
 	.mob-row-detail {
+		flex: 0 1 auto;
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	.mob-row-sub > .mob-machine-tag {
+		flex: none;
 	}
 
 	.mob-vh {
@@ -2487,37 +2734,31 @@
 		background: var(--ws-hover-canvas);
 	}
 
+	/* A held row opens its actions, so the button takes no room. It stays in the tab
+	   order for a keyboard and a screen reader, and shows while it has focus. */
 	.mob-row-more {
-		position: relative;
+		position: absolute;
+		top: 2px;
+		right: 8px;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		width: 32px;
 		height: 40px;
-		min-width: 32px;
-		min-height: 40px;
 		padding: 0;
-		border: 0;
+		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		cursor: pointer;
-		flex: none;
-	}
-	.mob-row-more::after {
-		content: '';
-		position: absolute;
-		inset: -2px -6px;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.mob-row-more:hover {
-			color: var(--ws-ink);
-			background: var(--ws-hover-canvas);
-		}
-	}
-	.mob-row-more:active {
+		background: var(--ws-pop-bg);
 		color: var(--ws-ink);
-		background: var(--ws-hover-canvas);
+		cursor: pointer;
+		opacity: 0;
+		pointer-events: none;
+	}
+	.mob-row-more:focus-visible {
+		opacity: 1;
+		pointer-events: auto;
+		outline: none;
+		box-shadow: var(--ws-focus-ring);
 	}
 
 	.mob-row--machine {
@@ -2653,8 +2894,10 @@
 		color: var(--hk-ice-ink);
 	}
 
+	/* The branch gives way before the status does. */
 	.mob-branch {
-		min-width: 0;
+		flex: 0 1000 auto;
+		min-width: 3ch;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -2926,9 +3169,21 @@
 	}
 
 	.mob-sheet-div {
+		flex: none;
 		height: 1px;
 		margin: 6px 0;
 		background: var(--ws-border-soft);
+	}
+
+	a.mob-scope-item {
+		box-sizing: border-box;
+		text-decoration: none;
+	}
+	.mob-beta {
+		flex: none;
+		font-size: 11px;
+		font-weight: 500;
+		color: var(--ws-ink-3);
 	}
 
 	.mob-sheet-rename {

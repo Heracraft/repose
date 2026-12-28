@@ -528,6 +528,7 @@ describe('hosted vs local transport routing', () => {
 		expect(parsed.searchParams.get('project_id')).toBe(proj.id);
 		expect(parsed.searchParams.get('machine')).toBe('kanali');
 		expect(parsed.searchParams.get('window')).toBe('0');
+		expect(parsed.searchParams.get('proto')).toBe('pane');
 	});
 
 	it('P1-3: clears and re-mints repose_view when switching machines A -> B -> A within 15s', async () => {

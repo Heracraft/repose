@@ -43,7 +43,7 @@ func main() {
 		repoPath          = flag.String("repo", "", "Repository path (auto-detected via repose-checkout or cwd)")
 		uiDir             = flag.String("ui-dir", "", "Optional static UI directory to serve")
 		threadsDir        = flag.String("threads-dir", "", "Optional directory for persisted workspace threads (defaults to ~/.repose/workspace-threads)")
-		isolateDir        = flag.String("isolate-dir", "", "Run beside this machine's own daemon: keep threads, attachments, preferences and triggers under this directory, send nothing to guestd, and leave tmux terminal views alone")
+		isolateDir        = flag.String("isolate-dir", "", "Run beside this machine's own daemon: keep threads, attachments, preferences and triggers under this directory, send nothing to guestd, and open terminals on a tmux server of its own")
 		loginSocket       = flag.String("agent-login-tmux-socket", "", "Name of the private tmux server for agent logins (tmux -L; defaults to repose-agent-login, or to a name derived from --isolate-dir)")
 		demo              = flag.Bool("demo", true, "Enable multi-machine demo fleet overlay alongside real local machine data")
 		mode              = flag.String("mode", "local", "Workspace mode reported by /api/v1/health (local or hosted)")
@@ -151,8 +151,8 @@ func main() {
 	resolvedIdle := workspace.ResolveIdleTimeout(modeVal, *idleTimeout)
 
 	// A daemon started with --isolate-dir runs beside the machine's own one. It
-	// shares none of its files, and it leaves the default tmux server alone:
-	// the terminal views there belong to the other daemon.
+	// shares none of its files, and its terminals are on a tmux server of its
+	// own (IsolatedTerminalTmuxSocket).
 	isolated := strings.TrimSpace(*isolateDir)
 	if isolated != "" {
 		abs, err := filepath.Abs(isolated)
@@ -167,17 +167,18 @@ func main() {
 		}
 	}
 
-	// Reap any orphaned linked tmux view sessions left by a previous crash.
-	if isolated == "" {
-		if reaped := workspace.ReapOrphanViews(15 * time.Second); reaped > 0 {
-			logger.Info("reaped orphan tmux views", "event", "views_reaped", "count", reaped)
-		}
+	// Reap any orphaned linked tmux view sessions left by a previous crash. A
+	// daemon with --isolate-dir has a tmux server of its own to look at.
+	terminalSocket := workspace.IsolatedTerminalTmuxSocket(isolated)
+	if reaped := workspace.ReapOrphanViews(terminalSocket, 15*time.Second); reaped > 0 {
+		logger.Info("reaped orphan tmux views", "event", "views_reaped", "count", reaped)
 	}
 
 	resolvedRepo := workspace.DetectLocalRepo(*repoPath)
 	resolvedThreadsDir := strings.TrimSpace(*threadsDir)
 	prefsPath := workspace.DefaultWorkspacePrefsPath()
 	triggersPath := workspace.DefaultWorkspaceTriggersPath()
+	scriptsPath := workspace.DefaultWorkspaceScriptsPath()
 	attachmentDir := ""
 	if isolated != "" {
 		if resolvedThreadsDir == "" {
@@ -185,6 +186,7 @@ func main() {
 		}
 		prefsPath = filepath.Join(isolated, "workspace-prefs.json")
 		triggersPath = filepath.Join(isolated, "workspace-triggers.json")
+		scriptsPath = filepath.Join(isolated, "workspace-scripts.json")
 		attachmentDir = filepath.Join(isolated, "attachments")
 	}
 	if resolvedThreadsDir == "" {
@@ -228,6 +230,7 @@ func main() {
 		AttachmentDir:     attachmentDir,
 		PrefsPath:         prefsPath,
 		TriggersPath:      triggersPath,
+		ScriptsPath:       scriptsPath,
 		ThreadsDir:        resolvedThreadsDir,
 		Demo:              *demo,
 		Mode:              modeVal,
@@ -236,6 +239,7 @@ func main() {
 
 		RepoRootPinned:       strings.TrimSpace(*repoPath) != "",
 		AgentLoginTmuxSocket: loginTmuxSocket,
+		TerminalTmuxSocket:   terminalSocket,
 		NoGuestdRelay:        isolated != "" || (!loginSource.MachineSocket && machineSocketHere()),
 		WakeSocket:           wakeSocket,
 		HoldBin:              holdBin,
@@ -432,9 +436,7 @@ func main() {
 		_ = hs.Shutdown(shutCtx)
 	}
 	srv.Close()
-	if isolated == "" {
-		workspace.ReapOrphanViews(0)
-	}
+	workspace.ReapOrphanViews(terminalSocket, 0)
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}

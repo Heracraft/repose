@@ -393,24 +393,16 @@
 					onclick={() => v.thread && onOpenThread?.(v.thread.id)}
 				>
 					<span class="gs-beside-mark">
-						{#if isDone}
-							<span class="gs-dot" class:is-current={isCurrentBeside} aria-hidden="true"></span>
-							<span class="hk-sr">{WORD[v.look]}</span>
-						{:else}
-							<StepMark look={v.look} label={WORD[v.look]} />
-						{/if}
+						<span class="gs-dot" class:is-current={isCurrentBeside} aria-hidden="true"></span>
+						<span class="hk-sr">{WORD[v.look]}</span>
 					</span>
 					<span class="gs-beside-title">{v.step.title}</span>
 				</button>
 			{:else}
 				<div class="gs-beside-static">
 					<span class="gs-beside-mark">
-						{#if isDone}
-							<span class="gs-dot" aria-hidden="true"></span>
-							<span class="hk-sr">{WORD[v.look]}</span>
-						{:else}
-							<StepMark look={v.look} label={WORD[v.look]} />
-						{/if}
+						<span class="gs-dot" aria-hidden="true"></span>
+						<span class="hk-sr">{WORD[v.look]}</span>
 					</span>
 					<span class="gs-beside-title">{v.step.title}</span>
 				</div>

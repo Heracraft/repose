@@ -85,6 +85,10 @@ func (s *Server) listPorts(ctx context.Context, machine string, force bool) []Li
 }
 
 func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
+	return s.scanPortsOf(ctx, s.listPanes(ctx))
+}
+
+func (s *Server) scanPortsOf(ctx context.Context, panes []termWindow) []ListeningPort {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
@@ -94,7 +98,7 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 	}
 
 	// Map tmux pane PIDs -> window name + agent for 12-hop ancestor attribution.
-	paneByPID := listTmuxPaneOwners(ctx)
+	paneByPID := paneOwners(panes)
 
 	type candidateKey struct {
 		port int
@@ -303,27 +307,15 @@ func isInternalOrNoisePort(port, pid int, proc, cmd string) bool {
 
 type tmuxPaneOwner struct {
 	window string
+	id     string
 	agent  AgentKind
 }
 
-func listTmuxPaneOwners(ctx context.Context) map[int]tmuxPaneOwner {
-	out, err := exec.CommandContext(ctx, "tmux", "list-windows", "-a", "-F", "#{session_name}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}").Output()
-	if err != nil {
-		return nil
-	}
-	res := make(map[int]tmuxPaneOwner)
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		parts := strings.Split(line, "\t")
-		if len(parts) < 4 || strings.HasPrefix(parts[0], wsViewSessionPrefix) {
-			continue
-		}
-		pid, _ := strconv.Atoi(parts[2])
-		if pid <= 0 {
-			continue
-		}
-		res[pid] = tmuxPaneOwner{
-			window: parts[1],
-			agent:  matchAgentKind(parts[3]),
+func paneOwners(panes []termWindow) map[int]tmuxPaneOwner {
+	res := make(map[int]tmuxPaneOwner, len(panes))
+	for _, p := range panes {
+		if p.panePID > 0 {
+			res[p.panePID] = tmuxPaneOwner{window: p.Name, id: p.ID, agent: matchAgentKind(p.Command)}
 		}
 	}
 	return res
@@ -413,6 +405,7 @@ func enrichCandidatePID(c *portCandidate, paneByPID map[int]tmuxPaneOwner) {
 	for hops := 0; hops < 12 && cur > 1; hops++ {
 		if owner, ok := paneByPID[cur]; ok {
 			c.port.TmuxWindow = owner.window
+			c.port.TerminalID = owner.id
 			c.port.Agent = owner.agent
 			break
 		}

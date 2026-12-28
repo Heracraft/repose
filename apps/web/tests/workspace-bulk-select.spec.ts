@@ -578,20 +578,21 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 		await signIn(mPage, harness.webURL);
 		await mPage.goto(`${harness.webURL}/workspace`);
 		const backBtn = mPage.getByRole('button', { name: 'Back to Workspace inbox' });
-		const selectBtn = mPage.getByRole('button', { name: 'Select', exact: true });
+		const scopeBtn = mPage.locator('header.mob-header--inbox button.mob-view-btn');
 		await Promise.race([
 			backBtn.waitFor({ state: 'visible', timeout: 15_000 }),
-			selectBtn.waitFor({ state: 'visible', timeout: 15_000 })
+			scopeBtn.waitFor({ state: 'visible', timeout: 15_000 })
 		]);
 		if (await backBtn.isVisible().catch(() => false)) {
 			await backBtn.click();
 		}
-		await selectBtn.waitFor({ state: 'visible', timeout: 15_000 });
+		await scopeBtn.waitFor({ state: 'visible', timeout: 15_000 });
 		await mPage.waitForTimeout(250);
 
 		for (const theme of ['dark', 'light'] as const) {
 			await setTheme(mPage, theme);
-			await mPage.getByRole('button', { name: 'Select', exact: true }).click();
+			await scopeBtn.click();
+			await mPage.getByTestId('mob-menu-select').click();
 			await expect(mPage.getByTestId('ws-bulk-strip')).toBeVisible();
 			await mPage.locator('[data-sweep="idle"]').click();
 			await mPage.waitForTimeout(220);

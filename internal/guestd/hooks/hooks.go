@@ -173,7 +173,7 @@ type Server struct {
 	agentSink AgentSink
 	// relayObs receives each windowed hook together with the socket peer's
 	// kernel-verified PID (SO_PEERCRED) so the relay verifies caller ownership
-	// before resetting hop budgets or emitting turn_ended (ENG-318).
+	// before resetting loop/depth state or emitting turn_ended (ENG-318, I-2758).
 	relayObs func(pid int, window, kind, summary string)
 }
 

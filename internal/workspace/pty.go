@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,9 +35,10 @@ const (
 )
 
 type ptyControlMsg struct {
-	Type string `json:"type"`
-	Cols uint16 `json:"cols"`
-	Rows uint16 `json:"rows"`
+	Type  string `json:"type"` // resize | ack
+	Cols  uint16 `json:"cols"`
+	Rows  uint16 `json:"rows"`
+	Bytes int    `json:"bytes"` // ack: drawn since the last one
 }
 
 func isWSViewSession(name string) bool {
@@ -44,18 +46,20 @@ func isWSViewSession(name string) bool {
 }
 
 // ReapOrphanViews kills unattached _repose-ws-* tmux linked view sessions older
-// than minAge so crashed or abruptly dropped clients never leak sessions.
-func ReapOrphanViews(minAge time.Duration) int {
+// than minAge so crashed or abruptly dropped clients never leak sessions. socket
+// names the daemon's own tmux server, "" for the user's.
+func ReapOrphanViews(socket string, minAge time.Duration) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "tmux", "list-sessions", "-F",
-		"#{session_name}\t#{session_attached}\t#{"+wsViewTagOption+"}\t#{session_created}").Output()
+	term := &termTmux{socket: socket}
+	out, err := term.output(ctx, "list-sessions", "-F",
+		"#{session_name}\t#{session_attached}\t#{"+wsViewTagOption+"}\t#{session_created}")
 	if err != nil {
 		return 0
 	}
 	now := time.Now()
 	reaped := 0
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		parts := strings.Split(line, "\t")
 		if len(parts) != 4 {
 			continue
@@ -67,10 +71,114 @@ func ReapOrphanViews(minAge time.Duration) int {
 		if ts, err := strconv.ParseInt(created, 10, 64); err == nil && now.Sub(time.Unix(ts, 0)) < minAge {
 			continue
 		}
-		_ = exec.CommandContext(ctx, "tmux", "kill-session", "-t", "="+name).Run()
+		_ = term.run(ctx, "kill-session", "-t", "="+name)
 		reaped++
 	}
 	return reaped
+}
+
+// termWindow is a TerminalWindow with what the daemon alone needs.
+type termWindow struct {
+	TerminalWindow
+	session   string
+	sessionID string // "$3": the only form of a session that is a safe target
+	index     int
+	panePID   int
+	front     bool // the pane that its window shows, in a list of panes
+	tagged    bool
+	scriptDir string // scriptDirKey of the folder
+}
+
+// termPlain is a tmux format modifier: a space for each control character.
+const termPlain = "s/[\x01-\x1f\x7f]/ /:"
+
+// termWindowFormat has one line for each window or pane. Names and paths can hold
+// what separates the fields, so tmux takes control characters out of them.
+const termWindowFormat = "#{" + termPlain + "session_name}\t#{window_index}\t#{" + termPlain + "window_name}\t#{window_active}\t#{" + termPlain + "pane_current_command}\t#{window_id}\t#{pane_pid}\t#{" +
+	termTagOption + "}\t#{" + termScriptOption + "}\t#{" + termScriptDirOption + "}\t#{session_id}\t#{pane_active}\t#{" + termPlain + "pane_current_path}"
+
+func (s *Server) parseTermWindow(line string) (termWindow, bool) {
+	p := strings.SplitN(line, "\t", 13)
+	if len(p) < 13 {
+		return termWindow{}, false
+	}
+	idx, err := strconv.Atoi(p[1])
+	win, ok := parseWindowID(p[5])
+	if err != nil || !ok {
+		return termWindow{}, false
+	}
+	pid, _ := strconv.Atoi(p[6])
+	return termWindow{
+		TerminalWindow: TerminalWindow{
+			ID:       win,
+			Name:     p[2],
+			CWD:      shortenPathForDisplay(p[12], s.homeDir),
+			Command:  p[4],
+			Active:   p[3] == "1",
+			Running:  paneRunning(pid, p[4]),
+			ScriptID: p[8],
+		},
+		session:   p[0],
+		sessionID: p[10],
+		index:     idx,
+		panePID:   pid,
+		front:     p[11] == "1",
+		tagged:    p[7] == "1",
+		scriptDir: p[9],
+	}, true
+}
+
+// listPanes asks tmux once for all that the port scan and the list of terminals need.
+func (s *Server) listPanes(ctx context.Context) []termWindow {
+	out, err := s.term.output(ctx, "list-panes", "-a", "-F", termWindowFormat)
+	if err != nil {
+		return nil
+	}
+	var panes []termWindow
+	for _, line := range strings.Split(out, "\n") {
+		if w, ok := s.parseTermWindow(line); ok && !isWSViewSession(w.session) {
+			panes = append(panes, w)
+		}
+	}
+	return panes
+}
+
+func (s *Server) listTermWindows(ctx context.Context) []termWindow {
+	return windowsOfPanes(s.listPanes(ctx))
+}
+
+// windowsOfPanes is what the Terminal panel shows of all panes.
+func windowsOfPanes(panes []termWindow) []termWindow {
+	var parsed []termWindow
+	for _, w := range panes {
+		if w.front && !strings.HasPrefix(w.session, "_repose-cockpit-") {
+			parsed = append(parsed, w)
+		}
+	}
+
+	// Prefer canonical base sessions over grouped '~' client sessions.
+	sort.SliceStable(parsed, func(i, j int) bool {
+		gi := strings.Contains(parsed[i].session, "~")
+		gj := strings.Contains(parsed[j].session, "~")
+		if gi != gj {
+			return !gi
+		}
+		if parsed[i].session != parsed[j].session {
+			return parsed[i].session < parsed[j].session
+		}
+		return parsed[i].index < parsed[j].index
+	})
+
+	seen := make(map[string]bool, len(parsed))
+	windows := parsed[:0]
+	for _, w := range parsed {
+		if seen[w.ID] || (!w.tagged && isAgentTUICommand(w.Command)) {
+			continue
+		}
+		seen[w.ID] = true
+		windows = append(windows, w)
+	}
+	return windows
 }
 
 // ListTerminals returns active tmux windows on the local machine (or synthetic
@@ -94,99 +202,26 @@ func (s *Server) ListTerminals(ctx context.Context, machine string) []TerminalWi
 
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
+	return terminalWindows(s.listTermWindows(ctx))
+}
 
-	format := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_id}"
-	out, err := exec.CommandContext(ctx, "tmux", "list-windows", "-a", "-F", format).Output()
-	if err != nil {
-		return []TerminalWindow{}
-	}
-
-	type rawWin struct {
-		sess    string
-		idx     int
-		name    string
-		active  bool
-		command string
-		cwd     string
-		winID   string
-	}
-	var parsed []rawWin
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 6 {
-			continue
-		}
-		sess := parts[0]
-		if isWSViewSession(sess) || strings.HasPrefix(sess, "_repose-cockpit-") {
-			continue
-		}
-		idx, err := strconv.Atoi(parts[1])
-		if err != nil {
-			continue
-		}
-		winID := ""
-		if len(parts) >= 7 {
-			winID = parts[6]
-		}
-		parsed = append(parsed, rawWin{
-			sess:    sess,
-			idx:     idx,
-			name:    parts[2],
-			active:  parts[3] == "1",
-			command: parts[4],
-			cwd:     parts[5],
-			winID:   winID,
-		})
-	}
-
-	// Prefer canonical base sessions over grouped '~' client sessions.
-	sort.SliceStable(parsed, func(i, j int) bool {
-		gi := strings.Contains(parsed[i].sess, "~")
-		gj := strings.Contains(parsed[j].sess, "~")
-		if gi != gj {
-			return !gi
-		}
-		if parsed[i].sess != parsed[j].sess {
-			return parsed[i].sess < parsed[j].sess
-		}
-		return parsed[i].idx < parsed[j].idx
-	})
-
-	seenKey := make(map[string]bool)
-	seenWinID := make(map[string]bool)
-	windows := make([]TerminalWindow, 0, len(parsed))
-	for _, rw := range parsed {
-		if !isSafeTmuxName(rw.sess) {
-			continue
-		}
-		if isAgentTUICommand(rw.command) {
-			continue
-		}
-		key := fmt.Sprintf("%s:%d", rw.sess, rw.idx)
-		if seenKey[key] || (rw.winID != "" && seenWinID[rw.winID]) {
-			continue
-		}
-		seenKey[key] = true
-		if rw.winID != "" {
-			seenWinID[rw.winID] = true
-		}
-		windows = append(windows, TerminalWindow{
-			ID:      key,
-			Name:    rw.name,
-			CWD:     shortenPathForDisplay(rw.cwd, s.homeDir),
-			Command: rw.command,
-			Active:  rw.active,
-		})
+func terminalWindows(list []termWindow) []TerminalWindow {
+	windows := make([]TerminalWindow, 0, len(list))
+	for _, w := range list {
+		windows = append(windows, w.TerminalWindow)
 	}
 	return windows
 }
 
-// CreateTerminal opens a new tmux shell window and returns it.
+// CreateTerminal opens a new tmux shell window and returns it. With a command
+// it types that at the window's first prompt.
 func (s *Server) CreateTerminal(ctx context.Context, machine string, req CreateTerminalRequest) (TerminalWindow, error) {
+	command, err := cleanTerminalCommand(req.Command)
+	if err != nil {
+		return TerminalWindow{}, err
+	}
 	if !s.fleet.IsLocal(machine) {
+		// A machine of the demo has no folders to look at: its checkout is all it has.
 		name := sanitizeWindowName(req.Name)
 		if name == "" {
 			name = "shell"
@@ -194,54 +229,153 @@ func (s *Server) CreateTerminal(ctx context.Context, machine string, req CreateT
 		return TerminalWindow{
 			ID:      fmt.Sprintf("%s:%d", machine, time.Now().Unix()%100+1),
 			Name:    name,
-			CWD:     fallbackStr(req.CWD, "/home/dev/"+machine),
+			CWD:     "/home/dev/" + machine,
 			Command: "bash",
 			Active:  true,
 		}, nil
 	}
+	dir, err := s.projectDir(ctx, req.CWD)
+	if err != nil {
+		return TerminalWindow{}, err
+	}
+	w, err := s.openTermWindow(ctx, req.Name, dir, nil)
+	if err != nil || command == "" {
+		return w.TerminalWindow, err
+	}
+	if err := s.typeInWindow(ctx, &w, command); err != nil {
+		return TerminalWindow{}, err
+	}
+	return w.TerminalWindow, nil
+}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+// maxTerminalCommand bounds a command that is typed for the user.
+const maxTerminalCommand = 4000
 
-	dir := strings.TrimSpace(expandHome(req.CWD))
+func cleanTerminalCommand(command string) (string, error) {
+	command = strings.TrimSpace(strings.ReplaceAll(command, "\r\n", "\n"))
+	if len(command) > maxTerminalCommand {
+		return "", fmt.Errorf("the command is longer than %d characters", maxTerminalCommand)
+	}
+	for _, r := range command {
+		if (r < ' ' && r != '\n' && r != '\t') || r == 0x7f {
+			return "", errors.New("the command holds a control character")
+		}
+	}
+	return command, nil
+}
+
+var (
+	errOutsideProject = errors.New("open a folder of this project")
+	errFolderGone     = errors.New("this folder no longer exists")
+)
+
+// projectDir checks a folder that a page names for a terminal or a script. It is
+// the checkout, a linked worktree of the same repository, or a folder inside one of
+// them. Worktrees are siblings of the checkout, so "under the project root" alone
+// would shut out most threads. What a thread says about itself counts for nothing.
+func (s *Server) projectDir(ctx context.Context, dir string) (string, error) {
+	root := s.repoRootPath()
+	dir = strings.TrimSpace(expandHome(dir))
 	if dir == "" {
-		dir = s.repoRootPath()
+		return root, nil
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		dir = s.repoRootPath()
+	if !filepath.IsAbs(dir) || hasControlChars(dir) {
+		return "", errOutsideProject
 	}
-	winName := sanitizeWindowName(req.Name)
+	dir = filepath.Clean(dir)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", errFolderGone
+	}
+	if st, err := os.Stat(real); err != nil || !st.IsDir() {
+		return "", errFolderGone
+	}
+	if canonRoot, err := filepath.EvalSymlinks(root); err == nil && isWithinDir(real, canonRoot) {
+		return dir, nil
+	}
+	if home := s.gitHome(ctx, root); home != "" && home == s.gitHome(ctx, real) {
+		return dir, nil
+	}
+	return "", errOutsideProject
+}
+
+// gitHome is the git folder that all worktrees of dir's repository share, "" when
+// dir is in none.
+func (s *Server) gitHome(ctx context.Context, dir string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := runGit(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// openTermWindow opens a window named name in dir, tagged as Workspace's own,
+// with the given extra window options. The caller has checked dir.
+func (s *Server) openTermWindow(ctx context.Context, name, dir string, options map[string]string) (termWindow, error) {
+	ctx, cancel := context.WithTimeout(ctx, termCommandTimeout)
+	defer cancel()
+	winName := sanitizeWindowName(name)
 	if winName == "" {
 		winName = "shell"
 	}
 
+	if _, err := exec.LookPath("tmux"); err != nil {
+		return termWindow{}, errors.New("install tmux on this machine to open terminals")
+	}
+	// Two pages that open the first window at once must not both make the session.
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+
 	// Pick existing primary session or create one named after the local slug.
 	sess := s.fleet.LocalSlug()
-	if existing := s.ListTerminals(ctx, machine); len(existing) > 0 {
-		if base, _, ok := parseWindowTarget(existing[0].ID); ok {
-			sess = base
-		}
+	target := ""
+	if existing := s.listTermWindows(ctx); len(existing) > 0 {
+		target = existing[0].sessionID
+	} else if s.term.run(ctx, "has-session", "-t", "="+sess) == nil {
+		target = "=" + sess
 	}
 
-	if exec.CommandContext(ctx, "tmux", "has-session", "-t", "="+sess).Run() != nil {
-		out, err := exec.CommandContext(ctx, "tmux", "new-session", "-d", "-P", "-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}", "-s", sess, "-n", winName, "-c", dir).CombinedOutput()
-		if err != nil {
-			return TerminalWindow{}, fmt.Errorf("tmux new-session: %s", strings.TrimSpace(string(out)))
-		}
-		if w, ok := parseCreatedWindow(string(out), s.homeDir); ok {
-			return w, nil
-		}
-		return TerminalWindow{ID: sess + ":0", Name: winName, CWD: shortenPathForDisplay(dir, s.homeDir), Command: "bash", Active: true}, nil
+	var args []string
+	if target == "" {
+		args = s.term.newSessionArgs("new-session", "-d", "-P", "-F", termWindowFormat, "-s", sess, "-n", winName, "-c", tmuxFolder(dir))
+	} else {
+		// -d: a laptop attached to this session stays on its own window.
+		args = []string{"new-window", "-d", "-P", "-F", termWindowFormat, "-t", target + ":", "-n", winName, "-c", tmuxFolder(dir)}
 	}
-
-	out, err := exec.CommandContext(ctx, "tmux", "new-window", "-P", "-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}", "-t", sess+":", "-n", winName, "-c", dir).CombinedOutput()
+	out, err := s.term.output(ctx, args...)
 	if err != nil {
-		return TerminalWindow{}, fmt.Errorf("tmux new-window: %s", strings.TrimSpace(string(out)))
+		return termWindow{}, errors.New("tmux could not open a window")
 	}
-	if w, ok := parseCreatedWindow(string(out), s.homeDir); ok {
-		return w, nil
+	w, ok := s.parseTermWindow(out)
+	if !ok {
+		return termWindow{}, errors.New("tmux could not open a window")
 	}
-	return TerminalWindow{ID: sess + ":0", Name: winName, CWD: shortenPathForDisplay(dir, s.homeDir), Command: "bash", Active: true}, nil
+	w.tagged, w.Active, w.Running = true, true, false
+	if w.CWD == "" {
+		w.CWD = shortenPathForDisplay(dir, s.homeDir)
+	}
+	tag := []string{"set-option", "-w", "-t", w.ID, termTagOption, "1"}
+	for k, v := range options {
+		tag = append(tag, ";", "set-option", "-w", "-t", w.ID, k, v)
+	}
+	if err := s.term.run(ctx, tag...); err != nil {
+		return termWindow{}, errors.New("tmux could not open a window")
+	}
+	return w, nil
+}
+
+func (s *Server) typeInWindow(ctx context.Context, w *termWindow, command string) error {
+	ctx, cancel := context.WithTimeout(ctx, termPromptWait+termCommandTimeout)
+	defer cancel()
+	s.term.waitPrompt(ctx, w.ID)
+	if err := s.term.typeLine(ctx, w.ID, command); err != nil {
+		return errors.New("tmux could not type the command")
+	}
+	w.Running = true
+	s.TriggerPortsScan()
+	return nil
 }
 
 // DeleteTerminal closes a tmux window cleanly.
@@ -249,19 +383,24 @@ func (s *Server) DeleteTerminal(ctx context.Context, machine, windowID string) e
 	if !s.fleet.IsLocal(machine) {
 		return nil
 	}
-	sess, idx, ok := parseWindowTarget(windowID)
-	if !ok {
-		return errors.New("invalid terminal window id")
-	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	target := fmt.Sprintf("%s:%d", sess, idx)
-	if out, err := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", target, "#{pane_current_command}").Output(); err == nil {
-		if isAgentTUICommand(string(out)) {
-			return errors.New("cannot close a window running an active agent")
+	win, ok := s.term.resolveWindow(ctx, windowID)
+	if !ok {
+		if _, isID := parseWindowID(windowID); isID {
+			return nil // closed already
 		}
+		return errors.New("invalid terminal window id")
 	}
-	return exec.CommandContext(ctx, "tmux", "kill-window", "-t", target).Run()
+	out, err := s.term.output(ctx, "display-message", "-p", "-t", win, "#{pane_current_command}\t#{"+termTagOption+"}")
+	if command, tag, _ := strings.Cut(out, "\t"); err == nil && tag != "1" && isAgentTUICommand(command) {
+		return errors.New("cannot close a window running an active agent")
+	}
+	if err := s.term.run(ctx, "kill-window", "-t", win); err != nil {
+		return errors.New("tmux could not close the window")
+	}
+	s.TriggerPortsScan()
+	return nil
 }
 
 func isAgentTUICommand(cmd string) bool {
@@ -280,7 +419,7 @@ func isAgentTUICommand(cmd string) bool {
 	return false
 }
 
-// HandlePTYWS upgrades /ws/v1/pty?machine=&window=&cols=&rows= and bridges a
+// HandlePTYWS upgrades /ws/v1/pty?machine=&window=&cols=&rows=&proto= and bridges a
 // linked tmux view session over a PTY using internal/wsframe.
 func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -305,22 +444,15 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	isLocal := s.fleet.IsLocal(machine)
 	winParam := strings.TrimSpace(q.Get("window"))
 
-	var sess string
-	var winIdx int
-	var ok bool
+	win, ok := "", false
 	if isLocal {
-		sess, winIdx, ok = parseWindowTarget(winParam)
-		if !ok {
+		win, ok = s.term.resolveWindow(r.Context(), winParam)
+		if _, isID := parseWindowID(winParam); !ok && !isID {
 			// Fall back to first existing tmux window or create a new shell window.
-			existing := s.ListTerminals(r.Context(), machine)
-			if len(existing) > 0 {
-				sess, winIdx, ok = parseWindowTarget(existing[0].ID)
-			}
-			if !ok {
-				created, err := s.CreateTerminal(r.Context(), machine, CreateTerminalRequest{Name: "shell"})
-				if err == nil {
-					sess, winIdx, ok = parseWindowTarget(created.ID)
-				}
+			if existing := s.ListTerminals(r.Context(), machine); len(existing) > 0 {
+				win, ok = existing[0].ID, true
+			} else if created, err := s.openTermWindow(r.Context(), "shell", s.repoRootPath(), nil); err == nil {
+				win, ok = created.ID, true
 			}
 		}
 	}
@@ -332,50 +464,6 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	s.ptySessions.Add(1)
 	defer s.ptySessions.Add(-1)
 	defer func() { _ = conn.Close() }()
-
-	var cmd *exec.Cmd
-	var viewSess string
-
-	if isLocal && ok {
-		var randBytes [6]byte
-		_, _ = rand.Read(randBytes[:])
-		viewSess = wsViewSessionPrefix + hex.EncodeToString(randBytes[:])
-		script := wsViewAttachScript(sess, viewSess, winIdx)
-		cmd = exec.Command("bash", "-c", script)
-		cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
-	} else {
-		// Interactive fallback shell (when tmux is unavailable or on demo machine).
-		cmd = exec.Command("bash", "--noprofile", "--norc", "-i")
-		cmd.Dir = s.repoRootPath()
-		cmd.Env = append(os.Environ(),
-			"TERM=xterm-256color",
-			"COLORTERM=truecolor",
-			fmt.Sprintf("PS1=dev@%s:\\w$ ", machine),
-		)
-	}
-
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-	if err != nil {
-		_ = writeWSFrame(conn, wsframe.OpBinary, []byte("Failed to open terminal: "+err.Error()+"\r\n"))
-		return
-	}
-
-	defer func() {
-		_ = ptmx.Close()
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		_ = cmd.Wait()
-		if viewSess != "" {
-			killView := func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				defer cancel()
-				_ = exec.CommandContext(ctx, "tmux", "kill-session", "-t", "="+viewSess).Run()
-			}
-			killView()
-			time.AfterFunc(2*time.Second, killView)
-		}
-	}()
 
 	var writeMu sync.Mutex
 	closeSent := false
@@ -392,24 +480,64 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 		return writeWSFrame(conn, op, payload)
 	}
 
+	if _, isID := parseWindowID(winParam); isLocal && isID && !ok {
+		_ = sendWS(wsframe.OpClose, wsCloseBody(1000, "session ended"))
+		return
+	}
+
 	ptyDone := make(chan struct{})
 	wsDone := make(chan struct{})
+	var input func([]byte)
+	var control func(ptyControlMsg)
 
-	go func() {
-		defer close(ptyDone)
-		buf := make([]byte, 32<<10)
-		for {
-			n, rerr := ptmx.Read(buf)
-			if n > 0 {
-				if sendWS(wsframe.OpBinary, buf[:n]) != nil {
+	var pane *paneStream
+	// Only a page that asks: one from before it writes any text message on the screen.
+	if isLocal && ok && q.Get("proto") == "pane" {
+		pane, _ = s.term.openPane(r.Context(), win, cols, rows, sendWS)
+	}
+	if pane != nil {
+		defer pane.close()
+		input = pane.input
+		control = func(c ptyControlMsg) {
+			if c.Type == "ack" {
+				pane.acked(c.Bytes)
+			} else {
+				pane.resize(int(c.Cols), int(c.Rows))
+			}
+		}
+		go func() {
+			defer close(ptyDone)
+			_ = pane.run()
+		}()
+	} else {
+		ptmx, end, err := s.attachPlain(machine, win, cols, rows)
+		if err != nil {
+			_ = sendWS(wsframe.OpBinary, []byte("Failed to open terminal: "+err.Error()+"\r\n"))
+			return
+		}
+		defer end()
+		input = func(b []byte) { _, _ = ptmx.Write(b) }
+		control = func(c ptyControlMsg) {
+			if c.Type == "resize" {
+				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: c.Cols, Rows: c.Rows})
+			}
+		}
+		go func() {
+			defer close(ptyDone)
+			buf := make([]byte, 32<<10)
+			for {
+				n, rerr := ptmx.Read(buf)
+				if n > 0 {
+					if sendWS(wsframe.OpBinary, buf[:n]) != nil {
+						return
+					}
+				}
+				if rerr != nil {
 					return
 				}
 			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
+		}()
+	}
 
 	go func() {
 		defer close(wsDone)
@@ -435,17 +563,15 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 			}
 			switch op {
 			case wsframe.OpBinary:
-				if len(payload) > 0 {
-					_, _ = ptmx.Write(payload)
-				}
+				input(payload)
 			case wsframe.OpText:
 				var ctrl ptyControlMsg
-				if json.Unmarshal(payload, &ctrl) == nil && ctrl.Type == "resize" {
-					if ctrl.Cols >= 10 && ctrl.Cols <= 400 && ctrl.Rows >= 4 && ctrl.Rows <= 200 {
-						_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ctrl.Cols, Rows: ctrl.Rows})
-					}
-				} else if len(payload) > 0 {
-					_, _ = ptmx.Write(payload)
+				if json.Unmarshal(payload, &ctrl) != nil {
+					input(payload)
+					continue
+				}
+				if ctrl.Type == "ack" || (ctrl.Type == "resize" && ctrl.Cols >= 10 && ctrl.Cols <= 400 && ctrl.Rows >= 4 && ctrl.Rows <= 200) {
+					control(ctrl)
 				}
 			}
 		}
@@ -468,14 +594,55 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func wsViewAttachScript(base, view string, idx int) string {
-	b, v := shellQuote(base), shellQuote(view)
-	return fmt.Sprintf(
-		`tmux new-session -d -t %[5]s -s %[2]s \; set-option -t %[2]s %[4]s 1 \; set-option -t %[2]s status off `+
-			`&& tmux select-window -t %[2]s:%[3]d `+
-			`&& exec tmux attach-session -t %[2]s \; set-option -t %[2]s destroy-unattached on; `+
-			`printf 'tmux window %%s:%%d is gone.\r\n' %[1]s %[3]d; tmux kill-session -t %[2]s 2>/dev/null; exit 1`,
-		b, v, idx, wsViewTagOption, shellQuote("="+base))
+// attachPlain runs a tmux client on a PTY: for a window that is split into
+// panes, for a tmux without control mode, and, with no window, a shell of its own.
+func (s *Server) attachPlain(machine, win string, cols, rows int) (*os.File, func(), error) {
+	var cmd *exec.Cmd
+	view := ""
+	if win != "" {
+		var b [6]byte
+		_, _ = rand.Read(b[:])
+		view = wsViewSessionPrefix + hex.EncodeToString(b[:])
+		ctx, cancel := context.WithTimeout(context.Background(), termCommandTimeout)
+		defer cancel()
+		// The page has no scrollback of a client that redraws one screen, so
+		// tmux takes the wheel.
+		if err := s.term.run(ctx, "new-session", "-d", "-s", view, "exec sleep 30", ";",
+			"set-option", "-t", view, wsViewTagOption, "1", ";",
+			"set-option", "-t", view, "destroy-unattached", "off", ";", // openPane says why
+			"set-option", "-t", view, "status", "off", ";",
+			"set-option", "-t", view, "mouse", "on", ";",
+			"link-window", "-k", "-s", win, "-t", view+":^"); err != nil {
+			s.term.endView(view)
+			return nil, nil, errors.New("the window is gone")
+		}
+		cmd = s.term.command(context.Background(), "attach-session", "-t", "="+view)
+	} else {
+		cmd = exec.Command("bash", "--noprofile", "--norc", "-i")
+		cmd.Dir = s.repoRootPath()
+		cmd.Env = append(os.Environ(), fmt.Sprintf("PS1=dev@%s:\\w$ ", machine))
+	}
+	if cmd.Env == nil {
+		cmd.Env = os.Environ()
+	}
+	cmd.Env = append(cmd.Env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+	if err != nil {
+		if view != "" {
+			s.term.endView(view)
+		}
+		return nil, nil, err
+	}
+	return ptmx, func() {
+		_ = ptmx.Close()
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		_ = cmd.Wait()
+		if view != "" {
+			s.term.endView(view)
+		}
+	}, nil
 }
 
 func parseWindowTarget(id string) (session string, index int, ok bool) {
@@ -488,24 +655,6 @@ func parseWindowTarget(id string) (session string, index int, ok bool) {
 		return "", 0, false
 	}
 	return sess, idx, true
-}
-
-func parseCreatedWindow(out, homeDir string) (TerminalWindow, bool) {
-	parts := strings.Split(strings.TrimSpace(out), "\t")
-	if len(parts) < 5 {
-		return TerminalWindow{}, false
-	}
-	idx, err := strconv.Atoi(parts[1])
-	if err != nil {
-		return TerminalWindow{}, false
-	}
-	return TerminalWindow{
-		ID:      fmt.Sprintf("%s:%d", parts[0], idx),
-		Name:    parts[2],
-		Command: parts[3],
-		CWD:     shortenPathForDisplay(parts[4], homeDir),
-		Active:  true,
-	}, true
 }
 
 func sanitizeWindowName(s string) string {
@@ -534,10 +683,6 @@ func isSafeTmuxName(s string) bool {
 		}
 	}
 	return true
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func wsCloseBody(code uint16, reason string) []byte {

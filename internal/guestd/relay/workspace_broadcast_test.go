@@ -323,10 +323,8 @@ func TestBroadcastFanoutStormGuardAndGroupedFeed(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SyncWorkspace many: %v", err)
 	}
-	// Reset lead's hop to 0 (human prompt) so it can broadcast once.
-	if err := rl.ObserveWorkspaceTurn(400, WorkspaceTurnEvent{ThreadID: "thr-a", Kind: sample.KindPrompt, State: sample.StateWorking}); err != nil {
-		t.Fatalf("ObserveWorkspaceTurn prompt: %v", err)
-	}
+	// Lead received a 1-to-1 reply above; after I-2758 it can broadcast again
+	// without needing a human prompt reset.
 	capRes, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
 		Targets: []string{"@all", "peer-01"},
 		MsgID:   "bcast-idemp-1",

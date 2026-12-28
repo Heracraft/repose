@@ -9,9 +9,10 @@
 	import { resolve } from '$app/paths';
 	import { browserStorage } from '$lib/components/project/onboarding';
 	import {
+		canRefineDesktopOs,
 		detectDesktopOs,
+		readClientUaSource,
 		refineDesktopOs,
-		type ClientUaSource,
 		type DesktopOs
 	} from '$lib/desktopDownload';
 	import {
@@ -97,10 +98,14 @@
 	onMount(() => {
 		storedDismissed = readDesktopNudgeDismissed(browserStorage());
 		if (typeof navigator === 'undefined') return;
-		const nav = navigator as unknown as ClientUaSource;
-		detectedOs = detectDesktopOs(nav);
+		const src = readClientUaSource();
+		const syncOs = detectDesktopOs(src);
+		if (syncOs === 'other' || !canRefineDesktopOs(src)) {
+			detectedOs = syncOs;
+			return;
+		}
 		let cancelled = false;
-		void refineDesktopOs(nav).then((refined) => {
+		void refineDesktopOs(src).then((refined) => {
 			if (!cancelled) detectedOs = refined;
 		});
 		return () => {

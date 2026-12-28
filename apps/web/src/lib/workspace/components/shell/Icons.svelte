@@ -87,7 +87,13 @@
 		| 'square-pen'
 		| 'filter'
 		| 'fit-width'
-		| 'smartphone';
+		| 'smartphone'
+		| 'chevron-up'
+		| 'panels'
+		| 'thread-side'
+		| 'promote'
+		| 'scripts'
+		| 'keyboard';
 </script>
 
 <script lang="ts">
@@ -134,6 +140,12 @@
 		<circle cx="8" cy="8" r="5.75" />
 		<path d="M2.5 8h11" />
 		<path d="M8 2.25c1.6 1.55 2.4 3.45 2.4 5.75S9.6 12.2 8 13.75C6.4 12.2 5.6 10.3 5.6 8S6.4 3.8 8 2.25Z" />
+	{:else if name === 'scripts'}
+		<path d="M2.5 4h11M2.5 8h4.5M2.5 12h4.5" />
+		<path d="M10 7.25v5.5L14 10l-4-2.75Z" />
+	{:else if name === 'keyboard'}
+		<rect x="1.5" y="3.75" width="13" height="8.5" rx="1.75" />
+		<path d="M4.25 6.5h.01M6.75 6.5h.01M9.25 6.5h.01M11.75 6.5h.01M5.5 9.5h5" />
 	{:else if name === 'terminal'}
 		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
 		<path d="M4.75 6.25 6.75 8 4.75 9.75" />
@@ -355,6 +367,17 @@
 	{:else if name === 'braces'}
 		<path d="M5.75 2.75c-1.1 0-1.5.6-1.5 1.5v2c0 .9-.4 1.5-1.25 1.75.85.25 1.25.85 1.25 1.75v2c0 .9.4 1.5 1.5 1.5" />
 		<path d="M10.25 2.75c1.1 0 1.5.6 1.5 1.5v2c0 .9.4 1.5 1.25 1.75-.85.25-1.25.85-1.25 1.75v2c0 .9-.4 1.5-1.5 1.5" />
+	{:else if name === 'chevron-up'}
+		<path d="M3.75 10 8 5.75 12.25 10" />
+	{:else if name === 'panels'}
+		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
+		<path d="M9.75 2.75v10.5M2 9.5h7.75" />
+	{:else if name === 'thread-side'}
+		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
+		<path d="M7.5 2.75v10.5M9.75 6.25h2M9.75 8.5h2" />
+	{:else if name === 'promote'}
+		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
+		<path d="M10.5 2.75v10.5M8.25 8h-4M5.75 6.25 4 8l1.75 1.75" />
 	{:else if name === 'arrow-left'}
 		<path d="M12.75 8h-9.5M6.75 4.5 3.25 8l3.5 3.5" />
 	{:else if name === 'minus'}

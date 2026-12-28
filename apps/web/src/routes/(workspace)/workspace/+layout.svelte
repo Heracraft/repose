@@ -8,6 +8,8 @@
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { bindWorkspaceShortcuts } from '$lib/workspace/shortcuts';
+	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import {
 		canonicalizeSnapshot,
 		classifyHistoryTransition,
@@ -255,7 +257,7 @@
 				goal: initialGoal.goal
 			});
 
-			const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts();
+			const unbindShortcuts = initialPopout ? () => {} : bindWorkspaceShortcuts({ terminal: terminalPanel, help: shortcutsDialog });
 			const unsubHost = subscribeWorkspaceHost(() => {
 				hostTick += 1;
 			});

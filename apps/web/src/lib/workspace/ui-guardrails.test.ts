@@ -297,6 +297,7 @@ describe('Workspace UI guardrails', () => {
 			'components/inspector/RightInspector.svelte::.ws-inspector.is-machine',
 			'components/inspector/file/FileTreeDrawer.svelte::.ftd-root',
 			'components/shell/LeftRail.svelte::.rail',
+			'components/terminal/TerminalPanel.svelte::.tp-head',
 			'components/shell/WorkspaceShell.svelte::.ws-shell'
 		]);
 		const violations: string[] = [];

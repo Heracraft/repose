@@ -76,10 +76,9 @@ func (r *ThreadRunner) isGoalInternalToLead(machine, threadID string, origin *Pe
 	return ok && known && lead.GoalLead == threadID && from.GoalLead == threadID
 }
 
-// restartGoalChain immediately resets the lead's relay hop chain when a
-// goal-internal message starts a turn on the lead (no racy delay, AX-9).
-// Combined with WorkspaceDeliverResponse.ResetHop on direct delivery, fast
-// models never race guestd's MaxHops counter.
+// restartGoalChain keeps goal-internal reports resetting older guestd builds
+// that still enforce the pre-I-2758 6-hop chain limit. Retained for one
+// release during rolling base upgrades (DECISIONS I-2758).
 func (r *ThreadRunner) restartGoalChain(machine, threadID, turnID string, origin *PeerOrigin) {
 	if origin == nil {
 		return
@@ -93,7 +92,7 @@ func (r *ThreadRunner) restartGoalChain(machine, threadID, turnID string, origin
 		act != nil && act.turnID == turnID && !r.closed
 	r.mu.Unlock()
 	if own && r.tellOnce(machine, threadID, "hops-"+turnID) {
-		r.notifyRelayTurn(machine, threadID, "prompt", "working", "")
+		r.notifyGoalChainReset(machine, threadID)
 	}
 }
 

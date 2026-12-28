@@ -26,11 +26,9 @@
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AgentKind,
-		ConnectorGrant,
-		LifecycleAction,
-		PendingApproval
+		LifecycleAction
 	} from '$lib/workspace/types';
-	import ApprovalCard from '../canvas/ApprovalCard.svelte';
+	import InspectorHead from './InspectorHead.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import MachineStatusGlyph from '../shell/MachineStatusGlyph.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
@@ -199,20 +197,6 @@
 		});
 	});
 
-	const pendingApprovals = $derived.by(() => {
-		const seen: Record<string, boolean> = {};
-		const out: PendingApproval[] = [];
-		const sources = [
-			...(gov?.pending_approvals ?? []),
-			...workspaceStore.allPendingApprovals.filter((a) => !slug || a.machine === slug)
-		];
-		for (const a of sources) {
-			if (a.status !== 'pending' || seen[a.id]) continue;
-			seen[a.id] = true;
-			out.push(a);
-		}
-		return out;
-	});
 	const connectors = $derived(gov?.connectors ?? []);
 	const mcpRefreshKey = $derived(gov?.mcp_servers.length ?? 0);
 	const webhooks = $derived(gov?.webhooks ?? []);
@@ -241,41 +225,6 @@
 		)
 	);
 
-	function approvalSourceThread(apr: PendingApproval) {
-		if (!apr.thread_id) return undefined;
-		return workspaceStore.threads.find(
-			(t) => t.id === apr.thread_id && (!apr.machine || t.machine === apr.machine)
-		);
-	}
-
-	function isApprovalThreadOpen(thread: { id: string }): boolean {
-		return (
-			!isMobile && !workspaceStore.draftNewThread && workspaceStore.activeThreadId === thread.id
-		);
-	}
-
-	function jumpToApprovalThread(apr: PendingApproval): void {
-		const thread = approvalSourceThread(apr);
-		if (!thread) return;
-		void workspaceStore.selectThread(thread.machine, thread.id);
-		if (isMobile) {
-			workspaceStore.mobileTab = 'chat';
-		}
-	}
-
-	function isPendingConnector(conn: ConnectorGrant): boolean {
-		return (
-			conn.health === 'ok' &&
-			conn.status !== 'live' &&
-			!conn.standing &&
-			(conn.status === 'pending' ||
-				pendingApprovals.some(
-					(a) => a.kind === 'connector_grant' && a.connector === conn.connector
-				))
-		);
-	}
-
-	// Never duplicate a connector that is already rendered in Needs approval above.
 	const activeAccessConnectors = $derived(
 		connectors.filter(
 			(c) =>
@@ -288,7 +237,7 @@
 		connectors.filter(
 			(c) =>
 				c.health === 'not_on_this_host' ||
-				(c.health === 'ok' && c.status !== 'live' && !c.standing && !isPendingConnector(c))
+				(c.health === 'ok' && c.status !== 'live' && !c.standing)
 		)
 	);
 
@@ -1002,81 +951,62 @@
 <svelte:window onclick={handleWindowClick} />
 
 <section class="mi-root" aria-label="Machine settings">
-	{#if !isMobile}
-		<header class="mi-header">
-			{#if !machine}
-				<div class="mi-head-left">
-					<h2 class="mi-title">Machine</h2>
-				</div>
-			{:else if isSecondaryTab}
-				<div class="mi-head-left mi-head-subview">
-					<button
-						type="button"
-						class="mi-subview-back ws-interactive"
-						onclick={() => selectTab('overview')}
-					>
-						<Icons name="arrow-left" size={13} />
-						<span>Overview</span>
-					</button>
-					<span class="mi-subview-sep" aria-hidden="true">/</span>
-					<h2 class="mi-subview-title">{secondaryTabTitle}</h2>
-				</div>
-			{:else}
-				<div class="mi-head-tabs" role="tablist" aria-label="Machine sections">
-					<button
-						type="button"
-						role="tab"
-						class="mi-tab ws-interactive"
-						aria-selected={currentTab === 'overview'}
-						onclick={() => selectTab('overview')}
-					>
-						<span>Overview</span>
-					</button>
-					<button
-						type="button"
-						role="tab"
-						class="mi-tab ws-interactive"
-						aria-selected={currentTab === 'access'}
-						onclick={() => selectTab('access')}
-					>
-						<span>Access</span>
-						{#if pendingApprovals.length > 0}
-							<span class="mi-tab-badge is-warn ws-tabular">
-								{pendingApprovals.length}
-							</span>
-						{/if}
-					</button>
-				</div>
-			{/if}
+	{#snippet sectionTabs()}
+		<div class="mi-head-tabs" role="tablist" aria-label="Machine sections">
+			<button
+				type="button"
+				role="tab"
+				class="mi-tab ws-interactive"
+				aria-selected={currentTab === 'overview'}
+				onclick={() => selectTab('overview')}
+			>
+				<span>Overview</span>
+			</button>
+			<button
+				type="button"
+				role="tab"
+				class="mi-tab ws-interactive"
+				aria-selected={currentTab === 'access'}
+				onclick={() => selectTab('access')}
+			>
+				<span>Access</span>
+			</button>
+		</div>
+	{/snippet}
 
-			<div class="mi-head-right">
-				{#if onToggleFullWidth}
-					<button
-						type="button"
-						class="mi-icon-btn ws-interactive"
-						class:is-active={fullWidth}
-						aria-pressed={fullWidth}
-						onclick={onToggleFullWidth}
-						title={fullWidth ? 'Restore split view (Esc)' : 'Expand panel width'}
-						aria-label={fullWidth ? 'Restore split view' : 'Expand panel width'}
-					>
-						<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
-					</button>
-				{/if}
-
-				{#if onClose}
-					<button
-						type="button"
-						class="mi-icon-btn ws-interactive"
-						onclick={onClose}
-						title="Close panel (Esc)"
-						aria-label="Close panel"
-					>
-						<Icons name="x" size={14} />
-					</button>
-				{/if}
+	{#snippet machineLead()}
+		{#if isSecondaryTab}
+			<div class="mi-head-subview">
+				<button
+					type="button"
+					class="mi-subview-back ws-interactive"
+					onclick={() => selectTab('overview')}
+				>
+					<Icons name="arrow-left" size={13} />
+					<span>Overview</span>
+				</button>
+				<span class="mi-subview-sep" aria-hidden="true">/</span>
+				<h2 class="mi-subview-title">{secondaryTabTitle}</h2>
 			</div>
-		</header>
+		{:else}
+			{@render sectionTabs()}
+		{/if}
+	{/snippet}
+
+	{#if !isMobile}
+		<InspectorHead
+			title="Machine"
+			left={machine ? machineLead : undefined}
+			leadFill={Boolean(machine) && !isSecondaryTab}
+			{fullWidth}
+			{onToggleFullWidth}
+			{onClose}
+		/>
+	{:else if machine && !isSecondaryTab}
+		<!-- On a phone the shell's header names the machine; its sections take the one second bar. -->
+		<div class="mi-subhead">
+			{@render sectionTabs()}
+		</div>
 	{/if}
 
 	{#if !machine}
@@ -1491,35 +1421,6 @@
 		{/snippet}
 
 		{#snippet accessContent()}
-			{#if pendingApprovals.length > 0}
-				<section class="mi-section">
-					<div class="mi-sec-head">
-						<h3 class="mi-sec-title">Needs approval</h3>
-						<span class="mi-sec-meta ws-tabular">
-							{pendingApprovals.length}
-						</span>
-					</div>
-
-					<div class="mi-apr-list">
-						{#each pendingApprovals as apr (apr.id)}
-							{@const sourceThread = approvalSourceThread(apr)}
-							<ApprovalCard
-								approval={apr}
-								showShortcuts={false}
-								source={sourceThread
-									? {
-											title: sourceThread.title,
-											onopen: isApprovalThreadOpen(sourceThread)
-												? undefined
-												: () => jumpToApprovalThread(apr)
-										}
-									: undefined}
-							/>
-						{/each}
-					</div>
-				</section>
-			{/if}
-
 			{#if connectors.length === 0}
 				<section class="mi-section">
 					<div class="mi-sec-head">
@@ -2333,32 +2234,24 @@
 		background: var(--ws-rail-bg);
 	}
 
-	/* Single 48px header rail matching LeftRail and TopHeader — inline tabs with zero nested header */
-	.mi-header {
+	.mi-head-subview {
 		display: flex;
 		align-items: center;
-		justify-content: space-between;
-		gap: 8px;
-		height: var(--ws-header-h, 48px);
-		min-height: var(--ws-header-h, 48px);
-		box-sizing: border-box;
-		flex: none;
-		padding: 0 12px 0 16px;
-		background: var(--ws-rail-bg);
-		border-bottom: 1px solid var(--ws-border-strong);
-	}
-
-	.mi-head-left {
-		display: flex;
-		align-items: center;
-		gap: 7px;
+		gap: 6px;
 		min-width: 0;
 		flex: 1 1 auto;
+		margin-left: -6px;
 	}
 
-	.mi-head-subview {
-		gap: 6px;
-		margin-left: -6px;
+	/* A phone's one second bar: the sections under the shell's header. */
+	.mi-subhead {
+		display: flex;
+		align-items: stretch;
+		flex: none;
+		height: var(--ws-subhead-h, 40px);
+		box-sizing: border-box;
+		padding: 0 16px;
+		border-bottom: 1px solid var(--ws-hairline);
 	}
 
 	.mi-head-tabs {
@@ -2374,16 +2267,6 @@
 	}
 	.mi-head-tabs::-webkit-scrollbar {
 		display: none;
-	}
-
-	.mi-title {
-		margin: 0;
-		font-size: var(--ws-text-base);
-		font-weight: 600;
-		color: var(--ws-ink);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 
 	.mi-status-sep {
@@ -2402,13 +2285,6 @@
 		color: var(--hk-err);
 	}
 
-	.mi-head-right {
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		flex: none;
-	}
-
 	.mi-icon-btn {
 		display: inline-flex;
 		align-items: center;
@@ -2421,11 +2297,6 @@
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
-	}
-	.mi-icon-btn.is-active {
-		background: var(--ws-surface-subtle);
-		border-color: var(--ws-border-soft);
-		color: var(--ws-ink);
 	}
 
 	.mi-subview-back {
@@ -2492,25 +2363,6 @@
 		bottom: -1px;
 		height: 2px;
 		background: var(--ws-tab-active-underline, var(--ws-ink));
-	}
-
-	.mi-tab-badge {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 16px;
-		height: 16px;
-		padding: 0 5px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-	}
-	.mi-tab-badge.is-warn {
-		background: var(--ws-warn-bg);
-		border: 1px solid var(--ws-warn-border);
-		color: var(--hk-warn);
 	}
 
 	.mi-err-strip {
@@ -3027,12 +2879,6 @@
 	.mi-tone-err {
 		color: var(--hk-err);
 		font-weight: 500;
-	}
-
-	.mi-apr-list {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
 	}
 
 	/* Available Connector Calm Read-Only Borderless Tags (Zero Manual Grant Controls) */
@@ -3586,10 +3432,6 @@
 	@media (max-width: 767.98px) {
 		.mi-root {
 			background: var(--ws-canvas-bg);
-		}
-
-		.mi-header {
-			display: none;
 		}
 
 		.mi-prefs-trigger::after,

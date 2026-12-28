@@ -159,3 +159,85 @@ func TestBroadcastAllSkipsStaleIdleWorkspaceThreads(t *testing.T) {
 		t.Fatalf("expected ws-stale to be reported skipped with reason=idle_stale, got %+v", res.Recipients)
 	}
 }
+
+func TestBroadcastAllowsAfterOneToOneAndEnforcesHourlyCapAndSpawnTaint(t *testing.T) {
+	c := &clock{t: time.Date(2026, 12, 27, 3, 0, 0, 0, time.UTC)}
+	rl := New(Config{
+		Source:                &fakeSource{},
+		ProcRoot:              procTree(t, map[int]proc{810: {ppid: 1, comm: "agy"}, 811: {ppid: 810, comm: "repose-hook"}}),
+		Now:                   c.now,
+		VerifyWorkspaceCaller: func(int) bool { return true },
+		WorkspaceSpawn: func(_ context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error) {
+			return WorkspaceSpawnResponse{
+				Peer: WorkspacePeer{
+					ID:             "ws-tainted-child",
+					ThreadID:       "thr-tainted-child",
+					ParentThreadID: req.FromThreadID,
+					IsSubagent:     true,
+					Name:           "tainted-child",
+					Agent:          "agy",
+					AccessMode:     "full",
+					State:          sample.StateIdle,
+					SpawnedBy:      req.FromThreadID,
+					Token:          strings.Repeat("f", 64),
+				},
+			}, nil
+		},
+		WorkspaceDeliver: func(_ context.Context, _ WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+	tokLead := strings.Repeat("a", 64)
+	tokW1 := strings.Repeat("b", 64)
+	tokW2 := strings.Repeat("c", 64)
+	if err := rl.SyncWorkspace(88, WorkspaceSyncRequest{
+		CallbackSocket: "/run/repose/workspace/relay.sock",
+		Peers: []WorkspacePeer{
+			{ID: "ws-lead", ThreadID: "thr-lead", Name: "lead", Agent: "agy", AccessMode: "full", State: sample.StateIdle, Token: tokLead, UpdatedAt: c.now().Format(time.RFC3339)},
+			{ID: "ws-w1", ThreadID: "thr-w1", Name: "w1", Agent: "agy", AccessMode: "full", State: sample.StateIdle, Token: tokW1, UpdatedAt: c.now().Format(time.RFC3339)},
+			{ID: "ws-w2", ThreadID: "thr-w2", Name: "w2", Agent: "agy", AccessMode: "full", State: sample.StateIdle, Token: tokW2, UpdatedAt: c.now().Format(time.RFC3339)},
+		},
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 810, Agent: "agy"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Receiving a 1-to-1 message does not block the recipient from broadcasting (I-2758).
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: tokW1}, SendRequest{To: "ws-lead", Text: "1-to-1 update"}); err != nil {
+		t.Fatalf("1-to-1 to lead: %v", err)
+	}
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: tokLead}, SendRequest{To: "@all", Text: "broadcast 1"}); err != nil {
+		t.Fatalf("broadcast after 1-to-1 should succeed, got %v", err)
+	}
+
+	// 2. A peer woken by a broadcast cannot re-broadcast, and a child it spawns inherits broadcast taint.
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: tokW1}, SendRequest{To: "@all", Text: "rebroadcast"}); AsRefusal(err).Code != CodeBroadcastLoop {
+		t.Fatalf("expected %s on rebroadcast, got %v", CodeBroadcastLoop, err)
+	}
+	if _, err := rl.SpawnAs(context.Background(), Caller{PID: 811, Token: tokW1}, SpawnRequest{Title: "child", Prompt: "help"}); err != nil {
+		t.Fatalf("spawn from broadcast turn: %v", err)
+	}
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: strings.Repeat("f", 64)}, SendRequest{To: "@all", Text: "tainted child rebroadcast"}); AsRefusal(err).Code != CodeBroadcastLoop {
+		t.Fatalf("expected %s on child spawned during broadcast turn, got %v", CodeBroadcastLoop, err)
+	}
+
+	// 3. Machine-wide BroadcastPerHour (12) stops repeated broadcasts with CodeRate and RetryAfterS > 0.
+	// 1 broadcast already sent above; send the remaining BroadcastPerHour-1 spaced so PairBurst does not fire first.
+	for i := 1; i < BroadcastPerHour; i++ {
+		c.add(4 * time.Minute)
+		if err := rl.ObserveWorkspaceTurn(88, WorkspaceTurnEvent{ThreadID: "thr-w1", Kind: sample.KindCompleted}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rl.ObserveWorkspaceTurn(88, WorkspaceTurnEvent{ThreadID: "thr-w2", Kind: sample.KindCompleted}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: tokLead}, SendRequest{Targets: []string{"ws-w1", "ws-w2"}, Text: "update"}); err != nil {
+			t.Fatalf("broadcast %d: %v", i+1, err)
+		}
+	}
+	_, err := rl.SendAs(context.Background(), Caller{PID: 811, Token: tokLead}, SendRequest{Targets: []string{"ws-w1", "ws-w2"}, Text: "over hourly broadcast cap"})
+	ref := AsRefusal(err)
+	if ref.Code != CodeRate || ref.RetryAfterS <= 0 || !strings.Contains(ref.Message, "broadcasts this hour") {
+		t.Fatalf("over broadcast cap: ref = %+v, want %s with retry_after_s > 0", ref, CodeRate)
+	}
+}

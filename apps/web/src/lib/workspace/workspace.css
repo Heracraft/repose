@@ -118,6 +118,12 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	/* Layout geometry */
 	--ws-header-h: 48px;
 	--ws-mobile-header-h: 48px;
+	/* The one second-bar height: a drawer head, a pane's own tabs, the subthread strip. */
+	--ws-subhead-h: 40px;
+	--ws-strip-h: 32px;
+	/* The surface rail on the window's right edge, and the one icon button every head uses. */
+	--ws-surface-rail-w: 44px;
+	--ws-head-btn: 28px;
 	--ws-mobile-nav-h: 56px;
 	--ws-mobile-nav-indicator-w: 28px;
 	--ws-mobile-nav-indicator-h: 2px;
@@ -200,6 +206,26 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-pop-bg: #ffffff;
 	--ws-term-bg: #f7f8fa;
 	--ws-term-fg: #111113;
+	/* The sixteen colours a program in the terminal picks from. */
+	--ws-term-selection: rgba(24, 24, 27, 0.13);
+	--ws-term-scroll: rgba(24, 24, 27, 0.2);
+	--ws-term-scroll-on: rgba(24, 24, 27, 0.36);
+	--ws-term-black: #18181b;
+	--ws-term-red: #a63a32;
+	--ws-term-green: #2d6a4f;
+	--ws-term-yellow: #80590f;
+	--ws-term-blue: #2d5a88;
+	--ws-term-magenta: #70477a;
+	--ws-term-cyan: #26666b;
+	--ws-term-white: #52555e;
+	--ws-term-bright-black: #646873;
+	--ws-term-bright-red: #b5423a;
+	--ws-term-bright-green: #32735a;
+	--ws-term-bright-yellow: #8c6218;
+	--ws-term-bright-blue: #3a6b9e;
+	--ws-term-bright-magenta: #84558f;
+	--ws-term-bright-cyan: #2f757a;
+	--ws-term-bright-white: #27272a;
 
 	/* Interactive Hover & Active Rail States (Light) */
 	--ws-hover-canvas: rgba(17, 17, 19, 0.04);
@@ -360,6 +386,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 	/* Sidebar status tokens — disciplined palette (no competing indigo/emerald) */
 	--ws-status-approval: #92400e;
+	--ws-attention-badge-bg: #fdecc0;
+	--ws-attention-badge-ink: #7c3a0a;
 	--ws-status-approval-wash: #fffbeb;
 	--ws-status-input: #92400e;
 	--ws-status-input-wash: #fffbeb;
@@ -524,6 +552,25 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		--ws-pop-bg: #111113;
 		--ws-term-bg: #09090b;
 		--ws-term-fg: #e4e4e7;
+		--ws-term-selection: rgba(250, 250, 250, 0.17);
+	--ws-term-scroll: rgba(250, 250, 250, 0.16);
+	--ws-term-scroll-on: rgba(250, 250, 250, 0.3);
+		--ws-term-black: #27272a;
+		--ws-term-red: #d97b73;
+		--ws-term-green: #82b89a;
+		--ws-term-yellow: #d6b372;
+		--ws-term-blue: #7da4d4;
+		--ws-term-magenta: #b49aca;
+		--ws-term-cyan: #7ab3b8;
+		--ws-term-white: #d4d4d8;
+		--ws-term-bright-black: #8b8b94;
+		--ws-term-bright-red: #e69a93;
+		--ws-term-bright-green: #a3ceb6;
+		--ws-term-bright-yellow: #e5ca94;
+		--ws-term-bright-blue: #a0bee3;
+		--ws-term-bright-magenta: #cbb6dc;
+		--ws-term-bright-cyan: #9ccacc;
+		--ws-term-bright-white: #fafafa;
 
 		--ws-hover-canvas: rgba(250, 250, 250, 0.04);
 		--ws-hover-rail: rgba(250, 250, 250, 0.045);
@@ -681,6 +728,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 		/* Sidebar status tokens — disciplined palette (Dark) */
 		--ws-status-approval: #fbbf24;
+		--ws-attention-badge-bg: #3b2a0a;
+		--ws-attention-badge-ink: #fbbf24;
 		--ws-status-approval-wash: rgba(245, 158, 11, 0.12);
 		--ws-status-input: #fbbf24;
 		--ws-status-input-wash: rgba(245, 158, 11, 0.12);
@@ -792,6 +841,25 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	--ws-pop-bg: #111113;
 	--ws-term-bg: #09090b;
 	--ws-term-fg: #e4e4e7;
+	--ws-term-selection: rgba(250, 250, 250, 0.17);
+	--ws-term-scroll: rgba(250, 250, 250, 0.16);
+	--ws-term-scroll-on: rgba(250, 250, 250, 0.3);
+	--ws-term-black: #27272a;
+	--ws-term-red: #d97b73;
+	--ws-term-green: #82b89a;
+	--ws-term-yellow: #d6b372;
+	--ws-term-blue: #7da4d4;
+	--ws-term-magenta: #b49aca;
+	--ws-term-cyan: #7ab3b8;
+	--ws-term-white: #d4d4d8;
+	--ws-term-bright-black: #8b8b94;
+	--ws-term-bright-red: #e69a93;
+	--ws-term-bright-green: #a3ceb6;
+	--ws-term-bright-yellow: #e5ca94;
+	--ws-term-bright-blue: #a0bee3;
+	--ws-term-bright-magenta: #cbb6dc;
+	--ws-term-bright-cyan: #9ccacc;
+	--ws-term-bright-white: #fafafa;
 
 	--ws-hover-canvas: rgba(250, 250, 250, 0.04);
 	--ws-hover-rail: rgba(250, 250, 250, 0.045);
@@ -949,6 +1017,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 	/* Sidebar status tokens — disciplined palette (Dark) */
 	--ws-status-approval: #fbbf24;
+	--ws-attention-badge-bg: #3b2a0a;
+	--ws-attention-badge-ink: #fbbf24;
 	--ws-status-approval-wash: rgba(245, 158, 11, 0.12);
 	--ws-status-input: #fbbf24;
 	--ws-status-input-wash: rgba(245, 158, 11, 0.12);
@@ -1411,6 +1481,20 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	overflow: hidden;
 }
 
+/* A command on its own line takes the page's own colours, where code panes stay dark. */
+.ws-root .ws-cmd-strip {
+	--hk-code-bg: var(--ws-surface-subtle);
+	--hk-code-border: var(--ws-border-soft);
+	--hk-code-text: var(--ws-ink);
+	--hk-code-comment: var(--ws-ink-3);
+	--hk-code-keyword: var(--ws-ink-2);
+	--hk-code-fn: var(--ws-ink);
+	--hk-code-key: var(--ws-ink-2);
+	--hk-code-string: var(--ws-ink-2);
+	--hk-code-number: var(--ws-ink);
+	--hk-code-punct: var(--ws-ink-2);
+}
+
 .ws-root .ws-code-block pre,
 .ws-root pre.ws-code-pre {
 	margin: 0;
@@ -1610,6 +1694,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 .ws-root .ws-xterm-host {
 	background: var(--ws-term-bg);
 	color: var(--ws-term-fg);
+	font-family: var(--hk-font-mono);
 	height: 100%;
 	width: 100%;
 	overflow: hidden;
@@ -1623,6 +1708,10 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 .ws-root .ws-xterm-host .xterm-viewport {
 	background-color: var(--ws-term-bg) !important;
 	overflow-y: auto !important;
+}
+
+.ws-root .ws-xterm-host .xterm-scrollable-element > .scrollbar > .slider {
+	border-radius: var(--ws-radius-pill);
 }
 
 .ws-root .ws-xterm-host .xterm-screen {
@@ -3472,5 +3561,56 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	.ws-root .ws-bulk-pop,
 	.ws-root .ws-bulk-drop-badge {
 		animation: none;
+	}
+}
+
+/* ---------- Shell heads: one icon button for every pane head (DECISIONS I-2346) ---------- */
+
+.ws-root .ws-head-btn {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: var(--ws-head-btn);
+	height: var(--ws-head-btn);
+	flex: none;
+	box-sizing: border-box;
+	padding: 0;
+	border: 1px solid transparent;
+	border-radius: var(--ws-radius-btn-sm, 6px);
+	background: transparent;
+	color: var(--ws-ink-2);
+	font: inherit;
+	text-decoration: none;
+	cursor: pointer;
+	transition:
+		background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+		color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+.ws-root .ws-head-btn:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+.ws-root .ws-head-btn.is-on {
+	background: var(--ws-surface-muted);
+	border-color: var(--ws-border-soft);
+	color: var(--ws-ink);
+}
+.ws-root .ws-head-btn:focus-visible {
+	outline: none;
+	box-shadow: var(--ws-focus-ring);
+}
+@media (hover: hover) and (pointer: fine) {
+	.ws-root .ws-head-btn:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+}
+/* A phone keeps the button's drawn size and widens its touch area to 44px. */
+@media (pointer: coarse), (max-width: 767.98px) {
+	.ws-root .ws-head-btn::after {
+		content: '';
+		position: absolute;
+		inset: -8px;
 	}
 }

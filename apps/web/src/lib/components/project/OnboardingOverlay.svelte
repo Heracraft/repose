@@ -29,7 +29,13 @@
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import Dialog from '$lib/components/Dialog.svelte';
-	import { detectDesktopOs, type ClientUaSource, type DesktopOs } from '$lib/desktopDownload';
+	import {
+		canRefineDesktopOs,
+		detectDesktopOs,
+		readClientUaSource,
+		refineDesktopOs,
+		type DesktopOs
+	} from '$lib/desktopDownload';
 	import CommandList from '$lib/hk/CommandList.svelte';
 	import { INSTALL_COMMAND } from '$lib/links';
 	import OnboardingTerminal from './OnboardingTerminal.svelte';
@@ -81,17 +87,30 @@
 	let detectedOs = $state<DesktopOs | undefined>(undefined);
 	onMount(() => {
 		if (typeof navigator === 'undefined') return;
-		detectedOs = detectDesktopOs(navigator as unknown as ClientUaSource);
+		const src = readClientUaSource();
+		const syncOs = detectDesktopOs(src);
+		if (syncOs === 'other' || !canRefineDesktopOs(src)) {
+			detectedOs = syncOs;
+			return;
+		}
+		let cancelled = false;
+		void refineDesktopOs(src).then((refined) => {
+			if (!cancelled) detectedOs = refined;
+		});
+		return () => {
+			cancelled = true;
+		};
 	});
 
-	let activeOs = $derived<DesktopOs>(desktopOs ?? detectedOs ?? 'macos-arm64');
+	let effectiveOs = $derived<DesktopOs | undefined>(desktopOs ?? detectedOs);
 	// Only nudge toward Repose Desktop on platforms with a native build (macOS and Linux x64).
-	// Mobile and Windows visitors stay in the browser with no dead-end download button.
-	let desktopSupported = $derived(activeOs !== 'other');
+	// Fail closed until detection resolves so mobile, tablet, Windows, ChromeOS, and ARM Linux
+	// visitors stay in the browser with no dead-end download button or flash.
+	let desktopSupported = $derived(effectiveOs !== undefined && effectiveOs !== 'other');
 	let desktopCtaLabel = $derived(
-		activeOs === 'linux-x64'
+		effectiveOs === 'linux-x64'
 			? 'Install for Linux'
-			: activeOs === 'macos-arm64' || activeOs === 'macos-x64'
+			: effectiveOs === 'macos-arm64' || effectiveOs === 'macos-x64'
 				? 'Download for Mac'
 				: 'Download Desktop'
 	);
