@@ -38,10 +38,11 @@ func TestTriggerHeadless(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Omitted means false, and the response always carries the key.
+	// On a base older than headlessMinBase, omitted headless falls back to
+	// interactive (false) so legacy machines keep working (I-2771).
 	r := e.do(t, tok, "POST", path, map[string]any{"name": "sweep", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md"})
 	if r.status != 201 || r.body["headless"] != false {
-		t.Fatalf("add without headless: %d %s", r.status, r.raw)
+		t.Fatalf("add without headless on old base: %d %s", r.status, r.raw)
 	}
 
 	// headlessMinBase empty: every base is refused, with needs "".
@@ -105,5 +106,20 @@ func TestTriggerHeadless(t *testing.T) {
 	// Turning it off on the same request is fine.
 	if r := e.do(t, tok, "POST", path, map[string]any{"name": "sweep", "agent": "agy", "headless": false}); r.status != 200 {
 		t.Fatalf("agy with headless off: %d %s", r.status, r.raw)
+	}
+	// On a modern base with agy as project default, omitting headless
+	// auto-defaults to interactive (false) instead of failing (I-2771).
+	r = e.do(t, tok, "POST", path, map[string]any{"name": "agy-def", "kind": "schedule", "spec": "daily 05:00", "prompt_path": "p.md"})
+	if r.status != 201 || r.body["headless"] != false {
+		t.Fatalf("agy default with omitted headless: %d %s", r.status, r.raw)
+	}
+	// Switching project default back to claude: new triggers default to
+	// headless=true (non-interactive) when omitted (I-2771).
+	if _, err := e.h.Pool.Exec(ctx, "update projects set agent_default = 'claude' where id = $1", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	r = e.do(t, tok, "POST", path, map[string]any{"name": "bg-def", "kind": "schedule", "spec": "daily 06:00", "prompt_path": "p.md"})
+	if r.status != 201 || r.body["headless"] != true {
+		t.Fatalf("modern base default headless: %d %s", r.status, r.raw)
 	}
 }

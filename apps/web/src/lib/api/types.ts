@@ -76,8 +76,9 @@ export type ErrorCode =
 	// The account's GitHub mode (DECISIONS I-1872).
 	| 'github_not_connected'
 	| 'github_mode_off'
-	// Hosted workspace proxy & preview refusals (DECISIONS I-2083, I-2087).
+	// Hosted workspace proxy & preview refusals (DECISIONS I-2083, I-2087, I-2764).
 	| 'workspace_unavailable'
+	| 'workspace_dial_failed'
 	| 'workspace_busy'
 	| 'workspace_capacity'
 	| 'workspace_expired'

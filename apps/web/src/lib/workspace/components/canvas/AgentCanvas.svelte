@@ -85,6 +85,13 @@
 		type SearchTurnsResult
 	} from '$lib/workspace/threadSearch';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
+	import {
+		SEPARATOR,
+		contextMenuTarget,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard, menuOrNull } from '$lib/workspace/contextMenuRows';
+	import { markdownContextRows } from '$lib/workspace/markdownContextRows';
 	import type {
 		AgentKind,
 		AttachmentRef,
@@ -465,10 +472,51 @@
 			!wakingState &&
 			!wakeError
 	);
-	let showCenteredWake = $derived(Boolean((wakingState || wakeError) && !thread));
-	let wakeElapsedSec = $derived(
-		wakingState ? Math.max(0, Math.floor((workspaceStore.nowMs - wakingState.startedAt) / 1000)) : 0
+	let stoppedUncachedThread = $derived(
+		!isSplit &&
+			workspaceStore.initialized &&
+			!isDraft &&
+			!loading &&
+			!thread &&
+			!wakingState &&
+			!wakeError &&
+			Boolean(
+				machine &&
+					(machine.state === 'stopped' || machine.state === 'destroyed') &&
+					workspaceStore.activeThreadId
+			)
 	);
+	let showCenteredWake = $derived(
+		Boolean(((wakingState || wakeError) && !thread && !isDraft) || stoppedUncachedThread)
+	);
+	let activeWakeTier = $derived(
+		wakingState?.tier ?? (machine ? workspaceStore.wakingTierFor?.(machine.slug) : undefined)
+	);
+	let activeWakeStartedAt = $derived(
+		wakingState?.startedAt ??
+			(machine ? workspaceStore.wakingStartedAtFor?.(machine.slug) : undefined)
+	);
+	let wakeElapsedSec = $derived(
+		activeWakeStartedAt
+			? Math.max(0, Math.floor((workspaceStore.nowMs - activeWakeStartedAt) / 1000))
+			: 0
+	);
+	let turnWaitingOnWakeTier = $derived.by(() => {
+		if (!thread || thread.status !== 'working') return undefined;
+		const lastTurn = turns[turns.length - 1];
+		if (
+			!lastTurn ||
+			!lastTurn.streaming ||
+			lastTurn.steps.length > 0 ||
+			(lastTurn.assistant_md ?? '').trim().length > 0
+		) {
+			return undefined;
+		}
+		if (activeWakeTier) return activeWakeTier;
+		if (isFrozen) return 'frozen' as const;
+		if (isPaused) return 'paused' as const;
+		return undefined;
+	});
 	let isStartCanvas = $derived(
 		!isSplit &&
 			workspaceStore.initialized &&
@@ -1717,6 +1765,234 @@
 		}
 	}
 
+	// Right-click menus (contextMenu.svelte.ts). One target on the timeline answers
+	// for the rendered markdown and for the turn under the pointer. A streaming
+	// turn replaces its nodes while the menu is open, so a row keeps the turn's id
+	// and finds the turn again when it runs. Every call passes `threadTarget`, so
+	// the side pane acts on its own thread.
+
+	function findInThisThread(): void {
+		workspaceStore.setFocusedPane(pane);
+		workspaceStore.openFindInThread();
+	}
+
+	const findRow: ContextMenuInput = {
+		type: 'item',
+		id: 'find',
+		label: 'Find in thread',
+		icon: 'search',
+		shortcut: '⌘F',
+		run: findInThisThread
+	};
+
+	function onTurn(turnId: string, act: (turn: Turn, turnIdx: number) => void): () => void {
+		return () => {
+			const idx = turns.findIndex((t) => t.id === turnId);
+			if (idx >= 0) act(turns[idx], idx);
+		};
+	}
+
+	function blankTimelineRows(): ContextMenuInput[] {
+		return [
+			findRow,
+			showJump && {
+				type: 'item',
+				id: 'jump-latest',
+				label: 'Jump to latest',
+				icon: 'arrow-down',
+				run: jumpToLatest
+			},
+			SEPARATOR,
+			{
+				type: 'submenu',
+				id: 'text-size',
+				label: 'Text size',
+				icon: 'zoom-in',
+				items: [
+					{
+						type: 'item',
+						id: 'text-larger',
+						label: 'Larger',
+						shortcut: '⌘⇧+',
+						run: () => void workspaceStore.adjustChatFontSize(1)
+					},
+					{
+						type: 'item',
+						id: 'text-smaller',
+						label: 'Smaller',
+						shortcut: '⌘⇧-',
+						run: () => void workspaceStore.adjustChatFontSize(-1)
+					},
+					{
+						type: 'item',
+						id: 'text-reset',
+						label: 'Reset',
+						shortcut: '⌘⇧0',
+						run: () => void workspaceStore.resetChatFontSize()
+					}
+				]
+			}
+		];
+	}
+
+	function userMessageRows(turn: Turn): ContextMenuInput[] {
+		const prompt = turn.prompt ?? '';
+		const working = thread?.status === 'working';
+		const plain = !turn.system_note && editingTurnId === null;
+		const expanded = Boolean(expandedPrompts[turn.id]);
+		return [
+			Boolean(prompt) && {
+				type: 'item',
+				id: 'copy-message',
+				label: 'Copy message',
+				icon: 'copy',
+				run: () => copyToClipboard(prompt, 'Message copied')
+			},
+			plain &&
+				!working && {
+					type: 'item',
+					id: 'edit-message',
+					label: 'Edit',
+					icon: 'edit',
+					run: onTurn(turn.id, (t) => void beginEditTurn(t))
+				},
+			plain && {
+				type: 'item',
+				id: 'rewind',
+				label: 'Rewind to here',
+				icon: 'history',
+				disabled: working || rewinding,
+				// Opens the dialog that asks first (RewindDialog).
+				run: onTurn(turn.id, (t, idx) => void openRewindDialog(t, idx))
+			},
+			isLongPrompt(prompt) && {
+				type: 'item',
+				id: 'toggle-prompt',
+				label: expanded ? 'Collapse prompt' : 'Show full prompt',
+				icon: expanded ? 'chevron-up' : 'chevron-down',
+				run: () => togglePromptExpand(turn.id)
+			}
+		];
+	}
+
+	function assistantReplyRows(turn: Turn): ContextMenuInput[] {
+		return [
+			Boolean(turn.assistant_md) && {
+				type: 'item',
+				id: 'copy-reply',
+				label: 'Copy reply',
+				icon: 'copy',
+				run: onTurn(turn.id, (t) => copyTurnResponse(t))
+			},
+			Boolean(turn.prompt) &&
+				!turn.system_note && {
+					type: 'item',
+					id: 'branch',
+					label: 'Branch from here',
+					icon: 'fork',
+					disabled: forkingTurnId !== null,
+					run: onTurn(turn.id, (t, idx) => void branchTurn(t, idx))
+				},
+			findRow
+		];
+	}
+
+	function timelineContextMenu(event: MouseEvent, root: Element): ContextMenuInput[] | null {
+		const target =
+			event.target instanceof Element
+				? event.target
+				: event.target instanceof Node
+					? event.target.parentElement
+					: null;
+		if (!target || !thread) return null;
+		// Cards that ask for an answer, the edit box and the plan bar have no menu of ours.
+		if (target.closest('.user-edit-box, .inline-approval-wrap, .plan-handoff-bar')) return null;
+
+		const turnEl = target.closest<HTMLElement>('[data-turn-id]');
+		const turnId = turnEl?.dataset.turnId;
+		const turnIdx = turnId ? turns.findIndex((t) => t.id === turnId) : -1;
+		const turn = turnIdx >= 0 ? turns[turnIdx] : undefined;
+		const pointer = markdownContextRows(event, {
+			root,
+			within: turnEl ?? root,
+			threadTarget
+		});
+
+		let message: ContextMenuInput[];
+		if (!turn) {
+			message = blankTimelineRows();
+		} else if (turn.streaming || (turnIdx === turns.length - 1 && thread.status === 'working')) {
+			message = [findRow];
+		} else if (target.closest('.user-bubble')) {
+			message = userMessageRows(turn);
+		} else if (target.closest('.ws-md, .turn-foot')) {
+			message = assistantReplyRows(turn);
+		} else {
+			message = blankTimelineRows();
+		}
+		return menuOrNull([...pointer, SEPARATOR, ...message]);
+	}
+
+	function attachmentContextMenu(
+		turnAtts: AttachmentRef[],
+		att: AttachmentRef
+	): ContextMenuInput[] | null {
+		const path = att.path ?? '';
+		const copyPath: ContextMenuInput = Boolean(path) && {
+			type: 'item',
+			id: 'copy-path',
+			label: 'Copy path',
+			icon: 'copy',
+			run: () => copyToClipboard(path, 'Path copied')
+		};
+		if (isImageAttachment(att)) {
+			return menuOrNull([
+				{
+					type: 'item',
+					id: 'view-image',
+					label: 'View',
+					icon: 'maximize',
+					run: () => {
+						const focused = document.activeElement;
+						const back = focused instanceof HTMLElement ? focused : scrollEl;
+						if (back) openLightbox(turnAtts, att, back);
+					}
+				},
+				copyPath
+			]);
+		}
+		return menuOrNull([
+			Boolean(path) && {
+				type: 'item',
+				id: 'open-file',
+				label: 'Open',
+				icon: 'file',
+				run: () => workspaceStore.openFile(path)
+			},
+			copyPath
+		]);
+	}
+
+	function queuedContextMenu(item: QueuedMessage): ContextMenuInput[] {
+		return [
+			!manualCompacting && {
+				type: 'item',
+				id: 'send-now',
+				label: 'Send now',
+				icon: 'send',
+				run: () => sendQueuedNow(item)
+			},
+			{ type: 'item', id: 'edit-queued', label: 'Edit', icon: 'edit', run: () => editQueued(item) },
+			{
+				type: 'item',
+				id: 'remove-queued',
+				label: 'Remove',
+				icon: 'x',
+				run: () => removeQueued(item)
+			}
+		];
+	}
+
 	// An agent's held message is the only copy of what it reported: removing it asks first.
 	let pendingHeldRemoval = $state<QueuedMessage | null>(null);
 	$effect(() => {
@@ -1814,30 +2090,34 @@
 				</button>
 			</div>
 		</div>
-	{:else if wakingState}
+	{:else if wakingState || (activeWakeTier && machine)}
+		{@const bannerTier = wakingState?.tier ?? activeWakeTier ?? 'paused'}
+		{@const bannerSlug = wakingState?.slug ?? machine?.slug ?? ''}
 		<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
 			<span class="rest-info">
-				{#if wakingState.tier === 'frozen'}
+				{#if bannerTier === 'frozen'}
 					<Snowflake size={13} />
 				{:else}
 					<WorkMark />
 				{/if}
 				<span class="ws-text-shimmer">
-					{wakingState.tier === 'frozen'
-						? `Thawing ${wakingState.slug} from saved memory…`
-						: `${wakeWords(wakingState.tier).doing} ${wakingState.slug}…`}
+					{bannerTier === 'frozen'
+						? `Thawing ${bannerSlug} from saved memory…`
+						: `${wakeWords(bannerTier).doing} ${bannerSlug}…`}
 				</span>
 				{#if wakeElapsedSec >= 3}
 					<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
 				{/if}
 			</span>
-			<button
-				type="button"
-				class="rest-wake ws-interactive"
-				onclick={() => workspaceStore.cancelWakeView()}
-			>
-				Cancel
-			</button>
+			{#if wakingState}
+				<button
+					type="button"
+					class="rest-wake ws-interactive"
+					onclick={() => workspaceStore.cancelWakeView()}
+				>
+					Cancel
+				</button>
+			{/if}
 		</div>
 	{:else if isStopped && machine}
 		<div class="rest-banner rest-banner--stopped">
@@ -2114,6 +2394,31 @@
 						</button>
 					</div>
 				</section>
+			{:else if stoppedUncachedThread && machine}
+				<section class="wake-card" data-testid="stopped-thread-card">
+					<div class="wake-card-head">
+						<span class="ws-dot-stopped" aria-hidden="true"></span>
+						<h2 class="wake-card-heading">{machine.slug} is stopped</h2>
+					</div>
+					{#if workspaceStore.activeThreadSummary?.title}
+						<p class="wake-card-thread">{workspaceStore.activeThreadSummary.title}</p>
+					{/if}
+					<p class="wake-card-body">
+						This thread is not saved on this device. Start the machine to load it.
+					</p>
+					{#if machine.state === 'stopped'}
+						<div class="wake-card-actions">
+							<button
+								type="button"
+								class="rest-wake rest-wake--primary ws-interactive"
+								disabled={waking}
+								onclick={() => void wakeMachine()}
+							>
+								{waking ? 'Starting…' : 'Start'}
+							</button>
+						</div>
+					{/if}
+				</section>
 			{/if}
 		</div>
 	{:else if isStartCanvas}
@@ -2267,6 +2572,7 @@
 					worktree: thread?.worktree || workspaceStore.activeWorktreePath || undefined
 				}}
 				use:pinOnResize
+				use:contextMenuTarget={{ label: 'Message actions', build: timelineContextMenu }}
 				role="region"
 				aria-label="Thread conversation"
 			>
@@ -2470,6 +2776,10 @@
 																class="user-att-img-btn ws-interactive"
 																class:is-single-img={imageAttCount === 1}
 																aria-label={`View ${att.name}`}
+																use:contextMenuTarget={{
+																	label: 'Attachment actions',
+																	build: () => attachmentContextMenu(turnAtts, att)
+																}}
 																onclick={(e) => openLightbox(turnAtts, att, e.currentTarget)}
 															>
 																<img
@@ -2505,6 +2815,10 @@
 															class="user-att-file ws-interactive"
 															href={attUrl}
 															download={att.name}
+															use:contextMenuTarget={{
+																label: 'Attachment actions',
+																build: () => attachmentContextMenu(turnAtts, att)
+															}}
 															onclick={(e) => handleFileAttachmentClick(e, att)}
 														>
 															<Icons name="file" size={12} />
@@ -2519,6 +2833,10 @@
 															type="button"
 															class="user-att-file ws-interactive"
 															title={`Open ${att.path}`}
+															use:contextMenuTarget={{
+																label: 'Attachment actions',
+																build: () => attachmentContextMenu(turnAtts, att)
+															}}
 															onclick={() => workspaceStore.openFile(att.path!)}
 														>
 															<Icons name="file" size={12} />
@@ -2668,9 +2986,27 @@
 						{/each}
 
 						{#if isTurnActive && !turnPausedForApproval && (holdText || waitingAfterSettledApproval || (turnSegments.length === 0 && !showReply))}
-							<div class="stream-wait">
-								<span class="ws-text-shimmer">Working</span>
-							</div>
+							{#if turnIdx === turns.length - 1 && turnWaitingOnWakeTier}
+								<div
+									class="stream-wait stream-wait--waking"
+									data-testid="turn-waking-status"
+									aria-live="polite"
+								>
+									{#if turnWaitingOnWakeTier === 'frozen'}
+										<Snowflake size={13} />
+									{/if}
+									<span class="ws-text-shimmer">
+										{`${wakeWords(turnWaitingOnWakeTier).doing} ${thread?.machine || machineSlug}…`}
+									</span>
+									{#if wakeElapsedSec >= 3}
+										<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
+									{/if}
+								</div>
+							{:else}
+								<div class="stream-wait">
+									<span class="ws-text-shimmer">Working</span>
+								</div>
+							{/if}
 						{/if}
 
 						{#if loginAgent}
@@ -2895,7 +3231,13 @@
 							<span class="queue-recall-hint">{formatShortcut('⌥↑')} edit latest</span>
 						{/snippet}
 						{#each queue as item (item.id)}
-							<div class="queue-row">
+							<div
+								class="queue-row"
+								use:contextMenuTarget={{
+									label: 'Queued message',
+									build: () => queuedContextMenu(item)
+								}}
+							>
 								<button
 									type="button"
 									class="queue-text ws-interactive"
@@ -2947,7 +3289,9 @@
 					</CollapsibleCard>
 				{/if}
 
-				{@render machineRestBanner()}
+				{#if !turnWaitingOnWakeTier || wakeError}
+					{@render machineRestBanner()}
+				{/if}
 
 				<!-- A closed goal's lead is done: offer a clear Reopen bar in place of the hidden composer. -->
 				{#if !goalClosed}

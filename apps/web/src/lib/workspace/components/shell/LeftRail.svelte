@@ -68,6 +68,7 @@
 	} from '$lib/workspace/sidebarOrg';
 	import {
 		restingHitLabel,
+		restingSearchNote,
 		searchAllThreads,
 		type RestingHitLabel
 	} from '$lib/workspace/crossThreadSearch';
@@ -87,7 +88,18 @@
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { compactSnippetSegments } from '$lib/workspace/threadSearch';
 	import { settleThreadsInBulk, ThreadBulkSelect } from '$lib/workspace/bulkSelect.svelte';
+	import {
+		createRailDragAutoScroller,
+		type DragScrollDirection
+	} from '$lib/workspace/dragAutoScroll';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
+	import {
+		SEPARATOR,
+		contextMenuTarget,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import { menuOrNull } from '$lib/workspace/contextMenuRows';
+	import { goalMenuRows } from '$lib/workspace/goalMenuRows';
 	import type {
 		Goal,
 		LifecycleAction,
@@ -126,6 +138,8 @@
 	let dragOverGroupId = $state<string | null>(null);
 	let draggingGroupId = $state<string | null>(null);
 	let dragOverGroupDrop = $state<{ id: string; position: 'before' | 'after' } | null>(null);
+	let dragScrollDir = $state<DragScrollDirection>(null);
+	let isRailDragging = $derived(draggingThreadKeys.length > 0 || draggingGroupId !== null);
 	let settledExpanded = $state(false);
 	let settledLimit = $state(SETTLED_INITIAL_PAGE);
 	let stoppedExpanded = $state(false);
@@ -174,7 +188,48 @@
 	onDestroy(() => {
 		if (hoverTimer) clearTimeout(hoverTimer);
 		if (landedTimer) clearTimeout(landedTimer);
+		dragAutoScroller.destroy();
 	});
+
+	const dragAutoScroller = createRailDragAutoScroller({
+		getBodyEl: () => railBodyEl,
+		getRailEl: () => railEl,
+		getBottomInset: () => (bulk.active && bulk.count > 0 ? 52 : 0),
+		isDragActive: () => isRailDragging,
+		onDirectionChange: (dir) => {
+			dragScrollDir = dir;
+		}
+	});
+
+	function isSupportedRailDragEvent(e: DragEvent): boolean {
+		if (isRailDragging) return true;
+		const types = e.dataTransfer?.types;
+		if (!types) return false;
+		return (
+			types.includes(THREAD_KEYS_DRAG_MIME) ||
+			types.includes(GROUP_DRAG_MIME) ||
+			types.includes('text/plain')
+		);
+	}
+
+	function stopDragAutoScroll(): void {
+		dragAutoScroller.stop();
+	}
+
+	function handleRailDragOver(e: DragEvent): void {
+		if (!isRailDragging && !isSupportedRailDragEvent(e)) return;
+		// Keep a valid move cursor when scooting past the scroll body into the header/footer.
+		if (isRailDragging) {
+			e.preventDefault();
+			if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+		}
+		dragAutoScroller.updatePointer(e.clientX, e.clientY);
+	}
+
+	function handleWindowDragOver(e: DragEvent): void {
+		if (!isRailDragging) return;
+		dragAutoScroller.updatePointer(e.clientX, e.clientY);
+	}
 
 	function freshOrg(): SidebarOrgState {
 		return workspaceStore.readSidebarOrg(orgState);
@@ -376,20 +431,23 @@
 	let hasMultipleMachines = $derived(workspaceStore.machines.length > 1);
 	let trimmedQuery = $derived(searchQuery.trim().toLowerCase());
 
-	// Threads whose messages contain the filter text, found by what was said in them.
+	// Threads whose messages contain the filter text, plus stopped-machine title
+	// matches omitted from the live sidebar list.
 	interface MessageHit {
 		thread: ThreadSummary;
-		match: ThreadSearchMatch;
+		match: ThreadSearchMatch | null;
 		/** Set when the hit came from this device's cache of a machine that is not running. */
 		resting: RestingHitLabel | null;
 	}
 	let messageHits = $state.raw<MessageHit[]>([]);
+	let messageSearchNote = $state('');
 	let hasMessageHits = $derived(messageHits.length > 0);
 
 	$effect(() => {
 		const q = searchQuery.trim();
 		if (q.length < 2) {
 			messageHits = [];
+			messageSearchNote = '';
 			return;
 		}
 		const controller = new AbortController();
@@ -397,17 +455,28 @@
 			searchAllThreads({ q, limit: 12 }, controller.signal)
 				.then((res) => {
 					if (controller.signal.aborted) return;
+					const listedKeys = new Set(workspaceStore.threads.map((t) => threadKeyOf(t)));
 					const hits: MessageHit[] = [];
 					for (const result of res.results) {
-						const match = result.matches.find((m) => m.source !== 'title');
-						if (match) {
-							hits.push({ thread: result.thread, match, resting: restingHitLabel(result) });
+						const bodyMatch = result.matches.find((m) => m.source !== 'title');
+						if (bodyMatch) {
+							hits.push({ thread: result.thread, match: bodyMatch, resting: restingHitLabel(result) });
+						} else if (result.title_match && !listedKeys.has(threadKeyOf(result.thread))) {
+							hits.push({
+								thread: result.thread,
+								match: result.matches[0] ?? null,
+								resting: restingHitLabel(result)
+							});
 						}
 					}
 					messageHits = hits;
+					messageSearchNote = restingSearchNote(res);
 				})
 				.catch(() => {
-					if (!controller.signal.aborted) messageHits = [];
+					if (!controller.signal.aborted) {
+						messageHits = [];
+						messageSearchNote = '';
+					}
 				});
 		}, 200);
 		return () => {
@@ -416,14 +485,18 @@
 		};
 	});
 
-	function handleOpenMessageHit(thread: ThreadSummary, match: ThreadSearchMatch): void {
+	function handleOpenMessageHit(thread: ThreadSummary, match: ThreadSearchMatch | null): void {
 		closeMenus();
 		clearHoverCard();
-		void workspaceStore.jumpToThreadSearchMatch(thread.machine, thread.id, {
-			query: searchQuery.trim(),
-			turnId: match.turn_id,
-			stepId: match.step_id
-		});
+		if (!match || match.source === 'title') {
+			void workspaceStore.selectThread(thread.machine, thread.id);
+		} else {
+			void workspaceStore.jumpToThreadSearchMatch(thread.machine, thread.id, {
+				query: searchQuery.trim(),
+				turnId: match.turn_id,
+				stepId: match.step_id
+			});
+		}
 		onSelect?.();
 	}
 
@@ -1672,6 +1745,7 @@
 		draggingThreadKeys = [];
 		dragOverGroupId = null;
 		threadDrop = null;
+		stopDragAutoScroll();
 	}
 
 	/** The keys a drop carries: the drag this rail started, else what the event holds. */
@@ -1741,6 +1815,7 @@
 		targetKey: string,
 		list: ThreadSummary[] | undefined
 	): void {
+		stopDragAutoScroll();
 		const draggedKey = draggingThreadKey;
 		const where =
 			threadDrop?.key === targetKey ? threadDrop.where : computeGroupDropPosition(e, e.currentTarget);
@@ -1785,10 +1860,12 @@
 	function handleGroupHeaderDragEnd(): void {
 		draggingGroupId = null;
 		dragOverGroupDrop = null;
+		stopDragAutoScroll();
 	}
 
 	function handleGroupHeaderDrop(e: DragEvent, targetId: string): void {
 		e.preventDefault();
+		stopDragAutoScroll();
 		const sourceId =
 			draggingGroupId || e.dataTransfer?.getData(GROUP_DRAG_MIME)?.trim() || '';
 		const position =
@@ -1859,6 +1936,7 @@
 	}
 
 	function handleGroupDrop(e: DragEvent, targetId: string): void {
+		stopDragAutoScroll();
 		if (isGroupDragEvent(e)) {
 			if (targetId !== UNGROUPED_DROP_ID) {
 				handleGroupHeaderDrop(e, targetId);
@@ -2421,11 +2499,505 @@
 			node.select();
 		});
 	}
+	// Right-click menus (contextMenu.svelte.ts). A builder runs at the click,
+	// closes the rail's own "..." menus first, and calls the handlers above, so a
+	// row here does what the same row of the "..." menu does.
+
+	function moveToGroupRows(
+		currentGroupId: string | undefined,
+		onMove: (groupId: string | null) => void,
+		onNew: () => void,
+		showRemove: boolean,
+		disabled = false
+	): ContextMenuInput {
+		return {
+			type: 'submenu',
+			id: 'move-to-group',
+			label: 'Move to group',
+			icon: 'folder-input',
+			disabled,
+			items: [
+				...menuGroups.map(
+					(grp): ContextMenuInput => ({
+						type: 'item',
+						id: `group-${grp.id}`,
+						label: groupDisplayName(grp),
+						checked: currentGroupId === grp.id,
+						run: () => onMove(grp.id)
+					})
+				),
+				SEPARATOR,
+				// The groups are checked rows, so no row here has an icon: one column, one meaning.
+				showRemove && {
+					type: 'item',
+					id: 'remove-from-group',
+					label: 'Remove from group',
+					run: () => onMove(null)
+				},
+				{ type: 'item', id: 'new-group', label: 'New group', run: onNew }
+			]
+		};
+	}
+
+	/** Select mode: the menu acts on the checked rows. A right-click on an unchecked row checks it first. */
+	function bulkContextMenu(key: string): ContextMenuInput[] | null {
+		const selectable = bulkSelectable.some((t) => threadKeyOf(t) === key);
+		if (selectable && !bulk.isSelected(key)) bulk.toggle(key);
+		const count = bulk.count;
+		if (count === 0) return null;
+		const busy = bulk.busy !== null;
+		const reopen = bulk.settleAction === 'reopen';
+		return [
+			{ type: 'header', label: `${count} selected` },
+			{
+				type: 'item',
+				id: 'bulk-settle',
+				label: reopen ? 'Reopen' : 'Mark done',
+				icon: reopen ? 'undo' : 'check',
+				disabled: busy,
+				run: () => bulk.settleSelected()
+			},
+			moveToGroupRows(
+				undefined,
+				(groupId) => bulk.moveToGroup(groupId),
+				() => bulk.createGroupFromSelection(),
+				bulk.anyGrouped,
+				busy
+			),
+			SEPARATOR,
+			{
+				type: 'item',
+				id: 'bulk-deselect',
+				label: 'Deselect',
+				icon: 'minus',
+				disabled: busy,
+				run: () => bulk.clear()
+			},
+			{
+				type: 'item',
+				id: 'bulk-cancel',
+				label: 'Cancel',
+				icon: 'x',
+				disabled: busy,
+				run: () => bulk.exit()
+			},
+			{
+				type: 'item',
+				id: 'bulk-delete',
+				label: 'Delete',
+				icon: 'trash',
+				danger: true,
+				disabled: busy,
+				run: () => bulk.requestDelete()
+			}
+		];
+	}
+
+	function threadContextMenu(
+		thread: ThreadSummary,
+		opts: { nested?: boolean }
+	): ContextMenuInput[] | 'native' | null {
+		closeMenus();
+		clearHoverCard();
+		const key = threadKeyOf(thread);
+		// The rename field keeps the browser's menu; the rest of the row has none while it shows.
+		if (renamingThreadKey === key) return null;
+		const nested = Boolean(opts.nested);
+		const resting = workspaceStore.isThreadCachedResting(thread);
+		// A bulk action is running: every row of the selection's menu is off, and the rail's own
+		// menu must not answer in its place (New thread, Group by) while the rows hold still.
+		if (bulk.active && bulk.busy) return 'native';
+		if (bulk.active) return resting ? null : bulkContextMenu(key);
+
+		const currentGroup = findGroupForThread(orgState.groups, key);
+		const moveToGroup =
+			!nested &&
+			moveToGroupRows(
+				currentGroup?.id,
+				(groupId) => handleMoveThreadToGroup(key, groupId),
+				() => handleCreateGroupWithThread(thread),
+				Boolean(currentGroup)
+			);
+		const openParent: ContextMenuInput = nested &&
+			Boolean(thread.parent_thread_id) && {
+				type: 'item',
+				id: 'open-parent',
+				label: 'Open parent thread',
+				icon: 'arrow-up',
+				run: () => openParentOfSubagent(thread)
+			};
+
+		if (resting) {
+			return menuOrNull([
+				{
+					type: 'item',
+					id: 'wake-open',
+					label: `${machineWakeWords(machineBySlug(thread.machine)).verb} & open`,
+					icon: 'play',
+					run: () => handleSelectThread(thread)
+				},
+				openParent,
+				moveToGroup
+			]);
+		}
+
+		const isCentre =
+			thread.machine === workspaceStore.activeMachineSlug &&
+			thread.id === workspaceStore.activeThreadId;
+		const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id);
+		const idleChildCount = nested ? 0 : idleSubagentsOf(key).length;
+		const threadGoal = workspaceStore.goalFor(thread.id);
+		return [
+			isWorkspaceFeatureEnabled('nestedThreadSplit') &&
+				!isCentre && {
+					type: 'item',
+					id: 'open-split',
+					label: 'Open in split',
+					icon: 'thread-side',
+					run: () => workspaceStore.openSideThread(thread.machine, thread.id, { pin: true })
+				},
+			openParent,
+			!nested && {
+				type: 'item',
+				id: 'select',
+				label: 'Select',
+				icon: 'check-square',
+				run: () => bulk.enter(key)
+			},
+			SEPARATOR,
+			{
+				type: 'item',
+				id: 'rename',
+				label: 'Rename',
+				icon: 'rename',
+				shortcut: 'F2',
+				run: () => beginRename(thread)
+			},
+			(thread.turn_count ?? 0) > 0 && {
+				type: 'item',
+				id: 'retitle',
+				label: 'Regenerate title',
+				icon: 'refresh',
+				disabled: regenerating,
+				run: () => regenerateTitle(thread)
+			},
+			!nested && {
+				type: 'item',
+				id: 'pin',
+				label: thread.pinned ? 'Unpin' : 'Pin',
+				icon: 'pin',
+				run: () => togglePin(thread)
+			},
+			{
+				type: 'item',
+				id: 'subscribe',
+				label: thread.subscribed ? 'Unsubscribe' : 'Subscribe',
+				icon: thread.subscribed ? 'bell-off' : 'bell',
+				run: () => toggleSubscribed(thread)
+			},
+			{
+				type: 'item',
+				id: 'settle',
+				label: thread.settled ? 'Reopen' : 'Mark done',
+				icon: thread.settled ? 'undo' : 'check',
+				run: () => toggleSettle(thread)
+			},
+			idleChildCount > 0 && {
+				type: 'item',
+				id: 'clear-subagents',
+				label: 'Clear finished subagents',
+				icon: 'check-check',
+				detail: String(idleChildCount),
+				run: () => clearFinishedSubagents(thread)
+			},
+			SEPARATOR,
+			threadGoal
+				? {
+						type: 'item',
+						id: 'open-goal',
+						label: 'Open goal',
+						icon: 'flag',
+						run: () => openGoal(threadGoal)
+					}
+				: !nested &&
+					!thread.settled &&
+					workspaceStore.goalsSupportedOn(thread.machine) && {
+						type: 'item',
+						id: 'start-goal',
+						label: 'Give it a goal',
+						icon: 'flag',
+						run: () => startGoal({ thread })
+					},
+			moveToGroup,
+			{
+				type: 'item',
+				id: 'delete',
+				label: 'Delete',
+				icon: 'trash',
+				danger: true,
+				run: () => requestDeleteThread(thread)
+			}
+		];
+	}
+
+	function commitGroupChange(change: (state: SidebarOrgState) => SidebarOrgState): void {
+		const current = freshOrg();
+		const next = change(current);
+		if (next !== current) commitOrg(next);
+	}
+
+	/** A plain group's header. A group that carries a goal gets the goal's menu. */
+	function groupContextMenu(group: ThreadGroup, threads: ThreadSummary[]): ContextMenuInput[] | null {
+		closeMenus();
+		clearHoverCard();
+		if (renamingGroupId === group.id) return null;
+		return [
+			{
+				type: 'item',
+				id: 'new-thread',
+				label: 'New thread',
+				icon: 'square-pen',
+				run: () => handleNewThreadInGroup(group, threads)
+			},
+			canStartGoal && {
+				type: 'item',
+				id: 'start-goal',
+				label: 'Give it a goal',
+				icon: 'flag',
+				run: () => startGoal({ groupId: group.id })
+			},
+			SEPARATOR,
+			{
+				type: 'item',
+				id: 'rename',
+				label: 'Rename',
+				icon: 'rename',
+				shortcut: 'F2',
+				run: () => beginRenameGroup(group)
+			},
+			{
+				type: 'item',
+				id: 'pin',
+				label: group.pinned ? 'Unpin' : 'Pin',
+				icon: 'pin',
+				run: () => commitGroupChange((state) => toggleGroupPinned(state, group.id))
+			},
+			{
+				type: 'item',
+				id: 'move-up',
+				label: 'Move up',
+				icon: 'arrow-up',
+				disabled: !canMoveGroup(group.id, -1),
+				run: () => commitGroupChange((state) => moveGroupByStep(state, group.id, -1))
+			},
+			{
+				type: 'item',
+				id: 'move-down',
+				label: 'Move down',
+				icon: 'arrow-down',
+				disabled: !canMoveGroup(group.id, 1),
+				run: () => commitGroupChange((state) => moveGroupByStep(state, group.id, 1))
+			},
+			threads.length > 0 && {
+				type: 'item',
+				id: 'settle-all',
+				label: 'Mark all done',
+				icon: 'check-check',
+				run: () => settleGroupThreads(group)
+			},
+			{
+				type: 'item',
+				id: 'ungroup',
+				label: 'Ungroup',
+				icon: 'x',
+				danger: true,
+				run: () => handleUngroup(group)
+			}
+		];
+	}
+
+	function goalContextMenu(
+		goal: Goal,
+		group: ThreadGroup | undefined,
+		isOpen: boolean
+	): ContextMenuInput[] | null {
+		closeMenus();
+		clearHoverCard();
+		if (group && renamingGroupId === group.id) return null;
+		return goalMenuRows(goal, {
+			omitOpen: isOpen,
+			onRename: group ? () => beginRenameGroup(group) : undefined
+		});
+	}
+
+	function machineContextMenu(machine: Machine): ContextMenuInput[] {
+		closeMenus();
+		clearHoverCard();
+		const frozen = isMachineFrozen(machine);
+		const paused = isMachinePaused(machine);
+		const awake = machine.state === 'running' && !frozen && !paused;
+		const powered = awake && !machine.is_local;
+		return [
+			{
+				type: 'item',
+				id: 'new-thread',
+				label: 'New thread',
+				icon: 'square-pen',
+				run: () => handleNewThread(machine.slug)
+			},
+			awake && {
+				type: 'item',
+				id: 'open-preview',
+				label: 'Open preview',
+				icon: 'globe',
+				run: () => handleOpenPreview(machine.slug)
+			},
+			{
+				type: 'item',
+				id: 'inspect',
+				label: 'Inspect machine',
+				icon: 'cpu',
+				run: () => handleInspectMachine(machine.slug)
+			},
+			{
+				type: 'item',
+				id: 'copy-ssh',
+				label: 'Copy SSH command',
+				icon: 'copy',
+				run: () => handleCopySsh(machine.slug)
+			},
+			SEPARATOR,
+			(frozen || paused) && {
+				type: 'item',
+				id: 'wake',
+				label: machineWakeWords(machine).verb,
+				icon: 'play',
+				run: () => handleMachineLifecycle(machine, 'wake')
+			},
+			isMachineStopped(machine) && {
+				type: 'item',
+				id: 'start',
+				label: 'Start',
+				icon: 'play',
+				run: () => handleMachineLifecycle(machine, 'start')
+			},
+			powered && {
+				type: 'item',
+				id: 'pause',
+				label: 'Pause',
+				icon: 'pause',
+				run: () => handleMachineLifecycle(machine, 'pause')
+			},
+			powered && {
+				type: 'item',
+				id: 'freeze',
+				label: 'Freeze',
+				icon: 'snowflake',
+				run: () => handleMachineLifecycle(machine, 'freeze')
+			},
+			powered && {
+				type: 'item',
+				id: 'shutdown',
+				label: 'Shut down',
+				icon: 'power',
+				danger: true,
+				run: () => requestShutdownMachine(machine)
+			}
+		];
+	}
+
+	/** Blank rail space, and every rail row with no menu of its own. */
+	function sidebarContextMenu(): ContextMenuInput[] {
+		closeMenus();
+		clearHoverCard();
+		const mode = workspaceStore.railGroupMode;
+		const groupBy = (id: RailGroupMode, label: string): ContextMenuInput => ({
+			type: 'item',
+			id: `group-by-${id}`,
+			label,
+			checked: mode === id,
+			run: () => setOrgMode(id)
+		});
+		return [
+			{
+				type: 'item',
+				id: 'new-thread',
+				label: 'New thread',
+				icon: 'square-pen',
+				shortcut: '⌥⇧N',
+				run: () => handleNewThread()
+			},
+			{
+				type: 'item',
+				id: 'new-group',
+				label: 'New group',
+				icon: 'folder-plus',
+				run: () => startCreateGroup()
+			},
+			canStartGoal && {
+				type: 'item',
+				id: 'new-goal',
+				label: 'New goal',
+				icon: 'flag',
+				run: () => startGoal()
+			},
+			{
+				type: 'item',
+				id: 'new-machine',
+				label: 'New machine',
+				icon: 'server',
+				run: () => {
+					workspaceStore.newMachineModalOpen = true;
+				}
+			},
+			SEPARATOR,
+			{
+				type: 'submenu',
+				id: 'group-by',
+				label: 'Group by',
+				icon: 'layers',
+				items: [
+					groupBy('machine', 'Machine'),
+					groupBy('groups', 'Groups'),
+					groupBy('recent', 'Recent')
+				]
+			},
+			// In Select mode the same row leaves it, and says so.
+			bulk.active
+				? {
+						type: 'item',
+						id: 'select-threads',
+						label: 'Cancel selection',
+						icon: 'x',
+						disabled: bulk.busy !== null,
+						run: () => toggleSelectMode()
+					}
+				: {
+						type: 'item',
+						id: 'select-threads',
+						label: 'Select threads',
+						icon: 'check-square',
+						run: () => toggleSelectMode()
+					},
+			{
+				type: 'item',
+				id: 'refresh',
+				label: 'Refresh',
+				icon: 'refresh',
+				disabled: workspaceStore.refreshing,
+				run: () => workspaceStore.refreshAll(true)
+			}
+		];
+	}
 </script>
 
 <svelte:window
 	onpointerdown={handleWindowPointerDown}
 	onclick={handleWindowClick}
+	ondragover={handleWindowDragOver}
+	ondrop={stopDragAutoScroll}
+	ondragend={stopDragAutoScroll}
+	onblur={stopDragAutoScroll}
 	ononline={() => {
 		browserOffline = false;
 	}}
@@ -2549,6 +3121,10 @@
 		tabindex="0"
 		aria-pressed={selecting && !isRestingThread ? bulkSelected : undefined}
 		aria-disabled={selecting && isRestingThread ? true : undefined}
+		use:contextMenuTarget={{
+			label: 'Thread actions',
+			build: () => threadContextMenu(thread, { nested: opts.nested })
+		}}
 		title={selecting && isRestingThread ? `${machineWakeWords(machineBySlug(thread.machine)).verb} the machine to manage its threads` : undefined}
 		onfocus={() => {
 			railHasFocus = true;
@@ -3069,6 +3645,10 @@
 			aria-current={item.isOpen ? 'page' : undefined}
 			data-nav-id={navId}
 			data-testid="rail-goal-row"
+			use:contextMenuTarget={{
+				label: 'Goal actions',
+				build: () => goalContextMenu(goal, item.group, item.isOpen)
+			}}
 			role="button"
 			tabindex="0"
 			aria-expanded={item.hasRows ? !item.collapsed : undefined}
@@ -3216,6 +3796,10 @@
 			class:has-menu-open={isMenuOpen}
 			class:is-stopped={stopped}
 			data-nav-id={navId}
+			use:contextMenuTarget={{
+				label: 'Machine actions',
+				build: () => machineContextMenu(machine)
+			}}
 			role="button"
 			tabindex="0"
 			aria-expanded={mSlice.totalCount > 0 ? !collapsed : undefined}
@@ -3429,7 +4013,12 @@
 	</section>
 {/snippet}
 
-<aside class="rail" bind:this={railEl} aria-label="Workspace navigation">
+<aside
+	class="rail"
+	bind:this={railEl}
+	aria-label="Workspace navigation"
+	ondragover={handleRailDragOver}
+>
 	<div class="rail-brand">
 		<!-- eslint-disable svelte/no-navigation-without-resolve -- both branches call resolve() -->
 		<a
@@ -3699,13 +4288,24 @@
 		</div>
 	{/if}
 
-	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-	<div
-		class="rail-body ws-scroll"
-		class:has-bulk-bar={bulk.active && bulk.count > 0}
-		bind:this={railBodyEl}
+	<div class="rail-body-wrap">
+		{#if dragScrollDir === 'up'}
+			<div
+				class="rail-drag-scroll-cue rail-drag-scroll-cue--top"
+				aria-hidden="true"
+				data-testid="rail-drag-scroll-up"
+			>
+				<Icons name="chevron-up" size={12} />
+			</div>
+		{/if}
+		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+		<div
+			class="rail-body ws-scroll"
+			class:has-bulk-bar={bulk.active && bulk.count > 0}
+			bind:this={railBodyEl}
 		role="region"
 		aria-label="Threads"
+		use:contextMenuTarget={{ label: 'Sidebar', build: sidebarContextMenu }}
 		onscroll={clearHoverCard}
 		onfocusin={(e) => {
 			railHasFocus = true;
@@ -3768,35 +4368,44 @@
 			</section>
 		{/if}
 
-		{#if hasMessageHits}
+		{#if hasMessageHits || (trimmedQuery.length >= 2 && messageSearchNote)}
 			<section class="rail-section">
-				<div class="rail-sec-head">
-					<span class="rail-sec-label">In messages</span>
-				</div>
-				{#each messageHits as hit (threadKeyOf(hit.thread))}
-					<button
-						type="button"
-						class="rail-msg-row ws-interactive"
-						onclick={() => handleOpenMessageHit(hit.thread, hit.match)}
-					>
-						<span class="rail-msg-top">
-							<span class="rail-msg-title">{hit.thread.title || 'Untitled thread'}</span>
-							{#if hit.resting}
-								<span class="rail-msg-state">
-									{#if hit.resting === 'Frozen'}
-										<span class="rail-ice"><Snowflake size={11} /></span>
-									{/if}
-									{hit.resting}
+				{#if hasMessageHits}
+					<div class="rail-sec-head">
+						<span class="rail-sec-label">In messages</span>
+					</div>
+					{#each messageHits as hit (threadKeyOf(hit.thread))}
+						<button
+							type="button"
+							class="rail-msg-row ws-interactive"
+							onclick={() => handleOpenMessageHit(hit.thread, hit.match)}
+						>
+							<span class="rail-msg-top">
+								<span class="rail-msg-title">{hit.thread.title || 'Untitled thread'}</span>
+								{#if hit.resting}
+									<span class="rail-msg-state">
+										{#if hit.resting === 'Frozen'}
+											<span class="rail-ice"><Snowflake size={11} /></span>
+										{/if}
+										{hit.resting}
+									</span>
+								{/if}
+							</span>
+							{#if hit.match && hit.match.source !== 'title'}
+								<span class="rail-msg-snippet">
+									{#each compactSnippetSegments(hit.match.snippet, hit.match.match_start, hit.match.match_end, 14) as part, i (i)}
+										{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
+									{/each}
 								</span>
+							{:else if hasMultipleMachines}
+								<span class="rail-msg-snippet">{hit.thread.machine}</span>
 							{/if}
-						</span>
-						<span class="rail-msg-snippet">
-							{#each compactSnippetSegments(hit.match.snippet, hit.match.match_start, hit.match.match_end, 14) as part, i (i)}
-								{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
-							{/each}
-						</span>
-					</button>
-				{/each}
+						</button>
+					{/each}
+				{/if}
+				{#if trimmedQuery.length >= 2 && messageSearchNote}
+					<p class="rail-search-note" role="status">{messageSearchNote}</p>
+				{/if}
 			</section>
 		{/if}
 
@@ -3958,6 +4567,13 @@
 								aria-current={sec.isOpen ? 'page' : undefined}
 								data-nav-id={navId}
 								data-testid={goal ? 'rail-goal-row' : undefined}
+								use:contextMenuTarget={{
+									label: goal ? 'Goal actions' : 'Group actions',
+									build: () =>
+										goal
+											? goalContextMenu(goal, sec.group, sec.isOpen)
+											: groupContextMenu(sec.group, sec.threads)
+								}}
 								draggable={!isRenaming && !isMenuOpen && !bulk.active}
 								role="button"
 								tabindex="0"
@@ -4404,6 +5020,17 @@
 			</section>
 		{/if}
 	</div>
+		{#if dragScrollDir === 'down'}
+			<div
+				class="rail-drag-scroll-cue rail-drag-scroll-cue--bottom"
+				class:has-bulk-bar={bulk.active && bulk.count > 0}
+				aria-hidden="true"
+				data-testid="rail-drag-scroll-down"
+			>
+				<Icons name="chevron-down" size={12} />
+			</div>
+		{/if}
+	</div>
 
 	<BulkActionBar {bulk} groups={bulkMenuGroups} />
 
@@ -4745,6 +5372,14 @@
 	}
 
 	/* Scroll body */
+	.rail-body-wrap {
+		position: relative;
+		flex: 1;
+		min-height: 0;
+		display: flex;
+		flex-direction: column;
+	}
+
 	.rail-body {
 		flex: 1;
 		min-height: 0;
@@ -4752,6 +5387,36 @@
 		overflow-x: hidden;
 		overscroll-behavior: contain;
 		padding: 8px 8px 16px;
+	}
+
+	.rail-drag-scroll-cue {
+		position: absolute;
+		left: 50%;
+		transform: translateX(-50%);
+		z-index: 25;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 32px;
+		height: 18px;
+		border-radius: var(--ws-radius-pill);
+		border: 1px solid var(--ws-border-soft);
+		background: var(--ws-pop-bg);
+		color: var(--ws-ink-2);
+		box-shadow: var(--ws-pop-shadow);
+		pointer-events: none;
+	}
+
+	.rail-drag-scroll-cue--top {
+		top: 6px;
+	}
+
+	.rail-drag-scroll-cue--bottom {
+		bottom: 8px;
+	}
+
+	.rail-drag-scroll-cue--bottom.has-bulk-bar {
+		bottom: 58px;
 	}
 
 	.rail-section {
@@ -4856,6 +5521,12 @@
 		margin-left: auto;
 		font-size: var(--ws-text-xs);
 		line-height: 16px;
+		color: var(--ws-ink-3);
+	}
+	.rail-search-note {
+		margin: 4px 9px 2px;
+		font-size: var(--ws-text-xs);
+		line-height: 15px;
 		color: var(--ws-ink-3);
 	}
 	.rail-msg-title {

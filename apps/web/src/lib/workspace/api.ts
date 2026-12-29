@@ -17,6 +17,7 @@ import {
 	mintHostedBrowserViewUrl,
 	parseWorkspaceErrorBody,
 	projectToMachine,
+	rememberHostedTriggers,
 	resolveHostedTriggerName,
 	restartHostedMachine,
 	runHostedLifecycle,
@@ -40,6 +41,7 @@ import type {
 	AttachmentRef,
 	BatchThreadAction,
 	BatchThreadsResponse,
+	BrowserStatusResponse,
 	BrowserTab,
 	BrowserTabActionRequest,
 	BrowserTabsResponse,
@@ -67,7 +69,9 @@ import type {
 	GitStageAction,
 	GitState,
 	Goal,
+	GoalCheck,
 	GoalContext,
+	GoalPolicy,
 	GoalWorkers,
 	GoalStepState,
 	HealthResponse,
@@ -111,6 +115,7 @@ import type {
 	Turn,
 	UpdateThreadRequest,
 	UpdateTriggerRequest,
+	WakeGoalResult,
 	WorkspaceEvent
 } from './types';
 
@@ -326,7 +331,11 @@ export class WorkspaceApiError extends Error {
 }
 
 export function isWorkspaceUnavailableError(err: unknown): err is WorkspaceApiError {
-	return err instanceof WorkspaceApiError && err.code === 'workspace_unavailable';
+	return (
+		err instanceof WorkspaceApiError &&
+		err.code === 'workspace_unavailable' &&
+		err.status === 503
+	);
 }
 
 const API_BASE = '/api/v1';
@@ -1171,7 +1180,7 @@ export async function listThreads(
 		const projects = workspaceMode
 			.listRegisteredProjects()
 			.filter((p) => p.state === 'running' && !p.resting)
-			.slice(0, 6);
+			.slice(0, 12);
 		if (projects.length === 0) {
 			return { threads: [], queried_machines: [] };
 		}
@@ -1830,6 +1839,24 @@ export function normalizeGoal(raw: unknown, machine?: string): Goal | null {
 	const g = raw as Partial<Goal>;
 	if (typeof g.lead_thread_id !== 'string' || !g.lead_thread_id) return null;
 	const threadIds = coerceArray(g.thread_ids).filter((id): id is string => typeof id === 'string');
+	const checks = Array.isArray(g.checks)
+		? g.checks.filter((c) => !!c && typeof c === 'object')
+		: undefined;
+	const runtime =
+		g.runtime && typeof g.runtime === 'object'
+			? {
+					...g.runtime,
+					leases: coerceArray(g.runtime.leases).filter((l) => !!l && typeof l === 'object'),
+					wave:
+						g.runtime.wave && typeof g.runtime.wave === 'object'
+							? {
+									...g.runtime.wave,
+									wait_for: coerceArray(g.runtime.wave.wait_for),
+									done_ids: coerceArray(g.runtime.wave.done_ids)
+								}
+							: undefined
+				}
+			: undefined;
 	return {
 		...(g as Goal),
 		machine: machine || (typeof g.machine === 'string' ? g.machine : ''),
@@ -1839,6 +1866,8 @@ export function normalizeGoal(raw: unknown, machine?: string): Goal | null {
 		steps: coerceArray(g.steps).filter((s) => !!s && typeof s === 'object'),
 		decisions: coerceArray(g.decisions).filter((d) => !!d && typeof d === 'object'),
 		thread_ids: threadIds.includes(g.lead_thread_id) ? threadIds : [g.lead_thread_id, ...threadIds],
+		checks,
+		runtime,
 		revision: typeof g.revision === 'number' ? g.revision : 0
 	};
 }
@@ -1902,11 +1931,18 @@ export async function startGoal(
 	};
 }
 
-/** Left out, `workers` and `context` stay as they are; null resets them. */
+/** Left out, `workers`, `context`, and `policy` stay as they are; null resets them. */
 export function editGoal(
 	machine: string,
 	lead: string,
-	change: { text?: string; name?: string; workers?: GoalWorkers | null; context?: GoalContext | null }
+	change: {
+		text?: string;
+		name?: string;
+		workers?: GoalWorkers | null;
+		context?: GoalContext | null;
+		policy?: GoalPolicy | null;
+		steer_active?: boolean;
+	}
 ): Promise<Goal> {
 	return goalWrite(machine, goalPath(machine, lead), 'PATCH', change);
 }
@@ -1935,8 +1971,66 @@ export function getGoalChanges(machine: string, lead: string): Promise<CommitPro
 	return machineRequest<CommitProof>(machine, goalPath(machine, lead, '/changes'));
 }
 
-export function pauseGoal(machine: string, lead: string): Promise<Goal> {
-	return goalWrite(machine, goalPath(machine, lead, '/pause'), 'POST');
+export function pauseGoal(machine: string, lead: string, mode?: 'drain' | 'stop'): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/pause'), 'POST', mode ? { mode } : undefined);
+}
+
+/** Cancels every active turn and check in the goal and marks it paused (DECISIONS I-2768). */
+export async function stopGoalAll(
+	machine: string,
+	lead: string
+): Promise<{ goal: Goal; stopped_threads: string[] }> {
+	const res = await machineRequest<{ goal?: unknown; stopped_threads?: unknown }>(
+		machine,
+		goalPath(machine, lead, '/stop'),
+		{ method: 'POST', timeoutMs: WRITE_REQUEST_TIMEOUT_MS }
+	);
+	const goal = normalizeGoal(res?.goal, machine);
+	if (!goal) throw new WorkspaceApiError(502, 'The machine sent no goal back.', 'bad_goal');
+	return {
+		goal,
+		stopped_threads: coerceArray(res?.stopped_threads as string[]).filter(
+			(id): id is string => typeof id === 'string'
+		)
+	};
+}
+
+/** Lease-aware wake: wakes the lead only when no active leases exist (DECISIONS I-2768). */
+export async function wakeGoal(machine: string, lead: string): Promise<WakeGoalResult> {
+	const res = await machineRequest<{ goal?: unknown; status?: string; message?: string }>(
+		machine,
+		goalPath(machine, lead, '/wake'),
+		{ method: 'POST', timeoutMs: WRITE_REQUEST_TIMEOUT_MS }
+	);
+	const goal = normalizeGoal(res?.goal, machine);
+	if (!goal) throw new WorkspaceApiError(502, 'The machine sent no goal back.', 'bad_goal');
+	const status = (res?.status || 'woken') as WakeGoalResult['status'];
+	return { goal, status, message: typeof res?.message === 'string' ? res.message : undefined };
+}
+
+/** Rotates the lead's provider session with a compact Blackboard snapshot (DECISIONS I-2768). */
+export function rotateGoalConductor(
+	machine: string,
+	lead: string,
+	req?: { note?: string; wake?: boolean }
+): Promise<Goal> {
+	return goalWrite(machine, goalPath(machine, lead, '/rotate'), 'POST', req ?? {});
+}
+
+/** Runs a daemon-verified check command on the goal and persists pass/fail (DECISIONS I-2768). */
+export async function runGoalCheck(
+	machine: string,
+	lead: string,
+	req: { name: string; command: string; worktree?: string }
+): Promise<{ goal: Goal; check: GoalCheck }> {
+	const res = await machineRequest<{ goal?: unknown; check?: GoalCheck }>(
+		machine,
+		goalPath(machine, lead, '/checks/run'),
+		{ method: 'POST', body: JSON.stringify(req), timeoutMs: 135_000 }
+	);
+	const goal = normalizeGoal(res?.goal, machine);
+	if (!goal || !res?.check) throw new WorkspaceApiError(502, 'The machine sent no check back.', 'bad_goal');
+	return { goal, check: res.check };
 }
 
 export function resumeGoal(machine: string, lead: string): Promise<Goal> {
@@ -2593,6 +2687,31 @@ export async function fetchBrowserBridgeActive(
 	return Boolean(res?.bridge_active);
 }
 
+/**
+ * Passively asks the guest daemon whether Chromium is still running without
+ * triggering socket activation on port 9224 (DECISIONS I-2770).
+ * Returns `true` when running, `false` when confirmed exited, or `null` when
+ * the daemon is unreachable, older (404), or omits the `running` boolean.
+ */
+export async function fetchBrowserRunningStatus(
+	machine: string,
+	signal?: AbortSignal
+): Promise<boolean | null> {
+	try {
+		const res = await machineRequest<Partial<BrowserStatusResponse>>(
+			machine,
+			`/machines/${enc(machine)}/browser/status`,
+			{ signal, timeoutMs: 2500 }
+		);
+		if (typeof res?.running === 'boolean') {
+			return res.running;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
 export async function getBrowserTabs(
 	machine: string,
 	signal?: AbortSignal
@@ -2951,18 +3070,29 @@ export async function deleteMachineMCP(
 	};
 }
 
+function controlPlaneTriggerProjectId(machine: string): string | undefined {
+	if (!workspaceMode.hasAccount) return undefined;
+	const pid = workspaceMode.projectIdForSlug(machine);
+	if (pid) return pid;
+	if (workspaceMode.isHosted) {
+		return requireHostedProjectId(machine);
+	}
+	return undefined;
+}
+
 export async function fireTrigger(
 	machine: string,
 	triggerId: string,
 	replayRunId?: string
 ): Promise<FireTriggerResponse> {
-	if (workspaceMode.isHosted) {
-		const projectId = requireHostedProjectId(machine);
+	const projectId = controlPlaneTriggerProjectId(machine);
+	if (projectId) {
 		const name = resolveHostedTriggerName(machine, triggerId);
 		const run = await apiClient.fireTrigger(projectId, name, {
 			payloadRun: replayRunId
 		});
-		return { run: mapApiTriggerRunToWorkspaceRun(run) };
+		const mapped = mapApiTriggerRunToWorkspaceRun(run);
+		return { run: mapped, thread_id: mapped.thread_id };
 	}
 	const body: { replay_run_id?: string } = {};
 	if (replayRunId) body.replay_run_id = replayRunId;
@@ -2980,16 +3110,21 @@ export async function createTrigger(
 	machine: string,
 	req: CreateTriggerRequest
 ): Promise<{ trigger: TriggerDef }> {
-	if (workspaceMode.isHosted) {
-		const projectId = requireHostedProjectId(machine);
+	const projectId = controlPlaneTriggerProjectId(machine);
+	if (projectId) {
 		const created = await apiClient.putTrigger(projectId, {
 			name: req.name,
 			kind: 'schedule',
 			spec: req.spec,
+			...(req.zone ? { zone: req.zone } : {}),
 			agent: req.agent,
 			prompt: req.prompt,
-			enabled: req.enabled ?? true
+			enabled: req.enabled ?? true,
+			...(req.headless !== undefined ? { headless: req.headless } : {}),
+			...(req.allow_start !== undefined ? { allow_start: req.allow_start } : {}),
+			...(req.stop_after !== undefined ? { stop_after: req.stop_after } : {})
 		});
+		rememberHostedTriggers(machine, [created]);
 		return { trigger: mapApiTriggerToWorkspaceTrigger(created) };
 	}
 	const res = await machineRequest<{ trigger?: TriggerDef } | TriggerDef>(
@@ -3009,16 +3144,21 @@ export async function updateTrigger(
 	triggerId: string,
 	req: UpdateTriggerRequest
 ): Promise<{ trigger: TriggerDef }> {
-	if (workspaceMode.isHosted) {
-		const projectId = requireHostedProjectId(machine);
+	const projectId = controlPlaneTriggerProjectId(machine);
+	if (projectId) {
 		const name = resolveHostedTriggerName(machine, triggerId);
 		const updated = await apiClient.putTrigger(projectId, {
 			name: req.name ?? name,
 			...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
 			...(req.spec !== undefined ? { spec: req.spec } : {}),
+			...(req.zone !== undefined ? { zone: req.zone } : {}),
 			...(req.agent !== undefined ? { agent: req.agent } : {}),
-			...(req.prompt !== undefined ? { prompt: req.prompt } : {})
+			...(req.prompt !== undefined ? { prompt: req.prompt } : {}),
+			...(req.headless !== undefined ? { headless: req.headless } : {}),
+			...(req.allow_start !== undefined ? { allow_start: req.allow_start } : {}),
+			...(req.stop_after !== undefined ? { stop_after: req.stop_after } : {})
 		});
+		rememberHostedTriggers(machine, [updated]);
 		return { trigger: mapApiTriggerToWorkspaceTrigger(updated) };
 	}
 	const res = await machineRequest<{ trigger?: TriggerDef } | TriggerDef>(
@@ -3034,8 +3174,8 @@ export async function updateTrigger(
 }
 
 export async function deleteTrigger(machine: string, triggerId: string): Promise<{ ok: boolean }> {
-	if (workspaceMode.isHosted) {
-		const projectId = requireHostedProjectId(machine);
+	const projectId = controlPlaneTriggerProjectId(machine);
+	if (projectId) {
 		const name = resolveHostedTriggerName(machine, triggerId);
 		await apiClient.deleteTrigger(projectId, name);
 		return { ok: true };
@@ -3404,7 +3544,7 @@ export function connectEvents(
 			if (closed) return;
 			if (
 				err instanceof WorkspaceApiError &&
-				(err.code === 'workspace_unavailable' ||
+				((err.code === 'workspace_unavailable' && err.status === 503) ||
 					err.code === 'machine_not_running' ||
 					err.code === 'not_found')
 			) {
@@ -3415,10 +3555,10 @@ export function connectEvents(
 			// keep retrying with bounded backoff so returning online recovers automatically.
 		}
 		if (closed) return;
-		if (healthOk && zeroOpenCount >= 2) {
-			stopPermanent();
-			return;
-		}
+		// Even when /health answers 200, transient EventSource/proxy drops must recover
+		// via bounded exponential backoff instead of permanently killing live updates (I-2768).
+		void healthOk;
+		void zeroOpenCount;
 		scheduleReconnect();
 	};
 
@@ -3494,7 +3634,7 @@ export function connectEvents(
 			if (err instanceof ApiError) {
 				// Do not spin an infinite retry/wake loop if the machine stopped, paused, froze, or lacks Workspace.
 				if (
-					err.code === 'workspace_unavailable' ||
+					(err.code === 'workspace_unavailable' && err.status === 503) ||
 					err.code === 'machine_not_running' ||
 					err.code === 'not_found'
 				) {

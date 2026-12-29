@@ -1294,64 +1294,7 @@ func (d *demoBackend) handleDemoWorkspaceHTTP(w http.ResponseWriter, r *http.Req
 			if th == nil || th.Machine != machineSeg {
 				continue
 			}
-			turns := make([]workspace.Turn, 0, len(th.Turns))
-			for _, t := range th.Turns {
-				steps := make([]workspace.ToolStep, 0, len(t.Steps))
-				for _, st := range t.Steps {
-					steps = append(steps, workspace.ToolStep{
-						ID:         st.ID,
-						Kind:       st.Kind,
-						Label:      st.Label,
-						Summary:    st.Summary,
-						Command:    st.Command,
-						FilePath:   st.FilePath,
-						Output:     st.Output,
-						ExitCode:   st.ExitCode,
-						Status:     st.Status,
-						DurationMs: int64(st.DurationMS),
-					})
-				}
-				turns = append(turns, workspace.Turn{
-					ID:            t.ID,
-					Index:         t.Index,
-					Prompt:        t.Prompt,
-					AccessMode:    workspace.AccessMode(t.AccessMode),
-					CreatedAt:     t.CreatedAt,
-					DurationMs:    int64(t.DurationMS),
-					Steps:         steps,
-					AssistantMD:   t.AssistantMD,
-					Streaming:     t.Streaming,
-					EditedFiles:   t.EditedFiles,
-					ExecutedModel: t.ExecutedModel,
-					ContextTokens: int64(t.ContextTokens),
-					OutputTokens:  int64(t.OutputTokens),
-				})
-			}
-			details = append(details, workspace.ThreadDetail{
-				ThreadSummary: workspace.ThreadSummary{
-					ID:            th.ID,
-					Machine:       th.Machine,
-					Title:         th.Title,
-					Agent:         workspace.AgentKind(th.Agent),
-					Model:         th.Model,
-					Effort:        workspace.EffortLevel(th.Effort),
-					Worktree:      th.Worktree,
-					Branch:        th.Branch,
-					AccessMode:    workspace.AccessMode(th.AccessMode),
-					Bucket:        workspace.ThreadBucket(th.Bucket),
-					Status:        th.Status,
-					StatusLine:    th.StatusLine,
-					Pinned:        th.Pinned,
-					Settled:       th.Settled,
-					DiffAdditions: th.DiffAdditions,
-					DiffDeletions: th.DiffDeletions,
-					TurnCount:     th.TurnCount,
-					ContextTokens: int64(th.ContextTokens),
-					OutputTokens:  int64(th.OutputTokens),
-					UpdatedAt:     th.UpdatedAt,
-				},
-				Turns: turns,
-			})
+			details = append(details, d.demoThreadToDetailLocked(th))
 		}
 		d.mu.RUnlock()
 		res, err := workspace.SearchThreadDetails(r.Context(), details, q.Get("q"), workspace.ThreadSearchOptions{
@@ -1646,6 +1589,67 @@ func (d *demoBackend) handleDemoWorkspaceHTTP(w http.ResponseWriter, r *http.Req
 
 // startDemoTurn appends a streaming turn and pushes realistic SSE delta frames
 // to both the workspace SSE stream and the daemon's /desktop/v1/events hub.
+func (d *demoBackend) demoThreadToDetailLocked(th *demoThread) workspace.ThreadDetail {
+	turns := make([]workspace.Turn, 0, len(th.Turns))
+	for _, t := range th.Turns {
+		steps := make([]workspace.ToolStep, 0, len(t.Steps))
+		for _, st := range t.Steps {
+			steps = append(steps, workspace.ToolStep{
+				ID:         st.ID,
+				Kind:       st.Kind,
+				Label:      st.Label,
+				Summary:    st.Summary,
+				Command:    st.Command,
+				FilePath:   st.FilePath,
+				Output:     st.Output,
+				ExitCode:   st.ExitCode,
+				Status:     st.Status,
+				DurationMs: int64(st.DurationMS),
+			})
+		}
+		turns = append(turns, workspace.Turn{
+			ID:            t.ID,
+			Index:         t.Index,
+			Prompt:        t.Prompt,
+			AccessMode:    workspace.AccessMode(t.AccessMode),
+			CreatedAt:     t.CreatedAt,
+			DurationMs:    int64(t.DurationMS),
+			Steps:         steps,
+			AssistantMD:   t.AssistantMD,
+			Streaming:     t.Streaming,
+			EditedFiles:   t.EditedFiles,
+			ExecutedModel: t.ExecutedModel,
+			ContextTokens: int64(t.ContextTokens),
+			OutputTokens:  int64(t.OutputTokens),
+		})
+	}
+	return workspace.ThreadDetail{
+		ThreadSummary: workspace.ThreadSummary{
+			ID:            th.ID,
+			Machine:       th.Machine,
+			Title:         th.Title,
+			Agent:         workspace.AgentKind(th.Agent),
+			Model:         th.Model,
+			Effort:        workspace.EffortLevel(th.Effort),
+			Worktree:      th.Worktree,
+			Branch:        th.Branch,
+			AccessMode:    workspace.AccessMode(th.AccessMode),
+			Bucket:        workspace.ThreadBucket(th.Bucket),
+			Status:        th.Status,
+			StatusLine:    th.StatusLine,
+			Pinned:        th.Pinned,
+			Settled:       th.Settled,
+			DiffAdditions: th.DiffAdditions,
+			DiffDeletions: th.DiffDeletions,
+			TurnCount:     th.TurnCount,
+			ContextTokens: int64(th.ContextTokens),
+			OutputTokens:  int64(th.OutputTokens),
+			UpdatedAt:     th.UpdatedAt,
+		},
+		Turns: turns,
+	}
+}
+
 func (d *demoBackend) startDemoTurn(tid, prompt string) demoTurn {
 	d.mu.Lock()
 	th := d.threads[tid]

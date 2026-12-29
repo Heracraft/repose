@@ -2,7 +2,9 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
 	import { workspaceHost } from '$lib/workspace/host';
+	import { crumbMenu, fileTabMenu } from '$lib/workspace/inspectorContextMenus';
 	import { isMermaidFileName } from '$lib/workspace/diagrams';
 	import {
 		buildFallbackBreadcrumbs,
@@ -748,6 +750,36 @@
 		}
 	}
 
+	function tabMenu(tab: OpenFileTab): ContextMenuInput[] {
+		mdTocOpen = false;
+		const id = tab.id;
+		return fileTabMenu(
+			tab,
+			{
+				tabCount: tabs.length,
+				canShowTree: !isResting && !isStopped && !isRemoteUnavailable
+			},
+			{
+				keepOpen: () => workspaceStore.pinFileTab(id),
+				showInTree: () => {
+					workspaceStore.selectFileTab(id);
+					treeOpen = true;
+				},
+				close: () => workspaceStore.closeFileTab(id),
+				closeOthers: () => {
+					for (const other of [...workspaceStore.openFileTabs]) {
+						if (other.id !== id) workspaceStore.closeFileTab(other.id);
+					}
+				},
+				closeAll: () => workspaceStore.closeFileViewer()
+			}
+		);
+	}
+
+	function parentCrumbMenu(path: string): ContextMenuInput[] | null {
+		mdTocOpen = false;
+		return crumbMenu(path, { open: () => handleNavigateParent(path) });
+	}
 	function handleWindowClick(e: MouseEvent): void {
 		if (!mdTocOpen || !(e.target instanceof Node)) return;
 		if (mdTocAnchorEl && !mdTocAnchorEl.contains(e.target)) {
@@ -843,6 +875,7 @@
 						class="fi-tab"
 						class:is-active={active}
 						class:is-preview={tab.isPreview}
+						use:contextMenuTarget={{ label: 'Tab actions', build: () => tabMenu(tab) }}
 						role="presentation"
 					>
 						<button
@@ -957,6 +990,10 @@
 										class="fi-crumb-btn fi-crumb-btn--ellipsis ws-interactive"
 										title={`Open ${item.title}`}
 										aria-label={`Open parent folder ${item.title}`}
+										use:contextMenuTarget={{
+											label: 'Folder actions',
+											build: () => parentCrumbMenu(item.path)
+										}}
 										onclick={() => handleNavigateParent(item.path)}
 									>
 										…
@@ -976,6 +1013,10 @@
 										class:fi-crumb-btn--root={item.isRoot}
 										class:fi-crumb-btn--mid={!item.isRoot}
 										title={item.path}
+										use:contextMenuTarget={{
+											label: 'Folder actions',
+											build: () => parentCrumbMenu(item.path)
+										}}
 										onclick={() => handleNavigateParent(item.path)}
 									>
 										{item.name}
@@ -1225,6 +1266,8 @@
 						{data}
 						{showHidden}
 						{loadingMore}
+						worktree={activeTab?.worktree}
+						onRefresh={triggerManualRefresh}
 						onToggleHidden={() => {
 							showHidden = !showHidden;
 						}}
@@ -1238,6 +1281,8 @@
 						{machine}
 						{data}
 						onOpenPath={(p, opts) => navigateInTab(p, opts)}
+						onViewCode={() => setViewMode('code')}
+						onCopyFile={canCopyContents ? copyContents : undefined}
 					/>
 				{:else if isMermaidFile && effectiveMode === 'preview'}
 					<FileDiagramView {data} />
@@ -1284,6 +1329,10 @@
 						startLine={activeTab?.startLine}
 						endLine={activeTab?.endLine}
 						scrollNonce={activeTab?.nonce ?? 0}
+						onToggleWordWrap={() => {
+							wordWrap = !wordWrap;
+						}}
+						onCopyContents={canCopyContents ? copyContents : undefined}
 						onDownload={() => void handleDownload()}
 					/>
 				{/if}
@@ -1307,6 +1356,9 @@
 				{machine}
 				rootPath={data?.git_worktree || workspaceStore.activeWorktreePath || ''}
 				worktree={activeTab?.worktree}
+				onOpenFolder={(entry) => {
+					workspaceStore.openFile(entry.path, { worktree: activeTab?.worktree });
+				}}
 				activePath={data?.path || activeTab?.path || ''}
 				onSelectFile={(entry) => {
 					workspaceStore.openFile(entry.path, {

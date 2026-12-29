@@ -48,7 +48,7 @@ const (
 // isDaemonNote reports whether a turn's words are the daemon's alone, so its
 // prompt is empty and the note stands in its place.
 func isDaemonNote(note string) bool {
-	return note == continueTurnNote || note == goalResumedNote || note == goalRestartedNote || note == goalNudgeNote || note == goalChangedNote
+	return note == continueTurnNote || note == goalResumedNote || note == goalRestartedNote || note == goalNudgeNote || note == goalChangedNote || note == goalHandoffNote
 }
 
 // goalStall is what the watch knows about a goal in which nothing runs.
@@ -118,20 +118,21 @@ func (r *ThreadRunner) recordGoalReportToLeadLocked(td *ThreadDetail, origin *Pe
 // goal's thread nothing: the lead's own turn ended, or the thread that ended
 // already sent its report to the lead during that turn. An error, a question
 // and a turn that ended with no report still wake.
-func (r *ThreadRunner) emptyGoalWakeLocked(td *ThreadDetail, origin *PeerOrigin) bool {
+func (r *ThreadRunner) emptyGoalWakeLocked(td *ThreadDetail, origin *PeerOrigin, text string) bool {
 	if origin == nil || !origin.IsWake || origin.WakeKind != relay.KindTurnEnded || td.GoalLead == "" {
 		return false
 	}
 	if r.goalFinishedLocked(&td.ThreadSummary) {
 		return true
 	}
-	if origin.FromThreadID == "" {
+	fromThreadID := r.resolveWakeSourceThreadLocked(td, origin, text)
+	if fromThreadID == "" {
 		return false
 	}
-	if td.GoalLead == origin.FromThreadID && td.ID != td.GoalLead {
+	if td.GoalLead == fromThreadID && td.ID != td.GoalLead {
 		return true
 	}
-	fromKey := threadKey(td.Machine, origin.FromThreadID)
+	fromKey := threadKey(td.Machine, fromThreadID)
 	from := r.managed[fromKey]
 	if from == nil || from.GoalLead == "" || len(from.Turns) == 0 {
 		return false
@@ -147,7 +148,7 @@ func (r *ThreadRunner) emptyGoalWakeLocked(td *ThreadDetail, origin *PeerOrigin)
 		return false // it went on working after it wrote, or never wrote
 	}
 	sent := func(p *PeerOrigin, at string) bool {
-		return p != nil && !p.IsWake && p.FromThreadID == origin.FromThreadID && at >= last.CreatedAt
+		return p != nil && !p.IsWake && p.FromThreadID == fromThreadID && at >= last.CreatedAt
 	}
 	for i := len(td.Turns) - 1; i >= 0 && td.Turns[i].CreatedAt >= last.CreatedAt; i-- {
 		if sent(td.Turns[i].PeerOrigin, td.Turns[i].CreatedAt) {
@@ -238,6 +239,8 @@ func (r *ThreadRunner) goalTellWordsLocked(rec *goalRecord, cmd, lead string) (t
 	case goalTellRecap:
 		return "[Repose] Your context was compacted or reset. You lead a goal in this thread. " + show +
 			" Report with steps, step, now, decide and finish, mark a step done only with proof you checked, and leave the work of a big step to a worker. To expand a goal, append step(s) with `" + cmd + ` step --title "..." --state doing` + "` and finish again.", ""
+	case goalTellBlackboard:
+		return r.formatGoalBlackboardLocked(rec, cmd, lead), goalHandoffNote
 	case goalTellPostFinish:
 		if rec.Goal.FinishedAt == "" {
 			return "", ""

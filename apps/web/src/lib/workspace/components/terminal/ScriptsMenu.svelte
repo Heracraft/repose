@@ -3,6 +3,8 @@
   defines itself. A click runs one in its own terminal, or shows it where it runs.
 -->
 <script lang="ts">
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { detectedScriptMenu, savedScriptMenu } from '$lib/workspace/inspectorContextMenus';
 	import { formatScriptHotkey } from '$lib/workspace/shortcuts';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -62,8 +64,30 @@
 		terminalPanel.addScript({ name: script.name, command: script.command, cwd: script.cwd });
 	}
 
+	function savedMenu(script: WorkspaceScript): ContextMenuInput[] {
+		return savedScriptMenu(
+			script,
+			{ running: Boolean(runningWindow(script)) },
+			{
+				run: () => run(script),
+				restart: () => run(script, true),
+				edit: () => terminalPanel.addScript({ ...script })
+			}
+		);
+	}
+
+	function detectedMenu(script: DetectedScript): ContextMenuInput[] {
+		return detectedScriptMenu(script, {
+			run: () => runDetected(script),
+			save: () => save(script)
+		});
+	}
+
 	function onWindowPointerDown(e: PointerEvent): void {
-		if (open && !mobile && e.target instanceof Node && !anchorEl?.contains(e.target)) shut();
+		if (!open || mobile || !(e.target instanceof Node) || anchorEl?.contains(e.target)) return;
+		// A press on the context menu of one of the rows is a press on the list.
+		if (e.target instanceof Element && e.target.closest('[data-ws-ctx]')) return;
+		shut();
 	}
 
 	function onKey(e: KeyboardEvent): void {
@@ -92,7 +116,10 @@
 {#snippet list()}
 	{#each terminalPanel.scripts as script (script.id)}
 		{@const running = runningWindow(script)}
-		<div class="sm-row">
+		<div
+			class="sm-row"
+			use:contextMenuTarget={mobile ? null : { label: 'Script actions', build: () => savedMenu(script) }}
+		>
 			<button
 				type="button"
 				class="sm-run sm-run--saved ws-interactive"
@@ -142,7 +169,12 @@
 	{#each groups as group (group.folder)}
 		<div class="sm-head">{group.folder || 'In this project'}</div>
 		{#each group.scripts as script (`${script.source}:${script.name}`)}
-			<div class="sm-row">
+			<div
+				class="sm-row"
+				use:contextMenuTarget={mobile
+					? null
+					: { label: 'Script actions', build: () => detectedMenu(script) }}
+			>
 				<button
 					type="button"
 					class="sm-run ws-interactive"
@@ -213,6 +245,7 @@
 			class:is-below={below}
 			role="dialog"
 			aria-label="Scripts"
+			use:contextMenuTarget={() => 'native'}
 			tabindex="-1"
 			data-holds-focus
 			onkeydown={onKey}

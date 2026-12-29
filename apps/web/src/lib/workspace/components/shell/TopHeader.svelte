@@ -26,6 +26,13 @@
 	import { surfaceCommands } from '$lib/workspace/surfaceCommands.svelte';
 	import { threadHistory } from '$lib/workspace/threadHistory.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
+	import {
+		SEPARATOR,
+		contextMenuTarget,
+		normalizeContextMenu,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import { goalMenuRows } from '$lib/workspace/goalMenuRows';
 	import BottomSheet from './BottomSheet.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
@@ -349,24 +356,6 @@
 		}
 	}
 
-	function goalAction(kind: 'edit' | 'done' | 'rename' | 'remove'): void {
-		closeMenu();
-		if (leadGoal) workspaceStore.openGoalAction(kind, leadGoal);
-	}
-
-	async function setGoalPaused(paused: boolean): Promise<void> {
-		closeMenu();
-		if (!leadGoal) return;
-		try {
-			if (paused) await workspaceStore.pauseGoal(leadGoal.lead_thread_id, { machine: leadGoal.machine });
-			else await workspaceStore.resumeGoal(leadGoal.lead_thread_id, { machine: leadGoal.machine });
-		} catch (err) {
-			toast.error(
-				formatWorkspaceError(err, paused ? 'The goal did not pause.' : 'The goal did not resume.')
-			);
-		}
-	}
-
 	function openFindInGoalLog(): void {
 		closeMenu();
 		if (compact) {
@@ -374,13 +363,6 @@
 		}
 		workspaceStore.setGoalLog(true);
 		workspaceStore.openFindInThread({ mode: 'thread' });
-	}
-
-	/** Everything the goal committed, in the right pane. Only here: nobody has to read it (DECISIONS I-2653). */
-	function openGoalChanges(): void {
-		closeMenu();
-		if (!leadGoal) return;
-		workspaceStore.openGoalChanges(leadGoal);
 	}
 
 	/** The centre shows the lead's own thread. Before the lead has written steps it does so by itself. */
@@ -669,6 +651,111 @@
 			node.select();
 		});
 	}
+
+	/**
+	 * The goal's rows on its own page: the shared list (goalMenuRows.ts) without
+	 * "Open", and Copy link before the row that removes. The "..." menu adds what
+	 * the thread had before it led a goal, and the list of shortcuts.
+	 */
+	function goalHeaderRows(overflow: boolean): ContextMenuInput[] {
+		const goal = leadGoal;
+		const t = thread;
+		if (!goal || !t) return [];
+		const rows = goalMenuRows(goal, { omitOpen: true }).map((row) =>
+			row && row.type === 'item' && row.id === 'find' ? { ...row, run: openFindInGoalLog } : row
+		);
+		const extra: ContextMenuInput[] = [
+			{ type: 'item', id: 'copy-link', label: 'Copy link', icon: 'link', run: copyLink },
+			overflow &&
+				t.subscribed && {
+					type: 'item',
+					id: 'subscribe',
+					label: 'Unsubscribe',
+					icon: 'bell-off',
+					run: toggleSubscribed
+				},
+			overflow &&
+				t.pinned && { type: 'item', id: 'pin', label: 'Unpin', icon: 'pin', run: togglePin },
+			overflow &&
+				!compact && {
+					type: 'item',
+					id: 'shortcuts',
+					label: 'Keyboard shortcuts',
+					icon: 'keyboard',
+					shortcut: '?',
+					run: () => shortcutsDialog.show()
+				}
+		];
+		const red = rows.findIndex((row) => row && row.type === 'item' && row.danger);
+		return red < 0 ? [...rows, ...extra] : [...rows.slice(0, red), ...extra, ...rows.slice(red)];
+	}
+
+	/** A right-click on the title and its crumbs: the rows of the "..." menu. */
+	function titleContextMenu(): ContextMenuInput[] | null {
+		closeMenu();
+		switcherOpen = false;
+		const t = thread;
+		if (!t || isDraft || goalsOpen || renaming) return null;
+		if (leadGoal) return goalHeaderRows(false);
+		const regenerating = workspaceStore.isRegeneratingTitle(t.machine, t.id);
+		return [
+			{ type: 'item', id: 'rename', label: 'Rename', icon: 'rename', run: startRename },
+			(t.turn_count ?? 0) > 0 && {
+				type: 'item',
+				id: 'retitle',
+				label: 'Regenerate title',
+				icon: 'refresh',
+				disabled: regenerating,
+				run: handleRegenerateTitle
+			},
+			!isActiveSubagent && {
+				type: 'item',
+				id: 'pin',
+				label: t.pinned ? 'Unpin' : 'Pin',
+				icon: 'pin',
+				run: togglePin
+			},
+			{
+				type: 'item',
+				id: 'subscribe',
+				label: t.subscribed ? 'Unsubscribe' : 'Subscribe',
+				icon: t.subscribed ? 'bell-off' : 'bell',
+				run: toggleSubscribed
+			},
+			{
+				type: 'item',
+				id: 'settle',
+				label: t.settled ? 'Reopen' : 'Mark done',
+				icon: t.settled ? 'undo' : 'check',
+				run: handleMarkDone
+			},
+			SEPARATOR,
+			(threadGoal || canLeadGoal) && {
+				type: 'item',
+				id: threadGoal ? 'open-goal' : 'start-goal',
+				label: threadGoal ? 'Open goal' : 'Give it a goal',
+				icon: 'flag',
+				run: openThreadGoal
+			},
+			{
+				type: 'item',
+				id: 'find',
+				label: 'Find in thread',
+				icon: 'search',
+				shortcut: '⌘F',
+				run: openFind
+			},
+			{ type: 'item', id: 'copy-link', label: 'Copy link', icon: 'link', run: copyLink },
+			{
+				type: 'item',
+				id: 'delete',
+				label: 'Delete',
+				icon: 'trash',
+				danger: true,
+				run: requestDeleteThread
+			}
+		];
+	}
 </script>
 
 <svelte:window onclick={handleWindowClick} />
@@ -712,33 +799,26 @@
 <!-- A goal's one menu, the same on a phone: its words, how it was done, its end. -->
 {#snippet goalMenu()}
 	{#if thread && leadGoal}
-		{@render menuRow('edit', 'Edit goal', () => goalAction('edit'))}
-		{#if !leadGoal.finished_at}
-			{#if leadGoal.paused_at}
-				{@render menuRow('play', 'Resume', () => void setGoalPaused(false))}
-			{:else}
-				{@render menuRow('pause', 'Pause', () => void setGoalPaused(true))}
+		{#each normalizeContextMenu(goalHeaderRows(true)) as row, i (i)}
+			{#if row.type === 'item'}
+				{@render menuRow(
+					row.icon ?? 'flag',
+					row.label,
+					() => {
+						closeMenu();
+						void row.run();
+					},
+					{
+						danger: row.danger,
+						disabled: row.disabled,
+						keys: row.shortcut,
+						testid: row.id === 'changes' ? 'goal-changes' : undefined
+					}
+				)}
+			{:else if row.type === 'separator'}
+				{@render menuRule()}
 			{/if}
-		{/if}
-		{@render menuRow('square-pen', 'Rename', () => goalAction('rename'))}
-		{@render menuRow('link', 'Copy link', copyLink)}
-		<!-- A goal alerts by itself and has its place in the rail. What the thread had before it led one can be taken off. -->
-		{#if thread.subscribed}{@render menuRow('bell', 'Unsubscribe', toggleSubscribed)}{/if}
-		{#if thread.pinned}{@render menuRow('pin', 'Unpin', togglePin)}{/if}
-		{@render menuRule()}
-		{@render menuRow('search', 'Find in log', openFindInGoalLog)}
-		{@render menuRow('diff', 'All changes', openGoalChanges, { testid: 'goal-changes' })}
-		{@render shortcutsRow()}
-		{@render menuRule()}
-		{@render menuRow('check', thread.settled ? 'Reopen' : 'Mark all done', () => {
-			if (thread.settled) {
-				closeMenu();
-				void workspaceStore.reopenGoalThread(leadGoal);
-			} else {
-				goalAction('done');
-			}
-		})}
-		{@render menuRow('trash', 'Remove goal', () => goalAction('remove'), { danger: true })}
+		{/each}
 	{/if}
 {/snippet}
 
@@ -1114,6 +1194,14 @@
 			{#if !isPreUpdate && (renaming || headerTitle)}
 				<span class="slash" aria-hidden="true">/</span>
 
+				<!-- The crumbs and the title answer a right-click together. No box of its own. -->
+				<div
+					class="title-block"
+					use:contextMenuTarget={{
+						label: leadGoal ? 'Goal actions' : 'Thread actions',
+						build: titleContextMenu
+					}}
+				>
 				{#if parentThread}
 					<button
 						type="button"
@@ -1158,6 +1246,7 @@
 						{headerTitle}
 					</h1>
 				{/if}
+				</div>
 			{/if}
 		</div>
 
@@ -1258,6 +1347,10 @@
 		min-width: 0;
 		z-index: 25;
 	}
+	.title-block {
+		display: contents;
+	}
+
 	.top-left {
 		display: flex;
 		align-items: center;

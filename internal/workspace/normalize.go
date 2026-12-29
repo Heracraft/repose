@@ -54,6 +54,20 @@ func normalizeAttachmentRefs(in []AttachmentRef) []AttachmentRef {
 }
 
 func normalizeToolStep(s ToolStep) ToolStep {
+	s.Label = RedactSecrets(s.Label)
+	s.Summary = RedactSecrets(s.Summary)
+	s.Command = RedactSecrets(s.Command)
+	s.Detail = RedactSecrets(s.Detail)
+	s.OldString = RedactSecrets(s.OldString)
+	s.NewString = RedactSecrets(s.NewString)
+	s.Output = RedactSecrets(s.Output)
+	s.ErrorMsg = RedactSecrets(s.ErrorMsg)
+	if s.Compaction != nil {
+		cp := *s.Compaction
+		cp.Summary = RedactSecrets(cp.Summary)
+		cp.Error = RedactSecrets(cp.Error)
+		s.Compaction = &cp
+	}
 	if len(s.Substeps) == 0 {
 		s.Substeps = nil
 		return s
@@ -106,9 +120,20 @@ func normalizeTurn(t Turn) Turn {
 		t.Steps = steps
 	}
 	if len(t.Blocks) > 0 {
-		t.Blocks = cloneSlice(t.Blocks)
+		blks := cloneSlice(t.Blocks)
+		if !t.Streaming {
+			for i := range blks {
+				if blks[i].Kind == "text" && blks[i].Text != "" {
+					blks[i].Text = RedactSecrets(blks[i].Text)
+				}
+			}
+		}
+		t.Blocks = blks
 	} else {
 		t.Blocks = nil
+	}
+	if !t.Streaming && t.AssistantMD != "" {
+		t.AssistantMD = RedactSecrets(t.AssistantMD)
 	}
 	if len(t.Approvals) > 0 {
 		aps := make([]PendingApproval, len(t.Approvals))

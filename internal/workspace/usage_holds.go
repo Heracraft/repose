@@ -244,6 +244,9 @@ func (r *ThreadRunner) publishSummary(sum ThreadSummary) {
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{Type: "thread.updated", Machine: sum.Machine, ThreadID: sum.ID, Payload: sum})
 	}
+	if sum.GoalLead != "" {
+		r.syncGoalRuntimeAfterThreadEvent(sum.Machine, sum.GoalLead)
+	}
 }
 
 // liftHolds frees the threads an account's limit held, because the account

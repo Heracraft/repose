@@ -6,9 +6,18 @@
 <script lang="ts">
 	import type { Terminal as TerminalClass } from '@xterm/xterm';
 	import { untrack } from 'svelte';
+	import { toast } from 'svelte-sonner';
 	import { theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
-	import { isApplePlatform, isWorkspaceChordInTerminal } from '$lib/workspace/shortcuts';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { terminalCanvasMenu } from '$lib/workspace/inspectorContextMenus';
+	import {
+		formatShortcut,
+		isApplePlatform,
+		isWorkspaceChordInTerminal
+	} from '$lib/workspace/shortcuts';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { leaveQuestionsToTmux, readTerminalTheme } from '$lib/workspace/terminalTheme';
 	import { workspaceHost } from '$lib/workspace/host';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
@@ -68,6 +77,50 @@
 	function copySelection(t: TerminalClass): void {
 		void navigator.clipboard?.writeText(t.getSelection()).catch(() => {});
 		t.clearSelection();
+	}
+
+	/** Types the clipboard's text. A browser that refuses to read it leaves the key. */
+	async function pasteClipboard(t: TerminalClass): Promise<void> {
+		try {
+			const text = await navigator.clipboard.readText();
+			if (text) t.paste(text);
+			t.focus();
+		} catch {
+			toast(`Press ${formatShortcut('⌘V')} to paste`);
+		}
+	}
+
+	/**
+	 * The menu of the terminal. Not on a phone, where a long press selects. It
+	 * opens over xterm's hidden textarea too: Firefox puts that under the pointer
+	 * before the right-click arrives.
+	 */
+	function canvasMenu(): ContextMenuInput[] | null {
+		const t = term;
+		const id = windowId;
+		if (!t) return null;
+		return terminalCanvasMenu(
+			t,
+			{
+				canPaste: typeof navigator !== 'undefined' && Boolean(navigator.clipboard?.readText),
+				canNewShell: terminalPanel.starting === null,
+				maximized: terminalPanel.maximized
+			},
+			{
+				copy: () => copySelection(t),
+				paste: () => pasteClipboard(t),
+				newShell: () => terminalPanel.newShell(),
+				toggleMaximized: () => {
+					terminalPanel.maximized = !terminalPanel.maximized;
+					terminalPanel.focusNonce += 1;
+				},
+				hide: () => terminalPanel.hide(),
+				close: () => {
+					const win = workspaceStore.terminals.find((w) => w.id === id);
+					if (win) return terminalPanel.requestClose(win);
+				}
+			}
+		);
 	}
 
 	/** False leaves the key to the page or the browser. */
@@ -343,7 +396,14 @@
 
 <div class="tv-root">
 	<div class="tv-stage">
-		<div class="ws-xterm-host" bind:this={hostEl} data-testid="terminal-view"></div>
+		<div
+			class="ws-xterm-host"
+			bind:this={hostEl}
+			data-testid="terminal-view"
+			use:contextMenuTarget={touchKeys
+				? null
+				: { label: 'Terminal', allowEditable: true, build: canvasMenu }}
+		></div>
 	</div>
 
 	{#if socket === 'lost'}

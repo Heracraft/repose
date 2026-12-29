@@ -7,15 +7,16 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultTitleGenTimeout        = 25 * time.Second
-	maxConcurrentTitleGenerations = 2
-	maxTitlePromptInputChars      = 6000
-	maxTitleRegenContextChars     = 8000
+	defaultTitleGenTimeout        = 20 * time.Second
+	maxConcurrentTitleGenerations = 4
+	maxTitlePromptInputChars      = 2000
+	maxTitleRegenContextChars     = 4000
 	maxGeneratedTitleRunes        = 72
 	titleGenInitialHeader         = "Generate a title for this Workspace thread so the user can recognize it weeks later."
 	titleGenRegenerateHeader      = "Regenerate the title for this Workspace thread so the user can recognize it weeks later."
@@ -26,36 +27,23 @@ var (
 	titleCodeFenceRe    = regexp.MustCompile("(?s)^```(?:json)?\\s*(.*?)\\s*```$")
 	titleLabelRe        = regexp.MustCompile(`(?i)^(?:#+\s*|title\s*:\s*|thread\s+title\s*:\s*)`)
 	titleTrailPuncRe    = regexp.MustCompile(`[.\s:;!]+$`)
+	modelVersionNumRe   = regexp.MustCompile(`\d+`)
 )
 
-// buildInitialThreadTitlePrompt constructs a T3-Code-style single-shot prompt
-// that reduces the opening user request to a concise subject + outcome title
-// and signals needsRefinement when the opening message is too vague.
+// buildInitialThreadTitlePrompt constructs a compact single-shot prompt that
+// reduces the opening user request to a concise subject + outcome title and
+// signals needsRefinement when the opening message is too vague.
 func buildInitialThreadTitlePrompt(projectTitle, userPrompt string, attachmentNames []string) string {
 	var b strings.Builder
 	b.WriteString(titleGenInitialHeader)
-	b.WriteString("\nReturn ONLY a JSON object with keys `title` (string) and `needsRefinement` (boolean).\n")
-	b.WriteString("Read-only: do NOT call tools, run shell commands, or edit files.\n")
-	b.WriteString("Set `needsRefinement` to true only if the subject is still unknown (such as an unresolved link, \"fix this\", or an unexplained attachment). Otherwise set it to false.\n\n")
-	b.WriteString("Before answering, silently reduce the request to:\n")
-	b.WriteString("- Subject: What system, feature, or problem is this about?\n")
-	b.WriteString("- Outcome: What does the user want to understand or change?\n")
-	b.WriteString("- Incidental instructions: What only describes how the agent should work?\n\n")
-	b.WriteString("Title the subject and outcome. Discard incidental instructions.\n\n")
-	b.WriteString("Editorial rules:\n")
-	b.WriteString("- Aim for 3 to 7 words (under 60 characters), compact noun phrase or clear action phrase.\n")
-	b.WriteString("- Capture the umbrella goal when the request lists several symptoms or steps.\n")
-	b.WriteString("- Name the product change, not the mock, plan, report, branch, or PR used to produce it.\n")
-	b.WriteString("- Models, subagents, tools, output formats, and monitoring instructions do not belong in the title unless they are the topic.\n")
-	b.WriteString("- For research, name the question domain rather than the research process.\n")
-	b.WriteString("- Do not claim the work is complete.\n")
-	b.WriteString("- Do not copy and truncate the user's message.\n")
+	b.WriteString("\nReturn ONLY raw JSON: {\"title\":\"...\",\"needsRefinement\":false}. No markdown fences. Read-only: do NOT call tools.\n")
+	b.WriteString("Rules: 3-7 words (<60 chars), subject + desired outcome; discard meta/tool/model/PR instructions; do not claim completion or copy-truncate; set needsRefinement=true only if the subject is unknown.")
 	if pt := strings.TrimSpace(projectTitle); pt != "" {
-		b.WriteString("- Avoid repeating the project name (")
+		b.WriteString(" Avoid repeating project name (")
 		b.WriteString(pt)
-		b.WriteString("), quotes, labels, filler, and trailing punctuation.\n")
+		b.WriteString("), quotes, labels, or trailing punctuation.\n")
 	} else {
-		b.WriteString("- Avoid quotes, labels, filler, and trailing punctuation.\n")
+		b.WriteString(" Avoid quotes, labels, or trailing punctuation.\n")
 	}
 
 	if len(attachmentNames) > 0 {
@@ -70,38 +58,29 @@ func buildInitialThreadTitlePrompt(projectTitle, userPrompt string, attachmentNa
 	}
 
 	b.WriteString("\nUser message:\n")
-	b.WriteString(truncateUTF8(strings.TrimSpace(userPrompt), maxTitlePromptInputChars))
+	b.WriteString(truncateMiddleUTF8(strings.TrimSpace(userPrompt), maxTitlePromptInputChars))
 	return b.String()
 }
 
-// buildRegenerateThreadTitlePrompt constructs a T3-Code-style prompt that
-// synthesizes a durable title across the thread's full turn history.
+// buildRegenerateThreadTitlePrompt constructs a compact prompt that synthesizes
+// a durable title across the thread's turn history.
 func buildRegenerateThreadTitlePrompt(previousTitle, projectTitle string, turns []Turn) string {
 	var b strings.Builder
 	b.WriteString(titleGenRegenerateHeader)
-	b.WriteString("\nReturn ONLY a JSON object with keys `title` (string) and `needsRefinement` (false).\n")
-	b.WriteString("Read-only: do NOT call tools, run shell commands, or edit files.\n")
+	b.WriteString("\nReturn ONLY raw JSON: {\"title\":\"...\",\"needsRefinement\":false}. No markdown fences. Read-only: do NOT call tools.\n")
 	if prev := strings.TrimSpace(previousTitle); prev != "" {
 		prevJSON, _ := json.Marshal(prev)
-		b.WriteString("The previous title was ")
+		b.WriteString("Previous title: ")
 		b.Write(prevJSON)
 		b.WriteString(".\n")
 	}
-	b.WriteString("\nDetermine the title in this order:\n")
-	b.WriteString("1. Read all USER messages from first to last and find the durable subject they share. When the user explicitly switches to a new goal, the new goal is the subject.\n")
-	b.WriteString("2. Use ASSISTANT messages and edited files to resolve vague links, unnamed code, and discovered product nouns.\n")
-	b.WriteString("3. Title the durable subject and desired outcome, not temporary workflow state (CI, commits, branches, PRs, or completion summaries).\n\n")
-	b.WriteString("Editorial rules:\n")
-	b.WriteString("- Aim for 3 to 7 words (under 60 characters), compact noun phrase or clear action phrase.\n")
-	b.WriteString("- Preserve the umbrella subject when later messages focus on one detail.\n")
-	b.WriteString("- Do not claim the work is complete.\n")
-	b.WriteString("- Do not copy and truncate a message.\n")
+	b.WriteString("Rules: find the durable subject and outcome across USER messages (resolve vague refs via ASSISTANT/EDITED); 3-7 words (<60 chars); no workflow/CI/PR state or completion claims.")
 	if pt := strings.TrimSpace(projectTitle); pt != "" {
-		b.WriteString("- Avoid repeating the project name (")
+		b.WriteString(" Avoid repeating project name (")
 		b.WriteString(pt)
-		b.WriteString("), PR numbers, quotes, labels, filler, and trailing punctuation.\n")
+		b.WriteString("), PR numbers, quotes, labels, or trailing punctuation.\n")
 	} else {
-		b.WriteString("- Avoid PR numbers, quotes, labels, filler, and trailing punctuation.\n")
+		b.WriteString(" Avoid PR numbers, quotes, labels, or trailing punctuation.\n")
 	}
 
 	b.WriteString("\nThread contents:\n")
@@ -315,41 +294,178 @@ func sanitizeGeneratedTitle(raw string) string {
 	return s
 }
 
+// modelVersionTuple extracts leading semantic version components from a model
+// ID (excluding 8-digit YYYYMMDD date stamps from major/minor comparison so
+// e.g. claude-haiku-5-5 ranks ahead of claude-haiku-4-5-20251001).
+func modelVersionTuple(id string) (ver []int, date int) {
+	raw := modelVersionNumRe.FindAllString(id, -1)
+	for _, tok := range raw {
+		n, err := strconv.Atoi(tok)
+		if err != nil {
+			continue
+		}
+		if len(tok) == 8 && n >= 20200101 && n <= 20991231 {
+			if n > date {
+				date = n
+			}
+			continue
+		}
+		ver = append(ver, n)
+	}
+	return ver, date
+}
+
+func isNewerModelID(candidate, best string) bool {
+	cVer, cDate := modelVersionTuple(candidate)
+	bVer, bDate := modelVersionTuple(best)
+	maxLen := len(cVer)
+	if len(bVer) > maxLen {
+		maxLen = len(bVer)
+	}
+	for i := 0; i < maxLen; i++ {
+		cv, bv := 0, 0
+		if i < len(cVer) {
+			cv = cVer[i]
+		}
+		if i < len(bVer) {
+			bv = bVer[i]
+		}
+		if cv != bv {
+			return cv > bv
+		}
+	}
+	if cDate != bDate {
+		return cDate > bDate
+	}
+	return false
+}
+
+func pickNewestMatchingModel(models []AgentModelOption, match func(lowerID string) bool) string {
+	best := ""
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		if !match(strings.ToLower(id)) {
+			continue
+		}
+		if best == "" || isNewerModelID(id, best) {
+			best = id
+		}
+	}
+	return best
+}
+
+// pickFastestTitleModel selects the newest fast/lightweight model for an agent
+// from its catalog, respecting provider boundaries for multi-provider agents.
+func pickFastestTitleModel(agent AgentKind, models []AgentModelOption, currentModel string) string {
+	cur := strings.TrimSpace(currentModel)
+	switch agent {
+	case AgentClaude:
+		if best := pickNewestMatchingModel(models, func(low string) bool {
+			return strings.Contains(low, "haiku")
+		}); best != "" {
+			return best
+		}
+		// Claude CLI resolves the "haiku" alias to the latest fast Haiku even
+		// when the local model catalog has not been populated yet.
+		return "haiku"
+
+	case AgentAgy:
+		tiers := []func(string) bool{
+			func(low string) bool { return strings.Contains(low, "flash-lite") },
+			func(low string) bool { return strings.Contains(low, "flash") },
+			func(low string) bool { return strings.Contains(low, "hydrogen-low") },
+			func(low string) bool { return strings.Contains(low, "helium-low") },
+			func(low string) bool { return strings.Contains(low, "carbon-low") },
+			func(low string) bool { return strings.Contains(low, "gemini") && strings.HasSuffix(low, "-low") },
+			func(low string) bool { return strings.Contains(low, "haiku") },
+		}
+		for _, tier := range tiers {
+			if best := pickNewestMatchingModel(models, tier); best != "" {
+				return best
+			}
+		}
+
+	case AgentGemini:
+		tiers := []func(string) bool{
+			func(low string) bool { return strings.Contains(low, "flash-lite") },
+			func(low string) bool { return strings.Contains(low, "flash") },
+			func(low string) bool { return strings.Contains(low, "lite") },
+		}
+		for _, tier := range tiers {
+			if best := pickNewestMatchingModel(models, tier); best != "" {
+				return best
+			}
+		}
+
+	case AgentCodex:
+		tiers := []func(string) bool{
+			func(low string) bool { return strings.Contains(low, "nano") },
+			func(low string) bool { return strings.Contains(low, "mini") },
+			func(low string) bool { return strings.Contains(low, "spark") },
+			func(low string) bool { return strings.Contains(low, "sol") },
+		}
+		for _, tier := range tiers {
+			if best := pickNewestMatchingModel(models, tier); best != "" {
+				return best
+			}
+		}
+
+	case AgentOpenCode, AgentPi:
+		// Keep fast-model lookup within the thread's active provider so we never
+		// select a model whose provider has no credentials configured.
+		provPrefix := ""
+		if prov, _, ok := strings.Cut(cur, "/"); ok && prov != "" {
+			provPrefix = strings.ToLower(prov) + "/"
+		}
+		inProvider := func(low string) bool {
+			return provPrefix == "" || strings.HasPrefix(low, provPrefix)
+		}
+		for _, pat := range []string{"flash-lite", "flash", "haiku", "mini", "nano"} {
+			if best := pickNewestMatchingModel(models, func(low string) bool {
+				return inProvider(low) && strings.Contains(low, pat)
+			}); best != "" {
+				return best
+			}
+		}
+	}
+	return cur
+}
+
 // pickTitleGenModel selects a fast, lightweight model for the thread's agent
-// when available, falling back to the thread's active model or agent default.
+// without blocking on cold CLI model discovery probes.
 func (r *ThreadRunner) pickTitleGenModel(ctx context.Context, agent AgentKind, currentModel string) string {
 	agent = normalizeAsideAgent(agent)
 	if agent == "" {
 		agent = AgentClaude
 	}
+	var models []AgentModelOption
 	if r != nil && r.models != nil {
-		agents := r.models.DiscoverSWR(ctx)
+		agents := r.models.Snapshot()
+		if len(agents) == 0 {
+			// Kick off non-blocking discovery in the background so future title
+			// calls have the catalog without stalling this title on CLI probes.
+			bgCtx := r.bgCtx
+			if bgCtx == nil {
+				bgCtx = context.Background()
+			}
+			go func() {
+				pCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+				defer cancel()
+				_ = r.models.DiscoverSWR(pCtx)
+			}()
+		}
 		for _, opt := range agents {
-			if opt.Kind != agent {
-				continue
-			}
-			var patterns []string
-			switch agent {
-			case AgentClaude:
-				patterns = []string{"haiku"}
-			case AgentAgy, AgentGemini:
-				patterns = []string{"flash"}
-			case AgentCodex:
-				patterns = []string{"mini", "spark"}
-			case AgentOpenCode, AgentPi:
-				if strings.TrimSpace(currentModel) != "" {
-					return strings.TrimSpace(currentModel)
-				}
-				patterns = []string{"flash", "haiku", "mini"}
-			}
-			for _, pat := range patterns {
-				for _, m := range opt.Models {
-					if strings.Contains(strings.ToLower(m.ID), pat) {
-						return m.ID
-					}
-				}
+			if opt.Kind == agent {
+				models = opt.Models
+				break
 			}
 		}
+	}
+	if chosen := pickFastestTitleModel(agent, models, currentModel); chosen != "" {
+		return chosen
 	}
 	if m := strings.TrimSpace(currentModel); m != "" {
 		return m
@@ -391,14 +507,36 @@ func (r *ThreadRunner) runTitleGeneration(ctx context.Context, machine string, a
 		Prompt:  prompt,
 	}
 
-	var res asideExecResult
 	if r.titleExecFn != nil {
-		res, err = r.titleExecFn(runCtx, spec)
-	} else if !r.fleet.IsLocal(machine) || r.simulateLocal {
-		return "", false, nil
-	} else {
-		res, err = execAsideCLI(runCtx, spec)
+		res, execErr := r.titleExecFn(runCtx, spec)
+		if execErr != nil {
+			return "", false, execErr
+		}
+		t, refine, ok := parseGeneratedThreadTitle(res.AnswerMD)
+		if !ok {
+			return "", false, errors.New("could not parse generated thread title")
+		}
+		return t, refine, nil
 	}
+	if !r.fleet.IsLocal(machine) || r.simulateLocal {
+		return "", false, nil
+	}
+
+	// Fast path: reuse a warm stripped worker (Claude stream-json / AGY ACP).
+	var lookPath func(string) (string, error)
+	if r.titleWorkers != nil {
+		lookPath = r.titleWorkers.lookPath
+		if res, werr := r.titleWorkers.Run(runCtx, spec); werr == nil {
+			if t, refine, ok := parseGeneratedThreadTitle(res.AnswerMD); ok {
+				return t, refine, nil
+			}
+		} else if runCtx.Err() != nil {
+			return "", false, runCtx.Err()
+		}
+	}
+
+	// Fallback / non-warm agents: stripped zero-MCP, zero-hook one-shot CLI.
+	res, err := execTitleCLI(runCtx, spec, lookPath)
 	if err != nil {
 		return "", false, err
 	}

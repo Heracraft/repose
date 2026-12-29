@@ -327,10 +327,48 @@
 		const ws = new WebSocket(url);
 		sock = ws;
 		let closeReason: string | undefined;
+		let closeCode: number | undefined;
 		let streamEnded = false;
 		let picture: Element | null = null;
 
-		function onStreamEnd(reason: string | undefined): void {
+		function finishReconnectOrDisconnect(wasWatching: boolean): void {
+			if (seq !== connectSeq) return;
+			const mayRetry = hostedStream || wasWatching || tries > 0;
+			if (mayRetry && retryLater(seq, targetMachine, tries, hostedStream)) {
+				if (wasWatching && !lastPicture) showPicture(picture);
+				return;
+			}
+			dropPicture();
+			phase = 'disconnected';
+			resumeAction = hostedStream;
+			statusNote = hostedStream ? 'The view could not be reached.' : 'Browser disconnected.';
+		}
+
+		function closeAfterBrowserExit(): void {
+			if (seq !== connectSeq) return;
+			dropPicture();
+			clipboardOpen = false;
+			if (typeof document !== 'undefined' && document.fullscreenElement === frameEl) {
+				void document.exitFullscreen().catch(() => {});
+			}
+			if (onClose) {
+				onClose();
+				return;
+			}
+			if (isPopoutWindow && typeof window !== 'undefined') {
+				window.close();
+				return;
+			}
+			if (isMobile) {
+				workspaceStore.mobileTab = 'chat';
+				return;
+			}
+			phase = 'disconnected';
+			resumeAction = false;
+			statusNote = 'Browser window closed.';
+		}
+
+		function onStreamEnd(reason: string | undefined, code: number | undefined): void {
 			if (streamEnded || seq !== connectSeq) return;
 			streamEnded = true;
 			rfb = undefined;
@@ -347,22 +385,33 @@
 				statusNote = end.note ?? 'The view stopped.';
 				return;
 			}
-			const mayRetry = hostedStream || phase === 'watching' || tries > 0;
-			if (mayRetry && retryLater(seq, targetMachine, tries, hostedStream)) {
-				if (phase === 'watching' && !lastPicture) showPicture(picture);
+			const wasWatching = phase === 'watching';
+			if (wasWatching && code === 1000) {
+				// Clean close while watching: closing Chromium's last window tears down
+				// repose-novnc/Xvnc cleanly (I-2770). Check passively whether Chromium
+				// exited so we close the pane instead of restarting the browser.
+				if (!lastPicture) showPicture(picture);
+				const probeAbort = new AbortController();
+				connectAbort = probeAbort;
+				void api.fetchBrowserRunningStatus(targetMachine, probeAbort.signal).then((running) => {
+					if (seq !== connectSeq) return;
+					if (running === false) {
+						closeAfterBrowserExit();
+						return;
+					}
+					finishReconnectOrDisconnect(wasWatching);
+				});
 				return;
 			}
-			dropPicture();
-			phase = 'disconnected';
-			resumeAction = hostedStream;
-			statusNote = hostedStream ? 'The view could not be reached.' : 'Browser disconnected.';
+			finishReconnectOrDisconnect(wasWatching);
 		}
 
 		ws.addEventListener('close', (ev) => {
 			if (seq !== connectSeq || ws !== sock) return;
 			closeReason = ev.reason;
+			closeCode = ev.code;
 			if (!rfb) {
-				onStreamEnd(ev.reason);
+				onStreamEnd(ev.reason, ev.code);
 			}
 		});
 
@@ -411,7 +460,7 @@
 
 		instance.addEventListener('disconnect', () => {
 			if (seq !== connectSeq || rfb !== instance) return;
-			onStreamEnd(closeReason);
+			onStreamEnd(closeReason, closeCode);
 		});
 	}
 

@@ -93,7 +93,23 @@
 		| 'thread-side'
 		| 'promote'
 		| 'scripts'
-		| 'keyboard';
+		| 'keyboard'
+		| 'bell-off'
+		| 'folder-plus'
+		| 'folder-input'
+		| 'folder-open'
+		| 'history'
+		| 'undo'
+		| 'quote'
+		| 'at-sign'
+		| 'hash'
+		| 'select-all'
+		| 'eraser'
+		| 'ban'
+		| 'log-in'
+		| 'chevrons-down-up'
+		| 'rename'
+		| 'check-check';
 </script>
 
 <script lang="ts">
@@ -412,6 +428,57 @@
 	{:else if name === 'smartphone'}
 		<rect x="4.5" y="1.75" width="7" height="12.5" rx="1.4" />
 		<path d="M7.25 11.75h1.5" />
+	{:else if name === 'bell-off'}
+		<path d="M4 11.25V7a4 4 0 0 1 8 0v4.25l1.25 1.5H2.75L4 11.25Z" />
+		<path d="M6.5 14.25a1.6 1.6 0 0 0 3 0" />
+		<path d="M2.5 2.5 13.5 13.5" />
+	{:else if name === 'folder-plus'}
+		<path d="M2.25 4.5A1.25 1.25 0 0 1 3.5 3.25h2.8l1.4 1.5h4.8a1.25 1.25 0 0 1 1.25 1.25v5.5a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25v-7Z" />
+		<path d="M8 7v3.5M6.25 8.75h3.5" />
+	{:else if name === 'folder-input'}
+		<path d="M2.25 4.5A1.25 1.25 0 0 1 3.5 3.25h2.8l1.4 1.5h4.8a1.25 1.25 0 0 1 1.25 1.25v5.5a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25v-7Z" />
+		<path d="M5.5 8.75h4.75M8.75 7.25l1.5 1.5-1.5 1.5" />
+	{:else if name === 'folder-open'}
+		<path d="M2.25 12V4.5c0-.69.56-1.25 1.25-1.25h2.8l1.4 1.5h4.05c.69 0 1.25.56 1.25 1.25v1.25" />
+		<path d="M2.25 12.75 4.1 8.1c.15-.37.5-.6.9-.6h8.4c.55 0 .92.56.7 1.06l-1.5 3.58c-.16.37-.52.61-.92.61H2.25Z" />
+	{:else if name === 'history'}
+		<path d="M2.5 8A5.5 5.5 0 1 0 8 2.5c-1.56 0-3 .62-4.07 1.66L2.5 5.5" />
+		<path d="M2.5 2.75V5.5h2.75" />
+		<path d="M8 5.25V8l2 1.25" />
+	{:else if name === 'undo'}
+		<path d="M3 6.5h6.25a3.25 3.25 0 0 1 0 6.5H6.5" />
+		<path d="M5.5 4 3 6.5 5.5 9" />
+	{:else if name === 'quote'}
+		<path d="M3.25 3.5v9" />
+		<path d="M6.25 5h6.5M6.25 8h6.5M6.25 11h4" />
+	{:else if name === 'at-sign'}
+		<circle cx="8" cy="8" r="2.5" />
+		<path d="M10.5 5.5v3.4a1.75 1.75 0 0 0 3.5 0V8a6 6 0 1 0-2.4 4.8" />
+	{:else if name === 'hash'}
+		<path d="M6.25 2.75 5 13.25M11 2.75 9.75 13.25M3 6h10.25M2.75 10H13" />
+	{:else if name === 'select-all'}
+		<rect x="2.5" y="2.5" width="11" height="11" rx="2" stroke-dasharray="2.2 2.2" />
+		<rect x="5.75" y="5.75" width="4.5" height="4.5" rx="0.75" />
+	{:else if name === 'eraser'}
+		<path d="M5 13.5 2.6 11.1a1.4 1.4 0 0 1 0-2l6.1-6.1a1.4 1.4 0 0 1 2 0l3 3a1.4 1.4 0 0 1 0 2L8.7 13.5" />
+		<path d="M13.5 13.5H5" />
+		<path d="M5.1 6.6 9.9 11.4" />
+	{:else if name === 'ban'}
+		<circle cx="8" cy="8" r="5.75" />
+		<path d="M3.95 3.95 12.05 12.05" />
+	{:else if name === 'log-in'}
+		<path d="M9.5 2.75h2.25A1.25 1.25 0 0 1 13 4v8a1.25 1.25 0 0 1-1.25 1.25H9.5" />
+		<path d="M2.75 8h6.5" />
+		<path d="M6.75 5.5 9.25 8l-2.5 2.5" />
+	{:else if name === 'chevrons-down-up'}
+		<path d="M5.25 3.5 8 6.25l2.75-2.75" />
+		<path d="M5.25 12.5 8 9.75l2.75 2.75" />
+	{:else if name === 'rename'}
+		<path d="M8 3v10M6.25 3h3.5M6.25 13h3.5" />
+		<path d="M5 5.5H3.25A1.25 1.25 0 0 0 2 6.75v2.5a1.25 1.25 0 0 0 1.25 1.25H5M11 5.5h1.75A1.25 1.25 0 0 1 14 6.75v2.5a1.25 1.25 0 0 1-1.25 1.25H11" />
+	{:else if name === 'check-check'}
+		<path d="M1.75 8.5 4.75 11.5 10.75 4.75" />
+		<path d="M8.6 10.6 9.5 11.5l4.75-5.25" />
 	{/if}
 </svg>
 

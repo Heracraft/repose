@@ -116,6 +116,12 @@ type Goal struct {
 	// Context holds shared instructions, skills, files, attachments, and reference
 	// threads inherited by the lead and every spawned worker (DECISIONS I-2742).
 	Context    *GoalContext `json:"context,omitempty"`
+	// Policy holds daemon-enforced guardrails for the goal (DECISIONS I-2768).
+	Policy     *GoalPolicy  `json:"policy,omitempty"`
+	// Checks holds daemon-executed verification checks attached to the goal.
+	Checks     []GoalCheck  `json:"checks,omitempty"`
+	// Runtime is the live daemon-authoritative lease state, never persisted to disk.
+	Runtime    *GoalRuntime `json:"runtime,omitempty"`
 	Links      []GoalLink   `json:"links,omitempty"`
 	PausedAt   string       `json:"paused_at,omitempty"`
 	FinishedAt string       `json:"finished_at,omitempty"`
@@ -151,6 +157,19 @@ type goalRecord struct {
 	Base string `json:"base,omitempty"`
 	// branchSaid is set once the lead has heard that it moved that checkout.
 	branchSaid bool
+	// Wave holds an active wave barrier collecting parallel worker results.
+	Wave *goalWaveRecord `json:"wave,omitempty"`
+	// WaveRotations counts conductor context resets on this goal.
+	WaveRotations int `json:"wave_rotations,omitempty"`
+	// HandoffNote is the optional note included in the next Blackboard hydration.
+	HandoffNote string `json:"handoff_note,omitempty"`
+
+	// In-memory runtime tracking (never persisted).
+	activeChecks    map[string]*activeGoalCheck
+	lastRuntimeSig  string
+	lastRuntimeFull string
+	lastRuntimePub  time.Time
+	runtimeRev      int64
 }
 
 type StartGoalRequest struct {
@@ -166,6 +185,8 @@ type StartGoalRequest struct {
 	Workers *GoalWorkers `json:"workers,omitempty"`
 	// Context carries optional standing instructions, skills, files, attachments, and reference threads.
 	Context *GoalContext `json:"context,omitempty"`
+	// Policy carries optional daemon-enforced guardrails for the goal.
+	Policy *GoalPolicy `json:"policy,omitempty"`
 }
 
 type GoalStepInput struct {
@@ -255,6 +276,9 @@ func cloneGoal(g *Goal) Goal {
 	out.Links = append([]GoalLink(nil), g.Links...)
 	out.Workers = cloneGoalWorkers(g.Workers)
 	out.Context = cloneGoalContext(g.Context)
+	out.Policy = cloneGoalPolicy(g.Policy)
+	out.Checks = cloneGoalChecks(g.Checks)
+	out.Runtime = cloneGoalRuntime(g.Runtime)
 	return out
 }
 
@@ -342,6 +366,7 @@ func readGoalFile(path, lead string) (*goalRecord, string) {
 	if len(g.ThreadIDs) > maxGoalThreads {
 		g.ThreadIDs = g.ThreadIDs[:maxGoalThreads]
 	}
+	rec.Goal.Runtime = nil // runtime is live-computed, never loaded from disk
 	return &rec, ""
 }
 
@@ -400,16 +425,25 @@ func (r *ThreadRunner) publishGoalRemoved(machine, lead string) {
 func (r *ThreadRunner) goalChangedLocked(rec *goalRecord) {
 	rec.Goal.Revision++
 	rec.Goal.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	g := cloneGoal(&rec.Goal)
+	rec.runtimeRev++
+	g := r.snapshotGoalLocked(rec)
+	sig, full := goalRuntimeSignatures(g.Runtime)
+	rec.lastRuntimeSig = sig
+	rec.lastRuntimeFull = full
+	rec.lastRuntimePub = time.Now()
 	go func() {
 		r.saveGoal(g.Machine, g.LeadThreadID)
 		// A newer change has its own event; an older one must not follow it.
 		r.mu.Lock()
 		cur := r.goals[threadKey(g.Machine, g.LeadThreadID)]
 		latest := cur != nil && cur.Goal.Revision == g.Revision
+		var toPub Goal
+		if latest {
+			toPub = r.snapshotGoalLocked(cur)
+		}
 		r.mu.Unlock()
 		if latest {
-			r.publishGoal(g)
+			r.publishGoal(toPub)
 		}
 	}()
 }
@@ -470,7 +504,7 @@ func (r *ThreadRunner) ListGoals(machine string) []Goal {
 	out := make([]Goal, 0, len(r.goals))
 	for _, rec := range r.goals {
 		if rec.Goal.Machine == machine {
-			out = append(out, cloneGoal(&rec.Goal))
+			out = append(out, r.snapshotGoalLocked(rec))
 		}
 	}
 	r.mu.Unlock()
@@ -490,7 +524,7 @@ func (r *ThreadRunner) GetGoal(machine, lead string) (Goal, error) {
 	if rec == nil {
 		return Goal{}, errGoalNotFound
 	}
-	return cloneGoal(&rec.Goal), nil
+	return r.snapshotGoalLocked(rec), nil
 }
 
 // GetGoalLive returns the goal together with live status, branch, pending
@@ -502,7 +536,7 @@ func (r *ThreadRunner) GetGoalLive(machine, lead string) (Goal, GoalLiveInfo, er
 	if rec == nil {
 		return Goal{}, GoalLiveInfo{}, errGoalNotFound
 	}
-	g := cloneGoal(&rec.Goal)
+	g := r.snapshotGoalLocked(rec)
 	workers := make([]GoalWorkerLive, 0, len(g.ThreadIDs))
 	for _, id := range g.ThreadIDs {
 		k := threadKey(machine, id)
@@ -574,7 +608,7 @@ func (r *ThreadRunner) changeGoal(machine, lead string, change func(rec *goalRec
 		return Goal{}, errGoalNotFound
 	}
 	if err := change(rec, now); err != nil {
-		g := cloneGoal(&rec.Goal)
+		g := r.snapshotGoalLocked(rec)
 		r.mu.Unlock()
 		if errors.Is(err, errGoalUnchanged) {
 			return g, nil
@@ -583,7 +617,12 @@ func (r *ThreadRunner) changeGoal(machine, lead string, change func(rec *goalRec
 	}
 	rec.Goal.Revision++
 	rec.Goal.UpdatedAt = now
-	g := cloneGoal(&rec.Goal)
+	rec.runtimeRev++
+	g := r.snapshotGoalLocked(rec)
+	sig, full := goalRuntimeSignatures(g.Runtime)
+	rec.lastRuntimeSig = sig
+	rec.lastRuntimeFull = full
+	rec.lastRuntimePub = time.Now()
 	r.mu.Unlock()
 	r.saveGoal(machine, lead)
 	r.publishGoal(g)
@@ -607,6 +646,10 @@ func (r *ThreadRunner) StartGoal(ctx context.Context, machine string, req StartG
 		return Goal{}, ThreadDetail{}, err
 	}
 	goalCtx, err := checkGoalContext(req.Context)
+	if err != nil {
+		return Goal{}, ThreadDetail{}, err
+	}
+	goalPol, err := checkGoalPolicy(req.Policy)
 	if err != nil {
 		return Goal{}, ThreadDetail{}, err
 	}
@@ -657,12 +700,13 @@ func (r *ThreadRunner) StartGoal(ctx context.Context, machine string, req StartG
 		Steps: []GoalStep{}, Decisions: []GoalDecision{}, ThreadIDs: []string{lead},
 		Workers:   cloneGoalWorkers(req.Workers),
 		Context:   cloneGoalContext(goalCtx),
+		Policy:    cloneGoalPolicy(goalPol),
 		CreatedAt: now, UpdatedAt: now, Revision: 1,
 	}, Branch: branch, Base: base}
 	r.goals[k] = rec
 	td.GoalLead = lead
 	r.markPersistDirtyLocked(machine, lead)
-	g := cloneGoal(&rec.Goal)
+	g := r.snapshotGoalLocked(rec)
 	r.mu.Unlock()
 
 	var initialAtts []AttachmentRef
@@ -689,6 +733,16 @@ func (r *ThreadRunner) StartGoal(ctx context.Context, machine string, req StartG
 		return Goal{}, ThreadDetail{}, err
 	}
 	r.saveGoal(machine, lead)
+	r.mu.Lock()
+	if cur := r.goals[k]; cur != nil {
+		cur.runtimeRev++
+		g = r.snapshotGoalLocked(cur)
+		sig, full := goalRuntimeSignatures(g.Runtime)
+		cur.lastRuntimeSig = sig
+		cur.lastRuntimeFull = full
+		cur.lastRuntimePub = time.Now()
+	}
+	r.mu.Unlock()
 	r.publishGoal(g)
 	return g, detail, nil
 }
@@ -1062,7 +1116,12 @@ func (r *ThreadRunner) joinGoalLocked(td *ThreadDetail) *Goal {
 	rec.Goal.ThreadIDs = append(rec.Goal.ThreadIDs, td.ID)
 	rec.Goal.Revision++
 	rec.Goal.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	g := cloneGoal(&rec.Goal)
+	rec.runtimeRev++
+	g := r.snapshotGoalLocked(rec)
+	sig, full := goalRuntimeSignatures(g.Runtime)
+	rec.lastRuntimeSig = sig
+	rec.lastRuntimeFull = full
+	rec.lastRuntimePub = time.Now()
 	return &g
 }
 
@@ -1353,6 +1412,9 @@ func (r *ThreadRunner) SettleGoalWorker(ctx context.Context, machine, lead, work
 		if b := r.getRelayBridge(); b != nil {
 			b.SyncIfStarted(ctx)
 		}
+	}
+	if fresh, err := r.GetGoal(machine, lead); err == nil {
+		return fresh, nil
 	}
 	return g, nil
 }
@@ -1694,8 +1756,8 @@ func queuedPeer(td *ThreadDetail) bool {
 func (r *ThreadRunner) nextQueuedLocked(td *ThreadDetail) int {
 	// News of an ended turn that says nothing new is dropped here too, as it
 	// is when it arrives.
-	if slices.ContainsFunc(td.Queue, func(q QueuedMessage) bool { return r.emptyGoalWakeLocked(td, q.PeerOrigin) }) {
-		td.Queue = slices.DeleteFunc(slices.Clone(td.Queue), func(q QueuedMessage) bool { return r.emptyGoalWakeLocked(td, q.PeerOrigin) })
+	if slices.ContainsFunc(td.Queue, func(q QueuedMessage) bool { return r.emptyGoalWakeLocked(td, q.PeerOrigin, q.Text) }) {
+		td.Queue = slices.DeleteFunc(slices.Clone(td.Queue), func(q QueuedMessage) bool { return r.emptyGoalWakeLocked(td, q.PeerOrigin, q.Text) })
 	}
 	if len(td.Queue) == 0 {
 		td.GoalHold = ""
@@ -1933,9 +1995,10 @@ func (r *ThreadRunner) goalTurnPromptLocked(machine, threadID, turnID, prompt st
 		}
 	}
 	ctxBlock := formatGoalContextBlock(rec.Goal.Context, workDir, homeDir, refThreads, false)
+	policyBlock := formatGoalPolicyBlock(rec.Goal.Policy)
 	switch tell {
 	case goalTellBrief:
-		b.WriteString(goalBriefWithRoster(cmd, threadID, r.startTool.known(), roster.Text, ctxBlock))
+		b.WriteString(goalBriefWithRoster(cmd, threadID, r.startTool.known(), roster.Text, ctxBlock+policyBlock))
 		b.WriteString(goalText)
 		note = goalStartedNote
 	case goalTellText:
@@ -1947,6 +2010,9 @@ func (r *ThreadRunner) goalTurnPromptLocked(machine, threadID, turnID, prompt st
 		}
 		if ctxBlock != "" {
 			b.WriteString(ctxBlock)
+		}
+		if policyBlock != "" {
+			b.WriteString(policyBlock)
 		}
 		note = goalChangedNote
 	default:
@@ -1988,6 +2054,9 @@ func (r *ThreadRunner) goalToldLocked(machine, threadID, turnID string, act *act
 	if rec.Tell == goalTellRestarted {
 		rec.Cut = nil
 	}
+	if rec.Tell == goalTellBlackboard {
+		rec.HandoffNote = ""
+	}
 	rec.Tell, rec.toldIn = "", ""
 	return true
 }
@@ -2022,6 +2091,9 @@ Commands (REPOSE_THREAD_ID and REPOSE_GOAL_LEAD are set):
   EOF
   ` + fmt.Sprintf(c, "step") + ` (--id ID | --title T) --state doing|done|blocked [--proof P] [--note N] [--thread-id T] [--now S]
   ` + fmt.Sprintf(c, "now") + ` "status"
+  ` + fmt.Sprintf(c, "wave") + ` --wait-for ID1,ID2 [--label "Wave 1"] [--wake-on all_done|any_done]
+  ` + fmt.Sprintf(c, "check") + ` --name "Tests" --cmd "go test ./..." [--worktree PATH]
+  ` + fmt.Sprintf(c, "handoff") + ` [--note "next wave summary"]
   ` + fmt.Sprintf(c, "settle-worker") + ` WORKER_ID
   ` + fmt.Sprintf(c, "roster") + `
   ` + fmt.Sprintf(c, "decide") + ` --what "choice" --why "reason"

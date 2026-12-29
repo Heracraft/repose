@@ -580,6 +580,14 @@ export class WorkspaceThreadCache {
 		return undefined;
 	}
 
+	async flushIndexDb(): Promise<void> {
+		await workspaceThreadIndexDb.flushPending();
+	}
+
+	getIndexedUpdatedAtMap(machine: string): Promise<Map<string, number>> {
+		return workspaceThreadIndexDb.getUpdatedAtByMachine(machine);
+	}
+
 	/**
 	 * Returns all locally cached ThreadDetails (memory + localStorage + IndexedDB)
 	 * for the specified machines, deduplicated with freshest copy winning.

@@ -93,13 +93,43 @@ func (s *Store) Put(ctx context.Context, userID, projectID uuid.UUID, class stri
 		cur = curT
 	}
 
+	// Resolve effective agent for create default and agy headless check.
 	// agy has no one-shot form, so a headless trigger cannot run it
-	// (I-1941). The agent is resolved as ForGuest resolves it: the
-	// trigger's own, else the project's default. Only a request that
-	// names headless on or an agent is checked, so `repose triggers off`
-	// still works on a trigger whose project default changed since.
+	// (I-1941, I-2771). On create with Headless omitted, triggers default
+	// to non-interactive (headless = true), except agy which defaults to
+	// interactive (headless = false). On edit, omitting Headless preserves
+	// cur.Headless; explicit Headless=true with agy is refused.
+	resolveAgent := func(explicit string) (string, error) {
+		if explicit != "" {
+			return explicit, nil
+		}
+		var def string
+		if err := tx.QueryRow(ctx, `select coalesce(agent_default, '') from projects where id = $1`,
+			projectID).Scan(&def); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		return def, nil
+	}
+
+	var defaultHeadless *bool
+	if created && in.Headless == nil {
+		explicit := ""
+		if in.Agent != nil {
+			explicit = *in.Agent
+		}
+		agent, err := resolveAgent(explicit)
+		if err != nil {
+			return Trigger{}, false, err
+		}
+		h := agent != "agy"
+		defaultHeadless = &h
+	}
+
 	if (in.Headless != nil && *in.Headless) || in.Agent != nil {
 		headless, agent := cur.Headless, cur.Agent
+		if created && defaultHeadless != nil {
+			headless = *defaultHeadless
+		}
 		if in.Headless != nil {
 			headless = *in.Headless
 		}
@@ -107,8 +137,9 @@ func (s *Store) Put(ctx context.Context, userID, projectID uuid.UUID, class stri
 			agent = *in.Agent
 		}
 		if headless && agent == "" {
-			if err := tx.QueryRow(ctx, `select coalesce(agent_default, '') from projects where id = $1`,
-				projectID).Scan(&agent); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			var err error
+			agent, err = resolveAgent("")
+			if err != nil {
 				return Trigger{}, false, err
 			}
 		}
@@ -160,6 +191,10 @@ func (s *Store) Put(ctx context.Context, userID, projectID uuid.UUID, class stri
 		// renumbered these by hand after a column moved and dropped
 		// prompt_path, which Postgres answered with "INSERT has more
 		// target columns than expressions".
+		headlessArg := in.Headless
+		if headlessArg == nil {
+			headlessArg = defaultHeadless
+		}
 		_, err = tx.Exec(ctx, `insert into triggers (
 			id, project_id, name, kind, route_id, route_made,
 			spec, zone, anchor_at, next_at,
@@ -170,13 +205,13 @@ func (s *Store) Put(ctx context.Context, userID, projectID uuid.UUID, class stri
 				$7,$8,$9,$10,
 				$11,coalesce($12, 'checkout'),$13,coalesce($14::int, $23::int),coalesce($15, 1),
 				$16,$17,coalesce($18, 'failed'),coalesce($19, true),coalesce($20, false),coalesce($21, false),coalesce($22, false),
-				$24,$24,coalesce($25, false))`,
+				$24,$24,coalesce($25, true))`,
 			id, projectID, in.Name, in.Kind, routeID, routeMade,
 			specText, zone, anchor, next,
 			prompt, in.Workdir, nilIfEmpty(in.Agent), in.TimeoutS, in.Concurrency,
 			nilIfEmpty(in.Gate), nilIfEmpty(in.Dedupe), in.Notify, in.Enabled,
 			in.AllowStart, in.StopAfter, in.CatchUp,
-			int(DefaultTimeout/time.Second), now, in.Headless)
+			int(DefaultTimeout/time.Second), now, headlessArg)
 		if err != nil {
 			return Trigger{}, false, err
 		}

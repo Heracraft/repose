@@ -1138,6 +1138,8 @@ export async function startFakeCloudServer(options = {}) {
 	}
 
 	let boundOrigin = '';
+	const wakeBehaviors = new Map(); // slug -> { delayMs, postWakeDialFailures }
+	const pendingPostWakeDialFailures = new Map(); // slug -> remaining 503 workspace_dial_failed count
 
 	function applyGlobalApiHeaders(req, res, isWorkspaceProxy = false) {
 		const reqOrigin = req.headers.origin;
@@ -1235,6 +1237,17 @@ export async function startFakeCloudServer(options = {}) {
 				state: proj.state,
 				resting_tier: proj.resting?.tier || null
 			});
+			return;
+		}
+		const remainingDialBlips = pendingPostWakeDialFailures.get(slug) || 0;
+		if (remainingDialBlips > 0) {
+			pendingPostWakeDialFailures.set(slug, remainingDialBlips - 1);
+			sendApiError(
+				res,
+				503,
+				'workspace_dial_failed',
+				'Could not reach Workspace on this machine. Try again shortly.'
+			);
 			return;
 		}
 
@@ -1781,6 +1794,13 @@ export async function startFakeCloudServer(options = {}) {
 				}
 				if (req.method === 'POST' && rest === 'wake') {
 					stats.wakes += 1;
+					const behavior = wakeBehaviors.get(proj.slug);
+					if (behavior?.delayMs > 0) {
+						await new Promise((r) => setTimeout(r, behavior.delayMs));
+					}
+					if (behavior?.postWakeDialFailures > 0) {
+						pendingPostWakeDialFailures.set(proj.slug, behavior.postWakeDialFailures);
+					}
 					proj.state = 'running';
 					proj.resting = null;
 					proj.mem_used_bytes = 1536 * 1024 * 1024;
@@ -1935,6 +1955,9 @@ export async function startFakeCloudServer(options = {}) {
 				if (!sseWaiters.has(slug)) sseWaiters.set(slug, []);
 				sseWaiters.get(slug).push(onReady);
 			});
+		},
+		setWakeBehavior(slug, { delayMs = 0, postWakeDialFailures = 0 } = {}) {
+			wakeBehaviors.set(slug, { delayMs, postWakeDialFailures });
 		},
 		setMachineResting(slug, tier) {
 			const proj = findProject(slug);

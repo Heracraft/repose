@@ -315,6 +315,36 @@ export class WorkspaceThreadIndexDb {
 		return Array.from(byKey.values());
 	}
 
+	/** Returns threadId -> updatedAtMs for non-expired entries cached for one machine. */
+	async getUpdatedAtByMachine(machine: string): Promise<Map<string, number>> {
+		const out = new Map<string, number>();
+		if (!machine) return out;
+		const now = Date.now();
+		const db = await this.#open();
+		if (db) {
+			try {
+				const tx = db.transaction(STORE_NAME, 'readonly');
+				const recs = (await reqToPromise(
+					tx.objectStore(STORE_NAME).index('machine').getAll(machine)
+				)) as IndexedThreadRecord[] | undefined;
+				if (Array.isArray(recs)) {
+					for (const rec of recs) {
+						if (!rec?.threadId || now - rec.cachedAt > IDB_TTL_MS) continue;
+						out.set(rec.threadId, rec.updatedAt);
+					}
+				}
+			} catch {
+				// Return pending writes even when IndexedDB is unavailable.
+			}
+		}
+		for (const detail of this.#pendingWrites.values()) {
+			if (detail.machine !== machine) continue;
+			const ms = Date.parse(detail.updated_at);
+			out.set(detail.id, Number.isFinite(ms) ? ms : now);
+		}
+		return out;
+	}
+
 	async deleteThread(machine: string, threadId: string): Promise<void> {
 		const key = makeKey(machine, threadId);
 		this.#pendingWrites.delete(key);

@@ -13,14 +13,14 @@ import (
 )
 
 const (
-	defaultThreadSearchLimit    = 25
-	maxThreadSearchLimit        = 100
-	maxThreadSearchQueryLen     = 256
-	maxSnippetsPerThread        = 3
-	maxMatchesCountedPerField   = 200
-	maxMatchesCountedPerThread  = 500
-	searchSnippetContextRunes   = 56
-	searchSnippetMaxRunes       = 150
+	defaultThreadSearchLimit   = 25
+	maxThreadSearchLimit       = 100
+	maxThreadSearchQueryLen    = 256
+	maxSnippetsPerThread       = 3
+	maxMatchesCountedPerField  = 200
+	maxMatchesCountedPerThread = 500
+	searchSnippetContextRunes  = 56
+	searchSnippetMaxRunes      = 150
 )
 
 // ErrInvalidSearchQuery is returned when a caller supplies malformed search
@@ -523,6 +523,7 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 		cold = append(cold, coldTarget{id: sum.ID, machine: sum.Machine})
 	}
 	store := r.store
+	redactor := r.redactor
 	r.mu.Unlock()
 
 	matches := make([]ThreadSearchResult, 0, min(len(inMem)+len(cold), limit))
@@ -531,6 +532,9 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 	for _, td := range inMem {
 		if ctx != nil && ctx.Err() != nil {
 			return resp, ctx.Err()
+		}
+		for i := range td.Turns {
+			td.Turns[i] = redactor.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
 		}
 		if res, ok := SearchThreadDetail(td, matcher, scope); ok {
 			matches = append(matches, res)
@@ -549,6 +553,9 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 			rec, ok := store.LoadThread(ct.id, ct.machine)
 			if !ok {
 				continue
+			}
+			for i := range rec.Detail.Turns {
+				rec.Detail.Turns[i] = redactor.ScrubTurn(rec.Detail.Turns[i], true)
 			}
 			if res, matched := SearchThreadDetail(rec.Detail, matcher, scope); matched {
 				matches = append(matches, res)

@@ -1041,17 +1041,17 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 					rawSubOut := extractToolResultText(b.Content)
 					if child.Kind == "bash" {
 						cleaned, exitCode := parseBashOutputAndExitCode(rawSubOut)
-						child.Output = truncateUTF8(cleaned, maxToolOutputLen)
+						child.Output = captureToolOutput(cleaned, maxToolOutputLen)
 						if exitCode != nil {
 							child.ExitCode = exitCode
 						}
 					} else {
-						child.Output = truncateUTF8(rawSubOut, maxToolOutputLen)
+						child.Output = captureToolOutput(rawSubOut, maxToolOutputLen)
 					}
 					if b.IsError || (child.ExitCode != nil && *child.ExitCode != 0) {
 						child.Status = "error"
 						if child.Kind != "bash" && child.ErrorMsg == "" {
-							child.ErrorMsg = truncateUTF8(strings.TrimSpace(rawSubOut), 240)
+							child.ErrorMsg = captureToolOutput(strings.TrimSpace(rawSubOut), 240)
 						}
 					} else {
 						child.Status = "ok"
@@ -1112,20 +1112,20 @@ func (s *claudeTurnSink) handleEvent(rawLine []byte) {
 				switch step.Kind {
 				case "bash":
 					cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
-					step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					step.Output = captureToolOutput(cleaned, maxToolOutputLen)
 					if exitCode != nil {
 						step.ExitCode = exitCode
 					}
 				case "subagent":
 					cleaned := fallbackStr(s.subagentText[b.ToolUseID], cleanClaudeSubagentSummary(rawOut))
-					step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					step.Output = captureToolOutput(cleaned, maxToolOutputLen)
 				default:
-					step.Output = truncateUTF8(rawOut, maxToolOutputLen)
+					step.Output = captureToolOutput(rawOut, maxToolOutputLen)
 				}
 				if b.IsError || (step.ExitCode != nil && *step.ExitCode != 0) {
 					step.Status = "error"
 					if step.Kind != "bash" && step.ErrorMsg == "" {
-						step.ErrorMsg = truncateUTF8(strings.TrimSpace(rawOut), 240)
+						step.ErrorMsg = captureToolOutput(strings.TrimSpace(rawOut), 240)
 					}
 				} else {
 					step.Status = "ok"
@@ -1326,8 +1326,8 @@ func readClaudeTaskOutput(path string) string {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	buf, _ := io.ReadAll(io.LimitReader(f, maxToolOutputLen))
-	return truncateUTF8(strings.TrimRight(string(buf), "\n"), maxToolOutputLen)
+	buf, _ := io.ReadAll(io.LimitReader(f, maxRedactScanBytes))
+	return captureToolOutput(strings.TrimRight(string(buf), "\n"), maxToolOutputLen)
 }
 
 // claudeStreamProc owns one long-lived `claude -p --input-format stream-json --output-format stream-json`

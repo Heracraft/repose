@@ -141,6 +141,14 @@ class WorkspaceModeStore {
 		return this.#detectPromise;
 	}
 
+	registerSlugProjectIds(entries: readonly { slug: string; projectId?: string }[]): void {
+		for (const { slug, projectId } of entries) {
+			if (!slug || !projectId) continue;
+			this.#slugToId.set(slug, projectId);
+			this.#idToSlug.set(projectId, slug);
+		}
+	}
+
 	registerProjects(projects: readonly Project[]): void {
 		const nextSlugs: Record<string, true> = {};
 		for (const p of projects) {

@@ -45,6 +45,7 @@ func scriptedClaude(t *testing.T, plan ...string) *claudeScript {
 	s.usage(`{"totalTokens":31224,"maxTokens":1000000,"model":"claude-haiku-5-5","autoCompactThreshold":967000,"isAutoCompactEnabled":true}`)
 	writeFakeExecutable(t, bin, "claude", fmt.Sprintf(`#!/usr/bin/env python3
 import json,os,queue,re,signal,sys,threading,time
+if os.environ.get("REPOSE_WORKSPACE_TITLE_GEN")=="1": sys.exit(1)
 D,F=%q,%q
 def path(n): return os.path.join(D,n)
 plan=json.load(open(path("plan.json")))

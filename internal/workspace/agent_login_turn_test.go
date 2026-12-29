@@ -358,7 +358,7 @@ echo '{"event":"result","result":{"conversation_id":"agy-conv-88","status":"SUCC
 			t.Fatal(err)
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			if d, rest, ok := strings.Cut(line, "\t"); ok && strings.Contains(rest, prompt) {
+			if d, rest, ok := strings.Cut(line, "\t"); ok && strings.Contains(rest, prompt) && !strings.Contains(rest, titleGenInitialHeader) {
 				dir, args = d, rest
 			}
 		}

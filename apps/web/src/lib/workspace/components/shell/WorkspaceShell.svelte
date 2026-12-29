@@ -39,6 +39,7 @@
 	import AgentLoginDialog from '../logins/AgentLoginDialog.svelte';
 	import TerminalPanel from '../terminal/TerminalPanel.svelte';
 	import ShortcutsDialog from './ShortcutsDialog.svelte';
+	import ContextMenu from './ContextMenu.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 
 	let {
@@ -529,6 +530,7 @@
 	<ShortcutsDialog />
 	<DiagramLightbox />
 	<MarkdownImageLightbox />
+	<ContextMenu />
 	<OnboardingOverlay
 		bind:open={workspaceGuideOpen}
 		mode="workspace-first"

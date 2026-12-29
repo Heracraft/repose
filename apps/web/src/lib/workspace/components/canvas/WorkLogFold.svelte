@@ -8,6 +8,13 @@
 		renderDiffLineHtml,
 		type ComputedDiff
 	} from '$lib/workspace/diff';
+	import {
+		contextMenuTarget,
+		selectedText,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard, menuOrNull } from '$lib/workspace/contextMenuRows';
+	import { fileBaseName } from '$lib/workspace/fs';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { highlightCode, highlightLine } from '$lib/workspace/highlight';
@@ -326,6 +333,117 @@
 		} finally {
 			stopping = { ...stopping, [threadId]: false };
 		}
+	}
+
+	/**
+	 * A right-click on a step: its command, its file or its delegated thread.
+	 * A thinking step and a step with one action have no menu; the thread's
+	 * answers. The copies go through `copyText`, so "Copied" shows on the step.
+	 */
+	function stepContextMenu(step: ToolStep, el: Element): ContextMenuInput[] | null {
+		if (step.kind === 'think') return null;
+		const selection = selectedText(el);
+		const copySelection: ContextMenuInput = Boolean(selection) && {
+			type: 'item',
+			id: 'copy',
+			label: 'Copy',
+			icon: 'copy',
+			shortcut: '⌘C',
+			run: () => copyToClipboard(selection)
+		};
+
+		const child = delegatedThread(step);
+		if (child) {
+			const output = step.output ?? '';
+			return menuOrNull([
+				copySelection,
+				isWorkspaceFeatureEnabled('nestedThreadSplit') && {
+					type: 'item',
+					id: 'open-split',
+					label: 'Open in split',
+					icon: 'thread-side',
+					run: () => openDelegated(step)
+				},
+				{
+					type: 'item',
+					id: 'open-centre',
+					label: 'Open in the centre',
+					icon: 'promote',
+					run: () => openDelegatedFull(step)
+				},
+				Boolean(output) && {
+					type: 'item',
+					id: 'copy-result',
+					label: 'Copy result',
+					icon: 'copy',
+					run: () => copyText(`subout-${step.id}`, output)
+				},
+				child.status === 'working' && {
+					type: 'item',
+					id: 'stop',
+					label: 'Stop',
+					icon: 'stop',
+					disabled: Boolean(stopping[child.id]),
+					run: () => stopDelegated(child.id)
+				}
+			]);
+		}
+
+		if (step.kind === 'bash') {
+			const cmd = bashCommandText(step);
+			const output = step.output ?? '';
+			return menuOrNull([
+				copySelection,
+				Boolean(cmd) && {
+					type: 'item',
+					id: 'copy-command',
+					label: 'Copy command',
+					icon: 'copy',
+					run: () => copyText(`cmd-${step.id}`, cmd)
+				},
+				Boolean(output) && {
+					type: 'item',
+					id: 'copy-output',
+					label: 'Copy output',
+					icon: 'copy',
+					run: () => copyText(`out-${step.id}`, output)
+				},
+				Boolean(cmd) &&
+					terminalPanel.scriptsSupported && {
+						type: 'item',
+						id: 'run-in-terminal',
+						label: 'Run in terminal',
+						icon: 'terminal',
+						run: () => terminalPanel.runCommand(cmd)
+					}
+			]);
+		}
+
+		const path = step.file_path ?? '';
+		if (!path) return null;
+		return menuOrNull([
+			{ type: 'header', label: fileBaseName(path) },
+			copySelection,
+			{
+				type: 'item',
+				id: 'open-file',
+				label: 'Open',
+				icon: 'file',
+				run: () =>
+					workspaceStore.openFile(path, {
+						startLine: step.start_line,
+						endLine: step.end_line,
+						worktree: targetWorktree
+					})
+			},
+			{
+				type: 'item',
+				id: 'copy-path',
+				label: 'Copy path',
+				icon: 'copy',
+				run: () => copyText(`path-${step.id}`, path)
+			}
+		]);
 	}
 
 	function flattenSubsteps(substeps?: ToolStep[]): (ToolStep & { _rolePrefix?: string })[] {
@@ -1128,6 +1246,10 @@
 		class:is-open={stepOpen}
 		data-step-id={step.id}
 		data-by-user={mine || undefined}
+		use:contextMenuTarget={{
+			label: 'Step actions',
+			build: (_event, el) => stepContextMenu(step, el)
+		}}
 	>
 		<div class="step-row" class:is-think={isThink} class:is-subagent={isSubagent}>
 			<button

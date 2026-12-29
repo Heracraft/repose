@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -29,6 +30,7 @@ type localBackend struct {
 	upstream   *url.URL
 	httpClient *http.Client
 	transport  *http.Transport
+	archive    *threadArchive
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -40,14 +42,19 @@ type localBackend struct {
 	browserViews  atomic.Int64
 }
 
-func newLocalBackend(version, workspaceURL, localDir string, hub *EventHub) (*localBackend, error) {
+func newLocalBackend(version, workspaceURL, localDir, archivePath string, log *slog.Logger, hub *EventHub) (*localBackend, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+	archive, archErr := openThreadArchive(archivePath, archiveConfig{}, log)
+	if archErr != nil && log != nil {
+		log.Warn("local thread archive disabled", "event", "archive_open_failed", "err", archErr)
+	}
 	lb := &localBackend{
 		version:      version,
 		hub:          hub,
 		workspaceURL: strings.TrimSpace(workspaceURL),
 		localDir:     strings.TrimSpace(localDir),
 		machineID:    newID(),
+		archive:      archive,
 		ctx:          ctx,
 		cancel:       cancel,
 	}
@@ -102,6 +109,9 @@ func (l *localBackend) Mode() string { return "local" }
 
 func (l *localBackend) Close() {
 	l.cancel()
+	if l.archive != nil {
+		l.archive.Close()
+	}
 	if l.wsServer != nil {
 		l.wsServer.Close()
 	}
@@ -391,12 +401,23 @@ func (l *localBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 	}
 	kind, targetPath, targetQuery := rewriteWorkspacePath(slug, rest, r.URL.RawQuery)
 
+	outW := w
+	var archiveTap *archiveTapResponseWriter
+	capKind, capTID := classifyWorkspaceArchiveRoute(r.Method, targetPath, targetQuery)
+	if l.archive != nil && capKind != passiveCaptureNone {
+		archiveTap = &archiveTapResponseWriter{ResponseWriter: w}
+		outW = archiveTap
+		defer func() {
+			l.archive.ingestCapturedResponse(slug, capKind, capTID, archiveTap)
+		}()
+	}
+
 	if l.wsHandler != nil {
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = targetPath
 		r2.URL.RawPath = ""
 		r2.URL.RawQuery = targetQuery
-		l.wsHandler.ServeHTTP(w, r2)
+		l.wsHandler.ServeHTTP(outW, r2)
 		return
 	}
 
@@ -433,7 +454,7 @@ func (l *localBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			writeError(rw, http.StatusBadGateway, "upstream_unreachable", "Local workspace server is unreachable.", nil)
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(outW, r)
 }
 
 func (l *localBackend) GetWorkspaceState(w http.ResponseWriter, _ *http.Request) {

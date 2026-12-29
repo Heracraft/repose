@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -383,5 +385,336 @@ func TestAutomatedTitlePromptsFilteredFromTranscriptScanner(t *testing.T) {
 	}
 	if isAutomatedSubagentPrompt("Help me refactor the authentication middleware.") {
 		t.Fatalf("normal user prompt must not be filtered")
+	}
+}
+
+func TestPickFastestTitleModel(t *testing.T) {
+	t.Run("claude prefers newest haiku over dated older haiku", func(t *testing.T) {
+		models := []AgentModelOption{
+			{ID: "claude-haiku-4-5-20251001"},
+			{ID: "claude-opus-5-6"},
+			{ID: "claude-haiku-5-5"},
+			{ID: "claude-sonnet-5-6"},
+		}
+		if got := pickFastestTitleModel(AgentClaude, models, "claude-opus-5-6"); got != "claude-haiku-5-5" {
+			t.Fatalf("got %q, want claude-haiku-5-5", got)
+		}
+		if got := pickFastestTitleModel(AgentClaude, nil, "claude-opus-5-6"); got != "haiku" {
+			t.Fatalf("empty catalog got %q, want haiku alias", got)
+		}
+	})
+
+	t.Run("agy picks fast low tier instead of neon-high", func(t *testing.T) {
+		models := []AgentModelOption{
+			{ID: "gemini-4-neon-high"},
+			{ID: "gemini-4-carbon-low"},
+			{ID: "gemini-helium-low"},
+			{ID: "gemini-4-hydrogen-low"},
+			{ID: "claude-opus-5-5-high"},
+		}
+		if got := pickFastestTitleModel(AgentAgy, models, "gemini-4-neon-high"); got != "gemini-4-hydrogen-low" {
+			t.Fatalf("got %q, want gemini-4-hydrogen-low", got)
+		}
+		withFlash := append(models, AgentModelOption{ID: "gemini-2.5-flash"}, AgentModelOption{ID: "gemini-2.5-flash-lite"})
+		if got := pickFastestTitleModel(AgentAgy, withFlash, "gemini-4-neon-high"); got != "gemini-2.5-flash-lite" {
+			t.Fatalf("got %q, want gemini-2.5-flash-lite", got)
+		}
+	})
+
+	t.Run("codex picks mini or newest sol", func(t *testing.T) {
+		models := []AgentModelOption{
+			{ID: "gpt-5.6-sol"},
+			{ID: "gpt-6.2-sol"},
+			{ID: "gpt-6.2-astra"},
+		}
+		if got := pickFastestTitleModel(AgentCodex, models, "gpt-6.2-astra"); got != "gpt-6.2-sol" {
+			t.Fatalf("got %q, want gpt-6.2-sol", got)
+		}
+		withMini := append(models, AgentModelOption{ID: "gpt-5.4-mini"})
+		if got := pickFastestTitleModel(AgentCodex, withMini, "gpt-6.2-astra"); got != "gpt-5.4-mini" {
+			t.Fatalf("got %q, want gpt-5.4-mini", got)
+		}
+	})
+
+	t.Run("opencode and pi stay inside current model provider", func(t *testing.T) {
+		models := []AgentModelOption{
+			{ID: "google/gemini-2.5-flash-lite"},
+			{ID: "anthropic/claude-opus-5-5"},
+			{ID: "anthropic/claude-haiku-4-5"},
+			{ID: "anthropic/claude-haiku-5-5"},
+		}
+		if got := pickFastestTitleModel(AgentOpenCode, models, "anthropic/claude-opus-5-5"); got != "anthropic/claude-haiku-5-5" {
+			t.Fatalf("opencode got %q, want anthropic/claude-haiku-5-5", got)
+		}
+		if got := pickFastestTitleModel(AgentPi, models, "openai/o3"); got != "openai/o3" {
+			t.Fatalf("pi without same-provider fast model got %q, want openai/o3", got)
+		}
+	})
+}
+
+func TestBuildTitleCommandStrippedFlags(t *testing.T) {
+	claudeInv := buildTitleCommand(asideRunSpec{Agent: AgentClaude, Model: "claude-haiku-5-5", Prompt: "hello"})
+	claudeJoined := strings.Join(claudeInv.Args, "\x00")
+	for _, want := range []string{"--tools\x00", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources\x00", "--no-chrome", "--effort\x00low", "--system-prompt", "--no-session-persistence", "--model\x00claude-haiku-5-5"} {
+		if !strings.Contains(claudeJoined, want) {
+			t.Fatalf("claude title args %v missing %q", claudeInv.Args, want)
+		}
+	}
+
+	codexInv := buildTitleCommand(asideRunSpec{Agent: AgentCodex, Model: "gpt-6.2-sol", Prompt: "hello"})
+	codexJoined := strings.Join(codexInv.Args, "\x00")
+	for _, want := range []string{"--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "model_reasoning_effort=low", "-m\x00gpt-6.2-sol"} {
+		if !strings.Contains(codexJoined, want) {
+			t.Fatalf("codex title args %v missing %q", codexInv.Args, want)
+		}
+	}
+
+	agyInv := buildTitleCommand(asideRunSpec{Agent: AgentAgy, Model: "gemini-4-hydrogen-low", Prompt: "hello"})
+	agyJoined := strings.Join(agyInv.Args, "\x00")
+	for _, want := range []string{"--disable-slash-commands", "--effort\x00low", "--model\x00gemini-4-hydrogen-low"} {
+		if !strings.Contains(agyJoined, want) {
+			t.Fatalf("agy title args %v missing %q", agyInv.Args, want)
+		}
+	}
+
+	piInv := buildTitleCommand(asideRunSpec{Agent: AgentPi, Model: "anthropic/claude-haiku-5-5", Prompt: "hello"})
+	piJoined := strings.Join(piInv.Args, "\x00")
+	for _, want := range []string{"--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--thinking\x00off", "--system-prompt", "--provider\x00anthropic", "--model\x00claude-haiku-5-5"} {
+		if !strings.Contains(piJoined, want) {
+			t.Fatalf("pi title args %v missing %q", piInv.Args, want)
+		}
+	}
+}
+
+func TestPickTitleGenModelDoesNotBlockOnColdDiscovery(t *testing.T) {
+	homeDir := t.TempDir()
+	md := NewModelDiscovery(homeDir)
+	md.runCmdFn = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil, nil
+		}
+	}
+	srv := NewServer(Config{
+		RepoRoot:   t.TempDir(),
+		HomeDir:    homeDir,
+		ThreadsDir: t.TempDir(),
+		Mode:       "local",
+	})
+	t.Cleanup(srv.Close)
+	srv.runner.models = md
+
+	start := time.Now()
+	got := srv.runner.pickTitleGenModel(context.Background(), AgentClaude, "claude-opus-5-6")
+	elapsed := time.Since(start)
+	if got != "haiku" {
+		t.Fatalf("got model %q, want haiku", got)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("pickTitleGenModel blocked for %v on cold discovery", elapsed)
+	}
+}
+
+func TestTitleWorkerPoolClaudeReuseConcurrentFallbackAndIdleReap(t *testing.T) {
+	dir := t.TempDir()
+	spawnsFile := filepath.Join(dir, "spawns.log")
+	oneshotFile := filepath.Join(dir, "oneshot.log")
+	fakeClaude := filepath.Join(dir, "claude")
+	script := `#!/usr/bin/env python3
+import sys, json, os, time
+
+args = sys.argv[1:]
+is_stream = "--input-format" in args
+if not is_stream:
+    with open(` + `"` + oneshotFile + `"` + `, "a") as f:
+        f.write("oneshot\n")
+    print(json.dumps({"type":"result","result":"{\"title\":\"Concurrent fallback title\",\"needsRefinement\":false}","is_error":False,"modelUsage":{"claude-haiku-5-5":{}}}), flush=True)
+    sys.exit(0)
+
+with open(` + `"` + spawnsFile + `"` + `, "a") as f:
+    f.write(f"{os.getpid()}\n")
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    text = msg.get("message", {}).get("content", "")
+    if "SLOW_HOLD" in text:
+        time.sleep(0.35)
+    if "FORCE_ERR" in text:
+        print(json.dumps({"type":"result","result":"simulated failure","is_error":True}), flush=True)
+        continue
+    title = "First warm title" if "FIRST" in text else "Second warm title"
+    print(json.dumps({"type":"result","result":json.dumps({"title":title,"needsRefinement":False}),"is_error":False,"modelUsage":{"claude-haiku-5-5":{}}}), flush=True)
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	pool := newTitleWorkerPool()
+	pool.idleTimeout = 150 * time.Millisecond
+	pool.lookPath = func(bin string) (string, error) {
+		if bin == "claude" {
+			return fakeClaude, nil
+		}
+		return "", errors.New("not found")
+	}
+	t.Cleanup(pool.Close)
+
+	// 1. Two consecutive calls reuse the exact same warm worker process.
+	res1, err := pool.Run(context.Background(), asideRunSpec{Agent: AgentClaude, Model: "claude-haiku-5-5", Prompt: "FIRST prompt"})
+	if err != nil {
+		t.Fatalf("warm call 1 failed: %v", err)
+	}
+	t1, _, ok1 := parseGeneratedThreadTitle(res1.AnswerMD)
+	if !ok1 || t1 != "First warm title" {
+		t.Fatalf("warm call 1 title=%q ok=%v", t1, ok1)
+	}
+	pids := pool.PIDs()
+	if len(pids) != 1 || pids[0] <= 1 {
+		t.Fatalf("expected 1 warm worker PID, got %v", pids)
+	}
+
+	res2, err := pool.Run(context.Background(), asideRunSpec{Agent: AgentClaude, Model: "claude-haiku-5-5", Prompt: "SECOND prompt"})
+	if err != nil {
+		t.Fatalf("warm call 2 failed: %v", err)
+	}
+	t2, _, ok2 := parseGeneratedThreadTitle(res2.AnswerMD)
+	if !ok2 || t2 != "Second warm title" {
+		t.Fatalf("warm call 2 title=%q ok=%v", t2, ok2)
+	}
+
+	rawSpawns, _ := os.ReadFile(spawnsFile)
+	if lines := strings.Split(strings.TrimSpace(string(rawSpawns)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected 1 warm worker spawn across 2 calls, got %d (%q)", len(lines), string(rawSpawns))
+	}
+
+	// 2. Concurrent call while warm worker is busy gets errTitleWorkerBusy immediately (no head-of-line stall).
+	slowDone := make(chan error, 1)
+	go func() {
+		_, rerr := pool.Run(context.Background(), asideRunSpec{Agent: AgentClaude, Model: "claude-haiku-5-5", Prompt: "SLOW_HOLD FIRST"})
+		slowDone <- rerr
+	}()
+	time.Sleep(40 * time.Millisecond)
+	_, busyErr := pool.Run(context.Background(), asideRunSpec{Agent: AgentClaude, Model: "claude-haiku-5-5", Prompt: "concurrent"})
+	if !errors.Is(busyErr, errTitleWorkerBusy) {
+		t.Fatalf("expected errTitleWorkerBusy, got %v", busyErr)
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow warm call failed: %v", err)
+	}
+
+	// 3. Idle timeout reaps the worker automatically.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(pool.PIDs()) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := pool.PIDs(); len(got) != 0 {
+		t.Fatalf("expected warm worker to be reaped after idleTimeout, still had PIDs %v", got)
+	}
+
+	// 4. Error on warm worker evicts it cleanly and ThreadRunner falls back to one-shot CLI.
+	srv := NewServer(Config{
+		RepoRoot:   t.TempDir(),
+		HomeDir:    t.TempDir(),
+		ThreadsDir: t.TempDir(),
+		Mode:       "local",
+	})
+	t.Cleanup(srv.Close)
+	srv.runner.titleWorkers.lookPath = pool.lookPath
+	gotTitle, _, err := srv.runner.runTitleGeneration(context.Background(), srv.fleet.LocalSlug(), AgentClaude, "claude-haiku-5-5", dir, "FORCE_ERR prompt")
+	if err != nil {
+		t.Fatalf("expected fallback to one-shot CLI on warm error, got err: %v", err)
+	}
+	if gotTitle != "Concurrent fallback title" {
+		t.Fatalf("fallback title=%q, want Concurrent fallback title", gotTitle)
+	}
+	if _, err := os.Stat(oneshotFile); err != nil {
+		t.Fatalf("expected one-shot fallback CLI to be invoked: %v", err)
+	}
+}
+
+func TestTitleWorkerPoolAgyACPReuseAndPermissionDeny(t *testing.T) {
+	dir := t.TempDir()
+	spawnsFile := filepath.Join(dir, "agy_spawns.log")
+	permDeniedFile := filepath.Join(dir, "perm_denied.log")
+	fakeAgy := filepath.Join(dir, "agy")
+	script := `#!/usr/bin/env python3
+import sys, json, os
+
+with open(` + `"` + spawnsFile + `"` + `, "a") as f:
+    f.write(f"{os.getpid()}\n")
+
+sess_n = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif method == "session/new":
+        params = msg.get("params") or {}
+        if params.get("mcpServers") != []:
+            print(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"mcpServers must be empty"}}), flush=True)
+            continue
+        sess_n += 1
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":f"s-{sess_n}"}}), flush=True)
+    elif method == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif method == "session/prompt":
+        sid = (msg.get("params") or {}).get("sessionId")
+        # Send an unexpected permission request to verify title worker denies it immediately.
+        print(json.dumps({"jsonrpc":"2.0","id":999,"method":"session/request_permission","params":{"sessionId":sid}}), flush=True)
+        reply_line = sys.stdin.readline().strip()
+        reply = json.loads(reply_line)
+        if ((reply.get("result") or {}).get("outcome") or {}).get("outcome") == "cancelled":
+            with open(` + `"` + permDeniedFile + `"` + `, "a") as f:
+                f.write("cancelled\n")
+        title = f"Warm AGY title {sess_n}"
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":json.dumps({"title":title,"needsRefinement":False})}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+`
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+
+	pool := newTitleWorkerPool()
+	pool.lookPath = func(bin string) (string, error) {
+		if bin == "agy" {
+			return fakeAgy, nil
+		}
+		return "", errors.New("not found")
+	}
+	t.Cleanup(pool.Close)
+
+	for i, want := range []string{"Warm AGY title 1", "Warm AGY title 2"} {
+		res, err := pool.Run(context.Background(), asideRunSpec{Agent: AgentAgy, Model: "gemini-4-hydrogen-low", Prompt: "prompt"})
+		if err != nil {
+			t.Fatalf("agy warm call %d failed: %v", i+1, err)
+		}
+		got, _, ok := parseGeneratedThreadTitle(res.AnswerMD)
+		if !ok || got != want {
+			t.Fatalf("agy warm call %d: got %q (ok=%v), want %q", i+1, got, ok, want)
+		}
+	}
+
+	rawSpawns, _ := os.ReadFile(spawnsFile)
+	if lines := strings.Split(strings.TrimSpace(string(rawSpawns)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected 1 warm agy acp spawn across 2 calls, got %d", len(lines))
+	}
+	rawDenied, _ := os.ReadFile(permDeniedFile)
+	if lines := strings.Split(strings.TrimSpace(string(rawDenied)), "\n"); len(lines) != 2 {
+		t.Fatalf("expected 2 cancelled permission replies, got %q", string(rawDenied))
 	}
 }

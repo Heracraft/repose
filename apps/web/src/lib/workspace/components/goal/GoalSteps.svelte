@@ -22,6 +22,8 @@
 		type StepLook,
 		type StepView
 	} from '$lib/workspace/goals';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard, menuOrNull } from '$lib/workspace/contextMenuRows';
 	import { formatThreadModelBadge } from '$lib/workspace/workerPool';
 	import type { AgentOption } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -175,6 +177,71 @@
 		}
 	}
 
+	/**
+	 * A right-click on a step: its thread, its proof, its note. A step with fewer
+	 * than two of these has no menu.
+	 */
+	function stepContextMenu(
+		v: StepView,
+		hasDetail: boolean,
+		detailOpen: boolean
+	): ContextMenuInput[] | null {
+		const threadId = v.thread?.id;
+		const proof = v.proof;
+		const inApp = proof && shouldOpenProofInApp(proof) ? proof : undefined;
+		const href = proof && 'href' in proof && proof.href ? proof.href : '';
+		return menuOrNull([
+			threadId !== undefined &&
+				onOpenThreadSide && {
+					type: 'item',
+					id: 'open-split',
+					label: 'Open in split',
+					icon: 'thread-side',
+					run: () => onOpenThreadSide(threadId)
+				},
+			threadId !== undefined &&
+				onOpenThread && {
+					type: 'item',
+					id: 'open-centre',
+					label: 'Open in the centre',
+					icon: 'promote',
+					run: () => onOpenThread(threadId)
+				},
+			inApp && {
+				type: 'item',
+				id: 'open-proof',
+				label: inApp.kind === 'file' ? 'Open file' : 'View changes',
+				icon: inApp.kind === 'file' ? 'file' : 'diff',
+				run: () => onOpenProof?.(inApp, v)
+			},
+			href && {
+				type: 'item',
+				id: 'open-link',
+				label: 'Open link',
+				icon: 'external',
+				run: () => {
+					if (!onOutsideLink?.(href, new MouseEvent('click')) && typeof window !== 'undefined') {
+						window.open(href, '_blank', 'noopener,noreferrer');
+					}
+				}
+			},
+			href && {
+				type: 'item',
+				id: 'copy-link',
+				label: 'Copy link',
+				icon: 'link',
+				run: () => copyToClipboard(href, 'Link copied')
+			},
+			hasDetail && {
+				type: 'item',
+				id: 'toggle-note',
+				label: detailOpen ? 'Hide note' : 'Show note',
+				icon: detailOpen ? 'chevron-up' : 'chevron-down',
+				run: () => toggleStepNote(v.step.id)
+			}
+		]);
+	}
+
 	/** Show a native title tooltip only when text actually clips, never covering adjacent rows. */
 	function overflowTitle(el: HTMLElement, text: string) {
 		let current = text;
@@ -259,6 +326,7 @@
 				return 'Deleted';
 			case 'idle': {
 				if (v.look !== 'stalled') return '';
+				if (goalKind === 'draining') return 'Draining';
 				if (goalKind === 'paused') return 'Paused';
 				if (goalKind === 'held') return 'Held';
 				const age = shortAge(v.fact.at, nowMs);
@@ -422,6 +490,10 @@
 			class:is-side-open={isSideOpen}
 			data-look={v.look}
 			data-testid="goal-step"
+			use:contextMenuTarget={{
+				label: 'Step actions',
+				build: () => stepContextMenu(v, hasDetail, detailOpen)
+			}}
 			onclick={canNavigate ? (e) => handleRowClick(v, e) : undefined}
 			ondblclick={hasThread ? (e) => handleRowDblClick(v, e) : undefined}
 		>

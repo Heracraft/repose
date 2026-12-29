@@ -50,14 +50,14 @@ type turnEvItem struct {
 type relayBridge struct {
 	server *Server
 
-	sockMu     sync.Mutex // serializes startSocket / ensureSocketHealthy / Close socket lifecycle
-	mu         sync.Mutex
-	socketPath string
-	listener   net.Listener
-	httpSrv    *http.Server
-	started    bool
-	bound      bool
-	boundInfo  os.FileInfo
+	sockMu        sync.Mutex // serializes startSocket / ensureSocketHealthy / Close socket lifecycle
+	mu            sync.Mutex
+	socketPath    string
+	listener      net.Listener
+	httpSrv       *http.Server
+	started       bool
+	bound         bool
+	boundInfo     os.FileInfo
 	hasSynced     bool
 	syncFailing   bool
 	syncFailLogAt time.Time
@@ -187,6 +187,8 @@ func (b *relayBridge) startSocketLocked() error {
 	// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
+	mux.HandleFunc("POST /internal/relay/trigger", b.handleTrigger)
+	mux.HandleFunc("POST /internal/relay/trigger-cancel", b.handleTriggerCancel)
 	mux.HandleFunc("POST "+codexHookPath, b.handleCodexHook)
 
 	srv := &http.Server{
@@ -850,7 +852,7 @@ func (b *relayBridge) NotifyTurnLifecycleWithID(noticeID, threadID, kind, state,
 			ThreadID: threadID,
 			Kind:     kind,
 			State:    state,
-			Summary:  truncateUTF8(strings.TrimSpace(summary), 256),
+			Summary:  captureToolOutput(strings.TrimSpace(summary), 256),
 		},
 	})
 }
@@ -1527,6 +1529,18 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// Enforce Goal Policy Envelope (I-2768): worktrees_only isolates write-capable
+	// workers and base_branch sets the default base for new worktrees.
+	var goalPol *GoalPolicy
+	if pol := b.server.runner.goalPolicy(localSlug, strings.TrimSpace(req.FromThreadID)); pol != nil {
+		goalPol = pol
+		if pol.WorktreesOnly && access != AccessPlan && !req.NewWorktree && strings.TrimSpace(req.Dir) == "" {
+			req.NewWorktree = true
+		}
+		if pol.BaseBranch != "" && req.NewWorktree && strings.TrimSpace(req.BaseBranch) == "" {
+			req.BaseBranch = pol.BaseBranch
+		}
+	}
 	var targetWorktree string
 	switch {
 	case req.NewWorktree:
@@ -1563,6 +1577,14 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 				Code:   "invalid_argument",
 				Reason: fmt.Sprintf("dir %q does not match any worktree in this project", req.Dir),
 				Hint:   hint,
+			})
+			return
+		}
+		if goalPol != nil && goalPol.WorktreesOnly && access != AccessPlan && b.server.runner.checkWorktreePolicyViolation(matched) {
+			writeJSON(w, http.StatusConflict, relay.WorkspaceSpawnResponse{
+				Code:   "policy_refused",
+				Reason: "goal policy requires isolated worktrees for write-capable workers",
+				Hint:   "pass new_worktree=true or target a non-main worktree",
 			})
 			return
 		}

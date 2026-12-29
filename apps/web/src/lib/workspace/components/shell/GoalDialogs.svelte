@@ -19,7 +19,7 @@
 		sameGoalWorkers,
 		workersToPoolEntries
 	} from '$lib/workspace/workerPool';
-	import type { GoalContext, GoalWorkerPoolEntry } from '$lib/workspace/types';
+	import type { GoalContext, GoalPolicy, GoalWorkerPoolEntry } from '$lib/workspace/types';
 	import GoalContextComposer from './GoalContextComposer.svelte';
 	import WorkerPoolPicker from './WorkerPoolPicker.svelte';
 
@@ -54,6 +54,10 @@
 	let workerPool = $state<GoalWorkerPoolEntry[]>([]);
 	let lockSingle = $state(false);
 	let restrictToPool = $state(false);
+	let blockBrowserBridge = $state(false);
+	let blockGitPush = $state(false);
+	let worktreesOnly = $state(false);
+	let baseBranch = $state('');
 
 	const agents = $derived(workspaceStore.agentsForMachine(goal?.machine).filter((a) => a.installed));
 	const accounts = $derived(usageAccounts.list(goal?.machine));
@@ -64,10 +68,30 @@
 			allowFallback: !restrictToPool
 		})
 	);
+	const draftPolicy = $derived.by<GoalPolicy | null>(() => {
+		const trimmedBase = baseBranch.trim();
+		if (!blockBrowserBridge && !blockGitPush && !worktreesOnly && !trimmedBase) return null;
+		return {
+			block_browser_bridge: blockBrowserBridge || undefined,
+			block_git_push: blockGitPush || undefined,
+			worktrees_only: worktreesOnly || undefined,
+			base_branch: trimmedBase || undefined
+		};
+	});
+	const samePolicy = $derived.by(() => {
+		const a = draftPolicy;
+		const b = goal?.policy ?? null;
+		return (
+			Boolean(a?.block_browser_bridge) === Boolean(b?.block_browser_bridge) &&
+			Boolean(a?.block_git_push) === Boolean(b?.block_git_push) &&
+			Boolean(a?.worktrees_only) === Boolean(b?.worktrees_only) &&
+			(a?.base_branch?.trim() ?? '') === (b?.base_branch?.trim() ?? '')
+		);
+	});
 	const sameWorkers = $derived(sameGoalWorkers(draftWorkers, goal?.workers));
 	const sameContext = $derived(sameGoalContext(context, goal?.context));
 	const unchangedEdit = $derived(
-		text.trim() === (goal?.text.trim() ?? '') && sameWorkers && sameContext
+		text.trim() === (goal?.text.trim() ?? '') && sameWorkers && sameContext && samePolicy
 	);
 
 	function cloneContext(c: GoalContext | undefined): GoalContext {
@@ -108,6 +132,10 @@
 				goal.workers?.strict && (!goal.workers.pool || goal.workers.pool.length === 0)
 			);
 			restrictToPool = Boolean(goal.workers?.pool?.length && goal.workers.allow_fallback === false);
+			blockBrowserBridge = Boolean(goal.policy?.block_browser_bridge);
+			blockGitPush = Boolean(goal.policy?.block_git_push);
+			worktreesOnly = Boolean(goal.policy?.worktrees_only);
+			baseBranch = goal.policy?.base_branch ?? '';
 			if (goal.machine !== workspaceStore.activeMachineSlug) {
 				void workspaceStore.refreshAgents({ machine: goal.machine });
 			}
@@ -144,11 +172,13 @@
 		const next = text.trim();
 		if (!next) return;
 		const sameText = next === goal.text.trim();
-		if (sameText && sameWorkers && sameContext) return close();
+		if (sameText && sameWorkers && sameContext && samePolicy) return close();
 		const change = {
 			text: sameText ? undefined : next,
 			workers: sameWorkers ? undefined : draftWorkers,
-			context: sameContext ? undefined : cleanContextForSave(context)
+			context: sameContext ? undefined : cleanContextForSave(context),
+			policy: samePolicy ? undefined : draftPolicy,
+			steer_active: samePolicy ? undefined : true
 		};
 		const g = goal;
 		void run('The goal did not change. Try again.', true, () =>
@@ -234,6 +264,30 @@
 			/>
 		{/if}
 
+		<div class="hk-field">
+			<span class="hk-label">Guardrails</span>
+			<div class="gd-guardrails">
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={blockBrowserBridge} />
+					<span>Block personal Chrome bridge</span>
+				</label>
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={blockGitPush} />
+					<span>Block git push</span>
+				</label>
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={worktreesOnly} />
+					<span>Isolated worktrees only</span>
+				</label>
+				<input
+					type="text"
+					class="hk-input gd-branch"
+					placeholder="Base branch (optional)"
+					bind:value={baseBranch}
+				/>
+			</div>
+		</div>
+
 		{#if error}<p class="hk-field-error" id="goal-edit-error" role="alert">{error}</p>{/if}
 	</div>
 </Dialog>
@@ -307,5 +361,13 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
+	}
+	.gd-guardrails {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.gd-branch {
+		margin-top: 2px;
 	}
 </style>

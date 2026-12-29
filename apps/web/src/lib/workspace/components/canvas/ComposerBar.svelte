@@ -68,6 +68,8 @@
 		EffortLevel,
 		SlashCommandOption
 	} from '$lib/workspace/types';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { menuOrNull } from '$lib/workspace/contextMenuRows';
 	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
 	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
 	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
@@ -105,11 +107,17 @@
 		target ? workspaceStore.isFreshSessionArmed(target) : workspaceStore.freshSessionArmed
 	);
 
-	function setDraft(value: string): void {
+	function setDraft(value: string, opts?: { fromRollback?: boolean }): void {
 		if (target) {
 			workspaceStore.setComposerDraft(value, target);
 		} else {
 			workspaceStore.composerDraft = value;
+		}
+		if (!opts?.fromRollback) {
+			workspaceStore.noteComposerUserEdit?.(machineSlug);
+			if (value.trim().length > 0) {
+				workspaceStore.prewakeMachineForCompose?.(machineSlug);
+			}
 		}
 	}
 
@@ -668,9 +676,37 @@
 		uploadControllersById[localId] = controller;
 
 		try {
-			const { attachment } = await api.uploadAttachment(slug, file, {
-				signal: controller.signal
-			});
+			const targetMachine = workspaceStore.machines.find((m) => m.slug === slug);
+			if (targetMachine?.resting || workspaceStore.isMachineWaking?.(slug)) {
+				await workspaceStore.ensureMachineAwakeForComposer?.(slug);
+				if (controller.signal.aborted) return;
+			}
+			let uploaded: Awaited<ReturnType<typeof api.uploadAttachment>> | undefined;
+			const uploadDelays = [250, 650, 1400] as const;
+			for (let attempt = 0; attempt <= uploadDelays.length; attempt++) {
+				try {
+					uploaded = await api.uploadAttachment(slug, file, {
+						signal: controller.signal
+					});
+					break;
+				} catch (uploadErr) {
+					const retryable =
+						attempt < uploadDelays.length &&
+						uploadErr instanceof api.WorkspaceApiError &&
+						(uploadErr.code === 'workspace_dial_failed' ||
+							uploadErr.code === 'machine_not_running' ||
+							uploadErr.code === 'upstream_unreachable');
+					if (!retryable || controller.signal.aborted) {
+						throw uploadErr;
+					}
+					if (uploadErr.code === 'machine_not_running') {
+						await workspaceStore.ensureMachineAwakeForComposer?.(slug);
+					} else {
+						await new Promise<void>((r) => setTimeout(r, uploadDelays[attempt]));
+					}
+				}
+			}
+			const { attachment } = uploaded!;
 			if (uploadControllersById[localId] === controller) {
 				delete uploadControllersById[localId];
 			}
@@ -725,6 +761,10 @@
 			remainingSlots -= 1;
 			accepted += 1;
 			void uploadSingleFile(file);
+		}
+		if (accepted > 0) {
+			workspaceStore.noteComposerUserEdit?.(machineSlug);
+			workspaceStore.prewakeMachineForCompose?.(machineSlug);
 		}
 		if (firstErr) {
 			showComposerAlert(firstErr);
@@ -844,6 +884,43 @@
 		);
 		if (readyImages.length === 0) return;
 		onPreviewImage(readyImages, att, triggerEl);
+	}
+
+	/**
+	 * A right-click on an attached file. The text field beside it keeps the
+	 * browser's menu (spelling, paste). A chip that can only be removed has no menu.
+	 */
+	function attachmentContextMenu(
+		att: ComposerAttachment,
+		canView: boolean
+	): ContextMenuInput[] | null {
+		return menuOrNull([
+			canView && {
+				type: 'item',
+				id: 'view-attachment',
+				label: 'View',
+				icon: 'maximize',
+				run: () => {
+					const focused = document.activeElement;
+					if (focused instanceof HTMLElement) openComposerLightbox(att, focused);
+				}
+			},
+			att.upload_state === 'error' &&
+				Boolean(retryFilesById[att.local_id]) && {
+					type: 'item',
+					id: 'retry-attachment',
+					label: 'Retry',
+					icon: 'refresh',
+					run: () => retryAttachment(att)
+				},
+			{
+				type: 'item',
+				id: 'remove-attachment',
+				label: 'Remove',
+				icon: 'x',
+				run: () => removeAttachment(att)
+			}
+		]);
 	}
 
 	async function pickEffort(level: EffortLevel): Promise<void> {
@@ -2201,7 +2278,7 @@
 		} catch (err) {
 			// The command did not run: hand back what the person typed.
 			if (typed.trim() && !draft) {
-				setDraft(typed);
+				setDraft(typed, { fromRollback: true });
 				slashDismissedDraft = typed;
 			}
 			toast.error(formatWorkspaceError(err, `Command ${cmd.name} failed`));
@@ -2255,7 +2332,7 @@
 				}
 				const exactSlash = findExactSlashCommand(allSlashCommands, parsed.cmdToken);
 				if (exactSlash && isAsideCommandToken(parsed.cmdToken)) {
-					if (isActiveMachineWaking || hasActiveMachineWakeError) return;
+					if (hasActiveMachineWakeError) return;
 					closeAllPopovers();
 					await executeSlash(exactSlash, parsed.arg, false);
 					return;
@@ -2272,7 +2349,7 @@
 			return;
 		}
 
-		if (sendingMessage || isActiveMachineWaking || hasActiveMachineWakeError) return;
+		if (sendingMessage || hasActiveMachineWakeError) return;
 
 		closeAllPopovers();
 
@@ -2286,7 +2363,7 @@
 						else await workspaceStore.runShellCommand(shellCmd);
 					} catch (err) {
 						toast.error(formatWorkspaceError(err, 'The command did not run'));
-						if (!draft.trim()) setDraft(raw);
+						if (!draft.trim()) setDraft(raw, { fromRollback: true });
 					}
 					return;
 				}
@@ -2338,7 +2415,7 @@
 					removeAttachmentFromStore(att.local_id);
 				}
 				showComposerAlert('Attachments expired after 24 hours and were removed. Re-attach to send.');
-			} else {
+			} else if (!(machineSlug && workspaceStore.wakeError?.slug === machineSlug)) {
 				showComposerAlert(msg);
 			}
 		}
@@ -2791,15 +2868,12 @@
 
 	let hasDraft = $derived(draft.trim().length > 0 || attachments.length > 0);
 
-	let isActiveMachineWaking = $derived(
-		Boolean(machineSlug && workspaceStore.wakingState?.slug === machineSlug)
-	);
 	let hasActiveMachineWakeError = $derived(
 		Boolean(machineSlug && workspaceStore.wakeError?.slug === machineSlug)
 	);
 
 	let canSubmit = $derived.by(() => {
-		if (isActiveMachineWaking || hasActiveMachineWakeError || isTransitionalMachine) return false;
+		if (hasActiveMachineWakeError || isTransitionalMachine) return false;
 		if (armedAside) {
 			return armedAside.question.length > 0;
 		}
@@ -3562,6 +3636,14 @@
 							class:att-chip--file={!isImg}
 							class:is-uploading={att.upload_state === 'uploading'}
 							class:is-error={att.upload_state === 'error'}
+							use:contextMenuTarget={{
+								label: 'Attachment actions',
+								build: () =>
+									attachmentContextMenu(
+										att,
+										showThumb && att.upload_state === 'ready' && Boolean(onPreviewImage)
+									)
+							}}
 						>
 							{#if showThumb && att.upload_state === 'ready' && onPreviewImage}
 								<button

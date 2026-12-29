@@ -29,8 +29,11 @@ func (s *Server) registerGoalRoutes() {
 			Workers json.RawMessage `json:"workers"`
 			// Context left out changes nothing; null clears goal context.
 			Context json.RawMessage `json:"context"`
+			// Policy left out changes nothing; null clears goal policy guardrails.
+			Policy      json.RawMessage `json:"policy"`
+			SteerActive bool            `json:"steer_active"`
 		}
-		if err := decodeJSON(w, r, &req, 128<<10); err != nil || (req.Text == nil && req.Name == nil && req.Workers == nil && req.Context == nil) {
+		if err := decodeJSON(w, r, &req, 128<<10); err != nil || (req.Text == nil && req.Name == nil && req.Workers == nil && req.Context == nil && req.Policy == nil) {
 			return Goal{}, &goalBadRequest{"malformed request"}
 		}
 		// Validate all supplied fields upfront so a bad field never partially applies another.
@@ -52,6 +55,18 @@ func (s *Server) registerGoalRoutes() {
 			}
 			var err error
 			goalCtx, err = checkGoalContext(goalCtx)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
+		var goalPol *GoalPolicy
+		hasPolicy := req.Policy != nil
+		if hasPolicy {
+			if json.Unmarshal(req.Policy, &goalPol) != nil {
+				return Goal{}, &goalBadRequest{"malformed request"}
+			}
+			var err error
+			goalPol, err = checkGoalPolicy(goalPol)
 			if err != nil {
 				return Goal{}, err
 			}
@@ -82,6 +97,12 @@ func (s *Server) registerGoalRoutes() {
 				return Goal{}, err
 			}
 		}
+		if hasPolicy {
+			g, err = s.runner.SetGoalPolicy(r.Context(), m, lead, goalPol, req.SteerActive)
+			if err != nil {
+				return Goal{}, err
+			}
+		}
 		if req.Name != nil {
 			g, err = s.runner.RenameGoal(m, lead, *req.Name)
 			if err != nil {
@@ -97,9 +118,26 @@ func (s *Server) registerGoalRoutes() {
 		return g, nil
 	}))
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/goals/{lead}/changes", s.handleGoalChanges)
-	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/pause", s.goalRoute(func(m, lead string, _ *http.Request, _ http.ResponseWriter) (Goal, error) {
-		return s.runner.PauseGoal(m, lead)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/pause", s.handlePauseGoal)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/stop", s.handleStopGoalAll)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/wake", s.handleWakeGoal)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/wave", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
+		var req SetGoalWaveRequest
+		if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+			return Goal{}, refuseGoal("Malformed wave request: send {\"wait_for\": [\"thr-...\"], \"label\": \"...\", \"wake_on\": \"all_done|any_done\"}.")
+		}
+		return s.runner.SetGoalWave(m, lead, req)
 	}))
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/rotate", s.goalRoute(func(m, lead string, r *http.Request, w http.ResponseWriter) (Goal, error) {
+		var req RotateGoalConductorRequest
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := decodeJSON(w, r, &req, 16<<10); err != nil {
+				return Goal{}, &goalBadRequest{"malformed request"}
+			}
+		}
+		return s.runner.RotateGoalConductor(r.Context(), m, lead, req)
+	}))
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/checks/run", s.handleRunGoalCheck)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/goals/{lead}/resume", s.goalRoute(func(m, lead string, _ *http.Request, _ http.ResponseWriter) (Goal, error) {
 		return s.runner.ResumeGoal(m, lead)
 	}))
@@ -220,6 +258,86 @@ func (s *Server) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"goal": g})
 }
 
+func (s *Server) handlePauseGoal(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req, 8<<10); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "malformed request")
+			return
+		}
+	}
+	g, stopped, err := s.runner.PauseGoalMode(r.Context(), m, lead, req.Mode)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	resp := map[string]any{"goal": g}
+	if len(stopped) > 0 {
+		resp["stopped_threads"] = stopped
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleStopGoalAll(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	g, stopped, err := s.runner.StopGoalAll(r.Context(), m, lead)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"goal":            g,
+		"stopped_threads": stopped,
+	})
+}
+
+func (s *Server) handleWakeGoal(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	res, err := s.runner.WakeGoal(r.Context(), m, lead)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunGoalCheck(w http.ResponseWriter, r *http.Request) {
+	m, lead := r.PathValue("m"), r.PathValue("lead")
+	if !isSafeSlug(m) || !isSafeThreadID(lead) {
+		writeJSONError(w, http.StatusBadRequest, "invalid goal target")
+		return
+	}
+	var req RunGoalCheckRequest
+	if err := decodeJSON(w, r, &req, 16<<10); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	g, chk, err := s.runner.RunGoalCheck(r.Context(), m, lead, req)
+	if err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"goal":  g,
+		"check": chk,
+	})
+}
+
 func (s *Server) handleSettleGoalWorker(w http.ResponseWriter, r *http.Request) {
 	m, lead := r.PathValue("m"), r.PathValue("lead")
 	if !isSafeSlug(m) || !isSafeThreadID(lead) {
@@ -309,6 +427,10 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := checkGoalContext(req.Context); err != nil {
+		writeGoalError(w, err)
+		return
+	}
+	if _, err := checkGoalPolicy(req.Policy); err != nil {
 		writeGoalError(w, err)
 		return
 	}

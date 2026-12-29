@@ -6,9 +6,17 @@ import type {
 	PutWorkspaceStateResult,
 	WorkspaceThreadIndexEntry
 } from '$lib/api/types';
+import * as apiClient from '$lib/api/client';
 import { setTheme, theme } from '$lib/theme.svelte';
 import { ptyQuery } from './ptyQuery';
 import { WORKSPACE_SSE_TYPES } from './api';
+import {
+	mapApiTriggerRunToWorkspaceRun,
+	mapApiTriggerToWorkspaceTrigger,
+	mapApiWebhookToWorkspaceWebhook,
+	rememberHostedTriggers
+} from './hosted';
+import { workspaceMode } from './mode.svelte';
 import {
 	appendPreviewPath,
 	handleLocalhostMarkdownLink,
@@ -46,9 +54,12 @@ import {
 	type TerminalWindow,
 	type ThreadCheckpointsResponse,
 	type ThreadDetail,
+	type ThreadSearchResponse,
+	type ThreadSearchScope,
 	type ThreadSummary,
 	type WorkspaceEvent
 } from './types';
+import { workspaceThreadCache } from './threadCache';
 
 // ---------- Preload IPC Bridge Contract (window.__REPOSE_DESKTOP__) ----------
 
@@ -903,6 +914,7 @@ export async function desktopLogin(): Promise<{ status: string; auth_url?: strin
 }
 
 export async function desktopLogout(): Promise<void> {
+	await workspaceThreadCache.clearForSignOut().catch(() => {});
 	await desktopFetchJson('/desktop/v1/auth/logout', { method: 'POST' });
 	await desktopGetHealth().catch(() => {});
 }
@@ -986,6 +998,92 @@ export async function desktopPutWorkspaceThreadIndex(
 	return JSON.parse(result.bodyText) as ProjectWorkspaceThreads;
 }
 
+/**
+ * Unified Desktop search across awake machines and repose-desktopd's local
+ * bbolt archive (DECISIONS I-2766). Returns null on older daemons (404/501).
+ */
+export async function desktopSearchAllThreads(
+	params: {
+		q: string;
+		scope?: ThreadSearchScope;
+		caseSensitive?: boolean;
+		wholeWord?: boolean;
+		regex?: boolean;
+		limit?: number;
+	},
+	signal?: AbortSignal
+): Promise<ThreadSearchResponse | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge) return null;
+	const qs = new URLSearchParams();
+	qs.set('q', params.q);
+	if (params.scope && params.scope !== 'all') qs.set('scope', params.scope);
+	if (params.caseSensitive) qs.set('case', '1');
+	if (params.wholeWord) qs.set('word', '1');
+	if (params.regex) qs.set('regex', '1');
+	if (params.limit && params.limit > 0) qs.set('limit', String(params.limit));
+	const result = await bridge.request(`/desktop/v1/search/threads?${qs.toString()}`, {
+		method: 'GET',
+		headers: { Accept: 'application/json' },
+		timeoutMs: 12_000
+	});
+	if (signal?.aborted) {
+		throw new DOMException('Aborted', 'AbortError');
+	}
+	if (result.status === 404 || result.status === 501) return null;
+	if (result.status < 200 || result.status >= 300) {
+		throw parseDesktopError(result.status, result.bodyText);
+	}
+	return JSON.parse(result.bodyText) as ThreadSearchResponse;
+}
+
+/** Reads an archived ThreadDetail from repose-desktopd for read-only viewing of stopped/resting threads. */
+export async function desktopGetArchivedThread(
+	machine: string,
+	threadId: string,
+	signal?: AbortSignal
+): Promise<{ thread: ThreadDetail } | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge || !machine || !threadId) return null;
+	const result = await bridge.request(
+		`/desktop/v1/archive/machines/${encodeURIComponent(machine)}/threads/${encodeURIComponent(threadId)}`,
+		{
+			method: 'GET',
+			headers: { Accept: 'application/json' },
+			timeoutMs: 5_000
+		}
+	);
+	if (signal?.aborted) {
+		throw new DOMException('Aborted', 'AbortError');
+	}
+	if (result.status === 404 || result.status === 501) return null;
+	if (result.status < 200 || result.status >= 300) return null;
+	const parsed = JSON.parse(result.bodyText) as { thread?: ThreadDetail };
+	if (!parsed?.thread?.id) return null;
+	return { thread: parsed.thread };
+}
+
+/** Reads archived thread_id -> updated_at_ms map from repose-desktopd so backfill skips already-archived threads. */
+export async function desktopGetArchiveIndex(
+	machine: string,
+	signal?: AbortSignal
+): Promise<Record<string, number> | null> {
+	const bridge = getDesktopBridge();
+	if (!bridge || !machine) return null;
+	const result = await bridge.request(
+		`/desktop/v1/archive/machines/${encodeURIComponent(machine)}/index`,
+		{
+			method: 'GET',
+			headers: { Accept: 'application/json' },
+			timeoutMs: 5_000
+		}
+	);
+	if (signal?.aborted) return null;
+	if (result.status < 200 || result.status >= 300) return null;
+	const parsed = JSON.parse(result.bodyText) as { threads?: Record<string, number> };
+	return parsed?.threads ?? {};
+}
+
 export async function desktopPutWorkspaceState<TState = unknown>(
 	baseRevision: number,
 	state: TState
@@ -1043,6 +1141,11 @@ export async function desktopGetFleet(signal?: AbortSignal): Promise<FleetRespon
 
 	const machines = Array.isArray(fleet.machines) ? fleet.machines : [];
 	cachedMachines = machines;
+	if (isDesktopCloud()) {
+		workspaceMode.registerSlugProjectIds(
+			machines.map((m) => ({ slug: m.slug, projectId: m.id }))
+		);
+	}
 	const asks = Array.isArray(asksRes.asks) ? asksRes.asks : [];
 	knownDesktopAskIds.clear();
 	for (const a of asks) {
@@ -1579,17 +1682,39 @@ export async function desktopGetGovernance(
 	signal?: AbortSignal
 ): Promise<MachineGovernance> {
 	activeMachineHint = machine;
-	const [govRes, asksRes] = await Promise.all([
-		desktopWorkspaceRequest<Record<string, unknown>>(
-			machine,
-			`/machines/${enc(machine)}/governance`,
-			{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
-		).catch(() => ({}) as Record<string, unknown>),
+	const cached = cachedMachines.find((m) => m.slug === machine);
+	const projectId = (isDesktopCloud() ? cached?.id : undefined) || workspaceMode.projectIdForSlug(machine);
+	const useControlPlaneTriggers =
+		Boolean(projectId) && isDesktopCloud() && stateSnapshot.health?.authenticated !== false;
+	const guestReachable =
+		!cached || (cached.state === 'running' && !cached.resting);
+
+	const [govRes, asksRes, cpWebhooks, cpTriggers, cpRuns] = await Promise.all([
+		guestReachable
+			? desktopWorkspaceRequest<Record<string, unknown>>(
+					machine,
+					`/machines/${enc(machine)}/governance`,
+					{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
+				).catch(() => ({}) as Record<string, unknown>)
+			: Promise.resolve({} as Record<string, unknown>),
 		desktopFetchJson<{ asks: DesktopAsk[] }>(
 			`/desktop/v1/asks?machine=${enc(machine)}&state=pending`,
 			{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
-		).catch(() => ({ asks: [] as DesktopAsk[] }))
+		).catch(() => ({ asks: [] as DesktopAsk[] })),
+		useControlPlaneTriggers
+			? apiClient.listWebhooks(projectId!).catch(() => null)
+			: Promise.resolve(null),
+		useControlPlaneTriggers
+			? apiClient.listTriggers(projectId!).catch(() => null)
+			: Promise.resolve(null),
+		useControlPlaneTriggers
+			? apiClient.listTriggerRuns(projectId!, undefined, 25).catch(() => null)
+			: Promise.resolve(null)
 	]);
+
+	if (cpTriggers) {
+		rememberHostedTriggers(machine, cpTriggers);
+	}
 
 	const seen = new Set<string>();
 	const pendingApprovals: PendingApproval[] = [];
@@ -1622,15 +1747,21 @@ export async function desktopGetGovernance(
 		mcp_servers: Array.isArray(govRes.mcp_servers)
 			? (govRes.mcp_servers as MachineGovernance['mcp_servers'])
 			: [],
-		webhooks: Array.isArray(govRes.webhooks)
-			? (govRes.webhooks as MachineGovernance['webhooks'])
-			: [],
-		triggers: Array.isArray(govRes.triggers)
-			? (govRes.triggers as MachineGovernance['triggers'])
-			: [],
-		trigger_runs: Array.isArray(govRes.trigger_runs)
-			? (govRes.trigger_runs as MachineGovernance['trigger_runs'])
-			: [],
+		webhooks: cpWebhooks
+			? cpWebhooks.map(mapApiWebhookToWorkspaceWebhook)
+			: Array.isArray(govRes.webhooks)
+				? (govRes.webhooks as MachineGovernance['webhooks'])
+				: [],
+		triggers: cpTriggers
+			? cpTriggers.map(mapApiTriggerToWorkspaceTrigger)
+			: Array.isArray(govRes.triggers)
+				? (govRes.triggers as MachineGovernance['triggers'])
+				: [],
+		trigger_runs: cpRuns
+			? cpRuns.map(mapApiTriggerRunToWorkspaceRun)
+			: Array.isArray(govRes.trigger_runs)
+				? (govRes.trigger_runs as MachineGovernance['trigger_runs'])
+				: [],
 		snapshots: Array.isArray(govRes.snapshots)
 			? (govRes.snapshots as MachineGovernance['snapshots'])
 			: []
@@ -2810,6 +2941,9 @@ export function createDesktopHost(): WorkspaceHost {
 				putWorkspaceState: (baseRevision, state) => desktopPutWorkspaceState(baseRevision, state),
 				listWorkspaceThreadIndex: desktopListWorkspaceThreadIndex,
 				putWorkspaceThreadIndex: desktopPutWorkspaceThreadIndex,
+				searchAllThreads: desktopSearchAllThreads,
+				getArchivedThread: desktopGetArchivedThread,
+				getArchiveIndex: desktopGetArchiveIndex,
 				ptyWsUrl: desktopPtyWsUrl,
 				browserWsUrl: desktopBrowserWsUrl,
 				connectEvents: desktopConnectEvents

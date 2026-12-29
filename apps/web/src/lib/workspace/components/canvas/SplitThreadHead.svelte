@@ -9,6 +9,11 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { deleteThreadDescription } from '$lib/workspace/confirmCopy';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
+	import {
+		SEPARATOR,
+		contextMenuTarget,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore, type ThreadTarget } from '$lib/workspace/store.svelte';
 	import InspectorHead from '../inspector/InspectorHead.svelte';
@@ -109,6 +114,52 @@
 		}
 	}
 
+	/** A right-click on the side thread's title: what the head's buttons and its "..." menu do. */
+	function headContextMenu(): ContextMenuInput[] | null {
+		menuOpen = false;
+		if (renaming) return null;
+		return [
+			onPromote && {
+				type: 'item',
+				id: 'promote',
+				label: 'Open in the centre',
+				icon: 'promote',
+				run: onPromote
+			},
+			{
+				type: 'item',
+				id: 'find',
+				label: 'Find in thread',
+				icon: 'search',
+				shortcut: '⌘F',
+				run: find
+			},
+			SEPARATOR,
+			{ type: 'item', id: 'rename', label: 'Rename', icon: 'rename', run: startRename },
+			{
+				type: 'item',
+				id: 'settle',
+				label: settled ? 'Reopen' : 'Mark done',
+				icon: settled ? 'undo' : 'check',
+				run: toggleDone
+			},
+			status === 'working' && { type: 'item', id: 'stop', label: 'Stop', icon: 'stop', run: stop },
+			SEPARATOR,
+			onClose && { type: 'item', id: 'close', label: 'Close', icon: 'x', run: onClose },
+			{
+				type: 'item',
+				id: 'delete',
+				label: 'Delete',
+				icon: 'trash',
+				danger: true,
+				// The dialog below asks first, as the "..." menu's row does.
+				run: () => {
+					confirmDelete = true;
+				}
+			}
+		];
+	}
+
 	function autofocus(node: HTMLInputElement): void {
 		requestAnimationFrame(() => {
 			node.focus();
@@ -121,7 +172,12 @@
 
 <InspectorHead {fullWidth} {onToggleFullWidth} {onClose} class="sth">
 	{#snippet left()}
-		<div class="sth-lead" class:is-focused={focused} data-testid="split-thread-head">
+		<div
+			class="sth-lead"
+			class:is-focused={focused}
+			data-testid="split-thread-head"
+			use:contextMenuTarget={{ label: 'Thread actions', build: headContextMenu }}
+		>
 			{#if status === 'working'}
 				<span class="sth-mark" title="Working"><WorkMark thread size={12} /></span>
 			{:else if waiting}

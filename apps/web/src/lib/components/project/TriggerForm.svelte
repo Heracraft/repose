@@ -19,10 +19,11 @@
   the machine already has, which is `--prompt-file`.
 
   Each choice is a radio list with one line of meaning, as the GitHub
-  access choice on Settings is (I-1906). Duplicates and what a stopped
-  machine does are on the form, because a user testing a webhook meets
-  them first; the rest have right defaults and open under "More
-  options", because a form of eighteen fields is a form nobody reads.
+  access choice on Settings is (I-1906). Duplicates, what a run is
+  (I-2771) and what a stopped machine does are on the form, because a
+  user testing a webhook meets them first; the rest have right defaults
+  and open under "More options", because a form of eighteen fields is a
+  form nobody reads.
 -->
 <script lang="ts">
 	import { agentName } from '$lib/agents';
@@ -103,7 +104,13 @@
 	let concurrency = $state(was?.concurrency ?? 1);
 	let gate = $state(was?.gate ?? '');
 	let catchUp = $state(was?.catch_up ?? false);
-	let headless = $state(was?.headless ?? false);
+	// A new trigger runs in the background (I-2771). One from an api that
+	// sends no field was interactive.
+	let wantsHeadless = $state(was ? (was.headless ?? false) : true);
+	// agy has no one-shot form (I-1941), whether the trigger names it or
+	// the project does. The pick is kept, for when the agent changes back.
+	const threadOnly = $derived((agent || project.agent_default) === 'agy');
+	const headless = $derived(wantsHeadless && !threadOnly);
 
 	/** What a fire does on a stopped machine: one choice, not two boxes. */
 	let stopped = $state<'skip' | 'start' | 'start-stop'>(
@@ -182,14 +189,7 @@
 		out.allow_start = stopped !== 'skip';
 		out.stop_after = stopped === 'start-stop';
 		out.catch_up = catchUp;
-		// agy has no one-shot form (I-1941); the api refuses it too, and an
-		// agy that is the project's default.
-		if (headless && agent === 'agy') {
-			return { error: 'Antigravity CLI has no one-shot form, so it cannot run headless.' };
-		}
-		// Sent only when it is on or was: an api older than I-1941 refuses
-		// a field it does not know.
-		if (headless || was?.headless) out.headless = headless;
+		out.headless = headless;
 		return out;
 	}
 
@@ -501,6 +501,41 @@
 			</fieldset>
 		{/if}
 
+		<fieldset class="tgroup" data-testid="trigger-mode">
+			<legend class="hk-field-label">Runs as</legend>
+			<label class="hk-check tchoice" class:tchoice--off={threadOnly}>
+				<input
+					type="radio"
+					name="trigger-mode"
+					value="background"
+					checked={headless}
+					disabled={threadOnly}
+					onchange={() => (wantsHeadless = true)}
+				/>
+				<span
+					><span class="tchoice-name">Background</span><span class="thelp"
+						>{threadOnly
+							? 'Antigravity CLI runs in a thread.'
+							: 'The agent runs once and exits.'}</span
+					></span
+				>
+			</label>
+			<label class="hk-check tchoice">
+				<input
+					type="radio"
+					name="trigger-mode"
+					value="thread"
+					checked={!headless}
+					onchange={() => (wantsHeadless = false)}
+				/>
+				<span
+					><span class="tchoice-name">Workspace thread</span><span class="thelp"
+						>You get a thread you can follow and reply to.</span
+					></span
+				>
+			</label>
+		</fieldset>
+
 		<fieldset class="tgroup">
 			<legend class="hk-field-label">If the machine is stopped</legend>
 			<label class="hk-check tchoice">
@@ -531,20 +566,6 @@
 						<option value="">{agentName(project.agent_default)} (the project's)</option>
 						{#each AGENTS as a (a)}<option value={a}>{agentName(a)}</option>{/each}
 					</select>
-				</div>
-				<div class="tfield">
-					<label class="hk-check">
-						<input
-							type="checkbox"
-							data-testid="trigger-headless"
-							aria-describedby="trigger-headless-note"
-							bind:checked={headless}
-						/>
-						<span>Headless</span>
-					</label>
-					<p class="thelp" id="trigger-headless-note">
-						Runs the agent's one-shot form. The window closes when the agent exits.
-					</p>
 				</div>
 				<div class="tfield">
 					<label for="trigger-workdir" class="hk-field-label">Working directory</label>
@@ -701,6 +722,12 @@
 			min-height: 0;
 			padding-block: 0.6875rem;
 		}
+	}
+	.tchoice--off {
+		cursor: default;
+	}
+	.tchoice--off .tchoice-name {
+		color: var(--hk-text-3);
 	}
 	.tchoice-name {
 		color: var(--hk-text);

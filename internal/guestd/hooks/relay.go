@@ -45,6 +45,13 @@ type WorkspaceRelay interface {
 	ObserveWorkspaceTurn(pid int, ev relay.WorkspaceTurnEvent) error
 }
 
+// WorkspaceTriggerDoneRelay is an optional extension of Relay for
+// repose-workspace reporting completion of a guestd-dispatched interactive
+// trigger run (DECISIONS I-2771).
+type WorkspaceTriggerDoneRelay interface {
+	ReportWorkspaceTriggerDone(pid int, req relay.WorkspaceTriggerDoneRequest) error
+}
+
 // SpawnRelay is an optional extension of Relay for delegate_task (DECISIONS I-2604, I-2645).
 type SpawnRelay interface {
 	SpawnAs(ctx context.Context, caller relay.Caller, req relay.SpawnRequest) (relay.SpawnResult, error)
@@ -170,6 +177,17 @@ func (s *Server) SetRelay(rl Relay) {
 				return
 			}
 			err := wr.ObserveWorkspaceTurn(peerOf(r), ev)
+			relayAnswer(w, map[string]any{"ok": true}, err)
+		})
+	}
+	if wtd, hasWTD := rl.(WorkspaceTriggerDoneRelay); hasWTD {
+		s.mux.HandleFunc("POST /relay/workspace/trigger-done", func(w http.ResponseWriter, r *http.Request) {
+			var req relay.WorkspaceTriggerDoneRequest
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req) != nil {
+				s.reject(w, r, http.StatusBadRequest, "malformed_json")
+				return
+			}
+			err := wtd.ReportWorkspaceTriggerDone(peerOf(r), req)
 			relayAnswer(w, map[string]any{"ok": true}, err)
 		})
 	}

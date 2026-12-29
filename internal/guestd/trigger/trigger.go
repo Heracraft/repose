@@ -181,6 +181,7 @@ type Runner struct {
 	now   func() time.Time
 
 	agents  Agents
+	ws      WorkspaceTriggers
 	project func() Project
 	emit    func(*guestdv1.TriggerRun)
 
@@ -255,6 +256,10 @@ type run struct {
 	// Headless is a run of the agent's one-shot form: it ends when the
 	// window's process exits, with the exit status the wrapper wrote.
 	Headless bool
+	// Workspace is an interactive run executing as a repose-workspace thread
+	// rather than a tmux window (DECISIONS I-2771).
+	Workspace bool
+	ThreadID  string
 	// Kept is a done or failed run whose window stays open until the
 	// trigger's next fire (I-1941, I-1956). It stays in the registry, out of the EndedKept collection,
 	// until that window closes.
@@ -652,12 +657,12 @@ func (r *Runner) Start(ctx context.Context, req Request) (Result, error) {
 	if !t.Enabled && req.Source != triggerrun.SourceHand {
 		return r.skip(req, triggerrun.ReasonOff), nil
 	}
-	// A run is an agent in its own tmux window. A herdr project has no
-	// tmux session, so `tmux new-window` fails and the first draft
-	// reported "the agent is not installed on this machine"; the api
-	// refuses `triggers add` on such a project, and this is the machine
-	// saying the same thing about a trigger that predates the switch.
-	if multiplexer.Normalize(r.project().Mux) == multiplexer.Herdr {
+	// A tmux run needs tmux; an interactive run with repose-workspace wired
+	// can spawn a Workspace thread even on a herdr project (I-2771).
+	r.mu.Lock()
+	wsBridge := r.ws
+	r.mu.Unlock()
+	if multiplexer.Normalize(r.project().Mux) == multiplexer.Herdr && (t.Headless || wsBridge == nil) {
 		return r.skip(req, triggerrun.ReasonHerdr), nil
 	}
 	if req.dedupe != "" {
@@ -733,19 +738,6 @@ func (r *Runner) Start(ctx context.Context, req Request) (Result, error) {
 		// empty one is an api older than the trigger set it sent.
 		agent = "claude"
 	}
-	// pi reads a prompt that begins with @ as a file to include, so that
-	// one pair has no argv form and a trigger must not fall back to the
-	// typing path, which submits 1 in 10 (I-780).
-	form := agentwindow.PromptArgv
-	if t.Headless {
-		// A headless run is the agent's one-shot form, which agy has
-		// none of; the api refuses that pair, so only a set older than
-		// the refusal reaches this (DECISIONS I-1941).
-		form = agentwindow.OneShotArgv
-	}
-	if _, ok := form(agent, prompt); !ok {
-		return r.fail(req, triggerrun.ReasonNoPermissionMode), nil
-	}
 	// The window's own environment (`new-window -e`), which is what the
 	// agent reads. Setting these around the tmux command instead left
 	// REPOSE_PAYLOAD out of the session: a tmux window inherits the
@@ -770,6 +762,68 @@ func (r *Runner) Start(ctx context.Context, req Request) (Result, error) {
 	if err := r.writeRunPrompt(t.Name, req.RunID, prompt); err != nil {
 		r.log.Warn("run prompt not written", "event", "trigger_run", "run_id", req.RunID, "reason", fileReason(err))
 		return r.fail(req, triggerrun.ReasonError), nil
+	}
+
+	// Interactive triggers spawn a Workspace thread via repose-workspace when
+	// available, falling back to tmux only if Workspace is unavailable (I-2771).
+	if !t.Headless && wsBridge != nil {
+		threadID, wsErr := wsBridge.StartTrigger(ctx, WorkspaceTriggerReq{
+			RunID:          req.RunID,
+			TriggerName:    t.Name,
+			Kind:           t.Kind,
+			Source:         req.Source,
+			Agent:          agent,
+			Workdir:        dirPath(r.paths, dir),
+			Prompt:         prompt,
+			PayloadPath:    payloadFile,
+			HeadersPath:    headersFile,
+			PayloadPreview: payloadPreview(payload),
+			ReplayOf:       req.PayloadRun,
+			Env:            windowEnv,
+			TimeoutS:       t.TimeoutS,
+		})
+		if wsErr == nil {
+			wsWindow := "ws:" + threadID
+			admitted = true
+			now := r.now()
+			r.mu.Lock()
+			rn.Started, rn.LastSeen, rn.Payload, rn.TimeoutS = now, now, bytes, t.TimeoutS
+			rn.Workspace, rn.ThreadID, rn.Window, rn.Headless = true, threadID, wsWindow, false
+			rn.DedupeKey = req.dedupe
+			r.fires[t.Name] = append(r.fires[t.Name], now)
+			r.mu.Unlock()
+			if req.dedupe != "" {
+				_ = r.remember(t.Name, req.dedupe, rn.ID)
+			}
+			if err := r.writeMark(rn); err != nil {
+				r.log.Warn("run mark not written", "event", "trigger_run", "run_id", rn.ID, "reason", fileReason(err))
+			}
+			r.report(rn, triggerrun.StateWorking, "")
+			r.gcRuns(t.Name)
+			return Result{State: triggerrun.StateWorking, Window: wsWindow}, nil
+		}
+		if !errors.Is(wsErr, ErrWorkspaceUnavailable) {
+			r.log.Error("workspace trigger failed", "event", "trigger_run", "run_id", req.RunID, "reason", "workspace_error")
+			return r.fail(req, triggerrun.ReasonError), nil
+		}
+		if multiplexer.Normalize(r.project().Mux) == multiplexer.Herdr {
+			return r.skip(req, triggerrun.ReasonHerdr), nil
+		}
+		r.log.Info("workspace trigger unavailable; falling back to tmux", "event", "trigger_run", "run_id", req.RunID)
+	}
+
+	// pi reads a prompt that begins with @ as a file to include, so that
+	// one pair has no argv form and a trigger must not fall back to the
+	// typing path, which submits 1 in 10 (I-780).
+	form := agentwindow.PromptArgv
+	if t.Headless {
+		// A headless run is the agent's one-shot form, which agy has
+		// none of; the api refuses that pair, so only a set older than
+		// the refusal reaches this (DECISIONS I-1941).
+		form = agentwindow.OneShotArgv
+	}
+	if _, ok := form(agent, prompt); !ok {
+		return r.fail(req, triggerrun.ReasonNoPermissionMode), nil
 	}
 	// Replace on fire (DECISIONS I-1941): the trigger's done windows close
 	// before its next run opens, so a schedule keeps one done window and
@@ -1450,6 +1504,8 @@ type mark struct {
 	ServerPID   int    `json:"server_pid,omitempty"`
 	ServerStart int64  `json:"server_start,omitempty"`
 	Headless    bool   `json:"headless,omitempty"`
+	Workspace   bool   `json:"workspace,omitempty"`
+	ThreadID    string `json:"thread_id,omitempty"`
 	// EndState is the agent's state when the run ended done, and Closing
 	// a close guestd has decided and not yet seen through.
 	EndState string `json:"end_state,omitempty"`
@@ -1469,7 +1525,8 @@ func (r *Runner) writeMark(rn *run) error {
 	}
 	m := mark{Trigger: rn.Trigger, Window: rn.Window, Source: rn.Source,
 		StartedUnix: rn.Started.Unix(), TimeoutS: rn.TimeoutS, State: triggerrun.StateWorking,
-		WindowID: rn.WindowID, ServerPID: rn.ServerPID, ServerStart: rn.ServerStart, Headless: rn.Headless}
+		WindowID: rn.WindowID, ServerPID: rn.ServerPID, ServerStart: rn.ServerStart,
+		Headless: rn.Headless, Workspace: rn.Workspace, ThreadID: rn.ThreadID}
 	if rn.Ended {
 		m.State, m.EndedUnix, m.EndState = rn.State, rn.EndedAt.Unix(), rn.EndAgentState
 		m.Closing, m.Reason = rn.Closing, rn.Reason
@@ -1835,7 +1892,18 @@ func (r *Runner) Reconcile(ctx context.Context) {
 		}
 		rn := &run{ID: e.Name(), Trigger: m.Trigger, Window: m.Window, Source: m.Source,
 			Started: time.Unix(m.StartedUnix, 0), LastSeen: r.now(), TimeoutS: m.TimeoutS,
-			WindowID: m.WindowID, ServerPID: m.ServerPID, ServerStart: m.ServerStart, Headless: m.Headless}
+			WindowID: m.WindowID, ServerPID: m.ServerPID, ServerStart: m.ServerStart,
+			Headless: m.Headless, Workspace: m.Workspace, ThreadID: m.ThreadID}
+		if rn.Workspace && rn.ThreadID != "" {
+			// Workspace trigger run: reconcile without requiring tmux (I-2771).
+			// Keep it in r.runs as working so either a delayed trigger-done
+			// callback or the next sweep via WorkspaceThreadState closes it.
+			r.mu.Lock()
+			r.runs[rn.ID] = rn
+			r.mu.Unlock()
+			r.report(rn, triggerrun.StateWorking, "")
+			continue
+		}
 		alive := wsErr == nil && rn.live(ws)
 		if m.State != "" && m.State != triggerrun.StateWorking {
 			// An ended run: reported when it ended, kept here for its
@@ -1983,12 +2051,7 @@ func (r *Runner) HandleForTest(w http.ResponseWriter, req *http.Request) { r.han
 
 // sweep is one pass of the supervisor.
 func (r *Runner) sweep(ctx context.Context) {
-	ws, err := r.windows(ctx)
-	if err != nil {
-		// No answer from tmux is not a reason to end every run: a run
-		// ends when something says it did.
-		return
-	}
+	ws, wsErr := r.windows(ctx)
 	type ending struct {
 		rn     *run
 		state  string
@@ -1999,10 +2062,18 @@ func (r *Runner) sweep(ctx context.Context) {
 	}
 	var end []ending
 	var gone, kept, closing []*run
+	var cancelWS []*run
 	now := r.now()
 	r.mu.Lock()
+	wsBridge := r.ws
 	for _, rn := range r.runs {
 		if rn.Ended {
+			if rn.Workspace {
+				continue
+			}
+			if wsErr != nil {
+				continue
+			}
 			switch {
 			case rn.Closing:
 				closing = append(closing, rn)
@@ -2012,6 +2083,55 @@ func (r *Runner) sweep(ctx context.Context) {
 			case rn.Kept:
 				kept = append(kept, rn)
 			}
+			continue
+		}
+		if rn.Workspace {
+			var state string
+			var present bool
+			if wsBridge != nil {
+				state, present = wsBridge.ThreadState(rn.ThreadID)
+			}
+			switch {
+			case present && state == "working":
+				rn.SawAgent, rn.SawWorking = true, true
+				rn.Worked += now.Sub(rn.LastSeen)
+			case present && state == "needs_input":
+				// Waiting on a user approval/question in Workspace: pause the
+				// working timeout clock, never fail (I-1256, I-2771).
+				rn.SawAgent = true
+			case present && state == "idle":
+				rn.SawAgent = true
+				if r.agents.QuestionOpen(rn.Window) {
+					break
+				}
+				if rn.SawWorking || now.Sub(rn.Started) > SettleGrace {
+					st, why := turnEnd(rn)
+					end = append(end, ending{rn, st, why, nil})
+				}
+			case !present:
+				if rn.SawWorking {
+					st, why := turnEnd(rn)
+					end = append(end, ending{rn, st, why, nil})
+				} else if now.Sub(rn.Started) > StartGrace {
+					end = append(end, ending{rn, triggerrun.StateFailed, triggerrun.ReasonNoAgent, nil})
+				}
+			}
+			if present {
+				rn.LastState = state
+			}
+			rn.LastSeen = now
+			ended := len(end) > 0 && end[len(end)-1].rn == rn
+			switch {
+			case ended:
+			case rn.TimeoutS > 0 && rn.Worked > time.Duration(rn.TimeoutS)*time.Second:
+				end = append(end, ending{rn, triggerrun.StateTimeout, triggerrun.ReasonTimeout, nil})
+			case now.Sub(rn.Started) > WallCap:
+				end = append(end, ending{rn, triggerrun.StateTimeout, triggerrun.ReasonWallCap, nil})
+			}
+			continue
+		}
+		if wsErr != nil {
+			// No answer from tmux is not a reason to end tmux runs.
 			continue
 		}
 		live := rn.live(ws)
@@ -2105,6 +2225,13 @@ func (r *Runner) sweep(ctx context.Context) {
 	for i, e := range end {
 		e.rn.Ended, e.rn.State, e.rn.Reason, e.rn.EndedAt = true, e.state, e.reason, now
 		e.rn.EndAgentState = e.rn.LastState
+		if e.rn.Workspace {
+			if e.state == triggerrun.StateTimeout {
+				snap := *e.rn
+				cancelWS = append(cancelWS, &snap)
+			}
+			continue
+		}
 		// A done or failed run whose window is still open keeps it until
 		// the next fire (I-1941): a failed one shows the owner the
 		// permission dialog or the login error it stopped at (I-1956).
@@ -2131,6 +2258,12 @@ func (r *Runner) sweep(ctx context.Context) {
 	set := r.set
 	r.mu.Unlock()
 
+	for _, rn := range cancelWS {
+		r.agents.CancelQuestions(rn.Window)
+		if wsBridge != nil {
+			_ = wsBridge.CancelTrigger(ctx, rn.ID, rn.ThreadID)
+		}
+	}
 	for _, rn := range gone {
 		r.stopScope(ctx, rn)
 		r.forget(rn)

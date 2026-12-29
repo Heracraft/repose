@@ -37,9 +37,9 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		addTimeout               time.Duration
 		addConcurrency           int
 		addNoNotify              bool
-		addStart, addNoStart     bool
-		addStopAfter, addCatchUp bool
-		addHeadless              bool
+		addStart, addNoStart        bool
+		addStopAfter, addCatchUp    bool
+		addHeadless, addInteractive bool
 	)
 	add := &cobra.Command{
 		Use:   "add NAME",
@@ -104,8 +104,15 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if cmd.Flags().Changed("catch-up") {
 				o.CatchUp = &addCatchUp
 			}
+			if cmd.Flags().Changed("headless") && cmd.Flags().Changed("interactive") {
+				return cobraUsageError{fmt.Errorf("--headless and --interactive are mutually exclusive; pass one")}
+			}
 			if cmd.Flags().Changed("headless") {
 				o.Headless = &addHeadless
+			}
+			if cmd.Flags().Changed("interactive") {
+				v := !addInteractive
+				o.Headless = &v
 			}
 			e, err := env()
 			if err != nil {
@@ -130,7 +137,8 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().BoolVar(&addNoStart, "no-start", false, "skip the run while the machine is stopped (the default)")
 	add.Flags().BoolVar(&addStopAfter, "stop-after", false, "stop the machine when the run ends, if this trigger started it")
 	add.Flags().BoolVar(&addCatchUp, "catch-up", false, "run one missed fire when the machine comes back")
-	add.Flags().BoolVar(&addHeadless, "headless", false, "run the agent's one-shot form; the run ends when it exits")
+	add.Flags().BoolVar(&addHeadless, "headless", false, "run the agent's one-shot form in the background (default); the run ends when it exits")
+	add.Flags().BoolVar(&addInteractive, "interactive", false, "open an interactive Workspace thread for each run")
 	add.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
 
 	var listQuiet bool

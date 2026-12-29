@@ -81,9 +81,11 @@ export const ANSWER_503: readonly ErrorCode[] = [
 	// Browser tab says so where it would have drawn, and the api is well.
 	'view_capacity',
 	'unavailable',
-	// Hosted workspace & preview refusals (I-2083, I-2087): a pre-update
-	// guest or unconfigured preview never means the control-plane api is down.
+	// Hosted workspace & preview refusals (I-2083, I-2087, I-2764): a pre-update
+	// guest, waking guest SSH dial, or unconfigured preview never means the
+	// control-plane api is down.
 	'workspace_unavailable',
+	'workspace_dial_failed',
 	'preview_unconfigured',
 	'workspace_capacity',
 	// Transient host RAM pressure during thaw (DECISIONS I-2582): retryable,

@@ -498,7 +498,7 @@ func TestCloudAutoForwardDefaultOnLifecycleAndBackoff(t *testing.T) {
 
 	hub := NewEventHub()
 	defer hub.Close()
-	cb, err := newCloudBackend("0.1.0-test", ts.URL+"/v1", hub)
+	cb, err := newCloudBackend("0.1.0-test", ts.URL+"/v1", filepath.Join(t.TempDir(), "archive.db"), nil, hub)
 	if err != nil {
 		t.Fatalf("newCloudBackend: %v", err)
 	}
@@ -1674,6 +1674,53 @@ func TestCloudBrowserRFBMuxStalePasswordRetryAndGatewayFallback(t *testing.T) {
 	}
 	if gatewayMints.Load() != 1 || gatewayWS.Load() != 1 {
 		t.Fatalf("expected 1 gateway mint + 1 gateway WS, got %d/%d", gatewayMints.Load(), gatewayWS.Load())
+	}
+
+	// 3. When the warm fast-path dial fails (e.g. Xvnc stopped after Chromium's
+	// last window closed, I-2770), BrowserRFB clears the cached password and
+	// runs startGuestDesktopFn to bring desktop+Chromium back over SSH without
+	// falling back to the gateway.
+	var warmDesktopStarts, warmMuxDials atomic.Int32
+	_, cb3, info3, _ := newHookedCloudServer(t, apiTS.URL+"/v1", func(cb *cloudBackend) {
+		cb.ensureSSHFn = func(context.Context, *cli.Env, *cli.Project) (cli.SSHTarget, error) {
+			return cli.HostSSHTarget("kanali"), nil
+		}
+		cb.sshMasterPIDFn = func(context.Context, cli.SSHTarget) int { return 6300 }
+		cb.checkSSHMasterFn = func(context.Context, cli.SSHTarget, time.Duration) (int, bool) { return 6300, true }
+		cb.startGuestDesktopFn = func(context.Context, cli.SSHTarget) (string, error) {
+			warmDesktopStarts.Add(1)
+			return "fresh-pw", nil
+		}
+		cb.dialGuestVNCMuxFn = func(context.Context, cli.SSHTarget, string) (net.Conn, func(), error) {
+			if warmMuxDials.Add(1) == 1 {
+				return nil, nil, errors.New("connection refused: Xvnc stopped")
+			}
+			return startMockVNCConn("fresh-pw"), func() {}, nil
+		}
+	})
+	// Pre-warm the runtime cache as if a previous browser session had connected.
+	cb3.mu.Lock()
+	rt3 := cb3.getOrCreateRuntimeLocked("kanali")
+	rt3.browserMode = "ssh_vnc"
+	rt3.vncPassword = "cached-pw"
+	rt3.target = cli.HostSSHTarget("kanali")
+	cb3.pids["kanali"] = 6300
+	cb3.mu.Unlock()
+
+	warmURL := "ws://" + info3.Addr + "/desktop/v1/machines/kanali/browser/rfb?token=" + info3.Token
+	wConn, wBR, err := dialUpstreamWS(context.Background(), warmURL, nil, "binary")
+	if err != nil {
+		t.Fatalf("warm recovery RFB dial: %v", err)
+	}
+	wStream := newWSBinaryStream(wConn, wBR)
+	var wVer [12]byte
+	if _, err := io.ReadFull(wStream, wVer[:]); err != nil || string(wVer[:]) != rfbProtoVersion {
+		t.Fatalf("warm recovery RFB version = %q err=%v", string(wVer[:]), err)
+	}
+	_ = wConn.Close()
+	if warmDesktopStarts.Load() != 1 || warmMuxDials.Load() != 2 || gatewayMints.Load() != 1 {
+		t.Fatalf("expected 1 desktop start, 2 mux dials, 0 new gateway mints; got %d/%d/%d",
+			warmDesktopStarts.Load(), warmMuxDials.Load(), gatewayMints.Load())
 	}
 }
 

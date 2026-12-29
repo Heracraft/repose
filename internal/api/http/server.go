@@ -497,7 +497,7 @@ func statusOf(code string) int {
 		return http.StatusUnauthorized
 	case "view_busy", "view_budget", "nix_config_retired", "menu_stale", "github_not_connected", "machine_not_running", "workspace_busy":
 		return http.StatusConflict
-	case "view_capacity", "unavailable", "host_busy", "workspace_unavailable", "workspace_capacity", "preview_unconfigured":
+	case "view_capacity", "unavailable", "host_busy", "workspace_unavailable", "workspace_dial_failed", "workspace_capacity", "preview_unconfigured":
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests

@@ -39,8 +39,9 @@ type cachedTranscript struct {
 // TranscriptScanner reads real Claude Code, Antigravity, and Codex JSONL
 // transcripts on the local machine with mtime+size caching.
 type TranscriptScanner struct {
-	homeDir string
-	models  *ModelDiscovery
+	homeDir  string
+	models   *ModelDiscovery
+	redactor *WorkspaceRedactor
 
 	mu    sync.Mutex
 	cache map[string]cachedTranscript
@@ -64,6 +65,18 @@ func (ts *TranscriptScanner) SetModelDiscovery(models *ModelDiscovery) {
 	}
 	ts.mu.Lock()
 	ts.models = models
+	ts.mu.Unlock()
+}
+
+// SetRedactor attaches a WorkspaceRedactor (with optional SecretsDir needles)
+// to scrub imported local transcripts on read.
+func (ts *TranscriptScanner) SetRedactor(red *WorkspaceRedactor) {
+	if ts == nil {
+		return
+	}
+	ts.mu.Lock()
+	ts.redactor = red
+	ts.cache = make(map[string]cachedTranscript)
 	ts.mu.Unlock()
 }
 
@@ -350,18 +363,32 @@ func (ts *TranscriptScanner) parseFile(agent AgentKind, id, path, machine string
 
 	ts.mu.Lock()
 	models := ts.models
+	redactor := ts.redactor
 	ts.mu.Unlock()
 
+	var (
+		detail ThreadDetail
+		perr   error
+	)
 	switch agent {
 	case AgentClaude:
-		return parseClaudeTranscript(f, id, machine, ts.homeDir, hintCWD, worktrees, defaultRepo, live, models)
+		detail, perr = parseClaudeTranscript(f, id, machine, ts.homeDir, hintCWD, worktrees, defaultRepo, live, models)
 	case AgentAgy:
-		return parseAgyTranscript(f, id, machine, ts.homeDir, worktrees, defaultRepo, live, models)
+		detail, perr = parseAgyTranscript(f, id, machine, ts.homeDir, worktrees, defaultRepo, live, models)
 	case AgentCodex:
-		return parseCodexTranscript(f, id, machine, ts.homeDir, worktrees, defaultRepo, live, models)
+		detail, perr = parseCodexTranscript(f, id, machine, ts.homeDir, worktrees, defaultRepo, live, models)
 	default:
 		return ThreadDetail{}, fmt.Errorf("unsupported agent %q", agent)
 	}
+	if perr != nil {
+		return ThreadDetail{}, perr
+	}
+	if redactor != nil {
+		for i := range detail.Turns {
+			detail.Turns[i] = redactor.ScrubTurn(detail.Turns[i], true)
+		}
+	}
+	return detail, nil
 }
 
 // ---------- Claude Code Transcript Parser ----------
@@ -537,7 +564,7 @@ func parseClaudeTranscript(r io.Reader, id, machine, homeDir, hintCWD string, wo
 												ID:     fmt.Sprintf("subthink-%d-%d", lineNum, bi),
 												Kind:   "think",
 												Label:  "Thought",
-												Output: truncateUTF8(thought, maxToolOutputLen),
+												Output: captureToolOutput(thought, maxToolOutputLen),
 												Status: "ok",
 											}
 											appendSubstepCapped(parent, child)
@@ -569,7 +596,7 @@ func parseClaudeTranscript(r io.Reader, id, machine, homeDir, hintCWD string, wo
 											sloc[1] < len(turns[sloc[0]].Steps) &&
 											sloc[2] < len(turns[sloc[0]].Steps[sloc[1]].Substeps) {
 											sub := &turns[sloc[0]].Steps[sloc[1]].Substeps[sloc[2]]
-											sub.Output = truncateUTF8(extractToolResultText(b.Content), maxToolOutputLen)
+											sub.Output = captureToolOutput(extractToolResultText(b.Content), maxToolOutputLen)
 											if b.IsError {
 												sub.Status = "error"
 											} else {
@@ -637,7 +664,7 @@ func parseClaudeTranscript(r io.Reader, id, machine, homeDir, hintCWD string, wo
 								case "tool_result":
 									if loc, ok := stepLoc[b.ToolUseID]; ok && loc[0] < len(turns) && loc[1] < len(turns[loc[0]].Steps) {
 										st := &turns[loc[0]].Steps[loc[1]]
-										st.Output = truncateUTF8(extractToolResultText(b.Content), maxToolOutputLen)
+										st.Output = captureToolOutput(extractToolResultText(b.Content), maxToolOutputLen)
 										if b.IsError {
 											st.Status = "error"
 										} else {
@@ -721,7 +748,7 @@ func parseClaudeTranscript(r io.Reader, id, machine, homeDir, hintCWD string, wo
 									ID:     fmt.Sprintf("think-%d-%d", lineNum, bi),
 									Kind:   "think",
 									Label:  "Thought",
-									Output: truncateUTF8(thought, maxToolOutputLen),
+									Output: captureToolOutput(thought, maxToolOutputLen),
 									Status: "ok",
 								})
 							}
@@ -918,7 +945,7 @@ func parseAgyTranscript(r io.Reader, convID, machine, homeDir string, worktrees 
 							ID:     fmt.Sprintf("agy-think-%d", rec.StepIndex),
 							Kind:   "think",
 							Label:  "Thought",
-							Output: truncateUTF8(thought, maxToolOutputLen),
+							Output: captureToolOutput(thought, maxToolOutputLen),
 							Status: "ok",
 						}
 						if parentStep != nil {
@@ -977,7 +1004,7 @@ func parseAgyTranscript(r io.Reader, convID, machine, homeDir string, worktrees 
 						pendingSteps = pendingSteps[1:]
 						if loc[0] < len(turns) && loc[1] < len(turns[loc[0]].Steps) {
 							st := &turns[loc[0]].Steps[loc[1]]
-							st.Output = truncateUTF8(cleanedOut, maxToolOutputLen)
+							st.Output = captureToolOutput(cleanedOut, maxToolOutputLen)
 							if isErr || rec.Status == "ERROR" || rec.Status == "FAILED" {
 								st.Status = "error"
 							} else {
@@ -1187,7 +1214,7 @@ func parseCodexTranscript(r io.Reader, id, machine, homeDir string, worktrees []
 							}
 						case "custom_tool_call_output", "function_call_output":
 							if loc, ok := stepLoc[ri.CallID]; ok && loc[0] < len(turns) && loc[1] < len(turns[loc[0]].Steps) {
-								turns[loc[0]].Steps[loc[1]].Output = truncateUTF8(extractToolResultText(ri.Output), maxToolOutputLen)
+								turns[loc[0]].Steps[loc[1]].Output = captureToolOutput(extractToolResultText(ri.Output), maxToolOutputLen)
 								turns[loc[0]].Steps[loc[1]].Status = "ok"
 							}
 						case "message":
@@ -1391,8 +1418,8 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		rel := relativizeToolPath(p, worktreeRoot, homeDir)
 		step.Kind = "edit"
 		step.FilePath = rel
-		step.OldString = rawStrVal("old_string", "Target", "TargetContent", "old_str")
-		step.NewString = rawStrVal("new_string", "Replacement", "ReplacementContent", "new_str")
+		step.OldString = captureToolOutput(rawStrVal("old_string", "Target", "TargetContent", "old_str"), maxToolOutputLen)
+		step.NewString = captureToolOutput(rawStrVal("new_string", "Replacement", "ReplacementContent", "new_str"), maxToolOutputLen)
 		if rel != "" {
 			step.Label = "Edit " + rel
 		} else {
@@ -1404,7 +1431,7 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		rel := relativizeToolPath(p, worktreeRoot, homeDir)
 		step.Kind = "write"
 		step.FilePath = rel
-		step.NewString = rawStrVal("content", "Content", "CodeContent")
+		step.NewString = captureToolOutput(rawStrVal("content", "Content", "CodeContent"), maxToolOutputLen)
 		if rel != "" {
 			step.Label = "Write " + rel
 		} else {
@@ -1417,14 +1444,14 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 			cmd = strings.TrimSpace(rawInput)
 		}
 		step.Kind = "bash"
-		fullCmd := truncateUTF8(cmd, maxToolOutputLen)
+		fullCmd := captureToolOutput(cmd, maxToolOutputLen)
 		step.Command = fullCmd
 		step.Detail = fullCmd
 		if summary := strVal("toolSummary", "description"); summary != "" {
-			step.Summary = summary
-			step.Label = "Run " + truncateUTF8(summary, 96)
+			step.Summary = RedactSecrets(summary)
+			step.Label = "Run " + captureToolOutput(summary, 96)
 		} else if cmd != "" {
-			oneLine := strings.Join(strings.Fields(cmd), " ")
+			oneLine := strings.Join(strings.Fields(RedactSecrets(cmd)), " ")
 			step.Label = "Run " + truncateUTF8(oneLine, 96)
 		} else {
 			step.Label = "Run shell command"

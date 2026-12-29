@@ -229,3 +229,63 @@ func TestGoalCLIUpgrades(t *testing.T) {
 		t.Fatalf("expected REPOSE_THREAD_ID fallback path, got %s", gotPaths[len(gotPaths)-1])
 	}
 }
+
+func TestGoalV2CLISubcommands(t *testing.T) {
+	var (
+		gotPaths  []string
+		gotBodies []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "local_machine": "box"})
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		gotPaths = append(gotPaths, r.Method+" "+r.URL.RequestURI())
+		gotBodies = append(gotBodies, string(body))
+		if strings.HasSuffix(r.URL.Path, "/checks/run") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"goal": map[string]any{"lead_thread_id": "thr-lead"},
+				"check": workspace.GoalCheck{
+					ID:         "chk-1",
+					Name:       "Unit tests",
+					Status:     "pass",
+					ExitCode:   0,
+					DurationMs: 42,
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"goal": map[string]any{"lead_thread_id": "thr-lead"}})
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	t.Setenv("REPOSE_GOAL_LEAD", "thr-lead")
+
+	run := func(args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := runGoal(append([]string{"--addr", addr}, args...), strings.NewReader(""), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+
+	if code, out, errOut := run("wave", "--wait-for", "thr-w1,thr-w2", "--label", "Build wave"); code != 0 || errOut != "" || !strings.Contains(out, "2 worker(s)") {
+		t.Fatalf("wave: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if gotPaths[len(gotPaths)-1] != "POST /api/v1/machines/box/goals/thr-lead/wave" || !strings.Contains(gotBodies[len(gotBodies)-1], `"thr-w2"`) {
+		t.Fatalf("wave req: %s %s", gotPaths[len(gotPaths)-1], gotBodies[len(gotBodies)-1])
+	}
+
+	if code, out, errOut := run("check", "--name", "Unit tests", "--cmd", "go test ./..."); code != 0 || errOut != "" || !strings.Contains(out, `Check "Unit tests": pass`) {
+		t.Fatalf("check: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if gotPaths[len(gotPaths)-1] != "POST /api/v1/machines/box/goals/thr-lead/checks/run" {
+		t.Fatalf("check path: %s", gotPaths[len(gotPaths)-1])
+	}
+
+	if code, out, errOut := run("handoff", "--note", "Next: integration pass", "--wake"); code != 0 || errOut != "" || !strings.Contains(out, "Blackboard snapshot") {
+		t.Fatalf("handoff: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if gotPaths[len(gotPaths)-1] != "POST /api/v1/machines/box/goals/thr-lead/rotate" || !strings.Contains(gotBodies[len(gotBodies)-1], `"wake":true`) {
+		t.Fatalf("handoff req: %s %s", gotPaths[len(gotPaths)-1], gotBodies[len(gotBodies)-1])
+	}
+}

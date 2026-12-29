@@ -495,6 +495,7 @@ type Relay struct {
 	wsStart        string
 	wsPeersDigest  string
 	wsSyncedAt     time.Time
+	wsTriggerDone  func(WorkspaceTriggerDoneRequest)
 	wsHadPeers     bool
 	wsMain         string // "pid:starttime" systemd named as the unit's main process
 	wsOther        string // the last one that was not

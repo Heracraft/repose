@@ -561,6 +561,15 @@ type BrowserTabsResponse struct {
 	Tabs         []BrowserTab `json:"tabs"`
 }
 
+// BrowserStatusResponse reports whether the guest's headed browser is currently
+// running without triggering socket activation on port 9224 (DECISIONS I-2770).
+type BrowserStatusResponse struct {
+	Available    bool   `json:"available"`
+	Running      bool   `json:"running"`
+	BridgeActive bool   `json:"bridge_active"`
+	Reason       string `json:"reason,omitempty"`
+}
+
 type TerminalWindow struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -1164,15 +1173,24 @@ type ThreadSearchMatch struct {
 }
 
 type ThreadSearchResult struct {
-	Thread     ThreadSummary       `json:"thread"`
-	MatchCount int                 `json:"match_count"`
-	TitleMatch bool                `json:"title_match,omitempty"`
-	Matches    []ThreadSearchMatch `json:"matches"`
+	Thread       ThreadSummary       `json:"thread"`
+	MatchCount   int                 `json:"match_count"`
+	TitleMatch   bool                `json:"title_match,omitempty"`
+	Matches      []ThreadSearchMatch `json:"matches"`
+	Cached       bool                `json:"cached,omitempty"`
+	MachineState string              `json:"machine_state,omitempty"`
 }
 
 type ThreadSearchResponse struct {
-	Query        string               `json:"query"`
-	TotalThreads int                  `json:"total_threads"`
-	TotalMatches int                  `json:"total_matches"`
-	Results      []ThreadSearchResult `json:"results"`
+	Query              string               `json:"query"`
+	TotalThreads       int                  `json:"total_threads"`
+	TotalMatches       int                  `json:"total_matches"`
+	Results            []ThreadSearchResult `json:"results"`
+	RestingSearched    int                  `json:"resting_searched,omitempty"`
+	RestingTitlesOnly  int                  `json:"resting_titles_only,omitempty"`
+	RestingUncached    int                  `json:"resting_uncached,omitempty"`
+	RestingTotal            int                  `json:"resting_total,omitempty"`
+	SkippedRunning          int                  `json:"skipped_running,omitempty"`
+	UnansweredMachines      []string             `json:"unanswered_machines,omitempty"`
+	UncachedRestingMachines []string             `json:"uncached_resting_machines,omitempty"`
 }

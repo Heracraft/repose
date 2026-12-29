@@ -2093,10 +2093,10 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 				st.FilePath = relativizeToolPath(c.Path, s.workDir, s.homeDir)
 			}
 			if c.OldText != "" && st.OldString == "" {
-				st.OldString = truncateUTF8(c.OldText, maxToolOutputLen)
+				st.OldString = captureToolOutput(c.OldText, maxToolOutputLen)
 			}
 			if c.NewText != "" && st.NewString == "" {
-				st.NewString = truncateUTF8(c.NewText, maxToolOutputLen)
+				st.NewString = captureToolOutput(c.NewText, maxToolOutputLen)
 			}
 		} else if c.Content != nil && c.Content.Text != "" {
 			contentTextParts = append(contentTextParts, c.Content.Text)
@@ -2155,14 +2155,14 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 				finalOut = strings.TrimSpace(s.opencodeChildText[st.SubagentID])
 			}
 			if finalOut != "" {
-				st.Output = truncateUTF8(finalOut, maxToolOutputLen)
+				st.Output = captureToolOutput(finalOut, maxToolOutputLen)
 			}
 		}
 	} else if rawOutStr != "" {
 		switch st.Kind {
 		case "bash":
 			cleaned, parsedExit := parseBashOutputAndExitCode(rawOutStr)
-			st.Output = truncateUTF8(cleaned, maxToolOutputLen)
+			st.Output = captureToolOutput(cleaned, maxToolOutputLen)
 			exitCode := rawExit
 			if exitCode == nil {
 				exitCode = parsedExit
@@ -2175,23 +2175,23 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 			}
 		case "read":
 			if status != "error" {
-				st.Output = truncateUTF8(stripAgyReadHeader(stripAgyTimestamps(rawOutStr)), maxToolOutputLen)
+				st.Output = captureToolOutput(stripAgyReadHeader(stripAgyTimestamps(rawOutStr)), maxToolOutputLen)
 			} else {
-				st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+				st.Output = captureToolOutput(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
 			}
 		case "write", "edit":
 			if status == "error" {
-				st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+				st.Output = captureToolOutput(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
 			}
 		default:
-			st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+			st.Output = captureToolOutput(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
 		}
 	}
 
 	if rawErr != "" {
-		st.ErrorMsg = truncateUTF8(rawErr, 240)
+		st.ErrorMsg = captureToolOutput(rawErr, 240)
 		if st.Output == "" {
-			st.Output = truncateUTF8(rawErr, maxToolOutputLen)
+			st.Output = captureToolOutput(rawErr, maxToolOutputLen)
 		}
 		status = "error"
 	}
@@ -2631,7 +2631,7 @@ func (s *acpTurnSink) handleOpenCodeChildUpdate(cu openCodeChildUpdateParams) {
 			if rawOutStr != "" {
 				if child.Kind == "bash" {
 					cleaned, parsedExit := parseBashOutputAndExitCode(rawOutStr)
-					child.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					child.Output = captureToolOutput(cleaned, maxToolOutputLen)
 					exitCode := rawExit
 					if exitCode == nil {
 						exitCode = parsedExit
@@ -2643,11 +2643,11 @@ func (s *acpTurnSink) handleOpenCodeChildUpdate(cu openCodeChildUpdateParams) {
 						}
 					}
 				} else {
-					child.Output = truncateUTF8(rawOutStr, maxToolOutputLen)
+					child.Output = captureToolOutput(rawOutStr, maxToolOutputLen)
 				}
 			}
 			if rawErr != "" {
-				child.ErrorMsg = truncateUTF8(rawErr, 240)
+				child.ErrorMsg = captureToolOutput(rawErr, 240)
 				status = "error"
 			}
 			child.Status = status

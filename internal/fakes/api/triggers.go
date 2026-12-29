@@ -282,9 +282,14 @@ func (f *Fake) putTrigger(w http.ResponseWriter, r *http.Request) *apiError {
 	if len(p.triggers) >= maxFakeTriggers {
 		return invalid("a project may have %d triggers", maxFakeTriggers)
 	}
+	effectiveAgent := p.AgentDefault
+	if body.Agent != nil && *body.Agent != "" {
+		effectiveAgent = *body.Agent
+	}
+	defaultHeadless := effectiveAgent != "agy" && f.headlessGate(p.Slug, p.BaseVersion) == nil
 	t := &FakeTrigger{TriggerID: f.nextID(), Name: body.Name, Kind: body.Kind,
 		PromptPath: ".repose/triggers/" + body.Name + ".md", Workdir: "checkout",
-		TimeoutS: 3600, Concurrency: 1, Notify: "failed", Enabled: true,
+		TimeoutS: 3600, Concurrency: 1, Notify: "failed", Enabled: true, Headless: defaultHeadless,
 		CreatedAt: now, UpdatedAt: now}
 	if body.PromptPath != nil && *body.PromptPath != "" {
 		t.PromptPath = *body.PromptPath

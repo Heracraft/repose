@@ -898,7 +898,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		case "tool_execution_update":
 			if st, ok := stepsByID[ev.ToolCallID]; ok {
 				if txt := extractPiResultText(ev.PartialResult); txt != "" {
-					st.Output = truncateUTF8(txt, maxToolOutputLen)
+					st.Output = captureToolOutput(txt, maxToolOutputLen)
 					stepsByID[ev.ToolCallID] = st
 					m.runner.emitStep(machine, threadID, stepOwnerTurn(ev.ToolCallID), st)
 				}
@@ -907,7 +907,7 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 		case "tool_execution_end":
 			if st, ok := stepsByID[ev.ToolCallID]; ok {
 				if txt := extractPiResultText(ev.Result); txt != "" {
-					st.Output = truncateUTF8(txt, maxToolOutputLen)
+					st.Output = captureToolOutput(txt, maxToolOutputLen)
 				}
 				if ev.IsError {
 					st.Status = "error"

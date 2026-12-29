@@ -12,6 +12,12 @@
 	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import {
+		SEPARATOR,
+		contextMenuStore,
+		contextMenuTarget,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
 
@@ -72,11 +78,61 @@
 	}
 
 	// A clicked item's label steps aside until the pointer leaves: it would cover the pane head it just opened.
+	// An open context menu hushes every label too: the label would show beside the menu.
 	let hushed = $state<string | null>(null);
 
 	function toggleSide(): void {
 		if (mode === 'thread') workspaceStore.inspectorMode = null;
 		else workspaceStore.showSideThread();
+	}
+
+	/** Every surface as a checked row: checked while it shows. A menu of checks draws no icons. */
+	function surfacesContextMenu(): ContextMenuInput[] {
+		const row = (
+			id: string,
+			label: string,
+			checked: boolean,
+			run: () => void,
+			shortcut?: string
+		): ContextMenuInput => ({ type: 'item', id, label, checked, shortcut, run });
+		const held = commit;
+		return [
+			row('preview', 'Preview', mode === 'preview', togglePreview, '⌘⇧B'),
+			row('browser', 'Browser', mode === 'browser', toggleBrowser),
+			row('files', 'Files', mode === 'file', toggleFiles),
+			row('machine', 'Machine', mode === 'machine', () => toggle('machine'), '⌘⇧I'),
+			side && row('thread', sideTitle, mode === 'thread', toggleSide),
+			held &&
+				row(
+					'commit',
+					held.goalLead ? 'All changes' : `Commit ${held.sha.slice(0, 7)}`,
+					mode === 'commit',
+					() => toggle('commit')
+				),
+			SEPARATOR,
+			row('terminal', 'Terminal', terminalPanel.open, () => terminalPanel.toggle(), '⌘J')
+		];
+	}
+
+	/** The held side thread's own item: where it goes next. */
+	function sideThreadContextMenu(): ContextMenuInput[] | null {
+		if (!workspaceStore.sideThread) return null;
+		return [
+			{
+				type: 'item',
+				id: 'promote',
+				label: 'Open in the centre',
+				icon: 'promote',
+				run: () => workspaceStore.promoteSideThread()
+			},
+			{
+				type: 'item',
+				id: 'close',
+				label: 'Close',
+				icon: 'x',
+				run: () => workspaceStore.closeSideThread()
+			}
+		];
 	}
 </script>
 
@@ -91,16 +147,18 @@
 	alert?: boolean;
 	detail?: string;
 	onPreload?: () => void;
+	menu?: { label: string; build: () => ContextMenuInput[] | null };
 })}
 	<button
 		type="button"
 		class="sr-item ws-interactive"
 		class:is-on={opts.on}
-		class:is-hushed={hushed === opts.testid}
+		class:is-hushed={hushed === opts.testid || contextMenuStore.isOpen}
 		aria-pressed={opts.on}
 		aria-label={opts.label}
 		aria-describedby={opts.detail ? `${opts.testid}-detail` : undefined}
 		data-testid={opts.testid}
+		use:contextMenuTarget={opts.menu}
 		onpointerenter={opts.onPreload}
 		onpointerdown={opts.onPreload}
 		onclick={() => {
@@ -127,7 +185,12 @@
 	</button>
 {/snippet}
 
-<nav class="sr" aria-label="Surfaces" data-testid="surface-rail">
+<nav
+	class="sr"
+	aria-label="Surfaces"
+	data-testid="surface-rail"
+	use:contextMenuTarget={{ label: 'Surfaces', build: surfacesContextMenu }}
+>
 	<div class="sr-group">
 		{@render item({
 			icon: 'globe',
@@ -175,7 +238,8 @@
 				on: mode === 'thread',
 				run: toggleSide,
 				testid: 'surface-thread',
-				detail: 'Side thread'
+				detail: 'Side thread',
+				menu: { label: 'Side thread', build: sideThreadContextMenu }
 			})}
 		{/if}
 		{#if commit}

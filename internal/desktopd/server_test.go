@@ -1213,7 +1213,7 @@ func TestLocalEmbeddedAgentLoginSocketIsItsOwn(t *testing.T) {
 	const production = "repose-agent-login"
 	socketOf := func(dir string) string {
 		t.Helper()
-		lb, err := newLocalBackend("0.1.0-test", "", dir, NewEventHub())
+		lb, err := newLocalBackend("0.1.0-test", "", dir, filepath.Join(t.TempDir(), "archive.db"), nil, NewEventHub())
 		if err != nil {
 			t.Fatalf("newLocalBackend: %v", err)
 		}

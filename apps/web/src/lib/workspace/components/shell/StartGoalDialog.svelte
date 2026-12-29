@@ -23,6 +23,7 @@
 	import type {
 		Goal,
 		GoalContext,
+		GoalPolicy,
 		GoalWorkerPoolEntry,
 		GoalWorkers
 	} from '$lib/workspace/types';
@@ -93,6 +94,10 @@
 	let workerPool = $state<GoalWorkerPoolEntry[]>([]);
 	let lockSingle = $state(false);
 	let restrictToPool = $state(false);
+	let blockBrowserBridge = $state(false);
+	let blockGitPush = $state(false);
+	let worktreesOnly = $state(false);
+	let baseBranch = $state('');
 	let busy = $state(false);
 	let error = $state('');
 	let activeTargetKey = $state('new');
@@ -190,6 +195,16 @@
 				allowFallback: !restrictToPool
 			}) ?? undefined;
 		const contextPayload = cleanContext(context);
+		const trimmedBase = baseBranch.trim();
+		const policyPayload: GoalPolicy | undefined =
+			blockBrowserBridge || blockGitPush || worktreesOnly || trimmedBase
+				? {
+						block_browser_bridge: blockBrowserBridge || undefined,
+						block_git_push: blockGitPush || undefined,
+						worktrees_only: worktreesOnly || undefined,
+						base_branch: trimmedBase || undefined
+					}
+				: undefined;
 		const trimmedName = goalName.trim() || undefined;
 		try {
 			let made: Goal;
@@ -200,7 +215,8 @@
 						name: trimmedName,
 						thread_id: leadThread.id,
 						workers: workersPayload,
-						context: contextPayload
+						context: contextPayload,
+						policy: policyPayload
 					},
 					{ machine: leadThread.machine }
 				);
@@ -213,7 +229,8 @@
 						model: lead?.model,
 						effort: lead?.effort,
 						workers: workersPayload,
-						context: contextPayload
+						context: contextPayload,
+						policy: policyPayload
 					},
 					{ machine: request.machine, groupId: request.groupId }
 				);
@@ -223,6 +240,10 @@
 			goalName = '';
 			context = {};
 			workerPool = [];
+			blockBrowserBridge = false;
+			blockGitPush = false;
+			worktreesOnly = false;
+			baseBranch = '';
 			saveDraft(activeTargetKey, '');
 			workspaceStore.closeStartGoalDialog();
 			showGroupOnPhone(made);
@@ -284,8 +305,43 @@
 			/>
 		{/if}
 
+		<div class="hk-field">
+			<span class="hk-label">Guardrails</span>
+			<div class="sgd-guardrails">
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={blockBrowserBridge} />
+					<span>Block personal Chrome bridge</span>
+				</label>
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={blockGitPush} />
+					<span>Block git push</span>
+				</label>
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={worktreesOnly} />
+					<span>Isolated worktrees only</span>
+				</label>
+				<input
+					type="text"
+					class="hk-input sgd-branch"
+					placeholder="Base branch (optional)"
+					bind:value={baseBranch}
+				/>
+			</div>
+		</div>
+
 		{#if error}
 			<p id="start-goal-error" class="hk-field-error" role="alert">{error}</p>
 		{/if}
 	</div>
 </Dialog>
+
+<style>
+	.sgd-guardrails {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.sgd-branch {
+		margin-top: 2px;
+	}
+</style>

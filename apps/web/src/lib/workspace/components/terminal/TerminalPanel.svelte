@@ -8,6 +8,8 @@
 	import { tick, untrack } from 'svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { terminalHeadMenu, terminalTabMenu } from '$lib/workspace/inspectorContextMenus';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -211,6 +213,53 @@
 		}
 	}
 
+	function toggleMaximized(): void {
+		terminalPanel.maximized = !terminalPanel.maximized;
+		terminalPanel.focusNonce += 1;
+	}
+
+	function tabMenu(win: TerminalWindow): ContextMenuInput[] {
+		terminalPanel.menuOpen = false;
+		const tabScript = terminalPanel.scriptOf(win);
+		const port = terminalPanel.portOf(win)?.port;
+		return terminalTabMenu(
+			{
+				cwd: win.cwd,
+				scriptRunning: Boolean(tabScript && win.running),
+				port,
+				starting: terminalPanel.starting !== null,
+				canNewShell: reachable && terminalPanel.starting === null
+			},
+			{
+				restart: () => {
+					if (tabScript) return terminalPanel.runScript(tabScript, { restart: true });
+				},
+				preview: () => {
+					if (port !== undefined) workspaceStore.openPortPreview(port, { userPicked: true });
+				},
+				newShell: () => terminalPanel.newShell(),
+				close: () => terminalPanel.requestClose(win)
+			}
+		);
+	}
+
+	function headMenu(): ContextMenuInput[] {
+		terminalPanel.menuOpen = false;
+		return terminalHeadMenu(
+			{
+				canNewShell: reachable && terminalPanel.starting === null,
+				scriptsSupported: terminalPanel.scriptsSupported,
+				maximized: terminalPanel.maximized
+			},
+			{
+				newShell: () => terminalPanel.newShell(),
+				openScripts: () => terminalPanel.openScripts(),
+				toggleMaximized,
+				hide: () => terminalPanel.hide()
+			}
+		);
+	}
+
 	const closing = $derived(terminalPanel.closing);
 	// A named tab is what the person knows it by; a plain shell is known by what runs in it.
 	const closingTitle = $derived.by(() => {
@@ -259,7 +308,10 @@
 			></div>
 		{/if}
 
-		<header class="tp-head">
+		<header
+			class="tp-head"
+			use:contextMenuTarget={mobile ? null : { label: 'Terminal', build: headMenu }}
+		>
 			{#if mobile}
 				<button
 					type="button"
@@ -300,7 +352,12 @@
 				>
 					{#each tabs as tab, at (tab.win.id)}
 						{@const isActive = tab.win.id === shown?.id}
-						<div class="tp-tab" class:is-active={isActive} data-window={tab.win.id}>
+						<div
+							class="tp-tab"
+							class:is-active={isActive}
+							data-window={tab.win.id}
+							use:contextMenuTarget={{ label: 'Terminal tab', build: () => tabMenu(tab.win) }}
+						>
 							<button
 								type="button"
 								role="tab"
@@ -393,10 +450,7 @@
 						aria-pressed={terminalPanel.maximized}
 						title={terminalPanel.maximized ? 'Restore the panel' : 'Fill the window'}
 						aria-label={terminalPanel.maximized ? 'Restore the panel' : 'Fill the window'}
-						onclick={() => {
-							terminalPanel.maximized = !terminalPanel.maximized;
-							terminalPanel.focusNonce += 1;
-						}}
+						onclick={toggleMaximized}
 					>
 						<Icons name={terminalPanel.maximized ? 'minimize' : 'maximize'} size={14} />
 					</button>

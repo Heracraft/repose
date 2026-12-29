@@ -24,6 +24,7 @@ type Config struct {
 	WorkspaceURL string // Upstream repose-workspace URL for local mode
 	LocalDir     string // Repo root for embedded local mode
 	APIURL       string // Control-plane API URL override
+	ArchivePath  string // Optional override for local thread archive bbolt path (default DefaultArchivePath())
 	Version      string
 	Token        string // Optional override for tests; empty generates 32-byte random hex
 	Logger       *slog.Logger
@@ -54,6 +55,9 @@ type backend interface {
 	PutWorkspaceState(w http.ResponseWriter, r *http.Request)
 	ListWorkspaceThreads(w http.ResponseWriter, r *http.Request)
 	PutWorkspaceThreads(w http.ResponseWriter, r *http.Request, id string)
+	SearchThreads(w http.ResponseWriter, r *http.Request)
+	GetArchivedThread(w http.ResponseWriter, r *http.Request, id, tid string)
+	GetArchiveIndex(w http.ResponseWriter, r *http.Request, id string)
 	ProxyWorkspace(w http.ResponseWriter, r *http.Request, id, rest string)
 	RelayControl(w http.ResponseWriter, r *http.Request, rt controlRoute, rest string)
 	Close()
@@ -137,9 +141,9 @@ func NewServer(cfg Config) (*Server, error) {
 	case "demo":
 		b = newDemoBackend(cfg.Version, hub)
 	case "local":
-		b, err = newLocalBackend(cfg.Version, cfg.WorkspaceURL, cfg.LocalDir, hub)
+		b, err = newLocalBackend(cfg.Version, cfg.WorkspaceURL, cfg.LocalDir, cfg.ArchivePath, log, hub)
 	case "cloud":
-		b, err = newCloudBackend(cfg.Version, cfg.APIURL, hub)
+		b, err = newCloudBackend(cfg.Version, cfg.APIURL, cfg.ArchivePath, log, hub)
 	default:
 		hub.Close()
 		return nil, fmt.Errorf("unsupported mode %q: expected auto, cloud, local, or demo", cfg.Mode)
@@ -368,6 +372,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Workspace thread index for resting machines (DECISIONS I-2609)
 	mux.HandleFunc("GET /desktop/v1/workspace-threads", s.handleListWorkspaceThreads)
 	mux.HandleFunc("PUT /desktop/v1/machines/{id}/workspace-threads", s.handlePutWorkspaceThreads)
+	// Local full-text thread search and archive (DECISIONS I-2766)
+	mux.HandleFunc("GET /desktop/v1/search/threads", s.handleSearchThreads)
+	mux.HandleFunc("GET /desktop/v1/archive/machines/{id}/threads/{tid}", s.handleGetArchivedThread)
+	mux.HandleFunc("GET /desktop/v1/archive/machines/{id}/index", s.handleGetArchiveIndex)
 	// The control plane's routes the New machine dialog uses (DECISIONS I-2624)
 	mux.HandleFunc("/desktop/v1/control/{rest...}", s.handleControlRelay)
 
@@ -623,6 +631,18 @@ func (s *Server) handlePutWorkspaceThreads(w http.ResponseWriter, r *http.Reques
 	s.mu.Unlock()
 	defer s.inflightWrites.Done()
 	s.backend.PutWorkspaceThreads(w, r, r.PathValue("id"))
+}
+
+func (s *Server) handleSearchThreads(w http.ResponseWriter, r *http.Request) {
+	s.backend.SearchThreads(w, r)
+}
+
+func (s *Server) handleGetArchivedThread(w http.ResponseWriter, r *http.Request) {
+	s.backend.GetArchivedThread(w, r, r.PathValue("id"), r.PathValue("tid"))
+}
+
+func (s *Server) handleGetArchiveIndex(w http.ResponseWriter, r *http.Request) {
+	s.backend.GetArchiveIndex(w, r, r.PathValue("id"))
 }
 
 func (s *Server) handleWorkspaceProxy(w http.ResponseWriter, r *http.Request) {

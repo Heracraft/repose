@@ -50,14 +50,27 @@ type activeRun struct {
 	done                 chan struct{} // closed when executeTurn exits teardown
 	consumedPendingPrior string        // preserved on steer/cancel if turn did not establish a session
 	consumedSkipPrior    bool
-	consumedWithdrawn    bool // the prompt carries withdrawnMessageNote
-	compacting           bool // a manual compaction: steers wait for it
-	heldSteers           int  // steers at the head of the queue that wait for it
-	steering        bool            // steerQueued is at work on this run
-	io              *agentIO        // the agent process of this turn, once the provider has one
-	replay          *heldReplay     // set while the turn is read again from the journal (held_resume.go)
-	told            map[string]bool // what went out about this run, by id
-	backgroundCount int             // what the person was last told runs in the background
+	consumedWithdrawn    bool            // the prompt carries withdrawnMessageNote
+	compacting           bool            // a manual compaction: steers wait for it
+	heldSteers           int             // steers at the head of the queue that wait for it
+	steering             bool            // steerQueued is at work on this run
+	io                   *agentIO        // the agent process of this turn, once the provider has one
+	replay               *heldReplay     // set while the turn is read again from the journal (held_resume.go)
+	told                 map[string]bool // what went out about this run, by id
+	backgroundCount      int             // what the person was last told runs in the background
+	stepStreams          map[string]*stepStreamGate
+}
+
+func (a *activeRun) ensureStepStream(stepID string, redactor *WorkspaceRedactor) *stepStreamGate {
+	if a.stepStreams == nil {
+		a.stepStreams = make(map[string]*stepStreamGate, 4)
+	}
+	g, ok := a.stepStreams[stepID]
+	if !ok {
+		g = newStepStreamGate(redactor)
+		a.stepStreams[stepID] = g
+	}
+	return g
 }
 
 func (a *activeRun) ownsTurn(turnID string) bool {
@@ -101,6 +114,7 @@ type ThreadRunner struct {
 	scanner      *TranscriptScanner
 	models       *ModelDiscovery
 	broker       *EventBroker
+	redactor     *WorkspaceRedactor
 	claudeStream *claudeStreamManager
 	agyACP       *agyACPManager
 	geminiACP    *agyACPManager
@@ -114,6 +128,7 @@ type ThreadRunner struct {
 	titleGenTimeout time.Duration
 	titleExecFn     func(context.Context, asideRunSpec) (asideExecResult, error)
 	titleSem        chan struct{}
+	titleWorkers    *titleWorkerPool
 	startTool       startTool
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
@@ -141,6 +156,8 @@ type ThreadRunner struct {
 	deleted                 map[string]bool                          // key: machine + "\x00" + threadID
 	providerSessions        map[string]map[AgentKind]providerSession // key: machine + "\x00" + threadID -> agent -> {sessionID, turnCount}
 	sessionEpochs           map[string]uint64                        // key: machine + "\x00" + threadID -> monotonic reset epoch (RerunTurn, /clear, rewind)
+	triggerRunThreads       map[string]string                        // run_id -> thread_id for idempotent guestd trigger dispatch (I-2771)
+	triggerExtraEnv         map[string][]string                      // key: machine + "\x00" + threadID -> REPOSE_TRIGGER/REPOSE_RUN/etc. (I-2771)
 	forkNext                map[string]bool                          // key: machine + "\x00" + threadID -> pass --fork-session on next resume
 	pendingPriorContext     map[string]string                        // key: machine + "\x00" + threadID -> concise prior-turns context for next CLI turn
 	withdrawnMessage        map[string]AgentKind                     // key: machine + "\x00" + threadID -> agent whose session holds a message the person took back; its next message says so
@@ -160,10 +177,10 @@ type ThreadRunner struct {
 	accounts                map[string]accountReport                  // account -> its usage as the agent last said
 	wakeHolds               func(ctx context.Context, next time.Time) // has something wake this daemon when the next held thread goes on
 	onTurnLimited           func(machine string, hold UsageHold)
-	goals                   map[string]*goalRecord                  // threadKey of the lead -> its goal
-	goalStalls              map[string]*goalStall                   // threadKey of the lead -> since when nothing runs in its goal
-	reportedToLead          map[string]string                       // threadKey of worker -> turnID that already delivered a report to its goal lead (AX-11)
-	goalsWatched            bool                                    // the stall watch has looked once since the start
+	goals                   map[string]*goalRecord // threadKey of the lead -> its goal
+	goalStalls              map[string]*goalStall  // threadKey of the lead -> since when nothing runs in its goal
+	reportedToLead          map[string]string      // threadKey of worker -> turnID that already delivered a report to its goal lead (AX-11)
+	goalsWatched            bool                   // the stall watch has looked once since the start
 	goalNudgeAfter          time.Duration
 	goalAlertAfter          time.Duration
 	cutAtExit               []string                                // threads the last exit cut in the middle of a turn
@@ -222,6 +239,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		streamStepDelay:       180 * time.Millisecond,
 		titleGenTimeout:       defaultTitleGenTimeout,
 		titleSem:              make(chan struct{}, maxConcurrentTitleGenerations),
+		titleWorkers:          newTitleWorkerPool(),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		worktreesCache:        NewCoalescer(2 * time.Second),
@@ -285,6 +303,39 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 	}
 	gov.SetApprovalCallback(r.handleApprovalResolved)
 	return r
+}
+
+// SetRedactor attaches a WorkspaceRedactor (with optional SecretsDir needles)
+// to scrub live tool steps, streaming deltas, `!` shell outputs, and turns.
+func (r *ThreadRunner) SetRedactor(red *WorkspaceRedactor) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.redactor = red
+	r.mu.Unlock()
+}
+
+func (r *ThreadRunner) flushActiveStepStreamsLocked(act *activeRun, td *ThreadDetail) {
+	if act == nil || len(act.stepStreams) == 0 || td == nil {
+		return
+	}
+	for i := range td.Turns {
+		if !act.ownsTurn(td.Turns[i].ID) {
+			continue
+		}
+		for j := range td.Turns[i].Steps {
+			st := &td.Turns[i].Steps[j]
+			if g, ok := act.stepStreams[st.ID]; ok {
+				if tail := g.flush(); tail != "" {
+					st.Output = r.redactor.CaptureText(st.Output+tail, maxToolOutputLen)
+				}
+				delete(act.stepStreams, st.ID)
+			}
+			*st = r.redactor.ScrubStep(*st)
+		}
+	}
+	clear(act.stepStreams)
 }
 
 // ConfigurePersistence attaches a per-thread 0600 disk store at dir and loads
@@ -865,6 +916,9 @@ func (r *ThreadRunner) Close() {
 	if r.piRPC != nil {
 		r.piRPC.Close()
 	}
+	if r.titleWorkers != nil {
+		r.titleWorkers.Close()
+	}
 }
 
 func (r *ThreadRunner) allManagedAgentPIDs() []int {
@@ -885,6 +939,7 @@ func (r *ThreadRunner) allManagedAgentPIDs() []int {
 	add(r.opencodeACP.PIDs())
 	add(r.codexApp.PIDs())
 	add(r.piRPC.PIDs())
+	add(r.titleWorkers.PIDs())
 	return out
 }
 
@@ -1583,13 +1638,16 @@ func (r *ThreadRunner) drainPersistBatch() {
 			hasRec := false
 			if ok && td != nil && !r.deleted[k] && !r.demoIDs[k] {
 				cp := cloneThreadDetail(td)
+				for ti := range cp.Turns {
+					cp.Turns[ti] = r.redactor.ScrubTurn(cp.Turns[ti], !cp.Turns[ti].Streaming)
+				}
 				r.persistedIndex[k] = cp.ThreadSummary
 				rec = persistedThreadRecord{
 					Version:             threadStoreVersion,
 					Detail:              cp,
 					ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
 					ForkNext:            r.forkNext[k],
-					PendingPriorContext: r.pendingPriorContext[k],
+					PendingPriorContext: r.redactor.Redact(r.pendingPriorContext[k]),
 					SkipPriorContext:    r.skipPriorContext[k],
 					WithdrawnMessage:    r.withdrawnMessage[k],
 					TitleManual:         r.titleManual[k],
@@ -2313,6 +2371,9 @@ func (r *ThreadRunner) GetThread(ctx context.Context, machine, id string) (Threa
 	if td, ok := r.managed[k]; ok {
 		cp := cloneThreadDetail(td)
 		r.mu.Unlock()
+		for i := range cp.Turns {
+			cp.Turns[i] = r.redactor.ScrubTurn(cp.Turns[i], !cp.Turns[i].Streaming)
+		}
 		cp.PendingApprovals = r.mergeThreadApprovals(machine, id, cp.PendingApprovals)
 		return normalizeThreadDetail(cp), nil
 	}
@@ -2347,6 +2408,9 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 		return existing, true
 	}
 	td := cloneThreadDetail(&rec.Detail)
+	for i := range td.Turns {
+		td.Turns[i] = r.redactor.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
+	}
 	// Keep the creation time the index already showed, so the row does not move on load.
 	if idx, ok := r.persistedIndex[k]; ok && idx.CreatedAt != "" {
 		td.CreatedAt = idx.CreatedAt
@@ -2367,7 +2431,7 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 		r.forkNext[k] = true
 	}
 	if rec.PendingPriorContext != "" {
-		r.pendingPriorContext[k] = rec.PendingPriorContext
+		r.pendingPriorContext[k] = r.redactor.Redact(rec.PendingPriorContext)
 	}
 	if rec.SkipPriorContext {
 		r.skipPriorContext[k] = true
@@ -3301,9 +3365,20 @@ func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id stri
 
 	// News of an ended turn that has nothing to add starts no turn in a goal:
 	// each one re-reads the thread's whole context to say nothing.
-	if req.hold == nil && req.again == nil && r.emptyGoalWakeLocked(td, req.PeerOrigin) {
+	if req.hold == nil && req.again == nil && r.emptyGoalWakeLocked(td, req.PeerOrigin, text) {
 		r.mu.Unlock()
 		return ThreadDetail{}, CompactMutationResponse{}, false, nil
+	}
+
+	// Wave barrier: buffer intermediate worker reports until the whole wave
+	// completes, then wake the lead once with a consolidated summary (I-2768).
+	if req.hold == nil && req.again == nil && req.PeerOrigin != nil {
+		if absorbed, consolidated := r.interceptGoalWaveLocked(td, req.PeerOrigin, text); absorbed {
+			r.mu.Unlock()
+			return ThreadDetail{}, CompactMutationResponse{}, false, nil
+		} else if consolidated != "" {
+			text = consolidated
+		}
 	}
 
 	// A message from another agent starts no turn while the thread's goal is
@@ -4184,7 +4259,7 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 		r.mu.Unlock()
 	}()
 
-	out, code, durMs := execInlineShellCommandWithOwner(ctx, workDir, cmdText, r.servers, id)
+	out, code, durMs := execInlineShellCommandWithRedactor(ctx, workDir, cmdText, r.servers, id, r.redactor)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	status := "ok"
 	errMsg := ""
@@ -4193,10 +4268,10 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 		errMsg = fmt.Sprintf("exited with code %d", code)
 	}
 	exitCode := code
-	step := ToolStep{
+	step := r.redactor.ScrubStep(ToolStep{
 		ID:         "step-sh-" + shortRandHex(4),
 		Kind:       "bash",
-		Label:      "Run " + truncateUTF8(cmdText, 56),
+		Label:      "Run " + r.redactor.CaptureText(cmdText, 56),
 		Command:    cmdText,
 		Detail:     cmdText,
 		Output:     out,
@@ -4204,7 +4279,7 @@ func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command 
 		ErrorMsg:   errMsg,
 		Status:     status,
 		DurationMs: durMs,
-	}
+	})
 
 	r.mu.Lock()
 	td, ok := r.managed[k]
@@ -4295,6 +4370,7 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	prevTop := r.activeTops[k]
 	if act, ok := r.active[k]; ok {
 		if act != nil {
+			r.flushActiveStepStreamsLocked(act, td)
 			ownedTurns = act.ownedTurns
 			stoppedCompaction = act.compacting
 			if act.done != nil {
@@ -6458,13 +6534,39 @@ func (r *ThreadRunner) threadExtraEnvLocked(td *ThreadDetail, threadID string) [
 		extra = append(extra, "REPOSE_THREAD_ID="+id)
 	}
 	if td != nil && strings.TrimSpace(td.GoalLead) != "" {
-		extra = append(extra, "REPOSE_GOAL_LEAD="+strings.TrimSpace(td.GoalLead))
+		leadID := strings.TrimSpace(td.GoalLead)
+		extra = append(extra, "REPOSE_GOAL_LEAD="+leadID)
+		if rec := r.goals[threadKey(td.Machine, leadID)]; rec != nil && rec.Goal.Policy != nil && !rec.Goal.Policy.IsEmpty() {
+			pol := rec.Goal.Policy
+			if pol.BlockBrowserBridge {
+				extra = append(extra, "REPOSE_DISABLE_BROWSER_BRIDGE=1")
+			}
+			if pol.BlockGitPush {
+				extra = append(extra,
+					"REPOSE_BLOCK_GIT_PUSH=1",
+					"GIT_CONFIG_COUNT=1",
+					"GIT_CONFIG_KEY_0=remote.origin.pushurl",
+					"GIT_CONFIG_VALUE_0=DISABLED_BY_GOAL_POLICY",
+				)
+			}
+			if pol.WorktreesOnly {
+				extra = append(extra, "REPOSE_GOAL_WORKTREES_ONLY=1")
+			}
+			if pol.BaseBranch != "" {
+				extra = append(extra, "REPOSE_GOAL_BASE_BRANCH="+pol.BaseBranch)
+			}
+		}
 	}
 	sock, addr := r.workspaceEndpointLocked()
 	if sock != "" {
 		extra = append(extra, "REPOSE_WORKSPACE_SOCKET="+sock)
 	} else if addr != "" {
 		extra = append(extra, "REPOSE_WORKSPACE_ADDR="+addr)
+	}
+	if td != nil && r.triggerExtraEnv != nil {
+		if tenv := r.triggerExtraEnv[threadKey(td.Machine, threadID)]; len(tenv) > 0 {
+			extra = append(extra, tenv...)
+		}
 	}
 	return extra
 }
@@ -7011,7 +7113,7 @@ func (r *ThreadRunner) settleTurn(spec cliRunSpec, res cliRunResult, runDone cha
 }
 
 func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep) {
-	step = normalizeToolStep(step)
+	step = normalizeToolStep(r.redactor.ScrubStep(step))
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
 	r.addReplayedLocked(k)
@@ -7039,6 +7141,22 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 							r.mu.Unlock()
 							return
 						}
+						if act != nil {
+							if step.Status == "running" {
+								// Cumulative live updates (such as pi PartialResult) trim
+								// any incomplete trailing header or open OAuth URL tail.
+								if _, hasDeltaStream := act.stepStreams[step.ID]; !hasDeltaStream && step.Output != "" {
+									tmpGate := newStepStreamGate(r.redactor)
+									step.Output = tmpGate.push(step.Output)
+								}
+							} else if g, ok := act.stepStreams[step.ID]; ok {
+								tail := g.flush()
+								delete(act.stepStreams, step.ID)
+								if step.Output == "" && (td.Turns[i].Steps[j].Output != "" || tail != "") {
+									step.Output = r.redactor.CaptureText(td.Turns[i].Steps[j].Output+tail, maxToolOutputLen)
+								}
+							}
+						}
 						if len(step.Substeps) == 0 && len(td.Turns[i].Steps[j].Substeps) > 0 {
 							step.Substeps = td.Turns[i].Steps[j].Substeps
 						}
@@ -7052,6 +7170,10 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 					if isPriorOwnedTurn {
 						r.mu.Unlock()
 						return
+					}
+					if act != nil && step.Status == "running" && step.Output != "" {
+						g := act.ensureStepStream(step.ID, r.redactor)
+						step.Output = g.push(step.Output)
 					}
 					applied = true
 					td.Turns[i].Steps = append(td.Turns[i].Steps, step)
@@ -7102,7 +7224,18 @@ func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta st
 	}
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
-	if act := r.active[k]; act != nil && act.turnID != turnID {
+	act := r.active[k]
+	if act != nil && act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	var safeDelta string
+	if act != nil {
+		safeDelta = act.ensureStepStream(stepID, r.redactor).push(delta)
+	} else {
+		safeDelta = r.redactor.Redact(delta)
+	}
+	if safeDelta == "" {
 		r.mu.Unlock()
 		return
 	}
@@ -7117,7 +7250,7 @@ func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta st
 				applied = true
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == stepID {
-						td.Turns[i].Steps[j].Output = truncateUTF8(td.Turns[i].Steps[j].Output+delta, maxToolOutputLen)
+						td.Turns[i].Steps[j].Output = r.redactor.CaptureText(td.Turns[i].Steps[j].Output+safeDelta, maxToolOutputLen)
 						break
 					}
 				}
@@ -7140,13 +7273,13 @@ func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta st
 			ThreadID:  threadID,
 			TurnID:    turnID,
 			StepID:    stepID,
-			StepDelta: delta,
+			StepDelta: safeDelta,
 		})
 	}
 }
 
 func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID string, substep ToolStep) {
-	substep = normalizeToolStep(substep)
+	substep = normalizeToolStep(r.redactor.ScrubStep(substep))
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
 	r.addReplayedLocked(k)
@@ -7307,12 +7440,14 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 		return
 	}
+	r.flushActiveStepStreamsLocked(act, td)
 	finishedIdx := -1
 	for i := range td.Turns {
 		if td.Turns[i].ID == turnID {
 			finishedIdx = i
 			endCompactionStep(runningCompactionStep(&td.Turns[i]), CompactionStopped, 0, "")
 			td.Turns[i].Streaming = false
+			td.Turns[i] = r.redactor.ScrubTurn(td.Turns[i], true)
 			td.Turns[i].DurationMs = durationMs
 			if ctxTokens > 0 {
 				td.Turns[i].ContextTokens = ctxTokens
@@ -7402,6 +7537,7 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	r.saveBeforeTelling(act)
 	r.notifyCommandActivity()
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "completed", nextState, turnSummary)
+	r.onGoalWorkerTurnEnded(machine, threadID, turnSummary, false)
 	if shouldRefineTitle {
 		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
 	}
@@ -7523,6 +7659,7 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 // older UI still shows the message.
 func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, errMsg, errorCode string) {
 	k := threadKey(machine, threadID)
+	errMsg = r.redactor.Redact(errMsg)
 	r.mu.Lock()
 	act, ok := r.active[k]
 	if !ok || act == nil || act.turnID != turnID {
@@ -7538,11 +7675,13 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 		return
 	}
+	r.flushActiveStepStreamsLocked(act, td)
 	failedIdx := -1
 	for i := range td.Turns {
 		if td.Turns[i].ID == turnID {
 			failedIdx = i
 			td.Turns[i].Streaming = false
+			td.Turns[i] = r.redactor.ScrubTurn(td.Turns[i], true)
 			td.Turns[i].ErrorCode = errorCode
 			td.Turns[i].DurationMs = durationMs
 			if ctxTokens > 0 {
@@ -7624,6 +7763,7 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 	r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", relaySummary)
 	r.saveBeforeTelling(act)
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", relaySummary)
+	r.onGoalWorkerTurnEnded(machine, threadID, relaySummary, true)
 	if hold != nil {
 		r.publishUsage(machine)
 		r.notifyLimited(machine, *hold)
@@ -7669,6 +7809,9 @@ func (r *ThreadRunner) publishThread(detail ThreadDetail) {
 		ThreadID: detail.ID,
 		Payload:  detail,
 	})
+	if detail.GoalLead != "" {
+		r.syncGoalRuntimeAfterThreadEvent(detail.Machine, detail.GoalLead)
+	}
 }
 
 func (r *ThreadRunner) publishThreadPatch(res CompactMutationResponse) {
@@ -7689,6 +7832,9 @@ func (r *ThreadRunner) publishThreadPatch(res CompactMutationResponse) {
 			},
 		},
 	})
+	if res.Summary.GoalLead != "" {
+		r.syncGoalRuntimeAfterThreadEvent(res.Summary.Machine, res.Summary.GoalLead)
+	}
 }
 
 func normalizeCompactMutation(res CompactMutationResponse) CompactMutationResponse {

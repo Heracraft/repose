@@ -12,6 +12,11 @@
 <script lang="ts">
 	import { SvelteSet } from 'svelte/reactivity';
 	import {
+		contextMenuTarget,
+		selectedText,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import {
 		formatDiffDirPrefix,
 		parseMultiFileUnifiedDiff,
 		parseUnifiedDiff,
@@ -24,6 +29,7 @@
 	} from '$lib/workspace/diff';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { shortAge, type CommitProof } from '$lib/workspace/goals';
+	import { commitDiffMenu, commitFileMenu } from '$lib/workspace/inspectorContextMenus';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl, { type SegmentedOption } from '../shell/SegmentedControl.svelte';
 	import GoalHead, { type GoalDiffViewMode } from './GoalHead.svelte';
@@ -308,6 +314,33 @@
 		const el = scrollContainerEl?.querySelector<HTMLElement>(`#${fileDomId(idx)}`);
 		el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 	}
+
+	function fileMenu(path: string): ContextMenuInput[] {
+		return commitFileMenu(
+			{
+				path,
+				collapsed: isCollapsed(path),
+				fileCount: fileEntries.length,
+				allCollapsed
+			},
+			{ toggle: () => toggleFile(path), toggleAll: toggleAllFiles }
+		);
+	}
+
+	/** The lines are `{@html}`: one menu on the card body. */
+	function diffMenu(_event: MouseEvent, body: Element): ContextMenuInput[] {
+		return commitDiffMenu(
+			{ selection: selectedText(body), wrap: wrapLines, layout: diffMode },
+			{
+				toggleWrap: () => {
+					wrapLines = !wrapLines;
+				},
+				setLayout: (layout) => {
+					diffMode = layout;
+				}
+			}
+		);
+	}
 </script>
 
 <section class="gc" aria-label={all ? 'All changes' : `Commit ${short}`} data-testid="goal-commit">
@@ -407,6 +440,7 @@
 									class="gc-file-jump ws-interactive"
 									title={f.path}
 									data-testid="goal-diff-file-jump"
+									use:contextMenuTarget={{ label: 'File actions', build: () => fileMenu(f.path) }}
 									onclick={() => jumpToFile(f.path, idx)}
 								>
 									<span class="gc-path">
@@ -441,6 +475,7 @@
 								class="gc-card-head ws-interactive"
 								aria-expanded={!collapsed}
 								data-testid="goal-diff-file-toggle"
+								use:contextMenuTarget={{ label: 'File actions', build: () => fileMenu(entry.path) }}
 								onclick={() => toggleFile(entry.path)}
 							>
 								<span class="gc-card-chev" class:is-collapsed={collapsed} aria-hidden="true">
@@ -471,7 +506,11 @@
 								{:else if entry.hunks.length === 0}
 									<p class="gc-card-empty">No line changes in this patch.</p>
 								{:else}
-									<div class="gc-card-body ws-diff-code" class:is-wrap={wrapLines}>
+									<div
+										class="gc-card-body ws-diff-code"
+										class:is-wrap={wrapLines}
+										use:contextMenuTarget={{ label: 'Diff actions', build: diffMenu }}
+									>
 										{#each entry.hunks as hunk (hunk.header)}
 											<div class="gc-hunk ws-mono">{hunk.header}</div>
 

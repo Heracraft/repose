@@ -105,6 +105,25 @@ func TestTriggersAddHeadless(t *testing.T) {
 	if !errors.As(err, &ee) || ee.code != ExitUsage || !strings.Contains(ee.Error(), "one-shot") {
 		t.Fatalf("--headless on an agy trigger: %v, want the api's exit 2", err)
 	}
+	// New trigger without --headless or --interactive defaults to headless=true (I-2771).
+	if err := run("triggers", "add", "bgjob", "--every", "daily 04:00", "--project", "izma"); err != nil {
+		t.Fatalf("default trigger add: %v", err)
+	}
+	if !headless("bgjob") {
+		t.Fatal("new trigger should default to headless=true")
+	}
+	// --interactive opts into a Workspace thread (headless=false).
+	if err := run("triggers", "add", "bgjob", "--interactive", "--project", "izma"); err != nil {
+		t.Fatalf("--interactive: %v", err)
+	}
+	if headless("bgjob") {
+		t.Fatal("--interactive did not turn headless off")
+	}
+	// --headless and --interactive together are refused.
+	err = run("triggers", "add", "bgjob", "--headless", "--interactive", "--project", "izma")
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("--headless --interactive: %v, want mutually exclusive usage error", err)
+	}
 }
 
 // `triggers runs --json` names each run's folder in the machine, built

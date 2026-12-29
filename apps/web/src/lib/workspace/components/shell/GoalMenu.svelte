@@ -13,12 +13,10 @@
 -->
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { toast } from 'svelte-sonner';
-	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
-	import { findGoalGroup } from '$lib/workspace/sidebarOrg';
+	import { goalMenuItems } from '$lib/workspace/goalMenuRows';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Goal } from '$lib/workspace/types';
-	import IconGlyph, { type IconName } from './Icons.svelte';
+	import IconGlyph from './Icons.svelte';
 
 	let {
 		goal,
@@ -33,96 +31,12 @@
 		label?: string;
 	} = $props();
 
-	interface Item {
-		id: string;
-		label: string;
-		icon: IconName;
-		danger?: boolean;
-		disabled?: boolean;
-		testid?: string;
-		run: () => void;
-	}
-
-	let openThreads = $derived.by(() => {
-		const ids = new Set(goal.thread_ids);
-		return workspaceStore.threads.filter(
-			(t) => t.machine === goal.machine && ids.has(t.id) && !t.settled
-		).length;
-	});
-	let leadThread = $derived(
-		workspaceStore.threads.find((t) => t.machine === goal.machine && t.id === goal.lead_thread_id)
-	);
-	let hasGroup = $derived.by(() => {
+	// One list for every goal menu (goalMenuRows.ts). This one draws the action
+	// rows alone: the row it sits on opens the goal, so there is no "Open".
+	let items = $derived.by(() => {
 		void workspaceStore.sidebarOrgNonce;
-		return Boolean(findGoalGroup(workspaceStore.readSidebarOrg().groups, goal));
+		return goalMenuItems(goal, { onRename, omitOpen: true });
 	});
-
-	async function setPaused(paused: boolean): Promise<void> {
-		try {
-			if (paused) await workspaceStore.pauseGoal(goal.lead_thread_id, { machine: goal.machine });
-			else await workspaceStore.resumeGoal(goal.lead_thread_id, { machine: goal.machine });
-		} catch (err) {
-			toast.error(
-				formatWorkspaceError(err, paused ? 'The goal did not pause.' : 'The goal did not resume.')
-			);
-		}
-	}
-
-	function findInLog(): void {
-		workspaceStore.openGoal(goal.lead_thread_id, { machine: goal.machine, view: 'log' });
-		workspaceStore.openFindInThread({ mode: 'thread' });
-	}
-
-	let items = $derived<Item[]>([
-		{ id: 'edit', label: 'Edit goal', icon: 'edit', run: () => workspaceStore.openGoalAction('edit', goal) },
-		...(goal.finished_at
-			? []
-			: [
-					goal.paused_at
-						? { id: 'resume', label: 'Resume', icon: 'play' as const, run: () => void setPaused(false) }
-						: { id: 'pause', label: 'Pause', icon: 'pause' as const, run: () => void setPaused(true) }
-				]),
-		{
-			id: 'changes',
-			label: 'All changes',
-			icon: 'diff',
-			testid: 'goal-changes',
-			run: () => workspaceStore.openGoalChanges(goal)
-		},
-		{
-			id: 'find',
-			label: 'Find in log',
-			icon: 'search',
-			run: findInLog
-		},
-		leadThread?.settled
-			? {
-					id: 'reopen',
-					label: 'Reopen',
-					icon: 'check',
-					run: () => void workspaceStore.reopenGoalThread(goal)
-				}
-			: {
-					id: 'done',
-					label: 'Mark all done',
-					icon: 'check',
-					disabled: openThreads === 0,
-					run: () => workspaceStore.openGoalAction('done', goal)
-				},
-		{
-			id: 'rename',
-			label: 'Rename',
-			icon: 'edit',
-			run: () => (onRename && hasGroup ? onRename() : workspaceStore.openGoalAction('rename', goal))
-		},
-		{
-			id: 'remove',
-			label: 'Remove goal',
-			icon: 'trash',
-			danger: true,
-			run: () => workspaceStore.openGoalAction('remove', goal)
-		}
-	]);
 
 	let rootEl = $state<HTMLDivElement | undefined>(undefined);
 	let buttonEl = $state<HTMLButtonElement | undefined>(undefined);
@@ -211,13 +125,19 @@
 					class="gm-item ws-interactive"
 					class:is-danger={item.danger}
 					disabled={item.disabled}
-					data-testid={item.testid}
+					data-testid={item.id === 'changes'
+						? 'goal-changes'
+						: item.id === 'stop-all'
+							? 'goal-menu-stop-all'
+							: item.id === 'rotate'
+								? 'goal-menu-rotate'
+								: undefined}
 					onclick={() => {
 						close();
-						item.run();
+						void item.run();
 					}}
 				>
-					<IconGlyph name={item.icon} size={12} />
+					{#if item.icon}<IconGlyph name={item.icon} size={12} />{/if}
 					<span>{item.label}</span>
 				</button>
 			{/each}

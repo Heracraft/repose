@@ -147,6 +147,7 @@ describe('crossThreadSearch resting-machine cache search', () => {
 		expect(res.error).toBeNull();
 		expect(res.restingTotal).toBe(3);
 		expect(res.restingSearched).toBe(2); // billing-api (full cache) + legacy-api (cached summary)
+		expect(res.restingTitlesOnly).toBe(1); // legacy-api had synced titles only
 		expect(res.restingUncached).toBe(1); // analytics-box has nothing cached on this device
 		expect(res.results).toHaveLength(2);
 
@@ -215,10 +216,25 @@ describe('crossThreadSearch resting-machine cache search', () => {
 		const notes = [
 			restingSearchNote({ resting_total: 2, resting_searched: 2, resting_uncached: 0 }),
 			restingSearchNote({ resting_total: 3, resting_searched: 2, resting_uncached: 1 }),
-			restingSearchNote({ resting_total: 1, resting_searched: 0, resting_uncached: 1 })
+			restingSearchNote({ resting_total: 1, resting_searched: 0, resting_uncached: 1 }),
+			restingSearchNote({
+				resting_total: 1,
+				resting_searched: 1,
+				resting_titles_only: 1,
+				resting_uncached: 0
+			}),
+			restingSearchNote({
+				resting_total: 2,
+				resting_searched: 2,
+				resting_titles_only: 1,
+				resting_uncached: 0
+			})
 		];
 		for (const note of notes) expect(note.length).toBeGreaterThan(0);
 		expect(new Set(notes).size).toBe(notes.length);
+
+		const skippedNote = restingSearchNote({ skipped_running: 2 });
+		expect(skippedNote).toContain('2 more running machines');
 	});
 
 	it('searches the saved threads of a running machine that did not answer, outside the resting counts', () => {

@@ -2,6 +2,8 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { imageStageMenu } from '$lib/workspace/inspectorContextMenus';
 	import {
 		buildReposeCpCommand,
 		formatFileBytes,
@@ -388,6 +390,12 @@
 		lightboxOpen = true;
 	}
 
+	function stageMenu(): ContextMenuInput[] | null {
+		return imageStageMenu(
+			{ path: data.path, canView: Boolean(blobUrl) && data.kind === 'image' },
+			{ view: openLightbox, download: oversized ? undefined : onDownload }
+		);
+	}
 	function copyCpCommand(): void {
 		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
 			void navigator.clipboard.writeText(cpCmd).then(() => {
@@ -474,6 +482,7 @@
 			class="fm-stage ws-scroll"
 			class:is-checker={checkerboard}
 			class:is-svg={data.kind === 'svg'}
+			use:contextMenuTarget={{ label: 'Image actions', build: stageMenu }}
 			bind:this={stageEl}
 			onwheel={handleWheel}
 		>

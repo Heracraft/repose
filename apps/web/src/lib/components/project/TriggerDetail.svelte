@@ -246,6 +246,16 @@
 		return x.stop_after ? 'Starts the machine and stops it after the run' : 'Starts the machine';
 	}
 
+	/** The Workspace thread a run opened (I-2771), or undefined for a tmux window. */
+	function threadOf(r: TriggerRun): string | undefined {
+		return r.window?.startsWith('ws:') ? r.window.slice(3) : undefined;
+	}
+
+	/** A background run's window closes when its agent exits, so it takes no attach after that. */
+	function canAttach(r: TriggerRun): boolean {
+		return !t?.headless || r.state === 'queued' || r.state === 'working';
+	}
+
 	function minutes(s: number): string {
 		const m = Math.round(s / 60);
 		return m === 1 ? '1 minute' : `${m} minutes`;
@@ -499,8 +509,8 @@
 						<dd>{t.concurrency === 1 ? 'One run at a time' : `Up to ${t.concurrency} runs`}</dd>
 					</div>
 					<div>
-						<dt>Headless</dt>
-						<dd>{t.headless ? 'Yes, the run ends when the agent exits' : 'No'}</dd>
+						<dt>Runs as</dt>
+						<dd data-testid="trigger-mode">{t.headless ? 'Background' : 'Workspace thread'}</dd>
 					</div>
 					<div>
 						<dt>Notifies you</dt>
@@ -628,15 +638,33 @@
 												</div>
 											{/if}
 											{#if r.window}
-												<div>
-													<dt>Window</dt>
-													<dd>
-														<CodeCopy
-															command={`repose attach ${project.slug} -w ${r.window}`}
-															what="the repose attach command"
-														/>
-													</dd>
-												</div>
+												{@const thread = threadOf(r)}
+												{#if thread}
+													<div>
+														<dt>Thread</dt>
+														<dd>
+															<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve() with a query appended -->
+															<a
+																class="hk-link"
+																data-testid="run-thread"
+																href={`${resolve('/(workspace)/workspace/[machine]', {
+																	machine: project.slug
+																})}?thread=${encodeURIComponent(thread)}`}>Open in Workspace</a
+															>
+															<!-- eslint-enable svelte/no-navigation-without-resolve -->
+														</dd>
+													</div>
+												{:else if canAttach(r)}
+													<div>
+														<dt>Window</dt>
+														<dd>
+															<CodeCopy
+																command={`repose attach ${project.slug} -w ${r.window}`}
+																what="the repose attach command"
+															/>
+														</dd>
+													</div>
+												{/if}
 												<div>
 													<dt>Files</dt>
 													<dd>

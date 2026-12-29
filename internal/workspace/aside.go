@@ -140,6 +140,9 @@ func (r *ThreadRunner) askAside(
 		if err != nil {
 			return AsideQuestionResponse{}, err
 		}
+		for i := range td.Turns {
+			td.Turns[i] = r.redactor.ScrubTurn(td.Turns[i], true)
+		}
 		threadSnap = &td
 	}
 
@@ -219,7 +222,7 @@ func (r *ThreadRunner) askAside(
 
 	return AsideQuestionResponse{
 		Question:   req.Question,
-		AnswerMD:   truncateUTF8(answer, maxAsideOutputBytes),
+		AnswerMD:   r.redactor.CaptureText(answer, maxAsideOutputBytes),
 		Agent:      agent,
 		Model:      usedModel,
 		DurationMs: time.Since(start).Milliseconds(),

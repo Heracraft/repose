@@ -1238,10 +1238,14 @@ func joinEditedFilesBounded(files []string, maxBytes int) string {
 const inlineShellCommandTimeout = 50 * time.Second
 
 func execInlineShellCommand(ctx context.Context, workDir, command string) (output string, exitCode int, durationMs int64) {
-	return execInlineShellCommandWithOwner(ctx, workDir, command, nil, "")
+	return execInlineShellCommandWithRedactor(ctx, workDir, command, nil, "", nil)
 }
 
 func execInlineShellCommandWithOwner(ctx context.Context, workDir, command string, servers *threadServerManager, threadID string) (output string, exitCode int, durationMs int64) {
+	return execInlineShellCommandWithRedactor(ctx, workDir, command, servers, threadID, nil)
+}
+
+func execInlineShellCommandWithRedactor(ctx context.Context, workDir, command string, servers *threadServerManager, threadID string, redactor *WorkspaceRedactor) (output string, exitCode int, durationMs int64) {
 	start := time.Now()
 	runCtx, cancel := context.WithTimeout(ctx, inlineShellCommandTimeout)
 	defer cancel()
@@ -1261,12 +1265,12 @@ func execInlineShellCommandWithOwner(ctx context.Context, workDir, command strin
 		return nil
 	}
 	cmd.WaitDelay = 500 * time.Millisecond
-	limited := &limitedBuffer{max: maxToolOutputLen}
+	limited := &limitedBuffer{max: maxRedactScanBytes}
 	cmd.Stdout = limited
 	cmd.Stderr = limited
 
 	if err := cmd.Start(); err != nil {
-		return truncateUTF8(err.Error(), maxToolOutputLen), 1, time.Since(start).Milliseconds()
+		return redactor.CaptureText(err.Error(), maxToolOutputLen), 1, time.Since(start).Milliseconds()
 	}
 	shellPID := cmd.Process.Pid
 	if servers != nil && threadID != "" && shellPID > 1 {
@@ -1281,23 +1285,23 @@ func execInlineShellCommandWithOwner(ctx context.Context, workDir, command strin
 	dur := time.Since(start).Milliseconds()
 	out := strings.TrimRight(limited.buf.String(), "\r\n")
 	if err == nil {
-		return out, 0, dur
+		return redactor.CaptureText(out, maxToolOutputLen), 0, dur
 	}
 	if runCtx.Err() == context.DeadlineExceeded {
 		if out != "" {
 			out += "\n"
 		}
 		out += fmt.Sprintf("Command timed out after %ds.", int(inlineShellCommandTimeout/time.Second))
-		return truncateUTF8(out, maxToolOutputLen), 124, dur
+		return redactor.CaptureText(out, maxToolOutputLen), 124, dur
 	}
 	var exitErr *exec.ExitError
 	if ok := isExitError(err, &exitErr); ok && exitErr != nil {
-		return truncateUTF8(out, maxToolOutputLen), exitErr.ExitCode(), dur
+		return redactor.CaptureText(out, maxToolOutputLen), exitErr.ExitCode(), dur
 	}
 	if out == "" {
 		out = err.Error()
 	}
-	return truncateUTF8(out, maxToolOutputLen), 1, dur
+	return redactor.CaptureText(out, maxToolOutputLen), 1, dur
 }
 
 func isExitError(err error, target **exec.ExitError) bool {

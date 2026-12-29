@@ -13,9 +13,9 @@ The left rail lists every machine and its state. Pick one to see its threads or 
 
 The right-edge rail opens **Preview**, **Browser**, **Files**, **Machine** and **Terminal**.
 
-On a project's page, **Open in Workspace** opens its machine and **Threads** lists five, those needing you first. Switch to **Messages** for agents in a terminal.
+On a project page, **Open in Workspace** opens its machine; **Threads** lists five (those needing you first), and **Messages** shows terminal agents.
 
-Opening `/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting. Selecting one of their threads wakes it. Actions show **Resume** (paused), **Thaw** (frozen) and **Start** (stopped).
+Opening `/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting. Opening a thread or typing in the composer wakes its machine. Actions show **Resume**, **Thaw** and **Start**.
 
 **New machine** takes a name, a size and a [GitHub](/docs/connectors-github) repository to clone.
 
@@ -23,15 +23,15 @@ Workspace updates without stopping turns, queued messages or servers.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**. A phone's title lists one group or machine.
 
-Drag a row to move it. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click`, or **Select** to mark done, group, or delete several at once. Drag a selection onto a group.
+Drag rows or a selection onto a group. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click` or **Select** to mark done, group or delete several.
 
-Press `?` or `Ctrl+/` for the shortcuts.
+Press `?` or `Ctrl+/` for shortcuts. Right-click a surface item for its actions; `Shift` + right-click opens the browser menu.
 
-Pick **Subscribe** in a thread's menu for a chime when it stops or waits for you, without a [notification](/docs/notifications).
+Pick **Subscribe** in a thread menu for a chime when it stops or waits, without a [notification](/docs/notifications).
 
 Your groups, sidebar view, read status, font size and default model sync across devices; drafts and panel sizes stay local.
 
-New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine. Switch **YOLO**, **Ask first** (edits, commands, fetches, MCP calls) and **Plan only**, also while the agent works.
+New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated and saving agent, model and effort per machine. Switch **YOLO**, **Ask first** (edits, commands, fetches, MCP calls) and **Plan only**, mid-turn too.
 
 In Claude Code, Codex, Gemini CLI and OpenCode, the mode wins over what you allowed there. What you denied stays denied, in **YOLO** too.
 
@@ -39,23 +39,25 @@ In Claude Code, Codex, Gemini CLI and OpenCode, the mode wins over what you allo
 
 You attach up to 50 MB per file and 512 MB per machine; unused files go after 30 days.
 
+Workspace replaces private keys, OAuth callback tokens and stored [secrets](/docs/secrets) with `[REDACTED]` in threads, `/btw` answers, `!` output and search; agent session files on the machine keep raw output.
+
 ## Context and compaction
 
-The composer shows how full the context is; click it, or send `/compact`, to compact.
+Click the context meter, or send `/compact`, to compact.
 
 Keep typing and queueing meanwhile; **Stop** ends it with the context unchanged.
 
 ## Usage limits
 
-At an agent's plan limit, your thread continues when the limit lifts within 12 hours, or when you start a stopped machine; the machine's preferences turn that off. **Continue with** another agent goes on now.
+At an agent's plan limit, your thread resumes when the limit lifts within 12 hours or when a stopped machine starts (toggle in machine preferences). **Continue with** switches agents now.
 
 ## Search
 
-Press `⌘F` to find in a thread and narrow by case, word, regex, prompts, replies or tools. Press `⌘⇧F` to search every machine, a resting or stopped one from threads this browser saved (200, 30 days, until sign-out).
+Press `⌘F` in a thread, or `⌘⇧F`, `⌘K` and the rail filter across machines. Stopped and resting machines search synced titles and saved threads (200, 30 days, cleared on sign-out) and open read-only until **Start**.
 
 ## Agent logins
 
-When a turn fails logged out, press **Log in to** its agent in the thread: the turn reruns once you are logged in ([more](/docs/agents#log-in)).
+When a turn fails logged out, press **Log in to** its agent; the turn reruns once logged in ([more](/docs/agents#log-in)).
 
 - **Continue** a closed login within 15 minutes of its start, or **Cancel** it.
 
@@ -63,17 +65,17 @@ When a turn fails logged out, press **Log in to** its agent in the thread: the t
 
 Type or tap `/` in the composer for commands and manual skills (`user-invocable: false` and built-ins stay hidden):
 
-- `/btw <question>` answers a side question above the composer while the thread works, offers **Branch into thread**, and reopens the last answer when run alone.
+- `/btw <question>` answers a side question mid-turn, offers **Branch into thread**, and reopens the last answer when run alone.
 - `/model [filter]` opens the agent and model picker; `/skills` opens the `$` skill picker.
 - `/clear` starts a fresh provider session while keeping earlier turns visible.
 - `/yolo`, `/ask` and `/plan` switch access and send an optional prompt.
 - `/effort <level>` sets reasoning effort; `/thinking` toggles default thinking expansion; `/zoom [in|out|reset]` resizes text.
 
-Type or tap `$` to insert skills; currency amounts, code and `!` commands ignore it. Prefix a prompt with `!` to run a shell command in the thread's worktree, even mid-turn. It ends after 50 seconds; **Run in terminal** does not.
+Type or tap `$` to insert skills; currency, code and `!` commands ignore it. Prefix a prompt with `!` to run a shell command in the thread's worktree, mid-turn too. It ends after 50 seconds; **Run in terminal** does not.
 
 ## Terminal and scripts
 
-Press `Ctrl+J` (`⌘J`) or pick **Terminal** on the rail. It starts in the thread's worktree. Hide the panel or close the page and your programs stay, [paused](/docs/lifecycle#paused-and-frozen-machines) with the machine. With `tmux`, `repose attach` shows the same windows.
+Press `Ctrl+J` (`⌘J`) or **Terminal** on the rail. It starts in the thread's worktree. Hiding the panel or closing the page keeps your programs running, [paused](/docs/lifecycle#paused-and-frozen-machines) with the machine. With `tmux`, `repose attach` shows the same windows.
 
 **Scripts** lists the commands you save, with a folder and a `Ctrl+Shift+1` to `9` shortcut, and those in `package.json`, `Makefile` and `justfile`. You save them as plain text, so write a secret as `$NAME`.
 
@@ -87,36 +89,34 @@ Pick or create a worktree before Turn 1, switch or create branches when idle, an
 
 ## File and folder viewer
 
-Click any `file://` link, tool path, edited-file pill or repo path (or press `⌘K` → **Browse files** or type `@`) to open the split viewer. Hold `Alt` on a `file://` link to copy its path.
+Click a `file://` link, tool path, edited-file pill or repo path (or press `⌘K` → **Browse files** or type `@`) to open the viewer. `Alt+click` copies a `file://` path.
 
 - **Tabs and lines:** single clicks preview; double-click pins. `#L10`, `#L10-L25` or `:10-25` highlight lines; click or `Shift+click` line numbers to copy or quote `@path:L...`.
-- **Formats:** folders with filters and image grids; Markdown with `carousel` slides and Mermaid and Pele diagrams; text with diffs; images; SVG; sandboxed HTML; CSV/TSV tables; JSON/JSONL trees; and PDF/audio/video up to 50 MB.
+- **Formats:** folders, Markdown (`carousel`, Mermaid, Pele), diffs, images, SVG, sandboxed HTML, CSV/TSV, JSON/JSONL, and PDF/audio/video up to 50 MB.
 - **Protected files:** reads `$HOME`, `/tmp` and worktrees. `.ssh`, `.gnupg`, `.aws`, `.kube`, `.repose`, `.config/gh`, agent auth, `.env` (except `.env.example`, `.env.sample`, `.env.template`, `.env.dist`) and private keys return `403`.
 
 ## Approvals and MCP servers
 
-Answer, hold or dismiss `repose-ask` questions, secret prompts and [connector](/docs/connectors) grants in the inbox.
+Answer, hold or dismiss `repose-ask` questions, secret prompts and [connector](/docs/connectors) grants in the inbox. Mid-turn questions from `agy`, `claude`, `codex`, `gemini` or `opencode` open in the thread, mobile inbox and Machine Access tab, in **YOLO** too.
 
-Questions in mid-turn from `agy`, `claude`, `codex`, `gemini` or `opencode` open a card in the thread, mobile inbox and Machine Access tab, even in **YOLO**.
-
-Under **Machine → Access → MCP servers**, add, edit, toggle or remove HTTP/SSE or stdio servers in `~/.repose/mcp/user.json`, synced across all six agents with `${SECRET_NAME}` references.
+Under **Machine → Access → MCP servers**, manage HTTP/SSE or stdio servers in `~/.repose/mcp/user.json`, synced across all six agents with `${SECRET_NAME}` references.
 
 ## Isolated port previews
 
-Open **Preview** for ports `1024`–`65535` (excluding `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`). Each preview mints a 60-minute `https://preview.repose.run/p/TOKEN/` link with HTTP/2, SSE, WebSocket and self-signed HTTPS support, refreshing its cookie without reloading.
+**Preview** serves ports `1024`–`65535` (except `5353`, `5355`, `5900`, `6080`, `6081`, `9224`–`9228`) at a 60-minute `https://preview.repose.run/p/TOKEN/` link (HTTP/2, SSE, WebSocket, self-signed HTTPS), refreshing its cookie in place.
 
 Click `http://localhost:<port>` in chat to open it in **Preview**. Its menu picks a port or stops a server. Agent servers stay up while their thread is open and stop on done or delete.
 
 ## Shared browser and schedules
 
-**Browser** opens the machine's [shared Chromium](/docs/machine#browser). **Schedules** lists and runs [schedule triggers](/docs/triggers#on-a-schedule) and webhooks.
+**Browser** opens the machine's [shared Chromium](/docs/machine#browser). **Schedules** edits the same control-plane [triggers](/docs/triggers#on-a-schedule) as the dashboard and CLI; triggers run in the background unless set to **Workspace thread**.
 
 ## Peer agents and subagents
 
 - **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click the peer name to jump there.
 - **Outgoing sends and broadcasts:** `agent_send` shows recipients and delivery status.
-- **Subagents:** a turn lists its subagents; click one to read it beside its parent, until you open an unrelated thread. `Alt+click` any thread, or pick **Open in split**, to keep it there. Completed subagents fold under their parent until you open it or clear them (`repose-workspace subagent clear --all`), and route approvals there. **Stop** keeps the session.
-- **Mid-turn messages:** what you send steers the running turn at the next step. Pick **Send next** (**Queue** on a phone) to hold it until the turn ends. On Gemini CLI it waits, or pick **Interrupt**.
+- **Subagents:** click one to read beside its parent in the same family; `Alt+click` or **Open in split** pins any thread there. Completed subagents fold under their parent (`repose-workspace subagent clear --all` clears them) and route approvals there. **Stop** keeps the session.
+- **Mid-turn messages:** sends steer the running turn at the next step. Pick **Send next** (**Queue** on a phone) to wait for turn end. On Gemini CLI it waits, or pick **Interrupt**.
 
 ## Older machines
 

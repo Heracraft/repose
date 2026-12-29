@@ -17,6 +17,8 @@
 		goalTitle,
 		shortAge
 	} from '$lib/workspace/goals';
+	import { contextMenuTarget } from '$lib/workspace/contextMenu.svelte';
+	import { goalMenuRows } from '$lib/workspace/goalMenuRows';
 	import type { Goal, PendingApproval, ThreadSummary } from '$lib/workspace/types';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { agentName, usageSets } from '$lib/workspace/usageLimits';
@@ -157,6 +159,10 @@
 										data-testid="goal-row"
 										data-state={row.state.kind}
 										data-attention={row.state.attention ? 'true' : undefined}
+										use:contextMenuTarget={{
+											label: 'Goal actions',
+											build: () => goalMenuRows(row.goal)
+										}}
 										onclick={() => onOpenGoal(row.goal)}
 									>
 										<span class="gl-mark">
@@ -202,6 +208,10 @@
 										class="gl-row-done ws-interactive"
 										data-testid="goal-row"
 										data-state={row.state.kind}
+										use:contextMenuTarget={{
+											label: 'Goal actions',
+											build: () => goalMenuRows(row.goal)
+										}}
 										onclick={() => onOpenGoal(row.goal)}
 									>
 										<span class="gl-done-dot" aria-hidden="true"></span>

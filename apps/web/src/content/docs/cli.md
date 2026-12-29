@@ -485,7 +485,8 @@ A machine that runs [herdr](/docs/run-and-attach#herdr-instead-of-tmux) takes no
 | `--start`              | Let a fire start a stopped machine. `--no-start` is the default. |
 | `--stop-after`         | Stop the machine after the run, if this trigger started it. |
 | `--catch-up`           | Run one missed fire when the machine comes back. |
-| `--headless`           | Run the agent's one-shot form. The run ends when the agent exits. Not for `agy`. |
+| `--headless`           | Run the agent's one-shot form in the background (default). The run ends when the agent exits. Not for `agy`. |
+| `--interactive`        | Open an interactive Workspace thread for each run. |
 | `--json`               | Print the trigger. |
 
 SPEC is `every 15m` or `15m` (15m to 24h), `daily 03:00`, `weekdays 07:00`, `weekends 10:00`, `mon,thu 18:30` or `monthly 1 09:00`, with an optional zone (`daily 03:00 UTC`). Without a zone, your laptop's.

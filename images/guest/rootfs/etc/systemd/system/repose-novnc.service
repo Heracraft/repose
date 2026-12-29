@@ -1,9 +1,9 @@
 [Unit]
 Description=repose desktop: the viewer (websockify) on 127.0.0.1:6081
-Requires=repose-xvnc.service
-Wants=repose-openbox.service repose-vncconfig.service repose-browser.service
+Requires=repose-xvnc.service repose-browser.service
+Wants=repose-openbox.service repose-vncconfig.service
 After=repose-xvnc.service repose-openbox.service
-BindsTo=repose-xvnc.service
+BindsTo=repose-xvnc.service repose-browser.service
 
 [Service]
 User=dev

@@ -3495,7 +3495,9 @@ describe('desktopBridge', () => {
 
 			// Waking mach-b resolves immediately without blocking on hanging listThreads!
 			await store.runLifecycle('mach-b', 'wake');
-			expect(listThreadsCalls).toBeGreaterThanOrEqual(1);
+			await vi.waitFor(() => {
+				expect(listThreadsCalls).toBeGreaterThanOrEqual(1);
+			});
 			expect(store.machines.find((m) => m.slug === 'mach-b')?.resting).toBeUndefined();
 
 			// Switch back to mach-a's optimistic thread before resolving createThread.
@@ -3622,7 +3624,11 @@ describe('desktopBridge', () => {
 					isMac: true,
 					popout: null
 				},
-				request: vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+				request: vi.fn(
+				async (
+					path: string,
+					init?: { method?: string; body?: string }
+				): Promise<{ status: number; headers: Record<string, string>; bodyText: string }> => {
 					if (path === '/desktop/v1/health') {
 						return {
 							status: 200,
@@ -3865,7 +3871,11 @@ describe('desktopBridge', () => {
 					isMac: false,
 					popout: null
 				},
-				request: vi.fn(async (path: string, init?: { method?: string; body?: string }) => {
+				request: vi.fn(
+				async (
+					path: string,
+					init?: { method?: string; body?: string }
+				): Promise<{ status: number; headers: Record<string, string>; bodyText: string }> => {
 					if (path === '/desktop/v1/health') {
 						return {
 							status: 200,
@@ -4321,5 +4331,207 @@ describe('desktop updates extension', () => {
 		await actions.find((action) => action.id === 'desk:update-check')!.run();
 		expect(updates.dialogOpen).toBe(true);
 		expect(bridge.checkForUpdates).toHaveBeenCalledTimes(1);
+	});
+
+	it('routes Desktop cloud triggers and webhooks through /desktop/v1/control/ even on resting machines (I-2771)', async () => {
+		const pid = '11111111-2222-3333-4444-555555555555';
+		const calls: Array<{ method: string; path: string; body?: string }> = [];
+		installMockBridge({
+			info: {
+				version: '0.1.5',
+				platform: 'darwin',
+				mode: 'cloud',
+				daemonAddr: 'http://127.0.0.1:43210',
+				isMac: true
+			},
+			request: vi.fn(
+				async (
+					path: string,
+					init?: { method?: string; body?: string }
+				): Promise<{ status: number; headers: Record<string, string>; bodyText: string }> => {
+				const method = (init?.method ?? 'GET').toUpperCase();
+				calls.push({ method, path, body: init?.body });
+				if (path === '/desktop/v1/fleet') {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify({
+							machines: [
+								{
+									id: pid,
+									slug: 'velox',
+									state: 'running',
+									resting: 'frozen',
+									size: 'large',
+									active_threads: 0,
+									pending_approvals: 0,
+									listening_ports: []
+								}
+							],
+							needs_you_count: 0,
+							active_count: 0
+						})
+					};
+				}
+				if (path.startsWith('/desktop/v1/asks')) {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify({ asks: [] })
+					};
+				}
+				if (path === `/desktop/v1/control/projects/${pid}/triggers` && method === 'GET') {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify([
+							{
+								trigger_id: 'trg-cp-1',
+								name: 'nightly',
+								kind: 'schedule',
+								spec: 'daily 03:00',
+								zone: 'America/New_York',
+								prompt_path: '.repose/triggers/nightly.md',
+								workdir: 'checkout',
+								agent: 'claude',
+								timeout_s: 3600,
+								concurrency: 1,
+								notify: 'failed',
+								enabled: true,
+								allow_start: true,
+								stop_after: false,
+								catch_up: false,
+								headless: true,
+								created_at: '2026-12-29T00:00:00Z',
+								updated_at: '2026-12-29T00:00:00Z'
+							}
+						])
+					};
+				}
+				if (path.startsWith(`/desktop/v1/control/projects/${pid}/trigger-runs`)) {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify([
+							{
+								run_id: 'run-cp-1',
+								trigger: 'nightly',
+								trigger_id: 'trg-cp-1',
+								source: 'clock',
+								state: 'skipped',
+								reason: 'stopped',
+								payload_bytes: 0,
+								payload_kept: false,
+								started_machine: false,
+								created_at: '2026-12-29T03:00:00Z'
+							}
+						])
+					};
+				}
+				if (path === `/desktop/v1/control/projects/${pid}/webhooks`) {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify([])
+					};
+				}
+				if (path === `/desktop/v1/control/projects/${pid}/triggers` && method === 'POST') {
+					return {
+						status: 201,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify({
+							trigger_id: 'trg-cp-2',
+							name: 'triage',
+							kind: 'schedule',
+							spec: 'every 1h',
+							zone: 'America/New_York',
+							prompt_path: '.repose/triggers/triage.md',
+							workdir: 'checkout',
+							agent: 'claude',
+							timeout_s: 3600,
+							concurrency: 1,
+							notify: 'failed',
+							enabled: true,
+							allow_start: true,
+							stop_after: true,
+							catch_up: false,
+							headless: false,
+							created_at: '2026-12-29T00:00:00Z',
+							updated_at: '2026-12-29T00:00:00Z'
+						})
+					};
+				}
+				if (path === `/desktop/v1/control/projects/${pid}/triggers/triage/fire` && method === 'POST') {
+					return {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+						bodyText: JSON.stringify({
+							run_id: 'run-cp-2',
+							trigger: 'triage',
+							trigger_id: 'trg-cp-2',
+							source: 'hand',
+							state: 'working',
+							window: 'ws:thr-live1',
+							payload_bytes: 0,
+							payload_kept: false,
+							started_machine: false,
+							created_at: '2026-12-29T04:00:00Z'
+						})
+					};
+				}
+				if (path === `/desktop/v1/control/projects/${pid}/triggers/triage` && method === 'DELETE') {
+					return { status: 204, headers: {}, bodyText: '' };
+				}
+				return { status: 404, headers: {}, bodyText: '{}' };
+			})
+		});
+
+		registerDesktopHostIfPresent();
+		await desktopGetFleet();
+
+		// Frozen VM: desktopGetGovernance must NOT poke guest /governance, yet still returns control-plane triggers + skipped run.
+		const gov = await desktopGetGovernance('velox');
+		expect(calls.some((c) => c.path.includes('/workspace/api/v1/machines/velox/governance'))).toBe(
+			false
+		);
+		expect(gov.triggers).toHaveLength(1);
+		expect(gov.triggers[0]).toMatchObject({
+			id: 'trg-cp-1',
+			name: 'nightly',
+			headless: true,
+			allow_start: true
+		});
+		expect(gov.trigger_runs[0]).toMatchObject({
+			id: 'run-cp-1',
+			status: 'skipped',
+			reason: 'stopped'
+		});
+
+		// Create, fire, and delete all route through /desktop/v1/control/projects/<pid>/triggers.
+		const created = await workspaceApi.createTrigger('velox', {
+			name: 'triage',
+			kind: 'schedule',
+			spec: 'every 1h',
+			zone: 'America/New_York',
+			agent: 'claude',
+			prompt: 'Triage new issues',
+			headless: false,
+			allow_start: true,
+			stop_after: true
+		});
+		expect(created.trigger).toMatchObject({ id: 'trg-cp-2', headless: false, stop_after: true });
+
+		const fired = await workspaceApi.fireTrigger('velox', 'trg-cp-2');
+		expect(fired.thread_id).toBe('thr-live1');
+
+		await workspaceApi.deleteTrigger('velox', 'trg-cp-2');
+		expect(
+			calls.some(
+				(c) => c.method === 'DELETE' && c.path === `/desktop/v1/control/projects/${pid}/triggers/triage`
+			)
+		).toBe(true);
+		expect(calls.some((c) => c.path.includes('/workspace/api/v1/machines/velox/triggers'))).toBe(
+			false
+		);
 	});
 });

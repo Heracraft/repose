@@ -164,7 +164,7 @@ func endCompactionStep(st *ToolStep, state CompactionState, durationMs int64, er
 	case CompactionDone:
 		st.Status, st.Label = "ok", "Context compacted"
 	case CompactionFailed:
-		c.Error = truncateUTF8(strings.TrimSpace(errText), maxCompactionErrorBytes)
+		c.Error = captureToolOutput(strings.TrimSpace(errText), maxCompactionErrorBytes)
 		st.Status, st.Label, st.ErrorMsg = "error", "Compaction failed", c.Error
 	default:
 		st.Status, st.Label = "error", "Compaction stopped"
@@ -283,7 +283,7 @@ func finishCompactionLocked(td *ThreadDetail, turn *Turn, res compactionResult) 
 		return changed
 	}
 	if s := strings.TrimSpace(res.Summary); s != "" && c.Summary == "" {
-		c.Summary = truncateUTF8(s, maxCompactionSummaryBytes)
+		c.Summary = captureToolOutput(s, maxCompactionSummaryBytes)
 		changed = true
 	}
 	if res.BeforeTokens > 0 && c.BeforeTokens != res.BeforeTokens {

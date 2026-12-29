@@ -2926,6 +2926,18 @@ in
           guest.succeed("systemctl stop repose-browser.service")
           guest.wait_until_fails("systemctl is-active repose-xvnc.service")
 
+      with subtest("closing the browser stops the viewer and Xvnc, and desktop start brings it back (I-2770)"):
+          guest.succeed("sudo -u dev repose-guest-profile desktop start")
+          guest.succeed("systemctl is-active repose-browser.service repose-novnc.service repose-xvnc.service")
+          guest.succeed("systemctl stop repose-browser.service")
+          for u in ["repose-browser", "repose-novnc", "repose-xvnc", "repose-openbox"]:
+              guest.wait_until_fails(f"systemctl is-active {u}.service")
+          pw3 = guest.succeed("sudo -u dev repose-guest-profile desktop start").strip().splitlines()[-1]
+          assert pw3 == pw, (pw, pw3)
+          guest.succeed("systemctl is-active repose-browser.service repose-novnc.service repose-xvnc.service")
+          guest.succeed("systemctl stop repose-browser.service")
+          guest.wait_until_fails("systemctl is-active repose-xvnc.service")
+
       with subtest("a CDP connection held open but silent does not keep the browser alive (I-930)"):
           # A browser MCP server holds one CDP connection for its whole
           # life and sends nothing between calls. Counting established

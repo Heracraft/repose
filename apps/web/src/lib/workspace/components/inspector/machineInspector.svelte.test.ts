@@ -1,6 +1,11 @@
 import { flushSync, mount, unmount, type Component } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Machine, MachineGovernance, MCPListResponse } from '$lib/workspace/types';
+import type {
+	Machine,
+	MachineGovernance,
+	MCPListResponse,
+	TriggerDef
+} from '$lib/workspace/types';
 import * as workspaceApi from '$lib/workspace/api';
 import {
 	registerWorkspaceHost,
@@ -550,6 +555,248 @@ describe('MachineInspector host extension refresh effect', () => {
 			await settle();
 			expect(refresh).toHaveBeenCalledTimes(2);
 			expect(refresh).toHaveBeenLastCalledWith('izma');
+		} finally {
+			cleanup();
+		}
+	});
+});
+
+describe('MachineInspector schedules (I-2771)', () => {
+	const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+	const started = '2026-12-18T00:00:00Z';
+
+	afterEach(() => {
+		storeRef.current = null;
+		vi.clearAllMocks();
+		document.body.innerHTML = '';
+	});
+
+	function mountSchedules(
+		triggers: TriggerDef[] = [],
+		{ agents = ['claude', 'agy'], state = 'running' as Machine['state'] } = {}
+	) {
+		const machine = {
+			slug: 'kanali',
+			name: 'kanali',
+			state,
+			size: 'xl',
+			memory_mb: 16384,
+			memory_used_mb: 2048,
+			disk_gb: 120,
+			disk_used_gb: 30,
+			default_repo: '/home/dev/kanali',
+			host_name: 'hosted',
+			is_local: false,
+			keep_awake: false,
+			active_ports: 0,
+			pending_approvals: 0,
+			active_threads: 0
+		} as Machine;
+		const store = {
+			nowMs: Date.parse(started) + 60_000,
+			machines: [machine],
+			threads: [],
+			allPendingApprovals: [],
+			activeMachineSlug: 'kanali',
+			activeMachine: machine,
+			machineInspectorTab: 'automations',
+			ports: [],
+			agents: agents.map((kind) => ({ kind, label: kind, installed: true })),
+			governance: {
+				machine: 'kanali',
+				connectors: [],
+				pending_approvals: [],
+				mcp_servers: [],
+				webhooks: [],
+				triggers,
+				trigger_runs: [],
+				snapshots: []
+			},
+			wakingTierFor: vi.fn(() => undefined),
+			createTrigger: vi.fn(async () => {}),
+			selectThread: vi.fn(async () => {}),
+			openFile: vi.fn()
+		};
+		storeRef.current = store as unknown as Record<string, unknown>;
+		return { store, ...mountComp(MachineInspector, {}) };
+	}
+
+	function press(target: HTMLElement, label: string): void {
+		const button = [...target.querySelectorAll('button')].find(
+			(b) => b.textContent?.trim() === label
+		);
+		if (!button) throw new Error(`no button ${label}`);
+		button.click();
+		flushSync();
+	}
+
+	function fill(target: HTMLElement, selector: string, value: string): void {
+		const el = target.querySelector<HTMLInputElement>(selector)!;
+		el.value = value;
+		el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+		el.dispatchEvent(new Event('blur'));
+		flushSync();
+	}
+
+	function openForm(target: HTMLElement, name = 'Morning triage'): void {
+		press(target, '+ New schedule');
+		fill(target, '#mi-sched-name', name);
+		fill(target, '#mi-sched-prompt', 'Check failed builds');
+	}
+
+	const submit = (target: HTMLElement) =>
+		target.querySelector<HTMLButtonElement>('.mi-sched-form button[type="submit"]')!;
+
+	it('creates a background run that starts a stopped machine, in the reader\'s zone', async () => {
+		const { target, store, cleanup } = mountSchedules();
+		try {
+			openForm(target);
+			press(target, 'Hourly');
+			submit(target).click();
+			await settle();
+			expect(store.createTrigger).toHaveBeenCalledWith('kanali', {
+				name: 'morning-triage',
+				kind: 'schedule',
+				spec: 'every 1h',
+				zone,
+				agent: 'claude',
+				prompt: 'Check failed builds',
+				enabled: true,
+				headless: true,
+				allow_start: true,
+				stop_after: false
+			});
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('sends the thread and stop choices, and a custom schedule in canonical form', async () => {
+		const { target, store, cleanup } = mountSchedules();
+		try {
+			openForm(target);
+			press(target, 'Custom');
+			fill(target, 'input[aria-label="Custom schedule"]', 'Thu,Mon 18:30');
+			press(target, 'Workspace thread');
+			press(target, 'Start, then stop');
+			submit(target).click();
+			await settle();
+			expect(store.createTrigger).toHaveBeenCalledWith(
+				'kanali',
+				expect.objectContaining({
+					spec: 'mon,thu 18:30',
+					headless: false,
+					allow_start: true,
+					stop_after: true
+				})
+			);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('refuses cron, an interval under 15 minutes, and a name in use', () => {
+		const { target, cleanup } = mountSchedules([
+			{ id: 't1', name: 'nightly', kind: 'schedule', spec: 'daily 03:00', agent: 'claude', enabled: true }
+		]);
+		try {
+			openForm(target);
+			press(target, 'Custom');
+			for (const bad of ['0 8 * * *', 'hourly', 'every 5m', 'daily 25:00']) {
+				fill(target, 'input[aria-label="Custom schedule"]', bad);
+				expect(submit(target).disabled, bad).toBe(true);
+				expect(target.querySelector('#mi-sched-custom-note.mi-field-err'), bad).not.toBeNull();
+			}
+			fill(target, 'input[aria-label="Custom schedule"]', 'weekdays 09:00');
+			expect(submit(target).disabled).toBe(false);
+			// The api would write over the trigger that has this name.
+			fill(target, '#mi-sched-name', 'Nightly');
+			expect(submit(target).disabled).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('runs Antigravity CLI in a thread, and gives the pick back with another agent', async () => {
+		const { target, store, cleanup } = mountSchedules();
+		const checked = () =>
+			target.querySelector('[aria-label="Runs as"] [aria-checked="true"]')?.textContent?.trim();
+		try {
+			openForm(target);
+			expect(checked()).toBe('Background');
+			fill(target, '#mi-sched-agent', 'agy');
+			expect(checked()).toBe('Workspace thread');
+			fill(target, '#mi-sched-agent', 'claude');
+			expect(checked()).toBe('Background');
+			fill(target, '#mi-sched-agent', 'agy');
+			submit(target).click();
+			await settle();
+			expect(store.createTrigger).toHaveBeenCalledWith(
+				'kanali',
+				expect.objectContaining({ agent: 'agy', headless: false })
+			);
+		} finally {
+			cleanup();
+		}
+	});
+
+	const run = { trigger_id: 't', trigger_name: 'nightly', started_at: started };
+	const base = { kind: 'schedule', spec: 'daily 03:00', agent: 'claude', enabled: true } as const;
+
+	it('opens a run\'s thread, or the output of a background run', () => {
+		const { target, store, cleanup } = mountSchedules([
+			{
+				...base,
+				id: 't1',
+				name: 'review',
+				headless: false,
+				last_run: { ...run, id: 'r1', status: 'ok', thread_id: 'th1', window: 'ws:th1' }
+			},
+			{
+				...base,
+				id: 't2',
+				name: 'nightly',
+				headless: true,
+				last_run: { ...run, id: 'r2', status: 'ok', window: 'nightly' }
+			},
+			{
+				...base,
+				id: 't3',
+				name: 'skips',
+				headless: true,
+				last_run: { ...run, id: 'r3', status: 'running', reason: 'concurrency' }
+			}
+		]);
+		try {
+			const opens = target.querySelectorAll<HTMLButtonElement>('.mi-run-open');
+			expect(opens).toHaveLength(2);
+			opens[0].click();
+			expect(store.selectThread).toHaveBeenCalledWith('kanali', 'th1');
+			opens[1].click();
+			expect(store.openFile).toHaveBeenCalledWith('~/.repose/triggers/nightly/runs/r2/output');
+			// A skipped run is not one at work.
+			expect(target.querySelector('.mi-auto-status .hk-dot--busy')).toBeNull();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('opens no output while the machine is stopped', () => {
+		const { target, cleanup } = mountSchedules(
+			[
+				{
+					...base,
+					id: 't2',
+					name: 'nightly',
+					headless: true,
+					last_run: { ...run, id: 'r2', status: 'ok', window: 'nightly' }
+				}
+			],
+			{ state: 'stopped' }
+		);
+		try {
+			expect(target.querySelector('.mi-auto-status')).not.toBeNull();
+			expect(target.querySelector('.mi-run-open')).toBeNull();
 		} finally {
 			cleanup();
 		}

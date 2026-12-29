@@ -24,9 +24,11 @@ import (
 // never reaches the api.
 
 const (
-	controlRelayTimeout  = 30 * time.Second
-	controlRelayMaxBody  = 16 << 10
-	controlRelayMaxReply = 4 << 20
+	controlRelayTimeout = 30 * time.Second
+	controlRelayMaxBody = 16 << 10
+	// Triggers carry up to 64 KiB inline prompts plus JSON metadata (I-2771).
+	controlRelayTriggerMaxBody = 128 << 10
+	controlRelayMaxReply       = 4 << 20
 	// How long a machine made through the relay can be taken back through it.
 	controlTakeBackWindow = 10 * time.Minute
 	controlTakeBackMax    = 64
@@ -37,16 +39,27 @@ type controlRoute struct {
 	path   *regexp.Regexp
 	// query forwards the request's query string; the other routes take none.
 	query bool
-	// body forwards a JSON body of at most controlRelayMaxBody bytes.
-	body bool
+	// body forwards a JSON body of at most maxBody (default controlRelayMaxBody) bytes.
+	body    bool
+	maxBody int64
 }
 
-const controlProjectID = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+const (
+	controlProjectID   = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+	controlTriggerName = `[a-z0-9][a-z0-9-]{0,31}`
+)
 
 var (
-	controlProjectsPath = regexp.MustCompile(`^projects$`)
-	controlProjectPath  = regexp.MustCompile(`^projects/(` + controlProjectID + `)$`)
-	controlTrialPath    = regexp.MustCompile(`^billing/cloud-trial$`)
+	controlProjectsPath    = regexp.MustCompile(`^projects$`)
+	controlProjectPath     = regexp.MustCompile(`^projects/(` + controlProjectID + `)$`)
+	controlTrialPath       = regexp.MustCompile(`^billing/cloud-trial$`)
+	controlTriggersPath    = regexp.MustCompile(`^projects/` + controlProjectID + `/triggers$`)
+	controlTriggerPath     = regexp.MustCompile(`^projects/` + controlProjectID + `/triggers/` + controlTriggerName + `$`)
+	controlTriggerFirePath = regexp.MustCompile(`^projects/` + controlProjectID + `/triggers/` + controlTriggerName + `/fire$`)
+	controlTriggerRunsPath = regexp.MustCompile(`^projects/` + controlProjectID + `/trigger-runs$`)
+	controlWebhooksPath    = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks$`)
+	controlWebhookPath     = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks/` + controlTriggerName + `$`)
+	controlWebhookRotPath  = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks/` + controlTriggerName + `/rotate$`)
 
 	controlRoutes = []controlRoute{
 		{method: http.MethodGet, path: regexp.MustCompile(`^me$`)},
@@ -60,6 +73,18 @@ var (
 		// (controlLedger): the form takes back a machine that waits for an
 		// offline host before it makes the same one on repose's servers.
 		{method: http.MethodDelete, path: controlProjectPath},
+		// Control-plane triggers and webhooks (I-2771): Desktop Workspace reads
+		// and writes the same control-plane triggers as Web Workspace, CLI, and Dashboard.
+		{method: http.MethodGet, path: controlTriggersPath},
+		{method: http.MethodGet, path: controlTriggerPath},
+		{method: http.MethodPost, path: controlTriggersPath, body: true, maxBody: controlRelayTriggerMaxBody},
+		{method: http.MethodDelete, path: controlTriggerPath},
+		{method: http.MethodPost, path: controlTriggerFirePath, body: true},
+		{method: http.MethodGet, path: controlTriggerRunsPath, query: true},
+		{method: http.MethodGet, path: controlWebhooksPath},
+		{method: http.MethodPost, path: controlWebhooksPath, body: true},
+		{method: http.MethodDelete, path: controlWebhookPath},
+		{method: http.MethodPost, path: controlWebhookRotPath},
 	}
 )
 
@@ -142,7 +167,11 @@ func (c *cloudBackend) RelayControl(w http.ResponseWriter, r *http.Request, rt c
 
 	var body []byte
 	if rt.body {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, controlRelayMaxBody))
+		maxBytes := rt.maxBody
+		if maxBytes <= 0 {
+			maxBytes = controlRelayMaxBody
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBytes))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "The request body is too large.", nil)
 			return

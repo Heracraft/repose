@@ -66,6 +66,7 @@ export function searchCachedRestingThreads(input: {
 	results: ThreadSearchResult[];
 	totalMatches: number;
 	restingSearched: number;
+	restingTitlesOnly: number;
 	restingUncached: number;
 	restingTotal: number;
 	error: string | null;
@@ -78,6 +79,7 @@ export function searchCachedRestingThreads(input: {
 			results: [],
 			totalMatches: 0,
 			restingSearched: 0,
+			restingTitlesOnly: 0,
 			restingUncached: 0,
 			restingTotal,
 			error: null
@@ -96,6 +98,7 @@ export function searchCachedRestingThreads(input: {
 			results: [],
 			totalMatches: 0,
 			restingSearched: 0,
+			restingTitlesOnly: 0,
 			restingUncached: 0,
 			restingTotal,
 			error
@@ -106,6 +109,7 @@ export function searchCachedRestingThreads(input: {
 			results: [],
 			totalMatches: 0,
 			restingSearched: 0,
+			restingTitlesOnly: 0,
 			restingUncached: 0,
 			restingTotal,
 			error: null
@@ -121,6 +125,7 @@ export function searchCachedRestingThreads(input: {
 		if (!stateBySlug.has(m.slug)) stateBySlug.set(m.slug, 'running');
 	}
 
+	const bodyCoveredMachines = new Set<string>();
 	const coveredMachines = new Set<string>();
 	const detailKeys = new Set<string>();
 	const results: ThreadSearchResult[] = [];
@@ -129,6 +134,7 @@ export function searchCachedRestingThreads(input: {
 	for (const detail of input.cachedDetails) {
 		const mState = stateBySlug.get(detail.machine);
 		if (!mState) continue;
+		bodyCoveredMachines.add(detail.machine);
 		coveredMachines.add(detail.machine);
 		const key = `${detail.machine}::${detail.id}`;
 		detailKeys.add(key);
@@ -225,14 +231,21 @@ export function searchCachedRestingThreads(input: {
 	}
 
 	let restingSearched = 0;
+	let restingTitlesOnly = 0;
 	for (const slug of coveredMachines) {
-		if (stateBySlug.get(slug) !== 'running') restingSearched += 1;
+		if (stateBySlug.get(slug) !== 'running') {
+			restingSearched += 1;
+			if (!bodyCoveredMachines.has(slug)) {
+				restingTitlesOnly += 1;
+			}
+		}
 	}
 	const restingUncached = Math.max(0, restingTotal - restingSearched);
 	return {
 		results,
 		totalMatches,
 		restingSearched,
+		restingTitlesOnly,
 		restingUncached,
 		restingTotal,
 		error: null
@@ -258,25 +271,41 @@ export function restingHitLabel(
  */
 export function restingSearchNote(res: {
 	resting_searched?: number;
+	resting_titles_only?: number;
 	resting_uncached?: number;
 	resting_total?: number;
+	skipped_running?: number;
 	unanswered_machines?: readonly string[];
 }): string {
+	const parts: string[] = [];
 	const resting = restingNote(res);
+	if (resting) parts.push(resting);
 	const n = res.unanswered_machines?.length ?? 0;
-	if (n === 0) return resting;
-	const unanswered = `You see saved threads for ${n === 1 ? '1 running machine' : `${n} running machines`} that did not answer.`;
-	return resting ? `${resting} ${unanswered}` : unanswered;
+	if (n > 0) {
+		parts.push(
+			`You see saved threads for ${n === 1 ? '1 running machine' : `${n} running machines`} that did not answer.`
+		);
+	}
+	const skipped = Math.max(0, res.skipped_running ?? 0);
+	if (skipped > 0) {
+		parts.push(
+			`${skipped === 1 ? '1 more running machine was' : `${skipped} more running machines were`} not searched.`
+		);
+	}
+	return parts.join(' ');
 }
 
 function restingNote(res: {
 	resting_searched?: number;
+	resting_titles_only?: number;
 	resting_uncached?: number;
 	resting_total?: number;
 }): string {
 	const total = res.resting_total ?? 0;
 	if (total <= 0) return '';
 	const searched = Math.max(0, res.resting_searched ?? 0);
+	const titlesOnly = Math.min(searched, Math.max(0, res.resting_titles_only ?? 0));
+	const withBodies = Math.max(0, searched - titlesOnly);
 	const uncached = Math.max(0, res.resting_uncached ?? total - searched);
 	const machines = (n: number) => (n === 1 ? '1 machine' : `${n} machines`);
 	if (searched === 0) {
@@ -284,7 +313,14 @@ function restingNote(res: {
 			? '1 machine is not running and has no threads saved on this device.'
 			: `${uncached} machines are not running and have no threads saved on this device.`;
 	}
-	const lead = `Searched ${machines(searched)} that ${searched === 1 ? 'is' : 'are'} not running, from threads saved on this device.`;
+	let lead: string;
+	if (withBodies === 0) {
+		lead = `Searched titles for ${machines(titlesOnly)} that ${titlesOnly === 1 ? 'is' : 'are'} not running (no messages saved here).`;
+	} else if (titlesOnly === 0) {
+		lead = `Searched ${machines(withBodies)} that ${withBodies === 1 ? 'is' : 'are'} not running, from threads saved on this device.`;
+	} else {
+		lead = `Searched ${machines(withBodies)} that ${withBodies === 1 ? 'is' : 'are'} not running from saved threads, and titles for ${titlesOnly} more.`;
+	}
 	if (uncached === 0) return lead;
 	return `${lead} ${uncached} more ${uncached === 1 ? 'has' : 'have'} none saved here.`;
 }

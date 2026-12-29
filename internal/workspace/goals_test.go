@@ -525,6 +525,15 @@ func TestAGoalSaysWhatChangedOnTheStream(t *testing.T) {
 	if got, ok := seen("goal.updated").Payload.(Goal); !ok || got.LeadThreadID != lead || got.Text != "watch me" {
 		t.Fatalf("goal.updated carries %+v", got)
 	}
+	// Drain any reactive runtime goal.updated emitted when the lead's opening turn finished.
+	for {
+		select {
+		case <-events:
+		default:
+			goto paused
+		}
+	}
+paused:
 	g.goal("POST", "/goals/"+lead+"/pause", nil)
 	if got := seen("goal.updated").Payload.(Goal); got.PausedAt == "" {
 		t.Fatal("the pause did not reach the stream")

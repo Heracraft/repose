@@ -616,4 +616,189 @@ test.describe('Workspace stable group order & manual reordering (I-2351)', () =>
 		await setColorScheme(page, 'dark');
 		expect(await auditWorkspaceVisualHealth(page), 'desktop dark visual audit').toEqual([]);
 	});
+
+	test('desktop drag auto-scrolls off-screen groups into view (scoot up & down) with edge cue', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await signIn(page, harness.webURL);
+		await page.goto(`${harness.webURL}/workspace/kanali?thread=th-one`);
+		await expect(page.locator('.rail-thread-title', { hasText: 'Fix payment webhook' })).toBeVisible();
+
+		// Seed 18 groups into localStorage + reload in Groups mode so .rail-body overflows vertically.
+		const manyGroups = Array.from({ length: 18 }, (_, i) => {
+			const num = String(i + 1).padStart(2, '0');
+			return {
+				id: `grp-${num}`,
+				name: `Group ${num}`,
+				threadKeys: [],
+				collapsed: false,
+				pinned: false,
+				createdAt: new Date(Date.now() - (20 - i) * 60_000).toISOString(),
+				updatedAt: new Date(Date.now() - (20 - i) * 60_000).toISOString()
+			};
+		});
+
+		await page.evaluate((groups) => {
+			localStorage.setItem(
+				'repose.ws.sidebarOrg.v1',
+				JSON.stringify({ version: 1, groups, visitedAt: {}, statusMemory: {} })
+			);
+		}, manyGroups);
+		await page.reload();
+		await page.getByRole('button', { name: 'View options' }).click();
+		await page.getByRole('menuitemradio', { name: 'Groups' }).click();
+		await expect(page.locator('.rail-groups .rail-group-name', { hasText: 'Group 01' })).toBeVisible();
+
+		// Scroll rail body all the way to the bottom so Group 01 is off-screen above and Ungrouped is visible.
+		const scrollMetrics = await page.evaluate(() => {
+			const body = document.querySelector<HTMLElement>('.rail-body');
+			if (!body) throw new Error('missing .rail-body');
+			body.scrollTop = body.scrollHeight;
+			const g1 = document.querySelector<HTMLElement>('[data-group-id="grp-01"]');
+			if (!g1) throw new Error('missing Group 01');
+			const bodyRect = body.getBoundingClientRect();
+			const g1Rect = g1.getBoundingClientRect();
+			return {
+				scrollTop: body.scrollTop,
+				maxScroll: body.scrollHeight - body.clientHeight,
+				group01AboveViewport: g1Rect.bottom <= bodyRect.top
+			};
+		});
+		expect(scrollMetrics.scrollTop).toBeGreaterThan(150);
+		expect(scrollMetrics.group01AboveViewport).toBe(true);
+
+		// Start dragging "Fix payment webhook" from Ungrouped and scoot pointer into the top edge zone.
+		await page.evaluate(() => {
+			const threadEl = Array.from(document.querySelectorAll<HTMLElement>('.rail-thread')).find((el) =>
+				el.textContent?.includes('Fix payment webhook')
+			);
+			const rail = document.querySelector<HTMLElement>('aside.rail');
+			const body = document.querySelector<HTMLElement>('.rail-body');
+			if (!threadEl || !rail || !body) throw new Error('missing drag elements');
+			const dt = new DataTransfer();
+			(window as unknown as { __testDragDT?: DataTransfer }).__testDragDT = dt;
+			threadEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			const bodyRect = body.getBoundingClientRect();
+			// Scoot up slightly into the top scroll edge (gentle/steady so we can observe the cue and scrolling).
+			rail.dispatchEvent(
+				new DragEvent('dragover', {
+					bubbles: true,
+					cancelable: true,
+					clientX: bodyRect.left + 80,
+					clientY: bodyRect.top + 14,
+					dataTransfer: dt
+				})
+			);
+		});
+
+		// Top edge scroll cue appears while auto-scrolling up.
+		await expect(page.getByTestId('rail-drag-scroll-up')).toBeVisible();
+		await setColorScheme(page, 'dark');
+		await maybeCapture(page, 'desktop-1440-dark-drag-scroll-up.png');
+		await setColorScheme(page, 'light');
+		await maybeCapture(page, 'desktop-1440-light-drag-scroll-up.png');
+		await setColorScheme(page, 'dark');
+
+		// Scoot all the way up into the header to hit full speed and scroll to top.
+		await page.evaluate(() => {
+			const rail = document.querySelector<HTMLElement>('aside.rail');
+			const body = document.querySelector<HTMLElement>('.rail-body');
+			const dt = (window as unknown as { __testDragDT?: DataTransfer }).__testDragDT;
+			if (!rail || !body || !dt) return;
+			const bodyRect = body.getBoundingClientRect();
+			rail.dispatchEvent(
+				new DragEvent('dragover', {
+					bubbles: true,
+					cancelable: true,
+					clientX: bodyRect.left + 80,
+					clientY: bodyRect.top - 16,
+					dataTransfer: dt
+				})
+			);
+		});
+
+		// Wait until auto-scroll reaches the top and reveals Group 01.
+		await expect
+			.poll(
+				async () =>
+					page.evaluate(() => document.querySelector<HTMLElement>('.rail-body')?.scrollTop ?? 999),
+				{ timeout: 5000 }
+			)
+			.toBeLessThan(2);
+
+		// Once at the top boundary, the up-scroll cue hides automatically.
+		await expect(page.getByTestId('rail-drag-scroll-up')).toHaveCount(0);
+
+		// Drop onto Group 01 now that it is scrolled into view!
+		await page.evaluate(() => {
+			const group01 = document.querySelector<HTMLElement>('[data-group-id="grp-01"]');
+			const threadEl = Array.from(document.querySelectorAll<HTMLElement>('.rail-thread')).find((el) =>
+				el.textContent?.includes('Fix payment webhook')
+			);
+			const dt = (window as unknown as { __testDragDT?: DataTransfer }).__testDragDT ?? new DataTransfer();
+			if (!group01 || !threadEl) throw new Error('missing drop target');
+			group01.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			group01.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			threadEl.dispatchEvent(new DragEvent('dragend', { bubbles: true }));
+		});
+
+		const group01 = page.locator('[data-group-id="grp-01"]');
+		await expect(group01.locator('.rail-thread-title', { hasText: 'Fix payment webhook' })).toBeVisible();
+
+		// Now test scooting DOWN: drag "Fix payment webhook" from Group 01 down toward bottom edge to reach Group 18.
+		await page.evaluate(() => {
+			const threadEl = Array.from(document.querySelectorAll<HTMLElement>('.rail-thread')).find((el) =>
+				el.textContent?.includes('Fix payment webhook')
+			);
+			const rail = document.querySelector<HTMLElement>('aside.rail');
+			const body = document.querySelector<HTMLElement>('.rail-body');
+			if (!threadEl || !rail || !body) throw new Error('missing drag elements for down scroll');
+			const dt = new DataTransfer();
+			(window as unknown as { __testDragDT?: DataTransfer }).__testDragDT = dt;
+			threadEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			const bodyRect = body.getBoundingClientRect();
+			rail.dispatchEvent(
+				new DragEvent('dragover', {
+					bubbles: true,
+					cancelable: true,
+					clientX: bodyRect.left + 80,
+					clientY: bodyRect.bottom - 8,
+					dataTransfer: dt
+				})
+			);
+		});
+
+		await expect(page.getByTestId('rail-drag-scroll-down')).toBeVisible();
+		await expect
+			.poll(
+				async () =>
+					page.evaluate(() => document.querySelector<HTMLElement>('.rail-body')?.scrollTop ?? 0),
+				{ timeout: 5000 }
+			)
+			.toBeGreaterThan(200);
+
+		// Drop onto Group 18 once scrolled into view.
+		await page.evaluate(() => {
+			const group18 = document.querySelector<HTMLElement>('[data-group-id="grp-18"]');
+			const threadEl = Array.from(document.querySelectorAll<HTMLElement>('.rail-thread')).find((el) =>
+				el.textContent?.includes('Fix payment webhook')
+			);
+			const dt = (window as unknown as { __testDragDT?: DataTransfer }).__testDragDT ?? new DataTransfer();
+			if (!group18 || !threadEl) throw new Error('missing Group 18');
+			group18.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			group18.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+			threadEl.dispatchEvent(new DragEvent('dragend', { bubbles: true }));
+		});
+
+		const group18 = page.locator('[data-group-id="grp-18"]');
+		await expect(group18.locator('.rail-thread-title', { hasText: 'Fix payment webhook' })).toBeVisible();
+		await expect(page.getByTestId('rail-drag-scroll-down')).toHaveCount(0);
+
+		// Visual health audit in both themes.
+		await setColorScheme(page, 'light');
+		expect(await auditWorkspaceVisualHealth(page), 'drag-scroll light visual audit').toEqual([]);
+		await setColorScheme(page, 'dark');
+		expect(await auditWorkspaceVisualHealth(page), 'drag-scroll dark visual audit').toEqual([]);
+	});
 });

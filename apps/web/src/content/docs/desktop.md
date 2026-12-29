@@ -33,6 +33,7 @@ If you already ran `repose login`, you are signed in as soon as the app opens. O
 - **Pop-out browser:** open a machine's shared Chromium in its own floating window.
 - **Tray and alerts:** check active machines and pending asks in the menu bar or system tray, and get native notifications when an agent asks a question or pings you.
 - **Local editors:** open VS Code, Cursor or Zed on a machine's checkout from the app.
+- **Local thread archive:** search and read stopped or frozen machines' threads from a local archive on your laptop (up to 250 MB, cleared on sign-out) without starting the machine.
 
 ## Updates
 

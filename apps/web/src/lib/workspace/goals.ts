@@ -6,7 +6,17 @@
 // its holds and its pending approvals. A step's own state is the lead's
 // word, and where the two disagree the thread wins.
 import { agentName, limitWindowLabel, modelWindowCovers } from './usageLimits';
-import type { AccountUsage, AgentKind, Goal, GoalDecision, GoalStep, PendingApproval, ThreadSummary } from './types';
+import type {
+	AccountUsage,
+	AgentKind,
+	Goal,
+	GoalDecision,
+	GoalRuntime,
+	GoalStep,
+	GoalWaveState,
+	PendingApproval,
+	ThreadSummary
+} from './types';
 
 type GoalThread = Pick<
 	ThreadSummary,
@@ -291,7 +301,17 @@ export function goalWaiting<T extends GoalThread>(
  * `attention` is true for every state that needs the person: waiting, failed,
  * blocked, and idle with work left. Surfaces draw those in the waiting colour.
  */
-export type GoalStateKind = 'waiting' | 'finished' | 'closed' | 'paused' | 'held' | 'working' | 'failed' | 'blocked' | 'idle';
+export type GoalStateKind =
+	| 'waiting'
+	| 'finished'
+	| 'closed'
+	| 'draining'
+	| 'paused'
+	| 'held'
+	| 'working'
+	| 'failed'
+	| 'blocked'
+	| 'idle';
 
 /** What holds a goal's work, from the first held thread and its agent's account. */
 export interface GoalHeld {
@@ -307,14 +327,14 @@ export interface GoalHeld {
 
 export interface GoalState {
 	kind: GoalStateKind;
-	/** The words every surface shows: "Waiting on you", "Paused, 2 turns finishing", "Held at 80%", "2 threads working". */
+	/** The words every surface shows: "Waiting on you", "Draining, 2 turns finishing", "Held at 80%", "2 threads working". */
 	label: string;
 	working: number;
 	waiting: number;
 	failed: number;
 	/** Threads whose next turn waits at the reserve or at a usage limit. */
 	held: number;
-	/** While paused: turns that started before the pause and still run. */
+	/** While paused/draining: turns that started before the pause and still run. */
 	finishing: number;
 	/** The person paused the goal, whatever the kind: a paused goal that waits is `waiting` and `paused`. */
 	paused: boolean;
@@ -326,6 +346,8 @@ export interface GoalState {
 	heldBy?: GoalHeld;
 	/** False once the lead thread is marked done. A lead not in the list yet counts as open. */
 	leadOpen: boolean;
+	/** Active wave barrier collecting parallel worker results, when armed. */
+	wave?: GoalWaveState;
 }
 
 export interface GoalStateOptions {
@@ -357,12 +379,129 @@ function fullestWindow(
 }
 
 export function goalState(
-	goal: Pick<Goal, 'machine' | 'thread_ids' | 'lead_thread_id' | 'paused_at' | 'finished_at'> & { steps?: readonly Pick<GoalStep, 'state'>[] },
+	goal: Pick<Goal, 'machine' | 'thread_ids' | 'lead_thread_id' | 'paused_at' | 'finished_at'> & {
+		steps?: readonly Pick<GoalStep, 'state'>[];
+		runtime?: GoalRuntime;
+	},
 	threads: readonly GoalThread[],
 	accounts: readonly AccountLike[] = [],
 	opts: GoalStateOptions = {}
 ): GoalState {
 	const approvals = opts.approvals ?? [];
+	const steps = goal.steps ?? [];
+	const done = steps.filter((st) => st.state === 'done').length;
+	const blockedSteps = steps.filter((st) => st.state === 'blocked').length;
+	const paused = !!goal.paused_at;
+
+	// Authoritative daemon runtime path (DECISIONS I-2768): never lets missing or
+	// stale client thread summaries falsely paint a running goal as stalled/yellow.
+	if (goal.runtime) {
+		const rt = goal.runtime;
+		const ids = new Set(goal.thread_ids);
+		const clientPendingApprovals = approvals.filter(
+			(a) => a.status === 'pending' && a.machine === goal.machine && ids.has(a.thread_id)
+		).length;
+		const waiting = Math.max(rt.waiting_count, clientPendingApprovals);
+		const working = rt.working_count + rt.queued_count;
+		const failed = rt.failed_count;
+		const held = rt.held_count;
+		const finishing = rt.phase === 'draining' ? Math.max(rt.draining_count, rt.working_count) : paused ? rt.working_count : 0;
+		const blocked = Math.max(rt.blocked_count, blockedSteps);
+		const blockedWords = `${blocked} ${blocked === 1 ? 'step' : 'steps'} blocked`;
+		const leadOpen = rt.lead_open;
+		const reserve = opts.reserve === 10 || opts.reserve === 20 || opts.reserve === 30 ? opts.reserve : 0;
+
+		let heldBy: GoalHeld | undefined;
+		if (rt.held_by === 'reserve' || rt.held_by === 'limit') {
+			const agent = (rt.held_agent || 'claude') as AgentKind;
+			const window = fullestWindow(accounts, agent, undefined);
+			heldBy = {
+				by: rt.held_by,
+				agent,
+				usedPercent: window.usedPercent,
+				limit: window.limit,
+				opensAt: rt.held_opens_at ?? window.opensAt
+			};
+		}
+
+		let kind: GoalStateKind;
+		let label: string;
+		let attention = false;
+		if (waiting > 0 || rt.phase === 'waiting_you') {
+			kind = 'waiting';
+			label = paused ? 'Paused, waiting on you' : 'Waiting on you';
+			attention = true;
+		} else if (rt.phase === 'draining') {
+			kind = 'draining';
+			label =
+				finishing > 0
+					? `Draining, ${finishing} ${finishing === 1 ? 'turn' : 'turns'} finishing`
+					: 'Draining';
+		} else if (rt.phase === 'running') {
+			kind = 'working';
+			if (rt.wave && rt.wave.wait_for.length > 0) {
+				label = `Working · Wave ${rt.wave.done_ids.length}/${rt.wave.wait_for.length}`;
+			} else {
+				label = rt.working_count > 1 ? `${rt.working_count} threads working` : 'Working';
+			}
+			if (blocked > 0) label += `, ${blockedWords}`;
+		} else if (rt.phase === 'done') {
+			kind = 'finished';
+			label = 'Finished';
+		} else if (rt.phase === 'closed') {
+			kind = 'closed';
+			label = steps.length > 0 ? `Closed at ${done}/${steps.length}` : 'Closed';
+		} else if (rt.phase === 'held') {
+			if (paused || rt.held_by === 'paused') {
+				kind = 'paused';
+				label = 'Paused';
+			} else {
+				kind = 'held';
+				label =
+					heldBy?.by === 'reserve' && reserve > 0
+						? `Held at ${100 - reserve}%`
+						: heldBy?.by === 'limit'
+							? 'Held at a usage limit'
+							: 'Held';
+			}
+		} else {
+			// needs_attention
+			switch (rt.attention_reason) {
+				case 'failed':
+					kind = 'failed';
+					label = 'Stopped on an error';
+					attention = true;
+					break;
+				case 'blocked':
+					kind = 'blocked';
+					label = blockedWords.charAt(0).toUpperCase() + blockedWords.slice(1);
+					attention = true;
+					break;
+				default:
+					kind = 'idle';
+					label = 'Stalled';
+					attention = true;
+					break;
+			}
+		}
+
+		return {
+			kind,
+			label,
+			working,
+			waiting,
+			failed,
+			held,
+			finishing,
+			paused,
+			blocked,
+			attention,
+			heldBy,
+			leadOpen,
+			wave: rt.wave
+		};
+	}
+
 	const mine = goalThreads(goal, threads);
 	const lead = mine.find((t) => t.id === goal.lead_thread_id);
 	const spokenFor = parentsOfWaitingChildren(mine, approvals);
@@ -393,11 +532,8 @@ export function goalState(
 		};
 	}
 
-	const steps = goal.steps ?? [];
-	const done = steps.filter((st) => st.state === 'done').length;
-	const blocked = steps.filter((st) => st.state === 'blocked').length;
+	const blocked = blockedSteps;
 	const blockedWords = `${blocked} ${blocked === 1 ? 'step' : 'steps'} blocked`;
-	const paused = !!goal.paused_at;
 
 	let kind: GoalStateKind;
 	let label: string;
@@ -448,11 +584,12 @@ export type GoalMark = 'waiting' | 'failed' | 'paused' | 'working' | 'finished' 
 export function goalMark(state: GoalState): GoalMark {
 	if (state.kind === 'failed') return 'failed';
 	if (state.attention) return 'waiting';
+	if (state.kind === 'draining') return 'paused';
 	if (state.kind === 'closed' || state.kind === 'idle' || state.kind === 'blocked') return 'none';
 	return state.kind;
 }
 
-/** Attention-first sort rank for open goals: needs you, failed, blocked, stalled, working, held, paused, idle. */
+/** Attention-first sort rank for open goals: needs you, failed, blocked, stalled, working, held, draining/paused, idle. */
 export function goalSortRank(state: GoalState): number {
 	switch (state.kind) {
 		case 'waiting':
@@ -467,6 +604,7 @@ export function goalSortRank(state: GoalState): number {
 			return 4;
 		case 'held':
 			return 5;
+		case 'draining':
 		case 'paused':
 			return 6;
 		case 'finished':
@@ -514,10 +652,26 @@ export function stepView(
 	threads: readonly GoalThread[],
 	approvals: readonly PendingApproval[],
 	machine: string,
-	opts: { reportsFrom?: readonly string[]; repo?: string } = {}
+	opts: { reportsFrom?: readonly string[]; repo?: string; runtime?: GoalRuntime } = {}
 ): StepView {
 	const thread = step.thread_id ? threads.find((t) => t.id === step.thread_id && t.machine === machine) : undefined;
 	let fact = step.thread_id ? threadFact(thread, approvals) : undefined;
+	// If the client thread list is stale or missing this worker, trust the daemon's
+	// authoritative lease so an actively running step never flashes stalled/amber (I-2768).
+	if (step.thread_id && opts.runtime) {
+		const lease = opts.runtime.leases.find((l) => l.thread_id === step.thread_id);
+		if (lease && (!thread || fact?.kind === 'idle' || fact?.kind === 'gone')) {
+			if (lease.kind === 'human') {
+				fact = { kind: 'waiting', line: lease.status_line || undefined, at: lease.updated_at };
+			} else if (lease.kind === 'execution' || lease.kind === 'queued' || lease.kind === 'verification') {
+				fact = { kind: 'working', line: lease.status_line || undefined, at: lease.updated_at };
+			} else if (lease.kind === 'failed') {
+				fact = { kind: 'failed', line: lease.last_error || lease.status_line || undefined, at: lease.updated_at };
+			} else if (lease.kind === 'cooldown') {
+				fact = { kind: 'limit', line: lease.status_line || undefined, at: lease.updated_at };
+			}
+		}
+	}
 	// A step still pointing at a settled failed retry shows Failed instead of "Thread done".
 	if (step.state !== 'done' && thread?.settled && thread.status === 'error') {
 		fact = { kind: 'failed', line: thread.last_error?.trim() || undefined, at: thread.updated_at };

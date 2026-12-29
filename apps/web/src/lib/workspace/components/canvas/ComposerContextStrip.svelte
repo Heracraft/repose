@@ -6,6 +6,9 @@
 		safeHttpUrl,
 		sanitizeBranchInput
 	} from '$lib/workspace/checkpoints';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard, menuOrNull } from '$lib/workspace/contextMenuRows';
+	import { workspaceHost } from '$lib/workspace/host';
 	import { workspaceStore, type ThreadTarget } from '$lib/workspace/store.svelte';
 	import type { GitBranchInfo, Worktree } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -190,6 +193,47 @@
 		} catch {
 			toast.error('Could not copy path');
 		}
+	}
+
+	function branchContextMenu(): ContextMenuInput[] | null {
+		closeAll();
+		const branch = currentBranch;
+		const path = activeWorktreePath || currentWorktree?.path;
+		return menuOrNull([
+			Boolean(branch) && {
+				type: 'item',
+				id: 'copy-branch',
+				label: 'Copy branch name',
+				icon: 'copy',
+				run: () => copyToClipboard(branch, 'Branch name copied')
+			},
+			Boolean(path) && {
+				type: 'item',
+				id: 'copy-checkout-path',
+				label: 'Copy checkout path',
+				icon: 'copy',
+				run: copyCheckoutPath
+			}
+		]);
+	}
+
+	function pullRequestContextMenu(url: string): ContextMenuInput[] {
+		return [
+			{
+				type: 'item',
+				id: 'open-link',
+				label: 'Open link',
+				icon: 'external',
+				run: () => workspaceHost.openExternal(url)
+			},
+			{
+				type: 'item',
+				id: 'copy-link',
+				label: 'Copy link',
+				icon: 'link',
+				run: () => copyToClipboard(url, 'Link copied')
+			}
+		];
 	}
 
 	async function selectExistingWorktree(path: string): Promise<void> {
@@ -518,6 +562,7 @@
 						aria-haspopup="dialog"
 						aria-expanded={activePopup !== null}
 						title={`${currentWorktree?.name ?? ''} · ${currentBranch || activeWorktreePath}`}
+						use:contextMenuTarget={{ label: 'Branch actions', build: branchContextMenu }}
 						onclick={toggleBranchMenu}
 					>
 						<Icons name="layers" size={11} />
@@ -535,6 +580,10 @@
 							target="_blank"
 							rel="noopener noreferrer"
 							title={`${openPR.title} (${openPR.head_ref_name || currentBranch} → ${openPR.base_ref_name || gitBranches?.default_branch || 'main'})`}
+							use:contextMenuTarget={{
+								label: 'Pull request actions',
+								build: () => pullRequestContextMenu(safePrUrl)
+							}}
 						>
 							<span class="ccs-pr-dot" class:is-draft={openPR.is_draft} aria-hidden="true"></span>
 							<span class="ws-mono">#{openPR.number}</span>

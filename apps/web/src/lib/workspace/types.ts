@@ -203,6 +203,90 @@ export interface GoalWorkers {
 	strict?: boolean;
 }
 
+/** Daemon-enforced guardrails for a goal (DECISIONS I-2768). */
+export interface GoalPolicy {
+	block_browser_bridge?: boolean;
+	block_git_push?: boolean;
+	worktrees_only?: boolean;
+	base_branch?: string;
+}
+
+/** Daemon-executed verification check attached to a goal (DECISIONS I-2768). */
+export interface GoalCheck {
+	id: string;
+	name: string;
+	command: string;
+	worktree?: string;
+	status: 'running' | 'pass' | 'fail';
+	exit_code: number;
+	duration_ms?: number;
+	summary?: string;
+	ran_at: string;
+}
+
+export type GoalPhase =
+	| 'running'
+	| 'waiting_you'
+	| 'draining'
+	| 'held'
+	| 'needs_attention'
+	| 'done'
+	| 'closed';
+
+export interface GoalLease {
+	thread_id: string;
+	title?: string;
+	kind: 'execution' | 'human' | 'failed' | 'cooldown' | 'queued' | 'verification';
+	agent?: string;
+	model?: string;
+	effort?: string;
+	status_line?: string;
+	branch?: string;
+	step_id?: string;
+	is_lead?: boolean;
+	last_error?: string;
+	updated_at?: string;
+}
+
+export interface GoalWaveState {
+	id: string;
+	label?: string;
+	wait_for: string[];
+	done_ids: string[];
+	wake_on?: 'all_done' | 'any_done';
+	created_at: string;
+}
+
+/** Authoritative live lease state computed by the daemon (DECISIONS I-2768). */
+export interface GoalRuntime {
+	phase: GoalPhase;
+	attention_reason?: 'waiting' | 'failed' | 'blocked' | 'stalled';
+	working_count: number;
+	waiting_count: number;
+	failed_count: number;
+	held_count: number;
+	queued_count: number;
+	blocked_count: number;
+	draining_count: number;
+	held_by?: 'paused' | 'reserve' | 'limit';
+	held_agent?: string;
+	held_opens_at?: string;
+	lead_open: boolean;
+	lead_context_tokens?: number;
+	lead_context_window?: number;
+	leases: GoalLease[];
+	wave?: GoalWaveState;
+	wave_rotations?: number;
+	stalled_since?: string;
+	state_rev: number;
+}
+
+export interface WakeGoalResult {
+	goal: Goal;
+	status: 'already_running' | 'waiting_you' | 'paused' | 'held' | 'finished' | 'woken';
+	message?: string;
+}
+
 export interface Goal {
 	lead_thread_id: string;
 	machine: string;
@@ -219,6 +303,12 @@ export interface Goal {
 	workers?: GoalWorkers;
 	/** Shared instructions, skills, focus files, attachments, and reference threads. */
 	context?: GoalContext;
+	/** Daemon-enforced guardrails for lead and workers. */
+	policy?: GoalPolicy;
+	/** Daemon-verified checks run on this goal. */
+	checks?: GoalCheck[];
+	/** Live daemon-authoritative lease state (not persisted on disk). */
+	runtime?: GoalRuntime;
 	/** What the lead says to look at, at most 6. */
 	links?: GoalOpenLink[];
 	/** Said by the lead as it finishes: what it ran, and what it did not do. */
@@ -242,6 +332,7 @@ export interface StartGoalRequest {
 	thread_id?: string;
 	workers?: GoalWorkers;
 	context?: GoalContext;
+	policy?: GoalPolicy;
 }
 
 export interface TriggerOrigin {
@@ -598,10 +689,15 @@ export interface TriggerDef {
 	name: string;
 	kind: 'webhook' | 'schedule';
 	spec: string;
+	zone?: string;
+	next_at?: string;
 	agent: AgentKind;
 	model?: string;
 	prompt?: string;
 	enabled: boolean;
+	headless?: boolean;
+	allow_start?: boolean;
+	stop_after?: boolean;
 	last_run?: TriggerRun;
 }
 
@@ -609,28 +705,39 @@ export interface CreateTriggerRequest {
 	name: string;
 	kind: 'schedule';
 	spec: string;
+	zone?: string;
 	agent: AgentKind;
 	prompt: string;
 	enabled?: boolean;
+	headless?: boolean;
+	allow_start?: boolean;
+	stop_after?: boolean;
 }
 
 export interface UpdateTriggerRequest {
 	enabled?: boolean;
 	name?: string;
 	spec?: string;
+	zone?: string;
 	agent?: AgentKind;
 	prompt?: string;
+	headless?: boolean;
+	allow_start?: boolean;
+	stop_after?: boolean;
 }
 
 export interface TriggerRun {
 	id: string;
 	trigger_id: string;
 	trigger_name: string;
-	status: 'running' | 'ok' | 'error';
+	status: 'running' | 'ok' | 'error' | 'skipped';
 	started_at: string;
 	duration_ms?: number;
 	wake_ms?: number;
 	thread_id?: string;
+	window?: string;
+	summary?: string;
+	reason?: string;
 }
 
 export interface Snapshot {
@@ -731,6 +838,13 @@ export interface BrowserTabsResponse {
 	available: boolean;
 	bridge_active: boolean;
 	tabs: BrowserTab[];
+}
+
+export interface BrowserStatusResponse {
+	available: boolean;
+	running: boolean;
+	bridge_active: boolean;
+	reason?: string;
 }
 
 export interface BrowserTabActionRequest {
@@ -1453,10 +1567,16 @@ export interface ThreadSearchResponse {
 	results: ThreadSearchResult[];
 	/** Resting/stopped machines searched from local device cache without waking. */
 	resting_searched?: number;
+	/** Resting/stopped machines searched by synced titles only (no message bodies saved on this device). */
+	resting_titles_only?: number;
 	/** Resting/stopped machines with no cached threads on this device. */
 	resting_uncached?: number;
 	/** Total resting/stopped machines not queried live. */
 	resting_total?: number;
+	/** Running machines beyond the parallel live-search limit that were not queried. */
+	skipped_running?: number;
 	/** Running machines whose live search failed; their saved threads were searched on this device. */
 	unanswered_machines?: string[];
+	/** Resting/stopped machines with no archived threads in the Desktop local archive. */
+	uncached_resting_machines?: string[];
 }

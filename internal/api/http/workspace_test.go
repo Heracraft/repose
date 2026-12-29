@@ -448,6 +448,11 @@ func TestWorkspaceNonRunningAndUnavailableResponses(t *testing.T) {
 	if rCap.status != 503 || rCap.body["code"] != "workspace_capacity" {
 		t.Fatalf("capacity: %d %s", rCap.status, rCap.raw)
 	}
+	gw.setRefuse("workspace_dial_failed")
+	rDial := e.do(t, tok, "GET", "/projects/"+pid+"/workspace/threads", nil)
+	if rDial.status != 503 || rDial.body["code"] != "workspace_dial_failed" {
+		t.Fatalf("dial failed must not masquerade as workspace_unavailable: %d %s", rDial.status, rDial.raw)
+	}
 	gw.setRefuse("")
 
 	// 3. Resting (paused) -> 409 machine_not_running with resting_tier: "paused".

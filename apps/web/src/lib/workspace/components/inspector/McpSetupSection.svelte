@@ -5,6 +5,8 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { deleteMachineMCP, getMachineMCPs, upsertMachineMCP } from '$lib/workspace/api';
 	import { removeMcpServerDescription } from '$lib/workspace/confirmCopy';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { mcpServerMenu } from '$lib/workspace/inspectorContextMenus';
 	import {
 		ALL_MCP_AGENTS,
 		buildMcpUpsertRequest,
@@ -298,6 +300,22 @@
 		if (syncedNames.length > 0) parts.push(`Synced: ${syncedNames.join(', ')}`);
 		if (skippedNames.length > 0) parts.push(`Skipped: ${skippedNames.join(', ')}`);
 		return parts.join(' · ') || 'No agents synced';
+	}
+
+	/** Remove sets pendingRemove, as the button does: the dialog asks first. */
+	function serverMenu(srv: MCPServerItem): ContextMenuInput[] | null {
+		return mcpServerMenu(
+			srv,
+			{ disabled: !isAwake || busyName !== null },
+			{
+				toggleEnabled: () => toggleServer(srv),
+				edit: () => openEditForm(srv),
+				copySecretCommand: (secret) => void copySecretCommand(secret),
+				remove: () => {
+					pendingRemove = srv;
+				}
+			}
+		);
 	}
 
 	async function copySecretCommand(secretName: string): Promise<void> {
@@ -630,7 +648,11 @@
 				<div class="mcp-list">
 					{#each userAndCustomServers as srv (mcpItemKey(srv))}
 						{@const isBusy = busyName === srv.name}
-						<div class="mcp-row" class:is-disabled={!srv.enabled}>
+						<div
+							class="mcp-row"
+							class:is-disabled={!srv.enabled}
+							use:contextMenuTarget={{ label: 'MCP server actions', build: () => serverMenu(srv) }}
+						>
 							<div class="mcp-row-top">
 								<div class="mcp-row-title-col">
 									<span class="mcp-name ws-mono">{srv.name}</span>

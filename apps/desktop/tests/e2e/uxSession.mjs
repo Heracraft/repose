@@ -480,7 +480,9 @@ async function main() {
 		// ----- 2. Multi-pane squeeze stress (1040x700 3-pane docked + 960x700 tablet/tiled) -----
 		console.log('[ux-probe] 2/7 Multi-pane squeeze stress (1040x700 3-pane docked + 960x700)...');
 		await ensureSidebarOpen(page);
-		const machineBtn = page.locator('.inspector-seg button[aria-label="Machine"]').first();
+		const machineBtn = page
+			.locator('[data-testid="surface-machine"], .inspector-seg button[aria-label="Machine"]')
+			.first();
 		if (await machineBtn.isVisible().catch(() => false)) {
 			await machineBtn.click();
 			await page
@@ -514,7 +516,9 @@ async function main() {
 		await feel.scanUxFriction('multipane-960-machine');
 
 		// Also probe Preview inspector at 960x700
-		const previewBtn = page.locator('.inspector-seg button[aria-label^="Preview"]').first();
+		const previewBtn = page
+			.locator('[data-testid="surface-preview"], .inspector-seg button[aria-label^="Preview"]')
+			.first();
 		if (await previewBtn.isVisible().catch(() => false)) {
 			await previewBtn.click();
 			await page.waitForTimeout(280);
@@ -524,7 +528,9 @@ async function main() {
 		// Close inspector and restore 1440x900
 		const closeInspector = async () => {
 			const btn = page
-				.locator('.mi-header button[aria-label="Close panel"], aside[aria-label="Inspector"] button[aria-label*="Close"]')
+				.locator(
+					'section.mi-root header.ws-ih button[aria-label="Close"], .mi-header button[aria-label="Close panel"], aside[aria-label="Inspector"] button[aria-label*="Close"]'
+				)
 				.first();
 			if (await btn.isVisible().catch(() => false)) {
 				await btn.click();

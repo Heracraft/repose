@@ -134,7 +134,9 @@ import {
 	type GitStageAction,
 	type GitState,
 	type Goal,
+	type GoalCheck,
 	type GoalContext,
+	type GoalPolicy,
 	type GoalWorkers,
 	type HealthResponse,
 	type InspectorMode,
@@ -163,6 +165,7 @@ import {
 	type ThreadDetail,
 	type ThreadSummary,
 	type ToolStep,
+	type WakeGoalResult,
 	type TriggerDef,
 	type Turn,
 	type UpdateThreadRequest,
@@ -244,6 +247,40 @@ interface CachedMachineResources {
 }
 
 const MACHINE_RESOURCE_TTL_MS = 45_000;
+
+/**
+ * Bounds post-wake guest Workspace relay retries in `#callGuestWithWakeRecovery`
+ * and `#noteGuestError` right after `#wakeMachineSingleFlight` finishes (DECISIONS
+ * I-2764). `hostd` completes `WakeGuest` once `guestd` answers vsock `Ping`,
+ * while guest network/SSH reachability from `gateway:6081` measured 1.0–3.0 s
+ * after wake (2.0 s spread, DECISIONS I-2681). 7,500 ms clears the 3.0 s high
+ * mark by 4.5 s (>2x spread); no other operation reads this constant or
+ * `#lastWakeCompletedAtBySlug`.
+ */
+const POST_WAKE_SETTLE_WINDOW_MS = 7_500;
+const POST_WAKE_RETRY_DELAYS_MS = [200, 450, 950, 1800] as const;
+const POST_WAKE_VERIFY_DELAY_MS = 650;
+
+class OptimisticSendCancelledError extends Error {
+	constructor() {
+		super('Send cancelled before machine finished waking');
+		this.name = 'OptimisticSendCancelledError';
+	}
+}
+
+type PendingWakeSubmit =
+	| {
+			machine: string;
+			kind: 'createThread';
+			opts: NonNullable<Parameters<WorkspaceStore['createThread']>[0]>;
+	  }
+	| {
+			machine: string;
+			kind: 'sendMessage';
+			text: string;
+			opts?: Parameters<WorkspaceStore['sendMessage']>[1];
+			target?: ThreadTarget;
+	  };
 /** The thread index is read again this often at most when the tab comes back. */
 const THREAD_INDEX_PULL_MIN_MS = 60_000;
 
@@ -449,6 +486,10 @@ export interface WorkspaceStoreAPI {
 	): Promise<void>;
 	isMachineWaking(slug: string): boolean;
 	wakingTierFor(slug: string): 'paused' | 'frozen' | 'stopped' | undefined;
+	wakingStartedAtFor(slug: string): number | undefined;
+	prewakeMachineForCompose(slug?: string): void;
+	ensureMachineAwakeForComposer(slug: string): Promise<void>;
+	noteComposerUserEdit(slug?: string): void;
 	isThreadCachedResting(thread: ThreadSummary): boolean;
 	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean;
 	retryWake(): Promise<void>;
@@ -595,11 +636,33 @@ export interface WorkspaceStoreAPI {
 	startGoal(req: StartGoalRequest, opts?: { machine?: string; groupId?: string }): Promise<Goal>;
 	editGoal(
 		leadThreadId: string,
-		change: { text?: string; name?: string; workers?: GoalWorkers | null; context?: GoalContext | null },
+		change: {
+			text?: string;
+			name?: string;
+			workers?: GoalWorkers | null;
+			context?: GoalContext | null;
+			policy?: GoalPolicy | null;
+			steer_active?: boolean;
+		},
 		opts?: { machine?: string }
 	): Promise<Goal>;
 	listSkills(machine?: string): Promise<SkillOption[]>;
 	pauseGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal>;
+	stopGoalAll(
+		leadThreadId: string,
+		opts?: { machine?: string }
+	): Promise<{ goal: Goal; stopped_threads: string[] }>;
+	wakeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<WakeGoalResult>;
+	rotateGoalConductor(
+		leadThreadId: string,
+		req?: { note?: string; wake?: boolean },
+		opts?: { machine?: string }
+	): Promise<Goal>;
+	runGoalCheck(
+		leadThreadId: string,
+		req: { name: string; command: string; worktree?: string },
+		opts?: { machine?: string }
+	): Promise<{ goal: Goal; check: GoalCheck }>;
 	resumeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal>;
 	removeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<void>;
 	messageLead(leadThreadId: string, text: string, opts?: { machine?: string }): Promise<void>;
@@ -685,7 +748,12 @@ export interface WorkspaceStoreAPI {
 		duration_s: number
 	): Promise<void>;
 	revokeGrant(machine: string, grantId: string): Promise<void>;
-	runLifecycle(machine: string, action: LifecycleAction, keepAwake?: boolean): Promise<void>;
+	runLifecycle(
+		machine: string,
+		action: LifecycleAction,
+		keepAwake?: boolean,
+		opts?: { swapFreezeProjectIds?: string[]; forCompose?: boolean }
+	): Promise<void>;
 	restartMachine(slug: string): Promise<void>;
 	fireTrigger(machine: string, triggerId: string, replayRunId?: string): Promise<void>;
 	createTrigger(machine: string, req: CreateTriggerRequest): Promise<TriggerDef>;
@@ -1472,6 +1540,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	);
 	#threadIndexPull: Promise<void> | null = null;
 	#threadIndexPulledAt = 0;
+	// Active-session IndexedDB warm backfill (DECISIONS I-2765): only runs for
+	// the currently open awake machine, 1 request at a time, never wakes resting VMs.
+	#warmCacheTimer: ReturnType<typeof setTimeout> | null = null;
+	#warmCacheAbort: AbortController | null = null;
+	#warmCacheMachine = '';
 	#activeThreadId = $state<string | undefined>(undefined);
 	#cancelledByOwner: { machine: string; id: string; at: number } | null = null;
 	#activeThread = $state<ThreadDetail | undefined>(undefined);
@@ -1484,6 +1557,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#wakingState = $state<WakingState | null>(null);
 	#wakeError = $state<WakeErrorState | null>(null);
 	#wakingSlugs = $state<Record<string, 'paused' | 'frozen' | 'stopped'>>({});
+	#wakingStartedAtBySlug = $state<Record<string, number>>({});
+	#lastWakeCompletedAtBySlug: Record<string, number> = {};
+	#postWakeUnavailableConfirmedBySlug: Record<string, boolean> = {};
+	#postWakeRetryTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+	#prewakeSuppressedSlug: string | null = null;
+	#pendingOptimisticCancels: Record<string, () => void> = {};
+	#cancelledOptimisticThreadIds: Record<string, boolean> = {};
+	#pendingWakeSubmit: PendingWakeSubmit | null = null;
 	#agents = $state<AgentOption[]>([]);
 	#agentsFetchedAtByMachine: Record<string, number> = {};
 	#agentsRefreshInFlight: Record<string, Promise<void>> = {};
@@ -1813,11 +1894,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	get activeThreadSummary(): ThreadSummary | undefined {
 		if (!this.#activeThreadId) return undefined;
-		return this.#threads.find(
+		const live = this.#threads.find(
 			(t) =>
 				t.id === this.#activeThreadId &&
 				(!this.#activeMachineSlug || t.machine === this.#activeMachineSlug)
 		);
+		if (live) return live;
+		if (!this.#activeMachineSlug) return undefined;
+		return workspaceThreadCache
+			.getMachineSummaries(this.#activeMachineSlug, { resting: true })
+			.find((t) => t.id === this.#activeThreadId);
 	}
 
 	get activeThread(): ThreadDetail | undefined {
@@ -1950,6 +2036,34 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	wakingTierFor(slug: string): 'paused' | 'frozen' | 'stopped' | undefined {
 		return slug ? this.#wakingSlugs[slug] : undefined;
+	}
+
+	wakingStartedAtFor(slug: string): number | undefined {
+		return slug ? this.#wakingStartedAtBySlug[slug] : undefined;
+	}
+
+	noteComposerUserEdit(slug?: string): void {
+		const target = slug || this.#activeMachineSlug;
+		if (this.#pendingWakeSubmit && (!target || this.#pendingWakeSubmit.machine === target)) {
+			this.#pendingWakeSubmit = null;
+		}
+	}
+
+	prewakeMachineForCompose(slug?: string): void {
+		if (!this.#usesCloudMachineSemantics()) return;
+		const target = slug || this.#activeMachineSlug;
+		if (!target) return;
+		if (this.isMachineWaking(target) || this.#inFlightWakes.has(target)) return;
+		if (this.#prewakeSuppressedSlug === target || this.#wakeError?.slug === target) return;
+		const mObj = this.#machines.find((m) => m.slug === target);
+		if (!mObj || mObj.state !== 'running' || !mObj.resting) return;
+		void this.runLifecycle(target, 'wake', undefined, { forCompose: true }).catch(() => {
+			//Recoverable wake errors surface inline via #wakeError; suppress keystroke retry loops.
+		});
+	}
+
+	async ensureMachineAwakeForComposer(slug: string): Promise<void> {
+		await this.#ensureHostedMachineAwake(slug);
 	}
 
 	isThreadCachedResting(thread: ThreadSummary): boolean {
@@ -3873,8 +3987,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const machine = this.#machines.find((m) => m.slug === index.slug);
 			if (!machine) continue;
 			this.#threadIndexPusher.prime(index.slug, index.threads);
-			// A machine that answers lists its own threads.
-			if (machine.state !== 'running' || !machine.resting) continue;
+			// A running, awake machine lists its own threads. Paused, frozen, and
+			// stopped machines seed workspaceThreadCache so titles stay searchable
+			// on every device (DECISIONS I-2609, I-2765); only resting machines
+			// project into the active sidebar list.
+			const isResting = machine.state === 'running' && Boolean(machine.resting);
+			const isStopped = machine.state === 'stopped';
+			if (!isResting && !isStopped) continue;
 			const localAt = workspaceThreadCache.getMachineUpdatedAt(index.slug);
 			if (localAt !== undefined && localAt >= index.updatedAtMs) continue;
 			workspaceThreadCache.seedMachineSummaries(
@@ -3886,7 +4005,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				),
 				index.updatedAtMs
 			);
-			changed.add(index.slug);
+			if (isResting) {
+				changed.add(index.slug);
+			}
 		}
 		if (changed.size === 0) return;
 		const next = this.#threads.filter((t) => !changed.has(t.machine));
@@ -3913,8 +4034,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				queriedMachines !== undefined
 					? [...queriedMachines]
 					: this.#machines.filter((m) => isMachineReachable(m)).map((m) => m.slug);
+			const next = [...liveThreads];
+			for (const prev of this.#threads) {
+				if (prev.id.startsWith('opt-thr-') && !next.some((t) => t.id === prev.id)) {
+					next.push(prev);
+				}
+			}
 			return {
-				threads: sortThreads([...liveThreads], this.#activeThreadId),
+				threads: sortThreads(next, this.#activeThreadId),
 				queried
 			};
 		}
@@ -3941,6 +4068,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const merged: ThreadSummary[] = [...liveThreads];
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral dedupe set
 		const seen = new Set(liveThreads.map((t) => `${t.machine}::${t.id}`));
+		for (const prev of this.#threads) {
+			if (!prev.id.startsWith('opt-thr-')) continue;
+			const k = `${prev.machine}::${prev.id}`;
+			if (!seen.has(k)) {
+				seen.add(k);
+				merged.push(prev);
+			}
+		}
 		for (const m of this.#machines) {
 			if (queriedSet.has(m.slug)) continue;
 			const isResting = m.state === 'running' && Boolean(m.resting);
@@ -3981,6 +4116,102 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		// A hosted stream carries one machine's events: the others' goals are read again with their threads.
 		this.#loadGoals();
 		this.#syncGoalGroups();
+		if (this.#activeMachineSlug && merged.queried.includes(this.#activeMachineSlug)) {
+			const activeList = liveThreads.filter((t) => t.machine === this.#activeMachineSlug);
+			this.#scheduleActiveMachineWarmCache(this.#activeMachineSlug, activeList);
+		}
+	}
+
+	#cancelWarmCache(): void {
+		if (this.#warmCacheTimer !== null) {
+			clearTimeout(this.#warmCacheTimer);
+			this.#warmCacheTimer = null;
+		}
+		if (this.#warmCacheAbort) {
+			this.#warmCacheAbort.abort();
+			this.#warmCacheAbort = null;
+		}
+		this.#warmCacheMachine = '';
+	}
+
+	/**
+	 * Lazily backfills recently updated threads for the currently open awake
+	 * machine into IndexedDB (1 request at a time, capped at 15 newest threads)
+	 * so full-text search covers unvisited threads after the machine pauses,
+	 * freezes, or stops (DECISIONS I-2765). Never touches idle or resting machines.
+	 */
+	#scheduleActiveMachineWarmCache(slug: string, summaries: readonly ThreadSummary[]): void {
+		if (!isBrowser() || !slug || summaries.length === 0) return;
+		if (!this.#usesCloudMachineSemantics()) return;
+		const machineObj = this.#machines.find((m) => m.slug === slug);
+		if (!isMachineReachable(machineObj)) return;
+
+		if (this.#warmCacheMachine && this.#warmCacheMachine !== slug) {
+			this.#cancelWarmCache();
+		}
+		if (this.#warmCacheAbort || this.#warmCacheTimer !== null) return;
+
+		// Pick up to 15 newest non-optimistic, non-working threads.
+		const candidates = summaries
+			.filter((t) => t.id && !t.id.startsWith('opt-thr-') && t.status !== 'working')
+			.sort((a, b) => (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0))
+			.slice(0, 15);
+		if (candidates.length === 0) return;
+
+		this.#warmCacheMachine = slug;
+		// Debounce 1.5 s so initial paint and active navigation finish before background caching.
+		this.#warmCacheTimer = setTimeout(() => {
+			this.#warmCacheTimer = null;
+			const controller = new AbortController();
+			this.#warmCacheAbort = controller;
+			void (async () => {
+				try {
+					const indexed = await workspaceThreadCache.getIndexedUpdatedAtMap(slug);
+					const hostArchiveIdx = await workspaceHost.transport?.api
+						?.getArchiveIndex?.(slug, controller.signal)
+						.catch(() => null);
+					if (hostArchiveIdx) {
+						for (const [tid, ts] of Object.entries(hostArchiveIdx)) {
+							const prev = indexed.get(tid) ?? 0;
+							if (ts > prev) indexed.set(tid, ts);
+						}
+					}
+					for (const t of candidates) {
+						if (controller.signal.aborted || this.#activeMachineSlug !== slug) break;
+						const curMachine = this.#machines.find((m) => m.slug === slug);
+						if (!isMachineReachable(curMachine)) break;
+						const wantedMs = Date.parse(t.updated_at) || 0;
+						const cachedMs = indexed.get(t.id);
+						if (cachedMs !== undefined && cachedMs >= wantedMs) continue;
+						try {
+							const res = await api.getThread(slug, t.id, controller.signal);
+							if (controller.signal.aborted) break;
+							workspaceThreadCache.setDetail(res.thread);
+						} catch {
+							if (controller.signal.aborted) break;
+							// Stop on first guest/network failure so a flaky or stopping machine is not hammered.
+							break;
+						}
+						await new Promise<void>((resolve) => {
+							const pause = setTimeout(resolve, 250);
+							controller.signal.addEventListener(
+								'abort',
+								() => {
+									clearTimeout(pause);
+									resolve();
+								},
+								{ once: true }
+							);
+						});
+					}
+				} finally {
+					if (this.#warmCacheAbort === controller) {
+						this.#warmCacheAbort = null;
+						this.#warmCacheMachine = '';
+					}
+				}
+			})();
+		}, 1500);
 	}
 
 	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean {
@@ -4490,6 +4721,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#activeMachineSlug = targetMachine;
 				if (this.#usesCloudMachineSemantics()) {
 					this.#connectEventStream(targetMachine);
+					this.#scheduleActiveMachineWarmCache(
+						targetMachine,
+						this.#threads.filter((t) => t.machine === targetMachine)
+					);
 				}
 			}
 
@@ -4770,7 +5005,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
 			void this.#flushWorkspaceStatePush({ keepalive: true });
 		}
+		this.#cancelWarmCache();
 		workspaceThreadCache.flush();
+		void workspaceThreadCache.flushIndexDb();
 		this.#threadIndexPusher.dispose();
 		this.#openFileTabs = [];
 		this.#activeFileTabId = null;
@@ -4841,6 +5078,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		this.#guestFilesNotifySlugs.clear();
 		this.#guestFilesNotifyAll = false;
+		for (const timer of Object.values(this.#postWakeRetryTimers)) {
+			clearTimeout(timer);
+		}
+		this.#postWakeRetryTimers = {};
+		this.#pendingOptimisticCancels = {};
+		this.#cancelledOptimisticThreadIds = {};
+		this.#pendingWakeSubmit = null;
+		this.#prewakeSuppressedSlug = null;
 	}
 
 	// ---------- SSE & Timers ----------
@@ -5097,12 +5342,117 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
-	#noteGuestError(machine: string, err: unknown): boolean {
-		if (!machine || !api.isWorkspaceUnavailableError(err)) return false;
+	#isWithinPostWakeWindow(machine: string): boolean {
+		if (!machine) return false;
+		if (this.isMachineWaking(machine) || this.#inFlightWakes.has(machine)) return true;
+		const wokeAt = this.#lastWakeCompletedAtBySlug[machine];
+		return typeof wokeAt === 'number' && Date.now() - wokeAt <= POST_WAKE_SETTLE_WINDOW_MS;
+	}
+
+	#isPreGuestDialRefusal(machine: string, err: unknown): boolean {
+		if (!(err instanceof api.WorkspaceApiError)) return false;
+		if (
+			err.code === 'workspace_dial_failed' ||
+			err.code === 'machine_not_running' ||
+			err.code === 'upstream_unreachable'
+		) {
+			return true;
+		}
+		// Rolling-upgrade compatibility: an older api edge before I-2764 mapped
+		// transient post-wake `workspace_dial_failed` to `503 workspace_unavailable`
+		// with no `pending_base_version` before sending any request bytes.
+		if (
+			err.code === 'workspace_unavailable' &&
+			err.status === 503 &&
+			!err.pendingBaseVersion &&
+			this.#isWithinPostWakeWindow(machine) &&
+			!this.#postWakeUnavailableConfirmedBySlug[machine]
+		) {
+			return true;
+		}
+		return false;
+	}
+
+	#schedulePostWakeRecoveryProbe(
+		machine: string,
+		opts?: { confirmUnavailable?: boolean }
+	): void {
+		if (!this.#mounted || !machine) return;
+		if (machine in this.#postWakeRetryTimers) return;
+		const timer = setTimeout(() => {
+			delete this.#postWakeRetryTimers[machine];
+			if (!this.#mounted) return;
+			const cur = this.#machines.find((m) => m.slug === machine);
+			if (!cur || !isMachineReachable(cur)) return;
+			void api
+				.getAgents(machine)
+				.then((res) => {
+					delete this.#postWakeUnavailableConfirmedBySlug[machine];
+					if (this.#workspaceUnavailable?.slug === machine) {
+						this.#workspaceUnavailable = null;
+					}
+					this.#agentsFetchedAtByMachine[machine] = Date.now();
+					this.#patchResourceCache(machine, { agents: res.agents });
+					if (machine === this.#activeMachineSlug) {
+						this.#agents = res.agents;
+						if (this.#usesCloudMachineSemantics() && this.#sseStatus !== 'connected') {
+							this.#connectEventStream(machine, { force: true });
+						}
+						void this.#loadMachineResources(machine, this.#activeWorktreeOverride, {
+							force: true
+						});
+					}
+					void this.refreshThreads();
+				})
+				.catch((probeErr) => {
+					if (!this.#mounted || machine !== this.#activeMachineSlug) return;
+					if (api.isWorkspaceUnavailableError(probeErr)) {
+						if (opts?.confirmUnavailable || !this.#isWithinPostWakeWindow(machine)) {
+							this.#postWakeUnavailableConfirmedBySlug[machine] = true;
+							this.#noteGuestError(machine, probeErr, { afterRetries: true });
+						} else {
+							this.#schedulePostWakeRecoveryProbe(machine, { confirmUnavailable: true });
+						}
+					} else if (
+						probeErr instanceof api.WorkspaceApiError &&
+						probeErr.code === 'workspace_dial_failed' &&
+						this.#isWithinPostWakeWindow(machine)
+					) {
+						this.#schedulePostWakeRecoveryProbe(machine);
+					}
+				});
+		}, POST_WAKE_VERIFY_DELAY_MS);
+		this.#postWakeRetryTimers[machine] = timer;
+	}
+
+	#noteGuestError(
+		machine: string,
+		err: unknown,
+		opts?: { afterRetries?: boolean }
+	): boolean {
+		if (!machine) return false;
+		if (
+			err instanceof api.WorkspaceApiError &&
+			err.code === 'workspace_dial_failed' &&
+			this.#isWithinPostWakeWindow(machine)
+		) {
+			this.#schedulePostWakeRecoveryProbe(machine);
+			return false;
+		}
+		if (!api.isWorkspaceUnavailableError(err)) return false;
 		const pending =
 			err.pendingBaseVersion !== undefined
 				? err.pendingBaseVersion
 				: (workspaceMode.projectForSlug(machine)?.pending_base_version ?? null);
+		if (
+			!opts?.afterRetries &&
+			!pending &&
+			this.#isWithinPostWakeWindow(machine) &&
+			!this.#postWakeUnavailableConfirmedBySlug[machine]
+		) {
+			this.#schedulePostWakeRecoveryProbe(machine, { confirmUnavailable: true });
+			return true;
+		}
 		this.#workspaceUnavailable = { slug: machine, pendingBaseVersion: pending };
 		this.#error = null;
 		this.#dropQueriedMachine(machine);
@@ -5141,6 +5491,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						this.#sseStatus = status;
 						if (status === 'connected') {
 							this.#stopFallbackTimer();
+							if (
+								this.#activeMachineSlug === target &&
+								this.#activeThread &&
+								!this.#activeThread.id.startsWith('opt-thr-') &&
+								(this.#activeThread.status === 'working' ||
+									this.#activeThread.turns.some((t) => t.streaming))
+							) {
+								void this.refreshActiveThread();
+							}
 						} else {
 							const cur = this.#machines.find((m) => m.slug === target);
 							if (isMachineReachable(cur) && this.#workspaceUnavailable?.slug !== target) {
@@ -5356,8 +5715,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			case 'thread.updated': {
 				this.#flushPendingDeltas();
-				const payload = event.payload;
-				if (isObject(payload) && typeof payload.id === 'string') {
+				const rawPayload = event.payload;
+				if (isObject(rawPayload) && typeof rawPayload.id === 'string') {
+					// In hosted mode, the guest daemon may report its internal slug rather than
+					// the cloud project slug that the SSE stream targets. Normalize machine here
+					// the same way goal.updated does so worker summaries never split-brain (I-2768).
+					const sseMachine =
+						this.#usesCloudMachineSemantics() && this.#sseMachineSlug
+							? this.#sseMachineSlug
+							: undefined;
+					const payload = sseMachine ? { ...rawPayload, machine: sseMachine } : rawPayload;
 					const prevSummary = this.#threads.find(
 						(t) => t.id === payload.id && (!payload.machine || t.machine === payload.machine)
 					);
@@ -6621,12 +6988,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	#setWakingSlug(slug: string, tier: 'paused' | 'frozen' | 'stopped' | null): void {
 		if (tier === null) {
-			if (!(slug in this.#wakingSlugs)) return;
-			const next = { ...this.#wakingSlugs };
-			delete next[slug];
-			this.#wakingSlugs = next;
+			if (slug in this.#wakingSlugs) {
+				const next = { ...this.#wakingSlugs };
+				delete next[slug];
+				this.#wakingSlugs = next;
+			}
+			if (slug in this.#wakingStartedAtBySlug) {
+				const nextStarted = { ...this.#wakingStartedAtBySlug };
+				delete nextStarted[slug];
+				this.#wakingStartedAtBySlug = nextStarted;
+			}
 		} else {
 			this.#wakingSlugs = { ...this.#wakingSlugs, [slug]: tier };
+			if (!(slug in this.#wakingStartedAtBySlug)) {
+				this.#wakingStartedAtBySlug = { ...this.#wakingStartedAtBySlug, [slug]: Date.now() };
+			}
 		}
 	}
 
@@ -6644,6 +7020,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			.runLifecycle(machine, action, undefined, opts)
 			.then(({ machine: updated }) => {
 				this.#upsertMachine(updated);
+				if (updated.state === 'running' && !updated.resting) {
+					this.#lastWakeCompletedAtBySlug[machine] = Date.now();
+					delete this.#postWakeUnavailableConfirmedBySlug[machine];
+					if (this.#prewakeSuppressedSlug === machine) {
+						this.#prewakeSuppressedSlug = null;
+					}
+				}
 				return updated;
 			})
 			.finally(() => {
@@ -6690,15 +7073,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else {
 			this.#activeThread = undefined;
 			this.#activeThreadFromCache = false;
-			void workspaceThreadCache.getDetailAsync(machine, threadId).then((fromIdb) => {
+			const archivedPromise = workspaceHost.transport?.api
+				?.getArchivedThread?.(machine, threadId)
+				.catch(() => null);
+			void Promise.resolve(archivedPromise).then(async (hostArchived) => {
+				const resolved = hostArchived
+					? { detail: hostArchived.thread }
+					: await workspaceThreadCache.getDetailAsync(machine, threadId);
 				if (
-					fromIdb &&
+					resolved &&
 					this.#navSeq === navSeq &&
 					this.#activeMachineSlug === machine &&
 					this.#activeThreadId === threadId &&
 					!this.#activeThread
 				) {
-					this.#setActiveThreadDetail(fromIdb.detail, true);
+					this.#setActiveThreadDetail(resolved.detail, true);
 				}
 			});
 		}
@@ -6731,8 +7120,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			// Reconcile the woken machine's live thread list right away, even if the user switched away.
 			const keysBeforeList = this.#savedThreadKeys();
-			const listPromise = api
-				.listThreads({ machine })
+			const listPromise = this.#callGuestWithWakeRecovery(machine, () =>
+				api.listThreads({ machine })
+			)
 				.then((res) => {
 					const authoritative =
 						res.queried_machines !== undefined
@@ -6742,7 +7132,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						this.#dropQueriedMachine(machine);
 						return this.#threads.filter((t) => t.machine === machine);
 					}
-					const others = this.#threads.filter((t) => t.machine !== machine);
+					const others = this.#threads.filter(
+						(t) => t.machine !== machine || t.id.startsWith('opt-thr-')
+					);
 					workspaceThreadCache.replaceMachineSummaries(machine, res.threads);
 					this.#threads = sortThreads([...others, ...res.threads], this.#activeThreadId);
 					this.#noteGoneThreads(keysBeforeList, res.threads, [machine]);
@@ -6771,7 +7163,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			});
 
 			try {
-				const res = await api.getThread(machine, threadId);
+				const res = await this.#callGuestWithWakeRecovery(machine, () =>
+					api.getThread(machine, threadId)
+				);
 				if (navSeq !== this.#navSeq) return;
 				this.#wakingState = null;
 				this.#wakeError = null;
@@ -6827,15 +7221,35 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	async #dispatchPendingWakeSubmit(pending: PendingWakeSubmit): Promise<void> {
+		if (pending.kind === 'createThread') {
+			await this.createThread(pending.opts);
+			return;
+		}
+		await this.sendMessage(pending.text, pending.opts, pending.target);
+	}
+
 	async retryWake(): Promise<void> {
 		const failed = this.#wakeError;
 		if (!failed) return;
+		const pending =
+			this.#pendingWakeSubmit?.machine === failed.slug ? this.#pendingWakeSubmit : null;
+		this.#pendingWakeSubmit = null;
+		this.#prewakeSuppressedSlug = null;
 		this.#wakeError = null;
 		const navSeq = ++this.#navSeq;
 		if (failed.threadId) {
 			await this.#wakeAndOpenThread(failed.slug, failed.threadId, navSeq);
 		} else {
-			await this.runLifecycle(failed.slug, failed.action ?? (failed.tier === 'stopped' ? 'start' : 'wake'));
+			await this.runLifecycle(
+				failed.slug,
+				failed.action ?? (failed.tier === 'stopped' ? 'start' : 'wake'),
+				undefined,
+				pending ? { forCompose: true } : undefined
+			);
+		}
+		if (pending && navSeq === this.#navSeq && !this.#wakeError) {
+			await this.#dispatchPendingWakeSubmit(pending);
 		}
 	}
 
@@ -6846,6 +7260,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async swapFreezeAndOpen(victimIds: string[], victimSlugs: string[]): Promise<void> {
 		const failed = this.#wakeError;
 		if (!failed || victimIds.length === 0) return;
+		const pending =
+			this.#pendingWakeSubmit?.machine === failed.slug ? this.#pendingWakeSubmit : null;
+		this.#pendingWakeSubmit = null;
+		this.#prewakeSuppressedSlug = null;
 		const action = failed.action ?? (failed.tier === 'stopped' ? 'start' : 'wake');
 		const navSeq = ++this.#navSeq;
 		this.#wakeError = null;
@@ -6861,7 +7279,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		};
 		try {
 			await this.runLifecycle(failed.slug, action, undefined, {
-				swapFreezeProjectIds: victimIds
+				swapFreezeProjectIds: victimIds,
+				forCompose: Boolean(pending)
 			});
 			if (navSeq !== this.#navSeq) return;
 			this.#wakingState = null;
@@ -6872,9 +7291,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (failed.threadId) {
 				await this.selectThread(failed.slug, failed.threadId, { skipMachineResources: true });
 			}
+			if (pending && navSeq === this.#navSeq && !this.#wakeError) {
+				await this.#dispatchPendingWakeSubmit(pending);
+			}
 		} catch (err) {
 			if (navSeq !== this.#navSeq) return;
 			this.#wakingState = null;
+			this.#pendingWakeSubmit = pending;
 			const message = err instanceof Error ? err.message : `Failed to swap to ${failed.slug}`;
 			const code =
 				err instanceof ApiError || err instanceof api.WorkspaceApiError ? err.code : undefined;
@@ -6897,6 +7320,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const currentSlug = this.#wakingState?.slug ?? this.#wakeError?.slug ?? this.#activeMachineSlug;
 		this.#wakingState = null;
 		this.#wakeError = null;
+		this.#pendingWakeSubmit = null;
 		const fallbackMachine = this.#machines.find(
 			(m) => m.slug !== currentSlug && isMachineReachable(m)
 		);
@@ -6910,6 +7334,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async selectMachine(slug: string, opts?: { preserveDraft?: boolean }): Promise<void> {
 		if (!slug) return;
 		++this.#navSeq;
+		this.#pendingWakeSubmit = null;
+		this.#prewakeSuppressedSlug = null;
 		const changed = slug !== this.#activeMachineSlug;
 		if (changed) {
 			this.#goalListOpen = false;
@@ -6932,6 +7358,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(slug);
+				this.#cancelWarmCache();
+				this.#scheduleActiveMachineWarmCache(
+					slug,
+					this.#threads.filter((t) => t.machine === slug)
+				);
 			}
 		}
 
@@ -6987,6 +7418,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	): Promise<void> {
 		if (!machine || !threadId) return;
+		this.#pendingWakeSubmit = null;
 		this.#draftTargetGroupId = null;
 		// A thread takes the centre from the list of all goals, restoring its per-goal view mode (UX-1).
 		this.#goalListOpen = false;
@@ -7043,6 +7475,72 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			await this.#wakeAndOpenThread(machine, threadId, navSeq, {
 				preserveSurface: opts?.preserveSurface
 			});
+			return;
+		}
+
+		// Stopped machine: open the locally cached thread read-only without
+		// starting the VM (DECISIONS I-2765). If no body is saved locally, show
+		// the stopped-thread card with an explicit Start button instead of
+		// sending a failing 409 request.
+		if (
+			this.#usesCloudMachineSemantics() &&
+			targetMachineObj &&
+			(targetMachineObj.state === 'stopped' || targetMachineObj.state === 'destroyed')
+		) {
+			const machineChanged = machine !== this.#activeMachineSlug;
+			if (machineChanged) {
+				this.#cancelWarmCache();
+				this.#resetFileViewerForMachineSwitch();
+				this.#resetRelayForMachineSwitch();
+				if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== machine) {
+					this.#workspaceUnavailable = null;
+				}
+			}
+			this.#draftNewThread = false;
+			if (!opts?.preserveSurface) {
+				this.#findInThreadOpen = false;
+				this.#inspectorFullWidth = false;
+			}
+			this.#wakingState = null;
+			this.#wakeError = null;
+			this.#error = null;
+			this.#activeMachineSlug = machine;
+			this.#activeThreadId = threadId;
+			if (!opts?.preserveSurface) this.#restoreSideThreadFor(machine, threadId);
+			this.#scheduleComposerAttachmentHydration();
+			this.#selectedCheckpointOrdinal = null;
+			this.#clearSettledAttachmentsForThread(machine, threadId);
+			if (isMobileViewport() && !opts?.preserveSurface) {
+				this.#mobileTab = 'chat';
+				this.#mobileFileOpen = false;
+			}
+
+			const syncCached = workspaceThreadCache.getDetail(machine, threadId);
+			if (syncCached) {
+				this.#setActiveThreadDetail(syncCached.detail, true);
+				this.#loadingThread = false;
+			} else {
+				this.#activeThread = undefined;
+				this.#activeThreadFromCache = false;
+				this.#loadingThread = true;
+				const hostArchived = await workspaceHost.transport?.api
+					?.getArchivedThread?.(machine, threadId)
+					.catch(() => null);
+				const asyncCached = hostArchived
+					? { detail: hostArchived.thread, cachedAt: Date.now(), source: 'storage' as const }
+					: await workspaceThreadCache.getDetailAsync(machine, threadId);
+				if (
+					navSeq === this.#navSeq &&
+					this.#activeMachineSlug === machine &&
+					this.#activeThreadId === threadId
+				) {
+					if (asyncCached) {
+						this.#setActiveThreadDetail(asyncCached.detail, true);
+					}
+					this.#loadingThread = false;
+				}
+			}
+			void this.#loadMachineResources(machine);
 			return;
 		}
 
@@ -7141,11 +7639,26 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					pruneLastOpenThread(machine, threadId);
 				}
 				if (err instanceof api.WorkspaceApiError && err.code === 'machine_not_running') {
-					// Machine paused/froze between fleet refresh and click: refresh fleet and wake seamlessly.
+					// Machine paused/froze/stopped between fleet refresh and click: refresh fleet.
 					await this.refreshFleet();
 					const refreshed = this.#machines.find((m) => m.slug === machine);
 					if (refreshed && refreshed.state === 'running' && refreshed.resting) {
 						await this.#wakeAndOpenThread(machine, threadId, navSeq);
+						return;
+					}
+					if (refreshed && (refreshed.state === 'stopped' || refreshed.state === 'destroyed')) {
+						if (!cached) {
+							const asyncCached = await workspaceThreadCache.getDetailAsync(machine, threadId);
+							if (
+								asyncCached &&
+								seq === this.#threadLoadSeq &&
+								navSeq === this.#navSeq &&
+								this.#activeMachineSlug === machine &&
+								this.#activeThreadId === threadId
+							) {
+								this.#setActiveThreadDetail(asyncCached.detail, true);
+							}
+						}
 						return;
 					}
 				}
@@ -7195,6 +7708,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		opts?: { groupId?: string | null; preserveSurface?: boolean }
 	): void {
 		++this.#navSeq;
+		this.#pendingWakeSubmit = null;
+		this.#prewakeSuppressedSlug = null;
 		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
 		this.#goalListOpen = false;
 		this.#goalLog = false;
@@ -7241,9 +7756,83 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (mObj.state === 'stopped' || mObj.state === 'destroyed') {
 			throw new Error('Start the machine before sending a message.');
 		}
-		if (mObj.state === 'running' && mObj.resting) {
-			await this.runLifecycle(machine, 'wake');
+		if ((mObj.state === 'running' && mObj.resting) || this.#inFlightWakes.has(machine)) {
+			await this.runLifecycle(machine, 'wake', undefined, { forCompose: true });
 		}
+	}
+
+	async #awaitWithCancelKey<T>(cancelKey: string, work: () => Promise<T>): Promise<T> {
+		let rejectCancel!: (err: Error) => void;
+		const cancelPromise = new Promise<never>((_, reject) => {
+			rejectCancel = reject;
+		});
+		const onCancel = () => {
+			rejectCancel(new OptimisticSendCancelledError());
+		};
+		this.#pendingOptimisticCancels[cancelKey] = onCancel;
+		try {
+			return await Promise.race([work(), cancelPromise]);
+		} finally {
+			if (this.#pendingOptimisticCancels[cancelKey] === onCancel) {
+				delete this.#pendingOptimisticCancels[cancelKey];
+			}
+		}
+	}
+
+	async #callGuestWithWakeRecovery<T>(
+		machine: string,
+		fn: () => Promise<T>,
+		opts?: { cancelKey?: string }
+	): Promise<T> {
+		if (opts?.cancelKey) {
+			await this.#awaitWithCancelKey(opts.cancelKey, () => this.#ensureHostedMachineAwake(machine));
+		} else {
+			await this.#ensureHostedMachineAwake(machine);
+		}
+
+		let wokeOnStale = false;
+		for (let attempt = 0; attempt <= POST_WAKE_RETRY_DELAYS_MS.length; attempt++) {
+			try {
+				return await fn();
+			} catch (err) {
+				if (
+					this.#usesCloudMachineSemantics() &&
+					!wokeOnStale &&
+					err instanceof api.WorkspaceApiError &&
+					err.code === 'machine_not_running'
+				) {
+					await this.refreshFleet({ passive: true });
+					const refreshed = this.#machines.find((m) => m.slug === machine);
+					if (refreshed && refreshed.state === 'running' && refreshed.resting) {
+						wokeOnStale = true;
+						if (opts?.cancelKey) {
+							await this.#awaitWithCancelKey(opts.cancelKey, () =>
+								this.#ensureHostedMachineAwake(machine)
+							);
+						} else {
+							await this.#ensureHostedMachineAwake(machine);
+						}
+						continue;
+					}
+				}
+				if (
+					attempt < POST_WAKE_RETRY_DELAYS_MS.length &&
+					this.#isWithinPostWakeWindow(machine) &&
+					this.#isPreGuestDialRefusal(machine, err)
+				) {
+					const delayMs = POST_WAKE_RETRY_DELAYS_MS[attempt];
+					const waitStep = () => new Promise<void>((r) => setTimeout(r, delayMs));
+					if (opts?.cancelKey) {
+						await this.#awaitWithCancelKey(opts.cancelKey, waitStep);
+					} else {
+						await waitStep();
+					}
+					continue;
+				}
+				throw err;
+			}
+		}
+		return await fn();
 	}
 
 	async createMachine(body: CreateMachineRequest): Promise<Machine> {
@@ -7425,18 +8014,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const tempDraftKey = `${machine}::${tempThreadId}`;
 		const endSending = this.#beginSending(tempDraftKey);
 		try {
-			await this.#ensureHostedMachineAwake(machine);
-			const { thread } = await api.createThread(machine, {
-				title: opts?.title,
-				agent,
-				model,
-				effort,
-				worktree,
-				access_mode: accessMode,
-				prompt: trimmedPrompt,
-				mentions: opts?.mentions && opts.mentions.length > 0 ? opts.mentions : undefined,
-				attachments: attachments.length > 0 ? attachments : undefined
-			});
+			const { thread } = await this.#callGuestWithWakeRecovery(
+				machine,
+				() =>
+					api.createThread(machine, {
+						title: opts?.title,
+						agent,
+						model,
+						effort,
+						worktree,
+						access_mode: accessMode,
+						prompt: trimmedPrompt,
+						mentions: opts?.mentions && opts.mentions.length > 0 ? opts.mentions : undefined,
+						attachments: attachments.length > 0 ? attachments : undefined
+					}),
+				{ cancelKey: tempDraftKey }
+			);
+			const cancelledMidFlight = Boolean(this.#cancelledOptimisticThreadIds[tempThreadId]);
+			delete this.#cancelledOptimisticThreadIds[tempThreadId];
+			if (cancelledMidFlight) {
+				void api.cancelTurn(machine, thread.id).catch(() => {});
+			}
 			revokeAttachmentObjectUrls(prevOriginAtts);
 			revokeAttachmentObjectUrls(prevMachineAtts);
 			// Preserve any follow-up draft or attachments typed while opt-thr-N was in flight.
@@ -7464,6 +8062,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#upsertThreadSummary(extractSummary(thread));
 		} catch (err) {
+			delete this.#cancelledOptimisticThreadIds[tempThreadId];
 			if (targetGroupId) {
 				const org = this.readSidebarOrg();
 				const cleaned = assignThreadToGroup(org, tempThreadKey, null);
@@ -7473,14 +8072,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#clearDraftKey(tempDraftKey, { flush: false });
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
+			const restoredDraft = prevOriginDraft || trimmedPrompt;
 			if (this.#activeThreadId === tempThreadId) {
 				this.#draftNewThread = prevDraftNewThread;
 				this.#draftTargetGroupId = targetGroupId;
 				this.#activeMachineSlug = prevActiveMachine;
 				this.#activeThreadId = prevActiveThreadId;
 				this.#activeThread = prevActiveThread;
-				if (prevOriginDraft && !this.#draftsByKey[originDraftKey]) {
-					this.#draftsByKey = { ...this.#draftsByKey, [originDraftKey]: prevOriginDraft };
+				if (restoredDraft && !this.#draftsByKey[originDraftKey]) {
+					this.#draftsByKey = { ...this.#draftsByKey, [originDraftKey]: restoredDraft };
 				}
 				if (prevOriginAtts && prevOriginAtts.length > 0 && !this.#attachmentsByKey[originDraftKey]) {
 					this.#attachmentsByKey = {
@@ -7490,7 +8090,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				}
 				this.#scheduleDraftPersist();
 			}
-			if (!this.#noteGuestError(machine, err)) {
+			if (err instanceof OptimisticSendCancelledError) {
+				return;
+			}
+			if (this.#wakeError?.slug === machine) {
+				this.#pendingWakeSubmit = {
+					machine,
+					kind: 'createThread',
+					opts: {
+						...opts,
+						machine,
+						agent,
+						model: model || undefined,
+						effort,
+						worktree,
+						access_mode: accessMode,
+						prompt: trimmedPrompt,
+						attachments: attachments.length > 0 ? attachments : undefined
+					}
+				};
+			}
+			if (!this.#noteGuestError(machine, err, { afterRetries: true })) {
 				throw err;
 			}
 		} finally {
@@ -7640,19 +8260,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		const endSending = this.#beginSending(targetDraftKey);
 		try {
-			await this.#ensureHostedMachineAwake(machine);
-			const res = await api.sendMessage(machine, threadId, {
-				text: trimmed,
-				mode,
-				steer_or_queue:
-					(!opts?.force && !opts?.approve_plan && (mode === 'steer' || mode === 'send')) || undefined,
-				effort: opts?.effort ?? this.getEffortFor(target ? resolvedTarget : undefined),
-				mentions: opts?.mentions,
-				attachments: attachments.length > 0 ? attachments : undefined,
-				approve_plan: opts?.approve_plan,
-				next_access_mode: opts?.next_access_mode,
-				fresh_session: freshSession || undefined
-			});
+			const res = await this.#callGuestWithWakeRecovery(
+				machine,
+				() =>
+					api.sendMessage(machine, threadId, {
+						text: trimmed,
+						mode,
+						steer_or_queue:
+							(!opts?.force && !opts?.approve_plan && (mode === 'steer' || mode === 'send')) ||
+							undefined,
+						effort: opts?.effort ?? this.getEffortFor(target ? resolvedTarget : undefined),
+						mentions: opts?.mentions,
+						attachments: attachments.length > 0 ? attachments : undefined,
+						approve_plan: opts?.approve_plan,
+						next_access_mode: opts?.next_access_mode,
+						fresh_session: freshSession || undefined
+					}),
+				{ cancelKey: targetDraftKey }
+			);
 			revokeAttachmentObjectUrls(prevAttachments);
 			const currentBeforeApply = this.getThreadDetail(resolvedTarget);
 			const endedEarly =
@@ -7696,8 +8321,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#applyOptimisticThreadDetail(rolledBack);
 				this.#upsertThreadSummary(extractSummary(rolledBack));
 			}
-			if (prevDraft && !this.#draftsByKey[targetDraftKey]) {
-				this.#draftsByKey = { ...this.#draftsByKey, [targetDraftKey]: prevDraft };
+			const restoredDraft = prevDraft || trimmed;
+			if (restoredDraft && !this.#draftsByKey[targetDraftKey]) {
+				this.#draftsByKey = { ...this.#draftsByKey, [targetDraftKey]: restoredDraft };
 			}
 			if (prevAttachments && prevAttachments.length > 0 && !this.#attachmentsByKey[targetDraftKey]) {
 				this.#attachmentsByKey = {
@@ -7706,7 +8332,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				};
 			}
 			this.#scheduleDraftPersist();
-			if (!this.#noteGuestError(machine, err)) {
+			if (err instanceof OptimisticSendCancelledError) {
+				return;
+			}
+			if (this.#wakeError?.slug === machine) {
+				this.#pendingWakeSubmit = {
+					machine,
+					kind: 'sendMessage',
+					text: trimmed,
+					opts,
+					target
+				};
+			}
+			if (!this.#noteGuestError(machine, err, { afterRetries: true })) {
 				throw err;
 			}
 		} finally {
@@ -8448,7 +9086,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	async editGoal(
 		leadThreadId: string,
-		change: { text?: string; name?: string; workers?: GoalWorkers | null; context?: GoalContext | null },
+		change: {
+			text?: string;
+			name?: string;
+			workers?: GoalWorkers | null;
+			context?: GoalContext | null;
+			policy?: GoalPolicy | null;
+			steer_active?: boolean;
+		},
 		opts?: { machine?: string }
 	): Promise<Goal> {
 		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
@@ -8469,7 +9114,25 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const { machine, goal: prev } = this.#goalTarget(leadThreadId, machineHint);
 		// Shown at once; the daemon's answer carries the next revision and replaces it.
 		if (prev) {
-			goalsClient.apply({ ...prev, paused_at: paused ? nowIsoString() : undefined });
+			const nextRuntime = prev.runtime
+				? {
+						...prev.runtime,
+						phase: paused
+							? prev.runtime.working_count > 0
+								? ('draining' as const)
+								: ('held' as const)
+							: prev.runtime.working_count > 0
+								? ('running' as const)
+								: prev.runtime.phase,
+						draining_count: paused ? prev.runtime.working_count : 0,
+						held_by: paused ? ('paused' as const) : undefined
+					}
+				: undefined;
+			goalsClient.apply({
+				...prev,
+				paused_at: paused ? nowIsoString() : undefined,
+				runtime: nextRuntime
+			});
 		}
 		try {
 			await this.#ensureHostedMachineAwake(machine);
@@ -8487,6 +9150,49 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	pauseGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal> {
 		return this.#setGoalPaused(leadThreadId, true, opts?.machine);
+	}
+
+	async stopGoalAll(
+		leadThreadId: string,
+		opts?: { machine?: string }
+	): Promise<{ goal: Goal; stopped_threads: string[] }> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		const res = await api.stopGoalAll(machine, leadThreadId);
+		goalsClient.apply(res.goal);
+		return res;
+	}
+
+	async wakeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<WakeGoalResult> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		const res = await api.wakeGoal(machine, leadThreadId);
+		goalsClient.apply(res.goal);
+		return res;
+	}
+
+	async rotateGoalConductor(
+		leadThreadId: string,
+		req?: { note?: string; wake?: boolean },
+		opts?: { machine?: string }
+	): Promise<Goal> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		const goal = await api.rotateGoalConductor(machine, leadThreadId, req);
+		goalsClient.apply(goal);
+		return goal;
+	}
+
+	async runGoalCheck(
+		leadThreadId: string,
+		req: { name: string; command: string; worktree?: string },
+		opts?: { machine?: string }
+	): Promise<{ goal: Goal; check: GoalCheck }> {
+		const { machine } = this.#goalTarget(leadThreadId, opts?.machine);
+		await this.#ensureHostedMachineAwake(machine);
+		const res = await api.runGoalCheck(machine, leadThreadId, req);
+		goalsClient.apply(res.goal);
+		return res;
 	}
 
 	resumeGoal(leadThreadId: string, opts?: { machine?: string }): Promise<Goal> {
@@ -8780,11 +9486,26 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const prevThread = target ? this.getThreadDetail(target) : this.#activeThread;
 		if (!prevThread) {
 			if (!target) return;
+			const pendingCancel =
+				this.#pendingOptimisticCancels[`${target.machine}::${target.threadId}`];
+			if (pendingCancel) {
+				pendingCancel();
+				return;
+			}
+			if (target.threadId.startsWith('opt-thr-')) {
+				this.#cancelledOptimisticThreadIds[target.threadId] = true;
+				return;
+			}
 			const res = await api.cancelTurn(target.machine, target.threadId);
 			this.#applyMutationResult(res);
 			return;
 		}
 		const { machine, id } = prevThread;
+		const pendingCancel = this.#pendingOptimisticCancels[`${machine}::${id}`];
+		if (pendingCancel) {
+			pendingCancel();
+			return;
+		}
 		const resolvedTarget: ThreadTarget = { machine, threadId: id };
 		const nextTurns = (Array.isArray(prevThread.turns) ? prevThread.turns : []).map((t) =>
 			t.streaming ? { ...t, streaming: false } : t
@@ -8798,6 +9519,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#applyOptimisticThreadDetail(optimistic);
 		this.#cancelledByOwner = { machine, id, at: Date.now() };
 		this.#upsertThreadSummary(extractSummary(optimistic));
+		if (id.startsWith('opt-thr-')) {
+			this.#cancelledOptimisticThreadIds[id] = true;
+			return;
+		}
 		try {
 			const res = await api.cancelTurn(machine, id);
 			this.#applyMutationResult(res);
@@ -9940,12 +10665,32 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		machine: string,
 		action: LifecycleAction,
 		keepAwake?: boolean,
-		opts?: { swapFreezeProjectIds?: string[] }
+		opts?: { swapFreezeProjectIds?: string[]; forCompose?: boolean }
 	): Promise<void> {
 		this.#activeLifecycleCount += 1;
 		this.#syncFleetPollTimer();
 		if (action === 'stop' || action === 'freeze' || action === 'pause') {
+			if (this.#warmCacheMachine === machine) {
+				this.#cancelWarmCache();
+			}
+			// Persist the active thread and flush the account thread-title index
+			// while the machine is still running so stopped-machine search keeps
+			// the latest titles and messages (DECISIONS I-2765).
+			if (this.#activeThread && this.#activeThread.machine === machine) {
+				workspaceThreadCache.setDetail(this.#activeThread, { persistPreview: true });
+			}
+			workspaceThreadCache.flush();
+			await workspaceThreadCache.flushIndexDb().catch(() => {});
+			if (action === 'stop' || action === 'freeze') {
+				this.#noteLiveThreadIndex(machine, true);
+				await this.#threadIndexPusher.flush().catch(() => {});
+			}
 			this.#dropQueriedMachine(machine);
+		}
+		if ((action === 'wake' || action === 'start') && !opts?.forCompose) {
+			if (this.#prewakeSuppressedSlug === machine) {
+				this.#prewakeSuppressedSlug = null;
+			}
 		}
 		let updated: Machine;
 		try {
@@ -9965,11 +10710,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#upsertMachine(updated);
 			}
 		} catch (err) {
+			if ((action === 'wake' || action === 'start') && opts?.forCompose) {
+				this.#prewakeSuppressedSlug = machine;
+			}
 			// Surface plan_limit / host_busy refusals from manual Wake/Start clicks
 			// inline via #wakeError so Workspace offers Freeze-on-Swap (DECISIONS I-2581).
 			if (
 				(action === 'wake' || action === 'start') &&
-				(isMemoryLimitError(err) || isHostBusyError(err))
+				(isMemoryLimitError(err) || isHostBusyError(err)) &&
+				(!opts?.forCompose || this.#activeMachineSlug === machine)
 			) {
 				const cur = this.#machines.find((m) => m.slug === machine);
 				const tier = restingTierOf(cur) ?? (action === 'start' ? 'stopped' : 'paused');
@@ -10016,8 +10765,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				});
 				const listStartedAt = Date.now();
 				const keysBeforeList = this.#savedThreadKeys();
-				void api
-					.listThreads({ machine })
+				void this.#callGuestWithWakeRecovery(machine, () => api.listThreads({ machine }))
 					.then((res) => {
 						const authoritative =
 							res.queried_machines !== undefined
@@ -10077,9 +10825,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						return mergedMachineThreads;
 					})
 					.then((machineThreads) => {
+						// When starting/waking a machine while already viewing one of its cached
+						// or uncached stopped threads, load that thread live now that the VM is up.
+						if (
+							(action === 'wake' || action === 'start') &&
+							machine === this.#activeMachineSlug &&
+							!this.#draftNewThread &&
+							this.#activeThreadId
+						) {
+							void this.selectThread(machine, this.#activeThreadId, {
+								skipMachineResources: true,
+								preserveSurface: true
+							});
+							return;
+						}
 						// When manually waking a resting machine with no prompt typed yet, land in its
 						// most recent unsettled thread rather than leaving the user on an empty draft.
 						if (
+							!opts?.forCompose &&
 							(action === 'wake' || action === 'start') &&
 							machine === this.#activeMachineSlug &&
 							this.#draftNewThread &&
@@ -10465,9 +11228,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#machines = res.machines;
 				const usesCloud = this.#usesCloudMachineSemantics();
 				this.#pruneQueriedMachinesToAwake();
+				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for bounded map pruning
+				const liveSlugSet = new Set(res.machines.map((m) => m.slug));
+				for (const k of Object.keys(this.#lastWakeCompletedAtBySlug)) {
+					if (!liveSlugSet.has(k)) delete this.#lastWakeCompletedAtBySlug[k];
+				}
+				for (const k of Object.keys(this.#postWakeUnavailableConfirmedBySlug)) {
+					if (!liveSlugSet.has(k)) delete this.#postWakeUnavailableConfirmedBySlug[k];
+				}
 				if (usesCloud) {
-					// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
-					workspaceThreadCache.pruneMachines(new Set(res.machines.map((m) => m.slug)));
+					workspaceThreadCache.pruneMachines(liveSlugSet);
 				}
 				if (this.#isWorkspaceStateSyncEnabled()) {
 					void this.syncWorkspaceState({ passive: true });
@@ -10555,6 +11325,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		try {
 			const res = await api.listThreads();
 			this.#applyMergedThreads(keysBeforeList, res.threads, res.queried_machines);
+			if (Array.isArray(res.queried_machines)) {
+				for (const m of this.#machines) {
+					if (
+						isMachineReachable(m) &&
+						!res.queried_machines.includes(m.slug) &&
+						this.#isWithinPostWakeWindow(m.slug)
+					) {
+						this.#schedulePostWakeRecoveryProbe(m.slug);
+					}
+				}
+			}
 		} catch {
 			// A failed /threads fetch cannot confirm any machine's live thread list.
 			this.#replaceQueriedMachines([]);
@@ -10567,6 +11348,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return;
 		}
 		if (!this.#activeMachineSlug || !this.#activeThreadId) return;
+		if (this.#activeThreadId.startsWith('opt-thr-')) return;
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
 			const res = await api.getThread(this.#activeMachineSlug, this.#activeThreadId);
@@ -10601,7 +11383,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return;
 		}
 		const { machine, threadId } = target;
-		if (!machine || !threadId) return;
+		if (!machine || !threadId || threadId.startsWith('opt-thr-')) return;
 		const machineObj = this.#machines.find((m) => m.slug === machine);
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) return;
 		try {

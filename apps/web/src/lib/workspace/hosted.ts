@@ -317,8 +317,13 @@ export function mapApiTriggerToWorkspaceTrigger(t: ApiTrigger): TriggerDef {
 		name: t.name,
 		kind: t.kind === 'route' ? 'webhook' : 'schedule',
 		spec: t.spec ?? t.route?.name ?? '',
+		zone: t.zone,
+		next_at: t.next_at,
 		agent: normalizeAgentKind(t.agent),
 		enabled: t.enabled,
+		headless: t.headless,
+		allow_start: t.allow_start,
+		stop_after: t.stop_after,
 		last_run: t.last_run ? mapApiTriggerRunToWorkspaceRun(t.last_run) : undefined
 	};
 }
@@ -329,19 +334,26 @@ export function mapApiTriggerRunToWorkspaceRun(r: ApiTriggerRun): TriggerRun {
 			? 'ok'
 			: r.state === 'failed' || r.state === 'timeout'
 				? 'error'
-				: 'running';
+				: r.state === 'skipped'
+					? 'skipped'
+					: 'running';
 	let durationMs: number | undefined;
 	if (r.started_at && r.finished_at) {
 		const diff = Date.parse(r.finished_at) - Date.parse(r.started_at);
 		if (Number.isFinite(diff) && diff >= 0) durationMs = diff;
 	}
+	const threadId = r.window?.startsWith('ws:') ? r.window.slice(3) : undefined;
 	return {
 		id: r.run_id,
 		trigger_id: r.trigger_id ?? r.trigger,
 		trigger_name: r.trigger,
 		status,
 		started_at: r.started_at ?? r.created_at,
-		duration_ms: durationMs
+		duration_ms: durationMs,
+		thread_id: threadId,
+		window: r.window,
+		summary: r.summary,
+		reason: r.reason
 	};
 }
 
@@ -396,7 +408,7 @@ export function clearControlPlaneCaches(): void {
 	lastBrowserView = null;
 }
 
-function rememberHostedTriggers(machineSlug: string, triggers: readonly ApiTrigger[]): void {
+export function rememberHostedTriggers(machineSlug: string, triggers: readonly ApiTrigger[]): void {
 	const byId = new Map<string, ApiTrigger>();
 	for (const t of triggers) {
 		byId.set(t.trigger_id, t);

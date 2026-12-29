@@ -3,7 +3,9 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import { previewMenu, previewPortMenu } from '$lib/workspace/inspectorContextMenus';
 	import {
 		NON_HTTP_PREVIEW_PORTS,
 		filterPreviewablePorts,
@@ -259,6 +261,8 @@
 
 	function handleWindowPointerDown(e: PointerEvent): void {
 		if (!(e.target instanceof Node)) return;
+		// A press on the context menu of a port row is a press on the picker.
+		if (e.target instanceof Element && e.target.closest('[data-ws-ctx]')) return;
 		if (portMenuOpen && portAnchorEl && !portAnchorEl.contains(e.target)) {
 			portMenuOpen = false;
 		}
@@ -407,6 +411,46 @@
 	}
 
 	let refreshingPorts = $state<boolean>(false);
+
+	/** The pane head and the margins around the frame. The framed app answers inside the frame. */
+	function paneMenu(): ContextMenuInput[] {
+		portMenuOpen = false;
+		moreOpen = false;
+		const port = activePortNum;
+		const targetUrl = externalPreviewUrl ?? previewUrl;
+		return previewMenu(
+			{
+				live: hasLivePreview,
+				canOpenExternal: Boolean(targetUrl),
+				capturing,
+				reloadDisabled: isResting || isStopped || refreshingPorts,
+				viewport: effectiveViewport,
+				canStop: Boolean(canStopPorts && port !== null && activePortObj?.can_stop),
+				stopping: stoppingPort !== null
+			},
+			{
+				reload: () => retryPreview(),
+				openExternal: () => {
+					if (targetUrl) return workspaceHost.openExternal(targetUrl);
+				},
+				askWithScreenshot: () => askAgentAboutPreview(),
+				setViewport: (v) => (viewport = v),
+				openBrowser: switchToBrowser,
+				stop: () => {
+					if (port !== null) return handleStopPort(port);
+				}
+			}
+		);
+	}
+
+	function portRowMenu(p: ListeningPort): ContextMenuInput[] | null {
+		const port = p.port;
+		return previewPortMenu(
+			port,
+			{ canStop: Boolean(canStopPorts && p.can_stop), stopping: stoppingPort !== null },
+			{ open: () => selectDetectedPort(port), stop: () => handleStopPort(port) }
+		);
+	}
 
 	async function refreshPortsNow(): Promise<void> {
 		if (refreshingPorts) return;
@@ -663,6 +707,7 @@
 					role="dialog"
 					tabindex="-1"
 					aria-label="Choose or open preview port"
+					use:contextMenuTarget={() => 'native'}
 					onkeydown={(e) => {
 						if (e.key === 'Escape') {
 							e.stopPropagation();
@@ -716,6 +761,7 @@
 									class="ws-port-row"
 									class:is-selected={selected}
 									class:is-quiet={!p.http_ok}
+									use:contextMenuTarget={{ label: 'Port actions', build: () => portRowMenu(p) }}
 								>
 									<button
 										type="button"
@@ -821,139 +867,141 @@
 
 <section class="ws-preview-root" aria-label="App preview" bind:this={rootEl}>
 	{#if !isMobile}
-		<InspectorHead {fullWidth} {onToggleFullWidth} {onClose}>
-			{#snippet left()}
-				{@render portPicker(compactToolbar)}
-			{/snippet}
-			{#snippet actions()}
-				{#if hasLivePreview && !compactToolbar}
-					<SegmentedControl
-						size="sm"
-						role="group"
-						ariaLabel="Viewport size"
-						value={effectiveViewport}
-						options={VIEWPORT_OPTIONS}
-						onchange={(v) => (viewport = v)}
-					/>
-				{/if}
+		<div class="ws-preview-head" use:contextMenuTarget={{ label: 'Preview', build: paneMenu }}>
+			<InspectorHead {fullWidth} {onToggleFullWidth} {onClose}>
+				{#snippet left()}
+					{@render portPicker(compactToolbar)}
+				{/snippet}
+				{#snippet actions()}
+					{#if hasLivePreview && !compactToolbar}
+						<SegmentedControl
+							size="sm"
+							role="group"
+							ariaLabel="Viewport size"
+							value={effectiveViewport}
+							options={VIEWPORT_OPTIONS}
+							onchange={(v) => (viewport = v)}
+						/>
+					{/if}
 
-				{#if hasLivePreview}
-					<button
-						type="button"
-						class="ws-head-btn ws-interactive"
-						disabled={capturing}
-						aria-busy={capturing}
-						aria-label={capturing ? 'Capturing screenshot' : 'Capture screenshot and ask agent'}
-						onclick={() => void askAgentAboutPreview()}
-						title="Capture screenshot and ask agent"
-					>
-						{#if capturing}
-							<WorkMark size={14} />
-						{:else}
-							<Icons name="camera" size={14} />
-						{/if}
-					</button>
-				{/if}
-
-				<button
-					type="button"
-					class="ws-head-btn ws-interactive"
-					title={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
-					aria-label={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
-					disabled={isResting || isStopped || refreshingPorts}
-					onclick={() => void retryPreview()}
-				>
-					{@render reloadGlyph()}
-				</button>
-
-				{#if hasLivePreview && previewUrl && !compactToolbar}
-					<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
-					<a
-						class="ws-head-btn ws-interactive"
-						href={externalPreviewUrl ?? previewUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						title="Open in new tab"
-						aria-label="Open preview in new tab"
-						onclick={handleOpenExternalPreview}
-					>
-						<Icons name="external" size={14} />
-					</a>
-					<!-- eslint-enable svelte/no-navigation-without-resolve -->
-				{/if}
-
-				{#if hasLivePreview && compactToolbar}
-					<div class="ws-more-anchor" bind:this={moreAnchorEl}>
+					{#if hasLivePreview}
 						<button
 							type="button"
 							class="ws-head-btn ws-interactive"
-							class:is-on={moreOpen}
-							aria-haspopup="menu"
-							aria-expanded={moreOpen}
-							aria-label="More preview actions"
-							title="More"
-							onclick={() => (moreOpen = !moreOpen)}
+							disabled={capturing}
+							aria-busy={capturing}
+							aria-label={capturing ? 'Capturing screenshot' : 'Capture screenshot and ask agent'}
+							onclick={() => void askAgentAboutPreview()}
+							title="Capture screenshot and ask agent"
 						>
-							<Icons name="more" size={14} />
+							{#if capturing}
+								<WorkMark size={14} />
+							{:else}
+								<Icons name="camera" size={14} />
+							{/if}
 						</button>
-						{#if moreOpen}
-							<div
-								class="ws-more-pop"
-								role="menu"
-								tabindex="-1"
-								aria-label="Preview actions"
-								onkeydown={(e) => {
-									if (e.key === 'Escape') {
-										e.stopPropagation();
-										moreOpen = false;
-									}
-								}}
+					{/if}
+
+					<button
+						type="button"
+						class="ws-head-btn ws-interactive"
+						title={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+						aria-label={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+						disabled={isResting || isStopped || refreshingPorts}
+						onclick={() => void retryPreview()}
+					>
+						{@render reloadGlyph()}
+					</button>
+
+					{#if hasLivePreview && previewUrl && !compactToolbar}
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
+						<a
+							class="ws-head-btn ws-interactive"
+							href={externalPreviewUrl ?? previewUrl}
+							target="_blank"
+							rel="noopener noreferrer"
+							title="Open in new tab"
+							aria-label="Open preview in new tab"
+							onclick={handleOpenExternalPreview}
+						>
+							<Icons name="external" size={14} />
+						</a>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					{/if}
+
+					{#if hasLivePreview && compactToolbar}
+						<div class="ws-more-anchor" bind:this={moreAnchorEl}>
+							<button
+								type="button"
+								class="ws-head-btn ws-interactive"
+								class:is-on={moreOpen}
+								aria-haspopup="menu"
+								aria-expanded={moreOpen}
+								aria-label="More preview actions"
+								title="More"
+								onclick={() => (moreOpen = !moreOpen)}
 							>
-								{#each VIEWPORT_OPTIONS as opt (opt.value)}
-									<button
-										type="button"
-										role="menuitemradio"
-										aria-checked={effectiveViewport === opt.value}
-										class="ws-more-item ws-interactive"
-										onclick={() => {
-											viewport = opt.value;
+								<Icons name="more" size={14} />
+							</button>
+							{#if moreOpen}
+								<div
+									class="ws-more-pop"
+									role="menu"
+									tabindex="-1"
+									aria-label="Preview actions"
+									onkeydown={(e) => {
+										if (e.key === 'Escape') {
+											e.stopPropagation();
 											moreOpen = false;
-										}}
-									>
-										{#if opt.icon}<Icons name={opt.icon} size={13} />{/if}
-										<span>{opt.label}</span>
-										{#if effectiveViewport === opt.value}
-											<span class="ws-more-check" aria-hidden="true">
-												<Icons name="check" size={12} />
-											</span>
-										{/if}
-									</button>
-								{/each}
-								{#if previewUrl}
-									<div class="ws-more-div" role="separator"></div>
-									<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
-									<a
-										role="menuitem"
-										class="ws-more-item ws-interactive"
-										href={externalPreviewUrl ?? previewUrl}
-										target="_blank"
-										rel="noopener noreferrer"
-										onclick={(e) => {
-											moreOpen = false;
-											handleOpenExternalPreview(e);
-										}}
-									>
-										<Icons name="external" size={13} />
-										<span>Open in new tab</span>
-									</a>
-									<!-- eslint-enable svelte/no-navigation-without-resolve -->
-								{/if}
-							</div>
-						{/if}
-					</div>
-				{/if}
-			{/snippet}
-		</InspectorHead>
+										}
+									}}
+								>
+									{#each VIEWPORT_OPTIONS as opt (opt.value)}
+										<button
+											type="button"
+											role="menuitemradio"
+											aria-checked={effectiveViewport === opt.value}
+											class="ws-more-item ws-interactive"
+											onclick={() => {
+												viewport = opt.value;
+												moreOpen = false;
+											}}
+										>
+											{#if opt.icon}<Icons name={opt.icon} size={13} />{/if}
+											<span>{opt.label}</span>
+											{#if effectiveViewport === opt.value}
+												<span class="ws-more-check" aria-hidden="true">
+													<Icons name="check" size={12} />
+												</span>
+											{/if}
+										</button>
+									{/each}
+									{#if previewUrl}
+										<div class="ws-more-div" role="separator"></div>
+										<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
+										<a
+											role="menuitem"
+											class="ws-more-item ws-interactive"
+											href={externalPreviewUrl ?? previewUrl}
+											target="_blank"
+											rel="noopener noreferrer"
+											onclick={(e) => {
+												moreOpen = false;
+												handleOpenExternalPreview(e);
+											}}
+										>
+											<Icons name="external" size={13} />
+											<span>Open in new tab</span>
+										</a>
+										<!-- eslint-enable svelte/no-navigation-without-resolve -->
+									{/if}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				{/snippet}
+			</InspectorHead>
+		</div>
 	{/if}
 
 	{#if isResting || isStopped}
@@ -1096,7 +1144,11 @@
 				</div>
 			{:else if previewUrl}
 				{@const isFill = effectiveViewport === 'fill'}
-				<div class="ws-frame-outer" class:is-fill={isFill}>
+				<div
+					class="ws-frame-outer"
+					class:is-fill={isFill}
+					use:contextMenuTarget={isMobile ? null : { label: 'Preview', build: paneMenu }}
+				>
 					{#if !isFill}
 						<div class="ws-frame-caption ws-mono ws-tabular">
 							<span>{effectiveViewport === 'desktop' ? '1440 x 900' : '390 x 844'}</span>
@@ -1133,6 +1185,11 @@
 </section>
 
 <style>
+	/* Names the head for its context menu and takes no box of its own. */
+	.ws-preview-head {
+		display: contents;
+	}
+
 	.ws-preview-root {
 		display: flex;
 		flex-direction: column;

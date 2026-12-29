@@ -32,7 +32,6 @@
 		type Proof,
 		type StepView
 	} from '$lib/workspace/goals';
-	import { GOAL_CONTINUE_PROMPT } from '$lib/workspace/goalTranscript';
 	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { goalUiKey, goalUiState, type GoalViewMode } from '$lib/workspace/goalUiState.svelte';
 	import { getWorkspacePortPreviewOpener, handleLocalhostMarkdownLink, workspaceHost } from '$lib/workspace/host';
@@ -246,9 +245,18 @@
 	onSetDecisionFilter={(filter) => goalUiState.setDecisionFilter(goal.machine, goal.lead_thread_id, filter)}
 	onScrollTopChange={(top) => goalUiState.setScrollTop(goal.machine, goal.lead_thread_id, top)}
 	onPause={() => workspaceStore.pauseGoal(goal.lead_thread_id, { machine: goal.machine })}
+	onStopAll={() => workspaceStore.stopGoalAll(goal.lead_thread_id, { machine: goal.machine })}
 	onResume={() => workspaceStore.resumeGoal(goal.lead_thread_id, { machine: goal.machine })}
 	onMarkAllDone={() => workspaceStore.openGoalAction('done', goal)}
-	onContinue={() => workspaceStore.messageLead(goal.lead_thread_id, GOAL_CONTINUE_PROMPT, { machine: goal.machine })}
+	onContinue={() => workspaceStore.wakeGoal(goal.lead_thread_id, { machine: goal.machine })}
+	onUpdatePolicy={(policy) =>
+		workspaceStore.editGoal(goal.lead_thread_id, { policy, steer_active: true }, { machine: goal.machine })}
+	onRunCheck={(chk) =>
+		workspaceStore.runGoalCheck(
+			goal.lead_thread_id,
+			{ name: chk.name, command: chk.command, worktree: chk.worktree },
+			{ machine: goal.machine }
+		)}
 	onReserve={(percent) => workspaceStore.setUsageReserve(percent)}
 	onOpenThread={(id) => void workspaceStore.selectThread(goal.machine, id)}
 	onOpenThreadSide={isWorkspaceFeatureEnabled('nestedThreadSplit')

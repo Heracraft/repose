@@ -261,10 +261,25 @@ func (s *Server) putTrigger(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	// An older guestd ignores headless and opens an interactive window,
-	// so the api refuses it there (I-1941). Turning it off is never gated.
-	if body.Headless != nil && *body.Headless {
+	// so explicit headless=true is refused there (I-1941). When omitted on
+	// a new trigger, default to non-interactive (I-2771) on bases that
+	// support it, and fall back to interactive on legacy bases.
+	headlessVal := body.Headless
+	if headlessVal != nil && *headlessVal {
 		if err := headlessGate(r.Context(), s.d.Pool, p.ID, p.Slug, p.BaseVersion); err != nil {
 			return err
+		}
+	} else if headlessVal == nil && (body.Kind != "" || body.Route != "" || body.Spec != "") {
+		if _, gerr := s.d.Triggers.Get(r.Context(), p.ID, body.Name); errors.Is(gerr, triggers.ErrNotFound) {
+			if gateErr := headlessGate(r.Context(), s.d.Pool, p.ID, p.Slug, p.BaseVersion); gateErr != nil {
+				var ae *Error
+				if errors.As(gateErr, &ae) && ae.Code == "conflict" {
+					f := false
+					headlessVal = &f
+				} else {
+					return gateErr
+				}
+			}
 		}
 	}
 	in := triggers.Input{
@@ -273,7 +288,7 @@ func (s *Server) putTrigger(w http.ResponseWriter, r *http.Request) error {
 		TimeoutS: body.TimeoutS, Concurrency: body.Concurrency,
 		Gate: body.Gate, Dedupe: body.Dedupe, Notify: body.Notify, Enabled: body.Enabled,
 		AllowStart: body.AllowStart, StopAfter: body.StopAfter, CatchUp: body.CatchUp,
-		Headless: body.Headless,
+		Headless: headlessVal,
 	}
 	t, created, err := s.d.Triggers.Put(r.Context(), u.ID, p.ID, p.Class, in)
 	if err != nil {

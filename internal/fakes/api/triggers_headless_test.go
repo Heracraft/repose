@@ -41,4 +41,17 @@ func TestTriggerHeadlessGate(t *testing.T) {
 	}
 	// agy has no one-shot form.
 	wantErr(t, call(t, f, "POST", path, tok, map[string]any{"name": "sweep", "agent": "agy"}), http.StatusBadRequest, "invalid")
+
+	// Modern base with omitted headless defaults to headless=true (I-2771),
+	// except agy which defaults to interactive (false).
+	r = call(t, f, "POST", path, tok, map[string]any{"name": "bg-default", "kind": "schedule", "spec": "daily 04:00"})
+	want(t, r, http.StatusCreated)
+	if !headless(r) {
+		t.Fatal("modern base new trigger should default to headless=true")
+	}
+	r = call(t, f, "POST", path, tok, map[string]any{"name": "agy-default", "kind": "schedule", "spec": "daily 05:00", "agent": "agy"})
+	want(t, r, http.StatusCreated)
+	if headless(r) {
+		t.Fatal("agy trigger with omitted headless should default to interactive (false)")
+	}
 }

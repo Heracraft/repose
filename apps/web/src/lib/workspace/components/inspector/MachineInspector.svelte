@@ -5,6 +5,14 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import {
+		connectorMenu,
+		machineHeaderMenu,
+		repositoryMenu,
+		snapshotMenu,
+		triggerMenu
+	} from '$lib/workspace/inspectorContextMenus';
 	import {
 		countActiveThreadsForMachine,
 		deleteScheduleDescription,
@@ -26,8 +34,14 @@
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import type {
 		AgentKind,
-		LifecycleAction
+		ConnectorGrant,
+		LifecycleAction,
+		Snapshot,
+		TriggerDef,
+		TriggerRun
 	} from '$lib/workspace/types';
+	import { buildSpec, EMPTY_FIELDS, parseSpec } from '$lib/triggerspec';
+	import { reasonSentence, runFolder } from '$lib/triggers';
 	import InspectorHead from './InspectorHead.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import MachineStatusGlyph from '../shell/MachineStatusGlyph.svelte';
@@ -274,6 +288,9 @@
 
 	// New schedule inline hairline form state (One-Surface Rule)
 	type SchedulePreset = 'every_15m' | 'hourly' | 'daily' | 'custom';
+	type ScheduleRunMode = 'background' | 'thread';
+	type ScheduleStopped = 'start' | 'start-stop' | 'skip';
+	const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 	const FALLBACK_AGENTS: readonly { kind: AgentKind; label: string }[] = [
 		{ kind: 'claude', label: 'Claude' },
 		{ kind: 'codex', label: 'Codex' },
@@ -297,6 +314,10 @@
 	let schedCustomSpec = $state<string>('');
 	let schedAgent = $state<AgentKind>('claude');
 	let schedPrompt = $state<string>('');
+	/** What the user picked; an agent with no one-shot form overrides it. */
+	let schedRunMode = $state<ScheduleRunMode>('background');
+	let schedStopped = $state<ScheduleStopped>('start');
+	let schedCustomTouched = $state<boolean>(false);
 	let schedSubmitting = $state<boolean>(false);
 	let schedMenuFor = $state<string | null>(null);
 
@@ -524,34 +545,57 @@
 		}
 	}
 
-	function formatScheduleSpec(spec: string): string {
-		const trimmed = spec.trim();
-		const daily24 = trimmed.match(/^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s+UTC$/i);
-		const daily12 = trimmed.match(/^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(AM|PM)\s+UTC$/i);
-		let h = NaN;
-		let m = NaN;
-		if (daily24) {
-			h = Number(daily24[1]);
-			m = Number(daily24[2]);
-		} else if (daily12) {
-			h = Number(daily12[1]) % 12;
-			if (daily12[3].toUpperCase() === 'PM') h += 12;
-			m = Number(daily12[2]);
+	/** A stored spec in words, with its zone when that is not the reader's own. */
+	function formatScheduleSpec(trig: TriggerDef): string {
+		const f = parseSpec(trig.spec);
+		if (!f) return trig.spec;
+		const cap = (d: string) => d.charAt(0).toUpperCase() + d.slice(1);
+		if (f.shape === 'every') return cap(trig.spec.trim());
+		const days =
+			f.shape === 'days'
+				? f.days.map(cap).join(', ')
+				: f.shape === 'monthly'
+					? `Monthly on day ${f.day}`
+					: cap(f.shape);
+		const zone = trig.zone && trig.zone !== localZone ? ` ${trig.zone}` : '';
+		return `${days} at ${f.at}${zone}`;
+	}
+
+	/**
+	 * Skipped has no status of its own in a Workspace run: it arrives as a
+	 * running one that carries a reason, which a run at work never does.
+	 */
+	function runWasSkipped(run: TriggerRun): boolean {
+		return run.status === 'skipped' || (run.status === 'running' && Boolean(run.reason));
+	}
+
+	function runStatusWord(run: TriggerRun): string {
+		if (runWasSkipped(run)) return 'Skipped';
+		if (run.status === 'ok') return 'Succeeded';
+		return run.status === 'running' ? 'Running' : 'Failed';
+	}
+
+	function runNote(run: TriggerRun): string {
+		if (run.summary) return run.summary;
+		const why = reasonSentence(run.reason);
+		return why.charAt(0).toUpperCase() + why.slice(1);
+	}
+
+	/** What a press on a trigger's last run opens, or undefined for nothing. */
+	function runTarget(trig: TriggerDef, run: TriggerRun): 'thread' | 'output' | undefined {
+		if (run.thread_id) return 'thread';
+		// Only a run that started has a window, and only a one-shot run writes its output.
+		const readable = machine?.state === 'running' && !machine.resting;
+		return trig.headless && run.window && readable ? 'output' : undefined;
+	}
+
+	function openRun(trig: TriggerDef, run: TriggerRun): void {
+		if (!slug) return;
+		if (run.thread_id) {
+			void workspaceStore.selectThread(slug, run.thread_id);
+			return;
 		}
-		if (Number.isFinite(h) && Number.isFinite(m)) {
-			const ref = new Date(Date.UTC(2026, 0, 1, h, m, 0, 0));
-			try {
-				const localStr = new Intl.DateTimeFormat(undefined, {
-					hour: 'numeric',
-					minute: '2-digit',
-					timeZoneName: 'short'
-				}).format(ref);
-				return `Daily at ${localStr}`;
-			} catch {
-				return spec;
-			}
-		}
-		return spec;
+		workspaceStore.openFile(`${runFolder(trig.name, run.id)}output`);
 	}
 
 	function formatWakeMs(ms?: number): string {
@@ -579,131 +623,55 @@
 		});
 	}
 
-	const resolvedScheduleSpec = $derived.by(() => {
-		if (schedPreset === 'every_15m') return 'every 15m';
-		if (schedPreset === 'hourly') return 'hourly';
+	const builtSpec = $derived.by((): { spec: string } | { error: string } => {
+		if (schedPreset === 'every_15m') return { spec: 'every 15m' };
+		if (schedPreset === 'hourly') return { spec: 'every 1h' };
 		if (schedPreset === 'daily') {
-			const cleanTime = /^\d{2}:\d{2}$/.test(schedDailyTime) ? schedDailyTime : '08:00';
-			return `daily ${cleanTime} UTC`;
+			return buildSpec({ ...EMPTY_FIELDS, shape: 'daily', at: schedDailyTime });
 		}
-		return schedCustomSpec.trim();
+		const fields = parseSpec(schedCustomSpec);
+		return fields
+			? buildSpec(fields)
+			: { error: 'Write it like every 2h, weekdays 09:00, mon,thu 18:30 or monthly 1 09:00.' };
 	});
 
-	function isValidCronPart(part: string, min: number, max: number): boolean {
-		const [rangePart, stepStr, ...extra] = part.split('/');
-		if (extra.length > 0 || !rangePart) return false;
-		if (stepStr !== undefined) {
-			if (!/^\d+$/.test(stepStr)) return false;
-			const step = Number(stepStr);
-			if (!Number.isInteger(step) || step < 1 || step > max) return false;
-		}
-		if (rangePart === '*') return true;
-		const [startStr, endStr, ...extraRange] = rangePart.split('-');
-		if (extraRange.length > 0 || !startStr || !/^\d+$/.test(startStr)) return false;
-		const start = Number(startStr);
-		if (start < min || start > max) return false;
-		if (endStr !== undefined) {
-			if (!/^\d+$/.test(endStr)) return false;
-			const end = Number(endStr);
-			if (end < start || end > max) return false;
-		}
-		return true;
-	}
+	const customSpecError = $derived(
+		schedPreset === 'custom' &&
+			schedCustomTouched &&
+			schedCustomSpec.trim() &&
+			'error' in builtSpec
+			? builtSpec.error
+			: ''
+	);
 
-	function isValidCronField(field: string, min: number, max: number): boolean {
-		if (!field) return false;
-		return field.split(',').every((part) => isValidCronPart(part, min, max));
-	}
-
-	function isValidScheduleSpec(raw: string): boolean {
-		const trimmed = raw.trim();
-		if (!trimmed) return false;
-
-		// Keywords supported by systemd OnCalendar & scheduler
-		if (
-			/^(?:minutely|hourly|daily|weekly|monthly|yearly|annually|quarterly|semiannually)$/i.test(
-				trimmed
-			)
-		) {
-			return true;
-		}
-
-		// Preset-style intervals: every Nm / every Nh
-		const everyMatch = /^every\s+(\d+)([mh])$/i.exec(trimmed);
-		if (everyMatch) {
-			const n = Number(everyMatch[1]);
-			const unit = everyMatch[2].toLowerCase();
-			if (unit === 'm') return n >= 1 && n <= 59;
-			return n >= 1 && n <= 24;
-		}
-
-		// daily HH:MM UTC
-		const dailyUtcMatch = /^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s+UTC$/i.exec(trimmed);
-		if (dailyUtcMatch) {
-			const h = Number(dailyUtcMatch[1]);
-			const m = Number(dailyUtcMatch[2]);
-			return h >= 0 && h <= 23 && m >= 0 && m <= 59;
-		}
-
-		// Standard 5-field cron: min hour dom month dow
-		const fields = trimmed.split(/\s+/);
-		if (fields.length === 5) {
-			return (
-				isValidCronField(fields[0], 0, 59) &&
-				isValidCronField(fields[1], 0, 23) &&
-				isValidCronField(fields[2], 1, 31) &&
-				isValidCronField(fields[3], 1, 12) &&
-				isValidCronField(fields[4], 0, 7)
-			);
-		}
-
-		// systemd OnCalendar: *:0/15, *:00, *-*-* 08:00, Mon..Fri *-*-* 09:00:00
-		const shortTimeCal = /^\*(?:\/(\d+))?:(\*|\d{1,2})(?:\/(\d+))?(?::(\*|\d{1,2})(?:\/(\d+))?)?$/.exec(
-			trimmed
-		);
-		if (shortTimeCal) {
-			const minVal = shortTimeCal[2];
-			if (minVal !== '*' && Number(minVal) > 59) return false;
-			if (shortTimeCal[3] && (Number(shortTimeCal[3]) < 1 || Number(shortTimeCal[3]) > 59)) {
-				return false;
-			}
-			const secVal = shortTimeCal[4];
-			if (secVal && secVal !== '*' && Number(secVal) > 59) return false;
-			return true;
-		}
-
-		const fullCal =
-			/^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:(?:\.\.|,)(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))*\s+)?(?:\*|\d{4})-(?:\*|\d{1,2})-(?:\*|\d{1,2})(?:\s+(\*|\d{1,2})(?:\/\d+)?:(\*|\d{1,2})(?:\/\d+)?(?::(\*|\d{1,2})(?:\/\d+)?)?)?$/i.exec(
-				trimmed
-			);
-		if (fullCal) {
-			const h = fullCal[1];
-			const m = fullCal[2];
-			const s = fullCal[3];
-			if (h && h !== '*' && Number(h) > 23) return false;
-			if (m && m !== '*' && Number(m) > 59) return false;
-			if (s && s !== '*' && Number(s) > 59) return false;
-			return true;
-		}
-
-		return false;
-	}
-
-	const customSpecError = $derived.by(() => {
-		if (schedPreset !== 'custom') return '';
-		const raw = schedCustomSpec.trim();
-		if (!raw) return '';
-		if (!isValidScheduleSpec(raw)) {
-			return 'Use 5-field cron (0 8 * * *) or OnCalendar (*:0/15, *-*-* 08:00, hourly, daily, weekly).';
-		}
-		return '';
+	/** The name the api takes: a-z, 0-9 and -, 32 at most, from what the user typed. */
+	const schedSlug = $derived(
+		schedName
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+/, '')
+			.slice(0, 32)
+			.replace(/-+$/, '')
+	);
+	// The api changes a trigger when it gets a name it has, so a repeat
+	// here would write over the one the user already made.
+	const schedNameError = $derived.by(() => {
+		if (!schedName.trim()) return '';
+		if (!schedSlug) return 'Use letters a-z or digits in the name.';
+		return triggers.some((t) => t.name === schedSlug)
+			? `You already have a trigger named ${schedSlug}.`
+			: '';
 	});
+
+	// Antigravity CLI has no one-shot form (DECISIONS I-1941, I-2771).
+	const schedThreadOnly = $derived(schedAgent === 'agy');
+	const effectiveRunMode = $derived<ScheduleRunMode>(schedThreadOnly ? 'thread' : schedRunMode);
 
 	const canSubmitSchedule = $derived(
 		Boolean(
-			schedName.trim() &&
-				resolvedScheduleSpec &&
-				!customSpecError &&
+			schedSlug &&
+				!schedNameError &&
+				'spec' in builtSpec &&
 				schedPrompt.trim() &&
 				!schedSubmitting
 		)
@@ -718,22 +686,29 @@
 	}
 
 	async function submitNewSchedule(): Promise<void> {
-		if (!slug || !canSubmitSchedule) return;
+		if (!slug || !canSubmitSchedule || !('spec' in builtSpec)) return;
 		schedSubmitting = true;
 		actionError = null;
 		try {
 			await workspaceStore.createTrigger(slug, {
-				name: schedName.trim(),
+				name: schedSlug,
 				kind: 'schedule',
-				spec: resolvedScheduleSpec,
+				spec: builtSpec.spec,
+				zone: localZone,
 				agent: schedAgent,
 				prompt: schedPrompt.trim(),
-				enabled: true
+				enabled: true,
+				headless: effectiveRunMode === 'background',
+				allow_start: schedStopped !== 'skip',
+				stop_after: schedStopped === 'start-stop'
 			});
 			schedName = '';
 			schedPrompt = '';
 			schedCustomSpec = '';
+			schedCustomTouched = false;
 			schedPreset = 'daily';
+			schedRunMode = 'background';
+			schedStopped = 'start';
 			schedFormOpen = false;
 		} catch (err) {
 			actionError = err instanceof Error ? err.message : 'Could not create schedule';
@@ -910,6 +885,152 @@
 		}
 	}
 
+	/** A folder on the machine, or the checkout's root for a repository named another way. */
+	function repoFolder(repo: string): string {
+		return repo.startsWith('/') || repo.startsWith('~') ? repo : '';
+	}
+
+	function openConnectorsPage(): void {
+		const inApp =
+			workspaceHost.kind !== 'desktop' &&
+			!workspaceHost.capabilities.externalLinks &&
+			workspaceStore.health?.mode !== 'local';
+		if (inApp) {
+			window.open(resolve('/connectors'), '_blank', 'noopener,noreferrer');
+			return;
+		}
+		void workspaceHost.openExternal(hostedDashboardUrl('/connectors'));
+	}
+
+	// The context menus. Each one first closes the "..." menus of this pane, and its red rows
+	// set pendingConfirm, as the buttons do: nothing here restarts, shuts down, restores,
+	// deletes or revokes without the dialog.
+	function closeRowMenus(): void {
+		powerMenuOpen = false;
+		schedMenuFor = null;
+		snapMenuFor = null;
+	}
+
+	function headerMenu(): ContextMenuInput[] | null {
+		closeRowMenus();
+		const m = machine;
+		if (!m) return null;
+		const target = m.slug;
+		const name = m.name || m.slug;
+		return machineHeaderMenu(
+			{
+				isLocal: isLocalHost,
+				isAwake: Boolean(isAwake),
+				isResting,
+				isStopped: Boolean(isStopped),
+				showPower: !isLocalHost && (Boolean(isAwake) || isResting || m.state === 'error'),
+				busy: busyLifecycle !== null || workspaceStore.restartingMachine,
+				wakeVerb: wakeCopy.verb
+			},
+			{
+				freeze: () => runAction('freeze', undefined, target),
+				wake: () => runAction('wake', undefined, target),
+				start: () => runAction('start', undefined, target),
+				pause: () => runAction('pause', undefined, target),
+				restart: () => {
+					pendingConfirm = { kind: 'restart', slug: target, name };
+				},
+				copySsh: () => copySshCommand(target),
+				snapshots: () => openSecondaryTab('snapshots'),
+				automations: () => openSecondaryTab('automations'),
+				shutDown: () => {
+					pendingConfirm = { kind: 'shutdown', slug: target, name };
+				}
+			}
+		);
+	}
+
+	function repoMenu(): ContextMenuInput[] | null {
+		closeRowMenus();
+		const repo = machine?.default_repo ?? '';
+		return repositoryMenu(repoFolder(repo), {
+			browse: () => workspaceStore.openFile(repoFolder(repo), { pin: true })
+		});
+	}
+
+	function connMenu(conn: ConnectorGrant): ContextMenuInput[] | null {
+		closeRowMenus();
+		const m = machine;
+		if (!m) return null;
+		const broken = conn.health === 'broken';
+		return connectorMenu(
+			{
+				broken,
+				canRevoke: !broken && !conn.standing && conn.status === 'live',
+				busy: busyRevokeId === conn.id
+			},
+			{
+				reconnect: () => {
+					reconnectHelpFor = conn.connector;
+				},
+				openConnectors: openConnectorsPage,
+				revoke: () => {
+					pendingConfirm = {
+						kind: 'revoke_grant',
+						slug: m.slug,
+						machineName: m.name || m.slug,
+						grantId: conn.id,
+						connector: conn.connector
+					};
+				}
+			}
+		);
+	}
+
+	/** A schedule can be deleted. A webhook trigger cannot. */
+	function trigMenu(trig: TriggerDef, canDelete: boolean): ContextMenuInput[] | null {
+		closeRowMenus();
+		const m = machine;
+		if (!m) return null;
+		return triggerMenu(
+			trig,
+			{
+				running: busyTriggerId === trig.id,
+				toggling: busyToggleTriggerId === trig.id,
+				deleting: busyDeleteTriggerId === trig.id
+			},
+			{
+				runNow: () => handleFireTrigger(trig.id),
+				toggleEnabled: () => toggleTriggerEnabled(trig),
+				remove: canDelete
+					? () => {
+							pendingConfirm = {
+								kind: 'delete_schedule',
+								slug: m.slug,
+								triggerId: trig.id,
+								triggerName: trig.name
+							};
+						}
+					: undefined
+			}
+		);
+	}
+
+	function snapMenu(snap: Snapshot): ContextMenuInput[] | null {
+		closeRowMenus();
+		const m = machine;
+		if (!m) return null;
+		const label = snap.label || snap.id;
+		const ask = (kind: 'restore_snapshot' | 'delete_snapshot') => {
+			pendingConfirm = {
+				kind,
+				slug: m.slug,
+				machineName: m.name || m.slug,
+				snapId: snap.id,
+				snapLabel: label
+			};
+		};
+		return snapshotMenu(
+			{ label, busy: busySnapshot === snap.id },
+			{ restore: () => ask('restore_snapshot'), remove: () => ask('delete_snapshot') }
+		);
+	}
+
 	function handleWindowClick(e: MouseEvent): void {
 		if (!(e.target instanceof Node)) return;
 		const el = e.target as HTMLElement;
@@ -1016,7 +1137,11 @@
 			{@const totalMemGb = nominalMemoryGb(machine)}
 			{@const showPowerMenuActions = !isLocalHost && (isAwake || isResting || machine.state === 'error')}
 			{@const powerBusy = busyLifecycle !== null || workspaceStore.restartingMachine}
-			<section class="mi-overview-stack" aria-label="Machine summary">
+			<section
+				class="mi-overview-stack"
+				aria-label="Machine summary"
+				use:contextMenuTarget={{ label: 'Machine actions', build: headerMenu }}
+			>
 				<div class="mi-state-summary">
 					<div class="mi-state-lead">
 						<MachineStatusGlyph {machine} snowflakeSize={12} />
@@ -1198,19 +1323,17 @@
 					</div>
 
 					{#if machine.default_repo}
-						<div class="mi-kv-row">
+						<div
+							class="mi-kv-row"
+							use:contextMenuTarget={{ label: 'Repository actions', build: repoMenu }}
+						>
 							<span class="mi-kv-k">Repository</span>
 							<button
 								type="button"
 								class="mi-kv-v mi-kv-link ws-mono ws-interactive"
 								title={`Browse ${machine.default_repo}`}
 								onclick={() => {
-									const target =
-										machine.default_repo.startsWith('/') ||
-										machine.default_repo.startsWith('~')
-											? machine.default_repo
-											: '';
-									workspaceStore.openFile(target, { pin: true });
+									workspaceStore.openFile(repoFolder(machine.default_repo), { pin: true });
 								}}
 							>
 								{formatRepoPath(machine.default_repo)}
@@ -1444,7 +1567,10 @@
 								{@const isBroken = conn.health === 'broken'}
 								{@const isReconnectOpen = isBroken && reconnectHelpFor === conn.connector}
 
-								<div class="mi-flat-row">
+								<div
+									class="mi-flat-row"
+									use:contextMenuTarget={{ label: 'Connector actions', build: () => connMenu(conn) }}
+								>
 									<div class="mi-row-main">
 										<div class="mi-row-info">
 											<span class="mi-row-name ws-mono">{conn.connector}</span>
@@ -1634,6 +1760,64 @@
 			</footer>
 		{/snippet}
 
+		{#snippet modeTag(trig: TriggerDef)}
+			{#if trig.headless !== undefined}
+				<span class="mi-muted-tag">{trig.headless ? 'Background' : 'Thread'}</span>
+			{/if}
+		{/snippet}
+
+		{#snippet runStatus(run: TriggerRun)}
+			{@const skipped = runWasSkipped(run)}
+			<span
+				class="hk-dot"
+				class:hk-dot--on={run.status === 'ok'}
+				class:hk-dot--busy={run.status === 'running' && !skipped}
+				class:hk-dot--err={run.status === 'error'}
+				aria-hidden="true"
+			></span>
+			<span class:mi-tone-err={run.status === 'error'}>{runStatusWord(run)}</span>
+			<span class="mi-auto-time ws-tabular">
+				<span class="mi-dot-sep" aria-hidden="true">·</span>
+				<span>
+					{formatRelative(run.started_at)}{#if formatLocalTime(run.started_at)}{` (${formatLocalTime(run.started_at)})`}{/if}
+				</span>
+			</span>
+		{/snippet}
+
+		{#snippet lastRun(trig: TriggerDef)}
+			{#if trig.last_run}
+				{@const run = trig.last_run}
+				{@const opens = runTarget(trig, run)}
+				{@const note = runNote(run)}
+				<div class="mi-auto-last">
+					<div class="mi-row-sub mi-auto-status">
+						{#if opens}
+							<button
+								type="button"
+								class="mi-run-open ws-interactive"
+								title={opens === 'thread' ? 'Open thread' : 'Open output'}
+								onclick={() => openRun(trig, run)}
+							>
+								{@render runStatus(run)}
+								<span class="hk-sr">
+									{opens === 'thread' ? 'Open thread' : 'Open output'} for {trig.name}
+								</span>
+								<Icons name="chevron-right" size={12} />
+							</button>
+						{:else}
+							{@render runStatus(run)}
+						{/if}
+						{#if run.wake_ms}
+							<span class="mi-muted-tag">{formatWakeMs(run.wake_ms)}</span>
+						{/if}
+					</div>
+					{#if note}<p class="mi-run-note" title={note}>{note}</p>{/if}
+				</div>
+			{:else}
+				<span class="mi-row-sub">Not run yet</span>
+			{/if}
+		{/snippet}
+
 		{#snippet automationsContent()}
 			<section class="mi-section">
 				<div class="mi-sec-head">
@@ -1670,8 +1854,23 @@
 								class="mi-input"
 								use:autofocus
 								bind:value={schedName}
-								placeholder="Morning triage"
+								placeholder="morning-triage"
+								autocomplete="off"
+								spellcheck="false"
+								aria-invalid={Boolean(schedNameError)}
+								aria-describedby="mi-sched-name-note"
 							/>
+							<span
+								id="mi-sched-name-note"
+								class={schedNameError ? 'mi-field-err' : 'mi-field-hint'}
+								aria-live="polite"
+							>
+								{#if schedNameError}
+									{schedNameError}
+								{:else if schedSlug !== schedName}
+									Saved as <span class="ws-mono">{schedSlug}</span>
+								{/if}
+							</span>
 						</div>
 
 						<div class="mi-field">
@@ -1693,7 +1892,7 @@
 
 							{#if schedPreset === 'daily'}
 								<div class="mi-time-row">
-									<label class="mi-time-label" for="mi-sched-time">Time (UTC)</label>
+									<label class="mi-time-label" for="mi-sched-time">Time ({localZone})</label>
 									<input
 										id="mi-sched-time"
 										type="time"
@@ -1706,12 +1905,21 @@
 									type="text"
 									class="mi-input ws-mono"
 									bind:value={schedCustomSpec}
-									placeholder="0 8 * * * or *-*-* 08:00"
-									aria-label="Custom schedule expression"
+									onblur={() => (schedCustomTouched = true)}
+									placeholder="weekdays 09:00"
+									autocomplete="off"
+									spellcheck="false"
+									aria-label="Custom schedule"
+									aria-invalid={Boolean(customSpecError)}
+									aria-describedby="mi-sched-custom-note"
 								/>
-								{#if customSpecError}
-									<span class="mi-field-err">{customSpecError}</span>
-								{/if}
+								<span
+									id="mi-sched-custom-note"
+									class={customSpecError ? 'mi-field-err' : 'mi-field-hint'}
+								>
+									{customSpecError ||
+										`Or every 2h, mon,thu 18:30, monthly 1 09:00. Times are in ${localZone}.`}
+								</span>
 							{/if}
 						</div>
 
@@ -1727,6 +1935,48 @@
 									<Icons name="chevron-down" size={14} />
 								</span>
 							</div>
+						</div>
+
+						<div class="mi-field">
+							<span class="mi-field-label">Runs as</span>
+							<SegmentedControl
+								options={[
+									{ value: 'background', label: 'Background', disabled: schedThreadOnly },
+									{ value: 'thread', label: 'Workspace thread' }
+								]}
+								value={effectiveRunMode}
+								ariaLabel="Runs as"
+								role="radiogroup"
+								size="md"
+								fullWidth={true}
+								onchange={(v) => (schedRunMode = v)}
+							/>
+							<span class="mi-field-hint" data-testid="mi-sched-mode-note">
+								{#if schedThreadOnly}
+									Antigravity CLI runs in a thread.
+								{:else if effectiveRunMode === 'background'}
+									The agent runs once and exits.
+								{:else}
+									You get a thread you can follow and reply to.
+								{/if}
+							</span>
+						</div>
+
+						<div class="mi-field">
+							<span class="mi-field-label">If the machine is stopped</span>
+							<SegmentedControl
+								options={[
+									{ value: 'start', label: 'Start it' },
+									{ value: 'start-stop', label: 'Start, then stop' },
+									{ value: 'skip', label: 'Skip the run' }
+								]}
+								value={schedStopped}
+								ariaLabel="If the machine is stopped"
+								role="radiogroup"
+								size="md"
+								fullWidth={true}
+								onchange={(v) => (schedStopped = v)}
+							/>
 						</div>
 
 						<div class="mi-field">
@@ -1807,7 +2057,10 @@
 						{#each filteredScheduleTriggers as trig (trig.id)}
 							{@const enabled = trig.enabled}
 							{@const isMenuOpen = schedMenuFor === trig.id}
-							<div class="mi-flat-row mi-auto-row">
+							<div
+								class="mi-flat-row mi-auto-row"
+								use:contextMenuTarget={{ label: 'Schedule actions', build: () => trigMenu(trig, true) }}
+							>
 								<div class="mi-auto-head">
 									<span class="mi-row-name" class:is-paused={!enabled}>
 										{trig.name}
@@ -1822,42 +2075,15 @@
 									</div>
 								</div>
 
-								<span class="mi-row-sub">
-									{formatScheduleSpec(trig.spec)}
-								</span>
+								<div class="mi-row-sub">
+									<span title={trig.zone ? `${trig.spec} ${trig.zone}` : trig.spec}>
+										{formatScheduleSpec(trig)}
+									</span>
+									{@render modeTag(trig)}
+								</div>
 
 								<div class="mi-auto-foot">
-									{#if trig.last_run}
-										<div class="mi-row-sub mi-auto-status">
-											<span
-												class="hk-dot"
-												class:hk-dot--on={trig.last_run.status === 'ok'}
-												class:hk-dot--busy={trig.last_run.status === 'running'}
-												class:hk-dot--err={trig.last_run.status === 'error'}
-												aria-hidden="true"
-											></span>
-											<span class:mi-tone-err={trig.last_run.status === 'error'}>
-												{trig.last_run.status === 'ok'
-													? 'Succeeded'
-													: trig.last_run.status === 'running'
-														? 'Running'
-														: 'Failed'}
-											</span>
-											<span class="mi-auto-time ws-tabular">
-												<span class="mi-dot-sep" aria-hidden="true">·</span>
-												<span>
-													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{` (${formatLocalTime(trig.last_run.started_at)})`}{/if}
-												</span>
-											</span>
-											{#if trig.last_run.wake_ms}
-												<span class="mi-muted-tag">
-													{formatWakeMs(trig.last_run.wake_ms)}
-												</span>
-											{/if}
-										</div>
-									{:else}
-										<span class="mi-row-sub">Not run yet</span>
-									{/if}
+									{@render lastRun(trig)}
 
 									<div class="mi-auto-foot-actions">
 										<button
@@ -1923,7 +2149,10 @@
 					<div class="mi-flat-list">
 						{#each webhookTriggers as trig (trig.id)}
 							{@const enabled = trig.enabled}
-							<div class="mi-flat-row mi-auto-row">
+							<div
+								class="mi-flat-row mi-auto-row"
+								use:contextMenuTarget={{ label: 'Webhook actions', build: () => trigMenu(trig, false) }}
+							>
 								<div class="mi-auto-head">
 									<span class="mi-row-name" class:is-paused={!enabled}>
 										{trig.name}
@@ -1938,42 +2167,13 @@
 									</div>
 								</div>
 
-								<span class="mi-row-sub ws-mono">
-									{trig.spec}
-								</span>
+								<div class="mi-row-sub">
+									<span class="ws-mono">{trig.spec}</span>
+									{@render modeTag(trig)}
+								</div>
 
 								<div class="mi-auto-foot">
-									{#if trig.last_run}
-										<div class="mi-row-sub mi-auto-status">
-											<span
-												class="hk-dot"
-												class:hk-dot--on={trig.last_run.status === 'ok'}
-												class:hk-dot--busy={trig.last_run.status === 'running'}
-												class:hk-dot--err={trig.last_run.status === 'error'}
-												aria-hidden="true"
-											></span>
-											<span class:mi-tone-err={trig.last_run.status === 'error'}>
-												{trig.last_run.status === 'ok'
-													? 'Succeeded'
-													: trig.last_run.status === 'running'
-														? 'Running'
-														: 'Failed'}
-											</span>
-											<span class="mi-auto-time ws-tabular">
-												<span class="mi-dot-sep" aria-hidden="true">·</span>
-												<span>
-													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{` (${formatLocalTime(trig.last_run.started_at)})`}{/if}
-												</span>
-											</span>
-											{#if trig.last_run.wake_ms}
-												<span class="mi-muted-tag">
-													{formatWakeMs(trig.last_run.wake_ms)}
-												</span>
-											{/if}
-										</div>
-									{:else}
-										<span class="mi-row-sub">Not run yet</span>
-									{/if}
+									{@render lastRun(trig)}
 
 									<button
 										type="button"
@@ -2098,7 +2298,10 @@
 					<div class="mi-flat-list">
 						{#each snapshots as snap (snap.id)}
 							{@const isMenuOpen = snapMenuFor === snap.id}
-							<div class="mi-flat-row">
+							<div
+								class="mi-flat-row"
+								use:contextMenuTarget={{ label: 'Snapshot actions', build: () => snapMenu(snap) }}
+							>
 								<div class="mi-row-main">
 									<div class="mi-row-info">
 										<div class="mi-snap-title">
@@ -3133,6 +3336,15 @@
 		color: var(--hk-err);
 	}
 
+	.mi-field-hint {
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		color: var(--ws-ink-3);
+	}
+	.mi-field-hint:empty {
+		display: none;
+	}
+
 	.mi-form-actions {
 		display: flex;
 		align-items: center;
@@ -3188,6 +3400,46 @@
 		min-width: 0;
 		flex: 1 1 auto;
 		gap: 5px;
+	}
+
+	.mi-auto-last {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+		flex: 1 1 0;
+	}
+
+	.mi-run-open {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mi-run-open::after {
+		content: '';
+		position: absolute;
+		inset: -6px -4px;
+	}
+
+	.mi-run-note {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		line-height: 1.4;
+		color: var(--ws-ink-3);
+		overflow-wrap: anywhere;
 	}
 
 	.mi-auto-time {
@@ -3390,6 +3642,7 @@
 			background: var(--hk-err-wash);
 			color: var(--hk-err);
 		}
+		.mi-run-open:hover,
 		.mi-wh-name-btn:hover .mi-port-tag {
 			color: var(--ws-ink);
 		}

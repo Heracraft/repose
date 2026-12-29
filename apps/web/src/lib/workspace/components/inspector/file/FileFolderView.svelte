@@ -1,6 +1,13 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
+	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import {
+		folderEntryMenu,
+		folderMenu,
+		galleryCardMenu
+	} from '$lib/workspace/inspectorContextMenus';
 	import {
 		formatFileBytes,
 		formatFileMtime,
@@ -19,19 +26,25 @@
 		data,
 		showHidden = false,
 		loadingMore = false,
+		worktree,
 		onToggleHidden,
 		onOpenEntry,
 		onNavigateParent,
-		onLoadMore
+		onLoadMore,
+		onRefresh
 	}: {
 		machine: string;
 		data: FsResponse;
 		showHidden?: boolean;
 		loadingMore?: boolean;
+		/** The checkout the folder was opened in, for a file opened or downloaded from here. */
+		worktree?: string;
 		onToggleHidden: () => void;
 		onOpenEntry: (entry: FsEntry) => void;
 		onNavigateParent: (parentPath: string) => void;
 		onLoadMore?: () => void;
+		/** Reads the folder again. */
+		onRefresh?: () => void;
 	} = $props();
 
 	const MAX_THUMB_BYTES = 5 * 1024 * 1024;
@@ -347,13 +360,62 @@
 		}
 	}
 
-	function openGalleryLightbox(idx: number, e: MouseEvent): void {
-		e.stopPropagation();
+	function showInLightbox(idx: number): void {
 		for (const item of galleryEntries) {
 			requestThumb(item);
 		}
 		lightboxIndex = idx;
 		lightboxOpen = true;
+	}
+
+	function openGalleryLightbox(idx: number, e: MouseEvent): void {
+		e.stopPropagation();
+		showInLightbox(idx);
+	}
+
+	async function download(entry: FsEntry): Promise<void> {
+		try {
+			await api.downloadFsFile(machine, entry.path, entry.name, worktree);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Download failed');
+		}
+	}
+
+	function entryMenu(entry: FsEntry): ContextMenuInput[] | 'native' {
+		return folderEntryMenu(entry, {
+			open: () => onOpenEntry(entry),
+			keepOpen: () => workspaceStore.openFile(entry.path, { pin: true, worktree }),
+			download: () => download(entry)
+		});
+	}
+
+	function cardMenu(entry: FsEntry): ContextMenuInput[] {
+		const path = entry.path;
+		return galleryCardMenu(
+			entry,
+			{ thumbLoaded: Boolean(thumbUrls[path]) },
+			{
+				open: () => onOpenEntry(entry),
+				view: () => {
+					const idx = galleryEntries.findIndex((e) => e.path === path);
+					if (idx >= 0) showInLightbox(idx);
+				},
+				download: () => download(entry)
+			}
+		);
+	}
+
+	function blankMenu(): ContextMenuInput[] {
+		const parent = data.parent_path;
+		return folderMenu(
+			{ path: data.path, hasParent: Boolean(parent), showHidden, sortKey },
+			{
+				openParent: () => onNavigateParent(parent),
+				refresh: onRefresh,
+				toggleHidden: onToggleHidden,
+				sortBy: toggleSort
+			}
+		);
 	}
 </script>
 
@@ -417,7 +479,7 @@
 		</span>
 	</div>
 
-	<div class="ffv-scroll ws-scroll">
+	<div class="ffv-scroll ws-scroll" use:contextMenuTarget={{ label: 'Folder', build: blankMenu }}>
 		{#if galleryEntries.length > 0}
 			<section class="ffv-gallery-section" aria-label="Images in this folder">
 				<div class="ffv-section-head">
@@ -429,7 +491,11 @@
 						{@const thumb = thumbUrls[item.path]}
 						{@const failed = thumbErrors[item.path]}
 						{@const nameParts = splitMiddleEllipsis(item.name)}
-						<div class="ffv-thumb-card" use:observeThumb={item}>
+						<div
+							class="ffv-thumb-card"
+							use:observeThumb={item}
+							use:contextMenuTarget={{ label: 'File actions', build: () => cardMenu(item) }}
+						>
 							<button
 								type="button"
 								class="ffv-thumb-main ws-interactive"
@@ -523,6 +589,7 @@
 								<div
 									class="ffv-row is-blocked"
 									title="Secret and key files stay on the machine and cannot open in Workspace."
+									use:contextMenuTarget={() => entryMenu(entry)}
 								>
 									<span class="ffv-cell-name">
 										<span class="ffv-icon"><Icons name="lock" size={14} /></span>
@@ -539,6 +606,7 @@
 									type="button"
 									class="ffv-row ws-interactive"
 									onclick={() => onOpenEntry(entry)}
+									use:contextMenuTarget={{ label: 'File actions', build: () => entryMenu(entry) }}
 								>
 									<span class="ffv-cell-name">
 										<span class="ffv-icon" class:is-dir={entry.kind === 'dir'}>

@@ -177,7 +177,6 @@ func main() {
 	resolvedRepo := workspace.DetectLocalRepo(*repoPath)
 	resolvedThreadsDir := strings.TrimSpace(*threadsDir)
 	prefsPath := workspace.DefaultWorkspacePrefsPath()
-	triggersPath := workspace.DefaultWorkspaceTriggersPath()
 	scriptsPath := workspace.DefaultWorkspaceScriptsPath()
 	attachmentDir := ""
 	if isolated != "" {
@@ -185,7 +184,6 @@ func main() {
 			resolvedThreadsDir = filepath.Join(isolated, "threads")
 		}
 		prefsPath = filepath.Join(isolated, "workspace-prefs.json")
-		triggersPath = filepath.Join(isolated, "workspace-triggers.json")
 		scriptsPath = filepath.Join(isolated, "workspace-scripts.json")
 		attachmentDir = filepath.Join(isolated, "attachments")
 	}
@@ -219,6 +217,12 @@ func main() {
 	if wakeSocket != "" {
 		holdBin, holdDir = holderBeside(), filepath.Join(filepath.Dir(wakeSocket), "hold")
 	}
+	secretsDir := ""
+	if isolated != "" {
+		secretsDir = filepath.Join(isolated, "secrets")
+	} else if modeVal == "hosted" || loginSource.MachineSocket {
+		secretsDir = workspace.DefaultGuestSecretsDir
+	}
 	srv := workspace.NewServer(workspace.Config{
 		Addr:              *addr,
 		PreviewAddr:       *previewAddr,
@@ -229,9 +233,9 @@ func main() {
 		UIDir:             *uiDir,
 		AttachmentDir:     attachmentDir,
 		PrefsPath:         prefsPath,
-		TriggersPath:      triggersPath,
 		ScriptsPath:       scriptsPath,
 		ThreadsDir:        resolvedThreadsDir,
+		SecretsDir:        secretsDir,
 		Demo:              *demo,
 		Mode:              modeVal,
 		Version:           version,

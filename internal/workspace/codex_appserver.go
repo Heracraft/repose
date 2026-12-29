@@ -1138,8 +1138,8 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 				ID:       it.ID,
 				Kind:     "bash",
 				Label:    "Run command",
-				Command:  strings.TrimSpace(it.Command),
-				Output:   truncateUTF8(strings.TrimSpace(it.AggregatedOutput), maxToolOutputLen),
+				Command:  captureToolOutput(strings.TrimSpace(it.Command), maxToolOutputLen),
+				Output:   captureToolOutput(strings.TrimSpace(it.AggregatedOutput), maxToolOutputLen),
 				ExitCode: it.ExitCode,
 				Status:   status,
 			}

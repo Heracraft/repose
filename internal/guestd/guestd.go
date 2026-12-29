@@ -343,6 +343,11 @@ func New(cfg Config) (*Server, error) {
 	s.watcher.SetWorkspaceSource(s.relay.WorkspaceSignals)
 	s.watcher.SetSayObserver(s.relay)
 	s.hooks.SetRelay(s.relay)
+	// Interactive triggers spawn Workspace threads via the relay bridge (I-2771).
+	s.triggers.SetWorkspace(triggerWorkspace{r: s.relay})
+	s.relay.SetWorkspaceTriggerDoneSink(func(ev relay.WorkspaceTriggerDoneRequest) {
+		s.triggers.OnWorkspaceTriggerDone(ev.RunID, ev.ThreadID, ev.State, ev.Reason, ev.Summary)
+	})
 	s.hooks.SetRelayObserver(func(pid int, window, kind, summary string) {
 		s.relay.ObserveHook(pid, window, "", kind, summary)
 	})
@@ -901,4 +906,44 @@ func (a triggerAgents) CancelQuestions(window string) {
 		return
 	}
 	a.q.CloseWhere(func(q questions.Question) bool { return q.Window == window }, questions.ReasonAskerGone)
+}
+
+// triggerWorkspace adapts *relay.Relay to trigger.WorkspaceTriggers so
+// interactive triggers spawn Workspace threads via the existing Unix bridge
+// (DECISIONS I-2771).
+type triggerWorkspace struct {
+	r *relay.Relay
+}
+
+func (w triggerWorkspace) StartTrigger(ctx context.Context, req trigger.WorkspaceTriggerReq) (string, error) {
+	resp, err := w.r.DispatchWorkspaceTrigger(ctx, relay.WorkspaceTriggerRequest{
+		RunID:          req.RunID,
+		TriggerName:    req.TriggerName,
+		Kind:           req.Kind,
+		Source:         req.Source,
+		Agent:          req.Agent,
+		Workdir:        req.Workdir,
+		Prompt:         req.Prompt,
+		PayloadPath:    req.PayloadPath,
+		HeadersPath:    req.HeadersPath,
+		PayloadPreview: req.PayloadPreview,
+		ReplayOf:       req.ReplayOf,
+		Env:            req.Env,
+		TimeoutS:       req.TimeoutS,
+	})
+	if err != nil {
+		if errors.Is(err, relay.ErrWorkspaceTriggerUnavailable) {
+			return "", trigger.ErrWorkspaceUnavailable
+		}
+		return "", err
+	}
+	return resp.ThreadID, nil
+}
+
+func (w triggerWorkspace) CancelTrigger(ctx context.Context, runID, threadID string) error {
+	return w.r.CancelWorkspaceTrigger(ctx, runID, threadID)
+}
+
+func (w triggerWorkspace) ThreadState(threadID string) (string, bool) {
+	return w.r.WorkspaceThreadState(threadID)
 }

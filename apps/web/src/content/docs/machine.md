@@ -94,7 +94,7 @@ $ repose browser
 **Projects** → your project → **Browser**
 :::
 
-The agents use whatever you log into there.
+The agents use whatever you log into there. Closing its last window closes the Workspace Browser panel; open **Browser** to start a new window.
 
 ### Use your own Chrome
 

@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { csvCellMenu, jsonNodeMenu } from '$lib/workspace/inspectorContextMenus';
 	import {
 		detectNumericColumns,
 		parseDelimitedTable,
@@ -218,6 +220,29 @@
 		}
 	}
 
+	function nodeMenu(path: string, val: unknown, depth: number, open: boolean): ContextMenuInput[] {
+		return jsonNodeMenu(
+			{ value: val, expandable: isExpandable(val), open },
+			{
+				copyPath: () => selectAndCopyJsonPath(path),
+				toggle: () => toggleJsonNode(path, depth),
+				expandAll: expandAllJson,
+				collapseAll: collapseAllJson
+			}
+		);
+	}
+
+	/** One menu on the table body: the cell is the `td` under the pointer. */
+	function cellMenu(event: MouseEvent): ContextMenuInput[] | null {
+		const td = event.target instanceof Element ? event.target.closest('td') : null;
+		const tr = td?.parentElement;
+		if (!(td instanceof HTMLTableCellElement) || !(tr instanceof HTMLTableRowElement)) return null;
+		const cells = visibleTableRows[tr.sectionRowIndex];
+		if (!cells) return null;
+		// The first column is the row number.
+		const at = td.cellIndex - 1;
+		return csvCellMenu({ cell: at >= 0 ? (cells[at] ?? '') : null, row: cells });
+	}
 	function matchesJsonFilter(key: string | number | null, val: unknown, q: string): boolean {
 		if (!q) return true;
 		if (key !== null && String(key).toLowerCase().includes(q)) return true;
@@ -265,6 +290,10 @@
 			<div
 				class="fsv-jn-row"
 				class:is-active={isRowActive}
+				use:contextMenuTarget={{
+					label: 'Value actions',
+					build: () => nodeMenu(path, val, depth, open)
+				}}
 				onfocusin={() => {
 					selectedJsonPath = path;
 				}}
@@ -461,7 +490,7 @@
 								{/each}
 							</tr>
 						</thead>
-						<tbody>
+						<tbody use:contextMenuTarget={{ label: 'Cell actions', build: cellMenu }}>
 							{#each visibleTableRows as row, rIdx (rIdx)}
 								<tr>
 									<td class="fsv-td-idx ws-tabular">{rIdx + 1}</td>

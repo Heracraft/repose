@@ -1808,17 +1808,17 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 							rawSubOut := extractToolResultText(b.Content)
 							if child.Kind == "bash" {
 								cleaned, exitCode := parseBashOutputAndExitCode(rawSubOut)
-								child.Output = truncateUTF8(cleaned, maxToolOutputLen)
+								child.Output = captureToolOutput(cleaned, maxToolOutputLen)
 								if exitCode != nil {
 									child.ExitCode = exitCode
 								}
 							} else {
-								child.Output = truncateUTF8(rawSubOut, maxToolOutputLen)
+								child.Output = captureToolOutput(rawSubOut, maxToolOutputLen)
 							}
 							if b.IsError || (child.ExitCode != nil && *child.ExitCode != 0) {
 								child.Status = "error"
 								if child.Kind != "bash" && child.ErrorMsg == "" {
-									child.ErrorMsg = truncateUTF8(strings.TrimSpace(rawSubOut), 240)
+									child.ErrorMsg = captureToolOutput(strings.TrimSpace(rawSubOut), 240)
 								}
 							} else {
 								child.Status = "ok"
@@ -1849,20 +1849,20 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						switch step.Kind {
 						case "bash":
 							cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
-							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+							step.Output = captureToolOutput(cleaned, maxToolOutputLen)
 							if exitCode != nil {
 								step.ExitCode = exitCode
 							}
 						case "subagent":
 							cleaned := fallbackStr(subagentText[b.ToolUseID], cleanClaudeSubagentSummary(rawOut))
-							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+							step.Output = captureToolOutput(cleaned, maxToolOutputLen)
 						default:
-							step.Output = truncateUTF8(rawOut, maxToolOutputLen)
+							step.Output = captureToolOutput(rawOut, maxToolOutputLen)
 						}
 						if b.IsError || (step.ExitCode != nil && *step.ExitCode != 0) {
 							step.Status = "error"
 							if step.Kind != "bash" && step.ErrorMsg == "" {
-								step.ErrorMsg = truncateUTF8(strings.TrimSpace(rawOut), 240)
+								step.ErrorMsg = captureToolOutput(strings.TrimSpace(rawOut), 240)
 							}
 						} else {
 							step.Status = "ok"
@@ -2162,7 +2162,7 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 					if oneLine != "" {
 						label = "Run " + truncateUTF8(oneLine, 96)
 					}
-					fullCmd := truncateUTF8(it.Command, maxToolOutputLen)
+					fullCmd := captureToolOutput(it.Command, maxToolOutputLen)
 					var exitCode *int
 					if it.ExitCode != nil {
 						v := *it.ExitCode
@@ -2177,7 +2177,7 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 						Label:    label,
 						Command:  fullCmd,
 						Detail:   fullCmd,
-						Output:   truncateUTF8(it.AggregatedOutput, maxToolOutputLen),
+						Output:   captureToolOutput(it.AggregatedOutput, maxToolOutputLen),
 						ExitCode: exitCode,
 						Status:   status,
 					}
@@ -2232,7 +2232,7 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 						ID:     "step-" + itemID,
 						Kind:   "other",
 						Label:  toolName,
-						Output: truncateUTF8(outStr, maxToolOutputLen),
+						Output: captureToolOutput(outStr, maxToolOutputLen),
 						Status: status,
 					}
 					stepsByID[itemID] = step
@@ -2722,9 +2722,9 @@ func hydrateAgyChildTranscript(homeDir, childID, workDir string) ([]ToolStep, st
 		if hasGen {
 			if gen.status == "ERROR" || gen.status == "FAILED" || gen.errMsg != "" {
 				sub.Status = "error"
-				sub.ErrorMsg = truncateUTF8(fallbackStr(gen.errMsg, strings.TrimSpace(gen.content)), 240)
+				sub.ErrorMsg = captureToolOutput(fallbackStr(gen.errMsg, strings.TrimSpace(gen.content)), 240)
 				if sub.Output == "" {
-					sub.Output = truncateUTF8(fallbackStr(gen.errMsg, gen.content), maxToolOutputLen)
+					sub.Output = captureToolOutput(fallbackStr(gen.errMsg, gen.content), maxToolOutputLen)
 				}
 			} else {
 				sub.Status = "ok"
@@ -2733,7 +2733,7 @@ func hydrateAgyChildTranscript(homeDir, childID, workDir string) ([]ToolStep, st
 				switch sub.Kind {
 				case "bash":
 					cleaned, exitCode := parseBashOutputAndExitCode(gen.content)
-					sub.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					sub.Output = captureToolOutput(cleaned, maxToolOutputLen)
 					if exitCode != nil {
 						sub.ExitCode = exitCode
 						if *exitCode != 0 {
@@ -2742,11 +2742,11 @@ func hydrateAgyChildTranscript(homeDir, childID, workDir string) ([]ToolStep, st
 					}
 				case "read":
 					if sub.Status != "error" {
-						sub.Output = truncateUTF8(stripAgyReadHeader(gen.content), maxToolOutputLen)
+						sub.Output = captureToolOutput(stripAgyReadHeader(gen.content), maxToolOutputLen)
 					}
 				default:
 					if sub.Kind != "write" && sub.Kind != "edit" {
-						sub.Output = truncateUTF8(gen.content, maxToolOutputLen)
+						sub.Output = captureToolOutput(gen.content, maxToolOutputLen)
 					}
 				}
 			}
@@ -3186,7 +3186,7 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 					if rawOut != "" {
 						if st.Kind == "bash" {
 							cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
-							st.Output = truncateUTF8(cleaned, maxToolOutputLen)
+							st.Output = captureToolOutput(cleaned, maxToolOutputLen)
 							if exitCode != nil {
 								st.ExitCode = exitCode
 								if *exitCode != 0 {
@@ -3194,13 +3194,13 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 								}
 							}
 						} else if st.Kind != "subagent" {
-							st.Output = truncateUTF8(stripAgyTimestamps(rawOut), maxToolOutputLen)
+							st.Output = captureToolOutput(stripAgyTimestamps(rawOut), maxToolOutputLen)
 						}
 					}
 					if errMsg != "" {
-						st.ErrorMsg = truncateUTF8(errMsg, 240)
+						st.ErrorMsg = captureToolOutput(errMsg, 240)
 						if st.Output == "" {
-							st.Output = truncateUTF8(errMsg, maxToolOutputLen)
+							st.Output = captureToolOutput(errMsg, maxToolOutputLen)
 						}
 						status = "error"
 					}
@@ -3412,7 +3412,7 @@ func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, thread
 					} else {
 						step.Status = "ok"
 					}
-					step.Output = truncateUTF8(out, maxToolOutputLen)
+					step.Output = captureToolOutput(out, maxToolOutputLen)
 					if step.Kind == "subagent" {
 						step.SubagentStatus = step.Status
 					}
@@ -3567,7 +3567,7 @@ func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, thre
 						st.SubagentStatus = status
 					}
 					if outStr != "" {
-						st.Output = truncateUTF8(outStr, maxToolOutputLen)
+						st.Output = captureToolOutput(outStr, maxToolOutputLen)
 					}
 					stepsByID[callID] = st
 					r.emitStep(machine, threadID, turnID, st)
@@ -3719,7 +3719,7 @@ func (r *ThreadRunner) consumePiStreamJSON(stdout io.Reader, machine, threadID, 
 				if st, ok := stepsByID[ev.ToolCallID]; ok {
 					txt := extractPiResultText(ev.PartialResult)
 					if txt != "" {
-						st.Output = truncateUTF8(txt, maxToolOutputLen)
+						st.Output = captureToolOutput(txt, maxToolOutputLen)
 						stepsByID[ev.ToolCallID] = st
 						r.emitStep(machine, threadID, turnID, st)
 					}
@@ -3728,7 +3728,7 @@ func (r *ThreadRunner) consumePiStreamJSON(stdout io.Reader, machine, threadID, 
 			case "tool_execution_end":
 				if st, ok := stepsByID[ev.ToolCallID]; ok {
 					if txt := extractPiResultText(ev.Result); txt != "" {
-						st.Output = truncateUTF8(txt, maxToolOutputLen)
+						st.Output = captureToolOutput(txt, maxToolOutputLen)
 					}
 					if ev.IsError {
 						st.Status = "error"

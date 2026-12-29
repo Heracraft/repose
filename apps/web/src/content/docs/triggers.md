@@ -5,15 +5,19 @@ section: Using repose
 order: 12.6
 ---
 
-A trigger starts an agent on your machine on a schedule or when a webhook arrives. The agent runs in its own window with a prompt you wrote, while you sleep, and you read what it did in the morning.
+A trigger starts an agent on a schedule or webhook. Runs default to the background and let your machine rest; switch to interactive for a Workspace thread you can read and reply to.
 
 ## On a schedule
 
 ::: tabs
+=== Workspace
+**Machine → Schedules → + New schedule**
+
+- Pick cadence, time, agent, **Background** or **Workspace thread**, and prompt.
 === Dashboard
 **Projects** → your project → **Triggers** → **Add trigger**
 
-- Pick **A schedule**, a time and a zone, and write the prompt.
+- Pick **A schedule**, time, zone, **Background** or **Workspace thread**, and prompt.
 === CLI
 ```
 $ repose triggers add triage --every 'weekdays 07:00' \
@@ -21,7 +25,7 @@ $ repose triggers add triage --every 'weekdays 07:00' \
 ```
 :::
 
-At 07:00 the agent starts in a window named `t-triage`. Attach to it with `repose attach todo-app t-triage`, and it can [ask you](/docs/notifications#agents-can-message-you-and-ask-questions) things while it works.
+The control plane runs every schedule clock across CLI, Dashboard, Web Workspace and Repose Desktop. A fire wakes a resting machine, and starts a stopped one when **Start machine** (`--start`) is on. Pass `--interactive` for a Workspace thread.
 
 | Spec | Fires |
 |---|---|
@@ -106,30 +110,33 @@ $ repose triggers runs --all
 ```
 :::
 
-- Each run names its window. You find the window of the last run open after it ends.
-- The next run closes the trigger's finished windows first. The window on your screen, or one with a question waiting for you, stays open; while `t-triage` stays, the next run opens `t-triage_2`.
-- A finished window also closes when you pause or remove its trigger, and 24 hours after its run ended. A failed run's window stays open through a pause, so you can read what went wrong.
+- Each tmux run names its window, and the last run's window stays open after it ends.
+- The next run closes finished windows first. Attached windows or windows waiting on you stay; while `t-triage` stays, the next run opens `t-triage_2`.
+- Finished windows also close on pause, remove, or after 24 hours. A failed run's window stays through a pause.
 - Type in a finished window and it is yours: no run closes it.
-- Before it closes a window, the machine saves the window's last 10,000 lines in the run's folder, `~/.repose/triggers/NAME/runs/RUN/scrollback`. The run's details name the folder. When a run ends and its window is gone, everything the agent started stops with it: a background `repose-ask`, a dev server, a browser. A service that must outlive the run goes in a systemd user unit.
-- A window you opened yourself, or one opened before your machine's last update, stays until you close it.
-- A run whose window closes while its agent works fails with "the run's window closed while the agent worked".
-- A run whose agent stops at a permission prompt fails with "the agent stopped at a permission prompt". A run whose agent's login expired fails with "the agent is not logged in". The window stays open: attach to answer the prompt, and the window is yours.
-- A failed run notifies you. After 5 failed runs in a row, repose pauses a schedule, and a webhook trigger keeps running but stops notifying you until a run works. The fifth notice says so. A trigger set to `--no-notify` never pauses.
-- A failed run is not retried. Once you fix the cause, `repose triggers fire apply --run 7c0a1b94` replays it.
+- Before closing, repose saves the last 10,000 lines to `~/.repose/triggers/NAME/runs/RUN/scrollback` and stops everything the run started (background `repose-ask`, dev servers, browsers). Put persistent services in a systemd user unit.
+- Windows you opened, or opened before your machine's last update, stay until you close them.
+- Closing a window mid-run fails with "the run's window closed while the agent worked". Stopping at a permission prompt fails with "the agent stopped at a permission prompt"; an expired login fails with "the agent is not logged in". The window stays open.
+- Failed runs notify you. After 5 failures in a row, repose pauses a schedule and silences a webhook until a run works (skipped when `--no-notify` is set).
+- Failed runs do not retry; replay one with `repose triggers fire apply --run 7c0a1b94`.
 
-## Headless runs
+## Background and interactive runs
 
-A headless run starts the agent's one-shot form (`claude -p`, `codex exec`, `gemini -p`, `opencode run`, `pi -p`). The window closes when the agent exits. Antigravity CLI has no one-shot form, so it takes no headless trigger.
+New triggers run in the background by default (`--headless`), calling the agent's one-shot command (`claude -p`, `codex exec`, `gemini -p`, `opencode run`, `pi -p`). Exit 0 finishes the run; any other exit fails it.
 
-Exit 0 ends the run as done; any other exit fails it. A run whose agent says it is not logged in fails with "the agent is not logged in": log in on that machine, or on another machine on the same host for Claude Code. The output's last 256 KB is in `~/.repose/triggers/NAME/runs/RUN/output`.
+A logged-out agent fails with "the agent is not logged in": log in on that machine (or any machine on the same host for Claude Code). The last 256 KB of output stays in `~/.repose/triggers/NAME/runs/RUN/output`.
+
+Switch to **Workspace thread** (`--interactive`) for a thread you can inspect, approve in, and reply to across Web, Desktop and mobile. Machines without `repose-workspace` fall back to tmux; Antigravity CLI (`agy`) has no one-shot form and runs as a Workspace thread.
 
 ::: tabs
 === Dashboard
-**Projects** → your project → **Triggers** → **Add trigger** → **More settings** → **Headless**
+**Projects** → your project → **Triggers** → **Add trigger** → **Run mode**
 === CLI
 ```
-$ repose triggers add check --every 1h --headless \
+$ repose triggers add check --every 1h \
     --prompt-file check.md
+$ repose triggers add triage --every 'weekdays 07:00' --interactive \
+    --prompt-file triage.md
 ```
 :::
 

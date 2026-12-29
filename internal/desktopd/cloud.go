@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -240,6 +241,9 @@ type cloudBackend struct {
 	// Machines made through the control relay (control.go).
 	controlMade controlLedger
 
+	// Local bbolt + trigram thread archive for offline/stopped/resting search (I-2766).
+	archive *threadArchive
+
 	// Shared keep-alive transports with bounded timeouts for cloud proxy fallback & SSE.
 	wsReadTransport  *http.Transport
 	wsWriteTransport *http.Transport
@@ -280,13 +284,17 @@ func newCloudTransport(respHeaderTimeout time.Duration) *http.Transport {
 	}
 }
 
-func newCloudBackend(version, apiURL string, hub *EventHub) (*cloudBackend, error) {
+func newCloudBackend(version, apiURL, archivePath string, log *slog.Logger, hub *EventHub) (*cloudBackend, error) {
 	env, source, err := cli.LoadDesktopEnv(apiURL)
 	if err != nil {
 		return nil, fmt.Errorf("load repose config: %w", err)
 	}
 	cli.SweepStaleSockDirs("rp")
 	sockDir, _ := cli.PrivateSockDir("rp")
+	archive, archErr := openThreadArchive(archivePath, archiveConfig{}, log)
+	if archErr != nil && log != nil {
+		log.Warn("local thread archive disabled", "event", "archive_open_failed", "err", archErr)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cb := &cloudBackend{
@@ -294,6 +302,7 @@ func newCloudBackend(version, apiURL string, hub *EventHub) (*cloudBackend, erro
 		hub:                 hub,
 		env:                 env,
 		authSource:          source,
+		archive:             archive,
 		projectsBySlug:      make(map[string]cli.Project),
 		projectsByID:        make(map[string]cli.Project),
 		sshFlights:          make(map[string]*sshEnsureFlight),
@@ -438,6 +447,9 @@ func (c *cloudBackend) Close() {
 	c.wsWriteTransport.CloseIdleConnections()
 	c.sseTransport.CloseIdleConnections()
 	c.bgWG.Wait()
+	if c.archive != nil {
+		c.archive.Close()
+	}
 	if c.wsSockDir != "" {
 		_ = os.RemoveAll(c.wsSockDir)
 	}
@@ -1095,6 +1107,9 @@ func (c *cloudBackend) Logout(ctx context.Context) error {
 	c.autoDisabled = make(map[string]bool)
 	c.mu.Unlock()
 	c.clearAllCaches()
+	if c.archive != nil {
+		_ = c.archive.Clear()
+	}
 
 	env, _ := c.getEnv()
 	logoutCtx, cancel := context.WithTimeout(ctx, cloudMetadataTimeout)
@@ -1168,6 +1183,18 @@ func (c *cloudBackend) fleetWithForce(ctx context.Context, force bool) (FleetRes
 		needsYou += dm.PendingAsks
 	}
 	c.mu.RUnlock()
+
+	if c.archive != nil && len(machines) > 0 {
+		validSlugs := make(map[string]struct{}, len(machines))
+		for _, m := range machines {
+			if m.State != "destroyed" && m.Slug != "" {
+				validSlugs[m.Slug] = struct{}{}
+			}
+		}
+		if len(validSlugs) > 0 {
+			c.archive.EnqueuePruneMachines(validSlugs)
+		}
+	}
 
 	return FleetResponse{
 		Machines:      machines,
@@ -1340,6 +1367,9 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 			}
 		}
 	case "stop":
+		if c.archive != nil {
+			_ = c.archive.Flush(ctx)
+		}
 		c.teardownMachineRuntime(p.Slug)
 		opID, err = env.Client.StopProject(ctx, p.ID, snapshot)
 		if err != nil {
@@ -1378,6 +1408,9 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 			}
 		}
 	case "freeze":
+		if c.archive != nil {
+			_ = c.archive.Flush(ctx)
+		}
 		c.teardownMachineRuntime(p.Slug)
 		res, err := env.Client.FreezeProject(ctx, p.ID)
 		if err != nil {
@@ -2554,14 +2587,14 @@ func (c *cloudBackend) BrowserRFB(w http.ResponseWriter, r *http.Request, id str
 			if served {
 				return
 			}
-			// Stale boot password or dead mux: clear cached password and fall
-			// through to full resolveProject + refresh below.
-			c.mu.Lock()
-			if cur := c.runtimes[cachedSlug]; cur != nil && cur.vncPassword == warmPW {
-				cur.vncPassword = ""
-			}
-			c.mu.Unlock()
 		}
+		// Stale boot password, stopped Xvnc (e.g. Chromium closed, I-2770), or dead mux:
+		// clear cached password and fall through to full resolveProject + desktop start below.
+		c.mu.Lock()
+		if cur := c.runtimes[cachedSlug]; cur != nil && cur.vncPassword == warmPW {
+			cur.vncPassword = ""
+		}
+		c.mu.Unlock()
 	}
 
 	env, _ := c.getEnv()
@@ -3564,11 +3597,23 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 
+	// Passive local archive capture for GET /threads/{id}, GET /threads, DELETE /threads/{id}.
+	outW := w
+	var archiveTap *archiveTapResponseWriter
+	capKind, capTID := classifyWorkspaceArchiveRoute(r.Method, targetPath, targetQuery)
+	if c.archive != nil && capKind != passiveCaptureNone {
+		archiveTap = &archiveTapResponseWriter{ResponseWriter: w}
+		outW = archiveTap
+		defer func() {
+			c.archive.ingestCapturedResponse(p.Slug, capKind, capTID, archiveTap)
+		}()
+	}
+
 	// HTTP Workspace REST: use SSH-native Unix-socket fast-path ONLY if already
 	// warm; if cold, warm asynchronously and immediately proxy via api.repose.run
 	// so cold SSH setup never blocks initial workspace hydration.
 	if tun := c.tryGetWarmWorkspaceTunnel(p); tun != nil {
-		if c.tryProxySSHWorkspaceHTTP(w, r, p.Slug, tun, targetPath, targetQuery) {
+		if c.tryProxySSHWorkspaceHTTP(outW, r, p.Slug, tun, targetPath, targetQuery) {
 			return
 		}
 	} else {
@@ -3621,7 +3666,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			writeError(rw, http.StatusBadGateway, "upstream_unreachable", "Could not reach control-plane workspace proxy.", nil)
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(outW, r)
 }
 
 func (c *cloudBackend) proxyCloudSSE(w http.ResponseWriter, r *http.Request, streamURL, origin string, cookies []*http.Cookie) {

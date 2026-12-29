@@ -284,13 +284,15 @@ in
   };
 
   # The viewer: websockify bridges the page's WebSocket to Xvnc and serves
-  # the page. It wants the browser, so the desktop always shows it.
+  # the page. It requires and binds to the browser so closing Chromium's
+  # last window tears down the viewer and Xvnc instead of stranding a black
+  # screen, while stopping the viewer leaves the browser running (I-2770).
   systemd.services.repose-novnc = lib.recursiveUpdate common {
     description = "repose desktop: the viewer (websockify) on 127.0.0.1:6081";
-    requires = [ "repose-xvnc.service" ];
-    wants = [ "repose-openbox.service" "repose-vncconfig.service" "repose-browser.service" ];
+    requires = [ "repose-xvnc.service" "repose-browser.service" ];
+    wants = [ "repose-openbox.service" "repose-vncconfig.service" ];
     after = [ "repose-xvnc.service" "repose-openbox.service" ];
-    bindsTo = [ "repose-xvnc.service" ];
+    bindsTo = [ "repose-xvnc.service" "repose-browser.service" ];
     serviceConfig = {
       ExecStartPre = "${webRoot}/bin/repose-desktop-web";
       ExecStart = "${websockify}/bin/websockify --file-only --web ${webDir} 127.0.0.1:6081 127.0.0.1:5900";

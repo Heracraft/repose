@@ -298,12 +298,18 @@ async function runSoakCycle({ cycle, mode, page, electronApp, fakeCloud, watchdo
 	}
 
 	// 3. Inspector toggle (Machine -> Files/Diff -> Close)
-	const machineBtn = page.locator('.inspector-seg button[aria-label="Machine"]').first();
+	const machineBtn = page
+		.locator('[data-testid="surface-machine"], .inspector-seg button[aria-label="Machine"]')
+		.first();
 	if (await machineBtn.isVisible().catch(() => false)) {
 		await machineBtn.click();
 		await page.locator('section[aria-label="Ports"]').first().waitFor({ state: 'visible', timeout: 8_000 }).catch(() => {});
 		await page.waitForTimeout(180);
-		const closeBtn = page.locator('.mi-header button[aria-label="Close panel"]').first();
+		const closeBtn = page
+			.locator(
+				'section.mi-root header.ws-ih button[aria-label="Close"], .mi-header button[aria-label="Close panel"]'
+			)
+			.first();
 		if (await closeBtn.isVisible().catch(() => false)) {
 			await closeBtn.click();
 			await page.waitForTimeout(120);

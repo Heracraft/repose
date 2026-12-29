@@ -639,6 +639,152 @@ describe('MachineBrowserView hosted and local reconnect policy', () => {
 		flushSync();
 		expect(tabsCalls).toBe(2);
 	});
+
+	it('closes the side panel without re-minting when Chromium exits on a clean stream close (I-2770)', async () => {
+		workspaceMode.setModeForTest('hosted');
+		vi.spyOn(workspaceMode, 'projectIdForSlug').mockReturnValue('proj-1');
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(false);
+		vi.spyOn(apiClient, 'viewStreamUrl').mockImplementation((p) => `wss://api.test${p}`);
+		const mintSpy = vi.spyOn(apiClient, 'mintBrowserView').mockResolvedValue({
+			expires_at: '2027-01-01T00:15:00Z',
+			stream_path: '/v1/browser/stream',
+			resting: false
+		});
+		const statusSpy = vi.spyOn(api, 'fetchBrowserRunningStatus').mockResolvedValue(false);
+		const onClose = vi.fn();
+
+		instance = mount(MachineBrowserView, { target, props: { onClose } });
+		await flushFake();
+		expect(mintSpy).toHaveBeenCalledTimes(1);
+		expect(FakeRFB.instances).toHaveLength(1);
+
+		// Xvnc stops after user closes the last Chrome window -> clean close 1000 ("closed").
+		FakeRFB.instances[0].dropFromServer('closed', 1000);
+		await flushFake();
+		await vi.advanceTimersByTimeAsync(60_000);
+		flushSync();
+
+		expect(statusSpy).toHaveBeenCalledTimes(1);
+		expect(statusSpy).toHaveBeenCalledWith('kanali', expect.any(AbortSignal));
+		expect(onClose).toHaveBeenCalledTimes(1);
+		expect(mintSpy).toHaveBeenCalledTimes(1);
+		expect(FakeRFB.instances).toHaveLength(1);
+	});
+
+	it('reconnects normally on a clean stream close when Chromium is still running or probe is unsupported (I-2770)', async () => {
+		workspaceMode.setModeForTest('hosted');
+		vi.spyOn(workspaceMode, 'projectIdForSlug').mockReturnValue('proj-1');
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(false);
+		vi.spyOn(apiClient, 'viewStreamUrl').mockImplementation((p) => `wss://api.test${p}`);
+		const mintSpy = vi.spyOn(apiClient, 'mintBrowserView').mockResolvedValue({
+			expires_at: '2027-01-01T00:15:00Z',
+			stream_path: '/v1/browser/stream',
+			resting: false
+		});
+		const statusSpy = vi.spyOn(api, 'fetchBrowserRunningStatus').mockResolvedValueOnce(true).mockResolvedValueOnce(null);
+		const onClose = vi.fn();
+
+		instance = mount(MachineBrowserView, { target, props: { onClose } });
+		await flushFake();
+		expect(mintSpy).toHaveBeenCalledTimes(1);
+
+		// 1. Clean close while Chromium is still running -> reconnects, does not close panel.
+		FakeRFB.instances[0].dropFromServer('closed', 1000);
+		await flushFake();
+		expect(statusSpy).toHaveBeenCalledTimes(1);
+		expect(onClose).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(VIEW_RETRIES[0]);
+		await flushFake();
+		expect(mintSpy).toHaveBeenCalledTimes(2);
+		expect(FakeRFB.instances).toHaveLength(2);
+
+		// 2. Clean close against an older daemon (probe returns null) -> reconnects, does not close panel.
+		FakeRFB.instances[1].dropFromServer('closed', 1000);
+		await flushFake();
+		expect(statusSpy).toHaveBeenCalledTimes(2);
+		expect(onClose).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(VIEW_RETRIES[0]);
+		await flushFake();
+		expect(mintSpy).toHaveBeenCalledTimes(3);
+		expect(FakeRFB.instances).toHaveLength(3);
+	});
+
+	it('closes pop-out browser window and returns mobile tab to chat when Chromium exits (I-2770)', async () => {
+		vi.spyOn(api, 'prepareBrowserStream').mockResolvedValue({
+			available: true,
+			bridge_active: false
+		});
+		vi.spyOn(api, 'fetchBrowserBridgeActive').mockResolvedValue(false);
+		vi.spyOn(api, 'browserWsUrl').mockImplementation(
+			(m) => `ws://127.0.0.1:4173/ws/v1/browser?machine=${m}`
+		);
+		vi.spyOn(api, 'fetchBrowserRunningStatus').mockResolvedValue(false);
+
+		// 1. Pop-out browser window closes itself cleanly via window.close().
+		const closeSpy = vi.spyOn(window, 'close').mockImplementation(() => {});
+		registerWorkspaceHost({
+			...webHost,
+			kind: 'desktop',
+			capabilities: { ...webHost.capabilities, browserPopout: true },
+			getPopoutTarget: () => ({ kind: 'browser', machine: 'kanali' })
+		});
+		instance = mount(MachineBrowserView, { target });
+		await flushFake();
+		FakeRFB.instances[0].dropFromServer('', 1000);
+		await flushFake();
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+		unmount(instance);
+		instance = null;
+		resetWorkspaceHost();
+
+		// 2. Mobile viewport returns to chat tab instead of stranding a black screen.
+		Object.defineProperty(window, 'matchMedia', {
+			writable: true,
+			configurable: true,
+			value: vi.fn((query: string) => ({
+				matches: query === 'max-width: 767.98px' || query === '(max-width: 767.98px)',
+				media: query,
+				onchange: null,
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn(),
+				addListener: vi.fn(),
+				removeListener: vi.fn(),
+				dispatchEvent: vi.fn(() => false)
+			}))
+		});
+		mockStore.mobileTab = 'preview';
+		instance = mount(MachineBrowserView, { target });
+		await flushFake();
+		FakeRFB.instances[FakeRFB.instances.length - 1].dropFromServer('', 1000);
+		await flushFake();
+		expect(mockStore.mobileTab).toBe('chat');
+	});
+
+	it('fetchBrowserRunningStatus returns running boolean passively and null on 404 or missing field', async () => {
+		workspaceMode.setModeForTest('local');
+		let nextResp: Response = new Response(
+			JSON.stringify({ available: true, running: false, bridge_active: false }),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
+		const fetchSpy = vi.fn(async () => nextResp);
+		globalThis.fetch = fetchSpy as typeof fetch;
+
+		expect(await api.fetchBrowserRunningStatus('kanali')).toBe(false);
+		expect(String((fetchSpy.mock.calls[0] as unknown[])[0])).toContain('/machines/kanali/browser/status');
+
+		nextResp = new Response(
+			JSON.stringify({ available: true, running: true, bridge_active: false }),
+			{ status: 200, headers: { 'Content-Type': 'application/json' } }
+		);
+		expect(await api.fetchBrowserRunningStatus('kanali')).toBe(true);
+
+		// Older daemon (404) or missing running field returns null so callers do not falsely close the panel.
+		nextResp = new Response('not found', { status: 404 });
+		expect(await api.fetchBrowserRunningStatus('kanali')).toBeNull();
+
+		nextResp = new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		expect(await api.fetchBrowserRunningStatus('kanali')).toBeNull();
+	});
 });
 
 describe('MachineBrowserView headerless floating controls', () => {

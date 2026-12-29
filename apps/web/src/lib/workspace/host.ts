@@ -27,6 +27,8 @@ import type {
 	TerminalWindow,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
+	ThreadSearchResponse,
+	ThreadSearchScope,
 	ThreadSummary,
 	FleetResponse
 } from './types';
@@ -300,6 +302,32 @@ export interface WorkspaceHostApiAdapter {
 		machine: string,
 		threads: WorkspaceThreadIndexEntry[]
 	): Promise<ProjectWorkspaceThreads | null>;
+	/**
+	 * Unified Desktop search across live running machines and the local bbolt
+	 * thread archive (DECISIONS I-2766). Returns null on older daemons.
+	 */
+	searchAllThreads?(
+		params: {
+			q: string;
+			scope?: ThreadSearchScope;
+			caseSensitive?: boolean;
+			wholeWord?: boolean;
+			regex?: boolean;
+			limit?: number;
+		},
+		signal?: AbortSignal
+	): Promise<ThreadSearchResponse | null>;
+	/** Reads a full archived ThreadDetail for read-only viewing of stopped/resting threads. */
+	getArchivedThread?(
+		machine: string,
+		threadId: string,
+		signal?: AbortSignal
+	): Promise<{ thread: ThreadDetail } | null>;
+	/** Returns thread_id -> updated_at_ms for threads archived locally for one machine. */
+	getArchiveIndex?(
+		machine: string,
+		signal?: AbortSignal
+	): Promise<Record<string, number> | null>;
 	ptyWsUrl?(machine: string, windowId: string, cols: number, rows: number): string;
 	preparePtyWsUrl?(
 		machine: string,

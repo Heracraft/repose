@@ -34,35 +34,44 @@ A goal has one state across the rail, its page and the list of goals:
 | **Waiting on you** | a thread asks you something or needs an approval; **Paused, waiting on you** when paused too |
 | **Finished** | the lead says every step is done |
 | **Closed at 2/7** | you marked its threads done with steps open |
-| **Paused** | you paused it |
+| **Draining, 2 turns finishing** | you paused it while turns are still finishing; pick **Stop now** to cancel them |
+| **Paused** | you paused it and no turns run |
 | **Held at 80%** | its threads wait because you keep part of a limit |
-| **Working** | a thread runs; **Working, 1 step blocked** when a step is blocked |
+| **Working** | a thread runs; **Working · Wave 1/2** while a wave barrier collects parallel workers |
 | **Stopped on an error** | nothing runs and a thread's last turn failed |
 | **1 step blocked** | nothing runs and a step is blocked; its row says why |
-| **Nothing is running** | steps are open and no thread runs. **Continue** tells the lead to go on |
+| **Stalled** | steps are open and no thread runs. **Wake lead** checks live leases and wakes the lead only when nothing is active |
 
-Each goal row in the rail shows its status mark and done count (`3/7`) in both **By machine** and **Groups** modes. Click anywhere on the row, or press `Enter`, to open the goal.
+Each goal row in the rail shows its status mark and done count (`3/7`). Click anywhere on the row, or press `Enter`, to open the goal.
 
-- A single top bar holds the goal's state, lead model, the **Overview / Log** switch, and the lifecycle action (**Pause**, **Resume**, **Continue**, or **Mark all done**).
-- **Overview** opens with the goal's title, outcome summary, a single link button (with a dropdown when the lead gives several links), and quiet disclosures for **All changes**, **Context**, **Prompt**, and **Completion notes**, followed by **Waiting on you** cards, **Steps**, and **Decided**.
-- **Log** shows the lead's transcript under the same bar. Workspace syncs each goal's **Overview** or **Log** view, fold states, and decision filter across devices.
-- **Waiting on you** lists approvals and questions from the goal's threads under each agent's name. Answer in place; unfinished drafts stay intact when you visit another thread.
-- **Steps** uses one single-line row layout across active and completed steps, with an expand chevron for notes and an inline model tag when a worker uses a different model from the lead. Single-click a step or nested worker thread to open the live thread and composer in a 50/50 split beside the goal; double-click to open it full-screen. Click inline proofs to open commits, files, or localhost previews inside Workspace (`⌘/Ctrl+click` or the dropdown `↗` opens a new window). Drag to copy text without navigating.
-- **Decided** lists what the lead chose without asking, plus answers you gave, under **Steps** with **All**, **You**, or **Agent** filters. Dismissing a question tells the agent no answer is not a yes.
+- The top bar holds the goal's state, lead model, **Overview / Log**, and one lifecycle action (**Pause** with **Drain** or **Stop all now**, **Resume**, **Wake lead**, or **Mark all done**).
+- **Overview** shows the title, outcome summary, primary link button, and disclosures for **All changes**, **Context** (with live **Guardrails**), **Prompt**, and **Completion notes**, followed by **Waiting on you**, **Steps**, **Checks**, and **Decided**.
+- **Log** shows the lead's transcript under the same bar. Workspace syncs each goal's view, folds, and decision filter across devices.
+- **Waiting on you** lists approvals and questions from goal threads in place. Unfinished drafts stay intact across thread switches.
+- **Steps** uses single-line rows with an expand chevron for notes and an inline model tag when a worker differs from the lead. Click a step or worker to open it in a split pane; double-click for full-screen. Click proofs to open commits, files, or previews inside Workspace.
+- **Checks** lists daemon-run verification commands (`pass` or `fail`, exit code, duration, summary) with **Re-run**.
+- **Decided** lists lead choices and your answers under **Steps** with **All**, **You**, or **Agent** filters.
 
-Write to the lead in the field at the bottom to ask a question or add more work to the goal. The latest exchange sits in a slim expandable and dismissible strip above it with **View in Log**. The lead answers while paused too.
+Write to the lead below to ask a question or expand the goal. The latest reply sits in a dismissible strip above the field. The lead answers while paused too.
 
-A done step carries proof: a commit, PR, link, changed file, or a read-only verification note (`verified:`, `report:`, or `decision:`). Commits and files open beside the goal; merged worker commits keep opening after worktree cleanup.
+A done step requires proof: a commit, PR, URL, changed file, or `verified:`, `report:`, or `decision:`. **All changes** opens a diff pane with **Unified / Split** views. **Goals** lists every goal with attention items first and finished last.
 
-The lead cannot mark a step done without proof or finish with steps open. For goals with code commits, **All changes** opens a syntax-highlighted diff pane with **Unified / Split** views, line wrap, and collapsible file cards.
+## Guardrails and lead handoff
 
-**Goals** in the header and rail lists every goal with attention items first, finished last, and a **New goal** button. On a phone that list is **All goals** in `…`.
+Set guardrails when starting a goal, in **Edit goal**, or live inside **Context**:
 
-## Pause and resume
+- **Block personal Chrome bridge**: keeps agents off your laptop Chrome bridge (`REPOSE_DISABLE_BROWSER_BRIDGE=1`).
+- **Block git push**: blocks `git push` across the goal while keeping local commits working.
+- **Isolated worktrees only**: requires isolated git worktrees for write-capable workers on spawn.
+- **Base branch**: sets the default base branch for new worker worktrees.
 
-Press **Pause** and the goal starts nothing new. Turns running at that moment finish, and waiting worker reports queue above the field.
+Pick **Reset lead context** from `…` (or `repose-workspace goal handoff`) to clear context bloat without losing history. The daemon resets the lead's session and hydrates its next turn from a Blackboard of the goal, guardrails, steps, checks, and decisions.
 
-Your own messages run while paused. **Resume** starts waiting threads one after another. Stopping the lead pauses its goal.
+## Pause, stop, and resume
+
+Press **Pause** to drain: new agent work queues while active turns finish (**Draining**). Open the caret beside **Pause** and pick **Stop all now** (or **Stop now** while draining) to cancel every running turn and check at once.
+
+Your messages still run while paused. **Resume** starts waiting threads one after another. Stopping the lead pauses its goal.
 
 ## When you are away
 

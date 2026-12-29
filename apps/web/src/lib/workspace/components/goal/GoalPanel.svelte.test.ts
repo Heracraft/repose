@@ -477,4 +477,140 @@ describe('GoalPanel (Direction 3 — Focus-First Outcome Canvas)', () => {
 		expect(modelTags).toHaveLength(1);
 		expect(modelTags[0].textContent?.trim()).toBe('DeepSeek Flash');
 	});
+
+	it('renders mutually-exclusive lifecycle controls (never Wake + Pause together), guardrails, and checks (I-2768)', () => {
+		const onPause = vi.fn(async () => {});
+		const onStopAll = vi.fn(async () => {});
+		const onContinue = vi.fn(async () => ({ goal: finishedGoal, status: 'woken' as const }));
+		const onUpdatePolicy = vi.fn(async () => {});
+		const onRunCheck = vi.fn(async () => {});
+
+		// 1. Stalled goal -> ONLY Wake lead, NEVER Pause alongside it.
+		const stalledGoal: Goal = {
+			...finishedGoal,
+			finished_at: undefined,
+			steps: [{ id: 's1', title: 'Finish migration', state: 'doing', changed_at: '2026-12-24T14:55:00Z' }],
+			policy: { block_browser_bridge: true, worktrees_only: true },
+			checks: [
+				{
+					id: 'chk-1',
+					name: 'Unit tests',
+					command: 'go test ./...',
+					status: 'pass',
+					exit_code: 0,
+					duration_ms: 820,
+					summary: '42 passed',
+					ran_at: '2026-12-24T14:56:00Z'
+				},
+				{
+					id: 'chk-2',
+					name: 'Lint',
+					command: 'golangci-lint run',
+					status: 'fail',
+					exit_code: 2,
+					duration_ms: 340,
+					summary: 'unused var foo',
+					ran_at: '2026-12-24T14:56:30Z'
+				}
+			],
+			runtime: {
+				phase: 'needs_attention',
+				attention_reason: 'stalled',
+				working_count: 0,
+				waiting_count: 0,
+				failed_count: 0,
+				held_count: 0,
+				queued_count: 0,
+				blocked_count: 0,
+				draining_count: 0,
+				lead_open: true,
+				leases: [],
+				state_rev: 2
+			}
+		};
+
+		app = mount(GoalPanel, {
+			target: document.body,
+			props: {
+				goal: stalledGoal,
+				threads: [leadThread],
+				approvals: [],
+				agents: testAgents,
+				nowMs: NOW,
+				onPause,
+				onStopAll,
+				onResume: async () => {},
+				onMarkAllDone: vi.fn(),
+				onContinue,
+				onUpdatePolicy,
+				onRunCheck,
+				onReserve: async () => {},
+				onOpenThread: vi.fn(),
+				onOpenProof: vi.fn()
+			}
+		});
+		flushSync();
+
+		const wakeBtn = document.querySelector<HTMLButtonElement>('[data-testid="goal-continue"]');
+		expect(wakeBtn?.textContent?.trim()).toBe('Wake lead');
+		expect(document.querySelector('[data-testid="goal-pause"]')).toBeNull();
+		expect(document.querySelector('[data-testid="goal-stop-all"]')).toBeNull();
+
+		// Checks section renders both pass and fail checks + Re-run button.
+		const checkRows = document.querySelectorAll('[data-testid="goal-check-row"]');
+		expect(checkRows).toHaveLength(2);
+		document.querySelector<HTMLButtonElement>('[data-testid="goal-check-rerun"]')!.click();
+		expect(onRunCheck).toHaveBeenCalledTimes(1);
+
+		// Guardrails live inside Context disclosure and toggle via onUpdatePolicy.
+		document.querySelector<HTMLButtonElement>('[data-testid="goal-context-toggle"]')!.click();
+		flushSync();
+		const pushToggle = document.querySelector<HTMLButtonElement>('[data-testid="goal-policy-push"]')!;
+		pushToggle.click();
+		expect(onUpdatePolicy).toHaveBeenCalledWith({
+			block_browser_bridge: true,
+			worktrees_only: true,
+			block_git_push: true
+		});
+
+		// 2. Running goal -> split Pause + Stop all now menu, NO Wake lead.
+		unmount(app);
+		const runningGoal: Goal = {
+			...stalledGoal,
+			runtime: {
+				...stalledGoal.runtime!,
+				phase: 'running',
+				attention_reason: undefined,
+				working_count: 1,
+				leases: [{ thread_id: 'worker-1', title: 'Worker', kind: 'execution' }],
+				state_rev: 3
+			}
+		};
+		app = mount(GoalPanel, {
+			target: document.body,
+			props: {
+				goal: runningGoal,
+				threads: [leadThread],
+				approvals: [],
+				agents: testAgents,
+				nowMs: NOW,
+				onPause,
+				onStopAll,
+				onResume: async () => {},
+				onMarkAllDone: vi.fn(),
+				onContinue,
+				onReserve: async () => {},
+				onOpenThread: vi.fn(),
+				onOpenProof: vi.fn()
+			}
+		});
+		flushSync();
+
+		expect(document.querySelector('[data-testid="goal-continue"]')).toBeNull();
+		expect(document.querySelector('[data-testid="goal-pause"]')?.textContent?.trim()).toBe('Pause');
+		document.querySelector<HTMLButtonElement>('[data-testid="goal-pause-menu-toggle"]')!.click();
+		flushSync();
+		document.querySelector<HTMLButtonElement>('[data-testid="goal-stop-all"]')!.click();
+		expect(onStopAll).toHaveBeenCalledTimes(1);
+	});
 });

@@ -778,4 +778,100 @@ describe('non-code verification proofs, repo inference, and attention sort', () 
 		expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
 		expect(new Set(ranks).size).toBe(6);
 	});
+
+	it('trusts daemon GoalRuntime over stale or missing client worker summaries (I-2768)', () => {
+		const splitBrainGoal = goal({
+			thread_ids: ['lead', 'w1', 'w2'],
+			steps: [
+				step('Build menus', 'doing', { thread_id: 'w1' }),
+				step('Verify keyboard nav', 'doing', { thread_id: 'w2' })
+			],
+			runtime: {
+				phase: 'running',
+				working_count: 2,
+				waiting_count: 0,
+				failed_count: 0,
+				held_count: 0,
+				queued_count: 0,
+				blocked_count: 0,
+				draining_count: 0,
+				lead_open: true,
+				leases: [
+					{ thread_id: 'w1', title: 'Menu builder', kind: 'execution', status_line: 'Editing LeftRail' },
+					{ thread_id: 'w2', title: 'Keynav builder', kind: 'execution', status_line: 'Running tests' }
+				],
+				wave: {
+					id: 'wv-1',
+					label: 'Builders',
+					wait_for: ['w1', 'w2'],
+					done_ids: ['w1'],
+					created_at: ago(1)
+				},
+				state_rev: 4
+			}
+		});
+		// Client only knows about the idle lead — both workers are missing from threads[]!
+		const st = goalState(splitBrainGoal, [thread('lead', { status: 'idle' })]);
+		expect(st.kind).toBe('working');
+		expect(st.attention).toBe(false);
+		expect(st.label).toBe('Working · Wave 1/2');
+		expect(goalMark(st)).toBe('working');
+
+		// Step view falls back to runtime leases so neither step flashes amber stalled.
+		const v1 = stepView(splitBrainGoal.steps[0], [thread('lead')], [], 'kanali', {
+			runtime: splitBrainGoal.runtime
+		});
+		expect(v1.look).toBe('working');
+		expect(v1.fact?.line).toBe('Editing LeftRail');
+	});
+
+	it('models draining distinctly from paused and stalled via GoalRuntime (I-2768)', () => {
+		const drainingGoal = goal({
+			paused_at: ago(1),
+			runtime: {
+				phase: 'draining',
+				working_count: 2,
+				waiting_count: 0,
+				failed_count: 0,
+				held_count: 0,
+				queued_count: 0,
+				blocked_count: 0,
+				draining_count: 2,
+				held_by: 'paused',
+				lead_open: true,
+				leases: [],
+				state_rev: 2
+			}
+		});
+		const draining = goalState(drainingGoal, []);
+		expect(draining).toMatchObject({
+			kind: 'draining',
+			label: 'Draining, 2 turns finishing',
+			finishing: 2,
+			paused: true,
+			attention: false
+		});
+		expect(goalMark(draining)).toBe('paused');
+
+		const stalledGoal = goal({
+			steps: [step('Finish tests', 'doing')],
+			runtime: {
+				phase: 'needs_attention',
+				attention_reason: 'stalled',
+				working_count: 0,
+				waiting_count: 0,
+				failed_count: 0,
+				held_count: 0,
+				queued_count: 0,
+				blocked_count: 0,
+				draining_count: 0,
+				lead_open: true,
+				leases: [],
+				state_rev: 3
+			}
+		});
+		const stalled = goalState(stalledGoal, [thread('lead')]);
+		expect(stalled).toMatchObject({ kind: 'idle', label: 'Stalled', attention: true });
+		expect(goalMark(stalled)).toBe('waiting');
+	});
 });

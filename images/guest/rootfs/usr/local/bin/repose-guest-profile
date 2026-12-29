@@ -40,7 +40,7 @@ case "${1:-}" in
         # Starting the socket's service pulls the whole chain in,
         # the agents' browser included. The password is the boot's
         # (desktop.nix), the same at every start until a reboot.
-        sudo -n systemctl start repose-novnc.service
+        sudo -n systemctl start repose-novnc.service repose-browser.service
         cat /run/repose/desktop/vnc-password
         ;;
       stop)

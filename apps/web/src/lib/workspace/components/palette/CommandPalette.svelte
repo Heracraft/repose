@@ -6,7 +6,11 @@
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
-	import { restingHitLabel, searchAllThreads } from '$lib/workspace/crossThreadSearch';
+	import {
+		restingHitLabel,
+		restingSearchNote,
+		searchAllThreads
+	} from '$lib/workspace/crossThreadSearch';
 	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
 	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
 	import { fileBaseName } from '$lib/workspace/fs';
@@ -113,6 +117,7 @@
 	let query = $state<string>('');
 	let fileResults = $state<string[]>([]);
 	let messageHits = $state.raw<ThreadSearchResult[]>([]);
+	let messageSearchNote = $state<string>('');
 	let selectedIndex = $state<number>(0);
 	let noMatchAttempted = $state<boolean>(false);
 	let hostTick = $state<number>(0);
@@ -761,10 +766,35 @@
 		}
 
 		if (!isAtFileQuery && trimmed.length >= 2) {
+			const listedThreadKeys = new Set(workspaceStore.threads.map((t) => `${t.machine}:${t.id}`));
 			messageHits.forEach((hit, idx) => {
-				const match = hit.matches.find((m) => m.source !== 'title');
-				if (!match) return;
 				const restLabel = restingHitLabel(hit);
+				const tone: PaletteItem['tone'] =
+					restLabel === 'Frozen'
+						? 'ice'
+						: restLabel === 'Paused'
+							? 'paused'
+							: restLabel === 'Stopped'
+								? 'stopped'
+								: 'none';
+				const match = hit.matches.find((m) => m.source !== 'title');
+				if (!match) {
+					const key = `${hit.thread.machine}:${hit.thread.id}`;
+					if (!hit.title_match || listedThreadKeys.has(key)) return;
+					byGroup.Threads.push({
+						score: 200 - idx,
+						item: {
+							id: `stopped-thr:${key}`,
+							group: 'Threads',
+							title: cleanThreadTitle(hit.thread.title),
+							subtitle: [hit.thread.machine, restLabel].filter(Boolean).join(' · '),
+							tone,
+							icon: 'message',
+							run: () => workspaceStore.selectThread(hit.thread.machine, hit.thread.id)
+						}
+					});
+					return;
+				}
 				const matchesText = hit.match_count > 1 ? `${hit.match_count} matches` : '';
 				byGroup['In messages'].push({
 					score: 100 - idx,
@@ -774,14 +804,7 @@
 						title: cleanThreadTitle(hit.thread.title),
 						snippet: compactSnippetSegments(match.snippet, match.match_start, match.match_end, 12),
 						meta: [restLabel, matchesText].filter(Boolean).join(' · ') || undefined,
-						tone:
-							restLabel === 'Frozen'
-								? 'ice'
-								: restLabel === 'Paused'
-									? 'paused'
-									: restLabel === 'Stopped'
-										? 'stopped'
-										: 'none',
+						tone,
 						icon: 'message',
 						run: () =>
 							workspaceStore.jumpToThreadSearchMatch(hit.thread.machine, hit.thread.id, {
@@ -1014,16 +1037,23 @@
 		const trimmed = query.trim();
 		if (!workspaceStore.paletteOpen || trimmed.length < 2 || trimmed.startsWith('@')) {
 			messageHits = [];
+			messageSearchNote = '';
 			return;
 		}
 		const controller = new AbortController();
 		const timer = setTimeout(() => {
 			void searchAllThreads({ q: trimmed, limit: 6 }, controller.signal)
 				.then((res) => {
-					if (!controller.signal.aborted) messageHits = res.results;
+					if (!controller.signal.aborted) {
+						messageHits = res.results;
+						messageSearchNote = restingSearchNote(res);
+					}
 				})
 				.catch(() => {
-					if (!controller.signal.aborted) messageHits = [];
+					if (!controller.signal.aborted) {
+						messageHits = [];
+						messageSearchNote = '';
+					}
 				});
 		}, 180);
 		return () => {
@@ -1224,6 +1254,10 @@
 					{/if}
 				</div>
 			</div>
+
+			{#if !query.trim().startsWith('@') && query.trim().length >= 2 && messageSearchNote}
+				<p class="ws-palette-note" role="status">{messageSearchNote}</p>
+			{/if}
 
 			<footer class="ws-palette-footer" aria-hidden="true">
 				<span class="ws-palette-hint"><kbd class="ws-kbd">↑↓</kbd> Navigate</span>
@@ -1498,6 +1532,15 @@
 		.ws-palette-input {
 			font-size: 16px;
 		}
+	}
+
+	.ws-palette-note {
+		margin: 0;
+		padding: 6px 14px;
+		border-top: 1px solid var(--hk-hairline);
+		font-size: var(--ws-text-xs);
+		line-height: 15px;
+		color: var(--hk-text-3);
 	}
 
 	@media (max-width: 767.98px) {

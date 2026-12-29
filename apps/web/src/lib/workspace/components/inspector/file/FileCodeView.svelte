@@ -3,6 +3,11 @@
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
 	import {
+		contextMenuTarget,
+		selectedText,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import {
 		computeFileHunks,
 		parseUnifiedDiff,
 		renderDiffLineHtml,
@@ -10,6 +15,7 @@
 	} from '$lib/workspace/diff';
 	import { formatFileAnchor, formatFileBytes } from '$lib/workspace/fs';
 	import { highlightLine } from '$lib/workspace/highlight';
+	import { MAX_DOWNLOAD_BYTES, codeViewMenu } from '$lib/workspace/inspectorContextMenus';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { FsResponse, GitDiffResponse } from '$lib/workspace/types';
 	import Icons from '../../shell/Icons.svelte';
@@ -22,7 +28,9 @@
 		startLine,
 		endLine,
 		scrollNonce = 0,
-		onDownload
+		onDownload,
+		onToggleWordWrap,
+		onCopyContents
 	}: {
 		machine: string;
 		data: FsResponse;
@@ -32,6 +40,10 @@
 		endLine?: number;
 		scrollNonce?: number;
 		onDownload?: () => void;
+		/** Turns `wrap` on or off. */
+		onToggleWordWrap?: () => void;
+		/** Copies the file's text. Absent for a file whose text cannot be copied. */
+		onCopyContents?: () => void;
 	} = $props();
 
 	let scrollerEl = $state<HTMLDivElement | null>(null);
@@ -187,13 +199,8 @@
 		}
 	}
 
-	function copySelectedAnchor(): void {
-		if (!activeRange) return;
-		const target = formatFileAnchor(
-			data.display_path || data.path,
-			activeRange.start,
-			activeRange.end > activeRange.start ? activeRange.end : undefined
-		);
+	function copyAnchor(start: number, end?: number): void {
+		const target = formatFileAnchor(data.display_path || data.path, start, end);
 		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
 			void navigator.clipboard.writeText(target).then(() => {
 				toast(`Copied ${target}`);
@@ -201,20 +208,42 @@
 		}
 	}
 
+	function copySelectedAnchor(): void {
+		if (!activeRange) return;
+		copyAnchor(activeRange.start, activeRange.end > activeRange.start ? activeRange.end : undefined);
+	}
+
+	function quoteLines(start: number, end?: number): void {
+		workspaceStore.quoteFileLinesToComposer(data.display_path || data.path, start, end);
+		toast('Added line reference to composer');
+	}
+
 	function quoteSelection(): void {
 		if (!activeRange) return;
-		workspaceStore.quoteFileLinesToComposer(
-			data.display_path || data.path,
-			activeRange.start,
-			activeRange.end > activeRange.start ? activeRange.end : undefined
-		);
-		toast('Added line reference to composer');
+		quoteLines(activeRange.start, activeRange.end > activeRange.start ? activeRange.end : undefined);
 	}
 
 	function clearSelection(): void {
 		selStart = null;
 		selEnd = null;
 		anchorDismissed = true;
+	}
+
+	/** The rows are `{@html}`: one menu on the table finds the line under the pointer. */
+	function codeMenu(event: MouseEvent, table: Element): ContextMenuInput[] | null {
+		const at = event.target instanceof Element ? event.target.closest('[data-ln]') : null;
+		const line = Number(at?.getAttribute('data-ln')) || null;
+		return codeViewMenu(
+			{ mode, selection: selectedText(table), line, range: activeRange, wrap },
+			{
+				quote: quoteLines,
+				copyReference: copyAnchor,
+				clearSelection,
+				toggleWrap: onToggleWordWrap,
+				copyFile: onCopyContents,
+				download: mode === 'code' && data.size_bytes <= MAX_DOWNLOAD_BYTES ? onDownload : undefined
+			}
+		);
 	}
 </script>
 
@@ -291,7 +320,11 @@
 					</span>
 					<span class="fcv-diff-rel ws-mono">{data.git_rel_path || data.name}</span>
 				</div>
-				<div class="fcv-diff-table ws-diff-code" class:is-wrap={wrap}>
+				<div
+					class="fcv-diff-table ws-diff-code"
+					class:is-wrap={wrap}
+					use:contextMenuTarget={{ label: 'Code actions', build: codeMenu }}
+				>
 					{#each computedDiff.hunks as hunk, hIdx (hunk.header + hIdx)}
 						<div class="fcv-hunk-head ws-mono">{hunk.header}</div>
 						{#each hunk.lines as line, lIdx (lIdx)}
@@ -321,7 +354,13 @@
 			{#if rawLines.length === 0}
 				<div class="fcv-state">Empty file</div>
 			{:else}
-				<div class="fcv-code-table ws-diff-code" class:is-wrap={wrap} role="region" aria-label={data.name}>
+				<div
+					class="fcv-code-table ws-diff-code"
+					class:is-wrap={wrap}
+					role="region"
+					aria-label={data.name}
+					use:contextMenuTarget={{ label: 'Code actions', build: codeMenu }}
+				>
 					{#each highlightedLines as html, idx (idx)}
 						{@const ln = idx + 1}
 						{@const isSelected = Boolean(

@@ -38,6 +38,10 @@ type Config struct {
 	TriggersPath      string
 	ScriptsPath       string
 	ThreadsDir        string
+	// SecretsDir is the directory of named secret files scrubbed from tool
+	// outputs and persisted threads (such as /run/repose/secrets in hosted mode).
+	// Empty uses pattern-only scrubbing so tests never read the host VM's secrets.
+	SecretsDir string
 	// WakeSocket is the socket that starts this daemon when something connects.
 	// A timer connects to it when a held thread goes on. Empty sets no timer.
 	WakeSocket string
@@ -68,9 +72,9 @@ type Config struct {
 	// "repose-workspace goal".
 	GoalCommand string
 	Demo        bool
-	Mode          string // "local" | "hosted"
-	Version       string
-	Logger        *slog.Logger
+	Mode        string // "local" | "hosted"
+	Version     string
+	Logger      *slog.Logger
 }
 
 // Server serves the unified workspace REST, SSE, and WebSocket API.
@@ -114,6 +118,7 @@ type Server struct {
 	cdpPort          int
 	vncPort          int
 	desktopStartFn   func(context.Context) (string, error)
+	browserRunningFn func(context.Context) bool
 	asideExecFn      func(context.Context, asideRunSpec) (asideExecResult, error)
 	asideTimeout     time.Duration
 	asideSem         chan struct{}
@@ -173,9 +178,12 @@ func NewServer(cfg Config) *Server {
 	gov := NewGovernanceManager(fleet.LocalSlug(), cfg.Demo, broker)
 	gov.ConfigureTriggersPersistence(cfg.TriggersPath)
 	models := NewModelDiscovery(cfg.HomeDir)
+	redactor := NewWorkspaceRedactor(cfg.SecretsDir)
 	scanner := NewTranscriptScanner(cfg.HomeDir)
 	scanner.SetModelDiscovery(models)
+	scanner.SetRedactor(redactor)
 	runner := NewThreadRunner(fleet, gov, scanner, broker, cfg.Demo)
+	runner.SetRedactor(redactor)
 	runner.log, runner.goalCommand = log, cfg.GoalCommand
 	runner.takeHeldState(newHeldAgents(cfg.HoldBin, cfg.HoldDir, cfg.Version, log))
 	runner.workspaceSocket, runner.workspaceAddr = strings.TrimSpace(cfg.SocketPath), strings.TrimSpace(cfg.Addr)
@@ -577,15 +585,12 @@ func (s *Server) StartWatchers(ctx context.Context) {
 		portsTick := time.NewTicker(1500 * time.Millisecond)
 		gitTick := time.NewTicker(4 * time.Second)
 		attachSweepTick := time.NewTicker(1 * time.Hour)
-		scheduleTick := time.NewTicker(30 * time.Second)
 		defer grantTick.Stop()
 		defer portsTick.Stop()
 		defer gitTick.Stop()
 		defer attachSweepTick.Stop()
-		defer scheduleTick.Stop()
 
 		lastGitFP := ""
-		lastScheduleCheck := time.Now().UTC()
 
 		for {
 			select {
@@ -594,17 +599,6 @@ func (s *Server) StartWatchers(ctx context.Context) {
 			case <-attachSweepTick.C:
 				sweepAttachments()
 				ReapOrphanViews(s.term.socket, time.Minute)
-			case now := <-scheduleTick.C:
-				due := s.gov.ClaimDueScheduledTriggers(lastScheduleCheck, now.UTC())
-				lastScheduleCheck = now.UTC()
-				for _, dt := range due {
-					if s.runner.scheduledRunWaits(dt.Machine, dt.Trigger) {
-						continue
-					}
-					go func(machine, triggerID string) {
-						_, _ = s.runner.FireTrigger(ctx, machine, triggerID, FireTriggerRequest{})
-					}(dt.Machine, dt.Trigger.ID)
-				}
 			case now := <-grantTick.C:
 				s.gov.ExpireGrants(now.UTC())
 			case <-s.portsTriggerCh:
@@ -734,6 +728,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/ports/{port}/stop", s.handleStopPort)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/preview/mint", s.handlePreviewMint)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/preview/screenshot", s.handlePreviewScreenshot)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/browser/status", s.handleBrowserStatus)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/browser/tabs", s.handleBrowserTabs)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/browser/tabs", s.handleBrowserTabsMutate)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/browser/screenshot", s.handleBrowserScreenshot)
@@ -2072,6 +2067,15 @@ func (s *Server) handleBrowserScreenshot(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleBrowserStatus(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.GetBrowserStatus(r.Context(), m))
+}
+
 func (s *Server) handleBrowserTabs(w http.ResponseWriter, r *http.Request) {
 	m := r.PathValue("m")
 	if !isSafeSlug(m) || !s.fleet.Exists(m) {
@@ -2360,6 +2364,10 @@ func (s *Server) handleRevokeGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Mode == "hosted" && !s.cfg.Demo {
+		writeJSONError(w, http.StatusGone, "triggers are managed by the control plane; use /v1/projects/{id}/triggers")
+		return
+	}
 	m := r.PathValue("m")
 	if !isSafeSlug(m) || !s.fleet.Exists(m) {
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
@@ -2388,6 +2396,10 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Mode == "hosted" && !s.cfg.Demo {
+		writeJSONError(w, http.StatusGone, "triggers are managed by the control plane; use /v1/projects/{id}/triggers")
+		return
+	}
 	m := r.PathValue("m")
 	tid := r.PathValue("tid")
 	if !isSafeSlug(m) || tid == "" {
@@ -2416,6 +2428,10 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteTrigger(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Mode == "hosted" && !s.cfg.Demo {
+		writeJSONError(w, http.StatusGone, "triggers are managed by the control plane; use /v1/projects/{id}/triggers")
+		return
+	}
 	m := r.PathValue("m")
 	tid := r.PathValue("tid")
 	if !isSafeSlug(m) || tid == "" {

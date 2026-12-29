@@ -66,6 +66,7 @@ func beginReplay(t *testing.T, agent AgentKind, plan replayPlan) *replay {
 	home := t.TempDir()
 	fleet := NewFleetManager(home, t.TempDir(), false, broker)
 	runner := NewThreadRunner(fleet, NewGovernanceManager(fleet.LocalSlug(), false, broker), NewTranscriptScanner(home), broker, false)
+	runner.titleExecFn = noTitle
 	t.Cleanup(runner.Close)
 
 	rp := &replay{t: t, runner: runner, machine: fleet.LocalSlug(), log: logPath}

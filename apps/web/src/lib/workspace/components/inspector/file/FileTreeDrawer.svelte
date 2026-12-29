@@ -1,5 +1,8 @@
 <script lang="ts">
+	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { fileTreeEntryMenu } from '$lib/workspace/inspectorContextMenus';
 	import type { FsEntry, FsKind } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../../shell/Icons.svelte';
 
@@ -8,13 +11,16 @@
 		rootPath = '',
 		worktree,
 		activePath = '',
-		onSelectFile
+		onSelectFile,
+		onOpenFolder
 	}: {
 		machine: string;
 		rootPath?: string;
 		worktree?: string;
 		activePath?: string;
 		onSelectFile: (entry: FsEntry) => void;
+		/** Shows a folder in the main pane. */
+		onOpenFolder?: (entry: FsEntry) => void;
 	} = $props();
 
 	let filter = $state('');
@@ -85,6 +91,26 @@
 		}
 	}
 
+	async function download(entry: FsEntry): Promise<void> {
+		try {
+			await api.downloadFsFile(machine, entry.path, entry.name, worktree);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Download failed');
+		}
+	}
+
+	function entryMenu(entry: FsEntry): ContextMenuInput[] | 'native' {
+		return fileTreeEntryMenu(
+			entry,
+			{ expanded: Boolean(expanded[entry.path]) },
+			{
+				open: () => onSelectFile(entry),
+				toggle: () => void toggleDir(entry),
+				openFolder: () => onOpenFolder?.(entry),
+				download: () => download(entry)
+			}
+		);
+	}
 	function entryIcon(kind: FsKind, blocked?: boolean): IconName {
 		if (blocked) return 'lock';
 		if (kind === 'dir') return 'folder';
@@ -118,6 +144,7 @@
 					style:padding-left={`${8 + depth * 14}px`}
 					aria-disabled="true"
 					title="Protected"
+					use:contextMenuTarget={() => entryMenu(entry)}
 				>
 					<span class="ftd-chev-spacer"></span>
 					<span class="ftd-icon"><Icons name="lock" size={13} /></span>
@@ -130,6 +157,7 @@
 					class:is-active={isActive}
 					style:padding-left={`${8 + depth * 14}px`}
 					title={entry.path}
+					use:contextMenuTarget={{ label: 'File actions', build: () => entryMenu(entry) }}
 					onclick={() => {
 						if (isDir) {
 							void toggleDir(entry);

@@ -1,18 +1,31 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import { formatFileAnchor, parseMarkdownFrontmatter } from '$lib/workspace/fs';
+	import {
+		SEPARATOR,
+		contextMenuTarget,
+		type ContextMenuInput
+	} from '$lib/workspace/contextMenu.svelte';
+	import { menuOrNull } from '$lib/workspace/contextMenuRows';
 	import { renderMarkdown, type MarkdownFileClick } from '$lib/workspace/markdown';
+	import { markdownContextRows } from '$lib/workspace/markdownContextRows';
 	import type { FsResponse } from '$lib/workspace/types';
 	import { workspaceMarkdown } from '../../canvas/MarkdownContent.svelte';
 
 	let {
 		machine,
 		data,
-		onOpenPath
+		onOpenPath,
+		onViewCode,
+		onCopyFile
 	}: {
 		machine: string;
 		data: FsResponse;
 		onOpenPath: (path: string, opts?: { startLine?: number; endLine?: number }) => void;
+		/** Shows the file's source (the viewer's Code mode). Its menu row shows when this is given. */
+		onViewCode?: () => void;
+		/** Copies the whole file. Its menu row shows when this is given. */
+		onCopyFile?: () => void;
 	} = $props();
 
 	let containerEl = $state<HTMLDivElement | null>(null);
@@ -40,10 +53,36 @@
 		}
 		onOpenPath(click.path, { startLine: click.startLine, endLine: click.endLine });
 	}
+
+	/** What is under the pointer in the rendered text, then the file's own rows. */
+	function articleContextMenu(event: MouseEvent, root: Element): ContextMenuInput[] | null {
+		return menuOrNull([
+			...markdownContextRows(event, { root, onOpenPath }),
+			SEPARATOR,
+			onViewCode && {
+				type: 'item',
+				id: 'view-code',
+				label: 'View code',
+				icon: 'code',
+				run: onViewCode
+			},
+			onCopyFile && {
+				type: 'item',
+				id: 'copy-file',
+				label: 'Copy file',
+				icon: 'copy',
+				run: onCopyFile
+			}
+		]);
+	}
 </script>
 
 <div class="fmv-root ws-scroll" bind:this={containerEl}>
-	<article class="fmv-article" use:workspaceMarkdown={{ machine, onFileClick: handleFileLink }}>
+	<article
+		class="fmv-article"
+		use:workspaceMarkdown={{ machine, onFileClick: handleFileLink }}
+		use:contextMenuTarget={{ label: 'Document actions', build: articleContextMenu }}
+	>
 		{#if parsed.entries.length > 0}
 			<dl class="fmv-frontmatter" aria-label="Document properties">
 				{#each parsed.entries as entry (entry.key)}

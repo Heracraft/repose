@@ -14,13 +14,17 @@ export function goalKey(machine: string, lead: string): string {
 
 /**
  * True when `next` may replace `prev`. A goal's revision goes up on every
- * change, so an older one is a late answer. A goal with another `created_at`
- * is a new goal on the same lead and replaces whatever was there.
+ * persisted change, and `runtime.state_rev` goes up on reactive lease/runtime
+ * updates between revisions. A goal with another `created_at` replaces whatever
+ * was there.
  */
 export function goalSupersedes(prev: Goal | undefined, next: Goal): boolean {
 	if (!prev) return true;
 	if (prev.created_at !== next.created_at) return true;
-	return next.revision >= prev.revision;
+	if (next.revision !== prev.revision) return next.revision > prev.revision;
+	const prevRev = prev.runtime?.state_rev ?? 0;
+	const nextRev = next.runtime?.state_rev ?? 0;
+	return nextRev >= prevRev;
 }
 
 class GoalsClientState {

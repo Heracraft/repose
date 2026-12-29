@@ -150,6 +150,7 @@
 							<tr>
 								<th scope="col">Name</th>
 								<th scope="col" class="c-fires">Fires on</th>
+								{#if triggers?.length}<th scope="col" class="c-mode">Runs as</th>{/if}
 								<th scope="col" class="c-status">Status</th>
 								<th scope="col" class="c-last">Last run</th>
 								{#if scheduled}<th scope="col" class="c-next">Next run</th>{/if}
@@ -180,6 +181,11 @@
 										{fires(row)}{#if zoneNote(t)}<span class="muted zone">{zoneNote(t)}</span
 											>{/if}{#if r}<span class="muted zone">to your app</span>{/if}
 									</td>
+									{#if triggers?.length}
+										<td class="c-mode"
+											>{t ? (t.headless ? 'Background' : 'Workspace thread') : ''}</td
+										>
+									{/if}
 									<td class="c-status">
 										<span class="status-chip" class:status-chip--on={on}>
 											<span class="hk-dot {on ? 'hk-dot--on' : 'hk-dot--idle'}" aria-hidden="true"
@@ -332,6 +338,7 @@
 		display: inline-block;
 		vertical-align: -0.1875rem;
 	}
+	.c-mode,
 	.c-status,
 	.c-last,
 	.c-next {
@@ -339,6 +346,7 @@
 	}
 	@media (max-width: 767.98px) {
 		.c-fires,
+		.c-mode,
 		.c-next {
 			display: none;
 		}

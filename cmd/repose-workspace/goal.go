@@ -35,6 +35,12 @@ const goalUsage = `usage: repose-workspace goal [--socket PATH | --addr HOST:POR
                 [--thread-id ID] [--proof PROOF] [--note NOTE] [--now TEXT]
                 update one step or add a new step without wiping other steps
   now           [--now TEXT | TEXT] update the one-line status
+  wave          --wait-for ID1,ID2 [--label TEXT] [--wake-on all_done|any_done]
+                register a wave barrier to wake the lead once after parallel workers finish
+  check         --name NAME --cmd COMMAND [--worktree PATH]
+                run a daemon-verified check command and record pass/fail on the goal
+  handoff       [--note TEXT] [--wake]
+                rotate the lead's context using a fresh Blackboard snapshot
   settle-worker [--worker ID | ID] settle a finished idle worker of this goal
   roster        [--json] print live healthy worker harnesses, models, and effort tiers
   decide        --what TEXT --why TEXT   record a choice you made without asking
@@ -79,6 +85,13 @@ var goalValueFlags = map[string]bool{
 	"note":      true,
 	"worker":    true,
 	"worker-id": true,
+	"wait-for":  true,
+	"label":     true,
+	"wake-on":   true,
+	"name":      true,
+	"cmd":       true,
+	"command":   true,
+	"worktree":  true,
 }
 
 // reorderGoalFlags moves flags ahead of positional arguments so callers can
@@ -142,6 +155,14 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	stepNote := fs.String("note", "", "")
 	worker := fs.String("worker", "", "")
 	workerID := fs.String("worker-id", "", "")
+	waitFor := fs.String("wait-for", "", "")
+	waveLabel := fs.String("label", "", "")
+	wakeOn := fs.String("wake-on", "", "")
+	checkName := fs.String("name", "", "")
+	checkCmd := fs.String("cmd", "", "")
+	checkCommand := fs.String("command", "", "")
+	checkWorktree := fs.String("worktree", "", "")
+	handoffWake := fs.Bool("wake", false, "")
 
 	if err := fs.Parse(reorderGoalFlags(top.Args()[1:])); err != nil {
 		_, _ = fmt.Fprint(stderr, goalUsage)
@@ -156,7 +177,7 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	switch verb {
-	case "show", "steps", "step", "now", "settle-worker", "roster", "decide", "finish":
+	case "show", "steps", "step", "now", "wave", "check", "handoff", "settle-worker", "roster", "decide", "finish":
 	default:
 		_, _ = fmt.Fprint(stderr, goalUsage)
 		return 1
@@ -258,6 +279,50 @@ func runGoal(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return fail(reason)
 		}
 		_, _ = fmt.Fprintln(stdout, "Status updated.")
+	case "wave":
+		var ids []string
+		for _, part := range strings.Split(*waitFor, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		body, _ := json.Marshal(workspace.SetGoalWaveRequest{
+			WaitFor: ids,
+			Label:   strings.TrimSpace(*waveLabel),
+			WakeOn:  strings.TrimSpace(*wakeOn),
+		})
+		if _, reason := d.call(http.MethodPost, path+"/wave", body, &goal); reason != "" {
+			return fail(reason)
+		}
+		if len(ids) == 0 {
+			_, _ = fmt.Fprintln(stdout, "Wave barrier cleared.")
+		} else {
+			_, _ = fmt.Fprintf(stdout, "Wave barrier armed for %d worker(s).\n", len(ids))
+		}
+	case "check":
+		cmdLine := strings.TrimSpace(*checkCmd)
+		if cmdLine == "" {
+			cmdLine = strings.TrimSpace(*checkCommand)
+		}
+		body, _ := json.Marshal(workspace.RunGoalCheckRequest{
+			Name:     strings.TrimSpace(*checkName),
+			Command:  cmdLine,
+			Worktree: strings.TrimSpace(*checkWorktree),
+		})
+		chk, reason := d.callCheck(path+"/checks/run", body)
+		if reason != "" {
+			return fail(reason)
+		}
+		_, _ = fmt.Fprintf(stdout, "Check %q: %s (exit %d, %dms).\n", chk.Name, chk.Status, chk.ExitCode, chk.DurationMs)
+	case "handoff":
+		body, _ := json.Marshal(workspace.RotateGoalConductorRequest{
+			Note: strings.TrimSpace(*stepNote),
+			Wake: *handoffWake,
+		})
+		if _, reason := d.call(http.MethodPost, path+"/rotate", body, &goal); reason != "" {
+			return fail(reason)
+		}
+		_, _ = fmt.Fprintln(stdout, "Lead context rotated with Blackboard snapshot.")
 	case "settle-worker":
 		target := strings.TrimSpace(*worker)
 		if target == "" {
@@ -359,12 +424,38 @@ func formatPrettyGoal(resp goalLiveResponse) string {
 		name = "(unnamed)"
 	}
 	state := "active"
-	if g.FinishedAt != "" {
+	if g.Runtime != nil && g.Runtime.Phase != "" {
+		state = string(g.Runtime.Phase)
+	} else if g.FinishedAt != "" {
 		state = "finished"
 	} else if g.PausedAt != "" {
 		state = "paused"
 	}
 	fmt.Fprintf(&b, "Goal: %s (%s) [%s]\n", name, g.LeadThreadID, state)
+	if g.Policy != nil && !g.Policy.IsEmpty() {
+		var rules []string
+		if g.Policy.BlockBrowserBridge {
+			rules = append(rules, "no-browser-bridge")
+		}
+		if g.Policy.BlockGitPush {
+			rules = append(rules, "no-git-push")
+		}
+		if g.Policy.WorktreesOnly {
+			rules = append(rules, "worktrees-only")
+		}
+		if g.Policy.BaseBranch != "" {
+			rules = append(rules, "base="+g.Policy.BaseBranch)
+		}
+		fmt.Fprintf(&b, "Policy: %s\n", strings.Join(rules, ", "))
+	}
+	if g.Runtime != nil && g.Runtime.Wave != nil && len(g.Runtime.Wave.WaitFor) > 0 {
+		w := g.Runtime.Wave
+		lbl := w.Label
+		if lbl == "" {
+			lbl = w.ID
+		}
+		fmt.Fprintf(&b, "Wave: %s (%d/%d done)\n", lbl, len(w.DoneIDs), len(w.WaitFor))
+	}
 	if resp.BaseBranch != "" || resp.BaseCommit != "" {
 		base := resp.BaseBranch
 		if base == "" {
@@ -469,6 +560,12 @@ func formatPrettyGoal(resp goalLiveResponse) string {
 		}
 		if len(leadDecisions) > limit {
 			fmt.Fprintf(&b, "  ... and %d more\n", len(leadDecisions)-limit)
+		}
+	}
+	if len(g.Checks) > 0 {
+		b.WriteString("\nChecks:\n")
+		for _, c := range g.Checks {
+			fmt.Fprintf(&b, "  [%s] %s (exit %d): %s\n", c.Status, c.Name, c.ExitCode, c.Summary)
 		}
 	}
 	if len(g.Links) > 0 {
@@ -593,6 +690,34 @@ func (d goalDaemon) call(method, path string, body []byte, goal *goalView) (raw 
 	}
 	_ = json.Unmarshal(out.Goal, goal)
 	return out.Goal, ""
+}
+
+func (d goalDaemon) callCheck(path string, body []byte) (workspace.GoalCheck, string) {
+	client := d.client()
+	client.Timeout = 135 * time.Second
+	req, err := http.NewRequest(http.MethodPost, d.base()+path, bytes.NewReader(body))
+	if err != nil {
+		return workspace.GoalCheck{}, goalNoDaemon
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return workspace.GoalCheck{}, goalNoDaemon
+	}
+	defer func() { _ = resp.Body.Close() }()
+	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var out struct {
+		Check workspace.GoalCheck `json:"check"`
+		Error string              `json:"error"`
+	}
+	_ = json.Unmarshal(answer, &out)
+	if resp.StatusCode >= 300 {
+		if out.Error == "" {
+			out.Error = fmt.Sprintf("Workspace answered %d.", resp.StatusCode)
+		}
+		return workspace.GoalCheck{}, out.Error
+	}
+	return out.Check, ""
 }
 
 // goalCommandFor is the command the lead's brief prints: this binary, and the

@@ -54,8 +54,11 @@
 		AgentOption,
 		AttachmentRef,
 		Goal,
+		GoalCheck,
+		GoalPolicy,
 		PendingApproval,
-		ThreadSummary
+		ThreadSummary,
+		WakeGoalResult
 	} from '$lib/workspace/types';
 	import { agentName, formatLimitReset } from '$lib/workspace/usageLimits';
 	import {
@@ -65,6 +68,8 @@
 		poolEntryLabel,
 		workersToPoolEntries
 	} from '$lib/workspace/workerPool';
+	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard, menuOrNull } from '$lib/workspace/contextMenuRows';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import AttachmentLightbox from '../canvas/AttachmentLightbox.svelte';
 	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
@@ -106,9 +111,12 @@
 		onSetDecisionFilter,
 		onScrollTopChange,
 		onPause,
+		onStopAll,
 		onResume,
 		onMarkAllDone,
 		onContinue,
+		onUpdatePolicy,
+		onRunCheck,
 		onReserve,
 		onOpenThread,
 		onOpenThreadSide,
@@ -151,9 +159,12 @@
 		onSetDecisionFilter?: (filter: GoalDecisionFilter) => void;
 		onScrollTopChange?: (top: number) => void;
 		onPause: () => Promise<unknown>;
+		onStopAll?: () => Promise<unknown>;
 		onResume: () => Promise<unknown>;
 		onMarkAllDone: () => void;
-		onContinue: () => Promise<unknown>;
+		onContinue: () => Promise<WakeGoalResult | unknown>;
+		onUpdatePolicy?: (policy: GoalPolicy) => Promise<unknown>;
+		onRunCheck?: (check: GoalCheck) => Promise<unknown>;
 		onReserve: (percent: number) => Promise<unknown>;
 		onOpenThread: (threadId: string) => void;
 		onOpenThreadSide?: (threadId: string) => void;
@@ -181,10 +192,17 @@
 
 	let views = $derived(
 		goal.steps.map((s) =>
-			stepView(mine.length > 0 ? s : { ...s, thread_id: undefined }, mine, approvals, goal.machine, {
-				reportsFrom: reportsWaiting(leadQueue),
-				repo
-			})
+			stepView(
+				mine.length > 0 || goal.runtime ? s : { ...s, thread_id: undefined },
+				mine,
+				approvals,
+				goal.machine,
+				{
+					reportsFrom: reportsWaiting(leadQueue),
+					repo,
+					runtime: goal.runtime
+				}
+			)
 		)
 	);
 
@@ -224,6 +242,77 @@
 	function openThreadDefault(threadId: string): void {
 		if (onOpenThreadSide) onOpenThreadSide(threadId);
 		else onOpenThread(threadId);
+	}
+
+	// Right-click menus. Each needs two rows to open: with no side pane a thread has one way to open.
+
+	function threadContextMenu(threadId: string): ContextMenuInput[] | null {
+		return menuOrNull([
+			onOpenThreadSide && {
+				type: 'item',
+				id: 'open-split',
+				label: 'Open in split',
+				icon: 'thread-side',
+				run: () => onOpenThreadSide(threadId)
+			},
+			{
+				type: 'item',
+				id: 'open-centre',
+				label: 'Open in the centre',
+				icon: 'promote',
+				run: () => onOpenThread(threadId)
+			}
+		]);
+	}
+
+	function fileContextMenu(path: string): ContextMenuInput[] | null {
+		if (!path) return null;
+		return menuOrNull([
+			onOpenFile && {
+				type: 'item',
+				id: 'open-file',
+				label: 'Open',
+				icon: 'file',
+				run: () => onOpenFile(path)
+			},
+			{
+				type: 'item',
+				id: 'copy-path',
+				label: 'Copy path',
+				icon: 'copy',
+				run: () => copyToClipboard(path, 'Path copied')
+			}
+		]);
+	}
+
+	/** A link the lead gave. `keepList`: the row sits in the open list of links, which stays open. */
+	function linkContextMenu(href: string, keepList = false): ContextMenuInput[] | null {
+		if (!href) return null;
+		if (!keepList) linksMenuWhere = null;
+		return [
+			{
+				type: 'item',
+				id: 'open-link',
+				label: 'Open link',
+				icon: 'external',
+				run: () => {
+					linksMenuWhere = null;
+					if (!onOpenLink?.(href, new MouseEvent('click')) && typeof window !== 'undefined') {
+						window.open(href, '_blank', 'noopener,noreferrer');
+					}
+				}
+			},
+			{
+				type: 'item',
+				id: 'copy-link',
+				label: 'Copy link',
+				icon: 'link',
+				run: () => {
+					linksMenuWhere = null;
+					copyToClipboard(href, 'Link copied');
+				}
+			}
+		];
 	}
 
 	let leadModelBadge = $derived(formatThreadModelBadge(lead, agents));
@@ -332,9 +421,21 @@
 		focusOnOpen = true;
 	});
 
-	let contextCount = $derived(countGoalContextItems(goal.context));
+	let activePolicyCount = $derived.by(() => {
+		const p = goal.policy;
+		if (!p) return 0;
+		return (
+			(p.block_browser_bridge ? 1 : 0) +
+			(p.block_git_push ? 1 : 0) +
+			(p.worktrees_only ? 1 : 0) +
+			(p.base_branch?.trim() ? 1 : 0)
+		);
+	});
+	let contextCount = $derived(countGoalContextItems(goal.context) + activePolicyCount);
 	let workerPoolEntries = $derived(workersToPoolEntries(goal.workers, agents));
-	let hasContextPanel = $derived(contextCount > 0 || workerPoolEntries.length > 0);
+	let hasContextPanel = $derived(
+		contextCount > 0 || workerPoolEntries.length > 0 || (!goal.finished_at && Boolean(onUpdatePolicy))
+	);
 	let hasCompletionNotes = $derived(Boolean(tested || leftOut));
 	let hasContextSpecRows = $derived(
 		Boolean(
@@ -342,9 +443,12 @@
 				(goal.context?.skills?.length ?? 0) > 0 ||
 				(goal.context?.files?.length ?? 0) > 0 ||
 				(goal.context?.thread_ids?.length ?? 0) > 0 ||
-				workerPoolEntries.length > 0
+				workerPoolEntries.length > 0 ||
+				activePolicyCount > 0 ||
+				Boolean(onUpdatePolicy)
 		)
 	);
+	let checks = $derived(goal.checks ?? []);
 
 	let activeDisclosure = $derived.by<HeroDisclosure | null>(() => {
 		if (activeLocalDisclosure === 'context' && hasContextPanel) return 'context';
@@ -601,10 +705,33 @@
 		return who || ageStr;
 	});
 
-	// ---- Pause, resume, continue
+	// ---- Pause, drain, hard stop, resume, lease-aware wake (mutually exclusive, I-2768)
 	let pausing = $state(false);
+	let stoppingAll = $state(false);
+	let pauseMenuOpen = $state(false);
+	let pauseMenuEl = $state<HTMLElement | undefined>(undefined);
+	let updatingPolicy = $state(false);
+	let runningCheckIds = $state<Record<string, boolean>>({});
+
+	$effect(() => {
+		if (!pauseMenuOpen || typeof window === 'undefined') return;
+		const onPointerDown = (e: PointerEvent) => {
+			if (!pauseMenuEl || !pauseMenuEl.contains(e.target as Node)) pauseMenuOpen = false;
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape') pauseMenuOpen = false;
+		};
+		window.addEventListener('pointerdown', onPointerDown, true);
+		window.addEventListener('keydown', onKeyDown);
+		return () => {
+			window.removeEventListener('pointerdown', onPointerDown, true);
+			window.removeEventListener('keydown', onKeyDown);
+		};
+	});
+
 	async function togglePause(): Promise<void> {
 		if (pausing) return;
+		pauseMenuOpen = false;
 		pausing = true;
 		try {
 			await (goal.paused_at ? onResume() : onPause());
@@ -616,19 +743,73 @@
 			pausing = false;
 		}
 	}
-	let canPause = $derived(!goal.finished_at && status.leadOpen);
-	let canContinue = $derived(status.kind === 'idle' && status.attention && !!lead);
+
+	async function stopAllNow(): Promise<void> {
+		if (!onStopAll || stoppingAll) return;
+		pauseMenuOpen = false;
+		stoppingAll = true;
+		try {
+			await onStopAll();
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'Could not stop running turns'));
+		} finally {
+			stoppingAll = false;
+		}
+	}
+
+	let canWake = $derived(status.kind === 'idle' && status.attention && (Boolean(lead) || Boolean(goal.runtime)));
+	let isDraining = $derived(status.kind === 'draining');
+	let isPaused = $derived(status.kind === 'paused' || (Boolean(goal.paused_at) && !isDraining));
+	let canPause = $derived(!goal.finished_at && status.leadOpen && !canWake && !isDraining && !isPaused);
+	let showSplitPause = $derived(canPause && Boolean(onStopAll) && status.working > 0);
 	let continuing = $state(false);
 	async function continueGoal(): Promise<void> {
 		if (continuing) return;
 		continuing = true;
 		try {
-			await onContinue();
+			const res = (await onContinue()) as WakeGoalResult | undefined;
+			if (res && typeof res === 'object' && 'status' in res && res.status !== 'woken' && res.message) {
+				toast.info(res.message);
+			}
 		} catch (err) {
-			toast.error(formatWorkspaceError(err, `Could not send to ${leadName(lead)}`));
+			toast.error(formatWorkspaceError(err, `Could not wake ${leadName(lead)}`));
 		} finally {
 			continuing = false;
 		}
+	}
+
+	async function togglePolicyFlag(key: 'block_browser_bridge' | 'block_git_push' | 'worktrees_only'): Promise<void> {
+		if (!onUpdatePolicy || updatingPolicy) return;
+		updatingPolicy = true;
+		const cur = goal.policy ?? {};
+		const next: GoalPolicy = { ...cur, [key]: !cur[key] };
+		try {
+			await onUpdatePolicy(next);
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, 'Could not update guardrails'));
+		} finally {
+			updatingPolicy = false;
+		}
+	}
+
+	async function rerunCheck(chk: GoalCheck): Promise<void> {
+		if (!onRunCheck || runningCheckIds[chk.id]) return;
+		runningCheckIds = { ...runningCheckIds, [chk.id]: true };
+		try {
+			await onRunCheck(chk);
+		} catch (err) {
+			toast.error(formatWorkspaceError(err, `Could not run ${chk.name}`));
+		} finally {
+			const next = { ...runningCheckIds };
+			delete next[chk.id];
+			runningCheckIds = next;
+		}
+	}
+
+	function formatCheckDuration(ms?: number): string {
+		if (!ms || ms <= 0) return '';
+		if (ms < 1000) return `${ms}ms`;
+		return `${(ms / 1000).toFixed(1)}s`;
 	}
 
 	let canMarkDone = $derived(!!goal.finished_at && openThreads.length > 0);
@@ -686,7 +867,10 @@
 
 {#snippet threadRow(t: ThreadSummary, tone: 'wait' | 'fail')}
 	{@const badge = formatThreadModelBadge(t, agents)}
-	<li class="gp-ask">
+	<li
+		class="gp-ask"
+		use:contextMenuTarget={{ label: 'Thread actions', build: () => threadContextMenu(t.id) }}
+	>
 		<span class="gp-ask-mark"><StepMark look={tone === 'wait' ? 'waiting' : 'failed'} /></span>
 		<div class="gp-ask-main">
 			<div class="gp-ask-head">
@@ -726,6 +910,10 @@
 				rel="noopener noreferrer"
 				title={item.href}
 				data-testid="goal-open"
+				use:contextMenuTarget={{
+					label: 'Link actions',
+					build: () => linkContextMenu(item.href)
+				}}
 				onclick={(e) => {
 					if (onOpenLink?.(item.href, e)) e.preventDefault();
 				}}
@@ -752,6 +940,10 @@
 				rel="noopener noreferrer"
 				title={first.href}
 				data-testid="goal-open"
+				use:contextMenuTarget={{
+					label: 'Link actions',
+					build: () => linkContextMenu(first.href)
+				}}
 				onclick={(e) => {
 					linksMenuWhere = null;
 					if (onOpenLink?.(first.href, e)) e.preventDefault();
@@ -792,6 +984,10 @@
 								rel="noopener noreferrer"
 								title={item.href}
 								data-testid="goal-link-item"
+								use:contextMenuTarget={{
+									label: 'Link actions',
+									build: () => linkContextMenu(item.href, true)
+								}}
 								onclick={(e) => {
 									linksMenuWhere = null;
 									if (onOpenLink?.(item.href, e)) e.preventDefault();
@@ -849,10 +1045,15 @@
 					class="gp-state"
 					data-testid="goal-state"
 					data-kind={status.kind}
+					data-attention={status.attention ? 'true' : undefined}
 					tabindex="-1"
 					bind:this={stateEl}
 				>
-					{#if barMark !== 'none' && barMark !== 'waiting'}<StepMark look={barMark} />{/if}
+					{#if status.kind === 'idle' && status.attention}
+						<StepMark look="stalled" />
+					{:else if barMark !== 'none' && barMark !== 'waiting'}
+						<StepMark look={barMark} />
+					{/if}
 					<span class="gp-state-label">{status.label}</span>
 				</p>
 				{#if attributionMeta}
@@ -869,21 +1070,42 @@
 					</div>
 				{/if}
 
-				{#if canContinue}
+				{#if canWake}
 					<button
 						type="button"
 						class="gp-ghost-btn ws-interactive"
 						aria-disabled={continuing}
 						data-testid="goal-continue"
-						title={`Tell ${leadName(lead)} to continue with the goal`}
+						title={`Wake ${leadName(lead)} to continue this goal`}
 						onclick={() => void continueGoal()}
 					>
 						<Icons name="play" size={11} />
-						<span>Continue</span>
+						<span>Wake lead</span>
 					</button>
-				{/if}
-
-				{#if canPause}
+				{:else if isDraining}
+					<button
+						type="button"
+						class="gp-ghost-btn gp-ghost-primary ws-interactive"
+						aria-disabled={pausing}
+						data-testid="goal-pause"
+						onclick={() => void togglePause()}
+					>
+						<Icons name="play" size={11} />
+						<span>Resume</span>
+					</button>
+					{#if onStopAll}
+						<button
+							type="button"
+							class="gp-ghost-btn gp-ghost-danger ws-interactive"
+							aria-disabled={stoppingAll}
+							data-testid="goal-stop-all"
+							onclick={() => void stopAllNow()}
+						>
+							<Icons name="stop" size={11} />
+							<span>Stop now</span>
+						</button>
+					{/if}
+				{:else if isPaused && !goal.finished_at && status.leadOpen}
 					<button
 						type="button"
 						class="gp-ghost-btn ws-interactive"
@@ -891,8 +1113,67 @@
 						data-testid="goal-pause"
 						onclick={() => void togglePause()}
 					>
-						<Icons name={goal.paused_at ? 'play' : 'pause'} size={11} />
-						<span>{goal.paused_at ? 'Resume' : 'Pause'}</span>
+						<Icons name="play" size={11} />
+						<span>Resume</span>
+					</button>
+				{:else if showSplitPause}
+					<div class="gp-pause-split" bind:this={pauseMenuEl}>
+						<button
+							type="button"
+							class="gp-ghost-btn gp-pause-main ws-interactive"
+							aria-disabled={pausing}
+							data-testid="goal-pause"
+							title="Pause after active turns finish"
+							onclick={() => void togglePause()}
+						>
+							<Icons name="pause" size={11} />
+							<span>Pause</span>
+						</button>
+						<button
+							type="button"
+							class="gp-ghost-btn gp-pause-caret ws-interactive"
+							aria-haspopup="menu"
+							aria-expanded={pauseMenuOpen}
+							aria-label="More pause options"
+							data-testid="goal-pause-menu-toggle"
+							onclick={() => (pauseMenuOpen = !pauseMenuOpen)}
+						>
+							<Icons name="chevron-down" size={11} />
+						</button>
+						{#if pauseMenuOpen}
+							<div class="gp-link-menu gp-pause-menu" role="menu" aria-label="Pause options" data-testid="goal-pause-menu">
+								<button
+									type="button"
+									class="gp-pause-item ws-interactive"
+									role="menuitem"
+									onclick={() => void togglePause()}
+								>
+									<span class="gp-link-item-label">Drain</span>
+									<span class="gp-link-item-meta">Let active turns finish, hold new ones</span>
+								</button>
+								<button
+									type="button"
+									class="gp-pause-item is-danger ws-interactive"
+									role="menuitem"
+									data-testid="goal-stop-all"
+									onclick={() => void stopAllNow()}
+								>
+									<span class="gp-link-item-label">Stop all now</span>
+									<span class="gp-link-item-meta">Cancel every running turn in this goal</span>
+								</button>
+							</div>
+						{/if}
+					</div>
+				{:else if canPause}
+					<button
+						type="button"
+						class="gp-ghost-btn ws-interactive"
+						aria-disabled={pausing}
+						data-testid="goal-pause"
+						onclick={() => void togglePause()}
+					>
+						<Icons name="pause" size={11} />
+						<span>Pause</span>
 					</button>
 				{:else if canMarkDone}
 					<button
@@ -1122,6 +1403,10 @@
 																class="gp-ctx-chip is-btn ws-interactive"
 																title={`Open ${att.path}`}
 																data-testid="goal-context-file"
+																use:contextMenuTarget={{
+																	label: 'File actions',
+																	build: () => fileContextMenu(att.path ?? '')
+																}}
 																onclick={() => onOpenFile?.(att.path!)}
 															>
 																<span class="gp-ctx-chip-icon" aria-hidden="true">
@@ -1201,6 +1486,10 @@
 															type="button"
 															class="gp-ctx-chip is-btn ws-interactive"
 															title={`Open ${f}`}
+															use:contextMenuTarget={{
+																label: 'File actions',
+																build: () => fileContextMenu(f)
+															}}
 															onclick={() => onOpenFile?.(f)}
 														>
 															<span class="gp-ctx-chip-icon" aria-hidden="true">
@@ -1233,6 +1522,10 @@
 														type="button"
 														class="gp-ctx-chip is-btn ws-interactive"
 														title={refThreadTitle(tid)}
+														use:contextMenuTarget={{
+															label: 'Thread actions',
+															build: () => threadContextMenu(tid)
+														}}
 														onclick={() => openThreadDefault(tid)}
 													>
 														<span class="gp-ctx-chip-icon" aria-hidden="true">
@@ -1258,6 +1551,74 @@
 														<span class="gp-ctx-chip-text">{poolEntryLabel(entry, agents)}</span>
 													</span>
 												{/each}
+											</div>
+										</div>
+									{/if}
+
+									{#if activePolicyCount > 0 || onUpdatePolicy}
+										<div class="gp-ctx-row" data-testid="goal-policy-row">
+											<span class="gp-ctx-label">Guardrails</span>
+											<div class="gp-ctx-chips">
+												{#if onUpdatePolicy}
+													<button
+														type="button"
+														class="gp-ctx-chip is-btn ws-interactive"
+														class:is-policy-on={Boolean(goal.policy?.block_browser_bridge)}
+														aria-pressed={Boolean(goal.policy?.block_browser_bridge)}
+														disabled={updatingPolicy}
+														data-testid="goal-policy-browser"
+														onclick={() => void togglePolicyFlag('block_browser_bridge')}
+													>
+														<span class="gp-ctx-chip-icon" aria-hidden="true">
+															<Icons name={goal.policy?.block_browser_bridge ? 'check' : 'shield'} size={12} />
+														</span>
+														<span class="gp-ctx-chip-text">No personal Chrome bridge</span>
+													</button>
+													<button
+														type="button"
+														class="gp-ctx-chip is-btn ws-interactive"
+														class:is-policy-on={Boolean(goal.policy?.block_git_push)}
+														aria-pressed={Boolean(goal.policy?.block_git_push)}
+														disabled={updatingPolicy}
+														data-testid="goal-policy-push"
+														onclick={() => void togglePolicyFlag('block_git_push')}
+													>
+														<span class="gp-ctx-chip-icon" aria-hidden="true">
+															<Icons name={goal.policy?.block_git_push ? 'check' : 'lock'} size={12} />
+														</span>
+														<span class="gp-ctx-chip-text">Block git push</span>
+													</button>
+													<button
+														type="button"
+														class="gp-ctx-chip is-btn ws-interactive"
+														class:is-policy-on={Boolean(goal.policy?.worktrees_only)}
+														aria-pressed={Boolean(goal.policy?.worktrees_only)}
+														disabled={updatingPolicy}
+														data-testid="goal-policy-worktrees"
+														onclick={() => void togglePolicyFlag('worktrees_only')}
+													>
+														<span class="gp-ctx-chip-icon" aria-hidden="true">
+															<Icons name={goal.policy?.worktrees_only ? 'check' : 'git-branch'} size={12} />
+														</span>
+														<span class="gp-ctx-chip-text">Worktrees only</span>
+													</button>
+												{:else}
+													{#if goal.policy?.block_browser_bridge}
+														<span class="gp-ctx-chip is-policy-on">No personal Chrome bridge</span>
+													{/if}
+													{#if goal.policy?.block_git_push}
+														<span class="gp-ctx-chip is-policy-on">Block git push</span>
+													{/if}
+													{#if goal.policy?.worktrees_only}
+														<span class="gp-ctx-chip is-policy-on">Worktrees only</span>
+													{/if}
+												{/if}
+												{#if goal.policy?.base_branch}
+													<span class="gp-ctx-chip is-policy-on">
+														<span class="gp-ctx-chip-icon" aria-hidden="true"><Icons name="git-branch" size={12} /></span>
+														<span class="gp-ctx-chip-text gp-ctx-mono">base: {goal.policy.base_branch}</span>
+													</span>
+												{/if}
 											</div>
 										</div>
 									{/if}
@@ -1397,6 +1758,53 @@
 									No steps yet. Switch to Log to follow {leadName(lead)} live.
 								</p>
 							{/if}
+						</section>
+					{/if}
+
+					{#if checks.length > 0}
+						<section class="gp-sec gp-checks" aria-labelledby="gp-checks-h" data-testid="goal-checks">
+							<h3 class="gp-h" id="gp-checks-h">
+								<span>Checks</span>
+								<span class="gp-count ws-tabular">{checks.length}</span>
+							</h3>
+							<ul class="gp-check-list">
+								{#each checks as chk (chk.id)}
+									{@const busy = chk.status === 'running' || Boolean(runningCheckIds[chk.id])}
+									{@const dur = formatCheckDuration(chk.duration_ms)}
+									<li class="gp-check-row" data-status={chk.status} data-testid="goal-check-row">
+										<span class="gp-check-mark">
+											<StepMark look={busy ? 'working' : chk.status === 'pass' ? 'done' : 'failed'} />
+										</span>
+										<div class="gp-check-main">
+											<span class="gp-check-name">{chk.name}</span>
+											{#if chk.summary}
+												<span class="gp-check-summary" title={chk.summary}>{chk.summary}</span>
+											{/if}
+										</div>
+										<div class="gp-check-meta ws-tabular">
+											{#if !busy && chk.status === 'fail'}
+												<span class="gp-check-exit">exit {chk.exit_code}</span>
+											{/if}
+											{#if dur}
+												<span class="gp-check-dur">{dur}</span>
+											{/if}
+											{#if onRunCheck}
+												<button
+													type="button"
+													class="gp-check-rerun ws-interactive"
+													disabled={busy}
+													title={`Re-run ${chk.command}`}
+													data-testid="goal-check-rerun"
+													onclick={() => void rerunCheck(chk)}
+												>
+													<Icons name="refresh" size={11} />
+													<span>Re-run</span>
+												</button>
+											{/if}
+										</div>
+									</li>
+								{/each}
+							</ul>
 						</section>
 					{/if}
 
@@ -1605,6 +2013,82 @@
 	.gp-state[data-kind='failed'] {
 		color: var(--ws-status-failed);
 		font-weight: 600;
+	}
+	.gp-state[data-kind='draining'] {
+		color: var(--ws-ink-2);
+	}
+	.gp-state[data-kind='idle'][data-attention='true'] {
+		color: var(--ws-status-approval);
+		font-weight: 600;
+	}
+	.gp-check-list {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+	.gp-check-row {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-height: 32px;
+		padding: 5px 8px;
+		margin: 0 -8px;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+	}
+	.gp-check-mark {
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+	}
+	.gp-check-main {
+		display: flex;
+		align-items: baseline;
+		gap: 8px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.gp-check-name {
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-ink);
+		white-space: nowrap;
+		flex: none;
+	}
+	.gp-check-summary {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.gp-check-meta {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex: none;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+	}
+	.gp-check-exit {
+		color: var(--ws-status-failed);
+		font-weight: 500;
+	}
+	.gp-check-rerun {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 22px;
+		padding: 0 7px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+		cursor: pointer;
 	}
 	.gp-state:focus-visible {
 		outline: none;
@@ -1932,6 +2416,57 @@
 	.gp-ghost-btn[aria-expanded='true'] .gp-chev {
 		color: var(--ws-ink-2);
 	}
+	.gp-ghost-btn.gp-ghost-primary {
+		border: 1px solid var(--ws-border-soft);
+		color: var(--ws-ink);
+	}
+	.gp-ghost-btn.gp-ghost-danger {
+		color: var(--ws-status-failed);
+	}
+	.gp-pause-split {
+		position: relative;
+		display: inline-flex;
+		align-items: stretch;
+		height: 28px;
+		box-sizing: border-box;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		flex: none;
+	}
+	.gp-pause-split .gp-pause-main {
+		height: 100%;
+		padding: 0 8px;
+		border-radius: calc(var(--ws-radius-btn-sm, 6px) - 1px) 0 0 calc(var(--ws-radius-btn-sm, 6px) - 1px);
+		color: var(--ws-ink-2);
+	}
+	.gp-pause-split .gp-pause-caret {
+		height: 100%;
+		padding: 0 6px;
+		border-left: 1px solid var(--ws-border-soft);
+		border-radius: 0 calc(var(--ws-radius-btn-sm, 6px) - 1px) calc(var(--ws-radius-btn-sm, 6px) - 1px) 0;
+		color: var(--ws-ink-3);
+	}
+	.gp-pause-menu {
+		min-width: 230px;
+	}
+	.gp-pause-item {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: 1px;
+		width: 100%;
+		padding: 7px 9px;
+		border: 0;
+		border-radius: var(--ws-radius-btn-sm, 6px);
+		background: transparent;
+		color: var(--ws-ink);
+		text-align: left;
+		cursor: pointer;
+	}
+	.gp-pause-item.is-danger .gp-link-item-label {
+		color: var(--ws-status-failed);
+	}
 	.gp-mark-done-inline {
 		display: none;
 	}
@@ -2101,6 +2636,18 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	.gp-ctx-chip.is-policy-on,
+	.gp-ctx-chip.is-btn.is-policy-on {
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
+		border-color: transparent;
+	}
+	.gp-ctx-chip.is-policy-on .gp-ctx-chip-icon,
+	.gp-ctx-chip.is-btn.is-policy-on .gp-ctx-chip-icon,
+	.gp-ctx-chip.is-policy-on .gp-ctx-chip-text,
+	.gp-ctx-chip.is-btn.is-policy-on .gp-ctx-chip-text {
+		color: var(--ws-invert-ink);
 	}
 	.gp-ctx-chip-meta {
 		flex: none;
@@ -2570,6 +3117,21 @@
 			background: var(--hk-field-on);
 			border-color: var(--ws-border-strong);
 			color: var(--ws-ink);
+		}
+		.gp-ctx-chip.is-btn.is-policy-on:hover {
+			background: var(--ws-invert-bg);
+			border-color: transparent;
+			color: var(--ws-invert-ink);
+			opacity: 0.9;
+		}
+		.gp-ctx-chip.is-btn.is-policy-on:hover .gp-ctx-chip-icon {
+			color: var(--ws-invert-ink);
+		}
+		.gp-pause-item:hover {
+			background: var(--ws-hover-canvas);
+		}
+		.gp-ghost-btn.gp-ghost-danger:hover:not([aria-disabled='true']) {
+			color: var(--ws-status-failed);
 		}
 		.gp-ctx-chip.is-btn:hover .gp-ctx-chip-icon {
 			color: var(--ws-ink-2);

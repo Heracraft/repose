@@ -23,12 +23,55 @@ import (
 )
 
 const (
-	defaultCDPPort  = 9224
-	defaultVNCPort  = 5900
-	rfbProtoVersion = "RFB 003.008\n"
-	rfbSecNone      = 1
-	rfbSecVncAuth   = 2
+	defaultCDPPort        = 9224
+	defaultCDPBackendPort = 9225
+	defaultVNCPort        = 5900
+	rfbProtoVersion       = "RFB 003.008\n"
+	rfbSecNone            = 1
+	rfbSecVncAuth         = 2
 )
+
+// GetBrowserStatus passively reports whether the local machine's headed
+// Chromium is currently running without triggering socket activation on
+// port 9224 (DECISIONS I-2770).
+func (s *Server) GetBrowserStatus(ctx context.Context, machine string) BrowserStatusResponse {
+	if !s.fleet.IsLocal(machine) {
+		return BrowserStatusResponse{
+			Available:    false,
+			Running:      false,
+			BridgeActive: false,
+			Reason:       "Machine browser is available on connected live machines",
+		}
+	}
+	return BrowserStatusResponse{
+		Available:    true,
+		Running:      s.isBrowserRunning(ctx),
+		BridgeActive: checkBrowserBridgeActive(ctx),
+	}
+}
+
+func (s *Server) isBrowserRunning(ctx context.Context) bool {
+	if s.browserRunningFn != nil {
+		return s.browserRunningFn(ctx)
+	}
+	port := defaultCDPBackendPort
+	if s.cdpPort > 0 {
+		port = s.cdpPort
+	}
+	dialer := net.Dialer{Timeout: 200 * time.Millisecond}
+	if conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+		_ = conn.Close()
+		return true
+	}
+	if s.cdpPort > 0 {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	out, _ := exec.CommandContext(checkCtx, "systemctl", "is-active", "repose-browser.service").Output()
+	state := strings.TrimSpace(string(out))
+	return state == "active" || state == "activating"
+}
 
 type cdpTarget struct {
 	ID    string `json:"id"`
@@ -245,11 +288,11 @@ func (s *Server) HandleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	}
 	vncAddr := fmt.Sprintf("127.0.0.1:%d", vncPort)
 
-	// Warm fast-path: if Xvnc is already listening and the boot VNC password file
-	// is readable, connect and authenticate directly without spawning sudo +
-	// systemctl via `repose-guest-profile desktop start`.
+	// Warm fast-path: if Chromium and Xvnc are already listening and the boot VNC
+	// password file is readable, connect and authenticate directly without spawning
+	// sudo + systemctl via `repose-guest-profile desktop start`.
 	var guestConn net.Conn
-	if s.desktopStartFn == nil {
+	if s.desktopStartFn == nil && s.isBrowserRunning(r.Context()) {
 		if rawPW, rerr := os.ReadFile("/run/repose/desktop/vnc-password"); rerr == nil {
 			if cachedPW := strings.TrimSpace(string(rawPW)); cachedPW != "" && len(cachedPW) <= 64 {
 				if c, derr := net.DialTimeout("tcp", vncAddr, 200*time.Millisecond); derr == nil {
@@ -374,6 +417,9 @@ func (s *Server) startLocalDesktop(ctx context.Context) (string, error) {
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
 		return "", errors.New("desktop start failed")
+	}
+	if !s.isBrowserRunning(ctx) {
+		_ = exec.CommandContext(ctx, "sudo", "-n", "systemctl", "start", "repose-browser.service").Run()
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {

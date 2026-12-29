@@ -204,9 +204,9 @@ func (s *Server) proxyWorkspace(w http.ResponseWriter, r *http.Request) error {
 				})
 				return
 			}
-			obs.Logger(req.Context(), s.d.Log).Warn("workspace proxy failed", "event", "route_fail", "reason", "workspace_unavailable",
+			obs.Logger(req.Context(), s.d.Log).Warn("workspace proxy failed", "event", "route_fail", "reason", "bad_gateway",
 				"project_id", p.ID.String(), "user_id", u.ID.String())
-			writeWorkspaceUnavailable(rw, p)
+			writeWorkspaceBadGateway(rw, "Workspace connection lost during request.")
 		},
 	}
 	proxy.ServeHTTP(w, r)
@@ -356,9 +356,9 @@ func (s *Server) workspaceStreamEvents(w http.ResponseWriter, r *http.Request) e
 			if req.Context().Err() != nil {
 				return
 			}
-			obs.Logger(req.Context(), s.d.Log).Warn("workspace events stream failed", "event", "route_fail", "reason", "workspace_unavailable",
+			obs.Logger(req.Context(), s.d.Log).Warn("workspace events stream failed", "event", "route_fail", "reason", "bad_gateway",
 				"project_id", p.ID.String(), "user_id", u.ID.String(), "ticket_id", ticket.ID.String())
-			writeWorkspaceUnavailable(rw, p)
+			writeWorkspaceBadGateway(rw, "Workspace event stream connection lost.")
 		},
 	}
 	proxy.ServeHTTP(w, r.WithContext(streamCtx))
@@ -658,7 +658,7 @@ func (s *Server) writeMachineNotRunning(w http.ResponseWriter, r *http.Request, 
 func (s *Server) writeWorkspaceDialError(w http.ResponseWriter, r *http.Request, p *store.Project, userID string, err error) {
 	code := edge.Code(err)
 	if code == "" {
-		code = "workspace_unavailable"
+		code = "workspace_dial_failed"
 	}
 	obs.Logger(r.Context(), s.d.Log).Warn("workspace relay refused", "event", "route_fail", "reason", code,
 		"project_id", p.ID.String(), "user_id", userID)
@@ -673,8 +673,13 @@ func (s *Server) writeWorkspaceDialError(w http.ResponseWriter, r *http.Request,
 			"error": "Workspace relay is at capacity. Try again shortly.",
 			"code":  "workspace_capacity",
 		})
-	default:
+	case "workspace_unavailable":
 		writeWorkspaceUnavailable(w, p)
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "Could not reach Workspace on this machine. Try again shortly.",
+			"code":  "workspace_dial_failed",
+		})
 	}
 }
 

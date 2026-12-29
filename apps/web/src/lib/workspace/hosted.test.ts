@@ -23,6 +23,8 @@ import {
 	decideHostedControlPlaneQuestion,
 	getControlPlaneQuestion,
 	isMachineReachable,
+	mapApiTriggerRunToWorkspaceRun,
+	mapApiTriggerToWorkspaceTrigger,
 	mintHostedBrowserViewUrl,
 	parseWorkspaceErrorBody,
 	pickDefaultHostedSlug,
@@ -293,8 +295,9 @@ describe('workspace_unavailable error parsing & outage-bar protection', () => {
 		]);
 	});
 
-	it('never treats workspace_unavailable, preview_unconfigured, or workspace_capacity 503s as global API outages', () => {
+	it('never treats workspace_unavailable, workspace_dial_failed, preview_unconfigured, or workspace_capacity 503s as global API outages', () => {
 		expect(isOutage(503, 'workspace_unavailable')).toBe(false);
+		expect(isOutage(503, 'workspace_dial_failed')).toBe(false);
 		expect(isOutage(503, 'preview_unconfigured')).toBe(false);
 		expect(isOutage(503, 'workspace_capacity')).toBe(false);
 		expect(isOutage(500, 'workspace_unavailable')).toBe(true);
@@ -1650,5 +1653,331 @@ describe('freeze-on-swap and host_busy (I-2581, I-2582)', () => {
 		expect(swapBody).toMatchObject({ swap_freeze_project_ids: [idA] });
 		expect(store.wakeError).toBeNull();
 		store.dispose();
+	});
+
+	it('pre-thaws on compose, queues send behind thaw with post-wake dial retry (zero Restart machine flash), and supports mid-thaw Stop', async () => {
+		const idA = '01950000-0000-7000-8000-000000000201';
+		const idB = '01950000-0000-7000-8000-000000000202';
+		let frozenResting: { since: string; tier: 'frozen' } | undefined = {
+			since: '2026-12-28T10:00:00Z',
+			tier: 'frozen'
+		};
+		let wakeCalls = 0;
+		let releaseWake!: () => void;
+		let wakeGate = new Promise<void>((r) => {
+			releaseWake = r;
+		});
+		let postWakeDialBlipsRemaining = 2;
+		let createdThreads = 0;
+
+		const currentProjects = () => [
+			makeProject({ id: idA, slug: 'repo-a', name: 'repo-a', state: 'running' }),
+			makeProject({
+				id: idB,
+				slug: 'repo-b',
+				name: 'repo-b',
+				state: 'running',
+				resting: frozenResting
+			})
+		];
+
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects(currentProjects());
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.endsWith('/v1/projects')) {
+				return jsonResponse(currentProjects());
+			}
+			if (url.endsWith(`/v1/projects/${idB}`)) {
+				return jsonResponse(
+					makeProject({
+						id: idB,
+						slug: 'repo-b',
+						name: 'repo-b',
+						state: 'running',
+						resting: frozenResting
+					})
+				);
+			}
+			if (url.includes('/questions')) {
+				return jsonResponse({ questions: [] });
+			}
+			if (url.endsWith(`/v1/projects/${idB}/wake`) && method === 'POST') {
+				wakeCalls += 1;
+				await wakeGate;
+				frozenResting = undefined;
+				return jsonResponse({ was_resting: true, wake_ms: 420 });
+			}
+			if (url.includes(`/v1/projects/${idB}/workspace/`)) {
+				if (frozenResting) {
+					return jsonResponse(
+						{
+							error: {
+								code: 'machine_not_running',
+								message: 'repo-b is not running',
+								detail: { state: 'running', resting_tier: 'frozen' }
+							}
+						},
+						409
+					);
+				}
+				if (postWakeDialBlipsRemaining > 0) {
+					postWakeDialBlipsRemaining -= 1;
+					// Simulate first a new-API 503 workspace_dial_failed, then a legacy-API 503 workspace_unavailable (no pending_base_version)
+					if (postWakeDialBlipsRemaining === 1) {
+						return jsonResponse(
+							{
+								error: {
+									code: 'workspace_dial_failed',
+									message: 'Could not reach Workspace on this machine. Try again shortly.'
+								}
+							},
+							503
+						);
+					}
+					return jsonResponse(
+						{
+							error: {
+								code: 'workspace_unavailable',
+								message: 'Workspace is not running on this machine. Restart the machine to enable Workspace.',
+								detail: { pending_base_version: null }
+							}
+						},
+						503
+					);
+				}
+				if (url.endsWith('/threads') && method === 'POST') {
+					createdThreads += 1;
+					const body = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string };
+					return jsonResponse({
+						thread: {
+							id: `thr-created-${createdThreads}`,
+							machine: 'repo-b',
+							title: body.prompt || 'New thread',
+							agent: 'claude',
+							model: 'claude-opus-4-6',
+							worktree: '/home/dev/repo-b',
+							branch: 'main',
+							access_mode: 'full',
+							bucket: 'active',
+							status: 'working',
+							pinned: false,
+							settled: false,
+							diff_additions: 0,
+							diff_deletions: 0,
+							turn_count: 1,
+							context_tokens: 0,
+							output_tokens: 0,
+							updated_at: '2026-12-28T12:00:00Z',
+							turns: [
+								{
+									id: 'turn-1',
+									index: 0,
+									prompt: body.prompt || '',
+									created_at: '2026-12-28T12:00:00Z',
+									steps: [],
+									assistant_md: '',
+									streaming: true,
+									edited_files: [],
+									context_tokens: 0,
+									output_tokens: 0
+								}
+							],
+							queue: [],
+							pending_approvals: []
+						}
+					});
+				}
+				if (url.includes('/threads')) {
+					return jsonResponse({
+						threads: [
+							{
+								id: 'thr-existing-old',
+								machine: 'repo-b',
+								title: 'Old thread',
+								agent: 'claude',
+								model: 'claude-opus-4-6',
+								worktree: '/home/dev/repo-b',
+								branch: 'main',
+								access_mode: 'full',
+								bucket: 'ready',
+								status: 'idle',
+								pinned: false,
+								settled: false,
+								diff_additions: 0,
+								diff_deletions: 0,
+								turn_count: 1,
+								context_tokens: 100,
+								output_tokens: 50,
+								updated_at: '2026-12-27T12:00:00Z'
+							}
+						]
+					});
+				}
+				if (url.endsWith('/agents')) return jsonResponse({ agents: [] });
+				if (url.includes('/commands')) return jsonResponse({ commands: [] });
+				if (url.includes('/git')) return jsonResponse({ worktrees: [], active_worktree: '', files: [], ahead: 0, behind: 0 });
+				if (url.endsWith('/ports')) return jsonResponse({ ports: [] });
+				if (url.endsWith('/terminals')) return jsonResponse({ windows: [] });
+				if (url.endsWith('/preferences')) return jsonResponse({ notify_when_away: false });
+				if (url.endsWith('/governance')) return jsonResponse({ machine: 'repo-b', connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
+			}
+			return jsonResponse({});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'repo-a' });
+
+		// 1. Selecting frozen repo-b from the machine switcher in a new thread does NOT wake it.
+		await store.selectMachine('repo-b', { preserveDraft: true });
+		expect(wakeCalls).toBe(0);
+		expect(store.draftNewThread).toBe(true);
+
+		// 2. Typing in composer pre-wakes repo-b once in the background and records wakingTier + startedAt.
+		store.composerDraft = 'Ship the billing fix';
+		store.prewakeMachineForCompose('repo-b');
+		store.prewakeMachineForCompose('repo-b');
+		expect(store.wakingTierFor('repo-b')).toBe('frozen');
+		expect(typeof store.wakingStartedAtFor('repo-b')).toBe('number');
+		await vi.waitFor(() => {
+			expect(wakeCalls).toBe(1);
+		});
+
+		// 3. Pressing Send BEFORE thaw completes mounts optimistic thread, joins the single-flight wake (still 1 wake call),
+		//    and mid-thaw Stop cancels cleanly and restores the prompt to composerDraft without hitting POST /threads!
+		store.composerDraft = 'Cancel me mid-thaw';
+		const cancelledCreate = store.createThread({ prompt: 'Cancel me mid-thaw' });
+		expect(store.activeThreadId).toMatch(/^opt-thr-/);
+		expect(wakeCalls).toBe(1);
+		await store.cancelTurn();
+		await cancelledCreate;
+		expect(createdThreads).toBe(0);
+		expect(store.draftNewThread).toBe(true);
+		expect(store.composerDraft).toBe('Cancel me mid-thaw');
+
+		// 4. Pressing Send again while still thawing queues behind the in-flight wake, survives background refreshThreads()
+		//    AND 2 post-thaw SSH dial blips (503 workspace_dial_failed + legacy 503 workspace_unavailable), NEVER sets workspaceUnavailable!
+		store.composerDraft = 'Run after thaw';
+		const realCreate = store.createThread({ prompt: 'Run after thaw' });
+		expect(store.activeThreadId).toMatch(/^opt-thr-/);
+		await store.refreshThreads();
+		expect(store.threads.some((t) => t.id === store.activeThreadId)).toBe(true);
+
+		releaseWake();
+		await realCreate;
+
+		expect(wakeCalls).toBe(1);
+		expect(createdThreads).toBe(1);
+		expect(store.workspaceUnavailable).toBeNull();
+		expect(store.activeThreadId).toBe('thr-created-1');
+		expect(store.activeThread?.turns[0]?.prompt).toBe('Run after thaw');
+
+		// 5. Resetting to frozen + plan_limit: sending a prompt records pendingWakeSubmit and dispatches automatically after swap!
+		frozenResting = { since: '2026-12-28T13:00:00Z', tier: 'frozen' };
+		wakeGate = Promise.resolve();
+		await store.refreshFleet();
+		store.startDraftThread('repo-b');
+
+		let failPlanLimit = true;
+		const origImpl = fetchMock.getMockImplementation()!;
+		fetchMock.mockImplementation(async (input, init) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.endsWith(`/v1/projects/${idB}/wake`) && method === 'POST' && failPlanLimit) {
+				return jsonResponse(
+					{
+						error: {
+							code: 'payment_required',
+							message: 'Your Solo plan runs 8 GB at once and repo-a is using it.',
+							detail: {
+								reason: 'plan_limit',
+								projects: ['repo-a'],
+								holders: [
+									{ id: idA, slug: 'repo-a', class: 'large', memory_gb: 8, can_freeze: true }
+								]
+							}
+						}
+					},
+					402
+				);
+			}
+			return origImpl(input, init);
+		});
+
+		await expect(store.createThread({ prompt: 'Auto-run after swap' })).rejects.toBeInstanceOf(
+			ApiError
+		);
+		expect(store.wakeError?.slug).toBe('repo-b');
+		expect(store.composerDraft).toBe('Auto-run after swap');
+
+		failPlanLimit = false;
+		await store.swapFreezeAndOpen([idA], ['repo-a']);
+		expect(store.wakeError).toBeNull();
+		expect(createdThreads).toBe(2);
+		expect(store.activeThreadId).toBe('thr-created-2');
+		expect(store.activeThread?.turns[0]?.prompt).toBe('Auto-run after swap');
+
+		store.dispose();
+	});
+
+	it('maps control-plane trigger metadata (headless, zone, allow_start, stop_after) and ws: thread_id (I-2771)', () => {
+		const mapped = mapApiTriggerToWorkspaceTrigger({
+			trigger_id: 't-1',
+			name: 'nightly',
+			kind: 'schedule',
+			spec: 'daily 03:00',
+			zone: 'America/New_York',
+			next_at: '2026-12-30T08:00:00Z',
+			prompt_path: '.repose/triggers/nightly.md',
+			workdir: 'checkout',
+			agent: 'claude',
+			timeout_s: 3600,
+			concurrency: 1,
+			notify: 'failed',
+			enabled: true,
+			allow_start: true,
+			stop_after: true,
+			catch_up: false,
+			headless: false,
+			created_at: '2026-12-29T00:00:00Z',
+			updated_at: '2026-12-29T00:00:00Z'
+		});
+		expect(mapped).toMatchObject({
+			id: 't-1',
+			name: 'nightly',
+			kind: 'schedule',
+			spec: 'daily 03:00',
+			zone: 'America/New_York',
+			headless: false,
+			allow_start: true,
+			stop_after: true
+		});
+
+		const run = mapApiTriggerRunToWorkspaceRun({
+			run_id: 'r-1',
+			trigger: 'nightly',
+			trigger_id: 't-1',
+			source: 'clock',
+			state: 'done',
+			window: 'ws:thr-abc123',
+			summary: 'Checked 4 repos',
+			payload_bytes: 0,
+			payload_kept: false,
+			started_machine: true,
+			created_at: '2026-12-29T03:00:00Z',
+			started_at: '2026-12-29T03:00:01Z',
+			finished_at: '2026-12-29T03:00:11Z'
+		});
+		expect(run).toMatchObject({
+			id: 'r-1',
+			status: 'ok',
+			thread_id: 'thr-abc123',
+			window: 'ws:thr-abc123',
+			summary: 'Checked 4 repos',
+			duration_ms: 10_000
+		});
 	});
 });

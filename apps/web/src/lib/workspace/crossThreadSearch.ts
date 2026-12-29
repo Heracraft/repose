@@ -1,4 +1,5 @@
 import * as api from './api';
+import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import {
 	classifyRestingState,
@@ -46,11 +47,76 @@ export async function searchAllThreads(
 	}
 
 	const allMachines = workspaceStore.machines;
-	const liveMachines = allMachines
-		.filter((m) => m.state === 'running' && !m.resting)
-		.slice(0, MAX_MACHINES);
 	const restingMachines = allMachines.filter((m) => classifyRestingState(m) !== null);
 	const restingSlugs = restingMachines.map((m) => m.slug);
+
+	// On Desktop, repose-desktopd is the single source of truth for unified live +
+	// bbolt archive search (DECISIONS I-2766). For any resting/stopped machines not
+	// yet in the local archive, merge synced title matches from workspaceThreadCache.
+	const hostSearch = workspaceHost.transport?.api?.searchAllThreads;
+	if (hostSearch) {
+		const hostRes = await hostSearch({ ...params, q }, signal);
+		if (signal?.aborted) {
+			throw new DOMException('Aborted', 'AbortError');
+		}
+		if (hostRes !== null) {
+			const uncachedSlugs = hostRes.uncached_resting_machines ?? [];
+			if (uncachedSlugs.length === 0 || (params.scope && params.scope !== 'all')) {
+				return hostRes;
+			}
+			const uncachedSet = new Set(uncachedSlugs);
+			const uncachedMachines = restingMachines.filter((m) => uncachedSet.has(m.slug));
+			const titleSummaries: ThreadSummary[] = [];
+			for (const slug of uncachedSlugs) {
+				titleSummaries.push(...workspaceThreadCache.getMachineSummaries(slug, { resting: true }));
+			}
+			if (titleSummaries.length === 0 || uncachedMachines.length === 0) {
+				return hostRes;
+			}
+			const titleOnly = searchCachedRestingThreads({
+				query: q,
+				params,
+				restingMachines: uncachedMachines,
+				cachedDetails: [],
+				cachedSummaries: titleSummaries
+			});
+			const byKey = new Map<string, ThreadSearchResult>();
+			for (const r of hostRes.results) {
+				byKey.set(`${r.thread.machine}::${r.thread.id}`, r);
+			}
+			let addedThreads = 0;
+			let addedMatches = 0;
+			for (const r of titleOnly.results) {
+				const k = `${r.thread.machine}::${r.thread.id}`;
+				if (!byKey.has(k)) {
+					byKey.set(k, r);
+					addedThreads += 1;
+					addedMatches += r.match_count;
+				}
+			}
+			const merged = Array.from(byKey.values());
+			merged.sort((a, b) => {
+				if (Boolean(a.title_match) !== Boolean(b.title_match)) return a.title_match ? -1 : 1;
+				if (Boolean(a.cached) !== Boolean(b.cached)) return a.cached ? 1 : -1;
+				if (a.thread.settled !== b.thread.settled) return a.thread.settled ? 1 : -1;
+				return b.thread.updated_at.localeCompare(a.thread.updated_at);
+			});
+			const limit = params.limit && params.limit > 0 ? params.limit : 25;
+			return {
+				...hostRes,
+				total_threads: hostRes.total_threads + addedThreads,
+				total_matches: hostRes.total_matches + addedMatches,
+				results: merged.slice(0, limit),
+				resting_searched: (hostRes.resting_searched ?? 0) + titleOnly.restingTitlesOnly,
+				resting_titles_only: (hostRes.resting_titles_only ?? 0) + titleOnly.restingTitlesOnly,
+				resting_uncached: Math.max(0, (hostRes.resting_uncached ?? 0) - titleOnly.restingTitlesOnly)
+			};
+		}
+	}
+
+	const allLiveMachines = allMachines.filter((m) => m.state === 'running' && !m.resting);
+	const liveMachines = allLiveMachines.slice(0, MAX_MACHINES);
+	const skippedRunning = Math.max(0, allLiveMachines.length - liveMachines.length);
 
 	const livePromise: Promise<{
 		results: ThreadSearchResult[];
@@ -111,6 +177,7 @@ export async function searchAllThreads(
 				results: [] as ThreadSearchResult[],
 				totalMatches: 0,
 				restingSearched: 0,
+				restingTitlesOnly: 0,
 				restingUncached: 0,
 				restingTotal: 0,
 				error: null as string | null
@@ -211,8 +278,10 @@ export async function searchAllThreads(
 		total_matches: live.totalMatches + addedRestingMatches,
 		results: merged.slice(0, limit),
 		resting_searched: resting.restingSearched,
+		resting_titles_only: resting.restingTitlesOnly,
 		resting_uncached: resting.restingUncached,
 		resting_total: resting.restingTotal,
+		skipped_running: skippedRunning > 0 ? skippedRunning : undefined,
 		unanswered_machines: unansweredMachines.map((m) => m.slug)
 	};
 }

@@ -522,7 +522,9 @@ async function main() {
 				'5. MachineInspector deduplicated ports + Chrome Bridge + zero storm',
 				['DF-040', 'DF-044', 'DF-047', 'DF-100'],
 				async () => {
-					const machineBtn = page.locator('.inspector-seg button[aria-label="Machine"]').first();
+					const machineBtn = page
+						.locator('[data-testid="surface-machine"], .inspector-seg button[aria-label="Machine"]')
+						.first();
 					await machineBtn.waitFor({ state: 'visible', timeout: 10_000 });
 					await machineBtn.click();
 
@@ -653,9 +655,15 @@ async function main() {
 				assert.ok(bridgeHits <= 20, `Too many /bridge calls: ${bridgeHits}`);
 
 				// Close inspector
-				const closeBtn = page.locator('.mi-header button[aria-label="Close panel"]').first();
-				if (await closeBtn.isVisible()) {
+				const closeBtn = page
+					.locator(
+						'section.mi-root header.ws-ih button[aria-label="Close"], .mi-header button[aria-label="Close panel"], button[aria-label="Close panel"]'
+					)
+					.first();
+				if (await closeBtn.isVisible().catch(() => false)) {
 					await closeBtn.click();
+				} else {
+					await machineBtn.click();
 				}
 
 				await watchdog.assertClean('machine_inspector', electronApp);
@@ -696,46 +704,91 @@ async function main() {
 					`Group lost frozen dogfood-b key: ${JSON.stringify(coreGroup.thread_keys)}`
 				);
 
-				// Switch sidebar to Machines view (or wake frozen dogfood-b directly via desktop daemon / UI)
-				const machinesTab = page.locator('button[role="radio"], button', { hasText: /^Machines$/ }).first();
-				if (await machinesTab.isVisible().catch(() => false)) {
-					await machinesTab.click();
-					await page.waitForTimeout(250);
-				}
+				// Verify owner scenario (I-2764): New thread -> pick frozen dogfood-b via header machine dropdown
+				// WITHOUT clicking Thaw -> type prompt & press Enter -> pre-thaws + queues send behind thaw showing
+				// "Thawing dogfood-b…" (never premature "Working" and zero "Restart machine to enable Workspace" flash,
+				// even across post-wake 503 workspace_dial_failed settle blips).
+				fakeCloud.setWakeBehavior('dogfood-b', { delayMs: 900, postWakeDialFailures: 2 });
+				await page.evaluate(() => {
+					const w = window;
+					w.__thawRestartFlashSeen = false;
+					const check = () => {
+						if (document.body?.textContent?.includes('Restart machine to enable Workspace')) {
+							w.__thawRestartFlashSeen = true;
+						}
+					};
+					check();
+					const obs = new MutationObserver(check);
+					obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+					w.__thawRestartObs = obs;
+				});
 
-				// Click dogfood-b or wake it via UI button / machine menu
-				const wakeBtn = page
-					.locator('button:has-text("Resume"), button:has-text("Thaw")')
+				await page.locator('button[aria-label="New thread"]').first().click();
+				await page.getByText('What would you like to work on?').first().waitFor({
+					state: 'visible',
+					timeout: 8_000
+				});
+
+				// Switch to frozen dogfood-b from TopHeader machine dropdown without clicking Thaw
+				const switcherPill = page.locator('button.machine-pill[title="Switch machine"]').first();
+				await switcherPill.waitFor({ state: 'visible', timeout: 8_000 });
+				await switcherPill.click();
+				const dogfoodBOption = page
+					.locator('[role="menuitemradio"]', { hasText: 'dogfood-b' })
 					.first();
-				if (await wakeBtn.isVisible().catch(() => false)) {
-					await wakeBtn.click();
-				} else {
-					// Open dogfood-b machine actions menu -> Resume or Thaw, or trigger wake via bridge if collapsed
-					const dogfoodBNode = page.getByText('dogfood-b').first();
-					if (await dogfoodBNode.isVisible().catch(() => false)) {
-						await dogfoodBNode.hover();
-						await page.waitForTimeout(150);
-					}
-					const wakeBtnHover = page.locator('button:has-text("Resume"), button:has-text("Thaw")').first();
-					if (await wakeBtnHover.isVisible().catch(() => false)) {
-						await wakeBtnHover.click();
-					} else {
-						const wakeRes = await page.evaluate(async () => {
-							return window.__REPOSE_DESKTOP__?.request('/desktop/v1/machines/dogfood-b/wake', {
-								method: 'POST',
-								body: '{}'
-							});
-						});
-						assert.equal(wakeRes?.status, 200, `Expected wake status 200, got ${wakeRes?.status}`);
-					}
-				}
+				await dogfoodBOption.waitFor({ state: 'visible', timeout: 8_000 });
+				await dogfoodBOption.click();
 
-				// Wait for fakeCloudServer to record wake on dogfood-b
-				const wakeDeadline = Date.now() + 10_000;
-				while (Date.now() < wakeDeadline && fakeCloud.getStats().wakes < 1) {
-					await new Promise((r) => setTimeout(r, 100));
-				}
-				assert.ok(fakeCloud.getStats().wakes >= 1, 'Expected POST /v1/projects/:id/wake to run for dogfood-b');
+				// Picking the frozen machine in a new thread must NOT wake it yet
+				await page.waitForTimeout(150);
+				assert.equal(
+					fakeCloud.getStats().wakes,
+					0,
+					'Expected selecting frozen dogfood-b in ProjectSwitcher not to wake before typing/sending'
+				);
+
+				// Type prompt (triggers background pre-thaw) and immediately press Enter while thawing
+				const draftInput = page.locator('textarea').first();
+				await draftInput.click();
+				const thawPrompt = 'Verify thaw on send without restart flash';
+				await draftInput.fill(thawPrompt);
+				await page.keyboard.press('Enter');
+
+				// Must display Thawing dogfood-b… on the queued optimistic turn instead of premature Working
+				const turnWaking = page.getByTestId('turn-waking-status').first();
+				await turnWaking.waitFor({ state: 'visible', timeout: 5_000 });
+				const wakingText = (await turnWaking.textContent()) || '';
+				assert.ok(
+					wakingText.includes('Thawing dogfood-b'),
+					`Expected Thawing dogfood-b status, got "${wakingText}"`
+				);
+
+				const thawingShotPath = path.join(outDir, 'desktop-e2e-thawing-send-1440.png');
+				await page.screenshot({ path: thawingShotPath });
+				screenshots.push(thawingShotPath);
+
+				// Wait for single-flight thaw + 2 post-thaw dial blips to settle and real assistant reply to render
+				await page
+					.locator('p', { hasText: `Processed on dogfood-b: "${thawPrompt}"` })
+					.first()
+					.waitFor({ state: 'visible', timeout: 15_000 });
+
+				const sawRestartFlash = await page.evaluate(() => {
+					const w = window;
+					w.__thawRestartObs?.disconnect();
+					return Boolean(w.__thawRestartFlashSeen);
+				});
+				assert.equal(
+					sawRestartFlash,
+					false,
+					'Expected zero "Restart machine to enable Workspace" flash during or after thaw'
+				);
+				assert.equal(
+					fakeCloud.getStats().wakes,
+					1,
+					`Expected single-flight POST /wake shared by pre-thaw and send, got ${fakeCloud.getStats().wakes}`
+				);
+				fakeCloud.setWakeBehavior('dogfood-b', { delayMs: 0, postWakeDialFailures: 0 });
 
 				// Open dogfood-b's thread and verify live thread access after wake!
 				const groupsTab = page.locator('button[role="radio"], button', { hasText: /^Groups$/ }).first();
@@ -881,7 +934,112 @@ async function main() {
 			})
 		);
 
-		// 9. Final telemetry & screenshot verification
+		// 9. Stopped-machine local archive search + read-only open without starting VM (I-2765, I-2766)
+		results.push(
+			await runStep('9. Stopped-machine bbolt archive search & read-only open', ['DF-027', 'DF-074'], async () => {
+				// First open dogfood-b's thread while running so repose-desktopd passively archives it.
+				await page.getByText('Frozen worker queue audit').first().waitFor({
+					state: 'visible',
+					timeout: 15_000
+				});
+				await page.getByText('Frozen worker queue audit').first().click();
+				await page
+					.getByText('is awake and healthy', { exact: false })
+					.first()
+					.waitFor({ state: 'visible', timeout: 15_000 });
+
+				// Wait for async bbolt writer to index thr-dogfood-b1.
+				const idxDeadline = Date.now() + 8_000;
+				let archivedIndexed = false;
+				while (Date.now() < idxDeadline) {
+					const idxRes = await page.evaluate(async () => {
+						const res = await window.__REPOSE_DESKTOP__?.request(
+							'/desktop/v1/archive/machines/dogfood-b/index'
+						);
+						return res && res.status === 200 ? JSON.parse(res.bodyText) : null;
+					});
+					if (idxRes?.threads && Object.keys(idxRes.threads).length >= 1) {
+						archivedIndexed = true;
+						break;
+					}
+					await new Promise((r) => setTimeout(r, 80));
+				}
+				assert.ok(archivedIndexed, 'Expected dogfood-b thread to be passively archived in repose-desktopd');
+
+				// Switch away to dogfood-a, stop dogfood-b, and wipe renderer caches so hits MUST come from bbolt.
+				await page.getByText('Dogfood live SSE & image checks').first().click();
+				await page
+					.getByText('Please verify uploaded screenshot attachment', { exact: false })
+					.first()
+					.waitFor({ state: 'visible', timeout: 15_000 });
+
+				const stopRes = await page.evaluate(async () => {
+					const res = await window.__REPOSE_DESKTOP__?.request(
+						'/desktop/v1/machines/dogfood-b/stop',
+						{ method: 'POST', body: JSON.stringify({ wait: true }) }
+					);
+					return res ? { status: res.status, body: res.bodyText } : null;
+				});
+				assert.equal(stopRes?.status, 200, `Expected POST /stop 200, got ${JSON.stringify(stopRes)}`);
+
+				await page.evaluate(async () => {
+					localStorage.removeItem('repose.ws.threadCache.v1');
+					await new Promise((resolve) => {
+						const req = indexedDB.deleteDatabase('repose.ws.threadIndex.v1');
+						req.onsuccess = () => resolve(undefined);
+						req.onerror = () => resolve(undefined);
+						req.onblocked = () => resolve(undefined);
+					});
+				});
+
+				// Refresh fleet so UI knows dogfood-b is stopped, then search across all threads (Ctrl+Shift+F).
+				fakeCloud.resetStats();
+				await page.reload({ waitUntil: 'domcontentloaded' });
+				await page.locator('.ws-shell').waitFor({ state: 'visible', timeout: 20_000 });
+
+				const modKey = process.platform === 'darwin' ? 'Meta' : 'Control';
+				await page.keyboard.press(`${modKey}+Shift+KeyF`);
+				const searchInput = page.locator('input[aria-label="Search all threads"]');
+				await searchInput.waitFor({ state: 'visible', timeout: 8_000 });
+				await searchInput.fill('awake and healthy');
+
+				const hitOption = page
+					.locator('[role="listbox"][aria-label="Threads"] [role="option"]')
+					.filter({ hasText: 'awake and healthy' })
+					.first();
+				await hitOption.waitFor({ state: 'visible', timeout: 10_000 });
+				const searchBoxText = await page.locator('[role="search"][aria-label="Search all threads"]').innerText();
+				assert.ok(
+					searchBoxText.includes('Stopped'),
+					`Expected Stopped badge in cross-thread search, got: ${searchBoxText}`
+				);
+
+				// Click the stopped-machine search hit: must open read-only from bbolt archive WITHOUT starting VM.
+				await hitOption.click();
+				await page
+					.getByText('dogfood-b is stopped', { exact: false })
+					.first()
+					.waitFor({ state: 'visible', timeout: 10_000 });
+				await page
+					.getByText('is awake and healthy', { exact: false })
+					.first()
+					.waitFor({ state: 'visible', timeout: 10_000 });
+				assert.equal(
+					fakeCloud.getStats().wakes,
+					0,
+					'Clicking an archived stopped-machine hit must not wake or start the VM'
+				);
+
+				const shot = path.join(outDir, 'e2e-09-stopped-archive-search.png');
+				await page.screenshot({ path: shot });
+				screenshots.push(shot);
+
+				await watchdog.assertClean('stopped_archive_search', electronApp);
+				return 'archived=dogfood-b; stopped search hit + read-only open with 0 wakes';
+			})
+		);
+
+		// 10. Final telemetry & screenshot verification
 		const procMetrics = await sampleProcessMetrics(electronApp);
 		const summary = watchdog.getSummary();
 		const serverStats = fakeCloud.getStats();
