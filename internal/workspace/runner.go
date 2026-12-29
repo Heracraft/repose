@@ -1635,19 +1635,18 @@ func (r *ThreadRunner) drainPersistBatch() {
 			r.mu.Lock()
 			td, ok := r.managed[k]
 			var rec persistedThreadRecord
+			var red *WorkspaceRedactor
 			hasRec := false
 			if ok && td != nil && !r.deleted[k] && !r.demoIDs[k] {
 				cp := cloneThreadDetail(td)
-				for ti := range cp.Turns {
-					cp.Turns[ti] = r.redactor.ScrubTurn(cp.Turns[ti], !cp.Turns[ti].Streaming)
-				}
+				red = r.redactor
 				r.persistedIndex[k] = cp.ThreadSummary
 				rec = persistedThreadRecord{
 					Version:             threadStoreVersion,
 					Detail:              cp,
 					ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
 					ForkNext:            r.forkNext[k],
-					PendingPriorContext: r.redactor.Redact(r.pendingPriorContext[k]),
+					PendingPriorContext: r.pendingPriorContext[k],
 					SkipPriorContext:    r.skipPriorContext[k],
 					WithdrawnMessage:    r.withdrawnMessage[k],
 					TitleManual:         r.titleManual[k],
@@ -1656,6 +1655,10 @@ func (r *ThreadRunner) drainPersistBatch() {
 			}
 			r.mu.Unlock()
 			if hasRec {
+				for ti := range rec.Detail.Turns {
+					rec.Detail.Turns[ti] = red.ScrubTurn(rec.Detail.Turns[ti], !rec.Detail.Turns[ti].Streaming)
+				}
+				rec.PendingPriorContext = red.Redact(rec.PendingPriorContext)
 				err := store.SaveThread(rec)
 				r.mu.Lock()
 				if err != nil {
@@ -2370,9 +2373,10 @@ func (r *ThreadRunner) GetThread(ctx context.Context, machine, id string) (Threa
 	}
 	if td, ok := r.managed[k]; ok {
 		cp := cloneThreadDetail(td)
+		red := r.redactor
 		r.mu.Unlock()
 		for i := range cp.Turns {
-			cp.Turns[i] = r.redactor.ScrubTurn(cp.Turns[i], !cp.Turns[i].Streaming)
+			cp.Turns[i] = red.ScrubTurn(cp.Turns[i], !cp.Turns[i].Streaming)
 		}
 		cp.PendingApprovals = r.mergeThreadApprovals(machine, id, cp.PendingApprovals)
 		return normalizeThreadDetail(cp), nil
@@ -2400,16 +2404,35 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	}
 	k := threadKey(machine, id)
 	r.mu.Lock()
+	if r.deleted[k] {
+		r.mu.Unlock()
+		return nil, false
+	}
+	if existing, exists := r.managed[k]; exists {
+		r.mu.Unlock()
+		return existing, true
+	}
+	red := r.redactor
+	r.mu.Unlock()
+
+	// Scrub persisted turns and prior context outside r.mu so large threads
+	// never stall health checks or concurrent handlers during cold load.
+	td := cloneThreadDetail(&rec.Detail)
+	for i := range td.Turns {
+		td.Turns[i] = red.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
+	}
+	pendingPrior := ""
+	if rec.PendingPriorContext != "" {
+		pendingPrior = red.Redact(rec.PendingPriorContext)
+	}
+
+	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.deleted[k] {
 		return nil, false
 	}
 	if existing, exists := r.managed[k]; exists {
 		return existing, true
-	}
-	td := cloneThreadDetail(&rec.Detail)
-	for i := range td.Turns {
-		td.Turns[i] = r.redactor.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
 	}
 	// Keep the creation time the index already showed, so the row does not move on load.
 	if idx, ok := r.persistedIndex[k]; ok && idx.CreatedAt != "" {
@@ -2430,8 +2453,8 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	if rec.ForkNext {
 		r.forkNext[k] = true
 	}
-	if rec.PendingPriorContext != "" {
-		r.pendingPriorContext[k] = r.redactor.Redact(rec.PendingPriorContext)
+	if pendingPrior != "" {
+		r.pendingPriorContext[k] = pendingPrior
 	}
 	if rec.SkipPriorContext {
 		r.skipPriorContext[k] = true

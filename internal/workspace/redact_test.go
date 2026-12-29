@@ -419,6 +419,163 @@ func pubKeyFixture() string {
 	return "const releaseKey = `-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAJrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs=\n-----END PUBLIC KEY-----`"
 }
 
+func TestRedactSecretsLargeMixedWorkloadAndASCIIFold(t *testing.T) {
+	t.Parallel()
+
+	// Verify indexFoldASCII across anchor-byte, all-letter, and boundary cases.
+	for _, tc := range []struct {
+		haystack string
+		needle   string
+		want     int
+	}{
+		{"", "", 0},
+		{"abc", "", 0},
+		{"ab", "abc", -1},
+		{"foo -----BEGIN RSA PRIVATE KEY-----", "-----begin ", 4},
+		{"see LocalHost:8080/callback", "localhost:", 4},
+		{"x=AGE-SECRET-KEY-1QQQ", "age-secret-key-1", 2},
+		{"header: Authorization_Code=1", "authorization_code", 8},
+		{"no match with \x00 or \xff", "token", -1},
+		{"my ToKeN here", "token", 3},
+	} {
+		if got := indexFoldASCII(tc.haystack, tc.needle); got != tc.want {
+			t.Fatalf("indexFoldASCII(%q, %q) = %d, want %d", tc.haystack, tc.needle, got, tc.want)
+		}
+	}
+
+	// Build a ~2 MB realistic agent output mixing Markdown tables, headings, Go code,
+	// normal links, and planted secrets (including a Claude paste code after an earlier '#').
+	var b strings.Builder
+	b.Grow(2 << 20)
+	chunk := strings.Join([]string{
+		"### Build summary (#291)",
+		"| file | status | link |",
+		"|------|--------|------|",
+		"| internal/workspace/redact.go | PASS | https://github.com/Heracraft/repose/pull/291 |",
+		"if err := run(&cfg); err != nil && cfg.Code == 0 { log.Printf(\"file:///home/dev/kanali/main.go:42 token count=%d\", n) }",
+		"2026-12-29T10:00:00Z ok github.com/heracraft/repose/internal/workspace 0.42s",
+	}, "\n") + "\n"
+	for b.Len() < 2<<20 {
+		b.WriteString(chunk)
+	}
+	b.WriteString("callback: http://localhost:4173/api/oauth2callback?code=4/0AanRRrtPLANTEDLARGEWORKLOAD123456&state=ok\n")
+	b.WriteString("form: grant_type=authorization_code&code=spl_PLANTEDLARGEFORMSECRET12345678&client_id=repose\n")
+	b.WriteString("paste after heading: AbCdEfGhIjKlMnOpQrStUvWxYz012345#9876543210AbCdEf\n")
+	b.WriteString("-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgPLANTEDLARGEPEMBODY12345\n-----END PRIVATE KEY-----\n")
+	payload := b.String()
+
+	t0 := time.Now()
+	got := RedactSecrets(payload)
+	elapsed := time.Since(t0)
+
+	for _, leaked := range []string{
+		"PLANTEDLARGEWORKLOAD",
+		"PLANTEDLARGEFORMSECRET",
+		"AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+		"PLANTEDLARGEPEMBODY",
+	} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("large workload leaked %q", leaked)
+		}
+	}
+	if !strings.Contains(got, "https://github.com/Heracraft/repose/pull/291") {
+		t.Fatal("large workload mutated benign GitHub URL")
+	}
+	if !strings.Contains(got, "[REDACTED OAUTH CODE]") {
+		t.Fatal("Claude paste code appearing after earlier '#' heading was not redacted")
+	}
+	if twice := RedactSecrets(got); twice != got {
+		t.Fatal("RedactSecrets not idempotent on large mixed workload")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("RedactSecrets on %d bytes took %s (expected < 2s)", len(payload), elapsed)
+	}
+}
+
+func TestRunnerPersistAndColdLoadScrubOutsideMutex(t *testing.T) {
+	t.Parallel()
+
+	secDir := t.TempDir()
+	storeDir := t.TempDir()
+	plantedSecret := "rk_live_PLANTED_PERSIST_RELOAD_998877"
+	if err := os.WriteFile(filepath.Join(secDir, "LIVE_TOKEN"), []byte(plantedSecret), 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	broker := NewEventBroker()
+	defer broker.Close()
+	fleet := NewFleetManager(t.TempDir(), "", false, broker)
+	gov := NewGovernanceManager(fleet.LocalSlug(), false, broker)
+	r := NewThreadRunner(fleet, gov, NewTranscriptScanner(t.TempDir()), broker, false)
+	defer r.Close()
+	r.SetRedactor(NewWorkspaceRedactor(secDir))
+	r.ConfigurePersistence(storeDir)
+
+	machine := r.fleet.LocalSlug()
+	id := "thr-redact-persist-01"
+	k := threadKey(machine, id)
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	r.mu.Lock()
+	r.managed[k] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:        id,
+			Machine:   machine,
+			Title:     "Persist scrub test",
+			Agent:     AgentClaude,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		Turns: []Turn{
+			{
+				ID:          "turn-1",
+				Prompt:      "check",
+				AssistantMD: "secret=" + plantedSecret + "\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEI_PLANTED_PERSIST_PEM\n-----END EC PRIVATE KEY-----\nkeep_ok",
+				Steps: []ToolStep{
+					{
+						ID:     "step-1",
+						Kind:   "bash",
+						Output: "out=" + plantedSecret,
+					},
+				},
+			},
+		},
+	}
+	r.pendingPriorContext[k] = "prior=" + plantedSecret
+	r.markPersistDirtyLocked(machine, id)
+	r.mu.Unlock()
+
+	r.drainPersistBatch()
+
+	rawOnDisk, err := os.ReadFile(filepath.Join(storeDir, id+".json"))
+	if err != nil {
+		t.Fatalf("read persisted thread: %v", err)
+	}
+	for _, leak := range []string{plantedSecret, "PLANTED_PERSIST_PEM"} {
+		if strings.Contains(string(rawOnDisk), leak) {
+			t.Fatalf("persisted thread JSON leaked %q", leak)
+		}
+	}
+
+	// Simulate cold load of an unredacted legacy thread file from disk.
+	legacy := strings.ReplaceAll(string(rawOnDisk), "keep_ok", "keep_ok raw="+plantedSecret)
+	if err := os.WriteFile(filepath.Join(storeDir, id+".json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	delete(r.managed, k)
+	delete(r.pendingPriorContext, k)
+	r.mu.Unlock()
+
+	td, ok := r.loadPersistedIntoManaged(r.store, machine, id)
+	if !ok || len(td.Turns) != 1 {
+		t.Fatalf("loadPersistedIntoManaged failed: ok=%v", ok)
+	}
+	if strings.Contains(td.Turns[0].AssistantMD, plantedSecret) || !strings.Contains(td.Turns[0].AssistantMD, "keep_ok") {
+		t.Fatalf("cold-loaded thread leaked secret or lost safe text: %q", td.Turns[0].AssistantMD)
+	}
+}
+
 func FuzzRedactSecretsAndStreamGate(f *testing.F) {
 	seeds := []string{
 		"",

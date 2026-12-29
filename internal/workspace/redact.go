@@ -409,12 +409,31 @@ func RedactSecrets(s string) string {
 }
 
 func redactSecretsPlain(s string) string {
-	if s == "" || !mayContainPatternSecret(s) {
+	if s == "" {
+		return ""
+	}
+	hasPEM := strings.Contains(s, "-----")
+	hasB64PEM := strings.Contains(s, "LS0tLS1CRUdJ")
+	hasNonPEMKey := hasB64PEM || containsFoldASCII(s, "age-secret-key-1") || containsFoldASCII(s, "putty-user-key-file-")
+	hasAnyURL := mayContainCandidateURL(s)
+	hasProv := containsProviderTokenMarker(s)
+	hasKV := mayContainOAuthKVKey(s)
+	hasBearer := strings.IndexByte(s, ':') >= 0 && containsFoldASCII(s, "bearer")
+	hasHash := mayContainClaudePasteHash(s)
+	hasOAuth := hasAnyURL || hasProv || hasKV || hasBearer || hasHash
+	if !hasPEM && !hasNonPEMKey && !hasOAuth {
 		return s
 	}
-	out := scrubPEMPrivateBlocks(s)
-	out = scrubNonPEMPrivateKeys(out)
-	out = scrubWrappedOAuth(out)
+	out := s
+	if hasPEM {
+		out = scrubPEMPrivateBlocks(out)
+	}
+	if hasNonPEMKey {
+		out = scrubNonPEMPrivateKeys(out)
+	}
+	if hasOAuth {
+		out = scrubWrappedOAuthHints(out, hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+	}
 	return out
 }
 
@@ -478,43 +497,49 @@ func stripANSIForRedaction(s string) string {
 	return b.String()
 }
 
-func mayContainPatternSecret(s string) bool {
-	if strings.Contains(s, "-----") || strings.Contains(s, "LS0tLS1CRUdJ") {
-		return true
-	}
-	if strings.Contains(s, "4/0") || strings.Contains(s, "1//0") ||
-		strings.Contains(s, "4%2F0") || strings.Contains(s, "4%2f0") ||
-		strings.Contains(s, "1%2F%2F0") || strings.Contains(s, "1%2f%2f0") ||
-		strings.Contains(s, "ya29.") ||
-		strings.Contains(s, "gho_") || strings.Contains(s, "ghu_") || strings.Contains(s, "ghr_") {
-		return true
-	}
-	if containsFoldASCII(s, "age-secret-key-1") || containsFoldASCII(s, "putty-user-key-file-") {
-		return true
-	}
-	if strings.IndexByte(s, '=') >= 0 {
-		if strings.IndexByte(s, '?') >= 0 || strings.IndexByte(s, '&') >= 0 ||
-			strings.IndexByte(s, '#') >= 0 || strings.Contains(s, "://") ||
-			containsFoldASCII(s, "%3f") || containsFoldASCII(s, "%26") ||
-			containsFoldASCII(s, "token") || containsFoldASCII(s, "secret") ||
-			containsFoldASCII(s, "code") || containsFoldASCII(s, "oauth") {
-			return true
+func mayContainClaudePasteHash(s string) bool {
+	for pos := 28; pos < len(s); {
+		rel := strings.IndexByte(s[pos:], '#')
+		if rel < 0 {
+			return false
 		}
-	}
-	if strings.IndexByte(s, ':') >= 0 {
-		if containsFoldASCII(s, "token") || containsFoldASCII(s, "secret") ||
-			containsFoldASCII(s, "authorization_code") || containsFoldASCII(s, "device_code") ||
-			containsFoldASCII(s, "oauth_verifier") || containsFoldASCII(s, "bearer") {
-			return true
-		}
-	}
-	if idx := strings.IndexByte(s, '#'); idx >= 28 {
-		// Quick check for <28+ b64url>#<12+ b64url> Claude OOB paste code.
+		idx := pos + rel
 		if hasBase64URLRunBefore(s, idx, 28) {
+			return true
+		}
+		pos = idx + 1
+	}
+	return false
+}
+
+func mayContainCandidateURL(line string) bool {
+	if strings.Contains(line, "://") {
+		return true
+	}
+	if strings.IndexByte(line, '=') >= 0 && strings.IndexByte(line, '&') >= 0 {
+		return true
+	}
+	if strings.IndexByte(line, '/') >= 0 {
+		if strings.IndexByte(line, ':') >= 0 &&
+			(containsFoldASCII(line, "localhost:") ||
+				strings.Contains(line, "127.0.0.1:") ||
+				strings.Contains(line, "[::1]:")) {
+			return true
+		}
+		if containsFoldASCII(line, "callback") ||
+			containsFoldASCII(line, "authorize") ||
+			containsFoldASCII(line, "token") {
 			return true
 		}
 	}
 	return false
+}
+
+func mayContainOAuthKVKey(s string) bool {
+	return (strings.IndexByte(s, ':') >= 0 || strings.IndexByte(s, '=') >= 0) &&
+		(containsFoldASCII(s, "token") || containsFoldASCII(s, "secret") ||
+			containsFoldASCII(s, "authorization_code") || containsFoldASCII(s, "device_code") ||
+			containsFoldASCII(s, "oauth_verifier"))
 }
 
 func hasBase64URLRunBefore(s string, pos, minRun int) bool {
@@ -525,7 +550,22 @@ func hasBase64URLRunBefore(s string, pos, minRun int) bool {
 	for i := pos - 1; i >= 0; i-- {
 		c := s[i]
 		if c == '\r' || c == '\n' {
+			if i > 0 && s[i-1] == '\\' {
+				i--
+			}
 			continue
+		}
+		if c == ' ' {
+			// Allow up to 4 spaces of continuation indentation right after a newline.
+			j := i
+			for j >= 0 && i-j < 4 && s[j] == ' ' {
+				j--
+			}
+			if j >= 0 && (s[j] == '\n' || s[j] == '\r') {
+				i = j + 1
+				continue
+			}
+			break
 		}
 		if isBase64URLByte(c) {
 			n++
@@ -551,23 +591,55 @@ func indexFoldASCII(s, needleLower string) int {
 	if len(s) < n {
 		return -1
 	}
+	// If needleLower contains any non-letter byte (such as '-', '_', ':', '%', '1'),
+	// jump directly to candidate offsets with SIMD strings.IndexByte.
+	anchorOff := -1
+	for j := 0; j < n; j++ {
+		if c := needleLower[j]; c < 'a' || c > 'z' {
+			anchorOff = j
+			break
+		}
+	}
+	if anchorOff >= 0 {
+		anchor := needleLower[anchorOff]
+		end := len(s) - n + anchorOff + 1
+		for i := 0; i <= len(s)-n; {
+			rel := strings.IndexByte(s[i+anchorOff:end], anchor)
+			if rel < 0 {
+				return -1
+			}
+			cand := i + rel
+			match := true
+			for j := 0; j < n; j++ {
+				want := needleLower[j]
+				sc := s[cand+j]
+				if want >= 'a' && want <= 'z' {
+					if sc|0x20 != want {
+						match = false
+						break
+					}
+				} else if sc != want {
+					match = false
+					break
+				}
+			}
+			if match {
+				return cand
+			}
+			i = cand + 1
+		}
+		return -1
+	}
+	// All bytes of needleLower are ASCII lowercase letters ('a'..'z').
 	first := needleLower[0]
 	limit := len(s) - n
 	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != first {
+		if s[i]|0x20 != first {
 			continue
 		}
 		match := true
 		for j := 1; j < n; j++ {
-			sc := s[i+j]
-			if sc >= 'A' && sc <= 'Z' {
-				sc += 'a' - 'A'
-			}
-			if sc != needleLower[j] {
+			if s[i+j]|0x20 != needleLower[j] {
 				match = false
 				break
 			}
@@ -1179,18 +1251,63 @@ func splitPreservingNewlines(s string) []rawLineSpan {
 	return lines
 }
 
-func scrubWrappedOAuth(s string) string {
+func scrubWrappedOAuthHints(s string, hasAnyURL, hasProv, hasKV, hasBearer, hasHash bool) string {
+	if !hasAnyURL && !hasProv && !hasKV && !hasBearer && !hasHash {
+		return s
+	}
+	if strings.IndexByte(s, '\n') < 0 {
+		return scrubSingleLineOAuthHints(s, hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+	}
+	hasInline := hasProv || hasKV || hasBearer || hasHash
 	lines := splitPreservingNewlines(s)
 	changed := false
 	var out strings.Builder
 
 	for i := 0; i < len(lines); {
 		line := lines[i].text
+		if line == "" {
+			if changed {
+				out.WriteString(lines[i].newline)
+			}
+			i++
+			continue
+		}
 
 		// 1. Check for a URL or callback path starting on line i that may wrap onto i+1..last.
-		if uStart, uEnd, openDelim, hasURL := findCandidateURLOnLine(line); hasURL {
-			fullURL, lastIdx, suffixOnLast, didWrap := unwrapURLAcrossLines(lines, i, uStart, uEnd, openDelim)
-			if scrubbedURL, urlChanged := scrubOAuthURL(fullURL); urlChanged {
+		var multiURL bool
+		if hasAnyURL {
+			uStart, uEnd, openDelim, hasURL, hasMulti := findCandidateURLOnLine(line)
+			multiURL = hasMulti
+			if hasURL {
+				fullURL, lastIdx, suffixOnLast, didWrap := unwrapURLAcrossLines(lines, i, uStart, uEnd, openDelim)
+				if scrubbedURL, urlChanged := scrubOAuthURL(fullURL); urlChanged {
+					if !changed {
+						changed = true
+						out.Grow(len(s))
+						for k := 0; k < i; k++ {
+							out.WriteString(lines[k].text)
+							out.WriteString(lines[k].newline)
+						}
+					}
+					prefix := scrubSingleLineOAuthHints(line[:uStart], hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+					var tail string
+					if didWrap {
+						tail = scrubSingleLineOAuthHints(suffixOnLast, hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+					} else {
+						tail = scrubSingleLineOAuthHints(line[uEnd:], hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+					}
+					out.WriteString(prefix + scrubbedURL + tail)
+					out.WriteString(lines[lastIdx].newline)
+					i = lastIdx + 1
+					continue
+				}
+			}
+		}
+
+		// 2. Check for a standalone wrapped OAuth token (4/0A..., 1//0..., ya29....,
+		// gho_/ghu_/ghr_, Claude code#state, or JSON/KV "access_token": "..." wrapped across lines).
+		if hasInline {
+			if rewritten, lastIdx, tokChanged := scrubWrappedStandaloneTokens(lines, i, hasKV, hasProv, hasHash); tokChanged {
 				if !changed {
 					changed = true
 					out.Grow(len(s))
@@ -1199,39 +1316,20 @@ func scrubWrappedOAuth(s string) string {
 						out.WriteString(lines[k].newline)
 					}
 				}
-				prefix := scrubSingleLineOAuth(line[:uStart])
-				var tail string
-				if didWrap {
-					tail = scrubSingleLineOAuth(suffixOnLast)
-				} else {
-					tail = scrubSingleLineOAuth(line[uEnd:])
-				}
-				out.WriteString(prefix + scrubbedURL + tail)
+				out.WriteString(rewritten)
 				out.WriteString(lines[lastIdx].newline)
 				i = lastIdx + 1
 				continue
 			}
 		}
 
-		// 2. Check for a standalone wrapped OAuth token (4/0A..., 1//0..., ya29....,
-		// gho_/ghu_/ghr_, Claude code#state, or JSON/KV "access_token": "..." wrapped across lines).
-		if rewritten, lastIdx, tokChanged := scrubWrappedStandaloneTokens(lines, i); tokChanged {
-			if !changed {
-				changed = true
-				out.Grow(len(s))
-				for k := 0; k < i; k++ {
-					out.WriteString(lines[k].text)
-					out.WriteString(lines[k].newline)
-				}
-			}
-			out.WriteString(rewritten)
-			out.WriteString(lines[lastIdx].newline)
-			i = lastIdx + 1
-			continue
-		}
-
 		// 3. Single-line inline OAuth tokens (multiple URLs on one line, JSON fields, Bearer headers).
-		scrubbedLine := scrubSingleLineOAuth(line)
+		scrubbedLine := line
+		if multiURL {
+			scrubbedLine = scrubSingleLineOAuthHints(line, true, hasProv, hasKV, hasBearer, hasHash)
+		} else if hasInline {
+			scrubbedLine = scrubInlineOAuthTokensHints(line, hasProv, hasKV, hasBearer, hasHash)
+		}
 		if scrubbedLine != line && !changed {
 			changed = true
 			out.Grow(len(s))
@@ -1253,15 +1351,189 @@ func scrubWrappedOAuth(s string) string {
 	return out.String()
 }
 
-var urlCandidateStartRe = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]{1,24}://|(?:localhost|127\.0\.0\.1|\[::1\]):\d{2,5}/|/(?:[a-z0-9._~-]+/)*(?:callback|oauth2?callback|authorize|token)(?:[/?#]|$)|(?:code|authorization_code|auth_code|grant_type|client_id|redirect_uri|access_token|refresh_token|id_token|client_secret|device_code)=[a-z0-9._~%+-]+&)`)
+var formOAuthStartKeys = []string{
+	"authorization_code",
+	"refresh_token",
+	"client_secret",
+	"access_token",
+	"redirect_uri",
+	"device_code",
+	"grant_type",
+	"auth_code",
+	"client_id",
+	"id_token",
+	"code",
+}
 
-func findCandidateURLOnLine(line string) (uStart, uEnd int, openDelim byte, ok bool) {
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isPathSegByte(c byte) bool {
+	return isAlphaNum(c) || c == '.' || c == '_' || c == '~' || c == '-'
+}
+
+func isFormValByte(c byte) bool {
+	return isAlphaNum(c) || c == '.' || c == '_' || c == '~' || c == '%' || c == '+' || c == '-'
+}
+
+func equalFoldASCII(a, lower string) bool {
+	if len(a) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		want := lower[i]
+		c := a[i]
+		if want >= 'a' && want <= 'z' {
+			if c|0x20 != want {
+				return false
+			}
+		} else if c != want {
+			return false
+		}
+	}
+	return true
+}
+
+// findCandidateURLStarts locates all ASCII start offsets matching:
+//   - scheme URLs: [A-Za-z][A-Za-z0-9+.-]{1,24}://
+//   - loopback host:port/: (localhost|127.0.0.1|[::1]):\d{2,5}/
+//   - OAuth callback/authorize/token paths: /(?:[A-Za-z0-9._~-]+/)*(?:callback|oauth2?callback|authorize|token)(?:[/?#]|$)
+//   - bare form-urlencoded OAuth params: (?:code|authorization_code|...)=[A-Za-z0-9._~%+-]+&
+func findCandidateURLStarts(line string) []int {
+	var starts []int
+
+	// 1. Scheme URLs: [A-Za-z][A-Za-z0-9+.-]{1,24}://
+	if strings.Contains(line, "://") {
+		for pos := 0; pos < len(line); {
+			rel := strings.Index(line[pos:], "://")
+			if rel < 0 {
+				break
+			}
+			sep := pos + rel
+			s := sep
+			for s > 0 && sep-s < 25 && isSchemeByte(line[s-1]) {
+				s--
+			}
+			for sep-s >= 2 && !isASCIIAlpha(line[s]) {
+				s++
+			}
+			if sep-s >= 2 && isASCIIAlpha(line[s]) {
+				starts = append(starts, s)
+			}
+			pos = sep + 3
+		}
+	}
+
+	// 2. Loopback host:port/ and 3. OAuth callback/authorize/token paths (both require '/').
+	if strings.IndexByte(line, '/') >= 0 {
+		if strings.IndexByte(line, ':') >= 0 {
+			for _, host := range [3]string{"localhost:", "127.0.0.1:", "[::1]:"} {
+				for pos := 0; pos < len(line); {
+					var rel int
+					if host[0] == 'l' {
+						rel = indexFoldASCII(line[pos:], host)
+					} else {
+						rel = strings.Index(line[pos:], host)
+					}
+					if rel < 0 {
+						break
+					}
+					idx := pos + rel
+					p := idx + len(host)
+					d := 0
+					for p+d < len(line) && d < 5 && line[p+d] >= '0' && line[p+d] <= '9' {
+						d++
+					}
+					if d >= 2 && p+d < len(line) && line[p+d] == '/' {
+						starts = append(starts, idx)
+					}
+					pos = idx + len(host)
+				}
+			}
+		}
+
+		for _, kw := range [3]string{"callback", "authorize", "token"} {
+			for pos := 0; pos < len(line); {
+				rel := indexFoldASCII(line[pos:], kw)
+				if rel < 0 {
+					break
+				}
+				kIdx := pos + rel
+				kEnd := kIdx + len(kw)
+				pos = kEnd
+				if kEnd < len(line) && line[kEnd] != '/' && line[kEnd] != '?' && line[kEnd] != '#' {
+					continue
+				}
+				segStart := kIdx
+				if kw == "callback" {
+					if segStart >= 6 && equalFoldASCII(line[segStart-6:segStart], "oauth2") {
+						segStart -= 6
+					} else if segStart >= 5 && equalFoldASCII(line[segStart-5:segStart], "oauth") {
+						segStart -= 5
+					}
+				}
+				if segStart == 0 || line[segStart-1] != '/' {
+					continue
+				}
+				s := segStart - 1
+				for s > 0 {
+					j := s - 1
+					for j >= 0 && isPathSegByte(line[j]) {
+						j--
+					}
+					if j >= 0 && line[j] == '/' && j < s-1 {
+						s = j
+						continue
+					}
+					break
+				}
+				starts = append(starts, s)
+			}
+		}
+	}
+
+	// 4. Bare form-urlencoded OAuth params: <key>=<val>&
+	if strings.IndexByte(line, '=') >= 0 && strings.IndexByte(line, '&') >= 0 {
+		for pos := 0; pos < len(line); {
+			rel := strings.IndexByte(line[pos:], '=')
+			if rel < 0 {
+				break
+			}
+			eq := pos + rel
+			pos = eq + 1
+			v := eq + 1
+			for v < len(line) && isFormValByte(line[v]) {
+				v++
+			}
+			if v == eq+1 || v >= len(line) || line[v] != '&' {
+				continue
+			}
+			for _, key := range formOAuthStartKeys {
+				if eq >= len(key) && equalFoldASCII(line[eq-len(key):eq], key) {
+					starts = append(starts, eq-len(key))
+					break
+				}
+			}
+		}
+	}
+
+	if len(starts) > 1 {
+		sort.Ints(starts)
+	}
+	return starts
+}
+
+func findCandidateURLOnLine(line string) (uStart, uEnd int, openDelim byte, ok, multi bool) {
+	if !mayContainCandidateURL(line) {
+		return 0, 0, 0, false, false
+	}
 	// Merge overlapping or nested URL start matches (for example "http://" at 6
 	// followed by "localhost:4173/" at 13 inside the same URL), then prefer the
 	// rightmost distinct URL reaching EOL so wrapped URLs keep their opening quote.
-	locs := urlCandidateStartRe.FindAllStringIndex(line, -1)
-	if len(locs) == 0 {
-		return 0, 0, 0, false
+	starts := findCandidateURLStarts(line)
+	if len(starts) == 0 {
+		return 0, 0, 0, false, false
 	}
 	type urlSpan struct {
 		start int
@@ -1270,8 +1542,7 @@ func findCandidateURLOnLine(line string) (uStart, uEnd int, openDelim byte, ok b
 	}
 	var spans []urlSpan
 	reach := -1
-	for _, loc := range locs {
-		start := loc[0]
+	for _, start := range starts {
 		if start < reach {
 			continue
 		}
@@ -1292,14 +1563,15 @@ func findCandidateURLOnLine(line string) (uStart, uEnd int, openDelim byte, ok b
 		spans = append(spans, urlSpan{start: start, end: end, delim: delim})
 	}
 	if len(spans) == 0 {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
+	hasMulti := len(spans) > 1
 	for idx := len(spans) - 1; idx >= 0; idx-- {
 		if spans[idx].end == len(line) {
-			return spans[idx].start, spans[idx].end, spans[idx].delim, true
+			return spans[idx].start, spans[idx].end, spans[idx].delim, true, hasMulti
 		}
 	}
-	return spans[0].start, spans[0].end, spans[0].delim, true
+	return spans[0].start, spans[0].end, spans[0].delim, true, hasMulti
 }
 
 func matchingCloseDelim(open byte) byte {
@@ -1677,11 +1949,22 @@ func scrubOAuthURL(u string) (string, bool) {
 }
 
 func containsProviderTokenMarker(s string) bool {
-	return strings.Contains(s, "4/0") || strings.Contains(s, "1//0") ||
-		strings.Contains(s, "4%2F0") || strings.Contains(s, "4%2f0") ||
-		strings.Contains(s, "1%2F%2F0") || strings.Contains(s, "1%2f%2f0") ||
-		strings.Contains(s, "ya29.") ||
-		strings.Contains(s, "gho_") || strings.Contains(s, "ghu_") || strings.Contains(s, "ghr_")
+	if strings.IndexByte(s, '/') >= 0 && (strings.Contains(s, "4/0") || strings.Contains(s, "1//0")) {
+		return true
+	}
+	if strings.IndexByte(s, '%') >= 0 &&
+		(strings.Contains(s, "4%2F0") || strings.Contains(s, "4%2f0") ||
+			strings.Contains(s, "1%2F%2F0") || strings.Contains(s, "1%2f%2f0")) {
+		return true
+	}
+	if strings.Contains(s, "ya29.") {
+		return true
+	}
+	if strings.Contains(s, "gh") &&
+		(strings.Contains(s, "gho_") || strings.Contains(s, "ghu_") || strings.Contains(s, "ghr_")) {
+		return true
+	}
+	return false
 }
 
 func scrubProviderTokensInString(s string) string {
@@ -1765,7 +2048,7 @@ func isPlaceholderSecretValue(v string) bool {
 // scrubWrappedStandaloneTokens handles wrapped provider OAuth tokens (4/0A...,
 // 1//0..., ya29...., gho_/ghu_/ghr_), wrapped Claude OOB code#state paste codes,
 // and wrapped JSON/KV "access_token": "..." values spanning line breaks.
-func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int) (rewritten string, lastIdx int, changed bool) {
+func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int, hasKV, hasProv, hasHash bool) (rewritten string, lastIdx int, changed bool) {
 	if i+1 >= len(lines) {
 		return "", i, false
 	}
@@ -1776,8 +2059,14 @@ func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int) (rewritten string,
 
 	// Case 1: JSON/KV OAuth field opening a quoted or unquoted token that wraps across EOL:
 	// e.g. `"access_token": "eyJhbGciOi...` (unclosed quote at EOL or exact-width wrap).
-	if rw, last, ok := tryScrubWrappedKVToken(lines, i); ok {
-		return rw, last, true
+	if hasKV {
+		if rw, last, ok := tryScrubWrappedKVToken(lines, i); ok {
+			return rw, last, true
+		}
+	}
+
+	if !hasProv && !hasHash {
+		return "", i, false
 	}
 
 	// Case 2: Trailing token run on line i (provider prefix or Claude code#state)
@@ -1792,8 +2081,8 @@ func scrubWrappedStandaloneTokens(lines []rawLineSpan, i int) (rewritten string,
 		tail = strings.TrimSuffix(tail, `\`)
 	}
 
-	isProvider := hasProviderTokenPrefix(tail)
-	couldBeClaudePaste := !isProvider && isBase64URLOrHashRun(tail) && len(tail) >= 16
+	isProvider := hasProv && hasProviderTokenPrefix(tail)
+	couldBeClaudePaste := !isProvider && hasHash && isBase64URLOrHashRun(tail) && len(tail) >= 16
 	if !isProvider && !couldBeClaudePaste {
 		return "", i, false
 	}
@@ -1876,6 +2165,9 @@ var wrappedKVStartRe = regexp.MustCompile(`(?i)\b(access_token|refresh_token|id_
 
 func tryScrubWrappedKVToken(lines []rawLineSpan, i int) (string, int, bool) {
 	line := lines[i].text
+	if !mayContainOAuthKVKey(line) {
+		return "", i, false
+	}
 	m := wrappedKVStartRe.FindStringSubmatchIndex(line)
 	if m == nil {
 		return "", i, false
@@ -1961,61 +2253,73 @@ func tryScrubWrappedKVToken(lines []rawLineSpan, i int) (string, int, bool) {
 }
 
 func scrubSingleLineOAuth(line string) string {
-	if line == "" || !mayContainPatternSecret(line) {
+	if line == "" {
+		return line
+	}
+	hasAnyURL := mayContainCandidateURL(line)
+	hasProv := containsProviderTokenMarker(line)
+	hasKV := mayContainOAuthKVKey(line)
+	hasBearer := strings.IndexByte(line, ':') >= 0 && containsFoldASCII(line, "bearer")
+	hasHash := mayContainClaudePasteHash(line)
+	if !hasAnyURL && !hasProv && !hasKV && !hasBearer && !hasHash {
+		return line
+	}
+	return scrubSingleLineOAuthHints(line, hasAnyURL, hasProv, hasKV, hasBearer, hasHash)
+}
+
+func scrubSingleLineOAuthHints(line string, hasAnyURL, hasProv, hasKV, hasBearer, hasHash bool) string {
+	if line == "" {
 		return line
 	}
 	out := line
 	// 1. Scrub all URLs on this single line.
-	locs := urlCandidateStartRe.FindAllStringIndex(out, -1)
-	if len(locs) > 0 {
-		var b strings.Builder
-		copied := 0
-		changed := false
-		for _, loc := range locs {
-			start := loc[0]
-			if start < copied {
-				continue
-			}
-			var delim byte
-			if start > 0 {
-				switch out[start-1] {
-				case '"', '\'', '`', '<', '(':
-					delim = out[start-1]
+	if hasAnyURL && mayContainCandidateURL(out) {
+		starts := findCandidateURLStarts(out)
+		if len(starts) > 0 {
+			var b strings.Builder
+			copied := 0
+			changed := false
+			for _, start := range starts {
+				if start < copied {
+					continue
+				}
+				var delim byte
+				if start > 0 {
+					switch out[start-1] {
+					case '"', '\'', '`', '<', '(':
+						delim = out[start-1]
+					}
+				}
+				end := scanURLRun(out, start, delim)
+				u, trail := trimUnwrappedURLPunct(out[start:end], delim)
+				if scrubbed, ok := scrubOAuthURL(u); ok {
+					if !changed {
+						changed = true
+						b.Grow(len(out))
+					}
+					b.WriteString(out[copied:start])
+					b.WriteString(scrubbed)
+					b.WriteString(trail)
+					copied = end
 				}
 			}
-			end := scanURLRun(out, start, delim)
-			u, trail := trimUnwrappedURLPunct(out[start:end], delim)
-			if scrubbed, ok := scrubOAuthURL(u); ok {
-				if !changed {
-					changed = true
-					b.Grow(len(out))
-				}
-				b.WriteString(out[copied:start])
-				b.WriteString(scrubbed)
-				b.WriteString(trail)
-				copied = end
+			if changed {
+				b.WriteString(out[copied:])
+				out = b.String()
 			}
-		}
-		if changed {
-			b.WriteString(out[copied:])
-			out = b.String()
 		}
 	}
-	return scrubInlineOAuthTokens(out)
+	return scrubInlineOAuthTokensHints(out, hasProv, hasKV, hasBearer, hasHash)
 }
 
-func scrubInlineOAuthTokens(s string) string {
-	if s == "" || !mayContainPatternSecret(s) {
+func scrubInlineOAuthTokensHints(s string, hasProv, hasKV, hasBearer, hasHash bool) string {
+	if s == "" || (!hasProv && !hasKV && !hasBearer && !hasHash) {
 		return s
 	}
 	out := s
 
 	// Provider-prefixed OAuth codes and tokens (4/0A..., 1//0..., ya29...., gho_/ghu_/ghr_).
-	if strings.Contains(out, "4/0") || strings.Contains(out, "1//0") ||
-		strings.Contains(out, "4%2F0") || strings.Contains(out, "4%2f0") ||
-		strings.Contains(out, "1%2F%2F0") || strings.Contains(out, "1%2f%2f0") ||
-		strings.Contains(out, "ya29.") ||
-		strings.Contains(out, "gho_") || strings.Contains(out, "ghu_") || strings.Contains(out, "ghr_") {
+	if hasProv && containsProviderTokenMarker(out) {
 		out = providerTokRe.ReplaceAllStringFunc(out, func(m string) string {
 			pfx := extractProviderTokenPrefix(m)
 			return pfx + "[REDACTED]"
@@ -2023,7 +2327,7 @@ func scrubInlineOAuthTokens(s string) string {
 	}
 
 	// Claude OOB code#state paste codes (<28+ b64url>#<12+ b64url>).
-	if strings.IndexByte(out, '#') >= 28 {
+	if hasHash && mayContainClaudePasteHash(out) {
 		out = claudePasteRe.ReplaceAllStringFunc(out, func(m string) string {
 			parts := strings.SplitN(m, "#", 2)
 			if len(parts) == 2 && hasTokenEntropy(parts[0], parts[1]) {
@@ -2034,10 +2338,7 @@ func scrubInlineOAuthTokens(s string) string {
 	}
 
 	// JSON / key-value OAuth token fields ("access_token": "...", client_secret=..., etc.).
-	if (strings.IndexByte(out, ':') >= 0 || strings.IndexByte(out, '=') >= 0) &&
-		(containsFoldASCII(out, "token") || containsFoldASCII(out, "secret") ||
-			containsFoldASCII(out, "authorization_code") || containsFoldASCII(out, "device_code") ||
-			containsFoldASCII(out, "oauth_verifier")) {
+	if hasKV && mayContainOAuthKVKey(out) {
 		out = oauthKVSecretRe.ReplaceAllStringFunc(out, func(m string) string {
 			sub := oauthKVSecretRe.FindStringSubmatch(m)
 			if len(sub) != 5 {
@@ -2060,7 +2361,7 @@ func scrubInlineOAuthTokens(s string) string {
 	}
 
 	// Authorization: Bearer <token>
-	if containsFoldASCII(out, "bearer") && strings.IndexByte(out, ':') >= 0 {
+	if hasBearer && strings.IndexByte(out, ':') >= 0 && containsFoldASCII(out, "bearer") {
 		out = bearerHeaderRe.ReplaceAllStringFunc(out, func(m string) string {
 			sub := bearerHeaderRe.FindStringSubmatch(m)
 			if len(sub) != 3 || isPlaceholderSecretValue(sub[2]) {
@@ -2641,7 +2942,7 @@ func candidateStartInLine(line string) int {
 	trimmedCR := strings.TrimSuffix(line, "\r")
 	// Hold from earliest match among URL start, KV secret key, Bearer header, Age key, or last whitespace token.
 	best := len(trimmedCR)
-	if uStart, _, openDelim, ok := findCandidateURLOnLine(trimmedCR); ok {
+	if uStart, _, openDelim, ok, _ := findCandidateURLOnLine(trimmedCR); ok {
 		if openDelim != 0 && uStart > 0 {
 			uStart--
 		}
