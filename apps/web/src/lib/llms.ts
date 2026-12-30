@@ -1,5 +1,5 @@
 // The docs as plain markdown for agents (DECISIONS I-412): /llms.txt lists
-// every page, /docs/<slug>.md is one page's source with its links made
+// every page and every command, /docs/<slug>.md is one page's source with its links made
 // absolute. The machine guide points an agent on a guest here, so a command
 // it suggests matches the docs instead of its memory.
 import { DOCS, docsBySection, type Doc } from './docs';
@@ -22,6 +22,44 @@ export function docMarkdown(doc: Doc): string {
 	return `# ${doc.title}\n\n> ${doc.description}${status}\n\n${absoluteLinks(doc.body.trim())}\n`;
 }
 
+/** A markdown line as plain text: links keep their words, table escapes go. */
+function plain(text: string): string {
+	return text
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+		.replace(/\\\|/g, '|')
+		.trim();
+}
+
+/** The text up to the first full stop that ends a sentence. */
+function firstSentence(text: string): string {
+	return /^.*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text.replace(/:$/, '.');
+}
+
+/**
+ * One line per command in the CLI reference, `usage`: what it does. A reader
+ * that fetches only llms.txt can then name the command for a task, instead
+ * of answering that it could not find one (I-2780). Read from the reference's
+ * own headings and tables, so there is no second list to keep.
+ */
+export function commandLines(body: string): string[] {
+	const found = new Map<string, string>();
+	const add = (usage: string, what: string) => {
+		const key = plain(usage);
+		if (what && !found.has(key)) found.set(key, firstSentence(plain(what)));
+	};
+	const lines = body.split('\n');
+	lines.forEach((line, i) => {
+		const row = /^\| `(repose [^`]+)`\s*\| (.+?)\s*\|$/.exec(line);
+		if (row) return add(row[1], row[2]);
+		const heading = /^### `(repose [^`]+)`$/.exec(line);
+		if (!heading) return;
+		const next = lines.slice(i + 1).find((l) => l.trim() !== '') ?? '';
+		// A table or an example under the heading is not a description.
+		if (/^[A-Z`]/.test(next) && !next.startsWith('```')) add(heading[1], next);
+	});
+	return [...found].map(([usage, what]) => `- \`${usage}\`: ${what}`);
+}
+
 export function llmsTxt(): string {
 	const lines = [
 		'# repose',
@@ -34,6 +72,11 @@ export function llmsTxt(): string {
 		for (const d of docs)
 			lines.push(`- [${d.title}](${ORIGIN}/docs/${d.slug}.md): ${d.description}`);
 		lines.push('');
+	}
+	const cli = DOCS.find((d) => d.slug === 'cli');
+	if (cli) {
+		lines.push('## Commands', '', `Flags are in the [CLI reference](${ORIGIN}/docs/cli.md).`, '');
+		lines.push(...commandLines(cli.body), '');
 	}
 	return lines.join('\n');
 }

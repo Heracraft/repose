@@ -1,6 +1,6 @@
 ---
 title: Triggers
-description: Start an agent when a webhook arrives or on a schedule. It runs on your machine while you sleep.
+description: Start an agent when a webhook arrives, on a schedule, or now with repose triggers fire. It runs on your machine while you sleep.
 section: Using repose
 order: 12.6
 ---
@@ -57,6 +57,26 @@ $ repose triggers add apply --route recruiting \
 Paste its URL into the provider's dashboard. You get a run for each delivery. The agent gets your prompt, then a line that points to the payload and its headers. It finds the same paths in `$REPOSE_PAYLOAD` and `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) in its environment. To forward a webhook to your own app, see [Webhooks](/docs/webhooks).
 
 To send `{"test": true}` to the URL, press **Send test event** on the trigger's page, or copy and run its **Test it** command.
+
+## Run a trigger now
+
+::: tabs
+=== Workspace
+**Machine → Schedules** or **Webhooks** → a trigger → **Run now**
+
+- Enable a paused trigger first.
+=== Dashboard
+**Projects** → your project → **Triggers** → a schedule → **Start a run**
+
+- On a webhook trigger, press **Send test event**.
+=== CLI
+```
+$ repose triggers fire triage
+$ repose triggers fire apply --payload event.json --wait
+```
+:::
+
+You can fire a paused trigger from the CLI. `--payload` hands the agent a file as the event, and `--wait` prints the outcome. With an [API token](/docs/api), call `POST /projects/:id/triggers/:name/fire`.
 
 ## Check the signature
 
