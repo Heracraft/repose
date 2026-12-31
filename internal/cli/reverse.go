@@ -41,14 +41,15 @@ const reverseHoldCommand = "exec cat >/dev/null"
 
 // reverseRetry is how long the helper waits before it tries a port the
 // machine held, or a connection that dropped, again.
-const (
+var (
 	reverseRetry     = 30 * time.Second
 	reverseReconnect = time.Second
-	// reverseSettleTries is how many of those short waits a port that
-	// the machine's sshd has not released yet is given before it is
-	// read as somebody else's.
-	reverseSettleTries = 5
 )
+
+// reverseSettleTries is how many of those short waits a port that
+// the machine's sshd has not released yet is given before it is
+// read as somebody else's.
+const reverseSettleTries = 5
 
 // reverseDeniedLaptopPorts are laptop ports this never lends: a raw pipe
 // to them goes round a repose control, or runs code on the laptop by
@@ -319,10 +320,16 @@ func runSessionReverse(ctx context.Context, t sshTarget, rs []reverseForward, f 
 	for _, r := range rs {
 		names[r.Laptop] = laptopProcess(ctx, r.Laptop)
 	}
+	backoff := reverseReconnect
 	for alive() && ctx.Err() == nil {
+		if reposeCertMissing(t, time.Now()) {
+			return
+		}
 		busy, lent := map[int]string{}, map[int]bool{}
 		if out, err := runSSH(ctx, t, reverseBusyScript(), nil); err == nil {
 			busy, lent = reverseBusy(string(out))
+		} else if _, stop := backgroundSSHStopErr(ctx, t, err); stop {
+			return
 		}
 		var want []reverseForward
 		var held []reverseHeld
@@ -375,8 +382,15 @@ func runSessionReverse(ctx context.Context, t sshTarget, rs []reverseForward, f 
 			}
 		}
 		f.setReverse(held)
+		started := time.Now()
 		stderr := holdReverse(ctx, t, want, alive)
 		f.setReverse(nil)
+		if ctx.Err() != nil || !alive() {
+			return
+		}
+		if _, stop := backgroundSSHStopErr(ctx, t, &sshError{ExitCode: 255, Stderr: stderr}); stop {
+			return
+		}
 		justHeld = map[int]bool{}
 		for _, r := range want {
 			justHeld[r.Machine] = true
@@ -386,11 +400,16 @@ func runSessionReverse(ctx context.Context, t sshTarget, rs []reverseForward, f 
 			dropped[p] = true
 		}
 		if len(failed) > 0 {
+			backoff = reverseReconnect
 			continue // the race ExitOnForwardFailure caught: try again without it
 		}
-		if sleepOrDone(ctx, reverseReconnect) != nil {
+		if time.Since(started) > 10*time.Second {
+			backoff = reverseReconnect
+		}
+		if sleepOrDone(ctx, backoff) != nil {
 			return
 		}
+		backoff = min(backoff*2, reverseRetry)
 	}
 }
 

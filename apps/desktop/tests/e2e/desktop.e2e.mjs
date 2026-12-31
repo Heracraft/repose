@@ -984,12 +984,14 @@ async function main() {
 
 				await page.evaluate(async () => {
 					localStorage.removeItem('repose.ws.threadCache.v1');
-					await new Promise((resolve) => {
-						const req = indexedDB.deleteDatabase('repose.ws.threadIndex.v1');
-						req.onsuccess = () => resolve(undefined);
-						req.onerror = () => resolve(undefined);
-						req.onblocked = () => resolve(undefined);
-					});
+					for (const name of ['repose.ws.threadIndex.v1', 'repose.ws.threadOpen.v1']) {
+						await new Promise((resolve) => {
+							const req = indexedDB.deleteDatabase(name);
+							req.onsuccess = () => resolve(undefined);
+							req.onerror = () => resolve(undefined);
+							req.onblocked = () => resolve(undefined);
+						});
+					}
 				});
 
 				// Refresh fleet so UI knows dogfood-b is stopped, then search across all threads (Ctrl+Shift+F).

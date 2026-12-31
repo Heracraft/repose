@@ -84,6 +84,10 @@
 	 * and closes: the person logged in to get its answer.
 	 */
 	async function loggedIn(req: AgentLoginDialogRequest) {
+		const refreshPromise =
+			req.machine === workspaceStore.activeMachineSlug
+				? workspaceStore.refreshAgents({ machine: req.machine, force: true })
+				: Promise.resolve();
 		const again = turnToRerun(req);
 		if (again) {
 			close();
@@ -94,28 +98,41 @@
 			}
 			return;
 		}
-		await useAgentInComposer(req.machine, req.agent);
+		await useAgentInComposer(req.machine, req.agent, refreshPromise);
 	}
 
-	async function useAgentInComposer(machine: string, agent: AgentKind) {
+	async function useAgentInComposer(
+		machine: string,
+		agent: AgentKind,
+		refreshPromise: Promise<void>
+	) {
 		if (machine !== workspaceStore.activeMachineSlug) return;
 		const thread = workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread;
 		const current = thread?.agent ?? workspaceStore.draftAgent;
-		if (current === agent) return;
+		if (current === agent) {
+			await refreshPromise;
+			return;
+		}
 		const held = agentLogins.find(machine, current);
-		if (!held || !canLogIn(held) || held.login !== 'not_logged_in') return;
+		if (!held || !canLogIn(held) || held.login !== 'not_logged_in') {
+			await refreshPromise;
+			return;
+		}
 		const modelOf = () => {
 			const option = workspaceStore.agents.find((a) => a.kind === agent && a.installed);
 			return option ? option.default_model || option.models[0]?.id || '' : undefined;
 		};
 		const known = modelOf();
-		if (known === undefined) return;
+		if (known === undefined) {
+			await refreshPromise;
+			return;
+		}
 		// A new thread moves at once: the person may send within a second, and
 		// with no model named it takes the agent's own default.
 		if (!thread) workspaceStore.setDraftAgentModel(agent, known);
 		// A logged-out agent lists no models; the machine lists them now. That
 		// answer can take seconds, so nothing above waits for it.
-		await workspaceStore.refreshAgents({ force: true });
+		await refreshPromise;
 		const model = modelOf();
 		if (!thread || !model) return;
 		// A thread names its model, so it moves only once the agent lists one,

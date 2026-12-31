@@ -305,6 +305,7 @@
 		display: flex;
 		flex: 0 1 auto;
 		flex-direction: column;
+		min-width: 0;
 		min-height: 0;
 	}
 
@@ -377,7 +378,9 @@
 
 	.hk-dialog-scroll {
 		flex: 0 1 auto;
+		min-width: 0;
 		min-height: 0;
+		overflow-x: hidden;
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		padding: 0 var(--dialog-x) var(--hk-s6);
@@ -390,15 +393,21 @@
 		text-wrap: pretty;
 	}
 	.hk-dialog-body {
+		min-width: 0;
 		margin-top: var(--hk-s5);
 		font-size: 0.875rem;
 	}
 	.hk-dialog-desc + .hk-dialog-body {
 		margin-top: var(--hk-s4);
 	}
-	/* Fields take the dialog's width; the dialog's size is the measure. */
+	/* Fields and copyable code lines take the dialog's width; the dialog's size is the measure. */
 	.hk-dialog-body :global(.hk-fields) {
 		max-width: none;
+	}
+	.hk-dialog-body :global(.code-copy) {
+		width: 100%;
+		min-width: 0;
+		max-width: 100%;
 	}
 
 	.hk-dialog-foot {

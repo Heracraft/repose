@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -388,6 +389,17 @@ var errNoUpdater = errors.New("no updater on the port")
 // layerCall is one call on the updater's port. Its limit holds for all of
 // it, whatever the guest does.
 func (m *Manager) layerCall(id string, q layer.Request, body []byte, limit time.Duration) (layer.Answer, error) {
+	var r io.Reader
+	if len(body) > 0 {
+		r = bytes.NewReader(body)
+	}
+	return m.layerCallStream(id, q, r, limit)
+}
+
+// layerCallStream streams a pack body directly from an io.Reader onto the
+// updater's vsock connection so large packs (such as 250 MB+ agent CLIs) use
+// constant memory in hostd regardless of concurrency (DECISIONS I-2777).
+func (m *Manager) layerCallStream(id string, q layer.Request, body io.Reader, limit time.Duration) (layer.Answer, error) {
 	var a layer.Answer
 	ctx, cancel := context.WithTimeout(m.ctx, limit)
 	defer cancel()
@@ -412,8 +424,14 @@ func (m *Manager) layerCall(id string, q layer.Request, body []byte, limit time.
 	if err != nil {
 		return a, err
 	}
-	if _, err := c.Write(append(append(line, '\n'), body...)); err != nil {
+	if _, err := c.Write(append(line, '\n')); err != nil {
 		return a, errors.New("the updater stopped reading")
+	}
+	if body != nil {
+		buf := make([]byte, 256<<10)
+		if _, err := io.CopyBuffer(c, body, buf); err != nil {
+			return a, errors.New("the updater stopped reading")
+		}
 	}
 	if err := json.NewDecoder(in).Decode(&a); err != nil {
 		return a, errors.New("the updater gave no whole answer")
@@ -453,6 +471,30 @@ func cleanAnswer(a *layer.Answer) error {
 		} else if !slices.Contains([]string{"release", "daemon", "back", "start"}, p.Phase) {
 			p.Phase = "other"
 		}
+	}
+	if len(a.Agents) > 0 {
+		clean := make(map[string]layer.AgentStatus, len(a.Agents))
+		okAgentVer := func(v string) bool {
+			return v == "" || v == "base" || layer.ValidAgentVersion(strings.TrimPrefix(v, layer.BasePrefix))
+		}
+		for name, st := range a.Agents {
+			if !layer.ValidAgentName(name) || !okAgentVer(st.Version) || !okAgentVer(st.BaseVersion) {
+				continue
+			}
+			if st.Last != nil {
+				st.Last.Reason = layer.Reason(st.Last.Reason)
+				switch st.Last.Result {
+				case layer.ResultGood, layer.ResultBack, layer.ResultRefused:
+				default:
+					st.Last = nil
+				}
+				if st.Last != nil && !okAgentVer(st.Last.Version) {
+					st.Last = nil
+				}
+			}
+			clean[name] = st
+		}
+		a.Agents = clean
 	}
 	return nil
 }
@@ -840,10 +882,29 @@ func (m *Manager) layerSend(g *state.Guest, lg *layerGuest, w *layerWish, v stri
 	for _, b := range a.Blobs {
 		have[b] = true
 	}
-	var pack bytes.Buffer
-	if err := r.WritePack(&pack, have); err != nil {
+	packFile, err := os.CreateTemp(m.lay.cache.Dir, ".pack-*")
+	if err != nil {
+		later("layer temp pack", err)
+		return
+	}
+	packPath := packFile.Name()
+	defer func() {
+		_ = packFile.Close()
+		_ = os.Remove(packPath)
+	}()
+	h := sha256.New()
+	if err := r.WritePack(io.MultiWriter(packFile, h), have); err != nil {
 		l.cache.Drop(v)
 		later("layer not packed", err)
+		return
+	}
+	st, err := packFile.Stat()
+	if err != nil {
+		later("layer pack stat", err)
+		return
+	}
+	if _, err := packFile.Seek(0, io.SeekStart); err != nil {
+		later("layer pack seek", err)
 		return
 	}
 	noSSH := true
@@ -852,15 +913,14 @@ func (m *Manager) layerSend(g *state.Guest, lg *layerGuest, w *layerWish, v stri
 			break
 		}
 	}
-	sum := sha256.Sum256(pack.Bytes())
 	t0 := time.Now()
-	q := layer.Request{Op: layer.OpApply, Attempt: newAttempt(), Version: v, Size: int64(pack.Len()), SHA: hex.EncodeToString(sum[:]), ForceAfterS: w.Releases[v].ForceAfterS}
+	q := layer.Request{Op: layer.OpApply, Attempt: newAttempt(), Version: v, Size: st.Size(), SHA: hex.EncodeToString(h.Sum(nil)), ForceAfterS: w.Releases[v].ForceAfterS}
 	l.mu.Lock()
 	lg.Attempt, lg.Version, lg.Back, lg.NoSSH = q.Attempt, v, false, noSSH
 	lg.watch, lg.sentAt, lg.hush = layerWatch{attempt: q.Attempt, last: t0.Add(layerSendLimit)}, t0, time.Time{}
 	m.saveLayers()
 	l.mu.Unlock()
-	a, err = m.layerCall(g.GuestID, q, pack.Bytes(), m.pace(layerSendLimit))
+	a, err = m.layerCallStream(g.GuestID, q, packFile, m.pace(layerSendLimit))
 	lg.watch.last = time.Now()
 	if err == nil && !a.OK {
 		err = errors.New(a.Err)
@@ -872,7 +932,7 @@ func (m *Manager) layerSend(g *state.Guest, lg *layerGuest, w *layerWish, v stri
 		later("layer not taken", err)
 		return
 	}
-	m.log(g).Info("layer sent", "event", "guest_layer", "version", v, "bytes", pack.Len(), "ms", time.Since(t0).Milliseconds())
+	m.log(g).Info("layer sent", "event", "guest_layer", "version", v, "bytes", st.Size(), "ms", time.Since(t0).Milliseconds())
 }
 
 // layerInstall brings the updater to a guest that has none, with what every

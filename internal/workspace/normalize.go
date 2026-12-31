@@ -340,9 +340,7 @@ func normalizeThreadDetail(td ThreadDetail) ThreadDetail {
 		td.Turns = []Turn{}
 	} else {
 		turns := make([]Turn, len(td.Turns))
-		for i, t := range td.Turns {
-			turns[i] = normalizeTurn(t)
-		}
+		inParallel(len(turns), func(i int) { turns[i] = normalizeTurn(td.Turns[i]) })
 		td.Turns = turns
 	}
 	if td.Queue == nil {

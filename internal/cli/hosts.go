@@ -478,6 +478,11 @@ func hostSeen(h Host) string {
 
 // HostRmCmd implements `repose host rm NAME`.
 func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(prompt string) (bool, error)) error {
+	return HostRmCmdForce(ctx, e, name, yes, false, confirm)
+}
+
+// HostRmCmdForce implements `repose host rm NAME [--force]`.
+func HostRmCmdForce(ctx context.Context, e *Env, name string, yes, force bool, confirm func(prompt string) (bool, error)) error {
 	if err := checkHostName(name); err != nil {
 		return err
 	}
@@ -508,22 +513,39 @@ func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(
 		return exitf(ExitGeneric, "You have no host named %s.", name)
 	}
 	gone := h.State == "unreachable" || h.State == "lost"
+	// An interactive `repose host rm NAME` on an answering host that still
+	// holds live machines asks explicitly to destroy them with the host
+	// instead of accepting `y` and then failing with host_has_projects
+	// (DECISIONS I-2773). If every machine on it is already destroying,
+	// wait for those destroys as before. Non-interactive `--yes` without
+	// `--force` keeps the refusal so scripts never wipe live machines by
+	// accident.
+	destroyWith := force
+	var onHost []string
+	if h.Projects > 0 && !gone {
+		names, allGone := hostProjectsOn(ctx, e, h.ID)
+		onHost = names
+		if !force && !yes && !allGone {
+			destroyWith = true
+		}
+	}
 	if !yes {
 		if confirm == nil {
 			return exitf(ExitUsage, "Removing %s needs a confirmation; pass --yes to skip it.", h.Name)
 		}
-		if err := confirmOr(confirm, hostRemovePrompt(h), "Nothing removed."); err != nil {
+		if err := confirmOr(confirm, hostRemovePromptWith(h, destroyWith, onHost), "Nothing removed."); err != nil {
 			return err
 		}
 	}
-	if err := deleteHostAfterDestroys(ctx, e, h); err != nil {
+	if err := deleteHostAfterDestroys(ctx, e, h, destroyWith); err != nil {
 		return hostErr(err, name)
 	}
-	// A host that had stopped answering went with its machines (I-2010).
+	// A host that had stopped answering (I-2010) or was forced (I-2773)
+	// went with its machines.
 	switch {
-	case gone && h.Projects == 1:
+	case (gone || destroyWith) && h.Projects == 1:
 		_, _ = fmt.Fprintf(e.ErrOut, "Removed %s and the machine on it.\n", h.Name)
-	case gone && h.Projects > 1:
+	case (gone || destroyWith) && h.Projects > 1:
 		_, _ = fmt.Fprintf(e.ErrOut, "Removed %s and the %d machines on it.\n", h.Name, h.Projects)
 	default:
 		_, _ = fmt.Fprintf(e.ErrOut, "Removed %s.\n", h.Name)
@@ -615,15 +637,15 @@ func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt s
 	// replacement could be added. I-1420 is the way out and this is the
 	// only place the user finds out it exists (DECISIONS I-1440).
 	if h != nil && h.Projects > 0 {
-		// A host that already reports not answering can go now; one that
-		// still answers cannot, because the api refuses while machines
-		// are on it, and it answers until its heartbeat runs out.
-		when := " once it reports not answering"
+		// An answering host with machines can be removed immediately with
+		// `--force` (I-2773) instead of waiting 90 s for its heartbeat to
+		// expire; one already offline goes without `--force` (I-1420).
+		flag := " --force"
 		if h.State == "unreachable" || h.State == "lost" {
-			when = ""
+			flag = ""
 		}
-		_, _ = fmt.Fprintf(e.ErrOut, "%s is still on your account, with %s. Remove it with `repose host rm %s`%s.\n",
-			h.Name, machinesWithout(h.Projects), h.Name, when)
+		_, _ = fmt.Fprintf(e.ErrOut, "%s is still on your account, with %s. Remove it with `repose host rm %s%s`.\n",
+			h.Name, machinesWithout(h.Projects), h.Name, flag)
 	}
 	return nil
 }
@@ -703,16 +725,17 @@ func machinesWithout(n int) string {
 	return fmt.Sprintf("%d machines that no longer have a host", n)
 }
 
-// hostRemovePrompt says what the removal costs. The api refuses while
-// machines are still placed there (host_has_projects), so the question
-// is only ever asked of a host with none, and what it has to say is
-// where the snapshots were all along (I-1372).
+// hostRemovePrompt says what the removal costs when not forcing an
+// answering host's machines.
 func hostRemovePrompt(h *Host) string {
-	// A host that is answering cannot be removed while machines are on
-	// it: the api refuses that. A host that has stopped answering can
-	// be, which is the only way out of the wedge in ENG-119 -- and it is
-	// the one path where removing a host loses machines, so the question
-	// says how many and that their disks were on it (DECISIONS I-1420).
+	return hostRemovePromptWith(h, false, nil)
+}
+
+// hostRemovePromptWith says what removing h costs. When destroyWith is
+// true on a host that still holds machines, it names them (or counts them)
+// and warns that their disks live on that host with no copy on repose
+// (DECISIONS I-2773).
+func hostRemovePromptWith(h *Host, destroyWith bool, onHost []string) string {
 	if h.Projects > 0 && (h.State == "unreachable" || h.State == "lost") {
 		what, disks := "the machine on it", "its disk is"
 		if h.Projects > 1 {
@@ -721,10 +744,51 @@ func hostRemovePrompt(h *Host) string {
 		return fmt.Sprintf("Remove %s? It is not answering, and %s cannot be recovered: %s on that host and repose has no copy.%s [y/N] ",
 			h.Name, what, disks, hostSnapshotsSentence(h))
 	}
+	if h.Projects > 0 && destroyWith {
+		what, disks := "the machine on it", "its disk is"
+		if len(onHost) == 1 {
+			what, disks = onHost[0], "its disk is"
+		} else if len(onHost) > 1 {
+			what, disks = joinNames(onHost), "their disks are"
+		} else if h.Projects > 1 {
+			what, disks = fmt.Sprintf("the %d machines on it", h.Projects), "their disks are"
+		}
+		return fmt.Sprintf("Remove %s and destroy %s? Cannot be undone: %s on that host and repose has no copy.%s [y/N] ",
+			h.Name, what, disks, hostSnapshotsSentence(h))
+	}
 	if h.Snapshots == 0 {
 		return fmt.Sprintf("Remove %s? [y/N] ", h.Name)
 	}
 	return fmt.Sprintf("Remove %s?%s [y/N] ", h.Name, hostSnapshotsSentence(h))
+}
+
+// hostProjectsOn lists the names of live machines placed on hostID and
+// reports whether every one of them is already being destroyed.
+func hostProjectsOn(ctx context.Context, e *Env, hostID string) (names []string, allGone bool) {
+	ps, err := e.Client.ListProjects(ctx)
+	if err != nil {
+		return nil, false
+	}
+	allGone = true
+	for _, p := range ps {
+		if p.HostID != hostID {
+			continue
+		}
+		n := p.Slug
+		if n == "" {
+			n = p.Name
+		}
+		if n != "" {
+			names = append(names, n)
+		}
+		if p.State != "destroying" {
+			allGone = false
+		}
+	}
+	if len(names) == 0 {
+		return nil, false
+	}
+	return names, allGone
 }
 
 // hostSnapshotsSentence says what removing the host deletes besides its
@@ -748,9 +812,12 @@ var hostDestroyWait = 3 * time.Minute
 // names as still on it while every one of them is being destroyed: a
 // `repose rm` returns as soon as the destroy is accepted, and the api
 // refuses the host until it has finished, about 8 s on a Mac (d2-lab,
-// 2026-11-27). A machine that is not being destroyed is in the way, and
-// the api's refusal stands.
-func deleteHostAfterDestroys(ctx context.Context, e *Env, h *Host) error {
+// 2026-11-27). When force is true, the api retires the host and destroys
+// its machines in one call (I-2773).
+func deleteHostAfterDestroys(ctx context.Context, e *Env, h *Host, force bool) error {
+	if force {
+		return e.Client.DeleteHostForce(ctx, h.ID, true)
+	}
 	err := e.Client.DeleteHost(ctx, h.ID)
 	deadline := time.Now().Add(hostDestroyWait)
 	said := false
@@ -889,7 +956,7 @@ func hostErr(err error, name string) error {
 		if len(on) == 0 {
 			break
 		}
-		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first.", name, joinNames(on))
+		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first, or run `repose host rm %s --force` to destroy them with the host.", name, joinNames(on), name)
 	}
 	return err
 }

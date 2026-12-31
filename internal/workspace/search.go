@@ -92,6 +92,21 @@ func CompileSearchMatcher(query string, caseSensitive, wholeWord, useRegex bool)
 	return m, nil
 }
 
+// fileNeedle returns the lowercase text that a thread's JSON file holds when
+// one of its fields matches, or "" when the file cannot tell: a regular
+// expression, or characters that JSON writes in another way.
+func (m *SearchMatcher) fileNeedle() string {
+	if m == nil || m.useRegex {
+		return ""
+	}
+	for _, c := range []byte(m.raw) {
+		if c < ' ' || c > '~' || strings.IndexByte(`"\\<>&`, c) >= 0 {
+			return ""
+		}
+	}
+	return strings.ToLower(m.raw)
+}
+
 // FindAll returns [startByte, endByte] match spans in text, capped at limit.
 func (m *SearchMatcher) FindAll(text string, limit int) [][2]int {
 	if m == nil || text == "" || limit <= 0 {
@@ -265,10 +280,20 @@ func buildSearchSnippet(text string, startByte, endByte int) (string, int, int) 
 
 // SearchThreadDetail scans a single thread detail against matcher and scope.
 func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSearchScope) (ThreadSearchResult, bool) {
+	return SearchThreadDetailWith(td, matcher, ThreadSearchOptions{Scope: scope})
+}
+
+// SearchThreadDetailWith is SearchThreadDetail with the options that change
+// what a result holds: with NoSnippets it is the first match, without its
+// text, and every scope but tools leaves tool output alone.
+func SearchThreadDetailWith(td ThreadDetail, matcher *SearchMatcher, opts ThreadSearchOptions) (ThreadSearchResult, bool) {
 	if matcher == nil {
 		return ThreadSearchResult{}, false
 	}
-	scope = NormalizeSearchScope(string(scope))
+	scope := NormalizeSearchScope(string(opts.Scope))
+	if opts.NoSnippets && scope != SearchScopeTools {
+		return SearchThreadProse(BuildThreadProse(td, nil, 0), matcher, scope)
+	}
 
 	res := ThreadSearchResult{
 		Thread:  td.ThreadSummary,
@@ -276,7 +301,7 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 	}
 
 	addFieldMatches := func(turnID string, turnIdx int, source, stepID, stepKind, stepLabel, text string) {
-		if text == "" || res.MatchCount >= maxMatchesCountedPerThread {
+		if text == "" || res.MatchCount >= maxMatchesCountedPerThread || (opts.NoSnippets && res.MatchCount > 0) {
 			return
 		}
 		budget := min(maxMatchesCountedPerField, maxMatchesCountedPerThread-res.MatchCount)
@@ -287,6 +312,11 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 		res.MatchCount += len(locs)
 		if source == "title" {
 			res.TitleMatch = true
+		}
+		if opts.NoSnippets {
+			res.MatchCount = 1
+			res.Matches = append(res.Matches, ThreadSearchMatch{TurnID: turnID, TurnIdx: turnIdx, Source: source, StepID: stepID, StepKind: stepKind, StepLabel: stepLabel})
+			return
 		}
 		if len(res.Matches) < maxSnippetsPerThread {
 			snippet, ms, me := buildSearchSnippet(text, locs[0][0], locs[0][1])
@@ -407,6 +437,27 @@ func SearchThreadDetail(td ThreadDetail, matcher *SearchMatcher, scope ThreadSea
 	return res, true
 }
 
+// sortThreadSearchResults ranks title matches first, then open threads over
+// settled ones, then recency, then match count.
+func sortThreadSearchResults(matches []ThreadSearchResult) {
+	sort.Slice(matches, func(i, j int) bool {
+		a, b := matches[i], matches[j]
+		if a.TitleMatch != b.TitleMatch {
+			return a.TitleMatch
+		}
+		if a.Thread.Settled != b.Thread.Settled {
+			return !a.Thread.Settled
+		}
+		if a.Thread.UpdatedAt != b.Thread.UpdatedAt {
+			return a.Thread.UpdatedAt > b.Thread.UpdatedAt
+		}
+		if a.MatchCount != b.MatchCount {
+			return a.MatchCount > b.MatchCount
+		}
+		return a.Thread.ID < b.Thread.ID
+	})
+}
+
 // SearchThreadDetails executes a ranked full-text search over a slice of ThreadDetails.
 func SearchThreadDetails(ctx context.Context, details []ThreadDetail, query string, opts ThreadSearchOptions) (ThreadSearchResponse, error) {
 	q := strings.TrimSpace(query)
@@ -428,7 +479,6 @@ func SearchThreadDetails(ctx context.Context, details []ThreadDetail, query stri
 	if limit > maxThreadSearchLimit {
 		limit = maxThreadSearchLimit
 	}
-	scope := NormalizeSearchScope(string(opts.Scope))
 
 	matches := make([]ThreadSearchResult, 0, min(len(details), limit))
 	totalMatches := 0
@@ -436,29 +486,13 @@ func SearchThreadDetails(ctx context.Context, details []ThreadDetail, query stri
 		if ctx != nil && ctx.Err() != nil {
 			return resp, ctx.Err()
 		}
-		if r, ok := SearchThreadDetail(td, matcher, scope); ok {
+		if r, ok := SearchThreadDetailWith(td, matcher, opts); ok {
 			matches = append(matches, r)
 			totalMatches += r.MatchCount
 		}
 	}
 
-	// Rank: title matches first, then unsettled over settled, then recency, then match count.
-	sort.Slice(matches, func(i, j int) bool {
-		a, b := matches[i], matches[j]
-		if a.TitleMatch != b.TitleMatch {
-			return a.TitleMatch
-		}
-		if a.Thread.Settled != b.Thread.Settled {
-			return !a.Thread.Settled
-		}
-		if a.Thread.UpdatedAt != b.Thread.UpdatedAt {
-			return a.Thread.UpdatedAt > b.Thread.UpdatedAt
-		}
-		if a.MatchCount != b.MatchCount {
-			return a.MatchCount > b.MatchCount
-		}
-		return a.Thread.ID < b.Thread.ID
-	})
+	sortThreadSearchResults(matches)
 
 	resp.TotalThreads = len(matches)
 	resp.TotalMatches = totalMatches
@@ -492,7 +526,16 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 	if limit > maxThreadSearchLimit {
 		limit = maxThreadSearchLimit
 	}
-	scope := NormalizeSearchScope(string(opts.Scope))
+	if scope := NormalizeSearchScope(string(opts.Scope)); opts.NoSnippets && scope != SearchScopeTools {
+		matches, total, complete, err := r.searchProse(ctx, machine, matcher, scope)
+		if err != nil {
+			return resp, err
+		}
+		sortThreadSearchResults(matches)
+		resp.TotalThreads, resp.TotalMatches, resp.IndexReady = len(matches), total, &complete
+		resp.Results = append(resp.Results, matches[:min(len(matches), limit)]...)
+		return resp, nil
+	}
 
 	type coldTarget struct {
 		id      string
@@ -536,18 +579,22 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 		for i := range td.Turns {
 			td.Turns[i] = redactor.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
 		}
-		if res, ok := SearchThreadDetail(td, matcher, scope); ok {
+		if res, ok := SearchThreadDetailWith(td, matcher, opts); ok {
 			matches = append(matches, res)
 			totalMatches += res.MatchCount
 		}
 	}
 
 	if store != nil {
+		needle := matcher.fileNeedle()
 		for _, ct := range cold {
 			if ctx != nil && ctx.Err() != nil {
 				return resp, ctx.Err()
 			}
 			if !r.fleet.IsLocal(ct.machine) {
+				continue
+			}
+			if needle != "" && !store.mayHold(ct.id, needle) {
 				continue
 			}
 			rec, ok := store.LoadThread(ct.id, ct.machine)
@@ -557,29 +604,14 @@ func (r *ThreadRunner) SearchThreads(ctx context.Context, machine, query string,
 			for i := range rec.Detail.Turns {
 				rec.Detail.Turns[i] = redactor.ScrubTurn(rec.Detail.Turns[i], true)
 			}
-			if res, matched := SearchThreadDetail(rec.Detail, matcher, scope); matched {
+			if res, matched := SearchThreadDetailWith(rec.Detail, matcher, opts); matched {
 				matches = append(matches, res)
 				totalMatches += res.MatchCount
 			}
 		}
 	}
 
-	sort.Slice(matches, func(i, j int) bool {
-		a, b := matches[i], matches[j]
-		if a.TitleMatch != b.TitleMatch {
-			return a.TitleMatch
-		}
-		if a.Thread.Settled != b.Thread.Settled {
-			return !a.Thread.Settled
-		}
-		if a.Thread.UpdatedAt != b.Thread.UpdatedAt {
-			return a.Thread.UpdatedAt > b.Thread.UpdatedAt
-		}
-		if a.MatchCount != b.MatchCount {
-			return a.MatchCount > b.MatchCount
-		}
-		return a.Thread.ID < b.Thread.ID
-	})
+	sortThreadSearchResults(matches)
 
 	resp.TotalThreads = len(matches)
 	resp.TotalMatches = totalMatches

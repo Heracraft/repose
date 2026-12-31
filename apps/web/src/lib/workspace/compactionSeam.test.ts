@@ -136,8 +136,8 @@ describe('compaction across the store and the daemon', () => {
 			if (url.endsWith('/api/v1/health')) return jsonResponse({ ok: true, mode: 'local', local_machine: 'kanali', preview_origin: '' });
 			if (url.endsWith('/api/v1/fleet')) return jsonResponse({ machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }] });
 			if (url.endsWith('/api/v1/threads')) return jsonResponse({ threads: [initial] });
-			if (url.endsWith('/threads/t1') && init?.method === 'PATCH') return jsonResponse({ thread: geminiPatchWire });
-			if (url.endsWith('/threads/t1')) return jsonResponse({ thread: initial });
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url) && init?.method === 'PATCH') return jsonResponse({ thread: geminiPatchWire });
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) return jsonResponse({ thread: initial });
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
 		});
 
@@ -207,7 +207,7 @@ describe('compaction across the store and the daemon', () => {
 				};
 				return jsonResponse(res);
 			}
-			if (url.endsWith('/threads/t1')) return jsonResponse({ thread: serverDetail });
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) return jsonResponse({ thread: serverDetail });
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
 		});
 
@@ -249,7 +249,7 @@ describe('compaction across the store and the daemon', () => {
 			if (url.endsWith('/api/v1/fleet')) return jsonResponse({ machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }] });
 			if (url.endsWith('/api/v1/threads')) return jsonResponse({ threads: [initial] });
 			if (url.includes('/threads/t1/compact?view=delta')) return compactPromise;
-			if (url.endsWith('/threads/t1')) return jsonResponse({ thread: initial });
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) return jsonResponse({ thread: initial });
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
 		});
 
@@ -324,7 +324,7 @@ describe('compaction across the store and the daemon', () => {
 			if (url.endsWith('/api/v1/health')) return jsonResponse({ ok: true, mode: 'local', local_machine: 'kanali', preview_origin: '' });
 			if (url.endsWith('/api/v1/fleet')) return jsonResponse({ machines: [{ slug: 'kanali', name: 'kanali', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }] });
 			if (url.endsWith('/api/v1/threads')) return jsonResponse({ threads: [working] });
-			if (url.endsWith('/threads/t1')) return jsonResponse({ thread: working });
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) return jsonResponse({ thread: working });
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
 		});
 

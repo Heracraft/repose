@@ -36,7 +36,6 @@
 		loadSidebarOrgState,
 		makeThreadKey,
 		markThreadVisited,
-		matchesThreadSearch,
 		moveGroupByStep,
 		orderedGroups,
 		paginateThreads,
@@ -67,11 +66,22 @@
 		type ThreadGroup
 	} from '$lib/workspace/sidebarOrg';
 	import {
+		classifyRestingState,
+		proseMatchOf,
 		restingHitLabel,
 		restingSearchNote,
 		searchAllThreads,
 		type RestingHitLabel
 	} from '$lib/workspace/crossThreadSearch';
+	import { refreshThreadDigests } from '$lib/workspace/api';
+	import { workspaceThreadCache } from '$lib/workspace/threadCache';
+	import { ThreadFinder, type FinderRun } from '$lib/workspace/threadFinderRun.svelte';
+	import {
+		compareThreadMatches,
+		matchThreadQuery,
+		mergeFrozenOrder,
+		type RankedThread
+	} from '$lib/workspace/threadMatch';
 	import {
 		nestedSubagentKeys,
 		partitionSubthreads,
@@ -86,7 +96,6 @@
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { goalMark, goalProgress, type GoalState } from '$lib/workspace/goals';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
-	import { compactSnippetSegments } from '$lib/workspace/threadSearch';
 	import { settleThreadsInBulk, ThreadBulkSelect } from '$lib/workspace/bulkSelect.svelte';
 	import {
 		createRailDragAutoScroller,
@@ -121,6 +130,12 @@
 
 	const MACHINE_THREAD_CAP = 6;
 	const HOVER_OPEN_DELAY_MS = 320;
+	const CONTENT_SEARCH_DEBOUNCE_MS = 80;
+	const CONTENT_HITS_SHOWN = 8;
+	/** A one-letter filter can match every thread; the rest wait behind a button. */
+	const TITLE_HITS_SHOWN = 100;
+	const FINDER_ROWS = 3;
+	const FILTER_MAX_LINES = 3;
 	const UNGROUPED_DROP_ID = '__ungrouped__';
 	const GROUP_DRAG_MIME = 'application/x-repose-group-id';
 
@@ -163,7 +178,7 @@
 	let busyDeleteThread = $state(false);
 	let railEl = $state<HTMLElement | null>(null);
 	let railBodyEl = $state<HTMLElement | null>(null);
-	let searchInputEl = $state<HTMLInputElement | null>(null);
+	let searchInputEl = $state<HTMLTextAreaElement | null>(null);
 	let filterToggleBtnEl = $state<HTMLButtonElement | null>(null);
 
 	// Shared hover card state (single mounted instance, live-derived from store)
@@ -189,6 +204,7 @@
 		if (hoverTimer) clearTimeout(hoverTimer);
 		if (landedTimer) clearTimeout(landedTimer);
 		dragAutoScroller.destroy();
+		finder.cancel();
 	});
 
 	const dragAutoScroller = createRailDragAutoScroller({
@@ -429,74 +445,112 @@
 
 	let orphanApprovals = $derived(workspaceStore.orphanApprovals);
 	let hasMultipleMachines = $derived(workspaceStore.machines.length > 1);
-	let trimmedQuery = $derived(searchQuery.trim().toLowerCase());
+	/** What was typed, on one line and with its case. */
+	let typedQuery = $derived(searchQuery.replace(/\s+/g, ' ').trim());
+	let trimmedQuery = $derived(typedQuery.toLowerCase());
+	let queryWordCount = $derived(typedQuery ? typedQuery.split(' ').length : 0);
 
-	// Threads whose messages contain the filter text, plus stopped-machine title
-	// matches omitted from the live sidebar list.
-	interface MessageHit {
+	// Threads whose conversation contains the filter text, and threads of stopped
+	// machines, which the sidebar's own list leaves out.
+	interface ContentHit {
 		thread: ThreadSummary;
 		match: ThreadSearchMatch | null;
 		/** Set when the hit came from this device's cache of a machine that is not running. */
 		resting: RestingHitLabel | null;
 	}
-	let messageHits = $state.raw<MessageHit[]>([]);
-	let messageSearchNote = $state('');
-	let hasMessageHits = $derived(messageHits.length > 0);
+	let contentResult = $state.raw<{ query: string; hits: ContentHit[]; note: string } | null>(null);
+	let contentSearchLoading = $derived(
+		typedQuery.length >= 2 && contentResult?.query !== typedQuery
+	);
+	let contentNote = $derived(
+		typedQuery.length >= 2 && contentResult?.query === typedQuery ? contentResult.note : ''
+	);
 
 	$effect(() => {
-		const q = searchQuery.trim();
+		const q = typedQuery;
 		if (q.length < 2) {
-			messageHits = [];
-			messageSearchNote = '';
+			contentResult = null;
 			return;
 		}
 		const controller = new AbortController();
 		const timer = setTimeout(() => {
-			searchAllThreads({ q, limit: 12 }, controller.signal)
+			searchAllThreads({ q, limit: 12, snippets: false }, controller.signal)
 				.then((res) => {
 					if (controller.signal.aborted) return;
-					const listedKeys = new Set(workspaceStore.threads.map((t) => threadKeyOf(t)));
-					const hits: MessageHit[] = [];
+					const hits: ContentHit[] = [];
 					for (const result of res.results) {
-						const bodyMatch = result.matches.find((m) => m.source !== 'title');
-						if (bodyMatch) {
-							hits.push({ thread: result.thread, match: bodyMatch, resting: restingHitLabel(result) });
-						} else if (result.title_match && !listedKeys.has(threadKeyOf(result.thread))) {
-							hits.push({
-								thread: result.thread,
-								match: result.matches[0] ?? null,
-								resting: restingHitLabel(result)
-							});
-						}
+						const match = proseMatchOf(result);
+						if (!match && !result.title_match) continue;
+						hits.push({ thread: result.thread, match, resting: restingHitLabel(result) });
 					}
-					messageHits = hits;
-					messageSearchNote = restingSearchNote(res);
+					contentResult = { query: q, hits, note: restingSearchNote(res) };
 				})
 				.catch(() => {
-					if (!controller.signal.aborted) {
-						messageHits = [];
-						messageSearchNote = '';
-					}
+					if (!controller.signal.aborted) contentResult = { query: q, hits: [], note: '' };
 				});
-		}, 200);
+		}, CONTENT_SEARCH_DEBOUNCE_MS);
 		return () => {
 			clearTimeout(timer);
 			controller.abort();
 		};
 	});
 
-	function handleOpenMessageHit(thread: ThreadSummary, match: ThreadSearchMatch | null): void {
+	// The files a thread edited come from saved digests; opening the filter refreshes them.
+	$effect(() => {
+		if (!showSearchBar) return;
+		void refreshThreadDigests(untrack(() => workspaceStore.machines)).catch(() => {});
+	});
+
+	const finder = new ThreadFinder();
+	let finderRun = $derived(finder.run);
+	let finderRowsShown = $derived(
+		Boolean(finderRun && (finderRun.looking || finderRun.found.length > 0))
+	);
+
+	// Any edit to the description drops the search under way and its answer.
+	$effect(() => {
+		void searchQuery;
+		untrack(() => finder.cancel());
+	});
+
+	// One line until the text needs more, then up to three.
+	$effect(() => {
+		const el = searchInputEl;
+		void searchQuery;
+		if (!el) return;
+		el.style.height = '';
+		const line = parseFloat(getComputedStyle(el).lineHeight) || 0;
+		if (line > 0 && el.scrollHeight > el.clientHeight) {
+			el.style.height = `${Math.min(el.scrollHeight, line * FILTER_MAX_LINES)}px`;
+		}
+	});
+
+	function openSearchHit(thread: ThreadSummary, match: ThreadSearchMatch | null): void {
+		if (!match || match.source === 'title') {
+			handleSelectThread(thread);
+			return;
+		}
 		closeMenus();
 		clearHoverCard();
-		if (!match || match.source === 'title') {
-			void workspaceStore.selectThread(thread.machine, thread.id);
-		} else {
-			void workspaceStore.jumpToThreadSearchMatch(thread.machine, thread.id, {
-				query: searchQuery.trim(),
-				turnId: match.turn_id,
-				stepId: match.step_id
-			});
-		}
+		void workspaceStore.jumpToThreadSearchMatch(thread.machine, thread.id, {
+			query: typedQuery,
+			turnId: match.turn_id,
+			stepId: match.step_id
+		});
+		onSelect?.();
+	}
+
+	function findByDescription(): void {
+		if (!typedQuery) return;
+		closeMenus();
+		clearHoverCard();
+		void finder.start(typedQuery);
+	}
+
+	function searchMessages(): void {
+		closeMenus();
+		clearHoverCard();
+		workspaceStore.openGlobalSearch(typedQuery);
 		onSelect?.();
 	}
 
@@ -681,10 +735,9 @@
 
 	function subthreadPartitionFor(
 		parentKey: string,
-		parent?: ThreadSummary,
 		allowChipCollapse = true
 	): SubthreadPartition {
-		const subs = visibleChildrenForParent(parentKey, parent);
+		const subs = visibleChildrenForParent(parentKey);
 		return partitionSubthreads(subs, {
 			isParentEngaged: engagedParentKeys.has(parentKey),
 			isLive: isLiveSubagent,
@@ -711,23 +764,11 @@
 		subthreadFoldRevealed = { ...subthreadFoldRevealed, [parentKey]: true };
 	}
 
-	function visibleChildrenForParent(parentKey: string, parent?: ThreadSummary): ThreadSummary[] {
+	/** Under a filter, a row shows the subagents that match and no others. */
+	function visibleChildrenForParent(parentKey: string): ThreadSummary[] {
 		const subs = childrenByParent[parentKey] ?? [];
-		if (subs.length === 0) return subs;
-		if (!trimmedQuery) return subs;
-		if (parent && matchesThreadSearch(parent, trimmedQuery)) return subs;
-		const matched = subs.filter((sub) => matchesThreadSearch(sub, trimmedQuery));
-		return matched.length > 0 ? matched : subs;
-	}
-
-	function hasMatchingSubthread(
-		parent: ThreadSummary,
-		query: string,
-		groupName?: string
-	): boolean {
-		const subs = childrenByParent[threadKeyOf(parent)];
-		if (!subs || subs.length === 0) return false;
-		return subs.some((sub) => matchesThreadSearch(sub, query, groupName));
+		if (subs.length === 0 || !trimmedQuery) return subs;
+		return subs.filter((sub) => matchThreadQuery(sub, trimmedQuery).matched);
 	}
 
 	function idleSubagentsOf(parentKey: string): ThreadSummary[] {
@@ -767,8 +808,7 @@
 			if (workspaceStore.railGroupMode === 'machine' && activeGoalThreadKeys.has(threadKeyOf(t))) {
 				return false;
 			}
-			if (!trimmedQuery) return true;
-			return matchesThreadSearch(t, trimmedQuery) || hasMatchingSubthread(t, trimmedQuery);
+			return true;
 		});
 		return sortThreadsForRail(raw);
 	}
@@ -778,12 +818,6 @@
 		const stopped: Machine[] = [];
 		for (const m of workspaceStore.machines) {
 			const mThreads = openThreadsForMachine(m.slug);
-			if (trimmedQuery) {
-				const machineMatches =
-					m.slug.toLowerCase().includes(trimmedQuery) ||
-					(m.default_repo || '').toLowerCase().includes(trimmedQuery);
-				if (mThreads.length === 0 && !machineMatches) continue;
-			}
 			const isSelected = m.slug === workspaceStore.activeMachineSlug;
 			if (!isMachineStopped(m) || isSelected || machineHasPendingApproval(m) || mThreads.length > 0) {
 				active.push(m);
@@ -797,7 +831,7 @@
 
 	let activeMachines = $derived(splitMachines.active);
 	let stoppedMachines = $derived(splitMachines.stopped);
-	let stoppedOpen = $derived(stoppedExpanded || activeMachines.length === 0 || Boolean(trimmedQuery));
+	let stoppedOpen = $derived(stoppedExpanded || activeMachines.length === 0);
 
 	function effectivePaginationKey(): string | undefined {
 		const key = activeThreadKey ?? sideThreadKey;
@@ -815,7 +849,7 @@
 		totalCount: number;
 	} {
 		const all = openThreadsForMachine(slug);
-		if (trimmedQuery || showMoreMachines[slug] || all.length <= MACHINE_THREAD_CAP) {
+		if (showMoreMachines[slug] || all.length <= MACHINE_THREAD_CAP) {
 			return { all, visible: all, hiddenCount: 0, totalCount: all.length };
 		}
 		const page = paginateThreads(all, MACHINE_THREAD_CAP, effectivePaginationKey());
@@ -835,7 +869,7 @@
 	);
 
 	let groupsView = $derived(
-		buildGroupsView(orgState.groups, allOpenThreads, searchQuery, statusCtx, hasMatchingSubthread)
+		buildGroupsView(orgState.groups, allOpenThreads, '', statusCtx)
 	);
 
 	let menuGroups = $derived(orderedGroups(orgState.groups));
@@ -930,33 +964,14 @@
 			);
 			if (rawThreads.length === 0 && (goal.finished_at || state.kind === 'closed')) continue;
 			const name = workspaceStore.goalNameOf(goal);
-			let matchedThreads = rawThreads;
-			if (trimmedQuery) {
-				const goalHay = `${name} ${goal.text} ${goal.machine}`.toLowerCase();
-				const goalMatches = goalHay.includes(trimmedQuery);
-				if (!goalMatches) {
-					matchedThreads = rawThreads.filter((t) =>
-						[t.title, t.machine, t.branch, t.worktree, t.agent, t.model, t.status_line]
-							.filter(Boolean)
-							.join(' ')
-							.toLowerCase()
-							.includes(trimmedQuery)
-					);
-					if (matchedThreads.length === 0) continue;
-				}
-			}
 			const group = findGoalGroup(orgState.groups, goal);
-			const fold = foldGoalRows(matchedThreads, leadKey, {
+			const fold = foldGoalRows(rawThreads, leadKey, {
 				activeThreadKey,
 				isQuiet: isQuietGoalWorker,
-				minFold: trimmedQuery || bulk.active ? Infinity : 4
+				minFold: bulk.active ? Infinity : 4
 			});
 			const leadChildren = childrenByParent[leadKey]?.length ?? 0;
-			const collapsed = trimmedQuery
-				? false
-				: group
-					? group.collapsed
-					: Boolean(collapsedGoalKeys[leadKey]);
+			const collapsed = group ? group.collapsed : Boolean(collapsedGoalKeys[leadKey]);
 			out.push({
 				goal,
 				leadKey,
@@ -966,7 +981,7 @@
 				name,
 				state,
 				progress: goalProgress(goal),
-				threads: matchedThreads,
+				threads: rawThreads,
 				rows: fold.rows,
 				folded: fold.folded,
 				leadChildren,
@@ -1013,8 +1028,8 @@
 			const fold = foldGoalRows(sec.threads, leadKey, {
 				activeThreadKey,
 				isQuiet: isQuietGoalWorker,
-				// A search shows every match as a row, and select mode reaches every thread.
-				minFold: trimmedQuery || bulk.active ? Infinity : 4
+				// Select mode reaches every thread.
+				minFold: bulk.active ? Infinity : 4
 			});
 			return {
 				...sec,
@@ -1106,14 +1121,10 @@
 	}
 	let topLevelThreads = $derived(
 		workspaceStore.threads.filter(
-			(t) =>
-				!isHiddenDelegatedSubagent(t) &&
-				(Boolean(trimmedQuery) || !isSettledActiveGoalWorker(t))
+			(t) => !isHiddenDelegatedSubagent(t) && !isSettledActiveGoalWorker(t)
 		)
 	);
-	let recentShelves = $derived(
-		buildRecentShelves(topLevelThreads, searchQuery, hasMatchingSubthread)
-	);
+	let recentShelves = $derived(buildRecentShelves(topLevelThreads, ''));
 
 	// Exclude active goal threads from Recent open shelves since Goals render in the persistent Goals section above.
 	let recentOpenShelves = $derived.by(() => {
@@ -1138,16 +1149,134 @@
 			: undefined
 	);
 
+	// ---------- The list under a filter: one flat list, open and Done together ----------
+
+	// A thread is also found by the names of the group and the goal it belongs to.
+	let sectionNamesByKey = $derived.by<Record<string, string>>(() => {
+		const names: Record<string, string> = {};
+		const add = (key: string, name: string) => {
+			names[key] = names[key] ? `${names[key]} ${name}` : name;
+		};
+		for (const group of orgState.groups) {
+			for (const key of group.threadKeys) add(key, group.name);
+		}
+		for (const goal of workspaceStore.goals) {
+			const name = workspaceStore.goalNameOf(goal);
+			for (const id of goal.thread_ids) add(makeThreadKey(goal.machine, id), name);
+		}
+		return names;
+	});
+
+	function rankThreadForQuery(thread: ThreadSummary, query: string): RankedThread | null {
+		const key = threadKeyOf(thread);
+		// A goal's lead is listed under the goal's name, so that is its title here.
+		const goal = goalByLeadKey.get(key);
+		const own = matchThreadQuery(
+			goal ? { ...thread, title: workspaceStore.goalNameOf(goal) } : thread,
+			query,
+			{
+				groupName: sectionNamesByKey[key],
+				editedFiles: workspaceThreadCache.getDigest(thread.machine, thread.id)?.edited_files
+			}
+		);
+		if (own.matched) return { thread, score: own.score, fileHint: own.fileHint };
+		// Found through a subagent, which shows under this row.
+		return visibleChildrenForParent(key).length > 0 ? { thread, score: 0 } : null;
+	}
+
+	interface TitleHit {
+		key: string;
+		thread: ThreadSummary;
+		fileHint?: string;
+	}
+
+	// The order holds for as long as one query is on screen, so a thread that starts or
+	// finishes work changes its mark and not its place. Not state: only the list reads it.
+	let frozenQuery = '';
+	let frozenKeys: string[] = [];
+	let flatTitleHits = $derived.by<TitleHit[]>(() => {
+		if (!trimmedQuery) {
+			frozenQuery = '';
+			frozenKeys = [];
+			return [];
+		}
+		const ranked: RankedThread[] = [];
+		for (const t of workspaceStore.threads) {
+			if (isHiddenDelegatedSubagent(t)) continue;
+			const hit = rankThreadForQuery(t, trimmedQuery);
+			if (hit) ranked.push(hit);
+		}
+		ranked.sort(compareThreadMatches);
+		frozenKeys = mergeFrozenOrder(
+			frozenQuery === trimmedQuery ? frozenKeys : [],
+			ranked.map((r) => threadKeyOf(r.thread)),
+			(key) => threadByKey.has(key)
+		);
+		frozenQuery = trimmedQuery;
+		const hints: Record<string, string | undefined> = {};
+		for (const r of ranked) hints[threadKeyOf(r.thread)] = r.fileHint;
+		return frozenKeys.map((key) => ({
+			key,
+			thread: threadByKey.get(key)!,
+			fileHint: hints[key]
+		}));
+	});
+
+	let allTitleHitsFor = $state('');
+	let visibleTitleHits = $derived(
+		allTitleHitsFor === trimmedQuery ? flatTitleHits : flatTitleHits.slice(0, TITLE_HITS_SHOWN)
+	);
+
+	let quietContentHits = $derived.by<ContentHit[]>(() => {
+		if (!contentResult || contentResult.query !== typedQuery) return [];
+		const listed: Record<string, true> = {};
+		for (const hit of flatTitleHits) {
+			listed[hit.key] = true;
+			for (const sub of visibleChildrenForParent(hit.key)) listed[threadKeyOf(sub)] = true;
+		}
+		return contentResult.hits.filter((hit) => !listed[threadKeyOf(hit.thread)]);
+	});
+	let allContentHitsFor = $state('');
+	let visibleContentHits = $derived(
+		allContentHitsFor === trimmedQuery
+			? quietContentHits
+			: quietContentHits.slice(0, CONTENT_HITS_SHOWN)
+	);
+
+	let noSearchHits = $derived(
+		flatTitleHits.length === 0 && quietContentHits.length === 0 && !contentSearchLoading
+	);
+
+	/** What the row under the list offers: the first action is the one Enter runs. */
+	let searchFoot = $derived.by<'find' | 'search' | 'answered' | null>(() => {
+		if (!trimmedQuery || bulk.active || finderRun?.looking) return null;
+		if (finderRun) return 'answered';
+		if (queryWordCount >= 4) return 'find';
+		if (!noSearchHits || trimmedQuery.length < 2) return null;
+		return queryWordCount === 1 ? 'search' : 'find';
+	});
+
+	function restingLabelOf(thread: ThreadSummary): RestingHitLabel | null {
+		const machine = machineBySlug(thread.machine);
+		const state = machine ? classifyRestingState(machine) : null;
+		return state === 'frozen'
+			? 'Frozen'
+			: state === 'paused'
+				? 'Paused'
+				: state === 'stopped'
+					? 'Stopped'
+					: null;
+	}
+
 	// Ordered list of navigable tree nodes for keyboard traversal & focus recovery
 	let navNodes = $derived.by<SidebarNavNode[]>(() => {
 		const nodes: SidebarNavNode[] = [];
 		const pushChildren = (
 			parentKey: string,
 			parentId: string,
-			parent?: ThreadSummary,
 			allowChipCollapse = true
 		) => {
-			const part = subthreadPartitionFor(parentKey, parent, allowChipCollapse);
+			const part = subthreadPartitionFor(parentKey, allowChipCollapse);
 			if (part.collapsed) return;
 			for (const t of part.visible) {
 				const key = threadKeyOf(t);
@@ -1156,8 +1285,8 @@
 		};
 		const pushThread = (t: ThreadSummary, parentId?: string) => {
 			const key = threadKeyOf(t);
-			const subCount = childrenByParent[key]?.length ?? 0;
-			const expanded = subCount > 0 ? !subthreadPartitionFor(key, t).collapsed : undefined;
+			const subCount = trimmedQuery ? 0 : (childrenByParent[key]?.length ?? 0);
+			const expanded = subCount > 0 ? !subthreadPartitionFor(key).collapsed : undefined;
 			nodes.push({
 				id: `thread:${key}`,
 				kind: 'thread',
@@ -1166,8 +1295,24 @@
 				expandable: subCount > 0 ? true : undefined,
 				expanded
 			});
-			pushChildren(key, `thread:${key}`, t);
+			pushChildren(key, `thread:${key}`);
 		};
+		if (trimmedQuery) {
+			if (finderRowsShown) {
+				for (const row of finderRun?.found ?? []) {
+					nodes.push({ id: `found:${threadKeyOf(row.thread)}`, kind: 'search-hit' });
+				}
+			} else {
+				for (const hit of visibleTitleHits) pushThread(hit.thread);
+				for (const hit of visibleContentHits) {
+					nodes.push({ id: `hit:${threadKeyOf(hit.thread)}`, kind: 'search-hit' });
+				}
+			}
+			for (const apr of orphanApprovals) {
+				nodes.push({ id: `approval:${apr.id}`, kind: 'approval' });
+			}
+			return nodes;
+		}
 		for (const apr of orphanApprovals) {
 			nodes.push({ id: `approval:${apr.id}`, kind: 'approval' });
 		}
@@ -1185,7 +1330,7 @@
 						groupId: item.group?.id
 					});
 					if (!item.collapsed) {
-						pushChildren(item.leadKey, headerId, undefined, false);
+						pushChildren(item.leadKey, headerId, false);
 						const shown = goalUiState.getGoalFoldOpen(item.foldKey)
 							? [...item.rows, ...item.folded]
 							: item.rows;
@@ -1200,7 +1345,7 @@
 		if (workspaceStore.railGroupMode === 'machine') {
 			for (const m of activeMachines) {
 				const slice = visibleThreadsForMachine(m.slug);
-				const collapsed = trimmedQuery ? false : workspaceStore.isMachineCollapsed(m.slug);
+				const collapsed = workspaceStore.isMachineCollapsed(m.slug);
 				const headerId = `machine:${m.slug}`;
 				nodes.push({
 					id: headerId,
@@ -1235,7 +1380,7 @@
 			}
 		} else if (workspaceStore.railGroupMode === 'groups') {
 			for (const sec of goalSections) {
-				const collapsed = trimmedQuery ? false : sec.group.collapsed;
+				const collapsed = sec.group.collapsed;
 				const headerId = `group:${sec.group.id}`;
 				nodes.push({
 					id: headerId,
@@ -1245,7 +1390,7 @@
 					groupId: sec.group.id
 				});
 				if (!collapsed) {
-					if (sec.leadKey) pushChildren(sec.leadKey, headerId, undefined, false);
+					if (sec.leadKey) pushChildren(sec.leadKey, headerId, false);
 					const shown = goalUiState.getGoalFoldOpen(sec.group.id)
 						? [...sec.rows, ...sec.folded]
 						: sec.rows;
@@ -1289,6 +1434,11 @@
 	// Every thread the rail lists under the current filter, whether its section is open
 	// or not. A thread on a machine that is not running stays out: its daemon cannot act.
 	let bulkSelectable = $derived.by<ThreadSummary[]>(() => {
+		if (trimmedQuery) {
+			return flatTitleHits
+				.map((hit) => hit.thread)
+				.filter((t) => !workspaceStore.isThreadCachedResting(t));
+		}
 		const mode = workspaceStore.railGroupMode;
 		const goalThreads = mode === 'groups' ? [] : activeRailGoals.flatMap((item) => item.threads);
 		const open: ThreadSummary[] =
@@ -1348,6 +1498,10 @@
 
 	/** Opens the sections that hide swept rows, so the sweep shows what it checked. */
 	function revealBulkSelection(keys: readonly string[], kind: 'idle' | 'done'): void {
+		if (trimmedQuery) {
+			allTitleHitsFor = trimmedQuery;
+			return;
+		}
 		if (kind === 'done') {
 			settledExpanded = true;
 			settledLimit = Math.max(settledLimit, recentShelves.settled.length);
@@ -1558,6 +1712,11 @@
 			return;
 		}
 		const currentId = targetEl?.dataset.navId ?? lastFocusedNavId;
+		if (e.key === 'ArrowUp' && trimmedQuery && currentId === navNodes[0]?.id) {
+			e.preventDefault();
+			searchInputEl?.focus();
+			return;
+		}
 		const action = resolveSidebarKeyAction(navNodes, currentId, e.key);
 		if (action.type === 'none') return;
 
@@ -1598,6 +1757,14 @@
 				clearHoverCard();
 				workspaceStore.openGoalList();
 				onSelect?.();
+			} else if (action.nodeId.startsWith('hit:')) {
+				const key = action.nodeId.slice('hit:'.length);
+				const hit = visibleContentHits.find((h) => threadKeyOf(h.thread) === key);
+				if (hit) openSearchHit(hit.thread, hit.match);
+			} else if (action.nodeId.startsWith('found:')) {
+				const key = action.nodeId.slice('found:'.length);
+				const row = finderRun?.found.find((r) => threadKeyOf(r.thread) === key);
+				if (row) openSearchHit(row.thread, null);
 			} else if (action.nodeId.startsWith('goal:')) {
 				const leadKey = action.nodeId.slice('goal:'.length);
 				const item = activeRailGoals.find((g) => g.leadKey === leadKey);
@@ -1665,9 +1832,29 @@
 	}
 
 	function handleSearchKeyDown(e: KeyboardEvent): void {
+		// An input method uses these keys to choose a word.
+		if (e.isComposing) return;
+		const mod = e.metaKey || e.ctrlKey;
 		if (e.key === 'ArrowDown' && navNodes.length > 0) {
+			// In a description of more than one line, the caret goes down through it first.
+			const el = searchInputEl;
+			if (el && el.style.height && el.selectionEnd < el.value.length) return;
 			e.preventDefault();
 			focusNavNode(navNodes[0].id);
+		} else if (e.key === 'Enter') {
+			e.preventDefault();
+			if (searchFoot === 'find') findByDescription();
+			else if (searchFoot === 'search') {
+				if (mod) findByDescription();
+				else searchMessages();
+			} else if (searchFoot === 'answered' && finderRowsShown) {
+				focusNavNode(navNodes[0].id);
+			}
+		} else if (typedQuery && mod && e.shiftKey && e.key.toLowerCase() === 'f') {
+			// The shortcut for searching every message takes the text along.
+			e.preventDefault();
+			e.stopPropagation();
+			searchMessages();
 		} else if (e.key === 'Escape') {
 			e.preventDefault();
 			e.stopPropagation();
@@ -2282,6 +2469,13 @@
 				railBodyEl.scrollTop = Math.max(0, railBodyEl.scrollTop + delta);
 			}
 		});
+	}
+
+	// A pointer that rests on a row is likely to click it.
+	let prefetchTimer: ReturnType<typeof setTimeout> | undefined;
+	function schedulePrefetch(thread: ThreadSummary): void {
+		clearTimeout(prefetchTimer);
+		prefetchTimer = setTimeout(() => workspaceStore.prefetchThread(thread.machine, thread.id), 65);
 	}
 
 	function handleSelectThread(thread: ThreadSummary): void {
@@ -3070,6 +3264,10 @@
 		underGoal?: boolean;
 		/** Under its parent thread: it has no group, pin or order of its own. */
 		nested?: boolean;
+		/** In the flat list of a filter, where no section says that it is Done or its machine rests. */
+		flat?: boolean;
+		/** The file that made it match, when nothing on the row shows why. */
+		fileHint?: string;
 	}
 )}
 	{@const key = threadKeyOf(thread)}
@@ -3080,7 +3278,7 @@
 	{@const workingChildCount = workingSubagentsByParent[key] ?? 0}
 	{@const subChildren = opts.nested ? [] : (childrenByParent[key] ?? [])}
 	{@const subCount = subChildren.length}
-	{@const subPartition = subCount > 0 ? subthreadPartitionFor(key, thread) : null}
+	{@const subPartition = subCount > 0 ? subthreadPartitionFor(key) : null}
 	{@const subCollapsed = Boolean(subPartition?.collapsed)}
 	{@const subShowTray = Boolean(subPartition?.showTray)}
 	{@const collapsedSubAttn = subCollapsed && subPartition ? resolveCollapsedAttention(subPartition.folded, statusCtx) : null}
@@ -3130,11 +3328,16 @@
 			railHasFocus = true;
 			lastFocusedNavId = navId;
 		}}
+		onpointerdown={() => workspaceStore.prefetchThread(thread.machine, thread.id)}
 		onmouseenter={(e) => {
+			schedulePrefetch(thread);
 			if (!isRenaming && !selecting && draggingThreadKeys.length === 0 && !draggingGroupId)
 				scheduleHoverCard(thread, e.currentTarget);
 		}}
-		onmouseleave={clearHoverCard}
+		onmouseleave={() => {
+			clearTimeout(prefetchTimer);
+			clearHoverCard();
+		}}
 		ondragstart={(e) => {
 			if (isRenaming || (selecting && (isRestingThread || thread.settled || bulk.busy))) {
 				e.preventDefault();
@@ -3231,7 +3434,9 @@
 			</span>
 
 			<span class="rail-meta-slot">
-				{#if opts.showMachineTag && hasMultipleMachines && thread.machine !== workspaceStore.activeMachineSlug}
+				{#if opts.fileHint}
+					<span class="rail-inline-machine ws-mono" title={opts.fileHint}>{opts.fileHint}</span>
+				{:else if opts.showMachineTag && hasMultipleMachines && thread.machine !== workspaceStore.activeMachineSlug}
 					<span class="rail-inline-machine ws-mono">{thread.machine}</span>
 				{/if}
 
@@ -3248,6 +3453,10 @@
 							subscribed={thread.subscribed}
 						/>
 					</span>
+				{/if}
+
+				{#if opts.flat}
+					{@render searchStateMark(thread, restingLabelOf(thread))}
 				{/if}
 
 				{#if status.compacting}
@@ -3580,13 +3789,162 @@
 	</div>
 {/snippet}
 
+<!-- Done, and the state of a machine that is not running, in the row's quiet type. -->
+{#snippet searchStateMark(thread: ThreadSummary, resting: RestingHitLabel | null)}
+	{#if thread.settled || thread.bucket === 'settled'}
+		<span class="rail-time">Done</span>
+	{/if}
+	{#if resting}
+		<span class="rail-search-state">
+			{#if resting === 'Frozen'}
+				<span class="rail-ice"><Snowflake size={11} /></span>
+			{/if}
+			{resting}
+		</span>
+	{/if}
+{/snippet}
+
+<!-- A thread the filter found outside the list: in a conversation, on a stopped machine, or
+     by its description. It has no menu, because the sidebar may not hold the thread itself. -->
+{#snippet searchHitRow(
+	found: ThreadSummary,
+	opts: { navId: string; resting: RestingHitLabel | null; opening?: string; onopen: () => void }
+)}
+	{@const key = threadKeyOf(found)}
+	{@const thread = threadByKey.get(key) ?? found}
+	{@const status = resolveThreadStatus(thread, statusCtx)}
+	<button
+		type="button"
+		class="rail-thread rail-hit-row ws-interactive"
+		class:has-opening={Boolean(opts.opening)}
+		class:is-active={activeThreadKey === key}
+		class:is-settled={thread.settled}
+		class:is-resting={opts.resting !== null}
+		class:is-recede-muted={status.recede === 'muted' && activeThreadKey !== key}
+		data-nav-id={opts.navId}
+		data-testid="rail-hit-row"
+		onfocus={() => {
+			railHasFocus = true;
+			lastFocusedNavId = opts.navId;
+		}}
+		onclick={opts.onopen}
+	>
+		<span class="rail-glyph" title={status.kind !== 'idle' ? status.label : undefined} aria-hidden="true">
+			{#if opts.resting}
+				<!-- The word at the end of the row says it. -->
+			{:else if status.kind === 'working'}
+				<WorkMark thread size={13} />
+			{:else if status.kind === 'unread_done'}
+				<span class="ws-status-check"><Icons name="check" size={11} /></span>
+			{:else if status.kind === 'approval' || status.kind === 'input' || status.kind === 'failed'}
+				<span class="ws-status-dot ws-status-dot--{status.kind}"></span>
+			{:else if thread.is_subagent}
+				<span class="rail-sub-fork-mark"><Icons name="fork" size={11} /></span>
+			{/if}
+		</span>
+		<span class="rail-hit-text">
+			<span class="rail-thread-title">{thread.title || 'Untitled thread'}</span>
+			{#if opts.opening}
+				<span class="rail-hit-opening">{opts.opening}</span>
+			{/if}
+		</span>
+		<span class="rail-meta-slot">
+			{#if hasMultipleMachines && thread.machine !== workspaceStore.activeMachineSlug}
+				<span class="rail-inline-machine ws-mono">{thread.machine}</span>
+			{/if}
+			{@render searchStateMark(thread, opts.resting)}
+			<span class="rail-time ws-tabular">
+				{formatRelativeShort(thread.updated_at, workspaceStore.nowMs)}
+			</span>
+		</span>
+	</button>
+{/snippet}
+
+{#snippet finderRows(run: FinderRun)}
+	{#if run.looking}
+		<div class="rail-finder-looking" role="status">
+			<WorkMark />
+			<span>Looking…</span>
+		</div>
+		{#each { length: FINDER_ROWS }, i (i)}
+			<div class="rail-finder-blank" data-testid="rail-finder-blank" aria-hidden="true">
+				<span></span>
+				<span></span>
+			</div>
+		{/each}
+	{:else}
+		{#each run.found as row (threadKeyOf(row.thread))}
+			{@render searchHitRow(row.thread, {
+				navId: `found:${threadKeyOf(row.thread)}`,
+				resting: restingLabelOf(row.thread),
+				opening: row.opening,
+				onopen: () => openSearchHit(row.thread, null)
+			})}
+		{/each}
+	{/if}
+{/snippet}
+
+{#snippet filteredList()}
+	{#if finderRun && finderRowsShown}
+		{@render finderRows(finderRun)}
+	{:else}
+		{#if finderRun}
+			<p class="rail-finder-none" role="status">No thread fits that description.</p>
+		{:else if noSearchHits}
+			<div class="rail-empty">
+				<p>No matching threads</p>
+			</div>
+		{/if}
+		{#each visibleTitleHits as hit (hit.key)}
+			{@render threadRows(hit.thread, {
+				indented: false,
+				showMachineTag: true,
+				flat: true,
+				fileHint: hit.fileHint
+			})}
+		{/each}
+		{#if visibleTitleHits.length < flatTitleHits.length}
+			<button
+				type="button"
+				class="rail-show-more ws-interactive"
+				onclick={() => (allTitleHitsFor = trimmedQuery)}
+			>
+				Show {flatTitleHits.length - visibleTitleHits.length} more
+			</button>
+		{/if}
+		{#if visibleContentHits.length > 0}
+			{#if flatTitleHits.length > 0}
+				<div class="rail-search-hairline" role="separator"></div>
+			{/if}
+			{#each visibleContentHits as hit (threadKeyOf(hit.thread))}
+				{@render searchHitRow(hit.thread, {
+					navId: `hit:${threadKeyOf(hit.thread)}`,
+					resting: hit.resting,
+					onopen: () => openSearchHit(hit.thread, hit.match)
+				})}
+			{/each}
+			{#if visibleContentHits.length < quietContentHits.length}
+				<button
+					type="button"
+					class="rail-show-more ws-interactive"
+					onclick={() => (allContentHitsFor = trimmedQuery)}
+				>
+					Show {quietContentHits.length - visibleContentHits.length} more
+				</button>
+			{/if}
+		{/if}
+		{#if contentNote}
+			<p class="rail-search-note" role="status">{contentNote}</p>
+		{/if}
+	{/if}
+{/snippet}
+
 {#snippet childItems(
 	parentKey: string,
 	underGoal: boolean,
-	parent?: ThreadSummary,
 	allowChipCollapse = true
 )}
-	{@const part = subthreadPartitionFor(parentKey, parent, allowChipCollapse)}
+	{@const part = subthreadPartitionFor(parentKey, allowChipCollapse)}
 	{#each part.visible as sub, idx (threadKeyOf(sub))}
 		<div class="rail-sub-item" class:is-last={idx === part.visible.length - 1}>
 			{@render threadRow(sub, { treeChild: true, nested: true, underGoal })}
@@ -3614,7 +3972,7 @@
 <!-- A thread's row, and under it any live or active-parent subagents (with folded done/older rows behind one trigger). -->
 {#snippet threadRows(thread: ThreadSummary, opts: Parameters<typeof threadRow>[1])}
 	{@const parentKey = threadKeyOf(thread)}
-	{@const part = subthreadPartitionFor(parentKey, thread)}
+	{@const part = subthreadPartitionFor(parentKey)}
 	{@render threadRow(thread, opts)}
 	{#if part.showTray}
 		<div
@@ -3625,8 +3983,51 @@
 			aria-label="Subagents"
 			data-testid="rail-subagents"
 		>
-			{@render childItems(parentKey, Boolean(opts.underGoal), thread)}
+			{@render childItems(parentKey, Boolean(opts.underGoal))}
 		</div>
+	{/if}
+{/snippet}
+
+{#snippet approvalRows()}
+	{#if orphanApprovals.length > 0}
+		<section class="rail-section rail-section--needs">
+			{#each orphanApprovals as apr (apr.id)}
+				{@const active =
+					apr.machine === workspaceStore.activeMachineSlug &&
+					workspaceStore.inspectorMode === 'machine' &&
+					workspaceStore.machineInspectorTab === 'access'}
+				{@const title = approvalRowTitle(apr)}
+				{@const navId = `approval:${apr.id}`}
+				<!-- svelte-ignore a11y_click_events_have_key_events -->
+				<div
+					class="rail-needs-row ws-interactive"
+					class:is-active={active}
+					data-nav-id={navId}
+					role="button"
+					tabindex="0"
+					onfocus={() => {
+						railHasFocus = true;
+						lastFocusedNavId = navId;
+					}}
+					onclick={() => handleOpenApproval(apr)}
+				>
+					<div class="rail-needs-top">
+						<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
+						<span class="rail-needs-title" title={title}>{title}</span>
+						<span class="rail-time ws-tabular">
+							{formatRelativeShort(apr.created_at, workspaceStore.nowMs)}
+						</span>
+					</div>
+					<div class="rail-needs-sub">
+						<span class="ws-mono">{apr.machine}</span>
+						{#if apr.reason && apr.reason !== title}
+							<span aria-hidden="true">·</span>
+							<span class="rail-needs-action">{apr.reason}</span>
+						{/if}
+					</div>
+				</div>
+			{/each}
+		</section>
 	{/if}
 {/snippet}
 
@@ -3722,7 +4123,7 @@
 
 		{#if !item.collapsed && item.hasRows}
 			<div class="rail-tree-list">
-				{@render childItems(item.leadKey, true, undefined, false)}
+				{@render childItems(item.leadKey, true, false)}
 				{#each item.rows as thread (threadKeyOf(thread))}
 					<div class="rail-tree-item">
 						{@render threadRows(thread, {
@@ -3775,7 +4176,7 @@
 	{@const paused = isMachinePaused(machine)}
 	{@const stopped = isMachineStopped(machine)}
 	{@const stateTag = nonRunningLabel(machine)}
-	{@const collapsed = trimmedQuery ? false : workspaceStore.isMachineCollapsed(machine.slug)}
+	{@const collapsed = workspaceStore.isMachineCollapsed(machine.slug)}
 	{@const mSlice = visibleThreadsForMachine(machine.slug)}
 	{@const isMenuOpen = openMachineMenu === machine.slug}
 	{@const extraPending = orphanApprovals.filter(
@@ -4253,15 +4654,18 @@
 				<span class="rail-filter-icon" aria-hidden="true">
 					<Icons name="search" size={12} />
 				</span>
-				<input
+				<textarea
 					bind:this={searchInputEl}
-					type="search"
-					class="rail-filter-input"
-					placeholder="Filter threads…"
+					rows="1"
+					class="rail-filter-input ws-scroll"
+					placeholder="Filter or describe a thread…"
 					aria-label="Filter threads"
+					autocomplete="off"
+					spellcheck="false"
+					enterkeyhint="search"
 					bind:value={searchQuery}
 					onkeydown={handleSearchKeyDown}
-				/>
+				></textarea>
 				<button
 					type="button"
 					class="rail-filter-clear ws-interactive"
@@ -4327,87 +4731,12 @@
 		}}
 		onkeydown={handleRailBodyKeyDown}
 	>
-		{#if orphanApprovals.length > 0}
-			<section class="rail-section rail-section--needs">
-				{#each orphanApprovals as apr (apr.id)}
-					{@const active =
-						apr.machine === workspaceStore.activeMachineSlug &&
-						workspaceStore.inspectorMode === 'machine' &&
-						workspaceStore.machineInspectorTab === 'access'}
-					{@const title = approvalRowTitle(apr)}
-					{@const navId = `approval:${apr.id}`}
-					<!-- svelte-ignore a11y_click_events_have_key_events -->
-					<div
-						class="rail-needs-row ws-interactive"
-						class:is-active={active}
-						data-nav-id={navId}
-						role="button"
-						tabindex="0"
-						onfocus={() => {
-							railHasFocus = true;
-							lastFocusedNavId = navId;
-						}}
-						onclick={() => handleOpenApproval(apr)}
-					>
-						<div class="rail-needs-top">
-							<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
-							<span class="rail-needs-title" title={title}>{title}</span>
-							<span class="rail-time ws-tabular">
-								{formatRelativeShort(apr.created_at, workspaceStore.nowMs)}
-							</span>
-						</div>
-						<div class="rail-needs-sub">
-							<span class="ws-mono">{apr.machine}</span>
-							{#if apr.reason && apr.reason !== title}
-								<span aria-hidden="true">·</span>
-								<span class="rail-needs-action">{apr.reason}</span>
-							{/if}
-						</div>
-					</div>
-				{/each}
-			</section>
-		{/if}
-
-		{#if hasMessageHits || (trimmedQuery.length >= 2 && messageSearchNote)}
-			<section class="rail-section">
-				{#if hasMessageHits}
-					<div class="rail-sec-head">
-						<span class="rail-sec-label">In messages</span>
-					</div>
-					{#each messageHits as hit (threadKeyOf(hit.thread))}
-						<button
-							type="button"
-							class="rail-msg-row ws-interactive"
-							onclick={() => handleOpenMessageHit(hit.thread, hit.match)}
-						>
-							<span class="rail-msg-top">
-								<span class="rail-msg-title">{hit.thread.title || 'Untitled thread'}</span>
-								{#if hit.resting}
-									<span class="rail-msg-state">
-										{#if hit.resting === 'Frozen'}
-											<span class="rail-ice"><Snowflake size={11} /></span>
-										{/if}
-										{hit.resting}
-									</span>
-								{/if}
-							</span>
-							{#if hit.match && hit.match.source !== 'title'}
-								<span class="rail-msg-snippet">
-									{#each compactSnippetSegments(hit.match.snippet, hit.match.match_start, hit.match.match_end, 14) as part, i (i)}
-										{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
-									{/each}
-								</span>
-							{:else if hasMultipleMachines}
-								<span class="rail-msg-snippet">{hit.thread.machine}</span>
-							{/if}
-						</button>
-					{/each}
-				{/if}
-				{#if trimmedQuery.length >= 2 && messageSearchNote}
-					<p class="rail-search-note" role="status">{messageSearchNote}</p>
-				{/if}
-			</section>
-		{/if}
+		{#if trimmedQuery}
+			{@render filteredList()}
+			<!-- Below the results, so a question that comes in moves none of them. -->
+			{@render approvalRows()}
+		{:else}
+		{@render approvalRows()}
 
 		{#if showGoalsBar}
 			<section class="rail-section rail-section--goals" aria-label="Goals">
@@ -4471,9 +4800,9 @@
 						{@render machineGroup(machine)}
 					{/each}
 				</div>
-			{:else if stoppedMachines.length === 0 && !hasMessageHits}
+			{:else if stoppedMachines.length === 0}
 				<div class="rail-empty">
-					<p>{trimmedQuery ? 'No matching threads' : 'No machines'}</p>
+					<p>No machines</p>
 				</div>
 			{/if}
 
@@ -4535,7 +4864,7 @@
 						{@const foldOpen = goalUiState.getGoalFoldOpen(sec.group.id)}
 						{@const rowCount = sec.rows.length + sec.folded.length}
 						{@const hasRows = rowCount + sec.leadChildren > 0}
-						{@const collapsed = trimmedQuery ? false : sec.group.collapsed}
+						{@const collapsed = sec.group.collapsed}
 						{@const isMenuOpen = openGroupMenu === sec.group.id}
 						{@const isRenaming = renamingGroupId === sec.group.id}
 						{@const navId = `group:${sec.group.id}`}
@@ -4858,7 +5187,7 @@
 
 							{#if !collapsed && hasRows}
 								<div class="rail-tree-list">
-									{#if sec.leadKey}{@render childItems(sec.leadKey, true, undefined, false)}{/if}
+									{#if sec.leadKey}{@render childItems(sec.leadKey, true, false)}{/if}
 									{#each sec.rows as thread (threadKeyOf(thread))}
 										<div class="rail-tree-item">
 											{@render threadRows(thread, {
@@ -4937,9 +5266,9 @@
 						<div class="rail-group-empty">Drop to remove from group</div>
 					{/if}
 				</section>
-			{:else if groupsView.sections.length === 0 && !hasMessageHits}
+			{:else if groupsView.sections.length === 0}
 				<div class="rail-empty">
-					<p>{trimmedQuery ? 'No matching threads' : 'No active threads'}</p>
+					<p>No active threads</p>
 				</div>
 			{/if}
 		{:else}
@@ -4968,9 +5297,9 @@
 				</section>
 			{/if}
 
-			{#if recentOpenShelves.pinned.length === 0 && recentOpenShelves.active.length === 0 && activeRailGoals.length === 0 && orphanApprovals.length === 0 && !hasMessageHits}
+			{#if recentOpenShelves.pinned.length === 0 && recentOpenShelves.active.length === 0 && activeRailGoals.length === 0 && orphanApprovals.length === 0}
 				<div class="rail-empty">
-					<p>{trimmedQuery ? 'No matching threads' : 'No active threads'}</p>
+					<p>No active threads</p>
 				</div>
 			{/if}
 		{/if}
@@ -5019,6 +5348,7 @@
 				{/if}
 			</section>
 		{/if}
+		{/if}
 	</div>
 		{#if dragScrollDir === 'down'}
 			<div
@@ -5031,6 +5361,31 @@
 			</div>
 		{/if}
 	</div>
+
+	{#if searchFoot}
+		<div class="rail-search-foot">
+			{#if searchFoot === 'find'}
+				<button type="button" class="rail-search-act is-primary ws-interactive" onclick={findByDescription}>
+					<span>Find by description</span>
+					<kbd class="ws-kbd">{formatShortcut('↵')}</kbd>
+				</button>
+			{:else if searchFoot === 'search'}
+				<button type="button" class="rail-search-act is-primary ws-interactive" onclick={searchMessages}>
+					<span>Search messages</span>
+					<kbd class="ws-kbd">{formatShortcut('↵')}</kbd>
+				</button>
+				<button type="button" class="rail-search-act ws-interactive" onclick={findByDescription}>
+					<span>Find by description</span>
+					<kbd class="ws-kbd">{formatShortcut('⌘↵')}</kbd>
+				</button>
+			{:else}
+				<button type="button" class="rail-search-act ws-interactive" onclick={searchMessages}>
+					<span>Search messages</span>
+					<kbd class="ws-kbd">{formatShortcut('⌘⇧F')}</kbd>
+				</button>
+			{/if}
+		</div>
+	{/if}
 
 	<BulkActionBar {bulk} groups={bulkMenuGroups} />
 
@@ -5307,10 +5662,10 @@
 	.rail-filter-wrap {
 		position: relative;
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		flex: 1;
 		min-width: 0;
-		height: 30px;
+		min-height: 30px;
 		box-sizing: border-box;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
@@ -5325,6 +5680,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
+		height: 28px;
 		padding-left: 8px;
 		color: var(--ws-ink-3);
 		pointer-events: none;
@@ -5334,20 +5690,24 @@
 	.rail-filter-input {
 		flex: 1;
 		min-width: 0;
-		height: 100%;
+		box-sizing: border-box;
+		height: 18px;
+		/* A margin, not padding: scrolled text would show through padding as half a line. */
+		margin: 5px 0;
 		padding: 0 6px;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
+		line-height: 18px;
+		overflow-wrap: anywhere;
+		resize: none;
 		outline: none;
 	}
 	.rail-filter-input::placeholder {
 		color: var(--ws-ink-3);
-	}
-	.rail-filter-input::-webkit-search-cancel-button {
-		display: none;
+		white-space: nowrap;
 	}
 
 	.rail-filter-clear {
@@ -5356,7 +5716,7 @@
 		justify-content: center;
 		width: 22px;
 		height: 22px;
-		margin-right: 3px;
+		margin: 3px 3px 0 0;
 		border: 0;
 		border-radius: 4px;
 		background: transparent;
@@ -5480,66 +5840,120 @@
 		box-shadow: var(--ws-selected-rail-shadow);
 	}
 
-	/* Threads matched by message content: title, then the matching line */
-	.rail-msg-row {
-		display: flex;
-		flex-direction: column;
-		gap: 1px;
-		width: 100%;
-		padding: 6px 9px;
-		margin-bottom: 2px;
+	/* What a filter finds outside the list of titles, as rows of the same height. */
+	.rail-hit-row {
 		border: 0;
-		border-radius: var(--ws-radius-sm);
 		background: transparent;
+		color: inherit;
 		font: inherit;
 		text-align: left;
-		cursor: pointer;
 	}
-	@media (hover: hover) and (pointer: fine) {
-		.rail-msg-row:hover {
-			background: var(--ws-hover-rail);
-		}
+	.rail-hit-row.has-opening {
+		height: 46px;
 	}
-	.rail-msg-title,
-	.rail-msg-snippet {
+	.rail-hit-text {
+		flex: 1;
 		min-width: 0;
+		display: flex;
+		flex-direction: column;
+	}
+	.rail-hit-text .rail-thread-title {
+		flex: none;
+	}
+	.rail-hit-opening {
+		font-size: var(--ws-text-xs);
+		line-height: 16px;
+		color: var(--ws-ink-3);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-	.rail-msg-top {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		min-width: 0;
-	}
-	.rail-msg-state {
+	.rail-search-state {
 		display: inline-flex;
 		align-items: center;
 		gap: 4px;
 		flex: none;
-		margin-left: auto;
 		font-size: var(--ws-text-xs);
-		line-height: 16px;
+		line-height: 14px;
 		color: var(--ws-ink-3);
 	}
+	.rail-search-hairline {
+		height: 1px;
+		margin: 6px 8px;
+		background: var(--ws-border-soft);
+	}
 	.rail-search-note {
-		margin: 4px 9px 2px;
+		margin: 8px 9px 2px;
 		font-size: var(--ws-text-xs);
 		line-height: 15px;
 		color: var(--ws-ink-3);
 	}
-	.rail-msg-title {
-		flex: 1 1 auto;
+	.rail-finder-looking,
+	.rail-finder-none {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 28px;
+		margin: 0;
+		padding: 0 8px;
 		font-size: var(--ws-text-sm);
-		line-height: 17px;
-		font-weight: 500;
-		color: var(--ws-ink);
-	}
-	.rail-msg-snippet {
-		font-size: var(--ws-text-xs);
-		line-height: 16px;
 		color: var(--ws-ink-2);
+	}
+	.rail-finder-blank {
+		display: flex;
+		flex-direction: column;
+		justify-content: center;
+		gap: 7px;
+		height: 46px;
+		box-sizing: border-box;
+		padding: 0 10px 0 28px;
+	}
+	.rail-finder-blank > span {
+		height: 7px;
+		width: 72%;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-hover-rail);
+	}
+	.rail-finder-blank > span + span {
+		width: 48%;
+	}
+	/* Outside the scrolling list: it takes room from the end of the list and moves no row. */
+	.rail-search-foot {
+		display: flex;
+		flex-direction: column;
+		flex: none;
+		padding: 4px 8px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+	.rail-search-act {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		height: 28px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		text-align: left;
+		cursor: pointer;
+	}
+	.rail-search-act.is-primary {
+		color: var(--ws-ink);
+		font-weight: 500;
+	}
+	.rail-search-act:focus-visible {
+		outline: 2px solid var(--ws-accent);
+		outline-offset: -2px;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.rail-search-act:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
 	}
 
 	.rail-needs-top {
@@ -5639,7 +6053,6 @@
 	.rail-group-head:focus-visible,
 	.rail-thread:focus-visible,
 	.rail-needs-row:focus-visible,
-	.rail-msg-row:focus-visible,
 	.rail-done-toggle:focus-visible {
 		outline: 2px solid var(--ws-accent);
 		outline-offset: -2px;

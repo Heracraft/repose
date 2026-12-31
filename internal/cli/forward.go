@@ -26,7 +26,7 @@ import (
 // status-right while any CLI forwards.
 
 // forwardPoll is how often the guest's listeners are read.
-const forwardPoll = time.Second
+var forwardPoll = time.Second
 
 // forwardHeartbeat is how often a helper re-stamps its entry in the
 // guest's forward list; entries older than forwardStale belong to a CLI
@@ -729,19 +729,44 @@ func sortedPorts(m map[int]guestListener) []int {
 	return ps
 }
 
+// forwardBackoffMax caps the backoff between transient SSH poll failures in
+// runForwards and DesktopForwarder.loop (DECISIONS I-2775).
+var forwardBackoffMax = 30 * time.Second
+
 // runForwards is the helper's forward loop: until alive says the attach
 // is gone (or ctx ends), keep the forwards equal to the guest's
 // listeners, publish on every change and every heartbeat, then cancel
-// every forward and take the entry out.
+// every forward and take the entry out. Fatal/auth/ban SSH refusals end the
+// loop at once so a revoked or missing certificate never hammers the gateway
+// into an IP ban (DECISIONS I-2775).
 func runForwards(ctx context.Context, f *forwarder, alive func() bool) {
 	lastPublish := time.Time{}
 	published := false
+	backoff := forwardPoll
+	sshBroken := false
 	for alive() && ctx.Err() == nil {
+		if f.masterPID(ctx) == "" && reposeCertMissing(f.t, time.Now()) {
+			sshBroken = true
+			break
+		}
 		changed, err := f.sync(ctx)
+		if err != nil {
+			if _, stop := backgroundSSHStopErr(ctx, f.t, err); stop {
+				sshBroken = true
+				break
+			}
+			f.announce(time.Now())
+			if sleepOrDone(ctx, backoff) != nil {
+				break
+			}
+			backoff = min(backoff*2, forwardBackoffMax)
+			continue
+		}
+		backoff = forwardPoll
 		f.announce(time.Now())
 		held, dirty := f.reverseHeldPorts()
 		live := len(f.fwd) > 0 || len(held) > 0
-		if err == nil && (changed || dirty || (live && time.Since(lastPublish) > forwardHeartbeat)) {
+		if changed || dirty || (live && time.Since(lastPublish) > forwardHeartbeat) {
 			if f.publish(ctx) == nil {
 				lastPublish = time.Now()
 				published = published || live
@@ -755,7 +780,7 @@ func runForwards(ctx context.Context, f *forwarder, alive func() bool) {
 	defer cancel()
 	f.closeAll(cleanup)
 	f.setReverse(nil)
-	if published {
+	if published && !sshBroken {
 		_ = f.publish(cleanup)
 	}
 }

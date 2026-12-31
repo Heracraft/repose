@@ -546,7 +546,7 @@ func (r *ThreadRunner) settleCompaction(run compactionRun, out compactionOutcome
 	if next != nil && act.io.held() {
 		r.writeStarting(machine, threadID, next.turnID, next.msg.Text, next.msg.Mentions)
 	}
-	r.saveBeforeTelling(act)
+	r.saveBeforeTelling(act, machine, threadID)
 	r.triggerRelaySync()
 	if out.NotLoggedIn || worked {
 		r.noteAgentTurnLogin(agent, out.NotLoggedIn)

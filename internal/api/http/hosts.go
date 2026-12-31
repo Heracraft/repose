@@ -453,9 +453,12 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// deleteHost is DELETE /hosts/{id}: drain and retire. A project moves
-// host only by restore (DESIGN.md §6), so a host still holding machines
-// is refused rather than retired under them.
+// deleteHost is DELETE /hosts/{id}: drain and retire. Without `force=true`,
+// an answering host still holding machines is refused (`host_has_projects`)
+// rather than retired under them; with `force=true` (DECISIONS I-2773), or
+// when the host has stopped answering (`unreachable` or `lost`, I-1420,
+// I-2010), the host is retired and its machines are destroyed in the same
+// transaction.
 func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	u := userFrom(r.Context())
 	h, err := s.accountHost(r, u)
@@ -468,43 +471,26 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}
+	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
 	projects, err := store.ListProjectsOnHost(r.Context(), s.d.Pool, h.ID)
 	if err != nil {
 		return err
 	}
-	// A host that is answering keeps the refusal: its machines are really
-	// there, and a machine moves host only by restore (DESIGN §6).
+	// A host that is answering keeps the refusal by default so callers that
+	// did not ask to destroy live machines cannot lose them by accident.
 	//
-	// A host that is NOT answering is a different question, and refusing
-	// it left the account with no way out at all: the host could not be
-	// removed while it held a project, the project could not be destroyed
-	// while the host was not gone (I-924 skips a destroy's phases for
-	// `lost` and `retired` only), and the plan's one host slot stayed
-	// held, so no replacement could be added either. Removing it is the
-	// user making the statement `hosts mark-lost` makes for an operator:
-	// this host is not coming back. What made I-924 exclude `unreachable`
-	// does not apply to the command being asked for here, because the
-	// retire below clears `cert_serial`, `prev_cert_serial` and
-	// `join_token_hash`, so the host cannot come back on them and the
-	// live volume it worried about cannot reappear under a destroyed
-	// record (ENG-119, DECISIONS I-1420).
-	//
-	// Its machines go with it (DECISIONS I-2010, superseding I-1420's
-	// "the machines are left"): their disks are on that host, the
-	// confirmation both clients ask says they cannot be recovered, and
-	// rows left behind read "running" on a host that no longer existed
-	// (review-mac 2026-12-06, ENG-406). Each gets the destroy `repose rm`
-	// makes, which drains to no phases once the host is retired (I-924).
-	// Named as the states that mean it is not answering, not as the ones
-	// that mean it is: a host still `registering` may yet come up, and
-	// a state added later should refuse until someone decides it should
-	// not.
-	if len(projects) > 0 && h.State != "unreachable" && h.State != "lost" {
+	// A host that is NOT answering (`unreachable` or `lost`, ENG-119,
+	// I-1420, I-2010) or a caller passing `force=true` (I-2773) retires the
+	// host and destroys its machines in the same transaction. Clearing
+	// `cert_serial`, `prev_cert_serial` and `join_token_hash` guarantees the
+	// retired host cannot reconnect under those credentials, and each
+	// machine's destroy drains to no phases once the host is retired (I-924).
+	if len(projects) > 0 && !force && h.State != "unreachable" && h.State != "lost" {
 		slugs := make([]string, 0, len(projects))
 		for _, p := range projects {
 			slugs = append(slugs, p.Slug)
 		}
-		return withDetail(errf("conflict", "%s still holds %s. A machine stays on the host it was made on, so remove them first: %s.",
+		return withDetail(errf("conflict", "%s still holds %s (%s). Remove them first, or pass force=true to destroy them with the host.",
 			h.Name, plural(len(slugs), "machine"), strings.Join(slugs, ", ")),
 			map[string]any{"reason": "host_has_projects", "projects": slugs})
 	}
@@ -550,7 +536,11 @@ func (s *Server) deleteHost(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := store.Audit(r.Context(), s.d.Pool, "user:"+u.ID.String(), "host_rm", h.Name, map[string]any{"host_id": h.ID.String()}); err != nil {
+	auditMeta := map[string]any{"host_id": h.ID.String()}
+	if force {
+		auditMeta["force"] = true
+	}
+	if _, err := store.Audit(r.Context(), s.d.Pool, "user:"+u.ID.String(), "host_rm", h.Name, auditMeta); err != nil {
 		return err
 	}
 	obs.Logger(r.Context(), s.d.Log).Info("host removed", "event", "host_rm",

@@ -100,6 +100,8 @@ const Usage = `repose-admin <command> [args]
             (zero-restart repose-workspace binary hot-swaps, I-2096)
   layer     first HANDLE... | publish VERSION [--security] [--force-after 24h] | everyone [--now] | revert | halt REASON | resume | floor VERSION | status
             (what repose ships into running machines: the first accounts for 24 h, then everyone, I-2689)
+  agent-pack first HANDLE... | publish AGENT VERSION [--base-url URL] | everyone AGENT [--now] | revert AGENT | status
+            (live per-agent CLI packs with zero VM restart, decoupled from the 24 h core layer, I-2777)
   version
 `
 
@@ -169,6 +171,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.rolloutCmd(ctx, rest)
 	case "layer":
 		return e.layerCmd(ctx, rest)
+	case "agent-pack":
+		return e.agentPackCmd(ctx, rest)
 	case "workspace":
 		return e.workspaceCmd(ctx, rest)
 	}

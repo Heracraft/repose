@@ -1,5 +1,6 @@
 ---
 title: Lend the agents your Chrome
+search_title: Let a remote coding agent use your own Chrome
 description: Agents use your laptop's Chrome, only while the bridge is open. Name sites to keep them there.
 section: Using repose
 order: 14.5

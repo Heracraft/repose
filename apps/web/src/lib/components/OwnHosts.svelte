@@ -8,8 +8,13 @@
   API tokens tab shows a token once. A Mac gets one line that installs the
   CLI and runs `repose host add` there: you log in on the Mac, so the line
   holds no key, and the CLI makes the host, so this dialog makes none.
-  Remove is the two-step the other tabs use, and a host still holding
-  machines is refused by the api with their names.
+  Remove (I-2773) asks once, naming the machines that go with the host,
+  and removes it in that one press whether or not it answers. The line
+  that takes repose off the hardware comes after, in a second dialog,
+  because it is the step that follows the removal.
+
+  A row has one action cell: a menu when the host has two actions or
+  more, the one button when it has one (system.md "Rows").
 
   Restart (I-1690) is `repose host restart` for a Mac that parks its
   machines (`can_restart`): every machine is saved with its memory, the
@@ -34,7 +39,7 @@
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { dateTime, gb, heldText, relativeTime } from '$lib/format';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
-	import ActionMenu from '$lib/components/ActionMenu.svelte';
+	import ActionMenu, { type ActionMenuItem } from '$lib/components/ActionMenu.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import Segmented from '$lib/hk/Segmented.svelte';
@@ -46,9 +51,9 @@
 	import { notAnsweringSince } from '$lib/answering';
 	import { restTier } from '$lib/frozen';
 	import { freezeNote, freezeTo, freezeWarning } from '$lib/hostFreeze';
+	import { checkSlugName, savedAsPreview } from '$lib/names';
 	import { pollUntilDone } from '$lib/poll';
 
-	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	/** A Mac that swaps for want of memory, and the machine to stop (I-2698). */
 	function memoryShortText(h: OwnedHost): string {
 		const {
@@ -68,6 +73,10 @@
 	let hosts = $state<OwnedHost[] | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
 	let removing = $state<string | undefined>(undefined);
+	/** Why the last Remove failed, shown in its dialog. */
+	let removeError = $state<string | undefined>(undefined);
+	/** The host just removed that still has repose installed on it. */
+	let removed = $state<{ name: string; arch: string; machines: number } | undefined>(undefined);
 	let reissuing = $state<string | undefined>(undefined);
 	let confirming = $state<string | undefined>(undefined);
 	/** The host whose Restart is being confirmed, run, or answered. */
@@ -108,6 +117,7 @@
 	/** A refusal that is not about the name: the plan's limit, no plan. */
 	let addError = $state<string | undefined>(undefined);
 	let made = $state<OwnedHost | undefined>(undefined);
+	let nameField = $state<HTMLInputElement | undefined>(undefined);
 
 	/**
 	 * The hosts still yours. The api keeps a removed host's row for the
@@ -117,7 +127,7 @@
 	 */
 	let live = $derived((hosts ?? []).filter((h) => h.state !== 'retired' && h.state !== 'lost'));
 	let hasDisk = $derived(live.some((h) => (h.disk_bytes ?? 0) > 0));
-	let colCount = $derived(hasDisk ? 7 : 6);
+	let colCount = $derived(hasDisk ? 6 : 5);
 	let confirmingHost = $derived(live.find((h) => h.id === confirming));
 	let restartingHost = $derived(live.find((h) => h.id === restartFor));
 	/** The host whose freeze question is open, and the answer it would give (I-2722). */
@@ -170,9 +180,9 @@
 			: `Your new projects run on ${name}.`;
 	}
 
-	async function load() {
+	async function load(opts: { quiet?: boolean } = {}) {
 		try {
-			const all = await listHosts();
+			const all = await listHosts(opts.quiet ? { passive: true } : {});
 			const joined = all.filter((h) => h.state === 'ready' && seenInstalling[h.id]);
 			if (joined.length) {
 				cameOnline = { ...cameOnline, ...Object.fromEntries(joined.map((h) => [h.id, true])) };
@@ -183,13 +193,27 @@
 			loadError = undefined;
 		} catch (err) {
 			if (hosts === undefined) loadError = loadErrorText(err, 'Could not load your hosts.');
-			else toastApiError(err, 'Could not load your hosts.');
+			else if (!opts.quiet) toastApiError(err, 'Could not load your hosts.');
 		}
 	}
 
 	onMount(() => {
 		void load();
 	});
+
+	/** When the hosts and their machines were last read again in passing. */
+	let rereadAt = 0;
+	/**
+	 * Reads the hosts and the projects again without a toast: a machine
+	 * destroyed in a terminal, or a host removed there, shows here when you
+	 * come back to the tab (I-2773). An account with no host reads nothing.
+	 */
+	function reread() {
+		if (!live.length || Date.now() - rereadAt < 2_000) return;
+		rereadAt = Date.now();
+		void load({ quiet: true });
+		void projectsStore.refresh(0);
+	}
 
 	$effect(() => {
 		if (!open) reset();
@@ -223,11 +247,13 @@
 
 	async function add() {
 		if (saving) return;
-		const n = name.trim();
-		if (n && !NAME_RE.test(n)) {
-			nameError = NAME_RULE;
+		const checked = checkSlugName(name, { optional: true });
+		if (checked.error) {
+			nameError = checked.error;
+			nameField?.focus();
 			return;
 		}
+		const n = checked.value;
 		nameError = undefined;
 		addError = undefined;
 		saving = true;
@@ -279,7 +305,15 @@
 	function closeHold(id: string) {
 		holdFor = undefined;
 		holdError = undefined;
-		void focusAfterRender(`host-hold-${id}`);
+		void focusAfterRender(`host-actions-${id}`);
+	}
+
+	function openFreeze(id: string, to: 'on' | 'off') {
+		confirming = undefined;
+		restartFor = undefined;
+		holdFor = undefined;
+		freezeError = undefined;
+		freezeFor = { id, to };
 	}
 
 	async function onFreeze(h: OwnedHost, to: 'on' | 'off') {
@@ -296,7 +330,7 @@
 				}
 			}
 			await load();
-			void focusAfterRender(`host-freeze-${h.id}`);
+			void focusAfterRender(`host-actions-${h.id}`);
 		} catch (err) {
 			freezeError = withPeriod(errorText(err, `Could not change ${h.name}.`));
 		} finally {
@@ -350,7 +384,7 @@
 				holdNotice = next;
 			}
 			await load();
-			void focusAfterRender(`host-resume-${h.id}`);
+			void focusAfterRender(`host-actions-${h.id}`);
 		} catch (err) {
 			if (err instanceof ApiError && err.detail?.reason === 'update_hold_unsupported') {
 				holdError = `${h.name} runs an older hostd that cannot hold updates; it can after its next update.`;
@@ -382,7 +416,7 @@
 				holdNotice = next;
 			}
 			await load();
-			void focusAfterRender(`host-hold-${h.id}`);
+			void focusAfterRender(`host-actions-${h.id}`);
 		} catch (err) {
 			toastApiError(err, `Could not resume updates on ${h.name}.`);
 		} finally {
@@ -393,7 +427,7 @@
 	function keepRunning(id: string) {
 		restartFor = undefined;
 		restartRefusal = undefined;
-		void focusAfterRender(`host-restart-${id}`);
+		void focusAfterRender(`host-actions-${id}`);
 	}
 
 	/** Waits for a host op every 2s until it ends. */
@@ -459,9 +493,27 @@
 		return `Its ${h.running_projects} running machines are parked with their memory, then the Mac restarts; they run again when you log in to the Mac.${apps}`;
 	}
 
+	function openRemove(id: string) {
+		restartFor = undefined;
+		holdFor = undefined;
+		freezeFor = undefined;
+		removeError = undefined;
+		confirming = id;
+		// The question names the machines on the host, so it reads them now.
+		rereadAt = Date.now();
+		void load({ quiet: true });
+		void projectsStore.refresh(0);
+	}
+
 	function keep(id: string) {
 		confirming = undefined;
-		void focusAfterRender(`host-remove-${id}`);
+		removeError = undefined;
+		void focusAfterRender(`host-actions-${id}`);
+	}
+
+	function closeRemoved() {
+		removed = undefined;
+		void focusAfterRender('host-add-open');
 	}
 
 	async function onReissue(h: OwnedHost) {
@@ -496,15 +548,31 @@
 	async function onRemove(h: OwnedHost) {
 		if (removing) return;
 		removing = h.id;
+		removeError = undefined;
 		try {
-			await deleteHost(h.id);
+			// The press destroys the machines the question named and no
+			// others: a host that gained one since is refused, read again,
+			// and asked about again.
+			await deleteHost(h.id, { force: h.projects > 0 });
 			confirming = undefined;
-			await load();
-			void focusAfterRender('host-add-open');
+			// Repose is still installed on a host that joined, and this is
+			// the moment its uninstall line is of use.
+			if (h.registered_at && (h.arch === 'aarch64' || h.arch === 'x86_64')) {
+				removed = { name: h.name, arch: h.arch, machines: h.projects };
+				void tick().then(() =>
+					document.querySelector<HTMLElement>('#host-removed-step button')?.focus()
+				);
+			} else {
+				void focusAfterRender('host-add-open');
+			}
+			await Promise.all([load({ quiet: true }), projectsStore.refresh(0)]);
 		} catch (err) {
-			// A host still holding machines is refused with their names,
-			// which is the sentence to show.
-			toastApiError(err, 'Could not remove the host.');
+			// In the dialog, never in a toast behind its backdrop (ENG-25).
+			removeError =
+				err instanceof ApiError && err.detail?.reason === 'host_has_projects'
+					? `You have machines on ${h.name} that this question did not name. Read it again, then remove.`
+					: withPeriod(errorText(err, `Could not remove ${h.name}.`));
+			await Promise.all([load({ quiet: true }), projectsStore.refresh(0)]);
 		} finally {
 			removing = undefined;
 		}
@@ -574,14 +642,23 @@
 		return h.mem_bytes > 0 && h.mem_bytes < 14 * 2 ** 30;
 	}
 
-	/** Its size, once it has told us; nothing before. */
-	function size(h: OwnedHost): string {
-		if (!h.mem_bytes) return '—';
+	/** Its memory and cores, once it has told us; nothing before. */
+	function sizeTotal(h: OwnedHost): string {
 		const cores = h.cores || h.vcpus;
-		const total = cores ? `${gb(h.mem_bytes)} · ${cores} cores` : gb(h.mem_bytes);
-		// What is left for machines, the figure placement uses, so the
-		// box with room is plain before a create is refused (ENG-217).
-		return h.free_mem_bytes === undefined ? total : `${total} · ${freeGB(h.free_mem_bytes)} free`;
+		return cores
+			? `${gb(h.mem_bytes)} · ${cores} ${cores === 1 ? 'core' : 'cores'}`
+			: gb(h.mem_bytes);
+	}
+
+	/** What is left for machines, the figure placement uses, so the host
+	 * with room is plain before a create is refused (ENG-217). */
+	function sizeFree(h: OwnedHost): string | undefined {
+		return h.free_mem_bytes === undefined ? undefined : `${freeGB(h.free_mem_bytes)} free`;
+	}
+
+	/** The phone's one line for both. */
+	function size(h: OwnedHost): string {
+		return [sizeTotal(h), sizeFree(h)].filter(Boolean).join(' · ');
 	}
 
 	/** Free memory as the api's refusal says it: one decimal, no ".0". */
@@ -589,72 +666,159 @@
 		return `${(Math.max(b, 0) / 2 ** 30).toFixed(1).replace(/\.0$/, '')} GB`;
 	}
 
-	/** The host's shared guest disk pool, matching `repose host ls` DISK (I-1992). */
-	function diskPool(h: OwnedHost): string {
-		if (!h.disk_bytes || h.disk_bytes <= 0) return '-';
-		const total = freeGB(h.disk_bytes);
-		return h.disk_free_bytes === undefined ? total : `${total} · ${freeGB(h.disk_free_bytes)} free`;
+	function hasPool(h: OwnedHost): boolean {
+		return !!h.disk_bytes && h.disk_bytes > 0;
 	}
 
-	function machines(h: OwnedHost): string {
-		if (!h.projects) return 'None';
-		const word = h.projects === 1 ? 'machine' : 'machines';
-		// Running machines that stopped answering are named apart, so the
-		// host does not read healthy while they hang (pass2-dash N5,
-		// I-1658); the projects list the rail already holds says which.
-		const silent = (projectsStore.list ?? []).filter(
-			(p) => p.host_id === h.id && !!notAnsweringSince(p)
-		).length;
-		// Resting ones are named too, by tier (I-1818): paused ones hold
-		// their memory, frozen ones have it saved and given back
-		// (review-dash P2 #4).
+	/** What is left of the host's guest disk pool (I-1992). */
+	function diskFree(h: OwnedHost): string | undefined {
+		return h.disk_free_bytes === undefined ? undefined : `${freeGB(h.disk_free_bytes)} free`;
+	}
+
+	/** The pool on the phone's one line, matching `repose host ls` DISK. */
+	function diskPool(h: OwnedHost): string {
+		return [freeGB(h.disk_bytes ?? 0), diskFree(h)].filter(Boolean).join(' · ');
+	}
+
+	/**
+	 * What its machines are doing besides running. The ones that stopped
+	 * answering are named apart, so the host does not read healthy while
+	 * they hang (pass2-dash N5, I-1658). Resting ones are named by tier
+	 * (I-1818): paused ones hold their memory, frozen ones have it saved
+	 * and given back (review-dash P2 #4). On a Mac, what macOS gives up for
+	 * its machines together, in the CLI's word (I-1712).
+	 */
+	function machineDetail(h: OwnedHost): string[] {
 		const mine = (projectsStore.list ?? []).filter((p) => p.host_id === h.id);
 		const paused = mine.filter((p) => restTier(p) === 'paused').length;
 		const frozen = mine.filter((p) => restTier(p) === 'frozen').length;
-		// On a Mac, what macOS gives up for its machines together, in the
-		// CLI's word (I-1712).
-		const mac = (projectsStore.list ?? []).filter(
-			(p) => p.host_id === h.id && p.state === 'running' && !!p.vm
+		const silent = mine.filter((p) => !!notAnsweringSince(p)).length;
+		const mac = mine.filter((p) => p.state === 'running' && !!p.vm);
+		return [
+			paused ? `${paused} paused` : '',
+			frozen ? `${frozen} frozen` : '',
+			silent ? `${silent} not answering` : '',
+			mac.length ? heldText(mac.reduce((n, p) => n + (p.mem_used_bytes ?? 0), 0)) : ''
+		].filter(Boolean);
+	}
+
+	/** The phone's one line for its machines. */
+	function machines(h: OwnedHost): string {
+		const word = h.projects === 1 ? 'machine' : 'machines';
+		return [`${h.projects} ${word}`, `${h.running_projects} running`, ...machineDetail(h)].join(
+			', '
 		);
-		const held = mac.length
-			? `, ${heldText(mac.reduce((n, p) => n + (p.mem_used_bytes ?? 0), 0))}`
-			: '';
-		return `${h.projects} ${word}, ${h.running_projects} running${paused ? `, ${paused} paused` : ''}${frozen ? `, ${frozen} frozen` : ''}${silent ? `, ${silent} not answering` : ''}${held}`;
 	}
 
-	// What the confirmation says. A host that is answering cannot be
-	// removed while machines are on it: the api refuses that. A host that
-	// has stopped answering can be, which is the only way out of the
-	// wedge in ENG-119, and it is the one path where removing a host
-	// loses machines -- so the question says how many and that their
-	// disks went with it, in the same words `repose host rm` uses
-	// (DECISIONS I-1420).
+	/** "nuru", "nuru and velox", "a, b and c", "a, b, c and 2 more". */
+	function nameList(names: string[]): string {
+		if (names.length <= 1) return names.join('');
+		if (names.length <= 3) return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+		return `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`;
+	}
+
+	/**
+	 * What the confirmation says (I-2773). Removing a host destroys the
+	 * machines on it, whether or not it answers: their disks are on that
+	 * host and repose has no copy, so the question names them. The names
+	 * come from the projects list; when that list and the host's count
+	 * disagree, the count is the one said.
+	 */
 	function removeWarning(h: OwnedHost): string {
-		if (h.projects && (h.state === 'unreachable' || h.state === 'lost')) {
-			const what = h.projects === 1 ? 'the machine on it' : `the ${h.projects} machines on it`;
-			const disks = h.projects === 1 ? 'its disk is' : 'their disks are';
-			return `It is not answering, and ${what} cannot be recovered: ${disks} on that host and repose has no copy.${snapshotsGo(h)}`;
+		const kept = h.snapshots ?? 0;
+		const snaps = kept === 1 ? 'the 1 snapshot' : `the ${kept} snapshots`;
+		if (!h.projects) {
+			if (!h.registered_at) return `You lose nothing: ${h.name} never joined.`;
+			return kept
+				? `You have no machines on ${h.name}. You delete ${snaps} kept on it, and repose keeps no copy.`
+				: `You have no machines on ${h.name}. To run projects on it again, you add it again.`;
 		}
-		// An answering host still holding machines is refused by the
-		// api; the question names them first (review-dash P2 #5).
 		const on = (projectsStore.list ?? []).filter((p) => p.host_id === h.id).map((p) => p.name);
-		if (on.length)
-			return `It still holds ${on.join(', ')}, and a host is removed only once its machines are: remove ${on.length === 1 ? 'it' : 'them'} first.${snapshotsGo(h)}`;
-		return `It stops taking your projects, and it joins again only with a new install.${snapshotsGo(h)}`;
+		const one = h.projects === 1;
+		const who =
+			on.length === h.projects
+				? nameList(on)
+				: one
+					? 'the machine on it'
+					: `the ${h.projects} machines on it`;
+		const disks = one ? 'its disk' : 'their disks';
+		return kept
+			? `You destroy ${who}, ${disks} and ${snaps} kept on ${h.name}. Repose keeps no copy.`
+			: `You destroy ${who} and ${disks}. Repose keeps no copy.`;
 	}
 
-	/** What removing it deletes besides machines: the snapshots kept on its
-	 * disk, counted (I-1546). */
-	function snapshotsGo(h: OwnedHost): string {
-		const n = h.snapshots ?? 0;
-		if (n === 0) return '';
-		return n === 1
-			? ' This deletes the 1 snapshot kept on it; repose has no copy.'
-			: ` This deletes the ${n} snapshots kept on it; repose has no copy.`;
+	/** What the second dialog says: where the host stands, then the one
+	 * line that takes repose off it. */
+	function removedLine(r: { name: string; arch: string; machines: number }): string {
+		const gone =
+			r.machines === 1
+				? ' and its machine is destroyed'
+				: r.machines
+					? ` and its ${r.machines} machines are destroyed`
+					: '';
+		const run =
+			r.arch === 'aarch64'
+				? 'Run this on the Mac to stop repose and free its disk.'
+				: 'Run this there as root to stop repose and free its disk.';
+		return `${r.name} is off your account${gone}. ${run}`;
 	}
 
-	function heard(h: OwnedHost): string {
-		return h.last_heartbeat_at ? relativeTime(h.last_heartbeat_at) : '—';
+	/** When a host that is not online last answered. An online one is
+	 * answering now, which its state says. */
+	function heardNote(h: OwnedHost): string | undefined {
+		if (!h.last_heartbeat_at || hostWord(h) === 'online') return undefined;
+		return `heard ${relativeTime(h.last_heartbeat_at)}`;
+	}
+
+	/** A row's actions, in the order the menu lists them. */
+	function rowActions(h: OwnedHost): ActionMenuItem[] {
+		const items: ActionMenuItem[] = [];
+		if (hasHold(h)) {
+			items.push({
+				label: resuming === h.id ? 'Resuming…' : 'Resume updates',
+				id: `host-resume-${h.id}`,
+				disabled: resuming === h.id,
+				onclick: () => void onResumeUpdates(h)
+			});
+		} else if (canHold(h)) {
+			items.push({
+				label: 'Hold updates…',
+				id: `host-hold-${h.id}`,
+				onclick: () => openHold(h.id)
+			});
+		}
+		const to = freezeTo(h);
+		if (to) {
+			items.push({
+				label: to === 'on' ? 'Turn on freezing…' : 'Turn off freezing…',
+				id: `host-freeze-${h.id}`,
+				onclick: () => openFreeze(h.id, to)
+			});
+		}
+		if (h.can_restart && h.state === 'ready' && !h.restarting_since) {
+			items.push({
+				label: 'Restart…',
+				id: `host-restart-${h.id}`,
+				onclick: () => openRestart(h.id)
+			});
+		}
+		if (h.state === 'registering') {
+			items.push({
+				label: reissuing === h.id ? 'Creating command…' : 'New join command',
+				testid: `host-reissue-${h.id}`,
+				disabled: reissuing === h.id,
+				onclick: () => void onReissue(h)
+			});
+		}
+		items.push({
+			label: 'Remove…',
+			id: `host-remove-${h.id}`,
+			testid: `host-remove-item-${h.id}`,
+			danger: true,
+			separatorBefore: items.length > 0,
+			onclick: () => openRemove(h.id)
+		});
+		return items;
 	}
 
 	/**
@@ -675,19 +839,24 @@
 
 	/** The Mac's one line (I-2659). The CLI runs by its path, because the
 	 * terminal it was just installed from does not have it on PATH yet. */
-	const NAME_RULE = '1 to 32 of a-z, 0-9 and -, starting with a letter or digit.';
+	let nameCheck = $derived(checkSlugName(name, { optional: true }));
+	let nameSavedAs = $derived(savedAsPreview(name, nameCheck));
 	/** A Mac's name is never sent from here, so it is checked as you type. */
-	let nameProblem = $derived(
-		nameError ??
-			(kind === 'mac' && name.trim() && !NAME_RE.test(name.trim()) ? NAME_RULE : undefined)
-	);
+	let nameProblem = $derived(nameError ?? (kind === 'mac' ? nameCheck.error : undefined));
 	let macStep = $derived(
 		'curl -fsSL https://repose.run/install.sh | sh && ~/.local/bin/repose host add' +
-			(NAME_RE.test(name.trim()) ? ` ${name.trim()}` : '')
+			(!nameCheck.error && nameCheck.value ? ` ${nameCheck.value}` : '')
 	);
 </script>
 
-<section id="hosts-list" aria-label="Your own hosts">
+<svelte:window onfocus={reread} />
+<svelte:document
+	onvisibilitychange={() => {
+		if (document.visibilityState === 'visible') reread();
+	}}
+/>
+
+<section id="hosts-list" class="hosts-list" aria-label="Your own hosts">
 	<LoadState
 		status={hosts !== undefined ? 'ready' : loadError ? 'failed' : 'loading'}
 		error={loadError}
@@ -703,9 +872,7 @@
 						>Own hardware docs</a
 					>
 				</div>
-				<p class="empty-copy">
-					Run projects on a Linux x86 machine or Mac mini you own.
-				</p>
+				<p class="empty-copy">Run projects on a Linux x86 machine or Mac mini you own.</p>
 				<CodeCopy command="repose host add" what="the add host command" prompt />
 			</div>
 		{:else if hosts}
@@ -724,12 +891,14 @@
 								<th scope="col" class="hk-cell-fit hk-desk">Disk</th>
 							{/if}
 							<th scope="col" class="hk-cell-fit hk-desk">Machines</th>
-							<th scope="col" class="hk-cell-fit hk-desk">Last heard</th>
 							<th scope="col" class="hk-cell-act"><span class="hk-sr">Actions</span></th>
 						</tr>
 					</thead>
 					<tbody>
 						{#each live as h (h.id)}
+							{@const actions = rowActions(h)}
+							{@const detail = h.projects ? machineDetail(h) : []}
+							{@const heardLine = heardNote(h)}
 							<tr>
 								<td class="hk-cell-name host-name-cell">
 									<span class="host-name">{h.name}</span>
@@ -739,14 +908,11 @@
 										>{/if}
 									<span class="hk-row-sub"
 										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
-										></span>{hostWord(h)}{#if h.last_heartbeat_at}<span class="nw"
-												>&nbsp;· heard {heard(h)}</span
+										></span>{hostWord(h)}{#if heardLine}<span class="nw">&nbsp;· {heardLine}</span
 											>{/if}</span
 									>
 									{#if h.mem_bytes}<span class="hk-row-sub">{size(h)}</span>{/if}
-									{#if h.disk_bytes && h.disk_bytes > 0}<span
-											class="hk-row-sub"
-											data-testid="host-disk-sub"
+									{#if hasPool(h)}<span class="hk-row-sub" data-testid="host-disk-sub"
 											>{#if h.snapshot_at_risk}<span
 													class="hk-dot hk-dot--warn disk-dot"
 													aria-hidden="true"
@@ -758,110 +924,54 @@
 											data-testid="host-low-memory">Under 16 GB: your machines will be slow.</span
 										>{/if}
 								</td>
-								<td class="hk-cell-fit hk-desk"
+								<td class="hk-cell-fit hk-desk" data-testid="host-state"
 									><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
-									></span>{hostWord(h)}</td
+									></span>{hostWord(h)}{#if heardLine}<span
+											class="hk-row-sub hk-row-sub--always state-sub">{heardLine}</span
+										>{/if}</td
 								>
-								<td class="hk-cell-fit hk-desk">{size(h)}</td>
+								<td class="hk-cell-fit hk-desk" data-testid="host-size"
+									>{#if h.mem_bytes}{sizeTotal(h)}{#if sizeFree(h)}<span
+												class="hk-row-sub hk-row-sub--always">{sizeFree(h)}</span
+											>{/if}{:else}<span class="nil">-</span>{/if}</td
+								>
 								{#if hasDisk}
 									<td class="hk-cell-fit hk-desk" data-testid="host-disk"
-										>{#if h.snapshot_at_risk}<span
-												class="hk-dot hk-dot--warn disk-dot"
-												aria-hidden="true"
-											></span>{/if}{diskPool(h)}</td
+										>{#if hasPool(h)}<span class="disk-fig"
+												>{#if h.snapshot_at_risk}<span
+														class="hk-dot hk-dot--warn disk-flag"
+														aria-hidden="true"
+													></span>{/if}{freeGB(h.disk_bytes ?? 0)}</span
+											>{#if diskFree(h)}<span class="hk-row-sub hk-row-sub--always"
+													>{diskFree(h)}</span
+												>{/if}{:else}<span class="nil">-</span>{/if}</td
 									>
 								{/if}
-								<td class="hk-cell-fit hk-desk">{machines(h)}</td>
-								<td class="hk-cell-fit hk-desk">{heard(h)}</td>
+								<td class="hk-cell-fit hk-desk" data-testid="host-machines"
+									>{#if h.projects}{h.running_projects} of {h.projects} running{#if detail.length}<span
+												class="hk-row-sub hk-row-sub--always mach-detail"
+												>{#each detail as d, i (d)}<span class="nw">{d}</span>{i < detail.length - 1
+														? ', '
+														: ''}{/each}</span
+											>{/if}{:else}<span class="nil">None</span>{/if}</td
+								>
 								<td class="hk-cell-act host-act">
-									<div class="host-act-group">
-										{#if hasHold(h)}
-											<button
-												type="button"
-												id={`host-resume-${h.id}`}
-												class="hk-btn-ghost hk-btn-sm"
-												aria-label={`Resume updates on ${h.name}`}
-												aria-disabled={resuming === h.id ? 'true' : undefined}
-												aria-busy={resuming === h.id ? 'true' : undefined}
-												onclick={() => onResumeUpdates(h)}
-												>{resuming === h.id ? 'Resuming…' : 'Resume updates'}</button
-											>
-										{:else if canHold(h)}
-											<button
-												type="button"
-												id={`host-hold-${h.id}`}
-												class="hk-btn-ghost hk-btn-sm"
-												aria-haspopup="dialog"
-												aria-label={`Hold updates on ${h.name}…`}
-												onclick={() => openHold(h.id)}>Hold updates…</button
-											>
-										{/if}
-										{#if freezeTo(h)}
-											<button
-												type="button"
-												id={`host-freeze-${h.id}`}
-												class="hk-btn-ghost hk-btn-sm"
-												aria-haspopup="dialog"
-												aria-label={freezeTo(h) === 'on'
-													? `Turn on freezing on ${h.name}…`
-													: `Turn off freezing on ${h.name}…`}
-												onclick={() => {
-													confirming = undefined;
-													restartFor = undefined;
-													holdFor = undefined;
-													freezeError = undefined;
-													freezeFor = { id: h.id, to: freezeTo(h)! };
-												}}
-												>{freezeTo(h) === 'on' ? 'Turn on freezing…' : 'Turn off freezing…'}</button
-											>
-										{/if}
-										{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
-											<button
-												type="button"
-												id={`host-restart-${h.id}`}
-												class="hk-btn-ghost hk-btn-sm"
-												aria-label={`Restart ${h.name}…`}
-												onclick={() => openRestart(h.id)}>Restart…</button
-											>
-										{/if}
-										{#if h.state === 'registering'}
-											<ActionMenu
-												triggerId={`host-remove-${h.id}`}
-												label={`More actions for ${h.name}`}
-												items={[
-													{
-														label: reissuing === h.id ? 'Creating command…' : 'New join command',
-														testid: `host-reissue-${h.id}`,
-														disabled: reissuing === h.id,
-														onclick: () => void onReissue(h)
-													},
-													{
-														label: 'Remove…',
-														testid: `host-remove-item-${h.id}`,
-														danger: true,
-														separatorBefore: true,
-														onclick: () => {
-															restartFor = undefined;
-															holdFor = undefined;
-															confirming = h.id;
-														}
-													}
-												]}
-											/>
-										{:else}
-											<button
-												type="button"
-												id={`host-remove-${h.id}`}
-												class="hk-btn-ghost hk-btn-sm"
-												aria-label={`Remove ${h.name}…`}
-												onclick={() => {
-													restartFor = undefined;
-													holdFor = undefined;
-													confirming = h.id;
-												}}>Remove…</button
-											>
-										{/if}
-									</div>
+									{#if actions.length > 1}
+										<ActionMenu
+											triggerId={`host-actions-${h.id}`}
+											label={`More actions for ${h.name}`}
+											items={actions}
+										/>
+									{:else}
+										<button
+											type="button"
+											id={`host-actions-${h.id}`}
+											class="hk-btn-ghost hk-btn-sm"
+											aria-haspopup="dialog"
+											aria-label={`Remove ${h.name}…`}
+											onclick={() => openRemove(h.id)}>Remove…</button
+										>
+									{/if}
 								</td>
 							</tr>
 							{#if h.snapshot_at_risk}
@@ -984,16 +1094,29 @@
 			<input
 				id="hdlg-name"
 				class="hk-input"
+				bind:this={nameField}
 				bind:value={name}
+				oninput={() => {
+					nameError = undefined;
+					addError = undefined;
+				}}
 				autocomplete="off"
 				spellcheck="false"
 				placeholder="home-server"
 				data-autofocus
 				aria-invalid={nameProblem ? 'true' : undefined}
-				aria-describedby={nameProblem ? 'hdlg-name-error' : undefined}
+				aria-describedby={nameProblem
+					? 'hdlg-name-error'
+					: nameSavedAs
+						? 'hdlg-name-saved'
+						: undefined}
 			/>
 			{#if nameProblem}
 				<p id="hdlg-name-error" class="hk-field-error">{nameProblem}</p>
+			{:else if nameSavedAs}
+				<p id="hdlg-name-saved" class="hk-field-help">
+					Saved as <span class="hk-mono">{nameSavedAs}</span>
+				</p>
 			{/if}
 		</div>
 		{#if addError}
@@ -1002,9 +1125,7 @@
 			</p>
 		{/if}
 		{#if kind === 'mac'}
-			<p class="hdlg-once hdlg-mac">
-				Run this on the Mac, then log in.
-			</p>
+			<p class="hdlg-once hdlg-mac">Run this on the Mac, then log in.</p>
 			<div data-testid="host-install-mac">
 				<CodeCopy command={macStep} what="the Mac install step" oneLine />
 			</div>
@@ -1126,7 +1247,7 @@
 		onclose={() => {
 			const id = freezeFor?.id;
 			freezeFor = undefined;
-			if (id) void focusAfterRender(`host-freeze-${id}`);
+			if (id) void focusAfterRender(`host-actions-${id}`);
 		}}
 	>
 		{#if freezeError}
@@ -1168,19 +1289,44 @@
 		testid="confirm-remove-host"
 		onconfirm={() => confirmingHost && onRemove(confirmingHost)}
 		onclose={() => confirmingHost && keep(confirmingHost.id)}
+		children={removeError ? removeErrorLine : undefined}
+	/>
+{/if}
+
+<!-- Passed only while there is an error, so the question has no empty
+     body under its sentence. -->
+{#snippet removeErrorLine()}
+	<p class="hk-field-error dlg-error" role="alert" data-testid="host-remove-error">
+		{removeError}
+	</p>
+{/snippet}
+
+{#snippet removedFooter()}
+	<button type="button" class="hk-btn" onclick={closeRemoved}>Done</button>
+{/snippet}
+
+{#if removed}
+	<Dialog
+		open={true}
+		title={`${removed.name} removed`}
+		size="md"
+		phone="card"
+		footer={removedFooter}
+		autofocus={false}
+		testid="host-removed-dialog"
+		onclose={closeRemoved}
 	>
-		{#if confirmingHost.arch === 'x86_64'}
-			<p class="cdlg-note" data-testid="host-uninstall-x86">
-				Repose keeps running on it until you run this there as root:
-			</p>
-			<CodeCopy command={X86_UNINSTALL} what="the uninstall step" oneLine />
-		{:else if confirmingHost.arch === 'aarch64'}
-			<p class="cdlg-note" data-testid="host-uninstall-mac">
-				Repose keeps running on the Mac, with its disks, until you run this there:
-			</p>
-			<CodeCopy command="repose host rm --local" what="the Mac's uninstall step" oneLine />
+		<p class="hdlg-once">{removedLine(removed)}</p>
+		{#if removed.arch === 'aarch64'}
+			<div id="host-removed-step" data-testid="host-uninstall-mac">
+				<CodeCopy command="repose host rm --local" what="the Mac uninstall command" oneLine />
+			</div>
+		{:else}
+			<div id="host-removed-step" data-testid="host-uninstall-x86">
+				<CodeCopy command={X86_UNINSTALL} what="the Linux uninstall command" oneLine />
+			</div>
 		{/if}
-	</ConfirmDialog>
+	</Dialog>
 {/if}
 
 <style>
@@ -1191,11 +1337,6 @@
 		line-height: 1.25rem;
 		color: var(--hk-text-3);
 		text-wrap: pretty;
-	}
-	.cdlg-note {
-		margin: 0 0 var(--hk-s2);
-		font-size: 0.8125rem;
-		color: var(--hk-text-2);
 	}
 	/* A line about the host above it: no rule between the two. */
 	.note-row td {
@@ -1232,31 +1373,75 @@
 	.arch {
 		font-family: var(--hk-font-mono);
 	}
-	/* Match hk-table--hover's 10px inset so the trailing ghost button's
-	   negative right margin aligns cleanly without clipping or scrolling. */
+	/* The inset holds the row's action, which hangs past the text edge
+	   so its mark ends on the rule, and its focus ring. */
 	.own-hosts-wrap {
 		padding-inline: 0.625rem;
 		margin-inline: -0.625rem;
 	}
-	/* Keep host names intact without mid-word breaks on desktop (ENG-434). */
-	.host-name-cell {
-		overflow-wrap: break-word;
+	/* The table fits its frame at every width, so nothing scrolls
+	   sideways (I-2773). The four fact columns need 36rem at their widest,
+	   and the name takes what they leave; in a frame under 47.5rem that
+	   would be less than 11rem, so there the list is the phone's: the name
+	   over its lines. */
+	.hosts-list {
+		container-type: inline-size;
 	}
-	.host-name {
-		display: inline-block;
+	/* Cells hold two lines, so each starts at the row's top and first
+	   lines share a baseline. The 30px action centres on that first line. */
+	.own-hosts-table td {
+		vertical-align: top;
 	}
-	@media (min-width: 640px) {
-		.own-hosts-table :is(th, td) {
-			padding-inline: 0.5rem;
+	/* When a host that is not online was last heard: under its word,
+	   past the dot. */
+	.state-sub {
+		padding-left: 0.875rem;
+	}
+	/* The machines' detail is as wide as its words up to 11rem, then wraps
+	   between facts, so one busy host cannot widen the table. */
+	.mach-detail {
+		width: max-content;
+		max-width: 11rem;
+		white-space: normal;
+	}
+	.nil {
+		color: var(--hk-text-3);
+	}
+	/* The amber mark hangs in the gutter, so the figures under Disk keep
+	   one left edge. */
+	.disk-fig {
+		position: relative;
+	}
+	.disk-flag {
+		position: absolute;
+		left: -0.75rem;
+		top: 0.375rem;
+	}
+	.host-act :global(.am-trigger) {
+		margin-right: -0.5rem;
+	}
+	@media (forced-colors: active) {
+		.host-act :global(.am-trigger) {
+			margin-right: 0;
 		}
-		.own-hosts-table :is(th, td):first-child {
-			padding-left: 0;
-		}
-		.own-hosts-table :is(th, td):last-child {
-			padding-right: 0;
-		}
-		.host-name {
+	}
+	@container (max-width: 47.49rem) {
+		.own-hosts-table thead {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip: rect(0, 0, 0, 0);
 			white-space: nowrap;
+		}
+		.own-hosts-table :is(th, td).hk-desk {
+			display: none;
+		}
+		.own-hosts-table .hk-row-sub {
+			display: block;
+		}
+		.own-hosts-table tbody tr:first-child td {
+			border-top: 1px solid var(--hk-hairline);
 		}
 	}
 	.disk-dot {
@@ -1264,51 +1449,32 @@
 		margin-right: 0.375rem;
 		vertical-align: 0.0625rem;
 	}
+	/* The mark sits on the note's first line when the note wraps. */
 	.disk-risk {
 		display: flex;
-		align-items: center;
+		align-items: flex-start;
 		gap: 0.375rem;
 	}
 	.disk-risk .disk-dot {
 		flex: none;
-		margin-right: 0;
+		margin: 0.40625rem 0 0;
+	}
+	.dlg-error {
+		margin: 0;
+		text-wrap: pretty;
 	}
 	.h-field {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 0.375rem;
+	}
+	.h-field .hk-field-help {
+		margin: 0;
 	}
 	.h-hold {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--hk-s4);
-	}
-	.host-act-group {
-		display: inline-flex;
-		align-items: center;
-		justify-content: flex-end;
-	}
-	.host-act-group > :global(.hk-btn-ghost:last-child) {
-		margin-right: -0.625rem;
-	}
-	@media (max-width: 639.98px) {
-		.host-act {
-			width: auto;
-			white-space: normal;
-			vertical-align: top;
-		}
-		.host-act-group {
-			display: flex;
-			flex-direction: column;
-			align-items: flex-end;
-			gap: var(--hk-s1);
-		}
-		.host-act-group > :global(.hk-btn-ghost) {
-			margin-right: -0.625rem;
-		}
-	}
-	@media (forced-colors: active) {
-		.host-act-group > :global(.hk-btn-ghost) {
-			margin-right: 0;
-		}
 	}
 	.hdlg-once {
 		margin: 0 0 0.75rem;

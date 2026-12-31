@@ -54,7 +54,7 @@ Build the portable `.tar.gz`, `.deb`, and `.rpm` packages (requires `nfpm` for `
 ./apps/desktop/scripts/build-linux-packages.sh
 ```
 
-The `.deb` package installs `/etc/apparmor.d/repose-desktop` so Ubuntu 24.04 grants unprivileged user namespaces to the bundled Chromium sandbox. Both `.deb` and `.rpm` write `install-meta.json` (`apt` or `rpm`) so the system package manager owns upgrades.
+The `.deb` package installs `/etc/apparmor.d/repose-desktop` so Ubuntu 24.04 grants unprivileged user namespaces to the bundled Chromium sandbox. Both `.deb` and `.rpm` write `install-meta.json` (`apt` or `rpm`) so the system package manager owns upgrades, and `check-linux-packages.mjs` checks every built `.deb` and `.rpm` for expected version metadata, runtime binaries, and zero `.asar` paths.
 
 ## Install on macOS
 
@@ -64,7 +64,7 @@ Build `Repose.app`, `Repose-<ver>-macos-<arch>.dmg`, and `Repose-<ver>-macos-<ar
 ./apps/desktop/scripts/build-macos.sh
 ```
 
-When `APPLE_SIGN_IDENTITY` is set, `build-macos.sh` signs `repose-desktopd`, Electron frameworks/helpers, and `Repose.app` inside-out with Hardened Runtime entitlements (`apps/desktop/packaging/macos/entitlements.plist`), submits the `.zip` and `.dmg` to `xcrun notarytool`, and staples the tickets via `xcrun stapler`. When unset, it falls back to ad-hoc signing.
+When `APPLE_SIGN_IDENTITY` is set, `build-macos.sh` clones `Electron.app` with `ditto`, verifies framework symlinks and Mach-O `@rpath` resolution with `check-macos-bundle.mjs`, clears extended attributes, signs `repose-desktopd`, native libraries, nested framework helpers (`chrome_crashpad_handler`, `ShipIt`), frameworks, helper apps, and `Repose.app` inside-out with Hardened Runtime entitlements (`apps/desktop/packaging/macos/entitlements.plist`), submits the `.zip` and `.dmg` to `xcrun notarytool`, and staples the tickets via `xcrun stapler`. When unset, it signs inside-out ad-hoc and runs `codesign --verify --deep --strict`. Both `.zip` and `.dmg` staging copies are verified before the build exits.
 
 Homebrew Cask template: `apps/desktop/packaging/homebrew/repose-desktop.rb`.
 

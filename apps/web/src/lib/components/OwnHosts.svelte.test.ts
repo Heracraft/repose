@@ -4,12 +4,38 @@ import type { OwnedHost } from '$lib/api/types';
 import { freezeNote, freezeTo, freezeWarning } from '$lib/hostFreeze';
 
 beforeAll(() => {
+	if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
+		window.matchMedia = (query: string) =>
+			({
+				matches: false,
+				media: query,
+				onchange: null,
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				addListener: () => {},
+				removeListener: () => {},
+				dispatchEvent: () => false
+			}) as MediaQueryList;
+	}
 	if (typeof globalThis.ResizeObserver === 'undefined') {
 		globalThis.ResizeObserver = class {
 			observe() {}
 			unobserve() {}
 			disconnect() {}
 		};
+	}
+	// CodeCopy reads a media query for its Copy label.
+	if (typeof window.matchMedia !== 'function') {
+		window.matchMedia = ((query: string) => ({
+			matches: false,
+			media: query,
+			onchange: null,
+			addEventListener() {},
+			removeEventListener() {},
+			addListener() {},
+			removeListener() {},
+			dispatchEvent: () => false
+		})) as unknown as typeof window.matchMedia;
 	}
 	if (typeof HTMLDialogElement !== 'undefined' && !HTMLDialogElement.prototype.showModal) {
 		HTMLDialogElement.prototype.showModal = function () {
@@ -21,9 +47,16 @@ beforeAll(() => {
 	}
 });
 
-const { listHostsMock, setHostFreezeMock } = vi.hoisted(() => ({
+const { listHostsMock, createHostMock, setHostFreezeMock, deleteHostMock, projects } = vi.hoisted(() => ({
 	listHostsMock: vi.fn<() => Promise<OwnedHost[]>>(),
-	setHostFreezeMock: vi.fn<(id: string, freeze: 'on' | 'off') => Promise<{ freeze: OwnedHost['freeze'] }>>()
+	createHostMock: vi.fn<(body: unknown) => Promise<OwnedHost>>(),
+	setHostFreezeMock:
+		vi.fn<(id: string, freeze: 'on' | 'off') => Promise<{ freeze: OwnedHost['freeze'] }>>(),
+	deleteHostMock: vi.fn<(id: string, opts?: { force?: boolean }) => Promise<void>>(),
+	projects: {
+		list: [] as { id: string; name: string; host_id: string; state: string }[],
+		refresh: vi.fn<(maxAge?: number) => Promise<void>>(async () => {})
+	}
 }));
 
 vi.mock('$app/paths', () => ({
@@ -32,8 +65,8 @@ vi.mock('$app/paths', () => ({
 
 vi.mock('$lib/api/client', () => ({
 	listHosts: listHostsMock,
-	createHost: vi.fn(),
-	deleteHost: vi.fn(),
+	createHost: createHostMock,
+	deleteHost: deleteHostMock,
 	restartHost: vi.fn(),
 	getHostOp: vi.fn(),
 	setHostFreeze: setHostFreezeMock,
@@ -42,10 +75,24 @@ vi.mock('$lib/api/client', () => ({
 }));
 
 vi.mock('$lib/projects.svelte', () => ({
-	projectsStore: { list: [] }
+	projectsStore: projects
 }));
 
 import OwnHosts from './OwnHosts.svelte';
+
+/** Opens a row's menu and presses the item with that id. */
+function pickAction(hostId: string, itemId: string) {
+	document.getElementById(`host-actions-${hostId}`)!.click();
+	flushSync();
+	const item = document.getElementById(itemId) as HTMLButtonElement;
+	item.click();
+	flushSync();
+}
+
+async function settle() {
+	for (let i = 0; i < 6; i++) await Promise.resolve();
+	flushSync();
+}
 
 function makeHost(overrides: Partial<OwnedHost> = {}): OwnedHost {
 	return {
@@ -127,12 +174,6 @@ describe('OwnHosts freeze UI (I-2722)', () => {
 		vi.clearAllMocks();
 	});
 
-	async function settle() {
-		await Promise.resolve();
-		await Promise.resolve();
-		flushSync();
-	}
-
 	it('shows the no-TPM disk-exposure warning when turning a non-TPM host back on after off', async () => {
 		const host = makeHost({ freeze: { state: 'off', choice: 'off', tpm: false } });
 		listHostsMock.mockResolvedValue([host]);
@@ -140,10 +181,7 @@ describe('OwnHosts freeze UI (I-2722)', () => {
 		app = mount(OwnHosts, { target: document.body });
 		await settle();
 
-		const btn = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
-		expect(btn?.textContent?.trim()).toBe('Turn on freezing…');
-		btn.click();
-		flushSync();
+		pickAction('host-1', 'host-freeze-host-1');
 
 		const dialog = document.querySelector('[data-testid="confirm-freeze-host"]');
 		expect(dialog?.textContent).toContain(
@@ -158,9 +196,7 @@ describe('OwnHosts freeze UI (I-2722)', () => {
 		app = mount(OwnHosts, { target: document.body });
 		await settle();
 
-		const btn = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
-		btn.click();
-		flushSync();
+		pickAction('host-1', 'host-freeze-host-1');
 
 		const dialog = document.querySelector('[data-testid="confirm-freeze-host"]');
 		expect(dialog?.textContent).toContain(
@@ -178,9 +214,11 @@ describe('OwnHosts freeze UI (I-2722)', () => {
 		app = mount(OwnHosts, { target: document.body });
 		await settle();
 
-		const btn = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
-		expect(btn.textContent?.trim()).toBe('Turn on freezing…');
-		btn.click();
+		document.getElementById('host-actions-host-1')!.click();
+		flushSync();
+		const item = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
+		expect(item.textContent?.trim()).toBe('Turn on freezing…');
+		item.click();
 		flushSync();
 
 		const confirmBtn = Array.from(
@@ -191,7 +229,217 @@ describe('OwnHosts freeze UI (I-2722)', () => {
 		await settle();
 
 		expect(setHostFreezeMock).toHaveBeenCalledWith('host-1', 'on');
-		const updatedBtn = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
-		expect(updatedBtn.textContent?.trim()).toBe('Turn off freezing…');
+		document.getElementById('host-actions-host-1')!.click();
+		flushSync();
+		const updated = document.getElementById('host-freeze-host-1') as HTMLButtonElement;
+		expect(updated.textContent?.trim()).toBe('Turn off freezing…');
+	});
+});
+
+describe('OwnHosts row actions and removal (I-2773)', () => {
+	let app: ReturnType<typeof mount> | undefined;
+
+	afterEach(() => {
+		if (app) unmount(app);
+		app = undefined;
+		document.body.innerHTML = '';
+		projects.list = [];
+		vi.clearAllMocks();
+	});
+
+	const mac = (overrides: Partial<OwnedHost> = {}) =>
+		makeHost({
+			id: 'mac-1',
+			name: 'mac-mini',
+			provider: 'mac',
+			arch: 'aarch64',
+			can_restart: true,
+			registered_at: '2026-12-25T00:00:00Z',
+			...overrides
+		});
+
+	const confirmRemove = () =>
+		document.querySelector<HTMLElement>('[data-testid="confirm-remove-host"]')!;
+	const pressRemove = () =>
+		Array.from(confirmRemove().querySelectorAll<HTMLButtonElement>('button'))
+			.find((b) => b.textContent?.trim() === 'Remove')!
+			.click();
+
+	it('puts a row with several actions behind one menu, Remove last', async () => {
+		listHostsMock.mockResolvedValue([mac()]);
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		const cell = document.querySelector('td.hk-cell-act')!;
+		expect(cell.querySelectorAll('button')).toHaveLength(1);
+		const trigger = document.getElementById('host-actions-mac-1')!;
+		expect(trigger.getAttribute('aria-haspopup')).toBe('menu');
+		trigger.click();
+		flushSync();
+		const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+		expect(items.length).toBeGreaterThan(1);
+		expect(items[items.length - 1].id).toBe('host-remove-mac-1');
+	});
+
+	it('gives a row with one action its button, with no menu', async () => {
+		listHostsMock.mockResolvedValue([makeHost({ state: 'draining' })]);
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		const only = document.getElementById('host-actions-host-1')!;
+		expect(only.getAttribute('aria-haspopup')).toBe('dialog');
+		only.click();
+		flushSync();
+		expect(confirmRemove()).toBeTruthy();
+	});
+
+	it('names the machines, removes an answering host in one press, then shows the uninstall line', async () => {
+		projects.list = [
+			{ id: 'p1', name: 'nuru', host_id: 'mac-1', state: 'running' },
+			{ id: 'p2', name: 'velox', host_id: 'mac-1', state: 'stopped' },
+			{ id: 'p3', name: 'elsewhere', host_id: 'other', state: 'running' }
+		];
+		listHostsMock.mockResolvedValue([mac({ projects: 2, running_projects: 1, snapshots: 3 })]);
+		deleteHostMock.mockResolvedValue();
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		pickAction('mac-1', 'host-remove-mac-1');
+		await settle();
+		// Opening the question reads the hosts and the projects again.
+		expect(listHostsMock.mock.calls.length).toBeGreaterThan(1);
+		expect(projects.refresh).toHaveBeenCalled();
+
+		const question = confirmRemove().textContent ?? '';
+		expect(question).toContain('nuru');
+		expect(question).toContain('velox');
+		expect(question).not.toContain('elsewhere');
+		// The uninstall line belongs to the step after the removal.
+		expect(confirmRemove().querySelector('.code-copy')).toBeNull();
+		expect(document.querySelector('[data-testid="host-uninstall-mac"]')).toBeNull();
+
+		listHostsMock.mockResolvedValue([]);
+		projects.refresh.mockClear();
+		pressRemove();
+		await settle();
+
+		expect(deleteHostMock).toHaveBeenCalledWith('mac-1', { force: true });
+		expect(projects.refresh).toHaveBeenCalledWith(0);
+		expect(document.querySelector('[data-testid="confirm-remove-host"]')).toBeNull();
+		const after = document.querySelector('[data-testid="host-removed-dialog"]')!;
+		expect(after.querySelector('[data-testid="host-uninstall-mac"] .code-copy')).toBeTruthy();
+		expect(after.querySelector('[data-testid="host-uninstall-x86"]')).toBeNull();
+	});
+
+	it('does not force a host with no machines, and gives a Linux host its own line', async () => {
+		listHostsMock.mockResolvedValue([makeHost({ registered_at: '2026-12-25T00:00:00Z' })]);
+		deleteHostMock.mockResolvedValue();
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		pickAction('host-1', 'host-remove-host-1');
+		await settle();
+		listHostsMock.mockResolvedValue([]);
+		pressRemove();
+		await settle();
+
+		expect(deleteHostMock).toHaveBeenCalledWith('host-1', { force: false });
+		expect(document.querySelector('[data-testid="host-uninstall-x86"] .code-copy')).toBeTruthy();
+	});
+
+	it('closes without an uninstall line for a host that never joined', async () => {
+		listHostsMock.mockResolvedValue([
+			makeHost({ state: 'registering', arch: undefined, mem_bytes: 0 })
+		]);
+		deleteHostMock.mockResolvedValue();
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		pickAction('host-1', 'host-remove-host-1');
+		await settle();
+		listHostsMock.mockResolvedValue([]);
+		pressRemove();
+		await settle();
+
+		expect(deleteHostMock).toHaveBeenCalledWith('host-1', { force: false });
+		expect(document.querySelector('[data-testid="confirm-remove-host"]')).toBeNull();
+		expect(document.querySelector('[data-testid="host-removed-dialog"]')).toBeNull();
+	});
+
+	it('shows a failed removal inside the question and keeps it open', async () => {
+		listHostsMock.mockResolvedValue([mac()]);
+		deleteHostMock.mockRejectedValue(new Error('offline'));
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+
+		pickAction('mac-1', 'host-remove-mac-1');
+		await settle();
+		pressRemove();
+		await settle();
+
+		const alert = confirmRemove().querySelector('[role="alert"]');
+		expect(alert?.textContent?.trim()).toBeTruthy();
+		expect(document.querySelector('[data-testid="host-removed-dialog"]')).toBeNull();
+	});
+
+	it('reads the list again when the window regains focus, unless the account has no host', async () => {
+		listHostsMock.mockResolvedValue([]);
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+		window.dispatchEvent(new Event('focus'));
+		await settle();
+		expect(listHostsMock).toHaveBeenCalledTimes(1);
+		expect(projects.refresh).not.toHaveBeenCalled();
+
+		unmount(app);
+		document.body.innerHTML = '';
+		vi.clearAllMocks();
+		listHostsMock.mockResolvedValue([mac()]);
+		app = mount(OwnHosts, { target: document.body });
+		await settle();
+		window.dispatchEvent(new Event('focus'));
+		await settle();
+		expect(listHostsMock).toHaveBeenCalledTimes(2);
+		expect(projects.refresh).toHaveBeenCalledWith(0);
+	});
+
+	it('normalizes uppercase and spaced host names for Linux submit and Mac install command', async () => {
+		listHostsMock.mockResolvedValue([]);
+		createHostMock.mockResolvedValue(
+			makeHost({ id: 'host-2', name: 'home-server', state: 'registering', join_token: 'tok-123' })
+		);
+
+		app = mount(OwnHosts, { target: document.body, props: { open: true } });
+		await settle();
+
+		const input = document.getElementById('hdlg-name') as HTMLInputElement;
+		input.value = 'Home Server';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		expect(document.getElementById('hdlg-name-saved')?.textContent).toContain(
+			'Saved as home-server'
+		);
+
+		// Switch to Mac mini: the normalized name is embedded in the install command.
+		const macRadio = document.querySelector<HTMLInputElement>('input[name="host-kind"][value="mac"]');
+		macRadio!.click();
+		flushSync();
+		expect(document.querySelector('[data-testid="host-install-mac"]')?.textContent).toContain(
+			'repose host add home-server'
+		);
+
+		// Switch back to Linux and submit normalized name.
+		const linuxRadio = document.querySelector<HTMLInputElement>(
+			'input[name="host-kind"][value="linux"]'
+		);
+		linuxRadio!.click();
+		flushSync();
+
+		const form = document.querySelector('[data-testid="host-dialog"] form') as HTMLFormElement;
+		form.dispatchEvent(new Event('submit', { cancelable: true }));
+		await settle();
+
+		expect(createHostMock).toHaveBeenCalledWith({ name: 'home-server' });
 	});
 });

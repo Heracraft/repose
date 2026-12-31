@@ -18,8 +18,10 @@ import { clearControlPlaneCaches } from './hosted';
 import { resolveWorkspaceMode, workspaceMode } from './mode.svelte';
 import { WorkspaceStore } from './store.svelte';
 import {
+	getFinderExcludedMachines,
 	isThreadDetailEquivalent,
 	normalizeRestingSummary,
+	setFinderMachineExcluded,
 	WorkspaceThreadCache,
 	workspaceThreadCache
 } from './threadCache';
@@ -206,6 +208,96 @@ describe('WorkspaceThreadCache', () => {
 			expect(next.getDetail('frozen-box', 'thr-f1')).toBeUndefined();
 		} finally {
 			idbClear.mockRestore();
+		}
+	});
+
+	it('keeps a digest of each saved thread, and takes only newer ones from a machine', () => {
+		const cache = new WorkspaceThreadCache();
+		const turn = makeDetail().turns[0];
+		cache.setDetail(
+			makeDetail({
+				turns: [
+					{ ...turn, prompt: 'Fix the\n  login page', edited_files: ['login.ts'] },
+					{ ...turn, id: 'turn-2', index: 1, prompt: 'Now the tests', edited_files: ['login.test.ts'] }
+				]
+			})
+		);
+		const mine = cache.getDigest('active-box', 'thr-1');
+		expect(mine).toMatchObject({
+			opening_prompt: 'Fix the login page',
+			last_prompt: 'Now the tests',
+			edited_files: ['login.test.ts', 'login.ts']
+		});
+		cache.saveDigests([{ ...mine!, opening_prompt: 'stale', updated_at: '2026-12-01T00:00:00Z' }]);
+		expect(cache.getDigest('active-box', 'thr-1')?.opening_prompt).toBe('Fix the login page');
+
+		// A copy clipped to its last turns does not lose how the thread began.
+		cache.setDetail(
+			makeDetail({
+				updated_at: '2026-12-12T21:00:00Z',
+				turns: [{ ...turn, id: 'turn-9', index: 8, prompt: 'And ship' }]
+			})
+		);
+		expect(cache.getDigest('active-box', 'thr-1')).toMatchObject({
+			opening_prompt: 'Fix the login page',
+			last_prompt: 'And ship'
+		});
+
+		cache.flush();
+		expect(new WorkspaceThreadCache().getDigest('active-box', 'thr-1')?.last_prompt).toBe('And ship');
+		cache.removeThread('active-box', 'thr-1');
+		expect(cache.getDigest('active-box', 'thr-1')).toBeUndefined();
+	});
+
+	it('forgets digests and the finder exclusions at sign-out', async () => {
+		const cache = new WorkspaceThreadCache();
+		cache.setDetail(makeDetail());
+		setFinderMachineExcluded('active-box', true);
+		cache.flush();
+		expect(getFinderExcludedMachines()).toEqual(['active-box']);
+
+		await cache.clearForSignOut();
+		expect(getFinderExcludedMachines()).toEqual([]);
+		expect(new WorkspaceThreadCache().getDigest('active-box', 'thr-1')).toBeUndefined();
+		expect(localStorage.length).toBe(0);
+	});
+
+	it('includes a machine again when its exclusion is removed', () => {
+		setFinderMachineExcluded('a', true);
+		setFinderMachineExcluded('b', true);
+		setFinderMachineExcluded('a', false);
+		expect(getFinderExcludedMachines()).toEqual(['b']);
+	});
+
+	it('keeps 200 summaries for each machine', () => {
+		const cache = new WorkspaceThreadCache();
+		cache.replaceMachineSummaries(
+			'box',
+			Array.from({ length: 230 }, (_, i) => makeSummary({ id: `t${i}`, machine: 'box' }))
+		);
+		expect(cache.getMachineSummaries('box')).toHaveLength(200);
+	});
+
+	it('keeps the newest summaries when the browser has no room for all of them', () => {
+		const real = Storage.prototype.setItem;
+		const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+			this: Storage,
+			key: string,
+			value: string
+		) {
+			if (value.length > 60_000) throw new DOMException('full', 'QuotaExceededError');
+			real.call(this, key, value);
+		});
+		try {
+			const cache = new WorkspaceThreadCache();
+			cache.replaceMachineSummaries(
+				'box',
+				Array.from({ length: 200 }, (_, i) => makeSummary({ id: `t${i}`, machine: 'box' }))
+			);
+			cache.flush();
+			expect(new WorkspaceThreadCache().getMachineSummaries('box')).toHaveLength(50);
+		} finally {
+			setItem.mockRestore();
 		}
 	});
 

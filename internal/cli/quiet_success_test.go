@@ -63,6 +63,7 @@ var quietAllowed = map[string]string{
 	"carry_mcp.go:mcpLines: Set them from your laptop's values with":              "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: Set each with repose secrets set NAME.":               "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: from your laptop's values with repose s":              "unblocks: carried servers lack their secrets (I-556)",
+	"carry_env.go:scanEnvCloudKeys:Warning: %s %s cloud keys (%s). Use `rep":    "security warning: carried .env files copy long-lived cloud keys onto the machine; names connectors and how to stop copying .env, printed once via carryNoter (I-2805)",
 	"firstrun.go:refusal:Cloud at %s, or %d days free: repose hos":                "a refusal: exit 7, no plan and no host, and this names the two ways in (I-1750, I-1814)",
 	"firstrun.go:refusal:, or run repose host add":                                "a refusal: exit 7, no plan and no host, and this names the two ways in (I-1750, I-1814)",
 	"firstrun.go:waitForFirstHost:), then run repose host add.":                   "unblocks: the step the user just chose, which the run waits on (I-1750)",

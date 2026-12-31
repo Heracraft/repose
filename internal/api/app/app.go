@@ -81,6 +81,7 @@ type App struct {
 	hostUpdates      *hostupdate.Service
 	workspaceUpdates *workspaceupdate.Service
 	layers           *layerrollout.Service
+	agentPacks       *layerrollout.AgentService
 	basePrefetch     *baseprefetch.Service
 	cliLatest        *clirelease.Latest // nil reads no release (I-626)
 	engine           *ops.Engine
@@ -229,6 +230,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				a.m.LayerGuests.WithLabelValues(state).Set(float64(n))
 			}
 		}}
+	// Per-agent live CLI packs, decoupled from the 24h core-layer rollout (DECISIONS I-2777).
+	a.agentPacks = &layerrollout.AgentService{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	// Proactive erofs base image prefetch onto ready hosts (DECISIONS I-2108).
 	a.basePrefetch = &baseprefetch.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	a.say = say.New(a.pool, a.hostMgr, log)
@@ -304,6 +307,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			// Active zero-restart workspace binary rollout (DECISIONS I-2096).
 			a.workspaceUpdates.OnHello(ctx, hostID, h)
 			a.layers.OnHello(ctx, hostID, h) // DECISIONS I-2689
+			a.agentPacks.OnHello(ctx, hostID, h) // DECISIONS I-2777
 			// Warm the latest erofs base bundle in the background (DECISIONS I-2108).
 			a.basePrefetch.OnHello(ctx, hostID, h)
 			return nil
@@ -331,6 +335,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			if a.layers.OnResult(ctx, hostID, r) { // a SetLayer (I-2689)
 				return
 			}
+			if a.agentPacks.OnResult(ctx, hostID, r) { // a SetAgentPacks (I-2777)
+				return
+			}
 			if a.basePrefetch.OnResult(ctx, hostID, r) { // a PrefetchBase (I-2108)
 				return
 			}
@@ -342,6 +349,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		},
 		Event: func(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Event) bool {
 			if a.layers.OnEvent(ctx, hostID, ev) { // a machine's layer (I-2689)
+				return true
+			}
+			if a.agentPacks.OnEvent(ctx, hostID, ev) { // a machine's per-agent packs (I-2777)
 				return true
 			}
 			return a.events.OnEvent(ctx, hostID, ev)
@@ -679,6 +689,7 @@ func (a *App) Run(ctx context.Context) error {
 		// Zero-restart workspace daemon rollout delivery (DECISIONS I-2096).
 		go a.workspaceUpdates.Run(bg)
 		go a.layers.Run(bg)
+		go a.agentPacks.Run(bg)
 		// Proactive erofs base image prefetch delivery (DECISIONS I-2108).
 		go a.basePrefetch.Run(bg)
 		go a.loops(bg)

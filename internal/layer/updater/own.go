@@ -275,6 +275,7 @@ func (u *Updater) collect(s *State) {
 			gone++
 		}
 	}
+	u.tidyAgents()
 	for _, b := range u.blobs() {
 		st, err := os.Lstat(u.blob(b))
 		if err != nil {

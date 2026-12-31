@@ -6,6 +6,8 @@
 export interface ScrollPlace {
 	scrollTop: number;
 	pinnedToBottom: boolean;
+	/** The oldest turn that was on the page: scrollTop counts from its top. */
+	fromTurn?: string;
 }
 
 const CAP = 64;

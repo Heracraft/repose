@@ -12,6 +12,7 @@ import (
 	"github.com/heracraft/repose/internal/agentprompt"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/multiplexer"
+	"github.com/heracraft/repose/internal/triggerrun"
 )
 
 // `repose say` (DECISIONS I-1144): the owner types a message for an agent
@@ -37,6 +38,11 @@ const (
 // CodeAtDialog is SayToAgent's refusal when the agent's terminal shows a
 // dialog the message's Enter would answer (DECISIONS I-1764).
 const CodeAtDialog = "at_dialog"
+
+// CodeHeadlessTrigger is SayToAgent's refusal when no interactive agent can
+// take the message (or the caller named a headless run) because a headless
+// one-shot trigger run is working on this machine.
+const CodeHeadlessTrigger = "headless_trigger"
 
 // SayTextCap is the longest message that may be typed into an agent's
 // terminal. It is four times an event summary: a message is something a
@@ -118,21 +124,24 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 
 	// Before the lock, never under it: see triggerRuns.
 	runs := w.triggerRuns()
+	headless := w.triggerHeadless()
 
 	w.mu.Lock()
 	if out, done := w.saidAlready[r.ID]; done && r.ID != "" {
 		w.mu.Unlock()
 		return out, nil
 	}
-	window, inbox, err := w.sayWindow(r.Window, runs)
-	if sysdep.CodeOf(err) == sysdep.CodeNotFound {
+	window, inbox, err := w.sayWindow(r.Window, runs, headless)
+	if sysdep.CodeOf(err) == sysdep.CodeNotFound || sysdep.CodeOf(err) == CodeHeadlessTrigger {
 		// A window opened since the last refresh (every Interval) is not
 		// in the list yet: read the machine again once before refusing
 		// (rv-guest pass 2 P3-6).
 		w.mu.Unlock()
 		w.Refresh(ctx)
+		runs = w.triggerRuns()
+		headless = w.triggerHeadless()
 		w.mu.Lock()
-		window, inbox, err = w.sayWindow(r.Window, runs)
+		window, inbox, err = w.sayWindow(r.Window, runs, headless)
 	}
 	if err != nil {
 		w.mu.Unlock()
@@ -255,6 +264,16 @@ func (w *Watcher) SetRunWindows(f func() map[string]bool) {
 	w.runWindows = f
 }
 
+// SetHeadlessRuns gives the watcher the trigger registry's active headless
+// runs (window -> trigger name, trigger.Runner.HeadlessRuns), so `repose say`
+// never tries to type into a one-shot run and explains why when no interactive
+// agent is running (DECISIONS I-2782).
+func (w *Watcher) SetHeadlessRuns(f func() map[string]string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.headlessRuns = f
+}
+
 // SetDoneWindows gives the watcher the trigger registry's done windows
 // (trigger.Runner.DoneWindows), whose agents the OOM priority leaves out
 // (DECISIONS I-1941). Unset, every agent keeps I-200's protection.
@@ -290,6 +309,18 @@ func (w *Watcher) triggerRuns() map[string]bool {
 	return f()
 }
 
+// triggerHeadless reads the registry's active headless runs, never under the
+// watcher's lock (see triggerRuns).
+func (w *Watcher) triggerHeadless() map[string]string {
+	w.mu.Lock()
+	f := w.headlessRuns
+	w.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f()
+}
+
 // sayWindow resolves the window a message is for, out of the windows the
 // agents list shows (Signals) and runs, the ones the trigger registry
 // says hold its own runs, or the Claude Code with no terminal whose inbox
@@ -302,13 +333,18 @@ func (w *Watcher) triggerRuns() map[string]bool {
 // user has an agent of their own: a 03:00 sweep must not turn an ordinary
 // `repose say` into `several_agents` (I-1256). It is still the one agent
 // running when it is the only one, and `--agent t-apply` reaches a run
-// either way. A Claude Code outside any terminal with an inbox is one of
-// the user's agents and is named by its agent_id, as `repose ps` shows
-// it, or by "claude" when no window has that name and it is the only
-// such Claude.
-func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRecord, error) {
+// either way. Headless one-shot trigger runs (headless, I-2782) are excluded
+// from interactive picks because their stdin is /dev/null; targeting one or
+// finding no interactive agent while one is working returns headless_trigger.
+// A Claude Code outside any terminal with an inbox is one of the user's
+// agents and is named by its agent_id, as `repose ps` shows it, or by
+// "claude" when no window has that name and it is the only such Claude.
+func (w *Watcher) sayWindow(want string, runs map[string]bool, headless map[string]string) (string, *agentRecord, error) {
 	var all, mine []string
 	for name := range w.windows {
+		if headless[name] != "" {
+			continue
+		}
 		all = append(all, name)
 		if !runs[name] {
 			mine = append(mine, name)
@@ -318,6 +354,9 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRe
 	sort.Strings(mine)
 	inboxes := w.inboxRecords(false)
 	if want != "" {
+		if trig := headless[want]; trig != "" {
+			return "", nil, headlessTriggerErr([]string{trig})
+		}
 		if _, ok := w.windows[want]; ok {
 			return want, nil, nil
 		}
@@ -337,8 +376,14 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRe
 			return "", named[0], nil
 		case len(named) > 1:
 			return "", nil, sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(named), strings.Join(w.inboxNames(named), ", "))
-		case len(all) == 0 && len(inboxes) == 0:
-			return "", nil, w.noAgentToType()
+		}
+		for _, trig := range headless {
+			if trig == want {
+				return "", nil, headlessTriggerErr([]string{trig})
+			}
+		}
+		if len(all) == 0 && len(inboxes) == 0 {
+			return "", nil, w.noAgentToType(headless)
 		}
 		return "", nil, sysdep.NotFound("no agent in window %s; the agents here are %s", want, strings.Join(append(all, w.inboxNames(inboxes)...), ", "))
 	}
@@ -348,7 +393,7 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRe
 	}
 	switch {
 	case len(names)+len(inboxes) == 0:
-		return "", nil, w.noAgentToType()
+		return "", nil, w.noAgentToType(headless)
 	case len(names) == 1 && len(inboxes) == 0:
 		return names[0], nil, nil
 	case len(names) == 0 && len(inboxes) == 1:
@@ -388,10 +433,18 @@ func (w *Watcher) inboxNames(recs []*agentRecord) []string {
 	return out
 }
 
-// noAgentToType is the refusal when no window has an agent: an agent
-// with no terminal (DECISIONS I-1676) is named, since the owner sees it
-// in the agents list. The caller holds the lock.
-func (w *Watcher) noAgentToType() error {
+// noAgentToType is the refusal when no window has an agent: active headless
+// trigger runs are named first (DECISIONS I-2782), then any agent with no
+// terminal (DECISIONS I-1676), since the owner sees it in the agents list.
+// The caller holds the lock.
+func (w *Watcher) noAgentToType(headless map[string]string) error {
+	if len(headless) > 0 {
+		names := make([]string, 0, len(headless))
+		for _, trig := range headless {
+			names = append(names, trig)
+		}
+		return headlessTriggerErr(names)
+	}
 	seen := map[string]bool{}
 	var names []string
 	for _, r := range w.agents {
@@ -405,6 +458,10 @@ func (w *Watcher) noAgentToType() error {
 	}
 	sort.Strings(names)
 	return sysdep.NotFound("%s runs outside a terminal repose can type into", strings.Join(names, " and "))
+}
+
+func headlessTriggerErr(triggers []string) error {
+	return sysdep.Errf(CodeHeadlessTrigger, "%s", triggerrun.HeadlessSayRefusal(triggers))
 }
 
 // rememberSay keeps a delivered say id so a resent command is answered

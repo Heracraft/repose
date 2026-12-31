@@ -44,3 +44,23 @@ export function terminalTabs(
 		return { ...t, name: `${t.name} ${count[key]}` };
 	});
 }
+
+/**
+ * How many terminals stay connected, the shown one included. The gateway carries 16
+ * connections per project, for all open pages of it together.
+ */
+export const KEPT_TERMINALS = 3;
+
+/**
+ * The terminals to keep connected, the last shown at the end, so that going back to one
+ * draws what is there and dials nothing.
+ */
+export function keptTerminals(
+	kept: string[],
+	shown: string | undefined,
+	windows: Pick<TerminalWindow, 'id'>[]
+): string[] {
+	const next = kept.filter((id) => id !== shown && windows.some((w) => w.id === id));
+	if (shown) next.push(shown);
+	return next.slice(-KEPT_TERMINALS);
+}

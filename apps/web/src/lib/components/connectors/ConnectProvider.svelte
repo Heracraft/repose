@@ -26,6 +26,7 @@
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { billingStore } from '$lib/billing.svelte';
 	import { CONSOLE, HINT } from '$lib/connectorCopy';
+	import { checkConnectorName, savedAsPreview } from '$lib/names';
 	import Disclosure from '$lib/components/Disclosure.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import type { Connector, ConnectorKind } from '$lib/api/types';
@@ -72,6 +73,10 @@
 	let saving = $state(false);
 	let refusal = $state<string | undefined>(undefined);
 	let moreOpen = $state(false);
+	let nameField = $state<HTMLInputElement | undefined>(undefined);
+
+	let nameCheck = $derived(checkConnectorName(name));
+	let nameSavedAs = $derived(savedAsPreview(name, nameCheck));
 
 	let supportsNarrow = $derived(
 		activeKind
@@ -312,12 +317,18 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		if (!activeKind || saving) return;
+		const checked = checkConnectorName(name);
+		if (checked.error) {
+			refusal = checked.error;
+			nameField?.focus();
+			return;
+		}
 		saving = true;
 		refusal = undefined;
 		try {
 			const c = await createConnector({
 				kind: activeKind.kind,
-				name: name.trim(),
+				name: checked.value,
 				inputs,
 				token: activeKind.has_token ? token : undefined,
 				auto_read: supportsNarrow && autoRead ? true : undefined
@@ -465,7 +476,9 @@
 						<input
 							id="cn-name"
 							class="hk-input mono"
+							bind:this={nameField}
 							bind:value={name}
+							oninput={() => (refusal = undefined)}
 							aria-describedby="cn-name-hint"
 							autocomplete="off"
 							spellcheck="false"
@@ -475,6 +488,9 @@
 							data-form-type="other"
 						/>
 						<p class="hk-field-help" id="cn-name-hint">
+							{#if nameSavedAs}
+								Saved as <span class="hk-mono">{nameSavedAs}</span>.
+							{/if}
 							{#if sameKind.length > 0}
 								You have {sameKind.map((c) => c.name).join(', ')}. {HINT.name}
 							{:else}

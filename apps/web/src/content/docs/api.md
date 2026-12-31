@@ -1,5 +1,6 @@
 ---
 title: API
+search_title: Start coding agents from an API
 description: Call repose from an agent or a script with an API token. Make a token, pick its scopes, call the routes.
 section: Reference
 order: 40.5
@@ -88,7 +89,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `POST /projects/:id/triggers` | `{name, kind, route?, spec?, zone?, prompt?, prompt_path?, workdir?, agent?, timeout_s?, concurrency?, gate?, dedupe?, notify?, enabled?, allow_start?, stop_after?, catch_up?, headless?}`. `kind` is `route`, with `route` naming a webhook route, or `schedule`, with `spec` such as `daily 03:00`. Sending an existing name changes only the fields you send. |
 | `POST /projects/:id/triggers/:name/fire` | `{payload_run?, dry_run?}`. `payload_run` is a run id whose payload to send again. |
 | `POST /projects/:id/webhooks` | `{name, target, allow_start?}`. `target` is `PORT` or `PORT/PATH`. |
-| `POST /projects/:id/say` | `{text, agent?}`. `agent` names the agent's window; without it, the machine's one agent gets it. |
+| `POST /projects/:id/say` | `{text, agent?}`. Reaches an interactive agent window or windowless Claude Code inbox. `agent` names the window; without it, the machine's one agent gets it. Headless trigger runs (`headless: true` on `GET /projects/:id/trigger-runs`) take no messages; fire a new run or start an interactive agent with `POST /projects/:id/agents`. |
 | `POST /projects/:id/questions/:qid/answer` | `{answer}`, one of the question's options when it has them. A question for a secret takes `{value}`, base64. |
 
 ```

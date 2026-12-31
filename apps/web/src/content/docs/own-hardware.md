@@ -1,11 +1,12 @@
 ---
 title: Your own hardware
+search_title: Run coding agents on your own server or Mac mini
 description: Run your machines on a Mac mini, a Mac Studio or a Linux machine you own.
 section: Start here
 order: 3
 ---
 
-Run your machines on a Mac mini, Mac Studio or Linux machine you own. Only your projects run there; the host dials out, so you open no port.
+Run your machines on a [Mac mini](/docs/claude-code-mac-mini), Mac Studio or Linux machine you own. Only your projects run there; the host dials out, so you open no port.
 
 Every plan includes any number of your own hosts. The [Your own hardware plan](/docs/billing#your-own-hardware) is $10 a month, 14 days free, no card.
 
@@ -166,16 +167,14 @@ repose updates the host and its own programs while machines run.
 
 ::: tabs
 === Dashboard
-**Hosts** → the host's **Remove…**
+**Hosts** → the host's menu → **Remove…**
 === CLI
 ```
 $ repose host rm home-server
 ```
 :::
 
-- Removing a host deletes its snapshots.
-- repose refuses while the host answers with machines on it; `repose rm` them first.
-- Removing an offline host loses its machines; wake a sleeping host instead.
-- On a Mac, `repose host rm` uninstalls repose; run it again if a removed Mac returns.
-- On Linux, run the uninstall line `repose host rm` prints so a returning host stops its machines first.
-- To uninstall on a host without touching your account, run `repose host rm --local`, `repose logout --purge` if signed in, then delete `~/.local/bin/repose`.
+- Removing a host deletes its snapshots and destroys its machines once you confirm.
+- With `--yes`, pass `--force` to destroy machines on an answering host.
+- On a Mac, `repose host rm NAME` also uninstalls repose. After dashboard removal, run the shown uninstall line on the Mac or Linux machine.
+- To uninstall locally without touching your account, run `repose host rm --local`, `repose logout --purge`, and delete `~/.local/bin/repose`.

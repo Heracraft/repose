@@ -10,7 +10,11 @@
 // likely real failures into unbounded tenant text, and then logged them.
 package triggerrun
 
-import "time"
+import (
+	"sort"
+	"strings"
+	"time"
+)
 
 // ReceiverPort is the loopback port in the guest that the edge delivers
 // a trigger's events to (DECISIONS I-1250). It lives here because four
@@ -214,4 +218,33 @@ func LogReason(reason string) string {
 		return ReasonGated
 	}
 	return ""
+}
+
+// HeadlessSayRefusal formats the refusal returned by POST /projects/:id/say
+// and guestd SayToAgent when one or more headless one-shot trigger runs are
+// working and no interactive agent can take the message (DECISIONS I-2782).
+// Kept flag-free and backtick-free so CLI, API, and browser UI render it
+// identically without stripping commands or exposing CLI flags.
+func HeadlessSayRefusal(triggers []string) string {
+	seen := make(map[string]bool, len(triggers))
+	names := make([]string, 0, len(triggers))
+	for _, n := range triggers {
+		n = strings.TrimSpace(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	switch len(names) {
+	case 0:
+		return "A headless trigger is running (one-shot) and takes no messages. Fire a new trigger run, or start an interactive agent session to message it"
+	case 1:
+		return "Trigger " + names[0] + " is running headless (one-shot) and takes no messages. Fire a new trigger run, or start an interactive agent session to message it"
+	case 2:
+		return "Triggers " + names[0] + " and " + names[1] + " are running headless (one-shot) and take no messages. Fire a new trigger run, or start an interactive agent session to message it"
+	default:
+		return "Triggers " + strings.Join(names, ", ") + " are running headless (one-shot) and take no messages. Fire a new trigger run, or start an interactive agent session to message it"
+	}
 }

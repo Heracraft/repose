@@ -1,5 +1,6 @@
 ---
 title: Quickstart
+search_title: repose docs: dev environments for Claude Code and Codex
 description: Install the CLI, hand an agent a task on your project's own machine, and close the laptop.
 section: Start here
 order: 1
@@ -44,7 +45,7 @@ To paste a screenshot, press `Cmd+V` or `Ctrl+V` in the agent's window, or drag 
 
 ## 4. Close the laptop
 
-Detach with `Ctrl-b` then `d`, and close the laptop. The agent keeps working.
+Detach with `Ctrl-b` then `d`, and close the laptop. [The agent keeps working](/docs/keep-claude-code-running).
 
 Come back from any computer:
 

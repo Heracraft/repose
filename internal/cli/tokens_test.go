@@ -116,6 +116,18 @@ func TestTokensCreateListRm(t *testing.T) {
 		t.Fatalf("rm with read,triggers: %v", err)
 	}
 
+	// Uppercase and underscores work verbatim and round-trip through rm.
+	for _, nm := range []string{"NEON-FOUNDER", "NEON_FOUNDER"} {
+		out.buf.Reset()
+		errOut.buf.Reset()
+		if err := TokensCreateCmd(ctx, e, nm, []string{"read"}, "", ""); err != nil {
+			t.Fatalf("create %s: %v", nm, err)
+		}
+		if err := TokensRmCmd(ctx, e, []string{nm}); err != nil {
+			t.Fatalf("rm %s: %v", nm, err)
+		}
+	}
+
 	// Revoke: the name is gone from the live list, and the token's
 	// caller gets the reason, exit 3.
 	if err := TokensRmCmd(ctx, e, []string{"ci"}); err != nil {

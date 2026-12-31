@@ -2,11 +2,13 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import WorkMark from '$lib/workspace/components/shell/WorkMark.svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme } from '$lib/theme.svelte';
 	import * as api from '$lib/workspace/api';
 	import {
+		proseMatchOf,
 		restingHitLabel,
 		restingSearchNote,
 		searchAllThreads
@@ -22,8 +24,19 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
-	import { compactSnippetSegments, type HighlightSegment } from '$lib/workspace/threadSearch';
-	import type { Machine, MachineInspectorTab, ThreadSearchResult } from '$lib/workspace/types';
+	import { ThreadFinder } from '$lib/workspace/threadFinderRun.svelte';
+	import {
+		compareThreadMatches,
+		matchThreadQuery,
+		pickWithDoneReserve,
+		type RankedThread
+	} from '$lib/workspace/threadMatch';
+	import type {
+		Machine,
+		MachineInspectorTab,
+		ThreadSearchResult,
+		ThreadSummary
+	} from '$lib/workspace/types';
 	import { goalTitle } from '$lib/workspace/goals';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
@@ -31,18 +44,17 @@
 		| 'Files'
 		| 'Machines'
 		| 'Threads'
-		| 'In messages'
 		| 'Previews'
 		| 'Actions'
-		| 'Access';
+		| 'Access'
+		| 'Find'
+		| 'More threads';
 
 	interface PaletteItem {
 		id: string;
 		group: PaletteGroup;
 		title: string;
 		subtitle?: string;
-		/** A message excerpt with the matched words marked; replaces the subtitle. */
-		snippet?: HighlightSegment[];
 		meta?: string;
 		keywords?: string;
 		shortcut?: string;
@@ -50,6 +62,12 @@
 		icon?: IconName;
 		searchOnly?: boolean;
 		isMachineWake?: boolean;
+		/** Set on a thread's row, which matches by its words and not letter by letter. */
+		thread?: ThreadSummary;
+		/** For a subagent's row, the thread that started it. */
+		parentTitle?: string;
+		/** Runs with the palette open, because its answer shows here. */
+		staysOpen?: boolean;
 		run: () => void | Promise<void>;
 	}
 
@@ -75,12 +93,20 @@
 	const SEARCH_GROUP_ORDER: readonly PaletteGroup[] = [
 		'Machines',
 		'Threads',
-		'In messages',
 		'Files',
 		'Actions',
 		'Previews',
-		'Access'
+		'Access',
+		'Find',
+		// These arrive last, so they go last: a late row moves none that is on screen.
+		'More threads'
 	];
+
+	/** Groups that need no name over them, only a line between them and the rest. */
+	const UNTITLED_GROUPS: readonly PaletteGroup[] = ['Find', 'More threads'];
+	const FIND_ITEM_ID = 'find:description';
+	const THREADS_SHOWN = 8;
+	const DONE_THREADS_KEPT = 3;
 
 	function machineRank(m: Machine, activeSlug: string): number {
 		const isStopped = m.state === 'stopped' || m.state === 'destroyed';
@@ -117,14 +143,20 @@
 	let query = $state<string>('');
 	let fileResults = $state<string[]>([]);
 	let messageHits = $state.raw<ThreadSearchResult[]>([]);
+	/** The query those hits answer; under another one they stay off the list. */
+	let messageHitsFor = $state<string>('');
 	let messageSearchNote = $state<string>('');
-	let selectedIndex = $state<number>(0);
+	/** The row Enter runs, by its id: rows that arrive later cannot take its place. */
+	let selectedItemId = $state<string | null>(null);
+	const finder = new ThreadFinder();
 	let noMatchAttempted = $state<boolean>(false);
 	let hostTick = $state<number>(0);
 	let inputEl: HTMLInputElement | undefined = $state();
 	let listEl: HTMLDivElement | undefined = $state();
 	let hasBottomOverflow = $state<boolean>(false);
 	let previouslyFocusedEl: HTMLElement | null = null;
+
+	onDestroy(() => finder.cancel());
 
 	$effect(() => {
 		return subscribeWorkspaceHost(() => {
@@ -310,6 +342,8 @@
 							: th.status === 'working' && !restTag
 								? 'busy'
 								: 'none',
+				thread: th,
+				parentTitle: isSub ? `subagent ${parentTitle}` : undefined,
 				icon:
 					restTag === 'Frozen' || th.status === 'needs_you' || (th.status === 'working' && !restTag)
 						? undefined
@@ -733,6 +767,91 @@
 		return qi === q.length ? score : 0;
 	}
 
+	/** A thread found in its conversation, or saved from a machine that is stopped. */
+	function contentHitItem(hit: ThreadSearchResult, searched: string): PaletteItem | null {
+		const match = proseMatchOf(hit);
+		if (!match && !hit.title_match) return null;
+		const { machine, id, title, updated_at: updatedAt } = hit.thread;
+		const restLabel = restingHitLabel(hit);
+		return {
+			id: `thread:${machine}:${id}`,
+			group: 'More threads',
+			title: cleanThreadTitle(title),
+			subtitle: [machine, restLabel].filter(Boolean).join(' · '),
+			meta: formatRelative(updatedAt, workspaceStore.nowMs),
+			tone:
+				restLabel === 'Frozen'
+					? 'ice'
+					: restLabel === 'Paused'
+						? 'paused'
+						: restLabel === 'Stopped'
+							? 'stopped'
+							: 'none',
+			icon: 'message',
+			run: () =>
+				match
+					? workspaceStore.jumpToThreadSearchMatch(machine, id, {
+							query: searched,
+							turnId: match.turn_id,
+							stepId: match.step_id
+						})
+					: workspaceStore.selectThread(machine, id)
+		};
+	}
+
+	/** Find by description: the offer, then the search under way, then its answer. */
+	function findItems(description: string, noThreads: boolean): PaletteItem[] {
+		const run = finder.run;
+		if (!run) {
+			if (!noThreads && description.split(/\s+/).length < 4) return [];
+			return [
+				{
+					id: FIND_ITEM_ID,
+					group: 'Find',
+					title: 'Find by description',
+					icon: 'search',
+					staysOpen: true,
+					run: () => finder.start(description)
+				}
+			];
+		}
+		if (run.looking) {
+			return [
+				{
+					id: FIND_ITEM_ID,
+					group: 'Find',
+					title: 'Looking…',
+					tone: 'busy',
+					staysOpen: true,
+					run: () => {}
+				}
+			];
+		}
+		if (run.found.length === 0) {
+			return [
+				{
+					id: FIND_ITEM_ID,
+					group: 'Find',
+					title: 'Search messages',
+					subtitle: 'No thread fits that description.',
+					shortcut: formatShortcut('⌘⇧F'),
+					icon: 'search',
+					run: () => workspaceStore.openGlobalSearch(description)
+				}
+			];
+		}
+		return run.found.map(({ thread, opening }, i) => ({
+			// The first answer takes the id of the row that asked, so it is the one selected.
+			id: i === 0 ? FIND_ITEM_ID : `found:${thread.machine}:${thread.id}`,
+			group: 'Find' as const,
+			title: cleanThreadTitle(thread.title),
+			subtitle: opening || thread.machine,
+			meta: formatRelative(thread.updated_at, workspaceStore.nowMs),
+			icon: 'message' as const,
+			run: () => workspaceStore.selectThread(thread.machine, thread.id)
+		}));
+	}
+
 	const groupedResults = $derived.by(() => {
 		const trimmed = query.trim();
 		const isAtFileQuery = trimmed.startsWith('@');
@@ -741,10 +860,11 @@
 			Files: [],
 			Machines: [],
 			Threads: [],
-			'In messages': [],
 			Previews: [],
 			Actions: [],
-			Access: []
+			Access: [],
+			Find: [],
+			'More threads': []
 		};
 
 		if (trimmed && fileResults.length > 0 && (isAtFileQuery || trimmed.length >= 2)) {
@@ -765,63 +885,19 @@
 			}
 		}
 
-		if (!isAtFileQuery && trimmed.length >= 2) {
-			const listedThreadKeys = new Set(workspaceStore.threads.map((t) => `${t.machine}:${t.id}`));
-			messageHits.forEach((hit, idx) => {
-				const restLabel = restingHitLabel(hit);
-				const tone: PaletteItem['tone'] =
-					restLabel === 'Frozen'
-						? 'ice'
-						: restLabel === 'Paused'
-							? 'paused'
-							: restLabel === 'Stopped'
-								? 'stopped'
-								: 'none';
-				const match = hit.matches.find((m) => m.source !== 'title');
-				if (!match) {
-					const key = `${hit.thread.machine}:${hit.thread.id}`;
-					if (!hit.title_match || listedThreadKeys.has(key)) return;
-					byGroup.Threads.push({
-						score: 200 - idx,
-						item: {
-							id: `stopped-thr:${key}`,
-							group: 'Threads',
-							title: cleanThreadTitle(hit.thread.title),
-							subtitle: [hit.thread.machine, restLabel].filter(Boolean).join(' · '),
-							tone,
-							icon: 'message',
-							run: () => workspaceStore.selectThread(hit.thread.machine, hit.thread.id)
-						}
-					});
-					return;
-				}
-				const matchesText = hit.match_count > 1 ? `${hit.match_count} matches` : '';
-				byGroup['In messages'].push({
-					score: 100 - idx,
-					item: {
-						id: `msg:${hit.thread.machine}:${hit.thread.id}`,
-						group: 'In messages',
-						title: cleanThreadTitle(hit.thread.title),
-						snippet: compactSnippetSegments(match.snippet, match.match_start, match.match_end, 12),
-						meta: [restLabel, matchesText].filter(Boolean).join(' · ') || undefined,
-						tone,
-						icon: 'message',
-						run: () =>
-							workspaceStore.jumpToThreadSearchMatch(hit.thread.machine, hit.thread.id, {
-								query: trimmed,
-								turnId: match.turn_id,
-								stepId: match.step_id
-							})
-					}
-				});
-			});
-		}
-
+		const threadHits: (RankedThread & { item: PaletteItem })[] = [];
 		if (!isAtFileQuery) {
 			for (const item of allItems) {
 				if (!trimmed) {
 					if (item.searchOnly) continue;
 					byGroup[item.group].push({ item, score: 1 });
+					continue;
+				}
+				if (item.thread) {
+					const hit = matchThreadQuery(item.thread, trimmed, { groupName: item.parentTitle });
+					if (hit.matched) {
+						threadHits.push({ item, thread: item.thread, score: hit.score });
+					}
 					continue;
 				}
 				const titleScore = fuzzyScore(trimmed, item.title) * 2;
@@ -831,6 +907,21 @@
 				if (best > 0) {
 					byGroup[item.group].push({ item, score: best });
 				}
+			}
+		}
+
+		threadHits.sort(compareThreadMatches);
+		const threadsPicked = pickWithDoneReserve(threadHits, THREADS_SHOWN, DONE_THREADS_KEPT);
+		if (trimmed) byGroup.Threads = threadsPicked;
+
+		if (!isAtFileQuery && trimmed.length >= 2) {
+			for (const item of findItems(trimmed, threadHits.length === 0)) {
+				byGroup.Find.push({ item, score: 0 });
+			}
+			const listed = new Set(threadsPicked.map((hit) => hit.item.id));
+			for (const hit of messageHitsFor === trimmed ? messageHits : []) {
+				const item = contentHitItem(hit, trimmed);
+				if (item && !listed.has(item.id)) byGroup['More threads'].push({ item, score: 0 });
 			}
 		}
 
@@ -844,7 +935,8 @@
 		for (const group of order) {
 			const bucket = byGroup[group];
 			if (bucket.length === 0) continue;
-			if (trimmed) {
+			// Threads and what follows them come in their own order.
+			if (trimmed && group !== 'Threads' && !UNTITLED_GROUPS.includes(group)) {
 				bucket.sort((a, b) => b.score - a.score);
 			}
 
@@ -872,8 +964,8 @@
 					group === 'Machines'
 							? 6
 							: group === 'Threads'
-								? 8
-								: group === 'Files' || group === 'In messages'
+								? THREADS_SHOWN
+								: group === 'Files' || group === 'More threads'
 									? 6
 									: 4;
 				picked = bucket.slice(0, cap).map((entry) => entry.item);
@@ -885,7 +977,9 @@
 					? 'Active machines'
 					: !trimmed && group === 'Threads'
 						? 'Recent threads'
-						: group;
+						: UNTITLED_GROUPS.includes(group)
+							? ''
+							: group;
 			sections.push({ group, label, items: picked });
 		}
 
@@ -893,6 +987,16 @@
 	});
 
 	const flatItems = $derived(groupedResults.flatMap((s) => s.items));
+	const selectedItem = $derived(
+		flatItems.find((item) => item.id === selectedItemId) ?? flatItems[0]
+	);
+
+	function moveSelection(step: 1 | -1): void {
+		if (flatItems.length === 0) return;
+		const at = flatItems.indexOf(selectedItem);
+		selectedItemId = flatItems[(at + step + flatItems.length) % flatItems.length].id;
+		scrollSelectedIntoView();
+	}
 
 	function close(restoreFocus = true): void {
 		workspaceStore.paletteOpen = false;
@@ -908,6 +1012,11 @@
 	}
 
 	function executeItem(item: PaletteItem): void {
+		if (item.staysOpen) {
+			selectedItemId = item.id;
+			void item.run();
+			return;
+		}
 		close(false);
 		void item.run();
 	}
@@ -921,23 +1030,18 @@
 		}
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
-			if (flatItems.length === 0) return;
-			selectedIndex = (selectedIndex + 1) % flatItems.length;
-			scrollSelectedIntoView();
+			moveSelection(1);
 			return;
 		}
 		if (e.key === 'ArrowUp') {
 			e.preventDefault();
-			if (flatItems.length === 0) return;
-			selectedIndex = (selectedIndex - 1 + flatItems.length) % flatItems.length;
-			scrollSelectedIntoView();
+			moveSelection(-1);
 			return;
 		}
 		if (e.key === 'Enter') {
 			e.preventDefault();
-			const picked = flatItems[selectedIndex];
-			if (picked) {
-				executeItem(picked);
+			if (selectedItem) {
+				executeItem(selectedItem);
 			} else {
 				noMatchAttempted = true;
 				inputEl?.focus({ preventScroll: true });
@@ -961,7 +1065,7 @@
 			query = '';
 			fileResults = [];
 			messageHits = [];
-			selectedIndex = 0;
+			selectedItemId = null;
 			noMatchAttempted = false;
 			requestAnimationFrame(() => {
 				inputEl?.focus();
@@ -1042,10 +1146,11 @@
 		}
 		const controller = new AbortController();
 		const timer = setTimeout(() => {
-			void searchAllThreads({ q: trimmed, limit: 6 }, controller.signal)
+			void searchAllThreads({ q: trimmed, limit: 6, snippets: false }, controller.signal)
 				.then((res) => {
 					if (!controller.signal.aborted) {
 						messageHits = res.results;
+						messageHitsFor = trimmed;
 						messageSearchNote = restingSearchNote(res);
 					}
 				})
@@ -1063,15 +1168,18 @@
 	});
 
 	$effect(() => {
-		const _q = query;
-		void _q;
-		selectedIndex = 0;
+		void query;
+		void workspaceStore.paletteOpen;
+		selectedItemId = null;
 		noMatchAttempted = false;
+		untrack(() => finder.cancel());
 	});
 
+	// The first row is the choice until the person moves it, and stays the choice when a
+	// file or a thread that arrives later goes above it.
 	$effect(() => {
-		if (selectedIndex >= flatItems.length && flatItems.length > 0) {
-			selectedIndex = flatItems.length - 1;
+		if (!flatItems.some((item) => item.id === selectedItemId)) {
+			selectedItemId = flatItems[0]?.id ?? null;
 		}
 	});
 
@@ -1178,12 +1286,15 @@
 								: 'No matching results.'}
 						</div>
 					{:else}
-						{#each groupedResults as section (section.group)}
+						{#each groupedResults as section, sectionIdx (section.group)}
 							<div class="ws-palette-group">
-								<div class="ws-palette-group-title">{section.label}</div>
+								{#if section.label}
+									<div class="ws-palette-group-title">{section.label}</div>
+								{:else if sectionIdx > 0}
+									<div class="ws-palette-hairline"></div>
+								{/if}
 								{#each section.items as item (item.id)}
-									{@const flatIdx = flatItems.indexOf(item)}
-									{@const isSelected = flatIdx === selectedIndex}
+									{@const isSelected = item === selectedItem}
 									<button
 										type="button"
 										role="option"
@@ -1192,8 +1303,8 @@
 										aria-selected={isSelected}
 										data-selected={isSelected ? 'true' : undefined}
 										onpointermove={(e) => {
-											if (e.pointerType === 'mouse' && selectedIndex !== flatIdx) {
-												selectedIndex = flatIdx;
+											if (e.pointerType === 'mouse' && selectedItemId !== item.id) {
+												selectedItemId = item.id;
 											}
 										}}
 										onclick={() => executeItem(item)}
@@ -1222,13 +1333,7 @@
 
 										<span class="ws-palette-text">
 											<span class="ws-palette-title">{item.title}</span>
-											{#if item.snippet}
-												<span class="ws-palette-sub">
-													{#each item.snippet as part, i (i)}
-														{#if part.match}<mark class="ws-find-mark">{part.text}</mark>{:else}{part.text}{/if}
-													{/each}
-												</span>
-											{:else if item.subtitle}
+											{#if item.subtitle}
 												<span class="ws-palette-sub">{item.subtitle}</span>
 											{/if}
 										</span>
@@ -1391,6 +1496,12 @@
 
 	.ws-palette-group {
 		margin-bottom: 4px;
+	}
+
+	.ws-palette-hairline {
+		height: 1px;
+		margin: 6px 10px;
+		background: var(--hk-hairline);
 	}
 
 	.ws-palette-group:last-child {

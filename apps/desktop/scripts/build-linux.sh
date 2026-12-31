@@ -18,10 +18,16 @@ echo "==> Building Electron main + preload and apps/web static renderer"
 (cd "${DESKTOP_DIR}" && NODE_ENV=production npm run build)
 
 echo "==> Staging portable Linux bundle at ${STAGE_DIR}"
+ELECTRON_DIST="${DESKTOP_DIR}/node_modules/electron/dist"
+if [ ! -f "${ELECTRON_DIST}/electron" ] || [ ! -f "${ELECTRON_DIST}/libffmpeg.so" ]; then
+  echo "build-linux: missing Linux Electron runtime in ${ELECTRON_DIST}" >&2
+  echo "Run 'npm --prefix apps/desktop ci' on Linux before building the Linux bundle." >&2
+  exit 1
+fi
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/resources/app" "${STAGE_DIR}/resources/bin"
 
-cp -a "${DESKTOP_DIR}/node_modules/electron/dist/." "${STAGE_DIR}/"
+cp -a "${ELECTRON_DIST}/." "${STAGE_DIR}/"
 mv "${STAGE_DIR}/electron" "${STAGE_DIR}/repose-desktop-bin"
 # default_app.asar is the app Electron starts when it finds none. This bundle
 # ships resources/app, so nothing reads it, and an installed 0.1.4 or 0.1.5

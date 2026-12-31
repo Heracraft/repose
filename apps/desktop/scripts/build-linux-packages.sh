@@ -45,5 +45,13 @@ echo "==> Packaging ${DEB_OUT}"
 echo "==> Packaging ${RPM_OUT}"
 (cd "${NFPM_DIR}" && REPOSE_DESKTOP_VERSION="${VERSION}" NFPM_ARCH="${NFPM_ARCH}" nfpm package --config nfpm.yaml --packager rpm --target "${RPM_OUT}")
 
+echo "==> Verifying .deb and .rpm packages"
+node "${SCRIPT_DIR}/check-linux-packages.mjs" \
+  --deb "${DEB_OUT}" \
+  --rpm "${RPM_OUT}" \
+  --version "${VERSION}" \
+  --deb-arch "${DEB_ARCH}" \
+  --rpm-arch "${RPM_ARCH}"
+
 echo "==> Linux packages ready:"
 ls -lh "${OUT_DIR}/repose-desktop-linux-"*.tar.gz "${DEB_OUT}" "${RPM_OUT}"

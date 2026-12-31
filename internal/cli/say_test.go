@@ -108,6 +108,35 @@ func TestSayWithNoAgentOrNoMachine(t *testing.T) {
 	}
 }
 
+// I-2782: when a headless trigger run is working and no interactive agent
+// exists, repose say prints the actionable headless trigger refusal directly.
+func TestSayWhileHeadlessTriggerWorking(t *testing.T) {
+	e, p, fake, out := sayTestEnv(t)
+	fake.SetSayAgents()
+	fake.SetHeadlessMinBase("2026.12.05")
+	fake.SetBaseVersion(p.ID, "2026.12.10")
+	headless := true
+	if _, err := e.Client.PutTrigger(context.Background(), p.ID, TriggerInput{
+		Name: "ops-worker", Kind: "schedule", Spec: "daily 03:00", Headless: &headless,
+	}); err != nil {
+		t.Fatalf("add trigger: %v", err)
+	}
+	fake.AddTriggerRun(p.ID, "ops-worker", fakeapi.FakeTriggerRun{
+		Source: "hand", State: "working", Window: "t-ops-worker",
+	})
+	err := SayCmd(context.Background(), e, p.Name, "", "status?")
+	if err == nil {
+		t.Fatal("expected refusal while headless trigger is working")
+	}
+	want := "Trigger ops-worker is running headless (one-shot) and takes no messages. Fire a new trigger run, or start an interactive agent session to message it."
+	if err.Error() != want {
+		t.Fatalf("err = %q, want %q", err.Error(), want)
+	}
+	if out.buf.Len() != 0 {
+		t.Fatalf("unexpected stdout: %q", out.buf.String())
+	}
+}
+
 // TestSayToAnAgentAtItsDialog (ENG-232, I-1764): the machine typed
 // nothing because the Enter would have answered the agent's dialog, and
 // the sender reads the machine's sentence as one line, with no code.

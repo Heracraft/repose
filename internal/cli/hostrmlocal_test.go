@@ -130,7 +130,7 @@ func TestHostRmLocalNamesTheWayOutOfTheWedge(t *testing.T) {
 		t.Errorf("the question did not count the machines:\n%s", asked)
 	}
 	said := errOut.String()
-	for _, w := range []string{"mac-park3 is still on your account", "with 2 machines that no longer have a host.", "repose host rm mac-park3", "once it reports not answering"} {
+	for _, w := range []string{"mac-park3 is still on your account", "with 2 machines that no longer have a host.", "repose host rm mac-park3 --force"} {
 		if !strings.Contains(said, w) {
 			t.Errorf("after the removal, nothing says %q:\n%s", w, said)
 		}
@@ -284,5 +284,61 @@ func TestHostAddStopsMachinesARemovalLeftRunning(t *testing.T) {
 	}
 	if len(m.jobs) != 0 {
 		t.Fatalf("leftover machines still loaded after host add: %v", m.jobs)
+	}
+}
+
+// I-2773: Mac uninstall reports step-by-step progress (stopping hostd,
+// stopping machines, removing machine disks, snapshots, base image, and
+// repose files) instead of hanging silently on `rm -rf`.
+func TestMacHostRemoveReportsProgress(t *testing.T) {
+	e, _, m := newD2Mac(t)
+	var errOut strings.Builder
+	e.ErrOut = &errOut
+
+	for _, dir := range []string{
+		filepath.Join(macHostPaths.Guests(), "g1"),
+		filepath.Join(macHostPaths.Guests(), "g2"),
+		filepath.Join(macHostPaths.Snapshots(), "s1"),
+		filepath.Join(macHostPaths.Snapshots(), "s2"),
+		filepath.Join(macHostPaths.Snapshots(), "s3"),
+		macHostPaths.Base(),
+	} {
+		if err := os.MkdirAll(m.mapped(dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(m.mapped(macHostPaths.Record()), []byte(`{"host":"mac-mini","user":"dev","uid":501}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs = map[string]bool{
+		"gui/501/" + machost.GuestPrefix + "g1": true,
+		"gui/501/" + machost.GuestPrefix + "g2": true,
+	}
+
+	if err := HostRmLocalCmd(context.Background(), e, true, nil); err != nil {
+		t.Fatalf("rm --local: %v", err)
+	}
+	out := errOut.String()
+	for _, want := range []string{
+		"Stopping hostd",
+		"Stopping 2 machines",
+		"Removing 2 machine disks",
+		"Removing 3 snapshots",
+		"Removing Ubuntu base image",
+		"Removing repose files",
+		"Removed repose from this Mac.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress output missing %q:\n%s", want, out)
+		}
+	}
+	for _, removed := range []string{
+		"/bin/rm -rf " + filepath.Join(macHostPaths.Guests(), "g1"),
+		"/bin/rm -rf " + filepath.Join(macHostPaths.Guests(), "g2"),
+		"/bin/rm -rf " + filepath.Join(macHostPaths.Snapshots(), "s1"),
+	} {
+		if !m.sudoed(removed) {
+			t.Errorf("expected per-entry removal %q in sudo calls: %v", removed, m.sudo)
+		}
 	}
 }

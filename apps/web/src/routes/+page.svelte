@@ -41,9 +41,9 @@
 	});
 
 	// The tab's title and the search and share description, one string each.
-	const TITLE = 'repose: the agentic development environment';
+	const TITLE = 'repose: cloud or self-hosted dev environments for Claude Code and Codex';
 	const DESCRIPTION =
-		'Run Claude Code, Codex, Antigravity, opencode and pi in isolated Linux microVMs with scoped cloud grants, webhooks and schedules. On our cloud, your Mac mini or your x86 server.';
+		'Cloud or self-hosted dev environments for Claude Code, Codex, and other agents. Isolated Linux VMs with scoped cloud access, webhooks, and schedules.';
 
 	let startMode = $state<'cloud' | 'own'>('cloud');
 
@@ -109,12 +109,14 @@
 		     under them from rule to rule: the product's three facets in one
 		     composition (UnifiedStage.svelte). -->
 		<div class="lh-head">
-			<h1 class="hk-h1 lh-title" id="hero-h">The full-stack agentic development environment</h1>
+			<h1 class="hk-h1 lh-title" id="hero-h">
+				Dev environments for coding agents, cloud or self-hosted
+			</h1>
 			<div class="lh-row">
 				<p class="hk-lead lh-lead">
-					Run your agents in isolated Linux microVMs, approve scoped, short-lived cloud access, and
-					start them on schedules or webhooks. You get all of it in one package to self-host, run
-					on your Mac mini or x86 server, or use on our cloud.
+					Run Claude Code, Codex, and your other agents in isolated Linux VMs on our cloud, your x86
+					server, or a Mac mini. Approve scoped cloud access, trigger runs from webhooks or
+					schedules, and attach from desktop, phone, or SSH.
 				</p>
 				<div class="lh-act">
 					<div class="hero-btns">

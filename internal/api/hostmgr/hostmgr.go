@@ -1130,6 +1130,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetWorkspaceBinary"
 	case *hostdv1.Command_SetLayer:
 		return "SetLayer"
+	case *hostdv1.Command_SetAgentPacks:
+		return "SetAgentPacks"
 	case *hostdv1.Command_PrefetchBase:
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:

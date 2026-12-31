@@ -79,6 +79,7 @@ func runJSON(r *triggers.Run) map[string]any {
 		"trigger":         r.TriggerName,
 		"source":          r.Source,
 		"state":           triggers.Shown(r.State),
+		"headless":        r.Headless,
 		"payload_bytes":   r.PayloadBytes,
 		"payload_kept":    r.PayloadKept(),
 		"started_machine": r.StartedMachine,

@@ -1,12 +1,28 @@
-import { workspaceThreadIndexDb } from './threadIndexDb';
-import type { AttachmentRef, ThreadDetail, ThreadSummary, ToolStep, Turn } from './types';
+import { workspaceThreadIndexDb, workspaceThreadOpenDb } from './threadIndexDb';
+import { isWhole, withTurnText } from './threadOpen';
+import type {
+	AttachmentRef,
+	ThreadDetail,
+	ThreadDigest,
+	ThreadSummary,
+	ToolStep,
+	Turn
+} from './types';
 
 const STORAGE_KEY = 'repose.ws.threadCache.v1';
+const DIGESTS_STORAGE_KEY = 'repose.ws.threadDigests.v1';
+const FINDER_EXCLUDED_STORAGE_KEY = 'repose.ws.finderExcludedMachines.v1';
 const CACHE_VERSION = 1;
-const MAX_MEMORY_THREADS = 24;
-const MAX_MEMORY_BYTES = 10 * 1024 * 1024; // 10 MiB soft budget
+const MAX_MEMORY_THREADS = 64;
+const MAX_MEMORY_BYTES = 32 * 1024 * 1024; // 32 MiB soft budget
 const MAX_CACHED_MACHINES = 32;
-const MAX_SUMMARIES_PER_MACHINE = 50;
+const MAX_SUMMARIES_PER_MACHINE = 200;
+/** What each machine keeps when the browser's storage is full. */
+const MAX_SUMMARIES_PER_MACHINE_LOW_STORAGE = 50;
+const MAX_DIGESTS = 1000;
+const MAX_DIGEST_OPENING_CHARS = 280;
+const MAX_DIGEST_LAST_CHARS = 160;
+const MAX_DIGEST_FILES = 12;
 const MAX_PERSISTED_PREVIEWS = 12;
 const SUMMARY_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 const PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
@@ -146,19 +162,64 @@ function compactDetailForStorage(detail: ThreadDetail): ThreadDetail {
 					attachments: Array.isArray(q.attachments) ? q.attachments.map(compactAttachment) : undefined
 				}))
 			: [],
-		pending_approvals: []
+		pending_approvals: [],
+		// A clipped copy is not the turns that a mark names.
+		light: undefined
 	};
 }
 
-function capSummaries(threads: readonly ThreadSummary[]): ThreadSummary[] {
-	if (threads.length <= MAX_SUMMARIES_PER_MACHINE) {
+function capSummaries(
+	threads: readonly ThreadSummary[],
+	max = MAX_SUMMARIES_PER_MACHINE
+): ThreadSummary[] {
+	if (threads.length <= max) {
 		return [...threads];
 	}
 	const sorted = [...threads].sort((a, b) => {
 		if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
 		return (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0);
 	});
-	return sorted.slice(0, MAX_SUMMARIES_PER_MACHINE);
+	return sorted.slice(0, max);
+}
+
+function digestLine(text: string | undefined, max: number): string {
+	return clipText((text ?? '').slice(0, max * 4).replace(/\s+/g, ' ').trim(), max);
+}
+
+function compactDigest(digest: ThreadDigest): ThreadDigest {
+	return {
+		machine: digest.machine,
+		id: digest.id,
+		title: digest.title ?? '',
+		settled: Boolean(digest.settled),
+		updated_at: digest.updated_at ?? '',
+		opening_prompt: digestLine(digest.opening_prompt, MAX_DIGEST_OPENING_CHARS),
+		last_prompt: digestLine(digest.last_prompt, MAX_DIGEST_LAST_CHARS),
+		edited_files: Array.isArray(digest.edited_files)
+			? digest.edited_files.filter((f) => typeof f === 'string').slice(0, MAX_DIGEST_FILES)
+			: []
+	};
+}
+
+/** The digest of a thread this browser holds in full; the files it edited last come first. */
+export function digestFromDetail(detail: ThreadDetail): ThreadDigest {
+	const turns = Array.isArray(detail.turns) ? detail.turns : [];
+	const prompts = turns.filter((t) => t.prompt?.trim());
+	const files = new Set<string>();
+	for (let i = turns.length - 1; i >= 0 && files.size < MAX_DIGEST_FILES; i -= 1) {
+		for (const file of turns[i].edited_files ?? []) files.add(file);
+	}
+	return compactDigest({
+		machine: detail.machine,
+		id: detail.id,
+		title: detail.title,
+		settled: Boolean(detail.settled),
+		updated_at: detail.updated_at,
+		// A clipped copy starts at a later turn and does not know how the thread opened.
+		opening_prompt: (turns[0]?.index ?? 0) > 0 ? '' : (prompts[0]?.prompt ?? ''),
+		last_prompt: prompts[prompts.length - 1]?.prompt ?? '',
+		edited_files: Array.from(files)
+	});
 }
 
 /**
@@ -245,6 +306,9 @@ export function isThreadDetailEquivalent(
 		a.can_compact !== b.can_compact ||
 		a.compact_focus !== b.compact_focus ||
 		a.turns.length !== b.turns.length ||
+		// The mark names every settled turn by its content.
+		a.light?.mark.h !== b.light?.mark.h ||
+		a.turns.filter((t) => t.stub).length !== b.turns.filter((t) => t.stub).length ||
 		a.queue.length !== b.queue.length ||
 		a.pending_approvals.length !== b.pending_approvals.length
 	) {
@@ -330,6 +394,9 @@ export class WorkspaceThreadCache {
 	#memoryBytes = 0;
 	#summariesByMachine = new Map<string, PersistedMachineBucket>();
 	#previews = new Map<string, PersistedPreviewEntry>();
+	/** Least recently updated first. */
+	#digests = new Map<string, ThreadDigest>();
+	#digestsDirty = false;
 	#hydrated = false;
 	#persistTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -337,6 +404,7 @@ export class WorkspaceThreadCache {
 		if (this.#hydrated) return;
 		this.#hydrated = true;
 		if (!hasStorage()) return;
+		this.#hydrateDigests();
 		try {
 			const raw = localStorage.getItem(STORAGE_KEY);
 			if (!raw) return;
@@ -365,6 +433,67 @@ export class WorkspaceThreadCache {
 		} catch {
 			// Ignore corrupt storage or privacy mode errors.
 		}
+	}
+
+	#hydrateDigests(): void {
+		try {
+			const raw = localStorage.getItem(DIGESTS_STORAGE_KEY);
+			const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+			if (!Array.isArray(parsed)) return;
+			for (const item of parsed as Partial<ThreadDigest>[]) {
+				if (!item || typeof item.machine !== 'string' || typeof item.id !== 'string') continue;
+				this.#digests.set(cacheKey(item.machine, item.id), compactDigest(item as ThreadDigest));
+			}
+		} catch {
+			// Ignore corrupt storage or privacy mode errors.
+		}
+	}
+
+	getDigest(machine: string, threadId: string): ThreadDigest | undefined {
+		this.hydrate();
+		return this.#digests.get(cacheKey(machine, threadId));
+	}
+
+	/** Stores digests a machine sent, or one derived from a thread this browser opened. */
+	saveDigests(digests: readonly ThreadDigest[]): void {
+		this.hydrate();
+		let changed = false;
+		for (const digest of digests) {
+			if (!digest?.machine || !digest.id) continue;
+			const key = cacheKey(digest.machine, digest.id);
+			const prev = this.#digests.get(key);
+			const next = compactDigest(digest);
+			if (prev) {
+				next.opening_prompt ||= prev.opening_prompt;
+				if ((Date.parse(next.updated_at) || 0) < (Date.parse(prev.updated_at) || 0)) continue;
+				if (JSON.stringify(prev) === JSON.stringify(next)) continue;
+				this.#digests.delete(key);
+			}
+			this.#digests.set(key, next);
+			changed = true;
+		}
+		if (!changed) return;
+		if (this.#digests.size > MAX_DIGESTS) {
+			const oldest = Array.from(this.#digests.entries()).sort(
+				(a, b) => (Date.parse(a[1].updated_at) || 0) - (Date.parse(b[1].updated_at) || 0)
+			);
+			for (const [key] of oldest.slice(0, this.#digests.size - MAX_DIGESTS)) {
+				this.#digests.delete(key);
+			}
+		}
+		this.#digestsDirty = true;
+		this.#schedulePersist();
+	}
+
+	#dropDigests(gone: (digest: ThreadDigest) => boolean): boolean {
+		let dropped = false;
+		for (const [key, digest] of Array.from(this.#digests.entries())) {
+			if (!gone(digest)) continue;
+			this.#digests.delete(key);
+			dropped = true;
+		}
+		if (dropped) this.#digestsDirty = true;
+		return dropped;
 	}
 
 	getMachineSummaries(machine: string, opts?: { resting?: boolean }): ThreadSummary[] {
@@ -440,7 +569,10 @@ export class WorkspaceThreadCache {
 				this.#previews.delete(key);
 			}
 		}
+		const listedIds = new Set(threads.filter((t) => t.machine === machine).map((t) => t.id));
+		this.#dropDigests((d) => d.machine === machine && !listedIds.has(d.id));
 		void workspaceThreadIndexDb.reconcileMachine(machine, liveIds);
+		void workspaceThreadOpenDb.reconcileMachine(machine, liveIds);
 		this.#enforceMachineCap();
 		this.#schedulePersist();
 	}
@@ -465,7 +597,9 @@ export class WorkspaceThreadCache {
 		const key = cacheKey(machine, threadId);
 		this.#deleteMemoryKey(key);
 		this.#previews.delete(key);
+		this.#dropDigests((d) => d.machine === machine && d.id === threadId);
 		void workspaceThreadIndexDb.deleteThread(machine, threadId);
+		void workspaceThreadOpenDb.deleteThread(machine, threadId);
 		const bucket = this.#summariesByMachine.get(machine);
 		if (bucket) {
 			const next = bucket.threads.filter((t) => t.id !== threadId);
@@ -500,10 +634,12 @@ export class WorkspaceThreadCache {
 				changed = true;
 			}
 		}
+		if (this.#dropDigests((d) => !validSlugs.has(d.machine))) changed = true;
 		if (changed) {
 			this.#schedulePersist();
 		}
 		void workspaceThreadIndexDb.pruneMachines(validSlugs);
+		void workspaceThreadOpenDb.pruneMachines(validSlugs);
 	}
 
 	getDetail(machine: string, threadId: string): CachedThreadLookup | undefined {
@@ -561,7 +697,11 @@ export class WorkspaceThreadCache {
 				if (!oldest) break;
 				this.#previews.delete(oldest);
 			}
-			workspaceThreadIndexDb.schedulePut(detail);
+			// Search needs each word; opening needs each turn. A light thread is saved for
+			// opening, and one with all its text for search.
+			if (detail.light) workspaceThreadOpenDb.schedulePut(detail);
+			if (isWhole(detail)) workspaceThreadIndexDb.schedulePut(detail);
+			this.saveDigests([digestFromDetail(detail)]);
 			this.#schedulePersist();
 		}
 	}
@@ -571,6 +711,8 @@ export class WorkspaceThreadCache {
 	 * previews, or the deeper browser IndexedDB store.
 	 */
 	async getDetailAsync(machine: string, threadId: string): Promise<CachedThreadLookup | undefined> {
+		const open = await this.getOpenDetail(machine, threadId);
+		if (open) return open;
 		const sync = this.getDetail(machine, threadId);
 		if (sync) return sync;
 		const fromIdb = await workspaceThreadIndexDb.getThread(machine, threadId);
@@ -580,8 +722,33 @@ export class WorkspaceThreadCache {
 		return undefined;
 	}
 
+	/** The copy a thread opens from: from memory, or as this browser last saved it. */
+	async getOpenDetail(machine: string, threadId: string): Promise<CachedThreadLookup | undefined> {
+		if (!machine || !threadId) return undefined;
+		this.hydrate();
+		const mem = this.#memory.get(cacheKey(machine, threadId));
+		if (mem) return { detail: mem.detail, cachedAt: mem.cachedAt, source: 'memory' };
+		const saved = await workspaceThreadOpenDb.getThread(machine, threadId);
+		return saved ? { detail: saved, cachedAt: Date.now(), source: 'storage' } : undefined;
+	}
+
+	/** Saves a thread with all its text for search. What is on screen or in memory stays. */
+	saveWhole(detail: ThreadDetail): void {
+		if (detail.machine && detail.id) workspaceThreadIndexDb.schedulePut(detail);
+	}
+
+	/** The saved copy with step text, for a machine that cannot be asked. */
+	getWholeDetail(machine: string, threadId: string): Promise<ThreadDetail | undefined> {
+		return workspaceThreadIndexDb.getThread(machine, threadId);
+	}
+
+	/** threadId -> updatedAtMs of the threads that open from this browser. */
+	getOpenUpdatedAtMap(machine: string): Promise<Map<string, number>> {
+		return workspaceThreadOpenDb.getUpdatedAtByMachine(machine);
+	}
+
 	async flushIndexDb(): Promise<void> {
-		await workspaceThreadIndexDb.flushPending();
+		await Promise.all([workspaceThreadIndexDb.flushPending(), workspaceThreadOpenDb.flushPending()]);
 	}
 
 	getIndexedUpdatedAtMap(machine: string): Promise<Map<string, number>> {
@@ -611,9 +778,21 @@ export class WorkspaceThreadCache {
 			}
 		}
 		for (const [key, entry] of this.#memory.entries()) {
-			if (wanted.has(entry.detail.machine)) {
+			if (!wanted.has(entry.detail.machine)) continue;
+			const saved = byKey.get(key);
+			if (!saved || isWhole(entry.detail)) {
 				byKey.set(key, entry.detail);
+				continue;
 			}
+			// The copy in memory is newer, and the saved one has the long step text.
+			const had = new Map(saved.turns.map((t) => [t.id, t]));
+			byKey.set(key, {
+				...entry.detail,
+				turns: entry.detail.turns.map((t) => {
+					const whole = had.get(t.id);
+					return t.stub && whole ? whole : withTurnText(t, whole);
+				})
+			});
 		}
 		return Array.from(byKey.values());
 	}
@@ -625,10 +804,16 @@ export class WorkspaceThreadCache {
 		}
 		if (!hasStorage() || !this.#hydrated) return;
 
-		const buildPayload = (includePreviews: boolean): PersistedCacheEnvelope => {
+		const buildPayload = (
+			includePreviews: boolean,
+			maxSummaries = MAX_SUMMARIES_PER_MACHINE
+		): PersistedCacheEnvelope => {
 			const summariesByMachine: Record<string, PersistedMachineBucket> = {};
 			for (const [slug, bucket] of this.#summariesByMachine.entries()) {
-				summariesByMachine[slug] = bucket;
+				summariesByMachine[slug] =
+					bucket.threads.length > maxSummaries
+						? { ...bucket, threads: capSummaries(bucket.threads, maxSummaries) }
+						: bucket;
 			}
 			const previews: Record<string, PersistedPreviewEntry> = {};
 			if (includePreviews) {
@@ -638,17 +823,46 @@ export class WorkspaceThreadCache {
 			}
 			return { version: CACHE_VERSION, summariesByMachine, previews };
 		};
-
-		try {
-			localStorage.setItem(STORAGE_KEY, JSON.stringify(buildPayload(true)));
-		} catch {
-			// Quota exceeded: drop stored previews first so sidebar summaries survive.
+		const store = (payload: PersistedCacheEnvelope): boolean => {
 			try {
-				this.#previews.clear();
-				localStorage.setItem(STORAGE_KEY, JSON.stringify(buildPayload(false)));
+				localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+				return true;
 			} catch {
-				// Ignore privacy-mode or hard-quota errors.
+				return false;
 			}
+		};
+
+		// Quota exceeded: digests go first, then stored previews, then the older
+		// summaries, so the sidebar's rows survive.
+		if (!store(buildPayload(true))) {
+			this.#removeStored(DIGESTS_STORAGE_KEY);
+			if (!store(buildPayload(true))) {
+				this.#previews.clear();
+				if (!store(buildPayload(false))) {
+					store(buildPayload(false, MAX_SUMMARIES_PER_MACHINE_LOW_STORAGE));
+				}
+			}
+			return;
+		}
+		if (this.#digestsDirty) {
+			this.#digestsDirty = false;
+			try {
+				localStorage.setItem(
+					DIGESTS_STORAGE_KEY,
+					JSON.stringify(Array.from(this.#digests.values()))
+				);
+			} catch {
+				this.#removeStored(DIGESTS_STORAGE_KEY);
+			}
+		}
+	}
+
+	#removeStored(key: string): void {
+		if (!hasStorage()) return;
+		try {
+			localStorage.removeItem(key);
+		} catch {
+			// Ignore storage errors.
 		}
 	}
 
@@ -661,15 +875,14 @@ export class WorkspaceThreadCache {
 		this.#memoryBytes = 0;
 		this.#summariesByMachine.clear();
 		this.#previews.clear();
+		this.#digests.clear();
+		this.#digestsDirty = false;
 		this.#hydrated = false;
 		void workspaceThreadIndexDb.clear();
-		if (hasStorage()) {
-			try {
-				localStorage.removeItem(STORAGE_KEY);
-			} catch {
-				// Ignore storage errors.
-			}
-		}
+		void workspaceThreadOpenDb.clear();
+		this.#removeStored(STORAGE_KEY);
+		this.#removeStored(DIGESTS_STORAGE_KEY);
+		this.#removeStored(FINDER_EXCLUDED_STORAGE_KEY);
 	}
 
 	/**
@@ -678,7 +891,7 @@ export class WorkspaceThreadCache {
 	 */
 	async clearForSignOut(): Promise<void> {
 		this.clear();
-		await workspaceThreadIndexDb.clear();
+		await Promise.all([workspaceThreadIndexDb.clear(), workspaceThreadOpenDb.clear()]);
 	}
 
 	#deleteMemoryKey(key: string): void {
@@ -723,3 +936,30 @@ export class WorkspaceThreadCache {
 }
 
 export const workspaceThreadCache = new WorkspaceThreadCache();
+
+/**
+ * Machines whose threads stay out of Find by description. Their titles and
+ * prompts are never sent to the machine that runs the search. Empty unless the
+ * user excludes one; cleared at sign-out with the rest of the cache.
+ */
+export function getFinderExcludedMachines(): string[] {
+	if (!hasStorage()) return [];
+	try {
+		const parsed = JSON.parse(localStorage.getItem(FINDER_EXCLUDED_STORAGE_KEY) ?? '[]') as unknown;
+		return Array.isArray(parsed) ? parsed.filter((s): s is string => typeof s === 'string') : [];
+	} catch {
+		return [];
+	}
+}
+
+export function setFinderMachineExcluded(machine: string, excluded: boolean): void {
+	if (!hasStorage() || !machine) return;
+	const next = getFinderExcludedMachines().filter((slug) => slug !== machine);
+	if (excluded) next.push(machine);
+	try {
+		if (next.length === 0) localStorage.removeItem(FINDER_EXCLUDED_STORAGE_KEY);
+		else localStorage.setItem(FINDER_EXCLUDED_STORAGE_KEY, JSON.stringify(next));
+	} catch {
+		// Ignore privacy-mode or quota errors.
+	}
+}

@@ -209,6 +209,9 @@ type ToolStep struct {
 	// Compaction is set on a step whose Kind is "compaction"
 	// (docs/interfaces/workspace-compaction.md).
 	Compaction *Compaction `json:"compaction,omitempty"`
+	// Omitted is only on a step of a light view, whose long text stayed behind
+	// (docs/interfaces/workspace-thread-open.md). It is never saved.
+	Omitted *OmittedText `json:"omitted,omitempty"`
 }
 
 // CompactionState is where a context compaction stands.
@@ -271,26 +274,26 @@ type PeerOrigin struct {
 }
 
 type Turn struct {
-	ID            string           `json:"id"`
-	Index         int              `json:"index"`
-	Prompt        string           `json:"prompt"`
-	SystemNote    string           `json:"system_note,omitempty"`
-	PeerOrigin    *PeerOrigin      `json:"peer_origin,omitempty"`
-	CreatedAt     string           `json:"created_at"`
-	DurationMs    int64            `json:"duration_ms,omitempty"`
-	Steps         []ToolStep       `json:"steps"`
-	Blocks        []TurnBlock      `json:"blocks,omitempty"`
-	AssistantMD   string           `json:"assistant_md"`
-	Streaming     bool             `json:"streaming"`
-	EditedFiles   []string         `json:"edited_files"`
-	Attachments   []AttachmentRef  `json:"attachments,omitempty"`
-	AccessMode    AccessMode       `json:"access_mode,omitempty"`
-	PlanReady     bool             `json:"plan_ready,omitempty"`
-	PlanApproved  bool             `json:"plan_approved,omitempty"`
-	ContextTokens int64            `json:"context_tokens"`
-	OutputTokens  int64            `json:"output_tokens"`
-	ExecutedModel string           `json:"executed_model,omitempty"`
-	Agent         AgentKind        `json:"agent,omitempty"`
+	ID            string            `json:"id"`
+	Index         int               `json:"index"`
+	Prompt        string            `json:"prompt"`
+	SystemNote    string            `json:"system_note,omitempty"`
+	PeerOrigin    *PeerOrigin       `json:"peer_origin,omitempty"`
+	CreatedAt     string            `json:"created_at"`
+	DurationMs    int64             `json:"duration_ms,omitempty"`
+	Steps         []ToolStep        `json:"steps"`
+	Blocks        []TurnBlock       `json:"blocks,omitempty"`
+	AssistantMD   string            `json:"assistant_md"`
+	Streaming     bool              `json:"streaming"`
+	EditedFiles   []string          `json:"edited_files"`
+	Attachments   []AttachmentRef   `json:"attachments,omitempty"`
+	AccessMode    AccessMode        `json:"access_mode,omitempty"`
+	PlanReady     bool              `json:"plan_ready,omitempty"`
+	PlanApproved  bool              `json:"plan_approved,omitempty"`
+	ContextTokens int64             `json:"context_tokens"`
+	OutputTokens  int64             `json:"output_tokens"`
+	ExecutedModel string            `json:"executed_model,omitempty"`
+	Agent         AgentKind         `json:"agent,omitempty"`
 	Approval      *PendingApproval  `json:"approval,omitempty"`
 	Approvals     []PendingApproval `json:"approvals,omitempty"`
 	// ErrorCode names why the turn failed, when Workspace can act on it:
@@ -341,8 +344,8 @@ type ThreadPatchedEvent struct {
 // CompactMutationResponse is returned by thread mutation HTTP endpoints when
 // the caller requests `?view=delta`.
 type CompactMutationResponse struct {
-	Summary          ThreadSummary     `json:"summary"`
-	Turn             *Turn             `json:"turn,omitempty"`
+	Summary ThreadSummary `json:"summary"`
+	Turn    *Turn         `json:"turn,omitempty"`
 	// TurnID and Step are one step that a turn got while its agent writes. The whole
 	// turn in Turn would race the agent's words, which go out one by one.
 	TurnID           string            `json:"turn_id,omitempty"`
@@ -1158,6 +1161,9 @@ type ThreadSearchOptions struct {
 	WholeWord     bool
 	Regex         bool
 	Limit         int
+	// NoSnippets is the search as the person types (snippets=0): titles,
+	// prompts and replies only, the first match of each thread, no snippet.
+	NoSnippets bool
 }
 
 type ThreadSearchMatch struct {
@@ -1182,15 +1188,18 @@ type ThreadSearchResult struct {
 }
 
 type ThreadSearchResponse struct {
-	Query              string               `json:"query"`
-	TotalThreads       int                  `json:"total_threads"`
-	TotalMatches       int                  `json:"total_matches"`
-	Results            []ThreadSearchResult `json:"results"`
-	RestingSearched    int                  `json:"resting_searched,omitempty"`
-	RestingTitlesOnly  int                  `json:"resting_titles_only,omitempty"`
-	RestingUncached    int                  `json:"resting_uncached,omitempty"`
+	Query                   string               `json:"query"`
+	TotalThreads            int                  `json:"total_threads"`
+	TotalMatches            int                  `json:"total_matches"`
+	Results                 []ThreadSearchResult `json:"results"`
+	RestingSearched         int                  `json:"resting_searched,omitempty"`
+	RestingTitlesOnly       int                  `json:"resting_titles_only,omitempty"`
+	RestingUncached         int                  `json:"resting_uncached,omitempty"`
 	RestingTotal            int                  `json:"resting_total,omitempty"`
 	SkippedRunning          int                  `json:"skipped_running,omitempty"`
 	UnansweredMachines      []string             `json:"unanswered_machines,omitempty"`
 	UncachedRestingMachines []string             `json:"uncached_resting_machines,omitempty"`
+	// IndexReady is sent for a search without snippets. False means some
+	// threads were not read yet, and the same search finds more a moment later.
+	IndexReady *bool `json:"index_ready,omitempty"`
 }

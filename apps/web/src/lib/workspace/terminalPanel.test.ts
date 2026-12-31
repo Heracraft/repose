@@ -44,7 +44,7 @@ import {
 	TERMINAL_MIN_PX,
 	terminalPanel
 } from './terminalPanel.svelte';
-import { terminalTabs } from './terminalTabs';
+import { KEPT_TERMINALS, keptTerminals, terminalTabs } from './terminalTabs';
 import type { TerminalWindow } from './types';
 
 function win(id: string, over: Partial<TerminalWindow> = {}): TerminalWindow {
@@ -401,5 +401,21 @@ describe('the tabs', () => {
 		open(false);
 		tab('@1').querySelectorAll('button')[1].click();
 		await vi.waitFor(() => expect(terminalPanel.closing).not.toBeNull());
+	});
+});
+
+describe('the terminals that stay connected', () => {
+	const all = ['@0', '@1', '@2', '@3', '@4'].map((id) => win(id));
+
+	it('are the last ones shown, up to the cap', () => {
+		let kept: string[] = [];
+		for (const id of ['@0', '@1', '@2', '@3', '@1']) kept = keptTerminals(kept, id, all);
+		expect(kept).toEqual(['@2', '@3', '@1']);
+		expect(kept).toHaveLength(KEPT_TERMINALS);
+	});
+
+	it('leave when their window closes', () => {
+		expect(keptTerminals(['@0', '@1'], '@1', [win('@1')])).toEqual(['@1']);
+		expect(keptTerminals(['@0'], undefined, [])).toEqual([]);
 	});
 });

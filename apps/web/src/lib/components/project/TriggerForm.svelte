@@ -32,6 +32,7 @@
 	import { toastApiError } from '$lib/api/toast';
 	import { ApiError } from '$lib/api/errors';
 	import { focusAfterRender } from '$lib/focus';
+	import { checkSlugName, savedAsPreview } from '$lib/names';
 	import {
 		buildSpec,
 		parseSpec,
@@ -64,7 +65,6 @@
 		oncancel: () => void;
 	} = $props();
 
-	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	const TARGET_RE = /^:?([0-9]{1,5})(\/[^\s?#]*)?$/;
 	// agy is on the Ubuntu base only (I-1762).
 	const AGENTS = $derived(
@@ -127,7 +127,10 @@
 	let more = $state(false);
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
+	let nameField = $state<HTMLInputElement | undefined>(undefined);
 	const forwarding = $derived(kind === 'route' && then === 'forward');
+	const nameCheck = $derived(checkSlugName(name));
+	const nameSavedAs = $derived(savedAsPreview(name, nameCheck));
 
 	/** The machine has to be running for a prompt to be written into it. */
 	const canWritePrompt = $derived(project.state === 'running');
@@ -136,10 +139,12 @@
 	const specLine = $derived('spec' in specText ? `${specText.spec} ${zone}` : '');
 
 	function body(): Record<string, unknown> | { error: string } {
-		const n = name.trim();
-		if (!NAME_RE.test(n)) {
-			return { error: 'A name is 1 to 32 of a-z, 0-9 and -, starting with a letter or digit.' };
+		const checked = checkSlugName(name);
+		if (checked.error) {
+			nameField?.focus();
+			return { error: checked.error };
 		}
+		const n = checked.value;
 		const out: Record<string, unknown> = { name: n };
 		if (kind === 'route') {
 			// The route is the trigger's own name (I-1360): the URL is the
@@ -221,11 +226,13 @@
 
 	/** `repose webhooks add NAME PORT[/PATH] [--start]`, with its refusals. */
 	async function submitForward() {
-		const n = name.trim();
-		if (!NAME_RE.test(n)) {
-			error = 'A name is 1 to 32 of a-z, 0-9 and -, starting with a letter or digit.';
+		const checked = checkSlugName(name);
+		if (checked.error) {
+			error = checked.error;
+			nameField?.focus();
 			return;
 		}
+		const n = checked.value;
 		const t = target.trim();
 		const m = TARGET_RE.exec(t);
 		const port = m ? Number(m[1]) : 0;
@@ -265,10 +272,19 @@
 				autofocus
 				autocomplete="off"
 				spellcheck="false"
-				aria-describedby="trigger-name-note"
+				aria-describedby={nameSavedAs || kind === 'route' ? 'trigger-name-note' : undefined}
+				bind:this={nameField}
 				bind:value={name}
+				oninput={() => (error = undefined)}
 			/>
-			<p class="thelp" id="trigger-name-note">a-z, 0-9 and -. Part of its URL.</p>
+			{#if nameSavedAs}
+				<p class="thelp" id="trigger-name-note">
+					Saved as <span class="hk-mono">{nameSavedAs}</span>{#if kind === 'route'}
+						· Part of its URL.{/if}
+				</p>
+			{:else if kind === 'route'}
+				<p class="thelp" id="trigger-name-note">Part of its URL.</p>
+			{/if}
 		</div>
 
 		<fieldset class="tgroup">

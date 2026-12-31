@@ -27,7 +27,16 @@ import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import { ptyQuery } from './ptyQuery';
 import { daemonCan, daemonLacks, forgetDaemon, type DaemonFeature } from './daemonFeatures';
+import { getFinderExcludedMachines, workspaceThreadCache } from './threadCache';
+import {
+	buildFinderCandidates,
+	isAwakeMachine,
+	pickFinderMachine,
+	type FinderFleet
+} from './threadFinder';
+import { rankBySharedWords } from './threadMatch';
 import type { CommitProof } from './goals';
+import { heldMark, spliceLight } from './threadOpen';
 import type {
 	AccountUsage,
 	AgentKind,
@@ -56,6 +65,10 @@ import type {
 	CreateWorktreeRequest,
 	CreateWorktreeResponse,
 	EffortLevel,
+	FindThreadCandidate,
+	FindThreadHit,
+	FindThreadsRequest,
+	FindThreadsResponse,
 	FireTriggerResponse,
 	FleetResponse,
 	ForkThreadRequest,
@@ -106,6 +119,7 @@ import type {
 	DetectedScript,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
+	ThreadDigest,
 	ThreadSearchResponse,
 	ThreadSearchResult,
 	ThreadSearchScope,
@@ -487,6 +501,10 @@ async function localRequest<T>(path: string, init?: WorkspaceRequestInit): Promi
 
 function requireHostedProjectId(machine: string): string {
 	const id = workspaceMode.projectIdForSlug(machine);
+	// Before the account's machines are known, a link's own name will do: the api takes both.
+	if (!id && workspaceMode.listRegisteredProjects().length === 0 && /^[a-z0-9][a-z0-9-]*$/.test(machine)) {
+		return machine;
+	}
 	if (!id) {
 		throw new WorkspaceApiError(404, `Unknown machine: ${machine}`, 'not_found');
 	}
@@ -1273,6 +1291,99 @@ export async function getThread(
 	return { thread: applyCachedHostedImagePreviewsToThread(machine, res.thread) };
 }
 
+/**
+ * Opens a thread by its light view: the newest turns first, long step text left
+ * out, and only what is new when `base` is a copy that the daemon knows. A
+ * daemon from before the light view ignores the query and sends it all.
+ */
+export async function openThread(
+	machine: string,
+	threadId: string,
+	base?: ThreadDetail,
+	/** Nobody has opened it yet: Repose Desktop need not save it for search. */
+	ahead = false
+): Promise<{ thread: ThreadDetail }> {
+	const have = heldMark(base);
+	const hostApi = workspaceHost.transport?.api;
+	// The mark goes in a header where the browser asks another origin: in the URL it
+	// would make each open a new URL, and each new URL costs a preflight.
+	const res = hostApi?.getThread
+		? await runHostApi(() =>
+				hostApi.getThread!(
+					machine,
+					threadId,
+					undefined,
+					`view=light${have ? `&have=${have}` : ''}${ahead ? '&ahead=1' : ''}`
+				)
+			)
+		: await machineRequest<{ thread: ThreadDetail }>(
+				machine,
+				`/machines/${enc(machine)}/threads/${enc(threadId)}?view=light`,
+				{ headers: have ? { 'If-None-Match': `"${have}"` } : undefined }
+			);
+	const thread = applyCachedHostedImagePreviewsToThread(machine, res.thread);
+	return { thread: spliceLight(thread, base) };
+}
+
+/**
+ * The newest of the turns [from, to) that fit in one answer: light, or with all
+ * of their step text. `from` says which one is first.
+ */
+export async function getThreadTurns(
+	machine: string,
+	threadId: string,
+	from: number,
+	to: number,
+	opts?: { light?: boolean; signal?: AbortSignal }
+): Promise<{ from: number; turns: Turn[] }> {
+	const res = await machineRequest<{ from: number; turns: Turn[] }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/turns?from=${from}&to=${to}${opts?.light ? '&view=light' : ''}`,
+		{ signal: opts?.signal }
+	);
+	return { from: res.from ?? from, turns: coerceArray(res.turns).map(normalizeTurn) };
+}
+
+/** Steps of one turn with all of their text. */
+export async function getThreadSteps(
+	machine: string,
+	threadId: string,
+	turnId: string,
+	stepIds: readonly string[]
+): Promise<ToolStep[]> {
+	const ids = stepIds.map((id) => `&id=${enc(id)}`).join('');
+	const res = await machineRequest<{ steps: ToolStep[] }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/steps?turn=${enc(turnId)}${ids}`
+	);
+	return coerceArray(res.steps).map(normalizeToolStep);
+}
+
+export interface FoundStep {
+	turn_id: string;
+	step: ToolStep;
+}
+
+/** The steps with a match in the text that a light view leaves out, whole. */
+export async function findThreadSteps(
+	machine: string,
+	threadId: string,
+	q: string,
+	opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean },
+	signal?: AbortSignal
+): Promise<FoundStep[]> {
+	const query = new URLSearchParams({ q });
+	if (opts.caseSensitive) query.set('case', '1');
+	if (opts.wholeWord) query.set('word', '1');
+	if (opts.regex) query.set('regex', '1');
+	const res = await machineRequest<{ steps: FoundStep[] }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/find?${query}`,
+		{ signal }
+	);
+	return coerceArray(res.steps).map((f) => ({ ...f, step: normalizeToolStep(f.step) }));
+}
+
 export interface SearchThreadsParams {
 	q: string;
 	machine?: string;
@@ -1281,6 +1392,8 @@ export interface SearchThreadsParams {
 	wholeWord?: boolean;
 	regex?: boolean;
 	limit?: number;
+	/** False asks which threads match, without excerpts and without tool output. */
+	snippets?: boolean;
 }
 
 function buildSearchThreadsQuery(params: SearchThreadsParams): Record<string, string | number | undefined> {
@@ -1290,7 +1403,8 @@ function buildSearchThreadsQuery(params: SearchThreadsParams): Record<string, st
 		case: params.caseSensitive ? '1' : undefined,
 		word: params.wholeWord ? '1' : undefined,
 		regex: params.regex ? '1' : undefined,
-		limit: params.limit
+		limit: params.limit,
+		snippets: params.snippets === false ? '0' : undefined
 	};
 }
 
@@ -1390,6 +1504,105 @@ export async function searchThreads(
 		return { query: q, total_threads: 0, total_matches: 0, results: [] };
 	}
 	return searchThreads({ ...params, machine: activeMachine }, signal);
+}
+
+/** What each thread on one machine was about; kept on this device for search. */
+export async function fetchThreadDigests(
+	machine: string,
+	signal?: AbortSignal
+): Promise<ThreadDigest[]> {
+	const res = await machineRequest<{ digests: ThreadDigest[] }>(
+		machine,
+		`/machines/${enc(machine)}/threads/digests`,
+		{ signal, timeoutMs: 10_000 }
+	);
+	const digests = coerceArray(res?.digests).map((d) => ({ ...d, machine }));
+	workspaceThreadCache.saveDigests(digests);
+	return digests;
+}
+
+const DIGESTS_FRESH_MS = 5 * 60_000;
+const MAX_DIGEST_MACHINES = 6;
+const digestsAskedAt = new Map<string, number>();
+
+/**
+ * Brings the saved digests of awake machines up to date, at most once in five
+ * minutes each. Never throws: a machine from before the route has none to give.
+ */
+export async function refreshThreadDigests(machines: readonly Machine[]): Promise<void> {
+	const now = Date.now();
+	const due = machines
+		.filter((m) => isAwakeMachine(m) && now - (digestsAskedAt.get(m.slug) ?? 0) > DIGESTS_FRESH_MS)
+		.slice(0, MAX_DIGEST_MACHINES);
+	if (due.length === 0) return;
+	for (const m of due) digestsAskedAt.set(m.slug, now);
+	// Desktop answers for the whole fleet, its saved threads of resting machines included.
+	const fromHost = await workspaceHost.transport?.api
+		?.fetchThreadDigests?.()
+		.catch(() => null);
+	if (fromHost) {
+		workspaceThreadCache.saveDigests(coerceArray(fromHost.digests));
+		return;
+	}
+	await Promise.allSettled(due.map((m) => fetchThreadDigests(m.slug)));
+}
+
+function toFinderHit({ key, machine, id }: FindThreadCandidate): FindThreadHit {
+	return { key, machine, id };
+}
+
+/** The model may read a long list; past this the shared words answer. */
+const FIND_REQUEST_TIMEOUT_MS = 15_000;
+
+/**
+ * Finds the threads that fit a description. One awake machine reads the list of
+ * candidates; no resting or stopped machine is woken for it. With no machine to
+ * ask, or when it fails, the words the description shares with each thread decide.
+ */
+export async function findThreadsByDescription(
+	query: string,
+	fleet: FinderFleet,
+	signal?: AbortSignal,
+	limit = 3
+): Promise<FindThreadsResponse> {
+	const excluded = new Set(getFinderExcludedMachines());
+	const candidates = buildFinderCandidates(query, fleet, workspaceThreadCache, excluded);
+	const server = pickFinderMachine(fleet.machines, fleet.activeMachine, excluded);
+	if (server && candidates.length > 0) {
+		try {
+			const req: FindThreadsRequest = { query, candidates, limit };
+			const timeoutMs = FIND_REQUEST_TIMEOUT_MS;
+			// Desktop goes on to the next awake machine when one cannot answer. It does not
+			// know which are excluded, so with an exclusion the page asks its machine itself.
+			const fromHost =
+				excluded.size === 0
+					? await workspaceHost.transport?.api?.findThreadsByDescription?.(req, {
+							machine: server,
+							signal,
+							timeoutMs
+						})
+					: null;
+			const res =
+				fromHost ??
+				(await machineRequest<FindThreadsResponse>(
+					server,
+					`/machines/${enc(server)}/threads/find`,
+					{ method: 'POST', body: JSON.stringify(req), signal, timeoutMs }
+				));
+			if (!Array.isArray(res?.hits)) throw new Error('The machine sent no answer.');
+			const byKey = new Map(candidates.map((c) => [c.key, c]));
+			const hits = res.hits.flatMap((h) => byKey.get(h.key) ?? []);
+			return { ...res, query, hits: hits.slice(0, limit).map(toFinderHit) };
+		} catch {
+			// An older machine without the route, a timeout or a lost connection: answer here.
+		}
+	}
+	if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+	return {
+		query,
+		hits: rankBySharedWords(query, candidates, limit).map(toFinderHit),
+		fallback: true
+	};
 }
 
 export async function sendMessage(
@@ -3360,11 +3573,21 @@ export function ptyWsUrl(
 }
 
 /** Mints a hosted stream ticket before returning the PTY WebSocket URL. */
+/** The api's ticket lives for 2 minutes; a cookie holds it. */
+const PTY_TICKET_REUSE_MS = 60_000;
+const ptyTickets = new Map<string, { ptyPath: string; until: number }>();
+
+/**
+ * The address of a terminal's socket. A ticket from the last minute opens the next
+ * terminal too, which saves a round trip. fresh asks for a new one: after a socket that
+ * did not open, the reason may be the ticket, and a new one says when the machine rests.
+ */
 export async function preparePtyWsUrl(
 	machine: string,
 	windowId: string,
 	cols: number,
-	rows: number
+	rows: number,
+	fresh = false
 ): Promise<string> {
 	const hostApi = workspaceHost.transport?.api;
 	if (hostApi?.preparePtyWsUrl) {
@@ -3375,22 +3598,28 @@ export async function preparePtyWsUrl(
 	}
 	if (workspaceMode.isHosted) {
 		const projectId = requireHostedProjectId(machine);
-		let ticket;
-		try {
-			ticket = await apiClient.mintWorkspaceStreamTicket(projectId);
-		} catch (err) {
-			if (err instanceof ApiError) {
-				const pending =
-					typeof err.detail?.pending_base_version === 'string'
-						? err.detail.pending_base_version
-						: null;
-				throw new WorkspaceApiError(err.status, err.message, err.code, pending);
+		let ticket = fresh ? undefined : ptyTickets.get(projectId);
+		if (!ticket || Date.now() > ticket.until) {
+			const until = Date.now() + PTY_TICKET_REUSE_MS;
+			try {
+				const minted = await apiClient.mintWorkspaceStreamTicket(projectId);
+				ticket = { ptyPath: minted.pty_path, until };
+				ptyTickets.set(projectId, ticket);
+			} catch (err) {
+				ptyTickets.delete(projectId);
+				if (err instanceof ApiError) {
+					const pending =
+						typeof err.detail?.pending_base_version === 'string'
+							? err.detail.pending_base_version
+							: null;
+					throw new WorkspaceApiError(err.status, err.message, err.code, pending);
+				}
+				throw err;
 			}
-			throw err;
 		}
 		const qs = ptyQuery(machine, windowId, cols, rows);
-		const sep = ticket.pty_path.includes('?') ? '&' : '?';
-		return apiClient.workspacePtyStreamUrl(`${ticket.pty_path}${sep}${qs}`, projectId);
+		const sep = ticket.ptyPath.includes('?') ? '&' : '?';
+		return apiClient.workspacePtyStreamUrl(`${ticket.ptyPath}${sep}${qs}`, projectId);
 	}
 	return ptyWsUrl(machine, windowId, cols, rows);
 }
@@ -3419,6 +3648,7 @@ export const WORKSPACE_SSE_TYPES: readonly WorkspaceEvent['type'][] = [
 	'git.updated',
 	'ports.updated',
 	'terminals.updated',
+	'agents.updated',
 	'agent_login.updated',
 	'usage.updated',
 	'goal.updated',

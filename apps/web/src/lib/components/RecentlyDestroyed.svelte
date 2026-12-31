@@ -22,6 +22,7 @@
 	import type { DestroyedProject } from '$lib/api/types';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import { focusAfterRender } from '$lib/focus';
+	import { checkProjectName, savedAsPreview } from '$lib/names';
 
 	let {
 		destroyed,
@@ -41,6 +42,9 @@
 	let name = $state('');
 	let nameError = $state<string | undefined>(undefined);
 	let busy = $state(false);
+	let nameField = $state<HTMLInputElement | undefined>(undefined);
+	let nameCheck = $derived(checkProjectName(name));
+	let nameSavedAs = $derived(savedAsPreview(name, nameCheck));
 
 	let shown = $state(DESTROYED_FIRST);
 	let visible = $derived(destroyed.slice(0, shown));
@@ -78,11 +82,13 @@
 	async function submitRestore() {
 		const d = openItem;
 		if (!d || busy) return;
-		const restoreName = name.trim();
-		if (!restoreName) {
-			nameError = 'Name is required.';
+		const checked = checkProjectName(name);
+		if (checked.error) {
+			nameError = checked.error;
+			nameField?.focus();
 			return;
 		}
+		const restoreName = checked.value;
 		busy = true;
 		nameError = undefined;
 		try {
@@ -226,13 +232,22 @@
 			autocomplete="off"
 			spellcheck="false"
 			data-autofocus
+			bind:this={nameField}
 			bind:value={name}
 			oninput={() => (nameError = undefined)}
 			aria-invalid={nameError ? 'true' : undefined}
-			aria-describedby={nameError ? 'restore-destroyed-error' : undefined}
+			aria-describedby={nameError
+				? 'restore-destroyed-error'
+				: nameSavedAs
+					? 'restore-destroyed-saved'
+					: undefined}
 		/>
 		{#if nameError}
 			<p id="restore-destroyed-error" class="hk-field-error">{nameError}</p>
+		{:else if nameSavedAs}
+			<p id="restore-destroyed-saved" class="hk-field-help">
+				Saved as <span class="hk-mono">{nameSavedAs}</span>
+			</p>
 		{/if}
 	</div>
 </Dialog>

@@ -319,6 +319,7 @@ func New(cfg Config) (*Server, error) {
 	// out of the windows the watcher reports, and the registry is what
 	// says which of them hold a trigger's own run (DECISIONS I-1356).
 	s.watcher.SetRunWindows(s.triggers.RunWindows)
+	s.watcher.SetHeadlessRuns(s.triggers.HeadlessRuns)
 	// A done run's agent loses its OOM protection (DECISIONS I-1941).
 	s.watcher.SetDoneWindows(s.triggers.DoneWindows)
 	// The agent relay delivers through say and the Workspace bridge, so it reads

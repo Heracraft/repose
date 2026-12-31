@@ -1,5 +1,6 @@
 ---
 title: Workspace
+search_title: Manage Claude Code and Codex threads in Workspace
 description: Run agent threads across your machines, answer approvals, open terminals, preview listening ports and watch the shared browser from one screen.
 section: Using repose
 order: 12.2
@@ -53,7 +54,9 @@ At an agent's plan limit, your thread resumes when the limit lifts within 12 hou
 
 ## Search
 
-Press `⌘F` in a thread, or `⌘⇧F`, `⌘K` and the rail filter across machines. Stopped and resting machines search synced titles and saved threads (200, 30 days, cleared on sign-out) and open read-only until **Start**.
+Press `⌘F` in a thread, `⌘⇧F` for full transcripts and tool output, or `⌘K` and the rail filter for open and Done titles plus prose matches.
+
+Press `Enter` on **Find by description** to rank threads with your fast model (Haiku or Helium). Resting machines stay resting, search 200 titles and saved threads (200, 30 days, cleared on sign-out) and open read-only until **Start**. Recent threads pre-cache in your browser.
 
 ## Agent logins
 

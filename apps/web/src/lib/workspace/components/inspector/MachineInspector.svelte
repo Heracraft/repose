@@ -1867,7 +1867,7 @@
 							>
 								{#if schedNameError}
 									{schedNameError}
-								{:else if schedSlug !== schedName}
+								{:else if schedSlug && schedSlug !== schedName.trim()}
 									Saved as <span class="ws-mono">{schedSlug}</span>
 								{/if}
 							</span>

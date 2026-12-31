@@ -1,5 +1,6 @@
 ---
 title: Limits and acceptable use
+search_title: repose limits and acceptable use
 description: What your plan runs at once, the network, webhook and SSH limits, and what gets a machine stopped.
 section: Account
 order: 31

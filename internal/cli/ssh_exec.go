@@ -71,11 +71,15 @@ func withDetail(s, detail string) string {
 // account's id and adds nothing once the gateway's banner has said why;
 // it goes, and alone it keeps only its reason (I-2040).
 func sshStderrDetail(stderr string) string {
+	if early := extractEarlyGatewayBanner(stderr); early != "" {
+		return early
+	}
 	var keep []string
 	denied := ""
 	for _, l := range strings.Split(stderr, "\n") {
 		l = strings.TrimSpace(l)
-		if l == "" || strings.HasPrefix(l, "Warning: Permanently added") || strings.HasPrefix(l, "hint:") {
+		if l == "" || strings.HasPrefix(l, "Warning: Permanently added") || strings.HasPrefix(l, "hint:") ||
+			strings.HasPrefix(l, "debug1:") || strings.HasPrefix(l, "debug2:") || strings.HasPrefix(l, "debug3:") {
 			continue
 		}
 		if m := sshDenied.FindStringSubmatch(l); m != nil {

@@ -620,6 +620,82 @@ func TestHostLsSaysHowMuchRoomIsLeft(t *testing.T) {
 	}
 }
 
+// I-2773: removing an answering host that still holds machines works in
+// one step interactively (after naming the machines in the confirmation)
+// or non-interactively with --force, while --yes without --force keeps
+// the refusal and names --force.
+func TestHostRmForceAndInteractiveWithMachines(t *testing.T) {
+	ctx := context.Background()
+	onAppleSilicon = func() bool { return false }
+	t.Cleanup(func() { onAppleSilicon = func() bool { return false } })
+
+	t.Run("yes without force refuses and names --force", func(t *testing.T) {
+		fake := fakeapi.New(fakeapi.Options{})
+		defer fake.Close()
+		e, _ := newRoundtripEnv(t, fake)
+		e.Out, e.ErrOut = &discardWriter{}, &discardWriter{}
+		id := fake.AddOwnedHost("mac-mini")
+		p, err := fake.CreateProject("nuru", "large")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fake.SetProjectHost(p.ID, id)
+
+		err = HostRmCmdForce(ctx, e, "mac-mini", true, false, nil)
+		if err == nil || !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "nuru") {
+			t.Fatalf("rm -y with machine: %v", err)
+		}
+	})
+
+	t.Run("interactive rm confirms and destroys machines with the host", func(t *testing.T) {
+		fake := fakeapi.New(fakeapi.Options{})
+		defer fake.Close()
+		e, _ := newRoundtripEnv(t, fake)
+		errOut := &discardWriter{}
+		e.Out, e.ErrOut = &discardWriter{}, errOut
+		id := fake.AddOwnedHost("mac-mini")
+		p1, _ := fake.CreateProject("nuru", "large")
+		p2, _ := fake.CreateProject("velox", "large")
+		fake.SetProjectHost(p1.ID, id)
+		fake.SetProjectHost(p2.ID, id)
+
+		var asked string
+		err := HostRmCmdForce(ctx, e, "mac-mini", false, false, func(prompt string) (bool, error) {
+			asked = prompt
+			return true, nil
+		})
+		if err != nil {
+			t.Fatalf("interactive rm: %v", err)
+		}
+		for _, want := range []string{"Remove mac-mini and destroy", "nuru", "velox", "repose has no copy"} {
+			if !strings.Contains(asked, want) {
+				t.Errorf("prompt missing %q: %q", want, asked)
+			}
+		}
+		if !strings.Contains(errOut.buf.String(), "Removed mac-mini and the 2 machines on it.") {
+			t.Errorf("stderr: %q", errOut.buf.String())
+		}
+	})
+
+	t.Run("force with yes removes host and machines without prompt", func(t *testing.T) {
+		fake := fakeapi.New(fakeapi.Options{})
+		defer fake.Close()
+		e, _ := newRoundtripEnv(t, fake)
+		errOut := &discardWriter{}
+		e.Out, e.ErrOut = &discardWriter{}, errOut
+		id := fake.AddOwnedHost("mac-mini")
+		p, _ := fake.CreateProject("nuru", "large")
+		fake.SetProjectHost(p.ID, id)
+
+		if err := HostRmCmdForce(ctx, e, "mac-mini", true, true, nil); err != nil {
+			t.Fatalf("rm --force -y: %v", err)
+		}
+		if !strings.Contains(errOut.buf.String(), "Removed mac-mini and the machine on it.") {
+			t.Errorf("stderr: %q", errOut.buf.String())
+		}
+	})
+}
+
 // TestTrialHostLimitIsExit7InTwoLines: before and during the Own hardware
 // trial an account has three hosts (I-1814); the fourth is refused with
 // exit 7, the api's two sentences on two lines, naming the price.

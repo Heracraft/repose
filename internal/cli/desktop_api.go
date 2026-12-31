@@ -609,6 +609,7 @@ type DesktopForwarder struct {
 	slug     string
 	fwd      *forwarder
 	onChange func(entries []DesktopForwardEntry, masterPID int)
+	onFatal  func(err error)
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -627,6 +628,15 @@ func NewDesktopForwarder(target SSHTarget, slug string, onChange func([]DesktopF
 		fwd:      f,
 		onChange: onChange,
 	}
+}
+
+// SetOnFatal registers a callback invoked if the forwarder stops because SSH
+// failed with a certificate, rate-limit, or permanent gateway refusal
+// (DECISIONS I-2775).
+func (df *DesktopForwarder) SetOnFatal(fn func(error)) {
+	df.mu.Lock()
+	df.onFatal = fn
+	df.mu.Unlock()
 }
 
 // Start begins polling guest listeners and managing forwards until Stop or ctx cancel.
@@ -649,12 +659,30 @@ func (df *DesktopForwarder) loop(ctx context.Context) {
 	defer close(df.done)
 	lastPublish := time.Time{}
 	published := false
+	backoff := forwardPoll
+	var fatalErr error
 
 	for ctx.Err() == nil {
+		if df.fwd.masterPID(ctx) == "" && reposeCertMissing(df.fwd.t, time.Now()) {
+			fatalErr = ErrSSHAuthMissing
+			break
+		}
 		changed, err := df.fwd.sync(ctx)
+		if err != nil {
+			if stopErr, stop := backgroundSSHStopErr(ctx, df.fwd.t, err); stop {
+				fatalErr = stopErr
+				break
+			}
+			if sleepOrDone(ctx, backoff) != nil {
+				break
+			}
+			backoff = min(backoff*2, forwardBackoffMax)
+			continue
+		}
+		backoff = forwardPoll
 		held, dirty := df.fwd.reverseHeldPorts()
 		live := len(df.fwd.fwd) > 0 || len(held) > 0
-		if err == nil && (changed || dirty || (live && time.Since(lastPublish) > forwardHeartbeat)) {
+		if changed || dirty || (live && time.Since(lastPublish) > forwardHeartbeat) {
 			if df.fwd.publish(ctx) == nil {
 				lastPublish = time.Now()
 				published = published || live
@@ -679,15 +707,19 @@ func (df *DesktopForwarder) loop(ctx context.Context) {
 	defer cancel()
 	df.fwd.closeAll(cleanup)
 	df.fwd.setReverse(nil)
-	if published {
+	if published && fatalErr == nil {
 		_ = df.fwd.publish(cleanup)
 	}
 	df.mu.Lock()
 	df.entries = nil
 	df.running = false
+	onFatal := df.onFatal
 	df.mu.Unlock()
 	if df.onChange != nil {
 		df.onChange(nil, 0)
+	}
+	if fatalErr != nil && ctx.Err() == nil && onFatal != nil {
+		onFatal(fatalErr)
 	}
 }
 
@@ -975,9 +1007,19 @@ func (rm *DesktopReverseManager) restartLocked(hintProc string, hintMachine int)
 		if prevDone != nil {
 			<-prevDone
 		}
+		backoff := reverseReconnect
 		for ctx.Err() == nil {
+			if reposeCertMissing(rm.target.raw, time.Now()) {
+				rm.markAllFailed(ErrSSHAuthMissing.Error())
+				return
+			}
+			started := time.Now()
 			stderr := holdReverse(ctx, rm.target.raw, rs, func() bool { return ctx.Err() == nil })
 			if ctx.Err() != nil {
+				return
+			}
+			if stopErr, stop := backgroundSSHStopErr(ctx, rm.target.raw, &sshError{ExitCode: 255, Stderr: stderr}); stop {
+				rm.markAllFailed(stopErr.Error())
 				return
 			}
 			failed := reverseFailedPorts(stderr)
@@ -999,11 +1041,28 @@ func (rm *DesktopReverseManager) restartLocked(hintProc string, hintMachine int)
 					rm.onChange(cp)
 				}
 			}
-			if sleepOrDone(ctx, reverseReconnect) != nil {
+			if time.Since(started) > 10*time.Second {
+				backoff = reverseReconnect
+			}
+			if sleepOrDone(ctx, backoff) != nil {
 				return
 			}
+			backoff = min(backoff*2, reverseRetry)
 		}
 	}()
+}
+
+func (rm *DesktopReverseManager) markAllFailed(reason string) {
+	rm.mu.Lock()
+	for i := range rm.held {
+		rm.held[i].Status = "failed"
+		rm.held[i].Error = reason
+	}
+	cp := append([]DesktopReverseHeld(nil), rm.held...)
+	rm.mu.Unlock()
+	if rm.onChange != nil {
+		rm.onChange(cp)
+	}
 }
 
 // ---------- Laptop Chrome Bridge Facade ----------

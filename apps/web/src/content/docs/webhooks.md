@@ -1,5 +1,6 @@
 ---
 title: Webhooks
+search_title: Receive Stripe and GitHub webhooks on a dev machine
 description: A public URL that delivers a provider's events to a port inside your machine, body and signature headers unchanged.
 section: Using repose
 order: 12.5

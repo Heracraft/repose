@@ -1,5 +1,6 @@
 ---
 title: Watch the agent's browser
+search_title: Watch and take over your coding agent's browser
 description: See the page the agent is on, live, and take over when it needs a human.
 section: Tutorials
 order: 21

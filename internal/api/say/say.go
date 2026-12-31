@@ -35,6 +35,7 @@ import (
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/triggerrun"
 )
 
 // TextCap is the longest message, four times an event summary: a
@@ -75,9 +76,10 @@ const (
 	reasonNoHost   = "the machine's host is not connected"
 	reasonNoWake   = "the machine could not be woken"
 	reasonNotSent  = "the message could not be sent"
-	codeNoAgent    = "not_found"
-	codeSeveral    = "invalid_argument"
-	codeAtDialog   = "at_dialog"
+	codeNoAgent         = "not_found"
+	codeSeveral         = "invalid_argument"
+	codeAtDialog        = "at_dialog"
+	codeHeadlessTrigger = "headless_trigger"
 	// codeNotPrompted is a waiting message the machine dropped at the
 	// end of a turn: a dialog, a closed window or tmux refusing; the
 	// refusal column holds the machine's sentence, which says which.
@@ -112,6 +114,9 @@ type ErrAgent struct {
 	Several bool
 	// Dialog is set when the agent is at a dialog (at_dialog).
 	Dialog bool
+	// HeadlessTrigger is set when a headless one-shot trigger run is working
+	// and cannot take messages (headless_trigger, DECISIONS I-2782).
+	HeadlessTrigger bool
 }
 
 func (e *ErrAgent) Error() string { return "say: " + e.Detail }
@@ -166,7 +171,7 @@ func listReason(code string) string {
 		return "no_agent"
 	case codeSeveral:
 		return "several_agents"
-	case codeAtDialog, codeNotPrompted:
+	case codeAtDialog, codeHeadlessTrigger, codeNotPrompted:
 		return code
 	}
 	return "machine_unreachable"
@@ -419,10 +424,15 @@ func answer(w *row) (*Say, error) {
 // sender gets. It is the other half of fail and refuse.
 func rowError(reason, refusal string) error {
 	switch reason {
-	case codeNoAgent, codeSeveral, codeAtDialog:
-		// The machine's own sentence names the windows, or the dialog,
-		// which is the whole value of the refusal.
-		return &ErrAgent{Detail: refusal, Several: reason == codeSeveral, Dialog: reason == codeAtDialog}
+	case codeNoAgent, codeSeveral, codeAtDialog, codeHeadlessTrigger:
+		// The machine's own sentence names the windows, the dialog, or the
+		// working headless trigger, which is the whole value of the refusal.
+		return &ErrAgent{
+			Detail:          refusal,
+			Several:         reason == codeSeveral,
+			Dialog:          reason == codeAtDialog,
+			HeadlessTrigger: reason == codeHeadlessTrigger,
+		}
 	case reasonNoAnswer:
 		return ErrTimeout
 	case reasonNoHost, reasonNoWake, reasonNotSent, "":
@@ -591,7 +601,13 @@ func (s *Service) deliver(ctx context.Context, d delivery) {
 		return
 	}
 	if !res.Ok {
-		s.refuse(ctx, d.id, res.GetError().GetCode(), res.GetError().GetMessage())
+		code, detail := res.GetError().GetCode(), res.GetError().GetMessage()
+		if code == codeNoAgent {
+			if why := s.headlessTriggerDetail(ctx, d.projectID, d.window, detail); why != "" {
+				code, detail = codeHeadlessTrigger, why
+			}
+		}
+		s.refuse(ctx, d.id, code, detail)
 		return
 	}
 
@@ -723,7 +739,7 @@ func (s *Service) fail(ctx context.Context, id uuid.UUID, reason string) {
 // names the dialog in the way (I-1764); it is stored beside the message
 // it belongs to and reaches no log line.
 func (s *Service) refuse(ctx context.Context, id uuid.UUID, code, detail string) {
-	if code != codeNoAgent && code != codeSeveral && code != codeAtDialog {
+	if code != codeNoAgent && code != codeSeveral && code != codeAtDialog && code != codeHeadlessTrigger {
 		detail = ""
 	}
 	if _, err := s.pool.Exec(ctx,
@@ -731,6 +747,43 @@ func (s *Service) refuse(ctx context.Context, id uuid.UUID, code, detail string)
 		StateFailed, code, detail, id); err != nil {
 		s.log.Warn("message refusal not recorded", "event", "agent_prompted", "say_id", id.String())
 	}
+}
+
+// headlessTriggerDetail checks whether the project has an active working
+// headless trigger run that explains a not_found refusal from an older guestd
+// (DECISIONS I-2782).
+func (s *Service) headlessTriggerDetail(ctx context.Context, projectID uuid.UUID, window, detail string) string {
+	rows, err := s.pool.Query(ctx, `select r.trigger_name, coalesce(r.tmux_window, '')
+		from trigger_runs r
+		join triggers t on t.id = r.trigger_id
+		where r.project_id = $1 and r.state = 'working' and t.headless = true
+		  and coalesce(r.tmux_window, '') not like 'ws:%'
+		order by r.started_at desc limit 10`, projectID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var all, matched []string
+	for rows.Next() {
+		var trig, win string
+		if err := rows.Scan(&trig, &win); err != nil {
+			return ""
+		}
+		all = append(all, trig)
+		if window != "" && (win == window || trig == window) {
+			matched = append(matched, trig)
+		}
+	}
+	if rows.Err() != nil || len(all) == 0 {
+		return ""
+	}
+	if len(matched) > 0 {
+		return triggerrun.HeadlessSayRefusal(matched)
+	}
+	if detail == "no agent is running on this machine" {
+		return triggerrun.HeadlessSayRefusal(all)
+	}
+	return ""
 }
 
 // failure is the short reason stored on a failed row.

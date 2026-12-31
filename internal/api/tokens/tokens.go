@@ -99,9 +99,9 @@ func NormalizeScopes(in []string) ([]string, bool) {
 	return out, true
 }
 
-// Names match webhook routes' and triggers': short, lower, and typed on
-// a command line.
-var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+// Names are short, CLI-friendly labels: letters (upper or lower), digits,
+// hyphens, and underscores, starting with a letter or digit.
+var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 
 // ValidName says whether a token name is one.
 func ValidName(name string) bool { return nameRe.MatchString(name) }

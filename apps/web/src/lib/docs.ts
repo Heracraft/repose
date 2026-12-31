@@ -1,5 +1,5 @@
 // The user docs: src/content/docs/*.md, each with a small frontmatter block
-// (title, description, section, order, and status: experimental). Bundled at build time with
+// (title, search_title, description, section, order, and status: experimental). Bundled at build time with
 // import.meta.glob, so /docs needs no server and no fetch.
 import { Marked, type Tokens } from 'marked';
 import { StreamLanguage, type Language } from '@codemirror/language';
@@ -25,6 +25,11 @@ export interface DocHeading {
 export interface Doc {
 	slug: string;
 	title: string;
+	/**
+	 * frontmatter `search_title`: the page's <title>, in the words a person
+	 * types into a search engine. The sidebar and the h1 keep `title` (I-2794).
+	 */
+	searchTitle: string;
 	description: string;
 	section: string;
 	order: number;
@@ -347,6 +352,7 @@ export const DOCS: Doc[] = Object.entries(files)
 		return {
 			slug,
 			title: meta.title ?? slug,
+			searchTitle: meta.search_title ?? meta.title ?? slug,
 			description: meta.description ?? '',
 			section: meta.section ?? 'Reference',
 			order: Number(meta.order ?? 99),

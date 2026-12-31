@@ -1,5 +1,6 @@
 ---
 title: Sync
+search_title: Send uncommitted work to a remote coding agent
 description: Your checkout goes to the machine as it is, uncommitted work included, and the agent's commits come back with git fetch.
 section: Using repose
 order: 11

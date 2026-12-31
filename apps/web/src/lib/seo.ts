@@ -89,6 +89,14 @@ export function robotsTxt(): string {
 	return lines.join('\n');
 }
 
+/**
+ * A docs page's <title>: its search_title, then the brand unless the title
+ * already names it. Google cuts a title near 60 characters (I-2794).
+ */
+export function docPageTitle(doc: Pick<Doc, 'searchTitle'>): string {
+	return /\brepose\b/.test(doc.searchTitle) ? doc.searchTitle : `${doc.searchTitle} · repose`;
+}
+
 /** Serializes a JSON-LD object into a safe <script type="application/ld+json"> tag. */
 export function jsonLdScript(data: Record<string, unknown>): string {
 	const json = JSON.stringify(data).replace(/</g, '\\u003c');
@@ -100,7 +108,7 @@ function centsToDollars(cents: number): string {
 	return cents % 100 === 0 ? String(cents / 100) : (cents / 100).toFixed(2);
 }
 
-/** Organization + SoftwareApplication structured data for the landing page. */
+/** WebSite + Organization + SoftwareApplication structured data for the landing page. */
 export function homeJsonLd(description: string): Record<string, unknown> {
 	const offers: Record<string, unknown>[] = [
 		...PLANS.map((p) => ({
@@ -132,6 +140,15 @@ export function homeJsonLd(description: string): Record<string, unknown> {
 	return {
 		'@context': 'https://schema.org',
 		'@graph': [
+			// Google takes the site name it prints above a result from this node.
+			{
+				'@type': 'WebSite',
+				'@id': `${ORIGIN}/#website`,
+				name: 'repose',
+				alternateName: 'repose.run',
+				url: `${ORIGIN}/`,
+				publisher: { '@id': `${ORIGIN}/#organization` }
+			},
 			{
 				'@type': 'Organization',
 				'@id': `${ORIGIN}/#organization`,

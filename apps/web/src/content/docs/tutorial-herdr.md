@@ -1,5 +1,6 @@
 ---
 title: herdr on your machine
+search_title: Run herdr agents on a remote machine over SSH
 description: Run a machine's terminals in herdr and watch its agents in your laptop herdr's sidebar.
 section: Tutorials
 order: 26

@@ -41,11 +41,11 @@ func tokenScopeLines() string {
 	return b.String()
 }
 
-var tokenNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var tokenNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 
 func checkTokenName(name string) error {
 	if !tokenNameRe.MatchString(name) {
-		return exitf(ExitUsage, "NAME must match [a-z0-9][a-z0-9-]{0,31}, got %q", name)
+		return exitf(ExitUsage, "NAME must match [A-Za-z0-9][A-Za-z0-9_-]{0,31}, got %q", name)
 	}
 	return nil
 }

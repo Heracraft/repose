@@ -13,7 +13,7 @@
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import { folderName, terminalTabs } from '$lib/workspace/terminalTabs';
+	import { folderName, keptTerminals, terminalTabs } from '$lib/workspace/terminalTabs';
 	import {
 		clampTerminalHeight,
 		TERMINAL_DEFAULT_PX,
@@ -53,6 +53,18 @@
 			folderName(workspaceStore.activeWorktreePath)
 		)
 	);
+	const shownId = $derived(shown?.id);
+	/** The terminals that stay connected, the last shown at the end. */
+	let kept = $state.raw<string[]>([]);
+	let keptOf = '';
+	$effect.pre(() => {
+		// tmux counts its windows from @0 on each machine: the ids of one mean nothing on the next.
+		const before = keptOf === machine ? untrack(() => kept) : [];
+		keptOf = machine;
+		kept = terminalPanel.open ? keptTerminals(before, shownId, windows) : [];
+	});
+	// In one order whichever was shown last: a moved terminal would lose the focus.
+	const views = $derived([...kept].sort());
 	const shownTab = $derived(tabs.find((t) => t.win.id === shown?.id));
 	const app = $derived(terminalPanel.portOf(shown));
 	const script = $derived(terminalPanel.scriptOf(shown));
@@ -537,15 +549,16 @@
 				</button>
 			</div>
 		{:else if shown}
-			{#key `${machine}:${shown.id}`}
+			{#each views as id (`${machine}:${id}`)}
 				<TerminalView
 					{machine}
-					windowId={shown.id}
+					windowId={id}
+					shown={id === shownId}
 					focusNonce={terminalPanel.focusNonce}
 					touchKeys={mobile}
-					onEnded={(id) => terminalPanel.ended(id)}
+					onEnded={(ended) => terminalPanel.ended(ended)}
 				/>
-			{/key}
+			{/each}
 		{:else}
 			<div class="tp-empty">
 				{#if terminalPanel.starting}

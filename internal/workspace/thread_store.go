@@ -2,13 +2,18 @@ package workspace
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -16,9 +21,14 @@ import (
 )
 
 const (
-	threadStoreVersion  = 1
-	maxPersistedThreads = 200
-	threadIndexFilename = "index.json"
+	threadStoreVersion = 1
+	// Delegated subagents outnumber the threads a person starts, so each kind
+	// has its own cap and neither pushes the other out (DECISIONS I-2807). A
+	// thread file averages 0.9 MB, so a full store takes about 1.1 GB.
+	maxPersistedUserThreads     = 1000
+	maxPersistedSubagentThreads = 200
+	maxPersistedThreads         = maxPersistedUserThreads
+	threadIndexFilename         = "index.json"
 )
 
 // providerSession binds a Workspace thread to a provider CLI's native session
@@ -288,8 +298,11 @@ func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord
 		return persistedThreadRecord{}, false
 	}
 	var rec persistedThreadRecord
-	if err := s.decode(p, raw, &rec); err != nil {
-		return persistedThreadRecord{}, false
+	if !s.decodeBig(p, raw, &rec) {
+		rec = persistedThreadRecord{}
+		if err := s.decode(p, raw, &rec); err != nil {
+			return persistedThreadRecord{}, false
+		}
 	}
 	if rec.Detail.ID == "" {
 		rec.Detail.ID = id
@@ -300,6 +313,65 @@ func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord
 	reconcilePersistedDetail(&rec.Detail)
 	rec.Detail = normalizeThreadDetail(rec.Detail)
 	return rec, true
+}
+
+// readThread returns a thread's file as it is.
+func (s *ThreadStore) readThread(id string) ([]byte, bool) {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return nil, false
+	}
+	raw, err := os.ReadFile(p)
+	return raw, err == nil
+}
+
+// bigThread is the file size from which a thread's turns are read side by side.
+const bigThread = 4 << 20
+
+// decodeBig reads the turns of a big file on all processors. It leaves a file
+// with a field that this daemon does not know to decode, which keeps the field.
+func (s *ThreadStore) decodeBig(path string, raw []byte, rec *persistedThreadRecord) bool {
+	if len(raw) < bigThread {
+		return false
+	}
+	rest, turns, ok := splitTurns(raw)
+	if !ok {
+		return false
+	}
+	strict := func(raw []byte, v any) bool {
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		return d.Decode(v) == nil
+	}
+	if !strict(rest, rec) {
+		return false
+	}
+	rec.Detail.Turns = make([]Turn, len(turns))
+	var bad atomic.Bool
+	inParallel(len(turns), func(i int) {
+		if !strict(turns[i], &rec.Detail.Turns[i]) {
+			bad.Store(true)
+		}
+	})
+	if bad.Load() {
+		return false
+	}
+	s.mu.Lock()
+	delete(s.extra, filepath.Base(path))
+	s.mu.Unlock()
+	return true
+}
+
+// mayHold reports whether the thread's file has needle in it, in any case.
+// Most threads do not match a search, and this is 8 times faster than
+// decoding and scrubbing them. An unreadable file counts as a yes.
+func (s *ThreadStore) mayHold(id, needle string) bool {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return true
+	}
+	raw, err := os.ReadFile(p)
+	return err != nil || bytes.Contains(bytes.ToLower(raw), []byte(needle))
 }
 
 // SaveThread atomically writes one thread file with mode 0600.
@@ -315,6 +387,53 @@ func (s *ThreadStore) SaveThread(rec persistedThreadRecord) error {
 		return err
 	}
 	return writeAtomicFile0600(s.dir, p, data)
+}
+
+// saveScrubbed is SaveThread for a thread whose turns are scrubbed and shaped. It
+// encodes the turns side by side and writes the same bytes.
+func (s *ThreadStore) saveScrubbed(rec persistedThreadRecord) error {
+	p, err := s.threadPath(rec.Detail.ID)
+	if err != nil {
+		return err
+	}
+	rec.Version = threadStoreVersion
+	s.mu.Lock()
+	extra := s.extra[filepath.Base(p)]
+	s.mu.Unlock()
+	if extra != nil {
+		data, err := keepjson.Encode(rec, extra)
+		if err != nil {
+			return err
+		}
+		return writeAtomicFile0600(s.dir, p, data)
+	}
+	turns := rec.Detail.Turns
+	rec.Detail.Turns = []Turn{}
+	rest, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	at := bytes.Index(rest, []byte(`"turns":[]`))
+	if at < 0 {
+		return fmt.Errorf("thread %s has no turns field", rec.Detail.ID)
+	}
+	if len(turns) == 0 {
+		return writeAtomicFile0600(s.dir, p, rest)
+	}
+	at += len(`"turns":[`)
+	parts := make([][]byte, len(turns)*2+1)
+	parts[0], parts[len(parts)-1] = rest[:at], rest[at:]
+	errs := make([]error, len(turns))
+	inParallel(len(turns), func(i int) {
+		parts[2*i+1], errs[i] = json.Marshal(turns[i])
+		if i > 0 {
+			parts[2*i] = []byte{','}
+		}
+	})
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	return writeAtomicFile0600(s.dir, p, parts...)
 }
 
 // SaveIndex atomically writes index.json with mode 0600.
@@ -348,9 +467,94 @@ func (s *ThreadStore) DeleteThread(id string) {
 		return
 	}
 	_ = os.Remove(p)
+	_ = os.Remove(s.lightPath(id))
 	s.mu.Lock()
 	delete(s.extra, filepath.Base(p))
 	s.mu.Unlock()
+}
+
+// lightPath is where a big thread's light view is kept. It is a folder of its
+// own, which no reader of the thread files looks into.
+func (s *ThreadStore) lightPath(id string) string {
+	return filepath.Join(s.dir, "light", id+".bin")
+}
+
+// threadStamp says which version of a thread's file is on disk.
+func (s *ThreadStore) threadStamp(id string) (size, mtime int64, ok bool) {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return 0, 0, false
+	}
+	return st.Size(), st.ModTime().UnixNano(), true
+}
+
+func (s *ThreadStore) lightIsGood(id string) bool {
+	f, _, _, ok := s.openLight(id)
+	if ok {
+		_ = f.Close()
+	}
+	return ok
+}
+
+// openLight opens a thread's side file if it was made from the thread file that
+// is on disk now. base is where its first turn starts.
+func (s *ThreadStore) openLight(id string) (f *os.File, head lightFileHead, base int64, ok bool) {
+	size, mtime, found := s.threadStamp(id)
+	if !found {
+		return nil, head, 0, false
+	}
+	f, err := os.Open(s.lightPath(id))
+	if err != nil {
+		return nil, head, 0, false
+	}
+	var n [4]byte
+	if _, err = io.ReadFull(f, n[:]); err == nil {
+		st, serr := f.Stat()
+		l := int64(binary.BigEndian.Uint32(n[:]))
+		if serr == nil && l <= st.Size() {
+			raw := make([]byte, l)
+			if _, err = io.ReadFull(f, raw); err == nil && json.Unmarshal(raw, &head) == nil &&
+				head.Version == lightFileVersion && head.Size == size && head.ModTime == mtime {
+				return f, head, 4 + l, true
+			}
+		}
+	}
+	_ = f.Close()
+	return nil, head, 0, false
+}
+
+func (s *ThreadStore) saveLight(id string, size, mtime int64, thread ThreadDetail, views []*turnView) {
+	thread.PendingApprovals = nil
+	head := lightFileHead{Version: lightFileVersion, Size: size, ModTime: mtime, Thread: thread, Turns: make([]lightFileTurn, len(views))}
+	for i, v := range views {
+		if v.src.Streaming || slices.ContainsFunc(v.src.Steps, stepRuns) || slices.ContainsFunc(turnApprovalList(v.src), approvalPends) {
+			return // the thread file is mended when it is read; this copy would not be
+		}
+		head.Turns[i] = lightFileTurn{ID: v.src.ID, CreatedAt: v.src.CreatedAt, Len: len(v.light), Left: v.left, Sum: v.sum[:]}
+	}
+	if raw, err := encodeLightFile(head, views); err == nil {
+		_ = writeAtomicFile0600(filepath.Dir(s.lightPath(id)), s.lightPath(id), raw)
+	}
+}
+
+// sweepLight removes side files whose thread is gone: a daemon from before them
+// deletes only the thread.
+func (s *ThreadStore) sweepLight() {
+	dir := filepath.Join(s.dir, "light")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		id := strings.TrimSuffix(e.Name(), ".bin")
+		if _, _, ok := s.threadStamp(id); !ok {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 type threadAttachmentScan struct {
@@ -450,7 +654,7 @@ func (s *ThreadStore) CollectReferencedAttachmentIDs(skipIDs map[string]bool) ma
 	return out
 }
 
-func writeAtomicFile0600(dir, dst string, data []byte) error {
+func writeAtomicFile0600(dir, dst string, data ...[]byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -459,10 +663,12 @@ func writeAtomicFile0600(dir, dst string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
+	for _, part := range data {
+		if _, err := f.Write(part); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()

@@ -1,5 +1,6 @@
 ---
 title: Notifications
+search_title: Get notified when Claude Code is done or needs you
 description: Get told in your browser, by email, on your phone, in Google Chat or in Slack when an agent is done or needs you, and answer from there.
 section: Using repose
 order: 16

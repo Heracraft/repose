@@ -1,5 +1,6 @@
 ---
 title: Pricing
+search_title: repose pricing and plans
 description: The plans, the free week, your own hardware, and what happens when you change, cancel or miss a payment.
 section: Account
 order: 30

@@ -39,6 +39,7 @@ func TestKindCoversAllHostdCommands(t *testing.T) {
 		{Cmd: &hostdv1.Command_SetUpdateHold{}},
 		{Cmd: &hostdv1.Command_SetWorkspaceBinary{}},
 		{Cmd: &hostdv1.Command_SetLayer{}},
+		{Cmd: &hostdv1.Command_SetAgentPacks{}},
 		{Cmd: &hostdv1.Command_PrefetchBase{}},
 		{Cmd: &hostdv1.Command_FreezeGuest{}},
 		{Cmd: &hostdv1.Command_SetHostFreeze{}},

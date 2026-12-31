@@ -151,7 +151,7 @@ describe('goals in the store', () => {
 				goals = goals.map((x) => (x === held ? next : x));
 				return jsonResponse({ goal: next });
 			}
-			if (url.endsWith('/threads/batch')) {
+			if (/\/threads\/batch(\?view=light\S*)?$/.test(url)) {
 				const ids = (body.thread_ids ?? body.ids ?? []) as string[];
 				threads = threads.map((t) => (ids.includes(t.id) ? { ...t, settled: true, bucket: 'settled' } : t));
 				return jsonResponse({ succeeded: ids, failed: [] });
@@ -357,7 +357,7 @@ describe('goals in the store', () => {
 		await boot();
 		expect(store.activeThreadId).toBe('other');
 		await store.markGoalThreadsDone('lead');
-		const batches = calls.filter((c) => c.url.endsWith('/threads/batch'));
+		const batches = calls.filter((c) => /\/threads\/batch(\?view=light\S*)?$/.test(c.url));
 		expect(batches).toHaveLength(1);
 		expect(store.threads.filter((t) => t.settled).map((t) => t.id).sort()).toEqual(['lead', 'other']);
 		// The person did not ask to go anywhere.
@@ -373,7 +373,7 @@ describe('goals in the store', () => {
 		const goalPatch = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/goals/lead'));
 		expect(goalPatch?.body).toEqual({ name: 'Card payments' });
 		expect(store.goals[0].name).toBe('Card payments');
-		const threadPatch = calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/threads/lead'));
+		const threadPatch = calls.find((c) => c.method === 'PATCH' && /\/threads\/lead(\?view=light\S*)?$/.test(c.url));
 		expect(threadPatch?.body).toEqual({ title: 'Card payments' });
 		expect(store.goalNameOf(store.goals[0])).toBe('Card payments');
 		// The person named it: the lead's later name for the goal does not replace theirs.
@@ -827,7 +827,7 @@ describe('split thread live multi-pane state', () => {
 		const realFetch = globalThis.fetch;
 		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input).split('?')[0];
-			if (url.endsWith('/threads/worker-1') && (!init?.method || init.method === 'GET')) {
+			if (/\/threads\/worker-1(\?view=light\S*)?$/.test(url) && (!init?.method || init.method === 'GET')) {
 				await new Promise<void>((r) => (resolveW1 = r));
 			}
 			return realFetch(input, init);
@@ -1095,7 +1095,7 @@ describe('split thread live multi-pane state', () => {
 		expect(
 			calls.some(
 				(c) =>
-					c.url.endsWith('/threads/worker-1') &&
+					/\/threads\/worker-1(\?view=light\S*)?$/.test(c.url) &&
 					c.method === 'PATCH' &&
 					c.body.continue_after_limit === true
 			)

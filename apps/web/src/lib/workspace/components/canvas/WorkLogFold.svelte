@@ -22,6 +22,7 @@
 	import { goalCommandLine } from '$lib/workspace/goalTranscript';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
+	import { leftOut, wantsText } from '$lib/workspace/threadOpen';
 	import { extractBinaryImageMime, isImageToolStep } from '$lib/workspace/toolImage';
 	import type { ListeningPort, ThreadSummary, ToolStep } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
@@ -37,7 +38,8 @@
 		durationMs,
 		shell = false,
 		focusFileRequest = null,
-		focusStepRequest = null
+		focusStepRequest = null,
+		loadText
 	}: {
 		steps?: ToolStep[] | null;
 		machine?: string;
@@ -49,6 +51,8 @@
 		shell?: boolean;
 		focusFileRequest?: { filePath: string; nonce: number } | null;
 		focusStepRequest?: { stepId: string; parentStepId?: string; nonce: number } | null;
+		/** Gets the long text that these steps came without. False when it could not. */
+		loadText?: (stepIds: string[]) => Promise<boolean>;
 	} = $props();
 
 	let targetMachine = $derived(machine || workspaceStore.activeMachineSlug);
@@ -57,12 +61,7 @@
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
 	// A folded group still says which of its commands left an app running.
 	let foldedApps = $derived(
-		liveAppPorts(
-			safeSteps
-				.filter((s) => s.kind === 'bash')
-				.map((s) => s.output ?? '')
-				.join('\n')
-		)
+		livePorts(safeSteps.filter((s) => s.kind === 'bash').flatMap(printedPorts))
 	);
 	// A collapsed turn keeps the rows of its subagents and of what the person ran in it.
 	const isPinned = (s: ToolStep) => s.kind === 'subagent' || Boolean(s.by_user);
@@ -93,7 +92,9 @@
 	let lastFocusNonce = 0;
 	let lastStepFocusNonce = 0;
 
-	let hasThinking = $derived(safeSteps.some((s) => s.kind === 'think' && Boolean(s.output?.trim())));
+	let hasThinking = $derived(
+		safeSteps.some((s) => s.kind === 'think' && (Boolean(s.output?.trim()) || wantsText(s)))
+	);
 	let hasAnyOpenStep = $derived(safeSteps.some((s) => Boolean(openSteps[s.id])));
 	let isExpanded = $derived(
 		manualOpen !== null
@@ -101,6 +102,47 @@
 			: streaming || paused || (workspaceStore.alwaysExpandThinking && hasThinking)
 	);
 	let visibleSteps = $derived(isExpanded ? safeSteps : pinnedSteps);
+
+	// A step comes without its long text until a person opens it. A fold with little
+	// of it gets all when it opens, so that no step in it waits.
+	const PRELOAD_BYTES = 256 * 1024;
+	let textFailed = $state(false);
+	let wantedText = $derived.by(() => {
+		const lacking = safeSteps.filter(wantsText);
+		if (lacking.length === 0) return '';
+		const all = manualOpen === true && leftOut(lacking) <= PRELOAD_BYTES;
+		return lacking
+			.filter(
+				(s) =>
+					all ||
+					isStepOpen(s) ||
+					s.substeps?.some(
+						(c) => openSteps[c.id] || c.substeps?.some((g) => openSteps[`${c.id}::${g.id}`])
+					)
+			)
+			.map((s) => s.id)
+			.join('\n');
+	});
+	async function requestText(ids: string[]): Promise<void> {
+		textFailed = false;
+		if (loadText && !(await loadText(ids))) textFailed = true;
+	}
+	$effect(() => {
+		const ids = wantedText;
+		if (ids) untrack(() => void requestText(ids.split('\n')));
+	});
+	/** Copies a step's text, which may first have to come from the machine. */
+	async function copyStepText(key: string, step: ToolStep, field: 'output' | 'command'): Promise<void> {
+		if (step.omitted?.fields.includes(field) && wantsText(step)) {
+			await requestText([step.id]);
+			step = safeSteps.find((s) => s.id === step.id) ?? step;
+			if (wantsText(step)) {
+				toast.error('Could not load the text of this step.');
+				return;
+			}
+		}
+		await copyText(key, step[field] ?? '');
+	}
 	let showFoldHead = $derived(
 		!isSingle && (streaming || paused || foldedSteps.length > 0 || pinnedSteps.length === 0)
 	);
@@ -130,7 +172,7 @@
 		const nextOpen = { ...untrack(() => openSteps) };
 		let changed = false;
 		for (const s of safeSteps) {
-			if (s.kind === 'think' && s.output?.trim() && nextOpen[s.id] === undefined) {
+			if (s.kind === 'think' && (s.output?.trim() || wantsText(s)) && nextOpen[s.id] === undefined) {
 				nextOpen[s.id] = true;
 				changed = true;
 			}
@@ -371,12 +413,12 @@
 					icon: 'promote',
 					run: () => openDelegatedFull(step)
 				},
-				Boolean(output) && {
+				(Boolean(output) || Boolean(step.omitted?.fields.includes('output'))) && {
 					type: 'item',
 					id: 'copy-result',
 					label: 'Copy result',
 					icon: 'copy',
-					run: () => copyText(`subout-${step.id}`, output)
+					run: () => void copyStepText(`subout-${step.id}`, step, 'output')
 				},
 				child.status === 'working' && {
 					type: 'item',
@@ -401,12 +443,12 @@
 					icon: 'copy',
 					run: () => copyText(`cmd-${step.id}`, cmd)
 				},
-				Boolean(output) && {
+				(Boolean(output) || Boolean(step.omitted?.fields.includes('output'))) && {
 					type: 'item',
 					id: 'copy-output',
 					label: 'Copy output',
 					icon: 'copy',
-					run: () => copyText(`out-${step.id}`, output)
+					run: () => void copyStepText(`out-${step.id}`, step, 'output')
 				},
 				Boolean(cmd) &&
 					terminalPanel.scriptsSupported && {
@@ -474,13 +516,15 @@
 		if (step.kind === 'subagent') {
 			return Boolean(
 				(step.substeps && step.substeps.length > 0) ||
+					step.omitted ||
 					step.output ||
 					step.detail ||
 					effectiveSubagentStatus(step) === 'running'
 			);
 		}
 		return Boolean(
-			step.command ||
+			step.omitted ||
+				step.command ||
 				step.detail ||
 				step.output ||
 				step.error_msg ||
@@ -492,14 +536,25 @@
 		);
 	}
 
+	function leftOutEdit(step: ToolStep): boolean {
+		return Boolean(
+			step.omitted &&
+				!step.omitted.loaded &&
+				(step.omitted.fields.includes('new_string') || step.omitted.fields.includes('old_string'))
+		);
+	}
+
 	function isDiffStep(step: ToolStep): boolean {
 		return (
 			(step.kind === 'edit' || step.kind === 'write') &&
-			(Boolean(step.old_string) || Boolean(step.new_string))
+			(Boolean(step.old_string) || Boolean(step.new_string) || leftOutEdit(step))
 		);
 	}
 
 	function getStepDiff(step: ToolStep): ComputedDiff {
+		if (leftOutEdit(step)) {
+			return { hunks: [], additions: step.omitted?.added ?? 0, deletions: step.omitted?.removed ?? 0 };
+		}
 		return computeInlineEditDiff(step.old_string ?? '', step.new_string ?? '', {
 			context: 2,
 			filePath: step.file_path
@@ -573,8 +628,11 @@
 	 * The ports a command printed that an app still answers on. A chip for a
 	 * server that has stopped would open a dead Preview, so it goes with the app.
 	 */
-	function liveAppPorts(text?: string): ListeningPort[] {
-		const printed = detectPorts(text);
+	function printedPorts(step: ToolStep): number[] {
+		return step.output ? detectPorts(step.output) : (step.omitted?.ports ?? []);
+	}
+
+	function livePorts(printed: number[]): ListeningPort[] {
 		if (printed.length === 0) return [];
 		return filterPreviewablePorts(workspaceStore.ports, workspaceSelfPort()).filter((p) =>
 			printed.includes(p.port)
@@ -1217,7 +1275,7 @@
 	{@const diffStep = isDiffStep(step)}
 	{@const stepDiff = diffStep ? getStepDiff(step) : null}
 	{@const stepOpen = isStepOpen(step)}
-	{@const ports = step.kind === 'bash' ? liveAppPorts(step.output) : []}
+	{@const ports = step.kind === 'bash' ? livePorts(printedPorts(step)) : []}
 	{@const isThink = step.kind === 'think'}
 	{@const isSubagent = step.kind === 'subagent' && !nested}
 	{@const subStatus = isSubagent ? effectiveSubagentStatus(step) : step.status}
@@ -1380,6 +1438,18 @@
 			{:else}
 				{@render renderLayer2(step, isThink, isSubagent, subStatus, flatSubs, stepDiff, standalone)}
 			{/if}
+			{#if step.omitted && !step.omitted.loaded}
+				<div class="step-text-wait" aria-live="polite">
+					{#if textFailed}
+						<span>Could not load this step.</span>
+						<button type="button" class="step-text-retry ws-interactive" onclick={() => void requestText(wantedText.split('\n'))}>
+							Try again
+						</button>
+					{:else}
+						<span class="ws-text-shimmer">Loading…</span>
+					{/if}
+				</div>
+			{/if}
 		{/if}
 	</div>
 {/snippet}
@@ -1400,7 +1470,7 @@
 		{/if}
 		{#if step.output}
 			<pre class="mine-out ws-scroll ws-mono">{step.output}</pre>
-		{:else if step.status !== 'running'}
+		{:else if step.status !== 'running' && !step.omitted}
 			<span class="l2-out-label">No output</span>
 		{/if}
 		<div class="mine-acts">
@@ -1532,6 +1602,24 @@
 {/if}
 
 <style>
+	.step-text-wait {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 10px 8px;
+		font-size: 12px;
+		color: var(--ws-ink-muted);
+	}
+	.step-text-retry {
+		padding: 0;
+		border: 0;
+		background: none;
+		font: inherit;
+		color: var(--ws-ink);
+		text-decoration: underline;
+		cursor: pointer;
+	}
+
 	.worklog {
 		display: flex;
 		flex-direction: column;

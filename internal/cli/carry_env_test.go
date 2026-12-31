@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -207,5 +208,169 @@ func TestSyncCarriesEnvFiles(t *testing.T) {
 	}
 	if s := sync(); len(s.EnvKept) != 0 {
 		t.Errorf("named again on the next unchanged run: %v", s.EnvKept)
+	}
+}
+
+func TestScanEnvCloudKeysAllConnectors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		group string
+		vars  []string
+	}{
+		{"aws", []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"}},
+		{"cloudflare", []string{"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CF_API_TOKEN", "CF_API_KEY"}},
+		{"github", []string{"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT"}},
+		{"gcp", []string{"GOOGLE_APPLICATION_CREDENTIALS", "GCP_SERVICE_ACCOUNT_KEY", "GOOGLE_CLOUD_KEYFILE_JSON"}},
+		{"azure", []string{"AZURE_CLIENT_SECRET", "ARM_CLIENT_SECRET"}},
+		{"grafana", []string{"GRAFANA_SERVICE_ACCOUNT_TOKEN", "GRAFANA_API_KEY"}},
+		{"coolify", []string{"COOLIFY_API_TOKEN", "COOLIFY_TOKEN"}},
+	}
+	const secretVal = "super-secret-live-credential-987654"
+	for _, tc := range cases {
+		for _, v := range tc.vars {
+			t.Run(tc.group+"/"+v, func(t *testing.T) {
+				got := scanEnvCloudKeys([]envFile{{Rel: ".env", Body: []byte(v + "=" + secretVal + "\n")}})
+				want := "Warning: .env has cloud keys (" + v + "). Use `repose connectors` instead of copying them into the machine, or disable .env copy with `repose secrets choose --off env`."
+				if got != want {
+					t.Fatalf("got  %q\nwant %q", got, want)
+				}
+				if strings.Contains(got, secretVal) {
+					t.Fatalf("warning leaked secret value: %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestScanEnvCloudKeysValuePrefixes(t *testing.T) {
+	t.Parallel()
+	for _, pfx := range []string{"ghp_", "github_pat_", "gho_", "ghs_", "glsa_"} {
+		val := pfx + "abc1234567890xyz"
+		got := scanEnvCloudKeys([]envFile{{Rel: ".env", Body: []byte("CUSTOM_TOKEN=" + val + "\n")}})
+		if !strings.Contains(got, "CUSTOM_TOKEN") {
+			t.Errorf("prefix %q did not match: %q", pfx, got)
+		}
+		if strings.Contains(got, val) || strings.Contains(got, pfx) {
+			t.Errorf("warning leaked token value/prefix %q: %q", pfx, got)
+		}
+		// Bare prefix with no token body is ignored.
+		if bare := scanEnvCloudKeys([]envFile{{Rel: ".env", Body: []byte("CUSTOM_TOKEN=" + pfx + "\n")}}); bare != "" {
+			t.Errorf("bare prefix %q matched unexpectedly: %q", pfx, bare)
+		}
+	}
+}
+
+func TestScanEnvCloudKeysExclusionsAndPlaceholders(t *testing.T) {
+	t.Parallel()
+	body := strings.Join([]string{
+		"AWS_REGION=us-east-1",
+		"AWS_ENDPOINT_URL=http://127.0.0.1:9228/aws",
+		"CLOUDFLARE_ACCOUNT_ID=0123456789abcdef",
+		"AZURE_TENANT_ID=11111111-2222-3333-4444-555555555555",
+		"AZURE_CLIENT_ID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		"GRAFANA_URL=https://grafana.example.com",
+		"COOLIFY_URL=https://coolify.example.com",
+		"NEXT_PUBLIC_GITHUB_TOKEN=ghp_publicnotsecret123",
+		"VITE_CLOUDFLARE_API_TOKEN=glsa_publicnotsecret123",
+		"DATABASE_URL=postgres://localhost/app",
+		"AWS_ACCESS_KEY_ID=",
+		"AWS_SECRET_ACCESS_KEY=   ",
+		"AWS_SESSION_TOKEN=repose-connector-placeholder",
+		"CLOUDFLARE_API_TOKEN=changeme",
+		"CF_API_TOKEN=your_cloudflare_token",
+		"GITHUB_TOKEN=xxx",
+		"GH_TOKEN=xxxxxxx",
+		"AZURE_CLIENT_SECRET=<paste-secret-here>",
+		"COOLIFY_API_TOKEN=${COOLIFY_API_TOKEN}",
+		"",
+	}, "\n")
+	if got := scanEnvCloudKeys([]envFile{{Rel: ".env", Body: []byte(body)}}); got != "" {
+		t.Fatalf("expected no warning, got %q", got)
+	}
+}
+
+func TestScanEnvCloudKeysSkipsExampleFiles(t *testing.T) {
+	t.Parallel()
+	realKey := []byte("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n")
+	files := []envFile{
+		{Rel: ".env.example", Body: realKey},
+		{Rel: ".env.sample", Body: realKey},
+		{Rel: ".env.template", Body: realKey},
+		{Rel: ".env.dist", Body: realKey},
+		{Rel: "apps/api/.env.local.example", Body: realKey},
+	}
+	if got := scanEnvCloudKeys(files); got != "" {
+		t.Fatalf("example/template files should be skipped, got %q", got)
+	}
+}
+
+func TestScanEnvCloudKeysMalformedSilent(t *testing.T) {
+	t.Parallel()
+	malformed := []byte("NOT_A_VALID_LINE_WITH_SECRET_VALUE\nAWS_SECRET_ACCESS_KEY=\"unclosed-secret-value\n")
+	if got := scanEnvCloudKeys([]envFile{{Rel: ".env", Body: malformed}}); got != "" {
+		t.Fatalf("malformed .env should be ignored silently, got %q", got)
+	}
+	// A sibling valid .env still warns without leaking malformed content.
+	got := scanEnvCloudKeys([]envFile{
+		{Rel: ".env", Body: malformed},
+		{Rel: "apps/api/.env", Body: []byte("COOLIFY_API_TOKEN=live-coolify-token-123\n")},
+	})
+	want := "Warning: apps/api/.env has cloud keys (COOLIFY_API_TOKEN). Use `repose connectors` instead of copying them into the machine, or disable .env copy with `repose secrets choose --off env`."
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if strings.Contains(got, "unclosed-secret-value") || strings.Contains(got, "live-coolify-token-123") {
+		t.Fatalf("warning leaked secret content: %q", got)
+	}
+}
+
+func TestScanEnvCloudKeysMultiFileAndCap(t *testing.T) {
+	t.Parallel()
+	files := []envFile{
+		{Rel: ".env", Body: []byte("AWS_ACCESS_KEY_ID=AKIA1234567890\nAWS_SECRET_ACCESS_KEY=secret1\nCLOUDFLARE_API_TOKEN=cfsecret1\n")},
+		{Rel: "apps/api/.env", Body: []byte("AWS_SECRET_ACCESS_KEY=secret2\nGITHUB_TOKEN=ghp_live123456\nAZURE_CLIENT_SECRET=azsecret1\nCOOLIFY_API_TOKEN=coolsecret1\n")},
+	}
+	got := scanEnvCloudKeys(files)
+	want := "Warning: .env and apps/api/.env have cloud keys (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, CLOUDFLARE_API_TOKEN, GITHUB_TOKEN and 2 more). Use `repose connectors` instead of copying them into the machine, or disable .env copy with `repose secrets choose --off env`."
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	for _, secret := range []string{"AKIA1234567890", "secret1", "cfsecret1", "secret2", "ghp_live123456", "azsecret1", "coolsecret1"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("warning leaked %q: %q", secret, got)
+		}
+	}
+}
+
+func TestScanEnvCloudKeysRepeatSuppressionViaCarryNoter(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	const projectID = "proj-env-warn"
+
+	run := func(files []envFile) string {
+		var out, errOut bytes.Buffer
+		e := &Env{Dir: dir, Out: &out, ErrOut: &errOut}
+		noted := newCarryNoter(e.Dir, projectID)
+		if w := scanEnvCloudKeys(files); w != "" {
+			noted.warn(e, w)
+		}
+		noted.print(e, nil, nil, false, nil)
+		return errOut.String()
+	}
+
+	files1 := []envFile{{Rel: ".env", Body: []byte("AWS_SECRET_ACCESS_KEY=live-secret-1\n")}}
+	first := run(files1)
+	if !strings.Contains(first, "Warning: .env has cloud keys (AWS_SECRET_ACCESS_KEY).") {
+		t.Fatalf("first run did not warn: %q", first)
+	}
+	// Second run with the same findings is suppressed.
+	if second := run(files1); second != "" {
+		t.Fatalf("second run repeated warning: %q", second)
+	}
+	// Third run with a new finding set warns again.
+	files2 := []envFile{{Rel: ".env", Body: []byte("AWS_SECRET_ACCESS_KEY=live-secret-1\nCLOUDFLARE_API_TOKEN=live-cf-2\n")}}
+	third := run(files2)
+	if !strings.Contains(third, "Warning: .env has cloud keys (AWS_SECRET_ACCESS_KEY, CLOUDFLARE_API_TOKEN).") {
+		t.Fatalf("third run with changed findings did not warn: %q", third)
 	}
 }

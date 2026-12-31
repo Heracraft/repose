@@ -1,5 +1,6 @@
 ---
 title: SSH and editors
+search_title: Connect VS Code, Cursor or Claude Desktop over SSH
 description: Every project is an SSH host. Open it in VS Code, Cursor, Zed, Claude Desktop or JetBrains, while your SSH keys stay on your laptop.
 section: Using repose
 order: 10.5
@@ -46,9 +47,9 @@ The session runs on the machine, in its checkout, in Desktop's Code tab.
 
 ## Other apps
 
-T3 Code and the Codex app connect to `todo-app.repose` over SSH. Like Claude Desktop, they need the repose CLI and `repose login` on their computer. We haven't tested them with repose yet.
+T3 Code and the Codex app connect to `todo-app.repose` over SSH. Like Claude Desktop, they need the repose CLI and `repose login` on their computer. We haven't tested the Codex app with repose yet.
 
-- **T3 Code:** **Settings** → **Environments** → **Add environment** → **SSH**. [Tutorial](/docs/tutorial-t3-code).
+- **T3 Code:** **Settings** → **Environments** → **Add environment** → **SSH**. [T3 Code on a remote machine](/docs/tutorial-t3-code).
 - **Codex app:** **Settings** → **Connections**. If the machine isn't listed, add the line `Host todo-app.repose` to `~/.ssh/config`.
 
 ## When it doesn't connect

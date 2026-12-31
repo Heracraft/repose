@@ -215,7 +215,7 @@ describe('sidebar custom group pruning safety across machine lifecycle & /thread
 					}
 					return jsonResponse({ threads: liveThreadsBySlug[slug] ?? [] });
 				}
-				const detailMatch = rest.match(/^machines\/[^/]+\/threads\/([^/?]+)$/);
+				const detailMatch = rest.match(/^machines\/[^/]+\/threads\/([^/?]+)(?:\?.*)?$/);
 				if (detailMatch) {
 					const tid = decodeURIComponent(detailMatch[1]);
 					const found = (liveThreadsBySlug[slug] ?? []).find((t) => t.id === tid);
@@ -306,6 +306,23 @@ describe('sidebar custom group pruning safety across machine lifecycle & /thread
 		]);
 		expect(putStateCalls).toEqual([]);
 
+		store.dispose();
+	});
+
+	it('calls no open thread gone, or the rail would record and prune its visit without end', async () => {
+		installMocks();
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'kanali', threadId: 't1' });
+		saveSidebarOrgState({ ...loadSidebarOrgState(), visitedAt: { 'kanali:t1': 1, 'kanali:t2': 1 } });
+
+		// Another device deletes both; t1 is still on this screen.
+		liveThreadsBySlug.kanali = [makeThread('kanali', 't4')];
+		await store.refreshThreads();
+		expect(store.activeThreadId).toBe('t1');
+		expect([...store.goneThreadKeys]).toEqual(['kanali:t2']);
+
+		await store.selectThread('kanali', 't4');
+		expect(store.goneThreadKeys.has('kanali:t1')).toBe(true);
 		store.dispose();
 	});
 

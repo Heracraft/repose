@@ -101,17 +101,6 @@ func pollDelay(started time.Time) time.Duration {
 	}
 }
 
-// sshWaitTimeout is how long a command that has just started or created
-// the machine waits for its first ssh answer; sshWaitShort is the wait of
-// one that found it running (ps, exec, cp, ssh, status), where a minute
-// of silence reads as a hang (DECISIONS I-634).
-var (
-	sshWaitTimeout = 60 * time.Second
-	sshWaitShort   = 15 * time.Second
-)
-
-const sshRetryInterval = time.Second
-
 // errPromptNotSubmitted marks the give-up of I-752's submit loop: the
 // agent started and the prompt was typed, only the Enter was never
 // taken. A caller that wraps a failed start must not call this "could
@@ -577,12 +566,16 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 			b.mc, b.mcNotes = buildMCPCarry(e.HomeDir, gitRepoRoot(repoRoot), project.Slug, target.Checkout) // I-556
 			carryDone <- b
 		}()
+		var envOnce sync.Once
+		var envRes builtEnv
 		waitEnv := func() []envFile {
-			b := <-envDone
-			if b.err != nil {
-				e.warn("Could not list your .env files (%s); none were sent.", oneLine(b.err.Error()))
-			}
-			return b.envs
+			envOnce.Do(func() {
+				envRes = <-envDone
+				if envRes.err != nil {
+					e.warn("Could not list your .env files (%s); none were sent.", oneLine(envRes.err.Error()))
+				}
+			})
+			return envRes.envs
 		}
 		// Another checkout has the folder's own remote, not the machine's
 		// (I-480). A temporary machine has no remote_url on the api so later
@@ -669,6 +662,11 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		}
 		for _, w := range summary.Warnings() {
 			_, _ = fmt.Fprintln(e.ErrOut, w)
+		}
+		if !skip[envLogin] {
+			if w := scanEnvCloudKeys(waitEnv()); w != "" {
+				noted.warn(e, w)
+			}
 		}
 		noted.print(e, summary.Copied, skip, chosen, summary.Carried)
 	} else {
@@ -1071,23 +1069,6 @@ func connect(ctx context.Context, e *Env, project *Project) (sshTarget, error) {
 	return target, nil
 }
 
-// sshWait is how long this command waits for the machine's first ssh
-// answer: a minute after it started or created the machine, else
-// sshWaitShort (I-634).
-//
-// A frozen machine counts as the first case. It is `running`, so a
-// command that found it running would take the 15 s of sshWaitShort --
-// and the gateway spends up to its own wake budget before the dial it
-// then has to make, which can be most of that 15 s on one attempt. The
-// machine is fine; the user would read "did not answer ssh" about a
-// machine whose processes are all still there (DECISIONS I-822).
-func (e *Env) sshWait() time.Duration {
-	if e.longSSHWait {
-		return sshWaitTimeout
-	}
-	return sshWaitShort
-}
-
 // waitFrozen gives a machine the api reports frozen the long first-ssh
 // wait, because the gateway wakes it inside the dial.
 func (e *Env) waitFrozen(p *Project) {
@@ -1124,71 +1105,6 @@ func (e *Env) connectingPhase(p *Project) (slow func(), done func()) {
 		started = pr
 	}
 	return slow, func() { started.End() }
-}
-
-// The gateway's refusals that are about the certificate itself
-// (docs/interfaces/ssh-gateway.md, internal/gateway/server.go): a fresh
-// certificate can fix these. The others (busy, rate limited, the control
-// plane, a guest not accepting yet, a stopped or unknown project) cannot,
-// and must not spend the one re-issue.
-var (
-	certRefusals = []string{
-		"certificate revoked", "certificate expired", "certificate not yet valid",
-		"certificate not signed by the repose ca", "certificate required", "certificate not valid for this project",
-	}
-	otherRefusals = []string{
-		"gateway busy", "too many open connections", "too many authentication attempts", "cannot reach control plane",
-		"not accepting connections yet", "is stopped", "no such project", "login name must be",
-		// The two route refusals (I-721). Neither is about the
-		// certificate, and before this both fell through to the bare
-		// "permission denied" below and spent connect's one forced
-		// re-issue on a machine whose address the api did not hold.
-		"the control plane cannot reach", "repose has no address for it",
-	}
-)
-
-// isCertRefusal reports whether ssh's failure is the gateway refusing the
-// certificate: one of its certificate banners, or a bare `Permission
-// denied` with none of its other banners (a gateway too old to say).
-func isCertRefusal(se *sshError) bool {
-	if se.ExitCode != 255 {
-		return false
-	}
-	s := strings.ToLower(se.Stderr)
-	for _, m := range certRefusals {
-		if strings.Contains(s, m) {
-			return true
-		}
-	}
-	for _, m := range otherRefusals {
-		if strings.Contains(s, m) {
-			return false
-		}
-	}
-	return strings.Contains(s, "permission denied")
-}
-
-// certRefusalHandler is connect's answer to a refused connection
-// (DECISIONS I-175): the first certificate refusal (revoked, expired, a
-// CA rotation, a project the certificate predates) gets one forced
-// re-issue and an immediate retry; a certificate refusal after that ends
-// the wait at once with what the gateway said, instead of 60 s of retries
-// ending in "SSH did not answer". Any other refusal keeps waiting.
-func certRefusalHandler(reissue func() error) func(*sshError) (bool, error) {
-	reissued := false
-	return func(se *sshError) (bool, error) {
-		if !isCertRefusal(se) {
-			return false, nil
-		}
-		if !reissued {
-			reissued = true
-			if err := reissue(); err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-		return false, exitf(ExitGeneric, "The gateway refused a certificate issued just now (%s). `repose login` as the account that owns the project, and try again.", sshStderrDetail(se.Stderr))
-	}
 }
 
 // warn prints one warning to stderr.
@@ -1411,31 +1327,6 @@ const attachTTYGuard = `[ -t 0 ] || { echo 'Attaching needs a terminal, and this
 const attachTermFallback = `if [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && command -v infocmp >/dev/null 2>&1 && ! infocmp "$TERM" >/dev/null 2>&1; then export TERM=xterm-256color; fi
 `
 
-// The gateway's banners the CLI acts on (internal/gateway/server.go).
-const (
-	gatewayResting = " is frozen and wakes once you "
-	// gatewayRestingOld is the same banner from an api before I-1820,
-	// accepted for one release.
-	gatewayRestingOld = " is resting and wakes once you "
-	gatewayOffline    = " is on a host the control plane cannot reach right now"
-	gatewayNotReady   = " is not accepting connections yet"
-)
-
-// errHostOffline is an ssh the gateway refused because the machine's host
-// does not answer; the caller says which host (offlineError).
-var errHostOffline = errors.New("host offline")
-
-// gatewayFinal is the gateway's banner line in ssh's stderr that holds
-// marker, "" when there is none.
-func gatewayFinal(stderr, marker string) string {
-	for _, l := range strings.Split(stderr, "\n") {
-		if l = strings.TrimSpace(l); strings.Contains(l, marker) {
-			return strings.TrimSuffix(l, ".")
-		}
-	}
-	return ""
-}
-
 // offlineError is what a user reads when the machine's host is offline
 // (review pass 2, P1-2): the host by name and the one thing to do.
 func offlineError(ctx context.Context, e *Env, p *Project) error {
@@ -1451,132 +1342,6 @@ func offlineError(ctx context.Context, e *Env, p *Project) error {
 		}
 	}
 	return exitf(ExitGeneric, "%s is offline.\nWake it or turn it on; %s answers again once it is back.", who, p.Slug)
-}
-
-// waitForSSH is step 4: `ssh <target> true` until it answers, for up to
-// sshWaitTimeout. onRefused is offered each ssh failure and returns true
-// when it changed something worth an immediate retry (a re-issued
-// certificate). A failure on the laptop's side, which waiting does not
-// clear, ends the wait at once (DECISIONS I-625).
-//
-// slow, when set, is called once after the first failure, so the command
-// can show that it is waiting (I-634).
-func waitForSSH(ctx context.Context, t sshTarget, wait time.Duration, slow func(), onRefused func(*sshError) (bool, error)) error {
-	deadline := time.Now().Add(wait)
-	for first := true; ; first = false {
-		err := runSSHOK(ctx, t, "true")
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			// Ctrl-C killed this ssh: not a missing ssh client.
-			return ctx.Err()
-		}
-		if first && slow != nil {
-			slow()
-		}
-		var se *sshError
-		if errors.As(err, &se) && se.ExitCode == -1 {
-			return exitf(ExitGeneric, "Could not run ssh: %v. repose needs the OpenSSH client (`ssh`) on your PATH.", se.Err)
-		}
-		if se != nil {
-			if fix, ok := laptopSSHFault(se); ok {
-				return exitf(ExitGeneric, "%s", strings.TrimSpace(fmt.Sprintf("ssh on this laptop failed before it reached %s: %s. %s", targetName(t), sshStderrDetail(se.Stderr), fix)))
-			}
-		}
-		if se != nil {
-			// The gateway's answer for a machine that waits for its Mac
-			// to be unlocked, or for an offline host, is final: waiting
-			// out the minute changed nothing and then said "did not
-			// answer ssh", which was false (review pass 2, P1-2).
-			if line := gatewayFinal(se.Stderr, gatewayResting); line != "" {
-				return exitf(ExitGeneric, "%s.", line)
-			}
-			if line := gatewayFinal(se.Stderr, gatewayRestingOld); line != "" {
-				return exitf(ExitGeneric, "%s.", line)
-			}
-			if gatewayFinal(se.Stderr, gatewayOffline) != "" {
-				return errHostOffline
-			}
-		}
-		if se != nil && onRefused != nil {
-			retry, err := onRefused(se)
-			if err != nil {
-				return err
-			}
-			if retry {
-				continue
-			}
-		}
-		if time.Now().After(deadline) {
-			msg := fmt.Sprintf("%s did not answer in %d s.", targetName(t), int(wait.Seconds()))
-			if se != nil {
-				// The gateway's "not accepting connections yet" names an
-				// internal noun and adds nothing to the line above.
-				if detail := sshStderrDetail(se.Stderr); detail != "" && !strings.Contains(detail, gatewayNotReady) {
-					msg += " ssh said: " + detail
-				}
-			}
-			return exitf(ExitGeneric, "%s", msg)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(sshRetryInterval):
-		}
-	}
-}
-
-// targetName is the machine an ssh target reaches, for a message.
-func targetName(t sshTarget) string {
-	if n := len(t.Args); n > 0 && strings.HasSuffix(t.Args[n-1], ".repose") {
-		return strings.TrimSuffix(t.Args[n-1], ".repose")
-	}
-	return "The machine"
-}
-
-// laptopSSHFaults are ssh failures of the laptop's own: its config, its
-// name lookup, its known_hosts. Each is the same a minute later, and the
-// sentence names what fixes it. The first that matches ssh's stderr,
-// lowercased, wins.
-var laptopSSHFaults = []struct {
-	match []string // all of these
-	fix   string
-}{
-	{[]string{"too long for unix domain socket"}, controlPathFix},
-	{[]string{"controlpath too long"}, controlPathFix},
-	{[]string{"bad configuration option"}, "Fix the line ssh names in that file."},
-	{[]string{"garbage at end of line"}, "Fix the line ssh names in that file."},
-	{[]string{"bad owner or permissions on"}, "ssh refuses a config file that others can write; `chmod 600` the file it names."},
-	// NAME.repose is a name only repose's ssh config gives; an ssh that
-	// has not read it looks the name up in DNS.
-	{[]string{"could not resolve hostname", ".repose:"}, "Your ~/.ssh/config does not include ~/.ssh/repose/config, which defines that name; add `Include ~/.ssh/repose/config` at its top."},
-	// ssh's own line names the host that did not resolve (I-631).
-	{[]string{"could not resolve hostname"}, ""},
-	{[]string{"host key verification failed"}, "~/.ssh/repose/known_hosts does not match the gateway; delete it, and the next repose command writes it again."},
-}
-
-// controlPathFix: the socket path comes from repose's own ssh config
-// (~/.ssh/repose/cm-%C, too long under a long home folder) or the user's.
-const controlPathFix = "The ControlPath ssh uses is longer than a socket path may be; set a shorter one for Host *.repose in ~/.ssh/config, above its Include line."
-
-// laptopSSHFault reports whether ssh failed on the laptop's side, and
-// the fix.
-func laptopSSHFault(se *sshError) (string, bool) {
-	if se.ExitCode != 255 {
-		return "", false
-	}
-	s := strings.ToLower(se.Stderr)
-	for _, f := range laptopSSHFaults {
-		all := true
-		for _, m := range f.match {
-			all = all && strings.Contains(s, m)
-		}
-		if all {
-			return f.fix, true
-		}
-	}
-	return "", false
 }
 
 // keepTokenFresh keeps the access token fresh while an attach runs

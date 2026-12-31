@@ -41,6 +41,8 @@ import {
 	type ApprovalDecisionResponse,
 	type BrowserTabsResponse,
 	type CreateMachineRequest,
+	type FindThreadsRequest,
+	type FindThreadsResponse,
 	type FleetResponse,
 	type HealthResponse,
 	type LifecycleAction,
@@ -54,6 +56,7 @@ import {
 	type TerminalWindow,
 	type ThreadCheckpointsResponse,
 	type ThreadDetail,
+	type ThreadDigest,
 	type ThreadSearchResponse,
 	type ThreadSearchScope,
 	type ThreadSummary,
@@ -1010,6 +1013,7 @@ export async function desktopSearchAllThreads(
 		wholeWord?: boolean;
 		regex?: boolean;
 		limit?: number;
+		snippets?: boolean;
 	},
 	signal?: AbortSignal
 ): Promise<ThreadSearchResponse | null> {
@@ -1022,6 +1026,7 @@ export async function desktopSearchAllThreads(
 	if (params.wholeWord) qs.set('word', '1');
 	if (params.regex) qs.set('regex', '1');
 	if (params.limit && params.limit > 0) qs.set('limit', String(params.limit));
+	if (params.snippets === false) qs.set('snippets', '0');
 	const result = await bridge.request(`/desktop/v1/search/threads?${qs.toString()}`, {
 		method: 'GET',
 		headers: { Accept: 'application/json' },
@@ -1035,6 +1040,39 @@ export async function desktopSearchAllThreads(
 		throw parseDesktopError(result.status, result.bodyText);
 	}
 	return JSON.parse(result.bodyText) as ThreadSearchResponse;
+}
+
+/** The answer, or null from a daemon that has no such route. */
+async function desktopFetchOrNull<T>(path: string, init: DesktopFetchInit): Promise<T | null> {
+	try {
+		return await desktopFetchJson<T>(path, init);
+	} catch (err) {
+		if (err instanceof DesktopRequestError && (err.status === 404 || err.status === 501)) return null;
+		throw err;
+	}
+}
+
+/** Digests of awake machines and of the local archive (DECISIONS I-2807). Returns null on older daemons. */
+export function desktopFetchThreadDigests(
+	machine?: string,
+	signal?: AbortSignal
+): Promise<{ digests: ThreadDigest[] } | null> {
+	const query = machine ? `?machine=${encodeURIComponent(machine)}` : '';
+	return desktopFetchOrNull(`/desktop/v1/search/digests${query}`, { signal, timeoutMs: 10_000 });
+}
+
+/** Find by description through repose-desktopd (DECISIONS I-2807). Returns null on older daemons. */
+export function desktopFindThreadsByDescription(
+	req: FindThreadsRequest,
+	opts?: { machine?: string; signal?: AbortSignal; timeoutMs?: number }
+): Promise<FindThreadsResponse | null> {
+	const query = opts?.machine ? `?machine=${encodeURIComponent(opts.machine)}` : '';
+	return desktopFetchOrNull(`/desktop/v1/search/find${query}`, {
+		method: 'POST',
+		body: JSON.stringify(req),
+		signal: opts?.signal,
+		timeoutMs: opts?.timeoutMs ?? 15_000
+	});
 }
 
 /** Reads an archived ThreadDetail from repose-desktopd for read-only viewing of stopped/resting threads. */
@@ -1614,12 +1652,13 @@ export async function desktopListThreads(
 export async function desktopGetThread(
 	machine: string,
 	threadId: string,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	query?: string
 ): Promise<{ thread: ThreadDetail }> {
 	activeMachineHint = machine;
 	const res = await desktopWorkspaceRequest<{ thread?: ThreadDetail } | ThreadDetail>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}${query ? `?${query}` : ''}`,
 		{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
 	);
 	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
@@ -2942,6 +2981,8 @@ export function createDesktopHost(): WorkspaceHost {
 				listWorkspaceThreadIndex: desktopListWorkspaceThreadIndex,
 				putWorkspaceThreadIndex: desktopPutWorkspaceThreadIndex,
 				searchAllThreads: desktopSearchAllThreads,
+				fetchThreadDigests: desktopFetchThreadDigests,
+				findThreadsByDescription: desktopFindThreadsByDescription,
 				getArchivedThread: desktopGetArchivedThread,
 				getArchiveIndex: desktopGetArchiveIndex,
 				ptyWsUrl: desktopPtyWsUrl,

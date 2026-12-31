@@ -351,6 +351,9 @@ type Run struct {
 	// ProjectSlug is set only by the cross-project listing (AllRuns),
 	// where a row has to say which machine it ran on.
 	ProjectSlug string
+	// Headless reports whether this run uses the agent's one-shot form
+	// (DECISIONS I-2782), derived from its trigger (and false for ws: threads).
+	Headless bool
 }
 
 // Input is what a caller asks for. A nil pointer leaves a field as it is
@@ -586,8 +589,8 @@ func (s *Store) Get(ctx context.Context, projectID uuid.UUID, name string) (Trig
 
 // lastRun is one trigger's newest run.
 func (s *Store) lastRun(ctx context.Context, triggerID uuid.UUID) (*Run, error) {
-	rows, err := s.pool.Query(ctx, `select `+runCols+` from trigger_runs
-		where trigger_id = $1 order by created_at desc limit 1`, triggerID)
+	rows, err := s.pool.Query(ctx, `select `+runColsR+`, `+runHeadlessExpr+runFromJoin+`
+		where r.trigger_id = $1 order by r.created_at desc limit 1`, triggerID)
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +598,7 @@ func (s *Store) lastRun(ctx context.Context, triggerID uuid.UUID) (*Run, error) 
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
-	r, err := scanRun(rows)
+	r, err := scanRunHeadless(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -605,16 +608,16 @@ func (s *Store) lastRun(ctx context.Context, triggerID uuid.UUID) (*Run, error) 
 // lastRuns is the newest run of each of a project's triggers, in one
 // query: a list of twenty triggers is not twenty round trips.
 func (s *Store) lastRuns(ctx context.Context, projectID uuid.UUID) (map[uuid.UUID]*Run, error) {
-	rows, err := s.pool.Query(ctx, `select distinct on (trigger_id) `+runCols+`
-		from trigger_runs where project_id = $1 and trigger_id is not null
-		order by trigger_id, created_at desc`, projectID)
+	rows, err := s.pool.Query(ctx, `select distinct on (r.trigger_id) `+runColsR+`, `+runHeadlessExpr+runFromJoin+`
+		where r.project_id = $1 and r.trigger_id is not null
+		order by r.trigger_id, r.created_at desc`, projectID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[uuid.UUID]*Run{}
 	for rows.Next() {
-		r, err := scanRun(rows)
+		r, err := scanRunHeadless(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -650,6 +653,9 @@ const runColsR = `r.id, r.project_id, r.trigger_id, r.trigger_name, r.source, r.
 // test that holds them to the same columns in the same order.
 const RunColsForTest, RunColsRForTest = runCols, runColsR
 
+const runHeadlessExpr = `case when r.tmux_window like 'ws:%' then false else coalesce(t.headless, false) end`
+const runFromJoin = ` from trigger_runs r left join triggers t on t.id = r.trigger_id`
+
 // scanRunWith reads a run and one more column, for a query that joins
 // something onto it.
 func scanRunWith(rows pgx.Rows, r *Run, extra *string) error {
@@ -668,6 +674,22 @@ func scanRun(rows pgx.Rows) (Run, error) {
 	return r, err
 }
 
+func scanRunHeadless(rows pgx.Rows) (Run, error) {
+	var r Run
+	err := rows.Scan(&r.ID, &r.ProjectID, &r.TriggerID, &r.TriggerName, &r.Source, &r.State,
+		&r.Reason, &r.Summary, &r.LinkURL, &r.LinkLabel, &r.Window, &r.DedupeKey, &r.DeliveryID,
+		&r.PayloadBytes, &r.Skips, &r.StartedMachine, &r.PayloadPath, &r.DryRun, &r.PayloadRun,
+		&r.DuplicateOf, &r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt, &r.Headless)
+	return r, err
+}
+
+func scanRunHeadlessWith(rows pgx.Rows, r *Run, extra *string) error {
+	return rows.Scan(&r.ID, &r.ProjectID, &r.TriggerID, &r.TriggerName, &r.Source, &r.State,
+		&r.Reason, &r.Summary, &r.LinkURL, &r.LinkLabel, &r.Window, &r.DedupeKey, &r.DeliveryID,
+		&r.PayloadBytes, &r.Skips, &r.StartedMachine, &r.PayloadPath, &r.DryRun, &r.PayloadRun,
+		&r.DuplicateOf, &r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt, &r.Headless, extra)
+}
+
 // AllRuns lists the user's runs across every project, newest first, each
 // with its project's slug. "What did my agents do last night" is the
 // question the whole layer exists for, and a per-project listing cannot
@@ -677,8 +699,10 @@ func (s *Store) AllRuns(ctx context.Context, userID uuid.UUID, limit int) ([]Run
 	if limit < 1 || limit > 200 {
 		limit = RunsKept
 	}
-	rows, err := s.pool.Query(ctx, `select `+runColsR+`, p.slug
-		from trigger_runs r join projects p on p.id = r.project_id
+	rows, err := s.pool.Query(ctx, `select `+runColsR+`, `+runHeadlessExpr+`, p.slug
+		from trigger_runs r
+		left join triggers t on t.id = r.trigger_id
+		join projects p on p.id = r.project_id
 		where p.user_id = $1 and p.state <> 'destroyed'
 		order by r.created_at desc limit $2`, userID, limit)
 	if err != nil {
@@ -688,7 +712,7 @@ func (s *Store) AllRuns(ctx context.Context, userID uuid.UUID, limit int) ([]Run
 	var out []Run
 	for rows.Next() {
 		var r Run
-		if err := scanRunWith(rows, &r, &r.ProjectSlug); err != nil {
+		if err := scanRunHeadlessWith(rows, &r, &r.ProjectSlug); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -702,17 +726,17 @@ func (s *Store) Runs(ctx context.Context, projectID uuid.UUID, trigger string, l
 	if limit < 1 || limit > 200 {
 		limit = RunsKept
 	}
-	q := `select ` + runCols + ` from trigger_runs where project_id = $1`
+	q := `select ` + runColsR + `, ` + runHeadlessExpr + runFromJoin + ` where r.project_id = $1`
 	args := []any{projectID}
 	if trigger != "" {
 		// By the trigger's id, which is what trigger_runs_trigger holds;
 		// the name is kept on the row for a run whose trigger is gone,
 		// and such a run is nobody's to list by name.
-		q += ` and (trigger_id = (select id from triggers where project_id = $1 and name = $2)
-			or (trigger_id is null and trigger_name = $2))`
+		q += ` and (r.trigger_id = (select id from triggers where project_id = $1 and name = $2)
+			or (r.trigger_id is null and r.trigger_name = $2))`
 		args = append(args, trigger)
 	}
-	q += fmt.Sprintf(` order by created_at desc limit %d`, limit)
+	q += fmt.Sprintf(` order by r.created_at desc limit %d`, limit)
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -720,7 +744,7 @@ func (s *Store) Runs(ctx context.Context, projectID uuid.UUID, trigger string, l
 	defer rows.Close()
 	var out []Run
 	for rows.Next() {
-		r, err := scanRun(rows)
+		r, err := scanRunHeadless(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -731,7 +755,7 @@ func (s *Store) Runs(ctx context.Context, projectID uuid.UUID, trigger string, l
 
 // GetRun returns one run of a project.
 func (s *Store) GetRun(ctx context.Context, projectID, runID uuid.UUID) (Run, error) {
-	rows, err := s.pool.Query(ctx, `select `+runCols+` from trigger_runs where project_id = $1 and id = $2`, projectID, runID)
+	rows, err := s.pool.Query(ctx, `select `+runColsR+`, `+runHeadlessExpr+runFromJoin+` where r.project_id = $1 and r.id = $2`, projectID, runID)
 	if err != nil {
 		return Run{}, err
 	}
@@ -742,5 +766,5 @@ func (s *Store) GetRun(ctx context.Context, projectID, runID uuid.UUID) (Run, er
 		}
 		return Run{}, ErrRunNotFound
 	}
-	return scanRun(rows)
+	return scanRunHeadless(rows)
 }

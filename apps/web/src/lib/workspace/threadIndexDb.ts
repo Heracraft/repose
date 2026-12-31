@@ -1,8 +1,13 @@
+import { toLight } from './threadOpen';
 import type { AttachmentRef, ThreadDetail, ToolStep, Turn } from './types';
 
 const DB_NAME = 'repose.ws.threadIndex.v1';
-const DB_VERSION = 1;
+const OPEN_DB_NAME = 'repose.ws.threadOpen.v1';
+const DB_VERSION = 2;
 const STORE_NAME = 'threads';
+// Holds what the upkeep below needs, so that it reads no thread to do its work.
+const META_INDEX = 'meta';
+const META_PATH = ['machine', 'threadId', 'updatedAt', 'cachedAt', 'approxBytes'];
 
 const MAX_IDB_THREADS = 200;
 const MAX_IDB_BYTES = 40 * 1024 * 1024; // 40 MiB soft budget per origin
@@ -127,6 +132,24 @@ function compactDetailForIdb(detail: ThreadDetail): ThreadDetail {
 		waiting_background: false,
 		turns: keepNewestSummaries(sliced.map(compactTurnForIdb)),
 		queue: [],
+		pending_approvals: [],
+		// The copy is cut, so it is not the turns that a mark names.
+		light: undefined
+	};
+}
+
+/** The copy a thread opens from: every turn as the daemon sent it, never cut. */
+function openCopy(detail: ThreadDetail): ThreadDetail {
+	const light = toLight(detail);
+	return {
+		...light,
+		status: light.status === 'working' ? 'idle' : light.status,
+		bucket: light.bucket === 'active' ? 'ready' : light.bucket,
+		waiting_background: false,
+		turns: light.turns.map((t) =>
+			t.attachments?.length ? { ...t, attachments: t.attachments.map(compactAttachmentForIdb) } : t
+		),
+		queue: [],
 		pending_approvals: []
 	};
 }
@@ -164,6 +187,34 @@ function txComplete(tx: IDBTransaction): Promise<void> {
 	});
 }
 
+type RecordMeta = Omit<IndexedThreadRecord, 'detail'>;
+
+/** The records of one machine, or of all, without their threads. */
+function readMetas(store: IDBObjectStore, machine?: string): Promise<RecordMeta[]> {
+	return new Promise((resolve, reject) => {
+		const out: RecordMeta[] = [];
+		const range = machine === undefined ? null : IDBKeyRange.bound([machine], [machine, []]);
+		const req = store.index(META_INDEX).openKeyCursor(range);
+		req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
+		req.onsuccess = () => {
+			const cur = req.result;
+			if (!cur) {
+				resolve(out);
+				return;
+			}
+			const [slug, threadId, updatedAt, cachedAt, approxBytes] = cur.key as [
+				string,
+				string,
+				number,
+				number,
+				number
+			];
+			out.push({ key: cur.primaryKey as string, machine: slug, threadId, updatedAt, cachedAt, approxBytes });
+			cur.continue();
+		};
+	});
+}
+
 /**
  * Bounded browser-local IndexedDB cache of full ThreadDetails.
  * Keeps up to 200 recently viewed threads (~40 MiB LRU, 30-day TTL) searchable
@@ -175,19 +226,32 @@ export class WorkspaceThreadIndexDb {
 	#pendingWrites = new Map<string, ThreadDetail>();
 	#writeTimer: ReturnType<typeof setTimeout> | null = null;
 	#writesSincePrune = 0;
+	readonly #name: string;
+	readonly #copy: (detail: ThreadDetail) => ThreadDetail;
+
+	constructor(name = DB_NAME, copy: (detail: ThreadDetail) => ThreadDetail = compactDetailForIdb) {
+		this.#name = name;
+		this.#copy = copy;
+	}
 
 	async #open(): Promise<IDBDatabase | null> {
 		if (!hasIndexedDB()) return null;
 		if (this.#dbPromise) return this.#dbPromise;
 		this.#dbPromise = new Promise<IDBDatabase | null>((resolve) => {
 			try {
-				const req = indexedDB.open(DB_NAME, DB_VERSION);
+				const req = indexedDB.open(this.#name, DB_VERSION);
 				req.onupgradeneeded = () => {
 					const db = req.result;
-					if (!db.objectStoreNames.contains(STORE_NAME)) {
-						const store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
+					let store: IDBObjectStore;
+					if (db.objectStoreNames.contains(STORE_NAME)) {
+						store = req.transaction!.objectStore(STORE_NAME);
+					} else {
+						store = db.createObjectStore(STORE_NAME, { keyPath: 'key' });
 						store.createIndex('machine', 'machine', { unique: false });
 						store.createIndex('cachedAt', 'cachedAt', { unique: false });
+					}
+					if (!store.indexNames.contains(META_INDEX)) {
+						store.createIndex(META_INDEX, META_PATH, { unique: false });
 					}
 				};
 				req.onsuccess = () => {
@@ -239,7 +303,7 @@ export class WorkspaceThreadIndexDb {
 			const tx = db.transaction(STORE_NAME, 'readwrite');
 			const store = tx.objectStore(STORE_NAME);
 			for (const raw of batch) {
-				const compact = compactDetailForIdb(raw);
+				const compact = this.#copy(raw);
 				const updatedMs = Date.parse(compact.updated_at);
 				const rec: IndexedThreadRecord = {
 					key: makeKey(compact.machine, compact.id),
@@ -250,7 +314,12 @@ export class WorkspaceThreadIndexDb {
 					approxBytes: estimateBytes(compact),
 					detail: compact
 				};
-				store.put(rec);
+				try {
+					store.put(rec);
+				} catch {
+					// A thread on screen is made of reactive proxies, which cannot be cloned.
+					store.put({ ...rec, detail: JSON.parse(JSON.stringify(compact)) as ThreadDetail });
+				}
 			}
 			await txComplete(tx);
 			this.#writesSincePrune += batch.length;
@@ -324,14 +393,9 @@ export class WorkspaceThreadIndexDb {
 		if (db) {
 			try {
 				const tx = db.transaction(STORE_NAME, 'readonly');
-				const recs = (await reqToPromise(
-					tx.objectStore(STORE_NAME).index('machine').getAll(machine)
-				)) as IndexedThreadRecord[] | undefined;
-				if (Array.isArray(recs)) {
-					for (const rec of recs) {
-						if (!rec?.threadId || now - rec.cachedAt > IDB_TTL_MS) continue;
-						out.set(rec.threadId, rec.updatedAt);
-					}
+				for (const rec of await readMetas(tx.objectStore(STORE_NAME), machine)) {
+					if (now - rec.cachedAt > IDB_TTL_MS) continue;
+					out.set(rec.threadId, rec.updatedAt);
 				}
 			} catch {
 				// Return pending writes even when IndexedDB is unavailable.
@@ -371,14 +435,9 @@ export class WorkspaceThreadIndexDb {
 		try {
 			const tx = db.transaction(STORE_NAME, 'readwrite');
 			const store = tx.objectStore(STORE_NAME);
-			const recs = (await reqToPromise(store.index('machine').getAll(machine))) as
-				| IndexedThreadRecord[]
-				| undefined;
-			if (Array.isArray(recs)) {
-				for (const rec of recs) {
-					if (!liveIds.has(rec.threadId)) {
-						store.delete(rec.key);
-					}
+			for (const rec of await readMetas(store, machine)) {
+				if (!liveIds.has(rec.threadId)) {
+					store.delete(rec.key);
 				}
 			}
 			await txComplete(tx);
@@ -398,12 +457,9 @@ export class WorkspaceThreadIndexDb {
 		try {
 			const tx = db.transaction(STORE_NAME, 'readwrite');
 			const store = tx.objectStore(STORE_NAME);
-			const recs = (await reqToPromise(store.getAll())) as IndexedThreadRecord[] | undefined;
-			if (Array.isArray(recs)) {
-				for (const rec of recs) {
-					if (!validSlugs.has(rec.machine)) {
-						store.delete(rec.key);
-					}
+			for (const rec of await readMetas(store)) {
+				if (!validSlugs.has(rec.machine)) {
+					store.delete(rec.key);
 				}
 			}
 			await txComplete(tx);
@@ -432,10 +488,10 @@ export class WorkspaceThreadIndexDb {
 	async #enforceBudget(db: IDBDatabase, now: number): Promise<void> {
 		const tx = db.transaction(STORE_NAME, 'readwrite');
 		const store = tx.objectStore(STORE_NAME);
-		const recs = (await reqToPromise(store.getAll())) as IndexedThreadRecord[] | undefined;
-		if (!Array.isArray(recs) || recs.length === 0) return;
+		const recs = await readMetas(store);
+		if (recs.length === 0) return;
 
-		const live: IndexedThreadRecord[] = [];
+		const live: RecordMeta[] = [];
 		for (const rec of recs) {
 			if (now - rec.cachedAt > IDB_TTL_MS) {
 				store.delete(rec.key);
@@ -461,3 +517,5 @@ export class WorkspaceThreadIndexDb {
 }
 
 export const workspaceThreadIndexDb = new WorkspaceThreadIndexDb();
+/** Threads as they were last open: what the next open paints and builds on. */
+export const workspaceThreadOpenDb = new WorkspaceThreadIndexDb(OPEN_DB_NAME, openCopy);

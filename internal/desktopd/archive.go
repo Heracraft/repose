@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +42,9 @@ const (
 	archivePruneEveryWrites       = 32
 	archiveMaxPassiveCaptureBytes = 8 << 20 // 8 MiB cap for passive response tee
 	archiveBoltOpenTimeout        = 2 * time.Second
+	archiveMaxProseBytes          = 1 << 20
+	archiveProseBackfillBatch     = 8
+	archiveSearchWorkers          = 4
 )
 
 var (
@@ -46,6 +52,9 @@ var (
 	bucketArchiveBlobs          = []byte("blobs")
 	bucketArchiveTrigrams       = []byte("trigrams")
 	bucketArchiveThreadTrigrams = []byte("thread_trigrams")
+	// prose holds each thread without its tool output, uncompressed, for the
+	// search as the person types (DECISIONS I-2807).
+	bucketArchiveProse = []byte("prose")
 )
 
 type archiveConfig struct {
@@ -62,6 +71,59 @@ type archiveMeta struct {
 	IndexedAtMs int64  `json:"indexed_at_ms"`
 	Settled     bool   `json:"settled"`
 	StoredBytes int    `json:"stored_bytes"`
+	Parent      string `json:"parent,omitempty"` // the thread that delegated this one
+	// TrigramsCapped says the thread has text its trigrams do not cover, and
+	// ProseTrigramsCapped that some of it is a title, prompt or reply.
+	TrigramsCapped      bool `json:"trigrams_capped,omitempty"`
+	ProseTrigramsCapped bool `json:"prose_trigrams_capped,omitempty"`
+	// Pruned says the running machine no longer keeps this Done thread.
+	Pruned bool `json:"pruned,omitempty"`
+}
+
+// apply puts what the meta knows better on an archived summary: the thread can
+// have been marked Done since its text was saved.
+func (m archiveMeta) apply(sum *workspace.ThreadSummary) {
+	sum.Machine, sum.Settled = m.Machine, m.Settled
+	if m.Settled {
+		sum.Bucket = workspace.BucketSettled
+	} else if sum.Bucket == workspace.BucketSettled {
+		sum.Bucket = workspace.BucketReady
+	}
+}
+
+// archiveProseHead is the first line of a prose record. The segments are the
+// second, so a list of digests does not decode them.
+type archiveProseHead struct {
+	Summary   workspace.ThreadSummary `json:"summary"`
+	Digest    workspace.ThreadDigest  `json:"digest"`
+	Truncated bool                    `json:"truncated,omitempty"`
+}
+
+func encodeArchiveProse(p workspace.ThreadProse) ([]byte, error) {
+	head, err := json.Marshal(archiveProseHead{Summary: p.Summary, Digest: p.Digest, Truncated: p.Truncated})
+	if err != nil {
+		return nil, err
+	}
+	segs, err := json.Marshal(p.Segments)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(head, '\n'), segs...), nil
+}
+
+func decodeArchiveProseHead(raw []byte) (head archiveProseHead, ok bool) {
+	line, _, ok := bytes.Cut(raw, []byte{'\n'})
+	return head, ok && json.Unmarshal(line, &head) == nil
+}
+
+func decodeArchiveProse(raw []byte) (p workspace.ThreadProse, ok bool) {
+	head, ok := decodeArchiveProseHead(raw)
+	if !ok {
+		return p, false
+	}
+	_, segs, _ := bytes.Cut(raw, []byte{'\n'})
+	p = workspace.ThreadProse{Summary: head.Summary, Digest: head.Digest, Truncated: head.Truncated}
+	return p, json.Unmarshal(segs, &p.Segments) == nil
 }
 
 type archiveOpKind int
@@ -80,7 +142,7 @@ type archiveOp struct {
 	machine   string
 	threadID  string
 	detail    workspace.ThreadDetail
-	liveIDs   map[string]struct{}
+	live      map[string]bool // thread id -> Done
 	validSlug map[string]struct{}
 	done      chan error
 }
@@ -103,6 +165,9 @@ func DefaultArchivePath() string {
 // (DECISIONS I-2766). All text stays strictly on the user's laptop under 0600
 // permissions and is wiped on Logout.
 type threadArchive struct {
+	fetching sync.Map   // threads whose whole copy is on its way, by archiveKey
+	fetchOne sync.Mutex // one such fetch at a time
+
 	path string
 	cfg  archiveConfig
 	log  *slog.Logger
@@ -164,6 +229,7 @@ func ensureArchiveBuckets(db *bolt.DB) error {
 			bucketArchiveBlobs,
 			bucketArchiveTrigrams,
 			bucketArchiveThreadTrigrams,
+			bucketArchiveProse,
 		} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return fmt.Errorf("init archive bucket %s: %w", string(b), err)
@@ -187,7 +253,27 @@ func splitArchiveKey(key string) (machine, threadID string, ok bool) {
 
 func (a *threadArchive) writerLoop() {
 	defer a.wg.Done()
-	for op := range a.ops {
+	backfilling, after := true, ""
+	for {
+		var op archiveOp
+		var ok bool
+		if backfilling {
+			select {
+			case op, ok = <-a.ops:
+			default:
+				var err error
+				if after, err = a.backfillProseSync(after); err != nil {
+					a.log.Warn("archive prose backfill stopped", "event", "archive_backfill_failed", "err", err)
+				}
+				backfilling = err == nil && after != ""
+				continue
+			}
+		} else {
+			op, ok = <-a.ops
+		}
+		if !ok {
+			return
+		}
 		var err error
 		switch op.kind {
 		case archiveOpPut:
@@ -195,7 +281,7 @@ func (a *threadArchive) writerLoop() {
 		case archiveOpDelete:
 			err = a.deleteSync(op.machine, op.threadID)
 		case archiveOpReconcile:
-			err = a.reconcileSync(op.machine, op.liveIDs)
+			err = a.reconcileSync(op.machine, op.live)
 		case archiveOpPruneMachines:
 			err = a.pruneMachinesSync(op.validSlug)
 		case archiveOpClear:
@@ -264,18 +350,18 @@ func (a *threadArchive) EnqueueDelete(machine, threadID string) {
 	if a == nil || machine == "" || threadID == "" {
 		return
 	}
-	a.enqueue(archiveOp{kind: archiveOpDelete, machine: machine, threadID: threadID})
+	// done makes enqueue wait for room instead of dropping the op: a Done thread
+	// the person deleted has no later reconcile that removes it.
+	a.enqueue(archiveOp{kind: archiveOpDelete, machine: machine, threadID: threadID, done: make(chan error, 1)})
 }
 
-func (a *threadArchive) EnqueueReconcile(machine string, liveIDs map[string]struct{}) {
+// EnqueueReconcile follows a machine's thread list: every thread it has, by id,
+// and whether each is Done.
+func (a *threadArchive) EnqueueReconcile(machine string, settled map[string]bool) {
 	if a == nil || machine == "" {
 		return
 	}
-	cp := make(map[string]struct{}, len(liveIDs))
-	for id := range liveIDs {
-		cp[id] = struct{}{}
-	}
-	a.enqueue(archiveOp{kind: archiveOpReconcile, machine: machine, liveIDs: cp})
+	a.enqueue(archiveOp{kind: archiveOpReconcile, machine: machine, live: maps.Clone(settled)})
 }
 
 func (a *threadArchive) EnqueuePruneMachines(validSlugs map[string]struct{}) {
@@ -449,9 +535,24 @@ func addTextTrigrams(text string, set map[string]struct{}) {
 	}
 }
 
-func extractThreadTrigrams(detail workspace.ThreadDetail) []string {
+// extractThreadTrigrams lists a thread's trigrams, what people and agents wrote
+// before tool output. capped says archiveMaxTrigramsPerThread cut the list, and
+// proseCapped that it cut the written part: a thread the trigrams do not cover
+// has to be read to know it does not match.
+func extractThreadTrigrams(detail workspace.ThreadDetail) (tris []string, proseCapped, capped bool) {
 	set := make(map[string]struct{}, 256)
 	addTextTrigrams(detail.Title, set)
+	for _, t := range detail.Turns {
+		addTextTrigrams(t.Prompt, set)
+		addTextTrigrams(t.AssistantMD, set)
+		addTextTrigrams(t.SystemNote, set)
+		for _, b := range t.Blocks {
+			if b.Kind == "text" {
+				addTextTrigrams(b.Text, set)
+			}
+		}
+	}
+	proseCapped = len(set) >= archiveMaxTrigramsPerThread
 	var walkStep func(st workspace.ToolStep)
 	walkStep = func(st workspace.ToolStep) {
 		addTextTrigrams(st.Label, set)
@@ -473,14 +574,6 @@ func extractThreadTrigrams(detail workspace.ThreadDetail) []string {
 		}
 	}
 	for _, t := range detail.Turns {
-		addTextTrigrams(t.Prompt, set)
-		addTextTrigrams(t.AssistantMD, set)
-		addTextTrigrams(t.SystemNote, set)
-		for _, b := range t.Blocks {
-			if b.Kind == "text" {
-				addTextTrigrams(b.Text, set)
-			}
-		}
 		for _, st := range t.Steps {
 			walkStep(st)
 		}
@@ -490,7 +583,7 @@ func extractThreadTrigrams(detail workspace.ThreadDetail) []string {
 		out = append(out, tri)
 	}
 	sort.Strings(out)
-	return out
+	return out, proseCapped, len(set) >= archiveMaxTrigramsPerThread
 }
 
 func queryTrigrams(q string) []string {
@@ -638,6 +731,9 @@ func (a *threadArchive) deleteKeyInTx(tx *bolt.Tx, key string) error {
 	if err := bBlobs.Delete(kb); err != nil {
 		return err
 	}
+	if err := tx.Bucket(bucketArchiveProse).Delete(kb); err != nil {
+		return err
+	}
 	return bMeta.Delete(kb)
 }
 
@@ -655,16 +751,29 @@ func (a *threadArchive) putSync(machine string, rawDetail workspace.ThreadDetail
 	if err != nil {
 		return fmt.Errorf("compress archived thread: %w", err)
 	}
-	newTris := extractThreadTrigrams(compact)
+	prose := workspace.BuildThreadProse(compact, nil, archiveMaxProseBytes)
+	if len(rawDetail.Turns) > len(compact.Turns) {
+		// The digest's opening prompt is in a turn the archive drops.
+		rawDetail.Machine = machine
+		prose.Digest = workspace.BuildThreadProse(rawDetail, nil, archiveMaxProseBytes).Digest
+	}
+	proseRaw, err := encodeArchiveProse(prose)
+	if err != nil {
+		return err
+	}
+	newTris, proseCapped, capped := extractThreadTrigrams(compact)
 	nowMs := time.Now().UnixMilli()
 	meta := archiveMeta{
-		Machine:     machine,
-		ThreadID:    compact.ID,
-		UpdatedAt:   compact.UpdatedAt,
-		UpdatedAtMs: parseUpdatedAtMs(compact.UpdatedAt, nowMs),
-		IndexedAtMs: nowMs,
-		Settled:     compact.Settled || compact.Bucket == workspace.BucketSettled,
-		StoredBytes: len(blob),
+		Machine:             machine,
+		ThreadID:            compact.ID,
+		UpdatedAt:           compact.UpdatedAt,
+		UpdatedAtMs:         parseUpdatedAtMs(compact.UpdatedAt, nowMs),
+		IndexedAtMs:         nowMs,
+		Settled:             compact.Settled || compact.Bucket == workspace.BucketSettled,
+		StoredBytes:         len(blob) + len(proseRaw),
+		Parent:              compact.ParentThreadID,
+		TrigramsCapped:      capped,
+		ProseTrigramsCapped: proseCapped,
 	}
 	metaRaw, err := json.Marshal(meta)
 	if err != nil {
@@ -713,6 +822,9 @@ func (a *threadArchive) putSync(machine string, rawDetail workspace.ThreadDetail
 			return err
 		}
 		if err := bBlobs.Put(kb, blob); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketArchiveProse).Put(kb, proseRaw); err != nil {
 			return err
 		}
 		if err := bMeta.Put(kb, metaRaw); err != nil {
@@ -794,11 +906,90 @@ func (a *threadArchive) deleteSync(machine, threadID string) error {
 		return nil
 	}
 	return db.Update(func(tx *bolt.Tx) error {
-		return a.deleteKeyInTx(tx, archiveKey(machine, threadID))
+		// The guest deletes a thread's subagents with it.
+		children := make(map[string][]string)
+		prefix := []byte(machine + "\x00")
+		c := tx.Bucket(bucketArchiveMeta).Cursor()
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+			var m archiveMeta
+			if json.Unmarshal(v, &m) == nil && m.Parent != "" {
+				children[m.Parent] = append(children[m.Parent], m.ThreadID)
+			}
+		}
+		for queue := []string{threadID}; len(queue) > 0; queue = queue[1:] {
+			if err := a.deleteKeyInTx(tx, archiveKey(machine, queue[0])); err != nil {
+				return err
+			}
+			queue = append(queue, children[queue[0]]...)
+			delete(children, queue[0])
+		}
+		return nil
 	})
 }
 
-func (a *threadArchive) reconcileSync(machine string, liveIDs map[string]struct{}) error {
+// backfillProseSync writes the prose record of threads archived before there
+// was one, a few at a time so that queued writes go between. It returns the
+// key to go on from, "" at the end.
+func (a *threadArchive) backfillProseSync(after string) (next string, err error) {
+	a.mu.RLock()
+	db := a.db
+	a.mu.RUnlock()
+	if db == nil {
+		return "", nil
+	}
+	var keys []string
+	err = db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bucketArchiveMeta).Cursor()
+		for k, _ := c.Seek([]byte(after)); k != nil; k, _ = c.Next() {
+			if string(k) == after || tx.Bucket(bucketArchiveProse).Get(k) != nil {
+				continue
+			}
+			if keys = append(keys, string(k)); len(keys) == archiveProseBackfillBatch {
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil || len(keys) == 0 {
+		return "", err
+	}
+	return keys[len(keys)-1], db.Update(func(tx *bolt.Tx) error {
+		bMeta := tx.Bucket(bucketArchiveMeta)
+		for _, key := range keys {
+			kb := []byte(key)
+			var m archiveMeta
+			td, err := gunzipThreadDetail(tx.Bucket(bucketArchiveBlobs).Get(kb))
+			if err != nil || json.Unmarshal(bMeta.Get(kb), &m) != nil {
+				continue // search and digests skip it too
+			}
+			raw, err := encodeArchiveProse(workspace.BuildThreadProse(td, nil, archiveMaxProseBytes))
+			if err != nil {
+				return err
+			}
+			m.Parent = td.ParentThreadID
+			m.StoredBytes += len(raw)
+			m.TrigramsCapped = len(tx.Bucket(bucketArchiveThreadTrigrams).Get(kb)) >= 3*archiveMaxTrigramsPerThread
+			m.ProseTrigramsCapped = m.TrigramsCapped
+			metaRaw, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			if err := tx.Bucket(bucketArchiveProse).Put(kb, raw); err != nil {
+				return err
+			}
+			if err := bMeta.Put(kb, metaRaw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// reconcileSync follows a machine's thread list. An open thread that is gone
+// was deleted. A Done one stays: the machine drops its oldest Done threads at
+// its cap, and this archive is then the only copy (DECISIONS I-2807). It goes
+// with an explicit delete, or by enforceBudgetInTx.
+func (a *threadArchive) reconcileSync(machine string, live map[string]bool) error {
 	a.mu.RLock()
 	db := a.db
 	a.mu.RUnlock()
@@ -809,13 +1000,36 @@ func (a *threadArchive) reconcileSync(machine string, liveIDs map[string]struct{
 	return db.Update(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bucketArchiveMeta).Cursor()
 		var gone []string
-		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+		changed := make(map[string]archiveMeta)
+		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
 			_, tid, ok := splitArchiveKey(string(k))
 			if !ok {
 				continue
 			}
-			if _, alive := liveIDs[tid]; !alive {
-				gone = append(gone, string(k))
+			settled, alive := live[tid]
+			var m archiveMeta
+			if json.Unmarshal(v, &m) != nil || (!alive && !m.Settled) {
+				if !alive {
+					gone = append(gone, string(k))
+				}
+				continue
+			}
+			next := m
+			next.Pruned = !alive
+			if alive {
+				next.Settled = settled
+			}
+			if next != m {
+				changed[string(k)] = next
+			}
+		}
+		for k, m := range changed {
+			raw, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			if err := tx.Bucket(bucketArchiveMeta).Put([]byte(k), raw); err != nil {
+				return err
 			}
 		}
 		for _, k := range gone {
@@ -872,6 +1086,7 @@ func (a *threadArchive) clearSync() error {
 			bucketArchiveBlobs,
 			bucketArchiveTrigrams,
 			bucketArchiveThreadTrigrams,
+			bucketArchiveProse,
 		} {
 			if err := tx.DeleteBucket(b); err != nil && !errors.Is(err, bolterrors.ErrBucketNotFound) {
 				return err
@@ -897,7 +1112,10 @@ func (a *threadArchive) GetThread(machine, threadID string) (workspace.ThreadDet
 		return workspace.ThreadDetail{}, false, nil
 	}
 	var raw []byte
+	var meta archiveMeta
+	hasMeta := false
 	err := db.View(func(tx *bolt.Tx) error {
+		hasMeta = json.Unmarshal(tx.Bucket(bucketArchiveMeta).Get([]byte(archiveKey(machine, threadID))), &meta) == nil
 		val := tx.Bucket(bucketArchiveBlobs).Get([]byte(archiveKey(machine, threadID)))
 		if val != nil {
 			raw = append([]byte(nil), val...)
@@ -915,6 +1133,9 @@ func (a *threadArchive) GetThread(machine, threadID string) (workspace.ThreadDet
 		return workspace.ThreadDetail{}, false, err
 	}
 	td.Machine = machine
+	if hasMeta {
+		meta.apply(&td.ThreadSummary)
+	}
 	return td, true, nil
 }
 
@@ -954,14 +1175,27 @@ type archiveSearchOutcome struct {
 
 // Search queries archived threads for the requested machineStates map
 // (machine slug -> "stopped" | "frozen" | "paused" | "running") using trigram
-// narrowing for literal queries >= 3 bytes and exact workspace.SearchThreadDetail
-// (RE2 + UTF-16 snippet offsets) on candidates.
+// narrowing for literal queries >= 3 bytes. With opts.NoSnippets it reads the
+// prose bucket and leaves the compressed threads alone.
 func (a *threadArchive) Search(
 	ctx context.Context,
 	query string,
 	opts workspace.ThreadSearchOptions,
 	machineStates map[string]string,
 ) (archiveSearchOutcome, error) {
+	return a.search(ctx, query, opts, machineStates, false)
+}
+
+// SearchPruned searches the threads that running machines no longer keep.
+func (a *threadArchive) SearchPruned(ctx context.Context, query string, opts workspace.ThreadSearchOptions, slugs []string) (archiveSearchOutcome, error) {
+	states := make(map[string]string, len(slugs))
+	for _, slug := range slugs {
+		states[slug] = "running"
+	}
+	return a.search(ctx, query, opts, states, true)
+}
+
+func (a *threadArchive) search(ctx context.Context, query string, opts workspace.ThreadSearchOptions, machineStates map[string]string, prunedOnly bool) (archiveSearchOutcome, error) {
 	out := archiveSearchOutcome{
 		CoveredMachines: make(map[string]struct{}),
 	}
@@ -975,7 +1209,7 @@ func (a *threadArchive) Search(
 	if matcher == nil {
 		return out, nil
 	}
-	scope := workspace.NormalizeSearchScope(string(opts.Scope))
+	proseOnly := opts.NoSnippets && workspace.NormalizeSearchScope(string(opts.Scope)) != workspace.SearchScopeTools
 
 	a.mu.RLock()
 	db := a.db
@@ -984,84 +1218,35 @@ func (a *threadArchive) Search(
 		return out, nil
 	}
 
-	var candidateBlobs [][]byte
-	var candidateMachines []string
-
+	type candidate struct {
+		key  string
+		meta archiveMeta
+	}
+	var cands []candidate
 	err = db.View(func(tx *bolt.Tx) error {
-		bMeta := tx.Bucket(bucketArchiveMeta)
-		bBlobs := tx.Bucket(bucketArchiveBlobs)
-		bTris := tx.Bucket(bucketArchiveTrigrams)
-
-		// Track which requested machines actually have >= 1 archived thread so
-		// resting_searched / resting_uncached counts are exact.
+		narrowed, narrow := map[string]struct{}(nil), false
+		if tris := queryTrigrams(query); !opts.Regex && len(tris) > 0 {
+			narrowed, narrow = keysWithTrigrams(tx.Bucket(bucketArchiveTrigrams), tris), true
+		}
 		for slug := range machineStates {
 			prefix := []byte(slug + "\x00")
-			k, _ := bMeta.Cursor().Seek(prefix)
-			if k != nil && bytes.HasPrefix(k, prefix) {
+			c := tx.Bucket(bucketArchiveMeta).Cursor()
+			for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
+				// Track which requested machines have an archived thread so
+				// resting_searched / resting_uncached counts are exact.
 				out.CoveredMachines[slug] = struct{}{}
-			}
-		}
-		if len(out.CoveredMachines) == 0 {
-			return nil
-		}
-
-		var candidateKeys []string
-		if !opts.Regex {
-			tris := queryTrigrams(query)
-			if len(tris) > 0 {
-				// Load posting lists and intersect starting from shortest list.
-				lists := make([][]string, 0, len(tris))
-				for _, tri := range tris {
-					postings := decodePostingList(bTris.Get([]byte(tri)))
-					if len(postings) == 0 {
-						// Any missing trigram guarantees zero literal matches.
-						return nil
-					}
-					lists = append(lists, postings)
+				var m archiveMeta
+				if json.Unmarshal(v, &m) != nil || (prunedOnly && !m.Pruned) {
+					continue
 				}
-				sort.Slice(lists, func(i, j int) bool { return len(lists[i]) < len(lists[j]) })
-				cur := make([]string, 0, len(lists[0]))
-				for _, k := range lists[0] {
-					machine, _, ok := splitArchiveKey(k)
-					if ok && machineStates[machine] != "" {
-						cur = append(cur, k)
+				if _, ok := narrowed[string(k)]; narrow && !ok {
+					// The trigrams rule a thread out only when they cover it.
+					if covered := !m.TrigramsCapped || (proseOnly && !m.ProseTrigramsCapped); covered {
+						continue
 					}
 				}
-				for _, next := range lists[1:] {
-					if len(cur) == 0 {
-						return nil
-					}
-					cur = intersectSortedStrings(cur, next)
-				}
-				candidateKeys = cur
+				cands = append(cands, candidate{string(k), m})
 			}
-		}
-
-		if candidateKeys == nil {
-			// Regex or <3 byte query: scan requested machines from meta bucket.
-			for slug := range out.CoveredMachines {
-				prefix := []byte(slug + "\x00")
-				c := bMeta.Cursor()
-				for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
-					candidateKeys = append(candidateKeys, string(k))
-				}
-			}
-		}
-
-		for _, key := range candidateKeys {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			machine, _, ok := splitArchiveKey(key)
-			if !ok || machineStates[machine] == "" {
-				continue
-			}
-			val := bBlobs.Get([]byte(key))
-			if len(val) == 0 {
-				continue
-			}
-			candidateBlobs = append(candidateBlobs, append([]byte(nil), val...))
-			candidateMachines = append(candidateMachines, machine)
 		}
 		return nil
 	})
@@ -1069,26 +1254,124 @@ func (a *threadArchive) Search(
 		return out, err
 	}
 
-	for i, blob := range candidateBlobs {
-		if ctx.Err() != nil {
-			return out, ctx.Err()
-		}
-		td, err := gunzipThreadDetail(blob)
-		if err != nil {
-			continue
-		}
-		machine := candidateMachines[i]
-		td.Machine = machine
-		res, matched := workspace.SearchThreadDetail(td, matcher, scope)
-		if !matched {
-			continue
-		}
-		res.Cached = true
-		res.MachineState = machineStates[machine]
-		out.Results = append(out.Results, res)
-		out.TotalMatches += res.MatchCount
+	// One thread is in memory per worker, not every candidate at once.
+	var mu sync.Mutex
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(archiveSearchWorkers, len(cands)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= len(cands) {
+					return
+				}
+				c := cands[i]
+				res, matched := a.searchOne(db, c.key, matcher, opts, proseOnly)
+				if !matched {
+					continue
+				}
+				c.meta.apply(&res.Thread)
+				res.Cached = true
+				res.MachineState = machineStates[c.meta.Machine]
+				mu.Lock()
+				out.Results = append(out.Results, res)
+				out.TotalMatches += res.MatchCount
+				mu.Unlock()
+			}
+		}()
 	}
-	return out, nil
+	wg.Wait()
+	return out, ctx.Err()
+}
+
+func (a *threadArchive) searchOne(db *bolt.DB, key string, matcher *workspace.SearchMatcher, opts workspace.ThreadSearchOptions, proseOnly bool) (res workspace.ThreadSearchResult, matched bool) {
+	_ = db.View(func(tx *bolt.Tx) error {
+		if proseOnly {
+			if p, ok := decodeArchiveProse(tx.Bucket(bucketArchiveProse).Get([]byte(key))); ok {
+				res, matched = workspace.SearchThreadProse(p, matcher, opts.Scope)
+				if matched || !p.Truncated {
+					return nil
+				}
+			}
+		}
+		if td, err := gunzipThreadDetail(tx.Bucket(bucketArchiveBlobs).Get([]byte(key))); err == nil {
+			res, matched = workspace.SearchThreadDetailWith(td, matcher, opts)
+		}
+		return nil
+	})
+	return res, matched
+}
+
+// keysWithTrigrams returns the threads that have every trigram.
+func keysWithTrigrams(bTris *bolt.Bucket, tris []string) map[string]struct{} {
+	lists := make([][]string, 0, len(tris))
+	for _, tri := range tris {
+		postings := decodePostingList(bTris.Get([]byte(tri)))
+		if len(postings) == 0 {
+			return nil
+		}
+		lists = append(lists, postings)
+	}
+	sort.Slice(lists, func(i, j int) bool { return len(lists[i]) < len(lists[j]) })
+	cur := lists[0]
+	for _, next := range lists[1:] {
+		cur = intersectSortedStrings(cur, next)
+	}
+	out := make(map[string]struct{}, len(cur))
+	for _, k := range cur {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+// ListDigests describes the archived threads of one machine, or of all with an
+// empty machineFilter. Delegated subagents are left out.
+func (a *threadArchive) ListDigests(machineFilter string) ([]workspace.ThreadDigest, error) {
+	return a.listDigests(func(m archiveMeta) bool { return machineFilter == "" || m.Machine == machineFilter })
+}
+
+func (a *threadArchive) listDigests(want func(archiveMeta) bool) ([]workspace.ThreadDigest, error) {
+	out := []workspace.ThreadDigest{}
+	if a == nil {
+		return out, nil
+	}
+	a.mu.RLock()
+	db := a.db
+	a.mu.RUnlock()
+	if db == nil {
+		return out, nil
+	}
+	err := db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketArchiveMeta).ForEach(func(k, v []byte) error {
+			var m archiveMeta
+			if json.Unmarshal(v, &m) != nil || !want(m) {
+				return nil
+			}
+			head, ok := decodeArchiveProseHead(tx.Bucket(bucketArchiveProse).Get(k))
+			if !ok {
+				// Archived before the prose bucket; the writer has not reached it.
+				td, err := gunzipThreadDetail(tx.Bucket(bucketArchiveBlobs).Get(k))
+				if err != nil {
+					return nil
+				}
+				p := workspace.BuildThreadProse(td, nil, 0)
+				head = archiveProseHead{Summary: p.Summary, Digest: p.Digest}
+			}
+			if workspace.IsSubagentThread(head.Summary) {
+				return nil
+			}
+			d := head.Digest
+			d.Machine, d.Settled = m.Machine, m.Settled
+			out = append(out, d)
+			return nil
+		})
+	})
+	if err != nil {
+		a.log.Warn("archive digests failed", "event", "archive_digests_failed", "err", err)
+	}
+	return out, err
 }
 
 func intersectSortedStrings(a, b []string) []string {
@@ -1113,17 +1396,25 @@ func intersectSortedStrings(a, b []string) []string {
 
 type passiveCaptureKind int
 
+const archiveFetchTimeout = time.Minute
+
 const (
 	passiveCaptureNone passiveCaptureKind = iota
 	passiveCaptureGetThread
+	passiveCaptureLightThread
 	passiveCaptureListThreads
 	passiveCaptureDeleteThread
+	passiveCaptureBatchDelete
 )
 
 func classifyWorkspaceArchiveRoute(method, targetPath, targetQuery string) (passiveCaptureKind, string) {
 	clean := strings.TrimPrefix(targetPath, "/api/v1/")
 	switch method {
 	case http.MethodGet:
+		q, err := url.ParseQuery(targetQuery)
+		if err != nil || q.Get("ahead") != "" {
+			return passiveCaptureNone, "" // fetched ahead of a person who may never open it
+		}
 		if clean == "threads" {
 			return passiveCaptureListThreads, ""
 		}
@@ -1133,13 +1424,22 @@ func classifyWorkspaceArchiveRoute(method, targetPath, targetQuery string) (pass
 				sub := rest[slash+1:]
 				if strings.HasPrefix(sub, "threads/") {
 					tid := strings.TrimPrefix(sub, "threads/")
-					if tid != "" && tid != "search" && !strings.Contains(tid, "/") {
+					if tid != "" && tid != "search" && tid != "digests" && !strings.Contains(tid, "/") {
 						if decoded, err := url.PathUnescape(tid); err == nil {
 							tid = decoded
+						}
+						if q.Get("view") == "light" {
+							return passiveCaptureLightThread, tid
 						}
 						return passiveCaptureGetThread, tid
 					}
 				}
+			}
+		}
+	case http.MethodPost:
+		if rest, ok := strings.CutPrefix(clean, "machines/"); ok {
+			if _, sub, _ := strings.Cut(rest, "/"); sub == "threads/batch" {
+				return passiveCaptureBatchDelete, ""
 			}
 		}
 	case http.MethodDelete:
@@ -1159,8 +1459,30 @@ func classifyWorkspaceArchiveRoute(method, targetPath, targetQuery string) (pass
 			}
 		}
 	}
-	_ = targetQuery
 	return passiveCaptureNone, ""
+}
+
+// classifyArchiveRequest is classifyWorkspaceArchiveRoute for a request: a
+// batch counts only when it deletes, which its body says.
+func classifyArchiveRequest(r *http.Request, targetPath, targetQuery string) (passiveCaptureKind, string) {
+	kind, tid := classifyWorkspaceArchiveRoute(r.Method, targetPath, targetQuery)
+	if kind != passiveCaptureBatchDelete {
+		return kind, tid
+	}
+	if r.Body == nil {
+		return passiveCaptureNone, ""
+	}
+	// The guest refuses a batch body over 32 KiB.
+	head, err := io.ReadAll(io.LimitReader(r.Body, 32<<10))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
+	var req workspace.BatchThreadsRequest
+	if err != nil || json.Unmarshal(head, &req) != nil || req.Action != "delete" {
+		return passiveCaptureNone, ""
+	}
+	return kind, tid
 }
 
 // archiveTapResponseWriter tees up to archiveMaxPassiveCaptureBytes of a
@@ -1196,6 +1518,85 @@ func (w *archiveTapResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// json is the captured body, unpacked.
+func (w *archiveTapResponseWriter) json() ([]byte, bool) {
+	raw := w.buf.Bytes()
+	if w.overflow || w.status < 200 || w.status >= 300 || len(raw) == 0 {
+		return nil, false
+	}
+	if !strings.EqualFold(strings.TrimSpace(w.Header().Get("Content-Encoding")), "gzip") {
+		return raw, true
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = gz.Close() }()
+	decoded, err := io.ReadAll(io.LimitReader(gz, archiveMaxPassiveCaptureBytes+1))
+	return decoded, err == nil && len(decoded) <= archiveMaxPassiveCaptureBytes
+}
+
+// ingestLight archives the thread behind a light answer. A light view leaves long
+// text out and may leave turns out, and search would lose the words that it had.
+// So the answer is archived only when it lacks nothing; else fetch asks the
+// machine for the whole thread, one thread at a time, once the person has theirs.
+func (a *threadArchive) ingestLight(slug, tid string, tap *archiveTapResponseWriter, fetch func(http.ResponseWriter, *http.Request)) {
+	if a == nil || tap == nil {
+		return
+	}
+	raw, ok := tap.json()
+	var env struct {
+		Thread struct {
+			workspace.ThreadDetail
+			Light *workspace.ThreadLight `json:"light"`
+		} `json:"thread"`
+	}
+	if !ok || json.Unmarshal(raw, &env) != nil || env.Thread.ID == "" {
+		return
+	}
+	td, light := env.Thread.ThreadDetail, env.Thread.Light
+	if light == nil || (light.From == 0 && light.Stubs == 0 && !slices.ContainsFunc(td.Turns, func(t workspace.Turn) bool {
+		return slices.ContainsFunc(t.Steps, leftText)
+	})) {
+		a.EnqueuePut(slug, td)
+		return
+	}
+	if at, err := a.MachineUpdatedAtMap(slug); err != nil || at[tid] >= parseUpdatedAtMs(td.UpdatedAt, 1) {
+		return
+	}
+	if light.Bytes > archiveMaxPassiveCaptureBytes {
+		return // the tap would drop it, after the machine had sent all of it
+	}
+	key := archiveKey(slug, tid)
+	if _, busy := a.fetching.LoadOrStore(key, true); busy {
+		return
+	}
+	go func() {
+		defer a.fetching.Delete(key)
+		a.fetchOne.Lock()
+		defer a.fetchOne.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), archiveFetchTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+		if err != nil {
+			return
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip")
+		fetch(discardResponse{http.Header{}}, req) // its own tap archives it
+	}()
+}
+
+func leftText(s workspace.ToolStep) bool {
+	return s.Omitted != nil || slices.ContainsFunc(s.Substeps, leftText)
+}
+
+type discardResponse struct{ h http.Header }
+
+func (d discardResponse) Header() http.Header         { return d.h }
+func (d discardResponse) Write(p []byte) (int, error) { return len(p), nil }
+func (d discardResponse) WriteHeader(int)             {}
+
 func (a *threadArchive) ingestCapturedResponse(slug string, kind passiveCaptureKind, threadID string, tap *archiveTapResponseWriter) {
 	if a == nil || tap == nil || tap.overflow {
 		return
@@ -1207,24 +1608,19 @@ func (a *threadArchive) ingestCapturedResponse(slug string, kind passiveCaptureK
 		a.EnqueueDelete(slug, threadID)
 		return
 	}
-	raw := tap.buf.Bytes()
-	if len(raw) == 0 {
+	raw, ok := tap.json()
+	if !ok {
 		return
-	}
-	if strings.EqualFold(strings.TrimSpace(tap.Header().Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(bytes.NewReader(raw))
-		if err != nil {
-			return
-		}
-		decoded, err := io.ReadAll(io.LimitReader(gz, archiveMaxPassiveCaptureBytes+1))
-		_ = gz.Close()
-		if err != nil || len(decoded) > archiveMaxPassiveCaptureBytes {
-			return
-		}
-		raw = decoded
 	}
 
 	switch kind {
+	case passiveCaptureBatchDelete:
+		var res workspace.BatchThreadsResponse
+		if err := json.Unmarshal(raw, &res); err == nil {
+			for _, tid := range res.Succeeded {
+				a.EnqueueDelete(slug, tid)
+			}
+		}
 	case passiveCaptureGetThread:
 		var env struct {
 			Thread *workspace.ThreadDetail `json:"thread"`
@@ -1244,12 +1640,12 @@ func (a *threadArchive) ingestCapturedResponse(slug string, kind passiveCaptureK
 		if err := json.Unmarshal(raw, &env); err != nil {
 			return
 		}
-		liveIDs := make(map[string]struct{}, len(env.Threads))
+		live := make(map[string]bool, len(env.Threads))
 		for _, t := range env.Threads {
 			if t.ID != "" && (t.Machine == "" || t.Machine == slug) {
-				liveIDs[t.ID] = struct{}{}
+				live[t.ID] = t.Settled
 			}
 		}
-		a.EnqueueReconcile(slug, liveIDs)
+		a.EnqueueReconcile(slug, live)
 	}
 }

@@ -56,6 +56,8 @@ type backend interface {
 	ListWorkspaceThreads(w http.ResponseWriter, r *http.Request)
 	PutWorkspaceThreads(w http.ResponseWriter, r *http.Request, id string)
 	SearchThreads(w http.ResponseWriter, r *http.Request)
+	ThreadDigests(w http.ResponseWriter, r *http.Request)
+	FindThreads(w http.ResponseWriter, r *http.Request)
 	GetArchivedThread(w http.ResponseWriter, r *http.Request, id, tid string)
 	GetArchiveIndex(w http.ResponseWriter, r *http.Request, id string)
 	ProxyWorkspace(w http.ResponseWriter, r *http.Request, id, rest string)
@@ -68,6 +70,7 @@ type httpError struct {
 	Code    string
 	Message string
 	Detail  map[string]any
+	cause   error
 }
 
 func newHTTPError(status int, code, msg string, detail map[string]any) *httpError {
@@ -75,6 +78,8 @@ func newHTTPError(status int, code, msg string, detail map[string]any) *httpErro
 }
 
 func (e *httpError) Error() string { return e.Message }
+
+func (e *httpError) Unwrap() error { return e.cause }
 
 func writeHTTPError(w http.ResponseWriter, err error) {
 	if err == nil {
@@ -374,6 +379,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /desktop/v1/machines/{id}/workspace-threads", s.handlePutWorkspaceThreads)
 	// Local full-text thread search and archive (DECISIONS I-2766)
 	mux.HandleFunc("GET /desktop/v1/search/threads", s.handleSearchThreads)
+	mux.HandleFunc("GET /desktop/v1/search/digests", s.backend.ThreadDigests)
+	mux.HandleFunc("POST /desktop/v1/search/find", s.backend.FindThreads)
 	mux.HandleFunc("GET /desktop/v1/archive/machines/{id}/threads/{tid}", s.handleGetArchivedThread)
 	mux.HandleFunc("GET /desktop/v1/archive/machines/{id}/index", s.handleGetArchiveIndex)
 	// The control plane's routes the New machine dialog uses (DECISIONS I-2624)

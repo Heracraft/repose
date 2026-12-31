@@ -1,5 +1,6 @@
 ---
 title: Coolify connector
+search_title: Deploy to Coolify from Claude Code and other agents
 description: Let agents deploy and read your Coolify through its own MCP server. The token stays sealed outside the machine.
 section: Using repose
 parent: connectors

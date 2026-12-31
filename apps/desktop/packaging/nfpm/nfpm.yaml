@@ -1,7 +1,7 @@
 name: repose-desktop
-arch: "${NFPM_ARCH:-amd64}"
+arch: "${NFPM_ARCH}"
 platform: linux
-version: "${REPOSE_DESKTOP_VERSION:-0.1.0}"
+version: "${REPOSE_DESKTOP_VERSION}"
 release: "1"
 section: devel
 priority: optional
@@ -14,6 +14,9 @@ vendor: Heracraft
 homepage: https://repose.run
 license: Apache-2.0
 
+# Keep packager-specific files in top-level contents with `packager: deb|rpm`.
+# In nfpm v2, defining `overrides.<packager>.contents` replaces top-level
+# `contents` completely instead of merging, which emits an empty package.
 contents:
   - src: ../../out/linux/repose-desktop/**
     dst: /opt/repose-desktop
@@ -40,6 +43,22 @@ contents:
     dst: /usr/share/icons/hicolor/512x512/apps/repose-desktop.png
   - src: ../../assets/icons/hicolor/scalable/apps/repose-desktop.svg
     dst: /usr/share/icons/hicolor/scalable/apps/repose-desktop.svg
+  - src: ./install-meta-deb.json
+    dst: /opt/repose-desktop/install-meta.json
+    packager: deb
+  - src: ./install-meta-deb.json
+    dst: /opt/repose-desktop/resources/install-meta.json
+    packager: deb
+  - src: ../linux/apparmor-repose-desktop
+    dst: /etc/apparmor.d/repose-desktop
+    type: config|noreplace
+    packager: deb
+  - src: ./install-meta-rpm.json
+    dst: /opt/repose-desktop/install-meta.json
+    packager: rpm
+  - src: ./install-meta-rpm.json
+    dst: /opt/repose-desktop/resources/install-meta.json
+    packager: rpm
 
 overrides:
   deb:
@@ -52,14 +71,6 @@ overrides:
       - xdg-utils
       - libatspi2.0-0t64 | libatspi2.0-0
       - openssh-client
-    contents:
-      - src: ./install-meta-deb.json
-        dst: /opt/repose-desktop/install-meta.json
-      - src: ./install-meta-deb.json
-        dst: /opt/repose-desktop/resources/install-meta.json
-      - src: ../linux/apparmor-repose-desktop
-        dst: /etc/apparmor.d/repose-desktop
-        type: config|noreplace
     scripts:
       postinstall: ./postinstall-deb.sh
   rpm:
@@ -72,10 +83,5 @@ overrides:
       - xdg-utils
       - at-spi2-core
       - openssh-clients
-    contents:
-      - src: ./install-meta-rpm.json
-        dst: /opt/repose-desktop/install-meta.json
-      - src: ./install-meta-rpm.json
-        dst: /opt/repose-desktop/resources/install-meta.json
     scripts:
       postinstall: ./postinstall-rpm.sh

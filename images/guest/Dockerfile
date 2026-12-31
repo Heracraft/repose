@@ -69,8 +69,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
       linux-image-virtual \
       openssh-server sudo nftables iproute2 iputils-ping ca-certificates locales \
       util-linux e2fsprogs kmod procps psmisc less man-db file lsof \
-      curl wget gnupg jq ripgrep fd-find bat fzf tree unzip zip zstd xz-utils htop \
-      git git-lfs just libevent-core-2.1-7t64 libutf8proc3 libutempter0 eza zoxide direnv neovim bash-completion \
+      curl wget gnupg jq ripgrep fd-find bat fzf tree unzip zip zstd xz-utils rsync htop \
+      git git-lfs just libevent-core-2.1-7t64 libutf8proc3 libutempter0 eza zoxide direnv neovim nano bash-completion \
       build-essential pkg-config cmake \
       dnsutils sqlite3 postgresql-client openssl pinentry-curses \
       python3 python3-venv python3-pip python3-dev rustup \

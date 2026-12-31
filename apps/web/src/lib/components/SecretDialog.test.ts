@@ -93,4 +93,40 @@ describe('SecretDialog password manager ignore attributes (ENG-383)', () => {
 		expect(checked.length).toBeGreaterThanOrEqual(4);
 		expect(missing).toEqual([]);
 	});
+
+	it('normalizes hyphenated and spaced secret names to uppercase underscores', async () => {
+		const onsave = vi.fn().mockResolvedValue(undefined);
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const comp = mount(SecretDialog, {
+			target,
+			props: {
+				open: true,
+				mode: 'add',
+				onsave,
+				onclose: vi.fn()
+			}
+		});
+		flushSync();
+
+		const nameInput = target.querySelector<HTMLInputElement>('input.sdlg-name-input')!;
+		nameInput.value = 'neon-founder';
+		nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+		expect(target.textContent).toContain('Saved as NEON_FOUNDER');
+
+		const valueInput = target.querySelector<HTMLInputElement>('input.sdlg-value')!;
+		valueInput.value = 'secret-val';
+		valueInput.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+
+		const form = target.querySelector('form')!;
+		form.dispatchEvent(new Event('submit', { cancelable: true }));
+		await Promise.resolve();
+
+		expect(onsave).toHaveBeenCalledWith('NEON_FOUNDER', expect.any(String));
+
+		unmount(comp);
+		target.remove();
+	});
 });

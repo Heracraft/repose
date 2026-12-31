@@ -1,6 +1,7 @@
 package desktopd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -403,11 +404,15 @@ func (l *localBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 
 	outW := w
 	var archiveTap *archiveTapResponseWriter
-	capKind, capTID := classifyWorkspaceArchiveRoute(r.Method, targetPath, targetQuery)
+	capKind, capTID := classifyArchiveRequest(r, targetPath, targetQuery)
 	if l.archive != nil && capKind != passiveCaptureNone {
 		archiveTap = &archiveTapResponseWriter{ResponseWriter: w}
 		outW = archiveTap
 		defer func() {
+			if capKind == passiveCaptureLightThread {
+				l.archive.ingestLight(slug, capTID, archiveTap, func(w http.ResponseWriter, r *http.Request) { l.ProxyWorkspace(w, r, id, rest) })
+				return
+			}
 			l.archive.ingestCapturedResponse(slug, capKind, capTID, archiveTap)
 		}()
 	}
@@ -489,13 +494,20 @@ func (l *localBackend) buildUpstreamWSURL(targetPath, targetQuery string) string
 }
 
 func (l *localBackend) getUpstreamJSON(ctx context.Context, p string, out any) error {
+	return l.upstreamJSON(ctx, http.MethodGet, p, nil, out)
+}
+
+func (l *localBackend) upstreamJSON(ctx context.Context, method, p string, body []byte, out any) error {
 	base := l.workspaceURL
 	if l.upstream.Scheme == "unix" {
 		base = "http://localhost"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(base, "/")+p, nil)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(base, "/")+p, bytes.NewReader(body))
 	if err != nil {
 		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := l.httpClient.Do(req)
 	if err != nil {

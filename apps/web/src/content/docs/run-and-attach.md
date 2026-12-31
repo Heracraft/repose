@@ -1,5 +1,6 @@
 ---
 title: Run and attach
+search_title: Run and attach to remote coding agent sessions
 description: Start an agent with a prompt, detach and come back, run several at once, and drop files in.
 section: Using repose
 order: 10

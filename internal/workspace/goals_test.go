@@ -862,8 +862,11 @@ func TestTheThreadCapKeepsALeadAndItsGoal(t *testing.T) {
 	if code, _ := g.call("PATCH", "/threads/"+lead, UpdateThreadRequest{Settled: &settled}); code != http.StatusOK {
 		t.Fatalf("archive: %d", code)
 	}
+	g.srv.runner.mu.Lock()
+	g.srv.runner.maxUserThreads = 20
+	g.srv.runner.mu.Unlock()
 	time.Sleep(1100 * time.Millisecond) // the worker is the oldest thread by a whole second
-	for i := 0; i < maxPersistedThreads+5; i++ {
+	for i := 0; i < 20+5; i++ {
 		if _, err := g.srv.runner.CreateThread(t.Context(), g.m, CreateThreadRequest{Agent: AgentClaude, Title: fmt.Sprintf("filler %d", i)}); err != nil {
 			t.Fatal(err)
 		}

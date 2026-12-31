@@ -1,5 +1,6 @@
 ---
 title: Install
+search_title: Install the repose CLI on macOS, Linux or WSL
 description: Install the CLI, log in, update and uninstall.
 section: Start here
 order: 2

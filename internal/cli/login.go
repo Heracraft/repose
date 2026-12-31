@@ -347,6 +347,7 @@ func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Cli
 		_ = keychainDelete(cfg.LogtoIssuer)
 	}
 	forgetAccount(dir) // I-1340: the account's answer goes with the account
+	exitAllMasters(ctx, sd)
 	_ = os.Remove(certPath)
 	if opts.Purge {
 		if err := purgeCLIFiles(dir, sd); err != nil {

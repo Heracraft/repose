@@ -1,5 +1,6 @@
 ---
 title: Connectors
+search_title: Scoped, temporary cloud access for coding agents
 description: Connect a provider once. Agents use it only with a short-lived grant you approve, and your long-lived keys never enter the machine.
 section: Using repose
 order: 14.2

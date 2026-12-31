@@ -1045,7 +1045,7 @@ describe('api.batchThreads', () => {
 				const url = String(input);
 				const method = init?.method ?? 'GET';
 				calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-				if (url.endsWith('/threads/batch')) return json(status, { error: 'not found' });
+				if (/\/threads\/batch(\?view=light\S*)?$/.test(url)) return json(status, { error: 'not found' });
 				inFlight += 1;
 				peak = Math.max(peak, inFlight);
 				await new Promise((resolve) => setTimeout(resolve, 2));

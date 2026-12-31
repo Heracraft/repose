@@ -261,7 +261,7 @@ func (r *ThreadRunner) savedNow(machine, threadID string) bool {
 		r.markPersistDirtyLocked(machine, threadID)
 	}
 	r.mu.Unlock()
-	r.FlushPersistence()
+	r.flushThread(machine, threadID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return !r.unsaved[k]
@@ -279,6 +279,12 @@ type agentIO struct {
 }
 
 func (c *agentIO) held() bool { return c != nil && c.hold != nil }
+
+// journaled reports whether the journal has all that the agent did in its open
+// turns, so that a daemon that dies now loses none of it.
+func (c *agentIO) journaled() bool {
+	return c.held() && !c.hold.broken()
+}
 
 // heldIO counts the turns that the journal is still needed for.
 type heldIO struct {

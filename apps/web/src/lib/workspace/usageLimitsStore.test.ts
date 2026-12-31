@@ -122,7 +122,7 @@ describe('a held thread in the store', () => {
 			if (url.includes('/messages')) {
 				return jsonResponse({ thread: { ...thread, queue: [...queue, { id: 'q3', text: body.text, created_at: '' }] } });
 			}
-			if (url.endsWith('/threads/thr-1')) {
+			if (/\/threads\/thr-1(\?view=light\S*)?$/.test(url)) {
 				if (method === 'PATCH' && patchAnswer) return jsonResponse({ thread: patchAnswer });
 				if (method === 'PATCH') {
 					const summary = summaryOf(thread);

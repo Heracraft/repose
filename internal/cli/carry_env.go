@@ -196,3 +196,209 @@ func addEnvRemoveToApply(tw *tar.Writer, files []envFile, carried bool) (string,
 	}
 	return envRemoveScript, nil
 }
+
+// envCloudKeyNames lists high-signal cloud credential variable names
+// covered by repose's seven built-in connectors (AWS, Cloudflare, GitHub,
+// GCP, Azure, Grafana, Coolify).
+var envCloudKeyNames = map[string]bool{
+	// AWS
+	"AWS_ACCESS_KEY_ID":     true,
+	"AWS_SECRET_ACCESS_KEY": true,
+	"AWS_SESSION_TOKEN":     true,
+	// Cloudflare
+	"CLOUDFLARE_API_TOKEN": true,
+	"CLOUDFLARE_API_KEY":   true,
+	"CF_API_TOKEN":         true,
+	"CF_API_KEY":           true,
+	// GitHub
+	"GITHUB_TOKEN": true,
+	"GH_TOKEN":     true,
+	"GITHUB_PAT":   true,
+	// GCP
+	"GOOGLE_APPLICATION_CREDENTIALS": true,
+	"GCP_SERVICE_ACCOUNT_KEY":        true,
+	"GOOGLE_CLOUD_KEYFILE_JSON":      true,
+	// Azure
+	"AZURE_CLIENT_SECRET": true,
+	"ARM_CLIENT_SECRET":   true,
+	// Grafana
+	"GRAFANA_SERVICE_ACCOUNT_TOKEN": true,
+	"GRAFANA_API_KEY":               true,
+	// Coolify
+	"COOLIFY_API_TOKEN": true,
+	"COOLIFY_TOKEN":     true,
+}
+
+// envCloudKeyValuePrefixes matches token formats that identify a cloud
+// credential even under a custom variable name.
+var envCloudKeyValuePrefixes = []string{
+	"ghp_",
+	"github_pat_",
+	"gho_",
+	"ghs_",
+	"glsa_",
+}
+
+// envCloudKeyExcludedNames lists non-secret configuration variables that
+// never hold credentials.
+var envCloudKeyExcludedNames = map[string]bool{
+	"AWS_REGION":            true,
+	"AWS_ENDPOINT_URL":      true,
+	"CLOUDFLARE_ACCOUNT_ID": true,
+	"AZURE_TENANT_ID":       true,
+	"AZURE_CLIENT_ID":       true,
+	"GRAFANA_URL":           true,
+	"COOLIFY_URL":           true,
+}
+
+var envCloudKeyExcludedPrefixes = []string{
+	"NEXT_PUBLIC_",
+	"VITE_",
+}
+
+var envExampleSuffixes = []string{
+	".example",
+	".sample",
+	".template",
+	".dist",
+}
+
+func isEnvExampleFile(rel string) bool {
+	base := strings.ToLower(path.Base(rel))
+	for _, sfx := range envExampleSuffixes {
+		if strings.HasSuffix(base, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEnvPlaceholder(val string) bool {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return true
+	}
+	if (strings.HasPrefix(v, "<") && strings.HasSuffix(v, ">")) ||
+		(strings.HasPrefix(v, "${") && strings.HasSuffix(v, "}")) {
+		return true
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "repose-connector-placeholder") {
+		return true
+	}
+	switch lower {
+	case "changeme", "change_me", "change-me", "placeholder", "todo":
+		return true
+	}
+	if strings.HasPrefix(lower, "your_") || strings.HasPrefix(lower, "your-") {
+		return true
+	}
+	if len(lower) >= 3 && strings.Trim(lower, "x") == "" {
+		return true
+	}
+	return false
+}
+
+func isEnvCloudKeyExcluded(upperName string) bool {
+	if envCloudKeyExcludedNames[upperName] {
+		return true
+	}
+	for _, pfx := range envCloudKeyExcludedPrefixes {
+		if strings.HasPrefix(upperName, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEnvCloudKey(upperName, val string) bool {
+	if envCloudKeyNames[upperName] {
+		return true
+	}
+	for _, pfx := range envCloudKeyValuePrefixes {
+		if strings.HasPrefix(val, pfx) && len(val) > len(pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+const envCloudKeyMaxVars = 4
+
+// scanEnvCloudKeys inspects carried .env files for high-signal cloud
+// credentials across the seven built-in connectors (DECISIONS I-2805) and
+// returns one non-blocking warning line, or "" when none match. Parse errors
+// are ignored silently and secret values never appear in the returned line.
+func scanEnvCloudKeys(files []envFile) string {
+	var matchedFiles []string
+	var matchedVars []string
+	seenFile := map[string]bool{}
+	seenVar := map[string]bool{}
+
+	for _, f := range files {
+		if isEnvExampleFile(f.Rel) {
+			continue
+		}
+		entries, err := parseDotenv(string(f.Body))
+		if err != nil {
+			continue
+		}
+		fileMatched := false
+		for _, en := range entries {
+			val := strings.TrimSpace(en.Value)
+			if isEnvPlaceholder(val) {
+				continue
+			}
+			upper := strings.ToUpper(strings.TrimSpace(en.Name))
+			if upper == "" || isEnvCloudKeyExcluded(upper) {
+				continue
+			}
+			if !isEnvCloudKey(upper, val) {
+				continue
+			}
+			fileMatched = true
+			if !seenVar[upper] {
+				seenVar[upper] = true
+				matchedVars = append(matchedVars, en.Name)
+			}
+		}
+		if fileMatched {
+			rel := f.Rel
+			if rel == "" {
+				rel = ".env"
+			}
+			if !seenFile[rel] {
+				seenFile[rel] = true
+				matchedFiles = append(matchedFiles, rel)
+			}
+		}
+	}
+	if len(matchedVars) == 0 {
+		return ""
+	}
+
+	var filePart, verb string
+	switch len(matchedFiles) {
+	case 1:
+		filePart = matchedFiles[0]
+		verb = "has"
+	case 2:
+		filePart = matchedFiles[0] + " and " + matchedFiles[1]
+		verb = "have"
+	case 3:
+		filePart = matchedFiles[0] + ", " + matchedFiles[1] + " and " + matchedFiles[2]
+		verb = "have"
+	default:
+		filePart = fmt.Sprintf("%s, %s and %d more", matchedFiles[0], matchedFiles[1], len(matchedFiles)-2)
+		verb = "have"
+	}
+
+	var varPart string
+	if len(matchedVars) <= envCloudKeyMaxVars {
+		varPart = strings.Join(matchedVars, ", ")
+	} else {
+		varPart = fmt.Sprintf("%s and %d more", strings.Join(matchedVars[:envCloudKeyMaxVars], ", "), len(matchedVars)-envCloudKeyMaxVars)
+	}
+
+	return fmt.Sprintf("Warning: %s %s cloud keys (%s). Use `repose connectors` instead of copying them into the machine, or disable .env copy with `repose secrets choose --off env`.", filePart, verb, varPart)
+}

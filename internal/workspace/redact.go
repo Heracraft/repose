@@ -92,6 +92,7 @@ type WorkspaceRedactor struct {
 	lastCheckNano atomic.Int64
 	replacer      atomic.Pointer[strings.Replacer]
 	prefixes      atomic.Pointer[secretPrefixSet]
+	gen atomic.Uint64 // counts the sets of secrets this redactor has known
 
 	mu          sync.Mutex
 	fingerprint string
@@ -210,6 +211,22 @@ func (r *WorkspaceRedactor) ScrubTurn(t Turn, scrubProse bool) Turn {
 	return t
 }
 
+// generation changes when the named secrets do, so a scrubbed copy made under
+// another generation is not used again.
+func (r *WorkspaceRedactor) generation() uint64 {
+	if r == nil || r.secretsDir == "" {
+		return 0
+	}
+	r.refreshSecretsIfDue(false)
+	return r.gen.Load()
+}
+
+// SecretRevision changes whenever the machine's named secrets do. Text kept in
+// memory and scrubbed at an older revision has to be scrubbed again.
+func (r *WorkspaceRedactor) SecretRevision() uint64 {
+	return r.generation()
+}
+
 func (r *WorkspaceRedactor) refreshSecretsIfDue(force bool) {
 	if r == nil || r.secretsDir == "" {
 		return
@@ -236,6 +253,7 @@ func (r *WorkspaceRedactor) refreshSecretsIfDue(force bool) {
 			r.fingerprint = ""
 			r.replacer.Store(nil)
 			r.prefixes.Store(nil)
+			r.gen.Add(1)
 		}
 		return
 	}
@@ -277,6 +295,7 @@ func (r *WorkspaceRedactor) refreshSecretsIfDue(force bool) {
 	}
 	needles := buildSecretNeedles(values)
 	r.fingerprint = nextFP
+	defer r.gen.Add(1) // after the new set is in place
 	if len(needles) == 0 {
 		r.replacer.Store(nil)
 		r.prefixes.Store(nil)

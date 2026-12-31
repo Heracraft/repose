@@ -1230,6 +1230,78 @@ func TestRemovingAGoneHostDestroysItsMachines(t *testing.T) {
 	}
 }
 
+// DELETE /hosts/{id}?force=true retires an answering host even while
+// machines are still on it, marks its local snapshots gone_with_host,
+// and destroys its machines in the same transaction (DECISIONS I-2773).
+func TestForceRemoveAnsweringHostDestroysItsMachines(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-force", "force")
+	uid := e.exempt(t, "sub-force")
+	r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-force"})
+	if r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	id, _ := r.body["id"].(string)
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set state = 'ready', last_heartbeat_at = now() where id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	pid := store.NewID()
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into projects (id, user_id, name, slug, class, state, host_id, volume_bytes)
+		values ($1, $2, 'nuru', 'nuru', 'small', 'running', $3, 1)`, pid, uid, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason)
+		values ($1, $2, $3, 'local/nuru/1.img.zst', 128, 'stop')`, store.NewID(), pid, id); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default DELETE without force keeps the 409 host_has_projects refusal.
+	if r := e.do(t, tok, "DELETE", "/hosts/"+id, nil); r.status != 409 || detailOf(t, r)["reason"] != "host_has_projects" {
+		t.Fatalf("default delete: %d %s, want 409 host_has_projects", r.status, r.raw)
+	}
+
+	// Forced DELETE retires the host and destroys its machines immediately.
+	if r := e.do(t, tok, "DELETE", "/hosts/"+id+"?force=true", nil); r.status != 204 {
+		t.Fatalf("force delete: %d %s, want 204", r.status, r.raw)
+	}
+
+	var hostState string
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select state from hosts where id = $1", id).Scan(&hostState); err != nil {
+		t.Fatal(err)
+	}
+	if hostState != "retired" {
+		t.Fatalf("host state %q, want retired", hostState)
+	}
+	var goneWith *string
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select gone_with_host from snapshots where project_id = $1", pid).Scan(&goneWith); err != nil {
+		t.Fatal(err)
+	}
+	if goneWith == nil || *goneWith != "mac-force" {
+		t.Fatalf("snapshot gone_with_host %v, want mac-force", goneWith)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var pState string
+		var destroyed *time.Time
+		if err := e.h.Pool.QueryRow(e.h.Ctx, "select state, destroyed_at from projects where id = $1", pid).Scan(&pState, &destroyed); err != nil {
+			t.Fatal(err)
+		}
+		if destroyed != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("project state %q, not destroyed after force host delete", pState)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Idempotent repeat.
+	if r := e.do(t, tok, "DELETE", "/hosts/"+id+"?force=true", nil); r.status != 204 {
+		t.Fatalf("repeat force delete: %d %s, want 204", r.status, r.raw)
+	}
+}
+
 // GET /hosts reports the CPU architecture from hosts.arch and never leaks a
 // /nix/store/... closure path from hosts.nixos_system (ENG-89, DECISIONS
 // I-1448). Before this fix, hostJSON sliced nixos_system on `-`, turning

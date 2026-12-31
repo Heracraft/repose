@@ -945,7 +945,16 @@ describe('check-linux-tarball.sh', () => {
 		const script = path.resolve(__dirname, '../../../scripts/check-linux-tarball.sh');
 		const shipped = [
 			{ name: 'repose-desktop/', type: '5' as const },
-			{ name: 'repose-desktop/resources/app/package.json', content: '{}' }
+			{ name: 'repose-desktop/repose-desktop', content: '#!/bin/sh\n' },
+			{ name: 'repose-desktop/repose-desktop-bin', content: 'elf' },
+			{ name: 'repose-desktop/libffmpeg.so', content: 'so' },
+			{ name: 'repose-desktop/icudtl.dat', content: 'icu' },
+			{ name: 'repose-desktop/resources.pak', content: 'pak' },
+			{ name: 'repose-desktop/resources/app/package.json', content: '{}' },
+			{ name: 'repose-desktop/resources/app/dist/main/index.js', content: '' },
+			{ name: 'repose-desktop/resources/app/dist/preload/index.js', content: '' },
+			{ name: 'repose-desktop/resources/app/dist/renderer/index.html', content: '' },
+			{ name: 'repose-desktop/resources/bin/repose-desktopd', content: 'elf' }
 		];
 		const check = (entries: Parameters<typeof buildTarGz>[0]) => {
 			const tarball = path.join(tmp, 'bundle.tar.gz');
@@ -962,6 +971,12 @@ describe('check-linux-tarball.sh', () => {
 				const refused = check([...shipped, { name: bad, content: 'x' }]);
 				expect(refused.status).toBe(1);
 				expect(refused.stderr).toContain(bad);
+			}
+			// Dropping a required runtime library or sidecar must fail.
+			for (const missing of ['repose-desktop/libffmpeg.so', 'repose-desktop/resources/bin/repose-desktopd']) {
+				const refused = check(shipped.filter((e) => e.name !== missing));
+				expect(refused.status).toBe(1);
+				expect(refused.stderr).toContain(missing);
 			}
 			expect(check([{ name: 'repose-desktop/', type: '5' }]).status).toBe(1);
 		} finally {

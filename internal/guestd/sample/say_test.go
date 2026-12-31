@@ -576,3 +576,91 @@ func TestSayReadsAWindowOpenedSinceTheLastRefresh(t *testing.T) {
 		t.Fatalf("a window that is not there: %v", err)
 	}
 }
+
+// I-2782: a headless one-shot trigger run takes no /say messages. When one is
+// working and no interactive agent exists, Say returns headless_trigger naming
+// the trigger instead of "no agent is running on this machine". When a headless
+// run appears in w.windows, it is excluded from interactive picks. When an
+// interactive agent runs beside a headless trigger, unnamed Say reaches the
+// interactive agent while targeting the headless trigger refuses cleanly.
+func TestSayWhileHeadlessTriggerIsWorking(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sole headless trigger with no interactive window", func(t *testing.T) {
+		w, run, _, _, _ := newWatcherFixture(t, []fakeProc{{pid: 100, ppid: 1, comm: "bash"}})
+		w.SetHeadlessRuns(func() map[string]string { return map[string]string{"t-ops-worker": "ops-worker"} })
+		w.Refresh(ctx)
+		_, err := w.Say(ctx, SayRequest{ID: "h1", Text: "status?", FromOwner: true})
+		if err == nil || sysdep.CodeOf(err) != CodeHeadlessTrigger {
+			t.Fatalf("err = %v (%s), want headless_trigger", err, sysdep.CodeOf(err))
+		}
+		if !strings.Contains(err.Error(), "ops-worker") || !strings.Contains(err.Error(), "headless") {
+			t.Fatalf("message = %q, want trigger name and headless explanation", err.Error())
+		}
+		if strings.Contains(err.Error(), "--") || strings.Contains(err.Error(), "`") {
+			t.Fatalf("message = %q must not contain CLI flags or backticks", err.Error())
+		}
+		if len(submitted(run)) != 0 {
+			t.Fatalf("typed into a headless run")
+		}
+	})
+
+	t.Run("multiple headless triggers deduplicated and sorted", func(t *testing.T) {
+		w, _, _, _, _ := newWatcherFixture(t, []fakeProc{{pid: 100, ppid: 1, comm: "bash"}})
+		w.SetHeadlessRuns(func() map[string]string {
+			return map[string]string{
+				"t-worker":   "worker",
+				"t-worker_2": "worker",
+				"t-audit":    "audit",
+			}
+		})
+		w.Refresh(ctx)
+		_, err := w.Say(ctx, SayRequest{ID: "h2", Text: "hello", FromOwner: true})
+		if err == nil || sysdep.CodeOf(err) != CodeHeadlessTrigger {
+			t.Fatalf("err = %v (%s), want headless_trigger", err, sysdep.CodeOf(err))
+		}
+		if !strings.Contains(err.Error(), "Triggers audit and worker are running headless") {
+			t.Fatalf("message = %q, want sorted deduplicated trigger names", err.Error())
+		}
+	})
+
+	t.Run("headless run window present in tmux is never typed into", func(t *testing.T) {
+		w, run := sayWindows(t, []string{"t-ops"}, "t-ops")
+		w.SetHeadlessRuns(func() map[string]string { return map[string]string{"t-ops": "ops"} })
+		_, err := w.Say(ctx, SayRequest{ID: "h3", Text: "hello", FromOwner: true})
+		if err == nil || sysdep.CodeOf(err) != CodeHeadlessTrigger {
+			t.Fatalf("err = %v (%s), want headless_trigger", err, sysdep.CodeOf(err))
+		}
+		if len(submitted(run)) != 0 {
+			t.Fatalf("typed into a headless run window: %v", submitted(run))
+		}
+	})
+
+	t.Run("interactive agent beside a headless trigger", func(t *testing.T) {
+		w, run := sayWindows(t, []string{"t-sweep"}, "claude", "t-sweep")
+		w.SetHeadlessRuns(func() map[string]string { return map[string]string{"t-sweep": "sweep"} })
+
+		// Unnamed say reaches the interactive claude window.
+		out, err := w.Say(ctx, SayRequest{ID: "h4", Text: "hi claude", FromOwner: true})
+		if err != nil || out.Window != "claude" {
+			t.Fatalf("unnamed say = %+v, err = %v, want delivered to claude", out, err)
+		}
+		if len(submitted(run)) != 1 {
+			t.Fatalf("submitted = %d, want 1", len(submitted(run)))
+		}
+
+		// Targeting the headless window or trigger name refuses with headless_trigger.
+		for _, target := range []string{"t-sweep", "sweep"} {
+			_, err := w.Say(ctx, SayRequest{ID: "h5-" + target, Window: target, Text: "hi", FromOwner: true})
+			if err == nil || sysdep.CodeOf(err) != CodeHeadlessTrigger || !strings.Contains(err.Error(), "sweep") {
+				t.Fatalf("target %q: err = %v (%s), want headless_trigger naming sweep", target, err, sysdep.CodeOf(err))
+			}
+		}
+
+		// Targeting an unrelated missing window keeps not_found naming claude.
+		_, err = w.Say(ctx, SayRequest{ID: "h6", Window: "codex", Text: "hi", FromOwner: true})
+		if err == nil || sysdep.CodeOf(err) != sysdep.CodeNotFound || !strings.Contains(err.Error(), "claude") {
+			t.Fatalf("target codex: err = %v (%s), want not_found naming claude", err, sysdep.CodeOf(err))
+		}
+	})
+}

@@ -278,6 +278,48 @@ var muxStop = func(ctx context.Context, sd, alias string) {
 	_ = cmd.Run() // no master for this alias is the common case; ssh says so on stderr, which is discarded
 }
 
+// muxExit runs `ssh -O exit` for one alias, best effort; tests replace it.
+// Used by logout so live ControlMasters close at once instead of lingering
+// until the gateway drops them for revocation and triggering no_cert
+// reconnect storms from background clients (DECISIONS I-2775).
+var muxExit = func(ctx context.Context, sd, alias string) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ssh", "-F", filepath.Join(sd, "config"), "-O", "exit", alias)
+	cmd.Env = append(os.Environ(), envSSHPrepared+"=1")
+	cmd.WaitDelay = time.Second
+	_ = cmd.Run() // best effort: no master for this alias is the common case
+}
+
+// exitAllMasters exits every running ControlMaster declared in
+// ~/.ssh/repose/hosts when any repose control socket exists on disk.
+func exitAllMasters(ctx context.Context, sd string) {
+	if goos() == "windows" {
+		return
+	}
+	found := false
+	for _, d := range controlDirs(sd) {
+		socks, _ := filepath.Glob(filepath.Join(d, "cm-*"))
+		found = found || len(socks) > 0
+	}
+	if !found {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(sd, sshHostsName))
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(t, " "); ok && strings.EqualFold(k, "Host") {
+			alias := strings.TrimSpace(v)
+			if strings.HasSuffix(alias, ".repose") {
+				muxExit(ctx, sd, alias)
+			}
+		}
+	}
+}
+
 // writeSSHFiles writes known_hosts (when the host CA is known), the Host
 // blocks (~/.ssh/repose/hosts), ~/.ssh/repose/config, and the Include line; then, when asked, proves the
 // alias resolves. gw is the gateway the api named: both files point at it. Only a failure to write ~/.ssh/repose/ is an error; a

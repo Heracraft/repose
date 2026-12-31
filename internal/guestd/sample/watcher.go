@@ -284,6 +284,10 @@ type Watcher struct {
 	// runs (SetRunWindows, I-1356). nil means none, which is what a
 	// guestd without a runner has.
 	runWindows func() map[string]bool
+	// headlessRuns asks the trigger registry which windows hold active
+	// headless trigger runs, mapped to trigger name (SetHeadlessRuns).
+	// nil means none.
+	headlessRuns func() map[string]string
 	// self is the guestd binary `claude-inbox` runs from (SetSelf).
 	self string
 	// sayObs hears each say's fate (SetSayObserver, I-1786).

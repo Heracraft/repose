@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,6 +47,7 @@ type FakeTriggerRun struct {
 	Trigger   string `json:"trigger"`
 	Source    string `json:"source"`
 	State     string `json:"state"`
+	Headless  bool   `json:"headless"`
 	Reason    string `json:"reason,omitempty"`
 	Summary   string `json:"summary,omitempty"`
 	// Link is the agent's `--link` (I-931): {url, label}, as an event's.
@@ -119,6 +121,9 @@ func (f *Fake) AddTriggerRun(projectID, name string, run FakeTriggerRun) string 
 		}
 		run.Trigger = name
 		run.TriggerID = t.TriggerID
+		if !run.Headless && !strings.HasPrefix(run.Window, "ws:") {
+			run.Headless = t.Headless
+		}
 		run.PayloadKept = run.PayloadBytes > 0
 		if run.CreatedAt.IsZero() {
 			run.CreatedAt = f.now()
@@ -469,7 +474,7 @@ func (f *Fake) fireTrigger(w http.ResponseWriter, r *http.Request) *apiError {
 		// The row is the hand-off, so a fire answers `queued`: the
 		// machine has not been asked yet (I-1162's shape).
 		run := FakeTriggerRun{RunID: f.nextID(), Trigger: name, TriggerID: t.TriggerID,
-			Source: triggerrun.SourceHand, State: triggerrun.Queued, CreatedAt: now,
+			Source: triggerrun.SourceHand, State: triggerrun.Queued, Headless: t.Headless, CreatedAt: now,
 			ReplayOf: body.PayloadRun}
 		p.triggerRuns = append([]FakeTriggerRun{run}, p.triggerRuns...)
 		t.Last = &run

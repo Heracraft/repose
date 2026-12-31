@@ -250,11 +250,12 @@ func (r *ThreadRunner) waitForHolder(dir string) {
 		if r.openHeldTurn(n, t.steers[n.Turn], false) {
 			k := threadKey(n.Start.Machine, n.Start.Thread)
 			done := make(chan struct{})
+			over := sync.OnceFunc(func() { close(done) })
 			var once sync.Once
 			r.mu.Lock()
 			// Stop, or a message that cannot wait, ends the agent with its holder.
-			r.active[k] = &activeRun{turnID: n.Turn, ownedTurns: map[string]bool{n.Turn: true}, agent: n.Start.Agent, done: done,
-				cancel: func() { once.Do(func() { go func() { hold.Kill(dir); close(done) }() }) }}
+			r.active[k] = &activeRun{turnID: n.Turn, ownedTurns: map[string]bool{n.Turn: true}, agent: n.Start.Agent, done: done, standIn: over,
+				cancel: func() { once.Do(func() { go func() { hold.Kill(dir); over() }() }) }}
 			r.mu.Unlock()
 		}
 	}
@@ -581,6 +582,15 @@ func emptyForReplay(t *Turn) {
 	}
 }
 
+// endStandIn ends the run that stood in for a holder that did not answer. A run
+// of an agent closes its own channel: after two crashes a thread can have an open
+// turn in two journals, and the second must not end the first one's.
+func (a *activeRun) endStandIn() {
+	if a != nil && a.standIn != nil {
+		a.standIn()
+	}
+}
+
 // startHeldTurn goes on with a turn from its beginning in the journal.
 func (r *ThreadRunner) startHeldTurn(res *heldResume, t *takenHeld) {
 	st := *res.note.Start
@@ -590,9 +600,7 @@ func (r *ThreadRunner) startHeldTurn(res *heldResume, t *takenHeld) {
 	told := maps.Clone(t.told)
 	maps.Copy(told, t.done) // what the daemon before asked the agent, it does not ask again
 	r.mu.Lock()
-	if prev := r.active[k]; prev != nil && prev.done != nil {
-		close(prev.done) // the stand-in of a holder that did not answer
-	}
+	r.active[k].endStandIn()
 	r.active[k] = &activeRun{cancel: cancel, turnID: st.Turn, ownedTurns: map[string]bool{st.Turn: true}, agent: st.Agent, done: done,
 		compacting: st.Compact, io: res.io, told: told, replay: &heldReplay{over: make(chan struct{})},
 		consumedPendingPrior: st.PendingPrior, consumedSkipPrior: st.SkipPrior, consumedWithdrawn: st.Withdrawn}
@@ -748,9 +756,7 @@ func (r *ThreadRunner) endHeldTurn(n *heldNote, steers []*heldNote, why string) 
 		owned[s.Turn] = true
 	}
 	r.mu.Lock()
-	if prev := r.active[k]; prev != nil && prev.done != nil {
-		close(prev.done)
-	}
+	r.active[k].endStandIn()
 	r.active[k] = &activeRun{cancel: func() {}, turnID: last, ownedTurns: owned, agent: st.Agent}
 	if td := r.managed[k]; td != nil {
 		if i := turnIndexByID(td, last); i >= 0 {

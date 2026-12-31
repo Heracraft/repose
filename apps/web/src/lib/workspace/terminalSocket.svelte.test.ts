@@ -174,6 +174,43 @@ describe('the terminal socket', () => {
 	});
 });
 
+describe('a terminal beside a list that changes', () => {
+	it('keeps its socket when the machine sends the same windows again', async () => {
+		Socket.all = [];
+		vi.stubGlobal('WebSocket', Socket);
+		vi.stubGlobal(
+			'ResizeObserver',
+			class {
+				observe() {}
+				disconnect() {}
+			}
+		);
+		let win = $state.raw({ id: '@1' });
+		const view = mount(TerminalView, {
+			target: document.body,
+			props: {
+				machine: 'm',
+				get windowId() {
+					return win.id;
+				}
+			}
+		});
+		flushSync();
+		await vi.waitFor(() => expect(Socket.all).toHaveLength(1));
+		Socket.all[0].opens();
+
+		win = { id: '@1' };
+		flushSync();
+		expect(Socket.all[0].readyState).toBe(Socket.OPEN);
+		xterm.last!.type('x');
+		expect(Socket.all[0].sent.at(-1)).toEqual(new TextEncoder().encode('x'));
+		expect(Socket.all).toHaveLength(1);
+
+		await unmount(view);
+		vi.unstubAllGlobals();
+	});
+});
+
 describe('the address of the terminal socket', () => {
 	afterEach(() => {
 		workspaceMode.setModeForTest('local');

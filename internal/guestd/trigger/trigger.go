@@ -1012,6 +1012,25 @@ func (r *Runner) RunWindows() map[string]bool {
 	return out
 }
 
+// HeadlessRuns returns the active headless trigger runs keyed by window name
+// to trigger name (for example "t-worker" -> "worker"). A headless run runs
+// the agent's one-shot form with stdin from /dev/null, so `repose say` cannot
+// type into it.
+func (r *Runner) HeadlessRuns() map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out map[string]string
+	for _, rn := range r.runs {
+		if !rn.Ended && rn.Headless {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[rn.Window] = rn.Trigger
+		}
+	}
+	return out
+}
+
 // release gives back a reservation a refusal did not use.
 func (r *Runner) release(id string) {
 	r.mu.Lock()

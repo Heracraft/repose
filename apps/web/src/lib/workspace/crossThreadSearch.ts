@@ -3,6 +3,7 @@ import { workspaceHost } from './host';
 import { workspaceMode } from './mode.svelte';
 import {
 	classifyRestingState,
+	proseMatchOf,
 	restingHitLabel,
 	restingSearchNote,
 	searchCachedRestingThreads,
@@ -15,6 +16,7 @@ import type { ThreadSearchResponse, ThreadSearchResult, ThreadSummary } from './
 
 export {
 	classifyRestingState,
+	proseMatchOf,
 	restingHitLabel,
 	restingSearchNote,
 	searchCachedRestingThreads,

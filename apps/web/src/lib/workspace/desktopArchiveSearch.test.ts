@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('$env/dynamic/public', () => ({ env: {} }));
 
 import {
+	desktopFetchThreadDigests,
+	desktopFindThreadsByDescription,
 	desktopGetArchivedThread,
 	desktopGetArchiveIndex,
 	desktopLogout,
@@ -95,6 +97,37 @@ describe('Desktop archive search & bridge hooks (I-2766)', () => {
 		resetWorkspaceHost();
 		workspaceThreadCache.clear();
 		vi.restoreAllMocks();
+	});
+
+	it('calls the digests and find routes, and gives null when the daemon has neither', async () => {
+		let status = 200;
+		const request = vi.fn(async (path: string, init?: { method?: string; body?: string }) => ({
+			status,
+			headers: {},
+			bodyText: path.includes('/digests')
+				? '{"digests":[]}'
+				: JSON.stringify({ query: init?.body, hits: [] })
+		}));
+		(window as unknown as { __REPOSE_DESKTOP__: unknown }).__REPOSE_DESKTOP__ = { request };
+		const req = { query: 'webhook secret', candidates: [], limit: 3 };
+
+		expect(await desktopFetchThreadDigests()).toEqual({ digests: [] });
+		await desktopFetchThreadDigests('stop box');
+		await desktopFindThreadsByDescription(req, { machine: 'live-box' });
+		await desktopSearchAllThreads({ q: 'nebula', snippets: false });
+		expect(request.mock.calls.map((c) => c[0])).toEqual([
+			'/desktop/v1/search/digests',
+			'/desktop/v1/search/digests?machine=stop%20box',
+			'/desktop/v1/search/find?machine=live-box',
+			'/desktop/v1/search/threads?q=nebula&snippets=0'
+		]);
+		expect(request.mock.calls[2][1]).toMatchObject({ method: 'POST', body: JSON.stringify(req) });
+
+		status = 404;
+		expect(await desktopFetchThreadDigests()).toBeNull();
+		expect(await desktopFindThreadsByDescription(req)).toBeNull();
+		status = 500;
+		await expect(desktopFindThreadsByDescription(req)).rejects.toMatchObject({ status: 500 });
 	});
 
 	it('calls /desktop/v1/search/threads, /archive/.../threads/:id, and /archive/.../index over desktop bridge', async () => {

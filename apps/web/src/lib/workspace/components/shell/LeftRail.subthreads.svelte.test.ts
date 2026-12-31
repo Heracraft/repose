@@ -336,7 +336,7 @@ describe('LeftRail subthread auto-fold, active reveal, and filtering', () => {
 		filterBtn!.click();
 		flushSync();
 
-		const input = root.querySelector<HTMLInputElement>('input[aria-label="Filter threads"]');
+		const input = root.querySelector<HTMLTextAreaElement>('textarea[aria-label="Filter threads"]');
 		expect(input).not.toBeNull();
 		input!.value = 'UniqueSubthreadNeedle';
 		input!.dispatchEvent(new Event('input', { bubbles: true }));

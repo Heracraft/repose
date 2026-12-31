@@ -1,5 +1,6 @@
 ---
 title: Secrets and security
+search_title: API keys and logins on a coding agent's machine
 description: Store API keys for your agents, bring your laptop's logins along, and see what can reach what.
 section: Using repose
 order: 14.3
@@ -71,6 +72,8 @@ The logins, your gitignored `.env` files and your Claude Code MCP servers are co
 ```
 $ repose secrets choose
 ```
+
+`repose run` warns you if a `.env` file holds cloud keys for a provider with a [connector](/docs/connectors). Use `repose connectors` to keep long-lived keys off the machine, or run `repose secrets choose --off env` to stop copying `.env` files.
 
 ### Other git hosts
 

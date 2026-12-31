@@ -7,6 +7,7 @@
      puts focus back on that button when it closes. -->
 <script lang="ts">
 	import { focusOnMount } from '$lib/focus';
+	import { checkProjectName, savedAsPreview } from '$lib/names';
 
 	let {
 		id,
@@ -36,10 +37,13 @@
 
 	let fieldId = $derived(`restore-name-${id}`);
 	let errorId = $derived(`restore-error-${id}`);
-	/** Submitted empty: said under the field, which takes focus. */
-	let empty = $state(false);
+	let savedId = $derived(`restore-saved-${id}`);
+	/** Submitted invalid: said under the field, which takes focus. */
+	let localError = $state<string | undefined>(undefined);
 	let field = $state<HTMLInputElement>();
-	let shown = $derived(empty ? 'Name is required.' : error);
+	let nameCheck = $derived(checkProjectName(value));
+	let savedAs = $derived(savedAsPreview(value, nameCheck));
+	let shown = $derived(localError ?? error);
 </script>
 
 <!-- From 36rem of its own width the label, the field and the buttons share
@@ -50,12 +54,13 @@
 	onsubmit={(e) => {
 		e.preventDefault();
 		if (busy) return;
-		if (value.trim() === '') {
-			empty = true;
+		const checked = checkProjectName(value);
+		if (checked.error) {
+			localError = checked.error;
 			field?.focus();
 			return;
 		}
-		onsubmit(value.trim());
+		onsubmit(checked.value);
 	}}
 >
 	<div class="rnf-row">
@@ -66,11 +71,11 @@
 				class="hk-input rnf-input"
 				bind:value
 				bind:this={field}
-				oninput={() => (empty = false)}
+				oninput={() => (localError = undefined)}
 				autocomplete="off"
 				spellcheck="false"
 				aria-invalid={shown ? 'true' : undefined}
-				aria-describedby={shown ? errorId : undefined}
+				aria-describedby={shown ? errorId : savedAs ? savedId : undefined}
 				use:focusOnMount={autofocus}
 			/>
 			<div class="rnf-buttons">
@@ -85,6 +90,8 @@
 	</div>
 	{#if shown}
 		<p id={errorId} class="hk-field-error">{shown}</p>
+	{:else if savedAs}
+		<p id={savedId} class="hk-field-help">Saved as <span class="hk-mono">{savedAs}</span></p>
 	{/if}
 </form>
 

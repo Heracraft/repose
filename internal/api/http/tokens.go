@@ -304,7 +304,7 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if !tokens.ValidName(body.Name) {
-		return withDetail(errf("invalid", "a token name is 1 to 32 of a-z, 0-9 and -, starting with a letter or digit"), map[string]any{"reason": "name"})
+		return withDetail(errf("invalid", "a token name is 1 to 32 of A-Z, a-z, 0-9, - and _, starting with a letter or digit"), map[string]any{"reason": "name"})
 	}
 	scopes, ok := tokens.NormalizeScopes(body.Scopes)
 	if !ok {

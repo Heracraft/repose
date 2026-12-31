@@ -26,7 +26,7 @@ The user may have added other repositories to this machine as folders beside it,
 
 ## Installing tools
 
-- Already installed: Node.js 24 with npm, pnpm and yarn (through corepack), Python 3.12 with uv, Go, rustup (run `rustup default stable` once, and `rustup component add rust-analyzer` if your editor uses it), gcc, make, cmake, Docker, Chromium, git, gh, jq, ripgrep, sqlite3, psql and the usual command-line tools. <!-- /docs/machine#whats-installed -->
+- Already installed: Node.js 24 with npm, pnpm and yarn (through corepack), Python 3.12 with uv, Go, rustup (run `rustup default stable` once, and `rustup component add rust-analyzer` if your editor uses it), gcc, make, cmake, Docker, Chromium, git, gh, jq, ripgrep, rsync, nano, sqlite3, psql and the usual command-line tools. <!-- /docs/machine#whats-installed -->
 - Prebuilt binaries, Prisma engines, Python wheels and `curl | sh` installers run as on any Ubuntu machine. <!-- /docs/machine#whats-installed -->
 - Python packages go in a venv (`uv venv`, or `python3 -m venv .venv` and then pip); Python CLIs install with `uv tool install`. For tkinter, `sudo apt-get install -y python3-tk`. <!-- /docs/machine#whats-installed -->
 - Install a missing tool now with `sudo apt-get update && sudo apt-get install -y NAME`, or a language runtime or CLI with `mise use -g NAME@VERSION`. Typing a missing command prints the package that has it. `npm i -g`, `go install` and `uv tool install` work too. All of these stay on this machine's disk. <!-- /docs/machine#installing-more --> <!-- needs: apt-get --> <!-- needs: mise -->

@@ -1,5 +1,6 @@
 ---
 title: The machine
+search_title: What's on a repose machine: Ubuntu, Docker, six agents
 description: What's installed, installing more, ports, the browser, base updates and changing the size.
 section: Using repose
 order: 12
@@ -25,7 +26,7 @@ Each project gets its own virtual machine running Ubuntu 24.04, with its own ker
 - **Build tools:** gcc, make, cmake, pkg-config and the common libraries, so native modules and gems build.
 - **Containers:** Docker with `docker compose`, without `sudo`.
 - **Browser:** Chromium, which [the agents drive](#browser).
-- **Everyday tools:** git, gh, tmux, jq, ripgrep, fzf, neovim, direnv, [mise](https://mise.jdx.dev), sqlite3, `psql`, and more.
+- **Everyday tools:** git, gh, tmux, jq, ripgrep, fzf, rsync, neovim, nano, direnv, [mise](https://mise.jdx.dev), sqlite3, `psql`, and more.
 
 Python packages go in a virtual environment (`uv venv`). There is no system-wide pip.
 
@@ -146,6 +147,8 @@ $ repose restart todo-app
 To keep a project on its base: **Projects** → your project → **Config** → **Hold base updates**. A held project misses what new bases add.
 
 You get fixes to repose's own programs and to your agents' guide while the machine runs, once your Workspace agents finish their turns. An update replaces files of repose's that you edited and keeps your version in `/var/lib/repose/services/.layer/edits`. It leaves your `/etc/tmux.conf`, `/etc/gitconfig` and `/etc/docker/daemon.json` alone.
+
+Coding agent CLIs also update while the machine runs without stopping active turns, and Workspace refreshes the model picker once a new binary lands.
 
 A new base keeps your home directory and Docker's images, containers and volumes, and reinstalls what you installed with `apt-get` in the background once the machine starts. Everything else starts clean.
 

@@ -88,6 +88,8 @@ func sayErr(err error) error {
 			reason, code = "several_agents", "invalid"
 		case agentErr.Dialog:
 			reason = "at_dialog"
+		case agentErr.HeadlessTrigger:
+			reason = "headless_trigger"
 		}
 		return withDetail(errf(code, "%s", agentErr.Detail), map[string]any{"reason": reason})
 	}

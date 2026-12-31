@@ -1265,7 +1265,7 @@ func (b *relayBridge) handleDeliver(w http.ResponseWriter, r *http.Request) {
 	// never deletes wake mail before starting/<turn>.json and the thread record
 	// are durable on disk.
 	if state == "delivered" {
-		b.server.keepWord()
+		b.server.keepWord(localSlug, tid)
 	}
 	// Retained for one release so a new Workspace daemon on an older guestd
 	// still resets Goal lead hops (DECISIONS I-2758).
@@ -1694,7 +1694,7 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Unlock()
 	b.TriggerSync()
-	b.server.keepWord()
+	b.server.keepWord(localSlug, td.ID)
 
 	defaultNotify := req.TopLevel && strings.TrimSpace(req.PromptHint) != "" &&
 		b.server.runner.isGoalLead(localSlug, strings.TrimSpace(req.FromThreadID))

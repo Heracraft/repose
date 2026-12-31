@@ -1,0 +1,73 @@
+# Per-agent live-update packs (DECISIONS I-2777, docs/interfaces/guest-layer.md).
+#
+# On a tag `agent-<agent>-<version>` (for example `agent-claude-2.1.358`):
+#   builds amd64 and arm64 packs twice from images/guest/versions.json, compares
+#   both manifests for reproducibility, signs with REPOSE_RELEASE_SIGNING_KEY,
+#   and publishes a --latest=false release on Heracraft/repose.
+name: agent-pack-release
+on:
+  push:
+    tags: ["agent-*"]
+permissions: {}
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/agent-')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      RELEASE_REPO: Heracraft/repose
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: build twice and sign
+        env:
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          rest=${TAG#agent-}
+          agent=${rest%%-*}
+          version=${rest#*-}
+          if [ -z "$agent" ] || [ -z "$version" ] || [ "$agent" = "$rest" ]; then
+            echo "::error::tag $TAG must follow agent-<name>-<version>"
+            exit 1
+          fi
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; nothing is published"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          unset REPOSE_RELEASE_SIGNING_KEY
+          for n in 1 2; do
+            GOCACHE="$RUNNER_TEMP/cache-$n" images/guest/build-agent-pack.sh \
+              --agent "$agent" --version "$version" --trusted --key "$key" --out "$RUNNER_TEMP/pack-$n"
+          done
+          mkdir -p dist
+          for a in amd64 arm64; do
+            cmp "$RUNNER_TEMP/pack-1/$a/agent-manifest.json" "$RUNNER_TEMP/pack-2/$a/agent-manifest.json"
+            mv "$RUNNER_TEMP/pack-1/$a/${agent}-${a}.pack" dist/
+            mv "$RUNNER_TEMP/pack-1/$a/agent-manifest.json" "dist/agent-manifest-${agent}-${a}.json"
+          done
+          (cd dist && sha256sum -- * > SHA256SUMS)
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+        run: |
+          rest=${TAG#agent-}
+          agent=${rest%%-*}
+          version=${rest#*-}
+          gh release create "$TAG" --repo "$RELEASE_REPO" --target main --latest=false \
+            --title "Agent pack ${agent} ${version}" \
+            --notes "Signed live-update packs for ${agent} ${version} (amd64 and arm64)." \
+            dist/*
+          for a in amd64 arm64; do
+            curl -fsSL -o "$RUNNER_TEMP/check" "https://github.com/$RELEASE_REPO/releases/download/$TAG/${agent}-${a}.pack"
+            cmp "$RUNNER_TEMP/check" "dist/${agent}-${a}.pack"
+          done

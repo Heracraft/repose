@@ -18,11 +18,19 @@ const (
 	OpDoubt         = "doubt"
 	OpBack          = "back"
 	OpRestartGuestd = "restart_guestd"
+
+	// Per-agent pack ops (DECISIONS I-2777). Independent of the core layer so
+	// agent CLI updates ship live without a core-layer soak or VM restart.
+	OpAgentStatus = "agent_status"
+	OpAgentApply  = "agent_apply"
+	OpAgentBack   = "agent_back"
 )
 
 // Request is the host's line.
 type Request struct {
 	Op string `json:"op"`
+	// Agent names one canonical agent CLI for OpAgentApply/OpAgentBack.
+	Agent string `json:"agent,omitempty"`
 	// Attempt names one try of one release. The host makes it up and the
 	// result carries it, so an old result is never read as a new one.
 	Attempt string `json:"attempt,omitempty"`
@@ -121,6 +129,18 @@ type Proving struct {
 	Nonce string `json:"nonce"`
 }
 
+// AgentStatus reports one agent CLI's live-update state on the machine
+// (DECISIONS I-2777).
+type AgentStatus struct {
+	// Version is the active version: an override version or "base-<v>".
+	Version string `json:"version"`
+	// BaseVersion is the version baked into the booted base image, if known.
+	BaseVersion string `json:"base_version,omitempty"`
+	// Override is true when an agent pack is active rather than the base image.
+	Override bool     `json:"override,omitempty"`
+	Last     *Outcome `json:"last,omitempty"`
+}
+
 // Answer is the updater's line.
 type Answer struct {
 	OK      bool   `json:"ok"`
@@ -132,11 +152,12 @@ type Answer struct {
 	To      string `json:"to,omitempty"`
 	Attempt string `json:"attempt,omitempty"`
 	// Queued is an attempt that arrived and that the judge has not begun.
-	Queued  string   `json:"queued,omitempty"`
-	Proving *Proving `json:"proving,omitempty"`
-	Last    *Outcome `json:"last,omitempty"`
-	BootID  string   `json:"boot_id"`
-	Blobs   []string `json:"blobs,omitempty"`
+	Queued  string                 `json:"queued,omitempty"`
+	Proving *Proving               `json:"proving,omitempty"`
+	Last    *Outcome               `json:"last,omitempty"`
+	BootID  string                 `json:"boot_id"`
+	Blobs   []string               `json:"blobs,omitempty"`
+	Agents  map[string]AgentStatus `json:"agents,omitempty"`
 }
 
 // BasePrefix starts the version name of the machine as it was before its

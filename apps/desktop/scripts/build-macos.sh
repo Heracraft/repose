@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# build-macos.sh: builds Repose.app with bundled repose-desktopd, optionally
-# signs inside-out with Hardened Runtime entitlements and notarizes via
-# xcrun notarytool + stapler when APPLE_SIGN_IDENTITY is set, and produces
-# both Repose-<ver>-macos-<arch>.dmg and Repose-<ver>-macos-<arch>.zip.
+# build-macos.sh: builds Repose.app with bundled repose-desktopd, verifies bundle
+# layout, framework symlinks, and Mach-O @rpath closure, signs inside-out with
+# Hardened Runtime entitlements and notarizes via xcrun notarytool + stapler when
+# APPLE_SIGN_IDENTITY is set (or signs inside-out ad-hoc when unset), and produces
+# verified Repose-<ver>-macos-<arch>.dmg and Repose-<ver>-macos-<arch>.zip.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +13,8 @@ OUT_DIR="${DESKTOP_DIR}/out/macos"
 APP_BUNDLE="${OUT_DIR}/Repose.app"
 CONTENTS="${APP_BUNDLE}/Contents"
 ENTITLEMENTS="${DESKTOP_DIR}/packaging/macos/entitlements.plist"
+ELECTRON_APP="${DESKTOP_DIR}/node_modules/electron/dist/Electron.app"
+CHECK_BUNDLE="${SCRIPT_DIR}/check-macos-bundle.mjs"
 
 PKG_VERSION="$(node -p "require('${DESKTOP_DIR}/package.json').version")"
 VERSION="${REPOSE_DESKTOP_VERSION:-${PKG_VERSION}}"
@@ -33,6 +36,30 @@ case "${RAW_ARCH}" in
     ;;
 esac
 
+# Fail fast before compiling if the macOS Electron.app runtime is missing or damaged.
+if [[ ! -d "${ELECTRON_APP}" || ! -f "${ELECTRON_APP}/Contents/MacOS/Electron" ]]; then
+  echo "build-macos: missing macOS Electron runtime at ${ELECTRON_APP}" >&2
+  echo "Run 'npm --prefix apps/desktop ci' on macOS before building Repose.app." >&2
+  exit 1
+fi
+if [[ ! -L "${ELECTRON_APP}/Contents/Frameworks/Electron Framework.framework/Electron Framework" \
+   || ! -f "${ELECTRON_APP}/Contents/Frameworks/Electron Framework.framework/Electron Framework" ]]; then
+  echo "build-macos: Electron Framework symlink is missing or broken inside ${ELECTRON_APP}" >&2
+  echo "Reinstall Electron with 'rm -rf apps/desktop/node_modules/electron && npm --prefix apps/desktop ci'." >&2
+  exit 1
+fi
+
+copy_bundle() {
+  local src="$1"
+  local dst="$2"
+  rm -rf "${dst}"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "${src}" "${dst}"
+  else
+    cp -a "${src}" "${dst}"
+  fi
+}
+
 echo "==> Building repose-desktopd (Go sidecar, darwin/${GO_ARCH}, version ${VERSION})"
 mkdir -p "${DESKTOP_DIR}/dist/bin"
 (cd "${REPO_ROOT}" && GOOS=darwin GOARCH="${GO_ARCH}" CGO_ENABLED=0 go build -tags desktopd -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "${DESKTOP_DIR}/dist/bin/repose-desktopd" ./cmd/repose-desktopd)
@@ -41,15 +68,12 @@ echo "==> Building Electron main + preload and apps/web static renderer"
 (cd "${DESKTOP_DIR}" && NODE_ENV=production npm run build)
 
 echo "==> Assembling macOS .app layout at ${APP_BUNDLE}"
-rm -rf "${APP_BUNDLE}"
-mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources/app" "${CONTENTS}/Resources/bin"
-
-if [[ -d "${DESKTOP_DIR}/node_modules/electron/dist/Electron.app" ]]; then
-  cp -a "${DESKTOP_DIR}/node_modules/electron/dist/Electron.app/." "${APP_BUNDLE}/"
-  if [[ -f "${CONTENTS}/MacOS/Electron" ]]; then
-    mv "${CONTENTS}/MacOS/Electron" "${CONTENTS}/MacOS/Repose"
-  fi
-fi
+mkdir -p "${OUT_DIR}"
+# Clone Electron.app onto a clean destination with ditto before creating Resources/app
+# and Resources/bin so macOS framework symlinks and bundle metadata stay intact.
+copy_bundle "${ELECTRON_APP}" "${APP_BUNDLE}"
+mv "${CONTENTS}/MacOS/Electron" "${CONTENTS}/MacOS/Repose"
+mkdir -p "${CONTENTS}/Resources/app" "${CONTENTS}/Resources/bin"
 
 cp -a "${DESKTOP_DIR}/package.json" "${CONTENTS}/Resources/app/"
 if [[ "${VERSION}" != "${PKG_VERSION}" ]]; then
@@ -110,23 +134,62 @@ cat > "${CONTENTS}/Info.plist" <<EOF
 </plist>
 EOF
 
-sign_with_developer_id() {
+echo "==> Verifying assembled Repose.app layout, symlinks, and Mach-O @rpath closure"
+node "${CHECK_BUNDLE}" --app "${APP_BUNDLE}" --arch "${ARCH_LABEL}" --version "${VERSION}"
+
+# Clear quarantine, FinderInfo, and provenance xattrs so codesign never fails on detritus.
+if command -v xattr >/dev/null 2>&1; then
+  xattr -cr "${APP_BUNDLE}"
+fi
+
+sign_bundle_inside_out() {
   local id="$1"
-  echo "==> Signing Repose.app inside-out with Developer ID"
-  codesign --force --options runtime --timestamp --sign "${id}" \
-    "${CONTENTS}/Resources/bin/repose-desktopd"
-
-  if [[ -d "${CONTENTS}/Frameworks" ]]; then
-    while IFS= read -r -d '' bin; do
-      codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${id}" "${bin}"
-    done < <(find "${CONTENTS}/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) -print0)
-
-    while IFS= read -r -d '' helper; do
-      codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${id}" "${helper}"
-    done < <(find "${CONTENTS}/Frameworks" -maxdepth 2 -type d \( -name "*.app" -o -name "*.framework" \) -print0)
+  local hardened="$2"
+  local base_flags=(--force --sign "${id}")
+  if [[ "${hardened}" == "1" ]]; then
+    base_flags+=(--options runtime --timestamp)
   fi
 
-  codesign --force --options runtime --timestamp --entitlements "${ENTITLEMENTS}" --sign "${id}" "${APP_BUNDLE}"
+  # 1. Bundled Go sidecar (no JIT entitlements).
+  codesign "${base_flags[@]}" "${CONTENTS}/Resources/bin/repose-desktopd"
+
+  if [[ -d "${CONTENTS}/Frameworks" ]]; then
+    # 2. Native libraries inside Frameworks.
+    while IFS= read -r bin; do
+      [[ -n "${bin}" ]] || continue
+      codesign "${base_flags[@]}" "${bin}"
+    done < <(find "${CONTENTS}/Frameworks" -type f \( -name "*.dylib" -o -name "*.so" -o -name "*.node" \) | LC_ALL=C sort)
+
+    # 3. Extensionless Mach-O helper binaries nested inside frameworks (required for notarization).
+    while IFS= read -r nested_exec; do
+      [[ -n "${nested_exec}" ]] || continue
+      codesign "${base_flags[@]}" "${nested_exec}"
+    done < <(find "${CONTENTS}/Frameworks" -type f -perm -111 \( -path "*/Versions/*/Helpers/*" -o -name "ShipIt" \) | LC_ALL=C sort)
+
+    # 4. Framework bundles before helper apps that link against them.
+    while IFS= read -r fw; do
+      [[ -n "${fw}" ]] || continue
+      codesign "${base_flags[@]}" "${fw}"
+    done < <(find "${CONTENTS}/Frameworks" -maxdepth 1 -type d -name "*.framework" | LC_ALL=C sort)
+
+    # 5. Electron Helper .app bundles with JIT/library-validation entitlements when hardened.
+    while IFS= read -r helper; do
+      [[ -n "${helper}" ]] || continue
+      if [[ "${hardened}" == "1" ]]; then
+        codesign "${base_flags[@]}" --entitlements "${ENTITLEMENTS}" "${helper}"
+      else
+        codesign "${base_flags[@]}" "${helper}"
+      fi
+    done < <(find "${CONTENTS}/Frameworks" -maxdepth 1 -type d -name "*.app" | LC_ALL=C sort)
+  fi
+
+  # 6. Outer Repose.app bundle.
+  if [[ "${hardened}" == "1" ]]; then
+    codesign "${base_flags[@]}" --entitlements "${ENTITLEMENTS}" "${APP_BUNDLE}"
+  else
+    codesign "${base_flags[@]}" "${APP_BUNDLE}"
+  fi
+
   codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
 }
 
@@ -152,10 +215,11 @@ notarize_artifact() {
 
 if command -v codesign >/dev/null 2>&1; then
   if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
-    sign_with_developer_id "${APPLE_SIGN_IDENTITY}"
+    echo "==> Signing Repose.app inside-out with Developer ID"
+    sign_bundle_inside_out "${APPLE_SIGN_IDENTITY}" 1
   else
-    echo "==> APPLE_SIGN_IDENTITY unset; applying ad-hoc signature"
-    codesign --force --deep --sign - "${APP_BUNDLE}"
+    echo "==> APPLE_SIGN_IDENTITY unset; applying inside-out ad-hoc signature"
+    sign_bundle_inside_out "-" 0
   fi
 fi
 
@@ -170,9 +234,10 @@ create_zip() {
   else
     (cd "${OUT_DIR}" && zip -qry "${ZIP_PATH}" "Repose.app")
   fi
+  node "${CHECK_BUNDLE}" --zip "${ZIP_PATH}" --arch "${ARCH_LABEL}" --version "${VERSION}"
 }
 
-echo "==> Creating OTA zip ${ZIP_PATH}"
+echo "==> Creating and verifying OTA zip ${ZIP_PATH}"
 create_zip
 
 if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]] && command -v xcrun >/dev/null 2>&1; then
@@ -187,9 +252,11 @@ if command -v hdiutil >/dev/null 2>&1; then
   echo "==> Creating DMG ${DMG_PATH}"
   DMG_STAGE="$(mktemp -d)"
   trap 'rm -rf "${DMG_STAGE}"' EXIT
-  cp -a "${APP_BUNDLE}" "${DMG_STAGE}/Repose.app"
+  copy_bundle "${APP_BUNDLE}" "${DMG_STAGE}/Repose.app"
+  node "${CHECK_BUNDLE}" --app "${DMG_STAGE}/Repose.app" --arch "${ARCH_LABEL}" --version "${VERSION}"
   ln -s /Applications "${DMG_STAGE}/Applications"
   hdiutil create -volname "Repose" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+  hdiutil verify "${DMG_PATH}"
 
   if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
     codesign --force --timestamp --sign "${APPLE_SIGN_IDENTITY}" "${DMG_PATH}"

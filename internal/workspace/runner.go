@@ -55,6 +55,7 @@ type activeRun struct {
 	heldSteers           int             // steers at the head of the queue that wait for it
 	steering             bool            // steerQueued is at work on this run
 	io                   *agentIO        // the agent process of this turn, once the provider has one
+	standIn              func()          // set on a run that has no agent: closes done, once
 	replay               *heldReplay     // set while the turn is read again from the journal (held_resume.go)
 	told                 map[string]bool // what went out about this run, by id
 	backgroundCount      int             // what the person was last told runs in the background
@@ -115,6 +116,7 @@ type ThreadRunner struct {
 	models       *ModelDiscovery
 	broker       *EventBroker
 	redactor     *WorkspaceRedactor
+	views        viewCache // turns as they go out (thread_light.go)
 	claudeStream *claudeStreamManager
 	agyACP       *agyACPManager
 	geminiACP    *agyACPManager
@@ -129,6 +131,11 @@ type ThreadRunner struct {
 	titleExecFn     func(context.Context, asideRunSpec) (asideExecResult, error)
 	titleSem        chan struct{}
 	titleWorkers    *titleWorkerPool
+	finderWorkers   *titleWorkerPool
+	finderSem       chan struct{}
+	finderTimeout   time.Duration // 0 means finderLLMTimeout
+	finderExecFn    func(context.Context, asideRunSpec) (asideExecResult, error)
+	agentLoggedOut  func(AgentKind) bool // what the last login check said; nil means nobody knows
 	startTool       startTool
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
@@ -142,7 +149,7 @@ type ThreadRunner struct {
 	dirtyPersist            map[string]struct{} // key: machine + "\x00" + threadID (queued for async disk save)
 	deletedPersist          map[string]string   // key: machine + "\x00" + threadID -> threadID (queued for async disk delete)
 	persistSignal           chan struct{}
-	persistFlushCh          chan chan struct{}
+	persistFlushCh          chan persistFlush
 	persistStopCh           chan struct{}
 	persistDoneCh           chan struct{}
 	persistStopOnce         sync.Once
@@ -214,7 +221,19 @@ type ThreadRunner struct {
 	starting                atomic.Int32             // turns whose message is not with their agent yet
 	unsent                  map[string]*startingTurn // threadKey -> a message the last daemon did not get to its agent
 	recoveredDeliveries     map[string]bool          // delivery keys recovered on TakeOver for crash-retry dedup
+	restUntil               map[string]time.Time     // threadKey -> when a huge thread is saved again while it works
 	unsaved                 map[string]bool          // threadKey -> its file could not be written
+	maxUserThreads          int                      // test-only: 0 means maxPersistedUserThreads
+	maxSubagentThreads      int                      // test-only: 0 means maxPersistedSubagentThreads
+
+	proseSeq      map[string]uint64 // threadKey -> count of changes to its text; guarded by mu
+	proseWarming  bool              // guarded by mu
+	proseWG       sync.WaitGroup
+	proseLoadMu   sync.Mutex   // one thread file at a time; taken before mu
+	proseMu       sync.RWMutex // lock order: mu -> proseMu
+	prose         map[string]*proseEntry
+	proseBytes    int64
+	maxProseBytes int64 // test-only: 0 means maxProseTotalBytes
 }
 
 func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *TranscriptScanner, broker *EventBroker, demo bool) *ThreadRunner {
@@ -240,13 +259,17 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		titleGenTimeout:       defaultTitleGenTimeout,
 		titleSem:              make(chan struct{}, maxConcurrentTitleGenerations),
 		titleWorkers:          newTitleWorkerPool(),
+		finderWorkers:         newFinderWorkerPool(),
+		finderSem:             make(chan struct{}, maxConcurrentFinds),
+		prose:                 make(map[string]*proseEntry),
+		proseSeq:              make(map[string]uint64),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		worktreesCache:        NewCoalescer(2 * time.Second),
 		dirtyPersist:          make(map[string]struct{}),
 		deletedPersist:        make(map[string]string),
 		persistSignal:         make(chan struct{}, 1),
-		persistFlushCh:        make(chan chan struct{}),
+		persistFlushCh:        make(chan persistFlush),
 		persistStopCh:         make(chan struct{}),
 		persistDoneCh:         make(chan struct{}),
 		demoIDs:               make(map[string]bool),
@@ -283,6 +306,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		rewindingWorktrees:    make(map[string]bool),
 		activeTops:            make(map[string]string),
 		threadGen:             make(map[string]uint64),
+		restUntil:             make(map[string]time.Time),
 		unsaved:               make(map[string]bool),
 	}
 	homeDir := ""
@@ -313,6 +337,9 @@ func (r *ThreadRunner) SetRedactor(red *WorkspaceRedactor) {
 	}
 	r.mu.Lock()
 	r.redactor = red
+	r.proseMu.Lock() // scrubbed with the old one
+	r.prose, r.proseBytes = make(map[string]*proseEntry), 0
+	r.proseMu.Unlock()
 	r.mu.Unlock()
 }
 
@@ -350,6 +377,7 @@ func (r *ThreadRunner) ConfigurePersistence(dir string) {
 	compacting := store.compactingThreadIDs()
 	cut := store.runningThreadIDs()
 	sums := store.LoadIndex(localSlug)
+	store.sweepLight()
 	r.mu.Lock()
 	r.store = store
 	r.compactingAtExit = compacting
@@ -369,6 +397,7 @@ func (r *ThreadRunner) ConfigurePersistence(dir string) {
 	r.accounts = store.LoadAccounts()
 	r.mu.Unlock()
 	r.configureGoals(dir)
+	r.startProseWarm()
 }
 
 // ReferencedAttachmentIDs returns the set of attachment IDs referenced by any
@@ -889,6 +918,7 @@ func (r *ThreadRunner) Close() {
 		delete(r.toolApprovals, k)
 	}
 	r.mu.Unlock()
+	r.proseWG.Wait()
 	r.checkpointWG.Wait()
 	r.persistStopOnce.Do(func() {
 		if r.persistStopCh != nil {
@@ -919,6 +949,9 @@ func (r *ThreadRunner) Close() {
 	if r.titleWorkers != nil {
 		r.titleWorkers.Close()
 	}
+	if r.finderWorkers != nil {
+		r.finderWorkers.Close()
+	}
 }
 
 func (r *ThreadRunner) allManagedAgentPIDs() []int {
@@ -940,6 +973,7 @@ func (r *ThreadRunner) allManagedAgentPIDs() []int {
 	add(r.codexApp.PIDs())
 	add(r.piRPC.PIDs())
 	add(r.titleWorkers.PIDs())
+	add(r.finderWorkers.PIDs())
 	return out
 }
 
@@ -1513,6 +1547,7 @@ func (r *ThreadRunner) markProviderSurfaceHintSentLocked(k string, agent AgentKi
 // persistence without cloning multi-megabyte thread histories on the request
 // hot path. Caller must hold r.mu.
 func (r *ThreadRunner) markPersistDirtyLocked(machine, id string) {
+	r.proseChangedLocked(threadKey(machine, id))
 	if td := r.managed[threadKey(machine, id)]; td != nil {
 		// Every change to a thread passes here, a new agent included.
 		td.CanCompact = r.canCompact(machine, td.Agent)
@@ -1575,17 +1610,31 @@ func (r *ThreadRunner) signalPersist() {
 	}
 }
 
+// persistFlush asks for a write now: of one thread, or of all when key is "".
+type persistFlush struct {
+	key  string
+	done chan struct{}
+}
+
 // FlushPersistence blocks until all previously queued disk persistence writes
-// have completed. Safe to call concurrently or after Close.
-func (r *ThreadRunner) FlushPersistence() {
+// (thread files, deletions, and index) have been synced to disk.
+func (r *ThreadRunner) FlushPersistence() { r.flushPersistence("") }
+
+// flushThread is FlushPersistence for one thread, which does not wait for the
+// others: one of them may be huge, and at work.
+func (r *ThreadRunner) flushThread(machine, id string) {
+	r.flushPersistence(threadKey(machine, id))
+}
+
+func (r *ThreadRunner) flushPersistence(key string) {
 	if r == nil || r.persistFlushCh == nil || r.persistDoneCh == nil {
 		return
 	}
-	done := make(chan struct{})
+	f := persistFlush{key: key, done: make(chan struct{})}
 	select {
-	case r.persistFlushCh <- done:
+	case r.persistFlushCh <- f:
 		select {
-		case <-done:
+		case <-f.done:
 		case <-r.persistDoneCh:
 		}
 	case <-r.persistDoneCh:
@@ -1594,83 +1643,94 @@ func (r *ThreadRunner) FlushPersistence() {
 
 func (r *ThreadRunner) persistLoop() {
 	defer close(r.persistDoneCh)
+	var wake *time.Timer
 	for {
 		select {
 		case <-r.persistSignal:
-			r.drainPersistBatch()
-		case done := <-r.persistFlushCh:
-			r.drainPersistBatch()
-			close(done)
+			if wait := r.drainPersist("", false); wait > 0 {
+				if wake != nil {
+					wake.Stop()
+				}
+				wake = time.AfterFunc(wait, r.signalPersist)
+			}
+		case f := <-r.persistFlushCh:
+			r.drainPersist(f.key, true)
+			close(f.done)
 		case <-r.persistStopCh:
-			r.drainPersistBatch()
+			r.drainPersist("", true)
+			r.drainPersist("", true) // what came during the first
 			return
 		}
 	}
 }
 
-func (r *ThreadRunner) drainPersistBatch() {
+const (
+	// A save that takes this long is followed by a rest of so many times as long,
+	// while the thread's agent works. What the agent did since is in its holder's
+	// journal, and the next daemon reads it there. A journal that is full has not
+	// got it, so then there is no rest.
+	bigSave      = 200 * time.Millisecond
+	bigSaveRests = 10
+)
+
+// savesLater says how long a thread's next save can wait. The caller holds r.mu.
+func (r *ThreadRunner) savesLater(k string) time.Duration {
+	at, big := r.restUntil[k]
+	if !big {
+		return 0
+	}
+	if act := r.active[k]; act == nil || !act.io.journaled() {
+		return 0
+	}
+	return time.Until(at)
+}
+
+// drainPersist writes what is queued: one thread, or all of them. Unless it must
+// be now, a huge thread at work waits its turn; the time until then is returned.
+func (r *ThreadRunner) drainPersist(only string, now bool) (wait time.Duration) {
 	for {
+		wait = 0
 		r.mu.Lock()
 		store := r.store
-		if store == nil || (len(r.dirtyPersist) == 0 && len(r.deletedPersist) == 0 && !r.indexDirty) {
+		dirtyKeys := make([]string, 0, len(r.dirtyPersist))
+		for k := range r.dirtyPersist {
+			if only != "" && k != only {
+				continue
+			}
+			if !now {
+				if later := r.savesLater(k); later > 0 {
+					if wait == 0 || later < wait {
+						wait = later
+					}
+					continue
+				}
+			}
+			dirtyKeys = append(dirtyKeys, k)
+		}
+		if store == nil || (len(dirtyKeys) == 0 && len(r.deletedPersist) == 0 && !r.indexDirty) {
 			r.mu.Unlock()
-			return
+			return wait
 		}
 		r.indexDirty = false
 		accounts := maps.Clone(r.accounts)
-		dirtyKeys := make([]string, 0, len(r.dirtyPersist))
-		for k := range r.dirtyPersist {
-			dirtyKeys = append(dirtyKeys, k)
+		for _, k := range dirtyKeys {
 			delete(r.dirtyPersist, k)
 		}
 		deletedIDs := make([]string, 0, len(r.deletedPersist))
 		for k, id := range r.deletedPersist {
 			deletedIDs = append(deletedIDs, id)
 			delete(r.deletedPersist, k)
+			delete(r.restUntil, k)
 		}
+		// The big ones last, so that no other thread waits for them.
+		sort.Slice(dirtyKeys, func(i, j int) bool {
+			return r.restUntil[dirtyKeys[i]].Before(r.restUntil[dirtyKeys[j]])
+		})
 		r.mu.Unlock()
 
 		r.storeMu.Lock()
 		for _, k := range dirtyKeys {
-			r.mu.Lock()
-			td, ok := r.managed[k]
-			var rec persistedThreadRecord
-			var red *WorkspaceRedactor
-			hasRec := false
-			if ok && td != nil && !r.deleted[k] && !r.demoIDs[k] {
-				cp := cloneThreadDetail(td)
-				red = r.redactor
-				r.persistedIndex[k] = cp.ThreadSummary
-				rec = persistedThreadRecord{
-					Version:             threadStoreVersion,
-					Detail:              cp,
-					ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
-					ForkNext:            r.forkNext[k],
-					PendingPriorContext: r.pendingPriorContext[k],
-					SkipPriorContext:    r.skipPriorContext[k],
-					WithdrawnMessage:    r.withdrawnMessage[k],
-					TitleManual:         r.titleManual[k],
-				}
-				hasRec = true
-			}
-			r.mu.Unlock()
-			if hasRec {
-				for ti := range rec.Detail.Turns {
-					rec.Detail.Turns[ti] = red.ScrubTurn(rec.Detail.Turns[ti], !rec.Detail.Turns[ti].Streaming)
-				}
-				rec.PendingPriorContext = red.Redact(rec.PendingPriorContext)
-				err := store.SaveThread(rec)
-				r.mu.Lock()
-				if err != nil {
-					r.unsaved[k] = true
-				} else {
-					delete(r.unsaved, k)
-					if m, ok := r.strictModeFor(k); ok && accessModeStrictness(rec.Detail.AccessMode) >= accessModeStrictness(m) {
-						r.clearStrictMode(k)
-					}
-				}
-				r.mu.Unlock()
-			}
+			r.persistThread(store, k)
 		}
 		for _, id := range deletedIDs {
 			store.DeleteThread(id)
@@ -1687,22 +1747,104 @@ func (r *ThreadRunner) drainPersistBatch() {
 		_ = store.SaveIndex(summaries)
 		_ = store.SaveAccounts(accounts)
 		r.storeMu.Unlock()
+		if now {
+			return 0 // what came meanwhile has a signal of its own
+		}
 	}
 }
 
-func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
-	if len(r.persistedIndex) <= maxPersistedThreads {
-		return nil
+// persistThread writes one thread. It holds r.mu only to see what changed: the
+// turns that did not are scrubbed already. The caller holds storeMu.
+func (r *ThreadRunner) persistThread(store *ThreadStore, k string) {
+	began := time.Now()
+	var rec persistedThreadRecord
+	var proseSeq uint64
+	var tail int
+	head, views, ok := r.threadViewsAnd(k, func(td *ThreadDetail) bool {
+		if r.demoIDs[k] {
+			return false
+		}
+		proseSeq, tail = r.proseSeq[k], proseTail(td)
+		r.persistedIndex[k] = td.ThreadSummary
+		rec = persistedThreadRecord{
+			Version:             threadStoreVersion,
+			ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
+			ForkNext:            r.forkNext[k],
+			PendingPriorContext: r.pendingPriorContext[k],
+			SkipPriorContext:    r.skipPriorContext[k],
+			WithdrawnMessage:    r.withdrawnMessage[k],
+			TitleManual:         r.titleManual[k],
+		}
+		return true
+	})
+	if !ok {
+		return
 	}
+	red := r.redactor
+	head.Turns = make([]Turn, len(views))
+	inParallel(len(views), func(i int) { head.Turns[i] = views[i].whole(red) })
+	rec.Detail = head
+	rec.PendingPriorContext = red.Redact(rec.PendingPriorContext)
+	rev := red.SecretRevision()
+	r.storeProse(k, newProseEntry(BuildThreadProse(rec.Detail, red.Redact, maxProsePerThread), proseSeq, tail, rev), true)
+	err := store.saveScrubbed(rec)
+
+	r.mu.Lock()
+	if err != nil {
+		r.unsaved[k] = true
+	} else {
+		delete(r.unsaved, k)
+		if m, ok := r.strictModeFor(k); ok && accessModeStrictness(rec.Detail.AccessMode) >= accessModeStrictness(m) {
+			r.clearStrictMode(k)
+		}
+	}
+	if took := time.Since(began); took >= bigSave {
+		r.restUntil[k] = time.Now().Add(took * bigSaveRests)
+	} else {
+		delete(r.restUntil, k)
+	}
+	r.mu.Unlock()
+	if err == nil {
+		r.saveLight(store, k, rec.Detail.ID)
+	}
+}
+
+// prunePersistedLocked drops the oldest saved threads over the caps, settled
+// ones first. Subagents and the threads people started count apart.
+func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
+	maxUser, maxSub := r.maxUserThreads, r.maxSubagentThreads
+	if maxUser <= 0 {
+		maxUser = maxPersistedUserThreads
+	}
+	if maxSub <= 0 {
+		maxSub = maxPersistedSubagentThreads
+	}
+	subs := 0
+	for _, sum := range r.persistedIndex {
+		if IsSubagentThread(sum) {
+			subs++
+		}
+	}
+	var pruned []string
+	if excess := len(r.persistedIndex) - subs - maxUser; excess > 0 {
+		pruned = r.pruneKindLocked(keepKey, false, excess)
+	}
+	if excess := subs - maxSub; excess > 0 {
+		pruned = append(pruned, r.pruneKindLocked(keepKey, true, excess)...)
+	}
+	return pruned
+}
+
+func (r *ThreadRunner) pruneKindLocked(keepKey string, subagents bool, excess int) []string {
 	type candidate struct {
 		key string
 		sum ThreadSummary
 	}
-	cands := make([]candidate, 0, len(r.persistedIndex))
+	var cands []candidate
 	for k, sum := range r.persistedIndex {
 		// A thread that leads a goal stays: its goal's steps, decisions and
 		// proofs would go with it, and nobody would be told.
-		if k == keepKey || sum.Pinned || r.goals[k] != nil {
+		if IsSubagentThread(sum) != subagents || k == keepKey || sum.Pinned || r.goals[k] != nil {
 			continue
 		}
 		if _, running := r.active[k]; running {
@@ -1720,16 +1862,15 @@ func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
 		}
 		return cands[i].sum.ID < cands[j].sum.ID
 	})
-	excess := len(r.persistedIndex) - maxPersistedThreads
-	if excess > len(cands) {
-		excess = len(cands)
-	}
+	excess = min(excess, len(cands))
 	prunedIDs := make([]string, 0, excess)
 	for i := 0; i < excess; i++ {
 		c := cands[i]
 		psMap := r.providerSessions[c.key]
 		delete(r.persistedIndex, c.key)
 		delete(r.managed, c.key)
+		r.views.drop(c.key)
+		r.dropProseLocked(c.key)
 		delete(r.cancelling, c.key)
 		delete(r.providerSessions, c.key)
 		delete(r.sessionEpochs, c.key)
@@ -2366,35 +2507,24 @@ func (r *ThreadRunner) GetThread(ctx context.Context, machine, id string) (Threa
 	k := threadKey(machine, id)
 	r.waitReplayed(ctx, k)
 
-	r.mu.Lock()
-	if r.deleted[k] {
+	head, views, ok := r.threadViewsOf(k)
+	if !ok {
+		r.mu.Lock()
+		gone, store := r.deleted[k], r.store
 		r.mu.Unlock()
+		if !gone && store != nil && r.fleet.IsLocal(machine) {
+			if r.loadThreadOnce(store, machine, id) {
+				head, views, ok = r.threadViewsOf(k)
+			}
+		}
+	}
+	if !ok {
 		return ThreadDetail{}, fmt.Errorf("%w: %q on %s", errThreadNotFound, id, machine)
 	}
-	if td, ok := r.managed[k]; ok {
-		cp := cloneThreadDetail(td)
-		red := r.redactor
-		r.mu.Unlock()
-		for i := range cp.Turns {
-			cp.Turns[i] = red.ScrubTurn(cp.Turns[i], !cp.Turns[i].Streaming)
-		}
-		cp.PendingApprovals = r.mergeThreadApprovals(machine, id, cp.PendingApprovals)
-		return normalizeThreadDetail(cp), nil
-	}
-	store := r.store
-	r.mu.Unlock()
-
-	if store != nil && r.fleet.IsLocal(machine) {
-		if td, ok := r.loadPersistedIntoManaged(store, machine, id); ok {
-			r.mu.Lock()
-			cp := cloneThreadDetail(td)
-			r.mu.Unlock()
-			cp.PendingApprovals = r.mergeThreadApprovals(machine, id, cp.PendingApprovals)
-			return normalizeThreadDetail(cp), nil
-		}
-	}
-
-	return ThreadDetail{}, fmt.Errorf("%w: %q on %s", errThreadNotFound, id, machine)
+	head.PendingApprovals = r.mergeThreadApprovals(machine, id, head.PendingApprovals)
+	head.Turns = make([]Turn, len(views))
+	inParallel(len(views), func(i int) { head.Turns[i] = views[i].whole(r.redactor) })
+	return head, nil
 }
 
 func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id string) (*ThreadDetail, bool) {
@@ -2418,9 +2548,9 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	// Scrub persisted turns and prior context outside r.mu so large threads
 	// never stall health checks or concurrent handlers during cold load.
 	td := cloneThreadDetail(&rec.Detail)
-	for i := range td.Turns {
+	inParallel(len(td.Turns), func(i int) {
 		td.Turns[i] = red.ScrubTurn(td.Turns[i], !td.Turns[i].Streaming)
-	}
+	})
 	pendingPrior := ""
 	if rec.PendingPriorContext != "" {
 		pendingPrior = red.Redact(rec.PendingPriorContext)
@@ -2434,17 +2564,7 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	if existing, exists := r.managed[k]; exists {
 		return existing, true
 	}
-	// Keep the creation time the index already showed, so the row does not move on load.
-	if idx, ok := r.persistedIndex[k]; ok && idx.CreatedAt != "" {
-		td.CreatedAt = idx.CreatedAt
-	}
-	td.CanCompact = r.canCompact(machine, td.Agent)
-	td.CompactFocus = td.CanCompact && takesCompactFocus(td.Agent)
-	td.Usage = r.accounts[limitAccount(threadAgent(&td), td.Model)].windows
-	if m, ok := r.strictModeFor(k); ok && accessModeStrictness(m) > accessModeStrictness(td.AccessMode) {
-		td.AccessMode = m
-		r.markPersistDirtyLocked(machine, id)
-	}
+	r.dressLoadedLocked(k, machine, &td)
 	r.managed[k] = &td
 	r.persistedIndex[k] = td.ThreadSummary
 	if len(rec.ProviderSessions) > 0 {
@@ -2466,6 +2586,22 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 		r.titleManual[k] = true
 	}
 	return &td, true
+}
+
+// dressLoadedLocked gives a thread read from disk what the daemon knows and the
+// file does not. The caller holds r.mu.
+func (r *ThreadRunner) dressLoadedLocked(k, machine string, td *ThreadDetail) {
+	// Keep the creation time the index already showed, so the row does not move on load.
+	if idx, ok := r.persistedIndex[k]; ok && idx.CreatedAt != "" {
+		td.CreatedAt = idx.CreatedAt
+	}
+	td.CanCompact = r.canCompact(machine, td.Agent)
+	td.CompactFocus = td.CanCompact && takesCompactFocus(td.Agent)
+	td.Usage = r.accounts[limitAccount(threadAgent(td), td.Model)].windows
+	if m, ok := r.strictModeFor(k); ok && accessModeStrictness(m) > accessModeStrictness(td.AccessMode) {
+		td.AccessMode = m
+		r.markPersistDirtyLocked(machine, td.ID)
+	}
 }
 
 func (r *ThreadRunner) mergeThreadApprovals(machine, id string, existing []PendingApproval) []PendingApproval {
@@ -2907,6 +3043,8 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	cancelled := r.cancelThreadToolApprovalsLocked(machine, id, true)
 	r.markPersistDeletedLocked(machine, id)
 	delete(r.managed, k)
+	r.views.drop(k)
+	r.dropProseLocked(k)
 	delete(r.cancelling, k)
 	delete(r.persistedIndex, k)
 	delete(r.providerSessions, k)
@@ -3125,6 +3263,7 @@ func (r *ThreadRunner) BatchThreads(ctx context.Context, machine string, req Bat
 		cancelled := r.cancelThreadToolApprovalsLocked(machine, tgt.id, true)
 		r.markPersistDeletedLocked(machine, tgt.id)
 		delete(r.managed, k)
+		r.dropProseLocked(k)
 		delete(r.cancelling, k)
 		delete(r.persistedIndex, k)
 		delete(r.providerSessions, k)
@@ -7067,7 +7206,7 @@ func (r *ThreadRunner) settleTurn(spec cliRunSpec, res cliRunResult, runDone cha
 		if !superseded {
 			r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", "cancelled")
 			if r.held != nil {
-				r.FlushPersistence()
+				r.flushThread(machine, threadID)
 			}
 			r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", "cancelled")
 		}
@@ -7557,7 +7696,7 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		nextState = "working"
 	}
 	r.savePendingTurnNotice(machine, threadID, turnID, "completed", nextState, turnSummary)
-	r.saveBeforeTelling(act)
+	r.saveBeforeTelling(act, machine, threadID)
 	r.notifyCommandActivity()
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "completed", nextState, turnSummary)
 	r.onGoalWorkerTurnEnded(machine, threadID, turnSummary, false)
@@ -7667,9 +7806,9 @@ func (r *ThreadRunner) runPromotedTurn(machine, threadID string, next *promotedT
 // saveBeforeTelling puts the end of a held turn on disk before anybody outside
 // hears of it. The other way round, a daemon that dies in between would leave a
 // turn that the next one ends, and tells of, once more.
-func (r *ThreadRunner) saveBeforeTelling(act *activeRun) {
+func (r *ThreadRunner) saveBeforeTelling(act *activeRun, machine, threadID string) {
 	if act.io.held() {
-		r.FlushPersistence()
+		r.flushThread(machine, threadID)
 	}
 }
 
@@ -7784,7 +7923,7 @@ func (r *ThreadRunner) finishTurnErrorCode(machine, threadID, turnID string, dur
 		relaySummary = holdRelayText(hold)
 	}
 	r.savePendingTurnNotice(machine, threadID, turnID, "error", "idle", relaySummary)
-	r.saveBeforeTelling(act)
+	r.saveBeforeTelling(act, machine, threadID)
 	r.notifyRelayTurnWithID(machine, threadID, turnID, "error", "idle", relaySummary)
 	r.onGoalWorkerTurnEnded(machine, threadID, relaySummary, true)
 	if hold != nil {

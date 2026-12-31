@@ -127,7 +127,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			if (url.includes('/threads/thr-perf/messages?view=delta')) {
 				return postPromise;
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: initial });
 			}
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
@@ -166,7 +166,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 		expect(store.activeThread?.turns).toHaveLength(2);
 		expect(store.activeThread?.turns[1].id).toBe('turn-real-1');
 		// Must NOT trigger a full GET /threads/thr-perf refetch after compact mutation.
-		const threadGets = fetchedUrls.filter((u) => u.endsWith('/threads/thr-perf'));
+		const threadGets = fetchedUrls.filter((u) => /\/threads\/thr-perf(\?view=light\S*)?$/.test(u));
 		expect(threadGets).toHaveLength(1);
 		store.dispose();
 	});
@@ -189,7 +189,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			if (url.includes('/threads/thr-perf/messages?view=delta')) {
 				return jsonResponse({ error: 'backend error' }, 500);
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: initial });
 			}
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
@@ -234,7 +234,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			if (url.includes('/threads/thr-perf/cancel?view=delta')) {
 				return cancelPromise;
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: workingDetail });
 			}
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
@@ -337,7 +337,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			if (url.includes('/threads/thr-perf/messages?view=delta')) {
 				return postPromise;
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				getDetailCalls++;
 				return jsonResponse({ thread: getDetailCalls === 1 ? initial : refreshed });
 			}
@@ -420,7 +420,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 			if (url.includes('/threads/thr-perf/messages?view=delta')) {
 				return steerPromise;
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: workingDetail });
 			}
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
@@ -502,7 +502,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 				if (url.endsWith('/api/v1/threads')) {
 					return jsonResponse({ threads: [makeSummary({ status: 'working', bucket: 'active' })] });
 				}
-				if (url.endsWith('/threads/thr-perf')) {
+				if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 					return jsonResponse({ thread: workingDetail });
 				}
 				return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
@@ -611,7 +611,7 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 					pending_approvals: []
 				} satisfies CompactMutationResponse);
 			}
-			if (url.endsWith('/threads/thr-perf')) {
+			if (/\/threads\/thr-perf(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: waitingDetail });
 			}
 			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });

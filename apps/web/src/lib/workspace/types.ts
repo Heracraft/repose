@@ -383,6 +383,28 @@ export interface ToolStep {
 	substeps?: ToolStep[];
 	/** Set when kind is 'compaction'. */
 	compaction?: Compaction;
+	/** Long text that a light view left out (docs/interfaces/workspace-thread-open.md). */
+	omitted?: OmittedText;
+}
+
+export interface OmittedText {
+	bytes: number;
+	fields: string[];
+	added?: number;
+	removed?: number;
+	ports?: number[];
+	/** Set in the browser once the step has its text. */
+	loaded?: boolean;
+}
+
+/** On a thread that came as a light view. */
+export interface ThreadLight {
+	from: number;
+	total: number;
+	stubs: number;
+	/** About the size of the whole thread. */
+	bytes?: number;
+	mark: { n: number; h: string };
 }
 
 /** The limits of the account behind an agent (docs/interfaces/workspace-usage-limits.md). */
@@ -496,6 +518,8 @@ export interface Turn {
 	output_tokens: number;
 	approval?: PendingApproval;
 	approvals?: PendingApproval[];
+	/** This turn's content is still on the machine, or is an older copy of it. */
+	stub?: boolean;
 }
 
 export interface QueuedMessage {
@@ -511,6 +535,7 @@ export interface ThreadDetail extends ThreadSummary {
 	turns: Turn[];
 	queue: QueuedMessage[];
 	pending_approvals: PendingApproval[];
+	light?: ThreadLight;
 }
 
 export interface ThreadDeltaPatch {
@@ -1156,6 +1181,7 @@ export interface WorkspaceEvent {
 		| 'git.updated'
 		| 'ports.updated'
 		| 'terminals.updated'
+		| 'agents.updated'
 		| 'agent_login.updated'
 		| 'usage.updated'
 		| 'goal.updated'
@@ -1579,4 +1605,49 @@ export interface ThreadSearchResponse {
 	unanswered_machines?: string[];
 	/** Resting/stopped machines with no archived threads in the Desktop local archive. */
 	uncached_resting_machines?: string[];
+}
+
+/** What a thread was about, small enough to keep for every thread. */
+export interface ThreadDigest {
+	machine: string;
+	id: string;
+	title: string;
+	settled: boolean;
+	updated_at: string;
+	opening_prompt: string;
+	last_prompt: string;
+	edited_files: string[];
+}
+
+export interface FindThreadCandidate {
+	key: string;
+	machine: string;
+	id: string;
+	title: string;
+	settled: boolean;
+	updated_at: string;
+	opening_prompt?: string;
+	last_prompt?: string;
+	edited_files?: string[];
+}
+
+export interface FindThreadsRequest {
+	query: string;
+	candidates: FindThreadCandidate[];
+	limit?: number;
+}
+
+export interface FindThreadHit {
+	key: string;
+	machine: string;
+	id: string;
+}
+
+export interface FindThreadsResponse {
+	query: string;
+	hits: FindThreadHit[];
+	model?: string;
+	/** True when no model answered and the hits come from shared words. */
+	fallback?: boolean;
+	duration_ms?: number;
 }

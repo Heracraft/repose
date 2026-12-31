@@ -202,25 +202,39 @@ func (f *forwarder) openOnce(u string, now time.Time) {
 func runOpenURLs(ctx context.Context, t sshTarget, open func(string) error, say func(string), alive func() bool) {
 	said := false
 	opened := map[string]time.Time{}
+	backoff := openURLsPoll
 	for alive() && ctx.Err() == nil {
-		if out, err := runSSH(ctx, t, takeOpenURLsScript, nil); err == nil {
-			for _, u := range parseOpenURLs(string(out)) {
-				if port, loopback := openURLPort(u); loopback {
-					// Forwards are off, so no loopback link can be
-					// reached. Said once for the attach, not once a
-					// link: the user turned them off on purpose.
-					if !said {
-						said = true
-						say(openURLNoForwardLine(port))
-					}
-					continue
-				}
-				if at, ok := opened[u]; ok && time.Since(at) < openURLRepeat {
-					continue
-				}
-				opened[u] = time.Now()
-				_ = open(u)
+		if reposeCertMissing(t, time.Now()) {
+			return
+		}
+		out, err := runSSH(ctx, t, takeOpenURLsScript, nil)
+		if err != nil {
+			if _, stop := backgroundSSHStopErr(ctx, t, err); stop {
+				return
 			}
+			if sleepOrDone(ctx, backoff) != nil {
+				return
+			}
+			backoff = min(backoff*2, forwardBackoffMax)
+			continue
+		}
+		backoff = openURLsPoll
+		for _, u := range parseOpenURLs(string(out)) {
+			if port, loopback := openURLPort(u); loopback {
+				// Forwards are off, so no loopback link can be
+				// reached. Said once for the attach, not once a
+				// link: the user turned them off on purpose.
+				if !said {
+					said = true
+					say(openURLNoForwardLine(port))
+				}
+				continue
+			}
+			if at, ok := opened[u]; ok && time.Since(at) < openURLRepeat {
+				continue
+			}
+			opened[u] = time.Now()
+			_ = open(u)
 		}
 		if sleepOrDone(ctx, openURLsPoll) != nil {
 			return

@@ -274,3 +274,82 @@ func TestARunSaysWhatItDuplicatesAndWhatItReplays(t *testing.T) {
 		t.Errorf("last_run: %v", last)
 	}
 }
+
+// TestTriggerRunsExposeHeadless (I-2782): GET /projects/:id/trigger-runs,
+// GET /trigger-runs, GET /projects/:id/trigger-runs/:run_id, fire, and
+// last_run expose headless so callers know whether POST /say can reach a run.
+func TestTriggerRunsExposeHeadless(t *testing.T) {
+	defer httpapi.SetHeadlessMinBase("2026.12.05")()
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-hlrun", "hlrun")
+	var uid uuid.UUID
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select id from users where logto_sub = $1", "sub-hlrun").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	u, err := store.GetUser(e.h.Ctx, e.h.Pool, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.h.CreateRunning(u, "hlrun-proj")
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "insert into base_versions (version, nix_rev, released_at) values ('2026.12.05', 'b2', now()) on conflict do nothing"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update projects set base_version = '2026.12.05' where id = $1", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	base := "/projects/" + p.ID.String()
+
+	if r := e.do(t, tok, "POST", base+"/triggers", map[string]any{
+		"name": "bg", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md", "headless": true,
+	}); r.status != 201 {
+		t.Fatalf("add bg: %d %s", r.status, r.raw)
+	}
+	if r := e.do(t, tok, "POST", base+"/triggers", map[string]any{
+		"name": "chat", "kind": "schedule", "spec": "daily 04:00", "prompt_path": "p.md", "headless": false,
+	}); r.status != 201 {
+		t.Fatalf("add chat: %d %s", r.status, r.raw)
+	}
+
+	bgRunID := uuid.Must(uuid.NewV7())
+	if _, _, err := e.h.Triggers.Apply(e.h.Ctx, triggers.Report{
+		RunID: bgRunID, ProjectID: p.ID, Trigger: "bg",
+		State: triggerrun.StateWorking, Source: triggerrun.SourceHand, Window: "t-bg",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	chatRunID := uuid.Must(uuid.NewV7())
+	if _, _, err := e.h.Triggers.Apply(e.h.Ctx, triggers.Report{
+		RunID: chatRunID, ProjectID: p.ID, Trigger: "chat",
+		State: triggerrun.StateWorking, Source: triggerrun.SourceHand, Window: "ws:thr-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{base + "/trigger-runs", "/trigger-runs"} {
+		r := e.do(t, tok, "GET", path, nil)
+		if r.status != 200 || len(r.list) != 2 {
+			t.Fatalf("GET %s: %d %s", path, r.status, r.raw)
+		}
+		got := map[string]any{}
+		for _, item := range r.list {
+			row := item.(map[string]any)
+			got[row["trigger"].(string)] = row["headless"]
+		}
+		if got["bg"] != true || got["chat"] != false {
+			t.Errorf("GET %s headless = %v, want bg=true chat=false", path, got)
+		}
+	}
+
+	r := e.do(t, tok, "GET", base+"/trigger-runs/"+bgRunID.String(), nil)
+	if r.status != 200 || r.body["headless"] != true {
+		t.Errorf("GET bg run: %d %s", r.status, r.raw)
+	}
+	r = e.do(t, tok, "GET", base+"/trigger-runs/"+chatRunID.String(), nil)
+	if r.status != 200 || r.body["headless"] != false {
+		t.Errorf("GET chat run: %d %s", r.status, r.raw)
+	}
+	r = e.do(t, tok, "POST", base+"/triggers/bg/fire", nil)
+	if r.status != 202 || r.body["headless"] != true {
+		t.Errorf("fire bg: %d %s", r.status, r.raw)
+	}
+}

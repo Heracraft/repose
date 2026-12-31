@@ -6,7 +6,10 @@ import (
 
 	"github.com/google/uuid"
 
+	httpapi "github.com/heracraft/repose/internal/api/http"
+	"github.com/heracraft/repose/internal/api/triggers"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/triggerrun"
 )
 
 // `repose say` end to end against the api and the fake host (DECISIONS
@@ -181,6 +184,84 @@ func TestSayRefusals(t *testing.T) {
 		}
 		if msg := errMessage(r); msg != sentence {
 			t.Fatalf("message %q, want the machine's sentence", msg)
+		}
+	})
+
+	// I-2782: a working headless trigger run returns 409 headless_trigger with
+	// an actionable explanation instead of misleading no_agent, both when a new
+	// guestd reports headless_trigger directly and when an older guestd reports
+	// not_found while Postgres has a working headless trigger run.
+	t.Run("a headless trigger reported by guestd", func(t *testing.T) {
+		sentence := triggerrun.HeadlessSayRefusal([]string{"ops-worker"})
+		a.h.Fake.SetSayFailure("headless_trigger", sentence)
+		t.Cleanup(func() { a.h.Fake.SetSayFailure("", "") })
+		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
+		if r.status != 409 || reasonOf(r) != "headless_trigger" {
+			t.Fatalf("%d %s", r.status, r.raw)
+		}
+		if msg := errMessage(r); msg != sentence {
+			t.Fatalf("message %q, want %q", msg, sentence)
+		}
+		list := a.do(t, a.tok, "GET", "/projects/"+a.p.ID.String()+"/says?limit=1", nil)
+		if list.status != 200 {
+			t.Fatalf("GET says: %d %s", list.status, list.raw)
+		}
+		says, _ := list.body["says"].([]any)
+		newest, _ := says[0].(map[string]any)
+		if newest["state"] != "failed" || newest["reason"] != "headless_trigger" || newest["detail"] != sentence {
+			t.Fatalf("newest say = %v, want failed headless_trigger with sentence", newest)
+		}
+	})
+
+	t.Run("older guestd not_found upgraded when headless trigger is working", func(t *testing.T) {
+		defer httpapi.SetHeadlessMinBase("2026.12.05")()
+		if _, err := a.h.Pool.Exec(a.h.Ctx, "insert into base_versions (version, nix_rev, released_at) values ('2026.12.05', 'b2', now()) on conflict do nothing"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.h.Pool.Exec(a.h.Ctx, "update projects set base_version = '2026.12.05' where id = $1", a.p.ID); err != nil {
+			t.Fatal(err)
+		}
+		if r := a.do(t, a.tok, "POST", "/projects/"+a.p.ID.String()+"/triggers", map[string]any{
+			"name": "ops-worker", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md", "headless": true,
+		}); r.status != 201 {
+			t.Fatalf("add headless trigger: %d %s", r.status, r.raw)
+		}
+		runID := uuid.Must(uuid.NewV7())
+		if _, _, err := a.h.Triggers.Apply(a.h.Ctx, triggers.Report{
+			RunID: runID, ProjectID: a.p.ID, Trigger: "ops-worker",
+			State: triggerrun.StateWorking, Source: triggerrun.SourceHand, Window: "t-ops-worker",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.h.Fake.SetSayFailure("not_found", "no agent is running on this machine")
+		t.Cleanup(func() { a.h.Fake.SetSayFailure("", "") })
+
+		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
+		if r.status != 409 || reasonOf(r) != "headless_trigger" {
+			t.Fatalf("while working: %d %s", r.status, r.raw)
+		}
+		if msg := errMessage(r); !strings.Contains(msg, "ops-worker") || !strings.Contains(msg, "headless") {
+			t.Fatalf("message %q, want ops-worker headless explanation", msg)
+		}
+
+		// Targeting another window when another interactive agent exists keeps no_agent.
+		a.h.Fake.SetSayFailure("not_found", "no agent in window codex; the agents here are claude")
+		r = a.do(t, a.tok, "POST", path, map[string]any{"agent": "codex", "text": "hello"})
+		if r.status != 409 || reasonOf(r) != "no_agent" {
+			t.Fatalf("other window with live agent: %d %s", r.status, r.raw)
+		}
+
+		// Once the headless trigger finishes, a truly idle machine returns no_agent again.
+		if _, _, err := a.h.Triggers.Apply(a.h.Ctx, triggers.Report{
+			RunID: runID, ProjectID: a.p.ID, Trigger: "ops-worker",
+			State: triggerrun.StateDone, Source: triggerrun.SourceHand, Window: "t-ops-worker",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.h.Fake.SetSayFailure("not_found", "no agent is running on this machine")
+		r = a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
+		if r.status != 409 || reasonOf(r) != "no_agent" {
+			t.Fatalf("after headless done: %d %s", r.status, r.raw)
 		}
 	})
 

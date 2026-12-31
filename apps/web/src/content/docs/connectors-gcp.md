@@ -1,5 +1,6 @@
 ---
 title: Google Cloud connector
+search_title: Google Cloud access for Claude Code, no stored keys
 description: Let agents use Google Cloud with roles you grant. No Google key is stored anywhere; the machine gets short-lived tokens.
 section: Using repose
 parent: connectors

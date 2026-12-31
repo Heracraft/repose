@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Project, Trigger } from '$lib/api/types';
 
 const putTrigger = vi.hoisted(() => vi.fn(async (_id: string, body: unknown) => body));
-vi.mock('$lib/api/client', () => ({ putTrigger, putWebhook: vi.fn() }));
+const putWebhook = vi.hoisted(() => vi.fn(async (_id: string, name: string) => ({ name })));
+vi.mock('$lib/api/client', () => ({ putTrigger, putWebhook }));
 vi.mock('$lib/api/toast', () => ({ toastApiError: vi.fn() }));
 
 import TriggerForm from './TriggerForm.svelte';
@@ -106,5 +107,22 @@ describe('how a trigger runs (I-2771)', () => {
 		expect(mode('background').checked).toBe(true);
 		type(target, 'trigger-agent', 'agy');
 		expect(mode('thread').checked).toBe(true);
+	});
+
+	it('normalizes uppercase and spaced trigger and forwarding route names', async () => {
+		const { target, save } = draw(project());
+		type(target, 'trigger-name', 'GitHub PR');
+		expect(target.querySelector('#trigger-name-note')?.textContent).toContain('Saved as github-pr');
+		type(target, 'trigger-prompt', 'Review it');
+		expect(await save()).toMatchObject({ name: 'github-pr', route: 'github-pr' });
+
+		// Switch to forwarding webhook mode and verify normalized name is sent there too.
+		target.querySelector<HTMLInputElement>('input[name="trigger-then"][value="forward"]')!.click();
+		flushSync();
+		type(target, 'trigger-name', 'STRIPE_HOOKS');
+		type(target, 'trigger-target', '3000/webhooks');
+		target.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }));
+		await Promise.resolve();
+		expect(putWebhook).toHaveBeenCalledWith('p1', 'stripe-hooks', '3000/webhooks', false);
 	});
 });

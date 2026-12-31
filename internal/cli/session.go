@@ -286,12 +286,20 @@ func tmuxMessage(ctx context.Context, t sshTarget, slug, msg string, alive func(
 	cmd := tmuxShowClients(slug, 4000, shQuote(strings.ReplaceAll(msg, "#", "##")))
 	deadline := time.Now().Add(tmuxMessageWait)
 	for {
+		if reposeCertMissing(t, time.Now()) {
+			return
+		}
 		clients, err := runSSH(ctx, t, tmuxClientsScript(slug), nil)
 		if err == nil && strings.TrimSpace(string(clients)) != "" {
 			_ = runSSHOK(ctx, t, cmd)
 			// Two messages in a row would replace each other at once.
 			_ = sleepOrDone(ctx, 1500*time.Millisecond)
 			return
+		}
+		if err != nil {
+			if _, stop := backgroundSSHStopErr(ctx, t, err); stop {
+				return
+			}
 		}
 		if time.Now().After(deadline) || !alive() {
 			return

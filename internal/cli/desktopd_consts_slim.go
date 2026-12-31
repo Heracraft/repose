@@ -25,13 +25,6 @@ const (
 	desktopPort         = 6080
 	macLockedLine       = "locked: paused machines freeze once you unlock it."
 	machineNixFile      = "machine.nix"
-	sshWaitTimeout      = 60 * time.Second
-	sshWaitShort        = 15 * time.Second
-	sshRetryInterval    = 500 * time.Millisecond
-	gatewayNotReady     = "not accepting connections yet"
-	gatewayResting      = "resting: unlock your mac"
-	gatewayRestingOld   = "locked: resting machines"
-	gatewayOffline      = "host is offline"
 	muxProbeScript      = "systemctl --user is-active --quiet repose-herdr.service 2>/dev/null"
 )
 
@@ -42,7 +35,6 @@ var (
 	multiplexerNames  = []string{"tmux", "herdr"}
 	agentNames        = []string{"claude", "codex", "opencode", "gemini", "agy", "pi"}
 	cliVersion        string
-	errHostOffline    = errors.New("host is offline")
 	ssUsers           = regexp.MustCompile(`users:\(\("((?:[^"\\]|\\.)*)",pid=(\d+)`)
 	classSpecs        = map[string]struct{}{
 		"tiny":  {},
@@ -249,129 +241,6 @@ func (tmuxMux) MessageScript(slug, msg string) string {
 func (e *Env) warn(format string, args ...any) {
 	if e.ErrOut != nil {
 		_, _ = fmt.Fprintf(e.ErrOut, format+"\n", args...)
-	}
-}
-
-func (e *Env) sshWait() time.Duration {
-	if e.longSSHWait {
-		return sshWaitTimeout
-	}
-	return sshWaitShort
-}
-
-var (
-	certRefusals = []string{
-		"certificate revoked", "certificate expired", "certificate not yet valid",
-		"certificate not signed by the repose ca", "certificate required", "certificate not valid for this project",
-	}
-	otherRefusals = []string{
-		"gateway busy", "too many open connections", "too many authentication attempts", "cannot reach control plane",
-		"not accepting connections yet", "is stopped", "no such project", "login name must be",
-		"the control plane cannot reach", "repose has no address for it",
-	}
-)
-
-func isCertRefusal(se *sshError) bool {
-	if se.ExitCode != 255 {
-		return false
-	}
-	s := strings.ToLower(se.Stderr)
-	for _, m := range certRefusals {
-		if strings.Contains(s, m) {
-			return true
-		}
-	}
-	for _, m := range otherRefusals {
-		if strings.Contains(s, m) {
-			return false
-		}
-	}
-	return strings.Contains(s, "permission denied")
-}
-
-func certRefusalHandler(reissue func() error) func(*sshError) (bool, error) {
-	reissued := false
-	return func(se *sshError) (bool, error) {
-		if !isCertRefusal(se) {
-			return false, nil
-		}
-		if !reissued {
-			reissued = true
-			if err := reissue(); err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-		return false, exitf(ExitGeneric, "The gateway refused a certificate issued just now (%s). `repose login` as the account that owns the project, and try again.", sshStderrDetail(se.Stderr))
-	}
-}
-
-func targetName(t sshTarget) string {
-	if n := len(t.Args); n > 0 && strings.HasSuffix(t.Args[n-1], ".repose") {
-		return strings.TrimSuffix(t.Args[n-1], ".repose")
-	}
-	return "the machine"
-}
-
-func gatewayFinal(stderr, needle string) string {
-	for _, line := range strings.Split(stderr, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.Contains(strings.ToLower(t), needle) {
-			return t
-		}
-	}
-	return ""
-}
-
-func waitForSSH(ctx context.Context, t sshTarget, wait time.Duration, slow func(), onRefused func(*sshError) (bool, error)) error {
-	deadline := time.Now().Add(wait)
-	for first := true; ; first = false {
-		err := runSSHOK(ctx, t, "true")
-		if err == nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if first && slow != nil {
-			slow()
-		}
-		var se *sshError
-		if errors.As(err, &se) && se.ExitCode == -1 {
-			return exitf(ExitGeneric, "Could not run ssh: %v. repose needs the OpenSSH client (`ssh`) on your PATH.", se.Err)
-		}
-		if se != nil {
-			if line := gatewayFinal(se.Stderr, gatewayResting); line != "" {
-				return exitf(ExitGeneric, "%s.", line)
-			}
-			if line := gatewayFinal(se.Stderr, gatewayRestingOld); line != "" {
-				return exitf(ExitGeneric, "%s.", line)
-			}
-			if gatewayFinal(se.Stderr, gatewayOffline) != "" {
-				return errHostOffline
-			}
-		}
-		if se != nil && onRefused != nil {
-			retry, err := onRefused(se)
-			if err != nil {
-				return err
-			}
-			if retry {
-				continue
-			}
-		}
-		if time.Now().After(deadline) {
-			msg := fmt.Sprintf("%s did not answer in %d s.", targetName(t), int(wait.Seconds()))
-			if se != nil {
-				if detail := sshStderrDetail(se.Stderr); detail != "" && !strings.Contains(detail, gatewayNotReady) {
-					msg += " ssh said: " + detail
-				}
-			}
-			return exitf(ExitGeneric, "%s", msg)
-		}
-		if err := sleepOrDone(ctx, sshRetryInterval); err != nil {
-			return err
-		}
 	}
 }
 

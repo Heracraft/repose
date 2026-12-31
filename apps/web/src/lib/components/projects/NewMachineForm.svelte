@@ -20,6 +20,7 @@
 	import { withoutBillingURL } from '$lib/refusal';
 	import { parseGitHubRepo, suggestMachineSlug } from '$lib/githubRepo';
 	import { wordName } from '$lib/machineName';
+	import { checkProjectName, savedAsPreview } from '$lib/names';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import { billingStore } from '$lib/billing.svelte';
 	import type { CloudTrialStatus, OwnedHost, Placement, Project } from '$lib/api/types';
@@ -131,6 +132,8 @@
 	let offerHosted = $state(false);
 	let waiting = $state<Project | undefined>(undefined);
 	let nameField = $state<HTMLInputElement | undefined>();
+	let nameCheck = $derived(checkProjectName(name));
+	let nameSavedAs = $derived(savedAsPreview(name, nameCheck));
 
 	// Reset and select the offered name each time the sheet opens.
 	let wasOpen = false;
@@ -299,11 +302,13 @@
 
 	async function create(conflictRetries = 0) {
 		if (saving || startingTrial || hostFull || noHost || hostWaiting) return;
-		const n = name.trim();
-		if (n === '') {
-			error = 'Name is required.';
+		const checked = checkProjectName(name);
+		if (checked.error) {
+			error = checked.error;
+			nameField?.focus();
 			return;
 		}
+		const n = checked.value;
 		error = undefined;
 		billingRefusal = false;
 		feedbackRefusal = false;
@@ -406,11 +411,19 @@
 				spellcheck="false"
 				data-autofocus
 				aria-invalid={error ? 'true' : undefined}
-				aria-describedby={error ? 'nm-error' : undefined}
+				aria-describedby={error ? 'nm-error' : nameSavedAs ? 'nm-name-saved' : undefined}
 				bind:this={nameField}
 				bind:value={name}
-				oninput={() => (nameIsOurs = false)}
+				oninput={() => {
+					nameIsOurs = false;
+					error = undefined;
+				}}
 			/>
+			{#if !error && nameSavedAs}
+				<p id="nm-name-saved" class="hk-field-help">
+					Saved as <span class="hk-mono">{nameSavedAs}</span>
+				</p>
+			{/if}
 		</div>
 
 		{#if !onOwnHost}
@@ -683,7 +696,8 @@
 		padding: 0;
 		border: 0;
 	}
-	.nmfield .hk-field-label {
+	.nmfield .hk-field-label,
+	.nmfield .hk-field-help {
 		margin: 0;
 		padding: 0;
 	}

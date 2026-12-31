@@ -532,6 +532,12 @@ describe('hosted vs local transport routing', () => {
 		expect(parsed.searchParams.get('machine')).toBe('kanali');
 		expect(parsed.searchParams.get('window')).toBe('0');
 		expect(parsed.searchParams.get('proto')).toBe('pane');
+
+		// The next terminal opens with the same ticket; one after a lost socket does not.
+		await api.preparePtyWsUrl('kanali', '1', 120, 40);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		await api.preparePtyWsUrl('kanali', '1', 120, 40, true);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
 
 	it('P1-3: clears and re-mints repose_view when switching machines A -> B -> A within 15s', async () => {
@@ -1013,7 +1019,7 @@ describe('hosted vs local transport routing', () => {
 		try {
 			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
 				const url = String(input);
-				if (url.endsWith('/threads/th-1')) {
+				if (/\/threads\/th-1(\?view=light\S*)?$/.test(url)) {
 					return jsonResponse({
 						thread: {
 							id: 'th-1',

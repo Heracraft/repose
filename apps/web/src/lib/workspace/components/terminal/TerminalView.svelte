@@ -25,12 +25,15 @@
 	let {
 		machine,
 		windowId,
+		shown = true,
 		focusNonce = 0,
 		touchKeys = false,
 		onEnded
 	}: {
 		machine: string;
 		windowId: string;
+		/** False keeps the terminal connected and out of sight. */
+		shown?: boolean;
 		/** Counts up when the terminal must take the keyboard. */
 		focusNonce?: number;
 		/** Draws the keys a phone's keyboard lacks. */
@@ -71,7 +74,7 @@
 	$effect(() => {
 		void focusNonce;
 		const t = term;
-		if (t && !document.querySelector('dialog[open], [data-holds-focus]')) t.focus();
+		if (t && shown && !document.querySelector('dialog[open], [data-holds-focus]')) t.focus();
 	});
 
 	function copySelection(t: TerminalClass): void {
@@ -139,11 +142,17 @@
 		return true;
 	}
 
-	// The xterm and its socket, for as long as this window is the one shown.
+	// A prop that reads a list (windowId={win.id}) counts as changed each time the list is
+	// replaced, and the machine sends the list again whenever a command starts or ends. A
+	// derived changes with its value alone, so the socket below stays.
+	const machineSlug = $derived(machine);
+	const tmuxWindow = $derived(windowId);
+
+	// The xterm and its socket, for as long as this view is there.
 	$effect(() => {
 		const el = hostEl;
-		const m = machine;
-		const id = windowId;
+		const m = machineSlug;
+		const id = tmuxWindow;
 		if (!el || !m || !id) return;
 
 		let disposed = false;
@@ -152,6 +161,8 @@
 		let fit: (() => void) | undefined;
 		let raf = 0;
 		let retry = 0;
+		/** The last socket was lost: the next one takes a new ticket. */
+		let redial = false;
 		let retryTimer: ReturnType<typeof setTimeout> | undefined;
 		let slowTimer: ReturnType<typeof setTimeout> | undefined;
 		let ackTimer: ReturnType<typeof setTimeout> | undefined;
@@ -199,7 +210,7 @@
 			clearTimeout(slowTimer);
 			slowTimer = setTimeout(() => (slow = true), 400);
 			try {
-				const url = await api.preparePtyWsUrl(m, id, t!.cols, t!.rows);
+				const url = await api.preparePtyWsUrl(m, id, t!.cols, t!.rows, redial);
 				if (disposed) return;
 				ws = new WebSocket(url);
 			} catch (err) {
@@ -212,6 +223,7 @@
 				clearTimeout(slowTimer);
 				slow = false;
 				socket = 'connected';
+				redial = false;
 				paneSize = false;
 				t?.reset();
 				say({ type: 'resize', cols: t!.cols, rows: t!.rows });
@@ -254,6 +266,7 @@
 			slow = false;
 			unlink();
 			ws = undefined;
+			redial = true;
 			early = '';
 			lostNote = note;
 			socket = 'lost';
@@ -394,7 +407,7 @@
 	}
 </script>
 
-<div class="tv-root">
+<div class="tv-root" class:is-hidden={!shown}>
 	<div class="tv-stage">
 		<div
 			class="ws-xterm-host"
@@ -456,6 +469,10 @@
 		min-height: 0;
 		background: var(--ws-term-bg);
 		overflow: hidden;
+	}
+
+	.tv-root.is-hidden {
+		display: none;
 	}
 
 	.tv-stage {

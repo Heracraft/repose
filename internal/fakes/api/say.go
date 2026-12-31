@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/heracraft/repose/internal/triggerrun"
 )
 
 // `repose say` against the fake api (DECISIONS I-1144): the fake has no
@@ -164,7 +166,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		// sentence for a refusal that names the windows or the dialog.
 		reason, _ := e.Detail["reason"].(string)
 		detail := ""
-		if reason == "no_agent" || reason == "several_agents" || reason == "at_dialog" {
+		if reason == "no_agent" || reason == "several_agents" || reason == "at_dialog" || reason == "headless_trigger" {
 			detail = e.Message
 		}
 		f.says = append(f.says, Say{
@@ -205,7 +207,20 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 		return out
 	}
+	var headlessTriggers []string
+	headlessByWindow := map[string]string{}
+	for _, run := range p.triggerRuns {
+		if run.State == triggerrun.StateWorking && run.Headless && !strings.HasPrefix(run.Window, "ws:") {
+			headlessTriggers = append(headlessTriggers, run.Trigger)
+			if run.Window != "" {
+				headlessByWindow[run.Window] = run.Trigger
+			}
+		}
+	}
 	noAgent := func() *apiError {
+		if len(headlessTriggers) > 0 {
+			return refuse(errf("conflict", "%s", triggerrun.HeadlessSayRefusal(headlessTriggers)).withDetail(map[string]any{"reason": "headless_trigger"}))
+		}
 		if len(windowless) > 0 {
 			sort.Strings(windowless)
 			return refuse(errf("conflict", "%s runs outside a terminal repose can type into", strings.Join(windowless, " and ")).withDetail(map[string]any{"reason": "no_agent"}))
@@ -215,6 +230,8 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	window := body.Agent
 	inbox := false
 	switch want := body.Agent; {
+	case want != "" && headlessByWindow[want] != "":
+		return refuse(errf("conflict", "%s", triggerrun.HeadlessSayRefusal([]string{headlessByWindow[want]})).withDetail(map[string]any{"reason": "headless_trigger"}))
 	case want != "" && slices.Contains(windows, want):
 	case want != "":
 		var named []AgentSignal

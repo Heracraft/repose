@@ -1963,7 +1963,7 @@ describe('desktopBridge', () => {
 			});
 
 			const request = vi.fn(async (path: string): Promise<DesktopRequestResult> => {
-				if (path.endsWith('/threads/thr-img')) {
+				if (/\/threads\/thr-img(\?view=light\S*)?$/.test(path)) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: makeDetail([att1]) }) };
 				}
 				if (path.endsWith('/threads')) {
@@ -2220,7 +2220,7 @@ describe('desktopBridge', () => {
 				if (path.endsWith('/threads')) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [baseThread] }) };
 				}
-				if (path.endsWith('/threads/thr-sse')) {
+				if (/\/threads\/thr-sse(\?view=light\S*)?$/.test(path)) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: baseThread }) };
 				}
 				return { status: 200, headers: {}, bodyText: '{}' };
@@ -2408,7 +2408,7 @@ describe('desktopBridge', () => {
 				if (path.endsWith('/threads')) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
 				}
-				if (path.endsWith('/threads/thr-404')) {
+				if (/\/threads\/thr-404(\?view=light\S*)?$/.test(path)) {
 					return {
 						status: 200,
 						headers: {},
@@ -2575,7 +2575,7 @@ describe('desktopBridge', () => {
 				if (path.endsWith('/threads')) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ threads: [] }) };
 				}
-				if (path.endsWith('/threads/thr-stale-blob')) {
+				if (/\/threads\/thr-stale-blob(\?view=light\S*)?$/.test(path)) {
 					return await new Promise<DesktopRequestResult>((resolve) => {
 						resolveGetThread = resolve;
 					});
@@ -3095,7 +3095,7 @@ describe('desktopBridge', () => {
 				if (path.startsWith('/desktop/v1/asks')) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ asks: [] }) };
 				}
-				if (path.endsWith('/threads/thr-order')) {
+				if (/\/threads\/thr-order(\?view=light\S*)?$/.test(path)) {
 					return { status: 200, headers: {}, bodyText: JSON.stringify({ thread: threadDetail }) };
 				}
 				if (path.endsWith('/threads') && init?.method === 'POST') {

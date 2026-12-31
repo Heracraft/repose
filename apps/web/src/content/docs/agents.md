@@ -1,5 +1,6 @@
 ---
 title: Agents
+search_title: Run Claude Code and Codex with full permissions
 description: Six coding agents on every machine, running with full permissions. Log in once, bring your setup, and let them ask you.
 section: Using repose
 order: 15
@@ -16,7 +17,7 @@ Every machine has six coding agents, unmodified, running with full permissions w
 | Antigravity CLI | `agy`      | In Workspace or on the machine              |
 | pi              | `pi`       | A provider's API key as a secret            |
 
-Every agent updates with the machine, not with its own upgrade command.
+Every agent updates while the machine runs without stopping active turns, not with its own upgrade command.
 
 ## Start one
 

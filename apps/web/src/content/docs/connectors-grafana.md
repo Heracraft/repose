@@ -1,5 +1,6 @@
 ---
 title: Grafana connector
+search_title: Connect Claude Code to Grafana with expiring tokens
 description: Let agents query and change Grafana with a service account token repose makes for each grant and deletes when it ends.
 section: Using repose
 parent: connectors

@@ -141,7 +141,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	list.Flags().BoolVar(&g.json, "json", false, "print every field of every host as JSON")
 	list.Flags().BoolVarP(&listQuiet, "quiet", "q", false, "print the hosts' names alone")
 
-	var yes, local bool
+	var yes, local, force bool
 	rm := &cobra.Command{
 		Use:        "rm [NAME]",
 		Aliases:    []string{"remove"},
@@ -149,12 +149,12 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Short:      "Take your hardware off your account",
 		Long: "Take NAME off your account, after one question, which says how many\n" +
 			"snapshots are kept on it: removing the host deletes them, and repose has\n" +
-			"no copy. A host that is answering and still holds machines is refused;\n" +
-			"`repose rm` them first. One that has stopped answering is removed with\n" +
-			"its machines. For a Linux machine it prints the line that takes repose off\n" +
-			"it; on the Mac that is NAME, repose is removed from it too. --local\n" +
-			"touches nothing on your account: it prints that line on a Linux machine and\n" +
-			"removes repose from this Mac.",
+			"no copy. A host that is answering and still holds machines asks to destroy\n" +
+			"them with the host (pass --force with --yes to skip the question). One that\n" +
+			"has stopped answering is removed with its machines. For a Linux machine it\n" +
+			"prints the line that takes repose off it; on the Mac that is NAME, repose\n" +
+			"is removed from it too. --local touches nothing on your account: it prints\n" +
+			"that line on a Linux machine and removes repose from this Mac.",
 		Args: argsN(0, 1, "one NAME, or --local"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
@@ -191,10 +191,11 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if name == "" {
 				return HostRmLocalCmd(cmd.Context(), e, yes, confirm)
 			}
-			return HostRmCmd(cmd.Context(), e, name, yes, confirm)
+			return HostRmCmdForce(cmd.Context(), e, name, yes, force, confirm)
 		},
 	}
 	rm.Flags().BoolVarP(&yes, "yes", "y", false, "skip the confirmation")
+	rm.Flags().BoolVar(&force, "force", false, "remove the host and destroy any machines on it, even while it answers")
 	rm.Flags().BoolVar(&local, "local", false, "nothing on your account: on a Linux host, print the installer's uninstall line; on a Mac, remove repose from it, every machine's disk included")
 
 	var restartYes, restartForce bool

@@ -43,7 +43,7 @@ type fakeToken struct {
 
 var tokenScopes = []string{"read", "projects", "config", "secrets", "triggers", "agents"}
 
-var tokenNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var tokenNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`)
 
 func (f *Fake) listTokens(w http.ResponseWriter, r *http.Request) *apiError {
 	u := userFrom(r)
@@ -79,7 +79,7 @@ func (f *Fake) createToken(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	if !tokenNameRe.MatchString(body.Name) {
-		return errf("invalid", "a token name is 1 to 32 of a-z, 0-9 and -, starting with a letter or digit").withDetail(map[string]any{"reason": "name"})
+		return errf("invalid", "a token name is 1 to 32 of A-Z, a-z, 0-9, - and _, starting with a letter or digit").withDetail(map[string]any{"reason": "name"})
 	}
 	var scopes []string
 	for _, s := range tokenScopes {

@@ -163,6 +163,21 @@ func TestAPITokens(t *testing.T) {
 	if r = e.do(t, login, "POST", "/me/tokens", map[string]any{"name": "ci", "scopes": []string{"read"}}); r.status != 201 {
 		t.Fatalf("name freed: %d %s", r.status, r.raw)
 	}
+	// Uppercase and underscores are accepted verbatim and revocable by name (I-2778).
+	for _, nm := range []string{"NEON-FOUNDER", "NEON_FOUNDER"} {
+		if r = e.do(t, login, "DELETE", "/me/tokens/ci", nil); r.status != 204 {
+			t.Fatalf("free slot for %s: %d %s", nm, r.status, r.raw)
+		}
+		if r = e.do(t, login, "POST", "/me/tokens", map[string]any{"name": nm, "scopes": []string{"read"}}); r.status != 201 || r.body["name"] != nm {
+			t.Fatalf("create %s: %d %s", nm, r.status, r.raw)
+		}
+		if r = e.do(t, login, "DELETE", "/me/tokens/"+nm, nil); r.status != 204 {
+			t.Fatalf("revoke %s: %d %s", nm, r.status, r.raw)
+		}
+		if r = e.do(t, login, "POST", "/me/tokens", map[string]any{"name": "ci", "scopes": []string{"read"}}); r.status != 201 {
+			t.Fatalf("restore ci: %d %s", r.status, r.raw)
+		}
+	}
 
 	// A token nobody minted, and a user's token on another account's
 	// project.

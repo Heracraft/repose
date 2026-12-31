@@ -24,6 +24,7 @@ type TriggerRun struct {
 	Trigger     string     `json:"trigger"`
 	Source      string     `json:"source"`
 	State       string     `json:"state"`
+	Headless    bool       `json:"headless"`
 	Reason      string     `json:"reason"`
 	Summary     string     `json:"summary"`
 	Link        *EventLink `json:"link,omitempty"`

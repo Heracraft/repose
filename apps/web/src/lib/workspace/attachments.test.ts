@@ -303,7 +303,7 @@ describe('Workspace attachment wire contract and blob preview hydration', () => 
 
 		globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
 			const url = String(input);
-			if (url.endsWith('/threads/thr-1')) {
+			if (/\/threads\/thr-1(\?view=light\S*)?$/.test(url)) {
 				const detail = makeThreadDetail([att]);
 				detail.turns.push({ ...detail.turns[0], id: 'turn-2', index: 1 });
 				return jsonResponse({ thread: detail });
@@ -344,7 +344,7 @@ describe('Workspace attachment wire contract and blob preview hydration', () => 
 
 		globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
 			const url = String(input);
-			if (url.endsWith('/threads/thr-1')) {
+			if (/\/threads\/thr-1(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread: makeThreadDetail([hugeAtt]) });
 			}
 			if (url.endsWith('/attachments/att-huge')) {

@@ -545,7 +545,7 @@ func TestRunnerPersistAndColdLoadScrubOutsideMutex(t *testing.T) {
 	r.markPersistDirtyLocked(machine, id)
 	r.mu.Unlock()
 
-	r.drainPersistBatch()
+	r.drainPersist("", true)
 
 	rawOnDisk, err := os.ReadFile(filepath.Join(storeDir, id+".json"))
 	if err != nil {

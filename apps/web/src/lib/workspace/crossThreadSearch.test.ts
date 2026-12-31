@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	classifyRestingState,
+	proseMatchOf,
 	restingHitLabel,
 	restingSearchNote,
 	searchCachedRestingThreads
@@ -200,6 +201,38 @@ describe('crossThreadSearch resting-machine cache search', () => {
 		});
 		expect(badRegex.error).toBeTruthy();
 		expect(badRegex.results).toHaveLength(0);
+	});
+
+	it('answers a quiet search with where the conversation matched, and no tool output', () => {
+		const stopped = makeMachine({ slug: 'billing-api', state: 'stopped' });
+		const search = (query: string) =>
+			searchCachedRestingThreads({
+				query,
+				params: { snippets: false },
+				restingMachines: [stopped],
+				cachedDetails: [makeCachedDetail()],
+				cachedSummaries: []
+			}).results;
+
+		const [hit] = search('idempotency_key');
+		expect(hit.matches).toEqual([
+			expect.objectContaining({ turn_id: 'turn-1', turn_idx: 0, source: 'prompt', snippet: '' })
+		]);
+		expect(proseMatchOf(hit)?.turn_id).toBe('turn-1');
+		expect(search('TestIdempotencyKey')).toEqual([]);
+
+		// The title's words count in any order, as they do for a running machine's threads.
+		const [byTitle] = search('webhook stripe');
+		expect(byTitle.title_match).toBe(true);
+		expect(proseMatchOf(byTitle)).toBeNull();
+	});
+
+	it('skips the tool output an older machine still sends', () => {
+		const match = { turn_idx: 0, snippet: '', match_start: 0, match_end: 0 };
+		expect(proseMatchOf({ matches: [{ ...match, source: 'tool' }] })).toBeNull();
+		expect(
+			proseMatchOf({ matches: [{ ...match, source: 'tool' }, { ...match, source: 'reply' }] })?.source
+		).toBe('reply');
 	});
 
 	it('labels only cached hits and writes a coverage note only when a machine was not searched live', () => {

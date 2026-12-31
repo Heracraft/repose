@@ -1,5 +1,6 @@
 ---
 title: Triggers
+search_title: Run Claude Code on a schedule or from a webhook
 description: Start an agent when a webhook arrives, on a schedule, or now with repose triggers fire. It runs on your machine while you sleep.
 section: Using repose
 order: 12.6
@@ -55,6 +56,8 @@ $ repose triggers add apply --route recruiting \
 :::
 
 Paste its URL into the provider's dashboard. You get a run for each delivery. The agent gets your prompt, then a line that points to the payload and its headers. It finds the same paths in `$REPOSE_PAYLOAD` and `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) in its environment. To forward a webhook to your own app, see [Webhooks](/docs/webhooks).
+
+[Start Claude Code from a GitHub issue](/docs/claude-code-github-issues) is a worked example.
 
 To send `{"test": true}` to the URL, press **Send test event** on the trigger's page, or copy and run its **Test it** command.
 
@@ -142,11 +145,11 @@ $ repose triggers runs --all
 
 ## Background and interactive runs
 
-New triggers run in the background by default (`--headless`), calling the agent's one-shot command (`claude -p`, `codex exec`, `gemini -p`, `opencode run`, `pi -p`). Exit 0 finishes the run; any other exit fails it.
+New triggers run in the background (`--headless`) by default (`claude -p`, `codex exec`, `gemini -p`, `opencode run`, `pi -p`). Exit 0 finishes the run; any other exit fails it. Headless runs take no `repose say` messages and report `headless: true` in the API.
 
 A logged-out agent fails with "the agent is not logged in": log in on that machine (or any machine on the same host for Claude Code). The last 256 KB of output stays in `~/.repose/triggers/NAME/runs/RUN/output`.
 
-Switch to **Workspace thread** (`--interactive`) for a thread you can inspect, approve in, and reply to across Web, Desktop and mobile. Machines without `repose-workspace` fall back to tmux; Antigravity CLI (`agy`) has no one-shot form and runs as a Workspace thread.
+Switch to **Workspace thread** (`--interactive`) to inspect, approve, and reply across Web, Desktop and mobile. Machines without `repose-workspace` fall back to tmux; `agy` has no one-shot form and uses Workspace.
 
 ::: tabs
 === Dashboard

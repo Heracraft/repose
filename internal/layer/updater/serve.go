@@ -75,18 +75,27 @@ func (u *Updater) Serve(version string, in io.Reader, out io.Writer) error {
 	body := &io.LimitedReader{R: r, N: 0}
 	if q.Op == layer.OpApply && q.Size > 0 && q.Size <= layer.MaxLayerBytes {
 		body.N = q.Size
+	} else if q.Op == layer.OpAgentApply && q.Size > 0 && q.Size <= layer.MaxAgentPackBytes {
+		body.N = q.Size
 	}
 	err = u.op(q, body)
 	// The host sends all of a pack before it listens: one that is refused is
 	// read to its end, or the host never hears why.
 	_, _ = io.Copy(io.Discard, body)
 	a, serr := u.Answer(version)
+	isAgentOp := q.Op == layer.OpAgentStatus || q.Op == layer.OpAgentApply || q.Op == layer.OpAgentBack
+	if isAgentOp && errors.Is(serr, errNoState) {
+		serr = nil
+	}
 	if err = errors.Join(err, serr); err != nil {
 		a.OK, a.Err = false, word(err, layer.ReasonInternal)
 		u.say("call", "op", q.Op, "err", err)
 	}
-	if q.Op == layer.OpHave {
+	if q.Op == layer.OpHave || q.Op == layer.OpAgentStatus {
 		a.Blobs = u.blobs()
+	}
+	if isAgentOp {
+		a.Agents = u.AgentStatuses()
 	}
 	if a.Phase != layer.PhaseSettled {
 		_ = u.startJudge() // one that was stopped by hand; no effect on one that runs
@@ -96,7 +105,7 @@ func (u *Updater) Serve(version string, in io.Reader, out io.Writer) error {
 
 func (u *Updater) op(q layer.Request, in io.Reader) error {
 	switch q.Op {
-	case layer.OpStatus, layer.OpHave:
+	case layer.OpStatus, layer.OpHave, layer.OpAgentStatus:
 		return nil
 	case layer.OpConfirm, layer.OpDoubt:
 		if len(q.Nonce) != 32 {
@@ -110,6 +119,10 @@ func (u *Updater) op(q layer.Request, in io.Reader) error {
 		return u.restart(guestdUnit)
 	case layer.OpBack, layer.OpApply:
 		return u.take(q, in)
+	case layer.OpAgentApply:
+		return u.ApplyAgent(q, in)
+	case layer.OpAgentBack:
+		return u.BackAgent(q)
 	}
 	return refuse(layer.ReasonInternal, "unknown op")
 }

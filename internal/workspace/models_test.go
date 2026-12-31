@@ -105,7 +105,7 @@ func TestClaudeFallbacksAndNewestCatalog(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to additionalModelOptionsCache when catalog absent", func(t *testing.T) {
+	t.Run("falls back to additionalModelOptionsCache combined with base aliases when catalog absent", func(t *testing.T) {
 		home := t.TempDir()
 		claudeJSON := `{"additionalModelOptionsCache":[{"value":"claude-fable-5-2[1m]","label":"Fable 5.2"}]}`
 		if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
@@ -113,8 +113,50 @@ func TestClaudeFallbacksAndNewestCatalog(t *testing.T) {
 		}
 		md := NewModelDiscovery(home)
 		models, def, ok := md.probeClaude()
-		if !ok || len(models) != 1 || models[0].ID != "claude-fable-5-2" || def != "claude-fable-5-2" {
-			t.Fatalf("expected additionalModelOptionsCache fallback, got ok=%v def=%q models=%+v", ok, def, models)
+		wantIDs := []string{"claude-fable-5-2", "sonnet", "opus", "haiku"}
+		var gotIDs []string
+		for _, m := range models {
+			gotIDs = append(gotIDs, m.ID)
+		}
+		if !ok || !reflect.DeepEqual(gotIDs, wantIDs) || def != "claude-fable-5-2" {
+			t.Fatalf("expected additionalModelOptionsCache + base aliases, got ok=%v def=%q ids=%v models=%+v", ok, def, gotIDs, models)
+		}
+	})
+
+	t.Run("skips disabled update-required placeholders in additionalModelOptionsCache", func(t *testing.T) {
+		home := t.TempDir()
+		claudeJSON := `{"additionalModelOptionsCache":[
+			{"value":"cc-update-required-1","label":"Opus 5.6 (disabled)","description":"Update to 2.1.354+ to use Opus 5.6","disabled":true},
+			{"value":"cc-update-required-2","label":"Sonnet 5.6 (disabled)","description":"Update to 2.1.354+ to use Sonnet 5.6","disabled":true}
+		]}`
+		if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		md := NewModelDiscovery(home)
+		md.lookPathFn = func(bin string) (string, error) {
+			if bin == "claude" {
+				return "/usr/bin/claude", nil
+			}
+			return "", errors.New("not installed")
+		}
+		md.runCmdFn = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("unused") }
+		agents := md.Discover(context.Background())
+		var claudeOpt AgentOption
+		for _, a := range agents {
+			if a.Kind == AgentClaude {
+				claudeOpt = a
+			}
+		}
+		if !claudeOpt.Installed || !claudeOpt.Degraded {
+			t.Fatalf("expected degraded fallback when only disabled teasers exist, got %+v", claudeOpt)
+		}
+		for _, m := range claudeOpt.Models {
+			if strings.HasPrefix(m.ID, "cc-update-required") || strings.Contains(m.Label, "(disabled)") {
+				t.Fatalf("disabled placeholder leaked into models: %+v", claudeOpt.Models)
+			}
+		}
+		if claudeOpt.DefaultModel != "sonnet" || len(claudeOpt.Models) != 3 {
+			t.Fatalf("expected sonnet/opus/haiku fallback, got default=%q models=%+v", claudeOpt.DefaultModel, claudeOpt.Models)
 		}
 	})
 
@@ -1162,4 +1204,182 @@ func TestModelDiscoveryDegradedFlagOnTranscriptFallback(t *testing.T) {
 	if !agyOpt.Installed || !agyOpt.Degraded || len(agyOpt.Models) != 1 || agyOpt.Models[0].ID != "gemini-4-neon-high" {
 		t.Fatalf("transcript fallback agy = %+v, want degraded=true with 1 transcript model", agyOpt)
 	}
+}
+
+func TestClaudeAndCodexVersionAndDisabledModelFiltering(t *testing.T) {
+	t.Run("claude catalog filters disabled rows, min_claude_code_version, and claude.json update-required floors", func(t *testing.T) {
+		home := t.TempDir()
+		catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		catJSON := `{"catalog":{"config":{
+			"provider_alias_targets":{"opus":{"default":"claude-opus-5-6"},"sonnet":{"default":"claude-sonnet-5-5"}},
+			"models":[
+				{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main"},
+				{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","min_claude_code_version":"2.1.350"},
+				{"id":"claude-disabled-1","name":"Locked","section":"main","disabled":true},
+				{"id":"claude-reason-1","name":"Plan Only","section":"main","disabled_reason":{"type":"plan_required","required_plan":"max"}},
+				{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","min_claude_code_version":"2.1.280"},
+				{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"main"}
+			]
+		}}}`
+		if err := os.WriteFile(filepath.Join(catDir, "acct-cc.json"), []byte(catJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		claudeJSON := `{"additionalModelOptionsCache":[
+			{"value":"cc-update-required-1","label":"Opus 5.6 (disabled)","description":"Update to 2.1.354+ to use Opus 5.6","disabled":true}
+		]}`
+		if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// On 2.1.332: Opus 5.6 (<2.1.354 via claude.json floor), Fable 5.2 (<2.1.350), and disabled rows are filtered.
+		mdOld := NewModelDiscovery(home)
+		mdOld.cliVersionFn = func(context.Context, string) string { return "2.1.332" }
+		modelsOld, defOld, ok := mdOld.probeClaude()
+		if !ok {
+			t.Fatalf("expected ok=true on 2.1.332")
+		}
+		var idsOld []string
+		for _, m := range modelsOld {
+			idsOld = append(idsOld, m.ID)
+		}
+		if !reflect.DeepEqual(idsOld, []string{"claude-opus-5-5", "claude-sonnet-5-5"}) || defOld != "claude-opus-5-5" {
+			t.Fatalf("2.1.332 got ids=%v def=%q, want [claude-opus-5-5 claude-sonnet-5-5] def=claude-opus-5-5", idsOld, defOld)
+		}
+
+		// On 2.1.358: Opus 5.6 and Fable 5.2 unlock while disabled rows stay filtered.
+		mdNew := NewModelDiscovery(home)
+		mdNew.cliVersionFn = func(context.Context, string) string { return "2.1.358" }
+		modelsNew, defNew, ok := mdNew.probeClaude()
+		if !ok {
+			t.Fatalf("expected ok=true on 2.1.358")
+		}
+		var idsNew []string
+		for _, m := range modelsNew {
+			idsNew = append(idsNew, m.ID)
+		}
+		if !reflect.DeepEqual(idsNew, []string{"claude-opus-5-6", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"}) || defNew != "claude-opus-5-6" {
+			t.Fatalf("2.1.358 got ids=%v def=%q", idsNew, defNew)
+		}
+	})
+
+	t.Run("codex filters supported_in_api=false and minimal_client_version above installed", func(t *testing.T) {
+		payload := `{"models":[
+			{"slug":"gpt-future","display_name":"GPT Future","visibility":"list","priority":0,"supported_in_api":true,"minimal_client_version":"0.180.0"},
+			{"slug":"gpt-web-only","display_name":"GPT Web Only","visibility":"list","priority":1,"supported_in_api":false},
+			{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":2,"supported_in_api":true,"minimal_client_version":"0.170.0"}
+		]}`
+		oldModels, err := parseCodexModelsWithVersion([]byte(payload), "0.172.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(oldModels) != 1 || oldModels[0].ID != "gpt-6.2-sol" {
+			t.Fatalf("codex 0.172.0 got %+v, want [gpt-6.2-sol]", oldModels)
+		}
+		newModels, err := parseCodexModelsWithVersion([]byte(payload), "0.180.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(newModels) != 2 || newModels[0].ID != "gpt-future" || newModels[1].ID != "gpt-6.2-sol" {
+			t.Fatalf("codex 0.180.0 got %+v, want [gpt-future gpt-6.2-sol]", newModels)
+		}
+	})
+
+	t.Run("disk cache strips previously poisoned cc-update-required entries and InvalidateAgent clears lastGood", func(t *testing.T) {
+		home := t.TempDir()
+		poisoned := map[AgentKind]AgentOption{
+			AgentClaude: {
+				Kind:         AgentClaude,
+				Label:        "Claude Code",
+				Installed:    true,
+				DefaultModel: "cc-update-required-1",
+				Models: []AgentModelOption{
+					{ID: "cc-update-required-1", Label: "Opus 5.6 (disabled)", Provider: "anthropic", Section: "main"},
+				},
+			},
+			AgentCodex: {
+				Kind:         AgentCodex,
+				Label:        "Codex",
+				Installed:    true,
+				DefaultModel: "gpt-6.2-sol",
+				Models: []AgentModelOption{
+					{ID: "gpt-6.2-sol", Label: "GPT-6.2-Sol", Provider: "openai", Section: "main"},
+				},
+			},
+		}
+		saveModelDiskCache(home, time.Now(), poisoned)
+
+		md := NewModelDiscovery(home)
+		md.lookPathFn = func(bin string) (string, error) {
+			if bin == "claude" || bin == "codex" {
+				return "/usr/bin/" + bin, nil
+			}
+			return "", errors.New("missing")
+		}
+		md.runCmdFn = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("fail") }
+
+		snap := md.Snapshot()
+		for _, a := range snap {
+			if a.Kind == AgentClaude {
+				for _, m := range a.Models {
+					if strings.HasPrefix(m.ID, "cc-update-required") {
+						t.Fatalf("poisoned disk cache leaked into Snapshot: %+v", a)
+					}
+				}
+			}
+		}
+
+		// InvalidateAgent removes codex lastGood without waiting on TTL.
+		md.InvalidateAgent(AgentCodex)
+		if _, err := os.Stat(modelDiskCachePath(home)); !os.IsNotExist(err) {
+			t.Fatalf("expected disk cache file removed when last agent cleared, err=%v", err)
+		}
+	})
+
+	t.Run("claude catalog write busts TTL cache and fires onUpdated callback", func(t *testing.T) {
+		home := t.TempDir()
+		md := NewModelDiscovery(home)
+		md.lookPathFn = func(bin string) (string, error) {
+			if bin == "claude" {
+				return "/usr/bin/claude", nil
+			}
+			return "", errors.New("missing")
+		}
+		md.runCmdFn = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("unused") }
+
+		updatedCh := make(chan []AgentOption, 4)
+		md.SetOnUpdated(func(opts []AgentOption) {
+			updatedCh <- opts
+		})
+
+		first := md.Discover(context.Background())
+		if first[0].DefaultModel != "sonnet" {
+			t.Fatalf("initial fallback default = %q, want sonnet", first[0].DefaultModel)
+		}
+		<-updatedCh // initial population
+
+		// Simulate Claude writing ~/.claude/cache/model-catalog/fresh-cc.json after login/first turn.
+		catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		catJSON := `{"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]}}}`
+		if err := os.WriteFile(filepath.Join(catDir, "fresh-cc.json"), []byte(catJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if !md.RefreshIfClaudeCatalogChanged() {
+			t.Fatalf("expected RefreshIfClaudeCatalogChanged to trigger refresh")
+		}
+		select {
+		case next := <-updatedCh:
+			if next[0].DefaultModel != "claude-opus-5-5" || next[0].Degraded {
+				t.Fatalf("expected refreshed claude-opus-5-5 non-degraded, got %+v", next[0])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for onUpdated callback after catalog write")
+		}
+	})
 }

@@ -12,6 +12,15 @@ import { threadHistory } from './threadHistory.svelte';
 import { goalUiState } from './goalUiState.svelte';
 import { goalState, goalTitle, isPromptDerivedGoalTitle, type GoalState } from './goals';
 import { followUpFor } from './followUp';
+import {
+	FILL_AHEAD,
+	fillStubs,
+	isWhole,
+	keepLoadedText,
+	leftOut,
+	nextStubs,
+	withTurnText
+} from './threadOpen';
 import { holdQueues, isContinuedTurn } from './usageLimits';
 import { mergeRewoundPrompt } from './checkpoints';
 import { armChime, playChime, primeChime, subscribedThreadStopped } from './chime';
@@ -546,6 +555,25 @@ export interface WorkspaceStoreAPI {
 	refreshActiveThread(target?: ThreadTarget): Promise<void>;
 	refreshSplitThread(): Promise<void>;
 	refreshThread(target?: ThreadTarget): Promise<void>;
+	/** Fetches a thread behind a pointer that rests on its row, so that the click finds it here. */
+	prefetchThread(machine: string, threadId: string): void;
+	/** Gets the text that steps came without. False when it cannot be had now. */
+	loadStepText(
+		machine: string,
+		threadId: string,
+		turnId: string,
+		stepIds: readonly string[]
+	): Promise<boolean>;
+	/** Brings every turn, and the step text that has a match, for find in thread. */
+	loadFindText(
+		machine: string,
+		threadId: string,
+		query: string,
+		opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean },
+		signal: AbortSignal
+	): Promise<void>;
+	/** The page wants the turns of this thread from this one on (its number). */
+	wantTurnsFrom(machine: string, threadId: string, turnIdx: number): void;
 	forkThread(turnIndex: number, machine?: string, threadId?: string): Promise<void>;
 	startSideChat(question: string): Promise<void>;
 	askAside(question: string): Promise<void>;
@@ -1150,6 +1178,15 @@ function attachmentHydrationIdentity(att: AttachmentRef): string {
 function attachmentHydrationKey(machine: string, threadId: string, att: AttachmentRef): string {
 	return `${machine}\0${threadId}\0${attachmentHydrationIdentity(att)}`;
 }
+
+/** So many threads of the open machine are fetched ahead, a few kilobytes each. */
+const PREFETCH_THREADS = 40;
+/** So many of a thread's newest turns are saved for search, as threadIndexDb keeps them. */
+const SEARCH_TURNS = 80;
+/** So much step text of one thread is saved for search, newest first. */
+const SEARCH_BYTES = 2 * 1024 * 1024;
+/** Repose Desktop saves no thread above this size. */
+const ARCHIVE_BYTES = 8 * 1024 * 1024;
 
 function isUnhydratedImageAttachment(att: AttachmentRef): boolean {
 	if (!att.is_image) return false;
@@ -1815,8 +1852,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#queriedMachines;
 	}
 
+	/**
+	 * Without the threads on screen. A thread that is still being made is in no
+	 * machine's list, and one deleted elsewhere can still be open here. The rail
+	 * records a visit to what is open, so pruning the same key would never end.
+	 */
 	get goneThreadKeys(): ReadonlySet<string> {
-		return this.#goneThreadKeys;
+		const gone = this.#goneThreadKeys;
+		const open = [
+			this.#activeThreadId && makeThreadKey(this.#activeMachineSlug, this.#activeThreadId),
+			this.#sideThread && makeThreadKey(this.#sideThread.machine, this.#sideThread.threadId)
+		].filter((k): k is string => Boolean(k) && gone.has(k as string));
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- a copy that nobody changes
+		return open.length > 0 ? new Set([...gone].filter((k) => !open.includes(k))) : gone;
 	}
 
 	/** `keysBeforeList` is `#savedThreadKeys()` from before the list was requested. */
@@ -4122,6 +4170,40 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	/**
+	 * Fetches the threads a person is likely to open next, by their light view:
+	 * a few kilobytes each, and nothing for one this browser has already.
+	 */
+	async #prefetchRecent(slug: string, summaries: readonly ThreadSummary[], signal: AbortSignal): Promise<void> {
+		const saveData = (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
+		if (saveData) return;
+		const candidates = summaries
+			.filter((t) => t.id && !t.id.startsWith('opt-thr-') && !t.settled)
+			.sort(
+				(a, b) =>
+					Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+					(Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0)
+			)
+			.slice(0, PREFETCH_THREADS);
+		const have = await workspaceThreadCache.getOpenUpdatedAtMap(slug);
+		const wanted = candidates.filter((t) => (have.get(t.id) ?? -1) < (Date.parse(t.updated_at) || 0));
+		const next = async (): Promise<void> => {
+			for (let t = wanted.shift(); t; t = wanted.shift()) {
+				if (signal.aborted || this.#activeMachineSlug !== slug) return;
+				if (!isMachineReachable(this.#machines.find((m) => m.slug === slug))) return;
+				// A thread that a person opens has the line to itself.
+				while (this.#opening) await this.#opening.catch(() => {});
+				if (this.getThreadDetail({ machine: slug, threadId: t.id })) continue;
+				const res = await this.#openThread(slug, t.id, undefined, true);
+				if (!this.getThreadDetail({ machine: slug, threadId: t.id })) {
+					workspaceThreadCache.setDetail(res.thread);
+				}
+			}
+		};
+		// Stop at the first failure: a machine that stops is not asked again.
+		await Promise.all([next(), next()]).catch(() => {});
+	}
+
 	#cancelWarmCache(): void {
 		if (this.#warmCacheTimer !== null) {
 			clearTimeout(this.#warmCacheTimer);
@@ -4159,13 +4241,28 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (candidates.length === 0) return;
 
 		this.#warmCacheMachine = slug;
-		// Debounce 1.5 s so initial paint and active navigation finish before background caching.
+		// Let the first paint and the thread on screen finish before background caching.
 		this.#warmCacheTimer = setTimeout(() => {
 			this.#warmCacheTimer = null;
 			const controller = new AbortController();
 			this.#warmCacheAbort = controller;
 			void (async () => {
 				try {
+					await this.#prefetchRecent(slug, summaries, controller.signal);
+					// The whole text is for search on a machine that rests. It is far larger than
+					// what opening needs, so it waits until opening is long over.
+					await new Promise<void>((resolve) => {
+						const wait = setTimeout(resolve, 8000);
+						controller.signal.addEventListener(
+							'abort',
+							() => {
+								clearTimeout(wait);
+								resolve();
+							},
+							{ once: true }
+						);
+					});
+					if (controller.signal.aborted) return;
 					const indexed = await workspaceThreadCache.getIndexedUpdatedAtMap(slug);
 					const hostArchiveIdx = await workspaceHost.transport?.api
 						?.getArchiveIndex?.(slug, controller.signal)
@@ -4184,9 +4281,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						const cachedMs = indexed.get(t.id);
 						if (cachedMs !== undefined && cachedMs >= wantedMs) continue;
 						try {
-							const res = await api.getThread(slug, t.id, controller.signal);
+							await this.#saveForSearch(slug, t.id, controller.signal);
 							if (controller.signal.aborted) break;
-							workspaceThreadCache.setDetail(res.thread);
 						} catch {
 							if (controller.signal.aborted) break;
 							// Stop on first guest/network failure so a flaky or stopping machine is not hammered.
@@ -4211,7 +4307,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					}
 				}
 			})();
-		}, 1500);
+		}, 400);
 	}
 
 	isAttachmentHydrating(machine: string, threadId: string, att: AttachmentRef): boolean {
@@ -4225,6 +4321,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#activeThreadFromCache = fromCache;
 		if (!fromCache) {
 			workspaceThreadCache.setDetail(resolved);
+			this.#scheduleSaveForSearch(resolved);
 		}
 		this.#scheduleThreadAttachmentHydration(resolved);
 	}
@@ -4604,6 +4701,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#workspaceUnavailable = null;
 		this.#wakeError = null;
 		const navSeq = ++this.#navSeq;
+		// A link names its thread: show this browser's copy at once, and ask for the
+		// new one beside the fleet and the lists, not after them.
+		const linked =
+			initial?.machine && initial.threadId
+				? { machine: initial.machine, threadId: initial.threadId }
+				: undefined;
+		if (linked) void this.#openAtBoot(linked.machine, linked.threadId, navSeq);
 		try {
 			const [healthRes, fleetRes] = await Promise.all([
 				api.getHealth().catch(() => undefined),
@@ -4624,6 +4728,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral set for cache pruning
 			const liveMachineSlugs = new Set(this.#machines.map((m) => m.slug));
 			pruneLastOpenMachines(liveMachineSlugs);
+			if (linked && !liveMachineSlugs.has(linked.machine) && this.#activeMachineSlug === linked.machine) {
+				this.#activeMachineSlug = '';
+				this.#activeThreadId = undefined;
+				this.#activeThread = undefined;
+				this.#activeThreadFromCache = false;
+			}
 
 			if (usesCloud) {
 				workspaceThreadCache.pruneMachines(liveMachineSlugs);
@@ -4690,6 +4800,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				return;
 			}
 
+			const last = linked ? undefined : loadLastOpenThreads().last;
+			if (last && this.#machines.some((m) => m.slug === last.machine)) {
+				this.prefetchThread(last.machine, last.threadId);
+			}
 			const keysBeforeList = this.#savedThreadKeys();
 			const threadsRes = usesCloud
 				? await api
@@ -4749,10 +4863,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#activeThreadId = openId;
 				this.#draftNewThread = false;
 				this.#initialized = true;
-				await this.selectThread(targetMachine, openId, {
+				// Opening a thread closes find, and nobody opened this one just now.
+				const findOpen = this.#findInThreadOpen;
+				const opened = this.selectThread(targetMachine, openId, {
 					skipMachineResources: true,
 					recordLastOpen: !preservedRestingSaved
 				});
+				if (findOpen) this.#findInThreadOpen = true;
+				await opened;
 			} else if (
 				targetMachine &&
 				requestedThreadId &&
@@ -4765,6 +4883,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#initialized = true;
 				await this.#wakeAndOpenThread(targetMachine, requestedThreadId, navSeq);
 			} else {
+				this.#activeThreadId = undefined;
+				this.#activeThread = undefined;
+				this.#activeThreadFromCache = false;
 				this.#draftNewThread = true;
 				this.#initialized = true;
 				await resourcesPromise;
@@ -4797,6 +4918,26 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				this.#error = err instanceof Error ? err.message : 'Failed to load workspace';
 			}
 			this.#initialized = true;
+		}
+	}
+
+	/** Shows a linked thread while the machines and lists are on their way. */
+	async #openAtBoot(machine: string, threadId: string, navSeq: number): Promise<void> {
+		const show = (detail: ThreadDetail, fromCache: boolean) => {
+			// Once the lists are here, init opens the thread the usual way.
+			if (this.#initialized || navSeq !== this.#navSeq) return;
+			this.#activeMachineSlug = machine;
+			this.#activeThreadId = threadId;
+			this.#draftNewThread = false;
+			this.#setActiveThreadDetail(detail, fromCache);
+		};
+		const cached = workspaceThreadCache.getDetail(machine, threadId);
+		if (cached) show(cached.detail, true);
+		try {
+			const res = await this.#openThread(machine, threadId, (saved) => show(saved, true));
+			show(res.thread, false);
+		} catch {
+			// A machine that rests or is gone: init knows what to say about it.
 		}
 	}
 
@@ -5006,6 +5147,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			void this.#flushWorkspaceStatePush({ keepalive: true });
 		}
 		this.#cancelWarmCache();
+		clearTimeout(this.#searchSaveTimer);
+		clearTimeout(this.#fillSaveTimer);
 		workspaceThreadCache.flush();
 		void workspaceThreadCache.flushIndexDb();
 		this.#threadIndexPusher.dispose();
@@ -5667,7 +5810,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				t.index >= 0 && t.index < existing.turns.length && existing.turns[t.index]?.id.startsWith('opt-turn-')
 					? existing.turns[t.index]
 					: undefined;
-			return mergeLiveTurnState(incoming.machine, t, existingById[t.id] ?? fallbackOpt);
+			const had = existingById[t.id];
+			if (had === t) return t;
+			return keepLoadedText(mergeLiveTurnState(incoming.machine, t, had ?? fallbackOpt), had);
 		});
 		// Preserve any unacknowledged optimistic turn created while GET /threads/{id} was in flight,
 		// but drop it once the server has materialized that turn index so no duplicate ghost turn remains.
@@ -5988,7 +6133,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				if (isObject(event.payload) && Array.isArray(event.payload.windows)) {
-					this.#terminals = event.payload.windows as TerminalWindow[];
+					this.#setTerminals(event.payload.windows as TerminalWindow[]);
 					this.#applyTerminalSelection(this.#terminals);
 				}
 				break;
@@ -6047,11 +6192,23 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				break;
 			}
 
+			case 'agents.updated': {
+				const hostedStreamMatch =
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
+				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
+				void this.refreshAgents({ machine: this.#activeMachineSlug, force: true });
+				break;
+			}
+
 			case 'agent_login.updated': {
 				const hostedStreamMatch =
 					this.#usesCloudMachineSemantics() && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				agentLogins.noteEvent(event, this.#activeMachineSlug);
+				const payload = isObject(event.payload) ? event.payload : undefined;
+				if (payload?.login === 'logged_in' || payload?.attempt_state === 'done') {
+					void this.refreshAgents({ machine: this.#activeMachineSlug, force: true });
+				}
 				break;
 			}
 
@@ -6739,6 +6896,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	}
 
+	/**
+	 * The list of the active machine. The cache follows it: opening a thread puts the
+	 * cached list back, and one without the newest window takes that terminal away.
+	 */
+	#setTerminals(windows: TerminalWindow[]): void {
+		this.#terminals = windows;
+		if (this.#resourceCache.has(this.#activeMachineSlug)) {
+			this.#patchResourceCache(this.#activeMachineSlug, { terminals: windows });
+		}
+	}
+
 	#applyTerminalSelection(windows: TerminalWindow[]): void {
 		if (
 			windows.length > 0 &&
@@ -7164,7 +7332,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 			try {
 				const res = await this.#callGuestWithWakeRecovery(machine, () =>
-					api.getThread(machine, threadId)
+					this.#openThread(machine, threadId)
 				);
 				if (navSeq !== this.#navSeq) return;
 				this.#wakingState = null;
@@ -7172,6 +7340,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				recordLastOpenThread(machine, threadId);
 				this.#setActiveThreadDetail(res.thread, false);
 				this.#upsertThreadSummary(extractSummary(res.thread));
+				void this.#fillThread(machine, threadId);
 				void listPromise;
 				this.#scheduleComposerAttachmentHydration();
 				void resourcesPromise;
@@ -7418,6 +7587,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 	): Promise<void> {
 		if (!machine || !threadId) return;
+		// A thread that is still being made is on screen and nowhere else: the address bar
+		// names it, and following that would ask the machine for it and lose the message.
+		if (
+			threadId.startsWith('opt-thr-') &&
+			threadId === this.#activeThreadId &&
+			machine === this.#activeMachineSlug
+		) {
+			return;
+		}
 		this.#pendingWakeSubmit = null;
 		this.#draftTargetGroupId = null;
 		// A thread takes the centre from the list of all goals, restoring its per-goal view mode (UX-1).
@@ -7540,6 +7718,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.#loadingThread = false;
 				}
 			}
+			// The copy for search can have older turns that the copy for opening lacks.
+			if (this.#activeThread?.turns.some((t) => t.stub)) void this.#showSavedWhole(machine, threadId);
 			void this.#loadMachineResources(machine);
 			return;
 		}
@@ -7605,7 +7785,15 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		const seq = ++this.#threadLoadSeq;
 		try {
-			const res = await api.getThread(machine, threadId);
+			const opening = this.#openThread(machine, threadId, (saved) => {
+				if (seq !== this.#threadLoadSeq || navSeq !== this.#navSeq || this.#activeThread?.light) return;
+				this.#setActiveThreadDetail(saved, true);
+				this.#loadingThread = false;
+			});
+			this.#opening = opening;
+			const res = await opening.finally(() => {
+				if (this.#opening === opening) this.#opening = undefined;
+			});
 			if (seq !== this.#threadLoadSeq || navSeq !== this.#navSeq) {
 				// Still keep cache warm for background-completed fetch.
 				workspaceThreadCache.setDetail(res.thread);
@@ -7624,6 +7812,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				workspaceThreadCache.setDetail(mergedThread);
 			}
 			this.#upsertThreadSummary(extractSummary(mergedThread));
+			void this.#fillThread(machine, threadId);
 
 			// Always sync effective worktree override and git state on thread switch,
 			// including switching from a feature worktree back to the default main checkout.
@@ -10678,6 +10867,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			// the latest titles and messages (DECISIONS I-2765).
 			if (this.#activeThread && this.#activeThread.machine === machine) {
 				workspaceThreadCache.setDetail(this.#activeThread, { persistPreview: true });
+				// Its long step text is still on the machine. A stop does not wait long for it.
+				await Promise.race([
+					this.#saveForSearch(machine, this.#activeThread.id).catch(() => {}),
+					new Promise((resolve) => setTimeout(resolve, 1500))
+				]);
 			}
 			workspaceThreadCache.flush();
 			await workspaceThreadCache.flushIndexDb().catch(() => {});
@@ -11115,9 +11309,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	/** Puts a window that was just opened, or found, in front. */
 	showTerminalWindow(win: TerminalWindow): void {
-		this.#terminals = this.#terminals.some((w) => w.id === win.id)
-			? this.#terminals.map((w) => (w.id === win.id ? { ...w, ...win } : w))
-			: [...this.#terminals, win];
+		this.#setTerminals(
+			this.#terminals.some((w) => w.id === win.id)
+				? this.#terminals.map((w) => (w.id === win.id ? { ...w, ...win } : w))
+				: [...this.#terminals, win]
+		);
 		this.#activeTerminalId = win.id;
 	}
 
@@ -11125,7 +11321,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	forgetTerminalWindow(windowId: string): void {
 		const at = this.#terminals.findIndex((w) => w.id === windowId);
 		if (at < 0) return;
-		this.#terminals = this.#terminals.filter((w) => w.id !== windowId);
+		this.#setTerminals(this.#terminals.filter((w) => w.id !== windowId));
 		if (this.#activeTerminalId === windowId) {
 			this.#activeTerminalId = (this.#terminals[at] ?? this.#terminals[at - 1])?.id ?? null;
 		}
@@ -11351,7 +11547,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#activeThreadId.startsWith('opt-thr-')) return;
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
-			const res = await api.getThread(this.#activeMachineSlug, this.#activeThreadId);
+			const res = await api.openThread(
+				this.#activeMachineSlug,
+				this.#activeThreadId,
+				this.#activeThread?.id === this.#activeThreadId ? this.#activeThread : undefined
+			);
 			if (res.thread.id === this.#activeThreadId && res.thread.machine === this.#activeMachineSlug) {
 				this.#flushPendingDeltas();
 				const mergedThread = this.#mergeFetchedThreadDetail(res.thread, this.#activeThread);
@@ -11366,6 +11566,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (changed) {
 					this.#notifyGuestFilesChanged(this.#activeMachineSlug);
 				}
+				void this.#fillThread(this.#activeMachineSlug, this.#activeThreadId);
 			}
 		} catch {
 			// Keep existing view until reconnect.
@@ -11375,6 +11576,324 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	async refreshSplitThread(): Promise<void> {
 		if (!this.#sideThread) return;
 		await this.refreshThread(this.#sideThread);
+	}
+
+	/** The copy of a thread that this page holds, on screen or in memory. */
+	#heldThread(machine: string, threadId: string): ThreadDetail | undefined {
+		const shown = this.getThreadDetail({ machine, threadId });
+		if (shown) return shown;
+		const cached = workspaceThreadCache.getDetail(machine, threadId);
+		return cached?.source === 'memory' ? cached.detail : undefined;
+	}
+
+	// Threads on their way, so a click joins the fetch that its hover began.
+	/* eslint-disable svelte/prefer-svelte-reactivity -- requests in flight, never drawn */
+	#openFlights = new Map<string, { updatedAt?: string; answer: Promise<{ thread: ThreadDetail }> }>();
+	#fillingThreads = new Set<string>();
+	#textFlights = new Map<string, Promise<boolean>>();
+	/* eslint-enable svelte/prefer-svelte-reactivity */
+	#wantedFrom: { key: string; idx: number } | undefined;
+	#opening: Promise<unknown> | undefined;
+	#prefetching = 0;
+
+	/**
+	 * Fetches a thread, building on the copy this browser has. `onSaved` gets a
+	 * copy that was on disk, before the machine answers.
+	 */
+	#openThread(
+		machine: string,
+		threadId: string,
+		onSaved?: (saved: ThreadDetail) => void,
+		ahead = false
+	): Promise<{ thread: ThreadDetail }> {
+		const key = `${machine}\0${threadId}`;
+		const updatedAt = this.#threads.find((t) => t.machine === machine && t.id === threadId)?.updated_at;
+		const flight = this.#openFlights.get(key);
+		// One that began before the lists came does not know the thread's time, and is as new.
+		if (flight && (flight.updatedAt === undefined || flight.updatedAt === updatedAt)) {
+			if (onSaved) {
+				void workspaceThreadCache.getOpenDetail(machine, threadId).then((c) => {
+					if (c && this.#openFlights.get(key) === flight) onSaved(c.detail);
+				});
+			}
+			return flight.answer;
+		}
+		let answered = false;
+		const answer = (async () => {
+			let base = this.#heldThread(machine, threadId);
+			if (!base?.light) {
+				// The disk answers in a few milliseconds or is busy. The machine is not kept
+				// waiting for a copy that may not be there; a late one is still shown. One that
+				// is there saves far more than the wait.
+				const patience = workspaceThreadCache.getDetail(machine, threadId) ? 300 : 25;
+				let asked = false;
+				const saved = workspaceThreadCache.getOpenDetail(machine, threadId).then((c) => {
+					if (c?.source === 'storage' && !answered) onSaved?.(c.detail);
+					return asked ? undefined : c?.detail;
+				});
+				base =
+					(await Promise.race([
+						saved,
+						new Promise<undefined>((resolve) => setTimeout(resolve, patience))
+					])) ?? base;
+				asked = true;
+			}
+			const res = await api.openThread(machine, threadId, base, ahead);
+			answered = true;
+			return res;
+		})();
+		const mine = { updatedAt, answer };
+		this.#openFlights.set(key, mine);
+		const landed = () => {
+			if (this.#openFlights.get(key) === mine) this.#openFlights.delete(key);
+		};
+		answer.then(landed, landed);
+		return answer;
+	}
+
+	/** Brings the older turns that the page wants, while the thread is on screen. */
+	async #fillThread(machine: string, threadId: string): Promise<void> {
+		const key = `${machine}\0${threadId}`;
+		if (this.#fillingThreads.has(key)) return;
+		this.#fillingThreads.add(key);
+		try {
+			for (;;) {
+				const cur = this.getThreadDetail({ machine, threadId });
+				if (!cur) return;
+				const wanted = this.#wantedFrom?.key === key ? this.#wantedFrom.idx : cur.turns.length;
+				const range = nextStubs(cur, Math.max(0, wanted - FILL_AHEAD));
+				if (!range) return;
+				const got = await api.getThreadTurns(machine, threadId, range[0], range[1], { light: true });
+				this.#flushPendingDeltas();
+				const now = this.getThreadDetail({ machine, threadId });
+				if (!now) return;
+				const whole = got.turns.length > 0 && got.from + got.turns.length === range[1];
+				const next = whole ? fillStubs(now, got.from, got.turns) : undefined;
+				// The thread was rewound or rerun meanwhile; what did that reads it again.
+				if (!next) return;
+				this.#putThreadDetail(next, { saveLater: true });
+			}
+		} catch {
+			// The next open, scroll or reconnect asks again.
+		} finally {
+			this.#fillingThreads.delete(key);
+		}
+	}
+
+	/** Puts a fuller copy of a thread wherever it is on screen. */
+	#putThreadDetail(next: ThreadDetail, opts?: { saveLater?: boolean }): void {
+		if (this.#activeThread?.id === next.id && this.#activeThread.machine === next.machine) {
+			if (opts?.saveLater) {
+				// Turns come one answer after another as a person scrolls up. Saving a long
+				// thread takes longer than drawing them, so it is saved once they stop.
+				this.#activeThread = preserveHydratedThreadDetail(next);
+				workspaceThreadCache.setDetail(this.#activeThread, { persistPreview: false });
+				clearTimeout(this.#fillSaveTimer);
+				this.#fillSaveTimer = setTimeout(() => {
+					const cur = this.getThreadDetail({ machine: next.machine, threadId: next.id });
+					if (cur) workspaceThreadCache.setDetail(cur);
+				}, 2500);
+			} else {
+				this.#setActiveThreadDetail(next, this.#activeThreadFromCache);
+			}
+		}
+		if (this.#splitThread?.id === next.id && this.#splitThread.machine === next.machine) {
+			this.#setSplitThreadDetail(next, false);
+		}
+	}
+
+	wantTurnsFrom(machine: string, threadId: string, turnIdx: number): void {
+		this.#wantedFrom = { key: `${machine}\0${threadId}`, idx: turnIdx };
+		void this.#fillThread(machine, threadId);
+	}
+
+	prefetchThread(machine: string, threadId: string): void {
+		if (!machine || !threadId || threadId.startsWith('opt-thr-') || this.#prefetching >= 3) return;
+		if (this.getThreadDetail({ machine, threadId })) return;
+		const machineObj = this.#machines.find((m) => m.slug === machine);
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) return;
+		const summary = this.#threads.find((t) => t.machine === machine && t.id === threadId);
+		if (summary && this.#heldThread(machine, threadId)?.updated_at === summary.updated_at) return;
+		this.#prefetching += 1;
+		void this.#openThread(machine, threadId, undefined, true)
+			.then((res) => {
+				// An open that joined this fetch has put its own, newer copy.
+				if (!this.getThreadDetail({ machine, threadId })) workspaceThreadCache.setDetail(res.thread);
+			})
+			.catch(() => {})
+			.finally(() => {
+				this.#prefetching -= 1;
+			});
+	}
+
+	loadStepText(
+		machine: string,
+		threadId: string,
+		turnId: string,
+		stepIds: readonly string[]
+	): Promise<boolean> {
+		const key = [machine, threadId, turnId, ...stepIds].join('\0');
+		const flight = this.#textFlights.get(key);
+		if (flight) return flight;
+		const load = (async () => {
+			let steps: ToolStep[];
+			if (this.#canAsk(machine)) {
+				steps = await api.getThreadSteps(machine, threadId, turnId, stepIds).catch(() => []);
+			} else {
+				const saved = await this.#savedWhole(machine, threadId);
+				steps = saved?.turns.find((t) => t.id === turnId)?.steps ?? [];
+			}
+			return this.#putStepText(machine, threadId, steps.map((step) => ({ turn_id: turnId, step })));
+		})().finally(() => this.#textFlights.delete(key));
+		this.#textFlights.set(key, load);
+		return load;
+	}
+
+	async loadFindText(
+		machine: string,
+		threadId: string,
+		query: string,
+		opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean },
+		signal: AbortSignal
+	): Promise<void> {
+		if (!this.#canAsk(machine)) return this.#showSavedWhole(machine, threadId);
+		try {
+			// All of the turns go in at once: find reads the page again at each change.
+			const cur = this.getThreadDetail({ machine, threadId });
+			let next = cur;
+			for (let range = next && nextStubs(next); next && range; range = next && nextStubs(next)) {
+				const got = await api.getThreadTurns(machine, threadId, range[0], range[1], { light: true, signal });
+				if (got.turns.length === 0) return;
+				next = fillStubs(next, got.from, got.turns);
+			}
+			if (next && next !== cur) this.#fillFrom(machine, threadId, next);
+			if (!query.trim()) return;
+			const found = await api.findThreadSteps(machine, threadId, query, opts, signal);
+			if (!signal.aborted) this.#putStepText(machine, threadId, found);
+		} catch {
+			// A broken pattern, or a query that a later one replaced: find says what it has.
+		}
+	}
+
+	/** Fills the stubs of the thread on screen from a fuller copy of it. */
+	#fillFrom(machine: string, threadId: string, fuller: ThreadDetail): void {
+		this.#flushPendingDeltas();
+		const now = this.getThreadDetail({ machine, threadId });
+		if (!now) return;
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup map
+		const byId = new Map(fuller.turns.map((t) => [t.id, t]));
+		this.#putThreadDetail({
+			...now,
+			turns: now.turns.map((t) => (t.stub ? (byId.get(t.id) ?? t) : t))
+		});
+	}
+
+	#canAsk(machine: string): boolean {
+		return (
+			!this.#usesCloudMachineSemantics() ||
+			isMachineReachable(this.#machines.find((m) => m.slug === machine))
+		);
+	}
+
+	/** The copy with step text that this device keeps for a machine that rests. */
+	async #savedWhole(machine: string, threadId: string): Promise<ThreadDetail | undefined> {
+		const archived = await workspaceHost.transport?.api
+			?.getArchivedThread?.(machine, threadId)
+			.catch(() => null);
+		return archived?.thread ?? (await workspaceThreadCache.getWholeDetail(machine, threadId));
+	}
+
+	async #showSavedWhole(machine: string, threadId: string): Promise<void> {
+		const saved = await this.#savedWhole(machine, threadId);
+		if (!saved) return;
+		this.#fillFrom(machine, threadId, saved);
+		this.#putStepText(
+			machine,
+			threadId,
+			saved.turns.flatMap((t) => t.steps.map((step) => ({ turn_id: t.id, step })))
+		);
+	}
+
+	#putStepText(machine: string, threadId: string, found: readonly api.FoundStep[]): boolean {
+		if (found.length === 0) return false;
+		this.#flushPendingDeltas();
+		const cur = this.getThreadDetail({ machine, threadId });
+		if (!cur) return false;
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup map
+		const byTurn = new Map<string, ToolStep[]>();
+		for (const f of found) {
+			const steps = byTurn.get(f.turn_id);
+			if (steps) steps.push(f.step);
+			else byTurn.set(f.turn_id, [f.step]);
+		}
+		let changed = false;
+		const turns = cur.turns.map((t) => {
+			const steps = byTurn.get(t.id);
+			const next = steps ? withTurnText(t, { ...t, steps }) : t;
+			if (next !== t) changed = true;
+			return next;
+		});
+		if (changed) this.#putThreadDetail({ ...cur, turns });
+		return changed;
+	}
+
+	#searchSaveTimer: ReturnType<typeof setTimeout> | undefined;
+	#fillSaveTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/** Saves the thread on screen for search, once it has been at rest for a while. */
+	#scheduleSaveForSearch(detail: ThreadDetail): void {
+		if (!isBrowser() || !this.#usesCloudMachineSemantics() || detail.status === 'working') return;
+		clearTimeout(this.#searchSaveTimer);
+		const { machine, id } = detail;
+		this.#searchSaveTimer = setTimeout(() => {
+			void this.#saveForSearch(machine, id).catch(() => {});
+		}, 8000);
+	}
+
+	/**
+	 * Saves a thread with all of its text, which search on a resting machine reads
+	 * (DECISIONS I-2765). Only the turns that the saved copy lacks are fetched.
+	 */
+	async #saveForSearch(machine: string, threadId: string, signal?: AbortSignal): Promise<void> {
+		if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+		if (!isMachineReachable(this.#machines.find((m) => m.slug === machine))) return;
+		const cur = this.#heldThread(machine, threadId) ??
+			(await workspaceThreadCache.getOpenDetail(machine, threadId))?.detail;
+		// Repose Desktop saves what passes through it, so there the thread passes whole.
+		if (!cur?.light || workspaceHost.transport?.api?.getArchivedThread) {
+			const wanted = Date.parse(cur?.updated_at ?? '') || Infinity;
+			const archive = await workspaceHost.transport?.api?.getArchiveIndex?.(machine, signal).catch(() => null);
+			if ((archive?.[threadId] ?? -1) >= wanted || (cur?.light?.bytes ?? 0) > ARCHIVE_BYTES) return;
+			workspaceThreadCache.saveWhole((await api.getThread(machine, threadId, signal)).thread);
+			return;
+		}
+		const saved = await workspaceThreadCache.getWholeDetail(machine, threadId);
+		if (saved?.updated_at === cur.updated_at) return;
+		// The last saved turn may have been running still.
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup map
+		const had = new Map((saved?.turns ?? []).slice(0, -1).map((t) => [t.id, t]));
+		const first = Math.max(0, cur.turns.length - SEARCH_TURNS);
+		const turns: Turn[] = [];
+		let room = SEARCH_BYTES;
+		for (let i = cur.turns.length - 1; i >= first; i -= 1) {
+			const t = cur.turns[i];
+			const size = leftOut(t.steps);
+			room -= size;
+			// Past the budget, search on a resting machine has the words and not the output.
+			if (size === 0 || room < 0) {
+				if (!t.stub) turns.unshift(t);
+				continue;
+			}
+			const known = had.get(t.id);
+			if (known && isWhole({ ...cur, turns: [known] })) {
+				turns.unshift(known);
+				continue;
+			}
+			const got = await api.getThreadTurns(machine, threadId, i, i + 1, { signal });
+			if (signal?.aborted || got.turns[0]?.id !== t.id) return;
+			turns.unshift(got.turns[0]);
+		}
+		workspaceThreadCache.saveWhole({ ...cur, turns, light: undefined });
 	}
 
 	async refreshThread(target?: ThreadTarget): Promise<void> {
@@ -11387,7 +11906,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const machineObj = this.#machines.find((m) => m.slug === machine);
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) return;
 		try {
-			const res = await api.getThread(machine, threadId);
+			const res = await api.openThread(machine, threadId, this.#heldThread(machine, threadId));
 			this.#flushPendingDeltas();
 			let appliedToSlot = false;
 			if (
@@ -11430,6 +11949,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (!appliedToSlot) {
 				workspaceThreadCache.setDetail(res.thread);
 				this.#upsertThreadSummary(extractSummary(res.thread));
+			} else {
+				void this.#fillThread(machine, threadId);
 			}
 		} catch {
 			// Keep existing view until reconnect.
@@ -11548,16 +12069,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!this.#activeMachineSlug) return;
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(this.activeMachine)) return;
 		try {
-			const res = await api.getTerminals(this.#activeMachineSlug);
-			this.#terminals = res.windows;
-			if (
-				res.windows.length > 0 &&
-				(!this.#activeTerminalId ||
-					!res.windows.some((w) => w.id === this.#activeTerminalId))
-			) {
-				this.#activeTerminalId =
-					res.windows.find((w) => w.active)?.id ?? res.windows[0].id;
-			}
+			const machine = this.#activeMachineSlug;
+			const res = await api.getTerminals(machine);
+			if (machine !== this.#activeMachineSlug) return;
+			this.#setTerminals(res.windows);
+			this.#applyTerminalSelection(res.windows);
 		} catch (err) {
 			this.#noteGuestError(this.#activeMachineSlug, err);
 		}

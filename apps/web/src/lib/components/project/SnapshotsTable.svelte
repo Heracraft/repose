@@ -7,6 +7,7 @@
 <script lang="ts">
 	import Dialog from '$lib/components/Dialog.svelte';
 	import { bytes, clockTime, dateTime, relativeTime, timeUntil } from '$lib/format';
+	import { checkProjectName, savedAsPreview } from '$lib/names';
 	import type { Project, Snapshot } from '$lib/api/types';
 
 	let {
@@ -49,8 +50,12 @@
 	let openId = $state<string | undefined>(undefined);
 	let newName = $state('');
 	let newError = $state<string | undefined>(undefined);
+	let newNameField = $state<HTMLInputElement | undefined>(undefined);
 	let overWord = $state('');
 	let kind = $state<'over' | 'new' | undefined>(undefined);
+
+	let newNameCheck = $derived(checkProjectName(newName));
+	let newNameSavedAs = $derived(savedAsPreview(newName, newNameCheck));
 
 	let shown = $derived(all ? snapshots : snapshots.slice(0, SNAPSHOTS_SHOWN));
 	let openSnap = $derived(openId ? snapshots.find((s) => s.id === openId) : undefined);
@@ -232,8 +237,14 @@
 					class="restore-block"
 					onsubmit={(e) => {
 						e.preventDefault();
-						const clean = newName.trim();
-						if (clean && !busy) void restore(openSnap.id, clean);
+						if (busy) return;
+						const checked = checkProjectName(newName);
+						if (checked.error) {
+							newError = checked.error;
+							newNameField?.focus();
+							return;
+						}
+						void restore(openSnap.id, checked.value);
 					}}
 				>
 					<h3 class="restore-h">Restore as a new project</h3>
@@ -247,10 +258,23 @@
 							autocomplete="off"
 							spellcheck="false"
 							data-autofocus
+							bind:this={newNameField}
 							bind:value={newName}
+							oninput={() => (newError = undefined)}
 							aria-invalid={newError ? 'true' : undefined}
+							aria-describedby={newError
+								? 'snap-new-name-error'
+								: newNameSavedAs
+									? 'snap-new-name-saved'
+									: undefined}
 						/>
-						{#if newError}<p class="hk-field-error" role="alert">{newError}</p>{/if}
+						{#if newError}
+							<p id="snap-new-name-error" class="hk-field-error" role="alert">{newError}</p>
+						{:else if newNameSavedAs}
+							<p id="snap-new-name-saved" class="hk-field-help">
+								Saved as <span class="hk-mono">{newNameSavedAs}</span>
+							</p>
+						{/if}
 					</div>
 					<div>
 						<button
@@ -448,6 +472,9 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.375rem;
+	}
+	.restore-field .hk-field-help {
+		margin: 0;
 	}
 	.restore-over {
 		display: flex;

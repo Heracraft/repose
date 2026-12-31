@@ -163,6 +163,7 @@ func (u *Updater) Start() error {
 			u.say("port", "err", err)
 		}
 	}
+	u.PruneAgentsForBase()
 	u.say("started", "on", want, "phase", s.Phase, "paths", len(paths))
 	if slices.ContainsFunc(paths, func(p string) bool { return strings.Contains(p, "/systemd/") }) {
 		return u.Sys.Ctl(ctlLimit, "daemon-reload")

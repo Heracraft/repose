@@ -59,6 +59,12 @@ func titleScratchDir() string {
 // buildTitleCommand builds a stripped, zero-MCP, zero-hook, minimal-effort
 // one-shot CLI invocation for thread title generation.
 func buildTitleCommand(spec asideRunSpec) asideInvocation {
+	return buildStrippedCommand(spec, titleSystemPrompt)
+}
+
+// buildStrippedCommand is buildTitleCommand with the caller's system prompt.
+// Only Claude and Pi take one; the others read the rules in spec.Prompt.
+func buildStrippedCommand(spec asideRunSpec, systemPrompt string) asideInvocation {
 	agent := normalizeAsideAgent(spec.Agent)
 	if agent == "" {
 		agent = AgentClaude
@@ -76,7 +82,7 @@ func buildTitleCommand(spec asideRunSpec) asideInvocation {
 			"--setting-sources", "",
 			"--no-chrome",
 			"--effort", "low",
-			"--system-prompt", titleSystemPrompt,
+			"--system-prompt", systemPrompt,
 			"--output-format", "json",
 		}
 		if isSafeModelArg(model) {
@@ -150,7 +156,7 @@ func buildTitleCommand(spec asideRunSpec) asideInvocation {
 			"--no-mcp",
 			"--thinking", "off",
 			"--mode", "text",
-			"--system-prompt", titleSystemPrompt,
+			"--system-prompt", systemPrompt,
 		}
 		if isSafeModelArg(model) {
 			if prov, mod, ok := strings.Cut(model, "/"); ok {
@@ -172,7 +178,11 @@ func buildTitleCommand(spec asideRunSpec) asideInvocation {
 // execTitleCLI executes a stripped one-shot CLI call for title generation inside
 // titleScratchDir() so the agent never loads repository files, hooks, or MCP servers.
 func execTitleCLI(ctx context.Context, spec asideRunSpec, lookPath func(string) (string, error)) (asideExecResult, error) {
-	inv := buildTitleCommand(spec)
+	return execStrippedCLI(ctx, spec, titleSystemPrompt, lookPath)
+}
+
+func execStrippedCLI(ctx context.Context, spec asideRunSpec, systemPrompt string, lookPath func(string) (string, error)) (asideExecResult, error) {
+	inv := buildStrippedCommand(spec, systemPrompt)
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
@@ -272,9 +282,12 @@ type warmTitleWorker interface {
 // stream-json or Antigravity ACP) for fast thread title generation. Idle workers
 // are reaped automatically, recycled after a bounded number of turns, and never
 // block concurrent title requests (which fall back to stripped one-shot CLI).
+// The thread finder has a pool of its own, with its own system prompt.
 type titleWorkerPool struct {
-	idleTimeout time.Duration
-	lookPath    func(string) (string, error)
+	idleTimeout    time.Duration
+	systemPrompt   string
+	maxClaudeTurns int
+	lookPath       func(string) (string, error)
 
 	mu        sync.Mutex
 	closed    bool
@@ -290,8 +303,10 @@ type titleWorkerPool struct {
 
 func newTitleWorkerPool() *titleWorkerPool {
 	return &titleWorkerPool{
-		idleTimeout: titleWorkerIdleTimeout,
-		lookPath:    exec.LookPath,
+		idleTimeout:    titleWorkerIdleTimeout,
+		systemPrompt:   titleSystemPrompt,
+		maxClaudeTurns: maxClaudeTitleWorkerTurns,
+		lookPath:       exec.LookPath,
 	}
 }
 
@@ -390,7 +405,7 @@ func (p *titleWorkerPool) Run(ctx context.Context, spec asideRunSpec) (asideExec
 	if w == nil {
 		switch agent {
 		case AgentClaude:
-			w, startErr = startClaudeTitleWorker(model, homeDir, lookPath)
+			w, startErr = startClaudeTitleWorker(model, homeDir, p.systemPrompt, lookPath)
 		case AgentAgy:
 			w, startErr = startAgyTitleWorker(ctx, homeDir, lookPath)
 		}
@@ -413,7 +428,7 @@ func (p *titleWorkerPool) Run(ctx context.Context, spec asideRunSpec) (asideExec
 		p.homeDir = homeDir
 		p.turns = 0
 		if agent == AgentClaude {
-			p.maxTurns = maxClaudeTitleWorkerTurns
+			p.maxTurns = p.maxClaudeTurns
 		} else {
 			p.maxTurns = maxAgyTitleWorkerTurns
 		}
@@ -498,7 +513,7 @@ type claudeTitleResult struct {
 	err   error
 }
 
-func startClaudeTitleWorker(model, homeDir string, lookPath func(string) (string, error)) (*claudeTitleWorker, error) {
+func startClaudeTitleWorker(model, homeDir, systemPrompt string, lookPath func(string) (string, error)) (*claudeTitleWorker, error) {
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
@@ -518,7 +533,7 @@ func startClaudeTitleWorker(model, homeDir string, lookPath func(string) (string
 		"--setting-sources", "",
 		"--no-chrome",
 		"--effort", "low",
-		"--system-prompt", titleSystemPrompt,
+		"--system-prompt", systemPrompt,
 	}
 	if isSafeModelArg(model) {
 		args = append(args, "--model", model)
@@ -716,12 +731,12 @@ type agyTitleWorker struct {
 	nextID  atomic.Int64
 	writeMu sync.Mutex
 
-	mu         sync.Mutex
-	closed     bool
-	pending    map[int64]chan agyTitleRPCResp
-	activeSID  string
-	chunkBuf   strings.Builder
-	canClose   bool
+	mu        sync.Mutex
+	closed    bool
+	pending   map[int64]chan agyTitleRPCResp
+	activeSID string
+	chunkBuf  strings.Builder
+	canClose  bool
 }
 
 type agyTitleRPCResp struct {

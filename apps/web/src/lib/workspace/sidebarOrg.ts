@@ -1,6 +1,7 @@
 import { wakeWords, type WakeTier } from '$lib/frozen';
 import { isCompacting } from './compaction';
 import { isPromptDerivedGoalTitle, isUsableGoalLeadTitle } from './goals';
+import { matchThreadQuery } from './threadMatch';
 import { heldRow } from './usageLimits';
 import type {
 	Goal,
@@ -1088,25 +1089,10 @@ export function railPositionForDrop(
 export function matchesThreadSearch(
 	thread: ThreadSummary,
 	rawQuery: string,
-	groupName?: string
+	groupName?: string,
+	editedFiles?: readonly string[]
 ): boolean {
-	const query = rawQuery.trim().toLowerCase();
-	if (!query) return true;
-	const haystack = [
-		thread.title,
-		thread.machine,
-		thread.branch,
-		thread.worktree,
-		thread.agent,
-		thread.model,
-		thread.subagent_role,
-		thread.status_line,
-		groupName
-	]
-		.filter(Boolean)
-		.join(' ')
-		.toLowerCase();
-	return haystack.includes(query);
+	return matchThreadQuery(thread, rawQuery, { groupName, editedFiles }).matched;
 }
 
 export function formatRepoBreadcrumb(path?: string): string {
@@ -1173,8 +1159,7 @@ export function buildGroupsView(
 	groups: ThreadGroup[],
 	openThreads: ThreadSummary[],
 	query: string,
-	statusCtx: StatusContext,
-	extraMatch?: (thread: ThreadSummary, query: string, groupName?: string) => boolean
+	statusCtx: StatusContext
 ): {
 	sections: GroupSection[];
 	ungrouped: ThreadSummary[];
@@ -1200,11 +1185,7 @@ export function buildGroupsView(
 			}
 		}
 		const filteredMembers = trimmedQuery
-			? members.filter(
-					(t) =>
-						matchesThreadSearch(t, trimmedQuery, group.name) ||
-						Boolean(extraMatch?.(t, trimmedQuery, group.name))
-				)
+			? members.filter((t) => matchesThreadSearch(t, trimmedQuery, group.name))
 			: members;
 		const groupNameMatches = trimmedQuery ? group.name.toLowerCase().includes(trimmedQuery) : true;
 		if (trimmedQuery && filteredMembers.length === 0 && !groupNameMatches) {
@@ -1220,9 +1201,7 @@ export function buildGroupsView(
 
 	const ungroupedRaw = openThreads.filter((t) => !assigned.has(threadKeyOf(t)));
 	const ungroupedFiltered = trimmedQuery
-		? ungroupedRaw.filter(
-				(t) => matchesThreadSearch(t, trimmedQuery) || Boolean(extraMatch?.(t, trimmedQuery))
-			)
+		? ungroupedRaw.filter((t) => matchesThreadSearch(t, trimmedQuery))
 		: ungroupedRaw;
 
 	return {
@@ -1239,14 +1218,11 @@ export interface RecentShelves {
 
 export function buildRecentShelves(
 	allThreads: ThreadSummary[],
-	query: string,
-	extraMatch?: (thread: ThreadSummary, query: string) => boolean
+	query: string
 ): RecentShelves {
 	const trimmedQuery = query.trim();
 	const filtered = trimmedQuery
-		? allThreads.filter(
-				(t) => matchesThreadSearch(t, trimmedQuery) || Boolean(extraMatch?.(t, trimmedQuery))
-			)
+		? allThreads.filter((t) => matchesThreadSearch(t, trimmedQuery))
 		: allThreads;
 
 	const pinned: ThreadSummary[] = [];
@@ -1389,6 +1365,7 @@ export type SidebarNodeKind =
 	| 'group-header'
 	| 'shelf-header'
 	| 'thread'
+	| 'search-hit'
 	| 'approval';
 
 export interface SidebarNavNode {

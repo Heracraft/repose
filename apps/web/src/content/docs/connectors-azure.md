@@ -1,5 +1,6 @@
 ---
 title: Azure connector
+search_title: Scoped Azure access for Claude Code without stored keys
 description: Let agents use Azure as identities in your own tenant. No Azure secret is stored anywhere, and no Entra token enters the machine.
 section: Using repose
 parent: connectors

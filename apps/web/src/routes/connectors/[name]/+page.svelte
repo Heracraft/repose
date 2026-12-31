@@ -31,6 +31,7 @@
 	import { clock } from '$lib/clock.svelte';
 	import { title } from '$lib/title';
 	import { focusAfterRender } from '$lib/focus';
+	import { checkConnectorName, savedAsPreview } from '$lib/names';
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
@@ -63,6 +64,9 @@
 	let newName = $state('');
 	let renameSaving = $state(false);
 	let renameError = $state<string | undefined>(undefined);
+	let renameField = $state<HTMLInputElement | undefined>(undefined);
+	let renameCheck = $derived(checkConnectorName(newName));
+	let renameSavedAs = $derived(savedAsPreview(newName, renameCheck));
 
 	let replacing = $state(false);
 	let newToken = $state('');
@@ -324,10 +328,16 @@
 
 	async function rename() {
 		if (!c || renameSaving) return;
+		const checked = checkConnectorName(newName);
+		if (checked.error) {
+			renameError = checked.error;
+			renameField?.focus();
+			return;
+		}
 		renameSaving = true;
 		renameError = undefined;
 		try {
-			const r = await patchConnector(c.name, { name: newName.trim() });
+			const r = await patchConnector(c.name, { name: checked.value });
 			renaming = false;
 			await goto(resolve('/connectors/[name]', { name: r.name }), { replaceState: true });
 			c = r;
@@ -1836,7 +1846,9 @@
 			<input
 				id="cn-rename"
 				class="hk-input mono"
+				bind:this={renameField}
 				bind:value={newName}
+				oninput={() => (renameError = undefined)}
 				autocomplete="off"
 				spellcheck="false"
 				data-autofocus
@@ -1844,9 +1856,16 @@
 				data-1p-ignore
 				data-lpignore="true"
 				data-form-type="other"
+				aria-invalid={renameError ? 'true' : undefined}
+				aria-describedby={renameError ? 'cn-rename-error' : 'cn-rename-help'}
 			/>
-			<p class="hk-field-help">Agents see this name.</p>
-			{#if renameError}<p class="hk-field-error" role="alert">{renameError}</p>{/if}
+			<p class="hk-field-help" id="cn-rename-help">
+				{#if renameSavedAs}Saved as <span class="hk-mono">{renameSavedAs}</span>. {/if}Agents see
+				this name.
+			</p>
+			{#if renameError}<p id="cn-rename-error" class="hk-field-error" role="alert">
+					{renameError}
+				</p>{/if}
 		</div>
 	</Dialog>
 
@@ -2248,6 +2267,8 @@
 	}
 	.step-body {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		gap: var(--hk-s3);
 	}
 	.step-lead,
@@ -2266,6 +2287,7 @@
 	}
 	.arns {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--hk-s2);
 	}
 	.arns .hk-input {
@@ -2307,6 +2329,7 @@
 	}
 	.azure-controls {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--hk-s2);
 		margin-bottom: var(--hk-s5);
 	}

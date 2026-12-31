@@ -1,5 +1,6 @@
 ---
 title: Troubleshooting
+search_title: Fix repose login, sync and SSH problems
 description: The problems you're most likely to hit and what fixes each one.
 section: Reference
 order: 41

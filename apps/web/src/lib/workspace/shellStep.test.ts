@@ -107,7 +107,7 @@ describe('a ! command beside a turn that streams', () => {
 				});
 			}
 			if (url.endsWith('/threads')) return json({ threads: [summary] });
-			if (url.endsWith('/threads/t1')) {
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) {
 				const thread: ThreadDetail = {
 					...summary,
 					turns: [turn()],
@@ -226,7 +226,7 @@ describe('a ! command on a daemon from before by_user', () => {
 				});
 			}
 			if (url.endsWith('/threads')) return json({ threads: [summary] });
-			if (url.endsWith('/threads/t1')) {
+			if (/\/threads\/t1(\?view=light\S*)?$/.test(url)) {
 				return json({ thread: { ...summary, turns: [turn()], queue: [], pending_approvals: [] } });
 			}
 			return json({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [] });

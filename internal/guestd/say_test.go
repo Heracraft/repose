@@ -104,6 +104,37 @@ func TestSayWithNoAgentIsNotFound(t *testing.T) {
 	}
 }
 
+// I-2782: a working headless trigger run is wired from triggers.HeadlessRuns
+// into watcher.Say, refusing SayToAgent with headless_trigger instead of
+// not_found.
+func TestSayWhileHeadlessTriggerWorkingIsHeadlessTrigger(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.runner.Match["#{window_id}\t#{pid}"] = sysdep.RunResult{Stdout: []byte("@2\t4242\t1763362800\tt-ops-worker\n")}
+	})
+	if err := h.srv.project.Setup(t.Context(), &guestdv1.SetupProject{ProjectSlug: "ops-worker"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(h.paths.RunDir(), "triggers")
+	mustMkdir(t, dir)
+	mustWrite(t, filepath.Join(dir, "0199bbbb-0000-7000-8000-00000000002e"),
+		`{"trigger":"ops-worker","window":"t-ops-worker","source":"hand","started_unix":1,"timeout_s":3600,"headless":true}`)
+	h.srv.triggers.Reconcile(t.Context())
+	if got := h.srv.triggers.HeadlessRuns(); got["t-ops-worker"] != "ops-worker" {
+		t.Fatalf("HeadlessRuns = %v, want t-ops-worker -> ops-worker", got)
+	}
+	h.srv.watcher.Refresh(t.Context())
+
+	resp := h.do(t, &guestdv1.Request{Req: &guestdv1.Request_SayToAgent{SayToAgent: &guestdv1.SayToAgent{
+		SayId: "0199aaaa-0000-7000-8000-00000000001e", Text: "check in", Sender: "heracraft", FromOwner: true,
+	}}})
+	if resp.GetOk() || resp.GetError().GetCode() != "headless_trigger" {
+		t.Fatalf("resp = %+v, want headless_trigger", resp)
+	}
+	if !strings.Contains(resp.GetError().GetMessage(), "ops-worker") {
+		t.Fatalf("error message = %q, want ops-worker", resp.GetError().GetMessage())
+	}
+}
+
 // writeSayProcs gives the harness a claude whose pane pid is 101, which
 // is what makes the window an agent window.
 func writeSayProcs(t *testing.T, h *harness) {

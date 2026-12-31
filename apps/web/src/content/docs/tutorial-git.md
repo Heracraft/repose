@@ -1,5 +1,6 @@
 ---
 title: Git with repose
+search_title: Get a remote agent's commits back with git fetch
 description: Your checkout goes up as it is, uncommitted work included. The agent's commits come back with git fetch.
 section: Tutorials
 order: 20

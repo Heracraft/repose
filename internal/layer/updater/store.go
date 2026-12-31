@@ -33,6 +33,8 @@ type Updater struct {
 	Arch string
 	Sys  System
 	Now  func() time.Time
+	// WorkspaceSocket overrides /run/repose/workspace/workspace.sock in tests.
+	WorkspaceSocket string
 	// Tick is how long one step of a wait takes. Waits count steps and
 	// never the clock: a machine that sleeps in the middle loses one step.
 	Tick time.Duration

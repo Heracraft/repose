@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # check-linux-tarball.sh: refuses a portable Linux tarball that an installed
-# Repose Desktop could not take over the air (DECISIONS I-2630).
+# Repose Desktop could not take over the air (DECISIONS I-2630) or that is
+# missing critical Electron/sidecar/renderer runtime files (DECISIONS I-2772).
 #
 # Usage: check-linux-tarball.sh <repose-desktop-linux-ARCH.tar.gz>
 set -euo pipefail
@@ -22,9 +23,32 @@ if [ -n "${ASAR_PATHS}" ]; then
   exit 1
 fi
 
-# default_app.asar was Electron's fallback app. Without it, a tarball that lost
-# resources/app starts nothing.
-if ! grep -qx 'repose-desktop/resources/app/package.json' <<<"${LISTING}"; then
-  echo "check-linux-tarball: ${TARBALL} has no repose-desktop/resources/app/package.json, so Electron has no app to start" >&2
+REQUIRED_ENTRIES=(
+  "repose-desktop/repose-desktop"
+  "repose-desktop/repose-desktop-bin"
+  "repose-desktop/libffmpeg.so"
+  "repose-desktop/icudtl.dat"
+  "repose-desktop/resources.pak"
+  "repose-desktop/resources/app/package.json"
+  "repose-desktop/resources/app/dist/main/index.js"
+  "repose-desktop/resources/app/dist/preload/index.js"
+  "repose-desktop/resources/app/dist/renderer/index.html"
+  "repose-desktop/resources/bin/repose-desktopd"
+)
+
+MISSING=()
+for entry in "${REQUIRED_ENTRIES[@]}"; do
+  if ! grep -qxF "${entry}" <<<"${LISTING}"; then
+    MISSING+=("${entry}")
+  fi
+done
+
+if [ "${#MISSING[@]}" -gt 0 ]; then
+  {
+    echo "check-linux-tarball: ${TARBALL} is missing required runtime files:"
+    for entry in "${MISSING[@]}"; do
+      echo "  - ${entry}"
+    done
+  } >&2
   exit 1
 fi

@@ -1,5 +1,6 @@
 ---
 title: Cloudflare connector
+search_title: Cloudflare access for Claude Code with expiring tokens
 description: Let agents use Cloudflare with a token repose makes for each grant, narrowed to its scope, kept outside the machine and deleted when the grant ends.
 section: Using repose
 parent: connectors

@@ -7,7 +7,7 @@
 	import { PLANS } from '$lib/plans';
 	import PlanCells from './PlanCells.svelte';
 	import ShareMeta from './ShareMeta.svelte';
-	import { docJsonLd } from '$lib/seo';
+	import { docJsonLd, docPageTitle } from '$lib/seo';
 
 	let { doc }: { doc: Doc } = $props();
 
@@ -226,7 +226,7 @@
 		return slug === 'index' ? resolve('/docs') : resolve('/docs/[slug]', { slug });
 	}
 	let markdown = $derived(resolve('/docs/[slug].md', { slug: doc.slug }));
-	let pageTitle = $derived(doc.slug === 'index' ? 'repose docs' : `${doc.title} · repose docs`);
+	let pageTitle = $derived(docPageTitle(doc));
 </script>
 
 <!-- eslint-disable svelte/no-navigation-without-resolve -- every internal href here comes from href() or resolve() -->

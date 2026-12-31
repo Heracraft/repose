@@ -32,16 +32,29 @@
 		oneLine?: boolean;
 	} = $props();
 	const narrow = $derived(new MediaQuery(`max-width: ${labelFrom - 0.02}px`));
+	let lineEl = $state<HTMLPreElement | undefined>(undefined);
 
 	/** A line scrolled to its end shows its last characters unfaded. */
 	function markEnd(e: Event) {
 		const el = e.currentTarget as HTMLElement;
 		el.dataset.end = String(el.scrollLeft + el.clientWidth >= el.scrollWidth - 1);
 	}
+
+	// Re-measure when the command text changes dynamically (e.g. host name typed into a command).
+	$effect(() => {
+		void command;
+		const el = lineEl;
+		if (!el) return;
+		const scrolls = el.scrollWidth > el.clientWidth;
+		el.dataset.scrolls = scrolls ? 'true' : 'false';
+		el.dataset.end = String(!scrolls || el.scrollLeft + el.clientWidth >= el.scrollWidth - 1);
+		if (scrolls) el.tabIndex = 0;
+		else el.removeAttribute('tabindex');
+	});
 </script>
 
 <div class="code-copy" class:one-line={oneLine}>
-	<pre class="line" use:tabStopWhenScrolls onscroll={markEnd}>{#if prompt}<span
+	<pre class="line" bind:this={lineEl} use:tabStopWhenScrolls onscroll={markEnd}>{#if prompt}<span
 				class="prompt"
 				aria-hidden="true">$&nbsp;</span
 			>{/if}{command}</pre>
@@ -61,6 +74,7 @@
 		display: flex;
 		align-items: center;
 		gap: 0.5rem;
+		box-sizing: border-box;
 		width: fit-content;
 		min-width: min(100%, 20rem);
 		max-width: min(100%, 40rem);

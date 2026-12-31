@@ -770,6 +770,8 @@ export interface TriggerRun {
 	trigger: string;
 	source: 'route' | 'clock' | 'hand';
 	state: 'queued' | 'working' | 'done' | 'failed' | 'timeout' | 'skipped';
+	/** Whether this run uses the agent's headless one-shot form (I-2782). */
+	headless?: boolean;
 	reason?: string;
 	summary?: string;
 	/** The agent's `--link URL --label TEXT` (I-931), as an event's. */

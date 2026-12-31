@@ -58,6 +58,14 @@ export function sayRefusal(err: unknown): SayProblem | undefined {
 					text: 'The agent is waiting on a dialog in its terminal, so the message was not typed.'
 				}
 			);
+		case 'headless_trigger':
+			// The machine's sentence names the working headless trigger run
+			// and carries no CLI flags (I-2782).
+			return (
+				machineProblem(err.message) ?? {
+					text: 'A headless trigger is running and takes no messages.'
+				}
+			);
 		default:
 			return undefined;
 	}
@@ -72,9 +80,10 @@ export function sayRefusal(err: unknown): SayProblem | undefined {
 export function failedProblem(s: { reason?: string; detail?: string }): SayProblem | undefined {
 	switch (s.reason) {
 		case 'at_dialog':
+		case 'headless_trigger':
 		case 'not_prompted':
-			// The machine's sentence: a dialog, a closed window, a later
-			// message, tmux refusing; none names a flag.
+			// The machine's sentence: a dialog, a working headless trigger,
+			// a closed window, a later message, tmux refusing; none names a flag.
 			return machineProblem(s.detail);
 		case 'no_agent':
 			if (RUNS_OUTSIDE.test(s.detail ?? '')) return machineProblem(s.detail);

@@ -41,6 +41,10 @@ const (
 	cloudAutoFwdBackoffBase      = 5 * time.Second
 	cloudAutoFwdBackoffMax       = 60 * time.Second
 	cloudAutoFwdMaxRetries       = 5
+	// cloudSSHRateLimitCooldown pauses background SSH auto-connect and
+	// workspace SSH tunnel warmup across all machines after any SSH attempt
+	// receives a gateway pre-auth ban/rate-limit refusal (DECISIONS I-2775).
+	cloudSSHRateLimitCooldown    = 60 * time.Second
 	cloudWSReadHeaderTimeout     = 12 * time.Second
 	cloudWSWriteHeaderTimeout    = 45 * time.Second
 	cloudSSEHeaderTimeout        = 15 * time.Second
@@ -133,10 +137,10 @@ type desktopForwarder interface {
 }
 
 type cloudMachineRuntime struct {
-	slug            string
-	target          cli.SSHTarget
-	lastMasterCheck time.Time
-	autoEnabled     bool
+	slug              string
+	target            cli.SSHTarget
+	lastMasterCheck   time.Time
+	autoEnabled       bool
 	forwarder         desktopForwarder
 	reverser          *cli.DesktopReverseManager
 	bridge            *cli.DesktopBridgeSession
@@ -146,9 +150,9 @@ type cloudMachineRuntime struct {
 	bridgePending     *BridgeStatus
 	bridgeStopDone    <-chan struct{}
 	browserActive     bool
-	browserMode     string // "ssh_vnc" | "gateway_ticket"
-	vncPassword     string // never logged or serialized
-	viewers         atomic.Int64
+	browserMode       string // "ssh_vnc" | "gateway_ticket"
+	vncPassword       string // never logged or serialized
+	viewers           atomic.Int64
 
 	// Lazy SSH-native Workspace tunnel and bounded failure backoff.
 	wsTunnel    *wsSSHTunnel
@@ -222,12 +226,13 @@ type cloudBackend struct {
 
 	// mu protects per-machine runtime handles and tunnel caches; it is NEVER
 	// held across network, SSH, subprocess, or EventHub calls.
-	mu           sync.RWMutex
-	runtimes     map[string]*cloudMachineRuntime // keyed by slug
-	autoDisabled map[string]bool                 // explicit user opt-outs (default is ON)
-	forwards     map[string][]ForwardTunnel      // slug -> cached forward entries
-	reverses     map[string][]ReverseTunnel      // slug -> cached reverse entries
-	pids         map[string]int                  // slug -> ControlMaster PID
+	mu                sync.RWMutex
+	runtimes          map[string]*cloudMachineRuntime // keyed by slug
+	autoDisabled      map[string]bool                 // explicit user opt-outs (default is ON)
+	forwards          map[string][]ForwardTunnel      // slug -> cached forward entries
+	reverses          map[string][]ReverseTunnel      // slug -> cached reverse entries
+	pids              map[string]int                  // slug -> ControlMaster PID
+	sshRateLimitUntil time.Time                       // shared gateway ban cooldown across all machines (I-2775)
 
 	// bgSSHGate bounds concurrent SSH ControlMaster handshakes across multiple
 	// running machines (while internal/cli/cert.go's sshConfigMu serializes
@@ -260,9 +265,10 @@ type cloudBackend struct {
 	stopGuestDesktopFn  func(ctx context.Context, t cli.SSHTarget) error
 	dialGuestVNCMuxFn   func(ctx context.Context, t cli.SSHTarget, sockDir string) (net.Conn, func(), error)
 	newForwarderFn      func(target cli.SSHTarget, slug string, onChange func([]cli.DesktopForwardEntry, int)) desktopForwarder
-	autoFwdBackoffMin   time.Duration
-	wsBackoffDurations  []time.Duration
-	wsReapInterval      time.Duration
+	autoFwdBackoffMin    time.Duration
+	sshRateLimitCooldown time.Duration
+	wsBackoffDurations   []time.Duration
+	wsReapInterval       time.Duration
 	wsIdleTTL           time.Duration
 	wsIdleTTLNoAutoFwd  time.Duration
 
@@ -670,20 +676,49 @@ func (c *cloudBackend) refreshMeAsync() {
 		now := time.Now()
 
 		c.cacheMu.Lock()
+		prevUserID := ""
+		if c.cachedMe != nil {
+			prevUserID = c.cachedMe.ID
+		}
+		accountSwitched := false
+		authLost := false
 		if err == nil {
-			c.cachedMe = mapCLIMe(me)
+			nextMe := mapCLIMe(me)
+			if prevUserID != "" && nextMe != nil && nextMe.ID != prevUserID {
+				accountSwitched = true
+			}
+			c.cachedMe = nextMe
 			c.meFetchedAt = now
 			c.meLastErrAt = time.Time{}
 			c.meInvalid = false
-		} else if cli.IsNotLoggedIn(err) {
+		} else if isAuthLossErr(err) {
 			c.cachedMe = nil
 			c.meFetchedAt = now
 			c.meLastErrAt = time.Time{}
 			c.meInvalid = true
+			authLost = true
 		} else {
 			c.meLastErrAt = now
 		}
 		c.cacheMu.Unlock()
+		if authLost {
+			c.handleExternalAuthLoss()
+		} else if accountSwitched {
+			c.teardownAllRuntimes()
+			c.cacheMu.Lock()
+			c.cachedProjects = nil
+			c.projectsBySlug = make(map[string]cli.Project)
+			c.projectsByID = make(map[string]cli.Project)
+			c.projectsFetchedAt = time.Time{}
+			c.cachedQuestions = nil
+			c.questionsFetchedAt = time.Time{}
+			c.cacheMu.Unlock()
+			c.mu.RLock()
+			tunnels := c.tunnelsSnapshotLocked("")
+			c.mu.RUnlock()
+			c.hub.Publish("tunnel_updated", "", tunnels)
+			c.hub.Publish("fleet_updated", "", FleetResponse{Machines: []DesktopMachine{}})
+		}
 	}()
 }
 
@@ -777,11 +812,12 @@ func (c *cloudBackend) fetchProjects(ctx context.Context, force bool) ([]cli.Pro
 		if err == nil {
 			c.updateProjectsCache(ps)
 			c.reconcileAutoForward(ps)
-		} else if cli.IsNotLoggedIn(err) {
+		} else if isAuthLossErr(err) {
 			c.cacheMu.Lock()
 			c.meInvalid = true
 			c.cachedMe = nil
 			c.cacheMu.Unlock()
+			c.handleExternalAuthLoss()
 		}
 
 		f.ps = ps
@@ -1030,7 +1066,19 @@ func (c *cloudBackend) Login(ctx context.Context, req LoginRequest) (int, LoginR
 		if err != nil {
 			return 0, LoginResponse{}, mapCLIError(err)
 		}
+		c.cacheMu.RLock()
+		prevUserID := ""
+		if c.cachedMe != nil {
+			prevUserID = c.cachedMe.ID
+		}
+		c.cacheMu.RUnlock()
+		if prevUserID != "" && me != nil && prevUserID != me.ID {
+			c.teardownAllRuntimes()
+		}
 		c.setEnv(nextEnv, cli.AuthSourceOf(nextEnv))
+		c.mu.Lock()
+		c.sshRateLimitUntil = time.Time{}
+		c.mu.Unlock()
 		c.cacheMu.Lock()
 		c.cachedMe = mapCLIMe(me)
 		c.meFetchedAt = time.Now()
@@ -1067,7 +1115,19 @@ func (c *cloudBackend) Login(ctx context.Context, req LoginRequest) (int, LoginR
 				return
 			case res := <-resCh:
 				if res.Err == nil && res.Env != nil {
+					c.cacheMu.RLock()
+					prevUserID := ""
+					if c.cachedMe != nil {
+						prevUserID = c.cachedMe.ID
+					}
+					c.cacheMu.RUnlock()
+					if prevUserID != "" && res.Me != nil && prevUserID != res.Me.ID {
+						c.teardownAllRuntimes()
+					}
 					c.setEnv(res.Env, cli.AuthSourceOf(res.Env))
+					c.mu.Lock()
+					c.sshRateLimitUntil = time.Time{}
+					c.mu.Unlock()
 					c.cacheMu.Lock()
 					c.cachedMe = mapCLIMe(res.Me)
 					c.meFetchedAt = time.Now()
@@ -1464,8 +1524,111 @@ func (c *cloudBackend) autoForwardBackoff(failures int) time.Duration {
 	return d
 }
 
+func (c *cloudBackend) recordSSHRateLimit() {
+	cd := c.sshRateLimitCooldown
+	if cd <= 0 {
+		cd = cloudSSHRateLimitCooldown
+	}
+	var toCancel []context.CancelFunc
+	c.mu.Lock()
+	c.sshRateLimitUntil = time.Now().Add(cd)
+	for _, rt := range c.runtimes {
+		if rt.autoCancel != nil {
+			toCancel = append(toCancel, rt.autoCancel)
+			rt.autoCancel = nil
+			rt.autoConnecting = false
+		}
+	}
+	c.mu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func (c *cloudBackend) inSSHRateLimitCooldown() bool {
+	c.mu.RLock()
+	until := c.sshRateLimitUntil
+	c.mu.RUnlock()
+	return !until.IsZero() && time.Now().Before(until)
+}
+
+func isAuthLossErr(err error) bool {
+	if cli.IsNotLoggedIn(err) {
+		return true
+	}
+	if ae, ok := cli.IsAPIError(err); ok && ae.Status == http.StatusUnauthorized {
+		return true
+	}
+	return false
+}
+
+// handleExternalAuthLoss tears down active SSH runtimes/forwarders when API
+// calls discover that credentials were revoked or removed externally (e.g.
+// `repose logout` in a terminal), preventing background forwarders from
+// hammering the gateway without a certificate (DECISIONS I-2775).
+func (c *cloudBackend) handleExternalAuthLoss() {
+	c.teardownAllRuntimes()
+	c.mu.RLock()
+	tunnels := c.tunnelsSnapshotLocked("")
+	c.mu.RUnlock()
+	c.hub.Publish("tunnel_updated", "", tunnels)
+}
+
+// recheckAuthAfterSSHAuthLoss re-reads stored credentials when an SSH tunnel
+// hits a certificate/auth refusal; if credentials were removed on disk (e.g.
+// `repose logout` in a terminal), it transitions desktopd to logged-out and
+// tears down all runtimes immediately. If credentials were replaced by another
+// account (`repose logout && repose login`), it reloads them and triggers a
+// `/me` refresh so the previous account's runtimes tear down immediately
+// (DECISIONS I-2775).
+func (c *cloudBackend) recheckAuthAfterSSHAuthLoss() {
+	env, src := c.getEnv()
+	if src == "env_token" || env == nil {
+		return
+	}
+	nextEnv, nextSrc := cli.ReloadDesktopAuth(env)
+	if nextSrc == "none" {
+		c.setEnv(nextEnv, "none")
+		c.clearAllCaches()
+		c.handleExternalAuthLoss()
+		return
+	}
+	c.setEnv(nextEnv, nextSrc)
+	c.refreshMeAsync()
+}
+
+func (c *cloudBackend) handleForwarderFatal(slug string, fwd desktopForwarder, err error) {
+	c.mu.Lock()
+	if rt := c.runtimes[slug]; rt != nil {
+		if rt.forwarder == fwd {
+			rt.forwarder = nil
+		}
+		rt.target = cli.SSHTarget{}
+		rt.lastMasterCheck = time.Time{}
+		rt.autoFailures++
+		rt.autoNextTry = time.Now().Add(c.autoForwardBackoff(rt.autoFailures))
+	}
+	c.forwards[slug] = nil
+	delete(c.pids, slug)
+	tunnels := c.tunnelsSnapshotLocked("")
+	c.mu.Unlock()
+	c.hub.Publish("tunnel_updated", slug, tunnels)
+
+	if cli.IsGatewayRateLimited(err) {
+		c.recordSSHRateLimit()
+		return
+	}
+	if cli.IsSSHAuthError(err) || isAuthLossErr(err) {
+		c.bgWG.Add(1)
+		go func() {
+			defer c.bgWG.Done()
+			c.recheckAuthAfterSSHAuthLoss()
+		}()
+	}
+}
+
 func (c *cloudBackend) newForwarderForSlug(target cli.SSHTarget, slug string) desktopForwarder {
-	return c.newForwarderFn(target, slug, func(entries []cli.DesktopForwardEntry, masterPID int) {
+	fwd := c.newForwarderFn(target, slug, func(entries []cli.DesktopForwardEntry, masterPID int) {
 		fwds := make([]ForwardTunnel, 0, len(entries))
 		for _, e := range entries {
 			fwds = append(fwds, ForwardTunnel{
@@ -1507,6 +1670,12 @@ func (c *cloudBackend) newForwarderForSlug(target cli.SSHTarget, slug string) de
 		}
 		c.hub.Publish("tunnel_updated", slug, tunnels)
 	})
+	if setter, ok := fwd.(interface{ SetOnFatal(func(error)) }); ok {
+		setter.SetOnFatal(func(err error) {
+			c.handleForwarderFatal(slug, fwd, err)
+		})
+	}
+	return fwd
 }
 
 type pendingAutoConnect struct {
@@ -1534,6 +1703,7 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 	now := time.Now()
 
 	c.mu.Lock()
+	rateLimited := !c.sshRateLimitUntil.IsZero() && now.Before(c.sshRateLimitUntil)
 	for i := range projects {
 		p := projects[i]
 		slug := p.Slug
@@ -1547,7 +1717,7 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 				rt.autoEnabled = true
 				changed = true
 			}
-			if rt.forwarder == nil && !rt.autoConnecting && !now.Before(rt.autoNextTry) {
+			if !rateLimited && rt.forwarder == nil && !rt.autoConnecting && !now.Before(rt.autoNextTry) {
 				if rt.target.Valid() {
 					fwd := c.newForwarderForSlug(rt.target, slug)
 					if rt.reverser != nil {
@@ -1705,6 +1875,16 @@ func (c *cloudBackend) connectAndStartAutoForward(connCtx context.Context, p cli
 			c.clearAutoConnecting(slug)
 			return
 		}
+		stopRetry := cli.IsGatewayRateLimited(err) || isAuthLossErr(err) || cli.IsSSHAuthError(err) || cli.IsPermanentSSHRefusal(err)
+		if cli.IsGatewayRateLimited(err) {
+			c.recordSSHRateLimit()
+		} else if isAuthLossErr(err) || cli.IsSSHAuthError(err) {
+			c.bgWG.Add(1)
+			go func() {
+				defer c.bgWG.Done()
+				c.recheckAuthAfterSSHAuthLoss()
+			}()
+		}
 		var retryAfter time.Duration
 		shouldRetry := false
 		c.mu.Lock()
@@ -1714,7 +1894,7 @@ func (c *cloudBackend) connectAndStartAutoForward(connCtx context.Context, p cli
 			rt.autoFailures++
 			retryAfter = c.autoForwardBackoff(rt.autoFailures)
 			rt.autoNextTry = time.Now().Add(retryAfter)
-			if rt.autoFailures <= cloudAutoFwdMaxRetries && rt.autoEnabled && !c.autoDisabled[slug] {
+			if !stopRetry && rt.autoFailures <= cloudAutoFwdMaxRetries && rt.autoEnabled && !c.autoDisabled[slug] {
 				shouldRetry = true
 			}
 		}
@@ -1730,6 +1910,9 @@ func (c *cloudBackend) connectAndStartAutoForward(connCtx context.Context, p cli
 				case <-c.ctx.Done():
 					return
 				case <-timer.C:
+				}
+				if c.inSSHRateLimitCooldown() {
+					return
 				}
 				// Re-check that the machine is still known running & awake and enabled.
 				if cur, ok, _ := c.lookupCachedProject(slug); ok {
@@ -1964,6 +2147,15 @@ func (c *cloudBackend) ensureSSHForProject(ctx context.Context, p *cli.Project) 
 		defer cancel()
 		target, err := c.ensureSSHFn(sshCtx, env, &pCopy)
 		if err != nil {
+			if cli.IsGatewayRateLimited(err) {
+				c.recordSSHRateLimit()
+			} else if isAuthLossErr(err) || cli.IsSSHAuthError(err) {
+				c.bgWG.Add(1)
+				go func() {
+					defer c.bgWG.Done()
+					c.recheckAuthAfterSSHAuthLoss()
+				}()
+			}
 			f.err = mapCLIError(err)
 			return
 		}
@@ -2008,8 +2200,8 @@ func (c *cloudBackend) SetAutoForward(ctx context.Context, id string, enabled bo
 		c.autoDisabled[slug] = true
 		rt := c.runtimes[slug]
 		var (
-			fwd       desktopForwarder
-			cancelFn  context.CancelFunc
+			fwd      desktopForwarder
+			cancelFn context.CancelFunc
 		)
 		if rt != nil {
 			rt.autoEnabled = false
@@ -2039,11 +2231,11 @@ func (c *cloudBackend) SetAutoForward(ctx context.Context, id string, enabled bo
 	}
 
 	var (
-		fwd        desktopForwarder
-		connCtx    context.Context
-		needConn   bool
-		fwds       []ForwardTunnel
-		tunnels    TunnelsResponse
+		fwd      desktopForwarder
+		connCtx  context.Context
+		needConn bool
+		fwds     []ForwardTunnel
+		tunnels  TunnelsResponse
 	)
 	c.mu.Lock()
 	delete(c.autoDisabled, slug)
@@ -3212,6 +3404,10 @@ func (c *cloudBackend) startOrJoinWorkspaceTunnelFlight(p *cli.Project) (*wsTunn
 			return nil, errWorkspaceSSHBackoff
 		}
 	}
+	if !c.sshRateLimitUntil.IsZero() && time.Now().Before(c.sshRateLimitUntil) {
+		c.mu.RUnlock()
+		return nil, errWorkspaceSSHBackoff
+	}
 	c.mu.RUnlock()
 
 	// Per-slug singleflight coalescing concurrent tunnel setup + health probe.
@@ -3600,11 +3796,15 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 	// Passive local archive capture for GET /threads/{id}, GET /threads, DELETE /threads/{id}.
 	outW := w
 	var archiveTap *archiveTapResponseWriter
-	capKind, capTID := classifyWorkspaceArchiveRoute(r.Method, targetPath, targetQuery)
+	capKind, capTID := classifyArchiveRequest(r, targetPath, targetQuery)
 	if c.archive != nil && capKind != passiveCaptureNone {
 		archiveTap = &archiveTapResponseWriter{ResponseWriter: w}
 		outW = archiveTap
 		defer func() {
+			if capKind == passiveCaptureLightThread {
+				c.archive.ingestLight(p.Slug, capTID, archiveTap, func(w http.ResponseWriter, r *http.Request) { c.ProxyWorkspace(w, r, id, rest) })
+				return
+			}
 			c.archive.ingestCapturedResponse(p.Slug, capKind, capTID, archiveTap)
 		}()
 	}
@@ -3851,11 +4051,20 @@ func mapCLIError(err error) error {
 	if errors.As(err, &he) {
 		return he
 	}
+	if cli.IsGatewayRateLimited(err) {
+		out := newHTTPError(http.StatusTooManyRequests, "rate_limited", err.Error(), nil)
+		out.cause = err
+		return out
+	}
 	if cli.IsNotLoggedIn(err) {
-		return newHTTPError(http.StatusUnauthorized, "unauthenticated", "Not logged in.", nil)
+		out := newHTTPError(http.StatusUnauthorized, "unauthenticated", "Not logged in.", nil)
+		out.cause = err
+		return out
 	}
 	if cli.IsUnreachable(err) {
-		return newHTTPError(http.StatusBadGateway, "upstream_unreachable", "Could not reach Repose API.", nil)
+		out := newHTTPError(http.StatusBadGateway, "upstream_unreachable", "Could not reach Repose API.", nil)
+		out.cause = err
+		return out
 	}
 	if ae, ok := cli.IsAPIError(err); ok {
 		status := ae.Status
@@ -3866,9 +4075,13 @@ func mapCLIError(err error) error {
 		if code == "" {
 			code = "internal"
 		}
-		return newHTTPError(status, code, ae.Message, ae.Detail)
+		out := newHTTPError(status, code, ae.Message, ae.Detail)
+		out.cause = err
+		return out
 	}
-	return newHTTPError(http.StatusInternalServerError, "internal", err.Error(), nil)
+	out := newHTTPError(http.StatusInternalServerError, "internal", err.Error(), nil)
+	out.cause = err
+	return out
 }
 
 func apiHTTPURL(apiURL, streamPath, rawQuery string) (string, error) {

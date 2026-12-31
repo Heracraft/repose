@@ -142,7 +142,7 @@ func TestFakeHostFixtures(t *testing.T) {
 	if got.Projects != 1 || got.RunningProjects != 1 {
 		t.Fatalf("counts %d/%d, want 1/1", got.Projects, got.RunningProjects)
 	}
-	// A host still holding a machine is not removed.
+	// A host still holding a machine is not removed without force.
 	r := call(t, f, "DELETE", "/v1/hosts/"+id, tok, nil)
 	wantErr(t, r, 409, "conflict")
 	if detailOf(t, r)["reason"] != "host_has_projects" {
@@ -156,6 +156,31 @@ func TestFakeHostFixtures(t *testing.T) {
 	}
 	if quiet := time.Since(*list[0].LastHeartbeatAt); quiet < 13*time.Minute || quiet > 16*time.Minute {
 		t.Fatalf("quiet for %s, want about 14m", quiet)
+	}
+}
+
+func TestFakeHostForceDeleteDestroysMachines(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	id := f.AddOwnedHost("mac-mini")
+	p, err := f.CreateProject("nuru", "large")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetProjectHost(p.ID, id)
+
+	r := call(t, f, "DELETE", "/v1/hosts/"+id+"?force=true", tok, nil)
+	want(t, r, 204)
+
+	var hosts []OwnedHost
+	call(t, f, "GET", "/v1/hosts", tok, nil).json(t, &hosts)
+	if len(hosts) != 1 || hosts[0].State != "retired" {
+		t.Fatalf("host after force delete: %+v", hosts)
+	}
+	var projects []Project
+	call(t, f, "GET", "/v1/projects", tok, nil).json(t, &projects)
+	if len(projects) != 0 {
+		t.Fatalf("projects after force host delete: %+v, want empty", projects)
 	}
 }
 

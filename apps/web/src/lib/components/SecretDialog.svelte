@@ -9,6 +9,7 @@
 	import { tick } from 'svelte';
 	import { encodeBase64 } from '$lib/base64';
 	import { agentLink, type AgentLink } from '$lib/agent-link';
+	import { normalizeSecretName } from '$lib/names';
 	import Dialog from './Dialog.svelte';
 
 	const NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -60,7 +61,16 @@
 
 	const canMaskArea = typeof CSS !== 'undefined' && CSS.supports('-webkit-text-security', 'disc');
 
-	let name = $derived(mode === 'ask' ? fixedName : typedName.trim().toUpperCase());
+	let name = $derived(mode === 'ask' ? fixedName : normalizeSecretName(typedName));
+	let nameSavedAs = $derived(
+		mode === 'add' &&
+			!nameError &&
+			name &&
+			NAME_RE.test(name) &&
+			name !== typedName.trim().toUpperCase()
+			? name
+			: undefined
+	);
 	let sent = $derived(value.replace(/\r?\n$/, ''));
 	let bytes = $derived(file ? file.size : new Blob([sent]).size);
 	let lines = $derived(file || sent === '' ? 0 : sent.split('\n').length);
@@ -83,6 +93,7 @@
 		value: `sdlg-value-${uid}`,
 		name: `sdlg-name-${uid}`,
 		nameError: `sdlg-name-error-${uid}`,
+		nameSaved: `sdlg-name-saved-${uid}`,
 		status: `sdlg-status-${uid}`,
 		file: `sdlg-file-${uid}`
 	};
@@ -231,10 +242,20 @@
 					bind:value={typedName}
 					bind:this={nameField}
 					aria-invalid={nameError ? 'true' : undefined}
-					aria-describedby={nameError ? ids.nameError : undefined}
+					aria-describedby={nameError
+						? ids.nameError
+						: nameSavedAs
+							? ids.nameSaved
+							: undefined}
 					oninput={() => (nameError = undefined)}
 				/>
-				{#if nameError}<p id={ids.nameError} class="hk-field-error">{nameError}</p>{/if}
+				{#if nameError}
+					<p id={ids.nameError} class="hk-field-error">{nameError}</p>
+				{:else if nameSavedAs}
+					<p id={ids.nameSaved} class="hk-field-help">
+						Saved as <span class="hk-mono">{nameSavedAs}</span>
+					</p>
+				{/if}
 			</div>
 		{/if}
 

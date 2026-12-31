@@ -1,5 +1,6 @@
 ---
 title: Goals
+search_title: Track multi-step coding agent tasks with Goals
 description: Give an agent a goal in Workspace. It runs the threads, and you see where each step stands and what waits on you.
 section: Using repose
 order: 12.3

@@ -1,4 +1,5 @@
 import { normalizeRestingSummary } from './threadCache';
+import { matchThreadQuery } from './threadMatch';
 import { buildSnippet, compileSearchPattern, findRegexSpans, searchTurns } from './threadSearch';
 import type {
 	FindOptions,
@@ -6,10 +7,37 @@ import type {
 	ThreadDetail,
 	ThreadSearchMatch,
 	ThreadSearchResult,
-	ThreadSummary
+	ThreadSummary,
+	Turn
 } from './types';
 
 const MAX_SNIPPETS_PER_THREAD = 3;
+
+const TITLE_MATCH_WITHOUT_SPAN: ThreadSearchMatch = {
+	turn_idx: -1,
+	source: 'title',
+	snippet: '',
+	match_start: 0,
+	match_end: 0
+};
+
+/** The turn without its tool output. A compaction stays: it decides whether the turn's note shows. */
+function withoutToolOutput(turn: Turn): Turn {
+	return {
+		...turn,
+		steps: (turn.steps ?? []).filter((step) => step.kind === 'compaction'),
+		approval: undefined,
+		approvals: undefined
+	};
+}
+
+/**
+ * Where in the conversation a result matched, or null when only its title did.
+ * A machine from before `snippets=0` also sends tool output, which this skips.
+ */
+export function proseMatchOf(result: Pick<ThreadSearchResult, 'matches'>): ThreadSearchMatch | null {
+	return result.matches?.find((m) => m.source !== 'title' && m.source !== 'tool') ?? null;
+}
 
 export type RestingMachineState = 'paused' | 'frozen' | 'stopped';
 
@@ -56,7 +84,8 @@ function toThreadSummary(detail: ThreadDetail): ThreadSummary {
  */
 export function searchCachedRestingThreads(input: {
 	query: string;
-	params: FindOptions;
+	/** `snippets: false` answers with the first place in the conversation, without excerpts or tool output. */
+	params: FindOptions & { snippets?: boolean };
 	restingMachines: readonly Machine[];
 	/** Running machines whose live search failed; searched here as `running`, outside the resting counts. */
 	unansweredMachines?: readonly Machine[];
@@ -92,6 +121,14 @@ export function searchCachedRestingThreads(input: {
 		wholeWord: input.params.wholeWord,
 		regex: input.params.regex
 	};
+	const quiet = input.params.snippets === false;
+	// The rail and the palette match a title's words in any order, on every machine.
+	const titleHasWords = (thread: ThreadSummary): boolean =>
+		quiet &&
+		!opts.regex &&
+		!opts.caseSensitive &&
+		!opts.wholeWord &&
+		matchThreadQuery(thread, q).matched;
 	const { regex, error } = compileSearchPattern(q, opts);
 	if (error) {
 		return {
@@ -160,12 +197,33 @@ export function searchCachedRestingThreads(input: {
 					match_start: matchStart,
 					match_end: matchEnd
 				});
+			} else if (titleHasWords(detail)) {
+				titleMatch = true;
+				count += 1;
+				matches.push(TITLE_MATCH_WITHOUT_SPAN);
 			}
 		}
 
-		const body = searchTurns(detail.turns ?? [], q, opts);
-		count += body.matches.length;
-		for (const hit of body.matches) {
+		const turns = detail.turns ?? [];
+		const bodyMatches = quiet
+			? searchTurns(turns.map(withoutToolOutput), q, opts).matches.filter((m) => m.source !== 'tool')
+			: searchTurns(turns, q, opts).matches;
+		count += bodyMatches.length;
+		if (quiet) {
+			if (bodyMatches.length > 0) {
+				const [first] = bodyMatches;
+				matches.unshift({
+					turn_id: first.turnId,
+					turn_idx: first.turnIdx,
+					source: first.source,
+					snippet: '',
+					match_start: 0,
+					match_end: 0
+				});
+			}
+			matches.length = Math.min(matches.length, 1);
+		}
+		for (const hit of quiet ? [] : bodyMatches) {
 			if (matches.length >= MAX_SNIPPETS_PER_THREAD) break;
 			matches.push({
 				turn_id: hit.turnId,
@@ -204,7 +262,19 @@ export function searchCachedRestingThreads(input: {
 			if (detailKeys.has(key)) continue;
 			if (!summary.title) continue;
 			const titleSpans = findRegexSpans(summary.title, regex, 20);
-			if (titleSpans.length === 0) continue;
+			if (titleSpans.length === 0) {
+				if (!titleHasWords(summary)) continue;
+				totalMatches += 1;
+				results.push({
+					thread: normalizeRestingSummary(summary),
+					match_count: 1,
+					title_match: true,
+					matches: [TITLE_MATCH_WITHOUT_SPAN],
+					cached: true,
+					machine_state: mState
+				});
+				continue;
+			}
 			const { snippet, matchStart, matchEnd } = buildSnippet(
 				summary.title,
 				titleSpans[0][0],

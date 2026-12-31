@@ -296,6 +296,11 @@ func (t *forwardTunnel) startLocked(ctx context.Context) error {
 		if !errors.Is(last, errSSHExited) {
 			return last
 		}
+		// Only retry transient local port-bind races; stop at once on gateway
+		// auth, ban, or permanent refusals (DECISIONS I-2775).
+		if stopErr, stop := backgroundSSHStopErr(ctx, t.target, &sshError{ExitCode: 255, Stderr: stderr.String()}); stop {
+			return stopErr
+		}
 	}
 	return last
 }

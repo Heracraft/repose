@@ -16,10 +16,10 @@
 	import Dialog from '$lib/components/Dialog.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { focusAfterRender } from '$lib/focus';
+	import { checkTokenName, savedAsPreview } from '$lib/names';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { TOKEN_SCOPES, type ApiToken, type TokenScope } from '$lib/api/types';
 
-	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	const EXPIRIES = [
 		{ days: 7, label: '7 days' },
 		{ days: 30, label: '30 days' },
@@ -61,6 +61,10 @@
 	let scopeError = $state<string | undefined>(undefined);
 	let createError = $state<string | undefined>(undefined);
 	let made = $state<ApiToken | undefined>(undefined);
+	let nameField = $state<HTMLInputElement | undefined>(undefined);
+
+	let nameCheck = $derived(checkTokenName(name));
+	let savedAs = $derived(savedAsPreview(name, nameCheck));
 
 	let live = $derived((tokens ?? []).filter((t) => !t.revoked_at));
 	let revoked = $derived((tokens ?? []).filter((t) => !!t.revoked_at));
@@ -109,12 +113,12 @@
 
 	async function create() {
 		if (saving) return;
-		const n = name.trim();
-		nameError = NAME_RE.test(n)
-			? undefined
-			: '1 to 32 of a-z, 0-9 and -, starting with a letter or digit.';
+		const checked = checkTokenName(name);
+		const n = checked.value;
+		nameError = checked.error;
 		scopeError = scopes.length ? undefined : 'Pick at least one.';
 		createError = undefined;
+		if (nameError) nameField?.focus();
 		if (nameError || scopeError) return;
 		saving = true;
 		try {
@@ -306,7 +310,12 @@
 				<input
 					id="tdlg-name"
 					class="hk-input"
+					bind:this={nameField}
 					bind:value={name}
+					oninput={() => {
+						nameError = undefined;
+						createError = undefined;
+					}}
 					autocomplete="off"
 					data-bwignore
 					data-1p-ignore
@@ -316,9 +325,19 @@
 					placeholder="ci"
 					data-autofocus
 					aria-invalid={nameError ? 'true' : undefined}
-					aria-describedby={nameError ? 'tdlg-name-error' : undefined}
+					aria-describedby={nameError
+						? 'tdlg-name-error'
+						: savedAs
+							? 'tdlg-name-saved'
+							: undefined}
 				/>
-				{#if nameError}<p id="tdlg-name-error" class="hk-field-error">{nameError}</p>{/if}
+				{#if nameError}
+					<p id="tdlg-name-error" class="hk-field-error">{nameError}</p>
+				{:else if savedAs}
+					<p id="tdlg-name-saved" class="hk-field-help">
+						Saved as <span class="hk-mono">{savedAs}</span>
+					</p>
+				{/if}
 			</div>
 			<fieldset
 				class="tok-field scopes"
@@ -420,6 +439,7 @@
 	}
 	.sheet-fields {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: 1.125rem;
 	}
 	.tok-field {
@@ -427,7 +447,8 @@
 		gap: 0.375rem;
 		min-width: 0;
 	}
-	.tok-field .hk-field-label {
+	.tok-field .hk-field-label,
+	.tok-field .hk-field-help {
 		margin: 0;
 	}
 	fieldset.tok-field {

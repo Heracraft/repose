@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,6 +36,11 @@ const (
 	// still bounding hung CLIs. No other operation reads this constant.
 	modelProbeTimeout = 15 * time.Second
 
+	// cliVersionProbeTimeout bounds a single `<agent> --version` subprocess
+	// invocation used to filter catalog models whose minimum CLI version exceeds
+	// the installed binary; no other operation reads this constant.
+	cliVersionProbeTimeout = 3 * time.Second
+
 	// modelProbeWaitDelay bounds how long cmd.Wait waits for stdout pipes to close
 	// after killing a timed-out probe process group, preventing detached child
 	// processes from stalling probe completion.
@@ -57,6 +63,15 @@ const (
 	agyDirectLibexecBin = "/usr/local/libexec/repose/agents/agy"
 	// agyWrapperBin is that wrapper, the agy a guest's PATH finds.
 	agyWrapperBin = "/usr/local/bin/agy"
+	// claudeDirectLibexecBin is the guest image's direct claude shim that skips
+	// bash wrapper setup and devshell loading when probing --version.
+	claudeDirectLibexecBin = "/usr/local/libexec/repose/agents/claude"
+	// claudeWrapperBin is the claude wrapper on a guest's PATH.
+	claudeWrapperBin = "/usr/local/bin/claude"
+	// codexDirectLibexecBin is the guest image's direct codex shim.
+	codexDirectLibexecBin = "/usr/local/libexec/repose/agents/codex"
+	// codexWrapperBin is the codex wrapper on a guest's PATH.
+	codexWrapperBin = "/usr/local/bin/codex"
 )
 
 type agentSpec struct {
@@ -80,6 +95,13 @@ type modelProbeFlight struct {
 	res  []AgentOption
 }
 
+type cliVersionCacheEntry struct {
+	target  string
+	modNano int64
+	size    int64
+	version string
+}
+
 // ModelDiscovery probes installed agent CLIs in parallel to discover live
 // available models and default model preferences, with coalesced 5-minute TTL
 // caching and per-agent last-known-good fallback.
@@ -91,18 +113,22 @@ type ModelDiscovery struct {
 	nowFn        func() time.Time
 	lookPathFn   func(string) (string, error)
 	runCmdFn     func(ctx context.Context, bin string, args ...string) ([]byte, error)
+	cliVersionFn func(ctx context.Context, bin string) string
 
-	mu             sync.Mutex
-	cached         []AgentOption
-	cachedAt       time.Time
-	cachedTTL      time.Duration
-	hasCached      bool
-	diskLoaded     bool
-	seededFromDisk bool
-	degradedStreak int
-	gen            uint64
-	lastGood       map[AgentKind]AgentOption
-	inFlight       *modelProbeFlight
+	mu                sync.Mutex
+	cached            []AgentOption
+	cachedAt          time.Time
+	cachedTTL         time.Duration
+	hasCached         bool
+	diskLoaded        bool
+	seededFromDisk    bool
+	degradedStreak    int
+	gen               uint64
+	lastGood          map[AgentKind]AgentOption
+	inFlight          *modelProbeFlight
+	claudeFingerprint string
+	versionCache      map[string]cliVersionCacheEntry
+	onUpdated         func([]AgentOption)
 }
 
 // NewModelDiscovery creates a ModelDiscovery scoped to homeDir (defaulting to
@@ -120,6 +146,7 @@ func NewModelDiscovery(homeDir string) *ModelDiscovery {
 		lookPathFn:   exec.LookPath,
 		runCmdFn:     runModelProbeCommand,
 		lastGood:     make(map[AgentKind]AgentOption),
+		versionCache: make(map[string]cliVersionCacheEntry),
 	}
 }
 
@@ -157,6 +184,17 @@ func (md *ModelDiscovery) saved() bool {
 	return md.hasCached || md.seededFromDisk && len(md.lastGood) > 0
 }
 
+// SetOnUpdated registers a callback invoked when a completed probe updates the
+// discovered agent catalog relative to the previous snapshot.
+func (md *ModelDiscovery) SetOnUpdated(fn func([]AgentOption)) {
+	if md == nil {
+		return
+	}
+	md.mu.Lock()
+	md.onUpdated = fn
+	md.mu.Unlock()
+}
+
 // Invalidate clears the cached model snapshot so the next Discover re-probes
 // live CLI models while preserving lastGood entries solely as error fallbacks.
 func (md *ModelDiscovery) Invalidate() {
@@ -171,7 +209,70 @@ func (md *ModelDiscovery) Invalidate() {
 	md.cachedTTL = 0
 	md.degradedStreak = 0
 	md.inFlight = nil
+	md.claudeFingerprint = ""
+	clear(md.versionCache)
 	md.mu.Unlock()
+}
+
+// InvalidateAgent clears the cached model snapshot and drops any cached
+// last-known-good catalog for agent (for example after logging into a new
+// account or swapping an agent CLI binary) so stale or cross-account entries
+// cannot resurface on fallback.
+func (md *ModelDiscovery) InvalidateAgent(agent AgentKind) {
+	if md == nil {
+		return
+	}
+	md.mu.Lock()
+	md.gen++
+	md.hasCached = false
+	md.seededFromDisk = false
+	md.cached = nil
+	md.cachedTTL = 0
+	md.degradedStreak = 0
+	md.inFlight = nil
+	md.claudeFingerprint = ""
+	clear(md.versionCache)
+	delete(md.lastGood, agent)
+	var diskSnap map[AgentKind]AgentOption
+	var savedAt time.Time
+	homeDir := md.homeDir
+	if homeDir != "" {
+		if len(md.lastGood) > 0 {
+			diskSnap = cloneAgentOptionMap(md.lastGood)
+			savedAt = md.nowFn()
+		}
+	}
+	md.mu.Unlock()
+	if homeDir != "" {
+		if len(diskSnap) > 0 {
+			saveModelDiskCache(homeDir, savedAt, diskSnap)
+		} else {
+			_ = os.Remove(modelDiskCachePath(homeDir))
+		}
+	}
+}
+
+// RefreshIfClaudeCatalogChanged starts a background re-probe when Claude's
+// on-disk model catalog or config files changed since the last probe.
+func (md *ModelDiscovery) RefreshIfClaudeCatalogChanged() bool {
+	if md == nil || md.homeDir == "" {
+		return false
+	}
+	fp := claudeCatalogFingerprint(md.homeDir)
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	if md.hasCached && fp == md.claudeFingerprint {
+		return false
+	}
+	if !md.hasCached && fp == "" {
+		return false
+	}
+	md.gen++
+	md.hasCached = false
+	md.cachedTTL = 0
+	md.inFlight = nil
+	md.ensureFlightLocked()
+	return true
 }
 
 // Discover returns all 6 canonical agent options with live discovered models,
@@ -271,9 +372,11 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 		probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
+		claudeFP := claudeCatalogFingerprint(md.homeDir)
 		results, liveOK := md.probeAll(probeCtx)
 
 		md.mu.Lock()
+		prevCached := cloneAgentOptions(md.cached)
 		anyInstalledFailed := false
 		updatedLastGood := false
 		for i, opt := range results {
@@ -295,6 +398,8 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 			savedAt = md.nowFn()
 		}
 		f.res = results
+		var notifyFn func([]AgentOption)
+		var notifySnap []AgentOption
 		if md.gen == gen {
 			ttl := md.cacheTTL
 			if anyInstalledFailed {
@@ -324,6 +429,11 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 			md.cachedTTL = ttl
 			md.hasCached = true
 			md.seededFromDisk = false
+			md.claudeFingerprint = claudeFP
+			if md.onUpdated != nil && !agentCatalogEqual(prevCached, results) {
+				notifyFn = md.onUpdated
+				notifySnap = normalizeAgents(cloneAgentOptions(results))
+			}
 		}
 		if md.inFlight == f {
 			md.inFlight = nil
@@ -333,6 +443,9 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 			saveModelDiskCache(md.homeDir, savedAt, diskSnap)
 		}
 		close(f.done)
+		if notifyFn != nil {
+			notifyFn(notifySnap)
+		}
 	}(flight, startGen, flightTimeout)
 	return flight
 }
@@ -398,6 +511,9 @@ func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
 
 func (md *ModelDiscovery) cacheFreshLocked(now time.Time) bool {
 	if !md.hasCached {
+		return false
+	}
+	if md.homeDir != "" && claudeCatalogFingerprint(md.homeDir) != md.claudeFingerprint {
 		return false
 	}
 	ttl := md.cachedTTL
@@ -497,7 +613,7 @@ func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOp
 	)
 	switch spec.kind {
 	case AgentClaude:
-		models, def, ok = md.probeClaude()
+		models, def, ok = md.probeClaudeCtx(ctx)
 	case AgentCodex:
 		models, def, ok = md.probeCodex(ctx)
 	case AgentAgy:
@@ -565,15 +681,25 @@ func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOp
 // ---------- Per-CLI Probes ----------
 
 func (md *ModelDiscovery) probeClaude() ([]AgentModelOption, string, bool) {
+	return md.probeClaudeCtx(context.Background())
+}
+
+func (md *ModelDiscovery) probeClaudeCtx(ctx context.Context) ([]AgentModelOption, string, bool) {
 	settingsPref := ""
 	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".claude", "settings.json")); err == nil {
 		settingsPref = parseClaudeSettingsDefault(data)
 	}
+	installedVer := md.installedCLIVersion(ctx, "claude")
 
 	// 1. Primary: newest ~/.claude/cache/model-catalog/*-cc.json
+	claudeJSONData, claudeJSONErr := os.ReadFile(filepath.Join(md.homeDir, ".claude.json"))
+	var extraMinVersions map[string]string
+	if claudeJSONErr == nil {
+		extraMinVersions = parseClaudeDisabledMinVersions(claudeJSONData)
+	}
 	if catalogPath := newestMatchingFile(filepath.Join(md.homeDir, ".claude", "cache", "model-catalog", "*-cc.json")); catalogPath != "" {
 		if data, err := os.ReadFile(catalogPath); err == nil {
-			models, aliases, err := parseClaudeCatalog(data)
+			models, aliases, err := parseClaudeCatalogWithVersion(data, installedVer, extraMinVersions)
 			if err == nil && len(models) > 0 {
 				def := resolveClaudeDefaultModel(settingsPref, models, aliases)
 				return models, def, true
@@ -581,11 +707,15 @@ func (md *ModelDiscovery) probeClaude() ([]AgentModelOption, string, bool) {
 		}
 	}
 
-	// 2. Fallback: ~/.claude.json .additionalModelOptionsCache
-	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".claude.json")); err == nil {
-		if models := parseClaudeAdditionalModels(data); len(models) > 0 {
-			def := resolveClaudeDefaultModel(settingsPref, models, nil)
-			return models, def, true
+	// 2. Fallback: ~/.claude.json .additionalModelOptionsCache.
+	// additionalModelOptionsCache only contains extra/preview rows (never Claude's
+	// built-in core models), so disabled/placeholder rows are skipped and any
+	// surviving extras are combined with recent transcripts and safe base aliases.
+	if claudeJSONErr == nil {
+		if extras := parseClaudeAdditionalModels(claudeJSONData); len(extras) > 0 {
+			combined := mergeClaudeFallbackModels(extras, scanRecentTranscriptModels(md.homeDir, AgentClaude))
+			def := resolveClaudeDefaultModel(settingsPref, combined, nil)
+			return combined, def, true
 		}
 	}
 
@@ -617,7 +747,7 @@ func (md *ModelDiscovery) probeCodex(ctx context.Context) ([]AgentModelOption, s
 		return nil, cfgModel, false
 	}
 
-	models, err := parseCodexModels(out)
+	models, err := parseCodexModelsWithVersion(out, md.installedCLIVersion(ctx, "codex"))
 	if err != nil || len(models) == 0 {
 		return nil, cfgModel, false
 	}
@@ -733,11 +863,14 @@ type claudeCatalogFile struct {
 	Catalog struct {
 		Config struct {
 			Models []struct {
-				ID        string `json:"id"`
-				Name      string `json:"name"`
-				ShortName string `json:"short_name"`
-				Section   string `json:"section"`
-				Runtime   struct {
+				ID                   string          `json:"id"`
+				Name                 string          `json:"name"`
+				ShortName            string          `json:"short_name"`
+				Section              string          `json:"section"`
+				Disabled             bool            `json:"disabled"`
+				DisabledReason       json.RawMessage `json:"disabled_reason"`
+				MinClaudeCodeVersion string          `json:"min_claude_code_version"`
+				Runtime              struct {
 					Family string `json:"family"`
 				} `json:"runtime"`
 				Thinking struct {
@@ -784,6 +917,10 @@ func containsEffort(levels []EffortLevel, want EffortLevel) bool {
 }
 
 func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, error) {
+	return parseClaudeCatalogWithVersion(data, "", nil)
+}
+
+func parseClaudeCatalogWithVersion(data []byte, installedVersion string, extraMinVersions map[string]string) ([]AgentModelOption, map[string]string, error) {
 	var doc claudeCatalogFile
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, nil, err
@@ -805,9 +942,23 @@ func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, err
 		if id == "" || seen[id] {
 			continue
 		}
+		label := firstNonEmpty(strings.TrimSpace(m.Name), strings.TrimSpace(m.ShortName), id)
+		if isDisabledOrPlaceholderClaudeModel(id, label, m.Disabled, m.DisabledReason) {
+			continue
+		}
+		if installedVersion != "" {
+			minVer := strings.TrimSpace(m.MinClaudeCodeVersion)
+			if minVer == "" && len(extraMinVersions) > 0 {
+				minVer = extraMinVersions[strings.ToLower(label)]
+			}
+			if minVer != "" {
+				if cmp, ok := compareSemver(installedVersion, minVer); ok && cmp < 0 {
+					continue
+				}
+			}
+		}
 		seen[id] = true
 
-		label := firstNonEmpty(strings.TrimSpace(m.Name), strings.TrimSpace(m.ShortName), id)
 		sec := strings.ToLower(strings.TrimSpace(m.Section))
 		if sec == "" {
 			sec = "main"
@@ -901,11 +1052,57 @@ func resolveClaudeDefaultModel(pref string, models []AgentModelOption, aliases m
 	return models[0].ID
 }
 
+// parseClaudeDisabledMinVersions extracts per-model minimum Claude Code
+// versions advertised by Anthropic's disabled update-required teasers in
+// ~/.claude.json (DECISIONS I-2776; for example {"value":"cc-update-required-1",
+// "label":"Opus 5.6 (disabled)","description":"Update to 2.1.354+ to use Opus 5.6",
+// "disabled":true}). When model-catalog/*-cc.json omits min_claude_code_version,
+// this keeps models that require a newer Claude binary out of the picker until
+// the installed binary meets the version floor.
+func parseClaudeDisabledMinVersions(data []byte) map[string]string {
+	var doc struct {
+		Additional []struct {
+			Value       string `json:"value"`
+			Label       string `json:"label"`
+			Description string `json:"description"`
+			Disabled    bool   `json:"disabled"`
+		} `json:"additionalModelOptionsCache"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	var out map[string]string
+	for _, item := range doc.Additional {
+		val := strings.ToLower(strings.TrimSpace(item.Value))
+		if !item.Disabled && !strings.HasPrefix(val, "cc-update-required") {
+			continue
+		}
+		minVer := extractSemver(item.Description)
+		if minVer == "" {
+			continue
+		}
+		name := strings.TrimSpace(item.Label)
+		if idx := strings.Index(strings.ToLower(name), "(disabled)"); idx >= 0 {
+			name = strings.TrimSpace(name[:idx])
+		}
+		if name == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[strings.ToLower(name)] = minVer
+	}
+	return out
+}
+
 func parseClaudeAdditionalModels(data []byte) []AgentModelOption {
 	var doc struct {
 		Additional []struct {
-			Value string `json:"value"`
-			Label string `json:"label"`
+			Value          string          `json:"value"`
+			Label          string          `json:"label"`
+			Disabled       bool            `json:"disabled"`
+			DisabledReason json.RawMessage `json:"disabled_reason"`
 		} `json:"additionalModelOptionsCache"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
@@ -915,11 +1112,11 @@ func parseClaudeAdditionalModels(data []byte) []AgentModelOption {
 	out := make([]AgentModelOption, 0, len(doc.Additional))
 	for _, item := range doc.Additional {
 		id := stripBracketSuffix(strings.TrimSpace(item.Value))
-		if id == "" || seen[id] || !isSafeModelArg(id) {
+		label := firstNonEmpty(strings.TrimSpace(item.Label), id)
+		if id == "" || seen[id] || !isSafeModelArg(id) || isDisabledOrPlaceholderClaudeModel(id, label, item.Disabled, item.DisabledReason) {
 			continue
 		}
 		seen[id] = true
-		label := firstNonEmpty(strings.TrimSpace(item.Label), id)
 		out = append(out, AgentModelOption{
 			ID:       id,
 			Label:    label,
@@ -930,13 +1127,40 @@ func parseClaudeAdditionalModels(data []byte) []AgentModelOption {
 	return out
 }
 
+func mergeClaudeFallbackModels(extras, transcripts []AgentModelOption) []AgentModelOption {
+	seen := make(map[string]bool, len(extras)+len(transcripts)+3)
+	out := make([]AgentModelOption, 0, len(extras)+len(transcripts)+3)
+	add := func(list []AgentModelOption) {
+		for _, m := range list {
+			if m.ID == "" || seen[m.ID] || isDisabledOrPlaceholderClaudeModel(m.ID, m.Label, false, nil) {
+				continue
+			}
+			seen[m.ID] = true
+			out = append(out, m)
+		}
+	}
+	add(extras)
+	add(transcripts)
+	if len(transcripts) == 0 {
+		fb, _ := minimalFallbackModels(AgentClaude)
+		add(fb)
+	}
+	return out
+}
+
 func parseCodexModels(data []byte) ([]AgentModelOption, error) {
+	return parseCodexModelsWithVersion(data, "")
+}
+
+func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentModelOption, error) {
 	var doc struct {
 		Models []struct {
 			Slug                     string `json:"slug"`
 			DisplayName              string `json:"display_name"`
 			Visibility               string `json:"visibility"`
 			Priority                 int    `json:"priority"`
+			SupportedInAPI           *bool  `json:"supported_in_api"`
+			MinimalClientVersion     string `json:"minimal_client_version"`
 			DefaultReasoningLevel    string `json:"default_reasoning_level"`
 			SupportedReasoningLevels []struct {
 				Effort string `json:"effort"`
@@ -959,6 +1183,14 @@ func parseCodexModels(data []byte) ([]AgentModelOption, error) {
 		slug := strings.TrimSpace(m.Slug)
 		if slug == "" {
 			continue
+		}
+		if m.SupportedInAPI != nil && !*m.SupportedInAPI {
+			continue
+		}
+		if installedVersion != "" && strings.TrimSpace(m.MinimalClientVersion) != "" {
+			if cmp, ok := compareSemver(installedVersion, m.MinimalClientVersion); ok && cmp < 0 {
+				continue
+			}
 		}
 		var efforts []EffortLevel
 		if len(m.SupportedReasoningLevels) > 0 {
@@ -1440,7 +1672,11 @@ func extractModelsFromTranscriptFile(path string, agent AgentKind) []string {
 func minimalFallbackModels(agent AgentKind) ([]AgentModelOption, string) {
 	switch agent {
 	case AgentClaude:
-		return []AgentModelOption{{ID: "sonnet", Label: "Sonnet", Provider: "anthropic", Section: "main"}}, "sonnet"
+		return []AgentModelOption{
+			{ID: "sonnet", Label: "Sonnet", Provider: "anthropic", Section: "main"},
+			{ID: "opus", Label: "Opus", Provider: "anthropic", Section: "main"},
+			{ID: "haiku", Label: "Haiku", Provider: "anthropic", Section: "main"},
+		}, "sonnet"
 	case AgentGemini:
 		return []AgentModelOption{{ID: "auto", Label: "Auto", Provider: "google", Section: "main"}}, "auto"
 	default:
@@ -1825,11 +2061,24 @@ func (md *ModelDiscovery) loadDiskCacheLocked(now time.Time) {
 		if existing, ok := md.lastGood[kind]; ok && len(existing.Models) > 0 {
 			continue
 		}
+		models := cloneModelSlice(opt.Models)
+		if kind == AgentClaude {
+			filtered := make([]AgentModelOption, 0, len(models))
+			for _, m := range models {
+				if !isDisabledOrPlaceholderClaudeModel(m.ID, m.Label, false, nil) {
+					filtered = append(filtered, m)
+				}
+			}
+			models = filtered
+			if len(models) == 0 {
+				continue
+			}
+		}
 		opt.Kind = kind
 		opt.Installed = true
 		opt.Degraded = false
-		opt.Models = applyModelCapabilities(kind, cloneModelSlice(opt.Models))
-		if opt.DefaultModel == "" {
+		opt.Models = applyModelCapabilities(kind, models)
+		if opt.DefaultModel == "" || !containsModelID(opt.Models, opt.DefaultModel) {
 			opt.DefaultModel = opt.Models[0].ID
 		}
 		md.lastGood[kind] = opt
@@ -1890,4 +2139,236 @@ func saveModelDiskCache(homeDir string, savedAt time.Time, agents map[AgentKind]
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 	}
+}
+
+var semverTripleRe = regexp.MustCompile(`(?:^|[^0-9])v?(\d+)\.(\d+)\.(\d+)(?:[^0-9]|$)`)
+
+func extractSemver(s string) string {
+	m := semverTripleRe.FindStringSubmatch(strings.TrimSpace(s))
+	if len(m) != 4 {
+		return ""
+	}
+	return m[1] + "." + m[2] + "." + m[3]
+}
+
+func parseSemverTriple(s string) ([3]int, bool) {
+	var out [3]int
+	clean := extractSemver(s)
+	if clean == "" {
+		return out, false
+	}
+	parts := strings.Split(clean, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i := 0; i < 3; i++ {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+func compareSemver(a, b string) (int, bool) {
+	va, okA := parseSemverTriple(a)
+	vb, okB := parseSemverTriple(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < 3; i++ {
+		if va[i] < vb[i] {
+			return -1, true
+		}
+		if va[i] > vb[i] {
+			return 1, true
+		}
+	}
+	return 0, true
+}
+
+func hasDisabledReason(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("{}")) {
+		return false
+	}
+	return true
+}
+
+func isDisabledOrPlaceholderClaudeModel(id, label string, disabled bool, disabledReason json.RawMessage) bool {
+	if disabled || hasDisabledReason(disabledReason) {
+		return true
+	}
+	lowID := strings.ToLower(strings.TrimSpace(id))
+	if strings.HasPrefix(lowID, "cc-update-required") {
+		return true
+	}
+	if strings.Contains(strings.ToLower(strings.TrimSpace(label)), "(disabled)") {
+		return true
+	}
+	return false
+}
+
+func containsModelID(models []AgentModelOption, id string) bool {
+	for _, m := range models {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (md *ModelDiscovery) installedCLIVersion(ctx context.Context, bin string) string {
+	if md == nil {
+		return ""
+	}
+	if md.cliVersionFn != nil {
+		return strings.TrimSpace(md.cliVersionFn(ctx, bin))
+	}
+	found, err := md.lookPathFn(bin)
+	if err != nil || strings.TrimSpace(found) == "" {
+		return ""
+	}
+	execBin, statTarget := resolveVersionProbeBin(bin, found)
+	realTarget, err := filepath.EvalSymlinks(statTarget)
+	if err == nil && realTarget != "" {
+		statTarget = realTarget
+	}
+	st, err := os.Stat(statTarget)
+	if err != nil || st.IsDir() || !isNativeBinary(statTarget) {
+		return ""
+	}
+	md.mu.Lock()
+	if ent, ok := md.versionCache[bin]; ok && ent.target == statTarget && ent.modNano == st.ModTime().UnixNano() && ent.size == st.Size() {
+		md.mu.Unlock()
+		return ent.version
+	}
+	md.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	vCtx, cancel := context.WithTimeout(ctx, cliVersionProbeTimeout)
+	defer cancel()
+	out, err := runModelProbeCommand(vCtx, execBin, "--version")
+	ver := ""
+	if err == nil {
+		ver = extractSemver(string(out))
+	}
+	md.mu.Lock()
+	if md.versionCache == nil {
+		md.versionCache = make(map[string]cliVersionCacheEntry)
+	}
+	md.versionCache[bin] = cliVersionCacheEntry{
+		target:  statTarget,
+		modNano: st.ModTime().UnixNano(),
+		size:    st.Size(),
+		version: ver,
+	}
+	md.mu.Unlock()
+	return ver
+}
+
+func resolveVersionProbeBin(bin, found string) (execBin, statTarget string) {
+	switch bin {
+	case "claude":
+		if found == claudeWrapperBin {
+			if st, err := os.Stat(claudeDirectLibexecBin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+				if _, err := os.Stat("/var/lib/repose/services/.layer/agents/claude/current/claude"); err == nil {
+					return claudeDirectLibexecBin, "/var/lib/repose/services/.layer/agents/claude/current/claude"
+				}
+				if _, err := os.Stat("/opt/repose/claude-code/claude"); err == nil {
+					return claudeDirectLibexecBin, "/opt/repose/claude-code/claude"
+				}
+				return claudeDirectLibexecBin, claudeDirectLibexecBin
+			}
+		}
+	case "codex":
+		if found == codexWrapperBin {
+			if st, err := os.Stat(codexDirectLibexecBin); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+				if _, err := os.Stat("/var/lib/repose/services/.layer/agents/codex/current/bin/codex"); err == nil {
+					return codexDirectLibexecBin, "/var/lib/repose/services/.layer/agents/codex/current/bin/codex"
+				}
+				if _, err := os.Stat("/opt/repose/codex/bin/codex"); err == nil {
+					return codexDirectLibexecBin, "/opt/repose/codex/bin/codex"
+				}
+				return codexDirectLibexecBin, codexDirectLibexecBin
+			}
+			if _, err := os.Stat("/opt/repose/codex/bin/codex"); err == nil {
+				return "/opt/repose/codex/bin/codex", "/opt/repose/codex/bin/codex"
+			}
+		}
+	}
+	return found, found
+}
+
+// isNativeBinary reports whether path starts with an ELF or Mach-O header,
+// preventing --version probes from executing shell-script shims or test stubs.
+func isNativeBinary(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	var hdr [4]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	// ELF (\x7fELF) or Mach-O (32/64/fat).
+	return hdr == [4]byte{0x7f, 'E', 'L', 'F'} ||
+		hdr == [4]byte{0xcf, 0xfa, 0xed, 0xfe} ||
+		hdr == [4]byte{0xfe, 0xed, 0xfa, 0xcf} ||
+		hdr == [4]byte{0xca, 0xfe, 0xba, 0xbe}
+}
+
+func claudeCatalogFingerprint(homeDir string) string {
+	if homeDir == "" {
+		return ""
+	}
+	var b strings.Builder
+	addFile := func(tag, p string) {
+		if p == "" {
+			return
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			return
+		}
+		b.WriteString(tag)
+		b.WriteByte('=')
+		b.WriteString(p)
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(st.Size(), 10))
+		b.WriteByte(';')
+	}
+	addFile("cat", newestMatchingFile(filepath.Join(homeDir, ".claude", "cache", "model-catalog", "*-cc.json")))
+	addFile("cj", filepath.Join(homeDir, ".claude.json"))
+	addFile("set", filepath.Join(homeDir, ".claude", "settings.json"))
+	return b.String()
+}
+
+func agentCatalogEqual(a, b []AgentOption) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Kind != b[i].Kind || a[i].Installed != b[i].Installed || a[i].Degraded != b[i].Degraded || a[i].DefaultModel != b[i].DefaultModel || len(a[i].Models) != len(b[i].Models) {
+			return false
+		}
+		for j := range a[i].Models {
+			ma, mb := a[i].Models[j], b[i].Models[j]
+			if ma.ID != mb.ID || ma.Label != mb.Label || ma.Section != mb.Section || ma.DefaultEffort != mb.DefaultEffort || len(ma.EffortLevels) != len(mb.EffortLevels) {
+				return false
+			}
+			for k := range ma.EffortLevels {
+				if ma.EffortLevels[k] != mb.EffortLevels[k] {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }

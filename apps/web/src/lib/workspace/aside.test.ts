@@ -100,7 +100,7 @@ describe('workspaceStore ephemeral aside (/btw, /aside, /side)', () => {
 			if (url.includes('/threads') && !url.includes('/thr-1')) {
 				return jsonResponse({ threads: [thread] });
 			}
-			if (url.endsWith('/threads/thr-1')) {
+			if (/\/threads\/thr-1(\?view=light\S*)?$/.test(url)) {
 				return jsonResponse({ thread });
 			}
 			if (url.includes('/agents')) {

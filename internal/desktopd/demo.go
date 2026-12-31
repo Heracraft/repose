@@ -1303,12 +1303,21 @@ func (d *demoBackend) handleDemoWorkspaceHTTP(w http.ResponseWriter, r *http.Req
 			WholeWord:     parseBool(q.Get("word")),
 			Regex:         parseBool(q.Get("regex")),
 			Limit:         limit,
+			NoSnippets:    strings.TrimSpace(q.Get("snippets")) == "0",
 		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_query", err.Error(), nil)
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
+		return
+
+	case sub == "threads/digests" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, workspace.ThreadDigestsResponse{Digests: d.demoDigests(machineSeg)})
+		return
+
+	case sub == "threads/find" && r.Method == http.MethodPost:
+		d.findThreads(w, r, machineSeg)
 		return
 
 	case strings.HasPrefix(sub, "threads/"):

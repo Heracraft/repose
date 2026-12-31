@@ -479,8 +479,9 @@ func macInstallFailed(what string, err error, argumentPath, hostName string) str
 // macHostRemove takes repose off this Mac: the two daemons, every
 // machine's VM (killed: its disk goes with it), the login shares'
 // images, and everything under the root and the logs, so the memory and
-// the disk are the Mac's again. A sudo refusal leaves it as it was and
-// says so.
+// the disk are the Mac's again. Progress is reported per phase and per
+// machine disk/snapshot so large installs never look hung (I-2773). A
+// sudo refusal leaves it as it was and says so.
 func macHostRemove(e *Env) error {
 	p := macHostPaths
 	if term.IsTerminal(int(os.Stdin.Fd())) && macSudoAsks() {
@@ -491,7 +492,12 @@ func macHostRemove(e *Env) error {
 	if err := macSudo("/usr/bin/true"); err != nil {
 		return fmt.Errorf("removing repose takes sudo, which refused: %v", err)
 	}
-	_ = os.RemoveAll(macBaseDir())
+	var pr *progress
+	if e != nil && e.ErrOut != nil {
+		pr = e.newProgress()
+	}
+
+	pr.Phase("Stopping hostd", "Stopped hostd")
 	// Not loaded is done already; every step below is best effort but the
 	// last, which says whether the files went.
 	_ = macSudo("/bin/launchctl", "bootout", "system/"+machost.UpdateLabel)
@@ -508,20 +514,75 @@ func macHostRemove(e *Env) error {
 	// ENG-407, DECISIONS I-2010).
 	doms := []string{"gui/" + strconv.Itoa(uid), "system"}
 	jobs := macGuestJobs(p, doms)
-	for _, j := range jobs {
-		_ = macSudo("/bin/launchctl", "kill", "SIGKILL", j)
-		_ = macSudo("/bin/launchctl", "bootout", j)
+	if len(jobs) > 0 {
+		label := machinesOn(len(jobs))
+		pr.Phase("Stopping "+label, "Stopped "+label)
+		for i, j := range jobs {
+			if len(jobs) > 1 {
+				pr.Relabel(fmt.Sprintf("Stopping %s (%d/%d)", label, i+1, len(jobs)), "Stopped "+label)
+			}
+			_ = macSudo("/bin/launchctl", "kill", "SIGKILL", j)
+			_ = macSudo("/bin/launchctl", "bootout", j)
+		}
 	}
 	// The login shares are disk images attached under the root.
-	for _, mp := range macMountsUnder(p.Root) {
-		_ = macSudo("/usr/bin/hdiutil", "detach", "-quiet", "-force", mp)
+	mounts := macMountsUnder(p.Root)
+	if len(mounts) > 0 {
+		shareWord := "login share"
+		if len(mounts) > 1 {
+			shareWord = fmt.Sprintf("%d login shares", len(mounts))
+		}
+		pr.Phase("Detaching "+shareWord, "Detached "+shareWord)
+		for _, mp := range mounts {
+			_ = macSudo("/usr/bin/hdiutil", "detach", "-quiet", "-force", mp)
+		}
 	}
+	// Remove machine disks and snapshots entry by entry with live progress
+	// so Macs with many large VMs and snapshots never sit silently on a
+	// single `rm -rf` (I-2773).
+	if guests := macDirEntries(macFS(p.Guests())); len(guests) > 0 {
+		noun := "machine disk"
+		if len(guests) > 1 {
+			noun = fmt.Sprintf("%d machine disks", len(guests))
+		}
+		pr.Phase("Removing "+noun, "Removed "+noun)
+		for i, name := range guests {
+			if len(guests) > 1 {
+				pr.Relabel(fmt.Sprintf("Removing %s (%d/%d)", noun, i+1, len(guests)), "Removed "+noun)
+			}
+			_ = macSudo("/bin/rm", "-rf", filepath.Join(p.Guests(), name))
+		}
+	}
+	if snaps := macDirEntries(macFS(p.Snapshots())); len(snaps) > 0 {
+		noun := "snapshot"
+		if len(snaps) > 1 {
+			noun = fmt.Sprintf("%d snapshots", len(snaps))
+		}
+		pr.Phase("Removing "+noun, "Removed "+noun)
+		for i, name := range snaps {
+			if len(snaps) > 1 {
+				pr.Relabel(fmt.Sprintf("Removing %s (%d/%d)", noun, i+1, len(snaps)), "Removed "+noun)
+			}
+			_ = macSudo("/bin/rm", "-rf", filepath.Join(p.Snapshots(), name))
+		}
+	}
+	if macPathExists(macFS(p.Base())) || macPathExists(macBaseDir()) {
+		pr.Phase("Removing Ubuntu base image", "Removed Ubuntu base image")
+		_ = os.RemoveAll(macBaseDir())
+		_ = macSudo("/bin/rm", "-rf", p.Base())
+	} else {
+		_ = os.RemoveAll(macBaseDir())
+	}
+
+	pr.Phase("Removing repose files", "Removed repose files")
 	for _, f := range []string{machost.HostdPlist(), machost.UpdatePlist(), machost.NewsyslogConf} {
 		_ = macSudo("/bin/rm", "-f", f)
 	}
 	if err := macSudo("/bin/rm", "-rf", p.Root, machost.LogDir); err != nil {
+		pr.Fail()
 		return fmt.Errorf("%s was not removed: %v", p.Root, err)
 	}
+	pr.End()
 	// A machine still running holds its memory with its files gone: say
 	// so, with the one command that frees it, rather than nothing.
 	if left := macGuestJobs(p, doms); len(left) > 0 {
@@ -531,6 +592,28 @@ func macHostRemove(e *Env) error {
 		return fmt.Errorf("repose is off this Mac, but %d machines are still running. Restart this Mac to stop them and free their memory", len(left))
 	}
 	return nil
+}
+
+// macDirEntries returns the sorted entry names inside dir, or nil when dir
+// does not exist or cannot be read.
+func macDirEntries(dir string) []string {
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(ents))
+	for _, ent := range ents {
+		names = append(names, ent.Name())
+	}
+	return names
+}
+
+func macPathExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // macGuestJobs are the machines' launchd jobs ("<domain>/<label>"), from

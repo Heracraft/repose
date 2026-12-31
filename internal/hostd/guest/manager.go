@@ -953,8 +953,9 @@ type Manager struct {
 	tallyOnce sync.Once
 
 	// ws holds zero-restart repose-workspace binary hot-swap state (I-2096).
-	ws  *wsState
-	lay *layerState
+	ws         *wsState
+	lay        *layerState
+	agentPacks *agentPackState
 }
 
 // New builds a Manager; Run must be called before commands are dispatched.
@@ -1001,6 +1002,7 @@ func New(cfg Config, d Deps) (*Manager, error) {
 	m.ctx, m.stop = context.WithCancel(context.Background())
 	m.loadWorkspaceTarget()
 	m.loadLayers()
+	m.loadAgentPacks()
 	return m, nil
 }
 
@@ -1016,6 +1018,10 @@ func (m *Manager) Run() {
 	if m.layerOn() {
 		m.wg.Add(1)
 		go m.layerLoop()
+	}
+	if m.agentPacksOn() {
+		m.wg.Add(1)
+		go m.agentPackLoop()
 	}
 	if m.cfg.Owned {
 		// The memory guard (DECISIONS I-1650).
@@ -1263,6 +1269,8 @@ func (m *Manager) newEvent(ev any) *hostdv1.Event {
 		e.Ev = v
 	case *hostdv1.Event_GuestLayer:
 		e.Ev = v
+	case *hostdv1.Event_GuestAgentPacks:
+		e.Ev = v
 	default:
 		// An event kind nobody added here is an event with no payload,
 		// which the api reads as nothing and nobody sees. That is how
@@ -1438,6 +1446,7 @@ func (m *Manager) Hello() *hostdv1.Hello {
 		// (DECISIONS I-1128).
 		gst.BurstDenied = g.BurstDenied
 		gst.Layer = m.layerReport(g)
+		gst.AgentPacks = m.agentPackReport(g)
 		h.Guests = append(h.Guests, gst)
 	}
 	return h
@@ -1616,6 +1625,7 @@ func (m *Manager) forgetSecrets(guestID string) {
 	m.mu.Unlock()
 	m.forgetWorkspace(guestID)
 	m.forgetLayer(guestID)
+	m.forgetAgentPacks(guestID)
 }
 
 // --- dispatch ---------------------------------------------------------
@@ -1681,6 +1691,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetWorkspaceBinary"
 	case *hostdv1.Command_SetLayer:
 		return "SetLayer"
+	case *hostdv1.Command_SetAgentPacks:
+		return "SetAgentPacks"
 	case *hostdv1.Command_PrefetchBase:
 		return "PrefetchBase"
 	case *hostdv1.Command_FreezeGuest:
@@ -2094,6 +2106,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.setHostFreeze(ctx, c.SetHostFreeze), nil)
 	case *hostdv1.Command_SetLayer:
 		return payloadOrErr(id, m.setLayer(c.SetLayer), nil)
+	case *hostdv1.Command_SetAgentPacks:
+		return payloadOrErr(id, m.setAgentPacks(c.SetAgentPacks), nil)
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return payloadOrErr(id, m.setWorkspaceBinary(ctx, c.SetWorkspaceBinary), nil)
 	case *hostdv1.Command_PrefetchBase:

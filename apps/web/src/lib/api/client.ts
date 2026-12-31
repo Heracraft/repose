@@ -656,8 +656,12 @@ export const deleteToken = (name: string) =>
 export const listHosts = (opts: { passive?: boolean } = {}) => request<OwnedHost[]>('/hosts', opts);
 export const createHost = (body: { name?: string }) =>
 	request<OwnedHost>('/hosts', { method: 'POST', body });
-export const deleteHost = (id: string) =>
-	request<void>(`/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** Removes a host of the account's own. `force` removes one that answers
+ * while machines are on it, and destroys those machines with it (I-2773). */
+export const deleteHost = (id: string, opts?: { force?: boolean }) =>
+	request<void>(`/hosts/${encodeURIComponent(id)}${opts?.force ? '?force=true' : ''}`, {
+		method: 'DELETE'
+	});
 /** Parks every machine on a Mac of the account's own, then restarts it (I-1690). */
 export const restartHost = (id: string, force = false) =>
 	request<{ op_id: string }>(`/hosts/${encodeURIComponent(id)}/restart`, {

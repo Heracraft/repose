@@ -793,6 +793,12 @@ func runMCPForward(ctx context.Context, t sshTarget, defs map[string]laptopMCP, 
 		if errors.Is(err, errMCPOldBase) || errors.Is(err, errMCPNotFrames) {
 			return err
 		}
+		if stopErr, stop := backgroundSSHStopErr(ctx, t, err); stop {
+			return stopErr
+		}
+		if reposeCertMissing(t, time.Now()) {
+			return ErrSSHAuthMissing
+		}
 		amu.Lock()
 		left := len(active)
 		amu.Unlock()

@@ -1,5 +1,6 @@
 ---
 title: Projects and lifecycle
+search_title: Stop, freeze, snapshot and restore an agent's machine
 description: Stop and start a machine, undo with snapshots, destroy and bring back, and make temporary machines.
 section: Using repose
 order: 17

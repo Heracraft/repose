@@ -1,5 +1,6 @@
 ---
 title: CLI reference
+search_title: repose CLI reference: commands, flags and config
 description: Every repose command and flag, config.toml, environment variables and exit codes.
 section: Reference
 order: 40
@@ -343,7 +344,7 @@ A cloud `editor` grant is approved on the dashboard only; `reply` can deny it bu
 
 ### `repose say [PROJECT] MESSAGE`
 
-Send a message to the agent on a project, typed into its own terminal. An agent mid-turn gets it when the turn ends. The message is never kept in an event, a log or a notification.
+Send a message to an interactive agent on a project, typed into its terminal (headless trigger runs take no messages). An agent mid-turn gets it when the turn ends. The message is never kept in an event, a log or a notification.
 
 ```
 $ repose say todo-app "run the tests before you commit"
@@ -428,7 +429,7 @@ A Linux x86 machine or Mac mini of yours joins your account as a host, and your 
 | Command                  | What it does |
 | ------------------------ | ------------ |
 | `repose host list`       | Your hosts: state, memory, disk pool, machines and when each last answered. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for names. |
-| `repose host rm [NAME]`  | Take it off your account. Its snapshots are deleted, and repose keeps no copy. Asks first; `-y`/`--yes` doesn't. A host that has stopped answering goes with its machines. Run on that Mac, it also removes repose and every machine on it, and it still does after you removed the host from another computer. For a Linux machine it prints the uninstall line. `--local` leaves your account alone: on a Mac it removes repose and every machine's disk; on Linux it prints the uninstall line. |
+| `repose host rm [NAME]`  | Take it off your account. Its snapshots are deleted, and repose keeps no copy. Asks first; `-y`/`--yes` doesn't. `--force` destroys machines still on an answering host with it (an interactive `repose host rm` asks before doing so, and a host that has stopped answering goes with its machines). Run on that Mac, it also removes repose and every machine on it, and it still does after you removed the host from another computer. For a Linux machine it prints the uninstall line. `--local` leaves your account alone: on a Mac it removes repose and every machine's disk; on Linux it prints the uninstall line. |
 | `repose host restart`    | On a Mac that is your host: save every machine's memory, restart the Mac, and bring them back. Asks first; `-y`/`--yes` doesn't. `--force` restarts even if a machine can't be saved; it starts fresh. A machine that stopped during the save is named as lost. If you aren't logged in at the Mac's screen, nothing can be saved: it asks whether to restart anyway. `--json` prints each machine's outcome. |
 | `repose host set NAME`   | Change a Linux host's settings. `--freeze on\|off` says whether it [freezes idle machines](/docs/secrets#frozen-machines-on-your-own-linux-server); on a host without a TPM chip it asks first, `-y`/`--yes` doesn't. `--json` for JSON. |
 | `repose host hold NAME`  | Hold updates on NAME for `--hours` (default 24, at most 168), except security releases. `--clear` ends the hold. `--json` for JSON. |
@@ -496,7 +497,7 @@ SPEC is `every 15m` or `15m` (15m to 24h), `daily 03:00`, `weekdays 07:00`, `wee
 | Command | What it does |
 | ------- | ------------ |
 | `repose login`                                  | Log in with a code, in a browser. `--no-browser` only prints the link. `--status` prints your account, server and plan, and exits 3 when you aren't logged in. `--browser` is for [other servers](#other-servers). |
-| `repose logout`                                 | Log out on this laptop and revoke its SSH certificate; connections it opened close within 30 seconds. `--purge` removes [the CLI's files](#files-on-your-laptop) on this laptop. `--all-devices` revokes your SSH certificates on every device; asks first, `-y`/`--yes` skips the prompt. |
+| `repose logout`                                 | Log out on this laptop, close active SSH connections here, and revoke its SSH certificate; any remaining sessions close within 30 seconds. `--purge` removes [the CLI's files](#files-on-your-laptop) on this laptop. `--all-devices` revokes your SSH certificates on every device; asks first, `-y`/`--yes` skips the prompt. |
 | `repose account`                                | Show your account, plan or free trial status, limits, and current usage. `--json` for JSON. |
 | `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken, with the browsers you turned on in the dashboard. `--json` for JSON. |
 | `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`, and `--hold off\|DURATION`: how long a report waits while you're at the machine, an hour at most. |

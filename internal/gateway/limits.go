@@ -134,6 +134,12 @@ func (l *limiter) endAuth(src string, outcome authOutcome) (failures int, banned
 		return 0, false
 	}
 	now := l.clock()
+	// Concurrent handshakes already in flight when failure #20 triggers a ban
+	// must not pre-seed the failure counter for the window after the ban ends
+	// (DECISIONS I-2775).
+	if until, ok := l.banned[src]; ok && now.Before(until) {
+		return 0, false
+	}
 	kept := l.failures[src][:0]
 	for _, t := range l.failures[src] {
 		if now.Sub(t) < banWindow {

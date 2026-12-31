@@ -637,7 +637,7 @@ export async function removeOwnedHosts(apiURL: string): Promise<void> {
 		}[];
 	for (const h of await list()) {
 		if (h.state === 'retired' || h.state === 'lost') continue;
-		await fetch(`${apiURL}/hosts/${h.id}`, { method: 'DELETE', headers: auth });
+		await fetch(`${apiURL}/hosts/${h.id}?force=true`, { method: 'DELETE', headers: auth });
 	}
 	const left = (await list()).filter((h) => h.state !== 'retired' && h.state !== 'lost');
 	if (left.length > 0)

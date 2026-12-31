@@ -309,7 +309,11 @@ func NewServer(cfg Config) *Server {
 		tmuxSocket: agentLoginTmuxSocketFor(cfg),
 	})
 	s.agentLogins.onLoggedIn = s.afterAgentLogin
+	s.runner.agentLoggedOut = func(agent AgentKind) bool { return s.agentLogins.cachedLoginState(agent) == loginNotLoggedIn }
 	s.runner.SetAgentLoginHook(s.noteAgentTurnLogin)
+	s.models.SetOnUpdated(func(_ []AgentOption) {
+		broker.Publish(WorkspaceEvent{Type: "agents.updated", Machine: fleet.LocalSlug()})
+	})
 	s.registerRoutes()
 	return s
 }
@@ -546,6 +550,12 @@ func (s *Server) StartWatchers(ctx context.Context) {
 	}()
 	if s.runner.store != nil {
 		go func() {
+			// Once a page that woke the daemon has what it came for.
+			if sleepCtx(ctx, lightFilesDelay) {
+				s.runner.makeLightFiles(ctx, s.runner.store)
+			}
+		}()
+		go func() {
 			if err := endOldOpenCodeTurns(ctx, s.homeDir, s.runner.store.openCodeSessionIDs()); err != nil {
 				// sqlite3's exit status or why it did not start; what it
 				// printed is not in err.
@@ -667,6 +677,7 @@ func ListenUnixSocket(socketPath string) (net.Listener, error) {
 func (s *Server) registerRoutes() {
 	// Health, SSE & Fleet
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("POST /api/v1/internal/agent-reloaded", s.handleInternalAgentReloaded)
 	s.mux.HandleFunc("GET /api/v1/events/stream", s.handleEventsStream)
 	s.mux.HandleFunc("GET /api/v1/fleet", s.handleFleet)
 	s.mux.HandleFunc("POST /api/v1/refresh", s.handleRefresh)
@@ -676,9 +687,14 @@ func (s *Server) registerRoutes() {
 	// Threads & Composer
 	s.mux.HandleFunc("GET /api/v1/threads", s.handleListThreads)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/search", s.handleSearchThreads)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/digests", s.handleThreadDigests)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/find", s.handleFindThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/batch", s.handleBatchThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}", s.handleGetThread)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/turns", s.handleGetThreadTurns)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/steps", s.handleGetThreadSteps)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/find", s.handleFindThreadSteps)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/fork", s.handleForkThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/messages", s.handleSendMessage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/turns/{idx}/rerun", s.handleRerunTurn)
@@ -995,6 +1011,7 @@ func (s *Server) handleSearchThreads(w http.ResponseWriter, r *http.Request) {
 		WholeWord:     parseSearchBool(q.Get("word")),
 		Regex:         parseSearchBool(q.Get("regex")),
 		Limit:         limit,
+		NoSnippets:    strings.TrimSpace(q.Get("snippets")) == "0",
 	}
 	res, err := s.runner.SearchThreads(r.Context(), m, q.Get("q"), opts)
 	if err != nil {
@@ -1007,6 +1024,41 @@ func (s *Server) handleSearchThreads(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "thread search failed")
 		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleThreadDigests(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	digests, err := s.runner.ListThreadDigests(r.Context(), m)
+	if err != nil {
+		return // the client is gone
+	}
+	writeJSON(w, http.StatusOK, ThreadDigestsResponse{Digests: digests})
+}
+
+func (s *Server) handleFindThreads(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req FindThreadsRequest
+	if err := decodeJSON(w, r, &req, maxFindRequestBytes); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		writeJSONError(w, http.StatusBadRequest, "say which thread to find")
+		return
+	}
+	res, err := s.runner.FindThreads(r.Context(), m, req)
+	if err != nil {
+		return // the client is gone
 	}
 	writeJSON(w, http.StatusOK, res)
 }
@@ -1054,7 +1106,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.keepWord()
+	s.keepWord(m, thread.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
@@ -1065,12 +1117,16 @@ func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
 		return
 	}
+	if r.URL.Query().Get("view") == "light" {
+		s.writeLightThread(w, r, m, id)
+		return
+	}
 	thread, err := s.runner.GetThread(r.Context(), m, id)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
+	writeJSON(w, http.StatusOK, map[string]any{"thread": thread})
 }
 
 func (s *Server) handleForkThread(w http.ResponseWriter, r *http.Request) {
@@ -1100,9 +1156,13 @@ func (s *Server) handleForkThread(w http.ResponseWriter, r *http.Request) {
 // keepWord puts what a request changed on disk before its answer goes out, so a
 // daemon that dies a moment later has lost nothing that the person was told is
 // done. The agent does not wait for it.
-func (s *Server) keepWord() {
-	if s.Holding() {
+func (s *Server) keepWord(machine, threadID string) {
+	switch {
+	case !s.Holding():
+	case threadID == "":
 		s.runner.FlushPersistence()
+	default:
+		s.runner.flushThread(machine, threadID)
 	}
 }
 
@@ -1133,7 +1193,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		s.keepWord()
+		s.keepWord(m, id)
 		writeJSON(w, http.StatusOK, compact)
 		return
 	}
@@ -1142,7 +1202,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.keepWord()
+	s.keepWord(m, id)
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
@@ -1347,8 +1407,10 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 		}
 		if leads {
 			s.runner.StopGoalLead(m, id)
+			s.keepWord(m, "") // its workers stop too
+		} else {
+			s.keepWord(m, id)
 		}
-		s.keepWord()
 		writeJSON(w, http.StatusOK, compact)
 		return
 	}
@@ -1359,8 +1421,10 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	if leads {
 		s.runner.StopGoalLead(m, id)
+		s.keepWord(m, "")
+	} else {
+		s.keepWord(m, id)
 	}
-	s.keepWord()
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 

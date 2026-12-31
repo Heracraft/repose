@@ -731,6 +731,91 @@
 		return last?.id ?? null;
 	});
 
+	// Older turns are drawn when a person scrolls up to them. A long thread has
+	// thousands of steps, and opening one draws only what fills the screen.
+	const FIRST_TURNS = 3;
+	const MORE_TURNS = 6;
+	const threadKey = $derived(thread ? scrollKey(thread.machine, thread.id) : null);
+	// By the turn's id: a saved preview counts its turns from another start.
+	let drawn = $state.raw<{ key: string | null; from: string | null }>({ key: null, from: null });
+	const isGap = (t: Turn) => Boolean(t.stub) && !t.prompt && !t.assistant_md && t.steps.length === 0;
+	let wantedFrom = $derived.by(() => {
+		const tail = Math.max(0, turns.length - FIRST_TURNS);
+		let from = drawn.key === threadKey ? drawn.from : undefined;
+		if (from === null) return 0;
+		if (from === undefined) {
+			// A thread that was left scrolled up opens with the turns that were there.
+			const place = recallScroll(threadKey);
+			if (place && !place.pinnedToBottom) from = place.fromTurn;
+		}
+		const at = from ? turns.findIndex((t) => t.id === from) : -1;
+		return at >= 0 ? Math.min(at, tail) : tail;
+	});
+	let drawnFrom = $derived.by(() => {
+		for (let i = turns.length - 1; i >= wantedFrom; i -= 1) {
+			if (isGap(turns[i])) return i + 1;
+		}
+		return wantedFrom;
+	});
+	let drawnTurns = $derived(drawnFrom > 0 ? turns.slice(drawnFrom) : turns);
+	let growing = false;
+
+	function drawOlder(all = false): void {
+		if (drawnFrom === 0 || growing || !scrollEl) return;
+		if (drawnFrom > wantedFrom) {
+			return; // the next ones are on their way, and are drawn when they come
+		}
+		growing = true;
+		const el = scrollEl;
+		const top = el.scrollTop;
+		const height = el.scrollHeight;
+		drawn = { key: threadKey, from: all ? null : (turns[Math.max(0, drawnFrom - MORE_TURNS)]?.id ?? null) };
+		void tick().then(() => {
+			growing = false;
+			// What is on screen stays where it is.
+			if (!pinnedToBottom && pendingScrollRestore === null) el.scrollTop = top + el.scrollHeight - height;
+		});
+	}
+
+	// The turns to draw, and a few above them, are fetched as the person gets near.
+	$effect(() => {
+		if (!thread || !turns.some((t) => t.stub)) return;
+		const { machine, id } = thread;
+		const from = wantedFrom;
+		untrack(() => workspaceStore.wantTurnsFrom(machine, id, from));
+	});
+
+	// A few short turns can leave the screen half empty: draw until it is well filled.
+	$effect(() => {
+		void drawnFrom;
+		void turns.length;
+		if (drawnFrom === 0 || !scrollEl) return;
+		const idle = setTimeout(() => {
+			if (scrollEl && (scrollEl.scrollTop < scrollEl.clientHeight || findLive)) drawOlder(findLive);
+		}, 60);
+		return () => clearTimeout(idle);
+	});
+
+	// Find reads each word of the thread, the folded ones too.
+	$effect(() => {
+		if (!findLive || !thread?.id) return;
+		const { machine, id } = thread;
+		const query = findQuery;
+		const opts = { caseSensitive: findCase, wholeWord: findWord, regex: findRegex };
+		const controller = new AbortController();
+		const typed = setTimeout(
+			() =>
+				void workspaceStore.loadFindText(machine, id, query, opts, controller.signal).then(() => {
+					if (!controller.signal.aborted) drawn = { key: threadKey, from: null };
+				}),
+			query ? 200 : 0
+		);
+		return () => {
+			clearTimeout(typed);
+			controller.abort();
+		};
+	});
+
 	function findTurnEl(turnId: string): HTMLElement | null {
 		return scrollEl?.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(turnId)}"]`) ?? null;
 	}
@@ -1169,9 +1254,11 @@
 		if (thread && pendingScrollRestore === null) {
 			rememberScroll(scrollKey(thread.machine, thread.id), {
 				scrollTop: scrollEl.scrollTop,
-				pinnedToBottom
+				pinnedToBottom,
+				fromTurn: turns[drawnFrom]?.id
 			});
 		}
+		if (scrollEl.scrollTop < scrollEl.clientHeight * 1.5) drawOlder();
 	}
 
 	function pinOnResize(node: HTMLElement): { destroy: () => void } {
@@ -1221,7 +1308,8 @@
 	function jumpToOriginDetails(): void {
 		originExpanded = true;
 		pinnedToBottom = false;
-		scrollEl?.scrollTo({ top: 0, behavior: 'smooth' });
+		drawn = { key: threadKey, from: null };
+		void tick().then(() => scrollEl?.scrollTo({ top: 0, behavior: 'smooth' }));
 	}
 
 	// Pin scroll cleanly when switching threads, receiving streaming chunks, or mounting bottom banners.
@@ -2594,13 +2682,14 @@
 						</button>
 					</div>
 				{/if}
-				{#if thread?.trigger_origin}
+				{#if thread?.trigger_origin && drawnFrom === 0}
 					<div class="turn-origin">
 						<TriggerOriginCard origin={thread.trigger_origin} bind:expanded={originExpanded} />
 					</div>
 				{/if}
 
-				{#each turns as turn, turnIdx (turn.id)}
+				{#each drawnTurns as turn, drawnIdx (turn.id)}
+					{@const turnIdx = drawnFrom + drawnIdx}
 					{@const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined}
 					{@const showNote = showsSystemNote(turn, prevTurn)}
 					{@const isTurnActive = Boolean(
@@ -2927,6 +3016,10 @@
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
 									shell={turn.system_note === 'Shell command'}
 									focusStepRequest={foldFocus?.turnId === turn.id ? foldFocus : null}
+									loadText={(ids) =>
+										thread
+											? workspaceStore.loadStepText(thread.machine, thread.id, turn.id, ids)
+											: Promise.resolve(false)}
 								/>
 							{:else if seg.kind === 'compaction'}
 								<CompactionRow

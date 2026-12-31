@@ -1,6 +1,7 @@
 package desktopd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,22 @@ const (
 	desktopSearchMaxLimit       = 100
 	desktopSearchMaxConcurrency = 6
 	desktopSearchLiveTimeout    = 8 * time.Second
+
+	// desktopSearchFastLiveTimeout bounds one machine's answer to a search
+	// without snippets, which runs as the person types. The machine answers
+	// from memory in 1 to 14 ms, or within its proseColdBudget (1.2 s) while it
+	// still reads its threads; the rest is the network. A machine that takes
+	// longer counts as unanswered and the local archive answers for it.
+	desktopSearchFastLiveTimeout = 2500 * time.Millisecond
+
+	// desktopDigestLiveTimeout bounds one machine's digests, which it makes
+	// under the same proseColdBudget.
+	desktopDigestLiveTimeout = 2500 * time.Millisecond
+
+	// desktopFindLiveTimeout bounds a find across the machines it is tried on:
+	// the machine's finderLLMTimeout (4.5 s) and the network. Past it the
+	// threads are ranked here.
+	desktopFindLiveTimeout = 7 * time.Second
 )
 
 func parseDesktopSearchParams(r *http.Request) (string, workspace.ThreadSearchOptions, string, error) {
@@ -49,6 +66,7 @@ func parseDesktopSearchParams(r *http.Request) (string, workspace.ThreadSearchOp
 		WholeWord:     parseBool(q.Get("word")),
 		Regex:         parseBool(q.Get("regex")),
 		Limit:         limit,
+		NoSnippets:    strings.TrimSpace(q.Get("snippets")) == "0",
 	}
 	machineFilter := strings.TrimSpace(q.Get("machine"))
 	if query != "" {
@@ -76,6 +94,9 @@ func buildGuestSearchQuery(query string, opts workspace.ThreadSearchOptions) str
 	}
 	if opts.Limit > 0 {
 		v.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.NoSnippets {
+		v.Set("snippets", "0")
 	}
 	return v.Encode()
 }
@@ -147,19 +168,7 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var awake []DesktopMachine
-	restingStates := make(map[string]string)
-	for _, m := range fleet.Machines {
-		if machineFilter != "" && m.Slug != machineFilter && m.ID != machineFilter {
-			continue
-		}
-		isAwake, rState := classifyDesktopMachineState(m)
-		if isAwake {
-			awake = append(awake, m)
-		} else if rState != "" {
-			restingStates[m.Slug] = rState
-		}
-	}
+	awake, restingStates := fleetByRest(fleet, machineFilter)
 
 	// Query every awake running machine live (bounded concurrency 6, never dropping >6).
 	type liveOutcome struct {
@@ -171,6 +180,10 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 	liveOutcomes := make([]liveOutcome, len(awake))
 	if len(awake) > 0 {
 		rawQuery := buildGuestSearchQuery(query, opts)
+		timeout := desktopSearchLiveTimeout
+		if opts.NoSnippets {
+			timeout = desktopSearchFastLiveTimeout
+		}
 		sem := make(chan struct{}, desktopSearchMaxConcurrency)
 		var wg sync.WaitGroup
 		for i, m := range awake {
@@ -179,9 +192,10 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				qCtx, cancel := context.WithTimeout(r.Context(), desktopSearchLiveTimeout)
+				qCtx, cancel := context.WithTimeout(r.Context(), timeout)
 				defer cancel()
-				resp, statusCode, qerr := c.searchAwakeMachineLive(qCtx, dm.Slug, rawQuery)
+				var resp workspace.ThreadSearchResponse
+				statusCode, qerr := c.guestJSON(qCtx, dm.Slug, http.MethodGet, "threads/search", rawQuery, nil, &resp)
 				liveOutcomes[idx] = liveOutcome{
 					slug:       dm.Slug,
 					resp:       resp,
@@ -196,7 +210,8 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 	mergedByKey := make(map[string]workspace.ThreadSearchResult)
 	totalThreads := 0
 	totalMatches := 0
-	var unanswered []string
+	indexReady := true
+	var answered, unanswered []string
 	var firstInvalidMsg string
 	for _, lo := range liveOutcomes {
 		if lo.err != nil {
@@ -208,6 +223,10 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 			}
 			unanswered = append(unanswered, lo.slug)
 			continue
+		}
+		answered = append(answered, lo.slug)
+		if lo.resp.IndexReady != nil && !*lo.resp.IndexReady {
+			indexReady = false
 		}
 		totalThreads += lo.resp.TotalThreads
 		totalMatches += lo.resp.TotalMatches
@@ -237,7 +256,10 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, hit := range archived.Results {
+	// Done threads a running machine dropped at its cap are only here.
+	pruned, _ := c.archive.SearchPruned(r.Context(), query, opts, answered)
+
+	for _, hit := range append(archived.Results, pruned.Results...) {
 		key := archiveKey(hit.Thread.Machine, hit.Thread.ID)
 		if _, exists := mergedByKey[key]; !exists {
 			mergedByKey[key] = hit
@@ -273,7 +295,7 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		results = results[:opts.Limit]
 	}
 
-	writeJSON(w, http.StatusOK, workspace.ThreadSearchResponse{
+	out := workspace.ThreadSearchResponse{
 		Query:                   query,
 		TotalThreads:            totalThreads,
 		TotalMatches:            totalMatches,
@@ -283,83 +305,260 @@ func (c *cloudBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		RestingTotal:            restingTotal,
 		UnansweredMachines:      unanswered,
 		UncachedRestingMachines: uncachedResting,
-	})
+	}
+	if opts.NoSnippets {
+		out.IndexReady = &indexReady
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
-func (c *cloudBackend) searchAwakeMachineLive(ctx context.Context, slug, rawQuery string) (workspace.ThreadSearchResponse, int, error) {
-	var out workspace.ThreadSearchResponse
+// guestJSON calls one route of a running machine's Workspace and decodes the
+// answer. It never wakes a machine and never opens a tunnel. body is sent as
+// JSON when it is not nil.
+func (c *cloudBackend) guestJSON(ctx context.Context, slug, method, route, rawQuery string, body []byte, out any) (int, error) {
 	p, _, err := c.resolveProjectCached(ctx, slug)
 	if err != nil {
-		return out, http.StatusNotFound, err
+		return http.StatusNotFound, err
 	}
 	if p.State != "running" || p.Resting != nil {
-		return out, http.StatusConflict, errors.New("machine not running")
+		return http.StatusConflict, errors.New("machine not running")
 	}
-
-	targetPath := "/api/v1/machines/" + url.PathEscape(p.Slug) + "/threads/search"
-
-	// Fast path: use warm SSH workspace tunnel when already connected (never opens a new tunnel for search).
-	if tun := c.tryGetWarmWorkspaceTunnel(p); tun != nil {
-		reqURL := "http://localhost" + targetPath
+	do := func(base string, tr *http.Transport, token string) (int, error) {
+		reqURL := base + "/machines/" + url.PathEscape(p.Slug) + "/" + route
 		if rawQuery != "" {
 			reqURL += "?" + rawQuery
 		}
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if rerr == nil {
-			req.Host = "localhost"
-			req.Header.Set("Accept", "application/json")
-			client := &http.Client{Transport: tun.readTr}
-			resp, derr := client.Do(req)
-			if derr == nil {
-				defer func() { _ = resp.Body.Close() }()
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-				switch resp.StatusCode {
-				case http.StatusOK:
-					if jerr := json.Unmarshal(body, &out); jerr == nil {
-						return out, http.StatusOK, nil
-					}
-				case http.StatusBadRequest:
-					return out, http.StatusBadRequest, errors.New("invalid search query")
-				}
-			}
+		req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(body))
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+		req.Header.Set("Accept", "application/json")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := (&http.Client{Transport: tr}).Do(req)
+		if err != nil {
+			return http.StatusBadGateway, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return http.StatusBadGateway, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, fmt.Errorf("guest status %d", resp.StatusCode)
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
+			return http.StatusBadGateway, err
+		}
+		return http.StatusOK, nil
+	}
+
+	// Fast path: the SSH workspace tunnel, when it is already up.
+	if tun := c.tryGetWarmWorkspaceTunnel(p); tun != nil {
+		status, err := do("http://localhost/api/v1", tun.readTr, "")
+		if err == nil {
+			return status, nil
+		}
+		if status == http.StatusBadRequest {
+			return status, errors.New("invalid search query")
 		}
 	}
 
-	// Standard cloud API workspace proxy fallback.
 	env, _ := c.getEnv()
 	tok, err := cli.ClientAccessToken(ctx, env.Client, false)
 	if err != nil {
-		return out, http.StatusUnauthorized, err
+		return http.StatusUnauthorized, err
 	}
-	apiBase := strings.TrimSuffix(env.Cfg.APIURL, "/")
-	fullURL := apiBase + "/projects/" + url.PathEscape(p.ID) + "/workspace/machines/" + url.PathEscape(p.Slug) + "/threads/search"
-	if rawQuery != "" {
-		fullURL += "?" + rawQuery
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return out, http.StatusInternalServerError, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Accept", "application/json")
+	return do(strings.TrimSuffix(env.Cfg.APIURL, "/")+"/projects/"+url.PathEscape(p.ID)+"/workspace", c.wsReadTransport, tok)
+}
 
-	client := &http.Client{Transport: c.wsReadTransport}
-	resp, err := client.Do(req)
+// fleetByRest splits the fleet the filter allows into running machines and
+// resting ones by state.
+func fleetByRest(fleet FleetResponse, machineFilter string) (awake []DesktopMachine, resting map[string]string) {
+	resting = make(map[string]string)
+	for _, m := range fleet.Machines {
+		if machineFilter != "" && m.Slug != machineFilter && m.ID != machineFilter {
+			continue
+		}
+		isAwake, rState := classifyDesktopMachineState(m)
+		if isAwake {
+			awake = append(awake, m)
+		} else if rState != "" {
+			resting[m.Slug] = rState
+		}
+	}
+	return awake, resting
+}
+
+// collectDigests asks every running machine for its digests and reads the
+// archive for the rest: resting machines, machines that did not answer, and
+// Done threads a running machine dropped.
+func (c *cloudBackend) collectDigests(ctx context.Context, awake []DesktopMachine, resting map[string]string) []workspace.ThreadDigest {
+	live := make([]*workspace.ThreadDigestsResponse, len(awake))
+	sem := make(chan struct{}, desktopSearchMaxConcurrency)
+	var wg sync.WaitGroup
+	for i, m := range awake {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			qCtx, cancel := context.WithTimeout(ctx, desktopDigestLiveTimeout)
+			defer cancel()
+			var resp workspace.ThreadDigestsResponse
+			if _, err := c.guestJSON(qCtx, m.Slug, http.MethodGet, "threads/digests", "", nil, &resp); err == nil {
+				live[i] = &resp
+			}
+		}()
+	}
+	wg.Wait()
+
+	out := []workspace.ThreadDigest{}
+	seen := make(map[string]bool)
+	answered := make(map[string]bool, len(awake))
+	for i, m := range awake {
+		if live[i] == nil {
+			continue
+		}
+		answered[m.Slug] = true
+		for _, d := range live[i].Digests {
+			d.Machine = m.Slug
+			seen[archiveKey(d.Machine, d.ID)] = true
+			out = append(out, d)
+		}
+	}
+	unanswered := make(map[string]bool)
+	for _, m := range awake {
+		unanswered[m.Slug] = !answered[m.Slug]
+	}
+	archived, _ := c.archive.listDigests(func(m archiveMeta) bool {
+		return resting[m.Machine] != "" || unanswered[m.Machine] || (answered[m.Machine] && m.Pruned)
+	})
+	for _, d := range archived {
+		if !seen[archiveKey(d.Machine, d.ID)] {
+			out = append(out, d)
+		}
+	}
+	sortDigests(out)
+	return out
+}
+
+func sortDigests(digests []workspace.ThreadDigest) {
+	sort.SliceStable(digests, func(i, j int) bool { return digests[i].UpdatedAt > digests[j].UpdatedAt })
+}
+
+func (c *cloudBackend) ThreadDigests(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	fleet, err := c.fleetWithForce(r.Context(), false)
 	if err != nil {
-		return out, http.StatusBadGateway, err
+		writeHTTPError(w, err)
+		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	awake, resting := fleetByRest(fleet, strings.TrimSpace(r.URL.Query().Get("machine")))
+	writeJSON(w, http.StatusOK, workspace.ThreadDigestsResponse{Digests: c.collectDigests(r.Context(), awake, resting)})
+}
+
+// decodeFindRequest reads a find's body. It answers the request itself and
+// returns false when there is nothing to find.
+func decodeFindRequest(w http.ResponseWriter, r *http.Request) (workspace.FindThreadsRequest, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req workspace.FindThreadsRequest
+	if err := decodeJSONBody(r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "Invalid JSON body.", nil)
+		return req, false
+	}
+	req = workspace.NormalizeFindRequest(req)
+	if req.Query == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "Say which thread to find.", nil)
+		return req, false
+	}
+	return req, true
+}
+
+// rankFindLocally answers a find without a model.
+func rankFindLocally(req workspace.FindThreadsRequest, start time.Time) workspace.FindThreadsResponse {
+	return workspace.FindThreadsResponse{
+		Query:      req.Query,
+		Hits:       workspace.FallbackRankFindCandidates(req.Query, req.Candidates, req.Limit),
+		Fallback:   true,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+}
+
+// keepAskedHits drops hits that name no candidate of the request.
+func keepAskedHits(req workspace.FindThreadsRequest, hits []workspace.FindThreadHit) []workspace.FindThreadHit {
+	asked := make(map[string]workspace.FindThreadHit, len(req.Candidates))
+	for _, c := range req.Candidates {
+		asked[c.Key] = workspace.FindThreadHit{Key: c.Key, Machine: c.Machine, ID: c.ID}
+	}
+	out := []workspace.FindThreadHit{}
+	for _, h := range hits {
+		if hit, ok := asked[h.Key]; ok {
+			out = append(out, hit)
+		}
+	}
+	return out
+}
+
+// FindThreads has a running machine's finder answer: the one ?machine= names,
+// then one with a tunnel up, then the others. It wakes no machine.
+func (c *cloudBackend) FindThreads(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeFindRequest(w, r)
+	if !ok {
+		return
+	}
+	start := time.Now()
+	fleet, err := c.fleetWithForce(r.Context(), false)
+	if err != nil && len(req.Candidates) == 0 {
+		writeHTTPError(w, err)
+		return
+	}
+	prefer := strings.TrimSpace(r.URL.Query().Get("machine"))
+	awake, resting := fleetByRest(fleet, "")
+	if len(req.Candidates) == 0 {
+		req.Candidates = workspace.FindCandidates(c.collectDigests(r.Context(), awake, resting))
+	}
+	if len(req.Candidates) == 0 {
+		writeJSON(w, http.StatusOK, rankFindLocally(req, start))
+		return
+	}
+	rank := func(m DesktopMachine) int {
+		if prefer != "" && (m.Slug == prefer || m.ID == prefer) {
+			return 0
+		}
+		if p, _, err := c.resolveProjectCached(r.Context(), m.Slug); err == nil && c.tryGetWarmWorkspaceTunnel(p) != nil {
+			return 1
+		}
+		return 2
+	}
+	sort.SliceStable(awake, func(i, j int) bool { return rank(awake[i]) < rank(awake[j]) })
+
+	body, err := json.Marshal(req)
 	if err != nil {
-		return out, http.StatusBadGateway, err
+		writeError(w, http.StatusInternalServerError, "internal", "Could not encode the request.", nil)
+		return
 	}
-	if resp.StatusCode != http.StatusOK {
-		return out, resp.StatusCode, fmt.Errorf("guest search status %d", resp.StatusCode)
+	ctx, cancel := context.WithTimeout(r.Context(), desktopFindLiveTimeout)
+	defer cancel()
+	for _, m := range awake {
+		if ctx.Err() != nil {
+			break
+		}
+		var resp workspace.FindThreadsResponse
+		// A machine with an older Workspace has no such route: ask the next.
+		if _, err := c.guestJSON(ctx, m.Slug, http.MethodPost, "threads/find", "", body, &resp); err != nil {
+			continue
+		}
+		resp.Query, resp.Hits = req.Query, keepAskedHits(req, resp.Hits)
+		resp.DurationMs = time.Since(start).Milliseconds()
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return out, http.StatusBadGateway, err
-	}
-	return out, http.StatusOK, nil
+	writeJSON(w, http.StatusOK, rankFindLocally(req, start))
 }
 
 func (c *cloudBackend) GetArchivedThread(w http.ResponseWriter, r *http.Request, id, tid string) {
@@ -419,7 +618,6 @@ func (d *demoBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error(), nil)
 		return
 	}
-	scope := workspace.NormalizeSearchScope(string(opts.Scope))
 
 	d.mu.RLock()
 	restingTotal := 0
@@ -454,7 +652,7 @@ func (d *demoBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 			restingCovered[th.Machine] = struct{}{}
 		}
 		td := d.demoThreadToDetailLocked(th)
-		res, matched := workspace.SearchThreadDetail(td, matcher, scope)
+		res, matched := workspace.SearchThreadDetailWith(td, matcher, opts)
 		if !matched {
 			continue
 		}
@@ -481,6 +679,40 @@ func (d *demoBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		RestingUncached: max(0, restingTotal-len(restingCovered)),
 		RestingTotal:    restingTotal,
 	})
+}
+
+// demoDigests describes the threads of one machine, or of all.
+func (d *demoBackend) demoDigests(machine string) []workspace.ThreadDigest {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := []workspace.ThreadDigest{}
+	for _, tid := range d.threadOrder {
+		if th := d.threads[tid]; th != nil && (machine == "" || th.Machine == machine) {
+			out = append(out, workspace.BuildThreadProse(d.demoThreadToDetailLocked(th), nil, 0).Digest)
+		}
+	}
+	sortDigests(out)
+	return out
+}
+
+func (d *demoBackend) ThreadDigests(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, workspace.ThreadDigestsResponse{Digests: d.demoDigests(strings.TrimSpace(r.URL.Query().Get("machine")))})
+}
+
+func (d *demoBackend) FindThreads(w http.ResponseWriter, r *http.Request) {
+	d.findThreads(w, r, "")
+}
+
+func (d *demoBackend) findThreads(w http.ResponseWriter, r *http.Request, machine string) {
+	req, ok := decodeFindRequest(w, r)
+	if !ok {
+		return
+	}
+	if len(req.Candidates) == 0 {
+		req.Candidates = workspace.FindCandidates(d.demoDigests(machine))
+	}
+	writeJSON(w, http.StatusOK, rankFindLocally(req, time.Now()))
 }
 
 func (d *demoBackend) GetArchivedThread(w http.ResponseWriter, _ *http.Request, id, tid string) {
@@ -589,6 +821,79 @@ func (l *localBackend) SearchThreads(w http.ResponseWriter, r *http.Request) {
 		Results:            results,
 		UnansweredMachines: []string{slug},
 	})
+}
+
+// workspaceJSON calls one route of the local machine's Workspace.
+func (l *localBackend) workspaceJSON(ctx context.Context, method, route string, body []byte, out any) error {
+	l.mu.RLock()
+	target := "/api/v1/machines/" + url.PathEscape(l.slug) + "/" + route
+	l.mu.RUnlock()
+	if l.wsHandler != nil {
+		req := httptest.NewRequest(method, target, bytes.NewReader(body)).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		l.wsHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			return fmt.Errorf("workspace status %d", rec.Code)
+		}
+		return json.Unmarshal(rec.Body.Bytes(), out)
+	}
+	if l.upstream == nil {
+		return errors.New("no workspace")
+	}
+	return l.upstreamJSON(ctx, method, target, body, out)
+}
+
+func (l *localBackend) digests(ctx context.Context) ([]workspace.ThreadDigest, error) {
+	ctx, cancel := context.WithTimeout(ctx, desktopDigestLiveTimeout)
+	defer cancel()
+	var live workspace.ThreadDigestsResponse
+	if err := l.workspaceJSON(ctx, http.MethodGet, "threads/digests", nil, &live); err == nil && live.Digests != nil {
+		return live.Digests, nil
+	}
+	l.mu.RLock()
+	slug := l.slug
+	l.mu.RUnlock()
+	archived, err := l.archive.ListDigests(slug)
+	sortDigests(archived)
+	return archived, err
+}
+
+func (l *localBackend) ThreadDigests(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	digests := []workspace.ThreadDigest{}
+	if _, err := l.matchLocal(strings.TrimSpace(r.URL.Query().Get("machine"))); err == nil {
+		if digests, err = l.digests(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, "archive_error", "Could not read the local thread archive.", nil)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, workspace.ThreadDigestsResponse{Digests: digests})
+}
+
+func (l *localBackend) FindThreads(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeFindRequest(w, r)
+	if !ok {
+		return
+	}
+	start := time.Now()
+	if len(req.Candidates) == 0 {
+		digests, _ := l.digests(r.Context())
+		req.Candidates = workspace.FindCandidates(digests)
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "Could not encode the request.", nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), desktopFindLiveTimeout)
+	defer cancel()
+	var resp workspace.FindThreadsResponse
+	if len(req.Candidates) == 0 || l.workspaceJSON(ctx, http.MethodPost, "threads/find", body, &resp) != nil {
+		writeJSON(w, http.StatusOK, rankFindLocally(req, start))
+		return
+	}
+	resp.Hits = keepAskedHits(req, resp.Hits)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (l *localBackend) GetArchivedThread(w http.ResponseWriter, _ *http.Request, id, tid string) {

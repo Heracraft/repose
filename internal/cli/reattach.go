@@ -37,7 +37,8 @@ var reattachFinal = []string{"is stopped", "is being destroyed", "no such projec
 
 // reattacher decides whether a dropped attach attaches again.
 type reattacher struct {
-	slug string
+	slug   string
+	target sshTarget
 	// probe is `ssh <target> true`.
 	probe func(ctx context.Context) error
 	// renew issues a new certificate; nil when the command has none to
@@ -55,11 +56,17 @@ type reattacher struct {
 func newReattacher(t sshTarget, slug string, renew func(ctx context.Context) error) *reattacher {
 	return &reattacher{
 		slug:     slug,
+		target:   t,
 		probe:    func(ctx context.Context) error { return runSSHOK(ctx, t, "true") },
 		renew:    renew,
 		wait:     reattachWait,
 		interval: reattachInterval,
 	}
+}
+
+func isExitCode(err error, code int) bool {
+	var xe *exitError
+	return errors.As(err, &xe) && xe.code == code
 }
 
 // again is asked once ssh has ended with 255, after an attach that lasted
@@ -81,6 +88,12 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 	ctx, cancel := context.WithTimeout(parent, r.wait)
 	defer cancel()
 	renewed := false
+	probedEarly := false
+	backoff := r.interval
+	if backoff <= 0 {
+		backoff = reattachInterval
+	}
+	maxBackoff := backoff * 5
 	for {
 		res := make(chan error, 1)
 		go func() { res <- r.probe(ctx) }()
@@ -106,18 +119,56 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 		}
 		var se *sshError
 		if errors.As(err, &se) {
-			if isCertRefusal(se) && r.renew != nil {
-				// A renewal that failed (the api out of reach) is tried
-				// again on the next refusal; a refusal after one that
-				// worked is not something waiting fixes.
+			if fix, ok := laptopSSHFault(se); ok {
+				say("%s", strings.TrimSpace(fmt.Sprintf("%s. %s", sshStderrDetail(se.Stderr), fix)))
+				return false
+			}
+			// Reveal gateway refuseEarly (rate-limit ban / busy) with one
+			// LogLevel=DEBUG1 probe when a pre-handshake close occurs (I-2775).
+			if isEarlySSHClose(se) && !probedEarly && r.target.Args != nil {
+				probedEarly = true
+				perr := runSSHOKWithDebug(ctx, r.target, "true")
+				if perr == nil {
+					return true
+				}
+				var pse *sshError
+				if errors.As(perr, &pse) {
+					se = pse
+				}
+			}
+			kind, detail := classifySSHRefusal(se)
+			switch kind {
+			case refusalCert:
+				if r.renew == nil {
+					say("%s", sshStderrDetail(se.Stderr))
+					return false
+				}
+				// A renewal that failed because the user logged out or the
+				// project vanished cannot succeed on retry (I-2775); transient
+				// API unreachability still retries on the next refusal.
 				if renewed {
 					say("%s", sshStderrDetail(se.Stderr))
 					return false
 				}
-				if r.renew(ctx) == nil {
+				rerr := r.renew(ctx)
+				if rerr == nil {
 					renewed = true
+					backoff = r.interval
 					continue
 				}
+				if IsNotLoggedIn(rerr) || isExitCode(rerr, ExitNotLoggedIn) || isExitCode(rerr, ExitProjectNotFound) || IsGatewayRateLimited(rerr) || IsPermanentSSHRefusal(rerr) {
+					say("%s", briefErr(rerr))
+					return false
+				}
+			case refusalRateLimited:
+				say("%s", detail)
+				return false
+			case refusalOffline:
+				say("%s", sshStderrDetail(se.Stderr))
+				return false
+			case refusalFinal:
+				say("%s", detail)
+				return false
 			}
 			low := strings.ToLower(se.Stderr)
 			for _, m := range reattachFinal {
@@ -135,7 +186,8 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 			return false
 		}
 		select {
-		case <-time.After(r.interval):
+		case <-time.After(backoff):
+			backoff = min(backoff*2, maxBackoff)
 		case <-ctx.Done():
 		case p, ok := <-in:
 			if !ok || reattachStopKey(p) {

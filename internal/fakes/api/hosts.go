@@ -692,18 +692,19 @@ func (f *Fake) deleteHost(w http.ResponseWriter, r *http.Request) *apiError {
 			return nil
 		}
 		gone := h.State == "unreachable" || h.State == "lost"
-		if slugs := f.slugsOnHost(h.ID, u.ID); len(slugs) > 0 && !gone {
+		force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+		if slugs := f.slugsOnHost(h.ID, u.ID); len(slugs) > 0 && !gone && !force {
 			word := "machines"
 			if len(slugs) == 1 {
 				word = "machine"
 			}
-			return errf("conflict", "%s still holds %d %s. A machine stays on the host it was made on, so remove them first: %s.",
+			return errf("conflict", "%s still holds %d %s (%s). Remove them first, or pass force=true to destroy them with the host.",
 				h.Name, len(slugs), word, strings.Join(slugs, ", ")).
 				withDetail(map[string]any{"reason": "host_has_projects", "projects": slugs})
 		}
-		// A host that has stopped answering goes with its machines
-		// (I-2010), as the real api destroys them with it.
-		if gone {
+		// A host that has stopped answering (I-2010), or a forced remove
+		// (I-2773), destroys its machines with it as the real api does.
+		if gone || force {
 			for _, p := range f.projects {
 				if p.owner == u.ID && !p.destroyed && p.HostID == h.ID {
 					p.destroyed = true

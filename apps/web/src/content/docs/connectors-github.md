@@ -1,5 +1,6 @@
 ---
 title: GitHub connector
+search_title: Per-repo GitHub access for Claude Code and Codex
 description: Machines use GitHub as you, through repose's GitHub App. Each machine reaches its own repository, and more when you approve.
 section: Using repose
 parent: connectors

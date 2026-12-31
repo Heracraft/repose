@@ -1,5 +1,6 @@
 ---
 title: AWS connector
+search_title: Scoped AWS access for Claude Code without stored keys
 description: Let agents use AWS through roles in your account. No AWS key is stored anywhere, and no AWS credential enters the machine.
 section: Using repose
 parent: connectors

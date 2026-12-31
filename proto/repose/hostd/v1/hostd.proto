@@ -153,6 +153,23 @@ message GuestStatus {
   string resting_tier = 11;
   // Unset from an older hostd and before this one has looked.
   GuestLayer layer = 12;  // DECISIONS I-2688
+  // Per-agent live-update pack states as hostd knows them (DECISIONS I-2777).
+  GuestAgentPacks agent_packs = 13;
+}
+
+// GuestAgentPacks reports a guest's per-agent live-update states (DECISIONS I-2777).
+message GuestAgentPacks {
+  string guest_id = 1;
+  repeated GuestAgentPack agents = 2;
+}
+
+message GuestAgentPack {
+  string agent = 1;
+  string version = 2;
+  string target = 3;
+  string attempt_version = 4;
+  string result = 5;
+  string reason = 6;
 }
 
 // GuestLayer is a guest's core layer as hostd knows it: in Hello, and as an
@@ -741,6 +758,7 @@ message Command {
     FreezeGuest freeze_guest = 38; // DECISIONS I-2581
     SetLayer set_layer = 39; // DECISIONS I-2688
     SetHostFreeze set_host_freeze = 45; // DECISIONS I-2722
+    SetAgentPacks set_agent_packs = 46; // DECISIONS I-2777
   }
 }
 
@@ -813,6 +831,28 @@ message SetUpdateHold { int64 until_unix = 1; }
 // host keeps it. Only a hostd that names `host_freeze` in Hello.features
 // takes it; any other answers invalid_argument.
 message SetHostFreeze { string freeze = 1; }
+
+// SetAgentPacks says which live per-agent CLI packs each erofs guest of the
+// host should run (DECISIONS I-2777, docs/interfaces/guest-layer.md). Independent
+// of SetLayer so agent CLIs update without core-layer soak or VM restart.
+// Only sent to hosts advertising "guest_agent_packs" in Hello.features.
+message SetAgentPacks {
+  repeated AgentPackWish agents = 1;
+}
+
+message AgentPackWish {
+  string agent = 1;
+  repeated AgentPackRelease releases = 2;
+  string version = 3;
+  map<string, string> guests = 4; // guest_id -> version ("base" reverts)
+  bool revert = 5;
+}
+
+message AgentPackRelease {
+  string version = 1;
+  string amd64_url = 2;
+  string arm64_url = 3;
+}
 
 // DeleteSnapshot removes one snapshot a host keeps on its own disk (an
 // owned host's --snapshot-dir, DECISIONS I-1372, I-1636): the api's
@@ -1225,6 +1265,7 @@ message Event {
     TriggerRunEvent trigger_run = 17;  // DECISIONS I-1256
     ConnectorAuthFailed connector_auth_failed = 18; // DECISIONS I-1850
     GuestLayer guest_layer = 19; // DECISIONS I-2688
+    GuestAgentPacks guest_agent_packs = 20; // DECISIONS I-2777
   }
 }
 

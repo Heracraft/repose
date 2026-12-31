@@ -39,6 +39,7 @@ import {
 } from './linuxGpu';
 import { buildApplicationMenu, installNonMacShortcuts } from './menu';
 import { DaemonEventWatcher, type NotificationTarget } from './notifications';
+import { detectMacBundleCodeSigned } from './ota/macSigning';
 import type { UpdateChannel } from './ota/manifest';
 import { DesktopUpdater, type OtaUpdateStatus } from './ota/updater';
 import { RendererProtocolStore } from './rendererServer';
@@ -1596,10 +1597,12 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
 }
 
 function isMacBundleSigned(): boolean {
-	if (process.platform !== 'darwin' || !app.isPackaged) return false;
-	if (process.env.REPOSE_DESKTOP_MAC_SIGNED === '1') return true;
-	const codeResources = path.resolve(process.execPath, '../../_CodeSignature/CodeResources');
-	return fs.existsSync(codeResources);
+	return detectMacBundleCodeSigned({
+		platform: process.platform,
+		isPackaged: app.isPackaged,
+		execPath: process.execPath,
+		env: process.env
+	});
 }
 
 async function relaunchCleanly(execPath?: string): Promise<void> {

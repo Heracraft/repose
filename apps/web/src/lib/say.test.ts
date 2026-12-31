@@ -9,14 +9,15 @@ const guestSource = readFileSync(join(repo, 'internal', 'guestd', 'sample', 'say
 const apiSource = readFileSync(join(repo, 'internal', 'api', 'http', 'say.go'), 'utf8');
 const serviceSource = readFileSync(join(repo, 'internal', 'api', 'say', 'say.go'), 'utf8');
 
-/** The six refusal reasons internal/api/http/say.go's sayErr can send. */
+/** The seven refusal reasons internal/api/http/say.go's sayErr can send. */
 const REASONS = [
 	'text_too_long',
 	'not_running',
 	'machine_unreachable',
 	'no_agent',
 	'several_agents',
-	'at_dialog'
+	'at_dialog',
+	'headless_trigger'
 ] as const;
 
 function refusal(reason: string, code = 'conflict'): ApiError {
@@ -34,7 +35,7 @@ describe('sayRefusal', () => {
 				refusal(reason, reason === 'several_agents' ? 'invalid' : 'conflict')
 			)?.text;
 			expect(text, reason).toBeTruthy();
-			if (reason === 'at_dialog') continue;
+			if (reason === 'at_dialog' || reason === 'headless_trigger') continue;
 			expect(text, reason).not.toContain('the api said something else');
 		}
 	});
@@ -80,6 +81,25 @@ describe('sayRefusal', () => {
 			null
 		);
 		expect(sayRefusal(err)).toEqual({ text: `${said}.` });
+	});
+
+	// I-2782: a working headless one-shot trigger explains itself rather than
+	// claiming no agent is running, and never exposes a CLI flag.
+	it('passes the machine sentence for a headless trigger through with no flags', () => {
+		const said =
+			'Trigger ops-worker is running headless (one-shot) and takes no messages. Fire a new trigger run, or start an interactive agent session to message it';
+		const err = new ApiError(
+			{ code: 'conflict', message: said, detail: { reason: 'headless_trigger' } },
+			409,
+			null
+		);
+		const p = sayRefusal(err);
+		expect(p).toEqual({ text: `${said}.` });
+		expect(p?.text).not.toContain('--');
+		expect(p?.command).toBeUndefined();
+		expect(failedProblem({ reason: 'headless_trigger', detail: said })).toEqual({
+			text: `${said}.`
+		});
 	});
 
 	it('leaves anything it does not know to the caller', () => {
@@ -169,12 +189,12 @@ describe('failedProblem', () => {
 		const body = fn.slice(0, fn.indexOf('\n}\n'));
 		const reasons = [...body.matchAll(/return "(\w+)"/g)].map((m) => m[1]);
 		expect(reasons.sort()).toEqual(['machine_unreachable', 'no_agent', 'several_agents']);
-		for (const reason of [...reasons, 'at_dialog']) {
+		for (const reason of [...reasons, 'at_dialog', 'headless_trigger']) {
 			const p = failedProblem({
 				reason,
 				detail: '2 agents are running: claude, codex. Name one with --agent'
 			});
-			if (reason === 'at_dialog') continue;
+			if (reason === 'at_dialog' || reason === 'headless_trigger') continue;
 			expect(p?.text, reason).toBeTruthy();
 			expect(p?.text, reason).not.toContain('--');
 		}

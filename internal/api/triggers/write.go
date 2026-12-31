@@ -550,7 +550,7 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, t Trigger, source, sta
 	return Run{ID: id, ProjectID: t.ProjectID, TriggerID: &t.ID, TriggerName: t.Name,
 		Source: source, State: state, Reason: reason, CommandID: &id,
 		PayloadPath: opts.PayloadPath, DryRun: opts.DryRun, PayloadRun: opts.PayloadRun,
-		FinishedAt: finished, CreatedAt: now}, nil
+		FinishedAt: finished, CreatedAt: now, Headless: t.Headless}, nil
 }
 
 func nilStr(s string) any {
@@ -1290,7 +1290,7 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 }
 
 func (s *Store) runTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (Run, error) {
-	rows, err := tx.Query(ctx, `select `+runCols+` from trigger_runs where id = $1`, id)
+	rows, err := tx.Query(ctx, `select `+runColsR+`, `+runHeadlessExpr+runFromJoin+` where r.id = $1`, id)
 	if err != nil {
 		return Run{}, err
 	}
@@ -1298,7 +1298,7 @@ func (s *Store) runTx(ctx context.Context, tx pgx.Tx, id uuid.UUID) (Run, error)
 	if !rows.Next() {
 		return Run{}, ErrRunNotFound
 	}
-	return scanRun(rows)
+	return scanRunHeadless(rows)
 }
 
 // pruneRuns keeps the newest RunsKept of a trigger. Per trigger and not

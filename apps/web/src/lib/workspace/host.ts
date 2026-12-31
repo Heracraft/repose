@@ -27,6 +27,9 @@ import type {
 	TerminalWindow,
 	ThreadCheckpointsResponse,
 	ThreadDetail,
+	FindThreadsRequest,
+	FindThreadsResponse,
+	ThreadDigest,
 	ThreadSearchResponse,
 	ThreadSearchScope,
 	ThreadSummary,
@@ -245,7 +248,9 @@ export interface WorkspaceHostApiAdapter {
 	getThread?(
 		machine: string,
 		threadId: string,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		/** Query of the light view (docs/interfaces/workspace-thread-open.md). */
+		query?: string
 	): Promise<{ thread: ThreadDetail }>;
 	getCommands?(
 		machine: string,
@@ -314,9 +319,26 @@ export interface WorkspaceHostApiAdapter {
 			wholeWord?: boolean;
 			regex?: boolean;
 			limit?: number;
+			snippets?: boolean;
 		},
 		signal?: AbortSignal
 	): Promise<ThreadSearchResponse | null>;
+	/**
+	 * What the threads were about, on one machine or, with none named, on every
+	 * machine, saved threads of resting ones included. Null on older daemons.
+	 */
+	fetchThreadDigests?(
+		machine?: string,
+		signal?: AbortSignal
+	): Promise<{ digests: ThreadDigest[] } | null>;
+	/**
+	 * Has an awake machine read the description, `machine` first. It may go on
+	 * to any other awake machine, and wakes none. Null on older daemons.
+	 */
+	findThreadsByDescription?(
+		req: FindThreadsRequest,
+		opts?: { machine?: string; signal?: AbortSignal; timeoutMs?: number }
+	): Promise<FindThreadsResponse | null>;
 	/** Reads a full archived ThreadDetail for read-only viewing of stopped/resting threads. */
 	getArchivedThread?(
 		machine: string,

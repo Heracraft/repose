@@ -60,6 +60,46 @@ func TestLimiterBansAfterTwentyFailures(t *testing.T) {
 	}
 }
 
+// I-2775: concurrent handshakes already in flight when failure #20 triggers a
+// ban must not pre-seed l.failures[src] during the active ban.
+func TestLimiterInFlightFailuresDuringActiveBanDoNotPreSeedNextWindow(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	l := newLimiter(4, func() time.Time { return now })
+	for i := 0; i < banFailures-1; i++ {
+		if !l.beginAuth("src") {
+			t.Fatalf("refused at failure %d", i)
+		}
+		l.endAuth("src", authFailed)
+	}
+	// Four concurrent handshakes enter before the 20th finishes.
+	for i := 0; i < 4; i++ {
+		if !l.beginAuth("src") {
+			t.Fatalf("concurrent attempt %d refused", i)
+		}
+	}
+	if n, banned := l.endAuth("src", authFailed); n != banFailures || !banned {
+		t.Fatalf("20th failure: n=%d banned=%v", n, banned)
+	}
+	// The remaining 3 in-flight handshakes finish 1s later while the ban is active.
+	now = now.Add(time.Second)
+	for i := 0; i < 3; i++ {
+		if n, banned := l.endAuth("src", authFailed); n != 0 || banned {
+			t.Fatalf("in-flight failure %d during active ban: n=%d banned=%v, want 0 false", i, n, banned)
+		}
+	}
+	// Advance just past banDuration (banDuration == banWindow; the 3 in-flight
+	// failures at t+1s would still be inside banWindow if they had been stored).
+	now = now.Add(banDuration)
+	for i := 0; i < banFailures-1; i++ {
+		if !l.beginAuth("src") {
+			t.Fatalf("post-ban failure %d banned early", i+1)
+		}
+		if _, banned := l.endAuth("src", authFailed); banned {
+			t.Fatalf("post-ban failure %d banned early (pre-seeded by in-flight failures)", i+1)
+		}
+	}
+}
+
 func TestConnCounter(t *testing.T) {
 	c := &connCounter{max: 2}
 	a, b := c.acquire(), c.acquire()

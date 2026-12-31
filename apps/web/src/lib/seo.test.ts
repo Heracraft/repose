@@ -9,6 +9,7 @@ import {
 	ROBOTS_DISALLOW_PATHS,
 	canonicalUrl,
 	docJsonLd,
+	docPageTitle,
 	homeJsonLd,
 	isPublicIndexablePath,
 	jsonLdScript,
@@ -63,6 +64,17 @@ describe('SEO technical guardrails (I-2601)', () => {
 		}
 	});
 
+	// A title past about 60 characters and a description past about 160 are
+	// cut in a search result, and two pages with one title compete (I-2794).
+	it('gives every docs page its own search title and description that fit a result', () => {
+		const titles = DOCS.map((d) => docPageTitle(d));
+		expect(new Set(titles).size).toBe(titles.length);
+		expect(new Set(DOCS.map((d) => d.description)).size).toBe(DOCS.length);
+		expect(DOCS.filter((d) => docPageTitle(d).length > 65).map((d) => d.slug)).toEqual([]);
+		expect(DOCS.filter((d) => d.description.length > 160).map((d) => d.slug)).toEqual([]);
+		for (const t of titles) expect(t).toMatch(/\brepose\b/);
+	});
+
 	it('emits valid robots.txt disallowing private routes and pointing to sitemap.xml', () => {
 		const txt = robotsTxt();
 		expect(txt).toContain('User-agent: *\nAllow: /\n');
@@ -104,6 +116,7 @@ describe('SEO technical guardrails (I-2601)', () => {
 		const graph = data['@graph'] as Record<string, unknown>[];
 		const org = graph.find((n) => n['@type'] === 'Organization');
 		const app = graph.find((n) => n['@type'] === 'SoftwareApplication');
+		expect(graph.find((n) => n['@type'] === 'WebSite')?.name).toBe('repose');
 		expect(org).toBeDefined();
 		expect(app).toBeDefined();
 		const offers = app!.offers as Record<string, unknown>[];

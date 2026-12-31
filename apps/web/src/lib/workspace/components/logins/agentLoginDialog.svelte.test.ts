@@ -416,6 +416,36 @@ describe('AgentLoginDialog', () => {
 		expect(mockStore.updateThreadSettings).not.toHaveBeenCalled();
 	});
 
+	it('refreshes models when the already-selected agent logs in', async () => {
+		mockStore.draftNewThread = true;
+		mockStore.draftAgent = 'claude';
+		mockApi.startAgentLogin.mockResolvedValue({
+			agent: agent({ login: 'logged_in', attempt: attempt({ state: 'done', url: undefined }) }),
+			joined: false
+		});
+		agentLogins.open('kanali', 'claude');
+		await settle();
+		expect(mockStore.refreshAgents).toHaveBeenCalledWith({ machine: 'kanali', force: true });
+		expect(mockStore.setDraftAgentModel).not.toHaveBeenCalled();
+	});
+
+	it('refreshes models when another agent logs in while the current agent is already logged in', async () => {
+		mockStore.draftNewThread = true;
+		mockStore.draftAgent = 'codex';
+		agentLogins.seed('kanali', [
+			agent({ login: 'not_logged_in' }),
+			agent({ agent: 'codex', label: 'Codex', flow: 'device_code', login: 'logged_in' })
+		]);
+		mockApi.startAgentLogin.mockResolvedValue({
+			agent: agent({ login: 'logged_in', attempt: attempt({ state: 'done', url: undefined }) }),
+			joined: false
+		});
+		agentLogins.open('kanali', 'claude');
+		await settle();
+		expect(mockStore.refreshAgents).toHaveBeenCalledWith({ machine: 'kanali', force: true });
+		expect(mockStore.setDraftAgentModel).not.toHaveBeenCalled();
+	});
+
 	it('leaves an open thread alone when the agent that logged in lists no model', async () => {
 		mockStore.draftNewThread = false;
 		mockStore.activeThread = { id: 'th-1', agent: 'claude', status: 'error', turns: [{ prompt: 'p' }] };

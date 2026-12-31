@@ -133,5 +133,13 @@ func (c *Client) CreateHost(ctx context.Context, req CreateHostRequest) (*Host, 
 }
 
 func (c *Client) DeleteHost(ctx context.Context, id string) error {
-	return c.delete(ctx, "/hosts/"+url.PathEscape(id), nil)
+	return c.DeleteHostForce(ctx, id, false)
+}
+
+func (c *Client) DeleteHostForce(ctx context.Context, id string, force bool) error {
+	path := "/hosts/" + url.PathEscape(id)
+	if force {
+		path += "?force=true"
+	}
+	return c.delete(ctx, path, nil)
 }
