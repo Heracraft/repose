@@ -4,7 +4,14 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { DiagLogger, formatDiagnosticInfo } from '../diagLog';
 import { readRuntimePrefs, writeRuntimePrefs } from '../linuxGpu';
+import {
+	classifyMacUpdateErrorReason,
+	inspectMacBundleLocation,
+	MAC_APP_SWAP_SCRIPT,
+	type MacExecFileFn
+} from './macSwap';
 import {
 	compareVersion,
 	formatSignedText,
@@ -1167,10 +1174,12 @@ describe('macOS Homebrew Cask detection and template contract', () => {
 			expect(signed).toEqual({
 				managedBy: 'dmg',
 				selfUpdatable: true,
+				macBundlePath: fs.realpathSync(downloadsApp),
+				macUpdateStrategy: 'squirrel',
 				upgradeHint: undefined
 			});
 
-			const unsigned = detectInstallMode({
+			const adhocWritable = detectInstallMode({
 				platform: 'darwin',
 				appRoot: downloadsAppRoot,
 				execPath: downloadsExec,
@@ -1178,9 +1187,27 @@ describe('macOS Homebrew Cask detection and template contract', () => {
 				isMacCodeSigned: false,
 				caskroomDirs: [caskroom]
 			});
-			expect(unsigned).toEqual({
+			expect(adhocWritable).toEqual({
+				managedBy: 'dmg',
+				selfUpdatable: true,
+				macBundlePath: fs.realpathSync(downloadsApp),
+				macUpdateStrategy: 'direct',
+				upgradeHint: undefined
+			});
+
+			const readOnly = detectInstallMode({
+				platform: 'darwin',
+				appRoot: downloadsAppRoot,
+				execPath: downloadsExec,
+				isPackaged: true,
+				isMacCodeSigned: false,
+				isMacBundleWritable: false,
+				caskroomDirs: [caskroom]
+			});
+			expect(readOnly).toEqual({
 				managedBy: 'dmg',
 				selfUpdatable: false,
+				macBundlePath: fs.realpathSync(downloadsApp),
 				upgradeHint: 'Download the latest release from GitHub Releases'
 			});
 		} finally {
@@ -1226,6 +1253,8 @@ describe('macOS Homebrew Cask detection and template contract', () => {
 			expect(ownership).toEqual({
 				managedBy: 'dmg',
 				selfUpdatable: true,
+				macBundlePath: fs.realpathSync(runningApp),
+				macUpdateStrategy: 'squirrel',
 				upgradeHint: undefined
 			});
 		} finally {
@@ -1394,6 +1423,8 @@ describe('macOS Homebrew Cask detection and template contract', () => {
 			).toEqual({
 				managedBy: 'dmg',
 				selfUpdatable: true,
+				macBundlePath: fs.realpathSync(dmgMetaApp),
+				macUpdateStrategy: 'squirrel',
 				upgradeHint: undefined
 			});
 		} finally {
@@ -1417,5 +1448,513 @@ describe('macOS Homebrew Cask detection and template contract', () => {
 
 		const hint = upgradeHintFor('homebrew');
 		expect(hint).toBe(`brew upgrade --cask ${token}`);
+	});
+});
+
+describe('macOS direct OTA swap and Squirrel hardening (I-2816)', () => {
+	function writeFakeMacApp(root: string, opts: { version: string; bundleId?: string; omitSidecar?: boolean }): string {
+		const appDir = path.join(root, 'Repose.app');
+		const contents = path.join(appDir, 'Contents');
+		fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
+		fs.mkdirSync(path.join(contents, 'Resources', 'app'), { recursive: true });
+		fs.mkdirSync(path.join(contents, 'Resources', 'bin'), { recursive: true });
+		fs.mkdirSync(path.join(contents, 'Frameworks', 'Electron Framework.framework'), {
+			recursive: true
+		});
+		fs.writeFileSync(path.join(contents, 'MacOS', 'Repose'), '#!/bin/sh\n', { mode: 0o755 });
+		fs.writeFileSync(
+			path.join(contents, 'Info.plist'),
+			`<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>${opts.bundleId ?? 'run.repose.desktop'}</string><key>CFBundleShortVersionString</key><string>${opts.version}</string></dict></plist>\n`
+		);
+		fs.writeFileSync(
+			path.join(contents, 'Resources', 'app', 'package.json'),
+			JSON.stringify({ name: 'repose-desktop', version: opts.version })
+		);
+		if (!opts.omitSidecar) {
+			fs.writeFileSync(path.join(contents, 'Resources', 'bin', 'repose-desktopd'), '#!/bin/sh\n', {
+				mode: 0o755
+			});
+		}
+		fs.writeFileSync(
+			path.join(contents, 'Frameworks', 'Electron Framework.framework', 'Electron Framework'),
+			'macho'
+		);
+		return appDir;
+	}
+
+	async function startMacFeedServer(
+		privateKey: string,
+		version: string,
+		zipBytes: Buffer,
+		seq = 20
+	): Promise<{ url: string; close: () => void }> {
+		let baseUrl = '';
+		const server = http.createServer((req, res) => {
+			const manifest: OtaManifest = {
+				schema: 1,
+				channel: 'stable',
+				version,
+				seq,
+				publishedAt: '2026-12-31T00:00:00Z',
+				assets: {
+					'darwin-arm64': {
+						url: `${baseUrl}/Repose-${version}-macos-arm64.zip`,
+						sha256: sha256HexBuffer(zipBytes),
+						size: zipBytes.length
+					}
+				}
+			};
+			if (req.url === '/manifest.json') {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify(manifest));
+				return;
+			}
+			if (req.url === '/manifest.json.sig') {
+				res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+				res.end(signManifest(manifest, privateKey));
+				return;
+			}
+			if (req.url === `/Repose-${version}-macos-arm64.zip`) {
+				res.writeHead(200, { 'Content-Type': 'application/zip' });
+				res.end(zipBytes);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+		const addr = server.address() as { port: number };
+		baseUrl = `http://127.0.0.1:${addr.port}`;
+		return { url: baseUrl, close: () => server.close() };
+	}
+
+	it('disables self-update for mounted DMG /Volumes and Gatekeeper AppTranslocation paths even when signed', () => {
+		for (const execPath of [
+			'/Volumes/Repose/Repose.app/Contents/MacOS/Repose',
+			'/private/var/folders/ab/cd/T/AppTranslocation/1234-5678/d/Repose.app/Contents/MacOS/Repose'
+		]) {
+			const loc = inspectMacBundleLocation({ probePaths: [execPath] });
+			expect(loc?.writable).toBe(false);
+			const ownership = detectInstallMode({
+				platform: 'darwin',
+				execPath,
+				isPackaged: true,
+				isMacCodeSigned: true,
+				caskroomDirs: []
+			});
+			expect(ownership.managedBy).toBe('dmg');
+			expect(ownership.selfUpdatable).toBe(false);
+			expect(ownership.macUpdateStrategy).toBeUndefined();
+		}
+	});
+
+	it('stages, verifies, unstages on channel switch, and applies direct macOS bundle updates on ad-hoc installs', async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-mac-direct-'));
+		const { publicKey, privateKey } = makeTestKeyPair();
+		const zipPayload = Buffer.from('PK\x03\x04verified-macos-direct-zip');
+		const feed = await startMacFeedServer(privateKey, '0.1.16', zipPayload, 15);
+		const userDataDir = path.join(tmp, 'userData');
+		const diagLog = new DiagLogger(path.join(userDataDir, 'logs', 'desktop.log'));
+
+		try {
+			const appsDir = path.join(tmp, 'Applications');
+			const installedApp = writeFakeMacApp(appsDir, { version: '0.1.15' });
+			const commands: Array<{ file: string; args: readonly string[] }> = [];
+			const fakeExec: MacExecFileFn = async (file, args) => {
+				commands.push({ file, args });
+				if (file === '/usr/bin/ditto') {
+					const destDir = args[3];
+					writeFakeMacApp(destDir, { version: '0.1.16' });
+				}
+				return { stdout: '', stderr: '' };
+			};
+
+			const spawnedCalls: Array<{
+				parentPid: number;
+				targetAppPath: string;
+				stagedAppPath: string;
+				stagingRoot: string;
+			}> = [];
+			let directExitHookCalled = false;
+
+			const updater = new DesktopUpdater({
+				currentVersion: '0.1.15',
+				userDataDir,
+				appRoot: path.join(installedApp, 'Contents', 'Resources', 'app'),
+				execPath: path.join(installedApp, 'Contents', 'MacOS', 'Repose'),
+				platform: 'darwin',
+				arch: 'arm64',
+				isPackaged: true,
+				isMacCodeSigned: false,
+				caskroomDirs: [],
+				env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+				pubKeyPem: publicKey,
+				diagLog,
+				macExecFile: fakeExec,
+				macSwapSpawner: (opts) => {
+					spawnedCalls.push(opts);
+				},
+				runMacDirectSwapAndExit: (spawnSwapper) => {
+					directExitHookCalled = true;
+					spawnSwapper();
+				}
+			});
+
+			expect(updater.getInstallOwnership()).toMatchObject({
+				managedBy: 'dmg',
+				selfUpdatable: true,
+				macUpdateStrategy: 'direct'
+			});
+
+			const status = await updater.checkForUpdates();
+			expect(status.phase).toBe('ready');
+			expect(status.latestVersion).toBe('0.1.16');
+			expect(commands.map((c) => c.file)).toEqual(['/usr/bin/ditto', '/usr/bin/codesign']);
+			expect(commands[1].args.slice(0, 3)).toEqual(['--verify', '--deep', '--strict']);
+
+			const applyRes = updater.applyUpdate();
+			expect(applyRes).toEqual({ ok: true });
+			expect(directExitHookCalled).toBe(true);
+			expect(spawnedCalls).toHaveLength(1);
+			const spawnedOpts = spawnedCalls[0];
+			expect(spawnedOpts.targetAppPath).toBe(fs.realpathSync(installedApp));
+			expect(spawnedOpts.stagedAppPath).toMatch(/ready-0\.1\.16\/Repose\.app$/);
+			expect(fs.existsSync(spawnedOpts.stagedAppPath)).toBe(true);
+
+			// Channel change unstages a direct macOS bundle cleanly.
+			const switched = updater.setChannel('nightly');
+			expect(switched.phase).toBe('idle');
+			expect(fs.existsSync(spawnedOpts.stagedAppPath)).toBe(false);
+		} finally {
+			feed.close();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('rejects bad macOS bundles (wrong bundle ID, version drift, failed codesign) with path-free reason logs', async () => {
+		const cases: Array<{
+			name: string;
+			expectedReason: string;
+			makeExec: () => MacExecFileFn;
+		}> = [
+			{
+				name: 'wrong CFBundleIdentifier',
+				expectedReason: 'bundle_id_mismatch',
+				makeExec: () => async (file, args) => {
+					if (file === '/usr/bin/ditto') {
+						writeFakeMacApp(args[3], { version: '0.1.16', bundleId: 'com.evil.spoof' });
+					}
+					return { stdout: '', stderr: '' };
+				}
+			},
+			{
+				name: 'version mismatch',
+				expectedReason: 'bundle_version_mismatch',
+				makeExec: () => async (file, args) => {
+					if (file === '/usr/bin/ditto') {
+						writeFakeMacApp(args[3], { version: '0.1.12' });
+					}
+					return { stdout: '', stderr: '' };
+				}
+			},
+			{
+				name: 'missing sidecar',
+				expectedReason: 'bundle_incomplete',
+				makeExec: () => async (file, args) => {
+					if (file === '/usr/bin/ditto') {
+						writeFakeMacApp(args[3], { version: '0.1.16', omitSidecar: true });
+					}
+					return { stdout: '', stderr: '' };
+				}
+			},
+			{
+				name: 'codesign verify failure',
+				expectedReason: 'codesign_verify',
+				makeExec: () => async (file, args) => {
+					if (file === '/usr/bin/ditto') {
+						writeFakeMacApp(args[3], { version: '0.1.16' });
+						return { stdout: '', stderr: '' };
+					}
+					throw new Error('/Users/secret/Repose.app: a sealed resource is missing or invalid');
+				}
+			}
+		];
+
+		for (const tc of cases) {
+			const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-mac-bad-'));
+			const { publicKey, privateKey } = makeTestKeyPair();
+			const zipPayload = Buffer.from(`PK\x03\x04bad-${tc.name}`);
+			const feed = await startMacFeedServer(privateKey, '0.1.16', zipPayload, 16);
+			const userDataDir = path.join(tmp, 'userData');
+			const logPath = path.join(userDataDir, 'logs', 'desktop.log');
+			const diagLog = new DiagLogger(logPath);
+
+			try {
+				const installedApp = writeFakeMacApp(path.join(tmp, 'Applications'), { version: '0.1.15' });
+				const updater = new DesktopUpdater({
+					currentVersion: '0.1.15',
+					userDataDir,
+					appRoot: path.join(installedApp, 'Contents', 'Resources', 'app'),
+					execPath: path.join(installedApp, 'Contents', 'MacOS', 'Repose'),
+					platform: 'darwin',
+					arch: 'arm64',
+					isPackaged: true,
+					isMacCodeSigned: false,
+					caskroomDirs: [],
+					env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+					pubKeyPem: publicKey,
+					diagLog,
+					macExecFile: tc.makeExec()
+				});
+
+				const status = await updater.checkForUpdates();
+				expect(status.phase, tc.name).toBe('error');
+				expect(status.errorCode, tc.name).toBe('install');
+				expect(status.errorStep, tc.name).toBe('extract');
+				const logText = fs.readFileSync(logPath, 'utf8');
+				expect(logText, tc.name).toContain(`reason=${tc.expectedReason}`);
+				expect(logText, tc.name).not.toContain('/Users/secret');
+				expect(logText, tc.name).not.toContain(tmp);
+			} finally {
+				feed.close();
+				fs.rmSync(tmp, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it('handles Squirrel update-not-available, handoff timeout, signature classification, and clean quitAndInstall hook', async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-mac-sq-'));
+		const { publicKey, privateKey } = makeTestKeyPair();
+		const zipPayload = Buffer.from('PK\x03\x04signed-macos-zip');
+		const feed = await startMacFeedServer(privateKey, '0.2.0', zipPayload, 21);
+
+		try {
+			// 1. update-not-available settles cleanly instead of hanging forever.
+			{
+				const userDataDir = path.join(tmp, 'u1');
+				const logPath = path.join(userDataDir, 'logs', 'desktop.log');
+				const diagLog = new DiagLogger(logPath);
+				const removed: string[] = [];
+				const listeners = new Map<string, (...args: unknown[]) => void>();
+				const fakeSquirrel: MacSquirrelBridge = {
+					setFeedURL() {},
+					once(event, listener) {
+						listeners.set(event, listener as (...args: unknown[]) => void);
+					},
+					removeListener(event) {
+						removed.push(event);
+					},
+					checkForUpdates() {
+						queueMicrotask(() => listeners.get('update-not-available')?.());
+					},
+					quitAndInstall() {}
+				};
+				const updater = new DesktopUpdater({
+					currentVersion: '0.1.15',
+					userDataDir,
+					appRoot: '/Applications/Repose.app/Contents/Resources/app',
+					execPath: '/Applications/Repose.app/Contents/MacOS/Repose',
+					platform: 'darwin',
+					arch: 'arm64',
+					isPackaged: true,
+					isMacCodeSigned: true,
+					caskroomDirs: [],
+					env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+					pubKeyPem: publicKey,
+					diagLog,
+					macAutoUpdater: fakeSquirrel
+				});
+				const status = await updater.checkForUpdates();
+				expect(status.phase).toBe('error');
+				expect(status.errorCode).toBe('install');
+				expect(status.errorStep).toBe('handoff');
+				expect(removed).toContain('update-downloaded');
+				expect(removed).toContain('error');
+				expect(fs.readFileSync(logPath, 'utf8')).toContain('reason=update_not_available');
+			}
+
+			// 2. Squirrel signature failure logs safe path-free reason=code_signature.
+			{
+				const userDataDir = path.join(tmp, 'u2');
+				const logPath = path.join(userDataDir, 'logs', 'desktop.log');
+				const diagLog = new DiagLogger(logPath);
+				const listeners = new Map<string, (...args: unknown[]) => void>();
+				const fakeSquirrel: MacSquirrelBridge = {
+					setFeedURL() {},
+					once(event, listener) {
+						listeners.set(event, listener as (...args: unknown[]) => void);
+					},
+					checkForUpdates() {
+						queueMicrotask(() =>
+							listeners.get('error')?.(
+								new Error(
+									'Code signature at URL file:///Users/alice/Library/Caches/run.repose.desktop.ShipIt/update.x/Repose.app/ did not pass validation: code failed to satisfy specified code requirement(s)'
+								)
+							)
+						);
+					},
+					quitAndInstall() {}
+				};
+				const updater = new DesktopUpdater({
+					currentVersion: '0.1.15',
+					userDataDir,
+					appRoot: '/Applications/Repose.app/Contents/Resources/app',
+					execPath: '/Applications/Repose.app/Contents/MacOS/Repose',
+					platform: 'darwin',
+					arch: 'arm64',
+					isPackaged: true,
+					isMacCodeSigned: true,
+					caskroomDirs: [],
+					env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+					pubKeyPem: publicKey,
+					diagLog,
+					macAutoUpdater: fakeSquirrel
+				});
+				const status = await updater.checkForUpdates();
+				expect(status.phase).toBe('error');
+				const logText = fs.readFileSync(logPath, 'utf8');
+				expect(logText).toContain('reason=code_signature');
+				expect(logText).not.toContain('alice');
+			}
+
+			// 3. Squirrel handoff timeout settles cleanly and routes applyUpdate through runMacSquirrelQuitAndInstall.
+			{
+				const userDataDir = path.join(tmp, 'u3');
+				const logPath = path.join(userDataDir, 'logs', 'desktop.log');
+				const diagLog = new DiagLogger(logPath);
+				const fakeHangingSquirrel: MacSquirrelBridge = {
+					setFeedURL() {},
+					once() {},
+					checkForUpdates() {},
+					quitAndInstall() {}
+				};
+				const updater = new DesktopUpdater({
+					currentVersion: '0.1.15',
+					userDataDir,
+					appRoot: '/Applications/Repose.app/Contents/Resources/app',
+					execPath: '/Applications/Repose.app/Contents/MacOS/Repose',
+					platform: 'darwin',
+					arch: 'arm64',
+					isPackaged: true,
+					isMacCodeSigned: true,
+					caskroomDirs: [],
+					env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+					pubKeyPem: publicKey,
+					diagLog,
+					macAutoUpdater: fakeHangingSquirrel,
+					macSquirrelTimeoutMs: 50
+				});
+				const status = await updater.checkForUpdates();
+				expect(status.phase).toBe('error');
+				expect(fs.readFileSync(logPath, 'utf8')).toContain('reason=handoff_timeout');
+			}
+
+			// 4. Successful Squirrel handoff sends Content-Length and invokes runMacSquirrelQuitAndInstall.
+			{
+				const userDataDir = path.join(tmp, 'u4');
+				let feedUrl = '';
+				let zipContentLength = '';
+				let quitHookUsed = false;
+				let quitCalled = false;
+				const listeners = new Map<string, (...args: unknown[]) => void>();
+				const fakeSquirrel: MacSquirrelBridge = {
+					setFeedURL({ url }) {
+						feedUrl = url;
+					},
+					once(event, listener) {
+						listeners.set(event, listener as (...args: unknown[]) => void);
+					},
+					checkForUpdates() {
+						void fetch(`${feedUrl}?cb=1`)
+							.then((r) => r.json() as Promise<{ url: string }>)
+							.then(async (f) => {
+								const z = await fetch(f.url);
+								zipContentLength = z.headers.get('content-length') ?? '';
+								await z.arrayBuffer();
+								listeners.get('update-downloaded')?.();
+							});
+					},
+					quitAndInstall() {
+						quitCalled = true;
+					}
+				};
+				const updater = new DesktopUpdater({
+					currentVersion: '0.1.15',
+					userDataDir,
+					appRoot: '/Applications/Repose.app/Contents/Resources/app',
+					execPath: '/Applications/Repose.app/Contents/MacOS/Repose',
+					platform: 'darwin',
+					arch: 'arm64',
+					isPackaged: true,
+					isMacCodeSigned: true,
+					caskroomDirs: [],
+					env: { REPOSE_DESKTOP_UPDATE_URL: feed.url },
+					pubKeyPem: publicKey,
+					macAutoUpdater: fakeSquirrel,
+					runMacSquirrelQuitAndInstall: (fn) => {
+						quitHookUsed = true;
+						fn();
+					}
+				});
+				const status = await updater.checkForUpdates();
+				expect(status.phase).toBe('ready');
+				expect(zipContentLength).toBe(String(zipPayload.length));
+				expect(updater.applyUpdate()).toEqual({ ok: true });
+				expect(quitHookUsed).toBe(true);
+				expect(quitCalled).toBe(true);
+			}
+		} finally {
+			feed.close();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('executes MAC_APP_SWAP_SCRIPT atomically with spaces in paths and cleans staging + backup', () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repose-ota-swap-script-'));
+		try {
+			const appsDir = path.join(tmp, 'My Apps');
+			const stagingRoot = path.join(tmp, 'user data', 'ota', 'staging');
+			const targetApp = writeFakeMacApp(appsDir, { version: '0.1.15' });
+			const stagedApp = writeFakeMacApp(path.join(stagingRoot, 'ready-0.1.16'), { version: '0.1.16' });
+
+			// Pass an already-exited PID (999999999 is not running) and relaunchMode=none.
+			const res = spawnSync(
+				'/bin/sh',
+				['-c', MAC_APP_SWAP_SCRIPT, 'repose-ota-swap', '999999999', targetApp, stagedApp, stagingRoot, 'none'],
+				{ encoding: 'utf8', timeout: 15_000 }
+			);
+			expect(res.status, res.stderr).toBe(0);
+			const pkg = JSON.parse(
+				fs.readFileSync(path.join(targetApp, 'Contents', 'Resources', 'app', 'package.json'), 'utf8')
+			) as { version: string };
+			expect(pkg.version).toBe('0.1.16');
+			expect(fs.existsSync(stagingRoot)).toBe(false);
+			expect(fs.readdirSync(appsDir)).toEqual(['Repose.app']);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it('classifies macOS error reasons and formats self_updatable in diagnostics without leaking paths', () => {
+		expect(classifyMacUpdateErrorReason(new Error('Cannot update while running on a read-only volume'))).toBe(
+			'read_only_volume'
+		);
+		expect(classifyMacUpdateErrorReason(new Error('AppTranslocation prevented write'))).toBe(
+			'app_translocated'
+		);
+		const summary = formatDiagnosticInfo({
+			appVersion: '0.1.16',
+			electronVersion: '35.7.5',
+			chromeVersion: '134.0.0',
+			nodeVersion: '22.0.0',
+			platform: 'darwin',
+			arch: 'arm64',
+			osRelease: '27.3.0',
+			installMode: 'dmg',
+			selfUpdatable: true,
+			updateChannel: 'stable',
+			updatePhase: 'ready'
+		});
+		expect(summary).toContain('Updater: install=dmg self_updatable=true channel=stable status=ready');
 	});
 });

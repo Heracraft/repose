@@ -17,6 +17,17 @@ import {
 	type PlatformArchKey,
 	type UpdateChannel
 } from './manifest';
+import {
+	classifyMacUpdateErrorReason,
+	cleanupStaleMacStaging,
+	extractAndVerifyMacApp,
+	findMacAppBundleRoot,
+	inspectMacBundleLocation,
+	MacDirectUpdateError,
+	spawnMacAppSwapper,
+	type MacExecFileFn,
+	type MacSwapSpawnerFn
+} from './macSwap';
 import { fs } from './originalFs';
 import { RELEASE_PUBKEY_PEM } from './releaseKey';
 import { extractTarGzSafely } from './tarSafe';
@@ -45,10 +56,14 @@ export interface InstallMetaFile {
 	channel?: UpdateChannel;
 }
 
+export type MacUpdateStrategy = 'squirrel' | 'direct';
+
 export interface InstallOwnership {
 	managedBy: InstallManagedBy;
 	selfUpdatable: boolean;
 	installRoot?: string;
+	macBundlePath?: string;
+	macUpdateStrategy?: MacUpdateStrategy;
 	channel?: UpdateChannel;
 	upgradeHint?: string;
 }
@@ -126,8 +141,9 @@ export interface MacSquirrelBridge {
 	setFeedURL(opts: { url: string }): void;
 	checkForUpdates(): void;
 	quitAndInstall(): void;
-	once(event: 'update-downloaded', listener: () => void): void;
+	once(event: 'update-downloaded' | 'update-not-available', listener: () => void): void;
 	once(event: 'error', listener: (err: Error) => void): void;
+	removeListener?(event: string, listener: (...args: any[]) => void): void;
 }
 
 export interface DesktopUpdaterOptions {
@@ -140,11 +156,17 @@ export interface DesktopUpdaterOptions {
 	arch?: string;
 	isPackaged?: boolean;
 	isMacCodeSigned?: boolean;
+	isMacBundleWritable?: boolean;
 	caskroomDirs?: readonly string[];
 	env?: NodeJS.ProcessEnv;
 	pubKeyPem?: string;
 	diagLog?: DiagLogger;
 	macAutoUpdater?: MacSquirrelBridge;
+	macExecFile?: MacExecFileFn;
+	macSwapSpawner?: MacSwapSpawnerFn;
+	macSquirrelTimeoutMs?: number;
+	runMacSquirrelQuitAndInstall?: (quitAndInstall: () => void) => void;
+	runMacDirectSwapAndExit?: (spawnSwapper: () => void) => void;
 	relaunchApp?: (execPath?: string) => void;
 	getDaemonVersion?: () => string | undefined;
 	initialCheckDelayMs?: number;
@@ -155,6 +177,7 @@ export interface DesktopUpdaterOptions {
 const DEFAULT_INITIAL_CHECK_DELAY_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_HEALTHY_CONFIRM_DELAY_MS = 10_000;
+const DEFAULT_MAC_SQUIRREL_HANDOFF_TIMEOUT_MS = 120_000;
 const RELEASES_PAGE_URL = 'https://github.com/Heracraft/repose-desktop/releases';
 /** Builds kept under `<installRoot>/versions/` on portable Linux. */
 export const MAX_INSTALLED_VERSIONS = 5;
@@ -283,19 +306,6 @@ function readDirEntries(dir: string) {
 	}
 }
 
-function findMacAppBundleRoot(candidatePath: string): string | null {
-	const normalized = candidatePath.replace(/\/+$/, '');
-	if (!normalized) return null;
-	const contentsMatch = normalized.match(/^((?:.*?\/)?[^/]+\.app)\/Contents(?:\/|$)/);
-	if (contentsMatch?.[1]) {
-		return contentsMatch[1];
-	}
-	if (/(?:^|\/)[^/]+\.app$/.test(normalized)) {
-		return normalized;
-	}
-	return null;
-}
-
 function isMacHomebrewCaskInstall(
 	probePaths: readonly string[],
 	caskroomDirs: readonly string[]
@@ -356,6 +366,7 @@ export function detectInstallMode(opts: {
 	resourcesPath?: string;
 	isPackaged?: boolean;
 	isMacCodeSigned?: boolean;
+	isMacBundleWritable?: boolean;
 	homeDir?: string;
 	pacmanLocalDir?: string;
 	dpkgInfoDir?: string;
@@ -366,6 +377,37 @@ export function detectInstallMode(opts: {
 	const appRoot = opts.appRoot ?? '';
 	const resourcesPath = opts.resourcesPath ?? '';
 	const homeDir = opts.homeDir ?? os.homedir();
+
+	const probePaths = [appRoot, resourcesPath, execPath].filter(Boolean).map((p) => {
+		try {
+			return fs.realpathSync(p);
+		} catch {
+			return p;
+		}
+	});
+
+	const darwinDmgOwnership = (metaChannel?: UpdateChannel): InstallOwnership => {
+		const macLoc = inspectMacBundleLocation({
+			probePaths,
+			isMacBundleWritable: opts.isMacBundleWritable
+		});
+		const canSelfUpdate = Boolean(
+			platform === 'darwin' && opts.isPackaged && macLoc && macLoc.writable
+		);
+		const macUpdateStrategy: MacUpdateStrategy | undefined = canSelfUpdate
+			? opts.isMacCodeSigned
+				? 'squirrel'
+				: 'direct'
+			: undefined;
+		return {
+			managedBy: 'dmg',
+			selfUpdatable: canSelfUpdate,
+			...(macLoc ? { macBundlePath: macLoc.bundlePath } : {}),
+			...(macUpdateStrategy ? { macUpdateStrategy } : {}),
+			...(metaChannel ? { channel: metaChannel } : {}),
+			upgradeHint: canSelfUpdate ? undefined : upgradeHintFor('dmg')
+		};
+	};
 
 	const metaCandidates = [
 		...(resourcesPath ? [path.join(resourcesPath, 'install-meta.json')] : []),
@@ -391,13 +433,7 @@ export function detectInstallMode(opts: {
 			};
 		}
 		if (meta.managedBy === 'dmg') {
-			const canSquirrel = Boolean(platform === 'darwin' && opts.isPackaged && opts.isMacCodeSigned);
-			return {
-				managedBy: 'dmg',
-				selfUpdatable: canSquirrel,
-				...(metaChannel ? { channel: metaChannel } : {}),
-				upgradeHint: canSquirrel ? undefined : upgradeHintFor('dmg')
-			};
+			return darwinDmgOwnership(metaChannel);
 		}
 		return {
 			managedBy: meta.managedBy,
@@ -406,14 +442,6 @@ export function detectInstallMode(opts: {
 			upgradeHint: upgradeHintFor(meta.managedBy)
 		};
 	}
-
-	const probePaths = [appRoot, resourcesPath, execPath].filter(Boolean).map((p) => {
-		try {
-			return fs.realpathSync(p);
-		} catch {
-			return p;
-		}
-	});
 
 	if (platform === 'darwin') {
 		const caskroomDirs = opts.caskroomDirs ?? DEFAULT_HOMEBREW_CASKROOM_DIRS;
@@ -432,12 +460,7 @@ export function detectInstallMode(opts: {
 				upgradeHint: upgradeHintFor('homebrew')
 			};
 		}
-		const canSquirrel = Boolean(opts.isPackaged && opts.isMacCodeSigned);
-		return {
-			managedBy: 'dmg',
-			selfUpdatable: canSquirrel,
-			upgradeHint: canSquirrel ? undefined : upgradeHintFor('dmg')
-		};
+		return darwinDmgOwnership();
 	}
 
 	if (platform === 'linux') {
@@ -667,6 +690,7 @@ export class DesktopUpdater {
 	private healthyTimer: ReturnType<typeof setTimeout> | null = null;
 	private macFeedServer: http.Server | null = null;
 	private stagedVersion: string | null = null;
+	private stagedMacAppPath: string | null = null;
 	private stopped = false;
 	/** Set once switchVersion has moved `current`; no download may move it again before the relaunch. */
 	private switchingVersion = false;
@@ -686,6 +710,7 @@ export class DesktopUpdater {
 			resourcesPath: opts.resourcesPath,
 			isPackaged: opts.isPackaged,
 			isMacCodeSigned: opts.isMacCodeSigned,
+			isMacBundleWritable: opts.isMacBundleWritable,
 			caskroomDirs: opts.caskroomDirs
 		});
 
@@ -858,10 +883,18 @@ export class DesktopUpdater {
 	}
 
 	/**
-	 * Points `current` back at the running build and forgets the downloaded
-	 * one. Returns false where a staged update cannot be taken back (macOS).
+	 * Points `current` back at the running build (portable Linux) or drops a
+	 * staged macOS bundle (direct swap) and forgets the downloaded one. Returns
+	 * false where a staged update cannot be taken back (Squirrel.Mac).
 	 */
 	private unstagePortableUpdate(): boolean {
+		if (this.stagedMacAppPath) {
+			cleanupStaleMacStaging(this.stagingDir);
+			this.opts.diagLog?.log('ota_unstaged', { version: this.stagedVersion ?? '' });
+			this.stagedMacAppPath = null;
+			this.stagedVersion = null;
+			return true;
+		}
 		const root = this.ownership.installRoot;
 		if (!this.isPortableLinux || !root) return false;
 		const runningTarget = path.join('versions', this.opts.currentVersion);
@@ -1042,6 +1075,10 @@ export class DesktopUpdater {
 	 */
 	onWorkspaceReady(): void {
 		if (this.stopped) return;
+
+		if (this.platform === 'darwin' && !this.stagedMacAppPath && !this.checkingPromise) {
+			cleanupStaleMacStaging(this.stagingDir);
+		}
 
 		if (this.readPendingLatch() && !this.healthyTimer) {
 			const confirmMs = this.opts.healthyConfirmDelayMs ?? DEFAULT_HEALTHY_CONFIRM_DELAY_MS;
@@ -1245,11 +1282,17 @@ export class DesktopUpdater {
 			// Codes and the step, never the exception's text: an `fs` error names a
 			// path under the home directory, and people paste this log into chats.
 			const errorCode = updateErrorCode(err, step);
+			const macReason =
+				this.platform === 'darwin' &&
+				(step === 'handoff' || step === 'extract' || step === 'swap' || err instanceof MacDirectUpdateError)
+					? classifyMacUpdateErrorReason(err)
+					: undefined;
 			this.opts.diagLog?.log('ota_check_error', {
 				channel,
 				code: err instanceof OtaManifestError ? err.code : errorCode,
 				step,
-				errno: errnoName(err)
+				errno: errnoName(err),
+				reason: macReason
 			});
 			// A build already downloaded is still ready, whatever this check ran into.
 			if (this.stagedVersion) {
@@ -1533,7 +1576,16 @@ export class DesktopUpdater {
 		asset: OtaAsset,
 		releaseUrl: string
 	): Promise<OtaUpdateStatus> {
-		if (!this.opts.macAutoUpdater) {
+		const strategy = this.ownership.macUpdateStrategy;
+		if (strategy === 'squirrel' && !this.opts.macAutoUpdater) {
+			return this.emitStatus({
+				phase: 'available',
+				latestVersion: manifest.version,
+				releaseUrl,
+				checkedAt: Date.now()
+			});
+		}
+		if (strategy !== 'squirrel' && strategy !== 'direct') {
 			return this.emitStatus({
 				phase: 'available',
 				latestVersion: manifest.version,
@@ -1576,14 +1628,48 @@ export class DesktopUpdater {
 				return this.getStatus();
 			}
 
+			if (strategy === 'direct') {
+				step = 'extract';
+				const staged = await extractAndVerifyMacApp({
+					zipPath,
+					stagingDir: this.stagingDir,
+					expectedVersion: manifest.version,
+					execFileFn: this.opts.macExecFile
+				});
+				fs.rmSync(zipPath, { force: true });
+
+				if (this.status.channel !== manifest.channel) {
+					cleanupStaleMacStaging(this.stagingDir);
+					return this.getStatus();
+				}
+
+				this.recordSeq(manifest.channel, manifest.seq);
+				this.stagedVersion = manifest.version;
+				this.stagedMacAppPath = staged.stagedAppPath;
+				this.opts.diagLog?.log('ota_staged_ready', {
+					version: manifest.version,
+					seq: manifest.seq,
+					mode: 'macos-direct'
+				});
+				return this.emitStatus({
+					phase: 'ready',
+					latestVersion: manifest.version,
+					releaseUrl,
+					progressPct: 100,
+					checkedAt: Date.now()
+				});
+			}
+
 			// Spin up a 1-shot loopback feed on 127.0.0.1 for Squirrel.Mac. From here
 			// Squirrel unzips and swaps the bundle natively: no `fs` call of ours
 			// names a path inside `Repose.app`, so the `.asar` it holds never meets
 			// Electron's patched `fs`.
 			step = 'handoff';
 			this.closeMacFeedServer();
+			const zipSize = fs.statSync(zipPath).size;
 			const server = http.createServer((req, res) => {
-				if (req.url === '/feed.json') {
+				const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+				if (pathname === '/feed.json') {
 					const addr = server.address();
 					const port = typeof addr === 'object' && addr ? addr.port : 0;
 					const body = JSON.stringify({
@@ -1596,8 +1682,11 @@ export class DesktopUpdater {
 					res.end(body);
 					return;
 				}
-				if (req.url === '/update.zip') {
-					res.writeHead(200, { 'Content-Type': 'application/zip' });
+				if (pathname === '/update.zip') {
+					res.writeHead(200, {
+						'Content-Type': 'application/zip',
+						'Content-Length': String(zipSize)
+					});
 					fs.createReadStream(zipPath).pipe(res);
 					return;
 				}
@@ -1614,19 +1703,32 @@ export class DesktopUpdater {
 				});
 			});
 
-			const squirrel = this.opts.macAutoUpdater;
+			const squirrel = this.opts.macAutoUpdater!;
+			const handoffTimeoutMs =
+				this.opts.macSquirrelTimeoutMs ?? DEFAULT_MAC_SQUIRREL_HANDOFF_TIMEOUT_MS;
 			await new Promise<void>((resolve, reject) => {
 				let settled = false;
+				const onDownloaded = () => done();
+				const onNotAvailable = () => done(new Error('Squirrel reported update not available'));
+				const onError = (err: Error) => done(err);
+				const timer = setTimeout(() => {
+					done(new Error('Squirrel handoff timed out'));
+				}, handoffTimeoutMs);
 				const done = (err?: Error) => {
 					if (settled) return;
 					settled = true;
+					clearTimeout(timer);
+					squirrel.removeListener?.('update-downloaded', onDownloaded);
+					squirrel.removeListener?.('update-not-available', onNotAvailable);
+					squirrel.removeListener?.('error', onError);
 					this.closeMacFeedServer();
 					fs.rmSync(zipPath, { force: true });
 					if (err) reject(err);
 					else resolve();
 				};
-				squirrel.once('update-downloaded', () => done());
-				squirrel.once('error', (err) => done(err));
+				squirrel.once('update-downloaded', onDownloaded);
+				squirrel.once('update-not-available', onNotAvailable);
+				squirrel.once('error', onError);
 				squirrel.setFeedURL({ url: `http://127.0.0.1:${port}/feed.json` });
 				squirrel.checkForUpdates();
 			});
@@ -1663,12 +1765,51 @@ export class DesktopUpdater {
 			return { ok: false, error: 'No staged update ready to apply' };
 		}
 
+		if (
+			this.platform === 'darwin' &&
+			this.ownership.macUpdateStrategy === 'direct' &&
+			this.stagedMacAppPath &&
+			this.ownership.macBundlePath
+		) {
+			const stagedAppPath = this.stagedMacAppPath;
+			const targetAppPath = this.ownership.macBundlePath;
+			if (!fs.existsSync(stagedAppPath) || !fs.existsSync(targetAppPath)) {
+				this.stagedVersion = null;
+				this.stagedMacAppPath = null;
+				return { ok: false, error: 'Staged update is no longer on disk' };
+			}
+			const spawner = this.opts.macSwapSpawner ?? spawnMacAppSwapper;
+			const spawnSwapper = () => {
+				spawner({
+					parentPid: process.pid,
+					targetAppPath,
+					stagedAppPath,
+					stagingRoot: this.stagingDir
+				});
+			};
+			this.opts.diagLog?.log('ota_apply_relaunch', {
+				version: this.stagedVersion,
+				mode: 'macos-direct'
+			});
+			if (this.opts.runMacDirectSwapAndExit) {
+				this.opts.runMacDirectSwapAndExit(spawnSwapper);
+			} else {
+				spawnSwapper();
+			}
+			return { ok: true };
+		}
+
 		if (this.platform === 'darwin' && this.opts.macAutoUpdater) {
+			const squirrel = this.opts.macAutoUpdater;
 			this.opts.diagLog?.log('ota_apply_relaunch', {
 				version: this.stagedVersion,
 				mode: 'macos-squirrel'
 			});
-			this.opts.macAutoUpdater.quitAndInstall();
+			if (this.opts.runMacSquirrelQuitAndInstall) {
+				this.opts.runMacSquirrelQuitAndInstall(() => squirrel.quitAndInstall());
+			} else {
+				squirrel.quitAndInstall();
+			}
 			return { ok: true };
 		}
 

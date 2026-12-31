@@ -162,6 +162,7 @@ jobs:
           - arch: x64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
+    environment: release
     permissions:
       contents: read
     env:
@@ -351,8 +352,22 @@ jobs:
             --notes "Rolling OTA manifest pointer for Repose Desktop ${CHANNEL} channel. Latest: ${TAG} (seq ${next_seq})."
 
           # Verify anonymous access to the rolling channel manifest and signature.
+          # GitHub Releases CDN can serve the previous rolling asset for a few seconds
+          # after `gh release upload --clobber`, so retry with cache busting.
           pointer_base="https://github.com/${RELEASE_REPO}/releases/download/${pointer_tag}"
           for f in manifest.json manifest.json.sig install-desktop.sh; do
-            curl -fsSL -o "$RUNNER_TEMP/check-$f" "${pointer_base}/${f}"
-            cmp "$RUNNER_TEMP/check-$f" "dist/${f}"
+            verified=0
+            for attempt in $(seq 1 12); do
+              if curl -fsSL -H "Cache-Control: no-cache" -o "$RUNNER_TEMP/check-$f" "${pointer_base}/${f}?cb=${next_seq}-${attempt}" \
+                  && cmp -s "$RUNNER_TEMP/check-$f" "dist/${f}"; then
+                verified=1
+                break
+              fi
+              echo "Waiting for rolling channel CDN propagation for ${f} (attempt ${attempt}/12)..." >&2
+              sleep 5
+            done
+            if [ "$verified" -ne 1 ]; then
+              cmp "$RUNNER_TEMP/check-$f" "dist/${f}"
+              exit 1
+            fi
           done

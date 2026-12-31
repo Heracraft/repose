@@ -122,6 +122,7 @@ export interface DiagnosticSummaryInput {
 	daemonMode?: string;
 	daemonVersion?: string;
 	installMode?: string;
+	selfUpdatable?: boolean;
 	updateChannel?: string;
 	updatePhase?: string;
 	/** A failed update's code and step. Codes only: an error's own text can hold a path. */
@@ -141,7 +142,9 @@ export function formatDiagnosticInfo(input: DiagnosticSummaryInput): string {
 			: []),
 		...(input.installMode
 			? [
-					`Updater: install=${input.installMode} channel=${input.updateChannel || 'stable'} status=${input.updatePhase || 'idle'}` +
+					`Updater: install=${input.installMode}` +
+						(typeof input.selfUpdatable === 'boolean' ? ` self_updatable=${input.selfUpdatable}` : '') +
+						` channel=${input.updateChannel || 'stable'} status=${input.updatePhase || 'idle'}` +
 						(input.updateErrorCode ? ` code=${input.updateErrorCode}` : '') +
 						(input.updateErrorStep ? ` step=${input.updateErrorStep}` : '')
 				]

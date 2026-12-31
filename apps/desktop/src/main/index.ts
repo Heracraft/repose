@@ -360,6 +360,7 @@ function copyDiagnosticInfoToClipboard(): void {
 		daemonMode: sidecar.isRunning ? sidecar.info.mode : 'stopped',
 		daemonVersion: sidecar.isRunning ? sidecar.info.version : 'unknown',
 		installMode: updStatus?.installMode,
+		selfUpdatable: updStatus?.selfUpdatable,
 		updateChannel: updStatus?.channel,
 		updatePhase: updStatus?.phase,
 		updateErrorCode: updStatus?.errorCode,
@@ -758,7 +759,7 @@ function createMainWindow(): BrowserWindow {
 	let closeFlushInFlight = false;
 	win.on('close', (event) => {
 		persistBoundsNow();
-		if (closeFlushCompleted || win.isDestroyed() || !workspaceReadySeen || isHeadless) {
+		if (quitting || closeFlushCompleted || win.isDestroyed() || !workspaceReadySeen || isHeadless) {
 			return;
 		}
 		event.preventDefault();
@@ -1571,7 +1572,11 @@ app.on('will-quit', (event) => {
 	event.preventDefault();
 	void shutdown().finally(() => {
 		shutdownDone = true;
-		app.exit(0);
+		if (process.platform === 'darwin') {
+			app.quit();
+		} else {
+			app.exit(0);
+		}
 	});
 });
 
@@ -1644,6 +1649,25 @@ void app.whenReady().then(async () => {
 		isMacCodeSigned: isMacBundleSigned(),
 		diagLog,
 		macAutoUpdater: process.platform === 'darwin' ? autoUpdater : undefined,
+		runMacSquirrelQuitAndInstall: (quitAndInstall) => {
+			void shutdown().finally(() => {
+				shutdownDone = true;
+				for (const w of BrowserWindow.getAllWindows()) {
+					if (!w.isDestroyed()) w.destroy();
+				}
+				quitAndInstall();
+			});
+		},
+		runMacDirectSwapAndExit: (spawnSwapper) => {
+			void shutdown().finally(() => {
+				shutdownDone = true;
+				for (const w of BrowserWindow.getAllWindows()) {
+					if (!w.isDestroyed()) w.destroy();
+				}
+				spawnSwapper();
+				app.exit(0);
+			});
+		},
 		relaunchApp: (execPath) => {
 			void relaunchCleanly(execPath);
 		},

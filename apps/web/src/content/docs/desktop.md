@@ -38,7 +38,7 @@ If you already ran `repose login`, you are signed in as soon as the app opens. O
 
 ## Updates
 
-Portable Linux installs and signed macOS builds verify updates against the pinned release key and install them in place. Switch between **Stable** and **Nightly** in the app's Updates dialog.
+Portable Linux and macOS disk-image installs verify updates against the pinned release key and install them in place. Switch between **Stable** and **Nightly** in the app's Updates dialog.
 
 If you installed with a package manager (`.deb`, `.rpm` or `pacman`), the app tells you when a new version is out and shows the upgrade command.
 
