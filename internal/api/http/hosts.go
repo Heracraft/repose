@@ -234,6 +234,15 @@ func (s *Server) hostMemoryShort(r *http.Request, hostID uuid.UUID, row map[stri
 // app.macReserveBytes, I-1666); the api does not import hostd.
 const macReserveBytes = 4 << 30
 
+func (s *Server) hostHasFeature(ctx context.Context, hostID uuid.UUID, feature string) (bool, error) {
+	var ok bool
+	err := s.d.Pool.QueryRow(ctx, "select $2 = any(features) from hosts where id = $1", hostID, feature).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return ok, err
+}
+
 func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 	u := userFrom(r.Context())
 	hosts, err := store.ListAccountHosts(r.Context(), s.d.Pool, u.ID)
@@ -268,6 +277,11 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 				row["restarting_since"] = since.UTC()
 			}
 		}
+		if hasGPU, err := s.hostHasFeature(r.Context(), hosts[i].ID, scheduler.GPUFeature); err != nil {
+			return err
+		} else if hasGPU {
+			row["gpu"] = true
+		}
 		if err := s.hostRoom(r, &hosts[i], row); err != nil {
 			return err
 		}
@@ -278,6 +292,11 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 			return err
 		} else if f != nil {
 			row["freeze"] = f
+		}
+		if v, err := s.hostVoice(r, hosts[i].ID); err != nil {
+			return err
+		} else if v != nil {
+			row["voice"] = v
 		}
 		out = append(out, row)
 	}

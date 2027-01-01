@@ -86,10 +86,11 @@ func awsSSMResourceCovers(have, want string) bool {
 var awsProducts = map[string]awsProduct{
 	// --- Compute & Containers ---
 	"ec2": {
-		read:     []string{"ec2:Describe*", "ec2:Get*", "ec2:List*"},
-		edit:     []string{"ec2:*Instances", "ec2:ModifyInstance*", "ec2:*SecurityGroup*", "ec2:*Tags", "ec2:*Volume*", "ec2:CreateSnapshot", "ec2:DeleteSnapshot", "ec2:CopySnapshot", "ec2:*Address*", "ec2:*KeyPair"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"ec2:Describe*", "ec2:Get*", "ec2:List*"},
+		edit:          []string{"ec2:*Instances", "ec2:ModifyInstance*", "ec2:*SecurityGroup*", "ec2:*Tags", "ec2:*Volume*", "ec2:CreateSnapshot", "ec2:DeleteSnapshot", "ec2:CopySnapshot", "ec2:*Address*", "ec2:*KeyPair"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"ecs": {
 		NarrowProduct: NarrowProduct{Resource: "cluster", ResourceRe: regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`), SensitiveRead: true},
@@ -151,16 +152,18 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"autoscaling": {
-		read:     []string{"autoscaling:Describe*"},
-		edit:     []string{"autoscaling:SetDesiredCapacity", "autoscaling:UpdateAutoScalingGroup", "autoscaling:StartInstanceRefresh", "autoscaling:CancelInstanceRefresh", "autoscaling:PutScalingPolicy", "autoscaling:CreateOrUpdateTags", "autoscaling:DeleteTags"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"autoscaling:Describe*"},
+		edit:          []string{"autoscaling:SetDesiredCapacity", "autoscaling:UpdateAutoScalingGroup", "autoscaling:StartInstanceRefresh", "autoscaling:CancelInstanceRefresh", "autoscaling:PutScalingPolicy", "autoscaling:CreateOrUpdateTags", "autoscaling:DeleteTags"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"batch": {
-		read:     []string{"batch:Describe*", "batch:List*"},
-		edit:     []string{"batch:SubmitJob", "batch:CancelJob", "batch:TerminateJob", "batch:RegisterJobDefinition", "batch:DeregisterJobDefinition", "batch:UpdateJobQueue", "batch:UpdateComputeEnvironment", "batch:TagResource", "batch:UntagResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"batch:Describe*", "batch:List*"},
+		edit:          []string{"batch:SubmitJob", "batch:CancelJob", "batch:TerminateJob", "batch:RegisterJobDefinition", "batch:DeregisterJobDefinition", "batch:UpdateJobQueue", "batch:UpdateComputeEnvironment", "batch:TagResource", "batch:UntagResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 
 	// --- Storage ---
@@ -265,10 +268,11 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"elasticache": {
-		read:     []string{"elasticache:Describe*", "elasticache:List*"},
-		edit:     []string{"elasticache:Create*", "elasticache:Modify*", "elasticache:Reboot*", "elasticache:AddTagsToResource", "elasticache:RemoveTagsFromResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"elasticache:Describe*", "elasticache:List*"},
+		edit:          []string{"elasticache:Create*", "elasticache:Modify*", "elasticache:Reboot*", "elasticache:AddTagsToResource", "elasticache:RemoveTagsFromResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"opensearch": {
 		NarrowProduct: NarrowProduct{Resource: "domain", ResourceRe: awsOSDomRe, SensitiveRead: true},
@@ -306,6 +310,7 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"glue": {
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
 		read: []string{
 			"glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables",
 			"glue:GetPartition", "glue:GetPartitions", "glue:GetTableVersion", "glue:GetTableVersions",
@@ -321,10 +326,11 @@ var awsProducts = map[string]awsProduct{
 
 	// --- Networking, DNS & Edge ---
 	"elb": {
-		read:     []string{"elasticloadbalancing:Describe*"},
-		edit:     []string{"elasticloadbalancing:Create*", "elasticloadbalancing:Modify*", "elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:Set*", "elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"elasticloadbalancing:Describe*"},
+		edit:          []string{"elasticloadbalancing:Create*", "elasticloadbalancing:Modify*", "elasticloadbalancing:RegisterTargets", "elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:Set*", "elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"route53": {
 		NarrowProduct: NarrowProduct{Resource: "hosted zone id", ResourceRe: awsZoneIDRe},
@@ -353,11 +359,14 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"apigateway": {
-		NarrowProduct: NarrowProduct{SensitiveRead: true},
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true, SensitiveRead: true},
 		read:          []string{"apigateway:GET"},
-		edit: []string{"apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"},
-		arns: func(p, r, _, _ string) []string {
-			return []string{"arn:" + p + ":apigateway:" + r + "::/*"}
+		edit:          []string{"apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"},
+		arns: func(p, _, _, res string) []string {
+			if res == "" {
+				res = "*"
+			}
+			return []string{"arn:" + p + ":apigateway:" + res + "::/*"}
 		},
 	},
 	"acm": {
@@ -468,10 +477,11 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"ses": {
-		read:     []string{"ses:Get*", "ses:List*", "ses:Describe*"},
-		edit:     []string{"ses:SendEmail", "ses:SendRawEmail", "ses:SendTemplatedEmail", "ses:SendBulkEmail", "ses:CreateEmailTemplate", "ses:UpdateEmailTemplate", "ses:CreateEmailIdentity", "ses:TagResource", "ses:UntagResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"ses:Get*", "ses:List*", "ses:Describe*"},
+		edit:          []string{"ses:SendEmail", "ses:SendRawEmail", "ses:SendTemplatedEmail", "ses:SendBulkEmail", "ses:CreateEmailTemplate", "ses:UpdateEmailTemplate", "ses:CreateEmailIdentity", "ses:TagResource", "ses:UntagResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"kinesis": {
 		NarrowProduct: NarrowProduct{Resource: "stream", ResourceRe: regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`), SensitiveRead: true},
@@ -504,16 +514,18 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"cloudwatch": {
-		read:     []string{"cloudwatch:GetMetricData", "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics", "cloudwatch:DescribeAlarms", "cloudwatch:GetDashboard", "cloudwatch:ListDashboards"},
-		edit:     []string{"cloudwatch:PutMetricData", "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:PutDashboard"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"cloudwatch:GetMetricData", "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics", "cloudwatch:DescribeAlarms", "cloudwatch:GetDashboard", "cloudwatch:ListDashboards"},
+		edit:          []string{"cloudwatch:PutMetricData", "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:PutDashboard"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"xray": {
-		read:     []string{"xray:Get*", "xray:BatchGetTraces", "xray:List*"},
-		edit:     []string{"xray:PutTraceSegments", "xray:PutTelemetryRecords", "xray:CreateSamplingRule", "xray:UpdateSamplingRule", "xray:CreateGroup", "xray:UpdateGroup", "xray:TagResource", "xray:UntagResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"xray:Get*", "xray:BatchGetTraces", "xray:List*"},
+		edit:          []string{"xray:PutTraceSegments", "xray:PutTelemetryRecords", "xray:CreateSamplingRule", "xray:UpdateSamplingRule", "xray:CreateGroup", "xray:UpdateGroup", "xray:TagResource", "xray:UntagResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 
 	// --- Security, Secrets & Config ---
@@ -584,7 +596,7 @@ var awsProducts = map[string]awsProduct{
 		arns:          awsStarARNs,
 	},
 	"accessanalyzer": {
-		NarrowProduct: NarrowProduct{Access: awsReadOnly},
+		NarrowProduct: NarrowProduct{Access: awsReadOnly, Resource: "region", ResourceRe: awsRegionRe, Fold: true},
 		read:          []string{"access-analyzer:Get*", "access-analyzer:List*"},
 		regional:      true,
 		arns:          awsStarARNs,
@@ -695,10 +707,11 @@ var awsProducts = map[string]awsProduct{
 		},
 	},
 	"quotas": {
-		read:     []string{"servicequotas:Get*", "servicequotas:List*"},
-		edit:     []string{"servicequotas:RequestServiceQuotaIncrease", "servicequotas:PutServiceQuotaIncreaseRequestIntoTemplate", "servicequotas:DeleteServiceQuotaIncreaseRequestFromTemplate", "servicequotas:TagResource", "servicequotas:UntagResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"servicequotas:Get*", "servicequotas:List*"},
+		edit:          []string{"servicequotas:RequestServiceQuotaIncrease", "servicequotas:PutServiceQuotaIncreaseRequestIntoTemplate", "servicequotas:DeleteServiceQuotaIncreaseRequestFromTemplate", "servicequotas:TagResource", "servicequotas:UntagResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 	"savingsplans": {
 		NarrowProduct: NarrowProduct{Access: awsReadOnly},
@@ -715,10 +728,11 @@ var awsProducts = map[string]awsProduct{
 	// bedrock: read covers model/guardrail discovery (matching ReadOnlyAccess);
 	// edit adds model invocation and guardrails (riding on PowerUserAccess).
 	"bedrock": {
-		read:     []string{"bedrock:Get*", "bedrock:List*"},
-		edit:     []string{"bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream", "bedrock:ApplyGuardrail", "bedrock:TagResource", "bedrock:UntagResource"},
-		regional: true,
-		arns:     awsStarARNs,
+		NarrowProduct: NarrowProduct{Resource: "region", ResourceRe: awsRegionRe, Fold: true},
+		read:          []string{"bedrock:Get*", "bedrock:List*"},
+		edit:          []string{"bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream", "bedrock:ApplyGuardrail", "bedrock:TagResource", "bedrock:UntagResource"},
+		regional:      true,
+		arns:          awsStarARNs,
 	},
 }
 
@@ -848,8 +862,22 @@ func sameCondition(a, b map[string]map[string][]string) bool {
 	return true
 }
 
+func requestedRegions(cond map[string]map[string][]string) ([]string, bool) {
+	if len(cond) != 1 {
+		return nil, false
+	}
+	eq, ok := cond["StringEquals"]
+	if !ok || len(eq) != 1 {
+		return nil, false
+	}
+	regs, ok := eq["aws:RequestedRegion"]
+	return regs, ok && len(regs) > 0
+}
+
 // mergeAWSStatements combines statements with identical Effect, Resource, and
-// Condition, deduplicating actions while preserving order (DECISIONS I-2337).
+// Condition, deduplicating actions while preserving order (DECISIONS I-2337),
+// and combines statements with identical Effect, Action, and Resource whose
+// only condition is StringEquals on aws:RequestedRegion (DECISIONS I-2811).
 func mergeAWSStatements(in []awsStatement) []awsStatement {
 	out := make([]awsStatement, 0, len(in))
 	for _, s := range in {
@@ -876,7 +904,31 @@ func mergeAWSStatements(in []awsStatement) []awsStatement {
 			out = append(out, s)
 		}
 	}
-	return out
+	compact := make([]awsStatement, 0, len(out))
+	for _, s := range out {
+		regs, isReg := requestedRegions(s.Condition)
+		merged := false
+		if isReg {
+			for i := range compact {
+				cRegs, cIsReg := requestedRegions(compact[i].Condition)
+				if cIsReg && compact[i].Effect == s.Effect && sameStrings(compact[i].Action, s.Action) && sameStrings(compact[i].Resource, s.Resource) {
+					joined := append([]string{}, cRegs...)
+					for _, r := range regs {
+						if !slices.Contains(joined, r) {
+							joined = append(joined, r)
+						}
+					}
+					compact[i].Condition = map[string]map[string][]string{"StringEquals": {"aws:RequestedRegion": joined}}
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			compact = append(compact, s)
+		}
+	}
+	return compact
 }
 
 // AWSSessionPolicy is the compact session policy of needs for a role of
@@ -909,7 +961,13 @@ func AWSSessionPolicy(needs []Need, partition, region, account string) (string, 
 		res := p.arns(partition, region, account, n.Resource)
 		main := awsStatement{Effect: "Allow", Action: acts, Resource: res}
 		if p.regional && len(res) == 1 && res[0] == "*" {
-			main.Condition = map[string]map[string][]string{"StringEquals": {"aws:RequestedRegion": {region}}}
+			if p.Resource == "region" {
+				if n.Resource != "" {
+					main.Condition = map[string]map[string][]string{"StringEquals": {"aws:RequestedRegion": {n.Resource}}}
+				}
+			} else {
+				main.Condition = map[string]map[string][]string{"StringEquals": {"aws:RequestedRegion": {region}}}
+			}
 		}
 		st = append(st, main)
 		if n.Access == "edit" {

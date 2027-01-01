@@ -675,7 +675,11 @@ export function markThreadVisited(
 	threadUpdatedAt?: string
 ): SidebarOrgState {
 	const updatedMs = threadUpdatedAt ? Date.parse(threadUpdatedAt) : NaN;
-	const stamp = Number.isFinite(updatedMs) ? Math.max(nowMs, updatedMs) : nowMs;
+	const unseenMs = state.completedUnseenAt[threadKey];
+	let stamp = Number.isFinite(updatedMs) ? Math.max(nowMs, updatedMs) : nowMs;
+	if (typeof unseenMs === 'number' && Number.isFinite(unseenMs)) {
+		stamp = Math.max(stamp, unseenMs);
+	}
 	const prev = state.visitedAt[threadKey];
 	const hadUnseen = threadKey in state.completedUnseenAt;
 	if (prev !== undefined && prev >= stamp && !hadUnseen) {
@@ -696,6 +700,41 @@ export function markThreadVisited(
 		visitedAt: nextVisited,
 		completedUnseenAt: nextCompleted
 	};
+}
+
+/**
+ * When a parent thread is opened or actively viewed, mark its non-working,
+ * non-waiting child subagents as visited too so folding them back on leave
+ * never resurrects a stale completion tick on the parent row.
+ * Subagents that are still working or awaiting user input stay unmarked so
+ * their later completion still surfaces cleanly.
+ */
+export function syncVisitedSubagentsForParent(
+	state: SidebarOrgState,
+	parentKey: string | undefined,
+	subagents: readonly ThreadSummary[] | undefined,
+	nowMs = Date.now(),
+	isThreadResting?: (thread: ThreadSummary) => boolean
+): SidebarOrgState {
+	if (!parentKey || !subagents || subagents.length === 0) return state;
+	let next = state;
+	for (const sub of subagents) {
+		if (isThreadResting?.(sub)) continue;
+		if (sub.status === 'working' || sub.status === 'needs_you' || sub.bucket === 'needs_you') {
+			continue;
+		}
+		const subKey = threadKeyOf(sub);
+		const prevVisited = next.visitedAt[subKey];
+		const updatedMs = sub.updated_at ? Date.parse(sub.updated_at) : NaN;
+		const hasUnseen = subKey in next.completedUnseenAt;
+		const needsVisit =
+			hasUnseen ||
+			prevVisited === undefined ||
+			(Number.isFinite(updatedMs) && updatedMs > prevVisited);
+		if (!needsVisit) continue;
+		next = markThreadVisited(next, subKey, nowMs, sub.updated_at);
+	}
+	return next;
 }
 
 /**
@@ -1259,12 +1298,20 @@ export function syncInboxThreadMemory(
 	threads: ThreadSummary[],
 	nowMs: number,
 	justLeftThreadKey?: string,
-	isThreadResting?: (thread: ThreadSummary) => boolean
+	isThreadResting?: (thread: ThreadSummary) => boolean,
+	childThreadsByParent?: Record<string, ThreadSummary[]>
 ): SidebarOrgState {
 	const next = syncThreadStatusMemory(state, threads, nowMs, justLeftThreadKey, isThreadResting);
 	if (!justLeftThreadKey) return next;
 	const left = threads.find((t) => threadKeyOf(t) === justLeftThreadKey);
-	return syncActiveThreadVisited(next, justLeftThreadKey, left?.updated_at, true, nowMs);
+	const afterParent = syncActiveThreadVisited(next, justLeftThreadKey, left?.updated_at, true, nowMs);
+	return syncVisitedSubagentsForParent(
+		afterParent,
+		justLeftThreadKey,
+		childThreadsByParent?.[justLeftThreadKey],
+		nowMs,
+		isThreadResting
+	);
 }
 
 export const INBOX_IDLE_INITIAL_PAGE = 30;

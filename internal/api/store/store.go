@@ -39,9 +39,6 @@ type User struct {
 	// returns; GChatBrokenAt is when Google first refused it (0023, I-692).
 	GChatURL      *string    `db:"gchat_url"`
 	GChatBrokenAt *time.Time `db:"gchat_broken_at"`
-	// NotifyHoldSeconds is how long a report waits while the owner is at
-	// the machine (0045, I-1282); 0 turns the hold off.
-	NotifyHoldSeconds int `db:"notify_hold_seconds"`
 	// GhLoginCopy is whether a laptop may copy this account's GitHub CLI
 	// login into its machines (0047, I-1340). A refusal only: a laptop
 	// that has turned the copy off keeps it off whatever this says.
@@ -89,7 +86,7 @@ type User struct {
 	GithubCheckedAt      *time.Time `db:"github_checked_at"`
 }
 
-const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, github_mode, github_automatic, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at, github_user_id, github_created_at, github_public_repos, github_public_activity, github_checked_at`
+const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, gh_login_copy, github_mode, github_automatic, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at, github_user_id, github_created_at, github_public_repos, github_public_activity, github_checked_at`
 
 // Project is a projects row.
 type Project struct {
@@ -137,6 +134,9 @@ type Project struct {
 	// base its next start boots, set by the base bump; nil when none.
 	GuestRuntime       string  `db:"guest_runtime"`
 	PendingBaseVersion *string `db:"pending_base_version"`
+	// GPU enables opt-in Apple Silicon GPU passthrough on owned macOS 27+
+	// Mac hosts (0099, DECISIONS I-2808). Off by default.
+	GPU bool `db:"gpu"`
 	// LayerVersion and LayerFeatures are the core layer all of the machine
 	// runs, and what it can do (I-2689).
 	LayerVersion  *string  `db:"layer_version"`
@@ -224,7 +224,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, names_failed, agent_relay, clone_repository, workspace_active_at, layer_version, layer_features`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, gpu, checkout, vm_size, names_failed, agent_relay, clone_repository, workspace_active_at, layer_version, layer_features`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,

@@ -37,21 +37,22 @@ func TestNixEnabled(t *testing.T) {
 	}
 }
 
-// The owned vCPU rule (DECISIONS I-1640): two per guest when hostd runs
-// under a hypervisor (the Mac appliance), every vCPU on bare metal;
+// The owned vCPU rule (DECISIONS I-2821): under a hypervisor one per
+// physical core, from two to four; every vCPU on bare metal;
 // --owned-vcpus overrides both, never above the host's.
 func TestOwnedVCPUs(t *testing.T) {
 	for _, c := range []struct {
-		flag   uint
-		host   uint32
-		nested bool
-		want   uint32
+		flag        uint
+		host, cores uint32
+		nested      bool
+		want        uint32
 	}{
-		{0, 8, true, 2}, {0, 8, false, 8}, {0, 1, true, 1},
-		{2, 8, false, 2}, {6, 8, true, 6}, {12, 8, true, 8}, {12, 8, false, 8},
+		{0, 2, 1, true, 2}, {0, 4, 2, true, 2}, {0, 6, 3, true, 3}, {0, 8, 4, true, 4}, {0, 32, 16, true, 4},
+		{0, 1, 1, true, 1}, {0, 8, 4, false, 8},
+		{2, 8, 4, false, 2}, {6, 8, 4, true, 6}, {12, 8, 4, true, 8}, {12, 8, 4, false, 8},
 	} {
-		if got := ownedVCPUs(c.flag, c.host, c.nested); got != c.want {
-			t.Fatalf("ownedVCPUs(%d, %d, nested %v) = %d, want %d", c.flag, c.host, c.nested, got, c.want)
+		if got := ownedVCPUs(c.flag, c.host, c.cores, c.nested); got != c.want {
+			t.Fatalf("ownedVCPUs(%d, host %d, cores %d, nested %v) = %d, want %d", c.flag, c.host, c.cores, c.nested, got, c.want)
 		}
 	}
 }
@@ -87,35 +88,6 @@ func TestOwnedSliceKeepsAShareForTheHostWithoutAQuota(t *testing.T) {
 	}
 	if !slices.Contains(got, "CPUQuota=") || strings.Contains(joined, "%") {
 		t.Fatalf("argv %q: want CPUQuota= (cleared), no quota", joined)
-	}
-}
-
-// The bound on a nested owned host is its vCPUs less two (DECISIONS
-// I-1640): three machines of two on the M4's eight; never under one
-// machine; bare metal none.
-func TestOwnedMaxVCPUs(t *testing.T) {
-	for _, c := range []struct {
-		nested bool
-		host   uint32
-		want   uint32
-	}{{true, 8, 6}, {true, 10, 8}, {true, 4, 2}, {true, 3, 2}, {true, 2, 2}, {true, 1, 1}, {false, 8, 0}} {
-		if got := ownedMaxVCPUs(c.nested, c.host); got != c.want {
-			t.Fatalf("ownedMaxVCPUs(nested %v, %d) = %d, want %d", c.nested, c.host, got, c.want)
-		}
-	}
-}
-
-// --owned-max-vcpus replaces the bound (the lab's runs past it); 0 keeps
-// the rule.
-func TestOwnedMaxVCPUsOverride(t *testing.T) {
-	if got := ownedBound(8, true, 8); got != 8 {
-		t.Fatalf("override 8 on a nested 8: %d", got)
-	}
-	if got := ownedBound(0, true, 8); got != 6 {
-		t.Fatalf("no override on a nested 8: %d", got)
-	}
-	if got := ownedBound(4, false, 8); got != 4 {
-		t.Fatalf("override 4 on bare metal: %d", got)
 	}
 }
 

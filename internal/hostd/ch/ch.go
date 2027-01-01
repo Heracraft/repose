@@ -79,6 +79,12 @@ type Spec struct {
 	// FreePageReporting adds the balloon that hands freed guest pages
 	// back to the host (Balloon, DECISIONS I-652).
 	FreePageReporting bool
+	// GPU attaches repose-vm's VirtIO-GPU Vulkan 1.4 device on owned
+	// Apple Silicon Macs running macOS 27+ (DECISIONS I-2808). Never set
+	// on Linux Cloud Hypervisor hosts.
+	GPU       bool
+	GPUShmMiB uint64
+	GPULibDir string
 }
 
 // Paths under the guest directory.
@@ -242,6 +248,15 @@ func (s Spec) Args() []string {
 	}
 	if s.FreePageReporting {
 		args = append(args, "--balloon", Balloon)
+	}
+	if s.GPU {
+		args = append(args, "--gpu")
+		if s.GPUShmMiB > 0 {
+			args = append(args, "--gpu-shm-mib", strconv.FormatUint(s.GPUShmMiB, 10))
+		}
+		if s.GPULibDir != "" {
+			args = append(args, "--gpu-lib-dir", s.GPULibDir)
+		}
 	}
 	return args
 }

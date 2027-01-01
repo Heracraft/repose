@@ -444,21 +444,15 @@ func notSent(d map[string]string) string {
 	if len(d) == 0 {
 		return ""
 	}
-	held, dropped := false, false
+	dropped := false
 	for _, v := range d {
-		switch {
-		case v == "held":
-			held = true
-		case strings.HasPrefix(v, "dropped"):
+		if strings.HasPrefix(v, "dropped") {
 			dropped = true
-		default:
+		} else {
 			return "" // at least one channel has a send time or a failure of its own
 		}
 	}
-	switch {
-	case held:
-		return "not sent yet: you are at the machine"
-	case dropped:
+	if dropped {
 		return "not sent: it was over by then"
 	}
 	return ""

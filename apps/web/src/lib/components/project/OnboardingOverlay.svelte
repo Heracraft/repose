@@ -37,7 +37,6 @@
 		type DesktopOs
 	} from '$lib/desktopDownload';
 	import CommandList from '$lib/hk/CommandList.svelte';
-	import { INSTALL_COMMAND } from '$lib/links';
 	import OnboardingTerminal from './OnboardingTerminal.svelte';
 	import OnboardingConnect from './OnboardingConnect.svelte';
 	import OnboardingWorkspace from './OnboardingWorkspace.svelte';
@@ -48,6 +47,7 @@
 		WEB_LAST_STEP_TITLE,
 		WEB_NUDGE_TITLE,
 		WORKSPACE_FIRST_TITLE,
+		cliStartCommands,
 		stepBy,
 		type OnboardingMode,
 		type OnboardingStep
@@ -62,6 +62,7 @@
 		primaryLabel,
 		secondaryLabel,
 		secondaryHref,
+		signedInCli = false,
 		onquickstart,
 		onclose
 	}: {
@@ -78,6 +79,8 @@
 		/** Optional secondary link in workspace-first mode (e.g. GitHub free trial). */
 		secondaryLabel?: string;
 		secondaryHref?: string;
+		/** The host already signed the CLI in (Repose Desktop): the commands skip `repose login`. */
+		signedInCli?: boolean;
 		/** workspace-first, the quick start's action: open the new machine form. */
 		onquickstart?: () => void;
 		/** Dismissed, or left for Workspace: the caller stores it. */
@@ -259,16 +262,8 @@
 				{/key}
 				{#if scene === 0}
 					<!-- `repose run` with no name: it names the machine after the
-					     folder it runs in, so the middle row is theirs to type. -->
-					<CommandList
-						label="Set up the CLI"
-						compact
-						commands={[
-							{ command: INSTALL_COMMAND, what: 'the install command' },
-							{ command: 'cd <your-project>', what: 'your project folder', copy: false },
-							{ command: 'repose login && repose run', what: 'the login and run commands' }
-						]}
-					/>
+					     folder it runs in, which the run command's note says. -->
+					<CommandList label="Set up the CLI" compact commands={cliStartCommands(signedInCli)} />
 				{/if}
 			</div>
 		</div>

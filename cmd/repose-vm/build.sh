@@ -12,6 +12,14 @@ map=""
 if [ -n "${REPOSE_VM_PREFIX_MAP:-}" ]; then
   map="-file-prefix-map $REPOSE_VM_PREFIX_MAP"
 fi
-# shellcheck disable=SC2086 # map is two words or none
-swiftc -O -swift-version 5 -target arm64-apple-macos14 $map -o "$out" "$here/main.swift"
+sdk_ver=$(xcrun --show-sdk-version 2>/dev/null || echo "0")
+sdk_major=${sdk_ver%%.*}
+gpu_flags=""
+sources="$here/main.swift"
+if [ "${sdk_major:-0}" -ge 27 ] 2>/dev/null; then
+  gpu_flags="-D HAS_VZ_CUSTOM_VIRTIO_DEVICE"
+  sources="$here/main.swift $here/GfxstreamBridge.swift $here/VirtioGPUDevice.swift"
+fi
+# shellcheck disable=SC2086 # map, gpu_flags and sources are word-split intentionally
+swiftc -O -swift-version 5 -target arm64-apple-macos14 $gpu_flags $map -o "$out" $sources
 codesign --force --sign - --identifier run.repose.repose-vm --entitlements "$here/entitlements.plist" "$out"

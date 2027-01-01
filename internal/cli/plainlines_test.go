@@ -242,7 +242,7 @@ func TestNotifyNamesASavedNtfyFault(t *testing.T) {
 	me := &Me{}
 	me.Notify.NtfyURL = &good
 	writeNotifySettings(&Env{Out: out}, me)
-	if strings.Count(out.buf.String(), "\n") != 6 {
+	if strings.Count(out.buf.String(), "\n") != 5 {
 		t.Errorf("a good URL added a line: %q", out.buf.String())
 	}
 }

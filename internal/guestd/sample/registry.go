@@ -78,9 +78,6 @@ type AgentHook struct {
 	// InWindow is the hook socket's: a claude under a window's own
 	// claude, a Remote Control session (DECISIONS I-1772). Its record is
 	// kept although its process sits in the window's pane.
-	// AppCLI is the hook socket's (hooks.AgentHook): a prompt counts as
-	// having typed (I-1272) only from an app's own CLI (DECISIONS I-1774).
-	AppCLI   bool
 	InWindow bool
 }
 
@@ -106,12 +103,6 @@ type agentRecord struct {
 	announced  string
 	lastCPU    uint64
 	lastActive time.Time
-	// Said is how many inbox deliveries (I-1766) have not yet been
-	// matched to a prompt hook, SaidAt when the last one was armed. Kept
-	// in agents.json, so a guestd restart between a delivery and its
-	// prompt keeps the mark (cr-presence F3).
-	Said   int       `json:"said,omitempty"`
-	SaidAt time.Time `json:"said_at,omitempty"`
 }
 
 // AgentIDEmitter is an Emitter that also carries an agent's id with its
@@ -229,19 +220,8 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) bool {
 	if !ok || !agentNames[h.Agent] {
 		return false
 	}
-	// A prompt typed in Claude Desktop is the owner at the machine, as
-	// typing in tmux is (DECISIONS I-1774), unless repose delivered it:
-	// one call, so every delivery path (say, the relay) feeds the same
-	// mark. It takes the lock itself, so it runs before it is held here.
-	typed := h.Kind == KindPrompt && h.AppCLI && !w.TakeDelivered(h.Proc, at)
 	var gone *agentRecord
 	w.mu.Lock()
-	if typed && at.Unix() > w.lastInput {
-		w.lastInput = at.Unix()
-	}
-	if typed && at.Unix() > w.appInput {
-		w.appInput = at.Unix()
-	}
 	r := w.agents[h.Proc]
 	switch {
 	case h.Kind == KindSessionEnd:
@@ -283,12 +263,6 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) bool {
 		w.saveAgents()
 		w.mu.Unlock()
 		return false
-	}
-	if h.Kind == KindCompleted && r.Said > 0 && at.Sub(r.SaidAt) > DeliveredSettle {
-		// A turn ended and the delivery's own prompt never came (a
-		// message the user's crossSessionInbound held or refused): the
-		// mark must not eat their next real prompt (cr-relay P3-9).
-		r.Said = 0
 	}
 	r.Kind, r.At = h.Kind, at
 	if st := recordState(h.Kind); st != r.state {

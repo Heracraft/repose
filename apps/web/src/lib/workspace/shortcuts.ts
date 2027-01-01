@@ -1,39 +1,21 @@
 import { allowChoice } from './approvalChoice.svelte';
 import { findModelVariantGroup } from './modelVariants';
 import { goalWaiting } from './goals';
+import {
+	formatShortcut,
+	isApplePlatform,
+	matchesPress,
+	parseCombo,
+	shortcutKeys,
+	type ShortcutId
+} from './shortcutCatalog';
+import { shortcutPrefs } from './shortcutPrefs.svelte';
 import { workspaceStore } from './store.svelte';
 import { threadHistory } from './threadHistory.svelte';
 import type { WorkspaceScript } from './types';
+import { dispatchVoiceShortcut, VOICE_HOLD_THRESHOLD_MS } from './voice';
 
-/**
- * Returns true when running on macOS/iOS so keyboard hints use Apple glyphs
- * (⌘, ⌥, ⇧, ↵) on Apple platforms and standard labels (Ctrl, Alt, Shift, Enter)
- * on Linux and Windows.
- */
-export function isApplePlatform(): boolean {
-	if (typeof navigator === 'undefined') return false;
-	const uaDataPlatform = (navigator as Navigator & { userAgentData?: { platform?: string } })
-		.userAgentData?.platform;
-	const platform = (uaDataPlatform || navigator.platform || navigator.userAgent || '').toLowerCase();
-	return /mac|iphone|ipad|ipod/.test(platform);
-}
-
-/**
- * Formats a canonical Apple-style shortcut string (e.g. "⌘⇧B", "⌥⇧N", "⌘↵", "⌘\\")
- * for the active OS platform.
- */
-export function formatShortcut(combo: string, apple = isApplePlatform()): string {
-	return apple ? combo : shortcutKeys(combo, false).join('+');
-}
-
-/** The keys of a combo, one cap each: "⌘⇧B" is Ctrl, Shift and B, or ⌘, ⇧ and B. */
-export function shortcutKeys(combo: string, apple = isApplePlatform()): string[] {
-	const rest = combo.replace(/[⌃⌘⌥⇧]/g, '');
-	const keys = ['⌃', '⌘', '⌥', '⇧'].filter((mod) => combo.includes(mod));
-	const names: Record<string, string> = { '⌃': 'Ctrl', '⌘': 'Ctrl', '⌥': 'Alt', '⇧': 'Shift' };
-	const label = rest === '↵' && !apple ? 'Enter' : rest;
-	return [...keys.map((k) => (apple ? k : names[k])), ...(label ? [label] : [])];
-}
+export { formatShortcut, isApplePlatform, shortcutKeys };
 
 /**
  * Restores keyboard focus after dismissing an overlay. Falls back to the
@@ -77,19 +59,41 @@ export function formatScriptHotkey(digit: string, apple = isApplePlatform()): st
 	return apple ? `⌃⇧${digit}` : `Ctrl+Shift+${digit}`;
 }
 
+function comboMatchesSingleEvent(
+	e: KeyboardEvent,
+	combos: readonly string[],
+	apple = isApplePlatform()
+): boolean {
+	for (const combo of combos) {
+		const presses = parseCombo(combo);
+		if (presses.length === 1 && matchesPress(e, presses[0], apple)) return true;
+	}
+	return false;
+}
+
 /**
  * The few chords that a focused terminal leaves to Workspace. All others, Escape
- * too, are the program's.
+ * too, are the program's. Follows the active keymap for terminal, palette,
+ * preview, and machine while never stealing Ctrl+K on macOS from the shell.
  */
 export function isWorkspaceChordInTerminal(e: KeyboardEvent, apple = isApplePlatform()): boolean {
-	if (e.altKey) return false;
+	if (e.altKey) {
+		// Allow Orca's floating terminal toggle (⌘⌥A) if bound to terminal.
+		return comboMatchesSingleEvent(e, shortcutPrefs.combosFor('terminal'), apple);
+	}
 	const mod = e.metaKey || e.ctrlKey;
-	const key = e.key.toLowerCase();
 	if (!mod) return false;
-	if (e.shiftKey) return key === 'b' || key === 'i';
-	if (key === 'j') return true;
-	// On a Mac ⌘K is the palette, and Ctrl+K stays the shell's "cut to the end".
-	return key === 'k' && (e.metaKey || !apple);
+	if (comboMatchesSingleEvent(e, shortcutPrefs.combosFor('terminal'), apple)) {
+		// Leave Ctrl+` to shell only if user didn't bind it; otherwise toggle terminal.
+		return true;
+	}
+	if (comboMatchesSingleEvent(e, shortcutPrefs.combosFor('preview'), apple)) return true;
+	if (comboMatchesSingleEvent(e, shortcutPrefs.combosFor('machine'), apple)) return true;
+	if (comboMatchesSingleEvent(e, shortcutPrefs.combosFor('palette'), apple)) {
+		// On a Mac ⌘K is the palette, and Ctrl+K stays the shell's "cut to the end".
+		return e.metaKey || !apple;
+	}
+	return false;
 }
 
 function hasOpenModalDialog(target: EventTarget | null): boolean {
@@ -105,12 +109,22 @@ function isEditableTarget(target: EventTarget | null): boolean {
 	return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+function isComposerTarget(target: EventTarget | null): boolean {
+	return target instanceof HTMLElement && target.classList.contains('composer-input');
+}
+
+function hasInputText(target: EventTarget | null): boolean {
+	if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+		return target.value.trim().length > 0;
+	}
+	return false;
+}
+
 function isEmptyComposer(target: EventTarget | null): boolean {
 	return (
-		target instanceof HTMLElement &&
-		target.classList.contains('composer-input') &&
+		isComposerTarget(target) &&
 		!hasInputText(target) &&
-		!target.textContent?.trim()
+		!(target as HTMLElement).textContent?.trim()
 	);
 }
 
@@ -119,11 +133,18 @@ function isApprovalInputTarget(target: EventTarget | null): boolean {
 	return Boolean(target.closest('.approval-card, .mob-card'));
 }
 
-function hasInputText(target: EventTarget | null): boolean {
-	if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
-		return target.value.trim().length > 0;
-	}
-	return false;
+function isPlainUnmodifiedCombo(combo: string): boolean {
+	const presses = parseCombo(combo);
+	if (presses.length !== 1) return false;
+	const p = presses[0];
+	return !p.mod && !p.ctrl && !p.alt && !p.shift && p.key !== 'Esc' && !/^F([1-9]|1[0-2])$/.test(p.key);
+}
+
+function isShiftOnlyTextKey(combo: string): boolean {
+	const presses = parseCombo(combo);
+	if (presses.length !== 1) return false;
+	const p = presses[0];
+	return !p.mod && !p.ctrl && !p.alt && p.shift && p.key.length === 1;
 }
 
 function jumpNeedsYou(direction: 1 | -1): void {
@@ -169,53 +190,121 @@ export interface ShortcutOptions {
 
 /**
  * Installs global keyboard shortcuts for the Repose Unified Workspace and
- * returns a cleanup callback.
+ * returns a cleanup callback. Reads live bindings from `shortcutPrefs`.
  */
 export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 	if (typeof window === 'undefined') return () => {};
 
-	let lastEscapeAt = 0;
+	// Tracks the first press of any 2-press sequence (e.g. "Esc Esc" for stop).
+	let pendingChord: { key: string; at: number } | null = null;
+	const CHORD_WINDOW_MS = 650;
+	let voiceChordDownAt = 0;
+
+	const matchAction = (
+		e: KeyboardEvent,
+		id: ShortcutId,
+		apple: boolean,
+		allowBareInEditable = false
+	): 'single' | 'sequence' | null => {
+		const combos = shortcutPrefs.combosFor(id);
+		const editable = isEditableTarget(e.target);
+		for (const combo of combos) {
+			const presses = parseCombo(combo);
+			if (presses.length === 1) {
+				if (editable && !allowBareInEditable && (isPlainUnmodifiedCombo(combo) || isShiftOnlyTextKey(combo))) {
+					continue;
+				}
+				if (matchesPress(e, presses[0], apple)) return 'single';
+			} else if (presses.length === 2) {
+				const now = Date.now();
+				if (
+					pendingChord &&
+					now - pendingChord.at < CHORD_WINDOW_MS &&
+					pendingChord.key === combo &&
+					matchesPress(e, presses[1], apple)
+				) {
+					pendingChord = null;
+					return 'sequence';
+				}
+			}
+		}
+		return null;
+	};
+
+	const armSequenceIfMatched = (e: KeyboardEvent, id: ShortcutId, apple: boolean): boolean => {
+		for (const combo of shortcutPrefs.combosFor(id)) {
+			const presses = parseCombo(combo);
+			if (presses.length === 2 && matchesPress(e, presses[0], apple)) {
+				pendingChord = { key: combo, at: Date.now() };
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const onKeyUp = (e: KeyboardEvent) => {
+		if (voiceChordDownAt === 0) return;
+		const key = e.key.toLowerCase();
+		if (key === 'd' || e.code === 'KeyD' || key === 'meta' || key === 'control' || key === 'shift' || key === 'alt') {
+			const heldMs = Date.now() - voiceChordDownAt;
+			voiceChordDownAt = 0;
+			if (heldMs >= VOICE_HOLD_THRESHOLD_MS) {
+				dispatchVoiceShortcut('release');
+			}
+		}
+	};
 
 	const onKeyDown = (e: KeyboardEvent) => {
-		const mod = e.metaKey || e.ctrlKey;
-		const key = e.key.toLowerCase();
-		const code = e.code;
+		const apple = isApplePlatform();
 		const inTerminal = isTerminalTarget(e.target);
+		const editable = isEditableTarget(e.target);
 
-		// mod+/, or ? when nobody types: the list of shortcuts. mod+/ closes it again,
-		// which is the one chord that works while a dialog, this one, is open.
-		const help = opts?.help;
-		// Some layouts have "-" on that key, and mod+- is the browser's zoom.
-		const slash =
-			mod && !e.altKey && !e.shiftKey && (e.key === '/' || (code === 'Slash' && e.key !== '-'));
-		if (help && slash && !inTerminal && (help.open || !hasOpenModalDialog(e.target))) {
-			e.preventDefault();
-			if (!e.repeat) help.toggle();
+		// While the shortcuts key-recorder is capturing a new keybinding, ignore global shortcuts.
+		if (
+			e.target instanceof Element &&
+			e.target.closest('[data-shortcut-recorder="true"]')
+		) {
 			return;
+		}
+
+		// Shortcuts dialog toggle: modifier bindings (e.g. ⌘/) close its own dialog too.
+		const help = opts?.help;
+		if (help && !inTerminal) {
+			const helpCombos = shortcutPrefs.combosFor('shortcuts');
+			for (const combo of helpCombos) {
+				const presses = parseCombo(combo);
+				if (presses.length !== 1) continue;
+				const p = presses[0];
+				const isModCombo = p.mod || p.ctrl || p.alt;
+				if (!matchesPress(e, p, apple)) continue;
+				if (isModCombo) {
+					if (help.open || !hasOpenModalDialog(e.target)) {
+						e.preventDefault();
+						if (!e.repeat) help.toggle();
+						return;
+					}
+				} else if (!hasOpenModalDialog(e.target) && !editable) {
+					e.preventDefault();
+					if (!e.repeat) help.toggle();
+					return;
+				}
+			}
 		}
 
 		if (hasOpenModalDialog(e.target)) return;
 
-		if (help && e.key === '?' && !mod && !e.altKey) {
-			if (inTerminal || isEditableTarget(e.target)) return;
-			e.preventDefault();
-			if (!e.repeat) help.toggle();
-			return;
-		}
-
-		// mod+J: the terminal, from anywhere, the terminal itself included.
+		// Terminal toggle: works from anywhere, including inside the terminal itself.
 		const terminal = opts?.terminal;
-		if (terminal && mod && key === 'j' && !e.altKey && !e.shiftKey) {
+		if (terminal && matchAction(e, 'terminal', apple)) {
 			e.preventDefault();
 			if (!e.repeat) terminal.toggle();
 			return;
 		}
 
-		// Ctrl+Shift+1 to 9: a saved script, and never in the middle of typing. An empty
-		// composer has the focus whenever a thread opens, so it counts as not typing.
+		// Ctrl+Shift+1 to 9: a saved script, and never in the middle of typing.
 		const digit = scriptHotkey(e);
 		if (digit && terminal) {
-			if (inTerminal || (isEditableTarget(e.target) && !isEmptyComposer(e.target))) return;
+			if (inTerminal || (editable && !isEmptyComposer(e.target))) return;
 			const script = terminal.scripts.find((s) => s.hotkey === digit);
 			if (!script) return;
 			e.preventDefault();
@@ -223,13 +312,16 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			return;
 		}
 
-		// Escape: let local popovers handle first, then close topmost workspace overlay
-		// (restoring split view from full-width before closing inspector), or double-Esc
-		// to stop streaming. Never steal Escape from an active focused terminal PTY.
-		if (e.key === 'Escape') {
-			if (e.defaultPrevented) return;
+		// Close overlay & Stop running turn (handles Esc and Esc Esc cleanly).
+		if (!e.defaultPrevented && matchAction(e, 'close', apple, true)) {
+			if (dispatchVoiceShortcut('cancel')) {
+				e.preventDefault();
+				pendingChord = null;
+				return;
+			}
 			if (opts?.onEscape?.()) {
 				e.preventDefault();
+				pendingChord = null;
 				return;
 			}
 			if (inTerminal && !workspaceStore.paletteOpen && !workspaceStore.projectSwitcherOpen) {
@@ -237,125 +329,139 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			}
 			if (workspaceStore.closeTopOverlay()) {
 				e.preventDefault();
+				pendingChord = null;
 				return;
 			}
+			// No overlay was open: check stop running turn (single-press or 2nd press of Esc Esc).
 			if (!inTerminal && workspaceStore.activeThread?.status === 'working') {
-				const now = Date.now();
-				if (now - lastEscapeAt < 650) {
+				if (matchAction(e, 'stop', apple, true)) {
 					e.preventDefault();
-					lastEscapeAt = 0;
 					void workspaceStore.cancelTurn();
-				} else {
-					lastEscapeAt = now;
+					return;
+				}
+				if (armSequenceIfMatched(e, 'stop', apple)) {
+					return;
 				}
 			}
 			return;
 		}
 
-		// Alt+ArrowDown / Alt+ArrowUp: cycle through Needs You threads.
-		// When .composer-input is focused, empty, and has queued follow-ups, ComposerBar handles
-		// Alt+ArrowUp to recall the latest queued follow-up and marks defaultPrevented.
-		if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-			if (inTerminal || e.defaultPrevented) return;
-			if (
-				e.key === 'ArrowUp' &&
-				e.target instanceof HTMLElement &&
-				e.target.classList.contains('composer-input') &&
-				!hasInputText(e.target) &&
-				workspaceStore.composerAttachments.length === 0 &&
-				(workspaceStore.activeThread?.queue.length ?? 0) > 0
-			) {
-				e.preventDefault();
-				void workspaceStore.recallLatestQueued();
-				return;
-			}
-			if (isEditableTarget(e.target)) return;
-			e.preventDefault();
-			jumpNeedsYou(e.key === 'ArrowDown' ? 1 : -1);
-			return;
-		}
-
-		// Alt+ArrowLeft / Alt+ArrowRight: back and forward through the threads you had open.
-		if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-			if (inTerminal || e.defaultPrevented || isEditableTarget(e.target)) return;
-			if (stepThreadHistory(e.key === 'ArrowLeft' ? -1 : 1)) e.preventDefault();
-			return;
-		}
-
-		// Alt+Shift+N: New draft task in active machine (no collision with browser Cmd+N).
-		if (e.altKey && e.shiftKey && !mod && (code === 'KeyN' || key === 'n')) {
-			if (inTerminal) return;
-			e.preventDefault();
-			workspaceStore.startDraftThread();
-			return;
-		}
-
-		// Alt+Y / Alt+N: Approve or Deny focused pending approval when one is active
-		// on the current thread and no input is holding text. Never fires for free-text/choice
-		// questions or secret prompts, and never steals keystrokes from an approval/question input.
+		// Explicit stop binding when customized away from Esc (e.g. ⌘. or ⌃C).
 		if (
-			e.altKey &&
-			!mod &&
-			!e.shiftKey &&
-			(code === 'KeyY' || key === 'y' || code === 'KeyN' || key === 'n')
+			!inTerminal &&
+			!e.defaultPrevented &&
+			workspaceStore.activeThread?.status === 'working'
 		) {
-			if (inTerminal || isApprovalInputTarget(e.target)) return;
-			const pending = workspaceStore.activeGoal
-				? goalWaiting(
-						workspaceStore.activeGoal,
-						workspaceStore.threads,
-						workspaceStore.allPendingApprovals
-					).approvals[0]
-				: workspaceStore.activePendingApprovals[0];
-			if (
-				!pending ||
-				pending.kind === 'question' ||
-				pending.kind === 'secret' ||
-				pending.kind === 'questionnaire'
-			) {
+			if (matchAction(e, 'stop', apple)) {
+				e.preventDefault();
+				void workspaceStore.cancelTurn();
 				return;
 			}
-			const editable = isEditableTarget(e.target);
-			if (!editable || !hasInputText(e.target)) {
-				if (code === 'KeyY' || key === 'y') {
-					e.preventDefault();
-					const choice = allowChoice(pending);
-					void workspaceStore.decideApproval(
-						pending.machine,
-						pending.id,
-						choice.decision,
-						choice.durationS,
-						pending.scope
-					);
-					return;
-				}
-				if (code === 'KeyN' || key === 'n') {
-					e.preventDefault();
-					void workspaceStore.decideApproval(pending.machine, pending.id, 'deny');
-					return;
-				}
+			if (armSequenceIfMatched(e, 'stop', apple)) {
+				return;
 			}
 		}
 
-		// F3 / Shift+F3: Step next/previous find match while find bar is open.
-		if (e.key === 'F3' && !mod && !e.altKey && workspaceStore.findInThreadOpen) {
+		// Recall latest queued follow-up (in empty composer with queued messages).
+		if (
+			!inTerminal &&
+			!e.defaultPrevented &&
+			isComposerTarget(e.target) &&
+			!hasInputText(e.target) &&
+			workspaceStore.composerAttachments.length === 0 &&
+			(workspaceStore.activeThread?.queue.length ?? 0) > 0 &&
+			matchAction(e, 'recall', apple, true)
+		) {
 			e.preventDefault();
-			workspaceStore.stepFindInThread(e.shiftKey ? -1 : 1);
+			void workspaceStore.recallLatestQueued();
 			return;
 		}
 
-		// '[': Toggle Left Rail when not typing in an input or terminal (browser-safe, no Firefox/Zen Cmd+B conflict).
-		if (!mod && !e.altKey && !e.shiftKey && e.key === '[' && !inTerminal && !isEditableTarget(e.target)) {
+		// Workspace settings (⌘,).
+		if (matchAction(e, 'open-settings', apple)) {
 			e.preventDefault();
-			workspaceStore.railOpen = !workspaceStore.railOpen;
+			if (workspaceStore.settingsOpen) {
+				workspaceStore.closeSettings?.();
+			} else {
+				workspaceStore.openSettings?.('shortcuts');
+			}
 			return;
 		}
 
-		if (!mod || e.altKey) return;
+		// Command palette (allowed in terminal when OS-safe).
+		if (matchAction(e, 'palette', apple)) {
+			if (inTerminal && !isWorkspaceChordInTerminal(e, apple)) return;
+			e.preventDefault();
+			workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
+			return;
+		}
 
-		// mod+Shift+E: Cycle reasoning effort when active model supports effort levels.
-		if ((code === 'KeyE' || key === 'e') && e.shiftKey) {
-			if (inTerminal) return;
+		// Preview Inspector (allowed in terminal).
+		if (matchAction(e, 'preview', apple)) {
+			e.preventDefault();
+			workspaceStore.toggleInspector('preview');
+			return;
+		}
+
+		// Machine Inspector (allowed in terminal).
+		if (matchAction(e, 'machine', apple)) {
+			e.preventDefault();
+			workspaceStore.toggleInspector('machine');
+			return;
+		}
+
+		// Let terminal receive all remaining keys (Ctrl+C, Ctrl+D, Ctrl+O, Ctrl+S, etc.).
+		if (inTerminal) return;
+
+		// Cycle access mode (Shift+Tab only in composer/body so focus tabbing in forms stays intact;
+		// modifier chords like ⌘⇧A work globally).
+		const cycleCombos = shortcutPrefs.combosFor('cycle-mode');
+		for (const combo of cycleCombos) {
+			const presses = parseCombo(combo);
+			if (presses.length !== 1) continue;
+			const p = presses[0];
+			if (!matchesPress(e, p, apple)) continue;
+			const isTabOnly = !p.mod && !p.ctrl && !p.alt && p.key === 'Tab';
+			if (isTabOnly) {
+				const atBody = e.target === document.body || e.target === document.documentElement;
+				if (!isComposerTarget(e.target) && !atBody) continue;
+				if (e.defaultPrevented) continue;
+			}
+			e.preventDefault();
+			void workspaceStore.cycleAccessMode?.();
+			return;
+		}
+
+		// Send first queued message now (⌘⇧↵).
+		if (
+			!e.defaultPrevented &&
+			(workspaceStore.activeThread?.queue.length ?? 0) > 0 &&
+			matchAction(e, 'steer-queued', apple, true)
+		) {
+			e.preventDefault();
+			void workspaceStore.steerFirstQueued?.();
+			return;
+		}
+
+		// Switch agent / model picker (⌘⇧M).
+		if (matchAction(e, 'model-picker', apple)) {
+			e.preventDefault();
+			workspaceStore.openModelPicker?.();
+			return;
+		}
+
+		// Voice dictation (tap to toggle, hold >=300ms for push-to-talk; default ⌥⇧D).
+		if (matchAction(e, 'dictate', apple)) {
+			e.preventDefault();
+			if (!e.repeat) {
+				voiceChordDownAt = Date.now();
+				dispatchVoiceShortcut('press');
+			}
+			return;
+		}
+
+		// Cycle reasoning effort (⌘⇧E).
+		if (matchAction(e, 'effort', apple)) {
 			const agentKind =
 				!workspaceStore.draftNewThread && workspaceStore.activeThread
 					? workspaceStore.activeThread.agent
@@ -376,92 +482,250 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			return;
 		}
 
-		// mod+K: Command Palette.
-		if (key === 'k' && !e.shiftKey) {
-			if (inTerminal && !isWorkspaceChordInTerminal(e)) return;
+		// Side question /btw (⌘;).
+		if (matchAction(e, 'aside', apple)) {
 			e.preventDefault();
-			workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
+			workspaceStore.armAsideDraft?.();
 			return;
 		}
 
-		// mod+Shift+F: Search across all threads.
+		// Stash or restore draft (⌃S / ⌘S).
+		if (matchAction(e, 'stash-draft', apple)) {
+			e.preventDefault();
+			workspaceStore.stashOrPopDraft?.();
+			return;
+		}
+
+		// Toggle expanded thinking (⌃O).
+		if (matchAction(e, 'toggle-thinking', apple)) {
+			e.preventDefault();
+			workspaceStore.toggleAlwaysExpandThinking?.();
+			return;
+		}
+
+		// Focus composer (⇧Esc).
+		if (matchAction(e, 'focus-composer', apple, true)) {
+			e.preventDefault();
+			workspaceStore.focusComposer?.();
+			return;
+		}
+
+		// Pending approval Allow / Deny (⌥Y / ⌥N).
+		if (!isApprovalInputTarget(e.target) && (!editable || !hasInputText(e.target))) {
+			const wantsAllow = matchAction(e, 'allow', apple);
+			const wantsDeny = !wantsAllow && matchAction(e, 'deny', apple);
+			if (wantsAllow || wantsDeny) {
+				const pending = workspaceStore.activeGoal
+					? goalWaiting(
+							workspaceStore.activeGoal,
+							workspaceStore.threads,
+							workspaceStore.allPendingApprovals
+						).approvals[0]
+					: workspaceStore.activePendingApprovals[0];
+				if (
+					pending &&
+					pending.kind !== 'question' &&
+					pending.kind !== 'secret' &&
+					pending.kind !== 'questionnaire'
+				) {
+					e.preventDefault();
+					if (wantsAllow) {
+						const choice = allowChoice(pending);
+						void workspaceStore.decideApproval(
+							pending.machine,
+							pending.id,
+							choice.decision,
+							choice.durationS,
+							pending.scope
+						);
+					} else {
+						void workspaceStore.decideApproval(pending.machine, pending.id, 'deny');
+					}
+					return;
+				}
+			}
+		}
+
+		// Find match stepping (while find bar is open).
+		if (workspaceStore.findInThreadOpen) {
+			if (matchAction(e, 'match-prev', apple, true)) {
+				e.preventDefault();
+				workspaceStore.stepFindInThread(-1);
+				return;
+			}
+			if (matchAction(e, 'match-next', apple, true)) {
+				e.preventDefault();
+				workspaceStore.stepFindInThread(1);
+				return;
+			}
+		}
+
+		// Search all threads (⌘⇧F).
 		if (
-			key === 'f' &&
-			e.shiftKey &&
 			!workspaceStore.paletteOpen &&
-			!workspaceStore.newMachineModalOpen
+			!workspaceStore.newMachineModalOpen &&
+			matchAction(e, 'search-all', apple)
 		) {
-			if (inTerminal) return;
 			e.preventDefault();
 			workspaceStore.openGlobalSearch();
 			return;
 		}
 
-		// mod+F: Find in active thread when a conversation is open.
+		// Find in active thread (⌘F).
 		if (
-			key === 'f' &&
-			!e.shiftKey &&
 			!workspaceStore.draftNewThread &&
 			workspaceStore.activeThread &&
 			!workspaceStore.paletteOpen &&
-			!workspaceStore.newMachineModalOpen
+			!workspaceStore.newMachineModalOpen &&
+			matchAction(e, 'find', apple)
 		) {
 			e.preventDefault();
 			workspaceStore.openFindInThread({ mode: 'thread' });
 			return;
 		}
 
-		// mod+G / mod+Shift+G: Step next/previous match while find bar is open.
-		if (key === 'g' && workspaceStore.findInThreadOpen && !inTerminal) {
+		// Toggle Diff inspector (⌘⇧D / ⌘D / ⌘⇧G).
+		if (matchAction(e, 'diff', apple)) {
 			e.preventDefault();
-			workspaceStore.stepFindInThread(e.shiftKey ? -1 : 1);
+			workspaceStore.toggleInspector('diff');
 			return;
 		}
 
-		// mod+Shift+B: Toggle Preview Inspector.
-		if (key === 'b' && e.shiftKey) {
+		// Browse files (⌘P).
+		if (matchAction(e, 'files', apple)) {
 			e.preventDefault();
-			workspaceStore.toggleInspector('preview');
+			workspaceStore.openFile?.('', { pin: true });
 			return;
 		}
 
-		// mod+Shift+I: Toggle Machine Inspector.
-		if (key === 'i' && e.shiftKey) {
+		// Expand / restore inspector (⌘⌥E).
+		if (matchAction(e, 'inspector-expand', apple)) {
 			e.preventDefault();
-			workspaceStore.toggleInspector('machine');
+			workspaceStore.toggleInspectorFullWidth?.();
 			return;
 		}
 
-		// Let terminal receive standard control sequences (Ctrl+D, Ctrl+N, Ctrl+B, Ctrl+Y).
-		if (inTerminal) return;
+		// New thread (⌥⇧N / ⌘⇧O / ⌘⇧N).
+		if (matchAction(e, 'new-thread', apple)) {
+			e.preventDefault();
+			workspaceStore.startDraftThread();
+			return;
+		}
 
-		// mod+Shift+= / - / 0: Resize conversation text independently of browser zoom.
-		if (e.shiftKey && (code === 'Equal' || key === '+')) {
+		// Mark thread done / reopen (⌘⇧S).
+		if (matchAction(e, 'settle-thread', apple)) {
+			e.preventDefault();
+			void workspaceStore.toggleSettleActiveThread?.();
+			return;
+		}
+
+		// Pin / unpin thread (⌘⇧P).
+		if (matchAction(e, 'pin-thread', apple)) {
+			e.preventDefault();
+			void workspaceStore.togglePinActiveThread?.();
+			return;
+		}
+
+		// Adjacent thread stepping (⌘⇧[ / ⌘⇧] or ⌘⇧↑ / ⌘⇧↓).
+		if (matchAction(e, 'thread-prev', apple)) {
+			e.preventDefault();
+			workspaceStore.stepAdjacentThread?.(-1);
+			return;
+		}
+		if (matchAction(e, 'thread-next', apple)) {
+			e.preventDefault();
+			workspaceStore.stepAdjacentThread?.(1);
+			return;
+		}
+
+		// Needs You cycling (non-editable only when bound to Alt+Arrow).
+		if (!editable && !e.defaultPrevented) {
+			if (matchAction(e, 'needs-next', apple)) {
+				e.preventDefault();
+				jumpNeedsYou(1);
+				return;
+			}
+			if (matchAction(e, 'needs-prev', apple)) {
+				e.preventDefault();
+				jumpNeedsYou(-1);
+				return;
+			}
+			if (matchAction(e, 'thread-back', apple)) {
+				if (stepThreadHistory(-1)) e.preventDefault();
+				return;
+			}
+			if (matchAction(e, 'thread-forward', apple)) {
+				if (stepThreadHistory(1)) e.preventDefault();
+				return;
+			}
+		}
+
+		// Back/Forward when bound to a mod chord (e.g. T3 Code's ⌘[ / ⌘] or Orca's ⌘⌥← / ⌘⌥→) works even while composer is focused.
+		if (editable && !e.defaultPrevented) {
+			const hasModChord = (id: ShortcutId) =>
+				shortcutPrefs
+					.combosFor(id)
+					.some((c) => {
+						const p = parseCombo(c);
+						return p.length === 1 && (p[0].mod || p[0].ctrl) && matchesPress(e, p[0], apple);
+					});
+			if (hasModChord('thread-back')) {
+				if (stepThreadHistory(-1)) e.preventDefault();
+				return;
+			}
+			if (hasModChord('thread-forward')) {
+				if (stepThreadHistory(1)) e.preventDefault();
+				return;
+			}
+		}
+
+		// Text zoom (⌘⇧+ / ⌘⇧- / ⌘⇧0).
+		if (matchAction(e, 'text-larger', apple)) {
 			e.preventDefault();
 			workspaceStore.adjustChatFontSize(1);
 			return;
 		}
-		if (e.shiftKey && (code === 'Minus' || key === '_' || key === '-')) {
+		if (matchAction(e, 'text-smaller', apple)) {
 			e.preventDefault();
 			workspaceStore.adjustChatFontSize(-1);
 			return;
 		}
-		if (e.shiftKey && (code === 'Digit0' || key === ')')) {
+		if (matchAction(e, 'text-reset', apple)) {
 			e.preventDefault();
 			workspaceStore.resetChatFontSize();
 			return;
 		}
 
-		// mod+\ (primary, browser-safe) or mod+B: Toggle Left Rail.
-		if ((code === 'Backslash' || key === '\\' || key === 'b') && !e.shiftKey) {
+		// Sidebar toggle (⌘\ / [ / ⌘B).
+		if (matchAction(e, 'sidebar', apple)) {
 			e.preventDefault();
 			e.stopPropagation();
 			workspaceStore.railOpen = !workspaceStore.railOpen;
+			return;
+		}
+		// Keep legacy mod+B fallback when sidebar is still on default ⌘\ and nothing else claims ⌘B.
+		if (
+			(e.metaKey || e.ctrlKey) &&
+			!e.altKey &&
+			!e.shiftKey &&
+			e.key.toLowerCase() === 'b' &&
+			shortcutPrefs.combosFor('sidebar').includes('⌘\\')
+		) {
+			const claimedElsewhere = shortcutPrefs.entries.some(
+				(entry) => entry.id !== 'sidebar' && entry.combos.includes('⌘B')
+			);
+			if (!claimedElsewhere) {
+				e.preventDefault();
+				e.stopPropagation();
+				workspaceStore.railOpen = !workspaceStore.railOpen;
+			}
 		}
 	};
 
 	window.addEventListener('keydown', onKeyDown);
+	window.addEventListener('keyup', onKeyUp);
 	return () => {
 		window.removeEventListener('keydown', onKeyDown);
+		window.removeEventListener('keyup', onKeyUp);
 	};
 }

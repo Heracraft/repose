@@ -358,13 +358,6 @@ func cleanSignals(in *hostdv1.GuestSignals, now time.Time) *hostdv1.GuestSignals
 		return out
 	}
 	out.SshSessions, out.TmuxClients, out.DockerContainers = in.SshSessions, in.TmuxClients, in.DockerContainers
-	// last_input_unix (I-1272) is a time the guest writes, and a guest is
-	// the tenant's: one in the future would make the api read the owner
-	// as present for as long as it liked, which is a tenant holding its
-	// own notifications back. The host's clock is the ceiling.
-	if u := in.GetLastInputUnix(); u > 0 {
-		out.LastInputUnix = min(u, uint64(now.Unix()))
-	}
 	for _, a := range in.Agents {
 		if len(out.Agents) == capAgentProcs {
 			break
@@ -380,7 +373,7 @@ func cleanSignals(in *hostdv1.GuestSignals, now time.Time) *hostdv1.GuestSignals
 			AgentId: cleanAgentID(a.AgentId), Terminal: cleanTerminal(a.Terminal)}
 		// An agent with no terminal carries when it started and whether
 		// guestd holds its inbox (I-1784). The start is the guest's
-		// clock, so the host's is its ceiling, as for last_input_unix.
+		// clock, so the host's is its ceiling.
 		if p.TmuxWindow == "" {
 			p.StartedUnix, p.Inbox = min(a.GetStartedUnix(), uint64(now.Unix())), a.GetInbox()
 		}

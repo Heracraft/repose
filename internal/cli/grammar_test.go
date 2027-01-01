@@ -322,20 +322,20 @@ func TestNotifyShowAndTest(t *testing.T) {
 	e.Out = out
 	// A new account has email off (I-1924); this one turned it on.
 	on := true
-	if err := NotifySetCmd(ctx, e, &on, nil, nil, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, &on, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	out.buf.Reset()
 	if err := NotifyShowCmd(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); got != "email: on, to dev@example.com\nntfy: off\ngchat: off\nslack: off\nbrowser: off\nhold: 2m0s\n" {
+	if got := out.buf.String(); got != "email: on, to dev@example.com\nntfy: off\ngchat: off\nslack: off\nbrowser: off\n" {
 		t.Fatalf("notify: %q", got)
 	}
 	// --ntfy off clears it, as none did.
 	off, url := "off", "https://ntfy.sh/fail-topic"
 	out.buf.Reset()
-	if err := NotifySetCmd(ctx, e, nil, &url, nil, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, &url, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := NotifyTestCmd(ctx, e); exitCode(err) != ExitGeneric {
@@ -345,13 +345,13 @@ func TestNotifyShowAndTest(t *testing.T) {
 		t.Fatalf("notify test: %q", got)
 	}
 	out.buf.Reset()
-	if err := NotifySetCmd(ctx, e, nil, &off, nil, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, &off, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := NotifyTestCmd(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "ntfy: off\ngchat: off\nslack: off\nbrowser: off\nhold: 2m0s\nemail: sent\nntfy: off\ngchat: off\nslack: off\nbrowser: off\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "ntfy: off\ngchat: off\nslack: off\nbrowser: off\nemail: sent\nntfy: off\ngchat: off\nslack: off\nbrowser: off\n") {
 		t.Fatalf("after --ntfy off: %q", got)
 	}
 }
@@ -367,23 +367,23 @@ func TestNotifyGChat(t *testing.T) {
 	e.Out = out
 	const key, token = "AIzaSyCliTestKey", "cliTestToken"
 	hook := "https://chat.googleapis.com/v1/spaces/AAAAcli1/messages?key=" + key + "&token=" + token
-	if err := NotifySetCmd(ctx, e, nil, nil, &hook, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, &hook, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: on, space AAAAcli1\nslack: off\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: on, space AAAAcli1\nslack: off\nbrowser: off\n") {
 		t.Fatalf("set: %q", got)
 	}
 	out.buf.Reset()
 	// A URL copied from a thread, token first, is accepted as the api
 	// accepts it.
 	copied := "https://chat.googleapis.com/v1/spaces/AAAAcli2/messages?token=" + token + "&key=" + key + "&threadKey=t1"
-	if err := NotifySetCmd(ctx, e, nil, nil, &copied, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, &copied, nil); err != nil {
 		t.Fatalf("set a copied thread URL: %v", err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: on, space AAAAcli2\nslack: off\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: on, space AAAAcli2\nslack: off\nbrowser: off\n") {
 		t.Fatalf("set copied: %q", got)
 	}
-	if err := NotifySetCmd(ctx, e, nil, nil, &hook, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, &hook, nil); err != nil {
 		t.Fatal(err)
 	}
 	out.buf.Reset()
@@ -395,7 +395,7 @@ func TestNotifyGChat(t *testing.T) {
 	}
 	// A refused webhook: the test fails, and the settings say since when.
 	bad := strings.Replace(hook, token, "fail-"+token, 1)
-	if err := NotifySetCmd(ctx, e, nil, nil, &bad, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, &bad, nil); err != nil {
 		t.Fatal(err)
 	}
 	out.buf.Reset()
@@ -414,16 +414,16 @@ func TestNotifyGChat(t *testing.T) {
 	}
 	// Invalid: refused, without the URL in the message.
 	nope := "https://evil.example/v1/spaces/A/messages?key=" + key + "&token=" + token
-	err := NotifySetCmd(ctx, e, nil, nil, &nope, nil, nil)
+	err := NotifySetCmd(ctx, e, nil, nil, &nope, nil)
 	if err == nil || strings.Contains(err.Error(), token) {
 		t.Fatalf("invalid: %v", err)
 	}
 	off := "off"
 	out.buf.Reset()
-	if err := NotifySetCmd(ctx, e, nil, nil, &off, nil, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, &off, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: off\nslack: off\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "gchat: off\nslack: off\nbrowser: off\n") {
 		t.Fatalf("off: %q", got)
 	}
 	e.JSON = true
@@ -559,32 +559,32 @@ func TestNotifySlack(t *testing.T) {
 	slackPoll = 10 * time.Millisecond
 	t.Cleanup(func() { slackPoll = 2 * time.Second })
 	on := "on"
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &on, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, &on); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "slack: on, workspace Repose, DM\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "slack: on, workspace Repose, DM\nbrowser: off\n") {
 		t.Fatalf("on: %q", got)
 	}
 	ch := "#agents"
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &ch, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, &ch); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "slack: on, workspace Repose, #agents\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "slack: on, workspace Repose, #agents\nbrowser: off\n") {
 		t.Fatalf("channel: %q", got)
 	}
 	priv := "private-ops"
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &priv, nil); err == nil || !strings.Contains(err.Error(), "invite the Repose app") {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, &priv); err == nil || !strings.Contains(err.Error(), "invite the Repose app") {
 		t.Fatalf("private channel: %v", err)
 	}
 	both := true
-	if err := NotifySetCmd(ctx, e, &both, nil, nil, &on, nil); err == nil {
+	if err := NotifySetCmd(ctx, e, &both, nil, nil, &on); err == nil {
 		t.Fatal("--slack on with another flag went through")
 	}
 	off := "off"
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &off, nil); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, &off); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.HasSuffix(got, "slack: off\nbrowser: off\nhold: 2m0s\n") {
+	if got := out.buf.String(); !strings.HasSuffix(got, "slack: off\nbrowser: off\n") {
 		t.Fatalf("off: %q", got)
 	}
 }

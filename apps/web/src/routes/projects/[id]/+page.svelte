@@ -54,6 +54,7 @@
 		getUsage,
 		patchProject,
 		listEventsPage,
+		listHosts,
 		listSays,
 		listWorkspaceThreads
 	} from '$lib/api/client';
@@ -96,7 +97,7 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import { latest, type Pt } from '$lib/usage';
 	import { notAnsweringSince } from '$lib/answering';
-	import type { ProjectEvent, Question, Revision, Samples, Say } from '$lib/api/types';
+	import type { OwnedHost, ProjectEvent, Question, Revision, Samples, Say } from '$lib/api/types';
 
 	const ctx = useProject();
 	const id = ctx.id;
@@ -394,17 +395,76 @@
 	const CLASSES = ['tiny', 'small', 'large', 'xl'] as const;
 	let sizeTo = $state<string | undefined>(undefined);
 	let askingSize = $state(false);
+	let ownedHosts = $state<OwnedHost[]>([]);
+	let ownedHostsLoaded = $state(false);
+	let gpuTo = $state(false);
+	let askingGPU = $state(false);
+	let projectHost = $derived(
+		project?.host_id ? ownedHosts.find((h) => h.id === project!.host_id) : undefined
+	);
+	let hostSupportsGPU = $derived(Boolean(project?.gpu || projectHost?.gpu));
 
 	function openResize() {
 		resizeTo = largerSizes[0];
 		sizeTo = project?.class;
 		askingSize = false;
+		gpuTo = Boolean(project?.gpu);
+		askingGPU = false;
 		showResize = true;
+		if (project?.host_id && !ownedHostsLoaded) {
+			void listHosts({ passive: true })
+				.then((all) => {
+					ownedHosts = all;
+					ownedHostsLoaded = true;
+				})
+				.catch(() => {});
+		}
 	}
 
 	function closeResize() {
 		showResize = false;
 		askingSize = false;
+		askingGPU = false;
+	}
+
+	function askGPU() {
+		if (!project || gpuTo === Boolean(project.gpu)) return;
+		if (project.state === 'running') askingGPU = true;
+		else if (project.state === 'stopped') void changeGPU();
+		else
+			toast.error(
+				`${project.slug} is ${project.state}; you can change GPU once it is running or stopped.`
+			);
+	}
+
+	async function changeGPU() {
+		if (!project) return;
+		const to = gpuTo;
+		const wasRunning = project.state === 'running';
+		askingGPU = false;
+		try {
+			if (wasRunning) {
+				ctx.opBusy = 'stop';
+				const stopped = await ctx.waitForOp((await stopProject(id, false)).op_id, () => {});
+				if (!stopped) return;
+			}
+			ctx.opBusy = 'resize';
+			try {
+				ctx.set(await patchProject(id, { gpu: to }));
+			} catch (err) {
+				toastApiError(err, 'Could not change GPU.');
+			}
+			if (wasRunning) {
+				ctx.opBusy = 'start';
+				await ctx.waitForOp((await startProject(id)).op_id, () => {});
+			}
+			closeResize();
+		} catch (err) {
+			toastApiError(err, 'Could not change GPU.');
+		} finally {
+			ctx.opBusy = undefined;
+			void ctx.refresh();
+		}
 	}
 
 	function coresText(c: string): string {
@@ -770,7 +830,61 @@
 				</form>
 			{/if}
 
-			<div class="sheet-block" class:sheet-block--sep={!unsized(project)}>
+			{#if hostSupportsGPU}
+				<form
+					class="sheet-block"
+					class:sheet-block--sep={!unsized(project)}
+					data-testid="resize-gpu-form"
+					onsubmit={(e) => {
+						e.preventDefault();
+						askGPU();
+					}}
+				>
+					<span class="hk-field-label">GPU</span>
+					<label class="hk-check">
+						<input
+							type="checkbox"
+							bind:checked={gpuTo}
+							onchange={() => (askingGPU = false)}
+							data-testid="resize-gpu-check"
+						/>
+						Apple Silicon Vulkan 1.4 passthrough
+					</label>
+					{#if askingGPU}
+						<div class="hk-confirm" data-testid="confirm-gpu">
+							<p>
+								{gpuTo ? 'Turning GPU on' : 'Turning GPU off'} for {project.slug} stops every process on
+								it, agents included, then starts it again.
+							</p>
+							<div class="hk-confirm-actions">
+								<button
+									type="button"
+									class="hk-btn-danger hk-btn-sm"
+									aria-disabled={ctx.opBusy ? 'true' : undefined}
+									onclick={() => void changeGPU()}>Stop, change and start</button
+								>
+								<button
+									type="button"
+									class="hk-btn-ghost hk-btn-sm"
+									onclick={() => (askingGPU = false)}>Keep it running</button
+								>
+							</div>
+						</div>
+					{:else}
+						<div class="block-act">
+							<button
+								type="submit"
+								class="hk-btn hk-btn-sm"
+								disabled={!!ctx.opBusy || gpuTo === Boolean(project.gpu)}
+							>
+								{ctx.opBusy === 'stop' || ctx.opBusy === 'start' ? 'Changing…' : 'Save GPU'}
+							</button>
+						</div>
+					{/if}
+				</form>
+			{/if}
+
+			<div class="sheet-block" class:sheet-block--sep={!unsized(project) || hostSupportsGPU}>
 				{#if largerSizes.length === 0}
 					<p class="disk-cap" data-testid="disk-largest">
 						{DISK_SIZES_GB[DISK_SIZES_GB.length - 1]} GB is the largest disk size.

@@ -219,12 +219,13 @@ func Tools() []map[string]any {
 		{
 			"name": ToolList,
 			"description": "List coding agents, Workspace threads, and delegated subagents on this machine ordered by live state and recency (self, working/needs_input, unread/queued, threads you spawned, then recent idle threads). " +
-				"Returns id, agent, name, title, thread_id, parent_thread_id, is_subagent, role, dir, branch, state, reach, updated_at, spawned_by, queued, unread, plus total and omitted counts. " +
-				"Pass scope=\"all\" or query=\"...\" to search older parked threads; agent_send can message any open thread directly without listing it first.",
+				"Returns id, agent, model, name, title, thread_id, parent_thread_id, is_subagent, role, dir, branch, state, reach, updated_at, spawned_by, queued, unread, plus total and omitted counts. " +
+				"Pass scope=\"all\" or query=\"...\" to search older parked threads, or include_models=true to inspect installed harnesses, their Workspace default model, and available model IDs for delegate_task; agent_send can message any open thread directly without listing it first.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"scope": str("optional; active (default: self, working, unread/queued, spawned by self, and peers active in the last 24h), working, spawned, or all"),
-				"query": str("optional case-insensitive substring filter across name, title, branch, dir, agent, thread_id, and id (searches all open threads)"),
-				"limit": map[string]any{"type": "integer", "description": "optional maximum peers to return (default 16 for active, 50 for all/query, max 128)"},
+				"scope":          str("optional; active (default: self, working, unread/queued, spawned by self, and peers active in the last 24h), working, spawned, or all"),
+				"query":          str("optional case-insensitive substring filter across name, title, branch, dir, agent, thread_id, and id (searches all open threads)"),
+				"limit":          map[string]any{"type": "integer", "description": "optional maximum peers to return (default 16 for active, 50 for all/query, max 128)"},
+				"include_models": boolean("optional; when true, include installed agent harnesses, their current Workspace default model, available model IDs, and any version-gated models"),
 			}},
 		},
 		{
@@ -259,7 +260,7 @@ func Tools() []map[string]any {
 				"agent":        str("claude, codex, agy, gemini, opencode, or pi (defaults to caller)"),
 				"title":        str("short task title (derived from prompt if omitted)"),
 				"role":         str("short subagent role tag, e.g. researcher, reviewer, builder"),
-				"model":        str("model id (inherits caller model when same agent, else Workspace default)"),
+				"model":        str("model id (inherits caller model when same agent, else Workspace default; call agents_list with include_models=true to see installed harnesses, defaults, and available model IDs)"),
 				"effort":       str("low, medium, high, xhigh, or max (prefer low for reads/reviews)"),
 				"dir":          str("existing worktree name, branch, or dir under /home/dev (cannot combine with new_worktree)"),
 				"new_worktree": boolean("create an isolated sibling git worktree first"),
@@ -289,9 +290,10 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 	switch p.Name {
 	case ToolList:
 		var l struct {
-			Scope string `json:"scope,omitempty"`
-			Query string `json:"query,omitempty"`
-			Limit int    `json:"limit,omitempty"`
+			Scope         string `json:"scope,omitempty"`
+			Query         string `json:"query,omitempty"`
+			Limit         int    `json:"limit,omitempty"`
+			IncludeModels bool   `json:"include_models,omitempty"`
 		}
 		_ = json.Unmarshal(p.Arguments, &l)
 		path := "/relay/agents"
@@ -304,6 +306,9 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		}
 		if l.Limit > 0 {
 			vals.Set("limit", strconv.Itoa(l.Limit))
+		}
+		if l.IncludeModels {
+			vals.Set("include_models", "1")
 		}
 		if enc := vals.Encode(); enc != "" {
 			path += "?" + enc

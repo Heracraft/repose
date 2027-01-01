@@ -5,6 +5,7 @@ import {
 	ONBOARDING_KEY,
 	ONBOARDING_STEPS,
 	autoMode,
+	cliStartCommands,
 	connectedByCli,
 	dismissed,
 	initialStep,
@@ -12,7 +13,6 @@ import {
 	parseStep,
 	readSeen,
 	stepBy,
-	workspaceAutoOpen,
 	writeSeen
 } from './onboarding';
 
@@ -129,12 +129,19 @@ describe('dismissed', () => {
 	});
 });
 
-describe('workspaceAutoOpen', () => {
-	it('opens when a user lands on Workspace with zero machines and has not dismissed it', () => {
-		expect(workspaceAutoOpen(0, {})).toBe(true);
-		expect(workspaceAutoOpen(0, { walkthrough: true })).toBe(true);
-		expect(workspaceAutoOpen(0, { workspaceFirst: true })).toBe(false);
-		expect(workspaceAutoOpen(1, {})).toBe(false);
+describe('cliStartCommands', () => {
+	it('lists commands to copy and no row to type by hand', () => {
+		for (const signedIn of [false, true]) {
+			const commands = cliStartCommands(signedIn);
+			expect(commands.every((c) => c.copy !== false)).toBe(true);
+			expect(commands.some((c) => c.command.startsWith('cd '))).toBe(false);
+			expect(commands.at(-1)?.command.endsWith('repose run')).toBe(true);
+		}
+	});
+
+	it('leaves the login out for a host that already signed the CLI in', () => {
+		expect(cliStartCommands(false).some((c) => c.command.includes('repose login'))).toBe(true);
+		expect(cliStartCommands(true).some((c) => c.command.includes('repose login'))).toBe(false);
 	});
 });
 

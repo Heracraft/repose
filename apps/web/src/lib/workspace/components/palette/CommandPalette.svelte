@@ -19,6 +19,7 @@
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatScriptHotkey, formatShortcut, restoreOverlayFocus } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import { machineWakeWords } from '$lib/workspace/machineState';
 	import { filterPreviewablePorts, portLabel, workspaceSelfPort } from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
@@ -381,7 +382,7 @@
 				title: 'New thread',
 				subtitle: activeSlug ? `On ${activeSlug}` : undefined,
 				keywords: 'create start conversation chat task thread',
-				shortcut: formatShortcut('⌥⇧N'),
+				shortcut: shortcutPrefs.formatPrimary('new-thread') || undefined,
 				icon: 'square-pen',
 				run: () => workspaceStore.startDraftThread()
 			},
@@ -437,7 +438,7 @@
 				title: 'Open preview',
 				subtitle: 'View running apps on this machine',
 				keywords: 'preview ports iframe app web',
-				shortcut: formatShortcut('⌘⇧B'),
+				shortcut: shortcutPrefs.formatPrimary('preview') || undefined,
 				icon: 'globe',
 				run: () => workspaceStore.toggleInspector('preview')
 			},
@@ -446,7 +447,7 @@
 				group: 'Actions',
 				title: 'Toggle terminal',
 				keywords: 'terminal shell console tmux bash panel',
-				shortcut: formatShortcut('⌘J'),
+				shortcut: shortcutPrefs.formatPrimary('terminal') || undefined,
 				icon: 'terminal',
 				run: () => terminalPanel.toggle()
 			},
@@ -513,7 +514,7 @@
 				title: 'Machine overview',
 				subtitle: 'Power, resources, and machine status',
 				keywords: 'machine inspector overview lifecycle power size',
-				shortcut: formatShortcut('⌘⇧I'),
+				shortcut: shortcutPrefs.formatPrimary('machine') || undefined,
 				icon: 'cpu',
 				run: () => openMachineTab('overview')
 			},
@@ -548,10 +549,21 @@
 				id: 'act:shortcuts',
 				group: 'Actions',
 				title: 'Keyboard shortcuts',
-				keywords: 'keyboard shortcuts keys hotkeys bindings help',
-				shortcut: '?',
+				keywords: 'keyboard shortcuts keys hotkeys bindings help cheat sheet',
+				shortcut: shortcutPrefs.formatPrimary('shortcuts') || undefined,
 				icon: 'keyboard',
 				run: () => shortcutsDialog.show()
+			},
+			{
+				id: 'act:settings',
+				group: 'Actions',
+				title: 'Workspace settings',
+				subtitle: 'Keyboard shortcuts and the composer',
+				keywords:
+					'settings preferences configure customize keybindings keymap rebind import claude t3 orca steer send next queue',
+				shortcut: shortcutPrefs.formatPrimary('open-settings') || undefined,
+				icon: 'sliders',
+				run: () => workspaceStore.openSettings()
 			},
 			{
 				id: 'act:theme',
@@ -582,9 +594,21 @@
 				title: 'Browse files',
 				subtitle: activeSlug ? `Explore files on ${activeSlug}` : 'Explore machine files',
 				keywords: 'files folder explorer viewer browse open tree directory',
+				shortcut: shortcutPrefs.formatPrimary('files') || undefined,
 				icon: 'folder',
 				searchOnly: true,
 				run: () => workspaceStore.openFile('', { pin: true })
+			},
+			{
+				id: 'act:diff',
+				group: 'Actions',
+				title: 'Toggle changes (Diff)',
+				subtitle: 'Inspect uncommitted diff',
+				keywords: 'diff git changes source control review',
+				shortcut: shortcutPrefs.formatPrimary('diff') || undefined,
+				icon: 'diff',
+				searchOnly: true,
+				run: () => workspaceStore.toggleInspector('diff')
 			},
 			{
 				id: 'act:sidebar',
@@ -592,7 +616,7 @@
 				title: workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar',
 				subtitle: 'Toggle machine and thread rail',
 				keywords: 'sidebar rail navigation panel toggle',
-				shortcut: formatShortcut('⌘\\'),
+				shortcut: shortcutPrefs.formatPrimary('sidebar') || undefined,
 				icon: 'sidebar',
 				searchOnly: true,
 				run: () => {
@@ -650,7 +674,7 @@
 				title: 'Find in thread',
 				subtitle: cleanThreadTitle(workspaceStore.activeThread.title),
 				keywords: 'find search filter transcript text',
-				shortcut: formatShortcut('⌘F'),
+				shortcut: shortcutPrefs.formatPrimary('find') || undefined,
 				icon: 'search',
 				searchOnly: true,
 				run: () => workspaceStore.openFindInThread()
@@ -834,7 +858,7 @@
 					group: 'Find',
 					title: 'Search messages',
 					subtitle: 'No thread fits that description.',
-					shortcut: formatShortcut('⌘⇧F'),
+					shortcut: shortcutPrefs.formatPrimary('search-all') || undefined,
 					icon: 'search',
 					run: () => workspaceStore.openGlobalSearch(description)
 				}

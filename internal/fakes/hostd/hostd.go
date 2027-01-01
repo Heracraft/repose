@@ -145,6 +145,14 @@ type Options struct {
 	// server with host_freeze (on, off, no_tpm, no_tools, no_key; I-2722).
 	OwnFreezeState string
 	OwnFreezeTPM   bool
+	// OwnVoiceState, when non-empty, makes this fake act as an owned GPU
+	// host with host_voice (off, installing, on, no_room, error; I-2819).
+	OwnVoiceState  string
+	OwnVoiceChoice string
+	OwnVoiceModel  string
+	OwnVoiceReady  bool
+	// VoiceTranscribe optionally overrides the fake's VoiceTranscribe answer.
+	VoiceTranscribe func(wav []byte, model, lang string) (transcript string, durationMS int64, errCode, errMsg string)
 }
 
 // Fake is one fake host.
@@ -220,6 +228,28 @@ type Fake struct {
 	ownFreezeState  string
 	ownFreezeChoice string
 	ownFreezeTPM    bool
+	// ownVoice* simulate an owned GPU host's pinned Hex sidecar (I-2819).
+	ownVoiceState  string
+	ownVoiceChoice string
+	ownVoiceModel  string
+	ownVoiceReady  bool
+	memoryShort    bool
+}
+
+// SetMemoryShort toggles Heartbeat.memory_short in tests.
+func (f *Fake) SetMemoryShort(short bool) {
+	f.mu.Lock()
+	f.memoryShort = short
+	f.mu.Unlock()
+}
+
+// SetVoiceState updates the fake's reported voice state in tests.
+func (f *Fake) SetVoiceState(state, choice string, ready bool) {
+	f.mu.Lock()
+	f.ownVoiceState = state
+	f.ownVoiceChoice = choice
+	f.ownVoiceReady = ready
+	f.mu.Unlock()
 }
 
 // SetFreezeRefuse makes later FreezeGuest commands refuse with why_not.
@@ -349,6 +379,14 @@ func New(opts Options) *Fake {
 		opts: opts, guests: map[string]*Guest{}, results: map[string]*hostdv1.Result{},
 		asks: map[string]*hostdv1.AnswerQuestion{}, holds: map[string]*hostdv1.AnswerQuestion{},
 		ownFreezeState: opts.OwnFreezeState, ownFreezeTPM: opts.OwnFreezeTPM,
+		ownVoiceState: opts.OwnVoiceState, ownVoiceChoice: opts.OwnVoiceChoice,
+		ownVoiceModel: func() string {
+			if opts.OwnVoiceModel != "" {
+				return opts.OwnVoiceModel
+			}
+			return "parakeet_unified_en"
+		}(),
+		ownVoiceReady: opts.OwnVoiceReady,
 	}
 }
 
@@ -683,6 +721,13 @@ func (f *Fake) Hello() *hostdv1.Hello {
 		h.FreezeChoice = f.ownFreezeChoice
 		h.FreezeTpm = f.ownFreezeTPM
 	}
+	if f.ownVoiceState != "" {
+		h.Features = append(h.Features, "host_voice")
+		h.VoiceState = f.ownVoiceState
+		h.VoiceChoice = f.ownVoiceChoice
+		h.VoiceModel = f.ownVoiceModel
+		h.VoiceReady = f.ownVoiceReady
+	}
 	if f.poolDown {
 		h.PoolFreeBytes, h.PoolBytes, h.PoolUnavailable = 0, 0, true
 	}
@@ -783,6 +828,11 @@ func (f *Fake) heartbeat() *hostdv1.Heartbeat {
 		FreezeState:   f.ownFreezeState,
 		FreezeChoice:  f.ownFreezeChoice,
 		FreezeTpm:     f.ownFreezeTPM,
+		VoiceState:    f.ownVoiceState,
+		VoiceChoice:   f.ownVoiceChoice,
+		VoiceModel:    f.ownVoiceModel,
+		VoiceReady:    f.ownVoiceReady,
+		MemoryShort:   f.memoryShort,
 	}
 	if f.poolDown {
 		hb.PoolFreeBytes, hb.PoolBytes, hb.PoolUnavailable = 0, 0, true
@@ -904,6 +954,12 @@ func kind(cmd *hostdv1.Command) string {
 		return "RestartHost"
 	case *hostdv1.Command_SetHostFreeze:
 		return "SetHostFreeze"
+	case *hostdv1.Command_SetHostVoice:
+		return "SetHostVoice"
+	case *hostdv1.Command_VoiceWarm:
+		return "VoiceWarm"
+	case *hostdv1.Command_VoiceTranscribe:
+		return "VoiceTranscribe"
 	}
 	return ""
 }
@@ -1501,6 +1557,111 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			f.ownFreezeState = "on"
 		}
 		return ok(nil)
+	case *hostdv1.Command_SetHostVoice:
+		f.mu.Lock()
+		if f.ownVoiceState == "" {
+			f.mu.Unlock()
+			return errResult(id, "invalid_argument", "this host takes no voice setting")
+		}
+		choice := c.SetHostVoice.GetVoice()
+		if choice != "on" && choice != "off" {
+			f.mu.Unlock()
+			return errResult(id, "invalid_argument", "voice is on or off")
+		}
+		f.ownVoiceChoice = choice
+		if choice == "off" {
+			f.ownVoiceState = "off"
+			f.ownVoiceReady = false
+		} else {
+			f.ownVoiceState = "on"
+			f.ownVoiceReady = true
+		}
+		send := f.send
+		f.mu.Unlock()
+		if send != nil {
+			_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: f.heartbeat()}})
+		}
+		return ok(nil)
+	case *hostdv1.Command_VoiceWarm:
+		f.mu.Lock()
+		st, ch, model, short, wasReady := f.ownVoiceState, f.ownVoiceChoice, f.ownVoiceModel, f.memoryShort, f.ownVoiceReady
+		send := f.send
+		f.mu.Unlock()
+		if st == "" {
+			return errResult(id, "invalid_argument", "this host does not serve voice transcription")
+		}
+		if ch == "off" {
+			return errResult(id, "voice_unavailable", "voice is not enabled on this host")
+		}
+		if m := c.VoiceWarm.GetModel(); m != "" {
+			model = m
+		}
+		// Unset choice: background preload completes and notifies via Heartbeat (I-2822).
+		if ch == "" && st != "on" {
+			if wasReady {
+				return ok(func(r *hostdv1.Result) {
+					r.Payload = &hostdv1.Result_VoiceWarm{VoiceWarm: &hostdv1.VoiceWarmResult{Ready: true, Model: model, WarmMs: 0}}
+				})
+			}
+			if short {
+				return ok(func(r *hostdv1.Result) {
+					r.Payload = &hostdv1.Result_VoiceWarm{VoiceWarm: &hostdv1.VoiceWarmResult{Ready: false, Model: model}}
+				})
+			}
+			f.mu.Lock()
+			f.ownVoiceReady = true
+			f.mu.Unlock()
+			if send != nil {
+				_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Heartbeat{Heartbeat: f.heartbeat()}})
+			}
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_VoiceWarm{VoiceWarm: &hostdv1.VoiceWarmResult{Ready: false, Model: model}}
+			})
+		}
+		if st != "on" {
+			return errResult(id, "voice_unavailable", "voice is not enabled on this host")
+		}
+		if short {
+			return errResult(id, "memory_short", "host is short of memory")
+		}
+		f.mu.Lock()
+		f.ownVoiceReady = true
+		f.mu.Unlock()
+		return ok(func(r *hostdv1.Result) {
+			r.Payload = &hostdv1.Result_VoiceWarm{VoiceWarm: &hostdv1.VoiceWarmResult{Ready: true, Model: model, WarmMs: 12}}
+		})
+	case *hostdv1.Command_VoiceTranscribe:
+		f.mu.Lock()
+		st, model, short, fn := f.ownVoiceState, f.ownVoiceModel, f.memoryShort, f.opts.VoiceTranscribe
+		f.mu.Unlock()
+		if st == "" {
+			return errResult(id, "invalid_argument", "this host does not serve voice transcription")
+		}
+		if st != "on" {
+			return errResult(id, "voice_unavailable", "voice is not enabled on this host")
+		}
+		if short {
+			return errResult(id, "memory_short", "host is short of memory")
+		}
+		if m := c.VoiceTranscribe.GetModel(); m != "" {
+			model = m
+		}
+		if fn != nil {
+			txt, dur, code, msg := fn(c.VoiceTranscribe.GetAudioWav(), model, c.VoiceTranscribe.GetLanguage())
+			if code != "" {
+				return errResult(id, code, msg)
+			}
+			return ok(func(r *hostdv1.Result) {
+				r.Payload = &hostdv1.Result_VoiceTranscribe{VoiceTranscribe: &hostdv1.VoiceTranscribeResult{
+					Transcript: txt, DurationMs: dur, InferenceMs: 42, Model: model,
+				}}
+			})
+		}
+		return ok(func(r *hostdv1.Result) {
+			r.Payload = &hostdv1.Result_VoiceTranscribe{VoiceTranscribe: &hostdv1.VoiceTranscribeResult{
+				Transcript: "hello from " + f.opts.HostID, DurationMs: 1200, InferenceMs: 42, Model: model,
+			}}
+		})
 	case *hostdv1.Command_RestartHost:
 		// hostd's RestartHost (DECISIONS I-1690): refused on a host that
 		// does not restart; else every running guest parked but those

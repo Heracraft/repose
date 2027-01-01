@@ -2099,7 +2099,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		background: var(--ws-seg-thumb-bg);
 		box-shadow: var(--ws-seg-shadow);
 	}
-	:root:not(.light):not([data-theme='light']) .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected {
+	:root:not(.light):not([data-theme='light']) .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row).is-selected {
 		background: var(--ws-sheet-selected-bg);
 		box-shadow: inset 0 0 0 1px var(--ws-sheet-selected-border);
 	}
@@ -2111,8 +2111,8 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	box-shadow: var(--ws-seg-shadow);
 }
 
-:root[data-theme='dark'] .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected,
-:root.dark .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row, .ccs-item).is-selected {
+:root[data-theme='dark'] .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row).is-selected,
+:root.dark .hk .ws-root :is(.mob-opt-row, .mp-row--mob, .mp-row).is-selected {
 	background: var(--ws-sheet-selected-bg);
 	box-shadow: inset 0 0 0 1px var(--ws-sheet-selected-border);
 }
@@ -2199,7 +2199,7 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		.turn-info-pop,
 		.ps-pop,
 		.gsc-menu,
-		.ccs-pop,
+		.bc-menu,
 		.mi-overflow-menu,
 		.fi-toc-pop,
 		.ws-popover,
@@ -3202,6 +3202,102 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	padding-left: 78px;
 }
 
+/* Below 768px the window has no rail and the phone header is the titlebar: the
+   traffic lights (x 15 to 67, centred 22px down) sit over its left edge. The
+   header (and the file viewer's, which replaces it) starts past them, is as
+   tall as twice their centre so its row lines up with them, and drags the
+   window from anywhere that is not a control. */
+.ws-root.ws-host-mac-titlebar {
+	--ws-mobile-header-h: 44px;
+}
+
+.ws-root.ws-host-mac-titlebar :is(.mob-header, .mob-header--inbox, .mob-header--detail, .fi-mob-head) {
+	padding-left: 78px;
+	-webkit-app-region: drag;
+}
+
+.ws-root.ws-host-mac-titlebar :is(.mob-header, .fi-mob-head) :is(button, a, input, [role='menu']) {
+	-webkit-app-region: no-drag;
+}
+
+.ws-root.ws-host-mac-titlebar .fi-mob-head {
+	height: var(--ws-mobile-header-h);
+	min-height: var(--ws-mobile-header-h);
+}
+
+/* ==========================================================================
+   First-run screens in the canvas: sign in (Repose Desktop) and the start
+   with no machines. One column, the same in both. It hangs from a fixed
+   share of the pane's height and is not centred on its own: an error line
+   or the open terminal path adds below, and nothing above moves under the
+   pointer.
+   ========================================================================== */
+.ws-root .ws-onb {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-height: 0;
+	padding: 0 20px 24px;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	container-type: size;
+}
+
+.ws-root .ws-onb-col {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	width: 100%;
+	/* Wide enough for the install command on one line; the sentence keeps its own measure. */
+	max-width: 480px;
+	margin: max(24px, 30cqh) auto 0;
+	text-align: center;
+}
+
+.ws-root .ws-onb-title {
+	margin: 0;
+	font-size: 1.25rem;
+	line-height: 1.75rem;
+	font-weight: 600;
+	letter-spacing: -0.02em;
+	color: var(--ws-ink);
+}
+
+.ws-root .ws-onb-say {
+	max-width: 22.5rem;
+	margin: 8px 0 0;
+	font-size: var(--ws-text-base);
+	line-height: 1.5;
+	color: var(--ws-ink-2);
+	/* Balanced, so a sentence never ends on a word or two alone. */
+	text-wrap: balance;
+}
+
+.ws-root .ws-onb-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	margin-top: 24px;
+}
+
+.ws-root .ws-onb-note {
+	margin: 12px 0 0;
+	font-size: var(--ws-text-sm);
+	line-height: 1.5;
+	color: var(--ws-ink-3);
+}
+
+.ws-root a.ws-onb-note {
+	color: var(--ws-accent);
+	text-decoration: none;
+}
+
+.ws-root a.ws-onb-note:hover {
+	text-decoration: underline;
+}
+
 /* ==========================================================================
    Select mode for thread lists (DECISIONS I-2632): the selected row, the
    strip above the list, the action bar and its group menu. The rail and the
@@ -3299,14 +3395,17 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 
 .ws-root .ws-bulk-strip {
 	display: flex;
-	flex-direction: column;
-	gap: 6px;
+	align-items: center;
+	gap: 4px;
 	flex: none;
+	min-height: 24px;
 	padding: 8px 8px 8px 12px;
 	border-bottom: 1px solid var(--ws-border-soft);
 	animation: ws-bulk-strip-in 160ms var(--ws-ease-crisp) both;
 }
 .ws-root .ws-bulk-strip--inbox {
+	gap: 6px;
+	min-height: 28px;
 	padding: 10px 12px 10px 16px;
 	background: var(--ws-canvas-bg);
 }
@@ -3316,25 +3415,25 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 		transform: translateY(-4px);
 	}
 }
-.ws-root .ws-bulk-strip-row {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 8px;
-	min-height: 24px;
-}
 .ws-root .ws-bulk-count {
+	flex: 1;
 	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	font-size: var(--ws-text-sm);
 	font-weight: 600;
 	line-height: 16px;
 	color: var(--ws-ink);
 	white-space: nowrap;
 }
+.ws-root .ws-bulk-count--notice {
+	font-weight: 500;
+	color: var(--ws-ink-2);
+}
 .ws-root .ws-bulk-strip--inbox .ws-bulk-count {
 	font-size: 14px;
 }
-.ws-root .ws-bulk-cancel {
+.ws-root :is(.ws-bulk-cancel, .ws-bulk-pick) {
 	position: relative;
 	display: inline-flex;
 	align-items: center;
@@ -3348,88 +3447,52 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 	font: inherit;
 	font-size: var(--ws-text-sm);
 	font-weight: 500;
-	cursor: pointer;
-}
-.ws-root .ws-bulk-pills {
-	display: flex;
-	align-items: center;
-	gap: 4px;
-	min-width: 0;
-	/* Held open while empty, so the first selected row does not push the list down. */
-	min-height: 24px;
-}
-.ws-root .ws-bulk-strip--inbox .ws-bulk-pills {
-	gap: 6px;
-	min-height: 28px;
-}
-.ws-root .ws-bulk-pill {
-	position: relative;
-	display: inline-flex;
-	align-items: center;
-	gap: 5px;
-	flex: none;
-	height: 22px;
-	padding: 0 8px;
-	border: 1px solid var(--ws-border-strong);
-	border-radius: var(--ws-radius-pill);
-	background: transparent;
-	color: var(--ws-ink-2);
-	font: inherit;
-	font-size: var(--ws-text-xs);
-	font-weight: 500;
-	line-height: 1;
 	white-space: nowrap;
 	cursor: pointer;
-	transition:
-		background-color var(--ws-dur-hover) var(--ws-ease-crisp),
-		border-color var(--ws-dur-hover) var(--ws-ease-crisp),
-		color var(--ws-dur-hover) var(--ws-ease-crisp);
 }
-.ws-root .ws-bulk-pill-count {
-	font-variant-numeric: tabular-nums;
-	color: var(--ws-ink-3);
+.ws-root .ws-bulk-pick {
+	gap: 4px;
+	padding-right: 6px;
 }
-.ws-root .ws-bulk-pill[aria-pressed='true'] {
-	border-color: var(--ws-invert-bg);
-	background: var(--ws-invert-bg);
-	color: var(--ws-invert-ink);
+.ws-root .ws-bulk-pick[aria-expanded='true'] {
+	background: var(--ws-hover-rail);
+	color: var(--ws-ink);
 }
-.ws-root .ws-bulk-pill[aria-pressed='true'] .ws-bulk-pill-count {
-	color: inherit;
-	opacity: 0.72;
-}
-.ws-root .ws-bulk-pill--plain {
-	margin-left: auto;
-	border-color: transparent;
-}
-.ws-root .ws-bulk-strip--inbox .ws-bulk-pill {
+.ws-root .ws-bulk-strip--inbox :is(.ws-bulk-pick, .ws-bulk-cancel) {
 	height: 28px;
-	padding: 0 11px;
-	font-size: 12.5px;
+	font-size: 14px;
 }
-/* Touch targets grow past the drawn pill; the pill itself stays compact. */
-.ws-root .ws-bulk-strip--inbox :is(.ws-bulk-pill, .ws-bulk-cancel)::after {
+/* Touch targets grow past the drawn button; the button itself stays compact. */
+.ws-root .ws-bulk-strip--inbox :is(.ws-bulk-pick, .ws-bulk-cancel)::after {
 	content: '';
 	position: absolute;
 	inset: -8px -2px;
 }
 @media (hover: hover) and (pointer: fine) {
-	.ws-root .ws-bulk-cancel:hover {
+	.ws-root :is(.ws-bulk-cancel, .ws-bulk-pick):not(:disabled):hover {
 		background: var(--ws-hover-rail);
 		color: var(--ws-ink);
-	}
-	.ws-root .ws-bulk-pill:not([aria-pressed='true']):hover {
-		border-color: var(--ws-border-hover);
-		color: var(--ws-ink);
-	}
-	.ws-root .ws-bulk-pill--plain:hover {
-		border-color: transparent;
-		background: var(--ws-hover-rail);
 	}
 }
-.ws-root :is(.ws-bulk-cancel, .ws-bulk-pill, .ws-bulk-pop-item):focus-visible {
+.ws-root :is(.ws-bulk-cancel, .ws-bulk-pick, .ws-bulk-pop-item):focus-visible {
 	outline: 2px solid var(--ws-accent);
 	outline-offset: 1px;
+}
+
+/* Why Suggest done picked a row: muted, under its title, two lines at most. */
+.ws-root .ws-bulk-reason {
+	display: -webkit-box;
+	min-width: 0;
+	overflow: hidden;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	line-clamp: 2;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	font-size: var(--ws-text-xs);
+	font-weight: 400;
+	line-height: 15px;
+	color: var(--ws-ink-3);
 }
 
 /* The dock takes no room: its bar floats over the foot of the list. */
@@ -3587,7 +3650,6 @@ html.dark body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styl
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.ws-root .ws-bulk-pill,
 	.ws-root .ws-bulk-bar,
 	.ws-root .ws-bulk-bar.is-shown {
 		transition: none;

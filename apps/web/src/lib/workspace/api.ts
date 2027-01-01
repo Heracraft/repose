@@ -1,5 +1,6 @@
 import * as apiClient from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
+import { getApiRelay } from '$lib/api/relay';
 import { getAccessToken } from '$lib/auth.svelte';
 import {
 	clearHostedBrowserViewCache,
@@ -54,16 +55,12 @@ import type {
 	BrowserTab,
 	BrowserTabActionRequest,
 	BrowserTabsResponse,
-	CheckoutBranchRequest,
-	CheckoutBranchResponse,
 	CheckpointDiffResponse,
 	CompactMutationResponse,
 	ConnectorGrant,
 	CreateMachineRequest,
 	CreateThreadRequest,
 	CreateTriggerRequest,
-	CreateWorktreeRequest,
-	CreateWorktreeResponse,
 	EffortLevel,
 	FindThreadCandidate,
 	FindThreadHit,
@@ -113,6 +110,8 @@ import type {
 	SlashCommandOption,
 	Snapshot,
 	SseStatus,
+	SuggestDoneRequest,
+	SuggestDoneResponse,
 	StartGoalRequest,
 	TerminalWindow,
 	WorkspaceScript,
@@ -406,6 +405,7 @@ export const SHELL_REQUEST_TIMEOUT_MS = 60_000;
 const ATTACHMENT_UPLOAD_TIMEOUT_MS = 60_000;
 const ASIDE_REQUEST_TIMEOUT_MS = 65_000;
 const LIFECYCLE_REQUEST_TIMEOUT_MS = 90_000;
+const SUGGEST_DONE_TIMEOUT_MS = 45_000;
 
 function resolveRequestTimeoutMs(init?: WorkspaceRequestInit): number | undefined {
 	if (typeof init?.timeoutMs === 'number' && init.timeoutMs > 0) {
@@ -1189,9 +1189,12 @@ export async function listThreads(
 				{ signal }
 			);
 			const authoritative = Array.isArray(res?.threads);
+			const slug = params.machine;
 			return {
-				threads: coerceArray(res?.threads),
-				queried_machines: authoritative ? [params.machine] : []
+				threads: coerceArray(res?.threads).map((th) =>
+					th.machine === slug ? th : { ...th, machine: slug }
+				),
+				queried_machines: authoritative ? [slug] : []
 			};
 		}
 		// Aggregate threads from running non-resting projects without waking sleeping ones.
@@ -1212,7 +1215,9 @@ export async function listThreads(
 				return {
 					slug: p.slug,
 					authoritative: Array.isArray(value?.threads),
-					threads: coerceArray(value?.threads)
+					threads: coerceArray(value?.threads).map((th) =>
+						th.machine === p.slug ? th : { ...th, machine: p.slug }
+					)
 				};
 			})
 		);
@@ -1785,6 +1790,27 @@ export async function batchThreads(
 	return out;
 }
 
+/**
+ * Asks the machine which open threads look finished. It only reads; no thread changes.
+ * A daemon from before this route answers 404 or 405.
+ */
+export async function suggestDoneThreads(
+	machine: string,
+	req: SuggestDoneRequest,
+	init?: { signal?: AbortSignal }
+): Promise<SuggestDoneResponse> {
+	return machineRequest<SuggestDoneResponse>(
+		machine,
+		`/machines/${enc(machine)}/threads/suggest-done`,
+		{
+			method: 'POST',
+			body: JSON.stringify(req),
+			signal: init?.signal,
+			timeoutMs: SUGGEST_DONE_TIMEOUT_MS
+		}
+	);
+}
+
 export async function compactThread(
 	machine: string,
 	threadId: string,
@@ -1942,6 +1968,120 @@ export async function uploadAttachment(
 	}
 
 	return { attachment: norm };
+}
+
+// ---------- Local / Host GPU Voice Dictation (I-2819, I-2822) ----------
+
+export interface VoiceStatus {
+	available: boolean;
+	ready: boolean;
+	state?: string;
+	preload_eligible?: boolean;
+	backend?: string;
+	model?: string;
+	language?: string;
+	host_id?: string;
+	host_name?: string;
+	host_label?: string;
+}
+
+export interface VoiceWarmResponse {
+	ready: boolean;
+	model: string;
+	warm_ms: number;
+}
+
+export interface VoiceTranscribeResponse {
+	transcript: string;
+	duration_ms: number;
+	inference_ms: number;
+	backend: string;
+	model: string;
+	host_id?: string;
+	host_name?: string;
+	host_label?: string;
+}
+
+const VOICE_TRANSCRIBE_TIMEOUT_MS = 65_000;
+
+function useAccountVoice(): boolean {
+	return workspaceMode.isHosted || Boolean(getApiRelay());
+}
+
+export async function getVoiceStatus(_machine?: string): Promise<VoiceStatus> {
+	void _machine;
+	try {
+		if (useAccountVoice()) {
+			const st = await apiClient.getAccountVoiceStatus();
+			return {
+				available: Boolean(st.available),
+				ready: Boolean(st.ready),
+				state: st.state,
+				preload_eligible: Boolean(st.preload_eligible),
+				backend: st.backend,
+				model: st.model,
+				language: st.language,
+				host_id: st.host_id,
+				host_name: st.host_name,
+				host_label: st.host_label
+			};
+		}
+		return await localRequest<VoiceStatus>('/voice/status', { timeoutMs: 4_000 });
+	} catch {
+		return { available: false, ready: false };
+	}
+}
+
+export async function enableVoiceHost(hostId: string): Promise<void> {
+	if (!hostId || !useAccountVoice()) return;
+	try {
+		await apiClient.setHostVoice(hostId, 'on');
+	} catch {
+		// Best-effort promotion on first tap; retry or warm handles transient errors.
+	}
+}
+
+export async function warmVoice(_machine?: string): Promise<VoiceWarmResponse | null> {
+	void _machine;
+	try {
+		if (useAccountVoice()) {
+			const res = await apiClient.warmAccountVoice();
+			return { ready: res.ready, model: res.model, warm_ms: res.warm_ms };
+		}
+		return await localRequest<VoiceWarmResponse>('/voice/warm', {
+			method: 'POST',
+			timeoutMs: 90_000
+		});
+	} catch {
+		return null;
+	}
+}
+
+export async function transcribeVoice(
+	wav: Blob,
+	opts?: { machine?: string; signal?: AbortSignal }
+): Promise<VoiceTranscribeResponse> {
+	if (useAccountVoice()) {
+		const res = await apiClient.transcribeAccountVoice(wav, opts?.signal);
+		return {
+			transcript: res.transcript,
+			duration_ms: res.duration_ms,
+			inference_ms: res.inference_ms,
+			backend: res.backend,
+			model: res.model,
+			host_id: res.host_id,
+			host_name: res.host_name,
+			host_label: res.host_label
+		};
+	}
+	const init: WorkspaceRequestInit = {
+		method: 'POST',
+		body: wav,
+		headers: { 'Content-Type': 'audio/wav' },
+		signal: opts?.signal,
+		timeoutMs: VOICE_TRANSCRIBE_TIMEOUT_MS
+	};
+	return await localRequest<VoiceTranscribeResponse>('/voice/transcribe', init);
 }
 
 // ---------- Agents & Files ----------
@@ -2699,38 +2839,6 @@ export async function getGitBranches(
 		branches: coerceArray(res.branches),
 		worktrees: coerceArray(res.worktrees)
 	};
-}
-
-export async function createGitWorktree(
-	machine: string,
-	body: CreateWorktreeRequest
-): Promise<CreateWorktreeResponse> {
-	const res = await machineRequest<CreateWorktreeResponse>(
-		machine,
-		`/machines/${enc(machine)}/git/worktrees`,
-		{
-			method: 'POST',
-			body: JSON.stringify(body)
-		}
-	);
-	return {
-		...res,
-		worktrees: coerceArray(res.worktrees)
-	};
-}
-
-export function checkoutGitBranch(
-	machine: string,
-	body: CheckoutBranchRequest
-): Promise<CheckoutBranchResponse> {
-	return machineRequest<CheckoutBranchResponse>(
-		machine,
-		`/machines/${enc(machine)}/git/checkout`,
-		{
-			method: 'POST',
-			body: JSON.stringify(body)
-		}
-	);
 }
 
 export function shipGit(machine: string, body: GitShipRequest): Promise<GitShipResponse> {

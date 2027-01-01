@@ -10,8 +10,6 @@
 	import { trialOffer } from '$lib/components/projects/startOptions';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
-	import CommandList from '$lib/hk/CommandList.svelte';
-	import { INSTALL_COMMAND } from '$lib/links';
 	import * as api from '$lib/workspace/api';
 	import {
 		countActiveThreadsForMachine,
@@ -44,9 +42,11 @@
 		hostedDashboardUrl,
 		workspaceHost
 	} from '$lib/workspace/host';
+	import { hostAuth } from '$lib/workspace/hostAuth.svelte';
 	import { isComposerLocked } from '$lib/workspace/newMachine';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import {
 		applyCssHighlights,
 		clearCssHighlights,
@@ -131,9 +131,24 @@
 		withoutLoginError
 	} from '$lib/workspace/agentLogins';
 	import WorkLogFold from './WorkLogFold.svelte';
-	import { recallScroll, rememberScroll, scrollKey } from '$lib/workspace/scrollMemory';
+	import {
+		captureScrollAnchor,
+		computePrependScrollTop,
+		firstDomTurnId,
+		forgetScroll,
+		measurePrependAnchor,
+		recallScroll,
+		rememberScroll,
+		resolveScrollRestoreTop,
+		scrollKey,
+		shouldUnpinOnScroll,
+		type PrependSnapshot,
+		type ScrollPlace
+	} from '$lib/workspace/scrollMemory';
 	import SplitThreadHead from './SplitThreadHead.svelte';
 	import GoalPage from '../goal/GoalPage.svelte';
+	import DesktopSignInView from '../onboarding/DesktopSignInView.svelte';
+	import StartMachineView from '../onboarding/StartMachineView.svelte';
 
 	let {
 		onOpenSetupGuide,
@@ -193,7 +208,15 @@
 	let isScrolledFromTop = $state(false);
 	let showStickyTrigger = $state(false);
 	let originExpanded = $state(false);
-	let syncingScroll = false;
+	let syncScrollDepth = 0;
+	let lastProgrammaticTargetTop: number | null = null;
+	let lastPinnedScrollTop = 0;
+	let activeScrollThreadKey: string | null = null;
+	let lastUserScrollUpAt = 0;
+	let lastTouchY: number | null = null;
+	let smoothScrollTarget: 'bottom' | 'top' | null = null;
+	let smoothScrollTimer: ReturnType<typeof setTimeout> | null = null;
+	let pendingOriginScroll = false;
 
 	let expandedPrompts = $state<Record<string, boolean>>({});
 	let copiedTurnId = $state<string | null>(null);
@@ -254,6 +277,9 @@
 				: await workspaceStore.rewindThread(target.turnIdx, revertFiles);
 			rewindTarget = null;
 			if (res) {
+				forgetScroll(threadKey);
+				pinnedToBottom = true;
+				pendingScrollRestore = null;
 				toast.success(
 					res.reverted_files ? 'Rewound thread and restored files' : 'Rewound to composer'
 				);
@@ -432,16 +458,20 @@
 	);
 	// The log opens where a thread does: at its newest turn.
 	let shownGoalView: typeof goalView = null;
+	let isTimelineHidden = $derived(goalView === 'page' || leadGoalPending);
 	$effect(() => {
 		const view = goalView;
 		const was = shownGoalView;
 		shownGoalView = view;
 		if (view !== 'log' || was !== 'page') return;
+		const key = threadKey;
 		void tick().then(() => {
-			if (!scrollEl) return;
+			if (!scrollEl || scrollEl.clientHeight === 0 || threadKey !== key) return;
+			pendingScrollRestore = null;
 			pinnedToBottom = true;
-			showJump = false;
-			scrollEl.scrollTop = scrollEl.scrollHeight;
+			pinElementToBottom(scrollEl);
+			activeScrollThreadKey = key;
+			saveCurrentScroll(scrollEl, key, { forcePinned: true });
 		});
 	});
 	let machine = $derived(
@@ -525,9 +555,13 @@
 			(isDraft || !thread || (turns.length === 0 && !thread.trigger_origin))
 	);
 
-	// Nothing can receive a message: hide the composer and show the CLI setup commands.
+	// Repose Desktop before sign-in: the canvas is the sign-in screen and nothing else.
+	let desktopNeedsSignIn = $derived(!isSplit && hostAuth.needsSignIn);
+
+	// Nothing can receive a message: hide the composer and offer a machine.
 	let composerLocked = $derived(
 		!isSplit &&
+			!desktopNeedsSignIn &&
 			isComposerLocked({
 				initialized: workspaceStore.initialized,
 				machineCount: workspaceStore.machines.length
@@ -658,7 +692,9 @@
 
 	let cloudTrial = $derived(billingStore.info?.cloud_trial ?? billingStore.me?.billing?.cloud_trial);
 	let workspaceTrialOffer = $derived(
-		composerLocked && workspaceMode.isHosted ? trialOffer(cloudTrial) : 'none'
+		composerLocked && (workspaceMode.isHosted || hostAuth.hasAccount)
+			? trialOffer(cloudTrial)
+			: 'none'
 	);
 
 	let isFrozen = $derived(
@@ -744,9 +780,17 @@
 		let from = drawn.key === threadKey ? drawn.from : undefined;
 		if (from === null) return 0;
 		if (from === undefined) {
-			// A thread that was left scrolled up opens with the turns that were there.
+			// A thread that was left scrolled up opens with the turns around its saved anchor.
 			const place = recallScroll(threadKey);
-			if (place && !place.pinnedToBottom) from = place.fromTurn;
+			if (place && !place.pinnedToBottom) {
+				if (place.anchorTurnId) {
+					const anchorIdx = turns.findIndex((t) => t.id === place.anchorTurnId);
+					if (anchorIdx >= 0) {
+						return Math.min(Math.max(0, anchorIdx - 1), tail);
+					}
+				}
+				from = place.fromTurn;
+			}
 		}
 		const at = from ? turns.findIndex((t) => t.id === from) : -1;
 		return at >= 0 ? Math.min(at, tail) : tail;
@@ -761,19 +805,16 @@
 	let growing = false;
 
 	function drawOlder(all = false): void {
-		if (drawnFrom === 0 || growing || !scrollEl) return;
+		if (drawnFrom === 0 || growing || !scrollEl || isTimelineHidden) return;
 		if (drawnFrom > wantedFrom) {
 			return; // the next ones are on their way, and are drawn when they come
 		}
+		const key = threadKey;
+		if (!all && (!key || activeScrollThreadKey !== key || pendingScrollRestore !== null)) return;
 		growing = true;
-		const el = scrollEl;
-		const top = el.scrollTop;
-		const height = el.scrollHeight;
-		drawn = { key: threadKey, from: all ? null : (turns[Math.max(0, drawnFrom - MORE_TURNS)]?.id ?? null) };
+		drawn = { key, from: all ? null : (turns[Math.max(0, drawnFrom - MORE_TURNS)]?.id ?? null) };
 		void tick().then(() => {
-			growing = false;
-			// What is on screen stays where it is.
-			if (!pinnedToBottom && pendingScrollRestore === null) el.scrollTop = top + el.scrollHeight - height;
+			if (threadKey === key) growing = false;
 		});
 	}
 
@@ -789,9 +830,16 @@
 	$effect(() => {
 		void drawnFrom;
 		void turns.length;
-		if (drawnFrom === 0 || !scrollEl) return;
+		const key = threadKey;
+		if (drawnFrom === 0 || !scrollEl || isTimelineHidden || !key) return;
 		const idle = setTimeout(() => {
-			if (scrollEl && (scrollEl.scrollTop < scrollEl.clientHeight || findLive)) drawOlder(findLive);
+			if (!scrollEl || isTimelineHidden || threadKey !== key) return;
+			if (findLive) {
+				drawOlder(true);
+				return;
+			}
+			if (activeScrollThreadKey !== key || pendingScrollRestore !== null) return;
+			if (scrollEl.scrollTop < scrollEl.clientHeight) drawOlder(false);
 		}, 60);
 		return () => clearTimeout(idle);
 	});
@@ -1024,6 +1072,9 @@
 	function revealFindHit(behavior: ScrollBehavior): void {
 		const hit = findHits[findActive];
 		if (!hit || !scrollEl) return;
+		pendingScrollRestore = null;
+		activeScrollThreadKey = threadKey;
+		clearSmoothScroll();
 		pinnedToBottom = false;
 		if (hit.dom) {
 			const range = hit.dom.range;
@@ -1234,82 +1285,313 @@
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain memo cache, never rendered directly
 	const mdRenderCache = new Map<string, string>();
 
+	function clearSmoothScroll(): void {
+		smoothScrollTarget = null;
+		if (smoothScrollTimer) {
+			clearTimeout(smoothScrollTimer);
+			smoothScrollTimer = null;
+		}
+	}
+
+	function cancelPendingRestoreForUser(): void {
+		if (pendingScrollRestore) {
+			pendingScrollRestore = null;
+			activeScrollThreadKey = threadKey;
+		}
+	}
+
+	function noteUserScrollUp(cancelRestore = true): void {
+		lastUserScrollUpAt = Date.now();
+		clearSmoothScroll();
+		pendingOriginScroll = false;
+		if (cancelRestore) cancelPendingRestoreForUser();
+	}
+
+	function hasRecentUserScrollUp(): boolean {
+		return Date.now() - lastUserScrollUpAt < 300;
+	}
+
+	function setScrollTopProgrammatic(el: HTMLElement, top: number): void {
+		const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+		const clamped = Math.max(0, Math.min(maxScroll, top));
+		syncScrollDepth += 1;
+		lastProgrammaticTargetTop = clamped;
+		el.scrollTop = clamped;
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			syncScrollDepth = Math.max(0, syncScrollDepth - 1);
+			if (syncScrollDepth === 0) lastProgrammaticTargetTop = null;
+		};
+		// Hold suppression across two frames so the async `scroll` event queued by
+		// mutating `scrollTop` (even from inside a rAF callback) arrives while suppressed.
+		if (typeof requestAnimationFrame === 'function') {
+			requestAnimationFrame(() => {
+				requestAnimationFrame(release);
+			});
+		} else {
+			queueMicrotask(release);
+		}
+	}
+
+	function pinElementToBottom(el: HTMLElement): void {
+		setScrollTopProgrammatic(el, el.scrollHeight);
+		const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+		lastPinnedScrollTop = maxScroll;
+		showJump = false;
+		isScrolledFromTop = el.scrollTop > 4;
+		showStickyTrigger = Boolean(thread?.trigger_origin && el.scrollTop > 56);
+	}
+
+	function saveCurrentScroll(
+		el: HTMLElement,
+		key: string | null,
+		opts?: { forcePinned?: boolean; fromDom?: boolean }
+	): void {
+		if (!key) return;
+		const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+		const pinned = opts?.forcePinned ?? pinnedToBottom;
+		const fromTurn = opts?.fromDom
+			? firstDomTurnId(el)
+			: (turns[drawnFrom]?.id ?? firstDomTurnId(el));
+		const anchor = pinned ? undefined : captureScrollAnchor(el);
+		rememberScroll(key, {
+			scrollTop: pinned ? maxScroll : el.scrollTop,
+			pinnedToBottom: pinned,
+			fromTurn,
+			anchorTurnId: anchor?.anchorTurnId,
+			anchorOffset: anchor?.anchorOffset
+		});
+	}
+
 	function handleScroll(): void {
-		if (!scrollEl || syncingScroll) return;
-		const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-		const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
-		if (editingTurnId !== null) {
+		if (!scrollEl || isTimelineHidden) return;
+		const key = threadKey;
+		// Ignore scroll events caused by DOM swaps while switching threads until positioned.
+		if (!key || activeScrollThreadKey !== key) return;
+
+		const top = scrollEl.scrollTop;
+		const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+		const dist = maxScroll - top;
+
+		// Suppress async scroll events from our own programmatic writes, while allowing
+		// an immediate user scroll-up (e.g. during fast streaming) to break out on frame 1.
+		if (syncScrollDepth > 0) {
+			const userOverrodeUp =
+				lastProgrammaticTargetTop !== null &&
+				top < lastProgrammaticTargetTop - 4 &&
+				(hasRecentUserScrollUp() || pinnedToBottom);
+			if (!userOverrodeUp) return;
+		}
+
+		if (smoothScrollTarget === 'bottom') {
+			isScrolledFromTop = top > 4;
+			showStickyTrigger = Boolean(thread?.trigger_origin && top > 56);
+			if (dist <= 48) {
+				clearSmoothScroll();
+				pinnedToBottom = true;
+				showJump = false;
+				lastPinnedScrollTop = top;
+				saveCurrentScroll(scrollEl, key, { forcePinned: true });
+			}
+			return;
+		}
+		if (smoothScrollTarget === 'top') {
+			isScrolledFromTop = top > 4;
+			showStickyTrigger = Boolean(thread?.trigger_origin && top > 56);
+			if (top <= 4) {
+				clearSmoothScroll();
+				saveCurrentScroll(scrollEl, key, { forcePinned: false });
+			}
+			return;
+		}
+
+		const unpin = shouldUnpinOnScroll({
+			wasPinned: pinnedToBottom,
+			dist,
+			maxScroll,
+			drawnFrom,
+			scrollTop: top,
+			lastPinnedScrollTop,
+			recentUserScrollUp: hasRecentUserScrollUp(),
+			editing: editingTurnId !== null
+		});
+
+		if (unpin) {
 			pinnedToBottom = false;
-			showJump = maxScroll >= 220 && dist > 180;
-		} else if (maxScroll < 220) {
+			showJump = (drawnFrom > 0 || maxScroll >= 220) && dist > 180;
+		} else {
 			pinnedToBottom = true;
 			showJump = false;
-		} else {
-			pinnedToBottom = dist <= 48;
-			showJump = !pinnedToBottom && dist > 180;
+			if (dist <= 48) {
+				lastPinnedScrollTop = top;
+			} else if (editingTurnId === null) {
+				// Content grew or viewport shrank without user scrolling up: keep pinned at bottom.
+				pinElementToBottom(scrollEl);
+				return;
+			}
 		}
+
 		isScrolledFromTop = scrollEl.scrollTop > 4;
 		showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
 		// Where this thread was left, for the next time it opens. Not while a restore is still settling.
 		if (thread && pendingScrollRestore === null) {
-			rememberScroll(scrollKey(thread.machine, thread.id), {
-				scrollTop: scrollEl.scrollTop,
-				pinnedToBottom,
-				fromTurn: turns[drawnFrom]?.id
-			});
+			saveCurrentScroll(scrollEl, key);
 		}
 		if (scrollEl.scrollTop < scrollEl.clientHeight * 1.5) drawOlder();
 	}
 
 	function pinOnResize(node: HTMLElement): { destroy: () => void } {
-		if (typeof ResizeObserver === 'undefined') {
-			return { destroy() {} };
-		}
-		const sync = () => {
-			if (editingTurnId !== null) return;
-			const maxScroll = node.scrollHeight - node.clientHeight;
-			if (!pinnedToBottom && maxScroll >= 220) return;
-			syncingScroll = true;
-			node.scrollTop = node.scrollHeight;
-			showJump = false;
-			requestAnimationFrame(() => {
-				if (editingTurnId !== null) {
-					syncingScroll = false;
+		const onWheel = (e: WheelEvent) => {
+			if (e.deltaY < 0) {
+				noteUserScrollUp();
+			} else if (e.deltaY > 0) {
+				clearSmoothScroll();
+				cancelPendingRestoreForUser();
+			}
+		};
+		const onTouchStart = (e: TouchEvent) => {
+			lastTouchY = e.touches[0]?.clientY ?? null;
+		};
+		const onTouchMove = (e: TouchEvent) => {
+			const y = e.touches[0]?.clientY;
+			if (y !== undefined && lastTouchY !== null && y > lastTouchY + 2) {
+				noteUserScrollUp();
+			} else {
+				clearSmoothScroll();
+				cancelPendingRestoreForUser();
+			}
+			if (y !== undefined) lastTouchY = y;
+		};
+		const onPointerDown = (e: PointerEvent) => {
+			// Clicking directly on the scroll container hits its scrollbar track/thumb.
+			if (e.target === node) {
+				noteUserScrollUp();
+			}
+		};
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp') {
+				const target = e.target as HTMLElement | null;
+				if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.isContentEditable)) {
 					return;
 				}
-				const nextMax = node.scrollHeight - node.clientHeight;
-				if (pinnedToBottom || nextMax < 220) {
-					node.scrollTop = node.scrollHeight;
-					showJump = false;
-				}
-				isScrolledFromTop = node.scrollTop > 4;
-				showStickyTrigger = Boolean(thread?.trigger_origin && node.scrollTop > 56);
-				syncingScroll = false;
-			});
+				noteUserScrollUp();
+			}
 		};
-		const observer = new ResizeObserver(sync);
-		observer.observe(node);
-		const inner = node.firstElementChild;
-		if (inner) observer.observe(inner);
+		const onScrollEnd = () => {
+			if (!smoothScrollTarget || !scrollEl || scrollEl !== node) return;
+			const target = smoothScrollTarget;
+			clearSmoothScroll();
+			const key = threadKey;
+			if (target === 'bottom') {
+				const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+				if (maxScroll - node.scrollTop > 48 && pinnedToBottom && editingTurnId === null) {
+					pinElementToBottom(node);
+				} else {
+					lastPinnedScrollTop = node.scrollTop;
+				}
+				if (key) saveCurrentScroll(node, key, { forcePinned: true });
+			} else if (key) {
+				saveCurrentScroll(node, key, { forcePinned: false });
+			}
+		};
+
+		node.addEventListener('wheel', onWheel, { passive: true });
+		node.addEventListener('touchstart', onTouchStart, { passive: true });
+		node.addEventListener('touchmove', onTouchMove, { passive: true });
+		node.addEventListener('pointerdown', onPointerDown, { passive: true });
+		node.addEventListener('keydown', onKeyDown);
+		node.addEventListener('scrollend', onScrollEnd, { passive: true });
+
+		let observer: ResizeObserver | null = null;
+		if (typeof ResizeObserver !== 'undefined') {
+			const sync = () => {
+				if (editingTurnId !== null || isTimelineHidden) return;
+				const key = threadKey;
+				// While a thread switch is restoring an anchored position, keep the anchor steady
+				// as diagrams, images, or late folds settle instead of yanking to the bottom.
+				if (pendingScrollRestore && pendingScrollRestore.key === key) {
+					const resolved = resolveScrollRestoreTop(node, pendingScrollRestore.place);
+					if (resolved.anchored && Math.abs(resolved.top - node.scrollTop) > 2) {
+						setScrollTopProgrammatic(node, resolved.top);
+					}
+					return;
+				}
+				const maxScroll = node.scrollHeight - node.clientHeight;
+				if (!pinnedToBottom && (drawnFrom > 0 || maxScroll >= 220)) return;
+				if (smoothScrollTarget === 'top') return;
+				pinElementToBottom(node);
+				requestAnimationFrame(() => {
+					if (editingTurnId !== null || isTimelineHidden || pendingScrollRestore !== null) return;
+					const nextMax = node.scrollHeight - node.clientHeight;
+					if (pinnedToBottom || (drawnFrom === 0 && nextMax < 220)) {
+						pinElementToBottom(node);
+					}
+				});
+			};
+			observer = new ResizeObserver(sync);
+			observer.observe(node);
+			const inner = node.firstElementChild;
+			if (inner) observer.observe(inner);
+		}
 		return {
 			destroy() {
-				observer.disconnect();
+				observer?.disconnect();
+				node.removeEventListener('wheel', onWheel);
+				node.removeEventListener('touchstart', onTouchStart);
+				node.removeEventListener('touchmove', onTouchMove);
+				node.removeEventListener('pointerdown', onPointerDown);
+				node.removeEventListener('keydown', onKeyDown);
+				node.removeEventListener('scrollend', onScrollEnd);
 			}
 		};
 	}
 
 	function jumpToLatest(): void {
 		if (!scrollEl) return;
+		const key = threadKey;
+		pendingScrollRestore = null;
+		pendingOriginScroll = false;
 		pinnedToBottom = true;
 		showJump = false;
+		clearSmoothScroll();
+		smoothScrollTarget = 'bottom';
+		// Record bottom intent immediately so switching threads mid-animation reopens at the bottom.
+		if (key) saveCurrentScroll(scrollEl, key, { forcePinned: true });
 		scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+		smoothScrollTimer = setTimeout(() => {
+			if (smoothScrollTarget !== 'bottom') return;
+			clearSmoothScroll();
+			if (scrollEl && pinnedToBottom && editingTurnId === null && threadKey === key) {
+				pinElementToBottom(scrollEl);
+				if (key) saveCurrentScroll(scrollEl, key, { forcePinned: true });
+			}
+		}, 700);
+	}
+
+	function triggerOriginScrollTop(): void {
+		if (!scrollEl) return;
+		pendingOriginScroll = false;
+		clearSmoothScroll();
+		smoothScrollTarget = 'top';
+		scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+		smoothScrollTimer = setTimeout(() => {
+			if (smoothScrollTarget !== 'top') return;
+			clearSmoothScroll();
+			if (scrollEl && threadKey) saveCurrentScroll(scrollEl, threadKey, { forcePinned: false });
+		}, 700);
 	}
 
 	function jumpToOriginDetails(): void {
 		originExpanded = true;
 		pinnedToBottom = false;
+		pendingScrollRestore = null;
 		drawn = { key: threadKey, from: null };
-		void tick().then(() => scrollEl?.scrollTo({ top: 0, behavior: 'smooth' }));
+		pendingOriginScroll = true;
+		void tick().then(() => {
+			if (pendingOriginScroll && drawnFrom === 0) triggerOriginScrollTop();
+		});
 	}
 
 	// Pin scroll cleanly when switching threads, receiving streaming chunks, or mounting bottom banners.
@@ -1318,24 +1600,119 @@
 		const last = turns[turns.length - 1];
 		const lastSteps = Array.isArray(last?.steps) ? last.steps.length : 0;
 		const bannerState = isStopped ? 'stopped' : isFrozen ? 'frozen' : isPaused ? 'paused' : 'awake';
-		return `${thread.id}:${turns.length}:${last?.assistant_md?.length ?? 0}:${lastSteps}:${bannerState}:${showDockApproval}:${wholeQueue.length}:${heldOpen}`;
+		return `${threadKey}:${turns.length}:${drawnFrom}:${drawnTurns.length}:${last?.id ?? ''}:${last?.assistant_md?.length ?? 0}:${lastSteps}:${bannerState}:${showDockApproval}:${wholeQueue.length}:${heldOpen}:${isTimelineHidden ? 1 : 0}:${loading ? 1 : 0}`;
 	});
 
-	let lastThreadId = $state<string | undefined>(undefined);
-	// The place to put a thread back at, held until its turns are tall enough to scroll there.
-	let pendingScrollRestore: { id: string; top: number; tries: number } | null = null;
+	let lastThreadKey = $state<string | null>(null);
+	let lastSeenOptTurnId: string | null = null;
+	// The place to put a thread back at, held until its anchor turn is mounted and laid out.
+	let pendingScrollRestore: { key: string; place: ScrollPlace; tries: number; startedAt: number } | null = null;
+	let pendingPrepend: { key: string; wasPinned: boolean; snapshot: PrependSnapshot | null } | null = null;
+	let prevTrackedThreadKey: string | null = null;
+	let prevDrawnState: { key: string | null; from: number } = { key: null, from: 0 };
+
+	// Snapshot the outgoing thread directly from its DOM before Svelte swaps in the next thread,
+	// and lock out stale/clamped scroll events until the incoming thread finishes positioning.
+	$effect.pre(() => {
+		const nextKey = threadKey;
+		if (nextKey === prevTrackedThreadKey) return;
+		const leavingKey = prevTrackedThreadKey;
+		prevTrackedThreadKey = nextKey;
+
+		untrack(() => {
+			if (
+				leavingKey &&
+				activeScrollThreadKey === leavingKey &&
+				pendingScrollRestore === null &&
+				scrollEl &&
+				!isTimelineHidden
+			) {
+				const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+				const dist = maxScroll - scrollEl.scrollTop;
+				const pinned =
+					smoothScrollTarget === 'bottom'
+						? true
+						: smoothScrollTarget === 'top'
+							? false
+							: pinnedToBottom || dist <= 48;
+				saveCurrentScroll(scrollEl, leavingKey, { forcePinned: pinned, fromDom: true });
+			}
+			activeScrollThreadKey = null;
+			clearSmoothScroll();
+			pendingOriginScroll = false;
+			pendingPrepend = null;
+			growing = false;
+			if (drawn.key !== null) {
+				drawn = { key: null, from: null };
+			}
+		});
+	});
+
+	// Capture the viewport anchor immediately before older turns prepend (via drawOlder or async fillStubs).
+	$effect.pre(() => {
+		const key = threadKey;
+		const from = drawnFrom;
+		const prev = prevDrawnState;
+		prevDrawnState = { key, from };
+
+		if (!key || prev.key !== key || from >= prev.from) return;
+		untrack(() => {
+			if (!scrollEl || isTimelineHidden || activeScrollThreadKey !== key) return;
+			if (pendingScrollRestore !== null) return;
+			pendingPrepend = {
+				key,
+				wasPinned: pinnedToBottom,
+				snapshot: pinnedToBottom ? null : measurePrependAnchor(scrollEl)
+			};
+		});
+	});
+
+	// Compensate scroll immediately after older turns prepend (before paint) so pinned threads
+	// stay at the bottom and scrolled-up threads stay on the exact same pixel.
+	$effect(() => {
+		const key = threadKey;
+		const from = drawnFrom;
+		const prep = pendingPrepend;
+		untrack(() => {
+			if (pendingOriginScroll && from === 0) {
+				triggerOriginScrollTop();
+			}
+			if (!prep || prep.key !== key) return;
+			pendingPrepend = null;
+			const el = scrollEl;
+			if (!el || isTimelineHidden) return;
+			if (prep.wasPinned && pinnedToBottom && editingTurnId === null) {
+				pinElementToBottom(el);
+			} else if (!pinnedToBottom && pendingScrollRestore === null && prep.snapshot) {
+				const targetTop = computePrependScrollTop(el, prep.snapshot);
+				setScrollTopProgrammatic(el, targetTop);
+				isScrolledFromTop = el.scrollTop > 4;
+				showStickyTrigger = Boolean(thread?.trigger_origin && el.scrollTop > 56);
+				saveCurrentScroll(el, key);
+			}
+		});
+	});
+
+	$effect(() => {
+		return () => {
+			clearSmoothScroll();
+		};
+	});
 
 	$effect(() => {
 		void scrollSignal;
-		const currentId = thread?.id;
-		const threadSwitched = currentId !== lastThreadId;
+		const el = scrollEl;
+		const currentKey = threadKey;
+		const threadSwitched = currentKey !== lastThreadKey;
 		if (threadSwitched) {
-			lastThreadId = currentId;
+			lastThreadKey = currentKey;
+			const last = turns[turns.length - 1];
+			lastSeenOptTurnId = last?.id.startsWith('opt-turn-') ? last.id : null;
 			// A thread opens where it was left; one never read from above opens at its last message.
-			const place = thread ? recallScroll(scrollKey(thread.machine, thread.id)) : undefined;
-			if (thread && place && !place.pinnedToBottom && !workspaceStore.findJumpTarget) {
+			const place = currentKey ? recallScroll(currentKey) : undefined;
+			if (currentKey && place && !place.pinnedToBottom && !workspaceStore.findJumpTarget) {
 				pinnedToBottom = false;
-				pendingScrollRestore = { id: thread.id, top: place.scrollTop, tries: 0 };
+				pendingScrollRestore = { key: currentKey, place, tries: 0, startedAt: Date.now() };
 			} else {
 				pinnedToBottom = true;
 				pendingScrollRestore = null;
@@ -1349,44 +1726,106 @@
 			editingTurnId = null;
 			editText = '';
 			editAttachments = [];
+		} else {
+			// When the user submits a new prompt or reruns a turn while scrolled up, pin to bottom.
+			const last = turns[turns.length - 1];
+			if (last?.id.startsWith('opt-turn-') && last.id !== lastSeenOptTurnId) {
+				lastSeenOptTurnId = last.id;
+				pendingScrollRestore = null;
+				clearSmoothScroll();
+				pinnedToBottom = true;
+				showJump = false;
+				if (el && currentKey && !isTimelineHidden) {
+					saveCurrentScroll(el, currentKey, { forcePinned: true });
+				}
+			}
 		}
-		if (pendingScrollRestore && pendingScrollRestore.id === currentId && !isStartCanvas) {
+		if (isStartCanvas || isTimelineHidden || !el || !currentKey) return;
+		if (pendingScrollRestore && pendingScrollRestore.key === currentKey) {
 			const restore = pendingScrollRestore;
 			let stale = false;
-			void tick().then(() => {
-				if (stale || !scrollEl || pendingScrollRestore !== restore) return;
-				const max = scrollEl.scrollHeight - scrollEl.clientHeight;
-				syncingScroll = true;
-				scrollEl.scrollTop = Math.min(restore.top, Math.max(0, max));
+			let waitTimer: ReturnType<typeof setTimeout> | null = null;
+			const settleRestore = (el: HTMLElement, resolvedTop: number, anchored: boolean) => {
+				const max = Math.max(0, el.scrollHeight - el.clientHeight);
+				setScrollTopProgrammatic(el, resolvedTop);
 				restore.tries += 1;
 				requestAnimationFrame(() => {
-					syncingScroll = false;
-					// Done once the timeline is tall enough, or the thread has loaded and is shorter than before.
-					if (pendingScrollRestore === restore && (max >= restore.top || (!loading && restore.tries > 2))) {
+					if (stale || !scrollEl || isTimelineHidden || pendingScrollRestore !== restore) return;
+					if (anchored) {
+						const recheck = resolveScrollRestoreTop(scrollEl, restore.place);
+						if (recheck.anchored && Math.abs(recheck.top - scrollEl.scrollTop) > 2) {
+							setScrollTopProgrammatic(scrollEl, recheck.top);
+						}
 						pendingScrollRestore = null;
-						handleScroll();
+						activeScrollThreadKey = restore.key;
+						const finalMax = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+						const finalDist = finalMax - scrollEl.scrollTop;
+						showJump = (drawnFrom > 0 || finalMax >= 220) && finalDist > 180;
+						isScrolledFromTop = scrollEl.scrollTop > 4;
+						showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+						saveCurrentScroll(scrollEl, restore.key, { forcePinned: false });
+						return;
+					}
+					const timedOutNow = Date.now() - restore.startedAt > 2500;
+					// Legacy entry without anchorTurnId, or anchor turn was removed (e.g. rewind).
+					if (max >= restore.place.scrollTop || (!loading && restore.tries > 2) || timedOutNow) {
+						pendingScrollRestore = null;
+						activeScrollThreadKey = restore.key;
+						const finalMax = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+						const finalDist = finalMax - scrollEl.scrollTop;
+						showJump = (drawnFrom > 0 || finalMax >= 220) && finalDist > 180;
+						isScrolledFromTop = scrollEl.scrollTop > 4;
+						showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+						saveCurrentScroll(scrollEl, restore.key, { forcePinned: false });
 					}
 				});
+			};
+			void tick().then(() => {
+				if (stale || !scrollEl || isTimelineHidden || pendingScrollRestore !== restore) return;
+				const resolved = resolveScrollRestoreTop(scrollEl, restore.place);
+				const anchorExistsInTurns = Boolean(
+					restore.place.anchorTurnId && turns.some((t) => t.id === restore.place.anchorTurnId)
+				);
+				const canFetchStubs = !isStopped && !isFrozen && !isPaused;
+				const remainingMs = 2500 - (Date.now() - restore.startedAt);
+				// If the saved anchor turn exists in the thread but is still a light-view stub
+				// waiting on wantTurnsFrom, wait for it instead of clamping and saving a wrong offset.
+				if (
+					resolved.waitingForAnchor &&
+					remainingMs > 0 &&
+					((anchorExistsInTurns && canFetchStubs) || loading)
+				) {
+					waitTimer = setTimeout(() => {
+						if (stale || !scrollEl || isTimelineHidden || pendingScrollRestore !== restore) return;
+						const fallback = resolveScrollRestoreTop(scrollEl, restore.place);
+						settleRestore(scrollEl, fallback.top, fallback.anchored);
+					}, remainingMs);
+					return;
+				}
+				settleRestore(scrollEl, resolved.top, resolved.anchored);
 			});
 			return () => {
 				stale = true;
+				if (waitTimer) clearTimeout(waitTimer);
 			};
 		}
-		if (editingTurnId !== null || !pinnedToBottom || isStartCanvas) return;
+		if (editingTurnId !== null || !pinnedToBottom) return;
 		let cancelled = false;
 		void tick().then(() => {
-			if (cancelled || !scrollEl || editingTurnId !== null) return;
-			syncingScroll = true;
-			scrollEl.scrollTop = scrollEl.scrollHeight;
-			showJump = false;
+			if (cancelled || !scrollEl || isTimelineHidden || editingTurnId !== null || threadKey !== currentKey) return;
+			pinElementToBottom(scrollEl);
+			activeScrollThreadKey = currentKey;
 			requestAnimationFrame(() => {
-				if (!cancelled && scrollEl && pinnedToBottom && editingTurnId === null) {
-					scrollEl.scrollTop = scrollEl.scrollHeight;
-					showJump = false;
-					isScrolledFromTop = scrollEl.scrollTop > 4;
-					showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+				if (
+					!cancelled &&
+					scrollEl &&
+					!isTimelineHidden &&
+					pinnedToBottom &&
+					editingTurnId === null &&
+					threadKey === currentKey
+				) {
+					pinElementToBottom(scrollEl);
 				}
-				syncingScroll = false;
 			});
 		});
 		return () => {
@@ -1737,6 +2176,9 @@
 	}
 
 	async function beginEditTurn(turn: Turn): Promise<void> {
+		pendingScrollRestore = null;
+		activeScrollThreadKey = threadKey;
+		clearSmoothScroll();
 		pinnedToBottom = false;
 		editingTurnId = turn.id;
 		editText = turn.prompt ?? '';
@@ -2334,7 +2776,9 @@
 			{onClose}
 		/>
 	{/if}
-	{#if unavailable && machine}
+	{#if desktopNeedsSignIn}
+		<DesktopSignInView />
+	{:else if unavailable && machine}
 		<div class="start-scroll ws-scroll">
 			<section class="unavailable-card" aria-labelledby="ws-unavailable-heading">
 				<h2 id="ws-unavailable-heading" class="unavailable-heading">
@@ -2509,6 +2953,14 @@
 				</section>
 			{/if}
 		</div>
+	{:else if isStartCanvas && composerLocked}
+		<StartMachineView
+			trial={workspaceTrialOffer}
+			trialDays={cloudTrial?.days ?? 7}
+			signedInCli={workspaceHost.kind === 'desktop'}
+			loadError={canvasError}
+			{onOpenSetupGuide}
+		/>
 	{:else if isStartCanvas}
 		<!-- Centered Serene Start Canvas (Empty / Draft New Task) -->
 		{#if findOpen && workspaceStore.findMode === 'all'}
@@ -2524,87 +2976,40 @@
 				{/if}
 
 				<div class="start-header">
-					<h2 class="start-heading">
-						{composerLocked ? 'Bring your existing setup' : 'What would you like to work on?'}
-					</h2>
-					{#if composerLocked}
-						<p class="start-sub">
-							Start a machine from your laptop, then run claude inside and sign in once.
-						</p>
-					{/if}
+					<h2 class="start-heading">What would you like to work on?</h2>
 				</div>
 
 				{@render machineRestBanner()}
 
-				{#if composerLocked}
-					<div class="start-setup" data-testid="ws-locked-composer">
-						<CommandList
-							label="Set up the CLI"
-							compact
-							commands={[
-								{ command: INSTALL_COMMAND, what: 'the install command' },
-								{ command: 'cd <your-project>', what: 'your project folder', copy: false },
-								{ command: 'repose login && repose run', what: 'the login and run commands' }
-							]}
+				{#if startLoginChoices.length > 0 && machine}
+					<div class="start-login">
+						<StartLoginStep
+							choices={startLoginChoices}
+							onLogin={(agent) => agentLogins.open(machine.slug, agent)}
 						/>
-						{#if workspaceTrialOffer === 'github' || workspaceTrialOffer === 'start' || onOpenSetupGuide}
-							<div class="start-setup-links">
-								{#if workspaceTrialOffer === 'github'}
-									<!-- eslint-disable svelte/no-navigation-without-resolve -- starts with resolve() -->
-									<a
-										class="start-setup-link"
-										href={`${resolve('/connectors/connect/[kind]', { kind: 'github' })}?return=/workspace`}
-										data-testid="ws-setup-github-trial"
-										>No card? Connect GitHub for a free trial</a
-									>
-									<!-- eslint-enable svelte/no-navigation-without-resolve -->
-								{:else if workspaceTrialOffer === 'start'}
-									<span class="start-setup-note" data-testid="ws-setup-trial-ready">
-										{cloudTrial?.days ?? 7}-day free trial ready. Starts when you run
-										<code>repose run</code>.
-									</span>
-								{/if}
-								{#if onOpenSetupGuide}
-									<button
-										type="button"
-										class="start-setup-btn ws-interactive"
-										onclick={onOpenSetupGuide}>Show walkthrough</button
-									>
-								{/if}
-							</div>
-						{/if}
-					</div>
-				{:else}
-					{#if startLoginChoices.length > 0 && machine}
-						<div class="start-login">
-							<StartLoginStep
-								choices={startLoginChoices}
-								onLogin={(agent) => agentLogins.open(machine.slug, agent)}
-							/>
-						</div>
-					{/if}
-					<div class="start-composer">
-						{#if isFocusedPane}
-							<AsideCard />
-						{/if}
-						<ComposerBar hero={true} {threadTarget} {pane} onPreviewImage={openLightbox} />
-					</div>
-
-					<div class="starter-grid">
-						{#each STARTER_CARDS as card (card.label)}
-							<button
-								type="button"
-								class="starter-card ws-interactive"
-								onclick={() => startQuickPrompt(card.prompt)}
-							>
-								<span class="starter-label">{card.label}</span>
-								<span class="starter-arrow" aria-hidden="true">
-									<Icons name="arrow-right" size={13} />
-								</span>
-							</button>
-						{/each}
 					</div>
 				{/if}
+				<div class="start-composer">
+					{#if isFocusedPane}
+						<AsideCard />
+					{/if}
+					<ComposerBar hero={true} {threadTarget} {pane} onPreviewImage={openLightbox} />
+				</div>
+
+				<div class="starter-grid">
+					{#each STARTER_CARDS as card (card.label)}
+						<button
+							type="button"
+							class="starter-card ws-interactive"
+							onclick={() => startQuickPrompt(card.prompt)}
+						>
+							<span class="starter-label">{card.label}</span>
+							<span class="starter-arrow" aria-hidden="true">
+								<Icons name="arrow-right" size={13} />
+							</span>
+						</button>
+					{/each}
+				</div>
 			</div>
 		</div>
 	{:else}
@@ -3321,7 +3726,13 @@
 							</span>
 						{/snippet}
 						{#snippet headerTrail()}
-							<span class="queue-recall-hint">{formatShortcut('⌥↑')} edit latest</span>
+							{#if shortcutPrefs.formatPrimary('recall') || shortcutPrefs.formatPrimary('steer-queued')}
+								<span class="queue-recall-hint">
+									{#if shortcutPrefs.formatPrimary('steer-queued')}{shortcutPrefs.formatPrimary('steer-queued')} send now{/if}
+									{#if shortcutPrefs.formatPrimary('steer-queued') && shortcutPrefs.formatPrimary('recall')} · {/if}
+									{#if shortcutPrefs.formatPrimary('recall')}{shortcutPrefs.formatPrimary('recall')} edit latest{/if}
+								</span>
+							{/if}
 						{/snippet}
 						{#each queue as item (item.id)}
 							<div
@@ -3579,63 +3990,6 @@
 		font-weight: 600;
 		letter-spacing: -0.015em;
 		color: var(--hk-text);
-	}
-
-	.start-sub {
-		flex-basis: 100%;
-		margin: 0;
-		font-size: var(--ws-text-md);
-		line-height: 1.45;
-		color: var(--ws-ink-2);
-	}
-
-	.start-setup {
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		width: 100%;
-	}
-
-	.start-setup-links {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 8px 16px;
-	}
-
-	.start-setup-link {
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		color: var(--ws-accent);
-		text-decoration: none;
-	}
-
-	.start-setup-link:hover {
-		text-decoration: underline;
-	}
-
-	.start-setup-note {
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-2);
-	}
-
-	.start-setup-note code {
-		font-family: var(--ws-font-mono);
-		font-size: 0.92em;
-	}
-
-	.start-setup-btn {
-		padding: 0;
-		border: 0;
-		background: transparent;
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-3);
-		cursor: pointer;
-	}
-
-	.start-setup-btn:hover {
-		color: var(--ws-ink);
 	}
 
 	.start-composer {

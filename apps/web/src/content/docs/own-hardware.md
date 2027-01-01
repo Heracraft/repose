@@ -18,7 +18,7 @@ Every plan includes any number of your own hosts. The [Your own hardware plan](/
 
 <a id="what-a-mac-needs"></a>
 
-- Apple silicon and macOS 14 or later.
+- Apple silicon, macOS 14+ (macOS 27+ for [`--gpu`](/docs/machine#gpu-on-a-mac)).
 - 16 GB memory, 10 GB free disk. Under 16 GB, `repose host add` warns that machines run slow; under 8 GB it stops.
 - A Mac that stays awake. A MacBook sleeps when you close the lid.
 
@@ -28,9 +28,10 @@ Every plan includes any number of your own hosts. The [Your own hardware plan](/
 
 - x86_64 with `/dev/kvm` (bare metal, Intel or AMD). A VM works only with nested virtualization, which most VPSes omit.
 - Ubuntu 24.04, Debian 13 or Debian 12.
+- 2 physical cores, often 4 virtual CPUs.
 - 16 GB memory, and 40 GB free on `/` or a whole empty disk.
 - Outbound UDP 51820 and TCP 443.
-- Kernel with the CVE-2026-99999 fix: Ubuntu 24.04 6.8.0-149 or HWE 7.0.0-43, Debian 13 6.12.113-1, 6.18.57, or later. The installer warns if this or memory falls short.
+- Kernel with the CVE-2026-99999 fix: Ubuntu 24.04 6.8.0-149 or HWE 7.0.0-43, Debian 13 6.12.113-1, 6.18.57, or later. The installer warns if this, cores or memory fall short.
 
 ## Add a host
 
@@ -67,6 +68,8 @@ On a Mac:
 
 A Linux machine starts a machine while 1 GB is free.
 
+On a cloud server, each machine gets one virtual CPU per physical core, from 2 to 4.
+
 When memory runs out, repose stops the machine that grew most, keeps its disk and notifies you.
 
 ## Restart a Mac
@@ -97,9 +100,9 @@ Your machines start and run with nobody logged in, after a restart too. Without 
 
 To keep memory, have the Mac log you in after a restart and stay unlocked:
 
-- **No screen:** set a password if your user has none (`sudo dscl . -passwd /Users/$USER`), turn on Screen Sharing with `sudo launchctl enable system/com.apple.screensharing` and `sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist`, then open `vnc://` and the Mac's address from another Mac.
-- **Automatic login:** System Settings → Users & Groups → Automatically log in as. FileVault must be off.
-- **Automatic lock:** run `sysadminctl -screenLock off -password -`. If the Mac still locks at automatic login, run `sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false`.
+- **No screen:** set a password (`sudo dscl . -passwd /Users/$USER`), enable Screen Sharing (`sudo launchctl enable system/com.apple.screensharing && sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist`), then open `vnc://` from another Mac.
+- **Automatic login:** System Settings → Users & Groups → Automatically log in as (FileVault must be off).
+- **Automatic lock:** run `sysadminctl -screenLock off -password -` and `sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false`.
 
 ## Disk on a Linux machine
 
@@ -107,23 +110,23 @@ To keep memory, have the Mac log you in after a restart and stay unlocked:
 
 The installer puts all disks in one pool and prints its place and size.
 
-- With an empty disk (no partitions, 40 GB or more), the installer asks to use it and skips cloud instance stores.
-- Otherwise the pool is `/var/lib/repose/guests.img`, sized to free space on `/` less 20 GB or a tenth, the larger.
-- `--device /dev/nvme1n1` erases that disk and puts the pool there. `--loop-file /var/lib/repose/guests.img` keeps the file. `--size 500` sets the file's size in GB.
-- To grow the pool while your machines run, run the installer again with a larger `--size`. A pool never shrinks.
+- With an empty disk (40 GB+), the installer offers to use it and skips cloud instance stores.
+- Otherwise the pool is `/var/lib/repose/guests.img`, sized to free `/` space minus 20 GB or 10% (the larger).
+- `--device /dev/nvme1n1` erases that disk for the pool; `--loop-file /var/lib/repose/guests.img` keeps the file; `--size 500` sets GB.
+- To grow the pool while machines run, rerun the installer with a larger `--size`. Pools never shrink.
 
-Pass the flags after `bash -s --` in the install line. `repose host ls` shows each pool's free space.
+Pass flags after `bash -s --` in the install line. `repose host ls` shows each pool's free space.
 
 One machine's disk can grow to 90% of the pool, and `repose resize` refuses more. As the pool fills:
 
-- 70%: you get a daily notification.
-- 80%: `repose rm` may keep no final snapshot, and says so before it asks.
-- 85%: the host refuses a new machine, a restore and a resize.
-- 90%: repose stops the machine that keeps filling the pool and notifies you.
-- 95%: a stopped machine doesn't start.
-- Full: disks of running machines may go read-only. `repose ls` names them, and `repose restart` repairs a disk before it boots.
+- 70%: daily notification.
+- 80%: `repose rm` warns it may skip its final snapshot.
+- 85%: refuses create, restore and resize.
+- 90%: stops the fastest-growing machine and notifies you.
+- 95%: stopped machines don't start.
+- Full: disks may go read-only; `repose restart` repairs before boot.
 
-To free space, delete files in a machine and run `sudo fstrim -a`, remove a machine, or grow the pool.
+Free space by deleting files and running `sudo fstrim -a`, removing a machine, or growing the pool.
 
 ## When a host is offline
 
@@ -137,9 +140,9 @@ A host that is off, asleep or off the network shows `offline` after 90 seconds, 
 
 After 5 minutes offline you get a [notification](/docs/notifications), and one when it's back.
 
-- You get none for `repose host restart`, a host you're removing or an outage under 5 minutes.
-- Hosts that go offline together share one notification.
-- One per host an hour, at most.
+- None for `repose host restart`, a host you're removing or outages under 5 minutes.
+- Hosts offline together share one notification.
+- One per host an hour.
 
 ## Names on your network
 
@@ -155,11 +158,19 @@ repose updates the host and its own programs while machines run.
 - To hold host and Workspace updates up to a week, use **Hosts** → **Hold updates…** or `repose host hold NAME --hours 48` (`--clear` or **Resume updates** ends it). Security releases still install.
 - **Hosts** and `repose host ls` show active holds and refused updates; `repose host ls --json` adds last update details.
 
+## Voice dictation on a Mac
+
+Opening Workspace downloads an English speech model (~830 MB) to your Apple silicon Mac when 20 GB is free, adding a composer mic on all machines.
+
+Your Mac loads it on dictation, drops it after 5 minutes, and keeps no audio. Unused files delete after 30 days.
+
+Delete files or toggle on a MacBook (5+ GB free) via **Hosts** → **Turn on/off voice dictation** or `repose host set mac-mini --voice on|off`.
+
 ## Snapshots stay on the host
 
 <a id="snapshots-stay-on-its-disk"></a>
 
-**Snapshots of machines on your host stay on its disk, and repose keeps no copy.** If the disk dies, you lose the snapshots and the machines. Keep what you'd miss in your git remote.
+**Snapshots on your host stay on its disk; repose keeps no copy.** If the disk dies, you lose snapshots and machines. Push work to your git remote.
 
 ## Remove a host
 
@@ -176,5 +187,5 @@ $ repose host rm home-server
 
 - Removing a host deletes its snapshots and destroys its machines once you confirm.
 - With `--yes`, pass `--force` to destroy machines on an answering host.
-- On a Mac, `repose host rm NAME` also uninstalls repose. After dashboard removal, run the shown uninstall line on the Mac or Linux machine.
+- Run on the Mac itself, this also uninstalls repose. Otherwise run the line it prints on that machine.
 - To uninstall locally without touching your account, run `repose host rm --local`, `repose logout --purge`, and delete `~/.local/bin/repose`.

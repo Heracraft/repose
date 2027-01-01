@@ -16,8 +16,25 @@ export const WORKSPACE_SYNC_META_KEY = 'repose.ws.syncMeta.v1';
 const MAX_COLLAPSED_MACHINES = 200;
 const MAX_DEFAULT_MODEL_MACHINES = 64;
 const MAX_GOAL_UI_ENTRIES = 200;
+const MAX_SHORTCUT_OVERRIDES = 128;
+const MAX_SHORTCUT_COMBOS = 4;
+const MAX_SHORTCUT_COMBO_RUNES = 32;
+const SHORTCUT_ACTION_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const VALID_AGENTS = new Set<string>(['claude', 'codex', 'opencode', 'gemini', 'agy', 'pi']);
 const VALID_EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max']);
+const VALID_KEYMAP_PRESETS = new Set<string>(['claude', 't3code', 'orca', 'repose']);
+
+export type KeymapPresetId = 'claude' | 't3code' | 'orca' | 'repose';
+export type FollowUpDefault = 'steer' | 'queue';
+export type ComposerSendKey = 'enter' | 'mod-enter';
+
+export interface SyncedShortcutsPrefs {
+	preset: KeymapPresetId;
+	default_follow_up?: FollowUpDefault;
+	send_key?: ComposerSendKey;
+	overrides?: Record<string, string[]>;
+	updated_at?: number;
+}
 
 export interface SyncedGoalUiPrefs {
 	view: 'page' | 'log';
@@ -66,6 +83,7 @@ export interface SyncedWorkspaceState {
 	chat_font_size: number;
 	default_model: SyncedDefaultModelStore;
 	goal_ui?: SyncedGoalUiState;
+	shortcuts?: SyncedShortcutsPrefs;
 }
 
 export interface WorkspaceStateEnvelope {
@@ -398,6 +416,106 @@ function mergeGoalUiThreeWay(
 	});
 }
 
+export function normalizeShortcutsPrefs(raw: unknown): SyncedShortcutsPrefs | undefined {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const rawPreset = typeof rec.preset === 'string' ? rec.preset.trim() : '';
+	const preset: KeymapPresetId = VALID_KEYMAP_PRESETS.has(rawPreset)
+		? (rawPreset as KeymapPresetId)
+		: 'repose';
+	const default_follow_up: FollowUpDefault | undefined =
+		typeof rec.default_follow_up === 'string' && rec.default_follow_up.trim() === 'queue'
+			? 'queue'
+			: undefined;
+	const send_key: ComposerSendKey | undefined =
+		typeof rec.send_key === 'string' && rec.send_key.trim() === 'mod-enter'
+			? 'mod-enter'
+			: undefined;
+	const updated_at =
+		typeof rec.updated_at === 'number' && Number.isFinite(rec.updated_at) && rec.updated_at > 0
+			? Math.trunc(rec.updated_at)
+			: undefined;
+
+	let overrides: Record<string, string[]> | undefined;
+	if (rec.overrides && typeof rec.overrides === 'object' && !Array.isArray(rec.overrides)) {
+		const keys = Object.keys(rec.overrides as Record<string, unknown>)
+			.map((k) => k.trim())
+			.filter((k) => SHORTCUT_ACTION_ID_RE.test(k))
+			.sort()
+			.slice(0, MAX_SHORTCUT_OVERRIDES);
+		const out: Record<string, string[]> = {};
+		for (const k of keys) {
+			const val = (rec.overrides as Record<string, unknown>)[k];
+			if (!Array.isArray(val)) continue;
+			const seen = new Set<string>();
+			const combos: string[] = [];
+			for (const item of val) {
+				if (combos.length >= MAX_SHORTCUT_COMBOS) break;
+				if (typeof item !== 'string') continue;
+				const trimmed = item.trim();
+				if (!trimmed || Array.from(trimmed).length > MAX_SHORTCUT_COMBO_RUNES) continue;
+				if (seen.has(trimmed)) continue;
+				seen.add(trimmed);
+				combos.push(trimmed);
+			}
+			out[k] = combos;
+		}
+		if (Object.keys(out).length > 0) {
+			overrides = out;
+		}
+	}
+
+	if (
+		preset === 'repose' &&
+		!default_follow_up &&
+		!send_key &&
+		!overrides &&
+		!updated_at
+	) {
+		return undefined;
+	}
+	return {
+		preset,
+		...(default_follow_up ? { default_follow_up } : {}),
+		...(send_key ? { send_key } : {}),
+		...(overrides ? { overrides } : {}),
+		...(updated_at ? { updated_at } : {})
+	};
+}
+
+function shortcutsPrefsEqual(
+	a: SyncedShortcutsPrefs | undefined,
+	b: SyncedShortcutsPrefs | undefined
+): boolean {
+	return JSON.stringify(normalizeShortcutsPrefs(a) ?? null) === JSON.stringify(normalizeShortcutsPrefs(b) ?? null);
+}
+
+function mergeShortcutsFirstSync(
+	local: SyncedShortcutsPrefs | undefined,
+	server: SyncedShortcutsPrefs | undefined
+): SyncedShortcutsPrefs | undefined {
+	if (!local && !server) return undefined;
+	if (!local) return normalizeShortcutsPrefs(server);
+	if (!server) return normalizeShortcutsPrefs(local);
+	const lTs = local.updated_at ?? 0;
+	const sTs = server.updated_at ?? 0;
+	return normalizeShortcutsPrefs(lTs > sTs ? local : server);
+}
+
+function mergeShortcutsThreeWay(
+	base: SyncedShortcutsPrefs | undefined,
+	local: SyncedShortcutsPrefs | undefined,
+	server: SyncedShortcutsPrefs | undefined
+): SyncedShortcutsPrefs | undefined {
+	const localChanged = !shortcutsPrefsEqual(base, local);
+	const serverChanged = !shortcutsPrefsEqual(base, server);
+	if (localChanged && !serverChanged) return normalizeShortcutsPrefs(local);
+	if (!localChanged) return normalizeShortcutsPrefs(server);
+	const lTs = local?.updated_at ?? 0;
+	const sTs = server?.updated_at ?? 0;
+	return normalizeShortcutsPrefs(lTs >= sTs ? local : server);
+}
+
 export function normalizeSyncedWorkspaceState(raw: unknown): SyncedWorkspaceState {
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
 		return defaultSyncedWorkspaceState();
@@ -419,6 +537,7 @@ export function normalizeSyncedWorkspaceState(raw: unknown): SyncedWorkspaceStat
 		}
 	}
 	const goal_ui = normalizeGoalUiState(rec.goal_ui);
+	const shortcuts = normalizeShortcutsPrefs(rec.shortcuts);
 
 	return {
 		version: 1,
@@ -431,7 +550,8 @@ export function normalizeSyncedWorkspaceState(raw: unknown): SyncedWorkspaceStat
 		always_expand_thinking: Boolean(rec.always_expand_thinking),
 		chat_font_size,
 		default_model: normalizeDefaultModelStore(rec.default_model),
-		...(goal_ui ? { goal_ui } : {})
+		...(goal_ui ? { goal_ui } : {}),
+		...(shortcuts ? { shortcuts } : {})
 	};
 }
 
@@ -470,6 +590,7 @@ export function buildSyncedWorkspaceState(input: {
 		byMachine: Record<string, SyncedDefaultModelEntry>;
 	};
 	goalUi?: SyncedGoalUiState;
+	shortcuts?: SyncedShortcutsPrefs;
 }): SyncedWorkspaceState {
 	return normalizeSyncedWorkspaceState({
 		version: 1,
@@ -485,7 +606,8 @@ export function buildSyncedWorkspaceState(input: {
 			...(input.defaultModel.global ? { global: input.defaultModel.global } : {}),
 			by_machine: input.defaultModel.byMachine
 		},
-		...(input.goalUi ? { goal_ui: input.goalUi } : {})
+		...(input.goalUi ? { goal_ui: input.goalUi } : {}),
+		...(input.shortcuts ? { shortcuts: input.shortcuts } : {})
 	});
 }
 
@@ -521,6 +643,7 @@ export function hasNonDefaultWorkspaceState(state: SyncedWorkspaceState): boolea
 	if (Object.keys(norm.completed_unseen_at).length > 0) return true;
 	if (norm.goal_ui?.beside_collapsed) return true;
 	if (norm.goal_ui && Object.keys(norm.goal_ui.by_goal).length > 0) return true;
+	if (norm.shortcuts) return true;
 	return false;
 }
 
@@ -758,6 +881,7 @@ export function mergeFirstSyncState(
 	};
 	const globalModel = server.default_model.global ?? local.default_model.global;
 	const goal_ui = mergeGoalUiFirstSync(local.goal_ui, server.goal_ui);
+	const shortcuts = mergeShortcutsFirstSync(local.shortcuts, server.shortcuts);
 
 	return normalizeSyncedWorkspaceState({
 		version: 1,
@@ -774,7 +898,8 @@ export function mergeFirstSyncState(
 			...(globalModel ? { global: globalModel } : {}),
 			by_machine
 		},
-		...(goal_ui ? { goal_ui } : {})
+		...(goal_ui ? { goal_ui } : {}),
+		...(shortcuts ? { shortcuts } : {})
 	});
 }
 
@@ -1019,6 +1144,7 @@ export function threeWayMergeWorkspaceState(
 		visited_at
 	);
 	const goal_ui = mergeGoalUiThreeWay(base.goal_ui, local.goal_ui, server.goal_ui, pickScalar);
+	const shortcuts = mergeShortcutsThreeWay(base.shortcuts, local.shortcuts, server.shortcuts);
 
 	return normalizeSyncedWorkspaceState({
 		version: 1,
@@ -1038,7 +1164,8 @@ export function threeWayMergeWorkspaceState(
 			...(globalModel ? { global: globalModel } : {}),
 			by_machine
 		},
-		...(goal_ui ? { goal_ui } : {})
+		...(goal_ui ? { goal_ui } : {}),
+		...(shortcuts ? { shortcuts } : {})
 	});
 }
 

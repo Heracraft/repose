@@ -243,4 +243,58 @@ describe('NewMachineForm', () => {
 		expect(el.querySelector('#nm-error')).not.toBeNull();
 		expect(el.querySelector('#nm-name')?.getAttribute('aria-invalid')).toBe('true');
 	});
+
+	it('shows the GPU toggle only when an owned macOS 27+ GPU host is targeted', async () => {
+		const made = { id: 'p-gpu', slug: 'gpu-box', name: 'gpu-box', gpu: true } as Project;
+		client.createProject.mockResolvedValue(made);
+		client.listHosts.mockResolvedValue([
+			{
+				id: 'h-mac',
+				name: 'm4-mini',
+				state: 'ready',
+				provider: 'mac',
+				arch: 'arm64',
+				mem_bytes: 24 * 1024 ** 3,
+				vcpus: 10,
+				cores: 10,
+				projects: 0,
+				running_projects: 0,
+				created_at: '2026-12-30T00:00:00Z',
+				gpu: true
+			}
+		]);
+
+		const el = await render({ named: 'gpu-box' });
+		const gpuCheck = el.querySelector<HTMLInputElement>('[data-testid="nm-gpu"]');
+		expect(gpuCheck).not.toBeNull();
+		expect(gpuCheck?.checked).toBe(false);
+
+		// Switching to repose's servers hides and clears the GPU toggle.
+		const hostSelect = el.querySelector<HTMLSelectElement>('#nm-host');
+		expect(hostSelect).not.toBeNull();
+		if (hostSelect) {
+			hostSelect.value = 'hosted';
+			hostSelect.dispatchEvent(new Event('change', { bubbles: true }));
+			await settle();
+		}
+		expect(el.querySelector('[data-testid="nm-gpu"]')).toBeNull();
+
+		// Switching back to the GPU Mac shows it again; checking it sends gpu: true.
+		if (hostSelect) {
+			hostSelect.value = 'own';
+			hostSelect.dispatchEvent(new Event('change', { bubbles: true }));
+			await settle();
+		}
+		const gpuCheck2 = el.querySelector<HTMLInputElement>('[data-testid="nm-gpu"]');
+		expect(gpuCheck2).not.toBeNull();
+		gpuCheck2?.click();
+		await settle();
+
+		await submit();
+		expect(client.createProject).toHaveBeenCalledTimes(1);
+		expect(client.createProject.mock.calls[0][0]).toMatchObject({
+			name: 'gpu-box',
+			gpu: true
+		});
+	});
 });

@@ -116,6 +116,9 @@ type Session interface {
 	// (DECISIONS I-1860); guestd validates it whole and writes
 	// /run/repose/connectors/.
 	WriteConnectors(ctx context.Context, set []*hostdv1.ConnectorDelivery) error
+	// SetHostPorts reconciles guest loopback listeners forwarded to host
+	// localhost over vsock port 5301 (DECISIONS I-2810).
+	SetHostPorts(ctx context.Context, ports []*guestdv1.HostPort) error
 	SetPrincipals(ctx context.Context, principals []string) error
 	SetupProject(ctx context.Context, p *guestdv1.SetupProject) error
 	Sample(ctx context.Context) (*guestdv1.SampleResult, error)
@@ -299,6 +302,11 @@ func (s *session) WriteSecrets(ctx context.Context, secrets []*guestdv1.Secret) 
 
 func (s *session) WriteConnectors(ctx context.Context, set []*hostdv1.ConnectorDelivery) error {
 	_, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_WriteConnectors{WriteConnectors: &guestdv1.WriteConnectors{Connectors: set}}})
+	return err
+}
+
+func (s *session) SetHostPorts(ctx context.Context, ports []*guestdv1.HostPort) error {
+	_, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_SetHostPorts{SetHostPorts: &guestdv1.SetHostPorts{Ports: ports}}})
 	return err
 }
 

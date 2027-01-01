@@ -2,6 +2,7 @@
 // Select mode for the thread lists (DECISIONS I-2632): the rail and the phone inbox each
 // hold one ThreadBulkSelect, which owns the selection and runs the bulk actions.
 import { toast } from 'svelte-sonner';
+import * as api from './api';
 import {
 	assignThreadToGroup,
 	createGroup,
@@ -16,6 +17,8 @@ import { workspaceStore } from './store.svelte';
 import {
 	computeDoneSweepKeys,
 	computeIdleSweepKeys,
+	computeSuggestDoneCandidates,
+	groupSuggestDoneCandidates,
 	pruneSelection,
 	selectRange,
 	summarizeSelectedThreads,
@@ -41,7 +44,23 @@ export interface BulkSelectHost {
 	onEnter?: () => void;
 }
 
-export type SweepKind = 'idle' | 'done';
+export type SweepKind = 'idle' | 'done' | 'suggest';
+
+/** Machines whose daemon has no Suggest done route. They are not asked again this session. */
+const suggestDoneMissing = new Set<string>();
+
+/** For tests: every machine may be asked again. */
+export function forgetSuggestDoneSupport(): void {
+	suggestDoneMissing.clear();
+}
+
+function isAbortError(err: unknown): boolean {
+	return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError';
+}
+
+function isMissingRoute(err: unknown): boolean {
+	return err instanceof api.WorkspaceApiError && (err.status === 404 || err.status === 405);
+}
 
 interface BatchOutcome {
 	succeeded: SelectionTarget[];
@@ -132,6 +151,15 @@ export class ThreadBulkSelect {
 	/** The counts the delete dialog shows, held still while the delete runs. */
 	#deleteCounts = $state.raw<SelectionSummary | null>(null);
 	#anchor: string | null = null;
+	/** True while Suggest done waits for the machines to answer. */
+	suggesting = $state(false);
+	/** Why Suggest done picked each row. Kept until Select mode ends or another sweep runs. */
+	reasons = $state.raw<ReadonlyMap<string, string>>(new Map());
+	/** One line in place of the count, after a Suggest done run that found nothing or failed. */
+	notice = $state<string | null>(null);
+	#suggestAbort: AbortController | null = null;
+	/** Bumped when a machine turns out to lack the route, so the menu recounts. */
+	#missingNonce = $state(0);
 
 	summary = $derived.by(() => summarizeSelectedThreads(this.#host.selectable(), this.selected));
 	idleKeys = $derived.by(() =>
@@ -143,6 +171,14 @@ export class ThreadBulkSelect {
 			: []
 	);
 	doneKeys = $derived.by(() => (this.active ? computeDoneSweepKeys(this.#host.selectable()) : []));
+	/** The machines Suggest done would ask, with the threads it would ask about. */
+	suggestGroups = $derived.by(() => {
+		void this.#missingNonce;
+		if (!this.active) return new Map<string, ThreadSummary[]>();
+		const groups = groupSuggestDoneCandidates(this.#suggestCandidates());
+		for (const machine of suggestDoneMissing) groups.delete(machine);
+		return groups;
+	});
 
 	constructor(host: BulkSelectHost) {
 		this.#host = host;
@@ -173,7 +209,34 @@ export class ThreadBulkSelect {
 		return this.selected.has(key);
 	}
 
-	sweepPressed(kind: SweepKind): boolean {
+	get canSuggestDone(): boolean {
+		return this.suggestGroups.size > 0;
+	}
+
+	reasonFor(key: string): string | undefined {
+		return this.reasons.get(key);
+	}
+
+	#suggestCandidates(): ThreadSummary[] {
+		return computeSuggestDoneCandidates(this.#host.selectable(), {
+			activeThreadKey: this.#host.activeThreadKey()
+		});
+	}
+
+	/** Ends a run in flight, if any. Its answer is dropped. */
+	stopSuggesting(): void {
+		this.#suggestAbort?.abort();
+		this.#suggestAbort = null;
+		this.suggesting = false;
+	}
+
+	#clearSuggestions(): void {
+		this.stopSuggesting();
+		if (this.reasons.size > 0) this.reasons = new Map();
+		this.notice = null;
+	}
+
+	sweepPressed(kind: 'idle' | 'done'): boolean {
 		const keys = kind === 'idle' ? this.idleKeys : this.doneKeys;
 		return keys.length > 0 && keys.every((k) => this.selected.has(k));
 	}
@@ -196,6 +259,7 @@ export class ThreadBulkSelect {
 
 	exit(): void {
 		if (this.busy) return;
+		this.#clearSuggestions();
 		this.active = false;
 		this.selected = new Set();
 		this.#anchor = null;
@@ -209,6 +273,7 @@ export class ThreadBulkSelect {
 		if (!this.active) this.enter();
 		this.selected = toggleSelection(this.selected, key);
 		this.#anchor = key;
+		this.notice = null;
 	}
 
 	/** Selects from the anchor to this row. The open thread stands in for a missing anchor. */
@@ -223,6 +288,7 @@ export class ThreadBulkSelect {
 		this.selected = selectRange(this.selected, ordered, anchor, key);
 		if (!anchor) this.#anchor = key;
 		else this.#anchor = anchor;
+		this.notice = null;
 	}
 
 	/**
@@ -241,10 +307,11 @@ export class ThreadBulkSelect {
 	}
 
 	/** Checks the rows a sweep matches; a second press on a full sweep unchecks them. */
-	sweep(kind: SweepKind): void {
+	sweep(kind: 'idle' | 'done'): void {
 		if (this.busy) return;
 		const keys = kind === 'idle' ? this.idleKeys : this.doneKeys;
 		if (keys.length === 0) return;
+		this.#clearSuggestions();
 		const next = new Set(this.selected);
 		if (this.sweepPressed(kind)) {
 			for (const key of keys) next.delete(key);
@@ -258,9 +325,79 @@ export class ThreadBulkSelect {
 
 	clear(): void {
 		if (this.busy) return;
+		this.#clearSuggestions();
 		this.selected = new Set();
 		this.#anchor = null;
 		this.groupMenuOpen = false;
+	}
+
+	/**
+	 * Asks each machine with enough open threads which of them look finished, and checks
+	 * those rows with their reasons. Nothing is marked done here: you press Mark done.
+	 */
+	async suggestDone(): Promise<void> {
+		if (!this.active || this.busy || this.suggesting) return;
+		const groups = this.suggestGroups;
+		if (groups.size === 0) return;
+		this.#clearSuggestions();
+		const activeKey = this.#host.activeThreadKey();
+		const ac = new AbortController();
+		this.#suggestAbort = ac;
+		this.suggesting = true;
+		const results = await Promise.allSettled(
+			Array.from(groups, async ([machine, threads]) => {
+				const active = activeKey?.startsWith(`${machine}:`)
+					? activeKey.slice(machine.length + 1)
+					: undefined;
+				const res = await api.suggestDoneThreads(
+					machine,
+					{ active_thread_id: active, candidate_ids: threads.map((t) => t.id) },
+					{ signal: ac.signal }
+				);
+				return { machine, suggestions: Array.isArray(res?.suggestions) ? res.suggestions : [] };
+			})
+		);
+		// Stop checking, Cancel or a sweep ended this run; its answer is dropped.
+		if (this.#suggestAbort !== ac || ac.signal.aborted) return;
+		this.#suggestAbort = null;
+		this.suggesting = false;
+
+		// The list may have moved while the model read. Only a thread that is still a
+		// candidate, and was asked about, gets checked.
+		const asked = new Set<string>();
+		for (const threads of groups.values()) for (const t of threads) asked.add(threadKeyOf(t));
+		const eligible = new Set(this.#suggestCandidates().map(threadKeyOf));
+		const reasons = new Map<string, string>();
+		const machines = [...groups.keys()];
+		let failed = false;
+		for (const [i, result] of results.entries()) {
+			if (result.status === 'rejected') {
+				if (isAbortError(result.reason)) continue;
+				if (isMissingRoute(result.reason)) {
+					suggestDoneMissing.add(machines[i]);
+					this.#missingNonce += 1;
+				}
+				failed = true;
+				continue;
+			}
+			for (const item of result.value.suggestions) {
+				if (!item || typeof item.id !== 'string') continue;
+				const key = makeThreadKey(result.value.machine, item.id);
+				if (!asked.has(key) || !eligible.has(key) || reasons.has(key)) continue;
+				reasons.set(key, typeof item.reason === 'string' ? item.reason.trim() : '');
+			}
+		}
+		if (reasons.size === 0) {
+			this.notice = failed ? "Couldn't check threads" : 'Nothing looks finished';
+			return;
+		}
+		const keys = [...reasons.keys()];
+		const next = new Set(this.selected);
+		for (const key of keys) next.add(key);
+		this.selected = next;
+		this.#anchor = null;
+		this.reasons = reasons;
+		this.#host.reveal?.(keys, 'suggest');
 	}
 
 	/** Drops selected threads that left the list. The component runs this in an effect. */
@@ -270,6 +407,16 @@ export class ThreadBulkSelect {
 		const next = pruneSelection(this.selected, keys);
 		if (next !== this.selected) this.selected = next;
 		if (this.#anchor && !keys.has(this.#anchor)) this.#anchor = null;
+		if (this.reasons.size > 0) {
+			// A reason lasts while its thread is still a candidate: one that started working,
+			// got pinned or was marked done loses it. Its checkmark stays yours.
+			const eligible = new Set(this.#suggestCandidates().map(threadKeyOf));
+			if ([...this.reasons.keys()].some((k) => !eligible.has(k))) {
+				const kept = new Map<string, string>();
+				for (const [k, reason] of this.reasons) if (eligible.has(k)) kept.set(k, reason);
+				this.reasons = kept;
+			}
+		}
 		if (next.size === 0) {
 			this.groupMenuOpen = false;
 			this.confirmingDelete = false;
@@ -281,6 +428,10 @@ export class ThreadBulkSelect {
 		if (!this.active) return false;
 		if (this.confirmingDelete) return false;
 		if (this.busy) return true;
+		if (this.suggesting) {
+			this.stopSuggesting();
+			return true;
+		}
 		if (this.groupMenuOpen) {
 			this.groupMenuOpen = false;
 			return true;

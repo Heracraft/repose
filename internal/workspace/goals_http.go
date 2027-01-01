@@ -439,20 +439,7 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 			s.adoptCheckout(r.Context(), false)
 		}
 		// A new lead takes the machine's defaults the way a new thread does.
-		if s.notifier != nil {
-			prefs := s.notifier.GetPreferences(m)
-			if req.Agent == "" && prefs.DefaultAgent != "" {
-				req.Agent = prefs.DefaultAgent
-			}
-			if req.Model == "" && prefs.DefaultModel != "" && (req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) {
-				req.Model = prefs.DefaultModel
-			}
-			if req.Effort == "" && prefs.DefaultEffort != "" &&
-				(req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) &&
-				(req.Model == "" || prefs.DefaultModel == "" || req.Model == prefs.DefaultModel) {
-				req.Effort = prefs.DefaultEffort
-			}
-		}
+		s.applyMachineDefaultModel(r.Context(), m, &req.Agent, &req.Model, &req.Effort)
 	}
 	g, thread, err := s.runner.StartGoal(r.Context(), m, req)
 	if err != nil {

@@ -11,21 +11,25 @@ import (
 	"os/user"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/hostd/apfsvol"
 	"github.com/heracraft/repose/internal/hostd/ch"
 	"github.com/heracraft/repose/internal/hostd/guest"
 	"github.com/heracraft/repose/internal/hostd/hostinfo"
+	"github.com/heracraft/repose/internal/hostd/hostportfwd"
 	"github.com/heracraft/repose/internal/hostd/launchd"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	hnet "github.com/heracraft/repose/internal/hostd/net"
 	"github.com/heracraft/repose/internal/hostd/shell"
 	"github.com/heracraft/repose/internal/hostd/snapshot"
+	"github.com/heracraft/repose/internal/hostd/voice"
 	"github.com/heracraft/repose/internal/hostd/vzpark"
 	"github.com/heracraft/repose/internal/machost"
 	"golang.org/x/sys/unix"
@@ -65,6 +69,7 @@ func platformFor(o Options) platform {
 		// are restored when it comes.
 		loop: func(ctx context.Context, mgr *guest.Manager, log *slog.Logger) {
 			macMgr.Store(mgr)
+			mgr.StartVoice(ctx)
 			if o.SnapshotDir != "" {
 				// A destroyed machine's kept clones go once its grace has
 				// passed (an in-place restore makes its new guest within
@@ -189,6 +194,41 @@ func macDefaults(o Options) MacOptions {
 	return m
 }
 
+func resolveMacGPULibDir(flagDir, launcher string) string {
+	var dirs []string
+	if flagDir != "" {
+		dirs = append(dirs, flagDir)
+	}
+	if launcher != "" {
+		binDir := filepath.Dir(launcher)
+		dirs = append(dirs, filepath.Join(binDir, "..", "lib"), binDir)
+	}
+	dirs = append(dirs, "/usr/local/lib", "/opt/homebrew/lib")
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		gfx := filepath.Join(d, "libgfxstream_backend.dylib")
+		kk := filepath.Join(d, "libvulkan_kosmickrisp.dylib")
+		if fi1, err1 := os.Stat(gfx); err1 == nil && !fi1.IsDir() {
+			if fi2, err2 := os.Stat(kk); err2 == nil && !fi2.IsDir() {
+				if abs, err := filepath.Abs(d); err == nil {
+					return abs
+				}
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+func resolveMacSharePorts(flagSpec, filePath string) ([]hostportfwd.PortMapping, error) {
+	if strings.TrimSpace(flagSpec) != "" {
+		return hostportfwd.ParsePorts(flagSpec)
+	}
+	return hostportfwd.LoadPortsFile(filePath)
+}
+
 func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.Runner, log *slog.Logger, cfg *guest.Config, d *guest.Deps) error {
 	if _, err := os.Stat(m.Launcher); err != nil {
 		return fmt.Errorf("hostd: the VM launcher: %w", err)
@@ -276,7 +316,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 	} else {
 		cfg.CommitVCPUs = uint32(cfg.Cores) + 2
 	}
-	cfg.OwnedMaxVCPUs = ownedBound(o.OwnedMaxVCPUs, false, cfg.Cores)
+	cfg.OwnedMaxVCPUs = uint32(o.OwnedMaxVCPUs)
 
 	var net hnet.Net = noNet{}
 	if m.NetDir != "" {
@@ -408,6 +448,38 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		// from a VM started in the system domain (vzpark.CanSave).
 		return session(ctx).CanSave(ld.Domain(ctx, guest.GuestUnit(id)) == launchd.SystemDomain)
 	}
+	// Apple Silicon --gpu detection (DECISIONS I-2808): owned arm64 Mac on
+	// macOS 27+ with libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib.
+	if o.OwnedHost && runtime.GOARCH == "arm64" && hostinfo.MacOSMajorVersion() >= 27 {
+		if libDir := resolveMacGPULibDir(m.GPULibDir, m.Launcher); libDir != "" {
+			cfg.GPUCapable = true
+			cfg.GPULibDir = libDir
+			log.Info("mac gpu passthrough ready", "event", "start", "part", "gpu")
+		}
+	}
+	// Opt-in Mac host-localhost port sharing over vsock 5301 (DECISIONS I-2810).
+	sharePorts, err := resolveMacSharePorts(m.SharePorts, filepath.Join(o.StateDir, "share-ports"))
+	if err != nil {
+		return fmt.Errorf("hostd: --mac-share-ports: %w", err)
+	}
+	if len(sharePorts) > 0 {
+		fwd, err := hostportfwd.New(hostportfwd.Config{
+			Ports:     sharePorts,
+			SocketGID: gid,
+			Log:       log,
+		})
+		if err != nil {
+			return fmt.Errorf("hostd: host port forwarder: %w", err)
+		}
+		d.HostPortFwd = fwd
+		for _, p := range sharePorts {
+			cfg.HostSharePorts = append(cfg.HostSharePorts, &guestdv1.HostPort{
+				GuestPort: p.GuestPort,
+				HostPort:  p.HostPort,
+			})
+		}
+		log.Info("mac host-localhost port sharing enabled", "event", "start", "part", "host_ports", "count", len(sharePorts))
+	}
 	// e2fsprogs from --mac-mke2fs's directory, zstd and dd from PATH; no
 	// systemd-run sandbox on macOS.
 	d.Stream = &snapshot.Pipeline{R: r, ReplayJournal: true, GrowToSnapshot: true, AllCores: true}
@@ -425,6 +497,36 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 	d.GuestsSliceMemory, d.GuestMemory, d.SliceOOMKills, d.SetOOMScoreAdj = nil, nil, nil, nil
 	d.SystemStopping = nil
 	d.AfterHypervisorExit = nil
+	// Local GPU voice dictation via pinned headless Hex sidecar (DECISIONS I-2819, I-2822).
+	// Runs strictly as the unprivileged Mac user (--mac-user), never root, under <root>/voice.
+	if o.OwnedHost {
+		voiceDir := filepath.Join(o.StateDir, "voice")
+		if filepath.Base(o.StateDir) == "hostd" {
+			voiceDir = filepath.Join(filepath.Dir(o.StateDir), "voice")
+		}
+		macBook := detectMacBook(ctx, r)
+		d.Voice = voice.NewManager(voice.Config{
+			Dir:     voiceDir,
+			RunUID:  uid,
+			RunGID:  gid,
+			RunUser: u.name,
+			MemoryShort: func() bool {
+				if mgr := macMgr.Load(); mgr != nil {
+					return mgr.MemoryShort()
+				}
+				return false
+			},
+			BaseDownloadActive: func() bool {
+				if mgr := macMgr.Load(); mgr != nil {
+					return mgr.FetchingFirstBase()
+				}
+				return false
+			},
+			IsMacBook: func() bool { return macBook },
+			OnChange:  d.HeartbeatKick,
+			Log:       log,
+		})
+	}
 	if m.Mke2fs != "" {
 		// dumpe2fs and e2fsck by name for the snapshot pipeline.
 		if dir := filepath.Dir(m.Mke2fs); dir != "." {
@@ -642,4 +744,21 @@ func pressureLevel() (int, error) {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(out)))
+}
+
+// detectMacBook reports whether this Mac is a laptop (MacBook) so silent
+// background voice preloading skips battery-powered laptops (DECISIONS I-2822).
+// Users can still turn voice on manually from Hosts or the CLI.
+func detectMacBook(ctx context.Context, r shell.Runner) bool {
+	if model, err := unix.Sysctl("hw.model"); err == nil && strings.Contains(strings.ToLower(model), "macbook") {
+		return true
+	}
+	if r != nil {
+		bctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if out, err := r.Run(bctx, "/usr/bin/pmset", "-g", "batt"); err == nil && strings.Contains(string(out.Stdout), "InternalBattery") {
+			return true
+		}
+	}
+	return false
 }

@@ -1,0 +1,3 @@
+# Allow users in the render group (including dev) to open /dev/dri/renderD*
+# when Apple Silicon --gpu is attached (DECISIONS I-2809).
+SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0660"

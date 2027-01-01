@@ -662,4 +662,38 @@ describe('workspaceStateSync', () => {
 		expect(merged.goal_ui?.by_goal['m1:g-local']?.view).toBe('log');
 		expect(merged.goal_ui?.by_goal['m1:g-remote']?.fold_open).toBe(true);
 	});
+
+	it('normalizes and three-way merges shortcuts preferences across devices', () => {
+		const base: SyncedWorkspaceState = {
+			...defaultSyncedWorkspaceState(),
+			shortcuts: {
+				preset: 'claude',
+				updated_at: 100
+			}
+		};
+		const local: SyncedWorkspaceState = {
+			...base,
+			shortcuts: {
+				preset: 't3code',
+				default_follow_up: 'queue',
+				overrides: { terminal: ['⌘G'] },
+				updated_at: 250
+			}
+		};
+		const server: SyncedWorkspaceState = {
+			...base,
+			shortcuts: {
+				preset: 'orca',
+				updated_at: 200
+			}
+		};
+
+		const merged = threeWayMergeWorkspaceState(base, local, server);
+		expect(merged.shortcuts?.preset).toBe('t3code');
+		expect(merged.shortcuts?.default_follow_up).toBe('queue');
+		expect(merged.shortcuts?.overrides).toEqual({ terminal: ['⌘G'] });
+
+		const firstMerged = mergeFirstSyncState(local, server);
+		expect(firstMerged.shortcuts?.preset).toBe('t3code');
+	});
 });

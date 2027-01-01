@@ -45,6 +45,7 @@ import (
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/tokens"
 	"github.com/heracraft/repose/internal/api/triggers"
+	"github.com/heracraft/repose/internal/api/voice"
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/billing"
@@ -94,6 +95,9 @@ type Deps struct {
 	// (DECISIONS I-2064, I-2066); nil answers the channel 404 and a hold
 	// `internal`.
 	HostUpdates *hostupdate.Service
+	// Voice routes account-wide Workspace speech-to-text to any online owned
+	// GPU host (DECISIONS I-2819); nil answers voice routes unavailable.
+	Voice *voice.Service
 	// Tokens is the api's own bearers (DECISIONS I-1314); nil refuses
 	// every `rpt_` token as invalid and answers the token routes 500.
 	Tokens   *tokens.Store

@@ -163,10 +163,10 @@ type Options struct {
 	// beside the state directory. Unused on a host repose runs.
 	UpdateStateDir string
 	// OwnedVCPUs is how many vCPUs an owned host's guests boot with; 0
-	// is the rule ownedVCPUs applies (I-1640). Never more than the host's.
+	// is the rule ownedVCPUs applies (I-2821). Never more than the host's.
 	OwnedVCPUs uint
-	// OwnedMaxVCPUs replaces the bound on the vCPUs guests hold together;
-	// 0 is the rule (I-1640).
+	// OwnedMaxVCPUs bounds the vCPUs running guests hold together; 0 is
+	// no bound: free memory decides how many run (I-2821).
 	OwnedMaxVCPUs uint
 	// OwnedGuestTHP keeps 2 MiB pages for owned guests' RAM, the default
 	// (I-1650); false boots it as 4 KiB shmem.
@@ -525,9 +525,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if o.ImagesDir != "" {
 		workspaceCache = &workspaceimg.Cache{Dir: filepath.Join(o.ImagesDir, "workspace"), Log: log}
 	}
-	// An owned host's kernel under a hypervisor (the Mac appliance) runs
-	// nested guests: two vCPUs each and no more than the host's together
-	// (DECISIONS I-1640).
+	// An owned host's kernel under a hypervisor (a cloud server) runs
+	// nested guests, which get fewer vCPUs than the host has (I-2821).
 	nested := o.OwnedHost && hostinfo.UnderHypervisor()
 	if o.OwnedHost && runtime.GOOS == "linux" {
 		o.PauseIdle = true // no flag: an older hostd ends on one it does not know (I-2722)
@@ -541,8 +540,8 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		NoAuthShare:        !o.ClaudeLoginShare,
 		FreePageReporting:  o.Park.FreePageReporting || o.OwnedHost,
 		Owned:              o.OwnedHost,
-		HostVCPUs:          ownedVCPUs(o.OwnedVCPUs, hostinfo.VCPUs(), nested),
-		OwnedMaxVCPUs:      ownedBound(o.OwnedMaxVCPUs, nested, hostinfo.VCPUs()),
+		HostVCPUs:          ownedVCPUs(o.OwnedVCPUs, hostinfo.VCPUs(), hostinfo.PhysicalCores(), nested),
+		OwnedMaxVCPUs:      uint32(o.OwnedMaxVCPUs),
 		OwnedGuestNoTHP:    !o.OwnedGuestTHP,
 		PauseIdle:          o.PauseIdle,
 		Burst:              o.Burst,
@@ -1062,40 +1061,16 @@ func ownedSlice(ctx context.Context, r shell.Runner, total uint64, nested bool, 
 	log.Info("guests share the host", "event", "start", "part", "owned", "slice_max_bytes", max, "reserve_bytes", uint64(guest.OwnedReserveBytes), "vcpus", hostinfo.VCPUs())
 }
 
-// ownedBound is --owned-max-vcpus when set, else ownedMaxVCPUs's rule.
-func ownedBound(flag uint, nested bool, host uint32) uint32 {
-	if flag > 0 {
-		return uint32(flag)
-	}
-	return ownedMaxVCPUs(nested, host)
-}
-
-// ownedMaxVCPUs is the bound on the vCPUs an owned host's guests boot with
-// together (DECISIONS I-1640): under a hypervisor the host's vCPUs less
-// two, three machines of two on the M4 appliance's eight, where four busy
-// ones hung three times; never less than one machine; none on bare metal.
-func ownedMaxVCPUs(nested bool, host uint32) uint32 {
-	if !nested {
-		return 0
-	}
-	one := min(guest.OwnedNestedVCPUs, host)
-	if host < 2+one {
-		return one
-	}
-	return host - 2
-}
-
-// ownedVCPUs is the vCPU count an owned host's guests boot with
-// (DECISIONS I-1640): the --owned-vcpus figure when set, never more than
-// the host has; else two under a hypervisor (the Mac appliance), where
-// the lab measured nested builds slowest and pairs collapsing as guest
-// vCPUs grow, and every vCPU on bare metal, as I-1626 has it.
-func ownedVCPUs(flag uint, host uint32, nested bool) uint32 {
+// ownedVCPUs is the vCPU count an owned host's guests boot with: the
+// --owned-vcpus figure when set; else every vCPU on bare metal (I-1626)
+// and, under a hypervisor, one per physical core from two to four
+// (I-2821). Never more than the host has.
+func ownedVCPUs(flag uint, host, cores uint32, nested bool) uint32 {
 	switch {
 	case flag > 0:
 		return min(uint32(flag), host)
 	case nested:
-		return min(guest.OwnedNestedVCPUs, host)
+		return min(max(cores, guest.OwnedNestedMinVCPUs), guest.OwnedNestedMaxVCPUs, host)
 	}
 	return host
 }

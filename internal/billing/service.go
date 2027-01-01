@@ -47,17 +47,6 @@ func (s *Service) Seats() waitlist.Seats { return s.seats }
 // product id (DECISIONS I-1364).
 func (s *Service) PlansForSale() []Plan { return s.cfg.PlansForSale() }
 
-// MsgPlanKind is the sentence POST /billing/plan answers with when a
-// change crosses between the hosted plans and the Own hardware plan
-// (I-1364). The two sell different things: a hosted plan sells memory on
-// the fleet, Own hardware a host of the user's own, and Polar prorates
-// between products, not between kinds. The sentence names the only way
-// across, which the user can do themselves. It lives here, not in the
-// route, because the fake api says it too and a fake that said it
-// another way would hide the difference from every test against it
-// (as plan_limit's did, I-633).
-const MsgPlanKind = "the Own hardware plan and the hosted plans sell different things; cancel this plan, then choose the other one when it ends"
-
 // MsgAnnualToMonthlyUpgrade refuses upgrading tiers while simultaneously
 // switching from annual to monthly billing, which would otherwise apply a
 // prorated annual credit against a single monthly cycle (DECISIONS I-2360).
@@ -85,13 +74,7 @@ var (
 	// ErrIntervalNotForSale is a valid plan and interval that this deployment
 	// does not sell (for example Own hardware annual, or annual before
 	// POLAR_PRODUCT_*_ANNUAL is configured; DECISIONS I-2360).
-	ErrIntervalNotForSale = errors.New("that billing interval is not available for this plan")
-	// ErrPlanKind refuses a change between the hosted plans and the Own
-	// hardware plan: the two sell different things, so Polar would
-	// prorate between products that buy nothing alike, and a machine on
-	// a repose host would land on a plan that sells no memory
-	// (DECISIONS I-1364).
-	ErrPlanKind               = errors.New("the Own hardware plan and the hosted plans cannot be changed between")
+	ErrIntervalNotForSale     = errors.New("that billing interval is not available for this plan")
 	ErrAnnualToMonthlyUpgrade = errors.New("cannot upgrade tier and switch from annual to monthly at once")
 	ErrSubscribed             = errors.New("a subscription exists; change it with /billing/plan")
 	ErrNoSubscription   = errors.New("the account has no subscription")
@@ -207,9 +190,11 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		case p.Seats == 0:
 			// A plan that holds no seat is always available, whatever the
 			// fleet is doing (I-1364).
-		case sub == nil:
+		case sub == nil || sub.Seats == 0:
 			// Fits, never Reserve: reading the page puts nobody on the
-			// waitlist and undoes nobody's lapse (I-1033).
+			// waitlist and undoes nobody's lapse (I-1033). Own hardware holds
+			// no fleet seat, so an invited waitlist holder keeps credit for
+			// their held seat when upgrading to a hosted plan (I-2774).
 			ok, err := s.seats.Fits(ctx, u.ID.String(), p.Seats)
 			if err != nil {
 				return nil, err
@@ -447,9 +432,11 @@ func (s *Service) ChangePlanInterval(ctx context.Context, u *store.User, planID,
 	curInterval := sub.Interval()
 	if interval == "" {
 		interval = curInterval
-	}
-	if !SameKind(current, target) {
-		return PlanChange{}, ErrPlanKind
+		// Switching from an annual hosted plan to a monthly-only plan (Own
+		// hardware) with no explicit interval defaults to monthly (I-2774).
+		if !s.cfg.ForSaleInterval(target.ID, interval) && s.cfg.ForSaleInterval(target.ID, IntervalMonth) {
+			interval = IntervalMonth
+		}
 	}
 	if !s.cfg.ForSaleInterval(target.ID, interval) {
 		return PlanChange{}, ErrIntervalNotForSale
@@ -474,8 +461,18 @@ func (s *Service) ChangePlanInterval(ctx context.Context, u *store.User, planID,
 	}
 	immediate := target.Seats > current.Seats || (target.Seats == current.Seats && curInterval == IntervalMonth && interval == IntervalYear)
 	if immediate {
-		if target.Seats > current.Seats {
-			if count, err := s.seats.Count(ctx); err != nil {
+		if target.Seats > current.Seats && s.seats != nil {
+			if current.Seats == 0 {
+				// Own hardware holds no fleet seat; credit any active waitlist
+				// invitation the user already holds (DECISIONS I-2774).
+				ok, err := s.seats.Fits(ctx, u.ID.String(), target.Seats)
+				if err != nil {
+					return PlanChange{}, err
+				}
+				if !ok {
+					return PlanChange{}, ErrNoSeat
+				}
+			} else if count, err := s.seats.Count(ctx); err != nil {
 				return PlanChange{}, err
 			} else if count.Total > 0 && count.Free < target.Seats-current.Seats {
 				return PlanChange{}, ErrNoSeat
@@ -518,10 +515,18 @@ func (s *Service) ChangePlanInterval(ctx context.Context, u *store.User, planID,
 		if err != nil {
 			return PlanChange{}, err
 		}
+		if current.Seats == 0 && target.Seats > 0 && s.seats != nil {
+			if err := s.seats.Converted(ctx, u.ID.String()); err != nil {
+				s.log.Warn("record waitlist conversion after upgrade failed", "event", "waitlist_convert_error", "user_id", u.ID.String(), "err", err.Error())
+			}
+		}
 		return PlanChange{Plan: target.ID, BillingInterval: interval, EffectiveAt: now}, nil
 	}
-	// A downgrade or annual-to-monthly switch: the account has to fit the target plan now.
-	if target.Seats < current.Seats {
+	// A downgrade or annual-to-monthly switch. Moving to a smaller hosted tier
+	// requires fitting its memory and disk now; moving to Own hardware applies at
+	// period_end and the webhook stops fleet machines with a snapshot then while
+	// keeping own-host machines running (DECISIONS I-2774).
+	if target.Seats < current.Seats && target.SellsFleetMemory() {
 		usage, err := LoadUsage(ctx, s.pool, u.ID, target, sub.Period(now))
 		if err != nil {
 			return PlanChange{}, err

@@ -74,6 +74,9 @@ func (m *Manager) pressureGuardTick(ctx context.Context) {
 	if m.memoryShort.Swap(short) != short {
 		m.d.Log.Info("host memory short changed", "event", "host_memory_short", "short", short, "level", level)
 	}
+	if short && m.d.Voice != nil {
+		m.d.Voice.Evict("memory_short")
+	}
 	if !due {
 		return
 	}

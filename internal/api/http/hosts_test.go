@@ -940,6 +940,54 @@ func TestHostAddPeersTheHubBeforeRegistration(t *testing.T) {
 	}
 }
 
+// TestARemovedHostKeepsItsTunnelUntilItHeard: the refusal of a removed
+// host's next heartbeat crosses the tunnel, and `--uninstall` waits for it.
+// Dropping the peer with the retire left every host deaf (DECISIONS I-2820).
+func TestARemovedHostKeepsItsTunnelUntilItHeard(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-grace", "grace")
+	e.exempt(t, "sub-grace")
+	r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "box"})
+	if r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	id := r.body["id"].(string)
+	exec := func(q string) {
+		if _, err := e.h.Pool.Exec(e.h.Ctx, q, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`update hosts set registered_at = now(), state = 'ready', wg_pubkey = 'dyP2l2byrPpr9ehOwYga0Ya9/qkUChpSCR0vJVRa0f8=',
+		wg_ip = '10.255.1.9', guest_cidr = '10.64.8.0/22' where id = $1`)
+	peered := func() (bool, string) {
+		a := e.internalDo(t, "GET", "/internal/hosts?wait=0s", nil)
+		rows, _ := a.body["hosts"].([]any)
+		v, _ := a.body["version"].(string)
+		for _, row := range rows {
+			if m, _ := row.(map[string]any); m["host_id"] == id {
+				return m["state"] != "retired", v
+			}
+		}
+		return false, v
+	}
+	if rr := e.do(t, tok, "DELETE", "/hosts/"+id, nil); rr.status != 204 {
+		t.Fatalf("remove: %d %s", rr.status, rr.raw)
+	}
+	up, before := peered()
+	if !up {
+		t.Fatal("the edge drops a host in the same moment it is removed; it never hears")
+	}
+	// Two minutes on. The trigger would stamp now() over it.
+	for _, q := range []string{"alter table hosts disable trigger hosts_updated_at", "update hosts set updated_at = now() - interval '2 minutes'", "alter table hosts enable trigger hosts_updated_at"} {
+		if _, err := e.h.Pool.Exec(e.h.Ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if up, after := peered(); up || after == before {
+		t.Fatalf("two minutes after its removal the host is still a peer (%v), version %s then %s", up, before, after)
+	}
+}
+
 // TestCreateRefusedBeforeTheRowIsWritten is the shape I-1390 settles for
 // ENG-66: placement answers inside the create request, so a project no
 // host can take is refused with the sentence the op used to fail with,

@@ -1,23 +1,24 @@
 <!--
-  Every shortcut of Workspace, and the scripts of the open thread's checkout with
-  theirs. Typing filters the list; a script runs from its row.
+  Every shortcut of Workspace as it stands now, and the scripts of the open
+  thread's checkout with theirs: a sheet to look a key up without leaving the
+  thread. Typing filters the list; a script runs from its row. Changing a key
+  is Workspace settings' job, and the footer opens it (DECISIONS I-2815).
 -->
 <script lang="ts">
 	import Dialog from '$lib/components/Dialog.svelte';
-	import {
-		comboPresses,
-		matchesShortcut,
-		scriptCombos,
-		SHORTCUT_SECTIONS,
-		SHORTCUTS
-	} from '$lib/workspace/shortcutCatalog';
+	import KeyCaps from '$lib/components/shortcuts/KeyCaps.svelte';
+	import { matchesEntry, shortcutTitle } from '$lib/components/shortcuts/shortcutView.svelte';
+	import { matchesShortcut, scriptCombos, SHORTCUT_SECTIONS } from '$lib/workspace/shortcutCatalog';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import type { WorkspaceScript } from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
 
 	let query = $state('');
 	const asked = $derived(query.trim());
+	const entries = $derived(shortcutPrefs.entries);
 
 	const scripts = $derived(
 		terminalPanel.scripts.filter((s) =>
@@ -27,9 +28,7 @@
 	const sections = $derived(
 		SHORTCUT_SECTIONS.map((name) => ({
 			name,
-			entries: SHORTCUTS.filter(
-				(s) => s.section === name && matchesShortcut(asked, [s.title, s.section, s.when], s.combos)
-			)
+			entries: entries.filter((entry) => entry.section === name && matchesEntry(asked, entry))
 		})).filter((s) =>
 			s.name === 'Saved scripts'
 				? scripts.length > 0 || (!asked && terminalPanel.scriptsSupported)
@@ -50,19 +49,20 @@
 		shortcutsDialog.hide({ restoreFocus: false });
 		terminalPanel.addScript();
 	}
+
+	function customize(): void {
+		shortcutsDialog.hide({ restoreFocus: false });
+		workspaceStore.openSettings('shortcuts');
+	}
 </script>
 
-{#snippet keys(combos: string[])}
-	<span class="sk-keys">
-		{#each combos as combo, i (combo)}
-			{#if i > 0}<span class="sk-or">or</span>{/if}
-			{#each comboPresses(combo) as press, at (at)}
-				<span class="sk-press">
-					{#each press as key (key)}<kbd class="ws-kbd">{key}</kbd>{/each}
-				</span>
-			{/each}
-		{/each}
-	</span>
+{#snippet footer()}
+	<button
+		type="button"
+		class="hk-btn-secondary"
+		data-testid="shortcuts-customize"
+		onclick={customize}>Customize in settings</button
+	>
 {/snippet}
 
 <Dialog
@@ -70,6 +70,7 @@
 	title="Keyboard shortcuts"
 	size="lg"
 	testid="shortcuts-dialog"
+	{footer}
 	onclose={() => shortcutsDialog.hide()}
 >
 	<div class="sk">
@@ -77,8 +78,8 @@
 			<input
 				type="search"
 				class="hk-input hk-input--search"
-				placeholder="Search shortcuts…"
-				aria-label="Search shortcuts"
+				placeholder="Search shortcuts or keys"
+				aria-label="Search shortcuts or keys"
 				autocomplete="off"
 				spellcheck="false"
 				data-autofocus
@@ -115,7 +116,7 @@
 											: ''}{script.command}
 									</span>
 									{#if script.hotkey}
-										{@render keys(scriptCombos(script))}
+										<span class="sk-keys"><KeyCaps combos={scriptCombos(script)} /></span>
 									{:else}
 										<span class="sk-none">No shortcut</span>
 									{/if}
@@ -124,17 +125,21 @@
 						{/each}
 					{:else}
 						{#each section.entries as entry (entry.id)}
-							<li class="sk-row">
-								<span class="sk-title">{entry.title}</span>
+							<li class="sk-row" data-shortcut-id={entry.id}>
+								<span class="sk-title">{shortcutTitle(entry)}</span>
 								{#if entry.when}<span class="sk-note">{entry.when}</span>{/if}
-								{@render keys(entry.combos)}
+								{#if entry.combos.length}
+									<span class="sk-keys"><KeyCaps combos={entry.combos} /></span>
+								{:else}
+									<span class="sk-none">No shortcut</span>
+								{/if}
 							</li>
 						{/each}
 					{/if}
 				</ul>
 			</section>
 		{:else}
-			<p class="sk-empty" role="status">No shortcuts match "{asked}"</p>
+			<p class="sk-empty" role="status">You have no shortcut that matches "{asked}".</p>
 		{/each}
 	</div>
 </Dialog>
@@ -142,7 +147,7 @@
 <style>
 	/* The list keeps its height while a search shortens it, so the dialog stays put. */
 	.sk {
-		min-height: min(560px, calc(100dvh - 180px));
+		min-height: min(560px, calc(100dvh - 240px));
 		font-size: var(--ws-text-sm);
 	}
 
@@ -151,7 +156,7 @@
 	.sk-search {
 		position: sticky;
 		top: 0;
-		z-index: 1;
+		z-index: 2;
 		margin: calc(-1 * var(--hk-s5)) calc(-1 * var(--dialog-x)) 0;
 		padding: var(--hk-s4) var(--dialog-x);
 		border-bottom: 1px solid var(--hk-hairline);
@@ -230,26 +235,6 @@
 		margin-left: auto;
 	}
 
-	.sk-keys,
-	.sk-press {
-		display: inline-flex;
-		align-items: center;
-		gap: 3px;
-	}
-
-	.sk-keys {
-		gap: 6px;
-	}
-
-	/* The keys are what this list is for, on a phone with a keyboard too. */
-	.sk-keys .sk-press .ws-kbd {
-		display: inline-flex;
-		min-width: 20px;
-		height: 20px;
-		color: var(--ws-ink-2);
-	}
-
-	.sk-or,
 	.sk-none {
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-xs);

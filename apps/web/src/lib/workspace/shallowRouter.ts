@@ -27,6 +27,8 @@ export interface WorkspaceHistorySnapshot {
 	 * thread itself, which is the goal's page when the thread leads one.
 	 */
 	goal?: string | null;
+	/** Non-null when Workspace settings fills the centre ('shortcuts' | 'composer'). */
+	settings?: 'shortcuts' | 'composer' | null;
 }
 
 /** `goal` in a snapshot when the centre shows the list of all goals. */
@@ -118,6 +120,9 @@ export function isWorkspaceHistoryEntry(raw: unknown): raw is WorkspaceHistoryEn
 	if (o.transientId !== null && typeof o.transientId !== 'number') return false;
 	if (o.transientDepth !== undefined && typeof o.transientDepth !== 'number') return false;
 	if (o.goal !== undefined && o.goal !== null && typeof o.goal !== 'string') return false;
+	if (o.settings !== undefined && o.settings !== null && o.settings !== 'shortcuts' && o.settings !== 'composer') {
+		return false;
+	}
 	return true;
 }
 
@@ -135,6 +140,7 @@ export function snapshotsEqual(a: WorkspaceHistorySnapshot, b: WorkspaceHistoryS
 		a.overlay === b.overlay &&
 		a.transientId === b.transientId &&
 		(a.goal ?? null) === (b.goal ?? null) &&
+		(a.settings ?? null) === (b.settings ?? null) &&
 		(a.transientDepth ?? (a.overlay === 'transient' ? 1 : 0)) ===
 			(b.transientDepth ?? (b.overlay === 'transient' ? 1 : 0))
 	);
@@ -181,7 +187,8 @@ export function canonicalizeSnapshot(
 		overlay: s.overlay,
 		transientId: s.overlay === 'transient' ? s.transientId : null,
 		transientDepth: s.overlay === 'transient' ? (s.transientDepth ?? 1) : 0,
-		goal: s.goal === GOAL_LIST ? GOAL_LIST : s.goal === GOAL_LOG && threadId ? GOAL_LOG : null
+		goal: s.goal === GOAL_LIST ? GOAL_LIST : s.goal === GOAL_LOG && threadId ? GOAL_LOG : null,
+		settings: s.settings === 'shortcuts' || s.settings === 'composer' ? s.settings : null
 	};
 }
 
@@ -306,6 +313,17 @@ export function classifyHistoryTransition(
 		prev.mobileTab === next.mobileTab
 	) {
 		return prev.goal === null ? 'push' : 'replace';
+	}
+
+	// Workspace settings sits one step above what the centre showed; switching sections replaces so Back closes settings in one step.
+	if (
+		(prev.settings ?? null) !== (next.settings ?? null) &&
+		prev.machine === next.machine &&
+		prev.threadId === next.threadId &&
+		prev.draft === next.draft &&
+		prev.mobileTab === next.mobileTab
+	) {
+		return (prev.settings ?? null) === null ? 'push' : 'replace';
 	}
 
 	// Mobile surface drill-downs (Inbox -> Chat/Preview/Machine, Chat -> Preview/Machine).

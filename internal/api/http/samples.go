@@ -161,8 +161,8 @@ func (s *Server) projectSamples(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// nestedOwnedVCPUs is hostd's guest.OwnedNestedVCPUs: what each guest on
-// a host the user owns that runs under a hypervisor boots with (I-1640).
-// The api tells such a host only by its arch, aarch64 being the Mac
-// appliance; an x86 host keeps the host's count.
+// nestedOwnedVCPUs is what each guest on the Mac appliance boots with
+// (I-1640), the one aarch64 host whose hostd reports no VM size. hostd
+// gives a guest on a cloud server two to four (I-2821) and the api cannot
+// tell such a host from bare metal, so an x86 host keeps the host's count.
 const nestedOwnedVCPUs = 2

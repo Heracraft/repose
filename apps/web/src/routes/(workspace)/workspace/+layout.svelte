@@ -113,7 +113,8 @@
 				overlay,
 				transientId,
 				transientDepth,
-				goal: workspaceStore.goalHistoryKey
+				goal: workspaceStore.goalHistoryKey,
+				settings: workspaceStore.settingsOpen ? workspaceStore.settingsSection : null
 			},
 			mobileQuery.current
 		);
@@ -397,6 +398,8 @@
 		void workspaceStore.activeFileTabId;
 		void workspaceStore.inspectorFullWidth;
 		void workspaceStore.goalHistoryKey;
+		void workspaceStore.settingsOpen;
+		void workspaceStore.settingsSection;
 		void workspaceStore.paletteOpen;
 		void workspaceStore.projectSwitcherOpen;
 		void workspaceStore.newMachineModalOpen;

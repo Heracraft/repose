@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
-	"time"
 
 	"github.com/heracraft/repose/internal/claudeinbox"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
@@ -27,25 +26,6 @@ const InboxSubcommand = "claude-inbox"
 // InboxExitGone is the subcommand's exit code when the session is gone:
 // no key file, or nothing listens on the socket.
 const InboxExitGone = 3
-
-// DeliveredWithin is how long after an inbox delivery the agent's next
-// prompt hook is taken as that message (TakeDelivered) when the session
-// was idle: Claude Code starts the turn within a second. A busy session
-// reads it at its next tool round; see DeliveredBusyMax.
-const DeliveredWithin = 2 * time.Minute
-
-// DeliveredSettle is how long a delivery's mark survives a turn end
-// (KindCompleted) that comes after it. Measured on Claude Code 2.1.330
-// and 2.1.332 (cr-relay P3-9): a message delivered mid-turn fires its own
-// UserPromptSubmit at the next tool round, before that turn's Stop, and
-// one delivered to an idle session fires it at once. So a Stop with the
-// mark still armed means the prompt is not coming, unless the Stop raced
-// the delivery, which these seconds allow for.
-const DeliveredSettle = 10 * time.Second
-
-// DeliveredBusyMax bounds a delivery's mark while the session it went to
-// is working: its Stop normally clears it first.
-const DeliveredBusyMax = time.Hour
 
 // InboxRequest is what guestd hands `guestd claude-inbox` on stdin.
 type InboxRequest struct {
@@ -90,8 +70,7 @@ func (w *Watcher) selfPath() string {
 
 // sayInbox posts r to the session to.socket. A delivery is final at once
 // (`delivered`): Claude Code queues the message and reads it at its next
-// tool round, or starts a turn on it when idle. The record is marked so
-// its next prompt hook is known as this message (TakeDelivered).
+// tool round, or starts a turn on it when idle.
 func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (SayOutcome, error) {
 	id := r.ID
 	if id == "" {
@@ -107,10 +86,6 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	if err != nil {
 		return SayOutcome{}, sysdep.Errf(sysdep.CodeInternal, "the message could not be encoded")
 	}
-	// The mark is armed before the post (cr-presence F1): an idle Claude
-	// starts the message's turn, and its prompt hook fires, while
-	// `claude-inbox` is still running. A post that fails takes it back.
-	w.armDelivery(to.proc, w.now())
 	w.sayTyping(id)
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{w.selfPath(), InboxSubcommand},
@@ -123,11 +98,9 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	switch {
 	case err == nil && res.ExitCode == 0:
 	case err == nil && res.ExitCode == InboxExitGone:
-		w.disarmDelivery(to.proc)
 		w.log.Info("message not delivered", "event", "agent_prompted", "agent", to.agent, "agent_id", agentID, "reason", "inbox_gone")
 		return SayOutcome{}, sysdep.NotFound("%s is no longer running", to.agent)
 	default:
-		w.disarmDelivery(to.proc)
 		w.log.Warn("message not delivered", "event", "agent_prompted", "agent", to.agent, "agent_id", agentID, "reason", "inbox_failed")
 		return SayOutcome{}, sysdep.Errf(sysdep.CodeInternal, "%s's session did not take the message", to.agent)
 	}
@@ -140,61 +113,4 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	}
 	w.sayTyped(id)
 	return SayOutcome{State: SayDelivered, Window: to.agent}, nil
-}
-
-// armDelivery counts one delivery to proc's record, persisted.
-func (w *Watcher) armDelivery(proc string, at time.Time) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if rec := w.agents[proc]; rec != nil {
-		rec.Said++
-		rec.SaidAt = at
-		w.saveAgents()
-	}
-}
-
-// disarmDelivery takes back a delivery that did not go in.
-func (w *Watcher) disarmDelivery(proc string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if rec := w.agents[proc]; rec != nil && rec.Said > 0 {
-		rec.Said--
-		w.saveAgents()
-	}
-}
-
-// TakeDelivered reports whether a prompt hook at at from the agent
-// process proc ("pid:starttime") is a message repose posted to its inbox
-// (`repose say`, and later the relay) rather than a prompt someone typed.
-// Claude Code's UserPromptSubmit for such a message carries the raw text
-// and nothing that says where it came from (measured on 2.1.332), so the
-// registry remembers the delivery instead. Each delivery answers true
-// once, and only within DeliveredWithin of it. The notification hold's
-// presence (ENG-257, I-1272) counts a windowless prompt only when this is
-// false.
-func (w *Watcher) TakeDelivered(proc string, at time.Time) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	r := w.agents[proc]
-	if r == nil || r.Said == 0 {
-		return false
-	}
-	// A busy session reads the message at its next tool round, which may
-	// be minutes away: the mark holds while the turn works, and its Stop
-	// clears an unused one after DeliveredSettle (RecordAgentHook). An
-	// idle session takes it within a second, so there DeliveredWithin
-	// is the bound (cr-presence F4). DeliveredBusyMax caps a turn that
-	// never ends.
-	limit := DeliveredWithin
-	if r.state == StateWorking {
-		limit = DeliveredBusyMax
-	}
-	if at.Sub(r.SaidAt) > limit {
-		r.Said = 0
-		w.saveAgents()
-		return false
-	}
-	r.Said--
-	w.saveAgents()
-	return true
 }

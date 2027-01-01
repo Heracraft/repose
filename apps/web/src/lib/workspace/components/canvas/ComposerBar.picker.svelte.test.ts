@@ -270,4 +270,28 @@ describe('ComposerBar model picker & Antigravity icon', () => {
 
 		unmount(comp);
 	});
+
+	// Two composers side by side line up only when neither has anything under its box (I-2756).
+	it('ends at the composer box in a worktree with an open pull request', () => {
+		const path = '/home/dev/app-login';
+		mockStore.activeWorktreePath = path;
+		mockStore.gitBranches = {
+			is_git_repo: true,
+			worktree: path,
+			current_branch: 'login',
+			default_branch: 'main',
+			branches: [],
+			worktrees: [{ path, name: 'app-login', branch: 'login', is_primary: false, dirty_count: 0 }],
+			pr: { number: 12, title: '', url: 'https://github.com/o/r/pull/12', state: 'OPEN' }
+		};
+		const comp = mount(ComposerBar, { target });
+		flushSync();
+		const box = target.querySelector('.composer-box');
+		expect(box).not.toBeNull();
+		expect(box?.nextElementSibling).toBeNull();
+		expect(box?.parentElement?.nextElementSibling ?? null).toBeNull();
+		unmount(comp);
+		mockStore.activeWorktreePath = undefined;
+		mockStore.gitBranches = undefined;
+	});
 });

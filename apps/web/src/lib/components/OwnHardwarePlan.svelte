@@ -20,6 +20,7 @@
 		plan,
 		current = false,
 		trialDays = 0,
+		note,
 		action,
 		variant = 'app',
 		level = 2,
@@ -30,6 +31,8 @@
 		current?: boolean;
 		/** Free trial days before the first host joins, shown inside the card on /billing. */
 		trialDays?: number;
+		/** Optional note shown under the description (for example, what happens at renewal on a switch). */
+		note?: string;
 		action?: Snippet<[PlanFigures]>;
 		variant?: 'public' | 'app';
 		level?: 2 | 3;
@@ -51,7 +54,9 @@
 		<p class="o-what">
 			Any number of Linux x86 machines or Mac minis you own. Included in Solo, Plus and Pro.
 		</p>
-		{#if trialDays > 0 && variant === 'app'}
+		{#if note && variant === 'app'}
+			<p class="o-trial" data-testid="own-note">{note}</p>
+		{:else if trialDays > 0 && variant === 'app'}
 			<p class="o-trial" data-testid="own-trial">
 				{trialDays} days free, no card.
 				<a href={resolve('/hosts')} class="hk-link">Add a host</a>

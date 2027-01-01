@@ -50,9 +50,18 @@ interface BatchCall {
 	thread_ids: string[];
 }
 
+interface SuggestCall {
+	slug: string;
+	active_thread_id?: string;
+	candidate_ids: string[];
+}
+
 interface Harness {
 	webURL: string;
 	batchCalls: BatchCall[];
+	suggestCalls: SuggestCall[];
+	/** Holds the next Suggest done answers until the returned function runs. */
+	holdSuggest: () => () => void;
 	close: () => Promise<void>;
 }
 
@@ -164,10 +173,23 @@ async function startHarness(): Promise<Harness> {
 			settled: true,
 			bucket: 'settled',
 			updated_at: iso(4 * day)
+		}),
+		mkThread('thr-fresh-10', 'Landing hero copy pass', {
+			updated_at: iso(1 * day)
+		}),
+		mkThread('thr-fresh-11', 'Rotate staging TLS certificate', {
+			agent: 'codex',
+			updated_at: iso(2 * 60 * 60_000)
 		})
 	];
 
 	const batchCalls: BatchCall[] = [];
+	const suggestCalls: SuggestCall[] = [];
+	let suggestGate: Promise<void> | null = null;
+	const suggestReasons: Record<string, string> = {
+		'thr-old-5': 'The metadata PR merged and the last turn says the audit is complete.',
+		'thr-fresh-10': 'You approved the copy and nothing is left to change.'
+	};
 
 	const sendJSON = (
 		req: IncomingMessage,
@@ -331,6 +353,21 @@ async function startHarness(): Promise<Harness> {
 				sendJSON(req, res, 200, { succeeded });
 				return;
 			}
+			if (sub === `machines/${slug}/threads/suggest-done` && req.method === 'POST') {
+				const raw = await readBody(req);
+				const payload = JSON.parse(raw || '{}') as {
+					active_thread_id?: string;
+					candidate_ids?: string[];
+				};
+				const ids = Array.isArray(payload.candidate_ids) ? payload.candidate_ids : [];
+				suggestCalls.push({ slug, active_thread_id: payload.active_thread_id, candidate_ids: ids });
+				if (suggestGate) await suggestGate;
+				const suggestions = ids
+					.filter((id) => suggestReasons[id])
+					.map((id) => ({ id, reason: suggestReasons[id] }));
+				sendJSON(req, res, 200, { suggestions, scanned: ids.length, duration_ms: 1800 });
+				return;
+			}
 			const thMatch = sub.match(/^(?:machines\/[^/]+\/)?threads\/([^/]+)$/);
 			if (thMatch && req.method === 'GET') {
 				const found = kanaliThreads.find((t) => t.id === thMatch[1]);
@@ -401,6 +438,15 @@ async function startHarness(): Promise<Harness> {
 	return {
 		webURL,
 		batchCalls,
+		suggestCalls,
+		holdSuggest: () => {
+			let release: () => void = () => {};
+			suggestGate = new Promise<void>((resolve) => (release = resolve));
+			return () => {
+				suggestGate = null;
+				release();
+			};
+		},
 		close: async () => {
 			try {
 				if (webChild.pid) process.kill(-webChild.pid, 'SIGTERM');
@@ -436,7 +482,7 @@ async function setTheme(page: Page, theme: 'dark' | 'light'): Promise<void> {
 test('Workspace bulk thread selection passes interactions, batch API, and visual audits across themes and viewports', async ({
 	browser
 }) => {
-	test.setTimeout(90_000);
+	test.setTimeout(180_000);
 	const harness = await startHarness();
 	if (CAPTURE_DIR) fs.mkdirSync(CAPTURE_DIR, { recursive: true });
 
@@ -460,8 +506,23 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 			await page.getByRole('menuitemcheckbox', { name: 'Select threads' }).click();
 			await expect(page.getByTestId('ws-bulk-strip')).toBeVisible();
 
+			if (CAPTURE_DIR) {
+				await page.screenshot({ path: path.join(CAPTURE_DIR, `desktop-1440-${theme}-strip.png`) });
+			}
+
+			// Pick opens one menu under the button; the strip stays one row.
+			await page.getByTestId('ws-bulk-pick').click();
+			await expect(page.getByTestId('ws-context-menu')).toBeVisible();
+			await expect(page.getByTestId('ctx-pick-suggest')).toBeVisible();
+			await page.waitForTimeout(160);
+			if (CAPTURE_DIR) {
+				await page.screenshot({ path: path.join(CAPTURE_DIR, `desktop-1440-${theme}-pick-menu.png`) });
+			}
+			const auditMenu = await auditWorkspaceVisualHealth(page, { rootSelector: '.ws-root' });
+			expect(auditMenu, `desktop ${theme} pick menu visual audit`).toEqual([]);
+
 			// Idle > 3d sweep checks only the 4 old unpinned non-working non-active threads.
-			await page.locator('[data-sweep="idle"]').click();
+			await page.getByTestId('ctx-pick-idle').click();
 			await page.waitForTimeout(220);
 			await expect(page.getByTestId('ws-bulk-strip')).toContainText('4 selected');
 			await expect(page.getByTestId('ws-bulk-bar')).toBeVisible();
@@ -499,6 +560,40 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 			await expect(page.getByTestId('ws-confirm-delete-threads')).toBeHidden();
 			await page.keyboard.press('Escape');
 			await expect(page.getByTestId('ws-bulk-strip')).toHaveCount(0);
+
+			// Suggest done: Checking while it waits, then the named rows checked with reasons.
+			await page.getByRole('button', { name: 'View options' }).click();
+			await page.getByRole('menuitemcheckbox', { name: 'Select threads' }).click();
+			const release = harness.holdSuggest();
+			await page.getByTestId('ws-bulk-pick').click();
+			await page.getByTestId('ctx-pick-suggest').click();
+			await expect(page.getByTestId('ws-bulk-pick')).toHaveAttribute('aria-busy', 'true');
+			await page.mouse.move(800, 760);
+			await page.waitForTimeout(400);
+			if (CAPTURE_DIR) {
+				await page.screenshot({ path: path.join(CAPTURE_DIR, `desktop-1440-${theme}-checking.png`) });
+			}
+			await page.getByTestId('ws-bulk-pick').click();
+			await expect(page.getByTestId('ctx-pick-stop')).toBeVisible();
+			await page.keyboard.press('Escape');
+			await expect(page.getByTestId('ws-context-menu')).toHaveCount(0);
+			release();
+			await expect(page.locator('[data-testid="ws-bulk-reason"]')).toHaveCount(2);
+			await expect(page.locator('.rail-thread[aria-pressed="true"]')).toHaveCount(2);
+			const asked = harness.suggestCalls.at(-1)!;
+			expect(asked.slug).toBe('kanali');
+			expect(asked.candidate_ids).not.toContain('thr-active-1');
+			expect(asked.candidate_ids).not.toContain('thr-pin-2');
+			expect(asked.candidate_ids).not.toContain('thr-done-8');
+			await page.waitForTimeout(200);
+			if (CAPTURE_DIR) {
+				await page.screenshot({ path: path.join(CAPTURE_DIR, `desktop-1440-${theme}-reasons.png`) });
+			}
+			const auditReasons = await auditWorkspaceVisualHealth(page, { rootSelector: '.ws-root' });
+			expect(auditReasons, `desktop ${theme} suggest done visual audit`).toEqual([]);
+			await page.keyboard.press('Escape');
+			await expect(page.getByTestId('ws-bulk-strip')).toHaveCount(0);
+			await expect(page.locator('[data-testid="ws-bulk-reason"]')).toHaveCount(0);
 		}
 
 		// End-to-end batch Mark done + Undo + Delete via real POST /threads/batch.
@@ -521,7 +616,8 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 		// Enter Select mode, sweep All Done, delete via single ConfirmDialog.
 		await page.getByRole('button', { name: 'View options' }).click();
 		await page.getByRole('menuitemcheckbox', { name: 'Select threads' }).click();
-		await page.locator('[data-sweep="done"]').click();
+		await page.getByTestId('ws-bulk-pick').click();
+		await page.getByTestId('ctx-pick-done').click();
 		await expect(page.getByTestId('ws-bulk-strip')).toContainText('2 selected');
 		await page.locator('[data-bulk-action="delete"]').click();
 		await page.getByTestId('ws-confirm-delete-threads').getByRole('button', { name: 'Delete' }).click();
@@ -591,10 +687,18 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 
 		for (const theme of ['dark', 'light'] as const) {
 			await setTheme(mPage, theme);
+			// /workspace may reopen the last thread after the inbox first shows.
+			if (await backBtn.isVisible().catch(() => false)) await backBtn.click();
 			await scopeBtn.click();
 			await mPage.getByTestId('mob-menu-select').click();
 			await expect(mPage.getByTestId('ws-bulk-strip')).toBeVisible();
-			await mPage.locator('[data-sweep="idle"]').click();
+			await mPage.getByTestId('ws-bulk-pick').click();
+			await expect(mPage.getByTestId('ctx-pick-idle')).toBeVisible();
+			await mPage.waitForTimeout(160);
+			if (CAPTURE_DIR) {
+				await mPage.screenshot({ path: path.join(CAPTURE_DIR, `mobile-390-${theme}-pick-menu.png`) });
+			}
+			await mPage.getByTestId('ctx-pick-idle').click();
 			await mPage.waitForTimeout(220);
 			await expect(mPage.getByTestId('ws-bulk-bar')).toBeVisible();
 			await expect(mPage.locator('.ws-bulk-check, .ws-bulk-box, input[type="checkbox"]')).toHaveCount(0);
@@ -604,6 +708,26 @@ test('Workspace bulk thread selection passes interactions, batch API, and visual
 			}
 			const auditMobile = await auditWorkspaceVisualHealth(mPage, { rootSelector: '.ws-root' });
 			expect(auditMobile, `mobile ${theme} select visual audit`).toEqual([]);
+
+			// Suggest done on a phone: the reason takes the line under the title.
+			await mPage.getByTestId('ws-bulk-pick').click();
+			await mPage.getByTestId('ctx-pick-clear').click();
+			const mRelease = harness.holdSuggest();
+			await mPage.getByTestId('ws-bulk-pick').click();
+			await mPage.getByTestId('ctx-pick-suggest').click();
+			await expect(mPage.getByTestId('ws-bulk-pick')).toHaveAttribute('aria-busy', 'true');
+			await mPage.waitForTimeout(400);
+			if (CAPTURE_DIR) {
+				await mPage.screenshot({ path: path.join(CAPTURE_DIR, `mobile-390-${theme}-checking.png`) });
+			}
+			mRelease();
+			await expect(mPage.locator('[data-testid="ws-bulk-reason"]')).toHaveCount(2);
+			await mPage.waitForTimeout(200);
+			if (CAPTURE_DIR) {
+				await mPage.screenshot({ path: path.join(CAPTURE_DIR, `mobile-390-${theme}-reasons.png`) });
+			}
+			const auditMobileReasons = await auditWorkspaceVisualHealth(mPage, { rootSelector: '.ws-root' });
+			expect(auditMobileReasons, `mobile ${theme} suggest done visual audit`).toEqual([]);
 
 			await mPage.getByRole('button', { name: 'Cancel', exact: true }).click();
 			await expect(mPage.getByTestId('ws-bulk-strip')).toHaveCount(0);

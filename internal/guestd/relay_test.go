@@ -255,9 +255,6 @@ func TestRelayToAnInbox(t *testing.T) {
 	if len(froms) != 2 || froms[0] == froms[1] || !strings.HasPrefix(froms[0], "uds:/run/repose/say-") {
 		t.Fatalf("froms = %q, want two distinct per-message addresses", froms)
 	}
-	if !h.srv.watcher.TakeDelivered(desktop, h.srv.now()) {
-		t.Fatal("the relay's delivery did not set say's mark, so its prompt would count as presence")
-	}
 	h.srv.onAgentHook(hooks.AgentHook{Agent: "claude", Kind: "prompt", Proc: desktop})
 	h.srv.onAgentHook(hooks.AgentHook{Agent: "claude", Kind: "completed", Proc: desktop, Summary: "looks fine"})
 	resp, err = c.Post("http://guestd/relay/wait", "application/json", strings.NewReader(`{"timeout_s":2}`))

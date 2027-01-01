@@ -1141,7 +1141,9 @@ func (m *Manager) parkGuest(ctx context.Context, id, reason string, wall time.Ti
 	err = fz.Snapshot(sctx, sock, m.snapDir(id))
 	scancel()
 	if err != nil {
-		m.saveFailed(ctx)
+		if !isGPUActiveSaveErr(err) {
+			m.saveFailed(ctx)
+		}
 		if !m.resumeAfterFailedSnapshot(context.WithoutCancel(ctx), g, sock, wall) {
 			if m.endIfVMEnded(context.WithoutCancel(ctx), g, sock) {
 				// The VM is gone, so nothing writes into the image: the
@@ -1930,7 +1932,9 @@ func (m *Manager) reparkPaused(ctx context.Context, g *state.Guest, rec *park.Re
 	err = fz.Snapshot(sctx, sock, m.snapDir(id))
 	scancel()
 	if err != nil {
-		m.saveFailed(ctx)
+		if !isGPUActiveSaveErr(err) {
+			m.saveFailed(ctx)
+		}
 		m.log(g).Warn("snapshot after a park cut short failed", "event", "guest_unpark", "err", err.Error())
 		return false
 	}

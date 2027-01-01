@@ -395,6 +395,8 @@ func kindOf(req *guestdv1.Request) string {
 		return "StageWorkspaceBinary"
 	case *guestdv1.Request_SwapWorkspaceBinary:
 		return "SwapWorkspaceBinary"
+	case *guestdv1.Request_SetHostPorts:
+		return "SetHostPorts"
 	}
 	return "unknown"
 }
@@ -851,6 +853,8 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		ok.Result = &guestdv1.Response_TriggerRun{TriggerRun: &guestdv1.TriggerRunResult{
 			State: "working", Window: "t-" + r.RunTrigger.GetTrigger(),
 		}}
+	case *guestdv1.Request_SetHostPorts:
+		// Reconciled host-localhost port forwards (DECISIONS I-2810).
 	default:
 		return fail("invalid_argument", "unknown request")
 	}

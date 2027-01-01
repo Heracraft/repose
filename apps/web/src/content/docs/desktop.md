@@ -25,7 +25,7 @@ In hosted Web Workspace on macOS and x86-64 Linux, a dismissible card in the top
 
 ## Sign in
 
-If you already ran `repose login`, you are signed in as soon as the app opens. Otherwise, sign in inside the app; your browser opens to approve the login and your system keychain stores the token.
+If you have run `repose login`, you are signed in when you open Repose. Otherwise, click **Sign in with browser** to sign in through your browser and save your login in your system keychain. You sign in to the CLI at the same time.
 
 ## What Desktop adds
 

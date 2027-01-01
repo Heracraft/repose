@@ -47,6 +47,12 @@ func main() {
 		loginSocket       = flag.String("agent-login-tmux-socket", "", "Name of the private tmux server for agent logins (tmux -L; defaults to repose-agent-login, or to a name derived from --isolate-dir)")
 		demo              = flag.Bool("demo", true, "Enable multi-machine demo fleet overlay alongside real local machine data")
 		mode              = flag.String("mode", "local", "Workspace mode reported by /api/v1/health (local or hosted)")
+		voiceHexURL       = flag.String("voice-hex-url", os.Getenv("REPOSE_VOICE_HEX_URL"), "Optional Hex local API base URL for host GPU speech-to-text (env: REPOSE_VOICE_HEX_URL)")
+		voiceHexToken     = flag.String("voice-hex-token", os.Getenv("REPOSE_VOICE_HEX_TOKEN"), "Optional bearer token for Hex local API (env: REPOSE_VOICE_HEX_TOKEN)")
+		voiceHexDiscovery = flag.String("voice-hex-discovery", os.Getenv("REPOSE_VOICE_HEX_DISCOVERY"), "Optional path to Hex local-api.json discovery file (env: REPOSE_VOICE_HEX_DISCOVERY)")
+		voiceModel        = flag.String("voice-model", os.Getenv("REPOSE_VOICE_MODEL"), "Hex speech model id (default parakeet_unified_en; env: REPOSE_VOICE_MODEL)")
+		voiceLanguage     = flag.String("voice-language", os.Getenv("REPOSE_VOICE_LANGUAGE"), "Hex speech language code (default en; env: REPOSE_VOICE_LANGUAGE)")
+		voiceHostLabel    = flag.String("voice-host-label", os.Getenv("REPOSE_VOICE_HOST_LABEL"), "Short label for the backing GPU host (env: REPOSE_VOICE_HOST_LABEL)")
 		showVersion       = flag.Bool("version", false, "Print version and exit")
 		selfcheck         = flag.Bool("selfcheck", false, "Validate flags and server initialization without binding sockets or mutating disk")
 	)
@@ -248,6 +254,14 @@ func main() {
 		WakeSocket:           wakeSocket,
 		HoldBin:              holdBin,
 		HoldDir:              holdDir,
+		Voice: workspace.VoiceConfig{
+			HexURL:           *voiceHexURL,
+			HexToken:         *voiceHexToken,
+			HexDiscoveryFile: *voiceHexDiscovery,
+			Model:            *voiceModel,
+			Language:         *voiceLanguage,
+			HostLabel:        *voiceHostLabel,
+		},
 		GoalCommand:          goalCommandFor(loginSource.MachineSocket, goalSocketPath(fdListener, *socketPath), *addr),
 	})
 

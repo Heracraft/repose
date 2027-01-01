@@ -46,6 +46,7 @@ An agent can ask for a narrow scope instead of a preset: comma-joined `service:r
 
 Run `repose-mcp status --json` on a machine to see each service's optional resource format.
 
+- Regional services with no other resource (`ec2`, `elb`, `cloudwatch`, `bedrock`, `apigateway`, `autoscaling`, `batch`, `elasticache`, `glue`, `ses`, `xray`, `accessanalyzer`, `quotas`) take an optional AWS region as the resource, like `ec2:edit:eu-central-1`. Omit the region to cover all regions; name one region to limit the grant to that region.
 - An agent asks for `s3` to reach a bucket's objects and for `s3config`, on a whole bucket, to reach its settings. With `s3config:read:my-bucket` it reads the settings and the bucket policy and lists object names, which is what `terraform plan` reads for a bucket.
 - With `s3config:edit` an agent changes lifecycle rules, versioning and tags. With a lifecycle rule it can delete every object in the bucket. To change a bucket's policy, ACL, public access block, ownership, default encryption, CORS, website, replication, logging or notifications, an agent needs `editor`.
 - `secretsmanager:read` inspects secret metadata under `ReadOnlyAccess`; `secretsmanager:edit` reads and updates secret values under `PowerUserAccess` and omits `DeleteSecret`.

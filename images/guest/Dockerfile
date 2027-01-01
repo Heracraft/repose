@@ -103,8 +103,14 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
     apt-get install -y --no-install-recommends \
       docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin \
       nodejs gh cloudflared mise && \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
+      apt-get install -y --no-install-recommends \
+        mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri libegl1 libgbm1 libdrm2; \
+    fi && \
     getent group docker | grep -q ':999:' && \
-    usermod -aG sudo,wheel,docker,kvm dev
+    getent group render >/dev/null || groupadd --system render; \
+    getent group video >/dev/null || groupadd --system video; \
+    usermod -aG sudo,wheel,docker,kvm,render,video dev
 
 # Go from go.dev (noble's is 1.22), uv and starship from their releases.
 RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -C /usr/local -xz && \
@@ -141,6 +147,12 @@ COPY rootfs/ /
 COPY terminfo/ghostty.terminfo /tmp/ghostty.terminfo
 RUN tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo && rm -f /tmp/ghostty.terminfo
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
+COPY patches/virtgpu-vram-16k-align.patch patches/mesa-gfxstream-3ext.patch /usr/local/share/repose/patches/
+COPY scripts/build-virtgpu-arm64.sh scripts/build-mesa-gfxstream-arm64.sh /tmp/
+RUN if [ "${TARGETARCH}" = "arm64" ]; then \
+      bash /tmp/build-virtgpu-arm64.sh /usr/local/share/repose/patches/virtgpu-vram-16k-align.patch && \
+      bash /tmp/build-mesa-gfxstream-arm64.sh /usr/local/share/repose/patches/mesa-gfxstream-3ext.patch; \
+    fi && rm -f /tmp/build-virtgpu-arm64.sh /tmp/build-mesa-gfxstream-arm64.sh
 COPY scripts/configure.sh scripts/agent-files.sh /tmp/
 RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh /tmp/agent-files.sh
 

@@ -261,7 +261,6 @@ type row struct {
 	gchat       *string
 	gchatBroken *time.Time
 	notifyEmail bool
-	holdSecs    int // the user's own hold, 0 for off (I-1282)
 	userID      uuid.UUID
 	eventTS     time.Time
 	projectID   uuid.UUID
@@ -303,7 +302,7 @@ func (o *Outbox) pass(ctx context.Context) (int, error) {
 	var rows []row
 	err := db.InTx(ctx, o.pool, func(tx db.Tx) error {
 		// An event names its project, or (0007, I-269) only its user.
-		rs, err := tx.Query(ctx, `select o.event_id, o.channel, o.attempts, e.kind, e.agent, e.tmux_window, e.summary, e.ts, coalesce(p.slug, ''), u.id, u.email, u.ntfy_url, u.gchat_url, u.gchat_broken_at, u.notify_email, u.notify_hold_seconds, coalesce(p.id, '00000000-0000-0000-0000-000000000000'::uuid), q.id, q.state, q.options, q.expires_at, q.secret_name, e.link_url, e.link_label, e.delivered ->> o.channel, u.tz, q.grant_scope, (select c.kind from connectors c where c.id = q.grant_connector_id)
+		rs, err := tx.Query(ctx, `select o.event_id, o.channel, o.attempts, e.kind, e.agent, e.tmux_window, e.summary, e.ts, coalesce(p.slug, ''), u.id, u.email, u.ntfy_url, u.gchat_url, u.gchat_broken_at, u.notify_email, coalesce(p.id, '00000000-0000-0000-0000-000000000000'::uuid), q.id, q.state, q.options, q.expires_at, q.secret_name, e.link_url, e.link_label, e.delivered ->> o.channel, u.tz, q.grant_scope, (select c.kind from connectors c where c.id = q.grant_connector_id)
 			from events_outbox o join events e on e.id = o.event_id left join projects p on p.id = e.project_id join users u on u.id = coalesce(p.user_id, e.user_id)
 			left join questions q on q.event_id = e.id
 			where o.next_at <= $1 and not (o.event_id::text || '/' || o.channel = any($2::text[]))
@@ -314,7 +313,7 @@ func (o *Outbox) pass(ctx context.Context) (int, error) {
 		defer rs.Close()
 		for rs.Next() {
 			var r row
-			if err := rs.Scan(&r.eventID, &r.channel, &r.attempts, &r.kind, &r.agent, &r.window, &r.summary, &r.eventTS, &r.slug, &r.userID, &r.email, &r.ntfy, &r.gchat, &r.gchatBroken, &r.notifyEmail, &r.holdSecs, &r.projectID, &r.questionID, &r.qState, &r.options, &r.expires, &r.secret, &r.linkURL, &r.linkLabel, &r.delivered, &r.tz, &r.grantScope, &r.grantKind); err != nil {
+			if err := rs.Scan(&r.eventID, &r.channel, &r.attempts, &r.kind, &r.agent, &r.window, &r.summary, &r.eventTS, &r.slug, &r.userID, &r.email, &r.ntfy, &r.gchat, &r.gchatBroken, &r.notifyEmail, &r.projectID, &r.questionID, &r.qState, &r.options, &r.expires, &r.secret, &r.linkURL, &r.linkLabel, &r.delivered, &r.tz, &r.grantScope, &r.grantKind); err != nil {
 				return err
 			}
 			rows = append(rows, r)
@@ -443,9 +442,9 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		_, _ = o.pool.Exec(ctx, "delete from events_outbox where event_id = $1 and channel = $2", r.eventID, r.channel) // best effort; it is re-picked and dropped again otherwise
 		return
 	}
-	// A row whose news is over is dropped on every channel, held or not:
-	// a question card whose question closed while it waited would show
-	// buttons that answer nothing (I-689, I-692).
+	// A row whose news is over is dropped on every channel: a question card
+	// whose question closed while it waited would show buttons that answer
+	// nothing (I-692).
 	if agentKinds[r.kind] && r.projectID != uuid.Nil {
 		if over, err := o.resolved(ctx, r); err != nil {
 			o.log.Error("outbox resolved check", "event", "notify_fail", "channel", r.channel, "kind", r.kind, "err", err.Error())
@@ -453,23 +452,6 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		} else if over {
 			o.drop(ctx, r)
 			return
-		}
-		now := o.Now()
-		hold := time.Duration(r.holdSecs) * time.Second
-		if until := r.eventTS.Add(hold); hold > 0 && heldKinds[r.kind] && now.Before(until) {
-			present, err := o.present(ctx, r.projectID, now)
-			if err != nil {
-				o.log.Error("outbox presence check", "event", "notify_fail", "channel", r.channel, "kind", r.kind, "err", err.Error())
-				return
-			}
-			if present {
-				next := now.Add(HoldStep)
-				if next.After(until) {
-					next = until
-				}
-				o.hold(ctx, r, next)
-				return
-			}
 		}
 	}
 	s := o.senders[r.channel]
@@ -606,74 +588,18 @@ func (o *Outbox) markBroken(ctx context.Context, userID uuid.UUID, gchatURL stri
 	o.log.Warn("notification channel refused", "event", "notify_fail", "channel", "gchat", "user_id", userID.String())
 }
 
-// agentKinds are what an agent reports to its owner (DECISIONS I-689): a
-// row of one of them is dropped when its news is over by the time it
-// would go. Platform and account kinds are never dropped or held.
+// agentKinds are what an agent reports to its owner: a row of one of them is
+// dropped when its news is over by the time it would go. Platform and account
+// kinds are never dropped.
 var agentKinds = map[string]bool{"agent_question": true, "agent_done": true, "agent_message": true, "error": true}
-
-// heldKinds are the agent kinds held while the owner is at the machine.
-// A question is not one of them (DECISIONS I-1242, amending I-689): an
-// agent stopped until the owner acts, and the hold stopped it for as long
-// as it ran. What is left is the reports, which can wait.
-var heldKinds = map[string]bool{"agent_done": true, "agent_message": true, "error": true}
-
-// The hold (DECISIONS I-689, shortened by I-1274): a row of a held kind
-// waits HoldStep at a time while the owner is present, for at most
-// MaxHold from its event. DefaultHold is MaxHold for a user who has not
-// set their own (I-1282); a user's own 0 turns the hold off.
-const (
-	HoldStep    = 30 * time.Second
-	MaxHold     = 2 * time.Minute
-	DefaultHold = MaxHold
-)
-
-// MaxHoldSeconds is the longest hold a user may set, which is the schema's
-// CHECK in 0045 and what the api and the CLI refuse past.
-const MaxHoldSeconds = 3600
-
-// Presence (I-1272). The owner is at the machine when the project's
-// latest sample is at most PresenceFresh old and that sample says
-// somebody typed in the guest's tmux within InputIdle. A guest that
-// reports no input time (one from before I-1272) falls back to
-// FallbackPresent: a tmux client or an SSH session, I-689's rule, which
-// counts an attached-but-idle session as presence.
-const (
-	PresenceFresh = 2 * time.Minute
-	InputIdle     = 5 * time.Minute
-)
-
-// present says the project's owner is at the machine now: the latest
-// sample is fresh and somebody typed in the guest's tmux within
-// InputIdle (I-1272). A sample with no last_input_at comes from a guest
-// or a host from before I-1272 and is read by I-689's rule instead.
-func (o *Outbox) present(ctx context.Context, projectID uuid.UUID, now time.Time) (bool, error) {
-	var ts time.Time
-	var lastInput *time.Time
-	var n int
-	err := o.pool.QueryRow(ctx, "select ts, last_input_at, tmux_clients + ssh_sessions from meter_samples where project_id = $1 order by ts desc limit 1", projectID).Scan(&ts, &lastInput, &n)
-	if db.IsNoRows(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if now.Sub(ts) > PresenceFresh {
-		return false, nil
-	}
-	if lastInput == nil {
-		return n > 0, nil // I-689's rule, for a guest that reports no input time
-	}
-	return now.Sub(*lastInput) <= InputIdle, nil
-}
 
 // resolved says what a row reports is over: its question is no longer
 // pending (answered anywhere, withdrawn, expired). It reads the
 // question's state now, not at pick time: a row can wait on its lane
-// behind slow sends, and the question may close meanwhile (I-689).
+// behind slow sends, and the question may close meanwhile.
 //
-// A permission prompt (`needs_input`) notifies nobody since I-1744,
-// which supersedes I-1278's rule for it; pass removes a row an older api
-// queued for one before it gets here.
+// A permission prompt (`needs_input`) notifies nobody since I-1744;
+// pass removes a row an older api queued for one before it gets here.
 func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 	switch r.kind {
 	case "agent_question":
@@ -690,25 +616,6 @@ func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 	return false, nil
 }
 
-// hold moves a row's next_at on without counting an attempt and records
-// "held" on the event.
-func (o *Outbox) hold(ctx context.Context, r row, next time.Time) {
-	_ = db.InTx(ctx, o.pool, func(tx db.Tx) error { // best effort: the row's next_at already moved a minute on
-		if _, err := tx.Exec(ctx, "update events_outbox set next_at = $3 where event_id = $1 and channel = $2", r.eventID, r.channel, next); err != nil {
-			return err
-		}
-		if r.delivered != nil && *r.delivered == DeliveredHeld {
-			return nil
-		}
-		_, err := tx.Exec(ctx, "update events set delivered = delivered || jsonb_build_object($2::text, $3::text) where id = $1", r.eventID, r.channel, DeliveredHeld)
-		return err
-	})
-	if r.delivered == nil || *r.delivered != DeliveredHeld {
-		o.m.NotifyTotal.WithLabelValues(r.channel, "held").Inc()
-		o.log.Info("notification held", "event", "notify_hold", "channel", r.channel, "kind", r.kind)
-	}
-}
-
 // drop deletes a row whose news is over and records "dropped: resolved".
 func (o *Outbox) drop(ctx context.Context, r row) {
 	o.m.NotifyTotal.WithLabelValues(r.channel, "dropped").Inc()
@@ -722,12 +629,9 @@ func (o *Outbox) drop(ctx context.Context, r row) {
 	})
 }
 
-// The delivered values of the hold (DECISIONS I-689), beside a send time,
-// "error: <why>" and "failed: <why>".
-const (
-	DeliveredHeld    = "held"
-	DeliveredDropped = "dropped: resolved"
-)
+// DeliveredDropped records a queued row dropped because its question closed
+// before delivery, beside a send time, "error: <why>" and "failed: <why>".
+const DeliveredDropped = "dropped: resolved"
 
 func (o *Outbox) mark(ctx context.Context, r row, err error, permanent bool) {
 	now := o.Now()

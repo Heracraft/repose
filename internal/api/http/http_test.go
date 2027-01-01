@@ -118,6 +118,7 @@ func newEnvOpts(t *testing.T, limits *httpapi.RateLimits, tweak func(*httpapi.De
 		Triggers:    h.Triggers,
 		Connectors:  h.Connectors,
 		HostUpdates: h.HostUpdates,
+		Voice:       h.Voice,
 		Tokens:      e.tokens,
 		Resting:     h.Resting,
 		// hooks.test keeps the URLs in these tests short and names the

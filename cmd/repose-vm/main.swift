@@ -78,6 +78,17 @@ struct Spec: Codable {
   var diskCache = "automatic"
   var diskSync = "full"
   var shares: [Share] = []
+  // Opt-in Apple Silicon Vulkan 1.4 GPU passthrough (DECISIONS I-2808).
+  // Off by default; proportional SHM BAR (4 GiB on <=16 GB RAM, 8 GiB on 24 GB+).
+  var gpu = false
+  var gpuShmMiB: UInt64 = 0
+  var gpuLibDir = ""
+}
+
+func defaultGPUShmMiB() -> UInt64 {
+  let hostRAM = ProcessInfo.processInfo.physicalMemory
+  let sixteenGiB: UInt64 = 16 * 1024 * 1024 * 1024
+  return hostRAM <= sixteenGiB ? 4096 : 8192
 }
 
 // A shared directory: hostd names it in a share-dir file beside the
@@ -154,6 +165,9 @@ func parse(_ a: [String], into s: inout Spec, restore: inout String?) {
     case "--park-dir": s.parkDir = next()
     case "--disk-cache": s.diskCache = next()
     case "--disk-sync": s.diskSync = next()
+    case "--gpu": s.gpu = true
+    case "--gpu-shm-mib": s.gpuShmMiB = UInt64(next()) ?? 0
+    case "--gpu-lib-dir": s.gpuLibDir = next()
     case "cloud-hypervisor": break  // argv[0] as hostd renders it, when passed through
     default: die("unknown argument \(f)")
     }
@@ -180,6 +194,7 @@ if let dir = restoreDir {
   s2.parkDir = keep.parkDir
   s2.diskCache = keep.diskCache
   s2.diskSync = keep.diskSync
+  if !keep.gpuLibDir.isEmpty { s2.gpuLibDir = keep.gpuLibDir }
   spec = s2
   bootArgs = sv.args
   savedMachineID = sv.machineID
@@ -188,7 +203,7 @@ if let dir = restoreDir {
 func coreArgs(_ a: [String]) -> [String] {
   var out: [String] = []; var i = 0
   while i < a.count {
-    if ["--net-dir", "--net-mtu", "--park-dir", "--disk-cache", "--disk-sync"].contains(a[i]) { i += 2; continue }
+    if ["--net-dir", "--net-mtu", "--park-dir", "--disk-cache", "--disk-sync", "--gpu-lib-dir"].contains(a[i]) { i += 2; continue }
     out.append(a[i]); i += 1
   }
   return out
@@ -369,6 +384,30 @@ let consoleOut = Pipe(), consoleIn = Pipe()
 let consoleLock = NSLock()
 var consoleClients: [Int32] = []
 
+// Optional VirtIO-GPU controller attached only when --gpu is passed on
+// macOS 27+ (DECISIONS I-2808). Stored as AnyObject so main.swift compiles
+// cleanly against macOS 14/15 SDKs as well as macOS 27+.
+var gpuControllerObj: AnyObject? = nil
+
+func openDiskAttachment(_ d: Disk, cache: VZDiskImageCachingMode, sync: VZDiskImageSynchronizationMode) throws -> VZDiskImageStorageDeviceAttachment {
+  // Immediate --restore after a prior VM process exited can briefly race
+  // Virtualization.framework's APFS storage file lock release (~0.5 s settle).
+  let maxAttempts = (restoreDir != nil && !d.readOnly) ? 5 : 1
+  var lastErr: Error? = nil
+  for attempt in 1...maxAttempts {
+    do {
+      return try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: d.path), readOnly: d.readOnly,
+                                                    cachingMode: cache, synchronizationMode: sync)
+    } catch {
+      lastErr = error
+      if attempt < maxAttempts {
+        usleep(250_000)
+      }
+    }
+  }
+  throw lastErr!
+}
+
 func configuration() -> VZVirtualMachineConfiguration {
   let c = VZVirtualMachineConfiguration()
   let bl = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: spec.kernel))
@@ -382,8 +421,7 @@ func configuration() -> VZVirtualMachineConfiguration {
     c.storageDevices = try spec.disks.map { d in
       let cache: VZDiskImageCachingMode = d.readOnly ? .automatic : ["cached": .cached, "uncached": .uncached][spec.diskCache] ?? .automatic
       let sync: VZDiskImageSynchronizationMode = d.readOnly ? .full : ["fsync": .fsync, "none": .none][spec.diskSync] ?? .full
-      let a = try VZDiskImageStorageDeviceAttachment(url: URL(fileURLWithPath: d.path), readOnly: d.readOnly,
-                                                     cachingMode: cache, synchronizationMode: sync)
+      let a = try openDiskAttachment(d, cache: cache, sync: sync)
       return VZVirtioBlockDeviceConfiguration(attachment: a)
     }
   } catch { die("disk: \(error)") }
@@ -406,6 +444,20 @@ func configuration() -> VZVirtualMachineConfiguration {
     let fs = VZVirtioFileSystemDeviceConfiguration(tag: sh.tag)
     fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: sh.dir), readOnly: false))
     c.directorySharingDevices.append(fs)
+  }
+  if spec.gpu {
+    #if HAS_VZ_CUSTOM_VIRTIO_DEVICE
+    if #available(macOS 27.0, *) {
+      let shmMiB = spec.gpuShmMiB > 0 ? spec.gpuShmMiB : defaultGPUShmMiB()
+      let ctrl = ReposeVirtioGPUController(shmSizeMiB: shmMiB, gpuLibDir: spec.gpuLibDir)
+      gpuControllerObj = ctrl
+      c.customVirtioDevices.append(ctrl.makeConfiguration())
+    } else {
+      die("--gpu requires macOS 27 or later")
+    }
+    #else
+    die("--gpu requires a repose-vm binary built with the macOS 27 SDK")
+    #endif
   }
   do { try c.validate() } catch { die("config: \(error)") }
   return c
@@ -460,6 +512,14 @@ func pressPower() -> String? {
 // save writes the paused VM to dir: VZ's state file and the argv and
 // machine identifier a restore needs.
 func save(_ dir: String, _ done: @escaping (String?) -> Void) {
+  #if HAS_VZ_CUSTOM_VIRTIO_DEVICE
+  if #available(macOS 27.0, *), let ctrl = gpuControllerObj as? ReposeVirtioGPUController,
+     ctrl.hasActiveGPUMappings() {
+    say("event=save_refused reason=gpu_active")
+    done("gpu_active: an active GPU process holds mapped VRAM; stop it before freezing")
+    return
+  }
+  #endif
   do { try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
   catch { done("mkdir: \(error)"); return }
   let t = now()
@@ -627,12 +687,16 @@ func handleVsock(_ fd: Int32) {
   pump(gfd, fd, onEnd: end)
 }
 
-// Guest-initiated vsock port 5300 (connectors, DECISIONS I-1844, I-1940):
-// matches Cloud Hypervisor's hybrid vsock convention where a guest
-// connection to CID 2 port 5300 dials <vsockSocket>_5300 on the host.
+// Guest-initiated vsock port 5300 (connectors, DECISIONS I-1844, I-1940) and
+// port 5301 (opt-in Mac host-localhost port sharing, DECISIONS I-2810):
+// matches Cloud Hypervisor's hybrid vsock convention where a guest connection
+// to CID 2 port P dials <vsockSocket>_<P> on the host.
 let connectorVsockPort: UInt32 = 5300
+let hostPortVsockPort: UInt32 = 5301
 var connectorVsockListener: VZVirtioSocketListener?
-var connectorVsockDelegate: ConnectorVsockDelegate?
+var connectorVsockDelegate: UnixForwardVsockDelegate?
+var hostPortVsockListener: VZVirtioSocketListener?
+var hostPortVsockDelegate: UnixForwardVsockDelegate?
 
 func connectUnix(_ path: String) -> Int32 {
   let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -656,7 +720,7 @@ func connectUnix(_ path: String) -> Int32 {
   return fd
 }
 
-class ConnectorVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
+class UnixForwardVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
   let targetPath: String
   init(targetPath: String) { self.targetPath = targetPath }
 
@@ -678,7 +742,7 @@ class ConnectorVsockDelegate: NSObject, VZVirtioSocketListenerDelegate {
 func startConnectorVsock() {
   guard !spec.vsockSocket.isEmpty else { return }
   let target = spec.vsockSocket + "_\(connectorVsockPort)"
-  let del = ConnectorVsockDelegate(targetPath: target)
+  let del = UnixForwardVsockDelegate(targetPath: target)
   let ln = VZVirtioSocketListener()
   ln.delegate = del
   connectorVsockDelegate = del
@@ -686,6 +750,20 @@ func startConnectorVsock() {
   DispatchQueue.main.async {
     guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
     dev.setSocketListener(ln, forPort: connectorVsockPort)
+  }
+}
+
+func startHostPortVsock() {
+  guard !spec.vsockSocket.isEmpty else { return }
+  let target = spec.vsockSocket + "_\(hostPortVsockPort)"
+  let del = UnixForwardVsockDelegate(targetPath: target)
+  let ln = VZVirtioSocketListener()
+  ln.delegate = del
+  hostPortVsockDelegate = del
+  hostPortVsockListener = ln
+  DispatchQueue.main.async {
+    guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
+    dev.setSocketListener(ln, forPort: hostPortVsockPort)
   }
 }
 
@@ -728,6 +806,7 @@ func startSockets() {
   if !spec.vsockSocket.isEmpty {
     acceptLoop(listenUnix(spec.vsockSocket), "vsock", handleVsock)
     startConnectorVsock()
+    startHostPortVsock()
   }
   acceptLoop(listenUnix(spec.apiSocket), "api", handleAPI)
 }
@@ -774,15 +853,34 @@ term.resume()
 
 startConsole()
 let t0 = now()
-say("event=launch pid=\(getpid()) restore=\(restoreDir != nil) cpus=\(vmConfig.cpuCount) mem_mib=\(spec.memMiB) net=\(spec.netDir.isEmpty ? "nat" : "switch") shares=\(spec.shares.count) disk=\(spec.diskCache)/\(spec.diskSync)")
+say("event=launch pid=\(getpid()) restore=\(restoreDir != nil) cpus=\(vmConfig.cpuCount) mem_mib=\(spec.memMiB) gpu=\(spec.gpu) net=\(spec.netDir.isEmpty ? "nat" : "switch") shares=\(spec.shares.count) disk=\(spec.diskCache)/\(spec.diskSync)")
 if let dir = restoreDir {
-  vm.restoreMachineStateFrom(url: URL(fileURLWithPath: dir + "/vz.state")) { e in
-    if let e = e { say("event=restore_error code=\((e as NSError).code) msg=\(jsonString(e.localizedDescription))"); exit(3) }
-    say(String(format: "event=restored s=%.3f", now() - t0))
-    // CH comes up paused after --restore and its API socket answers from
-    // then on; hostd resumes it.
-    startSockets()
+  let stateURL = URL(fileURLWithPath: dir + "/vz.state")
+  // macOS Virtualization.framework checks the APFS exclusive storage lock
+  // inside restoreMachineStateFrom; an immediate --restore after vmm.shutdown
+  // can hit VZErrorCode.invalidVirtualMachineConfiguration (code 2) while the
+  // exiting XPC helper releases the disk lock (~0.5 s, DECISIONS I-2808).
+  func attemptRestore(_ attempt: Int) {
+    vm.restoreMachineStateFrom(url: stateURL) { e in
+      if let e = e {
+        let ns = e as NSError
+        if ns.code == 2 && attempt < 6 {
+          say("event=restore_storage_retry attempt=\(attempt + 1) code=\(ns.code)")
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            attemptRestore(attempt + 1)
+          }
+          return
+        }
+        say("event=restore_error code=\(ns.code) msg=\(jsonString(e.localizedDescription))")
+        exit(3)
+      }
+      say(String(format: "event=restored s=%.3f", now() - t0))
+      // CH comes up paused after --restore and its API socket answers from
+      // then on; hostd resumes it.
+      startSockets()
+    }
   }
+  attemptRestore(0)
 } else {
   startSockets()
   vm.start { r in

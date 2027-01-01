@@ -608,10 +608,10 @@ Header sits lighter than its body at every nesting depth.
 						</div>
 						<div class="cg-comp-body">
 							<div class="cg-switch-row">
-								<span>Notify when away ({demoSwitchA ? 'On' : 'Off'})</span>
+								<span>Notifications ({demoSwitchA ? 'On' : 'Off'})</span>
 								<ToggleSwitch
 									checked={demoSwitchA}
-									ariaLabel="Notify when away"
+									ariaLabel="Notifications"
 									onchange={(v) => (demoSwitchA = v)}
 								/>
 							</div>

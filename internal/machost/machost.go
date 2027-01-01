@@ -51,6 +51,11 @@ const Bundle = "repose-host-darwin-arm64.tar.gz"
 // volumes and snapshots, which macOS does not ship (e2fsprogs, zstd).
 var BundleFiles = []string{"hostd", "repose-vm", "repose-hostd-update", "mke2fs", "e2fsck", "dumpe2fs", "debugfs", "zstd"}
 
+// BundleOptionalLibs are optional shared libraries packed under lib/ for
+// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808). Bundles
+// built without them remain valid and byte-for-byte unchanged.
+var BundleOptionalLibs = []string{"libgfxstream_backend.dylib", "libvulkan_kosmickrisp.dylib"}
+
 // Paths is the layout under a root; tests move the root.
 type Paths struct {
 	Root string
@@ -75,6 +80,9 @@ func (p Paths) Current() string { return p.j("current") }
 // Bin is a binary of the current version.
 func (p Paths) Bin(name string) string { return filepath.Join(p.Current(), "bin", name) }
 
+// Lib is a shared library of the current version (e.g. GPU dylibs, I-2808).
+func (p Paths) Lib(name string) string { return filepath.Join(p.Current(), "lib", name) }
+
 // State is hostd's --state: host.json, state.db, the join token before
 // the registration, hub.json.
 func (p Paths) State() string { return p.j("hostd") }
@@ -87,6 +95,7 @@ func (p Paths) Images() string      { return p.j("images") }
 func (p Paths) Snapshots() string   { return p.j("snapshots") }
 func (p Paths) Builds() string      { return p.j("builds") }
 func (p Paths) Base() string        { return p.j("base") }
+func (p Paths) Voice() string       { return p.j("voice") }
 func (p Paths) ControlSock() string { return p.j("hostd.sock") }
 func (p Paths) APICA() string       { return p.j("api-ca.pem") }
 func (p Paths) JoinToken() string   { return filepath.Join(p.State(), "join-token") }

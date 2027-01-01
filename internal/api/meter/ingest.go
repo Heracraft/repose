@@ -212,14 +212,6 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 		v := int64(min(g.GetBurstCpuNsDelta(), maxBurstNs))
 		burst = &v
 	}
-	// When somebody last typed in the guest (DECISIONS I-1272), which the
-	// notification hold reads. Null from a guestd or a hostd from before
-	// it, where the hold falls back to the session counts beside it.
-	var lastInput *time.Time
-	if u := sig.GetLastInputUnix(); u > 0 {
-		t := time.Unix(int64(u), 0).UTC()
-		lastInput = &t
-	}
 	// parked_waiting_since (DECISIONS I-1672): a machine parked on a Mac,
 	// waiting for its user's login. Kept only from a host an account owns
 	// (the subselect is null for a fleet host), so a fleet row never says
@@ -245,12 +237,12 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 		tier = &t
 	}
 	held := FreezeHeld(g)
-	batch.Queue(`insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, mem_rss, net_tx, net_rx, disk_alloc, disk_used, ssh_sessions, tmux_clients, agents, docker_containers, guestd_ok, cpu_pressure_us, host_cpu_wait_us, mem_used, root_used, root_size, resting, net_egress, burst_cpu_ns, last_input_at, parked_waiting_since, waits_for, resting_tier, freeze_held)
-			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
-				(select $26::timestamptz from hosts where id = $3 and owner_account_id is not null),
-				(select $27::text from hosts where id = $3 and owner_account_id is not null), $28, $29) on conflict do nothing`,
+	batch.Queue(`insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, mem_rss, net_tx, net_rx, disk_alloc, disk_used, ssh_sessions, tmux_clients, agents, docker_containers, guestd_ok, cpu_pressure_us, host_cpu_wait_us, mem_used, root_used, root_size, resting, net_egress, burst_cpu_ns, parked_waiting_since, waits_for, resting_tier, freeze_held)
+			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,
+				(select $25::timestamptz from hosts where id = $3 and owner_account_id is not null),
+				(select $26::text from hosts where id = $3 and owner_account_id is not null), $27, $28) on conflict do nothing`,
 		ts, pid, hostID, g.State, g.Class, int64(g.CpuNsDelta), int64(g.MemRssBytes), int64(g.NetTxBytesDelta), int64(g.NetRxBytesDelta), int64(g.DiskAllocBytes), int64(g.DiskUsedBytes),
-		int32(sig.SshSessions), int32(sig.TmuxClients), aj, int32(sig.DockerContainers), sig.GuestdOk, pressure, int64(min(g.HostCpuWaitUsDelta, maxPressureUs)), memUsed, rootUsed, rootSize, g.Resting, egress, burst, lastInput, parked, waits, tier, held)
+		int32(sig.SshSessions), int32(sig.TmuxClients), aj, int32(sig.DockerContainers), sig.GuestdOk, pressure, int64(min(g.HostCpuWaitUsDelta, maxPressureUs)), memUsed, rootUsed, rootSize, g.Resting, egress, burst, parked, waits, tier, held)
 	if tier != nil {
 		// The plan's memory leaves a frozen machine out (DECISIONS
 		// I-1934): the gate reads the tier from the row, set here from a

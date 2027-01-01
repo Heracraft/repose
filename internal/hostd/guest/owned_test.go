@@ -200,11 +200,9 @@ func TestOwnedStartNeedsRealFreeMemory(t *testing.T) {
 	o.createClass(gid2, "xl")
 }
 
-// Under a hypervisor (the Mac appliance), guests together boot with no
-// more vCPUs than the host has: on the M4, four guests of four vCPUs on
-// the appliance's eight hung every one of them (the lab, 2026-11-25
-// 23:49Z). The refusal names CPU, not memory; a stopped guest frees its
-// vCPUs (DECISIONS I-1640).
+// With --owned-max-vcpus, guests together boot with no more vCPUs than it
+// says. The refusal names CPU, not memory; a stopped guest frees its vCPUs
+// (DECISIONS I-1640, I-2821).
 const (
 	gid4 = "0192f0a4-4444-7000-8000-000000000004"
 	gid5 = "0192f0a5-5555-7000-8000-000000000005"

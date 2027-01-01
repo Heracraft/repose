@@ -42,6 +42,9 @@ type Config struct {
 	// its old name, read for a release; default_size wins over it.
 	DefaultSize  string `toml:"default_size"`
 	DefaultClass string `toml:"default_class"`
+	// DefaultGPU enables opt-in Apple Silicon GPU passthrough on new
+	// machines (DECISIONS I-2808). Off by default.
+	DefaultGPU   bool   `toml:"default_gpu"`
 	DefaultAgent string `toml:"default_agent"`
 	// Editor is what `repose code` opens when neither --editor nor
 	// $REPOSE_EDITOR names one: code, cursor, zed or claude (I-622, I-1606).
@@ -107,9 +110,19 @@ type LoginsConfig struct {
 
 // ProjectConfig is one [projects.NAME] table.
 type ProjectConfig struct {
+	GPU     *bool         `toml:"gpu"`
 	Logins  LoginsConfig  `toml:"logins"`
 	MCP     MCPConfig     `toml:"mcp"`
 	Forward ForwardConfig `toml:"forward"`
+}
+
+// projectGPU returns whether new machines for slug opt into Apple Silicon GPU
+// from config.toml ([projects.NAME] gpu overrides default_gpu, DECISIONS I-2808).
+func (c Config) projectGPU(slug string) bool {
+	if p, ok := c.Projects[slug]; ok && p.GPU != nil {
+		return *p.GPU
+	}
+	return c.DefaultGPU
 }
 
 // mcpForward is what the session helper forwards for the project named

@@ -148,6 +148,130 @@ func (f *Fake) setHostFreeze(w http.ResponseWriter, r *http.Request) *apiError {
 	return nil
 }
 
+// HostVoice is OwnedHost.voice (I-2819).
+type HostVoice struct {
+	State  string `json:"state"`
+	Choice string `json:"choice,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Ready  bool   `json:"ready"`
+}
+
+// SetOwnedHostVoice sets what an owned Mac host reports for voice dictation.
+func (f *Fake) SetOwnedHostVoice(name, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.Name == name {
+			h.Voice = &HostVoice{State: state, Model: "parakeet_unified_en", Ready: state == "on"}
+		}
+	}
+}
+
+// setHostVoice is PUT /v1/hosts/{id}/voice (I-2819).
+func (f *Fake) setHostVoice(w http.ResponseWriter, r *http.Request) *apiError {
+	h := f.accountOwnedHost(userFrom(r).ID, r.PathValue("id"))
+	if h == nil || h.State == "retired" || h.State == "lost" {
+		return notFound("host " + r.PathValue("id"))
+	}
+	var body struct {
+		Voice string `json:"voice"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return invalid("malformed body: %v", err)
+	}
+	if body.Voice != "on" && body.Voice != "off" {
+		return invalid("voice is on or off").withDetail(map[string]any{"reason": "voice"})
+	}
+	if h.State == "registering" {
+		return errf("conflict", "%s has not joined yet.", h.Name).withDetail(map[string]any{"reason": "host_not_registered"})
+	}
+	if h.Voice == nil {
+		return errf("conflict", "%s does not support host GPU voice dictation; enable it on an Apple Silicon Mac host.", h.Name).
+			withDetail(map[string]any{"reason": "voice_setting_unsupported"})
+	}
+	h.Voice.Choice = body.Voice
+	if body.Voice == "off" {
+		h.Voice.State = "off"
+		h.Voice.Ready = false
+	} else if h.Voice.State != "no_room" {
+		h.Voice.State = "on"
+		h.Voice.Ready = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"voice": h.Voice})
+	return nil
+}
+
+func (f *Fake) activeVoiceHost(userID string) *ownedHostRec {
+	for _, h := range f.ownedHosts {
+		if h.owner != userID || h.State != "ready" || h.Voice == nil {
+			continue
+		}
+		if h.Voice.State == "on" || h.Voice.State == "preloaded" {
+			return h
+		}
+	}
+	return nil
+}
+
+// voiceStatus is GET /v1/voice/status (I-2819, I-2822).
+func (f *Fake) voiceStatus(w http.ResponseWriter, r *http.Request) *apiError {
+	if h := f.activeVoiceHost(userFrom(r).ID); h != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"available":  true,
+			"ready":      h.Voice.Ready,
+			"state":      h.Voice.State,
+			"backend":    "hex",
+			"model":      h.Voice.Model,
+			"language":   "en",
+			"host_id":    h.ID,
+			"host_name":  h.Name,
+			"host_label": h.Name,
+		})
+		return nil
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"available": false, "ready": false})
+	return nil
+}
+
+// voiceWarm is POST /v1/voice/warm (I-2819, I-2822).
+func (f *Fake) voiceWarm(w http.ResponseWriter, r *http.Request) *apiError {
+	h := f.activeVoiceHost(userFrom(r).ID)
+	if h == nil {
+		return errf("unavailable", "No owned Mac host has voice dictation enabled.")
+	}
+	h.Voice.Ready = true
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ready":      true,
+		"model":      h.Voice.Model,
+		"warm_ms":    1,
+		"host_id":    h.ID,
+		"host_name":  h.Name,
+		"host_label": h.Name,
+	})
+	return nil
+}
+
+// voiceTranscribe is POST /v1/voice/transcribe (I-2819, I-2822).
+func (f *Fake) voiceTranscribe(w http.ResponseWriter, r *http.Request) *apiError {
+	h := f.activeVoiceHost(userFrom(r).ID)
+	if h == nil {
+		return errf("unavailable", "No owned Mac host has voice dictation enabled.")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"transcript":   "",
+		"duration_ms":  0,
+		"inference_ms": 1,
+		"backend":      "hex",
+		"model":        h.Voice.Model,
+		"host_id":      h.ID,
+		"host_name":    h.Name,
+		"host_label":   h.Name,
+	})
+	return nil
+}
+
 // hostdChannel is GET /v1/public/hostd-channel (I-2064): the fake
 // publishes no channel.
 func (f *Fake) hostdChannel(w http.ResponseWriter, r *http.Request) *apiError {

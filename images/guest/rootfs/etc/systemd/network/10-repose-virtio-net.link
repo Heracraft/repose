@@ -1,0 +1,9 @@
+# Pin the virtio-net NIC name to eth0 by driver so attaching optional PCI
+# devices (such as VirtIO-GPU via VZCustomVirtioDevice) never shifts guest
+# networking (DECISIONS I-2809).
+[Match]
+Driver=virtio_net
+OriginalName=eth* en*
+
+[Link]
+Name=eth0

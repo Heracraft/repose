@@ -253,6 +253,26 @@ memory_note() {
   [ "$mem" -gt 0 ] && [ "$mem" -lt $((14 * 1024 * 1024 * 1024)) ] || return 0
   echo "warning: this machine has $(( (mem + 512 * 1024 * 1024) / 1024 / 1024 / 1024 )) GB of memory. Your machines will be slow; repose needs 16 GB."
 }
+
+# physical_cores [CPU_DIR]: the cores behind this machine's CPUs, counted
+# as hostd counts them (hostinfo.PhysicalCores); 0 when the kernel does
+# not say.
+physical_cores() {
+  local d
+  for d in "${1:-/sys/devices/system/cpu}"/cpu[0-9]*/topology; do
+    if [ ! -r "$d/core_id" ] || [ ! -r "$d/physical_package_id" ]; then
+      continue
+    fi
+    echo "$(cat "$d/physical_package_id") $(cat "$d/core_id")"
+  done | sort -u | wc -l
+}
+
+# cpu_note CORES: the line the installer ends with on a machine under the
+# 2 physical cores the docs ask for, or nothing (DECISIONS I-2821).
+cpu_note() {
+  [ "${1:-0}" -eq 1 ] || return 0
+  echo "warning: this machine has 1 physical core. Your machines will be slow; repose needs 2."
+}
 # ---- end of kernel check -------------------------------------------------
 
 # ---- pool sizing (ops/install-host-x86-test sources this block) ---------
@@ -1321,7 +1341,6 @@ say "machine: $PRETTY_NAME, kernel $kver, uplink $uplink, guests on $pool_where"
 # here is checked, and nothing that fails here stops the install.
 PUBLIC_API=https://api.repose.run/v1
 base_seed=/var/lib/repose/base-seed
-base_seed_pid=""
 start_base_seed() {
   local json url sha blocks bsum free
   if [ "$dry" = 1 ]; then
@@ -1369,12 +1388,6 @@ start_base_seed() {
   ) </dev/null >/dev/null 2>&1 &
   base_seed_pid=$!
 }
-stop_base_seed() {
-  [ -n "$base_seed_pid" ] || return 0
-  kill "$base_seed_pid" 2>/dev/null || true
-  wait "$base_seed_pid" 2>/dev/null || true
-  base_seed_pid=""
-}
 if [ "$fleet" = 0 ] && [ "$registered" = 0 ]; then
   start_base_seed
 fi
@@ -1417,10 +1430,22 @@ if [ "$fleet" = 1 ]; then
   fleet_kernel_gate "$kver" "$kernel_note"
 fi
 memory_note=$(memory_note "$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)")
+cpu_note=$(cpu_note "$(physical_cores /sys/devices/system/cpu)")
+}
+
+# Out here, where the exit trap finds it: --uninstall never runs
+# prepare_install, and ended 127 on "stop_base_seed: command not found".
+base_seed_pid=""
+stop_base_seed() {
+  [ -n "$base_seed_pid" ] || return 0
+  kill "$base_seed_pid" 2>/dev/null || true
+  wait "$base_seed_pid" 2>/dev/null || true
+  base_seed_pid=""
 }
 
 kernel_note=""
 memory_note=""
+cpu_note=""
 [ "$uninstall" = 1 ] || prepare_install
 
 tmp=$(mktemp -d)
@@ -3993,4 +4018,7 @@ if [ -n "$kernel_note" ]; then
 fi
 if [ -n "$memory_note" ]; then
   say "$memory_note"
+fi
+if [ -n "$cpu_note" ]; then
+  say "$cpu_note"
 fi

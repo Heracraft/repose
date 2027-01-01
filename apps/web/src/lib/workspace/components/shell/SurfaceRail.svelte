@@ -12,6 +12,7 @@
 	import { countRunningApps, workspaceSelfPort } from '$lib/workspace/ports';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import {
 		SEPARATOR,
 		contextMenuStore,
@@ -97,10 +98,10 @@
 		): ContextMenuInput => ({ type: 'item', id, label, checked, shortcut, run });
 		const held = commit;
 		return [
-			row('preview', 'Preview', mode === 'preview', togglePreview, '⌘⇧B'),
+			row('preview', 'Preview', mode === 'preview', togglePreview, shortcutPrefs.primaryCombo('preview')),
 			row('browser', 'Browser', mode === 'browser', toggleBrowser),
-			row('files', 'Files', mode === 'file', toggleFiles),
-			row('machine', 'Machine', mode === 'machine', () => toggle('machine'), '⌘⇧I'),
+			row('files', 'Files', mode === 'file', toggleFiles, shortcutPrefs.primaryCombo('files')),
+			row('machine', 'Machine', mode === 'machine', () => toggle('machine'), shortcutPrefs.primaryCombo('machine')),
 			side && row('thread', sideTitle, mode === 'thread', toggleSide),
 			held &&
 				row(
@@ -110,7 +111,7 @@
 					() => toggle('commit')
 				),
 			SEPARATOR,
-			row('terminal', 'Terminal', terminalPanel.open, () => terminalPanel.toggle(), '⌘J')
+			row('terminal', 'Terminal', terminalPanel.open, () => terminalPanel.toggle(), shortcutPrefs.primaryCombo('terminal'))
 		];
 	}
 
@@ -195,7 +196,7 @@
 		{@render item({
 			icon: 'globe',
 			label: 'Preview',
-			shortcut: '⌘⇧B',
+			shortcut: shortcutPrefs.primaryCombo('preview'),
 			on: mode === 'preview',
 			run: togglePreview,
 			testid: 'surface-preview',
@@ -213,6 +214,7 @@
 		{@render item({
 			icon: 'folder',
 			label: 'Files',
+			shortcut: shortcutPrefs.primaryCombo('files'),
 			on: mode === 'file',
 			run: toggleFiles,
 			testid: 'surface-files',
@@ -222,7 +224,7 @@
 		{@render item({
 			icon: 'cpu',
 			label: 'Machine',
-			shortcut: '⌘⇧I',
+			shortcut: shortcutPrefs.primaryCombo('machine'),
 			on: mode === 'machine',
 			run: () => toggle('machine'),
 			testid: 'surface-machine',
@@ -257,7 +259,7 @@
 		{@render item({
 			icon: 'terminal',
 			label: 'Terminal',
-			shortcut: '⌘J',
+			shortcut: shortcutPrefs.primaryCombo('terminal'),
 			on: terminalPanel.open,
 			run: () => terminalPanel.toggle(),
 			testid: 'surface-terminal',

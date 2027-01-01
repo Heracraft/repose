@@ -54,6 +54,7 @@ var exitTopic = []topicRow{
 // configTopic is cli.md's "config.toml" table.
 var configTopic = []topicRow{
 	{[]string{"`default_size`", "`large`"}, "Size of new projects: `tiny`, `small`, `large` or `xl`; anything else makes every command exit 2 naming the file. `default_class` is its old name and still works; `default_size` wins when a file has both."},
+	{[]string{"`default_gpu`", "`false`"}, "Attach Apple Silicon GPU passthrough on new machines (`true` or `false`; owned macOS 27+ Mac hosts only)."},
 	{[]string{"`default_agent`", "`claude`"}, "Agent for new projects: `claude`, `opencode`, `codex`, `gemini`, `agy` or `pi`."},
 	{[]string{"`editor`", "none"}, "What `repose code` opens: `code`, `cursor`, `zed` or `claude`. `--editor` and `REPOSE_EDITOR` win over it."},
 	{[]string{"`default_multiplexer`", "none"}, "`tmux` or `herdr` for new projects. Without it, a project you create from a herdr pane gets herdr and any other gets tmux. Any other value stops every command with an error naming the key."},
@@ -61,7 +62,7 @@ var configTopic = []topicRow{
 	{[]string{"`logins.skip`", "none"}, "Logins `repose run` leaves on your laptop: `gh`, `codex`, `opencode`, `env`, `mcp`. `repose secrets choose` sets it."},
 	{[]string{"`mcp.forward`", "none"}, "MCP servers [`repose mcp forward`](#repose-mcp-forward-name) runs whenever you're attached to any project, until the last attach to that project ends."},
 	{[]string{"`forward.reverse`", "none"}, "Ports of your laptop that the machine's `localhost` reaches while you're attached: `5037` for the same port on both sides, `\"15432:5432\"` to listen on another one, at most 16, 1024 and above, not 9222, 9229, 2375 or 2376. Everything on the machine, agents included, reaches a lent port as a program on your laptop would: see [Your laptop's ports on the machine](/docs/machine#your-laptops-ports-on-the-machine)."},
-	{[]string{"`projects`", "none"}, "Per-project tables. `[projects.NAME.logins]` with `skip` replaces `logins.skip` for that project; `skip = []` copies everything for it. `[projects.NAME.mcp]` with `forward` adds servers for that project, and `[projects.NAME.forward]` with `reverse` adds ports."},
+	{[]string{"`projects`", "none"}, "Per-project tables. `[projects.NAME]` `gpu` overrides `default_gpu` for that project. `[projects.NAME.logins]` with `skip` replaces `logins.skip` for that project; `skip = []` copies everything for it. `[projects.NAME.mcp]` with `forward` adds servers for that project, and `[projects.NAME.forward]` with `reverse` adds ports."},
 	{[]string{"`api_url`", "hosted"}, "See [Other servers](#other-servers)."},
 	{[]string{"`logto_issuer`", "hosted"}, "The login server. See [Other servers](#other-servers)."},
 	{[]string{"`logto_client_id`", "hosted"}, "The CLI's application id there. See [Other servers](#other-servers)."},

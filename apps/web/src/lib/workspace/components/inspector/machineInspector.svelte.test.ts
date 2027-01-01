@@ -8,6 +8,7 @@ import type {
 } from '$lib/workspace/types';
 import * as workspaceApi from '$lib/workspace/api';
 import {
+	hostedDashboardUrl,
 	registerWorkspaceHost,
 	resetWorkspaceHost,
 	webHost,
@@ -797,6 +798,137 @@ describe('MachineInspector schedules (I-2771)', () => {
 		try {
 			expect(target.querySelector('.mi-auto-status')).not.toBeNull();
 			expect(target.querySelector('.mi-run-open')).toBeNull();
+		} finally {
+			cleanup();
+		}
+	});
+});
+
+describe('MachineInspector notifications (I-2753)', () => {
+	afterEach(() => {
+		resetWorkspaceHost();
+		storeRef.current = null;
+		vi.clearAllMocks();
+		document.body.innerHTML = '';
+	});
+
+	function mountPreferences({ configured = false, on = false, mode = 'hosted' } = {}) {
+		const machine = {
+			slug: 'kanali',
+			name: 'kanali',
+			state: 'running',
+			size: 'xl',
+			memory_mb: 16384,
+			memory_used_mb: 2048,
+			disk_gb: 120,
+			disk_used_gb: 30,
+			default_repo: '/home/dev/kanali',
+			host_name: 'hosted',
+			is_local: false,
+			keep_awake: false,
+			active_ports: 0,
+			pending_approvals: 0,
+			active_threads: 0
+		} as Machine;
+		const store = $state({
+			nowMs: Date.parse('2026-12-31T00:00:00Z'),
+			health: { mode },
+			machines: [machine],
+			threads: [],
+			allPendingApprovals: [],
+			activeMachineSlug: 'kanali',
+			activeMachine: machine,
+			machineInspectorTab: 'overview',
+			ports: [],
+			agents: [],
+			governance: {
+				machine: 'kanali',
+				connectors: [],
+				pending_approvals: [],
+				mcp_servers: [],
+				webhooks: [],
+				triggers: [],
+				trigger_runs: [],
+				snapshots: []
+			},
+			notifyWhenAway: on,
+			notifyChannelsConfigured: configured,
+			wakingTierFor: () => undefined,
+			setNotifyWhenAway: vi.fn(async (next: boolean) => {
+				store.notifyWhenAway = next;
+			})
+		});
+		storeRef.current = store as unknown as Record<string, unknown>;
+		const mounted = mountComp(MachineInspector, {});
+		mounted.target.querySelector<HTMLButtonElement>('.mi-prefs-trigger')!.click();
+		flushSync();
+		return { store, ...mounted };
+	}
+
+	const channelsLink = (target: HTMLElement) =>
+		target.querySelector<HTMLAnchorElement>('.mi-notify-link');
+
+	/** Clicks the link and says whether the browser would have followed it. */
+	function follow(link: HTMLAnchorElement): boolean {
+		let followed = false;
+		const stop = (e: Event) => {
+			followed = !e.defaultPrevented;
+			e.preventDefault();
+		};
+		window.addEventListener('click', stop, { once: true });
+		link.click();
+		return followed;
+	}
+
+	it('turns the machine\'s notifications on and off with the Notifications switch', async () => {
+		const { target, store, cleanup } = mountPreferences({ configured: true });
+		try {
+			const toggle = target.querySelector<HTMLButtonElement>(
+				'button[role="switch"][aria-label="Notifications"]'
+			)!;
+			expect(toggle.getAttribute('aria-checked')).toBe('false');
+			toggle.click();
+			await settle();
+			expect(store.setNotifyWhenAway).toHaveBeenLastCalledWith(true);
+			expect(toggle.getAttribute('aria-checked')).toBe('true');
+			toggle.click();
+			await settle();
+			expect(store.setNotifyWhenAway).toHaveBeenLastCalledWith(false);
+			expect(toggle.getAttribute('aria-checked')).toBe('false');
+			expect(channelsLink(target)).toBeNull();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('links to the notification settings of the same site on the hosted web', () => {
+		const openExternal = vi.fn(async () => {});
+		registerWorkspaceHost({ ...webHost, openExternal });
+		const { target, cleanup } = mountPreferences();
+		try {
+			const link = channelsLink(target)!;
+			expect(link.getAttribute('href')).toBe('/settings/notifications');
+			expect(link.target).toBe('_blank');
+			expect(follow(link)).toBe(true);
+			expect(openExternal).not.toHaveBeenCalled();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it.each([
+		{ where: 'Desktop', kind: 'desktop' as const, mode: 'hosted' },
+		{ where: 'a local daemon', kind: webHost.kind, mode: 'local' }
+	])('opens the hosted notification settings from $where', ({ kind, mode }) => {
+		const openExternal = vi.fn(async () => {});
+		registerWorkspaceHost({ ...webHost, kind, openExternal });
+		const { target, cleanup } = mountPreferences({ mode });
+		try {
+			const link = channelsLink(target)!;
+			const url = hostedDashboardUrl('/settings/notifications');
+			expect(link.getAttribute('href')).toBe(url);
+			expect(follow(link)).toBe(false);
+			expect(openExternal).toHaveBeenCalledExactlyOnceWith(url);
 		} finally {
 			cleanup();
 		}

@@ -1126,6 +1126,7 @@ func (e *Engine) buildCreate(ctx context.Context, op *store.Op, p *store.Project
 		ProjectId: p.ID.String(), GuestId: p.GuestID.String(), Class: p.Class, VolumeBytes: uint64(p.VolumeBytes),
 		Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert,
 		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers, Connectors: d.connectors,
+		Gpu: p.GPU,
 	}
 	if bi != nil {
 		cg.BaseImage, cg.Menu = bi, MenuSpecOf(rev)
@@ -1143,10 +1144,12 @@ func (e *Engine) buildStart(ctx context.Context, op *store.Op, p *store.Project,
 	if err != nil {
 		return nil, uuid.Nil, false, err
 	}
+	gpu := p.GPU
 	sg := &hostdv1.StartGuest{
 		GuestId: p.GuestID.String(), Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert, ProjectJson: d.project,
 		Class:    p.Class, // I-260: a class changed while stopped applies at this start
 		Triggers: d.triggers, Connectors: d.connectors,
+		Gpu: &gpu, // I-2808: GPU toggled while stopped applies at this start
 	}
 	if isErofs(p) {
 		// The base the project should boot (its pending one, I-1464).
@@ -1260,6 +1263,14 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 			hostID = pk.HostID
 			return nil
 		})
+		if errors.Is(err, scheduler.ErrNoGPUHost) {
+			e.m.ScheduleTotal.WithLabelValues("no_gpu_host").Inc()
+			return nil, uuid.Nil, false, &PlacementRefusal{
+				Code:    "capacity",
+				Message: "GPU machines require a ready Apple Silicon Mac host running macOS 27 or later.",
+				Detail:  map[string]any{"reason": "no_gpu_host", "hosted_allowed": false},
+			}
+		}
 		if errors.Is(err, scheduler.ErrNoCapacity) && e.placementWaits(ctx, op, p) {
 			return nil, uuid.Nil, false, errPlacementWait
 		}
@@ -1315,6 +1326,7 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 		ProjectId: p.ID.String(), GuestId: gidStr, Class: p.Class, VolumeBytes: uint64(p.VolumeBytes), SystemClosure: closure,
 		Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert,
 		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers, Connectors: d.connectors,
+		Gpu: p.GPU,
 	}
 	r.BlobPath, r.Sha256 = snap.BlobPath, sha256Of(snap)
 	if isErofs(p) {

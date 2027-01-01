@@ -43,6 +43,9 @@ func TestKindCoversAllHostdCommands(t *testing.T) {
 		{Cmd: &hostdv1.Command_PrefetchBase{}},
 		{Cmd: &hostdv1.Command_FreezeGuest{}},
 		{Cmd: &hostdv1.Command_SetHostFreeze{}},
+		{Cmd: &hostdv1.Command_SetHostVoice{}},
+		{Cmd: &hostdv1.Command_VoiceWarm{}},
+		{Cmd: &hostdv1.Command_VoiceTranscribe{}},
 	}
 	seen := make(map[string]bool, len(cases))
 	for _, cmd := range cases {

@@ -215,7 +215,7 @@ Coverage states: `covered` (verified end-to-end or complete unit gate), `partial
 | `DF-057` | MCP Setup add, edit, toggle, remove, and secret guard | `A-PR` | `partial` | Supports URL and command servers with `${SECRET}`, rejects raw secrets, persists toggle and delete |
 | `DF-058` | Automations schedules, filters, and webhooks | `B-Nightly` | `gap` | Create/toggle/fire/delete schedules, filter `all`/`failing`/`active`/`paused`, display webhook routes and run logs |
 | `DF-059` | Snapshots create, restore, and delete | `B-Nightly` | `partial` | Manual snapshot appears in list; restore and delete require `ConfirmDialog` |
-| `DF-060` | Machine preferences and away notifications | `B-Nightly` | `gap` | `PATCH /preferences` and `notify_when_away` persist across reload |
+| `DF-060` | Machine preferences and notifications | `B-Nightly` | `gap` | `PATCH /preferences` and `notify_when_away` persist across reload |
 
 ### 8. Threads, Composer, Streaming, and Agent Workflows (`threads`)
 

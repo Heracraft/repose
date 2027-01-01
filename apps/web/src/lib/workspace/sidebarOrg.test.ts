@@ -43,6 +43,7 @@ import {
 	syncActiveThreadVisited,
 	syncInboxThreadMemory,
 	syncThreadStatusMemory,
+	syncVisitedSubagentsForParent,
 	toggleGroupCollapsed,
 	toggleGroupPinned,
 	ungroupGroup,
@@ -1060,5 +1061,122 @@ describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
 		let state = defaultSidebarOrgState();
 		state = createGroup(state, 'Saved', ['stopped:t1', 'frozen:t2'], 1000).state;
 		expect(pruneGoneThreadKeys(state, new Set(['stopped:t1']), new Set())).toBe(state);
+	});
+
+	it('markThreadVisited advances visitedAt past clock-skewed completedUnseenAt so cleared ticks stay gone', () => {
+		const skewedFuture = Date.parse('2026-12-31T06:00:10Z');
+		const localNow = Date.parse('2026-12-31T06:00:00Z');
+		let state = defaultSidebarOrgState();
+		state = {
+			...state,
+			completedUnseenAt: { 'kanali:t1': skewedFuture }
+		};
+		const visited = markThreadVisited(state, 'kanali:t1', localNow, '2026-12-31T05:59:55Z');
+		expect(visited.completedUnseenAt['kanali:t1']).toBeUndefined();
+		expect(visited.visitedAt['kanali:t1']).toBeGreaterThanOrEqual(skewedFuture);
+	});
+
+	it('syncVisitedSubagentsForParent clears finished subagent ticks when opening parent, while keeping working subagents live', () => {
+		const t0 = Date.parse('2026-12-31T06:00:00Z');
+		const t1 = Date.parse('2026-12-31T06:01:00Z');
+		const t2 = Date.parse('2026-12-31T06:02:00Z');
+
+		const parent = makeThread({ id: 'p1', status: 'idle', updated_at: '2026-12-31T05:59:00Z' });
+		const subDone = makeThread({
+			id: 's-done',
+			parent_thread_id: 'p1',
+			is_subagent: true,
+			status: 'idle',
+			updated_at: '2026-12-31T06:00:30Z'
+		});
+		const subWorking = makeThread({
+			id: 's-work',
+			parent_thread_id: 'p1',
+			is_subagent: true,
+			status: 'working',
+			bucket: 'active',
+			updated_at: '2026-12-31T06:00:30Z'
+		});
+
+		// Both subagents were working at t0; s-done finishes at t1 while user is elsewhere.
+		let state = syncThreadStatusMemory(
+			defaultSidebarOrgState(),
+			[parent, { ...subDone, status: 'working', bucket: 'active' }, subWorking],
+			t0,
+			'kanali:other'
+		);
+		state = syncThreadStatusMemory(state, [parent, subDone, subWorking], t1, 'kanali:other');
+		expect(state.completedUnseenAt['kanali:s-done']).toBe(t1);
+
+		// Before opening parent, collapsed attention shows unread_done tick on parent.
+		const beforeAttn = resolveCollapsedAttention([subDone], {
+			nowMs: t1,
+			pendingApprovals: [],
+			visitedAt: state.visitedAt,
+			workingSince: state.workingSince,
+			completedUnseenAt: state.completedUnseenAt
+		});
+		expect(beforeAttn?.kind).toBe('unread_done');
+
+		// User opens parent p1: finished subagent s-done is marked seen, working subagent s-work is NOT.
+		state = markThreadVisited(state, 'kanali:p1', t1 + 1000, parent.updated_at);
+		state = syncVisitedSubagentsForParent(state, 'kanali:p1', [subDone, subWorking], t1 + 1000);
+		expect(state.completedUnseenAt['kanali:s-done']).toBeUndefined();
+		expect(state.visitedAt['kanali:s-done']).toBeGreaterThanOrEqual(t1);
+		expect(state.visitedAt['kanali:s-work']).toBeUndefined();
+
+		// User leaves parent p1: collapsed attention on s-done must stay null (tick does NOT resurrect!).
+		const afterLeaveAttn = resolveCollapsedAttention([subDone], {
+			nowMs: t1 + 2000,
+			pendingApprovals: [],
+			visitedAt: state.visitedAt,
+			workingSince: state.workingSince,
+			completedUnseenAt: state.completedUnseenAt
+		});
+		expect(afterLeaveAttn).toBeNull();
+
+		// Later, s-work finishes while user is away: it MUST trigger a fresh unread_done tick!
+		const subWorkFinished = {
+			...subWorking,
+			status: 'idle' as const,
+			bucket: 'ready' as const,
+			updated_at: '2026-12-31T06:02:00Z'
+		};
+		state = syncThreadStatusMemory(state, [parent, subDone, subWorkFinished], t2, 'kanali:other');
+		const laterAttn = resolveCollapsedAttention([subDone, subWorkFinished], {
+			nowMs: t2,
+			pendingApprovals: [],
+			visitedAt: state.visitedAt,
+			workingSince: state.workingSince,
+			completedUnseenAt: state.completedUnseenAt
+		});
+		expect(laterAttn?.kind).toBe('unread_done');
+	});
+
+	it('syncInboxThreadMemory marks finished child subagents seen when leaving a parent thread', () => {
+		const t0 = Date.parse('2026-12-31T06:00:00Z');
+		const t1 = Date.parse('2026-12-31T06:01:00Z');
+		const parent = makeThread({ id: 'p1', status: 'idle', updated_at: '2026-12-31T05:59:00Z' });
+		const sub = makeThread({
+			id: 's1',
+			parent_thread_id: 'p1',
+			is_subagent: true,
+			status: 'idle',
+			updated_at: '2026-12-31T06:00:30Z'
+		});
+		let state: ReturnType<typeof defaultSidebarOrgState> = {
+			...defaultSidebarOrgState(),
+			completedUnseenAt: { 'kanali:s1': t0 }
+		};
+		state = syncInboxThreadMemory(
+			state,
+			[parent, sub],
+			t1,
+			'kanali:p1',
+			undefined,
+			{ 'kanali:p1': [sub] }
+		);
+		expect(state.completedUnseenAt['kanali:s1']).toBeUndefined();
+		expect(state.visitedAt['kanali:s1']).toBeGreaterThanOrEqual(t1);
 	});
 });

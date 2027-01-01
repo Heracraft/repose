@@ -1,0 +1,43 @@
+# Mesa libvulkan_gfxstream.so 3-extension advertisement patch (DECISIONS I-2809).
+#
+# Exposes three extensions already supported by Apple Silicon KosmicKrisp
+# (Vulkan 1.4 over Metal) that stock Mesa's gfxstream Vulkan guest encoder
+# omits or filters out:
+#   1. VK_EXT_robustness2 (nullDescriptor) -> unlocks Chromium Dawn WebGPU & Mesa Zink GL 4.6
+#   2. VK_KHR_16bit_storage                -> unlocks FP16 storage buffers in llama.cpp Vulkan
+#   3. shaderFloat16 (VK_KHR_shader_float16_int8 / Vulkan 1.2 feature) -> unlocks FP16 math
+#
+# Applied cleanly by images/guest/scripts/build-mesa-gfxstream-arm64.sh against
+# Mesa's src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp.
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1690,6 +1690,9 @@ static const char* const kHostSupportedDeviceExtensions[] = {
+     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
+     VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
++    VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
++    VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
++    VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
+ };
+ 
+ // Ensure VkPhysicalDeviceRobustness2FeaturesEXT::nullDescriptor,
+@@ -2110,6 +2113,18 @@ void ResourceTracker::on_vkGetPhysicalDeviceFeatures2(
+         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
+             auto* rob2 = reinterpret_cast<VkPhysicalDeviceRobustness2FeaturesEXT*>(cur);
+             rob2->nullDescriptor = VK_TRUE;
+             break;
+         }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
++            auto* s16 = reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(cur);
++            s16->storageBuffer16BitAccess = VK_TRUE;
++            s16->uniformAndStorageBuffer16BitAccess = VK_TRUE;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
++            auto* f16 = reinterpret_cast<VkPhysicalDeviceShaderFloat16Int8Features*>(cur);
++            f16->shaderFloat16 = VK_TRUE;
++            break;
++        }
+         default:
+             break;
+     }

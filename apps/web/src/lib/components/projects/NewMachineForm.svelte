@@ -123,6 +123,7 @@
 	let hosts = $state<OwnedHost[]>([]);
 	let hostsRead = $state(false);
 	let runsOn = $state<string>('own');
+	let gpu = $state(false);
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
 	let billingRefusal = $state(false);
@@ -150,6 +151,7 @@
 			cloneTouched = false;
 			cloneBlocked = false;
 			life = 0;
+			gpu = false;
 			error = undefined;
 			billingRefusal = false;
 			feedbackRefusal = false;
@@ -204,6 +206,15 @@
 		if (!onOwnHost) return undefined;
 		if (runsOn === 'own') return hosts.length === 1 ? hosts[0] : undefined;
 		return hosts.find((x) => x.id === runsOn);
+	});
+	// Apple Silicon GPU passthrough is opt-in and only available on owned
+	// macOS 27+ Macs reporting the `gpu` feature (DECISIONS I-2808).
+	let gpuAvailable = $derived(
+		!standalone && onOwnHost && (target ? Boolean(target.gpu) : hosts.some((h) => h.gpu))
+	);
+	$effect(() => {
+		if (!open) return;
+		if (!gpuAvailable) gpu = false;
 	});
 	// A host that has not joined yet (`registering`) can run nothing: Create
 	// waits and the line under the picker says what to do.
@@ -339,7 +350,8 @@
 				...(willClone ? { clone: true } : undefined),
 				...(life === 0 ? undefined : { expires_in_s: life }),
 				...(zone ? { tz: zone } : undefined),
-				...(hosts.length === 0 ? undefined : placementBody(runsOn))
+				...(hosts.length === 0 ? undefined : placementBody(runsOn)),
+				...(gpu && gpuAvailable ? { gpu: true } : undefined)
 			});
 			if (p.waiting_for_host?.hosted_allowed && runsOn === 'own') {
 				waiting = p;
@@ -510,6 +522,15 @@
 				Waiting for {hostWaiting.name} to join. Run the join command on that machine.
 				<a class="hk-link" {...link('/hosts')}>Hosts</a>
 			</p>
+		{/if}
+
+		{#if gpuAvailable}
+			<div class="nmfield" data-testid="nm-gpu-field">
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={gpu} data-testid="nm-gpu" />
+					GPU (Apple Silicon Vulkan 1.4)
+				</label>
+			</div>
 		{/if}
 
 		{#if !standalone}

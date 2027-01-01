@@ -444,7 +444,7 @@ exit 1
 
 // ---------- #10 WorkspaceNotifier Tests ----------
 
-func TestWorkspaceNotifierPrivacyPresenceAndRateLimit(t *testing.T) {
+func TestWorkspaceNotifierPrivacyAndRateLimit(t *testing.T) {
 	prefsFile := filepath.Join(t.TempDir(), "workspace-prefs.json")
 	notifier := NewWorkspaceNotifier(prefsFile)
 
@@ -452,16 +452,8 @@ func TestWorkspaceNotifierPrivacyPresenceAndRateLimit(t *testing.T) {
 	notifier.nowFn = func() time.Time { return now }
 
 	var mu sync.Mutex
-	presenceState := "attached"
-	presenceCalls := 0
 	var sentCalls [][]string
 
-	notifier.presenceFn = func(ctx context.Context) (string, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		presenceCalls++
-		return presenceState, nil
-	}
 	notifier.notifyFn = func(ctx context.Context, args []string) error {
 		mu.Lock()
 		defer mu.Unlock()
@@ -471,8 +463,7 @@ func TestWorkspaceNotifierPrivacyPresenceAndRateLimit(t *testing.T) {
 		return nil
 	}
 
-	// 1. Default preference is false: nothing fires even when away.
-	presenceState = "away"
+	// 1. Default preference is false: nothing fires.
 	if sent, err := notifier.NotifyApprovalNeeded(context.Background(), "kanali", "thr-1", "secret-prompt-text"); err != nil || sent {
 		t.Fatalf("expected suppressed when notify_when_away=false, got sent=%v err=%v", sent, err)
 	}
@@ -486,33 +477,15 @@ func TestWorkspaceNotifierPrivacyPresenceAndRateLimit(t *testing.T) {
 		t.Fatalf("expected preference to persist across reload")
 	}
 
-	// 3. While attached: suppressed.
-	presenceState = "attached"
-	if sent, err := notifier.NotifyApprovalNeeded(context.Background(), "kanali", "thr-1", "bash: rm -rf /secret"); err != nil || sent {
-		t.Fatalf("expected suppressed while attached, got sent=%v err=%v", sent, err)
-	}
-	// Presence cache should hold "attached" for 30s without re-calling presenceFn.
-	now = now.Add(10 * time.Second)
-	if sent, err := notifier.NotifyApprovalNeeded(context.Background(), "kanali", "thr-1", "tool_exec"); err != nil || sent {
-		t.Fatalf("expected cached attached suppression, got sent=%v err=%v", sent, err)
-	}
-	if presenceCalls != 1 {
-		t.Fatalf("expected 1 cached presence call within 30s, got %d", presenceCalls)
-	}
-
-	// 4. Advance past 30s cache TTL, switch to away.
-	now = now.Add(25 * time.Second)
-	presenceState = "away"
-
-	// Turn done < 15s must not fire.
+	// 3. Turn done < 15s must not fire.
 	if sent, err := notifier.NotifyTurnDone(context.Background(), "kanali", "thr-1", 14*time.Second); err != nil || sent {
 		t.Fatalf("expected <15s turn suppressed, got sent=%v err=%v", sent, err)
 	}
 
-	// Approval needed fires with ZERO tenant content!
+	// 4. Approval needed fires immediately with ZERO tenant content!
 	secretKind := "tool_exec: curl -H 'Authorization: Bearer sk-live-SUPERSECRET'"
 	if sent, err := notifier.NotifyApprovalNeeded(context.Background(), "kanali", "thr-secret-thread", secretKind); err != nil || !sent {
-		t.Fatalf("expected approval notification to fire when away, got sent=%v err=%v", sent, err)
+		t.Fatalf("expected approval notification to fire, got sent=%v err=%v", sent, err)
 	}
 	if len(sentCalls) != 1 {
 		t.Fatalf("expected 1 notification call, got %d", len(sentCalls))

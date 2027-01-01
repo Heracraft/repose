@@ -32,6 +32,7 @@
 		restartHost,
 		getHostOp,
 		setHostFreeze,
+		setHostVoice,
 		setHostUpdateHold,
 		clearHostUpdateHold
 	} from '$lib/api/client';
@@ -51,6 +52,7 @@
 	import { notAnsweringSince } from '$lib/answering';
 	import { restTier } from '$lib/frozen';
 	import { freezeNote, freezeTo, freezeWarning } from '$lib/hostFreeze';
+	import { voiceNote, voiceTo } from '$lib/hostVoice';
 	import { checkSlugName, savedAsPreview } from '$lib/names';
 	import { pollUntilDone } from '$lib/poll';
 
@@ -135,6 +137,8 @@
 	let freezing = $state(false);
 	let freezeError = $state<string | undefined>(undefined);
 	let freezeHost = $derived(live.find((h) => h.id === freezeFor?.id));
+	/** Host currently toggling voice dictation (I-2819, I-2822). */
+	let voicing = $state<string | undefined>(undefined);
 	let holdingHost = $derived(live.find((h) => h.id === holdFor));
 
 	/** Hosts seen still installing on this page, and the ones of them
@@ -314,6 +318,26 @@
 		holdFor = undefined;
 		freezeError = undefined;
 		freezeFor = { id, to };
+	}
+
+	async function onVoice(h: OwnedHost, to: 'on' | 'off') {
+		if (voicing) return;
+		voicing = h.id;
+		try {
+			const res = await setHostVoice(h.id, to);
+			if (hosts) {
+				const nextVoice = res?.voice ?? (h.voice ? { ...h.voice, choice: to } : undefined);
+				if (nextVoice) {
+					hosts = hosts.map((x) => (x.id === h.id ? { ...x, voice: nextVoice } : x));
+				}
+			}
+			await load();
+			void focusAfterRender(`host-actions-${h.id}`);
+		} catch (err) {
+			toastApiError(err, `Could not change voice dictation on ${h.name}.`);
+		} finally {
+			voicing = undefined;
+		}
 	}
 
 	async function onFreeze(h: OwnedHost, to: 'on' | 'off') {
@@ -795,6 +819,15 @@
 				onclick: () => openFreeze(h.id, to)
 			});
 		}
+		const vTo = voiceTo(h);
+		if (vTo) {
+			items.push({
+				label: vTo === 'on' ? 'Turn on voice dictation' : 'Turn off voice dictation',
+				id: `host-voice-${h.id}`,
+				disabled: voicing === h.id,
+				onclick: () => void onVoice(h, vTo)
+			});
+		}
 		if (h.can_restart && h.state === 'ready' && !h.restarting_since) {
 			items.push({
 				label: 'Restart…',
@@ -1025,6 +1058,13 @@
 								<tr class="note-row">
 									<td colspan={colCount}>
 										<p class="restarted" data-testid="host-freeze-note">{freezeNote(h)}</p>
+									</td>
+								</tr>
+							{/if}
+							{#if voiceNote(h)}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" data-testid="host-voice-note">{voiceNote(h)}</p>
 									</td>
 								</tr>
 							{/if}

@@ -140,11 +140,11 @@ Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 live or 
 
 Loop protection caps rapid back-and-forth between two agents (10 messages in 5 minutes, 30 an hour), broadcasts (12 an hour), and total relay messages on the machine (120 an hour).
 
-`agents_list` sorts live and recent peers first and accepts `scope` (`active`, `working`, `spawned`, `all`) and `query` to find parked threads without flooding context.
+`agents_list` sorts live and recent peers first and accepts `scope` (`active`, `working`, `spawned`, `all`), `query`, and `include_models: true` (to inspect installed harnesses, Workspace defaults, available models, and CLI version gates).
 
-Agents delegate work with `delegate_task`, choosing a brand, role, effort or fresh git worktree (`new_worktree: true`). By default, it creates a subagent tucked under the caller's thread, bubbles approvals up, and wakes the caller on completion. Pass `top_level: true` for a standalone sidebar thread.
+`delegate_task` starts a child subagent (or a sidebar thread with `top_level: true`), choosing a brand, model, role, effort, or worktree (`new_worktree: true`). Omitting `model` inherits the caller's model on the same brand, or uses that harness's saved Workspace default or live provider default.
 
-Delegated threads respect the caller's access mode. Nested delegation stops at depth 3; a top-level thread can spawn as many workers as the machine allows. How many can run at once scales with your machine's memory, and idle threads you opened by hand do not count.
+Delegated threads respect the caller's access mode, bubble approvals up, and wake the caller on completion. Nested delegation stops at depth 3; concurrency scales with machine memory, and manual threads do not count.
 
 Peer turns, `agent_send` calls, `delegate_task` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
 

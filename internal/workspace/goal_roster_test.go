@@ -292,3 +292,48 @@ func TestGoalHTTPStartEditContextRosterAndSkills(t *testing.T) {
 
 	_ = context.Background()
 }
+
+func TestResolveSpawnModelAndEffortDetailedNotesAndMainPreference(t *testing.T) {
+	agents := []AgentOption{
+		{
+			Kind:             AgentClaude,
+			Label:            "Claude Code",
+			Installed:        true,
+			InstalledVersion: "2.1.332",
+			DefaultModel:     "claude-opus-5-5",
+			Models: []AgentModelOption{
+				{ID: "claude-opus-4-6", Label: "Opus 4.6", Section: "overflow"},
+				{ID: "claude-opus-5-5", Label: "Opus 5.5", Section: "main", EffortLevels: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}},
+				{ID: "claude-fable-5-2", Label: "Fable 5.2", Section: "main", EffortLevels: []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}},
+				{ID: "claude-sonnet-5-5", Label: "Sonnet 5.5", Section: "main"},
+			},
+			VersionGated: []VersionGatedModel{
+				{ID: "claude-opus-5-6", Label: "Opus 5.6", MinVersion: "2.1.354"},
+			},
+		},
+	}
+
+	// 1. Shorthand "opus" prefers DefaultModel / main over overflow even if overflow appears earlier.
+	m, _, note := resolveSpawnModelAndEffortDetailed(agents, AgentClaude, "opus", EffortHigh, false)
+	if m != "claude-opus-5-5" || note != "" {
+		t.Fatalf("shorthand opus: got (%q, %q), want (claude-opus-5-5, \"\")", m, note)
+	}
+
+	// 2. Requesting a version-gated model explains why it fell back and lists available models.
+	m, _, note = resolveSpawnModelAndEffortDetailed(agents, AgentClaude, "claude-opus-5-6", EffortHigh, false)
+	if m != "claude-opus-5-5" || !strings.Contains(note, "requires claude 2.1.354+") || !strings.Contains(note, "claude-fable-5-2") {
+		t.Fatalf("version-gated explicit request: got (%q, %q)", m, note)
+	}
+
+	// 3. Omitting model when the same family has a version-gated upgrade emits an informative note.
+	m, _, note = resolveSpawnModelAndEffortDetailed(agents, AgentClaude, "", EffortHigh, true)
+	if m != "claude-opus-5-5" || !strings.Contains(note, "claude-opus-5-6") || !strings.Contains(note, "2.1.354+") || !strings.Contains(note, "claude-fable-5-2") {
+		t.Fatalf("version-gated default: got (%q, %q)", m, note)
+	}
+
+	// 4. Unknown non-gated model ID emits catalog-miss note naming available models.
+	m, _, note = resolveSpawnModelAndEffortDetailed(agents, AgentClaude, "claude-fable-9-9", EffortHigh, false)
+	if m != "claude-opus-5-5" || !strings.Contains(note, "not in claude's catalog") || !strings.Contains(note, "claude-fable-5-2") {
+		t.Fatalf("unknown explicit model: got (%q, %q)", m, note)
+	}
+}

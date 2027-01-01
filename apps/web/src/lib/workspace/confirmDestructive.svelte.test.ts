@@ -88,9 +88,12 @@ const apiMocks = vi.hoisted(() => ({
 		agents: ['claude', 'codex', 'gemini', 'agy', 'opencode', 'pi'],
 		available_secrets: [],
 		servers: []
-	}))
+	})),
+	getVoiceStatus: vi.fn(async () => ({ available: false, ready: false })),
+	warmVoice: vi.fn(async () => null)
 }));
 
+vi.mock('$env/dynamic/public', () => ({ env: { PUBLIC_API_URL: 'https://api.repose.test/v1' } }));
 vi.mock('$lib/workspace/store.svelte', () => ({
 	workspaceStore: new Proxy(
 		{},
@@ -208,6 +211,7 @@ const mockStore = $state({
 	agents: [] as { kind: string; label: string; installed: boolean }[],
 	governance: undefined as MachineGovernance | undefined,
 	gitBranches: undefined as { worktree?: string } | undefined,
+	refreshGitBranches: vi.fn(async () => {}),
 	gitState: undefined as GitState | undefined,
 	selectedDiffPath: undefined as string | undefined,
 	selectedCheckpointOrdinal: null as number | null,

@@ -80,6 +80,18 @@ build() { # workdir dest
     strip -x "$w/bin/$b"
     codesign --force --sign - --identifier "run.repose.$b" "$w/bin/$b"
   done
+  # Optional Apple Silicon GPU passthrough dylibs (DECISIONS I-2808):
+  # when REPOSE_MAC_GPU_LIBS_DIR provides libgfxstream_backend.dylib and
+  # libvulkan_kosmickrisp.dylib, copy and ad-hoc codesign them into lib/.
+  if [ -n "${REPOSE_MAC_GPU_LIBS_DIR:-}" ]; then
+    mkdir -p "$w/lib"
+    for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do
+      [ -f "$REPOSE_MAC_GPU_LIBS_DIR/$lib" ] || { echo "build-bundle: missing $REPOSE_MAC_GPU_LIBS_DIR/$lib" >&2; exit 1; }
+      cp "$REPOSE_MAC_GPU_LIBS_DIR/$lib" "$w/lib/$lib"
+      chmod 0755 "$w/lib/$lib"
+      codesign --force --sign - --identifier "run.repose.${lib%.dylib}" "$w/lib/$lib"
+    done
+  fi
   "$w/bin/mke2fs" -V >/dev/null 2>&1
   "$w/bin/zstd" -V >/dev/null
   [ "$("$w/bin/hostd" version)" = "hostd $version" ]

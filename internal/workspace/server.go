@@ -75,6 +75,7 @@ type Config struct {
 	Mode        string // "local" | "hosted"
 	Version     string
 	Logger      *slog.Logger
+	Voice       VoiceConfig
 }
 
 // Server serves the unified workspace REST, SSE, and WebSocket API.
@@ -98,6 +99,7 @@ type Server struct {
 	notifier    *WorkspaceNotifier
 	idle        *IdleTracker
 	agentLogins *agentLoginManager
+	voice       *voiceService
 
 	gitCache      *Coalescer
 	filesCache    *Coalescer
@@ -122,8 +124,12 @@ type Server struct {
 	asideExecFn      func(context.Context, asideRunSpec) (asideExecResult, error)
 	asideTimeout     time.Duration
 	asideSem         chan struct{}
-	browserMu        sync.Mutex
-	activeBrowserTab string
+	// Suggest done (PR #188): tests swap the model call; one check at a time.
+	suggestDoneExecFn  func(context.Context, asideRunSpec) (asideExecResult, error)
+	suggestDoneTimeout time.Duration
+	suggestDoneSem     chan struct{}
+	browserMu          sync.Mutex
+	activeBrowserTab   string
 
 	mcpPathsOverride *mcpreg.Paths
 	demoMCPMu        sync.Mutex
@@ -212,6 +218,7 @@ func NewServer(cfg Config) *Server {
 		capturer:        capturer,
 		notifier:        notifier,
 		idle:            NewIdleTracker(),
+		voice:           newVoiceService(cfg.Voice),
 		gitCache:        NewCoalescer(2 * time.Second),
 		filesCache:      NewCoalescer(10 * time.Second),
 		portsCache:      NewCoalescer(1 * time.Second),
@@ -220,6 +227,7 @@ func NewServer(cfg Config) *Server {
 		term:            &termTmux{socket: strings.TrimSpace(cfg.TerminalTmuxSocket)},
 		scripts:         &scriptStore{path: strings.TrimSpace(cfg.ScriptsPath)},
 		asideSem:        make(chan struct{}, maxConcurrentAsideRequests),
+		suggestDoneSem:  make(chan struct{}, maxConcurrentSuggestDoneRequests),
 		cdpPort:         defaultCDPPort,
 		vncPort:         defaultVNCPort,
 		hooksSocketPath: defaultHooksSocketPath,
@@ -284,6 +292,7 @@ func NewServer(cfg Config) *Server {
 	}
 	s.runner.waitAtLimit = func(machine string) bool { return s.notifier.GetPreferences(machine).WaitAtLimit }
 	s.runner.usageReserve = func(machine string) int { return s.notifier.GetPreferences(machine).UsageReserve }
+	s.runner.prefsLookup = func(machine string) MachinePreferences { return s.notifier.GetPreferences(machine) }
 	s.runner.onTurnLimited = func(machine string, hold UsageHold) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -690,6 +699,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/digests", s.handleThreadDigests)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/find", s.handleFindThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/batch", s.handleBatchThreads)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/suggest-done", s.handleSuggestDoneThreads)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads", s.handleCreateThread)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}", s.handleGetThread)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/turns", s.handleGetThreadTurns)
@@ -780,6 +790,14 @@ func (s *Server) registerRoutes() {
 
 	// Agent logins
 	s.registerAgentLoginRoutes()
+
+	// Local / Host GPU Voice Dictation (prototype)
+	s.mux.HandleFunc("GET /api/v1/voice/status", s.handleVoiceStatus)
+	s.mux.HandleFunc("POST /api/v1/voice/warm", s.handleVoiceWarm)
+	s.mux.HandleFunc("POST /api/v1/voice/transcribe", s.handleVoiceTranscribe)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/voice/status", s.handleVoiceStatus)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/voice/warm", s.handleVoiceWarm)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/voice/transcribe", s.handleVoiceTranscribe)
 
 	// WebSockets
 	s.mux.HandleFunc("GET /ws/v1/pty", s.HandlePTYWS)
@@ -1087,20 +1105,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Attachments = hydrated
 	}
-	if s.notifier != nil {
-		prefs := s.notifier.GetPreferences(m)
-		if req.Agent == "" && prefs.DefaultAgent != "" {
-			req.Agent = prefs.DefaultAgent
-		}
-		if req.Model == "" && prefs.DefaultModel != "" && (req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) {
-			req.Model = prefs.DefaultModel
-		}
-		if req.Effort == "" && prefs.DefaultEffort != "" &&
-			(req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) &&
-			(req.Model == "" || prefs.DefaultModel == "" || req.Model == prefs.DefaultModel) {
-			req.Effort = prefs.DefaultEffort
-		}
-	}
+	s.applyMachineDefaultModel(r.Context(), m, &req.Agent, &req.Model, &req.Effort)
 	thread, err := s.runner.CreateThread(r.Context(), m, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1108,6 +1113,42 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	}
 	s.keepWord(m, thread.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
+}
+
+// applyMachineDefaultModel fills omitted agent/model/effort fields from saved
+// machine preferences (including per-agent AgentDefaults) validated against
+// the live model catalog so switching agents never drops a harness's chosen
+// default or pins a removed model (DECISIONS I-2813).
+func (s *Server) applyMachineDefaultModel(ctx context.Context, machine string, agent *AgentKind, model *string, effort *EffortLevel) {
+	if s == nil || s.notifier == nil || agent == nil || model == nil || effort == nil {
+		return
+	}
+	prefs := s.notifier.GetPreferences(machine)
+	if *agent == "" && prefs.DefaultAgent != "" {
+		*agent = prefs.DefaultAgent
+	}
+	targetAgent := *agent
+	if targetAgent == "" {
+		targetAgent = AgentClaude
+	}
+	if strings.TrimSpace(*model) != "" {
+		if *effort == "" {
+			if prefModel, prefEff, ok := prefs.DefaultForAgent(targetAgent); ok && prefEff != "" && prefModel == strings.TrimSpace(*model) {
+				*effort = prefEff
+			}
+		}
+		return
+	}
+	var snap []AgentOption
+	if s.models != nil {
+		snap = s.models.AgentsForResolve(ctx, targetAgent)
+	}
+	if prefModel, prefEff, ok := resolveEffectiveDefaultForAgent(snap, prefs, targetAgent, *effort); ok && prefModel != "" {
+		*model = prefModel
+		if *effort == "" && prefEff != "" {
+			*effort = prefEff
+		}
+	}
 }
 
 func (s *Server) handleGetThread(w http.ResponseWriter, r *http.Request) {

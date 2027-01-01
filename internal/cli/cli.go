@@ -553,8 +553,9 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	var tempRaw string
 	var sessionRaw string
 	cmd := &cobra.Command{
-		Use:   "run [PROJECT]",
-		Short: "Create or start this checkout's machine and attach",
+		Use:     "run [PROJECT]",
+		Aliases: []string{"new"},
+		Short:   "Create or start this checkout's machine and attach",
 		Long: "Create or start this checkout's machine and attach. A new machine gets a copy\n" +
 			"of the checkout; after that, repose sync sends new work. Your tool logins and\n" +
 			"settings are copied each time.\n\n" +
@@ -566,7 +567,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"  repose run -d --worktree --agent codex -p \"try approach B\"\n" +
 			"  repose run spike --temp 3h\n" +
 			"  repose run --repo heracraft/todo-app",
-		SuggestFor:        []string{"up", "create", "new", "init"},
+		SuggestFor:        []string{"up", "create", "init"},
 		Args:              cobra.ArbitraryArgs,
 		ValidArgsFunction: completeProject(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -638,6 +639,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: "+classList()+" (default: config.toml's default_size, else large)")
 	cmd.Flags().StringVar(&opts.Host, "host", "", "where a new machine is made: one of your hosts by `NAME`, or repose for repose's servers (default: your host when you have one, else repose)")
 	_ = cmd.RegisterFlagCompletionFunc("host", completeHostTarget(env))
+	cmd.Flags().BoolVar(&opts.GPU, "gpu", false, "attach Apple Silicon GPU passthrough (owned macOS 27+ Mac only)")
 	cmd.Flags().StringVarP(&opts.Prompt, "prompt", "p", "", "start an agent on this prompt")
 	// Before I-603 the name was --name and PROJECT was the prompt; kept
 	// hidden for a release.
@@ -1974,16 +1976,19 @@ func newForkCmd() *cobra.Command {
 
 func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	var size string
+	var gpu, noGPU bool
 	var yes bool
 	cmd := &cobra.Command{
 		Use:   "resize [PROJECT] [DISK]",
-		Short: "Grow a project's disk, or change its size",
+		Short: "Grow a project's disk, change its size, or toggle GPU",
 		Long: "With DISK (80G, 1T), grow the project's disk; disks can't shrink. With --size,\n" +
-			"change the project's size: " + classList() + ". A stopped project starts\n" +
-			"at the new size; a running one is stopped, changed and started again, which\n" +
-			"ends every process on it, after a question that -y skips. PROJECT defaults to\n" +
+			"change the project's size: " + classList() + ".\n" +
+			"With --gpu or --no-gpu, turn Apple Silicon GPU passthrough on or off for a\n" +
+			"machine on your own macOS 27+ Mac. A stopped project starts with the new\n" +
+			"setting; a running one is stopped, changed and started again, which ends\n" +
+			"every process on it, after a question that -y skips. PROJECT defaults to\n" +
 			"this checkout's project; one argument that reads as a size is DISK.",
-		Example:           "  repose resize 80G\n  repose resize todo-app --size xl\n  repose resize todo-app 160G --size xl -y",
+		Example:           "  repose resize 80G\n  repose resize todo-app --size xl\n  repose resize todo-app --gpu -y\n  repose resize todo-app 160G --size xl -y",
 		Args:              resizeArgs,
 		ValidArgsFunction: completeResize(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -1991,8 +1996,11 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if bytes == 0 && size == "" {
-				return cobraUsageError{fmt.Errorf("resize needs a disk size (e.g. 80G), --size %s, or both", strings.Join(classOrder, "|"))}
+			if gpu && noGPU {
+				return cobraUsageError{errors.New("pass either --gpu or --no-gpu, not both")}
+			}
+			if bytes == 0 && size == "" && !gpu && !noGPU {
+				return cobraUsageError{fmt.Errorf("resize needs a disk size (e.g. 80G), --size %s, --gpu, or --no-gpu", strings.Join(classOrder, "|"))}
 			}
 			if size != "" {
 				if _, ok := classSpecs[size]; !ok {
@@ -2004,7 +2012,7 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				return err
 			}
 			return withProjectJSON(cmd.Context(), e, project, func() error {
-				if bytes > 0 && size != "" {
+				if bytes > 0 && (size != "" || gpu || noGPU) {
 					if selfID, selfSlug := e.selfGuestIdentity(); selfID != "" || selfSlug != "" {
 						p, err := requireProject(cmd.Context(), e, project)
 						if err != nil {
@@ -2020,22 +2028,32 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 						return err
 					}
 				}
-				if size == "" {
-					return nil
-				}
 				var confirm func(string) (bool, error)
 				if !yes {
 					confirm = func(prompt string) (bool, error) {
 						return askYesNo(cmd.Context(), prompt, false, "restarting the machine")
 					}
 				}
-				return ResizeClassCmd(cmd.Context(), e, project, size, confirm)
+				if size != "" && (gpu || noGPU) {
+					return ResizeClassAndGPUCmd(cmd.Context(), e, project, size, gpu, confirm)
+				}
+				if size != "" {
+					if err := ResizeClassCmd(cmd.Context(), e, project, size, confirm); err != nil {
+						return err
+					}
+				}
+				if gpu || noGPU {
+					return ResizeGPUCmd(cmd.Context(), e, project, gpu, confirm)
+				}
+				return nil
 			}, nil)
 		},
 	}
 	addProjectJSONFlag(cmd, g)
 	cmd.Flags().StringVar(&size, "size", "", "change the project's `SIZE`: "+classList())
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "with --size on a running project, restart it without asking")
+	cmd.Flags().BoolVar(&gpu, "gpu", false, "enable Apple Silicon GPU passthrough (owned macOS 27+ Mac only)")
+	cmd.Flags().BoolVar(&noGPU, "no-gpu", false, "disable Apple Silicon GPU passthrough")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "with --size, --gpu or --no-gpu on a running project, restart it without asking")
 	_ = cmd.RegisterFlagCompletionFunc("size", cobra.FixedCompletions(classOrder, cobra.ShellCompDirectiveNoFileComp))
 	return cmd
 }
@@ -2369,7 +2387,7 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 	root.Flags().BoolVar(&showJSON, "json", false, "print the settings as JSON")
-	var emailFlag, ntfyFlag, gchatFlag, slackFlag, holdFlag string
+	var emailFlag, ntfyFlag, gchatFlag, slackFlag string
 	set := &cobra.Command{
 		Use:   "set",
 		Short: "Change where notifications go",
@@ -2377,14 +2395,6 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if emailFlag != "" && emailFlag != "on" && emailFlag != "off" {
 				return cobraUsageError{fmt.Errorf("--email is on or off, got %q", emailFlag)}
-			}
-			var hold *int
-			if holdFlag != "" {
-				n, err := ParseHold(holdFlag)
-				if err != nil {
-					return cobraUsageError{err}
-				}
-				hold = &n
 			}
 			e, err := env()
 			if err != nil {
@@ -2405,14 +2415,13 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if gchatFlag != "" {
 				gchat = &gchatFlag
 			}
-			return NotifySetCmd(cmd.Context(), e, email, ntfy, gchat, slack, hold)
+			return NotifySetCmd(cmd.Context(), e, email, ntfy, gchat, slack)
 		},
 	}
 	set.Flags().StringVar(&emailFlag, "email", "", "`on|off`: notify by email, to your account's address")
 	set.Flags().StringVar(&ntfyFlag, "ntfy", "", "`URL|off`: notify on this ntfy topic")
 	set.Flags().StringVar(&gchatFlag, "gchat", "", "`URL|off`: notify in the Google Chat space of this webhook")
 	set.Flags().StringVar(&slackFlag, "slack", "", "`on|off|dm|CHANNEL`: on adds Slack in the browser; dm or a channel picks where messages go")
-	set.Flags().StringVar(&holdFlag, "hold", "", "`off|DURATION`: how long a report waits while you are typing in the machine")
 	_ = set.RegisterFlagCompletionFunc("email", cobra.FixedCompletions([]string{"on", "off"}, cobra.ShellCompDirectiveNoFileComp))
 	test := &cobra.Command{
 		Use:   "test",

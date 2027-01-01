@@ -186,6 +186,7 @@ func (b *relayBridge) startSocketLocked() error {
 	mux.HandleFunc("POST /internal/relay/delegate", b.handleSpawn)
 	// Accepted for one release during rolling base upgrades (DECISIONS I-2645).
 	mux.HandleFunc("POST /internal/relay/spawn", b.handleSpawn)
+	mux.HandleFunc("GET /internal/relay/models", b.handleModels)
 	mux.HandleFunc("POST /internal/relay/event", b.handleEvent)
 	mux.HandleFunc("POST /internal/relay/trigger", b.handleTrigger)
 	mux.HandleFunc("POST /internal/relay/trigger-cancel", b.handleTriggerCancel)
@@ -674,6 +675,7 @@ func (b *relayBridge) SyncNow(ctx context.Context) bool {
 			Name:           slugs[th.ID],
 			Title:          th.Title,
 			Agent:          string(th.Agent),
+			Model:          th.Model,
 			Dir:            shortWorkspaceDir(th.Worktree, b.server.homeDir),
 			Branch:         th.Branch,
 			AccessMode:     string(th.AccessMode),
@@ -1506,17 +1508,33 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Inherit caller model only when spawning the same agent brand; otherwise
-	// let CreateThread pick the Workspace default for the requested agent.
+	// honor the user's saved per-agent Workspace preference (when valid in the
+	// live catalog) before falling back to the live discovered provider default
+	// (DECISIONS I-2813).
 	model := strings.TrimSpace(req.Model)
 	if model == "" && callerModel != "" && callerAgent == agent {
 		model = callerModel
 	}
-	// Resolve model aliases, repair conflicting effort suffixes (e.g.
-	// gemini-4-neon-high + effort=low -> gemini-4-neon-low), and map unknown
-	// tier names (e.g. gemini-3-flash on agy) against the live discovered catalog.
+	var modelNote string
 	if b.server != nil && b.server.runner != nil && b.server.runner.models != nil {
-		if snap := b.server.runner.models.Snapshot(); len(snap) > 0 {
-			model, effort = resolveSpawnModelAndEffort(snap, agent, model, effort)
+		snap := b.server.runner.models.AgentsForResolve(r.Context(), agent)
+		fromPrefs := false
+		if model == "" && b.server.notifier != nil {
+			prefs := b.server.notifier.GetPreferences(localSlug)
+			if prefModel, prefEff, ok := resolveEffectiveDefaultForAgent(snap, prefs, agent, effort); ok {
+				model = prefModel
+				effort = prefEff
+				fromPrefs = true
+			}
+		}
+		if len(snap) > 0 {
+			model, effort, modelNote = resolveSpawnModelAndEffortDetailed(snap, agent, model, effort, !fromPrefs)
+		}
+	} else if model == "" && b.server != nil && b.server.notifier != nil {
+		prefs := b.server.notifier.GetPreferences(localSlug)
+		if prefModel, prefEff, ok := resolveEffectiveDefaultForAgent(nil, prefs, agent, effort); ok {
+			model = prefModel
+			effort = prefEff
 		}
 	}
 
@@ -1672,6 +1690,7 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Name:           slug,
 		Title:          td.Title,
 		Agent:          string(td.Agent),
+		Model:          td.Model,
 		Dir:            shortWorkspaceDir(td.Worktree, b.server.homeDir),
 		Branch:         td.Branch,
 		AccessMode:     string(td.AccessMode),
@@ -1708,6 +1727,15 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
+	spawnHint := workerPolicyNote
+	if modelNote != "" {
+		if spawnHint != "" {
+			spawnHint += " " + modelNote
+		} else {
+			spawnHint = modelNote
+		}
+	}
+
 	writeJSON(w, http.StatusOK, relay.WorkspaceSpawnResponse{
 		Peer:          peer,
 		SyncGen:       spawnGen,
@@ -1716,8 +1744,79 @@ func (b *relayBridge) handleSpawn(w http.ResponseWriter, r *http.Request) {
 		Dir:           td.Worktree,
 		Branch:        td.Branch,
 		DefaultNotify: defaultNotify,
-		Hint:          workerPolicyNote,
+		Hint:          spawnHint,
 	})
+}
+
+const maxRelayCatalogModelsPerAgent = 16
+
+// handleModels returns installed harnesses, their effective Workspace default
+// model/effort (respecting per-agent user preferences), compact available model
+// IDs, and any version-gated models for agents_list(include_models=true) (I-2813).
+func (b *relayBridge) handleModels(w http.ResponseWriter, r *http.Request) {
+	if !b.authorizePeer(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if b.server == nil || b.server.runner == nil || b.server.runner.models == nil {
+		writeJSON(w, http.StatusOK, relay.WorkspaceModelsResponse{Agents: []relay.AgentModelCatalog{}})
+		return
+	}
+	localSlug := b.server.fleet.LocalSlug()
+	var prefs MachinePreferences
+	if b.server.notifier != nil && localSlug != "" {
+		prefs = b.server.notifier.GetPreferences(localSlug)
+	}
+	agents := b.server.runner.models.AgentsForResolve(r.Context(), "")
+	out := make([]relay.AgentModelCatalog, 0, len(agents))
+	for _, opt := range agents {
+		if !opt.Installed {
+			continue
+		}
+		effModel := opt.DefaultModel
+		var effEffort EffortLevel
+		if pm, pe, ok := resolveEffectiveDefaultForAgent(agents, prefs, opt.Kind, ""); ok && pm != "" {
+			effModel = pm
+			effEffort = pe
+		}
+		models := make([]string, 0, min(maxRelayCatalogModelsPerAgent, len(opt.Models)))
+		seen := make(map[string]bool, maxRelayCatalogModelsPerAgent)
+		add := func(id string) {
+			if id == "" || seen[id] || len(models) >= maxRelayCatalogModelsPerAgent {
+				return
+			}
+			seen[id] = true
+			models = append(models, id)
+		}
+		if effModel != "" {
+			add(effModel)
+		}
+		for _, m := range opt.Models {
+			if m.Section == "" || m.Section == "main" {
+				add(m.ID)
+			}
+		}
+		for _, m := range opt.Models {
+			add(m.ID)
+		}
+		var gated []relay.VersionGatedCatalog
+		for _, vg := range opt.VersionGated {
+			gated = append(gated, relay.VersionGatedCatalog{
+				ID:         vg.ID,
+				MinVersion: vg.MinVersion,
+			})
+		}
+		out = append(out, relay.AgentModelCatalog{
+			Agent:            string(opt.Kind),
+			DefaultModel:     effModel,
+			DefaultEffort:    string(effEffort),
+			Models:           models,
+			TotalModels:      len(opt.Models),
+			InstalledVersion: opt.InstalledVersion,
+			VersionGated:     gated,
+		})
+	}
+	writeJSON(w, http.StatusOK, relay.WorkspaceModelsResponse{Agents: out})
 }
 
 func syncThreadPriorityRank(th ThreadSummary) int {

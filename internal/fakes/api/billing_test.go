@@ -254,6 +254,57 @@ func TestBillingPlanChange(t *testing.T) {
 	}
 }
 
+// Switching directly between Own hardware and hosted plans in the fake API
+// mirrors the real API (DECISIONS I-2774).
+func TestBillingPlanSwitchOwnAndHosted(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.bill.ownForSale = true
+	f.SetBilling(BillingActive)
+	f.SetPlan("own")
+	f.SetSeats(30, 30, 1)
+
+	// Full with no hold: refused with no_seat.
+	r := call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "solo"})
+	wantErr(t, r, 409, "conflict")
+	if detailOf(t, r)["reason"] != "no_seat" {
+		t.Fatalf("expected no_seat: %s", r.body)
+	}
+
+	// With a waitlist hold, Solo upgrades immediately and clears the waitlist.
+	f.SetWaitlist(1, time.Now().Add(24*time.Hour))
+	r = call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "solo"})
+	want(t, r, 200)
+	if m := decodeMap(t, r); m["plan"] != "solo" || m["scheduled_plan"] != nil {
+		t.Fatalf("own->solo: %s", r.body)
+	}
+	r = call(t, f, "GET", "/v1/billing", tok, nil)
+	if !strings.Contains(string(r.body), `"waitlist":null`) || !strings.Contains(string(r.body), `"held":30,"free":0,"waiting":0`) {
+		t.Fatalf("waitlist and seat counts after own->solo conversion: %s", r.body)
+	}
+
+	// Downgrade Solo -> Own schedules for renewal even with a running fleet machine.
+	mkPlanProject(t, f, "cloud-app", "large")
+	r = call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "own"})
+	want(t, r, 200)
+	if m := decodeMap(t, r); m["plan"] != "solo" || m["scheduled_plan"] != "own" || m["scheduled_interval"] != "month" {
+		t.Fatalf("solo->own: %s", r.body)
+	}
+	r = call(t, f, "GET", "/v1/billing", tok, nil)
+	if !strings.Contains(string(r.body), `"next_charge_cents":1000`) {
+		t.Fatalf("next_charge_cents for scheduled own: %s", r.body)
+	}
+
+	// Annual Solo -> Own with omitted interval defaults to month; explicit year is 400.
+	want(t, call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "solo", "interval": "year"}), 200)
+	wantErr(t, call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "own", "interval": "year"}), 400, "invalid")
+	r = call(t, f, "POST", "/v1/billing/plan", tok, map[string]string{"plan": "own"})
+	want(t, r, 200)
+	if m := decodeMap(t, r); m["plan"] != "solo" || m["billing_interval"] != "year" || m["scheduled_plan"] != "own" || m["scheduled_interval"] != "month" {
+		t.Fatalf("solo annual->own: %s", r.body)
+	}
+}
+
 // Pro holds four seats: the checkout needs four free, and the trial
 // carries Pro's limits (32 GB, an xl) and the account cap of 100 projects.
 func TestBillingCheckoutPro(t *testing.T) {

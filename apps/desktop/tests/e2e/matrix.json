@@ -1208,7 +1208,7 @@
     },
     {
       "id": "DF-060",
-      "title": "Machine preferences and away notifications",
+      "title": "Machine preferences and notifications",
       "surface": "machine",
       "tier": "B-Nightly",
       "combinations": [

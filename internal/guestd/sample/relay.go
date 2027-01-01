@@ -38,6 +38,8 @@ type RelayAgent struct {
 	// one `repose ps --json` prints, or the stable Workspace peer id.
 	ID    string
 	Agent string
+	// Model is the active model ID for ReachWorkspace peers (I-2813).
+	Model string
 	// Name is an explicit readable peer slug (Workspace threads, I-2340);
 	// empty for tmux/windowless peers, which use Window or Agent.
 	Name string

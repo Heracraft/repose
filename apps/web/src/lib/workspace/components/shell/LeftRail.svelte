@@ -16,6 +16,7 @@
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
+	import { hostAuth } from '$lib/workspace/hostAuth.svelte';
 	import {
 		isTransitionalStateLabel,
 		machineStateLabel,
@@ -23,6 +24,7 @@
 	} from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import {
 		assignThreadToGroup,
 		buildGroupsView,
@@ -55,6 +57,7 @@
 		railPositionForDrop,
 		syncActiveThreadVisited,
 		syncThreadStatusMemory,
+		syncVisitedSubagentsForParent,
 		threadKeyOf,
 		toggleGroupCollapsed,
 		toggleGroupPinned,
@@ -96,7 +99,11 @@
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { goalMark, goalProgress, type GoalState } from '$lib/workspace/goals';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
-	import { settleThreadsInBulk, ThreadBulkSelect } from '$lib/workspace/bulkSelect.svelte';
+	import {
+		settleThreadsInBulk,
+		ThreadBulkSelect,
+		type SweepKind
+	} from '$lib/workspace/bulkSelect.svelte';
 	import {
 		createRailDragAutoScroller,
 		type DragScrollDirection
@@ -358,6 +365,15 @@
 			activeKeyChanged,
 			nowMs
 		);
+		if (activeKey) {
+			next = syncVisitedSubagentsForParent(
+				next,
+				activeKey,
+				untrack(() => childrenByParent)[activeKey],
+				nowMs,
+				(t) => workspaceStore.isThreadCachedResting(t)
+			);
+		}
 		const sideSummary = sideKey
 			? threads.find((t) => threadKeyOf(t) === sideKey)
 			: undefined;
@@ -368,6 +384,13 @@
 				sideSummary?.updated_at,
 				sideKeyChanged,
 				nowMs
+			);
+			next = syncVisitedSubagentsForParent(
+				next,
+				sideKey,
+				untrack(() => childrenByParent)[sideKey],
+				nowMs,
+				(t) => workspaceStore.isThreadCachedResting(t)
 			);
 		}
 		if (next !== current) {
@@ -554,6 +577,10 @@
 		onSelect?.();
 	}
 
+	// Repose Desktop before sign-in: the rail keeps its name, the theme and the app's
+	// updates, and offers nothing that needs an account.
+	let signedOut = $derived(hostAuth.needsSignIn);
+
 	let themeLabel = $derived(
 		theme.choice === 'light' ? 'Light' : theme.choice === 'dark' ? 'Dark' : 'System'
 	);
@@ -669,7 +696,8 @@
 			let n = 0;
 			for (const t of subs) {
 				if (t.settled || t.bucket === 'settled') continue;
-				if (t.status === 'working' || t.bucket === 'active') n += 1;
+				if (workspaceStore.isThreadCachedResting(t)) continue;
+				if (t.status === 'working') n += 1;
 			}
 			if (n > 0) counts[pk] = n;
 		}
@@ -1497,7 +1525,7 @@
 	});
 
 	/** Opens the sections that hide swept rows, so the sweep shows what it checked. */
-	function revealBulkSelection(keys: readonly string[], kind: 'idle' | 'done'): void {
+	function revealBulkSelection(keys: readonly string[], kind: SweepKind): void {
 		if (trimmedQuery) {
 			allTitleHitsFor = trimmedQuery;
 			return;
@@ -2485,13 +2513,35 @@
 		const current = freshOrg();
 		const key = threadKeyOf(thread);
 		anchorRowAfterUpdate(`thread:${key}`);
+		const nowMs = Date.now();
 		const prevVisited = current.visitedAt[key];
 		const updatedMs = thread.updated_at ? Date.parse(thread.updated_at) : NaN;
+		const subs = childrenByParent[key];
+		const hasUnseenSub = Boolean(
+			subs?.some((sub) => {
+				if (workspaceStore.isThreadCachedResting(sub)) return false;
+				if (sub.status === 'working' || sub.status === 'needs_you' || sub.bucket === 'needs_you') {
+					return false;
+				}
+				const subKey = threadKeyOf(sub);
+				const subVisited = current.visitedAt[subKey];
+				const subUpdated = sub.updated_at ? Date.parse(sub.updated_at) : NaN;
+				return (
+					subKey in current.completedUnseenAt ||
+					subVisited === undefined ||
+					(Number.isFinite(subUpdated) && subUpdated > subVisited)
+				);
+			})
+		);
 		const needsRemoteSync =
 			key in current.completedUnseenAt ||
+			hasUnseenSub ||
 			prevVisited === undefined ||
 			(Number.isFinite(updatedMs) && updatedMs > prevVisited);
-		const next = markThreadVisited(current, key, workspaceStore.nowMs, thread.updated_at);
+		let next = markThreadVisited(current, key, nowMs, thread.updated_at);
+		next = syncVisitedSubagentsForParent(next, key, subs, nowMs, (t) =>
+			workspaceStore.isThreadCachedResting(t)
+		);
 		if (next !== current) {
 			commitOrg(next, needsRemoteSync ? 'passive' : 'local_only');
 		}
@@ -3288,6 +3338,7 @@
 	{@const currentGroup = findGroupForThread(orgState.groups, key)}
 	{@const selecting = bulk.active}
 	{@const bulkSelected = selecting && bulk.isSelected(key)}
+	{@const bulkReason = selecting && !isRestingThread ? bulk.reasonFor(key) : undefined}
 	{@const sideOpen =
 		workspaceStore.inspectorMode === 'thread' &&
 		workspaceStore.sideThread?.machine === thread.machine &&
@@ -3312,6 +3363,7 @@
 		class:is-selecting={selecting}
 		class:is-bulk-selected={bulkSelected}
 		class:is-unselectable={selecting && isRestingThread}
+		class:has-reason={Boolean(bulkReason)}
 		data-nav-id={navId}
 		data-status={status.kind}
 		draggable={!isRenaming && !opts.nested && !(selecting && (isRestingThread || thread.settled))}
@@ -3429,9 +3481,15 @@
 			/>
 		{:else}
 			{@const leadGoal = goalByLeadKey.get(key)}
-			<span class="rail-thread-title">
-				{leadGoal ? workspaceStore.goalNameOf(leadGoal) : thread.title || 'Untitled thread'}
-			</span>
+			{@const titleText = leadGoal ? workspaceStore.goalNameOf(leadGoal) : thread.title || 'Untitled thread'}
+			{#if bulkReason}
+				<span class="rail-thread-stack">
+					<span class="rail-thread-title">{titleText}</span>
+					<span class="ws-bulk-reason" title={bulkReason} data-testid="ws-bulk-reason">{bulkReason}</span>
+				</span>
+			{:else}
+				<span class="rail-thread-title">{titleText}</span>
+			{/if}
 
 			<span class="rail-meta-slot">
 				{#if opts.fileHint}
@@ -4442,6 +4500,7 @@
 		</a>
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		<div class="rail-brand-actions">
+			{#if !signedOut}
 			<button
 				bind:this={filterToggleBtnEl}
 				type="button"
@@ -4582,7 +4641,7 @@
 						>
 							<Icons name="search" size={12} />
 							<span>Command palette</span>
-							<kbd class="rail-pop-kbd">{formatShortcut('⌘K')}</kbd>
+							<kbd class="rail-pop-kbd">{shortcutPrefs.formatPrimary('palette')}</kbd>
 						</button>
 						<button
 							type="button"
@@ -4601,7 +4660,7 @@
 							{#if terminalPanel.runningCount > 0}
 								<span class="rail-pop-count ws-tabular">{terminalPanel.runningCount}</span>
 							{/if}
-							<kbd class="rail-pop-kbd">{formatShortcut('⌘J')}</kbd>
+							<kbd class="rail-pop-kbd">{shortcutPrefs.formatPrimary('terminal')}</kbd>
 						</button>
 						<button
 							type="button"
@@ -4614,11 +4673,29 @@
 						>
 							<Icons name="keyboard" size={12} />
 							<span>Keyboard shortcuts</span>
-							<kbd class="rail-pop-kbd">?</kbd>
+							<kbd class="rail-pop-kbd">{shortcutPrefs.formatPrimary('shortcuts') || '?'}</kbd>
+						</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							data-testid="rail-open-settings"
+							onclick={() => {
+								closeMenus();
+								workspaceStore.openSettings();
+								onSelect?.();
+							}}
+						>
+							<Icons name="sliders" size={12} />
+							<span>Workspace settings</span>
+							{#if shortcutPrefs.formatPrimary('open-settings')}
+								<kbd class="rail-pop-kbd">{shortcutPrefs.formatPrimary('open-settings')}</kbd>
+							{/if}
 						</button>
 					</div>
 				{/if}
 			</div>
+			{/if}
 			{#if onClose}
 				<button
 					type="button"
@@ -4634,7 +4711,9 @@
 				<button
 					type="button"
 					class="rail-hdr-btn ws-interactive"
-					title={`Hide sidebar (${formatShortcut('⌘\\')})`}
+					title={shortcutPrefs.formatPrimary('sidebar')
+						? `Hide sidebar (${shortcutPrefs.formatPrimary('sidebar')})`
+						: 'Hide sidebar'}
 					aria-label="Hide sidebar"
 					data-testid="hide-sidebar"
 					onclick={() => {
@@ -4731,7 +4810,9 @@
 		}}
 		onkeydown={handleRailBodyKeyDown}
 	>
-		{#if trimmedQuery}
+		{#if signedOut}
+			<!-- Signed out on Desktop: keep the rail body empty so local groups never leak across accounts. -->
+		{:else if trimmedQuery}
 			{@render filteredList()}
 			<!-- Below the results, so a question that comes in moves none of them. -->
 			{@render approvalRows()}
@@ -4800,7 +4881,7 @@
 						{@render machineGroup(machine)}
 					{/each}
 				</div>
-			{:else if stoppedMachines.length === 0}
+			{:else if stoppedMachines.length === 0 && !signedOut}
 				<div class="rail-empty">
 					<p>No machines</p>
 				</div>
@@ -5297,7 +5378,7 @@
 				</section>
 			{/if}
 
-			{#if recentOpenShelves.pinned.length === 0 && recentOpenShelves.active.length === 0 && activeRailGoals.length === 0 && orphanApprovals.length === 0}
+			{#if !signedOut && recentOpenShelves.pinned.length === 0 && recentOpenShelves.active.length === 0 && activeRailGoals.length === 0 && orphanApprovals.length === 0}
 				<div class="rail-empty">
 					<p>No active threads</p>
 				</div>
@@ -5395,17 +5476,19 @@
 		class="rail-footer"
 		class:is-hosted={workspaceMode.isHosted && workspaceHost.kind !== 'desktop'}
 	>
-		<button
-			type="button"
-			class="rail-new-machine ws-interactive"
-			onclick={() => {
-				closeMenus();
-				workspaceStore.newMachineModalOpen = true;
-			}}
-		>
-			<Icons name="plus" size={13} />
-			<span>New machine</span>
-		</button>
+		{#if !signedOut}
+			<button
+				type="button"
+				class="rail-new-machine ws-interactive"
+				onclick={() => {
+					closeMenus();
+					workspaceStore.newMachineModalOpen = true;
+				}}
+			>
+				<Icons name="plus" size={13} />
+				<span>New machine</span>
+			</button>
+		{/if}
 
 		<div class="rail-foot-right">
 			{#if showOfflineBadge}
@@ -6611,6 +6694,19 @@
 	.rail-thread.is-selecting .rail-time {
 		transition: color 120ms var(--ws-ease-crisp);
 	}
+	.rail-thread.has-reason {
+		height: auto;
+		min-height: 30px;
+		padding-top: 6px;
+		padding-bottom: 6px;
+	}
+	.rail-thread-stack {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		gap: 1px;
+		min-width: 0;
+	}
 	.rail-thread.is-selecting.is-bulk-selected,
 	.rail-thread.is-selecting.is-bulk-selected.is-active {
 		background: var(--ws-bulk-row-bg);
@@ -7186,6 +7282,8 @@
 		align-items: center;
 		gap: 2px;
 		flex: none;
+		/* Stays on the right edge when New machine is not shown (signed out). */
+		margin-left: auto;
 	}
 
 	.rail-offline {

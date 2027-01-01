@@ -212,7 +212,6 @@ export const patchMe = (body: {
 		email?: boolean;
 		ntfy_url?: string | null;
 		gchat_url?: string | null;
-		hold_seconds?: number;
 		/** A channel id from slackChannels; "" goes back to a direct message. */
 		slack_channel?: string;
 		/** null removes the Slack app from the account and the workspace. */
@@ -304,11 +303,14 @@ export const createProject = (body: {
 	start_agent?: boolean;
 	/** Clone remote_url (a GitHub repository) when the machine starts (I-1968). */
 	clone?: boolean;
+	/** Opt-in Apple Silicon GPU passthrough on owned macOS 27+ Macs (I-2808). */
+	gpu?: boolean;
 }) => request<Project>('/projects', { method: 'POST', body });
 export const patchProject = (
 	id: string,
 	body: {
 		class?: string;
+		gpu?: boolean;
 		hold_base_updates?: boolean;
 		agent_default?: string;
 		personal_opt_out?: boolean;
@@ -682,6 +684,92 @@ export const setHostFreeze = (id: string, freeze: 'on' | 'off') =>
 		method: 'PUT',
 		body: { freeze }
 	});
+/** Whether an Apple Silicon Mac host runs opt-in Hex voice dictation (I-2819). */
+export const setHostVoice = (id: string, voice: 'on' | 'off') =>
+	request<{ voice: import('./types').HostVoice }>(`/hosts/${encodeURIComponent(id)}/voice`, {
+		method: 'PUT',
+		body: { voice }
+	});
+/** Account-wide Workspace voice dictation status across owned GPU hosts (I-2819). */
+export const getAccountVoiceStatus = () =>
+	request<import('./types').AccountVoiceStatus>('/voice/status', { passive: true });
+/** Pre-warms the speech model on the account's active GPU host (I-2819). */
+export const warmAccountVoice = () =>
+	request<import('./types').AccountVoiceWarmResult>('/voice/warm', {
+		method: 'POST',
+		body: {}
+	});
+
+async function blobToBase64(blob: Blob): Promise<string> {
+	const bytes = new Uint8Array(await blob.arrayBuffer());
+	let binary = '';
+	const chunkSize = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+	}
+	return btoa(binary);
+}
+
+/**
+ * Transcribes a 16 kHz mono WAV clip on the account's active GPU host (I-2819).
+ * Uses raw `audio/wav` directly in web/mobile browsers, and JSON base64 over
+ * Desktop's control-plane relay when running inside Repose Desktop.
+ */
+export async function transcribeAccountVoice(
+	wav: Blob,
+	signal?: AbortSignal
+): Promise<import('./types').AccountVoiceTranscribeResult> {
+	const relay = getApiRelay();
+	if (relay) {
+		const audio_base64 = await blobToBase64(wav);
+		return request<import('./types').AccountVoiceTranscribeResult>('/voice/transcribe', {
+			method: 'POST',
+			body: { audio_base64 }
+		});
+	}
+	const token = await getAccessToken();
+	let res: Response;
+	try {
+		res = await fetch(`${baseUrl()}/voice/transcribe`, {
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${token}`,
+				'Content-Type': 'audio/wav',
+				Accept: 'application/json'
+			},
+			body: wav,
+			signal
+		});
+	} catch (err) {
+		if ((err as { name?: string })?.name === 'AbortError') throw err;
+		reachability.down('network');
+		throw new NetworkError(err);
+	}
+	const requestId = res.headers.get('X-Request-Id');
+	const text = await res.text();
+	let json: unknown;
+	try {
+		json = text ? JSON.parse(text) : undefined;
+	} catch {
+		if (res.status >= 500) reachability.down('server');
+		throw new ApiError(
+			{ code: 'internal', message: 'the api sent a response that was not JSON' },
+			res.status,
+			requestId
+		);
+	}
+	if (!res.ok) {
+		const errBody = parseApiErrorBody(json);
+		if (isOutage(res.status, errBody?.code)) reachability.down('server');
+		throw new ApiError(
+			errBody ?? { code: 'internal', message: `unexpected ${res.status} response` },
+			res.status,
+			requestId
+		);
+	}
+	reachability.up();
+	return json as import('./types').AccountVoiceTranscribeResult;
+}
 /** Ends an update hold on an owned host (I-2066). */
 export const clearHostUpdateHold = (id: string) =>
 	request<void>(`/hosts/${encodeURIComponent(id)}/update-hold`, { method: 'DELETE' });

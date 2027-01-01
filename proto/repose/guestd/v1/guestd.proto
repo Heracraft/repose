@@ -187,7 +187,21 @@ message Request {
     WriteConnectors write_connectors = 19;  // DECISIONS I-1860
     StageWorkspaceBinary stage_workspace_binary = 20;  // DECISIONS I-2096
     SwapWorkspaceBinary swap_workspace_binary = 21;    // DECISIONS I-2096
+    SetHostPorts set_host_ports = 22;                  // Opt-in host localhost ports over vsock 5301
   }
+}
+
+// HostPort maps one guest loopback port to one allowlisted host loopback port
+// over vsock CID 2 port 5301.
+message HostPort {
+  uint32 guest_port = 1;
+  uint32 host_port = 2;
+}
+
+// SetHostPorts carries the whole set of host localhost ports forwarded into
+// this guest. An empty list closes every host-port listener.
+message SetHostPorts {
+  repeated HostPort ports = 1;
 }
 
 // StageWorkspaceBinary streams a verified repose-workspace Linux binary

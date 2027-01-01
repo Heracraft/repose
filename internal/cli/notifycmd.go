@@ -26,32 +26,15 @@ func setNtfyURL(v string) **string {
 	return &inner
 }
 
-// ParseHold reads `--hold off|<duration>` (I-1282): how long a report
-// waits while you are at the machine. "off" and "0" are no hold.
-func ParseHold(v string) (int, error) {
-	if v == "off" {
-		return 0, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		return 0, fmt.Errorf("--hold is off or a duration like 2m, got %q", v)
-	}
-	if d < 0 || d > time.Hour {
-		return 0, fmt.Errorf("--hold is between 0 and 1h, got %s", v)
-	}
-	return int(d.Seconds()), nil
-}
-
 // NotifySetCmd implements `repose notify set --email on|off --ntfy
-// <url>|off --gchat <url>|off --slack on|off|dm|CHANNEL --hold
-// off|<duration>` (I-8, I-692, I-1282, I-1802). Each is nil when that flag
-// was not given.
-func NotifySetCmd(ctx context.Context, e *Env, email *bool, ntfy, gchat, slack *string, hold *int) error {
+// <url>|off --gchat <url>|off --slack on|off|dm|CHANNEL` (I-8, I-692,
+// I-1802). Each is nil when that flag was not given.
+func NotifySetCmd(ctx context.Context, e *Env, email *bool, ntfy, gchat, slack *string) error {
 	patch := PatchMeRequest{Notify: &NotifyPatch{}}
 	if slack != nil {
 		switch v := strings.TrimSpace(*slack); v {
 		case "on":
-			if email != nil || ntfy != nil || gchat != nil || hold != nil {
+			if email != nil || ntfy != nil || gchat != nil {
 				return exitf(ExitUsage, "--slack on opens Slack in the browser; give the other flags in a command of their own.")
 			}
 			return slackAdd(ctx, e)
@@ -72,9 +55,6 @@ func NotifySetCmd(ctx context.Context, e *Env, email *bool, ntfy, gchat, slack *
 	}
 	if gchat != nil {
 		patch.Notify.GChatURL = setNtfyURL(*gchat)
-	}
-	if hold != nil {
-		patch.Notify.HoldSeconds = hold
 	}
 	me, err := e.Client.PatchMe(ctx, patch)
 	if err != nil {
@@ -120,7 +100,7 @@ func writeNotifySettings(e *Env, me *Me) {
 	if me.Notify.NtfyURL != nil {
 		ntfyURL = *me.Notify.NtfyURL + ntfyFaultClause(*me.Notify.NtfyURL)
 	}
-	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nbrowser: %s\nhold: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), slackLine(me.Notify.Slack), pushLine(me.Notify.Push), holdLine(me.Notify.HoldSeconds))
+	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nbrowser: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), slackLine(me.Notify.Slack), pushLine(me.Notify.Push))
 }
 
 // pushLine is browser notifications in a few words: the browsers that
@@ -204,15 +184,6 @@ func slackAdd(ctx context.Context, e *Env) error {
 // replaces a broken or another workspace's.
 func sameSlack(a, b *SlackChannel) bool {
 	return a != nil && b != nil && a.BrokenAt == nil && a.TeamID == b.TeamID
-}
-
-// holdLine is the presence hold in a word: how long a report waits while
-// you are at the machine (I-1282).
-func holdLine(seconds int) string {
-	if seconds <= 0 {
-		return "off"
-	}
-	return (time.Duration(seconds) * time.Second).String()
 }
 
 // gchatLine is the Google Chat channel in a few words: its space, never

@@ -221,7 +221,7 @@ export interface WorkspaceDesktopUpdatesExtension {
 export interface WorkspaceHostAuthAdapter {
 	initAuth(): Promise<boolean>;
 	signedInEmail(): Promise<string | undefined>;
-	signIn(): Promise<void>;
+	signIn(opts?: { signal?: AbortSignal }): Promise<void>;
 	signOut(): Promise<void>;
 	needsSignIn?(): boolean;
 }

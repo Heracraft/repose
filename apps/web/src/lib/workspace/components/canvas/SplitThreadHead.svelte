@@ -17,6 +17,7 @@
 	import { formatShortcut } from '$lib/workspace/shortcuts';
 	import { workspaceStore, type ThreadTarget } from '$lib/workspace/store.svelte';
 	import InspectorHead from '../inspector/InspectorHead.svelte';
+	import BranchCue from '../shell/BranchCue.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import WorkMark from '../shell/WorkMark.svelte';
 
@@ -213,6 +214,7 @@
 		</div>
 	{/snippet}
 	{#snippet actions()}
+		<BranchCue thread={summary ?? detail} />
 		<div class="sth-menu-wrap" bind:this={menuEl}>
 			<button
 				type="button"
@@ -294,6 +296,10 @@
 />
 
 <style>
+	/* As the centre's head: its menus open over the thread's top fade, not under it. */
+	:global(header.ws-ih.sth) {
+		z-index: 25;
+	}
 	.sth-lead {
 		display: flex;
 		align-items: center;

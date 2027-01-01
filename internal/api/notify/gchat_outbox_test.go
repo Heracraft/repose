@@ -314,8 +314,8 @@ func TestGChatQuestionPostsWhilePresent(t *testing.T) {
 	}
 	var got string
 	_ = pool.QueryRow(ctx, "select coalesce(delivered ->> 'gchat', '') from events where id = $1", eid).Scan(&got)
-	if posts.Load() != 1 || got == notify.DeliveredHeld || got == "" {
-		t.Fatalf("posts %d, delivered.gchat %q: want the card posted while attached", posts.Load(), got)
+	if posts.Load() != 1 || got == "" {
+		t.Fatalf("posts %d, delivered.gchat %q: want the card posted", posts.Load(), got)
 	}
 }
 

@@ -8,6 +8,7 @@ import type {
 } from '$lib/api/types';
 import * as apiClient from '$lib/api/client';
 import { setTheme, theme } from '$lib/theme.svelte';
+import { forgetScroll } from './scrollMemory';
 import { ptyQuery } from './ptyQuery';
 import { WORKSPACE_SSE_TYPES } from './api';
 import {
@@ -70,6 +71,7 @@ export type DesktopMenuAction =
 	| 'new-thread'
 	| 'toggle-rail'
 	| 'open-palette'
+	| 'open-preview'
 	| 'open-browser'
 	| 'open-machine'
 	| 'popout-browser'
@@ -899,6 +901,9 @@ function enc(seg: string): string {
 export async function desktopGetHealth(signal?: AbortSignal): Promise<HealthResponse> {
 	const health = await desktopFetchJson<DesktopHealth>('/desktop/v1/health', { signal });
 	emitDesktopState({ health });
+	if (health.authenticated === false) {
+		notifyWorkspaceReadyOnce(0, 0);
+	}
 	return {
 		ok: health.ok,
 		mode: 'local',
@@ -907,16 +912,24 @@ export async function desktopGetHealth(signal?: AbortSignal): Promise<HealthResp
 	};
 }
 
-export async function desktopLogin(): Promise<{ status: string; auth_url?: string }> {
+export async function desktopLogin(opts?: {
+	signal?: AbortSignal;
+}): Promise<{ status: string; auth_url?: string }> {
 	const res = await desktopFetchJson<{ status: string; auth_url?: string }>(
 		'/desktop/v1/auth/login',
-		{ method: 'POST', body: JSON.stringify({ method: 'pkce', open_browser: true }) }
+		{
+			method: 'POST',
+			body: JSON.stringify({ method: 'pkce', open_browser: true }),
+			signal: opts?.signal,
+			timeoutMs: 180_000
+		}
 	);
 	await desktopGetHealth().catch(() => {});
 	return res;
 }
 
 export async function desktopLogout(): Promise<void> {
+	forgetScroll();
 	await workspaceThreadCache.clearForSignOut().catch(() => {});
 	await desktopFetchJson('/desktop/v1/auth/logout', { method: 'POST' });
 	await desktopGetHealth().catch(() => {});
@@ -1235,11 +1248,12 @@ export async function desktopControlPlaneRequest(
 	if (!bridge) throw new DesktopRequestError(500, 'Desktop bridge unavailable', 'internal');
 	const headers: Record<string, string> = { Accept: 'application/json' };
 	if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+	const timeoutMs = path.startsWith('/voice/') ? 95_000 : DESKTOP_MUTATION_TIMEOUT_MS;
 	const res = await bridge.request(`/desktop/v1/control${path}`, {
 		method: init.method,
 		headers,
 		body: init.body,
-		timeoutMs: DESKTOP_MUTATION_TIMEOUT_MS
+		timeoutMs
 	});
 	const empty = res.status === 204 || res.status === 304 || !res.bodyText;
 	return new Response(empty ? null : res.bodyText, {
@@ -1543,7 +1557,10 @@ export async function desktopWorkspaceRequest<T>(
 	if (init?.timeoutMs === undefined) {
 		if (init?.body instanceof FormData || /\/attachments(?:\/|\?|$)/.test(apiSubPath)) {
 			defaultTimeoutMs = DESKTOP_UPLOAD_TIMEOUT_MS;
-		} else if (method === 'POST' && /\/aside(?:\/|\?|$)/.test(apiSubPath)) {
+		} else if (
+			method === 'POST' &&
+			/\/(?:aside|threads\/suggest-done)(?:\/|\?|$)/.test(apiSubPath)
+		) {
 			defaultTimeoutMs = DESKTOP_ASIDE_TIMEOUT_MS;
 		} else if (method !== 'GET' && method !== 'HEAD') {
 			defaultTimeoutMs = DESKTOP_MUTATION_TIMEOUT_MS;
@@ -1597,8 +1614,14 @@ export async function desktopListThreads(
 			{ signal, timeoutMs }
 		);
 		const authoritative = Array.isArray(res?.threads);
+		const cloudSlug = isDesktopCloud() ? params.machine : undefined;
+		const threads = authoritative
+			? cloudSlug
+				? res.threads!.map((th) => (th.machine === cloudSlug ? th : { ...th, machine: cloudSlug }))
+				: res.threads!
+			: [];
 		return {
-			threads: authoritative ? res.threads! : [],
+			threads,
 			queried_machines: authoritative ? [params.machine] : []
 		};
 	}
@@ -1634,12 +1657,17 @@ export async function desktopListThreads(
 	const seen = new Set<string>();
 	const threads: ThreadSummary[] = [];
 	const queried: string[] = [];
+	const normalizeCloud = isDesktopCloud();
 	for (const item of settled) {
 		if (item.status !== 'fulfilled') continue;
 		if (item.value.authoritative) {
 			queried.push(item.value.slug);
 		}
-		for (const th of item.value.threads) {
+		for (const rawTh of item.value.threads) {
+			const th =
+				normalizeCloud && rawTh.machine !== item.value.slug
+					? { ...rawTh, machine: item.value.slug }
+					: rawTh;
 			const key = `${th.machine}:${th.id}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
@@ -1662,6 +1690,9 @@ export async function desktopGetThread(
 		{ signal, timeoutMs: CLOUD_RESOURCE_TIMEOUT_MS }
 	);
 	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	if (isDesktopCloud() && thread && thread.machine !== machine) {
+		return { thread: { ...thread, machine } };
+	}
 	return { thread };
 }
 
@@ -1680,6 +1711,9 @@ export async function desktopCreateThread(
 		}
 	);
 	const thread = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	if (isDesktopCloud() && thread && thread.machine !== machine) {
+		return { thread: { ...thread, machine } };
+	}
 	return { thread };
 }
 
@@ -2841,6 +2875,9 @@ function bindDesktopLifecycle(ctx: WorkspaceHostLifecycleContext): () => void {
 			case 'open-palette':
 				ctx.togglePalette();
 				break;
+			case 'open-preview':
+				ctx.toggleInspector('preview');
+				break;
 			case 'open-browser':
 				ctx.toggleInspector('browser');
 				break;
@@ -2932,8 +2969,8 @@ export function createDesktopHost(): WorkspaceHost {
 					const user = stateSnapshot.health?.user;
 					return user?.email || user?.handle || user?.github_login || undefined;
 				},
-				async signIn() {
-					await desktopLogin();
+				async signIn(opts) {
+					await desktopLogin(opts);
 				},
 				async signOut() {
 					await desktopLogout();

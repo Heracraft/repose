@@ -141,8 +141,8 @@ func HostedPlans() []Plan {
 // repose's fleet. A hosted plan includes hosts too since I-1704, so the
 // host count alone no longer tells the two kinds apart; the fleet memory
 // does. It answers "which product is this", and nothing
-// else: the Polar product and its description, the proration kind
-// (SameKind), and which plan the three cards leave out. It is the wrong
+// else: the Polar product and its description, the checkout trial rules,
+// and which plan the three cards leave out. It is the wrong
 // question for "does this plan sell repose's compute", which is
 // SellsFleetMemory, and keying a resource gate off it is what let a
 // plan with a host and fleet memory skip the gate while placement let
@@ -169,12 +169,6 @@ func OwnPlan() (Plan, bool) {
 	}
 	return Plan{}, false
 }
-
-// SameKind reports whether two plans sell the same kind of thing: both
-// hosted, or both own-hardware. A change across the two is refused
-// (service.ErrPlanKind), because Polar would prorate between products
-// that buy nothing alike (DECISIONS I-1364).
-func SameKind(a, b Plan) bool { return a.OwnHardware() == b.OwnHardware() }
 
 // ProjectCap is how many live projects, running or stopped, an account
 // may have, on every plan and without one (DECISIONS I-569). It is an

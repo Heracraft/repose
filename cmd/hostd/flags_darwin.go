@@ -25,4 +25,6 @@ func platformFlags(fs *flag.FlagSet, o *app.Options) {
 	fs.BoolVar(&o.Mac.RestBySave, "mac-rest-by-save", true, "an idle machine rests as a save file, giving all its memory back, while the Mac is unlocked; restored at the lock (DECISIONS I-1682, the owner's ruling ENG-273); false: it rests by pause, its memory held")
 	fs.DurationVar(&o.Mac.RestSaveAfter, "mac-rest-save-after", 30*time.Minute, "how long an idle machine rests by pause (a wake under a second, its memory held) before it is saved and gives its memory back; at once when macOS has under a quarter of its memory free; 0 saves at the pause (DECISIONS I-1682)")
 	fs.StringVar(&o.Mac.E2fsck, "mac-e2fsck", "", "e2fsck, which checks a restored snapshot's volume")
+	fs.StringVar(&o.Mac.GPULibDir, "mac-gpu-lib-dir", "", "directory containing libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib (default: <bundle>/lib, DECISIONS I-2808)")
+	fs.StringVar(&o.Mac.SharePorts, "mac-share-ports", "", "comma-separated Mac localhost ports to share with guests over vsock 5301 (PORT or GUEST:HOST, off by default, DECISIONS I-2810)")
 }

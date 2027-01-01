@@ -601,13 +601,23 @@ type AgentModelOption struct {
 // ModelOption is an alias for AgentModelOption.
 type ModelOption = AgentModelOption
 
+// VersionGatedModel describes a model omitted from Models because the
+// installed CLI binary is below MinVersion (DECISIONS I-2776, I-2813).
+type VersionGatedModel struct {
+	ID         string `json:"id"`
+	Label      string `json:"label,omitempty"`
+	MinVersion string `json:"min_version"`
+}
+
 type AgentOption struct {
-	Kind         AgentKind          `json:"kind"`
-	Label        string             `json:"label"`
-	Installed    bool               `json:"installed"`
-	Degraded     bool               `json:"degraded,omitempty"`
-	Models       []AgentModelOption `json:"models"`
-	DefaultModel string             `json:"default_model"`
+	Kind             AgentKind           `json:"kind"`
+	Label            string              `json:"label"`
+	Installed        bool                `json:"installed"`
+	Degraded         bool                `json:"degraded,omitempty"`
+	Models           []AgentModelOption  `json:"models"`
+	DefaultModel     string              `json:"default_model"`
+	InstalledVersion string              `json:"installed_version,omitempty"`
+	VersionGated     []VersionGatedModel `json:"version_gated,omitempty"`
 }
 
 type HealthResponse struct {
@@ -899,27 +909,37 @@ type UpdateTriggerRequest struct {
 	Prompt  *string    `json:"prompt,omitempty"`
 }
 
+// AgentModelDefault stores a user's preferred Workspace model and effort for a
+// specific agent brand so switching between harnesses preserves each harness's
+// chosen default (DECISIONS I-2813).
+type AgentModelDefault struct {
+	Model  string      `json:"model"`
+	Effort EffortLevel `json:"effort,omitempty"`
+}
+
 type MachinePreferences struct {
 	NotifyWhenAway bool `json:"notify_when_away"`
 	// WaitAtLimit keeps a thread a usage limit stopped where it is, until the
 	// person continues it.
-	WaitAtLimit              bool        `json:"wait_at_limit"`
-	NotifyChannelsConfigured bool        `json:"notify_channels_configured"`
-	DefaultAgent             AgentKind   `json:"default_agent,omitempty"`
-	DefaultModel             string      `json:"default_model,omitempty"`
-	DefaultEffort            EffortLevel `json:"default_effort,omitempty"`
+	WaitAtLimit              bool                            `json:"wait_at_limit"`
+	NotifyChannelsConfigured bool                            `json:"notify_channels_configured"`
+	DefaultAgent             AgentKind                       `json:"default_agent,omitempty"`
+	DefaultModel             string                          `json:"default_model,omitempty"`
+	DefaultEffort            EffortLevel                     `json:"default_effort,omitempty"`
+	AgentDefaults            map[AgentKind]AgentModelDefault `json:"agent_defaults,omitempty"`
 	// UsageReserve is the percent of each account's limit that goals leave for
 	// the person: 0, 10, 20 or 30 (docs/interfaces/workspace-goals.md).
 	UsageReserve int `json:"usage_reserve"`
 }
 
 type MachinePreferencesPatch struct {
-	UsageReserve   *int         `json:"usage_reserve,omitempty"`
-	NotifyWhenAway *bool        `json:"notify_when_away,omitempty"`
-	WaitAtLimit    *bool        `json:"wait_at_limit,omitempty"`
-	DefaultAgent   *AgentKind   `json:"default_agent,omitempty"`
-	DefaultModel   *string      `json:"default_model,omitempty"`
-	DefaultEffort  *EffortLevel `json:"default_effort,omitempty"`
+	UsageReserve   *int                            `json:"usage_reserve,omitempty"`
+	NotifyWhenAway *bool                           `json:"notify_when_away,omitempty"`
+	WaitAtLimit    *bool                           `json:"wait_at_limit,omitempty"`
+	DefaultAgent   *AgentKind                      `json:"default_agent,omitempty"`
+	DefaultModel   *string                         `json:"default_model,omitempty"`
+	DefaultEffort  *EffortLevel                    `json:"default_effort,omitempty"`
+	AgentDefaults  map[AgentKind]AgentModelDefault `json:"agent_defaults,omitempty"`
 }
 
 type ScreenshotCaptureRequest struct {
@@ -1202,4 +1222,26 @@ type ThreadSearchResponse struct {
 	// IndexReady is sent for a search without snippets. False means some
 	// threads were not read yet, and the same search finds more a moment later.
 	IndexReady *bool `json:"index_ready,omitempty"`
+}
+
+// SuggestDoneRequest is POST /api/v1/machines/{m}/threads/suggest-done: a
+// small model reads the open threads and names the ones that look finished.
+type SuggestDoneRequest struct {
+	ActiveThreadID string   `json:"active_thread_id,omitempty"`
+	CandidateIDs   []string `json:"candidate_ids,omitempty"`
+}
+
+// SuggestDoneItem is one thread the model thinks is finished, with its reason.
+type SuggestDoneItem struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
+// SuggestDoneResponse lists the suggestions; no thread changes.
+type SuggestDoneResponse struct {
+	Suggestions []SuggestDoneItem `json:"suggestions"`
+	Scanned     int               `json:"scanned"`
+	Model       string            `json:"model,omitempty"`
+	Agent       AgentKind         `json:"agent,omitempty"`
+	DurationMs  int64             `json:"duration_ms,omitempty"`
 }

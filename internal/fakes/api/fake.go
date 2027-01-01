@@ -16,7 +16,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/ca/testca"
 )
 
@@ -331,7 +330,7 @@ func (f *Fake) addUser(u User) {
 	if _, ok := f.users[u.ID]; ok {
 		return
 	}
-	f.users[u.ID] = &userRec{User: u, TZ: "UTC", CreatedAt: f.now(), NotifyHoldSeconds: int(notify.DefaultHold.Seconds()), GhMode: ghModeLogin}
+	f.users[u.ID] = &userRec{User: u, TZ: "UTC", CreatedAt: f.now(), GhMode: ghModeLogin}
 }
 
 func (f *Fake) now() time.Time {
@@ -846,6 +845,10 @@ func (f *Fake) register() {
 	f.handle("POST /v1/hosts/{id}/restart", f.restartHost)
 	f.handle("PUT /v1/hosts/{id}/update-hold", f.setUpdateHold)
 	f.handle("PUT /v1/hosts/{id}/freeze", f.setHostFreeze)
+	f.handle("PUT /v1/hosts/{id}/voice", f.setHostVoice)
+	f.handle("GET /v1/voice/status", f.voiceStatus)
+	f.handle("POST /v1/voice/warm", f.voiceWarm)
+	f.handle("POST /v1/voice/transcribe", f.voiceTranscribe)
 	f.handle("DELETE /v1/hosts/{id}/update-hold", f.clearUpdateHold)
 	f.handle("GET /v1/public/hostd-channel", f.hostdChannel)
 	f.handle("GET /v1/public/base", f.publicBase)

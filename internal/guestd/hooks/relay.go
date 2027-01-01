@@ -83,10 +83,13 @@ func (s *Server) SetRelay(rl Relay) {
 					limit = n
 				}
 			}
+			rawInc := strings.ToLower(strings.TrimSpace(q.Get("include_models")))
+			includeModels := rawInc == "1" || rawInc == "true" || rawInc == "yes"
 			res, err := flr.ListFiltered(callerOf(r), relay.ListRequest{
-				Scope: q.Get("scope"),
-				Query: q.Get("query"),
-				Limit: limit,
+				Scope:         q.Get("scope"),
+				Query:         q.Get("query"),
+				Limit:         limit,
+				IncludeModels: includeModels,
 			})
 			relayAnswer(w, res, err)
 			return

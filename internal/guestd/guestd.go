@@ -26,6 +26,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/freeze"
 	"github.com/heracraft/repose/internal/guestd/fs"
 	"github.com/heracraft/repose/internal/guestd/hooks"
+	"github.com/heracraft/repose/internal/guestd/hostports"
 	"github.com/heracraft/repose/internal/guestd/project"
 	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/guestd/relay"
@@ -177,7 +178,10 @@ type Server struct {
 	secrets *secrets.Handler
 	// conns is the connectors' set and the 9228 listener (DECISIONS
 	// I-1844, I-1860).
-	conns   *gconnectors.Handler
+	conns *gconnectors.Handler
+	// hostPorts manages opt-in guest loopback listeners forwarded to Mac
+	// host localhost over vsock port 5301 (DECISIONS I-2810).
+	hostPorts *hostports.Handler
 	ssh     *ssh.Handler
 	project *project.Handler
 	sampler *sample.Handler
@@ -259,6 +263,7 @@ func New(cfg Config) (*Server, error) {
 	s.fs = fs.New(paths, runner, 0, log)
 	s.secrets = secrets.New(paths, runner, log)
 	s.conns = gconnectors.New(paths, runner, log, cfg.Now)
+	s.hostPorts = hostports.New(log, nil)
 	s.conns.RefreshEnv = s.secrets.RefreshEnv
 	s.conns.DialHost = cfg.ConnectorDial
 	s.conns.AuthFailed = func(id string) {
@@ -781,7 +786,7 @@ func (s *Server) onAgentHook(h hooks.AgentHook) {
 		return
 	}
 	if !s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
-		InWindow: h.InWindow, AppCLI: h.AppCLI}, s.now()) {
+		InWindow: h.InWindow}, s.now()) {
 		return
 	}
 	s.relay.Observe("", h.Proc, h.Kind, h.Summary)

@@ -70,6 +70,12 @@ func (m *Manager) Features() []string {
 	if m.layerOn() {
 		f = append(f, FeatureGuestLayer, FeatureGuestAgentPacks)
 	}
+	if m.gpuReady() {
+		f = append(f, FeatureGPU)
+	}
+	if len(m.cfg.HostSharePorts) > 0 && m.d.HostPortFwd != nil {
+		f = append(f, FeatureHostPorts)
+	}
 	return f
 }
 

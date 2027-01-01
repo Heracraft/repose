@@ -11,7 +11,7 @@
 	import { contextMenuTarget, type ContextMenuInput } from '$lib/workspace/contextMenu.svelte';
 	import { terminalHeadMenu, terminalTabMenu } from '$lib/workspace/inspectorContextMenus';
 	import { machineWakeWords } from '$lib/workspace/machineState';
-	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { folderName, keptTerminals, terminalTabs } from '$lib/workspace/terminalTabs';
 	import {
@@ -469,7 +469,9 @@
 					<button
 						type="button"
 						class="tp-icon ws-interactive"
-						title={`Hide terminal (${formatShortcut('⌘J')})`}
+						title={shortcutPrefs.formatPrimary('terminal')
+							? `Hide terminal (${shortcutPrefs.formatPrimary('terminal')})`
+							: 'Hide terminal'}
 						aria-label="Hide terminal"
 						onclick={() => terminalPanel.hide()}
 					>

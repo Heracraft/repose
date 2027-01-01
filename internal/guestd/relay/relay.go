@@ -247,6 +247,8 @@ type Config struct {
 	WorkspaceDeliver func(ctx context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error)
 	// WorkspaceSpawn overrides Unix socket POST /internal/relay/spawn in tests (I-2604).
 	WorkspaceSpawn func(ctx context.Context, req WorkspaceSpawnRequest) (WorkspaceSpawnResponse, error)
+	// WorkspaceModels overrides Unix socket GET /internal/relay/models in tests (I-2813).
+	WorkspaceModels func(ctx context.Context) ([]AgentModelCatalog, error)
 	// OnFeedEvent receives live relay feed events in-process (tests/observers).
 	OnFeedEvent func(ev RelayFeedEvent)
 	Log         *slog.Logger
@@ -258,6 +260,7 @@ type Config struct {
 type Agent struct {
 	ID             string `json:"id"`
 	Agent          string `json:"agent"`
+	Model          string `json:"model,omitempty"`
 	Name           string `json:"name"`
 	Title          string `json:"title,omitempty"`
 	ThreadID       string `json:"thread_id,omitempty"`
@@ -278,22 +281,24 @@ type Agent struct {
 	Self           bool   `json:"self,omitempty"`
 }
 
-// ListRequest filters agents_list output (I-2632). An empty request uses
+// ListRequest filters agents_list output (I-2632, I-2813). An empty request uses
 // scope="active" and returns self, live working/needs_input peers, peers
 // spawned by self, peers with queued/unread mail, and recently active peers.
 type ListRequest struct {
-	Scope string `json:"scope,omitempty"` // active (default) | working | spawned | all
-	Query string `json:"query,omitempty"`
-	Limit int    `json:"limit,omitempty"`
+	Scope         string `json:"scope,omitempty"` // active (default) | working | spawned | all
+	Query         string `json:"query,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	IncludeModels bool   `json:"include_models,omitempty"`
 }
 
-// ListResult is the structured agents_list response (I-2632). Callers that
+// ListResult is the structured agents_list response (I-2632, I-2813). Callers that
 // only read .agents remain compatible.
 type ListResult struct {
-	Agents  []Agent `json:"agents"`
-	Total   int     `json:"total"`
-	Omitted int     `json:"omitted,omitempty"`
-	Hint    string  `json:"hint,omitempty"`
+	Agents          []Agent             `json:"agents"`
+	Total           int                 `json:"total"`
+	Omitted         int                 `json:"omitted,omitempty"`
+	Hint            string              `json:"hint,omitempty"`
+	AvailableModels []AgentModelCatalog `json:"available_models,omitempty"`
 }
 
 // SendRequest is agent_send. To accepts a single peer target, "@all", or
@@ -726,7 +731,7 @@ func (r *Relay) ListFiltered(caller Caller, req ListRequest) (ListResult, error)
 			unread = selfUnread
 		}
 		built = append(built, Agent{
-			ID: a.ID, Agent: a.Agent, Name: n, Title: a.Title, ThreadID: a.ThreadID,
+			ID: a.ID, Agent: a.Agent, Model: a.Model, Name: n, Title: a.Title, ThreadID: a.ThreadID,
 			ParentThreadID: a.ParentThreadID, IsSubagent: a.IsSubagent, Role: a.SubagentRole,
 			Dir: a.Dir, Branch: a.Branch, Pane: a.Pane,
 			Terminal: a.Terminal, State: a.State, Reach: a.Reach, CanSend: canSendWithDaemons(a, all, wsDaemonAgents),
@@ -794,12 +799,23 @@ func (r *Relay) ListFiltered(caller Caller, req ListRequest) (ListResult, error)
 	if omitted > 0 && query == "" && scope == "active" {
 		hint = fmt.Sprintf("%d older idle threads hidden; pass scope=\"all\" or query=\"...\" to search them, or address any thread directly with agent_send", omitted)
 	}
-	return ListResult{
+	res := ListResult{
 		Agents:  out,
 		Total:   total,
 		Omitted: omitted,
 		Hint:    hint,
-	}, nil
+	}
+	if req.IncludeModels {
+		mCtx, cancel := context.WithTimeout(context.Background(), wsModelsTimeout)
+		models, merr := r.fetchWorkspaceModels(mCtx)
+		cancel()
+		if merr == nil && len(models) > 0 {
+			res.AvailableModels = models
+		} else if merr != nil && res.Hint == "" {
+			res.Hint = "model catalog is temporarily unavailable (" + merr.Error() + ")"
+		}
+	}
+	return res, nil
 }
 
 func listRelevanceRank(ag Agent, spawnedBySelf bool) int {

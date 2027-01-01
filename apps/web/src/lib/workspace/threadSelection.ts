@@ -4,6 +4,9 @@ import type { ThreadSummary } from './types';
 /** How long an open thread sits untouched before the Idle sweep offers it. */
 export const IDLE_SWEEP_THRESHOLD_MS = 3 * 24 * 60 * 60 * 1000;
 
+/** Suggest done shows once a machine has this many threads it may ask about. */
+export const SUGGEST_DONE_MIN_CANDIDATES = 5;
+
 export interface SweepOptions {
 	nowMs: number;
 	/** The open thread stays out of the Idle sweep. */
@@ -112,6 +115,47 @@ export function computeDoneSweepKeys(
 		keys.push(threadKeyOf(thread));
 	}
 	return keys;
+}
+
+/**
+ * The threads Suggest done may ask about, as the machine decides them: open, not pinned, not
+ * working, not waiting on you or on a background task, and not the thread you have open.
+ */
+export function computeSuggestDoneCandidates(
+	threads: readonly ThreadSummary[],
+	opts?: Pick<SweepOptions, 'activeThreadKey' | 'isResting'>
+): ThreadSummary[] {
+	const out: ThreadSummary[] = [];
+	const seen = new Set<string>();
+	for (const thread of threads) {
+		if (isDone(thread) || thread.pinned) continue;
+		if (thread.status === 'working' || thread.status === 'needs_you') continue;
+		if (thread.bucket === 'active' || thread.bucket === 'needs_you') continue;
+		if (thread.waiting_background) continue;
+		if (opts?.isResting?.(thread)) continue;
+		const key = threadKeyOf(thread);
+		if (key === opts?.activeThreadKey || seen.has(key)) continue;
+		seen.add(key);
+		out.push(thread);
+	}
+	return out;
+}
+
+/** The candidates of each machine that has enough of them for Suggest done to be worth a run. */
+export function groupSuggestDoneCandidates(
+	candidates: readonly ThreadSummary[],
+	min: number = SUGGEST_DONE_MIN_CANDIDATES
+): Map<string, ThreadSummary[]> {
+	const byMachine = new Map<string, ThreadSummary[]>();
+	for (const thread of candidates) {
+		const list = byMachine.get(thread.machine);
+		if (list) list.push(thread);
+		else byMachine.set(thread.machine, [thread]);
+	}
+	for (const [machine, list] of byMachine) {
+		if (list.length < min) byMachine.delete(machine);
+	}
+	return byMachine;
 }
 
 export function summarizeSelectedThreads(

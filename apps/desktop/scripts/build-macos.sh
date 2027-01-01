@@ -3,7 +3,9 @@
 # layout, framework symlinks, and Mach-O @rpath closure, signs inside-out with
 # Hardened Runtime entitlements and notarizes via xcrun notarytool + stapler when
 # APPLE_SIGN_IDENTITY is set (or signs inside-out ad-hoc when unset), and produces
-# verified Repose-<ver>-macos-<arch>.dmg and Repose-<ver>-macos-<arch>.zip.
+# verified Repose-<ver>-macos-<arch>.dmg and Repose-<ver>-macos-<arch>.zip. The
+# DMG opens as a laid-out Finder window when Finder can be scripted on the build
+# machine, and as a plain one when it cannot.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +75,7 @@ mkdir -p "${OUT_DIR}"
 # and Resources/bin so macOS framework symlinks and bundle metadata stay intact.
 copy_bundle "${ELECTRON_APP}" "${APP_BUNDLE}"
 mv "${CONTENTS}/MacOS/Electron" "${CONTENTS}/MacOS/Repose"
+rm -f "${CONTENTS}/Resources/default_app.asar" "${CONTENTS}/Resources/electron.icns"
 mkdir -p "${CONTENTS}/Resources/app" "${CONTENTS}/Resources/bin"
 
 cp -a "${DESKTOP_DIR}/package.json" "${CONTENTS}/Resources/app/"
@@ -248,14 +251,147 @@ if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]] && command -v xcrun >/dev/null 2>&1; then
   fi
 fi
 
+# The disk image's Finder window: 540 by 360 points, Repose.app on the left, the
+# Applications link on the right, 96 point icons, over assets/dmg/dmg-bg (drawn by
+# scripts/gen-dmg-bg.mjs, which holds the same numbers). Finder writes the layout
+# into the volume's .DS_Store, so it is set on a mounted read-write image that is
+# then compressed.
+DMG_BG_DIR="${DESKTOP_DIR}/assets/dmg"
+DMG_WINDOW_W=540
+DMG_WINDOW_H=360
+DMG_TITLEBAR_H=28
+DMG_STYLE_TIMEOUT_S="${REPOSE_DMG_STYLE_TIMEOUT_S:-90}"
+
+# Lays the window out through Finder. Finder needs a login session and permission
+# to be scripted; a build machine may have neither, and the request can then wait
+# for a prompt nobody answers. The call is bounded, and a failure is the caller's
+# to report: the image is valid either way.
+style_dmg_window() {
+  local volume_name="$1"
+  local background_name="$2"
+  command -v osascript >/dev/null 2>&1 || return 1
+
+  osascript - "${volume_name}" "${background_name}" \
+    "${DMG_WINDOW_W}" "$((DMG_WINDOW_H + DMG_TITLEBAR_H))" <<'APPLESCRIPT' &
+on run argv
+  set volumeName to item 1 of argv
+  set backgroundName to item 2 of argv
+  set windowWidth to (item 3 of argv) as integer
+  set windowHeight to (item 4 of argv) as integer
+  tell application "Finder"
+    tell disk volumeName
+      open
+      set current view of container window to icon view
+      set toolbar visible of container window to false
+      set statusbar visible of container window to false
+      set the bounds of container window to {200, 120, 200 + windowWidth, 120 + windowHeight}
+      set viewOptions to the icon view options of container window
+      set arrangement of viewOptions to not arranged
+      set icon size of viewOptions to 96
+      set text size of viewOptions to 12
+      set label position of viewOptions to bottom
+      set background picture of viewOptions to file (".background:" & backgroundName)
+      set position of item "Repose.app" of container window to {150, 170}
+      set position of item "Applications" of container window to {390, 170}
+      close
+      open
+      update without registering applications
+      delay 2
+      close
+    end tell
+  end tell
+end run
+APPLESCRIPT
+  local script_pid=$!
+  local waited=0
+  while kill -0 "${script_pid}" 2>/dev/null; do
+    if (( waited >= DMG_STYLE_TIMEOUT_S )); then
+      kill "${script_pid}" 2>/dev/null || true
+      wait "${script_pid}" 2>/dev/null || true
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "${script_pid}"
+}
+
+detach_dmg() {
+  local device="$1"
+  for _ in 1 2 3; do
+    if hdiutil detach "${device}" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  hdiutil detach "${device}" -force >/dev/null
+}
+
 if command -v hdiutil >/dev/null 2>&1; then
   echo "==> Creating DMG ${DMG_PATH}"
   DMG_STAGE="$(mktemp -d)"
-  trap 'rm -rf "${DMG_STAGE}"' EXIT
+  DMG_RW="$(mktemp -u "${TMPDIR:-/tmp}/repose-dmg-XXXXXX").dmg"
+  trap 'rm -rf "${DMG_STAGE}" "${DMG_RW}"' EXIT
   copy_bundle "${APP_BUNDLE}" "${DMG_STAGE}/Repose.app"
   node "${CHECK_BUNDLE}" --app "${DMG_STAGE}/Repose.app" --arch "${ARCH_LABEL}" --version "${VERSION}"
   ln -s /Applications "${DMG_STAGE}/Applications"
-  hdiutil create -volname "Repose" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+
+  # The picture rides in a hidden folder. One TIFF holds the 1x and 2x drawings, so
+  # the window is sharp on a Retina display; without tiffutil the 1x PNG stands in.
+  DMG_BG_NAME=""
+  if [[ -f "${DMG_BG_DIR}/dmg-bg.png" ]]; then
+    mkdir -p "${DMG_STAGE}/.background"
+    if command -v tiffutil >/dev/null 2>&1 && [[ -f "${DMG_BG_DIR}/dmg-bg@2x.png" ]] \
+      && tiffutil -cathidpicheck "${DMG_BG_DIR}/dmg-bg.png" "${DMG_BG_DIR}/dmg-bg@2x.png" \
+        -out "${DMG_STAGE}/.background/dmg-bg.tiff" >/dev/null 2>&1; then
+      DMG_BG_NAME="dmg-bg.tiff"
+    else
+      rm -f "${DMG_STAGE}/.background/dmg-bg.tiff"
+      cp "${DMG_BG_DIR}/dmg-bg.png" "${DMG_STAGE}/.background/dmg-bg.png"
+      DMG_BG_NAME="dmg-bg.png"
+    fi
+  fi
+
+  # Room for Finder's .DS_Store on top of the bundle.
+  DMG_SIZE_MB=$(( $(du -sm "${DMG_STAGE}" | awk '{print $1}') + 48 ))
+  hdiutil create -volname "Repose" -srcfolder "${DMG_STAGE}" -ov -fs HFS+ \
+    -format UDRW -size "${DMG_SIZE_MB}m" "${DMG_RW}"
+
+  DMG_STYLED=0
+  DMG_ATTACH="$(hdiutil attach -readwrite -noverify -noautoopen "${DMG_RW}" 2>/dev/null)" || DMG_ATTACH=""
+  DMG_DEVICE="$(printf '%s\n' "${DMG_ATTACH}" | awk '/^\/dev\// {print $1; exit}')"
+  DMG_MOUNT="$(printf '%s\n' "${DMG_ATTACH}" | sed -n 's|^.*\(/Volumes/.*\)$|\1|p' | tail -n 1)"
+  if [[ -n "${DMG_DEVICE}" && -n "${DMG_MOUNT}" && -d "${DMG_MOUNT}" ]]; then
+    if [[ -n "${DMG_BG_NAME}" ]] && style_dmg_window "$(basename "${DMG_MOUNT}")" "${DMG_BG_NAME}"; then
+      # Finder writes .DS_Store a moment after it closes the window.
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if [[ -s "${DMG_MOUNT}/.DS_Store" ]]; then
+          DMG_STYLED=1
+          break
+        fi
+        sleep 1
+      done
+    fi
+    if command -v SetFile >/dev/null 2>&1 && [[ -d "${DMG_MOUNT}/.background" ]]; then
+      SetFile -a V "${DMG_MOUNT}/.background" || true
+    fi
+    rm -rf "${DMG_MOUNT}/.fseventsd" "${DMG_MOUNT}/.Trashes" 2>/dev/null || true
+    sync
+    detach_dmg "${DMG_DEVICE}"
+  else
+    echo "build-macos: warning: could not mount the read-write disk image to lay out its window" >&2
+    if [[ -n "${DMG_DEVICE}" ]]; then
+      detach_dmg "${DMG_DEVICE}" || true
+    fi
+  fi
+  if [[ "${DMG_STYLED}" == "1" ]]; then
+    echo "==> Laid out the disk image's Finder window (${DMG_BG_NAME})"
+  else
+    echo "build-macos: warning: Finder did not lay out the disk image's window (no login session, or no permission to script Finder within ${DMG_STYLE_TIMEOUT_S}s). The DMG is valid and opens as a plain window." >&2
+  fi
+
+  hdiutil convert "${DMG_RW}" -ov -format UDZO -imagekey zlib-level=9 -o "${DMG_PATH}"
+  rm -f "${DMG_RW}"
   hdiutil verify "${DMG_PATH}"
 
   if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then

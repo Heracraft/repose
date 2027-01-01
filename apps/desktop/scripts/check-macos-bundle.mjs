@@ -65,6 +65,11 @@ const REQUIRED_APP_FILES = [
 	'Contents/Resources/bin/repose-desktopd'
 ];
 
+const FORBIDDEN_APP_FILES = [
+	'Contents/Resources/default_app.asar',
+	'Contents/Resources/electron.icns'
+];
+
 const S_IFMT = 0o170000;
 const S_IFLNK = 0o120000;
 const S_IFDIR = 0o040000;
@@ -349,7 +354,7 @@ export function verifyMacAppBundle(appDir, opts = {}) {
 	}
 	const realApp = fs.realpathSync(absApp);
 
-	// 1. Verify required top-level files exist as regular files.
+	// 1. Verify required top-level files exist as regular files, and leftover Electron files were stripped.
 	for (const rel of REQUIRED_APP_FILES) {
 		const full = path.join(absApp, rel);
 		try {
@@ -359,6 +364,11 @@ export function verifyMacAppBundle(appDir, opts = {}) {
 			}
 		} catch {
 			errors.push(`Missing required bundle file: ${rel}`);
+		}
+	}
+	for (const rel of FORBIDDEN_APP_FILES) {
+		if (fs.existsSync(path.join(absApp, rel))) {
+			errors.push(`Leftover Electron file must be stripped from bundle: ${rel}`);
 		}
 	}
 
@@ -815,12 +825,18 @@ export function verifyMacAppZip(zipPath, opts = {}) {
 		return { ok: false, errors: [err.message], checkedSymlinks: 0 };
 	}
 
-	// 1. Required app files inside Repose.app/.
+	// 1. Required app files inside Repose.app/, and zero leftover Electron files.
 	for (const rel of REQUIRED_APP_FILES) {
 		const key = `Repose.app/${rel}`;
 		const entry = entries.get(key);
 		if (!entry || entry.isDir || entry.isSymlink) {
 			errors.push(`Zip missing required file: ${key}`);
+		}
+	}
+	for (const rel of FORBIDDEN_APP_FILES) {
+		const key = `Repose.app/${rel}`;
+		if (entries.has(key)) {
+			errors.push(`Zip contains leftover Electron file: ${key}`);
 		}
 	}
 

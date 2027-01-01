@@ -42,15 +42,6 @@ func TestPlanLimitMessageIsTheGates(t *testing.T) {
 	}
 }
 
-// The fake's plan_kind sentence is the api's, word for word, for the same
-// reason: a user who tries to move between the hosted plans and Own
-// hardware reads one sentence, whichever api answered (I-1364).
-func TestPlanKindMessageIsTheApis(t *testing.T) {
-	if MsgPlanKind != billing.MsgPlanKind {
-		t.Errorf("fake %q\n api %q", MsgPlanKind, billing.MsgPlanKind)
-	}
-}
-
 // The fake's own_hardware_plan_required sentence is the api's, word for
 // word, for the reason the plan_limit one is: it is what a buyer reads
 // when they try to add a Mac on a plan that sells no host, it names the

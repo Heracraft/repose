@@ -1587,6 +1587,7 @@ func (e *Engine) target(ctx context.Context, q store.Querier, p *store.Project) 
 		Fleet:           true,
 		Runtime:         store.NormalizeRuntime(p.GuestRuntime),
 		ThawHeadroomPct: e.cfg.ThawHeadroomPct,
+		GPU:             p.GPU,
 	}
 	if t.Runtime == store.RuntimeErofs {
 		arches, err := ErofsHostArches(ctx, q)

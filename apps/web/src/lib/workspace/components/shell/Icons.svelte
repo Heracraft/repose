@@ -109,7 +109,8 @@
 		| 'log-in'
 		| 'chevrons-down-up'
 		| 'rename'
-		| 'check-check';
+		| 'check-check'
+		| 'mic';
 </script>
 
 <script lang="ts">
@@ -479,6 +480,10 @@
 	{:else if name === 'check-check'}
 		<path d="M1.75 8.5 4.75 11.5 10.75 4.75" />
 		<path d="M8.6 10.6 9.5 11.5l4.75-5.25" />
+	{:else if name === 'mic'}
+		<rect x="5.75" y="2" width="4.5" height="7.25" rx="2.25" />
+		<path d="M3.25 7.75a4.75 4.75 0 0 0 9.5 0" />
+		<path d="M8 12.5V14.5M5.75 14.5h4.5" />
 	{/if}
 </svg>
 

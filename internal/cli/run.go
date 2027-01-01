@@ -77,6 +77,9 @@ type RunOptions struct {
 	// made if there is none and cloned on the machine from GitHub, with
 	// nothing synced from the laptop (DECISIONS I-1968).
 	Repo string
+	// GPU attaches opt-in Apple Silicon GPU passthrough on owned macOS 27+
+	// Mac hosts (DECISIONS I-2808). Off by default.
+	GPU bool
 }
 
 // opPollInterval is how often an op (and the project, for the phase
@@ -283,6 +286,18 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		}
 		if err := sizeExisting(ctx, e, res.Project, opts.Size); err != nil {
 			return err
+		}
+	}
+	if !attachOnly && res.Project != nil && opts.GPU && !res.Project.GPU {
+		if res.Project.State == "stopped" {
+			on := true
+			got, err := e.Client.PatchProject(ctx, res.Project.ID, PatchProjectRequest{GPU: &on})
+			if err != nil {
+				return err
+			}
+			res.Project = got
+		} else {
+			_, _ = fmt.Fprintf(e.ErrOut, "%s is already running without GPU; stop it first or resize with --gpu to enable GPU.\n", res.Project.Slug)
 		}
 	}
 	// runningMux is what a machine that was already running runs while
@@ -2178,6 +2193,9 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			// any of the account's hosts.
 			req.Host = opts.Host
 		}
+	}
+	if e.Cfg.resolveGPU(req.Name, opts.GPU, e.Cwd) {
+		req.GPU = true
 	}
 
 	waited := map[string]bool{}

@@ -69,8 +69,13 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "GET /v1/hosts/{id}/ops/{op_id}", a(s.getHostOp))
 	// The owner's update hold (DECISIONS I-2066).
 	s.route(m, "PUT /v1/hosts/{id}/freeze", a(s.setHostFreeze))
+	s.route(m, "PUT /v1/hosts/{id}/voice", a(s.setHostVoice))
 	s.route(m, "PUT /v1/hosts/{id}/update-hold", a(s.setUpdateHold))
 	s.route(m, "DELETE /v1/hosts/{id}/update-hold", a(s.clearUpdateHold))
+	// Account-wide host GPU voice dictation (DECISIONS I-2819).
+	s.route(m, "GET /v1/voice/status", a(s.voiceStatus))
+	s.route(m, "POST /v1/voice/warm", a(s.voiceWarm))
+	s.route(m, "POST /v1/voice/transcribe", a(s.voiceTranscribe))
 	// Projects
 	s.route(m, "GET /v1/projects", a(s.listProjects))
 	s.route(m, "POST /v1/projects", a(s.createProject))

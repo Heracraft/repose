@@ -41,8 +41,12 @@ const (
 	workspaceStateMinFontPx        = 12
 	workspaceStateMaxFontPx        = 22
 	workspaceStateDefaultFontPx    = 14
-	workspaceStateMaxGoalUIEntries = 200
-	workspaceStateMaxGoalKeyChars  = 256
+	workspaceStateMaxGoalUIEntries     = 200
+	workspaceStateMaxGoalKeyChars      = 256
+	workspaceStateMaxShortcutOverrides = 128
+	workspaceStateMaxShortcutIDChars   = 64
+	workspaceStateMaxShortcutCombos    = 4
+	workspaceStateMaxShortcutComboRune = 32
 )
 
 type workspaceThreadGroup struct {
@@ -80,6 +84,14 @@ type workspaceGoalUIState struct {
 	ByGoal          map[string]workspaceGoalUIPrefs `json:"by_goal,omitempty"`
 }
 
+type workspaceShortcutsPrefs struct {
+	Preset          string              `json:"preset"`
+	DefaultFollowUp string              `json:"default_follow_up,omitempty"`
+	SendKey         string              `json:"send_key,omitempty"`
+	Overrides       map[string][]string `json:"overrides,omitempty"`
+	UpdatedAt       int64               `json:"updated_at,omitempty"`
+}
+
 type workspaceSyncedState struct {
 	Version              int                        `json:"version"`
 	RailGroupMode        string                     `json:"rail_group_mode"`
@@ -93,6 +105,7 @@ type workspaceSyncedState struct {
 	ChatFontSize         int                        `json:"chat_font_size"`
 	DefaultModel         workspaceDefaultModelStore `json:"default_model"`
 	GoalUI               *workspaceGoalUIState      `json:"goal_ui,omitempty"`
+	Shortcuts            *workspaceShortcutsPrefs   `json:"shortcuts,omitempty"`
 }
 
 var (
@@ -423,6 +436,7 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 
 	defaultModel := normalizeWorkspaceDefaultModel(in.DefaultModel)
 	goalUI := normalizeWorkspaceGoalUI(in.GoalUI)
+	shortcuts := normalizeWorkspaceShortcuts(in.Shortcuts)
 
 	return workspaceSyncedState{
 		Version:              1,
@@ -437,6 +451,7 @@ func normalizeWorkspaceState(in *workspaceSyncedState, now time.Time) (workspace
 		ChatFontSize:         fontSize,
 		DefaultModel:         defaultModel,
 		GoalUI:               goalUI,
+		Shortcuts:            shortcuts,
 	}, nil
 }
 
@@ -625,4 +640,104 @@ func normalizeWorkspaceGoalUI(in *workspaceGoalUIState) *workspaceGoalUIState {
 	}
 	out.ByGoal = byGoal
 	return out
+}
+
+func validShortcutActionID(id string) bool {
+	if len(id) == 0 || len(id) > workspaceStateMaxShortcutIDChars {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeWorkspaceShortcuts(in *workspaceShortcutsPrefs) *workspaceShortcutsPrefs {
+	if in == nil {
+		return nil
+	}
+	preset := strings.TrimSpace(in.Preset)
+	switch preset {
+	case "repose", "claude", "t3code", "orca":
+	default:
+		preset = "repose"
+	}
+	defaultFollowUp := ""
+	if strings.TrimSpace(in.DefaultFollowUp) == "queue" {
+		defaultFollowUp = "queue"
+	}
+	sendKey := ""
+	if strings.TrimSpace(in.SendKey) == "mod-enter" {
+		sendKey = "mod-enter"
+	}
+	updatedAt := in.UpdatedAt
+	if updatedAt < 0 {
+		updatedAt = 0
+	}
+
+	var overrides map[string][]string
+	if len(in.Overrides) > 0 {
+		keys := make([]string, 0, len(in.Overrides))
+		for rawK := range in.Overrides {
+			k := strings.TrimSpace(rawK)
+			if !validShortcutActionID(k) {
+				continue
+			}
+			keys = append(keys, rawK)
+		}
+		sort.Strings(keys)
+		if len(keys) > workspaceStateMaxShortcutOverrides {
+			keys = keys[:workspaceStateMaxShortcutOverrides]
+		}
+		overrides = make(map[string][]string, len(keys))
+		for _, rawK := range keys {
+			k := strings.TrimSpace(rawK)
+			rawList := in.Overrides[rawK]
+			if rawList == nil {
+				continue
+			}
+			seen := make(map[string]struct{}, len(rawList))
+			combos := make([]string, 0, min(len(rawList), workspaceStateMaxShortcutCombos))
+			for _, rawCombo := range rawList {
+				if len(combos) >= workspaceStateMaxShortcutCombos {
+					break
+				}
+				c := strings.TrimSpace(rawCombo)
+				if c == "" || utf8.RuneCountInString(c) > workspaceStateMaxShortcutComboRune {
+					continue
+				}
+				if _, dup := seen[c]; dup {
+					continue
+				}
+				seen[c] = struct{}{}
+				combos = append(combos, c)
+			}
+			overrides[k] = combos
+		}
+		if len(overrides) == 0 {
+			overrides = nil
+		}
+	}
+
+	if preset == "repose" && defaultFollowUp == "" && sendKey == "" && len(overrides) == 0 && updatedAt == 0 {
+		return nil
+	}
+	return &workspaceShortcutsPrefs{
+		Preset:          preset,
+		DefaultFollowUp: defaultFollowUp,
+		SendKey:         sendKey,
+		Overrides:       overrides,
+		UpdatedAt:       updatedAt,
+	}
 }

@@ -48,6 +48,10 @@ const (
 	cloudWSReadHeaderTimeout     = 12 * time.Second
 	cloudWSWriteHeaderTimeout    = 45 * time.Second
 	cloudSSEHeaderTimeout        = 15 * time.Second
+	// Guest workspace SSE emits keepalives every 15s; 45s without any bytes
+	// indicates a silent half-open tunnel or proxy stall so desktopd closes
+	// the stream and lets EventSource reconnect and reconcile immediately.
+	cloudSSEIdleReadTimeout      = 45 * time.Second
 	cloudWorkspaceStateTimeout   = 10 * time.Second
 	workspaceStateMaxBodyBytes   = 128 << 10
 	workspaceThreadsMaxBodyBytes = 64 << 10
@@ -271,6 +275,7 @@ type cloudBackend struct {
 	wsReapInterval       time.Duration
 	wsIdleTTL           time.Duration
 	wsIdleTTLNoAutoFwd  time.Duration
+	sseIdleReadTimeout  time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -3636,6 +3641,13 @@ func (c *cloudBackend) tryProxySSHWorkspaceHTTP(w http.ResponseWriter, r *http.R
 	return !fallbackNeeded.Load()
 }
 
+func (c *cloudBackend) effectiveSSEIdleReadTimeout() time.Duration {
+	if c.sseIdleReadTimeout > 0 {
+		return c.sseIdleReadTimeout
+	}
+	return cloudSSEIdleReadTimeout
+}
+
 func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Request, slug string, tun *wsSSHTunnel, targetPath, targetQuery string) bool {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -3684,10 +3696,19 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	idleTimeout := c.effectiveSSEIdleReadTimeout()
+	var idleTimedOut atomic.Bool
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		idleTimedOut.Store(true)
+		_ = resp.Body.Close()
+	})
+	defer idleTimer.Stop()
+
 	buf := make([]byte, 8<<10)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			idleTimer.Reset(idleTimeout)
 			tun.touch()
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return true
@@ -3695,7 +3716,7 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 			flusher.Flush()
 		}
 		if rerr != nil {
-			if !errors.Is(rerr, io.EOF) && r.Context().Err() == nil {
+			if idleTimedOut.Load() || (!errors.Is(rerr, io.EOF) && r.Context().Err() == nil) {
 				c.invalidateWorkspaceTunnel(slug, tun)
 			}
 			return true
@@ -3914,10 +3935,17 @@ func (c *cloudBackend) proxyCloudSSE(w http.ResponseWriter, r *http.Request, str
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	idleTimeout := c.effectiveSSEIdleReadTimeout()
+	idleTimer := time.AfterFunc(idleTimeout, func() {
+		_ = resp.Body.Close()
+	})
+	defer idleTimer.Stop()
+
 	buf := make([]byte, 8<<10)
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			idleTimer.Reset(idleTimeout)
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}

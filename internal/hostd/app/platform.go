@@ -71,4 +71,11 @@ type MacOptions struct {
 	// RestSaveAfter is how long a machine rests by pause before it is
 	// saved (DECISIONS I-1682); 0 saves at the pause.
 	RestSaveAfter time.Duration
+	// GPULibDir is the directory containing libgfxstream_backend.dylib
+	// and libvulkan_kosmickrisp.dylib (default <bundle>/lib, I-2808).
+	GPULibDir string
+	// SharePorts is a comma-separated opt-in allowlist of Mac localhost
+	// ports shared with guests over vsock port 5301 (PORT or GUEST:HOST,
+	// off by default, DECISIONS I-2810).
+	SharePorts string
 }

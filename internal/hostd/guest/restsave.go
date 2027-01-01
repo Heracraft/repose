@@ -174,7 +174,7 @@ func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) boo
 		err = ensureDir(dir, 0o700, uid, gid)
 	}
 	if err == nil {
-		if err = fz.Snapshot(ctx, sock, dir); err != nil {
+		if err = fz.Snapshot(ctx, sock, dir); err != nil && !isGPUActiveSaveErr(err) {
 			m.saveFailed(ctx)
 		}
 	}

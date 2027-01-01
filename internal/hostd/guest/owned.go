@@ -78,11 +78,16 @@ var PressureEvery = 5 * time.Minute
 // exists only in a kernel built with compaction.
 const dropScript = "sync; echo 1 > /proc/sys/vm/drop_caches; if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi"
 
-// OwnedNestedVCPUs is the vCPUs each guest of an owned host under a
-// hypervisor boots with (DECISIONS I-1640): on the M4 appliance a node
-// build was fastest at two, within 1.1-1.3x of the same build run in the
-// appliance itself, and two guests at once suffered least at two.
-const OwnedNestedVCPUs uint32 = 2
+// OwnedNestedMinVCPUs and OwnedNestedMaxVCPUs bound the vCPUs each guest
+// of an owned host under a hypervisor boots with, one per physical core
+// of the host (DECISIONS I-2821). On a server with 4 cores a Go build
+// took 21.0 s at two, 12.5 s at four and 9.6 s at eight, and three at
+// once 25.9, 25.1 and 30.9 s: above the cores, busy guests slow each
+// other.
+const (
+	OwnedNestedMinVCPUs uint32 = 2
+	OwnedNestedMaxVCPUs uint32 = 4
+)
 
 // OwnedSliceCPUWeight is guests.slice's CPU weight on an owned host,
 // half of system.slice's default 100, so the appliance's own services
@@ -226,12 +231,11 @@ func (m *Manager) ownedThawFits(need uint64) bool {
 	return free >= need+OwnedThawFreeBytes
 }
 
-// ownedCPURoom refuses a start or a create on a nested owned host when the
-// guests that hold vCPUs (every one not stopped, failed or destroyed)
-// and the new one would boot with more vCPUs than the host has: on the
-// M4 appliance sixteen guest vCPUs on eight hung every guest, and they
-// stayed hung once the load was gone (the lab, 2026-11-25 23:49Z;
-// DECISIONS I-1640). Each counts at today's per-guest figure.
+// ownedCPURoom refuses a start or a create on an owned host run with
+// --owned-max-vcpus when the guests that hold vCPUs (every one not
+// stopped, failed or destroyed) and the new one would boot with more than
+// that together. Each counts at today's per-guest figure. Without the flag
+// free memory alone decides (DECISIONS I-2821).
 func (m *Manager) ownedCPURoom() *Error {
 	limit, per := m.cfg.OwnedMaxVCPUs, m.ownedClass().VCPUs
 	if limit == 0 {

@@ -28,7 +28,11 @@ const (
 	controlRelayMaxBody = 16 << 10
 	// Triggers carry up to 64 KiB inline prompts plus JSON metadata (I-2771).
 	controlRelayTriggerMaxBody = 128 << 10
-	controlRelayMaxReply       = 4 << 20
+	// Voice transcribe carries a base64-encoded WAV up to 16 MiB raw (~22 MiB JSON; I-2819).
+	controlRelayVoiceMaxBody = 24 << 20
+	controlRelayVoiceTimeout = 70 * time.Second
+	controlRelayWarmTimeout  = 90 * time.Second
+	controlRelayMaxReply     = 4 << 20
 	// How long a machine made through the relay can be taken back through it.
 	controlTakeBackWindow = 10 * time.Minute
 	controlTakeBackMax    = 64
@@ -42,6 +46,7 @@ type controlRoute struct {
 	// body forwards a JSON body of at most maxBody (default controlRelayMaxBody) bytes.
 	body    bool
 	maxBody int64
+	timeout time.Duration
 }
 
 const (
@@ -60,12 +65,20 @@ var (
 	controlWebhooksPath    = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks$`)
 	controlWebhookPath     = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks/` + controlTriggerName + `$`)
 	controlWebhookRotPath  = regexp.MustCompile(`^projects/` + controlProjectID + `/webhooks/` + controlTriggerName + `/rotate$`)
+	controlHostVoicePath   = regexp.MustCompile(`^hosts/` + controlProjectID + `/voice$`)
+	controlVoiceStatusPath = regexp.MustCompile(`^voice/status$`)
+	controlVoiceWarmPath   = regexp.MustCompile(`^voice/warm$`)
+	controlVoiceTransPath  = regexp.MustCompile(`^voice/transcribe$`)
 
 	controlRoutes = []controlRoute{
 		{method: http.MethodGet, path: regexp.MustCompile(`^me$`)},
 		{method: http.MethodGet, path: regexp.MustCompile(`^billing$`)},
 		{method: http.MethodGet, path: controlProjectsPath},
 		{method: http.MethodGet, path: regexp.MustCompile(`^hosts$`)},
+		{method: http.MethodPut, path: controlHostVoicePath, body: true},
+		{method: http.MethodGet, path: controlVoiceStatusPath},
+		{method: http.MethodPost, path: controlVoiceWarmPath, body: true, timeout: controlRelayWarmTimeout},
+		{method: http.MethodPost, path: controlVoiceTransPath, body: true, maxBody: controlRelayVoiceMaxBody, timeout: controlRelayVoiceTimeout},
 		{method: http.MethodGet, path: regexp.MustCompile(`^connectors/github/repos$`), query: true},
 		{method: http.MethodPost, path: controlProjectsPath, body: true},
 		{method: http.MethodPost, path: controlTrialPath},
@@ -184,7 +197,11 @@ func (c *cloudBackend) RelayControl(w http.ResponseWriter, r *http.Request, rt c
 		target += "?" + r.URL.RawQuery
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), controlRelayTimeout)
+	timeout := rt.timeout
+	if timeout <= 0 {
+		timeout = controlRelayTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	client := &http.Client{Transport: c.wsWriteTransport}
 
@@ -295,6 +312,10 @@ func (d *demoBackend) RelayControl(w http.ResponseWriter, _ *http.Request, _ con
 	writeError(w, http.StatusNotImplemented, "not_supported", "The demo has no repose account.", nil)
 }
 
-func (l *localBackend) RelayControl(w http.ResponseWriter, _ *http.Request, _ controlRoute, _ string) {
+func (l *localBackend) RelayControl(w http.ResponseWriter, r *http.Request, rt controlRoute, rest string) {
+	if strings.HasPrefix(rest, "voice/") {
+		l.relayLocalVoice(w, r, rt, rest)
+		return
+	}
 	writeError(w, http.StatusNotImplemented, "not_supported", "Local mode has no repose account.", nil)
 }

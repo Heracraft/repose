@@ -156,11 +156,6 @@ export interface Me {
 		 * the server has no VAPID key; absent from an api before it.
 		 */
 		push?: { public_key: string; devices: PushDevice[] } | null;
-		/**
-		 * How long a report waits while you are typing in the machine,
-		 * in seconds; 0 is off (I-1282). Absent from an api before it.
-		 */
-		hold_seconds?: number;
 	};
 	/**
 	 * The account's GitHub answer (I-1340, I-1342, I-1872). Absent from
@@ -507,6 +502,8 @@ export interface Project {
 	 * (I-1610): "" when the machine has none, null until a CLI has said.
 	 * Absent from an older api, which means unknown. */
 	checkout?: string | null;
+	/** Opt-in Apple Silicon GPU passthrough on owned macOS 27+ Macs (I-2808). */
+	gpu?: boolean;
 }
 
 export type GuestRuntime = 'nix' | 'erofs';
@@ -520,6 +517,51 @@ export interface HostFreeze {
 	state: 'on' | 'off' | 'no_tpm' | 'no_tools' | 'no_key';
 	choice?: 'on' | 'off';
 	tpm?: boolean;
+}
+
+/** Whether an Apple Silicon Mac host serves account-wide Workspace voice
+ * dictation via pinned headless Hex (DECISIONS I-2819). */
+export interface HostVoice {
+	state: 'off' | 'installing' | 'on' | 'no_room' | 'error';
+	choice?: 'on' | 'off';
+	model?: string;
+	ready: boolean;
+}
+
+/** GET /v1/voice/status account-wide response (DECISIONS I-2819, I-2822). */
+export interface AccountVoiceStatus {
+	available: boolean;
+	ready: boolean;
+	state?: string;
+	preload_eligible?: boolean;
+	backend?: string;
+	model?: string;
+	language?: string;
+	host_id?: string;
+	host_name?: string;
+	host_label?: string;
+}
+
+/** POST /v1/voice/warm response (DECISIONS I-2819). */
+export interface AccountVoiceWarmResult {
+	ready: boolean;
+	model: string;
+	warm_ms: number;
+	host_id?: string;
+	host_name?: string;
+	host_label?: string;
+}
+
+/** POST /v1/voice/transcribe response (DECISIONS I-2819). */
+export interface AccountVoiceTranscribeResult {
+	transcript: string;
+	duration_ms: number;
+	inference_ms: number;
+	backend: string;
+	model: string;
+	host_id?: string;
+	host_name?: string;
+	host_label?: string;
 }
 
 /**
@@ -565,12 +607,17 @@ export interface OwnedHost {
 	/** Whether a Linux host saves machines' memory to its disk, or why not,
 	 * and the owner's choice (I-2722). Absent on a Mac and an older hostd. */
 	freeze?: HostFreeze;
+	/** Whether an Apple Silicon Mac host runs opt-in Hex voice dictation
+	 * across all Workspace threads (I-2819). Absent on non-Mac or older hostd. */
+	voice?: HostVoice;
 	/** Total bytes in the host's guest disk pool, once reported (I-1992). */
 	disk_bytes?: number;
 	/** Free bytes left in the host's guest disk pool, once reported (I-1992). */
 	disk_free_bytes?: number;
 	/** True when the host's disk pool is nearly full and a destroy may skip its final snapshot (I-1994). */
 	snapshot_at_risk?: boolean;
+	/** True when this owned Apple Silicon Mac runs macOS 27+ and supports `--gpu` (I-2808). */
+	gpu?: boolean;
 	/** On a Mac host, what its running machines leave of
 	 * the memory it gives its machines (I-1690 amendment). */
 	room_bytes?: number;
@@ -924,9 +971,8 @@ export interface ProjectEvent {
 	/** The agent's `--link URL --label TEXT` (I-931). */
 	link?: AgentLink;
 	/**
-	 * Each channel's outcome: a send time, `held` while the presence hold
-	 * has it (I-689), `dropped: resolved`, or a failure. The row says so
-	 * only when nothing went out (I-1280).
+	 * Each channel's outcome: a send time, `dropped: resolved`, or a failure.
+	 * The row says so only when nothing went out (I-1280).
 	 */
 	delivered?: Record<string, string>;
 }

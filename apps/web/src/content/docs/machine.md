@@ -80,6 +80,13 @@ reverse = [5037, 11434]
 
 **Everything on the machine, agents included, reaches a lent port as a program on your laptop would.** Lend a database only with a password, and adb only with no phone plugged in.
 
+<a id="share-mac-localhost-ports"></a>
+### Your Mac host's ports on the machine
+
+On an owned Mac running macOS 15 or later, list up to 16 ports (`1024` and above, `PORT` or `GUEST:HOST`) in `<state>/share-ports` or `--mac-share-ports` to reach the Mac's `127.0.0.1` over vsock without an attached laptop.
+
+Sharing is off by default and refuses reserved ports (`2375`, `2376`, `5000`, `5300`, `5301`, `5353`, `5355`, `5900`, `6080`, `6081`, `9222`, `9224`-`9229`).
+
 ## Browser
 
 The machine runs one Chromium that your agents share: parallel agents get isolated tabs and windows while sharing your logins, navigating, filling forms and taking screenshots.
@@ -173,3 +180,15 @@ $ repose resize --size xl
 
 - A running machine is stopped, without a snapshot, and started again at the new size. Let running work finish first.
 - The disk and everything on it stay.
+
+## GPU on a Mac
+
+<a id="gpu-on-a-mac"></a>
+
+On an owned Apple silicon Mac running macOS 27 or later, pass `repose run --gpu` (`repose new --gpu`), set `gpu = true` in `repose.toml` or `default_gpu = true` in [`config.toml`](/docs/cli#config-toml), or check **GPU** in **New project**.
+
+Toggle an existing machine with `repose resize PROJECT --gpu` / `--no-gpu` or **Resize…**. Cloud hosts, Linux hosts, and macOS 26 or older refuse `--gpu`.
+
+- Exposes `/dev/dri/renderD128` inside Ubuntu (Vulkan 1.4, OpenGL 4.6 via Zink, WebGPU, and Docker `--device /dev/dri`).
+- Maps a lazy-faulted GPU shared memory bar: 4 GB on 16 GB Macs, 8 GB on 24 GB and larger Macs.
+- Idle GPU machines freeze and wake with `/dev/dri` ready on wake; repose refuses a freeze while an active GPU job holds VRAM so running jobs stay intact. Machines without `--gpu` attach no GPU device.

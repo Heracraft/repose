@@ -224,6 +224,9 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		}
 		return ok(&guestdv1.Response_SwapWorkspaceBinary{SwapWorkspaceBinary: res})
 
+	case *guestdv1.Request_SetHostPorts:
+		return empty(s.hostPorts.Set(r.SetHostPorts.GetPorts()))
+
 	default:
 		// An unknown request from a newer hostd. Saying so by code is what
 		// lets hostd degrade per request (docs/workstreams/04-guestd.md §8).

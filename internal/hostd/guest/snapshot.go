@@ -380,6 +380,9 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 			return nil, errf(CodeNotFound, "system closure %s is not in the host store", c.SystemClosure)
 		}
 	}
+	if c.Gpu && !m.gpuReady() {
+		return nil, errf(CodeInvalidArgument, "GPU is supported only on owned Apple Silicon Macs running macOS 27 or later")
+	}
 	idx, err := m.d.State.AllocIndex(c.GuestId, m.maxIndex)
 	if err != nil {
 		return nil, errf(CodeInsufficientCapacity, "%v", err)
@@ -388,7 +391,7 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 	mac, _ := MACAddr(c.GuestId)
 	g := &state.Guest{
 		GuestID: c.GuestId, ProjectID: c.ProjectId, UserID: c.UserId, ProjectSlug: c.ProjectSlug, RemoteURL: c.RemoteUrl,
-		Class: c.Class, VolumeBytes: c.VolumeBytes, SystemClosure: c.SystemClosure,
+		Class: c.Class, VolumeBytes: c.VolumeBytes, SystemClosure: c.SystemClosure, GPU: c.Gpu,
 		IP: m.ipForIndex(idx), MAC: mac, Tap: tap, CID: cidForIndex(idx), IPIndex: idx,
 		Env: c.Env, Principals: c.Principals, SSHCAPub: c.SshCaPub, HooksConfig: c.HooksConfig, ProjectJSON: c.ProjectJson,
 		BaseVersion: baseVersion,

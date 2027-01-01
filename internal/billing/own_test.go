@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/db/testdb"
@@ -174,11 +177,11 @@ func TestAPlanThatSellsFleetMemoryIsGatedOnIt(t *testing.T) {
 		t.Fatalf("usage on a plan that sells disk and egress: over %v stopped %v overage %d",
 			usage.DiskOver(), usage.EgressStopped(), usage.OverageCents)
 	}
-	// A plan that sells fleet memory and hosts both is the hosted kind,
+	// A plan that sells fleet memory and hosts both is a hosted plan,
 	// which every hosted plan is since I-1704: the memory, not the host
 	// count, says which product a plan is.
-	if !billing.SameKind(hybrid, billing.Solo) || hybrid.OwnHardware() {
-		t.Fatal("a plan with a host and fleet memory is the hosted kind")
+	if hybrid.OwnHardware() || !hybrid.SellsFleetMemory() {
+		t.Fatal("a plan with a host and fleet memory is a hosted plan")
 	}
 	if hybrid.Hosts != billing.UnlimitedHosts {
 		t.Fatalf("hosts %d", hybrid.Hosts)
@@ -454,42 +457,195 @@ func TestOwnHardwareWebhookAccepted(t *testing.T) {
 	}
 }
 
-// A plan cannot be changed between the hosted plans and Own hardware, in
-// either direction, and the refusal says what to do instead.
-func TestPlanKindRefusal(t *testing.T) {
+// fakeHoldSeats models a fleet with a waitlist hold so Own->Hosted seat checks
+// and conversion can be verified without importing internal/api/waitlist.
+type fakeHoldSeats struct {
+	pool      *db.Pool
+	total     int
+	holding   map[string]bool
+	converted []string
+}
+
+func (f *fakeHoldSeats) Count(ctx context.Context) (waitlist.Count, error) {
+	return (&billing.SubscriptionSeats{Pool: f.pool, Total: f.total}).Count(ctx)
+}
+
+func (f *fakeHoldSeats) Reserve(ctx context.Context, userID string, seats int) (bool, *waitlist.Place, error) {
+	ok, err := f.Fits(ctx, userID, seats)
+	return ok, nil, err
+}
+
+func (f *fakeHoldSeats) Fits(ctx context.Context, userID string, seats int) (bool, error) {
+	if f.total <= 0 {
+		return true, nil
+	}
+	c, err := f.Count(ctx)
+	if err != nil {
+		return false, err
+	}
+	own := 0
+	if f.holding[userID] {
+		own = 1
+	}
+	return c.Free+own >= seats, nil
+}
+
+func (f *fakeHoldSeats) Converted(_ context.Context, userID string) error {
+	f.converted = append(f.converted, userID)
+	delete(f.holding, userID)
+	return nil
+}
+
+// Users can switch directly between Own hardware and hosted plans (DECISIONS
+// I-2774): Own -> Hosted upgrades immediately (prorated, crediting any waitlist
+// hold and converting it); Hosted (monthly or annual) -> Own schedules for
+// period_end (monthly), keeps cloud machines running until renewal, and stops
+// fleet machines via webhook when Own takes effect while leaving own hosts up.
+func TestSwitchBetweenOwnHardwareAndHosted(t *testing.T) {
 	pool := testdb.Open(t)
 	f := newFakePolar()
 	defer f.Close()
 	ctx := context.Background()
-	p := billing.NewPolar(withOwn(testConfig(f)), quiet())
-	o := billing.NewOverage(pool, p, withOwn(testConfig(f)), &stopRecorder{}, nop(), quiet())
-	s := billing.NewService(pool, p, withOwn(testConfig(f)), &billing.SubscriptionSeats{Pool: pool, Total: 30}, o, quiet())
+	cfg := withOwn(testConfig(f))
+	cfg.ProductSoloAnnual = "prod_solo_annual_test"
+	cfg.ProductProAnnual = "prod_pro_annual_test"
+	p := billing.NewPolar(cfg, quiet())
+	o := billing.NewOverage(pool, p, cfg, &stopRecorder{}, nop(), quiet())
+	seats := &fakeHoldSeats{pool: pool, total: 10, holding: map[string]bool{}}
+	s := billing.NewService(pool, p, cfg, seats, o, quiet())
 
+	// 1. Own -> Own still refuses with ErrSamePlan.
 	owner := seedAccount(t, pool, "own", "active", "large", "running")
-	if _, err := s.ChangePlan(ctx, user(t, pool, owner), "solo"); !errors.Is(err, billing.ErrPlanKind) {
-		t.Fatalf("own to solo: %v", err)
-	}
-	if _, err := s.ChangePlan(ctx, user(t, pool, owner), "pro"); !errors.Is(err, billing.ErrPlanKind) {
-		t.Fatalf("own to pro: %v", err)
-	}
-	hosted := seedAccount(t, pool, "solo", "active", "", "")
-	f.AddSubscription(hosted.SubID, "ctm_"+hosted.Handle, "prod_solo_test", "active")
-	if _, err := s.ChangePlan(ctx, user(t, pool, hosted), "own"); !errors.Is(err, billing.ErrPlanKind) {
-		t.Fatalf("solo to own: %v", err)
-	}
-	// Nothing was sent to Polar for any of them.
-	for _, r := range f.Requests {
-		if strings.HasPrefix(r, "PATCH /subscriptions/") {
-			t.Fatalf("a refused change still reached Polar: %s", r)
-		}
-	}
-	// Within a kind the change still works, and so does choosing the
-	// current plan again.
-	if _, err := s.ChangePlan(ctx, user(t, pool, hosted), "pro"); err != nil {
-		t.Fatalf("solo to pro: %v", err)
-	}
+	f.AddSubscription(owner.SubID, "ctm_"+owner.Handle, "prod_own_test", "active")
 	if _, err := s.ChangePlan(ctx, user(t, pool, owner), "own"); !errors.Is(err, billing.ErrSamePlan) {
 		t.Fatalf("own to own: %v", err)
+	}
+	if _, err := s.ChangePlanInterval(ctx, user(t, pool, owner), "own", billing.IntervalYear); !errors.Is(err, billing.ErrIntervalNotForSale) {
+		t.Fatalf("own annual: %v", err)
+	}
+
+	// 2. Own -> Solo when full with no waitlist hold is refused with ErrNoSeat.
+	fullSeats := &fakeHoldSeats{pool: pool, total: 1, holding: map[string]bool{}}
+	holder := seedAccount(t, pool, "solo", "active", "", "")
+	_ = holder
+	fullSvc := billing.NewService(pool, p, cfg, fullSeats, o, quiet())
+	if _, err := fullSvc.ChangePlan(ctx, user(t, pool, owner), "solo"); !errors.Is(err, billing.ErrNoSeat) {
+		t.Fatalf("own to solo when full: %v", err)
+	}
+	// With a waitlist hold, GET /billing marks Solo available and Own -> Solo
+	// succeeds immediately and converts the waitlist entry.
+	fullSeats.holding[owner.UserID.String()] = true
+	ov, err := fullSvc.Overview(ctx, user(t, pool, owner))
+	if err != nil {
+		t.Fatalf("overview with hold: %v", err)
+	}
+	for _, raw := range ov["plans"].([]map[string]any) {
+		if raw["id"] == "solo" && raw["available"] != true {
+			t.Fatalf("solo should be available with waitlist hold: %+v", raw)
+		}
+		if raw["id"] == "plus" && raw["available"] != false {
+			t.Fatalf("plus (2 seats) should not be available with 1 held seat: %+v", raw)
+		}
+	}
+	ch, err := fullSvc.ChangePlan(ctx, user(t, pool, owner), "solo")
+	if err != nil {
+		t.Fatalf("own to solo with hold: %v", err)
+	}
+	if ch.Plan != "solo" || ch.BillingInterval != billing.IntervalMonth || ch.ScheduledPlan != nil {
+		t.Fatalf("own->solo result: %+v", ch)
+	}
+	if len(fullSeats.converted) != 1 || fullSeats.converted[0] != owner.UserID.String() {
+		t.Fatalf("waitlist not converted on own->solo: %v", fullSeats.converted)
+	}
+	sub, err := billing.LiveSubscription(ctx, pool, owner.UserID)
+	if err != nil || sub.Plan != "solo" || sub.Seats != 1 {
+		t.Fatalf("sub after own->solo: %+v, err=%v", sub, err)
+	}
+
+	// 3. Own -> Pro annual upgrades immediately and moves to year interval.
+	owner2 := seedAccount(t, pool, "own", "active", "", "")
+	f.AddSubscription(owner2.SubID, "ctm_"+owner2.Handle, "prod_own_test", "active")
+	ch, err = s.ChangePlanInterval(ctx, user(t, pool, owner2), "pro", billing.IntervalYear)
+	if err != nil {
+		t.Fatalf("own to pro annual: %v", err)
+	}
+	if ch.Plan != "pro" || ch.BillingInterval != billing.IntervalYear || ch.ScheduledPlan != nil {
+		t.Fatalf("own->pro annual: %+v", ch)
+	}
+	sub2, err := billing.LiveSubscription(ctx, pool, owner2.UserID)
+	if err != nil || sub2.Plan != "pro" || sub2.Seats != 4 || sub2.Interval() != billing.IntervalYear {
+		t.Fatalf("sub after own->pro annual: %+v, err=%v", sub2, err)
+	}
+
+	// 4. Hosted monthly -> Own schedules for period_end even with a running fleet
+	// machine; choosing the current plan again clears the pending update.
+	hosted := seedAccount(t, pool, "solo", "active", "large", "running")
+	f.AddSubscription(hosted.SubID, "ctm_"+hosted.Handle, "prod_solo_test", "active")
+	ch, err = s.ChangePlan(ctx, user(t, pool, hosted), "own")
+	if err != nil {
+		t.Fatalf("solo to own: %v", err)
+	}
+	if ch.Plan != "solo" || ch.ScheduledPlan == nil || *ch.ScheduledPlan != "own" || ch.ScheduledInterval == nil || *ch.ScheduledInterval != billing.IntervalMonth {
+		t.Fatalf("solo->own result: %+v", ch)
+	}
+	subH, err := billing.LiveSubscription(ctx, pool, hosted.UserID)
+	if err != nil || subH.ScheduledPlan == nil || *subH.ScheduledPlan != "own" {
+		t.Fatalf("sub after solo->own: %+v, err=%v", subH, err)
+	}
+	if got := subH.ChargeCents(*subH.PeriodEnd); got != billing.Own.PriceCents {
+		t.Fatalf("next charge for scheduled own = %d, want %d", got, billing.Own.PriceCents)
+	}
+	if _, err := s.ChangePlan(ctx, user(t, pool, hosted), "solo"); err != nil {
+		t.Fatalf("undo solo->own: %v", err)
+	}
+
+	// 5. Hosted annual -> Own with omitted interval defaults to month; explicit
+	// year is refused with ErrIntervalNotForSale.
+	annual := seedAccount(t, pool, "solo", "active", "large", "running")
+	if _, err := pool.Exec(ctx, "update subscriptions set billing_interval = 'year', price_cents = 27600 where id = $1", annual.SubID); err != nil {
+		t.Fatal(err)
+	}
+	f.AddSubscription(annual.SubID, "ctm_"+annual.Handle, "prod_solo_annual_test", "active")
+	if _, err := s.ChangePlanInterval(ctx, user(t, pool, annual), "own", billing.IntervalYear); !errors.Is(err, billing.ErrIntervalNotForSale) {
+		t.Fatalf("annual solo to own year: %v", err)
+	}
+	ch, err = s.ChangePlan(ctx, user(t, pool, annual), "own")
+	if err != nil {
+		t.Fatalf("annual solo to own (default interval): %v", err)
+	}
+	if ch.Plan != "solo" || ch.BillingInterval != billing.IntervalYear || ch.ScheduledPlan == nil || *ch.ScheduledPlan != "own" || ch.ScheduledInterval == nil || *ch.ScheduledInterval != billing.IntervalMonth {
+		t.Fatalf("annual solo->own result: %+v", ch)
+	}
+
+	// 6. Webhook applying scheduled Solo -> Own stops running fleet machines
+	// while leaving own-host machines running; webhook Own -> Solo converts waitlist.
+	ownHostID := uuid.New()
+	if _, err := pool.Exec(ctx, `insert into hosts (id, name, provider, region, state, owner_account_id, arch, wg_ip, guest_cidr)
+		values ($1, 'my-mac', 'mac', 'own', 'ready', $2, 'aarch64', '100.64.99.2', '10.99.0.0/24')`, ownHostID, hosted.UserID); err != nil {
+		t.Fatal(err)
+	}
+	ownProjID := uuid.New()
+	if _, err := pool.Exec(ctx, `insert into projects (id, user_id, host_id, name, slug, class, state, volume_bytes)
+		values ($1, $2, $3, 'mac-app', 'mac-app', 'large', 'running', 1073741824)`, ownProjID, hosted.UserID, ownHostID); err != nil {
+		t.Fatal(err)
+	}
+	stops := &stopRecorder{}
+	whSeats := &fakeHoldSeats{pool: pool, total: 10, holding: map[string]bool{}}
+	w := billing.NewWebhooks(pool, cfg, nop(), quiet())
+	w.Now = at(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
+	w.Stop = stops
+	w.Seats = whSeats
+	if err := post(t, w, f, event("subscription.updated", subData(hosted.SubID, hosted, "prod_own_test", "active", nil))); err != nil {
+		t.Fatalf("webhook solo->own: %v", err)
+	}
+	if len(stops.calls) != 1 || stops.calls[0].ProjectID == nil || *stops.calls[0].ProjectID != hosted.ProjectID {
+		t.Fatalf("expected only fleet project %s stopped on switch to own, got %+v", hosted.ProjectID, stops.calls)
+	}
+	if err := post(t, w, f, event("subscription.updated", subData(hosted.SubID, hosted, "prod_solo_test", "active", nil))); err != nil {
+		t.Fatalf("webhook own->solo: %v", err)
+	}
+	if len(whSeats.converted) != 1 || whSeats.converted[0] != hosted.UserID.String() {
+		t.Fatalf("expected webhook own->solo to convert waitlist, got %v", whSeats.converted)
 	}
 }
 

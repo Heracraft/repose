@@ -107,6 +107,13 @@ func (e *Engine) PlaceNewOn(ctx context.Context, tx db.Tx, p *store.Project, hos
 		detail["hosted_allowed"] = t.Fleet
 		return nil, &PlacementRefusal{Code: "capacity", Message: msg, Detail: detail}
 	}
+	if errors.Is(err, scheduler.ErrNoGPUHost) {
+		e.m.ScheduleTotal.WithLabelValues("no_gpu_host").Inc()
+		e.log.Warn("no owned Apple Silicon Mac host supports GPU", "event", "schedule_fail",
+			"project_id", p.ID.String(), "class", p.Class, "reason", "no_gpu_host")
+		return nil, &PlacementRefusal{Code: "capacity", Message: "GPU machines require a ready Apple Silicon Mac host running macOS 27 or later.",
+			Detail: map[string]any{"reason": "no_gpu_host", "hosted_allowed": false}}
+	}
 	if errors.Is(err, scheduler.ErrNoRuntimeHost) {
 		// No host runs this guest runtime, or none has its image for its
 		// arch (DECISIONS I-1464): no stopping guest frees that.

@@ -47,8 +47,6 @@ type NotifyPatch struct {
 	NtfyURL **string `json:"ntfy_url,omitempty"`
 	// GChatURL is the Google Chat webhook, the same way (I-692).
 	GChatURL **string `json:"gchat_url,omitempty"`
-	// HoldSeconds is the presence hold in seconds, 0 off (I-1282).
-	HoldSeconds *int `json:"hold_seconds,omitempty"`
 	// Slack points at nil to remove the Slack app (I-1800); there is no
 	// other value. SlackChannel is a channel's id or name, or "" for a DM.
 	Slack        *SlackRemove `json:"slack,omitempty"`
@@ -116,6 +114,9 @@ type CreateProjectRequest struct {
 	// CheckoutRemote, at its first start (repose run --repo, DECISIONS
 	// I-1968).
 	Clone bool `json:"clone,omitempty"`
+	// GPU attaches opt-in Apple Silicon GPU passthrough on owned macOS 27+
+	// Mac hosts (repose run --gpu, DECISIONS I-2808).
+	GPU bool `json:"gpu,omitempty"`
 	// PersonalOptOut keeps the account's machine.nix off the new machine
 	// (repose run --no-personal, DECISIONS I-490).
 	PersonalOptOut bool `json:"personal_opt_out,omitempty"`
@@ -161,6 +162,7 @@ func (c *Client) GetProject(ctx context.Context, id string) (*Project, error) {
 
 type PatchProjectRequest struct {
 	Class           *string `json:"class,omitempty"`
+	GPU             *bool   `json:"gpu,omitempty"`
 	HoldBaseUpdates *bool   `json:"hold_base_updates,omitempty"`
 	AgentDefault    *string `json:"agent_default,omitempty"`
 	TZ              *string `json:"tz,omitempty"`

@@ -152,6 +152,7 @@ type OwnedHost struct {
 	State           string         `json:"state"`
 	Provider        string         `json:"provider,omitempty"`
 	Arch            string         `json:"arch,omitempty"`
+	GPU             bool           `json:"gpu,omitempty"`
 	MemBytes        int64          `json:"mem_bytes"`
 	VCPUs           int            `json:"vcpus"`
 	Cores           int            `json:"cores"`
@@ -183,6 +184,8 @@ type OwnedHost struct {
 	UpdateHoldUntil *time.Time `json:"update_hold_until,omitempty"`
 	// Freeze is a Linux host's setting for saving memory (I-2722).
 	Freeze *HostFreeze `json:"freeze,omitempty"`
+	// Voice is an Apple Silicon Mac host's voice dictation setting (I-2819).
+	Voice *HostVoice `json:"voice,omitempty"`
 	// RestartingSince is set while the host restarts through repose
 	// (I-1690 amendment).
 	RestartingSince *time.Time `json:"restarting_since,omitempty"`
@@ -871,6 +874,78 @@ func (f *Fake) SetOwnedHostOffline(id string, quiet time.Duration) {
 	}
 }
 
+// SetHostGPU marks an owned host as supporting Apple Silicon GPU
+// passthrough (I-2808).
+func (f *Fake) SetHostGPU(hostID string, gpu bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.ID == hostID || h.Name == hostID {
+			h.GPU = gpu
+			return
+		}
+	}
+}
+
+func (f *Fake) checkCreateGPU(u *userRec, placement string, pin *ownedHostRec) *apiError {
+	if placement == "hosted" {
+		return invalid("GPU machines run only on an Apple Silicon Mac you own running macOS 27 or later, not on hosted servers.").
+			withDetail(map[string]any{"reason": "gpu_unsupported"})
+	}
+	if pin != nil {
+		if !pin.GPU {
+			if pin.Provider == "mac" && pin.Arch == "aarch64" {
+				return invalid("%s does not support GPU. Upgrade it to macOS 27 or later with Repose's GPU libraries installed.", pin.Name).
+					withDetail(map[string]any{"reason": "gpu_unsupported", "host": pin.Name})
+			}
+			return invalid("%s does not support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later.", pin.Name).
+				withDetail(map[string]any{"reason": "gpu_unsupported", "host": pin.Name})
+		}
+		return nil
+	}
+	owned, hasGPU := 0, false
+	for _, h := range f.ownedHosts {
+		if h.owner != u.ID || h.State == "retired" || h.State == "lost" {
+			continue
+		}
+		owned++
+		if h.GPU {
+			hasGPU = true
+		}
+	}
+	if owned == 0 {
+		return invalid("GPU machines require an Apple Silicon Mac you own running macOS 27 or later.").
+			withDetail(map[string]any{"reason": "gpu_unsupported"})
+	}
+	if !hasGPU {
+		return invalid("None of your hosts support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later.").
+			withDetail(map[string]any{"reason": "gpu_unsupported"})
+	}
+	return nil
+}
+
+func (f *Fake) checkPatchGPU(u *userRec, p *project) *apiError {
+	if p.HostID == "" {
+		return invalid("GPU machines run only on an Apple Silicon Mac you own running macOS 27 or later, not on hosted servers.").
+			withDetail(map[string]any{"reason": "gpu_unsupported"})
+	}
+	for _, h := range f.ownedHosts {
+		if h.ID == p.HostID && h.owner == u.ID {
+			if h.GPU {
+				return nil
+			}
+			if h.Provider == "mac" && h.Arch == "aarch64" {
+				return invalid("%s does not support GPU. Upgrade it to macOS 27 or later with Repose's GPU libraries installed.", h.Name).
+					withDetail(map[string]any{"reason": "gpu_unsupported", "host": h.Name})
+			}
+			return invalid("%s does not support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later.", h.Name).
+				withDetail(map[string]any{"reason": "gpu_unsupported", "host": h.Name})
+		}
+	}
+	return invalid("GPU machines run only on an Apple Silicon Mac you own running macOS 27 or later, not on hosted servers.").
+		withDetail(map[string]any{"reason": "gpu_unsupported"})
+}
+
 // SetProjectHost places a project on a host, which the real api's
 // scheduler does at the create and the fake does not do at all.
 func (f *Fake) SetProjectHost(projectID, hostID string) {
@@ -923,7 +998,7 @@ func (f *Fake) ownedHostName(hostID string) string {
 // wait is the host the create waits for instead (I-1700): the pinned
 // host, or the oldest of the account's, that is still installing, when
 // no host of the account's can take the machine now.
-func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) (id string, wait *ownedHostRec, e *apiError) {
+func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec, gpu bool) (id string, wait *ownedHostRec, e *apiError) {
 	if placement == "hosted" {
 		return "", nil, nil
 	}
@@ -934,7 +1009,7 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 	if pin != nil {
 		// The pinned host alone, under the same memory term (I-1586,
 		// I-1630).
-		if free, need := f.room(pin, class); pin.State == "ready" && free >= need {
+		if free, need := f.room(pin, class); pin.State == "ready" && free >= need && (!gpu || pin.GPU) {
 			return pin.ID, nil, nil
 		}
 		if f.waitableHost(pin) {
@@ -951,8 +1026,10 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 			// it reports free against a gigabyte and no class (I-1630),
 			// and no CPU term (I-1586): the most free first, as the
 			// scheduler orders.
-			if free, need := f.room(h, class); h.State == "ready" && free >= need && free > bestFree {
-				best, bestFree = h.ID, free
+			if (!gpu || h.GPU) && h.State == "ready" {
+				if free, need := f.room(h, class); free >= need && free > bestFree {
+					best, bestFree = h.ID, free
+				}
 			}
 			own = append(own, h)
 		}

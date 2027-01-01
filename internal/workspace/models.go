@@ -127,6 +127,7 @@ type ModelDiscovery struct {
 	lastGood          map[AgentKind]AgentOption
 	inFlight          *modelProbeFlight
 	claudeFingerprint string
+	configFingerprint string
 	versionCache      map[string]cliVersionCacheEntry
 	onUpdated         func([]AgentOption)
 }
@@ -210,6 +211,7 @@ func (md *ModelDiscovery) Invalidate() {
 	md.degradedStreak = 0
 	md.inFlight = nil
 	md.claudeFingerprint = ""
+	md.configFingerprint = ""
 	clear(md.versionCache)
 	md.mu.Unlock()
 }
@@ -231,6 +233,7 @@ func (md *ModelDiscovery) InvalidateAgent(agent AgentKind) {
 	md.degradedStreak = 0
 	md.inFlight = nil
 	md.claudeFingerprint = ""
+	md.configFingerprint = ""
 	clear(md.versionCache)
 	delete(md.lastGood, agent)
 	var diskSnap map[AgentKind]AgentOption
@@ -373,6 +376,7 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 		defer cancel()
 
 		claudeFP := claudeCatalogFingerprint(md.homeDir)
+		cfgFP := md.computeConfigFingerprint()
 		results, liveOK := md.probeAll(probeCtx)
 
 		md.mu.Lock()
@@ -430,6 +434,7 @@ func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
 			md.hasCached = true
 			md.seededFromDisk = false
 			md.claudeFingerprint = claudeFP
+			md.configFingerprint = cfgFP
 			if md.onUpdated != nil && !agentCatalogEqual(prevCached, results) {
 				notifyFn = md.onUpdated
 				notifySnap = normalizeAgents(cloneAgentOptions(results))
@@ -478,7 +483,8 @@ func (md *ModelDiscovery) DefaultModel(ctx context.Context, agent AgentKind) str
 
 // DefaultModelFast returns the default model for agent without spawning slow
 // subprocess probes: it reads the fresh cache, or for Claude reads the local
-// disk catalog (<1ms), or uses lastGood / minimal fallback.
+// disk catalog (<2ms), or overlays local config-file defaults / lastGood while
+// kicking off a background SWR refresh so stale caches converge (I-2813).
 func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
 	if md == nil {
 		return minimalFallbackDefault(agent)
@@ -489,11 +495,15 @@ func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
 	if agent == AgentClaude {
 		if spec, ok := agentSpecFor(AgentClaude); ok {
 			opt, liveOK := md.probeOne(context.Background(), spec)
+			md.mu.Lock()
 			if opt.Installed && liveOK && len(opt.Models) > 0 {
-				md.mu.Lock()
 				md.lastGood[AgentClaude] = cloneAgentOption(opt)
-				md.mu.Unlock()
 			}
+			md.mergeCachedAgentLocked(opt)
+			if md.hasCached || md.seededFromDisk {
+				md.ensureFlightLocked()
+			}
+			md.mu.Unlock()
 			if opt.DefaultModel != "" {
 				return opt.DefaultModel
 			}
@@ -502,11 +512,201 @@ func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
 	md.mu.Lock()
 	md.loadDiskCacheLocked(md.nowFn())
 	lg, hasLG := md.lastGood[agent]
+	if md.hasCached || md.seededFromDisk {
+		md.ensureFlightLocked()
+	}
 	md.mu.Unlock()
+	if cfgDef := readAgentConfigDefault(md.homeDir, agent); cfgDef != "" {
+		return cfgDef
+	}
 	if hasLG && lg.DefaultModel != "" {
 		return lg.DefaultModel
 	}
 	return minimalFallbackDefault(agent)
+}
+
+// AgentsForResolve returns an up-to-date agent catalog suitable for resolving
+// defaults and model IDs during thread creation, delegation, and model listing
+// without letting expired caches or 7-day-old disk snapshots pin stale models
+// (DECISIONS I-2813).
+func (md *ModelDiscovery) AgentsForResolve(ctx context.Context, agent AgentKind) []AgentOption {
+	if md == nil {
+		return normalizeAgents(nil)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	md.mu.Lock()
+	now := md.nowFn()
+	md.loadDiskCacheLocked(now)
+	if md.cacheFreshLocked(now) && len(md.cached) > 0 {
+		out := cloneAgentOptions(md.cached)
+		md.mu.Unlock()
+		return normalizeAgents(out)
+	}
+	var base []AgentOption
+	if md.hasCached && len(md.cached) > 0 {
+		base = cloneAgentOptions(md.cached)
+	} else if md.seededFromDisk && len(md.lastGood) > 0 {
+		base = md.buildFallbackFromLastGoodLocked()
+	}
+	md.mu.Unlock()
+
+	// Completely cold daemon and caller wants the full catalog: run Discover.
+	if len(base) == 0 && agent == "" {
+		return md.Discover(ctx)
+	}
+
+	// Claude discovery reads local files only (<2ms); always refresh it when
+	// the cache is not fresh so new catalogs or upgraded binaries take effect
+	// immediately instead of returning stale disk snapshots.
+	if agent == AgentClaude || agent == "" {
+		if spec, ok := agentSpecFor(AgentClaude); ok {
+			opt, liveOK := md.probeOne(ctx, spec)
+			md.mu.Lock()
+			if opt.Installed && liveOK && len(opt.Models) > 0 {
+				md.lastGood[AgentClaude] = cloneAgentOption(opt)
+			}
+			md.mergeCachedAgentLocked(opt)
+			md.ensureFlightLocked()
+			md.mu.Unlock()
+			base = replaceOrAppendAgentOption(base, opt)
+		}
+		if len(base) > 0 {
+			applyLocalConfigDefaultsToCatalog(md.homeDir, base)
+			return normalizeAgents(base)
+		}
+	}
+
+	// Specific non-Claude agent: if we have a cached/disk catalog for it,
+	// return immediately with any fresh local config-file default overlaid and
+	// trigger a background refresh; if completely cold, probe just this agent.
+	if agent != "" {
+		hasTarget := false
+		for _, opt := range base {
+			if opt.Kind == agent && len(opt.Models) > 0 {
+				hasTarget = true
+				break
+			}
+		}
+		if !hasTarget {
+			if spec, ok := agentSpecFor(agent); ok {
+				opt, liveOK := md.probeOne(ctx, spec)
+				md.mu.Lock()
+				if opt.Installed && liveOK && len(opt.Models) > 0 {
+					md.lastGood[opt.Kind] = cloneAgentOption(opt)
+				}
+				md.mergeCachedAgentLocked(opt)
+				md.ensureFlightLocked()
+				md.mu.Unlock()
+				base = replaceOrAppendAgentOption(base, opt)
+				return normalizeAgents(base)
+			}
+		}
+		md.mu.Lock()
+		md.ensureFlightLocked()
+		md.mu.Unlock()
+		applyLocalConfigDefaultsToCatalog(md.homeDir, base)
+		return normalizeAgents(base)
+	}
+
+	return md.DiscoverSWR(ctx)
+}
+
+func (md *ModelDiscovery) mergeCachedAgentLocked(opt AgentOption) {
+	if !md.hasCached || len(md.cached) == 0 {
+		return
+	}
+	for i := range md.cached {
+		if md.cached[i].Kind == opt.Kind {
+			md.cached[i] = cloneAgentOption(opt)
+			return
+		}
+	}
+}
+
+func replaceOrAppendAgentOption(list []AgentOption, opt AgentOption) []AgentOption {
+	for i := range list {
+		if list[i].Kind == opt.Kind {
+			list[i] = cloneAgentOption(opt)
+			return list
+		}
+	}
+	return append(list, cloneAgentOption(opt))
+}
+
+func readAgentConfigDefault(homeDir string, agent AgentKind) string {
+	if homeDir == "" {
+		return ""
+	}
+	switch agent {
+	case AgentCodex:
+		if data, err := os.ReadFile(filepath.Join(homeDir, ".codex", "config.toml")); err == nil {
+			if m := parseCodexConfigModel(data); isSafeModelArg(m) {
+				return m
+			}
+		}
+	case AgentOpenCode:
+		if data, err := os.ReadFile(filepath.Join(homeDir, ".config", "opencode", "opencode.json")); err == nil {
+			if m := parseOpenCodeConfigModel(data); isSafeModelArg(m) {
+				return m
+			}
+		}
+	case AgentPi:
+		if data, err := os.ReadFile(filepath.Join(homeDir, ".pi", "agent", "settings.json")); err == nil {
+			st := parsePiSettings(data)
+			if d := piDefaultFromSettings(st, nil); isSafePiModelArg(d) {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+func applyLocalConfigDefaultsToCatalog(homeDir string, agents []AgentOption) {
+	if homeDir == "" {
+		return
+	}
+	for i := range agents {
+		if !agents[i].Installed {
+			continue
+		}
+		switch agents[i].Kind {
+		case AgentCodex:
+			if cfg := readAgentConfigDefault(homeDir, AgentCodex); cfg != "" {
+				agents[i].Models = ensureModelPresent(agents[i].Models, cfg, cfg, "openai")
+				agents[i].DefaultModel = cfg
+			}
+		case AgentOpenCode:
+			if cfg := readAgentConfigDefault(homeDir, AgentOpenCode); cfg != "" {
+				prov, modPart, hasSlash := strings.Cut(cfg, "/")
+				label := cfg
+				if hasSlash && prov != "" && modPart != "" {
+					label = modPart
+				} else {
+					prov = ""
+				}
+				agents[i].Models = ensureModelPresent(agents[i].Models, cfg, label, prov)
+				agents[i].DefaultModel = cfg
+			}
+		case AgentPi:
+			if data, err := os.ReadFile(filepath.Join(homeDir, ".pi", "agent", "settings.json")); err == nil {
+				st := parsePiSettings(data)
+				if d := piDefaultFromSettings(st, agents[i].Models); isSafePiModelArg(d) {
+					prov, modPart, hasSlash := strings.Cut(d, "/")
+					label := d
+					if hasSlash && prov != "" && modPart != "" {
+						label = modPart
+					} else {
+						prov = ""
+					}
+					agents[i].Models = ensureModelPresent(agents[i].Models, d, label, prov)
+					agents[i].DefaultModel = d
+				}
+			}
+		}
+	}
 }
 
 func (md *ModelDiscovery) cacheFreshLocked(now time.Time) bool {
@@ -514,6 +714,9 @@ func (md *ModelDiscovery) cacheFreshLocked(now time.Time) bool {
 		return false
 	}
 	if md.homeDir != "" && claudeCatalogFingerprint(md.homeDir) != md.claudeFingerprint {
+		return false
+	}
+	if md.configFingerprint != "" && md.computeConfigFingerprint() != md.configFingerprint {
 		return false
 	}
 	ttl := md.cachedTTL
@@ -607,15 +810,17 @@ func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOp
 	opt.Installed = true
 
 	var (
-		models []AgentModelOption
-		def    string
-		ok     bool
+		models       []AgentModelOption
+		def          string
+		installedVer string
+		versionGated []VersionGatedModel
+		ok           bool
 	)
 	switch spec.kind {
 	case AgentClaude:
-		models, def, ok = md.probeClaudeCtx(ctx)
+		models, def, installedVer, versionGated, ok = md.probeClaudeDetailed(ctx)
 	case AgentCodex:
-		models, def, ok = md.probeCodex(ctx)
+		models, def, installedVer, versionGated, ok = md.probeCodexDetailed(ctx)
 	case AgentAgy:
 		models, def, ok = md.probeAgy(ctx)
 	case AgentGemini:
@@ -625,6 +830,8 @@ func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOp
 	case AgentPi:
 		models, def, ok = md.probePi(ctx)
 	}
+	opt.InstalledVersion = installedVer
+	opt.VersionGated = versionGated
 
 	if ok && len(models) > 0 {
 		opt.Models = applyModelCapabilities(spec.kind, models)
@@ -685,6 +892,11 @@ func (md *ModelDiscovery) probeClaude() ([]AgentModelOption, string, bool) {
 }
 
 func (md *ModelDiscovery) probeClaudeCtx(ctx context.Context) ([]AgentModelOption, string, bool) {
+	models, def, _, _, ok := md.probeClaudeDetailed(ctx)
+	return models, def, ok
+}
+
+func (md *ModelDiscovery) probeClaudeDetailed(ctx context.Context) ([]AgentModelOption, string, string, []VersionGatedModel, bool) {
 	settingsPref := ""
 	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".claude", "settings.json")); err == nil {
 		settingsPref = parseClaudeSettingsDefault(data)
@@ -699,10 +911,10 @@ func (md *ModelDiscovery) probeClaudeCtx(ctx context.Context) ([]AgentModelOptio
 	}
 	if catalogPath := newestMatchingFile(filepath.Join(md.homeDir, ".claude", "cache", "model-catalog", "*-cc.json")); catalogPath != "" {
 		if data, err := os.ReadFile(catalogPath); err == nil {
-			models, aliases, err := parseClaudeCatalogWithVersion(data, installedVer, extraMinVersions)
+			models, aliases, gated, err := parseClaudeCatalogWithVersionDetails(data, installedVer, extraMinVersions)
 			if err == nil && len(models) > 0 {
 				def := resolveClaudeDefaultModel(settingsPref, models, aliases)
-				return models, def, true
+				return models, def, installedVer, gated, true
 			}
 		}
 	}
@@ -715,23 +927,23 @@ func (md *ModelDiscovery) probeClaudeCtx(ctx context.Context) ([]AgentModelOptio
 		if extras := parseClaudeAdditionalModels(claudeJSONData); len(extras) > 0 {
 			combined := mergeClaudeFallbackModels(extras, scanRecentTranscriptModels(md.homeDir, AgentClaude))
 			def := resolveClaudeDefaultModel(settingsPref, combined, nil)
-			return combined, def, true
+			return combined, def, installedVer, nil, true
 		}
 	}
 
 	// 3. Fallback: recent local Claude JSONL transcripts
 	if trModels := scanRecentTranscriptModels(md.homeDir, AgentClaude); len(trModels) > 0 {
 		def := resolveClaudeDefaultModel(settingsPref, trModels, nil)
-		return trModels, def, true
+		return trModels, def, installedVer, nil, true
 	}
 
 	if base := stripBracketSuffix(settingsPref); isSafeModelArg(base) {
-		return nil, base, false
+		return nil, base, installedVer, nil, false
 	}
-	return nil, "", false
+	return nil, "", installedVer, nil, false
 }
 
-func (md *ModelDiscovery) probeCodex(ctx context.Context) ([]AgentModelOption, string, bool) {
+func (md *ModelDiscovery) probeCodexDetailed(ctx context.Context) ([]AgentModelOption, string, string, []VersionGatedModel, bool) {
 	cfgModel := ""
 	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".codex", "config.toml")); err == nil {
 		if m := parseCodexConfigModel(data); isSafeModelArg(m) {
@@ -744,12 +956,13 @@ func (md *ModelDiscovery) probeCodex(ctx context.Context) ([]AgentModelOption, s
 
 	out, err := md.runCmdFn(probeCtx, "codex", "debug", "models")
 	if err != nil {
-		return nil, cfgModel, false
+		return nil, cfgModel, "", nil, false
 	}
 
-	models, err := parseCodexModelsWithVersion(out, md.installedCLIVersion(ctx, "codex"))
+	installedVer := md.installedCLIVersion(ctx, "codex")
+	models, gated, err := parseCodexModelsWithVersionDetails(out, installedVer)
 	if err != nil || len(models) == 0 {
-		return nil, cfgModel, false
+		return nil, cfgModel, installedVer, gated, false
 	}
 
 	def := models[0].ID
@@ -757,7 +970,7 @@ func (md *ModelDiscovery) probeCodex(ctx context.Context) ([]AgentModelOption, s
 		models = ensureModelPresent(models, cfgModel, cfgModel, "openai")
 		def = cfgModel
 	}
-	return models, def, true
+	return models, def, installedVer, gated, true
 }
 
 func (md *ModelDiscovery) probeAgy(ctx context.Context) ([]AgentModelOption, string, bool) {
@@ -921,9 +1134,14 @@ func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, err
 }
 
 func parseClaudeCatalogWithVersion(data []byte, installedVersion string, extraMinVersions map[string]string) ([]AgentModelOption, map[string]string, error) {
+	models, aliases, _, err := parseClaudeCatalogWithVersionDetails(data, installedVersion, extraMinVersions)
+	return models, aliases, err
+}
+
+func parseClaudeCatalogWithVersionDetails(data []byte, installedVersion string, extraMinVersions map[string]string) ([]AgentModelOption, map[string]string, []VersionGatedModel, error) {
 	var doc claudeCatalogFile
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	aliases := make(map[string]string, len(doc.Catalog.Config.ProviderAliasTargets))
@@ -936,6 +1154,7 @@ func parseClaudeCatalogWithVersion(data []byte, installedVersion string, extraMi
 	}
 
 	var mainModels, otherModels []AgentModelOption
+	var gated []VersionGatedModel
 	seen := make(map[string]bool, len(doc.Catalog.Config.Models))
 	for _, m := range doc.Catalog.Config.Models {
 		id := strings.TrimSpace(m.ID)
@@ -953,6 +1172,7 @@ func parseClaudeCatalogWithVersion(data []byte, installedVersion string, extraMi
 			}
 			if minVer != "" {
 				if cmp, ok := compareSemver(installedVersion, minVer); ok && cmp < 0 {
+					gated = append(gated, VersionGatedModel{ID: id, Label: label, MinVersion: minVer})
 					continue
 				}
 			}
@@ -995,7 +1215,7 @@ func parseClaudeCatalogWithVersion(data []byte, installedVersion string, extraMi
 	out := make([]AgentModelOption, 0, len(mainModels)+len(otherModels))
 	out = append(out, mainModels...)
 	out = append(out, otherModels...)
-	return out, aliases, nil
+	return out, aliases, gated, nil
 }
 
 func parseClaudeSettingsDefault(data []byte) string {
@@ -1153,6 +1373,11 @@ func parseCodexModels(data []byte) ([]AgentModelOption, error) {
 }
 
 func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentModelOption, error) {
+	models, _, err := parseCodexModelsWithVersionDetails(data, installedVersion)
+	return models, err
+}
+
+func parseCodexModelsWithVersionDetails(data []byte, installedVersion string) ([]AgentModelOption, []VersionGatedModel, error) {
 	var doc struct {
 		Models []struct {
 			Slug                     string `json:"slug"`
@@ -1169,7 +1394,7 @@ func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentM
 	}
 	payload := extractJSONPayload(data, '{', '}')
 	if err := json.Unmarshal(payload, &doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	type entry struct {
@@ -1179,6 +1404,7 @@ func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentM
 	}
 	all := make([]entry, 0, len(doc.Models))
 	listed := make([]entry, 0, len(doc.Models))
+	var gated []VersionGatedModel
 	for _, m := range doc.Models {
 		slug := strings.TrimSpace(m.Slug)
 		if slug == "" {
@@ -1189,6 +1415,11 @@ func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentM
 		}
 		if installedVersion != "" && strings.TrimSpace(m.MinimalClientVersion) != "" {
 			if cmp, ok := compareSemver(installedVersion, m.MinimalClientVersion); ok && cmp < 0 {
+				gated = append(gated, VersionGatedModel{
+					ID:         slug,
+					Label:      firstNonEmpty(strings.TrimSpace(m.DisplayName), slug),
+					MinVersion: strings.TrimSpace(m.MinimalClientVersion),
+				})
 				continue
 			}
 		}
@@ -1239,7 +1470,7 @@ func parseCodexModelsWithVersion(data []byte, installedVersion string) ([]AgentM
 		seen[e.opt.ID] = true
 		out = append(out, e.opt)
 	}
-	return out, nil
+	return out, gated, nil
 }
 
 // parseCodexConfigModel extracts a top-level `model = "..."` assignment from
@@ -1329,6 +1560,18 @@ func parseAgyModels(data []byte) []AgentModelOption {
 func selectAgyDefault(models []AgentModelOption) string {
 	for _, m := range models {
 		if m.ID == "gemini-4-neon-high" {
+			return m.ID
+		}
+	}
+	// Prefer a non-orchestrator high variant so Antigravity never falls back
+	// to an effort-less Orchestrator entry when flagship model IDs rotate (I-2813).
+	for _, m := range models {
+		if !isAgyOrchestratorModel(m.ID) && strings.HasSuffix(strings.ToLower(m.ID), "-high") {
+			return m.ID
+		}
+	}
+	for _, m := range models {
+		if !isAgyOrchestratorModel(m.ID) {
 			return m.ID
 		}
 	}
@@ -2000,6 +2243,11 @@ func cloneModelSlice(in []AgentModelOption) []AgentModelOption {
 
 func cloneAgentOption(in AgentOption) AgentOption {
 	in.Models = cloneModelSlice(in.Models)
+	if len(in.VersionGated) > 0 {
+		in.VersionGated = cloneSlice(in.VersionGated)
+	} else {
+		in.VersionGated = nil
+	}
 	return in
 }
 
@@ -2350,13 +2598,66 @@ func claudeCatalogFingerprint(homeDir string) string {
 	return b.String()
 }
 
+func (md *ModelDiscovery) computeConfigFingerprint() string {
+	var b strings.Builder
+	if md.homeDir != "" {
+		b.WriteString(claudeCatalogFingerprint(md.homeDir))
+		addFile := func(tag, p string) {
+			st, err := os.Stat(p)
+			if err != nil || st.IsDir() {
+				return
+			}
+			b.WriteString(tag)
+			b.WriteByte('=')
+			b.WriteString(p)
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(st.Size(), 10))
+			b.WriteByte(';')
+		}
+		addFile("codexcfg", filepath.Join(md.homeDir, ".codex", "config.toml"))
+		addFile("occfg", filepath.Join(md.homeDir, ".config", "opencode", "opencode.json"))
+		addFile("picfg", filepath.Join(md.homeDir, ".pi", "agent", "settings.json"))
+	}
+	if md.lookPathFn != nil {
+		for _, bin := range []string{"claude", "codex"} {
+			found, err := md.lookPathFn(bin)
+			if err != nil || strings.TrimSpace(found) == "" {
+				continue
+			}
+			_, statTarget := resolveVersionProbeBin(bin, found)
+			if realTarget, err := filepath.EvalSymlinks(statTarget); err == nil && realTarget != "" {
+				statTarget = realTarget
+			}
+			if st, err := os.Stat(statTarget); err == nil && !st.IsDir() {
+				b.WriteString("bin:")
+				b.WriteString(bin)
+				b.WriteByte('=')
+				b.WriteString(statTarget)
+				b.WriteByte(':')
+				b.WriteString(strconv.FormatInt(st.ModTime().UnixNano(), 10))
+				b.WriteByte(':')
+				b.WriteString(strconv.FormatInt(st.Size(), 10))
+				b.WriteByte(';')
+			}
+		}
+	}
+	return b.String()
+}
+
 func agentCatalogEqual(a, b []AgentOption) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Kind != b[i].Kind || a[i].Installed != b[i].Installed || a[i].Degraded != b[i].Degraded || a[i].DefaultModel != b[i].DefaultModel || len(a[i].Models) != len(b[i].Models) {
+		if a[i].Kind != b[i].Kind || a[i].Installed != b[i].Installed || a[i].Degraded != b[i].Degraded || a[i].DefaultModel != b[i].DefaultModel || a[i].InstalledVersion != b[i].InstalledVersion || len(a[i].Models) != len(b[i].Models) || len(a[i].VersionGated) != len(b[i].VersionGated) {
 			return false
+		}
+		for j := range a[i].VersionGated {
+			if a[i].VersionGated[j] != b[i].VersionGated[j] {
+				return false
+			}
 		}
 		for j := range a[i].Models {
 			ma, mb := a[i].Models[j], b[i].Models[j]

@@ -102,10 +102,10 @@ func TestWindowlessHooksGoToTheAgentSink(t *testing.T) {
 	}
 	got := ar.all()
 	want := []AgentHook{
-		{Agent: "claude", Kind: KindSessionStart, Proc: "300:777", SessionID: "08b87fc9-c37a-4bc4-b0af-a55bc5dfc98a", AppCLI: true},
-		{Agent: "claude", Kind: KindPrompt, Proc: "300:777", Inbox: "/tmp/cc/inbox.sock", AppCLI: true},
-		{Agent: "claude", Kind: "completed", Proc: "300:777", Summary: "done", AppCLI: true},
-		{Agent: "claude", Kind: KindSessionEnd, Proc: "300:777", AppCLI: true},
+		{Agent: "claude", Kind: KindSessionStart, Proc: "300:777", SessionID: "08b87fc9-c37a-4bc4-b0af-a55bc5dfc98a"},
+		{Agent: "claude", Kind: KindPrompt, Proc: "300:777", Inbox: "/tmp/cc/inbox.sock"},
+		{Agent: "claude", Kind: "completed", Proc: "300:777", Summary: "done"},
+		{Agent: "claude", Kind: KindSessionEnd, Proc: "300:777"},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("agent sink =\n %v\nwant\n %v", got, want)
@@ -241,7 +241,7 @@ func TestRemoteControlSessionHooksGoToTheRegistry(t *testing.T) {
 	s.SetSessionSink(func(w, proc, id string) { sessions = append(sessions, w+"|"+proc+"|"+id) })
 
 	post(t, c, `{"agent":"claude","kind":"prompt","window":"remote-control","session_id":"aaaa-1"}`)
-	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || !got[0].InWindow || got[0].AppCLI {
+	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || !got[0].InWindow {
 		t.Fatalf("agent sink = %v, want the session's prompt under 140:40", got)
 	}
 	if got := rec.all(); len(got) != 0 {
@@ -308,38 +308,5 @@ func TestCodexSessionIsKeptWithItsWindow(t *testing.T) {
 	post(t, c, `{"agent":"codex","kind":"prompt","window":"codex","session_id":"019a-thread"}`)
 	if len(sessions) != 1 || sessions[0] != "codex||019a-thread" {
 		t.Fatalf("session sink = %v", sessions)
-	}
-}
-
-// TestDesktopCLIIsMatchedByItsShape (cr-presence F5): Desktop's CLI is
-// named for its version and build, in ccd-cli; a user's own claude named
-// for its version alone, the Agent SDK's node, or a Desktop-shaped name
-// in another directory is not an app's CLI.
-func TestDesktopCLIIsMatchedByItsShape(t *testing.T) {
-	root := t.TempDir()
-	write := func(pid int, comm, exe string) {
-		dir := filepath.Join(root, strconv.Itoa(pid))
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		stat := fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77 0 0\n", pid, comm)
-		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if exe != "" {
-			if err := os.Symlink(exe, filepath.Join(dir, "exe")); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	write(10, "2.1.330-3cc8a86", "/home/dev/.claude/remote/ccd-cli/2.1.330-3cc8a8679c34")
-	write(11, "2.1.330-3cc8a86", "")
-	write(12, "2.1.330", "/home/dev/.local/share/claude/versions/2.1.330")
-	write(13, "node", "/usr/bin/node")
-	write(14, "2.1.330-3cc8a86", "/home/dev/bin/2.1.330-3cc8a8679c34")
-	for proc, want := range map[string]bool{"10:77": true, "11:77": true, "12:77": false, "13:77": false, "14:77": false, "x": false} {
-		if got := desktopCLI(root, proc); got != want {
-			t.Errorf("desktopCLI(%s) = %v, want %v", proc, got, want)
-		}
 	}
 }

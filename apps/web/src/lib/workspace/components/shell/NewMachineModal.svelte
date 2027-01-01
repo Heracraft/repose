@@ -131,9 +131,9 @@
 	<NoPlanStartDialog
 		open={gateOpen}
 		{cloudTrial}
-		ownTrialDays={billingStore.me?.billing.own_trial?.ends_at
+		ownTrialDays={billingStore.me?.billing?.own_trial?.ends_at
 			? 0
-			: (billingStore.me?.billing.own_trial?.days ?? 0)}
+			: (billingStore.me?.billing?.own_trial?.days ?? 0)}
 		waitingHost={gateHosts?.find((h) => h.state === 'registering')?.name}
 		returnPath="/workspace"
 		link={workspaceDashboardLink}
@@ -148,7 +148,7 @@
 	{taken}
 	room={account ? planRoom(billingStore.mode, billingStore.info, projectsStore.list) : undefined}
 	machines={account ? (projectsStore.list ?? []) : []}
-	hostedAllowed={!account || billingStore.me?.billing.plan !== 'own'}
+	hostedAllowed={!account || billingStore.me?.billing?.plan !== 'own'}
 	cloudTrial={account ? cloudTrial : null}
 	returnPath="/workspace"
 	standalone={account ? undefined : createStandalone}

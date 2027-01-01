@@ -38,6 +38,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/hostd/storeview"
 	"github.com/heracraft/repose/internal/hostd/systemd"
+	"github.com/heracraft/repose/internal/hostd/voice"
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
 	"github.com/heracraft/repose/internal/hostd/workspaceimg"
 	"github.com/heracraft/repose/internal/obs"
@@ -389,6 +390,14 @@ type Config struct {
 	LayerSecond        time.Duration
 	WorkspaceRetryBase time.Duration
 	WorkspaceDebounce  time.Duration
+	// GPUCapable is true on owned Apple Silicon Macs running macOS 27+
+	// with libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib
+	// installed (DECISIONS I-2808).
+	GPUCapable bool
+	GPULibDir  string
+	// HostSharePorts is the opt-in Mac host-localhost port allowlist
+	// pushed to guestd via SetHostPorts (DECISIONS I-2810).
+	HostSharePorts []*guestdv1.HostPort
 }
 
 // Defaults fills documented values into zero fields.
@@ -536,8 +545,11 @@ type Deps struct {
 	// (DECISIONS I-2722); nil on a pool with a device of its own.
 	PoolFile func() (free, unwritten uint64, ok bool)
 	// HeartbeatKick asks the stream to send a Heartbeat right away when host
-	// state (such as freeze_state) changes outside the periodic tick.
+	// state (such as freeze_state or voice_state) changes outside the periodic tick.
 	HeartbeatKick func()
+	// Voice supervises the opt-in pinned headless Hex speech-to-text sidecar
+	// on an owned GPU host (DECISIONS I-2819); nil elsewhere.
+	Voice *voice.Manager
 	State    *state.DB
 	LVM      lvm.LVM
 	Mount    mount.Mounter
@@ -710,6 +722,9 @@ type Deps struct {
 	// --connector-proxy, and on a Mac, whose substrate has no listener
 	// for a guest's connect (proposal §4.5).
 	ConnFwd ConnForwarder
+	// HostPortFwd binds each running guest's vsock port 5301 for opt-in
+	// Mac host-localhost port sharing (DECISIONS I-2810). Nil when off.
+	HostPortFwd ConnForwarder
 	// AfterHypervisorExit is called once a guest's hypervisor is gone
 	// (teardown). On the Mac appliance it resets the host's CPUs, which a
 	// powered-off guest leaves busy in macOS (package cpureset, DECISIONS
@@ -1034,6 +1049,9 @@ func (m *Manager) Run() {
 func (m *Manager) Close() {
 	m.stop()
 	m.closeWorkspace()
+	if m.d.Voice != nil {
+		m.d.Voice.Close()
+	}
 	// Snapshot monitors under m.mu, then stop them unlocked so a monitor
 	// goroutine calling m.enqueue() cannot deadlock on m.mu while Close waits
 	// for it to exit.
@@ -1427,9 +1445,12 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	if h.FreezeState, h.FreezeChoice, h.FreezeTpm = m.hostFreeze(); h.FreezeState != "" {
 		h.Features = append(h.Features, FeatureHostFreeze)
 	}
+	if h.VoiceState, h.VoiceChoice, h.VoiceModel, h.VoiceReady = m.hostVoice(); h.VoiceState != "" {
+		h.Features = append(h.Features, FeatureHostVoice)
+	}
 	gs, _ := m.d.State.ListGuests() // an unreadable table yields an empty Hello; the api reconciles from later samples
 	for _, g := range gs {
-		gst := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.SystemClosure, BaseVersion: g.BaseVersion}
+		gst := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.SystemClosure, BaseVersion: g.BaseVersion, Gpu: g.GPU}
 		if g.Interrupted != nil {
 			gst.InterruptedBootId, gst.InterruptedAt = g.Interrupted.BootID, g.Interrupted.At.Unix()
 		}
@@ -1482,6 +1503,7 @@ func (m *Manager) Heartbeat() *hostdv1.Heartbeat {
 	}
 	hb.LastUpdate = m.readLastUpdate()
 	hb.FreezeState, hb.FreezeChoice, hb.FreezeTpm = m.hostFreeze()
+	hb.VoiceState, hb.VoiceChoice, hb.VoiceModel, hb.VoiceReady = m.hostVoice()
 	if hb.MemoryShort = m.MemoryShort(); hb.MemoryShort {
 		hb.OtherProgramsBytes = m.othersHeld.Load()
 	}
@@ -1687,6 +1709,12 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetUpdateHold"
 	case *hostdv1.Command_SetHostFreeze:
 		return "SetHostFreeze"
+	case *hostdv1.Command_SetHostVoice:
+		return "SetHostVoice"
+	case *hostdv1.Command_VoiceWarm:
+		return "VoiceWarm"
+	case *hostdv1.Command_VoiceTranscribe:
+		return "VoiceTranscribe"
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return "SetWorkspaceBinary"
 	case *hostdv1.Command_SetLayer:
@@ -1785,8 +1813,13 @@ func (m *Manager) Dispatch(cmd *hostdv1.Command) {
 		return
 	}
 	key := Target(cmd)
+	voiceCmd := kind == "SetHostVoice" || kind == "VoiceWarm" || kind == "VoiceTranscribe"
 	if key == "" {
-		key = "host"
+		if voiceCmd {
+			key = "voice"
+		} else {
+			key = "host"
+		}
 	}
 	if ends(cmd) {
 		m.leaves(key)
@@ -1796,8 +1829,10 @@ func (m *Manager) Dispatch(cmd *hostdv1.Command) {
 	// wait for one (I-818). A SetBurst is a state write and a cgroup
 	// write, microseconds, and it is how the api holds an account to the
 	// cores it paid for: behind a build's slot it would leave the host
-	// handing out burst for the length of that build (I-1128).
-	m.enqueue(key, job{cmd: cmd, noSlot: kind == "WakeGuest" || kind == "SetBurst"})
+	// handing out burst for the length of that build (I-1128). Voice
+	// commands run in their own lane with no op slot so dictation never
+	// waits behind builds or blocks host commands (I-2822).
+	m.enqueue(key, job{cmd: cmd, noSlot: kind == "WakeGuest" || kind == "SetBurst" || voiceCmd})
 }
 
 // admit records the command. It returns a stored result for a repeat, or
@@ -2011,7 +2046,15 @@ func (m *Manager) finish(cmd *hostdv1.Command, res *hostdv1.Result, start time.T
 			m.d.Metrics.CommandDuration.WithLabelValues(kind).Observe(m.d.Now().Sub(start).Seconds())
 		}
 	}
-	b, err := proto.Marshal(res)
+	stored := res
+	if kind == "VoiceTranscribe" && res.GetVoiceTranscribe() != nil {
+		// Privacy invariant (I-2819, I-2822): never store tenant speech
+		// transcripts in hostd's 7-day bbolt command result cache.
+		cp := proto.Clone(res).(*hostdv1.Result)
+		cp.Payload = nil
+		stored = cp
+	}
+	b, err := proto.Marshal(stored)
 	if err == nil {
 		err = m.d.State.FinishCommand(cmd.CommandId, b)
 	}
@@ -2104,6 +2147,14 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
 	case *hostdv1.Command_SetHostFreeze:
 		return payloadOrErr(id, m.setHostFreeze(ctx, c.SetHostFreeze), nil)
+	case *hostdv1.Command_SetHostVoice:
+		return payloadOrErr(id, m.setHostVoice(ctx, c.SetHostVoice), nil)
+	case *hostdv1.Command_VoiceWarm:
+		r, err := m.voiceWarm(ctx, c.VoiceWarm)
+		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_VoiceWarm{VoiceWarm: r} })
+	case *hostdv1.Command_VoiceTranscribe:
+		r, err := m.voiceTranscribe(ctx, c.VoiceTranscribe)
+		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_VoiceTranscribe{VoiceTranscribe: r} })
 	case *hostdv1.Command_SetLayer:
 		return payloadOrErr(id, m.setLayer(c.SetLayer), nil)
 	case *hostdv1.Command_SetAgentPacks:

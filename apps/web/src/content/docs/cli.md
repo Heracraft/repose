@@ -20,7 +20,7 @@ Global flags: `--project NAME`, `-v`/`--verbose` and `--version`. `-v` prints ea
 
 ### `repose run [PROJECT]`
 
-Create or start this checkout's machine and [attach](/docs/run-and-attach). A new machine gets your checkout, uncommitted work included. After that, `run` leaves it as it is; `repose sync` sends new work. PROJECT names the machine, made if there is none, such as [a second machine for this checkout](/docs/lifecycle#a-second-machine-for-the-same-repository).
+Create or start this checkout's machine and [attach](/docs/run-and-attach). Alias `new`. A new machine gets your checkout, uncommitted work included. After that, `run` leaves it as it is; `repose sync` sends new work. PROJECT names the machine, made if there is none, such as [a second machine for this checkout](/docs/lifecycle#a-second-machine-for-the-same-repository).
 
 On an account with no [plan](/docs/billing) and no [host of your own](/docs/own-hardware), it asks where the machine runs.
 
@@ -33,6 +33,7 @@ On an account with no [plan](/docs/billing) and no [host of your own](/docs/own-
 | `--worktree`              | Start the agent in its own git worktree. Needs `-p`. |
 | `--no-sync`               | Don't copy the checkout. Logins and git identity are still copied. |
 | `--size tiny\|small\|large\|xl` | Size of a new or stopped project. Default: [`default_size`](#config-toml). |
+| `--gpu`                   | Attach Apple Silicon GPU passthrough to a new machine ([GPU on a Mac](/docs/machine#gpu-on-a-mac)). Owned macOS 27+ Macs only. |
 | `--host NAME`             | Where a new machine runs: one of [your hosts](#your-own-hardware), or `repose`. Default: your host, if you have one. A machine stays on its host for life; on a machine that exists, `--host` must name its host. |
 | `--on PROJECT`            | Add this folder to PROJECT's machine as another checkout. |
 | `--repo OWNER/REPO`       | Use or make the machine for this GitHub repository. repose [clones it onto the machine](/docs/run-and-attach#start-from-a-github-repository) and copies nothing from this folder. |
@@ -291,6 +292,8 @@ Grow the project's disk: `repose resize 80G`, up to 2 TB. Disks can't shrink. On
 | Flag                         | What it does |
 | ---------------------------- | ------------ |
 | `--size tiny\|small\|large\|xl` | [Change the size](/docs/machine#changing-the-size). A running machine restarts, which ends every process on it. Refuses to target the machine it runs inside. |
+| `--gpu`                      | Turn Apple Silicon GPU passthrough on ([GPU on a Mac](/docs/machine#gpu-on-a-mac)). A running machine restarts, which ends every process on it. Owned macOS 27+ Macs only. |
+| `--no-gpu`                   | Turn Apple Silicon GPU passthrough off. A running machine restarts, which ends every process on it. |
 | `-y`, `--yes`                | Don't ask first. Needed without a terminal. |
 | `--json`                     | Print the project as JSON. |
 
@@ -431,7 +434,7 @@ A Linux x86 machine or Mac mini of yours joins your account as a host, and your 
 | `repose host list`       | Your hosts: state, memory, disk pool, machines and when each last answered. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for names. |
 | `repose host rm [NAME]`  | Take it off your account. Its snapshots are deleted, and repose keeps no copy. Asks first; `-y`/`--yes` doesn't. `--force` destroys machines still on an answering host with it (an interactive `repose host rm` asks before doing so, and a host that has stopped answering goes with its machines). Run on that Mac, it also removes repose and every machine on it, and it still does after you removed the host from another computer. For a Linux machine it prints the uninstall line. `--local` leaves your account alone: on a Mac it removes repose and every machine's disk; on Linux it prints the uninstall line. |
 | `repose host restart`    | On a Mac that is your host: save every machine's memory, restart the Mac, and bring them back. Asks first; `-y`/`--yes` doesn't. `--force` restarts even if a machine can't be saved; it starts fresh. A machine that stopped during the save is named as lost. If you aren't logged in at the Mac's screen, nothing can be saved: it asks whether to restart anyway. `--json` prints each machine's outcome. |
-| `repose host set NAME`   | Change a Linux host's settings. `--freeze on\|off` says whether it [freezes idle machines](/docs/secrets#frozen-machines-on-your-own-linux-server); on a host without a TPM chip it asks first, `-y`/`--yes` doesn't. `--json` for JSON. |
+| `repose host set NAME`   | Change a host's settings. `--freeze on\|off` sets whether a Linux host [freezes idle machines](/docs/secrets#frozen-machines-on-your-own-linux-server); on a host without a TPM chip it asks first. `--voice on\|off` turns [voice dictation](/docs/own-hardware#voice-dictation-on-a-mac) on or off on an Apple silicon Mac (about 830 MB; turning it off deletes the files). `-y`/`--yes` skips prompts; `--json` for JSON. |
 | `repose host hold NAME`  | Hold updates on NAME for `--hours` (default 24, at most 168), except security releases. `--clear` ends the hold. `--json` for JSON. |
 
 These commands need a login, not `REPOSE_TOKEN`; `repose host ls` also takes a token with `read`.
@@ -500,7 +503,7 @@ SPEC is `every 15m` or `15m` (15m to 24h), `daily 03:00`, `weekdays 07:00`, `wee
 | `repose logout`                                 | Log out on this laptop, close active SSH connections here, and revoke its SSH certificate; any remaining sessions close within 30 seconds. `--purge` removes [the CLI's files](#files-on-your-laptop) on this laptop. `--all-devices` revokes your SSH certificates on every device; asks first, `-y`/`--yes` skips the prompt. |
 | `repose account`                                | Show your account, plan or free trial status, limits, and current usage. `--json` for JSON. |
 | `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken, with the browsers you turned on in the dashboard. `--json` for JSON. |
-| `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`, and `--hold off\|DURATION`: how long a report waits while you're at the machine, an hour at most. |
+| `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`. |
 | `repose notify test`                            | Send a test on every channel that's on, and print the result for each. |
 | `repose version`                                | Print the version. |
 | `repose version update [VERSION]`               | Update to the latest release, or to VERSION. A binary a package manager owns is left to that manager. [Update](/docs/install#update). |
@@ -535,6 +538,7 @@ reverse = ["15432:5432"]
 | Key                   | Default  | What it does                                                                                                                                                                                                |
 | --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `default_size`        | `large`  | Size of new projects: `tiny`, `small`, `large` or `xl`; anything else makes every command exit 2 naming the file. `default_class` is its old name and still works; `default_size` wins when a file has both.                                                                                            |
+| `default_gpu`         | `false`  | Attach Apple Silicon GPU passthrough on new machines (`true` or `false`; owned macOS 27+ Mac hosts only). |
 | `default_agent`       | `claude` | Agent for new projects: `claude`, `opencode`, `codex`, `gemini`, `agy` or `pi`. |
 | `editor`              | none     | What `repose code` opens: `code`, `cursor`, `zed` or `claude`. `--editor` and `REPOSE_EDITOR` win over it.                                                                                                  |
 | `default_multiplexer` | none     | `tmux` or `herdr` for new projects. Without it, a project you create from a herdr pane gets herdr and any other gets tmux. Any other value stops every command with an error naming the key.                |
@@ -542,12 +546,12 @@ reverse = ["15432:5432"]
 | `logins.skip`         | none     | Logins `repose run` leaves on your laptop: `gh`, `codex`, `opencode`, `env`, `mcp`. `repose secrets choose` sets it.                                                                                        |
 | `mcp.forward`         | none     | MCP servers [`repose mcp forward`](#repose-mcp-forward-name) runs whenever you're attached to any project, until the last attach to that project ends.                                                      |
 | `forward.reverse`     | none     | Ports of your laptop that the machine's `localhost` reaches while you're attached: `5037` for the same port on both sides, `"15432:5432"` to listen on another one, at most 16, 1024 and above, not 9222, 9229, 2375 or 2376. Everything on the machine, agents included, reaches a lent port as a program on your laptop would: see [Your laptop's ports on the machine](/docs/machine#your-laptops-ports-on-the-machine). |
-| `projects`            | none     | Per-project tables. `[projects.NAME.logins]` with `skip` replaces `logins.skip` for that project; `skip = []` copies everything for it. `[projects.NAME.mcp]` with `forward` adds servers for that project, and `[projects.NAME.forward]` with `reverse` adds ports. |
+| `projects`            | none     | Per-project tables. `[projects.NAME]` `gpu` overrides `default_gpu` for that project. `[projects.NAME.logins]` with `skip` replaces `logins.skip` for that project; `skip = []` copies everything for it. `[projects.NAME.mcp]` with `forward` adds servers for that project, and `[projects.NAME.forward]` with `reverse` adds ports. |
 | `api_url`             | hosted   | See [Other servers](#other-servers).                                                                                                                                                                        |
 | `logto_issuer`        | hosted   | The login server. See [Other servers](#other-servers).                                                                                                                                                      |
 | `logto_client_id`     | hosted   | The CLI's application id there. See [Other servers](#other-servers).                                                                                                                                        |
 
-For a key repose doesn't read, or a `default_agent` it doesn't know, you get a warning on stderr, and the rest of the file still applies.
+For a key repose doesn't read, or a `default_agent` it doesn't know, you get a warning on stderr, and the rest of the file still applies. A repository can also hold a `repose.toml` file with `gpu = true` to opt new machines for that checkout into GPU passthrough.
 
 ## Environment variables
 

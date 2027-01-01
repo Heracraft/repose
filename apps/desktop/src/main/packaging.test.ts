@@ -306,6 +306,25 @@ describe('check-macos-bundle', () => {
 		expect(zipRes.errors).toEqual([]);
 	});
 
+	it('rejects leftover Electron default_app.asar and electron.icns in bundle and zip', () => {
+		const tmp = makeTempDir('repose-mac-leftover-');
+		const appDir = buildMockMacAppBundle(tmp, { arch: 'arm64', version: '0.1.15' });
+		fs.writeFileSync(path.join(appDir, 'Contents/Resources/default_app.asar'), 'leftover');
+		fs.writeFileSync(path.join(appDir, 'Contents/Resources/electron.icns'), 'leftover');
+
+		const res = verifyMacAppBundle(appDir, { expectedArch: 'arm64', expectedVersion: '0.1.15' });
+		expect(res.ok).toBe(false);
+		expect(res.errors.join('\n')).toContain('Contents/Resources/default_app.asar');
+		expect(res.errors.join('\n')).toContain('Contents/Resources/electron.icns');
+
+		const zipPath = path.join(tmp, 'Repose-0.1.15-macos-arm64.zip');
+		zipAppDirectory(appDir, zipPath);
+		const zipRes = verifyMacAppZip(zipPath, { expectedArch: 'arm64', expectedVersion: '0.1.15' });
+		expect(zipRes.ok).toBe(false);
+		expect(zipRes.errors.join('\n')).toContain('Repose.app/Contents/Resources/default_app.asar');
+		expect(zipRes.errors.join('\n')).toContain('Repose.app/Contents/Resources/electron.icns');
+	});
+
 	it('catches missing Electron Framework symlink (the Mac mini DYLD crash)', () => {
 		const tmp = makeTempDir('repose-mac-missing-fw-');
 		const appDir = buildMockMacAppBundle(tmp, { arch: 'arm64', version: '0.1.15' });
@@ -485,6 +504,35 @@ describe('packaging config regression guards', () => {
 		expect(raw).toContain('check-macos-bundle.mjs');
 		expect(raw).toContain('codesign --verify --deep --strict');
 		expect(raw).not.toContain('sort -z');
+	});
+
+	it('the disk image picture is the size of the window build-macos.sh lays out, at 1x and 2x', async () => {
+		const { DMG_WINDOW, DMG_ICONS } = (await import(
+			path.join(desktopRoot, 'scripts/gen-dmg-bg.mjs')
+		)) as {
+			DMG_WINDOW: { width: number; height: number; iconSize: number };
+			DMG_ICONS: Record<'app' | 'applications', { x: number; y: number }>;
+		};
+		const pngSize = (name: string) => {
+			const png = fs.readFileSync(path.join(desktopRoot, 'assets/dmg', name));
+			return { width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+		};
+		expect(pngSize('dmg-bg.png')).toEqual({ width: DMG_WINDOW.width, height: DMG_WINDOW.height });
+		expect(pngSize('dmg-bg@2x.png')).toEqual({
+			width: DMG_WINDOW.width * 2,
+			height: DMG_WINDOW.height * 2
+		});
+
+		const raw = fs.readFileSync(path.join(desktopRoot, 'scripts/build-macos.sh'), 'utf8');
+		expect(raw).toContain(`DMG_WINDOW_W=${DMG_WINDOW.width}`);
+		expect(raw).toContain(`DMG_WINDOW_H=${DMG_WINDOW.height}`);
+		expect(raw).toContain(`set icon size of viewOptions to ${DMG_WINDOW.iconSize}`);
+		expect(raw).toContain(
+			`set position of item "Repose.app" of container window to {${DMG_ICONS.app.x}, ${DMG_ICONS.app.y}}`
+		);
+		expect(raw).toContain(
+			`set position of item "Applications" of container window to {${DMG_ICONS.applications.x}, ${DMG_ICONS.applications.y}}`
+		);
 	});
 
 	it('parseRpmHeader rejects non-RPM buffers cleanly', () => {

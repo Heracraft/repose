@@ -139,19 +139,6 @@ An agent waiting at a permission prompt sends nothing; it is under **Waiting on 
 
 The message is what the agent wrote, never your prompt or your terminal. It passes through ntfy.sh, Google, Slack or your email provider. A browser notification reaches your browser through its push service, encrypted so that only your browser can read it.
 
-## While you're at the machine
-
-A question goes out at once. A report waits 2 minutes while you are typing in the machine, then goes anyway.
-
-::: tabs
-=== Dashboard
-**Settings** → **Notifications** → **Timing** → **Hold finished-turn notices while you type in a session**
-=== CLI
-```
-$ repose notify set --hold off
-```
-:::
-
 ## Emails about your account
 
 Emails about payments, your plan, your trial and the waitlist are always sent, even with notification emails off.

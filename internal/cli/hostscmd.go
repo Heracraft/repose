@@ -274,29 +274,40 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	hold.Flags().BoolVar(&holdClear, "clear", false, "end the hold")
 	hold.Flags().BoolVar(&g.json, "json", false, "print the hold as JSON")
 
-	var setFreeze string
+	var setFreeze, setVoice string
 	var setYes bool
 	set := &cobra.Command{
 		Use:   "set NAME",
-		Short: "Change a Linux host's settings",
-		Long: "--freeze says whether NAME saves idle machines' memory to its disk,\n" +
+		Short: "Change a host's settings",
+		Long: "--freeze says whether a Linux host saves idle machines' memory to its disk,\n" +
 			"encrypted. A host with a TPM chip does so by itself. One without asks you\n" +
-			"first, because anyone with its disk could then read that memory.",
+			"first, because anyone with its disk could then read that memory.\n\n" +
+			"--voice turns on opt-in GPU speech-to-text on an Apple Silicon Mac host\n" +
+			"using a pinned headless Hex sidecar (about 830 MB on disk) so Workspace\n" +
+			"dictation works across all your machines. Turning it off deletes the files.",
 		Example: "  repose host set box --freeze on\n" +
-			"  repose host set box --freeze off",
+			"  repose host set box --freeze off\n" +
+			"  repose host set mac-mini --voice on\n" +
+			"  repose host set mac-mini --voice off",
 		Args: argsN(1, 1, "one NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !cmd.Flags().Changed("freeze") {
-				return exitf(ExitUsage, "Pass --freeze on or --freeze off.")
+			hasFreeze := cmd.Flags().Changed("freeze")
+			hasVoice := cmd.Flags().Changed("voice")
+			if hasFreeze == hasVoice {
+				return exitf(ExitUsage, "Pass either --freeze on|off or --voice on|off.")
 			}
 			e, err := env()
 			if err != nil {
 				return err
 			}
+			if hasVoice {
+				return HostSetVoiceCmd(cmd.Context(), e, args[0], setVoice, setYes)
+			}
 			return HostSetCmd(cmd.Context(), e, args[0], setFreeze, setYes)
 		},
 	}
 	set.Flags().StringVar(&setFreeze, "freeze", "", "freeze idle machines on this host: on or off")
+	set.Flags().StringVar(&setVoice, "voice", "", "serve Workspace voice dictation on this Mac host: on or off")
 	set.Flags().BoolVarP(&setYes, "yes", "y", false, "skip the confirmation")
 	set.Flags().BoolVar(&g.json, "json", false, "print the setting as JSON")
 

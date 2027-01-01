@@ -437,6 +437,184 @@ func modelFamilyKey(agent AgentKind, id, label, provider string) string {
 // and maps hallucinated tier shorthands (like `gemini-3-flash` on `agy`) to a
 // real catalog model ID for `agent`.
 func resolveSpawnModelAndEffort(agents []AgentOption, agent AgentKind, rawModel string, effort EffortLevel) (string, EffortLevel) {
+	m, eff, _ := resolveSpawnModelAndEffortDetailed(agents, agent, rawModel, effort, false)
+	return m, eff
+}
+
+// resolveEffectiveDefaultForAgent returns the user's saved Workspace preference
+// for agent when valid in the live catalog, or ("", explicitEffort, false) when
+// no valid preference applies so callers fall through to the provider's live
+// default (DECISIONS I-2813).
+func resolveEffectiveDefaultForAgent(agents []AgentOption, prefs MachinePreferences, agent AgentKind, explicitEffort EffortLevel) (string, EffortLevel, bool) {
+	prefModel, prefEffort, ok := prefs.DefaultForAgent(agent)
+	if !ok || prefModel == "" {
+		return "", explicitEffort, false
+	}
+	wantEff := explicitEffort
+	if wantEff == "" {
+		wantEff = prefEffort
+	}
+
+	var opt *AgentOption
+	for i := range agents {
+		if agents[i].Kind == agent {
+			opt = &agents[i]
+			break
+		}
+	}
+	if opt == nil || opt.Degraded || len(opt.Models) == 0 {
+		return prefModel, wantEff, true
+	}
+
+	if id, eff, matched := resolveCatalogVariant(opt, prefModel, wantEff); matched {
+		return id, eff, true
+	}
+	if base, emb := stripModelEffortSuffix(prefModel); base != prefModel {
+		effWant := wantEff
+		if effWant == "" {
+			effWant = emb
+		}
+		if id, eff, matched := resolveCatalogVariant(opt, base, effWant); matched {
+			return id, eff, true
+		}
+	}
+	// Saved preference is no longer present in the live non-degraded catalog
+	// (removed, deprecated, or version-gated); ignore it and use live default.
+	return "", explicitEffort, false
+}
+
+func resolveCatalogVariant(opt *AgentOption, candidateBase string, want EffortLevel) (string, EffortLevel, bool) {
+	if opt == nil || len(opt.Models) == 0 {
+		return "", "", false
+	}
+	wantNorm := normalizeEffort(want)
+	var matches []AgentModelOption
+	for _, m := range opt.Models {
+		if strings.EqualFold(m.ID, candidateBase) {
+			b, emb := stripModelEffortSuffix(m.ID)
+			if emb != "" && wantNorm != "" && wantNorm != emb {
+				// Look for sibling with wantNorm first.
+				for _, sib := range opt.Models {
+					sb, semb := stripModelEffortSuffix(sib.ID)
+					if strings.EqualFold(sb, b) && semb == wantNorm {
+						return sib.ID, wantNorm, true
+					}
+				}
+			}
+			if emb != "" && wantNorm == "" {
+				return m.ID, emb, true
+			}
+			return m.ID, clampEffortForModel(m, wantNorm), true
+		}
+		b, emb := stripModelEffortSuffix(m.ID)
+		if emb != "" && strings.EqualFold(b, candidateBase) {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	// Pick exact effort variant if available.
+	if wantNorm != "" {
+		for _, m := range matches {
+			_, emb := stripModelEffortSuffix(m.ID)
+			if emb == wantNorm {
+				return m.ID, wantNorm, true
+			}
+		}
+		// If max requested on xhigh-only family, map to xhigh.
+		if wantNorm == EffortMax {
+			for _, m := range matches {
+				_, emb := stripModelEffortSuffix(m.ID)
+				if emb == EffortXHigh {
+					return m.ID, EffortXHigh, true
+				}
+			}
+		}
+	}
+	// Fallback to high -> medium -> first variant.
+	for _, pref := range []EffortLevel{EffortHigh, EffortMedium, EffortLow, EffortXHigh} {
+		for _, m := range matches {
+			_, emb := stripModelEffortSuffix(m.ID)
+			if emb == pref {
+				return m.ID, emb, true
+			}
+		}
+	}
+	_, emb := stripModelEffortSuffix(matches[0].ID)
+	return matches[0].ID, emb, true
+}
+
+func formatAvailableModelIDs(opt *AgentOption, limit int) string {
+	if opt == nil || len(opt.Models) == 0 {
+		return ""
+	}
+	if limit <= 0 {
+		limit = 6
+	}
+	ids := make([]string, 0, min(limit, len(opt.Models)))
+	seen := make(map[string]bool, limit)
+	add := func(id string) {
+		if id == "" || seen[id] || len(ids) >= limit {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if opt.DefaultModel != "" {
+		add(opt.DefaultModel)
+	}
+	for _, m := range opt.Models {
+		if m.Section == "" || m.Section == "main" {
+			add(m.ID)
+		}
+	}
+	for _, m := range opt.Models {
+		add(m.ID)
+	}
+	if len(opt.Models) > len(ids) {
+		return strings.Join(ids, ", ") + fmt.Sprintf(" (+%d more; call agents_list with include_models=true)", len(opt.Models)-len(ids))
+	}
+	return strings.Join(ids, ", ")
+}
+
+func matchVersionGatedModel(opt *AgentOption, rawModel string) (VersionGatedModel, bool) {
+	if opt == nil || len(opt.VersionGated) == 0 {
+		return VersionGatedModel{}, false
+	}
+	want := strings.ToLower(strings.TrimSpace(rawModel))
+	wantBase, _ := stripModelEffortSuffix(want)
+	for _, vg := range opt.VersionGated {
+		vgLow := strings.ToLower(strings.TrimSpace(vg.ID))
+		if vgLow == want || vgLow == wantBase {
+			return vg, true
+		}
+	}
+	return VersionGatedModel{}, false
+}
+
+func gatedModelSameFamily(opt *AgentOption, defaultModel string) (VersionGatedModel, bool) {
+	if opt == nil || len(opt.VersionGated) == 0 || defaultModel == "" {
+		return VersionGatedModel{}, false
+	}
+	defLow := strings.ToLower(defaultModel)
+	for _, fam := range []string{"opus", "sonnet", "fable", "haiku", "gpt-"} {
+		if !strings.Contains(defLow, fam) {
+			continue
+		}
+		for _, vg := range opt.VersionGated {
+			if strings.Contains(strings.ToLower(vg.ID), fam) {
+				return vg, true
+			}
+		}
+	}
+	return VersionGatedModel{}, false
+}
+
+// resolveSpawnModelAndEffortDetailed resolves model/effort against the live
+// catalog and returns an optional diagnostic note whenever a requested or
+// default model was remapped or version-gated (DECISIONS I-2813).
+func resolveSpawnModelAndEffortDetailed(agents []AgentOption, agent AgentKind, rawModel string, effort EffortLevel, allowGatedDefaultNote bool) (string, EffortLevel, string) {
 	model := strings.TrimSpace(rawModel)
 	var opt *AgentOption
 	for i := range agents {
@@ -446,87 +624,37 @@ func resolveSpawnModelAndEffort(agents []AgentOption, agent AgentKind, rawModel 
 		}
 	}
 	if opt == nil || len(opt.Models) == 0 {
-		return model, effort
-	}
-
-	// Helper: given a base ID (or exact ID) and desired effort, resolve to an exact
-	// catalog variant ID when effort-suffixed variants exist (e.g. Antigravity).
-	resolveVariant := func(candidateBase string, want EffortLevel) (string, EffortLevel, bool) {
-		wantNorm := normalizeEffort(want)
-		var matches []AgentModelOption
-		for _, m := range opt.Models {
-			if strings.EqualFold(m.ID, candidateBase) {
-				b, emb := stripModelEffortSuffix(m.ID)
-				if emb != "" && wantNorm != "" && wantNorm != emb {
-					// Look for sibling with wantNorm first.
-					for _, sib := range opt.Models {
-						sb, semb := stripModelEffortSuffix(sib.ID)
-						if strings.EqualFold(sb, b) && semb == wantNorm {
-							return sib.ID, wantNorm, true
-						}
-					}
-				}
-				if emb != "" && wantNorm == "" {
-					return m.ID, emb, true
-				}
-				return m.ID, clampEffortForModel(m, wantNorm), true
-			}
-			b, emb := stripModelEffortSuffix(m.ID)
-			if emb != "" && strings.EqualFold(b, candidateBase) {
-				matches = append(matches, m)
-			}
-		}
-		if len(matches) == 0 {
-			return "", "", false
-		}
-		// Pick exact effort variant if available.
-		if wantNorm != "" {
-			for _, m := range matches {
-				_, emb := stripModelEffortSuffix(m.ID)
-				if emb == wantNorm {
-					return m.ID, wantNorm, true
-				}
-			}
-			// If max requested on xhigh-only family, map to xhigh.
-			if wantNorm == EffortMax {
-				for _, m := range matches {
-					_, emb := stripModelEffortSuffix(m.ID)
-					if emb == EffortXHigh {
-						return m.ID, EffortXHigh, true
-					}
-				}
-			}
-		}
-		// Fallback to high -> medium -> first variant.
-		for _, pref := range []EffortLevel{EffortHigh, EffortMedium, EffortLow, EffortXHigh} {
-			for _, m := range matches {
-				_, emb := stripModelEffortSuffix(m.ID)
-				if emb == pref {
-					return m.ID, emb, true
-				}
-			}
-		}
-		_, emb := stripModelEffortSuffix(matches[0].ID)
-		return matches[0].ID, emb, true
+		return model, effort, ""
 	}
 
 	if model == "" {
 		// Nothing requested: resolve agent default with caller's requested effort.
 		if def := strings.TrimSpace(opt.DefaultModel); def != "" {
 			base, _ := stripModelEffortSuffix(def)
-			if id, eff, ok := resolveVariant(base, effort); ok {
-				return id, eff
+			resolved, eff, ok := resolveCatalogVariant(opt, base, effort)
+			if !ok {
+				resolved, eff, ok = resolveCatalogVariant(opt, def, effort)
 			}
-			if id, eff, ok := resolveVariant(def, effort); ok {
-				return id, eff
+			if ok {
+				var note string
+				if allowGatedDefaultNote {
+					if vg, hasVG := gatedModelSameFamily(opt, resolved); hasVG {
+						verInfo := string(agent)
+						if opt.InstalledVersion != "" {
+							verInfo = fmt.Sprintf("%s %s", agent, opt.InstalledVersion)
+						}
+						note = fmt.Sprintf("%s gates %s (requires %s+); using %s (available: %s)", verInfo, vg.ID, vg.MinVersion, resolved, formatAvailableModelIDs(opt, 6))
+					}
+				}
+				return resolved, eff, note
 			}
 		}
-		return model, effort
+		return model, effort, ""
 	}
 
 	// 1. Exact ID or exact base ID match (also repairs conflicting `-high` + `effort: low`).
-	if id, eff, ok := resolveVariant(model, effort); ok {
-		return id, eff
+	if id, eff, ok := resolveCatalogVariant(opt, model, effort); ok {
+		return id, eff, ""
 	}
 	base, emb := stripModelEffortSuffix(model)
 	wantEff := effort
@@ -534,47 +662,109 @@ func resolveSpawnModelAndEffort(agents []AgentOption, agent AgentKind, rawModel 
 		wantEff = emb
 	}
 	if base != model {
-		if id, eff, ok := resolveVariant(base, wantEff); ok {
-			return id, eff
+		if id, eff, ok := resolveCatalogVariant(opt, base, wantEff); ok {
+			return id, eff, ""
 		}
 	}
 
 	// 2. Family/shorthand alias match (e.g. "opus", "sonnet", "haiku", "fable",
 	//    "neon", "carbon", "helium", "hydrogen", "sol", "astra", "deepseek-flash").
+	//    Prefer opt.DefaultModel, then main-section models, before overflow.
 	lower := strings.ToLower(base)
-	for _, m := range opt.Models {
+	matchModel := func(m AgentModelOption) (string, EffortLevel, bool) {
 		ml := strings.ToLower(m.ID + " " + m.Label)
-		if strings.Contains(ml, lower) {
-			mb, _ := stripModelEffortSuffix(m.ID)
-			if id, eff, ok := resolveVariant(mb, wantEff); ok {
-				return id, eff
+		if !strings.Contains(ml, lower) {
+			return "", "", false
+		}
+		mb, _ := stripModelEffortSuffix(m.ID)
+		if id, eff, ok := resolveCatalogVariant(opt, mb, wantEff); ok {
+			return id, eff, true
+		}
+		return m.ID, clampEffortForModel(m, wantEff), true
+	}
+	if opt.DefaultModel != "" {
+		for _, m := range opt.Models {
+			if m.ID == opt.DefaultModel {
+				if id, eff, ok := matchModel(m); ok {
+					return id, eff, ""
+				}
+				break
 			}
-			return m.ID, clampEffortForModel(m, wantEff)
+		}
+	}
+	for _, m := range opt.Models {
+		if m.Section == "" || m.Section == "main" {
+			if id, eff, ok := matchModel(m); ok {
+				return id, eff, ""
+			}
+		}
+	}
+	for _, m := range opt.Models {
+		if id, eff, ok := matchModel(m); ok {
+			return id, eff, ""
 		}
 	}
 
-	// 3. Tier intent fallback for hallucinated model names like "gemini-3-flash" on agy:
-	//    map fast/flash/mini/lite requests to a real fast model in this agent's catalog.
+	// 3. Tier intent fallback for unknown or version-gated model IDs
+	//    (e.g. "gemini-3-flash" on agy, or "claude-opus-5-6" on claude 2.1.332):
+	//    map to a real model in this agent's catalog and return a clear note so
+	//    callers never get silently downgraded without visibility (I-2813).
 	wantTier := classifyModelTier(lower, lower)
 	if strings.Contains(lower, "flash") || strings.Contains(lower, "lite") || strings.Contains(lower, "fast") || strings.Contains(lower, "mini") || strings.Contains(lower, "haiku") {
 		wantTier = tierFast
-	} else if strings.Contains(lower, "pro") || strings.Contains(lower, "opus") || strings.Contains(lower, "frontier") || strings.Contains(lower, "max") {
+	} else if strings.Contains(lower, "pro") || strings.Contains(lower, "opus") || strings.Contains(lower, "fable") || strings.Contains(lower, "frontier") || strings.Contains(lower, "max") {
 		wantTier = tierFrontier
 	}
-	for _, m := range opt.Models {
+	resolved := ""
+	resolvedEff := effort
+	pickTierMatch := func(m AgentModelOption) bool {
 		if strings.Contains(strings.ToLower(m.ID), "orchestrator") {
-			continue
+			return false
 		}
-		if classifyModelTier(m.ID, m.Label) == wantTier {
-			mb, _ := stripModelEffortSuffix(m.ID)
-			if id, eff, ok := resolveVariant(mb, wantEff); ok {
-				return id, eff
+		if classifyModelTier(m.ID, m.Label) != wantTier {
+			return false
+		}
+		mb, _ := stripModelEffortSuffix(m.ID)
+		if id, eff, ok := resolveCatalogVariant(opt, mb, wantEff); ok {
+			resolved, resolvedEff = id, eff
+		} else {
+			resolved, resolvedEff = m.ID, clampEffortForModel(m, wantEff)
+		}
+		return true
+	}
+	if opt.DefaultModel != "" {
+		for _, m := range opt.Models {
+			if m.ID == opt.DefaultModel && pickTierMatch(m) {
+				break
 			}
-			return m.ID, clampEffortForModel(m, wantEff)
 		}
 	}
-
-	return model, effort
+	if resolved == "" {
+		for _, m := range opt.Models {
+			if (m.Section == "" || m.Section == "main") && pickTierMatch(m) {
+				break
+			}
+		}
+	}
+	if resolved == "" {
+		for _, m := range opt.Models {
+			if pickTierMatch(m) {
+				break
+			}
+		}
+	}
+	if resolved == "" {
+		return model, effort, ""
+	}
+	avail := formatAvailableModelIDs(opt, 6)
+	if vg, ok := matchVersionGatedModel(opt, model); ok {
+		inst := ""
+		if opt.InstalledVersion != "" {
+			inst = " (installed " + opt.InstalledVersion + ")"
+		}
+		return resolved, resolvedEff, fmt.Sprintf("requested model %s requires %s %s+%s; using %s instead (available: %s)", model, agent, vg.MinVersion, inst, resolved, avail)
+	}
+	return resolved, resolvedEff, fmt.Sprintf("requested model %s is not in %s's catalog; using %s instead (available: %s)", model, agent, resolved, avail)
 }
 
 func clampEffortForModel(m AgentModelOption, want EffortLevel) EffortLevel {

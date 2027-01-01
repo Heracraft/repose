@@ -147,10 +147,23 @@
 		!isSingle && (streaming || paused || foldedSteps.length > 0 || pinnedSteps.length === 0)
 	);
 
+	let lastCardPinnedScrollTop = 0;
+
 	function handleCardScroll(): void {
 		if (!cardEl) return;
-		const dist = cardEl.scrollHeight - cardEl.scrollTop - cardEl.clientHeight;
-		cardPinnedToBottom = dist <= 28;
+		const top = cardEl.scrollTop;
+		const dist = cardEl.scrollHeight - top - cardEl.clientHeight;
+		if (dist <= 28) {
+			cardPinnedToBottom = true;
+			lastCardPinnedScrollTop = top;
+			return;
+		}
+		// Layout growth from a new streaming step does not decrease scrollTop;
+		// only unpin when the user actually scrolls upward.
+		if (cardPinnedToBottom && top >= lastCardPinnedScrollTop - 2) {
+			return;
+		}
+		cardPinnedToBottom = false;
 	}
 
 	$effect(() => {
@@ -162,6 +175,7 @@
 		const raf = requestAnimationFrame(() => {
 			if (cardPinnedToBottom && el) {
 				el.scrollTop = el.scrollHeight;
+				lastCardPinnedScrollTop = el.scrollTop;
 			}
 		});
 		return () => cancelAnimationFrame(raf);

@@ -36,6 +36,7 @@ import (
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/triggers"
+	"github.com/heracraft/repose/internal/api/voice"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/db/testdb"
@@ -80,9 +81,11 @@ type Harness struct {
 	Connectors  *connectors.Service
 	ConnProxy   *connproxy.Fake
 	HostUpdates *hostupdate.Service
+	Voice       *voice.Service
 
 	engine       atomic.Pointer[ops.Engine]
 	saysCancel   context.CancelFunc
+	voiceCancel  context.CancelFunc
 	helloHook    atomic.Pointer[func(ctx context.Context, hostID uuid.UUID, hl *hostdv1.Hello) error]
 	grpcAddr     string
 	cancel       context.CancelFunc
@@ -168,6 +171,8 @@ func New(t *testing.T, o Options) *Harness {
 	h.Questions.Grants = h.Connectors
 	h.Events.SetConnectorAuth(h.Connectors.GuestAuthFailed)
 	h.HostUpdates = &hostupdate.Service{Pool: pool, Send: h.HostMgr, Log: log, ChannelCacheTTL: -1, Interval: 50 * time.Millisecond}
+	h.Voice = voice.New(pool, h.HostMgr, log)
+	h.Voice.Metrics = h.Metrics
 	h.HostMgr.SetHandlers(hostmgr.Handlers{
 		Hello: func(ctx context.Context, hostID uuid.UUID, hl *hostdv1.Hello) error {
 			if f := h.helloHook.Load(); f != nil {
@@ -199,6 +204,9 @@ func New(t *testing.T, o Options) *Harness {
 			if h.Say.OnResult(ctx, hostID, r) {
 				return
 			}
+			if h.Voice.OnResult(ctx, hostID, r) {
+				return
+			}
 			if e := h.engine.Load(); e != nil {
 				e.OnResult(ctx, hostID, r)
 			}
@@ -225,6 +233,7 @@ func New(t *testing.T, o Options) *Harness {
 	// the host streams, so it runs the say delivery worker too
 	// (DECISIONS I-1162).
 	h.StartSays()
+	h.StartVoice()
 	h.StartEngine(ops.Config{BaseRef: "deadbeef"})
 	t.Cleanup(func() {
 		cancel()
@@ -283,6 +292,23 @@ func (h *Harness) StopSays() {
 		h.saysCancel()
 		h.saysCancel = nil
 		// The advisory lock is released when the loop's connection returns.
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// StartVoice runs the voice handoff worker (as API_MODE=grpc does; I-2819).
+func (h *Harness) StartVoice() {
+	h.StopVoice()
+	vctx, vcancel := context.WithCancel(h.Ctx)
+	h.voiceCancel = vcancel
+	go h.Voice.Run(vctx)
+}
+
+// StopVoice halts the voice handoff worker.
+func (h *Harness) StopVoice() {
+	if h.voiceCancel != nil {
+		h.voiceCancel()
+		h.voiceCancel = nil
 		time.Sleep(50 * time.Millisecond)
 	}
 }

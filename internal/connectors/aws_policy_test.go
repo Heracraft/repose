@@ -158,17 +158,23 @@ func TestAWSNarrowScopes(t *testing.T) {
 	if p := pol("kms:edit"); !strings.Contains(p, "kms:Decrypt") || strings.Contains(p, "ScheduleKeyDeletion") || strings.Contains(p, "PutKeyPolicy") {
 		t.Errorf("kms edit: %s", p)
 	}
-	if p := pol("bedrock:read"); strings.Contains(p, "InvokeModel") {
+	if p := pol("bedrock:read"); strings.Contains(p, "InvokeModel") || strings.Contains(p, "RequestedRegion") {
 		t.Errorf("bedrock read: %s", p)
 	}
-	if p := pol("bedrock:edit"); !strings.Contains(p, "bedrock:InvokeModel") || strings.Contains(p, "StartAsyncInvoke") || !strings.Contains(p, `"aws:RequestedRegion":["eu-west-1"]`) {
-		t.Errorf("bedrock edit: %s", p)
+	if p := pol("bedrock:edit"); !strings.Contains(p, "bedrock:InvokeModel") || strings.Contains(p, "StartAsyncInvoke") || strings.Contains(p, "RequestedRegion") {
+		t.Errorf("bedrock edit (all regions): %s", p)
+	}
+	if p := pol("bedrock:edit:eu-central-1"); !strings.Contains(p, "bedrock:InvokeModel") || !strings.Contains(p, `"aws:RequestedRegion":["eu-central-1"]`) {
+		t.Errorf("bedrock edit (single region): %s", p)
 	}
 	if p := pol("pricing:read"); strings.Contains(p, "RequestedRegion") {
 		t.Errorf("pricing should not bind RequestedRegion: %s", p)
 	}
-	if p := pol("apigateway:read"); !strings.Contains(p, `"arn:aws:apigateway:eu-west-1::/*"`) || !strings.Contains(p, `"apigateway:GET"`) {
-		t.Errorf("apigateway read: %s", p)
+	if p := pol("apigateway:read"); !strings.Contains(p, `"arn:aws:apigateway:*::/*"`) || !strings.Contains(p, `"apigateway:GET"`) {
+		t.Errorf("apigateway read (all regions): %s", p)
+	}
+	if p := pol("apigateway:read:eu-central-1"); !strings.Contains(p, `"arn:aws:apigateway:eu-central-1::/*"`) || !strings.Contains(p, `"apigateway:GET"`) {
+		t.Errorf("apigateway read (single region): %s", p)
 	}
 	// Audit security & ARN invariants (B5, B6, B7, P1, P2, P4):
 	if p := pol("rds:edit:prod"); !strings.Contains(p, `"rds:ModifyDBInstance"`) || !strings.Contains(p, `"rds:ModifyDBCluster"`) ||
@@ -178,8 +184,11 @@ func TestAWSNarrowScopes(t *testing.T) {
 		strings.Contains(p, `snapshot:prod"*"`) || strings.Contains(p, `snapshot:prod*"`) {
 		t.Errorf("rds:edit:prod policy: %s", p)
 	}
-	if p := pol("ec2:edit"); !strings.Contains(p, `"ec2:CreateSnapshot"`) || strings.Contains(p, "ec2:*Snapshot*") || strings.Contains(p, "ModifySnapshotAttribute") {
+	if p := pol("ec2:edit"); !strings.Contains(p, `"ec2:Describe*"`) || !strings.Contains(p, `"ec2:*SecurityGroup*"`) || !strings.Contains(p, `"ec2:CreateSnapshot"`) || strings.Contains(p, "ec2:*Snapshot*") || strings.Contains(p, "ModifySnapshotAttribute") || strings.Contains(p, "RequestedRegion") {
 		t.Errorf("ec2:edit policy: %s", p)
+	}
+	if p := pol("ec2:edit:eu-central-1"); !strings.Contains(p, `"ec2:Describe*"`) || !strings.Contains(p, `"ec2:*SecurityGroup*"`) || !strings.Contains(p, `"aws:RequestedRegion":["eu-central-1"]`) || strings.Contains(p, "eu-west-1") {
+		t.Errorf("ec2:edit:eu-central-1 policy: %s", p)
 	}
 	if p := pol("athena:read"); strings.Contains(p, "athena:Get*") || strings.Contains(p, "GetSessionEndpoint") || !strings.Contains(p, "athena:GetQueryResults") {
 		t.Errorf("athena:read policy: %s", p)
@@ -338,6 +347,16 @@ func TestAWSPresetAndResourceCovers(t *testing.T) {
 		{"ssm:read:/app", "ssm:read:/app2/db", false},
 		{"ssm:read:/app", "ssm:read", false},
 		{"ssm:read:/", "ssm:read", false},
+		// Region-scoped services: unscoped covers any region; one region covers only itself (DECISIONS I-2811).
+		{"ec2:edit", "ec2:edit:eu-central-1", true},
+		{"ec2:edit", "ec2:read:eu-central-1", true},
+		{"ec2:read", "ec2:read:eu-central-1", true},
+		{"ec2:read", "ec2:edit:eu-central-1", false},
+		{"ec2:edit:eu-central-1", "ec2:read:eu-central-1", true},
+		{"ec2:edit:us-east-1", "ec2:edit:eu-central-1", false},
+		{"ec2:edit:eu-central-1", "ec2:edit", false},
+		{"apigateway:edit", "apigateway:read:eu-central-1", true},
+		{"apigateway:read:us-east-1", "apigateway:read:eu-central-1", false},
 	} {
 		if got := aws.ScopeCovers(tc.have, tc.want); got != tc.wantCover {
 			t.Errorf("ScopeCovers(%q, %q) = %v, want %v", tc.have, tc.want, got, tc.wantCover)
@@ -350,6 +369,85 @@ func TestAWSPresetAndResourceCovers(t *testing.T) {
 	// Union collapses redundant SSM child when widening to parent path:
 	if u, ok := aws.NarrowUnion("ssm:read:/app/db", "ssm:edit:/app"); !ok || u != "ssm:edit:/app" {
 		t.Errorf("NarrowUnion(ssm child + parent) = (%q, %v)", u, ok)
+	}
+	// Union preserves distinct regions and collapses a single region into unscoped:
+	if u, ok := aws.NarrowUnion("ec2:edit:us-east-1", "ec2:edit:eu-central-1"); !ok || u != "ec2:edit:eu-central-1,ec2:edit:us-east-1" {
+		t.Errorf("NarrowUnion(ec2 two regions) = (%q, %v)", u, ok)
+	}
+	if u, ok := aws.NarrowUnion("ec2:edit:eu-central-1", "ec2:edit"); !ok || u != "ec2:edit" {
+		t.Errorf("NarrowUnion(ec2 region + all) = (%q, %v)", u, ok)
+	}
+}
+
+// TestAWSRegionScopedProducts (DECISIONS I-2811): regional "*"-ARN services
+// and apigateway take an optional AWS region resource, fold case, reject
+// non-region strings, merge identical actions across regions into one
+// RequestedRegion condition without escalating mixed read/edit regions, and
+// keep SensitiveRead / auto-read semantics intact.
+func TestAWSRegionScopedProducts(t *testing.T) {
+	aws := Lookup(KindAWS)
+	regionProducts := []string{
+		"ec2", "autoscaling", "batch", "elasticache", "glue", "elb",
+		"apigateway", "ses", "cloudwatch", "xray", "accessanalyzer",
+		"quotas", "bedrock",
+	}
+	for _, prod := range regionProducts {
+		if _, canon, ok := aws.Narrow(prod + ":read:EU-CENTRAL-1"); !ok || canon != prod+":read:eu-central-1" {
+			t.Errorf("%s:read:EU-CENTRAL-1 = (%q, %v)", prod, canon, ok)
+		}
+		if aws.HasScope(prod + ":read:sg-0b1a97e7ae3e12955") {
+			t.Errorf("%s accepted non-region resource", prod)
+		}
+	}
+	if !aws.IsAutoReadable("ec2:read:eu-central-1") {
+		t.Error("ec2:read:eu-central-1 should be auto-readable")
+	}
+	if aws.IsAutoReadable("apigateway:read:eu-central-1") {
+		t.Error("apigateway:read:eu-central-1 should stay SensitiveRead")
+	}
+	if hint := aws.ScopeHintFor("ec2:edit:sg-0b1a97e7ae3e12955"); !strings.Contains(hint, "ec2:<read|edit>[:<region>]") {
+		t.Errorf("ScopeHintFor(ec2 bad resource) = %q", hint)
+	}
+
+	// Two regions with identical access merge into one statement with both regions.
+	needs, _, ok := aws.Narrow("ec2:edit:us-east-1,ec2:edit:eu-central-1")
+	if !ok {
+		t.Fatal("ec2 two-region edit refused")
+	}
+	pol, ok := AWSSessionPolicy(needs, "aws", "us-east-1", "123456789012")
+	if !ok {
+		t.Fatal("AWSSessionPolicy failed for two-region ec2:edit")
+	}
+	var doc struct {
+		Statement []map[string]any `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(pol), &doc); err != nil {
+		t.Fatalf("unmarshal policy: %v", err)
+	}
+	if len(doc.Statement) != 1 {
+		t.Fatalf("two-region ec2:edit statements = %d, want 1: %s", len(doc.Statement), pol)
+	}
+	if !strings.Contains(pol, `"aws:RequestedRegion":["eu-central-1","us-east-1"]`) {
+		t.Errorf("two-region ec2:edit policy = %s", pol)
+	}
+
+	// Mixed read and edit across regions must NOT merge or escalate read region to edit.
+	mixed, _, ok := aws.Narrow("ec2:edit:eu-central-1,ec2:read:us-east-1")
+	if !ok {
+		t.Fatal("ec2 mixed-region refused")
+	}
+	mpol, ok := AWSSessionPolicy(mixed, "aws", "us-east-1", "123456789012")
+	if !ok {
+		t.Fatal("AWSSessionPolicy failed for mixed-region ec2")
+	}
+	var mdoc struct {
+		Statement []map[string]any `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(mpol), &mdoc); err != nil {
+		t.Fatalf("unmarshal mixed policy: %v", err)
+	}
+	if len(mdoc.Statement) != 2 {
+		t.Fatalf("mixed-region ec2 statements = %d, want 2: %s", len(mdoc.Statement), mpol)
 	}
 }
 

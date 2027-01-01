@@ -9,7 +9,11 @@ import { agentLogins } from './agentLogins.svelte';
 import { usageAccounts } from './usageAccounts.svelte';
 import { goalsClient } from './goalsClient.svelte';
 import { threadHistory } from './threadHistory.svelte';
+import { forgetScroll, scrollKey } from './scrollMemory';
 import { goalUiState } from './goalUiState.svelte';
+import { shortcutPrefs } from './shortcutPrefs.svelte';
+
+export type WorkspaceSettingsSection = 'shortcuts' | 'composer';
 import { goalState, goalTitle, isPromptDerivedGoalTitle, type GoalState } from './goals';
 import { followUpFor } from './followUp';
 import {
@@ -507,6 +511,15 @@ export interface WorkspaceStoreAPI {
 	setDraftAgentModel(agent: AgentKind, model: string, effort?: EffortLevel): void;
 	setEffort(effort: EffortLevel, target?: ThreadTarget): Promise<void>;
 	cycleEffort(target?: ThreadTarget): Promise<EffortLevel | null>;
+	draftAccessMode: AccessMode;
+	cycleAccessMode(target?: ThreadTarget): Promise<AccessMode | null>;
+	steerFirstQueued(target?: ThreadTarget): Promise<boolean>;
+	stashOrPopDraft(target?: ThreadTarget): 'stashed' | 'restored' | 'empty';
+	armAsideDraft(): void;
+	stepAdjacentThread(delta: 1 | -1): boolean;
+	togglePinActiveThread(): Promise<boolean>;
+	toggleSettleActiveThread(): Promise<boolean>;
+	openModelPicker(): void;
 	addComposerAttachment(att: ComposerAttachment, target?: ThreadTarget): void;
 	updateComposerAttachment(
 		localId: string,
@@ -600,7 +613,6 @@ export interface WorkspaceStoreAPI {
 		target?: ThreadTarget
 	): Promise<RewindThreadResponse | undefined>;
 	openChanges(opts?: { turnOrdinal?: number | null; path?: string }): void;
-	setDraftWorktree(worktree?: string): Promise<void>;
 	refreshGitBranches(worktree?: string): Promise<void>;
 	recallLatestQueued(target?: ThreadTarget): Promise<boolean>;
 	approvePlanAndBuild(target?: ThreadTarget): Promise<void>;
@@ -635,6 +647,11 @@ export interface WorkspaceStoreAPI {
 	readonly activeGoal: Goal | undefined;
 	/** The centre shows the list of all goals in the thread's place. */
 	readonly goalListOpen: boolean;
+	readonly settingsOpen: boolean;
+	readonly settingsSection: WorkspaceSettingsSection;
+	openSettings(section?: WorkspaceSettingsSection): void;
+	closeSettings(): void;
+	setSettingsSection(section: WorkspaceSettingsSection): void;
 	/** A goal's page shows its lead's log in place of the steps. */
 	readonly goalLogOpen: boolean;
 	/** What the centre shows in the thread's place, for history: GOAL_LIST, GOAL_LOG or null. */
@@ -1618,6 +1635,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#draftAgent = $state<AgentKind | null>(null);
 	#draftModel = $state<string>('');
 	#draftEffort = $state<EffortLevel | undefined>(undefined);
+	#draftAccessMode = $state<AccessMode>('full');
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral per-thread draft stash
+	#stashedDrafts = new Map<string, string>();
 	#gitState = $state<GitState | undefined>(undefined);
 	#gitBranches = $state<GitBranchesResponse | undefined>(undefined);
 	#rewindingByKey = $state<Record<string, boolean>>({});
@@ -1661,6 +1681,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#draftNewThread = $state<boolean>(false);
 	#draftTargetGroupId = $state<string | null>(null);
 	#goalListOpen = $state(false);
+	#settingsOpen = $state(false);
+	#settingsSection = $state<WorkspaceSettingsSection>('shortcuts');
 	#goalLog = $state(false);
 	#commitProof = $state<CommitProof | null>(null);
 	#sideThread = $state<{ machine: string; threadId: string } | null>(null);
@@ -1746,6 +1768,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#lastWorkspaceStatePullAt = 0;
 	#sseHandle: EventStreamHandle | null = null;
 	#sseMachineSlug = '';
+	#lastSseThreadEventAt = 0;
+	#lastThreadsListAt = 0;
+	#lastSilentSseReconcileAt = 0;
+	#fleetPollTick = 0;
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- bounded guard against late thread.delta flipping finished turns back to working
+	#recentlyEndedTurns = new Map<string, number>();
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- coalesces concurrent per-machine thread refreshes
+	#machineThreadsInFlight = new Map<string, Promise<void>>();
 	#ttlTimer: ReturnType<typeof setInterval> | null = null;
 	#fallbackTimer: ReturnType<typeof setInterval> | null = null;
 	#fleetPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1789,9 +1819,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#transientAttachmentRetryAfter = new Map<string, number>();
 	#applyingSyncedState = false;
 	#unsubscribeGoalUi: (() => void) | null = null;
+	#unsubscribeShortcuts: (() => void) | null = null;
 
 	constructor() {
 		this.#unsubscribeGoalUi = goalUiState.subscribe(() => {
+			if (this.#applyingSyncedState) return;
+			this.#markWorkspaceStateDirty('structural');
+		});
+		this.#unsubscribeShortcuts = shortcutPrefs.onChange(() => {
 			if (this.#applyingSyncedState) return;
 			this.#markWorkspaceStateDirty('structural');
 		});
@@ -2294,6 +2329,16 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		) {
 			return this.#draftModel;
 		}
+		const saved = this.#preferences?.agent_defaults?.[this.draftAgent]?.model?.trim();
+		if (
+			saved &&
+			(!agentOpt ||
+				agentOpt.degraded ||
+				agentOpt.models.length === 0 ||
+				agentOpt.models.some((m) => m.id === saved))
+		) {
+			return saved;
+		}
 		return agentOpt?.default_model || agentOpt?.models[0]?.id || '';
 	}
 
@@ -2367,12 +2412,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) return;
 		if (this.#workspaceUnavailable?.slug === slug) return;
 
+		const nextAgentDefaults = {
+			...(this.#preferences?.agent_defaults ?? {}),
+			[agent]: { model: trimmedModel, ...(effort ? { effort } : {}) }
+		};
 		const optimisticPrefs: MachinePreferences = {
 			notify_when_away: this.#preferences?.notify_when_away ?? false,
 			...(this.#preferences ?? {}),
 			default_agent: agent,
 			default_model: trimmedModel,
-			default_effort: effort ?? ''
+			default_effort: effort ?? '',
+			agent_defaults: nextAgentDefaults
 		};
 		this.#preferences = optimisticPrefs;
 		this.#patchResourceCache(slug, { preferences: optimisticPrefs });
@@ -2393,7 +2443,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					default_effort:
 						updated.default_agent || updated.default_model
 							? (updated.default_effort ?? '')
-							: (effort ?? '')
+							: (effort ?? ''),
+					agent_defaults: {
+						...nextAgentDefaults,
+						...(updated.agent_defaults ?? {})
+					}
 				};
 				this.#patchResourceCache(slug, { preferences: merged });
 				if (slug === this.#activeMachineSlug) {
@@ -2455,6 +2509,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (summary?.model) return summary.model;
 		const agentKind = this.getAgentFor(target);
 		const agentOpt = this.agentsForMachine(target.machine).find((a) => a.kind === agentKind);
+		const machinePrefs =
+			this.#resourceCache.get(target.machine)?.preferences ??
+			(target.machine === this.#activeMachineSlug ? this.#preferences : undefined);
+		const saved = machinePrefs?.agent_defaults?.[agentKind]?.model?.trim();
+		if (
+			saved &&
+			(!agentOpt ||
+				agentOpt.degraded ||
+				agentOpt.models.length === 0 ||
+				agentOpt.models.some((m) => m.id === saved))
+		) {
+			return saved;
+		}
 		return agentOpt?.default_model || agentOpt?.models[0]?.id || '';
 	}
 
@@ -2628,6 +2695,133 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const label =
 			(resolved && variantHit?.group.effortLabels[next]) || formatEffortLabel(next);
 		toast(`Effort: ${label}`);
+		return next;
+	}
+
+	get draftAccessMode(): AccessMode {
+		return this.#draftAccessMode;
+	}
+
+	set draftAccessMode(mode: AccessMode) {
+		this.#draftAccessMode = mode;
+	}
+
+	async cycleAccessMode(target?: ThreadTarget): Promise<AccessMode | null> {
+		const order: AccessMode[] = ['full', 'supervised', 'plan'];
+		const labels: Record<AccessMode, string> = {
+			full: 'YOLO',
+			supervised: 'Ask first',
+			plan: 'Plan only'
+		};
+		const thread = target
+			? this.getThreadDetail(target)
+			: this.#draftNewThread
+				? undefined
+				: this.#activeThread;
+		const cur: AccessMode = thread?.access_mode ?? this.#draftAccessMode;
+		const next = order[(order.indexOf(cur) + 1) % order.length];
+		this.#draftAccessMode = next;
+		if (thread || target) {
+			try {
+				if (target) {
+					await this.updateThreadSettings({ access_mode: next }, target);
+				} else if (thread) {
+					await this.updateThreadSettings({ access_mode: next }, thread.machine, thread.id);
+				}
+			} catch (err) {
+				toast.error(err instanceof Error ? err.message : 'Failed to switch access mode');
+				return null;
+			}
+		}
+		toast(`Mode: ${labels[next]}`);
+		return next;
+	}
+
+	async steerFirstQueued(target?: ThreadTarget): Promise<boolean> {
+		const thread = target ? this.getThreadDetail(target) : this.#activeThread;
+		if (!thread || !Array.isArray(thread.queue) || thread.queue.length === 0) {
+			return false;
+		}
+		const first = thread.queue.find((q) => !q.peer_origin);
+		if (!first) return false;
+		const resolvedTarget: ThreadTarget | undefined = target
+			? { machine: thread.machine, threadId: thread.id }
+			: undefined;
+		try {
+			await this.deleteQueuedMessage(first.id, resolvedTarget);
+			await this.sendMessage(
+				first.text,
+				{
+					mode: 'steer',
+					force: true,
+					attachments: first.attachments
+				},
+				resolvedTarget
+			);
+			return true;
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Failed to send queued prompt');
+			return false;
+		}
+	}
+
+	stashOrPopDraft(target?: ThreadTarget): 'stashed' | 'restored' | 'empty' {
+		const key = this.#draftKeyFor(target);
+		const current = this.getComposerDraft(target);
+		if (current.trim().length > 0) {
+			this.#stashedDrafts.set(key, current);
+			this.setComposerDraft('', target);
+			toast('Draft stashed');
+			return 'stashed';
+		}
+		const saved = this.#stashedDrafts.get(key);
+		if (!saved) return 'empty';
+		this.#stashedDrafts.delete(key);
+		this.setComposerDraft(saved, target);
+		this.focusComposer();
+		toast('Draft restored');
+		return 'restored';
+	}
+
+	armAsideDraft(): void {
+		const current = this.composerDraft;
+		if (!/^\s*\/(btw|aside|side)\b/i.test(current)) {
+			this.composerDraft = current.trim().length > 0 ? `/btw ${current.trimStart()}` : '/btw ';
+		}
+		this.focusComposer();
+	}
+
+	stepAdjacentThread(delta: 1 | -1): boolean {
+		const slug = this.#activeMachineSlug;
+		const open = this.#threads.filter((t) => !t.settled && (!slug || t.machine === slug));
+		if (open.length === 0) return false;
+		const curIdx = open.findIndex((t) => t.id === this.#activeThreadId && !this.#draftNewThread);
+		let nextIdx: number;
+		if (curIdx === -1) {
+			nextIdx = delta > 0 ? 0 : open.length - 1;
+		} else {
+			nextIdx = (curIdx + delta + open.length) % open.length;
+		}
+		const target = open[nextIdx];
+		if (!target) return false;
+		void this.selectThread(target.machine, target.id);
+		return true;
+	}
+
+	async togglePinActiveThread(): Promise<boolean> {
+		const thread = this.#draftNewThread ? undefined : this.#activeThread;
+		if (!thread) return false;
+		const next = !thread.pinned;
+		await this.updateThreadSettings({ pinned: next }, thread.machine, thread.id);
+		toast(next ? 'Pinned thread' : 'Unpinned thread');
+		return next;
+	}
+
+	async toggleSettleActiveThread(): Promise<boolean> {
+		const thread = this.#draftNewThread ? undefined : this.#activeThread;
+		if (!thread) return false;
+		const next = !thread.settled;
+		await this.settleThread(thread.machine, thread.id, next);
 		return next;
 	}
 
@@ -3205,7 +3399,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			alwaysExpandThinking: this.#alwaysExpandThinking,
 			chatFontSize: this.#chatFontSize,
 			defaultModel: this.#persistedDefaultModels,
-			goalUi: goalUiState.exportSynced()
+			goalUi: goalUiState.exportSynced(),
+			shortcuts: shortcutPrefs.exportSynced()
 		});
 	}
 
@@ -3271,6 +3466,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					}
 				}
 			}
+
+			shortcutPrefs.applySynced(synced.shortcuts);
 		} finally {
 			this.#applyingSyncedState = false;
 		}
@@ -4149,6 +4346,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		liveThreads: readonly ThreadSummary[],
 		queriedMachines?: readonly string[]
 	): void {
+		this.#lastThreadsListAt = Date.now();
 		const merged = this.#mergeThreadsWithCache(liveThreads, queriedMachines);
 		// A subscribed thread that stopped while the event stream was down still chimes.
 		for (const prev of this.#threads) {
@@ -4168,6 +4366,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			const activeList = liveThreads.filter((t) => t.machine === this.#activeMachineSlug);
 			this.#scheduleActiveMachineWarmCache(this.#activeMachineSlug, activeList);
 		}
+		this.#syncFleetPollTimer();
 	}
 
 	/**
@@ -4708,9 +4907,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				? { machine: initial.machine, threadId: initial.threadId }
 				: undefined;
 		if (linked) void this.#openAtBoot(linked.machine, linked.threadId, navSeq);
+		const healthPromise = api.getHealth().catch(() => undefined);
 		try {
 			const [healthRes, fleetRes] = await Promise.all([
-				api.getHealth().catch(() => undefined),
+				healthPromise,
 				api.getFleet(),
 				this.#isWorkspaceStateSyncEnabled()
 					? this.syncWorkspaceState({ force: true })
@@ -4914,11 +5114,37 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#scheduleComposerAttachmentHydration();
 			void resourcesPromise;
 		} catch (err) {
+			const healthRes = await healthPromise;
+			if (healthRes) this.#health = healthRes;
+			if (workspaceHost.transport?.auth?.needsSignIn?.()) {
+				this.#machines = [];
+				this.#threads = [];
+				this.#activeMachineSlug = '';
+				this.#activeThreadId = undefined;
+				this.#activeThread = undefined;
+				this.#activeThreadFromCache = false;
+				this.#draftNewThread = true;
+				this.#error = null;
+				this.#stopFleetPollTimer();
+				this.#initialized = true;
+				return;
+			}
 			if (!this.#noteGuestError(this.#activeMachineSlug, err)) {
 				this.#error = err instanceof Error ? err.message : 'Failed to load workspace';
 			}
 			this.#initialized = true;
 		}
+	}
+
+	async signInWithHost(opts?: { signal?: AbortSignal }): Promise<boolean> {
+		const auth = workspaceHost.transport?.auth;
+		if (!auth) return false;
+		await auth.signIn(opts);
+		const signedIn = await auth.initAuth().catch(() => !auth.needsSignIn?.());
+		if (!signedIn) return false;
+		this.#error = null;
+		await this.init();
+		return true;
 	}
 
 	/** Shows a linked thread while the machines and lists are on their way. */
@@ -5028,6 +5254,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		// What the centre showed in the thread's place. Sync per-goal view preference on Back/Forward.
 		this.#goalListOpen = snap.goal === GOAL_LIST;
 		this.#goalLog = snap.goal === GOAL_LOG;
+		if (snap.settings === 'shortcuts' || snap.settings === 'composer') {
+			this.#settingsSection = snap.settings;
+			this.#settingsOpen = true;
+		} else {
+			this.#settingsOpen = false;
+		}
 		if (!snap.draft && snap.threadId && targetMachine && !this.#goalListOpen) {
 			if (snap.goal === GOAL_LOG) {
 				goalUiState.setView(targetMachine, snap.threadId, 'log', { userPinned: true });
@@ -5142,6 +5374,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#unsubscribeGoalUi();
 			this.#unsubscribeGoalUi = null;
 		}
+		if (this.#unsubscribeShortcuts) {
+			this.#unsubscribeShortcuts();
+			this.#unsubscribeShortcuts = null;
+		}
 		this.#flushDraftPersist();
 		if (this.#syncMeta.dirty || this.#workspaceStatePushTimer !== null) {
 			void this.#flushWorkspaceStatePush({ keepalive: true });
@@ -5229,6 +5465,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#cancelledOptimisticThreadIds = {};
 		this.#pendingWakeSubmit = null;
 		this.#prewakeSuppressedSlug = null;
+		this.#recentlyEndedTurns.clear();
+		this.#machineThreadsInFlight.clear();
+		this.#lastSseThreadEventAt = 0;
+		this.#lastSilentSseReconcileAt = 0;
+		this.#fleetPollTick = 0;
 	}
 
 	// ---------- SSE & Timers ----------
@@ -5339,6 +5580,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#stopFleetPollTimer();
 			return;
 		}
+		if (workspaceHost.transport?.auth?.needsSignIn?.()) {
+			this.#stopFleetPollTimer();
+			return;
+		}
 		const hasTransitional =
 			this.#activeLifecycleCount > 0 ||
 			this.#inFlightWakes.size > 0 ||
@@ -5375,8 +5620,65 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			if (typeof navigator !== 'undefined' && navigator.onLine === false) {
 				return;
 			}
+			this.#fleetPollTick += 1;
 			void this.refreshFleet({ passive: true });
+			this.#pollStaleMachineThreads(desiredMs);
 		}, desiredMs);
+	}
+
+	/**
+	 * Keeps non-active awake machines' thread lists reactive (SSE only targets the active
+	 * machine) and provides a safety net if the active machine's SSE stream goes silent
+	 * while a thread still shows as working.
+	 */
+	#pollStaleMachineThreads(pollIntervalMs: number): void {
+		if (!this.#usesCloudMachineSemantics()) return;
+		const now = Date.now();
+		const activeSse = this.#sseMachineSlug;
+
+		// 1. Reconcile non-active awake machines that have no dedicated SSE stream.
+		const otherAwake = this.#machines.filter(
+			(m) => m.slug !== activeSse && isMachineReachable(m)
+		);
+		if (otherAwake.length > 0) {
+			// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
+			const otherHasActive = new Set<string>();
+			for (const t of this.#threads) {
+				if (t.settled || t.machine === activeSse) continue;
+				if (t.status === 'working' || t.status === 'needs_you' || t.bucket === 'needs_you') {
+					otherHasActive.add(t.machine);
+				}
+			}
+			const steadyDue = pollIntervalMs >= FLEET_POLL_STEADY_MS || this.#fleetPollTick % 5 === 0;
+			const activeDue = this.#fleetPollTick % 2 === 0;
+			for (const m of otherAwake) {
+				if (steadyDue || (activeDue && otherHasActive.has(m.slug))) {
+					void this.#refreshMachineThreads(m.slug);
+				}
+			}
+		}
+
+		// 2. Safety net on the active SSE machine: if a thread claims to be working
+		//    but zero SSE thread events arrived for 25s, reconcile that machine's list.
+		if (activeSse && this.#sseStatus === 'connected') {
+			const activeHasWorking = this.#threads.some(
+				(t) =>
+					t.machine === activeSse &&
+					!t.settled &&
+					t.status === 'working' &&
+					!this.isThreadCachedResting(t)
+			);
+			const lastSignal = Math.max(this.#lastSseThreadEventAt, this.#lastThreadsListAt);
+			if (
+				activeHasWorking &&
+				lastSignal > 0 &&
+				now - lastSignal >= 25_000 &&
+				now - this.#lastSilentSseReconcileAt >= 20_000
+			) {
+				this.#lastSilentSseReconcileAt = now;
+				void this.#refreshMachineThreads(activeSse);
+			}
+		}
 	}
 
 	async #reconcileOnResume(
@@ -5398,6 +5700,25 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		if (this.#resumeInFlight) {
 			return this.#resumeInFlight;
+		}
+		if (workspaceHost.transport?.auth?.needsSignIn?.()) {
+			const auth = workspaceHost.transport.auth;
+			const runAuthCheck = (async () => {
+				const signedIn = await auth.initAuth().catch(() => false);
+				if (signedIn && this.#mounted) {
+					this.#error = null;
+					await this.init();
+				}
+			})();
+			this.#resumeInFlight = runAuthCheck;
+			try {
+				await runAuthCheck;
+			} finally {
+				if (this.#resumeInFlight === runAuthCheck) {
+					this.#resumeInFlight = null;
+				}
+			}
+			return;
 		}
 		const run = (async () => {
 			// Control-plane fleet read + account workspace state sync; strictly read-only, never wakes resting/stopped machines.
@@ -5628,12 +5949,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#closeEventStream();
 			this.#sseMachineSlug = target;
+			let firstOpenReconciled = false;
 			this.#sseHandle = api.connectEvents(
 				{
 					onStatus: (status) => {
 						this.#sseStatus = status;
 						if (status === 'connected') {
 							this.#stopFallbackTimer();
+							this.#lastSseThreadEventAt = Date.now();
 							if (
 								this.#activeMachineSlug === target &&
 								this.#activeThread &&
@@ -5642,6 +5965,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 									this.#activeThread.turns.some((t) => t.streaming))
 							) {
 								void this.refreshActiveThread();
+							}
+							if (!firstOpenReconciled) {
+								firstOpenReconciled = true;
+								const hasLiveOrStale =
+									this.#threads.some(
+										(t) =>
+											t.machine === target &&
+											!t.settled &&
+											(t.status === 'working' || t.status === 'needs_you')
+									) || Date.now() - this.#lastThreadsListAt >= 2_000;
+								if (hasLiveOrStale) {
+									void this.#refreshMachineThreads(target);
+								}
 							}
 						} else {
 							const cur = this.#machines.find((m) => m.slug === target);
@@ -5859,6 +6195,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 
 			case 'thread.updated': {
+				this.#lastSseThreadEventAt = Date.now();
 				this.#flushPendingDeltas();
 				const rawPayload = event.payload;
 				if (isObject(rawPayload) && typeof rawPayload.id === 'string') {
@@ -5869,7 +6206,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 						this.#usesCloudMachineSemantics() && this.#sseMachineSlug
 							? this.#sseMachineSlug
 							: undefined;
+					const payloadId = rawPayload.id;
 					const payload = sseMachine ? { ...rawPayload, machine: sseMachine } : rawPayload;
+					const payloadMachine = typeof payload.machine === 'string' ? payload.machine : '';
+					if (payload.status === 'working') {
+						this.#clearThreadEnded(payloadMachine, payloadId);
+					} else if (typeof payload.status === 'string') {
+						const patchObj = isObject(payload.patch) ? payload.patch : undefined;
+						const patchTurn = patchObj && isObject(patchObj.turn) ? patchObj.turn : undefined;
+						const endedTurnId =
+							patchTurn && typeof patchTurn.id === 'string' && patchTurn.streaming === false
+								? patchTurn.id
+								: undefined;
+						this.#recordThreadEnded(payloadMachine, payloadId, endedTurnId);
+						if (Array.isArray(payload.turns)) {
+							for (const tr of payload.turns) {
+								if (isObject(tr) && typeof tr.id === 'string' && tr.streaming === false) {
+									this.#recordThreadEnded(payloadMachine, payloadId, tr.id);
+								}
+							}
+						}
+					}
 					const prevSummary = this.#threads.find(
 						(t) => t.id === payload.id && (!payload.machine || t.machine === payload.machine)
 					);
@@ -6024,15 +6381,21 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 
 			case 'thread.deleted': {
+				this.#lastSseThreadEventAt = Date.now();
 				this.#flushPendingDeltas();
 				const delId = event.thread_id;
-				const delMachine = event.machine || this.#activeMachineSlug;
+				const sseMachine =
+					this.#usesCloudMachineSemantics() && this.#sseMachineSlug
+						? this.#sseMachineSlug
+						: undefined;
+				const delMachine = sseMachine || event.machine || this.#activeMachineSlug;
 				if (delId) {
 					this.#threads = this.#threads.filter(
 						(t) => !(t.id === delId && (!delMachine || t.machine === delMachine))
 					);
 					if (delMachine) {
 						workspaceThreadCache.removeThread(delMachine, delId);
+						forgetScroll(scrollKey(delMachine, delId));
 						pruneLastOpenThread(delMachine, delId);
 						this.#noteLiveThreadIndex(delMachine);
 					}
@@ -6059,6 +6422,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 
 			case 'thread.delta': {
+				this.#lastSseThreadEventAt = Date.now();
 				this.#enqueueThreadDelta(event);
 				break;
 			}
@@ -6077,8 +6441,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 
 			case 'approval.updated': {
+				this.#lastSseThreadEventAt = Date.now();
 				if (isObject(event.payload) && typeof event.payload.id === 'string') {
-					const approval = event.payload as unknown as PendingApproval;
+					const rawApproval = event.payload as unknown as PendingApproval;
+					const sseMachine =
+						this.#usesCloudMachineSemantics() && this.#sseMachineSlug
+							? this.#sseMachineSlug
+							: undefined;
+					const approval = sseMachine ? { ...rawApproval, machine: sseMachine } : rawApproval;
 					this.#applyApprovalUpdate(approval);
 					void this.refreshFleet({ passive: true });
 				} else {
@@ -6430,6 +6800,43 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return extractSummary(res.thread);
 	}
 
+	#recordThreadEnded(machine: string, threadId: string, turnId?: string): void {
+		if (!threadId) return;
+		const now = Date.now();
+		this.#recentlyEndedTurns.set(`${machine}::${threadId}`, now);
+		if (turnId) {
+			this.#recentlyEndedTurns.set(`${machine}::${threadId}::${turnId}`, now);
+		}
+		if (this.#recentlyEndedTurns.size > 160) {
+			const cutoff = now - 60_000;
+			for (const [k, ts] of this.#recentlyEndedTurns) {
+				if (ts < cutoff || this.#recentlyEndedTurns.size > 120) {
+					this.#recentlyEndedTurns.delete(k);
+				}
+			}
+		}
+	}
+
+	#clearThreadEnded(machine: string, threadId: string): void {
+		if (!threadId) return;
+		this.#recentlyEndedTurns.delete(`${machine}::${threadId}`);
+	}
+
+	#isStaleDeltaForBackground(machine: string, threadId: string, turnId?: string): boolean {
+		const now = Date.now();
+		if (turnId) {
+			const turnEndedAt = this.#recentlyEndedTurns.get(`${machine}::${threadId}::${turnId}`);
+			if (turnEndedAt !== undefined && now - turnEndedAt < 60_000) {
+				return true;
+			}
+		}
+		const threadEndedAt = this.#recentlyEndedTurns.get(`${machine}::${threadId}`);
+		if (threadEndedAt !== undefined && now - threadEndedAt < 5_000 && !turnId) {
+			return true;
+		}
+		return false;
+	}
+
 	#applyThreadDelta(event: WorkspaceEvent): void {
 		const matchesThread = (t: ThreadDetail | undefined): t is ThreadDetail => {
 			if (!t) return false;
@@ -6451,7 +6858,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!activeMatches && !splitMatches) {
 			// Buffer early deltas arriving during POST /threads flight while activeThreadId is optimistic.
 			this.#bufferEarlyThreadDelta(event);
-			// Update summary status to working if we got a delta for a background thread.
+			// Update summary status to working if we got a live delta for a background thread,
+			// but never clobber needs_you/settled threads or flip an already-ended turn back to working.
 			if (event.thread_id) {
 				const idx = this.#threads.findIndex(
 					(t) =>
@@ -6460,12 +6868,22 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 							t.machine === event.machine ||
 							(this.#usesCloudMachineSemantics() && this.#sseMachineSlug === t.machine))
 				);
-				if (idx >= 0 && this.#threads[idx].status !== 'working') {
-					this.#threads[idx] = {
-						...this.#threads[idx],
-						status: 'working',
-						bucket: 'active'
-					};
+				if (idx >= 0) {
+					const cur = this.#threads[idx];
+					if (
+						!cur.settled &&
+						cur.status !== 'working' &&
+						cur.status !== 'needs_you' &&
+						cur.bucket !== 'needs_you' &&
+						!this.#isStaleDeltaForBackground(cur.machine, cur.id, event.turn_id)
+					) {
+						this.#upsertThreadSummary({
+							...cur,
+							status: 'working',
+							bucket: 'active'
+						});
+						this.#syncFleetPollTimer();
+					}
 				}
 			}
 			return;
@@ -6655,14 +7073,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		const prevStatus = thread.status;
 		const prevBucket = thread.bucket;
-		thread.status = 'working';
-		thread.bucket = 'active';
+		const hasPendingApproval =
+			Array.isArray(thread.pending_approvals) &&
+			thread.pending_approvals.some((a) => a.status === 'pending');
+		if (!(prevStatus === 'needs_you' && hasPendingApproval)) {
+			thread.status = 'working';
+			thread.bucket = 'active';
+		}
 		thread.updated_at = nowIsoString();
 		workspaceThreadCache.setDetail(thread, { persistPreview: false });
 		const now = Date.now();
 		if (
-			prevStatus !== 'working' ||
-			prevBucket !== 'active' ||
+			prevStatus !== thread.status ||
+			prevBucket !== thread.bucket ||
 			now - this.#lastDeltaSummarySyncAt >= 2000
 		) {
 			this.#lastDeltaSummarySyncAt = now;
@@ -6790,6 +7213,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} else {
 			this.#threads = sortThreads([summary, ...this.#threads], this.#activeThreadId);
 		}
+		this.#syncFleetPollTimer();
 	}
 
 	#upsertMachine(machine: Machine): void {
@@ -7097,7 +7521,11 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 								...res,
 								default_agent: cur.default_agent ?? res.default_agent,
 								default_model: cur.default_model ?? res.default_model,
-								default_effort: cur.default_effort ?? res.default_effort
+								default_effort: cur.default_effort ?? res.default_effort,
+								agent_defaults: {
+									...(res.agent_defaults ?? {}),
+									...(cur.agent_defaults ?? {})
+								}
 							}
 						: res;
 					this.#patchResourceCache(machine, { preferences: merged });
@@ -7350,6 +7778,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				if (err instanceof api.WorkspaceApiError && err.status === 404) {
 					// Cached thread was deleted on disk while the machine rested: reconcile calmly.
 					workspaceThreadCache.removeThread(machine, threadId);
+					forgetScroll(scrollKey(machine, threadId));
 					pruneLastOpenThread(machine, threadId);
 					this.#threads = this.#threads.filter(
 						(t) => !(t.machine === machine && t.id === threadId)
@@ -7527,6 +7956,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(slug);
+				const nextObj = this.#machines.find((m) => m.slug === slug);
+				if (isMachineReachable(nextObj)) {
+					void this.#refreshMachineThreads(slug);
+				}
 				this.#cancelWarmCache();
 				this.#scheduleActiveMachineWarmCache(
 					slug,
@@ -7599,6 +8032,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#pendingWakeSubmit = null;
 		this.#draftTargetGroupId = null;
 		// A thread takes the centre from the list of all goals, restoring its per-goal view mode (UX-1).
+		this.#settingsOpen = false;
 		this.#goalListOpen = false;
 		this.#goalLog = goalUiState.getView(machine, threadId) === 'log';
 		// Close stale commit/changes inspector when navigating away from that commit's goal context (UX-7).
@@ -7751,6 +8185,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			if (this.#usesCloudMachineSemantics()) {
 				this.#connectEventStream(machine);
+				if (isMachineReachable(targetMachineObj)) {
+					void this.#refreshMachineThreads(machine);
+				}
 			}
 		}
 		if (isMobileViewport() && !opts?.preserveSurface) {
@@ -7900,6 +8337,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#pendingWakeSubmit = null;
 		this.#prewakeSuppressedSlug = null;
 		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
+		this.#settingsOpen = false;
 		this.#goalListOpen = false;
 		this.#goalLog = false;
 		this.#draftNewThread = true;
@@ -8102,11 +8540,9 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			agentOpt?.default_model ||
 			agentOpt?.models[0]?.id ||
 			'';
-		const worktree =
-			opts?.worktree ??
-			activeForInherit?.worktree ??
-			this.#activeWorktreeOverride ??
-			this.#gitState?.active_worktree;
+		// Empty is the machine's own checkout. What the store last read from Git may still be
+		// the thread somebody just left, or a worktree picked to look at its changes (I-2756).
+		const worktree = opts?.worktree ?? activeForInherit?.worktree ?? '';
 		const effort = opts?.effort ?? this.activeEffort;
 		const accessMode = opts?.access_mode ?? activeForInherit?.access_mode ?? 'full';
 
@@ -8838,6 +9274,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	openGoalList(): void {
+		this.#settingsOpen = false;
 		this.#goalListOpen = true;
 		if (isMobileViewport()) {
 			this.#mobileTab = 'chat';
@@ -8847,6 +9284,33 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	closeGoalList(): void {
 		this.#goalListOpen = false;
+	}
+
+	get settingsOpen(): boolean {
+		return this.#settingsOpen;
+	}
+
+	get settingsSection(): WorkspaceSettingsSection {
+		return this.#settingsSection;
+	}
+
+	openSettings(section: WorkspaceSettingsSection = 'shortcuts'): void {
+		this.#settingsSection = section;
+		this.#settingsOpen = true;
+		this.#goalListOpen = false;
+		this.#paletteOpen = false;
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+			this.#mobileFileOpen = false;
+		}
+	}
+
+	closeSettings(): void {
+		this.#settingsOpen = false;
+	}
+
+	setSettingsSection(section: WorkspaceSettingsSection): void {
+		this.#settingsSection = section;
 	}
 
 	setGoalLog(open: boolean, opts?: { userPinned?: boolean }): void {
@@ -9547,13 +10011,6 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		void this.refreshGit(this.#activeWorktreeOverride);
 	}
 
-	async setDraftWorktree(worktree?: string): Promise<void> {
-		const next = worktree?.trim() || undefined;
-		this.#activeWorktreeOverride = next;
-		this.#selectedDiffPath = null;
-		await this.refreshGit(next);
-	}
-
 	async recallLatestQueued(target?: ThreadTarget): Promise<boolean> {
 		const thread = target ? this.getThreadDetail(target) : this.#activeThread;
 		if (!thread || !Array.isArray(thread.queue) || thread.queue.length === 0) {
@@ -10158,6 +10615,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		await api.deleteThread(targetMachine, targetId);
 		this.#clearDraftKey(`${targetMachine}::${targetId}`);
 		workspaceThreadCache.removeThread(targetMachine, targetId);
+		forgetScroll(scrollKey(targetMachine, targetId));
 		pruneLastOpenThread(targetMachine, targetId);
 		this.#threads = this.#threads.filter(
 			(t) => !(t.id === targetId && t.machine === targetMachine)
@@ -10264,6 +10722,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			for (const t of succeeded) {
 				this.#clearDraftKey(`${t.machine}::${t.id}`);
 				workspaceThreadCache.removeThread(t.machine, t.id);
+				forgetScroll(scrollKey(t.machine, t.id));
 				pruneLastOpenThread(t.machine, t.id);
 			}
 			this.#threads = this.#threads.filter((t) => !done.has(`${t.machine}::${t.id}`));
@@ -10608,6 +11067,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		if (this.#findInThreadOpen) {
 			this.#findInThreadOpen = false;
+			return true;
+		}
+		if (this.#settingsOpen) {
+			this.#settingsOpen = false;
 			return true;
 		}
 		if (this.activeAside) {
@@ -11512,6 +11975,65 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		} finally {
 			if (this.#fleetRefreshInFlight === run) {
 				this.#fleetRefreshInFlight = null;
+			}
+		}
+	}
+
+	async #refreshMachineThreads(slug: string): Promise<void> {
+		if (!slug) return;
+		const existing = this.#machineThreadsInFlight.get(slug);
+		if (existing) return existing;
+		const machineObj = this.#machines.find((m) => m.slug === slug);
+		if (this.#usesCloudMachineSemantics() && !isMachineReachable(machineObj)) {
+			return;
+		}
+		const run = (async () => {
+			try {
+				const res = await api.listThreads({ machine: slug });
+				if (!this.#mounted) return;
+				const queried = res.queried_machines ?? [];
+				if (!queried.includes(slug)) return;
+				const normalized = res.threads.map((t) =>
+					t.machine === slug ? t : { ...t, machine: slug }
+				);
+				// Chime if a subscribed thread on this machine stopped while off-SSE.
+				for (const prev of this.#threads) {
+					if (prev.machine !== slug || !prev.subscribed || prev.status !== 'working') continue;
+					this.#chimeIfStopped(
+						prev,
+						normalized.find((t) => t.id === prev.id)
+					);
+				}
+				if (this.#usesCloudMachineSemantics()) {
+					workspaceThreadCache.replaceMachineSummaries(slug, normalized);
+					this.#noteLiveThreadIndex(slug, true);
+				}
+				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- ephemeral lookup set
+				const liveIds = new Set(normalized.map((t) => t.id));
+				const next: ThreadSummary[] = [
+					...this.#threads.filter(
+						(t) => t.machine !== slug || (t.id.startsWith('opt-thr-') && !liveIds.has(t.id))
+					),
+					...normalized
+				];
+				this.#threads = sortThreads(next, this.#activeThreadId);
+				this.#lastThreadsListAt = Date.now();
+				if (!this.#queriedMachines.includes(slug)) {
+					this.#replaceQueriedMachines([...this.#queriedMachines, slug]);
+				}
+				this.#loadGoals();
+				this.#syncGoalGroups();
+				this.#syncFleetPollTimer();
+			} catch {
+				// Leave existing rows intact; next poll or reconnect will retry.
+			}
+		})();
+		this.#machineThreadsInFlight.set(slug, run);
+		try {
+			await run;
+		} finally {
+			if (this.#machineThreadsInFlight.get(slug) === run) {
+				this.#machineThreadsInFlight.delete(slug);
 			}
 		}
 	}

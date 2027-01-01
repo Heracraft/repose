@@ -95,4 +95,28 @@ describe('Group "+" new thread flow', () => {
 		expect(afterOrg.groups[0].threadKeys).toEqual([]);
 		expect(store.draftTargetGroupId).toBe(groupId);
 	});
+
+	it('starts in the main checkout, not in the worktree Git was last read for (I-2756)', async () => {
+		const store = new WorkspaceStore();
+		const side = '/home/dev/app-login';
+		vi.spyOn(api, 'getGitBranches').mockRejectedValue(new Error('offline'));
+		vi.spyOn(api, 'getGitState').mockResolvedValue({
+			active_worktree: side,
+			worktrees: [{ path: side, name: '', branch: 'login', is_primary: false, dirty_count: 0 }],
+			files: []
+		} as unknown as Awaited<ReturnType<typeof api.getGitState>>);
+		const create = vi.spyOn(api, 'createThread').mockRejectedValue(new Error('stop here'));
+
+		store.startDraftThread('kanali');
+		await store.refreshGit(side);
+		expect(store.activeWorktreePath).toBe(side);
+
+		await expect(store.createThread({ machine: 'kanali', prompt: 'Go' })).rejects.toThrow();
+		expect(create.mock.calls[0][1].worktree || '').toBe('');
+
+		await expect(
+			store.createThread({ machine: 'kanali', prompt: 'Go', worktree: side })
+		).rejects.toThrow();
+		expect(create.mock.calls[1][1].worktree).toBe(side);
+	});
 });

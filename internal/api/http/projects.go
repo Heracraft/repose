@@ -177,6 +177,8 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		// start boots, null when none.
 		"guest_runtime":        store.NormalizeRuntime(p.GuestRuntime),
 		"pending_base_version": p.PendingBaseVersion,
+		// Opt-in Apple Silicon GPU passthrough (I-2808).
+		"gpu": p.GPU,
 		// The core layer the machine runs and what it can do (I-2689);
 		// null and [] on the base image's own files.
 		"layer_version": p.LayerVersion, "layer_features": append([]string{}, p.LayerFeatures...),
@@ -663,6 +665,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		// remote_url (or a temporary project's checkout_remote), at its
 		// first start (DECISIONS I-1968).
 		Clone bool `json:"clone"`
+		// GPU enables opt-in Apple Silicon Vulkan 1.4 passthrough on owned
+		// macOS 27+ Mac hosts (DECISIONS I-2808). Off by default.
+		GPU bool `json:"gpu"`
 		// SwapFreezeProjectID / SwapFreezeProjectIDs freeze running
 		// machines on the same plan before admitting this create
 		// (DECISIONS I-2581).
@@ -686,6 +691,11 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	pin, err := s.createHostPin(ctx, u, body.Host, placement)
 	if err != nil {
 		return err
+	}
+	if body.GPU {
+		if err := s.checkCreateGPU(ctx, u.ID, placement, pin); err != nil {
+			return err
+		}
 	}
 	mux := multiplexer.Tmux
 	if body.Multiplexer != nil {
@@ -938,7 +948,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		// row in this transaction, which is PickHost's contract.
 		held := billing.NewProjectHeldBytes
 		hostID, err := s.d.Engine.PlaceNewOn(ctx, tx, &store.Project{ID: pid, UserID: u.ID, Class: body.Class,
-			VolumeBytes: volume, Placement: placement, DiskHeldBytes: &held, GuestRuntime: runtime}, pin)
+			VolumeBytes: volume, Placement: placement, DiskHeldBytes: &held, GuestRuntime: runtime, GPU: body.GPU}, pin)
 		// The account's host is still installing: the row is written
 		// with no host and the create waits for it (ENG-131, I-1700).
 		var wait *ops.RegistrationWait
@@ -949,8 +959,8 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `insert into projects (id, user_id, name, slug, remote_url, class, state, volume_bytes, tz, agent_default, config_revision_id, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, host_id, guest_runtime, checkout_remote, clone_repository, checkout) values ($1, $2, $3, $4, $5, $6, 'creating', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
-			pid, u.ID, body.Name, slug, body.RemoteURL, body.Class, volume, body.TZ, agent, rid, expiresAt, body.PersonalOptOut, mux, placement, held, hostID, runtime, body.CheckoutRemote, cloneRepo, checkout)
+		_, err = tx.Exec(ctx, `insert into projects (id, user_id, name, slug, remote_url, class, state, volume_bytes, tz, agent_default, config_revision_id, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, host_id, guest_runtime, gpu, checkout_remote, clone_repository, checkout) values ($1, $2, $3, $4, $5, $6, 'creating', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+			pid, u.ID, body.Name, slug, body.RemoteURL, body.Class, volume, body.TZ, agent, rid, expiresAt, body.PersonalOptOut, mux, placement, held, hostID, runtime, body.GPU, body.CheckoutRemote, cloneRepo, checkout)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -1011,6 +1021,103 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	}
 	j["op_id"] = opID
 	writeJSON(w, http.StatusCreated, j)
+	return nil
+}
+
+// checkCreateGPU enforces the single-tenant Apple Silicon macOS 27+ guard
+// on POST /projects {"gpu": true} (DECISIONS I-2808).
+func (s *Server) checkCreateGPU(ctx context.Context, userID uuid.UUID, placement string, pin uuid.UUID) error {
+	if placement == store.PlacementHosted {
+		return withDetail(
+			errf("invalid", "GPU machines run only on an Apple Silicon Mac you own running macOS 27 or later, not on hosted servers."),
+			map[string]any{"reason": "gpu_unsupported"},
+		)
+	}
+	if pin != uuid.Nil {
+		var name string
+		var provider, arch *string
+		var hasGPU bool
+		err := s.d.Pool.QueryRow(ctx,
+			"select name, provider, arch, $3 = any(features) from hosts where id = $1 and owner_account_id = $2 and state not in ('retired', 'lost')",
+			pin, userID, scheduler.GPUFeature,
+		).Scan(&name, &provider, &arch, &hasGPU)
+		if err != nil {
+			return err
+		}
+		if !hasGPU {
+			if provider != nil && *provider == "mac" && arch != nil && *arch == "aarch64" {
+				return withDetail(
+					errf("invalid", "%s does not support GPU. Upgrade it to macOS 27 or later with Repose's GPU libraries installed.", name),
+					map[string]any{"reason": "gpu_unsupported", "host": name},
+				)
+			}
+			return withDetail(
+				errf("invalid", "%s does not support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later.", name),
+				map[string]any{"reason": "gpu_unsupported", "host": name},
+			)
+		}
+		return nil
+	}
+	var ownedCount, gpuCount int
+	if err := s.d.Pool.QueryRow(ctx,
+		"select count(*), count(*) filter (where $2 = any(features)) from hosts where owner_account_id = $1 and state not in ('retired', 'lost')",
+		userID, scheduler.GPUFeature,
+	).Scan(&ownedCount, &gpuCount); err != nil {
+		return err
+	}
+	if ownedCount == 0 {
+		return withDetail(
+			errf("invalid", "GPU machines require an Apple Silicon Mac you own running macOS 27 or later."),
+			map[string]any{"reason": "gpu_unsupported"},
+		)
+	}
+	if gpuCount == 0 {
+		return withDetail(
+			errf("invalid", "None of your hosts support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later."),
+			map[string]any{"reason": "gpu_unsupported"},
+		)
+	}
+	return nil
+}
+
+// checkPatchGPU enforces that turning GPU on for an existing project is
+// only allowed when its host is an owned Apple Silicon Mac running macOS 27+.
+func (s *Server) checkPatchGPU(ctx context.Context, p *store.Project) error {
+	if p.HostID == nil {
+		return withDetail(
+			errf("invalid", "GPU machines require an Apple Silicon Mac you own running macOS 27 or later."),
+			map[string]any{"reason": "gpu_unsupported"},
+		)
+	}
+	var name string
+	var owner *uuid.UUID
+	var provider, arch *string
+	var hasGPU bool
+	err := s.d.Pool.QueryRow(ctx,
+		"select name, owner_account_id, provider, arch, $2 = any(features) from hosts where id = $1",
+		*p.HostID, scheduler.GPUFeature,
+	).Scan(&name, &owner, &provider, &arch, &hasGPU)
+	if err != nil {
+		return err
+	}
+	if owner == nil || *owner != p.UserID {
+		return withDetail(
+			errf("invalid", "GPU machines run only on an Apple Silicon Mac you own running macOS 27 or later, not on hosted servers."),
+			map[string]any{"reason": "gpu_unsupported"},
+		)
+	}
+	if !hasGPU {
+		if provider != nil && *provider == "mac" && arch != nil && *arch == "aarch64" {
+			return withDetail(
+				errf("invalid", "%s does not support GPU. Upgrade it to macOS 27 or later with Repose's GPU libraries installed.", name),
+				map[string]any{"reason": "gpu_unsupported", "host": name},
+			)
+		}
+		return withDetail(
+			errf("invalid", "%s does not support GPU. GPU machines require an Apple Silicon Mac running macOS 27 or later.", name),
+			map[string]any{"reason": "gpu_unsupported", "host": name},
+		)
+	}
 	return nil
 }
 
@@ -1160,6 +1267,9 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 		// Checkout is the checkout's name under /home/dev, which the CLI
 		// sends when it finds a different one on the machine (I-1610).
 		Checkout *string `json:"checkout"`
+		// GPU toggles opt-in Apple Silicon GPU passthrough on a stopped
+		// machine hosted on an owned macOS 27+ Mac (DECISIONS I-2808).
+		GPU *bool `json:"gpu"`
 	}
 	if err := decode(r, &body); err != nil {
 		return err
@@ -1225,6 +1335,16 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 			return errf("invalid", "tz is not an IANA zone name")
 		}
 	}
+	if body.GPU != nil && *body.GPU != p.GPU {
+		if p.State != "stopped" {
+			return errf("conflict", "changing GPU requires the project to be stopped")
+		}
+		if *body.GPU {
+			if err := s.checkPatchGPU(ctx, p); err != nil {
+				return err
+			}
+		}
+	}
 	if body.Class != nil {
 		if !scheduler.ValidClass(*body.Class) {
 			return errf("invalid", "class must be tiny, small, large or xl")
@@ -1257,6 +1377,11 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 	}
 	if body.Class != nil {
 		if _, err := s.d.Pool.Exec(ctx, "update projects set class = $2 where id = $1 and state = 'stopped'", p.ID, *body.Class); err != nil {
+			return err
+		}
+	}
+	if body.GPU != nil {
+		if _, err := s.d.Pool.Exec(ctx, "update projects set gpu = $2 where id = $1 and state = 'stopped'", p.ID, *body.GPU); err != nil {
 			return err
 		}
 	}

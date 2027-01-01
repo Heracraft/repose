@@ -80,7 +80,7 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
 		"limits":   billing.LimitsAtWithPass(u, sub, pass, now).JSON(),
-		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "push": push, "hold_seconds": u.NotifyHoldSeconds},
+		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "push": push},
 		"github":   githubJSON(u),
 		"waitlist": place.JSON(),
 	}, nil
@@ -214,8 +214,7 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 			// or name, or "" or "dm" (or null) for a DM.
 			Slack        json.RawMessage `json:"slack"`
 			SlackChannel json.RawMessage `json:"slack_channel"`
-			// HoldSeconds is the presence hold (I-1282): 0 off, at most
-			// an hour. Absent leaves it alone.
+			// HoldSeconds is retired (I-2753); accepted and ignored for one release.
 			HoldSeconds *int `json:"hold_seconds"`
 		} `json:"notify"`
 		// GitHub is the account's answer to what its machines use for
@@ -293,14 +292,6 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 		}
 		if len(body.Notify.Slack) > 0 || len(body.Notify.SlackChannel) > 0 {
 			if err := s.setSlack(r.Context(), u, body.Notify.Slack, body.Notify.SlackChannel); err != nil {
-				return err
-			}
-		}
-		if body.Notify.HoldSeconds != nil {
-			if *body.Notify.HoldSeconds < 0 || *body.Notify.HoldSeconds > notify.MaxHoldSeconds {
-				return errf("invalid", "hold_seconds is 0 to %d", notify.MaxHoldSeconds)
-			}
-			if _, err := s.d.Pool.Exec(r.Context(), "update users set notify_hold_seconds = $2 where id = $1", u.ID, *body.Notify.HoldSeconds); err != nil {
 				return err
 			}
 		}

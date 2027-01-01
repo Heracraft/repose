@@ -25,12 +25,19 @@
 		readDismissedNotes,
 		threadHold
 	} from '$lib/workspace/usageLimits';
-	import { followUpFor, takesSteer } from '$lib/workspace/followUp';
+	import { alternateFollowUpFor, followUpFor, takesSteer } from '$lib/workspace/followUp';
 	import { usageAccounts } from '$lib/workspace/usageAccounts.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { NO_MACHINE_MESSAGE } from '$lib/workspace/newMachine';
 	import { isMachineTransitional, machineWakeWords } from '$lib/workspace/machineState';
 	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import {
+		formatShortcutCompact,
+		isApplePlatform,
+		matchesPress,
+		parseCombo
+	} from '$lib/workspace/shortcutCatalog';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import {
 		findModelVariantGroup,
 		groupModelVariants,
@@ -73,9 +80,27 @@
 	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
 	import { agentLogins } from '$lib/workspace/agentLogins.svelte';
 	import { agentCliName, canLogIn, loginActionLabel } from '$lib/workspace/agentLogins';
+	import {
+		enableVoiceHost,
+		transcribeVoice,
+		warmVoice
+	} from '$lib/workspace/api';
+	import {
+		extractVoiceErrorReason,
+		formatVoiceFailure,
+		voiceStatusStore
+	} from '$lib/workspace/voiceStatus.svelte';
+	import {
+		browserSupportsVoiceCapture,
+		formatVoiceElapsed,
+		insertTranscriptAtCursor,
+		startVoiceRecorder,
+		VOICE_SHORTCUT_EVENT,
+		type VoiceRecorderHandle,
+		type VoiceShortcutDetail
+	} from '$lib/workspace/voice';
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
-	import ComposerContextStrip from './ComposerContextStrip.svelte';
 
 	let {
 		hero = false,
@@ -199,21 +224,384 @@
 	let composerAlert = $state<string | null>(null);
 	let composerAlertTimer: ReturnType<typeof setTimeout> | null = null;
 
-	function showComposerAlert(msg: string): void {
+	function showComposerAlert(msg: string, opts?: { sticky?: boolean }): void {
 		composerAlert = msg;
-		if (composerAlertTimer) clearTimeout(composerAlertTimer);
-		composerAlertTimer = setTimeout(() => {
-			composerAlert = null;
-			composerAlertTimer = null;
-		}, 6000);
-	}
-
-	function dismissComposerAlert(): void {
-		composerAlert = null;
 		if (composerAlertTimer) {
 			clearTimeout(composerAlertTimer);
 			composerAlertTimer = null;
 		}
+		if (!opts?.sticky) {
+			composerAlertTimer = setTimeout(() => {
+				composerAlert = null;
+				composerAlertTimer = null;
+			}, 6000);
+		}
+	}
+
+	function dismissComposerAlert(): void {
+		composerAlert = null;
+		keptVoiceRecording = null;
+		if (composerAlertTimer) {
+			clearTimeout(composerAlertTimer);
+			composerAlertTimer = null;
+		}
+	}
+
+	// ---------- Host GPU Voice Dictation (I-2819, I-2822) ----------
+	interface KeptVoiceRecording {
+		wav: Blob;
+		target: ThreadTarget;
+		selStart: number;
+		selEnd: number;
+	}
+
+	let voiceStatus = $derived(voiceStatusStore.status);
+	let voicePhase = $state<'idle' | 'recording' | 'transcribing'>('idle');
+	let voiceLevel = $state(0);
+	let voiceElapsedMs = $state(0);
+	let voiceWaitingDownload = $state(false);
+	let keptVoiceRecording = $state<KeptVoiceRecording | null>(null);
+	let voiceRecorder: VoiceRecorderHandle | null = null;
+	let voiceAbort: AbortController | null = null;
+	let voiceWaitTimer: ReturnType<typeof setTimeout> | null = null;
+	let activeDictationTarget: ThreadTarget | null = null;
+	let activeDictationSelStart = 0;
+	let activeDictationSelEnd = 0;
+
+	let voiceAvailable = $derived(Boolean(voiceStatus?.available));
+	let voiceOffline = $derived(voiceStatus?.state === 'offline');
+	let voiceHostName = $derived(voiceStatus?.host_name || 'your Mac');
+
+	$effect(() => {
+		voiceStatusStore.init();
+	});
+
+	// Plug into the global Workspace shortcut pipeline (⌘⇧D tap/hold, Esc cancel).
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const onVoiceShortcut = (ev: Event): void => {
+			const custom = ev as CustomEvent<VoiceShortcutDetail>;
+			const detail = custom.detail;
+			if (!detail || detail.handled) return;
+			const ownsActive = voicePhase !== 'idle';
+			if (!ownsActive && !isFocusedPane) return;
+			if (detail.action === 'cancel') {
+				if (voicePhase === 'recording' || voicePhase === 'transcribing') {
+					detail.handled = true;
+					void cancelVoiceDictation();
+				}
+				return;
+			}
+			if (!voiceAvailable) return;
+			if (detail.action === 'press') {
+				detail.handled = true;
+				if (voicePhase === 'idle') void startVoiceDictation();
+				else if (voicePhase === 'recording') void stopVoiceDictation();
+			} else if (detail.action === 'release') {
+				if (voicePhase === 'recording') {
+					detail.handled = true;
+					void stopVoiceDictation();
+				}
+			}
+		};
+		window.addEventListener(VOICE_SHORTCUT_EVENT, onVoiceShortcut);
+		return () => {
+			window.removeEventListener(VOICE_SHORTCUT_EVENT, onVoiceShortcut);
+		};
+	});
+
+	$effect(() => {
+		return () => {
+			if (voiceRecorder) {
+				void voiceRecorder.cancel();
+				voiceRecorder = null;
+			}
+			voiceAbort?.abort();
+			voiceAbort = null;
+			if (voiceWaitTimer) {
+				clearTimeout(voiceWaitTimer);
+				voiceWaitTimer = null;
+			}
+		};
+	});
+
+	function snapshotComposerTarget(): ThreadTarget {
+		if (target) return { machine: target.machine, threadId: target.threadId };
+		return {
+			machine: workspaceStore.activeMachineSlug,
+			threadId: workspaceStore.draftNewThread
+				? '__draft__'
+				: (workspaceStore.activeThreadId ?? '__none__')
+		};
+	}
+
+	function sameComposerTarget(a: ThreadTarget, b: ThreadTarget): boolean {
+		return a.machine === b.machine && a.threadId === b.threadId;
+	}
+
+	function appendDictatedTextToTarget(
+		text: string,
+		dest: ThreadTarget,
+		capturedStart: number,
+		capturedEnd: number
+	): void {
+		const clean = text.trim();
+		if (!clean) return;
+		const current = workspaceStore.getComposerDraft(dest);
+		const stillOnTarget = sameComposerTarget(dest, snapshotComposerTarget());
+		const selStart = stillOnTarget
+			? (textareaEl?.selectionStart ?? current.length)
+			: Math.min(capturedStart, current.length);
+		const selEnd = stillOnTarget
+			? (textareaEl?.selectionEnd ?? current.length)
+			: Math.min(capturedEnd, current.length);
+		const { nextDraft, nextCursor } = insertTranscriptAtCursor(current, selStart, selEnd, clean);
+		workspaceStore.setComposerDraft(nextDraft, dest);
+		workspaceStore.noteComposerUserEdit?.(dest.machine);
+		if (nextDraft.trim().length > 0) {
+			workspaceStore.prewakeMachineForCompose?.(dest.machine);
+		}
+		if (stillOnTarget) {
+			requestAnimationFrame(() => {
+				syncHeight();
+				if (textareaEl) {
+					textareaEl.focus();
+					textareaEl.setSelectionRange(nextCursor, nextCursor);
+				}
+			});
+		}
+	}
+
+	function clearVoiceWaitBanner(): void {
+		voiceWaitingDownload = false;
+		if (voiceWaitTimer) {
+			clearTimeout(voiceWaitTimer);
+			voiceWaitTimer = null;
+		}
+	}
+
+	async function waitForDownloadReady(signal: AbortSignal): Promise<'ready' | 'failed' | 'timeout' | 'aborted'> {
+		const deadline = Date.now() + 10 * 60_000;
+		voiceWaitTimer = setTimeout(() => {
+			if (!signal.aborted) voiceWaitingDownload = true;
+		}, 1000);
+		try {
+			while (!signal.aborted && Date.now() < deadline) {
+				await new Promise<void>((resolve) => {
+					const t = setTimeout(resolve, 2000);
+					signal.addEventListener(
+						'abort',
+						() => {
+							clearTimeout(t);
+							resolve();
+						},
+						{ once: true }
+					);
+				});
+				if (signal.aborted) return 'aborted';
+				const st = await voiceStatusStore.refresh(true);
+				if (st.state === 'on' && st.ready) return 'ready';
+				if (st.state === 'error' || st.state === 'no_room' || st.state === 'offline' || !st.available) {
+					return 'failed';
+				}
+			}
+			return signal.aborted ? 'aborted' : 'timeout';
+		} finally {
+			clearVoiceWaitBanner();
+		}
+	}
+
+	async function runVoiceTranscription(
+		wav: Blob,
+		hadSpeech: boolean,
+		dest: ThreadTarget,
+		selStart: number,
+		selEnd: number,
+		opts?: { fromRetry?: boolean }
+	): Promise<void> {
+		if (!hadSpeech || wav.size <= 44) {
+			voicePhase = 'idle';
+			voiceElapsedMs = 0;
+			return;
+		}
+		voicePhase = 'transcribing';
+		voiceLevel = 0;
+		const ac = new AbortController();
+		voiceAbort = ac;
+		try {
+			// If retrying from an error/no_room/installing host, advance the host first.
+			if (opts?.fromRetry) {
+				const st = await voiceStatusStore.refresh(true);
+				if (ac.signal.aborted) return;
+				if (st.state === 'error' || st.state === 'no_room' || st.state === 'installing') {
+					await warmVoice(dest.machine || undefined);
+				}
+			}
+
+			// If the host is currently downloading the model, wait cleanly without blocking Send.
+			if (voiceStatusStore.status?.state === 'installing') {
+				const waitRes = await waitForDownloadReady(ac.signal);
+				if (waitRes === 'aborted') return;
+				if (waitRes !== 'ready') {
+					keptVoiceRecording = { wav, target: dest, selStart, selEnd };
+					showComposerAlert(
+						formatVoiceFailure(null, voiceHostName, voiceStatusStore.status?.state),
+						{ sticky: true }
+					);
+					return;
+				}
+			}
+
+			let res;
+			try {
+				res = await transcribeVoice(wav, {
+					machine: dest.machine || undefined,
+					signal: ac.signal
+				});
+			} catch (err) {
+				if (err instanceof DOMException && err.name === 'AbortError') return;
+				if (extractVoiceErrorReason(err) === 'voice_installing') {
+					const waitRes = await waitForDownloadReady(ac.signal);
+					if (waitRes === 'aborted') return;
+					if (waitRes !== 'ready') {
+						keptVoiceRecording = { wav, target: dest, selStart, selEnd };
+						showComposerAlert(
+							formatVoiceFailure(err, voiceHostName, voiceStatusStore.status?.state),
+							{ sticky: true }
+						);
+						return;
+					}
+					res = await transcribeVoice(wav, {
+						machine: dest.machine || undefined,
+						signal: ac.signal
+					});
+				} else {
+					throw err;
+				}
+			}
+			if (ac.signal.aborted) return;
+			const transcript = (res.transcript ?? '').trim();
+			if (!transcript) {
+				keptVoiceRecording = null;
+				showComposerAlert('No speech heard.');
+				return;
+			}
+			keptVoiceRecording = null;
+			dismissComposerAlert();
+			appendDictatedTextToTarget(transcript, dest, selStart, selEnd);
+		} catch (err) {
+			if (err instanceof DOMException && err.name === 'AbortError') return;
+			keptVoiceRecording = { wav, target: dest, selStart, selEnd };
+			showComposerAlert(
+				formatVoiceFailure(err, voiceHostName, voiceStatusStore.status?.state),
+				{ sticky: true }
+			);
+		} finally {
+			if (voiceAbort === ac) voiceAbort = null;
+			clearVoiceWaitBanner();
+			voicePhase = 'idle';
+			voiceElapsedMs = 0;
+		}
+	}
+
+	function retryKeptVoiceRecording(): void {
+		const kept = keptVoiceRecording;
+		if (!kept || voicePhase !== 'idle') return;
+		composerAlert = null;
+		void runVoiceTranscription(kept.wav, true, kept.target, kept.selStart, kept.selEnd, {
+			fromRetry: true
+		});
+	}
+
+	async function startVoiceDictation(): Promise<void> {
+		if (!voiceAvailable || voicePhase !== 'idle') return;
+		if (voiceOffline) {
+			showComposerAlert(`You can't dictate while ${voiceHostName} is offline.`);
+			return;
+		}
+		if (!browserSupportsVoiceCapture()) {
+			showComposerAlert('Allow the microphone in your browser settings.');
+			return;
+		}
+		dismissComposerAlert();
+		const capturedTarget = snapshotComposerTarget();
+		const currentText = workspaceStore.getComposerDraft(capturedTarget);
+		activeDictationTarget = capturedTarget;
+		activeDictationSelStart = textareaEl?.selectionStart ?? currentText.length;
+		activeDictationSelEnd = textareaEl?.selectionEnd ?? currentText.length;
+		voiceElapsedMs = 0;
+		voiceLevel = 0;
+		try {
+			voiceRecorder = await startVoiceRecorder({
+				onLevel: (lvl) => {
+					voiceLevel = lvl;
+				},
+				onElapsedMs: (ms) => {
+					voiceElapsedMs = ms;
+				},
+				onAutoStop: (wav) => {
+					voiceRecorder = null;
+					const dest = activeDictationTarget ?? snapshotComposerTarget();
+					void runVoiceTranscription(
+						wav,
+						wav.size > 44,
+						dest,
+						activeDictationSelStart,
+						activeDictationSelEnd
+					);
+				}
+			});
+			voicePhase = 'recording';
+			// First tap on a preloaded Mac turns voice on after the browser allows the mic,
+			// then warms the model in parallel while the user speaks (I-2822).
+			const st = voiceStatusStore.status;
+			if (st?.state === 'preloaded' && st.host_id) {
+				const hostId = st.host_id;
+				voiceStatusStore.markActivated();
+				void enableVoiceHost(hostId).then(() => warmVoice(capturedTarget.machine || undefined));
+			} else {
+				void warmVoice(capturedTarget.machine || undefined);
+			}
+		} catch (err) {
+			voiceRecorder = null;
+			voicePhase = 'idle';
+			const msg = err instanceof Error && err.message ? err.message : 'Could not open the microphone.';
+			showComposerAlert(msg);
+		}
+	}
+
+	async function stopVoiceDictation(): Promise<void> {
+		if (voicePhase !== 'recording' || !voiceRecorder) return;
+		const rec = voiceRecorder;
+		voiceRecorder = null;
+		const dest = activeDictationTarget ?? snapshotComposerTarget();
+		const selStart = activeDictationSelStart;
+		const selEnd = activeDictationSelEnd;
+		const { wav, durationMs, hasSpeech } = await rec.stop();
+		if (!hasSpeech || durationMs < 250) {
+			voicePhase = 'idle';
+			voiceLevel = 0;
+			voiceElapsedMs = 0;
+			if (durationMs >= 250) {
+				showComposerAlert('No speech heard.');
+			}
+			return;
+		}
+		await runVoiceTranscription(wav, hasSpeech, dest, selStart, selEnd);
+	}
+
+	async function cancelVoiceDictation(): Promise<void> {
+		if (voiceRecorder) {
+			const rec = voiceRecorder;
+			voiceRecorder = null;
+			await rec.cancel();
+		}
+		voiceAbort?.abort();
+		voiceAbort = null;
+		clearVoiceWaitBanner();
+		voicePhase = 'idle';
+		voiceLevel = 0;
+		voiceElapsedMs = 0;
 	}
 
 	function isSafeRasterImageFile(file: File): boolean {
@@ -242,7 +630,6 @@
 	>(
 		null
 	);
-	let contextPopup = $state<'branch' | 'worktree' | null>(null);
 	// What the person picked for this thread; null is the default (followUp.ts).
 	let submitStrategy = $state<'queue' | 'steer' | null>(null);
 	$effect(() => {
@@ -343,8 +730,8 @@
 		return () => ro.disconnect();
 	});
 
-	// Local override for permissions when composing before a thread exists
-	let draftAccess = $state<AccessMode>('full');
+	// Local override for permissions when composing before a thread exists; stays in sync with store's Shift+Tab cycling.
+	let draftAccess = $derived<AccessMode>(workspaceStore.draftAccessMode ?? 'full');
 
 	let availableAgents = $derived(
 		target
@@ -392,7 +779,18 @@
 			: (activeThread?.agent ?? workspaceStore.draftAgent)
 	);
 	let supportsLiveSteer = $derived(takesSteer(currentAgent));
-	let followUp = $derived(followUpFor(currentAgent, activeThread, submitStrategy));
+	let followUp = $derived(
+		followUpFor(currentAgent, activeThread, submitStrategy, shortcutPrefs.defaultFollowUp)
+	);
+	let alternateFollowUp = $derived(alternateFollowUpFor(currentAgent, activeThread, followUp));
+	let sendKeyLabel = $derived(
+		shortcutPrefs.sendKey === 'mod-enter' ? formatShortcut('⌘↵') : formatShortcut('↵')
+	);
+	let altSendKeyLabel = $derived(shortcutPrefs.formatPrimary('send-alternate'));
+	// The other follow-up's key, short enough to sit inside the Steer / Send next control.
+	let altSendKeyHint = $derived(
+		formatShortcutCompact(shortcutPrefs.primaryCombo('send-alternate') ?? '')
+	);
 	let currentModel = $derived<string>(
 		target
 			? workspaceStore.getModelFor(target)
@@ -1142,9 +1540,24 @@
 		return short;
 	});
 
+	/** The worktree the phone's branch select picked for a new thread. */
+	let pickedWorktree = $state('');
+	$effect(() => {
+		void machineSlug;
+		void activeThread?.id;
+		return () => {
+			pickedWorktree = '';
+		};
+	});
+
 	let currentWorktree = $derived.by(() => {
-		const wtPath = activeThread?.worktree ?? workspaceStore.gitState?.active_worktree;
 		const list = workspaceStore.gitState?.worktrees ?? [];
+		if (!activeThread) {
+			return (
+				list.find((w) => w.path === pickedWorktree) ?? list.find((w) => w.is_primary) ?? list[0]
+			);
+		}
+		const wtPath = activeThread.worktree ?? workspaceStore.gitState?.active_worktree;
 		const match = list.find((w) => w.path === wtPath);
 		if (match) return match;
 		if (activeThread?.branch) {
@@ -1183,7 +1596,7 @@
 					agent: currentAgent,
 					model: currentModel || undefined,
 					effort: currentEffort,
-					worktree: currentWorktree?.path || undefined,
+					worktree: pickedWorktree || undefined,
 					access_mode: mode,
 					prompt: trimmed
 				});
@@ -1520,7 +1933,7 @@
 							agent: currentAgent,
 							model: currentModel || undefined,
 							effort: currentEffort,
-							worktree: currentWorktree?.path || undefined,
+							worktree: pickedWorktree || undefined,
 							access_mode: draftAccess,
 							prompt
 						});
@@ -1968,7 +2381,6 @@
 
 	function closeAllPopovers(): void {
 		openMenu = null;
-		contextPopup = null;
 		mentionActive = false;
 		modelQuery = '';
 		mobModelsExpanded = false;
@@ -2005,7 +2417,6 @@
 
 	function toggleAgentPicker(): void {
 		mentionActive = false;
-		contextPopup = null;
 		if (openMenu === 'agent') {
 			openMenu = null;
 			modelQuery = '';
@@ -2045,7 +2456,6 @@
 
 	function toggleMobileSettings(): void {
 		mentionActive = false;
-		contextPopup = null;
 		if (openMenu === 'mobile_settings') {
 			openMenu = null;
 			modelQuery = '';
@@ -2386,7 +2796,7 @@
 					agent: currentAgent,
 					model: currentModel || undefined,
 					effort: currentEffort,
-					worktree: currentWorktree?.path || undefined,
+					worktree: pickedWorktree || undefined,
 					access_mode: draftAccess,
 					prompt: raw,
 					mentions: mentions.length > 0 ? mentions : undefined,
@@ -2421,13 +2831,31 @@
 		}
 	}
 
+	function composerMatches(e: KeyboardEvent, id: 'recall' | 'send-alternate' | 'toggle-follow-up'): boolean {
+		const apple = isApplePlatform();
+		for (const combo of shortcutPrefs.combosFor(id)) {
+			const presses = parseCombo(combo);
+			if (presses.length === 1 && matchesPress(e, presses[0], apple)) return true;
+		}
+		return false;
+	}
+
 	function handleKeyDown(e: KeyboardEvent): void {
+		if (e.key === 'Escape' && voicePhase === 'recording') {
+			e.preventDefault();
+			e.stopPropagation();
+			void cancelVoiceDictation();
+			return;
+		}
+		if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.code === 'Space' && voiceAvailable) {
+			e.preventDefault();
+			e.stopPropagation();
+			if (voicePhase === 'recording') void stopVoiceDictation();
+			else if (voicePhase === 'idle') void startVoiceDictation();
+			return;
+		}
 		if (
-			e.altKey &&
-			!e.metaKey &&
-			!e.ctrlKey &&
-			!e.shiftKey &&
-			e.key === 'ArrowUp' &&
+			composerMatches(e, 'recall') &&
 			draft.trim() === '' &&
 			attachments.length === 0 &&
 			(activeThread?.queue.some((q) => !q.peer_origin) ?? false)
@@ -2536,17 +2964,35 @@
 			return;
 		}
 
-		if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+		if (
+			isStreaming &&
+			!armedAside &&
+			!isWaitingBackground &&
+			!manualCompacting &&
+			composerMatches(e, 'toggle-follow-up')
+		) {
+			e.preventDefault();
+			submitStrategy = followUp === 'queue' ? 'steer' : 'queue';
+			return;
+		}
+
+		if (composerMatches(e, 'send-alternate')) {
 			e.preventDefault();
 			void submit(
-				isStreaming && !isWaitingBackground
-					? followUpFor(currentAgent, activeThread, 'steer')
-					: 'send'
+				isStreaming && !isWaitingBackground ? alternateFollowUp : 'send'
 			);
 			return;
 		}
 
-		if (e.key === 'Enter' && !e.shiftKey && !isTouchDevice) {
+		if (shortcutPrefs.sendKey === 'mod-enter') {
+			if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+				e.preventDefault();
+				void submit();
+			}
+			return;
+		}
+
+		if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !isTouchDevice) {
 			e.preventDefault();
 			void submit();
 		}
@@ -2594,13 +3040,14 @@
 				toast.error(err instanceof Error ? err.message : 'Failed to switch branch');
 			}
 		} else {
+			pickedWorktree = path;
 			await workspaceStore.refreshGit(path);
 		}
 	}
 
 	async function pickAccess(mode: AccessMode): Promise<void> {
 		if (openMenu !== 'mobile_settings') openMenu = null;
-		draftAccess = mode;
+		workspaceStore.draftAccessMode = mode;
 		if (activeThread || target) {
 			try {
 				if (target) {
@@ -2693,19 +3140,6 @@
 		if (nonDefaultEffortLabel) return nonDefaultEffortLabel;
 		return '';
 	});
-
-	let currentBranchName = $derived(
-		workspaceStore.gitBranches?.current_branch ||
-			currentWorktree?.branch ||
-			activeThread?.branch ||
-			''
-	);
-
-	let isGitRepo = $derived(
-		workspaceStore.gitBranches
-			? workspaceStore.gitBranches.is_git_repo
-			: (workspaceStore.gitState?.worktrees?.length ?? 0) > 0
-	);
 
 	let activeMachine = $derived(
 		target
@@ -2827,7 +3261,6 @@
 	}
 	function openUsage(): void {
 		mentionActive = false;
-		contextPopup = null;
 		if (isMobile) {
 			if (openMenu !== 'mobile_settings') toggleMobileSettings();
 		} else if (openMenu !== 'agent') {
@@ -3151,20 +3584,37 @@
 		</div>
 	{/if}
 
+	{#if voiceWaitingDownload}
+		<div class="shell-run" role="status" data-testid="voice-downloading">
+			<span class="ws-text-shimmer">Downloading the speech model to {voiceHostName}</span>
+		</div>
+	{/if}
+
 	{#if composerAlert}
 		<div class="composer-alert" role="alert">
 			<span class="composer-alert-lead">
 				<Icons name="alert" size={13} />
 				<span>{composerAlert}</span>
 			</span>
-			<button
-				type="button"
-				class="composer-alert-dismiss ws-interactive"
-				aria-label="Dismiss alert"
-				onclick={dismissComposerAlert}
-			>
-				<Icons name="x" size={12} />
-			</button>
+			<span class="composer-alert-actions">
+				{#if keptVoiceRecording && voicePhase === 'idle'}
+					<button
+						type="button"
+						class="composer-alert-retry ws-interactive"
+						onclick={retryKeptVoiceRecording}
+					>
+						Retry
+					</button>
+				{/if}
+				<button
+					type="button"
+					class="composer-alert-dismiss ws-interactive"
+					aria-label="Dismiss alert"
+					onclick={dismissComposerAlert}
+				>
+					<Icons name="x" size={12} />
+				</button>
+			</span>
 		</div>
 	{/if}
 
@@ -3215,25 +3665,6 @@
 							<span class="slash-menu-glyph ws-mono" aria-hidden="true">$</span>
 							<span>Skills ($)</span>
 						</span>
-					</button>
-				{/if}
-				{#if !isMobile && isGitRepo}
-					<button
-						type="button"
-						role="menuitem"
-						class="picker-item ws-interactive"
-						onclick={() => {
-							openMenu = null;
-							contextPopup = 'branch';
-						}}
-					>
-						<span class="picker-item-lead">
-							<Icons name="git-branch" size={13} />
-							<span>Branch &amp; worktree</span>
-						</span>
-						{#if currentBranchName}
-							<span class="picker-item-trail ws-mono">{currentBranchName}</span>
-						{/if}
 					</button>
 				{/if}
 				<button
@@ -3716,7 +4147,6 @@
 			value={draft}
 			onfocus={() => {
 				openMenu = null;
-				contextPopup = null;
 				syncCaret();
 			}}
 			oninput={(e) => {
@@ -3757,7 +4187,6 @@
 						title="Add file or quick action"
 						onclick={() => {
 							mentionActive = false;
-							contextPopup = null;
 							openMenu = openMenu === 'actions' ? null : 'actions';
 						}}
 					>
@@ -3822,7 +4251,6 @@
 							title={`Permissions: ${accessLabel}`}
 							onclick={() => {
 								mentionActive = false;
-								contextPopup = null;
 								if (openMenu === 'access') {
 									openMenu = null;
 								} else {
@@ -3876,7 +4304,7 @@
 						<Icons name="terminal" size={11} />
 						<span>Shell</span>
 					</span>
-				{:else if meter && !(isMobile && isStreaming && hasDraft)}
+				{:else if meter && !(isMobile && ((isStreaming && hasDraft) || voicePhase === 'recording'))}
 					<!-- A phone with a draft and a running turn has no room: the follow-up controls win. -->
 					{@const meterText = contextMeterText(meter)}
 					<div class="ctrl-anchor ctrl-anchor--fixed">
@@ -3890,7 +4318,6 @@
 							title={`Context: ${meterText}`}
 							onclick={() => {
 								mentionActive = false;
-								contextPopup = null;
 								openMenu = openMenu === 'context' ? null : 'context';
 							}}
 						>
@@ -3914,20 +4341,94 @@
 					</div>
 				{/if}
 
-				{#if isStreaming}
+				{#if voiceAvailable && voicePhase === 'recording'}
+					<div class="voice-live" role="group" aria-label="Voice dictation active">
+						<span class="voice-bars" aria-hidden="true">
+							<span
+								class="voice-bar"
+								style={`transform: scaleY(${0.28 + voiceLevel * 0.52})`}
+							></span>
+							<span
+								class="voice-bar"
+								style={`transform: scaleY(${0.35 + voiceLevel * 0.65})`}
+							></span>
+							<span
+								class="voice-bar"
+								style={`transform: scaleY(${0.25 + voiceLevel * 0.75})`}
+							></span>
+							<span
+								class="voice-bar"
+								style={`transform: scaleY(${0.32 + voiceLevel * 0.48})`}
+							></span>
+						</span>
+						<span class="voice-time ws-tabular">{formatVoiceElapsed(voiceElapsedMs)}</span>
+						<button
+							type="button"
+							class="voice-ghost-btn ws-interactive"
+							title="Cancel (Esc)"
+							aria-label="Cancel"
+							onclick={() => void cancelVoiceDictation()}
+						>
+							<Icons name="x" size={14} />
+						</button>
+						<button
+							type="button"
+							class="send-btn ws-interactive"
+							title={`Done (${shortcutPrefs.formatPrimary('dictate') || formatShortcut('⌥⇧D')})`}
+							aria-label="Done"
+							onclick={() => void stopVoiceDictation()}
+						>
+							<Icons name="check" size={isMobile ? 16 : 14} />
+						</button>
+					</div>
+				{:else}
+					{#if voiceAvailable && voicePhase === 'transcribing'}
+						<span
+							class="voice-ghost-btn is-busy"
+							role="status"
+							aria-busy="true"
+							aria-label="Transcribing"
+						>
+							<WorkMark size={isMobile ? 16 : 14} />
+						</span>
+					{:else if voiceAvailable}
+						<button
+							type="button"
+							class="voice-ghost-btn ws-interactive"
+							class:is-offline={voiceOffline}
+							aria-label="Dictate"
+							aria-disabled={voiceOffline ? 'true' : undefined}
+							title={voiceStatus?.host_name
+								? `Dictate on ${voiceStatus.host_name} (${shortcutPrefs.formatPrimary('dictate') || formatShortcut('⌥⇧D')})`
+								: `Dictate (${shortcutPrefs.formatPrimary('dictate') || formatShortcut('⌥⇧D')})`}
+							onclick={() => void startVoiceDictation()}
+						>
+							<Icons name="mic" size={isMobile ? 16 : 15} strokeWidth={isMobile ? 1.7 : 1.6} />
+						</button>
+					{/if}
+
+					{#if isStreaming}
 					{#if hasDraft}
 						{#if !armedAside && !isWaitingBackground && !manualCompacting}
+							{@const steerKey = followUp !== 'queue' ? sendKeyLabel : altSendKeyLabel}
+							{@const queueKey = followUp === 'queue' ? sendKeyLabel : altSendKeyLabel}
+							<!-- Enter sends the picked side. The other side names the key that sends it once. -->
+							{@const steerHint = followUp !== 'queue' ? '' : altSendKeyHint}
+							{@const queueHint = followUp === 'queue' ? '' : altSendKeyHint}
 							{@const steerOpt = {
 								value: 'steer' as const,
 								label: supportsLiveSteer || hasRunningBackgroundSubagents ? 'Steer' : 'Interrupt',
+								keys: isMobile ? undefined : steerHint || undefined,
 								title:
 									supportsLiveSteer || hasRunningBackgroundSubagents
-										? `Send live without stopping current work or subagents (${formatShortcut('⌘↵')})`
-										: `Interrupt current turn (${formatShortcut('⌘↵')})`
+										? `Send live without stopping current work or subagents${steerKey ? ` (${steerKey})` : ''}`
+										: `Interrupt current turn${steerKey ? ` (${steerKey})` : ''}`
 							}}
 							{@const queueOpt = {
 								value: 'queue' as const,
-								label: isMobile ? 'Queue' : 'Send next'
+								label: isMobile ? 'Queue' : 'Send next',
+								keys: isMobile ? undefined : queueHint || undefined,
+								title: `Queue for the next turn${queueKey ? ` (${queueKey})` : ''}`
 							}}
 							<SegmentedControl
 								options={supportsLiveSteer ? [steerOpt, queueOpt] : [queueOpt, steerOpt]}
@@ -4030,19 +4531,10 @@
 						{/if}
 					</button>
 				{/if}
+				{/if}
 			</div>
 		</div>
 	</div>
-	{#if !isMobile}
-		<ComposerContextStrip
-			{threadTarget}
-			{pane}
-			externalPopup={contextPopup}
-			onCloseExternal={() => {
-				contextPopup = null;
-			}}
-		/>
-	{/if}
 </div>
 
 {#if isMobile && openMenu === 'mobile_settings'}
@@ -4707,6 +5199,29 @@
 		min-width: 0;
 	}
 
+	.composer-alert-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+
+	.composer-alert-retry {
+		padding: 2px 6px;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.composer-alert-retry:hover {
+			text-decoration: underline;
+		}
+	}
+
 	.composer-alert-dismiss {
 		display: inline-flex;
 		align-items: center;
@@ -5364,6 +5879,10 @@
 		.ctrl-pill {
 			padding: 0 6px;
 			gap: 4px;
+		}
+		/* No room for the key beside Send next; its tooltip still names it. */
+		.bar-right :global(.ws-sc-keys) {
+			display: none;
 		}
 	}
 
@@ -6082,16 +6601,6 @@
 		min-width: 0;
 	}
 
-	.picker-item-trail {
-		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
-		max-width: 96px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		flex: none;
-	}
-
 	.picker-item--col {
 		flex-direction: column;
 		align-items: stretch;
@@ -6157,6 +6666,72 @@
 	}
 	.send-btn :global(.ws-work-mark) {
 		color: inherit;
+	}
+
+	/* Borderless ghost button matching .plus-btn on the composer's own surface. */
+	.voice-ghost-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		padding: 0;
+		border: 0;
+		border-radius: 8px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+		flex: none;
+		transition:
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.voice-ghost-btn:hover {
+			background: var(--ws-hover-canvas);
+			color: var(--ws-ink);
+		}
+	}
+	.voice-ghost-btn:active {
+		transform: scale(0.94);
+	}
+	.voice-ghost-btn.is-offline {
+		opacity: 0.45;
+	}
+	.voice-ghost-btn.is-busy {
+		cursor: default;
+		color: var(--ws-ink-2);
+	}
+
+	/* Flat inline monochrome recording strip: no nested pill surface, no blue, single primary circle. */
+	.voice-live {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+	.voice-bars {
+		display: inline-flex;
+		align-items: center;
+		gap: 2.5px;
+		height: 14px;
+		padding-left: 2px;
+	}
+	.voice-bar {
+		width: 2px;
+		height: 14px;
+		border-radius: 999px;
+		background: var(--ws-ink-2);
+		transform-origin: center;
+		transition: transform 80ms linear;
+	}
+	.voice-time {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-3);
+		min-width: 28px;
+		text-align: right;
 	}
 
 	.stop-btn {
@@ -6562,6 +7137,18 @@
 			content: '';
 			position: absolute;
 			inset: -6px;
+		}
+		.voice-ghost-btn {
+			position: relative;
+			width: 32px;
+			height: 32px;
+			min-width: 32px;
+			min-height: 32px;
+		}
+		.voice-ghost-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0 -6px -6px;
 		}
 		.picker-item,
 		.pop-row {

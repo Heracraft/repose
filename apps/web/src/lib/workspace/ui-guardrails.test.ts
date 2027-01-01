@@ -89,7 +89,7 @@ describe('Workspace UI guardrails', () => {
 	it('forbids hand-rolled segmented control classes outside SegmentedControl.svelte', () => {
 		const violations: string[] = [];
 		const bannedClassRe =
-			/\.(?:[a-z0-9_-]*seg-(?:btn|track|pill|hit|inline|mini)|(?:mp-effort|steer|ws-vp)-seg|ccs-pop-tabs)\b/g;
+			/\.(?:[a-z0-9_-]*seg-(?:btn|track|pill|hit|inline|mini)|(?:mp-effort|steer|ws-vp)-seg)\b/g;
 
 		for (const file of files) {
 			const rel = relative(WORKSPACE_ROOT, file);

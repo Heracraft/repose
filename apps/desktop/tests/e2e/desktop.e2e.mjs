@@ -506,13 +506,55 @@ async function main() {
 				await page.screenshot({ path: narrowShotPath });
 				screenshots.push(narrowShotPath);
 
+				// Verify macOS traffic-light titlebar inset at 500x800 when .ws-host-mac-titlebar is active:
+				// paddingLeft >= 78px, drag region set, and zero interactive controls overlapping x < 74px.
+				const macTitlebarCheck = await page.evaluate(() => {
+					const root = document.querySelector('.ws-root');
+					if (!root) return { ok: false, reason: 'missing .ws-root' };
+					const hadClass = root.classList.contains('ws-host-mac-titlebar');
+					root.classList.add('ws-host-mac-titlebar');
+					try {
+						const header = root.querySelector('.mob-header');
+						if (!header) return { ok: false, reason: 'missing .mob-header' };
+						const cs = getComputedStyle(header);
+						const padLeft = parseFloat(cs.paddingLeft || '0');
+						const height = header.getBoundingClientRect().height;
+						const appRegion = cs.getPropertyValue('-webkit-app-region').trim();
+						const overlapping = [];
+						for (const el of header.querySelectorAll('button, a, input, [role="button"]')) {
+							const r = el.getBoundingClientRect();
+							if (r.width === 0 || r.height === 0) continue;
+							if (r.left < 74) {
+								overlapping.push({
+									tag: el.tagName,
+									label: el.getAttribute('aria-label') || el.textContent?.trim() || '',
+									left: Math.round(r.left)
+								});
+							}
+						}
+						return { ok: true, padLeft, height, appRegion, overlapping };
+					} finally {
+						if (!hadClass) root.classList.remove('ws-host-mac-titlebar');
+					}
+				});
+				assert.equal(macTitlebarCheck.ok, true, `macTitlebar check failed: ${JSON.stringify(macTitlebarCheck)}`);
+				assert.ok(
+					macTitlebarCheck.padLeft >= 78,
+					`Expected .mob-header paddingLeft >= 78px on macOS titlebar, got ${macTitlebarCheck.padLeft}`
+				);
+				assert.equal(
+					macTitlebarCheck.overlapping.length,
+					0,
+					`Expected 0 interactive controls overlapping macOS traffic lights, got ${JSON.stringify(macTitlebarCheck.overlapping)}`
+				);
+
 				// Restore 1440x900 window
 				await win.evaluate((w) => w.setContentSize(1440, 900));
 				await page.setViewportSize({ width: 1440, height: 900 });
 				await page.waitForFunction(() => window.innerWidth >= 1400, undefined, { timeout: 5_000 });
 
 				await watchdog.assertClean('narrow_composer_enter', electronApp);
-				return '500x800 Enter submitted cleanly and cleared draft';
+				return `500x800 Enter submitted cleanly; macOS .mob-header padLeft=${macTitlebarCheck.padLeft}px, overlap=0`;
 			})
 		);
 
@@ -1041,7 +1083,65 @@ async function main() {
 			})
 		);
 
-		// 10. Final telemetry & screenshot verification
+		// 10. Signed-out first-run screen (Sign in with browser CTA, zero red Not logged in banner)
+		results.push(
+			await runStep(
+				'10. Signed-out first-run screen has Sign in with browser CTA and no Not logged in error',
+				['DF-003'],
+				async () => {
+					const logoutRes = await page.evaluate(async () => {
+						const res = await window.__REPOSE_DESKTOP__?.request('/desktop/v1/auth/logout', {
+							method: 'POST'
+						});
+						return res ? { status: res.status, body: res.bodyText } : null;
+					});
+					assert.equal(
+						logoutRes?.status,
+						200,
+						`Expected POST /desktop/v1/auth/logout 200, got ${JSON.stringify(logoutRes)}`
+					);
+
+					await page.reload({ waitUntil: 'domcontentloaded' });
+					const signInView = page.locator('[data-testid="ws-desktop-signin"]');
+					await signInView.waitFor({ state: 'visible', timeout: 20_000 });
+					const signInBtn = page.locator('[data-testid="ws-desktop-signin-btn"]');
+					await signInBtn.waitFor({ state: 'visible', timeout: 5_000 });
+					const btnLabel = (await signInBtn.innerText()).trim();
+					assert.equal(btnLabel, 'Sign in with browser', `Unexpected sign-in CTA label: ${btnLabel}`);
+
+					const errBanners = await page.locator('.canvas-error').count();
+					assert.equal(errBanners, 0, 'Signed-out first-run screen must not render .canvas-error banner');
+					const bodyText = await page.locator('body').innerText();
+					assert.equal(
+						bodyText.includes('Not logged in'),
+						false,
+						`Signed-out screen leaked "Not logged in": ${bodyText}`
+					);
+					assert.equal(
+						bodyText.includes('cd <your-project>'),
+						false,
+						`Signed-out screen leaked CLI cd instructions: ${bodyText}`
+					);
+					const newMachineBtns = await page.locator('.rail-new-machine').count();
+					assert.equal(newMachineBtns, 0, 'Signed-out rail must hide + New machine button');
+					const railBodyText = (await page.locator('.rail-body').innerText()).trim();
+					assert.equal(
+						railBodyText,
+						'',
+						`Signed-out rail body must not leak saved groups or empty rows, got: ${JSON.stringify(railBodyText)}`
+					);
+
+					const shot = path.join(outDir, 'e2e-10-signed-out-first-run.png');
+					await page.screenshot({ path: shot });
+					screenshots.push(shot);
+
+					await watchdog.assertClean('signed_out_first_run', electronApp);
+					return 'signed-out screen renders Sign in with browser with 0 error banners and clean rail';
+				}
+			)
+		);
+
+		// 11. Final telemetry & screenshot verification
 		const procMetrics = await sampleProcessMetrics(electronApp);
 		const summary = watchdog.getSummary();
 		const serverStats = fakeCloud.getStats();

@@ -1,9 +1,9 @@
 <script lang="ts">
 	// Settings → Notifications (DECISIONS I-332, I-691, I-692, I-841,
-	// I-1282, ENG-291, I-1926, round 2): one unified Channels list at full
-	// Settings width (Browser, Email, ntfy, Google Chat, Slack) with Send test
-	// in the header, setup forms in the shared Dialog, Slack removal in
-	// ConfirmDialog, and Timing cleanly below all channels.
+	// ENG-291, I-1926, I-2753): one unified Channels list at full Settings
+	// width (Browser, Email, ntfy, Google Chat, Slack) with Send test in the
+	// header, setup forms in the shared Dialog, and Slack removal in
+	// ConfirmDialog.
 	import { onMount } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { page } from '$app/state';
@@ -43,8 +43,6 @@
 	let loadError = $state<string | undefined>(undefined);
 	let emailOn = $state(false);
 	let savingEmail = $state(false);
-	let holdSeconds = $state(120);
-	let savingHold = $state(false);
 
 	// ntfy sheet state
 	let ntfyOpen = $state(false);
@@ -193,7 +191,6 @@
 			billingStore.setMe(me);
 			loadError = undefined;
 			emailOn = me.notify?.email ?? false;
-			holdSeconds = me.notify?.hold_seconds ?? 120;
 			savedNtfyUrl = me.notify?.ntfy_url ?? '';
 			ntfyUrl = savedNtfyUrl;
 			gchatUrl = '';
@@ -221,30 +218,6 @@
 			toastApiError(err, 'Could not change email notifications.');
 		} finally {
 			savingEmail = false;
-		}
-	}
-
-	const HOLDS = [
-		{ value: 0, label: 'No hold' },
-		{ value: 60, label: '1 minute' },
-		{ value: 120, label: '2 minutes' },
-		{ value: 300, label: '5 minutes' },
-		{ value: 600, label: '10 minutes' }
-	];
-
-	async function saveHold(e: Event) {
-		const previous = holdSeconds;
-		const next = Number((e.currentTarget as HTMLSelectElement).value);
-		holdSeconds = next;
-		savingHold = true;
-		try {
-			me = await patchMe({ notify: { hold_seconds: next } });
-			toast.success(next === 0 ? 'Reports are sent at once.' : 'Hold saved.');
-		} catch (err) {
-			holdSeconds = previous;
-			toastApiError(err, 'Could not change the hold.');
-		} finally {
-			savingHold = false;
 		}
 	}
 
@@ -700,31 +673,6 @@
 			</ul>
 		</section>
 
-		<section class="hk-section" id="hold" aria-labelledby="timing-h">
-			<div class="hk-section-head">
-				<h2 id="timing-h" class="hk-h2-app">Timing</h2>
-			</div>
-			<div class="timing-row">
-				<div class="timing-text">
-					<label for="hold-seconds" class="timing-label"
-						>Hold finished-turn notices while you type in a session</label
-					>
-					<p class="timing-note">You still get questions at once.</p>
-				</div>
-				<select
-					id="hold-seconds"
-					class="hk-select hold-select"
-					value={String(holdSeconds)}
-					aria-disabled={savingHold ? 'true' : undefined}
-					onchange={saveHold}
-				>
-					{#each HOLDS as h (h.value)}
-						<option value={String(h.value)}>{h.label}</option>
-					{/each}
-				</select>
-			</div>
-		</section>
-
 		<Dialog
 			bind:open={ntfyOpen}
 			title={savedNtfyUrl ? 'Edit ntfy' : 'Set up ntfy'}
@@ -1040,48 +988,6 @@
 		width: 0.8125rem;
 		height: 0.8125rem;
 		flex: none;
-	}
-
-	/* Timing row */
-	.timing-row {
-		display: flex;
-		flex-direction: column;
-		align-items: flex-start;
-		gap: var(--hk-s3);
-		padding: 0 0 var(--hk-row-y);
-		border-bottom: 1px solid var(--hk-hairline);
-	}
-	@container dash (min-width: 640px) {
-		.timing-row {
-			flex-direction: row;
-			align-items: center;
-			justify-content: space-between;
-			gap: var(--hk-col-x);
-		}
-	}
-	.timing-text {
-		min-width: 0;
-	}
-	.timing-label {
-		display: block;
-		font-size: 0.875rem;
-		font-weight: 500;
-		color: var(--hk-text);
-	}
-	.timing-note {
-		margin: 0.125rem 0 0;
-		font-size: 0.8125rem;
-		line-height: 1.25rem;
-		color: var(--hk-text-3);
-	}
-	.hold-select {
-		width: 100%;
-		flex: none;
-	}
-	@container dash (min-width: 640px) {
-		.hold-select {
-			width: 11rem;
-		}
 	}
 
 	.sheet-remove {

@@ -14,13 +14,11 @@ vi.mock('$lib/auth.svelte', () => ({
 import {
 	evaluateRewindAvailability,
 	mergeRewoundPrompt,
-	middleTruncateBranch,
 	needsDefaultBranchGuard,
 	promoteDefaultBranchShipAction,
 	resolveShipCTA,
 	resolveShipMenuActions,
 	safeHttpUrl,
-	sanitizeBranchInput,
 	shipPhaseLabel,
 	summarizeGitChanges
 } from './checkpoints';
@@ -113,21 +111,6 @@ describe('checkpoints & rewind helpers', () => {
 		expect(mergeRewoundPrompt('Also add tests', 'Fix the bug')).toBe('Fix the bug\n\nAlso add tests');
 		expect(mergeRewoundPrompt('Fix the bug', 'Fix the bug')).toBe('Fix the bug');
 		expect(mergeRewoundPrompt('Existing draft', '')).toBe('Existing draft');
-	});
-
-	it('middle-truncates long branch names and sanitizes new branch input', () => {
-		expect(middleTruncateBranch('main', 20)).toBe('main');
-		const trunc = middleTruncateBranch('feat/very-long-workspace-branch-name-for-checkpoints', 24);
-		expect(trunc.length).toBeLessThanOrEqual(24);
-		expect(trunc).toContain('…');
-		expect(trunc.startsWith('feat/')).toBe(true);
-		expect(trunc.endsWith('checkpoints')).toBe(true);
-
-		expect(sanitizeBranchInput('  My New Feature! ')).toBe('my-new-feature');
-		expect(sanitizeBranchInput('--bad..branch.lock')).toBe('bad.branch');
-		expect(sanitizeBranchInput('refs/heads/foo')).toBe('heads/foo');
-		expect(sanitizeBranchInput('HEAD')).toBe('');
-		expect(sanitizeBranchInput('@')).toBe('');
 	});
 });
 

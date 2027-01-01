@@ -119,6 +119,10 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	if isErr || gotListQuery != "limit=10&query=worker&scope=spawned" {
 		t.Fatalf("agents_list filtered = %q %v query=%q", out, isErr, gotListQuery)
 	}
+	out, isErr = text(t, call(31, "tools/call", map[string]any{"name": "agents_list", "arguments": map[string]any{"include_models": true}}))
+	if isErr || gotListQuery != "include_models=1" {
+		t.Fatalf("agents_list include_models = %q %v query=%q", out, isErr, gotListQuery)
+	}
 	out, isErr = text(t, call(4, "tools/call", map[string]any{"name": "agent_send", "arguments": map[string]any{"to": "w2", "text": "x"}}))
 	if !isErr || out != "no agent w2 on this machine (available agents: w1 (a1, idle))" {
 		t.Fatalf("agent_send = %q %v", out, isErr)

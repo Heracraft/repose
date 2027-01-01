@@ -156,8 +156,13 @@
 		const nowMs = Date.now();
 		const current = untrack(() => freshOrg());
 
-		const next = syncInboxThreadMemory(current, threads, nowMs, leftKey, (t) =>
-			workspaceStore.isThreadCachedResting(t)
+		const next = syncInboxThreadMemory(
+			current,
+			threads,
+			nowMs,
+			leftKey,
+			(t) => workspaceStore.isThreadCachedResting(t),
+			untrack(() => childrenByParent)
 		);
 		if (next !== current) {
 			const shouldSync =
@@ -1063,6 +1068,7 @@
 	{@const selecting = bulk.active}
 	{@const resting = selecting && workspaceStore.isThreadCachedResting(thread)}
 	{@const bulkSelected = selecting && bulk.isSelected(key)}
+	{@const bulkReason = selecting && !resting ? bulk.reasonFor(key) : undefined}
 	{@const subs = selecting ? [] : (childrenByParent[key] ?? [])}
 	{@const subPartition = subs.length > 0 ? mobSubthreadPartitionFor(key) : null}
 	{@const subShowTray = Boolean(subPartition?.showTray)}
@@ -1113,7 +1119,11 @@
 						{/if}
 					</span>
 				</span>
-				{#if machineTag || branch || displayDetail}
+				{#if bulkReason}
+					<span class="mob-row-sub">
+						<span class="ws-bulk-reason" data-testid="ws-bulk-reason">{bulkReason}</span>
+					</span>
+				{:else if machineTag || branch || displayDetail}
 					<!-- Status first: it is the part that changes, so the branch is the part that clips. -->
 					<span class="mob-row-sub">
 						{#if displayDetail}
@@ -2696,6 +2706,10 @@
 		font-size: 12.5px;
 		line-height: 17px;
 		color: var(--ws-ink-3);
+	}
+	.mob-row-sub > .ws-bulk-reason {
+		font-size: inherit;
+		line-height: inherit;
 	}
 	.mob-row-sub > * + *::before {
 		content: '·';

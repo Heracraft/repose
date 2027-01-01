@@ -131,10 +131,10 @@
 	/** The trial's last day as every client names it: "14 December", UTC. */
 	const trialDay = (iso: string) =>
 		new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
-	/** The account is on the Own hardware plan: a product question, which
-	 *  decides whether a plan change is offered at all (the api refuses
-	 *  one across the kinds). */
+	/** The account is on the Own hardware plan. */
 	let onOwn = $derived(!!plan && isOwnHardware(plan));
+	/** Whether another plan or billing interval is available to switch to. */
+	let canChangePlan = $derived(figures.length > 0 || (!!own && !onOwn));
 	let hasScheduledChange = $derived(!!sub && (!!sub.scheduled_plan || !!sub.scheduled_interval));
 	let scheduledPlan = $derived<Plan | undefined>(
 		billing && hasScheduledChange
@@ -228,18 +228,15 @@
 						: plan.price_cents))
 			: 0
 	);
-	/** Change plan's cards, the current one at the price the account pays when
-	 *  viewing its current interval. A change never crosses between the hosted
-	 *  plans and Own hardware (the api refuses it with plan_kind, I-1364). */
+	/** Change plan's hosted cards, with the current one at the price the
+	 *  account pays when viewing its current interval (DECISIONS I-2774). */
 	let changeFigures = $derived(
-		onOwn
-			? []
-			: figures.map((f) => {
-					if (f.id !== sub?.plan || selectedInterval !== subInterval) return f;
-					return subInterval === 'year'
-						? { ...f, annualPriceCents: priceNow }
-						: { ...f, priceCents: priceNow };
-				})
+		figures.map((f) => {
+			if (f.id !== sub?.plan || selectedInterval !== subInterval) return f;
+			return subInterval === 'year'
+				? { ...f, annualPriceCents: priceNow }
+				: { ...f, priceCents: priceNow };
+		})
 	);
 
 	async function load() {
@@ -692,6 +689,26 @@
 	{/if}
 {/snippet}
 
+<!-- Own hardware inside Change plan: downgrading from a hosted plan applies at renewal. -->
+{#snippet ownChangeAction(fp: PlanFigures)}
+	{#if sub && plan && fp.id !== sub.plan}
+		{#if hasScheduledChange && sub.scheduled_plan === fp.id}
+			<p class="refused">From {@render day(sub.period_end)}</p>
+		{:else}
+			{@const actionBusy = busy === `plan-${fp.id}-month`}
+			<button
+				type="button"
+				class="hk-btn-secondary"
+				aria-disabled={waiting()}
+				data-testid="change-to-{fp.id}"
+				onclick={() => changePlan(fp.id, 'month')}
+			>
+				{actionBusy ? 'Scheduling…' : `Downgrade to ${fp.name}`}
+			</button>
+		{/if}
+	{/if}
+{/snippet}
+
 <!-- A date never splits at its hyphens. -->
 {#snippet day(iso: string)}<span class="nw">{dateOnly(iso)}</span>{/snippet}
 
@@ -1138,6 +1155,13 @@
 					onclick={() => openPortal('payment_method')}>Update card</button
 				>
 			</div>
+		{:else if onOwn && holdActive && billing.waitlist?.hold_until}
+			<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
+				<p>
+					Your seat is held until <span class="nw">{dateTime(billing.waitlist.hold_until)}</span>
+					({timeUntil(billing.waitlist.hold_until)} left). Use Change plan below before then.
+				</p>
+			</div>
 		{/if}
 
 		<section class="current" data-testid="plan" aria-labelledby="plan-h">
@@ -1230,7 +1254,7 @@
 					>
 						{busy === 'resume' ? 'Resuming…' : 'Resume plan'}
 					</button>
-				{:else if !onOwn}
+				{:else if canChangePlan}
 					<button
 						type="button"
 						id="change-plan-toggle"
@@ -1270,10 +1294,21 @@
 					plans={changeFigures}
 					current={selectedInterval === subInterval ? sub.plan : undefined}
 					interval={annualAvailable ? selectedInterval : 'month'}
-					compare={{ runningGB: billing.usage.running_gb, diskHeldGB: diskHeld }}
+					compare={onOwn ? undefined : { runningGB: billing.usage.running_gb, diskHeldGB: diskHeld }}
 					action={changeAction}
 					level={3}
 				/>
+				{#if own}
+					<OwnHardwarePlan
+						plan={own}
+						current={onOwn}
+						note={onOwn
+							? undefined
+							: "Machines on repose's servers stop at renewal with a snapshot. Your own hosts keep running."}
+						action={onOwn ? undefined : ownChangeAction}
+						level={3}
+					/>
+				{/if}
 				{#if changeError}
 					<div
 						class="hk-banner hk-banner--err change-error"

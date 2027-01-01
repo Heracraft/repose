@@ -582,6 +582,31 @@ func TestHostsAddForAnOwnerDefaultsToMetal(t *testing.T) {
 	}
 }
 
+// TestMarkLostFreesTheMachinesAddresses: a host rebuilt under its own name
+// hands out its range from the first address, and a restore onto it failed
+// on projects_guest_ip_live while another lost project still held one
+// (DECISIONS I-2820).
+func TestMarkLostFreesTheMachinesAddresses(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	u := h.NewUser("bea")
+	host := store.NewID()
+	if _, err := h.Pool.Exec(h.Ctx, "insert into hosts (id, name, provider, state) values ($1, 'fleet-9', 'aws', 'ready')", host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Pool.Exec(h.Ctx, `insert into projects (id, user_id, name, slug, class, state, volume_bytes, host_id, guest_ip, vsock_cid) values ($1, $2, 'p', 'p', 'small', 'running', 1, $3, '10.64.0.2', 3)`, store.NewID(), u.ID, host); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(t, e, "hosts", "mark-lost", "fleet-9"); err != nil {
+		t.Fatalf("mark-lost: %s %v", out, err)
+	}
+	var held int
+	if err := h.Pool.QueryRow(h.Ctx, "select count(*) from projects where guest_ip is not null or vsock_cid is not null").Scan(&held); err != nil || held != 0 {
+		t.Fatalf("%d lost projects still hold an address (%v)", held, err)
+	}
+}
+
 // TestMarkLostPromisesNoRestoreWithoutASnapshot is ENG-122's second half:
 // mark-lost told the user "the platform will restore it from the latest
 // snapshot" and the operator `projects restore --latest` for a project

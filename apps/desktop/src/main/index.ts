@@ -42,6 +42,7 @@ import { DaemonEventWatcher, type NotificationTarget } from './notifications';
 import { detectMacBundleCodeSigned } from './ota/macSigning';
 import type { UpdateChannel } from './ota/manifest';
 import { DesktopUpdater, type OtaUpdateStatus } from './ota/updater';
+import { QuitLifecycleController, type ClosableMainWindow } from './quitLifecycle';
 import { RendererProtocolStore } from './rendererServer';
 import {
 	reapStaleDaemonSockets,
@@ -315,17 +316,31 @@ let watcher: DaemonEventWatcher | null = null;
 let updater: DesktopUpdater | null = null;
 let rendererBaseUrl = '';
 let pendingDeepLink: DeepLinkTarget | null = null;
+let pendingMenuAction: string | null = null;
 let triggerChromeInitRef: (() => void) | null = null;
 let quitting = false;
 let shutdownPromise: Promise<void> | null = null;
-let shutdownDone = false;
 let workspaceReadySeen = false;
 let relaunchingForGpuFallback = false;
 const pendingRepaintTimers = new Map<BrowserWindow, ReturnType<typeof setTimeout>>();
 const midSessionGpuCrashTracker = new MidSessionGpuCrashTracker();
 let postGpuCrashRepaintTimer: ReturnType<typeof setTimeout> | null = null;
-let closeFlushSeq = 1;
 let displayRecoveryListenersRegistered = false;
+
+const quitLifecycle = new QuitLifecycleController({
+	platform: process.platform,
+	isHeadless,
+	registerFlushCompleteListener: (cb) => {
+		const listener = (_ev: Electron.IpcMainEvent, id: string) => cb(id);
+		ipcMain.on('desktop:flush-complete', listener);
+		return () => {
+			ipcMain.removeListener('desktop:flush-complete', listener);
+		};
+	},
+	runShutdown: () => shutdown(),
+	requestAppQuit: () => app.quit(),
+	exitApp: (code) => app.exit(code)
+});
 
 const onPowerResume = (): void => {
 	diagLog.log('power_resume');
@@ -403,7 +418,13 @@ function broadcastUpdateStatus(status: OtaUpdateStatus): void {
 }
 
 function dispatchFocusTarget(target: NotificationTarget | DeepLinkTarget): void {
-	if (!mainWindow || mainWindow.isDestroyed() || !workspaceReadySeen) {
+	if (quitLifecycle.isQuitRequested()) return;
+	if (!mainWindow || mainWindow.isDestroyed()) {
+		pendingDeepLink = target;
+		if (rendererBaseUrl) createMainWindow();
+		return;
+	}
+	if (!quitLifecycle.isMainWindowWorkspaceReady()) {
 		pendingDeepLink = target;
 		return;
 	}
@@ -414,9 +435,19 @@ function dispatchFocusTarget(target: NotificationTarget | DeepLinkTarget): void 
 }
 
 function sendMenuAction(action: string): void {
-	if (!mainWindow || mainWindow.isDestroyed()) return;
+	if (quitLifecycle.isQuitRequested()) return;
+	if (!mainWindow || mainWindow.isDestroyed()) {
+		if (!rendererBaseUrl) return;
+		pendingMenuAction = action;
+		createMainWindow();
+		return;
+	}
 	if (!mainWindow.isVisible()) mainWindow.show();
 	mainWindow.focus();
+	if (!quitLifecycle.isMainWindowWorkspaceReady()) {
+		pendingMenuAction = action;
+		return;
+	}
 	mainWindow.webContents.send('desktop:menu-action', action);
 }
 
@@ -754,41 +785,22 @@ function createMainWindow(): BrowserWindow {
 	});
 
 	// Explicit close handshake: ask renderer to drain PUT /desktop/v1/workspace-state
-	// (capped at 500ms) before destroying the window.
-	let closeFlushCompleted = false;
-	let closeFlushInFlight = false;
-	win.on('close', (event) => {
-		persistBoundsNow();
-		if (quitting || closeFlushCompleted || win.isDestroyed() || !workspaceReadySeen || isHeadless) {
-			return;
-		}
-		event.preventDefault();
-		if (closeFlushInFlight) return;
-		closeFlushInFlight = true;
-
-		const flushId = `close-${closeFlushSeq++}`;
-		let settled = false;
-		const finishClose = () => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(capTimer);
-			ipcMain.removeListener('desktop:flush-complete', onComplete);
-			closeFlushCompleted = true;
-			closeFlushInFlight = false;
-			if (!win.isDestroyed()) {
-				win.destroy();
-			}
-		};
-		const onComplete = (_ev: Electron.IpcMainEvent, id: string) => {
-			if (id === flushId) finishClose();
-		};
-		const capTimer = setTimeout(finishClose, 500);
-		ipcMain.on('desktop:flush-complete', onComplete);
-		try {
+	// (capped at 500ms) before closing the window or finishing app.quit().
+	const closableMainWin: ClosableMainWindow = {
+		id: win.webContents.id,
+		isDestroyed: () => win.isDestroyed(),
+		isWebContentsDestroyed: () => win.webContents.isDestroyed(),
+		isWebContentsCrashed: () => win.webContents.isCrashed(),
+		sendFlushBeforeClose: (flushId) => {
 			win.webContents.send('desktop:flush-before-close', flushId);
-		} catch {
-			finishClose();
-		}
+		},
+		persistBounds: persistBoundsNow,
+		close: () => win.close()
+	};
+	quitLifecycle.attachMainWindow(closableMainWin);
+
+	win.on('close', (event) => {
+		quitLifecycle.onMainWindowClose(closableMainWin, event);
 	});
 
 	win.on('hide', () => {
@@ -800,6 +812,7 @@ function createMainWindow(): BrowserWindow {
 	});
 
 	win.on('closed', () => {
+		quitLifecycle.onMainWindowClosed(closableMainWin);
 		if (saveBoundsTimer) {
 			clearTimeout(saveBoundsTimer);
 			saveBoundsTimer = null;
@@ -1227,8 +1240,9 @@ function registerIPC(): void {
 		tray?.update({ needsYouCount: n });
 	});
 
-	ipcMain.on('desktop:workspace-ready', (_event, meta: Record<string, unknown>) => {
+	ipcMain.on('desktop:workspace-ready', (event, meta: Record<string, unknown>) => {
 		workspaceReadySeen = true;
+		quitLifecycle.markMainWindowWorkspaceReady(event.sender.id);
 		writeBenchEvent('workspace_ready', meta);
 		// Release transient bootstrap prefetch + cold-start static asset memory once hydrated.
 		bootstrapPrefetch.invalidate();
@@ -1239,6 +1253,11 @@ function registerIPC(): void {
 			const target = pendingDeepLink;
 			pendingDeepLink = null;
 			dispatchFocusTarget(target);
+		}
+		if (pendingMenuAction) {
+			const action = pendingMenuAction;
+			pendingMenuAction = null;
+			sendMenuAction(action);
 		}
 	});
 }
@@ -1281,7 +1300,7 @@ function attachLoopbackPreviewHeaderHook(): void {
 }
 
 function initDeferredChrome(): void {
-	if (quitting) return;
+	if (quitLifecycle.isQuitRequested()) return;
 
 	// Reap orphaned stale `/tmp/repose-dd-*.sock` files from dead PIDs (deferred off cold start).
 	const reaped = reapStaleDaemonSockets();
@@ -1297,6 +1316,7 @@ function initDeferredChrome(): void {
 
 	tray = new DesktopTray(assetsDir, {
 		toggleWindow: () => {
+			if (quitLifecycle.isQuitRequested()) return;
 			if (!mainWindow || mainWindow.isDestroyed()) {
 				createMainWindow();
 				return;
@@ -1350,7 +1370,7 @@ function initDeferredChrome(): void {
 	// file is actually installed (prevents xdg-mime stderr spam on portable tarballs).
 	if (app.isPackaged && !isHeadless) {
 		setTimeout(() => {
-			if (quitting) return;
+			if (quitLifecycle.isQuitRequested()) return;
 			if (process.platform === 'linux' && !shouldRegisterLinuxProtocolClient()) {
 				return;
 			}
@@ -1366,6 +1386,7 @@ function initDeferredChrome(): void {
 function shutdown(): Promise<void> {
 	if (shutdownPromise) return shutdownPromise;
 	quitting = true;
+	quitLifecycle.markQuitting();
 	for (const timer of pendingRepaintTimers.values()) {
 		clearTimeout(timer);
 	}
@@ -1546,6 +1567,7 @@ app.on('child-process-gone', (_event, details) => {
 });
 
 app.on('second-instance', (_event, argv) => {
+	if (quitLifecycle.isQuitRequested()) return;
 	const deepArg = argv.find((a) => a.startsWith('repose://'));
 	if (deepArg) {
 		const target = parseDeepLink(deepArg);
@@ -1558,26 +1580,24 @@ app.on('second-instance', (_event, argv) => {
 		if (mainWindow.isMinimized()) mainWindow.restore();
 		mainWindow.show();
 		mainWindow.focus();
+	} else if (rendererBaseUrl) {
+		createMainWindow();
 	}
 });
 
 app.on('open-url', (event, url) => {
 	event.preventDefault();
+	if (quitLifecycle.isQuitRequested()) return;
 	const target = parseDeepLink(url);
 	if (target) dispatchFocusTarget(target);
 });
 
+app.on('before-quit', (event) => {
+	quitLifecycle.onBeforeQuit(event);
+});
+
 app.on('will-quit', (event) => {
-	if (shutdownDone) return;
-	event.preventDefault();
-	void shutdown().finally(() => {
-		shutdownDone = true;
-		if (process.platform === 'darwin') {
-			app.quit();
-		} else {
-			app.exit(0);
-		}
-	});
+	quitLifecycle.onWillQuit(event);
 });
 
 app.on('window-all-closed', () => {
@@ -1587,6 +1607,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('activate', () => {
+	if (quitLifecycle.isQuitRequested()) return;
 	if (!mainWindow || mainWindow.isDestroyed()) {
 		if (rendererBaseUrl) createMainWindow();
 	} else {
@@ -1651,7 +1672,7 @@ void app.whenReady().then(async () => {
 		macAutoUpdater: process.platform === 'darwin' ? autoUpdater : undefined,
 		runMacSquirrelQuitAndInstall: (quitAndInstall) => {
 			void shutdown().finally(() => {
-				shutdownDone = true;
+				quitLifecycle.markShutdownDone();
 				for (const w of BrowserWindow.getAllWindows()) {
 					if (!w.isDestroyed()) w.destroy();
 				}
@@ -1660,7 +1681,7 @@ void app.whenReady().then(async () => {
 		},
 		runMacDirectSwapAndExit: (spawnSwapper) => {
 			void shutdown().finally(() => {
-				shutdownDone = true;
+				quitLifecycle.markShutdownDone();
 				for (const w of BrowserWindow.getAllWindows()) {
 					if (!w.isDestroyed()) w.destroy();
 				}
@@ -1694,6 +1715,7 @@ void app.whenReady().then(async () => {
 	}
 
 	await sidecarReadyPromise;
+	if (quitLifecycle.isQuitRequested()) return;
 
 	attachDaemonAuthHeaderHook();
 	attachLoopbackPreviewHeaderHook();

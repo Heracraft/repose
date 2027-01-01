@@ -22,8 +22,12 @@
 	} from '$lib/workspace/ports';
 	import { shortcutsDialog } from '$lib/workspace/shortcutsDialog.svelte';
 	import { terminalPanel } from '$lib/workspace/terminalPanel.svelte';
+	import { workspaceHost } from '$lib/workspace/host';
+	import { hostAuth } from '$lib/workspace/hostAuth.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import { surfaceCommands } from '$lib/workspace/surfaceCommands.svelte';
+	import { formatRepoBreadcrumb } from '$lib/workspace/sidebarOrg';
+	import { threadBranch } from '$lib/workspace/threadBranch';
 	import { threadHistory } from '$lib/workspace/threadHistory.svelte';
 	import { transientOverlayRegistry } from '$lib/workspace/transientOverlay.svelte';
 	import {
@@ -32,8 +36,10 @@
 		normalizeContextMenu,
 		type ContextMenuInput
 	} from '$lib/workspace/contextMenu.svelte';
+	import { copyToClipboard } from '$lib/workspace/contextMenuRows';
 	import { goalMenuRows } from '$lib/workspace/goalMenuRows';
 	import BottomSheet from './BottomSheet.svelte';
+	import BranchCue from './BranchCue.svelte';
 	import Icons, { type IconName } from './Icons.svelte';
 	import MachineStatusGlyph from './MachineStatusGlyph.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
@@ -130,11 +136,20 @@
 	);
 	let hasBrokenConnector = $derived(workspaceStore.brokenConnectorsCount > 0);
 
+	// Repose Desktop before sign-in, or an account with no machine: the header
+	// has nothing to name and no control that would work.
+	let signedOut = $derived(hostAuth.needsSignIn);
+	let noMachines = $derived(
+		signedOut || (workspaceStore.initialized && workspaceStore.machines.length === 0)
+	);
+
 	let headerTitle = $derived.by(() => {
 		if (isPreUpdate) return '';
 		if (!workspaceStore.initialized && !hasThreadTarget) return '';
+		if (settingsOpen) return 'Workspace settings';
 		if (goalsOpen) return 'Goals';
-		if (isDraft) return 'New thread';
+		// With no machine there is no thread to start: the start screen says what to do.
+		if (isDraft) return noMachines ? '' : 'New thread';
 		// A goal's page carries the goal's one name, which its lead's thread follows.
 		if (leadGoal) return workspaceStore.goalNameOf(leadGoal);
 		return (
@@ -336,6 +351,10 @@
 	);
 	// The centre shows the list of all goals in the thread's place.
 	let goalsOpen = $derived(workspaceStore.goalListOpen);
+	// Workspace settings take the centre the same way (DECISIONS I-2815).
+	let settingsOpen = $derived(workspaceStore.settingsOpen);
+	// Either one stands in the thread's place: the header drops the thread's own controls.
+	let pageOpen = $derived(goalsOpen || settingsOpen);
 	let canLeadGoal = $derived(
 		Boolean(thread) &&
 			!thread?.settled &&
@@ -372,7 +391,7 @@
 	// A delegated subagent sits under the thread that started it. The summary answers while the thread loads.
 	let parentThread = $derived.by(() => {
 		const t = thread ?? threadSummary;
-		if (isDraft || goalsOpen || !t?.is_subagent || !t.parent_thread_id) return undefined;
+		if (isDraft || pageOpen || !t?.is_subagent || !t.parent_thread_id) return undefined;
 		const id = t.parent_thread_id;
 		const parent = workspaceStore.threads.find((p) => p.machine === t.machine && p.id === id);
 		return { machine: t.machine, id, title: parent?.title || 'Parent thread' };
@@ -474,7 +493,7 @@
 		!isPreUpdate && (workspaceStore.goalsSupported || workspaceStore.goals.length > 0)
 	);
 	let hasChatMenu = $derived(
-		Boolean(thread && !isDraft && !goalsOpen) || canStartGoalHere || (hasGoalList && !goalsOpen)
+		Boolean(thread && !isDraft && !pageOpen) || canStartGoalHere || (hasGoalList && !goalsOpen)
 	);
 
 	// Back returns to the parent only when you came from it; the context line is the way there otherwise.
@@ -514,6 +533,7 @@
 
 	let mobileSub = $derived.by((): MobileSub | null => {
 		if (mobileView === 'chat') {
+			if (settingsOpen) return null;
 			if (parentThread) {
 				return {
 					text: `in ${parentThread.title}`,
@@ -522,7 +542,7 @@
 				};
 			}
 			// A goal's worker sits under its goal, as a subagent sits under its parent.
-			if (threadGoal && !leadGoal && !isDraft && !goalsOpen) {
+			if (threadGoal && !leadGoal && !isDraft && !pageOpen) {
 				const name = workspaceStore.goalNameOf(threadGoal);
 				return { text: `in ${name}`, aria: `Open the goal, ${name}`, run: openThreadGoal };
 			}
@@ -601,6 +621,11 @@
 	}
 
 	function handleMobileBack(): void {
+		if (settingsOpen && mobileView === 'chat') {
+			workspaceStore.closeSettings();
+			setMobileView('inbox');
+			return;
+		}
 		if (goalsOpen && mobileView === 'chat') {
 			workspaceStore.closeGoalList();
 			setMobileView('inbox');
@@ -629,6 +654,20 @@
 			workspaceStore.gitState?.active_worktree ||
 			''
 	);
+
+	let branchPlace = $derived(
+		threadBranch(thread, {
+			machine: workspaceStore.activeMachineSlug,
+			branches: workspaceStore.gitBranches,
+			worktrees: workspaceStore.gitState?.worktrees
+		})
+	);
+
+	// The phone's sheet lists the pull request, so opening it reads Git again.
+	$effect(() => {
+		if (!compact || !menuOpen || mobileView !== 'chat' || !hasThreadTarget) return;
+		untrack(() => void workspaceStore.refreshGitBranches(thread?.worktree));
+	});
 
 	function copyCheckoutPath(): void {
 		const path = activeCheckoutPath;
@@ -695,7 +734,7 @@
 		closeMenu();
 		switcherOpen = false;
 		const t = thread;
-		if (!t || isDraft || goalsOpen || renaming) return null;
+		if (!t || isDraft || pageOpen || renaming) return null;
 		if (leadGoal) return goalHeaderRows(false);
 		const regenerating = workspaceStore.isRegeneratingTitle(t.machine, t.id);
 		return [
@@ -822,7 +861,7 @@
 	{/if}
 {/snippet}
 
-{#snippet sheetRow(icon: IconName, label: string, run: () => void, opts: { detail?: string; current?: boolean; disabled?: boolean; testid?: string } = {})}
+{#snippet sheetRow(icon: IconName, label: string, run: () => void, opts: { detail?: string; wrap?: boolean; current?: boolean; disabled?: boolean; testid?: string } = {})}
 	<button
 		type="button"
 		role="menuitem"
@@ -836,7 +875,7 @@
 		<Icons name={icon} size={16} />
 		<span class="mob-sheet-label">{label}</span>
 		{#if opts.detail}
-			<span class="mob-sheet-detail">{opts.detail}</span>
+			<span class="mob-sheet-detail" class:is-wrap={opts.wrap}>{opts.detail}</span>
 		{/if}
 		{#if opts.current}
 			<span class="mob-sheet-check" aria-hidden="true"><Icons name="check" size={14} /></span>
@@ -844,8 +883,39 @@
 	</button>
 {/snippet}
 
+<!-- The phone's head has no room for the branch icon, so the thread's sheet names the branch. -->
+{#snippet branchRows()}
+	{#if branchPlace?.branch}
+		{@const branch = branchPlace.branch}
+		{@render sheetRow(
+			'git-branch',
+			'Copy branch',
+			() => {
+				closeMenu();
+				copyToClipboard(branch, 'Branch name copied');
+			},
+			{ detail: branch, wrap: true, testid: 'mob-branch' }
+		)}
+	{/if}
+	{#if branchPlace?.pr}
+		{@const pr = branchPlace.pr}
+		{@render sheetRow(
+			'git-pr',
+			`Open PR #${pr.number}`,
+			() => {
+				closeMenu();
+				void workspaceHost.openExternal(pr.url);
+			},
+			{ detail: pr.state, testid: 'mob-branch-pr' }
+		)}
+	{/if}
+{/snippet}
+
 {#if compact}
-	{#if mobileView === 'inbox'}
+	{#if signedOut}
+		<!-- Signed out: no inbox to go back to and no panel to open. The bar stays as the place to drag the window. -->
+		<header class="mob-header mob-header--bare" data-testid="mob-header-bare"></header>
+	{:else if mobileView === 'inbox'}
 		<header class="mob-header mob-header--inbox">
 			<h1 class="mob-inbox-title">
 				<button
@@ -973,6 +1043,7 @@
 					</button>
 				{/if}
 
+				{#if !noMachines}
 				<button
 					type="button"
 					class="mob-icon-btn ws-interactive"
@@ -993,6 +1064,7 @@
 						<span class="mob-icon-dot mob-icon-dot--live" aria-hidden="true"></span>
 					{/if}
 				</button>
+				{/if}
 			</div>
 		</header>
 	{/if}
@@ -1109,11 +1181,12 @@
 						{ disabled: regenerating }
 					)}
 				{/if}
-			{:else if leadGoal && !goalsOpen}
+			{:else if leadGoal && !pageOpen}
 				{@render goalMenu()}
 				{@render menuRule()}
+				{@render branchRows()}
 				{@render menuRow('flag', 'All goals', openAllGoals)}
-			{:else if thread && !isDraft && !goalsOpen}
+			{:else if thread && !isDraft && !pageOpen}
 				{@render menuRow('search', 'Find in thread', openFind)}
 				{@render menuRow('edit', 'Rename', startRename)}
 				{#if !isActiveSubagent}
@@ -1125,8 +1198,13 @@
 					{@render menuRow('flag', threadGoal ? 'Open goal' : 'Give it a goal', openThreadGoal)}
 				{/if}
 				{@render menuRow('link', 'Copy link', copyLink)}
+				{@render branchRows()}
 				{#if activeCheckoutPath}
-					{@render menuRow('copy', 'Copy checkout path', copyCheckoutPath)}
+					{@render sheetRow('folder', 'Copy checkout path', copyCheckoutPath, {
+						detail: formatRepoBreadcrumb(activeCheckoutPath),
+						wrap: true,
+						testid: 'mob-checkout'
+					})}
 				{/if}
 				{@render menuRule()}
 				{@render menuRow('trash', 'Delete', requestDeleteThread, { danger: true })}
@@ -1144,7 +1222,7 @@
 		</div>
 	</BottomSheet>
 {:else}
-	<header class="top-header">
+	<header class="top-header" class:is-bare={noMachines}>
 		<div class="top-left">
 			{#if !workspaceStore.railOpen}
 				<button
@@ -1215,7 +1293,7 @@
 					<span class="slash" aria-hidden="true">/</span>
 				{/if}
 
-				{#if leadGoal && !goalsOpen}
+				{#if leadGoal && !pageOpen}
 					<!-- A goal's page sits under the list of all goals. -->
 					<button type="button" class="crumb-btn ws-interactive" data-testid="goals-crumb" onclick={openAllGoals}>
 						Goals
@@ -1250,8 +1328,9 @@
 			{/if}
 		</div>
 
-		{#if thread && !isDraft && !goalsOpen}
+		{#if thread && !isDraft && !pageOpen}
 			<div class="top-right">
+				<BranchCue {thread} />
 				<button
 					type="button"
 					class="ws-head-btn ws-interactive"
@@ -1346,6 +1425,10 @@
 		flex: none;
 		min-width: 0;
 		z-index: 25;
+	}
+	/* Nothing to name: no rule under an empty bar, so the start screen is one surface. */
+	.top-header.is-bare {
+		border-bottom-color: transparent;
 	}
 	.title-block {
 		display: contents;
@@ -1609,6 +1692,13 @@
 
 	.mob-header--inbox {
 		padding: 0 10px 0 16px;
+	}
+
+	.mob-header--bare {
+		border-bottom-color: transparent;
+		background: var(--ws-canvas-bg);
+		backdrop-filter: none;
+		-webkit-backdrop-filter: none;
 	}
 
 	.mob-inbox-title {
@@ -1885,6 +1975,12 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	/* The whole name is the point of the row, so a long one takes more lines. */
+	.mob-sheet-detail.is-wrap {
+		overflow-wrap: anywhere;
+		text-align: right;
+		white-space: normal;
 	}
 	.mob-sheet-check {
 		display: inline-flex;

@@ -1487,24 +1487,39 @@
 					<div class="mi-prefs-body">
 						<div class="mi-kv-row mi-kv-switch-row">
 							<span class="mi-switch-copy">
-								<span class="mi-kv-k mi-kv-k--ink">Notify when away</span>
-								<span class="mi-kv-hint">Ping when finished or waiting</span>
+								<span class="mi-kv-k mi-kv-k--ink">Notifications</span>
+								<span class="mi-kv-hint">When an agent finishes or needs you</span>
 								{#if workspaceStore.notifyChannelsConfigured === false}
-									<!-- eslint-disable svelte/no-navigation-without-resolve -- notifications settings page outside workspace -->
-									<a
-										class="mi-link mi-notify-link"
-										href="/settings/notifications"
-										target="_blank"
-										rel="noopener noreferrer"
-									>
-										Set up channels ↗
-									</a>
-									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+									{#if workspaceHost.kind !== 'desktop' && !workspaceHost.capabilities.externalLinks && workspaceStore.health?.mode !== 'local'}
+										<a
+											class="mi-link mi-notify-link"
+											href={resolve('/settings/notifications')}
+											target="_blank"
+											rel="noopener noreferrer"
+										>
+											Set up channels ↗
+										</a>
+									{:else}
+										<!-- eslint-disable svelte/no-navigation-without-resolve -- external hosted dashboard URL -->
+										<a
+											class="mi-link mi-notify-link"
+											href={hostedDashboardUrl('/settings/notifications')}
+											target="_blank"
+											rel="noopener noreferrer"
+											onclick={(e) => {
+												e.preventDefault();
+												void workspaceHost.openExternal(hostedDashboardUrl('/settings/notifications'));
+											}}
+										>
+											Set up channels ↗
+										</a>
+										<!-- eslint-enable svelte/no-navigation-without-resolve -->
+									{/if}
 								{/if}
 							</span>
 							<ToggleSwitch
 								checked={workspaceStore.notifyWhenAway}
-								ariaLabel="Notify when away"
+								ariaLabel="Notifications"
 								disabled={busyNotify}
 								onchange={() => void toggleNotifyWhenAway()}
 							/>

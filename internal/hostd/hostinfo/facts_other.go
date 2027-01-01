@@ -11,3 +11,6 @@ func platformCPUModel() string {
 func platformMacModel() string {
 	return ""
 }
+
+// MacOSMajorVersion returns 0 on non-macOS hosts.
+func MacOSMajorVersion() int { return 0 }

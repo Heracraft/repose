@@ -18,8 +18,6 @@ import (
 
 const (
 	notifyTurnMinDuration = 15 * time.Second
-	presenceCheckTimeout  = 2 * time.Second
-	presenceCacheTTL      = 30 * time.Second
 	notifyRateLimitWindow = 60 * time.Second
 	notifyExecTimeout     = 5 * time.Second
 	notifyRateMapMaxAge   = 10 * time.Minute
@@ -29,22 +27,18 @@ type persistedWorkspacePrefs struct {
 	Machines map[string]MachinePreferences `json:"machines"`
 }
 
-// WorkspaceNotifier gates and dispatches privacy-safe away notifications via
-// `repose-presence` and `repose-notify`. It never includes prompts, commands,
-// terminal output, file paths, or secrets in notification arguments.
+// WorkspaceNotifier gates and dispatches privacy-safe notifications via
+// `repose-notify`. It never includes prompts, commands, terminal output,
+// file paths, or secrets in notification arguments.
 type WorkspaceNotifier struct {
 	prefsPath            string
 	nowFn                func() time.Time
-	presenceFn           func(ctx context.Context) (string, error)
 	notifyFn             func(ctx context.Context, args []string) error
 	channelsConfiguredFn func() bool
 
 	mu              sync.Mutex
 	prefs           map[string]MachinePreferences
 	prefsExtra      *keepjson.Extra // what a newer daemon wrote there and this one does not know
-	cachedPresence  string
-	cachedAt        time.Time
-	hasPresence     bool
 	lastSentByKey   map[string]time.Time
 	lastRateCleanup time.Time
 }
@@ -65,7 +59,6 @@ func NewWorkspaceNotifier(prefsPath string) *WorkspaceNotifier {
 	n := &WorkspaceNotifier{
 		prefsPath:     strings.TrimSpace(prefsPath),
 		nowFn:         time.Now,
-		presenceFn:    defaultPresenceCheck,
 		notifyFn:      defaultNotifyExec,
 		prefs:         make(map[string]MachinePreferences),
 		lastSentByKey: make(map[string]time.Time),
@@ -76,14 +69,43 @@ func NewWorkspaceNotifier(prefsPath string) *WorkspaceNotifier {
 	return n
 }
 
+// DefaultForAgent returns the user's saved Workspace model and effort default
+// for agent, checking per-agent AgentDefaults first and falling back to the
+// top-level DefaultAgent/DefaultModel pair (DECISIONS I-2813).
+func (p MachinePreferences) DefaultForAgent(agent AgentKind) (string, EffortLevel, bool) {
+	if agent == "" {
+		return "", "", false
+	}
+	if ent, ok := p.AgentDefaults[agent]; ok && strings.TrimSpace(ent.Model) != "" {
+		return strings.TrimSpace(ent.Model), normalizeEffort(ent.Effort), true
+	}
+	if p.DefaultAgent == agent && strings.TrimSpace(p.DefaultModel) != "" {
+		return strings.TrimSpace(p.DefaultModel), normalizeEffort(p.DefaultEffort), true
+	}
+	return "", "", false
+}
+
+func cloneAgentDefaults(in map[AgentKind]AgentModelDefault) map[AgentKind]AgentModelDefault {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[AgentKind]AgentModelDefault, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 // GetPreferences returns the stored preferences for machine (default NotifyWhenAway=false).
 func (n *WorkspaceNotifier) GetPreferences(machine string) MachinePreferences {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.prefs[machine]
+	p := n.prefs[machine]
+	p.AgentDefaults = cloneAgentDefaults(p.AgentDefaults)
+	return p
 }
 
-// NotifyWhenAway reports whether away notifications are enabled for machine.
+// NotifyWhenAway reports whether notifications are enabled for machine.
 func (n *WorkspaceNotifier) NotifyWhenAway(machine string) bool {
 	return n.GetPreferences(machine).NotifyWhenAway
 }
@@ -134,6 +156,7 @@ func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePrefe
 
 	prev, hadPrev := n.prefs[machine]
 	p := prev
+	p.AgentDefaults = cloneAgentDefaults(prev.AgentDefaults)
 	changed := false
 
 	if patch.NotifyWhenAway != nil {
@@ -189,9 +212,62 @@ func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePrefe
 			changed = true
 		}
 	}
+	explicitAgents := make(map[AgentKind]bool, len(patch.AgentDefaults))
+	for rawAgent, rawEnt := range patch.AgentDefaults {
+		ag := AgentKind(strings.ToLower(strings.TrimSpace(string(rawAgent))))
+		if !isValidAgentKind(ag) {
+			return MachinePreferences{}, fmt.Errorf("invalid agent_defaults key %q", rawAgent)
+		}
+		explicitAgents[ag] = true
+		model := strings.TrimSpace(rawEnt.Model)
+		if model == "" {
+			if _, exists := p.AgentDefaults[ag]; exists {
+				delete(p.AgentDefaults, ag)
+				changed = true
+			}
+			continue
+		}
+		if !isSafeModelArg(model) {
+			return MachinePreferences{}, fmt.Errorf("invalid agent_defaults model for %s", ag)
+		}
+		var eff EffortLevel
+		if rawEff := strings.TrimSpace(string(rawEnt.Effort)); rawEff != "" {
+			eff = normalizeEffort(rawEnt.Effort)
+			if eff == EffortNone {
+				return MachinePreferences{}, fmt.Errorf("invalid agent_defaults effort %q", rawEnt.Effort)
+			}
+		}
+		ent := AgentModelDefault{Model: model, Effort: eff}
+		if cur, exists := p.AgentDefaults[ag]; !exists || cur != ent {
+			if p.AgentDefaults == nil {
+				p.AgentDefaults = make(map[AgentKind]AgentModelDefault)
+			}
+			p.AgentDefaults[ag] = ent
+			changed = true
+		}
+	}
+	// Keep per-agent defaults in sync when callers update the legacy top-level
+	// default_agent/default_model/default_effort pair so switching between
+	// harnesses preserves each harness's chosen Workspace default (I-2813).
+	if (patch.DefaultAgent != nil || patch.DefaultModel != nil || patch.DefaultEffort != nil) &&
+		p.DefaultAgent != "" && p.DefaultModel != "" && !explicitAgents[p.DefaultAgent] {
+		ent := AgentModelDefault{Model: p.DefaultModel, Effort: p.DefaultEffort}
+		if cur, exists := p.AgentDefaults[p.DefaultAgent]; !exists || cur != ent {
+			if p.AgentDefaults == nil {
+				p.AgentDefaults = make(map[AgentKind]AgentModelDefault)
+			}
+			p.AgentDefaults[p.DefaultAgent] = ent
+			changed = true
+		}
+	}
+	if len(p.AgentDefaults) == 0 {
+		p.AgentDefaults = nil
+	}
 
 	if !changed {
-		return p, nil
+		ret := p
+		ret.AgentDefaults = cloneAgentDefaults(p.AgentDefaults)
+		return ret, nil
 	}
 
 	n.prefs[machine] = p
@@ -202,15 +278,19 @@ func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePrefe
 			} else {
 				delete(n.prefs, machine)
 			}
-			return prev, err
+			ret := prev
+			ret.AgentDefaults = cloneAgentDefaults(prev.AgentDefaults)
+			return ret, err
 		}
 	}
-	return p, nil
+	ret := p
+	ret.AgentDefaults = cloneAgentDefaults(p.AgentDefaults)
+	return ret, nil
 }
 
-// NotifyTurnDone sends an away notification when a turn finishes after at least 15s.
+// NotifyTurnDone sends a notification when a turn finishes after at least 15s.
 // It returns (true, nil) when a notification was dispatched, or (false, nil) when
-// suppressed by preference, duration, presence, or rate-limit rules.
+// suppressed by preference, duration, or rate-limit rules.
 func (n *WorkspaceNotifier) NotifyTurnDone(ctx context.Context, machine, threadID string, dur time.Duration) (bool, error) {
 	if dur < notifyTurnMinDuration {
 		return false, nil
@@ -223,7 +303,7 @@ func (n *WorkspaceNotifier) NotifyTurnDone(ctx context.Context, machine, threadI
 	return n.dispatchIfEligible(ctx, machine, threadID, []string{"--done", msg})
 }
 
-// NotifyTurnFailed sends an away notification when a run ended on an error and
+// NotifyTurnFailed sends a notification when a run ended on an error and
 // left something for the person to pick up.
 func (n *WorkspaceNotifier) NotifyTurnFailed(ctx context.Context, machine, threadID string) (bool, error) {
 	safeMachine := sanitizeNotifyMachine(machine)
@@ -248,7 +328,7 @@ func (n *WorkspaceNotifier) NotifyGoal(ctx context.Context, machine, lead string
 	return n.dispatchIfEligible(ctx, machine, "goal stopped "+lead, []string{fmt.Sprintf("Repose Workspace: a goal on %s stopped with steps open", safeMachine)})
 }
 
-// NotifyUsageLimit sends an away notification when an account ran out. It names
+// NotifyUsageLimit sends a notification when an account ran out. It names
 // the agent, the limit and the wait: a server does not know the person's clock.
 func (n *WorkspaceNotifier) NotifyUsageLimit(ctx context.Context, machine string, hold UsageHold) (bool, error) {
 	safeMachine := sanitizeNotifyMachine(machine)
@@ -290,7 +370,7 @@ func roughDuration(d time.Duration) string {
 	return unit(big, bigName) + " " + unit(small, smallName)
 }
 
-// NotifyApprovalNeeded sends an away notification when a thread pauses for approval.
+// NotifyApprovalNeeded sends a notification when a thread pauses for approval.
 // Zero tenant content (prompts, commands, secrets, or arbitrary kind text) is ever passed.
 func (n *WorkspaceNotifier) NotifyApprovalNeeded(ctx context.Context, machine, threadID, kind string) (bool, error) {
 	_ = kind // Never interpolate caller-supplied kind text into notifications.
@@ -304,9 +384,6 @@ func (n *WorkspaceNotifier) NotifyApprovalNeeded(ctx context.Context, machine, t
 
 func (n *WorkspaceNotifier) dispatchIfEligible(ctx context.Context, machine, threadID string, args []string) (bool, error) {
 	if !n.NotifyWhenAway(machine) {
-		return false, nil
-	}
-	if !n.isAway(ctx) {
 		return false, nil
 	}
 
@@ -336,44 +413,6 @@ func (n *WorkspaceNotifier) dispatchIfEligible(ctx context.Context, machine, thr
 		return false, err
 	}
 	return true, nil
-}
-
-func (n *WorkspaceNotifier) isAway(ctx context.Context) bool {
-	now := n.now()
-
-	n.mu.Lock()
-	if n.hasPresence && now.Sub(n.cachedAt) < presenceCacheTTL {
-		away := n.cachedPresence == "away"
-		n.mu.Unlock()
-		return away
-	}
-	presenceFn := n.presenceFn
-	n.mu.Unlock()
-
-	if presenceFn == nil {
-		return false
-	}
-
-	pctx, cancel := context.WithTimeout(ctx, presenceCheckTimeout)
-	defer cancel()
-
-	status, err := presenceFn(pctx)
-	normalized := strings.ToLower(strings.TrimSpace(status))
-	if err != nil {
-		// Fail closed (treat as not away) so transient presence failures never spam.
-		return false
-	}
-	if normalized != "away" && normalized != "attached" {
-		normalized = "attached"
-	}
-
-	n.mu.Lock()
-	n.cachedPresence = normalized
-	n.cachedAt = n.now()
-	n.hasPresence = true
-	n.mu.Unlock()
-
-	return normalized == "away"
 }
 
 func (n *WorkspaceNotifier) pruneRateMapLocked(now time.Time) {
@@ -419,6 +458,36 @@ func (n *WorkspaceNotifier) loadPrefsLocked() {
 			p.DefaultModel = ""
 		}
 		p.DefaultEffort = normalizeEffort(p.DefaultEffort)
+		if len(p.AgentDefaults) > 0 {
+			clean := make(map[AgentKind]AgentModelDefault, len(p.AgentDefaults))
+			for rawAg, ent := range p.AgentDefaults {
+				ag := AgentKind(strings.ToLower(strings.TrimSpace(string(rawAg))))
+				m := strings.TrimSpace(ent.Model)
+				if !isValidAgentKind(ag) || m == "" || !isSafeModelArg(m) {
+					continue
+				}
+				clean[ag] = AgentModelDefault{
+					Model:  m,
+					Effort: normalizeEffort(ent.Effort),
+				}
+			}
+			if len(clean) > 0 {
+				p.AgentDefaults = clean
+			} else {
+				p.AgentDefaults = nil
+			}
+		}
+		if p.DefaultAgent != "" && p.DefaultModel != "" {
+			if p.AgentDefaults == nil {
+				p.AgentDefaults = make(map[AgentKind]AgentModelDefault)
+			}
+			if _, ok := p.AgentDefaults[p.DefaultAgent]; !ok {
+				p.AgentDefaults[p.DefaultAgent] = AgentModelDefault{
+					Model:  p.DefaultModel,
+					Effort: p.DefaultEffort,
+				}
+			}
+		}
 		if v := p.UsageReserve; v != 10 && v != 20 && v != 30 {
 			p.UsageReserve = 0
 		}
@@ -457,14 +526,6 @@ func sanitizeNotifyMachine(machine string) string {
 		return ""
 	}
 	return machine
-}
-
-func defaultPresenceCheck(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, "repose-presence").Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
 }
 
 func defaultNotifyExec(ctx context.Context, args []string) error {

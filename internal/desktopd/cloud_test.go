@@ -2385,6 +2385,98 @@ func TestTryProxySSHWorkspaceSSEMidStreamReadErrorInvalidatesTunnel(t *testing.T
 	t.Fatalf("expected mid-stream SSH SSE read error to invalidate cached tunnel (stillWarm=%v cancelCalls=%d)", stillWarm, cancelCalls.Load())
 }
 
+func TestCloudSSHWorkspaceSSEIdleWatchdogInvalidatesStalledTunnel(t *testing.T) {
+	apiTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"p1","slug":"kanali","state":"running","size":"small"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiTS.Close()
+
+	unblockUpstream := make(chan struct{})
+	defer close(unblockUpstream)
+
+	guestMux := http.NewServeMux()
+	guestMux.HandleFunc("/api/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	guestMux.HandleFunc("/api/v1/events/stream", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ": connected\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		// Stall silently with no further frames or keepalives.
+		select {
+		case <-r.Context().Done():
+		case <-unblockUpstream:
+		}
+	})
+
+	var cancelCalls atomic.Int32
+	_, cb, info, base := newHookedCloudServer(t, apiTS.URL+"/v1", func(cb *cloudBackend) {
+		cb.sseIdleReadTimeout = 120 * time.Millisecond
+		cb.ensureSSHFn = func(context.Context, *cli.Env, *cli.Project) (cli.SSHTarget, error) {
+			return cli.HostSSHTarget("kanali"), nil
+		}
+		cb.sshMasterPIDFn = func(context.Context, cli.SSHTarget) int { return 9002 }
+		cb.checkSSHMasterFn = func(context.Context, cli.SSHTarget, time.Duration) (int, bool) { return 9002, true }
+		cb.forwardUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+			startMockUnixWorkspaceServer(t, localSock, guestMux)
+			return nil
+		}
+		cb.cancelUnixSockFn = func(_ context.Context, _ cli.SSHTarget, localSock, _ string) error {
+			cancelCalls.Add(1)
+			_ = os.Remove(localSock)
+			return nil
+		}
+	})
+
+	p, err := cb.resolveProject(context.Background(), "kanali")
+	if err != nil {
+		t.Fatalf("resolveProject: %v", err)
+	}
+	if _, err := cb.acquireWorkspaceTunnel(context.Background(), p); err != nil {
+		t.Fatalf("acquireWorkspaceTunnel: %v", err)
+	}
+
+	sseResp := authedReq(t, http.MethodGet, base+"/desktop/v1/machines/kanali/workspace/api/v1/events/stream", info.Token, nil)
+	doneRead := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(sseResp.Body)
+		_ = sseResp.Body.Close()
+		doneRead <- string(b)
+	}()
+
+	select {
+	case body := <-doneRead:
+		if sseResp.StatusCode != http.StatusOK || !strings.Contains(body, ": connected") {
+			t.Fatalf("unexpected SSE body: %d %q", sseResp.StatusCode, body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled SSH SSE stream did not terminate after sseIdleReadTimeout")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cb.mu.RLock()
+		rt := cb.runtimes["kanali"]
+		cleared := rt == nil || rt.wsTunnel == nil
+		cb.mu.RUnlock()
+		if cleared && cancelCalls.Load() >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected stalled SSH SSE idle watchdog to invalidate cached tunnel (cancelCalls=%d)", cancelCalls.Load())
+}
+
 func TestProxyWorkspaceStripsUpstreamCORSAndPreservesBinaryHeaders(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	projectsJSON := `[{"id":"p-kanali","slug":"kanali","name":"kanali","state":"running","class":"large","created_at":"` + now + `"}]`

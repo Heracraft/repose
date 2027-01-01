@@ -6,7 +6,7 @@
 		restingSearchNote,
 		searchAllThreads
 	} from '$lib/workspace/crossThreadSearch';
-	import { formatShortcut } from '$lib/workspace/shortcuts';
+	import { shortcutPrefs } from '$lib/workspace/shortcutPrefs.svelte';
 	import { formatRelativeShort } from '$lib/workspace/sidebarOrg';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import {
@@ -394,7 +394,9 @@
 					</button>
 					<button type="button" class="tsb-text-btn ws-interactive" onclick={() => setMode('all')}>
 						All threads
-						<kbd class="ws-kbd">{formatShortcut('⌘⇧F')}</kbd>
+						{#if shortcutPrefs.formatPrimary('search-all')}
+							<kbd class="ws-kbd">{shortcutPrefs.formatPrimary('search-all')}</kbd>
+						{/if}
 					</button>
 				{:else if hasThread}
 					<button
@@ -403,7 +405,9 @@
 						onclick={() => setMode('thread')}
 					>
 						This thread
-						<kbd class="ws-kbd">{formatShortcut('⌘F')}</kbd>
+						{#if shortcutPrefs.formatPrimary('find')}
+							<kbd class="ws-kbd">{shortcutPrefs.formatPrimary('find')}</kbd>
+						{/if}
 					</button>
 				{/if}
 			</div>
@@ -436,7 +440,9 @@
 			<div class="tsb-drawer-row tsb-escalate">
 				<button type="button" class="tsb-text-btn ws-interactive" onclick={() => setMode('all')}>
 					Search all threads
-					<kbd class="ws-kbd">{formatShortcut('⌘⇧F')}</kbd>
+					{#if shortcutPrefs.formatPrimary('search-all')}
+						<kbd class="ws-kbd">{shortcutPrefs.formatPrimary('search-all')}</kbd>
+					{/if}
 				</button>
 			</div>
 		{/if}

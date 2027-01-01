@@ -179,6 +179,7 @@ type ThreadRunner struct {
 	onAgentTurnLogin        func(agent AgentKind, notLoggedIn bool)
 	onTurnFailed            func(machine, threadID string)
 	waitAtLimit             func(machine string) bool                 // the machine's preference; nil means threads go on
+	prefsLookup             func(machine string) MachinePreferences   // saved per-machine/per-agent model defaults (I-2813)
 	holdTries               map[string]int                            // threadKey -> times in a row the thread went on by itself
 	holdStarted             map[string]time.Time                      // account -> when a held thread of it last started
 	accounts                map[string]accountReport                  // account -> its usage as the agent last said
@@ -879,6 +880,22 @@ func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string
 		return r.models.DefaultModel(ctx, agent)
 	}
 	return defaultModelForAgent(agent)
+}
+
+func (r *ThreadRunner) defaultModelForMachine(ctx context.Context, machine string, agent AgentKind) string {
+	if r != nil && r.prefsLookup != nil && machine != "" {
+		prefs := r.prefsLookup(machine)
+		if _, _, ok := prefs.DefaultForAgent(agent); ok {
+			var snap []AgentOption
+			if r.models != nil {
+				snap = r.models.AgentsForResolve(ctx, agent)
+			}
+			if m, _, valid := resolveEffectiveDefaultForAgent(snap, prefs, agent, ""); valid && m != "" {
+				return m
+			}
+		}
+	}
+	return r.defaultModel(ctx, agent)
 }
 
 func (r *ThreadRunner) discoverWorktreesCached(ctx context.Context, repoRoot string) []Worktree {
@@ -2632,7 +2649,7 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	}
 	model := req.Model
 	if model == "" {
-		model = r.defaultModel(ctx, agent)
+		model = r.defaultModelForMachine(ctx, machine, agent)
 	}
 	effort := normalizeEffort(req.Effort)
 	access := req.AccessMode

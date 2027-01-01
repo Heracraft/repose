@@ -564,3 +564,64 @@ func TestBillingAnnualAndLegacyHTTP(t *testing.T) {
 		t.Fatalf("schedule annual->monthly: %d %s", r.status, r.raw)
 	}
 }
+
+// TestBillingSwitchOwnAndHosted verifies POST /billing/plan in both directions
+// between Own hardware and hosted plans (DECISIONS I-2774).
+func TestBillingSwitchOwnAndHosted(t *testing.T) {
+	f := newFakePolar(t)
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		cfg := f.cfg
+		cfg.ProductOwn = "prod_own_test"
+		p := billing.NewPolar(cfg, d.Log)
+		seats := &billing.SubscriptionSeats{Pool: d.Pool, Total: 30}
+		overage := billing.NewOverage(d.Pool, p, cfg, d.Engine, d.Metrics, d.Log)
+		d.Billing = billing.NewService(d.Pool, p, cfg, seats, overage, d.Log)
+		d.Webhooks = billing.NewWebhooks(d.Pool, cfg, d.Metrics, d.Log)
+		d.Webhooks.Stop = d.Engine
+		d.Gate = billing.NewGate(d.Pool, cfg, d.Metrics, d.Log)
+	})
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-own-sw", "ownsw")
+	e.subscribe(t, "sub-own-sw", "")
+	var uid string
+	if err := e.h.Pool.QueryRow(ctx, "select id from users where logto_sub = 'sub-own-sw'").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	subID := f.addSubscription(uid, "cus_own_sw", "prod_own_test", "active")
+	sd := f.subData(subID, uid, "cus_own_sw", "prod_own_test", "active")
+	sd["amount"] = 1000
+	sd["recurring_interval"] = "month"
+	evID, body := f.event("subscription.active", sd)
+	if r := e.doRaw(t, "POST", "/billing/webhook", body, f.sign(evID, body)); r.status != 200 {
+		t.Fatalf("own webhook: %d %s", r.status, r.raw)
+	}
+
+	// Upgrade Own -> Solo immediately.
+	r := e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "solo"})
+	if r.status != 200 || r.body["plan"] != "solo" || r.body["billing_interval"] != "month" || r.body["scheduled_plan"] != nil {
+		t.Fatalf("own->solo: %d %s", r.status, r.raw)
+	}
+	// Schedule Solo -> Own at renewal.
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "own"})
+	if r.status != 200 || r.body["plan"] != "solo" || r.body["scheduled_plan"] != "own" || r.body["scheduled_interval"] != "month" {
+		t.Fatalf("solo->own: %d %s", r.status, r.raw)
+	}
+	// Undo scheduled Own downgrade by choosing Solo again.
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "solo"})
+	if r.status != 200 || r.body["plan"] != "solo" || r.body["scheduled_plan"] != nil {
+		t.Fatalf("undo solo->own: %d %s", r.status, r.raw)
+	}
+	// Switch Solo to annual, then schedule Solo Annual -> Own (omitted interval defaults to month).
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "solo", "interval": "year"})
+	if r.status != 200 || r.body["billing_interval"] != "year" {
+		t.Fatalf("solo->annual: %d %s", r.status, r.raw)
+	}
+	// Explicit annual Own hardware is still refused with 400.
+	if r := e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "own", "interval": "year"}); r.status != 400 {
+		t.Fatalf("own annual should be 400: %d %s", r.status, r.raw)
+	}
+	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "own"})
+	if r.status != 200 || r.body["billing_interval"] != "year" || r.body["scheduled_plan"] != "own" || r.body["scheduled_interval"] != "month" {
+		t.Fatalf("solo annual->own: %d %s", r.status, r.raw)
+	}
+}

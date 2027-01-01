@@ -375,4 +375,33 @@ describe('WorkspaceStore default model persistence', () => {
 		expect(healed?.degraded).toBeFalsy();
 		store.dispose();
 	});
+
+	it('uses saved per-agent agent_defaults when falling back to another installed agent', async () => {
+		mockLocalFetch({
+			agentsByMachine: {
+				'local-box': [
+					SAMPLE_AGENTS[0], // claude installed (default claude-sonnet-5-5, has claude-opus-5-5)
+					{ ...SAMPLE_AGENTS[1], installed: false } // agy unavailable
+				]
+			},
+			prefsByMachine: {
+				'local-box': {
+					notify_when_away: false,
+					default_agent: 'agy',
+					default_model: 'gemini-4-neon-high',
+					agent_defaults: {
+						claude: { model: 'claude-opus-5-5', effort: 'high' },
+						agy: { model: 'gemini-4-neon-high', effort: 'high' }
+					}
+				}
+			}
+		});
+
+		const store = new WorkspaceStore();
+		await store.init();
+
+		expect(store.draftAgent).toBe('claude');
+		expect(store.draftModel).toBe('claude-opus-5-5');
+		store.dispose();
+	});
 });

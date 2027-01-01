@@ -12,6 +12,7 @@
 		label,
 		openLabel,
 		meta,
+		testid,
 		class: klass = '',
 		children
 	}: {
@@ -21,6 +22,8 @@
 		openLabel?: string;
 		/** Optional muted count or hint shown beside the label. */
 		meta?: string;
+		/** `data-testid` of the trigger button. */
+		testid?: string;
 		class?: string;
 		children: Snippet;
 	} = $props();
@@ -34,6 +37,7 @@
 		class="hk-disc-btn"
 		aria-expanded={open}
 		aria-controls={panelId}
+		data-testid={testid}
 		onclick={() => (open = !open)}
 	>
 		<svg

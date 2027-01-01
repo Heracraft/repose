@@ -62,12 +62,19 @@ export interface Machine {
 	active_threads: number;
 }
 
+export interface AgentModelDefault {
+	model: string;
+	effort?: EffortLevel | '';
+}
+
 export interface MachinePreferences {
 	notify_when_away: boolean;
 	notify_channels_configured?: boolean;
 	default_agent?: AgentKind | '';
 	default_model?: string;
 	default_effort?: EffortLevel | '';
+	/** Per-agent saved Workspace defaults so switching harnesses preserves each harness's chosen model (I-2813). */
+	agent_defaults?: Partial<Record<AgentKind, AgentModelDefault>>;
 	/** Threads a usage limit stopped wait for the person. Absent from an older daemon. */
 	wait_at_limit?: boolean;
 	/** Percent of each account's limit that goals leave for the person: 0, 10, 20 or 30. */
@@ -133,6 +140,25 @@ export type BatchThreadAction = 'settle' | 'reopen' | 'delete';
 export interface BatchThreadsResponse {
 	succeeded: string[];
 	failed?: Array<{ id: string; error: string }>;
+}
+
+/** POST /machines/{m}/threads/suggest-done: a model reads open threads and names the finished ones. */
+export interface SuggestDoneRequest {
+	active_thread_id?: string;
+	candidate_ids?: string[];
+}
+
+export interface SuggestDoneItem {
+	id: string;
+	reason: string;
+}
+
+export interface SuggestDoneResponse {
+	suggestions: SuggestDoneItem[];
+	scanned: number;
+	model?: string;
+	agent?: string;
+	duration_ms?: number;
 }
 
 /** docs/interfaces/workspace-goals.md (DECISIONS I-2650). */
@@ -920,6 +946,12 @@ export interface AgentModelOption {
 	supports_images?: boolean;
 }
 
+export interface VersionGatedModel {
+	id: string;
+	label?: string;
+	min_version: string;
+}
+
 export interface AgentOption {
 	kind: AgentKind;
 	label: string;
@@ -927,6 +959,8 @@ export interface AgentOption {
 	degraded?: boolean;
 	models: AgentModelOption[];
 	default_model: string;
+	installed_version?: string;
+	version_gated?: VersionGatedModel[];
 }
 
 // ---------- Agent logins (docs/interfaces/workspace-agent-logins.md, I-2610) ----------
@@ -1478,30 +1512,6 @@ export interface GitBranchesResponse {
 	branches: GitBranchInfo[];
 	worktrees: Worktree[];
 	pr?: GitPRInfo;
-}
-
-export interface CreateWorktreeRequest {
-	branch?: string;
-	base_branch?: string;
-	from_remote?: boolean;
-	path?: string;
-}
-
-export interface CreateWorktreeResponse {
-	worktree: Worktree;
-	worktrees: Worktree[];
-}
-
-export interface CheckoutBranchRequest {
-	worktree?: string;
-	branch: string;
-	create?: boolean;
-	base_branch?: string;
-}
-
-export interface CheckoutBranchResponse {
-	branch: string;
-	worktree: string;
 }
 
 export type GitShipAction =

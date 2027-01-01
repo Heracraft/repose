@@ -80,7 +80,8 @@ vi.mock('svelte-sonner', () => {
 
 import { toast } from 'svelte-sonner';
 import * as api from './api';
-import { inboxBulkSelect } from './bulkSelect.svelte';
+import { forgetSuggestDoneSupport, inboxBulkSelect } from './bulkSelect.svelte';
+import { contextMenuStore, type ContextMenuItem } from './contextMenu.svelte';
 import LeftRail from './components/shell/LeftRail.svelte';
 import MobileInboxView from './components/shell/MobileInboxView.svelte';
 import type { SidebarOrgState } from './sidebarOrg';
@@ -249,6 +250,33 @@ function barAction(target: HTMLElement, action: string): HTMLButtonElement {
 	return btn!;
 }
 
+function pickButton(target: HTMLElement): HTMLButtonElement {
+	const btn = target.querySelector<HTMLButtonElement>('[data-testid="ws-bulk-pick"]');
+	expect(btn, 'Pick button').not.toBeNull();
+	return btn!;
+}
+
+/** The rows of the Pick menu, by id. Opens the menu when it is closed. */
+function pickMenu(target: HTMLElement): Map<string, ContextMenuItem> {
+	if (!contextMenuStore.isOpen) {
+		pickButton(target).click();
+		flushSync();
+	}
+	expect(contextMenuStore.state?.label).toBe('Pick threads');
+	const rows = new Map<string, ContextMenuItem>();
+	for (const entry of contextMenuStore.state!.entries) {
+		if (entry.type === 'item' && entry.id) rows.set(entry.id, entry);
+	}
+	return rows;
+}
+
+function choose(target: HTMLElement, id: string): void {
+	const item = pickMenu(target).get(id);
+	expect(item, `Pick row ${id}`).toBeDefined();
+	contextMenuStore.activate(item!);
+	flushSync();
+}
+
 function escape(): void {
 	window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
 	flushSync();
@@ -261,7 +289,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	contextMenuStore.close();
 	forgetDaemon();
+	forgetSuggestDoneSupport();
 	document.body.innerHTML = '';
 });
 
@@ -315,8 +345,7 @@ describe('LeftRail Select mode', () => {
 			expect(pressedIds(target)).toEqual(['a', 'b', 'c']);
 			expect(mockStore.selectThread).not.toHaveBeenCalled();
 
-			target.querySelector<HTMLButtonElement>('[data-sweep="clear"]')!.click();
-			flushSync();
+			choose(target, 'pick-clear');
 			expect(pressedIds(target)).toEqual([]);
 
 			// A toggled row becomes the anchor; Shift extends from it, upward as well.
@@ -407,24 +436,24 @@ describe('LeftRail Select mode', () => {
 		const { target, cleanup } = mountInHk(LeftRail);
 		try {
 			click(row(target, 'e'), { ctrlKey: true });
-			const pill = target.querySelector<HTMLButtonElement>('[data-sweep="idle"]')!;
-			expect(pill.querySelector('.ws-bulk-pill-count')?.textContent).toBe('(2)');
-			expect(pill.getAttribute('aria-pressed')).toBe('false');
+			const idle = pickMenu(target).get('pick-idle')!;
+			expect(idle.detail).toBe('2');
+			expect(idle.checked).toBe(false);
+			contextMenuStore.close();
 
-			pill.click();
-			flushSync();
+			choose(target, 'pick-idle');
 			expect(pressedIds(target).sort()).toEqual(['b', 'e', 'g']);
-			expect(pill.getAttribute('aria-pressed')).toBe('true');
+			expect(pickMenu(target).get('pick-idle')!.checked).toBe(true);
+			contextMenuStore.close();
 			expect(mockStore.batchThreads).not.toHaveBeenCalled();
 
 			// Uncheck a keeper, then the sweep is no longer complete.
 			click(row(target, 'g'));
-			expect(pill.getAttribute('aria-pressed')).toBe('false');
+			expect(pickMenu(target).get('pick-idle')!.checked).toBe(false);
+			contextMenuStore.close();
 
-			pill.click();
-			flushSync();
-			pill.click();
-			flushSync();
+			choose(target, 'pick-idle');
+			choose(target, 'pick-idle');
 			expect(pressedIds(target)).toEqual(['e']);
 		} finally {
 			cleanup();
@@ -435,9 +464,10 @@ describe('LeftRail Select mode', () => {
 		const { target, cleanup } = mountInHk(LeftRail);
 		try {
 			click(row(target, 'b'), { ctrlKey: true });
-			expect(target.querySelector('[data-sweep="idle"]')).toBeNull();
-			expect(target.querySelector('[data-sweep="done"]')).toBeNull();
-			expect(target.querySelector('[data-sweep="clear"]')).not.toBeNull();
+			// The strip is one row: the count, Pick and Cancel.
+			expect(strip(target)!.querySelectorAll('button')).toHaveLength(2);
+			const rows = pickMenu(target);
+			expect([...rows.keys()]).toEqual(['pick-clear']);
 		} finally {
 			cleanup();
 		}
@@ -460,8 +490,7 @@ describe('LeftRail Select mode', () => {
 				.click();
 			flushSync();
 
-			target.querySelector<HTMLButtonElement>('[data-sweep="done"]')!.click();
-			flushSync();
+			choose(target, 'pick-done');
 			expect(pressedIds(target).sort()).toEqual(['x', 'y']);
 			expect(
 				target.querySelector('[data-nav-id="shelf:settled"]')?.getAttribute('aria-expanded')
@@ -919,6 +948,223 @@ describe('LeftRail Select mode', () => {
 	});
 });
 
+describe('Suggest done', () => {
+	const realFetch = globalThis.fetch;
+
+	afterEach(() => {
+		globalThis.fetch = realFetch;
+	});
+
+	function json(status: number, body: unknown): Response {
+		return new Response(JSON.stringify(body), {
+			status,
+			headers: { 'Content-Type': 'application/json' }
+		});
+	}
+
+	type Answer = { status: number; body: unknown };
+
+	/** Lets the stubbed fetches answer and the run finish. */
+	async function settle(): Promise<void> {
+		for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+		flushSync();
+	}
+
+	/** Answers each Suggest done request in turn; `held` keeps the next one waiting until released. */
+	function stubSuggest(answers: Answer[], opts: { held?: boolean } = {}) {
+		const calls: Array<{ url: string; body: unknown; signal?: AbortSignal | null }> = [];
+		let release: () => void = () => {};
+		const gate = new Promise<void>((resolve) => (release = resolve));
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url.endsWith('/health')) return json(200, { ok: true });
+			calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined, signal: init?.signal });
+			if (opts.held) {
+				await new Promise<void>((resolve, reject) => {
+					init?.signal?.addEventListener('abort', () =>
+						reject(new DOMException('The operation was aborted.', 'AbortError'))
+					);
+					void gate.then(resolve);
+				});
+			}
+			const next = answers.shift() ?? { status: 200, body: { suggestions: [], scanned: 0 } };
+			return json(next.status, next.body);
+		}) as typeof fetch;
+		return { calls, release: () => release() };
+	}
+
+	/** Seven open threads a..g on kanali; a is open in the canvas, so six are candidates. */
+	function sevenThreads(): void {
+		mockStore.threads = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id) => makeThread(id));
+	}
+
+	function enterSelect(target: HTMLElement): void {
+		click(row(target, 'b'), { ctrlKey: true });
+		click(row(target, 'b'));
+		expect(pressedIds(target)).toEqual([]);
+	}
+
+	/** With nothing to pick, the strip shows no Pick button at all. */
+	function offersSuggest(target: HTMLElement): boolean {
+		if (!target.querySelector('[data-testid="ws-bulk-pick"]')) return false;
+		return pickMenu(target).has('pick-suggest');
+	}
+
+	function reasonOf(target: HTMLElement, id: string): string | null {
+		return row(target, id).querySelector('[data-testid="ws-bulk-reason"]')?.textContent ?? null;
+	}
+
+	it('stays out of the menu until a machine has five threads it may ask about', () => {
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			// a is open in the canvas: four candidates.
+			expect(offersSuggest(target)).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('asks about the candidates, checks the rows it names and shows each reason', async () => {
+		sevenThreads();
+		mockStore.threads[3] = makeThread('d', { pinned: true });
+		mockStore.threads[4] = makeThread('e', { status: 'working', bucket: 'active' });
+		mockStore.threads.push(makeThread('h'), makeThread('i'));
+		const stub = stubSuggest([
+			{
+				status: 200,
+				body: {
+					suggestions: [
+						{ id: 'b', reason: 'PR merged' },
+						{ id: 'c', reason: 'Tests pass' },
+						{ id: 'e', reason: 'Not a candidate' }
+					],
+					scanned: 6
+				}
+			}
+		]);
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			choose(target, 'pick-suggest');
+			await settle();
+			expect(stub.calls).toHaveLength(1);
+			expect(stub.calls[0].url).toMatch(/\/machines\/kanali\/threads\/suggest-done$/);
+			expect(stub.calls[0].body).toEqual({
+				active_thread_id: 'a',
+				candidate_ids: ['b', 'c', 'f', 'g', 'h', 'i']
+			});
+			expect(pressedIds(target).sort()).toEqual(['b', 'c']);
+			expect(reasonOf(target, 'b')).toBe('PR merged');
+			expect(reasonOf(target, 'c')).toBe('Tests pass');
+			expect(reasonOf(target, 'e')).toBeNull();
+
+			// Unchecking a row keeps its reason, so you can check it again.
+			click(row(target, 'b'));
+			expect(pressedIds(target)).toEqual(['c']);
+			expect(reasonOf(target, 'b')).toBe('PR merged');
+
+			// Another sweep or Deselect all clears the reasons.
+			choose(target, 'pick-clear');
+			expect(reasonOf(target, 'c')).toBeNull();
+			expect(mockStore.batchThreads).not.toHaveBeenCalled();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('says Checking while it waits, and Stop checking drops the answer', async () => {
+		sevenThreads();
+		const stub = stubSuggest([{ status: 200, body: { suggestions: [{ id: 'b', reason: 'x' }], scanned: 6 } }], {
+			held: true
+		});
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			choose(target, 'pick-suggest');
+			await settle();
+			const pick = pickButton(target);
+			expect(pick.getAttribute('aria-busy')).toBe('true');
+			expect(pick.querySelector('.ws-text-shimmer')).not.toBeNull();
+			expect([...pickMenu(target).keys()]).toEqual(['pick-stop']);
+
+			choose(target, 'pick-stop');
+			expect(stub.calls[0].signal?.aborted).toBe(true);
+			stub.release();
+			await settle();
+			expect(pickButton(target).hasAttribute('aria-busy')).toBe(false);
+			expect(pressedIds(target)).toEqual([]);
+			expect(reasonOf(target, 'b')).toBeNull();
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('says so in the count when nothing looks finished or the check fails', async () => {
+		sevenThreads();
+		stubSuggest([
+			{ status: 200, body: { suggestions: [], scanned: 6 } },
+			{ status: 502, body: { error: 'model failed' } }
+		]);
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			const count = () => strip(target)!.querySelector('[role="status"]')!;
+			const before = count().textContent;
+
+			choose(target, 'pick-suggest');
+			await settle();
+			const empty = count().textContent;
+			expect(empty).not.toBe(before);
+			expect(count().classList.contains('ws-bulk-count--notice')).toBe(true);
+
+			choose(target, 'pick-suggest');
+			await settle();
+			expect(count().textContent).not.toBe(empty);
+			expect(count().classList.contains('ws-bulk-count--notice')).toBe(true);
+
+			// The next action brings the count back.
+			click(row(target, 'c'));
+			expect(count().classList.contains('ws-bulk-count--notice')).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it.each([404, 405])('hides itself for the session when the daemon answers %i', async (status) => {
+		sevenThreads();
+		const stub = stubSuggest([{ status, body: { error: 'not found' } }]);
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			choose(target, 'pick-suggest');
+			await settle();
+			expect(stub.calls).toHaveLength(1);
+			expect(offersSuggest(target)).toBe(false);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it('Cancel ends the check and clears the reasons', async () => {
+		sevenThreads();
+		stubSuggest([{ status: 200, body: { suggestions: [{ id: 'b', reason: 'Done' }], scanned: 6 } }]);
+		const { target, cleanup } = mountInHk(LeftRail);
+		try {
+			enterSelect(target);
+			choose(target, 'pick-suggest');
+			await settle();
+			expect(reasonOf(target, 'b')).toBe('Done');
+			strip(target)!.querySelector<HTMLButtonElement>('.ws-bulk-cancel')!.click();
+			flushSync();
+			expect(strip(target)).toBeNull();
+			expect(target.querySelector('[data-testid="ws-bulk-reason"]')).toBeNull();
+		} finally {
+			cleanup();
+		}
+	});
+});
+
 describe('MobileInboxView Select mode', () => {
 	function mobRow(target: HTMLElement, title: string): HTMLButtonElement {
 		const el = [...target.querySelectorAll<HTMLButtonElement>('button.mob-row')].find((b) =>
@@ -975,6 +1221,34 @@ describe('MobileInboxView Select mode', () => {
 			cleanup();
 		}
 		expect(inboxBulkSelect.current).toBeNull();
+	});
+
+	it('Suggest done shows its reason under the title of each row it checks', async () => {
+		const realFetch = globalThis.fetch;
+		globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+			const body = String(input).endsWith('/health')
+				? { ok: true }
+				: { suggestions: [{ id: 'c', reason: 'Branch merged' }], scanned: 5 };
+			return new Response(JSON.stringify(body), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as typeof fetch;
+		const { target, cleanup } = mountInHk(MobileInboxView);
+		try {
+			inboxBulkSelect.current!.enter();
+			flushSync();
+			choose(target, 'pick-suggest');
+			for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+			flushSync();
+			const c = mobRow(target, 'Thread c');
+			expect(c.getAttribute('aria-pressed')).toBe('true');
+			expect(c.querySelector('[data-testid="ws-bulk-reason"]')?.textContent).toBe('Branch merged');
+			expect(target.querySelectorAll('[data-testid="ws-bulk-reason"]')).toHaveLength(1);
+		} finally {
+			cleanup();
+			globalThis.fetch = realFetch;
+		}
 	});
 
 	it('Mark done runs one batch with Undo, and Escape leaves Select mode', async () => {

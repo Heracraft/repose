@@ -155,6 +155,9 @@ message GuestStatus {
   GuestLayer layer = 12;  // DECISIONS I-2688
   // Per-agent live-update pack states as hostd knows them (DECISIONS I-2777).
   GuestAgentPacks agent_packs = 13;
+  // Whether this guest is configured for virtualized Apple Silicon GPU
+  // passthrough (/dev/dri/renderD128 over VZCustomVirtioDevice).
+  bool gpu = 14;
 }
 
 // GuestAgentPacks reports a guest's per-agent live-update states (DECISIONS I-2777).
@@ -255,6 +258,15 @@ message Hello {
   string freeze_state = 30;
   string freeze_choice = 31;
   bool freeze_tpm = 32;
+  // On an owned GPU host (Apple Silicon Mac): whether opt-in host GPU voice
+  // dictation via pinned headless Hex is active (`off`, `installing`, `on`,
+  // `no_room`, `error`), the owner's persisted choice (`on`, `off`, empty),
+  // active model id, and whether the binary + model are installed and ready
+  // (DECISIONS I-2819). Empty and false from hosts without `host_voice`.
+  string voice_state = 33;
+  string voice_choice = 34;
+  string voice_model = 35;
+  bool voice_ready = 36;
   // HostInfo's provider, region, sku and cpu_model at this hostd's start so
   // already-registered hosts populate hosts.{provider,region,sku,cpu_model}
   // on reconnect without re-registering (DECISIONS I-2592). Empty from an
@@ -306,6 +318,15 @@ message Heartbeat {
   string freeze_state = 30;
   string freeze_choice = 31;
   bool freeze_tpm = 32;
+  // On an owned GPU host (Apple Silicon Mac): whether opt-in host GPU voice
+  // dictation via pinned headless Hex is active (`off`, `installing`, `on`,
+  // `no_room`, `error`), the owner's persisted choice (`on`, `off`, empty),
+  // active model id, and whether the binary + model are installed and ready
+  // (DECISIONS I-2819). Empty and false from hosts without `host_voice`.
+  string voice_state = 33;
+  string voice_choice = 34;
+  string voice_model = 35;
+  bool voice_ready = 36;
 }
 
 message Secret { string name = 1; bytes value = 2; }
@@ -464,6 +485,9 @@ message CreateGuest {
   // The guest's whole connector set (DECISIONS I-1860), as UpdateConnectors
   // carries it. Absent from an older api: no connectors.
   repeated ConnectorDelivery connectors = 20;
+  // Attach virtualized Apple Silicon GPU (/dev/dri/renderD128) on an owned
+  // macOS 27+ host that advertises "gpu" in Hello.features. Off by default.
+  bool gpu = 21;
 }
 // StartGuest carries the same delivery fields as CreateGuest (DECISIONS
 // I-26) so a host that restarted, and holds nothing on disk, can deliver
@@ -498,6 +522,9 @@ message StartGuest {
   // children are re-pushed as they are, so a start never waits on the
   // connector proxy (I-1844).
   repeated ConnectorDelivery connectors = 14;
+  // When set, updates whether this guest boots with virtualized Apple Silicon
+  // GPU (/dev/dri/renderD128). Absent keeps the recorded setting.
+  optional bool gpu = 15;
 }
 message StopGuest {
   string guest_id = 1;
@@ -603,6 +630,8 @@ message Restore {
   // old guest's grants, so this carries only standing grants and entries
   // with grant none.
   repeated ConnectorDelivery connectors = 22;
+  // Whether the restored guest boots with virtualized Apple Silicon GPU.
+  bool gpu = 23;
 }
 // RestoreClone names the volume a Restore copies on the host itself.
 // point_id (32 hex digits) names the moment: the first Restore of a fork
@@ -759,6 +788,9 @@ message Command {
     SetLayer set_layer = 39; // DECISIONS I-2688
     SetHostFreeze set_host_freeze = 45; // DECISIONS I-2722
     SetAgentPacks set_agent_packs = 46; // DECISIONS I-2777
+    SetHostVoice set_host_voice = 47;   // DECISIONS I-2819
+    VoiceWarm voice_warm = 48;          // DECISIONS I-2819
+    VoiceTranscribe voice_transcribe = 49; // DECISIONS I-2819
   }
 }
 
@@ -832,6 +864,30 @@ message SetUpdateHold { int64 until_unix = 1; }
 // takes it; any other answers invalid_argument.
 message SetHostFreeze { string freeze = 1; }
 
+// SetHostVoice is the owner's word on whether an owned GPU host enables local
+// speech-to-text via the pinned headless Hex sidecar, `on` or `off`
+// (DECISIONS I-2819). Only a hostd advertising `host_voice` in Hello.features
+// takes it; any other answers invalid_argument.
+message SetHostVoice { string voice = 1; }
+
+// VoiceWarm asks a host with `host_voice` enabled to spawn its pinned Hex
+// sidecar (if idle-unloaded) and ensure the speech model is loaded on GPU
+// (DECISIONS I-2819). Empty model/language use hostd's pinned defaults.
+message VoiceWarm {
+  string model = 1;
+  string language = 2;
+}
+
+// VoiceTranscribe asks a host with `host_voice` enabled to transcribe a
+// 16 kHz mono 16-bit PCM WAV clip on its GPU (DECISIONS I-2819).
+// Privacy invariant: audio_wav is tenant content and must never be logged or
+// written to disk.
+message VoiceTranscribe {
+  bytes audio_wav = 1;
+  string model = 2;
+  string language = 3;
+}
+
 // SetAgentPacks says which live per-agent CLI packs each erofs guest of the
 // host should run (DECISIONS I-2777, docs/interfaces/guest-layer.md). Independent
 // of SetLayer so agent CLIs update without core-layer soak or VM restart.
@@ -894,7 +950,25 @@ message Result {
     RestartResult restart = 21;        // DECISIONS I-1690
     StartAgentResult start_agent = 22; // DECISIONS I-1702
     FreezeResult freeze = 23;          // DECISIONS I-2581
+    VoiceWarmResult voice_warm = 24;   // DECISIONS I-2819
+    VoiceTranscribeResult voice_transcribe = 25; // DECISIONS I-2819
   }
+}
+
+// VoiceWarmResult answers VoiceWarm (DECISIONS I-2819).
+message VoiceWarmResult {
+  bool ready = 1;
+  string model = 2;
+  int64 warm_ms = 3;
+}
+
+// VoiceTranscribeResult answers VoiceTranscribe (DECISIONS I-2819).
+// Privacy invariant: transcript is tenant content and must never be logged.
+message VoiceTranscribeResult {
+  string transcript = 1;
+  int64 duration_ms = 2;
+  int64 inference_ms = 3;
+  string model = 4;
 }
 // RestartResult is RestartHost's answer, sent before the machine goes
 // down: parked is how many guests are saved (parked now or before),
@@ -1025,12 +1099,8 @@ message GuestSignals {
   repeated AgentProc agents = 3;
   uint32 docker_containers = 4;
   bool guestd_ok = 5;
-  // Unix seconds of the last activity of a tmux client of the project's
-  // session: when somebody last typed in the guest (DECISIONS I-1272).
-  // 0 when no client has ever been seen, when tmux is down, and from a
-  // guestd from before I-1272; the notification hold reads the session
-  // counts above in that case.
-  uint64 last_input_unix = 6;
+  reserved 6;
+  reserved "last_input_unix";
 }
 message GuestSample {
   string guest_id = 1;

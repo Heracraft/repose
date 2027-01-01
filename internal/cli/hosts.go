@@ -299,6 +299,10 @@ func hostJoinFileLine(h *Host, path string) string {
 // DECISIONS I-1590).
 const hostUninstallX86 = "curl -fsSL https://repose.run/install-host.sh | sudo bash -s -- --uninstall"
 
+// hostUninstallMac takes repose off a Mac whose host was removed from
+// somewhere else.
+const hostUninstallMac = "repose host rm --local"
+
 // x86HostMarker is a file the x86 installer writes and its --uninstall
 // removes; tests replace it.
 var x86HostMarker = "/etc/repose/hostd.env"
@@ -554,7 +558,9 @@ func HostRmCmdForce(ctx context.Context, e *Env, name string, yes, force bool, c
 	// with the host, disk and machines included. A Mac that runs another
 	// host keeps it and says which; one added with --join has no recorded
 	// name and keeps it too, `--local` being the way to remove that one.
+	onThisMac := false
 	if rec := macRecord(); rec != nil || macHostPresent() {
+		onThisMac = rec == nil || rec.Host == h.Name || rec.Host == ""
 		switch {
 		case rec == nil || rec.Host == h.Name:
 			// An install that never wrote its record has no name to check
@@ -572,8 +578,11 @@ func HostRmCmdForce(ctx context.Context, e *Env, name string, yes, force bool, c
 	// An x86 box keeps hostd, the guest pool and its disk until its
 	// installer takes them off; nothing here can reach the box to do it
 	// (ENG-204, DECISIONS I-1590).
-	if h.Arch == "x86_64" {
+	switch {
+	case h.Arch == "x86_64":
 		_, _ = fmt.Fprintf(e.ErrOut, "Repose still runs on %s until this runs there as root:\n  %s\n", h.Name, hostUninstallX86)
+	case h.Arch == "aarch64" && !onThisMac:
+		_, _ = fmt.Fprintf(e.ErrOut, "Repose still runs on %s until this runs there:\n  %s\n", h.Name, hostUninstallMac)
 	}
 	return nil
 }

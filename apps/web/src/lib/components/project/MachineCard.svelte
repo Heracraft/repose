@@ -179,6 +179,13 @@
 			</div>
 		{/if}
 
+		{#if project.gpu}
+			<div class="line" data-testid="project-gpu">
+				<span class="line-label">GPU</span>
+				<span class="line-value">on</span>
+			</div>
+		{/if}
+
 		<div>
 			{#if givenBack}
 				<!-- Resting as a save on a Mac: its VM has ended and the Mac has

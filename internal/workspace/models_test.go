@@ -1383,3 +1383,146 @@ func TestClaudeAndCodexVersionAndDisabledModelFiltering(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectAgyDefaultSkipsOrchestratorWhenFlagshipRotates(t *testing.T) {
+	models := parseAgyModels([]byte(strings.Join([]string{
+		"gemini-5-neon-high\tGemini 5 Neon (High)",
+		"gemini-5-neon-low\tGemini 5 Neon (Low)",
+		"gemini-pro-orchestrator-neon\tOrchestrator Neon",
+	}, "\n")))
+	if len(models) != 3 || models[0].ID != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("expected orchestrator sorted first, got %+v", models)
+	}
+	if got := selectAgyDefault(models); got != "gemini-5-neon-high" {
+		t.Fatalf("selectAgyDefault = %q, want gemini-5-neon-high (must skip orchestrator)", got)
+	}
+}
+
+func TestModelDiscoveryAgentsForResolveRefreshesStaleDiskCacheAndConfigChanges(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 30, 21, 0, 0, 0, time.UTC)
+
+	// Seed a stale disk cache claiming Claude default is claude-opus-5-5.
+	saveModelDiskCache(home, now.Add(-1*time.Hour), map[AgentKind]AgentOption{
+		AgentClaude: {
+			Kind:         AgentClaude,
+			Label:        "Claude Code",
+			Installed:    true,
+			DefaultModel: "claude-opus-5-5",
+			Models:       []AgentModelOption{{ID: "claude-opus-5-5", Label: "Opus 5.5", Section: "main"}},
+		},
+		AgentCodex: {
+			Kind:         AgentCodex,
+			Label:        "Codex",
+			Installed:    true,
+			DefaultModel: "gpt-6.1-sol",
+			Models:       []AgentModelOption{{ID: "gpt-6.1-sol", Label: "GPT-6.1-Sol", Section: "main"}},
+		},
+	})
+
+	// Write a fresh live Claude catalog on disk with claude-opus-5-6 and claude-fable-5-2.
+	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catJSON := `{"catalog":{"config":{"provider_alias_targets":{"opus":{"default":"claude-opus-5-6"}},"models":[{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main"},{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main"},{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]}}}`
+	if err := os.WriteFile(filepath.Join(catDir, "live-cc.json"), []byte(catJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"opus[1m]"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Also write a fresh ~/.codex/config.toml pointing at gpt-6.2-sol.
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = \"gpt-6.2-sol\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	md := NewModelDiscovery(home)
+	md.nowFn = func() time.Time { return now }
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "claude" || bin == "codex" {
+			return "/usr/bin/" + bin, nil
+		}
+		return "", errors.New("missing")
+	}
+	md.cliVersionFn = func(_ context.Context, bin string) string {
+		if bin == "claude" {
+			return "2.1.354"
+		}
+		return "0.175.0"
+	}
+	md.runCmdFn = func(_ context.Context, bin string, _ ...string) ([]byte, error) {
+		if bin == "codex" {
+			return []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":0}]}`), nil
+		}
+		return nil, errors.New("unused")
+	}
+
+	// AgentsForResolve(AgentClaude) must NOT serve stale disk cache claude-opus-5-5.
+	gotClaude := md.AgentsForResolve(context.Background(), AgentClaude)
+	var claudeOpt *AgentOption
+	for i := range gotClaude {
+		if gotClaude[i].Kind == AgentClaude {
+			claudeOpt = &gotClaude[i]
+			break
+		}
+	}
+	if claudeOpt == nil || claudeOpt.DefaultModel != "claude-opus-5-6" || claudeOpt.InstalledVersion != "2.1.354" {
+		t.Fatalf("expected live claude-opus-5-6 (v2.1.354), got %+v", claudeOpt)
+	}
+
+	// AgentsForResolve(AgentCodex) overlays fresh ~/.codex/config.toml even on stale cache.
+	gotCodex := md.AgentsForResolve(context.Background(), AgentCodex)
+	var codexOpt *AgentOption
+	for i := range gotCodex {
+		if gotCodex[i].Kind == AgentCodex {
+			codexOpt = &gotCodex[i]
+			break
+		}
+	}
+	if codexOpt == nil || codexOpt.DefaultModel != "gpt-6.2-sol" {
+		t.Fatalf("expected fresh codex config default gpt-6.2-sol, got %+v", codexOpt)
+	}
+}
+
+func TestParseClaudeAndCodexVersionGatedMetadata(t *testing.T) {
+	catJSON := `{
+		"catalog":{"config":{
+			"provider_alias_targets":{"opus":{"default":"claude-opus-5-6"}},
+			"models":[
+				{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main"},
+				{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","min_claude_code_version":"2.1.280"},
+				{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","min_claude_code_version":"2.1.290"}
+			]
+		}}
+	}`
+	extra := parseClaudeDisabledMinVersions([]byte(`{"additionalModelOptionsCache":[{"value":"cc-update-required-1","label":"Opus 5.6 (disabled)","description":"Update to 2.1.354+ to use Opus 5.6","disabled":true}]}`))
+	models, _, gated, err := parseClaudeCatalogWithVersionDetails([]byte(catJSON), "2.1.332", extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || models[0].ID != "claude-opus-5-5" || models[1].ID != "claude-fable-5-2" {
+		t.Fatalf("unexpected enabled claude models: %+v", models)
+	}
+	if len(gated) != 1 || gated[0].ID != "claude-opus-5-6" || gated[0].MinVersion != "2.1.354" {
+		t.Fatalf("unexpected claude version_gated: %+v", gated)
+	}
+
+	codexJSON := `{"models":[
+		{"slug":"gpt-future","display_name":"GPT Future","visibility":"list","priority":0,"supported_in_api":true,"minimal_client_version":"0.180.0"},
+		{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1,"supported_in_api":true,"minimal_client_version":"0.170.0"}
+	]}`
+	cModels, cGated, err := parseCodexModelsWithVersionDetails([]byte(codexJSON), "0.172.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cModels) != 1 || cModels[0].ID != "gpt-6.2-sol" {
+		t.Fatalf("unexpected enabled codex models: %+v", cModels)
+	}
+	if len(cGated) != 1 || cGated[0].ID != "gpt-future" || cGated[0].MinVersion != "0.180.0" {
+		t.Fatalf("unexpected codex version_gated: %+v", cGated)
+	}
+}

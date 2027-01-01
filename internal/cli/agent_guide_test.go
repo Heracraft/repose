@@ -50,6 +50,8 @@ var guideSkippedSections = map[string]string{
 	"limits#projects":                               "account limits on the number of projects, not the machine",
 	"limits#when-repose-is-full":                    "the seats waitlist gates choosing a plan (I-290); an agent on a machine is past it",
 	"limits#ssh-connections":                        "the gateway limits connections from laptops into machines; an agent on the machine makes none",
+	"machine#gpu-on-a-mac":                          "opt-in Apple Silicon GPU passthrough on owned macOS 27+ Macs (I-2808); omitted so CPU machines carry no GPU guide text",
+	"machine#your-mac-hosts-ports-on-the-machine":   "host-side Mac localhost port allowlist configured by the Mac owner (I-2810); an agent inside the machine cannot enable it",
 }
 
 // guestCommands is every command the guide may tell an agent to run, with

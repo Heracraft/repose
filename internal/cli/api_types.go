@@ -61,9 +61,6 @@ type Me struct {
 		// Push is browser notifications (I-1926): nil when the server has
 		// none; the browsers are turned on from the dashboard.
 		Push *PushState `json:"push"`
-		// HoldSeconds is how long a report waits while you are at the
-		// machine (I-1282); 0 is off.
-		HoldSeconds int `json:"hold_seconds"`
 	} `json:"notify"`
 	// GitHub is what the account says about GitHub (I-1340, I-1342,
 	// I-1872): its mode, whether a laptop may copy its GitHub CLI
@@ -211,6 +208,9 @@ type Project struct {
 	// PendingBaseVersion is the newer base an erofs machine boots at its
 	// next start (I-1462); null otherwise and from an older api.
 	PendingBaseVersion *string `json:"pending_base_version,omitempty"`
+	// GPU reports whether opt-in Apple Silicon GPU passthrough is enabled
+	// on this machine (DECISIONS I-2808).
+	GPU bool `json:"gpu,omitempty"`
 	// Checkout is the checkout's name under /home/dev as a CLI last told
 	// the api (I-1610): "" for none, nil until one has, and from an older
 	// api.
@@ -500,9 +500,8 @@ type Event struct {
 	Summary string    `json:"summary"`
 	// Link is the agent's `--link URL --label TEXT` (DECISIONS I-931).
 	Link *EventLink `json:"link,omitempty"`
-	// Delivered is each channel's outcome: a send time, "held" while the
-	// presence hold has it (I-689), "dropped: resolved", or a failure.
-	// `repose events` says so only when nothing went out (I-1280).
+	// Delivered is each channel's outcome: a send time, "dropped: resolved",
+	// or a failure. `repose events` says so only when nothing went out (I-1280).
 	Delivered map[string]string `json:"delivered,omitempty"`
 	// Project is the project's name, which the CLI adds (the api answers
 	// for one project); `repose events` outside a checkout covers them

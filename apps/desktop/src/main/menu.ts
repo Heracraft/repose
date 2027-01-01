@@ -233,8 +233,12 @@ export function buildApplicationMenu(handlers: AppMenuHandlers): Menu {
 					click: () => handlers.sendAction('toggle-rail')
 				},
 				{
-					label: 'Toggle Machine Browser',
+					label: 'Toggle App Preview',
 					accelerator: 'CmdOrCtrl+Shift+B',
+					click: () => handlers.sendAction('open-preview')
+				},
+				{
+					label: 'Toggle Machine Browser',
 					click: () => handlers.sendAction('open-browser')
 				},
 				{
@@ -248,6 +252,7 @@ export function buildApplicationMenu(handlers: AppMenuHandlers): Menu {
 				},
 				{ type: 'separator' },
 				{ role: 'reload' },
+				{ role: 'forceReload' },
 				{ role: 'toggleDevTools' },
 				{ type: 'separator' },
 				{ role: 'resetZoom' },

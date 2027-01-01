@@ -83,38 +83,6 @@ export function mergeRewoundPrompt(existingDraft: string, rewoundPrompt: string)
 	return `${rewound}\n\n${existing}`;
 }
 
-/**
- * Middle-truncates long branch names while keeping the prefix and trailing tokens legible.
- */
-export function middleTruncateBranch(name: string, maxLen = 28): string {
-	const trimmed = name.trim();
-	if (trimmed.length <= maxLen) return trimmed;
-	if (maxLen < 6) return trimmed.slice(0, maxLen);
-	const keep = maxLen - 1;
-	const head = Math.ceil(keep * 0.45);
-	const tail = Math.floor(keep * 0.55);
-	return `${trimmed.slice(0, head)}…${trimmed.slice(trimmed.length - tail)}`;
-}
-
-/**
- * Sanitizes free-form text typed in the branch combobox into a valid Git branch name.
- */
-export function sanitizeBranchInput(raw: string): string {
-	const cleaned = raw
-		.trim()
-		.toLowerCase()
-		.replace(/\s+/g, '-')
-		.replace(/[^a-z0-9._/-]+/g, '-')
-		.replace(/\/+/g, '/')
-		.replace(/\.{2,}/g, '.')
-		.replace(/-+/g, '-')
-		.replace(/^[-/.]+|[-/.]+$/g, '');
-	if (!cleaned || cleaned === '@' || cleaned.toUpperCase() === 'HEAD') return '';
-	if (cleaned.startsWith('refs/')) return cleaned.replace(/^refs\/+/, '');
-	if (cleaned.endsWith('.lock')) return cleaned.slice(0, -5).replace(/[-/.]+$/, '');
-	return cleaned.slice(0, 100);
-}
-
 export interface GitChangeSummary {
 	additions: number;
 	deletions: number;

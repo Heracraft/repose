@@ -3,6 +3,8 @@ import { deleteThreadsDescription, deleteThreadsTitle } from './confirmCopy';
 import {
 	computeDoneSweepKeys,
 	computeIdleSweepKeys,
+	computeSuggestDoneCandidates,
+	groupSuggestDoneCandidates,
 	IDLE_SWEEP_THRESHOLD_MS,
 	pruneSelection,
 	selectRange,
@@ -157,6 +159,40 @@ describe('summarizeSelectedThreads', () => {
 
 	it('returns zeros for an empty selection', () => {
 		expect(summarizeSelectedThreads([thread()], new Set()).total).toBe(0);
+	});
+});
+
+describe('Suggest done candidates', () => {
+	it('keeps open threads at rest and drops the rest, as the machine does', () => {
+		const threads = [
+			thread({ id: 'open' }),
+			thread({ id: 'done', settled: true, bucket: 'settled' }),
+			thread({ id: 'shelved', bucket: 'settled' }),
+			thread({ id: 'pinned', pinned: true }),
+			thread({ id: 'working', status: 'working', bucket: 'active' }),
+			thread({ id: 'asks', status: 'needs_you', bucket: 'needs_you' }),
+			thread({ id: 'bg', waiting_background: true }),
+			thread({ id: 'running', bucket: 'active' }),
+			thread({ id: 'active' }),
+			thread({ id: 'cold', machine: 'frozen' }),
+			thread({ id: 'open' })
+		];
+		const ids = computeSuggestDoneCandidates(threads, {
+			activeThreadKey: 'kanali:active',
+			isResting: (t) => t.machine === 'frozen'
+		}).map((t) => t.id);
+		expect(ids).toEqual(['open']);
+	});
+
+	it('groups by machine and keeps only machines with enough candidates', () => {
+		const threads = [
+			...['a', 'b', 'c'].map((id) => thread({ id })),
+			...['x', 'y'].map((id) => thread({ id, machine: 'other' }))
+		];
+		const groups = groupSuggestDoneCandidates(threads, 3);
+		expect([...groups.keys()]).toEqual(['kanali']);
+		expect(groups.get('kanali')?.map((t) => t.id)).toEqual(['a', 'b', 'c']);
+		expect(groupSuggestDoneCandidates(threads, 4).size).toBe(0);
 	});
 });
 

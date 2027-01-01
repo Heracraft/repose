@@ -122,6 +122,9 @@ func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.Creat
 	if c.GuestId == "" || c.ProjectId == "" {
 		return nil, errf(CodeInvalidArgument, "guest_id and project_id required")
 	}
+	if c.Gpu && !m.gpuReady() {
+		return nil, errf(CodeInvalidArgument, "GPU is supported only on owned Apple Silicon Macs running macOS 27 or later")
+	}
 	if _, err := hexPrefix(c.GuestId); err != nil {
 		return nil, err.(*Error)
 	}
@@ -215,7 +218,7 @@ func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.Creat
 	}
 	g := &state.Guest{
 		GuestID: c.GuestId, ProjectID: c.ProjectId, UserID: c.UserId, ProjectSlug: c.ProjectSlug, RemoteURL: c.RemoteUrl,
-		Class: c.Class, VolumeBytes: c.VolumeBytes, SystemClosure: c.SystemClosure,
+		Class: c.Class, VolumeBytes: c.VolumeBytes, SystemClosure: c.SystemClosure, GPU: c.Gpu,
 		IP: m.ipForIndex(idx), MAC: mac, Tap: tap, CID: cidForIndex(idx), IPIndex: idx,
 		Env: c.Env, Principals: c.Principals, SSHCAPub: c.SshCaPub, HooksConfig: c.HooksConfig, ProjectJSON: c.ProjectJson,
 	}
@@ -360,6 +363,14 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 		MTU:               m.cfg.GuestMTU,
 		FreePageReporting: m.cfg.FreePageReporting,
 		NoTHP:             m.cfg.Owned && m.cfg.OwnedGuestNoTHP,
+	}
+	if g.GPU {
+		if !m.gpuReady() {
+			return m.fail(g, stepRunner, errf(CodeInvalidArgument, "GPU is supported only on owned Apple Silicon Macs running macOS 27 or later"))
+		}
+		spec.GPU = true
+		spec.GPUShmMiB = GPUShmMiB(m.cfg.TotalMemBytes)
+		spec.GPULibDir = m.cfg.GPULibDir
 	}
 	bundle := m.unitBundle(g)
 	if erofs {
@@ -687,6 +698,7 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 	// booting, and the sampler's tick writes it again until it lands
 	// (DECISIONS I-1950).
 	_ = m.writeConnectors(ctx, g, sess, true) // logged and marked inside
+	m.pushHostPorts(ctx, g, sess)
 	slug := g.ProjectSlug
 	if slug == "" {
 		slug = g.ProjectID
@@ -968,6 +980,15 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 		m.log(g).Info("guest class changed", "event", "guest_start", "class", c.Class, "prev", g.Class)
 		g.Class = c.Class
 	}
+	if c.Gpu != nil {
+		if *c.Gpu && !m.gpuReady() {
+			return nil, errf(CodeInvalidArgument, "GPU is supported only on owned Apple Silicon Macs running macOS 27 or later")
+		}
+		if *c.Gpu != g.GPU {
+			m.log(g).Info("guest gpu changed", "event", "guest_start", "gpu", *c.Gpu, "prev", g.GPU)
+			g.GPU = *c.Gpu
+		}
+	}
 	if err := m.commitRoom(g.GuestID, g.Class); err != nil {
 		return nil, err
 	}
@@ -1109,6 +1130,11 @@ func (m *Manager) startMonitor(g *state.Guest) *monitor {
 			m.log(g).Warn("connector listener not bound", "event", "connector_forward", "outcome", "bind_failed", "err", err.Error())
 		}
 	}
+	if m.d.HostPortFwd != nil {
+		if err := m.d.HostPortFwd.Start(g.GuestID, m.guestDir(g.GuestID)); err != nil {
+			m.log(g).Warn("host port listener not bound", "event", "host_ports", "outcome", "bind_failed", "err", err.Error())
+		}
+	}
 	go mon.run()
 	return mon
 }
@@ -1135,6 +1161,9 @@ func (m *Manager) removeMonitor(id string) *monitor {
 	m.mu.Unlock()
 	if mon != nil && m.d.ConnFwd != nil {
 		m.d.ConnFwd.Stop(id)
+	}
+	if mon != nil && m.d.HostPortFwd != nil {
+		m.d.HostPortFwd.Stop(id)
 	}
 	return mon
 }
@@ -1385,6 +1414,7 @@ func (mon *monitor) run() {
 						m.nudge(mon.g, s, nudgeNetGone)
 					}
 					m.readBackDue(mon.g, s)
+					m.pushHostPorts(pctx, mon.g, s)
 					m.enqueueWorkspaceReconcile(mon.g.GuestID)
 				}
 			}()

@@ -1892,6 +1892,7 @@ func isAutomatedSubagentPrompt(prompt string) bool {
 		"[message] timestamp=",
 		"generate a title for this workspace thread",
 		"regenerate the title for this workspace thread",
+		"review these open workspace threads and identify which ones look finished",
 		"you are answering a quick, ephemeral side question (/btw)",
 		"you are a ",
 		"you are **",

@@ -124,8 +124,6 @@ type notifyView struct {
 	Slack   *slackView `json:"slack"`
 	// Push is browser notifications (I-1926): the fake always has a key.
 	Push *pushView `json:"push"`
-	// HoldSeconds is the presence hold, 0 off (I-1282).
-	HoldSeconds int `json:"hold_seconds"`
 }
 
 // githubView is GET /me's github (I-1340, I-1342, I-1872): how the
@@ -151,7 +149,7 @@ func (f *Fake) meOf(u *userRec) meView {
 	v := meView{User: u.User, TZ: u.TZ, CreatedAt: u.CreatedAt,
 		Billing:  f.meBilling(),
 		Limits:   f.meLimits(),
-		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds, Push: pushOf(u)},
+		Notify:   notifyView{Email: u.NotifyEmail, Push: pushOf(u)},
 		GitHub:   githubView{Mode: u.GhMode, Automatic: !u.GhAutomaticOff, LoginCopy: u.GhMode == ghModeLogin, TokenExpiresAt: u.GhTokenExpiresAt},
 		Waitlist: f.bill.waitlist, NewMachineRuntime: "nix"}
 	if f.defaultRuntime == "erofs" {
@@ -222,12 +220,6 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 	if body.Notify != nil {
 		if body.Notify.Email != nil {
 			u.NotifyEmail = *body.Notify.Email
-		}
-		if body.Notify.HoldSeconds != nil {
-			if *body.Notify.HoldSeconds < 0 || *body.Notify.HoldSeconds > notify.MaxHoldSeconds {
-				return invalid("hold_seconds is 0 to %d", notify.MaxHoldSeconds)
-			}
-			u.NotifyHoldSeconds = *body.Notify.HoldSeconds
 		}
 		if len(body.Notify.NtfyURL) > 0 {
 			var url *string
@@ -645,7 +637,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		// one release (I-2614).
 		RetiredRemoteControl bool `json:"remote_control"`
 		// Clone clones the remote at the first start (I-1968).
-		Clone                bool     `json:"clone"`
+		Clone bool `json:"clone"`
+		// GPU enables opt-in Apple Silicon GPU passthrough (I-2808).
+		GPU                  bool     `json:"gpu"`
 		SwapFreezeProjectID  string   `json:"swap_freeze_project_id"`
 		SwapFreezeProjectIDs []string `json:"swap_freeze_project_ids"`
 	}
@@ -739,10 +733,15 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if e != nil {
 		return e
 	}
+	if body.GPU {
+		if e := f.checkCreateGPU(u, placement, pin); e != nil {
+			return e
+		}
+	}
 	if e := f.refuseNoRuntimeHost(runtime); e != nil {
 		return e
 	}
-	ownHostID, waitFor, e := f.placeNew(u, body.Class, placement, pin)
+	ownHostID, waitFor, e := f.placeNew(u, body.Class, placement, pin, body.GPU)
 	if e != nil {
 		return e
 	}
@@ -760,6 +759,7 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	p.Placement = placement
 	p.GuestRuntime = runtime
+	p.GPU = body.GPU
 	if ownHostID != "" {
 		p.HostID, p.HostName = ownHostID, f.ownedHostName(ownHostID)
 		if !f.out(p).Sized {
@@ -1007,6 +1007,8 @@ func (f *Fake) patchProject(w http.ResponseWriter, r *http.Request) *apiError {
 		KeepAwake *bool `json:"keep_awake"`
 		// The checkout's name the CLI found on the machine (I-1610).
 		Checkout *string `json:"checkout"`
+		// Opt-in Apple Silicon GPU passthrough toggle (I-2808).
+		GPU *bool `json:"gpu"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
@@ -1082,6 +1084,17 @@ func (f *Fake) patchProject(w http.ResponseWriter, r *http.Request) *apiError {
 			return invalid("class: change requires the project to be stopped").withDetail(map[string]any{"state": p.State})
 		}
 		p.Class = *body.Class
+	}
+	if body.GPU != nil && *body.GPU != p.GPU {
+		if p.State != "stopped" {
+			return errf("conflict", "changing GPU requires the project to be stopped")
+		}
+		if *body.GPU {
+			if e := f.checkPatchGPU(userFrom(r), p); e != nil {
+				return e
+			}
+		}
+		p.GPU = *body.GPU
 	}
 	if body.HoldBaseUpdates != nil {
 		p.HoldBaseUpdates = *body.HoldBaseUpdates

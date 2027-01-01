@@ -48,6 +48,7 @@ import (
 	"github.com/heracraft/repose/internal/api/temp"
 	"github.com/heracraft/repose/internal/api/tokens"
 	"github.com/heracraft/repose/internal/api/triggers"
+	"github.com/heracraft/repose/internal/api/voice"
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/api/webpush"
@@ -91,6 +92,7 @@ type App struct {
 	abuse            *abuse.Guard
 	questions        *questions.Service
 	say              *say.Service
+	voice            *voice.Service
 	routes           *webhooks.Store
 	slack            *slack.Service
 	webpush          *notify.WebPush
@@ -237,6 +239,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.say = say.New(a.pool, a.hostMgr, log)
 	a.say.Metrics = a.m
 	a.events.SetSays(a.say)
+	var voiceSender voice.Sender
+	if cfg.Mode != "http" {
+		voiceSender = a.hostMgr
+	}
+	a.voice = voice.New(a.pool, voiceSender, log)
+	a.voice.Metrics = a.m
 	// Triggers (DECISIONS I-1248..I-1262). The store is shared with the
 	// http process through Deps; the clock and the worker run here, in
 	// the process that holds the host streams (I-1162).
@@ -321,6 +329,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				return
 			}
 			if a.say.OnResult(ctx, hostID, r) { // a `repose say` (I-1144)
+				return
+			}
+			if a.voice.OnResult(ctx, hostID, r) { // host GPU voice dictation (I-2819)
 				return
 			}
 			if a.triggerClock.OnResult(ctx, hostID, r) { // a RunTrigger (I-1252)
@@ -533,6 +544,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		Triggers:      a.triggers,
 		Connectors:    a.connectors,
 		HostUpdates:   a.hostUpdates,
+		Voice:         a.voice,
 		Tokens:        tokens.NewStore(a.pool),
 		// The http process cannot send a command (I-1162), so a changed
 		// set is pushed by the grpc one, which the store's own NOTIFY
@@ -692,6 +704,8 @@ func (a *App) Run(ctx context.Context) error {
 		go a.agentPacks.Run(bg)
 		// Proactive erofs base image prefetch delivery (DECISIONS I-2108).
 		go a.basePrefetch.Run(bg)
+		// Account-wide host GPU voice handoff worker (DECISIONS I-2819).
+		go a.voice.Run(bg)
 		go a.loops(bg)
 	}
 	if a.cfg.MetricsListen != "" && a.cfg.MetricsListen != "off" {

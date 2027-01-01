@@ -673,6 +673,9 @@ func writeStatus(w io.Writer, v statusView) {
 		// `-v`, where the row above says both.
 		statusRow(w, "host", name)
 	}
+	if p.GPU {
+		statusRow(w, "gpu", "on")
+	}
 }
 
 // attachedCell is who is on the machine: its SSH sessions (an attach, an

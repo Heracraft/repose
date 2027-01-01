@@ -7,6 +7,8 @@
 		icon?: IconName;
 		iconOnly?: boolean;
 		badge?: number | string | null;
+		/** The key that picks or does this option, as quiet text after the label. Hidden on touch. */
+		keys?: string;
 		title?: string;
 		disabled?: boolean;
 	}
@@ -153,6 +155,9 @@
 			{/if}
 			{#if !opt.iconOnly}
 				<span class="ws-sc-label">{opt.label}</span>
+			{/if}
+			{#if opt.keys}
+				<span class="ws-sc-keys" aria-hidden="true">{opt.keys}</span>
 			{/if}
 			{#if opt.badge !== undefined && opt.badge !== null && opt.badge !== ''}
 				<span class="ws-sc-badge ws-tabular">{opt.badge}</span>
@@ -323,6 +328,22 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	/* A key after a label: smaller and quieter than the label, no box. A phone
+	   has no keys, so it drops out there and the control keeps its width. */
+	.ws-sc-keys {
+		flex: none;
+		color: var(--ws-ink-3);
+		font-size: 10.5px;
+		font-weight: 400;
+		letter-spacing: 0.02em;
+	}
+
+	@media (max-width: 767.98px), (hover: none) {
+		.ws-sc-keys {
+			display: none;
+		}
 	}
 
 	.ws-sc-badge {

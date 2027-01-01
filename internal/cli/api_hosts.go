@@ -62,6 +62,9 @@ type Host struct {
 	// Freeze is whether a Linux host saves machines' memory (DECISIONS
 	// I-2722); nil from a Mac and from an older host or api.
 	Freeze *HostFreeze `json:"freeze,omitempty"`
+	// Voice is whether an Apple Silicon Mac host serves Workspace voice
+	// dictation via pinned headless Hex (DECISIONS I-2819); nil elsewhere.
+	Voice *HostVoice `json:"voice,omitempty"`
 	LastHeartbeatAt *time.Time  `json:"last_heartbeat_at"`
 	RegisteredAt    *time.Time  `json:"registered_at"`
 	CreatedAt       time.Time   `json:"created_at"`
@@ -88,6 +91,15 @@ type HostFreeze struct {
 	State  string `json:"state"`
 	Choice string `json:"choice,omitempty"`
 	TPM    bool   `json:"tpm"`
+}
+
+// HostVoice is OwnedHost.voice: opt-in host GPU speech-to-text state
+// (off, installing, on, no_room, error), the owner's choice, model, and ready flag.
+type HostVoice struct {
+	State  string `json:"state"`
+	Choice string `json:"choice,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Ready  bool   `json:"ready"`
 }
 
 // Install is the step the user runs on the machine itself. The api

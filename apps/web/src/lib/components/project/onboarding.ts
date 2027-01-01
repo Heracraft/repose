@@ -4,12 +4,14 @@
 // this browser has already dismissed. Plain functions, so the page, the dev
 // preview (/design/onboarding) and the tests read one set of rules.
 import type { Project } from '$lib/api/types';
+import type { Command } from '$lib/hk/CommandList.svelte';
+import { INSTALL_COMMAND } from '$lib/links';
 
 /**
  * `walkthrough` is the three steps for a machine no CLI has reached;
  * `workspace-nudge` is the Workspace scene alone, once one has;
- * `workspace-first` is the single-step CLI setup dialog shown when opening
- * Workspace directly with no machines yet.
+ * `workspace-first` is the single-step CLI setup dialog that Workspace's start
+ * screen opens from "Show walkthrough" while there is no machine.
  */
 export type OnboardingMode = 'walkthrough' | 'workspace-nudge' | 'workspace-first';
 export type OnboardingStep = 0 | 1 | 2;
@@ -40,6 +42,26 @@ export const WEB_NUDGE_TITLE = 'Try Workspace';
 
 /** Title when opening Workspace directly before starting a machine. */
 export const WORKSPACE_FIRST_TITLE = 'Bring your existing setup';
+
+/**
+ * The commands that bring a project from a terminal, as Workspace's start
+ * screen and the walkthrough both list them. No `cd` row: a person who has
+ * never typed one read it as a command to copy (owner, 2026-12-31), so the run
+ * command carries where it runs as its note. `signedIn` is a host that already
+ * signed the CLI in (Repose Desktop shares its keychain), which needs no login.
+ */
+export function cliStartCommands(signedIn = false): Command[] {
+	return [
+		{ command: INSTALL_COMMAND, what: 'the install command' },
+		signedIn
+			? { command: 'repose run', what: 'the run command', note: 'in your project folder' }
+			: {
+					command: 'repose login && repose run',
+					what: 'the login and run commands',
+					note: 'in your project folder'
+				}
+	];
+}
 
 /** One key per browser: a dismissal covers every project, not one. */
 export const ONBOARDING_KEY = 'repose-onboarding';
@@ -103,11 +125,6 @@ export function autoMode(
 	if (!(age < FRESH_MS)) return undefined;
 	if (connectedByCli(project)) return seen.nudge ? undefined : 'workspace-nudge';
 	return seen.walkthrough ? undefined : 'walkthrough';
-}
-
-/** Whether opening Workspace directly with zero machines should open the setup overlay. */
-export function workspaceAutoOpen(machineCount: number, seen: OnboardingSeen): boolean {
-	return machineCount === 0 && !seen.workspaceFirst;
 }
 
 /**

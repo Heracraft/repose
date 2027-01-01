@@ -1525,8 +1525,7 @@ export async function startFakeCloudServer(options = {}) {
 						hosts: 2
 					},
 					notify: {
-						email: true,
-						hold_seconds: 0
+						email: true
 					},
 					github: {
 						mode: 'app',

@@ -434,3 +434,78 @@ func TestWorkspaceStateGoalUI(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceStateShortcutsNormalizationAndRoundTrip(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-ws-shortcuts-a", "shortcutsa")
+
+	// 1. Default-only shortcuts block normalizes away cleanly.
+	r0 := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 0,
+		"state": map[string]any{
+			"version":         1,
+			"rail_group_mode": "machine",
+			"shortcuts": map[string]any{
+				"preset":            "repose",
+				"default_follow_up": "steer",
+				"send_key":          "enter",
+				"overrides":         map[string]any{},
+			},
+		},
+	})
+	if r0.status != http.StatusOK {
+		t.Fatalf("PUT default shortcuts status=%d body=%s", r0.status, r0.raw)
+	}
+	state0 := r0.body["state"].(map[string]any)
+	if _, present := state0["shortcuts"]; present {
+		t.Fatalf("expected default-only shortcuts omitted, got %v", state0["shortcuts"])
+	}
+
+	// 2. Preset, composer prefs, explicit unbind ([]), dedupe, invalid key drop, and cap.
+	r1 := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 1,
+		"state": map[string]any{
+			"version":         1,
+			"rail_group_mode": "machine",
+			"shortcuts": map[string]any{
+				"preset":            "t3code",
+				"default_follow_up": "queue",
+				"send_key":          "mod-enter",
+				"updated_at":        1700000000000,
+				"overrides": map[string]any{
+					"send-alternate": []string{"⌘⌥↵", "⌘⌥↵", " ", "⌘1", "⌘2", "⌘3", "⌘4"},
+					"sidebar":        []string{},
+					"BAD KEY":        []string{"⌘B"},
+				},
+			},
+		},
+	})
+	if r1.status != http.StatusOK || r1.body["revision"] != float64(2) {
+		t.Fatalf("PUT custom shortcuts status=%d body=%s", r1.status, r1.raw)
+	}
+	sc := r1.body["state"].(map[string]any)["shortcuts"].(map[string]any)
+	if sc["preset"] != "t3code" || sc["default_follow_up"] != "queue" || sc["send_key"] != "mod-enter" {
+		t.Fatalf("unexpected shortcuts header: %+v", sc)
+	}
+	ov := sc["overrides"].(map[string]any)
+	if _, bad := ov["BAD KEY"]; bad {
+		t.Fatalf("invalid shortcut key should have been dropped")
+	}
+	alt := ov["send-alternate"].([]any)
+	if len(alt) != 4 || alt[0] != "⌘⌥↵" {
+		t.Fatalf("expected deduped/capped 4 combos, got %+v", alt)
+	}
+	sb := ov["sidebar"].([]any)
+	if len(sb) != 0 {
+		t.Fatalf("expected explicit unbind [] preserved, got %+v", sb)
+	}
+
+	// 3. Idempotent PUT does not bump revision.
+	rNoop := e.do(t, tok, http.MethodPut, "/me/workspace-state", map[string]any{
+		"base_revision": 2,
+		"state":         r1.body["state"],
+	})
+	if rNoop.status != http.StatusOK || rNoop.body["revision"] != float64(2) {
+		t.Fatalf("expected idempotent rev 2, got status=%d body=%s", rNoop.status, rNoop.raw)
+	}
+}

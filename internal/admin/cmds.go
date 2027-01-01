@@ -205,8 +205,12 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 				return err
 			}
 		}
+		// The machines' addresses go back with the host. A rebuilt host of
+		// the same name hands them out again from the first, and a restore
+		// onto it failed on projects_guest_ip_live while another lost
+		// project still held one.
 		for _, p := range projects {
-			if _, err := e.pool.Exec(ctx, "update projects set state = 'error', last_error = 'host_lost', host_unreachable = true where id = $1", p.ID); err != nil {
+			if _, err := e.pool.Exec(ctx, "update projects set state = 'error', last_error = 'host_lost', host_unreachable = true, guest_ip = null, vsock_cid = null where id = $1", p.ID); err != nil {
 				return err
 			}
 			// A restore is promised only where a snapshot survives the

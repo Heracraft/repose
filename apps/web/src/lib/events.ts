@@ -42,14 +42,11 @@ const FAILED_KINDS = ['abuse_stopped'];
 export function notSent(delivered?: Record<string, string>): string | undefined {
 	const outcomes = Object.values(delivered ?? {});
 	if (outcomes.length === 0) return undefined;
-	let held = false;
 	let dropped = false;
 	for (const v of outcomes) {
-		if (v === 'held') held = true;
-		else if (v.startsWith('dropped')) dropped = true;
+		if (v.startsWith('dropped')) dropped = true;
 		else return undefined; // a send time, or a failure of its own
 	}
-	if (held) return 'not sent yet: you are at the machine';
 	if (dropped) return 'not sent: it was over by then';
 	return undefined;
 }

@@ -1422,6 +1422,7 @@ type Request struct {
 	//	*Request_WriteConnectors
 	//	*Request_StageWorkspaceBinary
 	//	*Request_SwapWorkspaceBinary
+	//	*Request_SetHostPorts
 	Req           isRequest_Req `protobuf_oneof:"req"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1653,6 +1654,15 @@ func (x *Request) GetSwapWorkspaceBinary() *SwapWorkspaceBinary {
 	return nil
 }
 
+func (x *Request) GetSetHostPorts() *SetHostPorts {
+	if x != nil {
+		if x, ok := x.Req.(*Request_SetHostPorts); ok {
+			return x.SetHostPorts
+		}
+	}
+	return nil
+}
+
 type isRequest_Req interface {
 	isRequest_Req()
 }
@@ -1741,6 +1751,10 @@ type Request_SwapWorkspaceBinary struct {
 	SwapWorkspaceBinary *SwapWorkspaceBinary `protobuf:"bytes,21,opt,name=swap_workspace_binary,json=swapWorkspaceBinary,proto3,oneof"` // DECISIONS I-2096
 }
 
+type Request_SetHostPorts struct {
+	SetHostPorts *SetHostPorts `protobuf:"bytes,22,opt,name=set_host_ports,json=setHostPorts,proto3,oneof"` // Opt-in host localhost ports over vsock 5301
+}
+
 func (*Request_Ping) isRequest_Req() {}
 
 func (*Request_Freeze) isRequest_Req() {}
@@ -1783,6 +1797,108 @@ func (*Request_StageWorkspaceBinary) isRequest_Req() {}
 
 func (*Request_SwapWorkspaceBinary) isRequest_Req() {}
 
+func (*Request_SetHostPorts) isRequest_Req() {}
+
+// HostPort maps one guest loopback port to one allowlisted host loopback port
+// over vsock CID 2 port 5301.
+type HostPort struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GuestPort     uint32                 `protobuf:"varint,1,opt,name=guest_port,json=guestPort,proto3" json:"guest_port,omitempty"`
+	HostPort      uint32                 `protobuf:"varint,2,opt,name=host_port,json=hostPort,proto3" json:"host_port,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostPort) Reset() {
+	*x = HostPort{}
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostPort) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostPort) ProtoMessage() {}
+
+func (x *HostPort) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostPort.ProtoReflect.Descriptor instead.
+func (*HostPort) Descriptor() ([]byte, []int) {
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *HostPort) GetGuestPort() uint32 {
+	if x != nil {
+		return x.GuestPort
+	}
+	return 0
+}
+
+func (x *HostPort) GetHostPort() uint32 {
+	if x != nil {
+		return x.HostPort
+	}
+	return 0
+}
+
+// SetHostPorts carries the whole set of host localhost ports forwarded into
+// this guest. An empty list closes every host-port listener.
+type SetHostPorts struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ports         []*HostPort            `protobuf:"bytes,1,rep,name=ports,proto3" json:"ports,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetHostPorts) Reset() {
+	*x = SetHostPorts{}
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetHostPorts) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetHostPorts) ProtoMessage() {}
+
+func (x *SetHostPorts) ProtoReflect() protoreflect.Message {
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetHostPorts.ProtoReflect.Descriptor instead.
+func (*SetHostPorts) Descriptor() ([]byte, []int) {
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *SetHostPorts) GetPorts() []*HostPort {
+	if x != nil {
+		return x.Ports
+	}
+	return nil
+}
+
 // StageWorkspaceBinary streams a verified repose-workspace Linux binary
 // into /usr/local/bin/.repose-workspace.stage in chunks of at most 256 KiB
 // so every Envelope stays well under guestd's 1 MiB MaxFrameBytes (I-2096).
@@ -1803,7 +1919,7 @@ type StageWorkspaceBinary struct {
 
 func (x *StageWorkspaceBinary) Reset() {
 	*x = StageWorkspaceBinary{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[23]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1815,7 +1931,7 @@ func (x *StageWorkspaceBinary) String() string {
 func (*StageWorkspaceBinary) ProtoMessage() {}
 
 func (x *StageWorkspaceBinary) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[23]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1828,7 +1944,7 @@ func (x *StageWorkspaceBinary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StageWorkspaceBinary.ProtoReflect.Descriptor instead.
 func (*StageWorkspaceBinary) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{23}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *StageWorkspaceBinary) GetTransferId() string {
@@ -1896,7 +2012,7 @@ type SwapWorkspaceBinary struct {
 
 func (x *SwapWorkspaceBinary) Reset() {
 	*x = SwapWorkspaceBinary{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[24]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1908,7 +2024,7 @@ func (x *SwapWorkspaceBinary) String() string {
 func (*SwapWorkspaceBinary) ProtoMessage() {}
 
 func (x *SwapWorkspaceBinary) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[24]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1921,7 +2037,7 @@ func (x *SwapWorkspaceBinary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwapWorkspaceBinary.ProtoReflect.Descriptor instead.
 func (*SwapWorkspaceBinary) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{24}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *SwapWorkspaceBinary) GetVersion() string {
@@ -1955,7 +2071,7 @@ type Error struct {
 
 func (x *Error) Reset() {
 	*x = Error{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[25]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1967,7 +2083,7 @@ func (x *Error) String() string {
 func (*Error) ProtoMessage() {}
 
 func (x *Error) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[25]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1980,7 +2096,7 @@ func (x *Error) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Error.ProtoReflect.Descriptor instead.
 func (*Error) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{25}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *Error) GetCode() string {
@@ -2015,7 +2131,7 @@ type PingResult struct {
 
 func (x *PingResult) Reset() {
 	*x = PingResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[26]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2027,7 +2143,7 @@ func (x *PingResult) String() string {
 func (*PingResult) ProtoMessage() {}
 
 func (x *PingResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[26]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2040,7 +2156,7 @@ func (x *PingResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingResult.ProtoReflect.Descriptor instead.
 func (*PingResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{26}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *PingResult) GetVersion() string {
@@ -2110,7 +2226,7 @@ type SwitchResult struct {
 
 func (x *SwitchResult) Reset() {
 	*x = SwitchResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[27]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2122,7 +2238,7 @@ func (x *SwitchResult) String() string {
 func (*SwitchResult) ProtoMessage() {}
 
 func (x *SwitchResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[27]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2135,7 +2251,7 @@ func (x *SwitchResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwitchResult.ProtoReflect.Descriptor instead.
 func (*SwitchResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{27}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *SwitchResult) GetRebooted() bool {
@@ -2168,7 +2284,7 @@ type GrowFsResult struct {
 
 func (x *GrowFsResult) Reset() {
 	*x = GrowFsResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[28]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2180,7 +2296,7 @@ func (x *GrowFsResult) String() string {
 func (*GrowFsResult) ProtoMessage() {}
 
 func (x *GrowFsResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[28]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2193,7 +2309,7 @@ func (x *GrowFsResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrowFsResult.ProtoReflect.Descriptor instead.
 func (*GrowFsResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{28}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *GrowFsResult) GetNewBytes() uint64 {
@@ -2228,7 +2344,7 @@ type SampleResult struct {
 
 func (x *SampleResult) Reset() {
 	*x = SampleResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[29]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2240,7 +2356,7 @@ func (x *SampleResult) String() string {
 func (*SampleResult) ProtoMessage() {}
 
 func (x *SampleResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[29]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2253,7 +2369,7 @@ func (x *SampleResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SampleResult.ProtoReflect.Descriptor instead.
 func (*SampleResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{29}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SampleResult) GetSignals() *v1.GuestSignals {
@@ -2316,7 +2432,7 @@ type ExecResult struct {
 
 func (x *ExecResult) Reset() {
 	*x = ExecResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[30]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2328,7 +2444,7 @@ func (x *ExecResult) String() string {
 func (*ExecResult) ProtoMessage() {}
 
 func (x *ExecResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[30]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2341,7 +2457,7 @@ func (x *ExecResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecResult.ProtoReflect.Descriptor instead.
 func (*ExecResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{30}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ExecResult) GetExitCode() int32 {
@@ -2380,7 +2496,7 @@ type SayResult struct {
 
 func (x *SayResult) Reset() {
 	*x = SayResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[31]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2392,7 +2508,7 @@ func (x *SayResult) String() string {
 func (*SayResult) ProtoMessage() {}
 
 func (x *SayResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[31]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2405,7 +2521,7 @@ func (x *SayResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SayResult.ProtoReflect.Descriptor instead.
 func (*SayResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{31}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SayResult) GetState() string {
@@ -2444,7 +2560,7 @@ type TriggerRunResult struct {
 
 func (x *TriggerRunResult) Reset() {
 	*x = TriggerRunResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[32]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2456,7 +2572,7 @@ func (x *TriggerRunResult) String() string {
 func (*TriggerRunResult) ProtoMessage() {}
 
 func (x *TriggerRunResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[32]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2469,7 +2585,7 @@ func (x *TriggerRunResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerRunResult.ProtoReflect.Descriptor instead.
 func (*TriggerRunResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{32}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *TriggerRunResult) GetState() string {
@@ -2512,7 +2628,7 @@ type ApplyMenuProgress struct {
 
 func (x *ApplyMenuProgress) Reset() {
 	*x = ApplyMenuProgress{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[33]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2524,7 +2640,7 @@ func (x *ApplyMenuProgress) String() string {
 func (*ApplyMenuProgress) ProtoMessage() {}
 
 func (x *ApplyMenuProgress) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[33]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2537,7 +2653,7 @@ func (x *ApplyMenuProgress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyMenuProgress.ProtoReflect.Descriptor instead.
 func (*ApplyMenuProgress) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{33}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ApplyMenuProgress) GetLine() string {
@@ -2571,7 +2687,7 @@ type StageWorkspaceBinaryResult struct {
 
 func (x *StageWorkspaceBinaryResult) Reset() {
 	*x = StageWorkspaceBinaryResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[34]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2583,7 +2699,7 @@ func (x *StageWorkspaceBinaryResult) String() string {
 func (*StageWorkspaceBinaryResult) ProtoMessage() {}
 
 func (x *StageWorkspaceBinaryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[34]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2596,7 +2712,7 @@ func (x *StageWorkspaceBinaryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StageWorkspaceBinaryResult.ProtoReflect.Descriptor instead.
 func (*StageWorkspaceBinaryResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{34}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *StageWorkspaceBinaryResult) GetReceivedBytes() uint64 {
@@ -2628,7 +2744,7 @@ type SwapWorkspaceBinaryResult struct {
 
 func (x *SwapWorkspaceBinaryResult) Reset() {
 	*x = SwapWorkspaceBinaryResult{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[35]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2640,7 +2756,7 @@ func (x *SwapWorkspaceBinaryResult) String() string {
 func (*SwapWorkspaceBinaryResult) ProtoMessage() {}
 
 func (x *SwapWorkspaceBinaryResult) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[35]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2653,7 +2769,7 @@ func (x *SwapWorkspaceBinaryResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SwapWorkspaceBinaryResult.ProtoReflect.Descriptor instead.
 func (*SwapWorkspaceBinaryResult) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{35}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SwapWorkspaceBinaryResult) GetState() string {
@@ -2714,7 +2830,7 @@ type Response struct {
 
 func (x *Response) Reset() {
 	*x = Response{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[36]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2726,7 +2842,7 @@ func (x *Response) String() string {
 func (*Response) ProtoMessage() {}
 
 func (x *Response) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[36]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2739,7 +2855,7 @@ func (x *Response) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Response.ProtoReflect.Descriptor instead.
 func (*Response) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{36}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *Response) GetOk() bool {
@@ -2926,7 +3042,7 @@ type Ready struct {
 
 func (x *Ready) Reset() {
 	*x = Ready{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[37]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2938,7 +3054,7 @@ func (x *Ready) String() string {
 func (*Ready) ProtoMessage() {}
 
 func (x *Ready) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[37]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2951,7 +3067,7 @@ func (x *Ready) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ready.ProtoReflect.Descriptor instead.
 func (*Ready) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{37}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *Ready) GetBootId() string {
@@ -2984,7 +3100,7 @@ type AgentEvent struct {
 
 func (x *AgentEvent) Reset() {
 	*x = AgentEvent{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[38]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2996,7 +3112,7 @@ func (x *AgentEvent) String() string {
 func (*AgentEvent) ProtoMessage() {}
 
 func (x *AgentEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[38]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3009,7 +3125,7 @@ func (x *AgentEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentEvent.ProtoReflect.Descriptor instead.
 func (*AgentEvent) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{38}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *AgentEvent) GetAgent() string {
@@ -3073,7 +3189,7 @@ type AgentState struct {
 
 func (x *AgentState) Reset() {
 	*x = AgentState{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[39]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3085,7 +3201,7 @@ func (x *AgentState) String() string {
 func (*AgentState) ProtoMessage() {}
 
 func (x *AgentState) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[39]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3098,7 +3214,7 @@ func (x *AgentState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AgentState.ProtoReflect.Descriptor instead.
 func (*AgentState) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{39}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *AgentState) GetAgent() string {
@@ -3149,7 +3265,7 @@ type Warning struct {
 
 func (x *Warning) Reset() {
 	*x = Warning{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[40]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3161,7 +3277,7 @@ func (x *Warning) String() string {
 func (*Warning) ProtoMessage() {}
 
 func (x *Warning) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[40]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3174,7 +3290,7 @@ func (x *Warning) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Warning.ProtoReflect.Descriptor instead.
 func (*Warning) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{40}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *Warning) GetKind() string {
@@ -3254,7 +3370,7 @@ type Question struct {
 
 func (x *Question) Reset() {
 	*x = Question{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[41]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3266,7 +3382,7 @@ func (x *Question) String() string {
 func (*Question) ProtoMessage() {}
 
 func (x *Question) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[41]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3279,7 +3395,7 @@ func (x *Question) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Question.ProtoReflect.Descriptor instead.
 func (*Question) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{41}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *Question) GetQuestionId() string {
@@ -3399,7 +3515,7 @@ type ConnectorAuthFailed struct {
 
 func (x *ConnectorAuthFailed) Reset() {
 	*x = ConnectorAuthFailed{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[42]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3411,7 +3527,7 @@ func (x *ConnectorAuthFailed) String() string {
 func (*ConnectorAuthFailed) ProtoMessage() {}
 
 func (x *ConnectorAuthFailed) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[42]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3424,7 +3540,7 @@ func (x *ConnectorAuthFailed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConnectorAuthFailed.ProtoReflect.Descriptor instead.
 func (*ConnectorAuthFailed) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{42}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *ConnectorAuthFailed) GetConnectorId() string {
@@ -3471,7 +3587,7 @@ type TriggerRun struct {
 
 func (x *TriggerRun) Reset() {
 	*x = TriggerRun{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[43]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3483,7 +3599,7 @@ func (x *TriggerRun) String() string {
 func (*TriggerRun) ProtoMessage() {}
 
 func (x *TriggerRun) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[43]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3496,7 +3612,7 @@ func (x *TriggerRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TriggerRun.ProtoReflect.Descriptor instead.
 func (*TriggerRun) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{43}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *TriggerRun) GetRunId() string {
@@ -3616,7 +3732,7 @@ type Notify struct {
 
 func (x *Notify) Reset() {
 	*x = Notify{}
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[44]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3628,7 +3744,7 @@ func (x *Notify) String() string {
 func (*Notify) ProtoMessage() {}
 
 func (x *Notify) ProtoReflect() protoreflect.Message {
-	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[44]
+	mi := &file_repose_guestd_v1_guestd_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3641,7 +3757,7 @@ func (x *Notify) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Notify.ProtoReflect.Descriptor instead.
 func (*Notify) Descriptor() ([]byte, []int) {
-	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{44}
+	return file_repose_guestd_v1_guestd_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *Notify) GetN() isNotify_N {
@@ -3878,7 +3994,7 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\fpayload_path\x18\x06 \x01(\tR\vpayloadPath\"u\n" +
 	"\tApplyMenu\x12-\n" +
 	"\x04menu\x18\x01 \x01(\v2\x19.repose.hostd.v1.MenuSpecR\x04menu\x129\n" +
-	"\x19replay_after_base_upgrade\x18\x02 \x01(\bR\x16replayAfterBaseUpgrade\"\x80\v\n" +
+	"\x19replay_after_base_upgrade\x18\x02 \x01(\bR\x16replayAfterBaseUpgrade\"\xc8\v\n" +
 	"\aRequest\x12,\n" +
 	"\x04ping\x18\x01 \x01(\v2\x16.repose.guestd.v1.PingH\x00R\x04ping\x122\n" +
 	"\x06freeze\x18\x02 \x01(\v2\x18.repose.guestd.v1.FreezeH\x00R\x06freeze\x12,\n" +
@@ -3904,8 +4020,15 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"apply_menu\x18\x12 \x01(\v2\x1b.repose.guestd.v1.ApplyMenuH\x00R\tapplyMenu\x12N\n" +
 	"\x10write_connectors\x18\x13 \x01(\v2!.repose.guestd.v1.WriteConnectorsH\x00R\x0fwriteConnectors\x12^\n" +
 	"\x16stage_workspace_binary\x18\x14 \x01(\v2&.repose.guestd.v1.StageWorkspaceBinaryH\x00R\x14stageWorkspaceBinary\x12[\n" +
-	"\x15swap_workspace_binary\x18\x15 \x01(\v2%.repose.guestd.v1.SwapWorkspaceBinaryH\x00R\x13swapWorkspaceBinaryB\x05\n" +
-	"\x03req\"\xcc\x01\n" +
+	"\x15swap_workspace_binary\x18\x15 \x01(\v2%.repose.guestd.v1.SwapWorkspaceBinaryH\x00R\x13swapWorkspaceBinary\x12F\n" +
+	"\x0eset_host_ports\x18\x16 \x01(\v2\x1e.repose.guestd.v1.SetHostPortsH\x00R\fsetHostPortsB\x05\n" +
+	"\x03req\"F\n" +
+	"\bHostPort\x12\x1d\n" +
+	"\n" +
+	"guest_port\x18\x01 \x01(\rR\tguestPort\x12\x1b\n" +
+	"\thost_port\x18\x02 \x01(\rR\bhostPort\"@\n" +
+	"\fSetHostPorts\x120\n" +
+	"\x05ports\x18\x01 \x03(\v2\x1a.repose.guestd.v1.HostPortR\x05ports\"\xcc\x01\n" +
 	"\x14StageWorkspaceBinary\x12\x1f\n" +
 	"\vtransfer_id\x18\x01 \x01(\tR\n" +
 	"transferId\x12\x18\n" +
@@ -4085,7 +4208,7 @@ func file_repose_guestd_v1_guestd_proto_rawDescGZIP() []byte {
 	return file_repose_guestd_v1_guestd_proto_rawDescData
 }
 
-var file_repose_guestd_v1_guestd_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
+var file_repose_guestd_v1_guestd_proto_msgTypes = make([]protoimpl.MessageInfo, 47)
 var file_repose_guestd_v1_guestd_proto_goTypes = []any{
 	(*Envelope)(nil),                   // 0: repose.guestd.v1.Envelope
 	(*Secret)(nil),                     // 1: repose.guestd.v1.Secret
@@ -4110,41 +4233,43 @@ var file_repose_guestd_v1_guestd_proto_goTypes = []any{
 	(*RunTrigger)(nil),                 // 20: repose.guestd.v1.RunTrigger
 	(*ApplyMenu)(nil),                  // 21: repose.guestd.v1.ApplyMenu
 	(*Request)(nil),                    // 22: repose.guestd.v1.Request
-	(*StageWorkspaceBinary)(nil),       // 23: repose.guestd.v1.StageWorkspaceBinary
-	(*SwapWorkspaceBinary)(nil),        // 24: repose.guestd.v1.SwapWorkspaceBinary
-	(*Error)(nil),                      // 25: repose.guestd.v1.Error
-	(*PingResult)(nil),                 // 26: repose.guestd.v1.PingResult
-	(*SwitchResult)(nil),               // 27: repose.guestd.v1.SwitchResult
-	(*GrowFsResult)(nil),               // 28: repose.guestd.v1.GrowFsResult
-	(*SampleResult)(nil),               // 29: repose.guestd.v1.SampleResult
-	(*ExecResult)(nil),                 // 30: repose.guestd.v1.ExecResult
-	(*SayResult)(nil),                  // 31: repose.guestd.v1.SayResult
-	(*TriggerRunResult)(nil),           // 32: repose.guestd.v1.TriggerRunResult
-	(*ApplyMenuProgress)(nil),          // 33: repose.guestd.v1.ApplyMenuProgress
-	(*StageWorkspaceBinaryResult)(nil), // 34: repose.guestd.v1.StageWorkspaceBinaryResult
-	(*SwapWorkspaceBinaryResult)(nil),  // 35: repose.guestd.v1.SwapWorkspaceBinaryResult
-	(*Response)(nil),                   // 36: repose.guestd.v1.Response
-	(*Ready)(nil),                      // 37: repose.guestd.v1.Ready
-	(*AgentEvent)(nil),                 // 38: repose.guestd.v1.AgentEvent
-	(*AgentState)(nil),                 // 39: repose.guestd.v1.AgentState
-	(*Warning)(nil),                    // 40: repose.guestd.v1.Warning
-	(*Question)(nil),                   // 41: repose.guestd.v1.Question
-	(*ConnectorAuthFailed)(nil),        // 42: repose.guestd.v1.ConnectorAuthFailed
-	(*TriggerRun)(nil),                 // 43: repose.guestd.v1.TriggerRun
-	(*Notify)(nil),                     // 44: repose.guestd.v1.Notify
-	(*v1.ConnectorDelivery)(nil),       // 45: repose.hostd.v1.ConnectorDelivery
-	(*v1.MenuSpec)(nil),                // 46: repose.hostd.v1.MenuSpec
-	(*v1.GuestSignals)(nil),            // 47: repose.hostd.v1.GuestSignals
-	(*v1.ProcSample)(nil),              // 48: repose.hostd.v1.ProcSample
+	(*HostPort)(nil),                   // 23: repose.guestd.v1.HostPort
+	(*SetHostPorts)(nil),               // 24: repose.guestd.v1.SetHostPorts
+	(*StageWorkspaceBinary)(nil),       // 25: repose.guestd.v1.StageWorkspaceBinary
+	(*SwapWorkspaceBinary)(nil),        // 26: repose.guestd.v1.SwapWorkspaceBinary
+	(*Error)(nil),                      // 27: repose.guestd.v1.Error
+	(*PingResult)(nil),                 // 28: repose.guestd.v1.PingResult
+	(*SwitchResult)(nil),               // 29: repose.guestd.v1.SwitchResult
+	(*GrowFsResult)(nil),               // 30: repose.guestd.v1.GrowFsResult
+	(*SampleResult)(nil),               // 31: repose.guestd.v1.SampleResult
+	(*ExecResult)(nil),                 // 32: repose.guestd.v1.ExecResult
+	(*SayResult)(nil),                  // 33: repose.guestd.v1.SayResult
+	(*TriggerRunResult)(nil),           // 34: repose.guestd.v1.TriggerRunResult
+	(*ApplyMenuProgress)(nil),          // 35: repose.guestd.v1.ApplyMenuProgress
+	(*StageWorkspaceBinaryResult)(nil), // 36: repose.guestd.v1.StageWorkspaceBinaryResult
+	(*SwapWorkspaceBinaryResult)(nil),  // 37: repose.guestd.v1.SwapWorkspaceBinaryResult
+	(*Response)(nil),                   // 38: repose.guestd.v1.Response
+	(*Ready)(nil),                      // 39: repose.guestd.v1.Ready
+	(*AgentEvent)(nil),                 // 40: repose.guestd.v1.AgentEvent
+	(*AgentState)(nil),                 // 41: repose.guestd.v1.AgentState
+	(*Warning)(nil),                    // 42: repose.guestd.v1.Warning
+	(*Question)(nil),                   // 43: repose.guestd.v1.Question
+	(*ConnectorAuthFailed)(nil),        // 44: repose.guestd.v1.ConnectorAuthFailed
+	(*TriggerRun)(nil),                 // 45: repose.guestd.v1.TriggerRun
+	(*Notify)(nil),                     // 46: repose.guestd.v1.Notify
+	(*v1.ConnectorDelivery)(nil),       // 47: repose.hostd.v1.ConnectorDelivery
+	(*v1.MenuSpec)(nil),                // 48: repose.hostd.v1.MenuSpec
+	(*v1.GuestSignals)(nil),            // 49: repose.hostd.v1.GuestSignals
+	(*v1.ProcSample)(nil),              // 50: repose.hostd.v1.ProcSample
 }
 var file_repose_guestd_v1_guestd_proto_depIdxs = []int32{
 	22, // 0: repose.guestd.v1.Envelope.request:type_name -> repose.guestd.v1.Request
-	36, // 1: repose.guestd.v1.Envelope.response:type_name -> repose.guestd.v1.Response
-	44, // 2: repose.guestd.v1.Envelope.notify:type_name -> repose.guestd.v1.Notify
+	38, // 1: repose.guestd.v1.Envelope.response:type_name -> repose.guestd.v1.Response
+	46, // 2: repose.guestd.v1.Envelope.notify:type_name -> repose.guestd.v1.Notify
 	1,  // 3: repose.guestd.v1.WriteSecrets.secrets:type_name -> repose.guestd.v1.Secret
-	45, // 4: repose.guestd.v1.WriteConnectors.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
+	47, // 4: repose.guestd.v1.WriteConnectors.connectors:type_name -> repose.hostd.v1.ConnectorDelivery
 	17, // 5: repose.guestd.v1.SetTriggers.triggers:type_name -> repose.guestd.v1.Trigger
-	46, // 6: repose.guestd.v1.ApplyMenu.menu:type_name -> repose.hostd.v1.MenuSpec
+	48, // 6: repose.guestd.v1.ApplyMenu.menu:type_name -> repose.hostd.v1.MenuSpec
 	2,  // 7: repose.guestd.v1.Request.ping:type_name -> repose.guestd.v1.Ping
 	3,  // 8: repose.guestd.v1.Request.freeze:type_name -> repose.guestd.v1.Freeze
 	4,  // 9: repose.guestd.v1.Request.thaw:type_name -> repose.guestd.v1.Thaw
@@ -4164,34 +4289,36 @@ var file_repose_guestd_v1_guestd_proto_depIdxs = []int32{
 	19, // 23: repose.guestd.v1.Request.write_trigger_prompt:type_name -> repose.guestd.v1.WriteTriggerPrompt
 	21, // 24: repose.guestd.v1.Request.apply_menu:type_name -> repose.guestd.v1.ApplyMenu
 	9,  // 25: repose.guestd.v1.Request.write_connectors:type_name -> repose.guestd.v1.WriteConnectors
-	23, // 26: repose.guestd.v1.Request.stage_workspace_binary:type_name -> repose.guestd.v1.StageWorkspaceBinary
-	24, // 27: repose.guestd.v1.Request.swap_workspace_binary:type_name -> repose.guestd.v1.SwapWorkspaceBinary
-	47, // 28: repose.guestd.v1.SampleResult.signals:type_name -> repose.hostd.v1.GuestSignals
-	48, // 29: repose.guestd.v1.SampleResult.procs:type_name -> repose.hostd.v1.ProcSample
-	25, // 30: repose.guestd.v1.Response.error:type_name -> repose.guestd.v1.Error
-	26, // 31: repose.guestd.v1.Response.ping:type_name -> repose.guestd.v1.PingResult
-	27, // 32: repose.guestd.v1.Response.switch:type_name -> repose.guestd.v1.SwitchResult
-	28, // 33: repose.guestd.v1.Response.grow_fs:type_name -> repose.guestd.v1.GrowFsResult
-	29, // 34: repose.guestd.v1.Response.sample:type_name -> repose.guestd.v1.SampleResult
-	30, // 35: repose.guestd.v1.Response.exec:type_name -> repose.guestd.v1.ExecResult
-	31, // 36: repose.guestd.v1.Response.say:type_name -> repose.guestd.v1.SayResult
-	32, // 37: repose.guestd.v1.Response.trigger_run:type_name -> repose.guestd.v1.TriggerRunResult
-	33, // 38: repose.guestd.v1.Response.apply_menu:type_name -> repose.guestd.v1.ApplyMenuProgress
-	34, // 39: repose.guestd.v1.Response.stage_workspace_binary:type_name -> repose.guestd.v1.StageWorkspaceBinaryResult
-	35, // 40: repose.guestd.v1.Response.swap_workspace_binary:type_name -> repose.guestd.v1.SwapWorkspaceBinaryResult
-	37, // 41: repose.guestd.v1.Notify.ready:type_name -> repose.guestd.v1.Ready
-	38, // 42: repose.guestd.v1.Notify.agent_event:type_name -> repose.guestd.v1.AgentEvent
-	39, // 43: repose.guestd.v1.Notify.agent_state:type_name -> repose.guestd.v1.AgentState
-	40, // 44: repose.guestd.v1.Notify.warning:type_name -> repose.guestd.v1.Warning
-	41, // 45: repose.guestd.v1.Notify.question:type_name -> repose.guestd.v1.Question
-	43, // 46: repose.guestd.v1.Notify.trigger_run:type_name -> repose.guestd.v1.TriggerRun
-	33, // 47: repose.guestd.v1.Notify.apply_menu_progress:type_name -> repose.guestd.v1.ApplyMenuProgress
-	42, // 48: repose.guestd.v1.Notify.connector_auth_failed:type_name -> repose.guestd.v1.ConnectorAuthFailed
-	49, // [49:49] is the sub-list for method output_type
-	49, // [49:49] is the sub-list for method input_type
-	49, // [49:49] is the sub-list for extension type_name
-	49, // [49:49] is the sub-list for extension extendee
-	0,  // [0:49] is the sub-list for field type_name
+	25, // 26: repose.guestd.v1.Request.stage_workspace_binary:type_name -> repose.guestd.v1.StageWorkspaceBinary
+	26, // 27: repose.guestd.v1.Request.swap_workspace_binary:type_name -> repose.guestd.v1.SwapWorkspaceBinary
+	24, // 28: repose.guestd.v1.Request.set_host_ports:type_name -> repose.guestd.v1.SetHostPorts
+	23, // 29: repose.guestd.v1.SetHostPorts.ports:type_name -> repose.guestd.v1.HostPort
+	49, // 30: repose.guestd.v1.SampleResult.signals:type_name -> repose.hostd.v1.GuestSignals
+	50, // 31: repose.guestd.v1.SampleResult.procs:type_name -> repose.hostd.v1.ProcSample
+	27, // 32: repose.guestd.v1.Response.error:type_name -> repose.guestd.v1.Error
+	28, // 33: repose.guestd.v1.Response.ping:type_name -> repose.guestd.v1.PingResult
+	29, // 34: repose.guestd.v1.Response.switch:type_name -> repose.guestd.v1.SwitchResult
+	30, // 35: repose.guestd.v1.Response.grow_fs:type_name -> repose.guestd.v1.GrowFsResult
+	31, // 36: repose.guestd.v1.Response.sample:type_name -> repose.guestd.v1.SampleResult
+	32, // 37: repose.guestd.v1.Response.exec:type_name -> repose.guestd.v1.ExecResult
+	33, // 38: repose.guestd.v1.Response.say:type_name -> repose.guestd.v1.SayResult
+	34, // 39: repose.guestd.v1.Response.trigger_run:type_name -> repose.guestd.v1.TriggerRunResult
+	35, // 40: repose.guestd.v1.Response.apply_menu:type_name -> repose.guestd.v1.ApplyMenuProgress
+	36, // 41: repose.guestd.v1.Response.stage_workspace_binary:type_name -> repose.guestd.v1.StageWorkspaceBinaryResult
+	37, // 42: repose.guestd.v1.Response.swap_workspace_binary:type_name -> repose.guestd.v1.SwapWorkspaceBinaryResult
+	39, // 43: repose.guestd.v1.Notify.ready:type_name -> repose.guestd.v1.Ready
+	40, // 44: repose.guestd.v1.Notify.agent_event:type_name -> repose.guestd.v1.AgentEvent
+	41, // 45: repose.guestd.v1.Notify.agent_state:type_name -> repose.guestd.v1.AgentState
+	42, // 46: repose.guestd.v1.Notify.warning:type_name -> repose.guestd.v1.Warning
+	43, // 47: repose.guestd.v1.Notify.question:type_name -> repose.guestd.v1.Question
+	45, // 48: repose.guestd.v1.Notify.trigger_run:type_name -> repose.guestd.v1.TriggerRun
+	35, // 49: repose.guestd.v1.Notify.apply_menu_progress:type_name -> repose.guestd.v1.ApplyMenuProgress
+	44, // 50: repose.guestd.v1.Notify.connector_auth_failed:type_name -> repose.guestd.v1.ConnectorAuthFailed
+	51, // [51:51] is the sub-list for method output_type
+	51, // [51:51] is the sub-list for method input_type
+	51, // [51:51] is the sub-list for extension type_name
+	51, // [51:51] is the sub-list for extension extendee
+	0,  // [0:51] is the sub-list for field type_name
 }
 
 func init() { file_repose_guestd_v1_guestd_proto_init() }
@@ -4227,8 +4354,9 @@ func file_repose_guestd_v1_guestd_proto_init() {
 		(*Request_WriteConnectors)(nil),
 		(*Request_StageWorkspaceBinary)(nil),
 		(*Request_SwapWorkspaceBinary)(nil),
+		(*Request_SetHostPorts)(nil),
 	}
-	file_repose_guestd_v1_guestd_proto_msgTypes[36].OneofWrappers = []any{
+	file_repose_guestd_v1_guestd_proto_msgTypes[38].OneofWrappers = []any{
 		(*Response_Ping)(nil),
 		(*Response_Switch)(nil),
 		(*Response_GrowFs)(nil),
@@ -4240,7 +4368,7 @@ func file_repose_guestd_v1_guestd_proto_init() {
 		(*Response_StageWorkspaceBinary)(nil),
 		(*Response_SwapWorkspaceBinary)(nil),
 	}
-	file_repose_guestd_v1_guestd_proto_msgTypes[44].OneofWrappers = []any{
+	file_repose_guestd_v1_guestd_proto_msgTypes[46].OneofWrappers = []any{
 		(*Notify_Ready)(nil),
 		(*Notify_AgentEvent)(nil),
 		(*Notify_AgentState)(nil),
@@ -4256,7 +4384,7 @@ func file_repose_guestd_v1_guestd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_repose_guestd_v1_guestd_proto_rawDesc), len(file_repose_guestd_v1_guestd_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   45,
+			NumMessages:   47,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

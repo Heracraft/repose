@@ -57,7 +57,8 @@ An invite link (`/try/<code>`) gives you a hosted trial pass on Solo, Plus or Pr
 
 If the machines are yours, Linux x86 machines or Mac minis, the Your own hardware plan is **$10 a month** for any number of hosts you own, with **14 days free and no card** first. [Your own hardware](/docs/own-hardware) has the rest.
 
-- You can't switch between Your own hardware and a hosted plan. Cancel one, and choose the other when it ends.
+- Upgrading from Your own hardware to Solo, Plus or Pro takes effect at once, prorated, when seats are free.
+- Downgrading from a hosted plan to Your own hardware takes effect at your next renewal. Machines on repose's servers stop then with a snapshot; machines on your own hosts keep running.
 
 ### The 14 days free
 

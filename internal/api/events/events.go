@@ -70,10 +70,8 @@ var notifyKinds = map[string]bool{
 	// A temporary machine an hour from its end, and its end (internal/api/
 	// temp, DECISIONS I-347).
 	"temp_expiring": true, "temp_destroyed": true,
-	// A trigger's run that failed (DECISIONS I-1256). A platform kind,
-	// so it is never held while the owner is attached: a trigger failing
-	// in silence is the failure triggers exist to make visible. A run
-	// that ended well notifies only what the agent itself sent.
+	// A trigger's run that failed (DECISIONS I-1256). A run that ended well
+	// notifies only what the agent itself sent.
 	"trigger_failed": true,
 	// The account's machine.nix did not build or apply on a project
 	// (DECISIONS I-490).

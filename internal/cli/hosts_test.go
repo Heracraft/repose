@@ -544,8 +544,9 @@ func TestRemovingAHostThatIsGoneSaysWhatGoesWithIt(t *testing.T) {
 
 // ENG-204, DECISIONS I-1590: an x86 box keeps hostd and its disk until
 // its installer's --uninstall runs there, so removing the host says the
-// one line to run; a Mac's does not, since the CLI removes repose there.
-func TestHostRmOfAnX86BoxSaysHowToUninstall(t *testing.T) {
+// one line to run. A Mac removed from another computer keeps it too, and
+// gets its own line (DECISIONS I-2820).
+func TestHostRmSaysHowToUninstall(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	e, _ := newRoundtripEnv(t, fake)
@@ -555,7 +556,8 @@ func TestHostRmOfAnX86BoxSaysHowToUninstall(t *testing.T) {
 
 	for _, c := range []struct{ arch, want string }{
 		{"x86_64", "Repose still runs on box until this runs there as root:\n  " + hostUninstallX86 + "\n"},
-		{"aarch64", ""},
+		{"aarch64", "Repose still runs on box until this runs there:\n  " + hostUninstallMac + "\n"},
+		{"", ""},
 	} {
 		errOut := &discardWriter{}
 		e.Out, e.ErrOut = &discardWriter{}, errOut
@@ -565,7 +567,7 @@ func TestHostRmOfAnX86BoxSaysHowToUninstall(t *testing.T) {
 			t.Fatalf("%s: %v", c.arch, err)
 		}
 		got := errOut.buf.String()
-		if c.want != "" && !strings.Contains(got, hostUninstallX86) || c.want == "" && strings.Contains(got, hostUninstallX86) {
+		if !strings.Contains(got, c.want) || c.want == "" && strings.Contains(got, "still runs") {
 			t.Errorf("%s: stderr %q", c.arch, got)
 		}
 	}

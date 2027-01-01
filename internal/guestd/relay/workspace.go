@@ -48,6 +48,9 @@ const (
 	// wsEventTimeout bounds pushing one live relay.message / relay.delivery / relay.peers
 	// event to repose-workspace's in-memory SSE broker.
 	wsEventTimeout = 1500 * time.Millisecond
+	// wsModelsTimeout bounds GET /internal/relay/models on relay.sock when an
+	// agent calls agents_list(include_models=true) (DECISIONS I-2813).
+	wsModelsTimeout = 5 * time.Second
 	// wsMainTimeout bounds asking systemd for the unit's main process, inside
 	// the 2.5 s the daemon waits for its sync.
 	wsMainTimeout = 2 * time.Second
@@ -80,6 +83,7 @@ type WorkspacePeer struct {
 	Name           string `json:"name"`
 	Title          string `json:"title,omitempty"`
 	Agent          string `json:"agent"`
+	Model          string `json:"model,omitempty"`
 	Dir            string `json:"dir,omitempty"`
 	Branch         string `json:"branch,omitempty"`
 	AccessMode     string `json:"access_mode,omitempty"` // plan | supervised | full (I-2604)
@@ -333,6 +337,8 @@ func workspacePeersFingerprint(peers map[string]WorkspacePeer) string {
 		b.WriteByte('|')
 		b.WriteString(p.Agent)
 		b.WriteByte('|')
+		b.WriteString(p.Model)
+		b.WriteByte('|')
 		b.WriteString(p.Name)
 		b.WriteByte('|')
 		b.WriteString(p.Title)
@@ -582,12 +588,37 @@ func sanitizeWorkspacePeerName(name, agent, threadID string) string {
 	return agent
 }
 
+// VersionGatedCatalog describes a model filtered out by the installed CLI
+// version floor so agents know why a newer model ID is unavailable (I-2813).
+type VersionGatedCatalog struct {
+	ID         string `json:"id"`
+	MinVersion string `json:"min_version"`
+}
+
+// AgentModelCatalog is one installed harness entry returned by
+// GET /internal/relay/models and agents_list(include_models=true) (I-2813).
+type AgentModelCatalog struct {
+	Agent            string                `json:"agent"`
+	DefaultModel     string                `json:"default_model,omitempty"`
+	DefaultEffort    string                `json:"default_effort,omitempty"`
+	Models           []string              `json:"models,omitempty"`
+	TotalModels      int                   `json:"total_models,omitempty"`
+	InstalledVersion string                `json:"installed_version,omitempty"`
+	VersionGated     []VersionGatedCatalog `json:"version_gated,omitempty"`
+}
+
+// WorkspaceModelsResponse is the JSON answer from GET /internal/relay/models.
+type WorkspaceModelsResponse struct {
+	Agents []AgentModelCatalog `json:"agents"`
+}
+
 func workspacePeerToRelayAgent(p WorkspacePeer) sample.RelayAgent {
 	pids := make([]int, len(p.ActivePIDs))
 	copy(pids, p.ActivePIDs)
 	return sample.RelayAgent{
 		ID:             p.ID,
 		Agent:          p.Agent,
+		Model:          p.Model,
 		Name:           p.Name,
 		Title:          p.Title,
 		ThreadID:       p.ThreadID,
@@ -603,6 +634,68 @@ func workspacePeerToRelayAgent(p WorkspacePeer) sample.RelayAgent {
 		UpdatedAt:      p.UpdatedAt,
 		SpawnedBy:      p.SpawnedBy,
 	}
+}
+
+// fetchWorkspaceModels queries GET /internal/relay/models over relay.sock so
+// agents_list(include_models=true) returns live defaults and available model IDs
+// without bloating guestd memory or default peer listings (I-2813).
+func (r *Relay) fetchWorkspaceModels(ctx context.Context) ([]AgentModelCatalog, error) {
+	if r.cfg.WorkspaceModels != nil {
+		return r.cfg.WorkspaceModels(ctx)
+	}
+	r.ensureWorkspaceAwake(ctx, true)
+	for attempt := 0; attempt < 2; attempt++ {
+		r.mu.Lock()
+		r.reapDeadWorkspaceLocked()
+		sock := r.wsCallbackSock
+		expectedPID := r.wsPID
+		verifyPeer := r.wsPID > 1 && r.wsStart != ""
+		syncedAt := r.wsSyncedAt
+		r.mu.Unlock()
+
+		if sock == "" {
+			if attempt == 0 && r.recoverWorkspaceBridge(ctx, expectedPID, syncedAt) {
+				continue
+			}
+			return nil, errors.New("workspace bridge not connected")
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, wsModelsTimeout)
+		client, cleanup := r.workspaceHTTPClient(wsModelsTimeout, sock, expectedPID, verifyPeer)
+		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://workspace/internal/relay/models", nil)
+		if err != nil {
+			cleanup()
+			cancel()
+			return nil, err
+		}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			cleanup()
+			cancel()
+			canRetry := attempt == 0 && (errors.Is(err, errWorkspaceBridgeDial) || errors.Is(err, errWorkspaceSocketMismatch))
+			if canRetry && r.recoverWorkspaceBridge(ctx, expectedPID, syncedAt) {
+				continue
+			}
+			return nil, errors.New("workspace bridge did not answer")
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+		_ = resp.Body.Close()
+		cleanup()
+		cancel()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, errors.New("workspace daemon predates model discovery")
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("workspace bridge returned HTTP %d", resp.StatusCode)
+		}
+		var out WorkspaceModelsResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, errors.New("invalid model catalog response")
+		}
+		return out.Agents, nil
+	}
+	return nil, errors.New("workspace bridge did not answer")
 }
 
 // reapDeadWorkspaceLocked drops stale Workspace registration state when

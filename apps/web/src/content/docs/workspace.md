@@ -10,27 +10,27 @@ Open **Workspace** (`/workspace`) in a browser or [Repose Desktop](/docs/desktop
 
 ## Threads and machines
 
-The left rail lists every machine and its state. Pick one to see its threads or start one with any installed agent.
+The left rail lists machines and states; pick one for its threads or start one with any installed agent.
 
-The right-edge rail opens **Preview**, **Browser**, **Files**, **Machine** and **Terminal**.
+The right rail opens **Preview**, **Browser**, **Files**, **Machine** and **Terminal**.
 
 On a project page, **Open in Workspace** opens its machine; **Threads** lists five (those needing you first), and **Messages** shows terminal agents.
 
-Opening `/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting. Opening a thread or typing in the composer wakes its machine. Actions show **Resume**, **Thaw** and **Start**.
+`/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting; opening a thread or typing wakes it. Actions show **Resume**, **Thaw** and **Start**.
 
-**New machine** takes a name, a size and a [GitHub](/docs/connectors-github) repository to clone.
+**New machine** takes a name, size and [GitHub](/docs/connectors-github) repo.
 
-Workspace updates without stopping turns, queued messages or servers.
+Workspace updates without stopping turns, queues or servers.
 
-Switch the rail between **By machine**, **Groups** and **Most recent**. A phone's title lists one group or machine.
+Switch the rail between **By machine**, **Groups** and **Most recent**. Phones show one group or machine.
 
-Drag rows or a selection onto a group. Pin threads, rename with `F2`, or use `⌘+click`, `Shift+click` or **Select** to mark done, group or delete several.
+Drag rows onto a group. Pin, rename with `F2`, or use `⌘+click`, `Shift+click` or **Select** to mark done, group or delete several. **Pick** → **Suggest done** selects threads that look finished.
 
-Press `?` or `Ctrl+/` for shortcuts. Right-click a surface item for its actions; `Shift` + right-click opens the browser menu.
+Press `?` or `⌘/` for shortcuts, or `⌘,` for **Workspace settings** to search, rebind, or import `keybindings.json` (T3 Code, Orca, Claude Code). Right-click for actions; `Shift` + right-click opens the browser menu.
 
-Pick **Subscribe** in a thread menu for a chime when it stops or waits, without a [notification](/docs/notifications).
+Pick **Subscribe** in a thread menu for a chime on stop or wait, without a [notification](/docs/notifications).
 
-Your groups, sidebar view, read status, font size and default model sync across devices; drafts and panel sizes stay local.
+Groups, sidebar view, read status, font size, default model and shortcuts sync across devices; drafts and panel sizes stay local.
 
 New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated and saving agent, model and effort per machine. Switch **YOLO**, **Ask first** (edits, commands, fetches, MCP calls) and **Plan only**, mid-turn too.
 
@@ -74,11 +74,11 @@ Type or tap `/` in the composer for commands and manual skills (`user-invocable:
 - `/yolo`, `/ask` and `/plan` switch access and send an optional prompt.
 - `/effort <level>` sets reasoning effort; `/thinking` toggles default thinking expansion; `/zoom [in|out|reset]` resizes text.
 
-Type or tap `$` to insert skills; currency, code and `!` commands ignore it. Prefix a prompt with `!` to run a shell command in the thread's worktree, mid-turn too. It ends after 50 seconds; **Run in terminal** does not.
+Type `$` for skills; `!` runs inline shell (50 s limit; **Run in terminal** has none). With a [Mac host](/docs/own-hardware#voice-dictation-on-a-mac), tap the mic or `⌥⇧D` (`Alt+Shift+D`, tap/hold, `Esc` cancels) for English dictation; text inserts unsent.
 
 ## Terminal and scripts
 
-Press `Ctrl+J` (`⌘J`) or **Terminal** on the rail. It starts in the thread's worktree. Hiding the panel or closing the page keeps your programs running, [paused](/docs/lifecycle#paused-and-frozen-machines) with the machine. With `tmux`, `repose attach` shows the same windows.
+Press `Ctrl+J` (`⌘J`) or **Terminal** on the rail. It starts in the thread's worktree. Hiding it or closing the page keeps programs running, [paused](/docs/lifecycle#paused-and-frozen-machines) with the machine. With `tmux`, `repose attach` shows the same windows.
 
 **Scripts** lists the commands you save, with a folder and a `Ctrl+Shift+1` to `9` shortcut, and those in `package.json`, `Makefile` and `justfile`. You save them as plain text, so write a secret as `$NAME`.
 
@@ -88,7 +88,7 @@ Click `:PORT` above a terminal to preview the app.
 
 Workspace saves a hidden Git checkpoint around each turn, outside your index and branches. **Rewind** a prompt to edit it again, with or without restoring files. `.gitignore`d files stay.
 
-Pick or create a worktree before Turn 1, switch or create branches when idle, and open linked PRs. Click `+N -M` for uncommitted or per-turn diffs, or **Ship / PR** to commit, push, pull or open a PR with a default-branch guardrail.
+Click the branch icon in a thread's head to see its branch, checkout and PR. Your phone lists them in the thread's **...** menu. Click `+N -M` for uncommitted or per-turn diffs, or **Ship / PR** to commit, push, pull or open a PR with a default-branch guardrail.
 
 ## File and folder viewer
 
@@ -118,8 +118,8 @@ Click `http://localhost:<port>` in chat to open it in **Preview**. Its menu pick
 
 - **Incoming messages:** peer turns and `agent_wait` replies show sender and branch context. Click the peer name to jump there.
 - **Outgoing sends and broadcasts:** `agent_send` shows recipients and delivery status.
-- **Subagents:** click one to read beside its parent in the same family; `Alt+click` or **Open in split** pins any thread there. Completed subagents fold under their parent (`repose-workspace subagent clear --all` clears them) and route approvals there. **Stop** keeps the session.
-- **Mid-turn messages:** sends steer the running turn at the next step. Pick **Send next** (**Queue** on a phone) to wait for turn end. On Gemini CLI it waits, or pick **Interrupt**.
+- **Subagents:** click one to read beside its parent; `Alt+click` or **Open in split** pins any thread there. Completed subagents fold under their parent (`repose-workspace subagent clear --all` clears them) and route approvals there. **Stop** keeps the session.
+- **Mid-turn messages:** `Enter` steers at the next step and `⌘↵` (`Ctrl+Enter`) sends next; flip defaults under **Workspace settings → Composer**. Gemini CLI waits, or pick **Interrupt**.
 
 ## Older machines
 

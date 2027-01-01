@@ -342,6 +342,11 @@ func (s *Server) waitEdgePeers(ctx context.Context, since string, wait time.Dura
 	}
 }
 
+// retiredPeerGrace is how long the edge keeps a removed host's
+// tunnel: two heartbeats and a slow line. The held ask reads the list again
+// at its deadline, so the peer goes at most edgePeersWaitMax later.
+const retiredPeerGrace = time.Minute
+
 // edgePeers is the list and its version, which moves with what the edge
 // acts on and not with a host's heartbeats.
 func (s *Server) edgePeers(ctx context.Context, q store.Querier) ([]map[string]any, string, error) {
@@ -366,7 +371,15 @@ func (s *Server) edgePeers(ctx context.Context, q store.Querier) ([]map[string]a
 		if h.RegisteredAt == nil && (h.JoinTokenHash == nil || (h.JoinTokenExpiresAt != nil && now.After(*h.JoinTokenExpiresAt))) {
 			continue
 		}
-		row := map[string]any{"host_id": h.ID, "name": h.Name, "wg_pubkey": *h.WGPubkey, "state": h.State}
+		// A host hears that it was removed in the refusal of its next
+		// heartbeat, so the edge keeps its tunnel until that has had time
+		// to cross. The api refuses the host from the moment it is
+		// retired; only the tunnel stays.
+		state := h.State
+		if state == "retired" && h.RegisteredAt != nil && now.Sub(h.UpdatedAt) < retiredPeerGrace {
+			state = "draining"
+		}
+		row := map[string]any{"host_id": h.ID, "name": h.Name, "wg_pubkey": *h.WGPubkey, "state": state}
 		if h.WGIP != nil {
 			row["wg_ip"] = h.WGIP.String()
 		}
@@ -374,7 +387,7 @@ func (s *Server) edgePeers(ctx context.Context, q store.Querier) ([]map[string]a
 			row["guest_cidr"] = h.GuestCIDR.String()
 		}
 		out = append(out, row)
-		_, _ = fmt.Fprintln(sum, h.ID, *h.WGPubkey, row["wg_ip"], row["guest_cidr"], h.State == "retired") // a hash never fails
+		_, _ = fmt.Fprintln(sum, h.ID, *h.WGPubkey, row["wg_ip"], row["guest_cidr"], state == "retired") // a hash never fails
 	}
 	return out, hex.EncodeToString(sum.Sum(nil)[:8]), nil
 }

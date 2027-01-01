@@ -79,3 +79,47 @@ func TestHostSetFreeze(t *testing.T) {
 		t.Fatal("took maybe")
 	}
 }
+
+// DECISIONS I-2819, I-2822: `repose host set NAME --voice on|off`. Neither
+// choice asks for confirmation (-y stays accepted), x86 hosts without voice
+// support are refused, and turning off removes model files.
+func TestHostSetVoice(t *testing.T) {
+	ctx := context.Background()
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	out := &discardWriter{}
+	e.Out = out
+
+	fake.AddOwnedLinuxHost("x86-box")
+	fake.AddOwnedLinuxHost("mac-mini")
+	fake.SetOwnedHostVoice("mac-mini", "off")
+
+	// x86 host without voice capability is refused.
+	if err := HostSetVoiceCmd(ctx, e, "x86-box", "on", true); err == nil {
+		t.Fatal("expected refusal on x86 host without voice support")
+	}
+	// Turning on succeeds in one step without -y.
+	if err := HostSetVoiceCmd(ctx, e, "mac-mini", "on", false); err != nil {
+		t.Fatalf("HostSetVoiceCmd(on): %v", err)
+	}
+	if !strings.Contains(out.buf.String(), "You can dictate in Workspace.") {
+		t.Fatalf("unexpected on output: %q", out.buf.String())
+	}
+	// -y stays accepted as a no-op.
+	out.buf.Reset()
+	if err := HostSetVoiceCmd(ctx, e, "mac-mini", "on", true); err != nil {
+		t.Fatalf("HostSetVoiceCmd(on, -y): %v", err)
+	}
+	// Turning off requires no confirmation.
+	out.buf.Reset()
+	if err := HostSetVoiceCmd(ctx, e, "mac-mini", "off", false); err != nil {
+		t.Fatalf("HostSetVoiceCmd(off): %v", err)
+	}
+	if !strings.Contains(out.buf.String(), "You turned off voice dictation on mac-mini.") {
+		t.Fatalf("unexpected off output: %q", out.buf.String())
+	}
+	if err := HostSetVoiceCmd(ctx, e, "mac-mini", "maybe", true); err == nil {
+		t.Fatal("expected usage error for invalid --voice value")
+	}
+}

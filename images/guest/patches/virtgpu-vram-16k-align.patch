@@ -1,0 +1,23 @@
+--- a/drivers/gpu/drm/virtio/virtgpu_vram.c
++++ b/drivers/gpu/drm/virtio/virtgpu_vram.c
+@@ -26,7 +26,7 @@
+ 	if (!drm_dev_enter(dev, &idx))
+ 		return -ENODEV;
+ 
+-	if (vm_size != vram->vram_node.size) {
++	if (vm_size > vram->vram_node.size) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+@@ -129,7 +129,8 @@
+ 	if (!vgdev->has_host_visible)
+ 		return -EINVAL;
+ 
+-	ret = drm_mm_insert_node(&vgdev->vram_mm, &vram->vram_node,
+-				 bo->base.base.size);
++	/* Apple Silicon VZVirtioSharedMemoryRegion requires 16 KiB offset & size alignment */
++	ret = drm_mm_insert_node_generic(&vgdev->vram_mm, &vram->vram_node,
++					 ALIGN(bo->base.base.size, 16384), 16384, 0,
++					 DRM_MM_INSERT_BEST);
+ 	if (ret)
+ 		return ret;

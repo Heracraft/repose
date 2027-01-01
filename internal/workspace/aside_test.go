@@ -350,3 +350,45 @@ func TestMergeLiveACPCommandsSkipsAsideBuiltins(t *testing.T) {
 		t.Fatalf("expected only custom non-builtin command, got %+v", got)
 	}
 }
+
+func TestCrossAgentAsideDoesNotInheritSourceAgentModel(t *testing.T) {
+	srv, slug := newTestAsideServer(t)
+	if _, err := srv.notifier.UpdatePreferences(slug, MachinePreferencesPatch{
+		AgentDefaults: map[AgentKind]AgentModelDefault{
+			AgentClaude: {Model: "claude-fable-5-2", Effort: EffortHigh},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	agyThread, err := srv.runner.CreateThread(context.Background(), slug, CreateThreadRequest{
+		Title: "Agy thread",
+		Agent: AgentAgy,
+		Model: "gemini-4-neon-high",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSpec asideRunSpec
+	srv.asideExecFn = func(_ context.Context, spec asideRunSpec) (asideExecResult, error) {
+		gotSpec = spec
+		return asideExecResult{AnswerMD: "ok", ExecutedModel: spec.Model}, nil
+	}
+	body, _ := json.Marshal(AsideQuestionRequest{
+		Agent:    AgentClaude,
+		Question: "Check this file",
+	})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/machines/"+slug+"/threads/"+agyThread.ID+"/aside", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res AsideQuestionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if gotSpec.Agent != AgentClaude || gotSpec.Model != "claude-fable-5-2" || res.Model != "claude-fable-5-2" {
+		t.Fatalf("cross-agent aside got spec=(%q, %q) res=%+v, want (claude, claude-fable-5-2)", gotSpec.Agent, gotSpec.Model, res)
+	}
+}

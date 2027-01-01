@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 interface TemplateItem {
+	label?: string;
+	role?: string;
+	accelerator?: string;
 	click?: () => void;
 	submenu?: TemplateItem[];
 }
@@ -88,5 +91,29 @@ describe('Updates & version entry points', () => {
 		expect(built.templates.length).toBeGreaterThan(0);
 		clickEvery(built.templates[built.templates.length - 1]);
 		expect(openUpdates).toHaveBeenCalledTimes(1);
+	});
+
+	it('wires macOS Cmd+Q quit role, Cmd+Shift+B App Preview parity, and forceReload in the application menu', () => {
+		Object.defineProperty(process, 'platform', { value: 'darwin' });
+		const sendAction = vi.fn();
+		buildApplicationMenu({ sendAction, openNewBrowserPopout: () => {} });
+		const menu = built.templates[0];
+
+		const appSubmenu = menu[0]?.submenu ?? [];
+		expect(appSubmenu.some((item) => item.role === 'quit')).toBe(true);
+
+		const viewMenu = menu.find((item) => item.label === 'View')?.submenu ?? [];
+		const shiftB = viewMenu.find((item) => item.accelerator === 'CmdOrCtrl+Shift+B');
+		expect(shiftB?.label).toBe('Toggle App Preview');
+		shiftB?.click?.();
+		expect(sendAction).toHaveBeenCalledWith('open-preview');
+
+		const machineBrowser = viewMenu.find((item) => item.label === 'Toggle Machine Browser');
+		expect(machineBrowser).toBeDefined();
+		expect(machineBrowser?.accelerator).toBeUndefined();
+		machineBrowser?.click?.();
+		expect(sendAction).toHaveBeenCalledWith('open-browser');
+
+		expect(viewMenu.some((item) => item.role === 'forceReload')).toBe(true);
 	});
 });

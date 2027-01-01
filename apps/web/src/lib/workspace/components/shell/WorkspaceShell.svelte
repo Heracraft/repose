@@ -1,21 +1,24 @@
 <script lang="ts">
-	import { onMount, type Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import { billingStore } from '$lib/billing.svelte';
 	import type { DesktopOs } from '$lib/desktopDownload';
 	import { trialOffer } from '$lib/components/projects/startOptions';
 	import OnboardingOverlay from '$lib/components/project/OnboardingOverlay.svelte';
-	import {
-		browserStorage,
-		dismissed,
-		readSeen,
-		workspaceAutoOpen,
-		writeSeen
-	} from '$lib/components/project/onboarding';
 	import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 	import { subscribeWorkspaceHost, workspaceHost } from '$lib/workspace/host';
+	import { hostAuth } from '$lib/workspace/hostAuth.svelte';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { railChildThreads } from '$lib/workspace/relayUi';
+	import {
+		loadSidebarOrgState,
+		makeThreadKey,
+		syncActiveThreadVisited,
+		syncThreadStatusMemory,
+		syncVisitedSubagentsForParent,
+		threadKeyOf
+	} from '$lib/workspace/sidebarOrg';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import DesktopNudge from './DesktopNudge.svelte';
 	import SurfaceRail from './SurfaceRail.svelte';
@@ -31,6 +34,7 @@
 	import GoalDialogs from './GoalDialogs.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
+	import WorkspaceSettings from '../settings/WorkspaceSettings.svelte';
 	import GoalsPage from '../goal/GoalsPage.svelte';
 	import GoalBeside from '../goal/GoalBeside.svelte';
 	import FileInspector from '../inspector/FileInspector.svelte';
@@ -143,7 +147,9 @@
 	// The goal column stands beside a thread when the width allows it, whatever the dock shows:
 	// opening Machine on a wide window no longer drops the goal (DECISIONS I-2759).
 	let hasBesideRoom = $derived.by(() => {
-		if (isMobile || workspaceStore.goalListOpen || isInspectorFull) return false;
+		if (isMobile || workspaceStore.goalListOpen || workspaceStore.settingsOpen || isInspectorFull) {
+			return false;
+		}
 		let area = workspaceAreaWidth;
 		if (area <= 0) {
 			if (typeof window === 'undefined') return true;
@@ -160,21 +166,22 @@
 	});
 	let showGoalBeside = $derived(hasBesideRoom && !goalUiState.besideCollapsed);
 
+	// Repose Desktop before sign-in: the window is the sign-in screen, with no
+	// control that needs an account or a machine.
+	let signedOut = $derived(hostAuth.needsSignIn);
+	// No machine to preview, browse or open a terminal on: the surface rail has nothing to open.
+	let noMachines = $derived(
+		signedOut || (workspaceStore.initialized && workspaceStore.machines.length === 0)
+	);
+
+	// The CLI walkthrough opens only from the start screen's "Show walkthrough"
+	// (StartMachineView). It never opens by itself: the start screen leads with
+	// New machine, and a dialog of commands over it was the first thing a new
+	// person met (owner, 2026-12-31).
 	let workspaceGuideOpen = $state(false);
-	let workspaceGuideChecked = false;
 
 	$effect(() => {
-		if (!workspaceMode.isHosted || !workspaceStore.initialized) return;
-		if (workspaceStore.machines.length > 0) {
-			workspaceGuideOpen = false;
-			workspaceGuideChecked = true;
-			return;
-		}
-		if (workspaceGuideChecked) return;
-		workspaceGuideChecked = true;
-		if (workspaceAutoOpen(workspaceStore.machines.length, readSeen(browserStorage()))) {
-			workspaceGuideOpen = true;
-		}
+		if (signedOut || workspaceStore.machines.length > 0) workspaceGuideOpen = false;
 	});
 
 	const guideGithubTrialHref = $derived.by(() => {
@@ -186,18 +193,18 @@
 
 	function closeWorkspaceGuide(): void {
 		workspaceGuideOpen = false;
-		const storage = browserStorage();
-		writeSeen(storage, dismissed(readSeen(storage), 'workspace-first'));
 	}
 
 	function openWorkspaceGuide(): void {
 		workspaceGuideOpen = true;
 	}
 
-	onMount(() => {
-		if (workspaceMode.isHosted) {
-			void billingStore.refresh({ maxAge: 30_000 }).catch(() => {});
-		}
+	// Billing says what the start screen and the New machine dialog offer (a free
+	// trial, a plan). The hosted app has an account at once; Repose Desktop has
+	// one from sign-in on, so this reads again when that changes.
+	let hasAccount = $derived(workspaceMode.isHosted || hostAuth.hasAccount);
+	$effect(() => {
+		if (hasAccount) void billingStore.refresh({ maxAge: 30_000 }).catch(() => {});
 	});
 
 	const trialBanner = $derived.by(() => {
@@ -277,6 +284,68 @@
 			(isMobile && (workspaceStore.mobileFileOpen || mobileView !== 'chat'))
 	);
 
+	// Keep working-since, unread-completion, and visited tracking running even when
+	// LeftRail and MobileInboxView are unmounted (hidden sidebar, closed drawer, or mobile chat).
+	let prevBgActiveKey: string | undefined = undefined;
+	let prevBgSideKey: string | undefined = undefined;
+	$effect(() => {
+		const listViewMounted =
+			(!isMobile && workspaceStore.railOpen) ||
+			(isMobile && !workspaceStore.mobileFileOpen && mobileView === 'inbox');
+		const activeKey =
+			workspaceStore.draftNewThread || !workspaceStore.activeThreadId || !workspaceStore.activeMachineSlug
+				? undefined
+				: makeThreadKey(workspaceStore.activeMachineSlug, workspaceStore.activeThreadId);
+		const sideKey =
+			workspaceStore.inspectorMode === 'thread' && workspaceStore.sideThread
+				? makeThreadKey(workspaceStore.sideThread.machine, workspaceStore.sideThread.threadId)
+				: undefined;
+		if (listViewMounted) {
+			prevBgActiveKey = activeKey;
+			prevBgSideKey = sideKey;
+			return;
+		}
+		const threads = workspaceStore.threads;
+		const activeKeyChanged = activeKey !== prevBgActiveKey;
+		prevBgActiveKey = activeKey;
+		const sideKeyChanged = sideKey !== prevBgSideKey;
+		prevBgSideKey = sideKey;
+		const nowMs = Date.now();
+		const current = untrack(() => workspaceStore.readSidebarOrg(loadSidebarOrgState()));
+		let next = syncThreadStatusMemory(current, threads, nowMs, activeKey, (t) =>
+			workspaceStore.isThreadCachedResting(t)
+		);
+		const childrenByParent = railChildThreads(threads, makeThreadKey, activeKey, sideKey);
+		const activeSummary = activeKey
+			? threads.find((t) => threadKeyOf(t) === activeKey)
+			: undefined;
+		next = syncActiveThreadVisited(next, activeKey, activeSummary?.updated_at, activeKeyChanged, nowMs);
+		if (activeKey) {
+			next = syncVisitedSubagentsForParent(next, activeKey, childrenByParent[activeKey], nowMs, (t) =>
+				workspaceStore.isThreadCachedResting(t)
+			);
+		}
+		const sideSummary = sideKey ? threads.find((t) => threadKeyOf(t) === sideKey) : undefined;
+		if (sideKey) {
+			next = syncActiveThreadVisited(next, sideKey, sideSummary?.updated_at, sideKeyChanged, nowMs);
+			next = syncVisitedSubagentsForParent(next, sideKey, childrenByParent[sideKey], nowMs, (t) =>
+				workspaceStore.isThreadCachedResting(t)
+			);
+		}
+		if (next !== current) {
+			const unseenChanged = next.completedUnseenAt !== current.completedUnseenAt;
+			const visitedChanged = next.visitedAt !== current.visitedAt;
+			const activeStreaming =
+				Boolean(activeSummary) &&
+				!activeKeyChanged &&
+				!sideKeyChanged &&
+				activeSummary!.status === 'working' &&
+				!workspaceStore.isThreadCachedResting(activeSummary!);
+			const shouldSync = unseenChanged || (visitedChanged && !activeStreaming);
+			workspaceStore.commitSidebarOrg(next, shouldSync ? 'passive' : 'local_only');
+		}
+	});
+
 	let inspectorWidthStyle = $derived.by(() => {
 		if (isInspectorFull) return undefined;
 		if (isMachineInspector) return `${workspaceStore.machineInspectorWidthPx}px`;
@@ -338,9 +407,13 @@
 	}
 </script>
 
-<!-- The centre: the list of all goals, or the open thread, under its goal's strip when it works for one. -->
+<!-- The centre: Workspace settings, the list of all goals, or the open thread, under its goal's strip when it works for one. -->
 {#snippet centre()}
-	{#if workspaceStore.goalListOpen}
+	{#if workspaceStore.settingsOpen}
+		<section class="ws-canvas-slot" aria-label="Settings">
+			<WorkspaceSettings />
+		</section>
+	{:else if workspaceStore.goalListOpen}
 		<section class="ws-canvas-slot" aria-label="Goals">
 			<GoalsPage />
 		</section>
@@ -445,10 +518,10 @@
 									onClose={() => workspaceStore.closeFileViewer()}
 								/>
 							</div>
+						{:else if signedOut || mobileView === 'chat'}
+							{@render centre()}
 						{:else if mobileView === 'inbox'}
 							<MobileInboxView />
-						{:else if mobileView === 'chat'}
-							{@render centre()}
 						{:else if mobileView === 'preview'}
 							<div class="ws-mob-pane">
 								<div class="ws-slot-fill">
@@ -464,7 +537,7 @@
 						{/if}
 					</div>
 
-					{#if !workspaceStore.mobileFileOpen && mobileView === 'inbox' && workspaceMode.isHosted && hostKind !== 'desktop'}
+					{#if !signedOut && !workspaceStore.mobileFileOpen && mobileView === 'inbox' && workspaceMode.isHosted && hostKind !== 'desktop'}
 						<MobileNav />
 					{/if}
 				{:else}
@@ -506,7 +579,7 @@
 	<TerminalPanel mobile={isMobile} />
 	</div>
 
-	{#if !isMobile}
+	{#if !isMobile && !noMachines}
 		<SurfaceRail />
 	{/if}
 
@@ -537,6 +610,7 @@
 		primaryLabel="Done"
 		secondaryLabel={guideGithubTrialHref ? 'Connect GitHub for a free trial' : undefined}
 		secondaryHref={guideGithubTrialHref}
+		signedInCli={hostKind === 'desktop'}
 		onquickstart={() => (workspaceStore.newMachineModalOpen = true)}
 		onclose={closeWorkspaceGuide}
 	/>

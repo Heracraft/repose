@@ -177,8 +177,6 @@ func (s *Server) billingPlan(w http.ResponseWriter, r *http.Request) error {
 		return errf("invalid", "interval must be month or year")
 	case errors.Is(err, billing.ErrIntervalNotForSale):
 		return errf("invalid", "annual billing is not available for that plan")
-	case errors.Is(err, billing.ErrPlanKind):
-		return withDetail(errf("conflict", "%s", billing.MsgPlanKind), map[string]any{"reason": "plan_kind"})
 	case errors.Is(err, billing.ErrAnnualToMonthlyUpgrade):
 		return withDetail(errf("conflict", "%s", billing.MsgAnnualToMonthlyUpgrade), map[string]any{"reason": "annual_upgrade_interval"})
 	case errors.Is(err, billing.ErrNoSubscription):

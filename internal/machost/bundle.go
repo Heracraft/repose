@@ -60,6 +60,39 @@ func WriteBundle(w io.Writer, dir, version string) error {
 			return err
 		}
 	}
+	var libs []string
+	for _, name := range BundleOptionalLibs {
+		p := filepath.Join(dir, "lib", name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			libs = append(libs, name)
+		}
+	}
+	if len(libs) > 0 {
+		if err := tw.WriteHeader(hdr("lib/", 0o755, 0, tar.TypeDir)); err != nil {
+			return err
+		}
+		for _, name := range libs {
+			p := filepath.Join(dir, "lib", name)
+			f, err := os.Open(p)
+			if err != nil {
+				return fmt.Errorf("bundle: %w", err)
+			}
+			st, err := f.Stat()
+			if err != nil || !st.Mode().IsRegular() {
+				_ = f.Close()
+				return fmt.Errorf("bundle: %s is not a regular file", p)
+			}
+			if err := tw.WriteHeader(hdr("lib/"+name, 0o755, st.Size(), tar.TypeReg)); err != nil {
+				_ = f.Close()
+				return err
+			}
+			_, err = io.Copy(tw, f)
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+		}
+	}
 	v := []byte(version + "\n")
 	if err := tw.WriteHeader(hdr("VERSION", 0o644, int64(len(v)), tar.TypeReg)); err != nil {
 		return err
@@ -119,7 +152,7 @@ func ExtractBundle(r io.Reader, dest string) (version string, err error) {
 			return "", fmt.Errorf("bundle: %w", err)
 		}
 		name := strings.TrimPrefix(h.Name, "./")
-		if h.Typeflag == tar.TypeDir && strings.TrimSuffix(name, "/") == "bin" {
+		if h.Typeflag == tar.TypeDir && (strings.TrimSuffix(name, "/") == "bin" || strings.TrimSuffix(name, "/") == "lib") {
 			continue
 		}
 		if h.Typeflag != tar.TypeReg {
@@ -152,6 +185,34 @@ func ExtractBundle(r io.Reader, dest string) (version string, err error) {
 			}
 			seen[base] = true
 			f, err := os.OpenFile(filepath.Join(dest, "bin", base), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+			if err != nil {
+				return "", err
+			}
+			_, err = io.Copy(f, io.LimitReader(tr, maxBundleFile))
+			if err == nil {
+				err = f.Chmod(0o755)
+			}
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return "", err
+			}
+		case strings.HasPrefix(name, "lib/") && slices.Contains(BundleOptionalLibs, strings.TrimPrefix(name, "lib/")):
+			base := strings.TrimPrefix(name, "lib/")
+			key := "lib/" + base
+			if seen[key] {
+				return "", fmt.Errorf("bundle: %s twice", h.Name)
+			}
+			seen[key] = true
+			libDir := filepath.Join(dest, "lib")
+			if err := os.MkdirAll(libDir, 0o755); err != nil {
+				return "", err
+			}
+			if err := os.Chmod(libDir, 0o755); err != nil {
+				return "", err
+			}
+			f, err := os.OpenFile(filepath.Join(libDir, base), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
 			if err != nil {
 				return "", err
 			}

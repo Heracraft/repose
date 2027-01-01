@@ -655,24 +655,64 @@
 
 	// Restore scrollTop cleanly when opening a goal or returning from Log to Overview.
 	let scrollEl = $state<HTMLElement | undefined>(undefined);
-	let restoringScroll = false;
+	let restoringScrollDepth = 0;
+	let activeScrollGoalKey: string | null = null;
+	let prevTrackedGoalKey: string | null = null;
+	$effect.pre(() => {
+		const nextKey = view === 'page' ? goalKey : null;
+		if (nextKey === prevTrackedGoalKey) return;
+		prevTrackedGoalKey = nextKey;
+		activeScrollGoalKey = null;
+	});
 	$effect(() => {
-		if (view !== 'page') return;
+		if (view !== 'page') {
+			activeScrollGoalKey = null;
+			return;
+		}
 		const el = scrollEl;
 		if (!el) return;
-		void goalKey;
+		const key = goalKey;
 		const target = initialScrollTop;
-		restoringScroll = true;
+		let cancelled = false;
+		let released = false;
+		restoringScrollDepth += 1;
+		const release = () => {
+			if (released) return;
+			released = true;
+			restoringScrollDepth = Math.max(0, restoringScrollDepth - 1);
+		};
 		void tick().then(() => {
-			if (scrollEl === el) {
-				el.scrollTop = target;
+			if (cancelled || scrollEl !== el) {
+				release();
+				return;
 			}
-			restoringScroll = false;
+			const apply = () => {
+				const max = Math.max(0, el.scrollHeight - el.clientHeight);
+				el.scrollTop = Math.max(0, Math.min(max, target));
+			};
+			apply();
+			activeScrollGoalKey = key;
+			if (typeof requestAnimationFrame === 'function') {
+				requestAnimationFrame(() => {
+					if (!cancelled && scrollEl === el && activeScrollGoalKey === key) {
+						apply();
+					}
+					requestAnimationFrame(release);
+				});
+			} else {
+				queueMicrotask(release);
+			}
 		});
+		return () => {
+			cancelled = true;
+			release();
+		};
 	});
 
 	function handleScroll(): void {
-		if (restoringScroll || !scrollEl) return;
+		if (restoringScrollDepth > 0 || !scrollEl || view !== 'page' || activeScrollGoalKey !== goalKey) {
+			return;
+		}
 		onScrollTopChange?.(scrollEl.scrollTop);
 	}
 

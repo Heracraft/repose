@@ -204,6 +204,15 @@ const OwnedStartFreeBytes int64 = 1 << 30
 // the class arithmetic there.
 const SharedFeature = "shared"
 
+// GPUFeature is the Hello feature a hostd names when it is an owned
+// Apple Silicon Mac running macOS 27+ with GPU passthrough libraries
+// installed (DECISIONS I-2808).
+const GPUFeature = "gpu"
+
+// gpuSQL restricts GPU placements to owned hosts advertising GPUFeature
+// ($14 is Target.GPU; DECISIONS I-2808).
+const gpuSQL = `(not $14::boolean or (h.owner_account_id is not null and '` + GPUFeature + `' = any(h.features)))`
+
 // sharesSQL is true for a host h that is owned and shares (I-1630).
 const sharesSQL = `(h.owner_account_id is not null and '` + SharedFeature + `' = any(h.features))`
 
@@ -292,13 +301,16 @@ type Target struct {
 	// hosts holding frozen guests (DECISIONS I-2582). Nil uses
 	// DefaultThawHeadroomPct.
 	ThawHeadroomPct *int
+	// GPU requires an owned Apple Silicon Mac host advertising GPUFeature
+	// (DECISIONS I-2808).
+	GPU bool
 }
 
 // pinSQL is the pin term for hosts h, with $12 the pinned host or null
 // (DECISIONS I-1584).
 const pinSQL = `($12::uuid is null or h.id = $12::uuid)`
 
-// args is the parameters every placement query reads, $1 to $13.
+// args is the parameters every placement query reads, $1 to $14.
 func (t Target) args(now time.Time, class string, holdBytes, volumeBytes int64) []any {
 	var pin *uuid.UUID
 	if t.Host != uuid.Nil {
@@ -310,7 +322,7 @@ func (t Target) args(now time.Time, class string, holdBytes, volumeBytes int64) 
 		headroom = clampHeadroomPct(*t.ThawHeadroomPct)
 	}
 	a := []any{now.Add(-HeartbeatWindow), holdBytes, ClassRAM(class), volumeBytes, HostGuestSlots, ClassMilliVCPU(class), t.Account, t.Hosted, t.Fleet}
-	return append(append(a, t.runtimeArgs()...), pin, headroom)
+	return append(append(a, t.runtimeArgs()...), pin, headroom, t.GPU)
 }
 
 func clampHeadroomPct(v int) int {
@@ -349,6 +361,11 @@ func (t Target) runtimeArgs() []any {
 // refused: no host can run this project's guest runtime, or none has an
 // image for its arch (DECISIONS I-1464). It wraps ErrNoCapacity.
 var ErrNoRuntimeHost = fmt.Errorf("%w: no host runs this guest runtime", ErrNoCapacity)
+
+// ErrNoGPUHost is ErrNoCapacity when the GPU term is what refused: no
+// ready owned Apple Silicon Mac host supports GPU passthrough (DECISIONS
+// I-2808). It wraps ErrNoCapacity.
+var ErrNoGPUHost = fmt.Errorf("%w: no owned Apple Silicon Mac host supports GPU", ErrNoCapacity)
 
 // ownedSQL is the ownership term for hosts h, with $7 the account, $8
 // whether the project asked for the fleet and $9 whether its plan sells
@@ -431,10 +448,17 @@ func PickHost(ctx context.Context, tx pgx.Tx, t Target, class string, holdBytes,
 	err := tx.QueryRow(ctx, pickSQL(cpuRoomSQL("coalesce(r.vcpu_milli, 0)", "$6"), ownedSQL), args...).Scan(&p.HostID, &p.Name, &p.FreeBytes)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			// The GPU term first when GPU was requested (I-2808): if a
+			// non-GPU host would otherwise fit, report ErrNoGPUHost.
+			var ignored Pick
+			if t.GPU {
+				if err := tx.QueryRow(ctx, pickSQLWithAll(cpuRoomSQL("coalesce(r.vcpu_milli, 0)", "$6"), ownedSQL, runtimeSQL, "($14::boolean or not $14::boolean)"), args...).Scan(&ignored.HostID, &ignored.Name, &ignored.FreeBytes); err == nil {
+					return Pick{}, ErrNoGPUHost
+				}
+			}
 			// The runtime term first (I-1464): an erofs project with no
 			// erofs host anywhere is not a capacity problem, and the
 			// other answers would name the wrong cause.
-			var ignored Pick
 			if err := tx.QueryRow(ctx, pickSQLWith(cpuRoomSQL("coalesce(r.vcpu_milli, 0)", "$6"), ownedSQL, "($10::text is not null and $11::text[] is not null)"), args...).Scan(&ignored.HostID, &ignored.Name, &ignored.FreeBytes); err == nil {
 				return Pick{}, ErrNoRuntimeHost
 			}
@@ -485,6 +509,10 @@ func pickSQL(cpuRoom, owned string) string { return pickSQLWith(cpuRoom, owned, 
 
 // pickSQLWith is pickSQL with its runtime condition named too.
 func pickSQLWith(cpuRoom, owned, runtime string) string {
+	return pickSQLWithAll(cpuRoom, owned, runtime, gpuSQL)
+}
+
+func pickSQLWithAll(cpuRoom, owned, runtime, gpu string) string {
 	return `
 		select h.id, h.name,
 		       ` + freeSQL("$13") + ` as free
@@ -500,6 +528,7 @@ func pickSQLWith(cpuRoom, owned, runtime string) string {
 		   and ` + cpuRoom + `
 		   and ` + owned + `
 		   and ` + runtime + `
+		   and ` + gpu + `
 		   and ` + pinSQL + `
 		   and ` + memSQL("$13") + `
 		 order by free desc, h.name
@@ -547,6 +576,7 @@ func Freeing(ctx context.Context, q interface {
 		   and `+cpuRoomSQL("(coalesce(r.vcpu_milli, 0) - g.stopping_vcpu_milli)", "$6")+`
 		   and `+ownedSQL+`
 		   and `+runtimeSQL+`
+		   and `+gpuSQL+`
 		   and `+pinSQL+`
 		   and (`+sharesSQL+`
 		        or least(h.free_mem_bytes - `+frozenHeadroomSQL("$13")+` + g.going, h.mem_bytes - `+hostReserveSQL+` - coalesce(r.reserved_bytes, 0) - `+fleetOverheadSQL+` - `+frozenHeadroomSQL("$13")+` + g.stopping) >= `+classAskSQL+`))`,

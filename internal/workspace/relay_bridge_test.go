@@ -1497,3 +1497,238 @@ func TestDemoServerNeverConnectsToGuestdRelay(t *testing.T) {
 		t.Fatal("demo server SyncNow returned true, want false")
 	}
 }
+
+// TestDelegateTaskDefaultModelPrefsFreshCatalogAndModelDiscovery covers the
+// full incident + sibling matrix (DECISIONS I-2813):
+// 1. Cross-agent delegate_task(agent="claude") honors saved per-agent Workspace
+//    preferences even while default_agent is agy.
+// 2. Without a per-agent override, delegate_task refreshes Claude's local
+//    catalog instead of pinning a stale disk/memory snapshot.
+// 3. Version-gated models (e.g. claude-opus-5-6 on claude 2.1.332) surface an
+//    explicit hint naming the required version and available model IDs.
+// 4. agents_list shows each peer's model and agents_list(include_models=true)
+//    returns live defaults, available model IDs, and version_gated metadata.
+func TestDelegateTaskDefaultModelPrefsFreshCatalogAndModelDiscovery(t *testing.T) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sockDir := t.TempDir()
+	hooksSock := filepath.Join(sockDir, "hooks.sock")
+	bridgeSock := filepath.Join(sockDir, "relay.sock")
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(sockDir, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	// Write a live Claude catalog on disk where Opus 5.6 requires 2.1.354+,
+	// Opus 5.5 and Fable 5.2 work on 2.1.332, and settings.json requests opus[1m].
+	catDir := filepath.Join(homeDir, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catJSON := `{"catalog":{"config":{"provider_alias_targets":{"opus":{"default":"claude-opus-5-6"}},"models":[{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main"},{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main","min_claude_code_version":"2.1.280"},{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","min_claude_code_version":"2.1.290"},{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"main"}]}}}`
+	if err := os.WriteFile(filepath.Join(catDir, "live-cc.json"), []byte(catJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".claude", "settings.json"), []byte(`{"model":"opus[1m]"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, ".claude.json"), []byte(`{"additionalModelOptionsCache":[{"value":"cc-update-required-1","label":"Opus 5.6 (disabled)","description":"Update to 2.1.354+ to use Opus 5.6","disabled":true}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rl := relay.New(relay.Config{
+		Source:                  stubRelaySource{},
+		ProcRoot:                "/proc",
+		AllowedWorkspaceSockDir: sockDir,
+		VerifyWorkspaceCaller:   func(int) bool { return true },
+	})
+	hs := hooks.NewServer(hooksSock, os.Getgid(), func(string, string, string, string) {}, nil, nil)
+	hs.SetRelay(rl)
+	if err := hs.Listen(); err != nil {
+		t.Fatalf("hooks.Listen: %v", err)
+	}
+	go func() { _ = hs.Serve() }()
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutCancel()
+		_ = hs.Close(shutCtx)
+	}()
+	go rl.Run(runCtx)
+
+	srv := NewServer(Config{
+		Addr:              "127.0.0.1:0",
+		PreviewAddr:       "127.0.0.1:0",
+		RepoRoot:          repoDir,
+		HomeDir:           homeDir,
+		AttachmentDir:     filepath.Join(sockDir, "att"),
+		ThreadsDir:        filepath.Join(sockDir, "threads"),
+		PrefsPath:         filepath.Join(sockDir, "prefs.json"),
+		Demo:              false,
+		Mode:              "local",
+		RelayBridgeSocket: bridgeSock,
+	})
+	srv.hooksSocketPath = hooksSock
+	srv.runner.simulateLocal = true
+	srv.runner.streamStepDelay = 5 * time.Millisecond
+
+	claudeVer := "2.1.332"
+	srv.models.lookPathFn = func(bin string) (string, error) {
+		if bin == "claude" || bin == "agy" {
+			return "/usr/bin/" + bin, nil
+		}
+		return "", os.ErrNotExist
+	}
+	srv.models.cliVersionFn = func(_ context.Context, bin string) string {
+		if bin == "claude" {
+			return claudeVer
+		}
+		return ""
+	}
+	srv.models.runCmdFn = func(_ context.Context, bin string, _ ...string) ([]byte, error) {
+		if bin == "agy" {
+			return []byte("gemini-4-neon-high\tGemini Neon (High)\ngemini-4-neon-low\tGemini Neon (Low)\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	srv.relayBridge.testDaemonPIDs = []relay.WorkspaceDaemonPID{{PID: os.Getpid(), Agent: "agy"}}
+	srv.relayBridge.Start(runCtx)
+	defer srv.Close()
+
+	localSlug := srv.fleet.LocalSlug()
+	lead, err := srv.runner.CreateThread(runCtx, localSlug, CreateThreadRequest{
+		Title:      "Agy Parent",
+		Agent:      AgentAgy,
+		Model:      "gemini-4-neon-high",
+		AccessMode: AccessFull,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokLead := srv.relayBridge.EnsureTokenSynced(runCtx, lead.ID)
+
+	// 1. With claude 2.1.332 and no user preference, delegate_task(agent="claude")
+	//    resolves claude-opus-5-5 AND emits a clear hint naming the version gate and claude-fable-5-2.
+	res1, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Agent:  "claude",
+		Title:  "Version-gated default",
+		Prompt: "Inspect build",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs claude on 2.1.332: %v", err)
+	}
+	if res1.Model != "claude-opus-5-5" || !strings.Contains(res1.Hint, "claude-opus-5-6") || !strings.Contains(res1.Hint, "2.1.354+") || !strings.Contains(res1.Hint, "claude-fable-5-2") {
+		t.Fatalf("expected claude-opus-5-5 + version-gate hint, got model=%q hint=%q", res1.Model, res1.Hint)
+	}
+
+	// 2. User saves claude-fable-5-2 for Claude, then switches active default to agy.
+	//    Cross-agent delegate_task(agent="claude") MUST honor saved claude-fable-5-2!
+	clAg := AgentClaude
+	clMod := "claude-fable-5-2"
+	clEff := EffortHigh
+	if _, err := srv.notifier.UpdatePreferences(localSlug, MachinePreferencesPatch{
+		DefaultAgent:  &clAg,
+		DefaultModel:  &clMod,
+		DefaultEffort: &clEff,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agyAg := AgentAgy
+	agyMod := "gemini-4-neon-high"
+	if _, err := srv.notifier.UpdatePreferences(localSlug, MachinePreferencesPatch{
+		DefaultAgent: &agyAg,
+		DefaultModel: &agyMod,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res2, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Agent:  "claude",
+		Title:  "Honors per-agent pref",
+		Prompt: "Inspect build with saved default",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs claude with per-agent pref: %v", err)
+	}
+	if res2.Model != "claude-fable-5-2" {
+		t.Fatalf("expected saved per-agent default claude-fable-5-2, got %q (hint=%q)", res2.Model, res2.Hint)
+	}
+
+	// 3. agents_list without include_models shows peer.Model and omits available_models.
+	listPlain, err := rl.ListFiltered(relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.ListRequest{})
+	if err != nil {
+		t.Fatalf("ListFiltered plain: %v", err)
+	}
+	if len(listPlain.AvailableModels) != 0 {
+		t.Fatalf("expected empty available_models when include_models=false, got %+v", listPlain.AvailableModels)
+	}
+	foundChildModel := false
+	for _, a := range listPlain.Agents {
+		if a.ThreadID == res2.ThreadID && a.Model == "claude-fable-5-2" {
+			foundChildModel = true
+		}
+	}
+	if !foundChildModel {
+		t.Fatalf("expected spawned child peer with model=claude-fable-5-2 in agents_list, got %+v", listPlain.Agents)
+	}
+
+	// 4. agents_list(include_models=true) returns installed harnesses, effective
+	//    defaults (including saved per-agent override), available models, and version_gated.
+	listModels, err := rl.ListFiltered(relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.ListRequest{IncludeModels: true})
+	if err != nil {
+		t.Fatalf("ListFiltered include_models: %v", err)
+	}
+	var claudeCat *relay.AgentModelCatalog
+	for i := range listModels.AvailableModels {
+		if listModels.AvailableModels[i].Agent == "claude" {
+			claudeCat = &listModels.AvailableModels[i]
+			break
+		}
+	}
+	if claudeCat == nil {
+		t.Fatalf("missing claude entry in available_models: %+v", listModels.AvailableModels)
+	}
+	if claudeCat.DefaultModel != "claude-fable-5-2" || claudeCat.InstalledVersion != "2.1.332" {
+		t.Fatalf("unexpected claude catalog default/version: %+v", claudeCat)
+	}
+	if len(claudeCat.VersionGated) != 1 || claudeCat.VersionGated[0].ID != "claude-opus-5-6" || claudeCat.VersionGated[0].MinVersion != "2.1.354" {
+		t.Fatalf("expected version_gated claude-opus-5-6 in available_models, got %+v", claudeCat)
+	}
+
+	// 5. Clear user's Claude override, upgrade Claude binary to 2.1.354, invalidate,
+	//    and verify delegate_task(agent="claude") immediately resolves claude-opus-5-6 with no warning hint.
+	if _, err := srv.notifier.UpdatePreferences(localSlug, MachinePreferencesPatch{
+		AgentDefaults: map[AgentKind]AgentModelDefault{AgentClaude: {Model: ""}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claudeVer = "2.1.354"
+	srv.models.InvalidateAgent(AgentClaude)
+	res3, err := rl.SpawnAs(runCtx, relay.Caller{PID: os.Getpid(), Token: tokLead}, relay.SpawnRequest{
+		Agent:  "claude",
+		Title:  "Upgraded claude",
+		Prompt: "Inspect build on 2.1.354",
+	})
+	if err != nil {
+		t.Fatalf("SpawnAs claude on 2.1.354: %v", err)
+	}
+	if res3.Model != "claude-opus-5-6" || strings.Contains(res3.Hint, "gates") || strings.Contains(res3.Hint, "requires") {
+		t.Fatalf("expected claude-opus-5-6 with no version-gate hint after upgrade, got model=%q hint=%q", res3.Model, res3.Hint)
+	}
+}

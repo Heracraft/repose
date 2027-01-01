@@ -155,11 +155,11 @@ func (r *ThreadRunner) askAside(
 	}
 
 	model := strings.TrimSpace(req.Model)
-	if model == "" && threadSnap != nil {
+	if model == "" && threadSnap != nil && normalizeAsideAgent(threadSnap.Agent) == agent {
 		model = strings.TrimSpace(threadSnap.Model)
 	}
 	if model == "" {
-		model = r.defaultModel(ctx, agent)
+		model = r.defaultModelForMachine(ctx, machine, agent)
 	}
 
 	workDir := r.fleet.LocalRepo()

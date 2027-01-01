@@ -55,7 +55,7 @@ describe('Shared Workspace primitives', () => {
 			target,
 			props: {
 				checked: false,
-				ariaLabel: 'Notify when away',
+				ariaLabel: 'Notifications',
 				onchange
 			}
 		});

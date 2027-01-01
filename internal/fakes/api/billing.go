@@ -141,11 +141,6 @@ const overageCentsPerGB = 2
 // egressStopFactor is the multiple of the allowance at which machines stop.
 const egressStopFactor = 4
 
-// MsgPlanKind refuses a change between the Own hardware plan and a hosted
-// plan, in the api's words (internal/api/http's msgPlanKind, which
-// TestPlanKindMessageIsTheApis holds equal; I-1364).
-const MsgPlanKind = "the Own hardware plan and the hosted plans sell different things; cancel this plan, then choose the other one when it ends"
-
 // CheckoutBase is where a checkout's URL points unless SetCheckoutBase
 // moves it: cmd/fakeapi serves a page there that completes the checkout
 // and sends the browser back, as Polar's hosted checkout does.
@@ -1334,7 +1329,7 @@ func (f *Fake) getBilling(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	for _, p := range f.plansForSale() {
 		available := f.seatsFor() >= p.Seats
-		if cur := f.currentPlan(); cur != nil {
+		if cur := f.currentPlan(); cur != nil && cur.Seats > 0 {
 			// A subscriber holds their seats already; another plan needs
 			// only the difference.
 			available = f.seatsFree() >= p.Seats-cur.Seats
@@ -1446,10 +1441,9 @@ func (f *Fake) billingPlan(w http.ResponseWriter, r *http.Request) *apiError {
 	targetInterval := body.Interval
 	if targetInterval == "" {
 		targetInterval = curInterval
-	}
-	if hostedPlan(to) != hostedPlan(cur) {
-		// The api's sentence, word for word (I-1364).
-		return errf("conflict", "%s", MsgPlanKind).withDetail(map[string]any{"reason": "plan_kind"})
+		if targetInterval == "year" && to.AnnualPriceCents == 0 {
+			targetInterval = "month"
+		}
 	}
 	if targetInterval == "year" && to.AnnualPriceCents == 0 {
 		return invalid("annual billing is not available for that plan")
@@ -1467,11 +1461,27 @@ func (f *Fake) billingPlan(w http.ResponseWriter, r *http.Request) *apiError {
 		f.bill.scheduledInterval = ""
 		writeJSON(w, http.StatusOK, map[string]any{"plan": cur.ID, "billing_interval": curInterval, "scheduled_plan": nil, "scheduled_interval": nil, "effective_at": now})
 	case immediate:
-		if to.Seats > cur.Seats && f.seatsFree() < to.Seats-cur.Seats {
-			// The real api's sentence, with the plan named (I-756).
-			return errf("conflict", "no seat is free for the upgrade to %s; each seat that frees goes to the oldest account on the waitlist", to.Name).withDetail(map[string]any{"reason": "no_seat"})
+		if to.Seats > cur.Seats {
+			avail := f.seatsFree()
+			if cur.Seats == 0 {
+				avail = f.seatsFor()
+			}
+			if avail < to.Seats-cur.Seats {
+				// The real api's sentence, with the plan named (I-756).
+				return errf("conflict", "no seat is free for the upgrade to %s; each seat that frees goes to the oldest account on the waitlist", to.Name).withDetail(map[string]any{"reason": "no_seat"})
+			}
 		}
-		f.bill.seatsHeld += to.Seats - cur.Seats
+		delta := to.Seats - cur.Seats
+		if cur.Seats == 0 && to.Seats > 0 {
+			if f.holdActive() && delta > 0 {
+				delta--
+			}
+			if f.bill.waitlist != nil && f.bill.waiting > 0 {
+				f.bill.waiting--
+			}
+			f.bill.waitlist = nil
+		}
+		f.bill.seatsHeld += delta
 		f.bill.plan = to.ID
 		f.bill.interval = targetInterval
 		f.bill.priceCents = nil
@@ -1485,7 +1495,7 @@ func (f *Fake) billingPlan(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"plan": to.ID, "billing_interval": targetInterval, "scheduled_plan": nil, "scheduled_interval": nil, "effective_at": now})
 	default:
-		if to.Seats < cur.Seats {
+		if to.Seats < cur.Seats && to.MemoryGB > 0 {
 			running, disk := f.runningGB(u, nil), f.diskHeldGB(u)
 			if running > to.MemoryGB || disk > float64(to.DiskGB) {
 				return errf("conflict", "your account does not fit the %s plan yet: %d GB running (it allows %d) and %s GB of disk held by your projects (it allows %d); stop machines, or destroy projects or delete files in them, first",

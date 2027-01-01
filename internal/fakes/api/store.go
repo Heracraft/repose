@@ -84,6 +84,8 @@ type Project struct {
 	// the next start boots, null when none (I-1462).
 	GuestRuntime       string  `json:"guest_runtime"`
 	PendingBaseVersion *string `json:"pending_base_version"`
+	// GPU enables opt-in Apple Silicon GPU passthrough (I-2808).
+	GPU bool `json:"gpu"`
 	// Checkout is the checkout's name under /home/dev as a CLI last named
 	// it: "" for none, null until one has (I-1610).
 	Checkout *string `json:"checkout"`
@@ -489,9 +491,6 @@ type userRec struct {
 	CreatedAt      time.Time
 	NotifyEmail    bool
 	NtfyURL        string
-	// NotifyHoldSeconds is the presence hold (I-1282), notify.DefaultHold
-	// for a new account.
-	NotifyHoldSeconds int
 	// GChatURL and GChatBrokenAt are the Google Chat channel (I-692).
 	GChatURL      string
 	GChatBrokenAt *time.Time

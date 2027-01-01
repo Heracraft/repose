@@ -145,3 +145,113 @@ func TestWorkspaceStateGoalUINormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceStateShortcutsNormalization(t *testing.T) {
+	now := time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC)
+
+	// 1. Default-only shortcuts normalize to nil and omit JSON key.
+	normDef, err := normalizeWorkspaceState(&workspaceSyncedState{
+		Version: 1,
+		Shortcuts: &workspaceShortcutsPrefs{
+			Preset:          "repose",
+			DefaultFollowUp: "steer",
+			SendKey:         "enter",
+			Overrides:       map[string][]string{},
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("normalize default shortcuts: %v", err)
+	}
+	if normDef.Shortcuts != nil {
+		t.Fatalf("expected default shortcuts normalized to nil, got %+v", normDef.Shortcuts)
+	}
+	rawDef, err := json.Marshal(normDef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawDef), "shortcuts") {
+		t.Fatalf("expected shortcuts omitted from JSON, got %s", rawDef)
+	}
+
+	// 2. Custom preset, follow-up, send key, explicit unbind ([]), dedupe, cap, invalid key drop.
+	in := &workspaceSyncedState{
+		Version: 1,
+		Shortcuts: &workspaceShortcutsPrefs{
+			Preset:          "t3code",
+			DefaultFollowUp: "queue",
+			SendKey:         "mod-enter",
+			UpdatedAt:       1735600000000,
+			Overrides: map[string][]string{
+				"send-alternate": {"⌘⌥↵", "⌘⌥↵", "", "⌘1", "⌘2", "⌘3", "⌘4"},
+				"sidebar":        {},
+				"INVALID KEY":    {"⌘B"},
+				"too-long-combo": {strings.Repeat("x", 40)},
+			},
+		},
+	}
+	got, err := normalizeWorkspaceState(in, now)
+	if err != nil {
+		t.Fatalf("normalize custom shortcuts: %v", err)
+	}
+	if got.Shortcuts == nil {
+		t.Fatal("expected non-nil shortcuts")
+	}
+	if got.Shortcuts.Preset != "t3code" || got.Shortcuts.DefaultFollowUp != "queue" || got.Shortcuts.SendKey != "mod-enter" {
+		t.Fatalf("unexpected header: %+v", got.Shortcuts)
+	}
+	if _, ok := got.Shortcuts.Overrides["INVALID KEY"]; ok {
+		t.Fatal("invalid action id should be dropped")
+	}
+	if got := got.Shortcuts.Overrides["send-alternate"]; len(got) != 4 || got[0] != "⌘⌥↵" {
+		t.Fatalf("expected 4 deduped combos, got %+v", got)
+	}
+	if got, ok := got.Shortcuts.Overrides["sidebar"]; !ok || len(got) != 0 {
+		t.Fatalf("expected explicit unbind [] preserved, ok=%v got=%+v", ok, got)
+	}
+	if got := got.Shortcuts.Overrides["too-long-combo"]; len(got) != 0 {
+		t.Fatalf("expected overlong combo dropped, got %+v", got)
+	}
+
+	// 3. Round-trip equality.
+	b1, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rt workspaceSyncedState
+	if err := json.Unmarshal(b1, &rt); err != nil {
+		t.Fatal(err)
+	}
+	got2, err := normalizeWorkspaceState(&rt, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(got2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !workspaceStateJSONEqual(b1, b2) {
+		t.Fatalf("round-trip mismatch:\n%s\nvs\n%s", b1, b2)
+	}
+
+	// 4. Unknown preset falls back to claude; overrides capped at 128.
+	many := make(map[string][]string, 150)
+	for i := 0; i < 150; i++ {
+		many[fmt.Sprintf("act-%03d", i)] = []string{"⌘K"}
+	}
+	capped, err := normalizeWorkspaceState(&workspaceSyncedState{
+		Version: 1,
+		Shortcuts: &workspaceShortcutsPrefs{
+			Preset:    "unknown-preset",
+			Overrides: many,
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("normalize capped: %v", err)
+	}
+	if capped.Shortcuts.Preset != "repose" {
+		t.Fatalf("expected fallback preset repose, got %q", capped.Shortcuts.Preset)
+	}
+	if len(capped.Shortcuts.Overrides) != workspaceStateMaxShortcutOverrides {
+		t.Fatalf("expected %d capped overrides, got %d", workspaceStateMaxShortcutOverrides, len(capped.Shortcuts.Overrides))
+	}
+}

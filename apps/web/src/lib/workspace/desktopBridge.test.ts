@@ -718,6 +718,11 @@ describe('desktopBridge', () => {
 			getMachines: () => [],
 			getActiveMachineSlug: () => 'kanali'
 		});
+		menuCb?.('open-preview');
+		expect(toggleInspector).toHaveBeenCalledWith('preview');
+		menuCb?.('open-browser');
+		expect(toggleInspector).toHaveBeenCalledWith('browser');
+
 		menuCb?.('popout-browser');
 		expect(popOutBrowser).toHaveBeenCalledWith('kanali');
 		await Promise.resolve();
@@ -4533,5 +4538,104 @@ describe('desktop updates extension', () => {
 		expect(calls.some((c) => c.path.includes('/workspace/api/v1/machines/velox/triggers'))).toBe(
 			false
 		);
+	});
+
+	it('suppresses Not logged in errors when desktop health reports authenticated=false and supports cancellable signIn', async () => {
+		const cancelledIds: string[] = [];
+		let authenticated = false;
+		let resolveLogin!: (res: DesktopRequestResult) => void;
+		const bridge = installMockBridge({
+			info: {
+				version: '0.1.16',
+				platform: 'darwin',
+				mode: 'cloud',
+				daemonAddr: '127.0.0.1:49152',
+				isMac: true,
+				popout: null
+			},
+			cancelRequest: vi.fn((id: string) => {
+				cancelledIds.push(id);
+			}),
+			request: vi.fn((path: string, init) => {
+				if (path === '/desktop/v1/health') {
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({
+							ok: true,
+							version: '0.1.16',
+							mode: 'cloud',
+							authenticated,
+							auth_source: authenticated ? 'keychain' : 'none',
+							active_machines: 0,
+							total_machines: 0,
+							active_tunnels: 0,
+							pending_asks: 0,
+							active_bridges: 0
+						})
+					});
+				}
+				if (path === '/desktop/v1/fleet') {
+					if (!authenticated) {
+						return Promise.resolve({
+							status: 401,
+							headers: {},
+							bodyText: JSON.stringify({
+								error: { code: 'unauthenticated', message: 'Not logged in.' }
+							})
+						});
+					}
+					return Promise.resolve({
+						status: 200,
+						headers: {},
+						bodyText: JSON.stringify({ machines: [] })
+					});
+				}
+				if (path === '/desktop/v1/workspace-state') {
+					return Promise.resolve({
+						status: authenticated ? 200 : 401,
+						headers: {},
+						bodyText: authenticated ? JSON.stringify({ revision: 1, state: {} }) : '{}'
+					});
+				}
+				if (path === '/desktop/v1/auth/login' && init?.method === 'POST') {
+					return new Promise<DesktopRequestResult>((resolve) => {
+						resolveLogin = resolve;
+					});
+				}
+				return Promise.resolve({ status: 404, headers: {}, bodyText: '{}' });
+			})
+		});
+
+		const store = new WorkspaceStore();
+		try {
+			await store.init();
+			await new Promise((r) => setTimeout(r, 25));
+			expect(workspaceHost.transport?.auth?.needsSignIn?.()).toBe(true);
+			expect(store.error).toBeNull();
+			expect(store.machines).toEqual([]);
+			expect(bridge.markWorkspaceReady).toHaveBeenCalledWith({ machines: 0, threads: 0 });
+
+			// Cancelling an in-flight sign-in aborts cleanly and relays cancelRequest.
+			const ac = new AbortController();
+			const abortedLogin = store.signInWithHost({ signal: ac.signal });
+			ac.abort();
+			await expect(abortedLogin).rejects.toThrow();
+			expect(cancelledIds.length).toBeGreaterThanOrEqual(1);
+
+			// Completing browser sign-in flips needsSignIn to false and re-initializes cleanly.
+			const loginPromise = store.signInWithHost();
+			authenticated = true;
+			resolveLogin({
+				status: 200,
+				headers: {},
+				bodyText: JSON.stringify({ status: 'authenticated' })
+			});
+			await expect(loginPromise).resolves.toBe(true);
+			expect(workspaceHost.transport?.auth?.needsSignIn?.()).toBe(false);
+			expect(store.error).toBeNull();
+		} finally {
+			store.dispose();
+		}
 	});
 });

@@ -84,6 +84,9 @@ type Guest struct {
 	// the guest is reported as it is, and its next start fetches the
 	// bundle again from that start's base_image (I-1484).
 	BaseNeedsFetch bool `json:"base_needs_fetch,omitempty"`
+	// GPU enables opt-in Apple Silicon GPU passthrough on owned macOS 27+
+	// Mac hosts (DECISIONS I-2808).
+	GPU bool `json:"gpu,omitempty"`
 	// DiskFault is set when the host's thin pool ran out of space while
 	// this guest ran (DECISIONS I-1992): its writes failed, and ext4
 	// inside has likely gone read-only with errors recorded. The next

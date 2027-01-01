@@ -271,7 +271,7 @@ func TestMetaInTheUsersZone(t *testing.T) {
 // TestOutboxPassesTheUsersZone: the outbox hands the user's tz to the
 // message.
 func TestOutboxPassesTheUsersZone(t *testing.T) {
-	h := newHoldEnv(t)
+	h := newOutboxEnv(t)
 	if _, err := h.pool.Exec(h.ctx, "update users set tz = 'Europe/Berlin'"); err != nil {
 		t.Fatal(err)
 	}

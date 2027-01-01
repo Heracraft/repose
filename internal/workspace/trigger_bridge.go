@@ -236,7 +236,7 @@ func (r *ThreadRunner) SpawnControlPlaneTrigger(ctx context.Context, req Control
 	if strings.TrimSpace(req.ReplayOf) != "" {
 		title = fmt.Sprintf("Replay: %s", trigName)
 	}
-	model := r.defaultModel(ctx, agent)
+	model := r.defaultModelForMachine(ctx, machine, agent)
 	turnID := "turn-" + shortRandHex(5)
 	td := &ThreadDetail{
 		ThreadSummary: ThreadSummary{

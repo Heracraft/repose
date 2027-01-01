@@ -135,16 +135,10 @@ describe('notSent (I-1280)', () => {
 		expect(notSent({ gchat: '2026-11-17T13:40:22Z' })).toBeUndefined();
 		expect(notSent({ ntfy: 'failed: the server answered 403' })).toBeUndefined();
 		// One channel sent is enough: the ping did arrive somewhere.
-		expect(notSent({ gchat: '2026-11-17T13:40:22Z', email: 'held' })).toBeUndefined();
+		expect(notSent({ gchat: '2026-11-17T13:40:22Z', email: 'dropped: resolved' })).toBeUndefined();
 	});
-	it('names the hold and the drop', () => {
-		const held = notSent({ gchat: 'held' });
-		const dropped = notSent({ gchat: 'dropped: resolved' });
-		expect(held).toBeTruthy();
-		expect(dropped).toBeTruthy();
-		expect(held).not.toBe(dropped);
-		// Held on one channel and dropped on another is still waiting.
-		expect(notSent({ gchat: 'held', email: 'dropped: resolved' })).toBe(held);
+	it('names the drop', () => {
+		expect(notSent({ gchat: 'dropped: resolved' })).toBe('not sent: it was over by then');
 	});
 });
 
