@@ -48,11 +48,13 @@
     "/etc/ssh/ssh_known_hosts": "git hosts' public keys; new ones come with a base",
     "/etc/sudoers.d/repose": "a file sudo cannot read locks the user out of root",
     "/etc/sysctl.d/90-repose.conf": "read by systemd or the kernel when the machine starts",
+    "/etc/systemd/network/10-repose-virtio-net.link": "read by udev when the virtio-net device attaches at boot (I-2809)",
     "/etc/systemd/resolved.conf.d/repose.conf": "a change needs a restart of the service, and ends what runs in it",
     "/etc/systemd/system/*.service.d/repose.conf": "drop-ins of Ubuntu's own services: a change needs a restart of the service, and ends what runs in it",
     "/etc/systemd/system/fstrim.timer.d/repose.conf": "read by systemd or the kernel when the machine starts",
     "/etc/systemd/system/*.slice.d/repose.conf": "limits of Ubuntu's own slices: read by systemd or the kernel when the machine starts",
-    "/etc/systemd/system/session-.scope.d/repose.conf": "limits of sessions: read by systemd or the kernel when the machine starts"
+    "/etc/systemd/system/session-.scope.d/repose.conf": "limits of sessions: read by systemd or the kernel when the machine starts",
+    "/etc/udev/rules.d/70-repose-gpu.rules": "read by udev when the VirtIO-GPU DRM device attaches at boot (I-2809)"
   },
   "keep": ["/etc/tmux.conf", "/etc/gitconfig", "/etc/docker/daemon.json"],
   "units": [
