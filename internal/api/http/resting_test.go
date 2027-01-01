@@ -191,6 +191,11 @@ func TestRestRuleHoldsEveryTerm(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"recent interactive workspace activity", quiet, func(t *testing.T, r *restingEnv) {
+			if _, err := r.e.h.Pool.Exec(r.e.h.Ctx, "update projects set workspace_active_at = now() - interval '5 minutes' where id = $1", r.p.ID); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"an op in flight", quiet, func(t *testing.T, r *restingEnv) {
 			if _, err := r.e.h.Pool.Exec(r.e.h.Ctx, "insert into ops (id, project_id, kind, state, params, created_at) values ($1, $2, 'snapshot', 'pending', '{}'::jsonb, now())", store.NewID(), r.p.ID); err != nil {
 				t.Fatal(err)

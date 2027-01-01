@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -479,5 +480,61 @@ LISTEN 0 511 0.0.0.0:8080 0.0.0.0:*
 	}
 	if byPort[5173].Process != "node" || byPort[3000].Process != "next-server" {
 		t.Fatalf("snapshot processes = %+v, want node/next-server", snap)
+	}
+}
+
+func TestDesktopForwarderStopsQuietlyWhenMasterExits(t *testing.T) {
+	origPoll := forwardPoll
+	forwardPoll = 15 * time.Millisecond
+	t.Cleanup(func() { forwardPoll = origPoll })
+
+	f, _, ctlCalls, ss := fakeForwarder(nil)
+	*ss = ""
+	var (
+		mu         sync.Mutex
+		masterAlive = true
+		syncCalls  int
+	)
+	f.master = func(context.Context) string {
+		mu.Lock()
+		defer mu.Unlock()
+		if masterAlive {
+			return "4242"
+		}
+		return ""
+	}
+	f.listeners = func(context.Context) (string, error) {
+		mu.Lock()
+		syncCalls++
+		if syncCalls >= 2 {
+			masterAlive = false
+		}
+		mu.Unlock()
+		return "", nil
+	}
+
+	fatalCh := make(chan error, 1)
+	df := &DesktopForwarder{slug: "kanali", fwd: f}
+	df.SetOnFatal(func(err error) { fatalCh <- err })
+	df.Start(context.Background())
+
+	select {
+	case err := <-fatalCh:
+		if !errors.Is(err, ErrSSHMasterGone) {
+			t.Fatalf("fatal err = %v, want ErrSSHMasterGone", err)
+		}
+	case <-time.After(2 * time.Second):
+		df.StopQuiet()
+		t.Fatal("DesktopForwarder did not exit after ControlMaster disappeared")
+	}
+
+	mu.Lock()
+	gotSyncs := syncCalls
+	mu.Unlock()
+	if gotSyncs != 2 {
+		t.Fatalf("syncCalls = %d, want 2 (must not invoke SSH after ControlMaster exits)", gotSyncs)
+	}
+	if len(*ctlCalls) != 0 {
+		t.Fatalf("unexpected ssh -O cleanup calls after quiet stop: %v", *ctlCalls)
 	}
 }

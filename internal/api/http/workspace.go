@@ -81,17 +81,22 @@ func (s *Server) touchWorkspaceActive(ctx context.Context, p *store.Project) {
 	}
 }
 
-// startWorkspaceHeartbeat refreshes workspace_active_at every 10 minutes while
-// an authenticated SSE or PTY stream to a live guest remains open, so attended
-// Workspace viewers watching long builds are never falsely frozen by
-// CheckTrialCPU (DECISIONS I-2362).
+// workspaceHeartbeatInterval is how often an active Workspace stream flushes
+// workspace_active_at to Postgres. Five minutes stays well inside both the
+// 10-minute unpaid trial rest window and the 15-minute paid window while
+// bounding Postgres writes. Tests may shorten it.
+var workspaceHeartbeatInterval = 5 * time.Minute
+
+// startWorkspaceHeartbeat refreshes workspace_active_at while an authenticated
+// PTY stream to a live guest remains open, so attended Workspace terminal users
+// watching long builds are never falsely frozen by CheckTrialCPU (DECISIONS I-2362).
 func (s *Server) startWorkspaceHeartbeat(ctx context.Context, projectID uuid.UUID) func() {
 	if s.d.Pool == nil {
 		return func() {}
 	}
 	hbCtx, cancel := context.WithCancel(ctx)
 	go func() {
-		t := time.NewTicker(10 * time.Minute)
+		t := time.NewTicker(workspaceHeartbeatInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -105,12 +110,143 @@ func (s *Server) startWorkspaceHeartbeat(ctx context.Context, projectID uuid.UUI
 	return cancel
 }
 
+// startWorkspaceSSEHeartbeat refreshes workspace_active_at only when the SSE
+// stream forwarded real non-keepalive event bytes since the last write
+// (DECISIONS I-3045). Idle tabs receiving only `: keepalive` comments stop
+// advancing workspace_active_at so idle machines can pause and freeze cleanly
+// while active streaming turns and builds stay protected.
+func (s *Server) startWorkspaceSSEHeartbeat(ctx context.Context, projectID uuid.UUID, lastEvent *atomic.Int64) func() {
+	if s.d.Pool == nil || lastEvent == nil {
+		return func() {}
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(workspaceHeartbeatInterval)
+		defer t.Stop()
+		var lastWritten int64
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				ts := lastEvent.Load()
+				if ts <= 0 || ts <= lastWritten {
+					continue
+				}
+				at := time.Unix(0, ts).UTC()
+				if _, err := s.d.Pool.Exec(hbCtx, "update projects set workspace_active_at = greatest(coalesce(workspace_active_at, $2), $2) where id = $1", projectID, at); err == nil {
+					lastWritten = ts
+				}
+			}
+		}
+	}()
+	return cancel
+}
+
+// sseActivityReader wraps a guest SSE response body without extra buffering and
+// stamps lastEvent whenever a non-empty, non-comment SSE line (anything not
+// starting with ':') passes through. `: keepalive\n\n` comments never advance
+// lastEvent (DECISIONS I-3045).
+type sseActivityReader struct {
+	rc            io.ReadCloser
+	now           func() time.Time
+	lastEvent     *atomic.Int64
+	atLineStart   bool
+	inCommentLine bool
+}
+
+func newSSEActivityReader(rc io.ReadCloser, now func() time.Time, lastEvent *atomic.Int64) *sseActivityReader {
+	if now == nil {
+		now = time.Now
+	}
+	return &sseActivityReader{
+		rc:          rc,
+		now:         now,
+		lastEvent:   lastEvent,
+		atLineStart: true,
+	}
+}
+
+func (r *sseActivityReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 && r.lastEvent != nil {
+		sawEvent := false
+		for _, b := range p[:n] {
+			if b == '\n' {
+				r.atLineStart = true
+				r.inCommentLine = false
+				continue
+			}
+			if b == '\r' {
+				continue
+			}
+			if r.atLineStart {
+				r.atLineStart = false
+				if b == ':' {
+					r.inCommentLine = true
+					continue
+				}
+				r.inCommentLine = false
+				sawEvent = true
+				continue
+			}
+			if !r.inCommentLine {
+				sawEvent = true
+			}
+		}
+		if sawEvent {
+			r.lastEvent.Store(r.now().UTC().UnixNano())
+		}
+	}
+	return n, err
+}
+
+func (r *sseActivityReader) Close() error {
+	return r.rc.Close()
+}
+
 func isWorkspaceMutatingMethod(m string) bool {
 	switch m {
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		return true
 	}
 	return false
+}
+
+// isWorkspaceInteractiveRequest reports whether a verified 2xx/3xx Workspace
+// HTTP request represents explicit interactive user activity (mutating actions
+// or interactive file/diff/thread/search inspection) rather than passive
+// background polling such as GET /health or GET /threads (DECISIONS I-2362,
+// I-3045).
+func isWorkspaceInteractiveRequest(method, cleanPath string) bool {
+	if cleanPath == "" || cleanPath == "health" {
+		return false
+	}
+	if isWorkspaceMutatingMethod(method) {
+		return true
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	sub := cleanPath
+	if rest, ok := strings.CutPrefix(sub, "machines/"); ok {
+		if _, afterMachine, ok2 := strings.Cut(rest, "/"); ok2 {
+			sub = afterMachine
+		}
+	}
+	switch {
+	case sub == "fs" || strings.HasPrefix(sub, "fs/"),
+		sub == "files" || strings.HasPrefix(sub, "files/"),
+		sub == "git" || strings.HasPrefix(sub, "git/"),
+		strings.HasPrefix(sub, "attachments/"),
+		sub == "threads/search":
+		return true
+	case strings.HasPrefix(sub, "threads/"):
+		rest := strings.TrimPrefix(sub, "threads/")
+		return rest != "" && rest != "digests"
+	default:
+		return false
+	}
 }
 
 // proxyWorkspace handles GET|POST|PUT|PATCH|DELETE /v1/projects/{id}/workspace/{path...}.
@@ -177,10 +313,12 @@ func (s *Server) proxyWorkspace(w http.ResponseWriter, r *http.Request) error {
 		},
 		ModifyResponse: func(res *http.Response) error {
 			stripWorkspaceResponseHeaders(res.Header)
-			// Only count verified, non-error mutating Workspace actions as
-			// interactive presence so GET polling or 404 pings cannot spoof
-			// workspace_active_at to evade CheckTrialCPU (DECISIONS I-2362).
-			if cleanPath != "health" && isWorkspaceMutatingMethod(r.Method) && res.StatusCode >= 200 && res.StatusCode < 400 {
+			// Only count verified, non-error interactive Workspace actions
+			// (mutations or explicit file/diff/thread/search reads) as
+			// interactive presence so passive GET polling (/health, /threads)
+			// or 404 pings never block idle resting or evade CheckTrialCPU
+			// (DECISIONS I-2362, I-3045).
+			if isWorkspaceInteractiveRequest(r.Method, cleanPath) && res.StatusCode >= 200 && res.StatusCode < 400 {
 				s.touchWorkspaceActive(ctx, p)
 			}
 			return nil
@@ -343,7 +481,9 @@ func (s *Server) workspaceStreamEvents(w http.ResponseWriter, r *http.Request) e
 			res.Header.Set("Cache-Control", "no-cache")
 			res.Header.Set("X-Accel-Buffering", "no")
 			s.touchWorkspaceActive(streamCtx, p)
-			stopHeartbeat = s.startWorkspaceHeartbeat(streamCtx, p.ID)
+			var lastSSEEvent atomic.Int64
+			res.Body = newSSEActivityReader(res.Body, s.now, &lastSSEEvent)
+			stopHeartbeat = s.startWorkspaceSSEHeartbeat(streamCtx, p.ID, &lastSSEEvent)
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, proxyErr error) {
@@ -536,6 +676,7 @@ func (s *Server) mintPreview(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	}
+	s.touchWorkspaceActive(r.Context(), p)
 	origin := strings.TrimRight(s.d.PreviewOrigin, "/")
 	obs.Logger(r.Context(), s.d.Log).Info("preview token minted", "event", "preview_mint",
 		"project_id", p.ID.String(), "user_id", u.ID.String(), "port", body.Port)

@@ -5621,8 +5621,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				return;
 			}
 			this.#fleetPollTick += 1;
-			void this.refreshFleet({ passive: true });
-			this.#pollStaleMachineThreads(desiredMs);
+			void this.refreshFleet({ passive: true }).finally(() => {
+				if (!this.#mounted || document.visibilityState === 'hidden') return;
+				this.#pollStaleMachineThreads(desiredMs);
+			});
 		}, desiredMs);
 	}
 
@@ -5636,7 +5638,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const now = Date.now();
 		const activeSse = this.#sseMachineSlug;
 
-		// 1. Reconcile non-active awake machines that have no dedicated SSE stream.
+		// 1. Reconcile non-active awake machines that have active threads or live
+		//    control-plane agent/approval signals. Skip completely idle unfocused
+		//    machines so background polling never keeps guest Workspace daemons,
+		//    SSH pools, or network budgets active and blocking idle rest (I-3045).
 		const otherAwake = this.#machines.filter(
 			(m) => m.slug !== activeSse && isMachineReachable(m)
 		);
@@ -5649,11 +5654,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					otherHasActive.add(t.machine);
 				}
 			}
-			const steadyDue = pollIntervalMs >= FLEET_POLL_STEADY_MS || this.#fleetPollTick % 5 === 0;
-			const activeDue = this.#fleetPollTick % 2 === 0;
-			for (const m of otherAwake) {
-				if (steadyDue || (activeDue && otherHasActive.has(m.slug))) {
-					void this.#refreshMachineThreads(m.slug);
+			const activeDue = pollIntervalMs >= FLEET_POLL_STEADY_MS || this.#fleetPollTick % 2 === 0;
+			if (activeDue) {
+				for (const m of otherAwake) {
+					const fleetActive = (m.active_threads ?? 0) > 0 || (m.pending_approvals ?? 0) > 0;
+					if (otherHasActive.has(m.slug) || fleetActive) {
+						void this.#refreshMachineThreads(m.slug);
+					}
 				}
 			}
 		}

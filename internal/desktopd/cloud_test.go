@@ -1900,7 +1900,9 @@ func TestCloudSSHWorkspaceCleanupOnStopRestingLogoutAndClose(t *testing.T) {
 		return lastSock
 	}
 
-	// 1. Idle reaper respects activeSSE/activePTY and reaps idle tunnels when auto-forward is disabled.
+	// 1. Idle reaper respects activeSSE/activePTY within wsIdleTTL, reaps idle
+	// keepalive-only SSE tunnels past wsIdleTTL so idle VMs can rest (I-3045),
+	// and reaps idle non-SSE tunnels after wsIdleTTLNoAutoFwd when auto-forward is disabled.
 	sock1 := openTunnel()
 	cb.mu.Lock()
 	cb.autoDisabled["kanali"] = true
@@ -1909,10 +1911,11 @@ func TestCloudSSHWorkspaceCleanupOnStopRestingLogoutAndClose(t *testing.T) {
 	tun1.activeSSE.Store(1)
 	cb.mu.Unlock()
 
-	// While activeSSE > 0, reaper MUST keep the tunnel alive.
-	cb.reapIdleWorkspaceTunnels(time.Now().Add(time.Hour))
+	// Within wsIdleTTL (5m < 10m, even though >> wsIdleTTLNoAutoFwd=50ms),
+	// activeSSE > 0 MUST keep the tunnel alive.
+	cb.reapIdleWorkspaceTunnels(time.Now().Add(5 * time.Minute))
 	if tun1.closed.Load() {
-		t.Fatal("reaper closed tunnel while activeSSE > 0")
+		t.Fatal("reaper closed tunnel while activeSSE > 0 within wsIdleTTL")
 	}
 	// Once activeSSE drops to 0, reaper closes it after wsIdleTTLNoAutoFwd.
 	tun1.activeSSE.Store(0)

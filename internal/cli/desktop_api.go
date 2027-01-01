@@ -603,6 +603,12 @@ type DesktopForwardEntry struct {
 	Error     string `json:"error"`
 }
 
+// ErrSSHMasterGone indicates that an established ControlMaster exited (for
+// example, because the machine paused/rested or was idle-released) so
+// DesktopForwarder stopped instead of spawning a new SSH connection that would
+// wake a resting VM (DECISIONS I-3045).
+var ErrSSHMasterGone = errors.New("ssh control master exited")
+
 // DesktopForwarder wraps internal/cli's forwarder with structured callbacks and
 // zero tmux display-message side effects.
 type DesktopForwarder struct {
@@ -611,12 +617,13 @@ type DesktopForwarder struct {
 	onChange func(entries []DesktopForwardEntry, masterPID int)
 	onFatal  func(err error)
 
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
-	running bool
-	entries []DesktopForwardEntry
-	lastPID int
+	mu        sync.Mutex
+	cancel    context.CancelFunc
+	done      chan struct{}
+	running   bool
+	entries   []DesktopForwardEntry
+	lastPID   int
+	quietStop atomic.Bool
 }
 
 // NewDesktopForwarder creates a managed auto-forwarder for slug over target.
@@ -660,10 +667,21 @@ func (df *DesktopForwarder) loop(ctx context.Context) {
 	lastPublish := time.Time{}
 	published := false
 	backoff := forwardPoll
+	sawMaster := false
 	var fatalErr error
 
 	for ctx.Err() == nil {
-		if df.fwd.masterPID(ctx) == "" && reposeCertMissing(df.fwd.t, time.Now()) {
+		pidStr := df.fwd.masterPID(ctx)
+		if pidStr != "" {
+			sawMaster = true
+		} else if sawMaster {
+			// ControlMaster disappeared (e.g. machine paused or idle-released).
+			// Never run sync() without a live master, as OpenSSH would open a
+			// new gateway connection and auto-wake a resting machine (I-3045).
+			df.quietStop.Store(true)
+			fatalErr = ErrSSHMasterGone
+			break
+		} else if reposeCertMissing(df.fwd.t, time.Now()) {
 			fatalErr = ErrSSHAuthMissing
 			break
 		}
@@ -703,12 +721,16 @@ func (df *DesktopForwarder) loop(ctx context.Context) {
 		}
 	}
 
-	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	df.fwd.closeAll(cleanup)
-	df.fwd.setReverse(nil)
-	if published && fatalErr == nil {
-		_ = df.fwd.publish(cleanup)
+	if !df.quietStop.Load() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		df.fwd.closeAll(cleanup)
+		df.fwd.setReverse(nil)
+		if published && fatalErr == nil {
+			_ = df.fwd.publish(cleanup)
+		}
+	} else {
+		df.fwd.setReverse(nil)
 	}
 	df.mu.Lock()
 	df.entries = nil
@@ -793,6 +815,14 @@ func (df *DesktopForwarder) Stop() {
 	if done != nil {
 		<-done
 	}
+}
+
+// StopQuiet stops the forwarder without issuing SSH cancel/publish commands to
+// the guest, preventing resting or idle-released machines from being woken
+// during teardown (DECISIONS I-3045).
+func (df *DesktopForwarder) StopQuiet() {
+	df.quietStop.Store(true)
+	df.Stop()
 }
 
 // ---------- Reverse Port Lender Facade ----------

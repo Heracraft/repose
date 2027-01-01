@@ -363,6 +363,8 @@ const candidatesSQL = `with cand as (
 	   and not exists (select 1 from gateway_sessions gs where gs.project_id = p.id and gs.opened_at > $4)
 	   and not exists (select 1 from questions q where q.project_id = p.id and q.state = 'pending'
 	                     and q.expires_at > $1)
+	   and (p.workspace_active_at is null
+	        or p.workspace_active_at <= case when ` + cloudTrialFleetSQL + ` then $11::timestamptz else $2::timestamptz end)
 ), last as (
 	select c.id, m.ts, ` + quietSQL + ` as quiet,
 	       row_number() over (partition by c.id order by m.ts desc) as rn

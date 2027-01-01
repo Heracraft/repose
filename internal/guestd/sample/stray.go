@@ -437,7 +437,11 @@ type netTCPRow struct {
 // namespace, so a browser in a namespace of its own is read there and not
 // against the guest's.
 func (s *strayWatcher) readNetTCP(pid int, name string) []netTCPRow {
-	f, err := os.Open(filepath.Join(s.paths.ProcPID(strconv.Itoa(pid)), "net", name))
+	return readProcNetTCP(s.paths, pid, name)
+}
+
+func readProcNetTCP(paths sysdep.Paths, pid int, name string) []netTCPRow {
+	f, err := os.Open(filepath.Join(paths.ProcPID(strconv.Itoa(pid)), "net", name))
 	if err != nil {
 		return nil
 	}

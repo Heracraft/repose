@@ -194,20 +194,86 @@ func TestTreeCPUAndTreeHasComm(t *testing.T) {
 	}
 }
 
-func TestSSHSessionsCountsDevOwnedSSHD(t *testing.T) {
-	r, _ := newProcFixture(t, []fakeProc{
-		{pid: 20, ppid: 1, comm: "sshd", uid: 0},             // the listener
-		{pid: 21, ppid: 20, comm: "sshd", uid: 0},            // the privsep parent
-		{pid: 22, ppid: 21, comm: "sshd", uid: 1000},         // one session
-		{pid: 23, ppid: 21, comm: "sshd-session", uid: 1000}, // another, newer OpenSSH
-		{pid: 24, ppid: 1, comm: "node", uid: 1000},
+func TestSSHSessionsCountsInteractiveAndTCPForwardingOnly(t *testing.T) {
+	r, p := newProcFixture(t, []fakeProc{
+		{pid: 20, ppid: 1, comm: "sshd", uid: 0},               // the listener
+		{pid: 21, ppid: 20, comm: "sshd", uid: 0},              // the privsep parent
+		{pid: 22, ppid: 21, comm: "sshd", uid: 1000},           // interactive shell (has child bash)
+		{pid: 220, ppid: 22, comm: "bash", uid: 1000},          // child of 22
+		{pid: 23, ppid: 21, comm: "sshd-session", uid: 1000},   // PTY session (has /dev/ptmx)
+		{pid: 24, ppid: 1, comm: "node", uid: 1000},            // unrelated process
+		{pid: 25, ppid: 21, comm: "sshd-session", uid: 1000},   // Workspace direct-streamlocal (Unix socket + port 22 only)
+		{pid: 26, ppid: 21, comm: "sshd-session", uid: 1000},   // Idle pooled SSH (port 22 only)
+		{pid: 27, ppid: 21, comm: "sshd-session", uid: 1000},   // VNC / preview / repose open direct-tcpip (non-22 TCP socket)
+		{pid: 28, ppid: 21, comm: "sshd-session", uid: 1000},   // Browser bridge -R listener (TCP LISTEN on 9226)
 	})
+
+	// pid 23: PTY session with /dev/ptmx (no child yet).
+	writeFakeFDs(t, p, 23, map[string]string{"4": "socket:[1001]", "7": "/dev/ptmx"})
+
+	// pid 25: Workspace direct-streamlocal (TCP :22 + Unix socket to workspace.sock).
+	writeFakeFDs(t, p, 25, map[string]string{
+		"0": "/dev/null",
+		"4": "socket:[2001]", // sshd TCP :22
+		"5": "socket:[2002]", // privsep unixpair
+		"6": "socket:[2003]", // direct-streamlocal unix socket
+	})
+	writeFakeNetTCP(t, p, 25, "tcp", []string{
+		"  0: 160C400A:0016 0100FF0A:BC0C 01 00000000:00000000 00:00000000 00000000 1000 0 2001 1 0 0 0",
+	})
+
+	// pid 26: Idle pooled SSH client (TCP :22 only).
+	writeFakeFDs(t, p, 26, map[string]string{"4": "socket:[3001]"})
+	writeFakeNetTCP(t, p, 26, "tcp", []string{
+		"  0: 160C400A:0016 0100FF0A:BC0D 01 00000000:00000000 00:00000000 00000000 1000 0 3001 1 0 0 0",
+	})
+
+	// pid 27: Active direct-tcpip forward (TCP :22 + ephemeral TCP socket to VNC 5900).
+	writeFakeFDs(t, p, 27, map[string]string{"4": "socket:[4001]", "8": "socket:[4002]"})
+	writeFakeNetTCP(t, p, 27, "tcp", []string{
+		"  0: 160C400A:0016 0100FF0A:BC0E 01 00000000:00000000 00:00000000 00000000 1000 0 4001 1 0 0 0",
+		"  1: 0100007F:C001 0100007F:170C 01 00000000:00000000 00:00000000 00000000 1000 0 4002 1 0 0 0",
+	})
+
+	// pid 28: Reverse forward listener (-R 9226 on tcp6).
+	writeFakeFDs(t, p, 28, map[string]string{"4": "socket:[5001]", "8": "socket:[5002]"})
+	writeFakeNetTCP(t, p, 28, "tcp6", []string{
+		"  0: 00000000000000000000000000000001:240A 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 5002 1 0 0 0",
+	})
+
 	_, n, err := r.read(1000)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	if n != 2 {
-		t.Fatalf("ssh_sessions = %d, want 2", n)
+	// Expected: pid 22 (child bash), pid 23 (ptmx), pid 27 (direct-tcpip), pid 28 (-R listener) = 4.
+	// Excluded: pid 20/21 (root), pid 25 (direct-streamlocal), pid 26 (idle pooled SSH).
+	if n != 4 {
+		t.Fatalf("ssh_sessions = %d, want 4", n)
+	}
+}
+
+func writeFakeFDs(t *testing.T, p sysdep.Paths, pid int, links map[string]string) {
+	t.Helper()
+	fdDir := filepath.Join(p.ProcPID(fmt.Sprint(pid)), "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for fd, target := range links {
+		if err := os.Symlink(target, filepath.Join(fdDir, fd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeFakeNetTCP(t *testing.T, p sysdep.Paths, pid int, name string, rows []string) {
+	t.Helper()
+	netDir := filepath.Join(p.ProcPID(fmt.Sprint(pid)), "net")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" + strings.Join(rows, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(netDir, name), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

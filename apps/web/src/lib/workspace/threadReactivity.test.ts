@@ -384,4 +384,58 @@ describe('WorkspaceStore reactive thread state & sibling safeguards', () => {
 		expect(listSpy).toHaveBeenCalledWith({ machine: 'machine-a' });
 		expect(store.threads.find((t) => t.id === 'thr-a2')?.status).toBe('idle');
 	});
+
+	it('does not poll completely idle non-active awake machines in the background (I-3045)', async () => {
+		const m1 = makeMachine('machine-a', { active_threads: 0, pending_approvals: 0 });
+		let m2FleetActive = 0;
+
+		vi.spyOn(api, 'getFleet').mockImplementation(async () => ({
+			machines: [
+				m1,
+				makeMachine('machine-b', { active_threads: m2FleetActive, pending_approvals: 0 })
+			],
+			pending_approvals: [],
+			needs_you_count: 0,
+			active_count: m2FleetActive
+		}));
+		const listSpy = vi.spyOn(api, 'listThreads').mockImplementation(async (params) => {
+			if (params?.machine === 'machine-b') {
+				return {
+					threads: [
+						makeSummary('machine-b', 'thr-b1', {
+							status: m2FleetActive > 0 ? 'working' : 'idle',
+							bucket: m2FleetActive > 0 ? 'active' : 'ready'
+						})
+					],
+					queried_machines: ['machine-b']
+				};
+			}
+			return {
+				threads: [
+					makeSummary('machine-a', 'thr-a1', { status: 'idle' }),
+					makeSummary('machine-b', 'thr-b1', { status: 'idle' })
+				],
+				queried_machines: ['machine-a', 'machine-b']
+			};
+		});
+		vi.spyOn(api, 'openThread').mockImplementation(async (machine, id) => ({
+			thread: makeDetail(machine, id)
+		}));
+
+		store = new WorkspaceStore();
+		await store.init({ machine: 'machine-a', threadId: 'thr-a1' });
+		await vi.advanceTimersByTimeAsync(100);
+		listSpy.mockClear();
+
+		// Advance 5 minutes in steady state: completely idle machine-b must never be polled.
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		expect(listSpy).not.toHaveBeenCalledWith({ machine: 'machine-b' });
+
+		// Once control-plane fleet signals report a working agent on machine-b,
+		// the next steady fleet poll reconciles machine-b automatically.
+		m2FleetActive = 1;
+		await vi.advanceTimersByTimeAsync(20_100);
+		expect(listSpy).toHaveBeenCalledWith({ machine: 'machine-b' });
+		expect(store.threads.find((t) => t.id === 'thr-b1')?.status).toBe('working');
+	});
 });

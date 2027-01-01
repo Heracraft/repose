@@ -114,21 +114,25 @@ func trim(in []*hostdv1.ProcSample) []*hostdv1.ProcSample {
 	return out
 }
 
-// scan reads every /proc/<pid>/stat once, and /proc/<pid>/status only for the
-// processes that could be an ssh session. It opens no other file of a process:
-// never cmdline, never environ (DECISIONS R5-3).
+// scan reads every /proc/<pid>/stat once, /proc/<pid>/status only for the
+// processes that could be an ssh session, and /proc/<pid>/fd + /proc/<pid>/net/{tcp,tcp6}
+// only for childless dev-owned sshd processes to distinguish interactive or
+// TCP-forwarding SSH sessions from PTY-less Workspace direct-streamlocal tunnels
+// and idle pooled connections (DECISIONS I-3045). It never opens cmdline or
+// environ and never keeps open file paths (DECISIONS R5-3).
 func (r *procReader) scan(devUID int) (map[string]procTotals, uint32, error) {
 	entries, err := os.ReadDir(r.paths.Proc())
 	if err != nil {
 		return nil, 0, sysdep.Errf(sysdep.CodeInternal, "read /proc: %w", err)
 	}
 	totals := make(map[string]procTotals, 128)
-	var sessions uint32
+	hasChild := make(map[int]bool, 64)
+	var sshdPIDs []int
 	for _, e := range entries {
 		if !isPID(e.Name()) {
 			continue
 		}
-		comm, cpu, rss, ok := r.readStat(e.Name())
+		comm, ppid, cpu, rss, ok := r.readStatWithPPID(e.Name())
 		if !ok {
 			continue // the process exited between readdir and open; normal
 		}
@@ -136,17 +140,87 @@ func (r *procReader) scan(devUID int) (map[string]procTotals, uint32, error) {
 		t.cpuNS += cpu
 		t.rss += rss
 		totals[comm] = t
+		if ppid > 0 {
+			hasChild[ppid] = true
+		}
 
 		// OpenSSH names the per-session process "sshd: dev@pts/0", but that
-		// title lives in cmdline, which guestd never opens. The same
-		// processes are identified by comm plus the dev uid from status.
+		// title lives in cmdline, which guestd never opens. Identify dev-owned
+		// sshd/sshd-session processes by comm plus uid from status, then filter
+		// out childless, PTY-less, non-TCP-forwarding tunnels after the full
+		// pass has populated hasChild (DECISIONS I-3045).
 		if comm == "sshd" || comm == "sshd-session" {
 			if procUID(filepath.Join(r.paths.ProcPID(e.Name()), "status")) == devUID {
-				sessions++
+				if pid, perr := strconv.Atoi(e.Name()); perr == nil {
+					sshdPIDs = append(sshdPIDs, pid)
+				}
 			}
 		}
 	}
+	var sessions uint32
+	for _, pid := range sshdPIDs {
+		if hasChild[pid] || r.sshdHasInteractiveChannel(pid) {
+			sessions++
+		}
+	}
 	return totals, sessions, nil
+}
+
+const sshListenPort = 22
+
+// sshdHasInteractiveChannel reports whether a childless dev-owned sshd process
+// holds a PTY (/dev/ptmx or /dev/pts/*) or a non-SSH TCP socket (an active
+// direct-tcpip forward such as VNC/preview/repose open, or a tcpip-forward -R
+// listener such as browser bridge/MCP forward). Childless, PTY-less processes
+// carrying only Unix direct-streamlocal channels (Workspace) or sitting idle in
+// a gateway SSH pool return false so they do not pin idle VMs awake (I-3045).
+// Only /dev/ptmx, /dev/pts/, and socket inodes are checked; no guest file paths
+// are kept (DECISIONS R5-3).
+func (r *procReader) sshdHasInteractiveChannel(pid int) bool {
+	dir := filepath.Join(r.paths.ProcPID(strconv.Itoa(pid)), "fd")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		// Fail safe if permissions prevent inspecting fd (non-root callers);
+		// ENOENT means the process exited or has no fd entries.
+		return os.IsPermission(err)
+	}
+	var sockInodes map[string]bool
+	for _, e := range entries {
+		target, err := os.Readlink(filepath.Join(dir, e.Name()))
+		if err != nil {
+			continue
+		}
+		if target == "/dev/ptmx" || strings.HasPrefix(target, "/dev/pts/") {
+			return true
+		}
+		if ino, ok := strings.CutPrefix(target, "socket:["); ok {
+			ino = strings.TrimSuffix(ino, "]")
+			if ino != "" && ino != "0" {
+				if sockInodes == nil {
+					sockInodes = make(map[string]bool, 8)
+				}
+				sockInodes[ino] = true
+			}
+		}
+	}
+	if len(sockInodes) == 0 {
+		return false
+	}
+	for _, name := range []string{"tcp", "tcp6"} {
+		for _, row := range readProcNetTCP(r.paths, pid, name) {
+			if !sockInodes[row.inode] {
+				continue
+			}
+			port, err := strconv.ParseUint(row.localPort, 16, 32)
+			if err != nil {
+				continue
+			}
+			if port != sshListenPort {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isPID(name string) bool {
@@ -165,36 +239,43 @@ func isPID(name string) bool {
 // (2), utime (14), stime (15), rss (24). Nothing else in the file is read and
 // no other file of the process is opened.
 func (r *procReader) readStat(pid string) (comm string, cpuNS, rss uint64, ok bool) {
+	comm, _, cpuNS, rss, ok = r.readStatWithPPID(pid)
+	return comm, cpuNS, rss, ok
+}
+
+func (r *procReader) readStatWithPPID(pid string) (comm string, ppid int, cpuNS, rss uint64, ok bool) {
 	b, err := os.ReadFile(filepath.Join(r.paths.ProcPID(pid), "stat"))
 	if err != nil {
-		return "", 0, 0, false
+		return "", 0, 0, 0, false
 	}
 	nameStart := bytes.IndexByte(b, '(')
 	nameEnd := bytes.LastIndexByte(b, ')')
 	if nameStart < 0 || nameEnd < 0 || nameEnd < nameStart {
-		return "", 0, 0, false
+		return "", 0, 0, 0, false
 	}
 	comm = string(b[nameStart+1 : nameEnd])
 
-	// Field 3 (state) starts after "') '"; utime is field 14, so it is the
-	// 11th whitespace-separated token of the remainder.
+	// Field 3 (state) starts after "') '"; ppid is field 4 (index 1), utime is
+	// field 14 (index 11), stime is field 15 (index 12), rss is field 24 (index 21).
 	rest := bytes.Fields(b[nameEnd+1:])
 	const (
+		ppidIdx  = 1
 		utimeIdx = 11
 		stimeIdx = 12
 		rssIdx   = 21
 	)
 	if len(rest) <= rssIdx {
-		return "", 0, 0, false
+		return "", 0, 0, 0, false
 	}
+	ppid, err0 := strconv.Atoi(string(rest[ppidIdx]))
 	utime, err1 := strconv.ParseUint(string(rest[utimeIdx]), 10, 64)
 	stime, err2 := strconv.ParseUint(string(rest[stimeIdx]), 10, 64)
 	rssPages, err3 := strconv.ParseUint(string(rest[rssIdx]), 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
-		return "", 0, 0, false
+	if err0 != nil || err1 != nil || err2 != nil || err3 != nil {
+		return "", 0, 0, 0, false
 	}
 	cpuNS = (utime + stime) * (1_000_000_000 / clockTicks)
-	return comm, cpuNS, rssPages * pageSize, true
+	return comm, ppid, cpuNS, rssPages * pageSize, true
 }
 
 // treeCPU sums the CPU of a process and its descendants, in nanoseconds. It is

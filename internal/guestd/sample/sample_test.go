@@ -16,6 +16,7 @@ func TestSampleCombinesCachedSignalsAndAFreshProcWalk(t *testing.T) {
 		{pid: 100, ppid: 1, comm: "bash"},
 		{pid: 101, ppid: 100, comm: "claude", ticks: 50},
 		{pid: 102, ppid: 1, comm: "sshd", uid: 1000},
+		{pid: 104, ppid: 102, comm: "bash", uid: 1000},
 		{pid: 103, ppid: 1, comm: "node", ticks: 900},
 	}
 	w, run, _, clk, _ := newWatcherFixture(t, procs)

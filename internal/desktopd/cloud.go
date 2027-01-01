@@ -86,6 +86,8 @@ type wsSSHTunnel struct {
 	activeSSE  atomic.Int64
 	activePTY  atomic.Int64
 	closed     atomic.Bool
+	sseCtx     context.Context
+	sseCancel  context.CancelFunc
 }
 
 func newWSSSHTunnel(slug, sockPath, remoteSock string, target cli.SSHTarget, masterPID int, gen uint64) *wsSSHTunnel {
@@ -98,6 +100,7 @@ func newWSSSHTunnel(slug, sockPath, remoteSock string, target cli.SSHTarget, mas
 		}
 		return conn, err
 	}
+	sseCtx, sseCancel := context.WithCancel(context.Background())
 	tun := &wsSSHTunnel{
 		slug:       slug,
 		sockPath:   sockPath,
@@ -105,6 +108,8 @@ func newWSSSHTunnel(slug, sockPath, remoteSock string, target cli.SSHTarget, mas
 		target:     target,
 		masterPID:  masterPID,
 		gen:        gen,
+		sseCtx:     sseCtx,
+		sseCancel:  sseCancel,
 		readTr: &http.Transport{
 			DialContext:           dialUnix,
 			MaxIdleConns:          6,
@@ -169,6 +174,14 @@ type cloudMachineRuntime struct {
 	autoCancel     context.CancelFunc
 	autoNextTry    time.Time
 	autoFailures   int
+
+	// Idle SSH release tracking (DECISIONS I-3045): when a running machine has
+	// no active forwards, reverses, bridge, browser viewer, PTY, working agents,
+	// or interactive Workspace traffic for wsTunnelIdleTTL, Desktop releases its
+	// DesktopForwarder, wsTunnel, and SSH ControlMaster so gateway_sessions
+	// closes and the VM can rest.
+	lastActiveAt  time.Time
+	idleSuspended bool
 }
 
 type sshEnsureFlight struct {
@@ -528,6 +541,9 @@ func (c *cloudBackend) closeWSTunnel(tun *wsSSHTunnel) {
 	if tun == nil || !tun.closed.CompareAndSwap(false, true) {
 		return
 	}
+	if tun.sseCancel != nil {
+		tun.sseCancel()
+	}
 	if tun.readTr != nil {
 		tun.readTr.CloseIdleConnections()
 	}
@@ -575,6 +591,71 @@ func (c *cloudBackend) runWorkspaceTunnelReaper() {
 	}
 }
 
+func stopForwarderQuiet(fwd desktopForwarder) {
+	if fwd == nil {
+		return
+	}
+	if q, ok := fwd.(interface{ StopQuiet() }); ok {
+		q.StopQuiet()
+		return
+	}
+	fwd.Stop()
+}
+
+func projectWorkingAgents(p *cli.Project) int {
+	if p == nil || p.Signals == nil {
+		return 0
+	}
+	n := 0
+	for _, a := range p.Signals.Agents {
+		if a.State != "idle" && a.State != "needs_input" {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *cloudBackend) workingSlugsSnapshot() map[string]bool {
+	c.cacheMu.RLock()
+	defer c.cacheMu.RUnlock()
+	if len(c.cachedProjects) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(c.cachedProjects))
+	for i := range c.cachedProjects {
+		p := &c.cachedProjects[i]
+		if p.State == "running" && p.Resting == nil && projectWorkingAgents(p) > 0 {
+			out[p.Slug] = true
+		}
+	}
+	return out
+}
+
+func (c *cloudBackend) noteMachineActivity(slug string) {
+	if slug == "" {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	rt := c.runtimes[slug]
+	if rt != nil {
+		rt.lastActiveAt = now
+		rt.idleSuspended = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *cloudBackend) isMachineIdleSuspended(slug string) bool {
+	if slug == "" {
+		return false
+	}
+	c.mu.RLock()
+	rt := c.runtimes[slug]
+	suspended := rt != nil && rt.idleSuspended
+	c.mu.RUnlock()
+	return suspended
+}
+
 func (c *cloudBackend) reapIdleWorkspaceTunnels(now time.Time) {
 	idleTTL := c.wsIdleTTL
 	if idleTTL <= 0 {
@@ -585,30 +666,89 @@ func (c *cloudBackend) reapIdleWorkspaceTunnels(now time.Time) {
 		noAutoTTL = wsTunnelIdleTTLNoAutoForward
 	}
 
-	var toClose []*wsSSHTunnel
+	workingSlugs := c.workingSlugsSnapshot()
+
+	var (
+		toClose         []*wsSSHTunnel
+		toCancel        []context.CancelFunc
+		toStopFwdsQuiet []desktopForwarder
+		toCloseMasters  []string
+		changed         bool
+	)
 	c.mu.Lock()
 	for slug, rt := range c.runtimes {
-		tun := rt.wsTunnel
-		if tun == nil {
-			continue
+		if tun := rt.wsTunnel; tun != nil {
+			if tun.activePTY.Load() == 0 {
+				ttl := idleTTL
+				if tun.activeSSE.Load() == 0 && (!rt.autoEnabled || c.autoDisabled[slug]) {
+					ttl = noAutoTTL
+				}
+				last := time.Unix(0, tun.lastUsed.Load())
+				if now.Sub(last) >= ttl {
+					rt.wsTunnel = nil
+					toClose = append(toClose, tun)
+				}
+			}
 		}
-		if tun.activeSSE.Load() > 0 || tun.activePTY.Load() > 0 {
-			continue
+
+		// Release idle SSH ControlMaster + DesktopForwarder when the machine
+		// has no active tunnels, bridge, browser viewer, wsTunnel, working
+		// agents, or recent interactive activity for idleTTL (DECISIONS I-3045).
+		if rt.wsTunnel == nil &&
+			len(c.forwards[slug]) == 0 &&
+			len(c.reverses[slug]) == 0 &&
+			rt.bridge == nil && !rt.bridgeStarting &&
+			!rt.browserActive && rt.viewers.Load() == 0 &&
+			!workingSlugs[slug] &&
+			!rt.lastActiveAt.IsZero() && now.Sub(rt.lastActiveAt) >= idleTTL &&
+			(rt.forwarder != nil || rt.autoCancel != nil || rt.target.Valid() || c.pids[slug] > 0) {
+			rt.idleSuspended = true
+			if rt.autoCancel != nil {
+				toCancel = append(toCancel, rt.autoCancel)
+				rt.autoCancel = nil
+				rt.autoConnecting = false
+			}
+			if rt.forwarder != nil {
+				toStopFwdsQuiet = append(toStopFwdsQuiet, rt.forwarder)
+				rt.forwarder = nil
+				changed = true
+			}
+			if rt.target.Valid() || c.pids[slug] > 0 {
+				rt.target = cli.SSHTarget{}
+				rt.lastMasterCheck = time.Time{}
+				delete(c.pids, slug)
+				toCloseMasters = append(toCloseMasters, slug)
+				changed = true
+			}
 		}
-		ttl := idleTTL
-		if !rt.autoEnabled || c.autoDisabled[slug] {
-			ttl = noAutoTTL
-		}
-		last := time.Unix(0, tun.lastUsed.Load())
-		if now.Sub(last) >= ttl {
-			rt.wsTunnel = nil
-			toClose = append(toClose, tun)
-		}
+	}
+	var tunnels TunnelsResponse
+	if changed {
+		tunnels = c.tunnelsSnapshotLocked("")
 	}
 	c.mu.Unlock()
 
+	for _, cancel := range toCancel {
+		cancel()
+	}
 	for _, tun := range toClose {
 		c.closeWSTunnel(tun)
+	}
+	for _, fwd := range toStopFwdsQuiet {
+		stopForwarderQuiet(fwd)
+	}
+	if len(toCloseMasters) > 0 {
+		env, _ := c.getEnv()
+		if env != nil {
+			for _, slug := range toCloseMasters {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				c.closeSSHMasterFn(ctx, env, slug)
+				cancel()
+			}
+		}
+	}
+	if changed {
+		c.hub.Publish("tunnel_updated", "", tunnels)
 	}
 }
 
@@ -616,8 +756,9 @@ func (c *cloudBackend) getOrCreateRuntimeLocked(slug string) *cloudMachineRuntim
 	rt, ok := c.runtimes[slug]
 	if !ok {
 		rt = &cloudMachineRuntime{
-			slug:        slug,
-			autoEnabled: !c.autoDisabled[slug],
+			slug:         slug,
+			autoEnabled:  !c.autoDisabled[slug],
+			lastActiveAt: time.Now(),
 		}
 		c.runtimes[slug] = rt
 	}
@@ -1365,6 +1506,7 @@ func (c *cloudBackend) enrichProjectLocked(p *cli.Project, pendingAsks int) Desk
 		BrowserActive:      browserActive,
 		PendingApprovals:   pendingAsks,
 		PendingAsks:        pendingAsks,
+		ActiveThreads:      projectWorkingAgents(p),
 		WorkspaceTransport: wsTransport,
 		BrowserTransport:   browserTransport,
 		SSHConnected:       sshConnected,
@@ -1421,6 +1563,7 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 	var opID string
 	switch action {
 	case "start":
+		c.noteMachineActivity(p.Slug)
 		res, err := env.Client.StartProject(ctx, p.ID)
 		if err != nil {
 			return MachineActionResponse{}, mapCLIError(err)
@@ -1446,10 +1589,12 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 			}
 		}
 	case "wake":
+		c.noteMachineActivity(p.Slug)
 		if err := env.Client.WakeProject(ctx, p.ID); err != nil {
 			return MachineActionResponse{}, mapCLIError(err)
 		}
 	case "restart":
+		c.noteMachineActivity(p.Slug)
 		c.teardownMachineRuntime(p.Slug)
 		if p.State == "running" {
 			stopOp, err := env.Client.StopProject(ctx, p.ID, false)
@@ -1697,13 +1842,15 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 	}
 	present := make(map[string]struct{}, len(projects))
 	var (
-		toConnect     []pendingAutoConnect
-		toStart       []desktopForwarder
-		toStopFwds    []desktopForwarder
-		toCloseWSTuns []*wsSSHTunnel
-		toCancel      []context.CancelFunc
-		toTeardown    []runtimeTeardown
-		changed       bool
+		toConnect       []pendingAutoConnect
+		toStart         []desktopForwarder
+		toStopFwds      []desktopForwarder
+		toStopFwdsQuiet []desktopForwarder
+		toCloseWSTuns   []*wsSSHTunnel
+		toCloseMasters  []string
+		toCancel        []context.CancelFunc
+		toTeardown      []runtimeTeardown
+		changed         bool
 	)
 	now := time.Now()
 
@@ -1722,7 +1869,11 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 				rt.autoEnabled = true
 				changed = true
 			}
-			if !rateLimited && rt.forwarder == nil && !rt.autoConnecting && !now.Before(rt.autoNextTry) {
+			if projectWorkingAgents(&p) > 0 {
+				rt.idleSuspended = false
+				rt.lastActiveAt = now
+			}
+			if !rt.idleSuspended && !rateLimited && rt.forwarder == nil && !rt.autoConnecting && !now.Before(rt.autoNextTry) {
 				if rt.target.Valid() {
 					fwd := c.newForwarderForSlug(rt.target, slug)
 					if rt.reverser != nil {
@@ -1742,9 +1893,12 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 
 		if p.State == "running" && p.Resting != nil {
 			// Running but resting (paused/frozen): reflect user preference on
-			// auto_forward_enabled, pause active SSH polling, and tear down any
-			// idle workspace SSH tunnel so the guest stays undisturbed.
+			// auto_forward_enabled, quietly stop SSH polling (without issuing
+			// guest SSH commands), tear down any workspace SSH tunnel, and close
+			// the ControlMaster so gateway_sessions closes and the resting guest
+			// stays undisturbed (DECISIONS I-3045).
 			rt := c.getOrCreateRuntimeLocked(slug)
+			rt.idleSuspended = false
 			want := !disabled
 			if rt.autoEnabled != want {
 				rt.autoEnabled = want
@@ -1756,13 +1910,20 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 				rt.autoConnecting = false
 			}
 			if rt.forwarder != nil {
-				toStopFwds = append(toStopFwds, rt.forwarder)
+				toStopFwdsQuiet = append(toStopFwdsQuiet, rt.forwarder)
 				rt.forwarder = nil
 				changed = true
 			}
 			if rt.wsTunnel != nil {
 				toCloseWSTuns = append(toCloseWSTuns, rt.wsTunnel)
 				rt.wsTunnel = nil
+			}
+			if rt.target.Valid() || c.pids[slug] > 0 {
+				rt.target = cli.SSHTarget{}
+				rt.lastMasterCheck = time.Time{}
+				delete(c.pids, slug)
+				toCloseMasters = append(toCloseMasters, slug)
+				changed = true
 			}
 			if len(c.forwards[slug]) > 0 {
 				c.forwards[slug] = nil
@@ -1835,7 +1996,7 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 	for _, fwd := range toStart {
 		fwd.Start(c.ctx)
 	}
-	if len(toStopFwds) > 0 || len(toCloseWSTuns) > 0 || len(toTeardown) > 0 {
+	if len(toStopFwds) > 0 || len(toStopFwdsQuiet) > 0 || len(toCloseWSTuns) > 0 || len(toCloseMasters) > 0 || len(toTeardown) > 0 {
 		env, _ := c.getEnv()
 		c.bgWG.Add(1)
 		go func() {
@@ -1843,8 +2004,18 @@ func (c *cloudBackend) reconcileAutoForward(projects []cli.Project) {
 			for _, fwd := range toStopFwds {
 				fwd.Stop()
 			}
+			for _, fwd := range toStopFwdsQuiet {
+				stopForwarderQuiet(fwd)
+			}
 			for _, tun := range toCloseWSTuns {
 				c.closeWSTunnel(tun)
+			}
+			if env != nil {
+				for _, slug := range toCloseMasters {
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					c.closeSSHMasterFn(ctx, env, slug)
+					cancel()
+				}
 			}
 			for _, td := range toTeardown {
 				c.stopRuntimeTeardown(env, td)
@@ -2246,6 +2417,8 @@ func (c *cloudBackend) SetAutoForward(ctx context.Context, id string, enabled bo
 	delete(c.autoDisabled, slug)
 	rt := c.getOrCreateRuntimeLocked(slug)
 	rt.autoEnabled = true
+	rt.idleSuspended = false
+	rt.lastActiveAt = time.Now()
 	rt.autoFailures = 0
 	rt.autoNextTry = time.Time{}
 	if rt.forwarder == nil {
@@ -2302,6 +2475,7 @@ func (c *cloudBackend) AddReverse(ctx context.Context, id string, req AddReverse
 		return AddReverseResponse{}, err
 	}
 	slug := p.Slug
+	c.noteMachineActivity(slug)
 
 	c.mu.Lock()
 	if rt.reverser == nil {
@@ -2414,6 +2588,7 @@ func (c *cloudBackend) BridgeStart(ctx context.Context, id string, req BridgeSta
 	}
 
 	slug := c.lookupCachedSlug(id)
+	c.noteMachineActivity(slug)
 	allowCopy := []string{}
 	if len(normAllow) > 0 {
 		allowCopy = append([]string(nil), normAllow...)
@@ -2678,6 +2853,7 @@ func (c *cloudBackend) BrowserStart(ctx context.Context, id string) (BrowserStat
 	if p.State != "running" {
 		return BrowserStatus{}, newHTTPError(http.StatusConflict, "not_running", fmt.Sprintf("Machine %s is %s.", p.Slug, p.State), map[string]any{"machine": p.Slug, "state": p.State})
 	}
+	c.noteMachineActivity(p.Slug)
 
 	// Prefer SSH VNC path; fall back to control-plane gateway view ticket.
 	transport := "ssh_vnc"
@@ -3366,7 +3542,13 @@ func (c *cloudBackend) allocateWorkspaceSockPath() string {
 
 // tryGetWarmWorkspaceTunnel performs a strictly 0ms in-memory check and returns
 // the SSH-native Unix workspace tunnel only when already established and open.
+// Callers pass touch=false for passive background polls so idle tunnels can
+// still reap cleanly (DECISIONS I-3045).
 func (c *cloudBackend) tryGetWarmWorkspaceTunnel(p *cli.Project) *wsSSHTunnel {
+	return c.tryGetWarmWorkspaceTunnelOpt(p, true)
+}
+
+func (c *cloudBackend) tryGetWarmWorkspaceTunnelOpt(p *cli.Project, touch bool) *wsSSHTunnel {
 	if c.wsSockDir == "" || p == nil || p.State != "running" || p.Resting != nil {
 		return nil
 	}
@@ -3374,7 +3556,9 @@ func (c *cloudBackend) tryGetWarmWorkspaceTunnel(p *cli.Project) *wsSSHTunnel {
 	rt := c.runtimes[p.Slug]
 	if rt != nil {
 		if tun := rt.wsTunnel; tun != nil && !tun.closed.Load() {
-			tun.touch()
+			if touch {
+				tun.touch()
+			}
 			c.mu.RUnlock()
 			return tun
 		}
@@ -3593,7 +3777,9 @@ func sanitizeSSHWorkspaceInboundHeaders(h http.Header) {
 }
 
 func (c *cloudBackend) tryProxySSHWorkspaceHTTP(w http.ResponseWriter, r *http.Request, slug string, tun *wsSSHTunnel, targetPath, targetQuery string) bool {
-	tun.touch()
+	if !isPassiveWorkspacePoll(r.Method, targetPath) {
+		tun.touch()
+	}
 	tr := tun.writeTr
 	isIdempotent := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if isIdempotent {
@@ -3657,7 +3843,13 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 	if targetQuery != "" {
 		streamURL += "?" + targetQuery
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, streamURL, nil)
+	sseReqCtx, cancelSSEReq := context.WithCancel(r.Context())
+	defer cancelSSEReq()
+	if tun.sseCtx != nil {
+		stopAfter := context.AfterFunc(tun.sseCtx, cancelSSEReq)
+		defer stopAfter()
+	}
+	req, err := http.NewRequestWithContext(sseReqCtx, http.MethodGet, streamURL, nil)
 	if err != nil {
 		return false
 	}
@@ -3705,11 +3897,16 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 	defer idleTimer.Stop()
 
 	buf := make([]byte, 8<<10)
+	atLineStart := true
+	inComment := false
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			idleTimer.Reset(idleTimeout)
-			tun.touch()
+			if sseChunkHasEvent(buf[:n], &atLineStart, &inComment) {
+				tun.touch()
+				c.noteMachineActivity(slug)
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return true
 			}
@@ -3721,6 +3918,58 @@ func (c *cloudBackend) tryProxySSHWorkspaceSSE(w http.ResponseWriter, r *http.Re
 			}
 			return true
 		}
+	}
+}
+
+// sseChunkHasEvent scans an SSE byte chunk without buffering and returns true
+// if it contains any byte on a non-empty, non-comment line (anything not
+// starting with ':'). `: keepalive\n\n` comments return false (DECISIONS I-3045).
+func sseChunkHasEvent(chunk []byte, atLineStart, inComment *bool) bool {
+	sawEvent := false
+	for _, b := range chunk {
+		if b == '\n' {
+			*atLineStart = true
+			*inComment = false
+			continue
+		}
+		if b == '\r' {
+			continue
+		}
+		if *atLineStart {
+			*atLineStart = false
+			if b == ':' {
+				*inComment = true
+				continue
+			}
+			*inComment = false
+			sawEvent = true
+			continue
+		}
+		if !*inComment {
+			sawEvent = true
+		}
+	}
+	return sawEvent
+}
+
+// isPassiveWorkspacePoll reports whether a Workspace HTTP request is a
+// background list/health poll that must not warm a new SSH ControlMaster or
+// reset idle SSH release timers (DECISIONS I-3045).
+func isPassiveWorkspacePoll(method, targetPath string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	p := strings.TrimPrefix(targetPath, "/api/v1/")
+	if rest, ok := strings.CutPrefix(p, "machines/"); ok {
+		if _, afterMachine, ok2 := strings.Cut(rest, "/"); ok2 {
+			p = afterMachine
+		}
+	}
+	switch p {
+	case "health", "fleet", "threads", "threads/digests", "browser/status", "voice/status", "usage":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -3744,6 +3993,9 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 		writeCloudMachineNotRunning(w, p)
 		return
 	}
+	// Never warm a new SSH ControlMaster from a stale project cache, because a
+	// machine that just paused would be auto-woken by dialing gateway:22 (I-3045).
+	canWarmSSH := cacheFresh && p.State == "running" && p.Resting == nil
 
 	switch kind {
 	case "sse":
@@ -3751,7 +4003,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			if c.tryProxySSHWorkspaceSSE(w, r, p.Slug, tun, targetPath, targetQuery) {
 				return
 			}
-		} else {
+		} else if canWarmSSH && !c.isMachineIdleSuspended(p.Slug) {
 			c.warmWorkspaceTunnelAsync(p)
 		}
 		ticketCtx, cancel := context.WithTimeout(r.Context(), cloudTicketTimeout)
@@ -3774,6 +4026,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error(), nil)
 			return
 		}
+		c.noteMachineActivity(p.Slug)
 		if tun := c.tryGetWarmWorkspaceTunnel(p); tun != nil {
 			reqURI := targetPath
 			if targetQuery != "" {
@@ -3784,6 +4037,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 			}, func(delta int) {
 				tun.activePTY.Add(int64(delta))
 				tun.touch()
+				c.noteMachineActivity(p.Slug)
 			}) {
 				return
 			}
@@ -3791,7 +4045,7 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 				return
 			}
 			c.invalidateWorkspaceTunnel(p.Slug, tun)
-		} else {
+		} else if canWarmSSH {
 			c.warmWorkspaceTunnelAsync(p)
 		}
 		ticketCtx, cancel := context.WithTimeout(r.Context(), cloudTicketTimeout)
@@ -3831,13 +4085,18 @@ func (c *cloudBackend) ProxyWorkspace(w http.ResponseWriter, r *http.Request, id
 	}
 
 	// HTTP Workspace REST: use SSH-native Unix-socket fast-path ONLY if already
-	// warm; if cold, warm asynchronously and immediately proxy via api.repose.run
-	// so cold SSH setup never blocks initial workspace hydration.
-	if tun := c.tryGetWarmWorkspaceTunnel(p); tun != nil {
+	// warm; if cold, warm asynchronously only when the fleet cache is fresh and
+	// the machine is awake (not idle-suspended on a passive poll) so stale
+	// caches never dial gateway:22 or auto-wake a freshly-paused VM (I-3045).
+	passivePoll := isPassiveWorkspacePoll(r.Method, targetPath)
+	if !passivePoll {
+		c.noteMachineActivity(p.Slug)
+	}
+	if tun := c.tryGetWarmWorkspaceTunnelOpt(p, !passivePoll); tun != nil {
 		if c.tryProxySSHWorkspaceHTTP(outW, r, p.Slug, tun, targetPath, targetQuery) {
 			return
 		}
-	} else {
+	} else if canWarmSSH && (!passivePoll || !c.isMachineIdleSuspended(p.Slug)) {
 		c.warmWorkspaceTunnelAsync(p)
 	}
 

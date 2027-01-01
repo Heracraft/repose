@@ -59,6 +59,7 @@ const (
 	BlockedOp              = "op"
 	BlockedQuestion        = "question"
 	BlockedSession         = "session"
+	BlockedWorkspaceActive = "workspace_active"
 	BlockedTooYoung        = "too_young"
 	BlockedSamplesMissing  = "samples_missing"
 	BlockedAttached        = "attached"
@@ -111,7 +112,8 @@ const verdictSQL = `with cand as (
 	       (select count(*) from ops o where o.project_id = p.id and o.state in ('pending','running')) as ops_open,
 	       (select count(*) from gateway_sessions gs where gs.project_id = p.id and gs.opened_at > $4) as sessions_open,
 	       (select count(*) from questions q where q.project_id = p.id and q.state = 'pending'
-	                                          and q.expires_at > $1) as questions_open
+	                                          and q.expires_at > $1) as questions_open,
+	       coalesce(p.workspace_active_at > case when ` + cloudTrialFleetSQL + ` then $9::timestamptz else $2::timestamptz end, false) as workspace_active
 	  from projects p left join hosts h on h.id = p.host_id
 	 where p.state = 'running' and p.destroyed_at is null and p.guest_id is not null
 ), last as (
@@ -123,7 +125,7 @@ const verdictSQL = `with cand as (
 	  from cand c join meter_samples m on m.project_id = c.id and m.ts >= $7 and m.ts <= $1
 )
 select c.id, c.host_id, c.keep_awake, c.cloud_trial, c.already_resting, c.pauses, c.host_unreachable, c.host_ready, c.up_for,
-       c.ops_open, c.sessions_open, c.questions_open,
+       c.ops_open, c.sessions_open, c.questions_open, c.workspace_active,
        count(l.ts)                             as samples_seen,
        max(l.ts)                               as sample_ts,
        min(l.ts)                               as oldest_ts,
@@ -135,7 +137,7 @@ select c.id, c.host_id, c.keep_awake, c.cloud_trial, c.already_resting, c.pauses
        coalesce(max(l.net), 0)                 as net_bytes_max
   from cand c left join last l on l.id = c.id and l.rn <= case when c.cloud_trial then $10::bigint else $8::bigint end
  group by c.id, c.host_id, c.keep_awake, c.cloud_trial, c.already_resting, c.pauses, c.host_unreachable, c.host_ready,
-          c.up_for, c.ops_open, c.sessions_open, c.questions_open`
+          c.up_for, c.ops_open, c.sessions_open, c.questions_open, c.workspace_active`
 
 // Verdict is one running machine at one tick: every term of the rule as
 // the tick read it, and the one condition that kept the machine awake.
@@ -168,8 +170,8 @@ type Verdict struct {
 	// row does not keep: `resting`, `host_unreachable`, `host_not_ready`
 	// and `too_young` as blocked_by say all of them, and the project and
 	// host rows are where the state itself lives.
-	alreadyResting, hostUnreachable, hostReady, upFor, cloudTrial bool
-	oldestTS                                                      *time.Time
+	alreadyResting, hostUnreachable, hostReady, upFor, cloudTrial, workspaceActive bool
+	oldestTS                                                                       *time.Time
 }
 
 // decideWith names the one condition that kept the machine awake, in the
@@ -200,6 +202,9 @@ func (v *Verdict) decideWith(now time.Time, whyNot string, needSamples int, win 
 		return
 	case v.SessionsOpen > 0:
 		v.BlockedBy = BlockedSession
+		return
+	case v.workspaceActive:
+		v.BlockedBy = BlockedWorkspaceActive
 		return
 	case !v.upFor:
 		v.BlockedBy = BlockedTooYoung
@@ -262,7 +267,7 @@ func (s *Service) Verdicts(ctx context.Context, now time.Time) ([]Verdict, error
 		v := Verdict{TS: now.UTC().Truncate(VerdictEvery)}
 		if err := rows.Scan(&v.ProjectID, &v.HostID, &v.KeepAwake, &v.cloudTrial, &v.alreadyResting, &v.HostPauses,
 			&v.hostUnreachable, &v.hostReady, &v.upFor,
-			&v.OpsOpen, &v.SessionsOpen, &v.QuestionsOpen,
+			&v.OpsOpen, &v.SessionsOpen, &v.QuestionsOpen, &v.workspaceActive,
 			&v.SamplesSeen, &v.SampleTS, &v.oldestTS, &v.SamplesQuiet,
 			&v.AttachedMax, &v.AgentsWorking, &v.GuestdDown, &v.CPUNsMax, &v.NetBytesMax); err != nil {
 			return nil, err
