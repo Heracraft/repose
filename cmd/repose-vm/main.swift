@@ -836,7 +836,29 @@ func startConsole() {
   }
 }
 
+// Zero-copy scanout (vsock 5402, DECISIONS I-3051) runs in-process on --gpu
+// VMs so ReposeScanoutService can read mapped gfxstream host pointers directly.
+// Metal and VideoToolbox resources stay unallocated until a guest connects.
+var scanoutListener: VZVirtioSocketListener?
+var scanoutDelegate: ScanoutVsockDelegate?
+
+func startScanoutVsock() {
+  guard spec.gpu else { return }
+  guard ProcessInfo.processInfo.environment["REPOSE_SCANOUT_HOST"] != "0" else { return }
+  let del = ScanoutVsockDelegate()
+  let ln = VZVirtioSocketListener()
+  ln.delegate = del
+  scanoutDelegate = del
+  scanoutListener = ln
+  DispatchQueue.main.async {
+    guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { return }
+    dev.setSocketListener(ln, forPort: RSC.port)
+    say("event=scanout_vsock_listening port=\(RSC.port)")
+  }
+}
+
 func startSockets() {
+  startScanoutVsock()
   if !spec.vsockSocket.isEmpty {
     acceptLoop(listenUnix(spec.vsockSocket), "vsock", handleVsock)
     startConnectorVsock()

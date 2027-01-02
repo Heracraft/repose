@@ -321,6 +321,7 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
   }
 
   private func stopRenderer() {
+    ReposeScanoutService.shared.blobsReset()
     if rendererInited, let g = gfx {
       g.fnTeardown?()
     }
@@ -349,6 +350,7 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
 
   func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
     say("event=gpu_reset active_ctx=\(activeContexts.count) mapped_blobs=\(mappedBlobs.count)")
+    ReposeScanoutService.shared.blobsReset()
     for cid in activeContexts { gfx?.fnCtxDestroy(cid) }
     for (rid, rec) in mappedBlobs {
       shmRegion?.unmapMemory(atOffset: rec.shmOffset, size: rec.size) { _ in }
@@ -615,6 +617,7 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
       let blobID = req.readU64(40)
       let size = req.readU64(48)
 
+      ReposeScanoutService.shared.kms.unref(resourceID: resID)
       if let oldIov = resourceIovecs.removeValue(forKey: resID) {
         oldIov.deallocate()
       }
@@ -709,6 +712,7 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
           }
           self.mappedBlobs[resID] = MappedBlobRecord(resourceID: resID, ctxID: hdr.ctxID, shmOffset: shmOffset, size: alignedMapSize, mapInfo: mapInfo)
           self.totalMappedBytes += alignedMapSize
+          ReposeScanoutService.shared.blobMapped(resourceID: resID, pointer: ptr, length: Int(mapSize))
           var resp = VirtioGPUCtrlHdr(type: VIRTIO_GPU_RESP_OK_MAP_INFO, flags: hdr.flags, fenceID: hdr.fenceID, ctxID: hdr.ctxID, ringIdx: hdr.ringIdx).encode()
           resp.appendLE(mapInfo)
           resp.appendLE(UInt32(0))
@@ -718,6 +722,8 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
 
     case VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
       let resID = req.readU32(24)
+      // Wait for any in-flight scanout conversion or slot scan before unmapping.
+      ReposeScanoutService.shared.blobWillUnmap(resourceID: resID)
       if lostResources.contains(resID) {
         replyAndReturn(el, hdr: hdr, resp: okNoData())
         return
@@ -738,6 +744,8 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
 
     case VIRTIO_GPU_CMD_RESOURCE_UNREF:
       let resID = req.readU32(24)
+      ReposeScanoutService.shared.blobWillUnmap(resourceID: resID)
+      ReposeScanoutService.shared.kms.unref(resourceID: resID)
       if lostResources.remove(resID) != nil {
         replyAndReturn(el, hdr: hdr, resp: okNoData())
         return
@@ -770,13 +778,97 @@ final class ReposeVirtioGPUController: NSObject, VZCustomVirtioDeviceConfigurati
       }
       replyAndReturn(el, hdr: hdr, resp: rc == 0 ? okNoData() : errResp(VIRTIO_GPU_RESP_ERR_UNSPEC))
 
-    case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
-         VIRTIO_GPU_CMD_SET_SCANOUT,
-         VIRTIO_GPU_CMD_RESOURCE_FLUSH,
-         VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
-         VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
-         VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING,
-         VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
+    // 2D scanout (DECISIONS I-3051): guest KMS dumb buffers stream through
+    // ReposeScanoutService when an encoder is connected, with zero Metal
+    // allocation while no scanout session is active.
+    case VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
+      // { hdr(24); le32 resource_id; le32 format; le32 width; le32 height; }
+      guard req.count >= 40 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      let resID = req.readU32(24)
+      ReposeScanoutService.shared.kms.create2D(resourceID: resID, format: req.readU32(28),
+                                               width: req.readU32(32), height: req.readU32(36))
+      resourceBackings.removeValue(forKey: resID)
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
+      // { hdr(24); le32 resource_id; le32 nr_entries; } + { le64 addr; le32 length; le32 padding; }[]
+      guard req.count >= 32 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      let resID = req.readU32(24)
+      let nrEntriesU32 = req.readU32(28)
+      let maxEntries = (req.count - 32) / 16
+      guard UInt64(nrEntriesU32) <= UInt64(maxEntries), nrEntriesU32 <= UInt32(KMSScanout.maxBackingEntries) else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      if ReposeScanoutService.shared.kms.hasResource(resID) {
+        let n = Int(nrEntriesU32)
+        var maps: [VZGuestMemoryMapping] = []
+        var entries: [(ptr: UnsafeMutableRawPointer, len: Int)] = []
+        if let dev = device {
+          maps.reserveCapacity(n)
+          entries.reserveCapacity(n)
+          for i in 0..<n {
+            let off = 32 + i * 16
+            let len = Int(req.readU32(off + 8))
+            if len > 0, let m = dev.guestMemoryMapping(atPhysicalAddress: req.readU64(off), length: len) {
+              maps.append(m)
+              entries.append((m.mutableBytes, len))
+            }
+          }
+        }
+        // Replace KMS pointers before replacing resourceBackings so in-flight
+        // KMS reads finish before ARC releases prior mappings.
+        ReposeScanoutService.shared.kms.attachBacking(resourceID: resID, entries: entries)
+        resourceBackings[resID] = maps
+      }
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING:
+      guard req.count >= 28 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      let resID = req.readU32(24)
+      ReposeScanoutService.shared.kms.detachBacking(resourceID: resID)
+      resourceBackings.removeValue(forKey: resID)
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_SET_SCANOUT:
+      // { hdr(24); rect r(16); le32 scanout_id; le32 resource_id; }
+      guard req.count >= 48 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      ReposeScanoutService.shared.kms.setScanout(scanoutID: req.readU32(40), resourceID: req.readU32(44))
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D:
+      // { hdr(24); rect r(16); le64 offset; le32 resource_id; le32 padding; }
+      guard req.count >= 56 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      ReposeScanoutService.shared.kms.transfer(resourceID: req.readU32(48), x: req.readU32(24), y: req.readU32(28),
+                                               w: req.readU32(32), h: req.readU32(36), offset: req.readU64(40),
+                                               device: ReposeScanoutService.shared.activeKMSDevice())
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
+      // { hdr(24); rect r(16); le32 resource_id; le32 padding; }
+      guard req.count >= 48 else {
+        replyAndReturn(el, hdr: hdr, resp: errResp(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+        return
+      }
+      ReposeScanoutService.shared.kms.flush(resourceID: req.readU32(40))
+      replyAndReturn(el, hdr: hdr, resp: okNoData())
+
+    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
       replyAndReturn(el, hdr: hdr, resp: okNoData())
 
     default:
