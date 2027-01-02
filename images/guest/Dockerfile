@@ -46,11 +46,11 @@ ARG BASE_VERSION=dev
 ARG GIT_SHA=unknown
 ARG GO_VERSION=1.26.11
 # Prebuilt patched arm64 Mesa libvulkan_gfxstream.so tarball from
-# mac-gpu-libs.yml (DECISIONS I-2809, I-3044, I-3052). Leave SHA256 empty until
-# the first mac-gpu-libs-* release is published, then pin version and SHA-256.
-ARG GUEST_MESA_ARM64_VERSION=""
+# mac-gpu-libs.yml (DECISIONS I-2809, I-3044, I-3052), pinned to immutable
+# release mac-gpu-libs-2027.01.02.3.
+ARG GUEST_MESA_ARM64_VERSION="2027.01.02.3"
 ARG GUEST_MESA_ARM64_URL=""
-ARG GUEST_MESA_ARM64_SHA256=""
+ARG GUEST_MESA_ARM64_SHA256="d39d772b6804e5063b2bb0e454c1c89479a4c4db90b827776e08acf49b13a179"
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 # Fixed ids first (proposal §2.3 #3): the stock ubuntu user holds 1000,

@@ -29,11 +29,10 @@ ZSTD_VERSION=1.5.7
 ZSTD_URL=https://github.com/facebook/zstd/releases/download/v$ZSTD_VERSION/zstd-$ZSTD_VERSION.tar.gz
 ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
 # Prebuilt Apple Silicon GPU passthrough dylibs from mac-gpu-libs.yml
-# (DECISIONS I-3052). Leave MAC_GPU_LIBS_SHA256 empty until the first
-# mac-gpu-libs-* release is published, then pin version and SHA-256 here.
-MAC_GPU_LIBS_VERSION=
+# (DECISIONS I-3052), pinned to immutable release mac-gpu-libs-2027.01.02.3.
+MAC_GPU_LIBS_VERSION=2027.01.02.3
 MAC_GPU_LIBS_URL="https://github.com/Heracraft/repose/releases/download/mac-gpu-libs-$MAC_GPU_LIBS_VERSION/repose-mac-gpu-libs-darwin-arm64.tar.gz"
-MAC_GPU_LIBS_SHA256=
+MAC_GPU_LIBS_SHA256=72fbdca7b0c3cbe028a68469462492eeefee0cf4ff1f4d058a71fd1e8f24b1ea
 
 twice=0
 if [ "${1:-}" = --twice ]; then twice=1; shift; fi
