@@ -27,6 +27,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 mkdir -p "$out_dir"
 clang -O2 -dynamiclib -arch arm64 -mmacosx-version-min=14.0 \
+  -install_name @loader_path/librepose-gfxseq.dylib \
   "-ffile-prefix-map=$here=/repose/gfxseq" \
   -o "$out_dir/librepose-gfxseq.dylib" "$here/gfxseq.c"
 chmod 0755 "$out_dir/librepose-gfxseq.dylib"
