@@ -74,5 +74,9 @@ export function defaultClass(room: PlanRoom | undefined): string {
 	return DEFAULT_CLASS;
 }
 
+/** Whether a class needs more than the whole plan holds, whatever runs on it. */
+export const exceedsPlan = (room: PlanRoom | undefined, cls: string) =>
+	!!room && classMemoryGB(cls) > room.limitGB;
+
 /** Whether a class fits in what the plan has free now. */
 export const fits = (room: PlanRoom | undefined, cls: string) => classMemoryGB(cls) <= freeGB(room);

@@ -704,7 +704,8 @@ export async function createHostedMachine(
 export async function waitForOp(
 	projectId: string,
 	opId: string,
-	timeoutMs = 180_000
+	timeoutMs = 180_000,
+	maxBlips = 5
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	let consecutiveTransientErrors = 0;
@@ -714,7 +715,9 @@ export async function waitForOp(
 			consecutiveTransientErrors = 0;
 			if (status.state === 'done') return;
 			if (status.state === 'error') {
-				throw new Error(status.error || 'Machine operation failed');
+				// The api sends {code, message} (internal/api's opJSON), though OpStatus says a string.
+				const e = status.error as string | { message?: string } | undefined;
+				throw new Error((typeof e === 'string' ? e : e?.message) || 'Machine operation failed');
 			}
 		} catch (err) {
 			// Tolerate brief offline/network/5xx hiccups while polling an in-flight op;
@@ -727,7 +730,7 @@ export async function waitForOp(
 				throw err;
 			}
 			consecutiveTransientErrors += 1;
-			if (consecutiveTransientErrors >= 5) {
+			if (consecutiveTransientErrors >= maxBlips) {
 				throw err;
 			}
 		}
@@ -808,13 +811,85 @@ export async function restartHostedMachine(machineSlug: string): Promise<{ machi
 	if (startRes.op_id) {
 		await waitForOp(projectId, startRes.op_id, 90_000);
 	}
+	return { machine: await readHostedMachine(projectId) };
+}
 
-	const updated = await apiClient.getProject(projectId);
-	workspaceMode.registerProject(updated);
+async function readHostedMachine(projectId: string): Promise<Machine> {
+	const project = await apiClient.getProject(projectId);
+	workspaceMode.registerProject(project);
 	const pending = Array.from(controlPlaneQuestions.values()).filter(
-		(q) => q.project_id === updated.id && q.state === 'pending'
+		(q) => q.project_id === project.id && q.state === 'pending'
 	).length;
-	return { machine: projectToMachine(updated, pending) };
+	return projectToMachine(project, pending);
+}
+
+// Giving up between the stop and the start leaves the machine off, so a size change waits
+// longer than a restart does: a machine gets a minute to shut down, and the api may be away
+// for 30 seconds (a laptop between two networks), as Repose Desktop's daemon allows.
+const SIZE_STOP_TIMEOUT_MS = 180_000;
+const SIZE_START_TIMEOUT_MS = 300_000;
+const SIZE_MAX_BLIPS = 25;
+
+/**
+ * Changes a hosted machine's size, as `repose resize --size` does (DECISIONS I-260). The api
+ * takes a new size only while the machine is stopped, so a running one is stopped, changed and
+ * started again. A stopped one takes the size and stays stopped.
+ */
+export async function changeHostedMachineSize(
+	machineSlug: string,
+	size: SizeClass
+): Promise<{ machine: Machine }> {
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) {
+		throw new Error(`Unknown machine: ${machineSlug}`);
+	}
+
+	const project = await apiClient.getProject(projectId);
+	if (project.class !== size) {
+		if (project.state === 'running') {
+			await restartAtSize(project, size);
+		} else if (project.state === 'stopped') {
+			await apiClient.patchProject(projectId, { class: size });
+		} else {
+			throw new Error(
+				`${project.slug} is ${project.state}. Its size can be changed once it is running or stopped.`
+			);
+		}
+	}
+	return { machine: await readHostedMachine(projectId) };
+}
+
+async function restartAtSize(project: Project, size: SizeClass): Promise<void> {
+	const { id, slug, class: was } = project;
+	try {
+		const stop = await apiClient.stopProject(id, false);
+		if (stop.op_id) await waitForOp(id, stop.op_id, SIZE_STOP_TIMEOUT_MS, SIZE_MAX_BLIPS);
+	} catch (err) {
+		throw leadError(`${slug} did not finish stopping, so it is still ${was}.`, err);
+	}
+	// Changed or refused, the machine was running and starts again.
+	let refusal: unknown;
+	try {
+		await apiClient.patchProject(id, { class: size });
+	} catch (err) {
+		refusal = err;
+	}
+	try {
+		const start = await apiClient.startProject(id);
+		if (start.op_id) await waitForOp(id, start.op_id, SIZE_START_TIMEOUT_MS, SIZE_MAX_BLIPS);
+	} catch (err) {
+		throw refusal
+			? leadError(`${slug} is still ${was}, and it did not start again.`, refusal)
+			: leadError(`${slug} is ${size} now, but it did not finish starting.`, err);
+	}
+	if (refusal) throw refusal;
+}
+
+/** `err` with `lead` in front of its message; its code and detail stay. */
+function leadError(lead: string, err: unknown): Error {
+	if (!(err instanceof Error)) return new Error(lead);
+	err.message = `${lead} ${err.message}`;
+	return err;
 }
 
 export interface MintedHostedBrowserView {

@@ -1,6 +1,6 @@
 import { toast } from 'svelte-sonner';
 import { ApiError } from '$lib/api/errors';
-import type { PlanLimitHolder } from '$lib/api/types';
+import type { PlanLimitHolder, SizeClass } from '$lib/api/types';
 import { parsePlanLimitHolders, pickFreezeSwapOptions, type FreezeSwapOption } from '$lib/refusal';
 import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
@@ -801,6 +801,7 @@ export interface WorkspaceStoreAPI {
 		opts?: { swapFreezeProjectIds?: string[]; forCompose?: boolean }
 	): Promise<void>;
 	restartMachine(slug: string): Promise<void>;
+	changeMachineSize(slug: string, size: SizeClass): Promise<void>;
 	fireTrigger(machine: string, triggerId: string, replayRunId?: string): Promise<void>;
 	createTrigger(machine: string, req: CreateTriggerRequest): Promise<TriggerDef>;
 	toggleTrigger(machine: string, triggerId: string, enabled: boolean): Promise<void>;
@@ -11693,16 +11694,44 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	async restartMachine(slug: string): Promise<void> {
 		if (!slug || this.#restartingMachine) return;
+		try {
+			const updated = await this.#restartWith(slug, () => api.restartMachine(slug));
+			toast.success(`Restarted ${updated.name || slug}`);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Failed to restart machine');
+			throw err;
+		}
+	}
+
+	/** Changes a machine's size. A running one restarts for it; a stopped one stays stopped. */
+	async changeMachineSize(slug: string, size: SizeClass): Promise<void> {
+		if (!slug || this.#restartingMachine) return;
+		try {
+			const updated = await this.#restartWith(slug, () => api.changeMachineSize(slug, size));
+			toast.success(`${updated.name || slug} is ${size} now`);
+		} catch (err) {
+			// It may have stopped part way: show the state it is in.
+			void this.refreshFleet({ passive: true });
+			throw err;
+		}
+	}
+
+	/** Runs what takes a machine down and up again, then reconnects to it. */
+	async #restartWith(
+		slug: string,
+		run: () => Promise<{ machine: Machine }>
+	): Promise<Machine> {
 		this.#restartingMachine = true;
+		this.#syncFleetPollTimer();
 		this.#dropQueriedMachine(slug);
 		try {
-			const { machine: updated } = await api.restartMachine(slug);
+			const { machine: updated } = await run();
 			this.#upsertMachine(updated);
 			if (this.#workspaceUnavailable?.slug === slug) {
 				this.#workspaceUnavailable = null;
 			}
 			await this.refreshFleet();
-			if (slug === this.#activeMachineSlug) {
+			if (slug === this.#activeMachineSlug && updated.state !== 'stopped') {
 				if (this.#usesCloudMachineSemantics()) {
 					this.#connectEventStream(slug);
 				}
@@ -11711,12 +11740,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					this.refreshThreads()
 				]);
 			}
-			toast.success(`Restarted ${updated.name || slug}`);
-		} catch (err) {
-			toast.error(err instanceof Error ? err.message : 'Failed to restart machine');
-			throw err;
+			return updated;
 		} finally {
 			this.#restartingMachine = false;
+			this.#syncFleetPollTimer();
 		}
 	}
 

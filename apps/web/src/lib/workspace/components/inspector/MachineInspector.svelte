@@ -22,6 +22,7 @@
 		revokeConnectorGrantDescription,
 		shutdownMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { canChangeSize, changeSize } from '$lib/workspace/changeSize.svelte';
 	import { machineStateLabel, machineWakeWords } from '$lib/workspace/machineState';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import {
@@ -924,6 +925,7 @@
 				isResting,
 				isStopped: Boolean(isStopped),
 				showPower: !isLocalHost && (Boolean(isAwake) || isResting || m.state === 'error'),
+				canChangeSize: canChangeSize(m),
 				busy: busyLifecycle !== null || workspaceStore.restartingMachine,
 				wakeVerb: wakeCopy.verb
 			},
@@ -935,6 +937,7 @@
 				restart: () => {
 					pendingConfirm = { kind: 'restart', slug: target, name };
 				},
+				changeSize: () => changeSize.open(target),
 				copySsh: () => copySshCommand(target),
 				snapshots: () => openSecondaryTab('snapshots'),
 				automations: () => openSecondaryTab('automations'),
@@ -1137,6 +1140,7 @@
 			{@const totalMemGb = nominalMemoryGb(machine)}
 			{@const showPowerMenuActions = !isLocalHost && (isAwake || isResting || machine.state === 'error')}
 			{@const powerBusy = busyLifecycle !== null || workspaceStore.restartingMachine}
+			{@const sizeable = canChangeSize(machine)}
 			<section
 				class="mi-overview-stack"
 				aria-label="Machine summary"
@@ -1228,25 +1232,42 @@
 											<Icons name="refresh" size={13} />
 											<span>{workspaceStore.restartingMachine ? 'Restarting…' : 'Restart'}</span>
 										</button>
-										{#if isAwake || isResting}
-											<button
-												type="button"
-												role="menuitem"
-												class="mi-overflow-item mi-overflow-item--danger ws-interactive"
-												disabled={powerBusy}
-												onclick={() => {
-													powerMenuOpen = false;
-													pendingConfirm = {
-														kind: 'shutdown',
-														slug: machine.slug,
-														name: machine.name || machine.slug
-													};
-												}}
-											>
-												<Icons name="power" size={13} />
-												<span>Shut down</span>
-											</button>
-										{/if}
+									{/if}
+									{#if sizeable}
+										<button
+											type="button"
+											role="menuitem"
+											class="mi-overflow-item ws-interactive"
+											disabled={powerBusy}
+											onclick={() => {
+												powerMenuOpen = false;
+												changeSize.open(machine.slug);
+											}}
+										>
+											<Icons name="sliders" size={13} />
+											<span>Change size…</span>
+										</button>
+									{/if}
+									{#if showPowerMenuActions && (isAwake || isResting)}
+										<button
+											type="button"
+											role="menuitem"
+											class="mi-overflow-item mi-overflow-item--danger ws-interactive"
+											disabled={powerBusy}
+											onclick={() => {
+												powerMenuOpen = false;
+												pendingConfirm = {
+													kind: 'shutdown',
+													slug: machine.slug,
+													name: machine.name || machine.slug
+												};
+											}}
+										>
+											<Icons name="power" size={13} />
+											<span>Shut down</span>
+										</button>
+									{/if}
+									{#if showPowerMenuActions || sizeable}
 										<div class="mi-overflow-sep" role="separator"></div>
 									{/if}
 									<button
@@ -1284,10 +1305,22 @@
 				<div class="mi-kv-list">
 					<div class="mi-kv-row">
 						<span class="mi-kv-k">Size</span>
-						<span class="mi-kv-v ws-tabular">
-							<span class="ws-mono">{machine.size}</span>
-							<span class="mi-kv-unit"> · {totalMemGb} GB</span>
-						</span>
+						{#if sizeable}
+							<button
+								type="button"
+								class="mi-kv-v mi-kv-link ws-tabular ws-interactive"
+								title="Change size"
+								disabled={powerBusy}
+								onclick={() => changeSize.open(machine.slug)}
+							>
+								<span class="ws-mono">{machine.size}</span> · {totalMemGb} GB
+							</button>
+						{:else}
+							<span class="mi-kv-v ws-tabular">
+								<span class="ws-mono">{machine.size}</span>
+								<span class="mi-kv-unit"> · {totalMemGb} GB</span>
+							</span>
+						{/if}
 					</div>
 
 					<div class="mi-kv-row mi-kv-row--meter">

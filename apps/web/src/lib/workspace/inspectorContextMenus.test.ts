@@ -558,6 +558,7 @@ describe('machine inspector', () => {
 			'start',
 			'pause',
 			'restart',
+			'changeSize',
 			'copySsh',
 			'snapshots',
 			'automations',
@@ -569,6 +570,7 @@ describe('machine inspector', () => {
 		isResting: false,
 		isStopped: false,
 		showPower: true,
+		canChangeSize: true,
 		busy: false,
 		wakeVerb: 'Thaw'
 	};
@@ -580,6 +582,7 @@ describe('machine inspector', () => {
 			'freeze',
 			'pause',
 			'restart',
+			'change-size',
 			'copy-ssh',
 			'snapshots',
 			'automations',
@@ -589,10 +592,12 @@ describe('machine inspector', () => {
 		expect(item(menu, 'shut-down').danger).toBe(true);
 		item(menu, 'freeze').run();
 		item(menu, 'restart').run();
+		item(menu, 'change-size').run();
 		item(menu, 'shut-down').run();
 		item(menu, 'copy-ssh').run();
 		expect(on.freeze).toHaveBeenCalledOnce();
 		expect(on.restart).toHaveBeenCalledOnce();
+		expect(on.changeSize).toHaveBeenCalledOnce();
 		expect(on.shutDown).toHaveBeenCalledOnce();
 		expect(on.copySsh).toHaveBeenCalledOnce();
 	});
@@ -605,6 +610,7 @@ describe('machine inspector', () => {
 		expect(ids(frozen)).toEqual([
 			'wake',
 			'restart',
+			'change-size',
 			'copy-ssh',
 			'snapshots',
 			'automations',
@@ -616,13 +622,17 @@ describe('machine inspector', () => {
 			{ ...awake, isAwake: false, isStopped: true, showPower: false },
 			machineOn()
 		);
-		expect(ids(stopped)).toEqual(['start', 'copy-ssh', 'snapshots', 'automations']);
+		expect(ids(stopped)).toEqual(['start', 'change-size', 'copy-ssh', 'snapshots', 'automations']);
 
-		const local = machineHeaderMenu({ ...awake, isLocal: true, showPower: false }, machineOn());
+		const local = machineHeaderMenu(
+			{ ...awake, isLocal: true, showPower: false, canChangeSize: false },
+			machineOn()
+		);
 		expect(ids(local)).toEqual(['copy-ssh', 'snapshots', 'automations']);
 
 		const busy = machineHeaderMenu({ ...awake, busy: true }, machineOn());
 		expect(item(busy, 'shut-down').disabled).toBe(true);
+		expect(item(busy, 'change-size').disabled).toBe(true);
 		expect(item(busy, 'copy-ssh').disabled).toBeUndefined();
 	});
 

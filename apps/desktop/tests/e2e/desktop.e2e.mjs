@@ -976,9 +976,66 @@ async function main() {
 			})
 		);
 
-		// 9. Stopped-machine local archive search + read-only open without starting VM (I-2765, I-2766)
+		// 9. Change size: the daemon stops the machine, changes it and starts it again.
 		results.push(
-			await runStep('9. Stopped-machine bbolt archive search & read-only open', ['DF-027', 'DF-074'], async () => {
+			await runStep('9. Change size restarts a machine at its new size', ['DF-022'], async () => {
+				await page.getByText('Dogfood live SSE & image checks').first().click();
+				await page
+					.getByText('Please verify uploaded screenshot attachment', { exact: false })
+					.first()
+					.waitFor({ state: 'visible', timeout: 15_000 });
+				await fakeCloud.waitForSSEClient('dogfood-a', 15_000);
+
+				const machineBtn = page.locator('[data-testid="surface-machine"]').first();
+				await machineBtn.click();
+				const sizeRow = page.getByTitle('Change size', { exact: true });
+				await sizeRow.click();
+				const dialog = page.getByTestId('change-size');
+				// The plan's room is read from the account, through the daemon's relay.
+				await dialog.getByText('GB on your plan').waitFor({ state: 'visible', timeout: 8_000 });
+				await dialog.locator('label', { hasText: 'small' }).click();
+
+				const shot = path.join(outDir, 'e2e-09-change-size.png');
+				await page.screenshot({ path: shot, animations: 'disabled' });
+				screenshots.push(shot);
+
+				const streamsBefore = fakeCloud.getStats().sseConnections;
+				await dialog.getByTestId('change-size-submit').click();
+				await dialog.waitFor({ state: 'hidden', timeout: 15_000 });
+				await page.getByText('dogfood-a is small now').first().waitFor({ state: 'visible', timeout: 5_000 });
+				assert.match(await sizeRow.innerText(), /small/);
+
+				const fleet = await page.evaluate(async () => {
+					const res = await window.__REPOSE_DESKTOP__?.request('/desktop/v1/fleet');
+					return res ? JSON.parse(res.bodyText) : null;
+				});
+				const changed = fleet?.machines?.find((m) => m.slug === 'dogfood-a');
+				assert.equal(changed?.size, 'small');
+				assert.equal(changed?.state, 'running', 'Expected the machine to be started again');
+
+				// The open thread goes on: the stream is a new one, and updates arrive on it.
+				const streamDeadline = Date.now() + 15_000;
+				while (Date.now() < streamDeadline && fakeCloud.getStats().sseConnections <= streamsBefore) {
+					await new Promise((r) => setTimeout(r, 80));
+				}
+				assert.ok(
+					fakeCloud.getStats().sseConnections > streamsBefore,
+					'Expected a new event stream after the restart'
+				);
+				const marker = `RESIZED_${Date.now()}`;
+				await fakeCloud.pushLiveThreadUpdate('dogfood-a', fakeCloud.ids.threadA1Id, `Back at \`${marker}\`.`);
+				await page.getByText(marker).first().waitFor({ state: 'visible', timeout: 10_000 });
+
+				await machineBtn.click();
+
+				await watchdog.assertClean('change_size', electronApp);
+				return 'dogfood-a large -> small, running, live updates back';
+			})
+		);
+
+		// 10. Stopped-machine local archive search + read-only open without starting VM (I-2765, I-2766)
+		results.push(
+			await runStep('10. Stopped-machine bbolt archive search & read-only open', ['DF-027', 'DF-074'], async () => {
 				// First open dogfood-b's thread while running so repose-desktopd passively archives it.
 				await page.getByText('Frozen worker queue audit').first().waitFor({
 					state: 'visible',
@@ -1074,7 +1131,7 @@ async function main() {
 					'Clicking an archived stopped-machine hit must not wake or start the VM'
 				);
 
-				const shot = path.join(outDir, 'e2e-09-stopped-archive-search.png');
+				const shot = path.join(outDir, 'e2e-10-stopped-archive-search.png');
 				await page.screenshot({ path: shot });
 				screenshots.push(shot);
 
@@ -1083,10 +1140,10 @@ async function main() {
 			})
 		);
 
-		// 10. Signed-out first-run screen (Sign in with browser CTA, zero red Not logged in banner)
+		// 11. Signed-out first-run screen (Sign in with browser CTA, zero red Not logged in banner)
 		results.push(
 			await runStep(
-				'10. Signed-out first-run screen has Sign in with browser CTA and no Not logged in error',
+				'11. Signed-out first-run screen has Sign in with browser CTA and no Not logged in error',
 				['DF-003'],
 				async () => {
 					const logoutRes = await page.evaluate(async () => {
@@ -1131,7 +1188,7 @@ async function main() {
 						`Signed-out rail body must not leak saved groups or empty rows, got: ${JSON.stringify(railBodyText)}`
 					);
 
-					const shot = path.join(outDir, 'e2e-10-signed-out-first-run.png');
+					const shot = path.join(outDir, 'e2e-11-signed-out-first-run.png');
 					await page.screenshot({ path: shot });
 					screenshots.push(shot);
 
@@ -1141,7 +1198,7 @@ async function main() {
 			)
 		);
 
-		// 11. Final telemetry & screenshot verification
+		// 12. Final telemetry & screenshot verification
 		const procMetrics = await sampleProcessMetrics(electronApp);
 		const summary = watchdog.getSummary();
 		const serverStats = fakeCloud.getStats();

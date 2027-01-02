@@ -1,8 +1,10 @@
 import * as apiClient from '$lib/api/client';
 import { ApiError } from '$lib/api/errors';
 import { getApiRelay } from '$lib/api/relay';
+import type { SizeClass } from '$lib/api/types';
 import { getAccessToken } from '$lib/auth.svelte';
 import {
+	changeHostedMachineSize,
 	clearHostedBrowserViewCache,
 	createHostedMachine,
 	decideHostedControlPlaneQuestion,
@@ -1174,6 +1176,18 @@ export async function restartMachine(machine: string): Promise<{ machine: Machin
 	}
 	await runLifecycle(machine, 'stop');
 	return runLifecycle(machine, 'start');
+}
+
+export async function changeMachineSize(
+	machine: string,
+	size: SizeClass
+): Promise<{ machine: Machine }> {
+	const hostApi = workspaceHost.transport?.api;
+	if (hostApi?.changeMachineSize) {
+		return runHostApi(() => hostApi.changeMachineSize!(machine, size));
+	}
+	if (workspaceMode.isHosted) return changeHostedMachineSize(machine, size);
+	throw new Error(`${machine} has no size to change.`);
 }
 
 // ---------- Threads & Composer ----------

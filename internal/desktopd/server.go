@@ -347,6 +347,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /desktop/v1/machines/{id}/freeze", s.handleMachineAction("freeze"))
 	mux.HandleFunc("POST /desktop/v1/machines/{id}/pause", s.handleMachineAction("pause"))
 	mux.HandleFunc("POST /desktop/v1/machines/{id}/restart", s.handleMachineAction("restart"))
+	mux.HandleFunc("POST /desktop/v1/machines/{id}/size", s.handleMachineAction("size"))
 
 	// Port Tunnels
 	mux.HandleFunc("GET /desktop/v1/tunnels", s.handleTunnels)

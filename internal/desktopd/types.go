@@ -177,6 +177,8 @@ type CreateMachineRequest struct {
 type MachineActionRequest struct {
 	Wait     *bool `json:"wait,omitempty"`
 	Snapshot *bool `json:"snapshot,omitempty"`
+	// Size is what the "size" action changes the machine to.
+	Size string `json:"size,omitempty"`
 }
 
 type MachineActionResponse struct {

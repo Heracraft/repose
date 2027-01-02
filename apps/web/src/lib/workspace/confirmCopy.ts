@@ -39,6 +39,20 @@ export function restartMachineDescription(machineName: string, activeThreadCount
 	return `Running processes on ${machineName} will stop without a snapshot.`;
 }
 
+/** What a new size costs: a running machine goes down for it, a stopped one does not. */
+export function changeSizeDescription(
+	machineName: string,
+	running: boolean,
+	activeThreadCount: number
+): string {
+	if (!running) return `${machineName} is off. It has its new size the next time it starts.`;
+	const threads =
+		activeThreadCount > 0
+			? `${activeThreadCount} ${activeThreadCount === 1 ? 'active thread' : 'active threads'} and running processes`
+			: 'Running processes';
+	return `${machineName} restarts at its new size. ${threads} on it will stop. Your files stay.`;
+}
+
 export function deleteThreadDescription(threadTitle?: string): string {
 	const trimmed = (threadTitle ?? '').trim();
 	if (trimmed) {

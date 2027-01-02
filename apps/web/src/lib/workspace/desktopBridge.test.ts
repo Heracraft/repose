@@ -1685,6 +1685,24 @@ describe('desktopBridge', () => {
 		}
 	});
 
+	it('changes a size in one request that outlasts the daemon’s own limit', async () => {
+		const request = vi.fn<NonNullable<ReposeDesktopBridge['request']>>(async () => ({
+			status: 200,
+			headers: {},
+			bodyText: JSON.stringify({ machine: { slug: 'kanali', state: 'running', size: 'xl' } })
+		}));
+		installMockBridge({ request });
+		await expect(workspaceApi.changeMachineSize('kanali', 'xl')).resolves.toMatchObject({
+			machine: { slug: 'kanali', size: 'xl' }
+		});
+		expect(request).toHaveBeenCalledExactlyOnceWith(
+			'/desktop/v1/machines/kanali/size',
+			expect.objectContaining({ method: 'POST', body: '{"size":"xl"}' })
+		);
+		// internal/desktopd's sizeChangeTimeout: timing out first would hide how it ended.
+		expect(request.mock.calls[0][1]?.timeoutMs).toBeGreaterThan(10 * 60_000);
+	});
+
 	it('opens wsSource in Desktop local mode even when opts.machine is omitted', () => {
 		const openedUrls: string[] = [];
 		class FakeEventSource {

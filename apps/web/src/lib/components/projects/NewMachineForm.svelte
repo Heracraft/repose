@@ -14,19 +14,20 @@
 	} from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
-	import { bytes, classMemoryGB, classVCPUs, remoteForApi } from '$lib/format';
+	import { bytes, classMemoryGB, remoteForApi } from '$lib/format';
 	import { hostStateWord } from '$lib/offlinehost';
 	import { sentence, waitingForHostText, capacityRefusalText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
 	import { parseGitHubRepo, suggestMachineSlug } from '$lib/githubRepo';
 	import { wordName } from '$lib/machineName';
 	import { checkProjectName, savedAsPreview } from '$lib/names';
-	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
+	import { CLASSES, defaultClass, exceedsPlan, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import { billingStore } from '$lib/billing.svelte';
 	import type { CloudTrialStatus, OwnedHost, Placement, Project } from '$lib/api/types';
 	import { FEEDBACK_URL } from '$lib/links';
 	import Dialog from '$lib/components/Dialog.svelte';
 	import GitHubRepoField from './GitHubRepoField.svelte';
+	import SizeCards from './SizeCards.svelte';
 	import { dashboardLink, type DashboardLink } from './dashboardLink';
 	import {
 		namesBillingURL,
@@ -87,7 +88,6 @@
 		oncancel: () => void;
 	} = $props();
 
-	const CLASSES = ['tiny', 'small', 'large', 'xl'] as const;
 	const LIVES: { value: number; label: string }[] = [
 		{ value: 3600, label: '1 hour' },
 		{ value: 4 * 3600, label: '4 hours' },
@@ -107,10 +107,7 @@
 	let chosen = $state<string | undefined>(
 		size && (CLASSES as readonly string[]).includes(size) ? size : undefined
 	);
-	function exceedsPlan(c: string): boolean {
-		return !!room && classMemoryGB(c) > room.limitGB;
-	}
-	let cls = $derived(chosen && !exceedsPlan(chosen) ? chosen : defaultClass(room));
+	let cls = $derived(chosen && !exceedsPlan(room, chosen) ? chosen : defaultClass(room));
 	let free = $derived(freeGB(room));
 	let full = $derived(!!room && !fits(room, 'tiny'));
 	let repo = $state('');
@@ -192,10 +189,6 @@
 	}
 	function hostLabel(h: OwnedHost): string {
 		return h.state === 'ready' ? h.name : `${h.name} · ${hostStateWord(h.state)}`;
-	}
-	function coresText(c: string): string {
-		const cores = classVCPUs(c);
-		return cores === 0.5 ? '0.5 core' : `${cores} ${cores === 1 ? 'core' : 'cores'}`;
 	}
 
 	let onOwnHost = $derived(!hostedAllowed || (hosts.length > 0 && runsOn !== 'hosted'));
@@ -441,7 +434,7 @@
 		{#if !onOwnHost}
 			{@const roomShown = !!room && fits(room, cls)}
 			<div
-				class="nmfield nmsize"
+				class="nmfield"
 				role="radiogroup"
 				aria-labelledby="nm-size-label"
 				aria-describedby={roomShown ? 'nm-size-room' : undefined}
@@ -454,42 +447,7 @@
 						>
 					{/if}
 				</div>
-				<!-- One row, smallest first. Each card's three lines sit on the row's
-				     three tracks, so memory reads across and cores read across. -->
-				<div class="nmsizes">
-					{#each CLASSES as c (c)}
-						{@const selected = cls === c}
-						{@const disallowed = exceedsPlan(c)}
-						{@const over = !disallowed && !!room && !fits(room, c)}
-						<label
-							class="nmsize-card"
-							class:nmsize-card--on={selected}
-							class:nmsize-card--over={over}
-							class:nmsize-card--disabled={disallowed}
-						>
-							<input
-								type="radio"
-								name="nm-size"
-								value={c}
-								checked={selected}
-								disabled={disallowed}
-								onchange={() => {
-									if (!disallowed) chosen = c;
-								}}
-							/>
-							<span class="nmsize-head">
-								<span class="nmsize-name">{c}</span>
-								{#if disallowed}
-									<span class="hk-badge hk-badge--outline">Plus+</span>
-								{:else}
-									<span class="nmsize-mark" aria-hidden="true"></span>
-								{/if}
-							</span>
-							<span class="nmsize-mem">{classMemoryGB(c)} GB</span>
-							<span class="nmsize-cpu">{coresText(c)}</span>
-						</label>
-					{/each}
-				</div>
+				<SizeCards name="nm-size" value={cls} {room} onpick={(c) => (chosen = c)} />
 			</div>
 		{/if}
 
@@ -740,154 +698,6 @@
 	}
 	.nmname {
 		font-family: var(--hk-font-mono);
-	}
-	/* Size: four cards in one row, smallest first. A card's three lines take
-	   the row's three tracks (subgrid), so the four memories share a line and
-	   the four core counts share the next. */
-	.nmsize {
-		container-type: inline-size;
-	}
-	.nmsizes {
-		display: grid;
-		grid-template-columns: repeat(4, minmax(0, 1fr));
-		gap: 0.5rem;
-	}
-	.nmsize-card {
-		position: relative;
-		display: grid;
-		grid-row: span 3;
-		grid-template-rows: subgrid;
-		row-gap: 0;
-		min-width: 0;
-		padding: 0.625rem 0.75rem;
-		border: 1px solid var(--hk-control-edge);
-		border-radius: var(--hk-radius);
-		background: var(--hk-field);
-		cursor: pointer;
-		transition:
-			border-color var(--hk-dur-fast) var(--hk-ease),
-			background-color var(--hk-dur-fast) var(--hk-ease);
-	}
-	/* The radio is the control; the card draws it. */
-	.nmsize-card input {
-		position: absolute;
-		opacity: 0;
-		pointer-events: none;
-	}
-	.nmsize-card:hover:not(.nmsize-card--disabled) {
-		background: var(--hk-field-on);
-	}
-	.nmsize-card--on {
-		border-color: var(--hk-selected-border);
-		background: var(--hk-field-on);
-	}
-	.nmsize-card:has(input:focus-visible) {
-		outline: 2px solid var(--hk-accent);
-		outline-offset: 2px;
-	}
-	.nmsize-head {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		justify-content: space-between;
-		gap: 0.25rem 0.375rem;
-		min-height: 1.25rem;
-		margin-bottom: 0.375rem;
-	}
-	.nmsize-name {
-		font-size: 0.875rem;
-		font-weight: 500;
-		line-height: 1.25rem;
-		color: var(--hk-text);
-	}
-	/* The kit's radio, drawn by the card: a 16px ring, an ink dot when picked. */
-	.nmsize-mark {
-		position: relative;
-		flex: none;
-		width: 1rem;
-		height: 1rem;
-		border: 1px solid var(--hk-check-edge);
-		border-radius: 50%;
-		background: var(--hk-field);
-		transition: border-color var(--hk-dur-fast) var(--hk-ease);
-	}
-	.nmsize-mark::after {
-		content: '';
-		position: absolute;
-		inset: 3px;
-		border-radius: 50%;
-		background: var(--hk-text);
-		opacity: 0;
-		transition: opacity var(--hk-dur-fast) var(--hk-ease);
-	}
-	.nmsize-card:hover .nmsize-mark {
-		border-color: var(--hk-text-2);
-	}
-	.nmsize-card--on .nmsize-mark,
-	.nmsize-card--on:hover .nmsize-mark {
-		border-color: var(--hk-text);
-	}
-	.nmsize-card--on .nmsize-mark::after {
-		opacity: 1;
-	}
-	.nmsize-mem,
-	.nmsize-cpu {
-		font-size: 0.75rem;
-		line-height: 1.125rem;
-		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
-	}
-	.nmsize-mem {
-		color: var(--hk-text-2);
-	}
-	.nmsize-cpu {
-		color: var(--hk-text-3);
-	}
-	/* More than the plan has free now: still a choice, in the quiet ink. */
-	.nmsize-card--over:not(.nmsize-card--on) :is(.nmsize-name, .nmsize-mem) {
-		color: var(--hk-text-3);
-	}
-	/* More than the plan holds: no fill, no radio, and the plan that has it.
-	   Not --hk-field-off: in the light that is the picked card's own fill, and
-	   a card that cannot be picked would sit beside the picked one looking
-	   the same. */
-	.nmsize-card--disabled {
-		border-color: var(--hk-border);
-		background: transparent;
-		cursor: not-allowed;
-	}
-	.nmsize-card--disabled :is(.nmsize-name, .nmsize-mem) {
-		color: var(--hk-text-3);
-	}
-	/* A phone keeps the row: tighter cards, so a name and its radio share a
-	   line. Under 333px (a 360px phone) the row is two rows of two. */
-	@container (max-width: 24rem) {
-		.nmsizes {
-			gap: 0.375rem;
-		}
-		.nmsize-card {
-			padding: 0.625rem 0.5rem;
-		}
-		.nmsize-head {
-			column-gap: 0.25rem;
-		}
-	}
-	@container (max-width: 20.75rem) {
-		.nmsizes {
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-			gap: 0.5rem;
-		}
-		.nmsize-card {
-			padding: 0.625rem 0.75rem;
-		}
-	}
-	@media (forced-colors: active) {
-		.nmsize-card--on {
-			border-color: Highlight;
-		}
-		.nmsize-card--on .nmsize-mark::after {
-			background: Highlight;
-		}
 	}
 	.nmrc {
 		margin-top: 0.25rem;

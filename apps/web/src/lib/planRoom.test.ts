@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultClass, fits, freeGB, planRoom } from './planRoom';
+import { defaultClass, exceedsPlan, fits, freeGB, planRoom } from './planRoom';
 
 const usage = (memory_gb: number) => ({ usage: { memory_gb } }) as never;
 const p = (name: string, cls: string, state = 'running') =>
@@ -55,5 +55,14 @@ describe('defaultClass', () => {
 		const room = planRoom('active', usage(8), [p('a', 'large')]);
 		expect(defaultClass(room)).toBe('large');
 		expect(fits(room, 'tiny')).toBe(false);
+	});
+});
+
+describe('exceedsPlan', () => {
+	it('is about the whole plan, whatever runs on it', () => {
+		const full = planRoom('active', usage(8), [p('a', 'large')]);
+		expect(exceedsPlan(full, 'large')).toBe(false);
+		expect(exceedsPlan(full, 'xl')).toBe(true);
+		expect(exceedsPlan(undefined, 'xl')).toBe(false);
 	});
 });

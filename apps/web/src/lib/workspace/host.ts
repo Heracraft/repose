@@ -3,6 +3,7 @@ import type {
 	GetWorkspaceStateResult,
 	ProjectWorkspaceThreads,
 	PutWorkspaceStateResult,
+	SizeClass,
 	WorkspaceThreadIndexEntry
 } from '$lib/api/types';
 import type { EventStreamHandle, EventStreamHandlers } from './api';
@@ -240,6 +241,7 @@ export interface WorkspaceHostApiAdapter {
 		keepAwake?: boolean
 	): Promise<{ machine: Machine }>;
 	restartMachine?(machine: string): Promise<{ machine: Machine }>;
+	changeMachineSize?(machine: string, size: SizeClass): Promise<{ machine: Machine }>;
 	listThreads?(
 		params?: { machine?: string; status?: string },
 		signal?: AbortSignal

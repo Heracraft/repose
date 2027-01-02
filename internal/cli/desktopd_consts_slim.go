@@ -244,8 +244,19 @@ func (e *Env) warn(format string, args ...any) {
 	}
 }
 
+// opTransientBudget and opTransientPause are run.go's: how long a wait rides
+// out the api being away (a deploy, or a laptop between two networks), and the
+// pause between its reads meanwhile.
+var (
+	opTransientBudget = 30 * time.Second
+	opTransientPause  = 500 * time.Millisecond
+)
+
+// waitOp polls an op until the api says `done` or `error`, as run.go's does
+// without the build log.
 func waitOp(ctx context.Context, c *Client, projectID, opID string, _ io.Writer) (*Op, error) {
 	var prev *Op
+	var failingSince time.Time
 	for {
 		var (
 			op  *Op
@@ -257,19 +268,25 @@ func waitOp(ctx context.Context, c *Client, projectID, opID string, _ io.Writer)
 			op, err = c.GetOp(ctx, projectID, opID)
 		}
 		if err != nil {
-			return nil, err
+			if !transientAPIError(err) || ctx.Err() != nil {
+				return nil, err
+			}
+			if failingSince.IsZero() {
+				failingSince = time.Now()
+			}
+			if time.Since(failingSince) >= opTransientBudget {
+				return nil, err
+			}
+			if err := sleepOrDone(ctx, opTransientPause); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		failingSince = time.Time{}
+		if op.State == "done" || op.State == "error" {
+			return op, nil
 		}
 		prev = op
-		switch op.State {
-		case "succeeded", "done", "completed":
-			return op, nil
-		case "failed", "canceled", "cancelled":
-			msg := op.Error.Message
-			if msg == "" {
-				msg = "operation " + op.State
-			}
-			return op, exitf(ExitGeneric, "%s", msg)
-		}
 		if err := sleepOrDone(ctx, 400*time.Millisecond); err != nil {
 			return nil, err
 		}
