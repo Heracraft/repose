@@ -83,8 +83,7 @@ jobs:
               exit 1
             fi
           done
-          strings "$out/libgfxstream_backend.dylib" > "$RUNNER_TEMP/gfxstream.strings"
-          grep -Fq 'REPOSE-GFXSEQ-2' "$RUNNER_TEMP/gfxstream.strings" || {
+          LC_ALL=C grep -aFq 'REPOSE-GFXSEQ-2' "$out/libgfxstream_backend.dylib" || {
             echo "::error::libgfxstream_backend.dylib lacks REPOSE-GFXSEQ-2 patch signature"
             exit 1
           }

@@ -92,16 +92,15 @@ jobs:
           codesign --verify --strict "$vdir/bin/repose-vm"
           codesign -d --entitlements - "$vdir/bin/repose-vm" 2>&1 > "$RUNNER_TEMP/repose-vm.entitlements"
           grep -Fq 'com.apple.security.virtualization' "$RUNNER_TEMP/repose-vm.entitlements"
-          strings "$vdir/bin/repose-vm" > "$RUNNER_TEMP/repose-vm.strings"
-          grep -Fq 'gpu_device_created' "$RUNNER_TEMP/repose-vm.strings" || {
+          LC_ALL=C grep -aFq 'gpu_device_created' "$vdir/bin/repose-vm" || {
             echo "::error::repose-vm missing gpu_device_created symbol (compiled without HAS_VZ_CUSTOM_VIRTIO_DEVICE)"
             exit 1
           }
-          grep -Fq 'scanout_conn' "$RUNNER_TEMP/repose-vm.strings" || {
+          LC_ALL=C grep -aFq 'scanout_conn' "$vdir/bin/repose-vm" || {
             echo "::error::repose-vm missing scanout_conn symbol (ReposeScanout not linked)"
             exit 1
           }
-          if grep -Fq 'built with the macOS 27 SDK' "$RUNNER_TEMP/repose-vm.strings"; then
+          if LC_ALL=C grep -aFq 'built with the macOS 27 SDK' "$vdir/bin/repose-vm"; then
             echo "::error::repose-vm contains the SDK<27 stub error string"
             exit 1
           fi
@@ -117,8 +116,7 @@ jobs:
                 exit 1
               fi
             done
-            strings "$vdir/lib/libgfxstream_backend.dylib" > "$RUNNER_TEMP/gfxstream.strings"
-            grep -Fq 'REPOSE-GFXSEQ-2' "$RUNNER_TEMP/gfxstream.strings" || {
+            LC_ALL=C grep -aFq 'REPOSE-GFXSEQ-2' "$vdir/lib/libgfxstream_backend.dylib" || {
               echo "::error::libgfxstream_backend.dylib lacks REPOSE-GFXSEQ-2 patch signature"
               exit 1
             }
