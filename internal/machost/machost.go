@@ -54,9 +54,12 @@ const Bundle = "repose-host-darwin-arm64.tar.gz"
 // volumes and snapshots, which macOS does not ship (e2fsprogs, zstd).
 var BundleFiles = []string{"hostd", "repose-vm", "repose-hostd-update", "mke2fs", "e2fsck", "dumpe2fs", "debugfs", "zstd"}
 
-// BundleOptionalLibs are optional shared libraries packed under lib/ for
-// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808, I-3044,
-// I-3052). Bundles built without them remain valid and byte-for-byte unchanged.
+// BundleOptionalLibs are the optional shared libraries WriteBundle packs under
+// lib/ for Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808,
+// I-3044, I-3052). Bundles built without them remain valid and byte-for-byte
+// unchanged. ExtractBundle accepts any safe flat lib/*.dylib entry from a
+// verified bundle (I-3056) so future dylib additions do not break self-update
+// from an older updater.
 var BundleOptionalLibs = []string{
 	"libgfxstream_backend.dylib",
 	"libvulkan_kosmickrisp.dylib",

@@ -677,11 +677,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	if le != nil {
 		cfg.LocalUserCAPub = le.LocalGuestCAPub()
 		deps.SyncLocalEdge = le.ApplySync
-		if dg, ok := deps.Net.(interface {
-			DialGuestSSH(context.Context, string) (net.Conn, error)
-		}); ok {
-			le.SetDialGuest(dg.DialGuestSSH)
-		}
+		wireLocalEdgeDialer(le.SetDialGuest, deps.Net)
 	}
 	mgr, err := guest.New(cfg, deps)
 	if err != nil {
