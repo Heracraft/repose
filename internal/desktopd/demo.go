@@ -679,7 +679,7 @@ func (d *demoBackend) CreateMachine(_ context.Context, req CreateMachineRequest)
 	return MachineActionResponse{Machine: created, OpID: newID()}, nil
 }
 
-func (d *demoBackend) MachineAction(_ context.Context, id, action string, _ MachineActionRequest) (MachineActionResponse, error) {
+func (d *demoBackend) MachineAction(_ context.Context, id, action string, req MachineActionRequest) (MachineActionResponse, error) {
 	d.mu.Lock()
 	m, err := d.resolveMachineLocked(id)
 	if err != nil {
@@ -747,6 +747,19 @@ func (d *demoBackend) MachineAction(_ context.Context, id, action string, _ Mach
 		m.Resting = nil
 		m.MemoryUsedMB = m.MemoryMB / 3
 		m.StartedAt = &now
+	case "size":
+		memMB, _ := sizeDefaults(req.Size)
+		if memMB == 0 {
+			d.mu.Unlock()
+			return MachineActionResponse{}, newHTTPError(http.StatusBadRequest, "invalid_argument", "Size must be tiny, small, large, or xl.", nil)
+		}
+		m.Size = req.Size
+		m.MemoryMB = memMB
+		if m.State == "running" {
+			m.Resting = nil
+			m.MemoryUsedMB = memMB / 3
+			m.StartedAt = &now
+		}
 	default:
 		d.mu.Unlock()
 		return MachineActionResponse{}, newHTTPError(http.StatusBadRequest, "invalid_argument", "Unknown lifecycle action.", nil)

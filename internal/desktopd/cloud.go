@@ -1636,6 +1636,11 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 		}
 	case "pause":
 		return MachineActionResponse{}, newHTTPError(http.StatusConflict, "conflict", "Machines pause automatically when idle.", nil)
+	case "size":
+		if opID, err = c.changeMachineSize(ctx, env, p.ID, req.Size); err != nil {
+			c.invalidateMetadataCache()
+			return MachineActionResponse{}, err
+		}
 	default:
 		return MachineActionResponse{}, newHTTPError(http.StatusBadRequest, "invalid_argument", fmt.Sprintf("Unknown lifecycle action %q.", action), nil)
 	}
@@ -1652,6 +1657,87 @@ func (c *cloudBackend) MachineAction(ctx context.Context, id, action string, req
 		c.hub.Publish("fleet_updated", updated.Slug, fleet)
 	}
 	return MachineActionResponse{Machine: dm, OpID: opID}, nil
+}
+
+// sizeChangeTimeout bounds a size change: a stop, the change and a start.
+const sizeChangeTimeout = 10 * time.Minute
+
+// changeMachineSize is `repose resize --size` (DECISIONS I-260). The api takes
+// a new size only while the machine is stopped, so a running one is stopped,
+// changed and started again, without the snapshot a size change does not need
+// (I-595). A stopped one takes the size and stays stopped. It returns the
+// start's op id, "" when nothing had to start.
+func (c *cloudBackend) changeMachineSize(ctx context.Context, env *cli.Env, id, size string) (string, error) {
+	if memMB, _ := sizeDefaults(size); memMB == 0 {
+		return "", newHTTPError(http.StatusBadRequest, "invalid_argument", "Size must be tiny, small, large, or xl.", nil)
+	}
+	// Read now and not from the fleet's cache: the state decides what follows.
+	p, err := env.Client.GetProject(ctx, id)
+	if err != nil {
+		return "", mapCLIError(err)
+	}
+	if p.Sized != nil && !*p.Sized {
+		return "", newHTTPError(http.StatusConflict, "conflict", fmt.Sprintf("%s runs on a host of your own, so it has no size to change.", p.Slug), nil)
+	}
+	if p.Class == size {
+		return "", nil
+	}
+	change := cli.PatchProjectRequest{Class: &size}
+	switch p.State {
+	case "stopped":
+		_, err := env.Client.PatchProject(ctx, p.ID, change)
+		return "", mapCLIError(err)
+	case "running":
+	default:
+		return "", newHTTPError(http.StatusConflict, "conflict", fmt.Sprintf("%s is %s. Its size can be changed once it is running or stopped.", p.Slug, p.State), nil)
+	}
+
+	c.noteMachineActivity(p.Slug)
+	if c.archive != nil {
+		_ = c.archive.Flush(ctx)
+	}
+	c.teardownMachineRuntime(p.Slug)
+
+	// From here on the request may go (its window closed, or it stopped
+	// waiting) and the change still finishes: cut off after the stop, it would
+	// leave the machine off.
+	ctx, cancel := context.WithTimeout(c.ctx, sizeChangeTimeout)
+	defer cancel()
+	stopOp, err := env.Client.StopProject(ctx, p.ID, false)
+	if err == nil && stopOp != "" {
+		_, err = cli.WaitOp(ctx, env.Client, p.ID, stopOp)
+	}
+	if err != nil {
+		return "", leadError(fmt.Sprintf("%s did not finish stopping, so it is still %s.", p.Slug, p.Class), err)
+	}
+	// Changed or refused, the machine was running and starts again.
+	_, changeErr := env.Client.PatchProject(ctx, p.ID, change)
+	var startOp string
+	res, err := env.Client.StartProject(ctx, p.ID)
+	if err == nil && res.OpID != "" {
+		startOp = res.OpID
+		_, err = cli.WaitOp(ctx, env.Client, p.ID, startOp)
+	}
+	switch {
+	case changeErr != nil && err != nil:
+		return "", leadError(fmt.Sprintf("%s is still %s, and it did not start again.", p.Slug, p.Class), changeErr)
+	case changeErr != nil:
+		return "", mapCLIError(changeErr)
+	case err != nil:
+		return "", leadError(fmt.Sprintf("%s is %s now, but it did not finish starting.", p.Slug, size), err)
+	}
+	return startOp, nil
+}
+
+// leadError is err as the daemon answers it, with lead in front of its message.
+func leadError(lead string, err error) error {
+	var he *httpError
+	if !errors.As(mapCLIError(err), &he) {
+		return err
+	}
+	out := *he
+	out.Message = lead + " " + out.Message
+	return &out
 }
 
 // ---------- Port Tunnels & Default-On Background Auto-Forward ----------

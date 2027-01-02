@@ -289,9 +289,19 @@ func DesktopLogout(ctx context.Context, e *Env) (*Env, error) {
 
 // ---------- Control-Plane API Facade Helpers ----------
 
-// WaitOp waits until a control-plane operation reaches a terminal state.
+// WaitOp waits until a control-plane operation reaches a terminal state. One
+// that ended in `error` comes back with an error saying why, so a stop or a
+// start that failed is not taken for one that worked.
 func WaitOp(ctx context.Context, c *Client, projectID, opID string) (*Op, error) {
-	return waitOp(ctx, c, projectID, opID, io.Discard)
+	op, err := waitOp(ctx, c, projectID, opID, io.Discard)
+	if err != nil || op.State != "error" {
+		return op, err
+	}
+	msg := op.Error.Message
+	if msg == "" {
+		msg = "The operation failed."
+	}
+	return op, exitf(ExitGeneric, "%s", msg)
 }
 
 // AnswerSecretQuestionB64 decodes a base64 secret value, submits it directly to

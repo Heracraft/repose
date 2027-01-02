@@ -13,6 +13,7 @@
 		deleteThreadDescription,
 		shutdownMachineDescription
 	} from '$lib/workspace/confirmCopy';
+	import { canChangeSize, changeSize } from '$lib/workspace/changeSize.svelte';
 	import { formatWorkspaceError } from '$lib/workspace/errorCopy';
 	import { isWorkspaceFeatureEnabled } from '$lib/workspace/featureFlags';
 	import { hostedDashboardUrl, workspaceHost } from '$lib/workspace/host';
@@ -3200,6 +3201,13 @@
 				icon: 'snowflake',
 				run: () => handleMachineLifecycle(machine, 'freeze')
 			},
+			canChangeSize(machine) && {
+				type: 'item',
+				id: 'change-size',
+				label: 'Change size…',
+				icon: 'sliders',
+				run: () => changeSize.open(machine.slug)
+			},
 			powered && {
 				type: 'item',
 				id: 'shutdown',
@@ -4494,6 +4502,22 @@
 									<Icons name="snowflake" size={12} />
 									<span>Freeze</span>
 								</button>
+							{/if}
+							{#if canChangeSize(machine)}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => {
+										closeMenus();
+										changeSize.open(machine.slug);
+									}}
+								>
+									<Icons name="sliders" size={12} />
+									<span>Change size…</span>
+								</button>
+							{/if}
+							{#if isAwakeRunning && !machine.is_local}
 								<button
 									type="button"
 									role="menuitem"

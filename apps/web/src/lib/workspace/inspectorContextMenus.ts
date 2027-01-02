@@ -522,6 +522,8 @@ export function machineHeaderMenu(
 		isStopped: boolean;
 		/** Today's overflow menu shows Pause, Restart and Shut down. */
 		showPower: boolean;
+		/** It has a size, and one that can be changed now. */
+		canChangeSize: boolean;
 		busy: boolean;
 		/** "Thaw" or "Resume". */
 		wakeVerb: string;
@@ -532,6 +534,7 @@ export function machineHeaderMenu(
 		start: Run;
 		pause: Run;
 		restart: Run;
+		changeSize: Run;
 		copySsh: Run;
 		snapshots: Run;
 		automations: Run;
@@ -553,6 +556,8 @@ export function machineHeaderMenu(
 			row('start', 'Start', on.start, { icon: 'play', ...busy }),
 		state.showPower && state.isAwake && row('pause', 'Pause', on.pause, { icon: 'pause', ...busy }),
 		state.showPower && row('restart', 'Restart', on.restart, { icon: 'refresh', ...busy }),
+		state.canChangeSize &&
+			row('change-size', 'Change size…', on.changeSize, { icon: 'sliders', ...busy }),
 		SEPARATOR,
 		row('copy-ssh', 'Copy SSH command', on.copySsh, { icon: 'copy' }),
 		row('snapshots', 'Snapshots', on.snapshots, { icon: 'camera' }),

@@ -29,6 +29,7 @@
 	import MarkdownImageLightbox from './MarkdownImageLightbox.svelte';
 	import MobileNav from './MobileNav.svelte';
 	import MobileInboxView from './MobileInboxView.svelte';
+	import ChangeSizeDialog from './ChangeSizeDialog.svelte';
 	import NewMachineModal from './NewMachineModal.svelte';
 	import StartGoalDialog from './StartGoalDialog.svelte';
 	import GoalDialogs from './GoalDialogs.svelte';
@@ -650,6 +651,7 @@
 
 	<CommandPalette />
 	<NewMachineModal />
+	<ChangeSizeDialog />
 	<StartGoalDialog />
 	<GoalDialogs />
 	<AgentLoginDialog />

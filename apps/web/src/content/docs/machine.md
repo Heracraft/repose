@@ -172,6 +172,8 @@ docker run -d --name postgres --restart unless-stopped \
 ::: tabs
 === Dashboard
 **Projects** → your project → **Machine** → **Resize…** → **Size** → **Change size**
+=== Workspace
+Right-click the machine → **Change size…**
 === CLI
 ```
 $ repose resize --size xl

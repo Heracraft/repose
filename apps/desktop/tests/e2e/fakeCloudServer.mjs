@@ -37,6 +37,9 @@ const desktopRoot = path.resolve(__dirname, '../..');
 const repoRoot = path.resolve(desktopRoot, '../..');
 const defaultWorkspaceBin = path.join(desktopRoot, 'out/e2e/bin/repose-workspace');
 
+/** What each size has: this many GB of memory, and a quarter as many cores. */
+const SIZE_MEMORY_GB = { tiny: 2, small: 4, large: 8, xl: 16 };
+
 // ---------- Minimal Spec-Compliant PNG Generator ----------
 
 const CRC_TABLE = (() => {
@@ -1110,6 +1113,25 @@ export async function startFakeCloudServer(options = {}) {
 		return delivered;
 	}
 
+	/** Closes a machine's open SSE streams, which end when it rests or stops. */
+	function endStreams(slug) {
+		const set = sseClients.get(slug);
+		if (!set) return;
+		for (const client of set) {
+			try {
+				client.upReq.destroy();
+			} catch {
+				// Ignore.
+			}
+			try {
+				client.res.end();
+			} catch {
+				// Ignore.
+			}
+		}
+		set.clear();
+	}
+
 	// Metrics & request tracking
 	const stats = {
 		totalRequests: 0,
@@ -1729,7 +1751,7 @@ export async function startFakeCloudServer(options = {}) {
 					sendApiError(res, 409, 'conflict', `You already have a project named ${name}.`);
 					return;
 				}
-				const mem = { tiny: 2, small: 4, large: 8, xl: 16 }[body.class];
+				const mem = SIZE_MEMORY_GB[body.class];
 				if (!mem) {
 					sendApiError(res, 400, 'invalid_argument', 'class is tiny, small, large or xl.');
 					return;
@@ -1787,6 +1809,23 @@ export async function startFakeCloudServer(options = {}) {
 					sendJson(res, 200, proj);
 					return;
 				}
+				// A size, and only while the machine is stopped (internal/api/http/projects.go).
+				if (req.method === 'PATCH' && rest === '') {
+					const body = JSON.parse((await readBodyBuffer(req, 64 * 1024)).toString('utf8') || '{}');
+					const mem = SIZE_MEMORY_GB[body.class];
+					if (!mem) {
+						sendApiError(res, 400, 'invalid', 'class must be tiny, small, large or xl');
+						return;
+					}
+					if (proj.state !== 'stopped') {
+						sendApiError(res, 409, 'conflict', 'changing the class requires the project to be stopped');
+						return;
+					}
+					proj.class = body.class;
+					proj.vm = { mem_bytes: mem * 1024 * 1024 * 1024, vcpus: mem / 4 };
+					sendJson(res, 200, proj);
+					return;
+				}
 				if (req.method === 'GET' && rest === 'questions') {
 					sendJson(res, 200, []);
 					return;
@@ -1832,6 +1871,7 @@ export async function startFakeCloudServer(options = {}) {
 					proj.state = 'stopped';
 					proj.resting = null;
 					proj.mem_used_bytes = 0;
+					endStreams(proj.slug);
 					sendJson(res, 200, { op_id: '' });
 					return;
 				}
@@ -1969,23 +2009,7 @@ export async function startFakeCloudServer(options = {}) {
 				proj.state = 'running';
 				proj.resting = { since: nowIso(), tier };
 				proj.mem_used_bytes = 0;
-				// Close any open SSE streams for the now-resting machine
-				const set = sseClients.get(slug);
-				if (set) {
-					for (const client of set) {
-						try {
-							client.upReq.destroy();
-						} catch {
-							// Ignore.
-						}
-						try {
-							client.res.end();
-						} catch {
-							// Ignore.
-						}
-					}
-					set.clear();
-				}
+				endStreams(slug);
 			}
 			return structuredClone(proj);
 		},

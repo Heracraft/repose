@@ -1987,3 +1987,162 @@ describe('freeze-on-swap and host_busy (I-2581, I-2582)', () => {
 		});
 	});
 });
+
+describe('changing the size of a machine', () => {
+	const originalFetch = globalThis.fetch;
+	let project: Project;
+	let calls: string[];
+	let fail: { size?: boolean; stopOp?: boolean; startOp?: boolean; start?: boolean; blips?: number };
+
+	const refused = (status: number, code: string, message: string) =>
+		jsonResponse({ error: { code, message, detail: { reason: 'plan_limit' } } }, status);
+
+	/** An api that, like repose's, takes a new size only while the machine is stopped. */
+	async function api1(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+		const { pathname } = new URL(String(input));
+		const method = init?.method ?? 'GET';
+		const at = `/v1/projects/${project.id}`;
+		const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+		switch (`${method} ${pathname}`) {
+			case `GET ${at}`:
+				return jsonResponse(project);
+			case 'GET /v1/projects':
+				return jsonResponse([project]);
+			case 'GET /v1/questions':
+				return jsonResponse({ questions: [] });
+			case `POST ${at}/stop`:
+				calls.push(`stop ${JSON.stringify(body)}`);
+				project = { ...project, state: 'stopping' };
+				return jsonResponse({ op_id: 'op-stop' }, 202);
+			case `PATCH ${at}`:
+				calls.push(`size ${JSON.stringify(body)}`);
+				if (project.state !== 'stopped') {
+					return refused(409, 'conflict', 'changing the class requires the project to be stopped');
+				}
+				if (fail.size) {
+					return refused(402, 'payment_required', 'Your Solo plan runs 8 GB at once.');
+				}
+				project = { ...project, class: body.class };
+				return jsonResponse(project);
+			case `POST ${at}/start`:
+				calls.push('start');
+				if (fail.start) return refused(503, 'capacity', 'No host has room for it.');
+				project = { ...project, state: 'starting' };
+				return jsonResponse({ op_id: 'op-start' }, 202);
+			case `GET ${at}/ops/op-stop`:
+			case `GET ${at}/ops/op-start`: {
+				if (fail.blips) {
+					fail.blips -= 1;
+					throw new TypeError('network down');
+				}
+				const stop = pathname.endsWith('op-stop');
+				if (stop ? fail.stopOp : fail.startOp) {
+					project = { ...project, state: 'error' };
+					return jsonResponse({
+						state: 'error',
+						error: { code: 'internal', message: 'The host did not answer.' }
+					});
+				}
+				project = { ...project, state: stop ? 'stopped' : 'running' };
+				return jsonResponse({ state: 'done' });
+			}
+			default:
+				return jsonResponse({});
+		}
+	}
+
+	beforeEach(() => {
+		project = makeProject({ class: 'small' });
+		calls = [];
+		fail = {};
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([project]);
+		globalThis.fetch = vi.fn<typeof fetch>(api1);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		globalThis.fetch = originalFetch;
+	});
+
+	it('stops a running machine without a snapshot, changes it and starts it again', async () => {
+		const { machine } = await api.changeMachineSize('kanali', 'large');
+		expect(calls).toEqual(['stop {"snapshot":false}', 'size {"class":"large"}', 'start']);
+		expect(machine).toMatchObject({ slug: 'kanali', size: 'large', state: 'running' });
+	});
+
+	it('leaves a stopped machine stopped', async () => {
+		project = { ...project, state: 'stopped' };
+		const { machine } = await api.changeMachineSize('kanali', 'tiny');
+		expect(calls).toEqual(['size {"class":"tiny"}']);
+		expect(machine).toMatchObject({ size: 'tiny', state: 'stopped' });
+	});
+
+	it('touches nothing for the size it has, or while the machine is between two states', async () => {
+		await expect(api.changeMachineSize('kanali', 'small')).resolves.toMatchObject({
+			machine: { size: 'small' }
+		});
+		project = { ...project, state: 'starting' };
+		await expect(api.changeMachineSize('kanali', 'large')).rejects.toThrow(
+			'kanali is starting. Its size can be changed once it is running or stopped.'
+		);
+		expect(calls).toEqual([]);
+	});
+
+	it('starts the machine again at its old size when the api refuses the new one', async () => {
+		fail = { size: true };
+		const err = await api.changeMachineSize('kanali', 'xl').catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(ApiError);
+		expect(err).toMatchObject({
+			code: 'payment_required',
+			message: 'Your Solo plan runs 8 GB at once.'
+		});
+		expect(calls.at(-1)).toBe('start');
+		expect(project).toMatchObject({ class: 'small', state: 'running' });
+	});
+
+	it('says where a change that failed part way left the machine', async () => {
+		fail = { stopOp: true };
+		await expect(api.changeMachineSize('kanali', 'large')).rejects.toThrow(
+			'kanali did not finish stopping, so it is still small. The host did not answer.'
+		);
+		expect(calls).toEqual(['stop {"snapshot":false}']);
+
+		project = makeProject({ class: 'small' });
+		fail = { startOp: true };
+		await expect(api.changeMachineSize('kanali', 'large')).rejects.toThrow(
+			'kanali is large now, but it did not finish starting. The host did not answer.'
+		);
+
+		project = makeProject({ class: 'small' });
+		fail = { size: true, start: true };
+		await expect(api.changeMachineSize('kanali', 'xl')).rejects.toMatchObject({
+			code: 'payment_required',
+			message: 'kanali is still small, and it did not start again. Your Solo plan runs 8 GB at once.'
+		});
+	});
+
+	it('goes on after the api was away for half a minute', async () => {
+		vi.useFakeTimers();
+		fail = { blips: 24 };
+		const change = api.changeMachineSize('kanali', 'large');
+		await vi.advanceTimersByTimeAsync(40_000);
+		await expect(change).resolves.toMatchObject({ machine: { size: 'large', state: 'running' } });
+	});
+
+	it('the store shows the new size, and after a failure the state the machine is in', async () => {
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'kanali' });
+		const change = store.changeMachineSize('kanali', 'large');
+		expect(store.restartingMachine).toBe(true);
+		await change;
+		expect(store.restartingMachine).toBe(false);
+		expect(store.machines[0]).toMatchObject({ size: 'large', state: 'running' });
+
+		fail = { stopOp: true };
+		await expect(store.changeMachineSize('kanali', 'small')).rejects.toThrow('still large');
+		expect(store.restartingMachine).toBe(false);
+		await vi.waitFor(() => expect(store.machines[0].state).toBe('error'));
+		store.dispose();
+	});
+});

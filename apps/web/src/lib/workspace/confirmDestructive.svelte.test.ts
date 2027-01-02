@@ -18,6 +18,7 @@ import {
 	deleteThreadDescription,
 	discardFileChangesDescription,
 	removeMcpServerDescription,
+	changeSizeDescription,
 	restartMachineDescription,
 	restoreSnapshotDescription,
 	revokeConnectorGrantDescription,
@@ -465,6 +466,9 @@ describe('confirmCopy helpers', () => {
 			shutdownMachineDescription('kanali', 2),
 			restartMachineDescription('kanali', 0),
 			restartMachineDescription('kanali', 2),
+			changeSizeDescription('kanali', true, 0),
+			changeSizeDescription('kanali', true, 2),
+			changeSizeDescription('kanali', false, 0),
 			deleteThreadDescription('Fix auth'),
 			deleteThreadDescription(''),
 			restoreSnapshotDescription('kanali'),
@@ -484,6 +488,15 @@ describe('confirmCopy helpers', () => {
 		);
 		expect(restartMachineDescription('kanali', 2)).toBe(
 			'2 active threads and running processes on kanali will stop without a snapshot.'
+		);
+		expect(changeSizeDescription('kanali', true, 1)).toBe(
+			'kanali restarts at its new size. 1 active thread and running processes on it will stop. Your files stay.'
+		);
+		expect(changeSizeDescription('kanali', true, 0)).toBe(
+			'kanali restarts at its new size. Running processes on it will stop. Your files stay.'
+		);
+		expect(changeSizeDescription('kanali', false, 1)).toBe(
+			'kanali is off. It has its new size the next time it starts.'
 		);
 		expect(deleteThreadDescription('Fix auth')).toBe(
 			'Removes "Fix auth" and its conversation history.'

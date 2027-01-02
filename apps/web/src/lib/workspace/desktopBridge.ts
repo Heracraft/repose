@@ -4,6 +4,7 @@ import type {
 	GetWorkspaceStateResult,
 	ProjectWorkspaceThreads,
 	PutWorkspaceStateResult,
+	SizeClass,
 	WorkspaceThreadIndexEntry
 } from '$lib/api/types';
 import * as apiClient from '$lib/api/client';
@@ -659,6 +660,8 @@ const DESKTOP_MUTATION_TIMEOUT_MS = 45_000;
 const DESKTOP_UPLOAD_TIMEOUT_MS = 60_000;
 const DESKTOP_ASIDE_TIMEOUT_MS = 65_000;
 const DESKTOP_LIFECYCLE_TIMEOUT_MS = 90_000;
+/** Over the daemon's own limit (sizeChangeTimeout), so its answer arrives and not a timeout. */
+const DESKTOP_SIZE_TIMEOUT_MS = 11 * 60_000;
 const DESKTOP_ATTACHMENT_FETCH_TIMEOUT_MS = 15_000;
 
 function createAbortError(): DOMException {
@@ -1309,6 +1312,23 @@ export async function desktopRestartMachine(machine: string): Promise<{ machine:
 			method: 'POST',
 			body: JSON.stringify({}),
 			timeoutMs: DESKTOP_LIFECYCLE_TIMEOUT_MS
+		}
+	);
+	upsertCachedMachine(res.machine);
+	return { machine: res.machine };
+}
+
+/** Changes a machine's size. A running one is stopped and started again by the daemon. */
+export async function desktopChangeMachineSize(
+	machine: string,
+	size: SizeClass
+): Promise<{ machine: Machine }> {
+	const res = await desktopFetchJson<{ machine: Machine }>(
+		`/desktop/v1/machines/${enc(machine)}/size`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ size }),
+			timeoutMs: DESKTOP_SIZE_TIMEOUT_MS
 		}
 	);
 	upsertCachedMachine(res.machine);
@@ -2993,6 +3013,7 @@ export function createDesktopHost(): WorkspaceHost {
 				createMachine: desktopCreateMachine,
 				runLifecycle: desktopRunLifecycle,
 				restartMachine: desktopRestartMachine,
+				changeMachineSize: desktopChangeMachineSize,
 				async listThreads(params, signal) {
 					const res = await desktopListThreads(params, signal);
 					notifyWorkspaceReadyOnce(cachedMachines.length, res.threads.length);

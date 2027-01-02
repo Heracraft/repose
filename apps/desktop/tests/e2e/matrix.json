@@ -539,7 +539,7 @@
       "coverage": "partial",
       "automatedBy": [
         "apps/web/src/lib/workspace/sidebarGroupPruneSafety.test.ts",
-        "planned:apps/desktop/tests/e2e/desktop.e2e.mjs"
+        "apps/desktop/tests/e2e/desktop.e2e.mjs"
       ]
     },
     {

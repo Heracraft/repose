@@ -16,7 +16,7 @@ Each open thread gets a header tab with its files and side thread. Close one wit
 
 On a project page, **Open in Workspace** opens its machine; **Threads** lists five, and **Messages** shows terminal agents.
 
-`/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting; opening a thread or typing wakes it. Actions show **Resume**, **Thaw** and **Start**.
+`/workspace` reopens your last thread and leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines resting; opening a thread or typing wakes it. Actions show **Resume**, **Thaw** and **Start**. Right-click to [resize](/docs/machine#changing-the-size) a machine.
 
 Switch the rail between **By machine**, **Groups** and **Most recent**. Phones show one group or machine.
 

@@ -139,6 +139,7 @@ import PreviewInspector from './components/inspector/PreviewInspector.svelte';
 import ContextMenu from './components/shell/ContextMenu.svelte';
 import ScriptsMenu from './components/terminal/ScriptsMenu.svelte';
 import TerminalPanel from './components/terminal/TerminalPanel.svelte';
+import { changeSize } from './changeSize.svelte';
 import { contextMenuStore } from './contextMenu.svelte';
 import { terminalPanel } from './terminalPanel.svelte';
 
@@ -402,6 +403,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	contextMenuStore.close();
+	changeSize.close();
 	for (const cleanup of mounted.splice(0)) cleanup();
 	await unmount(menu);
 	document.body.innerHTML = '';
@@ -418,6 +420,7 @@ describe('machine inspector', () => {
 			'freeze',
 			'pause',
 			'restart',
+			'change-size',
 			'copy-ssh',
 			'snapshots',
 			'automations',
@@ -452,9 +455,32 @@ describe('machine inspector', () => {
 		expect(row('shut-down')).not.toBeNull();
 	});
 
+	it('header menu, Size row and "..." menu: each opens Change size', () => {
+		const view = show(MachineInspector);
+		const openedBy = (act: () => void) => {
+			changeSize.close();
+			act();
+			flushSync();
+			return changeSize.slug;
+		};
+		rightClick(view.querySelector('.mi-overview-stack .mi-state-name'));
+		expect(openedBy(() => choose('change-size'))).toBe('kanali');
+
+		const sizeRow = view.querySelector<HTMLButtonElement>('button[title="Change size"]');
+		expect(openedBy(() => sizeRow?.click())).toBe('kanali');
+
+		view.querySelector<HTMLButtonElement>('button[aria-label="Machine actions"]')!.click();
+		flushSync();
+		const item = [...view.querySelectorAll<HTMLButtonElement>('.mi-overflow-menu button')].find((b) =>
+			b.textContent?.includes('Change size…')
+		);
+		expect(openedBy(() => item?.click())).toBe('kanali');
+		expect(view.querySelector('.mi-overflow-menu')).toBeNull();
+	});
+
 	it('repository row: its own menu, inside the header', () => {
 		const view = show(MachineInspector);
-		rightClick(view.querySelector('.mi-kv-link'));
+		rightClick(view.querySelector('.mi-kv-link[title^="Browse"]'));
 		expect(rowIds()).toEqual(['browse', 'copy-path']);
 		choose('browse');
 		expect(mockStore.openFile).toHaveBeenCalledWith('/home/dev/kanali', { pin: true });

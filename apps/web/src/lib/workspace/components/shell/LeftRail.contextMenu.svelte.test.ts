@@ -7,6 +7,7 @@ import {
 	type ContextMenuItem
 } from '$lib/workspace/contextMenu.svelte';
 import { defaultSidebarOrgState, type SidebarOrgState } from '$lib/workspace/sidebarOrg';
+import { changeSize } from '$lib/workspace/changeSize.svelte';
 import { goalUiState } from '$lib/workspace/goalUiState.svelte';
 import type { Goal, Machine, ThreadSummary } from '$lib/workspace/types';
 
@@ -526,6 +527,7 @@ describe('LeftRail right-click menus', () => {
 			'copy-ssh',
 			'pause',
 			'freeze',
+			'change-size',
 			'shutdown'
 		]);
 		run(entries, 'shutdown');
@@ -551,6 +553,37 @@ describe('LeftRail right-click menus', () => {
 		mockStore.goalsSupported = false;
 	});
 
+	it('opens Change size for the machine, from either menu, and only for one that has a size', () => {
+		show();
+		const head = () => target.querySelector('[data-nav-id="machine:kanali"]');
+		const entries = menuOn(head());
+		expect(pick(entries, 'change-size').label).toBe('Change size…');
+		run(entries, 'change-size');
+		expect(changeSize.slug).toBe('kanali');
+		changeSize.close();
+
+		const dots = () => {
+			head()!.querySelector<HTMLElement>('button[aria-label="kanali actions"]')!.click();
+			flushSync();
+			return [...target.querySelectorAll<HTMLElement>('.rail-pop-item')];
+		};
+		dots()
+			.find((b) => b.textContent?.trim() === 'Change size…')!
+			.click();
+		flushSync();
+		expect(changeSize.slug).toBe('kanali');
+		expect(target.querySelector('.rail-pop')).toBeNull();
+		changeSize.close();
+
+		for (const over of [{ size: 'owned' as const }, { is_local: true }]) {
+			mockStore.machines = [makeMachine(over)];
+			flushSync();
+			expect(ids(menuOn(head()))).not.toContain('change-size');
+			expect(dots().map((b) => b.textContent?.trim())).not.toContain('Change size…');
+			dots();
+		}
+	});
+
 	it('offers a stopped machine Start and no power rows', () => {
 		mockStore.machines = [makeMachine({ state: 'stopped' })];
 		mockStore.threads = [];
@@ -558,7 +591,7 @@ describe('LeftRail right-click menus', () => {
 		target.querySelector<HTMLElement>('[data-nav-id="shelf:stopped"]')?.click();
 		flushSync();
 		const entries = menuOn(target.querySelector('[data-nav-id="machine:kanali"]'));
-		expect(ids(entries)).toEqual(['new-thread', 'inspect', 'copy-ssh', 'start']);
+		expect(ids(entries)).toEqual(['new-thread', 'inspect', 'copy-ssh', 'start', 'change-size']);
 	});
 
 	it('answers on blank rail space with the sidebar menu', () => {
