@@ -53,10 +53,14 @@ func TestBundleOptionalGPULibs(t *testing.T) {
 	if ver != "2027.01.01" {
 		t.Fatalf("version = %q, want 2027.01.01", ver)
 	}
-	if len(BundleOptionalLibs) < 4 {
-		t.Fatalf("BundleOptionalLibs has %d entries; want core GPU libs plus companions", len(BundleOptionalLibs))
+	if len(BundleOptionalLibs) < 5 {
+		t.Fatalf("BundleOptionalLibs has %d entries; want core GPU libs plus companions including libc++.1.dylib", len(BundleOptionalLibs))
 	}
+	foundLibcxx := false
 	for _, f := range BundleOptionalLibs {
+		if f == "libc++.1.dylib" {
+			foundLibcxx = true
+		}
 		got, err := os.ReadFile(filepath.Join(dst, "lib", f))
 		if err != nil {
 			t.Fatalf("missing extracted lib/%s: %v", f, err)
@@ -64,6 +68,9 @@ func TestBundleOptionalGPULibs(t *testing.T) {
 		if string(got) != "lib-"+f {
 			t.Fatalf("lib/%s = %q", f, got)
 		}
+	}
+	if !foundLibcxx {
+		t.Fatal("BundleOptionalLibs missing libc++.1.dylib")
 	}
 }
 
@@ -97,8 +104,10 @@ func TestBundleCoreGPULibsWithoutCompanionsStayValid(t *testing.T) {
 			t.Fatalf("lib/%s = %q", f, got)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dst, "lib", "librepose-gfxseq.dylib")); !os.IsNotExist(err) {
-		t.Fatalf("expected optional librepose-gfxseq.dylib absent, got err=%v", err)
+	for _, opt := range []string{"librepose-gfxseq.dylib", "libSPIRV-Tools.dylib", "libc++.1.dylib"} {
+		if _, err := os.Stat(filepath.Join(dst, "lib", opt)); !os.IsNotExist(err) {
+			t.Fatalf("expected optional %s absent, got err=%v", opt, err)
+		}
 	}
 }
 

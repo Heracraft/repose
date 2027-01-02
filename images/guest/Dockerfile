@@ -45,6 +45,12 @@ ARG TARGETARCH
 ARG BASE_VERSION=dev
 ARG GIT_SHA=unknown
 ARG GO_VERSION=1.26.11
+# Prebuilt patched arm64 Mesa libvulkan_gfxstream.so tarball from
+# mac-gpu-libs.yml (DECISIONS I-2809, I-3044, I-3052). Leave SHA256 empty until
+# the first mac-gpu-libs-* release is published, then pin version and SHA-256.
+ARG GUEST_MESA_ARM64_VERSION=""
+ARG GUEST_MESA_ARM64_URL=""
+ARG GUEST_MESA_ARM64_SHA256=""
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 
 # Fixed ids first (proposal §2.3 #3): the stock ubuntu user holds 1000,
@@ -147,15 +153,26 @@ COPY rootfs/ /
 COPY terminfo/ghostty.terminfo /tmp/ghostty.terminfo
 RUN tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo && rm -f /tmp/ghostty.terminfo
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
-COPY patches/virtgpu-vram-16k-align.patch patches/mesa-gfxstream-3ext.patch patches/mesa-gfxstream-ring-lockfree.patch patches/mesa-gfxstream-buffer-view-lru.patch /usr/local/share/repose/patches/
-COPY scripts/build-virtgpu-arm64.sh scripts/build-mesa-gfxstream-arm64.sh /tmp/
-RUN if [ "${TARGETARCH}" = "arm64" ]; then \
+COPY patches/virtgpu-vram-16k-align.patch patches/mesa-gfxstream-3ext.patch patches/mesa-gfxstream-guest.patch patches/mesa-gfxstream-submit-lock.patch patches/mesa-gfxstream-ring-lockfree.patch patches/mesa-gfxstream-buffer-view-lru.patch /usr/local/share/repose/patches/
+COPY scripts/build-virtgpu-arm64.sh /tmp/
+RUN set -eu; \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
       bash /tmp/build-virtgpu-arm64.sh /usr/local/share/repose/patches/virtgpu-vram-16k-align.patch && \
-      bash /tmp/build-mesa-gfxstream-arm64.sh \
-        /usr/local/share/repose/patches/mesa-gfxstream-3ext.patch \
-        /usr/local/share/repose/patches/mesa-gfxstream-ring-lockfree.patch \
-        /usr/local/share/repose/patches/mesa-gfxstream-buffer-view-lru.patch; \
-    fi && rm -f /tmp/build-virtgpu-arm64.sh /tmp/build-mesa-gfxstream-arm64.sh
+      if [ -n "${GUEST_MESA_ARM64_SHA256}" ]; then \
+        url="${GUEST_MESA_ARM64_URL:-https://github.com/Heracraft/repose/releases/download/mac-gpu-libs-${GUEST_MESA_ARM64_VERSION}/repose-guest-mesa-linux-arm64.tar.gz}"; \
+        [ -n "${GUEST_MESA_ARM64_URL}" ] || [ -n "${GUEST_MESA_ARM64_VERSION}" ] || { echo "GUEST_MESA_ARM64_SHA256 set without GUEST_MESA_ARM64_VERSION or GUEST_MESA_ARM64_URL" >&2; exit 1; }; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o /tmp/guest-mesa.tar.gz "$url" && \
+        echo "${GUEST_MESA_ARM64_SHA256}  /tmp/guest-mesa.tar.gz" | sha256sum -c - && \
+        dpkg-divert --local --rename --divert /usr/lib/aarch64-linux-gnu/libvulkan_gfxstream.so.ubuntu --add /usr/lib/aarch64-linux-gnu/libvulkan_gfxstream.so && \
+        dpkg-divert --local --rename --divert /usr/share/vulkan/icd.d/gfxstream_vk_icd.json.ubuntu --add /usr/share/vulkan/icd.d/gfxstream_vk_icd.json && \
+        tar -xzf /tmp/guest-mesa.tar.gz -C / --no-same-owner && \
+        rm -f /tmp/guest-mesa.tar.gz && \
+        test -s /usr/lib/aarch64-linux-gnu/libvulkan_gfxstream.so && \
+        grep -Fq '"api_version": "1.4.0"' /usr/share/vulkan/icd.d/gfxstream_vk_icd.json && \
+        ldd_out=$(ldd /usr/lib/aarch64-linux-gnu/libvulkan_gfxstream.so) && \
+        case "$ldd_out" in *'not found'*) printf '%s\n' "$ldd_out" >&2; exit 1 ;; esac; \
+      fi; \
+    fi && rm -f /tmp/build-virtgpu-arm64.sh
 COPY scripts/configure.sh scripts/agent-files.sh /tmp/
 RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh /tmp/agent-files.sh
 

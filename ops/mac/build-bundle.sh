@@ -28,6 +28,12 @@ E2FS_SHA256=857e6ef800feaa2bb4578fbc810214be5d3c88b072ea53c5384733a965737329
 ZSTD_VERSION=1.5.7
 ZSTD_URL=https://github.com/facebook/zstd/releases/download/v$ZSTD_VERSION/zstd-$ZSTD_VERSION.tar.gz
 ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+# Prebuilt Apple Silicon GPU passthrough dylibs from mac-gpu-libs.yml
+# (DECISIONS I-3052). Leave MAC_GPU_LIBS_SHA256 empty until the first
+# mac-gpu-libs-* release is published, then pin version and SHA-256 here.
+MAC_GPU_LIBS_VERSION=
+MAC_GPU_LIBS_URL="https://github.com/Heracraft/repose/releases/download/mac-gpu-libs-$MAC_GPU_LIBS_VERSION/repose-mac-gpu-libs-darwin-arm64.tar.gz"
+MAC_GPU_LIBS_SHA256=
 
 twice=0
 if [ "${1:-}" = --twice ]; then twice=1; shift; fi
@@ -80,24 +86,35 @@ build() { # workdir dest
     strip -x "$w/bin/$b"
     codesign --force --sign - --identifier "run.repose.$b" "$w/bin/$b"
   done
-  # Optional Apple Silicon GPU passthrough dylibs (DECISIONS I-2808, I-3044):
-  # when REPOSE_MAC_GPU_LIBS_DIR provides libgfxstream_backend.dylib and
-  # libvulkan_kosmickrisp.dylib, copy and ad-hoc codesign them into lib/,
-  # along with optional companion dylibs (librepose-gfxseq.dylib,
-  # libSPIRV-Tools.dylib) when present.
-  if [ -n "${REPOSE_MAC_GPU_LIBS_DIR:-}" ]; then
+  # Optional Apple Silicon GPU passthrough dylibs (DECISIONS I-2808, I-3044,
+  # I-3052): use REPOSE_MAC_GPU_LIBS_DIR when set, else fetch the SHA-256
+  # pinned mac-gpu-libs-* release tarball when MAC_GPU_LIBS_SHA256 is set,
+  # then copy and ad-hoc codesign them into lib/.
+  local gpu_libs_dir=${REPOSE_MAC_GPU_LIBS_DIR:-}
+  if [ -z "$gpu_libs_dir" ] && [ -n "$MAC_GPU_LIBS_SHA256" ]; then
+    [ -n "$MAC_GPU_LIBS_VERSION" ] || { echo "build-bundle: MAC_GPU_LIBS_SHA256 set without MAC_GPU_LIBS_VERSION" >&2; exit 1; }
+    fetch "$MAC_GPU_LIBS_URL" "$MAC_GPU_LIBS_SHA256" "$w/src/mac-gpu-libs.tar.gz"
+    mkdir -p "$w/src/mac-gpu-libs"
+    tar -xzf "$w/src/mac-gpu-libs.tar.gz" -C "$w/src/mac-gpu-libs"
+    gpu_libs_dir="$w/src/mac-gpu-libs"
+  fi
+  if [ -n "$gpu_libs_dir" ]; then
     mkdir -p "$w/lib"
     for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do
-      [ -f "$REPOSE_MAC_GPU_LIBS_DIR/$lib" ] || { echo "build-bundle: missing $REPOSE_MAC_GPU_LIBS_DIR/$lib" >&2; exit 1; }
-      cp "$REPOSE_MAC_GPU_LIBS_DIR/$lib" "$w/lib/$lib"
+      [ -f "$gpu_libs_dir/$lib" ] || { echo "build-bundle: missing $gpu_libs_dir/$lib" >&2; exit 1; }
+      cp -L "$gpu_libs_dir/$lib" "$w/lib/$lib"
       chmod 0755 "$w/lib/$lib"
       codesign --force --sign - --identifier "run.repose.${lib%.dylib}" "$w/lib/$lib"
     done
-    for lib in librepose-gfxseq.dylib libSPIRV-Tools.dylib; do
-      if [ -f "$REPOSE_MAC_GPU_LIBS_DIR/$lib" ]; then
-        cp "$REPOSE_MAC_GPU_LIBS_DIR/$lib" "$w/lib/$lib"
+    for lib in librepose-gfxseq.dylib libSPIRV-Tools.dylib libc++.1.dylib; do
+      if [ -f "$gpu_libs_dir/$lib" ]; then
+        cp -L "$gpu_libs_dir/$lib" "$w/lib/$lib"
         chmod 0755 "$w/lib/$lib"
-        codesign --force --sign - --identifier "run.repose.${lib%.dylib}" "$w/lib/$lib"
+        case "$lib" in
+          libc++.1.dylib) id="run.repose.libcxx.1" ;;
+          *) id="run.repose.${lib%.dylib}" ;;
+        esac
+        codesign --force --sign - --identifier "$id" "$w/lib/$lib"
       fi
     done
   fi
@@ -121,6 +138,12 @@ if [ "$twice" = 1 ]; then
     for f in "$work"/a/bin/*; do
       cmp -s "$f" "$work/b/bin/$(basename "$f")" || echo "build-bundle: bin/$(basename "$f") differs" >&2
     done
+    if [ -d "$work/a/lib" ]; then
+      for f in "$work"/a/lib/*; do
+        [ -e "$f" ] || continue
+        cmp -s "$f" "$work/b/lib/$(basename "$f")" || echo "build-bundle: lib/$(basename "$f") differs" >&2
+      done
+    fi
     exit 1
   fi
   echo "build-bundle: reproducible, two builds in two directories"

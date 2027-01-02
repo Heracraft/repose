@@ -53,7 +53,7 @@ on:
 permissions: {}
 jobs:
   mac:
-    runs-on: macos-15
+    runs-on: xcode-27
     permissions:
       contents: read
     steps:
@@ -63,15 +63,69 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: verify macOS 27 SDK toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          sdk_ver=$(xcrun --show-sdk-version)
+          echo "macOS SDK version: $sdk_ver"
+          swiftc --version
+          sdk_major=${sdk_ver%%.*}
+          if [ "${sdk_major:-0}" -lt 27 ]; then
+            echo "::error::hostd-bundle requires macOS SDK >= 27 (got $sdk_ver); refusing to ship an SDK<27 stub repose-vm"
+            exit 1
+          fi
       - name: build the Mac's bundle twice and compare
         env:
           REF: ${{ github.ref_name }}
         run: |
-          swiftc --version
           v=0.0.0
           case $REF in hostd-*) v=${REF#hostd-} ;; esac
           mkdir dist
           ops/mac/build-bundle.sh --twice "$v" dist/repose-host-darwin-arm64.tar.gz
+      - name: verify SDK 27 repose-vm and optional GPU dylibs in bundle
+        run: |
+          set -euo pipefail
+          vdir="$RUNNER_TEMP/verify-bundle"
+          rm -rf "$vdir" && mkdir -p "$vdir"
+          tar -xzf dist/repose-host-darwin-arm64.tar.gz -C "$vdir"
+          codesign --verify --strict "$vdir/bin/repose-vm"
+          codesign -d --entitlements - "$vdir/bin/repose-vm" 2>&1 > "$RUNNER_TEMP/repose-vm.entitlements"
+          grep -Fq 'com.apple.security.virtualization' "$RUNNER_TEMP/repose-vm.entitlements"
+          strings "$vdir/bin/repose-vm" > "$RUNNER_TEMP/repose-vm.strings"
+          grep -Fq 'gpu_device_created' "$RUNNER_TEMP/repose-vm.strings" || {
+            echo "::error::repose-vm missing gpu_device_created symbol (compiled without HAS_VZ_CUSTOM_VIRTIO_DEVICE)"
+            exit 1
+          }
+          grep -Fq 'scanout_conn' "$RUNNER_TEMP/repose-vm.strings" || {
+            echo "::error::repose-vm missing scanout_conn symbol (ReposeScanout not linked)"
+            exit 1
+          }
+          if grep -Fq 'built with the macOS 27 SDK' "$RUNNER_TEMP/repose-vm.strings"; then
+            echo "::error::repose-vm contains the SDK<27 stub error string"
+            exit 1
+          fi
+          pinned_sha=$(awk -F= '/^MAC_GPU_LIBS_SHA256=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' ops/mac/build-bundle.sh)
+          if [ -n "$pinned_sha" ] || [ -d "$vdir/lib" ]; then
+            for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib librepose-gfxseq.dylib libSPIRV-Tools.dylib libc++.1.dylib; do
+              p="$vdir/lib/$lib"
+              [ -s "$p" ] || { echo "::error::missing or empty lib/$lib in Mac bundle"; exit 1; }
+              codesign --verify --strict "$p"
+              bad=$(otool -L "$p" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/usr/lib/|/System/Library/|@rpath/|@loader_path/)' || true)
+              if [ -n "$bad" ]; then
+                echo "::error::lib/$lib links non-system path: $bad"
+                exit 1
+              fi
+            done
+            strings "$vdir/lib/libgfxstream_backend.dylib" > "$RUNNER_TEMP/gfxstream.strings"
+            grep -Fq 'REPOSE-GFXSEQ-2' "$RUNNER_TEMP/gfxstream.strings" || {
+              echo "::error::libgfxstream_backend.dylib lacks REPOSE-GFXSEQ-2 patch signature"
+              exit 1
+            }
+            echo "Mac bundle verified: SDK 27 repose-vm (VirtioGPU + ReposeScanout) and all 5 signed GPU dylibs present."
+          else
+            echo "Mac bundle verified: SDK 27 repose-vm (VirtioGPU + ReposeScanout) present; MAC_GPU_LIBS_SHA256 not pinned yet."
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac

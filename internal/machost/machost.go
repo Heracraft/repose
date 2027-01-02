@@ -55,13 +55,14 @@ const Bundle = "repose-host-darwin-arm64.tar.gz"
 var BundleFiles = []string{"hostd", "repose-vm", "repose-hostd-update", "mke2fs", "e2fsck", "dumpe2fs", "debugfs", "zstd"}
 
 // BundleOptionalLibs are optional shared libraries packed under lib/ for
-// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808, I-3044).
-// Bundles built without them remain valid and byte-for-byte unchanged.
+// Apple Silicon --gpu passthrough on macOS 27+ (DECISIONS I-2808, I-3044,
+// I-3052). Bundles built without them remain valid and byte-for-byte unchanged.
 var BundleOptionalLibs = []string{
 	"libgfxstream_backend.dylib",
 	"libvulkan_kosmickrisp.dylib",
 	"librepose-gfxseq.dylib",
 	"libSPIRV-Tools.dylib",
+	"libc++.1.dylib",
 }
 
 // Paths is the layout under a root; tests move the root.

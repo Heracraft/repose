@@ -1,0 +1,42 @@
+# Mesa guest libvulkan_gfxstream.so submit-lock release patch (DECISIONS I-3044, I-3052).
+# Applies on top of Mesa df1275b + mesa-gfxstream-guest.patch.
+#
+# Releases ResourceTracker::mLock while flushing command-buffer staging streams
+# and committing descriptor set updates so threads recording or updating
+# descriptors do not stall behind host decode of an in-flight submit.
+# SPDX-License-Identifier: MIT
+
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -6716,7 +6716,6 @@
+ template <class VkSubmitInfoType>
+ void ResourceTracker::flushStagingStreams(void* context, VkQueue queue, uint32_t submitCount,
+                                           const VkSubmitInfoType* pSubmits) {
+-    std::lock_guard<std::recursive_mutex> lock(mLock);
+     std::vector<VkCommandBuffer> toFlush;
+     for (uint32_t i = 0; i < submitCount; ++i) {
+         for (uint32_t j = 0; j < getCommandBufferCount(pSubmits[i]); ++j) {
+@@ -6724,12 +6723,21 @@
+         }
+     }
+ 
++    // mLock is global to the driver. Holding it while the recorded commands stream to the host
++    // blocks every other thread that records, allocates or updates descriptors for as long as the
++    // host takes to decode them. The submitted command buffers and the descriptor sets they
++    // reference are externally synchronized by the application until the submission completes, and
++    // each set has its own lock, so mLock only needs to cover the shared topology bookkeeping.
+     std::unordered_set<VkDescriptorSet> pendingSets;
+-    collectAllPendingDescriptorSetsBottomUp(toFlush, pendingSets);
+-    commitDescriptorSetUpdates(context, queue, pendingSets);
++    {
++        std::lock_guard<std::recursive_mutex> lock(mLock);
++        collectAllPendingDescriptorSetsBottomUp(toFlush, pendingSets);
++    }
+ 
++    commitDescriptorSetUpdates(context, queue, pendingSets);
+     flushCommandBufferPendingCommandsBottomUp(context, queue, toFlush);
+ 
++    std::lock_guard<std::recursive_mutex> lock(mLock);
+     for (auto cb : toFlush) {
+         resetCommandBufferPendingTopology(cb);
+     }
